@@ -24,18 +24,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "linux/types.h"
 #include "linux/ukshim_phys_arena.h"
 #include "panthor_host_abi.h"
 
-/* Basic Linux integer types */
-typedef uint8_t  u8,  __u8;
-typedef uint16_t u16, __u16, __le16, __be16;
-typedef uint32_t u32, __u32, __le32, __be32;
-typedef unsigned long long u64, __u64, __le64, __be64;
-typedef int8_t   s8,  __s8;
-typedef int16_t  s16, __s16;
-typedef int32_t  s32, __s32;
-typedef long long s64, __s64;
+/* Basic Linux integer types are provided by linux/types.h */
 
 typedef uint64_t phys_addr_t;
 typedef uint64_t dma_addr_t;
@@ -1027,7 +1020,6 @@ static inline void *kmemdup(const void *src, size_t len, gfp_t gfp)
 
 
 typedef unsigned long pgoff_t;
-typedef size_t __kernel_size_t;
 #define kmalloc_obj(obj, ...) ((typeof(&(obj)))kmalloc(sizeof(obj), GFP_KERNEL))
 #define WARN_ONCE(cond, fmt, ...) WARN(cond, fmt, ##__VA_ARGS__)
 static inline void set_bit(int nr, volatile unsigned long *addr)
