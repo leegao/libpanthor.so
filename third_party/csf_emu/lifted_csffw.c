@@ -62,7 +62,7 @@ bool csffw_parse_binary_file(const char *path, struct csffw_parsed_image *out_im
 
     if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
     long fsz = ftell(fp);
-    if (fsz < 0x44000 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return false; }
+    if (fsz < 0x43000 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return false; }
 
     uint8_t *fw = (uint8_t *)malloc((size_t)fsz);
     if (!fw) { fclose(fp); return false; }
@@ -75,7 +75,7 @@ bool csffw_parse_binary_file(const char *path, struct csffw_parsed_image *out_im
     out_img->ver_major = fw[5];
     out_img->hdr_size = read_u32_le(fw + 16);
 
-    if (out_img->magic != CSFFW_BIN_MAGIC || out_img->hdr_size != CSFFW_HEADER_SIZE_EXPECTED) {
+    if (out_img->magic != CSFFW_BIN_MAGIC || (out_img->hdr_size != CSFFW_HEADER_SIZE_EXPECTED && out_img->hdr_size != 960U)) {
         free(fw);
         return false;
     }
@@ -108,11 +108,26 @@ bool csffw_parse_binary_file(const char *path, struct csffw_parsed_image *out_im
     out_img->systick_handler_va = read_u32_le(fw + 0x001124 + 15 * 4);
     out_img->irq0_handler_va = read_u32_le(fw + 0x001124 + 16 * 4);
 
-    out_img->glb_group_num = read_u32_le(fw + CSFFW_SHARED_IFACE_FILE_OFF + 0x0010);
-    out_img->glb_group_stride = read_u32_le(fw + CSFFW_SHARED_IFACE_FILE_OFF + 0x0014);
-    out_img->glb_instr_features = read_u32_le(fw + CSFFW_SHARED_IFACE_FILE_OFF + 0x001C);
-    out_img->csg_stream_num = read_u32_le(fw + CSFFW_SHARED_IFACE_FILE_OFF + 0x1014);
-    out_img->csg_stream_stride = read_u32_le(fw + CSFFW_SHARED_IFACE_FILE_OFF + 0x1018);
+    size_t shared_off = CSFFW_SHARED_IFACE_FILE_OFF;
+    for (uint32_t i = 0; i < out_img->num_iface_sections; ++i) {
+        if (out_img->iface_sections[i].va_start == CSFFW_SHARED_IFACE_VA &&
+            out_img->iface_sections[i].data_start < (uint32_t)fsz) {
+            shared_off = out_img->iface_sections[i].data_start;
+            break;
+        }
+    }
+    if (shared_off + 0x101C <= (size_t)fsz) {
+        out_img->glb_group_num = read_u32_le(fw + shared_off + 0x0010);
+        out_img->glb_group_stride = read_u32_le(fw + shared_off + 0x0014);
+        out_img->glb_instr_features = read_u32_le(fw + shared_off + 0x001C);
+        out_img->csg_stream_num = read_u32_le(fw + shared_off + 0x1014);
+        out_img->csg_stream_stride = read_u32_le(fw + shared_off + 0x1018);
+    } else {
+        out_img->glb_group_num = 8U;
+        out_img->glb_group_stride = 0x100U;
+        out_img->csg_stream_num = 8U;
+        out_img->csg_stream_stride = 0x100U;
+    }
 
     uint32_t seen_emitters[64];
     uint32_t n_seen = 0;

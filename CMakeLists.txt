@@ -30,6 +30,11 @@ target_link_libraries(panthor_host_runtime PUBLIC pthread)
 # Target 2: Unmodified upstream kernel & DRM C sources compiled for x86-64 userspace
 add_library(panthor_kernel_lifted STATIC
     ukshim/src/ukshim_core.c
+    ukshim/src/ukshim_xarray.c
+    ukshim/src/ukshim_dma_fence.c
+    ukshim/src/ukshim_drm_sched.c
+    ukshim/src/ukshim_drm_gem.c
+    ukshim/src/ukshim_panthor_glue.c
     ${PANTHOR_KERNEL_ROOT}/lib/rbtree.c
     ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_mm.c
     ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_exec.c
@@ -38,6 +43,9 @@ add_library(panthor_kernel_lifted STATIC
     ${PANTHOR_DRV_DIR}/panthor_hw.c
     ${PANTHOR_DRV_DIR}/panthor_gpu.c
     ${PANTHOR_DRV_DIR}/panthor_pwr.c
+    ${PANTHOR_DRV_DIR}/panthor_mmu.c
+    ${PANTHOR_DRV_DIR}/panthor_fw.c
+    ${PANTHOR_DRV_DIR}/panthor_heap.c
 )
 target_include_directories(panthor_kernel_lifted
     PUBLIC
@@ -77,3 +85,23 @@ add_test(NAME test_drm_gpuvm_lpae COMMAND test_drm_gpuvm_lpae)
 add_executable(test_csf_emu_async_lpae tests/test_csf_emu_async_lpae.c)
 target_link_libraries(test_csf_emu_async_lpae PRIVATE panthor_lifted)
 add_test(NAME test_csf_emu_async_lpae COMMAND test_csf_emu_async_lpae)
+
+add_executable(test_ukshim_subsystems tests/test_ukshim_subsystems.c)
+target_compile_definitions(test_ukshim_subsystems PRIVATE
+    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
+)
+target_link_libraries(test_ukshim_subsystems PRIVATE panthor_lifted)
+add_test(NAME test_ukshim_subsystems COMMAND test_ukshim_subsystems)
+
+add_executable(test_panthor_mmu_fw_boot tests/test_panthor_mmu_fw_boot.c)
+target_compile_definitions(test_panthor_mmu_fw_boot PRIVATE
+    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
+)
+target_link_libraries(test_panthor_mmu_fw_boot PRIVATE panthor_lifted)
+add_test(NAME test_panthor_mmu_fw_boot COMMAND test_panthor_mmu_fw_boot)
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(
+    NAME test_diff_equiv_traces
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diff_equiv_traces.py
+)

@@ -68,3 +68,6 @@ Testing/
 .cache/
 docs/*.md
 mkarchive.sh
+predownloaded/
+third_party/prebuilts/vulkan_panfrost/
+archive-libpanthor.zip*

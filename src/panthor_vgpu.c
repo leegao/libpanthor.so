@@ -514,6 +514,135 @@ static uint32_t vgpu_mmio_read32(void *ctx, uint32_t reg)
 	return val;
 }
 
+
+/* Virtual CSF MCU shared-section layout inside AS 0 (0x04000000..0x0400C000). */
+#define VGPU_FW_SHARED_VA         0x04000000U
+#define VGPU_FW_GLB_INPUT_OFF     0x0200U
+#define VGPU_FW_GLB_OUTPUT_OFF    0x0400U
+#define VGPU_FW_CSG_CTRL_OFF      0x1000U
+#define VGPU_FW_CSG_STRIDE        0x0400U
+#define VGPU_FW_CSG_COUNT         4U
+#define VGPU_FW_CS_CTRL_OFF       0x0040U
+#define VGPU_FW_CS_STRIDE         0x0040U
+#define VGPU_FW_CS_PER_CSG        8U
+#define VGPU_FW_CSG_IO_BASE       0x2000U
+#define VGPU_FW_CS_IO_BASE        0x3000U
+#define VGPU_FW_IFACE_VER_1_1_0   ((1U << 24) | (1U << 16) | 0U)
+
+static bool vgpu_as0_write32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint32_t val)
+{
+	struct panthor_lpae_walk_result w;
+	if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[0].transtab, (uint64_t)mcu_va, &w))
+		return false;
+	*(volatile uint32_t *)w.host_va = val;
+	return true;
+}
+
+static bool vgpu_as0_read32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint32_t *out)
+{
+	struct panthor_lpae_walk_result w;
+	if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[0].transtab, (uint64_t)mcu_va, &w))
+		return false;
+	*out = *(volatile uint32_t *)w.host_va;
+	return true;
+}
+
+/*
+ * Populate panthor_fw_global_control_iface, csg_control_iface[0..3], and
+ * cs_control_iface[0..3][0..7] directly through AS 0's real 4-level LPAE
+ * page tables mapped by unmodified panthor_fw.c + panthor_mmu.c.
+ */
+static void vgpu_mcu_init_shared_ifaces_unlocked(struct panthor_vgpu *vgpu)
+{
+	if (!vgpu->as[0].transtab)
+		return;
+
+	uint32_t base = VGPU_FW_SHARED_VA;
+	/* Global control interface at offset 0x0000 */
+	if (!vgpu_as0_write32_unlocked(vgpu, base + 0x00, VGPU_FW_IFACE_VER_1_1_0))
+		return;
+	vgpu_as0_write32_unlocked(vgpu, base + 0x04, 0U); /* features */
+	vgpu_as0_write32_unlocked(vgpu, base + 0x08, base + VGPU_FW_GLB_INPUT_OFF);
+	vgpu_as0_write32_unlocked(vgpu, base + 0x0C, base + VGPU_FW_GLB_OUTPUT_OFF);
+	vgpu_as0_write32_unlocked(vgpu, base + 0x10, VGPU_FW_CSG_COUNT);
+	vgpu_as0_write32_unlocked(vgpu, base + 0x14, VGPU_FW_CSG_STRIDE);
+	vgpu_as0_write32_unlocked(vgpu, base + 0x18, 0x1000U); /* perfcnt_size */
+	vgpu_as0_write32_unlocked(vgpu, base + 0x1C, 0U);      /* instr_features */
+
+	/* Reset global input/output ack state */
+	vgpu_as0_write32_unlocked(vgpu, base + VGPU_FW_GLB_OUTPUT_OFF + 0x00, 0U);
+	vgpu_as0_write32_unlocked(vgpu, base + VGPU_FW_GLB_OUTPUT_OFF + 0x08, 0U);
+	vgpu_as0_write32_unlocked(vgpu, base + VGPU_FW_GLB_OUTPUT_OFF + 0x10, 0U);
+
+	for (uint32_t g = 0; g < VGPU_FW_CSG_COUNT; g++) {
+		uint32_t csg_ctrl = base + VGPU_FW_CSG_CTRL_OFF + g * VGPU_FW_CSG_STRIDE;
+		uint32_t csg_in   = base + VGPU_FW_CSG_IO_BASE + g * 0x200U;
+		uint32_t csg_out  = csg_in + 0x100U;
+		vgpu_as0_write32_unlocked(vgpu, csg_ctrl + 0x00, 0U); /* features */
+		vgpu_as0_write32_unlocked(vgpu, csg_ctrl + 0x04, csg_in);
+		vgpu_as0_write32_unlocked(vgpu, csg_ctrl + 0x08, csg_out);
+		vgpu_as0_write32_unlocked(vgpu, csg_ctrl + 0x0C, 4096U); /* suspend_size */
+		vgpu_as0_write32_unlocked(vgpu, csg_ctrl + 0x10, 4096U); /* protm_suspend_size */
+		vgpu_as0_write32_unlocked(vgpu, csg_ctrl + 0x14, VGPU_FW_CS_PER_CSG);
+		vgpu_as0_write32_unlocked(vgpu, csg_ctrl + 0x18, VGPU_FW_CS_STRIDE);
+
+		for (uint32_t s = 0; s < VGPU_FW_CS_PER_CSG; s++) {
+			uint32_t cs_ctrl = csg_ctrl + VGPU_FW_CS_CTRL_OFF + s * VGPU_FW_CS_STRIDE;
+			uint32_t cs_in   = base + VGPU_FW_CS_IO_BASE + (g * VGPU_FW_CS_PER_CSG + s) * 0x200U;
+			uint32_t cs_out  = cs_in + 0x100U;
+			/* 96 work regs (95), 8 scoreboards, COMPUTE|FRAGMENT|TILER */
+			uint32_t cs_feat = 95U | (8U << 8) | (1U << 16) | (1U << 17) | (1U << 18);
+			vgpu_as0_write32_unlocked(vgpu, cs_ctrl + 0x00, cs_feat);
+			vgpu_as0_write32_unlocked(vgpu, cs_ctrl + 0x04, cs_in);
+			vgpu_as0_write32_unlocked(vgpu, cs_ctrl + 0x08, cs_out);
+		}
+	}
+}
+
+static void vgpu_mcu_handle_glb_doorbell_unlocked(struct panthor_vgpu *vgpu)
+{
+	if (!vgpu->as[0].transtab)
+		return;
+	uint32_t base = VGPU_FW_SHARED_VA;
+	uint32_t req = 0, db_req = 0;
+	if (!vgpu_as0_read32_unlocked(vgpu, base + VGPU_FW_GLB_INPUT_OFF + 0x00, &req))
+		return;
+	vgpu_as0_read32_unlocked(vgpu, base + VGPU_FW_GLB_INPUT_OFF + 0x08, &db_req);
+
+	/* Acknowledge global requests (GLB_CFG_ALLOC_EN, timers, GLB_PING, GLB_HALT, GLB_IDLE_EN). */
+	vgpu_as0_write32_unlocked(vgpu, base + VGPU_FW_GLB_OUTPUT_OFF + 0x00, req);
+	vgpu_as0_write32_unlocked(vgpu, base + VGPU_FW_GLB_OUTPUT_OFF + 0x08, db_req);
+
+	if (req & 1U /* GLB_HALT */) {
+		vgpu_as0_write32_unlocked(vgpu, base + VGPU_FW_GLB_OUTPUT_OFF + 0x10, 0U);
+		vgpu->mcu_status = 2U; /* MCU_STATUS_HALT */
+	}
+
+	/* Acknowledge any pending CSG/CS requests across all virtual CSG slots. */
+	for (uint32_t g = 0; g < VGPU_FW_CSG_COUNT; g++) {
+		uint32_t csg_in  = base + VGPU_FW_CSG_IO_BASE + g * 0x200U;
+		uint32_t csg_out = csg_in + 0x100U;
+		uint32_t csg_req = 0, csg_db = 0;
+		if (vgpu_as0_read32_unlocked(vgpu, csg_in + 0x00, &csg_req)) {
+			vgpu_as0_write32_unlocked(vgpu, csg_out + 0x00, csg_req);
+		}
+		if (vgpu_as0_read32_unlocked(vgpu, csg_in + 0x08, &csg_db)) {
+			vgpu_as0_write32_unlocked(vgpu, csg_out + 0x08, csg_db);
+		}
+		for (uint32_t s = 0; s < VGPU_FW_CS_PER_CSG; s++) {
+			uint32_t cs_in  = base + VGPU_FW_CS_IO_BASE + (g * VGPU_FW_CS_PER_CSG + s) * 0x200U;
+			uint32_t cs_out = cs_in + 0x100U;
+			uint32_t cs_req = 0;
+			if (vgpu_as0_read32_unlocked(vgpu, cs_in + 0x00, &cs_req)) {
+				vgpu_as0_write32_unlocked(vgpu, cs_out + 0x00, cs_req);
+			}
+		}
+	}
+
+	emit_equiv(vgpu, MALI_EQ_CSG_CONFIG, 0, req, db_req, 0, 0);
+	raise_irq_unlocked(vgpu, PANTHOR_IRQ_JOB, (1U << 31));
+}
+
 static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 {
 	struct panthor_vgpu *vgpu = (struct panthor_vgpu *)ctx;
@@ -573,7 +702,9 @@ static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 		uint32_t db_id = (reg - REG_CSF_DOORBELL_BASE) >> 16;
 		vgpu->stats.doorbells_rung++;
 		emit_equiv(vgpu, MALI_EQ_CS_KICK, db_id, val, 0, 0, 0);
-		if (db_id >= 1 && db_id < PANTHOR_VGPU_MAX_DOORBELLS &&
+		if (db_id == 0) {
+			vgpu_mcu_handle_glb_doorbell_unlocked(vgpu);
+		} else if (db_id >= 1 && db_id < PANTHOR_VGPU_MAX_DOORBELLS &&
 		    vgpu->cs_rings[db_id].attached) {
 			vgpu->mcu_pending_dbs |= (1U << db_id);
 			pthread_cond_signal(&vgpu->mcu_cond);
@@ -598,6 +729,10 @@ static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 		break;
 	case REG_JOB_INT_MASK:
 		vgpu->irqs[PANTHOR_IRQ_JOB].mask = val;
+		if (vgpu->irqs[PANTHOR_IRQ_JOB].rawstat & val) {
+			vgpu->irq_pending_lines |= (1U << PANTHOR_IRQ_JOB);
+			pthread_cond_signal(&vgpu->irq_cond);
+		}
 		break;
 	case REG_MMU_INT_CLEAR:
 		vgpu->irqs[PANTHOR_IRQ_MMU].rawstat &= ~val;
@@ -634,6 +769,7 @@ static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 	case REG_MCU_CONTROL:
 		vgpu->mcu_control = val;
 		if (val == 2U /* MCU_CONTROL_AUTO */ || val == 1U) {
+			vgpu_mcu_init_shared_ifaces_unlocked(vgpu);
 			vgpu->mcu_status = 1U; /* MCU_STATUS_ENABLED */
 			vgpu->stats.mcu_boots++;
 			raise_irq_unlocked(vgpu, PANTHOR_IRQ_JOB, (1U << 31));

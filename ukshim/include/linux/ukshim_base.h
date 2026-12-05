@@ -126,6 +126,9 @@ typedef uint64_t pgprot_t;
 #endif
 
 #define SZ_4K   0x00001000UL
+#define SZ_8K   0x00002000UL
+#define SZ_128K 0x00020000UL
+#define SZ_8M   0x00800000UL
 #define SZ_16K  0x00004000UL
 #define SZ_64K  0x00010000UL
 #define SZ_1M   0x00100000UL
@@ -151,6 +154,7 @@ typedef uint64_t pgprot_t;
 
 /* Common macros */
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+#define container_of_const(ptr, type, member) container_of(ptr, type, member)
 #define container_of(ptr, type, member) ({                      \
 	void *__mptr = (void *)(ptr);                           \
 	((type *)(__mptr - offsetof(type, member))); })
@@ -1041,6 +1045,145 @@ static inline struct folio *virt_to_folio(const void *va)
 	memset(&tmp, 0, sizeof(tmp));
 	return &tmp;
 }
+
+
+#define TASK_COMM_LEN 16
+#define SZ_256M 0x10000000UL
+#define SLAB_HWCACHE_ALIGN 0U
+#define VM_MAP 0x00000004UL
+#define PAGE_KERNEL ((pgprot_t)0)
+
+struct task_struct {
+	char comm[TASK_COMM_LEN];
+	pid_t pid;
+	pid_t tgid;
+};
+static inline struct task_struct *ukshim_current(void)
+{
+	static __thread struct task_struct t = { .comm = "panthor_emu", .pid = 1, .tgid = 1 };
+	return &t;
+}
+#define current ukshim_current()
+
+struct kmem_cache;
+struct kmem_cache *kmem_cache_create(const char *name, unsigned int size,
+				     unsigned int align, unsigned int flags,
+				     void (*ctor)(void *));
+void kmem_cache_destroy(struct kmem_cache *s);
+void *kmem_cache_alloc(struct kmem_cache *s, gfp_t gfp);
+void kmem_cache_free(struct kmem_cache *s, void *x);
+static inline void *kmem_cache_zalloc(struct kmem_cache *s, gfp_t gfp)
+{
+	return kmem_cache_alloc(s, gfp | __GFP_ZERO);
+}
+
+
+#define MAX_SCHEDULE_TIMEOUT LONG_MAX
+#define WQ_UNBOUND (1U << 1)
+#define WQ_HIGHPRI (1U << 4)
+static inline struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned int flags, int max_active, ...)
+{
+	(void)flags; (void)max_active;
+	struct workqueue_struct *wq = (struct workqueue_struct *)calloc(1, sizeof(*wq));
+	if (wq && fmt)
+		snprintf(wq->name, sizeof(wq->name), "%s", fmt);
+	return wq;
+}
+static inline struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags, ...)
+{
+	return alloc_workqueue(fmt, flags, 1);
+}
+static inline void destroy_workqueue(struct workqueue_struct *wq) { free(wq); }
+static inline bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay)
+{
+	(void)wq; (void)dwork; (void)delay;
+	return false;
+}
+static inline bool cancel_delayed_work_sync(struct delayed_work *dwork) { (void)dwork; return false; }
+static inline bool flush_work(struct work_struct *work) { (void)work; return false; }
+
+
+/* Complete inline helpers for unmodified panthor_mmu.c, panthor_fw.c, panthor_heap.c */
+#define const_ilog2(n) ilog2(n)
+#define kzalloc_objs(obj, nr, ...) ((typeof(&(obj)))kcalloc((nr), sizeof(obj), GFP_KERNEL))
+#define kmemleak_ignore(ptr) do { (void)(ptr); } while (0)
+#define TASK_SIZE_OF(tsk) ((void)(tsk), (1ULL << 48))
+#define min_not_zero(x, y) ({ typeof(x) __x = (x); typeof(y) __y = (y); __x == 0 ? __y : (__y == 0 ? __x : min(__x, __y)); })
+#define range_overflows(first, size, max_v) ({ 	u64 __end; 	check_add_overflow((u64)(first), (u64)(size), &__end) || __end > (u64)(max_v); })
+
+static inline unsigned long rounddown_pow_of_two(unsigned long n)
+{
+	if (n == 0)
+		return 0;
+	return 1UL << __fls(n);
+}
+
+static inline void clear_bit(int nr, volatile unsigned long *addr)
+{
+	__atomic_fetch_and(&addr[nr / BITS_PER_LONG], ~(1UL << (nr % BITS_PER_LONG)), __ATOMIC_SEQ_CST);
+}
+
+static inline void atomic_sub(int i, atomic_t *v)
+{
+	(void)__atomic_sub_fetch(&v->counter, i, __ATOMIC_SEQ_CST);
+}
+
+static inline bool mutex_trylock(struct mutex *m)
+{
+	return pthread_mutex_trylock(&m->lock) == 0;
+}
+
+static inline bool refcount_dec_and_mutex_lock(refcount_t *r, struct mutex *lock)
+{
+	if (refcount_dec_and_test(r)) {
+		mutex_lock(lock);
+		return true;
+	}
+	return false;
+}
+
+static inline void list_splice_init(struct list_head *list, struct list_head *head)
+{
+	if (!list_empty(list)) {
+		__list_splice(list, head, head->next);
+		INIT_LIST_HEAD(list);
+	}
+}
+
+static inline void list_splice_tail(const struct list_head *list, struct list_head *head)
+{
+	if (!list_empty(list))
+		__list_splice(list, head->prev, head);
+}
+
+static inline unsigned long clk_get_rate(void *clk)
+{
+	(void)clk;
+	return 24000000UL;
+}
+
+static inline bool disable_delayed_work_sync(struct delayed_work *dwork)
+{
+	(void)dwork;
+	return false;
+}
+
+static inline bool dma_fence_begin_signalling(void) { return false; }
+static inline void dma_fence_end_signalling(bool cookie) { (void)cookie; }
+
+static inline struct folio *page_folio(struct page *pg)
+{
+	return virt_to_folio(pg ? pg->host_va : NULL);
+}
+
+static inline size_t folio_size(const struct folio *f)
+{
+	(void)f;
+	return PAGE_SIZE;
+}
+
+int kmem_cache_alloc_bulk(struct kmem_cache *s, gfp_t flags, size_t size, void **p);
+void kmem_cache_free_bulk(struct kmem_cache *s, size_t size, void **p);
 
 #include "linux/cleanup.h"
 

@@ -7,6 +7,8 @@
 #define UKSHIM_DRM_BASE_H
 
 #include "linux/ukshim_base.h"
+#include "linux/xarray.h"
+#include "linux/scatterlist.h"
 
 struct drm_driver;
 struct drm_device {
@@ -17,6 +19,15 @@ struct drm_device {
 
 struct drm_file {
 	void *driver_priv;
+	u64 client_id;
+};
+
+struct drm_memory_stats {
+	u64 shared;
+	u64 private;
+	u64 resident;
+	u64 purgeable;
+	u64 active;
 };
 
 struct drm_printer {
@@ -97,6 +108,9 @@ struct drm_gem_object {
 	const struct drm_gem_object_funcs *funcs;
 	struct dma_resv *resv;
 	struct dma_resv _resv;
+	u64 mmap_offset;
+	void *ukshim_backing;
+	struct { u64 vm_offset; } vma_node;
 	struct {
 		struct list_head list;
 		struct mutex lock;
@@ -157,5 +171,54 @@ static inline void drm_gem_object_release(struct drm_gem_object *obj)
 	if (obj && obj->resv == &obj->_resv)
 		dma_resv_fini(&obj->_resv);
 }
+
+
+struct sg_table;
+struct drm_vma_offset_node {
+	u64 vm_offset;
+};
+int drm_gem_object_init(struct drm_device *dev, struct drm_gem_object *obj, size_t size);
+int drm_gem_create_mmap_offset(struct drm_gem_object *obj);
+u64 drm_vma_node_offset_addr(struct drm_vma_offset_node *node);
+struct page **drm_gem_get_pages(struct drm_gem_object *obj);
+void drm_gem_put_pages(struct drm_gem_object *obj, struct page **pages, bool dirty, bool accessed);
+void *vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t prot);
+void vunmap(const void *addr);
+struct sg_table *drm_prime_pages_to_sg(struct drm_device *dev, struct page **pages, unsigned int nr_pages);
+
+
+struct dma_buf;
+struct dma_buf_attachment;
+struct iosys_map;
+
+static inline void *drmm_kmalloc(struct drm_device *dev, size_t size, gfp_t gfp)
+{
+	(void)dev;
+	return kmalloc(size, gfp);
+}
+
+static inline void dma_sync_sgtable_for_device(struct device *dev, struct sg_table *sgt,
+					       enum dma_data_direction dir)
+{
+	(void)dev; (void)sgt; (void)dir;
+}
+
+static inline void drm_gem_lru_move_tail_locked(struct drm_gem_lru *lru, struct drm_gem_object *obj)
+{
+	(void)lru; (void)obj;
+}
+
+static inline unsigned long drm_gem_lru_scan(struct drm_device *dev, struct drm_gem_lru *lru,
+					     unsigned long nr_to_scan,
+					     unsigned long *remaining,
+					     bool (*shrink)(struct drm_gem_object *obj))
+{
+	(void)dev; (void)lru; (void)nr_to_scan; (void)remaining; (void)shrink;
+	return 0;
+}
+
+int drm_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map);
+void drm_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map);
+struct drm_gem_object *drm_gem_object_lookup(struct drm_file *filp, u32 handle);
 
 #endif /* UKSHIM_DRM_BASE_H */

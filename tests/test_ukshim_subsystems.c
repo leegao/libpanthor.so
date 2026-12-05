@@ -1,0 +1,187 @@
+/* SPDX-License-Identifier: MIT */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "panthor_vgpu.h"
+#include "lifted_csffw.h"
+#include <linux/xarray.h>
+#include <linux/dma-fence.h>
+#include <linux/scatterlist.h>
+#include <linux/iosys-map.h>
+#include <drm/drm_gem.h>
+#include <drm/gpu_scheduler.h>
+
+#define CHECK(cond) do { \
+	if (!(cond)) { \
+		fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+		return 1; \
+	} \
+} while (0)
+
+struct test_cb_state {
+	int fired;
+};
+
+static void test_fence_cb(struct dma_fence *f, struct dma_fence_cb *cb)
+{
+	(void)f;
+	struct test_cb_state *st = (struct test_cb_state *)((char *)cb - offsetof(struct test_cb_state, fired));
+	(void)st;
+}
+
+struct test_fence_cb_wrap {
+	struct dma_fence_cb cb;
+	int fired;
+};
+
+static void test_fence_cb_fn(struct dma_fence *f, struct dma_fence_cb *cb)
+{
+	(void)f;
+	struct test_fence_cb_wrap *w = container_of(cb, struct test_fence_cb_wrap, cb);
+	w->fired++;
+}
+
+static int g_run_job_count = 0;
+
+static struct dma_fence *test_sched_run_job(struct drm_sched_job *job)
+{
+	(void)job;
+	g_run_job_count++;
+	return NULL;
+}
+
+static const struct drm_sched_backend_ops test_sched_ops = {
+	.run_job = test_sched_run_job,
+};
+
+static int test_xarray(void)
+{
+	struct xarray xa;
+	xa_init_flags(&xa, XA_FLAGS_ALLOC1);
+
+	u32 id1 = 0, id2 = 0, id3 = 0;
+	int v1 = 101, v2 = 202, v3 = 303;
+	CHECK(xa_alloc(&xa, &id1, &v1, XA_LIMIT(1, 16), GFP_KERNEL) == 0);
+	CHECK(xa_alloc(&xa, &id2, &v2, XA_LIMIT(1, 16), GFP_KERNEL) == 0);
+	CHECK(xa_alloc(&xa, &id3, &v3, XA_LIMIT(1, 16), GFP_KERNEL) == 0);
+	CHECK(id1 == 1 && id2 == 2 && id3 == 3);
+	CHECK(xa_load(&xa, id2) == &v2);
+
+	CHECK(xa_erase(&xa, id2) == &v2);
+	CHECK(xa_load(&xa, id2) == NULL);
+
+	unsigned long idx;
+	void *entry;
+	int sum = 0;
+	xa_for_each(&xa, idx, entry) {
+		sum += *(int *)entry;
+	}
+	CHECK(sum == 404);
+	xa_destroy(&xa);
+	return 0;
+}
+
+static int test_dma_fence_and_sched(void)
+{
+	spinlock_t lock;
+	spin_lock_init(&lock);
+
+	struct dma_fence *f = (struct dma_fence *)kzalloc(sizeof(*f), GFP_KERNEL);
+	CHECK(f != NULL);
+	dma_fence_init(f, NULL, &lock, dma_fence_context_alloc(1), 1);
+	CHECK(!dma_fence_is_signaled(f));
+
+	struct test_fence_cb_wrap cbw;
+	memset(&cbw, 0, sizeof(cbw));
+	CHECK(dma_fence_add_callback(f, &cbw.cb, test_fence_cb_fn) == 0);
+	CHECK(cbw.fired == 0);
+
+	CHECK(dma_fence_signal(f) == 0);
+	CHECK(dma_fence_is_signaled(f));
+	CHECK(cbw.fired == 1);
+	CHECK(dma_fence_wait_timeout(f, false, 10) > 0);
+	dma_fence_put(f);
+
+	struct drm_gpu_scheduler sched;
+	struct drm_sched_init_args args;
+	memset(&args, 0, sizeof(args));
+	args.ops = &test_sched_ops;
+	args.num_rqs = 1;
+	args.credit_limit = 8;
+	CHECK(drm_sched_init(&sched, &args) == 0);
+
+	struct drm_gpu_scheduler *sched_list[1] = { &sched };
+	struct drm_sched_entity entity;
+	CHECK(drm_sched_entity_init(&entity, DRM_SCHED_PRIORITY_NORMAL, sched_list, 1, NULL) == 0);
+
+	struct drm_sched_job job;
+	memset(&job, 0, sizeof(job));
+	CHECK(drm_sched_job_init(&job, &entity, 1, NULL, 0) == 0);
+	drm_sched_job_arm(&job);
+	g_run_job_count = 0;
+	drm_sched_entity_push_job(&job);
+	CHECK(g_run_job_count == 1);
+	CHECK(dma_fence_is_signaled(&job.s_fence->finished));
+	drm_sched_job_cleanup(&job);
+	drm_sched_entity_destroy(&entity);
+	drm_sched_fini(&sched);
+	return 0;
+}
+
+static int test_gem_memfd_and_csffw_a13(void)
+{
+	struct panthor_vgpu *vgpu = panthor_vgpu_create(PANTHOR_PROFILE_RK3588_G610,
+							PANTHOR_TEST_FW_DIR, NULL);
+	CHECK(vgpu != NULL);
+	panthor_host_abi_set(panthor_vgpu_get_abi(vgpu));
+
+	struct drm_device dev;
+	memset(&dev, 0, sizeof(dev));
+	struct drm_gem_object obj;
+	memset(&obj, 0, sizeof(obj));
+	drm_gem_object_init(&dev, &obj, 8192);
+
+	struct page **pages = drm_gem_get_pages(&obj);
+	CHECK(!IS_ERR_OR_NULL(pages));
+	void *kmap = vmap(pages, 2, 0, 0);
+	CHECK(kmap != NULL);
+	uint32_t *words = (uint32_t *)kmap;
+	words[0] = 0xCAFEBABEU;
+	words[1024] = 0xDEADBEEFU;
+
+	struct sg_table *sgt = drm_prime_pages_to_sg(&dev, pages, 2);
+	CHECK(!IS_ERR_OR_NULL(sgt));
+	CHECK(sgt->nents == 2);
+	CHECK(sg_dma_address(&sgt->sgl[0]) != 0);
+	CHECK(sg_dma_address(&sgt->sgl[1]) == sg_dma_address(&sgt->sgl[0]) + 4096);
+
+	sg_free_table(sgt);
+	kfree(sgt);
+	vunmap(kmap);
+	drm_gem_put_pages(&obj, pages, false, false);
+	drm_gem_object_release(&obj);
+
+	/* Audit A-13: Verify lifted_csffw.c parses real Panthor arch10.8 mali_csffw.bin */
+	char fw_path[512];
+	snprintf(fw_path, sizeof(fw_path), "%s/mali_csffw.bin", PANTHOR_TEST_FW_DIR);
+	struct csffw_parsed_image info;
+	CHECK(csffw_parse_binary_file(fw_path, &info));
+	CHECK(info.valid);
+	CHECK(info.hdr_size == 960);
+	CHECK(info.file_size == 0x43000);
+	CHECK(info.num_iface_sections >= 1);
+
+	panthor_vgpu_destroy(vgpu);
+	return 0;
+}
+
+int main(void)
+{
+	CHECK(test_xarray() == 0);
+	CHECK(test_dma_fence_and_sched() == 0);
+	CHECK(test_gem_memfd_and_csffw_a13() == 0);
+	printf("test_ukshim_subsystems: PASS (xarray, dma_fence, drm_sched, gem_memfd, csffw_A13)\n");
+	return 0;
+}
