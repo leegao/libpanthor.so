@@ -1,0 +1,79 @@
+cmake_minimum_required(VERSION 3.20)
+project(panthor_lifted C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_EXTENSIONS ON)
+enable_testing()
+
+set(PANTHOR_KERNEL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset")
+set(PANTHOR_DRV_DIR "${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/panthor")
+set(CSF_EMU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/csf_emu")
+
+# Target 1: Pure userspace host runtime + Virtual GPU + Lifted CSF FW (csf_emu)
+# Strictly isolated from kernel_subset/include to avoid glibc/kernel header collisions.
+add_library(panthor_host_runtime STATIC
+    ukshim/src/ukshim_phys_arena.c
+    src/panthor_vgpu.c
+    ${CSF_EMU_DIR}/lifted_csffw.c
+)
+target_include_directories(panthor_host_runtime
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CSF_EMU_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include
+)
+target_compile_options(panthor_host_runtime PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
+)
+target_link_libraries(panthor_host_runtime PUBLIC pthread)
+
+# Target 2: Unmodified upstream kernel & DRM C sources compiled for x86-64 userspace
+add_library(panthor_kernel_lifted STATIC
+    ukshim/src/ukshim_core.c
+    ${PANTHOR_KERNEL_ROOT}/lib/rbtree.c
+    ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_mm.c
+    ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_exec.c
+    ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_gpuvm.c
+    ${PANTHOR_KERNEL_ROOT}/drivers/iommu/io-pgtable-arm.c
+    ${PANTHOR_DRV_DIR}/panthor_hw.c
+    ${PANTHOR_DRV_DIR}/panthor_gpu.c
+    ${PANTHOR_DRV_DIR}/panthor_pwr.c
+)
+target_include_directories(panthor_kernel_lifted
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include
+        ${PANTHOR_KERNEL_ROOT}/include
+        ${PANTHOR_KERNEL_ROOT}/include/uapi
+        ${PANTHOR_KERNEL_ROOT}/drivers/iommu
+        ${PANTHOR_DRV_DIR}
+)
+target_compile_options(panthor_kernel_lifted PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
+    -Wno-missing-field-initializers -Wno-pointer-arith -Wno-unused-function
+)
+target_link_libraries(panthor_kernel_lifted PUBLIC panthor_host_runtime)
+
+# Aggregate interface target
+add_library(panthor_lifted INTERFACE)
+target_link_libraries(panthor_lifted INTERFACE panthor_kernel_lifted panthor_host_runtime)
+
+add_executable(test_uapi_audit tests/test_uapi_audit.c)
+target_link_libraries(test_uapi_audit PRIVATE panthor_lifted)
+add_test(NAME test_uapi_audit COMMAND test_uapi_audit)
+
+add_executable(test_lpae_pgtable tests/test_lpae_pgtable.c)
+target_link_libraries(test_lpae_pgtable PRIVATE panthor_lifted)
+add_test(NAME test_lpae_pgtable COMMAND test_lpae_pgtable)
+
+add_executable(test_panthor_hw_boot tests/test_panthor_hw_boot.c)
+target_link_libraries(test_panthor_hw_boot PRIVATE panthor_lifted)
+add_test(NAME test_panthor_hw_boot COMMAND test_panthor_hw_boot)
+
+add_executable(test_drm_gpuvm_lpae tests/test_drm_gpuvm_lpae.c)
+target_link_libraries(test_drm_gpuvm_lpae PRIVATE panthor_lifted)
+add_test(NAME test_drm_gpuvm_lpae COMMAND test_drm_gpuvm_lpae)
+
+add_executable(test_csf_emu_async_lpae tests/test_csf_emu_async_lpae.c)
+target_link_libraries(test_csf_emu_async_lpae PRIVATE panthor_lifted)
+add_test(NAME test_csf_emu_async_lpae COMMAND test_csf_emu_async_lpae)

@@ -1,0 +1,233 @@
+/* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
+#include "linux/ukshim_phys_arena.h"
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+/*
+ * Two-tier Guest-Physical Arena:
+ *  1. A contiguous 256 MiB anonymous reservation for fast O(1) page-table and
+ *     kernel page allocations (`gpa = UKSHIM_GPA_BASE + (va - arena_base)`).
+ *  2. An external mapping table for memfd-backed GEM BOs whose host VA lives
+ *     outside the slab arena, assigned non-overlapping GPAs above the slab.
+ */
+#define SLAB_ARENA_BYTES (256ULL * 1024ULL * 1024ULL)
+#define SLAB_ARENA_PAGES (SLAB_ARENA_BYTES >> UKSHIM_PAGE_SHIFT)
+#define MAX_EXT_REGIONS  4096
+
+struct ext_region {
+	bool in_use;
+	uint64_t gpa;
+	uint8_t *host_va;
+	size_t size;
+};
+
+static pthread_mutex_t g_arena_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_slab_base = NULL;
+static uint8_t g_slab_bitmap[SLAB_ARENA_PAGES / 8];
+static uint64_t g_next_ext_gpa = UKSHIM_GPA_BASE + SLAB_ARENA_BYTES;
+static struct ext_region g_ext_regions[MAX_EXT_REGIONS];
+
+static bool bitmap_test(size_t bit)
+{
+	return (g_slab_bitmap[bit >> 3] & (1U << (bit & 7))) != 0;
+}
+
+static void bitmap_set(size_t bit)
+{
+	g_slab_bitmap[bit >> 3] |= (uint8_t)(1U << (bit & 7));
+}
+
+static void bitmap_clear(size_t bit)
+{
+	g_slab_bitmap[bit >> 3] &= (uint8_t)~(1U << (bit & 7));
+}
+
+static void ensure_init_locked(void)
+{
+	if (g_slab_base)
+		return;
+	void *p = mmap(NULL, SLAB_ARENA_BYTES, PROT_READ | PROT_WRITE,
+		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p != MAP_FAILED)
+		g_slab_base = (uint8_t *)p;
+}
+
+void ukshim_phys_arena_init(void)
+{
+	pthread_mutex_lock(&g_arena_lock);
+	ensure_init_locked();
+	pthread_mutex_unlock(&g_arena_lock);
+}
+
+void ukshim_phys_arena_reset(void)
+{
+	pthread_mutex_lock(&g_arena_lock);
+	memset(g_slab_bitmap, 0, sizeof(g_slab_bitmap));
+	memset(g_ext_regions, 0, sizeof(g_ext_regions));
+	g_next_ext_gpa = UKSHIM_GPA_BASE + SLAB_ARENA_BYTES;
+	pthread_mutex_unlock(&g_arena_lock);
+}
+
+void *ukshim_phys_alloc_pages(size_t nr_pages, uint64_t *out_gpa)
+{
+	if (nr_pages == 0)
+		return NULL;
+
+	pthread_mutex_lock(&g_arena_lock);
+	ensure_init_locked();
+	if (!g_slab_base) {
+		pthread_mutex_unlock(&g_arena_lock);
+		return NULL;
+	}
+
+	/* Align multi-page allocations to power-of-two page boundary for LPAE. */
+	size_t align = 1;
+	while (align < nr_pages)
+		align <<= 1;
+
+	size_t found = SLAB_ARENA_PAGES;
+	for (size_t i = 0; i + nr_pages <= SLAB_ARENA_PAGES; i += align) {
+		bool ok = true;
+		for (size_t j = 0; j < nr_pages; j++) {
+			if (bitmap_test(i + j)) {
+				ok = false;
+				break;
+			}
+		}
+		if (ok) {
+			for (size_t j = 0; j < nr_pages; j++)
+				bitmap_set(i + j);
+			found = i;
+			break;
+		}
+	}
+
+	if (found == SLAB_ARENA_PAGES) {
+		pthread_mutex_unlock(&g_arena_lock);
+		return NULL;
+	}
+
+	uint64_t offset = (uint64_t)found << UKSHIM_PAGE_SHIFT;
+	uint8_t *va = g_slab_base + offset;
+	memset(va, 0, nr_pages << UKSHIM_PAGE_SHIFT);
+	if (out_gpa)
+		*out_gpa = UKSHIM_GPA_BASE + offset;
+
+	pthread_mutex_unlock(&g_arena_lock);
+	return va;
+}
+
+void ukshim_phys_free_pages(void *host_va, size_t nr_pages)
+{
+	if (!host_va || nr_pages == 0)
+		return;
+
+	pthread_mutex_lock(&g_arena_lock);
+	if (g_slab_base) {
+		uintptr_t addr = (uintptr_t)host_va;
+		uintptr_t base = (uintptr_t)g_slab_base;
+		if (addr >= base && addr < base + SLAB_ARENA_BYTES) {
+			size_t first = (addr - base) >> UKSHIM_PAGE_SHIFT;
+			for (size_t j = 0; j < nr_pages && first + j < SLAB_ARENA_PAGES; j++)
+				bitmap_clear(first + j);
+		}
+	}
+	pthread_mutex_unlock(&g_arena_lock);
+}
+
+uint64_t ukshim_phys_register_external(void *host_va, size_t size)
+{
+	if (!host_va || size == 0)
+		return 0;
+
+	size_t aligned_sz = (size + UKSHIM_PAGE_SIZE - 1) & UKSHIM_PAGE_MASK;
+
+	pthread_mutex_lock(&g_arena_lock);
+	for (size_t i = 0; i < MAX_EXT_REGIONS; i++) {
+		if (!g_ext_regions[i].in_use) {
+			uint64_t gpa = g_next_ext_gpa;
+			g_next_ext_gpa += aligned_sz;
+			g_ext_regions[i].in_use = true;
+			g_ext_regions[i].gpa = gpa;
+			g_ext_regions[i].host_va = (uint8_t *)host_va;
+			g_ext_regions[i].size = aligned_sz;
+			pthread_mutex_unlock(&g_arena_lock);
+			return gpa;
+		}
+	}
+	pthread_mutex_unlock(&g_arena_lock);
+	return 0;
+}
+
+void ukshim_phys_unregister_external(uint64_t gpa, size_t size)
+{
+	(void)size;
+	pthread_mutex_lock(&g_arena_lock);
+	for (size_t i = 0; i < MAX_EXT_REGIONS; i++) {
+		if (g_ext_regions[i].in_use && g_ext_regions[i].gpa == gpa) {
+			g_ext_regions[i].in_use = false;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_arena_lock);
+}
+
+uint64_t ukshim_virt_to_phys(const void *host_va)
+{
+	if (!host_va)
+		return 0;
+
+	uintptr_t addr = (uintptr_t)host_va;
+
+	pthread_mutex_lock(&g_arena_lock);
+	if (g_slab_base) {
+		uintptr_t base = (uintptr_t)g_slab_base;
+		if (addr >= base && addr < base + SLAB_ARENA_BYTES) {
+			uint64_t gpa = UKSHIM_GPA_BASE + (uint64_t)(addr - base);
+			pthread_mutex_unlock(&g_arena_lock);
+			return gpa;
+		}
+	}
+	for (size_t i = 0; i < MAX_EXT_REGIONS; i++) {
+		if (!g_ext_regions[i].in_use)
+			continue;
+		uintptr_t rbase = (uintptr_t)g_ext_regions[i].host_va;
+		if (addr >= rbase && addr < rbase + g_ext_regions[i].size) {
+			uint64_t gpa = g_ext_regions[i].gpa + (uint64_t)(addr - rbase);
+			pthread_mutex_unlock(&g_arena_lock);
+			return gpa;
+		}
+	}
+	pthread_mutex_unlock(&g_arena_lock);
+	return 0;
+}
+
+void *ukshim_phys_to_virt(uint64_t gpa)
+{
+	if (gpa < UKSHIM_GPA_BASE)
+		return NULL;
+
+	pthread_mutex_lock(&g_arena_lock);
+	if (g_slab_base && gpa < UKSHIM_GPA_BASE + SLAB_ARENA_BYTES) {
+		void *va = g_slab_base + (gpa - UKSHIM_GPA_BASE);
+		pthread_mutex_unlock(&g_arena_lock);
+		return va;
+	}
+	for (size_t i = 0; i < MAX_EXT_REGIONS; i++) {
+		if (!g_ext_regions[i].in_use)
+			continue;
+		if (gpa >= g_ext_regions[i].gpa &&
+		    gpa < g_ext_regions[i].gpa + g_ext_regions[i].size) {
+			void *va = g_ext_regions[i].host_va +
+				   (gpa - g_ext_regions[i].gpa);
+			pthread_mutex_unlock(&g_arena_lock);
+			return va;
+		}
+	}
+	pthread_mutex_unlock(&g_arena_lock);
+	return NULL;
+}

@@ -1,0 +1,275 @@
+/* SPDX-License-Identifier: MIT */
+#include "linux/ukshim_base.h"
+#include <linux/io-pgtable.h>
+#include "io-pgtable-arm.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* Synthetic MMIO virtual base address assigned to `ptdev->iomem`. */
+#define UKSHIM_MMIO_BASE_ADDR 0x100000000000ULL
+
+static const struct panthor_host_abi *g_active_abi = NULL;
+struct bus_type platform_bus_type = { .name = "platform" };
+
+void panthor_host_abi_set(const struct panthor_host_abi *abi)
+{
+	g_active_abi = abi;
+}
+
+const struct panthor_host_abi *panthor_host_abi_get(void)
+{
+	return g_active_abi;
+}
+
+void *ukshim_get_mmio_base(void)
+{
+	return (void *)(uintptr_t)UKSHIM_MMIO_BASE_ADDR;
+}
+
+void *ukshim_kmalloc(size_t size, gfp_t flags)
+{
+	void *p = NULL;
+	if (g_active_abi && g_active_abi->os_kmalloc)
+		p = g_active_abi->os_kmalloc(g_active_abi->backend_ctx, size, flags);
+	else
+		p = malloc(size ? size : 1);
+	if (p && (flags & __GFP_ZERO))
+		memset(p, 0, size);
+	return p;
+}
+
+void *ukshim_kzalloc(size_t size, gfp_t flags)
+{
+	return ukshim_kmalloc(size, flags | __GFP_ZERO);
+}
+
+void ukshim_kfree(const void *ptr)
+{
+	if (!ptr)
+		return;
+	if (g_active_abi && g_active_abi->os_kfree)
+		g_active_abi->os_kfree(g_active_abi->backend_ctx, (void *)ptr);
+	else
+		free((void *)ptr);
+}
+
+struct page *ukshim_alloc_pages(gfp_t gfp, unsigned int order)
+{
+	size_t nr_pages = 1UL << order;
+	uint64_t gpa = 0;
+	void *va = NULL;
+
+	if (g_active_abi && g_active_abi->os_alloc_phys_pages)
+		va = g_active_abi->os_alloc_phys_pages(g_active_abi->backend_ctx,
+						       nr_pages, &gpa);
+	else
+		va = ukshim_phys_alloc_pages(nr_pages, &gpa);
+
+	if (!va)
+		return NULL;
+	if (gfp & __GFP_ZERO)
+		memset(va, 0, nr_pages << PAGE_SHIFT);
+
+	struct page *pg = (struct page *)calloc(1, sizeof(*pg));
+	if (!pg) {
+		if (g_active_abi && g_active_abi->os_free_phys_pages)
+			g_active_abi->os_free_phys_pages(g_active_abi->backend_ctx,
+							 va, nr_pages);
+		else
+			ukshim_phys_free_pages(va, nr_pages);
+		return NULL;
+	}
+	pg->host_va = va;
+	pg->gpa = gpa;
+	pg->order = order;
+	return pg;
+}
+
+void ukshim_free_pages(struct page *page, unsigned int order)
+{
+	if (!page)
+		return;
+	size_t nr_pages = 1UL << order;
+	if (g_active_abi && g_active_abi->os_free_phys_pages)
+		g_active_abi->os_free_phys_pages(g_active_abi->backend_ctx,
+						 page->host_va, nr_pages);
+	else
+		ukshim_phys_free_pages(page->host_va, nr_pages);
+	free(page);
+}
+
+u64 ukshim_ktime_get_ns(void)
+{
+	if (g_active_abi && g_active_abi->os_ktime_get_ns)
+		return g_active_abi->os_ktime_get_ns(g_active_abi->backend_ctx);
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (u64)ts.tv_sec * 1000000000ULL + (u64)ts.tv_nsec;
+}
+
+u32 ukshim_mmio_read32(const volatile void __iomem *addr)
+{
+	uintptr_t raw = (uintptr_t)addr;
+	if (raw >= UKSHIM_MMIO_BASE_ADDR && g_active_abi && g_active_abi->hw_mmio_read32) {
+		uint32_t offset = (uint32_t)(raw - UKSHIM_MMIO_BASE_ADDR);
+		return g_active_abi->hw_mmio_read32(g_active_abi->backend_ctx, offset);
+	}
+	return *(const volatile u32 *)addr;
+}
+
+void ukshim_mmio_write32(u32 val, volatile void __iomem *addr)
+{
+	uintptr_t raw = (uintptr_t)addr;
+	if (raw >= UKSHIM_MMIO_BASE_ADDR && g_active_abi && g_active_abi->hw_mmio_write32) {
+		uint32_t offset = (uint32_t)(raw - UKSHIM_MMIO_BASE_ADDR);
+		g_active_abi->hw_mmio_write32(g_active_abi->backend_ctx, offset, val);
+		return;
+	}
+	*(volatile u32 *)addr = val;
+}
+
+int platform_get_irq_byname(struct platform_device *pdev, const char *name)
+{
+	(void)pdev;
+	if (!name)
+		return -ENODEV;
+	if (strcmp(name, "gpu") == 0)
+		return PANTHOR_IRQ_GPU + 1;
+	if (strcmp(name, "mmu") == 0)
+		return PANTHOR_IRQ_MMU + 1;
+	if (strcmp(name, "job") == 0)
+		return PANTHOR_IRQ_JOB + 1;
+	if (strcmp(name, "pwr") == 0)
+		return PANTHOR_IRQ_PWR + 1;
+	return -ENODEV;
+}
+
+int platform_get_irq_byname_optional(struct platform_device *pdev, const char *name)
+{
+	return platform_get_irq_byname(pdev, name);
+}
+
+int devm_request_threaded_irq(struct device *dev, unsigned int irq,
+			      irq_handler_t handler, irq_handler_t thread_fn,
+			      unsigned long irqflags, const char *devname,
+			      void *dev_id)
+{
+	(void)dev; (void)handler; (void)irqflags; (void)devname;
+	if (irq == 0 || irq > PANTHOR_IRQ_COUNT)
+		return -EINVAL;
+	if (g_active_abi && g_active_abi->hw_irq_register) {
+		return g_active_abi->hw_irq_register(
+			g_active_abi->backend_ctx,
+			(enum panthor_irq_line)(irq - 1),
+			(panthor_irq_handler_fn)thread_fn,
+			dev_id);
+	}
+	return 0;
+}
+
+void synchronize_irq(unsigned int irq)
+{
+	(void)irq;
+}
+
+struct device_driver *driver_find(const char *name, const struct bus_type *bus)
+{
+	(void)name; (void)bus;
+	return NULL;
+}
+
+int driver_for_each_device(struct device_driver *drv, struct device *start,
+			   void *data, int (*fn)(struct device *dev, void *data))
+{
+	(void)drv; (void)start; (void)data; (void)fn;
+	return 0;
+}
+
+/*
+ * Wire `alloc_io_pgtable_ops` / `free_io_pgtable_ops` directly to unmodified
+ * `drivers/iommu/io-pgtable-arm.c` (`io_pgtable_arm_64_lpae_s1_init_fns`).
+ */
+struct io_pgtable_ops *alloc_io_pgtable_ops(enum io_pgtable_fmt fmt,
+					    struct io_pgtable_cfg *cfg,
+					    void *cookie)
+{
+	struct io_pgtable *iop = NULL;
+	if (fmt == ARM_64_LPAE_S1)
+		iop = io_pgtable_arm_64_lpae_s1_init_fns.alloc(cfg, cookie);
+	else if (fmt == ARM_MALI_LPAE)
+		iop = io_pgtable_arm_mali_lpae_init_fns.alloc(cfg, cookie);
+	if (!iop)
+		return NULL;
+	iop->fmt = fmt;
+	iop->cookie = cookie;
+	iop->cfg = *cfg;
+	return &iop->ops;
+}
+
+void free_io_pgtable_ops(struct io_pgtable_ops *ops)
+{
+	if (!ops)
+		return;
+	struct io_pgtable *iop = io_pgtable_ops_to_pgtable(ops);
+	if (iop->fmt == ARM_64_LPAE_S1)
+		io_pgtable_arm_64_lpae_s1_init_fns.free(iop);
+	else if (iop->fmt == ARM_MALI_LPAE)
+		io_pgtable_arm_mali_lpae_init_fns.free(iop);
+}
+
+/* Stub for panthor_device_schedule_reset referenced by panthor_gpu.c */
+struct panthor_device;
+void panthor_device_schedule_reset(struct panthor_device *ptdev)
+{
+	(void)ptdev;
+}
+
+const char *panthor_exception_name(struct panthor_device *ptdev, u32 code)
+{
+	(void)ptdev; (void)code;
+	return "PANTHOR_EXCEPTION";
+}
+
+struct ww_class reservation_ww_class = { .name = "reservation_ww_class" };
+
+#include "drm/ukshim_drm_base.h"
+void ukshim_drm_gem_object_free(struct kref *kref)
+{
+	struct drm_gem_object *obj = container_of(kref, struct drm_gem_object, refcount);
+	if (obj->funcs && obj->funcs->free)
+		obj->funcs->free(obj);
+}
+
+/* Linux 6.13+ iommu-pages.h backing routed through ukshim_phys_arena */
+void *iommu_alloc_pages_node_sz(int nid, gfp_t gfp, size_t size)
+{
+	(void)nid;
+	size_t nr = (size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	if (nr == 0)
+		nr = 1;
+	uint64_t gpa = 0;
+	void *va = ukshim_phys_alloc_pages(nr, &gpa);
+	if (va && (gfp & __GFP_ZERO))
+		memset(va, 0, nr << PAGE_SHIFT);
+	return va;
+}
+
+void iommu_free_pages(void *virt)
+{
+	if (virt)
+		ukshim_phys_free_pages(virt, 1);
+}
+
+int iommu_pages_start_incoherent(void *virt, struct device *dev)
+{
+	(void)virt; (void)dev;
+	return 0;
+}
+
+void iommu_pages_free_incoherent(void *virt, struct device *dev)
+{
+	(void)dev;
+	iommu_free_pages(virt);
+}

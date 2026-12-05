@@ -1,0 +1,975 @@
+/* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
+#include "panthor_vgpu.h"
+#include "lifted_csffw.h"
+#include "linux/ukshim_phys_arena.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Hardware register offsets (audited against panthor_gpu_regs.h, panthor_mmu_regs.h, panthor_fw_regs.h). */
+#define REG_GPU_ID                0x0000U
+#define REG_GPU_L2_FEATURES       0x0004U
+#define REG_GPU_CORE_FEATURES     0x0008U
+#define REG_GPU_TILER_FEATURES    0x000CU
+#define REG_GPU_MEM_FEATURES      0x0010U
+#define REG_GPU_MMU_FEATURES      0x0014U
+#define REG_GPU_AS_PRESENT        0x0018U
+#define REG_GPU_CSF_ID            0x001CU
+#define REG_GPU_INT_RAWSTAT       0x0020U
+#define REG_GPU_INT_CLEAR         0x0024U
+#define REG_GPU_INT_MASK          0x0028U
+#define REG_GPU_INT_STAT          0x002CU
+#define REG_GPU_CMD               0x0030U
+#define REG_GPU_STATUS            0x0034U
+#define REG_GPU_FEATURES_LO       0x0060U
+#define REG_GPU_FEATURES_HI       0x0064U
+#define REG_GPU_COHERENCY_FEAT    0x0300U
+#define REG_GPU_COHERENCY_ENABLE  0x0304U
+#define REG_GPU_THREAD_MAX_TH     0x00A0U
+#define REG_GPU_THREAD_MAX_WG     0x00A4U
+#define REG_GPU_THREAD_MAX_BAR    0x00A8U
+#define REG_GPU_THREAD_FEATURES   0x00ACU
+#define REG_GPU_SHADER_PRESENT_LO 0x0100U
+#define REG_GPU_SHADER_PRESENT_HI 0x0104U
+#define REG_GPU_TILER_PRESENT_LO  0x0110U
+#define REG_GPU_TILER_PRESENT_HI  0x0114U
+#define REG_GPU_L2_PRESENT_LO     0x0120U
+#define REG_GPU_L2_PRESENT_HI     0x0124U
+#define REG_SHADER_READY_LO       0x0140U
+#define REG_TILER_READY_LO        0x0150U
+#define REG_L2_READY_LO           0x0160U
+#define REG_L2_READY_HI           0x0164U
+#define REG_L2_PWRON_LO           0x01A0U
+#define REG_L2_PWROFF_LO          0x01E0U
+#define REG_L2_PWRTRANS_LO        0x0220U
+
+#define REG_MCU_CONTROL           0x0700U
+#define REG_MCU_STATUS            0x0704U
+#define REG_JOB_INT_RAWSTAT       0x1000U
+#define REG_JOB_INT_CLEAR         0x1004U
+#define REG_JOB_INT_MASK          0x1008U
+#define REG_JOB_INT_STAT          0x100CU
+#define REG_MMU_INT_RAWSTAT       0x2000U
+#define REG_MMU_INT_CLEAR         0x2004U
+#define REG_MMU_INT_MASK          0x2008U
+#define REG_MMU_INT_STAT          0x200CU
+#define REG_MMU_AS_BASE           0x2400U
+#define REG_MMU_AS_END            0x2800U
+#define REG_CSF_LATEST_FLUSH_ID   0x10000U
+#define REG_CSF_DOORBELL_BASE     0x80000U
+
+#define GPU_IRQ_RESET_COMPLETED   (1U << 8)
+#define GPU_IRQ_POWER_CHANGED_ALL (1U << 10)
+#define GPU_IRQ_CLEAN_CACHES_DONE (1U << 17)
+#define GPU_CMD_SOFT_RESET        (1U | (1U << 8))
+#define GPU_CMD_HARD_RESET        (1U | (2U << 8))
+
+struct vgpu_as_state {
+	uint64_t transtab;
+	uint64_t memattr;
+	uint64_t lockaddr;
+	uint64_t transcfg;
+	uint32_t status;
+};
+
+struct vgpu_cs_ring {
+	bool attached;
+	uint32_t as_nr;
+	uint64_t ring_gpu_va;
+	size_t ring_bytes;
+};
+
+struct vgpu_irq_slot {
+	panthor_irq_handler_fn handler;
+	void *data;
+	uint32_t rawstat;
+	uint32_t mask;
+};
+
+struct panthor_vgpu {
+	pthread_mutex_t lock;
+	pthread_cond_t irq_cond;
+	pthread_t irq_thread;
+	bool irq_thread_started;
+	bool irq_stop;
+	uint32_t irq_pending_lines;
+	pthread_cond_t mcu_cond;
+	pthread_t mcu_thread;
+	bool mcu_thread_started;
+	bool mcu_stop;
+	uint32_t mcu_pending_dbs;
+	bool mcu_busy;
+	struct vgpu_cs_ring cs_rings[PANTHOR_VGPU_MAX_DOORBELLS];
+	enum panthor_hw_profile profile;
+	char firmware_dir[512];
+	const struct mali_equiv_sink *equiv;
+	uint64_t equiv_seq;
+
+	struct panthor_host_abi abi;
+	struct panthor_vgpu_stats stats;
+
+	uint32_t gpu_id;
+	uint32_t l2_features;
+	uint32_t tiler_features;
+	uint32_t mem_features;
+	uint32_t mmu_features;
+	uint32_t as_present;
+	uint32_t csf_id;
+	uint64_t gpu_features;
+	uint64_t shader_present;
+	uint64_t tiler_present;
+	uint64_t l2_present;
+	uint64_t l2_ready;
+	uint32_t coherency_features;
+	uint32_t coherency_enable;
+	uint32_t mcu_control;
+	uint32_t mcu_status;
+	uint32_t latest_flush_id;
+
+	struct vgpu_as_state as[PANTHOR_VGPU_MAX_AS];
+	struct vgpu_irq_slot irqs[PANTHOR_IRQ_COUNT];
+};
+
+static uint64_t now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void emit_equiv(struct panthor_vgpu *vgpu, enum mali_equiv_event_kind kind,
+		       uint32_t vm_or_as_id, uint64_t a0, uint64_t a1,
+		       uint64_t a2, uint64_t a3)
+{
+	if (!vgpu->equiv || !vgpu->equiv->emit)
+		return;
+	struct mali_equiv_event ev;
+	memset(&ev, 0, sizeof(ev));
+	ev.seq = ++vgpu->equiv_seq;
+	ev.timestamp_ns = now_ns();
+	ev.kind = kind;
+	ev.vm_or_as_id = vm_or_as_id;
+	ev.arg0 = a0;
+	ev.arg1 = a1;
+	ev.arg2 = a2;
+	ev.arg3 = a3;
+	vgpu->equiv->emit(vgpu->equiv->ctx, &ev);
+}
+
+static void *vgpu_irq_thread_fn(void *arg)
+{
+	struct panthor_vgpu *vgpu = (struct panthor_vgpu *)arg;
+	pthread_mutex_lock(&vgpu->lock);
+	while (!vgpu->irq_stop) {
+		while (!vgpu->irq_stop && vgpu->irq_pending_lines == 0)
+			pthread_cond_wait(&vgpu->irq_cond, &vgpu->lock);
+		if (vgpu->irq_stop)
+			break;
+		uint32_t lines = vgpu->irq_pending_lines;
+		vgpu->irq_pending_lines = 0;
+		for (int i = 0; i < PANTHOR_IRQ_COUNT; i++) {
+			if (!(lines & (1U << i)))
+				continue;
+			if (!(vgpu->irqs[i].rawstat & vgpu->irqs[i].mask))
+				continue;
+			panthor_irq_handler_fn fn = vgpu->irqs[i].handler;
+			void *data = vgpu->irqs[i].data;
+			if (fn) {
+				pthread_mutex_unlock(&vgpu->lock);
+				fn(i + 1, data);
+				pthread_mutex_lock(&vgpu->lock);
+			}
+		}
+	}
+	pthread_mutex_unlock(&vgpu->lock);
+	return NULL;
+}
+
+static void raise_irq_unlocked(struct panthor_vgpu *vgpu,
+			       enum panthor_irq_line line, uint32_t bits)
+{
+	vgpu->irqs[line].rawstat |= bits;
+	uint32_t pending = vgpu->irqs[line].rawstat & vgpu->irqs[line].mask;
+	if (!pending)
+		return;
+	vgpu->stats.irqs_raised++;
+	vgpu->irq_pending_lines |= (1U << (uint32_t)line);
+	pthread_cond_signal(&vgpu->irq_cond);
+}
+
+
+struct vgpu_csf_ctx {
+	struct panthor_vgpu *vgpu;
+	uint32_t as_nr;
+	uint32_t db_id;
+};
+
+static void *vgpu_csf_translate_va_cb(uint64_t gpu_va, size_t len, void *user_data)
+{
+	(void)len;
+	struct vgpu_csf_ctx *c = (struct vgpu_csf_ctx *)user_data;
+	struct panthor_lpae_walk_result w;
+	if (!panthor_vgpu_translate_as(c->vgpu, c->as_nr, gpu_va, &w))
+		return NULL;
+	return w.host_va;
+}
+
+static void vgpu_csf_gpu_run_hook(struct csffw_emu_state *st,
+				  const MaliCsfGpuRunInfo *info,
+				  void *user_data)
+{
+	(void)st;
+	struct vgpu_csf_ctx *c = (struct vgpu_csf_ctx *)user_data;
+	struct panthor_vgpu *vgpu = c->vgpu;
+	struct valhall_shader_desc spd;
+	memset(&spd, 0, sizeof(spd));
+	spd.shader_va = info->spd_va;
+	spd.resources_va = info->srdt_va;
+	spd.workgroup_x = info->wg_x;
+	spd.workgroup_y = info->wg_y;
+	spd.workgroup_z = info->wg_z;
+	spd.flags = info->opcode;
+
+	if (vgpu->abi.isa2spirv_execute_shader)
+		vgpu->abi.isa2spirv_execute_shader(&spd);
+
+	pthread_mutex_lock(&vgpu->lock);
+	vgpu->stats.shaders_executed++;
+	emit_equiv(vgpu, MALI_EQ_SHADER_EXEC, c->as_nr, info->opcode,
+		   info->srdt_va, info->wg_x, info->wg_y);
+	pthread_mutex_unlock(&vgpu->lock);
+}
+
+static void *vgpu_mcu_thread_fn(void *arg)
+{
+	struct panthor_vgpu *vgpu = (struct panthor_vgpu *)arg;
+	pthread_mutex_lock(&vgpu->lock);
+	while (!vgpu->mcu_stop) {
+		while (!vgpu->mcu_stop && vgpu->mcu_pending_dbs == 0)
+			pthread_cond_wait(&vgpu->mcu_cond, &vgpu->lock);
+		if (vgpu->mcu_stop)
+			break;
+		uint32_t dbs = vgpu->mcu_pending_dbs;
+		vgpu->mcu_pending_dbs = 0;
+		vgpu->mcu_busy = true;
+
+		for (uint32_t db = 1; db < PANTHOR_VGPU_MAX_DOORBELLS; db++) {
+			if (!(dbs & (1U << db)))
+				continue;
+			if (!vgpu->cs_rings[db].attached)
+				continue;
+			struct vgpu_cs_ring ring = vgpu->cs_rings[db];
+			pthread_mutex_unlock(&vgpu->lock);
+
+			struct vgpu_csf_ctx ctx = { .vgpu = vgpu, .as_nr = ring.as_nr, .db_id = db };
+			struct csffw_emu_state emu;
+			csffw_emu_state_init(&emu);
+			csffw_emu_set_va_translator(&emu, vgpu_csf_translate_va_cb, &ctx);
+			csffw_emu_set_gpu_run_hook(&emu, vgpu_csf_gpu_run_hook, &ctx);
+			csffw_emu_execute_ring(&emu, ring.ring_gpu_va, ring.ring_bytes, 4096);
+
+			pthread_mutex_lock(&vgpu->lock);
+			vgpu->stats.csf_rings_executed++;
+			vgpu->stats.csf_sync_ops += emu.stats.sync_ops;
+			raise_irq_unlocked(vgpu, PANTHOR_IRQ_JOB, (1U << (db - 1)));
+		}
+
+		vgpu->mcu_busy = false;
+		pthread_cond_broadcast(&vgpu->mcu_cond);
+	}
+	pthread_mutex_unlock(&vgpu->lock);
+	return NULL;
+}
+
+/* Domain 1 implementations */
+static uint64_t vgpu_copy_from_user(void *dst, const void *src, size_t n)
+{
+	memcpy(dst, src, n);
+	return 0;
+}
+
+static uint64_t vgpu_copy_to_user(void *dst, const void *src, size_t n)
+{
+	memcpy(dst, src, n);
+	return 0;
+}
+
+static void *vgpu_kmalloc(void *ctx, size_t size, uint32_t gfp_flags)
+{
+	(void)ctx;
+	void *p = malloc(size ? size : 1);
+	if (p && (gfp_flags & 0x100U))
+		memset(p, 0, size);
+	return p;
+}
+
+static void vgpu_kfree(void *ctx, void *ptr)
+{
+	(void)ctx;
+	free(ptr);
+}
+
+static void *vgpu_alloc_phys_pages(void *ctx, size_t nr_pages, uint64_t *out_gpa)
+{
+	(void)ctx;
+	return ukshim_phys_alloc_pages(nr_pages, out_gpa);
+}
+
+static void vgpu_free_phys_pages(void *ctx, void *host_va, size_t nr_pages)
+{
+	(void)ctx;
+	ukshim_phys_free_pages(host_va, nr_pages);
+}
+
+static uint64_t vgpu_ktime_get_ns(void *ctx)
+{
+	(void)ctx;
+	return now_ns();
+}
+
+static int vgpu_request_firmware(void *ctx, const char *name,
+				 const uint8_t **out_data, size_t *out_size)
+{
+	struct panthor_vgpu *vgpu = (struct panthor_vgpu *)ctx;
+	char path[1024];
+	const char *base = strrchr(name, '/');
+	base = base ? base + 1 : name;
+	snprintf(path, sizeof(path), "%s/%s", vgpu->firmware_dir, base);
+
+	int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -ENOENT;
+	struct stat st;
+	if (fstat(fd, &st) < 0 || st.st_size <= 0) {
+		close(fd);
+		return -EIO;
+	}
+	uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
+	if (!buf) {
+		close(fd);
+		return -ENOMEM;
+	}
+	ssize_t n = read(fd, buf, (size_t)st.st_size);
+	close(fd);
+	if (n != st.st_size) {
+		free(buf);
+		return -EIO;
+	}
+	*out_data = buf;
+	*out_size = (size_t)st.st_size;
+	return 0;
+}
+
+static void vgpu_release_firmware(void *ctx, const uint8_t *data)
+{
+	(void)ctx;
+	free((void *)data);
+}
+
+/* Domain 2 implementations */
+static int vgpu_mem_bo_alloc(void *ctx, size_t size, uint32_t flags,
+			     int *out_memfd, void **out_host_va,
+			     uint64_t *out_gpa)
+{
+	(void)ctx; (void)flags;
+	size_t aligned = (size + UKSHIM_PAGE_SIZE - 1) & UKSHIM_PAGE_MASK;
+	int fd = memfd_create("panthor_bo", MFD_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	if (ftruncate(fd, (off_t)aligned) < 0) {
+		int err = -errno;
+		close(fd);
+		return err;
+	}
+	void *va = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (va == MAP_FAILED) {
+		int err = -errno;
+		close(fd);
+		return err;
+	}
+	uint64_t gpa = ukshim_phys_register_external(va, aligned);
+	if (!gpa) {
+		munmap(va, aligned);
+		close(fd);
+		return -ENOMEM;
+	}
+	*out_memfd = fd;
+	*out_host_va = va;
+	*out_gpa = gpa;
+	return 0;
+}
+
+static void vgpu_mem_bo_free(void *ctx, int memfd, void *host_va, size_t size)
+{
+	(void)ctx;
+	size_t aligned = (size + UKSHIM_PAGE_SIZE - 1) & UKSHIM_PAGE_MASK;
+	if (host_va) {
+		uint64_t gpa = ukshim_virt_to_phys(host_va);
+		if (gpa)
+			ukshim_phys_unregister_external(gpa, aligned);
+		munmap(host_va, aligned);
+	}
+	if (memfd >= 0)
+		close(memfd);
+}
+
+static void vgpu_mmu_as_notify(void *ctx, uint32_t as_nr,
+			       enum panthor_mmu_as_op op,
+			       uint64_t transtab, uint64_t transcfg,
+			       uint64_t memattr, uint64_t lockaddr)
+{
+	struct panthor_vgpu *vgpu = (struct panthor_vgpu *)ctx;
+	if (op == PANTHOR_MMU_AS_UPDATE)
+		vgpu->stats.as_updates++;
+	else if (op == PANTHOR_MMU_AS_FLUSH_PT || op == PANTHOR_MMU_AS_FLUSH_MEM)
+		vgpu->stats.as_flushes++;
+	emit_equiv(vgpu, MALI_EQ_AS_UPDATE, as_nr, (uint64_t)op,
+		   transtab, transcfg, lockaddr);
+	(void)memattr;
+}
+
+/* Domain 3: MMIO read/write & IRQ registration */
+static uint32_t vgpu_mmio_read32(void *ctx, uint32_t reg)
+{
+	struct panthor_vgpu *vgpu = (struct panthor_vgpu *)ctx;
+	uint32_t val = 0;
+
+	pthread_mutex_lock(&vgpu->lock);
+	vgpu->stats.mmio_reads++;
+
+	if (reg >= REG_MMU_AS_BASE && reg < REG_MMU_AS_END) {
+		uint32_t as = (reg - REG_MMU_AS_BASE) >> 6;
+		uint32_t off = (reg - REG_MMU_AS_BASE) & 0x3FU;
+		if (as < PANTHOR_VGPU_MAX_AS) {
+			switch (off) {
+			case 0x00: val = (uint32_t)vgpu->as[as].transtab; break;
+			case 0x04: val = (uint32_t)(vgpu->as[as].transtab >> 32); break;
+			case 0x08: val = (uint32_t)vgpu->as[as].memattr; break;
+			case 0x0C: val = (uint32_t)(vgpu->as[as].memattr >> 32); break;
+			case 0x10: val = (uint32_t)vgpu->as[as].lockaddr; break;
+			case 0x14: val = (uint32_t)(vgpu->as[as].lockaddr >> 32); break;
+			case 0x28: val = vgpu->as[as].status; break;
+			case 0x30: val = (uint32_t)vgpu->as[as].transcfg; break;
+			case 0x34: val = (uint32_t)(vgpu->as[as].transcfg >> 32); break;
+			default: val = 0; break;
+			}
+		}
+		pthread_mutex_unlock(&vgpu->lock);
+		return val;
+	}
+
+	switch (reg) {
+	case REG_GPU_ID:                val = vgpu->gpu_id; break;
+	case REG_GPU_L2_FEATURES:       val = vgpu->l2_features; break;
+	case REG_GPU_CORE_FEATURES:     val = 0; break;
+	case REG_GPU_TILER_FEATURES:    val = vgpu->tiler_features; break;
+	case REG_GPU_MEM_FEATURES:      val = vgpu->mem_features; break;
+	case REG_GPU_MMU_FEATURES:      val = vgpu->mmu_features; break;
+	case REG_GPU_AS_PRESENT:        val = vgpu->as_present; break;
+	case REG_GPU_CSF_ID:            val = vgpu->csf_id; break;
+	case REG_GPU_FEATURES_LO:       val = (uint32_t)vgpu->gpu_features; break;
+	case REG_GPU_FEATURES_HI:       val = (uint32_t)(vgpu->gpu_features >> 32); break;
+	case REG_GPU_THREAD_MAX_TH:     val = 2048U; break;
+	case REG_GPU_THREAD_MAX_WG:     val = 1024U; break;
+	case REG_GPU_THREAD_MAX_BAR:    val = 1024U; break;
+	case REG_GPU_THREAD_FEATURES:   val = 0x0A040400U; break;
+	case REG_GPU_SHADER_PRESENT_LO: val = (uint32_t)vgpu->shader_present; break;
+	case REG_GPU_SHADER_PRESENT_HI: val = (uint32_t)(vgpu->shader_present >> 32); break;
+	case REG_GPU_TILER_PRESENT_LO:  val = (uint32_t)vgpu->tiler_present; break;
+	case REG_GPU_TILER_PRESENT_HI:  val = (uint32_t)(vgpu->tiler_present >> 32); break;
+	case REG_GPU_L2_PRESENT_LO:     val = (uint32_t)vgpu->l2_present; break;
+	case REG_GPU_L2_PRESENT_HI:     val = (uint32_t)(vgpu->l2_present >> 32); break;
+	case REG_SHADER_READY_LO:       val = (uint32_t)vgpu->shader_present; break;
+	case REG_TILER_READY_LO:        val = (uint32_t)vgpu->tiler_present; break;
+	case REG_L2_READY_LO:           val = (uint32_t)vgpu->l2_ready; break;
+	case REG_L2_READY_HI:           val = (uint32_t)(vgpu->l2_ready >> 32); break;
+	case REG_L2_PWRTRANS_LO:        val = 0; break;
+	case REG_GPU_COHERENCY_FEAT:    val = vgpu->coherency_features; break;
+	case REG_GPU_COHERENCY_ENABLE:  val = vgpu->coherency_enable; break;
+	case REG_GPU_INT_RAWSTAT:       val = vgpu->irqs[PANTHOR_IRQ_GPU].rawstat; break;
+	case REG_GPU_INT_MASK:          val = vgpu->irqs[PANTHOR_IRQ_GPU].mask; break;
+	case REG_GPU_INT_STAT:          val = vgpu->irqs[PANTHOR_IRQ_GPU].rawstat & vgpu->irqs[PANTHOR_IRQ_GPU].mask; break;
+	case REG_JOB_INT_RAWSTAT:       val = vgpu->irqs[PANTHOR_IRQ_JOB].rawstat; break;
+	case REG_JOB_INT_MASK:          val = vgpu->irqs[PANTHOR_IRQ_JOB].mask; break;
+	case REG_JOB_INT_STAT:          val = vgpu->irqs[PANTHOR_IRQ_JOB].rawstat & vgpu->irqs[PANTHOR_IRQ_JOB].mask; break;
+	case REG_MMU_INT_RAWSTAT:       val = vgpu->irqs[PANTHOR_IRQ_MMU].rawstat; break;
+	case REG_MMU_INT_MASK:          val = vgpu->irqs[PANTHOR_IRQ_MMU].mask; break;
+	case REG_MMU_INT_STAT:          val = vgpu->irqs[PANTHOR_IRQ_MMU].rawstat & vgpu->irqs[PANTHOR_IRQ_MMU].mask; break;
+	case REG_MCU_CONTROL:           val = vgpu->mcu_control; break;
+	case REG_MCU_STATUS:            val = vgpu->mcu_status; break;
+	case REG_CSF_LATEST_FLUSH_ID:   val = vgpu->latest_flush_id; break;
+	default:                        val = 0; break;
+	}
+
+	pthread_mutex_unlock(&vgpu->lock);
+	return val;
+}
+
+static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
+{
+	struct panthor_vgpu *vgpu = (struct panthor_vgpu *)ctx;
+
+	pthread_mutex_lock(&vgpu->lock);
+	vgpu->stats.mmio_writes++;
+
+	if (reg >= REG_MMU_AS_BASE && reg < REG_MMU_AS_END) {
+		uint32_t as = (reg - REG_MMU_AS_BASE) >> 6;
+		uint32_t off = (reg - REG_MMU_AS_BASE) & 0x3FU;
+		if (as < PANTHOR_VGPU_MAX_AS) {
+			switch (off) {
+			case 0x00:
+				vgpu->as[as].transtab = (vgpu->as[as].transtab & 0xFFFFFFFF00000000ULL) | val;
+				break;
+			case 0x04:
+				vgpu->as[as].transtab = (vgpu->as[as].transtab & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
+				break;
+			case 0x08:
+				vgpu->as[as].memattr = (vgpu->as[as].memattr & 0xFFFFFFFF00000000ULL) | val;
+				break;
+			case 0x0C:
+				vgpu->as[as].memattr = (vgpu->as[as].memattr & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
+				break;
+			case 0x10:
+				vgpu->as[as].lockaddr = (vgpu->as[as].lockaddr & 0xFFFFFFFF00000000ULL) | val;
+				break;
+			case 0x14:
+				vgpu->as[as].lockaddr = (vgpu->as[as].lockaddr & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
+				break;
+			case 0x30:
+				vgpu->as[as].transcfg = (vgpu->as[as].transcfg & 0xFFFFFFFF00000000ULL) | val;
+				break;
+			case 0x34:
+				vgpu->as[as].transcfg = (vgpu->as[as].transcfg & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
+				break;
+			case 0x18: /* AS_COMMAND */
+				vgpu->as[as].status = 0; /* Synchronous completion */
+				if (vgpu->abi.mmu_as_notify && val >= 1 && val <= 5) {
+					vgpu->abi.mmu_as_notify(vgpu, as,
+								(enum panthor_mmu_as_op)val,
+								vgpu->as[as].transtab,
+								vgpu->as[as].transcfg,
+								vgpu->as[as].memattr,
+								vgpu->as[as].lockaddr);
+				}
+				break;
+			default:
+				break;
+			}
+		}
+		pthread_mutex_unlock(&vgpu->lock);
+		return;
+	}
+
+	if (reg >= REG_CSF_DOORBELL_BASE) {
+		uint32_t db_id = (reg - REG_CSF_DOORBELL_BASE) >> 16;
+		vgpu->stats.doorbells_rung++;
+		emit_equiv(vgpu, MALI_EQ_CS_KICK, db_id, val, 0, 0, 0);
+		if (db_id >= 1 && db_id < PANTHOR_VGPU_MAX_DOORBELLS &&
+		    vgpu->cs_rings[db_id].attached) {
+			vgpu->mcu_pending_dbs |= (1U << db_id);
+			pthread_cond_signal(&vgpu->mcu_cond);
+		}
+		pthread_mutex_unlock(&vgpu->lock);
+		return;
+	}
+
+	switch (reg) {
+	case REG_GPU_INT_CLEAR:
+		vgpu->irqs[PANTHOR_IRQ_GPU].rawstat &= ~val;
+		break;
+	case REG_GPU_INT_MASK:
+		vgpu->irqs[PANTHOR_IRQ_GPU].mask = val;
+		if (vgpu->irqs[PANTHOR_IRQ_GPU].rawstat & val) {
+			vgpu->irq_pending_lines |= (1U << PANTHOR_IRQ_GPU);
+			pthread_cond_signal(&vgpu->irq_cond);
+		}
+		break;
+	case REG_JOB_INT_CLEAR:
+		vgpu->irqs[PANTHOR_IRQ_JOB].rawstat &= ~val;
+		break;
+	case REG_JOB_INT_MASK:
+		vgpu->irqs[PANTHOR_IRQ_JOB].mask = val;
+		break;
+	case REG_MMU_INT_CLEAR:
+		vgpu->irqs[PANTHOR_IRQ_MMU].rawstat &= ~val;
+		break;
+	case REG_MMU_INT_MASK:
+		vgpu->irqs[PANTHOR_IRQ_MMU].mask = val;
+		break;
+	case REG_GPU_COHERENCY_ENABLE:
+		vgpu->coherency_enable = val;
+		break;
+	case REG_L2_PWRON_LO:
+		vgpu->l2_ready |= ((uint64_t)val & vgpu->l2_present);
+		vgpu->stats.l2_power_ons++;
+		emit_equiv(vgpu, MALI_EQ_L2_POWER, 0, 1, vgpu->l2_ready, 0, 0);
+		raise_irq_unlocked(vgpu, PANTHOR_IRQ_GPU, GPU_IRQ_POWER_CHANGED_ALL);
+		break;
+	case REG_L2_PWROFF_LO:
+		vgpu->l2_ready &= ~(uint64_t)val;
+		vgpu->stats.l2_power_offs++;
+		emit_equiv(vgpu, MALI_EQ_L2_POWER, 0, 0, vgpu->l2_ready, 0, 0);
+		raise_irq_unlocked(vgpu, PANTHOR_IRQ_GPU, GPU_IRQ_POWER_CHANGED_ALL);
+		break;
+	case REG_GPU_CMD:
+		if (val == GPU_CMD_SOFT_RESET || val == GPU_CMD_HARD_RESET) {
+			vgpu->stats.soft_resets++;
+			vgpu->latest_flush_id++;
+			emit_equiv(vgpu, MALI_EQ_HW_RESET, 0, val, 0, 0, 0);
+			raise_irq_unlocked(vgpu, PANTHOR_IRQ_GPU, GPU_IRQ_RESET_COMPLETED);
+		} else if ((val & 0xFFU) == 4U) {
+			vgpu->latest_flush_id++;
+			raise_irq_unlocked(vgpu, PANTHOR_IRQ_GPU, GPU_IRQ_CLEAN_CACHES_DONE);
+		}
+		break;
+	case REG_MCU_CONTROL:
+		vgpu->mcu_control = val;
+		if (val == 2U /* MCU_CONTROL_AUTO */ || val == 1U) {
+			vgpu->mcu_status = 1U; /* MCU_STATUS_ENABLED */
+			vgpu->stats.mcu_boots++;
+			raise_irq_unlocked(vgpu, PANTHOR_IRQ_JOB, (1U << 31));
+		} else if (val == 0U) {
+			vgpu->mcu_status = 0U; /* MCU_STATUS_DISABLED */
+		}
+		break;
+	default:
+		break;
+	}
+
+	pthread_mutex_unlock(&vgpu->lock);
+}
+
+static int vgpu_irq_register(void *ctx, enum panthor_irq_line line,
+			     panthor_irq_handler_fn handler, void *irq_data)
+{
+	struct panthor_vgpu *vgpu = (struct panthor_vgpu *)ctx;
+	if (line >= PANTHOR_IRQ_COUNT)
+		return -EINVAL;
+	pthread_mutex_lock(&vgpu->lock);
+	vgpu->irqs[line].handler = handler;
+	vgpu->irqs[line].data = irq_data;
+	pthread_mutex_unlock(&vgpu->lock);
+	return 0;
+}
+
+static void vgpu_execute_shader_default(const struct valhall_shader_desc *spd)
+{
+	(void)spd;
+}
+
+struct panthor_vgpu *panthor_vgpu_create(enum panthor_hw_profile profile,
+					 const char *firmware_dir,
+					 const struct mali_equiv_sink *equiv)
+{
+	struct panthor_vgpu *vgpu = (struct panthor_vgpu *)calloc(1, sizeof(*vgpu));
+	if (!vgpu)
+		return NULL;
+
+	pthread_mutex_init(&vgpu->lock, NULL);
+	pthread_cond_init(&vgpu->irq_cond, NULL);
+	if (pthread_create(&vgpu->irq_thread, NULL, vgpu_irq_thread_fn, vgpu) == 0)
+		vgpu->irq_thread_started = true;
+	pthread_cond_init(&vgpu->mcu_cond, NULL);
+	if (pthread_create(&vgpu->mcu_thread, NULL, vgpu_mcu_thread_fn, vgpu) == 0)
+		vgpu->mcu_thread_started = true;
+	vgpu->profile = profile;
+	vgpu->equiv = equiv;
+	vgpu->latest_flush_id = 1;
+	if (firmware_dir)
+		snprintf(vgpu->firmware_dir, sizeof(vgpu->firmware_dir), "%s", firmware_dir);
+
+	if (profile == PANTHOR_PROFILE_RK3588_G610) {
+		/* Arch 10.8, prod_major=7 (Mali-G610 MC4) */
+		vgpu->gpu_id = (10U << 28) | (8U << 24) | (7U << 16);
+		vgpu->shader_present = 0x0FULL;
+		vgpu->l2_present = 0x1ULL;
+		vgpu->tiler_present = 0x1ULL;
+		vgpu->gpu_features = 0;
+	} else {
+		/* Arch 11.8, prod_major=2 (Mali-G715 MC7, Husky) */
+		vgpu->gpu_id = (11U << 28) | (8U << 24) | (2U << 16);
+		vgpu->shader_present = 0x7FULL;
+		vgpu->l2_present = 0x1ULL;
+		vgpu->tiler_present = 0x1ULL;
+		vgpu->gpu_features = 0;
+	}
+
+	vgpu->l2_features = 6U;                /* 64-byte cache line (1 << 6) */
+	vgpu->tiler_features = 0x00000809U;    /* 512B hierarchy, 8 levels */
+	vgpu->mem_features = 0x1U;             /* GROUPS_L2_COHERENT */
+	vgpu->mmu_features = (40U << 8) | 48U; /* PA_BITS=40, VA_BITS=48 */
+	vgpu->as_present = 0xFFU;              /* 8 address spaces (AS 0..7) */
+	vgpu->csf_id = (1U << 24) | (1U << 16);
+	vgpu->coherency_features = 0x1U;
+
+	vgpu->abi.backend_ctx = vgpu;
+	vgpu->abi.backing_mode = PANTHOR_BACKING_MEMFD;
+	vgpu->abi.companion_drm_fd = -1;
+	vgpu->abi.equiv = equiv;
+	vgpu->abi.os_copy_from_user = vgpu_copy_from_user;
+	vgpu->abi.os_copy_to_user = vgpu_copy_to_user;
+	vgpu->abi.os_kmalloc = vgpu_kmalloc;
+	vgpu->abi.os_kfree = vgpu_kfree;
+	vgpu->abi.os_alloc_phys_pages = vgpu_alloc_phys_pages;
+	vgpu->abi.os_free_phys_pages = vgpu_free_phys_pages;
+	vgpu->abi.os_ktime_get_ns = vgpu_ktime_get_ns;
+	vgpu->abi.os_request_firmware = vgpu_request_firmware;
+	vgpu->abi.os_release_firmware = vgpu_release_firmware;
+	vgpu->abi.mem_bo_alloc = vgpu_mem_bo_alloc;
+	vgpu->abi.mem_bo_free = vgpu_mem_bo_free;
+	vgpu->abi.mmu_as_notify = vgpu_mmu_as_notify;
+	vgpu->abi.hw_mmio_read32 = vgpu_mmio_read32;
+	vgpu->abi.hw_mmio_write32 = vgpu_mmio_write32;
+	vgpu->abi.hw_irq_register = vgpu_irq_register;
+	vgpu->abi.isa2spirv_execute_shader = vgpu_execute_shader_default;
+
+	ukshim_phys_arena_init();
+	emit_equiv(vgpu, MALI_EQ_HW_INIT, 0, vgpu->gpu_id, vgpu->mmu_features,
+		   vgpu->shader_present, vgpu->as_present);
+	return vgpu;
+}
+
+void panthor_vgpu_destroy(struct panthor_vgpu *vgpu)
+{
+	if (!vgpu)
+		return;
+	if (vgpu->mcu_thread_started) {
+		pthread_mutex_lock(&vgpu->lock);
+		vgpu->mcu_stop = true;
+		pthread_cond_broadcast(&vgpu->mcu_cond);
+		pthread_mutex_unlock(&vgpu->lock);
+		pthread_join(vgpu->mcu_thread, NULL);
+	}
+	pthread_cond_destroy(&vgpu->mcu_cond);
+	if (vgpu->irq_thread_started) {
+		pthread_mutex_lock(&vgpu->lock);
+		vgpu->irq_stop = true;
+		pthread_cond_broadcast(&vgpu->irq_cond);
+		pthread_mutex_unlock(&vgpu->lock);
+		pthread_join(vgpu->irq_thread, NULL);
+	}
+	pthread_cond_destroy(&vgpu->irq_cond);
+	pthread_mutex_destroy(&vgpu->lock);
+	free(vgpu);
+}
+
+const struct panthor_host_abi *panthor_vgpu_get_abi(struct panthor_vgpu *vgpu)
+{
+	return vgpu ? &vgpu->abi : NULL;
+}
+
+void panthor_vgpu_get_stats(const struct panthor_vgpu *vgpu,
+			    struct panthor_vgpu_stats *out)
+{
+	if (!vgpu || !out)
+		return;
+	*out = vgpu->stats;
+}
+
+/*
+ * Genuine 4-level ARMv8 4 KiB LPAE Stage-1 page-table walker.
+ * Walks the exact raw PTEs emitted by unmodified `drivers/iommu/io-pgtable-arm.c`.
+ */
+bool panthor_vgpu_walk_lpae_48bit(uint64_t pgd_gpa, uint64_t iova,
+				  struct panthor_lpae_walk_result *out)
+{
+	if (!out)
+		return false;
+	memset(out, 0, sizeof(*out));
+
+	uint64_t table_gpa = pgd_gpa & 0x0000FFFFFFFFF000ULL;
+	if (!table_gpa)
+		return false;
+
+	for (int level = 0; level < 4; level++) {
+		uint64_t *table = (uint64_t *)ukshim_phys_to_virt(table_gpa);
+		if (!table)
+			return false;
+
+		int shift = 39 - (level * 9);
+		uint64_t idx = (iova >> shift) & 0x1FFULL;
+		uint64_t pte = table[idx];
+		uint64_t type = pte & 0x3ULL;
+
+		if ((pte & 0x1ULL) == 0)
+			return false;
+
+		if (level < 3 && type == 0x3ULL) {
+			/* Table descriptor -> descend to next level. */
+			table_gpa = pte & 0x0000FFFFFFFFF000ULL;
+			continue;
+		}
+
+		if (level < 3 && type == 0x1ULL) {
+			/* Block descriptor (L1 = 1 GiB, L2 = 2 MiB). */
+			uint64_t block_size = 1ULL << shift;
+			uint64_t block_mask = ~(block_size - 1ULL);
+			uint64_t oa = (pte & 0x0000FFFFFFFFF000ULL & block_mask) |
+				      (iova & (block_size - 1ULL));
+			out->valid = true;
+			out->level = level;
+			out->gpa = oa;
+			out->host_va = ukshim_phys_to_virt(oa);
+			out->raw_pte = pte;
+			out->page_size = (uint32_t)block_size;
+			return out->host_va != NULL;
+		}
+
+		if (level == 3 && type == 0x3ULL) {
+			/* L3 4 KiB page descriptor. */
+			uint64_t oa = (pte & 0x0000FFFFFFFFF000ULL) | (iova & 0xFFFULL);
+			out->valid = true;
+			out->level = 3;
+			out->gpa = oa;
+			out->host_va = ukshim_phys_to_virt(oa);
+			out->raw_pte = pte;
+			out->page_size = 4096U;
+			return out->host_va != NULL;
+		}
+		return false;
+	}
+	return false;
+}
+
+bool panthor_vgpu_translate_as(const struct panthor_vgpu *vgpu, uint32_t as_nr,
+			       uint64_t gpu_va,
+			       struct panthor_lpae_walk_result *out)
+{
+	if (!vgpu || as_nr >= PANTHOR_VGPU_MAX_AS)
+		return false;
+	return panthor_vgpu_walk_lpae_48bit(vgpu->as[as_nr].transtab, gpu_va, out);
+}
+
+/* Canonical JSONL equivalence recorder */
+struct mali_equiv_recorder {
+	FILE *fp;
+	size_t count;
+	struct mali_equiv_sink sink;
+};
+
+static const char *equiv_kind_name(enum mali_equiv_event_kind kind)
+{
+	switch (kind) {
+	case MALI_EQ_HW_INIT:     return "HW_INIT";
+	case MALI_EQ_HW_RESET:    return "HW_RESET";
+	case MALI_EQ_L2_POWER:    return "L2_POWER";
+	case MALI_EQ_VM_MAP:      return "VM_MAP";
+	case MALI_EQ_VM_UNMAP:    return "VM_UNMAP";
+	case MALI_EQ_AS_UPDATE:   return "AS_UPDATE";
+	case MALI_EQ_CSG_CONFIG:  return "CSG_CONFIG";
+	case MALI_EQ_CS_KICK:     return "CS_KICK";
+	case MALI_EQ_SHADER_EXEC: return "SHADER_EXEC";
+	case MALI_EQ_TILER_HEAP:  return "TILER_HEAP";
+	case MALI_EQ_SYNC_SIGNAL: return "SYNC_SIGNAL";
+	default:                  return "UNKNOWN";
+	}
+}
+
+static void recorder_emit(void *ctx, const struct mali_equiv_event *ev)
+{
+	struct mali_equiv_recorder *rec = (struct mali_equiv_recorder *)ctx;
+	rec->count++;
+	if (rec->fp) {
+		fprintf(rec->fp,
+			"{\"seq\":%llu,\"kind\":\"%s\",\"as\":%u,"
+			"\"arg0\":%llu,\"arg1\":%llu,\"arg2\":%llu,\"arg3\":%llu}\n",
+			(unsigned long long)ev->seq, equiv_kind_name(ev->kind),
+			ev->vm_or_as_id,
+			(unsigned long long)ev->arg0, (unsigned long long)ev->arg1,
+			(unsigned long long)ev->arg2, (unsigned long long)ev->arg3);
+		fflush(rec->fp);
+	}
+}
+
+struct mali_equiv_recorder *mali_equiv_recorder_create(const char *jsonl_path)
+{
+	struct mali_equiv_recorder *rec =
+		(struct mali_equiv_recorder *)calloc(1, sizeof(*rec));
+	if (!rec)
+		return NULL;
+	if (jsonl_path)
+		rec->fp = fopen(jsonl_path, "w");
+	rec->sink.ctx = rec;
+	rec->sink.emit = recorder_emit;
+	return rec;
+}
+
+void mali_equiv_recorder_destroy(struct mali_equiv_recorder *rec)
+{
+	if (!rec)
+		return;
+	if (rec->fp)
+		fclose(rec->fp);
+	free(rec);
+}
+
+const struct mali_equiv_sink *mali_equiv_recorder_sink(
+	struct mali_equiv_recorder *rec)
+{
+	return rec ? &rec->sink : NULL;
+}
+
+size_t mali_equiv_recorder_count(const struct mali_equiv_recorder *rec)
+{
+	return rec ? rec->count : 0;
+}
+
+void panthor_vgpu_set_shader_executor(
+	struct panthor_vgpu *vgpu,
+	void (*fn)(const struct valhall_shader_desc *spd))
+{
+	if (!vgpu)
+		return;
+	pthread_mutex_lock(&vgpu->lock);
+	vgpu->abi.isa2spirv_execute_shader = fn ? fn : vgpu_execute_shader_default;
+	pthread_mutex_unlock(&vgpu->lock);
+}
+
+int panthor_vgpu_attach_cs_ring(struct panthor_vgpu *vgpu, uint32_t db_id,
+				uint32_t as_nr, uint64_t ring_gpu_va,
+				size_t ring_bytes)
+{
+	if (!vgpu || db_id == 0 || db_id >= PANTHOR_VGPU_MAX_DOORBELLS ||
+	    as_nr >= PANTHOR_VGPU_MAX_AS)
+		return -EINVAL;
+	pthread_mutex_lock(&vgpu->lock);
+	vgpu->cs_rings[db_id].attached = true;
+	vgpu->cs_rings[db_id].as_nr = as_nr;
+	vgpu->cs_rings[db_id].ring_gpu_va = ring_gpu_va;
+	vgpu->cs_rings[db_id].ring_bytes = ring_bytes;
+	pthread_mutex_unlock(&vgpu->lock);
+	return 0;
+}
+
+bool panthor_vgpu_wait_mcu_idle(struct panthor_vgpu *vgpu, uint32_t timeout_ms)
+{
+	if (!vgpu)
+		return false;
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += timeout_ms / 1000;
+	ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+	pthread_mutex_lock(&vgpu->lock);
+	bool idle = true;
+	while (vgpu->mcu_pending_dbs != 0 || vgpu->mcu_busy) {
+		if (pthread_cond_timedwait(&vgpu->mcu_cond, &vgpu->lock, &ts) == ETIMEDOUT) {
+			idle = (vgpu->mcu_pending_dbs == 0 && !vgpu->mcu_busy);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&vgpu->lock);
+	return idle;
+}

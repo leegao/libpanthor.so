@@ -1,0 +1,1056 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Core Userspace Linux Kernel Shim (`ukshim`) base definitions for compiling
+ * unmodified upstream `panthor-drm-next` and `io-pgtable-arm.c` on x86-64.
+ */
+#ifndef UKSHIM_BASE_H
+#define UKSHIM_BASE_H
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <assert.h>
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "linux/ukshim_phys_arena.h"
+#include "panthor_host_abi.h"
+
+/* Basic Linux integer types */
+typedef uint8_t  u8,  __u8;
+typedef uint16_t u16, __u16, __le16, __be16;
+typedef uint32_t u32, __u32, __le32, __be32;
+typedef unsigned long long u64, __u64, __le64, __be64;
+typedef int8_t   s8,  __s8;
+typedef int16_t  s16, __s16;
+typedef int32_t  s32, __s32;
+typedef long long s64, __s64;
+
+typedef uint64_t phys_addr_t;
+typedef uint64_t dma_addr_t;
+typedef uint64_t resource_size_t;
+typedef unsigned int gfp_t;
+typedef uint64_t ktime_t;
+typedef unsigned int vm_fault_t;
+typedef uint64_t pgprot_t;
+
+/* Compiler & address-space annotations */
+#ifndef __iomem
+#define __iomem
+#endif
+#ifndef __user
+#define __user
+#endif
+#ifndef __force
+#define __force
+#endif
+#ifndef __rcu
+#define __rcu
+#endif
+#ifndef __init
+#define __init
+#endif
+#ifndef __exit
+#define __exit
+#endif
+#ifndef __initconst
+#define __initconst
+#endif
+#ifndef __maybe_unused
+#define __maybe_unused __attribute__((unused))
+#endif
+#ifndef __always_inline
+#define __always_inline inline __attribute__((always_inline))
+#endif
+#ifndef noinline
+#define noinline __attribute__((noinline))
+#endif
+#ifndef __packed
+#define __packed __attribute__((packed))
+#endif
+#ifndef __aligned
+#define __aligned(x) __attribute__((aligned(x)))
+#endif
+#ifndef __printf
+#define __printf(a, b) __attribute__((format(printf, a, b)))
+#endif
+#ifndef fallthrough
+#define fallthrough __attribute__((fallthrough))
+#endif
+#ifndef likely
+#define likely(x)   __builtin_expect(!!(x), 1)
+#endif
+#ifndef unlikely
+#define unlikely(x) __builtin_expect(!!(x), 0)
+#endif
+#ifndef unreachable
+#define unreachable() __builtin_unreachable()
+#endif
+
+#define IS_ENABLED(opt) 0
+#define EXPORT_SYMBOL(sym)
+#define EXPORT_SYMBOL_GPL(sym)
+#define MODULE_LICENSE(x)
+#define MODULE_AUTHOR(x)
+#define MODULE_DESCRIPTION(x)
+#define MODULE_FIRMWARE(x)
+#define MODULE_PARM_DESC(x, y)
+#define module_param_named(a, b, c, d)
+#define THIS_MODULE NULL
+
+/* Limits & sizes */
+#ifndef U8_MAX
+#define U8_MAX  ((u8)~0U)
+#endif
+#ifndef U16_MAX
+#define U16_MAX ((u16)~0U)
+#endif
+#ifndef U32_MAX
+#define U32_MAX ((u32)~0U)
+#endif
+#ifndef U64_MAX
+#define U64_MAX ((u64)~0ULL)
+#endif
+#ifndef S32_MAX
+#define S32_MAX ((s32)(U32_MAX >> 1))
+#endif
+#ifndef S64_MAX
+#define S64_MAX ((s64)(U64_MAX >> 1))
+#endif
+#ifndef LONG_MAX
+#define LONG_MAX ((long)(~0UL >> 1))
+#endif
+
+#define SZ_4K   0x00001000UL
+#define SZ_16K  0x00004000UL
+#define SZ_64K  0x00010000UL
+#define SZ_1M   0x00100000UL
+#define SZ_2M   0x00200000UL
+#define SZ_4M   0x00400000UL
+#define SZ_16M  0x01000000UL
+#define SZ_32M  0x02000000UL
+#define SZ_512M 0x20000000UL
+#define SZ_1G   0x40000000UL
+#define SZ_4G   0x100000000ULL
+
+#define PAGE_SHIFT UKSHIM_PAGE_SHIFT
+#define PAGE_SIZE  UKSHIM_PAGE_SIZE
+#define PAGE_MASK  UKSHIM_PAGE_MASK
+#define BITS_PER_LONG 64
+
+#define NSEC_PER_USEC 1000L
+#define NSEC_PER_MSEC 1000000L
+#define NSEC_PER_SEC  1000000000L
+#define USEC_PER_MSEC 1000L
+#define USEC_PER_SEC  1000000L
+#define MSEC_PER_SEC  1000L
+
+/* Common macros */
+#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+#define container_of(ptr, type, member) ({                      \
+	void *__mptr = (void *)(ptr);                           \
+	((type *)(__mptr - offsetof(type, member))); })
+
+#define min(x, y) ({ typeof(x) _x = (x); typeof(y) _y = (y); _x < _y ? _x : _y; })
+#define max(x, y) ({ typeof(x) _x = (x); typeof(y) _y = (y); _x > _y ? _x : _y; })
+#define min_t(type, x, y) ({ type _x = (x); type _y = (y); _x < _y ? _x : _y; })
+#define max_t(type, x, y) ({ type _x = (x); type _y = (y); _x > _y ? _x : _y; })
+#define clamp(val, lo, hi) min((typeof(val))max(val, lo), hi)
+#define swap(a, b) do { typeof(a) __tmp = (a); (a) = (b); (b) = __tmp; } while (0)
+
+#define ALIGN(x, a)      (((x) + ((typeof(x))(a) - 1)) & ~((typeof(x))(a) - 1))
+#define ALIGN_DOWN(x, a) ((x) & ~((typeof(x))(a) - 1))
+#define IS_ALIGNED(x, a) (((x) & ((typeof(x))(a) - 1)) == 0)
+#define PAGE_ALIGN(addr) ALIGN(addr, PAGE_SIZE)
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define DIV_ROUND_UP_ULL(ll, d) DIV_ROUND_UP((unsigned long long)(ll), (d))
+
+#define lower_32_bits(n) ((u32)((n) & 0xffffffffUL))
+#define upper_32_bits(n) ((u32)(((n) >> 16) >> 16))
+
+/* Bitops & bitfields */
+#define BIT(nr)     (1UL << (nr))
+#define BIT_ULL(nr) (1ULL << (nr))
+#define BIT_U64(nr) BIT_ULL(nr)
+#define GENMASK(h, l) \
+	(((~0UL) - (1UL << (l)) + 1) & (~0UL >> (BITS_PER_LONG - 1 - (h))))
+#define GENMASK_U64(h, l) GENMASK_ULL(h, l)
+#define GENMASK_ULL(h, l) \
+	(((~0ULL) - (1ULL << (l)) + 1) & (~0ULL >> (64 - 1 - (h))))
+
+#define __bf_shf(x) (__builtin_ffsll(x) - 1)
+#define FIELD_PREP(_mask, _val) \
+	(((typeof(_mask))(_val) << __bf_shf(_mask)) & (_mask))
+#define FIELD_GET(_mask, _reg) \
+	((typeof(_mask))(((_reg) & (_mask)) >> __bf_shf(_mask)))
+
+static inline unsigned long __ffs(unsigned long word)
+{
+	return (unsigned long)__builtin_ctzl(word);
+}
+
+static inline unsigned long __fls(unsigned long word)
+{
+	return (unsigned long)(63 - __builtin_clzl(word));
+}
+
+static inline int fls(unsigned int x)
+{
+	return x ? (32 - __builtin_clz(x)) : 0;
+}
+
+static inline int fls64(u64 x)
+{
+	return x ? (64 - __builtin_clzll(x)) : 0;
+}
+
+static inline unsigned int hweight32(unsigned int w)
+{
+	return (unsigned int)__builtin_popcount(w);
+}
+
+static inline unsigned int hweight64(u64 w)
+{
+	return (unsigned int)__builtin_popcountll(w);
+}
+
+static inline unsigned long hweight_long(unsigned long w)
+{
+	return (unsigned long)__builtin_popcountl(w);
+}
+
+static inline unsigned long ffz(unsigned long word)
+{
+	return __ffs(~word);
+}
+
+static inline int ilog2_u64(u64 n)
+{
+	return n ? (63 - __builtin_clzll(n)) : 0;
+}
+#define ilog2(n) (__builtin_constant_p(n) ? \
+	((n) < 2 ? 0 : 63 - __builtin_clzll(n)) : ilog2_u64(n))
+
+static inline int get_order(unsigned long size)
+{
+	if (size <= PAGE_SIZE)
+		return 0;
+	return ilog2_u64(size - 1) - PAGE_SHIFT + 1;
+}
+
+/* Error pointers */
+#define MAX_ERRNO 4095
+#define IS_ERR_VALUE(x) unlikely((unsigned long)(void *)(x) >= (unsigned long)-MAX_ERRNO)
+static inline void *ERR_PTR(long error) { return (void *)error; }
+static inline long PTR_ERR(const void *ptr) { return (long)ptr; }
+static inline bool IS_ERR(const void *ptr) { return IS_ERR_VALUE((unsigned long)ptr); }
+static inline bool IS_ERR_OR_NULL(const void *ptr) { return unlikely(!ptr) || IS_ERR(ptr); }
+static inline void *ERR_CAST(const void *ptr) { return (void *)ptr; }
+
+/* Warnings & BUGs */
+#define BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
+#define WARN_ON(cond) ({ \
+	int __ret_warn_on = !!(cond); \
+	if (unlikely(__ret_warn_on)) \
+		fprintf(stderr, "[ukshim WARN] %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+	unlikely(__ret_warn_on); })
+#define WARN_ON_ONCE(cond) WARN_ON(cond)
+#define BUG_ON(cond) do { if (unlikely(cond)) { \
+	fprintf(stderr, "[ukshim BUG] %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+	abort(); } } while (0)
+#define VM_BUG_ON(cond) BUG_ON(cond)
+
+#define pr_err(fmt, ...)  fprintf(stderr, "[panthor ERR] " fmt "\n", ##__VA_ARGS__)
+#define pr_warn(fmt, ...) fprintf(stderr, "[panthor WARN] " fmt "\n", ##__VA_ARGS__)
+#define pr_info(fmt, ...) fprintf(stderr, "[panthor INFO] " fmt "\n", ##__VA_ARGS__)
+#define pr_debug(fmt, ...) do { } while (0)
+
+/* Memory barriers & READ_ONCE / WRITE_ONCE */
+#define READ_ONCE(x)       __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#define WRITE_ONCE(x, val) __atomic_store_n(&(x), (val), __ATOMIC_RELAXED)
+#define smp_mb()           __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define smp_rmb()          __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#define smp_wmb()          __atomic_thread_fence(__ATOMIC_RELEASE)
+#define mb()               smp_mb()
+#define rmb()              smp_rmb()
+#define wmb()              smp_wmb()
+#define dma_wmb()          smp_wmb()
+#define dma_rmb()          smp_rmb()
+
+#define cmpxchg64_relaxed(ptr, old, new_val) ({ \
+	typeof(*(ptr)) __old = (old); \
+	__atomic_compare_exchange_n((ptr), &__old, (new_val), false, \
+				    __ATOMIC_RELAXED, __ATOMIC_RELAXED); \
+	__old; })
+
+#define cmpxchg64_release(ptr, old, new_val) ({ \
+	typeof(*(ptr)) __old = (old); \
+	__atomic_compare_exchange_n((ptr), &__old, (new_val), false, \
+				    __ATOMIC_RELEASE, __ATOMIC_RELAXED); \
+	__old; })
+
+/* Atomics & refcount */
+typedef struct { volatile int counter; } atomic_t;
+typedef struct { volatile s64 counter; } atomic64_t;
+typedef struct { atomic_t refs; } refcount_t;
+
+#define ATOMIC_INIT(i) { (i) }
+static inline int atomic_read(const atomic_t *v) { return __atomic_load_n(&v->counter, __ATOMIC_RELAXED); }
+static inline void atomic_set(atomic_t *v, int i) { __atomic_store_n(&v->counter, i, __ATOMIC_RELAXED); }
+static inline int atomic_inc_return(atomic_t *v) { return __atomic_add_fetch(&v->counter, 1, __ATOMIC_SEQ_CST); }
+static inline int atomic_dec_return(atomic_t *v) { return __atomic_sub_fetch(&v->counter, 1, __ATOMIC_SEQ_CST); }
+static inline void atomic_inc(atomic_t *v) { (void)__atomic_add_fetch(&v->counter, 1, __ATOMIC_RELAXED); }
+static inline void atomic_dec(atomic_t *v) { (void)__atomic_sub_fetch(&v->counter, 1, __ATOMIC_RELAXED); }
+static inline int atomic_cmpxchg(atomic_t *v, int old, int new_val) {
+	int expected = old;
+	__atomic_compare_exchange_n(&v->counter, &expected, new_val, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return expected;
+}
+static inline s64 atomic64_read(const atomic64_t *v) { return __atomic_load_n(&v->counter, __ATOMIC_RELAXED); }
+static inline void atomic64_set(atomic64_t *v, s64 i) { __atomic_store_n(&v->counter, i, __ATOMIC_RELAXED); }
+static inline s64 atomic64_inc_return(atomic64_t *v) { return __atomic_add_fetch(&v->counter, 1, __ATOMIC_SEQ_CST); }
+
+static inline void refcount_set(refcount_t *r, unsigned int n) { atomic_set(&r->refs, (int)n); }
+static inline unsigned int refcount_read(const refcount_t *r) { return (unsigned int)atomic_read(&r->refs); }
+static inline void refcount_inc(refcount_t *r) { atomic_inc(&r->refs); }
+static inline bool refcount_dec_and_test(refcount_t *r) { return atomic_dec_return(&r->refs) == 0; }
+static inline bool refcount_inc_not_zero(refcount_t *r) {
+	int old = atomic_read(&r->refs);
+	while (old > 0) {
+		int prev = atomic_cmpxchg(&r->refs, old, old + 1);
+		if (prev == old)
+			return true;
+		old = prev;
+	}
+	return false;
+}
+
+/* Doubly-linked intrusive list */
+struct list_head {
+	struct list_head *next, *prev;
+};
+#define LIST_HEAD_INIT(name) { &(name), &(name) }
+#define LIST_HEAD(name) struct list_head name = LIST_HEAD_INIT(name)
+static inline void INIT_LIST_HEAD(struct list_head *list) { list->next = list; list->prev = list; }
+static inline bool list_empty(const struct list_head *head) { return head->next == head; }
+static inline void __list_add(struct list_head *new_n, struct list_head *prev, struct list_head *next) {
+	next->prev = new_n; new_n->next = next; new_n->prev = prev; prev->next = new_n;
+}
+static inline void list_add(struct list_head *new_n, struct list_head *head) { __list_add(new_n, head, head->next); }
+static inline void list_add_tail(struct list_head *new_n, struct list_head *head) { __list_add(new_n, head->prev, head); }
+static inline void list_del(struct list_head *entry) {
+	entry->next->prev = entry->prev; entry->prev->next = entry->next;
+	entry->next = entry->prev = NULL;
+}
+static inline void list_del_init(struct list_head *entry) {
+	entry->next->prev = entry->prev; entry->prev->next = entry->next;
+	INIT_LIST_HEAD(entry);
+}
+#define list_entry(ptr, type, member) container_of(ptr, type, member)
+#define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
+#define list_first_entry_or_null(ptr, type, member) \
+	(!list_empty(ptr) ? list_first_entry(ptr, type, member) : NULL)
+#define list_for_each_entry(pos, head, member) \
+	for (pos = list_entry((head)->next, typeof(*pos), member); \
+	     &pos->member != (head); \
+	     pos = list_entry(pos->member.next, typeof(*pos), member))
+
+/* Locks, wait queues, completions, workqueues */
+typedef struct { pthread_mutex_t lock; } spinlock_t;
+struct mutex { pthread_mutex_t lock; };
+
+static inline void spin_lock_init(spinlock_t *l) { pthread_mutex_init(&l->lock, NULL); }
+static inline void spin_lock(spinlock_t *l) { pthread_mutex_lock(&l->lock); }
+static inline void spin_unlock(spinlock_t *l) { pthread_mutex_unlock(&l->lock); }
+#define spin_lock_irqsave(l, flags) do { (void)(flags); spin_lock(l); } while (0)
+#define spin_unlock_irqrestore(l, flags) do { (void)(flags); spin_unlock(l); } while (0)
+
+static inline void mutex_init(struct mutex *m) { pthread_mutex_init(&m->lock, NULL); }
+static inline void mutex_destroy(struct mutex *m) { pthread_mutex_destroy(&m->lock); }
+static inline void mutex_lock(struct mutex *m) { pthread_mutex_lock(&m->lock); }
+static inline void mutex_unlock(struct mutex *m) { pthread_mutex_unlock(&m->lock); }
+static inline bool mutex_is_locked(struct mutex *m) { (void)m; return true; }
+#define lockdep_assert_held(l) do { (void)(l); } while (0)
+#define lockdep_assert_held_write(l) do { (void)(l); } while (0)
+
+typedef struct wait_queue_head {
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+} wait_queue_head_t;
+
+static inline void init_waitqueue_head(wait_queue_head_t *wq)
+{
+	pthread_mutex_init(&wq->lock, NULL);
+	pthread_cond_init(&wq->cond, NULL);
+}
+
+static inline void wake_up(wait_queue_head_t *wq)
+{
+	pthread_mutex_lock(&wq->lock);
+	pthread_cond_signal(&wq->cond);
+	pthread_mutex_unlock(&wq->lock);
+}
+
+static inline void wake_up_all(wait_queue_head_t *wq)
+{
+	pthread_mutex_lock(&wq->lock);
+	pthread_cond_broadcast(&wq->cond);
+	pthread_mutex_unlock(&wq->lock);
+}
+
+#define msecs_to_jiffies(m) ((unsigned long)(m))
+#define jiffies_to_msecs(j) ((unsigned int)(j))
+
+#define wait_event_timeout(wq, condition, timeout_ms) ({ \
+	long __ret = (long)(timeout_ms); \
+	if (!(condition)) { \
+		struct timespec __ts; \
+		clock_gettime(CLOCK_REALTIME, &__ts); \
+		__ts.tv_sec += (timeout_ms) / 1000; \
+		__ts.tv_nsec += ((timeout_ms) % 1000) * 1000000L; \
+		if (__ts.tv_nsec >= 1000000000L) { __ts.tv_sec++; __ts.tv_nsec -= 1000000000L; } \
+		pthread_mutex_lock(&(wq).lock); \
+		while (!(condition)) { \
+			if (pthread_cond_timedwait(&(wq).cond, &(wq).lock, &__ts) == ETIMEDOUT) { \
+				__ret = (condition) ? 1 : 0; \
+				break; \
+			} \
+		} \
+		pthread_mutex_unlock(&(wq).lock); \
+	} \
+	__ret; })
+
+struct completion {
+	unsigned int done;
+	wait_queue_head_t wait;
+};
+
+static inline void init_completion(struct completion *x)
+{
+	x->done = 0;
+	init_waitqueue_head(&x->wait);
+}
+
+static inline void complete_all(struct completion *x)
+{
+	pthread_mutex_lock(&x->wait.lock);
+	x->done = 1;
+	pthread_cond_broadcast(&x->wait.cond);
+	pthread_mutex_unlock(&x->wait.lock);
+}
+
+/* Workqueues */
+struct work_struct;
+typedef void (*work_func_t)(struct work_struct *work);
+struct work_struct {
+	work_func_t func;
+	bool disabled;
+};
+struct delayed_work {
+	struct work_struct work;
+};
+struct workqueue_struct {
+	char name[32];
+};
+
+static inline void INIT_WORK(struct work_struct *w, work_func_t fn) { w->func = fn; w->disabled = false; }
+static inline void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) { INIT_WORK(&dw->work, fn); }
+static inline void disable_work(struct work_struct *w) { w->disabled = true; }
+static inline void enable_work(struct work_struct *w) { w->disabled = false; }
+
+/* GFP & slab allocation */
+#define GFP_KERNEL 0x1U
+#define GFP_ATOMIC 0x2U
+#define __GFP_ZERO 0x100U
+#define __GFP_HIGHMEM 0x200U
+#define __GFP_NOWARN 0x400U
+#define GFP_KERNEL_ACCOUNT GFP_KERNEL
+
+void *ukshim_kmalloc(size_t size, gfp_t flags);
+void *ukshim_kzalloc(size_t size, gfp_t flags);
+void  ukshim_kfree(const void *ptr);
+
+static inline void *kmalloc(size_t size, gfp_t flags) { return ukshim_kmalloc(size, flags); }
+static inline void *kzalloc(size_t size, gfp_t flags) { return ukshim_kzalloc(size, flags); }
+static inline void *kcalloc(size_t n, size_t size, gfp_t flags) { return ukshim_kzalloc(n * size, flags); }
+static inline void *kvzalloc(size_t size, gfp_t flags) { return ukshim_kzalloc(size, flags); }
+static inline void  kfree(const void *ptr) { ukshim_kfree(ptr); }
+static inline void  kvfree(const void *ptr) { ukshim_kfree(ptr); }
+
+/* Pages & Guest-Physical Address translation */
+struct page {
+	void *host_va;
+	phys_addr_t gpa;
+	unsigned int order;
+};
+
+struct page *ukshim_alloc_pages(gfp_t gfp, unsigned int order);
+void ukshim_free_pages(struct page *page, unsigned int order);
+
+static inline struct page *alloc_pages(gfp_t gfp, unsigned int order) { return ukshim_alloc_pages(gfp, order); }
+static inline struct page *alloc_pages_node(int nid, gfp_t gfp, unsigned int order) { (void)nid; return ukshim_alloc_pages(gfp, order); }
+static inline struct page *alloc_page(gfp_t gfp) { return ukshim_alloc_pages(gfp, 0); }
+static inline void __free_pages(struct page *page, unsigned int order) { ukshim_free_pages(page, order); }
+static inline void __free_page(struct page *page) { ukshim_free_pages(page, 0); }
+static inline void free_pages(unsigned long addr, unsigned int order) { ukshim_phys_free_pages((void *)addr, 1UL << order); }
+static inline void *page_address(const struct page *page) { return page ? page->host_va : NULL; }
+static inline unsigned long page_to_pfn(const struct page *page) { return page ? (unsigned long)(page->gpa >> PAGE_SHIFT) : 0; }
+static inline unsigned long __phys_to_pfn(phys_addr_t pa) { return (unsigned long)(pa >> PAGE_SHIFT); }
+static inline struct page *virt_to_page(const void *va) {
+	static __thread struct page tmp;
+	tmp.host_va = (void *)va;
+	tmp.gpa = ukshim_virt_to_phys(va);
+	tmp.order = 0;
+	return &tmp;
+}
+
+static inline phys_addr_t virt_to_phys(const volatile void *address)
+{
+	return (phys_addr_t)ukshim_virt_to_phys((const void *)address);
+}
+
+static inline void *phys_to_virt(phys_addr_t address)
+{
+	return ukshim_phys_to_virt((uint64_t)address);
+}
+
+#define __pa(x) virt_to_phys(x)
+#define __va(x) phys_to_virt(x)
+#define NUMA_NO_NODE (-1)
+
+/* Time & delays */
+u64 ukshim_ktime_get_ns(void);
+static inline ktime_t ktime_get(void) { return (ktime_t)ukshim_ktime_get_ns(); }
+static inline u64 ktime_get_ns(void) { return ukshim_ktime_get_ns(); }
+static inline ktime_t ktime_add_us(ktime_t kt, u64 usecs) { return kt + (ktime_t)(usecs * 1000ULL); }
+static inline int ktime_compare(ktime_t cmp1, ktime_t cmp2) { return cmp1 < cmp2 ? -1 : (cmp1 > cmp2 ? 1 : 0); }
+static inline void usleep_range(unsigned long min_us, unsigned long max_us) { (void)max_us; if (min_us) usleep((useconds_t)min_us); }
+static inline void udelay(unsigned long us) { if (us) usleep((useconds_t)us); }
+static inline void mdelay(unsigned long ms) { if (ms) usleep((useconds_t)(ms * 1000UL)); }
+
+/* MMIO readl / writel routed through panthor_host_abi */
+u32 ukshim_mmio_read32(const volatile void __iomem *addr);
+void ukshim_mmio_write32(u32 val, volatile void __iomem *addr);
+
+static inline u32 readl(const volatile void __iomem *addr) { return ukshim_mmio_read32(addr); }
+static inline u32 readl_relaxed(const volatile void __iomem *addr) { return ukshim_mmio_read32(addr); }
+static inline void writel(u32 val, volatile void __iomem *addr) { ukshim_mmio_write32(val, addr); }
+static inline void writel_relaxed(u32 val, volatile void __iomem *addr) { ukshim_mmio_write32(val, addr); }
+
+/* Device / platform_device / DMA / IRQ */
+struct device_driver {
+	const char *name;
+};
+
+struct bus_type {
+	const char *name;
+};
+
+extern struct bus_type platform_bus_type;
+
+struct device {
+	const char *name;
+	void *driver_data;
+	int numa_node;
+	const void *of_match_data;
+};
+
+struct platform_device {
+	struct device dev;
+	const char *name;
+};
+
+struct resource {
+	resource_size_t start;
+	resource_size_t end;
+};
+
+static inline void *dev_get_drvdata(const struct device *dev) { return dev ? dev->driver_data : NULL; }
+static inline void dev_set_drvdata(struct device *dev, void *data) { if (dev) dev->driver_data = data; }
+static inline struct platform_device *to_platform_device(struct device *dev) {
+	return container_of(dev, struct platform_device, dev);
+}
+static inline void platform_set_drvdata(struct platform_device *pdev, void *data) {
+	dev_set_drvdata(&pdev->dev, data);
+}
+static inline int dev_to_node(struct device *dev) { return dev ? dev->numa_node : NUMA_NO_NODE; }
+static inline const void *of_device_get_match_data(const struct device *dev) { return dev ? dev->of_match_data : NULL; }
+
+#define dev_err(dev, fmt, ...)  fprintf(stderr, "[dev ERR] " fmt "\n", ##__VA_ARGS__)
+#define dev_warn(dev, fmt, ...) fprintf(stderr, "[dev WARN] " fmt "\n", ##__VA_ARGS__)
+#define dev_info(dev, fmt, ...) fprintf(stderr, "[dev INFO] " fmt "\n", ##__VA_ARGS__)
+#define dev_dbg(dev, fmt, ...)  do { (void)(dev); } while (0)
+
+struct device_driver *driver_find(const char *name, const struct bus_type *bus);
+int driver_for_each_device(struct device_driver *drv, struct device *start,
+			   void *data, int (*fn)(struct device *dev, void *data));
+
+/* DMA mapping */
+enum dma_data_direction {
+	DMA_BIDIRECTIONAL = 0,
+	DMA_TO_DEVICE = 1,
+	DMA_FROM_DEVICE = 2,
+	DMA_NONE = 3,
+};
+
+#define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1))
+
+static inline dma_addr_t dma_map_single(struct device *dev, void *ptr, size_t size,
+					enum dma_data_direction dir)
+{
+	(void)dev; (void)size; (void)dir;
+	return (dma_addr_t)virt_to_phys(ptr);
+}
+
+static inline void dma_unmap_single(struct device *dev, dma_addr_t addr, size_t size,
+				    enum dma_data_direction dir)
+{
+	(void)dev; (void)addr; (void)size; (void)dir;
+}
+
+static inline int dma_mapping_error(struct device *dev, dma_addr_t dma_addr)
+{
+	(void)dev;
+	return dma_addr == 0;
+}
+
+static inline void dma_sync_single_for_device(struct device *dev, dma_addr_t addr,
+					      size_t size, enum dma_data_direction dir)
+{
+	(void)dev; (void)addr; (void)size; (void)dir;
+}
+
+static inline int dma_set_mask_and_coherent(struct device *dev, u64 mask)
+{
+	(void)dev; (void)mask;
+	return 0;
+}
+
+static inline void dma_set_max_seg_size(struct device *dev, unsigned int size)
+{
+	(void)dev; (void)size;
+}
+
+/* IRQs */
+typedef enum irqreturn {
+	IRQ_NONE = 0,
+	IRQ_HANDLED = 1,
+	IRQ_WAKE_THREAD = 2,
+} irqreturn_t;
+
+typedef irqreturn_t (*irq_handler_t)(int, void *);
+
+#define IRQF_SHARED 0x00000080
+#define IRQF_ONESHOT 0x00002000
+
+int platform_get_irq_byname(struct platform_device *pdev, const char *name);
+int platform_get_irq_byname_optional(struct platform_device *pdev, const char *name);
+int devm_request_threaded_irq(struct device *dev, unsigned int irq,
+			      irq_handler_t handler, irq_handler_t thread_fn,
+			      unsigned long irqflags, const char *devname,
+			      void *dev_id);
+void synchronize_irq(unsigned int irq);
+
+/* PM runtime stubs */
+static inline int pm_runtime_get_sync(struct device *dev) { (void)dev; return 0; }
+static inline int pm_runtime_resume_and_get(struct device *dev) { (void)dev; return 0; }
+static inline void pm_runtime_put(struct device *dev) { (void)dev; }
+static inline void pm_runtime_put_autosuspend(struct device *dev) { (void)dev; }
+static inline int pm_runtime_get_if_in_use(struct device *dev) { (void)dev; return 1; }
+static inline int devm_pm_runtime_enable(struct device *dev) { (void)dev; return 0; }
+
+/* NVMEM stub */
+static inline int nvmem_cell_read_variable_le_u64(struct device *dev, const char *cell_id, u64 *val)
+{
+	(void)dev; (void)cell_id; (void)val;
+	return -ENOENT;
+}
+
+
+#ifndef KBUILD_MODNAME
+#define KBUILD_MODNAME "panthor"
+#endif
+#ifndef ENOTSUPP
+#define ENOTSUPP 524
+#endif
+
+struct vm_area_struct {
+	unsigned long vm_start;
+	unsigned long vm_end;
+	unsigned long vm_pgoff;
+	pgprot_t vm_page_prot;
+	void *vm_private_data;
+};
+
+#define check_sub_overflow(a, b, d) __builtin_sub_overflow((a), (b), (d))
+
+static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
+{
+	(void)wq;
+	if (w && w->func && !w->disabled)
+		w->func(w);
+	return true;
+}
+
+static inline char *devm_kasprintf(struct device *dev, gfp_t gfp, const char *fmt, ...)
+{
+	(void)dev; (void)gfp;
+	char *buf = (char *)malloc(128);
+	if (!buf)
+		return NULL;
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, 128, fmt, ap);
+	va_end(ap);
+	return buf;
+}
+
+static inline int dev_err_probe(const struct device *dev, int err, const char *fmt, ...)
+{
+	(void)dev; (void)fmt;
+	return err;
+}
+
+static inline void pm_runtime_set_suspended(struct device *dev) { (void)dev; }
+static inline bool pm_runtime_active(struct device *dev) { (void)dev; return true; }
+
+enum dev_dma_attr {
+	DEV_DMA_NOT_SUPPORTED,
+	DEV_DMA_NON_COHERENT,
+	DEV_DMA_COHERENT,
+};
+static inline enum dev_dma_attr device_get_dma_attr(struct device *dev)
+{
+	(void)dev;
+	return DEV_DMA_COHERENT;
+}
+
+
+/* Additional kernel primitives for unmodified rbtree.c, drm_mm.c, drm_exec.c, drm_gpuvm.c */
+#ifndef __always_inline
+#define __always_inline inline __attribute__((always_inline))
+#endif
+#ifndef __rcu
+#define __rcu
+#endif
+#define rcu_assign_pointer(p, v) do { smp_wmb(); WRITE_ONCE((p), (v)); } while (0)
+#define rcu_dereference(p)       READ_ONCE(p)
+#define rcu_dereference_protected(p, c) ((void)(c), (p))
+#define rcu_read_lock()          do { } while (0)
+#define rcu_read_unlock()        do { } while (0)
+#define kfree_rcu(ptr, rcu_head) kfree(ptr)
+#define synchronize_rcu()        do { } while (0)
+#define cond_resched()           do { } while (0)
+#define might_sleep()            do { } while (0)
+#define might_alloc(gfp)         do { (void)(gfp); } while (0)
+#define in_interrupt()           (false)
+#define ZERO_SIZE_PTR            ((void *)16)
+#define ZERO_OR_NULL_PTR(x)      ((unsigned long)(x) <= (unsigned long)ZERO_SIZE_PTR)
+#define sizeof_field(t, m)       sizeof((((t *)0)->m))
+
+/* kref */
+struct kref {
+	refcount_t refcount;
+};
+static inline void kref_init(struct kref *kref) { refcount_set(&kref->refcount, 1); }
+static inline unsigned int kref_read(const struct kref *kref) { return refcount_read(&kref->refcount); }
+static inline void kref_get(struct kref *kref) { refcount_inc(&kref->refcount); }
+static inline int kref_put(struct kref *kref, void (*release)(struct kref *kref))
+{
+	if (refcount_dec_and_test(&kref->refcount)) {
+		release(kref);
+		return 1;
+	}
+	return 0;
+}
+static inline int __must_check_kref_get_unless_zero(struct kref *kref)
+{
+	return refcount_inc_not_zero(&kref->refcount);
+}
+#define kref_get_unless_zero(k) __must_check_kref_get_unless_zero(k)
+
+/* Extra list helpers */
+static inline void list_move(struct list_head *list, struct list_head *head)
+{
+	list_del(list);
+	list_add(list, head);
+}
+static inline void list_move_tail(struct list_head *list, struct list_head *head)
+{
+	list_del(list);
+	list_add_tail(list, head);
+}
+static inline bool list_is_last(const struct list_head *list, const struct list_head *head)
+{
+	return list->next == head;
+}
+static inline bool list_is_first(const struct list_head *list, const struct list_head *head)
+{
+	return list->prev == head;
+}
+#define list_last_entry(ptr, type, member) list_entry((ptr)->prev, type, member)
+#define list_next_entry(pos, member) list_entry((pos)->member.next, typeof(*(pos)), member)
+#define list_prev_entry(pos, member) list_entry((pos)->member.prev, typeof(*(pos)), member)
+#define list_for_each_entry_safe(pos, n, head, member) 	for (pos = list_entry((head)->next, typeof(*pos), member), 	     n = list_entry(pos->member.next, typeof(*pos), member); 	     &pos->member != (head); 	     pos = n, n = list_entry(n->member.next, typeof(*n), member))
+#define list_for_each_entry_reverse(pos, head, member) 	for (pos = list_last_entry(head, typeof(*pos), member); 	     &pos->member != (head); 	     pos = list_prev_entry(pos, member))
+
+/* llist (lock-less singly linked list) */
+struct llist_node {
+	struct llist_node *next;
+};
+struct llist_head {
+	struct llist_node *first;
+};
+static inline void init_llist_head(struct llist_head *list) { list->first = NULL; }
+static inline bool llist_empty(const struct llist_head *head) { return head->first == NULL; }
+static inline bool llist_add(struct llist_node *new_n, struct llist_head *head)
+{
+	struct llist_node *first;
+	do {
+		first = READ_ONCE(head->first);
+		new_n->next = first;
+	} while (!__atomic_compare_exchange_n(&head->first, &first, new_n, false,
+					      __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+	return first == NULL;
+}
+static inline struct llist_node *llist_del_all(struct llist_head *head)
+{
+	return __atomic_exchange_n(&head->first, NULL, __ATOMIC_ACQ_REL);
+}
+#define llist_entry(ptr, type, member) container_of(ptr, type, member)
+#define llist_for_each_entry_safe(pos, n, node, member) 	for (pos = (node) ? llist_entry((node), typeof(*pos), member) : NULL; 	     pos && ({ n = pos->member.next ? llist_entry(pos->member.next, typeof(*pos), member) : NULL; 1; }); 	     pos = n)
+
+/* ww_mutex & dma_resv (wound-wait mutex + reservation object for drm_exec.c / drm_gpuvm.c) */
+struct ww_class {
+	const char *name;
+};
+struct ww_acquire_ctx {
+	unsigned long stamp;
+	unsigned int acquired;
+	bool wounded;
+	bool is_wait_die;
+};
+struct ww_mutex {
+	struct mutex base;
+	struct ww_acquire_ctx *ctx;
+};
+static inline void ww_acquire_init(struct ww_acquire_ctx *ctx, struct ww_class *ww_class)
+{
+	(void)ww_class;
+	memset(ctx, 0, sizeof(*ctx));
+}
+static inline void ww_acquire_done(struct ww_acquire_ctx *ctx) { (void)ctx; }
+static inline void ww_acquire_fini(struct ww_acquire_ctx *ctx) { (void)ctx; }
+
+enum dma_resv_usage {
+	DMA_RESV_USAGE_KERNEL = 0,
+	DMA_RESV_USAGE_WRITE = 1,
+	DMA_RESV_USAGE_READ = 2,
+	DMA_RESV_USAGE_BOOKKEEP = 3,
+};
+
+struct dma_fence;
+struct dma_resv {
+	struct ww_mutex lock;
+};
+extern struct ww_class reservation_ww_class;
+
+static inline void dma_resv_init(struct dma_resv *obj)
+{
+	mutex_init(&obj->lock.base);
+	obj->lock.ctx = NULL;
+}
+static inline void dma_resv_fini(struct dma_resv *obj)
+{
+	mutex_destroy(&obj->lock.base);
+}
+static inline int dma_resv_lock(struct dma_resv *obj, struct ww_acquire_ctx *ctx)
+{
+	if (ctx && obj->lock.ctx == ctx)
+		return -EALREADY;
+	mutex_lock(&obj->lock.base);
+	obj->lock.ctx = ctx;
+	return 0;
+}
+static inline int dma_resv_lock_interruptible(struct dma_resv *obj, struct ww_acquire_ctx *ctx)
+{
+	return dma_resv_lock(obj, ctx);
+}
+static inline void dma_resv_lock_slow(struct dma_resv *obj, struct ww_acquire_ctx *ctx)
+{
+	(void)dma_resv_lock(obj, ctx);
+}
+static inline int dma_resv_lock_slow_interruptible(struct dma_resv *obj, struct ww_acquire_ctx *ctx)
+{
+	return dma_resv_lock(obj, ctx);
+}
+static inline void dma_resv_unlock(struct dma_resv *obj)
+{
+	obj->lock.ctx = NULL;
+	mutex_unlock(&obj->lock.base);
+}
+static inline bool dma_resv_is_locked(struct dma_resv *obj)
+{
+	(void)obj;
+	return true;
+}
+#define dma_resv_assert_held(obj) do { (void)(obj); } while (0)
+static inline int dma_resv_reserve_fences(struct dma_resv *obj, unsigned int num_fences)
+{
+	(void)obj; (void)num_fences;
+	return 0;
+}
+static inline void dma_resv_add_fence(struct dma_resv *obj, struct dma_fence *fence,
+				      enum dma_resv_usage usage)
+{
+	(void)obj; (void)fence; (void)usage;
+}
+
+static inline void *krealloc(const void *p, size_t new_size, gfp_t flags)
+{
+	(void)flags;
+	return realloc((void *)p, new_size ? new_size : 1);
+}
+static inline void *kvrealloc(const void *p, size_t new_size, gfp_t flags)
+{
+	return krealloc(p, new_size, flags);
+}
+static inline void *kmalloc_array(size_t n, size_t size, gfp_t flags)
+{
+	return kmalloc(n * size, flags);
+}
+static inline void *kvmalloc_array(size_t n, size_t size, gfp_t flags)
+{
+	return kmalloc(n * size, flags);
+}
+
+#define clamp_t(type, val, lo, hi) min_t(type, max_t(type, val, lo), hi)
+#define check_add_overflow(a, b, d) __builtin_add_overflow((a), (b), (d))
+#define check_mul_overflow(a, b, d) __builtin_mul_overflow((a), (b), (d))
+#define __must_check __attribute__((warn_unused_result))
+#define EXPORT_SYMBOL_NS_GPL(sym, ns)
+
+
+#define TYPEOF_UNQUAL(exp) typeof(exp)
+#define rcu_dereference_raw(p) READ_ONCE(p)
+#define BUILD_BUG_ON_INVALID(e) ((void)(sizeof((__force long)(e))))
+#define WARN(cond, fmt, ...) ({ 	int __r = !!(cond); 	if (__r) fprintf(stderr, "[ukshim WARN] " fmt "\n", ##__VA_ARGS__); 	__r; })
+
+static inline bool test_bit(int nr, const volatile unsigned long *addr)
+{
+	return ((addr[nr / BITS_PER_LONG] >> (nr % BITS_PER_LONG)) & 1UL) != 0;
+}
+static inline void __set_bit(int nr, volatile unsigned long *addr)
+{
+	addr[nr / BITS_PER_LONG] |= (1UL << (nr % BITS_PER_LONG));
+}
+static inline void __clear_bit(int nr, volatile unsigned long *addr)
+{
+	addr[nr / BITS_PER_LONG] &= ~(1UL << (nr % BITS_PER_LONG));
+}
+static inline void clear_bit_unlock(int nr, volatile unsigned long *addr)
+{
+	__atomic_fetch_and(&addr[nr / BITS_PER_LONG], ~(1UL << (nr % BITS_PER_LONG)), __ATOMIC_RELEASE);
+}
+static inline bool is_power_of_2(unsigned long n)
+{
+	return n != 0 && ((n & (n - 1)) == 0);
+}
+static inline u64 div64_u64_rem(u64 dividend, u64 divisor, u64 *remainder)
+{
+	*remainder = dividend % divisor;
+	return dividend / divisor;
+}
+static inline void __list_del_entry(struct list_head *entry)
+{
+	entry->next->prev = entry->prev;
+	entry->prev->next = entry->next;
+}
+
+
+static inline void atomic_add(int i, atomic_t *v)
+{
+	(void)__atomic_add_fetch(&v->counter, i, __ATOMIC_SEQ_CST);
+}
+static inline int kref_put_mutex(struct kref *kref,
+				 void (*release)(struct kref *kref),
+				 struct mutex *lock)
+{
+	if (refcount_dec_and_test(&kref->refcount)) {
+		mutex_lock(lock);
+		release(kref);
+		return 1;
+	}
+	return 0;
+}
+static inline void init_llist_node(struct llist_node *node)
+{
+	node->next = node;
+}
+#define llist_for_each_entry(pos, node, member) 	for (pos = (node) ? llist_entry((node), typeof(*pos), member) : NULL; 	     pos != NULL; 	     pos = pos->member.next ? llist_entry(pos->member.next, typeof(*pos), member) : NULL)
+
+static inline void __list_splice(const struct list_head *list,
+				 struct list_head *prev, struct list_head *next)
+{
+	struct list_head *first = list->next;
+	struct list_head *last = list->prev;
+	first->prev = prev;
+	prev->next = first;
+	last->next = next;
+	next->prev = last;
+}
+static inline void list_splice(const struct list_head *list, struct list_head *head)
+{
+	if (!list_empty(list))
+		__list_splice(list, head, head->next);
+}
+static inline void *kmemdup(const void *src, size_t len, gfp_t gfp)
+{
+	void *p = kmalloc(len, gfp);
+	if (p)
+		memcpy(p, src, len);
+	return p;
+}
+#define kzalloc_obj(obj, ...) ((typeof(&(obj)))kzalloc(sizeof(obj), GFP_KERNEL))
+#define kvmalloc_objs(obj, nr, ...) ((typeof(&(obj)))kcalloc((nr), sizeof(obj), GFP_KERNEL))
+
+
+typedef unsigned long pgoff_t;
+typedef size_t __kernel_size_t;
+#define kmalloc_obj(obj, ...) ((typeof(&(obj)))kmalloc(sizeof(obj), GFP_KERNEL))
+#define WARN_ONCE(cond, fmt, ...) WARN(cond, fmt, ##__VA_ARGS__)
+static inline void set_bit(int nr, volatile unsigned long *addr)
+{
+	__atomic_fetch_or(&addr[nr / BITS_PER_LONG], (1UL << (nr % BITS_PER_LONG)), __ATOMIC_SEQ_CST);
+}
+struct folio {
+	unsigned long flags;
+	struct list_head lru;
+	void *mapping;
+	pgoff_t index;
+	void *private;
+	atomic_t _mapcount;
+	atomic_t _refcount;
+};
+static inline struct folio *virt_to_folio(const void *va)
+{
+	static __thread struct folio tmp;
+	memset(&tmp, 0, sizeof(tmp));
+	return &tmp;
+}
+
+#include "linux/cleanup.h"
+
+#endif /* UKSHIM_BASE_H */
+
