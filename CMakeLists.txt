@@ -3,6 +3,7 @@ project(panthor_lifted C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 enable_testing()
 
 set(PANTHOR_KERNEL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset")
@@ -34,6 +35,7 @@ add_library(panthor_kernel_lifted STATIC
     ukshim/src/ukshim_dma_fence.c
     ukshim/src/ukshim_drm_sched.c
     ukshim/src/ukshim_drm_gem.c
+    ukshim/src/ukshim_drm_syncobj.c
     ukshim/src/ukshim_panthor_glue.c
     ${PANTHOR_KERNEL_ROOT}/lib/rbtree.c
     ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_mm.c
@@ -46,6 +48,9 @@ add_library(panthor_kernel_lifted STATIC
     ${PANTHOR_DRV_DIR}/panthor_mmu.c
     ${PANTHOR_DRV_DIR}/panthor_fw.c
     ${PANTHOR_DRV_DIR}/panthor_heap.c
+    ${PANTHOR_DRV_DIR}/panthor_sched.c
+    ${PANTHOR_DRV_DIR}/panthor_device.c
+    ${PANTHOR_DRV_DIR}/panthor_drv.c
 )
 target_include_directories(panthor_kernel_lifted
     PUBLIC
@@ -56,6 +61,7 @@ target_include_directories(panthor_kernel_lifted
         ${PANTHOR_KERNEL_ROOT}/drivers/iommu
         ${PANTHOR_DRV_DIR}
 )
+target_compile_definitions(panthor_kernel_lifted PRIVATE CONFIG_ARM_ARCH_TIMER=1)
 target_compile_options(panthor_kernel_lifted PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
     -Wno-missing-field-initializers -Wno-pointer-arith -Wno-unused-function
@@ -65,6 +71,38 @@ target_link_libraries(panthor_kernel_lifted PUBLIC panthor_host_runtime)
 # Aggregate interface target
 add_library(panthor_lifted INTERFACE)
 target_link_libraries(panthor_lifted INTERFACE panthor_kernel_lifted panthor_host_runtime)
+
+
+# Target 3: Userspace DRM/IOCTL kernel bridge (static, safe for direct linking / basedpan)
+add_library(panthor_emu_core STATIC
+    src/panthor_emu_kernel_bridge.c
+)
+target_include_directories(panthor_emu_core
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include
+        ${PANTHOR_KERNEL_ROOT}/include
+        ${PANTHOR_KERNEL_ROOT}/include/uapi
+        ${PANTHOR_DRV_DIR}
+)
+target_compile_definitions(panthor_emu_core PRIVATE
+    PANTHOR_DEFAULT_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
+)
+target_compile_options(panthor_emu_core PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
+)
+target_link_libraries(panthor_emu_core PUBLIC panthor_lifted)
+
+# Target 4: LD_PRELOAD shared library (`libpanthor_emu.so`) for unmodified Mesa libvulkan_panfrost.so
+add_library(panthor_emu SHARED
+    src/panthor_emu_preload.c
+)
+target_include_directories(panthor_emu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(panthor_emu PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
+)
+target_link_libraries(panthor_emu PRIVATE panthor_emu_core dl pthread)
 
 add_executable(test_uapi_audit tests/test_uapi_audit.c)
 target_link_libraries(test_uapi_audit PRIVATE panthor_lifted)
@@ -105,3 +143,13 @@ add_test(
     NAME test_diff_equiv_traces
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diff_equiv_traces.py
 )
+
+add_executable(test_panthor_group_submit tests/test_panthor_group_submit.c)
+target_include_directories(test_panthor_group_submit PRIVATE
+    ${PANTHOR_KERNEL_ROOT}/include/uapi
+)
+target_compile_definitions(test_panthor_group_submit PRIVATE
+    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
+)
+target_link_libraries(test_panthor_group_submit PRIVATE panthor_emu_core)
+add_test(NAME test_panthor_group_submit COMMAND test_panthor_group_submit)

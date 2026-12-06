@@ -90,7 +90,7 @@ static int test_dma_fence_and_sched(void)
 
 	struct dma_fence *f = (struct dma_fence *)kzalloc(sizeof(*f), GFP_KERNEL);
 	CHECK(f != NULL);
-	dma_fence_init(f, NULL, &lock, dma_fence_context_alloc(1), 1);
+	dma_fence_init(f, NULL, &lock, dma_fence_context_alloc(1), 1, 0);
 	CHECK(!dma_fence_is_signaled(f));
 
 	struct test_fence_cb_wrap cbw;

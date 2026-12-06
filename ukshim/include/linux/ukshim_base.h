@@ -98,6 +98,7 @@ typedef uint64_t pgprot_t;
 #define MODULE_AUTHOR(x)
 #define MODULE_DESCRIPTION(x)
 #define MODULE_FIRMWARE(x)
+#define MODULE_IMPORT_NS(x)
 #define MODULE_PARM_DESC(x, y)
 #define module_param_named(a, b, c, d)
 #define THIS_MODULE NULL
@@ -454,8 +455,12 @@ struct work_struct {
 	work_func_t func;
 	bool disabled;
 };
+struct timer_list {
+	unsigned long expires;
+};
 struct delayed_work {
 	struct work_struct work;
+	struct timer_list timer;
 };
 struct workqueue_struct {
 	char name[32];
@@ -546,8 +551,14 @@ static inline void writel(u32 val, volatile void __iomem *addr) { ukshim_mmio_wr
 static inline void writel_relaxed(u32 val, volatile void __iomem *addr) { ukshim_mmio_write32(val, addr); }
 
 /* Device / platform_device / DMA / IRQ */
+struct dev_pm_ops;
+struct of_device_id;
+struct attribute_group;
 struct device_driver {
 	const char *name;
+	const struct dev_pm_ops *pm;
+	const struct of_device_id *of_match_table;
+	const struct attribute_group **dev_groups;
 };
 
 struct bus_type {
@@ -556,11 +567,15 @@ struct bus_type {
 
 extern struct bus_type platform_bus_type;
 
+struct dev_pm_domain {
+	int unused;
+};
 struct device {
 	const char *name;
 	void *driver_data;
 	int numa_node;
 	const void *of_match_data;
+	struct dev_pm_domain *pm_domain;
 };
 
 struct platform_device {
@@ -682,22 +697,26 @@ static inline int nvmem_cell_read_variable_le_u64(struct device *dev, const char
 #define ENOTSUPP 524
 #endif
 
+struct file;
+struct vm_fault;
+struct vm_operations_struct;
 struct vm_area_struct {
 	unsigned long vm_start;
 	unsigned long vm_end;
 	unsigned long vm_pgoff;
+	unsigned long vm_flags;
 	pgprot_t vm_page_prot;
+	const struct vm_operations_struct *vm_ops;
 	void *vm_private_data;
+	struct file *vm_file;
 };
 
 #define check_sub_overflow(a, b, d) __builtin_sub_overflow((a), (b), (d))
 
+bool ukshim_queue_work(struct workqueue_struct *wq, struct work_struct *w);
 static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
 {
-	(void)wq;
-	if (w && w->func && !w->disabled)
-		w->func(w);
-	return true;
+	return ukshim_queue_work(wq, w);
 }
 
 static inline char *devm_kasprintf(struct device *dev, gfp_t gfp, const char *fmt, ...)
@@ -1057,10 +1076,12 @@ struct task_struct {
 	char comm[TASK_COMM_LEN];
 	pid_t pid;
 	pid_t tgid;
+	struct task_struct *group_leader;
 };
 static inline struct task_struct *ukshim_current(void)
 {
-	static __thread struct task_struct t = { .comm = "panthor_emu", .pid = 1, .tgid = 1 };
+	static __thread struct task_struct t = { .comm = "panthor_emu", .pid = 1, .tgid = 1, .group_leader = NULL };
+	if (!t.group_leader) t.group_leader = &t;
 	return &t;
 }
 #define current ukshim_current()
@@ -1096,8 +1117,11 @@ static inline struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, 
 static inline void destroy_workqueue(struct workqueue_struct *wq) { free(wq); }
 static inline bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay)
 {
-	(void)wq; (void)dwork; (void)delay;
-	return false;
+	if (!dwork) return false;
+	dwork->timer.expires = (unsigned long)(ukshim_ktime_get_ns() / 1000000ULL) + delay;
+	if (delay == 0)
+		return ukshim_queue_work(wq, &dwork->work);
+	return true;
 }
 static inline bool cancel_delayed_work_sync(struct delayed_work *dwork) { (void)dwork; return false; }
 static inline bool flush_work(struct work_struct *work) { (void)work; return false; }
@@ -1171,7 +1195,7 @@ static inline bool disable_delayed_work_sync(struct delayed_work *dwork)
 static inline bool dma_fence_begin_signalling(void) { return false; }
 static inline void dma_fence_end_signalling(bool cookie) { (void)cookie; }
 
-static inline struct folio *page_folio(struct page *pg)
+static inline struct folio *page_folio(const struct page *pg)
 {
 	return virt_to_folio(pg ? pg->host_va : NULL);
 }
@@ -1184,6 +1208,372 @@ static inline size_t folio_size(const struct folio *f)
 
 int kmem_cache_alloc_bulk(struct kmem_cache *s, gfp_t flags, size_t size, void **p);
 void kmem_cache_free_bulk(struct kmem_cache *s, size_t size, void **p);
+
+
+/* Phase P3 additions for unmodified panthor_device.c, panthor_drv.c, panthor_sched.c */
+#ifndef WQ_MEM_RECLAIM
+#define WQ_MEM_RECLAIM (1U << 3)
+#endif
+#ifndef CAP_SYS_NICE
+#define CAP_SYS_NICE 23
+#endif
+static inline bool capable(int cap) { (void)cap; return true; }
+
+#define jiffies ((unsigned long)(ukshim_ktime_get_ns() / 1000000ULL))
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+#define time_before(a, b) time_after(b, a)
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#define time_is_before_jiffies(a) time_after(jiffies, a)
+#define jiffies_to_usecs(j) ((unsigned int)((j) * 1000U))
+
+struct timespec64 {
+	s64 tv_sec;
+	long tv_nsec;
+};
+static inline void ktime_get_raw_ts64(struct timespec64 *ts)
+{
+	u64 ns = ukshim_ktime_get_ns();
+	ts->tv_sec = (s64)(ns / 1000000000ULL);
+	ts->tv_nsec = (long)(ns % 1000000000ULL);
+}
+static inline struct timespec64 ktime_to_timespec64(ktime_t kt)
+{
+	struct timespec64 ts;
+	ts.tv_sec = kt / 1000000000LL;
+	ts.tv_nsec = (long)(kt % 1000000000LL);
+	return ts;
+}
+static inline u64 ktime_get_raw_ns(void) { return ukshim_ktime_get_ns(); }
+
+typedef unsigned int vm_fault_t;
+#define VM_FAULT_SIGBUS  0x0002U
+#define VM_FAULT_NOPAGE  0x0100U
+#define VM_READ          0x00000001UL
+#define VM_WRITE         0x00000002UL
+#define VM_EXEC          0x00000004UL
+#define VM_SHARED        0x00000008UL
+#define VM_MAYWRITE      0x00000020UL
+#define VM_PFNMAP        0x00000400UL
+#define VM_IO            0x00004000UL
+#define VM_DONTCOPY      0x00020000UL
+#define VM_DONTEXPAND    0x00040000UL
+#define VM_NORESERVE     0x00200000UL
+#define VM_DONTDUMP      0x04000000UL
+
+struct vm_fault {
+	struct vm_area_struct *vma;
+	unsigned long address;
+	unsigned long pgoff;
+};
+
+struct vm_operations_struct {
+	vm_fault_t (*fault)(struct vm_fault *vmf);
+	void (*open)(struct vm_area_struct *area);
+	void (*close)(struct vm_area_struct *area);
+};
+
+static inline void vm_flags_set(struct vm_area_struct *vma, unsigned long flags)
+{
+	if (vma) vma->vm_flags |= flags;
+}
+static inline void vm_flags_clear(struct vm_area_struct *vma, unsigned long flags)
+{
+	if (vma) vma->vm_flags &= ~flags;
+}
+static inline vm_fault_t vmf_insert_pfn(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn)
+{
+	(void)vma; (void)addr; (void)pfn;
+	return VM_FAULT_NOPAGE;
+}
+static inline pgprot_t pgprot_noncached(pgprot_t p) { return p; }
+static inline pgprot_t pgprot_writecombine(pgprot_t p) { return p; }
+static inline void unmap_mapping_range(void *mapping, loff_t holebegin, loff_t holelen, int even_cows)
+{
+	(void)mapping; (void)holebegin; (void)holelen; (void)even_cows;
+}
+
+#define FOP_UNSIGNED_OFFSET (1U << 0)
+struct inode {
+	void *i_mapping;
+};
+struct file {
+	void *private_data;
+	struct inode *f_inode;
+};
+struct file_operations {
+	void *owner;
+	int (*open)(struct inode *, struct file *);
+	int (*release)(struct inode *, struct file *);
+	long (*unlocked_ioctl)(struct file *, unsigned int, unsigned long);
+	long (*compat_ioctl)(struct file *, unsigned int, unsigned long);
+	int (*mmap)(struct file *, struct vm_area_struct *);
+	unsigned int (*poll)(struct file *, void *);
+	ssize_t (*read)(struct file *, char *, size_t, loff_t *);
+	loff_t (*llseek)(struct file *, loff_t, int);
+	unsigned long (*get_unmapped_area)(struct file *, unsigned long, unsigned long, unsigned long, unsigned long);
+	void (*show_fdinfo)(void *, struct file *);
+	unsigned int fop_flags;
+};
+
+struct of_device_id {
+	char compatible[128];
+	const void *data;
+};
+#define MODULE_DEVICE_TABLE(type, name)
+
+struct attribute {
+	const char *name;
+	unsigned short mode;
+};
+struct device_attribute {
+	struct attribute attr;
+	ssize_t (*show)(struct device *dev, struct device_attribute *attr, char *buf);
+	ssize_t (*store)(struct device *dev, struct device_attribute *attr, const char *buf, size_t count);
+};
+struct attribute_group {
+	struct attribute **attrs;
+};
+#define DEVICE_ATTR_RW(_name) 	struct device_attribute dev_attr_##_name = { 		.attr = { .name = #_name, .mode = 0644 }, 		.show = _name##_show, 		.store = _name##_store, 	}
+#define ATTRIBUTE_GROUPS(_name) 	static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; 	static const struct attribute_group *_name##_groups[] = { &_name##_group, NULL }
+
+struct dev_pm_ops {
+	int (*runtime_suspend)(struct device *dev);
+	int (*runtime_resume)(struct device *dev);
+	int (*runtime_idle)(struct device *dev);
+};
+#define DEFINE_RUNTIME_DEV_PM_OPS(name, suspend_fn, resume_fn, idle_fn) 	const struct dev_pm_ops name = { 		.runtime_suspend = suspend_fn, 		.runtime_resume = resume_fn, 		.runtime_idle = idle_fn, 	}
+#define pm_ptr(_ptr) (_ptr)
+
+struct platform_driver {
+	int (*probe)(struct platform_device *);
+	void (*remove)(struct platform_device *);
+	struct device_driver driver;
+};
+
+void ukshim_set_panthor_module_init(int (*fn)(void));
+int ukshim_run_panthor_module_init(void);
+struct platform_driver *ukshim_get_registered_platform_driver(void);
+int platform_driver_register(struct platform_driver *drv);
+static inline void platform_driver_unregister(struct platform_driver *drv) { (void)drv; }
+static inline void *platform_get_drvdata(const struct platform_device *pdev) { return pdev ? pdev->dev.driver_data : NULL; }
+static inline int sysfs_emit(char *buf, const char *fmt, ...)
+{
+	va_list ap; va_start(ap, fmt);
+	int n = vsnprintf(buf, PAGE_SIZE, fmt, ap);
+	va_end(ap); return n;
+}
+static inline int kstrtouint(const char *s, unsigned int base, unsigned int *res)
+{
+	char *end = NULL;
+	unsigned long v = strtoul(s, &end, (int)base);
+	if (end == s) return -EINVAL;
+	*res = (unsigned int)v;
+	return 0;
+}
+static inline int kstrtou64(const char *s, unsigned int base, u64 *res)
+{
+	char *end = NULL;
+	unsigned long long v = strtoull(s, &end, (int)base);
+	if (end == s) return -EINVAL;
+	*res = (u64)v;
+	return 0;
+}
+static inline u64 arch_timer_read_counter(void) { return (ukshim_ktime_get_ns() / 1000ULL) * 26ULL; }
+static inline int dev_pm_domain_attach_list(struct device *dev, const void *data, void **list) { (void)dev; (void)data; if (list) *list = NULL; return 0; }
+static inline void dev_pm_domain_detach_list(void *list) { (void)list; }
+static inline void pm_runtime_set_autosuspend_delay(struct device *dev, int delay) { (void)dev; (void)delay; }
+static inline void pm_runtime_use_autosuspend(struct device *dev) { (void)dev; }
+static inline void pm_runtime_dont_use_autosuspend(struct device *dev) { (void)dev; }
+static inline void pm_runtime_set_active(struct device *dev) { (void)dev; }
+static inline void pm_runtime_mark_last_busy(struct device *dev) { (void)dev; }
+static inline void pm_runtime_put_sync_autosuspend(struct device *dev) { (void)dev; }
+static inline int pm_runtime_get_if_active(struct device *dev) { (void)dev; return 1; }
+static inline void pm_runtime_put_noidle(struct device *dev) { (void)dev; }
+static inline void pm_runtime_get_noresume(struct device *dev) { (void)dev; }
+static inline void drain_workqueue(struct workqueue_struct *wq) { (void)wq; }
+static inline void flush_workqueue(struct workqueue_struct *wq) { (void)wq; }
+static inline bool cancel_work_sync(struct work_struct *w) { (void)w; return false; }
+static inline bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay)
+{
+	if (!dw) return false;
+	dw->timer.expires = jiffies + delay;
+	if (delay == 0)
+		return ukshim_queue_work(wq, &dw->work);
+	return true;
+}
+static inline void *devm_clk_get(struct device *dev, const char *id) { (void)dev; (void)id; return (void *)0x1; }
+static inline void *devm_clk_get_optional(struct device *dev, const char *id) { (void)dev; (void)id; return NULL; }
+static inline int clk_prepare_enable(void *clk) { (void)clk; return 0; }
+static inline void clk_disable_unprepare(void *clk) { (void)clk; }
+void *ukshim_get_mmio_base(void);
+static inline loff_t noop_llseek(struct file *f, loff_t off, int w) { (void)f; (void)off; (void)w; return 0; }
+static inline void *devm_platform_ioremap_resource(struct platform_device *pdev, unsigned int index)
+{
+	(void)pdev; (void)index;
+	return ukshim_get_mmio_base();
+}
+#define module_init(x) \
+	static void __attribute__((constructor)) __ukshim_modinit_reg_##x(void) { \
+		ukshim_set_panthor_module_init(x); \
+	}
+#define module_exit(x)
+#define MODULE_AUTHOR(x)
+#define MODULE_DESCRIPTION(x)
+#define MODULE_LICENSE(x)
+#define MODULE_FIRMWARE(x)
+#define THIS_MODULE NULL
+
+
+/* Atomic, bitop, uaccess, time, and workqueue helpers for P3 unmodified kernel files */
+static inline bool test_and_set_bit(unsigned long nr, volatile unsigned long *addr)
+{
+	unsigned long mask = 1UL << (nr & (BITS_PER_LONG - 1));
+	volatile unsigned long *p = addr + (nr / BITS_PER_LONG);
+	unsigned long old = __atomic_fetch_or(p, mask, __ATOMIC_SEQ_CST);
+	return (old & mask) != 0;
+}
+
+static inline bool atomic_dec_and_test(atomic_t *v)
+{
+	return __atomic_sub_fetch(&v->counter, 1, __ATOMIC_SEQ_CST) == 0;
+}
+
+static inline void atomic_or(int i, atomic_t *v)
+{
+	__atomic_fetch_or(&v->counter, i, __ATOMIC_SEQ_CST);
+}
+
+static inline int atomic_xchg(atomic_t *v, int new_val)
+{
+	return __atomic_exchange_n(&v->counter, new_val, __ATOMIC_SEQ_CST);
+}
+
+static inline u64 get_jiffies_64(void)
+{
+	return ukshim_ktime_get_ns() / 1000000ULL;
+}
+
+static inline bool time_before64(u64 a, u64 b)
+{
+	return (s64)(b - a) > 0;
+}
+
+static inline bool cancel_work(struct work_struct *w) { (void)w; return false; }
+static inline bool cancel_delayed_work(struct delayed_work *dw) { (void)dw; return false; }
+static inline bool delayed_work_pending(struct delayed_work *dw) { (void)dw; return false; }
+static inline void enable_delayed_work(struct delayed_work *dw) { if (dw) dw->work.disabled = false; }
+static inline void disable_work_sync(struct work_struct *w) { if (w) w->disabled = true; }
+static inline void wait_for_completion(struct completion *c) { if (c) (void)wait_event_timeout(c->wait, c->done != 0, 5000); }
+
+static inline void pm_runtime_get(struct device *dev) { (void)dev; }
+static inline void pm_runtime_put_sync_suspend(struct device *dev) { (void)dev; }
+struct dev_pm_domain_list;
+static inline int devm_pm_domain_attach_list(struct device *dev, const void *data, struct dev_pm_domain_list **list)
+{
+	return dev_pm_domain_attach_list(dev, data, (void **)list);
+}
+
+static inline void *devm_platform_get_and_ioremap_resource(struct platform_device *pdev,
+							   unsigned int index,
+							   struct resource **res)
+{
+	static struct resource r = { .start = 0, .end = 0x100000 };
+	if (res) *res = &r;
+	return devm_platform_ioremap_resource(pdev, index);
+}
+
+static inline vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *vma, unsigned long addr,
+					     unsigned long pfn, pgprot_t pgprot)
+{
+	(void)pgprot;
+	return vmf_insert_pfn(vma, addr, pfn);
+}
+
+static inline char *kasprintf(gfp_t gfp, const char *fmt, ...)
+{
+	(void)gfp;
+	char *buf = (char *)malloc(128);
+	if (!buf) return NULL;
+	va_list ap; va_start(ap, fmt);
+	vsnprintf(buf, 128, fmt, ap);
+	va_end(ap);
+	return buf;
+}
+
+static inline char *get_task_comm(char *buf, struct task_struct *tsk)
+{
+	if (buf && tsk) {
+		snprintf(buf, TASK_COMM_LEN, "%s", tsk->comm);
+	}
+	return buf;
+}
+
+static inline int PTR_ERR_OR_ZERO(const void *ptr)
+{
+	return IS_ERR(ptr) ? (int)PTR_ERR(ptr) : 0;
+}
+
+static inline void __user *u64_to_user_ptr(u64 x)
+{
+	return (void __user *)(uintptr_t)x;
+}
+
+static inline unsigned long copy_from_user(void *to, const void __user *from, unsigned long n)
+{
+	if (!to || !from) return n;
+	memcpy(to, from, n);
+	return 0;
+}
+
+static inline unsigned long copy_to_user(void __user *to, const void *from, unsigned long n)
+{
+	if (!to || !from) return n;
+	memcpy(to, from, n);
+	return 0;
+}
+
+static inline unsigned long clear_user(void __user *to, unsigned long n)
+{
+	if (!to) return n;
+	memset(to, 0, n);
+	return 0;
+}
+
+static inline int copy_struct_from_user(void *dst, size_t ksize, const void __user *src, size_t usize)
+{
+	if (!dst || !src) return -EFAULT;
+	size_t size = ksize < usize ? ksize : usize;
+	memcpy(dst, src, size);
+	if (ksize > usize)
+		memset((u8 *)dst + usize, 0, ksize - usize);
+	return 0;
+}
+
+static inline char *strndup_user(const char __user *s, long n)
+{
+	if (!s || n <= 0) return ERR_PTR(-EFAULT);
+	size_t len = strnlen((const char *)s, (size_t)n);
+	char *out = (char *)malloc(len + 1);
+	if (!out) return ERR_PTR(-ENOMEM);
+	memcpy(out, s, len);
+	out[len] = '\0';
+	return out;
+}
+
+static inline void preempt_disable(void) {}
+static inline void preempt_enable(void) {}
+#define local_irq_save(flags) do { (flags) = 0; } while (0)
+#define local_irq_restore(flags) do { (void)(flags); } while (0)
+static inline u64 local_clock(void) { return ukshim_ktime_get_ns(); }
+static inline void ktime_get_ts64(struct timespec64 *ts) { ktime_get_raw_ts64(ts); }
+static inline void timens_add_monotonic(struct timespec64 *ts) { (void)ts; }
+static inline int kstrtou32(const char *s, unsigned int base, u32 *res)
+{
+	unsigned int tmp = 0;
+	int r = kstrtouint(s, base, &tmp);
+	if (!r && res) *res = tmp;
+	return r;
+}
 
 #include "linux/cleanup.h"
 

@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * GEM backing, shmem page allocation (`memfd_create` + `ukshim_phys_arena`),
- * `vmap`, `sg_table`, and `kmem_cache` runtime for unmodified `panthor_gem.c`
- * and `panthor_mmu.c`.
+ * per-file handle IDR, mmap offset tracking, `vmap`, `sg_table`, and
+ * `kmem_cache` runtime.
  */
 #include "drm/ukshim_drm_base.h"
+#include "drm/drm_syncobj.h"
 #include "linux/scatterlist.h"
 #include "linux/iosys-map.h"
 
@@ -33,8 +34,12 @@ int drm_gem_create_mmap_offset(struct drm_gem_object *obj)
 	if (!obj)
 		return -EINVAL;
 	if (obj->mmap_offset == 0) {
-		obj->mmap_offset = g_next_mmap_offset;
-		g_next_mmap_offset += ALIGN(obj->size ? obj->size : PAGE_SIZE, PAGE_SIZE) + PAGE_SIZE;
+		size_t stride = ALIGN(obj->size ? obj->size : PAGE_SIZE, PAGE_SIZE) + PAGE_SIZE;
+		u64 off = __atomic_fetch_add(&g_next_mmap_offset, (u64)stride, __ATOMIC_SEQ_CST);
+		obj->mmap_offset = off;
+		obj->vma_node.vm_offset = off;
+	} else if (obj->vma_node.vm_offset == 0) {
+		obj->vma_node.vm_offset = obj->mmap_offset;
 	}
 	return 0;
 }
@@ -48,6 +53,12 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 {
 	if (!obj)
 		return ERR_PTR(-EINVAL);
+
+	/* Idempotent: return existing backing pages without leaking (fixes Audit S-03). */
+	if (obj->ukshim_backing) {
+		struct ukshim_gem_backing *existing = (struct ukshim_gem_backing *)obj->ukshim_backing;
+		return existing->pages;
+	}
 
 	size_t aligned = ALIGN(obj->size ? obj->size : PAGE_SIZE, PAGE_SIZE);
 	size_t nr_pages = aligned >> PAGE_SHIFT;
@@ -98,11 +109,10 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 void drm_gem_put_pages(struct drm_gem_object *obj, struct page **pages,
 		       bool dirty, bool accessed)
 {
-	(void)dirty; (void)accessed;
+	(void)dirty; (void)accessed; (void)pages;
 	if (!obj || !obj->ukshim_backing)
 		return;
 	struct ukshim_gem_backing *bk = (struct ukshim_gem_backing *)obj->ukshim_backing;
-	(void)pages;
 	if (bk->pages) {
 		for (size_t i = 0; i < bk->nr_pages; i++)
 			free(bk->pages[i]);
@@ -117,10 +127,27 @@ void drm_gem_put_pages(struct drm_gem_object *obj, struct page **pages,
 	obj->ukshim_backing = NULL;
 }
 
+int ukshim_drm_gem_get_backing(struct drm_gem_object *obj, int *out_memfd,
+			       void **out_host_va, uint64_t *out_gpa, size_t *out_size)
+{
+	if (!obj)
+		return -EINVAL;
+	if (!obj->ukshim_backing) {
+		struct page **pgs = drm_gem_get_pages(obj);
+		if (IS_ERR(pgs))
+			return (int)PTR_ERR(pgs);
+	}
+	struct ukshim_gem_backing *bk = (struct ukshim_gem_backing *)obj->ukshim_backing;
+	if (out_memfd) *out_memfd = bk->memfd;
+	if (out_host_va) *out_host_va = bk->host_va;
+	if (out_gpa) *out_gpa = bk->gpa;
+	if (out_size) *out_size = bk->size;
+	return 0;
+}
+
 void *vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t prot)
 {
 	(void)count; (void)flags; (void)prot;
-	/* Our memfd/phys_arena backing is already contiguous in host VA! */
 	return (pages && pages[0]) ? pages[0]->host_va : NULL;
 }
 
@@ -177,7 +204,6 @@ void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt,
 	(void)dev; (void)sgt; (void)dir; (void)attrs;
 }
 
-/* kmem_cache backed by ukshim_phys_arena when size >= PAGE_SIZE (panthor_mmu pt_cache!) */
 struct kmem_cache {
 	char name[64];
 	unsigned int size;
@@ -273,8 +299,90 @@ void drm_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
 		iosys_map_clear(map);
 }
 
+void ukshim_drm_file_init(struct drm_file *filp, struct drm_device *dev, u64 client_id)
+{
+	if (!filp)
+		return;
+	memset(filp, 0, sizeof(*filp));
+	filp->client_id = client_id;
+	filp->minor = dev ? dev->render : NULL;
+	xa_init_flags(&filp->object_idr, XA_FLAGS_ALLOC1);
+	xa_init_flags(&filp->syncobj_idr, XA_FLAGS_ALLOC1);
+	filp->idrs_inited = true;
+}
+
+void ukshim_drm_file_fini(struct drm_file *filp)
+{
+	if (!filp || !filp->idrs_inited)
+		return;
+	unsigned long idx;
+	void *entry;
+	xa_for_each(&filp->object_idr, idx, entry) {
+		struct drm_gem_object *obj = (struct drm_gem_object *)entry;
+		xa_erase(&filp->object_idr, idx);
+		drm_gem_object_put(obj);
+	}
+	xa_destroy(&filp->object_idr);
+	xa_for_each(&filp->syncobj_idr, idx, entry) {
+		struct drm_syncobj *s = (struct drm_syncobj *)entry;
+		xa_erase(&filp->syncobj_idr, idx);
+		drm_syncobj_put(s);
+	}
+	xa_destroy(&filp->syncobj_idr);
+	filp->idrs_inited = false;
+}
+
+int drm_gem_handle_create(struct drm_file *filp, struct drm_gem_object *obj, u32 *handlep)
+{
+	if (!filp || !obj || !handlep)
+		return -EINVAL;
+	if (!filp->idrs_inited) {
+		xa_init_flags(&filp->object_idr, XA_FLAGS_ALLOC1);
+		xa_init_flags(&filp->syncobj_idr, XA_FLAGS_ALLOC1);
+		filp->idrs_inited = true;
+	}
+	u32 id = 0;
+	int ret = xa_alloc(&filp->object_idr, &id, obj, XA_LIMIT(1, U32_MAX), GFP_KERNEL);
+	if (ret)
+		return ret;
+	drm_gem_object_get(obj);
+	*handlep = id;
+	return 0;
+}
+
+int drm_gem_handle_delete(struct drm_file *filp, u32 handle)
+{
+	if (!filp || !filp->idrs_inited || handle == 0)
+		return -EINVAL;
+	struct drm_gem_object *obj = (struct drm_gem_object *)xa_erase(&filp->object_idr, handle);
+	if (!obj)
+		return -EINVAL;
+	drm_gem_object_put(obj);
+	return 0;
+}
+
 struct drm_gem_object *drm_gem_object_lookup(struct drm_file *filp, u32 handle)
 {
-	(void)filp; (void)handle;
+	if (!filp || !filp->idrs_inited || handle == 0)
+		return NULL;
+	struct drm_gem_object *obj = (struct drm_gem_object *)xa_load(&filp->object_idr, handle);
+	if (obj)
+		drm_gem_object_get(obj);
+	return obj;
+}
+
+struct drm_gem_object *ukshim_drm_gem_lookup_by_mmap_offset(struct drm_file *filp, u64 mmap_offset)
+{
+	if (!filp || !filp->idrs_inited || mmap_offset == 0)
+		return NULL;
+	unsigned long idx;
+	void *entry;
+	xa_for_each(&filp->object_idr, idx, entry) {
+		struct drm_gem_object *obj = (struct drm_gem_object *)entry;
+		if (obj->mmap_offset == mmap_offset) {
+			drm_gem_object_get(obj);
+			return obj;
+		}
+	}
 	return NULL;
 }

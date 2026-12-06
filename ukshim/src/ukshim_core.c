@@ -219,13 +219,15 @@ void free_io_pgtable_ops(struct io_pgtable_ops *ops)
 		io_pgtable_arm_mali_lpae_init_fns.free(iop);
 }
 
-/* Stub for panthor_device_schedule_reset referenced by panthor_gpu.c */
+/* Weak fallbacks overridden by unmodified panthor_device.c */
 struct panthor_device;
+__attribute__((weak))
 void panthor_device_schedule_reset(struct panthor_device *ptdev)
 {
 	(void)ptdev;
 }
 
+__attribute__((weak))
 const char *panthor_exception_name(struct panthor_device *ptdev, u32 code)
 {
 	(void)ptdev; (void)code;
@@ -242,7 +244,11 @@ void ukshim_drm_gem_object_free(struct kref *kref)
 		obj->funcs->free(obj);
 }
 
-/* Linux 6.13+ iommu-pages.h backing routed through ukshim_phys_arena */
+/* Linux 6.13+ iommu-pages.h backing routed through ukshim_phys_arena (fixes Audit S-08) */
+#define UKSHIM_IOMMU_MULTI_MAX 256
+static struct { void *va; size_t nr_pages; } g_iommu_multi[UKSHIM_IOMMU_MULTI_MAX];
+static pthread_mutex_t g_iommu_multi_lock = PTHREAD_MUTEX_INITIALIZER;
+
 void *iommu_alloc_pages_node_sz(int nid, gfp_t gfp, size_t size)
 {
 	(void)nid;
@@ -253,13 +259,36 @@ void *iommu_alloc_pages_node_sz(int nid, gfp_t gfp, size_t size)
 	void *va = ukshim_phys_alloc_pages(nr, &gpa);
 	if (va && (gfp & __GFP_ZERO))
 		memset(va, 0, nr << PAGE_SHIFT);
+	if (va && nr > 1) {
+		pthread_mutex_lock(&g_iommu_multi_lock);
+		for (size_t i = 0; i < UKSHIM_IOMMU_MULTI_MAX; i++) {
+			if (!g_iommu_multi[i].va) {
+				g_iommu_multi[i].va = va;
+				g_iommu_multi[i].nr_pages = nr;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&g_iommu_multi_lock);
+	}
 	return va;
 }
 
 void iommu_free_pages(void *virt)
 {
-	if (virt)
-		ukshim_phys_free_pages(virt, 1);
+	if (!virt)
+		return;
+	size_t nr = 1;
+	pthread_mutex_lock(&g_iommu_multi_lock);
+	for (size_t i = 0; i < UKSHIM_IOMMU_MULTI_MAX; i++) {
+		if (g_iommu_multi[i].va == virt) {
+			nr = g_iommu_multi[i].nr_pages;
+			g_iommu_multi[i].va = NULL;
+			g_iommu_multi[i].nr_pages = 0;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_iommu_multi_lock);
+	ukshim_phys_free_pages(virt, nr);
 }
 
 int iommu_pages_start_incoherent(void *virt, struct device *dev)
@@ -272,4 +301,93 @@ void iommu_pages_free_incoherent(void *virt, struct device *dev)
 {
 	(void)dev;
 	iommu_free_pages(virt);
+}
+
+static int (*g_panthor_mod_init)(void) = NULL;
+static struct platform_driver *g_registered_pdrv = NULL;
+static bool g_panthor_mod_inited = false;
+
+void ukshim_set_panthor_module_init(int (*fn)(void))
+{
+	g_panthor_mod_init = fn;
+}
+
+int ukshim_run_panthor_module_init(void)
+{
+	if (g_panthor_mod_inited)
+		return 0;
+	if (!g_panthor_mod_init)
+		return -ENODEV;
+	int ret = g_panthor_mod_init();
+	if (ret == 0)
+		g_panthor_mod_inited = true;
+	return ret;
+}
+
+int platform_driver_register(struct platform_driver *drv)
+{
+	g_registered_pdrv = drv;
+	return 0;
+}
+
+struct platform_driver *ukshim_get_registered_platform_driver(void)
+{
+	return g_registered_pdrv;
+}
+
+/* Real asynchronous workqueue thread so panthor_sched.c tick_work & sync_upd_work
+ * execute without deadlocking on caller-held locks. */
+#define UKSHIM_WQ_RING_CAP 256
+static pthread_mutex_t g_wq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wq_cond = PTHREAD_COND_INITIALIZER;
+static struct work_struct *g_wq_ring[UKSHIM_WQ_RING_CAP];
+static size_t g_wq_head = 0, g_wq_tail = 0;
+static bool g_wq_started = false;
+static pthread_t g_wq_thread;
+
+static void *ukshim_wq_worker(void *arg)
+{
+	(void)arg;
+	pthread_mutex_lock(&g_wq_lock);
+	for (;;) {
+		while (g_wq_head == g_wq_tail)
+			pthread_cond_wait(&g_wq_cond, &g_wq_lock);
+		struct work_struct *w = g_wq_ring[g_wq_head];
+		g_wq_head = (g_wq_head + 1) % UKSHIM_WQ_RING_CAP;
+		work_func_t fn = (w && !w->disabled) ? w->func : NULL;
+		pthread_mutex_unlock(&g_wq_lock);
+		if (fn)
+			fn(w);
+		pthread_mutex_lock(&g_wq_lock);
+	}
+	pthread_mutex_unlock(&g_wq_lock);
+	return NULL;
+}
+
+bool ukshim_queue_work(struct workqueue_struct *wq, struct work_struct *w)
+{
+	(void)wq;
+	if (!w || !w->func || w->disabled)
+		return false;
+	pthread_mutex_lock(&g_wq_lock);
+	if (!g_wq_started) {
+		g_wq_started = true;
+		pthread_create(&g_wq_thread, NULL, ukshim_wq_worker, NULL);
+		pthread_detach(g_wq_thread);
+	}
+	/* Deduplicate already-queued work_struct */
+	for (size_t i = g_wq_head; i != g_wq_tail; i = (i + 1) % UKSHIM_WQ_RING_CAP) {
+		if (g_wq_ring[i] == w) {
+			pthread_mutex_unlock(&g_wq_lock);
+			return false;
+		}
+	}
+	size_t next = (g_wq_tail + 1) % UKSHIM_WQ_RING_CAP;
+	if (next != g_wq_head) {
+		g_wq_ring[g_wq_tail] = w;
+		g_wq_tail = next;
+		pthread_cond_signal(&g_wq_cond);
+	}
+	pthread_mutex_unlock(&g_wq_lock);
+	return true;
 }

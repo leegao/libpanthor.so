@@ -6,10 +6,12 @@
 #include <drm/drm_gem.h>
 
 #include "panthor_device.h"
+#include "panthor_devfreq.h"
 #include "panthor_gem.h"
 #include "panthor_mmu.h"
 #include "panthor_fw.h"
 #include "panthor_sched.h"
+
 
 static void panthor_gem_free_object_shim(struct drm_gem_object *obj)
 {
@@ -27,6 +29,10 @@ static void panthor_gem_free_object_shim(struct drm_gem_object *obj)
 	if (bo->backing.pages) {
 		drm_gem_put_pages(obj, bo->backing.pages, false, false);
 		bo->backing.pages = NULL;
+	}
+	if (bo->exclusive_vm_root_gem) {
+		drm_gem_object_put(bo->exclusive_vm_root_gem);
+		bo->exclusive_vm_root_gem = NULL;
 	}
 	drm_gem_object_release(obj);
 	kfree(bo);
@@ -52,6 +58,80 @@ struct panthor_gem_object *panthor_gem_create_shim(struct panthor_device *ptdev,
 	mutex_init(&bo->label.lock);
 	refcount_set(&bo->backing.pin_count, 0);
 	return bo;
+}
+
+struct drm_gem_object *panthor_gem_create_object(struct drm_device *ddev, size_t size)
+{
+	struct panthor_device *ptdev = container_of(ddev, struct panthor_device, base);
+	struct panthor_gem_object *bo = panthor_gem_create_shim(ptdev, size, 0);
+	if (IS_ERR(bo))
+		return ERR_CAST(bo);
+	return &bo->base;
+}
+
+int panthor_gem_create_with_handle(struct drm_file *file,
+				   struct drm_device *ddev,
+				   struct panthor_vm *exclusive_vm,
+				   u64 *size, u32 flags, u32 *handle)
+{
+	struct panthor_device *ptdev = container_of(ddev, struct panthor_device, base);
+	if (!size || !handle)
+		return -EINVAL;
+	u64 aligned = PAGE_ALIGN(*size ? *size : PAGE_SIZE);
+	struct panthor_gem_object *bo = panthor_gem_create_shim(ptdev, (size_t)aligned, flags);
+	if (IS_ERR(bo))
+		return (int)PTR_ERR(bo);
+
+	if (exclusive_vm) {
+		bo->exclusive_vm_root_gem = panthor_vm_root_gem(exclusive_vm);
+		drm_gem_object_get(bo->exclusive_vm_root_gem);
+		bo->base.resv = bo->exclusive_vm_root_gem->resv;
+	}
+
+	/* Eagerly allocate backing pages and mmap offset so mmap/VM_BIND work immediately. */
+	struct page **pgs = drm_gem_get_pages(&bo->base);
+	if (IS_ERR(pgs)) {
+		int err = (int)PTR_ERR(pgs);
+		drm_gem_object_put(&bo->base);
+		return err;
+	}
+	bo->backing.pages = pgs;
+	drm_gem_create_mmap_offset(&bo->base);
+
+	int ret = drm_gem_handle_create(file, &bo->base, handle);
+	drm_gem_object_put(&bo->base);
+	if (ret)
+		return ret;
+	*size = aligned;
+	return 0;
+}
+
+int panthor_gem_bo_mmap_offset(struct drm_file *file, u32 handle, u64 *offset)
+{
+	struct drm_gem_object *obj = drm_gem_object_lookup(file, handle);
+	if (!obj)
+		return -ENOENT;
+	int ret = drm_gem_create_mmap_offset(obj);
+	if (!ret && offset)
+		*offset = drm_vma_node_offset_addr(&obj->vma_node);
+	drm_gem_object_put(obj);
+	return ret;
+}
+
+int panthor_gem_sync(struct drm_gem_object *obj, u32 type, u64 offset, u64 size)
+{
+	(void)obj; (void)type; (void)offset; (void)size;
+	return 0;
+}
+
+void panthor_gem_bo_set_label(struct drm_gem_object *obj, const char *label)
+{
+	if (!obj)
+		return;
+	struct panthor_gem_object *bo = to_panthor_bo(obj);
+	mutex_lock(&bo->label.lock);
+	bo->label.str = label;
+	mutex_unlock(&bo->label.lock);
 }
 
 struct sg_table *panthor_gem_get_dev_sgt(struct panthor_gem_object *bo)
@@ -186,6 +266,16 @@ struct panthor_gem_object *panthor_dummy_bo_create(struct panthor_device *ptdev)
 	return panthor_gem_create_shim(ptdev, PAGE_SIZE, 0);
 }
 
+int panthor_gem_shrinker_init(struct panthor_device *ptdev) { (void)ptdev; return 0; }
+void panthor_gem_shrinker_unplug(struct panthor_device *ptdev) { (void)ptdev; }
+
+int panthor_devfreq_init(struct panthor_device *ptdev) { (void)ptdev; return 0; }
+void panthor_devfreq_resume(struct panthor_device *ptdev) { (void)ptdev; }
+void panthor_devfreq_suspend(struct panthor_device *ptdev) { (void)ptdev; }
+void panthor_devfreq_record_busy(struct panthor_device *ptdev) { (void)ptdev; }
+void panthor_devfreq_record_idle(struct panthor_device *ptdev) { (void)ptdev; }
+unsigned long panthor_devfreq_get_freq(struct panthor_device *ptdev) { (void)ptdev; return 800000000UL; }
+
 __attribute__((weak))
 void panthor_sched_report_fw_events(struct panthor_device *ptdev, u32 events)
 {
@@ -203,4 +293,24 @@ __attribute__((weak))
 void panthor_sched_prepare_for_vm_destruction(struct panthor_device *ptdev)
 {
 	(void)ptdev;
+}
+
+void panthor_gem_init(struct panthor_device *ptdev)
+{
+	(void)ptdev;
+}
+
+struct drm_gem_object *panthor_gem_prime_import_sg_table(struct drm_device *ddev,
+							 struct dma_buf_attachment *attach,
+							 struct sg_table *sgt)
+{
+	(void)ddev; (void)attach; (void)sgt;
+	return ERR_PTR(-ENOSYS);
+}
+
+struct drm_gem_object *panthor_gem_prime_import(struct drm_device *ddev,
+						struct dma_buf *dma_buf)
+{
+	(void)ddev; (void)dma_buf;
+	return ERR_PTR(-ENOSYS);
 }

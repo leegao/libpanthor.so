@@ -1,0 +1,704 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Kernel-side bridge for `libpanthor_emu.so`.
+ *
+ * Boots the real unmodified Linux Panthor driver (`panthor_init` ->
+ * `panthor_probe` -> `panthor_device_init`) on top of `panthor_vgpu` and
+ * routes `/dev/dri/renderD128` open/close/ioctl/mmap/poll operations directly
+ * into unmodified `panthor_drv.c`, `panthor_mmu.c`, `panthor_fw.c`,
+ * `panthor_heap.c`, `panthor_sched.c`, and `ukshim_drm_syncobj.c`.
+ */
+#define _GNU_SOURCE
+#include "panthor_emu.h"
+#include "panthor_vgpu.h"
+#include "panthor_host_abi.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+#include "drm/ukshim_drm_base.h"
+#include "drm/drm_syncobj.h"
+#include <uapi/drm/drm.h>
+#include <uapi/drm/panthor_drm.h>
+#include "panthor_device.h"
+#include "panthor_gem.h"
+#include "panthor_mmu.h"
+#include "panthor_fw.h"
+#include "panthor_sched.h"
+
+#define EMU_FD_BASE   9000
+#define EMU_MAX_FDS   64
+#define EMU_MAX_MMAPS 1024
+
+struct emu_file_slot {
+	bool in_use;
+	int fd;
+	int refcount;
+	u64 user_mmio_offset;
+	struct drm_file drm_file;
+};
+
+struct emu_mmap_rec {
+	bool in_use;
+	void *addr;
+	size_t len;
+};
+
+struct emu_state {
+	pthread_mutex_t lock;
+	bool booted;
+	char fw_dir[512];
+	char trace_path[512];
+	struct panthor_vgpu *vgpu;
+	struct mali_equiv_recorder *rec;
+	struct platform_device pdev;
+	struct panthor_device *ptdev;
+	void *flush_id_page;
+	void *dummy_mmio_page;
+	uint64_t next_client_id;
+	struct emu_file_slot files[EMU_MAX_FDS];
+	struct emu_mmap_rec mmaps[EMU_MAX_MMAPS];
+	struct panthor_emu_stats stats;
+	panthor_emu_shader_hook_fn shader_hook;
+	void *shader_hook_ud;
+};
+
+static struct emu_state g_emu = {
+	.lock = PTHREAD_MUTEX_INITIALIZER,
+	.next_client_id = 1,
+};
+
+static void emu_shader_exec_cb(const struct valhall_shader_desc *spd)
+{
+	if (!spd)
+		return;
+	panthor_emu_shader_hook_fn fn = g_emu.shader_hook;
+	void *ud = g_emu.shader_hook_ud;
+	if (fn) {
+		struct panthor_emu_shader_event ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.opcode = spd->flags;
+		ev.shader_va = spd->shader_va;
+		ev.resources_va = spd->resources_va;
+		ev.workgroup_x = spd->workgroup_x;
+		ev.workgroup_y = spd->workgroup_y;
+		ev.workgroup_z = spd->workgroup_z;
+		fn(&ev, ud);
+	}
+}
+
+static int emu_ensure_booted_locked(void)
+{
+	if (g_emu.booted)
+		return 0;
+
+	const char *fw_dir = g_emu.fw_dir[0] ? g_emu.fw_dir : getenv("PANTHOR_EMU_FW_DIR");
+#ifdef PANTHOR_DEFAULT_FW_DIR
+	if (!fw_dir || !fw_dir[0])
+		fw_dir = PANTHOR_DEFAULT_FW_DIR;
+#endif
+	if (!fw_dir || !fw_dir[0])
+		fw_dir = "./firmware";
+
+	const char *trace_path = g_emu.trace_path[0] ? g_emu.trace_path : getenv("PANTHOR_EMU_TRACE_JSONL");
+	if (trace_path && trace_path[0])
+		g_emu.rec = mali_equiv_recorder_create(trace_path);
+
+	enum panthor_hw_profile prof = PANTHOR_PROFILE_HUSKY_G715;
+	const char *env_prof = getenv("PANTHOR_EMU_PROFILE");
+	if (env_prof && strcmp(env_prof, "g610") == 0)
+		prof = PANTHOR_PROFILE_RK3588_G610;
+
+	g_emu.vgpu = panthor_vgpu_create(prof, fw_dir,
+					 g_emu.rec ? mali_equiv_recorder_sink(g_emu.rec) : NULL);
+	if (!g_emu.vgpu)
+		return -ENOMEM;
+
+	panthor_vgpu_set_shader_executor(g_emu.vgpu, emu_shader_exec_cb);
+	panthor_host_abi_set(panthor_vgpu_get_abi(g_emu.vgpu));
+
+	extern struct workqueue_struct *panthor_cleanup_wq;
+	(void)panthor_cleanup_wq;
+	int ret = ukshim_run_panthor_module_init();
+	if (ret != 0)
+		return ret;
+
+	struct platform_driver *pdrv = ukshim_get_registered_platform_driver();
+	if (!pdrv || !pdrv->probe)
+		return -ENODEV;
+
+	memset(&g_emu.pdev, 0, sizeof(g_emu.pdev));
+	g_emu.pdev.name = "panthor-emu";
+	g_emu.pdev.dev.name = "panthor-emu";
+
+	ret = pdrv->probe(&g_emu.pdev);
+	if (ret != 0)
+		return ret;
+
+	g_emu.ptdev = (struct panthor_device *)platform_get_drvdata(&g_emu.pdev);
+	if (!g_emu.ptdev || !g_emu.ptdev->base.driver)
+		return -ENODEV;
+
+	/* Shared 4 KiB page for DRM_PANTHOR_USER_FLUSH_ID_MMIO_OFFSET */
+	g_emu.flush_id_page = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,
+				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (g_emu.flush_id_page != MAP_FAILED)
+		*(uint32_t *)g_emu.flush_id_page = 1U;
+	else
+		g_emu.flush_id_page = NULL;
+
+	g_emu.dummy_mmio_page = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE,
+				     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (g_emu.dummy_mmio_page == MAP_FAILED)
+		g_emu.dummy_mmio_page = NULL;
+
+	g_emu.booted = true;
+	return 0;
+}
+
+static struct emu_file_slot *find_fd_locked(int fd)
+{
+	if (fd < EMU_FD_BASE || fd >= EMU_FD_BASE + EMU_MAX_FDS)
+		return NULL;
+	struct emu_file_slot *s = &g_emu.files[fd - EMU_FD_BASE];
+	return s->in_use ? s : NULL;
+}
+
+void panthor_emu_set_firmware_dir(const char *dir)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	if (dir)
+		snprintf(g_emu.fw_dir, sizeof(g_emu.fw_dir), "%s", dir);
+	else
+		g_emu.fw_dir[0] = '\0';
+	pthread_mutex_unlock(&g_emu.lock);
+}
+
+void panthor_emu_set_trace_path(const char *jsonl_path)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	if (jsonl_path)
+		snprintf(g_emu.trace_path, sizeof(g_emu.trace_path), "%s", jsonl_path);
+	else
+		g_emu.trace_path[0] = '\0';
+	pthread_mutex_unlock(&g_emu.lock);
+}
+
+void panthor_emu_set_shader_hook(panthor_emu_shader_hook_fn fn, void *user_data)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	g_emu.shader_hook = fn;
+	g_emu.shader_hook_ud = user_data;
+	pthread_mutex_unlock(&g_emu.lock);
+}
+
+int panthor_emu_is_panthor_fd(int fd)
+{
+	/* Lock-free fast reject for non-Panthor FDs to avoid re-entrancy during boot/memfd mmap. */
+	if (fd < EMU_FD_BASE || fd >= EMU_FD_BASE + EMU_MAX_FDS)
+		return 0;
+	return __atomic_load_n(&g_emu.files[fd - EMU_FD_BASE].in_use, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+int panthor_emu_open_drm(const char *path, int flags, unsigned int mode)
+{
+	(void)path; (void)flags; (void)mode;
+	pthread_mutex_lock(&g_emu.lock);
+	g_emu.stats.open_calls++;
+
+	int ret = emu_ensure_booted_locked();
+	if (ret != 0) {
+		pthread_mutex_unlock(&g_emu.lock);
+		errno = -ret;
+		return -1;
+	}
+
+	int slot_idx = -1;
+	for (int i = 0; i < EMU_MAX_FDS; i++) {
+		if (!g_emu.files[i].in_use) {
+			slot_idx = i;
+			break;
+		}
+	}
+	if (slot_idx < 0) {
+		pthread_mutex_unlock(&g_emu.lock);
+		errno = EMFILE;
+		return -1;
+	}
+
+	struct emu_file_slot *slot = &g_emu.files[slot_idx];
+	memset(slot, 0, sizeof(*slot));
+	slot->in_use = true;
+	slot->fd = EMU_FD_BASE + slot_idx;
+	slot->refcount = 1;
+	slot->user_mmio_offset = DRM_PANTHOR_USER_MMIO_OFFSET_64BIT;
+	ukshim_drm_file_init(&slot->drm_file, &g_emu.ptdev->base, g_emu.next_client_id++);
+
+	ret = g_emu.ptdev->base.driver->open(&g_emu.ptdev->base, &slot->drm_file);
+	if (ret != 0) {
+		ukshim_drm_file_fini(&slot->drm_file);
+		slot->in_use = false;
+		pthread_mutex_unlock(&g_emu.lock);
+		errno = -ret;
+		return -1;
+	}
+
+	int fd = slot->fd;
+	pthread_mutex_unlock(&g_emu.lock);
+	return fd;
+}
+
+int panthor_emu_dup_drm(int fd)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	struct emu_file_slot *slot = find_fd_locked(fd);
+	if (!slot) {
+		pthread_mutex_unlock(&g_emu.lock);
+		errno = EBADF;
+		return -1;
+	}
+	slot->refcount++;
+	g_emu.stats.dup_calls++;
+	pthread_mutex_unlock(&g_emu.lock);
+	return fd;
+}
+
+int panthor_emu_close_drm(int fd)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	struct emu_file_slot *slot = find_fd_locked(fd);
+	if (!slot) {
+		pthread_mutex_unlock(&g_emu.lock);
+		errno = EBADF;
+		return -1;
+	}
+	g_emu.stats.close_calls++;
+	slot->refcount--;
+	if (slot->refcount <= 0) {
+		if (g_emu.ptdev && g_emu.ptdev->base.driver && g_emu.ptdev->base.driver->postclose)
+			g_emu.ptdev->base.driver->postclose(&g_emu.ptdev->base, &slot->drm_file);
+		ukshim_drm_file_fini(&slot->drm_file);
+		slot->in_use = false;
+	}
+	pthread_mutex_unlock(&g_emu.lock);
+	return 0;
+}
+
+int panthor_emu_fstat_drm(int fd, void *statbuf)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	struct emu_file_slot *slot = find_fd_locked(fd);
+	pthread_mutex_unlock(&g_emu.lock);
+	if (!slot || !statbuf) {
+		errno = EBADF;
+		return -1;
+	}
+	struct stat *st = (struct stat *)statbuf;
+	memset(st, 0, sizeof(*st));
+	st->st_mode = S_IFCHR | 0666;
+	st->st_rdev = makedev(226, 128);
+	st->st_dev = makedev(0, 5);
+	st->st_ino = 128;
+	return 0;
+}
+
+static int handle_drm_version(struct drm_version *v)
+{
+	const char *name = "panthor";
+	const char *date = "20260101";
+	const char *desc = "Panthor DRM (Lifted Upstream Kernel)";
+	v->version_major = 1;
+	v->version_minor = 9;
+	v->version_patchlevel = 0;
+	if (v->name && v->name_len > 0)
+		strncpy(v->name, name, v->name_len);
+	v->name_len = strlen(name);
+	if (v->date && v->date_len > 0)
+		strncpy(v->date, date, v->date_len);
+	v->date_len = strlen(date);
+	if (v->desc && v->desc_len > 0)
+		strncpy(v->desc, desc, v->desc_len);
+	v->desc_len = strlen(desc);
+	return 0;
+}
+
+static int handle_drm_get_cap(struct drm_get_cap *c)
+{
+	switch (c->capability) {
+	case DRM_CAP_PRIME:
+		c->value = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
+		return 0;
+	case DRM_CAP_SYNCOBJ:
+	case DRM_CAP_SYNCOBJ_TIMELINE:
+	case DRM_CAP_DUMB_BUFFER:
+	case DRM_CAP_TIMESTAMP_MONOTONIC:
+		c->value = 1;
+		return 0;
+	default:
+		c->value = 0;
+		return 0;
+	}
+}
+
+int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	struct emu_file_slot *slot = find_fd_locked(fd);
+	if (!slot || !g_emu.ptdev) {
+		pthread_mutex_unlock(&g_emu.lock);
+		errno = EBADF;
+		return -1;
+	}
+	g_emu.stats.ioctl_calls++;
+
+	unsigned int nr = _IOC_NR(req);
+	struct drm_file *filp = &slot->drm_file;
+	struct drm_device *ddev = &g_emu.ptdev->base;
+	int ret = 0;
+
+	/* Standard DRM core IOCTLs */
+	if (nr == _IOC_NR(DRM_IOCTL_VERSION)) {
+		ret = handle_drm_version((struct drm_version *)arg);
+		pthread_mutex_unlock(&g_emu.lock);
+		return ret;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_GET_CAP)) {
+		ret = handle_drm_get_cap((struct drm_get_cap *)arg);
+		pthread_mutex_unlock(&g_emu.lock);
+		return ret;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_GEM_CLOSE)) {
+		struct drm_gem_close *gc = (struct drm_gem_close *)arg;
+		ret = drm_gem_handle_delete(filp, gc->handle);
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_CREATE)) {
+		struct drm_syncobj_create *sc = (struct drm_syncobj_create *)arg;
+		struct drm_syncobj *so = NULL;
+		ret = drm_syncobj_create(&so, sc->flags, NULL);
+		if (ret == 0) {
+			ret = drm_syncobj_get_handle(filp, so, &sc->handle);
+			drm_syncobj_put(so);
+		}
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_DESTROY)) {
+		struct drm_syncobj_destroy *sd = (struct drm_syncobj_destroy *)arg;
+		ret = drm_syncobj_destroy_handle(filp, sd->handle);
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)) {
+		struct drm_syncobj_wait *sw = (struct drm_syncobj_wait *)arg;
+		g_emu.stats.syncobj_waits++;
+		pthread_mutex_unlock(&g_emu.lock);
+		ret = ukshim_syncobj_wait(filp, (const u32 *)(uintptr_t)sw->handles, NULL,
+					  sw->count_handles, sw->timeout_nsec, sw->flags,
+					  &sw->first_signaled);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT)) {
+		struct drm_syncobj_timeline_wait *sw = (struct drm_syncobj_timeline_wait *)arg;
+		g_emu.stats.syncobj_waits++;
+		pthread_mutex_unlock(&g_emu.lock);
+		if (getenv("PANTHOR_EMU_DEBUG")) fprintf(stderr, "[syncobj_wait] timeline count=%u h0=%u pt0=%llu flags=0x%x\n", sw->count_handles, ((const u32 *)(uintptr_t)sw->handles)[0], (unsigned long long)((const u64 *)(uintptr_t)sw->points)[0], sw->flags);
+		ret = ukshim_syncobj_wait(filp, (const u32 *)(uintptr_t)sw->handles,
+					  (const u64 *)(uintptr_t)sw->points,
+					  sw->count_handles, sw->timeout_nsec, sw->flags,
+					  &sw->first_signaled);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_RESET)) {
+		struct drm_syncobj_array *sa = (struct drm_syncobj_array *)arg;
+		ret = ukshim_syncobj_reset(filp, (const u32 *)(uintptr_t)sa->handles, sa->count_handles);
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_SIGNAL)) {
+		struct drm_syncobj_array *sa = (struct drm_syncobj_array *)arg;
+		g_emu.stats.syncobj_signals++;
+		ret = ukshim_syncobj_signal(filp, (const u32 *)(uintptr_t)sa->handles, NULL, sa->count_handles);
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL)) {
+		struct drm_syncobj_timeline_array *ta = (struct drm_syncobj_timeline_array *)arg;
+		g_emu.stats.syncobj_signals++;
+		ret = ukshim_syncobj_signal(filp, (const u32 *)(uintptr_t)ta->handles,
+					    (const u64 *)(uintptr_t)ta->points, ta->count_handles);
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_QUERY)) {
+		struct drm_syncobj_timeline_array *ta = (struct drm_syncobj_timeline_array *)arg;
+		ret = ukshim_syncobj_query(filp, (const u32 *)(uintptr_t)ta->handles,
+					   (u64 *)(uintptr_t)ta->points, ta->count_handles, ta->flags);
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_TRANSFER)) {
+		struct drm_syncobj_transfer *tr = (struct drm_syncobj_transfer *)arg;
+		ret = ukshim_syncobj_transfer(filp, tr->dst_handle, tr->dst_point,
+					      tr->src_handle, tr->src_point, tr->flags);
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)) {
+		struct drm_syncobj_handle *sh = (struct drm_syncobj_handle *)arg;
+		sh->fd = memfd_create("panthor_syncobj", MFD_CLOEXEC);
+		pthread_mutex_unlock(&g_emu.lock);
+		return sh->fd >= 0 ? 0 : -1;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)) {
+		struct drm_syncobj_handle *sh = (struct drm_syncobj_handle *)arg;
+		struct drm_syncobj *so = NULL;
+		ret = drm_syncobj_create(&so, 1U, NULL);
+		if (ret == 0) {
+			ret = drm_syncobj_get_handle(filp, so, &sh->handle);
+			drm_syncobj_put(so);
+		}
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_PRIME_HANDLE_TO_FD)) {
+		struct drm_prime_handle *ph = (struct drm_prime_handle *)arg;
+		struct drm_gem_object *obj = drm_gem_object_lookup(filp, ph->handle);
+		if (!obj) {
+			pthread_mutex_unlock(&g_emu.lock);
+			errno = ENOENT;
+			return -1;
+		}
+		int memfd = -1;
+		ret = ukshim_drm_gem_get_backing(obj, &memfd, NULL, NULL, NULL);
+		drm_gem_object_put(obj);
+		if (ret == 0 && memfd >= 0)
+			ph->fd = dup(memfd);
+		else
+			ph->fd = -1;
+		pthread_mutex_unlock(&g_emu.lock);
+		return ph->fd >= 0 ? 0 : -1;
+	}
+	if (nr == _IOC_NR(DRM_IOCTL_PRIME_FD_TO_HANDLE)) {
+		struct drm_prime_handle *ph = (struct drm_prime_handle *)arg;
+		struct stat st;
+		u64 sz = PAGE_SIZE;
+		if (fstat(ph->fd, &st) == 0 && st.st_size > 0)
+			sz = (u64)st.st_size;
+		u32 handle = 0;
+		ret = panthor_gem_create_with_handle(filp, ddev, NULL, &sz, 0, &handle);
+		if (ret == 0)
+			ph->handle = handle;
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
+
+	/* Panthor driver-specific IOCTLs -> dispatch into UNMODIFIED panthor_drv.c! */
+	if (nr >= DRM_COMMAND_BASE) {
+		int panthor_id = (int)(nr - DRM_COMMAND_BASE);
+		if (panthor_id >= 0 && panthor_id < ddev->driver->num_ioctls &&
+		    ddev->driver->ioctls[panthor_id].func) {
+			switch (panthor_id) {
+			case DRM_PANTHOR_VM_CREATE: g_emu.stats.vm_creates++; break;
+			case DRM_PANTHOR_VM_BIND: g_emu.stats.vm_binds++; break;
+			case DRM_PANTHOR_BO_CREATE: g_emu.stats.bo_creates++; break;
+			case DRM_PANTHOR_TILER_HEAP_CREATE: g_emu.stats.tiler_heap_creates++; break;
+			case DRM_PANTHOR_GROUP_CREATE: g_emu.stats.group_creates++; break;
+			case DRM_PANTHOR_GROUP_SUBMIT: g_emu.stats.group_submits++; break;
+			case DRM_PANTHOR_SET_USER_MMIO_OFFSET: {
+				struct drm_panthor_set_user_mmio_offset *su =
+					(struct drm_panthor_set_user_mmio_offset *)arg;
+				slot->user_mmio_offset = su->offset;
+				break;
+			}
+			default: break;
+			}
+
+			drm_ioctl_t *fn = ddev->driver->ioctls[panthor_id].func;
+			pthread_mutex_unlock(&g_emu.lock);
+			ret = fn(ddev, arg, filp);
+			if (getenv("PANTHOR_EMU_DEBUG")) {
+				fprintf(stderr, "[panthor_emu] panthor_ioctl nr=%d (%s) -> %d", panthor_id, ddev->driver->ioctls[panthor_id].name ? ddev->driver->ioctls[panthor_id].name : "?", ret);
+				if (panthor_id == 0 && arg) {
+					struct drm_panthor_dev_query *dq = (struct drm_panthor_dev_query *)arg;
+					fprintf(stderr, " (type=%u size=%u ptr=0x%llx)", dq->type, dq->size, (unsigned long long)dq->pointer);
+					if (dq->type == 1 && dq->pointer) {
+						struct drm_panthor_csif_info *ci = (struct drm_panthor_csif_info *)(uintptr_t)dq->pointer;
+						fprintf(stderr, " [csgs=%u cs=%u regs=%u sb=%u unpres=%u]", ci->csg_slot_count, ci->cs_slot_count, ci->cs_reg_count, ci->scoreboard_slot_count, ci->unpreserved_cs_reg_count);
+					} else if (dq->type == 2 && dq->pointer) {
+						struct drm_panthor_timestamp_info *ti = (struct drm_panthor_timestamp_info *)(uintptr_t)dq->pointer;
+						fprintf(stderr, " [freq=%llu ts=%llu]", (unsigned long long)ti->timestamp_frequency, (unsigned long long)ti->current_timestamp);
+					} else if (dq->type == 3 && dq->pointer) {
+						struct drm_panthor_group_priorities_info *pi = (struct drm_panthor_group_priorities_info *)(uintptr_t)dq->pointer;
+						fprintf(stderr, " [allowed_mask=0x%x]", pi->allowed_mask);
+					}
+				}
+				fprintf(stderr, "\n");
+			}
+			if (ret < 0) {
+				errno = -ret;
+				return -1;
+			}
+			return 0;
+		}
+	}
+
+	pthread_mutex_unlock(&g_emu.lock);
+	errno = EINVAL;
+	return -1;
+}
+
+void *panthor_emu_mmap_drm(void *addr, size_t len, int prot, int flags, int fd, int64_t off)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	struct emu_file_slot *slot = find_fd_locked(fd);
+	if (!slot) {
+		pthread_mutex_unlock(&g_emu.lock);
+		errno = EBADF;
+		return MAP_FAILED;
+	}
+	g_emu.stats.mmap_calls++;
+	if (getenv("PANTHOR_EMU_DEBUG")) fprintf(stderr, "[panthor_emu] mmap fd=%d len=%zu off=0x%llx (user_mmio=0x%llx)\n", fd, len, (unsigned long long)off, (unsigned long long)slot->user_mmio_offset);
+
+	uint64_t uoff = (uint64_t)off;
+	/* 1. User MMIO flush_id page (offset == user_mmio_offset + 0 or DRM_PANTHOR_USER_FLUSH_ID_MMIO_OFFSET) */
+	if (uoff == slot->user_mmio_offset ||
+	    uoff == DRM_PANTHOR_USER_FLUSH_ID_MMIO_OFFSET ||
+	    uoff == DRM_PANTHOR_USER_MMIO_OFFSET_64BIT ||
+	    uoff == DRM_PANTHOR_USER_MMIO_OFFSET_32BIT) {
+		void *p = mmap(addr, len ? len : PAGE_SIZE, PROT_READ | PROT_WRITE,
+			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (p != MAP_FAILED) {
+			*(uint32_t *)p = 1U;
+			for (int i = 0; i < EMU_MAX_MMAPS; i++) {
+				if (!g_emu.mmaps[i].in_use) {
+					g_emu.mmaps[i].in_use = true;
+					g_emu.mmaps[i].addr = p;
+					g_emu.mmaps[i].len = len ? len : PAGE_SIZE;
+					break;
+				}
+			}
+		}
+		pthread_mutex_unlock(&g_emu.lock);
+		return p;
+	}
+
+	/* 2. GEM BO mmap_offset -> map the real memfd backing! */
+	struct drm_gem_object *obj = ukshim_drm_gem_lookup_by_mmap_offset(&slot->drm_file, uoff);
+	if (obj) {
+		int memfd = -1;
+		void *host_va = NULL;
+		size_t bo_sz = 0;
+		int ret = ukshim_drm_gem_get_backing(obj, &memfd, &host_va, NULL, &bo_sz);
+		drm_gem_object_put(obj);
+		if (ret == 0 && memfd >= 0) {
+			void *p = mmap(addr, len, prot, (flags & ~MAP_ANONYMOUS) | MAP_SHARED, memfd, 0);
+			if (p != MAP_FAILED) {
+				for (int i = 0; i < EMU_MAX_MMAPS; i++) {
+					if (!g_emu.mmaps[i].in_use) {
+						g_emu.mmaps[i].in_use = true;
+						g_emu.mmaps[i].addr = p;
+						g_emu.mmaps[i].len = len;
+						break;
+					}
+				}
+			}
+			pthread_mutex_unlock(&g_emu.lock);
+			return p;
+		}
+	}
+
+	pthread_mutex_unlock(&g_emu.lock);
+	errno = EINVAL;
+	return MAP_FAILED;
+}
+
+int panthor_emu_munmap_drm(void *addr, size_t len)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	for (int i = 0; i < EMU_MAX_MMAPS; i++) {
+		if (g_emu.mmaps[i].in_use && g_emu.mmaps[i].addr == addr) {
+			g_emu.mmaps[i].in_use = false;
+			g_emu.stats.munmap_calls++;
+			pthread_mutex_unlock(&g_emu.lock);
+			return munmap(addr, len);
+		}
+	}
+	pthread_mutex_unlock(&g_emu.lock);
+	return -1;
+}
+
+int panthor_emu_poll_drm(void *fds_ptr, unsigned long nfds, int timeout_ms)
+{
+	(void)timeout_ms;
+	struct pollfd *fds = (struct pollfd *)fds_ptr;
+	int ready = 0;
+	for (unsigned long i = 0; i < nfds; i++) {
+		if (panthor_emu_is_panthor_fd(fds[i].fd)) {
+			fds[i].revents = fds[i].events & (POLLIN | POLLOUT);
+			ready++;
+		}
+	}
+	return ready;
+}
+
+void panthor_emu_get_stats(struct panthor_emu_stats *out_stats)
+{
+	if (!out_stats)
+		return;
+	pthread_mutex_lock(&g_emu.lock);
+	*out_stats = g_emu.stats;
+	if (g_emu.vgpu) {
+		struct panthor_vgpu_stats vs;
+		panthor_vgpu_get_stats(g_emu.vgpu, &vs);
+		out_stats->csf_rings_executed = vs.csf_rings_executed;
+		out_stats->shaders_executed = vs.shaders_executed;
+		out_stats->csf_sync_ops = vs.csf_sync_ops;
+	}
+	pthread_mutex_unlock(&g_emu.lock);
+}
+
+void panthor_emu_reset_stats(void)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	memset(&g_emu.stats, 0, sizeof(g_emu.stats));
+	pthread_mutex_unlock(&g_emu.lock);
+}
+
+void panthor_emu_reset_all(void)
+{
+	pthread_mutex_lock(&g_emu.lock);
+	for (int i = 0; i < EMU_MAX_FDS; i++) {
+		if (g_emu.files[i].in_use) {
+			if (g_emu.ptdev && g_emu.ptdev->base.driver && g_emu.ptdev->base.driver->postclose)
+				g_emu.ptdev->base.driver->postclose(&g_emu.ptdev->base, &g_emu.files[i].drm_file);
+			ukshim_drm_file_fini(&g_emu.files[i].drm_file);
+			g_emu.files[i].in_use = false;
+		}
+	}
+	memset(&g_emu.stats, 0, sizeof(g_emu.stats));
+	pthread_mutex_unlock(&g_emu.lock);
+}

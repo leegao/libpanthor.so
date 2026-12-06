@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Minimal faithful `drm_gpu_scheduler` shim for `panthor_mmu.c` and `panthor_sched.c`.
- * Executes `ops->run_job` cleanly once dependency fences signal.
+ * Faithful `drm_gpu_scheduler` shim for unmodified `panthor_mmu.c` and
+ * `panthor_sched.c` with proper fence refcounting, error propagation, and
+ * dynamic dependency arrays.
  */
 #ifndef _UKSHIM_DRM_GPU_SCHEDULER_H
 #define _UKSHIM_DRM_GPU_SCHEDULER_H
@@ -31,7 +32,9 @@ struct drm_sched_entity;
 struct drm_sched_fence {
 	struct dma_fence scheduled;
 	struct dma_fence finished;
+	struct dma_fence *parent;
 	spinlock_t lock;
+	atomic_t ref_pair;
 };
 
 struct drm_sched_job {
@@ -40,8 +43,9 @@ struct drm_sched_job {
 	struct drm_sched_fence *s_fence;
 	struct drm_sched_entity *entity;
 	u32 credits;
-	struct dma_fence *deps[16];
+	struct dma_fence **deps;
 	unsigned int num_deps;
+	unsigned int cap_deps;
 };
 
 struct drm_sched_backend_ops {
@@ -68,12 +72,15 @@ struct drm_sched_init_args {
 
 struct drm_gpu_scheduler {
 	const struct drm_sched_backend_ops *ops;
+	struct workqueue_struct *submit_wq;
+	struct workqueue_struct *timeout_wq;
 	u32 credit_limit;
 	long timeout;
 	const char *name;
 	struct device *dev;
 	struct list_head pending_list;
 	spinlock_t job_list_lock;
+	struct delayed_work work_tdr;
 	bool stopped;
 };
 
@@ -82,6 +89,8 @@ struct drm_sched_entity {
 	unsigned int num_sched_list;
 	enum drm_sched_priority priority;
 	struct drm_gpu_scheduler *sched;
+	u64 fence_context;
+	atomic_t fence_seq;
 	bool stopped;
 };
 
@@ -95,7 +104,9 @@ int drm_sched_entity_init(struct drm_sched_entity *entity,
 			  atomic_t *guilty);
 void drm_sched_entity_fini(struct drm_sched_entity *entity);
 void drm_sched_entity_destroy(struct drm_sched_entity *entity);
-void drm_sched_entity_flush(struct drm_sched_entity *entity, long timeout);
+long drm_sched_entity_flush(struct drm_sched_entity *entity, long timeout);
+void drm_sched_entity_set_priority(struct drm_sched_entity *entity,
+				   enum drm_sched_priority priority);
 int drm_sched_job_init(struct drm_sched_job *job,
 		       struct drm_sched_entity *entity,
 		       u32 credits, void *owner, u64 drm_client_id);
@@ -111,5 +122,7 @@ void drm_sched_wqueue_stop(struct drm_gpu_scheduler *sched);
 void drm_sched_wqueue_start(struct drm_gpu_scheduler *sched);
 bool drm_sched_wqueue_ready(struct drm_gpu_scheduler *sched);
 void drm_sched_fault(struct drm_gpu_scheduler *sched);
+void drm_sched_increase_karma(struct drm_sched_job *bad);
+void drm_sched_tdr_queue_imm(struct drm_gpu_scheduler *sched);
 
 #endif /* _UKSHIM_DRM_GPU_SCHEDULER_H */
