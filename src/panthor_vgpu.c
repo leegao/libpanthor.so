@@ -117,6 +117,8 @@ struct panthor_vgpu {
 	bool mcu_busy;
 	struct vgpu_cs_ring cs_rings[PANTHOR_VGPU_MAX_DOORBELLS];
 	struct csffw_emu_state cs_emu[4][8];
+	bool cs_blocked[4][8];
+	uint64_t cs_pending_extract[4][8];
 	enum panthor_hw_profile profile;
 	char firmware_dir[512];
 	const struct mali_equiv_sink *equiv;
@@ -289,68 +291,103 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 			continue;
 
 		bool csg_had_work = false;
-		for (uint32_t s = 0; s < 8U; s++) {
-			uint32_t cs_in = base + 0x3000U + (g * 8U + s) * 0x200U;
-			struct panthor_lpae_walk_result w_cs;
-			if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[0].transtab, cs_in, &w_cs))
-				continue;
-			volatile uint32_t *cs_in_p = (volatile uint32_t *)w_cs.host_va;
-			uint32_t cs_req = cs_in_p[0];
-			if ((cs_req & 7U) != 1U /* CS_STATE_START */)
-				continue;
-			uint32_t cs_db = (cs_in_p[1] >> 8) & 0xFFU;
-			if (filter_db != 0 && cs_db != 0 && cs_db != filter_db)
-				continue;
+		for (int pass = 0; pass < 16; pass++) {
+			bool pass_progress = false;
+			for (uint32_t s = 0; s < 8U; s++) {
+				uint32_t cs_in = base + 0x3000U + (g * 8U + s) * 0x200U;
+				struct panthor_lpae_walk_result w_cs;
+				if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[0].transtab, cs_in, &w_cs))
+					continue;
+				volatile uint32_t *cs_in_p = (volatile uint32_t *)w_cs.host_va;
+				uint32_t cs_req = cs_in_p[0];
+				if ((cs_req & 7U) != 1U /* CS_STATE_START */)
+					continue;
+				uint32_t cs_db = (cs_in_p[1] >> 8) & 0xFFU;
+				if (pass == 0 && !vgpu->cs_blocked[g][s] &&
+				    filter_db != 0 && cs_db != 0 && cs_db != filter_db)
+					continue;
 
-			uint64_t rb_base = 0, rb_in_va = 0, rb_out_va = 0;
-			uint32_t rb_size = cs_in_p[0x18 / 4];
-			vgpu_as0_read64_unlocked(vgpu, cs_in + 0x10U, &rb_base);
-			vgpu_as0_read64_unlocked(vgpu, cs_in + 0x30U, &rb_in_va);
-			vgpu_as0_read64_unlocked(vgpu, cs_in + 0x38U, &rb_out_va);
-			if (!rb_base || !rb_size || !rb_in_va || !rb_out_va)
-				continue;
+				uint64_t rb_base = 0, rb_in_va = 0, rb_out_va = 0;
+				uint32_t rb_size = cs_in_p[0x18 / 4];
+				vgpu_as0_read64_unlocked(vgpu, cs_in + 0x10U, &rb_base);
+				vgpu_as0_read64_unlocked(vgpu, cs_in + 0x30U, &rb_in_va);
+				vgpu_as0_read64_unlocked(vgpu, cs_in + 0x38U, &rb_out_va);
+				if (!rb_base || !rb_size || !rb_in_va || !rb_out_va)
+					continue;
 
-			/* ringbuf_input & ringbuf_output live in MCU FW VM (AS 0); ringbuf_base lives in user VM (AS as_nr). */
-			struct panthor_lpae_walk_result w_rbin, w_rbout;
-			if (!panthor_vgpu_translate_as(vgpu, 0, rb_in_va, &w_rbin) ||
-			    !panthor_vgpu_translate_as(vgpu, 0, rb_out_va, &w_rbout))
-				continue;
+				/* ringbuf_input & ringbuf_output live in MCU FW VM (AS 0); ringbuf_base lives in user VM (AS as_nr). */
+				struct panthor_lpae_walk_result w_rbin, w_rbout;
+				if (!panthor_vgpu_translate_as(vgpu, 0, rb_in_va, &w_rbin) ||
+				    !panthor_vgpu_translate_as(vgpu, 0, rb_out_va, &w_rbout))
+					continue;
 
-			volatile uint64_t *p_insert  = (volatile uint64_t *)w_rbin.host_va;
-			volatile uint64_t *p_extract = (volatile uint64_t *)w_rbout.host_va;
-			uint64_t insert_val = *p_insert;
-			uint64_t extract_val = *p_extract;
-			if (insert_val <= extract_val)
-				continue;
+				volatile uint64_t *p_insert  = (volatile uint64_t *)w_rbin.host_va;
+				volatile uint64_t *p_extract = (volatile uint64_t *)w_rbout.host_va;
+				uint64_t insert_val = *p_insert;
+				uint64_t extract_val = *p_extract;
+				bool was_blocked = vgpu->cs_blocked[g][s];
+				if (!was_blocked && insert_val <= extract_val)
+					continue;
 
-			uint64_t cur = extract_val;
-			uint64_t total_syncs = 0;
-			pthread_mutex_unlock(&vgpu->lock);
+				uint64_t cur = was_blocked ? vgpu->cs_pending_extract[g][s] : extract_val;
+				uint64_t total_syncs = 0;
+				bool still_blocked = false;
+				pthread_mutex_unlock(&vgpu->lock);
 
-			struct vgpu_csf_ctx ctx = { .vgpu = vgpu, .as_nr = as_nr, .db_id = cs_db };
-			struct csffw_emu_state *emu = &vgpu->cs_emu[g][s];
-			uint64_t prev_syncs = emu->stats.sync_ops;
-			uint64_t prev_faults = emu->stats.fault_ops;
-			csffw_emu_set_va_translator(emu, vgpu_csf_translate_va_cb, &ctx);
-			csffw_emu_set_gpu_run_hook(emu, vgpu_csf_gpu_run_hook, &ctx);
+				struct vgpu_csf_ctx ctx = { .vgpu = vgpu, .as_nr = as_nr, .db_id = cs_db };
+				struct csffw_emu_state *emu = &vgpu->cs_emu[g][s];
+				uint64_t prev_syncs = emu->stats.sync_ops;
+				uint64_t prev_faults = emu->stats.fault_ops;
+				csffw_emu_set_va_translator(emu, vgpu_csf_translate_va_cb, &ctx);
+				csffw_emu_set_gpu_run_hook(emu, vgpu_csf_gpu_run_hook, &ctx);
+				emu->trace_enabled = (getenv("PANTHOR_EMU_CSF_TRACE") != NULL);
 
-			while (cur < insert_val) {
-				uint64_t ring_off = cur % rb_size;
-				uint64_t rem = insert_val - cur;
-				uint64_t to_wrap = rb_size - ring_off;
-				uint64_t chunk = rem < to_wrap ? rem : to_wrap;
-				csffw_emu_execute_ring(emu, rb_base + ring_off, (size_t)chunk, 4096);
-				cur += chunk;
+				if (was_blocked) {
+					csffw_emu_resume_ring(emu, 0, 4096);
+					if (emu->csi_state == CSFFW_CSI_BLOCKED_SYNC_WAIT) {
+						still_blocked = true;
+					} else {
+						*p_extract = cur;
+					}
+				}
+
+				if (!still_blocked) {
+					while (cur < insert_val) {
+						uint64_t ring_off = cur % rb_size;
+						uint64_t rem = insert_val - cur;
+						uint64_t to_wrap = rb_size - ring_off;
+						uint64_t chunk = rem < to_wrap ? rem : to_wrap;
+						csffw_emu_execute_ring(emu, rb_base + ring_off, (size_t)chunk, 4096);
+						cur += chunk;
+						if (emu->csi_state == CSFFW_CSI_BLOCKED_SYNC_WAIT) {
+							still_blocked = true;
+							break;
+						}
+						*p_extract = cur;
+					}
+				}
+
+				total_syncs = emu->stats.sync_ops - prev_syncs;
+				if (getenv("PANTHOR_EMU_DEBUG")) {
+					fprintf(stderr, "[vgpu_csf] g=%u s=%u extract=%llu->%llu syncs=%llu faults=%llu blocked=%d\n",
+						g, s, (unsigned long long)extract_val, (unsigned long long)*p_extract,
+						(unsigned long long)total_syncs, (unsigned long long)(emu->stats.fault_ops - prev_faults),
+						(int)still_blocked);
+				}
+
+				pthread_mutex_lock(&vgpu->lock);
+				vgpu->cs_blocked[g][s] = still_blocked;
+				vgpu->cs_pending_extract[g][s] = cur;
+				if (!still_blocked || total_syncs > 0) {
+					vgpu->stats.csf_rings_executed++;
+					vgpu->stats.csf_sync_ops += total_syncs;
+					emit_equiv(vgpu, MALI_EQ_SYNC_SIGNAL, as_nr, g, s, *p_extract, total_syncs);
+					csg_had_work = true;
+					pass_progress = true;
+				}
 			}
-			total_syncs = emu->stats.sync_ops - prev_syncs;
-			if (getenv("PANTHOR_EMU_DEBUG")) fprintf(stderr, "[vgpu_csf] g=%u s=%u extract=%llu->%llu syncs=%llu faults=%llu\n", g, s, (unsigned long long)extract_val, (unsigned long long)insert_val, (unsigned long long)total_syncs, (unsigned long long)(emu->stats.fault_ops - prev_faults));
-			*p_extract = insert_val;
-
-			pthread_mutex_lock(&vgpu->lock);
-			vgpu->stats.csf_rings_executed++;
-			vgpu->stats.csf_sync_ops += total_syncs;
-			emit_equiv(vgpu, MALI_EQ_SYNC_SIGNAL, as_nr, g, s, insert_val, total_syncs);
-			csg_had_work = true;
+			if (!pass_progress)
+				break;
 		}
 
 		if (csg_had_work) {

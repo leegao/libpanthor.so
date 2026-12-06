@@ -1,0 +1,36 @@
+# ARM mali_kbase r54p3 userspace kernel-driver library & /dev/mali0 emulator.
+# Shares panthor_host_runtime (ukshim_phys_arena + third_party/csf_emu/lifted_csffw.c)
+# with panthor_ko to prevent drift across the two Mali kernel UAPIs.
+
+add_library(mali_kbase_ko STATIC
+    src/kbase_ko_host_abi_default.c
+    src/kbase_ko_device.c
+)
+target_include_directories(mali_kbase_ko
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/uapi
+)
+target_compile_options(mali_kbase_ko PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
+)
+target_link_libraries(mali_kbase_ko PUBLIC panthor_host_runtime)
+
+add_library(mali_kbase_emu SHARED
+    src/kbase_emu_preload.c
+)
+target_include_directories(mali_kbase_emu PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_options(mali_kbase_emu PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
+)
+target_link_libraries(mali_kbase_emu PRIVATE mali_kbase_ko dl pthread)
+
+add_executable(test_kbase_uapi_audit tests/test_kbase_uapi_audit.c)
+target_link_libraries(test_kbase_uapi_audit PRIVATE mali_kbase_ko)
+add_test(NAME test_kbase_uapi_audit COMMAND test_kbase_uapi_audit)
+
+add_executable(test_kbase_ko_host_abi tests/test_kbase_ko_host_abi.c)
+target_link_libraries(test_kbase_ko_host_abi PRIVATE mali_kbase_ko)
+add_test(NAME test_kbase_ko_host_abi COMMAND test_kbase_ko_host_abi)

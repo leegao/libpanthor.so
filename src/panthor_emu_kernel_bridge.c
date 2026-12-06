@@ -73,6 +73,7 @@ struct emu_state {
 	void *shader_hook_ud;
 };
 
+static pthread_mutex_t g_mmaps_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct emu_state g_emu = {
 	.lock = PTHREAD_MUTEX_INITIALIZER,
 	.next_client_id = 1,
@@ -362,6 +363,7 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 	g_emu.stats.ioctl_calls++;
 
 	unsigned int nr = _IOC_NR(req);
+	if (getenv("PANTHOR_EMU_DEBUG")) fprintf(stderr, "[ioctl_enter] fd=%d nr=0x%x\n", fd, nr);
 	struct drm_file *filp = &slot->drm_file;
 	struct drm_device *ddev = &g_emu.ptdev->base;
 	int ret = 0;
@@ -379,8 +381,8 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 	}
 	if (nr == _IOC_NR(DRM_IOCTL_GEM_CLOSE)) {
 		struct drm_gem_close *gc = (struct drm_gem_close *)arg;
-		ret = drm_gem_handle_delete(filp, gc->handle);
 		pthread_mutex_unlock(&g_emu.lock);
+		ret = drm_gem_handle_delete(filp, gc->handle);
 		if (ret < 0) { errno = -ret; return -1; }
 		return 0;
 	}
@@ -593,6 +595,7 @@ void *panthor_emu_mmap_drm(void *addr, size_t len, int prot, int flags, int fd, 
 			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (p != MAP_FAILED) {
 			*(uint32_t *)p = 1U;
+			pthread_mutex_lock(&g_mmaps_lock);
 			for (int i = 0; i < EMU_MAX_MMAPS; i++) {
 				if (!g_emu.mmaps[i].in_use) {
 					g_emu.mmaps[i].in_use = true;
@@ -601,6 +604,7 @@ void *panthor_emu_mmap_drm(void *addr, size_t len, int prot, int flags, int fd, 
 					break;
 				}
 			}
+			pthread_mutex_unlock(&g_mmaps_lock);
 		}
 		pthread_mutex_unlock(&g_emu.lock);
 		return p;
@@ -617,6 +621,7 @@ void *panthor_emu_mmap_drm(void *addr, size_t len, int prot, int flags, int fd, 
 		if (ret == 0 && memfd >= 0) {
 			void *p = mmap(addr, len, prot, (flags & ~MAP_ANONYMOUS) | MAP_SHARED, memfd, 0);
 			if (p != MAP_FAILED) {
+				pthread_mutex_lock(&g_mmaps_lock);
 				for (int i = 0; i < EMU_MAX_MMAPS; i++) {
 					if (!g_emu.mmaps[i].in_use) {
 						g_emu.mmaps[i].in_use = true;
@@ -625,6 +630,7 @@ void *panthor_emu_mmap_drm(void *addr, size_t len, int prot, int flags, int fd, 
 						break;
 					}
 				}
+				pthread_mutex_unlock(&g_mmaps_lock);
 			}
 			pthread_mutex_unlock(&g_emu.lock);
 			return p;
@@ -638,16 +644,16 @@ void *panthor_emu_mmap_drm(void *addr, size_t len, int prot, int flags, int fd, 
 
 int panthor_emu_munmap_drm(void *addr, size_t len)
 {
-	pthread_mutex_lock(&g_emu.lock);
+	pthread_mutex_lock(&g_mmaps_lock);
 	for (int i = 0; i < EMU_MAX_MMAPS; i++) {
 		if (g_emu.mmaps[i].in_use && g_emu.mmaps[i].addr == addr) {
 			g_emu.mmaps[i].in_use = false;
-			g_emu.stats.munmap_calls++;
-			pthread_mutex_unlock(&g_emu.lock);
+			__atomic_fetch_add(&g_emu.stats.munmap_calls, 1, __ATOMIC_RELAXED);
+			pthread_mutex_unlock(&g_mmaps_lock);
 			return munmap(addr, len);
 		}
 	}
-	pthread_mutex_unlock(&g_emu.lock);
+	pthread_mutex_unlock(&g_mmaps_lock);
 	return -1;
 }
 

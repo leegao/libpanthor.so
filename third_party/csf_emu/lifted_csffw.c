@@ -342,10 +342,68 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
         return CSFFW_OP_RET_COMPLETED;
     }
 
-    case CS_OPCODE_LOAD_MULTIPLE:
-    case CS_OPCODE_STORE_MULTIPLE:
+    case CS_OPCODE_LOAD_MULTIPLE: {
+        uint32_t base_reg = (uint32_t)cs_load_multiple_base_register(insn);
+        uint32_t addr_reg = (uint32_t)cs_load_multiple_address(insn);
+        uint32_t mask = (uint32_t)cs_load_multiple_mask(insn);
+        int16_t off = (int16_t)(uint16_t)cs_load_multiple_offset(insn);
+        if (addr_reg >= (uint32_t)(st->max_regs - 1U))
+            return csffw_raise_invalid_insn_fault(st);
+        uint64_t base_va = (uint64_t)((int64_t)csffw_read_reg64(st, addr_reg) + (int64_t)off);
+        for (uint32_t i = 0; i < 16U; i++) {
+            if (!(mask & (1U << i))) continue;
+            if (base_reg + i >= st->max_regs)
+                return csffw_raise_invalid_insn_fault(st);
+            const void *hp = csffw_translate_va(st, base_va + (uint64_t)i * 4ULL, 4U);
+            if (!hp)
+                return csffw_raise_invalid_insn_fault(st);
+            uint32_t val = 0;
+            memcpy(&val, hp, sizeof(val));
+            st->cshwif_regs[base_reg + i] = val;
+        }
+        return CSFFW_OP_RET_COMPLETED;
+    }
+
+    case CS_OPCODE_STORE_MULTIPLE: {
+        uint32_t base_reg = (uint32_t)cs_store_multiple_base_register(insn);
+        uint32_t addr_reg = (uint32_t)cs_store_multiple_address(insn);
+        uint32_t mask = (uint32_t)cs_store_multiple_mask(insn);
+        int16_t off = (int16_t)(uint16_t)cs_store_multiple_offset(insn);
+        if (addr_reg >= (uint32_t)(st->max_regs - 1U))
+            return csffw_raise_invalid_insn_fault(st);
+        uint64_t base_va = (uint64_t)((int64_t)csffw_read_reg64(st, addr_reg) + (int64_t)off);
+        for (uint32_t i = 0; i < 16U; i++) {
+            if (!(mask & (1U << i))) continue;
+            if (base_reg + i >= st->max_regs)
+                return csffw_raise_invalid_insn_fault(st);
+            void *hp = csffw_translate_va(st, base_va + (uint64_t)i * 4ULL, 4U);
+            if (!hp)
+                return csffw_raise_invalid_insn_fault(st);
+            uint32_t val = st->cshwif_regs[base_reg + i];
+            memcpy(hp, &val, sizeof(val));
+        }
+        return CSFFW_OP_RET_COMPLETED;
+    }
+
+    case CS_OPCODE_LOGIC_OP32: {
+        uint32_t dst = (uint32_t)cs_logic_op32_destination(insn);
+        uint32_t src0 = (uint32_t)cs_logic_op32_source_0(insn);
+        uint32_t src1 = (uint32_t)cs_logic_op32_source_1(insn);
+        uint32_t mode = (uint32_t)cs_logic_op32_mode(insn);
+        if (dst >= st->max_regs || src0 >= st->max_regs || src1 >= st->max_regs)
+            return csffw_raise_invalid_insn_fault(st);
+        uint32_t a = st->cshwif_regs[src0];
+        uint32_t b = st->cshwif_regs[src1];
+        uint32_t res = 0;
+        if (mode & 1U) res |= (~a & ~b);
+        if (mode & 2U) res |= (~a & b);
+        if (mode & 4U) res |= (a & ~b);
+        if (mode & 8U) res |= (a & b);
+        st->cshwif_regs[dst] = res;
+        return CSFFW_OP_RET_COMPLETED;
+    }
+
     case CS_OPCODE_COMPARE_SELECT32:
-    case CS_OPCODE_LOGIC_OP32:
         return CSFFW_OP_RET_COMPLETED;
 
     case CS_OPCODE_RUN_COMPUTE:

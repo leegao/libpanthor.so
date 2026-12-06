@@ -153,3 +153,10 @@ target_compile_definitions(test_panthor_group_submit PRIVATE
 )
 target_link_libraries(test_panthor_group_submit PRIVATE panthor_emu_core)
 add_test(NAME test_panthor_group_submit COMMAND test_panthor_group_submit)
+
+add_executable(test_semantic_audit_regressions tests/test_semantic_audit_regressions.c)
+target_link_libraries(test_semantic_audit_regressions PRIVATE panthor_lifted pthread)
+add_test(NAME test_semantic_audit_regressions COMMAND test_semantic_audit_regressions)
+
+# ARM mali_kbase r54p3 userspace kernel-driver library & /dev/mali0 emulator
+add_subdirectory(mali_kbase_ko)

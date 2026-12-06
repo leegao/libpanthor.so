@@ -117,22 +117,62 @@ static bool is_virtual_drm_path(const char *path)
 			strcmp(path, "/dev/dri/card0") == 0);
 }
 
+#include <pthread.h>
+
+struct synthetic_drm_dev {
+	drmDevice dev;
+	char *nodes[3];
+	char node_path[64];
+	drmPlatformBusInfo businfo;
+	drmPlatformDeviceInfo devinfo;
+	char *compat_list[2];
+	char compat0[64];
+};
+
+#define MAX_SYNTH_PTRS 256
+static pthread_mutex_t g_synth_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *g_synth_devs[MAX_SYNTH_PTRS];
+static void *g_synth_vers[MAX_SYNTH_PTRS];
+
+static void synth_track(void **tbl, void *ptr)
+{
+	pthread_mutex_lock(&g_synth_mu);
+	for (int i = 0; i < MAX_SYNTH_PTRS; i++) {
+		if (!tbl[i]) { tbl[i] = ptr; break; }
+	}
+	pthread_mutex_unlock(&g_synth_mu);
+}
+
+static bool synth_untrack(void **tbl, void *ptr)
+{
+	bool found = false;
+	pthread_mutex_lock(&g_synth_mu);
+	for (int i = 0; i < MAX_SYNTH_PTRS; i++) {
+		if (tbl[i] == ptr) { tbl[i] = NULL; found = true; break; }
+	}
+	pthread_mutex_unlock(&g_synth_mu);
+	return found;
+}
+
 static drmDevicePtr alloc_synthetic_panthor_device(void)
 {
-	drmDevicePtr dev = (drmDevicePtr)calloc(1, sizeof(*dev));
-	if (!dev)
+	struct synthetic_drm_dev *s = (struct synthetic_drm_dev *)calloc(1, sizeof(*s));
+	if (!s)
 		return NULL;
-	dev->nodes = (char **)calloc(3, sizeof(char *));
-	dev->nodes[DRM_NODE_RENDER] = strdup(VIRTUAL_RENDER_NODE);
-	dev->available_nodes = (1 << DRM_NODE_RENDER);
-	dev->bustype = DRM_BUS_PLATFORM;
-	dev->businfo.platform = (drmPlatformBusInfoPtr)calloc(1, sizeof(drmPlatformBusInfo));
-	snprintf(dev->businfo.platform->fullname, sizeof(dev->businfo.platform->fullname),
-		 "panthor-lifted-vgpu");
-	dev->deviceinfo.platform = (drmPlatformDeviceInfoPtr)calloc(1, sizeof(drmPlatformDeviceInfo));
-	dev->deviceinfo.platform->compatible = (char **)calloc(2, sizeof(char *));
-	dev->deviceinfo.platform->compatible[0] = strdup("arm,mali-valhall-csf");
-	return dev;
+	snprintf(s->node_path, sizeof(s->node_path), "%s", VIRTUAL_RENDER_NODE);
+	snprintf(s->businfo.fullname, sizeof(s->businfo.fullname), "/soc/gpu@fb000000");
+	snprintf(s->compat0, sizeof(s->compat0), "arm,mali-valhall-csf");
+	s->nodes[DRM_NODE_RENDER] = s->node_path;
+	s->compat_list[0] = s->compat0;
+	s->compat_list[1] = NULL;
+	s->devinfo.compatible = s->compat_list;
+	s->dev.nodes = s->nodes;
+	s->dev.available_nodes = (1 << DRM_NODE_RENDER);
+	s->dev.bustype = DRM_BUS_PLATFORM;
+	s->dev.businfo.platform = &s->businfo;
+	s->dev.deviceinfo.platform = &s->devinfo;
+	synth_track(g_synth_devs, &s->dev);
+	return &s->dev;
 }
 
 int open(const char *pathname, int flags, ...)
@@ -314,31 +354,38 @@ int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)
 int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
 {
 	(void)flags;
-	if (!panthor_emu_is_panthor_fd(fd) || !device)
-		return -ENODEV;
+	if (!panthor_emu_is_panthor_fd(fd)) {
+		int (*real_fn)(int, uint32_t, drmDevicePtr *) = dlsym(RTLD_NEXT, "drmGetDevice2");
+		return real_fn ? real_fn(fd, flags, device) : -ENODEV;
+	}
+	if (!device)
+		return -EINVAL;
 	*device = alloc_synthetic_panthor_device();
 	return *device ? 0 : -ENOMEM;
+}
+
+int drmGetDeviceFromDevId(dev_t dev_id, uint32_t flags, drmDevicePtr *device)
+{
+	if (dev_id == makedev(226, 128) && device) {
+		*device = alloc_synthetic_panthor_device();
+		return *device ? 0 : -ENOMEM;
+	}
+	int (*real_fn)(dev_t, uint32_t, drmDevicePtr *) = dlsym(RTLD_NEXT, "drmGetDeviceFromDevId");
+	return real_fn ? real_fn(dev_id, flags, device) : -ENODEV;
 }
 
 void drmFreeDevice(drmDevicePtr *device)
 {
 	if (!device || !*device)
 		return;
-	drmDevicePtr d = *device;
-	if (d->nodes) {
-		free(d->nodes[DRM_NODE_RENDER]);
-		free(d->nodes);
+	if (synth_untrack(g_synth_devs, *device)) {
+		free(*device);
+		*device = NULL;
+		return;
 	}
-	free(d->businfo.platform);
-	if (d->deviceinfo.platform) {
-		if (d->deviceinfo.platform->compatible) {
-			free(d->deviceinfo.platform->compatible[0]);
-			free(d->deviceinfo.platform->compatible);
-		}
-		free(d->deviceinfo.platform);
-	}
-	free(d);
-	*device = NULL;
+	void (*real_free)(drmDevicePtr *) = dlsym(RTLD_NEXT, "drmFreeDevice");
+	if (real_free)
+		real_free(device);
 }
 
 void drmFreeDevices(drmDevicePtr devices[], int count)
@@ -349,8 +396,10 @@ void drmFreeDevices(drmDevicePtr devices[], int count)
 
 drmVersionPtr drmGetVersion(int fd)
 {
-	if (!panthor_emu_is_panthor_fd(fd))
-		return NULL;
+	if (!panthor_emu_is_panthor_fd(fd)) {
+		drmVersionPtr (*real_fn)(int) = dlsym(RTLD_NEXT, "drmGetVersion");
+		return real_fn ? real_fn(fd) : NULL;
+	}
 	drmVersionPtr v = (drmVersionPtr)calloc(1, sizeof(*v));
 	if (!v)
 		return NULL;
@@ -363,6 +412,7 @@ drmVersionPtr drmGetVersion(int fd)
 	v->date_len = (int)strlen(v->date);
 	v->desc = strdup("Panthor DRM (Lifted Upstream Kernel)");
 	v->desc_len = (int)strlen(v->desc);
+	synth_track(g_synth_vers, v);
 	return v;
 }
 
@@ -370,10 +420,16 @@ void drmFreeVersion(drmVersionPtr v)
 {
 	if (!v)
 		return;
-	free(v->name);
-	free(v->date);
-	free(v->desc);
-	free(v);
+	if (synth_untrack(g_synth_vers, v)) {
+		free(v->name);
+		free(v->date);
+		free(v->desc);
+		free(v);
+		return;
+	}
+	void (*real_free)(drmVersionPtr) = dlsym(RTLD_NEXT, "drmFreeVersion");
+	if (real_free)
+		real_free(v);
 }
 
 int drmIoctl(int fd, unsigned long request, void *arg)
