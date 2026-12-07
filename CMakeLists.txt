@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-project(panthor_lifted C)
+project(panthor_lifted LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 17)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
@@ -237,3 +238,30 @@ target_link_libraries(uapi_replay PRIVATE mali_kbase_ko panthor_host_runtime)
 add_executable(test_m11_csf_logic_kbase_replay tests/test_m11_csf_logic_kbase_replay.c)
 target_link_libraries(test_m11_csf_logic_kbase_replay PRIVATE mali_kbase_ko panthor_host_runtime)
 add_test(NAME test_m11_csf_logic_kbase_replay COMMAND test_m11_csf_logic_kbase_replay)
+
+# E2E UAPI Coverage Tests (tests/uapi_coverage/test_uapi_*.cpp)
+foreach(t IN ITEMS
+    test_uapi_panthor_core_bo_vm
+    test_uapi_panthor_csf_sync_prime
+)
+    add_executable(${t} tests/uapi_coverage/${t}.cpp)
+    target_include_directories(${t} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include/uapi
+    )
+    target_link_libraries(${t} PRIVATE panthor_emu_core)
+    add_test(NAME ${t} COMMAND ${t})
+endforeach()
+
+foreach(t IN ITEMS
+    test_uapi_kbase_core_mem
+    test_uapi_kbase_csf_kcpu_sync
+)
+    add_executable(${t} tests/uapi_coverage/${t}.cpp)
+    target_include_directories(${t} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+    )
+    target_link_libraries(${t} PRIVATE mali_kbase_ko)
+    add_test(NAME ${t} COMMAND ${t})
+endforeach()

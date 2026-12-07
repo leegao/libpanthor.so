@@ -364,7 +364,7 @@ static enum mali_emu_log_cat classify_drm_ioctl_cat(unsigned int nr)
 	case 0xCD: case 0xCF:
 		return MALI_EMU_CAT_SYNCOBJ;
 	case 0x09: case 0x2D: case 0x2E: case 0x45: case 0x46:
-	case 0x4D: case 0x4F:
+	case 0x4D: case 0x4F: case 0x50:
 		return MALI_EMU_CAT_BO;
 	case 0x41: case 0x42: case 0x43: case 0x44:
 		return MALI_EMU_CAT_MMU;

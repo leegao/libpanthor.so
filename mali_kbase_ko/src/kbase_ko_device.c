@@ -13,6 +13,8 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <poll.h>
+#include <sys/stat.h>
+#include <sys/eventfd.h>
 
 #define LOCAL_PAGE_SIZE  4096ULL
 
@@ -487,6 +489,16 @@ static int handle_kcpu_enqueue_unlocked(struct kbase_ko_context *kctx,
 						break;
 					drain_runnable_cs_queues_unlocked(kctx);
 				}
+			}
+			break;
+		}
+		case BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL: {
+			const struct base_fence *f =
+				(const struct base_fence *)(uintptr_t)c->info.fence.fence;
+			drain_runnable_cs_queues_unlocked(kctx);
+			if (f && f->basep.fd >= 0) {
+				uint64_t one = 1ULL;
+				(void)write(f->basep.fd, &one, sizeof(one));
 			}
 			break;
 		}
@@ -1025,6 +1037,100 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		uint64_t ns = dev->abi.os.monotonic_ns ? dev->abi.os.monotonic_ns(dev->abi.ctx) : 0;
 		rp->out.val_lo = (uint32_t)(ns & 0xFFFFFFFFULL);
 		rp->out.val_hi = (uint32_t)(ns >> 32);
+		break;
+	}
+	case _IOC_NR(KBASE_IOCTL_GET_DDK_VERSION): {
+		struct kbase_ioctl_get_ddk_version *dv = (struct kbase_ioctl_get_ddk_version *)arg;
+		if (!dv) { ret = -EINVAL; break; }
+		static const char ver[] = "r54p3-00eac0";
+		if (dv->version_buffer && dv->size > 0) {
+			size_t n = sizeof(ver) < dv->size ? sizeof(ver) : dv->size;
+			memcpy((void *)(uintptr_t)dv->version_buffer, ver, n);
+		}
+		break;
+	}
+	case _IOC_NR(KBASE_IOCTL_MEM_ALIAS): {
+		union kbase_ioctl_mem_alias *ma = (union kbase_ioctl_mem_alias *)arg;
+		if (!ma || ma->in.nents == 0 || !ma->in.aliasing_info) { ret = -EINVAL; break; }
+		uint64_t total_pages = ma->in.stride * ma->in.nents;
+		if (total_pages == 0) total_pages = 1;
+		uint64_t out_va = 0, out_flags = 0;
+		ret = do_mem_alloc_unlocked(kctx, total_pages, total_pages,
+					    ma->in.flags | BASE_MEM_SAME_VA, 0, &out_va, &out_flags);
+		if (ret == 0) {
+			ma->out.gpu_va = out_va;
+			ma->out.va_pages = total_pages;
+			ma->out.flags = out_flags;
+		}
+		break;
+	}
+	case _IOC_NR(KBASE_IOCTL_MEM_IMPORT): {
+		union kbase_ioctl_mem_import *mi = (union kbase_ioctl_mem_import *)arg;
+		if (!mi || !mi->in.phandle) { ret = -EINVAL; break; }
+		size_t va_pages = 1;
+		if (mi->in.type == BASE_MEM_IMPORT_TYPE_UMM) {
+			int dmabuf_fd = *(const int *)(uintptr_t)mi->in.phandle;
+			struct stat st;
+			if (dmabuf_fd < 0 || fstat(dmabuf_fd, &st) != 0) { ret = -EINVAL; break; }
+			va_pages = ((size_t)st.st_size + LOCAL_PAGE_SIZE - 1U) / LOCAL_PAGE_SIZE;
+			if (va_pages == 0) va_pages = 1;
+		}
+		uint64_t out_va = 0, out_flags = 0;
+		ret = do_mem_alloc_unlocked(kctx, va_pages, va_pages,
+					    mi->in.flags | BASE_MEM_SAME_VA, 0, &out_va, &out_flags);
+		if (ret == 0) {
+			mi->out.gpu_va = out_va;
+			mi->out.va_pages = va_pages;
+			mi->out.flags = out_flags;
+		}
+		break;
+	}
+	case _IOC_NR(KBASE_IOCTL_MEM_FIND_GPU_START_AND_OFFSET): {
+		union kbase_ioctl_mem_find_gpu_start_and_offset *fo =
+			(union kbase_ioctl_mem_find_gpu_start_and_offset *)arg;
+		if (!fo) { ret = -EINVAL; break; }
+		struct kbase_mem_region *found = NULL;
+		for (uint32_t i = 0; i < KBASE_MAX_ALLOCS; i++) {
+			struct kbase_mem_region *r = &kctx->allocs[i];
+			if (!r->active) continue;
+			uint64_t r_end = r->gpu_va + (uint64_t)r->va_pages * LOCAL_PAGE_SIZE;
+			if (fo->in.gpu_addr >= r->gpu_va && fo->in.gpu_addr < r_end) {
+				found = r;
+				break;
+			}
+		}
+		if (!found) { ret = -EINVAL; break; }
+		uint64_t req_addr = fo->in.gpu_addr;
+		fo->out.start = found->gpu_va;
+		fo->out.offset = req_addr - found->gpu_va;
+		break;
+	}
+	case _IOC_NR(KBASE_IOCTL_SET_LIMITED_CORE_COUNT): {
+		const struct kbase_ioctl_set_limited_core_count *lc =
+			(const struct kbase_ioctl_set_limited_core_count *)arg;
+		if (!lc || lc->max_core_count == 0) { ret = -EINVAL; break; }
+		break;
+	}
+	case _IOC_NR(KBASE_IOCTL_QUEUE_GROUP_CLEAR_FAULTS): {
+		const struct kbase_ioctl_queue_group_clear_faults *cf =
+			(const struct kbase_ioctl_queue_group_clear_faults *)arg;
+		if (!cf) { ret = -EINVAL; break; }
+		break;
+	}
+	case _IOC_NR(KBASE_IOCTL_CS_TILER_HEAP_SIZE): {
+		union kbase_ioctl_cs_tiler_heap_size *hs =
+			(union kbase_ioctl_cs_tiler_heap_size *)arg;
+		if (!hs) { ret = -EINVAL; break; }
+		struct kbase_tiler_heap *h = NULL;
+		for (uint32_t i = 0; i < KBASE_MAX_HEAPS; i++) {
+			if (kctx->heaps[i].active && kctx->heaps[i].gpu_heap_va == hs->in.heap_ptr) {
+				h = &kctx->heaps[i];
+				break;
+			}
+		}
+		if (!h) { ret = -EINVAL; break; }
+		hs->out.size = h->chunk_size;
+		hs->out.peak_size = h->chunk_size;
 		break;
 	}
 	default:

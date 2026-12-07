@@ -424,6 +424,7 @@ const char *mali_emu_drm_ioctl_name(unsigned int nr)
 	case 0x4D: return "DRM_IOCTL_PANTHOR_BO_SET_LABEL";
 	case 0x4E: return "DRM_IOCTL_PANTHOR_SET_USER_MMIO_OFFSET";
 	case 0x4F: return "DRM_IOCTL_PANTHOR_BO_SYNC";
+	case 0x50: return "DRM_IOCTL_PANTHOR_BO_QUERY_INFO";
 	case 0xBF: return "DRM_IOCTL_SYNCOBJ_CREATE";
 	case 0xC0: return "DRM_IOCTL_SYNCOBJ_DESTROY";
 	case 0xC1: return "DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD";
@@ -481,7 +482,9 @@ const char *mali_emu_kbase_ioctl_name(unsigned int nr)
 	case 54: return "KBASE_IOCTL_CONTEXT_PRIORITY_CHECK";
 	case 58: return "KBASE_IOCTL_CS_QUEUE_GROUP_CREATE";
 	case 59: return "KBASE_IOCTL_MEM_ALLOC_EX";
-	case 62: return "KBASE_IOCTL_MEM_ALLOC_EX";
+	case 55: return "KBASE_IOCTL_SET_LIMITED_CORE_COUNT";
+	case 61: return "KBASE_IOCTL_QUEUE_GROUP_CLEAR_FAULTS";
+	case 62: return "KBASE_IOCTL_CS_TILER_HEAP_SIZE";
 	case 63: return "KBASE_IOCTL_CS_QUEUE_GROUP_CREATE";
 	case 60: return "KBASE_IOCTL_READ_USER_PAGE";
 	default: return "KBASE_IOCTL_UNKNOWN";
