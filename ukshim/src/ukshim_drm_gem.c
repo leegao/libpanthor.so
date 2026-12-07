@@ -127,6 +127,46 @@ void drm_gem_put_pages(struct drm_gem_object *obj, struct page **pages,
 	obj->ukshim_backing = NULL;
 }
 
+
+
+
+int ukshim_drm_gem_attach_backing(struct drm_gem_object *obj, int fd, void *host_va, uint64_t gpa, size_t size)
+{
+	if (!obj || !host_va || !gpa || size == 0)
+		return -EINVAL;
+	if (obj->ukshim_backing) {
+		drm_gem_put_pages(obj, NULL, false, false);
+		obj->ukshim_backing = NULL;
+	}
+	size_t aligned = ALIGN(size, PAGE_SIZE);
+	size_t nr_pages = aligned >> PAGE_SHIFT;
+	struct ukshim_gem_backing *bk = (struct ukshim_gem_backing *)calloc(1, sizeof(*bk));
+	if (!bk)
+		return -ENOMEM;
+	bk->memfd = fd;
+	bk->host_va = host_va;
+	bk->gpa = gpa;
+	bk->size = aligned;
+	bk->nr_pages = nr_pages;
+	bk->pages = (struct page **)calloc(nr_pages, sizeof(struct page *));
+	if (!bk->pages) {
+		free(bk);
+		return -ENOMEM;
+	}
+	for (size_t i = 0; i < nr_pages; i++) {
+		struct page *pg = (struct page *)calloc(1, sizeof(*pg));
+		if (pg) {
+			pg->host_va = (uint8_t *)host_va + (i << PAGE_SHIFT);
+			pg->gpa = gpa + (i << PAGE_SHIFT);
+			pg->order = 0;
+		}
+		bk->pages[i] = pg;
+	}
+	obj->size = aligned;
+	obj->ukshim_backing = bk;
+	return 0;
+}
+
 int ukshim_drm_gem_get_backing(struct drm_gem_object *obj, int *out_memfd,
 			       void **out_host_va, uint64_t *out_gpa, size_t *out_size)
 {

@@ -1,4 +1,6 @@
 #include "kbase_ko_host_abi.h"
+#include "mali_kbase.h"
+#include "mali_kbase_cache_policy.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -44,9 +46,23 @@ static uint64_t enc_sync_wait64_ge(uint8_t addr_reg, uint8_t val_reg)
 	return (53ULL << 56) | ((uint64_t)addr_reg << 40) | ((uint64_t)val_reg << 32) | (5ULL << 28);
 }
 
+
+static uint32_t g_domain4_compute_calls = 0;
+static uint64_t g_domain4_last_spd_va = 0;
+static void test_domain4_on_compute(void *ctx, const MaliCsfGpuRunInfo *info)
+{
+	(void)ctx;
+	g_domain4_compute_calls++;
+	if (info) g_domain4_last_spd_va = info->spd_va;
+}
+
 int main(void)
 {
 	struct kbase_ko_host_abi abi = kbase_ko_host_abi_default();
+	abi.exec.on_compute = test_domain4_on_compute;
+	/* M4.1 unmodified upstream mali_kbase_cache_policy.c */
+	CHECK((kbase_cache_enabled((u32)BASE_MEM_CACHED_CPU, 1) & (KBASE_REG_CPU_CACHED | KBASE_REG_GPU_CACHED)) == (KBASE_REG_CPU_CACHED | KBASE_REG_GPU_CACHED));
+	CHECK((kbase_cache_enabled((u32)BASE_MEM_UNCACHED_GPU, 1) & KBASE_REG_GPU_CACHED) == 0);
 	CHECK(abi.abi_version == KBASE_KO_HOST_ABI_VERSION);
 	CHECK(abi.os.alloc_pages != NULL);
 	CHECK(abi.mmu.create_as != NULL);
@@ -121,12 +137,16 @@ int main(void)
 	ring_cpu[0] = enc_move48(0x5a, sync_gpu_va);
 	ring_cpu[1] = enc_load_multiple(0x42, 0x5a, 0x0003, 0);
 	ring_cpu[2] = enc_move48(0x44, 7ULL);
-	ring_cpu[3] = enc_sync_add64(0x42, 0x44);
-	*p_insert = 32ULL;
+	ring_cpu[3] = enc_move48(16, sync_gpu_va);
+	ring_cpu[4] = (4ULL << 56) | 2ULL; /* RUN_COMPUTE */
+	ring_cpu[5] = enc_sync_add64(0x42, 0x44);
+	*p_insert = 48ULL;
 
 	struct kbase_ioctl_cs_queue_kick qk = { .buffer_gpu_addr = ring_gpu_va };
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_QUEUE_KICK, &qk) == 0);
-	CHECK(*p_extract == 32ULL);
+	CHECK(*p_extract == 48ULL);
+	CHECK(g_domain4_compute_calls == 1);
+	CHECK(g_domain4_last_spd_va == sync_gpu_va);
 	CHECK(sync_cpu[2] == 7ULL);
 
 	/* 4. Exercise KCPU queue CQS_SET_OPERATION (64-bit ADD +42) */

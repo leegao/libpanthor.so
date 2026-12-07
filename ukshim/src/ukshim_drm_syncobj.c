@@ -2,6 +2,8 @@
 #include "drm/drm_syncobj.h"
 
 #include <stdlib.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 static void syncobj_free_kref(struct kref *kref)
 {
@@ -251,6 +253,15 @@ int ukshim_syncobj_wait(struct drm_file *filp, const u32 *handles,
 			if (!s)
 				return -ENOENT;
 			u64 pt = points ? points[i] : 0;
+			if (pt == 0 && !(flags & (2U /* WAIT_FOR_SUBMIT */ | 4U /* WAIT_AVAILABLE */))) {
+				spin_lock(&s->lock);
+				bool empty = (s->fence == NULL && s->signaled_point == 0);
+				spin_unlock(&s->lock);
+				if (empty) {
+					drm_syncobj_put(s);
+					return -EINVAL;
+				}
+			}
 			bool r = syncobj_is_point_ready(s, pt, flags);
 			drm_syncobj_put(s);
 			if (r) {
@@ -361,4 +372,173 @@ int ukshim_syncobj_transfer(struct drm_file *filp, u32 dst_handle, u64 dst_point
 	drm_syncobj_put(src);
 	drm_syncobj_put(dst);
 	return 0;
+}
+
+#define UKSHIM_MAX_SYNCOBJ_FDS 256U
+struct ukshim_syncobj_fd_entry {
+	bool active;
+	int fd;
+	bool is_sync_file;
+	struct drm_syncobj *syncobj;
+	struct dma_fence *fence;
+};
+
+static pthread_mutex_t g_syncfd_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ukshim_syncobj_fd_entry g_syncfds[UKSHIM_MAX_SYNCOBJ_FDS];
+
+struct syncfd_cb_ctx {
+	struct dma_fence_cb cb;
+	int efd;
+};
+
+static void syncfd_fence_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	(void)fence;
+	struct syncfd_cb_ctx *ctx = container_of(cb, struct syncfd_cb_ctx, cb);
+	uint64_t one = 1;
+	ssize_t r = write(ctx->efd, &one, sizeof(one));
+	(void)r;
+	kfree(ctx);
+}
+
+int ukshim_syncobj_handle_to_fd(struct drm_file *filp, u32 handle, u32 flags, s32 *out_fd)
+{
+	if (!filp || !out_fd)
+		return -EINVAL;
+	struct drm_syncobj *so = drm_syncobj_find(filp, handle);
+	if (!so)
+		return -ENOENT;
+
+	bool export_sf = (flags & 1U /* DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE */) != 0;
+	struct dma_fence *f = NULL;
+	bool already_signaled = false;
+	spin_lock(&so->lock);
+	if (so->fence) {
+		f = dma_fence_get(so->fence);
+		already_signaled = dma_fence_is_signaled(f);
+	} else if (so->signaled_point > 0) {
+		f = dma_fence_get_stub();
+		already_signaled = true;
+	}
+	spin_unlock(&so->lock);
+
+	if (export_sf && !f) {
+		drm_syncobj_put(so);
+		return -EINVAL;
+	}
+
+	int efd = eventfd(already_signaled ? 1U : 0U, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (efd < 0) {
+		if (f) dma_fence_put(f);
+		drm_syncobj_put(so);
+		return -errno;
+	}
+
+	if (export_sf && f && !already_signaled) {
+		struct syncfd_cb_ctx *ctx = (struct syncfd_cb_ctx *)kzalloc(sizeof(*ctx), GFP_KERNEL);
+		if (ctx) {
+			ctx->efd = efd;
+			if (dma_fence_add_callback(f, &ctx->cb, syncfd_fence_cb) != 0) {
+				uint64_t one = 1;
+				ssize_t r = write(efd, &one, sizeof(one));
+				(void)r;
+				kfree(ctx);
+			}
+		}
+	}
+
+	pthread_mutex_lock(&g_syncfd_lock);
+	for (u32 i = 0; i < UKSHIM_MAX_SYNCOBJ_FDS; i++) {
+		if (!g_syncfds[i].active) {
+			g_syncfds[i].active = true;
+			g_syncfds[i].fd = efd;
+			g_syncfds[i].is_sync_file = export_sf;
+			g_syncfds[i].syncobj = export_sf ? NULL : so;
+			g_syncfds[i].fence = export_sf ? f : NULL;
+			if (export_sf)
+				drm_syncobj_put(so);
+			else if (f)
+				dma_fence_put(f);
+			so = NULL;
+			f = NULL;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_syncfd_lock);
+	if (so) drm_syncobj_put(so);
+	if (f) dma_fence_put(f);
+	*out_fd = efd;
+	return 0;
+}
+
+int ukshim_syncobj_fd_to_handle(struct drm_file *filp, s32 fd, u32 flags, u32 *io_handle)
+{
+	if (!filp || !io_handle)
+		return -EINVAL;
+	bool import_sf = (flags & 1U /* DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE */) != 0;
+
+	struct drm_syncobj *tracked_so = NULL;
+	struct dma_fence *tracked_f = NULL;
+	pthread_mutex_lock(&g_syncfd_lock);
+	for (u32 i = 0; i < UKSHIM_MAX_SYNCOBJ_FDS; i++) {
+		if (g_syncfds[i].active && g_syncfds[i].fd == fd) {
+			if (g_syncfds[i].syncobj) {
+				tracked_so = g_syncfds[i].syncobj;
+				drm_syncobj_get(tracked_so);
+			}
+			if (g_syncfds[i].fence)
+				tracked_f = dma_fence_get(g_syncfds[i].fence);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_syncfd_lock);
+
+	if (import_sf) {
+		/* IMPORT_SYNC_FILE: *io_handle is an INPUT syncobj handle whose fence is replaced! */
+		struct drm_syncobj *dst = drm_syncobj_find(filp, *io_handle);
+		if (!dst) {
+			if (tracked_so) drm_syncobj_put(tracked_so);
+			if (tracked_f) dma_fence_put(tracked_f);
+			return -ENOENT;
+		}
+		struct dma_fence *f = tracked_f ? tracked_f : dma_fence_get_stub();
+		drm_syncobj_replace_fence(dst, f);
+		dma_fence_put(f);
+		if (tracked_so) drm_syncobj_put(tracked_so);
+		drm_syncobj_put(dst);
+		return 0;
+	}
+
+	if (tracked_f) dma_fence_put(tracked_f);
+	struct drm_syncobj *so = tracked_so;
+	if (!so) {
+		int rc = drm_syncobj_create(&so, 1U, NULL);
+		if (rc < 0)
+			return rc;
+	}
+	int rc = drm_syncobj_get_handle(filp, so, io_handle);
+	drm_syncobj_put(so);
+	return rc;
+}
+
+void ukshim_syncobj_notify_fd_closed(int fd)
+{
+	if (fd < 0)
+		return;
+	struct drm_syncobj *so = NULL;
+	struct dma_fence *f = NULL;
+	pthread_mutex_lock(&g_syncfd_lock);
+	for (u32 i = 0; i < UKSHIM_MAX_SYNCOBJ_FDS; i++) {
+		if (g_syncfds[i].active && g_syncfds[i].fd == fd) {
+			so = g_syncfds[i].syncobj;
+			f = g_syncfds[i].fence;
+			g_syncfds[i].active = false;
+			g_syncfds[i].syncobj = NULL;
+			g_syncfds[i].fence = NULL;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_syncfd_lock);
+	if (so) drm_syncobj_put(so);
+	if (f) dma_fence_put(f);
 }

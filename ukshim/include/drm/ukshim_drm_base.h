@@ -294,6 +294,7 @@ int drm_gem_handle_create(struct drm_file *filp, struct drm_gem_object *obj, u32
 int drm_gem_handle_delete(struct drm_file *filp, u32 handle);
 struct drm_gem_object *drm_gem_object_lookup(struct drm_file *filp, u32 handle);
 struct drm_gem_object *ukshim_drm_gem_lookup_by_mmap_offset(struct drm_file *filp, u64 mmap_offset);
+int ukshim_drm_gem_attach_backing(struct drm_gem_object *obj, int fd, void *host_va, uint64_t gpa, size_t size);
 int ukshim_drm_gem_get_backing(struct drm_gem_object *obj, int *out_memfd,
 			       void **out_host_va, uint64_t *out_gpa, size_t *out_size);
 

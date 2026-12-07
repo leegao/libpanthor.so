@@ -23,6 +23,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <linux/udmabuf.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
@@ -337,7 +339,7 @@ static int handle_drm_get_cap(struct drm_get_cap *c)
 {
 	switch (c->capability) {
 	case DRM_CAP_PRIME:
-		c->value = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
+		c->value = getenv("PANTHOR_EMU_DISABLE_PRIME") ? 0 : (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT);
 		return 0;
 	case DRM_CAP_SYNCOBJ:
 	case DRM_CAP_SYNCOBJ_TIMELINE:
@@ -469,18 +471,14 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 	}
 	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)) {
 		struct drm_syncobj_handle *sh = (struct drm_syncobj_handle *)arg;
-		sh->fd = memfd_create("panthor_syncobj", MFD_CLOEXEC);
+		ret = ukshim_syncobj_handle_to_fd(filp, sh->handle, sh->flags, &sh->fd);
 		pthread_mutex_unlock(&g_emu.lock);
-		return sh->fd >= 0 ? 0 : -1;
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
 	}
 	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)) {
 		struct drm_syncobj_handle *sh = (struct drm_syncobj_handle *)arg;
-		struct drm_syncobj *so = NULL;
-		ret = drm_syncobj_create(&so, 1U, NULL);
-		if (ret == 0) {
-			ret = drm_syncobj_get_handle(filp, so, &sh->handle);
-			drm_syncobj_put(so);
-		}
+		ret = ukshim_syncobj_fd_to_handle(filp, sh->fd, sh->flags, &sh->handle);
 		pthread_mutex_unlock(&g_emu.lock);
 		if (ret < 0) { errno = -ret; return -1; }
 		return 0;
@@ -494,12 +492,29 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 			return -1;
 		}
 		int memfd = -1;
-		ret = ukshim_drm_gem_get_backing(obj, &memfd, NULL, NULL, NULL);
+		size_t bo_sz = 0;
+		ret = ukshim_drm_gem_get_backing(obj, &memfd, NULL, NULL, &bo_sz);
 		drm_gem_object_put(obj);
-		if (ret == 0 && memfd >= 0)
-			ph->fd = dup(memfd);
-		else
-			ph->fd = -1;
+		ph->fd = -1;
+		if (ret == 0 && memfd >= 0) {
+			/* Prefer real kernel dma_buf via /dev/udmabuf so X11 DRI3 and Wayland
+			 * zwp_linux_dmabuf_v1 accept the exported FD on headed Linux hosts. */
+			int ufd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+			if (ufd >= 0) {
+				struct udmabuf_create uc;
+				memset(&uc, 0, sizeof(uc));
+				uc.memfd = (uint32_t)memfd;
+				uc.flags = (ph->flags & DRM_CLOEXEC) ? UDMABUF_FLAGS_CLOEXEC : 0;
+				uc.offset = 0;
+				uc.size = bo_sz ? (uint64_t)bo_sz : PAGE_SIZE;
+				int dmabuf_fd = ioctl(ufd, UDMABUF_CREATE, &uc);
+				close(ufd);
+				if (dmabuf_fd >= 0)
+					ph->fd = dmabuf_fd;
+			}
+			if (ph->fd < 0)
+				ph->fd = (ph->flags & DRM_CLOEXEC) ? fcntl(memfd, F_DUPFD_CLOEXEC, 0) : dup(memfd);
+		}
 		pthread_mutex_unlock(&g_emu.lock);
 		return ph->fd >= 0 ? 0 : -1;
 	}
@@ -511,8 +526,33 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 			sz = (u64)st.st_size;
 		u32 handle = 0;
 		ret = panthor_gem_create_with_handle(filp, ddev, NULL, &sz, 0, &handle);
-		if (ret == 0)
+		if (ret == 0) {
+			struct drm_gem_object *obj = drm_gem_object_lookup(filp, handle);
+			if (obj) {
+				int dup_fd = fcntl(ph->fd, F_DUPFD_CLOEXEC, 0);
+				int arc = -EINVAL;
+				if (dup_fd >= 0) {
+					size_t aligned_sz = (size_t)((sz + PAGE_SIZE - 1ULL) & ~(u64)(PAGE_SIZE - 1ULL));
+					void *va = mmap(NULL, aligned_sz, PROT_READ | PROT_WRITE, MAP_SHARED, dup_fd, 0);
+					if (va != MAP_FAILED) {
+						uint64_t gpa = ukshim_phys_register_external(va, aligned_sz);
+						if (gpa)
+							arc = ukshim_drm_gem_attach_backing(obj, dup_fd, va, gpa, aligned_sz);
+						if (arc != 0) {
+							if (gpa) ukshim_phys_unregister_external(gpa, aligned_sz);
+							munmap(va, aligned_sz);
+							close(dup_fd);
+						}
+					} else {
+						close(dup_fd);
+					}
+				}
+				drm_gem_object_put(obj);
+				if (arc != 0 && getenv("PANTHOR_EMU_DEBUG"))
+					fprintf(stderr, "[panthor_emu] prime_fd_to_handle attach fallback rc=%d\n", arc);
+			}
 			ph->handle = handle;
+		}
 		pthread_mutex_unlock(&g_emu.lock);
 		if (ret < 0) { errno = -ret; return -1; }
 		return 0;
@@ -707,4 +747,9 @@ void panthor_emu_reset_all(void)
 	}
 	memset(&g_emu.stats, 0, sizeof(g_emu.stats));
 	pthread_mutex_unlock(&g_emu.lock);
+}
+
+void panthor_emu_notify_fd_closed(int fd)
+{
+	ukshim_syncobj_notify_fd_closed(fd);
 }

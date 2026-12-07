@@ -54,6 +54,7 @@ struct kbase_ko_csf_queue_desc {
 	uint64_t extract_offset;
 	uint8_t group_handle;
 	uint8_t csi_index;
+	const struct kbase_ko_exec_ops *exec_ops;
 };
 
 struct kbase_ko_csf_ops {

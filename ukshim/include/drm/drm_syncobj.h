@@ -65,4 +65,8 @@ int ukshim_syncobj_query(struct drm_file *filp, const u32 *handles,
 int ukshim_syncobj_transfer(struct drm_file *filp, u32 dst_handle, u64 dst_point,
 			    u32 src_handle, u64 src_point, u32 flags);
 
+int ukshim_syncobj_handle_to_fd(struct drm_file *filp, u32 handle, u32 flags, s32 *out_fd);
+int ukshim_syncobj_fd_to_handle(struct drm_file *filp, s32 fd, u32 flags, u32 *io_handle);
+void ukshim_syncobj_notify_fd_closed(int fd);
+
 #endif /* _UKSHIM_DRM_DRM_SYNCOBJ_H */

@@ -395,6 +395,7 @@ static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx)
 				.extract_offset = ext,
 				.group_handle = q->group_handle,
 				.csi_index = q->csi_index,
+				.exec_ops = &dev->abi.exec,
 			};
 			MaliCsfExecStats delta;
 			memset(&delta, 0, sizeof(delta));

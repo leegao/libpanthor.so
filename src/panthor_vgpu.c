@@ -341,6 +341,8 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				csffw_emu_set_va_translator(emu, vgpu_csf_translate_va_cb, &ctx);
 				csffw_emu_set_gpu_run_hook(emu, vgpu_csf_gpu_run_hook, &ctx);
 				emu->trace_enabled = (getenv("PANTHOR_EMU_CSF_TRACE") != NULL);
+				emu->dump_group_id = g;
+				emu->dump_slot_id = s;
 
 				if (was_blocked) {
 					csffw_emu_resume_ring(emu, 0, 4096);
@@ -536,7 +538,9 @@ static int vgpu_mem_bo_alloc(void *ctx, size_t size, uint32_t flags,
 {
 	(void)ctx; (void)flags;
 	size_t aligned = (size + UKSHIM_PAGE_SIZE - 1) & UKSHIM_PAGE_MASK;
-	int fd = memfd_create("panthor_bo", MFD_CLOEXEC);
+	int fd = memfd_create("panthor_bo", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0)
+		fd = memfd_create("panthor_bo", MFD_CLOEXEC);
 	if (fd < 0)
 		return -errno;
 	if (ftruncate(fd, (off_t)aligned) < 0) {
@@ -544,6 +548,7 @@ static int vgpu_mem_bo_alloc(void *ctx, size_t size, uint32_t flags,
 		close(fd);
 		return err;
 	}
+	(void)fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);
 	void *va = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (va == MAP_FAILED) {
 		int err = -errno;

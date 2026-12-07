@@ -5,11 +5,14 @@
 add_library(mali_kbase_ko STATIC
     src/kbase_ko_host_abi_default.c
     src/kbase_ko_device.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c
 )
 target_include_directories(mali_kbase_ko
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/include/uapi
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
 )
 target_compile_options(mali_kbase_ko PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers

@@ -58,6 +58,7 @@ void panthor_emu_set_trace_path(const char *jsonl_path);
 void panthor_emu_set_shader_hook(panthor_emu_shader_hook_fn fn, void *user_data);
 
 int panthor_emu_open_drm(const char *path, int flags, unsigned int mode);
+void panthor_emu_notify_fd_closed(int fd);
 int panthor_emu_close_drm(int fd);
 int panthor_emu_dup_drm(int fd);
 int panthor_emu_fstat_drm(int fd, void *statbuf);

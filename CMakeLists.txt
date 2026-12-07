@@ -16,6 +16,7 @@ add_library(panthor_host_runtime STATIC
     ukshim/src/ukshim_phys_arena.c
     src/panthor_vgpu.c
     ${CSF_EMU_DIR}/lifted_csffw.c
+    ${CSF_EMU_DIR}/csffw_dump.c
 )
 target_include_directories(panthor_host_runtime
     PUBLIC
@@ -157,6 +158,17 @@ add_test(NAME test_panthor_group_submit COMMAND test_panthor_group_submit)
 add_executable(test_semantic_audit_regressions tests/test_semantic_audit_regressions.c)
 target_link_libraries(test_semantic_audit_regressions PRIVATE panthor_lifted pthread)
 add_test(NAME test_semantic_audit_regressions COMMAND test_semantic_audit_regressions)
+
+
+add_executable(test_wsi_prime_syncobj_dump tests/test_wsi_prime_syncobj_dump.c)
+target_include_directories(test_wsi_prime_syncobj_dump PRIVATE
+    ${PANTHOR_KERNEL_ROOT}/include/uapi
+)
+target_compile_definitions(test_wsi_prime_syncobj_dump PRIVATE
+    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
+)
+target_link_libraries(test_wsi_prime_syncobj_dump PRIVATE panthor_emu_core)
+add_test(NAME test_wsi_prime_syncobj_dump COMMAND test_wsi_prime_syncobj_dump)
 
 # ARM mali_kbase r54p3 userspace kernel-driver library & /dev/mali0 emulator
 add_subdirectory(mali_kbase_ko)

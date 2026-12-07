@@ -18,6 +18,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "csffw_dump.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -219,6 +220,10 @@ struct csffw_emu_state {
     void *gpu_run_hook_user;
     MaliCsfExecStats stats;
     bool trace_enabled;
+    char dump_dir[512];
+    uint32_t dump_flags;
+    uint32_t dump_group_id;
+    uint32_t dump_slot_id;
 };
 
 bool csffw_parse_binary_file(const char *path, struct csffw_parsed_image *out_img);

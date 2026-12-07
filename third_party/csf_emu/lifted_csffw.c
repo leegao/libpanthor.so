@@ -269,13 +269,25 @@ static void csffw_invoke_gpu_run(struct csffw_emu_state *st, uint8_t opcode, uin
      *   r37..r39 : compute groupCount (wg_x, wg_y, wg_z)
      *   r40..r41 : FBD (Framebuffer Descriptor for RUN_FRAGMENT) */
     info.srdt_va = csffw_read_reg64(st, 6U);
-    info.spd_va = csffw_read_reg64(st, 22U);
+    info.spd_va = csffw_read_reg64(st, 16U) ? csffw_read_reg64(st, 16U) : csffw_read_reg64(st, 22U);
     info.r33_task_axis_or_cfg = st->cshwif_regs[33];
     info.wg_x = st->cshwif_regs[37];
     info.wg_y = st->cshwif_regs[38];
     info.wg_z = st->cshwif_regs[39];
     info.fbd_va = csffw_read_reg64(st, 40U);
 
+    if (st->gpu_run_hook_fn && st->gpu_run_hook_fn != default_valhall_gpu_run_stub) {
+        switch (opcode) {
+        case CS_OPCODE_RUN_COMPUTE:          st->stats.run_compute_ops++; break;
+        case CS_OPCODE_RUN_COMPUTE_INDIRECT: st->stats.run_compute_indirect_ops++; break;
+        case 0x05:
+        case CS_OPCODE_RUN_IDVS:             st->stats.run_tiler_idvs_ops++; break;
+        case CS_OPCODE_RUN_FRAGMENT:         st->stats.run_fragment_ops++; break;
+        case CS_OPCODE_RUN_FULLSCREEN:       st->stats.run_fullscreen_ops++; break;
+        default: break;
+        }
+    }
+    csffw_dump_on_gpu_run(st, opcode, csffw_opcode_name(opcode), insn);
     MaliCsfGpuRunHookFn hook = st->gpu_run_hook_fn ? st->gpu_run_hook_fn : default_valhall_gpu_run_stub;
     hook(st, &info, st->gpu_run_hook_user);
 }
@@ -725,7 +737,7 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
     }
 }
 
-static void csffw_emu_run_loop(struct csffw_emu_state *st, size_t max_instructions) {
+static void csffw_emu_run_loop(struct csffw_emu_state *st, size_t max_instructions, struct csffw_dump_session *dump_sess) {
     if (!st) return;
     if (max_instructions == 0) max_instructions = 8192U;
 
@@ -771,6 +783,10 @@ static void csffw_emu_run_loop(struct csffw_emu_state *st, size_t max_instructio
                     csffw_opcode_name(op), (unsigned)op);
         }
 
+        if (dump_sess) {
+            uint8_t op = (uint8_t)(w >> 56);
+            csffw_dump_record_word(dump_sess, st->cshwif_pc, w, op, csffw_opcode_name(op));
+        }
         enum csffw_opcode_ret rc = lifted_csffw_dispatch_opcode(st, 0U, cmd_lo, cmd_hi);
         executed++;
         if (rc == CSFFW_OP_RET_BRANCHED) {
@@ -793,7 +809,9 @@ void csffw_emu_execute_ring(struct csffw_emu_state *st,
     st->cshwif_pc = ring_gpu_va;
     st->cshwif_end_pc = ring_gpu_va + (ring_bytes & ~7ULL);
     st->csi_call_depth = 0;
-    csffw_emu_run_loop(st, max_instructions);
+    struct csffw_dump_session *ds = csffw_dump_begin_submission(st, ring_gpu_va, ring_bytes, false);
+    csffw_emu_run_loop(st, max_instructions, ds);
+    csffw_dump_end_submission(ds, st);
 }
 
 void csffw_emu_resume_ring(struct csffw_emu_state *st,
@@ -812,5 +830,7 @@ void csffw_emu_resume_ring(struct csffw_emu_state *st,
         }
     }
     st->csi_state = CSFFW_CSI_RUNNABLE;
-    csffw_emu_run_loop(st, max_instructions);
+    struct csffw_dump_session *ds = csffw_dump_begin_submission(st, st->cshwif_pc, 0, true);
+    csffw_emu_run_loop(st, max_instructions, ds);
+    csffw_dump_end_submission(ds, st);
 }

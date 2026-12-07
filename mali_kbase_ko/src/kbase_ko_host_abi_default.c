@@ -350,11 +350,13 @@ static int default_csf_exec_queue(void *ctx, void *as_handle, void *cs_state,
 	struct kbase_csf_exec_ctx ectx = {
 		.abi = NULL,
 		.as = as,
-		.exec = { 0 },
+		.exec = desc->exec_ops ? *desc->exec_ops : (struct kbase_ko_exec_ops){ 0 },
 		.abi_ctx = ctx,
 	};
 	csffw_emu_set_va_translator(emu, kbase_csf_translate_cb, &ectx);
 	csffw_emu_set_gpu_run_hook(emu, kbase_csf_gpu_run_cb, &ectx);
+	emu->dump_group_id = desc->group_handle;
+	emu->dump_slot_id = desc->csi_index;
 
 	MaliCsfExecStats before = emu->stats;
 	uint64_t cur = *io_extract;
@@ -392,11 +394,13 @@ static int default_csf_resume_queue(void *ctx, void *as_handle, void *cs_state,
 	struct kbase_csf_exec_ctx ectx = {
 		.abi = NULL,
 		.as = as,
-		.exec = { 0 },
+		.exec = desc->exec_ops ? *desc->exec_ops : (struct kbase_ko_exec_ops){ 0 },
 		.abi_ctx = ctx,
 	};
 	csffw_emu_set_va_translator(emu, kbase_csf_translate_cb, &ectx);
 	csffw_emu_set_gpu_run_hook(emu, kbase_csf_gpu_run_cb, &ectx);
+	emu->dump_group_id = desc->group_handle;
+	emu->dump_slot_id = desc->csi_index;
 
 	MaliCsfExecStats before = emu->stats;
 	csffw_emu_resume_ring(emu, 0, 4096);
