@@ -112,6 +112,7 @@ extern void kbase_ko_kbdev_destroy(void *kbdev_opaque);
 extern const void *kbase_ko_kbdev_get_gpuprops_buf(void *kbdev_opaque, size_t *out_size);
 extern uint32_t kbase_ko_kbdev_get_disjoint_count(void *kbdev_opaque);
 extern void kbase_ko_kbdev_signal_disjoint(void *kbdev_opaque);
+extern void kbase_ko_kbdev_get_hw_mask_counts(void *kbdev_opaque, uint32_t *out_feature_bits, uint32_t *out_issue_bits);
 
 struct kbase_ko_device *kbase_ko_device_create(const struct kbase_ko_host_abi *abi)
 {
@@ -892,4 +893,16 @@ void kbase_ko_device_signal_disjoint(struct kbase_ko_device *dev)
 	if (!dev || !dev->kbdev)
 		return;
 	kbase_ko_kbdev_signal_disjoint(dev->kbdev);
+}
+
+void kbase_ko_device_get_hw_mask_counts(struct kbase_ko_device *dev,
+					uint32_t *out_feature_bits,
+					uint32_t *out_issue_bits)
+{
+	if (!dev || !dev->kbdev) {
+		if (out_feature_bits) *out_feature_bits = 0;
+		if (out_issue_bits) *out_issue_bits = 0;
+		return;
+	}
+	kbase_ko_kbdev_get_hw_mask_counts(dev->kbdev, out_feature_bits, out_issue_bits);
 }

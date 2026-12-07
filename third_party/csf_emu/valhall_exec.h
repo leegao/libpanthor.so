@@ -43,6 +43,13 @@ struct valhall_decoded_dispatch {
 	uint32_t wg_z;
 	uint64_t shader_hash;
 	struct valhall_insn_profile profile;
+	uint64_t vary_spd_va;
+	uint64_t vary_shader_va;
+	struct valhall_insn_profile vary_profile;
+	uint64_t frag_spd_va;
+	uint64_t frag_shader_va;
+	struct valhall_insn_profile frag_profile;
+	uint64_t fbd_va;
 	uint32_t num_buffers;
 	struct valhall_buffer_desc buffers[VALHALL_EXEC_MAX_BUFFERS];
 };
@@ -55,6 +62,8 @@ struct valhall_exec_stats {
 	uint64_t total_buffers_resolved;
 	uint64_t lavapipe_runs;
 	uint64_t lavapipe_errors;
+	uint64_t jit_translations;
+	uint64_t jit_cache_hits;
 };
 
 /*

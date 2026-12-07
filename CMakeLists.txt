@@ -18,6 +18,7 @@ add_library(panthor_host_runtime STATIC
     ${CSF_EMU_DIR}/lifted_csffw.c
     ${CSF_EMU_DIR}/csffw_dump.c
     ${CSF_EMU_DIR}/valhall_exec.c
+    ${CSF_EMU_DIR}/valhall_to_spirv.c
 )
 target_include_directories(panthor_host_runtime
     PUBLIC
@@ -179,3 +180,9 @@ add_executable(test_m5_kbase_gpuprops_valhall_exec
 )
 target_link_libraries(test_m5_kbase_gpuprops_valhall_exec PRIVATE mali_kbase_ko panthor_kernel_lifted panthor_host_runtime)
 add_test(NAME test_m5_kbase_gpuprops_valhall_exec COMMAND test_m5_kbase_gpuprops_valhall_exec)
+
+add_executable(test_m6_valhall_jit_kbase_core
+    tests/test_m6_valhall_jit_kbase_core.c
+)
+target_link_libraries(test_m6_valhall_jit_kbase_core PRIVATE mali_kbase_ko panthor_kernel_lifted panthor_host_runtime)
+add_test(NAME test_m6_valhall_jit_kbase_core COMMAND test_m6_valhall_jit_kbase_core)

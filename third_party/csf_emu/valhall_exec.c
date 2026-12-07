@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "valhall_exec.h"
+#include "valhall_to_spirv.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -827,6 +828,9 @@ int valhall_decode_dispatch(const struct csffw_emu_state *st,
 	out->wg_x = info->wg_x;
 	out->wg_y = info->wg_y;
 	out->wg_z = info->wg_z;
+	out->fbd_va = info->fbd_va;
+	out->vary_spd_va = ((uint64_t)st->cshwif_regs[19] << 32) | (uint64_t)st->cshwif_regs[18];
+	out->frag_spd_va = ((uint64_t)st->cshwif_regs[21] << 32) | (uint64_t)st->cshwif_regs[20];
 
 	if (!st->translate_va_fn)
 		return 0;
@@ -845,6 +849,40 @@ int valhall_decode_dispatch(const struct csffw_emu_state *st,
 				if (code) {
 					out->shader_hash = valhall_analyze_binary(
 						code, probe_len, &out->profile);
+				}
+			}
+		}
+	}
+
+	/* 1b. For IDVS/Fragment graphics dispatches, decode Varying (r18:r19) & Fragment (r20:r21) SPDs */
+	if (info->opcode == 0x06U || info->opcode == 0x07U) {
+		if (out->vary_spd_va != 0) {
+			const uint32_t *vspd = (const uint32_t *)st->translate_va_fn(
+				out->vary_spd_va, 32, st->translate_va_user);
+			if (vspd) {
+				out->vary_shader_va = ((uint64_t)vspd[3] << 32) | (uint64_t)vspd[2];
+				if (out->vary_shader_va != 0) {
+					size_t plen = 4096U - (size_t)(out->vary_shader_va & 4095U);
+					if (plen < 8U) plen = 8U;
+					const uint8_t *vc = (const uint8_t *)st->translate_va_fn(
+						out->vary_shader_va, plen, st->translate_va_user);
+					if (vc)
+						(void)valhall_analyze_binary(vc, plen, &out->vary_profile);
+				}
+			}
+		}
+		if (out->frag_spd_va != 0) {
+			const uint32_t *fspd = (const uint32_t *)st->translate_va_fn(
+				out->frag_spd_va, 32, st->translate_va_user);
+			if (fspd) {
+				out->frag_shader_va = ((uint64_t)fspd[3] << 32) | (uint64_t)fspd[2];
+				if (out->frag_shader_va != 0) {
+					size_t plen = 4096U - (size_t)(out->frag_shader_va & 4095U);
+					if (plen < 8U) plen = 8U;
+					const uint8_t *fc = (const uint8_t *)st->translate_va_fn(
+						out->frag_shader_va, plen, st->translate_va_user);
+					if (fc)
+						(void)valhall_analyze_binary(fc, plen, &out->frag_profile);
 				}
 			}
 		}
@@ -955,6 +993,7 @@ int valhall_exec_on_gpu_run(const struct csffw_emu_state *st,
 			if (g_spv_reg[i].used && g_spv_reg[i].shader_hash == dec.shader_hash) {
 				spv_words = g_spv_reg[i].words;
 				spv_bytes = g_spv_reg[i].bytes;
+				g_vexec_stats.jit_cache_hits++;
 				break;
 			}
 		}
@@ -963,12 +1002,32 @@ int valhall_exec_on_gpu_run(const struct csffw_emu_state *st,
 				if (g_spv_reg[i].used && g_spv_reg[i].shader_hash == 0) {
 					spv_words = g_spv_reg[i].words;
 					spv_bytes = g_spv_reg[i].bytes;
+					g_vexec_stats.jit_cache_hits++;
 					break;
 				}
 			}
 		}
 	}
 	pthread_mutex_unlock(&g_vexec_lock);
+
+	/* M6.2: Auto-JIT Valhall compute shader to SPIR-V if not pre-registered */
+	struct valhall_to_spirv_result jit_res = { 0 };
+	if (is_compute && !spv_words && dec.num_buffers > 0 && dec.shader_va != 0 &&
+	    st->translate_va_fn) {
+		size_t plen = 4096U - (size_t)(dec.shader_va & 4095U);
+		if (plen < 8U) plen = 8U;
+		const uint8_t *code = (const uint8_t *)st->translate_va_fn(
+			dec.shader_va, plen, st->translate_va_user);
+		if (code && valhall_to_spirv_translate(code, plen, dec.num_buffers, &jit_res) == 0) {
+			spv_words = jit_res.words;
+			spv_bytes = jit_res.word_count * sizeof(uint32_t);
+			if (dec.shader_hash != 0)
+				(void)valhall_exec_register_spv(dec.shader_hash, spv_words, spv_bytes);
+			pthread_mutex_lock(&g_vexec_lock);
+			g_vexec_stats.jit_translations++;
+			pthread_mutex_unlock(&g_vexec_lock);
+		}
+	}
 
 	if (spv_words && dec.num_buffers > 0) {
 		void *ptrs[VALHALL_EXEC_MAX_BUFFERS];
@@ -982,6 +1041,7 @@ int valhall_exec_on_gpu_run(const struct csffw_emu_state *st,
 						   dec.wg_x, dec.wg_y, dec.wg_z);
 	}
 
+	valhall_to_spirv_free(&jit_res);
 	if (out_decoded)
 		*out_decoded = dec;
 	return rc;

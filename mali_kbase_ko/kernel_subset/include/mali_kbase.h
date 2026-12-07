@@ -38,6 +38,10 @@ static inline int __ukshim_warn_on(int c) { return c; }
 #endif
 #ifndef THREAD_FEATURES_IMPLEMENTATION_TECHNOLOGY_NO_MALI
 #define THREAD_FEATURES_IMPLEMENTATION_TECHNOLOGY_NO_MALI 3U
+#define THREAD_FEATURES_IMPLEMENTATION_TECHNOLOGY_SOFTWARE 3U
+#ifndef U32_MAX
+#define U32_MAX ((u32)~0U)
+#endif
 #endif
 #ifndef L2_FEATURES_CACHE_SIZE_GET
 #define L2_FEATURES_CACHE_SIZE_GET(x) (((x) >> 16) & 0xffU)
@@ -103,6 +107,7 @@ static inline unsigned long hweight32(u32 w) { return (unsigned long)__builtin_p
 #define KBASE_REG_GPU_CACHED (1U << 3)
 #define KBASE_L2_SLICE_HASH_COUNT 3U
 
+#define dev_notice(dev, fmt, ...) ((void)(dev))
 #define dev_info(dev, fmt, ...) ((void)(dev))
 #define dev_warn(dev, fmt, ...) ((void)(dev))
 #define dev_err(dev, fmt, ...)  ((void)(dev))
@@ -126,6 +131,26 @@ struct kbase_disjoint_event {
 	atomic_t state;
 };
 
+
+#ifndef BITS_PER_LONG
+#define BITS_PER_LONG (sizeof(unsigned long) * 8U)
+#endif
+#ifndef BITS_TO_LONGS
+#define BITS_TO_LONGS(nr) (((nr) + BITS_PER_LONG - 1U) / BITS_PER_LONG)
+#endif
+static inline void set_bit(unsigned int nr, unsigned long *addr)
+{
+	addr[nr / BITS_PER_LONG] |= (1UL << (nr % BITS_PER_LONG));
+}
+static inline void clear_bit(unsigned int nr, unsigned long *addr)
+{
+	addr[nr / BITS_PER_LONG] &= ~(1UL << (nr % BITS_PER_LONG));
+}
+static inline bool test_bit(unsigned int nr, const unsigned long *addr)
+{
+	return ((addr[nr / BITS_PER_LONG] >> (nr % BITS_PER_LONG)) & 1UL) != 0;
+}
+
 struct kbase_device {
 	struct device *dev;
 	struct device dev_storage;
@@ -141,6 +166,8 @@ struct kbase_device {
 	u64 current_gpu_coherency_mode;
 	u32 system_coherency;
 	bool gpu_props_init_done;
+	unsigned long hw_issues_mask[8];
+	unsigned long hw_features_mask[8];
 };
 
 static inline void dma_sync_single_for_device(struct device *dev, dma_addr_t addr,
@@ -155,26 +182,9 @@ static inline void dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr,
 	(void)dev; (void)addr; (void)size; (void)dir;
 }
 
-static inline bool kbase_hw_has_feature(struct kbase_device *kbdev, int feat)
-{
-	(void)kbdev; (void)feat;
-	return false;
-}
-
-static inline bool kbase_hw_has_l2_slice_hash_feature(struct kbase_device *kbdev)
-{
-	(void)kbdev;
-	return false;
-}
-
-#define KBASE_HW_FEATURE_L2_CONFIG 1
-#define KBASE_HW_FEATURE_CORE_MASK 2
-#define KBASE_HW_FEATURE_AARCH64_MMU 3
-#define KBASE_HW_FEATURE_COHERENCY_REG 4
-#define KBASE_HW_FEATURE_GPU_SLEEP 5
-#define KBASE_HW_FEATURE_THREAD_GROUP_SPLIT 6
-#define KBASE_HW_FEATURE_ASN_HASH 7
-#define KBASE_HW_FEATURE_PARTIAL_COHERENCY 8
+#include <mali_kbase_hwconfig_features.h>
+#include <mali_kbase_hwconfig_issues.h>
+#include <mali_kbase_hw.h>
 
 /* Disjoint event API from unmodified mali_kbase_disjoint_events.c */
 void kbase_disjoint_init(struct kbase_device *kbdev);

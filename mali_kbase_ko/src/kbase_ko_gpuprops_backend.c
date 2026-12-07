@@ -96,6 +96,9 @@ void *kbase_ko_kbdev_create(void)
 		free(kbdev);
 		return NULL;
 	}
+	kbase_gpuprops_parse_gpu_id(&kbdev->gpu_props.gpu_id, 0xb8020000ULL);
+	kbase_hw_set_features_mask(kbdev);
+	(void)kbase_hw_set_issues_mask(kbdev);
 	if (kbase_gpuprops_populate_user_buffer(kbdev) != 0) {
 		kbase_gpuprops_term(kbdev);
 		free(kbdev);
@@ -141,4 +144,20 @@ void kbase_ko_kbdev_signal_disjoint(void *kbdev_opaque)
 	if (!kbdev)
 		return;
 	kbase_disjoint_event(kbdev);
+}
+
+void kbase_ko_kbdev_get_hw_mask_counts(void *kbdev_opaque,
+				       uint32_t *out_feature_bits,
+				       uint32_t *out_issue_bits)
+{
+	struct kbase_device *kbdev = (struct kbase_device *)kbdev_opaque;
+	uint32_t fc = 0, ic = 0;
+	if (kbdev) {
+		for (size_t i = 0; i < ARRAY_SIZE(kbdev->hw_features_mask); i++)
+			fc += (uint32_t)__builtin_popcountll((unsigned long long)kbdev->hw_features_mask[i]);
+		for (size_t i = 0; i < ARRAY_SIZE(kbdev->hw_issues_mask); i++)
+			ic += (uint32_t)__builtin_popcountll((unsigned long long)kbdev->hw_issues_mask[i]);
+	}
+	if (out_feature_bits) *out_feature_bits = fc;
+	if (out_issue_bits) *out_issue_bits = ic;
 }
