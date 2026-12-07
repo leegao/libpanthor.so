@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+extern bool ukshim_syncobj_is_emulated_sync_fd(int fd);
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -303,11 +305,35 @@ int ioctl(int fd, unsigned long request, ...)
 	if (panthor_emu_is_panthor_fd(fd))
 		return panthor_emu_ioctl_drm(fd, request, arg);
 	int r = g_real.ioctl_fn(fd, request, arg);
-	/* M5.3: memfd fallback FDs are host-coherent; treat DMA_BUF_IOCTL_SYNC as no-op */
+	/* memfd fallback FDs are host-coherent; emulate DMA_BUF_IOCTL_SYNC and
+	 * DMA_BUF_IOCTL_{EXPORT,IMPORT}_SYNC_FILE when host rejects memfd or emulated sync_file FDs. */
 	if (r < 0 && request == 0x40086200UL /* DMA_BUF_IOCTL_SYNC */ &&
 	    (errno == ENOTTY || errno == EINVAL)) {
 		struct stat st_buf;
 		if (fstat(fd, &st_buf) == 0 && S_ISREG(st_buf.st_mode)) {
+			errno = 0;
+			return 0;
+		}
+	}
+	if (r < 0 && request == 0xc0086202UL /* DMA_BUF_IOCTL_EXPORT_SYNC_FILE */ &&
+	    arg != NULL && (errno == ENOTTY || errno == EINVAL)) {
+		struct stat st_buf;
+		if (fstat(fd, &st_buf) == 0 && S_ISREG(st_buf.st_mode)) {
+			struct { uint32_t flags; int32_t fd; } *esf = arg;
+			int efd = eventfd(1U, EFD_NONBLOCK | EFD_CLOEXEC);
+			if (efd >= 0) {
+				esf->fd = efd;
+				errno = 0;
+				return 0;
+			}
+		}
+	}
+	if (r < 0 && request == 0x40086203UL /* DMA_BUF_IOCTL_IMPORT_SYNC_FILE */ &&
+	    arg != NULL && (errno == ENOTTY || errno == EINVAL)) {
+		const struct { uint32_t flags; int32_t fd; } *isf = arg;
+		struct stat st_buf;
+		bool reg_fd = (fstat(fd, &st_buf) == 0 && S_ISREG(st_buf.st_mode));
+		if (reg_fd || ukshim_syncobj_is_emulated_sync_fd(isf->fd)) {
 			errno = 0;
 			return 0;
 		}
@@ -596,13 +622,21 @@ int drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle)
 
 int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
 {
-	return drmSyncobjHandleToFD(fd, handle, sync_file_fd);
+	struct { uint32_t handle; uint32_t flags; int32_t fd; uint32_t pad; } req = {
+		handle, 1U /* DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE */, -1, 0
+	};
+	int r = ioctl(fd, _IOWR('d', 0xc1, req), &req);
+	if (r == 0 && sync_file_fd)
+		*sync_file_fd = req.fd;
+	return r;
 }
 
 int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
 {
-	(void)fd; (void)handle; (void)sync_file_fd;
-	return 0;
+	struct { uint32_t handle; uint32_t flags; int32_t fd; uint32_t pad; } req = {
+		handle, 1U /* DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE */, sync_file_fd, 0
+	};
+	return ioctl(fd, _IOWR('d', 0xc2, req), &req);
 }
 
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)

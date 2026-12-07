@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
@@ -671,12 +672,17 @@ int ukshim_syncobj_fd_to_handle(struct drm_file *filp, s32 fd, u32 flags, u32 *i
 	pthread_mutex_unlock(&g_syncfd_lock);
 
 	if (import_sf) {
-		/* IMPORT_SYNC_FILE: *io_handle is an INPUT syncobj handle whose fence is replaced! */
+		/* IMPORT_SYNC_FILE: *io_handle is an INPUT syncobj handle whose fence is replaced. */
 		struct drm_syncobj *dst = drm_syncobj_find(filp, *io_handle);
 		if (!dst) {
 			if (tracked_so) drm_syncobj_put(tracked_so);
 			if (tracked_f) dma_fence_put(tracked_f);
 			return -ENOENT;
+		}
+		if (!tracked_f && fd >= 0) {
+			struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+			if (poll(&pfd, 1, 0) == 0)
+				(void)poll(&pfd, 1, 50);
 		}
 		struct dma_fence *f = tracked_f ? tracked_f : dma_fence_get_stub();
 		drm_syncobj_replace_fence(dst, f);
@@ -696,6 +702,22 @@ int ukshim_syncobj_fd_to_handle(struct drm_file *filp, s32 fd, u32 flags, u32 *i
 	int rc = drm_syncobj_get_handle(filp, so, io_handle);
 	drm_syncobj_put(so);
 	return rc;
+}
+
+bool ukshim_syncobj_is_emulated_sync_fd(int fd)
+{
+	if (fd < 0)
+		return false;
+	bool found = false;
+	pthread_mutex_lock(&g_syncfd_lock);
+	for (u32 i = 0; i < UKSHIM_MAX_SYNCOBJ_FDS; i++) {
+		if (g_syncfds[i].active && g_syncfds[i].fd == fd) {
+			found = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_syncfd_lock);
+	return found;
 }
 
 void ukshim_syncobj_notify_fd_closed(int fd)

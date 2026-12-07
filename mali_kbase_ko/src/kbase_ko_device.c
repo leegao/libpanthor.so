@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
 #define LOCAL_PAGE_SIZE  4096ULL
@@ -173,7 +174,7 @@ struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev)
 	kctx->event_fd = dev->abi.os.alloc_event_fd ? dev->abi.os.alloc_event_fd(dev->abi.ctx) : -1;
 	kctx->next_gpu_va = 0x100000000ULL; /* 4 GiB base for GPU-only / non-SAME_VA allocations */
 	kctx->next_cookie_pfn = (BASE_MEM_COOKIE_BASE >> LOCAL_PAGE_SHIFT);
-	kctx->next_user_io_pfn = (BASEP_MEM_CSF_USER_IO_PAGES_HANDLE >> LOCAL_PAGE_SHIFT);
+	kctx->next_user_io_pfn = 0x40000ULL; /* 0x40000000 byte base, 64 KiB stride */
 	kctx->next_group_uid = 1;
 
 	uint64_t phys = 0;
@@ -255,6 +256,9 @@ static int do_mem_alloc_unlocked(struct kbase_ko_context *kctx,
 	if (!host_va)
 		return -ENOMEM;
 
+	/* r54p3 mali_kbase_mem.c: BASE_MEM_CSF_EVENT (1<<19) implies BASE_MEM_SAME_VA. */
+	if (flags & (1ULL << 19))
+		flags |= BASE_MEM_SAME_VA;
 	bool same_va = (flags & BASE_MEM_SAME_VA) != 0;
 	uint64_t gpu_va;
 	uint64_t cookie_pgoff = 0;
@@ -309,10 +313,19 @@ static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx)
 			if (!q->active || !q->bound || !q->user_io_pages || !q->cs_state)
 				continue;
 
+			/* ARM r54p3 CSF user I/O page layout places CSI N's {CS_INSERT, CS_EXTRACT_INIT}
+			 * at +0x1000 + N*16 and {CS_EXTRACT, CS_ACTIVE} at +0x2000 + N*16 (while direct
+			 * unit tests may write to +0x1000). Support both seamlessly. */
+			size_t csi_slot_off = (size_t)q->csi_index * 16U;
 			volatile uint64_t *p_insert =
-				(volatile uint64_t *)((uint8_t *)q->user_io_pages + LOCAL_PAGE_SIZE);
+				(volatile uint64_t *)((uint8_t *)q->user_io_pages + LOCAL_PAGE_SIZE + csi_slot_off);
 			volatile uint64_t *p_extract =
-				(volatile uint64_t *)((uint8_t *)q->user_io_pages + 2ULL * LOCAL_PAGE_SIZE);
+				(volatile uint64_t *)((uint8_t *)q->user_io_pages + 2ULL * LOCAL_PAGE_SIZE + csi_slot_off);
+			if (csi_slot_off != 0 && *p_insert == 0 &&
+			    *(volatile uint64_t *)((uint8_t *)q->user_io_pages + LOCAL_PAGE_SIZE) != 0) {
+				p_insert = (volatile uint64_t *)((uint8_t *)q->user_io_pages + LOCAL_PAGE_SIZE);
+				p_extract = (volatile uint64_t *)((uint8_t *)q->user_io_pages + 2ULL * LOCAL_PAGE_SIZE);
+			}
 			uint64_t ins = *p_insert;
 			uint64_t ext = *p_extract;
 			if (!q->blocked && ins <= ext)
@@ -349,6 +362,10 @@ static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx)
 
 			q->blocked = still_blocked;
 			q->pending_extract = cur;
+			mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_CSF,
+				"csf_drain q=%u ins=%llu ext=%llu->%llu syncs=%llu faults=%llu blocked=%d",
+				i, (unsigned long long)ins, (unsigned long long)ext, (unsigned long long)cur,
+				(unsigned long long)delta.sync_ops, (unsigned long long)delta.fault_ops, (int)still_blocked);
 			if (!still_blocked || delta.sync_ops > 0) {
 				progress = true;
 				pthread_mutex_lock(&dev->lock);
@@ -362,6 +379,8 @@ static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx)
 				pthread_mutex_unlock(&dev->lock);
 			}
 		}
+		if (progress && kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
+			dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
 		if (!progress)
 			break;
 	}
@@ -621,6 +640,11 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		ret = do_mem_alloc_unlocked(kctx, ma->in.va_pages, ma->in.commit_pages,
 					    ma->in.flags, ma->in.fixed_address,
 					    &out_va, &out_flags);
+		mali_emu_log_printf(MALI_EMU_LOG_DEBUG, MALI_EMU_CAT_BO,
+			"MEM_ALLOC_EX va_pages=%llu commit=%llu flags=0x%llx fixed=0x%llx -> out_va=0x%llx ret=%d",
+			(unsigned long long)ma->in.va_pages, (unsigned long long)ma->in.commit_pages,
+			(unsigned long long)ma->in.flags, (unsigned long long)ma->in.fixed_address,
+			(unsigned long long)out_va, ret);
 		if (ret == 0) {
 			ma->out.gpu_va = out_va;
 			ma->out.flags = out_flags;
@@ -677,6 +701,16 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_MEM_SYNC):
+	case 0x0e: /* KBASE_IOCTL_MEM_JIT_INIT */ {
+		if (!arg) { ret = -EINVAL; break; }
+		break;
+	}
+	case 0x18: /* KBASE_IOCTL_STREAM_CREATE */ {
+		if (!arg) { ret = -EINVAL; break; }
+		int sfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+		ret = (sfd >= 0) ? sfd : -errno;
+		break;
+	}
 	case _IOC_NR(KBASE_IOCTL_MEM_EXEC_INIT):
 	case _IOC_NR(KBASE_IOCTL_CS_EVENT_SIGNAL):
 	case _IOC_NR(KBASE_IOCTL_CS_CPU_QUEUE_DUMP):
@@ -807,7 +841,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		q->csi_index = qb->in.csi_index;
 		q->bound = true;
 		q->user_io_pgoff = kctx->next_user_io_pfn;
-		kctx->next_user_io_pfn += 3ULL;
+		kctx->next_user_io_pfn += 0x10ULL;
 		qb->out.mmap_handle = q->user_io_pgoff << LOCAL_PAGE_SHIFT;
 		break;
 	}
@@ -1032,13 +1066,27 @@ int kbase_ko_poll_events(struct kbase_ko_context *kctx, int timeout_ms)
 	return kctx->dev->abi.os.wait_event_fd(kctx->dev->abi.ctx, kctx->event_fd, timeout_ms);
 }
 
+int kbase_ko_get_event_fd(struct kbase_ko_context *kctx)
+{
+	return kctx ? kctx->event_fd : -1;
+}
+
 ssize_t kbase_ko_read_event(struct kbase_ko_context *kctx, void *buf, size_t count)
 {
-	(void)kctx;
-	if (!buf || count == 0)
+	if (!kctx || !buf || count == 0)
 		return 0;
-	memset(buf, 0, count);
-	return 0;
+	if (kctx->event_fd >= 0) {
+		uint64_t val = 0;
+		ssize_t dr = read(kctx->event_fd, &val, sizeof(val));
+		if (dr < 0 && errno == EAGAIN) {
+			errno = EAGAIN;
+			return -1;
+		}
+	}
+	/* Return BASE_CSF_NOTIFICATION_EVENT (type=0, 64-byte struct base_csf_notification). */
+	size_t n = count < 64 ? count : 64;
+	memset(buf, 0, n);
+	return (ssize_t)n;
 }
 
 void kbase_ko_device_signal_disjoint(struct kbase_ko_device *dev)

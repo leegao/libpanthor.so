@@ -16,7 +16,7 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
-#define KBASE_FD_BASE 9200
+#define KBASE_FD_BASE 10000
 #define KBASE_MAX_FDS 64
 
 static pthread_mutex_t g_preload_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -207,18 +207,30 @@ int munmap(void *addr, size_t length)
 
 int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 {
-	if (fds && nfds == 1) {
-		int pfd_fd = ((const struct pollfd *)fds)->fd;
-		struct kbase_ko_context *c = fd_to_ctx(pfd_fd);
-		if (c) {
-			int r = kbase_ko_poll_events(c, timeout);
-			fds[0].revents = (r > 0) ? POLLIN : 0;
-			return r;
-		}
-	}
 	static int (*real_poll)(struct pollfd *, nfds_t, int) = NULL;
 	if (!real_poll)
 		real_poll = (int (*)(struct pollfd *, nfds_t, int))dlsym(RTLD_NEXT, "poll");
+	if (fds && nfds > 0 && nfds <= 32) {
+		struct pollfd tmp[32];
+		bool has_mali = false;
+		for (nfds_t i = 0; i < nfds; i++) {
+			tmp[i] = fds[i];
+			struct kbase_ko_context *c = fd_to_ctx(fds[i].fd);
+			if (c) {
+				int efd = kbase_ko_get_event_fd(c);
+				if (efd >= 0) {
+					tmp[i].fd = efd;
+					has_mali = true;
+				}
+			}
+		}
+		if (has_mali) {
+			int r = real_poll(tmp, nfds, timeout);
+			for (nfds_t i = 0; i < nfds; i++)
+				fds[i].revents = tmp[i].revents;
+			return r;
+		}
+	}
 	return real_poll(fds, nfds, timeout);
 }
 
@@ -255,4 +267,148 @@ int access(const char *pathname, int mode)
 	if (!real_access)
 		real_access = (int (*)(const char *, int))dlsym(RTLD_NEXT, "access");
 	return real_access(pathname, mode);
+}
+
+/*
+ * ABI-compatible MaliKbaseBackendOps table (abi_version = 1, 160 bytes) for
+ * ARM DDK r54p3 kbase_direct Vulkan ICD (`libmali_google_r54p3_vulkan_icd_kbase_direct.so`).
+ * Exporting `mali_kbase_backend_default_ops` allows LD_PRELOAD=libmali_kbase_emu.so
+ * to route all lifted ARM64 libGLES_mali.so /dev/mali0 syscalls directly into our
+ * source-lifted r54p3 mali_kbase.ko driver instead of libmali_kbase_emu_stub.so.
+ */
+struct mali_kbase_backend_ops_abi_v1 {
+	unsigned int abi_version;
+	unsigned int pad;
+	const char *name;
+	int (*open_mali)(const char *path, int flags, unsigned int mode);
+	int (*close_mali)(int fd);
+	int (*ioctl_mali)(int fd, unsigned long req, void *arg);
+	void *(*mmap_mali)(void *addr, size_t len, int prot, int flags, int fd, off_t off);
+	int (*munmap_mali)(void *addr, size_t len);
+	int (*poll_mali)(struct pollfd *fds, nfds_t nfds, int timeout);
+	ssize_t (*read_mali)(int fd, void *buf, size_t count);
+	void *dmabuf_create;
+	void *dmabuf_alloc;
+	void *sync_wait;
+	void *sync_merge;
+	void *get_stats;
+	void *reset_stats;
+	int (*is_mali_fd)(int fd);
+	int (*fstat_mali)(int fd, struct stat *st);
+	int (*stat_mali)(const char *path, struct stat *st);
+	int (*access_mali)(const char *path, int mode);
+	void *reserved;
+};
+
+static int kbase_backend_open_cb(const char *path, int flags, unsigned int mode)
+{
+	(void)flags;
+	(void)mode;
+	if (!is_mali_path(path))
+		return open(path, flags, mode);
+	return alloc_mali_fd();
+}
+
+static int kbase_backend_close_cb(int fd)
+{
+	return close(fd);
+}
+
+static int kbase_backend_ioctl_cb(int fd, unsigned long req, void *arg)
+{
+	return ioctl(fd, req, arg);
+}
+
+static void *kbase_backend_mmap_cb(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+	return mmap(addr, len, prot, flags, fd, off);
+}
+
+static int kbase_backend_munmap_cb(void *addr, size_t len)
+{
+	return munmap(addr, len);
+}
+
+static int kbase_backend_poll_cb(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+	return poll(fds, nfds, timeout);
+}
+
+static ssize_t kbase_backend_read_cb(int fd, void *buf, size_t count)
+{
+	return read(fd, buf, count);
+}
+
+static int kbase_backend_is_mali_fd_cb(int fd)
+{
+	return fd_to_ctx(fd) != NULL ? 1 : 0;
+}
+
+static int kbase_backend_access_cb(const char *path, int mode)
+{
+	return access(path, mode);
+}
+
+static const struct mali_kbase_backend_ops_abi_v1 g_kbase_emu_backend_ops = {
+	.abi_version = 1U,
+	.pad = 0U,
+	.name = "libmali_kbase_emu-lifted-r54p3",
+	.open_mali = kbase_backend_open_cb,
+	.close_mali = kbase_backend_close_cb,
+	.ioctl_mali = kbase_backend_ioctl_cb,
+	.mmap_mali = kbase_backend_mmap_cb,
+	.munmap_mali = kbase_backend_munmap_cb,
+	.poll_mali = kbase_backend_poll_cb,
+	.read_mali = kbase_backend_read_cb,
+	.dmabuf_create = NULL,
+	.dmabuf_alloc = NULL,
+	.sync_wait = NULL,
+	.sync_merge = NULL,
+	.get_stats = NULL,
+	.reset_stats = NULL,
+	.is_mali_fd = kbase_backend_is_mali_fd_cb,
+	.fstat_mali = NULL,
+	.stat_mali = NULL,
+	.access_mali = kbase_backend_access_cb,
+	.reserved = NULL,
+};
+
+const void *mali_kbase_backend_default_ops(void)
+{
+	return &g_kbase_emu_backend_ops;
+}
+
+int mali_kbase_backend_open(const char *path, int flags, unsigned int mode)
+{
+	return kbase_backend_open_cb(path, flags, mode);
+}
+
+int mali_kbase_backend_close(int fd)
+{
+	return kbase_backend_close_cb(fd);
+}
+
+int mali_kbase_backend_ioctl(int fd, unsigned long req, void *arg)
+{
+	return kbase_backend_ioctl_cb(fd, req, arg);
+}
+
+void *mali_kbase_backend_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+	return kbase_backend_mmap_cb(addr, len, prot, flags, fd, off);
+}
+
+int mali_kbase_backend_munmap(void *addr, size_t len)
+{
+	return kbase_backend_munmap_cb(addr, len);
+}
+
+int mali_kbase_backend_poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+	return kbase_backend_poll_cb(fds, nfds, timeout);
+}
+
+ssize_t mali_kbase_backend_read(int fd, void *buf, size_t count)
+{
+	return kbase_backend_read_cb(fd, buf, count);
 }

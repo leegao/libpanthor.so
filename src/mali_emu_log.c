@@ -480,7 +480,7 @@ const char *mali_emu_kbase_ioctl_name(unsigned int nr)
 	case 52: return "KBASE_IOCTL_VERSION_CHECK";
 	case 54: return "KBASE_IOCTL_CONTEXT_PRIORITY_CHECK";
 	case 58: return "KBASE_IOCTL_CS_QUEUE_GROUP_CREATE";
-	case 59: return "KBASE_IOCTL_CS_CPU_QUEUE_DUMP";
+	case 59: return "KBASE_IOCTL_MEM_ALLOC_EX";
 	case 62: return "KBASE_IOCTL_MEM_ALLOC_EX";
 	case 64: return "KBASE_IOCTL_READ_USER_PAGE";
 	default: return "KBASE_IOCTL_UNKNOWN";

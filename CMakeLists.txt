@@ -215,3 +215,17 @@ target_compile_definitions(test_m9_unified_log_syncobj_bridge PRIVATE
 )
 target_link_libraries(test_m9_unified_log_syncobj_bridge PRIVATE mali_kbase_ko panthor_emu_core panthor_kernel_lifted panthor_host_runtime)
 add_test(NAME test_m9_unified_log_syncobj_bridge COMMAND test_m9_unified_log_syncobj_bridge)
+
+add_executable(test_m10_syncfile_kbase_direct tests/test_m10_syncfile_kbase_direct.c)
+target_include_directories(test_m10_syncfile_kbase_direct PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/ukshim/include
+    ${CMAKE_SOURCE_DIR}/mali_kbase_ko/include
+    ${CMAKE_SOURCE_DIR}/third_party/csf_emu
+)
+target_link_libraries(test_m10_syncfile_kbase_direct PRIVATE
+    panthor_emu_core mali_kbase_ko pthread dl
+)
+add_test(NAME test_m10_syncfile_kbase_direct COMMAND test_m10_syncfile_kbase_direct)
+
