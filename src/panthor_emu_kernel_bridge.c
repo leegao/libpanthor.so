@@ -471,6 +471,11 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 	}
 	if (nr == 0xCF /* DRM_IOCTL_SYNCOBJ_EVENTFD */) {
 		struct { __u32 handle; __u32 flags; __u64 point; __s32 fd; __u32 pad; } *ev = (void *)arg;
+		if (!ev || ev->pad != 0 || (ev->flags & ~(1U << 2)) != 0) {
+			pthread_mutex_unlock(&g_emu.lock);
+			errno = EINVAL;
+			return -1;
+		}
 		ret = ukshim_syncobj_eventfd(filp, ev->handle, ev->point, ev->fd, ev->flags);
 		pthread_mutex_unlock(&g_emu.lock);
 		if (ret < 0) { errno = -ret; return -1; }
@@ -528,9 +533,12 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 	if (nr == _IOC_NR(DRM_IOCTL_PRIME_FD_TO_HANDLE)) {
 		struct drm_prime_handle *ph = (struct drm_prime_handle *)arg;
 		struct stat st;
-		u64 sz = PAGE_SIZE;
-		if (fstat(ph->fd, &st) == 0 && st.st_size > 0)
-			sz = (u64)st.st_size;
+		if (!ph || ph->fd < 0 || fstat(ph->fd, &st) != 0) {
+			pthread_mutex_unlock(&g_emu.lock);
+			errno = EBADF;
+			return -1;
+		}
+		u64 sz = (st.st_size > 0) ? (u64)st.st_size : PAGE_SIZE;
 		u32 handle = 0;
 		ret = panthor_gem_create_with_handle(filp, ddev, NULL, &sz, 0, &handle);
 		if (ret == 0) {
@@ -577,18 +585,19 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 			case DRM_PANTHOR_TILER_HEAP_CREATE: g_emu.stats.tiler_heap_creates++; break;
 			case DRM_PANTHOR_GROUP_CREATE: g_emu.stats.group_creates++; break;
 			case DRM_PANTHOR_GROUP_SUBMIT: g_emu.stats.group_submits++; break;
-			case DRM_PANTHOR_SET_USER_MMIO_OFFSET: {
-				struct drm_panthor_set_user_mmio_offset *su =
-					(struct drm_panthor_set_user_mmio_offset *)arg;
-				slot->user_mmio_offset = su->offset;
-				break;
-			}
 			default: break;
 			}
 
 			drm_ioctl_t *fn = ddev->driver->ioctls[panthor_id].func;
 			pthread_mutex_unlock(&g_emu.lock);
 			ret = fn(ddev, arg, filp);
+			if (ret == 0 && panthor_id == DRM_PANTHOR_SET_USER_MMIO_OFFSET && arg) {
+				struct drm_panthor_set_user_mmio_offset *su =
+					(struct drm_panthor_set_user_mmio_offset *)arg;
+				pthread_mutex_lock(&g_emu.lock);
+				slot->user_mmio_offset = su->offset;
+				pthread_mutex_unlock(&g_emu.lock);
+			}
 			if (getenv("PANTHOR_EMU_DEBUG")) {
 				fprintf(stderr, "[panthor_emu] panthor_ioctl nr=%d (%s) -> %d", panthor_id, ddev->driver->ioctls[panthor_id].name ? ddev->driver->ioctls[panthor_id].name : "?", ret);
 				if (panthor_id == 0 && arg) {

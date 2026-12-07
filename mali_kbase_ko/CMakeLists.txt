@@ -7,9 +7,11 @@ add_library(mali_kbase_ko STATIC
     src/kbase_ko_device.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_disjoint_events.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_fence_ops.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_gpuprops.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_hw.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_sync.c
     src/kbase_ko_gpuprops_backend.c
 )
 target_include_directories(mali_kbase_ko
@@ -18,6 +20,7 @@ target_include_directories(mali_kbase_ko
         ${CMAKE_CURRENT_SOURCE_DIR}/include/uapi
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf
 )
 target_compile_options(mali_kbase_ko PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers

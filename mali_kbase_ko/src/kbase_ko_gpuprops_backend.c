@@ -218,3 +218,224 @@ int kbase_ko_kbdev_verify_mem_pool_group(void *kbdev_opaque,
 	if (out_large_inited) *out_large_inited = li;
 	return 0;
 }
+
+/* Backing ops for unmodified mali_kbase_fence_ops.c & csf/mali_kbase_csf_sync.c */
+#include <mali_kbase_fence.h>
+#include <mali_kbase_sync.h>
+#include <mali_kbase_csf_util.h>
+#include <mali_kbase_csf_sync.h>
+
+long dma_fence_default_wait(struct dma_fence *fence, bool intr, long timeout)
+{
+	(void)intr;
+	if (!fence)
+		return -EINVAL;
+	return fence->status != 0 ? (timeout > 0 ? timeout : 1) : 0;
+}
+
+void kbase_sync_fence_info_get(struct dma_fence *fence, struct kbase_sync_fence_info *info)
+{
+	if (!info)
+		return;
+	memset(info, 0, sizeof(*info));
+	info->fence = fence;
+	if (!fence)
+		return;
+	info->status = fence->status;
+	if (fence->ops && fence->ops->get_timeline_name)
+		snprintf(info->name, sizeof(info->name), "%s",
+			 fence->ops->get_timeline_name(fence));
+}
+
+void *kbase_phy_alloc_mapping_get(struct kbase_context *kctx, u64 gpu_addr,
+				  struct kbase_vmap_struct **mapping)
+{
+	if (!kctx || !mapping)
+		return NULL;
+	*mapping = NULL;
+	for (size_t i = 0; i < kctx->cqs_map_count; i++) {
+		if (kctx->cqs_maps[i].gpu_va == gpu_addr) {
+			*mapping = (struct kbase_vmap_struct *)kctx->cqs_maps[i].host_va;
+			return kctx->cqs_maps[i].host_va;
+		}
+	}
+	return NULL;
+}
+
+void kbase_phy_alloc_mapping_put(struct kbase_context *kctx,
+				 struct kbase_vmap_struct *mapping)
+{
+	(void)kctx;
+	(void)mapping;
+}
+
+int kbase_ko_kbdev_verify_fence_and_csf_sync(void *kbdev_opaque,
+					     char *kcpu_dump_out, size_t kcpu_dump_cap,
+					     char *gpu_dump_out, size_t gpu_dump_cap)
+{
+	struct kbase_device *kbdev = (struct kbase_device *)kbdev_opaque;
+	if (!kbdev)
+		return -EINVAL;
+
+	/* 1. Exercise unmodified mali_kbase_fence_ops.c */
+	struct module dummy_mod = { .refcnt = 1 };
+	struct kbase_kcpu_dma_fence_meta *meta =
+		(struct kbase_kcpu_dma_fence_meta *)kzalloc(sizeof(*meta), GFP_KERNEL);
+	struct kbase_kcpu_dma_fence *kf =
+		(struct kbase_kcpu_dma_fence *)kzalloc(sizeof(*kf), GFP_KERNEL);
+	if (!meta || !kf) {
+		kfree(meta);
+		kfree(kf);
+		return -ENOMEM;
+	}
+	kbase_refcount_set(&meta->refcount, 1);
+	meta->kbdev = kbdev;
+	meta->kctx_id = 7;
+	snprintf(meta->timeline_name, sizeof(meta->timeline_name), "mali-kcpu-0-7");
+	atomic_inc(&kbdev->live_fence_metadata);
+
+	kf->base.ops = &kbase_fence_ops;
+	kf->base.context = 0x1001ULL;
+	kf->base.seqno = 42ULL;
+	atomic_set(&kf->base.refcount, 1);
+	kf->base.status = 1;
+	kf->metadata = meta;
+	kf->module = &dummy_mod;
+
+	if (strcmp(kbase_fence_ops.get_driver_name(&kf->base), KBASE_DRV_NAME) != 0)
+		return -EIO;
+	if (strcmp(kbase_fence_ops.get_timeline_name(&kf->base), "mali-kcpu-0-7") != 0)
+		return -EIO;
+	if (!kbase_fence_ops.enable_signaling(&kf->base))
+		return -EIO;
+	char seq_buf[32];
+	memset(seq_buf, 0, sizeof(seq_buf));
+	kbase_fence_ops.fence_value_str(&kf->base, seq_buf, (int)sizeof(seq_buf));
+	if (strcmp(seq_buf, "42") != 0)
+		return -EIO;
+	if (kbase_kcpu_dma_fence_get(&kf->base) != kf)
+		return -EIO;
+
+	/* 2. Exercise unmodified csf/mali_kbase_csf_sync.c KCPU dump */
+	struct kbase_context kctx;
+	memset(&kctx, 0, sizeof(kctx));
+	kctx.kbdev = kbdev;
+	kctx.id = 7;
+	kctx.tgid = 1234;
+
+	u32 cqs32_live = 0x00000005U;
+	u64 cqs64_live = 0x1122334455667788ULL;
+	kctx.cqs_maps[0].gpu_va = 0x20001000ULL;
+	kctx.cqs_maps[0].host_va = &cqs32_live;
+	kctx.cqs_maps[1].gpu_va = 0x20002000ULL;
+	kctx.cqs_maps[1].host_va = &cqs64_live;
+	kctx.cqs_map_count = 2;
+
+	struct kbase_kcpu_command_queue kq;
+	memset(&kq, 0, sizeof(kq));
+	kq.id = 1;
+	kq.start_offset = 0;
+	kq.num_pending_cmds = 4;
+	kq.command_started = true;
+
+	kq.commands[0].type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL;
+	kq.commands[0].info.fence.fence = &kf->base;
+	kq.commands[0].info.fence.force_signaled = false;
+
+	struct base_cqs_wait_info cqs_wait_obj = { .addr = 0x20001000ULL, .val = 7U };
+	kq.commands[1].type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT;
+	kq.commands[1].info.cqs_wait.objs = &cqs_wait_obj;
+	kq.commands[1].info.cqs_wait.nr_objs = 1;
+
+	struct base_cqs_set_operation_info cqs_set_op = {
+		.addr = 0x20002000ULL, .val = 0x10ULL,
+		.operation = BASEP_CQS_SET_OPERATION_ADD,
+		.data_type = BASEP_CQS_DATA_TYPE_U64,
+	};
+	kq.commands[2].type = BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION;
+	kq.commands[2].info.cqs_set_operation.objs = &cqs_set_op;
+	kq.commands[2].info.cqs_set_operation.nr_objs = 1;
+
+	struct base_cqs_wait_operation_info cqs_wait_op = {
+		.addr = 0x20002000ULL, .val = 0x99ULL,
+		.operation = BASEP_CQS_WAIT_OPERATION_GT,
+		.data_type = BASEP_CQS_DATA_TYPE_U64,
+	};
+	kq.commands[3].type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION;
+	kq.commands[3].info.cqs_wait_operation.objs = &cqs_wait_op;
+	kq.commands[3].info.cqs_wait_operation.nr_objs = 1;
+
+	set_bit(1, kctx.csf.kcpu_queues.in_use);
+	kctx.csf.kcpu_queues.array[1] = &kq;
+
+	struct kbasep_printer kcpu_pr = {
+		.buf = kcpu_dump_out, .cap = kcpu_dump_cap, .len = 0
+	};
+	if (kcpu_dump_out && kcpu_dump_cap > 0)
+		kcpu_dump_out[0] = '\0';
+	int rc = kbasep_csf_sync_kcpu_dump_print(&kctx, &kcpu_pr);
+	if (rc != 0)
+		return rc;
+
+	/* 3. Exercise unmodified csf/mali_kbase_csf_sync.c GPU ringbuffer dump */
+	u64 ring_words[512];
+	memset(ring_words, 0, sizeof(ring_words));
+	/* MOVE r0, 0x20002000 (opcode 0x01, dest=0, imm48=0x20002000) */
+	ring_words[0] = ((u64)0x01ULL << 56) | ((u64)0ULL << 48) | 0x20002000ULL;
+	/* MOVE32 r2, 0x0000002a (opcode 0x02, dest=2, imm32=0x2a) */
+	ring_words[1] = ((u64)0x02ULL << 56) | ((u64)2ULL << 48) | 0x0000002aULL;
+	/* MOVE32 r3, 0x00000001 (opcode 0x02, dest=3, imm32=0x01) */
+	ring_words[2] = ((u64)0x02ULL << 56) | ((u64)3ULL << 48) | 0x00000001ULL;
+	/* SYNC_WAIT64 [r0], r2, GT (opcode 0x35, src0=0, src1=2, cond=1 GT) */
+	ring_words[3] = ((u64)0x35ULL << 56) | ((u64)0ULL << 40) | ((u64)2ULL << 32) | ((u64)1ULL << 28);
+
+	struct page ring_page = { .va = ring_words };
+	struct tagged_addr ring_pages[1] = { { .tagged_addr = (uintptr_t)&ring_page } };
+	struct kbase_mem_phy_alloc phy_alloc = { .pages = ring_pages };
+	struct kbase_va_region va_reg = { .gpu_alloc = &phy_alloc };
+
+	u64 user_io_buf[(2 * PAGE_SIZE) / sizeof(u64)];
+	memset(user_io_buf, 0, sizeof(user_io_buf));
+	user_io_buf[0] = 32ULL; /* CS_INSERT = 4 instructions = 32 bytes */
+	user_io_buf[PAGE_SIZE / sizeof(u64)] = 0ULL; /* CS_EXTRACT = 0 */
+
+	struct kbase_queue_group grp;
+	memset(&grp, 0, sizeof(grp));
+	grp.kctx = &kctx;
+	grp.handle = 3;
+	grp.csg_nr = 0;
+
+	struct kbase_queue gq;
+	memset(&gq, 0, sizeof(gq));
+	gq.kctx = &kctx;
+	gq.group = &grp;
+	gq.queue_reg = &va_reg;
+	gq.user_io_addr = user_io_buf;
+	gq.size = 4096U;
+	gq.csi_index = 2;
+	gq.enabled = true;
+	grp.bound_queues[0] = &gq;
+
+	kbdev->csf.global_iface.group_num = 1;
+	kbdev->csf.scheduler.csg_slots[0].resident_group = &grp;
+
+	struct kbasep_printer gpu_pr = {
+		.buf = gpu_dump_out, .cap = gpu_dump_cap, .len = 0
+	};
+	if (gpu_dump_out && gpu_dump_cap > 0)
+		gpu_dump_out[0] = '\0';
+	rc = kbasep_csf_sync_gpu_dump_print(&kctx, &gpu_pr);
+	kbdev->csf.scheduler.csg_slots[0].resident_group = NULL;
+	kbdev->csf.global_iface.group_num = 0;
+	if (rc != 0)
+		return rc;
+
+	/* 4. Release fence via unmodified kbase_fence_release() */
+	dma_fence_put(&kf->base);
+	if (dummy_mod.refcnt != 0)
+		return -EIO;
+	if (atomic_read(&kbdev->live_fence_metadata) != 0)
+		return -EIO;
+
+	return 0;
+}

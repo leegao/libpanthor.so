@@ -196,3 +196,12 @@ add_executable(test_m7_subproject_fp32_gfx_kbase
 )
 target_link_libraries(test_m7_subproject_fp32_gfx_kbase PRIVATE mali_kbase_ko panthor_kernel_lifted panthor_host_runtime m)
 add_test(NAME test_m7_subproject_fp32_gfx_kbase COMMAND test_m7_subproject_fp32_gfx_kbase)
+
+add_executable(test_m8_kbase_sync_uapi_audit
+    tests/test_m8_kbase_sync_uapi_audit.c
+)
+target_compile_definitions(test_m8_kbase_sync_uapi_audit PRIVATE
+    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
+)
+target_link_libraries(test_m8_kbase_sync_uapi_audit PRIVATE mali_kbase_ko panthor_emu_core panthor_kernel_lifted panthor_host_runtime)
+add_test(NAME test_m8_kbase_sync_uapi_audit COMMAND test_m8_kbase_sync_uapi_audit)

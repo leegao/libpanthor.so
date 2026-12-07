@@ -17,6 +17,9 @@ extern "C" {
  * in-process Valhall-to-SPIR-V JIT translator (bits [56:48] of each 64-bit word).
  */
 enum valhall_jit_op {
+	VH_OP_VALHALL_BLEND      = 0x05CU, /* Real Valhall BLEND fragment epilogue */
+	VH_OP_VALHALL_LEA_BUF    = 0x05EU, /* Real Valhall LEA_BUF_IMM */
+	VH_OP_VALHALL_STORE_I32  = 0x061U, /* Real Valhall STORE (staging reg in [45:40]) */
 	VH_OP_LOAD_I32     = 0x062U, /* dst = ssbo[in_binding][gid] */
 	VH_OP_STORE_I32    = 0x063U, /* ssbo[out_binding][gid] = reg[src0] */
 	VH_OP_MOV_IMM_I32  = 0x091U, /* dst = imm32 (bits [31:0]) */
@@ -34,6 +37,8 @@ enum valhall_jit_op {
 	VH_OP_FSUB_F32     = 0x0B1U, /* dst = f32(src0) - f32(src1) */
 	VH_OP_FMUL_F32     = 0x0B2U, /* dst = f32(src0) * f32(src1) */
 	VH_OP_FMA_F32      = 0x0B3U, /* dst = f32(src0) * f32(src1) + f32(src2) */
+	VH_OP_VALHALL_LOAD_I32   = 0x06BU, /* Real Valhall LOAD (staging reg in [45:40]) */
+	VH_OP_VALHALL_LSHIFT_AND = 0x0B4U, /* Real Valhall LSHIFT_AND.i32 */
 	VH_OP_IADD_IMM_I32 = 0x110U, /* dst = reg[src0] + imm16 (bits [23:8]) */
 	VH_OP_IMUL_IMM_I32 = 0x111U, /* dst = reg[src0] * imm16 (bits [23:8]) */
 };

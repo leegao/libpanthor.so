@@ -217,7 +217,8 @@ static int builtin_valhall_to_spirv_translate(const uint8_t *valhall_code,
 		uint32_t flow = (uint32_t)((w >> 59) & 0xFU);
 
 		switch (op) {
-		case VH_OP_LOAD_I32: {
+		case VH_OP_LOAD_I32:
+		case VH_OP_VALHALL_LOAD_I32: {
 			uint32_t ptr_id = next_id++;
 			uint32_t val_id = next_id++;
 			spv_emit6(&body, SPV_OP_ACCESS_CHAIN, ID_PTR_UNIFORM_UINT, ptr_id,
@@ -227,13 +228,24 @@ static int builtin_valhall_to_spirv_translate(const uint8_t *valhall_code,
 			translated++;
 			break;
 		}
-		case VH_OP_STORE_I32: {
+		case VH_OP_STORE_I32:
+		case VH_OP_VALHALL_STORE_I32: {
+			uint32_t val_reg = (op == VH_OP_VALHALL_STORE_I32) ? dst : src0;
 			uint32_t ptr_id = next_id++;
 			spv_emit6(&body, SPV_OP_ACCESS_CHAIN, ID_PTR_UNIFORM_UINT, ptr_id,
 				  out_buf_var, ID_CONST_0, ID_GID_VAL);
-			spv_emit3(&body, SPV_OP_STORE, ptr_id, reg_ssa[src0]);
+			spv_emit3(&body, SPV_OP_STORE, ptr_id, reg_ssa[val_reg]);
 			translated++;
 			saw_store = true;
+			break;
+		}
+		case VH_OP_VALHALL_LSHIFT_AND: {
+			uint32_t shift_amt = (uint32_t)((w >> 16) & 0x1FU);
+			uint32_t cid = intern_u32_const(consts, &const_count, &next_id, shift_amt);
+			uint32_t res_id = next_id++;
+			spv_emit5(&body, SPV_OP_SHIFT_LEFT_LOG, ID_UINT, res_id, reg_ssa[src0], cid);
+			reg_ssa[dst] = res_id;
+			translated++;
 			break;
 		}
 		case VH_OP_MOV_IMM_I32:

@@ -239,7 +239,7 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 		f = s->fence ? dma_fence_get(s->fence) : NULL;
 	} else if (s->signaled_point >= point) {
 		f = dma_fence_get_stub();
-	} else if (s->fence) {
+	} else if (s->submitted_point >= point && s->fence) {
 		f = dma_fence_get(s->fence);
 	}
 	spin_unlock(&s->lock);
@@ -293,11 +293,13 @@ int ukshim_syncobj_wait(struct drm_file *filp, const u32 *handles,
 			if (!s)
 				return -ENOENT;
 			u64 pt = points ? points[i] : 0;
-			if (pt == 0 && !(flags & (2U /* WAIT_FOR_SUBMIT */ | 4U /* WAIT_AVAILABLE */))) {
+			if (!(flags & (2U /* WAIT_FOR_SUBMIT */ | 4U /* WAIT_AVAILABLE */))) {
 				spin_lock(&s->lock);
-				bool empty = (s->fence == NULL && s->signaled_point == 0);
+				bool unsubmitted = (pt == 0)
+					? (s->fence == NULL && s->signaled_point == 0)
+					: (s->submitted_point < pt && s->signaled_point < pt);
 				spin_unlock(&s->lock);
-				if (empty) {
+				if (unsubmitted) {
 					drm_syncobj_put(s);
 					return -EINVAL;
 				}
