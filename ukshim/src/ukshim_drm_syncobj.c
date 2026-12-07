@@ -1,9 +1,82 @@
 /* SPDX-License-Identifier: MIT */
 #include "drm/drm_syncobj.h"
 
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+#include <uapi/drm/drm.h>
+#include "mali_emu_log.h"
+
+typedef int (*real_open_fn)(const char *, int, ...);
+typedef int (*real_ioctl_fn)(int, unsigned long, ...);
+
+static int host_drm_open_raw(void)
+{
+	if (getenv("PANTHOR_EMU_NO_HOST_SYNCOBJ"))
+		return -1;
+	real_open_fn fn = (real_open_fn)dlsym(RTLD_NEXT, "open");
+	if (!fn)
+		return -1;
+	for (int idx = 128; idx < 132; idx++) {
+		char path[32];
+		snprintf(path, sizeof(path), "/dev/dri/renderD%d", idx);
+		int fd = fn(path, O_RDWR | O_CLOEXEC);
+		if (fd >= 0)
+			return fd;
+	}
+	return -1;
+}
+
+static int host_drm_ioctl_raw(int fd, unsigned long req, void *arg)
+{
+	real_ioctl_fn fn = (real_ioctl_fn)dlsym(RTLD_NEXT, "ioctl");
+	if (!fn || fd < 0)
+		return -1;
+	return fn(fd, req, arg);
+}
+
+static void syncobj_mirror_signal_host(struct drm_syncobj *s, u64 point)
+{
+	if (!s || s->host_drm_fd < 0 || s->host_handle == 0 || point == 0)
+		return;
+	u32 h = s->host_handle;
+	u64 pt = point;
+	struct drm_syncobj_timeline_array ta;
+	memset(&ta, 0, sizeof(ta));
+	ta.handles = (uintptr_t)&h;
+	ta.points = (uintptr_t)&pt;
+	ta.count_handles = 1;
+	(void)host_drm_ioctl_raw(s->host_drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &ta);
+}
+
+static void syncobj_poll_host_locked(struct drm_syncobj *s)
+{
+	if (!s || s->host_drm_fd < 0 || s->host_handle == 0)
+		return;
+	u32 h = s->host_handle;
+	u64 sig_pt = 0, sub_pt = 0;
+	struct drm_syncobj_timeline_array ta;
+	memset(&ta, 0, sizeof(ta));
+	ta.handles = (uintptr_t)&h;
+	ta.points = (uintptr_t)&sig_pt;
+	ta.count_handles = 1;
+	ta.flags = 0;
+	if (host_drm_ioctl_raw(s->host_drm_fd, DRM_IOCTL_SYNCOBJ_QUERY, &ta) == 0) {
+		if (sig_pt > s->signaled_point)
+			s->signaled_point = sig_pt;
+	}
+	ta.points = (uintptr_t)&sub_pt;
+	ta.flags = 1U; /* DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED */
+	if (host_drm_ioctl_raw(s->host_drm_fd, DRM_IOCTL_SYNCOBJ_QUERY, &ta) == 0) {
+		if (sub_pt > s->submitted_point)
+			s->submitted_point = sub_pt;
+	}
+}
 
 static void syncobj_notify_eventfds_locked(struct drm_syncobj *s)
 {
@@ -43,6 +116,15 @@ static void syncobj_free_kref(struct kref *kref)
 			syncobj->eventfd_waiters[i].active = false;
 		}
 	}
+	if (syncobj->host_drm_fd >= 0) {
+		if (syncobj->host_handle != 0) {
+			struct drm_syncobj_destroy sd = { .handle = syncobj->host_handle, .pad = 0 };
+			(void)host_drm_ioctl_raw(syncobj->host_drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
+		}
+		close(syncobj->host_drm_fd);
+		syncobj->host_drm_fd = -1;
+		syncobj->host_handle = 0;
+	}
 	if (syncobj->fence)
 		dma_fence_put(syncobj->fence);
 	kfree(syncobj);
@@ -56,6 +138,8 @@ int drm_syncobj_create(struct drm_syncobj **out_syncobj, uint32_t flags,
 	struct drm_syncobj *s = (struct drm_syncobj *)kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
+	s->host_drm_fd = -1;
+	s->host_handle = 0;
 	kref_init(&s->refcount);
 	spin_lock_init(&s->lock);
 	init_waitqueue_head(&s->waitq);
@@ -143,6 +227,7 @@ static void syncobj_fence_signaled_cb(struct dma_fence *fence, struct dma_fence_
 	spin_lock(&s->lock);
 	if (ctx->point > s->signaled_point)
 		s->signaled_point = ctx->point;
+	syncobj_mirror_signal_host(s, ctx->point);
 	syncobj_notify_eventfds_locked(s);
 	wake_up_all(&s->waitq);
 	spin_unlock(&s->lock);
@@ -254,6 +339,7 @@ static bool syncobj_is_point_ready(struct drm_syncobj *s, u64 point, u32 flags)
 {
 	bool wait_avail = (flags & (1U << 2) /* DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE */) != 0;
 	spin_lock(&s->lock);
+	syncobj_poll_host_locked(s);
 	bool ready = false;
 	if (point == 0) {
 		if (wait_avail)
@@ -295,6 +381,7 @@ int ukshim_syncobj_wait(struct drm_file *filp, const u32 *handles,
 			u64 pt = points ? points[i] : 0;
 			if (!(flags & (2U /* WAIT_FOR_SUBMIT */ | 4U /* WAIT_AVAILABLE */))) {
 				spin_lock(&s->lock);
+				syncobj_poll_host_locked(s);
 				bool unsubmitted = (pt == 0)
 					? (s->fence == NULL && s->signaled_point == 0)
 					: (s->submitted_point < pt && s->signaled_point < pt);
@@ -347,6 +434,7 @@ int ukshim_syncobj_signal(struct drm_file *filp, const u32 *handles,
 			s->signaled_point = pt;
 		if (pt > s->submitted_point)
 			s->submitted_point = pt;
+		syncobj_mirror_signal_host(s, pt);
 		if (s->fence)
 			dma_fence_put(s->fence);
 		s->fence = stub;
@@ -383,6 +471,7 @@ int ukshim_syncobj_query(struct drm_file *filp, const u32 *handles,
 		if (!s)
 			return -ENOENT;
 		spin_lock(&s->lock);
+		syncobj_poll_host_locked(s);
 		points[i] = last_submitted ? s->submitted_point : s->signaled_point;
 		spin_unlock(&s->lock);
 		drm_syncobj_put(s);
@@ -468,6 +557,51 @@ int ukshim_syncobj_handle_to_fd(struct drm_file *filp, u32 handle, u32 flags, s3
 	if (export_sf && !f) {
 		drm_syncobj_put(so);
 		return -EINVAL;
+	}
+
+	if (!export_sf) {
+		int host_fd = -1;
+		u32 host_h = 0;
+		spin_lock(&so->lock);
+		if (so->host_drm_fd >= 0 && so->host_handle != 0) {
+			host_fd = so->host_drm_fd;
+			host_h = so->host_handle;
+		}
+		spin_unlock(&so->lock);
+		if (host_fd < 0) {
+			int rfd = host_drm_open_raw();
+			if (rfd >= 0) {
+				struct drm_syncobj_create sc = { .handle = 0, .flags = 0 };
+				if (host_drm_ioctl_raw(rfd, DRM_IOCTL_SYNCOBJ_CREATE, &sc) == 0) {
+					spin_lock(&so->lock);
+					so->host_drm_fd = rfd;
+					so->host_handle = sc.handle;
+					if (so->signaled_point > 0)
+						syncobj_mirror_signal_host(so, so->signaled_point);
+					host_fd = rfd;
+					host_h = sc.handle;
+					spin_unlock(&so->lock);
+				} else {
+					close(rfd);
+				}
+			}
+		}
+		if (host_fd >= 0 && host_h != 0) {
+			struct drm_syncobj_handle sh;
+			memset(&sh, 0, sizeof(sh));
+			sh.handle = host_h;
+			sh.flags = 0;
+			sh.fd = -1;
+			if (host_drm_ioctl_raw(host_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh) == 0 && sh.fd >= 0) {
+				mali_emu_log_printf(MALI_EMU_LOG_DEBUG, MALI_EMU_CAT_SYNCOBJ,
+					"syncobj_handle_to_fd handle=%u -> real host drm_syncobj fd=%d (host_h=%u)",
+					handle, sh.fd, host_h);
+				if (f) dma_fence_put(f);
+				drm_syncobj_put(so);
+				*out_fd = sh.fd;
+				return 0;
+			}
+		}
 	}
 
 	int efd = eventfd(already_signaled ? 1U : 0U, EFD_NONBLOCK | EFD_CLOEXEC);

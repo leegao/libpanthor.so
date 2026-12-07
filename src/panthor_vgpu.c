@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include "panthor_vgpu.h"
+#include "mali_emu_log.h"
 #include "lifted_csffw.h"
 #include "valhall_exec.h"
 #include "linux/ukshim_phys_arena.h"
@@ -342,9 +343,16 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				uint64_t prev_faults = emu->stats.fault_ops;
 				csffw_emu_set_va_translator(emu, vgpu_csf_translate_va_cb, &ctx);
 				csffw_emu_set_gpu_run_hook(emu, vgpu_csf_gpu_run_hook, &ctx);
-				emu->trace_enabled = (getenv("PANTHOR_EMU_CSF_TRACE") != NULL);
+				emu->trace_enabled = (mali_emu_log_get_level() >= MALI_EMU_LOG_VERBOSE ||
+						      getenv("PANTHOR_EMU_CSF_TRACE") != NULL);
 				emu->dump_group_id = g;
 				emu->dump_slot_id = s;
+				mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_CSF,
+					"csf_kick kicker=panthor_vgpu g=%u s=%u as=%u rb=0x%llx size=%u extract=%llu insert=%llu",
+					g, s, as_nr, (unsigned long long)rb_base, rb_size,
+					(unsigned long long)extract_val, (unsigned long long)insert_val);
+				mali_emu_log_backtrace(MALI_EMU_CAT_CSF, "panthor_vgpu_csf_kick", false);
+				mali_emu_log_push_depth();
 
 				if (was_blocked) {
 					csffw_emu_resume_ring(emu, 0, 4096);
@@ -372,12 +380,21 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				}
 
 				total_syncs = emu->stats.sync_ops - prev_syncs;
-				if (getenv("PANTHOR_EMU_DEBUG")) {
-					fprintf(stderr, "[vgpu_csf] g=%u s=%u extract=%llu->%llu syncs=%llu faults=%llu blocked=%d\n",
-						g, s, (unsigned long long)extract_val, (unsigned long long)*p_extract,
-						(unsigned long long)total_syncs, (unsigned long long)(emu->stats.fault_ops - prev_faults),
-						(int)still_blocked);
+				uint64_t delta_faults = emu->stats.fault_ops - prev_faults;
+				if (mali_emu_log_get_level() >= MALI_EMU_LOG_TRACE) {
+					csffw_emu_dump_state(emu, "post_exec_trace");
+					void *rb_host = vgpu_csf_translate_va_cb(rb_base + (extract_val % rb_size), 64, &ctx);
+					if (rb_host)
+						mali_emu_log_hexdump(MALI_EMU_LOG_TRACE, MALI_EMU_CAT_CSF,
+							"csf_ring_slice", rb_base + (extract_val % rb_size), rb_host, 64);
 				}
+				mali_emu_log_pop_depth();
+				mali_emu_log_printf(delta_faults ? MALI_EMU_LOG_ERROR : MALI_EMU_LOG_DEBUG,
+					MALI_EMU_CAT_VGPU,
+					"vgpu_csf g=%u s=%u extract=%llu->%llu syncs=%llu faults=%llu blocked=%d",
+					g, s, (unsigned long long)extract_val, (unsigned long long)*p_extract,
+					(unsigned long long)total_syncs, (unsigned long long)delta_faults,
+					(int)still_blocked);
 
 				pthread_mutex_lock(&vgpu->lock);
 				vgpu->cs_blocked[g][s] = still_blocked;

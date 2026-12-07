@@ -4,6 +4,7 @@
  */
 
 #include "lifted_csffw.h"
+#include "mali_emu_log.h"
 #include "kbase_stub_config.h"
 #include "generated/csffw_genxml_decode.h"
 
@@ -249,11 +250,42 @@ void csffw_emu_set_gpu_run_hook(struct csffw_emu_state *st,
     st->gpu_run_hook_user = fn ? user_data : NULL;
 }
 
+void csffw_emu_dump_state(const struct csffw_emu_state *st, const char *reason) {
+    if (!st) return;
+    mali_emu_log_printf(MALI_EMU_LOG_ERROR, MALI_EMU_CAT_CSF,
+        "csf_mcu_state (%s): g=%u s=%u pc=0x%llx csi_state=%d fault_code=%u fault_pc=0x%llx",
+        reason ? reason : "dump", st->dump_group_id, st->dump_slot_id,
+        (unsigned long long)st->cshwif_pc, (int)st->csi_state,
+        st->fault_code, (unsigned long long)st->fault_pc);
+    char rbuf[512];
+    int pos = 0;
+    for (uint32_t r = 0; r < st->max_regs && r < 96U; r++) {
+        if (st->cshwif_regs[r] == 0) continue;
+        int n = snprintf(rbuf + pos, sizeof(rbuf) - (size_t)pos, " r%u=0x%08x", r, st->cshwif_regs[r]);
+        if (n <= 0 || (size_t)(pos + n) >= sizeof(rbuf) - 1U) {
+            mali_emu_log_printf(MALI_EMU_LOG_ERROR, MALI_EMU_CAT_CSF, "  regs:%s", rbuf);
+            pos = 0;
+            pos += snprintf(rbuf, sizeof(rbuf), " r%u=0x%08x", r, st->cshwif_regs[r]);
+        } else {
+            pos += n;
+        }
+    }
+    if (pos > 0)
+        mali_emu_log_printf(MALI_EMU_LOG_ERROR, MALI_EMU_CAT_CSF, "  regs:%s", rbuf);
+}
+
 static enum csffw_opcode_ret csffw_raise_invalid_insn_fault(struct csffw_emu_state *st) {
     st->fault_code = 73U;
     st->fault_pc = st->cshwif_pc;
     st->csi_state = CSFFW_CSI_FAULT;
     st->stats.fault_ops++;
+    mali_emu_log_printf(MALI_EMU_LOG_ERROR, MALI_EMU_CAT_CSF,
+        "CSF FAULT: CS_INVALID_INSTRUCTION (73) g=%u s=%u pc=0x%llx",
+        st->dump_group_id, st->dump_slot_id, (unsigned long long)st->cshwif_pc);
+    if (mali_emu_log_get_unwind_on_error()) {
+        csffw_emu_dump_state(st, "invalid_insn_fault");
+        mali_emu_log_backtrace(MALI_EMU_CAT_CSF, "csf_invalid_insn_fault", true);
+    }
     return CSFFW_OP_RET_FAULT;
 }
 
@@ -302,6 +334,12 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
 
     const uint64_t insn = ((uint64_t)cmd_hi << 32) | (uint64_t)cmd_lo;
     const uint32_t opcode = (uint32_t)cs_base_opcode(insn);
+    if (mali_emu_log_get_level() >= MALI_EMU_LOG_VERBOSE) {
+        mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_CSF,
+            "exec g=%u s=%u pc=0x%llx op=0x%02x (%s) raw=0x%016llx",
+            st->dump_group_id, st->dump_slot_id, (unsigned long long)st->cshwif_pc,
+            opcode, csffw_opcode_name((uint8_t)opcode), (unsigned long long)insn);
+    }
     if (opcode > 128U) return csffw_raise_invalid_insn_fault(st);
 
     switch (opcode) {

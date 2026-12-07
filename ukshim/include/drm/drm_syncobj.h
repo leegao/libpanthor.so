@@ -23,6 +23,8 @@ struct drm_syncobj {
 	u64 signaled_point;
 	u64 submitted_point;
 	bool is_timeline;
+	int host_drm_fd;
+	u32 host_handle;
 	struct {
 		bool active;
 		bool wait_available;

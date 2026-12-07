@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "kbase_ko_host_abi.h"
+#include "mali_emu_log.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -440,7 +441,95 @@ static int handle_kcpu_enqueue_unlocked(struct kbase_ko_context *kctx,
 	return 0;
 }
 
+
+static enum mali_emu_log_cat classify_kbase_ioctl_cat(unsigned int nr)
+{
+	switch (nr) {
+	case 5: case 6: case 7: case 14: case 15: case 16: case 20: case 21: case 22: case 23: case 38: case 62:
+		return MALI_EMU_CAT_BO;
+	case 36: case 37: case 39: case 40: case 41: case 42: case 43: case 44: case 48: case 49: case 51: case 58:
+		return MALI_EMU_CAT_CSF;
+	case 45: case 46: case 47:
+		return MALI_EMU_CAT_KCPU;
+	case 25:
+		return MALI_EMU_CAT_SYNCOBJ;
+	default:
+		return MALI_EMU_CAT_KBASE;
+	}
+}
+
+static void format_kbase_ioctl_params(unsigned int nr, const void *arg, char *buf, size_t cap)
+{
+	buf[0] = '\0';
+	if (!arg)
+		return;
+	switch (nr) {
+	case 1: {
+		const struct kbase_ioctl_set_flags *sf = (const struct kbase_ioctl_set_flags *)arg;
+		snprintf(buf, cap, "create_flags=0x%x", sf->create_flags);
+		break;
+	}
+	case 3: {
+		const struct kbase_ioctl_get_gpuprops *gp = (const struct kbase_ioctl_get_gpuprops *)arg;
+		snprintf(buf, cap, "size=%u buf=0x%llx", gp->size, (unsigned long long)gp->buffer);
+		break;
+	}
+	case 5: {
+		const union kbase_ioctl_mem_alloc *ma = (const union kbase_ioctl_mem_alloc *)arg;
+		snprintf(buf, cap, "va_pages=%llu commit=%llu flags=0x%llx",
+			 (unsigned long long)ma->in.va_pages, (unsigned long long)ma->in.commit_pages,
+			 (unsigned long long)ma->in.flags);
+		break;
+	}
+	case 7: {
+		const struct kbase_ioctl_mem_free *mf = (const struct kbase_ioctl_mem_free *)arg;
+		snprintf(buf, cap, "gpu_addr=0x%llx", (unsigned long long)mf->gpu_addr);
+		break;
+	}
+	case 36: case 40: {
+		const struct kbase_ioctl_cs_queue_register *qr = (const struct kbase_ioctl_cs_queue_register *)arg;
+		snprintf(buf, cap, "buf_va=0x%llx size=%u prio=%u", (unsigned long long)qr->buffer_gpu_addr, qr->buffer_size, qr->priority);
+		break;
+	}
+	case 37: {
+		const struct kbase_ioctl_cs_queue_kick *qk = (const struct kbase_ioctl_cs_queue_kick *)arg;
+		snprintf(buf, cap, "buf_va=0x%llx", (unsigned long long)qk->buffer_gpu_addr);
+		break;
+	}
+	case 39: {
+		const union kbase_ioctl_cs_queue_bind *qb = (const union kbase_ioctl_cs_queue_bind *)arg;
+		snprintf(buf, cap, "buf_va=0x%llx group=%u csi=%u", (unsigned long long)qb->in.buffer_gpu_addr, qb->in.group_handle, qb->in.csi_index);
+		break;
+	}
+	case 47: {
+		const struct kbase_ioctl_kcpu_queue_enqueue *ke = (const struct kbase_ioctl_kcpu_queue_enqueue *)arg;
+		snprintf(buf, cap, "id=%u nr_cmds=%u addr=0x%llx", ke->id, ke->nr_commands, (unsigned long long)ke->addr);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req, void *arg);
+
 int kbase_ko_ioctl(struct kbase_ko_context *kctx, unsigned long req, void *arg)
+{
+	unsigned int nr = _IOC_NR(req);
+	enum mali_emu_log_cat cat = classify_kbase_ioctl_cat(nr);
+	const char *iname = mali_emu_kbase_ioctl_name(nr);
+	char pbuf[256];
+	pbuf[0] = '\0';
+	if (mali_emu_log_get_level() >= MALI_EMU_LOG_DEBUG)
+		format_kbase_ioctl_params(nr, arg, pbuf, sizeof(pbuf));
+	int ctx_id = kctx ? (int)kctx->id : -1;
+	mali_emu_log_ioctl_enter(cat, ctx_id, nr, iname, "%s", pbuf);
+	int ret = kbase_ko_ioctl_impl(kctx, req, arg);
+	mali_emu_log_ioctl_exit(cat, ctx_id, nr, iname, ret, ret < 0 ? -ret : 0, NULL);
+	return ret;
+}
+
+static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req, void *arg)
 {
 	if (!kctx || !kctx->dev)
 		return -EBADF;
@@ -728,6 +817,9 @@ int kbase_ko_ioctl(struct kbase_ko_context *kctx, unsigned long req, void *arg)
 		pthread_mutex_lock(&dev->lock);
 		dev->stats.csf_kicks++;
 		pthread_mutex_unlock(&dev->lock);
+		mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_CSF,
+			"csf_kick kicker=kbase_ko ctx=%u buf_va=0x%llx",
+			kctx->id, (unsigned long long)qk->buffer_gpu_addr);
 		if (dev->abi.csf.ring_doorbell)
 			dev->abi.csf.ring_doorbell(dev->abi.ctx, 1U);
 		drain_runnable_cs_queues_unlocked(kctx);

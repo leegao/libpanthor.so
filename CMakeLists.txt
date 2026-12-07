@@ -19,6 +19,7 @@ add_subdirectory("${VALHALL2SPIRV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/valhall2spi
 
 add_library(panthor_host_runtime STATIC
     ukshim/src/ukshim_phys_arena.c
+    src/mali_emu_log.c
     src/panthor_vgpu.c
     ${CSF_EMU_DIR}/lifted_csffw.c
     ${CSF_EMU_DIR}/csffw_dump.c
@@ -205,3 +206,12 @@ target_compile_definitions(test_m8_kbase_sync_uapi_audit PRIVATE
 )
 target_link_libraries(test_m8_kbase_sync_uapi_audit PRIVATE mali_kbase_ko panthor_emu_core panthor_kernel_lifted panthor_host_runtime)
 add_test(NAME test_m8_kbase_sync_uapi_audit COMMAND test_m8_kbase_sync_uapi_audit)
+
+add_executable(test_m9_unified_log_syncobj_bridge
+    tests/test_m9_unified_log_syncobj_bridge.c
+)
+target_compile_definitions(test_m9_unified_log_syncobj_bridge PRIVATE
+    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
+)
+target_link_libraries(test_m9_unified_log_syncobj_bridge PRIVATE mali_kbase_ko panthor_emu_core panthor_kernel_lifted panthor_host_runtime)
+add_test(NAME test_m9_unified_log_syncobj_bridge COMMAND test_m9_unified_log_syncobj_bridge)

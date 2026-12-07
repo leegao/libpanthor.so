@@ -12,6 +12,7 @@
 #include "panthor_emu.h"
 #include "panthor_vgpu.h"
 #include "panthor_host_abi.h"
+#include "mali_emu_log.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -353,7 +354,154 @@ static int handle_drm_get_cap(struct drm_get_cap *c)
 	}
 }
 
+
+static enum mali_emu_log_cat classify_drm_ioctl_cat(unsigned int nr)
+{
+	switch (nr) {
+	case 0xBF: case 0xC0: case 0xC1: case 0xC2: case 0xC3:
+	case 0xC4: case 0xC5: case 0xCA: case 0xCB: case 0xCC:
+	case 0xCD: case 0xCF:
+		return MALI_EMU_CAT_SYNCOBJ;
+	case 0x09: case 0x2D: case 0x2E: case 0x45: case 0x46:
+	case 0x4D: case 0x4F:
+		return MALI_EMU_CAT_BO;
+	case 0x41: case 0x42: case 0x43: case 0x44:
+		return MALI_EMU_CAT_MMU;
+	case 0x40: case 0x47: case 0x48: case 0x49: case 0x4A:
+	case 0x4B: case 0x4C: case 0x4E:
+		return MALI_EMU_CAT_PANTHOR;
+	default:
+		return MALI_EMU_CAT_DRM;
+	}
+}
+
+static void format_drm_ioctl_params(unsigned int nr, const void *arg, char *buf, size_t cap)
+{
+	buf[0] = '\0';
+	if (!arg)
+		return;
+	switch (nr) {
+	case 0x0C: {
+		const struct drm_get_cap *c = (const struct drm_get_cap *)arg;
+		snprintf(buf, cap, "cap=%llu", (unsigned long long)c->capability);
+		break;
+	}
+	case 0x09: {
+		const struct drm_gem_close *g = (const struct drm_gem_close *)arg;
+		snprintf(buf, cap, "handle=%u", g->handle);
+		break;
+	}
+	case 0x2D: case 0x2E: {
+		const struct drm_prime_handle *ph = (const struct drm_prime_handle *)arg;
+		snprintf(buf, cap, "handle=%u flags=0x%x fd=%d", ph->handle, ph->flags, ph->fd);
+		break;
+	}
+	case 0x40: {
+		const struct drm_panthor_dev_query *dq = (const struct drm_panthor_dev_query *)arg;
+		snprintf(buf, cap, "type=%u size=%u ptr=0x%llx", dq->type, dq->size, (unsigned long long)dq->pointer);
+		break;
+	}
+	case 0x43: {
+		const struct drm_panthor_vm_bind *vb = (const struct drm_panthor_vm_bind *)arg;
+		snprintf(buf, cap, "vm_id=%u flags=0x%x ops=%u", vb->vm_id, vb->flags, vb->ops.count);
+		break;
+	}
+	case 0x45: {
+		const struct drm_panthor_bo_create *bc = (const struct drm_panthor_bo_create *)arg;
+		snprintf(buf, cap, "size=%llu flags=0x%x excl_vm=%u", (unsigned long long)bc->size, bc->flags, bc->exclusive_vm_id);
+		break;
+	}
+	case 0x46: {
+		const struct drm_panthor_bo_mmap_offset *bm = (const struct drm_panthor_bo_mmap_offset *)arg;
+		snprintf(buf, cap, "handle=%u", bm->handle);
+		break;
+	}
+	case 0x49: {
+		const struct drm_panthor_group_submit *gs = (const struct drm_panthor_group_submit *)arg;
+		snprintf(buf, cap, "group=%u queues=%u", gs->group_handle, gs->queue_submits.count);
+		break;
+	}
+	case 0x4E: {
+		const struct drm_panthor_set_user_mmio_offset *su = (const struct drm_panthor_set_user_mmio_offset *)arg;
+		snprintf(buf, cap, "offset=0x%llx", (unsigned long long)su->offset);
+		break;
+	}
+	case 0xBF: {
+		const struct drm_syncobj_create *sc = (const struct drm_syncobj_create *)arg;
+		snprintf(buf, cap, "flags=0x%x", sc->flags);
+		break;
+	}
+	case 0xC0: {
+		const struct drm_syncobj_destroy *sd = (const struct drm_syncobj_destroy *)arg;
+		snprintf(buf, cap, "handle=%u", sd->handle);
+		break;
+	}
+	case 0xC1: case 0xC2: {
+		const struct drm_syncobj_handle *sh = (const struct drm_syncobj_handle *)arg;
+		snprintf(buf, cap, "handle=%u flags=0x%x fd=%d", sh->handle, sh->flags, sh->fd);
+		break;
+	}
+	case 0xC3: {
+		const struct drm_syncobj_wait *sw = (const struct drm_syncobj_wait *)arg;
+		u32 h0 = (sw->handles && sw->count_handles > 0) ? ((const u32 *)(uintptr_t)sw->handles)[0] : 0;
+		snprintf(buf, cap, "count=%u h0=%u flags=0x%x timeout=%lld", sw->count_handles, h0, sw->flags, (long long)sw->timeout_nsec);
+		break;
+	}
+	case 0xCA: {
+		const struct drm_syncobj_timeline_wait *tw = (const struct drm_syncobj_timeline_wait *)arg;
+		u32 h0 = (tw->handles && tw->count_handles > 0) ? ((const u32 *)(uintptr_t)tw->handles)[0] : 0;
+		u64 p0 = (tw->points && tw->count_handles > 0) ? ((const u64 *)(uintptr_t)tw->points)[0] : 0;
+		snprintf(buf, cap, "count=%u h0=%u pt0=%llu flags=0x%x timeout=%lld", tw->count_handles, h0, (unsigned long long)p0, tw->flags, (long long)tw->timeout_nsec);
+		break;
+	}
+	case 0xC4: case 0xC5: {
+		const struct drm_syncobj_array *sa = (const struct drm_syncobj_array *)arg;
+		u32 h0 = (sa->handles && sa->count_handles > 0) ? ((const u32 *)(uintptr_t)sa->handles)[0] : 0;
+		snprintf(buf, cap, "count=%u h0=%u", sa->count_handles, h0);
+		break;
+	}
+	case 0xCB: case 0xCD: {
+		const struct drm_syncobj_timeline_array *ta = (const struct drm_syncobj_timeline_array *)arg;
+		u32 h0 = (ta->handles && ta->count_handles > 0) ? ((const u32 *)(uintptr_t)ta->handles)[0] : 0;
+		snprintf(buf, cap, "count=%u h0=%u flags=0x%x", ta->count_handles, h0, ta->flags);
+		break;
+	}
+	case 0xCC: {
+		const struct drm_syncobj_transfer *tr = (const struct drm_syncobj_transfer *)arg;
+		snprintf(buf, cap, "src=%u@%llu dst=%u@%llu flags=0x%x", tr->src_handle, (unsigned long long)tr->src_point, tr->dst_handle, (unsigned long long)tr->dst_point, tr->flags);
+		break;
+	}
+	case 0xCF: {
+		const struct { __u32 handle; __u32 flags; __u64 point; __s32 fd; __u32 pad; } *ev = (const void *)arg;
+		snprintf(buf, cap, "handle=%u pt=%llu fd=%d flags=0x%x pad=%u", ev->handle, (unsigned long long)ev->point, ev->fd, ev->flags, ev->pad);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg);
+
 int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
+{
+	unsigned int nr = _IOC_NR(req);
+	enum mali_emu_log_cat cat = classify_drm_ioctl_cat(nr);
+	const char *iname = mali_emu_drm_ioctl_name(nr);
+	char pbuf[256];
+	pbuf[0] = '\0';
+	if (mali_emu_log_get_level() >= MALI_EMU_LOG_DEBUG)
+		format_drm_ioctl_params(nr, arg, pbuf, sizeof(pbuf));
+	mali_emu_log_ioctl_enter(cat, fd, nr, iname, "%s", pbuf);
+	int rc = panthor_emu_ioctl_drm_impl(fd, req, arg);
+	int saved_errno = (rc < 0) ? errno : 0;
+	mali_emu_log_ioctl_exit(cat, fd, nr, iname, rc, saved_errno, NULL);
+	if (rc < 0)
+		errno = saved_errno;
+	return rc;
+}
+
+static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 {
 	pthread_mutex_lock(&g_emu.lock);
 	struct emu_file_slot *slot = find_fd_locked(fd);
@@ -365,7 +513,6 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 	g_emu.stats.ioctl_calls++;
 
 	unsigned int nr = _IOC_NR(req);
-	if (getenv("PANTHOR_EMU_DEBUG")) fprintf(stderr, "[ioctl_enter] fd=%d nr=0x%x\n", fd, nr);
 	struct drm_file *filp = &slot->drm_file;
 	struct drm_device *ddev = &g_emu.ptdev->base;
 	int ret = 0;
@@ -421,7 +568,6 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 		struct drm_syncobj_timeline_wait *sw = (struct drm_syncobj_timeline_wait *)arg;
 		g_emu.stats.syncobj_waits++;
 		pthread_mutex_unlock(&g_emu.lock);
-		if (getenv("PANTHOR_EMU_DEBUG")) fprintf(stderr, "[syncobj_wait] timeline count=%u h0=%u pt0=%llu flags=0x%x\n", sw->count_handles, ((const u32 *)(uintptr_t)sw->handles)[0], (unsigned long long)((const u64 *)(uintptr_t)sw->points)[0], sw->flags);
 		ret = ukshim_syncobj_wait(filp, (const u32 *)(uintptr_t)sw->handles,
 					  (const u64 *)(uintptr_t)sw->points,
 					  sw->count_handles, sw->timeout_nsec, sw->flags,
@@ -471,7 +617,7 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 	}
 	if (nr == 0xCF /* DRM_IOCTL_SYNCOBJ_EVENTFD */) {
 		struct { __u32 handle; __u32 flags; __u64 point; __s32 fd; __u32 pad; } *ev = (void *)arg;
-		if (!ev || ev->pad != 0 || (ev->flags & ~(1U << 2)) != 0) {
+		if (!ev || ev->pad != 0 || (ev->flags & ~1U) != 0) {
 			pthread_mutex_unlock(&g_emu.lock);
 			errno = EINVAL;
 			return -1;

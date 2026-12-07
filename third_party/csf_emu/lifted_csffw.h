@@ -275,6 +275,8 @@ void csffw_emu_resume_ring(struct csffw_emu_state *st,
                            uint64_t new_top_end_pc,
                            size_t max_instructions);
 
+void csffw_emu_dump_state(const struct csffw_emu_state *st, const char *reason);
+
 #ifdef __cplusplus
 }
 #endif
