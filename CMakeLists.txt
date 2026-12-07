@@ -61,6 +61,8 @@ add_library(panthor_kernel_lifted STATIC
     ${PANTHOR_DRV_DIR}/panthor_sched.c
     ${PANTHOR_DRV_DIR}/panthor_device.c
     ${PANTHOR_DRV_DIR}/panthor_drv.c
+    ${PANTHOR_DRV_DIR}/panthor_devfreq.c
+    ${PANTHOR_DRV_DIR}/panthor_gem.c
 )
 target_include_directories(panthor_kernel_lifted
     PUBLIC
@@ -278,6 +280,7 @@ foreach(t IN ITEMS
     test_uapi_panthor_prime_dmabuf
     test_uapi_panthor_syncobj_binary
     test_uapi_panthor_syncobj_timeline
+    test_uapi_panthor_gem_devfreq_lifecycle
 )
     add_executable(${t} tests/uapi_coverage/panthor_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE
@@ -300,6 +303,8 @@ foreach(t IN ITEMS
     test_uapi_kbase_csf_tiler_heap
     test_uapi_kbase_kcpu_sync_stream
     test_uapi_kbase_tlstream_prfcnt
+    test_uapi_kbase_sync_event_lifecycle
+    test_uapi_kbase_mgm_mmu_mem_stress
 )
     add_executable(${t} tests/uapi_coverage/mali_kbase_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE

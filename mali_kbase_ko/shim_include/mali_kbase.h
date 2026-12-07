@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <fcntl.h>
 
 #include <gpu/arm/midgard/mali_base_kernel.h>
 #include <gpu/arm/midgard/mali_kbase_mem_flags.h>
@@ -172,6 +173,62 @@ static inline unsigned long hweight64(u64 w) { return (unsigned long)__builtin_p
 static inline unsigned long hweight32(u32 w) { return (unsigned long)__builtin_popcount(w); }
 
 #define CSTD_UNUSED(x) ((void)(x))
+#ifndef BUILD_BUG_ON
+#define BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
+#endif
+#ifndef WRITE_ONCE
+#define WRITE_ONCE(x, val) (*(volatile __typeof__(x) *)&(x) = (val))
+#endif
+#ifndef READ_ONCE
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#endif
+#ifndef THIS_MODULE
+#define THIS_MODULE ((struct module *)0)
+#endif
+#ifndef pr_warn_once
+#define pr_warn_once(fmt, ...) do { (void)(fmt); } while (0)
+#endif
+typedef unsigned int vm_fault_t;
+typedef unsigned long pgprot_t;
+typedef unsigned int gfp_t;
+struct vm_area_struct { unsigned long vm_start, vm_end; };
+struct file_operations { struct module *owner; };
+typedef struct { int dummy; } wait_queue_head_t;
+static inline void init_waitqueue_head(wait_queue_head_t *wq) { if (wq) wq->dummy = 0; }
+static inline void wake_up_interruptible(wait_queue_head_t *wq) { (void)wq; }
+static inline void wake_up_all(wait_queue_head_t *wq) { (void)wq; }
+#ifndef MMA_VIOLATION
+#define MMA_VIOLATION 0
+#endif
+#ifndef PTE_PBHA_SHIFT
+#define PTE_PBHA_SHIFT 59
+#define PTE_PBHA_MASK  (0xFULL << PTE_PBHA_SHIFT)
+#endif
+#ifndef PTE_RES_BIT_MULTI_AS_SHIFT
+#define PTE_RES_BIT_MULTI_AS_SHIFT 63
+#endif
+#ifndef MEMORY_GROUP_MANAGER_NR_GROUPS
+#define MEMORY_GROUP_MANAGER_NR_GROUPS BASE_MEM_GROUP_COUNT
+#endif
+#ifndef CSF_KERNEL_DOORBELL_NR
+#define CSF_KERNEL_DOORBELL_NR 0U
+#endif
+#ifndef KBASE_KTRACE_ADD
+#define KBASE_KTRACE_ADD(kbdev, code, kctx, info) do { (void)(kbdev); (void)(kctx); (void)(info); } while (0)
+#endif
+#ifndef CONFIG_PM
+#define CONFIG_PM 0
+#endif
+struct kbase_mmu_setup {
+	u64 transtab;
+	u64 memattr;
+	u64 transcfg;
+};
+struct kbase_as {
+	int number;
+	struct kbase_mmu_setup current_setup;
+};
+
 #define KBASE_EXPORT_TEST_API(fn)
 #define KBASE_DEBUG_ASSERT(cond) do { (void)(cond); } while (0)
 #define KBASE_REG_CPU_CACHED (1U << 2)
@@ -258,6 +315,12 @@ struct dma_fence {
 };
 
 long dma_fence_default_wait(struct dma_fence *fence, bool intr, long timeout);
+static inline int dma_fence_get_status(struct dma_fence *fence)
+{
+	return fence ? fence->status : 0;
+}
+int anon_inode_getfd(const char *name, const struct file_operations *fops, void *priv, int flags);
+struct dma_fence *sync_file_get_fence(int fd);
 static inline struct dma_fence *dma_fence_get(struct dma_fence *fence)
 {
 	if (fence)
@@ -422,7 +485,16 @@ struct kbase_context {
 			unsigned long in_use[BITS_TO_LONGS(KBASEP_MAX_KCPU_QUEUES)];
 			struct kbase_kcpu_command_queue *array[KBASEP_MAX_KCPU_QUEUES];
 		} kcpu_queues;
+		struct {
+			struct list_head callback_list;
+			struct list_head error_list;
+			spinlock_t lock;
+			atomic_t event_signal_cnt;
+		} event;
 	} csf;
+	wait_queue_head_t event_queue;
+	atomic_t event_count;
+	bool event_closed;
 	struct kbase_cqs_va_map cqs_maps[16];
 	size_t cqs_map_count;
 };
@@ -495,14 +567,41 @@ static inline void msleep(unsigned int ms) { (void)ms; }
 #include <mali_kbase_mem.h>
 
 struct memory_group_manager_device;
+struct memory_group_manager_import_data {
+	int type;
+};
 struct memory_group_manager_ops {
 	struct page *(*mgm_alloc_page)(struct memory_group_manager_device *mgm_dev,
-				       unsigned int group_id, unsigned int gfp_mask,
+				       unsigned int group_id, gfp_t gfp_mask,
 				       unsigned int order);
 	void (*mgm_free_page)(struct memory_group_manager_device *mgm_dev,
 			      unsigned int group_id, struct page *page,
 			      unsigned int order);
+	int (*mgm_get_import_memory_id)(struct memory_group_manager_device *mgm_dev,
+					struct memory_group_manager_import_data *import_data);
+	vm_fault_t (*mgm_vmf_insert_pfn_prot)(struct memory_group_manager_device *mgm_dev,
+					      unsigned int group_id,
+					      struct vm_area_struct *vma,
+					      unsigned long addr, unsigned long pfn,
+					      pgprot_t pgprot);
+	u64 (*mgm_update_gpu_pte)(struct memory_group_manager_device *mgm_dev,
+				  unsigned int group_id, unsigned int pbha_id,
+				  unsigned int pte_flags, int mmu_level, u64 pte);
+	u64 (*mgm_pte_to_original_pte)(struct memory_group_manager_device *mgm_dev,
+				       unsigned int group_id, int mmu_level, u64 pte);
+	bool (*mgm_get_import_memory_cached_access_permitted)(
+		struct memory_group_manager_device *mgm_dev,
+		struct memory_group_manager_import_data *import_data);
 };
+struct page *alloc_pages(gfp_t gfp_mask, unsigned int order);
+void __free_pages(struct page *page, unsigned int order);
+static inline vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *vma,
+					     unsigned long addr, unsigned long pfn,
+					     pgprot_t pgprot)
+{
+	(void)vma; (void)addr; (void)pfn; (void)pgprot;
+	return 0;
+}
 struct memory_group_manager_device {
 	struct memory_group_manager_ops ops;
 	void *data;
@@ -578,7 +677,15 @@ struct kbase_device {
 	unsigned int nr_clocks;
 	struct kbase_gpu_props gpu_props;
 	struct kbase_disjoint_event disjoint_event;
-	struct { atomic_t active_count; } pm;
+	spinlock_t hwaccess_lock;
+	struct {
+		atomic_t active_count;
+		struct {
+			bool db_mirror_interrupt_enabled;
+			bool gpu_sleep_mode_active;
+		} backend;
+	} pm;
+	struct kbase_as as[16];
 	atomic_t live_fence_metadata;
 	u8 l2_size_override;
 	u8 l2_hash_override;
@@ -626,6 +733,30 @@ void kbase_disjoint_state_up(struct kbase_device *kbdev);
 void kbase_disjoint_state_down(struct kbase_device *kbdev);
 void kbase_disjoint_event_potential(struct kbase_device *kbdev);
 u32 kbase_disjoint_event_get(struct kbase_device *kbdev);
+void kbase_csf_ring_doorbell(struct kbase_device *kbdev, int doorbell_nr);
+#ifndef WARN
+#define WARN(cond, fmt, ...) WARN_ON(cond)
+#endif
+enum kbase_csf_event_callback_action {
+	KBASE_CSF_EVENT_CALLBACK_KEEP = 0,
+	KBASE_CSF_EVENT_CALLBACK_REMOVE,
+};
+struct kbase_csf_notification {
+	struct list_head link;
+	struct base_csf_notification data;
+};
+static inline bool kbase_debug_csf_fault_dump_complete(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+	return true;
+}
+static inline void kbase_event_wakeup(struct kbase_context *kctx)
+{
+	if (kctx) {
+		atomic_inc(&kctx->event_count);
+		wake_up_interruptible(&kctx->event_queue);
+	}
+}
 
 static inline u64 kbase_totalram_pages(void)
 {

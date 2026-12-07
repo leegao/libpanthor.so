@@ -323,6 +323,24 @@ static inline void refcount_set(refcount_t *r, unsigned int n) { atomic_set(&r->
 static inline unsigned int refcount_read(const refcount_t *r) { return (unsigned int)atomic_read(&r->refs); }
 static inline void refcount_inc(refcount_t *r) { atomic_inc(&r->refs); }
 static inline bool refcount_dec_and_test(refcount_t *r) { return atomic_dec_return(&r->refs) == 0; }
+static inline bool refcount_dec_not_one(refcount_t *r)
+{
+	int v = atomic_read(&r->refs);
+	while (v > 1) {
+		if (__atomic_compare_exchange_n(&r->refs.counter, &v, v - 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+			return true;
+	}
+	return false;
+}
+static inline bool atomic_add_unless(atomic_t *v, int a, int u)
+{
+	int c = atomic_read(v);
+	while (c != u) {
+		if (__atomic_compare_exchange_n(&v->counter, &c, c + a, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+			return true;
+	}
+	return false;
+}
 static inline bool refcount_inc_not_zero(refcount_t *r) {
 	int old = atomic_read(&r->refs);
 	while (old > 0) {
@@ -478,6 +496,10 @@ static inline void enable_work(struct work_struct *w) { w->disabled = false; }
 #define __GFP_HIGHMEM 0x200U
 #define __GFP_NOWARN 0x400U
 #define GFP_KERNEL_ACCOUNT GFP_KERNEL
+#define GFP_HIGHUSER        GFP_KERNEL
+#define __GFP_RETRY_MAYFAIL 0x10U
+#define __GFP_DIRECT_RECLAIM 0x20U
+#define __GFP_KSWAPD_RECLAIM 0x40U
 
 void *ukshim_kmalloc(size_t size, gfp_t flags);
 void *ukshim_kzalloc(size_t size, gfp_t flags);
@@ -537,6 +559,9 @@ static inline ktime_t ktime_get(void) { return (ktime_t)ukshim_ktime_get_ns(); }
 static inline u64 ktime_get_ns(void) { return ukshim_ktime_get_ns(); }
 static inline ktime_t ktime_add_us(ktime_t kt, u64 usecs) { return kt + (ktime_t)(usecs * 1000ULL); }
 static inline int ktime_compare(ktime_t cmp1, ktime_t cmp2) { return cmp1 < cmp2 ? -1 : (cmp1 > cmp2 ? 1 : 0); }
+static inline ktime_t ktime_add(ktime_t lhs, ktime_t rhs) { return lhs + rhs; }
+static inline ktime_t ktime_sub(ktime_t lhs, ktime_t rhs) { return lhs - rhs; }
+static inline s64 ktime_to_ns(ktime_t kt) { return (s64)kt; }
 static inline void usleep_range(unsigned long min_us, unsigned long max_us) { (void)max_us; if (min_us) usleep((useconds_t)min_us); }
 static inline void udelay(unsigned long us) { if (us) usleep((useconds_t)us); }
 static inline void mdelay(unsigned long ms) { if (ms) usleep((useconds_t)(ms * 1000UL)); }
@@ -709,6 +734,7 @@ struct vm_area_struct {
 	const struct vm_operations_struct *vm_ops;
 	void *vm_private_data;
 	struct file *vm_file;
+	void *vm_mm;
 };
 
 #define check_sub_overflow(a, b, d) __builtin_sub_overflow((a), (b), (d))
@@ -1262,6 +1288,7 @@ typedef unsigned int vm_fault_t;
 
 struct vm_fault {
 	struct vm_area_struct *vma;
+	unsigned int flags;
 	unsigned long address;
 	unsigned long pgoff;
 };
@@ -1296,7 +1323,9 @@ static inline void unmap_mapping_range(void *mapping, loff_t holebegin, loff_t h
 struct inode {
 	void *i_mapping;
 };
+struct address_space { unsigned long flags; };
 struct file {
+	struct address_space *f_mapping;
 	void *private_data;
 	struct inode *f_inode;
 };
@@ -1577,6 +1606,55 @@ static inline int kstrtou32(const char *s, unsigned int base, u32 *res)
 }
 
 #include "linux/cleanup.h"
+
+
+#ifndef VM_FAULT_FALLBACK
+#define VM_FAULT_FALLBACK 0x0010U
+#endif
+#ifndef VM_FAULT_RETRY
+#define VM_FAULT_RETRY    0x0400U
+#endif
+#ifndef FAULT_FLAG_RETRY_NOWAIT
+#define FAULT_FLAG_RETRY_NOWAIT 0x0040U
+#endif
+#ifndef FAULT_FLAG_VMA_LOCK
+#define FAULT_FLAG_VMA_LOCK     0x0400U
+#endif
+#ifndef PMD_ORDER
+#define PMD_ORDER 9
+#endif
+
+static inline bool fault_flag_allow_retry_first(unsigned int flags)
+{
+	(void)flags;
+	return false;
+}
+static inline void vma_end_read(struct vm_area_struct *vma) { (void)vma; }
+static inline void mmap_read_unlock(void *mm) { (void)mm; }
+static inline bool vma_is_cow_mapping(struct vm_area_struct *vma) { (void)vma; return false; }
+static inline pgprot_t vma_get_page_prot(struct vm_area_struct *vma) { (void)vma; return (pgprot_t){0}; }
+static inline void mapping_set_gfp_mask(struct address_space *m, gfp_t mask) { (void)m; (void)mask; }
+
+static inline const char *kstrdup_const(const char *s, gfp_t gfp)
+{
+	if (!s)
+		return NULL;
+	size_t n = strlen(s) + 1;
+	char *p = (char *)kmalloc(n, gfp);
+	if (p)
+		memcpy(p, s, n);
+	return p;
+}
+static inline void kfree_const(const void *x) { kfree(x); }
+static inline const char *str_true_false(bool v) { return v ? "true" : "false"; }
+
+static inline void dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr,
+					   size_t size, enum dma_data_direction dir)
+{
+	(void)dev; (void)addr; (void)size; (void)dir;
+}
+static inline void invalidate_kernel_vmap_range(void *vaddr, int size) { (void)vaddr; (void)size; }
+static inline void flush_kernel_vmap_range(void *vaddr, int size) { (void)vaddr; (void)size; }
 
 #endif /* UKSHIM_BASE_H */
 

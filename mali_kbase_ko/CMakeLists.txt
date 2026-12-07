@@ -13,15 +13,24 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem_pool.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_sync.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_sync_common.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_sync_file.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_native_mgm.c
+    kernel_subset/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_mode_aarch64.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_event.c
+    src/kbase_ko_shim_runtime.c
     src/kbase_ko_gpuprops_backend.c
 )
 target_include_directories(mali_kbase_ko
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/include/uapi
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/mmu
 )
 target_compile_options(mali_kbase_ko PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
@@ -45,4 +54,8 @@ add_test(NAME test_kbase_uapi_audit COMMAND test_kbase_uapi_audit)
 
 add_executable(test_kbase_ko_host_abi tests/test_kbase_ko_host_abi.c)
 target_link_libraries(test_kbase_ko_host_abi PRIVATE mali_kbase_ko)
+target_include_directories(test_kbase_ko_host_abi PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf)
 add_test(NAME test_kbase_ko_host_abi COMMAND test_kbase_ko_host_abi)

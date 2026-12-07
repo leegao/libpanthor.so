@@ -185,11 +185,9 @@ struct page *phys_to_page(phys_addr_t phys)
 	return g_tracked_pages[slot];
 }
 
-static struct page *kbase_ko_mgm_alloc_page(struct memory_group_manager_device *mgm_dev,
-					    unsigned int group_id, unsigned int gfp_mask,
-					    unsigned int order)
+struct page *alloc_pages(gfp_t gfp_mask, unsigned int order)
 {
-	(void)mgm_dev; (void)group_id; (void)gfp_mask;
+	(void)gfp_mask;
 	size_t npages = (size_t)1U << order;
 	struct page *p = (struct page *)calloc(npages, sizeof(*p));
 	if (!p)
@@ -230,11 +228,8 @@ static struct page *kbase_ko_mgm_alloc_page(struct memory_group_manager_device *
 	return p;
 }
 
-static void kbase_ko_mgm_free_page(struct memory_group_manager_device *mgm_dev,
-				   unsigned int group_id, struct page *p,
-				   unsigned int order)
+void __free_pages(struct page *p, unsigned int order)
 {
-	(void)mgm_dev; (void)group_id;
 	if (!p)
 		return;
 	size_t npages = (size_t)1U << order;
@@ -279,12 +274,12 @@ bool is_csf_scheduler_protm_seq_completed(struct kbase_device *kbdev, u32 seq_nu
 bool kbase_mem_is_pmode_deferral_required(struct kbase_device *kbdev) { (void)kbdev; return false; }
 unsigned int kbase_get_timeout_ms(struct kbase_device *kbdev, int selector) { (void)kbdev; (void)selector; return 1000U; }
 
+extern struct memory_group_manager_device kbase_native_mgm_dev;
+
 static void ensure_mgm_init(struct kbase_device *kbdev)
 {
 	if (!kbdev->mgm_dev) {
-		kbdev->default_mgm_dev.ops.mgm_alloc_page = kbase_ko_mgm_alloc_page;
-		kbdev->default_mgm_dev.ops.mgm_free_page = kbase_ko_mgm_free_page;
-		kbdev->mgm_dev = &kbdev->default_mgm_dev;
+		kbdev->mgm_dev = &kbase_native_mgm_dev;
 	}
 }
 
@@ -360,19 +355,7 @@ long dma_fence_default_wait(struct dma_fence *fence, bool intr, long timeout)
 	return fence->status != 0 ? (timeout > 0 ? timeout : 1) : 0;
 }
 
-void kbase_sync_fence_info_get(struct dma_fence *fence, struct kbase_sync_fence_info *info)
-{
-	if (!info)
-		return;
-	memset(info, 0, sizeof(*info));
-	info->fence = fence;
-	if (!fence)
-		return;
-	info->status = fence->status;
-	if (fence->ops && fence->ops->get_timeline_name)
-		snprintf(info->name, sizeof(info->name), "%s",
-			 fence->ops->get_timeline_name(fence));
-}
+/* kbase_sync_fence_info_get now provided by unmodified mali_kbase_sync_file.c */
 
 void *kbase_phy_alloc_mapping_get(struct kbase_context *kctx, u64 gpu_addr,
 				  struct kbase_vmap_struct **mapping)

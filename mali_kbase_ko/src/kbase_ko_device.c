@@ -15,6 +15,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
+int kbase_sync_fence_stream_create(const char *name, int *const out_fd);
+int kbase_sync_fence_validate(int fd);
 #include <sys/eventfd.h>
 
 #define LOCAL_PAGE_SIZE  4096ULL
@@ -800,9 +802,12 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case 0x18: /* KBASE_IOCTL_STREAM_CREATE */ {
-		if (!arg) { ret = -EINVAL; break; }
-		int sfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-		ret = (sfd >= 0) ? sfd : -errno;
+		const struct kbase_ioctl_stream_create *sc =
+			(const struct kbase_ioctl_stream_create *)arg;
+		if (!sc) { ret = -EINVAL; break; }
+		int sfd = -1;
+		int err = kbase_sync_fence_stream_create(sc->name[0] ? sc->name : "mali_stream", &sfd);
+		ret = (err == 0) ? sfd : err;
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_EVENT_SIGNAL): {
@@ -827,8 +832,8 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	case _IOC_NR(KBASE_IOCTL_FENCE_VALIDATE): {
 		const struct kbase_ioctl_fence_validate *fv =
 			(const struct kbase_ioctl_fence_validate *)arg;
-		struct stat st;
-		if (!fv || fv->fd < 0 || fstat(fv->fd, &st) != 0) { ret = -EINVAL; break; }
+		if (!fv) { ret = -EINVAL; break; }
+		ret = kbase_sync_fence_validate(fv->fd);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_DISJOINT_QUERY): {

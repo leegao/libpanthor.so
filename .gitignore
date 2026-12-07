@@ -72,3 +72,4 @@ predownloaded/
 third_party/prebuilts/vulkan_panfrost/
 archive-libpanthor.zip*
 third_party/prebuilts/ddk_r54p3_vulkan_icd/
+*.pyc

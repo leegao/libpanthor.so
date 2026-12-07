@@ -55,6 +55,7 @@ int main(void)
 	CHECK(panthor_hw_l2_power_on(ptdev) == 0);
 
 	/* 2. Unmodified panthor_mmu_pt_cache_init + panthor_mmu_init */
+	CHECK(panthor_gem_shrinker_init(ptdev) == 0);
 	CHECK(panthor_mmu_pt_cache_init() == 0);
 	CHECK(panthor_mmu_init(ptdev) == 0);
 
@@ -142,6 +143,7 @@ int main(void)
 	panthor_vm_put(user_vm);
 	panthor_fw_unplug(ptdev);
 	panthor_mmu_unplug(ptdev);
+	panthor_gem_shrinker_unplug(ptdev);
 	panthor_mmu_pt_cache_fini();
 	destroy_workqueue(ptdev->reset.wq);
 	free(ptdev);

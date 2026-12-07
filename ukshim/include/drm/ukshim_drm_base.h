@@ -177,6 +177,8 @@ static inline int drmm_add_action_or_reset(struct drm_device *dev,
 #define drm_warn(drm, fmt, ...)  fprintf(stderr, "[drm WARN] " fmt "\n", ##__VA_ARGS__)
 #define drm_info_once(drm, fmt, ...) drm_info(drm, fmt, ##__VA_ARGS__)
 #define drm_info(drm, fmt, ...)  fprintf(stderr, "[drm INFO] " fmt "\n", ##__VA_ARGS__)
+#define DRM_DEV_ERROR(dev, fmt, ...) fprintf(stderr, "[drm ERR] " fmt, ##__VA_ARGS__)
+#define DRM_DEV_INFO(dev, fmt, ...)  fprintf(stderr, "[drm INFO] " fmt, ##__VA_ARGS__)
 #define drm_dbg(drm, fmt, ...)   do { (void)(drm); } while (0)
 #define drm_WARN_ON(drm, cond)   ({ (void)(drm); WARN_ON(cond); })
 #define drm_WARN_ON_ONCE(drm, cond) ({ (void)(drm); WARN_ON_ONCE(cond); })
@@ -198,14 +200,35 @@ static inline void drm_gem_lru_init(struct drm_gem_lru *lru)
 
 #include <linux/kref.h>
 #include <linux/dma-resv.h>
+#include <linux/dma-buf.h>
+#include <linux/shrinker.h>
 
 struct sg_table;
 struct drm_vma_offset_node {
 	u64 vm_offset;
 };
 
+enum drm_gem_object_status {
+	DRM_GEM_OBJECT_RESIDENT  = BIT(0),
+	DRM_GEM_OBJECT_PURGEABLE = BIT(1),
+	DRM_GEM_OBJECT_ACTIVE    = BIT(2),
+};
+
 struct drm_gem_object_funcs {
 	void (*free)(struct drm_gem_object *obj);
+	int (*open)(struct drm_gem_object *obj, struct drm_file *file);
+	void (*close)(struct drm_gem_object *obj, struct drm_file *file);
+	void (*print_info)(struct drm_printer *p, unsigned int indent,
+			   const struct drm_gem_object *obj);
+	struct dma_buf *(*export)(struct drm_gem_object *obj, int flags);
+	int (*pin)(struct drm_gem_object *obj);
+	void (*unpin)(struct drm_gem_object *obj);
+	struct sg_table *(*get_sg_table)(struct drm_gem_object *obj);
+	int (*vmap)(struct drm_gem_object *obj, struct iosys_map *map);
+	void (*vunmap)(struct drm_gem_object *obj, struct iosys_map *map);
+	int (*mmap)(struct drm_gem_object *obj, struct vm_area_struct *vma);
+	enum drm_gem_object_status (*status)(struct drm_gem_object *obj);
+	const struct vm_operations_struct *vm_ops;
 };
 
 struct drm_gem_object {
@@ -217,6 +240,12 @@ struct drm_gem_object {
 	struct dma_resv _resv;
 	u64 mmap_offset;
 	void *ukshim_backing;
+	unsigned int handle_count;
+	struct file *filp;
+	struct file _filp;
+	struct address_space _mapping;
+	struct dma_buf *dma_buf;
+	struct dma_buf_attachment *import_attach;
 	struct drm_vma_offset_node vma_node;
 	struct {
 		struct list_head list;
@@ -270,6 +299,8 @@ static inline void drm_gem_private_object_init(struct drm_device *dev,
 	kref_init(&obj->refcount);
 	dma_resv_init(&obj->_resv);
 	obj->resv = &obj->_resv;
+	obj->_filp.f_mapping = &obj->_mapping;
+	obj->filp = &obj->_filp;
 	drm_gem_gpuva_init(obj);
 }
 
@@ -375,4 +406,106 @@ static inline int drm_gem_prime_fd_to_handle(struct drm_device *dev, struct drm_
 	return -ENOSYS;
 }
 
+
+#define drm_dbg_driver(drm, fmt, ...) do { (void)(drm); } while (0)
+#define drm_printf_indent(p, indent, fmt, ...) do { (void)(p); (void)(indent); } while (0)
+
+static inline struct device *drm_dev_dma_dev(struct drm_device *dev)
+{
+	return dev ? dev->dev : NULL;
+}
+
+static inline int drm_gem_huge_mnt_create(struct drm_device *dev, const char *value)
+{
+	(void)dev; (void)value;
+	return 0;
+}
+
+static inline void *drm_gem_get_huge_mnt(struct drm_device *dev)
+{
+	(void)dev;
+	return NULL;
+}
+
+static inline void drm_gem_lru_move_tail(struct drm_gem_lru *lru, struct drm_gem_object *obj)
+{
+	(void)lru; (void)obj;
+}
+
+static inline void drm_gem_lru_remove(struct drm_gem_object *obj)
+{
+	(void)obj;
+}
+
+static inline void drm_vma_node_unmap(struct drm_vma_offset_node *node,
+				      struct address_space *file_mapping)
+{
+	(void)node; (void)file_mapping;
+}
+
+static inline void drm_gem_vm_open(struct vm_area_struct *vma) { (void)vma; }
+
+static inline void dma_sync_sgtable_for_cpu(struct device *dev, struct sg_table *sgt,
+					    enum dma_data_direction dir)
+{
+	(void)dev; (void)sgt; (void)dir;
+}
+
+static inline void drm_prime_gem_destroy(struct drm_gem_object *obj, struct sg_table *sg)
+{
+	(void)obj; (void)sg;
+}
+
+static inline int drm_gem_map_attach(struct dma_buf *dma_buf, struct dma_buf_attachment *attach)
+{
+	(void)dma_buf; (void)attach;
+	return 0;
+}
+
+static inline void drm_gem_map_detach(struct dma_buf *dma_buf, struct dma_buf_attachment *attach)
+{
+	(void)dma_buf; (void)attach;
+}
+
+static inline struct sg_table *drm_gem_map_dma_buf(struct dma_buf_attachment *attach,
+						   enum dma_data_direction dir)
+{
+	(void)attach; (void)dir;
+	return ERR_PTR(-ENOTSUPP);
+}
+
+static inline void drm_gem_unmap_dma_buf(struct dma_buf_attachment *attach,
+					 struct sg_table *sgt,
+					 enum dma_data_direction dir)
+{
+	(void)attach; (void)sgt; (void)dir;
+}
+
+static inline void drm_gem_dmabuf_release(struct dma_buf *dma_buf) { (void)dma_buf; }
+static inline int drm_gem_dmabuf_mmap(struct dma_buf *dma_buf, struct vm_area_struct *vma)
+{
+	(void)dma_buf; (void)vma;
+	return -ENOTSUPP;
+}
+static inline int drm_gem_dmabuf_vmap(struct dma_buf *dma_buf, struct iosys_map *map)
+{
+	(void)dma_buf; (void)map;
+	return -ENOTSUPP;
+}
+static inline void drm_gem_dmabuf_vunmap(struct dma_buf *dma_buf, struct iosys_map *map)
+{
+	(void)dma_buf; (void)map;
+}
+static inline struct dma_buf *drm_gem_dmabuf_export(struct drm_device *dev,
+						    struct dma_buf_export_info *exp_info)
+{
+	(void)dev; (void)exp_info;
+	return ERR_PTR(-ENOTSUPP);
+}
+static inline struct drm_gem_object *drm_gem_prime_import(struct drm_device *dev,
+							  struct dma_buf *dma_buf)
+{
+	(void)dev; (void)dma_buf;
+	return ERR_PTR(-ENOTSUPP);
+}
 #endif /* UKSHIM_DRM_BASE_H */

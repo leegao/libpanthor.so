@@ -385,6 +385,7 @@ int drm_gem_handle_create(struct drm_file *filp, struct drm_gem_object *obj, u32
 	int ret = xa_alloc(&filp->object_idr, &id, obj, XA_LIMIT(1, U32_MAX), GFP_KERNEL);
 	if (ret)
 		return ret;
+	obj->handle_count++;
 	drm_gem_object_get(obj);
 	*handlep = id;
 	return 0;
@@ -397,6 +398,8 @@ int drm_gem_handle_delete(struct drm_file *filp, u32 handle)
 	struct drm_gem_object *obj = (struct drm_gem_object *)xa_erase(&filp->object_idr, handle);
 	if (!obj)
 		return -EINVAL;
+	if (obj->handle_count > 0)
+		obj->handle_count--;
 	drm_gem_object_put(obj);
 	return 0;
 }
