@@ -17,6 +17,11 @@
 #include <sys/stat.h>
 int kbase_sync_fence_stream_create(const char *name, int *const out_fd);
 int kbase_sync_fence_validate(int fd);
+void kbase_ko_get_cpu_gpu_timeinfo_from_upstream(void *kbdev_opaque,
+						 uint64_t *out_cycle_counter,
+						 uint64_t *out_timestamp,
+						 uint64_t *out_sec,
+						 uint32_t *out_nsec);
 #include <sys/eventfd.h>
 
 #define LOCAL_PAGE_SIZE  4096ULL
@@ -696,11 +701,13 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		union kbase_ioctl_get_cpu_gpu_timeinfo *ti =
 			(union kbase_ioctl_get_cpu_gpu_timeinfo *)arg;
 		if (!ti) { ret = -EINVAL; break; }
-		uint64_t ns = dev->abi.os.monotonic_ns ? dev->abi.os.monotonic_ns(dev->abi.ctx) : 0;
-		ti->out.sec = ns / 1000000000ULL;
-		ti->out.nsec = (uint32_t)(ns % 1000000000ULL);
-		ti->out.timestamp = (ns * 24ULL) / 1000ULL;
-		ti->out.cycle_counter = ns;
+		uint64_t cc = 0, ts_gpu = 0, sec = 0;
+		uint32_t nsec = 0;
+		kbase_ko_get_cpu_gpu_timeinfo_from_upstream(dev->kbdev, &cc, &ts_gpu, &sec, &nsec);
+		ti->out.sec = sec;
+		ti->out.nsec = nsec;
+		ti->out.timestamp = ts_gpu;
+		ti->out.cycle_counter = cc;
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_MEM_ALLOC): {
@@ -1339,6 +1346,9 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		}
 		if (!found) { ret = -EINVAL; break; }
 		uint64_t req_addr = fo->in.gpu_addr;
+		uint64_t req_size = fo->in.size;
+		uint64_t r_end = found->gpu_va + (uint64_t)found->va_pages * LOCAL_PAGE_SIZE;
+		if (req_size > r_end - req_addr) { ret = -EINVAL; break; }
 		fo->out.start = found->gpu_va;
 		fo->out.offset = req_addr - found->gpu_va;
 		break;

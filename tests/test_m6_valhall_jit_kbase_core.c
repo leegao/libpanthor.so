@@ -15,6 +15,10 @@
 #include "valhall_exec.h"
 #include "valhall_to_spirv.h"
 
+static const char *m6_drv_name(struct dma_fence *f) { (void)f; return "m6"; }
+static const char *m6_tl_name(struct dma_fence *f) { (void)f; return "m6_tl"; }
+
+
 #define CHECK(cond) do { \
 	if (!(cond)) { \
 		fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); \
@@ -241,7 +245,7 @@ static void test_m6_3_wsi_compositor_sync_loop(void)
 	drm_syncobj_put(present_so);
 
 	/* 1. Client attaches unsignaled GPU render fence to render_so */
-	static const struct dma_fence_ops ops = { 0 };
+	static const struct dma_fence_ops ops = { .get_driver_name = m6_drv_name, .get_timeline_name = m6_tl_name };
 	spinlock_t lock;
 	spin_lock_init(&lock);
 	struct dma_fence *gpu_fence = (struct dma_fence *)calloc(1, sizeof(*gpu_fence));

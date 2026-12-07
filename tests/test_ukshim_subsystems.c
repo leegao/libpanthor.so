@@ -83,6 +83,13 @@ static int test_xarray(void)
 	return 0;
 }
 
+static const char *test_fence_driver_name(struct dma_fence *f) { (void)f; return "test_drv"; }
+static const char *test_fence_timeline_name(struct dma_fence *f) { (void)f; return "test_tl"; }
+static const struct dma_fence_ops test_fence_ops = {
+	.get_driver_name = test_fence_driver_name,
+	.get_timeline_name = test_fence_timeline_name,
+};
+
 static int test_dma_fence_and_sched(void)
 {
 	spinlock_t lock;
@@ -90,7 +97,7 @@ static int test_dma_fence_and_sched(void)
 
 	struct dma_fence *f = (struct dma_fence *)kzalloc(sizeof(*f), GFP_KERNEL);
 	CHECK(f != NULL);
-	dma_fence_init(f, NULL, &lock, dma_fence_context_alloc(1), 1, 0);
+	dma_fence_init(f, &test_fence_ops, &lock, dma_fence_context_alloc(1), 1, 0);
 	CHECK(!dma_fence_is_signaled(f));
 
 	struct test_fence_cb_wrap cbw;
@@ -98,7 +105,7 @@ static int test_dma_fence_and_sched(void)
 	CHECK(dma_fence_add_callback(f, &cbw.cb, test_fence_cb_fn) == 0);
 	CHECK(cbw.fired == 0);
 
-	CHECK(dma_fence_signal(f) == 0);
+	dma_fence_signal(f);
 	CHECK(dma_fence_is_signaled(f));
 	CHECK(cbw.fired == 1);
 	CHECK(dma_fence_wait_timeout(f, false, 10) > 0);

@@ -304,6 +304,7 @@ typedef struct { volatile s64 counter; } atomic64_t;
 typedef struct { atomic_t refs; } refcount_t;
 
 #define ATOMIC_INIT(i) { (i) }
+#define ATOMIC64_INIT(i) { (i) }
 static inline int atomic_read(const atomic_t *v) { return __atomic_load_n(&v->counter, __ATOMIC_RELAXED); }
 static inline void atomic_set(atomic_t *v, int i) { __atomic_store_n(&v->counter, i, __ATOMIC_RELAXED); }
 static inline int atomic_inc_return(atomic_t *v) { return __atomic_add_fetch(&v->counter, 1, __ATOMIC_SEQ_CST); }
@@ -318,6 +319,7 @@ static inline int atomic_cmpxchg(atomic_t *v, int old, int new_val) {
 static inline s64 atomic64_read(const atomic64_t *v) { return __atomic_load_n(&v->counter, __ATOMIC_RELAXED); }
 static inline void atomic64_set(atomic64_t *v, s64 i) { __atomic_store_n(&v->counter, i, __ATOMIC_RELAXED); }
 static inline s64 atomic64_inc_return(atomic64_t *v) { return __atomic_add_fetch(&v->counter, 1, __ATOMIC_SEQ_CST); }
+static inline s64 atomic64_fetch_add(s64 i, atomic64_t *v) { return __atomic_fetch_add(&v->counter, i, __ATOMIC_SEQ_CST); }
 
 static inline void refcount_set(refcount_t *r, unsigned int n) { atomic_set(&r->refs, (int)n); }
 static inline unsigned int refcount_read(const refcount_t *r) { return (unsigned int)atomic_read(&r->refs); }
@@ -895,69 +897,8 @@ static inline void ww_acquire_init(struct ww_acquire_ctx *ctx, struct ww_class *
 static inline void ww_acquire_done(struct ww_acquire_ctx *ctx) { (void)ctx; }
 static inline void ww_acquire_fini(struct ww_acquire_ctx *ctx) { (void)ctx; }
 
-enum dma_resv_usage {
-	DMA_RESV_USAGE_KERNEL = 0,
-	DMA_RESV_USAGE_WRITE = 1,
-	DMA_RESV_USAGE_READ = 2,
-	DMA_RESV_USAGE_BOOKKEEP = 3,
-};
-
 struct dma_fence;
-struct dma_resv {
-	struct ww_mutex lock;
-};
-extern struct ww_class reservation_ww_class;
-
-static inline void dma_resv_init(struct dma_resv *obj)
-{
-	mutex_init(&obj->lock.base);
-	obj->lock.ctx = NULL;
-}
-static inline void dma_resv_fini(struct dma_resv *obj)
-{
-	mutex_destroy(&obj->lock.base);
-}
-static inline int dma_resv_lock(struct dma_resv *obj, struct ww_acquire_ctx *ctx)
-{
-	if (ctx && obj->lock.ctx == ctx)
-		return -EALREADY;
-	mutex_lock(&obj->lock.base);
-	obj->lock.ctx = ctx;
-	return 0;
-}
-static inline int dma_resv_lock_interruptible(struct dma_resv *obj, struct ww_acquire_ctx *ctx)
-{
-	return dma_resv_lock(obj, ctx);
-}
-static inline void dma_resv_lock_slow(struct dma_resv *obj, struct ww_acquire_ctx *ctx)
-{
-	(void)dma_resv_lock(obj, ctx);
-}
-static inline int dma_resv_lock_slow_interruptible(struct dma_resv *obj, struct ww_acquire_ctx *ctx)
-{
-	return dma_resv_lock(obj, ctx);
-}
-static inline void dma_resv_unlock(struct dma_resv *obj)
-{
-	obj->lock.ctx = NULL;
-	mutex_unlock(&obj->lock.base);
-}
-static inline bool dma_resv_is_locked(struct dma_resv *obj)
-{
-	(void)obj;
-	return true;
-}
-#define dma_resv_assert_held(obj) do { (void)(obj); } while (0)
-static inline int dma_resv_reserve_fences(struct dma_resv *obj, unsigned int num_fences)
-{
-	(void)obj; (void)num_fences;
-	return 0;
-}
-static inline void dma_resv_add_fence(struct dma_resv *obj, struct dma_fence *fence,
-				      enum dma_resv_usage usage)
-{
-	(void)obj; (void)fence; (void)usage;
-}
+struct dma_resv;
 
 static inline void *krealloc(const void *p, size_t new_size, gfp_t flags)
 {
@@ -1098,19 +1039,35 @@ static inline struct folio *virt_to_folio(const void *va)
 #define VM_MAP 0x00000004UL
 #define PAGE_KERNEL ((pgprot_t)0)
 
+#define TASK_RUNNING          0x0000U
+#define TASK_INTERRUPTIBLE    0x0001U
+#define TASK_UNINTERRUPTIBLE  0x0002U
+#define TASK_NORMAL           (TASK_INTERRUPTIBLE | TASK_UNINTERRUPTIBLE)
+#ifndef BITS_PER_TYPE
+#define BITS_PER_TYPE(type)   (sizeof(type) * 8U)
+#endif
+
 struct task_struct {
 	char comm[TASK_COMM_LEN];
 	pid_t pid;
 	pid_t tgid;
 	struct task_struct *group_leader;
+	pthread_mutex_t sched_mtx;
+	pthread_cond_t sched_cv;
+	unsigned int state;
+	int woken;
+	int initialized;
 };
-static inline struct task_struct *ukshim_current(void)
-{
-	static __thread struct task_struct t = { .comm = "panthor_emu", .pid = 1, .tgid = 1, .group_leader = NULL };
-	if (!t.group_leader) t.group_leader = &t;
-	return &t;
-}
+struct task_struct *ukshim_current(void);
+void ukshim_set_current_state(unsigned int state);
+int wake_up_process(struct task_struct *tsk);
+int wake_up_state(struct task_struct *tsk, unsigned int state);
+long schedule_timeout(long timeout);
+static inline struct task_struct *get_task_struct(struct task_struct *t) { return t; }
+static inline void put_task_struct(struct task_struct *t) { (void)t; }
 #define current ukshim_current()
+#define set_current_state(state_value) ukshim_set_current_state(state_value)
+#define __set_current_state(state_value) ukshim_set_current_state(state_value)
 
 struct kmem_cache;
 struct kmem_cache *kmem_cache_create(const char *name, unsigned int size,
@@ -1125,6 +1082,9 @@ static inline void *kmem_cache_zalloc(struct kmem_cache *s, gfp_t gfp)
 }
 
 
+#ifndef HZ
+#define HZ 1000
+#endif
 #define MAX_SCHEDULE_TIMEOUT LONG_MAX
 #define WQ_UNBOUND (1U << 1)
 #define WQ_HIGHPRI (1U << 4)
@@ -1155,7 +1115,7 @@ static inline bool flush_work(struct work_struct *work) { (void)work; return fal
 
 /* Complete inline helpers for unmodified panthor_mmu.c, panthor_fw.c, panthor_heap.c */
 #define const_ilog2(n) ilog2(n)
-#define kzalloc_objs(obj, nr, ...) ((typeof(&(obj)))kcalloc((nr), sizeof(obj), GFP_KERNEL))
+#define kzalloc_objs(obj, nr, ...) kcalloc((nr), sizeof(obj), GFP_KERNEL)
 #define kmemleak_ignore(ptr) do { (void)(ptr); } while (0)
 #define TASK_SIZE_OF(tsk) ((void)(tsk), (1ULL << 48))
 #define min_not_zero(x, y) ({ typeof(x) __x = (x); typeof(y) __y = (y); __x == 0 ? __y : (__y == 0 ? __x : min(__x, __y)); })
@@ -1218,8 +1178,6 @@ static inline bool disable_delayed_work_sync(struct delayed_work *dwork)
 	return false;
 }
 
-static inline bool dma_fence_begin_signalling(void) { return false; }
-static inline void dma_fence_end_signalling(bool cookie) { (void)cookie; }
 
 static inline struct folio *page_folio(const struct page *pg)
 {
@@ -1655,6 +1613,227 @@ static inline void dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr,
 }
 static inline void invalidate_kernel_vmap_range(void *vaddr, int size) { (void)vaddr; (void)size; }
 static inline void flush_kernel_vmap_range(void *vaddr, int size) { (void)vaddr; (void)size; }
+
+
+#ifndef __counted_by
+#define __counted_by(x)
+#endif
+#ifndef __bitwise
+#define __bitwise
+#endif
+#ifndef __must_hold
+#define __must_hold(x)
+#endif
+#ifndef __releases
+#define __releases(x)
+#endif
+#ifndef __acquires
+#define __acquires(x)
+#endif
+#ifndef __kernel_long_t
+typedef long __kernel_long_t;
+#define __kernel_long_t __kernel_long_t
+#endif
+#ifndef __kernel_ulong_t
+typedef unsigned long __kernel_ulong_t;
+#define __kernel_ulong_t __kernel_ulong_t
+#endif
+#ifndef BITS_TO_LONGS
+#define BITS_TO_LONGS(nr) DIV_ROUND_UP(nr, BITS_PER_LONG)
+#endif
+#ifndef _UKSHIM_CALLBACK_HEAD_DEFINED
+#define _UKSHIM_CALLBACK_HEAD_DEFINED
+struct callback_head {
+	struct callback_head *next;
+	void (*func)(struct callback_head *head);
+};
+#define rcu_head callback_head
+typedef void (*rcu_callback_t)(struct rcu_head *head);
+static inline void call_rcu(struct rcu_head *head, rcu_callback_t func)
+{
+	if (func)
+		func(head);
+}
+#endif
+
+
+#ifndef RCU_INIT_POINTER
+#define RCU_INIT_POINTER(p, v) do { (p) = (v); } while (0)
+#endif
+#ifndef rcu_dereference_check
+#define rcu_dereference_check(p, c) ((void)(c), (p))
+#endif
+#ifndef spin_lock_irq
+#define spin_lock_irq(l) spin_lock(l)
+#define spin_unlock_irq(l) spin_unlock(l)
+#define spin_lock_bh(l) spin_lock(l)
+#define spin_unlock_bh(l) spin_unlock(l)
+#endif
+#ifndef kmem_cache_alloc_lru
+struct list_lru;
+static inline void *kmem_cache_alloc_lru(struct kmem_cache *s, struct list_lru *lru, gfp_t gfp)
+{
+	(void)lru;
+	return kmem_cache_zalloc(s, gfp);
+}
+#endif
+#ifndef _UKSHIM_XARRAY_BITMAP_HELPERS
+#define _UKSHIM_XARRAY_BITMAP_HELPERS
+static inline bool __test_and_set_bit(unsigned long nr, volatile unsigned long *addr)
+{
+	unsigned long mask = 1UL << (nr % BITS_PER_LONG);
+	volatile unsigned long *p = addr + (nr / BITS_PER_LONG);
+	unsigned long old = *p;
+	*p = old | mask;
+	return (old & mask) != 0;
+}
+static inline bool __test_and_clear_bit(unsigned long nr, volatile unsigned long *addr)
+{
+	unsigned long mask = 1UL << (nr % BITS_PER_LONG);
+	volatile unsigned long *p = addr + (nr / BITS_PER_LONG);
+	unsigned long old = *p;
+	*p = old & ~mask;
+	return (old & mask) != 0;
+}
+static inline void bitmap_fill(unsigned long *dst, unsigned int nbits)
+{
+	unsigned int nlongs = BITS_TO_LONGS(nbits);
+	for (unsigned int i = 0; i < nlongs; i++)
+		dst[i] = ~0UL;
+}
+static inline void bitmap_clear(unsigned long *map, unsigned int start, int len)
+{
+	for (int i = 0; i < len; i++)
+		clear_bit((unsigned long)(start + (unsigned int)i), map);
+}
+static inline bool bitmap_empty(const unsigned long *src, unsigned int nbits)
+{
+	unsigned int full = nbits / BITS_PER_LONG;
+	unsigned int rem = nbits % BITS_PER_LONG;
+	for (unsigned int i = 0; i < full; i++) {
+		if (src[i])
+			return false;
+	}
+	if (rem) {
+		unsigned long mask = (1UL << rem) - 1UL;
+		if (src[full] & mask)
+			return false;
+	}
+	return true;
+}
+static inline unsigned long find_next_bit(const unsigned long *addr, unsigned long size,
+					  unsigned long offset)
+{
+	for (unsigned long i = offset; i < size; i++) {
+		if (test_bit(i, addr))
+			return i;
+	}
+	return size;
+}
+#endif
+
+
+#ifndef struct_size
+#define struct_size(p, member, count) (sizeof(*(p)) + sizeof((p)->member[0]) * (size_t)(count))
+#endif
+#ifndef kmalloc_size_roundup
+static inline size_t kmalloc_size_roundup(size_t size) { return size; }
+#endif
+
+
+#ifndef rcu_access_pointer
+#define rcu_access_pointer(p) (p)
+#endif
+#ifndef rcu_pointer_handoff
+#define rcu_pointer_handoff(p) (p)
+#endif
+#ifndef rcu_replace_pointer
+#define rcu_replace_pointer(rcu_ptr, ptr, c) ({ typeof(rcu_ptr) __old = (rcu_ptr); (void)(c); (rcu_ptr) = (ptr); __old; })
+#endif
+#ifndef cpu_relax
+#define cpu_relax() do { __asm__ __volatile__("" ::: "memory"); } while (0)
+#endif
+#ifndef lockdep_is_held
+#define lockdep_is_held(l) (1)
+#endif
+#ifndef lockdep_assert_held
+#define lockdep_assert_held(l) do { (void)(l); } while (0)
+#endif
+#ifndef krealloc_array
+static inline void *krealloc_array(void *p, size_t new_n, size_t new_size, gfp_t flags)
+{
+	return krealloc(p, new_n * new_size, flags);
+}
+#endif
+
+
+#ifndef kzalloc_flex
+#define kzalloc_flex(obj, member, count, ...) kzalloc(sizeof(obj) + sizeof((obj).member[0]) * (size_t)(count), GFP_KERNEL)
+#endif
+#ifndef cmpxchg
+#define cmpxchg(ptr, old, new_val) ({ \
+	typeof(*(ptr)) __old = (old); \
+	__atomic_compare_exchange_n((ptr), &__old, (new_val), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+	__old; })
+#endif
+#ifndef atomic_read_acquire
+static inline int atomic_read_acquire(const atomic_t *v)
+{
+	return __atomic_load_n(&v->counter, __ATOMIC_ACQUIRE);
+}
+#endif
+#ifndef _UKSHIM_ROUNDUP_POW2
+#define _UKSHIM_ROUNDUP_POW2
+static inline unsigned long roundup_pow_of_two(unsigned long n)
+{
+	if (n <= 1UL)
+		return 1UL;
+	return 1UL << (BITS_PER_LONG - (unsigned int)__builtin_clzl(n - 1UL));
+}
+#endif
+
+
+#ifndef EXPORT_TRACEPOINT_SYMBOL
+#define EXPORT_TRACEPOINT_SYMBOL(name)
+#endif
+#ifndef _UKSHIM_LOCK_CLASS_KEY_DEFINED
+#define _UKSHIM_LOCK_CLASS_KEY_DEFINED
+struct lock_class_key { int dummy; };
+#define lockdep_set_class(l, k) do { (void)(l); (void)(k); } while (0)
+#endif
+#ifndef _UKSHIM_LIST_REPLACE_DEFINED
+#define _UKSHIM_LIST_REPLACE_DEFINED
+static inline void list_replace(struct list_head *old, struct list_head *new_head)
+{
+	new_head->next = old->next;
+	new_head->next->prev = new_head;
+	new_head->prev = old->prev;
+	new_head->prev->next = new_head;
+}
+#endif
+
+
+#ifndef kmalloc_objs
+#define kmalloc_objs(obj, nr, ...) kmalloc_array((nr), sizeof(obj), GFP_KERNEL)
+#endif
+#ifndef ns_to_ktime
+static inline ktime_t ns_to_ktime(u64 ns) { return (ktime_t)ns; }
+#endif
+#ifndef ktime_after
+static inline bool ktime_after(const ktime_t cmp1, const ktime_t cmp2) { return cmp1 > cmp2; }
+#endif
+
+
+#ifndef subsys_initcall
+#define subsys_initcall(fn) \
+	__attribute__((constructor)) static void __ukshim_subsys_init_##fn(void) { (void)fn(); }
+#endif
+#ifndef unrcu_pointer
+#define unrcu_pointer(p) (p)
+#endif
+#ifndef RCU_INITIALIZER
+#define RCU_INITIALIZER(p) (p)
+#endif
 
 #endif /* UKSHIM_BASE_H */
 

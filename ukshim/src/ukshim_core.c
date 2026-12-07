@@ -234,7 +234,6 @@ const char *panthor_exception_name(struct panthor_device *ptdev, u32 code)
 	return "PANTHOR_EXCEPTION";
 }
 
-struct ww_class reservation_ww_class = { .name = "reservation_ww_class" };
 
 #include "drm/ukshim_drm_base.h"
 void ukshim_drm_gem_object_free(struct kref *kref)
@@ -390,4 +389,124 @@ bool ukshim_queue_work(struct workqueue_struct *wq, struct work_struct *w)
 	}
 	pthread_mutex_unlock(&g_wq_lock);
 	return true;
+}
+
+
+#include <linux/xarray.h>
+
+struct kmem_cache *radix_tree_node_cachep = NULL;
+
+__attribute__((constructor))
+static void ukshim_radix_tree_cache_init(void)
+{
+	if (!radix_tree_node_cachep) {
+		radix_tree_node_cachep = kmem_cache_create(
+			"radix_tree_node", (unsigned int)sizeof(struct xa_node),
+			0, 0, NULL);
+	}
+}
+
+void radix_tree_node_rcu_free(struct rcu_head *head)
+{
+	struct xa_node *node = container_of(head, struct xa_node, rcu_head);
+	kmem_cache_free(radix_tree_node_cachep, node);
+}
+
+
+struct task_struct *ukshim_current(void)
+{
+	static __thread struct task_struct t = {
+		.comm = "panthor_emu",
+		.pid = 1,
+		.tgid = 1,
+		.group_leader = NULL,
+		.state = TASK_RUNNING,
+		.woken = 0,
+		.initialized = 0,
+	};
+	if (!t.initialized) {
+		pthread_mutex_init(&t.sched_mtx, NULL);
+		pthread_cond_init(&t.sched_cv, NULL);
+		t.group_leader = &t;
+		t.initialized = 1;
+	}
+	return &t;
+}
+
+void ukshim_set_current_state(unsigned int state)
+{
+	struct task_struct *t = ukshim_current();
+	pthread_mutex_lock(&t->sched_mtx);
+	t->state = state;
+	if (state == TASK_RUNNING)
+		t->woken = 0;
+	pthread_mutex_unlock(&t->sched_mtx);
+}
+
+int wake_up_process(struct task_struct *tsk)
+{
+	if (!tsk)
+		return 0;
+	pthread_mutex_lock(&tsk->sched_mtx);
+	tsk->woken = 1;
+	tsk->state = TASK_RUNNING;
+	pthread_cond_signal(&tsk->sched_cv);
+	pthread_mutex_unlock(&tsk->sched_mtx);
+	return 1;
+}
+
+int wake_up_state(struct task_struct *tsk, unsigned int state)
+{
+	(void)state;
+	return wake_up_process(tsk);
+}
+
+long schedule_timeout(long timeout)
+{
+	struct task_struct *t = ukshim_current();
+	if (timeout <= 0) {
+		ukshim_set_current_state(TASK_RUNNING);
+		return 0;
+	}
+	pthread_mutex_lock(&t->sched_mtx);
+	if (t->woken || t->state == TASK_RUNNING) {
+		t->woken = 0;
+		t->state = TASK_RUNNING;
+		pthread_mutex_unlock(&t->sched_mtx);
+		return timeout;
+	}
+	if (timeout == MAX_SCHEDULE_TIMEOUT) {
+		while (!t->woken && t->state != TASK_RUNNING)
+			pthread_cond_wait(&t->sched_cv, &t->sched_mtx);
+		t->woken = 0;
+		t->state = TASK_RUNNING;
+		pthread_mutex_unlock(&t->sched_mtx);
+		return MAX_SCHEDULE_TIMEOUT;
+	}
+	struct timespec now, end;
+	clock_gettime(CLOCK_REALTIME, &now);
+	uint64_t ns = (uint64_t)timeout * (1000000000ULL / (uint64_t)HZ);
+	end.tv_sec = now.tv_sec + (time_t)(ns / 1000000000ULL);
+	end.tv_nsec = now.tv_nsec + (long)(ns % 1000000000ULL);
+	if (end.tv_nsec >= 1000000000L) {
+		end.tv_sec += 1;
+		end.tv_nsec -= 1000000000L;
+	}
+	int rc = 0;
+	while (!t->woken && t->state != TASK_RUNNING && rc != ETIMEDOUT)
+		rc = pthread_cond_timedwait(&t->sched_cv, &t->sched_mtx, &end);
+	bool was_woken = t->woken || t->state == TASK_RUNNING;
+	t->woken = 0;
+	t->state = TASK_RUNNING;
+	pthread_mutex_unlock(&t->sched_mtx);
+	if (!was_woken && rc == ETIMEDOUT)
+		return 0;
+	struct timespec after;
+	clock_gettime(CLOCK_REALTIME, &after);
+	int64_t rem_ns = ((int64_t)end.tv_sec - (int64_t)after.tv_sec) * 1000000000LL +
+			 ((int64_t)end.tv_nsec - (int64_t)after.tv_nsec);
+	if (rem_ns <= 0)
+		return 1;
+	long rem_jiffies = (long)((uint64_t)rem_ns / (1000000000ULL / (uint64_t)HZ));
+	return rem_jiffies > 0 ? rem_jiffies : 1;
 }

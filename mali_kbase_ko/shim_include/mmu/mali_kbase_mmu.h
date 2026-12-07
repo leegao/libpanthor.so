@@ -38,14 +38,6 @@
 #define AS_MEMATTR_INDEX_WRITE_ALLOC         4
 #define AS_MEMATTR_INDEX_OUTER_WA            5
 
-#define KBASE_REG_GPU_RD      (1UL << 8)
-#define KBASE_REG_GPU_WR      (1UL << 9)
-#define KBASE_REG_GPU_NX      (1UL << 10)
-#define KBASE_REG_SHARE_BOTH  (1UL << 11)
-#define KBASE_REG_SHARE_IN    (1UL << 12)
-#define KBASE_REG_MEMATTR_MASK (0x7UL << 13)
-#define KBASE_REG_MEMATTR_INDEX(idx) (((unsigned long)(idx) & 0x7UL) << 13)
-#define KBASE_REG_MEMATTR_VALUE(flags) (((flags) & KBASE_REG_MEMATTR_MASK) >> 13)
 
 struct kbase_mmu_table {
 	phys_addr_t pgd;

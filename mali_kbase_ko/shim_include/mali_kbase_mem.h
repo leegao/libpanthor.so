@@ -225,6 +225,6 @@ void kbase_csf_scheduler_pages_defer_ctrl_drop_pool(struct kbase_mem_pool *pool,
 u32 kbase_csf_scheduler_get_protm_seq_num(struct kbase_device *kbdev);
 bool is_csf_scheduler_protm_seq_completed(struct kbase_device *kbdev, u32 seq_num);
 bool kbase_mem_is_pmode_deferral_required(struct kbase_device *kbdev);
-unsigned int kbase_get_timeout_ms(struct kbase_device *kbdev, int selector);
+unsigned int kbase_get_timeout_ms(struct kbase_device *kbdev, enum kbase_timeout_selector selector);
 
 #endif

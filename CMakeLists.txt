@@ -36,18 +36,32 @@ target_include_directories(panthor_host_runtime
 target_compile_options(panthor_host_runtime PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
 )
-target_link_libraries(panthor_host_runtime PUBLIC pthread ${CMAKE_DL_LIBS} valhall2spirv)
+add_library(ukshim_rbtree STATIC
+    ${PANTHOR_KERNEL_ROOT}/lib/rbtree.c
+)
+target_include_directories(ukshim_rbtree PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include
+    ${PANTHOR_KERNEL_ROOT}/include
+)
+target_compile_options(ukshim_rbtree PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
+)
+target_link_libraries(panthor_host_runtime PUBLIC pthread ${CMAKE_DL_LIBS} valhall2spirv ukshim_rbtree)
 
 # Target 2: Unmodified upstream kernel & DRM C sources compiled for x86-64 userspace
 add_library(panthor_kernel_lifted STATIC
     ukshim/src/ukshim_core.c
-    ukshim/src/ukshim_xarray.c
-    ukshim/src/ukshim_dma_fence.c
+    kernel_subset/lib/xarray.c
+    kernel_subset/drivers/dma-buf/dma-fence.c
+    kernel_subset/drivers/dma-buf/dma-resv.c
+    kernel_subset/drivers/dma-buf/dma-fence-array.c
+    kernel_subset/drivers/dma-buf/dma-fence-chain.c
+    kernel_subset/drivers/dma-buf/dma-fence-unwrap.c
     ukshim/src/ukshim_drm_sched.c
     ukshim/src/ukshim_drm_gem.c
     ukshim/src/ukshim_drm_syncobj.c
     ukshim/src/ukshim_panthor_glue.c
-    ${PANTHOR_KERNEL_ROOT}/lib/rbtree.c
     ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_mm.c
     ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_exec.c
     ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_gpuvm.c
@@ -281,6 +295,7 @@ foreach(t IN ITEMS
     test_uapi_panthor_syncobj_binary
     test_uapi_panthor_syncobj_timeline
     test_uapi_panthor_gem_devfreq_lifecycle
+    test_uapi_panthor_xarray_dma_resv
 )
     add_executable(${t} tests/uapi_coverage/panthor_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE
@@ -305,6 +320,7 @@ foreach(t IN ITEMS
     test_uapi_kbase_tlstream_prfcnt
     test_uapi_kbase_sync_event_lifecycle
     test_uapi_kbase_mgm_mmu_mem_stress
+    test_uapi_kbase_timeinfo_regtrack
 )
     add_executable(${t} tests/uapi_coverage/mali_kbase_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE

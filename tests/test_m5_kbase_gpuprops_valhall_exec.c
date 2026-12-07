@@ -18,6 +18,10 @@
 #include <gpu/arm/midgard/mali_gpu_props.h>
 #include <gpu/arm/midgard/mali_kbase_ioctl.h>
 
+static const char *m5_drv_name(struct dma_fence *f) { (void)f; return "m5"; }
+static const char *m5_tl_name(struct dma_fence *f) { (void)f; return "m5_tl"; }
+
+
 #define CHECK(cond) do { \
 	if (!(cond)) { \
 		fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); \
@@ -291,7 +295,7 @@ static void test_m5_3_syncobj_eventfd(void)
 	/* WAIT_AVAILABLE (flags=1) on future point 10 fires as soon as fence is submitted */
 	CHECK(ukshim_syncobj_eventfd(&filp, handle, 10, efd, 1U) == 0);
 	CHECK(poll(&pfd, 1, 0) == 0);
-	static const struct dma_fence_ops dummy_ops = { 0 };
+	static const struct dma_fence_ops dummy_ops = { .get_driver_name = m5_drv_name, .get_timeline_name = m5_tl_name };
 	spinlock_t f_lock;
 	spin_lock_init(&f_lock);
 	struct dma_fence *unsig = (struct dma_fence *)calloc(1, sizeof(*unsig));

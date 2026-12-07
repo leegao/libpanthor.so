@@ -18,6 +18,12 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_native_mgm.c
     kernel_subset/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_mode_aarch64.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_event.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_heap_context_alloc.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_util.c
+    kernel_subset/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_time.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_reg_track.c
+    kernel_subset/drivers/gpu/arm/midgard/context/mali_kbase_context.c
+    kernel_subset/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_csf.c
     src/kbase_ko_shim_runtime.c
     src/kbase_ko_gpuprops_backend.c
 )
@@ -31,6 +37,7 @@ target_include_directories(mali_kbase_ko
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/mmu
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/context
 )
 target_compile_options(mali_kbase_ko PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers

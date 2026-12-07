@@ -1,3 +1,4 @@
+#include <linux/seq_file.h>
 #include <mali_kbase.h>
 #include <mali_kbase_gpuprops.h>
 #include <mali_kbase_mem.h>
@@ -272,7 +273,7 @@ void kbase_csf_scheduler_pages_defer_ctrl_drop_pool(struct kbase_mem_pool *pool,
 u32 kbase_csf_scheduler_get_protm_seq_num(struct kbase_device *kbdev) { (void)kbdev; return 0; }
 bool is_csf_scheduler_protm_seq_completed(struct kbase_device *kbdev, u32 seq_num) { (void)kbdev; (void)seq_num; return true; }
 bool kbase_mem_is_pmode_deferral_required(struct kbase_device *kbdev) { (void)kbdev; return false; }
-unsigned int kbase_get_timeout_ms(struct kbase_device *kbdev, int selector) { (void)kbdev; (void)selector; return 1000U; }
+/* kbase_get_timeout_ms now provided by unmodified backend/gpu/mali_kbase_time.c */
 
 extern struct memory_group_manager_device kbase_native_mgm_dev;
 
@@ -347,7 +348,7 @@ int kbase_ko_kbdev_verify_mem_pool_group(void *kbdev_opaque,
 #include <mali_kbase_csf_util.h>
 #include <mali_kbase_csf_sync.h>
 
-long dma_fence_default_wait(struct dma_fence *fence, bool intr, long timeout)
+__attribute__((weak)) long dma_fence_default_wait(struct dma_fence *fence, bool intr, long timeout)
 {
 	(void)intr;
 	if (!fence)
@@ -478,12 +479,15 @@ int kbase_ko_kbdev_verify_fence_and_csf_sync(void *kbdev_opaque,
 	set_bit(1, kctx.csf.kcpu_queues.in_use);
 	kctx.csf.kcpu_queues.array[1] = &kq;
 
-	struct kbasep_printer kcpu_pr = {
-		.buf = kcpu_dump_out, .cap = kcpu_dump_cap, .len = 0
+	struct seq_file kcpu_sf = {
+		.private = NULL, .buf = kcpu_dump_out, .size = kcpu_dump_cap, .count = 0
 	};
 	if (kcpu_dump_out && kcpu_dump_cap > 0)
 		kcpu_dump_out[0] = '\0';
-	int rc = kbasep_csf_sync_kcpu_dump_print(&kctx, &kcpu_pr);
+	struct kbasep_printer *kcpu_pr = kbasep_printer_file_init(&kcpu_sf);
+	int rc = kcpu_pr ? kbasep_csf_sync_kcpu_dump_print(&kctx, kcpu_pr) : -ENOMEM;
+	if (kcpu_pr)
+		kbasep_printer_term(kcpu_pr);
 	if (rc != 0)
 		return rc;
 
@@ -529,12 +533,15 @@ int kbase_ko_kbdev_verify_fence_and_csf_sync(void *kbdev_opaque,
 	kbdev->csf.global_iface.group_num = 1;
 	kbdev->csf.scheduler.csg_slots[0].resident_group = &grp;
 
-	struct kbasep_printer gpu_pr = {
-		.buf = gpu_dump_out, .cap = gpu_dump_cap, .len = 0
+	struct seq_file gpu_sf = {
+		.private = NULL, .buf = gpu_dump_out, .size = gpu_dump_cap, .count = 0
 	};
 	if (gpu_dump_out && gpu_dump_cap > 0)
 		gpu_dump_out[0] = '\0';
-	rc = kbasep_csf_sync_gpu_dump_print(&kctx, &gpu_pr);
+	struct kbasep_printer *gpu_pr = kbasep_printer_file_init(&gpu_sf);
+	rc = gpu_pr ? kbasep_csf_sync_gpu_dump_print(&kctx, gpu_pr) : -ENOMEM;
+	if (gpu_pr)
+		kbasep_printer_term(gpu_pr);
 	kbdev->csf.scheduler.csg_slots[0].resident_group = NULL;
 	kbdev->csf.global_iface.group_num = 0;
 	if (rc != 0)
