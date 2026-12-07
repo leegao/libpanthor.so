@@ -12,13 +12,17 @@ set(CSF_EMU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/csf_emu")
 
 # Target 1: Pure userspace host runtime + Virtual GPU + Lifted CSF FW (csf_emu)
 # Strictly isolated from kernel_subset/include to avoid glibc/kernel header collisions.
+# Standalone valhall2spirv subproject (override VALHALL2SPIRV_DIR to drop in an external repo)
+set(VALHALL2SPIRV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/valhall2spirv" CACHE PATH
+    "Path to valhall2spirv subproject")
+add_subdirectory("${VALHALL2SPIRV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/valhall2spirv")
+
 add_library(panthor_host_runtime STATIC
     ukshim/src/ukshim_phys_arena.c
     src/panthor_vgpu.c
     ${CSF_EMU_DIR}/lifted_csffw.c
     ${CSF_EMU_DIR}/csffw_dump.c
     ${CSF_EMU_DIR}/valhall_exec.c
-    ${CSF_EMU_DIR}/valhall_to_spirv.c
 )
 target_include_directories(panthor_host_runtime
     PUBLIC
@@ -29,7 +33,7 @@ target_include_directories(panthor_host_runtime
 target_compile_options(panthor_host_runtime PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
 )
-target_link_libraries(panthor_host_runtime PUBLIC pthread)
+target_link_libraries(panthor_host_runtime PUBLIC pthread ${CMAKE_DL_LIBS} valhall2spirv)
 
 # Target 2: Unmodified upstream kernel & DRM C sources compiled for x86-64 userspace
 add_library(panthor_kernel_lifted STATIC
@@ -186,3 +190,9 @@ add_executable(test_m6_valhall_jit_kbase_core
 )
 target_link_libraries(test_m6_valhall_jit_kbase_core PRIVATE mali_kbase_ko panthor_kernel_lifted panthor_host_runtime)
 add_test(NAME test_m6_valhall_jit_kbase_core COMMAND test_m6_valhall_jit_kbase_core)
+
+add_executable(test_m7_subproject_fp32_gfx_kbase
+    tests/test_m7_subproject_fp32_gfx_kbase.c
+)
+target_link_libraries(test_m7_subproject_fp32_gfx_kbase PRIVATE mali_kbase_ko panthor_kernel_lifted panthor_host_runtime m)
+add_test(NAME test_m7_subproject_fp32_gfx_kbase COMMAND test_m7_subproject_fp32_gfx_kbase)

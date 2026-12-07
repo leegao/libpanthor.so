@@ -15,6 +15,7 @@
 #define SPV_OP_MEMBER_DECORATE  72U
 #define SPV_OP_TYPE_VOID        19U
 #define SPV_OP_TYPE_INT         21U
+#define SPV_OP_TYPE_FLOAT       22U
 #define SPV_OP_TYPE_VECTOR      23U
 #define SPV_OP_TYPE_RUNTIME_ARR 29U
 #define SPV_OP_TYPE_STRUCT      30U
@@ -27,9 +28,13 @@
 #define SPV_OP_LOAD             61U
 #define SPV_OP_STORE            62U
 #define SPV_OP_ACCESS_CHAIN     65U
+#define SPV_OP_BITCAST          124U
 #define SPV_OP_IADD             128U
+#define SPV_OP_FADD             129U
 #define SPV_OP_ISUB             130U
+#define SPV_OP_FSUB             131U
 #define SPV_OP_IMUL             132U
+#define SPV_OP_FMUL             133U
 #define SPV_OP_SHIFT_RIGHT_LOG  194U
 #define SPV_OP_SHIFT_LEFT_LOG   196U
 #define SPV_OP_BITWISE_OR       197U
@@ -39,6 +44,18 @@
 #define SPV_OP_RETURN           253U
 
 #define SPV_WORD(op, count) ((((uint32_t)(count)) << 16) | ((uint32_t)(op) & 0xFFFFU))
+
+static valhall_to_spirv_translate_fn g_custom_backend = NULL;
+
+void valhall_to_spirv_set_backend(valhall_to_spirv_translate_fn fn)
+{
+	g_custom_backend = fn;
+}
+
+const char *valhall_to_spirv_backend_name(void)
+{
+	return g_custom_backend ? "external-callback" : "builtin-valhall2spirv-v1";
+}
 
 struct spv_buf {
 	uint32_t *data;
@@ -104,7 +121,7 @@ static void spv_emit6(struct spv_buf *b, uint32_t op, uint32_t a, uint32_t c, ui
 	spv_push(b, f);
 }
 
-/* Fixed SPIR-V IDs for the standard compute preamble */
+/* Fixed SPIR-V IDs for the standard compute preamble (uint + float32) */
 enum {
 	ID_MAIN             = 1,
 	ID_GL_GID_VAR       = 2,
@@ -115,16 +132,17 @@ enum {
 	ID_VOID             = 7,
 	ID_FN_VOID          = 8,
 	ID_UINT             = 9,
-	ID_V3UINT           = 10,
-	ID_PTR_INPUT_V3UINT = 11,
-	ID_PTR_INPUT_UINT   = 12,
-	ID_PTR_UNIFORM_BUF  = 13,
-	ID_PTR_UNIFORM_UINT = 14,
-	ID_CONST_0          = 15,
-	ID_ENTRY_LABEL      = 16,
-	ID_GID_PTR          = 17,
-	ID_GID_VAL          = 18,
-	ID_FIRST_DYNAMIC    = 19,
+	ID_FLOAT            = 10,
+	ID_V3UINT           = 11,
+	ID_PTR_INPUT_V3UINT = 12,
+	ID_PTR_INPUT_UINT   = 13,
+	ID_PTR_UNIFORM_BUF  = 14,
+	ID_PTR_UNIFORM_UINT = 15,
+	ID_CONST_0          = 16,
+	ID_ENTRY_LABEL      = 17,
+	ID_GID_PTR          = 18,
+	ID_GID_VAL          = 19,
+	ID_FIRST_DYNAMIC    = 20,
 };
 
 #define MAX_DYN_CONSTS 64U
@@ -151,10 +169,10 @@ static uint32_t intern_u32_const(struct const_entry *pool, uint32_t *pool_len,
 	return id;
 }
 
-int valhall_to_spirv_translate(const uint8_t *valhall_code,
-			       size_t max_bytes,
-			       uint32_t num_buffers,
-			       struct valhall_to_spirv_result *out)
+static int builtin_valhall_to_spirv_translate(const uint8_t *valhall_code,
+					      size_t max_bytes,
+					      uint32_t num_buffers,
+					      struct valhall_to_spirv_result *out)
 {
 	if (!valhall_code || max_bytes < 8 || !out)
 		return -EINVAL;
@@ -163,19 +181,17 @@ int valhall_to_spirv_translate(const uint8_t *valhall_code,
 	bool two_bufs = (num_buffers >= 2U);
 	uint32_t out_buf_var = two_bufs ? ID_BUF1_VAR : ID_BUF0_VAR;
 
-	/* Translate body into a temporary buffer so constants can be emitted before OpFunction */
 	struct spv_buf body = { 0 };
 	struct const_entry consts[MAX_DYN_CONSTS];
 	uint32_t const_count = 0;
 	uint32_t next_id = ID_FIRST_DYNAMIC;
 
-	/* SSA register file r0..r63 initialized to ID_CONST_0 (r0 defaults to gid_val) */
+	/* All 64 Valhall registers carry 32-bit raw words typed as ID_UINT in SPIR-V */
 	uint32_t reg_ssa[64];
 	for (int i = 0; i < 64; i++)
 		reg_ssa[i] = ID_CONST_0;
 	reg_ssa[0] = ID_GID_VAL;
 
-	/* Preamble inside %main: load gl_GlobalInvocationID.x */
 	spv_emit2(&body, SPV_OP_LABEL, ID_ENTRY_LABEL);
 	spv_emit5(&body, SPV_OP_ACCESS_CHAIN, ID_PTR_INPUT_UINT, ID_GID_PTR,
 		  ID_GL_GID_VAR, ID_CONST_0);
@@ -220,7 +236,8 @@ int valhall_to_spirv_translate(const uint8_t *valhall_code,
 			saw_store = true;
 			break;
 		}
-		case VH_OP_MOV_IMM_I32: {
+		case VH_OP_MOV_IMM_I32:
+		case VH_OP_MOV_F32: {
 			uint32_t imm32 = (uint32_t)(w & 0xFFFFFFFFU);
 			reg_ssa[dst] = intern_u32_const(consts, &const_count, &next_id, imm32);
 			translated++;
@@ -257,6 +274,40 @@ int valhall_to_spirv_translate(const uint8_t *valhall_code,
 			translated++;
 			break;
 		}
+		case VH_OP_FADD_F32:
+		case VH_OP_FSUB_F32:
+		case VH_OP_FMUL_F32: {
+			uint32_t f0 = next_id++;
+			uint32_t f1 = next_id++;
+			uint32_t fr = next_id++;
+			uint32_t ur = next_id++;
+			uint32_t spv_op = (op == VH_OP_FADD_F32) ? SPV_OP_FADD :
+					  (op == VH_OP_FSUB_F32) ? SPV_OP_FSUB : SPV_OP_FMUL;
+			spv_emit4(&body, SPV_OP_BITCAST, ID_FLOAT, f0, reg_ssa[src0]);
+			spv_emit4(&body, SPV_OP_BITCAST, ID_FLOAT, f1, reg_ssa[src1]);
+			spv_emit5(&body, spv_op, ID_FLOAT, fr, f0, f1);
+			spv_emit4(&body, SPV_OP_BITCAST, ID_UINT, ur, fr);
+			reg_ssa[dst] = ur;
+			translated++;
+			break;
+		}
+		case VH_OP_FMA_F32: {
+			uint32_t f0 = next_id++;
+			uint32_t f1 = next_id++;
+			uint32_t f2 = next_id++;
+			uint32_t fm = next_id++;
+			uint32_t fa = next_id++;
+			uint32_t ur = next_id++;
+			spv_emit4(&body, SPV_OP_BITCAST, ID_FLOAT, f0, reg_ssa[src0]);
+			spv_emit4(&body, SPV_OP_BITCAST, ID_FLOAT, f1, reg_ssa[src1]);
+			spv_emit4(&body, SPV_OP_BITCAST, ID_FLOAT, f2, reg_ssa[src2]);
+			spv_emit5(&body, SPV_OP_FMUL, ID_FLOAT, fm, f0, f1);
+			spv_emit5(&body, SPV_OP_FADD, ID_FLOAT, fa, fm, f2);
+			spv_emit4(&body, SPV_OP_BITCAST, ID_UINT, ur, fa);
+			reg_ssa[dst] = ur;
+			translated++;
+			break;
+		}
 		case VH_OP_IADD_IMM_I32:
 		case VH_OP_IMUL_IMM_I32: {
 			uint32_t imm16 = (uint32_t)((w >> 8) & 0xFFFFU);
@@ -284,59 +335,53 @@ int valhall_to_spirv_translate(const uint8_t *valhall_code,
 	spv_push(&body, SPV_WORD(SPV_OP_RETURN, 1));
 	spv_push(&body, SPV_WORD(SPV_OP_FUNCTION_END, 1));
 
-	/* Assemble final SPIR-V 1.0 module */
 	struct spv_buf mod = { 0 };
 	spv_push(&mod, SPV_MAGIC);
 	spv_push(&mod, SPV_VERSION_1_0);
-	spv_push(&mod, 0x00070000U); /* generator */
-	spv_push(&mod, next_id);     /* bound */
-	spv_push(&mod, 0U);          /* schema */
+	spv_push(&mod, 0x00070000U);
+	spv_push(&mod, next_id);
+	spv_push(&mod, 0U);
 
-	/* Capability, MemoryModel, EntryPoint, ExecutionMode */
 	spv_emit2(&mod, SPV_OP_CAPABILITY, 1U /* Shader */);
 	spv_emit3(&mod, SPV_OP_MEMORY_MODEL, 0U /* Logical */, 1U /* GLSL450 */);
-	/* OpEntryPoint GLCompute(5) %main "main\0\0\0\0" %gl_gid */
 	spv_push(&mod, SPV_WORD(SPV_OP_ENTRY_POINT, 6));
 	spv_push(&mod, 5U /* GLCompute */);
 	spv_push(&mod, ID_MAIN);
 	spv_push(&mod, 0x6E69616DU /* "main" */);
-	spv_push(&mod, 0x00000000U /* NUL pad */);
+	spv_push(&mod, 0x00000000U);
 	spv_push(&mod, ID_GL_GID_VAR);
-	/* OpExecutionMode %main LocalSize(17) 1 1 1 */
 	spv_emit6(&mod, SPV_OP_EXECUTION_MODE, ID_MAIN, 17U, 1U, 1U, 1U);
 
-	/* Decorations */
-	spv_emit4(&mod, SPV_OP_DECORATE, ID_GL_GID_VAR, 11U /* BuiltIn */, 28U /* GlobalInvocationId */);
-	spv_emit4(&mod, SPV_OP_DECORATE, ID_RUNTIME_ARR_UINT, 6U /* ArrayStride */, 4U);
-	spv_emit5(&mod, SPV_OP_MEMBER_DECORATE, ID_BUF_STRUCT, 0U, 35U /* Offset */, 0U);
-	spv_emit3(&mod, SPV_OP_DECORATE, ID_BUF_STRUCT, 3U /* BufferBlock */);
-	spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF0_VAR, 34U /* DescriptorSet */, 0U);
-	spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF0_VAR, 33U /* Binding */, 0U);
+	spv_emit4(&mod, SPV_OP_DECORATE, ID_GL_GID_VAR, 11U, 28U);
+	spv_emit4(&mod, SPV_OP_DECORATE, ID_RUNTIME_ARR_UINT, 6U, 4U);
+	spv_emit5(&mod, SPV_OP_MEMBER_DECORATE, ID_BUF_STRUCT, 0U, 35U, 0U);
+	spv_emit3(&mod, SPV_OP_DECORATE, ID_BUF_STRUCT, 3U);
+	spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF0_VAR, 34U, 0U);
+	spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF0_VAR, 33U, 0U);
 	if (two_bufs) {
-		spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF1_VAR, 34U /* DescriptorSet */, 0U);
-		spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF1_VAR, 33U /* Binding */, 1U);
+		spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF1_VAR, 34U, 0U);
+		spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF1_VAR, 33U, 1U);
 	}
 
-	/* Types & Variables */
 	spv_emit2(&mod, SPV_OP_TYPE_VOID, ID_VOID);
 	spv_emit3(&mod, SPV_OP_TYPE_FUNCTION, ID_FN_VOID, ID_VOID);
 	spv_emit4(&mod, SPV_OP_TYPE_INT, ID_UINT, 32U, 0U);
+	spv_emit3(&mod, SPV_OP_TYPE_FLOAT, ID_FLOAT, 32U);
 	spv_emit4(&mod, SPV_OP_TYPE_VECTOR, ID_V3UINT, ID_UINT, 3U);
-	spv_emit4(&mod, SPV_OP_TYPE_POINTER, ID_PTR_INPUT_V3UINT, 1U /* Input */, ID_V3UINT);
-	spv_emit4(&mod, SPV_OP_VARIABLE, ID_PTR_INPUT_V3UINT, ID_GL_GID_VAR, 1U /* Input */);
+	spv_emit4(&mod, SPV_OP_TYPE_POINTER, ID_PTR_INPUT_V3UINT, 1U, ID_V3UINT);
+	spv_emit4(&mod, SPV_OP_VARIABLE, ID_PTR_INPUT_V3UINT, ID_GL_GID_VAR, 1U);
 	spv_emit4(&mod, SPV_OP_CONSTANT, ID_UINT, ID_CONST_0, 0U);
 	for (uint32_t i = 0; i < const_count; i++)
 		spv_emit4(&mod, SPV_OP_CONSTANT, ID_UINT, consts[i].id, consts[i].val);
-	spv_emit4(&mod, SPV_OP_TYPE_POINTER, ID_PTR_INPUT_UINT, 1U /* Input */, ID_UINT);
+	spv_emit4(&mod, SPV_OP_TYPE_POINTER, ID_PTR_INPUT_UINT, 1U, ID_UINT);
 	spv_emit3(&mod, SPV_OP_TYPE_RUNTIME_ARR, ID_RUNTIME_ARR_UINT, ID_UINT);
 	spv_emit3(&mod, SPV_OP_TYPE_STRUCT, ID_BUF_STRUCT, ID_RUNTIME_ARR_UINT);
-	spv_emit4(&mod, SPV_OP_TYPE_POINTER, ID_PTR_UNIFORM_BUF, 2U /* Uniform */, ID_BUF_STRUCT);
-	spv_emit4(&mod, SPV_OP_VARIABLE, ID_PTR_UNIFORM_BUF, ID_BUF0_VAR, 2U /* Uniform */);
+	spv_emit4(&mod, SPV_OP_TYPE_POINTER, ID_PTR_UNIFORM_BUF, 2U, ID_BUF_STRUCT);
+	spv_emit4(&mod, SPV_OP_VARIABLE, ID_PTR_UNIFORM_BUF, ID_BUF0_VAR, 2U);
 	if (two_bufs)
-		spv_emit4(&mod, SPV_OP_VARIABLE, ID_PTR_UNIFORM_BUF, ID_BUF1_VAR, 2U /* Uniform */);
-	spv_emit4(&mod, SPV_OP_TYPE_POINTER, ID_PTR_UNIFORM_UINT, 2U /* Uniform */, ID_UINT);
+		spv_emit4(&mod, SPV_OP_VARIABLE, ID_PTR_UNIFORM_BUF, ID_BUF1_VAR, 2U);
+	spv_emit4(&mod, SPV_OP_TYPE_POINTER, ID_PTR_UNIFORM_UINT, 2U, ID_UINT);
 
-	/* Function header + body */
 	spv_emit5(&mod, SPV_OP_FUNCTION, ID_VOID, ID_MAIN, 0U, ID_FN_VOID);
 	for (size_t i = 0; i < body.len; i++)
 		spv_push(&mod, body.data[i]);
@@ -351,6 +396,16 @@ int valhall_to_spirv_translate(const uint8_t *valhall_code,
 	out->translated_insns = translated;
 	out->saw_store = saw_store;
 	return 0;
+}
+
+int valhall_to_spirv_translate(const uint8_t *valhall_code,
+			       size_t max_bytes,
+			       uint32_t num_buffers,
+			       struct valhall_to_spirv_result *out)
+{
+	if (g_custom_backend)
+		return g_custom_backend(valhall_code, max_bytes, num_buffers, out);
+	return builtin_valhall_to_spirv_translate(valhall_code, max_bytes, num_buffers, out);
 }
 
 void valhall_to_spirv_free(struct valhall_to_spirv_result *res)

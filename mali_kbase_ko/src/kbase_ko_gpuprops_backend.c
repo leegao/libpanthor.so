@@ -1,5 +1,7 @@
 #include <mali_kbase.h>
 #include <mali_kbase_gpuprops.h>
+#include <mali_kbase_mem.h>
+#include <mali_kbase_mem_pool_group.h>
 #include <mali_kbase_gpuprops_private_types.h>
 #include <mali_kbase_hwaccess_gpuprops.h>
 
@@ -160,4 +162,59 @@ void kbase_ko_kbdev_get_hw_mask_counts(void *kbdev_opaque,
 	}
 	if (out_feature_bits) *out_feature_bits = fc;
 	if (out_issue_bits) *out_issue_bits = ic;
+}
+
+/* Lightweight backing ops for unmodified upstream mali_kbase_mem_pool_group.c */
+int kbase_mem_pool_init(struct kbase_mem_pool *pool, size_t max_size,
+			size_t order, int group_id, struct kbase_device *kbdev)
+{
+	if (!pool || !kbdev)
+		return -EINVAL;
+	memset(pool, 0, sizeof(*pool));
+	pool->kbdev = kbdev;
+	pool->max_size = max_size;
+	pool->order = (uint8_t)order;
+	pool->group_id = (uint8_t)group_id;
+	pool->initialized = true;
+	return 0;
+}
+
+void kbase_mem_pool_mark_dying(struct kbase_mem_pool *pool)
+{
+	if (pool)
+		pool->dying = true;
+}
+
+void kbase_mem_pool_term(struct kbase_mem_pool *pool)
+{
+	if (pool)
+		pool->initialized = false;
+}
+
+int kbase_ko_kbdev_verify_mem_pool_group(void *kbdev_opaque,
+					 uint32_t *out_small_inited,
+					 uint32_t *out_large_inited)
+{
+	struct kbase_device *kbdev = (struct kbase_device *)kbdev_opaque;
+	if (!kbdev)
+		return -EINVAL;
+	struct kbase_mem_pool_group grp;
+	memset(&grp, 0, sizeof(grp));
+	int err = kbase_mem_pool_group_init(&grp, kbdev, 4096U, 64U, NULL);
+	if (err != 0)
+		return err;
+	uint32_t si = 0, li = 0;
+	for (int i = 0; i < MEMORY_GROUP_MANAGER_NR_GROUPS; i++) {
+		if (grp.small[i].initialized && grp.small[i].max_size == 4096U) si++;
+		if (grp.large[i].initialized && grp.large[i].max_size == 64U) li++;
+	}
+	kbase_mem_pool_group_mark_dying(&grp);
+	for (int i = 0; i < MEMORY_GROUP_MANAGER_NR_GROUPS; i++) {
+		if (!grp.small[i].dying || !grp.large[i].dying)
+			return -EIO;
+	}
+	kbase_mem_pool_group_term(&grp);
+	if (out_small_inited) *out_small_inited = si;
+	if (out_large_inited) *out_large_inited = li;
+	return 0;
 }

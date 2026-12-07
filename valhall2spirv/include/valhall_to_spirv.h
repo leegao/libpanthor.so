@@ -4,19 +4,23 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#define VALHALL2SPIRV_ABI_VERSION 1U
+
 /*
- * Valhall 64-bit compute instruction opcodes recognized by the in-process
- * Valhall-to-SPIR-V JIT translator (bits [56:48] of each 64-bit Valhall word).
+ * Valhall 64-bit compute instruction opcodes recognized by the default
+ * in-process Valhall-to-SPIR-V JIT translator (bits [56:48] of each 64-bit word).
  */
 enum valhall_jit_op {
 	VH_OP_LOAD_I32     = 0x062U, /* dst = ssbo[in_binding][gid] */
 	VH_OP_STORE_I32    = 0x063U, /* ssbo[out_binding][gid] = reg[src0] */
 	VH_OP_MOV_IMM_I32  = 0x091U, /* dst = imm32 (bits [31:0]) */
+	VH_OP_MOV_F32      = 0x092U, /* dst = f32 bit-pattern (bits [31:0]) */
 	VH_OP_IADD_I32     = 0x0A0U, /* dst = reg[src0] + reg[src1] */
 	VH_OP_ISUB_I32     = 0x0A1U, /* dst = reg[src0] - reg[src1] */
 	VH_OP_IMUL_I32     = 0x0A2U, /* dst = reg[src0] * reg[src1] */
@@ -26,11 +30,14 @@ enum valhall_jit_op {
 	VH_OP_LSHIFT_I32   = 0x0A6U, /* dst = reg[src0] << reg[src1] */
 	VH_OP_RSHIFT_I32   = 0x0A7U, /* dst = reg[src0] >> reg[src1] */
 	VH_OP_IMAD_I32     = 0x0A8U, /* dst = reg[src0] * reg[src1] + reg[src2] */
+	VH_OP_FADD_F32     = 0x0B0U, /* dst = f32(src0) + f32(src1) */
+	VH_OP_FSUB_F32     = 0x0B1U, /* dst = f32(src0) - f32(src1) */
+	VH_OP_FMUL_F32     = 0x0B2U, /* dst = f32(src0) * f32(src1) */
+	VH_OP_FMA_F32      = 0x0B3U, /* dst = f32(src0) * f32(src1) + f32(src2) */
 	VH_OP_IADD_IMM_I32 = 0x110U, /* dst = reg[src0] + imm16 (bits [23:8]) */
 	VH_OP_IMUL_IMM_I32 = 0x111U, /* dst = reg[src0] * imm16 (bits [23:8]) */
 };
 
-/* Helper to encode a 64-bit Valhall compute instruction for tests/tools */
 static inline uint64_t valhall_encode_insn(uint32_t op, uint32_t dst,
 					   uint32_t src0, uint32_t src1,
 					   uint32_t src2, bool is_end)
@@ -54,6 +61,13 @@ static inline uint64_t valhall_encode_imm32(uint32_t op, uint32_t dst,
 	       (uint64_t)imm32;
 }
 
+static inline uint64_t valhall_encode_f32_imm(uint32_t dst, float val, bool is_end)
+{
+	uint32_t bits = 0;
+	memcpy(&bits, &val, sizeof(bits));
+	return valhall_encode_imm32(VH_OP_MOV_F32, dst, bits, is_end);
+}
+
 static inline uint64_t valhall_encode_alu_imm16(uint32_t op, uint32_t dst,
 						uint32_t src0, uint16_t imm16,
 						bool is_end)
@@ -74,14 +88,18 @@ struct valhall_to_spirv_result {
 };
 
 /*
- * Translate a 64-bit Valhall compute shader binary into a spec-compliant
- * Vulkan 1.0 SPIR-V binary targeting `num_buffers` storage buffers
- * (1 = in-place binding 0; >=2 = binding 0 input, binding 1 output).
- *
- * Caller frees `out->words` with `free()`.
- * Returns 0 on success, -ENOTSUP if no translatable store/compute ops found,
- * or negative errno on error.
+ * Pluggable backend callback signature so an external valhall2spirv project
+ * can override translation either at CMake configure time (-DVALHALL2SPIRV_DIR)
+ * or dynamically at runtime via valhall_to_spirv_set_backend().
  */
+typedef int (*valhall_to_spirv_translate_fn)(const uint8_t *valhall_code,
+					     size_t max_bytes,
+					     uint32_t num_buffers,
+					     struct valhall_to_spirv_result *out);
+
+void valhall_to_spirv_set_backend(valhall_to_spirv_translate_fn fn);
+const char *valhall_to_spirv_backend_name(void);
+
 int valhall_to_spirv_translate(const uint8_t *valhall_code,
 			       size_t max_bytes,
 			       uint32_t num_buffers,

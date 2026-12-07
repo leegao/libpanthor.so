@@ -113,6 +113,21 @@ int valhall_exec_lavapipe_compute(const uint32_t *spv_words,
  * Shared Domain-4 hook invoked by both panthor_vgpu.c and
  * kbase_ko_host_abi_default.c on every CSF GPU_RUN dispatch.
  */
+
+/*
+ * Execute a graphics draw (vertex + fragment SPIR-V) offscreen on Lavapipe
+ * (libvulkan_lvp.so) into a width x height RGBA8 framebuffer and read back
+ * width * height * 4 bytes into out_rgba8.
+ */
+int valhall_exec_lavapipe_graphics_render(const uint32_t *vert_spv,
+					  size_t vert_bytes,
+					  const uint32_t *frag_spv,
+					  size_t frag_bytes,
+					  uint32_t width,
+					  uint32_t height,
+					  uint32_t vertex_count,
+					  uint8_t *out_rgba8);
+
 int valhall_exec_on_gpu_run(const struct csffw_emu_state *st,
 			    const MaliCsfGpuRunInfo *info,
 			    struct valhall_decoded_dispatch *out_decoded);

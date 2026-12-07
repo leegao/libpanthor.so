@@ -119,6 +119,7 @@ struct kbase_ko_stats {
 
 struct kbase_ko_device *kbase_ko_device_create(const struct kbase_ko_host_abi *abi);
 void kbase_ko_device_destroy(struct kbase_ko_device *dev);
+int kbase_ko_device_verify_mem_pool_group(struct kbase_ko_device *dev, uint32_t *out_small_inited, uint32_t *out_large_inited);
 void kbase_ko_device_get_hw_mask_counts(struct kbase_ko_device *dev, uint32_t *out_feature_bits, uint32_t *out_issue_bits);
 void kbase_ko_device_signal_disjoint(struct kbase_ko_device *dev);
 void kbase_ko_device_get_stats(struct kbase_ko_device *dev, struct kbase_ko_stats *out);
