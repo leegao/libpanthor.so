@@ -93,8 +93,11 @@ int main(void)
 		mali_equiv_recorder_create("equiv_trace_csf_emu.jsonl");
 	CHECK(rec != NULL);
 
+	const char *fw_dir = getenv("PANTHOR_EMU_FW_DIR");
+	if (!fw_dir || !fw_dir[0])
+		fw_dir = "../firmware";
 	struct panthor_vgpu *vgpu = panthor_vgpu_create(
-		PANTHOR_PROFILE_HUSKY_G715, "../firmware",
+		PANTHOR_PROFILE_HUSKY_G715, fw_dir,
 		mali_equiv_recorder_sink(rec));
 	CHECK(vgpu != NULL);
 	panthor_vgpu_set_shader_executor(vgpu, test_shader_executor);

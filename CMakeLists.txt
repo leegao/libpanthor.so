@@ -20,6 +20,7 @@ add_subdirectory("${VALHALL2SPIRV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/valhall2spi
 add_library(panthor_host_runtime STATIC
     ukshim/src/ukshim_phys_arena.c
     src/mali_emu_log.c
+    src/mali_uapi_recorder.c
     src/panthor_vgpu.c
     ${CSF_EMU_DIR}/lifted_csffw.c
     ${CSF_EMU_DIR}/csffw_dump.c
@@ -229,3 +230,10 @@ target_link_libraries(test_m10_syncfile_kbase_direct PRIVATE
 )
 add_test(NAME test_m10_syncfile_kbase_direct COMMAND test_m10_syncfile_kbase_direct)
 
+
+add_executable(uapi_replay tools/uapi_replay.c)
+target_link_libraries(uapi_replay PRIVATE mali_kbase_ko panthor_host_runtime)
+
+add_executable(test_m11_csf_logic_kbase_replay tests/test_m11_csf_logic_kbase_replay.c)
+target_link_libraries(test_m11_csf_logic_kbase_replay PRIVATE mali_kbase_ko panthor_host_runtime)
+add_test(NAME test_m11_csf_logic_kbase_replay COMMAND test_m11_csf_logic_kbase_replay)

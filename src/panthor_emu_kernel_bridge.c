@@ -13,6 +13,7 @@
 #include "panthor_vgpu.h"
 #include "panthor_host_abi.h"
 #include "mali_emu_log.h"
+#include "mali_uapi_recorder.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -496,6 +497,7 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 	int rc = panthor_emu_ioctl_drm_impl(fd, req, arg);
 	int saved_errno = (rc < 0) ? errno : 0;
 	mali_emu_log_ioctl_exit(cat, fd, nr, iname, rc, saved_errno, NULL);
+	mali_uapi_recorder_record_ioctl(MALI_UAPI_BACKEND_PANTHOR, fd, req, arg, rc, saved_errno);
 	if (rc < 0)
 		errno = saved_errno;
 	return rc;

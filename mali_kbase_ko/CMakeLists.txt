@@ -10,6 +10,7 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_fence_ops.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_gpuprops.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_hw.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem_pool.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_sync.c
     src/kbase_ko_gpuprops_backend.c

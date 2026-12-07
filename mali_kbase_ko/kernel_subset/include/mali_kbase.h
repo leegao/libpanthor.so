@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #include <gpu/arm/midgard/mali_base_kernel.h>
 #include <gpu/arm/midgard/mali_kbase_mem_flags.h>
@@ -23,6 +24,7 @@
 #include <mali_kbase_gpuprops_types.h>
 
 #include <linux/types.h>
+#include <linux/list.h>
 typedef u64 dma_addr_t;
 
 #ifndef CONFIG_SYNC_FILE
@@ -275,16 +277,40 @@ static inline void dma_fence_put(struct dma_fence *fence)
 }
 
 /* Minimal page/vmap shims for unmodified mali_kbase_csf_sync.c ringbuffer reader */
+typedef uint64_t phys_addr_t;
+typedef struct { pthread_mutex_t m; } spinlock_t;
+static inline void spin_lock_init(spinlock_t *l) { pthread_mutex_init(&l->m, NULL); }
+static inline void spin_lock(spinlock_t *l) { pthread_mutex_lock(&l->m); }
+static inline void spin_unlock(spinlock_t *l) { pthread_mutex_unlock(&l->m); }
+#define spin_lock_irqsave(l, f) do { (void)(f); spin_lock(l); } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(f); spin_unlock(l); } while (0)
+
+struct work_struct { int dummy; };
+struct workqueue_struct { int dummy; };
+static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
+{
+	(void)wq; (void)w; return false;
+}
+
 struct page {
 	void *va;
+	struct list_head lru;
+	void *private_data;
+	phys_addr_t phys_addr;
+	unsigned int order;
+	int refcount;
 };
 struct tagged_addr {
-	uintptr_t tagged_addr;
+	phys_addr_t tagged_addr;
 };
 #define VM_MAP 0x4UL
 #define PAGE_KERNEL 0UL
 static inline unsigned long pgprot_noncached(unsigned long p) { return p; }
-static inline struct page *as_page(struct tagged_addr t) { return (struct page *)t.tagged_addr; }
+struct page *phys_to_page(phys_addr_t phys);
+static inline struct page *as_page(struct tagged_addr t) {
+	struct page *p = phys_to_page(t.tagged_addr & ~0xFFFULL);
+	return p ? p : (struct page *)(uintptr_t)t.tagged_addr;
+}
 static inline void *vmap(struct page **pages, unsigned int count,
 			 unsigned long flags, unsigned long prot)
 {
@@ -406,6 +432,145 @@ void *kbase_phy_alloc_mapping_get(struct kbase_context *kctx, u64 gpu_addr,
 void kbase_phy_alloc_mapping_put(struct kbase_context *kctx,
 				 struct kbase_vmap_struct *mapping);
 
+
+#ifndef max
+#define max(a, b) ({ __typeof__(a) _max_a = (a); __typeof__(b) _max_b = (b); _max_a > _max_b ? _max_a : _max_b; })
+#endif
+#ifndef WARN_ON_ONCE
+#define WARN_ON_ONCE(x) WARN_ON(x)
+#endif
+#ifndef KBASE_EXPORT_TEST_API
+#define KBASE_EXPORT_TEST_API(sym)
+#endif
+#ifndef CSTD_UNUSED
+#define CSTD_UNUSED(x) ((void)(x))
+#endif
+#ifndef GFP_HIGHUSER
+#define GFP_HIGHUSER 0
+#endif
+#ifndef GFP_HIGHUSER_MOVABLE
+#define GFP_HIGHUSER_MOVABLE 0
+#endif
+#ifndef __GFP_ZERO
+#define __GFP_ZERO 0x100U
+#endif
+#ifndef __GFP_NOWARN
+#define __GFP_NOWARN 0x200U
+#endif
+#ifndef __GFP_NORETRY
+#define __GFP_NORETRY 0x400U
+#endif
+#ifndef __GFP_COMP
+#define __GFP_COMP 0x800U
+#endif
+#ifndef PF_EXITING
+#define PF_EXITING 0x00000004U
+#endif
+#ifndef CSF_GPU_RESET_TIMEOUT
+#define CSF_GPU_RESET_TIMEOUT 0
+#endif
+#ifndef CSF_SCHED_PROTM_PROGRESS_TIMEOUT
+#define CSF_SCHED_PROTM_PROGRESS_TIMEOUT 1
+#endif
+
+struct task_struct {
+	unsigned int flags;
+	pid_t pid;
+	char comm[16];
+};
+
+static inline bool fatal_signal_pending(struct task_struct *t)
+{
+	(void)t;
+	return false;
+}
+
+static inline void cond_resched(void) {}
+static inline void might_sleep(void) {}
+static inline void msleep(unsigned int ms) { (void)ms; }
+#ifndef lockdep_assert_held
+#define lockdep_assert_held(l) ((void)(l))
+#endif
+
+#include <mali_kbase_mem.h>
+
+struct memory_group_manager_device;
+struct memory_group_manager_ops {
+	struct page *(*mgm_alloc_page)(struct memory_group_manager_device *mgm_dev,
+				       unsigned int group_id, unsigned int gfp_mask,
+				       unsigned int order);
+	void (*mgm_free_page)(struct memory_group_manager_device *mgm_dev,
+			      unsigned int group_id, struct page *page,
+			      unsigned int order);
+};
+struct memory_group_manager_device {
+	struct memory_group_manager_ops ops;
+	void *data;
+};
+
+struct kbase_mem_migrate {
+	bool inode_allocated;
+	struct workqueue_struct *free_pages_workq;
+	struct work_struct free_pages_work;
+};
+
+struct kbase_csf_protm_mem_pages_defer_ctrl {
+	struct mutex lock;
+	int pools_term_wq;
+};
+static inline unsigned long msecs_to_jiffies(unsigned int m) { return (unsigned long)m; }
+static inline void cpu_relax(void) { __asm__ __volatile__("" ::: "memory"); }
+#define wait_event_timeout(wq, condition, timeout) ((void)(wq), (condition) ? (long)(timeout) : 0L)
+
+static inline dma_addr_t dma_map_page(struct device *dev, struct page *p,
+				      unsigned long offset, size_t size,
+				      enum dma_data_direction dir)
+{
+	(void)dev; (void)size; (void)dir;
+	return p ? (dma_addr_t)(p->phys_addr + offset) : 0;
+}
+
+static inline void dma_unmap_page(struct device *dev, dma_addr_t addr,
+				  size_t size, enum dma_data_direction dir)
+{
+	(void)dev; (void)addr; (void)size; (void)dir;
+}
+
+static inline int dma_mapping_error(struct device *dev, dma_addr_t addr)
+{
+	(void)dev;
+	return addr == 0;
+}
+
+static inline void *kmap_atomic(struct page *p)
+{
+	return p ? p->va : NULL;
+}
+
+static inline void kunmap_atomic(void *addr)
+{
+	(void)addr;
+}
+
+static inline void clear_highpage(struct page *p)
+{
+	if (p && p->va)
+		memset(p->va, 0, PAGE_SIZE << p->order);
+}
+
+static inline void set_page_private(struct page *p, unsigned long priv)
+{
+	if (p)
+		p->private_data = (void *)(uintptr_t)priv;
+}
+
+static inline unsigned long page_private(struct page *p)
+{
+	return p ? (unsigned long)(uintptr_t)p->private_data : 0UL;
+}
+
+void kbase_sync_single_for_device(struct kbase_device *kbdev, dma_addr_t handle, size_t size, enum dma_data_direction dir);
+
 struct kbase_device {
 	struct device *dev;
 	struct device dev_storage;
@@ -430,8 +595,12 @@ struct kbase_device {
 		} global_iface;
 		struct {
 			struct kbase_csf_csg_slot csg_slots[KBASEP_MAX_CSG_SLOTS];
+			struct kbase_csf_protm_mem_pages_defer_ctrl pages_defer_ctrl;
 		} scheduler;
 	} csf;
+	struct memory_group_manager_device *mgm_dev;
+	struct memory_group_manager_device default_mgm_dev;
+	struct kbase_mem_migrate mem_migrate;
 };
 
 static inline void dma_sync_single_for_device(struct device *dev, dma_addr_t addr,

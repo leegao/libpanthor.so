@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "kbase_ko_host_abi.h"
 #include "mali_emu_log.h"
+#include "mali_uapi_recorder.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -11,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#include <poll.h>
 
 #define LOCAL_PAGE_SIZE  4096ULL
 
@@ -447,10 +449,57 @@ static int handle_kcpu_enqueue_unlocked(struct kbase_ko_context *kctx,
 			drain_runnable_cs_queues_unlocked(kctx);
 			break;
 		}
-		case BASE_KCPU_COMMAND_TYPE_CQS_WAIT:
-		case BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION:
+		case BASE_KCPU_COMMAND_TYPE_CQS_WAIT: {
+			const struct base_cqs_wait_info *objs =
+				(const struct base_cqs_wait_info *)(uintptr_t)c->info.cqs_wait.objs;
 			drain_runnable_cs_queues_unlocked(kctx);
+			for (uint32_t j = 0; objs && j < c->info.cqs_wait.nr_objs; j++) {
+				void *hp = dev->abi.mmu.va_to_host(dev->abi.ctx, kctx->as_handle,
+								   objs[j].addr, 4U);
+				if (!hp) continue;
+				for (int tries = 0; tries < 32; tries++) {
+					uint32_t cur = __atomic_load_n((const uint32_t *)hp, __ATOMIC_ACQUIRE);
+					if (cur >= objs[j].val)
+						break;
+					drain_runnable_cs_queues_unlocked(kctx);
+				}
+			}
 			break;
+		}
+		case BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION: {
+			const struct base_kcpu_command_cqs_wait_operation_info *info = &c->info.cqs_wait_operation;
+			const struct base_cqs_wait_operation_info *objs =
+				(const struct base_cqs_wait_operation_info *)(uintptr_t)info->objs;
+			drain_runnable_cs_queues_unlocked(kctx);
+			for (uint32_t j = 0; objs && j < info->nr_objs; j++) {
+				bool is64 = (objs[j].data_type == BASEP_CQS_DATA_TYPE_U64);
+				void *hp = dev->abi.mmu.va_to_host(dev->abi.ctx, kctx->as_handle,
+								   objs[j].addr, is64 ? 8U : 4U);
+				if (!hp) continue;
+				for (int tries = 0; tries < 32; tries++) {
+					uint64_t cur = is64
+						? __atomic_load_n((const uint64_t *)hp, __ATOMIC_ACQUIRE)
+						: (uint64_t)__atomic_load_n((const uint32_t *)hp, __ATOMIC_ACQUIRE);
+					bool ok = (objs[j].operation == BASEP_CQS_WAIT_OPERATION_GT)
+						? (cur > objs[j].val)
+						: (cur <= objs[j].val);
+					if (ok)
+						break;
+					drain_runnable_cs_queues_unlocked(kctx);
+				}
+			}
+			break;
+		}
+		case BASE_KCPU_COMMAND_TYPE_FENCE_WAIT: {
+			const struct base_fence *f =
+				(const struct base_fence *)(uintptr_t)c->info.fence.fence;
+			drain_runnable_cs_queues_unlocked(kctx);
+			if (f && f->basep.fd >= 0) {
+				struct pollfd pfd = { .fd = f->basep.fd, .events = POLLIN, .revents = 0 };
+				(void)poll(&pfd, 1, 50);
+			}
+			break;
+		}
 		default:
 			break;
 		}
@@ -545,6 +594,7 @@ int kbase_ko_ioctl(struct kbase_ko_context *kctx, unsigned long req, void *arg)
 	mali_emu_log_ioctl_enter(cat, ctx_id, nr, iname, "%s", pbuf);
 	int ret = kbase_ko_ioctl_impl(kctx, req, arg);
 	mali_emu_log_ioctl_exit(cat, ctx_id, nr, iname, ret, ret < 0 ? -ret : 0, NULL);
+	mali_uapi_recorder_record_ioctl(MALI_UAPI_BACKEND_KBASE, ctx_id, req, arg, ret, ret < 0 ? -ret : 0);
 	return ret;
 }
 
@@ -711,8 +761,18 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		ret = (sfd >= 0) ? sfd : -errno;
 		break;
 	}
+	case _IOC_NR(KBASE_IOCTL_CS_EVENT_SIGNAL): {
+		/* Matches r54p3 kbase_csf_event_signal(): ring GPU doorbell so blocked
+		 * SYNC_WAIT streams re-evaluate userspace CQS updates, then wake event_fd.
+		 */
+		if (dev->abi.csf.ring_doorbell)
+			dev->abi.csf.ring_doorbell(dev->abi.ctx, 1U);
+		drain_runnable_cs_queues_unlocked(kctx);
+		if (kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
+			dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
+		break;
+	}
 	case _IOC_NR(KBASE_IOCTL_MEM_EXEC_INIT):
-	case _IOC_NR(KBASE_IOCTL_CS_EVENT_SIGNAL):
 	case _IOC_NR(KBASE_IOCTL_CS_CPU_QUEUE_DUMP):
 	case _IOC_NR(KBASE_IOCTL_FENCE_VALIDATE):
 		break;

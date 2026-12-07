@@ -252,7 +252,8 @@ void csffw_emu_set_gpu_run_hook(struct csffw_emu_state *st,
 
 void csffw_emu_dump_state(const struct csffw_emu_state *st, const char *reason) {
     if (!st) return;
-    mali_emu_log_printf(MALI_EMU_LOG_ERROR, MALI_EMU_CAT_CSF,
+    enum mali_emu_log_level lvl = (reason && strstr(reason, "fault")) ? MALI_EMU_LOG_ERROR : MALI_EMU_LOG_TRACE;
+    mali_emu_log_printf(lvl, MALI_EMU_CAT_CSF,
         "csf_mcu_state (%s): g=%u s=%u pc=0x%llx csi_state=%d fault_code=%u fault_pc=0x%llx",
         reason ? reason : "dump", st->dump_group_id, st->dump_slot_id,
         (unsigned long long)st->cshwif_pc, (int)st->csi_state,
@@ -263,7 +264,7 @@ void csffw_emu_dump_state(const struct csffw_emu_state *st, const char *reason) 
         if (st->cshwif_regs[r] == 0) continue;
         int n = snprintf(rbuf + pos, sizeof(rbuf) - (size_t)pos, " r%u=0x%08x", r, st->cshwif_regs[r]);
         if (n <= 0 || (size_t)(pos + n) >= sizeof(rbuf) - 1U) {
-            mali_emu_log_printf(MALI_EMU_LOG_ERROR, MALI_EMU_CAT_CSF, "  regs:%s", rbuf);
+            mali_emu_log_printf(lvl, MALI_EMU_CAT_CSF, "  regs:%s", rbuf);
             pos = 0;
             pos += snprintf(rbuf, sizeof(rbuf), " r%u=0x%08x", r, st->cshwif_regs[r]);
         } else {
@@ -271,7 +272,7 @@ void csffw_emu_dump_state(const struct csffw_emu_state *st, const char *reason) 
         }
     }
     if (pos > 0)
-        mali_emu_log_printf(MALI_EMU_LOG_ERROR, MALI_EMU_CAT_CSF, "  regs:%s", rbuf);
+        mali_emu_log_printf(lvl, MALI_EMU_CAT_CSF, "  regs:%s", rbuf);
 }
 
 static enum csffw_opcode_ret csffw_raise_invalid_insn_fault(struct csffw_emu_state *st) {
@@ -436,19 +437,29 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
     }
 
     case CS_OPCODE_LOGIC_OP32: {
+        /* ARM Mali CSF LOGIC_OP32 (ROP2 / GL_LOGIC_OP truth table):
+         *   mode bit 0 (0x1): a & b     (AND32  = 0x1)
+         *   mode bit 1 (0x2): a & ~b    (ANDN   = 0x2, BIT_CLEAR32)
+         *   mode bit 2 (0x4): ~a & b    (COPY   = 0x3 = (a&b)|(a&~b) = a)
+         *   mode bit 3 (0x8): ~a & ~b   (XOR32  = 0x6, OR32 = 0x7, NOT32 = 0xc)
+         * When index bit (bit 4) is set, src1 is a 5-bit bit index: b = 1u << (b & 31u).
+         */
         uint32_t dst = (uint32_t)cs_logic_op32_destination(insn);
         uint32_t src0 = (uint32_t)cs_logic_op32_source_0(insn);
         uint32_t src1 = (uint32_t)cs_logic_op32_source_1(insn);
         uint32_t mode = (uint32_t)cs_logic_op32_mode(insn);
+        uint32_t is_index = (uint32_t)cs_logic_op32_index(insn);
         if (dst >= st->max_regs || src0 >= st->max_regs || src1 >= st->max_regs)
             return csffw_raise_invalid_insn_fault(st);
         uint32_t a = st->cshwif_regs[src0];
         uint32_t b = st->cshwif_regs[src1];
+        if (is_index)
+            b = 1U << (b & 31U);
         uint32_t res = 0;
-        if (mode & 1U) res |= (~a & ~b);
-        if (mode & 2U) res |= (~a & b);
-        if (mode & 4U) res |= (a & ~b);
-        if (mode & 8U) res |= (a & b);
+        if (mode & 1U) res |= (a & b);
+        if (mode & 2U) res |= (a & ~b);
+        if (mode & 4U) res |= (~a & b);
+        if (mode & 8U) res |= (~a & ~b);
         st->cshwif_regs[dst] = res;
         return CSFFW_OP_RET_COMPLETED;
     }

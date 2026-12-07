@@ -370,11 +370,11 @@ static int default_csf_exec_queue(void *ctx, void *as_handle, void *cs_state,
 		uint64_t chunk = rem < to_wrap ? rem : to_wrap;
 		csffw_emu_execute_ring(emu, desc->buffer_gpu_va + ring_off, (size_t)chunk, 4096);
 		cur += chunk;
+		*io_extract = cur;
 		if (emu->csi_state == CSFFW_CSI_BLOCKED_SYNC_WAIT) {
 			blocked = true;
 			break;
 		}
-		*io_extract = cur;
 	}
 	if (out_blocked)
 		*out_blocked = blocked;

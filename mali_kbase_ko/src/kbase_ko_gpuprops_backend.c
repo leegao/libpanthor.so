@@ -164,31 +164,128 @@ void kbase_ko_kbdev_get_hw_mask_counts(void *kbdev_opaque,
 	if (out_issue_bits) *out_issue_bits = ic;
 }
 
-/* Lightweight backing ops for unmodified upstream mali_kbase_mem_pool_group.c */
-int kbase_mem_pool_init(struct kbase_mem_pool *pool, size_t max_size,
-			size_t order, int group_id, struct kbase_device *kbdev)
+/* Userspace backing ops for unmodified upstream mali_kbase_mem_pool.c & mali_kbase_mem_pool_group.c */
+#define KBASE_KO_MAX_TRACKED_PAGES 4096U
+static struct page *g_tracked_pages[KBASE_KO_MAX_TRACKED_PAGES];
+static pthread_mutex_t g_page_tbl_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_next_page_slot = 1U;
+
+phys_addr_t page_to_phys(struct page *p)
 {
-	if (!pool || !kbdev)
-		return -EINVAL;
-	memset(pool, 0, sizeof(*pool));
-	pool->kbdev = kbdev;
-	pool->max_size = max_size;
-	pool->order = (uint8_t)order;
-	pool->group_id = (uint8_t)group_id;
-	pool->initialized = true;
+	return p ? p->phys_addr : 0;
+}
+
+struct page *phys_to_page(phys_addr_t phys)
+{
+	if (phys < 0x10000000ULL)
+		return NULL;
+	uint32_t slot = (uint32_t)((phys - 0x10000000ULL) >> PAGE_SHIFT);
+	if (slot >= KBASE_KO_MAX_TRACKED_PAGES)
+		return NULL;
+	return g_tracked_pages[slot];
+}
+
+static struct page *kbase_ko_mgm_alloc_page(struct memory_group_manager_device *mgm_dev,
+					    unsigned int group_id, unsigned int gfp_mask,
+					    unsigned int order)
+{
+	(void)mgm_dev; (void)group_id; (void)gfp_mask;
+	size_t npages = (size_t)1U << order;
+	struct page *p = (struct page *)calloc(npages, sizeof(*p));
+	if (!p)
+		return NULL;
+	void *mem = calloc(npages, PAGE_SIZE);
+	if (!mem) {
+		free(p);
+		return NULL;
+	}
+	pthread_mutex_lock(&g_page_tbl_lock);
+	uint32_t slot = 0;
+	for (uint32_t tries = 0; tries < KBASE_KO_MAX_TRACKED_PAGES; tries++) {
+		uint32_t cand = (g_next_page_slot + tries) % KBASE_KO_MAX_TRACKED_PAGES;
+		if (cand == 0) continue;
+		if (cand + npages <= KBASE_KO_MAX_TRACKED_PAGES) {
+			bool free_ok = true;
+			for (size_t k = 0; k < npages; k++) {
+				if (g_tracked_pages[cand + k] != NULL) { free_ok = false; break; }
+			}
+			if (free_ok) { slot = cand; g_next_page_slot = (uint32_t)((cand + npages) % KBASE_KO_MAX_TRACKED_PAGES); break; }
+		}
+	}
+	if (slot == 0) {
+		pthread_mutex_unlock(&g_page_tbl_lock);
+		free(mem);
+		free(p);
+		return NULL;
+	}
+	for (size_t k = 0; k < npages; k++) {
+		INIT_LIST_HEAD(&p[k].lru);
+		p[k].va = (uint8_t *)mem + k * PAGE_SIZE;
+		p[k].phys_addr = 0x10000000ULL + ((phys_addr_t)(slot + k) << PAGE_SHIFT);
+		p[k].order = order;
+		p[k].refcount = 1;
+		g_tracked_pages[slot + k] = &p[k];
+	}
+	pthread_mutex_unlock(&g_page_tbl_lock);
+	return p;
+}
+
+static void kbase_ko_mgm_free_page(struct memory_group_manager_device *mgm_dev,
+				   unsigned int group_id, struct page *p,
+				   unsigned int order)
+{
+	(void)mgm_dev; (void)group_id;
+	if (!p)
+		return;
+	size_t npages = (size_t)1U << order;
+	pthread_mutex_lock(&g_page_tbl_lock);
+	if (p->phys_addr >= 0x10000000ULL) {
+		uint32_t slot = (uint32_t)((p->phys_addr - 0x10000000ULL) >> PAGE_SHIFT);
+		for (size_t k = 0; k < npages && slot + k < KBASE_KO_MAX_TRACKED_PAGES; k++)
+			g_tracked_pages[slot + k] = NULL;
+	}
+	pthread_mutex_unlock(&g_page_tbl_lock);
+	free(p->va);
+	free(p);
+}
+
+int kbase_alloc_page_metadata(struct kbase_device *kbdev, struct page *p, dma_addr_t dma_addr,
+			      u8 group_id)
+{
+	if (!p) return -EINVAL;
+	struct kbase_page_metadata *md = (struct kbase_page_metadata *)calloc(1, sizeof(*md));
+	if (!md) return -ENOMEM;
+	md->kbdev = kbdev;
+	md->dma_addr = dma_addr;
+	md->group_id = group_id;
+	spin_lock_init(&md->migrate_lock);
+	p->private_data = md;
 	return 0;
 }
 
-void kbase_mem_pool_mark_dying(struct kbase_mem_pool *pool)
+void kbase_free_page_later(struct kbase_device *kbdev, struct page *p)
 {
-	if (pool)
-		pool->dying = true;
+	(void)kbdev;
+	if (p && p->private_data) {
+		free(p->private_data);
+		p->private_data = NULL;
+	}
 }
 
-void kbase_mem_pool_term(struct kbase_mem_pool *pool)
+void kbase_csf_scheduler_pages_defer_ctrl_add_pool(struct kbase_mem_pool *pool) { (void)pool; }
+void kbase_csf_scheduler_pages_defer_ctrl_drop_pool(struct kbase_mem_pool *pool, bool from_defer_ctrl) { (void)pool; (void)from_defer_ctrl; }
+u32 kbase_csf_scheduler_get_protm_seq_num(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+bool is_csf_scheduler_protm_seq_completed(struct kbase_device *kbdev, u32 seq_num) { (void)kbdev; (void)seq_num; return true; }
+bool kbase_mem_is_pmode_deferral_required(struct kbase_device *kbdev) { (void)kbdev; return false; }
+unsigned int kbase_get_timeout_ms(struct kbase_device *kbdev, int selector) { (void)kbdev; (void)selector; return 1000U; }
+
+static void ensure_mgm_init(struct kbase_device *kbdev)
 {
-	if (pool)
-		pool->initialized = false;
+	if (!kbdev->mgm_dev) {
+		kbdev->default_mgm_dev.ops.mgm_alloc_page = kbase_ko_mgm_alloc_page;
+		kbdev->default_mgm_dev.ops.mgm_free_page = kbase_ko_mgm_free_page;
+		kbdev->mgm_dev = &kbdev->default_mgm_dev;
+	}
 }
 
 int kbase_ko_kbdev_verify_mem_pool_group(void *kbdev_opaque,
@@ -198,6 +295,7 @@ int kbase_ko_kbdev_verify_mem_pool_group(void *kbdev_opaque,
 	struct kbase_device *kbdev = (struct kbase_device *)kbdev_opaque;
 	if (!kbdev)
 		return -EINVAL;
+	ensure_mgm_init(kbdev);
 	struct kbase_mem_pool_group grp;
 	memset(&grp, 0, sizeof(grp));
 	int err = kbase_mem_pool_group_init(&grp, kbdev, 4096U, 64U, NULL);
@@ -205,8 +303,37 @@ int kbase_ko_kbdev_verify_mem_pool_group(void *kbdev_opaque,
 		return err;
 	uint32_t si = 0, li = 0;
 	for (int i = 0; i < MEMORY_GROUP_MANAGER_NR_GROUPS; i++) {
-		if (grp.small[i].initialized && grp.small[i].max_size == 4096U) si++;
-		if (grp.large[i].initialized && grp.large[i].max_size == 64U) li++;
+		if (grp.small[i].kbdev == kbdev && grp.small[i].max_size == 4096U) si++;
+		if (grp.large[i].kbdev == kbdev && grp.large[i].max_size == 64U) li++;
+	}
+	/* Exercise real unmodified mali_kbase_mem_pool.c grow, alloc_pages, free_pages, trim */
+	struct tagged_addr pages[4];
+	memset(pages, 0, sizeof(pages));
+	if (kbase_mem_pool_grow(&grp.small[0], 4, NULL) != 0) {
+		kbase_mem_pool_group_term(&grp);
+		return -ENOMEM;
+	}
+	if (kbase_mem_pool_size(&grp.small[0]) != 4U) {
+		kbase_mem_pool_group_term(&grp);
+		return -EIO;
+	}
+	if (kbase_mem_pool_alloc_pages(&grp.small[0], 4, pages, false, NULL) != 4) {
+		kbase_mem_pool_group_term(&grp);
+		return -EIO;
+	}
+	if (kbase_mem_pool_size(&grp.small[0]) != 0U) {
+		kbase_mem_pool_group_term(&grp);
+		return -EIO;
+	}
+	kbase_mem_pool_free_pages(&grp.small[0], 4, pages, false, false);
+	if (kbase_mem_pool_size(&grp.small[0]) != 4U) {
+		kbase_mem_pool_group_term(&grp);
+		return -EIO;
+	}
+	kbase_mem_pool_trim(&grp.small[0], 1);
+	if (kbase_mem_pool_size(&grp.small[0]) != 1U) {
+		kbase_mem_pool_group_term(&grp);
+		return -EIO;
 	}
 	kbase_mem_pool_group_mark_dying(&grp);
 	for (int i = 0; i < MEMORY_GROUP_MANAGER_NR_GROUPS; i++) {

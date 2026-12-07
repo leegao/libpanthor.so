@@ -106,10 +106,10 @@ static void test_v3_03_and_m3_1_csf_regressions(void)
 	ring_a[na++] = enc_load_multiple(0x42, 0x5a, 0x0003, 0);
 	ring_a[na++] = enc_move48(0x44, 5ULL);
 	ring_a[na++] = enc_sync_add64(0x42, 0x44);
-	/* LOGIC_OP32 (AND = mode 8): 0xF0 & 0x3C == 0x30, STORE_MULTIPLE to +0x380 */
+	/* LOGIC_OP32 (AND = mode 0x1 per ARM Mali CSF ROP2): 0xF0 & 0x3C == 0x30, STORE_MULTIPLE to +0x380 */
 	ring_a[na++] = enc_move32(0x20, 0xF0U);
 	ring_a[na++] = enc_move32(0x21, 0x3CU);
-	ring_a[na++] = enc_logic_op32(0x22, 0x20, 0x21, 0x8);
+	ring_a[na++] = enc_logic_op32(0x22, 0x20, 0x21, 0x1);
 	ring_a[na++] = enc_move48(0x24, m.base_va + 0x380ULL);
 	ring_a[na++] = enc_store_multiple(0x22, 0x24, 0x0001, 0);
 
