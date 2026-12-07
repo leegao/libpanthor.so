@@ -58,7 +58,10 @@ add_library(panthor_kernel_lifted STATIC
     kernel_subset/drivers/dma-buf/dma-fence-array.c
     kernel_subset/drivers/dma-buf/dma-fence-chain.c
     kernel_subset/drivers/dma-buf/dma-fence-unwrap.c
-    ukshim/src/ukshim_drm_sched.c
+    kernel_subset/drivers/gpu/drm/scheduler/sched_rq.c
+    kernel_subset/drivers/gpu/drm/scheduler/sched_fence.c
+    kernel_subset/drivers/gpu/drm/scheduler/sched_entity.c
+    kernel_subset/drivers/gpu/drm/scheduler/sched_main.c
     ukshim/src/ukshim_drm_gem.c
     ukshim/src/ukshim_drm_syncobj.c
     ukshim/src/ukshim_panthor_glue.c
@@ -78,6 +81,7 @@ add_library(panthor_kernel_lifted STATIC
     ${PANTHOR_DRV_DIR}/panthor_devfreq.c
     ${PANTHOR_DRV_DIR}/panthor_gem.c
 )
+set_source_files_properties(kernel_subset/drivers/gpu/drm/scheduler/sched_main.c PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include/ukshim_sched_main_fix.h")
 target_include_directories(panthor_kernel_lifted
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -156,6 +160,10 @@ target_compile_definitions(test_ukshim_subsystems PRIVATE
 )
 target_link_libraries(test_ukshim_subsystems PRIVATE panthor_lifted)
 add_test(NAME test_ukshim_subsystems COMMAND test_ukshim_subsystems)
+
+add_executable(test_upstream_xarray_dmabuf_selftests tests/test_upstream_xarray_dmabuf_selftests.c)
+target_link_libraries(test_upstream_xarray_dmabuf_selftests PRIVATE panthor_kernel_lifted)
+add_test(NAME test_upstream_xarray_dmabuf_selftests COMMAND test_upstream_xarray_dmabuf_selftests)
 
 add_executable(test_panthor_mmu_fw_boot tests/test_panthor_mmu_fw_boot.c)
 target_compile_definitions(test_panthor_mmu_fw_boot PRIVATE
@@ -296,6 +304,7 @@ foreach(t IN ITEMS
     test_uapi_panthor_syncobj_timeline
     test_uapi_panthor_gem_devfreq_lifecycle
     test_uapi_panthor_xarray_dma_resv
+    test_uapi_panthor_dmabuf_sync_and_faults
 )
     add_executable(${t} tests/uapi_coverage/panthor_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE
@@ -321,6 +330,7 @@ foreach(t IN ITEMS
     test_uapi_kbase_sync_event_lifecycle
     test_uapi_kbase_mgm_mmu_mem_stress
     test_uapi_kbase_timeinfo_regtrack
+    test_uapi_kbase_kcpu_timeinfo_gaps
 )
     add_executable(${t} tests/uapi_coverage/mali_kbase_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE

@@ -315,28 +315,40 @@ int ioctl(int fd, unsigned long request, ...)
 			return 0;
 		}
 	}
+	if (r < 0 && (request == 0xc0303e03UL /* SYNC_IOC_MERGE */ ||
+		      request == 0xc0383e04UL /* SYNC_IOC_FILE_INFO */) &&
+	    arg != NULL && ukshim_syncobj_is_emulated_sync_fd(fd)) {
+		int sret = panthor_emu_sync_file_ioctl(fd, request, arg);
+		if (sret < 0) {
+			errno = -sret;
+			return -1;
+		}
+		errno = 0;
+		return 0;
+	}
 	if (r < 0 && request == 0xc0086202UL /* DMA_BUF_IOCTL_EXPORT_SYNC_FILE */ &&
 	    arg != NULL && (errno == ENOTTY || errno == EINVAL)) {
-		struct stat st_buf;
-		if (fstat(fd, &st_buf) == 0 && S_ISREG(st_buf.st_mode)) {
-			struct { uint32_t flags; int32_t fd; } *esf = arg;
-			int efd = eventfd(1U, EFD_NONBLOCK | EFD_CLOEXEC);
-			if (efd >= 0) {
-				esf->fd = efd;
-				errno = 0;
-				return 0;
-			}
+		struct { uint32_t flags; int32_t fd; } *esf = arg;
+		int out_fd = -1;
+		int sret = panthor_emu_dmabuf_export_sync_file(fd, esf->flags, &out_fd);
+		if (sret == 0 && out_fd >= 0) {
+			esf->fd = out_fd;
+			errno = 0;
+			return 0;
 		}
+		errno = sret < 0 ? -sret : EINVAL;
+		return -1;
 	}
 	if (r < 0 && request == 0x40086203UL /* DMA_BUF_IOCTL_IMPORT_SYNC_FILE */ &&
 	    arg != NULL && (errno == ENOTTY || errno == EINVAL)) {
 		const struct { uint32_t flags; int32_t fd; } *isf = arg;
-		struct stat st_buf;
-		bool reg_fd = (fstat(fd, &st_buf) == 0 && S_ISREG(st_buf.st_mode));
-		if (reg_fd || ukshim_syncobj_is_emulated_sync_fd(isf->fd)) {
+		int sret = panthor_emu_dmabuf_import_sync_file(fd, isf->flags, isf->fd);
+		if (sret == 0) {
 			errno = 0;
 			return 0;
 		}
+		errno = -sret;
+		return -1;
 	}
 	return r;
 }

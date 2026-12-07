@@ -52,8 +52,15 @@ static struct dma_fence *test_sched_run_job(struct drm_sched_job *job)
 	return NULL;
 }
 
+static void test_sched_free_job(struct drm_sched_job *job)
+{
+	drm_sched_job_cleanup(job);
+	kfree(job);
+}
+
 static const struct drm_sched_backend_ops test_sched_ops = {
 	.run_job = test_sched_run_job,
+	.free_job = test_sched_free_job,
 };
 
 static int test_xarray(void)
@@ -112,26 +119,34 @@ static int test_dma_fence_and_sched(void)
 	dma_fence_put(f);
 
 	struct drm_gpu_scheduler sched;
+	memset(&sched, 0, sizeof(sched));
 	struct drm_sched_init_args args;
 	memset(&args, 0, sizeof(args));
 	args.ops = &test_sched_ops;
-	args.num_rqs = 1;
+	ukshim_run_panthor_module_init();
+	args.num_rqs = DRM_SCHED_PRIORITY_COUNT;
 	args.credit_limit = 8;
+	args.name = "test_sched";
+	args.timeout = MAX_SCHEDULE_TIMEOUT;
 	CHECK(drm_sched_init(&sched, &args) == 0);
 
 	struct drm_gpu_scheduler *sched_list[1] = { &sched };
 	struct drm_sched_entity entity;
+	memset(&entity, 0, sizeof(entity));
 	CHECK(drm_sched_entity_init(&entity, DRM_SCHED_PRIORITY_NORMAL, sched_list, 1, NULL) == 0);
 
-	struct drm_sched_job job;
-	memset(&job, 0, sizeof(job));
-	CHECK(drm_sched_job_init(&job, &entity, 1, NULL, 0) == 0);
-	drm_sched_job_arm(&job);
+	struct drm_sched_job *job = (struct drm_sched_job *)kzalloc(sizeof(*job), GFP_KERNEL);
+	CHECK(job != NULL);
+	CHECK(drm_sched_job_init(job, &entity, 1, NULL, 0) == 0);
+	drm_sched_job_arm(job);
+	struct dma_fence *fin = dma_fence_get(&job->s_fence->finished);
 	g_run_job_count = 0;
-	drm_sched_entity_push_job(&job);
+	drm_sched_entity_push_job(job);
+	CHECK(dma_fence_wait_timeout(fin, false, 2000) > 0);
 	CHECK(g_run_job_count == 1);
-	CHECK(dma_fence_is_signaled(&job.s_fence->finished));
-	drm_sched_job_cleanup(&job);
+	CHECK(dma_fence_is_signaled(fin));
+	dma_fence_put(fin);
+	usleep(10000);
 	drm_sched_entity_destroy(&entity);
 	drm_sched_fini(&sched);
 	return 0;

@@ -79,4 +79,9 @@ int ukshim_syncobj_eventfd(struct drm_file *filp, u32 handle, u64 point, s32 fd,
 void ukshim_syncobj_notify_fd_closed(int fd);
 bool ukshim_syncobj_is_emulated_sync_fd(int fd);
 
+
+struct dma_fence *ukshim_syncfd_get_fence(int fd);
+int ukshim_syncfd_create_from_fence(struct dma_fence *fence);
+int ukshim_sync_file_ioctl(int fd, unsigned long request, void *arg);
+
 #endif /* _UKSHIM_DRM_DRM_SYNCOBJ_H */

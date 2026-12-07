@@ -72,6 +72,11 @@ void panthor_emu_get_stats(struct panthor_emu_stats *out_stats);
 void panthor_emu_reset_stats(void);
 void panthor_emu_reset_all(void);
 
+
+int panthor_emu_dmabuf_export_sync_file(int dmabuf_fd, uint32_t flags, int *out_sync_fd);
+int panthor_emu_dmabuf_import_sync_file(int dmabuf_fd, uint32_t flags, int sync_fd);
+int panthor_emu_sync_file_ioctl(int fd, unsigned long request, void *arg);
+
 #ifdef __cplusplus
 }
 #endif

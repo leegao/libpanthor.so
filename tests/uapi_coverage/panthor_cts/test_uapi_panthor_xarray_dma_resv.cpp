@@ -1,3 +1,4 @@
+#include <time.h>
 #include "panthor_cts_common.hpp"
 #include <vector>
 
@@ -120,7 +121,7 @@ int main()
 	drm_syncobj_timeline_wait tw{};
 	tw.handles = reinterpret_cast<uintptr_t>(&sc.handle);
 	tw.points = reinterpret_cast<uintptr_t>(&wait_pt);
-	tw.timeout_nsec = 2000000000LL;
+	struct timespec ts_now{}; clock_gettime(CLOCK_MONOTONIC, &ts_now); tw.timeout_nsec = static_cast<int64_t>(ts_now.tv_sec) * 1000000000LL + ts_now.tv_nsec + 2000000000LL;
 	tw.count_handles = 1;
 	tw.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
 	CTS_CHECK(cli.ioctl_call(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &tw) == 0);

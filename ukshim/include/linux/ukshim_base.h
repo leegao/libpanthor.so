@@ -795,6 +795,7 @@ static inline enum dev_dma_attr device_get_dma_attr(struct device *dev)
 #define rcu_read_unlock()        do { } while (0)
 #define kfree_rcu(ptr, rcu_head) kfree(ptr)
 #define synchronize_rcu()        do { } while (0)
+#define rcu_barrier()            do { } while (0)
 #define cond_resched()           do { } while (0)
 #define might_sleep()            do { } while (0)
 #define might_alloc(gfp)         do { (void)(gfp); } while (0)
@@ -1010,7 +1011,7 @@ static inline void *kmemdup(const void *src, size_t len, gfp_t gfp)
 
 
 typedef unsigned long pgoff_t;
-#define kmalloc_obj(obj, ...) ((typeof(&(obj)))kmalloc(sizeof(obj), GFP_KERNEL))
+#define kmalloc_obj(obj, ...) kmalloc(sizeof(obj), GFP_KERNEL)
 #define WARN_ONCE(cond, fmt, ...) WARN(cond, fmt, ##__VA_ARGS__)
 static inline void set_bit(int nr, volatile unsigned long *addr)
 {
@@ -1055,6 +1056,8 @@ struct task_struct {
 	pthread_mutex_t sched_mtx;
 	pthread_cond_t sched_cv;
 	unsigned int state;
+	unsigned int flags;
+	int exit_code;
 	int woken;
 	int initialized;
 };
@@ -1833,6 +1836,130 @@ static inline bool ktime_after(const ktime_t cmp1, const ktime_t cmp2) { return 
 #endif
 #ifndef RCU_INITIALIZER
 #define RCU_INITIALIZER(p) (p)
+#endif
+
+
+#ifndef _UKSHIM_DRM_SCHED_HELPERS
+#define _UKSHIM_DRM_SCHED_HELPERS
+#include <linux/rbtree_types.h>
+typedef atomic64_t atomic_long_t;
+#define ATOMIC_LONG_INIT(i) ATOMIC64_INIT(i)
+static inline long atomic_long_read(const atomic_long_t *v) { return (long)atomic64_read(v); }
+static inline void atomic_long_set(atomic_long_t *v, long i) { atomic64_set(v, (s64)i); }
+static inline long atomic_long_inc_return(atomic_long_t *v) { return (long)atomic64_inc_return(v); }
+static inline void atomic_long_inc(atomic_long_t *v) { (void)atomic64_inc_return(v); }
+static inline void atomic_long_dec(atomic_long_t *v) { (void)__atomic_sub_fetch(&v->counter, 1, __ATOMIC_SEQ_CST); }
+static inline long atomic_long_xchg(atomic_long_t *v, long new_val) { return (long)__atomic_exchange_n(&v->counter, (s64)new_val, __ATOMIC_SEQ_CST); }
+static inline long atomic_long_cmpxchg(atomic_long_t *v, long old, long new_val) {
+	s64 expected = (s64)old;
+	__atomic_compare_exchange_n(&v->counter, &expected, (s64)new_val, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return (long)expected;
+}
+#ifndef PF_EXITING
+#define PF_EXITING 0x00000004U
+#endif
+#ifndef SIGKILL
+#define SIGKILL 9
+#endif
+#ifndef SLAB_HWCACHE_ALIGN
+#define SLAB_HWCACHE_ALIGN 0U
+#endif
+#ifndef KMEM_CACHE
+#define KMEM_CACHE(__struct, __flags) kmem_cache_create(#__struct, (unsigned int)sizeof(struct __struct), 0, (__flags), NULL)
+#endif
+
+#ifndef list_for_each_entry_safe_reverse
+#define list_for_each_entry_safe_reverse(pos, n, head, member) \
+	for (pos = list_last_entry(head, typeof(*pos), member), \
+	     n = list_prev_entry(pos, member); \
+	     &pos->member != (head); \
+	     pos = n, n = list_prev_entry(n, member))
+#endif
+#ifndef _UKSHIM_SYSTEM_WQ_DECL
+#define _UKSHIM_SYSTEM_WQ_DECL
+extern struct workqueue_struct *system_wq;
+#endif
+#ifndef system_percpu_wq
+#define system_percpu_wq system_wq
+#endif
+#ifndef module_init
+#define module_init(fn) __attribute__((constructor)) static void __ukshim_mod_init_##fn(void) { (void)fn(); }
+#endif
+#ifndef module_exit
+#define module_exit(fn)
+#endif
+#ifndef list_for_each_entry_from
+#define list_for_each_entry_from(pos, head, member) \
+	for (; &pos->member != (head); pos = list_next_entry(pos, member))
+#endif
+#ifndef list_for_each_entry_continue_reverse
+#define list_for_each_entry_continue_reverse(pos, head, member) \
+	for (pos = list_prev_entry(pos, member); &pos->member != (head); pos = list_prev_entry(pos, member))
+#endif
+#ifndef list_prev_entry
+#define list_prev_entry(pos, member) list_entry((pos)->member.prev, typeof(*(pos)), member)
+#endif
+#endif
+
+
+#ifndef smp_mb__after_atomic
+#define smp_mb__after_atomic() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
+#ifndef smp_mb__before_atomic
+#define smp_mb__before_atomic() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
+#ifndef BUILD_BUG_ON_NOT_POWER_OF_2
+#define BUILD_BUG_ON_NOT_POWER_OF_2(n) do { (void)(n); } while (0)
+#endif
+#ifndef ktime_to_us
+static inline s64 ktime_to_us(const ktime_t kt) { return ktime_to_ns(kt) / 1000LL; }
+#endif
+#ifndef schedule_work
+static inline bool schedule_work(struct work_struct *work) { return queue_work(system_wq, work); }
+#endif
+#ifndef wait_event_killable
+#define wait_event_killable(wq, cond) wait_event_interruptible(wq, cond)
+#endif
+#ifndef RB_CLEAR_NODE
+#define RB_CLEAR_NODE(node) ((node)->__rb_parent_color = (unsigned long)(node))
+#endif
+
+
+#ifndef _UKSHIM_DRM_SCHED_LINK_HELPERS
+#define _UKSHIM_DRM_SCHED_LINK_HELPERS
+#ifndef smp_store_release
+#define smp_store_release(p, v) do { __atomic_store_n((p), (v), __ATOMIC_RELEASE); } while (0)
+#endif
+#ifndef smp_load_acquire
+#define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#endif
+#ifndef ktime_before
+static inline bool ktime_before(const ktime_t cmp1, const ktime_t cmp2) { return cmp1 < cmp2; }
+#endif
+#ifndef us_to_ktime
+static inline ktime_t us_to_ktime(u64 us) { return (ktime_t)(us * 1000ULL); }
+#endif
+#ifndef ktime_add_ns
+static inline ktime_t ktime_add_ns(const ktime_t kt, u64 nsec) { return (ktime_t)(kt + (s64)nsec); }
+#endif
+#ifndef reinit_completion
+static inline void reinit_completion(struct completion *x)
+{
+	__atomic_store_n(&x->done, 0U, __ATOMIC_RELEASE);
+}
+#endif
+#ifndef wait_event_interruptible
+#define wait_event_interruptible(wq, cond) ({ (void)wait_event_timeout((wq), (cond), MAX_SCHEDULE_TIMEOUT); 0; })
+#endif
+#ifndef dev_WARN
+#define dev_WARN(dev, fmt, ...) do { (void)(dev); fprintf(stderr, "[dev WARN] " fmt, ##__VA_ARGS__); } while (0)
+#endif
+#ifndef DRM_WARN
+#define DRM_WARN(fmt, ...) fprintf(stderr, "[drm WARN] " fmt, ##__VA_ARGS__)
+#endif
+#ifndef DRM_ERROR
+#define DRM_ERROR(fmt, ...) fprintf(stderr, "[drm ERR] " fmt, ##__VA_ARGS__)
+#endif
 #endif
 
 #endif /* UKSHIM_BASE_H */

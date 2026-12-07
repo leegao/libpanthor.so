@@ -81,4 +81,13 @@ ukshim_guard_pm_runtime_active_exit(ukshim_guard_pm_runtime_active_t *dp)
 		ukshim_guard_##_name##_init(args), \
 	     *done = NULL; !done; done = (void *)1)
 
+
+#define DEFINE_CLASS(_name, _type, _exit, _init, _init_args...) \
+	typedef _type class_##_name##_t; \
+	static inline void class_##_name##_destructor(_type *p) { _type _T = *p; _exit; } \
+	static inline _type class_##_name##_constructor(_init_args) { _type t = _init; return t; }
+
+#define CLASS(_name, var) \
+	class_##_name##_t var __cleanup(class_##_name##_destructor) = class_##_name##_constructor
+
 #endif /* _LINUX_CLEANUP_H */

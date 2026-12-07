@@ -60,6 +60,8 @@ enum kbase_page_status {
 	ALLOCATE_IN_PROGRESS,
 	FREE_IN_PROGRESS,
 	FREE_ISOLATED_IN_PROGRESS,
+	FREE_PT_ISOLATED_IN_PROGRESS,
+	SPILL_IN_PROGRESS,
 	NOT_MOVABLE,
 };
 
@@ -74,7 +76,19 @@ struct kbase_page_metadata {
 	struct kbase_device *kbdev;
 	dma_addr_t dma_addr;
 	spinlock_t migrate_lock;
+	spinlock_t cpu_map_lock;
 	union {
+		struct {
+			struct kbase_mem_pool *pool;
+			struct kbase_va_region *reg;
+			u64 vpfn;
+			struct kbase_mmu_table *mmut;
+		} mapped;
+		struct {
+			struct kbase_mmu_table *mmut;
+			u64 vpfn;
+			int level;
+		} pt_mapped;
 		struct {
 			struct kbase_mem_pool *pool;
 		} mem_pool;
@@ -180,10 +194,7 @@ static inline void kbase_clear_dma_addr_as_priv(struct page *p)
 		p->private_data = NULL;
 }
 
-static inline bool kbase_is_page_migration_enabled(void)
-{
-	return false;
-}
+bool kbase_is_page_migration_enabled(void);
 
 int kbase_mem_pool_init(struct kbase_mem_pool *pool, size_t max_size,
 			unsigned int order, int group_id, struct kbase_device *kbdev);
@@ -217,8 +228,8 @@ struct page *kbase_ko_alloc_backing_page(struct kbase_device *kbdev, unsigned in
 void kbase_ko_free_backing_page(struct kbase_device *kbdev, struct page *p, unsigned int order);
 phys_addr_t page_to_phys(struct page *p);
 struct page *phys_to_page(phys_addr_t phys);
-int kbase_alloc_page_metadata(struct kbase_device *kbdev, struct page *p, dma_addr_t dma_addr,
-			      u8 group_id);
+bool kbase_alloc_page_metadata(struct kbase_device *kbdev, struct page *p, dma_addr_t dma_addr,
+			       u8 group_id);
 void kbase_free_page_later(struct kbase_device *kbdev, struct page *p);
 void kbase_csf_scheduler_pages_defer_ctrl_add_pool(struct kbase_mem_pool *pool);
 void kbase_csf_scheduler_pages_defer_ctrl_drop_pool(struct kbase_mem_pool *pool, bool from_defer_ctrl);

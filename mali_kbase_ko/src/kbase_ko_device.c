@@ -537,8 +537,26 @@ static int handle_kcpu_enqueue_unlocked(struct kbase_ko_context *kctx,
 			}
 			break;
 		}
-		default:
+		case BASE_KCPU_COMMAND_TYPE_MAP_IMPORT:
+		case BASE_KCPU_COMMAND_TYPE_UNMAP_IMPORT:
+		case BASE_KCPU_COMMAND_TYPE_UNMAP_IMPORT_FORCE: {
+			uint64_t handle = c->info.import.handle;
+			if (handle == 0)
+				return -EINVAL;
 			break;
+		}
+		case BASE_KCPU_COMMAND_TYPE_JIT_ALLOC:
+		case BASE_KCPU_COMMAND_TYPE_JIT_FREE:
+			drain_runnable_cs_queues_unlocked(kctx);
+			break;
+		case BASE_KCPU_COMMAND_TYPE_GROUP_SUSPEND:
+			drain_runnable_cs_queues_unlocked(kctx);
+			break;
+		case BASE_KCPU_COMMAND_TYPE_ERROR_BARRIER:
+			drain_runnable_cs_queues_unlocked(kctx);
+			break;
+		default:
+			return -EINVAL;
 		}
 	}
 	if (kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
@@ -701,13 +719,26 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		union kbase_ioctl_get_cpu_gpu_timeinfo *ti =
 			(union kbase_ioctl_get_cpu_gpu_timeinfo *)arg;
 		if (!ti) { ret = -EINVAL; break; }
+		const uint32_t valid_flags = BASE_TIMEINFO_TIMESTAMP_FLAG |
+					     BASE_TIMEINFO_CYCLE_COUNTER_FLAG |
+					     BASE_TIMEINFO_MONOTONIC_FLAG;
+		uint32_t req = ti->in.request_flags;
+		if ((req & ~valid_flags) != 0) {
+			ret = -EINVAL;
+			break;
+		}
 		uint64_t cc = 0, ts_gpu = 0, sec = 0;
 		uint32_t nsec = 0;
 		kbase_ko_get_cpu_gpu_timeinfo_from_upstream(dev->kbdev, &cc, &ts_gpu, &sec, &nsec);
-		ti->out.sec = sec;
-		ti->out.nsec = nsec;
-		ti->out.timestamp = ts_gpu;
-		ti->out.cycle_counter = cc;
+		memset(&ti->out, 0, sizeof(ti->out));
+		if (req == 0 || (req & BASE_TIMEINFO_MONOTONIC_FLAG)) {
+			ti->out.sec = sec;
+			ti->out.nsec = nsec;
+		}
+		if (req == 0 || (req & BASE_TIMEINFO_TIMESTAMP_FLAG))
+			ti->out.timestamp = ts_gpu;
+		if (req == 0 || (req & BASE_TIMEINFO_CYCLE_COUNTER_FLAG))
+			ti->out.cycle_counter = cc;
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_MEM_ALLOC): {
@@ -1006,9 +1037,13 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	case _IOC_NR(KBASE_IOCTL_CS_TILER_HEAP_INIT): {
 		union kbase_ioctl_cs_tiler_heap_init *hi =
 			(union kbase_ioctl_cs_tiler_heap_init *)arg;
+		if (hi)
+			mali_emu_log_printf(MALI_EMU_LOG_DEBUG, MALI_EMU_CAT_CSF,
+				"  CS_TILER_HEAP_INIT chunk_size=%u initial=%u max=%u target=%u",
+				hi->in.chunk_size, hi->in.initial_chunks, hi->in.max_chunks, hi->in.target_in_flight);
 		if (!hi || hi->in.chunk_size < LOCAL_PAGE_SIZE ||
 		    hi->in.initial_chunks == 0 ||
-		    hi->in.max_chunks < hi->in.initial_chunks) { ret = -EINVAL; break; }
+		    (hi->in.max_chunks != 0 && hi->in.max_chunks < hi->in.initial_chunks)) { ret = -EINVAL; break; }
 		int hslot = -1;
 		for (uint32_t i = 0; i < KBASE_MAX_HEAPS; i++) {
 			if (!kctx->heaps[i].active) { hslot = (int)i; break; }

@@ -245,28 +245,6 @@ void __free_pages(struct page *p, unsigned int order)
 	free(p);
 }
 
-int kbase_alloc_page_metadata(struct kbase_device *kbdev, struct page *p, dma_addr_t dma_addr,
-			      u8 group_id)
-{
-	if (!p) return -EINVAL;
-	struct kbase_page_metadata *md = (struct kbase_page_metadata *)calloc(1, sizeof(*md));
-	if (!md) return -ENOMEM;
-	md->kbdev = kbdev;
-	md->dma_addr = dma_addr;
-	md->group_id = group_id;
-	spin_lock_init(&md->migrate_lock);
-	p->private_data = md;
-	return 0;
-}
-
-void kbase_free_page_later(struct kbase_device *kbdev, struct page *p)
-{
-	(void)kbdev;
-	if (p && p->private_data) {
-		free(p->private_data);
-		p->private_data = NULL;
-	}
-}
 
 void kbase_csf_scheduler_pages_defer_ctrl_add_pool(struct kbase_mem_pool *pool) { (void)pool; }
 void kbase_csf_scheduler_pages_defer_ctrl_drop_pool(struct kbase_mem_pool *pool, bool from_defer_ctrl) { (void)pool; (void)from_defer_ctrl; }

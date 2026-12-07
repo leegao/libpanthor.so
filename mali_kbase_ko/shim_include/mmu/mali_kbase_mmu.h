@@ -40,6 +40,7 @@
 
 
 struct kbase_mmu_table {
+	struct kbase_context *kctx;
 	phys_addr_t pgd;
 	u8 group_id;
 };

@@ -484,6 +484,112 @@ static void format_drm_ioctl_params(unsigned int nr, const void *arg, char *buf,
 
 static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg);
 
+
+#define PANTHOR_MAX_DMABUF_RESV 256
+struct panthor_dmabuf_resv_slot {
+	bool active;
+	int fd;
+	struct drm_gem_object *obj;
+};
+static struct panthor_dmabuf_resv_slot g_dmabuf_resv[PANTHOR_MAX_DMABUF_RESV];
+static pthread_mutex_t g_dmabuf_resv_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void panthor_dmabuf_resv_register(int fd, struct drm_gem_object *obj)
+{
+	if (fd < 0 || !obj)
+		return;
+	pthread_mutex_lock(&g_dmabuf_resv_lock);
+	for (int i = 0; i < PANTHOR_MAX_DMABUF_RESV; i++) {
+		if (g_dmabuf_resv[i].active && g_dmabuf_resv[i].fd == fd) {
+			drm_gem_object_put(g_dmabuf_resv[i].obj);
+			drm_gem_object_get(obj);
+			g_dmabuf_resv[i].obj = obj;
+			pthread_mutex_unlock(&g_dmabuf_resv_lock);
+			return;
+		}
+	}
+	for (int i = 0; i < PANTHOR_MAX_DMABUF_RESV; i++) {
+		if (!g_dmabuf_resv[i].active) {
+			g_dmabuf_resv[i].active = true;
+			g_dmabuf_resv[i].fd = fd;
+			drm_gem_object_get(obj);
+			g_dmabuf_resv[i].obj = obj;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_dmabuf_resv_lock);
+}
+
+static struct drm_gem_object *panthor_dmabuf_resv_lookup(int fd)
+{
+	if (fd < 0)
+		return NULL;
+	struct drm_gem_object *obj = NULL;
+	pthread_mutex_lock(&g_dmabuf_resv_lock);
+	for (int i = 0; i < PANTHOR_MAX_DMABUF_RESV; i++) {
+		if (g_dmabuf_resv[i].active && g_dmabuf_resv[i].fd == fd) {
+			obj = g_dmabuf_resv[i].obj;
+			drm_gem_object_get(obj);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_dmabuf_resv_lock);
+	return obj;
+}
+
+int panthor_emu_dmabuf_export_sync_file(int dmabuf_fd, uint32_t flags, int *out_sync_fd)
+{
+	if (!out_sync_fd || (flags & ~3U) != 0 || (flags & 3U) == 0)
+		return -EINVAL;
+	struct drm_gem_object *obj = panthor_dmabuf_resv_lookup(dmabuf_fd);
+	struct dma_fence *fence = NULL;
+	if (obj && obj->resv) {
+		enum dma_resv_usage usage = dma_resv_usage_rw((flags & 2U) != 0);
+		int rc = dma_resv_get_singleton(obj->resv, usage, &fence);
+		drm_gem_object_put(obj);
+		if (rc < 0)
+			return rc;
+	} else if (obj) {
+		drm_gem_object_put(obj);
+	}
+	int sfd = ukshim_syncfd_create_from_fence(fence);
+	if (fence)
+		dma_fence_put(fence);
+	if (sfd < 0)
+		return sfd;
+	*out_sync_fd = sfd;
+	return 0;
+}
+
+int panthor_emu_dmabuf_import_sync_file(int dmabuf_fd, uint32_t flags, int sync_fd)
+{
+	if (sync_fd < 0 || (flags & ~3U) != 0 || (flags & 3U) == 0)
+		return -EINVAL;
+	struct drm_gem_object *obj = panthor_dmabuf_resv_lookup(dmabuf_fd);
+	if (!obj || !obj->resv) {
+		if (obj) drm_gem_object_put(obj);
+		return 0;
+	}
+	struct dma_fence *fence = ukshim_syncfd_get_fence(sync_fd);
+	if (!fence)
+		fence = dma_fence_get_stub();
+	dma_resv_lock(obj->resv, NULL);
+	int rc = dma_resv_reserve_fences(obj->resv, 1);
+	if (rc == 0) {
+		enum dma_resv_usage usage = (flags & 2U) ? DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ;
+		dma_resv_add_fence(obj->resv, fence, usage);
+	}
+	dma_resv_unlock(obj->resv);
+	dma_fence_put(fence);
+	drm_gem_object_put(obj);
+	return rc;
+}
+
+int panthor_emu_sync_file_ioctl(int fd, unsigned long request, void *arg)
+{
+	return ukshim_sync_file_ioctl(fd, request, arg);
+}
+
 int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 {
 	unsigned int nr = _IOC_NR(req);
@@ -654,7 +760,6 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		int memfd = -1;
 		size_t bo_sz = 0;
 		ret = ukshim_drm_gem_get_backing(obj, &memfd, NULL, NULL, &bo_sz);
-		drm_gem_object_put(obj);
 		ph->fd = -1;
 		if (ret == 0 && memfd >= 0) {
 			/* Prefer real kernel dma_buf via /dev/udmabuf so X11 DRI3 and Wayland
@@ -675,6 +780,9 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			if (ph->fd < 0)
 				ph->fd = (ph->flags & DRM_CLOEXEC) ? fcntl(memfd, F_DUPFD_CLOEXEC, 0) : dup(memfd);
 		}
+		if (ph->fd >= 0)
+			panthor_dmabuf_resv_register(ph->fd, obj);
+		drm_gem_object_put(obj);
 		pthread_mutex_unlock(&g_emu.lock);
 		return ph->fd >= 0 ? 0 : -1;
 	}

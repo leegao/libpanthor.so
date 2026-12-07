@@ -793,3 +793,169 @@ int ukshim_syncobj_eventfd(struct drm_file *filp, u32 handle, u64 point, s32 fd,
 	drm_syncobj_put(s);
 	return ret;
 }
+
+
+#include <linux/dma-fence-unwrap.h>
+
+struct ukshim_syncfd_cb {
+	struct dma_fence_cb cb;
+	int efd;
+};
+
+static void ukshim_syncfd_signal_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	(void)fence;
+	struct ukshim_syncfd_cb *scb = container_of(cb, struct ukshim_syncfd_cb, cb);
+	uint64_t one = 1;
+	ssize_t r = write(scb->efd, &one, sizeof(one));
+	(void)r;
+	free(scb);
+}
+
+struct dma_fence *ukshim_syncfd_get_fence(int fd)
+{
+	if (fd < 0)
+		return NULL;
+	struct dma_fence *out = NULL;
+	pthread_mutex_lock(&g_syncfd_lock);
+	for (u32 i = 0; i < UKSHIM_MAX_SYNCOBJ_FDS; i++) {
+		if (g_syncfds[i].active && g_syncfds[i].fd == fd) {
+			if (g_syncfds[i].fence)
+				out = dma_fence_get(g_syncfds[i].fence);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_syncfd_lock);
+	return out;
+}
+
+int ukshim_syncfd_create_from_fence(struct dma_fence *fence)
+{
+	if (!fence)
+		fence = dma_fence_get_stub();
+	else
+		dma_fence_get(fence);
+
+	bool already = dma_fence_is_signaled(fence);
+	int efd = eventfd(already ? 1U : 0U, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (efd < 0) {
+		dma_fence_put(fence);
+		return -errno;
+	}
+
+	if (!already) {
+		struct ukshim_syncfd_cb *scb = (struct ukshim_syncfd_cb *)calloc(1, sizeof(*scb));
+		if (scb) {
+			scb->efd = efd;
+			if (dma_fence_add_callback(fence, &scb->cb, ukshim_syncfd_signal_cb) != 0) {
+				uint64_t one = 1;
+				ssize_t r = write(efd, &one, sizeof(one));
+				(void)r;
+				free(scb);
+			}
+		}
+	}
+
+	pthread_mutex_lock(&g_syncfd_lock);
+	for (u32 i = 0; i < UKSHIM_MAX_SYNCOBJ_FDS; i++) {
+		if (!g_syncfds[i].active) {
+			g_syncfds[i].active = true;
+			g_syncfds[i].fd = efd;
+			g_syncfds[i].is_sync_file = true;
+			g_syncfds[i].syncobj = NULL;
+			g_syncfds[i].fence = dma_fence_get(fence);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_syncfd_lock);
+	dma_fence_put(fence);
+	return efd;
+}
+
+struct ukshim_sync_merge_data {
+	char name[32];
+	int32_t fd2;
+	int32_t fence;
+	uint32_t flags;
+	uint32_t pad;
+};
+
+struct ukshim_sync_fence_info {
+	char obj_name[32];
+	char driver_name[32];
+	int32_t status;
+	uint32_t flags;
+	uint64_t timestamp_ns;
+};
+
+struct ukshim_sync_file_info {
+	char name[32];
+	int32_t status;
+	uint32_t flags;
+	uint32_t num_fences;
+	uint32_t pad;
+	uint64_t sync_fence_info;
+};
+
+int ukshim_sync_file_ioctl(int fd, unsigned long request, void *arg)
+{
+	if (!arg || !ukshim_syncobj_is_emulated_sync_fd(fd))
+		return -ENOTTY;
+
+	if (request == 0xc0303e03UL /* SYNC_IOC_MERGE */) {
+		struct ukshim_sync_merge_data *md = (struct ukshim_sync_merge_data *)arg;
+		if (md->flags || md->pad)
+			return -EINVAL;
+		struct dma_fence *f1 = ukshim_syncfd_get_fence(fd);
+		struct dma_fence *f2 = ukshim_syncfd_get_fence(md->fd2);
+		if (!f1 || !f2) {
+			if (f1) dma_fence_put(f1);
+			if (f2) dma_fence_put(f2);
+			return -EINVAL;
+		}
+		struct dma_fence *merged = dma_fence_unwrap_merge(f1, f2);
+		dma_fence_put(f1);
+		dma_fence_put(f2);
+		if (!merged)
+			return -ENOMEM;
+		int new_fd = ukshim_syncfd_create_from_fence(merged);
+		dma_fence_put(merged);
+		if (new_fd < 0)
+			return new_fd;
+		md->fence = new_fd;
+		return 0;
+	}
+
+	if (request == 0xc0383e04UL /* SYNC_IOC_FILE_INFO */) {
+		struct ukshim_sync_file_info *info = (struct ukshim_sync_file_info *)arg;
+		if (info->flags || info->pad)
+			return -EINVAL;
+		struct dma_fence *f = ukshim_syncfd_get_fence(fd);
+		if (!f)
+			f = dma_fence_get_stub();
+		bool sig = dma_fence_is_signaled(f);
+		strncpy(info->name, "panthor_sync_file", sizeof(info->name) - 1);
+		info->name[sizeof(info->name) - 1] = '\0';
+		info->status = sig ? 1 : 0;
+		if (info->num_fences == 0) {
+			info->num_fences = 1;
+			dma_fence_put(f);
+			return 0;
+		}
+		if (info->sync_fence_info) {
+			struct ukshim_sync_fence_info *fi =
+				(struct ukshim_sync_fence_info *)(uintptr_t)info->sync_fence_info;
+			memset(fi, 0, sizeof(*fi));
+			const char *drv = (f->ops && f->ops->get_driver_name) ? f->ops->get_driver_name(f) : "panthor";
+			const char *tl = (f->ops && f->ops->get_timeline_name) ? f->ops->get_timeline_name(f) : "timeline";
+			strncpy(fi->driver_name, drv, sizeof(fi->driver_name) - 1);
+			strncpy(fi->obj_name, tl, sizeof(fi->obj_name) - 1);
+			fi->status = sig ? 1 : 0;
+			fi->timestamp_ns = sig ? (uint64_t)ktime_to_ns(dma_fence_timestamp(f)) : 0;
+		}
+		info->num_fences = 1;
+		dma_fence_put(f);
+		return 0;
+	}
+	return -ENOTTY;
+}

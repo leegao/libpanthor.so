@@ -712,7 +712,9 @@ enum kbase_context_flags {
 	KCTX_DYING = (1U << 3),
 	KCTX_SCHEDULED = (1U << 4),
 };
-struct file { int dummy; };
+struct address_space { const struct movable_operations *m_ops; };
+struct inode { struct address_space *i_mapping; };
+struct file { int dummy; struct inode *f_inode; void *private_data; };
 struct pid { pid_t nr; };
 struct kbase_process {
 	pid_t tgid;
@@ -977,8 +979,12 @@ struct memory_group_manager_device {
 
 struct kbase_mem_migrate {
 	bool inode_allocated;
+	struct inode *inode;
+	struct vfsmount *mnt;
 	struct workqueue_struct *free_pages_workq;
 	struct work_struct free_pages_work;
+	spinlock_t free_pages_lock;
+	struct list_head free_pages_list;
 };
 
 struct kbase_csf_protm_mem_pages_defer_ctrl {
@@ -1089,6 +1095,7 @@ struct kbase_device {
 	struct memory_group_manager_device *mgm_dev;
 	struct memory_group_manager_device default_mgm_dev;
 	struct kbase_mem_migrate mem_migrate;
+	struct kmem_cache *page_metadata_slab;
 	struct rb_root process_root;
 	struct mutex kctx_list_lock;
 	struct list_head kctx_list;
@@ -1311,4 +1318,106 @@ static inline int bitmap_andnot(unsigned long *dst, const unsigned long *src1,
 	}
 	return nz != 0;
 }
+
+#ifndef KBASE_EXPORT_SYMBOL
+#define KBASE_EXPORT_SYMBOL(sym)
+#endif
+#ifndef KBASE_EXPORT_TEST_API
+#define KBASE_EXPORT_TEST_API(sym)
+#endif
+
+
+struct static_key_false { int enabled; };
+#define DEFINE_STATIC_KEY_FALSE(name) struct static_key_false name = { 0 }
+#define static_branch_unlikely(key) ((key)->enabled != 0)
+#define static_branch_likely(key) ((key)->enabled != 0)
+#define static_branch_enable(key) do { (key)->enabled = 1; } while (0)
+#define static_branch_disable(key) do { (key)->enabled = 0; } while (0)
+#ifndef module_param
+#define module_param(name, type, perm)
+#endif
+#ifndef MODULE_PARM_DESC
+#define MODULE_PARM_DESC(parm, desc)
+#endif
+
+typedef unsigned int isolate_mode_t;
+enum migrate_mode { MIGRATE_ASYNC = 0, MIGRATE_SYNC_LIGHT, MIGRATE_SYNC, MIGRATE_SYNC_NO_COPY };
+#ifndef GPU_PAGES_PER_CPU_PAGE
+#define GPU_PAGES_PER_CPU_PAGE 1U
+#endif
+#ifndef WQ_UNBOUND
+#define WQ_UNBOUND (1U << 1)
+#endif
+#ifndef WQ_MEM_RECLAIM
+#define WQ_MEM_RECLAIM (1U << 3)
+#endif
+struct movable_operations {
+	bool (*isolate_page)(struct page *page, isolate_mode_t mode);
+	int (*migrate_page)(struct page *newpage, struct page *page, enum migrate_mode mode);
+	void (*putback_page)(struct page *page);
+};
+static inline void kbase_mem_migrate_set_address_space_ops(struct kbase_device *kbdev, struct file *fp)
+{
+	(void)kbdev; (void)fp;
+}
+
+
+#ifndef _KBASE_MEM_MIGRATE_SHIM_HELPERS
+#define _KBASE_MEM_MIGRATE_SHIM_HELPERS
+#define SetPagePrivate(p) do { (void)(p); } while (0)
+#define ClearPagePrivate(p) do { (void)(p); } while (0)
+#define __SetPageMovable(p, m) do { (void)(p); (void)(m); } while (0)
+#define __ClearPageMovable(p) do { (void)(p); } while (0)
+#define lock_page(p) do { (void)(p); } while (0)
+#define unlock_page(p) do { (void)(p); } while (0)
+#define get_page(p) do { (void)(p); } while (0)
+#define put_page(p) do { (void)(p); } while (0)
+#define get_file(f) do { (void)(f); } while (0)
+#define fput(f) do { (void)(f); } while (0)
+#define unmap_mapping_range(m, h, l, e) do { (void)(m); (void)(h); (void)(l); (void)(e); } while (0)
+#define sema_init(s, n) do { (void)(s); (void)(n); } while (0)
+#define down(s) do { (void)(s); } while (0)
+#define up(s) do { (void)(s); } while (0)
+#ifndef preempt_disable
+#define preempt_disable() do {} while (0)
+#define preempt_enable() do {} while (0)
+#endif
+#ifndef spin_trylock
+static inline int spin_trylock(spinlock_t *l) { return pthread_mutex_trylock(&l->m) == 0; }
+#endif
+#ifndef WARN_ONCE
+#define WARN_ONCE(cond, fmt, ...) WARN_ON(cond)
+#endif
+#ifndef dev_WARN
+#define dev_WARN(dev, fmt, ...) do { (void)(dev); } while (0)
+#endif
+#ifndef alloc_workqueue
+static inline struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned int flags, int max_active, ...)
+{
+	(void)fmt; (void)flags; (void)max_active;
+	return (struct workqueue_struct *)calloc(1, sizeof(int));
+}
+#endif
+#ifndef destroy_workqueue
+static inline void destroy_workqueue(struct workqueue_struct *wq) { free(wq); }
+#endif
+#ifndef INIT_WORK
+#define INIT_WORK(w, fn) do { (void)(w); (void)(fn); } while (0)
+#endif
+static inline bool is_partial(struct tagged_addr t) { (void)t; return false; }
+static inline bool kbase_is_large_pages_enabled(void) { return false; }
+#define static_branch_inc(key) do { (key)->enabled++; } while (0)
+#define static_branch_dec(key) do { if ((key)->enabled > 0) (key)->enabled--; } while (0)
+static inline int kbase_mmu_migrate_pgd_page(struct tagged_addr old_p, struct tagged_addr new_p, dma_addr_t old_dma, dma_addr_t new_dma)
+{
+	(void)old_p; (void)new_p; (void)old_dma; (void)new_dma;
+	return -EAGAIN;
+}
+static inline int kbase_mmu_migrate_data_page(struct tagged_addr old_p, struct tagged_addr new_p, dma_addr_t old_dma, dma_addr_t new_dma)
+{
+	(void)old_p; (void)new_p; (void)old_dma; (void)new_dma;
+	return -EAGAIN;
+}
+#endif
+
 #endif /* _MALI_KBASE_UKSHIM_H_ */

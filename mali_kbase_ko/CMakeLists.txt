@@ -22,6 +22,7 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_util.c
     kernel_subset/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_time.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_reg_track.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem_migrate.c
     kernel_subset/drivers/gpu/arm/midgard/context/mali_kbase_context.c
     kernel_subset/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_csf.c
     src/kbase_ko_shim_runtime.c

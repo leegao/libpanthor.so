@@ -302,25 +302,37 @@ void iommu_pages_free_incoherent(void *virt, struct device *dev)
 	iommu_free_pages(virt);
 }
 
-static int (*g_panthor_mod_init)(void) = NULL;
+#define UKSHIM_MAX_MOD_INITS 16
+static int (*g_panthor_mod_inits[UKSHIM_MAX_MOD_INITS])(void);
+static size_t g_panthor_mod_init_count = 0;
 static struct platform_driver *g_registered_pdrv = NULL;
 static bool g_panthor_mod_inited = false;
 
 void ukshim_set_panthor_module_init(int (*fn)(void))
 {
-	g_panthor_mod_init = fn;
+	if (!fn)
+		return;
+	for (size_t i = 0; i < g_panthor_mod_init_count; i++) {
+		if (g_panthor_mod_inits[i] == fn)
+			return;
+	}
+	if (g_panthor_mod_init_count < UKSHIM_MAX_MOD_INITS)
+		g_panthor_mod_inits[g_panthor_mod_init_count++] = fn;
 }
 
 int ukshim_run_panthor_module_init(void)
 {
 	if (g_panthor_mod_inited)
 		return 0;
-	if (!g_panthor_mod_init)
+	if (g_panthor_mod_init_count == 0)
 		return -ENODEV;
-	int ret = g_panthor_mod_init();
-	if (ret == 0)
-		g_panthor_mod_inited = true;
-	return ret;
+	for (size_t i = 0; i < g_panthor_mod_init_count; i++) {
+		int ret = g_panthor_mod_inits[i]();
+		if (ret != 0)
+			return ret;
+	}
+	g_panthor_mod_inited = true;
+	return 0;
 }
 
 int platform_driver_register(struct platform_driver *drv)
@@ -510,3 +522,6 @@ long schedule_timeout(long timeout)
 	long rem_jiffies = (long)((uint64_t)rem_ns / (1000000000ULL / (uint64_t)HZ));
 	return rem_jiffies > 0 ? rem_jiffies : 1;
 }
+
+static struct workqueue_struct g_ukshim_system_wq;
+struct workqueue_struct *system_wq = &g_ukshim_system_wq;

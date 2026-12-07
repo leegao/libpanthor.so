@@ -1,3 +1,4 @@
+#include <time.h>
 #include "panthor_cts_common.hpp"
 
 using namespace panthor_cts;
@@ -96,7 +97,7 @@ int main()
 	tw.handles = reinterpret_cast<uint64_t>(&tl_sync);
 	tw.points = reinterpret_cast<uint64_t>(&wait_pt);
 	tw.count_handles = 1;
-	tw.timeout_nsec = 2000000000LL;
+	struct timespec ts_now{}; clock_gettime(CLOCK_MONOTONIC, &ts_now); tw.timeout_nsec = static_cast<int64_t>(ts_now.tv_sec) * 1000000000LL + ts_now.tv_nsec + 2000000000LL;
 	tw.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
 	CTS_CHECK(cli.ioctl_call(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &tw) == 0);
 
