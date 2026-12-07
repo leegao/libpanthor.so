@@ -469,6 +469,13 @@ int panthor_emu_ioctl_drm(int fd, unsigned long req, void *arg)
 		if (ret < 0) { errno = -ret; return -1; }
 		return 0;
 	}
+	if (nr == 0xCF /* DRM_IOCTL_SYNCOBJ_EVENTFD */) {
+		struct { __u32 handle; __u32 flags; __u64 point; __s32 fd; __u32 pad; } *ev = (void *)arg;
+		ret = ukshim_syncobj_eventfd(filp, ev->handle, ev->point, ev->fd, ev->flags);
+		pthread_mutex_unlock(&g_emu.lock);
+		if (ret < 0) { errno = -ret; return -1; }
+		return 0;
+	}
 	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)) {
 		struct drm_syncobj_handle *sh = (struct drm_syncobj_handle *)arg;
 		ret = ukshim_syncobj_handle_to_fd(filp, sh->handle, sh->flags, &sh->fd);

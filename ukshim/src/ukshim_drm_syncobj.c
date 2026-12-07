@@ -5,9 +5,44 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+static void syncobj_notify_eventfds_locked(struct drm_syncobj *s)
+{
+	for (int i = 0; i < 8; i++) {
+		if (!s->eventfd_waiters[i].active)
+			continue;
+		u64 pt = s->eventfd_waiters[i].point;
+		bool fire = false;
+		if (s->eventfd_waiters[i].wait_available) {
+			if (pt == 0)
+				fire = (s->fence != NULL || s->submitted_point > 0);
+			else
+				fire = (s->submitted_point >= pt);
+		} else {
+			if (pt == 0)
+				fire = (s->signaled_point > 0) || (s->fence && dma_fence_is_signaled(s->fence));
+			else
+				fire = (s->signaled_point >= pt);
+		}
+		if (fire) {
+			uint64_t one = 1;
+			ssize_t r = write(s->eventfd_waiters[i].dup_fd, &one, sizeof(one));
+			(void)r;
+			close(s->eventfd_waiters[i].dup_fd);
+			s->eventfd_waiters[i].dup_fd = -1;
+			s->eventfd_waiters[i].active = false;
+		}
+	}
+}
+
 static void syncobj_free_kref(struct kref *kref)
 {
 	struct drm_syncobj *syncobj = container_of(kref, struct drm_syncobj, refcount);
+	for (int i = 0; i < 8; i++) {
+		if (syncobj->eventfd_waiters[i].active && syncobj->eventfd_waiters[i].dup_fd >= 0) {
+			close(syncobj->eventfd_waiters[i].dup_fd);
+			syncobj->eventfd_waiters[i].active = false;
+		}
+	}
 	if (syncobj->fence)
 		dma_fence_put(syncobj->fence);
 	kfree(syncobj);
@@ -108,6 +143,7 @@ static void syncobj_fence_signaled_cb(struct dma_fence *fence, struct dma_fence_
 	spin_lock(&s->lock);
 	if (ctx->point > s->signaled_point)
 		s->signaled_point = ctx->point;
+	syncobj_notify_eventfds_locked(s);
 	wake_up_all(&s->waitq);
 	spin_unlock(&s->lock);
 	drm_syncobj_put(s);
@@ -122,7 +158,8 @@ static void syncobj_attach_fence_cb_locked(struct drm_syncobj *s,
 	if (dma_fence_is_signaled(fence)) {
 		if (point > s->signaled_point)
 			s->signaled_point = point;
-		wake_up_all(&s->waitq);
+		syncobj_notify_eventfds_locked(s);
+	wake_up_all(&s->waitq);
 		return;
 	}
 	struct syncobj_cb_ctx *ctx = (struct syncobj_cb_ctx *)kzalloc(sizeof(*ctx), GFP_KERNEL);
@@ -134,7 +171,8 @@ static void syncobj_attach_fence_cb_locked(struct drm_syncobj *s,
 	if (dma_fence_add_callback(fence, &ctx->cb, syncobj_fence_signaled_cb) != 0) {
 		if (point > s->signaled_point)
 			s->signaled_point = point;
-		wake_up_all(&s->waitq);
+		syncobj_notify_eventfds_locked(s);
+	wake_up_all(&s->waitq);
 		drm_syncobj_put(s);
 		kfree(ctx);
 	}
@@ -155,6 +193,7 @@ void drm_syncobj_replace_fence(struct drm_syncobj *syncobj,
 		syncobj->submitted_point = syncobj->submitted_point ? syncobj->submitted_point : 1;
 		syncobj_attach_fence_cb_locked(syncobj, fence, 1);
 	}
+	syncobj_notify_eventfds_locked(syncobj);
 	wake_up_all(&syncobj->waitq);
 	spin_unlock(&syncobj->lock);
 	if (old)
@@ -177,6 +216,7 @@ void drm_syncobj_add_point(struct drm_syncobj *syncobj,
 	struct dma_fence *old = syncobj->fence;
 	syncobj->fence = fence ? dma_fence_get(fence) : dma_fence_get_stub();
 	syncobj_attach_fence_cb_locked(syncobj, syncobj->fence, point);
+	syncobj_notify_eventfds_locked(syncobj);
 	wake_up_all(&syncobj->waitq);
 	spin_unlock(&syncobj->lock);
 	if (old)
@@ -308,7 +348,8 @@ int ukshim_syncobj_signal(struct drm_file *filp, const u32 *handles,
 		if (s->fence)
 			dma_fence_put(s->fence);
 		s->fence = stub;
-		wake_up_all(&s->waitq);
+		syncobj_notify_eventfds_locked(s);
+	wake_up_all(&s->waitq);
 		spin_unlock(&s->lock);
 		drm_syncobj_put(s);
 	}
@@ -541,4 +582,56 @@ void ukshim_syncobj_notify_fd_closed(int fd)
 	pthread_mutex_unlock(&g_syncfd_lock);
 	if (so) drm_syncobj_put(so);
 	if (f) dma_fence_put(f);
+}
+
+int ukshim_syncobj_eventfd(struct drm_file *filp, u32 handle, u64 point, s32 fd, u32 flags)
+{
+	if (!filp || fd < 0)
+		return -EINVAL;
+	if (flags & ~1U /* DRM_SYNCOBJ_EVENTFD_FLAGS_WAIT_AVAILABLE */)
+		return -EINVAL;
+	struct drm_syncobj *s = drm_syncobj_find(filp, handle);
+	if (!s)
+		return -ENOENT;
+
+	int dup_fd = dup(fd);
+	if (dup_fd < 0) {
+		drm_syncobj_put(s);
+		return -errno;
+	}
+
+	int ret = 0;
+	spin_lock(&s->lock);
+	bool wait_avail = (flags & 1U) != 0;
+	bool fire_now = false;
+	if (wait_avail) {
+		fire_now = (point == 0) ? (s->fence != NULL || s->submitted_point > 0)
+		                        : (s->submitted_point >= point);
+	} else {
+		fire_now = (point == 0) ? ((s->signaled_point > 0) || (s->fence && dma_fence_is_signaled(s->fence)))
+		                        : (s->signaled_point >= point);
+	}
+	if (fire_now) {
+		uint64_t one = 1;
+		ssize_t r = write(dup_fd, &one, sizeof(one));
+		(void)r;
+		close(dup_fd);
+	} else {
+		int slot = -1;
+		for (int i = 0; i < 8; i++) {
+			if (!s->eventfd_waiters[i].active) { slot = i; break; }
+		}
+		if (slot < 0) {
+			close(dup_fd);
+			ret = -ENOSPC;
+		} else {
+			s->eventfd_waiters[slot].active = true;
+			s->eventfd_waiters[slot].wait_available = wait_avail;
+			s->eventfd_waiters[slot].point = point;
+			s->eventfd_waiters[slot].dup_fd = dup_fd;
+		}
+	}
+	spin_unlock(&s->lock);
+	drm_syncobj_put(s);
+	return ret;
 }

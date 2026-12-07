@@ -17,6 +17,7 @@ add_library(panthor_host_runtime STATIC
     src/panthor_vgpu.c
     ${CSF_EMU_DIR}/lifted_csffw.c
     ${CSF_EMU_DIR}/csffw_dump.c
+    ${CSF_EMU_DIR}/valhall_exec.c
 )
 target_include_directories(panthor_host_runtime
     PUBLIC
@@ -172,3 +173,9 @@ add_test(NAME test_wsi_prime_syncobj_dump COMMAND test_wsi_prime_syncobj_dump)
 
 # ARM mali_kbase r54p3 userspace kernel-driver library & /dev/mali0 emulator
 add_subdirectory(mali_kbase_ko)
+
+add_executable(test_m5_kbase_gpuprops_valhall_exec
+    tests/test_m5_kbase_gpuprops_valhall_exec.c
+)
+target_link_libraries(test_m5_kbase_gpuprops_valhall_exec PRIVATE mali_kbase_ko panthor_kernel_lifted panthor_host_runtime)
+add_test(NAME test_m5_kbase_gpuprops_valhall_exec COMMAND test_m5_kbase_gpuprops_valhall_exec)

@@ -6,6 +6,9 @@ add_library(mali_kbase_ko STATIC
     src/kbase_ko_host_abi_default.c
     src/kbase_ko_device.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_disjoint_events.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_gpuprops.c
+    src/kbase_ko_gpuprops_backend.c
 )
 target_include_directories(mali_kbase_ko
     PUBLIC

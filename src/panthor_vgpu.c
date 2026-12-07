@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "panthor_vgpu.h"
 #include "lifted_csffw.h"
+#include "valhall_exec.h"
 #include "linux/ukshim_phys_arena.h"
 
 #include <errno.h>
@@ -249,6 +250,7 @@ static void vgpu_csf_gpu_run_hook(struct csffw_emu_state *st,
 	spd.workgroup_z = info->wg_z;
 	spd.flags = info->opcode;
 
+	(void)valhall_exec_on_gpu_run(st, info, NULL);
 	if (vgpu->abi.isa2spirv_execute_shader)
 		vgpu->abi.isa2spirv_execute_shader(&spd);
 

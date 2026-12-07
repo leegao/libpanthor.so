@@ -23,6 +23,12 @@ struct drm_syncobj {
 	u64 signaled_point;
 	u64 submitted_point;
 	bool is_timeline;
+	struct {
+		bool active;
+		bool wait_available;
+		u64 point;
+		int dup_fd;
+	} eventfd_waiters[8];
 };
 
 static inline struct dma_fence_chain *dma_fence_chain_alloc(void)
@@ -67,6 +73,7 @@ int ukshim_syncobj_transfer(struct drm_file *filp, u32 dst_handle, u64 dst_point
 
 int ukshim_syncobj_handle_to_fd(struct drm_file *filp, u32 handle, u32 flags, s32 *out_fd);
 int ukshim_syncobj_fd_to_handle(struct drm_file *filp, s32 fd, u32 flags, u32 *io_handle);
+int ukshim_syncobj_eventfd(struct drm_file *filp, u32 handle, u64 point, s32 fd, u32 flags);
 void ukshim_syncobj_notify_fd_closed(int fd);
 
 #endif /* _UKSHIM_DRM_DRM_SYNCOBJ_H */

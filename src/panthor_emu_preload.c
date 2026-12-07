@@ -302,7 +302,17 @@ int ioctl(int fd, unsigned long request, ...)
 	va_end(ap);
 	if (panthor_emu_is_panthor_fd(fd))
 		return panthor_emu_ioctl_drm(fd, request, arg);
-	return g_real.ioctl_fn(fd, request, arg);
+	int r = g_real.ioctl_fn(fd, request, arg);
+	/* M5.3: memfd fallback FDs are host-coherent; treat DMA_BUF_IOCTL_SYNC as no-op */
+	if (r < 0 && request == 0x40086200UL /* DMA_BUF_IOCTL_SYNC */ &&
+	    (errno == ENOTTY || errno == EINVAL)) {
+		struct stat st_buf;
+		if (fstat(fd, &st_buf) == 0 && S_ISREG(st_buf.st_mode)) {
+			errno = 0;
+			return 0;
+		}
+	}
+	return r;
 }
 
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)

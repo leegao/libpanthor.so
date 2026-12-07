@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "kbase_ko_host_abi.h"
+#include "valhall_exec.h"
 #include "linux/ukshim_phys_arena.h"
 
 #include <errno.h>
@@ -282,6 +283,7 @@ static void kbase_csf_gpu_run_cb(struct csffw_emu_state *st,
 	struct kbase_csf_exec_ctx *ectx = (struct kbase_csf_exec_ctx *)user;
 	if (!ectx || !info)
 		return;
+	(void)valhall_exec_on_gpu_run(st, info, NULL);
 	switch (info->opcode) {
 	case 0x04U: /* RUN_COMPUTE */
 	case 0x09U: /* RUN_COMPUTE_INDIRECT */

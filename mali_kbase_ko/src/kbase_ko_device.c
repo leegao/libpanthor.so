@@ -82,8 +82,7 @@ struct kbase_ko_device {
 	pthread_mutex_t lock;
 	uint32_t next_ctx_id;
 	struct kbase_ko_stats stats;
-	uint8_t gpuprops_buf[1024];
-	size_t gpuprops_size;
+	void *kbdev;
 };
 
 struct kbase_ko_context {
@@ -107,94 +106,12 @@ struct kbase_ko_context {
 	uint32_t next_group_uid;
 };
 
-/* TLV property encoder matching upstream drivers/gpu/arm/midgard/mali_kbase_gpuprops.c */
-
-static void prop_append(uint8_t *buf, size_t *off, size_t cap,
-			uint32_t id, uint8_t size_code, uint64_t val)
-{
-	size_t nbytes = (size_t)1U << size_code;
-	if (*off + 4U + nbytes > cap)
-		return;
-	uint32_t hdr = (id << 2) | (size_code & 3U);
-	memcpy(buf + *off, &hdr, 4U);
-	*off += 4U;
-	memcpy(buf + *off, &val, nbytes);
-	*off += nbytes;
-}
-
-static void build_mali_g715_gpuprops(struct kbase_ko_device *dev)
-{
-	size_t off = 0;
-	uint8_t *b = dev->gpuprops_buf;
-	size_t cap = sizeof(dev->gpuprops_buf);
-
-#define P8(id, v)  prop_append(b, &off, cap, (id), KBASE_GPUPROP_VALUE_SIZE_U8,  (uint64_t)(v))
-#define P16(id, v) prop_append(b, &off, cap, (id), KBASE_GPUPROP_VALUE_SIZE_U16, (uint64_t)(v))
-#define P32(id, v) prop_append(b, &off, cap, (id), KBASE_GPUPROP_VALUE_SIZE_U32, (uint64_t)(v))
-#define P64(id, v) prop_append(b, &off, cap, (id), KBASE_GPUPROP_VALUE_SIZE_U64, (uint64_t)(v))
-
-	/* Mali-G715 MC7 (arch 11.8.0, product_id 0xb802) matching panthor_vgpu */
-	P32(KBASE_GPUPROP_PRODUCT_ID, 0xb802U);
-	P16(KBASE_GPUPROP_VERSION_STATUS, 0U);
-	P16(KBASE_GPUPROP_MINOR_REVISION, 0U);
-	P16(KBASE_GPUPROP_MAJOR_REVISION, 0U);
-	P32(KBASE_GPUPROP_GPU_FREQ_KHZ_MAX, 850000U);
-	P32(KBASE_GPUPROP_LOG2_PROGRAM_COUNTER_SIZE, 48U);
-	P32(KBASE_GPUPROP_TEXTURE_FEATURES_0, 0x00fe001eU);
-	P32(KBASE_GPUPROP_TEXTURE_FEATURES_1, 0x0000ffffU);
-	P32(KBASE_GPUPROP_TEXTURE_FEATURES_2, 0x9f81ffffU);
-	P32(KBASE_GPUPROP_TEXTURE_FEATURES_3, 0x00000000U);
-	P64(KBASE_GPUPROP_GPU_AVAILABLE_MEMORY_SIZE, 4ULL * 1024ULL * 1024ULL * 1024ULL);
-	P8(KBASE_GPUPROP_NUM_EXEC_ENGINES, 2U);
-
-	P8(KBASE_GPUPROP_L2_LOG2_LINE_SIZE, 6U);
-	P8(KBASE_GPUPROP_L2_LOG2_CACHE_SIZE, 19U);
-	P8(KBASE_GPUPROP_L2_NUM_L2_SLICES, 1U);
-
-	P32(KBASE_GPUPROP_TILER_BIN_SIZE_BYTES, 128U);
-	P32(KBASE_GPUPROP_TILER_MAX_ACTIVE_LEVELS, 8U);
-
-	P32(KBASE_GPUPROP_MAX_THREADS, 2048U);
-	P32(KBASE_GPUPROP_MAX_WORKGROUP_SIZE, 1024U);
-	P32(KBASE_GPUPROP_MAX_BARRIER_SIZE, 1024U);
-	P16(KBASE_GPUPROP_MAX_REGISTERS, 65535U);
-	P8(KBASE_GPUPROP_MAX_TASK_QUEUE, 16U);
-	P8(KBASE_GPUPROP_MAX_THREAD_GROUP_SPLIT, 0U);
-	P8(KBASE_GPUPROP_IMPL_TECH, 0U);
-	P32(KBASE_GPUPROP_TLS_ALLOC, 2048U);
-
-	P32(KBASE_GPUPROP_RAW_SHADER_PRESENT, 0x7fU);
-	P32(KBASE_GPUPROP_RAW_TILER_PRESENT, 0x1U);
-	P32(KBASE_GPUPROP_RAW_L2_PRESENT, 0x1U);
-	P32(KBASE_GPUPROP_RAW_STACK_PRESENT, 0x7fU);
-	P32(KBASE_GPUPROP_RAW_L2_FEATURES, 0x07130206U);
-	P32(KBASE_GPUPROP_RAW_CORE_FEATURES, 0x00000000U);
-	P32(KBASE_GPUPROP_RAW_MEM_FEATURES, 0x00000001U);
-	P32(KBASE_GPUPROP_RAW_MMU_FEATURES, 0x00002830U);
-	P32(KBASE_GPUPROP_RAW_AS_PRESENT, 0xffU);
-	P32(KBASE_GPUPROP_RAW_JS_PRESENT, 0x0U);
-	P32(KBASE_GPUPROP_RAW_TILER_FEATURES, 0x00000809U);
-	P32(KBASE_GPUPROP_RAW_THREAD_MAX_THREADS, 2048U);
-	P32(KBASE_GPUPROP_RAW_THREAD_MAX_WORKGROUP_SIZE, 1024U);
-	P32(KBASE_GPUPROP_RAW_THREAD_MAX_BARRIER_SIZE, 1024U);
-	P32(KBASE_GPUPROP_RAW_THREAD_FEATURES, 0x0a040400U);
-	P32(KBASE_GPUPROP_RAW_COHERENCY_MODE, 31U /* COHERENCY_NONE */);
-	P32(KBASE_GPUPROP_RAW_THREAD_TLS_ALLOC, 2048U);
-	P32(KBASE_GPUPROP_RAW_GPU_ID, 0xb8020000U);
-	P64(KBASE_GPUPROP_RAW_GPU_FEATURES, 0x0ULL);
-
-	P32(KBASE_GPUPROP_COHERENCY_NUM_GROUPS, 1U);
-	P32(KBASE_GPUPROP_COHERENCY_NUM_CORE_GROUPS, 1U);
-	P32(KBASE_GPUPROP_COHERENCY_COHERENCY, 31U);
-	P64(KBASE_GPUPROP_COHERENCY_GROUP_0, 0x7fULL);
-
-#undef P8
-#undef P16
-#undef P32
-#undef P64
-
-	dev->gpuprops_size = off;
-}
+/* Unmodified upstream mali_kbase_gpuprops.c + mali_kbase_disjoint_events.c bridge */
+extern void *kbase_ko_kbdev_create(void);
+extern void kbase_ko_kbdev_destroy(void *kbdev_opaque);
+extern const void *kbase_ko_kbdev_get_gpuprops_buf(void *kbdev_opaque, size_t *out_size);
+extern uint32_t kbase_ko_kbdev_get_disjoint_count(void *kbdev_opaque);
+extern void kbase_ko_kbdev_signal_disjoint(void *kbdev_opaque);
 
 struct kbase_ko_device *kbase_ko_device_create(const struct kbase_ko_host_abi *abi)
 {
@@ -207,7 +124,12 @@ struct kbase_ko_device *kbase_ko_device_create(const struct kbase_ko_host_abi *a
 		dev->abi = kbase_ko_host_abi_default();
 	pthread_mutex_init(&dev->lock, NULL);
 	dev->next_ctx_id = 1;
-	build_mali_g715_gpuprops(dev);
+	dev->kbdev = kbase_ko_kbdev_create();
+	if (!dev->kbdev) {
+		pthread_mutex_destroy(&dev->lock);
+		free(dev);
+		return NULL;
+	}
 	return dev;
 }
 
@@ -215,6 +137,7 @@ void kbase_ko_device_destroy(struct kbase_ko_device *dev)
 {
 	if (!dev)
 		return;
+	kbase_ko_kbdev_destroy(dev->kbdev);
 	pthread_mutex_destroy(&dev->lock);
 	free(dev);
 }
@@ -552,13 +475,16 @@ int kbase_ko_ioctl(struct kbase_ko_context *kctx, unsigned long req, void *arg)
 	case _IOC_NR(KBASE_IOCTL_GET_GPUPROPS): {
 		struct kbase_ioctl_get_gpuprops *gp = (struct kbase_ioctl_get_gpuprops *)arg;
 		if (!gp) { ret = -EINVAL; break; }
+		size_t prop_sz = 0;
+		const void *prop_buf = kbase_ko_kbdev_get_gpuprops_buf(dev->kbdev, &prop_sz);
+		if (!prop_buf || prop_sz == 0) { ret = -ENODEV; break; }
 		if (gp->size == 0) {
-			ret = (int)dev->gpuprops_size;
-		} else if (gp->size < dev->gpuprops_size) {
+			ret = (int)prop_sz;
+		} else if (gp->size < prop_sz) {
 			ret = -EINVAL;
 		} else {
-			memcpy((void *)(uintptr_t)gp->buffer, dev->gpuprops_buf, dev->gpuprops_size);
-			ret = (int)dev->gpuprops_size;
+			memcpy((void *)(uintptr_t)gp->buffer, prop_buf, prop_sz);
+			ret = (int)prop_sz;
 		}
 		break;
 	}
@@ -656,7 +582,7 @@ int kbase_ko_ioctl(struct kbase_ko_context *kctx, unsigned long req, void *arg)
 		break;
 	case _IOC_NR(KBASE_IOCTL_DISJOINT_QUERY): {
 		struct kbase_ioctl_disjoint_query *dq = (struct kbase_ioctl_disjoint_query *)arg;
-		if (dq) dq->counter = 0;
+		if (dq) dq->counter = kbase_ko_kbdev_get_disjoint_count(dev->kbdev);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CONTEXT_PRIORITY_CHECK): {
@@ -959,4 +885,11 @@ ssize_t kbase_ko_read_event(struct kbase_ko_context *kctx, void *buf, size_t cou
 		return 0;
 	memset(buf, 0, count);
 	return 0;
+}
+
+void kbase_ko_device_signal_disjoint(struct kbase_ko_device *dev)
+{
+	if (!dev || !dev->kbdev)
+		return;
+	kbase_ko_kbdev_signal_disjoint(dev->kbdev);
 }

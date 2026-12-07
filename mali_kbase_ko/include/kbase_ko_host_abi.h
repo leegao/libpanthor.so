@@ -119,6 +119,7 @@ struct kbase_ko_stats {
 
 struct kbase_ko_device *kbase_ko_device_create(const struct kbase_ko_host_abi *abi);
 void kbase_ko_device_destroy(struct kbase_ko_device *dev);
+void kbase_ko_device_signal_disjoint(struct kbase_ko_device *dev);
 void kbase_ko_device_get_stats(struct kbase_ko_device *dev, struct kbase_ko_stats *out);
 
 struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev);
