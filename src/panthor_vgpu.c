@@ -263,6 +263,8 @@ static void vgpu_csf_gpu_run_hook(struct csffw_emu_state *st,
 }
 
 
+static bool vgpu_as0_write32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint32_t val);
+static bool vgpu_as0_read32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint32_t *out);
 static bool vgpu_as0_read64_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint64_t *out)
 {
 	struct panthor_lpae_walk_result w;
@@ -399,6 +401,17 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				pthread_mutex_lock(&vgpu->lock);
 				vgpu->cs_blocked[g][s] = still_blocked;
 				vgpu->cs_pending_extract[g][s] = cur;
+				if (delta_faults > 0) {
+					uint32_t cs_out = cs_in + 0x100U;
+					uint32_t old_cs_ack = 0;
+					vgpu_as0_read32_unlocked(vgpu, cs_out + 0x00, &old_cs_ack);
+					vgpu_as0_write32_unlocked(vgpu, cs_out + 0x84, emu->fault_code ? emu->fault_code : 0x49U);
+					vgpu_as0_write32_unlocked(vgpu, cs_out + 0x90, (uint32_t)(emu->fault_pc & 0xFFFFFFFFULL));
+					vgpu_as0_write32_unlocked(vgpu, cs_out + 0x94, (uint32_t)(emu->fault_pc >> 32));
+					vgpu_as0_write32_unlocked(vgpu, cs_out + 0x00, old_cs_ack ^ (1U << 30)); /* CS_FATAL */
+					csg_out_p[3] ^= (1U << s); /* cs_irq_req */
+					csg_had_work = true;
+				}
 				if (!still_blocked || total_syncs > 0) {
 					vgpu->stats.csf_rings_executed++;
 					vgpu->stats.csf_sync_ops += total_syncs;

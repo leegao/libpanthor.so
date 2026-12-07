@@ -28,6 +28,10 @@
 #include <linux/dma-fence-chain.h>
 #include <linux/dma-fence-unwrap.h>
 #include <drm/gpu_scheduler.h>
+#include <linux/sync_file.h>
+#include <linux/file.h>
+#include <drm/drm_vma_manager.h>
+extern void ukshim_vfs_notify_fd_closed(int fd);
 
 #define CHECK(cond) do { \
 	if (!(cond)) { \
@@ -298,12 +302,79 @@ static int test_drm_sched_multi_job(void)
 	return 0;
 }
 
+
+static int test_sync_file_and_vma_manager(void)
+{
+	/* 1. Unmodified drivers/dma-buf/sync_file.c: create, get_name, get_fence, signal */
+	spinlock_t lock;
+	spin_lock_init(&lock);
+	u64 ctx = dma_fence_context_alloc(1);
+	struct dma_fence *f = alloc_st_fence(&lock, ctx, 7);
+	CHECK(f != NULL);
+
+	struct sync_file *sf = sync_file_create(f);
+	CHECK(sf != NULL && sf->file != NULL);
+	char namebuf[64];
+	const char *nm = sync_file_get_name(sf, namebuf, sizeof(namebuf));
+	CHECK(nm != NULL && strlen(nm) > 0);
+
+	int fd = get_unused_fd_flags(O_CLOEXEC);
+	CHECK(fd >= 0);
+	fd_install(fd, sf->file);
+
+	struct dma_fence *extracted = sync_file_get_fence(fd);
+	CHECK(extracted == f);
+	CHECK(!dma_fence_is_signaled(extracted));
+	dma_fence_signal(f);
+	CHECK(dma_fence_is_signaled(extracted));
+	dma_fence_put(extracted);
+
+	/* Release VFS slot + close fd */
+	fput(sf->file);
+	ukshim_vfs_notify_fd_closed(fd);
+	close(fd);
+	dma_fence_put(f);
+
+	/* 2. Unmodified drivers/gpu/drm/drm_vma_manager.c: init, add, lookup, allow/revoke, remove */
+	struct drm_vma_offset_manager mgr;
+	drm_vma_offset_manager_init(&mgr, 0x100, 0x1000);
+
+	struct drm_vma_offset_node n1, n2;
+	drm_vma_node_reset(&n1);
+	drm_vma_node_reset(&n2);
+	CHECK(drm_vma_offset_add(&mgr, &n1, 16) == 0);
+	CHECK(drm_vma_offset_add(&mgr, &n2, 32) == 0);
+	CHECK(drm_vma_node_start(&n1) >= 0x100);
+	CHECK(drm_vma_node_start(&n2) >= 0x100);
+	CHECK(drm_vma_node_start(&n1) != drm_vma_node_start(&n2));
+
+	struct drm_vma_offset_node *found =
+		drm_vma_offset_lookup_locked(&mgr, drm_vma_node_start(&n2), 32);
+	CHECK(found == &n2);
+	struct drm_vma_offset_node *exact =
+		drm_vma_offset_exact_lookup_locked(&mgr, drm_vma_node_start(&n1), 16);
+	CHECK(exact == &n1);
+
+	struct drm_file *dummy_tag = (struct drm_file *)(uintptr_t)0x12340000;
+	CHECK(!drm_vma_node_is_allowed(&n1, dummy_tag));
+	CHECK(drm_vma_node_allow(&n1, dummy_tag) == 0);
+	CHECK(drm_vma_node_is_allowed(&n1, dummy_tag));
+	drm_vma_node_revoke(&n1, dummy_tag);
+	CHECK(!drm_vma_node_is_allowed(&n1, dummy_tag));
+
+	drm_vma_offset_remove(&mgr, &n1);
+	drm_vma_offset_remove(&mgr, &n2);
+	drm_vma_offset_manager_destroy(&mgr);
+	return 0;
+}
+
 int main(void)
 {
 	CHECK(test_xarray_radix_and_marks() == 0);
 	CHECK(test_dma_fence_and_resv() == 0);
 	CHECK(test_fence_array_chain_unwrap() == 0);
 	CHECK(test_drm_sched_multi_job() == 0);
-	printf("test_upstream_xarray_dmabuf_selftests: PASS (xarray, dma_fence, dma_resv, array/chain/unwrap, drm_sched)\n");
+	CHECK(test_sync_file_and_vma_manager() == 0);
+	printf("test_upstream_xarray_dmabuf_selftests: PASS (xarray, dma_fence, dma_resv, array/chain/unwrap, drm_sched, sync_file, drm_vma_manager)\n");
 	return 0;
 }

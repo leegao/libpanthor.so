@@ -125,6 +125,9 @@ struct kbase_ko_context {
 	uint32_t next_group_uid;
 	void *mem_profile_buf;
 	size_t mem_profile_len;
+	void *regtrack_ctx;
+	uint32_t num_fixed_allocs;
+	uint32_t num_fixable_allocs;
 };
 
 /* Unmodified upstream mali_kbase_gpuprops.c + mali_kbase_disjoint_events.c bridge */
@@ -136,6 +139,12 @@ extern void kbase_ko_kbdev_signal_disjoint(void *kbdev_opaque);
 extern int kbase_ko_kbdev_verify_mem_pool_group(void *kbdev_opaque, uint32_t *out_small_inited, uint32_t *out_large_inited);
 extern int kbase_ko_kbdev_verify_fence_and_csf_sync(void *kbdev_opaque, char *kcpu_dump_out, size_t kcpu_dump_cap, char *gpu_dump_out, size_t gpu_dump_cap);
 extern void kbase_ko_kbdev_get_hw_mask_counts(void *kbdev_opaque, uint32_t *out_feature_bits, uint32_t *out_issue_bits);
+extern void *kbase_ko_regtrack_create(void *kbdev_opaque);
+extern void kbase_ko_regtrack_destroy(void *rt_opaque);
+extern int kbase_ko_regtrack_register_region(void *rt_opaque, uint64_t gpu_va, size_t va_pages, void *cookie_ptr);
+extern void kbase_ko_regtrack_unregister_region(void *rt_opaque, uint64_t gpu_va);
+extern void *kbase_ko_regtrack_find_enclosing(void *rt_opaque, uint64_t gpu_va);
+extern int kbase_ko_cpu_queue_dump(void *rt_opaque, uint64_t buffer, uint64_t size, char *formatted_out, size_t formatted_cap);
 
 struct kbase_ko_device *kbase_ko_device_create(const struct kbase_ko_host_abi *abi)
 {
@@ -195,6 +204,7 @@ struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev)
 	kctx->next_cookie_pfn = (BASE_MEM_COOKIE_BASE >> LOCAL_PAGE_SHIFT);
 	kctx->next_user_io_pfn = 0x40000ULL; /* 0x40000000 byte base, 64 KiB stride */
 	kctx->next_group_uid = 1;
+	kctx->regtrack_ctx = kbase_ko_regtrack_create(dev->kbdev);
 
 	uint64_t phys = 0;
 	kctx->tracking_page = dev->abi.os.alloc_pages(dev->abi.ctx, 1, &phys);
@@ -245,6 +255,13 @@ void kbase_ko_close(struct kbase_ko_context *kctx)
 static struct kbase_mem_region *find_alloc_by_va_unlocked(struct kbase_ko_context *kctx,
 							  uint64_t gpu_va)
 {
+	/* Primary O(log N) lookup through unmodified upstream mali_kbase_reg_track.c RB-tree */
+	if (kctx->regtrack_ctx && gpu_va != 0) {
+		struct kbase_mem_region *rt_r =
+			(struct kbase_mem_region *)kbase_ko_regtrack_find_enclosing(kctx->regtrack_ctx, gpu_va);
+		if (rt_r && rt_r->active)
+			return rt_r;
+	}
 	for (uint32_t i = 0; i < KBASE_MAX_ALLOCS; i++) {
 		if (!kctx->allocs[i].active)
 			continue;
@@ -320,6 +337,13 @@ static int do_mem_alloc_unlocked(struct kbase_ko_context *kctx,
 	r->sticky_refcount = 0;
 	r->is_external_mmap = false;
 	r->imported_fd = -1;
+
+	if (kctx->regtrack_ctx)
+		(void)kbase_ko_regtrack_register_region(kctx->regtrack_ctx, r->gpu_va, r->va_pages, r);
+	if (r->flags & BASE_MEM_FIXED)
+		kctx->num_fixed_allocs++;
+	if (r->flags & BASE_MEM_FIXABLE)
+		kctx->num_fixable_allocs++;
 
 	pthread_mutex_lock(&dev->lock);
 	dev->stats.mem_allocs++;
@@ -756,6 +780,43 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	case _IOC_NR(KBASE_IOCTL_MEM_ALLOC_EX): {
 		union kbase_ioctl_mem_alloc_ex *ma = (union kbase_ioctl_mem_alloc_ex *)arg;
 		if (!ma) { ret = -EINVAL; break; }
+		/* Match r54p3 kbase_api_mem_alloc_ex() validation:
+		 * 1) extra[0..2] reserved extension slots must be zero.
+		 * 2) BASE_MEM_FIXED and BASE_MEM_FIXABLE are mutually exclusive per context.
+		 * 3) fixed_address must be non-zero & page-aligned iff BASE_MEM_FIXED is set.
+		 * 4) BASE_MEM_CSF_EVENT cannot be combined with FIXED/FIXABLE/PROT_GPU_EX.
+		 */
+		if (ma->in.extra[0] != 0 || ma->in.extra[1] != 0 || ma->in.extra[2] != 0) {
+			ret = -EINVAL;
+			break;
+		}
+		if ((ma->in.flags & BASE_MEM_FIXED) && (ma->in.flags & BASE_MEM_FIXABLE)) {
+			ret = -EINVAL;
+			break;
+		}
+		if ((ma->in.flags & BASE_MEM_FIXED) && kctx->num_fixable_allocs > 0) {
+			ret = -EINVAL;
+			break;
+		}
+		if ((ma->in.flags & BASE_MEM_FIXABLE) && kctx->num_fixed_allocs > 0) {
+			ret = -EINVAL;
+			break;
+		}
+		if (ma->in.flags & BASE_MEM_FIXED) {
+			if (ma->in.fixed_address == 0 ||
+			    (ma->in.fixed_address & (LOCAL_PAGE_SIZE - 1ULL)) != 0) {
+				ret = -EINVAL;
+				break;
+			}
+		} else if (ma->in.fixed_address != 0) {
+			ret = -EINVAL;
+			break;
+		}
+		if ((ma->in.flags & BASE_MEM_CSF_EVENT) &&
+		    (ma->in.flags & (BASE_MEM_FIXED | BASE_MEM_FIXABLE | BASE_MEM_PROT_GPU_EX))) {
+			ret = -ENOMEM;
+			break;
+		}
 		uint64_t out_va = 0, out_flags = 0;
 		ret = do_mem_alloc_unlocked(kctx, ma->in.va_pages, ma->in.commit_pages,
 					    ma->in.flags, ma->in.fixed_address,
@@ -787,6 +848,12 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		} else {
 			dev->abi.os.free_pages(dev->abi.ctx, r->host_va, r->va_pages);
 		}
+		if (kctx->regtrack_ctx)
+			kbase_ko_regtrack_unregister_region(kctx->regtrack_ctx, r->gpu_va);
+		if ((r->flags & BASE_MEM_FIXED) && kctx->num_fixed_allocs > 0)
+			kctx->num_fixed_allocs--;
+		if ((r->flags & BASE_MEM_FIXABLE) && kctx->num_fixable_allocs > 0)
+			kctx->num_fixable_allocs--;
 		r->sticky_refcount = 0;
 		r->active = false;
 		pthread_mutex_lock(&dev->lock);
@@ -865,8 +932,21 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		if (!ei || ei->va_pages == 0) { ret = -EINVAL; break; }
 		break;
 	}
-	case _IOC_NR(KBASE_IOCTL_CS_CPU_QUEUE_DUMP):
+	case _IOC_NR(KBASE_IOCTL_CS_CPU_QUEUE_DUMP): {
+		const struct kbase_ioctl_cs_cpu_queue_info *ci =
+			(const struct kbase_ioctl_cs_cpu_queue_info *)arg;
+		if (!ci) { ret = 0; break; }
+		char dump_fmt[512];
+		dump_fmt[0] = '\0';
+		ret = kbase_ko_cpu_queue_dump(kctx->regtrack_ctx, ci->buffer, ci->size,
+					      dump_fmt, sizeof(dump_fmt));
+		if (ret == 0) {
+			mali_emu_log_printf(MALI_EMU_LOG_DEBUG, MALI_EMU_CAT_CSF,
+				"CS_CPU_QUEUE_DUMP ctx=%u size=%llu %s",
+				kctx->id, (unsigned long long)ci->size, dump_fmt);
+		}
 		break;
+	}
 	case _IOC_NR(KBASE_IOCTL_FENCE_VALIDATE): {
 		const struct kbase_ioctl_fence_validate *fv =
 			(const struct kbase_ioctl_fence_validate *)arg;

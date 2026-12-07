@@ -194,3 +194,156 @@ void kbase_ko_get_cpu_gpu_timeinfo_from_upstream(void *kbdev_opaque,
 	if (out_sec) *out_sec = (uint64_t)ts_cpu.tv_sec;
 	if (out_nsec) *out_nsec = (uint32_t)ts_cpu.tv_nsec;
 }
+
+#include <linux/seq_file.h>
+#include <mali_kbase_reg_track.h>
+#include <mali_kbase_csf_cpu_queue.h>
+#include <mali_kbase_csf_util.h>
+
+struct kbase_ko_regtrack_state {
+	struct kbase_context kctx;
+	uint32_t live_regions;
+};
+
+void *kbase_ko_regtrack_create(void *kbdev_opaque)
+{
+	struct kbase_device *kbdev = (struct kbase_device *)kbdev_opaque;
+	if (!kbdev)
+		return NULL;
+	struct kbase_ko_regtrack_state *st =
+		(struct kbase_ko_regtrack_state *)calloc(1, sizeof(*st));
+	if (!st)
+		return NULL;
+	st->kctx.kbdev = kbdev;
+	st->kctx.as_nr = KBASEP_AS_NR_INVALID;
+	st->kctx.gpu_va_end = (1ULL << 48) >> PAGE_SHIFT;
+	mutex_init(&st->kctx.reg_lock);
+	INIT_LIST_HEAD(&st->kctx.csf.event_pages_head);
+	kbase_csf_cpu_queue_init(&st->kctx);
+	if (kbase_region_tracker_init(&st->kctx) != 0) {
+		free(st);
+		return NULL;
+	}
+	return st;
+}
+
+void kbase_ko_regtrack_destroy(void *rt_opaque)
+{
+	struct kbase_ko_regtrack_state *st = (struct kbase_ko_regtrack_state *)rt_opaque;
+	if (!st)
+		return;
+	if (st->kctx.csf.cpu_queue.buffer) {
+		kfree(st->kctx.csf.cpu_queue.buffer);
+		st->kctx.csf.cpu_queue.buffer = NULL;
+		st->kctx.csf.cpu_queue.buffer_size = 0;
+	}
+	kbase_region_tracker_term(&st->kctx);
+	free(st);
+}
+
+int kbase_ko_regtrack_register_region(void *rt_opaque, uint64_t gpu_va,
+				      size_t va_pages, void *cookie_ptr)
+{
+	struct kbase_ko_regtrack_state *st = (struct kbase_ko_regtrack_state *)rt_opaque;
+	if (!st || gpu_va == 0 || va_pages == 0)
+		return -EINVAL;
+	struct kbase_va_region *reg =
+		(struct kbase_va_region *)kzalloc(sizeof(*reg), GFP_KERNEL);
+	if (!reg)
+		return -ENOMEM;
+	reg->flags = ((unsigned long)SAME_VA_ZONE << KBASE_REG_ZONE_SHIFT);
+	reg->initial_commit = va_pages;
+	kbase_refcount_set(&reg->va_refcnt, 1);
+	/* Store opaque kbase_mem_region pointer in cpu_alloc slot for O(log N) lookup */
+	reg->cpu_alloc = (struct kbase_mem_phy_alloc *)cookie_ptr;
+	int rc = kbase_add_va_region(&st->kctx, reg, gpu_va, va_pages, 1);
+	if (rc != 0) {
+		kfree(reg);
+		return rc;
+	}
+	st->live_regions++;
+	return 0;
+}
+
+void kbase_ko_regtrack_unregister_region(void *rt_opaque, uint64_t gpu_va)
+{
+	struct kbase_ko_regtrack_state *st = (struct kbase_ko_regtrack_state *)rt_opaque;
+	if (!st || gpu_va == 0)
+		return;
+	struct kbase_va_region *reg =
+		kbase_region_tracker_find_region_enclosing_address(&st->kctx, gpu_va);
+	if (!reg || (reg->flags & KBASE_REG_FREE))
+		return;
+	kbase_remove_va_region(st->kctx.kbdev, reg);
+	kfree(reg);
+	if (st->live_regions > 0)
+		st->live_regions--;
+}
+
+void *kbase_ko_regtrack_find_enclosing(void *rt_opaque, uint64_t gpu_va)
+{
+	struct kbase_ko_regtrack_state *st = (struct kbase_ko_regtrack_state *)rt_opaque;
+	if (!st || gpu_va == 0)
+		return NULL;
+	struct kbase_va_region *reg =
+		kbase_region_tracker_find_region_enclosing_address(&st->kctx, gpu_va);
+	if (!reg || (reg->flags & KBASE_REG_FREE))
+		return NULL;
+	return (void *)reg->cpu_alloc;
+}
+
+int kbase_ko_cpu_queue_dump(void *rt_opaque, uint64_t buffer, uint64_t size,
+			    char *formatted_out, size_t formatted_cap)
+{
+	struct kbase_ko_regtrack_state *st = (struct kbase_ko_regtrack_state *)rt_opaque;
+	if (!st)
+		return -EINVAL;
+	if (size > (1ULL << 20))
+		return -EINVAL;
+	if (size > 0 && buffer == 0)
+		return -EINVAL;
+
+	/* Reset prior dump buffer if any so repeated calls succeed cleanly */
+	if (st->kctx.csf.cpu_queue.buffer) {
+		kfree(st->kctx.csf.cpu_queue.buffer);
+		st->kctx.csf.cpu_queue.buffer = NULL;
+		st->kctx.csf.cpu_queue.buffer_size = 0;
+	}
+
+	int rc = 0;
+	if (size > 0) {
+		atomic_set(&st->kctx.csf.cpu_queue.dump_req_status,
+			   BASE_CSF_CPU_QUEUE_DUMP_PENDING);
+		init_completion(&st->kctx.csf.cpu_queue.dump_cmp);
+		rc = kbase_csf_cpu_queue_dump_buffer(&st->kctx, buffer, (size_t)size);
+		if (rc != 0)
+			return rc;
+	}
+
+	/* Format through unmodified lifted csf/mali_kbase_csf_util.c (kbasep_printer) */
+	if (formatted_out && formatted_cap > 0) {
+		formatted_out[0] = '\0';
+		struct seq_file sf = {
+			.private = NULL,
+			.buf = formatted_out,
+			.size = formatted_cap,
+			.count = 0,
+		};
+		struct kbasep_printer *pr = kbasep_printer_file_init(&sf);
+		if (pr) {
+			kbasep_puts(pr, "CPU_QUEUE_DUMP: ");
+			if (st->kctx.csf.cpu_queue.buffer && st->kctx.csf.cpu_queue.buffer_size > 0) {
+				size_t copy_n = st->kctx.csf.cpu_queue.buffer_size;
+				if (copy_n > 256) copy_n = 256;
+				char tmp[260];
+				memcpy(tmp, st->kctx.csf.cpu_queue.buffer, copy_n);
+				tmp[copy_n] = '\0';
+				kbasep_puts(pr, tmp);
+			} else {
+				kbasep_puts(pr, "(empty)");
+			}
+			kbasep_printer_term(pr);
+		}
+	}
+	return 0;
+}

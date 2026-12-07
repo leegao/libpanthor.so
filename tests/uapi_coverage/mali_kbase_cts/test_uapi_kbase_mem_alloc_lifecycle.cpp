@@ -123,7 +123,7 @@ int main()
 	union kbase_ioctl_mem_alloc_ex mae {};
 	mae.in.va_pages = 2;
 	mae.in.commit_pages = 2;
-	mae.in.flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
+	mae.in.flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_FIXED;
 	mae.in.fixed_address = 0x200000000ULL;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC_EX, &mae) == 0);
 	CTS_CHECK(mae.out.gpu_va == 0x200000000ULL);

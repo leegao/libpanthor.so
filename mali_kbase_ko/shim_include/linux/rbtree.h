@@ -24,9 +24,27 @@ void rb_insert_color(struct rb_node *node, struct rb_root *root);
 void rb_erase(struct rb_node *node, struct rb_root *root);
 struct rb_node *rb_next(const struct rb_node *node);
 struct rb_node *rb_prev(const struct rb_node *node);
-struct rb_node *rb_first(const struct rb_root *root);
-struct rb_node *rb_last(const struct rb_root *root);
 void rb_replace_node(struct rb_node *victim, struct rb_node *new_node, struct rb_root *root);
+
+static inline struct rb_node *rb_first(const struct rb_root *root)
+{
+	struct rb_node *n = root ? root->rb_node : NULL;
+	if (!n)
+		return NULL;
+	while (n->rb_left)
+		n = n->rb_left;
+	return n;
+}
+
+static inline struct rb_node *rb_last(const struct rb_root *root)
+{
+	struct rb_node *n = root ? root->rb_node : NULL;
+	if (!n)
+		return NULL;
+	while (n->rb_right)
+		n = n->rb_right;
+	return n;
+}
 
 static inline void rb_link_node(struct rb_node *node, struct rb_node *parent,
 				struct rb_node **rb_link)
@@ -36,8 +54,9 @@ static inline void rb_link_node(struct rb_node *node, struct rb_node *parent,
 	*rb_link = node;
 }
 
+static inline int __kbase_rb_warn_on(int cond) { return cond; }
 #ifndef WARN_ON
-#define WARN_ON(cond) (!!(cond))
+#define WARN_ON(cond) __kbase_rb_warn_on(!!(cond))
 #endif
 
 #endif

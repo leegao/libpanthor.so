@@ -98,8 +98,11 @@ struct kbase_page_metadata {
 	u8 group_id;
 };
 
+#ifndef _KBASE_UKSHIM_SHRINKER_DEFINED
+#define _KBASE_UKSHIM_SHRINKER_DEFINED
 struct shrink_control {
 	unsigned long nr_to_scan;
+	unsigned long nr_scanned;
 	int nid;
 };
 
@@ -114,6 +117,7 @@ struct shrinker {
 #define DEFAULT_SEEKS 2
 #define SHRINK_STOP (~0UL)
 #define DEFINE_KBASE_SHRINKER struct shrinker
+#endif
 #define KBASE_INIT_RECLAIM(pool, member, name) (&(pool)->member)
 #define KBASE_SET_RECLAIM(pool, member, obj) ((void)(pool), (void)(obj))
 #define KBASE_REGISTER_SHRINKER(reclaim, name, pool) do { (void)(reclaim); (void)(name); (void)(pool); } while (0)

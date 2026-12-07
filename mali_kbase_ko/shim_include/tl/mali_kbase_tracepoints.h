@@ -51,3 +51,11 @@
 #define KBASE_TLSTREAM_TL_KBASE_CTX_ASSIGN_AS(kbdev, kctx, as) do { (void)(kbdev); (void)(kctx); (void)(as); } while (0)
 #define KBASE_TLSTREAM_TL_KBASE_NEW_HEAP(kbdev, ...) do { (void)(kbdev); } while (0)
 #define KBASE_TLSTREAM_TL_KBASE_DEL_HEAP(kbdev, ...) do { (void)(kbdev); } while (0)
+
+#define KBASE_TLSTREAM_TILER_HEAP_INIT(kbdev, ...) do { (void)(kbdev); } while (0)
+#define KBASE_TLSTREAM_TILER_HEAP_TERM(kbdev, ...) do { (void)(kbdev); } while (0)
+#define KBASE_TLSTREAM_TILER_HEAP_CONTEXT_ALLOC(kbdev, ...) do { (void)(kbdev); } while (0)
+#define KBASE_TLSTREAM_TILER_HEAP_CONTEXT_FREE(kbdev, ...) do { (void)(kbdev); } while (0)
+#define KBASE_TLSTREAM_TILER_HEAP_CHUNK_ALLOC(kbdev, ...) do { (void)(kbdev); } while (0)
+#define KBASE_TLSTREAM_TILER_HEAP_CHUNK_FREE(kbdev, ...) do { (void)(kbdev); } while (0)
+#define KBASE_TLSTREAM_AUX_TILER_HEAP_STATS(kbdev, ...) do { (void)(kbdev); } while (0)

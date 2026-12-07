@@ -58,6 +58,9 @@ add_library(panthor_kernel_lifted STATIC
     kernel_subset/drivers/dma-buf/dma-fence-array.c
     kernel_subset/drivers/dma-buf/dma-fence-chain.c
     kernel_subset/drivers/dma-buf/dma-fence-unwrap.c
+  kernel_subset/drivers/dma-buf/sync_file.c
+  kernel_subset/drivers/gpu/drm/drm_vma_manager.c
+  ukshim/src/ukshim_vfs_file.c
     kernel_subset/drivers/gpu/drm/scheduler/sched_rq.c
     kernel_subset/drivers/gpu/drm/scheduler/sched_fence.c
     kernel_subset/drivers/gpu/drm/scheduler/sched_entity.c
@@ -305,6 +308,7 @@ foreach(t IN ITEMS
     test_uapi_panthor_gem_devfreq_lifecycle
     test_uapi_panthor_xarray_dma_resv
     test_uapi_panthor_dmabuf_sync_and_faults
+  test_uapi_panthor_vkmark_sync_and_fault
 )
     add_executable(${t} tests/uapi_coverage/panthor_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE
@@ -331,6 +335,7 @@ foreach(t IN ITEMS
     test_uapi_kbase_mgm_mmu_mem_stress
     test_uapi_kbase_timeinfo_regtrack
     test_uapi_kbase_kcpu_timeinfo_gaps
+    test_uapi_kbase_v17_regtrack_allocex_dump
 )
     add_executable(${t} tests/uapi_coverage/mali_kbase_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE

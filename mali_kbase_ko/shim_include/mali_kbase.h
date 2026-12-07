@@ -26,9 +26,8 @@
 #ifndef GPU_ASN_HASH_COUNT
 #define GPU_ASN_HASH_COUNT 3U
 #endif
-#include <mali_kbase_gpuprops_types.h>
-
 #include <linux/types.h>
+#include <mali_kbase_gpuprops_types.h>
 #include <linux/list.h>
 typedef u64 dma_addr_t;
 
@@ -525,6 +524,8 @@ struct kbase_mem_phy_alloc {
 	struct list_head evict_node;
 	struct kbase_va_region *reg;
 	kbase_refcount_t kref;
+	atomic_t kernel_mappings;
+	atomic64_t gpu_mappings;
 };
 struct kbase_va_region {
 	struct rb_node rblink;
@@ -628,8 +629,22 @@ int kbase_mem_free_region(struct kbase_context *kctx, struct kbase_va_region *re
 void *kbase_vmap_prot(struct kbase_context *kctx, u64 gpu_addr, size_t size,
 		      unsigned long prot_request, struct kbase_vmap_struct *map);
 void kbase_vunmap(struct kbase_context *kctx, struct kbase_vmap_struct *map);
+#ifndef KBASE_VMAP_FLAG_PERMANENT_MAP_ACCOUNTING
+#define KBASE_VMAP_FLAG_PERMANENT_MAP_ACCOUNTING (1UL << 0)
+#endif
+#ifndef KBASE_VMAP_FLAG_SYNC_NEEDED
+#define KBASE_VMAP_FLAG_SYNC_NEEDED (1UL << 1)
+#endif
+#ifndef KBASE_SYNC_TO_CPU
+#define KBASE_SYNC_TO_CPU 0
+#define KBASE_SYNC_TO_DEVICE 1
+#endif
 struct kbase_vmap_struct {
 	void *addr;
+	size_t size;
+	unsigned long flags;
+	struct kbase_mem_phy_alloc *gpu_alloc;
+	struct kbase_mem_phy_alloc *cpu_alloc;
 };
 
 struct kbase_queue {
@@ -637,9 +652,88 @@ struct kbase_queue {
 	struct kbase_queue_group *group;
 	struct kbase_va_region *queue_reg;
 	u64 *user_io_addr;
+	u64 base_addr;
+	u64 saved_cmd_ptr;
+	u64 sync_ptr;
+	u64 sync_value;
 	u32 size;
+	u32 status_wait;
+	u32 sb_status;
+	u32 blocked_reason;
 	u8 csi_index;
+	u8 priority;
+	s8 doorbell_nr;
 	bool enabled;
+};
+
+
+#include <linux/version_compat_defs.h>
+enum kbase_queue_group_priority {
+	KBASE_QUEUE_GROUP_PRIORITY_REALTIME = 0,
+	KBASE_QUEUE_GROUP_PRIORITY_HIGH,
+	KBASE_QUEUE_GROUP_PRIORITY_MEDIUM,
+	KBASE_QUEUE_GROUP_PRIORITY_LOW,
+	KBASE_QUEUE_GROUP_PRIORITY_COUNT
+};
+
+struct kbase_csf_ctx_heap_reclaim_info {
+	struct list_head mgr_link;
+	u32 nr_est_unused_pages;
+	u32 nr_freed_pages;
+	u32 on_slot_grps;
+	u8 ep_c_evict_prio;
+	u8 ep_r_evict_prio;
+	bool on_reclaim_list;
+};
+
+enum kbase_csf_scheduler_state {
+	SCHED_BUSY = 0,
+	SCHED_INACTIVE,
+	SCHED_SUSPENDED,
+	SCHED_SLEEPING,
+};
+enum kbase_csf_group_state {
+	KBASE_CSF_GROUP_INACTIVE = 0,
+	KBASE_CSF_GROUP_RUNNABLE,
+	KBASE_CSF_GROUP_IDLE,
+	KBASE_CSF_GROUP_SUSPENDED,
+	KBASE_CSF_GROUP_SUSPENDED_ON_IDLE,
+	KBASE_CSF_GROUP_SUSPENDED_ON_WAIT_SYNC,
+	KBASE_CSF_GROUP_FAULT_EVICTED,
+	KBASE_CSF_GROUP_TERMINATED,
+};
+
+#ifndef _KBASE_UKSHIM_SHRINKER_DEFINED
+#define _KBASE_UKSHIM_SHRINKER_DEFINED
+struct shrink_control {
+	gfp_t gfp_mask;
+	unsigned long nr_to_scan;
+	unsigned long nr_scanned;
+};
+struct shrinker {
+	unsigned long (*count_objects)(struct shrinker *s, struct shrink_control *sc);
+	unsigned long (*scan_objects)(struct shrinker *s, struct shrink_control *sc);
+	int seeks;
+	long batch;
+	void *private_data;
+};
+#ifndef DEFAULT_SEEKS
+#define DEFAULT_SEEKS 2
+#endif
+#ifndef SHRINK_STOP
+#define SHRINK_STOP (~0UL)
+#endif
+#define DEFINE_KBASE_SHRINKER struct shrinker
+#endif
+
+struct kbase_csf_sched_heap_reclaim_mgr {
+	struct list_head ctx_lists[KBASE_QUEUE_GROUP_PRIORITY_COUNT];
+	struct shrinker heap_reclaim;
+	atomic_t unused_pages;
+	struct {
+		u32 pages;
+		u32 timeout_ms;
+	} offslot_setting;
 };
 
 struct kbase_queue_group {
@@ -647,10 +741,25 @@ struct kbase_queue_group {
 	u8 handle;
 	s8 csg_nr;
 	struct kbase_queue *bound_queues[BASEP_GPU_QUEUE_PER_QUEUE_GROUP_MAX];
+	struct list_head link;
+	enum kbase_csf_group_state run_state;
+	u8 priority;
+	u8 max_streams;
+	u8 comp_pri_threshold;
+	u8 comp_pri_ratio;
+	u8 fragment_endpoint_task_limit;
+	s8 doorbell_nr;
+	u64 compute_max;
+	u64 fragment_max;
+	u64 tiler_max;
+	u64 neural_max;
+	u64 dvs_buf;
 };
 
 struct kbase_csf_csg_slot {
 	struct kbase_queue_group *resident_group;
+	u8 priority;
+	u32 state;
 };
 
 struct kbase_cqs_va_map {
@@ -728,6 +837,35 @@ struct kbase_mmu_table_ctx {
 	phys_addr_t pgd;
 	u8 group_id;
 };
+
+#ifndef _KBASE_UKSHIM_COMPLETION_DEFINED
+#define _KBASE_UKSHIM_COMPLETION_DEFINED
+struct completion { int done; };
+static inline void init_completion(struct completion *c) { if (c) c->done = 0; }
+static inline void complete(struct completion *c) { if (c) c->done = 1; }
+static inline void complete_all(struct completion *c) { if (c) c->done = 1; }
+static inline unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t)
+{
+	return (c && c->done) ? (t ? t : 1UL) : 0UL;
+}
+#endif
+static inline int atomic_cmpxchg(atomic_t *v, int old_val, int new_val)
+{
+	int cur = old_val;
+	__atomic_compare_exchange_n(&v->counter, &cur, new_val, false,
+				    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return cur;
+}
+#ifndef u64_to_user_ptr
+#define u64_to_user_ptr(x) ((void *)(uintptr_t)(x))
+#endif
+static inline unsigned long copy_from_user(void *to, const void *from, unsigned long n)
+{
+	if (!to || !from) return n;
+	memcpy(to, from, n);
+	return 0;
+}
+
 struct kbase_context {
 	struct kbase_device *kbdev;
 	u32 id;
@@ -744,7 +882,29 @@ struct kbase_context {
 			spinlock_t lock;
 			atomic_t event_signal_cnt;
 		} event;
+		struct {
+			struct mutex lock;
+			struct list_head list;
+			struct kbase_csf_heap_context_allocator ctx_alloc;
+			u64 nr_of_heaps;
+			u64 total_allocated_chunks;
+		} tiler_heaps;
 		struct list_head event_pages_head;
+		struct {
+			struct list_head runnable_groups[KBASE_QUEUE_GROUP_PRIORITY_COUNT];
+			struct list_head idle_wait_groups;
+			u32 num_runnable_grps;
+			u32 num_idle_wait_grps;
+			struct kbase_csf_ctx_heap_reclaim_info heap_info;
+		} sched;
+		struct {
+			char *buffer;
+			size_t buffer_size;
+			atomic_t dump_req_status;
+			struct completion dump_cmp;
+		} cpu_queue;
+		struct kbase_queue_group *queue_groups[256];
+		struct mutex lock;
 	} csf;
 	struct mutex reg_lock;
 	struct kbase_reg_zone reg_zone[KBASE_REG_ZONE_MAX];
@@ -774,6 +934,11 @@ struct kbase_context {
 	u64 offslot_ts;
 	struct kbase_mmu_table_ctx mmu;
 	struct tagged_addr aliasing_sink_page;
+	u64 running_total_tiler_heap_nr_chunks;
+	u64 running_total_tiler_heap_memory;
+	u64 peak_total_tiler_heap_memory;
+	struct list_head jit_destroy_head;
+	struct work_struct jit_work;
 	unsigned long cookies[1];
 	struct kbase_va_region *pending_regions[64];
 	struct kbase_mem_pool_group mem_pools;
@@ -1085,11 +1250,19 @@ struct kbase_device {
 	struct {
 		struct {
 			u32 group_num;
+			u32 version;
+			struct { u32 stream_num; } groups[KBASEP_MAX_CSG_SLOTS];
 		} global_iface;
 		struct kbase_reg_zone mcu_shared_zone;
-		struct {
+		struct kbase_csf_fw_io { u32 dummy; } fw_io;
+		wait_queue_head_t event_wait;
+		struct kbase_csf_scheduler {
+			struct mutex lock;
 			struct kbase_csf_csg_slot csg_slots[KBASEP_MAX_CSG_SLOTS];
 			struct kbase_csf_protm_mem_pages_defer_ctrl pages_defer_ctrl;
+			unsigned long csg_inuse_bitmap[BITS_TO_LONGS(KBASEP_MAX_CSG_SLOTS)];
+			enum kbase_csf_scheduler_state state;
+			struct kbase_csf_sched_heap_reclaim_mgr reclaim_mgr;
 		} scheduler;
 	} csf;
 	struct memory_group_manager_device *mgm_dev;
@@ -1420,4 +1593,110 @@ static inline int kbase_mmu_migrate_data_page(struct tagged_addr old_p, struct t
 }
 #endif
 
+
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+static inline u64 kbase_mem_group_id_set(u8 id)
+{
+	return ((u64)(id & 0xFU)) << 18;
+}
+static inline bool kbase_mem_allow_alloc(struct kbase_context *kctx)
+{
+	return kctx != NULL;
+}
+static inline bool kbase_is_region_shrinkable(struct kbase_va_region *reg)
+{
+	return reg && (reg->flags & KBASE_REG_DONT_NEED);
+}
+static inline size_t kbase_reg_current_backed_size(struct kbase_va_region *reg)
+{
+	return (reg && reg->gpu_alloc) ? reg->gpu_alloc->nents : 0;
+}
+static inline void kbase_mem_shrink_cpu_mapping(struct kbase_context *kctx,
+						struct kbase_va_region *reg,
+						u64 new_pages, u64 old_pages)
+{
+	(void)kctx; (void)reg; (void)new_pages; (void)old_pages;
+}
+static inline int kbase_mem_shrink_gpu_mapping(struct kbase_context *kctx,
+					       struct kbase_va_region *reg,
+					       u64 new_pages, u64 old_pages)
+{
+	(void)kctx; (void)reg; (void)new_pages; (void)old_pages;
+	return 0;
+}
+static inline int kbase_free_phy_pages_helper(struct kbase_mem_phy_alloc *alloc,
+					      size_t nr_pages_to_free)
+{
+	if (!alloc) return -EINVAL;
+	if (nr_pages_to_free > alloc->nents) nr_pages_to_free = alloc->nents;
+	alloc->nents -= nr_pages_to_free;
+	return 0;
+}
+static inline void kbase_set_phy_alloc_page_status(struct kbase_context *kctx,
+						   struct kbase_mem_phy_alloc *alloc,
+						   enum kbase_page_status status)
+{
+	(void)kctx; (void)alloc; (void)status;
+}
+static inline int kbase_sync_mem_regions(struct kbase_context *kctx,
+					 struct kbase_vmap_struct *map,
+					 int dest)
+{
+	(void)kctx; (void)map; (void)dest;
+	return 0;
+}
+static inline void *kbase_vmap_reg(struct kbase_context *kctx,
+				   struct kbase_va_region *reg,
+				   u64 gpu_addr, size_t size,
+				   unsigned long prot_request,
+				   struct kbase_vmap_struct *map,
+				   unsigned long flags)
+{
+	(void)reg;
+	void *p = kbase_vmap_prot(kctx, gpu_addr, size, prot_request, map);
+	if (p && map) { map->size = size; map->flags = flags; }
+	return p;
+}
+
+static inline int atomic_sub_return(int i, atomic_t *v)
+{
+	return __atomic_sub_fetch(&v->counter, i, __ATOMIC_SEQ_CST);
+}
+#ifndef for_each_set_bit
+#define for_each_set_bit(bit, addr, size) 	for ((bit) = find_first_bit((addr), (size)); 	     (bit) < (size); 	     (bit) = find_next_bit((addr), (size), (bit) + 1))
+#endif
+
+#ifndef GPU_COMMAND_CACHE_CLN_INV_L2
+#define GPU_COMMAND_CACHE_CLN_INV_L2 0x05U
+#endif
+static inline void kbase_gpu_start_cache_clean(struct kbase_device *kbdev, u32 cmd)
+{
+	(void)kbdev; (void)cmd;
+}
+static inline int kbase_gpu_wait_cache_clean_timeout(struct kbase_device *kbdev,
+						     unsigned int wait_timeout_ms)
+{
+	(void)kbdev; (void)wait_timeout_ms;
+	return 0;
+}
+static inline bool schedule_work(struct work_struct *work)
+{
+	(void)work;
+	return true;
+}
+
+static inline int mutex_trylock(struct mutex *m)
+{
+	if (!m) return 0;
+	if (m->locked) return 0;
+	m->locked = 1;
+	return 1;
+}
+#ifndef kbase_csf_fw_io_wait_event_timeout
+#define kbase_csf_fw_io_wait_event_timeout(fw_io, wq, cond, timeout) 	({ (void)(fw_io); (void)(wq); (cond) ? (long)(timeout) : 0L; })
+#endif
+
+#include <mali_kbase_csf_scheduler.h>
 #endif /* _MALI_KBASE_UKSHIM_H_ */

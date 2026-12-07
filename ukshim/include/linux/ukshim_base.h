@@ -386,6 +386,12 @@ static inline void list_del_init(struct list_head *entry) {
 
 /* Locks, wait queues, completions, workqueues */
 typedef struct { pthread_mutex_t lock; } spinlock_t;
+typedef struct { pthread_rwlock_t lock; } rwlock_t;
+static inline void rwlock_init(rwlock_t *l) { pthread_rwlock_init(&l->lock, NULL); }
+static inline void read_lock(rwlock_t *l) { pthread_rwlock_rdlock(&l->lock); }
+static inline void read_unlock(rwlock_t *l) { pthread_rwlock_unlock(&l->lock); }
+static inline void write_lock(rwlock_t *l) { pthread_rwlock_wrlock(&l->lock); }
+static inline void write_unlock(rwlock_t *l) { pthread_rwlock_unlock(&l->lock); }
 struct mutex { pthread_mutex_t lock; };
 
 static inline void spin_lock_init(spinlock_t *l) { pthread_mutex_init(&l->lock, NULL); }
@@ -1285,10 +1291,17 @@ struct inode {
 	void *i_mapping;
 };
 struct address_space { unsigned long flags; };
+struct file_operations;
+struct poll_table_struct;
+typedef struct poll_table_struct poll_table;
+typedef unsigned int __poll_t;
 struct file {
+	const struct file_operations *f_op;
 	struct address_space *f_mapping;
 	void *private_data;
 	struct inode *f_inode;
+	atomic_t f_count;
+	int ukshim_fd;
 };
 struct file_operations {
 	void *owner;
@@ -1297,7 +1310,7 @@ struct file_operations {
 	long (*unlocked_ioctl)(struct file *, unsigned int, unsigned long);
 	long (*compat_ioctl)(struct file *, unsigned int, unsigned long);
 	int (*mmap)(struct file *, struct vm_area_struct *);
-	unsigned int (*poll)(struct file *, void *);
+	__poll_t (*poll)(struct file *, struct poll_table_struct *);
 	ssize_t (*read)(struct file *, char *, size_t, loff_t *);
 	loff_t (*llseek)(struct file *, loff_t, int);
 	unsigned long (*get_unmapped_area)(struct file *, unsigned long, unsigned long, unsigned long, unsigned long);
@@ -1940,6 +1953,23 @@ static inline bool ktime_before(const ktime_t cmp1, const ktime_t cmp2) { return
 static inline ktime_t us_to_ktime(u64 us) { return (ktime_t)(us * 1000ULL); }
 #endif
 #ifndef ktime_add_ns
+static inline ktime_t ktime_set(const s64 secs, const unsigned long nsecs)
+{
+	return secs * 1000000000LL + (s64)nsecs;
+}
+static inline ssize_t strscpy(char *dest, const char *src, size_t count)
+{
+	if (count == 0)
+		return -E2BIG;
+	size_t len = strlen(src);
+	if (len >= count) {
+		memcpy(dest, src, count - 1);
+		dest[count - 1] = '\0';
+		return -E2BIG;
+	}
+	memcpy(dest, src, len + 1);
+	return (ssize_t)len;
+}
 static inline ktime_t ktime_add_ns(const ktime_t kt, u64 nsec) { return (ktime_t)(kt + (s64)nsec); }
 #endif
 #ifndef reinit_completion

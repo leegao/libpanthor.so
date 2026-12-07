@@ -366,7 +366,7 @@ static inline int drm_open(struct inode *inode, struct file *filp) { (void)inode
 static inline int drm_release(struct inode *inode, struct file *filp) { (void)inode; (void)filp; return 0; }
 static inline long drm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) { (void)filp; (void)cmd; (void)arg; return 0; }
 static inline long drm_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) { (void)filp; (void)cmd; (void)arg; return 0; }
-static inline unsigned int drm_poll(struct file *filp, void *wait) { (void)filp; (void)wait; return 0; }
+static inline __poll_t drm_poll(struct file *filp, struct poll_table_struct *wait) { (void)filp; (void)wait; return 0; }
 static inline ssize_t drm_read(struct file *filp, char *buf, size_t count, loff_t *off) { (void)filp; (void)buf; (void)count; (void)off; return 0; }
 static inline unsigned long drm_gem_get_unmapped_area(struct file *f, unsigned long a, unsigned long l, unsigned long p, unsigned long fl) { (void)f; (void)a; (void)l; (void)p; (void)fl; return 0; }
 static inline int drm_gem_mmap(struct file *filp, struct vm_area_struct *vma) { (void)filp; (void)vma; return 0; }

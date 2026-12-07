@@ -20,6 +20,10 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_event.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_heap_context_alloc.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_util.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_tiler_heap.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_tiler_heap_reclaim.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_csg.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_cpu_queue.c
     kernel_subset/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_time.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_reg_track.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem_migrate.c

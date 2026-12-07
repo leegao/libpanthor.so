@@ -20,6 +20,8 @@
 #include <string.h>
 #include <sys/eventfd.h>
 extern bool ukshim_syncobj_is_emulated_sync_fd(int fd);
+extern void ukshim_syncobj_notify_fd_closed(int fd);
+extern void ukshim_vfs_notify_fd_closed(int fd);
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -246,6 +248,8 @@ int close(int fd)
 	resolve_real_syms();
 	if (panthor_emu_is_panthor_fd(fd))
 		{ if (getenv("PANTHOR_EMU_DEBUG")) fprintf(stderr, "[preload] close(%d)\n", fd); return panthor_emu_close_drm(fd); }
+	ukshim_syncobj_notify_fd_closed(fd);
+	ukshim_vfs_notify_fd_closed(fd);
 	return g_real.close_fn(fd);
 }
 

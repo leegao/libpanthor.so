@@ -52,7 +52,10 @@ static void syncobj_mirror_signal_host(struct drm_syncobj *s, u64 point)
 	ta.handles = (uintptr_t)&h;
 	ta.points = (uintptr_t)&pt;
 	ta.count_handles = 1;
-	(void)host_drm_ioctl_raw(s->host_drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &ta);
+	int rc = host_drm_ioctl_raw(s->host_drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &ta);
+	mali_emu_log_printf(MALI_EMU_LOG_DEBUG, MALI_EMU_CAT_SYNCOBJ,
+		"syncobj_mirror_signal_host host_h=%u pt=%llu -> rc=%d",
+		h, (unsigned long long)pt, rc);
 }
 
 static void syncobj_poll_host_locked(struct drm_syncobj *s)
@@ -244,8 +247,9 @@ static void syncobj_attach_fence_cb_locked(struct drm_syncobj *s,
 	if (dma_fence_is_signaled(fence)) {
 		if (point > s->signaled_point)
 			s->signaled_point = point;
+		syncobj_mirror_signal_host(s, point);
 		syncobj_notify_eventfds_locked(s);
-	wake_up_all(&s->waitq);
+		wake_up_all(&s->waitq);
 		return;
 	}
 	struct syncobj_cb_ctx *ctx = (struct syncobj_cb_ctx *)kzalloc(sizeof(*ctx), GFP_KERNEL);
@@ -257,8 +261,9 @@ static void syncobj_attach_fence_cb_locked(struct drm_syncobj *s,
 	if (dma_fence_add_callback(fence, &ctx->cb, syncobj_fence_signaled_cb) != 0) {
 		if (point > s->signaled_point)
 			s->signaled_point = point;
+		syncobj_mirror_signal_host(s, point);
 		syncobj_notify_eventfds_locked(s);
-	wake_up_all(&s->waitq);
+		wake_up_all(&s->waitq);
 		drm_syncobj_put(s);
 		kfree(ctx);
 	}
@@ -320,6 +325,7 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 	if (!s)
 		return -ENOENT;
 	spin_lock(&s->lock);
+	syncobj_poll_host_locked(s);
 	struct dma_fence *f = NULL;
 	if (point == 0) {
 		f = s->fence ? dma_fence_get(s->fence) : NULL;
@@ -524,6 +530,38 @@ struct syncfd_cb_ctx {
 	int efd;
 };
 
+static void syncfd_register_slot(int fd, bool is_sync_file,
+				 struct drm_syncobj *so, struct dma_fence *f)
+{
+	struct drm_syncobj *old_so = NULL;
+	struct dma_fence *old_f = NULL;
+	pthread_mutex_lock(&g_syncfd_lock);
+	int slot = -1;
+	for (u32 i = 0; i < UKSHIM_MAX_SYNCOBJ_FDS; i++) {
+		if (g_syncfds[i].active && g_syncfds[i].fd == fd) {
+			slot = (int)i;
+			old_so = g_syncfds[i].syncobj;
+			old_f = g_syncfds[i].fence;
+			break;
+		}
+		if (slot < 0 && !g_syncfds[i].active)
+			slot = (int)i;
+	}
+	if (slot >= 0) {
+		g_syncfds[slot].active = true;
+		g_syncfds[slot].fd = fd;
+		g_syncfds[slot].is_sync_file = is_sync_file;
+		g_syncfds[slot].syncobj = so;
+		g_syncfds[slot].fence = f;
+	} else {
+		old_so = so;
+		old_f = f;
+	}
+	pthread_mutex_unlock(&g_syncfd_lock);
+	if (old_so) drm_syncobj_put(old_so);
+	if (old_f) dma_fence_put(old_f);
+}
+
 static void syncfd_fence_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
 	(void)fence;
@@ -597,8 +635,10 @@ int ukshim_syncobj_handle_to_fd(struct drm_file *filp, u32 handle, u32 flags, s3
 				mali_emu_log_printf(MALI_EMU_LOG_DEBUG, MALI_EMU_CAT_SYNCOBJ,
 					"syncobj_handle_to_fd handle=%u -> real host drm_syncobj fd=%d (host_h=%u)",
 					handle, sh.fd, host_h);
+				syncfd_register_slot(sh.fd, false, so, NULL);
+				so = NULL;
 				if (f) dma_fence_put(f);
-				drm_syncobj_put(so);
+				if (so) drm_syncobj_put(so);
 				*out_fd = sh.fd;
 				return 0;
 			}
@@ -625,24 +665,13 @@ int ukshim_syncobj_handle_to_fd(struct drm_file *filp, u32 handle, u32 flags, s3
 		}
 	}
 
-	pthread_mutex_lock(&g_syncfd_lock);
-	for (u32 i = 0; i < UKSHIM_MAX_SYNCOBJ_FDS; i++) {
-		if (!g_syncfds[i].active) {
-			g_syncfds[i].active = true;
-			g_syncfds[i].fd = efd;
-			g_syncfds[i].is_sync_file = export_sf;
-			g_syncfds[i].syncobj = export_sf ? NULL : so;
-			g_syncfds[i].fence = export_sf ? f : NULL;
-			if (export_sf)
-				drm_syncobj_put(so);
-			else if (f)
-				dma_fence_put(f);
-			so = NULL;
-			f = NULL;
-			break;
-		}
+	if (export_sf) {
+		syncfd_register_slot(efd, true, NULL, f);
+		f = NULL;
+	} else {
+		syncfd_register_slot(efd, false, so, NULL);
+		so = NULL;
 	}
-	pthread_mutex_unlock(&g_syncfd_lock);
 	if (so) drm_syncobj_put(so);
 	if (f) dma_fence_put(f);
 	*out_fd = efd;
@@ -695,9 +724,35 @@ int ukshim_syncobj_fd_to_handle(struct drm_file *filp, s32 fd, u32 flags, u32 *i
 	if (tracked_f) dma_fence_put(tracked_f);
 	struct drm_syncobj *so = tracked_so;
 	if (!so) {
-		int rc = drm_syncobj_create(&so, 1U, NULL);
-		if (rc < 0)
-			return rc;
+		int rfd = (fd >= 0) ? host_drm_open_raw() : -1;
+		if (rfd >= 0) {
+			struct drm_syncobj_handle sh;
+			memset(&sh, 0, sizeof(sh));
+			sh.fd = fd;
+			sh.flags = 0;
+			if (host_drm_ioctl_raw(rfd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sh) == 0 && sh.handle != 0) {
+				int rc = drm_syncobj_create(&so, 0, NULL);
+				if (rc < 0) {
+					close(rfd);
+					return rc;
+				}
+				spin_lock(&so->lock);
+				so->host_drm_fd = rfd;
+				so->host_handle = sh.handle;
+				syncobj_poll_host_locked(so);
+				spin_unlock(&so->lock);
+				mali_emu_log_printf(MALI_EMU_LOG_DEBUG, MALI_EMU_CAT_SYNCOBJ,
+					"syncobj_fd_to_handle fd=%d -> imported real host drm_syncobj (host_h=%u)",
+					fd, sh.handle);
+			} else {
+				close(rfd);
+			}
+		}
+		if (!so) {
+			int rc = drm_syncobj_create(&so, 1U, NULL);
+			if (rc < 0)
+				return rc;
+		}
 	}
 	int rc = drm_syncobj_get_handle(filp, so, io_handle);
 	drm_syncobj_put(so);
@@ -711,7 +766,7 @@ bool ukshim_syncobj_is_emulated_sync_fd(int fd)
 	bool found = false;
 	pthread_mutex_lock(&g_syncfd_lock);
 	for (u32 i = 0; i < UKSHIM_MAX_SYNCOBJ_FDS; i++) {
-		if (g_syncfds[i].active && g_syncfds[i].fd == fd) {
+		if (g_syncfds[i].active && g_syncfds[i].fd == fd && g_syncfds[i].is_sync_file) {
 			found = true;
 			break;
 		}
@@ -856,18 +911,7 @@ int ukshim_syncfd_create_from_fence(struct dma_fence *fence)
 		}
 	}
 
-	pthread_mutex_lock(&g_syncfd_lock);
-	for (u32 i = 0; i < UKSHIM_MAX_SYNCOBJ_FDS; i++) {
-		if (!g_syncfds[i].active) {
-			g_syncfds[i].active = true;
-			g_syncfds[i].fd = efd;
-			g_syncfds[i].is_sync_file = true;
-			g_syncfds[i].syncobj = NULL;
-			g_syncfds[i].fence = dma_fence_get(fence);
-			break;
-		}
-	}
-	pthread_mutex_unlock(&g_syncfd_lock);
+	syncfd_register_slot(efd, true, NULL, dma_fence_get(fence));
 	dma_fence_put(fence);
 	return efd;
 }
