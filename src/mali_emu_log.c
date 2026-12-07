@@ -461,7 +461,13 @@ const char *mali_emu_kbase_ioctl_name(unsigned int nr)
 	case 22: return "KBASE_IOCTL_MEM_IMPORT";
 	case 23: return "KBASE_IOCTL_MEM_FLAGS_CHANGE";
 	case 24: return "KBASE_IOCTL_STREAM_CREATE";
+	case 18: return "KBASE_IOCTL_TLSTREAM_ACQUIRE";
+	case 19: return "KBASE_IOCTL_TLSTREAM_FLUSH";
 	case 25: return "KBASE_IOCTL_FENCE_VALIDATE";
+	case 27: return "KBASE_IOCTL_MEM_PROFILE_ADD";
+	case 29: return "KBASE_IOCTL_STICKY_RESOURCE_MAP";
+	case 30: return "KBASE_IOCTL_STICKY_RESOURCE_UNMAP";
+	case 31: return "KBASE_IOCTL_MEM_FIND_GPU_START_AND_OFFSET";
 	case 36: return "KBASE_IOCTL_CS_QUEUE_REGISTER";
 	case 37: return "KBASE_IOCTL_CS_QUEUE_KICK";
 	case 38: return "KBASE_IOCTL_MEM_EXEC_INIT";
@@ -479,7 +485,10 @@ const char *mali_emu_kbase_ioctl_name(unsigned int nr)
 	case 50: return "KBASE_IOCTL_GET_CPU_GPU_TIMEINFO";
 	case 51: return "KBASE_IOCTL_CS_GET_GLB_IFACE";
 	case 52: return "KBASE_IOCTL_VERSION_CHECK";
+	case 53: return "KBASE_IOCTL_CS_CPU_QUEUE_DUMP";
 	case 54: return "KBASE_IOCTL_CONTEXT_PRIORITY_CHECK";
+	case 56: return "KBASE_IOCTL_KINSTR_PRFCNT_ENUM_INFO";
+	case 57: return "KBASE_IOCTL_KINSTR_PRFCNT_SETUP";
 	case 58: return "KBASE_IOCTL_CS_QUEUE_GROUP_CREATE";
 	case 59: return "KBASE_IOCTL_MEM_ALLOC_EX";
 	case 55: return "KBASE_IOCTL_SET_LIMITED_CORE_COUNT";

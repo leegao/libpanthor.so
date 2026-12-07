@@ -45,7 +45,7 @@ int main()
 	struct kbase_ioctl_get_ddk_version dv {};
 	dv.version_buffer = reinterpret_cast<uint64_t>(ddk_ver);
 	dv.size = sizeof(ddk_ver);
-	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_GET_DDK_VERSION, &dv) == 0);
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_GET_DDK_VERSION, &dv) > 0);
 	CHECK(std::strncmp(ddk_ver, "r54p3", 5) == 0);
 
 	uint8_t props_buf[2048] = {};

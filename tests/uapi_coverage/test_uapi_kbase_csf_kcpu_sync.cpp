@@ -121,7 +121,7 @@ int main()
 	union kbase_ioctl_cs_tiler_heap_size ths {};
 	ths.in.heap_ptr = thi.out.gpu_heap_va;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_SIZE, &ths) == 0);
-	CHECK(ths.out.size == 64 * 1024);
+	CHECK(ths.out.size == 2 * 64 * 1024);
 
 	struct kbase_ioctl_cs_tiler_heap_term tht { thi.out.gpu_heap_va };
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_TERM, &tht) == 0);

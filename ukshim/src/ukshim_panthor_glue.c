@@ -120,7 +120,15 @@ int panthor_gem_bo_mmap_offset(struct drm_file *file, u32 handle, u64 *offset)
 
 int panthor_gem_sync(struct drm_gem_object *obj, u32 type, u64 offset, u64 size)
 {
-	(void)obj; (void)type; (void)offset; (void)size;
+	if (!obj)
+		return -EINVAL;
+	if (type != DRM_PANTHOR_BO_SYNC_CPU_CACHE_FLUSH &&
+	    type != DRM_PANTHOR_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE)
+		return -EINVAL;
+	if (size == 0)
+		return 0;
+	if (offset > obj->size || size > obj->size - offset)
+		return -EINVAL;
 	return 0;
 }
 

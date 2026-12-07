@@ -265,3 +265,48 @@ foreach(t IN ITEMS
     target_link_libraries(${t} PRIVATE mali_kbase_ko)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+# Panthor UAPI CTS Suite (tests/uapi_coverage/panthor_cts/test_uapi_*.cpp)
+foreach(t IN ITEMS
+    test_uapi_panthor_drm_core_caps
+    test_uapi_panthor_dev_query
+    test_uapi_panthor_bo_lifecycle
+    test_uapi_panthor_vm_bind_sync
+    test_uapi_panthor_vm_bind_async
+    test_uapi_panthor_tiler_heap
+    test_uapi_panthor_group_submit
+    test_uapi_panthor_prime_dmabuf
+    test_uapi_panthor_syncobj_binary
+    test_uapi_panthor_syncobj_timeline
+)
+    add_executable(${t} tests/uapi_coverage/panthor_cts/${t}.cpp)
+    target_include_directories(${t} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include/uapi
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/uapi_coverage/panthor_cts
+    )
+    target_link_libraries(${t} PRIVATE panthor_emu_core)
+    add_test(NAME ${t} COMMAND ${t})
+endforeach()
+
+# ARM mali_kbase r54p3 UAPI CTS Suite (tests/uapi_coverage/mali_kbase_cts/test_uapi_*.cpp)
+foreach(t IN ITEMS
+    test_uapi_kbase_version_context
+    test_uapi_kbase_mem_alloc_lifecycle
+    test_uapi_kbase_mem_import_alias_lookup
+    test_uapi_kbase_mem_jit_exec_profile
+    test_uapi_kbase_csf_glb_group
+    test_uapi_kbase_csf_queue_exec
+    test_uapi_kbase_csf_tiler_heap
+    test_uapi_kbase_kcpu_sync_stream
+    test_uapi_kbase_tlstream_prfcnt
+)
+    add_executable(${t} tests/uapi_coverage/mali_kbase_cts/${t}.cpp)
+    target_include_directories(${t} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/uapi_coverage/mali_kbase_cts
+    )
+    target_link_libraries(${t} PRIVATE mali_kbase_ko)
+    add_test(NAME ${t} COMMAND ${t})
+endforeach()

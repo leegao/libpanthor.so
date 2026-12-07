@@ -1553,6 +1553,7 @@ static inline char *strndup_user(const char __user *s, long n)
 {
 	if (!s || n <= 0) return ERR_PTR(-EFAULT);
 	size_t len = strnlen((const char *)s, (size_t)n);
+	if (len == (size_t)n) return ERR_PTR(-EINVAL);
 	char *out = (char *)malloc(len + 1);
 	if (!out) return ERR_PTR(-ENOMEM);
 	memcpy(out, s, len);
