@@ -26,6 +26,7 @@ MALI_BIONIC_LOGCAT=1 \
 MALI_AOT_ICD_LOG=1 \
 MALI_EMU_LOG_LEVEL=trace \
 MALI_EMU_UNWIND_ON_ERROR=1 \
+KBASE_EMU_DEBUG=1 \
 VK_ICD_FILENAMES="$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json" \
 LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
 vulkaninfo
