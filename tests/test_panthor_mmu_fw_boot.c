@@ -39,6 +39,8 @@ int main(void)
 	pdev.dev.name = "panthor-vgpu-e2e";
 
 	struct panthor_device *ptdev = (struct panthor_device *)calloc(1, sizeof(*ptdev));
+	INIT_LIST_HEAD(&ptdev->base.managed.resources);
+	spin_lock_init(&ptdev->base.managed.lock);
 	CHECK(ptdev != NULL);
 	ptdev->base.dev = &pdev.dev;
 	ptdev->iomem = ukshim_get_mmio_base();

@@ -5,68 +5,54 @@
 #include <mali_kbase_mem_pool_group.h>
 #include <mali_kbase_gpuprops_private_types.h>
 #include <mali_kbase_hwaccess_gpuprops.h>
+#include <backend/gpu/mali_kbase_cache_policy_backend.h>
+#include <backend/gpu/mali_kbase_l2_mmu_config.h>
+#include <csf/mali_kbase_csf_protected_memory.h>
+#include <csf/mali_kbase_csf_timeout.h>
 
 /*
- * Hardware register dump backend for unmodified upstream mali_kbase_gpuprops.c.
- * Supplies the Mali-G715 MC7 (arch 11.8.0, product_id 0xb802) register profile
- * matching panthor_vgpu.c so both Panthor and mali_kbase report identical HW.
+ * kbase_backend_gpuprops_get(), kbase_backend_gpuprops_get_curr_config(), and
+ * kbase_backend_gpuprops_get_l2_features() are now provided by unmodified
+ * upstream backend/gpu/mali_kbase_gpuprops_backend.c reading from kbdev->reg
+ * through hw_access/mali_kbase_hw_access.c, mali_kbase_hw_access_real_hw.c,
+ * and hw_access/regmap/mali_kbase_regmap_csf.c.
  */
-int kbase_backend_gpuprops_get(struct kbase_device *kbdev,
-			       struct kbasep_gpuprops_regdump *regdump)
+static void kbase_ko_mmio_write32_raw(u8 *base, u32 off, u32 val)
 {
-	(void)kbdev;
-	if (!regdump)
-		return -EINVAL;
-	memset(regdump, 0, sizeof(*regdump));
-	regdump->gpu_id = 0xb8020000U;
-	regdump->l2_features = 0x07130206U;
-	regdump->core_features = 0x00000000U;
-	regdump->tiler_features = 0x00000809U;
-	regdump->mem_features = 0x00000001U;
-	regdump->mmu_features = 0x00002830U;
-	regdump->as_present = 0x000000ffU;
-	regdump->js_present = 0x00000000U;
-	regdump->thread_max_threads = 2048U;
-	regdump->thread_max_workgroup_size = 1024U;
-	regdump->thread_max_barrier_size = 1024U;
-	regdump->thread_features = 0x0a040400U;
-	regdump->thread_tls_alloc = 2048U;
-	regdump->texture_features[0] = 0x00fe001eU;
-	regdump->texture_features[1] = 0x0000ffffU;
-	regdump->texture_features[2] = 0x9f81ffffU;
-	regdump->texture_features[3] = 0x00000000U;
-	regdump->shader_present = 0x0000007fULL;
-	regdump->tiler_present = 0x00000001ULL;
-	regdump->l2_present = 0x00000001ULL;
-	regdump->stack_present = 0x0000007fULL;
-	regdump->coherency_features = 0x00000001U;
-	regdump->gpu_features = 0x00000000ULL;
-	return 0;
+	memcpy(base + off, &val, sizeof(val));
 }
 
-int kbase_backend_gpuprops_get_curr_config(struct kbase_device *kbdev,
-					   struct kbase_current_config_regdump *curr_config_regdump)
+static void kbase_ko_mmio_write64_raw(u8 *base, u32 off, u64 val)
 {
-	(void)kbdev;
-	if (!curr_config_regdump)
-		return -EINVAL;
-	memset(curr_config_regdump, 0, sizeof(*curr_config_regdump));
-	curr_config_regdump->mem_features = 0x00000001U;
-	curr_config_regdump->l2_features = 0x07130206U;
-	curr_config_regdump->shader_present = 0x0000007fULL;
-	curr_config_regdump->l2_present = 0x00000001ULL;
-	return 0;
+	memcpy(base + off, &val, sizeof(val));
 }
 
-int kbase_backend_gpuprops_get_l2_features(struct kbase_device *kbdev,
-					   struct kbasep_gpuprops_regdump *regdump)
+static void kbase_ko_populate_g715_mmio(u8 *reg)
 {
-	(void)kbdev;
-	if (!regdump)
-		return -EINVAL;
-	regdump->l2_features = 0x07130206U;
-	return 0;
+	kbase_ko_mmio_write32_raw(reg, 0x000, 0xb8020000U); /* GPU_ID: Mali-G715 arch 11.8.0 */
+	kbase_ko_mmio_write32_raw(reg, 0x004, 0x07130206U); /* L2_FEATURES */
+	kbase_ko_mmio_write32_raw(reg, 0x008, 0x00000000U); /* CORE_FEATURES */
+	kbase_ko_mmio_write32_raw(reg, 0x00c, 0x00000809U); /* TILER_FEATURES */
+	kbase_ko_mmio_write32_raw(reg, 0x010, 0x00000001U); /* MEM_FEATURES */
+	kbase_ko_mmio_write32_raw(reg, 0x014, 0x00002830U); /* MMU_FEATURES */
+	kbase_ko_mmio_write32_raw(reg, 0x018, 0x000000ffU); /* AS_PRESENT */
+	kbase_ko_mmio_write64_raw(reg, 0x060, 0x00000000ULL); /* GPU_FEATURES */
+	kbase_ko_mmio_write32_raw(reg, 0x0a0, 2048U);       /* THREAD_MAX_THREADS */
+	kbase_ko_mmio_write32_raw(reg, 0x0a4, 1024U);       /* THREAD_MAX_WORKGROUP_SIZE */
+	kbase_ko_mmio_write32_raw(reg, 0x0a8, 1024U);       /* THREAD_MAX_BARRIER_SIZE */
+	kbase_ko_mmio_write32_raw(reg, 0x0ac, 0x0a040400U); /* THREAD_FEATURES */
+	kbase_ko_mmio_write32_raw(reg, 0x0b0, 0x00fe001eU); /* TEXTURE_FEATURES_0 */
+	kbase_ko_mmio_write32_raw(reg, 0x0b4, 0x0000ffffU); /* TEXTURE_FEATURES_1 */
+	kbase_ko_mmio_write32_raw(reg, 0x0b8, 0x9f81ffffU); /* TEXTURE_FEATURES_2 */
+	kbase_ko_mmio_write32_raw(reg, 0x0bc, 0x00000000U); /* TEXTURE_FEATURES_3 */
+	kbase_ko_mmio_write64_raw(reg, 0x100, 0x0000007fULL); /* SHADER_PRESENT */
+	kbase_ko_mmio_write64_raw(reg, 0x110, 0x00000001ULL); /* TILER_PRESENT */
+	kbase_ko_mmio_write64_raw(reg, 0x120, 0x00000001ULL); /* L2_PRESENT */
+	kbase_ko_mmio_write32_raw(reg, 0x300, 0x00000001U); /* COHERENCY_FEATURES */
+	kbase_ko_mmio_write64_raw(reg, 0xe00, 0x0000007fULL); /* STACK_PRESENT */
 }
+
+extern void kbase_ko_register_mmio_window(void *base, size_t size);
 
 int kbase_backend_gpuprops_get_features(struct kbase_device *kbdev,
 					struct kbasep_gpuprops_regdump *regdump)
@@ -93,6 +79,33 @@ void *kbase_ko_kbdev_create(void)
 	kbdev->system_coherency = COHERENCY_NONE;
 	kbdev->current_gpu_coherency_mode = COHERENCY_NONE;
 	atomic_set(&kbdev->pm.active_count, 1);
+	kbdev->pm.backend.l2_state = KBASE_L2_ON;
+
+	u8 *mmio_reg = (u8 *)calloc(1, KBASE_DEVICE_REG_SIZE);
+	if (!mmio_reg) {
+		free(kbdev);
+		return NULL;
+	}
+	kbase_ko_populate_g715_mmio(mmio_reg);
+	kbdev->reg = mmio_reg;
+	kbase_ko_register_mmio_window(mmio_reg, KBASE_DEVICE_REG_SIZE);
+
+	if (kbase_io_init(kbdev) != 0) {
+		free(mmio_reg);
+		free(kbdev);
+		return NULL;
+	}
+	kbase_io_clear_status(kbdev->io, KBASE_IO_STATUS_GPU_OFF);
+
+	kbase_gpuprops_parse_gpu_id(&kbdev->gpu_props.gpu_id, kbase_reg_get_gpu_id(kbdev));
+	if (kbase_regmap_init(kbdev) != 0) {
+		kbase_io_term(kbdev);
+		free(mmio_reg);
+		free(kbdev);
+		return NULL;
+	}
+	kbase_hw_set_features_mask(kbdev);
+	(void)kbase_hw_set_issues_mask(kbdev);
 
 	kbase_disjoint_init(kbdev);
 	if (kbase_gpuprops_init(kbdev) != 0) {
@@ -116,6 +129,10 @@ void *kbase_ko_kbdev_create(void)
 		free(kbdev);
 		return NULL;
 	}
+	kbase_cache_set_coherency_mode(kbdev, COHERENCY_NONE);
+	(void)kbase_set_mmu_quirks(kbdev);
+	(void)kbase_csf_timeout_init(kbdev);
+	(void)kbase_csf_protected_memory_init(kbdev);
 	kbdev->gpu_props_init_done = true;
 	return kbdev;
 }
@@ -129,8 +146,13 @@ void kbase_ko_kbdev_destroy(void *kbdev_opaque)
 		kmem_cache_destroy(kbdev->va_region_slab);
 		kbdev->va_region_slab = NULL;
 	}
+	kbase_csf_protected_memory_term(kbdev);
+	kbase_csf_timeout_term(kbdev);
 	kbase_gpuprops_free_user_buffer(kbdev);
 	kbase_gpuprops_term(kbdev);
+	kbase_regmap_term(kbdev);
+	kbase_io_term(kbdev);
+	free((void *)kbdev->reg);
 	free(kbdev);
 }
 

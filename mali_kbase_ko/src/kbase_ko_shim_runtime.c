@@ -50,11 +50,7 @@ __attribute__((weak)) struct dma_fence *sync_file_get_fence(int fd)
 
 /* kbase_mmu_get_as_setup() is provided by unmodified mmu/backend/mali_kbase_mmu_csf.c */
 
-void kbase_mmu_hw_configure(struct kbase_device *kbdev, struct kbase_as *as)
-{
-	(void)kbdev;
-	(void)as;
-}
+/* kbase_mmu_hw_configure() is provided by lifted mmu/mali_kbase_mmu_hw_direct.c */
 
 void kbase_csf_ring_doorbell(struct kbase_device *kbdev, int doorbell_nr)
 {
@@ -69,22 +65,87 @@ uint64_t kbase_ko_shim_doorbell_count(void)
 }
 
 static u64 g_kbase_timestamp_offset = 0;
+static u8 *g_kbase_mmio_base = NULL;
+static size_t g_kbase_mmio_size = 0;
 
-u64 kbase_reg_read64_coherent(struct kbase_device *kbdev, u32 reg)
+void kbase_ko_register_mmio_window(void *base, size_t size)
 {
-	(void)kbdev;
-	if (reg == TIMESTAMP)
-		return arch_timer_read_counter() + g_kbase_timestamp_offset;
-	if (reg == CYCLE_COUNT)
-		return (ktime_get_raw_ns() / 1000ULL) * 800ULL;
-	return 0ULL;
+	g_kbase_mmio_base = (u8 *)base;
+	g_kbase_mmio_size = size;
 }
 
-void kbase_reg_write64(struct kbase_device *kbdev, u32 reg, u64 val)
+static bool kbase_ko_mmio_offset(const volatile void __iomem *addr, u32 *out_off)
 {
-	(void)kbdev;
-	if (reg == TIMESTAMP_OFFSET)
+	if (!g_kbase_mmio_base || !addr)
+		return false;
+	uintptr_t p = (uintptr_t)addr;
+	uintptr_t b = (uintptr_t)g_kbase_mmio_base;
+	if (p >= b && (p - b) < g_kbase_mmio_size) {
+		*out_off = (u32)(p - b);
+		return true;
+	}
+	return false;
+}
+
+u32 mali_readl(const volatile void __iomem *addr)
+{
+	u32 off = 0;
+	if (kbase_ko_mmio_offset(addr, &off)) {
+		if (off == 0x90U || off == 0x94U) {
+			u64 cc = (ktime_get_raw_ns() / 1000ULL) * 800ULL;
+			return (off == 0x90U) ? (u32)cc : (u32)(cc >> 32);
+		}
+		if (off == 0x98U || off == 0x9cU) {
+			u64 ts = arch_timer_read_counter() + g_kbase_timestamp_offset;
+			return (off == 0x98U) ? (u32)ts : (u32)(ts >> 32);
+		}
+		if (off == 0x88U || off == 0x8cU)
+			return (off == 0x88U) ? (u32)g_kbase_timestamp_offset
+					      : (u32)(g_kbase_timestamp_offset >> 32);
+	}
+	u32 val = 0;
+	if (addr)
+		memcpy(&val, (const void *)addr, sizeof(val));
+	return val;
+}
+
+u64 mali_readq(const volatile void __iomem *addr)
+{
+	u32 off = 0;
+	if (kbase_ko_mmio_offset(addr, &off)) {
+		if (off == 0x90U)
+			return (ktime_get_raw_ns() / 1000ULL) * 800ULL;
+		if (off == 0x98U)
+			return arch_timer_read_counter() + g_kbase_timestamp_offset;
+		if (off == 0x88U)
+			return g_kbase_timestamp_offset;
+	}
+	u64 val = 0;
+	if (addr)
+		memcpy(&val, (const void *)addr, sizeof(val));
+	return val;
+}
+
+void mali_writel(u32 val, volatile void __iomem *addr)
+{
+	u32 off = 0;
+	if (kbase_ko_mmio_offset(addr, &off)) {
+		if (off == 0x88U)
+			g_kbase_timestamp_offset = (g_kbase_timestamp_offset & 0xFFFFFFFF00000000ULL) | val;
+		else if (off == 0x8cU)
+			g_kbase_timestamp_offset = (g_kbase_timestamp_offset & 0x00000000FFFFFFFFULL) | ((u64)val << 32);
+	}
+	if (addr)
+		memcpy((void *)addr, &val, sizeof(val));
+}
+
+void mali_writeq(u64 val, volatile void __iomem *addr)
+{
+	u32 off = 0;
+	if (kbase_ko_mmio_offset(addr, &off) && off == 0x88U)
 		g_kbase_timestamp_offset = val;
+	if (addr)
+		memcpy((void *)addr, &val, sizeof(val));
 }
 
 void kbase_pm_request_gpu_cycle_counter(struct kbase_device *kbdev) { (void)kbdev; }

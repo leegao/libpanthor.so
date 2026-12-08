@@ -619,7 +619,11 @@ struct platform_device {
 struct resource {
 	resource_size_t start;
 	resource_size_t end;
+	const char *name;
+	unsigned long flags;
+	struct resource *parent, *sibling, *child;
 };
+extern struct resource iomem_resource;
 
 static inline void *dev_get_drvdata(const struct device *dev) { return dev ? dev->driver_data : NULL; }
 static inline void dev_set_drvdata(struct device *dev, void *data) { if (dev) dev->driver_data = data; }
@@ -2001,5 +2005,23 @@ static inline u64 nsecs_to_jiffies64(u64 n)
 #ifndef lockdep_assert_none_held_once
 #define lockdep_assert_none_held_once() do { } while (0)
 #endif
+
+#ifndef ARCH_DMA_MINALIGN
+#define ARCH_DMA_MINALIGN 64
+#endif
+#ifndef __malloc
+#define __malloc __attribute__((__malloc__))
+#endif
+#include <malloc.h>
+static inline void *kmalloc_node_track_caller(size_t size, gfp_t flags, int node)
+{
+	(void)node;
+	return ukshim_kmalloc(size, flags);
+}
+static inline size_t ksize(const void *objp)
+{
+	return objp ? malloc_usable_size((void *)objp) : 0;
+}
+
 #endif /* UKSHIM_BASE_H */
 

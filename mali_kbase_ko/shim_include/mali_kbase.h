@@ -23,8 +23,11 @@
 #include <gpu/arm/midgard/mali_gpu_props.h>
 #include <gpu/arm/midgard/gpu/mali_kbase_gpu_coherency.h>
 #include <gpu/arm/midgard/csf/mali_base_csf_kernel.h>
+#ifndef GPU_L2_SLICE_HASH_COUNT
+#define GPU_L2_SLICE_HASH_COUNT 3
+#endif
 #ifndef GPU_ASN_HASH_COUNT
-#define GPU_ASN_HASH_COUNT 3U
+#define GPU_ASN_HASH_COUNT GPU_L2_SLICE_HASH_COUNT
 #endif
 #include <linux/types.h>
 #include <mali_kbase_gpuprops_types.h>
@@ -73,24 +76,14 @@ typedef unsigned int gfp_t;
 static inline int __ukshim_warn_on(int c) { return c; }
 #define WARN_ON(x) __ukshim_warn_on(!!(x))
 #endif
-#ifndef GPU_L2_SLICE_HASH_COUNT
-#define GPU_L2_SLICE_HASH_COUNT 3U
-#endif
 #ifndef THREAD_FEATURES_IMPLEMENTATION_TECHNOLOGY_FPGA
 #define THREAD_FEATURES_IMPLEMENTATION_TECHNOLOGY_FPGA 2U
 #endif
-#ifndef THREAD_FEATURES_IMPLEMENTATION_TECHNOLOGY_NO_MALI
-#define THREAD_FEATURES_IMPLEMENTATION_TECHNOLOGY_NO_MALI 3U
-#define THREAD_FEATURES_IMPLEMENTATION_TECHNOLOGY_SOFTWARE 3U
-#endif
 #ifndef U32_MAX
+#ifndef U8_MAX
+#define U8_MAX ((u8)~0U)
+#endif
 #define U32_MAX ((u32)~0U)
-#endif
-#ifndef L2_FEATURES_CACHE_SIZE_GET
-#define L2_FEATURES_CACHE_SIZE_GET(x) (((x) >> 16) & 0xffU)
-#endif
-#ifndef L2_CONFIG_L2_SLICE_HASH_ENABLE_MASK
-#define L2_CONFIG_L2_SLICE_HASH_ENABLE_MASK (1U << 2)
 #endif
 #ifndef of_machine_is_compatible
 static inline bool of_machine_is_compatible(const char *s) { (void)s; return false; }
@@ -340,6 +333,7 @@ struct module { int refcnt; };
 static inline void module_put(struct module *m) { if (m) m->refcnt--; }
 
 struct device {
+	int kobj;
 	struct device_node *of_node;
 };
 
@@ -638,7 +632,7 @@ static inline int kbase_pm_gpu_freq_init(struct kbase_device *kbdev)
 	(void)kbdev;
 	return 0;
 }
-static inline u64 kbase_csf_timeout_get(struct kbase_device *kbdev) { (void)kbdev; return 5000000000ULL; }
+u64 kbase_csf_timeout_get(struct kbase_device *const kbdev);
 static inline void kbase_pm_register_access_enable(struct kbase_device *kbdev) { (void)kbdev; }
 static inline void kbase_pm_register_access_disable(struct kbase_device *kbdev) { (void)kbdev; }
 struct kbase_va_region *kbase_mem_alloc(struct kbase_context *kctx, u64 va_pages, u64 commit_pages,
@@ -1012,9 +1006,6 @@ void kbase_phy_alloc_mapping_put(struct kbase_context *kctx,
 #define PF_EXITING 0x00000004U
 #endif
 
-#ifndef THREAD_FEATURES_IMPLEMENTATION_TECHNOLOGY_SILICON
-#define THREAD_FEATURES_IMPLEMENTATION_TECHNOLOGY_SILICON 0U
-#endif
 #ifndef NSEC_PER_SEC
 #define NSEC_PER_SEC 1000000000ULL
 #endif
@@ -1081,13 +1072,26 @@ static inline void mutex_destroy(struct mutex *m) { (void)m; }
 #ifndef pr_info
 #define pr_info(fmt, ...) do { (void)(fmt); } while (0)
 #endif
-#ifndef KBASE_MMU_OP_FLUSH_PT
-#define KBASE_MMU_OP_FLUSH_PT (1U << 0)
+enum kbase_mmu_op_type {
+	KBASE_MMU_OP_NONE = 0,
+	KBASE_MMU_OP_LOCK,
+	KBASE_MMU_OP_UNLOCK,
+	KBASE_MMU_OP_FLUSH_PT,
+	KBASE_MMU_OP_FLUSH_MEM,
+};
+enum kbase_l2_core_state {
+	KBASE_L2_OFF = 0,
+	KBASE_L2_PEND_ON,
+	KBASE_L2_ON,
+	KBASE_L2_PEND_OFF,
+};
+#ifndef KBASE_LOCK_REGION_MAX_SIZE_LOG2
+#define KBASE_LOCK_REGION_MAX_SIZE_LOG2 48
 #endif
-#define GPU_CONTROL_ENUM(reg) (reg)
-#define TIMESTAMP             0x00F0U
-#define TIMESTAMP_OFFSET      0x0088U
-#define CYCLE_COUNT           0x0090U
+#ifndef USEC_PER_MSEC
+#define USEC_PER_MSEC 1000L
+#endif
+/* GPU_CONTROL_ENUM & register enums provided by lifted hw_access/regmap */
 u64 kbase_reg_read64_coherent(struct kbase_device *kbdev, u32 reg);
 void kbase_reg_write64(struct kbase_device *kbdev, u32 reg, u64 val);
 void kbase_pm_request_gpu_cycle_counter(struct kbase_device *kbdev);
@@ -1226,8 +1230,25 @@ static inline unsigned long page_private(struct page *p)
 
 void kbase_sync_single_for_device(struct kbase_device *kbdev, dma_addr_t handle, size_t size, enum dma_data_direction dir);
 
+#ifndef __iomem
+#define __iomem
+#endif
+#ifndef __must_check
+#define __must_check
+#endif
+struct kbase_io;
+struct protected_memory_allocator_device;
+struct kbase_regmap {
+	void __iomem **regs;
+	u32 *flags;
+	u32 size;
+};
+
 struct kbase_device {
 	struct device *dev;
+	void __iomem *reg;
+	struct kbase_io *io;
+	struct kbase_regmap regmap;
 	struct device dev_storage;
 	struct clk *clocks[2];
 	unsigned int nr_clocks;
@@ -1237,6 +1258,8 @@ struct kbase_device {
 	spinlock_t mmu_mask_change;
 	atomic_t faults_pending;
 	int nr_hw_address_spaces;
+	bool mmu_unresponsive;
+	bool irq_reset_flush;
 	struct {
 		atomic_t active_count;
 		struct mutex lock;
@@ -1245,6 +1268,8 @@ struct kbase_device {
 		struct {
 			bool db_mirror_interrupt_enabled;
 			bool gpu_sleep_mode_active;
+			enum kbase_l2_core_state l2_state;
+			bool apply_hw_issue_TITANHW_2938_wa;
 		} backend;
 	} pm;
 	struct {
@@ -1261,6 +1286,7 @@ struct kbase_device {
 	u32 kcpu_fence_signal_timeout_ms;
 	struct kbase_as as[16];
 	atomic_t live_fence_metadata;
+	u32 hw_quirks_mmu;
 	u8 l2_size_override;
 	u8 l2_hash_override;
 	u32 l2_hash_values[KBASE_L2_SLICE_HASH_COUNT];
@@ -1291,6 +1317,8 @@ struct kbase_device {
 		} scheduler;
 		u32 *page_fault_cnt_ptr;
 		u32 page_fault_cnt;
+		struct protected_memory_allocator_device *pma_dev;
+		atomic64_t progress_timeout;
 	} csf;
 	struct memory_group_manager_device *mgm_dev;
 	struct memory_group_manager_device default_mgm_dev;
@@ -1691,9 +1719,6 @@ static inline int atomic_sub_return(int i, atomic_t *v)
 #define for_each_set_bit(bit, addr, size) 	for ((bit) = find_first_bit((addr), (size)); 	     (bit) < (size); 	     (bit) = find_next_bit((addr), (size), (bit) + 1))
 #endif
 
-#ifndef GPU_COMMAND_CACHE_CLN_INV_L2
-#define GPU_COMMAND_CACHE_CLN_INV_L2 0x05U
-#endif
 static inline void kbase_gpu_start_cache_clean(struct kbase_device *kbdev, u32 cmd)
 {
 	(void)kbdev; (void)cmd;
@@ -1911,9 +1936,6 @@ static inline void put_unused_fd(unsigned int fd) { (void)fd; }
 #ifndef BASE_MAX_NR_AS
 #define BASE_MAX_NR_AS 16
 #endif
-#ifndef AS_TRANSTAB_BASE_MASK
-#define AS_TRANSTAB_BASE_MASK (~0xFFFULL)
-#endif
 #ifndef KBASE_MEMATTR_IMPL_DEF_CACHE_POLICY
 #define KBASE_MEMATTR_IMPL_DEF_CACHE_POLICY          0x48ULL
 #define KBASE_MEMATTR_FORCE_TO_CACHE_ALL             0x88ULL
@@ -1937,24 +1959,6 @@ static inline void put_unused_fd(unsigned int fd) { (void)fd; }
 #define AS_FAULTSTATUS_ACCESS_TYPE_READ    0x2
 #define AS_FAULTSTATUS_ACCESS_TYPE_WRITE   0x3
 #endif
-#ifndef AS_FAULTSTATUS_EXCEPTION_TYPE_GET
-#define AS_FAULTSTATUS_EXCEPTION_TYPE_GET(reg_val) ((reg_val) & 0xFFU)
-#define AS_FAULTSTATUS_ACCESS_TYPE_GET(reg_val)    (((reg_val) >> 8) & 0x3U)
-#define AS_FAULTSTATUS_SOURCE_ID_GET(reg_val)      (((reg_val) >> 16) & 0xFFFFU)
-#endif
-#ifndef GPU_FAULTSTATUS_EXCEPTION_TYPE_MASK
-#define GPU_FAULTSTATUS_EXCEPTION_TYPE_SHIFT 0
-#define GPU_FAULTSTATUS_EXCEPTION_TYPE_MASK  0xFFUL
-#define GPU_FAULTSTATUS_EXCEPTION_TYPE_GET(v) (((v) & GPU_FAULTSTATUS_EXCEPTION_TYPE_MASK) >> GPU_FAULTSTATUS_EXCEPTION_TYPE_SHIFT)
-#define GPU_FAULTSTATUS_ACCESS_TYPE_SHIFT    8
-#define GPU_FAULTSTATUS_ACCESS_TYPE_MASK     (0x3UL << GPU_FAULTSTATUS_ACCESS_TYPE_SHIFT)
-#define GPU_FAULTSTATUS_ADDRESS_VALID_SHIFT  10
-#define GPU_FAULTSTATUS_ADDRESS_VALID_MASK   (0x1UL << GPU_FAULTSTATUS_ADDRESS_VALID_SHIFT)
-#define GPU_FAULTSTATUS_JASID_VALID_SHIFT    11
-#define GPU_FAULTSTATUS_JASID_VALID_MASK     (0x1UL << GPU_FAULTSTATUS_JASID_VALID_SHIFT)
-#define GPU_FAULTSTATUS_SOURCE_ID_SHIFT      16
-#define GPU_FAULTSTATUS_SOURCE_ID_MASK       (0xFFFFUL << GPU_FAULTSTATUS_SOURCE_ID_SHIFT)
-#endif
 #ifndef GPU_FAULTSTATUS_EXCEPTION_TYPE_GPU_BUS_FAULT
 #define GPU_FAULTSTATUS_EXCEPTION_TYPE_GPU_BUS_FAULT              0x80
 #define GPU_FAULTSTATUS_EXCEPTION_TYPE_GPU_SHAREABILITY_FAULT     0x88
@@ -1968,57 +1972,22 @@ static inline void put_unused_fd(unsigned int fd) { (void)fd; }
 #define KCTX_AS_DISABLED_ON_FAULT   20
 #define KCTX_PAGE_FAULT_REPORT_SKIP 21
 #endif
-#ifndef KBASE_MMU_FAULT_TYPE_PAGE_UNEXPECTED
-enum kbase_mmu_fault_type {
-	KBASE_MMU_FAULT_TYPE_UNKNOWN = 0,
-	KBASE_MMU_FAULT_TYPE_PAGE,
-	KBASE_MMU_FAULT_TYPE_BUS,
-	KBASE_MMU_FAULT_TYPE_PAGE_UNEXPECTED,
-	KBASE_MMU_FAULT_TYPE_BUS_UNEXPECTED,
-};
-#endif
-#ifndef MMU_CONTROL_ENUM
-#define MMU_CONTROL_ENUM(reg) (reg)
-#endif
-#ifndef MMU_AS_OFFSET
-#define MMU_AS_OFFSET(as_no, reg) (((as_no) << 8) | (reg))
-#endif
-#ifndef MMU_PAGE_FAULT
-#define MMU_PAGE_FAULT(n) (1U << (n))
-#endif
-#ifndef GPU_COMMAND
-#define GPU_COMMAND 0x0030U
-#endif
-#ifndef GPU_COMMAND_CLEAR_FAULT
-#define GPU_COMMAND_CLEAR_FAULT 0x0003U
-#endif
-#ifndef GPU_FAULTADDRESS
-#define GPU_FAULTADDRESS 0x0040U
-#endif
-#ifndef IRQ_MASK
-#define IRQ_MASK 0x2008U
-#endif
-#ifndef FAULTADDRESS
-#define FAULTADDRESS 0x0020U
-#endif
-#ifndef FAULTSTATUS
-#define FAULTSTATUS 0x001CU
-#endif
-#ifndef FAULTEXTRA
-#define FAULTEXTRA 0x0038U
-#endif
+/* enum kbase_mmu_fault_type provided by lifted mmu/mali_kbase_mmu_hw.h */
+/* MMU/GPU register enums provided by lifted hw_access/regmap */
 
-static inline bool kbase_io_is_aw_removed(struct kbase_device *kbdev) { (void)kbdev; return false; }
-static inline bool kbase_reg_is_valid(struct kbase_device *kbdev, u32 offset) { (void)kbdev; (void)offset; return false; }
-static inline u32 kbase_reg_read32(struct kbase_device *kbdev, u32 offset) { (void)kbdev; (void)offset; return 0; }
-static inline u64 kbase_reg_read64(struct kbase_device *kbdev, u32 offset) { (void)kbdev; (void)offset; return 0; }
-static inline void kbase_reg_write32(struct kbase_device *kbdev, u32 offset, u32 val) { (void)kbdev; (void)offset; (void)val; }
+/* Real kbase_io_* and kbase_reg_* are provided by lifted mali_kbase_io.c,
+ * hw_access/mali_kbase_hw_access.c, hw_access/backend/mali_kbase_hw_access_real_hw.c,
+ * and hw_access/regmap/mali_kbase_regmap_csf.c. */
+#include <mali_kbase_io.h>
+#include <hw_access/mali_kbase_hw_access_regmap.h>
+#include <hw_access/mali_kbase_hw_access.h>
+#include <mmu/mali_kbase_mmu_hw.h>
 static inline void kbase_debug_csf_fault_notify(struct kbase_device *kbdev, struct kbase_context *kctx, int type) { (void)kbdev; (void)kctx; (void)type; }
 static inline void kbase_mmu_disable(struct kbase_context *kctx) { (void)kctx; }
 static inline void kbase_csf_ctx_handle_fault(struct kbase_context *kctx, struct kbase_fault *fault, bool handled) { (void)kctx; (void)fault; (void)handled; }
 static inline void kbase_csf_ctx_report_page_fault_for_active_groups(struct kbase_context *kctx, struct kbase_fault *fault) { (void)kctx; (void)fault; }
-static inline void kbase_mmu_hw_clear_fault(struct kbase_device *kbdev, struct kbase_as *as, enum kbase_mmu_fault_type type) { (void)kbdev; (void)as; (void)type; }
-static inline void kbase_mmu_hw_enable_fault(struct kbase_device *kbdev, struct kbase_as *as, enum kbase_mmu_fault_type type) { (void)kbdev; (void)as; (void)type; }
+/* provided by lifted mmu/mali_kbase_mmu_hw_direct.c */
+/* provided by lifted mmu/mali_kbase_mmu_hw_direct.c */
 static inline bool kbase_as_has_bus_fault(struct kbase_as *as, struct kbase_fault *fault) { return fault == &as->bf_data; }
 static inline bool kbase_as_has_page_fault(struct kbase_as *as, struct kbase_fault *fault) { return fault == &as->pf_data; }
 static inline struct kbase_context *kbase_ctx_sched_as_to_ctx_nolock(struct kbase_device *kbdev, size_t as_nr) { (void)kbdev; (void)as_nr; return NULL; }
@@ -2031,6 +2000,108 @@ static inline void kbase_mmu_page_fault_worker(struct work_struct *data) { (void
 static inline void kbase_mmu_bus_fault_worker(struct work_struct *data) { (void)data; }
 #ifndef WQ_UNBOUND
 #define WQ_UNBOUND 1
+#endif
+
+
+#ifndef KBASE_DEVICE_REG_SIZE
+#define KBASE_DEVICE_REG_SIZE 0x10000U
+#endif
+#ifndef DEVICE_ATTR_RW
+struct attribute { const char *name; };
+struct device_attribute { struct attribute attr; };
+#define DEVICE_ATTR_RW(_name) struct device_attribute dev_attr_##_name = { .attr = { .name = #_name } }
+#endif
+#ifndef sysfs_create_file
+static inline int sysfs_create_file(void *kobj, const struct attribute *attr) { (void)kobj; (void)attr; return 0; }
+static inline void sysfs_remove_file(void *kobj, const struct attribute *attr) { (void)kobj; (void)attr; }
+#endif
+#ifndef kstrtou64
+static inline int kstrtou64(const char *s, unsigned int base, u64 *res)
+{
+	if (!s || !res) return -EINVAL;
+	char *end = NULL;
+	unsigned long long v = strtoull(s, &end, (int)base);
+	if (end == s) return -EINVAL;
+	*res = (u64)v;
+	return 0;
+}
+#endif
+#ifndef sysfs_emit
+static inline int sysfs_emit(char *buf, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	int r = vsnprintf(buf, PAGE_SIZE, fmt, ap);
+	va_end(ap);
+	return r;
+}
+#endif
+
+#ifndef KBASE_EXPORT_TEST_API
+#define KBASE_EXPORT_TEST_API(sym)
+#endif
+#ifndef GPU_ID_PRODUCT_LBEX
+#define GPU_ID_PRODUCT_LBEX 0x9000U
+#define GPU_ID_PRODUCT_TBEX 0x9001U
+#define GPU_ID_PRODUCT_TBAX 0x9002U
+#define GPU_ID_PRODUCT_TTRX 0x9003U
+#define GPU_ID_PRODUCT_TNAX 0x9004U
+#define GPU_ID_PRODUCT_TGOX 0x7000U
+#define GPU_ID_PRODUCT_TNOX 0x7001U
+#endif
+#ifndef kbase_hw_has_l2_slice_hash_feature
+static inline bool kbase_hw_has_l2_slice_hash_feature(struct kbase_device *kbdev) { (void)kbdev; return false; }
+#endif
+
+
+#ifndef GENMASK
+#define GENMASK(h, l) (((~0UL) - (1UL << (l)) + 1) & (~0UL >> (64 - 1 - (h))))
+#endif
+#ifndef PLATFORM_FUNCS
+struct kbase_platform_funcs_conf {
+	int (*platform_init_func)(struct kbase_device *kbdev);
+	void (*platform_term_func)(struct kbase_device *kbdev);
+	int (*platform_late_init_func)(struct kbase_device *kbdev);
+	void (*platform_late_term_func)(struct kbase_device *kbdev);
+};
+#define PLATFORM_FUNCS (NULL)
+#endif
+
+
+#ifndef fls64
+static inline int fls64(u64 x)
+{
+	return x ? (64 - __builtin_clzll(x)) : 0;
+}
+#endif
+#ifndef kbase_get_lock_region_min_size_log2
+static inline u8 kbase_get_lock_region_min_size_log2(const struct kbase_gpu_props *props)
+{
+	(void)props;
+	return 12U;
+}
+#endif
+#ifndef mali_read_poll_timeout_atomic
+#define mali_read_poll_timeout_atomic(op, val, cond, delay_us, timeout_us, sleep_before, args...) ({ 	int __ret = 0; 	(val) = op(args); 	if (!(cond)) { 		int __tries = 16; 		while (__tries-- > 0 && !(cond)) { (val) = op(args); } 		if (!(cond)) __ret = -ETIMEDOUT; 	} 	__ret; })
+#endif
+#ifndef kbase_gpu_cache_flush_and_busy_wait
+static inline int kbase_gpu_cache_flush_and_busy_wait(struct kbase_device *kbdev, u32 cmd)
+{
+	(void)kbdev; (void)cmd;
+	return 0;
+}
+#endif
+#ifndef mmu_register_updateable
+static inline bool mmu_register_updateable(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+	return true;
+}
+#endif
+#ifndef KBASE_TLSTREAM_AUX_MMU_COMMAND
+#define KBASE_TLSTREAM_AUX_MMU_COMMAND(...) do {} while (0)
+#define KBASE_TLSTREAM_TL_ATTRIB_AS_CONFIG(...) do {} while (0)
+#define KBASE_TLSTREAM_JD_AS_INFO(...) do {} while (0)
 #endif
 
 #endif /* _MALI_KBASE_UKSHIM_H_ */

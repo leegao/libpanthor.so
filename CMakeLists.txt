@@ -72,7 +72,10 @@ add_library(panthor_kernel_lifted STATIC
     ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_mm.c
     ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_exec.c
     ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_gpuvm.c
+    ${PANTHOR_KERNEL_ROOT}/drivers/iommu/io-pgtable.c
     ${PANTHOR_KERNEL_ROOT}/drivers/iommu/io-pgtable-arm.c
+    ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_managed.c
+    ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_cache.c
     ${PANTHOR_DRV_DIR}/panthor_hw.c
     ${PANTHOR_DRV_DIR}/panthor_gpu.c
     ${PANTHOR_DRV_DIR}/panthor_pwr.c
@@ -95,7 +98,7 @@ target_include_directories(panthor_kernel_lifted
         ${PANTHOR_KERNEL_ROOT}/drivers/iommu
         ${PANTHOR_DRV_DIR}
 )
-target_compile_definitions(panthor_kernel_lifted PRIVATE CONFIG_ARM_ARCH_TIMER=1)
+target_compile_definitions(panthor_kernel_lifted PRIVATE CONFIG_ARM_ARCH_TIMER=1 CONFIG_IOMMU_IO_PGTABLE_LPAE=1)
 target_compile_options(panthor_kernel_lifted PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
     -Wno-missing-field-initializers -Wno-pointer-arith -Wno-unused-function
@@ -436,3 +439,7 @@ add_test(NAME test_audit_preload_parity
             --build-dir ${CMAKE_BINARY_DIR}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
+
+add_executable(test_v25_panthor_lifted tests/test_v25_panthor_lifted.c)
+target_link_libraries(test_v25_panthor_lifted PRIVATE panthor_lifted)
+add_test(NAME test_v25_panthor_lifted COMMAND test_v25_panthor_lifted)

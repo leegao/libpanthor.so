@@ -12,6 +12,7 @@
 
 static const struct panthor_host_abi *g_active_abi = NULL;
 struct bus_type platform_bus_type = { .name = "platform" };
+struct resource iomem_resource = { .name = "PCI mem", .start = 0, .end = ~0ULL };
 
 void panthor_host_abi_set(const struct panthor_host_abi *abi)
 {
@@ -187,37 +188,7 @@ int driver_for_each_device(struct device_driver *drv, struct device *start,
 	return 0;
 }
 
-/*
- * Wire `alloc_io_pgtable_ops` / `free_io_pgtable_ops` directly to unmodified
- * `drivers/iommu/io-pgtable-arm.c` (`io_pgtable_arm_64_lpae_s1_init_fns`).
- */
-struct io_pgtable_ops *alloc_io_pgtable_ops(enum io_pgtable_fmt fmt,
-					    struct io_pgtable_cfg *cfg,
-					    void *cookie)
-{
-	struct io_pgtable *iop = NULL;
-	if (fmt == ARM_64_LPAE_S1)
-		iop = io_pgtable_arm_64_lpae_s1_init_fns.alloc(cfg, cookie);
-	else if (fmt == ARM_MALI_LPAE)
-		iop = io_pgtable_arm_mali_lpae_init_fns.alloc(cfg, cookie);
-	if (!iop)
-		return NULL;
-	iop->fmt = fmt;
-	iop->cookie = cookie;
-	iop->cfg = *cfg;
-	return &iop->ops;
-}
-
-void free_io_pgtable_ops(struct io_pgtable_ops *ops)
-{
-	if (!ops)
-		return;
-	struct io_pgtable *iop = io_pgtable_ops_to_pgtable(ops);
-	if (iop->fmt == ARM_64_LPAE_S1)
-		io_pgtable_arm_64_lpae_s1_init_fns.free(iop);
-	else if (iop->fmt == ARM_MALI_LPAE)
-		io_pgtable_arm_mali_lpae_init_fns.free(iop);
-}
+/* alloc_io_pgtable_ops / free_io_pgtable_ops provided by lifted drivers/iommu/io-pgtable.c */
 
 /* Weak fallbacks overridden by unmodified panthor_device.c */
 struct panthor_device;

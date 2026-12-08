@@ -33,6 +33,8 @@ static int test_profile(enum panthor_hw_profile profile,
 
 	struct panthor_device ptdev;
 	memset(&ptdev, 0, sizeof(ptdev));
+	INIT_LIST_HEAD(&ptdev.base.managed.resources);
+	spin_lock_init(&ptdev.base.managed.lock);
 	ptdev.base.dev = &pdev.dev;
 	ptdev.iomem = ukshim_get_mmio_base();
 	platform_set_drvdata(&pdev, &ptdev);

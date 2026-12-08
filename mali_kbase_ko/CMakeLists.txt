@@ -21,6 +21,7 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_faults_decoder_luts.c
     kernel_subset/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_faults_decoder_luts_csf.c
     kernel_subset/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_csf.c
+    kernel_subset/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_hw_direct.c
     kernel_subset/drivers/gpu/arm/midgard/gpu/mali_kbase_gpu.c
     kernel_subset/drivers/gpu/arm/midgard/gpu/backend/mali_kbase_gpu_fault_csf.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_event.c
@@ -36,6 +37,16 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem_migrate.c
     kernel_subset/drivers/gpu/arm/midgard/context/mali_kbase_context.c
     kernel_subset/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_csf.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_io.c
+    kernel_subset/drivers/gpu/arm/midgard/hw_access/mali_kbase_hw_access.c
+    kernel_subset/drivers/gpu/arm/midgard/hw_access/backend/mali_kbase_hw_access_real_hw.c
+    kernel_subset/drivers/gpu/arm/midgard/hw_access/regmap/mali_kbase_regmap_csf.c
+    kernel_subset/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_gpuprops_backend.c
+    kernel_subset/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_cache_policy_backend.c
+    kernel_subset/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_l2_mmu_config.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_config.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_protected_memory.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_timeout.c
     src/kbase_ko_shim_runtime.c
     src/kbase_ko_gpuprops_backend.c
 )
@@ -45,11 +56,14 @@ target_include_directories(mali_kbase_ko
         ${CMAKE_CURRENT_SOURCE_DIR}/include/uapi
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+        ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/mmu
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/mmu
         ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/context
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access/regmap
 )
 target_compile_options(mali_kbase_ko PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
@@ -75,6 +89,20 @@ add_executable(test_kbase_ko_host_abi tests/test_kbase_ko_host_abi.c)
 target_link_libraries(test_kbase_ko_host_abi PRIVATE mali_kbase_ko)
 target_include_directories(test_kbase_ko_host_abi PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/mmu
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf)
 add_test(NAME test_kbase_ko_host_abi COMMAND test_kbase_ko_host_abi)
+
+add_executable(test_v25_kbase_lifted tests/test_v25_kbase_lifted.c)
+target_link_libraries(test_v25_kbase_lifted PRIVATE mali_kbase_ko)
+target_include_directories(test_v25_kbase_lifted PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access/regmap)
+add_test(NAME test_v25_kbase_lifted COMMAND test_v25_kbase_lifted)

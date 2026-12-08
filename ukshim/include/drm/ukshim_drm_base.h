@@ -33,6 +33,11 @@ struct drm_device {
 	struct drm_minor *render;
 	struct drm_minor _render;
 	bool unplugged;
+	struct {
+		struct list_head resources;
+		void *final_kfree;
+		spinlock_t lock;
+	} managed;
 };
 
 struct drm_file {
@@ -154,32 +159,17 @@ static inline void *__devm_drm_dev_alloc(struct device *parent,
 	ddev->render = &ddev->_render;
 	ddev->_render.dev = ddev;
 	mutex_init(&ddev->gem_lru_mutex);
+	INIT_LIST_HEAD(&ddev->managed.resources);
+	spin_lock_init(&ddev->managed.lock);
 	return p;
 }
 
 #define devm_drm_dev_alloc(parent, driver, type, member) \
 	((type *)__devm_drm_dev_alloc((parent), (driver), sizeof(type), offsetof(type, member)))
 
-static inline void *drmm_kzalloc(struct drm_device *dev, size_t size, gfp_t gfp)
-{
-	(void)dev;
-	return kzalloc(size, gfp);
-}
-
-static inline int drmm_mutex_init(struct drm_device *dev, struct mutex *lock)
-{
-	(void)dev;
-	mutex_init(lock);
-	return 0;
-}
-
-static inline int drmm_add_action_or_reset(struct drm_device *dev,
-					   void (*action)(struct drm_device *, void *),
-					   void *data)
-{
-	(void)dev; (void)action; (void)data;
-	return 0;
-}
+#include_next <drm/drm_managed.h>
+void drm_managed_release(struct drm_device *dev);
+void drmm_add_final_kfree(struct drm_device *dev, void *container);
 
 #define drm_err(drm, fmt, ...)   fprintf(stderr, "[drm ERR] " fmt "\n", ##__VA_ARGS__)
 #define drm_warn(drm, fmt, ...)  fprintf(stderr, "[drm WARN] " fmt "\n", ##__VA_ARGS__)
@@ -188,6 +178,7 @@ static inline int drmm_add_action_or_reset(struct drm_device *dev,
 #define DRM_DEV_ERROR(dev, fmt, ...) fprintf(stderr, "[drm ERR] " fmt, ##__VA_ARGS__)
 #define DRM_DEV_INFO(dev, fmt, ...)  fprintf(stderr, "[drm INFO] " fmt, ##__VA_ARGS__)
 #define drm_dbg(drm, fmt, ...)   do { (void)(drm); } while (0)
+#define drm_dbg_drmres(drm, fmt, ...) do { (void)(drm); } while (0)
 #define drm_WARN_ON(drm, cond)   ({ (void)(drm); WARN_ON(cond); })
 #define drm_WARN_ON_ONCE(drm, cond) ({ (void)(drm); WARN_ON_ONCE(cond); })
 #define drm_WARN(drm, cond, fmt, ...) ({ \
@@ -341,11 +332,7 @@ struct dma_buf;
 struct dma_buf_attachment;
 struct iosys_map;
 
-static inline void *drmm_kmalloc(struct drm_device *dev, size_t size, gfp_t gfp)
-{
-	(void)dev;
-	return kmalloc(size, gfp);
-}
+/* drmm_kmalloc provided by lifted drivers/gpu/drm/drm_managed.c */
 
 static inline void dma_sync_sgtable_for_device(struct device *dev, struct sg_table *sgt,
 					       enum dma_data_direction dir)

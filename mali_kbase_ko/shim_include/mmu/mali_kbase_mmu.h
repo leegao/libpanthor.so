@@ -14,12 +14,7 @@
 #define AS_TRANSTAB_LPAE_ADRMODE_TABLE       0x3ULL
 #define AS_TRANSTAB_LPAE_READ_INNER          (1ULL << 2)
 #define AS_TRANSTAB_LPAE_SHARE_OUTER         (1ULL << 4)
-#define AS_TRANSCFG_MODE_UNMAPPED            0x1ULL
-#define AS_TRANSCFG_MODE_AARCH64_4K          0x6ULL
-#define AS_TRANSCFG_MODE_SET(reg, val)       (((reg) & ~0xFULL) | ((val) & 0xFULL))
 #define AS_TRANSCFG_ADRMODE_SET(reg, val)    AS_TRANSCFG_MODE_SET(reg, val)
-#define AS_TRANSCFG_PTW_MEMATTR_SET(reg, v)  ((reg) | (((u64)(v) & 0x3ULL) << 24))
-#define AS_TRANSCFG_PTW_SH_SET(reg, v)       ((reg) | (((u64)(v) & 0x3ULL) << 28))
 #define AS_TRANSCFG_PTW_MEMATTR_NON_SHAREABLE 0x0ULL
 #define AS_TRANSCFG_PTW_MEMATTR_OUTER_SHAREABLE 0x2ULL
 #define AS_TRANSCFG_PTW_SH_OS                0x2ULL

@@ -37,4 +37,5 @@
 #ifndef KBASE_L2_HASH_PRESENT
 #define KBASE_L2_HASH_PRESENT (1U << 24)
 #endif
+#include_next <hw_access/mali_kbase_hw_access_regmap.h>
 #endif
