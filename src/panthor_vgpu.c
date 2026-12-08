@@ -357,7 +357,7 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				mali_emu_log_push_depth();
 
 				if (was_blocked) {
-					csffw_emu_resume_ring(emu, 0, 4096);
+					csffw_emu_resume_ring(emu, 0, 262144U);
 					if (emu->csi_state == CSFFW_CSI_BLOCKED_SYNC_WAIT) {
 						still_blocked = true;
 					} else {
@@ -371,7 +371,7 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 						uint64_t rem = insert_val - cur;
 						uint64_t to_wrap = rb_size - ring_off;
 						uint64_t chunk = rem < to_wrap ? rem : to_wrap;
-						csffw_emu_execute_ring(emu, rb_base + ring_off, (size_t)chunk, 4096);
+						csffw_emu_execute_ring(emu, rb_base + ring_off, (size_t)chunk, 262144U);
 						cur += chunk;
 						if (emu->csi_state == CSFFW_CSI_BLOCKED_SYNC_WAIT) {
 							still_blocked = true;
@@ -469,7 +469,7 @@ static void *vgpu_mcu_thread_fn(void *arg)
 			csffw_emu_state_init(&emu);
 			csffw_emu_set_va_translator(&emu, vgpu_csf_translate_va_cb, &ctx);
 			csffw_emu_set_gpu_run_hook(&emu, vgpu_csf_gpu_run_hook, &ctx);
-			csffw_emu_execute_ring(&emu, ring.ring_gpu_va, ring.ring_bytes, 4096);
+			csffw_emu_execute_ring(&emu, ring.ring_gpu_va, ring.ring_bytes, 262144U);
 
 			pthread_mutex_lock(&vgpu->lock);
 			vgpu->stats.csf_rings_executed++;

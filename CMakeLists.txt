@@ -415,3 +415,24 @@ target_compile_definitions(test_v22_kbase_preload_dup_and_stress PRIVATE
 target_link_libraries(test_v22_kbase_preload_dup_and_stress PRIVATE mali_kbase_ko dl pthread)
 add_dependencies(test_v22_kbase_preload_dup_and_stress mali_kbase_emu)
 add_test(NAME test_v22_kbase_preload_dup_and_stress COMMAND test_v22_kbase_preload_dup_and_stress)
+
+add_executable(test_v23_kbase_extmem_sync_and_mmu_fault tests/test_v23_kbase_extmem_sync_and_mmu_fault.cpp)
+target_include_directories(test_v23_kbase_extmem_sync_and_mmu_fault PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+)
+target_compile_definitions(test_v23_kbase_extmem_sync_and_mmu_fault PRIVATE
+    KBASE_EMU_SO_PATH="$<TARGET_FILE:mali_kbase_emu>"
+    PANTHOR_EMU_SO_PATH="$<TARGET_FILE:panthor_emu>"
+)
+target_link_libraries(test_v23_kbase_extmem_sync_and_mmu_fault PRIVATE mali_kbase_ko panthor_host_runtime dl pthread)
+add_dependencies(test_v23_kbase_extmem_sync_and_mmu_fault mali_kbase_emu panthor_emu)
+add_test(NAME test_v23_kbase_extmem_sync_and_mmu_fault COMMAND test_v23_kbase_extmem_sync_and_mmu_fault)
+
+add_test(NAME test_audit_preload_parity
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/audit_preload_parity.py
+            --repo-root ${CMAKE_CURRENT_SOURCE_DIR}
+            --build-dir ${CMAKE_BINARY_DIR}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)

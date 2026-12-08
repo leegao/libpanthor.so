@@ -86,6 +86,7 @@ struct real_syms {
 	int (*fcntl_fn)(int, int, ...);
 	int (*fstat_fn)(int, struct stat *);
 	int (*stat_fn)(const char *, struct stat *);
+	int (*access_fn)(const char *, int);
 	int (*ioctl_fn)(int, unsigned long, ...);
 	void *(*mmap_fn)(void *, size_t, int, int, int, off_t);
 	void *(*mmap64_fn)(void *, size_t, int, int, int, off64_t);
@@ -111,6 +112,7 @@ static void resolve_real_syms(void)
 	g_real.fcntl_fn = dlsym(RTLD_NEXT, "fcntl");
 	g_real.fstat_fn = dlsym(RTLD_NEXT, "fstat");
 	g_real.stat_fn = dlsym(RTLD_NEXT, "stat");
+	g_real.access_fn = dlsym(RTLD_NEXT, "access");
 	g_real.ioctl_fn = dlsym(RTLD_NEXT, "ioctl");
 	g_real.mmap_fn = dlsym(RTLD_NEXT, "mmap");
 	g_real.mmap64_fn = dlsym(RTLD_NEXT, "mmap64");
@@ -271,6 +273,12 @@ int dup(int oldfd)
 int dup2(int oldfd, int newfd)
 {
 	resolve_real_syms();
+	if (panthor_emu_is_panthor_fd(oldfd)) {
+		if (oldfd == newfd)
+			return newfd;
+		errno = EBADF;
+		return -1;
+	}
 	int r = g_real.dup2_fn(oldfd, newfd);
 	if (r >= 0 && oldfd != r)
 		ukshim_syncobj_notify_fd_dup(oldfd, r);
@@ -280,6 +288,10 @@ int dup2(int oldfd, int newfd)
 int dup3(int oldfd, int newfd, int flags)
 {
 	resolve_real_syms();
+	if (panthor_emu_is_panthor_fd(oldfd)) {
+		errno = (oldfd == newfd) ? EINVAL : EBADF;
+		return -1;
+	}
 	int r = g_real.dup3_fn ? g_real.dup3_fn(oldfd, newfd, flags) : -1;
 	if (r >= 0 && oldfd != r)
 		ukshim_syncobj_notify_fd_dup(oldfd, r);
@@ -325,6 +337,14 @@ int stat(const char *pathname, struct stat *statbuf)
 		return 0;
 	}
 	return g_real.stat_fn(pathname, statbuf);
+}
+
+int access(const char *pathname, int mode)
+{
+	resolve_real_syms();
+	if (is_virtual_drm_path(pathname))
+		return 0;
+	return g_real.access_fn(pathname, mode);
 }
 
 int ioctl(int fd, unsigned long request, ...)
@@ -747,8 +767,13 @@ int fcntl64(int fd, int cmd, ...)
 	if (panthor_emu_is_panthor_fd(fd)) {
 		if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
 			return panthor_emu_dup_drm(fd);
+		if (cmd == F_GETFD || cmd == F_GETFL)
+			return 0;
 		return 0;
 	}
 	int (*fn)(int, int, ...) = dlsym(RTLD_NEXT, "fcntl64");
-	return fn ? fn(fd, cmd, arg) : g_real.fcntl_fn(fd, cmd, arg);
+	int r = fn ? fn(fd, cmd, arg) : g_real.fcntl_fn(fd, cmd, arg);
+	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0)
+		ukshim_syncobj_notify_fd_dup(fd, r);
+	return r;
 }

@@ -817,7 +817,7 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
 
 static void csffw_emu_run_loop(struct csffw_emu_state *st, size_t max_instructions, struct csffw_dump_session *dump_sess) {
     if (!st) return;
-    if (max_instructions == 0) max_instructions = 8192U;
+    if (max_instructions == 0) max_instructions = 262144U;
 
     size_t executed = 0;
     while (executed < max_instructions) {

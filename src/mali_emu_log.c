@@ -372,8 +372,16 @@ void mali_emu_log_ioctl_exit(enum mali_emu_log_cat cat,
 {
 	mali_emu_log_pop_depth();
 	bool is_err = (ret < 0);
+	int err_code = is_err ? (err_no > 0 ? err_no : (int)(-ret)) : 0;
+	bool is_expected_timeout =
+		is_err &&
+		cat == MALI_EMU_CAT_SYNCOBJ &&
+		err_code == ETIME &&
+		(nr == DRM_CORE_IOCTL_NR_SYNCOBJ_WAIT ||
+		 nr == DRM_CORE_IOCTL_NR_SYNCOBJ_TIMELINE_WAIT);
+	bool is_hard_err = is_err && !is_expected_timeout;
 	enum mali_emu_log_level lv = mali_emu_log_get_level();
-	if (lv >= MALI_EMU_LOG_DEBUG || (is_err && lv >= MALI_EMU_LOG_ERROR)) {
+	if (lv >= MALI_EMU_LOG_DEBUG || (is_hard_err && lv >= MALI_EMU_LOG_ERROR)) {
 		char obuf[512];
 		obuf[0] = '\0';
 		if (out_fmt && out_fmt[0]) {
@@ -382,12 +390,17 @@ void mali_emu_log_ioctl_exit(enum mali_emu_log_cat cat,
 			vsnprintf(obuf, sizeof(obuf), out_fmt, ap);
 			va_end(ap);
 		}
-		if (is_err) {
-			int e = err_no > 0 ? err_no : (int)(-ret);
+		if (is_expected_timeout) {
+			mali_emu_log_printf(MALI_EMU_LOG_DEBUG, cat,
+					    "ioctl_exit  fd=%d nr=0x%02x (%s) -> TIMEOUT ret=%ld errno=%d (%s)%s%s",
+					    fd, nr, name ? name : "UNKNOWN",
+					    ret, err_code, strerror(err_code),
+					    obuf[0] ? " " : "", obuf);
+		} else if (is_hard_err) {
 			mali_emu_log_printf(MALI_EMU_LOG_ERROR, cat,
 					    "ioctl_exit  fd=%d nr=0x%02x (%s) -> ERR ret=%ld errno=%d (%s)%s%s",
 					    fd, nr, name ? name : "UNKNOWN",
-					    ret, e, strerror(e),
+					    ret, err_code, strerror(err_code),
 					    obuf[0] ? " " : "", obuf);
 		} else {
 			mali_emu_log_printf(MALI_EMU_LOG_DEBUG, cat,
@@ -396,7 +409,7 @@ void mali_emu_log_ioctl_exit(enum mali_emu_log_cat cat,
 					    ret, obuf[0] ? " " : "", obuf);
 		}
 	}
-	if (is_err && mali_emu_log_get_unwind_on_error())
+	if (is_hard_err && mali_emu_log_get_unwind_on_error())
 		mali_emu_log_backtrace(cat, name ? name : "ioctl_error", true);
 }
 

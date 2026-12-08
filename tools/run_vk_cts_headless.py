@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Freeze-proof headless Vulkan CTS runner for PanVK (panthor_ko) and ARM DDK r54p3 (mali_kbase_ko).
 
+Uses self-contained repository-relative paths under `third_party/prebuilts/`
+(populated via `tools/setup_prebuilts.py`) so it runs identically on local
+workstations and GitHub CI with zero external session paths.
+
 Runs each dEQP-VK test case in an isolated process group with a hard wall-clock
-timeout and SIGKILL cleanup (os.killpg) so stalled tests can never freeze the runner.
+timeout and SIGKILL cleanup (`os.killpg`) so stalled tests can never freeze the runner.
 """
 
 from __future__ import annotations
@@ -119,34 +123,111 @@ DEFAULT_CASES: List[str] = [
     "dEQP-VK.memory.allocation.random.1",
     "dEQP-VK.memory.allocation.random.10",
     "dEQP-VK.memory.allocation.random.11",
+    # 17. Wave-4 Broad Module Coverage (pipeline, ubo, ssbo, texture, robustness, subgroups, memory_model,
+    #     fragment_ops, clipping, rasterization, spirv, glsl, descriptor_indexing, image atomics,
+    #     indirect_dispatch, api.buffer, api.image_clearing, api.descriptor_pool, binding_model, cmdbuf)
+    "dEQP-VK.pipeline.monolithic.blend.format.r8g8b8a8_unorm.states.color_1mca_1mca_rsub_alpha_o_1mdc_sub-color_sc_dc_add_alpha_1mcc_ca_add-color_sc_da_rsub_alpha_sa_ca_min-color_o_1msc_max_alpha_ca_1msc_max",
+    "dEQP-VK.pipeline.monolithic.push_constant.compute_pipeline.non_uniform_index",
+    "dEQP-VK.pipeline.monolithic.push_constant.compute_pipeline.overwrite",
+    "dEQP-VK.pipeline.monolithic.push_constant.compute_pipeline.simple_test",
+    "dEQP-VK.pipeline.monolithic.creation_feedback.compute_tests.compute_stage",
+    "dEQP-VK.pipeline.monolithic.creation_feedback.compute_tests.compute_stage_delayed_destroy",
+    "dEQP-VK.pipeline.monolithic.creation_feedback.compute_tests.compute_stage_no_cache",
+    "dEQP-VK.ubo.single_basic_type.std140.bool.both",
+    "dEQP-VK.ubo.single_basic_type.std140.bool.both_comp_access",
+    "dEQP-VK.ubo.single_basic_type.std140.bool.compute",
+    "dEQP-VK.ssbo.layout.single_basic_type.std430.bool",
+    "dEQP-VK.ssbo.layout.single_basic_type.std430.bvec2",
+    "dEQP-VK.ssbo.layout.single_basic_type.std430.bvec3",
+    "dEQP-VK.texture.filtering.2d.formats.r8g8b8a8_unorm.cubic",
+    "dEQP-VK.texture.filtering.2d.formats.r8g8b8a8_unorm.cubic_compute",
+    "dEQP-VK.texture.filtering.2d.formats.r8g8b8a8_unorm.cubic_mipmap_linear",
+    "dEQP-VK.robustness.buffer_access.through_pointers.compute.reads.16B_in_memory_with_scalar_f32",
+    "dEQP-VK.robustness.buffer_access.through_pointers.compute.reads.16B_in_memory_with_scalar_s32",
+    "dEQP-VK.robustness.buffer_access.through_pointers.compute.reads.16B_in_memory_with_scalar_s64",
+    "dEQP-VK.query_pool.statistics_query.host_query_reset.clipping_invocations.primary.32bits_cmdcopyquerypoolresults_line_list_clear_color_geometry",
+    "dEQP-VK.query_pool.statistics_query.host_query_reset.clipping_invocations.primary.32bits_cmdcopyquerypoolresults_line_list_clear_color_vertex",
+    "dEQP-VK.subgroups.basic.compute.subgroupbarrier",
+    "dEQP-VK.subgroups.basic.compute.subgroupbarrier_requiredsubgroupsize",
+    "dEQP-VK.subgroups.basic.compute.subgroupelect",
+    "dEQP-VK.memory_model.message_passing.core11.u32.coherent.control_and_memory_barrier.atomicwrite.subgroup.payload_local.buffer.guard_nonlocal.buffer.comp",
+    "dEQP-VK.memory_model.message_passing.core11.u32.coherent.control_and_memory_barrier.atomicwrite.subgroup.payload_local.image.guard_nonlocal.buffer.comp",
+    "dEQP-VK.fragment_operations.early_fragment.discard_early_and_late_fragment_tests_depth",
+    "dEQP-VK.fragment_operations.early_fragment.discard_early_and_late_fragment_tests_stencil",
+    "dEQP-VK.fragment_operations.early_fragment.discard_early_fragment_tests_depth",
+    "dEQP-VK.clipping.clip_volume.clipped.large_points",
+    "dEQP-VK.clipping.clip_volume.clipped.wide_lines_axis_aligned",
+    "dEQP-VK.clipping.clip_volume.clipped.wide_lines_diagonal",
+    "dEQP-VK.rasterization.primitives.dynamic_stipple.bresenham_line_strip",
+    "dEQP-VK.rasterization.primitives.dynamic_stipple.bresenham_line_strip_wide",
+    "dEQP-VK.spirv_assembly.instruction.compute.opnop.all",
+    "dEQP-VK.glsl.builtin.function.common.abs.int_highp_compute",
+    "dEQP-VK.glsl.builtin.function.common.abs.int_mediump_compute",
+    "dEQP-VK.glsl.builtin.function.common.abs.ivec2_highp_compute",
+    "dEQP-VK.descriptor_indexing.after_bind_and_loop.combined_image_sampler",
+    "dEQP-VK.descriptor_indexing.after_bind_and_loop.combined_image_sampler_after_bind",
+    "dEQP-VK.descriptor_indexing.after_bind_and_loop.combined_image_sampler_after_bind_in_loop",
+    "dEQP-VK.image.atomic_operations.add.1d.notransfer.normal_read.normal_img.r32f_end_result",
+    "dEQP-VK.image.atomic_operations.add.1d.notransfer.normal_read.normal_img.r32f_end_result_linear",
+    "dEQP-VK.compute.pipeline.indirect_dispatch.gen_in_compute.empty_command",
+    "dEQP-VK.compute.pipeline.indirect_dispatch.gen_in_compute.empty_command_x",
+    "dEQP-VK.compute.pipeline.indirect_dispatch.gen_in_compute.empty_command_x_device_address",
+    "dEQP-VK.api.buffer.basic.max_size",
+    "dEQP-VK.api.buffer.basic.max_size_sparse",
+    "dEQP-VK.api.buffer.basic.size_max_uint64",
+    "dEQP-VK.api.image_clearing.core.clear_color_image.2d.linear.multiple_layers.a1b5g5r5_unorm_pack16",
+    "dEQP-VK.api.image_clearing.core.clear_color_image.2d.linear.multiple_layers.a1b5g5r5_unorm_pack16_1x33",
+    "dEQP-VK.api.descriptor_pool.out_of_bounds_set_count_1024_combined_sampler",
+    "dEQP-VK.api.descriptor_pool.out_of_bounds_set_count_1024_storage_buffer",
+    "dEQP-VK.api.descriptor_pool.out_of_bounds_set_count_1024_uniform_buffer",
+    "dEQP-VK.api.pipeline.pipeline_layout.lifetime.compute",
+    "dEQP-VK.api.pipeline.pipeline_layout.lifetime.destroy_after_compute_pipeline_construction",
+    "dEQP-VK.api.pipeline.pipeline_layout.lifetime.destroy_after_end",
+    "dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.combined_image_sampler_immutable.compute.descriptor_array.1d",
+    "dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.combined_image_sampler_immutable.compute.descriptor_array.1d_array",
+    "dEQP-VK.api.command_buffers.allocate_many_secondary",
+    "dEQP-VK.api.command_buffers.allocate_single_primary",
 ]
 
 
 def build_icd_env(
     icd: str,
     repo_root: Path,
-    session_root: Path,
+    build_dir: Path,
+    prebuilts_dir: Path,
     log_level: str,
 ) -> Dict[str, str]:
     env = os.environ.copy()
     env["MALI_EMU_LOG_LEVEL"] = log_level
     if icd == "panvk":
-        env["VK_ICD_FILENAMES"] = str(session_root / "artifacts/tools/panfrost_headless_local_icd.json")
+        panfrost_icd = prebuilts_dir / "vulkan_panfrost/headless/panfrost_devenv_icd.x86_64.json"
+        if not panfrost_icd.is_file():
+            raise FileNotFoundError(
+                f"Panfrost headless ICD not found at {panfrost_icd}. "
+                "Run `python3 tools/setup_prebuilts.py` first."
+            )
+        env["VK_ICD_FILENAMES"] = str(panfrost_icd)
         env["PAN_I_WANT_A_BROKEN_VULKAN_DRIVER"] = "1"
         env["PANTHOR_EMU_FW_DIR"] = str(repo_root / "firmware")
-        env["LD_PRELOAD"] = str(repo_root / "build/libpanthor_emu.so")
+        env["LD_PRELOAD"] = str(build_dir / "libpanthor_emu.so")
         env.pop("MALI_VULKAN_ICD_AUTO_BOOTSTRAP", None)
         env.pop("MALI_VULKAN_ICD_DDK_SO", None)
     elif icd == "ddk_r54p3":
-        ddk_dir = session_root / "work/prebuilt_ddk_r54p3"
-        env["VK_ICD_FILENAMES"] = str(ddk_dir / "mali_google_r54p3_icd_kbase_direct.x86_64.json")
+        ddk_dir = prebuilts_dir / "ddk_r54p3_vulkan_icd"
+        ddk_icd = ddk_dir / "mali_google_r54p3_icd_kbase_direct.x86_64.json"
+        if not ddk_icd.is_file():
+            raise FileNotFoundError(
+                f"DDK r54p3 ICD not found at {ddk_icd}. "
+                "Run `python3 tools/setup_prebuilts.py` first."
+            )
+        env["VK_ICD_FILENAMES"] = str(ddk_icd)
         env["MALI_VULKAN_ICD_AUTO_BOOTSTRAP"] = "1"
         env["MALI_VULKAN_ICD_DDK_SO"] = str(ddk_dir / "libGLES_mali.so")
-        ld_lib = f"{ddk_dir}:{repo_root / 'build/mali_kbase_ko'}"
+        ld_lib = f"{ddk_dir}:{build_dir / 'mali_kbase_ko'}"
         if env.get("LD_LIBRARY_PATH"):
             ld_lib = f"{ld_lib}:{env['LD_LIBRARY_PATH']}"
         env["LD_LIBRARY_PATH"] = ld_lib
-        env["LD_PRELOAD"] = str(repo_root / "build/mali_kbase_ko/libmali_kbase_emu.so")
+        env["LD_PRELOAD"] = str(build_dir / "mali_kbase_ko/libmali_kbase_emu.so")
     else:
         raise ValueError(f"Unknown ICD: {icd}")
     return env
@@ -164,16 +245,8 @@ def parse_deqp_result(stdout: str, stderr: str, returncode: int, timed_out: bool
             sig_name = f"SIG{sig_num}"
         return {"status": "CRASH", "detail": f"terminated by {sig_name}"}
 
-    # Parse dEQP per-case result line:
-    #   Pass (...)
-    #   Fail (...)
-    #   NotSupported (...)
-    #   QualityWarning (...)
-    #   CompatibilityWarning (...)
-    #   InternalError (...)
-    #   ResourceError (...)
     m = re.search(
-        r"^\s+(Pass|Fail|NotSupported|QualityWarning|CompatibilityWarning|InternalError|ResourceError)\s*\(([^)]*)\)",
+        r"^.*\s+(Pass|Fail|NotSupported|QualityWarning|CompatibilityWarning|InternalError|ResourceError)\s*\(([^)]*)\)",
         stdout,
         re.M,
     )
@@ -242,7 +315,6 @@ def run_single_case(
     parsed = parse_deqp_result(stdout, stderr, proc.returncode if proc.returncode is not None else -9, timed_out)
     parsed["elapsed_s"] = elapsed
     parsed["returncode"] = proc.returncode
-    # Keep short diagnostic tail for non-pass cases
     if parsed["status"] in ("CRASH", "TIMEOUT", "INTERNAL_ERROR", "RESOURCE_ERROR"):
         err_lines = [ln for ln in (stderr + "\n" + stdout).splitlines() if ln.strip()]
         parsed["tail"] = err_lines[-12:]
@@ -250,36 +322,86 @@ def run_single_case(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Freeze-proof headless Vulkan CTS runner.")
-    parser.add_argument("--deqp-bin", type=Path, required=True, help="Path to deqp-vk binary.")
-    parser.add_argument("--session-root", type=Path, required=True, help="Path to /working_dir/c_<session>.")
-    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    repo_root_default = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(
+        description="Freeze-proof headless Vulkan CTS runner using third_party/prebuilts/."
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=repo_root_default,
+        help="Repository root directory (default: auto-detected).",
+    )
+    parser.add_argument(
+        "--build-dir",
+        type=Path,
+        default=None,
+        help="CMake build directory (default: <repo-root>/build).",
+    )
+    parser.add_argument(
+        "--prebuilts-dir",
+        type=Path,
+        default=None,
+        help="Prebuilts root (default: <repo-root>/third_party/prebuilts).",
+    )
+    parser.add_argument(
+        "--deqp-bin",
+        type=Path,
+        default=None,
+        help="Path to deqp-vk binary (default: <prebuilts>/vkcts/external/vulkancts/modules/vulkan/deqp-vk).",
+    )
     parser.add_argument("--icd", choices=["panvk", "ddk_r54p3", "both"], default="both")
-    parser.add_argument("--timeout", type=float, default=10.0, help="Per-case timeout in seconds.")
+    parser.add_argument("--timeout", type=float, default=8.0, help="Per-case timeout in seconds (default: 8.0).")
     parser.add_argument("--log-level", default="error", help="MALI_EMU_LOG_LEVEL (default: error).")
     parser.add_argument("--cases-file", type=Path, default=None, help="Optional newline-separated cases file.")
     parser.add_argument("--case", action="append", default=[], help="Specific case(s) to run.")
+    parser.add_argument("--filter", default="", help="Optional substring filter on DEFAULT_CASES.")
     parser.add_argument("--out-json", type=Path, default=None, help="Write full JSON report here.")
     args = parser.parse_args()
+
+    repo_root = args.repo_root.resolve()
+    build_dir = (args.build_dir or (repo_root / "build")).resolve()
+    prebuilts_dir = (args.prebuilts_dir or (repo_root / "third_party/prebuilts")).resolve()
+    deqp_bin = (
+        args.deqp_bin
+        or (prebuilts_dir / "vkcts/external/vulkancts/modules/vulkan/deqp-vk")
+    ).resolve()
+
+    if not deqp_bin.is_file():
+        print(
+            f"ERROR: deqp-vk binary not found at {deqp_bin}. "
+            "Run `python3 tools/setup_prebuilts.py` first.",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.case:
         cases = args.case
     elif args.cases_file:
-        cases = [ln.strip() for ln in args.cases_file.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
+        cases = [
+            ln.strip()
+            for ln in args.cases_file.read_text().splitlines()
+            if ln.strip() and not ln.startswith("#")
+        ]
     else:
         cases = DEFAULT_CASES
+        if args.filter:
+            cases = [c for c in cases if args.filter in c]
 
     icds = ["panvk", "ddk_r54p3"] if args.icd == "both" else [args.icd]
-    envs = {icd: build_icd_env(icd, args.repo_root, args.session_root, args.log_level) for icd in icds}
+    envs = {
+        icd: build_icd_env(icd, repo_root, build_dir, prebuilts_dir, args.log_level)
+        for icd in icds
+    }
 
     results: List[Dict[str, Any]] = []
     counts: Dict[str, Dict[str, int]] = {icd: {} for icd in icds}
 
     for idx, case_name in enumerate(cases, 1):
         row: Dict[str, Any] = {"case": case_name}
-        parts = [f"[{idx:02d}/{len(cases):02d}] {case_name}"]
+        parts = [f"[{idx:03d}/{len(cases):03d}] {case_name}"]
         for icd in icds:
-            res = run_single_case(args.deqp_bin, case_name, envs[icd], args.timeout)
+            res = run_single_case(deqp_bin, case_name, envs[icd], args.timeout)
             row[icd] = res
             st = res["status"]
             counts[icd][st] = counts[icd].get(st, 0) + 1
@@ -294,7 +416,10 @@ def main() -> int:
 
     if args.out_json:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps({"counts": counts, "results": results}, indent=2), encoding="utf-8")
+        args.out_json.write_text(
+            json.dumps({"counts": counts, "results": results}, indent=2),
+            encoding="utf-8",
+        )
         print(f"Wrote JSON report to {args.out_json}")
 
     return 0

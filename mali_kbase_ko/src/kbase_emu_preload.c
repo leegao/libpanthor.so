@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -198,6 +199,26 @@ int openat(int dirfd, const char *pathname, int flags, ...)
 				 : real_openat(dirfd, pathname, flags);
 }
 
+int openat64(int dirfd, const char *pathname, int flags, ...)
+{
+	mode_t mode = 0;
+	if (flags & O_CREAT) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = (mode_t)va_arg(ap, int);
+		va_end(ap);
+	}
+	if (is_mali_path(pathname))
+		return alloc_mali_fd();
+	static int (*real_openat64)(int, const char *, int, ...) = NULL;
+	if (!real_openat64)
+		real_openat64 = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64");
+	if (!real_openat64)
+		real_openat64 = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat");
+	return (flags & O_CREAT) ? real_openat64(dirfd, pathname, flags, mode)
+				 : real_openat64(dirfd, pathname, flags);
+}
+
 int close(int fd)
 {
 	if (is_mali_fd_num(fd)) {
@@ -291,6 +312,30 @@ int fcntl(int fd, int cmd, ...)
 	return r;
 }
 
+int fcntl64(int fd, int cmd, ...)
+{
+	va_list ap;
+	va_start(ap, cmd);
+	unsigned long arg = va_arg(ap, unsigned long);
+	va_end(ap);
+	if (is_mali_fd_num(fd)) {
+		if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
+			return dup_mali_fd(fd, -1);
+		if (cmd == F_GETFD || cmd == F_GETFL)
+			return 0;
+		return 0;
+	}
+	static int (*real_fcntl64)(int, int, ...) = NULL;
+	if (!real_fcntl64)
+		real_fcntl64 = (int (*)(int, int, ...))dlsym(RTLD_NEXT, "fcntl64");
+	if (!real_fcntl64)
+		real_fcntl64 = (int (*)(int, int, ...))dlsym(RTLD_NEXT, "fcntl");
+	int r = real_fcntl64(fd, cmd, arg);
+	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0 && ukshim_vfs_notify_fd_dup)
+		ukshim_vfs_notify_fd_dup(fd, r);
+	return r;
+}
+
 int ioctl(int fd, unsigned long request, ...)
 {
 	va_list ap;
@@ -312,7 +357,16 @@ int ioctl(int fd, unsigned long request, ...)
 	static int (*real_ioctl)(int, unsigned long, ...) = NULL;
 	if (!real_ioctl)
 		real_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
-	return real_ioctl(fd, request, arg);
+	int r = real_ioctl(fd, request, arg);
+	if (r < 0 && _IOC_TYPE(request) == 'b' && _IOC_NR(request) == 0 &&
+	    (errno == ENOTTY || errno == EINVAL)) {
+		struct stat st_buf;
+		if (fstat(fd, &st_buf) == 0 && S_ISREG(st_buf.st_mode)) {
+			errno = 0;
+			return 0;
+		}
+	}
+	return r;
 }
 
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
@@ -405,12 +459,62 @@ int fstat(int fd, struct stat *st)
 		memset(st, 0, sizeof(*st));
 		st->st_mode = S_IFCHR | 0666;
 		st->st_rdev = makedev(10, 128);
+		st->st_nlink = 1;
 		return 0;
 	}
 	static int (*real_fstat)(int, struct stat *) = NULL;
 	if (!real_fstat)
 		real_fstat = (int (*)(int, struct stat *))dlsym(RTLD_NEXT, "fstat");
 	return real_fstat(fd, st);
+}
+
+int fstat64(int fd, struct stat64 *st)
+{
+	if (fd_to_ctx(fd)) {
+		memset(st, 0, sizeof(*st));
+		st->st_mode = S_IFCHR | 0666;
+		st->st_rdev = makedev(10, 128);
+		st->st_nlink = 1;
+		return 0;
+	}
+	static int (*real_fstat64)(int, struct stat64 *) = NULL;
+	if (!real_fstat64)
+		real_fstat64 = (int (*)(int, struct stat64 *))dlsym(RTLD_NEXT, "fstat64");
+	if (!real_fstat64)
+		real_fstat64 = (int (*)(int, struct stat64 *))dlsym(RTLD_NEXT, "fstat");
+	return real_fstat64(fd, st);
+}
+
+int stat(const char *pathname, struct stat *st)
+{
+	if (is_mali_path(pathname)) {
+		memset(st, 0, sizeof(*st));
+		st->st_mode = S_IFCHR | 0666;
+		st->st_rdev = makedev(10, 128);
+		st->st_nlink = 1;
+		return 0;
+	}
+	static int (*real_stat)(const char *, struct stat *) = NULL;
+	if (!real_stat)
+		real_stat = (int (*)(const char *, struct stat *))dlsym(RTLD_NEXT, "stat");
+	return real_stat(pathname, st);
+}
+
+int stat64(const char *pathname, struct stat64 *st)
+{
+	if (is_mali_path(pathname)) {
+		memset(st, 0, sizeof(*st));
+		st->st_mode = S_IFCHR | 0666;
+		st->st_rdev = makedev(10, 128);
+		st->st_nlink = 1;
+		return 0;
+	}
+	static int (*real_stat64)(const char *, struct stat64 *) = NULL;
+	if (!real_stat64)
+		real_stat64 = (int (*)(const char *, struct stat64 *))dlsym(RTLD_NEXT, "stat64");
+	if (!real_stat64)
+		real_stat64 = (int (*)(const char *, struct stat64 *))dlsym(RTLD_NEXT, "stat");
+	return real_stat64(pathname, st);
 }
 
 int access(const char *pathname, int mode)
@@ -500,6 +604,8 @@ static int kbase_backend_is_mali_fd_cb(int fd)
 
 static int kbase_backend_access_cb(const char *path, int mode)
 {
+	if (is_mali_path(path))
+		return 0;
 	return access(path, mode);
 }
 
@@ -521,6 +627,10 @@ static const struct mali_kbase_backend_ops_abi_v1 g_kbase_emu_backend_ops = {
 	.get_stats = NULL,
 	.reset_stats = NULL,
 	.is_mali_fd = kbase_backend_is_mali_fd_cb,
+	/* Keep fstat_mali/stat_mali NULL: lifted AArch64 libGLES_mali.so passes a
+	 * 128-byte AArch64 struct stat (st_mode at +16) rather than x86-64's 144-byte
+	 * struct stat (st_mode at +24); leaving these NULL lets the ICD runtime use
+	 * its AArch64-layout stat marshaller while POSIX stat/fstat stay x86-64 ABI. */
 	.fstat_mali = NULL,
 	.stat_mali = NULL,
 	.access_mali = kbase_backend_access_cb,

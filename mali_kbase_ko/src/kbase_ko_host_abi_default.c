@@ -368,7 +368,7 @@ static int default_csf_exec_queue(void *ctx, void *as_handle, void *cs_state,
 		uint64_t rem = desc->insert_offset - cur;
 		uint64_t to_wrap = desc->buffer_size - ring_off;
 		uint64_t chunk = rem < to_wrap ? rem : to_wrap;
-		csffw_emu_execute_ring(emu, desc->buffer_gpu_va + ring_off, (size_t)chunk, 4096);
+		csffw_emu_execute_ring(emu, desc->buffer_gpu_va + ring_off, (size_t)chunk, 262144U);
 		cur += chunk;
 		*io_extract = cur;
 		if (emu->csi_state == CSFFW_CSI_BLOCKED_SYNC_WAIT) {
@@ -405,7 +405,7 @@ static int default_csf_resume_queue(void *ctx, void *as_handle, void *cs_state,
 	emu->dump_slot_id = desc->csi_index;
 
 	MaliCsfExecStats before = emu->stats;
-	csffw_emu_resume_ring(emu, 0, 4096);
+	csffw_emu_resume_ring(emu, 0, 262144U);
 	bool blocked = (emu->csi_state == CSFFW_CSI_BLOCKED_SYNC_WAIT);
 	if (out_blocked)
 		*out_blocked = blocked;
