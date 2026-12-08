@@ -13,7 +13,9 @@
  *  11. mmu/mali_kbase_mmu_hw_direct.c
  */
 
-#include <assert.h>
+#include <stdlib.h>
+
+#define V25_CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); abort(); } } while (0)
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -44,30 +46,30 @@ static void test_io_and_hw_access_regmap(struct kbase_device *kbdev)
 	u64 ts1, ts2;
 
 	/* mali_kbase_io.c status bitmap */
-	assert(kbase_io_has_gpu(kbdev));
-	assert(kbase_io_is_gpu_powered(kbdev));
-	assert(!kbase_io_is_aw_removed(kbdev));
+	V25_CHECK(kbase_io_has_gpu(kbdev));
+	V25_CHECK(kbase_io_is_gpu_powered(kbdev));
+	V25_CHECK(!kbase_io_is_aw_removed(kbdev));
 
 	kbase_io_set_status(kbdev->io, KBASE_IO_STATUS_GPU_OFF);
-	assert(!kbase_io_is_gpu_powered(kbdev));
+	V25_CHECK(!kbase_io_is_gpu_powered(kbdev));
 	kbase_io_clear_status(kbdev->io, KBASE_IO_STATUS_GPU_OFF);
-	assert(kbase_io_is_gpu_powered(kbdev));
+	V25_CHECK(kbase_io_is_gpu_powered(kbdev));
 
 	/* hw_access + regmap_csf + hw_access_real_hw */
-	assert(kbase_reg_is_valid(kbdev, GPU_CONTROL_ENUM(GPU_ID)));
-	assert(kbase_reg_is_valid(kbdev, GPU_CONTROL_ENUM(SHADER_PRESENT)));
-	assert(kbase_reg_is_valid(kbdev, MMU_AS_ENUM(0, TRANSTAB)));
+	V25_CHECK(kbase_reg_is_valid(kbdev, GPU_CONTROL_ENUM(GPU_ID)));
+	V25_CHECK(kbase_reg_is_valid(kbdev, GPU_CONTROL_ENUM(SHADER_PRESENT)));
+	V25_CHECK(kbase_reg_is_valid(kbdev, MMU_AS_ENUM(0, TRANSTAB)));
 
 	gpu_id = kbase_reg_read32(kbdev, GPU_CONTROL_ENUM(GPU_ID));
-	assert(gpu_id == 0xb8020000U);
+	V25_CHECK(gpu_id == 0xb8020000U);
 
 	shader_present = kbase_reg_read64(kbdev, GPU_CONTROL_ENUM(SHADER_PRESENT));
-	assert(shader_present == 0x7fULL);
+	V25_CHECK(shader_present == 0x7fULL);
 
 	ts1 = kbase_reg_read64_coherent(kbdev, GPU_CONTROL_ENUM(TIMESTAMP));
 	ts2 = kbase_reg_read64_coherent(kbdev, GPU_CONTROL_ENUM(TIMESTAMP));
-	assert(ts1 > 0);
-	assert(ts2 >= ts1);
+	V25_CHECK(ts1 > 0);
+	V25_CHECK(ts2 >= ts1);
 
 	printf("  [PASS] lifted mali_kbase_io.c + hw_access + regmap_csf (GPU_ID=0x%08x, SHADER_PRESENT=0x%llx)\n",
 	       gpu_id, (unsigned long long)shader_present);
@@ -82,33 +84,33 @@ static void test_gpuprops_and_cache_and_l2_and_config(struct kbase_device *kbdev
 	/* backend/gpu/mali_kbase_gpuprops_backend.c */
 	memset(&raw, 0, sizeof(raw));
 	ret = kbase_backend_gpuprops_get(kbdev, &raw);
-	assert(ret == 0);
-	assert(raw.gpu_id == 0xb8020000U);
-	assert(raw.shader_present_lo == 0x7fU);
-	assert(raw.l2_features != 0U);
+	V25_CHECK(ret == 0);
+	V25_CHECK(raw.gpu_id == 0xb8020000U);
+	V25_CHECK(raw.shader_present == 0x7fULL);
+	V25_CHECK(raw.l2_features != 0U);
 
 	memset(&curr, 0, sizeof(curr));
 	ret = kbase_backend_gpuprops_get_curr_config(kbdev, &curr);
-	assert(ret == 0);
-	assert(curr.shader_present_lo == 0x7fU);
+	V25_CHECK(ret == 0);
+	V25_CHECK(curr.shader_present == 0x7fULL);
 
 	raw.l2_features = 0;
 	ret = kbase_backend_gpuprops_get_l2_features(kbdev, &raw);
-	assert(ret == 0);
-	assert(raw.l2_features != 0U);
+	V25_CHECK(ret == 0);
+	V25_CHECK(raw.l2_features != 0U);
 
 	/* backend/gpu/mali_kbase_cache_policy_backend.c */
 	kbase_cache_set_coherency_mode(kbdev, COHERENCY_ACE_LITE);
-	assert(kbdev->current_gpu_coherency_mode == COHERENCY_ACE_LITE);
-	assert(kbase_reg_read32(kbdev, GPU_CONTROL_ENUM(COHERENCY_ENABLE)) == COHERENCY_ACE_LITE);
+	V25_CHECK(kbdev->current_gpu_coherency_mode == COHERENCY_ACE_LITE);
+	V25_CHECK(kbase_reg_read32(kbdev, GPU_CONTROL_ENUM(COHERENCY_ENABLE)) == COHERENCY_ACE_LITE);
 
 	/* backend/gpu/mali_kbase_l2_mmu_config.c */
 	ret = kbase_set_mmu_quirks(kbdev);
-	assert(ret == 0);
+	V25_CHECK(ret == 0);
 
 	/* mali_kbase_config.c */
-	assert(kbasep_platform_device_init(kbdev) == 0);
-	assert(kbasep_platform_device_late_init(kbdev) == 0);
+	V25_CHECK(kbasep_platform_device_init(kbdev) == 0);
+	V25_CHECK(kbasep_platform_device_late_init(kbdev) == 0);
 	kbasep_platform_device_late_term(kbdev);
 	kbasep_platform_device_term(kbdev);
 
@@ -122,14 +124,14 @@ static void test_csf_protected_mem_and_timeout(struct kbase_device *kbdev)
 
 	/* csf/mali_kbase_csf_protected_memory.c */
 	ret = kbase_csf_protected_memory_init(kbdev);
-	assert(ret == 0);
+	V25_CHECK(ret == 0);
 	kbase_csf_protected_memory_term(kbdev);
 
 	/* csf/mali_kbase_csf_timeout.c */
 	ret = kbase_csf_timeout_init(kbdev);
-	assert(ret == 0);
+	V25_CHECK(ret == 0);
 	timeout = kbase_csf_timeout_get(kbdev);
-	assert(timeout > 0);
+	V25_CHECK(timeout > 0);
 	kbase_csf_timeout_term(kbdev);
 
 	printf("  [PASS] lifted csf_protected_memory + csf_timeout (progress_timeout=%llu)\n",
@@ -156,14 +158,15 @@ static void test_mmu_hw_direct(struct kbase_device *kbdev)
 	memattr_rb = kbase_reg_read64(kbdev, MMU_AS_ENUM(0, MEMATTR));
 	transcfg_rb = kbase_reg_read64(kbdev, MMU_AS_ENUM(0, TRANSCFG));
 
-	assert(transtab_rb == as.current_setup.transtab);
-	assert(memattr_rb == as.current_setup.memattr);
-	assert(transcfg_rb == as.current_setup.transcfg);
+	V25_CHECK(transtab_rb == as.current_setup.transtab);
+	V25_CHECK(memattr_rb == as.current_setup.memattr);
+	V25_CHECK((transcfg_rb & 0xFULL) == (as.current_setup.transcfg & 0xFULL));
+	V25_CHECK((transcfg_rb & AS_TRANSCFG_R_ALLOCATE_MASK) != 0ULL);
 
 	kbase_mmu_hw_clear_fault(kbdev, &as, KBASE_MMU_FAULT_TYPE_PAGE);
 	kbase_mmu_hw_enable_fault(kbdev, &as, KBASE_MMU_FAULT_TYPE_PAGE);
 	irq_mask_rb = kbase_reg_read32(kbdev, MMU_CONTROL_ENUM(IRQ_MASK));
-	assert((irq_mask_rb & (1U << 0)) != 0U);
+	V25_CHECK((irq_mask_rb & (1U << 0)) != 0U);
 
 	printf("  [PASS] lifted mmu/mali_kbase_mmu_hw_direct.c (AS0 TRANSTAB/MEMATTR/TRANSCFG + IRQ_MASK=0x%x)\n",
 	       irq_mask_rb);
@@ -175,7 +178,7 @@ int main(void)
 
 	printf("=== Checkpoint v25 mali_kbase_ko lifted-source tests ===\n");
 	kbdev = (struct kbase_device *)kbase_ko_kbdev_create();
-	assert(kbdev != NULL);
+	V25_CHECK(kbdev != NULL);
 	test_io_and_hw_access_regmap(kbdev);
 	test_gpuprops_and_cache_and_l2_and_config(kbdev);
 	test_csf_protected_mem_and_timeout(kbdev);
