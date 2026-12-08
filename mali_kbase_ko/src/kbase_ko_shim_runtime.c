@@ -269,81 +269,7 @@ void kbase_pm_release_gpu_cycle_counter(struct kbase_device *kbdev) { (void)kbde
 void kbase_pm_request_gpu_cycle_counter_l2_is_on(struct kbase_device *kbdev) { (void)kbdev; }
 void kbase_pm_release_gpu_cycle_counter_nolock(struct kbase_device *kbdev) { (void)kbdev; }
 
-struct kbase_va_region *kbase_mem_alloc(struct kbase_context *kctx, u64 va_pages, u64 commit_pages,
-					u64 extension, u64 *flags, u64 *gpu_va,
-					enum kbase_caller_mmu_sync_info mmu_sync_info)
-{
-	(void)kctx; (void)extension; (void)flags; (void)mmu_sync_info;
-	if (va_pages == 0)
-		return NULL;
-	struct kbase_va_region *reg = (struct kbase_va_region *)calloc(1, sizeof(*reg));
-	if (!reg)
-		return NULL;
-	struct kbase_mem_phy_alloc *alloc = (struct kbase_mem_phy_alloc *)calloc(1, sizeof(*alloc));
-	if (!alloc) {
-		free(reg);
-		return NULL;
-	}
-	u64 n = commit_pages ? commit_pages : va_pages;
-	alloc->pages = (struct tagged_addr *)calloc(n, sizeof(struct tagged_addr));
-	if (!alloc->pages) {
-		free(alloc);
-		free(reg);
-		return NULL;
-	}
-	for (u64 i = 0; i < n; i++) {
-		struct page *pg = alloc_pages(GFP_KERNEL | __GFP_ZERO, 0);
-		if (pg)
-			alloc->pages[i].tagged_addr = pg->phys_addr;
-	}
-	reg->gpu_alloc = alloc;
-	reg->cpu_alloc = alloc;
-	reg->nr_pages = (size_t)va_pages;
-	reg->start_pfn = (alloc->pages[0].tagged_addr >> PAGE_SHIFT);
-	if (gpu_va)
-		*gpu_va = reg->start_pfn << PAGE_SHIFT;
-	return reg;
-}
-
-int kbase_mem_free_region(struct kbase_context *kctx, struct kbase_va_region *reg)
-{
-	(void)kctx;
-	if (!reg)
-		return -EINVAL;
-	if (reg->gpu_alloc) {
-		if (reg->gpu_alloc->pages) {
-			for (size_t i = 0; i < reg->nr_pages; i++) {
-				if (reg->gpu_alloc->pages[i].tagged_addr) {
-					struct page *pg = phys_to_page(reg->gpu_alloc->pages[i].tagged_addr & ~0xFFFULL);
-					if (pg)
-						__free_pages(pg, 0);
-				}
-			}
-			free(reg->gpu_alloc->pages);
-		}
-		free(reg->gpu_alloc);
-	}
-	free(reg);
-	return 0;
-}
-
-void *kbase_vmap_prot(struct kbase_context *kctx, u64 gpu_addr, size_t size,
-		      unsigned long prot_request, struct kbase_vmap_struct *map)
-{
-	(void)kctx; (void)size; (void)prot_request;
-	struct page *pg = phys_to_page(gpu_addr & ~0xFFFULL);
-	void *va = pg ? ((uint8_t *)pg->va + (gpu_addr & 0xFFFULL)) : NULL;
-	if (map)
-		map->addr = va;
-	return va;
-}
-
-void kbase_vunmap(struct kbase_context *kctx, struct kbase_vmap_struct *map)
-{
-	(void)kctx;
-	if (map)
-		map->addr = NULL;
-}
+/* kbase_mem_alloc, kbase_mem_free_region, kbase_vmap_prot, kbase_vunmap are now provided by lifted mali_kbase_mem.c & mali_kbase_mem_linux.c */
 
 #include <mali_kbase_hwaccess_time.h>
 
@@ -886,4 +812,564 @@ static struct kbase_platform_config g_kbase_fake_platform_config = {
 struct kbase_platform_config *kbase_get_platform_config(void)
 {
 	return &g_kbase_fake_platform_config;
+}
+
+/*
+ * M3.1 Linux mm/VMA shims & M3.2 dma-buf UMM shims backed by ukshim_phys_arena + memfd
+ */
+#include <linux/mm.h>
+#include <linux/dma-buf.h>
+#ifndef ERR_PTR
+static inline void *ERR_PTR(long error) { return (void *)(intptr_t)error; }
+static inline long PTR_ERR(const void *ptr) { return (long)(intptr_t)ptr; }
+static inline bool IS_ERR(const void *ptr) { return (uintptr_t)ptr >= (uintptr_t)-4095L; }
+#endif
+
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <fcntl.h>
+
+static uint64_t g_kbase_vma_pfn_inserts = 0;
+
+struct page *pfn_to_page(unsigned long pfn)
+{
+	return phys_to_page(PFN_PHYS(pfn));
+}
+
+unsigned long page_to_pfn(struct page *p)
+{
+	return p ? PFN_DOWN(page_to_phys(p)) : 0;
+}
+
+vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *vma, unsigned long addr,
+			       unsigned long pfn, pgprot_t pgprot)
+{
+	(void)pgprot;
+	if (!vma || addr < vma->vm_start || addr >= vma->vm_end)
+		return VM_FAULT_SIGBUS;
+	(void)pfn;
+	__atomic_add_fetch(&g_kbase_vma_pfn_inserts, 1, __ATOMIC_RELAXED);
+	return VM_FAULT_NOPAGE;
+}
+
+vm_fault_t vmf_insert_pfn(struct vm_area_struct *vma, unsigned long addr,
+			  unsigned long pfn)
+{
+	return vmf_insert_pfn_prot(vma, addr, pfn, vma ? vma->vm_page_prot : PAGE_SHARED);
+}
+
+int vm_insert_pfn(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn)
+{
+	vm_fault_t r = vmf_insert_pfn(vma, addr, pfn);
+	return (r == VM_FAULT_NOPAGE) ? 0 : -EFAULT;
+}
+
+int remap_pfn_range(struct vm_area_struct *vma, unsigned long addr,
+		    unsigned long pfn, unsigned long size, pgprot_t prot)
+{
+	(void)prot;
+	if (!vma || addr < vma->vm_start || (addr + size) > vma->vm_end)
+		return -EINVAL;
+	__atomic_add_fetch(&g_kbase_vma_pfn_inserts, (size + PAGE_SIZE - 1) >> PAGE_SHIFT,
+			   __ATOMIC_RELAXED);
+	(void)pfn;
+	return 0;
+}
+
+void zap_vma_ptes(struct vm_area_struct *vma, unsigned long address, unsigned long size)
+{
+	(void)vma; (void)address; (void)size;
+}
+
+void unmap_mapping_range(struct address_space *mapping, loff_t const holebegin,
+			 loff_t const holelen, int even_cows)
+{
+	(void)mapping; (void)holebegin; (void)holelen; (void)even_cows;
+}
+
+struct vm_area_struct *find_vma(struct mm_struct *mm, unsigned long addr)
+{
+	(void)mm; (void)addr;
+	return NULL;
+}
+
+struct vm_area_struct *vma_lookup(struct mm_struct *mm, unsigned long addr)
+{
+	return find_vma(mm, addr);
+}
+
+struct vm_area_struct *find_vma_intersection(struct mm_struct *mm,
+					     unsigned long start_addr,
+					     unsigned long end_addr)
+{
+	(void)mm; (void)start_addr; (void)end_addr;
+	return NULL;
+}
+
+/* vmap/vunmap defined earlier in this file */
+
+static long kbase_ko_pin_user_pages_common(unsigned long start, unsigned long nr_pages,
+					   unsigned int gup_flags, struct page **pages)
+{
+	(void)gup_flags;
+	if (!pages || nr_pages == 0)
+		return 0;
+	for (unsigned long i = 0; i < nr_pages; i++) {
+		struct page *p = alloc_pages(GFP_KERNEL, 0);
+		if (!p)
+			return (long)i;
+		if (start != 0 && p->va)
+			memcpy(p->va, (const void *)(uintptr_t)(start + i * PAGE_SIZE), PAGE_SIZE);
+		atomic_set(&p->_refcount, 1);
+		pages[i] = p;
+	}
+	return (long)nr_pages;
+}
+
+long get_user_pages_fast(unsigned long start, int nr_pages, unsigned int gup_flags,
+			 struct page **pages)
+{
+	if (nr_pages <= 0)
+		return 0;
+	return kbase_ko_pin_user_pages_common(start, (unsigned long)nr_pages, gup_flags, pages);
+}
+
+long pin_user_pages_fast(unsigned long start, int nr_pages, unsigned int gup_flags,
+			 struct page **pages)
+{
+	return get_user_pages_fast(start, nr_pages, gup_flags, pages);
+}
+
+long get_user_pages_remote(struct mm_struct *mm, unsigned long start, unsigned long nr_pages,
+			   unsigned int gup_flags, struct page **pages, int *locked)
+{
+	(void)mm; (void)locked;
+	return kbase_ko_pin_user_pages_common(start, nr_pages, gup_flags, pages);
+}
+
+long pin_user_pages_remote(struct mm_struct *mm, unsigned long start, unsigned long nr_pages,
+			   unsigned int gup_flags, struct page **pages, int *locked)
+{
+	return get_user_pages_remote(mm, start, nr_pages, gup_flags, pages, locked);
+}
+
+long get_user_pages(unsigned long start, unsigned long nr_pages, unsigned int gup_flags,
+		    struct page **pages)
+{
+	return kbase_ko_pin_user_pages_common(start, nr_pages, gup_flags, pages);
+}
+
+long pin_user_pages(unsigned long start, unsigned long nr_pages, unsigned int gup_flags,
+		    struct page **pages)
+{
+	return kbase_ko_pin_user_pages_common(start, nr_pages, gup_flags, pages);
+}
+
+long kbase_get_user_pages(unsigned long start, unsigned long nr_pages, unsigned int gup_flags,
+			  struct page **pages, struct vm_area_struct **vmas)
+{
+	(void)vmas;
+	if (!pages)
+		return (long)nr_pages;
+	return kbase_ko_pin_user_pages_common(start, nr_pages, gup_flags, pages);
+}
+
+long kbase_pin_user_pages_remote(struct task_struct *tsk, struct mm_struct *mm, unsigned long start,
+				 unsigned long nr_pages, unsigned int gup_flags, struct page **pages,
+				 struct vm_area_struct **vmas, int *locked)
+{
+	(void)tsk; (void)vmas;
+	return pin_user_pages_remote(mm, start, nr_pages, gup_flags, pages, locked);
+}
+
+void kbase_unpin_user_buf_page(struct page *page)
+{
+	if (!page)
+		return;
+	if (atomic_dec_return(&page->_refcount) <= 0)
+		__free_pages(page, 0);
+}
+
+/* Scatterlist & DMA mapping */
+int sg_alloc_table(struct sg_table *table, unsigned int nents, gfp_t gfp_mask)
+{
+	(void)gfp_mask;
+	if (!table || nents == 0)
+		return -EINVAL;
+	table->sgl = (struct scatterlist *)calloc(nents, sizeof(*table->sgl));
+	if (!table->sgl)
+		return -ENOMEM;
+	table->nents = nents;
+	table->orig_nents = nents;
+	return 0;
+}
+
+int sg_alloc_table_from_pages(struct sg_table *sgt, struct page **pages,
+			      unsigned int n_pages, unsigned int offset,
+			      unsigned long size, gfp_t gfp_mask)
+{
+	int err = sg_alloc_table(sgt, n_pages, gfp_mask);
+	if (err)
+		return err;
+	unsigned long rem = size;
+	for (unsigned int i = 0; i < n_pages; i++) {
+		unsigned int seg_off = (i == 0) ? offset : 0;
+		unsigned int seg_len = PAGE_SIZE - seg_off;
+		if (rem < seg_len)
+			seg_len = (unsigned int)rem;
+		sg_set_page(&sgt->sgl[i], pages[i], seg_len, seg_off);
+		rem = (rem > seg_len) ? (rem - seg_len) : 0;
+	}
+	return 0;
+}
+
+__attribute__((weak)) void sg_free_table(struct sg_table *table)
+{
+	if (!table)
+		return;
+	free(table->sgl);
+	table->sgl = NULL;
+	table->nents = 0;
+	table->orig_nents = 0;
+}
+
+__attribute__((weak)) int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
+		    enum dma_data_direction dir, unsigned long attrs)
+{
+	(void)dev; (void)dir; (void)attrs;
+	if (!sgt || !sgt->sgl)
+		return -EINVAL;
+	for (unsigned int i = 0; i < sgt->orig_nents; i++) {
+		if (sgt->sgl[i].page_ptr && sgt->sgl[i].dma_address == 0)
+			sgt->sgl[i].dma_address = (dma_addr_t)page_to_phys(sgt->sgl[i].page_ptr) + sgt->sgl[i].offset;
+		if (sgt->sgl[i].dma_length == 0)
+			sgt->sgl[i].dma_length = sgt->sgl[i].length;
+	}
+	sgt->nents = sgt->orig_nents;
+	return 0;
+}
+
+__attribute__((weak)) void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt,
+		       enum dma_data_direction dir, unsigned long attrs)
+{
+	(void)dev; (void)sgt; (void)dir; (void)attrs;
+}
+
+dma_addr_t dma_map_page_attrs(struct device *dev, struct page *page, size_t offset, size_t size,
+			      enum dma_data_direction dir, unsigned long attrs)
+{
+	(void)dev; (void)size; (void)dir; (void)attrs;
+	return page ? (dma_addr_t)(page_to_phys(page) + offset) : 0;
+}
+
+void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t size,
+			  enum dma_data_direction dir, unsigned long attrs)
+{
+	(void)dev; (void)addr; (void)size; (void)dir; (void)attrs;
+}
+
+/* M3.2 dma-buf UMM shims backed by ukshim_phys_arena + memfd */
+#define KBASE_KO_MAX_DMABUFS 256
+static struct dma_buf *g_kbase_dmabufs[KBASE_KO_MAX_DMABUFS];
+static pthread_mutex_t g_kbase_dmabuf_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct dma_buf *kbase_ko_dmabuf_alloc_internal(int fd, size_t size)
+{
+	size_t aligned = PAGE_ALIGN(size ? size : PAGE_SIZE);
+	size_t nr_pages = aligned >> PAGE_SHIFT;
+	struct dma_buf *db = (struct dma_buf *)calloc(1, sizeof(*db));
+	if (!db)
+		return NULL;
+	db->size = aligned;
+	db->fd = fd;
+	db->memfd = fd;
+	db->nr_pages = nr_pages;
+	db->pages = (struct page **)calloc(nr_pages, sizeof(struct page *));
+	if (!db->pages) {
+		free(db);
+		return NULL;
+	}
+	for (size_t i = 0; i < nr_pages; i++) {
+		db->pages[i] = alloc_pages(GFP_KERNEL, 0);
+		if (!db->pages[i]) {
+			for (size_t j = 0; j < i; j++)
+				__free_pages(db->pages[j], 0);
+			free(db->pages);
+			free(db);
+			return NULL;
+		}
+	}
+	void *mapped = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (mapped != MAP_FAILED)
+		db->virt_base = mapped;
+	atomic_set(&db->refcount, 1);
+	return db;
+}
+
+int kbase_ko_dmabuf_create_memfd(size_t size)
+{
+	size_t aligned = PAGE_ALIGN(size ? size : PAGE_SIZE);
+	int fd = (int)syscall(SYS_memfd_create, "kbase_umm_dmabuf", 0U);
+	if (fd < 0)
+		return -errno;
+	if (ftruncate(fd, (off_t)aligned) != 0) {
+		close(fd);
+		return -errno;
+	}
+	struct dma_buf *db = kbase_ko_dmabuf_alloc_internal(fd, aligned);
+	if (!db) {
+		close(fd);
+		return -ENOMEM;
+	}
+	pthread_mutex_lock(&g_kbase_dmabuf_lock);
+	for (int i = 0; i < KBASE_KO_MAX_DMABUFS; i++) {
+		if (!g_kbase_dmabufs[i]) {
+			g_kbase_dmabufs[i] = db;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_dmabuf_lock);
+	return fd;
+}
+
+struct dma_buf *dma_buf_get(int fd)
+{
+	if (fd < 0)
+		return ERR_PTR(-EBADF);
+	pthread_mutex_lock(&g_kbase_dmabuf_lock);
+	for (int i = 0; i < KBASE_KO_MAX_DMABUFS; i++) {
+		if (g_kbase_dmabufs[i] && g_kbase_dmabufs[i]->fd == fd) {
+			struct dma_buf *db = g_kbase_dmabufs[i];
+			atomic_inc(&db->refcount);
+			pthread_mutex_unlock(&g_kbase_dmabuf_lock);
+			return db;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_dmabuf_lock);
+
+	/* Transparently adopt any valid Linux memfd/file fd via fstat */
+	struct stat st;
+	if (fstat(fd, &st) != 0 || st.st_size <= 0)
+		return ERR_PTR(-EINVAL);
+	struct dma_buf *db = kbase_ko_dmabuf_alloc_internal(fd, (size_t)st.st_size);
+	if (!db)
+		return ERR_PTR(-ENOMEM);
+	atomic_inc(&db->refcount);
+	pthread_mutex_lock(&g_kbase_dmabuf_lock);
+	for (int i = 0; i < KBASE_KO_MAX_DMABUFS; i++) {
+		if (!g_kbase_dmabufs[i]) {
+			g_kbase_dmabufs[i] = db;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_dmabuf_lock);
+	return db;
+}
+
+void get_dma_buf(struct dma_buf *dmabuf)
+{
+	if (dmabuf)
+		atomic_inc(&dmabuf->refcount);
+}
+
+void dma_buf_put(struct dma_buf *dmabuf)
+{
+	if (!dmabuf)
+		return;
+	if (atomic_dec_return(&dmabuf->refcount) > 0)
+		return;
+	pthread_mutex_lock(&g_kbase_dmabuf_lock);
+	for (int i = 0; i < KBASE_KO_MAX_DMABUFS; i++) {
+		if (g_kbase_dmabufs[i] == dmabuf) {
+			g_kbase_dmabufs[i] = NULL;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_dmabuf_lock);
+	if (dmabuf->virt_base)
+		munmap(dmabuf->virt_base, dmabuf->size);
+	if (dmabuf->pages) {
+		for (size_t i = 0; i < dmabuf->nr_pages; i++) {
+			if (dmabuf->pages[i])
+				__free_pages(dmabuf->pages[i], 0);
+		}
+		free(dmabuf->pages);
+	}
+	free(dmabuf);
+}
+
+struct dma_buf_attachment *dma_buf_attach(struct dma_buf *dmabuf, struct device *dev)
+{
+	if (!dmabuf)
+		return ERR_PTR(-EINVAL);
+	struct dma_buf_attachment *att = (struct dma_buf_attachment *)calloc(1, sizeof(*att));
+	if (!att)
+		return ERR_PTR(-ENOMEM);
+	att->dmabuf = dmabuf;
+	att->dev = dev;
+	return att;
+}
+
+void dma_buf_detach(struct dma_buf *dmabuf, struct dma_buf_attachment *attach)
+{
+	(void)dmabuf;
+	if (!attach)
+		return;
+	if (attach->sgt) {
+		sg_free_table(attach->sgt);
+		free(attach->sgt);
+	}
+	free(attach);
+}
+
+struct sg_table *dma_buf_map_attachment(struct dma_buf_attachment *attach,
+					enum dma_data_direction direction)
+{
+	if (!attach || !attach->dmabuf)
+		return ERR_PTR(-EINVAL);
+	struct dma_buf *db = attach->dmabuf;
+	struct sg_table *sgt = (struct sg_table *)calloc(1, sizeof(*sgt));
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+	int err = sg_alloc_table_from_pages(sgt, db->pages, (unsigned int)db->nr_pages,
+					    0, db->size, GFP_KERNEL);
+	if (err) {
+		free(sgt);
+		return ERR_PTR(err);
+	}
+	dma_map_sgtable(attach->dev, sgt, direction, 0);
+	/* Sync memfd contents into backing pages for GPU visibility */
+	if (db->virt_base) {
+		for (size_t i = 0; i < db->nr_pages; i++) {
+			if (db->pages[i] && db->pages[i]->va)
+				memcpy(db->pages[i]->va,
+				       (const uint8_t *)db->virt_base + (i * PAGE_SIZE),
+				       PAGE_SIZE);
+		}
+	}
+	attach->sgt = sgt;
+	attach->dir = direction;
+	return sgt;
+}
+
+void dma_buf_unmap_attachment(struct dma_buf_attachment *attach,
+			      struct sg_table *sg_table,
+			      enum dma_data_direction direction)
+{
+	(void)direction;
+	if (!attach)
+		return;
+	struct dma_buf *db = attach->dmabuf;
+	if (db && db->virt_base) {
+		for (size_t i = 0; i < db->nr_pages; i++) {
+			if (db->pages[i] && db->pages[i]->va)
+				memcpy((uint8_t *)db->virt_base + (i * PAGE_SIZE),
+				       db->pages[i]->va, PAGE_SIZE);
+		}
+	}
+	if (sg_table) {
+		sg_free_table(sg_table);
+		free(sg_table);
+		if (attach->sgt == sg_table)
+			attach->sgt = NULL;
+	}
+}
+
+int dma_buf_begin_cpu_access(struct dma_buf *dmabuf, enum dma_data_direction direction)
+{
+	(void)dmabuf; (void)direction;
+	return 0;
+}
+
+int dma_buf_end_cpu_access(struct dma_buf *dmabuf, enum dma_data_direction direction)
+{
+	(void)dmabuf; (void)direction;
+	return 0;
+}
+
+int dma_buf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma, unsigned long pgoff)
+{
+	if (!dmabuf || !vma)
+		return -EINVAL;
+	if ((pgoff << PAGE_SHIFT) >= dmabuf->size)
+		return -EINVAL;
+	return 0;
+}
+
+/* Core kbase_mem_phy_alloc & region helpers for lifted mali_kbase_mem[_linux].c */
+struct kbase_mem_phy_alloc *kbase_alloc_create(struct kbase_context *kctx, size_t nr_pages,
+					       enum kbase_memory_type type, int group_id)
+{
+	struct kbase_mem_phy_alloc *alloc = (struct kbase_mem_phy_alloc *)calloc(1, sizeof(*alloc));
+	if (!alloc)
+		return ERR_PTR(-ENOMEM);
+	if (nr_pages > 0) {
+		alloc->pages = (struct tagged_addr *)calloc(nr_pages, sizeof(struct tagged_addr));
+		if (!alloc->pages) {
+			free(alloc);
+			return ERR_PTR(-ENOMEM);
+		}
+	}
+	atomic_set(&alloc->kref, 1);
+	INIT_LIST_HEAD(&alloc->mappings);
+	INIT_LIST_HEAD(&alloc->evict_node);
+	INIT_LIST_HEAD(&alloc->delegate_hook);
+	alloc->type = type;
+	alloc->group_id = (u8)group_id;
+	if (type == KBASE_MEM_TYPE_NATIVE)
+		alloc->imported.native.kctx = kctx;
+	return alloc;
+}
+
+int kbase_reg_prepare_native(struct kbase_va_region *reg, struct kbase_context *kctx, int group_id)
+{
+	if (!reg || !kctx)
+		return -EINVAL;
+	struct kbase_mem_phy_alloc *alloc = kbase_alloc_create(kctx, reg->nr_pages,
+							       KBASE_MEM_TYPE_NATIVE, group_id);
+	if (IS_ERR(alloc))
+		return (int)PTR_ERR(alloc);
+	reg->cpu_alloc = alloc;
+	reg->gpu_alloc = kbase_mem_phy_alloc_get(alloc);
+	alloc->reg = reg;
+	return 0;
+}
+
+void kbase_add_dma_buf_usage(struct kbase_context *kctx, struct kbase_mem_phy_alloc *alloc)
+{
+	(void)kctx; (void)alloc;
+}
+
+void kbase_remove_dma_buf_usage(struct kbase_context *kctx, struct kbase_mem_phy_alloc *alloc)
+{
+	(void)kctx; (void)alloc;
+}
+
+bool kbase_csf_scheduler_delegate_imported_buf_alloc_free(struct kbase_mem_phy_alloc *alloc)
+{
+	(void)alloc;
+	return false;
+}
+
+int kbase_csf_alloc_command_stream_user_pages(struct kbase_context *kctx, struct kbase_queue *queue)
+{
+	(void)kctx; (void)queue;
+	return 0;
+}
+
+void kbase_csf_queue_unbind(struct kbase_queue *queue, bool process_exit)
+{
+	(void)queue; (void)process_exit;
+}
+
+void kbase_csf_queue_unbind_stopped(struct kbase_queue *queue)
+{
+	(void)queue;
+}
+
+void kbase_link_event_mem_page(struct kbase_context *kctx, struct kbase_va_region *reg)
+{
+	if (kctx && reg)
+		list_add(&reg->link, &kctx->csf.event_pages_head);
 }

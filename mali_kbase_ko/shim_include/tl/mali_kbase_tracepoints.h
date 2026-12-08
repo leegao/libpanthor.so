@@ -57,3 +57,21 @@
 #define KBASE_TLSTREAM_TILER_HEAP_CHUNK_ALLOC(kbdev, ...) do { (void)(kbdev); } while (0)
 #define KBASE_TLSTREAM_TILER_HEAP_CHUNK_FREE(kbdev, ...) do { (void)(kbdev); } while (0)
 #define KBASE_TLSTREAM_AUX_TILER_HEAP_STATS(kbdev, ...) do { (void)(kbdev); } while (0)
+
+#ifndef KBASE_TLSTREAM_AUX_JIT_STATS
+#define KBASE_TLSTREAM_AUX_JIT_STATS(...) do {} while (0)
+#define KBASE_TLSTREAM_AUX_PAGEFAULT(...) do {} while (0)
+#define KBASE_TLSTREAM_AUX_PAGESALLOC(...) do {} while (0)
+#define KBASE_TLSTREAM_JIT_ALLOC(...) do {} while (0)
+#define KBASE_TLSTREAM_JIT_FREE(...) do {} while (0)
+#define KBASE_TLSTREAM_JIT_GROW_ON_FAULT(...) do {} while (0)
+#define KBASE_TLSTREAM_PHY_PAGES_ALLOC(...) do {} while (0)
+#define KBASE_TLSTREAM_PHY_PAGES_FREE(...) do {} while (0)
+#define KBASE_TLSTREAM_REGION_ALLOC(...) do {} while (0)
+#define KBASE_TLSTREAM_REGION_COMMIT(...) do {} while (0)
+#define KBASE_TLSTREAM_REGION_EVICTABLE_MAKE(...) do {} while (0)
+#define KBASE_TLSTREAM_REGION_EVICTABLE_UNMAKE(...) do {} while (0)
+#define KBASE_TLSTREAM_REGION_FREE(...) do {} while (0)
+#define KBASE_TLSTREAM_REGION_GROW_ON_FAULT(...) do {} while (0)
+#define KBASE_TLSTREAM_REGION_SHRINK(...) do {} while (0)
+#endif

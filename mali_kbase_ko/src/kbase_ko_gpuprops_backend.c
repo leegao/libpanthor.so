@@ -2,6 +2,7 @@
 #include <mali_kbase.h>
 #include <mali_kbase_gpuprops.h>
 #include <mali_kbase_mem.h>
+extern struct memory_group_manager_device kbase_native_mgm_dev;
 #include <mali_kbase_mem_pool_group.h>
 #include <mali_kbase_gpuprops_private_types.h>
 #include <mali_kbase_hwaccess_gpuprops.h>
@@ -140,6 +141,16 @@ void *kbase_ko_kbdev_create(void)
 	(void)kbase_set_mmu_quirks(kbdev);
 	(void)kbase_csf_timeout_init(kbdev);
 	(void)kbase_csf_protected_memory_init(kbdev);
+	kbdev->mmu_mode = kbase_mmu_mode_get_aarch64();
+	if (!kbdev->mgm_dev) {
+		kbdev->mgm_dev = &kbase_native_mgm_dev;
+	}
+	init_rwsem(&kbdev->csf.mmu_sync_sem);
+	mutex_init(&kbdev->csf.reg_lock);
+	mutex_init(&kbdev->dma_buf_lock);
+	INIT_LIST_HEAD(&kbdev->csf.user_reg.list);
+	(void)kbase_mem_pool_init(&kbdev->pgd_mem_pool, 64, 0, 0, kbdev);
+	(void)kbase_mem_pool_init(&kbdev->mem_pools.small[0], 256, 0, 0, kbdev);
 	kbdev->gpu_props_init_done = true;
 	return kbdev;
 }
@@ -153,6 +164,8 @@ void kbase_ko_kbdev_destroy(void *kbdev_opaque)
 		kmem_cache_destroy(kbdev->va_region_slab);
 		kbdev->va_region_slab = NULL;
 	}
+	kbase_mem_pool_term(&kbdev->mem_pools.small[0]);
+	kbase_mem_pool_term(&kbdev->pgd_mem_pool);
 	kbase_csf_protected_memory_term(kbdev);
 	kbase_csf_timeout_term(kbdev);
 	kbase_gpuprops_free_user_buffer(kbdev);
@@ -380,27 +393,7 @@ __attribute__((weak)) long dma_fence_default_wait(struct dma_fence *fence, bool 
 
 /* kbase_sync_fence_info_get now provided by unmodified mali_kbase_sync_file.c */
 
-void *kbase_phy_alloc_mapping_get(struct kbase_context *kctx, u64 gpu_addr,
-				  struct kbase_vmap_struct **mapping)
-{
-	if (!kctx || !mapping)
-		return NULL;
-	*mapping = NULL;
-	for (size_t i = 0; i < kctx->cqs_map_count; i++) {
-		if (kctx->cqs_maps[i].gpu_va == gpu_addr) {
-			*mapping = (struct kbase_vmap_struct *)kctx->cqs_maps[i].host_va;
-			return kctx->cqs_maps[i].host_va;
-		}
-	}
-	return NULL;
-}
-
-void kbase_phy_alloc_mapping_put(struct kbase_context *kctx,
-				 struct kbase_vmap_struct *mapping)
-{
-	(void)kctx;
-	(void)mapping;
-}
+/* kbase_phy_alloc_mapping_get/put are now provided by lifted mali_kbase_mem_linux.c */
 
 int kbase_ko_kbdev_verify_fence_and_csf_sync(void *kbdev_opaque,
 					     char *kcpu_dump_out, size_t kcpu_dump_cap,
@@ -455,14 +448,43 @@ int kbase_ko_kbdev_verify_fence_and_csf_sync(void *kbdev_opaque,
 	kctx.kbdev = kbdev;
 	kctx.id = 7;
 	kctx.tgid = 1234;
+	mutex_init(&kctx.reg_lock);
+	INIT_LIST_HEAD(&kctx.csf.event_pages_head);
+	(void)kbase_region_tracker_init(&kctx);
 
-	u32 cqs32_live = 0x00000005U;
-	u64 cqs64_live = 0x1122334455667788ULL;
-	kctx.cqs_maps[0].gpu_va = 0x20001000ULL;
-	kctx.cqs_maps[0].host_va = &cqs32_live;
-	kctx.cqs_maps[1].gpu_va = 0x20002000ULL;
-	kctx.cqs_maps[1].host_va = &cqs64_live;
-	kctx.cqs_map_count = 2;
+	struct page *cqs_p0 = alloc_pages(GFP_KERNEL, 0);
+	struct page *cqs_p1 = alloc_pages(GFP_KERNEL, 0);
+	if (!cqs_p0 || !cqs_p1)
+		return -ENOMEM;
+	*(u32 *)cqs_p0->va = 0x00000005U;
+	*(u64 *)cqs_p1->va = 0x1122334455667788ULL;
+
+	struct kbase_va_region *cqs_r0 = kbase_alloc_free_region(&kctx.reg_zone[SAME_VA_ZONE],
+								 0x20001000ULL >> PAGE_SHIFT, 1);
+	struct kbase_va_region *cqs_r1 = kbase_alloc_free_region(&kctx.reg_zone[SAME_VA_ZONE],
+								 0x20002000ULL >> PAGE_SHIFT, 1);
+	if (!cqs_r0 || !cqs_r1)
+		return -ENOMEM;
+	cqs_r0->flags = ((unsigned long)SAME_VA_ZONE << KBASE_REG_ZONE_SHIFT) | KBASE_REG_CPU_RD | KBASE_REG_CPU_WR | KBASE_REG_GPU_RD | KBASE_REG_GPU_WR;
+	cqs_r1->flags = ((unsigned long)SAME_VA_ZONE << KBASE_REG_ZONE_SHIFT) | KBASE_REG_CPU_RD | KBASE_REG_CPU_WR | KBASE_REG_GPU_RD | KBASE_REG_GPU_WR;
+	(void)kbase_reg_prepare_native(cqs_r0, &kctx, 0);
+	(void)kbase_reg_prepare_native(cqs_r1, &kctx, 0);
+	cqs_r0->gpu_alloc->pages[0] = as_tagged(page_to_phys(cqs_p0));
+	cqs_r0->gpu_alloc->nents = 1;
+	cqs_r1->gpu_alloc->pages[0] = as_tagged(page_to_phys(cqs_p1));
+	cqs_r1->gpu_alloc->nents = 1;
+	(void)kbase_add_va_region(&kctx, cqs_r0, 0x20001000ULL, 1, 1);
+	(void)kbase_add_va_region(&kctx, cqs_r1, 0x20002000ULL, 1, 1);
+	struct kbase_vmap_struct cqs_vm0 = {
+		.addr = cqs_p0->va, .size = PAGE_SIZE,
+		.cpu_alloc = cqs_r0->cpu_alloc, .gpu_alloc = cqs_r0->gpu_alloc,
+	};
+	struct kbase_vmap_struct cqs_vm1 = {
+		.addr = cqs_p1->va, .size = PAGE_SIZE,
+		.cpu_alloc = cqs_r1->cpu_alloc, .gpu_alloc = cqs_r1->gpu_alloc,
+	};
+	cqs_r0->cpu_alloc->permanent_map = &cqs_vm0;
+	cqs_r1->cpu_alloc->permanent_map = &cqs_vm1;
 
 	struct kbase_kcpu_command_queue kq;
 	memset(&kq, 0, sizeof(kq));
@@ -525,8 +547,11 @@ int kbase_ko_kbdev_verify_fence_and_csf_sync(void *kbdev_opaque,
 	/* SYNC_WAIT64 [r0], r2, GT (opcode 0x35, src0=0, src1=2, cond=1 GT) */
 	ring_words[3] = ((u64)0x35ULL << 56) | ((u64)0ULL << 40) | ((u64)2ULL << 32) | ((u64)1ULL << 28);
 
-	struct page ring_page = { .va = ring_words };
-	struct tagged_addr ring_pages[1] = { { .tagged_addr = (uintptr_t)&ring_page } };
+	struct page *ring_p = alloc_pages(GFP_KERNEL, 0);
+	if (!ring_p)
+		return -ENOMEM;
+	memcpy(ring_p->va, ring_words, sizeof(ring_words));
+	struct tagged_addr ring_pages[1] = { as_tagged(page_to_phys(ring_p)) };
 	struct kbase_mem_phy_alloc phy_alloc = { .pages = ring_pages };
 	struct kbase_va_region va_reg = { .gpu_alloc = &phy_alloc };
 

@@ -88,6 +88,7 @@ struct kbase_page_metadata {
 			struct kbase_mmu_table *mmut;
 			u64 vpfn;
 			int level;
+			u64 pgd_vpfn_level[4];
 		} pt_mapped;
 		struct {
 			struct kbase_mem_pool *pool;

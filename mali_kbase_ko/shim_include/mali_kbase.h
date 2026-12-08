@@ -32,6 +32,13 @@
 #include <linux/types.h>
 #include <mali_kbase_gpuprops_types.h>
 #include <linux/list.h>
+#include <linux/moduleparam.h>
+#ifndef min_t
+#define min_t(type, x, y) ({ type __min1 = (x); type __min2 = (y); __min1 < __min2 ? __min1 : __min2; })
+#endif
+#ifndef max_t
+#define max_t(type, x, y) ({ type __max1 = (x); type __max2 = (y); __max1 > __max2 ? __max1 : __max2; })
+#endif
 typedef u64 dma_addr_t;
 
 #ifndef CONFIG_SYNC_FILE
@@ -132,7 +139,7 @@ static inline bool sysfs_streq(const char *s1, const char *s2) {
 #define kbase_lockdep_assert_not_held(l) ((void)(l))
 #endif
 #ifndef KBASE_DEBUG_ASSERT_MSG
-#define KBASE_DEBUG_ASSERT_MSG(expr, ...) do { (void)(expr); } while (0)
+#include <mali_kbase_debug.h>
 #endif
 
 #ifndef __user
@@ -156,6 +163,9 @@ static inline bool sysfs_streq(const char *s1, const char *s2) {
 #endif
 #ifndef PAGE_SHIFT
 #define PAGE_SHIFT 12U
+#ifndef LOCAL_PAGE_SHIFT
+#define LOCAL_PAGE_SHIFT PAGE_SHIFT
+#endif
 #endif
 #ifndef PAGE_SIZE
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
@@ -269,7 +279,29 @@ static inline unsigned long hweight32(u32 w) { return (unsigned long)__builtin_p
 #endif
 typedef unsigned int vm_fault_t;
 typedef unsigned long pgprot_t;
-struct vm_area_struct { unsigned long vm_start, vm_end; };
+#ifndef _KBASE_SHIM_RWSEM_DEFINED
+#define _KBASE_SHIM_RWSEM_DEFINED
+struct rw_semaphore { pthread_rwlock_t lock; bool initialized; };
+static inline void init_rwsem(struct rw_semaphore *sem) { if (sem) { pthread_rwlock_init(&sem->lock, NULL); sem->initialized = true; } }
+static inline void down_read(struct rw_semaphore *sem) { if (sem && sem->initialized) pthread_rwlock_rdlock(&sem->lock); }
+static inline int down_read_trylock(struct rw_semaphore *sem) { return (sem && sem->initialized) ? (pthread_rwlock_tryrdlock(&sem->lock) == 0) : 1; }
+static inline void up_read(struct rw_semaphore *sem) { if (sem && sem->initialized) pthread_rwlock_unlock(&sem->lock); }
+static inline void down_write(struct rw_semaphore *sem) { if (sem && sem->initialized) pthread_rwlock_wrlock(&sem->lock); }
+static inline void up_write(struct rw_semaphore *sem) { if (sem && sem->initialized) pthread_rwlock_unlock(&sem->lock); }
+#endif
+struct mm_struct;
+struct vm_operations_struct;
+struct vm_area_struct {
+	unsigned long vm_start;
+	unsigned long vm_end;
+	unsigned long vm_flags;
+	unsigned long vm_pgoff;
+	pgprot_t vm_page_prot;
+	struct mm_struct *vm_mm;
+	const struct vm_operations_struct *vm_ops;
+	void *vm_private_data;
+	struct file *vm_file;
+};
 struct file_operations { struct module *owner; };
 typedef struct { int dummy; } wait_queue_head_t;
 static inline void init_waitqueue_head(wait_queue_head_t *wq) { if (wq) wq->dummy = 0; }
@@ -332,7 +364,7 @@ struct kbase_as {
 };
 
 #define KBASE_EXPORT_TEST_API(fn)
-#define KBASE_DEBUG_ASSERT(cond) do { (void)(cond); } while (0)
+
 #define KBASE_REG_FREE                 (1UL << 0)
 #define KBASE_REG_CPU_WR               (1UL << 1)
 #define KBASE_REG_GPU_WR               (1UL << 2)
@@ -525,13 +557,16 @@ struct page {
 	phys_addr_t phys_addr;
 	unsigned int order;
 	int refcount;
+	atomic_t _refcount;
 };
 struct tagged_addr {
 	phys_addr_t tagged_addr;
 };
 #define VM_MAP 0x4UL
 #define PAGE_KERNEL 0UL
+#ifndef pgprot_noncached
 static inline unsigned long pgprot_noncached(unsigned long p) { return p; }
+#endif
 struct page *phys_to_page(phys_addr_t phys);
 static inline struct page *as_page(struct tagged_addr t) {
 	struct page *p = phys_to_page(t.tagged_addr & ~0xFFFULL);
@@ -604,20 +639,91 @@ enum kbase_user_buf_state {
 	KBASE_USER_BUF_STATE_PINNED = 1,
 	KBASE_USER_BUF_STATE_DMA_MAPPED = 2,
 	KBASE_USER_BUF_STATE_GPU_MAPPED = 3,
+	KBASE_USER_BUF_STATE_COUNT = 4,
 };
-struct kbase_mem_phy_alloc {
-	enum kbase_memory_type type;
-	struct tagged_addr *pages;
-	size_t nents;
-	struct list_head evict_node;
+typedef struct { long counter; } atomic_long_t;
+struct mm_struct {
+	struct rw_semaphore mmap_lock;
+	atomic_t mm_count;
+	atomic_t mm_users;
+	spinlock_t page_table_lock;
+	struct { atomic_long_t count[4]; } rss_stat;
+	void *private_data;
+};
+struct kbase_cpu_mapping {
+	struct list_head mappings_list;
+	struct kbase_mem_phy_alloc *alloc;
+	struct kbase_context *kctx;
+	struct kbase_va_region *region;
+	int count;
+	int free_on_close;
+};
+
+struct kbase_aliased {
+	struct kbase_mem_phy_alloc *alloc;
+	u64 offset;
+	u64 length;
+};
+
+struct kbase_ctx_ext_res_meta {
+	struct list_head ext_res_node;
 	struct kbase_va_region *reg;
+	u32 ref;
+};
+
+struct kbasep_mem_device {
+	atomic_t used_pages;
+	struct mutex per_process_memory_lock;
+};
+
+struct dma_buf;
+struct dma_buf_attachment;
+struct sg_table;
+struct kbase_vmap_struct;
+
+struct kbase_mem_phy_alloc {
 	kbase_refcount_t kref;
-	atomic_t kernel_mappings;
 	atomic64_t gpu_mappings;
+	atomic_t kernel_mappings;
+	size_t nents;
+	struct tagged_addr *pages;
+	struct list_head mappings;
+	struct list_head evict_node;
+	size_t evicted;
+	struct kbase_va_region *reg;
+	enum kbase_memory_type type;
+	struct kbase_vmap_struct *permanent_map;
+	struct list_head delegate_hook;
+	u8 properties;
+	u8 group_id;
 	union {
 		struct {
+			struct kbase_context *kctx;
+			struct dma_buf *dma_buf;
+			struct dma_buf_attachment *dma_attachment;
+			unsigned int current_mapping_usage_count;
+			struct sg_table *sgt;
+			bool need_sync;
+		} umm;
+		struct {
+			u64 stride;
+			size_t nents;
+			struct kbase_aliased *aliased;
+		} alias;
+		struct {
+			struct kbase_context *kctx;
+			size_t nr_struct_pages;
+		} native;
+		struct kbase_alloc_import_user_buf {
+			unsigned long address;
+			unsigned long size;
+			unsigned long nr_pages;
+			struct page **pages;
+			u32 current_mapping_usage_count;
+			struct mm_struct *mm;
+			dma_addr_t *dma_addrs;
+			struct kbase_device *kbdev;
 			enum kbase_user_buf_state state;
-			size_t nr_pages;
 		} user_buf;
 	} imported;
 };
@@ -637,6 +743,8 @@ struct kbase_va_region {
 	kbase_refcount_t va_refcnt;
 	u64 heap_info_gpu_addr;
 	u64 user_data;
+	u8 jit_bin_id;
+	u16 jit_usage_id;
 };
 struct kbase_csf_heap_context_allocator {
 	struct kbase_context *kctx;
@@ -646,8 +754,8 @@ struct kbase_csf_heap_context_allocator {
 	DECLARE_BITMAP(in_use, MAX_TILER_HEAPS);
 	u32 heap_context_size_aligned;
 };
-static inline void kbase_gpu_vm_lock(struct kbase_context *kctx) { (void)kctx; }
-static inline void kbase_gpu_vm_unlock(struct kbase_context *kctx) { (void)kctx; }
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
 static inline bool kbase_va_region_is_no_user_free(struct kbase_va_region *reg)
 {
 	return reg ? (atomic64_read(&reg->no_user_free_count) > 0) : false;
@@ -660,15 +768,8 @@ static inline void kbase_va_region_no_user_free_inc(struct kbase_va_region *reg)
 {
 	if (reg) atomic64_inc(&reg->no_user_free_count);
 }
-static inline void kbase_mmu_flush_pa_range(struct kbase_device *kbdev, struct kbase_context *kctx,
-					    phys_addr_t phys, size_t size, u32 op)
-{
-	(void)kbdev; (void)kctx; (void)phys; (void)size; (void)op;
-}
-enum kbase_caller_mmu_sync_info {
-	CALLER_MMU_ASYNC = 0,
-	CALLER_MMU_SYNC = 1,
-};
+/* provided by lifted mmu/mali_kbase_mmu.c */
+/* enum kbase_caller_mmu_sync_info from upstream mmu/mali_kbase_mmu.h */
 #ifndef BASEP_MEM_NO_USER_FREE
 #define BASEP_MEM_NO_USER_FREE (1ULL << 26)
 #endif
@@ -697,6 +798,10 @@ static inline void bitmap_set(unsigned long *map, unsigned int start, int len)
 	for (int i = 0; i < len; i++)
 		set_bit(start + (unsigned int)i, map);
 }
+static inline struct tagged_addr *kbase_get_cpu_phy_pages(struct kbase_va_region *reg)
+{
+	return (reg && reg->cpu_alloc) ? reg->cpu_alloc->pages : NULL;
+}
 static inline struct tagged_addr *kbase_get_gpu_phy_pages(struct kbase_va_region *reg)
 {
 	return (reg && reg->gpu_alloc) ? reg->gpu_alloc->pages : NULL;
@@ -716,30 +821,15 @@ static inline int kbase_pm_gpu_freq_init(struct kbase_device *kbdev)
 u64 kbase_csf_timeout_get(struct kbase_device *const kbdev);
 void kbase_pm_register_access_enable(struct kbase_device *kbdev);
 void kbase_pm_register_access_disable(struct kbase_device *kbdev);
-struct kbase_va_region *kbase_mem_alloc(struct kbase_context *kctx, u64 va_pages, u64 commit_pages,
-					u64 extension, u64 *flags, u64 *gpu_va,
-					enum kbase_caller_mmu_sync_info mmu_sync_info);
+/* provided by lifted mali_kbase_mem[_linux].c */
 int kbase_mem_free_region(struct kbase_context *kctx, struct kbase_va_region *reg);
 void *kbase_vmap_prot(struct kbase_context *kctx, u64 gpu_addr, size_t size,
 		      unsigned long prot_request, struct kbase_vmap_struct *map);
 void kbase_vunmap(struct kbase_context *kctx, struct kbase_vmap_struct *map);
-#ifndef KBASE_VMAP_FLAG_PERMANENT_MAP_ACCOUNTING
-#define KBASE_VMAP_FLAG_PERMANENT_MAP_ACCOUNTING (1UL << 0)
-#endif
-#ifndef KBASE_VMAP_FLAG_SYNC_NEEDED
-#define KBASE_VMAP_FLAG_SYNC_NEEDED (1UL << 1)
-#endif
-#ifndef KBASE_SYNC_TO_CPU
-#define KBASE_SYNC_TO_CPU 0
-#define KBASE_SYNC_TO_DEVICE 1
-#endif
-struct kbase_vmap_struct {
-	void *addr;
-	size_t size;
-	unsigned long flags;
-	struct kbase_mem_phy_alloc *gpu_alloc;
-	struct kbase_mem_phy_alloc *cpu_alloc;
-};
+
+
+/* KBASE_SYNC_TO_* defined by enum kbase_sync_type */
+/* struct kbase_vmap_struct from upstream mali_kbase_mem_linux.h */
 
 struct kbase_queue {
 	struct kbase_context *kctx;
@@ -758,6 +848,10 @@ struct kbase_queue {
 	u8 priority;
 	s8 doorbell_nr;
 	bool enabled;
+	struct tagged_addr phys[2];
+	u64 db_file_offset;
+	u8 handle;
+	atomic_t refcount;
 };
 
 
@@ -848,6 +942,7 @@ struct kbase_queue_group {
 	u64 tiler_max;
 	u64 neural_max;
 	u64 dvs_buf;
+	struct tagged_addr phys[2];
 };
 
 struct kbase_csf_csg_slot {
@@ -926,10 +1021,89 @@ struct kbase_process {
 	struct rb_root dma_buf_root;
 	struct kbase_device *kbdev;
 };
-struct kbase_mmu_table_ctx {
+#ifndef MIDGARD_MMU_TOPLEVEL
+#define MIDGARD_MMU_TOPLEVEL    0
+#define MIDGARD_MMU_BOTTOMLEVEL 3
+#define MIDGARD_MMU_LEVEL(x) (x)
+#define GPU_PAGES_PER_CPU_PAGE 1U
+#define PGD_VPFN_LEVEL_SET(vpfn, level) (((vpfn) << 2) | ((level) & 0x3ULL))
+#define PGD_VPFN_LEVEL_GET_VPFN(v) ((v) >> 2)
+#define PGD_VPFN_LEVEL_GET_LEVEL(v) ((int)((v) & 0x3ULL))
+#define KBASEP_AS_NR_INVALID    (-1)
+#ifndef KBASE_MMU_PAGE_ENTRIES
+#define KBASE_MMU_PAGE_ENTRIES 512
+#endif
+#define GPU_PAGE_SHIFT          12U
+#define GPU_PAGE_SIZE           (1ULL << GPU_PAGE_SHIFT)
+#define GPU_PAGE_MASK           (~0xFFFULL)
+#define NUM_PAGES_IN_2MB_LARGE_PAGE 512U
+#define MAX_FREE_PGDS           64U
+#define MAX_PAGES_FOR_FREE_PGDS 64U
+#define SHARE_BOTH_BITS         (2ULL << 8)
+#define SHARE_INNER_BITS        (3ULL << 8)
+#define KBASE_MMU_MODE_HAS_NON_CACHEABLE (1U << 0)
+#define PBHA_ID_DEFAULT         0U
+#define PTE_FLAGS_NONE          0U
+#define AS_TRANSTAB_LPAE_ADRMODE_TABLE       0x3ULL
+#define AS_TRANSTAB_LPAE_READ_INNER          (1ULL << 2)
+#define AS_TRANSTAB_LPAE_SHARE_OUTER         (1ULL << 4)
+#define AS_TRANSCFG_ADRMODE_SET(reg, val)    AS_TRANSCFG_MODE_SET(reg, val)
+#define AS_TRANSCFG_PTW_MEMATTR_NON_SHAREABLE 0x0ULL
+#define AS_TRANSCFG_PTW_MEMATTR_OUTER_SHAREABLE 0x2ULL
+#define AS_TRANSCFG_PTW_SH_OS                0x2ULL
+#define AS_TRANSCFG_PTW_SH_IS                0x3ULL
+#define AS_TRANSCFG_PTW_SH_NS                0x0ULL
+#define AS_MEMATTR_AARCH64_INNER_ALLOC_IMPL  0x88ULL
+#define AS_MEMATTR_AARCH64_INNER_ALLOC_EXPL(w, r) (0x88ULL | ((w) ? 1ULL : 0ULL) | ((r) ? 2ULL : 0ULL))
+#define AS_MEMATTR_AARCH64_OUTER_IMPL_DEF    0x00ULL
+#define AS_MEMATTR_AARCH64_SH_MIDGARD_INNER  0x00ULL
+#define AS_MEMATTR_AARCH64_SH_CPU_INNER      0x04ULL
+#define AS_MEMATTR_AARCH64_SH_IS             0x08ULL
+#define AS_MEMATTR_INDEX_DEFAULT             0
+#define AS_MEMATTR_INDEX_NON_CACHEABLE       1
+#define AS_MEMATTR_INDEX_SHARED              2
+#define AS_MEMATTR_INDEX_DEFAULT_ACE         3
+#define AS_MEMATTR_INDEX_WRITE_ALLOC         4
+#define AS_MEMATTR_INDEX_OUTER_WA            5
+#define KBASE_MEMATTR_INDEX_DEFAULT          AS_MEMATTR_INDEX_DEFAULT
+#define KBASE_MEMATTR_INDEX_DEFAULT_ACE      AS_MEMATTR_INDEX_DEFAULT_ACE
+#endif
+
+struct kbase_mmu_table {
+	struct mutex mmu_lock;
 	phys_addr_t pgd;
 	u8 group_id;
+	struct kbase_context *kctx;
+	union {
+		struct {
+			u64 levels[MIDGARD_MMU_BOTTOMLEVEL][GPU_PAGE_SIZE / sizeof(u64)];
+		} teardown_pages;
+		struct {
+			phys_addr_t pgds[MAX_FREE_PGDS];
+			size_t head_index;
+		} free_pgds;
+	} scratch_mem;
 };
+
+struct kbase_mmu_mode {
+	void (*update)(struct kbase_device *kbdev, struct kbase_mmu_table *mmut, int as_nr);
+	void (*get_as_setup)(struct kbase_mmu_table *mmut, struct kbase_mmu_setup *const setup);
+	void (*disable_as)(struct kbase_device *kbdev, int as_nr);
+	phys_addr_t (*pte_to_phy_addr)(u64 entry);
+	int (*ate_is_valid)(u64 ate, int const level);
+	int (*pte_is_valid)(u64 pte, int const level);
+	void (*entry_set_ate)(u64 *entry, struct tagged_addr phy, unsigned long flags, int const level);
+	void (*entry_set_pte)(u64 *entry, phys_addr_t phy);
+	void (*entries_invalidate)(u64 *entry, u32 count);
+	unsigned int (*get_num_valid_entries)(u64 *pgd);
+	void (*set_num_valid_entries)(u64 *pgd, unsigned int num_of_valid_entries);
+	unsigned int flags;
+};
+
+const struct kbase_mmu_mode *kbase_mmu_mode_get_aarch64(void);
+void kbase_mmu_get_as_setup(struct kbase_mmu_table *mmut, struct kbase_mmu_setup *const setup);
+int kbase_mmu_as_init(struct kbase_device *kbdev, unsigned int i);
+void kbase_mmu_hw_configure(struct kbase_device *kbdev, struct kbase_as *as);
 
 #ifndef _KBASE_UKSHIM_COMPLETION_DEFINED
 #define _KBASE_UKSHIM_COMPLETION_DEFINED
@@ -952,12 +1126,7 @@ static inline int atomic_cmpxchg(atomic_t *v, int old_val, int new_val)
 #ifndef u64_to_user_ptr
 #define u64_to_user_ptr(x) ((void *)(uintptr_t)(x))
 #endif
-static inline unsigned long copy_from_user(void *to, const void *from, unsigned long n)
-{
-	if (!to || !from) return n;
-	memcpy(to, from, n);
-	return 0;
-}
+/* copy_from_user from linux/uaccess.h */
 
 struct kbase_context {
 	struct kbase_device *kbdev;
@@ -993,6 +1162,9 @@ struct kbase_context {
 			struct completion dump_cmp;
 		} cpu_queue;
 		struct kbase_queue_group *queue_groups[256];
+		struct kbase_queue *user_pages_info[64];
+		DECLARE_BITMAP(cookies, 64);
+		struct { struct vm_area_struct *vma; struct list_head link; unsigned long file_offset; struct file *file_data; } user_reg;
 		struct mutex lock;
 	} csf;
 	struct mutex reg_lock;
@@ -1000,6 +1172,17 @@ struct kbase_context {
 	struct mutex jit_evict_lock;
 	bool jit_va;
 	struct kbase_va_region *jit_alloc[256];
+	struct list_head jit_active_head;
+	struct list_head jit_pool_head;
+	u8 jit_current_allocations;
+	u8 jit_current_allocations_per_bin[256];
+	struct list_head evict_list;
+	atomic_t evict_nents;
+	DEFINE_KBASE_SHRINKER reclaim;
+	struct list_head ext_res_meta_head;
+	atomic_t permanent_mapped_pages;
+	u32 num_fixed_allocs;
+	u32 num_fixable_allocs;
 	atomic_t prioritized;
 	u8 jit_max_allocations;
 	u8 trim_level;
@@ -1024,7 +1207,7 @@ struct kbase_context {
 	struct list_head kprcs_link;
 	struct list_head kctx_list_link;
 	u64 offslot_ts;
-	struct kbase_mmu_table_ctx mmu;
+	struct kbase_mmu_table mmu;
 	struct tagged_addr aliasing_sink_page;
 	u64 running_total_tiler_heap_nr_chunks;
 	u64 running_total_tiler_heap_memory;
@@ -1174,13 +1357,7 @@ static inline void mutex_destroy(struct mutex *m) { (void)m; }
 #ifndef pr_info
 #define pr_info(fmt, ...) do { (void)(fmt); } while (0)
 #endif
-enum kbase_mmu_op_type {
-	KBASE_MMU_OP_NONE = 0,
-	KBASE_MMU_OP_LOCK,
-	KBASE_MMU_OP_UNLOCK,
-	KBASE_MMU_OP_FLUSH_PT,
-	KBASE_MMU_OP_FLUSH_MEM,
-};
+/* enum kbase_mmu_op_type from upstream mmu/mali_kbase_mmu.h */
 #include <backend/gpu/mali_kbase_pm_defs.h>
 struct kbase_arbiter_vm_state { struct mutex vm_state_lock; };
 typedef int irqreturn_t;
@@ -1223,7 +1400,7 @@ struct task_struct {
 	unsigned int flags;
 	pid_t pid;
 	pid_t tgid;
-	void *mm;
+	struct mm_struct *mm;
 	char comm[16];
 };
 
@@ -1242,8 +1419,14 @@ static inline void msleep(unsigned int ms) { (void)ms; }
 
 
 struct memory_group_manager_device;
+enum memory_group_manager_import_type {
+	MEMORY_GROUP_MANAGER_IMPORT_TYPE_DMA_BUF = 0,
+};
 struct memory_group_manager_import_data {
-	int type;
+	enum memory_group_manager_import_type type;
+	union {
+		struct dma_buf *dma_buf;
+	} u;
 };
 struct memory_group_manager_ops {
 	struct page *(*mgm_alloc_page)(struct memory_group_manager_device *mgm_dev,
@@ -1270,16 +1453,11 @@ struct memory_group_manager_ops {
 };
 struct page *alloc_pages(gfp_t gfp_mask, unsigned int order);
 void __free_pages(struct page *page, unsigned int order);
-static inline vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *vma,
-					     unsigned long addr, unsigned long pfn,
-					     pgprot_t pgprot)
-{
-	(void)vma; (void)addr; (void)pfn; (void)pgprot;
-	return 0;
-}
+vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn, pgprot_t pgprot);
 struct memory_group_manager_device {
 	struct memory_group_manager_ops ops;
 	void *data;
+	struct module *owner;
 };
 
 struct kbase_mem_migrate {
@@ -1320,21 +1498,11 @@ static inline int dma_mapping_error(struct device *dev, dma_addr_t addr)
 	return addr == 0;
 }
 
-static inline void *kmap_atomic(struct page *p)
-{
-	return p ? p->va : NULL;
-}
+/* provided by linux/highmem.h */
 
-static inline void kunmap_atomic(void *addr)
-{
-	(void)addr;
-}
+/* provided by linux/highmem.h */
 
-static inline void clear_highpage(struct page *p)
-{
-	if (p && p->va)
-		memset(p->va, 0, PAGE_SIZE << p->order);
-}
+/* provided by linux/highmem.h */
 
 static inline void set_page_private(struct page *p, unsigned long priv)
 {
@@ -1451,7 +1619,12 @@ struct kbase_device {
 		atomic64_t progress_timeout;
 		bool firmware_hctl_core_pwr;
 		bool firmware_inited;
-		struct kbase_mmu_table_ctx mcu_mmu;
+		struct kbase_mmu_table mcu_mmu;
+		struct rw_semaphore mmu_sync_sem;
+		struct tagged_addr dummy_db_page;
+		struct file *db_filp;
+		struct mutex reg_lock;
+		struct { struct tagged_addr dummy_page; struct list_head list; struct file *filp; unsigned long file_offset; } user_reg;
 	} csf;
 	struct memory_group_manager_device *mgm_dev;
 	struct memory_group_manager_device default_mgm_dev;
@@ -1465,8 +1638,19 @@ struct kbase_device {
 	struct kbase_mem_pool pgd_mem_pool;
 	struct kbase_mem_pool_group_config *mem_pool_defaults;
 	spinlock_t gpu_mem_usage_lock;
+	size_t total_gpu_pages;
+	struct kbasep_mem_device memdev;
+	phys_addr_t reg_start;
+	const struct kbase_mmu_mode *mmu_mode;
+	struct rb_root dma_buf_root;
+	struct mutex dma_buf_lock;
+	struct kbase_mem_pool_group fw_mem_pools;
+	char devname[32];
+	bool mmu_page_migrate_in_progress;
 };
 
+#ifndef _KBASE_SHIM_DMA_SYNC_SINGLE_DEV
+#define _KBASE_SHIM_DMA_SYNC_SINGLE_DEV
 static inline void dma_sync_single_for_device(struct device *dev, dma_addr_t addr,
 					      size_t size, enum dma_data_direction dir)
 {
@@ -1478,6 +1662,7 @@ static inline void dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr,
 {
 	(void)dev; (void)addr; (void)size; (void)dir;
 }
+#endif /* _KBASE_SHIM_DMA_SYNC_SINGLE_DEV */
 
 #include <mali_kbase_hwconfig_features.h>
 #include <mali_kbase_hwconfig_issues.h>
@@ -1541,7 +1726,7 @@ static inline struct kbase_mem_phy_alloc *kbase_mem_phy_alloc_put(struct kbase_m
 {
 	return alloc;
 }
-#define KBASE_DEBUG_CODE(x) do { } while (0)
+
 #ifndef PFN_DOWN
 #define PFN_DOWN(x) ((x) >> PAGE_SHIFT)
 #endif
@@ -1551,10 +1736,10 @@ static inline struct kbase_mem_phy_alloc *kbase_mem_phy_alloc_put(struct kbase_m
 
 static inline int kbase_refcount_read(const kbase_refcount_t *r) { return atomic_read(r); }
 bool kbase_ctx_compat_mode(struct kbase_context *kctx);
-static inline int kbase_gpu_munmap(struct kbase_context *kctx, struct kbase_va_region *reg) { (void)kctx; (void)reg; return 0; }
-static inline int kbase_jit_evict(struct kbase_context *kctx) { (void)kctx; return -ENOMEM; }
-static inline void kbase_mem_evictable_unmake(struct kbase_mem_phy_alloc *alloc) { (void)alloc; }
-static inline bool kbase_sticky_resource_release_force(struct kbase_context *k, struct kbase_va_region *r, u64 g) { (void)k; (void)r; (void)g; return true; }
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* kbase_sticky_resource_release_force from lifted mali_kbase_mem.c */
 static inline void kbase_va_region_alloc_put(struct kbase_context *kctx, struct kbase_va_region *reg)
 {
 	(void)kctx; (void)reg;
@@ -1594,20 +1779,15 @@ static inline void kbase_ctx_flag_clear(struct kbase_context *kctx, enum kbase_c
 {
 	if (kctx) kctx->flags &= ~(unsigned long)flag;
 }
-static inline int kbase_mem_evictable_init(struct kbase_context *kctx) { (void)kctx; return 0; }
-static inline void kbase_mem_evictable_deinit(struct kbase_context *kctx) { (void)kctx; }
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
 int kbase_ctx_sched_init_ctx(struct kbase_context *kctx);
-static inline int kbase_mmu_init(struct kbase_device *kbdev, struct kbase_mmu_table_ctx *mmut, struct kbase_context *kctx, u32 group_id)
-{
-	(void)kbdev; (void)kctx;
-	if (mmut) { mmut->pgd = 0; mmut->group_id = (u8)group_id; }
-	return 0;
-}
-static inline void kbase_mmu_term(struct kbase_device *kbdev, struct kbase_mmu_table_ctx *mmut) { (void)kbdev; (void)mmut; }
-static inline int kbase_sticky_resource_init(struct kbase_context *kctx) { (void)kctx; return 0; }
-static inline void kbase_sticky_resource_term(struct kbase_context *kctx) { (void)kctx; }
-static inline int kbase_jit_init(struct kbase_context *kctx) { (void)kctx; return 0; }
-static inline void kbase_jit_term(struct kbase_context *kctx) { (void)kctx; }
+/* provided by lifted mmu/mali_kbase_mmu.c */
+/* provided by lifted mmu/mali_kbase_mmu.c */
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
 static inline int kbase_csf_ctx_init(struct kbase_context *kctx) { (void)kctx; return 0; }
 static inline void kbase_csf_ctx_term(struct kbase_context *kctx) { (void)kctx; }
 #include <mali_kbase_pm.h>
@@ -1646,11 +1826,11 @@ static inline void kbase_csf_scheduler_wakeup(struct kbase_device *kbdev) { (voi
 #ifndef kbase_csf_wait_event_killable_timeout
 #define kbase_csf_wait_event_killable_timeout(kbdev, wq, cond, timeout) ((void)(kbdev), (void)(wq), (cond) ? (long)(timeout) : 1L)
 #endif
-static inline void kbase_mmu_update(struct kbase_device *kbdev, struct kbase_mmu_table_ctx *mmut, int as_nr) { (void)kbdev; (void)mmut; (void)as_nr; }
-static inline void kbase_mmu_disable_as(struct kbase_device *kbdev, int as_nr) { (void)kbdev; (void)as_nr; }
+/* provided by lifted mmu/mali_kbase_mmu.c */
+/* provided by lifted mmu/mali_kbase_mmu.c */
 void kbase_ctx_sched_remove_ctx_nolock(struct kbase_context *kctx);
-static inline void kbase_gpu_vm_lock_with_pmode_sync(struct kbase_context *kctx) { (void)kctx; }
-static inline void kbase_gpu_vm_unlock_with_pmode_sync(struct kbase_context *kctx) { (void)kctx; }
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
 #ifndef wait_event
 #define wait_event(wq, cond) do { (void)(wq); (void)(cond); } while (0)
 #ifndef WQ_HIGHPRI
@@ -1701,13 +1881,10 @@ static inline void *vzalloc(size_t sz) { return calloc(1, sz); }
 static inline void vfree(const void *p) { free((void *)p); }
 #endif
 
-static inline void mmdrop(void *mm) { (void)mm; }
+/* mmdrop from linux/mm.h */
 static inline void kbase_timeline_post_kbase_context_create(struct kbase_context *kctx) { (void)kctx; }
 static inline void kbase_timeline_pre_kbase_context_destroy(struct kbase_context *kctx) { (void)kctx; }
-static inline u32 kbase_context_mmu_group_id_get(base_context_create_flags flags)
-{
-	return (u32)((flags & BASE_CONTEXT_MMU_GROUP_ID_MASK) >> BASE_CONTEXT_MMU_GROUP_ID_SHIFT);
-}
+/* kbase_context_mmu_group_id_get from upstream mmu/mali_kbase_mmu.h */
 static inline int bitmap_andnot(unsigned long *dst, const unsigned long *src1,
 				const unsigned long *src2, unsigned int nbits)
 {
@@ -1771,11 +1948,11 @@ static inline void kbase_mem_migrate_set_address_space_ops(struct kbase_device *
 #define __ClearPageMovable(p) do { (void)(p); } while (0)
 #define lock_page(p) do { (void)(p); } while (0)
 #define unlock_page(p) do { (void)(p); } while (0)
-#define get_page(p) do { (void)(p); } while (0)
-#define put_page(p) do { (void)(p); } while (0)
+/* get_page from linux/mm.h */
+/* put_page from linux/mm.h */
 #define get_file(f) do { (void)(f); } while (0)
 #define fput(f) do { (void)(f); } while (0)
-#define unmap_mapping_range(m, h, l, e) do { (void)(m); (void)(h); (void)(l); (void)(e); } while (0)
+/* unmap_mapping_range from linux/mm.h */
 #define sema_init(s, n) do { (void)(s); (void)(n); } while (0)
 #define down(s) do { (void)(s); } while (0)
 #define up(s) do { (void)(s); } while (0)
@@ -1805,19 +1982,11 @@ static inline struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned
 #define INIT_WORK(w, fn) do { (void)(w); (void)(fn); } while (0)
 #endif
 static inline bool is_partial(struct tagged_addr t) { (void)t; return false; }
-static inline bool kbase_is_large_pages_enabled(void) { return false; }
+/* provided by lifted mali_kbase_mem[_linux].c */
 #define static_branch_inc(key) do { (key)->enabled++; } while (0)
 #define static_branch_dec(key) do { if ((key)->enabled > 0) (key)->enabled--; } while (0)
-static inline int kbase_mmu_migrate_pgd_page(struct tagged_addr old_p, struct tagged_addr new_p, dma_addr_t old_dma, dma_addr_t new_dma)
-{
-	(void)old_p; (void)new_p; (void)old_dma; (void)new_dma;
-	return -EAGAIN;
-}
-static inline int kbase_mmu_migrate_data_page(struct tagged_addr old_p, struct tagged_addr new_p, dma_addr_t old_dma, dma_addr_t new_dma)
-{
-	(void)old_p; (void)new_p; (void)old_dma; (void)new_dma;
-	return -EAGAIN;
-}
+/* provided by lifted mmu/mali_kbase_mmu.c */
+/* provided by lifted mmu/mali_kbase_mmu.c */
 #endif
 
 
@@ -1840,52 +2009,12 @@ static inline size_t kbase_reg_current_backed_size(struct kbase_va_region *reg)
 {
 	return (reg && reg->gpu_alloc) ? reg->gpu_alloc->nents : 0;
 }
-static inline void kbase_mem_shrink_cpu_mapping(struct kbase_context *kctx,
-						struct kbase_va_region *reg,
-						u64 new_pages, u64 old_pages)
-{
-	(void)kctx; (void)reg; (void)new_pages; (void)old_pages;
-}
-static inline int kbase_mem_shrink_gpu_mapping(struct kbase_context *kctx,
-					       struct kbase_va_region *reg,
-					       u64 new_pages, u64 old_pages)
-{
-	(void)kctx; (void)reg; (void)new_pages; (void)old_pages;
-	return 0;
-}
-static inline int kbase_free_phy_pages_helper(struct kbase_mem_phy_alloc *alloc,
-					      size_t nr_pages_to_free)
-{
-	if (!alloc) return -EINVAL;
-	if (nr_pages_to_free > alloc->nents) nr_pages_to_free = alloc->nents;
-	alloc->nents -= nr_pages_to_free;
-	return 0;
-}
-static inline void kbase_set_phy_alloc_page_status(struct kbase_context *kctx,
-						   struct kbase_mem_phy_alloc *alloc,
-						   enum kbase_page_status status)
-{
-	(void)kctx; (void)alloc; (void)status;
-}
-static inline int kbase_sync_mem_regions(struct kbase_context *kctx,
-					 struct kbase_vmap_struct *map,
-					 int dest)
-{
-	(void)kctx; (void)map; (void)dest;
-	return 0;
-}
-static inline void *kbase_vmap_reg(struct kbase_context *kctx,
-				   struct kbase_va_region *reg,
-				   u64 gpu_addr, size_t size,
-				   unsigned long prot_request,
-				   struct kbase_vmap_struct *map,
-				   unsigned long flags)
-{
-	(void)reg;
-	void *p = kbase_vmap_prot(kctx, gpu_addr, size, prot_request, map);
-	if (p && map) { map->size = size; map->flags = flags; }
-	return p;
-}
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* kbase_sync_mem_regions from lifted mali_kbase_mem_linux.c */
+/* provided by lifted mali_kbase_mem[_linux].c */
 
 static inline int atomic_sub_return(int i, atomic_t *v)
 {
@@ -1952,12 +2081,7 @@ enum {
 #define KBASE_TLSTREAM_TL_KBASE_KCPUQUEUE_EXECUTE_CQS_SET_OPERATION(...) do { } while (0)
 #endif
 
-static inline unsigned long copy_to_user(void *to, const void *from, unsigned long n)
-{
-	if (!to || !from) return n;
-	memcpy(to, from, n);
-	return 0;
-}
+/* copy_to_user from linux/uaccess.h */
 static inline void *kmalloc_array(size_t n, size_t size, gfp_t flags)
 {
 	(void)flags;
@@ -1984,17 +2108,14 @@ static inline bool bitmap_full(const unsigned long *src, unsigned int nbits)
 	}
 	return true;
 }
-static inline void down_read(void *sem) { (void)sem; }
-static inline void up_read(void *sem) { (void)sem; }
-static inline void *kbase_mem_get_process_mmap_lock(void) { return NULL; }
+/* down_read provided by rw_semaphore */
+/* up_read provided by rw_semaphore */
+/* provided by lifted mali_kbase_mem[_linux].c */
 static inline bool kbase_mem_is_imported(enum kbase_memory_type type)
 {
 	return type == KBASE_MEM_TYPE_IMPORTED_UMM || type == KBASE_MEM_TYPE_IMPORTED_USER_BUF;
 }
-static inline int kbase_user_buf_from_empty_to_pinned(struct kbase_context *kctx, struct kbase_va_region *reg)
-{
-	(void)kctx; (void)reg; return 0;
-}
+/* provided by lifted mali_kbase_mem[_linux].c */
 static inline void __module_get(struct module *m) { (void)m; }
 static inline void kbase_timer_setup(struct timer_list *t, void (*cb)(struct timer_list *))
 {
@@ -2021,25 +2142,11 @@ static inline void kbase_csf_scheduler_enqueue_kcpuq_work(struct kbase_kcpu_comm
 {
 	if (q) kbase_csf_kcpu_queue_process(q, false);
 }
-static inline struct kbase_va_region *kbase_jit_allocate(struct kbase_context *kctx,
-	const struct base_jit_alloc_info *info, bool ignore_pressure_limit)
-{
-	(void)kctx; (void)info; (void)ignore_pressure_limit;
-	return NULL;
-}
-static inline void kbase_jit_free(struct kbase_context *kctx, struct kbase_va_region *reg)
-{
-	(void)kctx; (void)reg;
-}
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* provided by lifted mali_kbase_mem[_linux].c */
 int kbasep_jit_alloc_validate(struct kbase_context *kctx, struct base_jit_alloc_info *info);
-static inline void *kbase_sticky_resource_acquire(struct kbase_context *kctx, u64 gpu_addr, size_t *size)
-{
-	(void)kctx; (void)gpu_addr; (void)size; return NULL;
-}
-static inline bool kbase_sticky_resource_release(struct kbase_context *kctx, struct kbase_va_region *reg, u64 gpu_addr)
-{
-	(void)kctx; (void)reg; (void)gpu_addr; return true;
-}
+/* provided by lifted mali_kbase_mem[_linux].c */
+/* kbase_sticky_resource_release from lifted mali_kbase_mem.c */
 static inline u64 dma_fence_context_alloc(unsigned int num)
 {
 	static atomic64_t ctx = { 1 };
@@ -2152,7 +2259,7 @@ static inline void put_unused_fd(unsigned int fd) { (void)fd; }
 #include <mmu/mali_kbase_mmu_hw.h>
 #include <device/mali_kbase_device.h>
 static inline void kbase_debug_csf_fault_notify(struct kbase_device *kbdev, struct kbase_context *kctx, int type) { (void)kbdev; (void)kctx; (void)type; }
-static inline void kbase_mmu_disable(struct kbase_context *kctx) { (void)kctx; }
+/* provided by lifted mmu/mali_kbase_mmu.c */
 static inline void kbase_csf_ctx_handle_fault(struct kbase_context *kctx, struct kbase_fault *fault, bool handled) { (void)kctx; (void)fault; (void)handled; }
 static inline void kbase_csf_ctx_report_page_fault_for_active_groups(struct kbase_context *kctx, struct kbase_fault *fault) { (void)kctx; (void)fault; }
 /* provided by lifted mmu/mali_kbase_mmu_hw_direct.c */
@@ -2165,8 +2272,8 @@ struct kbase_context *kbase_ctx_sched_as_to_ctx_refcount(struct kbase_device *kb
 void kbase_ctx_sched_retain_ctx_refcount(struct kbase_context *kctx);
 void kbase_ctx_sched_release_ctx(struct kbase_context *kctx);
 void kbase_ctx_sched_release_ctx_lock(struct kbase_context *kctx);
-static inline void kbase_mmu_page_fault_worker(struct work_struct *data) { (void)data; }
-static inline void kbase_mmu_bus_fault_worker(struct work_struct *data) { (void)data; }
+/* provided by lifted mmu/mali_kbase_mmu.c */
+/* provided by lifted mmu/mali_kbase_mmu.c */
 #ifndef WQ_UNBOUND
 #define WQ_UNBOUND 1
 #endif
@@ -2255,17 +2362,311 @@ static inline u8 kbase_get_lock_region_min_size_log2(const struct kbase_gpu_prop
 #ifndef kbase_gpu_cache_flush_and_busy_wait
 
 #endif
-#ifndef mmu_register_updateable
-static inline bool mmu_register_updateable(struct kbase_device *kbdev)
-{
-	(void)kbdev;
-	return true;
-}
-#endif
+/* provided by lifted mmu/mali_kbase_mmu.c */
 #ifndef KBASE_TLSTREAM_AUX_MMU_COMMAND
 #define KBASE_TLSTREAM_AUX_MMU_COMMAND(...) do {} while (0)
 #define KBASE_TLSTREAM_TL_ATTRIB_AS_CONFIG(...) do {} while (0)
 #define KBASE_TLSTREAM_JD_AS_INFO(...) do {} while (0)
 #endif
+
+
+#ifndef GROWABLE_FLAGS_REQUIRED
+#define GROWABLE_FLAGS_REQUIRED (KBASE_REG_PF_GROW)
+#endif
+#ifndef BASEP_MEM_ACTIVE_JIT_ALLOC
+#define BASEP_MEM_ACTIVE_JIT_ALLOC KBASE_REG_ACTIVE_JIT_ALLOC
+#endif
+#ifndef BASEP_MEM_PERMANENT_KERNEL_MAPPING
+#define BASEP_MEM_PERMANENT_KERNEL_MAPPING KBASE_REG_PERMANENT_KERNEL_MAPPING
+#endif
+#ifndef BASEP_MEM_FIRST_FREE_FLAG
+#define BASEP_MEM_FIRST_FREE_FLAG ((base_mem_alloc_flags)1 << (63 - BASEP_MEM_FLAGS_NR_BITS))
+#endif
+#ifndef KBASE_REG_IMPORT_PAD
+#define KBASE_REG_IMPORT_PAD (1UL << 24)
+#endif
+#ifndef KBASE_MEM_PHY_ALLOC_ACCESSED_CACHED
+#define KBASE_MEM_PHY_ALLOC_ACCESSED_CACHED (1U << 0)
+#define KBASE_MEM_PHY_ALLOC_LARGE           (1U << 1)
+#endif
+#ifndef DEVNAME_SIZE
+#define DEVNAME_SIZE 32
+#endif
+#ifndef KBASE_FW_MEM_POOL_MAX_SIZE_KBDEV
+#define KBASE_FW_MEM_POOL_MAX_SIZE_KBDEV 16384U
+#endif
+struct kbase_sub_alloc {
+	struct list_head link;
+	struct page *page;
+	u8 group_id;
+	DECLARE_BITMAP(sub_pages, 16);
+};
+bool mmu_register_updateable(struct kbase_device *kbdev);
+void kbase_mmu_page_fault_worker(struct work_struct *data);
+void kbase_mmu_bus_fault_worker(struct work_struct *data);
+void kbase_mmu_disable_as(struct kbase_device *kbdev, int as_nr);
+void kbase_mmu_disable(struct kbase_context *kctx);
+void kbase_mmu_update(struct kbase_device *kbdev, struct kbase_mmu_table *mmut, int as_nr);
+int kbase_mmu_init(struct kbase_device *kbdev, struct kbase_mmu_table *mmut, struct kbase_context *kctx, int group_id);
+void kbase_mmu_term(struct kbase_device *kbdev, struct kbase_mmu_table *mmut);
+
+
+
+#ifndef KCTX_FORCE_SAME_VA
+#define KCTX_FORCE_SAME_VA (1UL << 12)
+#endif
+#ifndef KBASE_PERMANENTLY_MAPPED_MEM_LIMIT_PAGES
+#define KBASE_PERMANENTLY_MAPPED_MEM_LIMIT_PAGES 4096U
+#endif
+#ifndef CSF_HW_DOORBELL_PAGE_OFFSET
+#define CSF_HW_DOORBELL_PAGE_OFFSET 0x80000UL
+#define CSF_HW_DOORBELL_PAGE_SIZE   0x10000UL
+#endif
+#ifndef KBASE_MEM_GROUP_CSF_IO
+#define KBASE_MEM_GROUP_CSF_IO 0U
+#define KBASE_MEM_GROUP_CSF_FW 0U
+#endif
+enum kbase_sync_type {
+	KBASE_SYNC_TO_CPU = 0,
+	KBASE_SYNC_TO_DEVICE = 1,
+};
+
+/* Lifted mali_kbase_mem.c / mali_kbase_mem_linux.c / mmu/mali_kbase_mmu.c prototypes */
+void kbase_gpu_vm_lock(struct kbase_context *kctx);
+void kbase_gpu_vm_unlock(struct kbase_context *kctx);
+void kbase_gpu_vm_lock_with_pmode_sync(struct kbase_context *kctx);
+void kbase_gpu_vm_unlock_with_pmode_sync(struct kbase_context *kctx);
+int kbase_gpu_munmap(struct kbase_context *kctx, struct kbase_va_region *reg);
+bool kbase_is_large_pages_enabled(void);
+int kbase_free_phy_pages_helper(struct kbase_mem_phy_alloc *alloc, size_t nr_pages_to_free);
+void kbase_set_phy_alloc_page_status(struct kbase_context *kctx, struct kbase_mem_phy_alloc *alloc, enum kbase_page_status status);
+int kbase_jit_init(struct kbase_context *kctx);
+void kbase_jit_term(struct kbase_context *kctx);
+struct kbase_va_region *kbase_jit_allocate(struct kbase_context *kctx, const struct base_jit_alloc_info *info, bool ignore_pressure_limit);
+void kbase_jit_free(struct kbase_context *kctx, struct kbase_va_region *reg);
+bool kbase_jit_evict(struct kbase_context *kctx);
+int kbase_sticky_resource_init(struct kbase_context *kctx);
+void kbase_sticky_resource_term(struct kbase_context *kctx);
+struct kbase_ctx_ext_res_meta *kbase_sticky_resource_acquire(struct kbase_context *kctx, u64 gpu_addr, struct mm_struct *locked_mm);
+bool kbase_sticky_resource_release(struct kbase_context *kctx, struct kbase_ctx_ext_res_meta *meta, u64 gpu_addr);
+bool kbase_sticky_resource_release_force(struct kbase_context *kctx, struct kbase_ctx_ext_res_meta *meta, u64 gpu_addr);
+int kbase_user_buf_from_empty_to_pinned(struct kbase_context *kctx, struct kbase_va_region *reg);
+int kbase_mem_evictable_init(struct kbase_context *kctx);
+void kbase_mem_evictable_deinit(struct kbase_context *kctx);
+bool kbase_mem_evictable_unmake(struct kbase_mem_phy_alloc *alloc);
+void kbase_mem_shrink_cpu_mapping(struct kbase_context *kctx, struct kbase_va_region *reg, u64 new_pages, u64 old_pages);
+int kbase_mem_shrink_gpu_mapping(struct kbase_context *kctx, struct kbase_va_region *reg, u64 new_pages, u64 old_pages);
+
+extern const struct vm_operations_struct kbase_vm_ops;
+
+#ifndef BASEP_MEM_WRITE_ALLOC_PAGES_HANDLE
+#define BASEP_MEM_WRITE_ALLOC_PAGES_HANDLE      (1ULL << 12)
+#endif
+#ifndef BASE_MEM_MMU_DUMP_HANDLE
+#define BASE_MEM_MMU_DUMP_HANDLE                (2ULL << 12)
+#endif
+#ifndef BASEP_MEM_CSF_USER_REG_PAGE_HANDLE
+#define BASEP_MEM_CSF_USER_REG_PAGE_HANDLE      (4ULL << 12)
+#endif
+#ifndef BASEP_MEM_CSF_USER_IO_PAGES_HANDLE
+#define BASEP_MEM_CSF_USER_IO_PAGES_HANDLE      (5ULL << 12)
+#endif
+#ifndef BASE_MEM_COOKIE_BASE
+#define BASE_MEM_COOKIE_BASE                    (64ULL << 12)
+#endif
+#ifndef BASE_MEM_FIRST_FREE_ADDRESS
+#define BASE_MEM_FIRST_FREE_ADDRESS             (128ULL << 12)
+#endif
+
+#undef LOCAL_PAGE_SHIFT
+#define LOCAL_PAGE_SHIFT PAGE_SHIFT
+#include <mali_kbase_mem_linux.h>
+
+#include <linux/highmem.h>
+#include <linux/mm.h>
+#include <linux/uaccess.h>
+#include <mali_linux_trace.h>
+
+#ifndef BUG_ON
+#define BUG_ON(cond) do { (void)(cond); } while (0)
+#endif
+#ifndef PAGE_ALIGN
+#define PAGE_ALIGN(addr) (((addr) + PAGE_SIZE - 1UL) & ~(PAGE_SIZE - 1UL))
+#endif
+#ifndef compiletime_assert
+#define compiletime_assert(cond, msg) do { (void)(cond); (void)(msg); } while (0)
+#endif
+#ifndef pr_debug
+#define pr_debug(fmt, ...) do { (void)(fmt); } while (0)
+#endif
+#ifndef pgprot_device
+#define pgprot_device(prot) (prot)
+#endif
+#ifndef in_atomic
+#define in_atomic() (0)
+#endif
+#ifndef cache_line_size
+#define cache_line_size() (64U)
+#endif
+#ifndef IS_PAGE_MOVABLE
+#define IS_PAGE_MOVABLE(status) (0)
+#define PAGE_ISOLATE_SET(status, val) ((status) | ((val) ? 0x80U : 0U))
+#define PAGE_MOVABLE_CLEAR(status) (status)
+#endif
+#ifndef index_in_large_page
+#define index_in_large_page(t) ((as_phys_addr_t(t) >> PAGE_SHIFT) & (NUM_PAGES_IN_2MB_LARGE_PAGE - 1U))
+#endif
+#ifndef kmalloc
+static inline void *kmalloc(size_t size, gfp_t flags) { (void)flags; return malloc(size ? size : 1); }
+#endif
+#include <linux/vmalloc.h>
+static inline void atomic64_dec(atomic64_t *v) { __atomic_sub_fetch(&v->counter, 1, __ATOMIC_SEQ_CST); }
+static inline void atomic_long_add(long i, atomic_long_t *v) { __atomic_add_fetch(&v->counter, i, __ATOMIC_SEQ_CST); }
+static inline void downgrade_write(struct rw_semaphore *sem) { (void)sem; }
+static inline void list_move_tail(struct list_head *list, struct list_head *head)
+{
+	list_del(list);
+	list_add_tail(list, head);
+}
+static inline void __vm_flags_mod(struct vm_area_struct *vma, vm_flags_t set, vm_flags_t clear)
+{
+	if (vma) {
+		vma->vm_flags |= set;
+		vma->vm_flags &= ~clear;
+	}
+}
+static inline bool flush_work(struct work_struct *work) { (void)work; return false; }
+static inline void flush_workqueue(struct workqueue_struct *wq) { (void)wq; }
+static inline dma_addr_t kbase_dma_addr_from_tagged(struct tagged_addr t)
+{
+	return (dma_addr_t)as_phys_addr_t(t);
+}
+static inline u8 kbase_mem_group_id_get(base_mem_alloc_flags flags)
+{
+	return (u8)((flags >> 22) & 0xFU);
+}
+static inline bool kbase_device_is_cpu_coherent(struct kbase_device *kbdev)
+{
+	return kbdev ? (kbdev->system_coherency == COHERENCY_ACE) : false;
+}
+static inline bool mali_kbase_supports_cap(unsigned long api_version, unsigned int cap)
+{
+	(void)api_version; (void)cap;
+	return true;
+}
+static inline bool kbase_import_size_is_valid(struct kbase_context *kctx, u64 size)
+{
+	(void)kctx;
+	return size > 0 && size <= (1ULL << 40);
+}
+static inline bool kbase_alias_size_is_valid(u64 stride, u64 nents)
+{
+	return stride > 0 && nents > 0 && (stride * nents) <= (1ULL << 36);
+}
+static inline struct kbase_mem_phy_alloc *kbase_mem_phy_alloc_get(struct kbase_mem_phy_alloc *alloc)
+{
+	if (alloc)
+		atomic_inc(&alloc->kref);
+	return alloc;
+}
+static inline struct kbase_mem_phy_alloc *kbase_mem_phy_alloc_gpu_mapped(struct kbase_mem_phy_alloc *alloc)
+{
+	if (alloc)
+		atomic64_inc(&alloc->gpu_mappings);
+	return alloc;
+}
+static inline void kbase_mem_phy_alloc_gpu_unmapped(struct kbase_mem_phy_alloc *alloc)
+{
+	if (alloc)
+		atomic64_dec(&alloc->gpu_mappings);
+}
+static inline struct kbase_mem_phy_alloc *kbase_mem_phy_alloc_kernel_mapped(struct kbase_mem_phy_alloc *alloc)
+{
+	if (alloc)
+		atomic_inc(&alloc->kernel_mappings);
+	return alloc;
+}
+static inline void kbase_mem_phy_alloc_kernel_unmapped(struct kbase_mem_phy_alloc *alloc)
+{
+	if (alloc)
+		atomic_dec(&alloc->kernel_mappings);
+}
+static inline struct kbase_va_region *kbase_va_region_alloc_get(struct kbase_context *kctx, struct kbase_va_region *reg)
+{
+	(void)kctx;
+	if (reg)
+		atomic_inc(&reg->va_refcnt);
+	return reg;
+}
+static inline void kbase_process_page_usage_inc(struct kbase_context *kctx, int pages)
+{
+	if (kctx)
+		__atomic_add_fetch(&kctx->used_pages.counter, pages, __ATOMIC_SEQ_CST);
+}
+static inline void kbase_process_page_usage_dec(struct kbase_context *kctx, int pages)
+{
+	if (kctx)
+		__atomic_sub_fetch(&kctx->used_pages.counter, pages, __ATOMIC_SEQ_CST);
+}
+struct kbase_mem_phy_alloc *kbase_alloc_create(struct kbase_context *kctx, size_t nr_pages,
+					       enum kbase_memory_type type, int group_id);
+int kbase_reg_prepare_native(struct kbase_va_region *reg, struct kbase_context *kctx, int group_id);
+void kbase_add_dma_buf_usage(struct kbase_context *kctx, struct kbase_mem_phy_alloc *alloc);
+void kbase_remove_dma_buf_usage(struct kbase_context *kctx, struct kbase_mem_phy_alloc *alloc);
+bool kbase_csf_scheduler_delegate_imported_buf_alloc_free(struct kbase_mem_phy_alloc *alloc);
+int kbase_csf_alloc_command_stream_user_pages(struct kbase_context *kctx, struct kbase_queue *queue);
+void kbase_csf_queue_unbind(struct kbase_queue *queue, bool process_exit);
+void kbase_csf_queue_unbind_stopped(struct kbase_queue *queue);
+void kbase_link_event_mem_page(struct kbase_context *kctx, struct kbase_va_region *reg);
+long kbase_get_user_pages(unsigned long start, unsigned long nr_pages, unsigned int gup_flags,
+			  struct page **pages, struct vm_area_struct **vmas);
+long kbase_pin_user_pages_remote(struct task_struct *tsk, struct mm_struct *mm, unsigned long start,
+				 unsigned long nr_pages, unsigned int gup_flags, struct page **pages,
+				 struct vm_area_struct **vmas, int *locked);
+void kbase_unpin_user_buf_page(struct page *page);
+struct vm_area_struct *find_vma_intersection(struct mm_struct *mm, unsigned long start_addr, unsigned long end_addr);
+dma_addr_t dma_map_page_attrs(struct device *dev, struct page *page, size_t offset, size_t size,
+			      enum dma_data_direction dir, unsigned long attrs);
+void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t size,
+			  enum dma_data_direction dir, unsigned long attrs);
+
+
+static inline unsigned int bitmap_weight(const unsigned long *src, unsigned int nbits)
+{
+	unsigned int w = 0, i;
+	for (i = 0; i < nbits; i++) {
+		if (test_bit(i, src))
+			w++;
+	}
+	return w;
+}
+static inline unsigned long find_next_zero_bit(const unsigned long *addr,
+					       unsigned long size, unsigned long offset)
+{
+	unsigned long i;
+	for (i = offset; i < size; i++) {
+		if (!test_bit((unsigned int)i, addr))
+			return i;
+	}
+	return size;
+}
+static inline char *strstrip(char *str)
+{
+	size_t len;
+	if (!str) return str;
+	while (*str == ' ' || *str == '\t' || *str == '\n' || *str == '\r')
+		str++;
+	len = strlen(str);
+	while (len > 0 && (str[len - 1] == ' ' || str[len - 1] == '\t' ||
+			   str[len - 1] == '\n' || str[len - 1] == '\r'))
+		str[--len] = '\0';
+	return str;
+}
+static inline int remap_vmalloc_range(struct vm_area_struct *vma, void *addr, unsigned long pgoff)
+{
+	(void)vma; (void)addr; (void)pgoff;
+	return 0;
+}
+void kbase_mem_pool_free_lite_defer(struct kbase_mem_pool *pool, struct page *p, bool dirty);
 
 #endif /* _MALI_KBASE_UKSHIM_H_ */
