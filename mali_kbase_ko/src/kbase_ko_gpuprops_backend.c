@@ -190,8 +190,8 @@ void *kbase_ko_kbdev_create(void)
 	INIT_LIST_HEAD(&kbdev->csf.firmware_timeline_metadata);
 	INIT_LIST_HEAD(&kbdev->csf.firmware_trace_buffers.list);
 	mutex_init(&kbdev->fw_load_lock);
-	mutex_init(&kbdev->csf.scheduler.lock);
-	spin_lock_init(&kbdev->csf.scheduler.interrupt_lock);
+	kbdev->csf.scheduler.csg_slots = kbdev->csf.scheduler.csg_slots_storage;
+	(void)kbase_csf_scheduler_early_init(kbdev);
 	kbase_csf_fw_io_init(&kbdev->csf.fw_io, kbdev);
 	{
 		const u32 num_groups = 4;
@@ -381,8 +381,7 @@ void __free_pages(struct page *p, unsigned int order)
 }
 
 
-void kbase_csf_scheduler_pages_defer_ctrl_add_pool(struct kbase_mem_pool *pool) { (void)pool; }
-void kbase_csf_scheduler_pages_defer_ctrl_drop_pool(struct kbase_mem_pool *pool, bool from_defer_ctrl) { (void)pool; (void)from_defer_ctrl; }
+/* M4b: kbase_csf_scheduler_pages_defer_ctrl_add/drop_pool now provided by lifted csf/mali_kbase_csf_scheduler.c. */
 u32 kbase_csf_scheduler_get_protm_seq_num(struct kbase_device *kbdev) { (void)kbdev; return 0; }
 bool is_csf_scheduler_protm_seq_completed(struct kbase_device *kbdev, u32 seq_num) { (void)kbdev; (void)seq_num; return true; }
 bool kbase_mem_is_pmode_deferral_required(struct kbase_device *kbdev) { (void)kbdev; return false; }

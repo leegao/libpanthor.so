@@ -8,21 +8,9 @@
 #define GLB_PROGRESS_TIMER_TIMEOUT_MAX 0xFFFFFFFFULL
 #endif
 
-static inline void kbase_device_set_timeout(struct kbase_device *kbdev,
-					    enum kbase_timeout_selector selector,
-					    u64 timeout_cycles, u32 cycle_multiplier)
-{
-	(void)kbdev;
-	(void)selector;
-	(void)timeout_cycles;
-	(void)cycle_multiplier;
-}
+/* kbase_device_set_timeout now provided by lifted device/mali_kbase_device.c */
 
-static inline int kbase_csf_scheduler_killable_wait_mcu_active(struct kbase_device *kbdev)
-{
-	(void)kbdev;
-	return 0;
-}
+int kbase_csf_scheduler_killable_wait_mcu_active(struct kbase_device *kbdev);
 
 /* Provided by lifted csf/mali_kbase_csf_firmware_no_mali.c */
 void kbase_csf_read_firmware_memory(struct kbase_device *kbdev, u32 gpu_addr, u32 *value);

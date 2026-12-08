@@ -73,6 +73,11 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_log.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_trace_buffer.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_debug_csf_fault.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_scheduler.c
+    kernel_subset/drivers/gpu/arm/midgard/device/mali_kbase_device.c
+    kernel_subset/drivers/gpu/arm/midgard/device/backend/mali_kbase_device_csf.c
+    kernel_subset/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
     src/kbase_ko_shim_runtime.c
     src/kbase_ko_gpuprops_backend.c
 )
@@ -222,3 +227,14 @@ target_include_directories(test_v30_csf_fw_reset_lifted PRIVATE
 target_compile_options(test_v30_csf_fw_reset_lifted PRIVATE
     -include ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/linux/kconfig.h)
 add_test(NAME test_v30_csf_fw_reset_lifted COMMAND test_v30_csf_fw_reset_lifted)
+add_executable(test_v31_csf_m4b_m5_lifted tests/test_v31_csf_m4b_m5_lifted.c)
+target_link_libraries(test_v31_csf_m4b_m5_lifted PRIVATE mali_kbase_ko pthread dl)
+target_include_directories(test_v31_csf_m4b_m5_lifted PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include
+)
+target_compile_options(test_v31_csf_m4b_m5_lifted PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/linux/kconfig.h)
+add_test(NAME test_v31_csf_m4b_m5_lifted COMMAND test_v31_csf_m4b_m5_lifted)

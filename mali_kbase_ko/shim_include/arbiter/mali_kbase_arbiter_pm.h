@@ -12,6 +12,6 @@ static inline int kbase_arbiter_pm_ctx_active_handle_suspend(struct kbase_device
 static inline void kbase_arbiter_pm_vm_event(struct kbase_device *kbdev, u32 evt) { (void)kbdev; (void)evt; }
 static inline void kbase_arbiter_pm_vm_stopped(struct kbase_device *kbdev) { (void)kbdev; }
 static inline void kbase_arbiter_pm_release_interrupts(struct kbase_device *kbdev) { (void)kbdev; }
-static inline void kbase_arbiter_pm_install_interrupts(struct kbase_device *kbdev) { (void)kbdev; }
+static inline int kbase_arbiter_pm_install_interrupts(struct kbase_device *kbdev) { (void)kbdev; return 0; }
 void kbase_backend_invalidate_gpu_timestamp_offset(struct kbase_device *kbdev);
 #endif

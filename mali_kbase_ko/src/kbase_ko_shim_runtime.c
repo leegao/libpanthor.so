@@ -66,10 +66,7 @@ void gpu_model_prfcnt_dump_request(u32 *sample_buf, struct gpu_model_prfcnt_en e
 		memset(sample_buf, 0, KBASE_DUMMY_MODEL_MAX_SAMPLE_SIZE);
 }
 
-void kbase_csf_glb_fatal_worker(struct work_struct *data)
-{
-	(void)data;
-}
+/* kbase_csf_glb_fatal_worker() is provided by lifted csf/mali_kbase_csf.c */
 
 uint64_t kbase_ko_shim_doorbell_count(void)
 {
@@ -1144,30 +1141,320 @@ void kbase_remove_dma_buf_usage(struct kbase_context *kctx, struct kbase_mem_phy
 	(void)kctx; (void)alloc;
 }
 
-bool kbase_csf_scheduler_delegate_imported_buf_alloc_free(struct kbase_mem_phy_alloc *alloc)
-{
-	(void)alloc;
-	return false;
-}
-
-int kbase_csf_alloc_command_stream_user_pages(struct kbase_context *kctx, struct kbase_queue *queue)
-{
-	(void)kctx; (void)queue;
-	return 0;
-}
-
-void kbase_csf_queue_unbind(struct kbase_queue *queue, bool process_exit)
-{
-	(void)queue; (void)process_exit;
-}
-
-void kbase_csf_queue_unbind_stopped(struct kbase_queue *queue)
-{
-	(void)queue;
-}
+/* M4b: kbase_csf_scheduler_delegate_imported_buf_alloc_free, kbase_csf_alloc_command_stream_user_pages, kbase_csf_queue_unbind, kbase_csf_queue_unbind_stopped now provided by lifted csf/mali_kbase_csf.c and csf/mali_kbase_csf_scheduler.c. */
 
 void kbase_link_event_mem_page(struct kbase_context *kctx, struct kbase_va_region *reg)
 {
 	if (kctx && reg)
 		list_add(&reg->link, &kctx->csf.event_pages_head);
 }
+
+/* M4b runtime support for lifted csf/mali_kbase_csf.c and csf/mali_kbase_csf_scheduler.c. */
+extern const u8 kbasep_csf_relative_to_queue_group_priority[];
+extern const u8 kbasep_csf_queue_group_priority_to_relative[];
+
+u8 kbase_csf_priority_relative_to_queue_group_priority(u8 priority)
+{
+	if (priority >= KBASE_QUEUE_GROUP_PRIORITY_COUNT)
+		priority = KBASE_QUEUE_GROUP_PRIORITY_LOW;
+	return kbasep_csf_relative_to_queue_group_priority[priority];
+}
+
+u8 kbase_csf_priority_queue_group_priority_to_relative(u8 priority)
+{
+	if (priority >= BASE_QUEUE_GROUP_PRIORITY_COUNT)
+		priority = BASE_QUEUE_GROUP_PRIORITY_LOW;
+	return kbasep_csf_queue_group_priority_to_relative[priority];
+}
+
+bool kbase_csf_firmware_mcu_halted(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+	return true;
+}
+
+u32 kbase_csf_interface_version(u32 major, u32 minor, u32 patch)
+{
+	return ((major << 24) | (minor << 16) | (patch << 0));
+}
+
+bool kbase_csf_scheduler_timer_is_enabled(struct kbase_device *kbdev)
+{
+	return kbdev ? (atomic_read(&kbdev->csf.scheduler.timer_enabled) != 0) : false;
+}
+
+bool kbase_csf_scheduler_protected_mode_in_use(struct kbase_device *kbdev)
+{
+	return kbdev ? (kbdev->csf.scheduler.active_protm_grp != NULL) : false;
+}
+
+bool bitmap_equal(const unsigned long *src1, const unsigned long *src2, unsigned int nbits)
+{
+	unsigned int k, lim = nbits / BITS_PER_LONG;
+	for (k = 0; k < lim; k++) {
+		if (src1[k] != src2[k])
+			return false;
+	}
+	if (nbits % BITS_PER_LONG) {
+		unsigned long mask = (1UL << (nbits % BITS_PER_LONG)) - 1UL;
+		if ((src1[lim] ^ src2[lim]) & mask)
+			return false;
+	}
+	return true;
+}
+
+bool kbase_csf_scheduler_all_csgs_idle(struct kbase_device *kbdev)
+{
+	if (!kbdev)
+		return true;
+	return bitmap_equal(kbdev->csf.scheduler.csg_slots_idle_mask,
+			    kbdev->csf.scheduler.csg_inuse_bitmap,
+			    kbdev->csf.global_iface.group_num);
+}
+
+void kbase_csf_scheduler_invoke_tick(struct kbase_device *kbdev)
+{
+	if (!kbdev)
+		return;
+	if (atomic_cmpxchg(&kbdev->csf.scheduler.pending_tick_work, 0, 1) == 0)
+		complete(&kbdev->csf.scheduler.kthread_signal);
+}
+
+void kbase_csf_scheduler_invoke_tock(struct kbase_device *kbdev)
+{
+	if (!kbdev)
+		return;
+	if (atomic_cmpxchg(&kbdev->csf.scheduler.pending_tock_work, 0, 1) == 0)
+		complete(&kbdev->csf.scheduler.kthread_signal);
+}
+
+void kbase_csf_scheduler_append_protm_flag(struct kbase_device *kbdev, u8 flag)
+{
+	if (!kbdev)
+		return;
+	int id = atomic_read(&kbdev->csf.scheduler.pages_defer_ctrl.protm_event_id);
+	atomic_set(&kbdev->csf.scheduler.pages_defer_ctrl.protm_event_id, id | (flag & 0x3));
+}
+
+void kbase_csf_scheduler_complete_protm_event(struct kbase_device *kbdev)
+{
+	if (!kbdev)
+		return;
+	int id = atomic_read(&kbdev->csf.scheduler.pages_defer_ctrl.protm_event_id);
+	int seq = ((id >> 2) + 1) & 0x3FFFFFFF;
+	atomic_set(&kbdev->csf.scheduler.pages_defer_ctrl.protm_event_id, seq << 2);
+}
+
+void bitmap_fill(unsigned long *dst, unsigned int nbits)
+{
+	unsigned int len = BITS_TO_LONGS(nbits) * sizeof(unsigned long);
+	memset(dst, 0xff, len);
+}
+
+void bitmap_or(unsigned long *dst, const unsigned long *src1,
+	       const unsigned long *src2, unsigned int nbits)
+{
+	unsigned int k, lim = BITS_TO_LONGS(nbits);
+	for (k = 0; k < lim; k++)
+		dst[k] = src1[k] | src2[k];
+}
+
+void bitmap_complement(unsigned long *dst, const unsigned long *src,
+		       unsigned int nbits)
+{
+	unsigned int k, lim = BITS_TO_LONGS(nbits);
+	for (k = 0; k < lim; k++)
+		dst[k] = ~src[k];
+}
+
+int fls(unsigned int x)
+{
+	return x ? (32 - __builtin_clz(x)) : 0;
+}
+
+unsigned int jiffies_to_msecs(const unsigned long j)
+{
+	return (unsigned int)j;
+}
+
+s64 ktime_ms_delta(const ktime_t later, const ktime_t earlier)
+{
+	return (s64)((later - earlier) / 1000000LL);
+}
+
+void reinit_completion(struct completion *x)
+{
+	if (x)
+		x->done = 0;
+}
+
+int wait_for_completion_interruptible(struct completion *x)
+{
+	(void)x;
+	return 0;
+}
+
+bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork,
+			unsigned long delay)
+{
+	(void)wq;
+	(void)dwork;
+	(void)delay;
+	return true;
+}
+
+struct task_struct *kthread_run(int (*threadfn)(void *data), void *data,
+				const char *namefmt, ...)
+{
+	(void)threadfn;
+	(void)data;
+	(void)namefmt;
+	static struct task_struct dummy_kthread;
+	return &dummy_kthread;
+}
+
+int kthread_stop(struct task_struct *k)
+{
+	(void)k;
+	return 0;
+}
+
+struct file *shmem_file_setup(const char *name, loff_t size, unsigned long flags)
+{
+	(void)name;
+	(void)size;
+	(void)flags;
+	struct file *f = (struct file *)calloc(1, sizeof(*f));
+	return f ? f : ERR_PTR(-ENOMEM);
+}
+
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_CSG_IDLE(struct kbase_device *kbdev, void *a, u32 b) { (void)kbdev; (void)a; (void)b; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_DEPROGRAM_CSG(struct kbase_device *kbdev, void *a, u32 b) { (void)kbdev; (void)a; (void)b; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_HALTING_CSG(struct kbase_device *kbdev, void *a, u32 b) { (void)kbdev; (void)a; (void)b; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_PROGRAM_CSG(struct kbase_device *kbdev, void *a, u32 b, u32 c, u32 d) { (void)kbdev; (void)a; (void)b; (void)c; (void)d; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_PROTM_ENTER_CSG(struct kbase_device *kbdev, void *a, u32 b) { (void)kbdev; (void)a; (void)b; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_SUSPEND_CSG(struct kbase_device *kbdev, void *a, u32 b) { (void)kbdev; (void)a; (void)b; }
+void KBASE_TLSTREAM_TL_KBASE_GPUCMDQUEUE_KICK(struct kbase_device *kbdev, void *a, u64 b) { (void)kbdev; (void)a; (void)b; }
+
+void kbase_hwcnt_backend_csf_on_prfcnt_disable(void *info) { (void)info; }
+void kbase_hwcnt_backend_csf_on_prfcnt_enable(void *info) { (void)info; }
+void kbase_hwcnt_backend_csf_on_prfcnt_overflow(void *info) { (void)info; }
+void kbase_hwcnt_backend_csf_on_prfcnt_sample(void *info) { (void)info; }
+void kbase_hwcnt_backend_csf_on_prfcnt_threshold(void *info) { (void)info; }
+void kbase_hwcnt_backend_csf_protm_entered(void *info) { (void)info; }
+void kbase_ipa_control_protm_entered(struct kbase_device *kbdev) { (void)kbdev; }
+void kbase_ipa_protection_mode_switch_event(struct kbase_device *kbdev) { (void)kbdev; }
+
+/* M5 runtime support for lifted device/mali_kbase_device.c, device/backend/mali_kbase_device_csf.c, and mali_kbase_core_linux.c. */
+
+u64 DMA_BIT_MASK(int n) { return (n >= 64) ? ~0ULL : ((1ULL << n) - 1ULL); }
+int dma_set_max_seg_size(struct device *dev, unsigned int size) { (void)dev; (void)size; return 0; }
+bool __clk_is_enabled(struct clk *clk) { (void)clk; return true; }
+void clk_put(struct clk *clk) { (void)clk; }
+const char *dev_name(const struct device *dev) { (void)dev; return "mali0"; }
+struct device *get_device(struct device *dev) { return dev; }
+void put_device(struct device *dev) { (void)dev; }
+unsigned int iminor(const struct inode *inode) { (void)inode; return 0; }
+void *irq_get_irq_data(unsigned int irq) { (void)irq; return NULL; }
+u32 irqd_get_trigger_type(void *d) { (void)d; return 0; }
+void sema_init(struct semaphore *sem, int val) { (void)sem; (void)val; }
+void down(struct semaphore *sem) { (void)sem; }
+void up(struct semaphore *sem) { (void)sem; }
+void poll_wait(struct file *filp, wait_queue_head_t *wait_address, poll_table *p) { (void)filp; (void)wait_address; (void)p; }
+int register_oom_notifier(struct notifier_block *nb) { (void)nb; return 0; }
+int unregister_oom_notifier(struct notifier_block *nb) { (void)nb; return 0; }
+int sysfs_create_group(void *kobj, const struct attribute_group *grp) { (void)kobj; (void)grp; return 0; }
+void sysfs_remove_group(void *kobj, const struct attribute_group *grp) { (void)kobj; (void)grp; }
+struct platform_device *to_platform_device(struct device *dev) { (void)dev; return NULL; }
+struct resource *platform_get_resource(struct platform_device *pdev, unsigned int type, unsigned int num) { (void)pdev; (void)type; (void)num; return NULL; }
+u64 resource_size(const struct resource *res) { return res ? (res->end - res->start + 1ULL) : 0ULL; }
+void *request_mem_region(u64 start, u64 n, const char *name) { (void)start; (void)n; (void)name; return (void *)1; }
+void release_mem_region(u64 start, u64 n) { (void)start; (void)n; }
+void *mali_ioremap(u64 offset, size_t size) { (void)offset; (void)size; return NULL; }
+void mali_iounmap(void *addr) { (void)addr; }
+
+void kbase_arbiter_pm_early_term(struct kbase_device *kbdev) { (void)kbdev; }
+unsigned long kbase_context_get_unmapped_area(struct file *filp, unsigned long addr, unsigned long len, unsigned long pgoff, unsigned long flags)
+{
+	(void)filp; (void)addr; (void)len; (void)pgoff; (void)flags;
+	return 0;
+}
+int kbase_csf_debugfs_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+int kbase_csf_fence_timer_debugfs_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+void kbase_csf_fence_timer_debugfs_term(struct kbase_device *kbdev) { (void)kbdev; }
+void kbase_debug_assert_register_hook(kbase_debug_assert_hook *func, void *param) { (void)func; (void)param; }
+int kbase_device_debugfs_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+void kbase_device_debugfs_term(struct kbase_device *kbdev) { (void)kbdev; }
+int kbase_gpu_device_create(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+void kbase_gpu_device_destroy(struct kbase_device *kbdev) { (void)kbdev; }
+
+int kbase_hwcnt_backend_csf_create(void *if_fw, u32 ring_buf_cnt, void *watchdog, void *out) { (void)if_fw; (void)ring_buf_cnt; (void)watchdog; (void)out; return 0; }
+void kbase_hwcnt_backend_csf_destroy(void *iface) { (void)iface; }
+int kbase_hwcnt_backend_csf_if_fw_create(struct kbase_device *kbdev, void *out) { (void)kbdev; (void)out; return 0; }
+void kbase_hwcnt_backend_csf_if_fw_destroy(void *if_fw) { (void)if_fw; }
+int kbase_hwcnt_backend_csf_metadata_init(void *iface) { (void)iface; return 0; }
+void kbase_hwcnt_backend_csf_metadata_term(void *iface) { (void)iface; }
+void kbase_hwcnt_backend_csf_ring_buf_term(void *iface) { (void)iface; }
+int kbase_hwcnt_context_init(void *iface, void **out) { (void)iface; if (out) *out = NULL; return 0; }
+void kbase_hwcnt_context_term(void *hctx) { (void)hctx; }
+int kbase_hwcnt_virtualizer_init(void *hctx, u64 threshold_ns, void **out) { (void)hctx; (void)threshold_ns; if (out) *out = NULL; return 0; }
+void kbase_hwcnt_virtualizer_term(void *hvirt) { (void)hvirt; }
+int kbase_hwcnt_watchdog_if_timer_create(void *out) { (void)out; return 0; }
+void kbase_hwcnt_watchdog_if_timer_destroy(void *w) { (void)w; }
+
+int kbase_install_interrupts(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+void kbase_release_interrupts(struct kbase_device *kbdev) { (void)kbdev; }
+int kbase_ipa_control_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+void kbase_ipa_control_term(struct kbase_device *kbdev) { (void)kbdev; }
+int kbase_kinstr_prfcnt_enum_info(void *ctx, void *enum_info) { (void)ctx; (void)enum_info; return -EINVAL; }
+int kbase_kinstr_prfcnt_init(void *hvirt, void **out) { (void)hvirt; if (out) *out = NULL; return 0; }
+int kbase_kinstr_prfcnt_setup(void *ctx, void *setup) { (void)ctx; (void)setup; return -EINVAL; }
+void kbase_kinstr_prfcnt_term(void *ctx) { (void)ctx; }
+int kbase_ktrace_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+void kbase_ktrace_term(struct kbase_device *kbdev) { (void)kbdev; }
+int kbase_timeline_init(void **timeline, void *flags) { if (timeline) *timeline = NULL; (void)flags; return 0; }
+void kbase_timeline_term(void *timeline) { (void)timeline; }
+int kbase_timeline_io_acquire(struct kbase_device *kbdev, u32 flags) { (void)kbdev; (void)flags; return -EINVAL; }
+void kbase_timeline_io_debugfs_init(struct kbase_device *kbdev) { (void)kbdev; }
+void kbase_timeline_streams_flush(void *timeline) { (void)timeline; }
+void kbasep_mem_profile_debugfs_insert(struct kbase_context *kctx, char *data, size_t size) { (void)kctx; (void)data; (void)size; }
+
+__attribute__((weak)) int platform_get_irq_byname(struct platform_device *pdev, const char *name) { (void)pdev; (void)name; return -ENXIO; }
+__attribute__((weak)) int platform_get_irq_byname_optional(struct platform_device *pdev, const char *name) { (void)pdev; (void)name; return -ENXIO; }
+
+/* Debug (-O0) completeness helpers for lifted M4b + M5 cold/sysfs paths. */
+void KBASE_KTRACE_RBUF_DUMP(struct kbase_device *kbdev) { (void)kbdev; }
+void mali_kbase_print_cs_experimental(void) {}
+int kbase_param_set_uint_minmax(const char *val, const void *kp, unsigned int min, unsigned int max)
+{
+	(void)val; (void)kp; (void)min; (void)max;
+	return 0;
+}
+__attribute__((weak)) char *kstrdup(const char *s, gfp_t gfp)
+{
+	(void)gfp;
+	return s ? strdup(s) : NULL;
+}
+__attribute__((weak)) int kstrtoull(const char *s, unsigned int base, unsigned long long *res)
+{
+	if (!s || !res) return -EINVAL;
+	char *end = NULL;
+	*res = strtoull(s, &end, (int)base);
+	return (end == s) ? -EINVAL : 0;
+}
+__attribute__((weak)) int kstrtou32(const char *s, unsigned int base, u32 *res)
+{
+	unsigned long long v = 0;
+	int r = kstrtoull(s, base, &v);
+	if (r == 0 && res) *res = (u32)v;
+	return r;
+}
+__attribute__((weak)) int kstrtouint(const char *s, unsigned int base, unsigned int *res)
+{
+	unsigned long long v = 0;
+	int r = kstrtoull(s, base, &v);
+	if (r == 0 && res) *res = (unsigned int)v;
+	return r;
+}
+__attribute__((weak)) int platform_driver_register(void *drv) { (void)drv; return 0; }
+__attribute__((weak)) void platform_driver_unregister(void *drv) { (void)drv; }

@@ -12,7 +12,12 @@ struct platform_device {
 struct platform_driver {
 	int (*probe)(struct platform_device *);
 	int (*remove)(struct platform_device *);
-	struct { const char *name; } driver;
+	struct {
+		const char *name;
+		const void *pm;
+		const void *of_match_table;
+		int probe_type;
+	} driver;
 };
 struct platform_device *platform_device_alloc(const char *name, int id);
 int platform_device_add_resources(struct platform_device *pdev, const struct resource *res, unsigned int num);
