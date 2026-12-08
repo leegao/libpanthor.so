@@ -72,7 +72,7 @@ int main(void)
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_VERSION_CHECK_RESERVED, &vc) == 0);
 	CHECK(vc.major == 0 && vc.minor == 0);
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_VERSION_CHECK, &vc) == 0);
-	CHECK(vc.major == 1 && vc.minor == 35);
+	CHECK(vc.major == BASE_UK_VERSION_MAJOR && vc.minor == BASE_UK_VERSION_MINOR);
 
 	struct kbase_ioctl_get_gpuprops gp = { 0, 0, 0 };
 	int sz = kbase_ko_ioctl(kctx, KBASE_IOCTL_GET_GPUPROPS, &gp);

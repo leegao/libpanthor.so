@@ -75,15 +75,15 @@ static void test_uapi_audit_closures(void)
 	vc.minor = 99;
 	V32_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_VERSION_CHECK, &vc) == 0,
 		  "VERSION_CHECK major=1 minor=99");
-	V32_CHECK(vc.major == 1 && vc.minor == 35,
-		  "VERSION_CHECK clamps minor=99 to 35");
+	V32_CHECK(vc.major == BASE_UK_VERSION_MAJOR && vc.minor == BASE_UK_VERSION_MINOR,
+		  "VERSION_CHECK clamps minor=99 to BASE_UK_VERSION_MINOR");
 
 	vc.major = 2;
 	vc.minor = 5;
 	V32_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_VERSION_CHECK, &vc) == 0,
 		  "VERSION_CHECK major=2");
-	V32_CHECK(vc.major == 1 && vc.minor == 35,
-		  "VERSION_CHECK resets unsupported major to 1.35");
+	V32_CHECK(vc.major == BASE_UK_VERSION_MAJOR && vc.minor == BASE_UK_VERSION_MINOR,
+		  "VERSION_CHECK resets unsupported major to 1.38");
 
 	/* SET_FLAGS: reject invalid create_flags bits */
 	struct kbase_ioctl_set_flags sf = { .create_flags = 0x80000000U };

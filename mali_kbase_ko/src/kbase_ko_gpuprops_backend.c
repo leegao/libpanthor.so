@@ -11,6 +11,8 @@ extern struct memory_group_manager_device kbase_native_mgm_dev;
 #include <backend/gpu/mali_kbase_l2_mmu_config.h>
 #include <csf/mali_kbase_csf_protected_memory.h>
 #include <csf/mali_kbase_csf_timeout.h>
+#include <mali_kbase_csf_firmware.h>
+extern void kbase_device_list_term(struct kbase_device *kbdev);
 
 /*
  * kbase_backend_gpuprops_get(), kbase_backend_gpuprops_get_curr_config(), and
@@ -177,9 +179,17 @@ void *kbase_ko_kbdev_create(void)
 	init_rwsem(&kbdev->csf.mmu_sync_sem);
 	mutex_init(&kbdev->csf.reg_lock);
 	mutex_init(&kbdev->dma_buf_lock);
+	mutex_init(&kbdev->kctx_list_lock);
+	INIT_LIST_HEAD(&kbdev->kctx_list);
+	INIT_LIST_HEAD(&kbdev->entry);
+	kbdev->process_root = RB_ROOT;
+	kbdev->as_free = (1UL << BASE_MAX_NR_AS) - 1UL;
+	kbdev->nr_hw_address_spaces = BASE_MAX_NR_AS;
 	INIT_LIST_HEAD(&kbdev->csf.user_reg.list);
 	(void)kbase_mem_pool_init(&kbdev->pgd_mem_pool, 64, 0, 0, kbdev);
-	(void)kbase_mem_pool_init(&kbdev->mem_pools.small[0], 256, 0, 0, kbdev);
+	(void)kbase_mem_pool_group_init(&kbdev->mem_pools, kbdev, 4096U, 64U, NULL);
+	(void)kbase_mem_pool_init(&kbdev->fw_mem_pools.small, 64, 0, 0, kbdev);
+	(void)kbase_mem_pool_init(&kbdev->fw_mem_pools.large, 16, 9, 0, kbdev);
 	if (kbdev->gpu_props.curr_config.l2_present == 0)
 		kbdev->gpu_props.curr_config.l2_present = kbdev->gpu_props.l2_present ? kbdev->gpu_props.l2_present : 0x1ULL;
 	if (kbdev->gpu_props.curr_config.shader_present == 0)
@@ -190,8 +200,38 @@ void *kbase_ko_kbdev_create(void)
 	INIT_LIST_HEAD(&kbdev->csf.firmware_timeline_metadata);
 	INIT_LIST_HEAD(&kbdev->csf.firmware_trace_buffers.list);
 	mutex_init(&kbdev->fw_load_lock);
+	kbase_csf_pending_gpuq_kick_queues_init(kbdev);
+	(void)kbase_csf_doorbell_mapping_init(kbdev);
 	kbdev->csf.scheduler.csg_slots = kbdev->csf.scheduler.csg_slots_storage;
 	(void)kbase_csf_scheduler_early_init(kbdev);
+	{
+		const u32 num_groups = 4U;
+		const u32 num_streams = 8U;
+		struct kbase_csf_global_iface *iface = &kbdev->csf.global_iface;
+		iface->kbdev = kbdev;
+		iface->version = kbase_csf_interface_version(1, 1, 0);
+		iface->features = 0;
+		iface->prfcnt_size = 0;
+		iface->instr_features = 0;
+		iface->group_num = num_groups;
+		iface->groups = (struct kbase_csf_cmd_stream_group_info *)calloc(
+			num_groups, sizeof(*iface->groups));
+		if (iface->groups) {
+			for (u32 g = 0; g < num_groups; g++) {
+				iface->groups[g].gid = g;
+				iface->groups[g].features = 0;
+				iface->groups[g].stream_num = num_streams;
+				iface->groups[g].suspend_size = PAGE_SIZE;
+				iface->groups[g].streams = (struct kbase_csf_cmd_stream_info *)calloc(
+					num_streams, sizeof(*iface->groups[g].streams));
+				if (iface->groups[g].streams) {
+					for (u32 s = 0; s < num_streams; s++)
+						iface->groups[g].streams[s].features = (96U) | (8U << 8);
+				}
+			}
+		}
+	}
+	(void)kbase_sysfs_init(kbdev);
 	kbase_csf_fw_io_init(&kbdev->csf.fw_io, kbdev);
 	{
 		const u32 num_groups = 4;
@@ -236,13 +276,27 @@ void kbase_ko_kbdev_destroy(void *kbdev_opaque)
 		kmem_cache_destroy(kbdev->va_region_slab);
 		kbdev->va_region_slab = NULL;
 	}
+	extern void kbase_ko_lifted_unregister_kbdev(struct kbase_device *kbdev);
+	kbase_ko_lifted_unregister_kbdev(kbdev);
+	kbase_sysfs_term(kbdev);
 	kbase_reset_gpu_term(kbdev);
+	kbase_csf_doorbell_mapping_term(kbdev);
+	kbase_csf_pending_gpuq_kick_queues_term(kbdev);
+	if (kbdev->csf.global_iface.groups) {
+		for (u32 g = 0; g < kbdev->csf.global_iface.group_num; g++)
+			free(kbdev->csf.global_iface.groups[g].streams);
+		free(kbdev->csf.global_iface.groups);
+		kbdev->csf.global_iface.groups = NULL;
+		kbdev->csf.global_iface.group_num = 0;
+	}
 	kbase_csf_fw_io_term(&kbdev->csf.fw_io);
 	if (kbdev->csf.shared_interface) {
 		free(kbdev->csf.shared_interface);
 		kbdev->csf.shared_interface = NULL;
 	}
-	kbase_mem_pool_term(&kbdev->mem_pools.small[0]);
+	kbase_mem_pool_term(&kbdev->fw_mem_pools.large);
+	kbase_mem_pool_term(&kbdev->fw_mem_pools.small);
+	kbase_mem_pool_group_term(&kbdev->mem_pools);
 	kbase_mem_pool_term(&kbdev->pgd_mem_pool);
 	kbase_csf_protected_memory_term(kbdev);
 	kbase_csf_timeout_term(kbdev);
@@ -301,7 +355,7 @@ void kbase_ko_kbdev_get_hw_mask_counts(void *kbdev_opaque,
 }
 
 /* Userspace backing ops for unmodified upstream mali_kbase_mem_pool.c & mali_kbase_mem_pool_group.c */
-#define KBASE_KO_MAX_TRACKED_PAGES 4096U
+#define KBASE_KO_MAX_TRACKED_PAGES 16384U
 static struct page *g_tracked_pages[KBASE_KO_MAX_TRACKED_PAGES];
 static pthread_mutex_t g_page_tbl_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_next_page_slot = 1U;

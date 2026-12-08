@@ -601,13 +601,11 @@ static inline struct page *as_page(struct tagged_addr t) {
 	struct page *p = phys_to_page(t.tagged_addr & ~0xFFFULL);
 	return p ? p : (struct page *)(uintptr_t)t.tagged_addr;
 }
-static inline void *vmap(struct page **pages, unsigned int count,
-			 unsigned long flags, unsigned long prot)
-{
-	(void)count; (void)flags; (void)prot;
-	return (pages && pages[0]) ? pages[0]->va : NULL;
-}
-static inline void vunmap(const void *addr) { (void)addr; }
+extern void *kbase_ko_vmap(struct page **pages, unsigned int count,
+			   unsigned long flags, unsigned long prot);
+extern void kbase_ko_vunmap(const void *addr);
+#define vmap kbase_ko_vmap
+#define vunmap kbase_ko_vunmap
 
 /* CSF KCPU & GPU queue structs for unmodified mali_kbase_csf_sync.c */
 #define KBASEP_MAX_KCPU_QUEUES 32U
@@ -1304,7 +1302,7 @@ enum kbase_context_flags {
 	KCTX_SCHEDULED = (1U << 4),
 };
 struct address_space { const struct movable_operations *m_ops; };
-struct inode { struct address_space *i_mapping; };
+struct inode { struct address_space *i_mapping; unsigned int i_rdev; };
 struct file { int dummy; unsigned int f_mode; struct inode *f_inode; void *private_data; };
 struct pid { pid_t nr; };
 struct kbase_process {

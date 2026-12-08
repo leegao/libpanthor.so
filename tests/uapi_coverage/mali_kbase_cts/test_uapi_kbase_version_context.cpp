@@ -51,7 +51,7 @@ int main()
 	dv.version_buffer = reinterpret_cast<uint64_t>(ver_buf);
 	dv.size = sizeof(ver_buf);
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_GET_DDK_VERSION, &dv) == ver_len);
-	CTS_CHECK(std::strncmp(ver_buf, "r54p3", 5) == 0);
+	CTS_CHECK(std::strstr(ver_buf, "r54p3") != nullptr);
 
 	/* 4. GET_GPUPROPS: size probe -> tiny buffer -EINVAL -> full TLV buffer */
 	struct kbase_ioctl_get_gpuprops gp {};

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "kbase_ko_host_abi.h"
+#include "kbase_ko_lifted_bridge.h"
 #include "mali_emu_log.h"
 #include "generated/kbase_uapi_ioctls_gen.h"
 #include "mali_uapi_recorder.h"
@@ -35,14 +36,9 @@ void kbase_ko_get_cpu_gpu_timeinfo_from_upstream(void *kbdev_opaque,
 #include <gpu/arm/midgard/csf/mali_kbase_csf_mem_flags.h>
 
 #define KBASE_MAX_ALLOCS 8192U
-#define KBASE_MAX_GROUPS 32U
-#define KBASE_MAX_QUEUES 64U
 #define KBASE_MAX_KCPU   256U
 #define KBASE_MAX_HEAPS  32U
 #define KBASE_MAX_EVENTS 64U
-
-#define KBASE_UK_VER_MAJOR 1U
-#define KBASE_UK_VER_MINOR 35U
 
 struct kbase_mem_region {
 	bool active;
@@ -58,29 +54,6 @@ struct kbase_mem_region {
 	uint32_t sticky_refcount;
 	bool is_external_mmap;
 	int imported_fd;
-};
-
-struct kbase_cs_group {
-	bool active;
-	uint8_t handle;
-	uint32_t uid;
-	uint8_t cs_min;
-	uint8_t priority;
-};
-
-struct kbase_cs_queue {
-	bool active;
-	bool bound;
-	uint64_t buffer_gpu_va;
-	uint32_t buffer_size;
-	uint8_t priority;
-	uint8_t group_handle;
-	uint8_t csi_index;
-	uint64_t user_io_pgoff;
-	void *user_io_pages; /* 3 pages: [0]=doorbell, [1]=input(CS_INSERT), [2]=output(CS_EXTRACT) */
-	void *cs_state;
-	bool blocked;
-	uint64_t pending_extract;
 };
 
 struct kbase_tiler_heap {
@@ -109,24 +82,18 @@ struct kbase_ko_context {
 	struct kbase_ko_device *dev;
 	pthread_mutex_t lock;
 	uint32_t id;
-	uint32_t create_flags;
-	bool flags_set;
 	void *as_handle;
 	int event_fd;
 	uint64_t next_gpu_va;
 	uint64_t next_cookie_pfn;
-	uint64_t next_user_io_pfn;
 	void *tracking_page;
 	void *user_reg_page;
 	struct kbase_mem_region allocs[KBASE_MAX_ALLOCS];
-	struct kbase_cs_group groups[KBASE_MAX_GROUPS];
-	struct kbase_cs_queue queues[KBASE_MAX_QUEUES];
 	struct kbase_tiler_heap heaps[KBASE_MAX_HEAPS];
 	struct kbase_kcpu_queue kcpu[KBASE_MAX_KCPU];
-	uint32_t next_group_uid;
 	void *mem_profile_buf;
 	size_t mem_profile_len;
-	void *regtrack_ctx;
+	void *lifted_ctx;
 	uint32_t num_fixed_allocs;
 	uint32_t num_fixable_allocs;
 };
@@ -141,15 +108,7 @@ extern void kbase_ko_kbdev_signal_disjoint(void *kbdev_opaque);
 extern int kbase_ko_kbdev_verify_mem_pool_group(void *kbdev_opaque, uint32_t *out_small_inited, uint32_t *out_large_inited);
 extern int kbase_ko_kbdev_verify_fence_and_csf_sync(void *kbdev_opaque, char *kcpu_dump_out, size_t kcpu_dump_cap, char *gpu_dump_out, size_t gpu_dump_cap);
 extern void kbase_ko_kbdev_get_hw_mask_counts(void *kbdev_opaque, uint32_t *out_feature_bits, uint32_t *out_issue_bits);
-extern void *kbase_ko_regtrack_create(void *kbdev_opaque);
-extern void kbase_ko_regtrack_destroy(void *rt_opaque);
-extern int kbase_ko_regtrack_register_region(void *rt_opaque, uint64_t gpu_va, size_t va_pages, void *cookie_ptr);
-extern void kbase_ko_regtrack_unregister_region(void *rt_opaque, uint64_t gpu_va);
-extern void *kbase_ko_regtrack_find_enclosing(void *rt_opaque, uint64_t gpu_va);
-extern int kbase_ko_kcpu_queue_new(void *rt_opaque, void *newq_ioctl);
-extern int kbase_ko_kcpu_queue_delete(void *rt_opaque, void *del_ioctl);
-extern int kbase_ko_kcpu_queue_validate_enqueue(void *rt_opaque, const void *enq_ioctl);
-extern int kbase_ko_cpu_queue_dump(void *rt_opaque, uint64_t buffer, uint64_t size, char *formatted_out, size_t formatted_cap);
+
 
 struct kbase_ko_device *kbase_ko_device_create(const struct kbase_ko_host_abi *abi)
 {
@@ -189,6 +148,47 @@ void kbase_ko_device_get_stats(struct kbase_ko_device *dev, struct kbase_ko_stat
 	pthread_mutex_unlock(&dev->lock);
 }
 
+static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx);
+
+static void csf_drain_bridge_cb(void *owner_ctx)
+{
+	struct kbase_ko_context *kctx = (struct kbase_ko_context *)owner_ctx;
+	if (!kctx || !kctx->dev)
+		return;
+	if (kctx->dev->abi.csf.ring_doorbell)
+		kctx->dev->abi.csf.ring_doorbell(kctx->dev->abi.ctx, 1U);
+	drain_runnable_cs_queues_unlocked(kctx);
+}
+
+static void csf_release_queue_bridge_cb(void *owner_ctx, void *user_io_pages, void *cs_state)
+{
+	struct kbase_ko_context *kctx = (struct kbase_ko_context *)owner_ctx;
+	if (!kctx || !kctx->dev)
+		return;
+	struct kbase_ko_device *dev = kctx->dev;
+	if (cs_state && dev->abi.csf.destroy_cs_state)
+		dev->abi.csf.destroy_cs_state(dev->abi.ctx, cs_state);
+	if (user_io_pages)
+		dev->abi.os.free_pages(dev->abi.ctx, user_io_pages, 3);
+}
+
+static void *csf_alloc_user_io_cb(void *owner_ctx)
+{
+	struct kbase_ko_context *kctx = (struct kbase_ko_context *)owner_ctx;
+	if (!kctx || !kctx->dev)
+		return NULL;
+	uint64_t phys = 0;
+	return kctx->dev->abi.os.alloc_pages(kctx->dev->abi.ctx, 3, &phys);
+}
+
+static void *csf_create_cs_state_cb(void *owner_ctx)
+{
+	struct kbase_ko_context *kctx = (struct kbase_ko_context *)owner_ctx;
+	if (!kctx || !kctx->dev || !kctx->dev->abi.csf.create_cs_state)
+		return NULL;
+	return kctx->dev->abi.csf.create_cs_state(kctx->dev->abi.ctx);
+}
+
 struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev)
 {
 	if (!dev)
@@ -207,9 +207,9 @@ struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev)
 	kctx->event_fd = dev->abi.os.alloc_event_fd ? dev->abi.os.alloc_event_fd(dev->abi.ctx) : -1;
 	kctx->next_gpu_va = 0x100000000ULL; /* 4 GiB base for GPU-only / non-SAME_VA allocations */
 	kctx->next_cookie_pfn = (BASE_MEM_COOKIE_BASE >> LOCAL_PAGE_SHIFT);
-	kctx->next_user_io_pfn = 0x40000ULL; /* 0x40000000 byte base, 64 KiB stride */
-	kctx->next_group_uid = 1;
-	kctx->regtrack_ctx = kbase_ko_regtrack_create(dev->kbdev);
+	kctx->lifted_ctx = kbase_ko_lifted_open(dev->kbdev, kctx,
+						csf_drain_bridge_cb,
+						csf_release_queue_bridge_cb);
 
 	uint64_t phys = 0;
 	kctx->tracking_page = dev->abi.os.alloc_pages(dev->abi.ctx, 1, &phys);
@@ -222,13 +222,9 @@ void kbase_ko_close(struct kbase_ko_context *kctx)
 	if (!kctx)
 		return;
 	struct kbase_ko_device *dev = kctx->dev;
-	for (uint32_t i = 0; i < KBASE_MAX_QUEUES; i++) {
-		if (!kctx->queues[i].active)
-			continue;
-		if (kctx->queues[i].cs_state && dev->abi.csf.destroy_cs_state)
-			dev->abi.csf.destroy_cs_state(dev->abi.ctx, kctx->queues[i].cs_state);
-		if (kctx->queues[i].user_io_pages)
-			dev->abi.os.free_pages(dev->abi.ctx, kctx->queues[i].user_io_pages, 3);
+	if (kctx->lifted_ctx) {
+		kbase_ko_lifted_close(kctx->lifted_ctx);
+		kctx->lifted_ctx = NULL;
 	}
 	for (uint32_t i = 0; i < KBASE_MAX_ALLOCS; i++) {
 		if (!kctx->allocs[i].active)
@@ -261,9 +257,9 @@ static struct kbase_mem_region *find_alloc_by_va_unlocked(struct kbase_ko_contex
 							  uint64_t gpu_va)
 {
 	/* Primary O(log N) lookup through unmodified upstream mali_kbase_reg_track.c RB-tree */
-	if (kctx->regtrack_ctx && gpu_va != 0) {
+	if (kctx->lifted_ctx && gpu_va != 0) {
 		struct kbase_mem_region *rt_r =
-			(struct kbase_mem_region *)kbase_ko_regtrack_find_enclosing(kctx->regtrack_ctx, gpu_va);
+			(struct kbase_mem_region *)kbase_ko_lifted_find_region_cookie(kctx->lifted_ctx, gpu_va);
 		if (rt_r && rt_r->active)
 			return rt_r;
 	}
@@ -343,8 +339,9 @@ static int do_mem_alloc_unlocked(struct kbase_ko_context *kctx,
 	r->is_external_mmap = false;
 	r->imported_fd = -1;
 
-	if (kctx->regtrack_ctx)
-		(void)kbase_ko_regtrack_register_region(kctx->regtrack_ctx, r->gpu_va, r->va_pages, r);
+	if (kctx->lifted_ctx)
+		(void)kbase_ko_lifted_register_region(kctx->lifted_ctx, r->gpu_va, r->va_pages,
+						       r->host_va, r->flags, r);
 	if (r->flags & BASE_MEM_FIXED)
 		kctx->num_fixed_allocs++;
 	if (r->flags & BASE_MEM_FIXABLE)
@@ -361,85 +358,104 @@ static int do_mem_alloc_unlocked(struct kbase_ko_context *kctx,
 	return 0;
 }
 
+struct kbase_drain_pass_ctx {
+	struct kbase_ko_context *kctx;
+	bool progress;
+};
+
+static void drain_one_lifted_queue_cb(void *user,
+				      uint32_t slot_idx,
+				      uint64_t buffer_gpu_va,
+				      uint32_t buffer_size,
+				      uint8_t group_handle,
+				      uint8_t csi_index,
+				      void *user_io_pages,
+				      void *cs_state,
+				      bool *blocked,
+				      uint64_t *pending_extract,
+				      int doorbell_nr)
+{
+	(void)doorbell_nr;
+	struct kbase_drain_pass_ctx *pctx = (struct kbase_drain_pass_ctx *)user;
+	struct kbase_ko_context *kctx = pctx->kctx;
+	struct kbase_ko_device *dev = kctx->dev;
+	if (!user_io_pages || !cs_state)
+		return;
+
+	size_t csi_slot_off = (size_t)csi_index * 16U;
+	volatile uint64_t *p_insert =
+		(volatile uint64_t *)((uint8_t *)user_io_pages + LOCAL_PAGE_SIZE + csi_slot_off);
+	volatile uint64_t *p_extract =
+		(volatile uint64_t *)((uint8_t *)user_io_pages + 2ULL * LOCAL_PAGE_SIZE + csi_slot_off);
+	if (csi_slot_off != 0 && *p_insert == 0 &&
+	    *(volatile uint64_t *)((uint8_t *)user_io_pages + LOCAL_PAGE_SIZE) != 0) {
+		p_insert = (volatile uint64_t *)((uint8_t *)user_io_pages + LOCAL_PAGE_SIZE);
+		p_extract = (volatile uint64_t *)((uint8_t *)user_io_pages + 2ULL * LOCAL_PAGE_SIZE);
+	}
+	uint64_t ins = *p_insert;
+	uint64_t ext = *p_extract;
+	if (!(*blocked) && ins <= ext)
+		return;
+
+	struct kbase_ko_csf_queue_desc desc = {
+		.buffer_gpu_va = buffer_gpu_va,
+		.buffer_size = buffer_size,
+		.insert_offset = ins,
+		.extract_offset = ext,
+		.group_handle = group_handle,
+		.csi_index = csi_index,
+		.exec_ops = &dev->abi.exec,
+	};
+	MaliCsfExecStats delta;
+	memset(&delta, 0, sizeof(delta));
+	bool still_blocked = false;
+	uint64_t cur = (*blocked) ? (*pending_extract) : ext;
+
+	if ((*blocked) && dev->abi.csf.resume_queue) {
+		dev->abi.csf.resume_queue(dev->abi.ctx, kctx->as_handle,
+					  cs_state, &desc, &cur,
+					  &still_blocked, &delta);
+		if (!still_blocked)
+			*p_extract = cur;
+	}
+	if (!still_blocked && cur < ins && dev->abi.csf.exec_queue) {
+		dev->abi.csf.exec_queue(dev->abi.ctx, kctx->as_handle,
+					cs_state, &desc, &cur,
+					&still_blocked, &delta);
+		if (!still_blocked)
+			*p_extract = cur;
+	}
+
+	*blocked = still_blocked;
+	*pending_extract = cur;
+	mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_CSF,
+		"csf_drain q=%u ins=%llu ext=%llu->%llu syncs=%llu faults=%llu blocked=%d",
+		slot_idx, (unsigned long long)ins, (unsigned long long)ext, (unsigned long long)cur,
+		(unsigned long long)delta.sync_ops, (unsigned long long)delta.fault_ops, (int)still_blocked);
+	if (!still_blocked || delta.sync_ops > 0) {
+		pctx->progress = true;
+		pthread_mutex_lock(&dev->lock);
+		dev->stats.csf_sync_ops += delta.sync_ops;
+		dev->stats.csf_compute_ops +=
+			delta.run_compute_ops + delta.run_compute_indirect_ops;
+		dev->stats.csf_tiler_ops +=
+			delta.run_tiler_idvs_ops;
+		dev->stats.csf_fragment_ops +=
+			delta.run_fragment_ops + delta.run_fullscreen_ops;
+		pthread_mutex_unlock(&dev->lock);
+	}
+}
+
 static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx)
 {
 	struct kbase_ko_device *dev = kctx->dev;
 	for (int pass = 0; pass < 16; pass++) {
-		bool progress = false;
-		for (uint32_t i = 0; i < KBASE_MAX_QUEUES; i++) {
-			struct kbase_cs_queue *q = &kctx->queues[i];
-			if (!q->active || !q->bound || !q->user_io_pages || !q->cs_state)
-				continue;
-
-			/* ARM r54p3 CSF user I/O page layout places CSI N's {CS_INSERT, CS_EXTRACT_INIT}
-			 * at +0x1000 + N*16 and {CS_EXTRACT, CS_ACTIVE} at +0x2000 + N*16 (while direct
-			 * unit tests may write to +0x1000). Support both seamlessly. */
-			size_t csi_slot_off = (size_t)q->csi_index * 16U;
-			volatile uint64_t *p_insert =
-				(volatile uint64_t *)((uint8_t *)q->user_io_pages + LOCAL_PAGE_SIZE + csi_slot_off);
-			volatile uint64_t *p_extract =
-				(volatile uint64_t *)((uint8_t *)q->user_io_pages + 2ULL * LOCAL_PAGE_SIZE + csi_slot_off);
-			if (csi_slot_off != 0 && *p_insert == 0 &&
-			    *(volatile uint64_t *)((uint8_t *)q->user_io_pages + LOCAL_PAGE_SIZE) != 0) {
-				p_insert = (volatile uint64_t *)((uint8_t *)q->user_io_pages + LOCAL_PAGE_SIZE);
-				p_extract = (volatile uint64_t *)((uint8_t *)q->user_io_pages + 2ULL * LOCAL_PAGE_SIZE);
-			}
-			uint64_t ins = *p_insert;
-			uint64_t ext = *p_extract;
-			if (!q->blocked && ins <= ext)
-				continue;
-
-			struct kbase_ko_csf_queue_desc desc = {
-				.buffer_gpu_va = q->buffer_gpu_va,
-				.buffer_size = q->buffer_size,
-				.insert_offset = ins,
-				.extract_offset = ext,
-				.group_handle = q->group_handle,
-				.csi_index = q->csi_index,
-				.exec_ops = &dev->abi.exec,
-			};
-			MaliCsfExecStats delta;
-			memset(&delta, 0, sizeof(delta));
-			bool still_blocked = false;
-			uint64_t cur = q->blocked ? q->pending_extract : ext;
-
-			if (q->blocked && dev->abi.csf.resume_queue) {
-				dev->abi.csf.resume_queue(dev->abi.ctx, kctx->as_handle,
-							  q->cs_state, &desc, &cur,
-							  &still_blocked, &delta);
-				if (!still_blocked)
-					*p_extract = cur;
-			}
-			if (!still_blocked && cur < ins && dev->abi.csf.exec_queue) {
-				dev->abi.csf.exec_queue(dev->abi.ctx, kctx->as_handle,
-							q->cs_state, &desc, &cur,
-							&still_blocked, &delta);
-				if (!still_blocked)
-					*p_extract = cur;
-			}
-
-			q->blocked = still_blocked;
-			q->pending_extract = cur;
-			mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_CSF,
-				"csf_drain q=%u ins=%llu ext=%llu->%llu syncs=%llu faults=%llu blocked=%d",
-				i, (unsigned long long)ins, (unsigned long long)ext, (unsigned long long)cur,
-				(unsigned long long)delta.sync_ops, (unsigned long long)delta.fault_ops, (int)still_blocked);
-			if (!still_blocked || delta.sync_ops > 0) {
-				progress = true;
-				pthread_mutex_lock(&dev->lock);
-				dev->stats.csf_sync_ops += delta.sync_ops;
-				dev->stats.csf_compute_ops +=
-					delta.run_compute_ops + delta.run_compute_indirect_ops;
-				dev->stats.csf_tiler_ops +=
-					delta.run_tiler_idvs_ops;
-				dev->stats.csf_fragment_ops +=
-					delta.run_fragment_ops + delta.run_fullscreen_ops;
-				pthread_mutex_unlock(&dev->lock);
-			}
-		}
-		if (progress && kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
+		struct kbase_drain_pass_ctx pctx = { .kctx = kctx, .progress = false };
+		kbase_ko_lifted_csf_foreach_bound_queue(kctx->lifted_ctx,
+							drain_one_lifted_queue_cb, &pctx);
+		if (pctx.progress && kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
 			dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
-		if (!progress)
+		if (!pctx.progress)
 			break;
 	}
 }
@@ -780,50 +796,25 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_VERSION_CHECK): {
-		struct kbase_ioctl_version_check *vc = (struct kbase_ioctl_version_check *)arg;
-		if (!vc) { ret = -EINVAL; break; }
-		if (vc->major == KBASE_UK_VER_MAJOR) {
-			if (vc->minor > KBASE_UK_VER_MINOR)
-				vc->minor = KBASE_UK_VER_MINOR;
-		} else {
-			vc->major = KBASE_UK_VER_MAJOR;
-			vc->minor = KBASE_UK_VER_MINOR;
-		}
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_VERSION_CHECK, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_SET_FLAGS): {
-		struct kbase_ioctl_set_flags *sf = (struct kbase_ioctl_set_flags *)arg;
-		if (!sf || kctx->flags_set) { ret = -EINVAL; break; }
-		if (sf->create_flags != (sf->create_flags & BASEP_CONTEXT_CREATE_KERNEL_FLAGS)) {
-			ret = -EINVAL;
-			break;
-		}
-		kctx->create_flags = sf->create_flags;
-		kctx->flags_set = true;
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_SET_FLAGS, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_GET_GPUPROPS): {
-		struct kbase_ioctl_get_gpuprops *gp = (struct kbase_ioctl_get_gpuprops *)arg;
-		if (!gp || gp->flags != 0) { ret = -EINVAL; break; }
-		size_t prop_sz = 0;
-		const void *prop_buf = kbase_ko_kbdev_get_gpuprops_buf(dev->kbdev, &prop_sz);
-		if (!prop_buf || prop_sz == 0) { ret = -ENODEV; break; }
-		if (gp->size == 0) {
-			ret = (int)prop_sz;
-		} else if (gp->size < prop_sz) {
-			ret = -EINVAL;
-		} else if (!gp->buffer) {
-			ret = -EFAULT;
-		} else {
-			memcpy((void *)(uintptr_t)gp->buffer, prop_buf, prop_sz);
-			ret = (int)prop_sz;
-		}
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_GET_GPUPROPS, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_GET_CONTEXT_ID): {
-		struct kbase_ioctl_get_context_id *cid = (struct kbase_ioctl_get_context_id *)arg;
-		if (!cid) { ret = -EINVAL; break; }
-		cid->id = kctx->id;
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_GET_CONTEXT_ID, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_GET_CPU_GPU_TIMEINFO): {
@@ -833,23 +824,28 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		const uint32_t valid_flags = BASE_TIMEINFO_TIMESTAMP_FLAG |
 					     BASE_TIMEINFO_CYCLE_COUNTER_FLAG |
 					     BASE_TIMEINFO_MONOTONIC_FLAG;
-		uint32_t req = ti->in.request_flags;
-		if ((req & ~valid_flags) != 0) {
+		if ((ti->in.request_flags & ~valid_flags) != 0) {
 			ret = -EINVAL;
 			break;
 		}
-		uint64_t cc = 0, ts_gpu = 0, sec = 0;
-		uint32_t nsec = 0;
-		kbase_ko_get_cpu_gpu_timeinfo_from_upstream(dev->kbdev, &cc, &ts_gpu, &sec, &nsec);
-		memset(&ti->out, 0, sizeof(ti->out));
-		if (req == 0 || (req & BASE_TIMEINFO_MONOTONIC_FLAG)) {
-			ti->out.sec = sec;
-			ti->out.nsec = nsec;
+		uint32_t eff_req = ti->in.request_flags ? ti->in.request_flags : valid_flags;
+		union kbase_ioctl_get_cpu_gpu_timeinfo local_ti;
+		memset(&local_ti, 0, sizeof(local_ti));
+		local_ti.in.request_flags = eff_req;
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_GET_CPU_GPU_TIMEINFO, &local_ti);
+		if (ret == 0) {
+			memset(&ti->out, 0, sizeof(ti->out));
+			if (eff_req & BASE_TIMEINFO_MONOTONIC_FLAG) {
+				ti->out.sec = local_ti.out.sec;
+				ti->out.nsec = local_ti.out.nsec;
+			}
+			if (eff_req & BASE_TIMEINFO_TIMESTAMP_FLAG)
+				ti->out.timestamp = local_ti.out.timestamp;
+			if (eff_req & BASE_TIMEINFO_CYCLE_COUNTER_FLAG)
+				ti->out.cycle_counter = local_ti.out.cycle_counter;
 		}
-		if (req == 0 || (req & BASE_TIMEINFO_TIMESTAMP_FLAG))
-			ti->out.timestamp = ts_gpu;
-		if (req == 0 || (req & BASE_TIMEINFO_CYCLE_COUNTER_FLAG))
-			ti->out.cycle_counter = cc;
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_MEM_ALLOC): {
@@ -935,8 +931,8 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		} else {
 			dev->abi.os.free_pages(dev->abi.ctx, r->host_va, r->va_pages);
 		}
-		if (kctx->regtrack_ctx)
-			kbase_ko_regtrack_unregister_region(kctx->regtrack_ctx, r->gpu_va);
+		if (kctx->lifted_ctx)
+			kbase_ko_lifted_unregister_region(kctx->lifted_ctx, r->gpu_va);
 		if ((r->flags & BASE_MEM_FIXED) && kctx->num_fixed_allocs > 0)
 			kctx->num_fixed_allocs--;
 		if ((r->flags & BASE_MEM_FIXABLE) && kctx->num_fixable_allocs > 0)
@@ -1003,12 +999,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_EVENT_SIGNAL): {
-		/* Matches r54p3 kbase_csf_event_signal(): ring GPU doorbell so blocked
-		 * SYNC_WAIT streams re-evaluate userspace CQS updates, then wake event_fd.
-		 */
-		if (dev->abi.csf.ring_doorbell)
-			dev->abi.csf.ring_doorbell(dev->abi.ctx, 1U);
-		drain_runnable_cs_queues_unlocked(kctx);
+		ret = kbase_ko_lifted_csf_event_signal(kctx->lifted_ctx);
 		if (kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
 			dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
 		break;
@@ -1025,8 +1016,8 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		if (!ci) { ret = 0; break; }
 		char dump_fmt[512];
 		dump_fmt[0] = '\0';
-		ret = kbase_ko_cpu_queue_dump(kctx->regtrack_ctx, ci->buffer, ci->size,
-					      dump_fmt, sizeof(dump_fmt));
+		ret = kbase_ko_lifted_cpu_queue_dump(kctx->lifted_ctx, ci->buffer, ci->size,
+						     dump_fmt, sizeof(dump_fmt));
 		if (ret == 0) {
 			mali_emu_log_printf(MALI_EMU_LOG_DEBUG, MALI_EMU_CAT_CSF,
 				"CS_CPU_QUEUE_DUMP ctx=%u size=%llu %s",
@@ -1042,132 +1033,58 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_DISJOINT_QUERY): {
-		struct kbase_ioctl_disjoint_query *dq = (struct kbase_ioctl_disjoint_query *)arg;
-		if (dq) dq->counter = kbase_ko_kbdev_get_disjoint_count(dev->kbdev);
+		if (!arg) { ret = -EINVAL; break; }
+		if (kbase_ko_lifted_is_flags_set(kctx->lifted_ctx)) {
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_DISJOINT_QUERY, arg);
+		} else {
+			struct kbase_ioctl_disjoint_query *dq = (struct kbase_ioctl_disjoint_query *)arg;
+			dq->counter = kbase_ko_kbdev_get_disjoint_count(dev->kbdev);
+		}
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CONTEXT_PRIORITY_CHECK): {
-		struct kbase_ioctl_context_priority_check *pc =
-			(struct kbase_ioctl_context_priority_check *)arg;
-		if (pc) pc->priority = 0;
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_CONTEXT_PRIORITY_CHECK, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_GET_GLB_IFACE): {
-		union kbase_ioctl_cs_get_glb_iface *gi =
-			(union kbase_ioctl_cs_get_glb_iface *)arg;
-		if (!gi) { ret = -EINVAL; break; }
-		uint32_t max_g = gi->in.max_group_num;
-		if (getenv("KBASE_EMU_DEBUG")) fprintf(stderr, "[glb_iface] max_g=%u max_s=%u gptr=0x%llx sptr=0x%llx\n", gi->in.max_group_num, gi->in.max_total_stream_num, (unsigned long long)gi->in.groups_ptr, (unsigned long long)gi->in.streams_ptr);
-		uint32_t max_s = gi->in.max_total_stream_num;
-		uint64_t gptr = gi->in.groups_ptr;
-		uint64_t sptr = gi->in.streams_ptr;
-		if (max_g > 0 && gptr) {
-			struct basep_cs_group_control *gs =
-				(struct basep_cs_group_control *)(uintptr_t)gptr;
-			uint32_t ng = max_g < 4U ? max_g : 4U;
-			for (uint32_t i = 0; i < ng; i++) {
-				gs[i].features = 0;
-				gs[i].stream_num = 8U;
-				gs[i].suspend_size = 4096U;
-			}
-		}
-		if (max_s > 0 && sptr) {
-			struct basep_cs_stream_control *ss =
-				(struct basep_cs_stream_control *)(uintptr_t)sptr;
-			uint32_t ns = max_s < 32U ? max_s : 32U;
-			for (uint32_t i = 0; i < ns; i++) {
-				/* 96 work registers, 8 scoreboards */
-				ss[i].features = (96U) | (8U << 8);
-			}
-		}
-		gi->out.glb_version = (1U << 16) | (1U << 8);
-		gi->out.features = 0;
-		gi->out.group_num = 4U;
-		gi->out.prfcnt_size = 0;
-		gi->out.total_stream_num = 32U;
-		gi->out.instr_features = 0;
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_CS_GET_GLB_IFACE, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6):
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18):
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_GROUP_CREATE): {
-		/* All group_create variants (1_6, 1_18, 1_35) share the same in prefix & out layout. */
-		union kbase_ioctl_cs_queue_group_create_1_6 *gc =
-			(union kbase_ioctl_cs_queue_group_create_1_6 *)arg;
-		if (!gc || gc->in.cs_min == 0 || gc->in.cs_min > 8U) { ret = -EINVAL; break; }
-		int slot = -1;
-		for (uint32_t i = 0; i < KBASE_MAX_GROUPS; i++) {
-			if (!kctx->groups[i].active) { slot = (int)i; break; }
-		}
-		if (slot < 0) { ret = -ENOMEM; break; }
-		kctx->groups[slot].active = true;
-		kctx->groups[slot].handle = (uint8_t)slot;
-		kctx->groups[slot].uid = kctx->next_group_uid++;
-		kctx->groups[slot].cs_min = gc->in.cs_min;
-		kctx->groups[slot].priority = gc->in.priority;
-		gc->out.group_handle = kctx->groups[slot].handle;
-		gc->out.group_uid = kctx->groups[slot].uid;
+		const union kbase_ioctl_cs_queue_group_create_1_6 *gc =
+			(const union kbase_ioctl_cs_queue_group_create_1_6 *)arg;
+		if (!gc || gc->in.cs_min == 0) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, (unsigned int)req, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE): {
-		struct kbase_ioctl_cs_queue_group_term *gt =
-			(struct kbase_ioctl_cs_queue_group_term *)arg;
-		if (!gt || gt->group_handle >= KBASE_MAX_GROUPS ||
-		    !kctx->groups[gt->group_handle].active) { ret = -EINVAL; break; }
-		kctx->groups[gt->group_handle].active = false;
-		for (uint32_t i = 0; i < KBASE_MAX_QUEUES; i++) {
-			if (kctx->queues[i].active && kctx->queues[i].bound &&
-			    kctx->queues[i].group_handle == gt->group_handle) {
-				kctx->queues[i].bound = false;
-			}
-		}
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_csf_group_terminate(kctx->lifted_ctx, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_REGISTER):
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_REGISTER_EX): {
-		struct kbase_ioctl_cs_queue_register *qr =
-			(struct kbase_ioctl_cs_queue_register *)arg;
-		if (!qr || !qr->buffer_gpu_addr ||
-		    (qr->buffer_gpu_addr & (LOCAL_PAGE_SIZE - 1ULL)) != 0 ||
-		    qr->buffer_size < LOCAL_PAGE_SIZE ||
-		    (qr->buffer_size & (qr->buffer_size - 1U)) != 0) { ret = -EINVAL; break; }
-		int slot = -1;
-		for (uint32_t i = 0; i < KBASE_MAX_QUEUES; i++) {
-			if (!kctx->queues[i].active) { slot = (int)i; break; }
-		}
-		if (slot < 0) { ret = -ENOMEM; break; }
-		struct kbase_cs_queue *q = &kctx->queues[slot];
-		memset(q, 0, sizeof(*q));
-		q->active = true;
-		q->buffer_gpu_va = qr->buffer_gpu_addr;
-		q->buffer_size = qr->buffer_size;
-		q->priority = qr->priority;
-		q->cs_state = dev->abi.csf.create_cs_state ?
-			dev->abi.csf.create_cs_state(dev->abi.ctx) : NULL;
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, (unsigned int)req, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_BIND): {
-		union kbase_ioctl_cs_queue_bind *qb = (union kbase_ioctl_cs_queue_bind *)arg;
-		if (!qb) { ret = -EINVAL; break; }
-		struct kbase_cs_queue *q = NULL;
-		for (uint32_t i = 0; i < KBASE_MAX_QUEUES; i++) {
-			if (kctx->queues[i].active &&
-			    kctx->queues[i].buffer_gpu_va == qb->in.buffer_gpu_addr) {
-				q = &kctx->queues[i];
-				break;
-			}
-		}
-		if (!q || q->bound || qb->in.group_handle >= KBASE_MAX_GROUPS ||
-		    !kctx->groups[qb->in.group_handle].active) { ret = -EINVAL; break; }
-		uint64_t phys = 0;
-		q->user_io_pages = dev->abi.os.alloc_pages(dev->abi.ctx, 3, &phys);
-		if (!q->user_io_pages) { ret = -ENOMEM; break; }
-		q->group_handle = qb->in.group_handle;
-		q->csi_index = qb->in.csi_index;
-		q->bound = true;
-		q->user_io_pgoff = kctx->next_user_io_pfn;
-		kctx->next_user_io_pfn += 0x10ULL;
-		qb->out.mmap_handle = q->user_io_pgoff << LOCAL_PAGE_SHIFT;
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_CS_QUEUE_BIND, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_KICK): {
@@ -1177,28 +1094,14 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		dev->stats.csf_kicks++;
 		pthread_mutex_unlock(&dev->lock);
 		mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_CSF,
-			"csf_kick kicker=kbase_ko ctx=%u buf_va=0x%llx",
+			"csf_kick kicker=kbase_ko_lifted ctx=%u buf_va=0x%llx",
 			kctx->id, (unsigned long long)qk->buffer_gpu_addr);
-		if (dev->abi.csf.ring_doorbell)
-			dev->abi.csf.ring_doorbell(dev->abi.ctx, 1U);
-		drain_runnable_cs_queues_unlocked(kctx);
+		ret = kbase_ko_lifted_csf_queue_kick(kctx->lifted_ctx, qk);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_TERMINATE): {
-		struct kbase_ioctl_cs_queue_terminate *qt =
-			(struct kbase_ioctl_cs_queue_terminate *)arg;
-		if (!qt) { ret = -EINVAL; break; }
-		for (uint32_t i = 0; i < KBASE_MAX_QUEUES; i++) {
-			if (kctx->queues[i].active &&
-			    kctx->queues[i].buffer_gpu_va == qt->buffer_gpu_addr) {
-				if (kctx->queues[i].cs_state && dev->abi.csf.destroy_cs_state)
-					dev->abi.csf.destroy_cs_state(dev->abi.ctx, kctx->queues[i].cs_state);
-				if (kctx->queues[i].user_io_pages)
-					dev->abi.os.free_pages(dev->abi.ctx, kctx->queues[i].user_io_pages, 3);
-				kctx->queues[i].active = false;
-				break;
-			}
-		}
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_csf_queue_terminate(kctx->lifted_ctx, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_TILER_HEAP_INIT): {
@@ -1266,8 +1169,10 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	case _IOC_NR(KBASE_IOCTL_KCPU_QUEUE_CREATE): {
 		struct kbase_ioctl_kcpu_queue_new *kn = (struct kbase_ioctl_kcpu_queue_new *)arg;
 		if (!kn) { ret = -EINVAL; break; }
-		ret = kbase_ko_kcpu_queue_new(kctx->regtrack_ctx, kn);
-		if (ret == 0 && kn->id < KBASE_MAX_KCPU) {
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_KCPU_QUEUE_CREATE, kn);
+		if (ret == 0) {
 			kctx->kcpu[kn->id].active = true;
 			kctx->kcpu[kn->id].id = kn->id;
 		}
@@ -1277,15 +1182,17 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		struct kbase_ioctl_kcpu_queue_delete *kd =
 			(struct kbase_ioctl_kcpu_queue_delete *)arg;
 		if (!kd) { ret = -EINVAL; break; }
-		ret = kbase_ko_kcpu_queue_delete(kctx->regtrack_ctx, kd);
-		if (ret == 0 && kd->id < KBASE_MAX_KCPU)
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_KCPU_QUEUE_DELETE, kd);
+		if (ret == 0)
 			kctx->kcpu[kd->id].active = false;
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_KCPU_QUEUE_ENQUEUE): {
 		struct kbase_ioctl_kcpu_queue_enqueue *ke =
 			(struct kbase_ioctl_kcpu_queue_enqueue *)arg;
-		ret = kbase_ko_kcpu_queue_validate_enqueue(kctx->regtrack_ctx, ke);
+		ret = kbase_ko_lifted_kcpu_validate_enqueue(kctx->lifted_ctx, ke);
 		if (ret == 0)
 			ret = handle_kcpu_enqueue_unlocked(kctx, ke);
 		break;
@@ -1299,20 +1206,10 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_GET_DDK_VERSION): {
-		struct kbase_ioctl_get_ddk_version *dv = (struct kbase_ioctl_get_ddk_version *)arg;
-		if (!dv) { ret = -EINVAL; break; }
-		static const char ver[] = "r54p3-00eac0";
-		int ver_len = (int)sizeof(ver);
-		if (dv->version_buffer == 0) {
-			ret = ver_len;
-			break;
-		}
-		if (dv->size < (uint32_t)ver_len) {
-			ret = -EOVERFLOW;
-			break;
-		}
-		memcpy((void *)(uintptr_t)dv->version_buffer, ver, sizeof(ver));
-		ret = ver_len;
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_GET_DDK_VERSION, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_MEM_FIND_CPU_OFFSET): {
@@ -1394,6 +1291,9 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_TLSTREAM_FLUSH):
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_TLSTREAM_FLUSH, arg);
 		break;
 	case _IOC_NR(KBASE_IOCTL_KINSTR_PRFCNT_ENUM_INFO): {
 		struct kbase_ioctl_kinstr_prfcnt_enum_info *ei =
@@ -1494,6 +1394,9 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 				r->same_va = true;
 				r->is_external_mmap = true;
 				r->imported_fd = dup_fd;
+				if (kctx->lifted_ctx)
+					(void)kbase_ko_lifted_register_region(kctx->lifted_ctx, r->gpu_va, r->va_pages,
+									      r->host_va, r->flags, r);
 				pthread_mutex_lock(&dev->lock);
 				dev->stats.mem_allocs++;
 				pthread_mutex_unlock(&dev->lock);
@@ -1554,9 +1457,10 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_SET_LIMITED_CORE_COUNT): {
-		const struct kbase_ioctl_set_limited_core_count *lc =
-			(const struct kbase_ioctl_set_limited_core_count *)arg;
-		if (!lc || lc->max_core_count == 0) { ret = -EINVAL; break; }
+		if (!arg) { ret = -EINVAL; break; }
+		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
+		if (ret == 0)
+			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_SET_LIMITED_CORE_COUNT, arg);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_QUEUE_GROUP_CLEAR_FAULTS): {
@@ -1620,14 +1524,20 @@ void *kbase_ko_mmap(struct kbase_ko_context *kctx, void *addr, size_t length,
 		return p ? p : MAP_FAILED;
 	}
 
-	/* Check CSF queue user-IO handles */
-	for (uint32_t i = 0; i < KBASE_MAX_QUEUES; i++) {
-		if (kctx->queues[i].active && kctx->queues[i].bound &&
-		    (kctx->queues[i].user_io_pgoff << LOCAL_PAGE_SHIFT) == off) {
-			void *p = kctx->queues[i].user_io_pages;
-			pthread_mutex_unlock(&kctx->lock);
-			return p ? p : MAP_FAILED;
-		}
+	/* Check lifted CSF queue user-IO handles (BASEP_MEM_CSF_USER_IO_PAGES_HANDLE). */
+	void *csf_io = NULL;
+	int bind_rc = kbase_ko_lifted_csf_complete_bind_mmap(kctx->lifted_ctx, off,
+							     csf_alloc_user_io_cb,
+							     csf_create_cs_state_cb,
+							     &csf_io);
+	if (bind_rc > 0) {
+		pthread_mutex_unlock(&kctx->lock);
+		return csf_io ? csf_io : MAP_FAILED;
+	}
+	if (bind_rc < 0) {
+		pthread_mutex_unlock(&kctx->lock);
+		errno = -bind_rc;
+		return MAP_FAILED;
 	}
 
 	/* Check SAME_VA cookie handles or direct GPU VA mappings */
@@ -1659,11 +1569,9 @@ int kbase_ko_munmap(struct kbase_ko_context *kctx, void *addr, size_t length)
 		pthread_mutex_unlock(&kctx->lock);
 		return 0;
 	}
-	for (uint32_t i = 0; i < KBASE_MAX_QUEUES; i++) {
-		if (kctx->queues[i].active && kctx->queues[i].user_io_pages == addr) {
-			pthread_mutex_unlock(&kctx->lock);
-			return 0;
-		}
+	if (kbase_ko_lifted_csf_owns_user_io(kctx->lifted_ctx, addr)) {
+		pthread_mutex_unlock(&kctx->lock);
+		return 0;
 	}
 	for (uint32_t i = 0; i < KBASE_MAX_ALLOCS; i++) {
 		if (kctx->allocs[i].active && kctx->allocs[i].host_va == addr) {

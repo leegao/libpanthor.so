@@ -80,6 +80,7 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
     src/kbase_ko_shim_runtime.c
     src/kbase_ko_gpuprops_backend.c
+    src/kbase_ko_lifted_bridge.c
 )
 target_include_directories(mali_kbase_ko
     PUBLIC
@@ -251,3 +252,11 @@ target_include_directories(test_v32_gcc14_and_uapi_audit PRIVATE
 )
 target_compile_options(test_v32_gcc14_and_uapi_audit PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/linux/kconfig.h)
 add_test(NAME test_v32_gcc14_and_uapi_audit COMMAND test_v32_gcc14_and_uapi_audit)
+
+add_executable(test_v33_m5_5_lifted_cutover tests/test_v33_m5_5_lifted_cutover.c)
+target_include_directories(test_v33_m5_5_lifted_cutover PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/uapi
+)
+target_link_libraries(test_v33_m5_5_lifted_cutover PRIVATE mali_kbase_ko)
+add_test(NAME test_v33_m5_5_lifted_cutover COMMAND test_v33_m5_5_lifted_cutover)
