@@ -92,6 +92,48 @@ struct device_node;
 #ifndef of_property_read_u8
 static inline int of_property_read_u8(const struct device_node *np, const char *name, u8 *out) { (void)np; (void)name; (void)out; return -EINVAL; }
 #endif
+#ifndef of_property_count_elems_of_size
+static inline int of_property_count_elems_of_size(const struct device_node *np, const char *propname, int elem_size) { (void)np; (void)propname; (void)elem_size; return -EINVAL; }
+#endif
+#ifndef of_property_read_u32_array
+static inline int of_property_read_u32_array(const struct device_node *np, const char *propname, u32 *out_values, size_t sz) { (void)np; (void)propname; (void)out_values; (void)sz; return -EINVAL; }
+#endif
+#ifndef of_get_child_by_name
+static inline struct device_node *of_get_child_by_name(const struct device_node *node, const char *name) { (void)node; (void)name; return NULL; }
+#endif
+#ifndef of_node_put
+static inline void of_node_put(struct device_node *node) { (void)node; }
+#endif
+#ifndef of_property_read_u32
+static inline int of_property_read_u32(const struct device_node *np, const char *propname, u32 *out_value) { (void)np; (void)propname; (void)out_value; return -EINVAL; }
+#endif
+#ifndef of_property_read_bool
+static inline bool of_property_read_bool(const struct device_node *np, const char *propname) { (void)np; (void)propname; return false; }
+#endif
+#ifndef of_get_property
+static inline const void *of_get_property(const struct device_node *node, const char *name, int *lenp) { (void)node; (void)name; if (lenp) *lenp = 0; return NULL; }
+#endif
+#ifndef of_property_read_string
+static inline int of_property_read_string(const struct device_node *np, const char *propname, const char **out_string) { (void)np; (void)propname; (void)out_string; return -EINVAL; }
+#endif
+#ifndef sysfs_streq
+static inline bool sysfs_streq(const char *s1, const char *s2) {
+	if (!s1 || !s2) return false;
+	while (*s1 && *s1 == *s2) { s1++; s2++; }
+	if (*s1 == '\n') s1++;
+	if (*s2 == '\n') s2++;
+	return *s1 == '\0' && *s2 == '\0';
+}
+#endif
+#ifndef fallthrough
+#define fallthrough do {} while (0)
+#endif
+#ifndef kbase_lockdep_assert_not_held
+#define kbase_lockdep_assert_not_held(l) ((void)(l))
+#endif
+#ifndef KBASE_DEBUG_ASSERT_MSG
+#define KBASE_DEBUG_ASSERT_MSG(expr, ...) do { (void)(expr); } while (0)
+#endif
 
 #ifndef __user
 #define __user
@@ -274,6 +316,7 @@ struct kbase_fault {
 	u64 extra_addr;
 	u32 status;
 	bool protected_mode;
+	bool poweroff_pending;
 };
 
 struct kbase_as {
@@ -339,7 +382,30 @@ static inline void module_put(struct module *m) { if (m) m->refcnt--; }
 struct device {
 	int kobj;
 	struct device_node *of_node;
+	void *driver_data;
 };
+
+struct notifier_block;
+typedef int (*notifier_fn_t)(struct notifier_block *nb, unsigned long action, void *data);
+struct notifier_block {
+	notifier_fn_t notifier_call;
+	struct notifier_block *next;
+	int priority;
+};
+
+struct kbase_clk_rate_listener;
+typedef void kbase_clk_rate_listener_on_change_t(struct kbase_clk_rate_listener *listener,
+						 u32 clk_index, u32 clk_rate_hz);
+struct kbase_clk_rate_listener {
+	struct list_head node;
+	kbase_clk_rate_listener_on_change_t *notify;
+};
+struct kbase_clk_data;
+struct kbase_clk_rate_trace_op_conf;
+#ifndef BASE_MAX_NR_CLOCKS_REGULATORS
+#define BASE_MAX_NR_CLOCKS_REGULATORS 2
+#endif
+
 
 struct kbase_disjoint_event {
 	atomic_t count;
@@ -347,7 +413,7 @@ struct kbase_disjoint_event {
 };
 
 #ifndef BITS_PER_LONG
-#define BITS_PER_LONG (sizeof(unsigned long) * 8U)
+#define BITS_PER_LONG 64
 #endif
 #ifndef BITS_TO_LONGS
 #define BITS_TO_LONGS(nr) (((nr) + BITS_PER_LONG - 1U) / BITS_PER_LONG)
@@ -433,6 +499,17 @@ static inline void dma_fence_put(struct dma_fence *fence)
 typedef uint64_t phys_addr_t;
 typedef struct { pthread_mutex_t m; } spinlock_t;
 static inline void spin_lock_init(spinlock_t *l) { pthread_mutex_init(&l->m, NULL); }
+
+struct kbase_clk_rate_trace_manager {
+	bool gpu_idle;
+	struct kbase_clk_data *clks[BASE_MAX_NR_CLOCKS_REGULATORS];
+	struct kbase_clk_rate_trace_op_conf *clk_rate_trace_ops;
+	struct list_head listeners;
+	spinlock_t lock;
+};
+#ifndef GPU_SYSC_ALLOC_COUNT
+#define GPU_SYSC_ALLOC_COUNT 8
+#endif
 static inline void spin_lock(spinlock_t *l) { pthread_mutex_lock(&l->m); }
 static inline void spin_unlock(spinlock_t *l) { pthread_mutex_unlock(&l->m); }
 #define spin_lock_irqsave(l, f) do { (void)(f); spin_lock(l); } while (0)
@@ -637,8 +714,8 @@ static inline int kbase_pm_gpu_freq_init(struct kbase_device *kbdev)
 	return 0;
 }
 u64 kbase_csf_timeout_get(struct kbase_device *const kbdev);
-static inline void kbase_pm_register_access_enable(struct kbase_device *kbdev) { (void)kbdev; }
-static inline void kbase_pm_register_access_disable(struct kbase_device *kbdev) { (void)kbdev; }
+void kbase_pm_register_access_enable(struct kbase_device *kbdev);
+void kbase_pm_register_access_disable(struct kbase_device *kbdev);
 struct kbase_va_region *kbase_mem_alloc(struct kbase_context *kctx, u64 va_pages, u64 commit_pages,
 					u64 extension, u64 *flags, u64 *gpu_va,
 					enum kbase_caller_mmu_sync_info mmu_sync_info);
@@ -823,7 +900,6 @@ struct task_struct;
 #define KBASE_COOKIE_MASK (~0UL)
 #endif
 #ifndef KBASE_PM_SUSPEND_HANDLER_DONT_INCREASE
-#define KBASE_PM_SUSPEND_HANDLER_DONT_INCREASE 2
 #endif
 #ifndef PIDTYPE_PID
 #define PIDTYPE_PID 0
@@ -1023,6 +1099,25 @@ struct timespec64 {
 typedef s64 ktime_t;
 static inline ktime_t ktime_sub(ktime_t lhs, ktime_t rhs) { return lhs - rhs; }
 static inline s64 ktime_to_ms(ktime_t kt) { return kt / 1000000LL; }
+enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
+enum hrtimer_mode { HRTIMER_MODE_ABS = 0, HRTIMER_MODE_REL = 1 };
+struct hrtimer {
+	enum hrtimer_restart (*function)(struct hrtimer *);
+	ktime_t expires;
+};
+static inline void hrtimer_init(struct hrtimer *t, int clock_id, enum hrtimer_mode mode) { (void)clock_id; (void)mode; memset(t, 0, sizeof(*t)); }
+static inline void hrtimer_start(struct hrtimer *t, ktime_t tim, enum hrtimer_mode mode) { (void)mode; if (t) t->expires = tim; }
+static inline int hrtimer_cancel(struct hrtimer *t) { (void)t; return 0; }
+static inline int hrtimer_try_to_cancel(struct hrtimer *t) { (void)t; return 0; }
+static inline bool hrtimer_active(const struct hrtimer *t) { (void)t; return false; }
+static inline bool hrtimer_is_queued(struct hrtimer *t) { (void)t; return false; }
+static inline u64 hrtimer_forward_now(struct hrtimer *t, ktime_t interval) { (void)t; (void)interval; return 1; }
+static inline ktime_t ns_to_ktime(u64 ns) { return (ktime_t)ns; }
+static inline ktime_t ms_to_ktime(u64 ms) { return (ktime_t)(ms * 1000000ULL); }
+static inline ktime_t ktime_set(const s64 secs, const unsigned long nsecs) { return (ktime_t)(secs * 1000000000LL + (s64)nsecs); }
+static inline s64 ktime_to_ns(ktime_t kt) { return kt; }
+static inline s64 ktime_to_us(ktime_t kt) { return kt / 1000LL; }
+
 static inline u64 ktime_get_raw_ns(void)
 {
 	struct timespec ts;
@@ -1086,11 +1181,28 @@ enum kbase_mmu_op_type {
 	KBASE_MMU_OP_FLUSH_PT,
 	KBASE_MMU_OP_FLUSH_MEM,
 };
-enum kbase_l2_core_state {
-	KBASE_L2_OFF = 0,
-	KBASE_L2_PEND_ON,
-	KBASE_L2_ON,
-	KBASE_L2_PEND_OFF,
+#include <backend/gpu/mali_kbase_pm_defs.h>
+struct kbase_arbiter_vm_state { struct mutex vm_state_lock; };
+typedef int irqreturn_t;
+typedef irqreturn_t (*irq_handler_t)(int, void *);
+struct kbase_pm_device_data {
+	struct mutex lock;
+	atomic_t active_count;
+	bool suspending;
+	bool resuming;
+	bool runtime_active;
+	int runtime_suspend_result;
+	atomic_t gpu_lost;
+	wait_queue_head_t zero_active_count_wait;
+	wait_queue_head_t resume_wait;
+	u64 debug_core_mask;
+	int (*callback_power_runtime_init)(struct kbase_device *kbdev);
+	void (*callback_power_runtime_term)(struct kbase_device *kbdev);
+	u32 dvfs_period;
+	struct kbase_pm_backend_data backend;
+	struct kbase_arbiter_vm_state *arb_vm_state;
+	atomic_t gpu_users_waiting;
+	struct kbase_clk_rate_trace_manager clk_rtm;
 };
 #ifndef KBASE_LOCK_REGION_MAX_SIZE_LOG2
 #define KBASE_LOCK_REGION_MAX_SIZE_LOG2 48
@@ -1263,23 +1375,28 @@ struct kbase_device {
 	struct kbase_disjoint_event disjoint_event;
 	spinlock_t hwaccess_lock;
 	spinlock_t mmu_mask_change;
+	struct mutex mmu_hw_mutex;
+	struct kbase_hwcnt_context *hwcnt_gpu_ctx;
+	struct kbase_kinstr_prfcnt_context *kinstr_prfcnt_ctx;
+	struct { int dummy; } hwcnt_gpu_iface;
+	struct {
+		struct {
+			atomic_t reset_gpu;
+		} backend;
+	} hwaccess;
+	bool protected_mode;
+	bool poweroff_pending;
 	atomic_t faults_pending;
 	int nr_hw_address_spaces;
+	int nr_user_address_spaces;
+	u16 as_free;
+	struct kbase_context *as_to_kctx[16];
 	bool mmu_unresponsive;
 	bool irq_reset_flush;
-	struct {
-		atomic_t active_count;
-		struct mutex lock;
-		atomic_t gpu_users_waiting;
-		wait_queue_head_t resume_wait;
-		struct {
-			bool db_mirror_interrupt_enabled;
-			bool gpu_sleep_mode_active;
-			enum kbase_l2_core_state l2_state;
-			bool apply_hw_issue_TITANHW_2938_wa;
-			bool has_host_pwr_iface;
-		} backend;
-	} pm;
+	struct kbase_pm_device_data pm;
+	u32 sysc_alloc[GPU_SYSC_ALLOC_COUNT];
+	u32 mma_wa_id;
+	u8 pbha_propagate_bits;
 	bool cache_clean_in_progress;
 	u32 cache_clean_queued;
 	wait_queue_head_t cache_clean_wait;
@@ -1325,11 +1442,16 @@ struct kbase_device {
 			unsigned long csg_inuse_bitmap[BITS_TO_LONGS(KBASEP_MAX_CSG_SLOTS)];
 			enum kbase_csf_scheduler_state state;
 			struct kbase_csf_sched_heap_reclaim_mgr reclaim_mgr;
+			bool kthread_running;
+			atomic_t pending_runtime_suspend_work;
 		} scheduler;
 		u32 *page_fault_cnt_ptr;
 		u32 page_fault_cnt;
 		struct protected_memory_allocator_device *pma_dev;
 		atomic64_t progress_timeout;
+		bool firmware_hctl_core_pwr;
+		bool firmware_inited;
+		struct kbase_mmu_table_ctx mcu_mmu;
 	} csf;
 	struct memory_group_manager_device *mgm_dev;
 	struct memory_group_manager_device default_mgm_dev;
@@ -1474,7 +1596,7 @@ static inline void kbase_ctx_flag_clear(struct kbase_context *kctx, enum kbase_c
 }
 static inline int kbase_mem_evictable_init(struct kbase_context *kctx) { (void)kctx; return 0; }
 static inline void kbase_mem_evictable_deinit(struct kbase_context *kctx) { (void)kctx; }
-static inline int kbase_ctx_sched_init_ctx(struct kbase_context *kctx) { if (kctx) kctx->as_nr = KBASEP_AS_NR_INVALID; return 0; }
+int kbase_ctx_sched_init_ctx(struct kbase_context *kctx);
 static inline int kbase_mmu_init(struct kbase_device *kbdev, struct kbase_mmu_table_ctx *mmut, struct kbase_context *kctx, u32 group_id)
 {
 	(void)kbdev; (void)kctx;
@@ -1488,16 +1610,59 @@ static inline int kbase_jit_init(struct kbase_context *kctx) { (void)kctx; retur
 static inline void kbase_jit_term(struct kbase_context *kctx) { (void)kctx; }
 static inline int kbase_csf_ctx_init(struct kbase_context *kctx) { (void)kctx; return 0; }
 static inline void kbase_csf_ctx_term(struct kbase_context *kctx) { (void)kctx; }
-static inline int kbase_pm_context_active_handle_suspend(struct kbase_device *kbdev, int handler)
-{
-	(void)kbdev; (void)handler;
-	return 0;
-}
-#include <backend/gpu/mali_kbase_pm_internal.h>
+#include <mali_kbase_pm.h>
+static inline bool kbase_pm_is_active(struct kbase_device *kbdev) { return kbdev && atomic_read(&kbdev->pm.active_count) > 0; }
+#ifndef dev_warn_once
+#define dev_warn_once(dev, fmt, ...) do { (void)(dev); (void)(fmt); } while (0)
+#endif
+static inline void kbase_csf_scheduler_pm_single_refcount(struct kbase_device *kbdev) { (void)kbdev; }
+static inline int kbase_csf_scheduler_pm_suspend_no_lock(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_csf_scheduler_pm_resume_no_lock(struct kbase_device *kbdev) { (void)kbdev; }
+static inline u32 kbase_csf_firmware_get_mcu_core_pwroff_time(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_csf_firmware_reset_mcu_core_pwroff_time(struct kbase_device *kbdev) { (void)kbdev; }
+static inline int kbase_reset_gpu_prevent_and_wait(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_reset_gpu_allow(struct kbase_device *kbdev) { (void)kbdev; }
+static inline int kbase_reset_gpu_wait(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline bool kbase_reset_gpu_is_active(struct kbase_device *kbdev) { (void)kbdev; return false; }
+static inline int kbase_csf_scheduler_pm_suspend(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_csf_scheduler_pm_resume(struct kbase_device *kbdev) { (void)kbdev; }
+static inline void kbase_kinstr_prfcnt_suspend(struct kbase_kinstr_prfcnt_context *ctx) { (void)ctx; }
+static inline void kbase_kinstr_prfcnt_resume(struct kbase_kinstr_prfcnt_context *ctx) { (void)ctx; }
+#ifndef KBASE_RESET_GPU_NOT_PENDING
+#define KBASE_RESET_GPU_NOT_PENDING 0
+#endif
+static inline void kbase_csf_scheduler_reset(struct kbase_device *kbdev, bool gpu_lost) { (void)kbdev; (void)gpu_lost; }
+static inline u32 kbase_csf_scheduler_get_nr_active_csgs(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline int kbase_csf_scheduler_handle_runtime_suspend(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_hwcnt_backend_csf_on_unrecoverable_error(void *iface) { (void)iface; }
+static inline bool is_gpu_level_suspend_supported(struct kbase_device *kbdev) { (void)kbdev; return false; }
+static inline bool kbase_csf_scheduler_check_gls_success(struct kbase_device *kbdev) { (void)kbdev; return true; }
+static inline bool kbase_csf_scheduler_finalize_gpu_suspend(struct kbase_device *kbdev) { (void)kbdev; return false; }
+static inline int kbase_reset_gpu_try_prevent(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_csf_scheduler_wakeup(struct kbase_device *kbdev) { (void)kbdev; }
+#ifndef dev_WARN_ONCE
+#define dev_WARN_ONCE(dev, cond, fmt, ...) do { (void)(dev); (void)(cond); (void)(fmt); } while (0)
+#endif
+#ifndef kbase_csf_wait_event_killable_timeout
+#define kbase_csf_wait_event_killable_timeout(kbdev, wq, cond, timeout) ((void)(kbdev), (void)(wq), (cond) ? (long)(timeout) : 1L)
+#endif
+static inline void kbase_mmu_update(struct kbase_device *kbdev, struct kbase_mmu_table_ctx *mmut, int as_nr) { (void)kbdev; (void)mmut; (void)as_nr; }
+static inline void kbase_mmu_disable_as(struct kbase_device *kbdev, int as_nr) { (void)kbdev; (void)as_nr; }
+void kbase_ctx_sched_remove_ctx_nolock(struct kbase_context *kctx);
 static inline void kbase_gpu_vm_lock_with_pmode_sync(struct kbase_context *kctx) { (void)kctx; }
 static inline void kbase_gpu_vm_unlock_with_pmode_sync(struct kbase_context *kctx) { (void)kctx; }
 #ifndef wait_event
 #define wait_event(wq, cond) do { (void)(wq); (void)(cond); } while (0)
+#ifndef WQ_HIGHPRI
+#define WQ_HIGHPRI (1U << 4)
+#endif
+#ifndef read_poll_timeout_atomic
+#define read_poll_timeout_atomic(op, val, cond, delay_us, timeout_us, delay_before_read, args...) 	({ (void)(delay_us); (void)(timeout_us); (void)(delay_before_read); (val) = op(args); (cond) ? 0 : -ETIMEDOUT; })
+#endif
+#ifndef wait_event_killable
+#define wait_event_killable(wq, cond) ((void)(wq), (cond) ? 0 : 0)
+#endif
+static inline bool mutex_is_locked(struct mutex *m) { (void)m; return false; }
 #endif
 #ifndef KBASE_TLSTREAM_TL_NEW_CTX
 #define KBASE_TLSTREAM_TL_NEW_CTX(kbdev, kctx, id, tgid) do { (void)(kbdev); (void)(kctx); (void)(id); (void)(tgid); } while (0)
@@ -1526,8 +1691,8 @@ static inline void bitmap_copy(unsigned long *dst, const unsigned long *src, uns
 	memcpy(dst, src, BITS_TO_LONGS(nbits) * sizeof(unsigned long));
 }
 static inline bool kbase_has_arbiter(struct kbase_device *kbdev) { (void)kbdev; return false; }
-static inline bool kbase_pm_is_suspending(struct kbase_device *kbdev) { (void)kbdev; return false; }
-static inline bool kbase_pm_is_resuming(struct kbase_device *kbdev) { (void)kbdev; return false; }
+static inline bool kbase_pm_is_suspending(struct kbase_device *kbdev) { return kbdev ? kbdev->pm.suspending : false; }
+static inline bool kbase_pm_is_resuming(struct kbase_device *kbdev) { return kbdev ? kbdev->pm.resuming : false; }
 static inline void kbase_timeline_post_kbase_context_destroy(struct kbase_context *kctx) { (void)kctx; }
 #ifndef vzalloc
 static inline void *vzalloc(size_t sz) { return calloc(1, sz); }
@@ -1756,6 +1921,9 @@ static inline int mutex_trylock(struct mutex *m)
 #ifndef jiffies
 #define jiffies ((unsigned long)(ktime_get_raw_ns() / 1000000ULL))
 static inline ktime_t ktime_get_raw(void) { return (ktime_t)ktime_get_raw_ns(); }
+static inline ktime_t ktime_get(void) { return (ktime_t)ktime_get_raw_ns(); }
+static inline ktime_t ktime_get_real(void) { return (ktime_t)ktime_get_raw_ns(); }
+
 #endif
 #ifndef KBASE_RESERVED_REG_JIT_ALLOC
 #define KBASE_RESERVED_REG_JIT_ALLOC ((struct kbase_va_region *)0x1)
@@ -1863,10 +2031,7 @@ static inline void kbase_jit_free(struct kbase_context *kctx, struct kbase_va_re
 {
 	(void)kctx; (void)reg;
 }
-static inline int kbasep_jit_alloc_validate(struct kbase_context *kctx, struct base_jit_alloc_info *info)
-{
-	(void)kctx; (void)info; return 0;
-}
+int kbasep_jit_alloc_validate(struct kbase_context *kctx, struct base_jit_alloc_info *info);
 static inline void *kbase_sticky_resource_acquire(struct kbase_context *kctx, u64 gpu_addr, size_t *size)
 {
 	(void)kctx; (void)gpu_addr; (void)size; return NULL;
@@ -1983,6 +2148,7 @@ static inline void put_unused_fd(unsigned int fd) { (void)fd; }
 #include <mali_kbase_io.h>
 #include <hw_access/mali_kbase_hw_access_regmap.h>
 #include <hw_access/mali_kbase_hw_access.h>
+#include <backend/gpu/mali_kbase_pm_internal.h>
 #include <mmu/mali_kbase_mmu_hw.h>
 #include <device/mali_kbase_device.h>
 static inline void kbase_debug_csf_fault_notify(struct kbase_device *kbdev, struct kbase_context *kctx, int type) { (void)kbdev; (void)kctx; (void)type; }
@@ -1993,12 +2159,12 @@ static inline void kbase_csf_ctx_report_page_fault_for_active_groups(struct kbas
 /* provided by lifted mmu/mali_kbase_mmu_hw_direct.c */
 static inline bool kbase_as_has_bus_fault(struct kbase_as *as, struct kbase_fault *fault) { return fault == &as->bf_data; }
 static inline bool kbase_as_has_page_fault(struct kbase_as *as, struct kbase_fault *fault) { return fault == &as->pf_data; }
-static inline struct kbase_context *kbase_ctx_sched_as_to_ctx_nolock(struct kbase_device *kbdev, size_t as_nr) { (void)kbdev; (void)as_nr; return NULL; }
-static inline struct kbase_context *kbase_ctx_sched_as_to_ctx(struct kbase_device *kbdev, size_t as_nr) { (void)kbdev; (void)as_nr; return NULL; }
-static inline struct kbase_context *kbase_ctx_sched_as_to_ctx_refcount(struct kbase_device *kbdev, size_t as_nr) { (void)kbdev; (void)as_nr; return NULL; }
-static inline void kbase_ctx_sched_retain_ctx_refcount(struct kbase_context *kctx) { if (kctx) atomic_inc(&kctx->refcount); }
-static inline void kbase_ctx_sched_release_ctx(struct kbase_context *kctx) { if (kctx) atomic_dec(&kctx->refcount); }
-static inline void kbase_ctx_sched_release_ctx_lock(struct kbase_context *kctx) { if (kctx) atomic_dec(&kctx->refcount); }
+struct kbase_context *kbase_ctx_sched_as_to_ctx_nolock(struct kbase_device *kbdev, size_t as_nr);
+struct kbase_context *kbase_ctx_sched_as_to_ctx(struct kbase_device *kbdev, size_t as_nr);
+struct kbase_context *kbase_ctx_sched_as_to_ctx_refcount(struct kbase_device *kbdev, size_t as_nr);
+void kbase_ctx_sched_retain_ctx_refcount(struct kbase_context *kctx);
+void kbase_ctx_sched_release_ctx(struct kbase_context *kctx);
+void kbase_ctx_sched_release_ctx_lock(struct kbase_context *kctx);
 static inline void kbase_mmu_page_fault_worker(struct work_struct *data) { (void)data; }
 static inline void kbase_mmu_bus_fault_worker(struct work_struct *data) { (void)data; }
 #ifndef WQ_UNBOUND
@@ -2061,12 +2227,11 @@ static inline bool kbase_hw_has_l2_slice_hash_feature(struct kbase_device *kbdev
 #define GENMASK(h, l) (((~0UL) - (1UL << (l)) + 1) & (~0UL >> (64 - 1 - (h))))
 #endif
 #ifndef PLATFORM_FUNCS
-struct kbase_platform_funcs_conf {
-	int (*platform_init_func)(struct kbase_device *kbdev);
-	void (*platform_term_func)(struct kbase_device *kbdev);
-	int (*platform_late_init_func)(struct kbase_device *kbdev);
-	void (*platform_late_term_func)(struct kbase_device *kbdev);
-};
+#include <mali_kbase_config.h>
+#ifndef POWER_MANAGEMENT_CALLBACKS
+#define POWER_MANAGEMENT_CALLBACKS NULL
+#endif
+enum kbase_devfreq_work_type { DEVFREQ_WORK_NONE = 0, DEVFREQ_WORK_SUSPEND, DEVFREQ_WORK_RESUME };
 #define PLATFORM_FUNCS (NULL)
 #endif
 

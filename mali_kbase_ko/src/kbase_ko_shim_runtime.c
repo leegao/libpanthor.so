@@ -182,6 +182,36 @@ void mali_writel(u32 val, volatile void __iomem *addr)
 				mmio_write32_raw(0x2CU, raw & mmio_read32_raw(0x28U));
 			}
 			return;
+		} else if (off == 0x180U || off == 0x184U) { /* SHADER_PWRON LO/HI */
+			u32 r_off = (off == 0x180U) ? 0x140U : 0x144U;
+			mmio_write32_raw(off, val);
+			mmio_write32_raw(r_off, mmio_read32_raw(r_off) | val);
+			return;
+		} else if (off == 0x190U || off == 0x194U) { /* TILER_PWRON LO/HI */
+			u32 r_off = (off == 0x190U) ? 0x150U : 0x154U;
+			mmio_write32_raw(off, val);
+			mmio_write32_raw(r_off, mmio_read32_raw(r_off) | val);
+			return;
+		} else if (off == 0x1A0U || off == 0x1A4U) { /* L2_PWRON LO/HI */
+			u32 r_off = (off == 0x1A0U) ? 0x160U : 0x164U;
+			mmio_write32_raw(off, val);
+			mmio_write32_raw(r_off, mmio_read32_raw(r_off) | val);
+			return;
+		} else if (off == 0x1C0U || off == 0x1C4U) { /* SHADER_PWROFF LO/HI */
+			u32 r_off = (off == 0x1C0U) ? 0x140U : 0x144U;
+			mmio_write32_raw(off, val);
+			mmio_write32_raw(r_off, mmio_read32_raw(r_off) & ~val);
+			return;
+		} else if (off == 0x1D0U || off == 0x1D4U) { /* TILER_PWROFF LO/HI */
+			u32 r_off = (off == 0x1D0U) ? 0x150U : 0x154U;
+			mmio_write32_raw(off, val);
+			mmio_write32_raw(r_off, mmio_read32_raw(r_off) & ~val);
+			return;
+		} else if (off == 0x1E0U || off == 0x1E4U) { /* L2_PWROFF LO/HI */
+			u32 r_off = (off == 0x1E0U) ? 0x160U : 0x164U;
+			mmio_write32_raw(off, val);
+			mmio_write32_raw(r_off, mmio_read32_raw(r_off) & ~val);
+			return;
 		} else if (off == 0x2000U) { /* MMU_CONTROL_IRQ_RAWSTAT */
 			mmio_write32_raw(0x2000U, val);
 			mmio_write32_raw(0x200CU, val & mmio_read32_raw(0x2008U));
@@ -230,11 +260,8 @@ void mali_writeq(u64 val, volatile void __iomem *addr)
 {
 	if (!addr)
 		return;
-	u32 off = 0;
-	if (kbase_ko_mmio_offset(addr, &off) && off == 0x88U)
-		g_kbase_timestamp_offset = val;
-	if (addr)
-		memcpy((void *)addr, &val, sizeof(val));
+	mali_writel((u32)(val & 0xFFFFFFFFULL), addr);
+	mali_writel((u32)(val >> 32), (volatile void __iomem *)((volatile u8 *)addr + 4));
 }
 
 void kbase_pm_request_gpu_cycle_counter(struct kbase_device *kbdev) { (void)kbdev; }
@@ -569,4 +596,294 @@ void kbase_ko_mmio_record_va_fault(uint64_t gpu_va, uint32_t fault_status)
 {
 	if (g_kbase_active_kbdev)
 		kbase_ko_mmio_inject_mmu_fault(g_kbase_active_kbdev, 0U, gpu_va, fault_status);
+}
+
+#include <linux/platform_device.h>
+
+struct kbase_clk_rate_trace_op_conf arb_clk_rate_trace_ops;
+
+struct platform_device *platform_device_alloc(const char *name, int id)
+{
+	struct platform_device *pdev = (struct platform_device *)calloc(1, sizeof(*pdev));
+	if (!pdev)
+		return NULL;
+	pdev->name = name;
+	pdev->id = id;
+	return pdev;
+}
+
+int platform_device_add_resources(struct platform_device *pdev,
+				  const struct resource *res, unsigned int num)
+{
+	if (!pdev)
+		return -EINVAL;
+	if (!res || num == 0)
+		return 0;
+	struct resource *copy = (struct resource *)calloc(num, sizeof(*copy));
+	if (!copy)
+		return -ENOMEM;
+	memcpy(copy, res, num * sizeof(*copy));
+	free(pdev->resource);
+	pdev->resource = copy;
+	pdev->num_resources = num;
+	return 0;
+}
+
+int platform_device_add_data(struct platform_device *pdev,
+			     const void *data, size_t size)
+{
+	(void)pdev;
+	(void)data;
+	(void)size;
+	return 0;
+}
+
+int platform_device_add(struct platform_device *pdev)
+{
+	return pdev ? 0 : -EINVAL;
+}
+
+void platform_device_put(struct platform_device *pdev)
+{
+	if (!pdev)
+		return;
+	free(pdev->resource);
+	free(pdev);
+}
+
+void platform_device_unregister(struct platform_device *pdev)
+{
+	platform_device_put(pdev);
+}
+
+/* Virtual-MMIO-backed PM driver hooks for lifted mali_kbase_pm*.c (M2). */
+static void kbase_ko_mmio_sync_pm_state(struct kbase_device *kbdev)
+{
+	if (!kbdev)
+		return;
+	if (kbdev->pm.backend.l2_desired) {
+		kbdev->pm.backend.l2_state = KBASE_L2_ON;
+		kbdev->pm.backend.gpu_ready = true;
+		if (kbdev->reg) {
+			u64 l2_present = kbase_reg_read64(kbdev, GPU_CONTROL_ENUM(L2_PRESENT));
+			if (l2_present == 0)
+				l2_present = 1ULL;
+			kbase_reg_write64(kbdev, GPU_CONTROL_ENUM(L2_PWRON), l2_present);
+		}
+	} else if (!kbdev->pm.backend.l2_always_on) {
+		kbdev->pm.backend.l2_state = KBASE_L2_OFF;
+	}
+	if (!kbdev->pm.backend.shaders_desired && kbdev->pm.backend.pm_current_policy &&
+	    kbdev->pm.backend.pm_current_policy->shaders_needed &&
+	    kbdev->pm.backend.pm_current_policy->shaders_needed(kbdev))
+		kbdev->pm.backend.shaders_desired = true;
+	if (kbdev->pm.backend.shaders_desired) {
+		kbdev->pm.backend.shaders_state = KBASE_SHADERS_ON_CORESTACK_ON;
+		kbdev->pm.backend.shaders_avail = kbdev->gpu_props.shader_present ?
+			kbdev->gpu_props.shader_present : 0x7fULL;
+		if (kbdev->reg) {
+			kbase_reg_write64(kbdev, GPU_CONTROL_ENUM(SHADER_PWRON),
+					  kbdev->pm.backend.shaders_avail);
+		}
+	} else {
+		kbdev->pm.backend.shaders_state = KBASE_SHADERS_OFF_CORESTACK_OFF;
+		kbdev->pm.backend.shaders_avail = 0;
+	}
+	if (kbdev->pm.backend.mcu_desired)
+		kbdev->pm.backend.mcu_state = KBASE_MCU_ON;
+	else
+		kbdev->pm.backend.mcu_state = KBASE_MCU_OFF;
+}
+
+void kbase_pm_update_state(struct kbase_device *kbdev)
+{
+	kbase_ko_mmio_sync_pm_state(kbdev);
+}
+
+int kbase_pm_wait_for_desired_state(struct kbase_device *kbdev)
+{
+	kbase_ko_mmio_sync_pm_state(kbdev);
+	return 0;
+}
+
+int kbase_pm_wait_for_l2_powered(struct kbase_device *kbdev)
+{
+	if (!kbdev)
+		return -EINVAL;
+	kbdev->pm.backend.l2_desired = true;
+	kbase_ko_mmio_sync_pm_state(kbdev);
+	return 0;
+}
+
+int kbase_pm_wait_for_cores_ready(struct kbase_device *kbdev)
+{
+	kbase_ko_mmio_sync_pm_state(kbdev);
+	return 0;
+}
+
+u64 kbase_pm_get_ready_cores(struct kbase_device *kbdev, enum kbase_pm_core_type type)
+{
+	if (!kbdev)
+		return 0;
+	if (type == KBASE_PM_CORE_SHADER)
+		return kbdev->pm.backend.shaders_avail ?
+			kbdev->pm.backend.shaders_avail : kbdev->gpu_props.shader_present;
+	if (type == KBASE_PM_CORE_L2)
+		return kbdev->gpu_props.l2_present ? kbdev->gpu_props.l2_present : 1ULL;
+	if (type == KBASE_PM_CORE_TILER)
+		return kbdev->gpu_props.tiler_present ? kbdev->gpu_props.tiler_present : 1ULL;
+	return 0;
+}
+
+u64 kbase_pm_get_present_cores(struct kbase_device *kbdev, enum kbase_pm_core_type type)
+{
+	if (!kbdev)
+		return 0;
+	if (type == KBASE_PM_CORE_SHADER)
+		return kbdev->gpu_props.shader_present ? kbdev->gpu_props.shader_present : 0x7fULL;
+	if (type == KBASE_PM_CORE_L2)
+		return kbdev->gpu_props.l2_present ? kbdev->gpu_props.l2_present : 1ULL;
+	if (type == KBASE_PM_CORE_TILER)
+		return kbdev->gpu_props.tiler_present ? kbdev->gpu_props.tiler_present : 1ULL;
+	return 0;
+}
+
+u64 kbase_pm_get_trans_cores(struct kbase_device *kbdev, enum kbase_pm_core_type type)
+{
+	(void)kbdev;
+	(void)type;
+	return 0;
+}
+
+bool kbase_pm_is_mcu_desired(struct kbase_device *kbdev)
+{
+	return kbdev ? kbdev->pm.backend.mcu_desired : false;
+}
+
+bool kbase_pm_is_l2_desired(struct kbase_device *kbdev)
+{
+	return kbdev ? kbdev->pm.backend.l2_desired : false;
+}
+
+
+
+
+
+int kbase_pm_driver_init(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+	return 0;
+}
+
+void kbase_pm_driver_term(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+}
+
+
+
+bool kbase_pm_is_mcu_inactive(struct kbase_device *kbdev, enum kbase_mcu_state state)
+{
+	(void)kbdev;
+	return state == KBASE_MCU_OFF || state == KBASE_MCU_ON_HALT || state == KBASE_MCU_IN_SLEEP;
+}
+
+void kbase_pm_enable_interrupts(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+}
+
+void kbase_pm_disable_interrupts(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+}
+
+void kbase_pm_disable_interrupts_nolock(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+}
+
+void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
+{
+	(void)kbdev;
+	(void)is_resume;
+}
+
+bool kbase_pm_clock_off(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+	return true;
+}
+
+int kbase_pm_protected_mode_disable(struct kbase_device *kbdev)
+{
+	if (kbdev)
+		kbdev->protected_mode = false;
+	return 0;
+}
+
+void kbase_pm_cancel_deferred_poweroff(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+}
+
+void kbase_synchronize_irqs(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+}
+
+int kbase_pm_state_machine_init(struct kbase_device *kbdev)
+{
+	if (!kbdev)
+		return -EINVAL;
+	kbdev->pm.backend.l2_state = KBASE_L2_OFF;
+	kbdev->pm.backend.shaders_state = KBASE_SHADERS_OFF_CORESTACK_OFF;
+	kbdev->pm.backend.mcu_state = KBASE_MCU_OFF;
+	return 0;
+}
+
+void kbase_pm_state_machine_term(struct kbase_device *kbdev)
+{
+	if (!kbdev)
+		return;
+	kbdev->pm.backend.l2_state = KBASE_L2_OFF;
+	kbdev->pm.backend.shaders_state = KBASE_SHADERS_OFF_CORESTACK_OFF;
+	kbdev->pm.backend.mcu_state = KBASE_MCU_OFF;
+}
+
+int kbase_pm_init_hw(struct kbase_device *kbdev, unsigned int flags)
+{
+	(void)flags;
+	if (!kbdev)
+		return -EINVAL;
+	kbdev->pm.backend.l2_desired = true;
+	kbdev->pm.backend.shaders_desired = true;
+	kbdev->pm.backend.mcu_desired = true;
+	kbase_ko_mmio_sync_pm_state(kbdev);
+	return 0;
+}
+
+int kbase_pm_wait_for_poweroff_work_complete(struct kbase_device *kbdev)
+{
+	(void)kbdev;
+	return 0;
+}
+
+static struct kbase_io_resources g_kbase_fake_io_resources = {
+	.job_irq_number = 32,
+	.mmu_irq_number = 33,
+	.gpu_irq_number = 34,
+	.io_memory_region = {
+		.start = 0x10000000ULL,
+		.end = 0x1000FFFFULL,
+	},
+};
+
+static struct kbase_platform_config g_kbase_fake_platform_config = {
+	.io_resources = &g_kbase_fake_io_resources,
+};
+
+struct kbase_platform_config *kbase_get_platform_config(void)
+{
+	return &g_kbase_fake_platform_config;
 }
