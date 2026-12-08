@@ -114,9 +114,6 @@ def setup_ddk_r54p3(predownloaded: Path, prebuilts: Path, clean: bool) -> bool:
             ],
         )
         install_dir(payload, dst, clean=clean)
-        obsolete = dst / "libmali_kbase_emu_stub.so"
-        if obsolete.exists():
-            obsolete.unlink()
     print(f"[ok]   ddk_r54p3 -> {dst} (from {archive.name})")
     return True
 
