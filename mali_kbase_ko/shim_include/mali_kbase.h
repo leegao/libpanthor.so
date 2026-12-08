@@ -857,6 +857,8 @@ struct kbase_queue {
 	s8 doorbell_nr;
 	bool enabled;
 	struct tagged_addr phys[2];
+	u64 user_io_gpu_va;
+	u8 group_priority;
 	u64 db_file_offset;
 	u8 handle;
 	atomic_t refcount;
@@ -932,8 +934,170 @@ struct kbase_csf_sched_heap_reclaim_mgr {
 	} offslot_setting;
 };
 
+#ifndef SZ_4K
+#define SZ_4K 0x00001000
+#endif
+#ifndef KBASEP_NUM_CS_USER_IO_PAGES
+#define KBASEP_NUM_CS_USER_IO_PAGES (2)
+#endif
+#ifndef TRACE_BUFFER_ENTRY_NAME_OFFSET
+#define TRACE_BUFFER_ENTRY_NAME_OFFSET (0x1C)
+#endif
+#ifndef KBASE_CSF_FIRMWARE_LOG_POLL_PERIOD_MS_DEFAULT
+#define KBASE_CSF_FIRMWARE_LOG_POLL_PERIOD_MS_DEFAULT 25
+#endif
+
+struct kbase_csf_mapping {
+	struct tagged_addr *phys;
+	void *cpu_addr;
+	struct kbase_va_region *va_reg;
+	unsigned int num_pages;
+};
+
+struct kbase_csf_trace_buffers {
+	struct list_head list;
+	struct kbase_csf_mapping mcu_rw;
+	struct kbase_csf_mapping mcu_write;
+};
+
+struct kbase_csf_cmd_stream_info {
+	struct kbase_device *kbdev;
+	u32 features;
+	u32 gid;
+	u32 sid;
+};
+
+struct kbase_csf_cmd_stream_group_info {
+	struct kbase_device *kbdev;
+	u32 features;
+	u32 gid;
+	u32 suspend_size;
+	u32 protm_suspend_size;
+	u32 stream_num;
+	u32 stream_stride;
+	struct kbase_csf_cmd_stream_info *streams;
+};
+
+struct kbase_csf_global_iface {
+	struct kbase_device *kbdev;
+	u32 version;
+	u32 features;
+	u32 group_num;
+	u32 group_stride;
+	u32 prfcnt_size;
+	u32 instr_features;
+	u32 prfcnt_features;
+	struct kbase_csf_cmd_stream_group_info *groups;
+};
+
+struct kbase_csf_firmware_interface {
+	struct list_head node;
+	struct tagged_addr *phys;
+	bool reuse_pages;
+	bool is_small_page;
+	char *name;
+	u32 num_pages;
+	u32 num_pages_aligned;
+	u32 virtual;
+	u32 flags;
+	u32 data_start;
+	u32 data_end;
+	u32 virtual_exe_start;
+	void *kernel_map;
+	struct protected_memory_allocation **pma;
+};
+
+struct kbase_csf_hwcnt {
+	bool request_pending;
+	bool enable_pending;
+};
+
+struct kbase_csf_mcu_fw {
+	size_t size;
+	u8 *data;
+};
+
+struct kbase_csf_mcu_shared_regions {
+	void *array_csg_regs;
+	struct list_head unused_csg_regs;
+	struct tagged_addr *dummy_phys;
+	struct tagged_addr *pma_phys;
+	unsigned long userio_mem_rd_flags;
+	bool dummy_phys_allocated;
+};
+
+enum kbase_csf_reset_gpu_state {
+	KBASE_CSF_RESET_GPU_NOT_PENDING,
+	KBASE_CSF_RESET_GPU_PREPARED,
+	KBASE_CSF_RESET_GPU_COMMITTED,
+	KBASE_CSF_RESET_GPU_HAPPENING,
+	KBASE_CSF_RESET_GPU_COMMITTED_SILENT,
+	KBASE_CSF_RESET_GPU_FAILED,
+};
+
+struct kbase_csf_reset_gpu {
+	struct workqueue_struct *workq;
+	struct work_struct work;
+	wait_queue_head_t wait;
+	struct rw_semaphore sem;
+	atomic_t state;
+};
+
+enum kbase_csf_firmware_log_mode {
+	KBASE_CSF_FIRMWARE_LOG_MODE_MANUAL,
+	KBASE_CSF_FIRMWARE_LOG_MODE_AUTO_PRINT,
+	KBASE_CSF_FIRMWARE_LOG_MODE_AUTO_DISCARD
+};
+
+#ifndef noinline
+#define noinline __attribute__((noinline))
+#endif
+#ifndef list_first_entry_or_null
+#define list_first_entry_or_null(ptr, type, member) \
+	(!list_empty(ptr) ? list_first_entry(ptr, type, member) : NULL)
+#endif
+#ifndef CSF_SCHED_PROTM_EVENT_FLAGS_MASK
+#define CSF_SCHED_PROTM_EVENT_FLAGS_MASK (0x00000003U)
+#endif
+#ifndef _KBASE_SHIM_DELAYED_WORK_DEFINED
+#define _KBASE_SHIM_DELAYED_WORK_DEFINED
+struct delayed_work {
+	struct work_struct work;
+	struct timer_list timer;
+	struct workqueue_struct *wq;
+};
+#endif
+
+struct kbase_csf_firmware_log {
+	enum kbase_csf_firmware_log_mode mode;
+	atomic_t busy;
+	struct delayed_work poll_work;
+	u8 *dump_buf;
+	u32 func_call_list_va_start;
+	u32 func_call_list_va_end;
+	atomic_t poll_period_ms;
+};
+
+struct kbase_normal_suspend_buffer {
+	u64 gpu_va;
+	struct tagged_addr *phy;
+};
+
+struct kbase_protected_suspend_buffer {
+	u64 gpu_va;
+	struct protected_memory_allocation **pma;
+	u8 alloc_retries;
+};
+
+struct kbase_csg_shared_region;
+
 struct kbase_queue_group {
 	struct kbase_context *kctx;
+	struct kbase_normal_suspend_buffer normal_suspend_buf;
+	struct kbase_protected_suspend_buffer protected_suspend_buf;
+	struct kbase_csg_shared_region *csg_reg;
+	u8 csg_reg_bind_retries;
+	u64 user_io_gpu_va;
 	u8 handle;
 	s8 csg_nr;
 	struct kbase_queue *bound_queues[BASEP_GPU_QUEUE_PER_QUEUE_GROUP_MAX];
@@ -1480,6 +1644,7 @@ struct kbase_mem_migrate {
 };
 
 struct kbase_csf_protm_mem_pages_defer_ctrl {
+	atomic_t protm_event_id;
 	struct mutex lock;
 	int pools_term_wq;
 };
@@ -1578,6 +1743,8 @@ struct protected_mode_ops {
 };
 #include <linux/devfreq.h>
 
+#include <csf/mali_kbase_csf_fw_io.h>
+
 struct kbase_device {
 	struct device *dev;
 	void __iomem *reg;
@@ -1645,26 +1812,36 @@ struct kbase_device {
 	bool gpu_props_init_done;
 	unsigned long hw_issues_mask[8];
 	unsigned long hw_features_mask[8];
+	void *model;
+	struct mutex fw_load_lock;
 	struct {
-		struct {
-			u32 group_num;
-			u32 version;
-			struct { u32 stream_num; } groups[KBASEP_MAX_CSG_SLOTS];
-		} global_iface;
+		struct kbase_csf_global_iface global_iface;
+		struct list_head firmware_interfaces;
+		struct list_head firmware_config;
+		struct list_head firmware_timeline_metadata;
+		struct kbase_csf_trace_buffers firmware_trace_buffers;
+		void *shared_interface;
 		struct kbase_reg_zone mcu_shared_zone;
-		struct kbase_csf_fw_io { u32 dummy; } fw_io;
+		struct kbase_csf_fw_io fw_io;
 		wait_queue_head_t event_wait;
+		bool interrupt_received;
+		struct kbase_csf_reset_gpu reset;
+		struct kbase_csf_hwcnt hwcnt;
+		struct kbase_csf_mcu_fw fw;
+		struct kbase_csf_firmware_log fw_log;
 		struct kbase_csf_scheduler {
-	atomic_t kcpuq_cmds_completed;
-	struct completion kcpuq_kthread_signal;
+			atomic_t kcpuq_cmds_completed;
+			struct completion kcpuq_kthread_signal;
 			struct mutex lock;
 			struct kbase_csf_csg_slot csg_slots[KBASEP_MAX_CSG_SLOTS];
 			struct kbase_csf_protm_mem_pages_defer_ctrl pages_defer_ctrl;
 			unsigned long csg_inuse_bitmap[BITS_TO_LONGS(KBASEP_MAX_CSG_SLOTS)];
 			enum kbase_csf_scheduler_state state;
 			struct kbase_csf_sched_heap_reclaim_mgr reclaim_mgr;
+			struct kbase_csf_mcu_shared_regions mcu_regs_data;
 			bool kthread_running;
-			bool gpu_idle_timer_enabled;
+			spinlock_t interrupt_lock;
+			atomic_t gpu_idle_timer_enabled;
 			bool fw_soi_enabled;
 			atomic_t pending_runtime_suspend_work;
 		} scheduler;
@@ -1673,15 +1850,29 @@ struct kbase_device {
 		struct protected_memory_allocator_device *pma_dev;
 		atomic64_t progress_timeout;
 		u64 compute_progress_timeout_cc;
+		u64 mcu_core_pwroff_dur_ns;
 		u32 mcu_core_pwroff_dur_count;
+		u32 mcu_core_pwroff_dur_count_no_modifier;
 		u32 mcu_core_pwroff_reg_shadow;
+		u64 gpu_idle_hysteresis_ns;
+		u32 gpu_idle_dur_count;
+		u32 gpu_idle_dur_count_no_modifier;
+		u32 csg_suspend_timeout_ms;
+		u32 num_doorbells;
+		u32 db_file_offsets;
+		bool glb_init_request_pending;
 		bool firmware_reloaded;
 		bool firmware_booted_once;
 		bool firmware_reload_needed;
+		bool firmware_full_reload_needed;
+		bool firmware_unrecoverable;
+		struct work_struct firmware_reload_work;
+		struct work_struct glb_fatal_work;
 		bool firmware_hctl_core_pwr;
 		bool firmware_inited;
 		struct kbase_mmu_table mcu_mmu;
 		struct rw_semaphore mmu_sync_sem;
+		struct rw_semaphore pmode_sync_sem;
 		struct tagged_addr dummy_db_page;
 		struct file *db_filp;
 		struct mutex reg_lock;
@@ -1757,11 +1948,7 @@ struct kbase_csf_notification {
 	struct list_head link;
 	struct base_csf_notification data;
 };
-static inline bool kbase_debug_csf_fault_dump_complete(struct kbase_device *kbdev)
-{
-	(void)kbdev;
-	return true;
-}
+enum dumpfault_error_type { DF_CS_FAULT = 0, DF_CS_FATAL, DF_CSG_FATAL, DF_GPU_PAGE_FAULT, DF_GPU_BUS_FAULT };
 static inline void kbase_event_wakeup(struct kbase_context *kctx)
 {
 	if (kctx) {
@@ -1868,16 +2055,74 @@ static inline bool kbase_pm_is_active(struct kbase_device *kbdev) { return kbdev
 static inline void kbase_csf_scheduler_pm_single_refcount(struct kbase_device *kbdev) { (void)kbdev; }
 static inline int kbase_csf_scheduler_pm_suspend_no_lock(struct kbase_device *kbdev) { (void)kbdev; return 0; }
 static inline void kbase_csf_scheduler_pm_resume_no_lock(struct kbase_device *kbdev) { (void)kbdev; }
-static inline u32 kbase_csf_firmware_get_mcu_core_pwroff_time(struct kbase_device *kbdev) { (void)kbdev; return 0; }
-static inline void kbase_csf_firmware_reset_mcu_core_pwroff_time(struct kbase_device *kbdev) { (void)kbdev; }
-static inline int kbase_reset_gpu_prevent_and_wait(struct kbase_device *kbdev) { (void)kbdev; return 0; }
-static inline void kbase_reset_gpu_allow(struct kbase_device *kbdev) { (void)kbdev; }
-static inline int kbase_reset_gpu_wait(struct kbase_device *kbdev) { (void)kbdev; return 0; }
-static inline bool kbase_reset_gpu_is_active(struct kbase_device *kbdev) { (void)kbdev; return false; }
+u64 kbase_csf_firmware_get_mcu_core_pwroff_time(struct kbase_device *kbdev);
+u32 kbase_csf_firmware_reset_mcu_core_pwroff_time(struct kbase_device *kbdev);
+int kbase_reset_gpu_prevent_and_wait(struct kbase_device *kbdev);
+void kbase_reset_gpu_allow(struct kbase_device *kbdev);
+int kbase_reset_gpu_wait(struct kbase_device *kbdev);
+bool kbase_reset_gpu_is_active(struct kbase_device *kbdev);
 static inline int kbase_csf_scheduler_pm_suspend(struct kbase_device *kbdev) { (void)kbdev; return 0; }
 static inline void kbase_csf_scheduler_pm_resume(struct kbase_device *kbdev) { (void)kbdev; }
 static inline void kbase_kinstr_prfcnt_suspend(struct kbase_kinstr_prfcnt_context *ctx) { (void)ctx; }
 static inline void kbase_kinstr_prfcnt_resume(struct kbase_kinstr_prfcnt_context *ctx) { (void)ctx; }
+
+#ifndef KBASE_RESET_GPU_PREPARED
+#define KBASE_RESET_GPU_PREPARED 1
+#endif
+#ifndef S32_MAX
+#define S32_MAX ((s32)(~0U >> 1))
+#endif
+#ifndef PAGE_KERNEL_RO
+#define PAGE_KERNEL_RO PAGE_KERNEL
+#endif
+#ifndef MCU_AS_BITMASK
+#define MCU_AS_BITMASK (1U << MCU_AS_NR)
+#endif
+#ifndef CSF_NUM_DOORBELL_MAX
+#define CSF_NUM_DOORBELL_MAX ((u8)64)
+#endif
+#ifndef GLB_PROGRESS_TIMER_TIMEOUT_SCALE
+#define GLB_PROGRESS_TIMER_TIMEOUT_SCALE ((u64)1024)
+#endif
+#ifndef DEFAULT_GLB_PWROFF_TIMEOUT_NS
+#define DEFAULT_GLB_PWROFF_TIMEOUT_NS (800 * 1000)
+#endif
+#ifndef DISABLE_GLB_PWROFF_TIMER
+#define DISABLE_GLB_PWROFF_TIMER (0)
+#endif
+#ifndef FIRMWARE_IDLE_HYSTERESIS_TIME_NS
+#define FIRMWARE_IDLE_HYSTERESIS_TIME_NS (10 * 1000 * 1000)
+#endif
+#ifndef FIRMWARE_IDLE_HYSTERESIS_GPU_SLEEP_SCALER
+#define FIRMWARE_IDLE_HYSTERESIS_GPU_SLEEP_SCALER (5)
+#endif
+
+#ifndef KBASE_DUMMY_MODEL_BLOCK_SIZE
+#define KBASE_DUMMY_MODEL_COUNTER_HEADER_DWORDS (4)
+#define KBASE_DUMMY_MODEL_COUNTER_PER_CORE (65)
+#define KBASE_DUMMY_MODEL_HEADERS_PER_BLOCK 4
+#define KBASE_DUMMY_MODEL_COUNTERS_PER_BLOCK KBASE_DUMMY_MODEL_COUNTER_PER_CORE
+#define KBASE_DUMMY_MODEL_VALUES_PER_BLOCK (KBASE_DUMMY_MODEL_COUNTERS_PER_BLOCK + KBASE_DUMMY_MODEL_HEADERS_PER_BLOCK)
+#define KBASE_DUMMY_MODEL_BLOCK_SIZE (KBASE_DUMMY_MODEL_VALUES_PER_BLOCK * sizeof(u32))
+#define KBASE_DUMMY_MODEL_MAX_MEMSYS_BLOCKS 8
+#define KBASE_DUMMY_MODEL_MAX_SHADER_CORES 32
+#define KBASE_DUMMY_MODEL_MAX_FIRMWARE_BLOCKS 0
+#define KBASE_DUMMY_MODEL_MAX_NUM_HARDWARE_BLOCKS (1 + 1 + KBASE_DUMMY_MODEL_MAX_MEMSYS_BLOCKS + KBASE_DUMMY_MODEL_MAX_SHADER_CORES)
+#define KBASE_DUMMY_MODEL_MAX_NUM_PERF_BLOCKS (KBASE_DUMMY_MODEL_MAX_NUM_HARDWARE_BLOCKS + KBASE_DUMMY_MODEL_MAX_FIRMWARE_BLOCKS)
+#define KBASE_DUMMY_MODEL_MAX_VALUES_PER_SAMPLE (KBASE_DUMMY_MODEL_MAX_NUM_PERF_BLOCKS * KBASE_DUMMY_MODEL_VALUES_PER_BLOCK)
+#define KBASE_DUMMY_MODEL_MAX_SAMPLE_SIZE (KBASE_DUMMY_MODEL_MAX_NUM_PERF_BLOCKS * KBASE_DUMMY_MODEL_BLOCK_SIZE)
+#endif
+
+struct gpu_model_prfcnt_en {
+	u32 fe;
+	u32 tiler;
+	u32 l2;
+	u32 shader;
+};
+void gpu_model_prfcnt_dump_request(u32 *sample_buf, struct gpu_model_prfcnt_en enable_maps);
+void gpu_model_glb_request_job_irq(void *model);
+void kbase_csf_glb_fatal_worker(struct work_struct *data);
+
 #ifndef KBASE_RESET_GPU_NOT_PENDING
 #define KBASE_RESET_GPU_NOT_PENDING 0
 #endif
@@ -1888,7 +2133,7 @@ static inline void kbase_hwcnt_backend_csf_on_unrecoverable_error(void *iface) {
 static inline bool is_gpu_level_suspend_supported(struct kbase_device *kbdev) { (void)kbdev; return false; }
 static inline bool kbase_csf_scheduler_check_gls_success(struct kbase_device *kbdev) { (void)kbdev; return true; }
 static inline bool kbase_csf_scheduler_finalize_gpu_suspend(struct kbase_device *kbdev) { (void)kbdev; return false; }
-static inline int kbase_reset_gpu_try_prevent(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+int kbase_reset_gpu_try_prevent(struct kbase_device *kbdev);
 static inline void kbase_csf_scheduler_wakeup(struct kbase_device *kbdev) { (void)kbdev; }
 #ifndef dev_WARN_ONCE
 #define dev_WARN_ONCE(dev, cond, fmt, ...) do { (void)(dev); (void)(cond); (void)(fmt); } while (0)
@@ -2107,9 +2352,7 @@ static inline int mutex_trylock(struct mutex *m)
 	m->locked = 1;
 	return 1;
 }
-#ifndef kbase_csf_fw_io_wait_event_timeout
-#define kbase_csf_fw_io_wait_event_timeout(fw_io, wq, cond, timeout) 	({ (void)(fw_io); (void)(wq); (cond) ? (long)(timeout) : 0L; })
-#endif
+/* kbase_csf_fw_io_wait_event_timeout provided by upstream csf/mali_kbase_csf_fw_io.h */
 
 #include <mali_kbase_csf_scheduler.h>
 
@@ -2328,7 +2571,7 @@ static inline void put_unused_fd(unsigned int fd) { (void)fd; }
 #include <backend/gpu/mali_kbase_pm_internal.h>
 #include <mmu/mali_kbase_mmu_hw.h>
 #include <device/mali_kbase_device.h>
-static inline void kbase_debug_csf_fault_notify(struct kbase_device *kbdev, struct kbase_context *kctx, int type) { (void)kbdev; (void)kctx; (void)type; }
+#include <csf/mali_kbase_debug_csf_fault.h>
 /* provided by lifted mmu/mali_kbase_mmu.c */
 static inline void kbase_csf_ctx_handle_fault(struct kbase_context *kctx, struct kbase_fault *fault, bool handled) { (void)kctx; (void)fault; (void)handled; }
 static inline void kbase_csf_ctx_report_page_fault_for_active_groups(struct kbase_context *kctx, struct kbase_fault *fault) { (void)kctx; (void)fault; }
@@ -2753,30 +2996,25 @@ static inline void hrtimer_init_on_stack(struct hrtimer *timer, int clock_id, in
 static inline void destroy_hrtimer_on_stack(struct hrtimer *timer) { (void)timer; }
 static inline bool kbase_csf_dev_has_ne(struct kbase_device *kbdev) { (void)kbdev; return false; }
 static inline bool kbase_csf_dev_has_rtu(struct kbase_device *kbdev) { (void)kbdev; return false; }
-static inline bool kbase_csf_firmware_core_attr_updated(struct kbase_device *kbdev) { (void)kbdev; return true; }
-static inline void kbase_csf_firmware_disable_mcu(struct kbase_device *kbdev) { (void)kbdev; }
-static inline int kbase_csf_firmware_disable_mcu_wait(struct kbase_device *kbdev) { (void)kbdev; return 0; }
-static inline void kbase_csf_firmware_global_reinit(struct kbase_device *kbdev, u64 core_mask) { (void)kbdev; (void)core_mask; }
-static inline bool kbase_csf_firmware_global_reinit_complete(struct kbase_device *kbdev) { (void)kbdev; return true; }
-static inline bool kbase_csf_firmware_is_mcu_in_sleep(struct kbase_device *kbdev) { (void)kbdev; return true; }
-static inline bool kbase_csf_firmware_mcu_halt_req_complete(struct kbase_device *kbdev) { (void)kbdev; return true; }
-static inline void kbase_csf_firmware_set_glb_state_active(struct kbase_device *kbdev) { (void)kbdev; }
-static inline void kbase_csf_firmware_trigger_mcu_halt(struct kbase_device *kbdev) { (void)kbdev; }
-static inline void kbase_csf_firmware_trigger_mcu_sleep(struct kbase_device *kbdev) { (void)kbdev; }
-static inline void kbase_csf_firmware_trigger_reload(struct kbase_device *kbdev) { (void)kbdev; }
-static inline void kbase_csf_firmware_update_core_attr(struct kbase_device *kbdev, bool update_core_pwroff_timer, bool update_core_mask, u64 core_mask)
-{
-	(void)kbdev; (void)update_core_pwroff_timer; (void)update_core_mask; (void)core_mask;
-}
-static inline u32 kbase_csf_fw_io_global_read(void *fw_io, u32 offset) { (void)fw_io; (void)offset; return 0; }
-static inline void kbase_csf_fw_io_global_write_mask(void *fw_io, u32 offset, u32 value, u32 mask) { (void)fw_io; (void)offset; (void)value; (void)mask; }
-static inline void kbase_csf_fw_io_open_force(void *fw_io, unsigned long *flags) { (void)fw_io; if (flags) *flags = 0; }
-static inline bool kbase_csf_global_request_complete(struct kbase_device *kbdev, u32 const req_mask) { (void)kbdev; (void)req_mask; return true; }
+/* Provided by lifted csf/mali_kbase_csf_firmware_no_mali.c and csf/mali_kbase_csf_fw_io_no_mali.c */
+bool kbase_csf_firmware_core_attr_updated(struct kbase_device *kbdev);
+void kbase_csf_firmware_disable_mcu(struct kbase_device *kbdev);
+void kbase_csf_firmware_disable_mcu_wait(struct kbase_device *kbdev);
+void kbase_csf_firmware_global_reinit(struct kbase_device *kbdev, u64 core_mask);
+bool kbase_csf_firmware_global_reinit_complete(struct kbase_device *kbdev);
+bool kbase_csf_firmware_is_mcu_in_sleep(struct kbase_device *kbdev);
+bool kbase_csf_firmware_mcu_halt_req_complete(struct kbase_device *kbdev);
+void kbase_csf_firmware_set_glb_state_active(struct kbase_device *kbdev);
+void kbase_csf_firmware_trigger_mcu_halt(struct kbase_device *kbdev);
+void kbase_csf_firmware_trigger_mcu_sleep(struct kbase_device *kbdev);
+void kbase_csf_firmware_trigger_reload(struct kbase_device *kbdev);
+void kbase_csf_firmware_update_core_attr(struct kbase_device *kbdev, bool update_core_pwroff_timer, bool update_core_mask, u64 core_mask);
+bool kbase_csf_global_request_complete(struct kbase_device *kbdev, u32 const req_mask);
 static inline u64 kbase_csf_ktrace_gpu_cycle_cnt(struct kbase_device *kbdev) { (void)kbdev; return 0; }
 static inline void kbase_csf_scheduler_enqueue_power_off_work(struct kbase_device *kbdev) { (void)kbdev; }
 static inline void kbase_csf_scheduler_invoke_tick(struct kbase_device *kbdev) { (void)kbdev; }
 static inline void kbase_csf_scheduler_reval_idleness_post_sleep(struct kbase_device *kbdev) { (void)kbdev; }
-static inline int kbase_csf_stop_firmware_and_wait(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+void kbase_csf_stop_firmware_and_wait(struct kbase_device *kbdev);
 #ifndef kbase_csf_wait_event_timeout
 #define kbase_csf_wait_event_timeout(kbdev, wq, cond, timeout) ({ (void)(kbdev); (void)(wq); (void)(timeout); (cond) ? 1L : 1L; })
 #endif
@@ -2815,5 +3053,66 @@ static inline void kbase_pm_get_dvfs_metrics(struct kbase_device *kbdev,
 	if (diff)
 		memset(diff, 0, sizeof(*diff));
 }
+
+#ifndef lockdep_assert_held_read
+#define lockdep_assert_held_read(l) do { (void)(l); } while (0)
+#endif
+#ifndef might_lock_read
+#define might_lock_read(l) do { (void)(l); } while (0)
+#endif
+static inline void kbase_csf_pending_gpuq_kick_queues_init(struct kbase_device *kbdev) { (void)kbdev; }
+static inline void kbase_csf_pending_gpuq_kick_queues_term(struct kbase_device *kbdev) { (void)kbdev; }
+static inline int kbase_csf_doorbell_mapping_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_csf_doorbell_mapping_term(struct kbase_device *kbdev) { (void)kbdev; }
+static inline int kbase_csf_setup_dummy_user_reg_page(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_csf_free_dummy_user_reg_page(struct kbase_device *kbdev) { (void)kbdev; }
+#include <hwcnt/mali_kbase_hwcnt_context.h>
+#ifndef EXPORT_SYMBOL
+#define EXPORT_SYMBOL(x)
+#endif
+static inline void kbase_hwcnt_backend_csf_set_hw_availability(void *iface, u64 shader_avail, u64 l2_avail, u64 tiler_avail)
+{
+	(void)iface; (void)shader_avail; (void)l2_avail; (void)tiler_avail;
+}
+static inline void kbase_hwcnt_backend_csf_on_before_mcu_cold_boot(void *iface) { (void)iface; }
+
+
+#ifndef INIT_DEFERRABLE_WORK
+#define INIT_DEFERRABLE_WORK(dw, fn) INIT_WORK(&(dw)->work, (fn))
+#endif
+#ifndef struct_size
+#define struct_size(p, member, count) (sizeof(*(p)) + (size_t)(count) * sizeof((p)->member[0]))
+#endif
+#ifndef lockdep_assert_held_write
+#define lockdep_assert_held_write(l) do { (void)(l); } while (0)
+#endif
+static inline bool schedule_delayed_work(struct delayed_work *dwork, unsigned long delay)
+{
+	(void)dwork; (void)delay;
+	return true;
+}
+static inline bool cancel_delayed_work_sync(struct delayed_work *dwork)
+{
+	(void)dwork;
+	return false;
+}
+static inline int kstrtoint(const char *s, unsigned int base, int *res)
+{
+	char *end = NULL;
+	long v;
+	if (!s || !res) return -EINVAL;
+	v = strtol(s, &end, (int)base);
+	if (end == s) return -EINVAL;
+	*res = (int)v;
+	return 0;
+}
+static inline void kbase_csf_scheduler_enable_tick_timer(struct kbase_device *kbdev) { (void)kbdev; }
+void kbase_flush_mmu_wqs(struct kbase_device *kbdev);
+static inline void kbase_hwcnt_backend_csf_on_before_reset(void *iface) { (void)iface; }
+static inline void kbase_csf_scheduler_complete_protm_event(struct kbase_device *kbdev) { (void)kbdev; }
+int kbase_pm_force_mcu_wakeup_after_sleep(struct kbase_device *kbdev);
+int kbase_mcu_shared_interface_region_tracker_init(struct kbase_device *kbdev);
+void kbase_mcu_shared_interface_region_tracker_term(struct kbase_device *kbdev);
+static inline void kbase_csf_add_group_fatal_error(struct kbase_queue_group *group, const void *err_payload) { (void)group; (void)err_payload; }
 
 #endif /* _MALI_KBASE_UKSHIM_H_ */

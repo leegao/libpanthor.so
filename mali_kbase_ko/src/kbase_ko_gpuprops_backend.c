@@ -1,5 +1,6 @@
 #include <linux/seq_file.h>
 #include <mali_kbase.h>
+#include <mali_kbase_reset_gpu.h>
 #include <mali_kbase_gpuprops.h>
 #include <mali_kbase_mem.h>
 extern struct memory_group_manager_device kbase_native_mgm_dev;
@@ -183,6 +184,45 @@ void *kbase_ko_kbdev_create(void)
 		kbdev->gpu_props.curr_config.l2_present = kbdev->gpu_props.l2_present ? kbdev->gpu_props.l2_present : 0x1ULL;
 	if (kbdev->gpu_props.curr_config.shader_present == 0)
 		kbdev->gpu_props.curr_config.shader_present = kbdev->gpu_props.shader_present ? kbdev->gpu_props.shader_present : 0x7fULL;
+	kbdev->csf.num_doorbells = CSF_NUM_DOORBELL_MAX;
+	INIT_LIST_HEAD(&kbdev->csf.firmware_interfaces);
+	INIT_LIST_HEAD(&kbdev->csf.firmware_config);
+	INIT_LIST_HEAD(&kbdev->csf.firmware_timeline_metadata);
+	INIT_LIST_HEAD(&kbdev->csf.firmware_trace_buffers.list);
+	mutex_init(&kbdev->fw_load_lock);
+	mutex_init(&kbdev->csf.scheduler.lock);
+	spin_lock_init(&kbdev->csf.scheduler.interrupt_lock);
+	kbase_csf_fw_io_init(&kbdev->csf.fw_io, kbdev);
+	{
+		const u32 num_groups = 4;
+		const u32 num_streams = 8;
+		const size_t total_pages = 2U + num_groups * (2U + num_streams * 2U);
+		u8 *fw_pages = (u8 *)calloc(total_pages, PAGE_SIZE);
+		if (fw_pages && kbase_csf_fw_io_groups_pages_init(&kbdev->csf.fw_io, num_groups) == 0) {
+			size_t pg = 0;
+			kbdev->csf.shared_interface = fw_pages;
+			kbase_csf_fw_io_set_global_pages(&kbdev->csf.fw_io, fw_pages + pg * PAGE_SIZE,
+							  fw_pages + (pg + 1U) * PAGE_SIZE);
+			pg += 2U;
+			for (u32 g = 0; g < num_groups; g++) {
+				kbase_csf_fw_io_set_group_pages(&kbdev->csf.fw_io, g,
+								fw_pages + pg * PAGE_SIZE,
+								fw_pages + (pg + 1U) * PAGE_SIZE);
+				pg += 2U;
+				if (kbase_csf_fw_io_streams_pages_init(&kbdev->csf.fw_io, g, num_streams) == 0) {
+					for (u32 s = 0; s < num_streams; s++) {
+						kbase_csf_fw_io_set_stream_pages(&kbdev->csf.fw_io, g, s,
+										 fw_pages + pg * PAGE_SIZE,
+										 fw_pages + (pg + 1U) * PAGE_SIZE);
+						pg += 2U;
+					}
+				}
+			}
+		} else {
+			free(fw_pages);
+		}
+	}
+	(void)kbase_reset_gpu_init(kbdev);
 	kbdev->gpu_props_init_done = true;
 	return kbdev;
 }
@@ -195,6 +235,12 @@ void kbase_ko_kbdev_destroy(void *kbdev_opaque)
 	if (kbdev->va_region_slab) {
 		kmem_cache_destroy(kbdev->va_region_slab);
 		kbdev->va_region_slab = NULL;
+	}
+	kbase_reset_gpu_term(kbdev);
+	kbase_csf_fw_io_term(&kbdev->csf.fw_io);
+	if (kbdev->csf.shared_interface) {
+		free(kbdev->csf.shared_interface);
+		kbdev->csf.shared_interface = NULL;
 	}
 	kbase_mem_pool_term(&kbdev->mem_pools.small[0]);
 	kbase_mem_pool_term(&kbdev->pgd_mem_pool);

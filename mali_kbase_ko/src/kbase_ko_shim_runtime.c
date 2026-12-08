@@ -52,11 +52,23 @@ __attribute__((weak)) struct dma_fence *sync_file_get_fence(int fd)
 
 /* kbase_mmu_hw_configure() is provided by lifted mmu/mali_kbase_mmu_hw_direct.c */
 
-void kbase_csf_ring_doorbell(struct kbase_device *kbdev, int doorbell_nr)
+/* kbase_csf_ring_doorbell() is provided by lifted csf/mali_kbase_csf_firmware_no_mali.c */
+void gpu_model_glb_request_job_irq(void *model)
 {
-	(void)kbdev;
-	(void)doorbell_nr;
+	(void)model;
 	__atomic_add_fetch(&g_kbase_doorbell_count, 1ULL, __ATOMIC_SEQ_CST);
+}
+
+void gpu_model_prfcnt_dump_request(u32 *sample_buf, struct gpu_model_prfcnt_en enable_maps)
+{
+	(void)enable_maps;
+	if (sample_buf)
+		memset(sample_buf, 0, KBASE_DUMMY_MODEL_MAX_SAMPLE_SIZE);
+}
+
+void kbase_csf_glb_fatal_worker(struct work_struct *data)
+{
+	(void)data;
 }
 
 uint64_t kbase_ko_shim_doorbell_count(void)

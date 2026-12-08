@@ -66,6 +66,13 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c
     kernel_subset/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c
     kernel_subset/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_fw_io_no_mali.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_no_mali.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_mcu_shared_reg.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_reset_gpu.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_log.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_trace_buffer.c
+    kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_debug_csf_fault.c
     src/kbase_ko_shim_runtime.c
     src/kbase_ko_gpuprops_backend.c
 )
@@ -200,3 +207,18 @@ target_compile_options(test_v29_pm_driver_devfreq PRIVATE
 )
 target_link_libraries(test_v29_pm_driver_devfreq PRIVATE mali_kbase_ko pthread)
 add_test(NAME test_v29_pm_driver_devfreq COMMAND test_v29_pm_driver_devfreq)
+
+add_executable(test_v30_csf_fw_reset_lifted tests/test_v30_csf_fw_reset_lifted.c)
+target_link_libraries(test_v30_csf_fw_reset_lifted PRIVATE mali_kbase_ko)
+target_include_directories(test_v30_csf_fw_reset_lifted PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access/regmap)
+target_compile_options(test_v30_csf_fw_reset_lifted PRIVATE
+    -include ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/linux/kconfig.h)
+add_test(NAME test_v30_csf_fw_reset_lifted COMMAND test_v30_csf_fw_reset_lifted)

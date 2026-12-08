@@ -19,11 +19,6 @@
 
 static inline void kbase_csf_scheduler_lock(struct kbase_device *kbdev) { if (kbdev) mutex_lock(&kbdev->csf.scheduler.lock); }
 static inline void kbase_csf_scheduler_unlock(struct kbase_device *kbdev) { if (kbdev) mutex_unlock(&kbdev->csf.scheduler.lock); }
-static inline u32 kbase_csf_fw_io_group_input_read(struct kbase_csf_fw_io *fw_io, u32 csg_nr, u32 reg) { (void)fw_io; (void)csg_nr; (void)reg; return 0; }
-static inline u32 kbase_csf_fw_io_group_read(struct kbase_csf_fw_io *fw_io, u32 csg_nr, u32 reg) { (void)fw_io; (void)csg_nr; (void)reg; return 0; }
-static inline void kbase_csf_fw_io_group_write_mask(struct kbase_csf_fw_io *fw_io, u32 csg_nr, u32 reg, u32 val, u32 mask) { (void)fw_io; (void)csg_nr; (void)reg; (void)val; (void)mask; }
-static inline u32 kbase_csf_fw_io_stream_input_read(struct kbase_csf_fw_io *fw_io, u32 csg_nr, u32 csi_nr, u32 reg) { (void)fw_io; (void)csg_nr; (void)csi_nr; (void)reg; return 0; }
-static inline u32 kbase_csf_fw_io_stream_read(struct kbase_csf_fw_io *fw_io, u32 csg_nr, u32 csi_nr, u32 reg) { (void)fw_io; (void)csg_nr; (void)csi_nr; (void)reg; return 0; }
 static inline u64 kbase_csf_fw_io_stream_read64(struct kbase_csf_fw_io *fw_io, u32 csg_nr, u32 csi_nr, u32 reg) { (void)fw_io; (void)csg_nr; (void)csi_nr; (void)reg; return 0; }
 static inline void kbase_csf_ring_csg_doorbell(struct kbase_device *kbdev, int slot) { (void)kbdev; (void)slot; }
 static inline void kbase_csf_scheduler_pm_active(struct kbase_device *kbdev) { (void)kbdev; }
@@ -56,19 +51,15 @@ static inline void kbase_csf_scheduler_spin_unlock(struct kbase_device *kbdev, u
 {
 	(void)kbdev; (void)flags;
 }
-static inline int kbase_csf_fw_io_open(struct kbase_csf_fw_io *fw_io, unsigned long *flags)
-{
-	(void)fw_io;
-	if (flags) *flags = 0;
-	return 0;
-}
-static inline void kbase_csf_fw_io_close(struct kbase_csf_fw_io *fw_io, unsigned long flags)
-{
-	(void)fw_io; (void)flags;
-}
+/* kbase_csf_fw_io_open/close provided by upstream csf/mali_kbase_csf_fw_io.h */
 static inline void kbase_csf_ring_csg_slots_doorbell(struct kbase_device *kbdev, u32 slot_bitmap)
 {
 	(void)kbdev; (void)slot_bitmap;
 }
+
+static inline void kbase_csf_scheduler_spin_lock_assert_held(struct kbase_device *kbdev) { (void)kbdev; }
+static inline int kbase_csf_scheduler_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_csf_scheduler_term(struct kbase_device *kbdev) { (void)kbdev; }
+static inline u32 kbase_csf_scheduler_get_nr_active_csgs_locked(struct kbase_device *kbdev) { (void)kbdev; return 0; }
 
 #endif /* _KBASE_UKSHIM_CSF_SCHEDULER_H_ */
