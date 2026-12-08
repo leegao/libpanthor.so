@@ -13,7 +13,7 @@
 #include <unistd.h>
 
 #define KBASE_PAGE_SIZE 4096ULL
-#define KBASE_AS_MAX_MAPS 2048U
+#define KBASE_AS_MAX_MAPS 8192U
 
 struct kbase_mmu_mapping {
 	uint64_t gpu_va;

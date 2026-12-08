@@ -19,9 +19,17 @@
 #define KBASE_FD_BASE 10000
 #define KBASE_MAX_FDS 64
 
+extern void ukshim_vfs_notify_fd_closed(int fd) __attribute__((weak));
+extern void ukshim_vfs_notify_fd_dup(int oldfd, int newfd) __attribute__((weak));
+
+struct kbase_fd_ref {
+	struct kbase_ko_context *ctx;
+	int refcount;
+};
+
 static pthread_mutex_t g_preload_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct kbase_ko_device *g_dev = NULL;
-static struct kbase_ko_context *g_fds[KBASE_MAX_FDS];
+static struct kbase_fd_ref *g_fds[KBASE_MAX_FDS];
 
 static bool is_mali_path(const char *path)
 {
@@ -30,12 +38,18 @@ static bool is_mali_path(const char *path)
 	return strcmp(path, "/dev/mali0") == 0 || strcmp(path, "/dev/mali") == 0;
 }
 
+static bool is_mali_fd_num(int fd)
+{
+	return fd >= KBASE_FD_BASE && fd < KBASE_FD_BASE + KBASE_MAX_FDS;
+}
+
 static struct kbase_ko_context *fd_to_ctx(int fd)
 {
-	if (fd < KBASE_FD_BASE || fd >= KBASE_FD_BASE + KBASE_MAX_FDS)
+	if (!is_mali_fd_num(fd))
 		return NULL;
 	pthread_mutex_lock(&g_preload_lock);
-	struct kbase_ko_context *c = g_fds[fd - KBASE_FD_BASE];
+	struct kbase_fd_ref *r = g_fds[fd - KBASE_FD_BASE];
+	struct kbase_ko_context *c = r ? r->ctx : NULL;
 	pthread_mutex_unlock(&g_preload_lock);
 	return c;
 }
@@ -57,15 +71,79 @@ static int alloc_mali_fd(void)
 		errno = EMFILE;
 		return -1;
 	}
-	g_fds[slot] = kbase_ko_open(g_dev);
-	pthread_mutex_unlock(&g_preload_lock);
-	if (!g_fds[slot]) {
+	struct kbase_ko_context *ctx = kbase_ko_open(g_dev);
+	struct kbase_fd_ref *ref = ctx ? (struct kbase_fd_ref *)calloc(1, sizeof(*ref)) : NULL;
+	if (!ctx || !ref) {
+		if (ctx)
+			kbase_ko_close(ctx);
+		free(ref);
+		pthread_mutex_unlock(&g_preload_lock);
 		errno = ENOMEM;
 		return -1;
 	}
+	ref->ctx = ctx;
+	ref->refcount = 1;
+	g_fds[slot] = ref;
+	pthread_mutex_unlock(&g_preload_lock);
 	if (getenv("KBASE_EMU_DEBUG"))
 		fprintf(stderr, "[mali_kbase_emu] open(/dev/mali0) -> %d\n", KBASE_FD_BASE + slot);
 	return KBASE_FD_BASE + slot;
+}
+
+static int dup_mali_fd(int oldfd, int target_fd)
+{
+	if (!is_mali_fd_num(oldfd)) {
+		errno = EBADF;
+		return -1;
+	}
+	struct kbase_ko_context *to_close = NULL;
+	pthread_mutex_lock(&g_preload_lock);
+	struct kbase_fd_ref *src = g_fds[oldfd - KBASE_FD_BASE];
+	if (!src) {
+		pthread_mutex_unlock(&g_preload_lock);
+		errno = EBADF;
+		return -1;
+	}
+	if (target_fd == oldfd) {
+		pthread_mutex_unlock(&g_preload_lock);
+		return target_fd;
+	}
+	int dst_slot = -1;
+	if (target_fd >= 0) {
+		if (!is_mali_fd_num(target_fd)) {
+			pthread_mutex_unlock(&g_preload_lock);
+			errno = EBADF;
+			return -1;
+		}
+		dst_slot = target_fd - KBASE_FD_BASE;
+		struct kbase_fd_ref *old_dst = g_fds[dst_slot];
+		if (old_dst) {
+			old_dst->refcount--;
+			if (old_dst->refcount <= 0) {
+				to_close = old_dst->ctx;
+				free(old_dst);
+			}
+			g_fds[dst_slot] = NULL;
+		}
+	} else {
+		for (int i = 0; i < KBASE_MAX_FDS; i++) {
+			if (!g_fds[i]) {
+				dst_slot = i;
+				break;
+			}
+		}
+		if (dst_slot < 0) {
+			pthread_mutex_unlock(&g_preload_lock);
+			errno = EMFILE;
+			return -1;
+		}
+	}
+	src->refcount++;
+	g_fds[dst_slot] = src;
+	pthread_mutex_unlock(&g_preload_lock);
+	if (to_close)
+		kbase_ko_close(to_close);
+	return KBASE_FD_BASE + dst_slot;
 }
 
 int open(const char *pathname, int flags, ...)
@@ -122,19 +200,95 @@ int openat(int dirfd, const char *pathname, int flags, ...)
 
 int close(int fd)
 {
-	if (fd >= KBASE_FD_BASE && fd < KBASE_FD_BASE + KBASE_MAX_FDS) {
+	if (is_mali_fd_num(fd)) {
+		struct kbase_ko_context *to_close = NULL;
 		pthread_mutex_lock(&g_preload_lock);
-		struct kbase_ko_context *c = g_fds[fd - KBASE_FD_BASE];
+		struct kbase_fd_ref *ref = g_fds[fd - KBASE_FD_BASE];
 		g_fds[fd - KBASE_FD_BASE] = NULL;
+		if (ref) {
+			ref->refcount--;
+			if (ref->refcount <= 0) {
+				to_close = ref->ctx;
+				free(ref);
+			}
+		}
 		pthread_mutex_unlock(&g_preload_lock);
-		if (c)
-			kbase_ko_close(c);
+		if (to_close)
+			kbase_ko_close(to_close);
 		return 0;
 	}
+	if (ukshim_vfs_notify_fd_closed)
+		ukshim_vfs_notify_fd_closed(fd);
 	static int (*real_close)(int) = NULL;
 	if (!real_close)
 		real_close = (int (*)(int))dlsym(RTLD_NEXT, "close");
 	return real_close(fd);
+}
+
+int dup(int oldfd)
+{
+	if (is_mali_fd_num(oldfd))
+		return dup_mali_fd(oldfd, -1);
+	static int (*real_dup)(int) = NULL;
+	if (!real_dup)
+		real_dup = (int (*)(int))dlsym(RTLD_NEXT, "dup");
+	int newfd = real_dup(oldfd);
+	if (newfd >= 0 && ukshim_vfs_notify_fd_dup)
+		ukshim_vfs_notify_fd_dup(oldfd, newfd);
+	return newfd;
+}
+
+int dup2(int oldfd, int newfd)
+{
+	if (is_mali_fd_num(oldfd))
+		return dup_mali_fd(oldfd, newfd);
+	static int (*real_dup2)(int, int) = NULL;
+	if (!real_dup2)
+		real_dup2 = (int (*)(int, int))dlsym(RTLD_NEXT, "dup2");
+	int r = real_dup2(oldfd, newfd);
+	if (r >= 0 && oldfd != r && ukshim_vfs_notify_fd_dup)
+		ukshim_vfs_notify_fd_dup(oldfd, r);
+	return r;
+}
+
+int dup3(int oldfd, int newfd, int flags)
+{
+	if (is_mali_fd_num(oldfd)) {
+		if (oldfd == newfd) {
+			errno = EINVAL;
+			return -1;
+		}
+		return dup_mali_fd(oldfd, newfd);
+	}
+	static int (*real_dup3)(int, int, int) = NULL;
+	if (!real_dup3)
+		real_dup3 = (int (*)(int, int, int))dlsym(RTLD_NEXT, "dup3");
+	int r = real_dup3 ? real_dup3(oldfd, newfd, flags) : -1;
+	if (r >= 0 && oldfd != r && ukshim_vfs_notify_fd_dup)
+		ukshim_vfs_notify_fd_dup(oldfd, r);
+	return r;
+}
+
+int fcntl(int fd, int cmd, ...)
+{
+	va_list ap;
+	va_start(ap, cmd);
+	unsigned long arg = va_arg(ap, unsigned long);
+	va_end(ap);
+	if (is_mali_fd_num(fd)) {
+		if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
+			return dup_mali_fd(fd, -1);
+		if (cmd == F_GETFD || cmd == F_GETFL)
+			return 0;
+		return 0;
+	}
+	static int (*real_fcntl)(int, int, ...) = NULL;
+	if (!real_fcntl)
+		real_fcntl = (int (*)(int, int, ...))dlsym(RTLD_NEXT, "fcntl");
+	int r = real_fcntl(fd, cmd, arg);
+	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0 && ukshim_vfs_notify_fd_dup)
+		ukshim_vfs_notify_fd_dup(fd, r);
+	return r;
 }
 
 int ioctl(int fd, unsigned long request, ...)
@@ -190,8 +344,8 @@ int munmap(void *addr, size_t length)
 {
 	pthread_mutex_lock(&g_preload_lock);
 	for (int i = 0; i < KBASE_MAX_FDS; i++) {
-		if (g_fds[i]) {
-			struct kbase_ko_context *c = g_fds[i];
+		if (g_fds[i] && g_fds[i]->ctx) {
+			struct kbase_ko_context *c = g_fds[i]->ctx;
 			pthread_mutex_unlock(&g_preload_lock);
 			if (kbase_ko_munmap(c, addr, length) == 0)
 				return 0;

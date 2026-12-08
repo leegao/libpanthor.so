@@ -403,3 +403,15 @@ target_compile_definitions(test_v21_vkcts_regressions PRIVATE
 )
 target_link_libraries(test_v21_vkcts_regressions PRIVATE panthor_emu_core mali_kbase_ko pthread)
 add_test(NAME test_v21_vkcts_regressions COMMAND test_v21_vkcts_regressions)
+
+add_executable(test_v22_kbase_preload_dup_and_stress tests/test_v22_kbase_preload_dup_and_stress.cpp)
+target_include_directories(test_v22_kbase_preload_dup_and_stress PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+)
+target_compile_definitions(test_v22_kbase_preload_dup_and_stress PRIVATE
+    KBASE_EMU_SO_PATH="$<TARGET_FILE:mali_kbase_emu>"
+)
+target_link_libraries(test_v22_kbase_preload_dup_and_stress PRIVATE mali_kbase_ko dl pthread)
+add_dependencies(test_v22_kbase_preload_dup_and_stress mali_kbase_emu)
+add_test(NAME test_v22_kbase_preload_dup_and_stress COMMAND test_v22_kbase_preload_dup_and_stress)

@@ -100,6 +100,25 @@ DEFAULT_CASES: List[str] = [
     "dEQP-VK.memory.allocation.basic.size_128.forward.count_1000",
     "dEQP-VK.api.command_buffers.allocate_many_primary",
     "dEQP-VK.api.device_init.create_device_queue2.basic",
+    # 16. Wave-3 Extended Coverage (sparse_resources, sync2 multi-queue, external opaque_fd images, memory random stress)
+    "dEQP-VK.sparse_resources.buffer.index_buffer.device_group_sparse_binding",
+    "dEQP-VK.sparse_resources.buffer.index_buffer.device_group_sparse_residency",
+    "dEQP-VK.sparse_resources.image_sparse_residency.2d.a8_unorm.512_256_1",
+    "dEQP-VK.sparse_resources.shader_intrinsics.2d_array_sparse_fetch.b10x6g10x6r10x6g10x6_422_unorm_4pack16.128_128_8",
+    "dEQP-VK.synchronization2.basic.binary_semaphore.multi_queue",
+    "dEQP-VK.synchronization2.basic.binary_semaphore.multi_queue_typed",
+    "dEQP-VK.synchronization2.basic.timeline_semaphore.multi_queue",
+    "dEQP-VK.synchronization2.op.multi_queue.binary_semaphore.write_blit_image_read_blit_image.image_128_r32_uint_concurrent",
+    "dEQP-VK.api.external.memory.opaque_fd.dedicated.image.info",
+    "dEQP-VK.api.external.memory.opaque_fd.dedicated.image.bind_export_import_bind",
+    "dEQP-VK.api.external.memory.opaque_fd.dedicated.image.export_bind_import_bind",
+    "dEQP-VK.api.external.memory.opaque_fd.suballocated.image.info",
+    "dEQP-VK.api.external.memory.opaque_fd.suballocated.image.bind_export_import_bind",
+    "dEQP-VK.api.external.memory.opaque_fd.suballocated.image.export_bind_import_bind",
+    "dEQP-VK.memory.allocation.random.0",
+    "dEQP-VK.memory.allocation.random.1",
+    "dEQP-VK.memory.allocation.random.10",
+    "dEQP-VK.memory.allocation.random.11",
 ]
 
 
