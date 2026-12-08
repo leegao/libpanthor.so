@@ -358,3 +358,17 @@ target_compile_definitions(test_uapi_panthor_v18_vkmark_host_mirror PRIVATE
 )
 target_link_libraries(test_uapi_panthor_v18_vkmark_host_mirror PRIVATE panthor_emu_core pthread)
 add_test(NAME test_uapi_panthor_v18_vkmark_host_mirror COMMAND test_uapi_panthor_v18_vkmark_host_mirror)
+
+# Standalone headless WSI no-op Vulkan layer (decoupled from panthor_ko & mali_kbase_ko)
+add_subdirectory(tools/wsi_noop_layer)
+
+add_executable(test_v19_watch_va_cqs tests/test_v19_watch_va_cqs.cpp)
+target_include_directories(test_v19_watch_va_cqs PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/csf_emu
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/uapi_coverage/mali_kbase_cts
+)
+target_link_libraries(test_v19_watch_va_cqs PRIVATE mali_kbase_ko panthor_host_runtime pthread)
+add_test(NAME test_v19_watch_va_cqs COMMAND test_v19_watch_va_cqs)
