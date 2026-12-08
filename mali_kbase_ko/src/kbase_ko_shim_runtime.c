@@ -1328,13 +1328,13 @@ struct file *shmem_file_setup(const char *name, loff_t size, unsigned long flags
 	return f ? f : ERR_PTR(-ENOMEM);
 }
 
-void KBASE_TLSTREAM_TL_KBASE_DEVICE_CSG_IDLE(struct kbase_device *kbdev, void *a, u32 b) { (void)kbdev; (void)a; (void)b; }
-void KBASE_TLSTREAM_TL_KBASE_DEVICE_DEPROGRAM_CSG(struct kbase_device *kbdev, void *a, u32 b) { (void)kbdev; (void)a; (void)b; }
-void KBASE_TLSTREAM_TL_KBASE_DEVICE_HALTING_CSG(struct kbase_device *kbdev, void *a, u32 b) { (void)kbdev; (void)a; (void)b; }
-void KBASE_TLSTREAM_TL_KBASE_DEVICE_PROGRAM_CSG(struct kbase_device *kbdev, void *a, u32 b, u32 c, u32 d) { (void)kbdev; (void)a; (void)b; (void)c; (void)d; }
-void KBASE_TLSTREAM_TL_KBASE_DEVICE_PROTM_ENTER_CSG(struct kbase_device *kbdev, void *a, u32 b) { (void)kbdev; (void)a; (void)b; }
-void KBASE_TLSTREAM_TL_KBASE_DEVICE_SUSPEND_CSG(struct kbase_device *kbdev, void *a, u32 b) { (void)kbdev; (void)a; (void)b; }
-void KBASE_TLSTREAM_TL_KBASE_GPUCMDQUEUE_KICK(struct kbase_device *kbdev, void *a, u64 b) { (void)kbdev; (void)a; (void)b; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_CSG_IDLE(struct kbase_device *kbdev, u32 id, u32 csg_nr) { (void)kbdev; (void)id; (void)csg_nr; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_DEPROGRAM_CSG(struct kbase_device *kbdev, u32 id, u32 slot) { (void)kbdev; (void)id; (void)slot; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_HALTING_CSG(struct kbase_device *kbdev, u32 id, u32 slot, u32 suspend) { (void)kbdev; (void)id; (void)slot; (void)suspend; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_PROGRAM_CSG(struct kbase_device *kbdev, u32 id, u32 ctx_id, u32 grp_handle, u32 slot, u32 resume) { (void)kbdev; (void)id; (void)ctx_id; (void)grp_handle; (void)slot; (void)resume; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_PROTM_ENTER_CSG(struct kbase_device *kbdev, u32 id, u32 csg_nr) { (void)kbdev; (void)id; (void)csg_nr; }
+void KBASE_TLSTREAM_TL_KBASE_DEVICE_SUSPEND_CSG(struct kbase_device *kbdev, u32 id, u32 csg_nr) { (void)kbdev; (void)id; (void)csg_nr; }
+void KBASE_TLSTREAM_TL_KBASE_GPUCMDQUEUE_KICK(struct kbase_device *kbdev, u32 ctx_id, u64 gpu_addr) { (void)kbdev; (void)ctx_id; (void)gpu_addr; }
 
 void kbase_hwcnt_backend_csf_on_prfcnt_disable(void *info) { (void)info; }
 void kbase_hwcnt_backend_csf_on_prfcnt_enable(void *info) { (void)info; }
@@ -1374,9 +1374,9 @@ void *mali_ioremap(u64 offset, size_t size) { (void)offset; (void)size; return N
 void mali_iounmap(void *addr) { (void)addr; }
 
 void kbase_arbiter_pm_early_term(struct kbase_device *kbdev) { (void)kbdev; }
-unsigned long kbase_context_get_unmapped_area(struct file *filp, unsigned long addr, unsigned long len, unsigned long pgoff, unsigned long flags)
+unsigned long kbase_context_get_unmapped_area(struct kbase_context *kctx, unsigned long addr, unsigned long len, unsigned long pgoff, unsigned long flags)
 {
-	(void)filp; (void)addr; (void)len; (void)pgoff; (void)flags;
+	(void)kctx; (void)addr; (void)len; (void)pgoff; (void)flags;
 	return 0;
 }
 int kbase_csf_debugfs_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
@@ -1388,14 +1388,14 @@ void kbase_device_debugfs_term(struct kbase_device *kbdev) { (void)kbdev; }
 int kbase_gpu_device_create(struct kbase_device *kbdev) { (void)kbdev; return 0; }
 void kbase_gpu_device_destroy(struct kbase_device *kbdev) { (void)kbdev; }
 
-int kbase_hwcnt_backend_csf_create(void *if_fw, u32 ring_buf_cnt, void *watchdog, void *out) { (void)if_fw; (void)ring_buf_cnt; (void)watchdog; (void)out; return 0; }
+int kbase_hwcnt_backend_csf_create(void *if_fw, u32 ring_buf_cnt, void *watchdog, void *out, u32 timer_interval) { (void)if_fw; (void)ring_buf_cnt; (void)watchdog; (void)out; (void)timer_interval; return 0; }
 void kbase_hwcnt_backend_csf_destroy(void *iface) { (void)iface; }
 int kbase_hwcnt_backend_csf_if_fw_create(struct kbase_device *kbdev, void *out) { (void)kbdev; (void)out; return 0; }
 void kbase_hwcnt_backend_csf_if_fw_destroy(void *if_fw) { (void)if_fw; }
 int kbase_hwcnt_backend_csf_metadata_init(void *iface) { (void)iface; return 0; }
 void kbase_hwcnt_backend_csf_metadata_term(void *iface) { (void)iface; }
 void kbase_hwcnt_backend_csf_ring_buf_term(void *iface) { (void)iface; }
-int kbase_hwcnt_context_init(void *iface, void **out) { (void)iface; if (out) *out = NULL; return 0; }
+int kbase_hwcnt_context_init(void *iface, struct kbase_hwcnt_context **out) { (void)iface; if (out) *out = NULL; return 0; }
 void kbase_hwcnt_context_term(void *hctx) { (void)hctx; }
 int kbase_hwcnt_virtualizer_init(void *hctx, u64 threshold_ns, void **out) { (void)hctx; (void)threshold_ns; if (out) *out = NULL; return 0; }
 void kbase_hwcnt_virtualizer_term(void *hvirt) { (void)hvirt; }
@@ -1407,7 +1407,7 @@ void kbase_release_interrupts(struct kbase_device *kbdev) { (void)kbdev; }
 int kbase_ipa_control_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
 void kbase_ipa_control_term(struct kbase_device *kbdev) { (void)kbdev; }
 int kbase_kinstr_prfcnt_enum_info(void *ctx, void *enum_info) { (void)ctx; (void)enum_info; return -EINVAL; }
-int kbase_kinstr_prfcnt_init(void *hvirt, void **out) { (void)hvirt; if (out) *out = NULL; return 0; }
+int kbase_kinstr_prfcnt_init(void *hvirt, struct kbase_kinstr_prfcnt_context **out) { (void)hvirt; if (out) *out = NULL; return 0; }
 int kbase_kinstr_prfcnt_setup(void *ctx, void *setup) { (void)ctx; (void)setup; return -EINVAL; }
 void kbase_kinstr_prfcnt_term(void *ctx) { (void)ctx; }
 int kbase_ktrace_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
@@ -1417,7 +1417,7 @@ void kbase_timeline_term(void *timeline) { (void)timeline; }
 int kbase_timeline_io_acquire(struct kbase_device *kbdev, u32 flags) { (void)kbdev; (void)flags; return -EINVAL; }
 void kbase_timeline_io_debugfs_init(struct kbase_device *kbdev) { (void)kbdev; }
 void kbase_timeline_streams_flush(void *timeline) { (void)timeline; }
-void kbasep_mem_profile_debugfs_insert(struct kbase_context *kctx, char *data, size_t size) { (void)kctx; (void)data; (void)size; }
+int kbasep_mem_profile_debugfs_insert(struct kbase_context *kctx, char *data, size_t size) { (void)kctx; (void)data; (void)size; return 0; }
 
 __attribute__((weak)) int platform_get_irq_byname(struct platform_device *pdev, const char *name) { (void)pdev; (void)name; return -ENXIO; }
 __attribute__((weak)) int platform_get_irq_byname_optional(struct platform_device *pdev, const char *name) { (void)pdev; (void)name; return -ENXIO; }
@@ -1456,5 +1456,5 @@ __attribute__((weak)) int kstrtouint(const char *s, unsigned int base, unsigned 
 	if (r == 0 && res) *res = (unsigned int)v;
 	return r;
 }
-__attribute__((weak)) int platform_driver_register(void *drv) { (void)drv; return 0; }
-__attribute__((weak)) void platform_driver_unregister(void *drv) { (void)drv; }
+__attribute__((weak)) int platform_driver_register(struct platform_driver *drv) { (void)drv; return 0; }
+__attribute__((weak)) void platform_driver_unregister(struct platform_driver *drv) { (void)drv; }

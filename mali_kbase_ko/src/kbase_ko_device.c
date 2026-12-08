@@ -782,20 +782,29 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	case _IOC_NR(KBASE_IOCTL_VERSION_CHECK): {
 		struct kbase_ioctl_version_check *vc = (struct kbase_ioctl_version_check *)arg;
 		if (!vc) { ret = -EINVAL; break; }
-		vc->major = KBASE_UK_VER_MAJOR;
-		vc->minor = KBASE_UK_VER_MINOR;
+		if (vc->major == KBASE_UK_VER_MAJOR) {
+			if (vc->minor > KBASE_UK_VER_MINOR)
+				vc->minor = KBASE_UK_VER_MINOR;
+		} else {
+			vc->major = KBASE_UK_VER_MAJOR;
+			vc->minor = KBASE_UK_VER_MINOR;
+		}
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_SET_FLAGS): {
 		struct kbase_ioctl_set_flags *sf = (struct kbase_ioctl_set_flags *)arg;
 		if (!sf || kctx->flags_set) { ret = -EINVAL; break; }
+		if (sf->create_flags != (sf->create_flags & BASEP_CONTEXT_CREATE_KERNEL_FLAGS)) {
+			ret = -EINVAL;
+			break;
+		}
 		kctx->create_flags = sf->create_flags;
 		kctx->flags_set = true;
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_GET_GPUPROPS): {
 		struct kbase_ioctl_get_gpuprops *gp = (struct kbase_ioctl_get_gpuprops *)arg;
-		if (!gp) { ret = -EINVAL; break; }
+		if (!gp || gp->flags != 0) { ret = -EINVAL; break; }
 		size_t prop_sz = 0;
 		const void *prop_buf = kbase_ko_kbdev_get_gpuprops_buf(dev->kbdev, &prop_sz);
 		if (!prop_buf || prop_sz == 0) { ret = -ENODEV; break; }
@@ -803,6 +812,8 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 			ret = (int)prop_sz;
 		} else if (gp->size < prop_sz) {
 			ret = -EINVAL;
+		} else if (!gp->buffer) {
+			ret = -EFAULT;
 		} else {
 			memcpy((void *)(uintptr_t)gp->buffer, prop_buf, prop_sz);
 			ret = (int)prop_sz;

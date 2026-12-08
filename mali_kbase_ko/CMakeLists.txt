@@ -98,6 +98,8 @@ target_include_directories(mali_kbase_ko
 )
 target_compile_options(mali_kbase_ko PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
+    -Werror=implicit-function-declaration -Werror=int-conversion
+    -Werror=incompatible-pointer-types -Werror=implicit-int
     -include ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/linux/kconfig.h
 )
 target_link_libraries(mali_kbase_ko PUBLIC panthor_host_runtime)
@@ -238,3 +240,14 @@ target_include_directories(test_v31_csf_m4b_m5_lifted PRIVATE
 )
 target_compile_options(test_v31_csf_m4b_m5_lifted PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/linux/kconfig.h)
 add_test(NAME test_v31_csf_m4b_m5_lifted COMMAND test_v31_csf_m4b_m5_lifted)
+
+add_executable(test_v32_gcc14_and_uapi_audit tests/test_v32_gcc14_and_uapi_audit.c)
+target_link_libraries(test_v32_gcc14_and_uapi_audit PRIVATE mali_kbase_ko pthread dl)
+target_include_directories(test_v32_gcc14_and_uapi_audit PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include
+)
+target_compile_options(test_v32_gcc14_and_uapi_audit PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/linux/kconfig.h)
+add_test(NAME test_v32_gcc14_and_uapi_audit COMMAND test_v32_gcc14_and_uapi_audit)

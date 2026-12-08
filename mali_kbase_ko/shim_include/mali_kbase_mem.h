@@ -65,9 +65,15 @@ enum kbase_page_status {
 	NOT_MOVABLE,
 };
 
+#ifndef PAGE_STATUS_GET
 #define PAGE_STATUS_GET(status) ((enum kbase_page_status)((status) & 0x7FU))
+#endif
+#ifndef PAGE_STATUS_SET
 #define PAGE_STATUS_SET(status, new_status) (((status) & ~0x7FU) | ((u8)(new_status) & 0x7FU))
+#endif
+#ifndef IS_PAGE_ISOLATED
 #define IS_PAGE_ISOLATED(status) (((status) & 0x80U) != 0)
+#endif
 
 struct kbase_device;
 struct kbase_mem_pool;
@@ -76,7 +82,7 @@ struct kbase_page_metadata {
 	struct kbase_device *kbdev;
 	dma_addr_t dma_addr;
 	spinlock_t migrate_lock;
-	spinlock_t cpu_map_lock;
+	struct semaphore cpu_map_lock;
 	union {
 		struct {
 			struct kbase_mem_pool *pool;

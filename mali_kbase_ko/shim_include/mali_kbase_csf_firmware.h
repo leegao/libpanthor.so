@@ -75,16 +75,7 @@ void kbase_csf_firmware_soi_update(struct kbase_device *kbdev);
 void kbase_csf_firmware_glb_idle_timer_update(struct kbase_device *kbdev);
 int kbase_csf_firmware_soi_disable_on_scheduler_suspend(struct kbase_device *kbdev);
 
-static inline u32 kbase_csf_interface_version(u32 major, u32 minor, u32 patch)
-{
-	return ((major << GLB_VERSION_MAJOR_SHIFT) | (minor << GLB_VERSION_MINOR_SHIFT) |
-		(patch << GLB_VERSION_PATCH_SHIFT));
-}
-
-static inline bool kbase_csf_firmware_mcu_halted(struct kbase_device *kbdev)
-{
-	(void)kbdev;
-	return true;
-}
+u32 kbase_csf_interface_version(u32 major, u32 minor, u32 patch);
+bool kbase_csf_firmware_mcu_halted(struct kbase_device *kbdev);
 
 #endif /* _KBASE_SHIM_MALI_KBASE_CSF_FIRMWARE_H_ */
