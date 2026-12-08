@@ -1,67 +1,46 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Faithful binary + timeline DRM syncobj shim (`ukshim_drm_syncobj.c`).
- * Used by unmodified `panthor_drv.c` (`panthor_sync_op`) and `libpanthor_emu.so`.
+ * Wrapper around unmodified upstream `kernel_subset/include/drm/drm_syncobj.h`
+ * plus the userspace ioctl bridge and Wayland host-kernel syncobj mirror hook.
  */
 #ifndef _UKSHIM_DRM_DRM_SYNCOBJ_H
 #define _UKSHIM_DRM_DRM_SYNCOBJ_H
 
 #include "drm/ukshim_drm_base.h"
 #include "linux/dma-fence.h"
+#include <linux/dma-fence-chain.h>
+#include_next <drm/drm_syncobj.h>
 
-struct dma_fence_chain {
-	struct dma_fence base;
-	struct dma_fence *fence;
-	u64 seqno;
-};
+/* Upstream drm_syncobj.c file-lifecycle & ioctl entrypoints */
+void drm_syncobj_open(struct drm_file *file_private);
+void drm_syncobj_release(struct drm_file *file_private);
+int drm_syncobj_create_ioctl(struct drm_device *dev, void *data,
+			     struct drm_file *file_private);
+int drm_syncobj_destroy_ioctl(struct drm_device *dev, void *data,
+			      struct drm_file *file_private);
+int drm_syncobj_handle_to_fd_ioctl(struct drm_device *dev, void *data,
+				   struct drm_file *file_private);
+int drm_syncobj_fd_to_handle_ioctl(struct drm_device *dev, void *data,
+				   struct drm_file *file_private);
+int drm_syncobj_transfer_ioctl(struct drm_device *dev, void *data,
+			       struct drm_file *file_private);
+int drm_syncobj_wait_ioctl(struct drm_device *dev, void *data,
+			   struct drm_file *file_private);
+int drm_syncobj_timeline_wait_ioctl(struct drm_device *dev, void *data,
+				    struct drm_file *file_private);
+int drm_syncobj_eventfd_ioctl(struct drm_device *dev, void *data,
+			      struct drm_file *file_private);
+int drm_syncobj_reset_ioctl(struct drm_device *dev, void *data,
+			    struct drm_file *file_private);
+int drm_syncobj_signal_ioctl(struct drm_device *dev, void *data,
+			     struct drm_file *file_private);
+int drm_syncobj_timeline_signal_ioctl(struct drm_device *dev, void *data,
+				      struct drm_file *file_private);
+int drm_syncobj_query_ioctl(struct drm_device *dev, void *data,
+			    struct drm_file *file_private);
 
-struct drm_syncobj {
-	struct kref refcount;
-	struct dma_fence *fence;
-	spinlock_t lock;
-	wait_queue_head_t waitq;
-	u64 signaled_point;
-	u64 submitted_point;
-	bool is_timeline;
-	int host_drm_fd;
-	u32 host_handle;
-	struct {
-		bool active;
-		bool wait_available;
-		u64 point;
-		int dup_fd;
-	} eventfd_waiters[8];
-};
-
-static inline struct dma_fence_chain *dma_fence_chain_alloc(void)
-{
-	return (struct dma_fence_chain *)kzalloc(sizeof(struct dma_fence_chain), GFP_KERNEL);
-}
-
-static inline void dma_fence_chain_free(struct dma_fence_chain *chain)
-{
-	kfree(chain);
-}
-
-int drm_syncobj_create(struct drm_syncobj **out_syncobj, uint32_t flags,
-		       struct dma_fence *fence);
-void drm_syncobj_get(struct drm_syncobj *syncobj);
-void drm_syncobj_put(struct drm_syncobj *syncobj);
-struct drm_syncobj *drm_syncobj_find(struct drm_file *file_private, u32 handle);
-int drm_syncobj_get_handle(struct drm_file *file_private,
-			   struct drm_syncobj *syncobj, u32 *handle);
+/* Userspace IOCTL helpers for libpanthor_emu.so (backed by lifted drm_syncobj.c) */
 int drm_syncobj_destroy_handle(struct drm_file *file_private, u32 handle);
-int drm_syncobj_find_fence(struct drm_file *file_private,
-			   u32 handle, u64 point, u64 flags,
-			   struct dma_fence **fence);
-void drm_syncobj_replace_fence(struct drm_syncobj *syncobj,
-			       struct dma_fence *fence);
-void drm_syncobj_add_point(struct drm_syncobj *syncobj,
-			   struct dma_fence_chain *chain,
-			   struct dma_fence *fence,
-			   uint64_t point);
-
-/* Userspace IOCTL helpers for libpanthor_emu.so */
 int ukshim_syncobj_wait(struct drm_file *filp, const u32 *handles,
 			const u64 *points, u32 count, s64 timeout_nsec,
 			u32 flags, u32 *first_signaled);
@@ -79,6 +58,22 @@ int ukshim_syncobj_eventfd(struct drm_file *filp, u32 handle, u64 point, s32 fd,
 void ukshim_syncobj_notify_fd_closed(int fd);
 bool ukshim_syncobj_is_emulated_sync_fd(int fd);
 
+/* Wayland host-kernel syncobj mirror observer hooks */
+void ukshim_syncobj_mirror_push_all_local(void);
+void ukshim_syncobj_mirror_cleanup_all_stale(void);
+
+/*
+ * Injectable host-DRM mirror ops for deterministic unit/regression testing
+ * without requiring a physical /dev/dri/renderD128 device. Passing NULL
+ * restores the default real-host /dev/dri/renderD* backend.
+ */
+struct ukshim_syncobj_host_ops {
+	int (*open_drm)(void *ctx);
+	int (*ioctl_drm)(void *ctx, int fd, unsigned long req, void *arg);
+	int (*close_drm)(void *ctx, int fd);
+	void *ctx;
+};
+void ukshim_syncobj_set_host_ops(const struct ukshim_syncobj_host_ops *ops);
 
 struct dma_fence *ukshim_syncfd_get_fence(int fd);
 int ukshim_syncfd_create_from_fence(struct dma_fence *fence);

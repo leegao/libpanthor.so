@@ -32,7 +32,7 @@ int anon_inode_getfd(const char *name, const struct file_operations *fops,
 	return eventfd(0, efd_flags);
 }
 
-struct dma_fence *sync_file_get_fence(int fd)
+__attribute__((weak)) struct dma_fence *sync_file_get_fence(int fd)
 {
 	if (fd < 0)
 		return NULL;
@@ -220,7 +220,13 @@ void *kbase_ko_regtrack_create(void *kbdev_opaque)
 	mutex_init(&st->kctx.reg_lock);
 	INIT_LIST_HEAD(&st->kctx.csf.event_pages_head);
 	kbase_csf_cpu_queue_init(&st->kctx);
-	if (kbase_region_tracker_init(&st->kctx) != 0) {
+	kbase_csf_event_init(&st->kctx);
+	(void)kbase_csf_kcpu_queue_context_init(&st->kctx);
+	int init_rc = kbase_region_tracker_init(&st->kctx);
+	if (init_rc != 0) {
+		fprintf(stderr, "[mali_kbase_ko] kbase_region_tracker_init failed: %d (va_region_slab=%p, va_bits=%u)\n",
+			init_rc, (void *)kbdev->va_region_slab,
+			(unsigned)kbdev->gpu_props.mmu.va_bits);
 		free(st);
 		return NULL;
 	}
@@ -237,6 +243,32 @@ void kbase_ko_regtrack_destroy(void *rt_opaque)
 		st->kctx.csf.cpu_queue.buffer = NULL;
 		st->kctx.csf.cpu_queue.buffer_size = 0;
 	}
+	/* Remove any still-live wrapper regions before kbase_region_tracker_term()
+	 * so upstream kbase_free_alloced_region() only sees KBASE_REG_FREE nodes
+	 * and never dereferences our opaque cookie_ptr stored in cpu_alloc. */
+	{
+		struct kbase_reg_zone *zone = kbase_ctx_reg_zone_get(&st->kctx, SAME_VA_ZONE);
+		if (zone) {
+			bool removed;
+			do {
+				removed = false;
+				struct rb_node *n = rb_first(&zone->reg_rbtree);
+				while (n) {
+					struct kbase_va_region *reg =
+						rb_entry(n, struct kbase_va_region, rblink);
+					n = rb_next(n);
+					if (!(reg->flags & KBASE_REG_FREE)) {
+						kbase_remove_va_region(st->kctx.kbdev, reg);
+						kfree(reg);
+						removed = true;
+						break;
+					}
+				}
+			} while (removed);
+		}
+	}
+	kbase_csf_kcpu_queue_context_term(&st->kctx);
+	kbase_csf_event_term(&st->kctx);
 	kbase_region_tracker_term(&st->kctx);
 	free(st);
 }
@@ -251,6 +283,12 @@ int kbase_ko_regtrack_register_region(void *rt_opaque, uint64_t gpu_va,
 		(struct kbase_va_region *)kzalloc(sizeof(*reg), GFP_KERNEL);
 	if (!reg)
 		return -ENOMEM;
+	struct kbase_reg_zone *zone = kbase_ctx_reg_zone_get(&st->kctx, SAME_VA_ZONE);
+	if (!zone) {
+		kfree(reg);
+		return -EINVAL;
+	}
+	reg->rbtree = &zone->reg_rbtree;
 	reg->flags = ((unsigned long)SAME_VA_ZONE << KBASE_REG_ZONE_SHIFT);
 	reg->initial_commit = va_pages;
 	kbase_refcount_set(&reg->va_refcnt, 1);
@@ -345,5 +383,42 @@ int kbase_ko_cpu_queue_dump(void *rt_opaque, uint64_t buffer, uint64_t size,
 			kbasep_printer_term(pr);
 		}
 	}
+	return 0;
+}
+
+int kbase_ko_kcpu_queue_new(void *rt_opaque, void *newq_ioctl)
+{
+	struct kbase_ko_regtrack_state *st = (struct kbase_ko_regtrack_state *)rt_opaque;
+	if (!st || !newq_ioctl)
+		return -EINVAL;
+	return kbase_csf_kcpu_queue_new(&st->kctx,
+					(struct kbase_ioctl_kcpu_queue_new *)newq_ioctl);
+}
+
+int kbase_ko_kcpu_queue_delete(void *rt_opaque, void *del_ioctl)
+{
+	struct kbase_ko_regtrack_state *st = (struct kbase_ko_regtrack_state *)rt_opaque;
+	if (!st || !del_ioctl)
+		return -EINVAL;
+	return kbase_csf_kcpu_queue_delete(&st->kctx,
+					   (struct kbase_ioctl_kcpu_queue_delete *)del_ioctl);
+}
+
+int kbase_ko_kcpu_queue_validate_enqueue(void *rt_opaque, const void *enq_ioctl)
+{
+	struct kbase_ko_regtrack_state *st = (struct kbase_ko_regtrack_state *)rt_opaque;
+	const struct kbase_ioctl_kcpu_queue_enqueue *enq =
+		(const struct kbase_ioctl_kcpu_queue_enqueue *)enq_ioctl;
+	if (!st || !enq)
+		return -EINVAL;
+	if (enq->id >= KBASEP_MAX_KCPU_QUEUES)
+		return -EINVAL;
+	struct kbase_kcpu_command_queue *q = st->kctx.csf.kcpu_queues.array[enq->id];
+	if (!q)
+		return -EINVAL;
+	if (enq->nr_commands > KBASEP_KCPU_QUEUE_SIZE)
+		return -EINVAL;
+	if (enq->nr_commands > 0 && enq->addr == 0)
+		return -EINVAL;
 	return 0;
 }

@@ -234,6 +234,7 @@ static void test_m6_3_wsi_compositor_sync_loop(void)
 {
 	struct drm_file client_filp;
 	memset(&client_filp, 0, sizeof(client_filp));
+	drm_syncobj_open(&client_filp);
 
 	struct drm_syncobj *render_so = NULL, *present_so = NULL;
 	CHECK(drm_syncobj_create(&render_so, 0, NULL) == 0);

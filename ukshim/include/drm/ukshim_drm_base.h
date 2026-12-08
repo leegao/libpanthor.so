@@ -40,7 +40,7 @@ struct drm_file {
 	u64 client_id;
 	struct drm_minor *minor;
 	struct xarray object_idr;
-	struct xarray syncobj_idr;
+	struct xarray syncobj_xa;
 	bool idrs_inited;
 };
 
@@ -62,6 +62,7 @@ struct drm_printer {
 #define DRIVER_SYNCOBJ          (1U << 2)
 #define DRIVER_SYNCOBJ_TIMELINE (1U << 3)
 #define DRM_RENDER_ALLOW        (1U << 0)
+
 
 typedef int drm_ioctl_t(struct drm_device *dev, void *data, struct drm_file *file_priv);
 
@@ -99,6 +100,13 @@ struct drm_driver {
 	struct drm_gem_object *(*gem_prime_import_sg_table)(struct drm_device *dev, struct dma_buf_attachment *attach, struct sg_table *sgt);
 	struct drm_gem_object *(*gem_prime_import)(struct drm_device *dev, struct dma_buf *dma_buf);
 };
+
+static inline bool drm_core_check_feature(const struct drm_device *dev, u32 feature)
+{
+	if (!dev || !dev->driver)
+		return true;
+	return (dev->driver->driver_features & feature) == feature;
+}
 
 static inline bool drm_dev_enter(struct drm_device *dev, int *idx)
 {
@@ -508,4 +516,7 @@ static inline struct drm_gem_object *drm_gem_prime_import(struct drm_device *dev
 	(void)dev; (void)dma_buf;
 	return ERR_PTR(-ENOTSUPP);
 }
+#ifndef DRM_DEBUG
+#define DRM_DEBUG(fmt, ...) do { } while (0)
+#endif
 #endif /* UKSHIM_DRM_BASE_H */

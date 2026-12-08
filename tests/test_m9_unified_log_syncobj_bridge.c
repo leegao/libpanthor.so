@@ -56,7 +56,7 @@ static void test_m9_1_unified_log_indent_and_ioctl_names(void)
 	struct { uint32_t handle; uint32_t flags; uint64_t point; int32_t fd; uint32_t pad; } ev;
 	memset(&ev, 0, sizeof(ev));
 	ev.handle = sc.handle;
-	ev.flags = 1U; /* WAIT_AVAILABLE */
+	ev.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE; /* 1U << 2 */
 	ev.point = 1;
 	ev.fd = efd;
 	CHECK(panthor_emu_ioctl_drm(fd, _IOWR('d', 0xCF, ev), &ev) == 0);

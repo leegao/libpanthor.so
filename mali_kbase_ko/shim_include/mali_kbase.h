@@ -380,6 +380,7 @@ struct dma_fence_ops {
 
 struct dma_fence {
 	const struct dma_fence_ops *ops;
+	void *lock;
 	u64 context;
 	u64 seqno;
 	atomic_t refcount;
@@ -420,12 +421,11 @@ static inline void spin_unlock(spinlock_t *l) { pthread_mutex_unlock(&l->m); }
 #define spin_lock_irqsave(l, f) do { (void)(f); spin_lock(l); } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(f); spin_unlock(l); } while (0)
 
-struct work_struct { int dummy; };
+struct work_struct {
+	void (*func)(struct work_struct *work);
+	struct list_head entry;
+};
 struct workqueue_struct { int dummy; };
-static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
-{
-	(void)wq; (void)w; return false;
-}
 
 struct page {
 	void *va;
@@ -456,7 +456,6 @@ static inline void vunmap(const void *addr) { (void)addr; }
 
 /* CSF KCPU & GPU queue structs for unmodified mali_kbase_csf_sync.c */
 #define KBASEP_MAX_KCPU_QUEUES 32U
-#define KBASEP_KCPU_QUEUE_SIZE 256U
 #define KBASEP_MAX_CSG_SLOTS   8U
 
 struct kbase_device;
@@ -465,58 +464,56 @@ struct kbase_jd_atom;
 struct kbase_context;
 struct kbase_queue_group;
 
-struct kbase_kcpu_command_fence_info {
+#include <uapi/gpu/arm/midgard/csf/mali_kbase_csf_ioctl.h>
+
+struct sync_file {
+	struct file *file;
 	struct dma_fence *fence;
-	bool force_signaled;
 };
 
-static inline bool kbase_kcpu_command_fence_has_force_signaled(
-	const struct kbase_kcpu_command_fence_info *info)
-{
-	return info ? info->force_signaled : false;
-}
-
-struct kbase_kcpu_command_cqs_wait_info {
-	struct base_cqs_wait_info *objs;
-	u32 nr_objs;
-};
-struct kbase_kcpu_command_cqs_set_info {
-	struct base_cqs_set *objs;
-	u32 nr_objs;
-};
-struct kbase_kcpu_command_cqs_wait_operation_info {
-	struct base_cqs_wait_operation_info *objs;
-	u32 nr_objs;
-};
-struct kbase_kcpu_command_cqs_set_operation_info {
-	struct base_cqs_set_operation_info *objs;
-	u32 nr_objs;
+struct dma_fence_cb {
+	struct list_head node;
+	void (*func)(struct dma_fence *fence, struct dma_fence_cb *cb);
 };
 
-struct kbase_kcpu_command {
-	u8 type;
-	union {
-		struct kbase_kcpu_command_fence_info fence;
-		struct kbase_kcpu_command_cqs_wait_info cqs_wait;
-		struct kbase_kcpu_command_cqs_set_info cqs_set;
-		struct kbase_kcpu_command_cqs_wait_operation_info cqs_wait_operation;
-		struct kbase_kcpu_command_cqs_set_operation_info cqs_set_operation;
-	} info;
+struct timer_list {
+	unsigned long expires;
+	void (*function)(struct timer_list *t);
 };
 
-struct kbase_kcpu_command_queue {
+struct kbase_kcpu_dma_fence_meta;
+#ifndef KBASE_KCPU_DMA_FENCE_DEFINED
+#define KBASE_KCPU_DMA_FENCE_DEFINED
+#endif
+struct kbase_kcpu_command_queue;
+
+struct kbase_csf_kcpu_queue_context {
 	struct mutex lock;
-	u8 id;
-	u8 start_offset;
-	u16 num_pending_cmds;
-	bool command_started;
-	struct kbase_kcpu_command commands[KBASEP_KCPU_QUEUE_SIZE];
+	unsigned long in_use[BITS_TO_LONGS(KBASEP_MAX_KCPU_QUEUES)];
+	struct kbase_kcpu_command_queue *array[KBASEP_MAX_KCPU_QUEUES];
+	struct workqueue_struct *kcpu_wq;
+	struct mutex jit_lock;
+	struct list_head jit_blocked_queues;
+	struct list_head jit_cmds_head;
+	atomic64_t cmd_seq_num;
 };
 
 #include <linux/rbtree.h>
 #include <mali_kbase_reg_track.h>
 
-enum kbase_memory_type { KBASE_MEM_TYPE_NATIVE = 0, KBASE_MEM_TYPE_IMPORTED_UMM = 1, KBASE_MEM_TYPE_ALIAS = 2, KBASE_MEM_TYPE_RAW = 3 };
+enum kbase_memory_type {
+	KBASE_MEM_TYPE_NATIVE = 0,
+	KBASE_MEM_TYPE_IMPORTED_UMM = 1,
+	KBASE_MEM_TYPE_ALIAS = 2,
+	KBASE_MEM_TYPE_RAW = 3,
+	KBASE_MEM_TYPE_IMPORTED_USER_BUF = 4,
+};
+enum kbase_user_buf_state {
+	KBASE_USER_BUF_STATE_EMPTY = 0,
+	KBASE_USER_BUF_STATE_PINNED = 1,
+	KBASE_USER_BUF_STATE_DMA_MAPPED = 2,
+	KBASE_USER_BUF_STATE_GPU_MAPPED = 3,
+};
 struct kbase_mem_phy_alloc {
 	enum kbase_memory_type type;
 	struct tagged_addr *pages;
@@ -526,6 +523,12 @@ struct kbase_mem_phy_alloc {
 	kbase_refcount_t kref;
 	atomic_t kernel_mappings;
 	atomic64_t gpu_mappings;
+	union {
+		struct {
+			enum kbase_user_buf_state state;
+			size_t nr_pages;
+		} user_buf;
+	} imported;
 };
 struct kbase_va_region {
 	struct rb_node rblink;
@@ -871,11 +874,7 @@ struct kbase_context {
 	u32 id;
 	pid_t tgid;
 	struct {
-		struct {
-			struct mutex lock;
-			unsigned long in_use[BITS_TO_LONGS(KBASEP_MAX_KCPU_QUEUES)];
-			struct kbase_kcpu_command_queue *array[KBASEP_MAX_KCPU_QUEUES];
-		} kcpu_queues;
+		struct kbase_csf_kcpu_queue_context kcpu_queues;
 		struct {
 			struct list_head callback_list;
 			struct list_head error_list;
@@ -910,6 +909,8 @@ struct kbase_context {
 	struct kbase_reg_zone reg_zone[KBASE_REG_ZONE_MAX];
 	struct mutex jit_evict_lock;
 	bool jit_va;
+	struct kbase_va_region *jit_alloc[256];
+	atomic_t prioritized;
 	u8 jit_max_allocations;
 	u8 trim_level;
 	u8 jit_group_id;
@@ -1236,6 +1237,9 @@ struct kbase_device {
 	u32 lowest_gpu_freq_khz;
 	void *mali_debugfs_directory;
 	struct kmem_cache *va_region_slab;
+	u32 id;
+	atomic_t fence_signal_timeout_enabled;
+	u32 kcpu_fence_signal_timeout_ms;
 	struct kbase_as as[16];
 	atomic_t live_fence_metadata;
 	u8 l2_size_override;
@@ -1257,6 +1261,8 @@ struct kbase_device {
 		struct kbase_csf_fw_io { u32 dummy; } fw_io;
 		wait_queue_head_t event_wait;
 		struct kbase_csf_scheduler {
+	atomic_t kcpuq_cmds_completed;
+	struct completion kcpuq_kthread_signal;
 			struct mutex lock;
 			struct kbase_csf_csg_slot csg_slots[KBASEP_MAX_CSG_SLOTS];
 			struct kbase_csf_protm_mem_pages_defer_ctrl pages_defer_ctrl;
@@ -1366,10 +1372,7 @@ bool kbase_ctx_compat_mode(struct kbase_context *kctx);
 static inline int kbase_gpu_munmap(struct kbase_context *kctx, struct kbase_va_region *reg) { (void)kctx; (void)reg; return 0; }
 static inline int kbase_jit_evict(struct kbase_context *kctx) { (void)kctx; return -ENOMEM; }
 static inline void kbase_mem_evictable_unmake(struct kbase_mem_phy_alloc *alloc) { (void)alloc; }
-static inline void kbase_sticky_resource_release_force(struct kbase_context *kctx, void *gpu_addr, u64 va)
-{
-	(void)kctx; (void)gpu_addr; (void)va;
-}
+static inline bool kbase_sticky_resource_release_force(struct kbase_context *k, struct kbase_va_region *r, u64 g) { (void)k; (void)r; (void)g; return true; }
 static inline void kbase_va_region_alloc_put(struct kbase_context *kctx, struct kbase_va_region *reg)
 {
 	(void)kctx; (void)reg;
@@ -1572,7 +1575,6 @@ static inline struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned
 }
 #endif
 #ifndef destroy_workqueue
-static inline void destroy_workqueue(struct workqueue_struct *wq) { free(wq); }
 #endif
 #ifndef INIT_WORK
 #define INIT_WORK(w, fn) do { (void)(w); (void)(fn); } while (0)
@@ -1699,4 +1701,185 @@ static inline int mutex_trylock(struct mutex *m)
 #endif
 
 #include <mali_kbase_csf_scheduler.h>
+
+#include "mali_kbase_csf_kcpu.h"
+#ifndef DEFINE_SPINLOCK
+#define DEFINE_SPINLOCK(x) spinlock_t x = { 0 }
+#endif
+#ifndef jiffies
+#define jiffies ((unsigned long)(ktime_get_raw_ns() / 1000000ULL))
+#endif
+#ifndef KBASE_RESERVED_REG_JIT_ALLOC
+#define KBASE_RESERVED_REG_JIT_ALLOC ((struct kbase_va_region *)0x1)
+#endif
+#ifndef KBASE_KTRACE_ADD_CSF_KCPU
+#define KBASE_KTRACE_ADD_CSF_KCPU(kbdev, code, queue, info_val, ...) do { (void)(kbdev); (void)(queue); (void)(info_val); } while (0)
+#endif
+enum {
+	KCPU_QUEUE_CREATE = 1,
+	KCPU_QUEUE_DELETE,
+	KCPU_CQS_SET,
+	KCPU_CQS_WAIT_START,
+	KCPU_CQS_WAIT_END,
+	KCPU_FENCE_SIGNAL,
+	KCPU_FENCE_WAIT_START,
+	KCPU_FENCE_WAIT_END,
+};
+#ifndef dev_warn_ratelimited
+#define dev_warn_ratelimited(dev, fmt, ...) dev_warn(dev, fmt, ##__VA_ARGS__)
+#endif
+#ifndef KBASE_TLSTREAM_TL_KBASE_ARRAY_BEGIN_KCPUQUEUE_EXECUTE_JIT_ALLOC_END
+#define KBASE_TLSTREAM_TL_KBASE_ARRAY_BEGIN_KCPUQUEUE_EXECUTE_JIT_ALLOC_END(...) do { } while (0)
+#define KBASE_TLSTREAM_TL_KBASE_ARRAY_ITEM_KCPUQUEUE_EXECUTE_JIT_ALLOC_END(...) do { } while (0)
+#define KBASE_TLSTREAM_TL_KBASE_ARRAY_BEGIN_KCPUQUEUE_EXECUTE_JIT_FREE_END(...) do { } while (0)
+#define KBASE_TLSTREAM_TL_KBASE_ARRAY_ITEM_KCPUQUEUE_EXECUTE_JIT_FREE_END(...) do { } while (0)
+#define KBASE_TLSTREAM_TL_KBASE_KCPUQUEUE_EXECUTE_CQS_SET_OPERATION(...) do { } while (0)
+#endif
+
+static inline unsigned long copy_to_user(void *to, const void *from, unsigned long n)
+{
+	if (!to || !from) return n;
+	memcpy(to, from, n);
+	return 0;
+}
+static inline void *kmalloc_array(size_t n, size_t size, gfp_t flags)
+{
+	(void)flags;
+	return (n && size > ((size_t)-1) / n) ? NULL : calloc(n, size);
+}
+static inline void *kcalloc(size_t n, size_t size, gfp_t flags)
+{
+	return kmalloc_array(n, size, flags);
+}
+static inline int atomic_inc_return(atomic_t *v) { return __atomic_add_fetch(&v->counter, 1, __ATOMIC_SEQ_CST); }
+static inline int atomic_dec_return(atomic_t *v) { return __atomic_sub_fetch(&v->counter, 1, __ATOMIC_SEQ_CST); }
+static inline int64_t atomic64_inc_return(atomic64_t *v) { return __atomic_add_fetch(&v->counter, 1, __ATOMIC_SEQ_CST); }
+static inline bool kbase_refcount_inc_not_zero(kbase_refcount_t *r)
+{
+	int v = atomic_read(r);
+	if (v == 0) return false;
+	atomic_inc(r);
+	return true;
+}
+static inline bool bitmap_full(const unsigned long *src, unsigned int nbits)
+{
+	for (unsigned int i = 0; i < nbits; i++) {
+		if (!test_bit(i, src)) return false;
+	}
+	return true;
+}
+static inline void down_read(void *sem) { (void)sem; }
+static inline void up_read(void *sem) { (void)sem; }
+static inline void *kbase_mem_get_process_mmap_lock(void) { return NULL; }
+static inline bool kbase_mem_is_imported(enum kbase_memory_type type)
+{
+	return type == KBASE_MEM_TYPE_IMPORTED_UMM || type == KBASE_MEM_TYPE_IMPORTED_USER_BUF;
+}
+static inline int kbase_user_buf_from_empty_to_pinned(struct kbase_context *kctx, struct kbase_va_region *reg)
+{
+	(void)kctx; (void)reg; return 0;
+}
+static inline void __module_get(struct module *m) { (void)m; }
+static inline void kbase_timer_setup(struct timer_list *t, void (*cb)(struct timer_list *))
+{
+	if (t) { t->function = cb; t->expires = 0; }
+}
+static inline int mod_timer(struct timer_list *t, unsigned long expires)
+{
+	if (t) t->expires = expires;
+	return 0;
+}
+static inline int del_timer_sync(struct timer_list *t) { (void)t; return 0; }
+static inline bool cancel_work_sync(struct work_struct *w) { (void)w; return false; }
+#ifndef INIT_WORK
+#define INIT_WORK(w, fn) do { (w)->func = (fn); INIT_LIST_HEAD(&(w)->entry); } while (0)
+#endif
+static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
+{
+	(void)wq;
+	if (w && w->func) w->func(w);
+	return true;
+}
+static inline void destroy_workqueue(struct workqueue_struct *wq) { free(wq); }
+static inline void kbase_csf_scheduler_enqueue_kcpuq_work(struct kbase_kcpu_command_queue *q)
+{
+	if (q) kbase_csf_kcpu_queue_process(q, false);
+}
+static inline struct kbase_va_region *kbase_jit_allocate(struct kbase_context *kctx,
+	const struct base_jit_alloc_info *info, bool ignore_pressure_limit)
+{
+	(void)kctx; (void)info; (void)ignore_pressure_limit;
+	return NULL;
+}
+static inline void kbase_jit_free(struct kbase_context *kctx, struct kbase_va_region *reg)
+{
+	(void)kctx; (void)reg;
+}
+static inline int kbasep_jit_alloc_validate(struct kbase_context *kctx, struct base_jit_alloc_info *info)
+{
+	(void)kctx; (void)info; return 0;
+}
+static inline void *kbase_sticky_resource_acquire(struct kbase_context *kctx, u64 gpu_addr, size_t *size)
+{
+	(void)kctx; (void)gpu_addr; (void)size; return NULL;
+}
+static inline bool kbase_sticky_resource_release(struct kbase_context *kctx, struct kbase_va_region *reg, u64 gpu_addr)
+{
+	(void)kctx; (void)reg; (void)gpu_addr; return true;
+}
+static inline u64 dma_fence_context_alloc(unsigned int num)
+{
+	static atomic64_t ctx = { 1 };
+	return (u64)__atomic_fetch_add(&ctx.counter, (int64_t)num, __ATOMIC_SEQ_CST);
+}
+static inline void dma_fence_init(struct dma_fence *f, const struct dma_fence_ops *ops,
+	spinlock_t *lock, u64 context, u64 seqno)
+{
+	memset(f, 0, sizeof(*f));
+	f->ops = ops;
+	f->lock = lock;
+	f->context = context;
+	f->seqno = seqno;
+	f->status = 0;
+	atomic_set(&f->refcount, 1);
+}
+static inline int dma_fence_signal(struct dma_fence *f)
+{
+	if (!f) return -EINVAL;
+	if (f->status == 0) f->status = 1;
+	return 0;
+}
+static inline void dma_fence_set_error_helper(struct dma_fence *f, int err)
+{
+	if (f) f->status = err;
+}
+static inline int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
+	void (*func)(struct dma_fence *, struct dma_fence_cb *))
+{
+	if (!f || f->status != 0) return -ENOENT;
+	(void)cb; (void)func;
+	return 0;
+}
+static inline bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *cb)
+{
+	(void)f; (void)cb; return false;
+}
+static inline struct sync_file *sync_file_create(struct dma_fence *f)
+{
+	struct sync_file *sf = (struct sync_file *)calloc(1, sizeof(*sf));
+	if (sf) sf->fence = f;
+	return sf;
+}
+static inline int get_unused_fd_flags(unsigned int flags) { (void)flags; return -ENOSYS; }
+static inline void fd_install(unsigned int fd, struct file *f) { (void)fd; (void)f; }
+static inline void put_unused_fd(unsigned int fd) { (void)fd; }
+#include "mali_kbase_csf_event.h"
+
+#ifndef KBASE_TLSTREAM_TL_KBASE_ARRAY_END_KCPUQUEUE_EXECUTE_JIT_ALLOC_END
+#define KBASE_TLSTREAM_TL_KBASE_ARRAY_END_KCPUQUEUE_EXECUTE_JIT_ALLOC_END(...) do { } while (0)
+#define KBASE_TLSTREAM_TL_KBASE_ARRAY_END_KCPUQUEUE_EXECUTE_JIT_FREE_END(...) do { } while (0)
+#endif
+#ifndef KBASE_ALLOW_ERROR_INJECTION_TEST_API
+#define KBASE_ALLOW_ERROR_INJECTION_TEST_API(fn, etype)
+#endif
 #endif /* _MALI_KBASE_UKSHIM_H_ */

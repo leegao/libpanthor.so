@@ -10,6 +10,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <drm/drm.h>
 #include "drm/drm_syncobj.h"
 #include "kbase_ko_host_abi.h"
 #include "lifted_csffw.h"
@@ -257,6 +258,7 @@ static void test_m5_3_syncobj_eventfd(void)
 {
 	struct drm_file filp;
 	memset(&filp, 0, sizeof(filp));
+	drm_syncobj_open(&filp);
 
 	struct drm_syncobj *so = NULL;
 	CHECK(drm_syncobj_create(&so, 0, NULL) == 0);
@@ -293,7 +295,7 @@ static void test_m5_3_syncobj_eventfd(void)
 	CHECK(val == 1);
 
 	/* WAIT_AVAILABLE (flags=1) on future point 10 fires as soon as fence is submitted */
-	CHECK(ukshim_syncobj_eventfd(&filp, handle, 10, efd, 1U) == 0);
+	CHECK(ukshim_syncobj_eventfd(&filp, handle, 10, efd, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) == 0);
 	CHECK(poll(&pfd, 1, 0) == 0);
 	static const struct dma_fence_ops dummy_ops = { .get_driver_name = m5_drv_name, .get_timeline_name = m5_tl_name };
 	spinlock_t f_lock;
@@ -303,7 +305,7 @@ static void test_m5_3_syncobj_eventfd(void)
 	dma_fence_init(unsig, &dummy_ops, &f_lock, 1, 10, 0);
 	struct drm_syncobj *so2 = drm_syncobj_find(&filp, handle);
 	CHECK(so2 != NULL);
-	drm_syncobj_add_point(so2, NULL, unsig, 10);
+	drm_syncobj_add_point(so2, dma_fence_chain_alloc(), unsig, 10);
 	drm_syncobj_put(so2);
 	CHECK(poll(&pfd, 1, 100) == 1);
 	CHECK(read(efd, &val, sizeof(val)) == (ssize_t)sizeof(val));
@@ -313,6 +315,7 @@ static void test_m5_3_syncobj_eventfd(void)
 
 	close(efd);
 	CHECK(drm_syncobj_destroy_handle(&filp, handle) == 0);
+	drm_syncobj_release(&filp);
 	printf("[PASS] M5.3 DRM_IOCTL_SYNCOBJ_EVENTFD (future timeline, already-signaled, WAIT_AVAILABLE)\n");
 }
 

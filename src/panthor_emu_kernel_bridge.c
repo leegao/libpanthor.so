@@ -725,7 +725,7 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 	}
 	if (nr == 0xCF /* DRM_IOCTL_SYNCOBJ_EVENTFD */) {
 		struct { __u32 handle; __u32 flags; __u64 point; __s32 fd; __u32 pad; } *ev = (void *)arg;
-		if (!ev || ev->pad != 0 || (ev->flags & ~1U) != 0) {
+		if (!ev || ev->pad != 0 || (ev->flags & ~DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0) {
 			pthread_mutex_unlock(&g_emu.lock);
 			errno = EINVAL;
 			return -1;
@@ -836,11 +836,11 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		    ddev->driver->ioctls[panthor_id].func) {
 			switch (panthor_id) {
 			case DRM_PANTHOR_VM_CREATE: g_emu.stats.vm_creates++; break;
-			case DRM_PANTHOR_VM_BIND: g_emu.stats.vm_binds++; break;
+			case DRM_PANTHOR_VM_BIND: g_emu.stats.vm_binds++; ukshim_syncobj_mirror_push_all_local(); break;
 			case DRM_PANTHOR_BO_CREATE: g_emu.stats.bo_creates++; break;
 			case DRM_PANTHOR_TILER_HEAP_CREATE: g_emu.stats.tiler_heap_creates++; break;
 			case DRM_PANTHOR_GROUP_CREATE: g_emu.stats.group_creates++; break;
-			case DRM_PANTHOR_GROUP_SUBMIT: g_emu.stats.group_submits++; break;
+			case DRM_PANTHOR_GROUP_SUBMIT: g_emu.stats.group_submits++; ukshim_syncobj_mirror_push_all_local(); break;
 			default: break;
 			}
 

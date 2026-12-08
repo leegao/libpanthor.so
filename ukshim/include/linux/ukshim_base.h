@@ -1012,7 +1012,7 @@ static inline void *kmemdup(const void *src, size_t len, gfp_t gfp)
 		memcpy(p, src, len);
 	return p;
 }
-#define kzalloc_obj(obj, ...) ((typeof(&(obj)))kzalloc(sizeof(obj), GFP_KERNEL))
+#define kzalloc_obj(obj, ...) ((typeof(obj) *)kzalloc(sizeof(obj), GFP_KERNEL))
 #define kvmalloc_objs(obj, nr, ...) ((typeof(&(obj)))kcalloc((nr), sizeof(obj), GFP_KERNEL))
 
 
@@ -1992,5 +1992,14 @@ static inline void reinit_completion(struct completion *x)
 #endif
 #endif
 
+
+static inline u64 nsecs_to_jiffies64(u64 n)
+{
+	u64 ns_per_jiffy = 1000000000ULL / (u64)HZ;
+	return (n + ns_per_jiffy - 1ULL) / ns_per_jiffy;
+}
+#ifndef lockdep_assert_none_held_once
+#define lockdep_assert_none_held_once() do { } while (0)
+#endif
 #endif /* UKSHIM_BASE_H */
 

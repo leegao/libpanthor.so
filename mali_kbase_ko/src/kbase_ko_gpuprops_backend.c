@@ -107,6 +107,15 @@ void *kbase_ko_kbdev_create(void)
 		free(kbdev);
 		return NULL;
 	}
+	kbdev->va_region_slab = kmem_cache_create("kbase_va_region",
+						  sizeof(struct kbase_va_region),
+						  0, 0, NULL);
+	if (!kbdev->va_region_slab) {
+		kbase_gpuprops_free_user_buffer(kbdev);
+		kbase_gpuprops_term(kbdev);
+		free(kbdev);
+		return NULL;
+	}
 	kbdev->gpu_props_init_done = true;
 	return kbdev;
 }
@@ -116,6 +125,10 @@ void kbase_ko_kbdev_destroy(void *kbdev_opaque)
 	struct kbase_device *kbdev = (struct kbase_device *)kbdev_opaque;
 	if (!kbdev)
 		return;
+	if (kbdev->va_region_slab) {
+		kmem_cache_destroy(kbdev->va_region_slab);
+		kbdev->va_region_slab = NULL;
+	}
 	kbase_gpuprops_free_user_buffer(kbdev);
 	kbase_gpuprops_term(kbdev);
 	free(kbdev);
@@ -429,7 +442,7 @@ int kbase_ko_kbdev_verify_fence_and_csf_sync(void *kbdev_opaque,
 
 	kq.commands[0].type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL;
 	kq.commands[0].info.fence.fence = &kf->base;
-	kq.commands[0].info.fence.force_signaled = false;
+	kq.commands[0].info.fence.fence_has_force_signaled = false;
 
 	struct base_cqs_wait_info cqs_wait_obj = { .addr = 0x20001000ULL, .val = 7U };
 	kq.commands[1].type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT;

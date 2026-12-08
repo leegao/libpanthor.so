@@ -36,7 +36,7 @@ void kbase_ko_get_cpu_gpu_timeinfo_from_upstream(void *kbdev_opaque,
 #define KBASE_MAX_ALLOCS 1024U
 #define KBASE_MAX_GROUPS 32U
 #define KBASE_MAX_QUEUES 64U
-#define KBASE_MAX_KCPU   32U
+#define KBASE_MAX_KCPU   256U
 #define KBASE_MAX_HEAPS  32U
 #define KBASE_MAX_EVENTS 64U
 
@@ -144,6 +144,9 @@ extern void kbase_ko_regtrack_destroy(void *rt_opaque);
 extern int kbase_ko_regtrack_register_region(void *rt_opaque, uint64_t gpu_va, size_t va_pages, void *cookie_ptr);
 extern void kbase_ko_regtrack_unregister_region(void *rt_opaque, uint64_t gpu_va);
 extern void *kbase_ko_regtrack_find_enclosing(void *rt_opaque, uint64_t gpu_va);
+extern int kbase_ko_kcpu_queue_new(void *rt_opaque, void *newq_ioctl);
+extern int kbase_ko_kcpu_queue_delete(void *rt_opaque, void *del_ioctl);
+extern int kbase_ko_kcpu_queue_validate_enqueue(void *rt_opaque, const void *enq_ioctl);
 extern int kbase_ko_cpu_queue_dump(void *rt_opaque, uint64_t buffer, uint64_t size, char *formatted_out, size_t formatted_cap);
 
 struct kbase_ko_device *kbase_ko_device_create(const struct kbase_ko_host_abi *abi)
@@ -1179,30 +1182,28 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	case _IOC_NR(KBASE_IOCTL_KCPU_QUEUE_CREATE): {
 		struct kbase_ioctl_kcpu_queue_new *kn = (struct kbase_ioctl_kcpu_queue_new *)arg;
 		if (!kn) { ret = -EINVAL; break; }
-		int slot = -1;
-		for (uint32_t i = 0; i < KBASE_MAX_KCPU; i++) {
-			if (!kctx->kcpu[i].active) { slot = (int)i; break; }
+		ret = kbase_ko_kcpu_queue_new(kctx->regtrack_ctx, kn);
+		if (ret == 0 && kn->id < KBASE_MAX_KCPU) {
+			kctx->kcpu[kn->id].active = true;
+			kctx->kcpu[kn->id].id = kn->id;
 		}
-		if (slot < 0) { ret = -ENOMEM; break; }
-		kctx->kcpu[slot].active = true;
-		kctx->kcpu[slot].id = (uint8_t)slot;
-		kn->id = (uint8_t)slot;
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_KCPU_QUEUE_DELETE): {
 		struct kbase_ioctl_kcpu_queue_delete *kd =
 			(struct kbase_ioctl_kcpu_queue_delete *)arg;
-		if (!kd || kd->id >= KBASE_MAX_KCPU || !kctx->kcpu[kd->id].active) {
-			ret = -EINVAL;
-			break;
-		}
-		kctx->kcpu[kd->id].active = false;
+		if (!kd) { ret = -EINVAL; break; }
+		ret = kbase_ko_kcpu_queue_delete(kctx->regtrack_ctx, kd);
+		if (ret == 0 && kd->id < KBASE_MAX_KCPU)
+			kctx->kcpu[kd->id].active = false;
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_KCPU_QUEUE_ENQUEUE): {
 		struct kbase_ioctl_kcpu_queue_enqueue *ke =
 			(struct kbase_ioctl_kcpu_queue_enqueue *)arg;
-		ret = handle_kcpu_enqueue_unlocked(kctx, ke);
+		ret = kbase_ko_kcpu_queue_validate_enqueue(kctx->regtrack_ctx, ke);
+		if (ret == 0)
+			ret = handle_kcpu_enqueue_unlocked(kctx, ke);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_READ_USER_PAGE): {

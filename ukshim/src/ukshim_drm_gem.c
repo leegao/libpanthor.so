@@ -347,7 +347,7 @@ void ukshim_drm_file_init(struct drm_file *filp, struct drm_device *dev, u64 cli
 	filp->client_id = client_id;
 	filp->minor = dev ? dev->render : NULL;
 	xa_init_flags(&filp->object_idr, XA_FLAGS_ALLOC1);
-	xa_init_flags(&filp->syncobj_idr, XA_FLAGS_ALLOC1);
+	drm_syncobj_open(filp);
 	filp->idrs_inited = true;
 }
 
@@ -363,12 +363,7 @@ void ukshim_drm_file_fini(struct drm_file *filp)
 		drm_gem_object_put(obj);
 	}
 	xa_destroy(&filp->object_idr);
-	xa_for_each(&filp->syncobj_idr, idx, entry) {
-		struct drm_syncobj *s = (struct drm_syncobj *)entry;
-		xa_erase(&filp->syncobj_idr, idx);
-		drm_syncobj_put(s);
-	}
-	xa_destroy(&filp->syncobj_idr);
+	drm_syncobj_release(filp);
 	filp->idrs_inited = false;
 }
 
@@ -378,7 +373,7 @@ int drm_gem_handle_create(struct drm_file *filp, struct drm_gem_object *obj, u32
 		return -EINVAL;
 	if (!filp->idrs_inited) {
 		xa_init_flags(&filp->object_idr, XA_FLAGS_ALLOC1);
-		xa_init_flags(&filp->syncobj_idr, XA_FLAGS_ALLOC1);
+		drm_syncobj_open(filp);
 		filp->idrs_inited = true;
 	}
 	u32 id = 0;

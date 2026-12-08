@@ -203,7 +203,7 @@ static void test_mt_fence_syncobj_stress(void)
 {
 	struct drm_file filp;
 	memset(&filp, 0, sizeof(filp));
-	xa_init_flags(&filp.syncobj_idr, XA_FLAGS_ALLOC1);
+	xa_init_flags(&filp.syncobj_xa, XA_FLAGS_ALLOC1);
 
 	for (int iter = 0; iter < 8; iter++) {
 		struct drm_syncobj *so = NULL;

@@ -66,6 +66,7 @@ add_library(panthor_kernel_lifted STATIC
     kernel_subset/drivers/gpu/drm/scheduler/sched_entity.c
     kernel_subset/drivers/gpu/drm/scheduler/sched_main.c
     ukshim/src/ukshim_drm_gem.c
+    kernel_subset/drivers/gpu/drm/drm_syncobj.c
     ukshim/src/ukshim_drm_syncobj.c
     ukshim/src/ukshim_panthor_glue.c
     ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_mm.c
@@ -346,3 +347,14 @@ foreach(t IN ITEMS
     target_link_libraries(${t} PRIVATE mali_kbase_ko)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+add_executable(test_uapi_panthor_v18_vkmark_host_mirror tests/test_uapi_panthor_v18_vkmark_host_mirror.cpp)
+target_include_directories(test_uapi_panthor_v18_vkmark_host_mirror PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${PANTHOR_KERNEL_ROOT}/include/uapi
+)
+target_compile_definitions(test_uapi_panthor_v18_vkmark_host_mirror PRIVATE
+    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
+)
+target_link_libraries(test_uapi_panthor_v18_vkmark_host_mirror PRIVATE panthor_emu_core pthread)
+add_test(NAME test_uapi_panthor_v18_vkmark_host_mirror COMMAND test_uapi_panthor_v18_vkmark_host_mirror)
