@@ -267,12 +267,17 @@ static uint64_t default_mmu_va_to_phys(void *ctx, void *as_handle, uint64_t gpu_
 
 /* Domain 3: CSF firmware & scheduler backend wired to third_party/csf_emu */
 
+extern void kbase_ko_mmio_record_va_fault(uint64_t gpu_va, uint32_t fault_status);
+
 static void *kbase_csf_translate_cb(uint64_t gpu_va, size_t access_bytes, void *user)
 {
 	struct kbase_csf_exec_ctx *ectx = (struct kbase_csf_exec_ctx *)user;
 	if (!ectx || !ectx->as)
 		return NULL;
-	return default_mmu_va_to_host(NULL, ectx->as, gpu_va, access_bytes);
+	void *host = default_mmu_va_to_host(NULL, ectx->as, gpu_va, access_bytes);
+	if (!host && gpu_va != 0ULL)
+		kbase_ko_mmio_record_va_fault(gpu_va, 0x2C3U);
+	return host;
 }
 
 static void kbase_csf_gpu_run_cb(struct csffw_emu_state *st,

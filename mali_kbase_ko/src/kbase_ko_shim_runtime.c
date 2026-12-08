@@ -67,11 +67,17 @@ uint64_t kbase_ko_shim_doorbell_count(void)
 static u64 g_kbase_timestamp_offset = 0;
 static u8 *g_kbase_mmio_base = NULL;
 static size_t g_kbase_mmio_size = 0;
+static struct kbase_device *g_kbase_active_kbdev = NULL;
 
 void kbase_ko_register_mmio_window(void *base, size_t size)
 {
 	g_kbase_mmio_base = (u8 *)base;
 	g_kbase_mmio_size = size;
+}
+
+void kbase_ko_register_active_kbdev(struct kbase_device *kbdev)
+{
+	g_kbase_active_kbdev = kbdev;
 }
 
 static bool kbase_ko_mmio_offset(const volatile void __iomem *addr, u32 *out_off)
@@ -126,21 +132,104 @@ u64 mali_readq(const volatile void __iomem *addr)
 	return val;
 }
 
+static u32 mmio_read32_raw(u32 off)
+{
+	u32 v = 0;
+	if (g_kbase_mmio_base && off + 4U <= g_kbase_mmio_size)
+		memcpy(&v, g_kbase_mmio_base + off, sizeof(v));
+	return v;
+}
+
+static void mmio_write32_raw(u32 off, u32 v)
+{
+	if (g_kbase_mmio_base && off + 4U <= g_kbase_mmio_size)
+		memcpy(g_kbase_mmio_base + off, &v, sizeof(v));
+}
+
 void mali_writel(u32 val, volatile void __iomem *addr)
 {
+	if (!addr)
+		return;
 	u32 off = 0;
 	if (kbase_ko_mmio_offset(addr, &off)) {
 		if (off == 0x88U)
 			g_kbase_timestamp_offset = (g_kbase_timestamp_offset & 0xFFFFFFFF00000000ULL) | val;
 		else if (off == 0x8cU)
 			g_kbase_timestamp_offset = (g_kbase_timestamp_offset & 0x00000000FFFFFFFFULL) | ((u64)val << 32);
+		else if (off == 0x20U) { /* GPU_IRQ_RAWSTAT */
+			mmio_write32_raw(0x20U, val);
+			mmio_write32_raw(0x2CU, val & mmio_read32_raw(0x28U));
+			return;
+		} else if (off == 0x24U) { /* GPU_IRQ_CLEAR (W1C) */
+			u32 raw = mmio_read32_raw(0x20U) & ~val;
+			mmio_write32_raw(0x20U, raw);
+			mmio_write32_raw(0x2CU, raw & mmio_read32_raw(0x28U));
+			return;
+		} else if (off == 0x28U) { /* GPU_IRQ_MASK */
+			mmio_write32_raw(0x28U, val);
+			mmio_write32_raw(0x2CU, mmio_read32_raw(0x20U) & val);
+			return;
+		} else if (off == 0x30U) { /* GPU_COMMAND */
+			u32 cmd = val & 0xFFU;
+			mmio_write32_raw(0x30U, val);
+			if (cmd == GPU_COMMAND_CODE_FLUSH_CACHES) {
+				u32 raw = mmio_read32_raw(0x20U) | CLEAN_CACHES_COMPLETED;
+				mmio_write32_raw(0x20U, raw);
+				mmio_write32_raw(0x2CU, raw & mmio_read32_raw(0x28U));
+			} else if (cmd == GPU_COMMAND_CODE_FLUSH_PA_RANGE) {
+				u32 raw = mmio_read32_raw(0x20U) | FLUSH_PA_RANGE_COMPLETED;
+				mmio_write32_raw(0x20U, raw);
+				mmio_write32_raw(0x2CU, raw & mmio_read32_raw(0x28U));
+			}
+			return;
+		} else if (off == 0x2000U) { /* MMU_CONTROL_IRQ_RAWSTAT */
+			mmio_write32_raw(0x2000U, val);
+			mmio_write32_raw(0x200CU, val & mmio_read32_raw(0x2008U));
+			return;
+		} else if (off == 0x2004U) { /* MMU_CONTROL_IRQ_CLEAR (W1C) */
+			u32 raw = mmio_read32_raw(0x2000U) & ~val;
+			mmio_write32_raw(0x2000U, raw);
+			mmio_write32_raw(0x200CU, raw & mmio_read32_raw(0x2008U));
+			return;
+		} else if (off == 0x2008U) { /* MMU_CONTROL_IRQ_MASK */
+			mmio_write32_raw(0x2008U, val);
+			mmio_write32_raw(0x200CU, mmio_read32_raw(0x2000U) & val);
+			return;
+		}
 	}
 	if (addr)
 		memcpy((void *)addr, &val, sizeof(val));
 }
 
+void kbase_ko_mmio_inject_mmu_fault(struct kbase_device *kbdev, u32 as_nr,
+				  u64 fault_addr, u32 fault_status)
+{
+	if (!kbdev || !kbdev->reg || as_nr >= BASE_MAX_NR_AS)
+		return;
+	u32 as_base = 0x2400U + as_nr * 0x40U;
+	mmio_write32_raw(as_base + 0x1CU, fault_status);
+	mmio_write32_raw(as_base + 0x20U, (u32)fault_addr);
+	mmio_write32_raw(as_base + 0x24U, (u32)(fault_addr >> 32));
+	u32 raw = mmio_read32_raw(0x2000U) | MMU_PAGE_FAULT(as_nr);
+	mmio_write32_raw(0x2000U, raw);
+	mmio_write32_raw(0x200CU, raw & mmio_read32_raw(0x2008U));
+}
+
+void kbase_ko_mmio_clear_mmu_fault(struct kbase_device *kbdev, u32 as_nr)
+{
+	if (!kbdev || !kbdev->reg || as_nr >= BASE_MAX_NR_AS)
+		return;
+	kbase_mmu_hw_clear_fault(kbdev, &kbdev->as[as_nr], KBASE_MMU_FAULT_TYPE_PAGE);
+	u32 as_base = 0x2400U + as_nr * 0x40U;
+	mmio_write32_raw(as_base + 0x1CU, 0U);
+	mmio_write32_raw(as_base + 0x20U, 0U);
+	mmio_write32_raw(as_base + 0x24U, 0U);
+}
+
 void mali_writeq(u64 val, volatile void __iomem *addr)
 {
+	if (!addr)
+		return;
 	u32 off = 0;
 	if (kbase_ko_mmio_offset(addr, &off) && off == 0x88U)
 		g_kbase_timestamp_offset = val;
@@ -474,4 +563,10 @@ int kbase_ko_kcpu_queue_validate_enqueue(void *rt_opaque, const void *enq_ioctl)
 	if (enq->nr_commands > 0 && enq->addr == 0)
 		return -EINVAL;
 	return 0;
+}
+
+void kbase_ko_mmio_record_va_fault(uint64_t gpu_va, uint32_t fault_status)
+{
+	if (g_kbase_active_kbdev)
+		kbase_ko_mmio_inject_mmu_fault(g_kbase_active_kbdev, 0U, gpu_va, fault_status);
 }

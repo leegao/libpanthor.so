@@ -875,6 +875,15 @@ static void csffw_emu_run_loop(struct csffw_emu_state *st, size_t max_instructio
         }
         st->cshwif_pc += 8ULL;
     }
+    if (executed >= max_instructions && st->csi_state == CSFFW_CSI_RUNNABLE &&
+        (st->cshwif_pc < st->cshwif_end_pc || st->csi_call_depth > 0)) {
+        mali_emu_log_printf(MALI_EMU_LOG_ERROR, MALI_EMU_CAT_CSF,
+                            "csffw_emu_run_loop: instruction budget (%zu) reached at pc=0x%llx (end=0x%llx, depth=%u); ring truncated",
+                            max_instructions,
+                            (unsigned long long)st->cshwif_pc,
+                            (unsigned long long)st->cshwif_end_pc,
+                            (unsigned)st->csi_call_depth);
+    }
 }
 
 

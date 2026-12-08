@@ -53,6 +53,7 @@ static void kbase_ko_populate_g715_mmio(u8 *reg)
 }
 
 extern void kbase_ko_register_mmio_window(void *base, size_t size);
+extern void kbase_ko_register_active_kbdev(struct kbase_device *kbdev);
 
 int kbase_backend_gpuprops_get_features(struct kbase_device *kbdev,
 					struct kbasep_gpuprops_regdump *regdump)
@@ -76,6 +77,10 @@ void *kbase_ko_kbdev_create(void)
 	if (!kbdev)
 		return NULL;
 	kbdev->dev = &kbdev->dev_storage;
+	spin_lock_init(&kbdev->hwaccess_lock);
+	spin_lock_init(&kbdev->mmu_mask_change);
+	for (u32 as_i = 0; as_i < BASE_MAX_NR_AS; as_i++)
+		kbdev->as[as_i].number = (u8)as_i;
 	kbdev->system_coherency = COHERENCY_NONE;
 	kbdev->current_gpu_coherency_mode = COHERENCY_NONE;
 	atomic_set(&kbdev->pm.active_count, 1);
@@ -89,6 +94,7 @@ void *kbase_ko_kbdev_create(void)
 	kbase_ko_populate_g715_mmio(mmio_reg);
 	kbdev->reg = mmio_reg;
 	kbase_ko_register_mmio_window(mmio_reg, KBASE_DEVICE_REG_SIZE);
+	kbase_ko_register_active_kbdev(kbdev);
 
 	if (kbase_io_init(kbdev) != 0) {
 		free(mmio_reg);
@@ -130,6 +136,7 @@ void *kbase_ko_kbdev_create(void)
 		return NULL;
 	}
 	kbase_cache_set_coherency_mode(kbdev, COHERENCY_NONE);
+	kbase_mmu_hw_enable_fault(kbdev, &kbdev->as[0], KBASE_MMU_FAULT_TYPE_PAGE);
 	(void)kbase_set_mmu_quirks(kbdev);
 	(void)kbase_csf_timeout_init(kbdev);
 	(void)kbase_csf_protected_memory_init(kbdev);
@@ -152,6 +159,8 @@ void kbase_ko_kbdev_destroy(void *kbdev_opaque)
 	kbase_gpuprops_term(kbdev);
 	kbase_regmap_term(kbdev);
 	kbase_io_term(kbdev);
+	kbase_ko_register_active_kbdev(NULL);
+	kbase_ko_register_mmio_window(NULL, 0);
 	free((void *)kbdev->reg);
 	free(kbdev);
 }

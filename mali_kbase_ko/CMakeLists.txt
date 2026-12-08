@@ -22,6 +22,7 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_faults_decoder_luts_csf.c
     kernel_subset/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_csf.c
     kernel_subset/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_hw_direct.c
+    kernel_subset/drivers/gpu/arm/midgard/device/mali_kbase_device_hw.c
     kernel_subset/drivers/gpu/arm/midgard/gpu/mali_kbase_gpu.c
     kernel_subset/drivers/gpu/arm/midgard/gpu/backend/mali_kbase_gpu_fault_csf.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_event.c
@@ -106,3 +107,17 @@ target_include_directories(test_v25_kbase_lifted PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access/regmap)
 add_test(NAME test_v25_kbase_lifted COMMAND test_v25_kbase_lifted)
+
+add_executable(test_v26_fault_regs_and_device_hw tests/test_v26_fault_regs_and_device_hw.c)
+target_link_libraries(test_v26_fault_regs_and_device_hw PRIVATE mali_kbase_ko)
+target_include_directories(test_v26_fault_regs_and_device_hw PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access/regmap)
+add_test(NAME test_v26_fault_regs_and_device_hw COMMAND test_v26_fault_regs_and_device_hw)

@@ -233,6 +233,10 @@ typedef struct { int dummy; } wait_queue_head_t;
 static inline void init_waitqueue_head(wait_queue_head_t *wq) { if (wq) wq->dummy = 0; }
 static inline void wake_up_interruptible(wait_queue_head_t *wq) { (void)wq; }
 static inline void wake_up_all(wait_queue_head_t *wq) { (void)wq; }
+static inline void wake_up(wait_queue_head_t *wq) { (void)wq; }
+#ifndef wait_event_interruptible
+#define wait_event_interruptible(wq, condition) ((void)(wq), (condition) ? 0 : 0)
+#endif
 #ifndef MMA_VIOLATION
 #define MMA_VIOLATION 0
 #endif
@@ -1016,6 +1020,9 @@ struct timespec64 {
 	int64_t tv_sec;
 	long tv_nsec;
 };
+typedef s64 ktime_t;
+static inline ktime_t ktime_sub(ktime_t lhs, ktime_t rhs) { return lhs - rhs; }
+static inline s64 ktime_to_ms(ktime_t kt) { return kt / 1000000LL; }
 static inline u64 ktime_get_raw_ns(void)
 {
 	struct timespec ts;
@@ -1270,8 +1277,12 @@ struct kbase_device {
 			bool gpu_sleep_mode_active;
 			enum kbase_l2_core_state l2_state;
 			bool apply_hw_issue_TITANHW_2938_wa;
+			bool has_host_pwr_iface;
 		} backend;
 	} pm;
+	bool cache_clean_in_progress;
+	u32 cache_clean_queued;
+	wait_queue_head_t cache_clean_wait;
 	struct {
 		u32 multiplier;
 		u32 divisor;
@@ -1719,16 +1730,6 @@ static inline int atomic_sub_return(int i, atomic_t *v)
 #define for_each_set_bit(bit, addr, size) 	for ((bit) = find_first_bit((addr), (size)); 	     (bit) < (size); 	     (bit) = find_next_bit((addr), (size), (bit) + 1))
 #endif
 
-static inline void kbase_gpu_start_cache_clean(struct kbase_device *kbdev, u32 cmd)
-{
-	(void)kbdev; (void)cmd;
-}
-static inline int kbase_gpu_wait_cache_clean_timeout(struct kbase_device *kbdev,
-						     unsigned int wait_timeout_ms)
-{
-	(void)kbdev; (void)wait_timeout_ms;
-	return 0;
-}
 static inline bool schedule_work(struct work_struct *work)
 {
 	(void)work;
@@ -1754,6 +1755,7 @@ static inline int mutex_trylock(struct mutex *m)
 #endif
 #ifndef jiffies
 #define jiffies ((unsigned long)(ktime_get_raw_ns() / 1000000ULL))
+static inline ktime_t ktime_get_raw(void) { return (ktime_t)ktime_get_raw_ns(); }
 #endif
 #ifndef KBASE_RESERVED_REG_JIT_ALLOC
 #define KBASE_RESERVED_REG_JIT_ALLOC ((struct kbase_va_region *)0x1)
@@ -1982,6 +1984,7 @@ static inline void put_unused_fd(unsigned int fd) { (void)fd; }
 #include <hw_access/mali_kbase_hw_access_regmap.h>
 #include <hw_access/mali_kbase_hw_access.h>
 #include <mmu/mali_kbase_mmu_hw.h>
+#include <device/mali_kbase_device.h>
 static inline void kbase_debug_csf_fault_notify(struct kbase_device *kbdev, struct kbase_context *kctx, int type) { (void)kbdev; (void)kctx; (void)type; }
 static inline void kbase_mmu_disable(struct kbase_context *kctx) { (void)kctx; }
 static inline void kbase_csf_ctx_handle_fault(struct kbase_context *kctx, struct kbase_fault *fault, bool handled) { (void)kctx; (void)fault; (void)handled; }
@@ -2085,11 +2088,7 @@ static inline u8 kbase_get_lock_region_min_size_log2(const struct kbase_gpu_prop
 #define mali_read_poll_timeout_atomic(op, val, cond, delay_us, timeout_us, sleep_before, args...) ({ 	int __ret = 0; 	(val) = op(args); 	if (!(cond)) { 		int __tries = 16; 		while (__tries-- > 0 && !(cond)) { (val) = op(args); } 		if (!(cond)) __ret = -ETIMEDOUT; 	} 	__ret; })
 #endif
 #ifndef kbase_gpu_cache_flush_and_busy_wait
-static inline int kbase_gpu_cache_flush_and_busy_wait(struct kbase_device *kbdev, u32 cmd)
-{
-	(void)kbdev; (void)cmd;
-	return 0;
-}
+
 #endif
 #ifndef mmu_register_updateable
 static inline bool mmu_register_updateable(struct kbase_device *kbdev)

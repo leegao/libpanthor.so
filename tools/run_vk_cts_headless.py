@@ -187,6 +187,22 @@ DEFAULT_CASES: List[str] = [
     "dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.combined_image_sampler_immutable.compute.descriptor_array.1d_array",
     "dEQP-VK.api.command_buffers.allocate_many_secondary",
     "dEQP-VK.api.command_buffers.allocate_single_primary",
+    # Wave-5: Renderpass, Dynamic Rendering & Headless WSI Swapchain
+    "dEQP-VK.api.pipeline.renderpass.destroy_pipeline_renderpass",
+    "dEQP-VK.api.pipeline.renderpass.framebuffer_compatible_renderpass",
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.line_list.1",
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.line_strip.1",
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_list.1",
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_strip.1",
+    "dEQP-VK.wsi.headless.colorspace.basic",
+    "dEQP-VK.wsi.headless.swapchain.create.clipped",
+    "dEQP-VK.wsi.headless.swapchain.create.composite_alpha",
+    "dEQP-VK.wsi.headless.swapchain.create.exclusive_nonzero_queues",
+    "dEQP-VK.wsi.headless.swapchain.create.image_array_layers",
+    "dEQP-VK.wsi.headless.swapchain.create.image_extent",
+    "dEQP-VK.wsi.headless.swapchain.create.image_format",
+    "dEQP-VK.wsi.headless.swapchain.acquire.too_many",
+    "dEQP-VK.wsi.headless.swapchain.acquire.too_many_timeout",
 ]
 
 

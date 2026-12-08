@@ -134,6 +134,7 @@ struct kbase_ko_context {
 /* Unmodified upstream mali_kbase_gpuprops.c + mali_kbase_disjoint_events.c bridge */
 extern void *kbase_ko_kbdev_create(void);
 extern void kbase_ko_kbdev_destroy(void *kbdev_opaque);
+extern void kbase_ko_mmio_clear_mmu_fault(void *kbdev_opaque, uint32_t as_nr);
 extern const void *kbase_ko_kbdev_get_gpuprops_buf(void *kbdev_opaque, size_t *out_size);
 extern uint32_t kbase_ko_kbdev_get_disjoint_count(void *kbdev_opaque);
 extern void kbase_ko_kbdev_signal_disjoint(void *kbdev_opaque);
@@ -1551,6 +1552,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		const struct kbase_ioctl_queue_group_clear_faults *cf =
 			(const struct kbase_ioctl_queue_group_clear_faults *)arg;
 		if (!cf) { ret = -EINVAL; break; }
+		kbase_ko_mmio_clear_mmu_fault(dev->kbdev, 0U);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_TILER_HEAP_SIZE): {
@@ -1730,4 +1732,9 @@ int kbase_ko_device_verify_fence_and_csf_sync(struct kbase_ko_device *dev,
 	return kbase_ko_kbdev_verify_fence_and_csf_sync(dev->kbdev,
 							kcpu_dump_out, kcpu_dump_cap,
 							gpu_dump_out, gpu_dump_cap);
+}
+
+void *kbase_ko_device_get_kbdev(struct kbase_ko_device *dev)
+{
+	return dev ? dev->kbdev : NULL;
 }
