@@ -62,6 +62,7 @@ struct kbase_mmu_mode {
 
 const struct kbase_mmu_mode *kbase_mmu_mode_get_aarch64(void);
 void kbase_mmu_get_as_setup(struct kbase_mmu_table *mmut, struct kbase_mmu_setup *const setup);
+int kbase_mmu_as_init(struct kbase_device *kbdev, unsigned int i);
 void kbase_mmu_hw_configure(struct kbase_device *kbdev, struct kbase_as *as);
 
 #endif

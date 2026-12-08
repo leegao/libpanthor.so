@@ -409,7 +409,8 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 					vgpu_as0_write32_unlocked(vgpu, cs_out + 0x90, (uint32_t)(emu->fault_pc & 0xFFFFFFFFULL));
 					vgpu_as0_write32_unlocked(vgpu, cs_out + 0x94, (uint32_t)(emu->fault_pc >> 32));
 					vgpu_as0_write32_unlocked(vgpu, cs_out + 0x00, old_cs_ack ^ (1U << 30)); /* CS_FATAL */
-					csg_out_p[3] ^= (1U << s); /* cs_irq_req */
+					if (((csg_in_p[3] ^ csg_out_p[3]) & (1U << s)) == 0U)
+						csg_out_p[3] ^= (1U << s); /* cs_irq_req */
 					csg_had_work = true;
 				}
 				if (!still_blocked || total_syncs > 0) {
@@ -425,8 +426,13 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 		}
 
 		if (csg_had_work) {
-			/* Toggle CSG_SYNC_UPDATE (BIT(28)) in csg_output->ack and raise JOB_INT_CSG_IF(g) */
-			csg_out_p[0] ^= (1U << 28);
+			/*
+			 * Toggle CSG_SYNC_UPDATE (BIT(28)) in csg_output->ack only when
+			 * not already pending (req ^ ack == 0); a second toggle before
+			 * panthor_sched acknowledges the first would XOR-cancel the IRQ.
+			 */
+			if (((csg_in_p[0] ^ csg_out_p[0]) & (1U << 28)) == 0U)
+				csg_out_p[0] ^= (1U << 28);
 			raise_irq_unlocked(vgpu, PANTHOR_IRQ_JOB, (1U << g));
 		}
 	}

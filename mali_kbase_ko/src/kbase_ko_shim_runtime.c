@@ -48,15 +48,7 @@ __attribute__((weak)) struct dma_fence *sync_file_get_fence(int fd)
 	return f;
 }
 
-void kbase_mmu_get_as_setup(struct kbase_mmu_table *mmut,
-			    struct kbase_mmu_setup *const setup)
-{
-	if (!mmut || !setup)
-		return;
-	setup->transtab = (u64)mmut->pgd & ~0xFFFULL;
-	setup->transcfg = AS_TRANSCFG_MODE_SET(0ULL, AS_TRANSCFG_MODE_AARCH64_4K);
-	setup->memattr = 0x8848ULL;
-}
+/* kbase_mmu_get_as_setup() is provided by unmodified mmu/backend/mali_kbase_mmu_csf.c */
 
 void kbase_mmu_hw_configure(struct kbase_device *kbdev, struct kbase_as *as)
 {

@@ -267,9 +267,28 @@ struct kbase_mmu_setup {
 	u64 memattr;
 	u64 transcfg;
 };
+struct work_struct {
+	void (*func)(struct work_struct *work);
+	struct list_head entry;
+};
+
+struct kbase_fault {
+	u64 addr;
+	u64 extra_addr;
+	u32 status;
+	bool protected_mode;
+};
+
 struct kbase_as {
 	int number;
 	struct kbase_mmu_setup current_setup;
+	struct workqueue_struct *pf_wq;
+	struct work_struct work_pagefault;
+	struct work_struct work_busfault;
+	struct work_struct work_gpufault;
+	struct kbase_fault pf_data;
+	struct kbase_fault bf_data;
+	struct kbase_fault gf_data;
 };
 
 #define KBASE_EXPORT_TEST_API(fn)
@@ -421,10 +440,7 @@ static inline void spin_unlock(spinlock_t *l) { pthread_mutex_unlock(&l->m); }
 #define spin_lock_irqsave(l, f) do { (void)(f); spin_lock(l); } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(f); spin_unlock(l); } while (0)
 
-struct work_struct {
-	void (*func)(struct work_struct *work);
-	struct list_head entry;
-};
+/* struct work_struct moved above struct kbase_as */
 struct workqueue_struct { int dummy; };
 
 struct page {
@@ -923,6 +939,7 @@ struct kbase_context {
 	struct kbase_cqs_va_map cqs_maps[16];
 	size_t cqs_map_count;
 	pid_t pid;
+	atomic_t refcount;
 	struct file *filp;
 	struct pid *leader_pid;
 	char comm[TASK_COMM_LEN];
@@ -1071,7 +1088,6 @@ static inline void mutex_destroy(struct mutex *m) { (void)m; }
 #define TIMESTAMP             0x00F0U
 #define TIMESTAMP_OFFSET      0x0088U
 #define CYCLE_COUNT           0x0090U
-static inline bool kbase_io_is_aw_removed(struct kbase_device *kbdev) { (void)kbdev; return false; }
 u64 kbase_reg_read64_coherent(struct kbase_device *kbdev, u32 reg);
 void kbase_reg_write64(struct kbase_device *kbdev, u32 reg, u64 val);
 void kbase_pm_request_gpu_cycle_counter(struct kbase_device *kbdev);
@@ -1218,6 +1234,9 @@ struct kbase_device {
 	struct kbase_gpu_props gpu_props;
 	struct kbase_disjoint_event disjoint_event;
 	spinlock_t hwaccess_lock;
+	spinlock_t mmu_mask_change;
+	atomic_t faults_pending;
+	int nr_hw_address_spaces;
 	struct {
 		atomic_t active_count;
 		struct mutex lock;
@@ -1270,6 +1289,8 @@ struct kbase_device {
 			enum kbase_csf_scheduler_state state;
 			struct kbase_csf_sched_heap_reclaim_mgr reclaim_mgr;
 		} scheduler;
+		u32 *page_fault_cnt_ptr;
+		u32 page_fault_cnt;
 	} csf;
 	struct memory_group_manager_device *mgm_dev;
 	struct memory_group_manager_device default_mgm_dev;
@@ -1882,4 +1903,134 @@ static inline void put_unused_fd(unsigned int fd) { (void)fd; }
 #ifndef KBASE_ALLOW_ERROR_INJECTION_TEST_API
 #define KBASE_ALLOW_ERROR_INJECTION_TEST_API(fn, etype)
 #endif
+
+/* Wave-4 MMU CSF + Fault Decoder shim definitions */
+#ifndef MCU_AS_NR
+#define MCU_AS_NR 0
+#endif
+#ifndef BASE_MAX_NR_AS
+#define BASE_MAX_NR_AS 16
+#endif
+#ifndef AS_TRANSTAB_BASE_MASK
+#define AS_TRANSTAB_BASE_MASK (~0xFFFULL)
+#endif
+#ifndef KBASE_MEMATTR_IMPL_DEF_CACHE_POLICY
+#define KBASE_MEMATTR_IMPL_DEF_CACHE_POLICY          0x48ULL
+#define KBASE_MEMATTR_FORCE_TO_CACHE_ALL             0x88ULL
+#define KBASE_MEMATTR_WRITE_ALLOC                    0x4EULL
+#define KBASE_MEMATTR_AARCH64_OUTER_IMPL_DEF         0x48ULL
+#define KBASE_MEMATTR_AARCH64_OUTER_WA               0x4EULL
+#define KBASE_MEMATTR_AARCH64_NON_CACHEABLE          0x44ULL
+#define KBASE_MEMATTR_AARCH64_SHARED                 0x48ULL
+#define KBASE_MEMATTR_INDEX_IMPL_DEF_CACHE_POLICY    0
+#define KBASE_MEMATTR_INDEX_FORCE_TO_CACHE_ALL       1
+#define KBASE_MEMATTR_INDEX_WRITE_ALLOC              2
+#define KBASE_MEMATTR_INDEX_OUTER_IMPL_DEF           3
+#define KBASE_MEMATTR_INDEX_OUTER_WA                 4
+#define KBASE_MEMATTR_INDEX_NON_CACHEABLE            5
+#define KBASE_MEMATTR_INDEX_SHARED                   6
+#endif
+#ifndef AS_FAULTSTATUS_ACCESS_TYPE_ATOMIC
+#define AS_FAULTSTATUS_ACCESS_TYPE_ATOMIC  0x0
+#define AS_FAULTSTATUS_ACCESS_TYPE_EX      0x1
+#define AS_FAULTSTATUS_ACCESS_TYPE_EXECUTE 0x1
+#define AS_FAULTSTATUS_ACCESS_TYPE_READ    0x2
+#define AS_FAULTSTATUS_ACCESS_TYPE_WRITE   0x3
+#endif
+#ifndef AS_FAULTSTATUS_EXCEPTION_TYPE_GET
+#define AS_FAULTSTATUS_EXCEPTION_TYPE_GET(reg_val) ((reg_val) & 0xFFU)
+#define AS_FAULTSTATUS_ACCESS_TYPE_GET(reg_val)    (((reg_val) >> 8) & 0x3U)
+#define AS_FAULTSTATUS_SOURCE_ID_GET(reg_val)      (((reg_val) >> 16) & 0xFFFFU)
+#endif
+#ifndef GPU_FAULTSTATUS_EXCEPTION_TYPE_MASK
+#define GPU_FAULTSTATUS_EXCEPTION_TYPE_SHIFT 0
+#define GPU_FAULTSTATUS_EXCEPTION_TYPE_MASK  0xFFUL
+#define GPU_FAULTSTATUS_EXCEPTION_TYPE_GET(v) (((v) & GPU_FAULTSTATUS_EXCEPTION_TYPE_MASK) >> GPU_FAULTSTATUS_EXCEPTION_TYPE_SHIFT)
+#define GPU_FAULTSTATUS_ACCESS_TYPE_SHIFT    8
+#define GPU_FAULTSTATUS_ACCESS_TYPE_MASK     (0x3UL << GPU_FAULTSTATUS_ACCESS_TYPE_SHIFT)
+#define GPU_FAULTSTATUS_ADDRESS_VALID_SHIFT  10
+#define GPU_FAULTSTATUS_ADDRESS_VALID_MASK   (0x1UL << GPU_FAULTSTATUS_ADDRESS_VALID_SHIFT)
+#define GPU_FAULTSTATUS_JASID_VALID_SHIFT    11
+#define GPU_FAULTSTATUS_JASID_VALID_MASK     (0x1UL << GPU_FAULTSTATUS_JASID_VALID_SHIFT)
+#define GPU_FAULTSTATUS_SOURCE_ID_SHIFT      16
+#define GPU_FAULTSTATUS_SOURCE_ID_MASK       (0xFFFFUL << GPU_FAULTSTATUS_SOURCE_ID_SHIFT)
+#endif
+#ifndef GPU_FAULTSTATUS_EXCEPTION_TYPE_GPU_BUS_FAULT
+#define GPU_FAULTSTATUS_EXCEPTION_TYPE_GPU_BUS_FAULT              0x80
+#define GPU_FAULTSTATUS_EXCEPTION_TYPE_GPU_SHAREABILITY_FAULT     0x88
+#define GPU_FAULTSTATUS_EXCEPTION_TYPE_SYSTEM_SHAREABILITY_FAULT  0x89
+#define GPU_FAULTSTATUS_EXCEPTION_TYPE_GPU_CACHEABILITY_FAULT     0x8A
+#endif
+#ifndef DF_GPU_PAGE_FAULT
+#define DF_GPU_PAGE_FAULT 0
+#endif
+#ifndef KCTX_AS_DISABLED_ON_FAULT
+#define KCTX_AS_DISABLED_ON_FAULT   20
+#define KCTX_PAGE_FAULT_REPORT_SKIP 21
+#endif
+#ifndef KBASE_MMU_FAULT_TYPE_PAGE_UNEXPECTED
+enum kbase_mmu_fault_type {
+	KBASE_MMU_FAULT_TYPE_UNKNOWN = 0,
+	KBASE_MMU_FAULT_TYPE_PAGE,
+	KBASE_MMU_FAULT_TYPE_BUS,
+	KBASE_MMU_FAULT_TYPE_PAGE_UNEXPECTED,
+	KBASE_MMU_FAULT_TYPE_BUS_UNEXPECTED,
+};
+#endif
+#ifndef MMU_CONTROL_ENUM
+#define MMU_CONTROL_ENUM(reg) (reg)
+#endif
+#ifndef MMU_AS_OFFSET
+#define MMU_AS_OFFSET(as_no, reg) (((as_no) << 8) | (reg))
+#endif
+#ifndef MMU_PAGE_FAULT
+#define MMU_PAGE_FAULT(n) (1U << (n))
+#endif
+#ifndef GPU_COMMAND
+#define GPU_COMMAND 0x0030U
+#endif
+#ifndef GPU_COMMAND_CLEAR_FAULT
+#define GPU_COMMAND_CLEAR_FAULT 0x0003U
+#endif
+#ifndef GPU_FAULTADDRESS
+#define GPU_FAULTADDRESS 0x0040U
+#endif
+#ifndef IRQ_MASK
+#define IRQ_MASK 0x2008U
+#endif
+#ifndef FAULTADDRESS
+#define FAULTADDRESS 0x0020U
+#endif
+#ifndef FAULTSTATUS
+#define FAULTSTATUS 0x001CU
+#endif
+#ifndef FAULTEXTRA
+#define FAULTEXTRA 0x0038U
+#endif
+
+static inline bool kbase_io_is_aw_removed(struct kbase_device *kbdev) { (void)kbdev; return false; }
+static inline bool kbase_reg_is_valid(struct kbase_device *kbdev, u32 offset) { (void)kbdev; (void)offset; return false; }
+static inline u32 kbase_reg_read32(struct kbase_device *kbdev, u32 offset) { (void)kbdev; (void)offset; return 0; }
+static inline u64 kbase_reg_read64(struct kbase_device *kbdev, u32 offset) { (void)kbdev; (void)offset; return 0; }
+static inline void kbase_reg_write32(struct kbase_device *kbdev, u32 offset, u32 val) { (void)kbdev; (void)offset; (void)val; }
+static inline void kbase_debug_csf_fault_notify(struct kbase_device *kbdev, struct kbase_context *kctx, int type) { (void)kbdev; (void)kctx; (void)type; }
+static inline void kbase_mmu_disable(struct kbase_context *kctx) { (void)kctx; }
+static inline void kbase_csf_ctx_handle_fault(struct kbase_context *kctx, struct kbase_fault *fault, bool handled) { (void)kctx; (void)fault; (void)handled; }
+static inline void kbase_csf_ctx_report_page_fault_for_active_groups(struct kbase_context *kctx, struct kbase_fault *fault) { (void)kctx; (void)fault; }
+static inline void kbase_mmu_hw_clear_fault(struct kbase_device *kbdev, struct kbase_as *as, enum kbase_mmu_fault_type type) { (void)kbdev; (void)as; (void)type; }
+static inline void kbase_mmu_hw_enable_fault(struct kbase_device *kbdev, struct kbase_as *as, enum kbase_mmu_fault_type type) { (void)kbdev; (void)as; (void)type; }
+static inline bool kbase_as_has_bus_fault(struct kbase_as *as, struct kbase_fault *fault) { return fault == &as->bf_data; }
+static inline bool kbase_as_has_page_fault(struct kbase_as *as, struct kbase_fault *fault) { return fault == &as->pf_data; }
+static inline struct kbase_context *kbase_ctx_sched_as_to_ctx_nolock(struct kbase_device *kbdev, size_t as_nr) { (void)kbdev; (void)as_nr; return NULL; }
+static inline struct kbase_context *kbase_ctx_sched_as_to_ctx(struct kbase_device *kbdev, size_t as_nr) { (void)kbdev; (void)as_nr; return NULL; }
+static inline struct kbase_context *kbase_ctx_sched_as_to_ctx_refcount(struct kbase_device *kbdev, size_t as_nr) { (void)kbdev; (void)as_nr; return NULL; }
+static inline void kbase_ctx_sched_retain_ctx_refcount(struct kbase_context *kctx) { if (kctx) atomic_inc(&kctx->refcount); }
+static inline void kbase_ctx_sched_release_ctx(struct kbase_context *kctx) { if (kctx) atomic_dec(&kctx->refcount); }
+static inline void kbase_ctx_sched_release_ctx_lock(struct kbase_context *kctx) { if (kctx) atomic_dec(&kctx->refcount); }
+static inline void kbase_mmu_page_fault_worker(struct work_struct *data) { (void)data; }
+static inline void kbase_mmu_bus_fault_worker(struct work_struct *data) { (void)data; }
+#ifndef WQ_UNBOUND
+#define WQ_UNBOUND 1
+#endif
+
 #endif /* _MALI_KBASE_UKSHIM_H_ */

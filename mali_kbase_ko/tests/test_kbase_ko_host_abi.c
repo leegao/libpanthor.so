@@ -6,6 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <mali_kbase.h>
+#include <mmu/mali_kbase_mmu.h>
+#include <mmu/mali_kbase_mmu_internal.h>
+#include <gpu/mali_kbase_gpu_fault.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 
@@ -180,6 +184,27 @@ int main(void)
 	CHECK(st.csf_kicks == 1);
 	CHECK(st.csf_sync_ops == 1);
 	CHECK(st.kcpu_cqs_ops == 1);
+
+	/* Verify Wave-4 unmodified mmu/backend/mali_kbase_mmu_csf.c & fault decoders */
+	{
+		struct kbase_mmu_table mmut;
+		struct kbase_mmu_setup setup;
+		memset(&mmut, 0, sizeof(mmut));
+		memset(&setup, 0, sizeof(setup));
+		mmut.pgd = 0x123456000ULL;
+		kbase_mmu_get_as_setup(&mmut, &setup);
+		CHECK(setup.transtab == 0x123456000ULL);
+		CHECK(setup.memattr != 0ULL);
+		CHECK(setup.transcfg == AS_TRANSCFG_MODE_SET(0ULL, AS_TRANSCFG_MODE_AARCH64_4K));
+		const char *ex = kbase_gpu_exception_name(GPU_FAULTSTATUS_EXCEPTION_TYPE_GPU_BUS_FAULT);
+		CHECK(ex != NULL && strcmp(ex, "GPU_BUS_FAULT") == 0);
+		struct kbase_device dummy_dev;
+		memset(&dummy_dev, 0, sizeof(dummy_dev));
+		const char *acc = kbase_gpu_access_type_name(&dummy_dev, AS_FAULTSTATUS_ACCESS_TYPE_READ << 8);
+		CHECK(acc != NULL && strcmp(acc, "READ") == 0);
+		CHECK(kbase_mmu_as_init(&dummy_dev, 1) == 0);
+		CHECK(dummy_dev.as[1].number == 1);
+	}
 
 	/* Keep enc_sync_wait64_ge referenced for static cleanliness */
 	CHECK(enc_sync_wait64_ge(0x42, 0x44) != 0);

@@ -466,8 +466,14 @@ static int handle_kcpu_enqueue_unlocked(struct kbase_ko_context *kctx,
 			for (uint32_t j = 0; j < c->info.cqs_set.nr_objs; j++) {
 				void *hp = dev->abi.mmu.va_to_host(dev->abi.ctx, kctx->as_handle,
 								   objs[j].addr, 4U);
-				if (hp)
-					__atomic_add_fetch((uint32_t *)hp, 1U, __ATOMIC_RELEASE);
+				if (hp) {
+					uint32_t before = __atomic_fetch_add((uint32_t *)hp, 1U, __ATOMIC_RELEASE);
+					if (mali_emu_watch_va_match(objs[j].addr)) {
+						mali_emu_watch_va_log(MALI_EMU_CAT_KCPU, "KCPU_CQS_SET",
+							objs[j].addr, "before=%u after=%u kcpu_id=%u",
+							before, before + 1U, enq->id);
+					}
+				}
 			}
 			pthread_mutex_lock(&dev->lock);
 			dev->stats.kcpu_cqs_ops += c->info.cqs_set.nr_objs;
@@ -481,20 +487,33 @@ static int handle_kcpu_enqueue_unlocked(struct kbase_ko_context *kctx,
 				(const struct base_cqs_set_operation_info *)(uintptr_t)info->objs;
 			for (uint32_t j = 0; j < info->nr_objs; j++) {
 				bool is64 = (objs[j].data_type == BASEP_CQS_DATA_TYPE_U64);
+				bool is_add = (objs[j].operation == BASEP_CQS_SET_OPERATION_ADD);
 				void *hp = dev->abi.mmu.va_to_host(dev->abi.ctx, kctx->as_handle,
 								   objs[j].addr, is64 ? 8U : 4U);
 				if (!hp)
 					continue;
+				uint64_t before = 0, after = 0;
 				if (is64) {
-					if (objs[j].operation == BASEP_CQS_SET_OPERATION_ADD)
-						__atomic_add_fetch((uint64_t *)hp, objs[j].val, __ATOMIC_RELEASE);
-					else
-						__atomic_store_n((uint64_t *)hp, objs[j].val, __ATOMIC_RELEASE);
+					before = is_add
+						? __atomic_fetch_add((uint64_t *)hp, objs[j].val, __ATOMIC_RELEASE)
+						: __atomic_exchange_n((uint64_t *)hp, objs[j].val, __ATOMIC_RELEASE);
+					after = is_add ? (before + objs[j].val) : objs[j].val;
 				} else {
-					if (objs[j].operation == BASEP_CQS_SET_OPERATION_ADD)
-						__atomic_add_fetch((uint32_t *)hp, (uint32_t)objs[j].val, __ATOMIC_RELEASE);
-					else
-						__atomic_store_n((uint32_t *)hp, (uint32_t)objs[j].val, __ATOMIC_RELEASE);
+					uint32_t v32 = (uint32_t)objs[j].val;
+					uint32_t b32 = is_add
+						? __atomic_fetch_add((uint32_t *)hp, v32, __ATOMIC_RELEASE)
+						: __atomic_exchange_n((uint32_t *)hp, v32, __ATOMIC_RELEASE);
+					before = b32;
+					after = is_add ? (uint64_t)(b32 + v32) : (uint64_t)v32;
+				}
+				if (mali_emu_watch_va_match(objs[j].addr)) {
+					const char *opname = is64
+						? (is_add ? "KCPU_CQS_ADD64" : "KCPU_CQS_SET64")
+						: (is_add ? "KCPU_CQS_ADD32" : "KCPU_CQS_SET32");
+					mali_emu_watch_va_log(MALI_EMU_CAT_KCPU, opname, objs[j].addr,
+						"before=%llu val=%llu after=%llu kcpu_id=%u",
+						(unsigned long long)before, (unsigned long long)objs[j].val,
+						(unsigned long long)after, enq->id);
 				}
 			}
 			pthread_mutex_lock(&dev->lock);
@@ -511,11 +530,21 @@ static int handle_kcpu_enqueue_unlocked(struct kbase_ko_context *kctx,
 				void *hp = dev->abi.mmu.va_to_host(dev->abi.ctx, kctx->as_handle,
 								   objs[j].addr, 4U);
 				if (!hp) continue;
-				for (int tries = 0; tries < 32; tries++) {
-					uint32_t cur = __atomic_load_n((const uint32_t *)hp, __ATOMIC_ACQUIRE);
-					if (cur >= objs[j].val)
+				uint32_t cur = 0;
+				bool ok = false;
+				int tries = 0;
+				for (; tries < 32; tries++) {
+					cur = __atomic_load_n((const uint32_t *)hp, __ATOMIC_ACQUIRE);
+					if (cur >= objs[j].val) {
+						ok = true;
 						break;
+					}
 					drain_runnable_cs_queues_unlocked(kctx);
+				}
+				if (mali_emu_watch_va_match(objs[j].addr)) {
+					mali_emu_watch_va_log(MALI_EMU_CAT_KCPU, "KCPU_CQS_WAIT",
+						objs[j].addr, "cur=%u ref=%u result=%s tries=%d kcpu_id=%u",
+						cur, objs[j].val, ok ? "SATISFIED" : "TIMEOUT", tries, enq->id);
 				}
 			}
 			break;
@@ -527,19 +556,30 @@ static int handle_kcpu_enqueue_unlocked(struct kbase_ko_context *kctx,
 			drain_runnable_cs_queues_unlocked(kctx);
 			for (uint32_t j = 0; objs && j < info->nr_objs; j++) {
 				bool is64 = (objs[j].data_type == BASEP_CQS_DATA_TYPE_U64);
+				bool is_gt = (objs[j].operation == BASEP_CQS_WAIT_OPERATION_GT);
 				void *hp = dev->abi.mmu.va_to_host(dev->abi.ctx, kctx->as_handle,
 								   objs[j].addr, is64 ? 8U : 4U);
 				if (!hp) continue;
-				for (int tries = 0; tries < 32; tries++) {
-					uint64_t cur = is64
+				uint64_t cur = 0;
+				bool ok = false;
+				int tries = 0;
+				for (; tries < 32; tries++) {
+					cur = is64
 						? __atomic_load_n((const uint64_t *)hp, __ATOMIC_ACQUIRE)
 						: (uint64_t)__atomic_load_n((const uint32_t *)hp, __ATOMIC_ACQUIRE);
-					bool ok = (objs[j].operation == BASEP_CQS_WAIT_OPERATION_GT)
-						? (cur > objs[j].val)
-						: (cur <= objs[j].val);
+					ok = is_gt ? (cur > objs[j].val) : (cur <= objs[j].val);
 					if (ok)
 						break;
 					drain_runnable_cs_queues_unlocked(kctx);
+				}
+				if (mali_emu_watch_va_match(objs[j].addr)) {
+					const char *opname = is64
+						? (is_gt ? "KCPU_CQS_WAIT_GT64" : "KCPU_CQS_WAIT_LE64")
+						: (is_gt ? "KCPU_CQS_WAIT_GT32" : "KCPU_CQS_WAIT_LE32");
+					mali_emu_watch_va_log(MALI_EMU_CAT_KCPU, opname, objs[j].addr,
+						"cur=%llu ref=%llu result=%s tries=%d kcpu_id=%u",
+						(unsigned long long)cur, (unsigned long long)objs[j].val,
+						ok ? "SATISFIED" : "TIMEOUT", tries, enq->id);
 				}
 			}
 			break;

@@ -99,6 +99,21 @@ void mali_emu_log_hexdump(enum mali_emu_log_level level,
 /* Helper to parse a comma-separated category string into a bitmask */
 uint32_t mali_emu_log_parse_categories(const char *spec);
 
+/*
+ * CQS / CSF GPU VA watchpoint logging (MALI_EMU_WATCH_VA=0xva1,0xva2,...).
+ * Logs every CSF SYNC_ADD/SET/WAIT and mali_kbase KCPU CQS_SET/WAIT touching
+ * a watched GPU VA even when MALI_EMU_LOG_LEVEL is OFF.
+ */
+void mali_emu_watch_va_clear(void);
+bool mali_emu_watch_va_add(uint64_t gpu_va);
+size_t mali_emu_watch_va_count(void);
+bool mali_emu_watch_va_match(uint64_t gpu_va);
+void mali_emu_watch_va_log(enum mali_emu_log_cat cat,
+			   const char *op,
+			   uint64_t gpu_va,
+			   const char *detail_fmt, ...)
+	__attribute__((format(printf, 4, 5)));
+
 /* Symbolic IOCTL name lookups for DRM core, Panthor, and mali_kbase */
 const char *mali_emu_drm_ioctl_name(unsigned int nr);
 const char *mali_emu_kbase_ioctl_name(unsigned int nr);

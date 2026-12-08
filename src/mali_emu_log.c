@@ -24,6 +24,10 @@ static bool g_unwind_on_error = false;
 static FILE *g_log_fp = NULL;
 static bool g_log_fp_owned = false;
 
+#define MAX_WATCH_VAS 32
+static uint64_t g_watch_vas[MAX_WATCH_VAS];
+static size_t g_watch_va_count = 0;
+
 static __thread int tl_indent_depth = 0;
 
 static long current_tid(void)
@@ -147,6 +151,22 @@ static void ensure_inited_locked(void)
 	}
 	if (!g_log_fp)
 		g_log_fp = stderr;
+
+	g_watch_va_count = 0;
+	const char *wva = getenv("MALI_EMU_WATCH_VA");
+	if (wva && wva[0]) {
+		char wbuf[512];
+		snprintf(wbuf, sizeof(wbuf), "%s", wva);
+		char *save = NULL;
+		for (char *tok = strtok_r(wbuf, ",; ", &save);
+		     tok && g_watch_va_count < MAX_WATCH_VAS;
+		     tok = strtok_r(NULL, ",; ", &save)) {
+			char *end = NULL;
+			unsigned long long va = strtoull(tok, &end, 0);
+			if (end != tok && va != 0ULL)
+				g_watch_vas[g_watch_va_count++] = (uint64_t)va;
+		}
+	}
 }
 
 void mali_emu_log_init_from_env(void)
@@ -398,6 +418,97 @@ void mali_emu_log_hexdump(enum mali_emu_log_level level,
 			pos += snprintf(line + pos, sizeof(line) - (size_t)pos, " %02x", p[off + j]);
 		mali_emu_log_printf(level, cat, "%s", line);
 	}
+}
+
+void mali_emu_watch_va_clear(void)
+{
+	pthread_mutex_lock(&g_log_lock);
+	ensure_inited_locked();
+	g_watch_va_count = 0;
+	pthread_mutex_unlock(&g_log_lock);
+}
+
+bool mali_emu_watch_va_add(uint64_t gpu_va)
+{
+	if (gpu_va == 0ULL)
+		return false;
+	pthread_mutex_lock(&g_log_lock);
+	ensure_inited_locked();
+	for (size_t i = 0; i < g_watch_va_count; i++) {
+		if (g_watch_vas[i] == gpu_va) {
+			pthread_mutex_unlock(&g_log_lock);
+			return true;
+		}
+	}
+	if (g_watch_va_count >= MAX_WATCH_VAS) {
+		pthread_mutex_unlock(&g_log_lock);
+		return false;
+	}
+	g_watch_vas[g_watch_va_count++] = gpu_va;
+	pthread_mutex_unlock(&g_log_lock);
+	return true;
+}
+
+size_t mali_emu_watch_va_count(void)
+{
+	if (!g_log_inited) {
+		pthread_mutex_lock(&g_log_lock);
+		ensure_inited_locked();
+		pthread_mutex_unlock(&g_log_lock);
+	}
+	return __atomic_load_n(&g_watch_va_count, __ATOMIC_ACQUIRE);
+}
+
+bool mali_emu_watch_va_match(uint64_t gpu_va)
+{
+	if (!g_log_inited) {
+		pthread_mutex_lock(&g_log_lock);
+		ensure_inited_locked();
+		pthread_mutex_unlock(&g_log_lock);
+	}
+	if (__atomic_load_n(&g_watch_va_count, __ATOMIC_ACQUIRE) == 0U)
+		return false;
+	pthread_mutex_lock(&g_log_lock);
+	bool hit = false;
+	for (size_t i = 0; i < g_watch_va_count; i++) {
+		if (g_watch_vas[i] == gpu_va) {
+			hit = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_log_lock);
+	return hit;
+}
+
+void mali_emu_watch_va_log(enum mali_emu_log_cat cat,
+			   const char *op,
+			   uint64_t gpu_va,
+			   const char *detail_fmt, ...)
+{
+	char detail[512];
+	detail[0] = '\0';
+	if (detail_fmt && detail_fmt[0]) {
+		va_list ap;
+		va_start(ap, detail_fmt);
+		vsnprintf(detail, sizeof(detail), detail_fmt, ap);
+		va_end(ap);
+	}
+
+	pthread_mutex_lock(&g_log_lock);
+	ensure_inited_locked();
+	FILE *fp = g_log_fp ? g_log_fp : stderr;
+	fprintf(fp, "[t%ld][WVA][%-7s] ", current_tid(), cat_str(cat));
+	write_indent_locked(fp, tl_indent_depth);
+	fprintf(fp, "WATCH_VA va=0x%llx op=%s%s%s\n",
+		(unsigned long long)gpu_va,
+		op ? op : "UNKNOWN",
+		detail[0] ? " " : "",
+		detail);
+	fflush(fp);
+	pthread_mutex_unlock(&g_log_lock);
+
+	if ((mali_emu_log_get_backtrace_mask() & (uint32_t)cat) != 0U)
+		mali_emu_log_backtrace(cat, op ? op : "watch_va", false);
 }
 
 const char *mali_emu_drm_ioctl_name(unsigned int nr)

@@ -17,6 +17,12 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_sync_file.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_native_mgm.c
     kernel_subset/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_mode_aarch64.c
+    kernel_subset/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_faults_decoder.c
+    kernel_subset/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_faults_decoder_luts.c
+    kernel_subset/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_faults_decoder_luts_csf.c
+    kernel_subset/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_csf.c
+    kernel_subset/drivers/gpu/arm/midgard/gpu/mali_kbase_gpu.c
+    kernel_subset/drivers/gpu/arm/midgard/gpu/backend/mali_kbase_gpu_fault_csf.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_event.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_heap_context_alloc.c
     kernel_subset/drivers/gpu/arm/midgard/csf/mali_kbase_csf_util.c

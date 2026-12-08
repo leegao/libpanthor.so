@@ -613,23 +613,40 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
             return csffw_raise_invalid_insn_fault(st);
         if (is_64) {
             uint64_t v = csffw_read_reg64(st, val_reg);
-            uint64_t after = is_add
-                ? (__atomic_fetch_add((uint64_t *)host_p, v, __ATOMIC_RELEASE) + v)
-                : (__atomic_store_n((uint64_t *)host_p, v, __ATOMIC_RELEASE), v);
+            uint64_t before = is_add
+                ? __atomic_fetch_add((uint64_t *)host_p, v, __ATOMIC_RELEASE)
+                : __atomic_exchange_n((uint64_t *)host_p, v, __ATOMIC_RELEASE);
+            uint64_t after = is_add ? (before + v) : v;
             if (st->trace_enabled) {
                 fprintf(stderr, "  [csf_sync] %s va=0x%llx val=%llu -> now=%llu\n",
                         is_add ? "SYNC_ADD64" : "SYNC_SET64",
                         (unsigned long long)sync_va, (unsigned long long)v, (unsigned long long)after);
             }
+            if (mali_emu_watch_va_match(sync_va)) {
+                mali_emu_watch_va_log(MALI_EMU_CAT_CSF,
+                        is_add ? "SYNC_ADD64" : "SYNC_SET64", sync_va,
+                        "before=%llu val=%llu after=%llu pc=0x%llx g=%u s=%u",
+                        (unsigned long long)before, (unsigned long long)v,
+                        (unsigned long long)after, (unsigned long long)st->cshwif_pc,
+                        st->dump_group_id, st->dump_slot_id);
+            }
         } else {
             uint32_t v = st->cshwif_regs[val_reg];
-            uint32_t after = is_add
-                ? (__atomic_fetch_add((uint32_t *)host_p, v, __ATOMIC_RELEASE) + v)
-                : (__atomic_store_n((uint32_t *)host_p, v, __ATOMIC_RELEASE), v);
+            uint32_t before = is_add
+                ? __atomic_fetch_add((uint32_t *)host_p, v, __ATOMIC_RELEASE)
+                : __atomic_exchange_n((uint32_t *)host_p, v, __ATOMIC_RELEASE);
+            uint32_t after = is_add ? (before + v) : v;
             if (st->trace_enabled) {
                 fprintf(stderr, "  [csf_sync] %s va=0x%llx val=%u -> now=%u\n",
                         is_add ? "SYNC_ADD32" : "SYNC_SET32",
                         (unsigned long long)sync_va, v, after);
+            }
+            if (mali_emu_watch_va_match(sync_va)) {
+                mali_emu_watch_va_log(MALI_EMU_CAT_CSF,
+                        is_add ? "SYNC_ADD32" : "SYNC_SET32", sync_va,
+                        "before=%u val=%u after=%u pc=0x%llx g=%u s=%u",
+                        before, v, after, (unsigned long long)st->cshwif_pc,
+                        st->dump_group_id, st->dump_slot_id);
             }
         }
         return CSFFW_OP_RET_COMPLETED;
@@ -657,14 +674,26 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
         if (!host_p)
             return csffw_raise_invalid_insn_fault(st);
         bool satisfied;
+        uint64_t cur_val, ref_val;
         if (is_64) {
-            uint64_t cur = __atomic_load_n((const uint64_t *)host_p, __ATOMIC_ACQUIRE);
-            uint64_t ref = csffw_read_reg64(st, val_reg);
-            satisfied = (cond == 0U) ? (cur <= ref) : (cond == 1U) ? (cur > ref) : (cur >= ref);
+            cur_val = __atomic_load_n((const uint64_t *)host_p, __ATOMIC_ACQUIRE);
+            ref_val = csffw_read_reg64(st, val_reg);
+            satisfied = (cond == 0U) ? (cur_val <= ref_val) : (cond == 1U) ? (cur_val > ref_val) : (cur_val >= ref_val);
         } else {
             uint32_t cur = __atomic_load_n((const uint32_t *)host_p, __ATOMIC_ACQUIRE);
             uint32_t ref = st->cshwif_regs[val_reg];
+            cur_val = (uint64_t)cur;
+            ref_val = (uint64_t)ref;
             satisfied = (cond == 0U) ? (cur <= ref) : (cond == 1U) ? (cur > ref) : (cur >= ref);
+        }
+        if (mali_emu_watch_va_match(sync_va)) {
+            mali_emu_watch_va_log(MALI_EMU_CAT_CSF,
+                    is_64 ? "SYNC_WAIT64" : "SYNC_WAIT32", sync_va,
+                    "cur=%llu ref=%llu cond=%u result=%s pc=0x%llx g=%u s=%u",
+                    (unsigned long long)cur_val, (unsigned long long)ref_val, cond,
+                    satisfied ? "SATISFIED" : "BLOCKED",
+                    (unsigned long long)st->cshwif_pc,
+                    st->dump_group_id, st->dump_slot_id);
         }
         if (!satisfied) {
             if (st->trace_enabled) {
