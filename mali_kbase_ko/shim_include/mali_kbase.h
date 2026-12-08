@@ -6,6 +6,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifndef ULONG_MAX
+#define ULONG_MAX (~0UL)
+#endif
+#ifndef LONG_MAX
+#define LONG_MAX ((long)(~0UL >> 1))
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -348,6 +354,8 @@ struct kbase_fault {
 	u64 extra_addr;
 	u32 status;
 	bool protected_mode;
+	const struct protected_mode_ops *protected_ops;
+	struct protected_mode_device *protected_dev;
 	bool poweroff_pending;
 };
 
@@ -1359,7 +1367,8 @@ static inline void mutex_destroy(struct mutex *m) { (void)m; }
 #endif
 /* enum kbase_mmu_op_type from upstream mmu/mali_kbase_mmu.h */
 #include <backend/gpu/mali_kbase_pm_defs.h>
-struct kbase_arbiter_vm_state { struct mutex vm_state_lock; };
+struct kbase_arbiter_vm_state {
+	bool vm_arb_starting; struct mutex vm_state_lock; };
 typedef int irqreturn_t;
 typedef irqreturn_t (*irq_handler_t)(int, void *);
 struct kbase_pm_device_data {
@@ -1531,6 +1540,44 @@ struct kbase_regmap {
 	u32 size;
 };
 
+#ifndef BASE_MAX_NR_CLOCKS_REGULATORS
+#define BASE_MAX_NR_CLOCKS_REGULATORS 2
+#endif
+#ifndef MAX_SCHEDULE_TIMEOUT
+#define MAX_SCHEDULE_TIMEOUT LONG_MAX
+#endif
+#ifndef RESET_TIMEOUT
+#define RESET_TIMEOUT 500
+#endif
+#ifndef system_wq
+#define system_wq ((struct workqueue_struct *)1)
+#endif
+enum kbase_devfreq_work_type {
+	DEVFREQ_WORK_NONE = 0,
+	DEVFREQ_WORK_SUSPEND,
+	DEVFREQ_WORK_RESUME,
+};
+struct kbase_devfreq_opp {
+	u64 opp_freq;
+	u64 core_mask;
+	u64 real_freqs[BASE_MAX_NR_CLOCKS_REGULATORS];
+	u32 opp_volts[BASE_MAX_NR_CLOCKS_REGULATORS];
+};
+struct kbase_devfreq_queue_info {
+	struct workqueue_struct *workq;
+	struct work_struct work;
+	enum kbase_devfreq_work_type req_type;
+	enum kbase_devfreq_work_type acted_type;
+};
+struct protected_mode_device {
+	void *data;
+};
+struct protected_mode_ops {
+	int (*protected_mode_enable)(struct protected_mode_device *protected_dev);
+	int (*protected_mode_disable)(struct protected_mode_device *protected_dev);
+};
+#include <linux/devfreq.h>
+
 struct kbase_device {
 	struct device *dev;
 	void __iomem *reg;
@@ -1553,6 +1600,8 @@ struct kbase_device {
 		} backend;
 	} hwaccess;
 	bool protected_mode;
+	const struct protected_mode_ops *protected_ops;
+	struct protected_mode_device *protected_dev;
 	bool poweroff_pending;
 	atomic_t faults_pending;
 	int nr_hw_address_spaces;
@@ -1583,6 +1632,10 @@ struct kbase_device {
 	struct kbase_as as[16];
 	atomic_t live_fence_metadata;
 	u32 hw_quirks_mmu;
+	u32 hw_quirks_gpu;
+	u32 hw_quirks_sc;
+	u32 hw_quirks_tiler;
+	u32 hw_quirks_ne;
 	u8 l2_size_override;
 	u8 l2_hash_override;
 	u32 l2_hash_values[KBASE_L2_SLICE_HASH_COUNT];
@@ -1611,12 +1664,20 @@ struct kbase_device {
 			enum kbase_csf_scheduler_state state;
 			struct kbase_csf_sched_heap_reclaim_mgr reclaim_mgr;
 			bool kthread_running;
+			bool gpu_idle_timer_enabled;
+			bool fw_soi_enabled;
 			atomic_t pending_runtime_suspend_work;
 		} scheduler;
 		u32 *page_fault_cnt_ptr;
 		u32 page_fault_cnt;
 		struct protected_memory_allocator_device *pma_dev;
 		atomic64_t progress_timeout;
+		u64 compute_progress_timeout_cc;
+		u32 mcu_core_pwroff_dur_count;
+		u32 mcu_core_pwroff_reg_shadow;
+		bool firmware_reloaded;
+		bool firmware_booted_once;
+		bool firmware_reload_needed;
 		bool firmware_hctl_core_pwr;
 		bool firmware_inited;
 		struct kbase_mmu_table mcu_mmu;
@@ -1647,6 +1708,15 @@ struct kbase_device {
 	struct kbase_mem_pool_group fw_mem_pools;
 	char devname[32];
 	bool mmu_page_migrate_in_progress;
+	int num_opps;
+	struct kbase_devfreq_opp *devfreq_table;
+	unsigned long current_nominal_freq;
+	u64 current_freqs[BASE_MAX_NR_CLOCKS_REGULATORS];
+	u64 current_core_mask;
+	struct kbasep_pm_metrics last_devfreq_metrics;
+	struct devfreq_dev_profile devfreq_profile;
+	struct kbase_devfreq_queue_info devfreq_queue;
+	struct devfreq *devfreq;
 };
 
 #ifndef _KBASE_SHIM_DMA_SYNC_SINGLE_DEV
@@ -2338,7 +2408,7 @@ static inline bool kbase_hw_has_l2_slice_hash_feature(struct kbase_device *kbdev
 #ifndef POWER_MANAGEMENT_CALLBACKS
 #define POWER_MANAGEMENT_CALLBACKS NULL
 #endif
-enum kbase_devfreq_work_type { DEVFREQ_WORK_NONE = 0, DEVFREQ_WORK_SUSPEND, DEVFREQ_WORK_RESUME };
+/* enum kbase_devfreq_work_type defined above */
 #define PLATFORM_FUNCS (NULL)
 #endif
 
@@ -2554,14 +2624,15 @@ static inline bool mali_kbase_supports_cap(unsigned long api_version, unsigned i
 	(void)api_version; (void)cap;
 	return true;
 }
-static inline bool kbase_import_size_is_valid(struct kbase_context *kctx, u64 size)
+static inline bool kbase_import_size_is_valid(struct kbase_device *kbdev, u64 size)
 {
-	(void)kctx;
+	(void)kbdev;
 	return size > 0 && size <= (1ULL << 40);
 }
-static inline bool kbase_alias_size_is_valid(u64 stride, u64 nents)
+static inline bool kbase_alias_size_is_valid(struct kbase_device *kbdev, u64 nents)
 {
-	return stride > 0 && nents > 0 && (stride * nents) <= (1ULL << 36);
+	(void)kbdev;
+	return nents > 0 && nents <= (1ULL << 36);
 }
 static inline struct kbase_mem_phy_alloc *kbase_mem_phy_alloc_get(struct kbase_mem_phy_alloc *alloc)
 {
@@ -2668,5 +2739,81 @@ static inline int remap_vmalloc_range(struct vm_area_struct *vma, void *addr, un
 	return 0;
 }
 void kbase_mem_pool_free_lite_defer(struct kbase_mem_pool *pool, struct page *p, bool dirty);
+
+
+/* M2-Residual (pm_driver.c) hrtimer & M4 CSF/hwcnt/ipa boundary helpers */
+#ifndef HR_TIMER_DELAY_MSEC
+#define HR_TIMER_DELAY_MSEC(x) ((ktime_t)((s64)(x) * 1000000LL))
+#define HR_TIMER_DELAY_NSEC(x) ((ktime_t)(x))
+#endif
+static inline void hrtimer_init_on_stack(struct hrtimer *timer, int clock_id, int mode)
+{
+	(void)timer; (void)clock_id; (void)mode;
+}
+static inline void destroy_hrtimer_on_stack(struct hrtimer *timer) { (void)timer; }
+static inline bool kbase_csf_dev_has_ne(struct kbase_device *kbdev) { (void)kbdev; return false; }
+static inline bool kbase_csf_dev_has_rtu(struct kbase_device *kbdev) { (void)kbdev; return false; }
+static inline bool kbase_csf_firmware_core_attr_updated(struct kbase_device *kbdev) { (void)kbdev; return true; }
+static inline void kbase_csf_firmware_disable_mcu(struct kbase_device *kbdev) { (void)kbdev; }
+static inline int kbase_csf_firmware_disable_mcu_wait(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_csf_firmware_global_reinit(struct kbase_device *kbdev, u64 core_mask) { (void)kbdev; (void)core_mask; }
+static inline bool kbase_csf_firmware_global_reinit_complete(struct kbase_device *kbdev) { (void)kbdev; return true; }
+static inline bool kbase_csf_firmware_is_mcu_in_sleep(struct kbase_device *kbdev) { (void)kbdev; return true; }
+static inline bool kbase_csf_firmware_mcu_halt_req_complete(struct kbase_device *kbdev) { (void)kbdev; return true; }
+static inline void kbase_csf_firmware_set_glb_state_active(struct kbase_device *kbdev) { (void)kbdev; }
+static inline void kbase_csf_firmware_trigger_mcu_halt(struct kbase_device *kbdev) { (void)kbdev; }
+static inline void kbase_csf_firmware_trigger_mcu_sleep(struct kbase_device *kbdev) { (void)kbdev; }
+static inline void kbase_csf_firmware_trigger_reload(struct kbase_device *kbdev) { (void)kbdev; }
+static inline void kbase_csf_firmware_update_core_attr(struct kbase_device *kbdev, bool update_core_pwroff_timer, bool update_core_mask, u64 core_mask)
+{
+	(void)kbdev; (void)update_core_pwroff_timer; (void)update_core_mask; (void)core_mask;
+}
+static inline u32 kbase_csf_fw_io_global_read(void *fw_io, u32 offset) { (void)fw_io; (void)offset; return 0; }
+static inline void kbase_csf_fw_io_global_write_mask(void *fw_io, u32 offset, u32 value, u32 mask) { (void)fw_io; (void)offset; (void)value; (void)mask; }
+static inline void kbase_csf_fw_io_open_force(void *fw_io, unsigned long *flags) { (void)fw_io; if (flags) *flags = 0; }
+static inline bool kbase_csf_global_request_complete(struct kbase_device *kbdev, u32 const req_mask) { (void)kbdev; (void)req_mask; return true; }
+static inline u64 kbase_csf_ktrace_gpu_cycle_cnt(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+static inline void kbase_csf_scheduler_enqueue_power_off_work(struct kbase_device *kbdev) { (void)kbdev; }
+static inline void kbase_csf_scheduler_invoke_tick(struct kbase_device *kbdev) { (void)kbdev; }
+static inline void kbase_csf_scheduler_reval_idleness_post_sleep(struct kbase_device *kbdev) { (void)kbdev; }
+static inline int kbase_csf_stop_firmware_and_wait(struct kbase_device *kbdev) { (void)kbdev; return 0; }
+#ifndef kbase_csf_wait_event_timeout
+#define kbase_csf_wait_event_timeout(kbdev, wq, cond, timeout) ({ (void)(kbdev); (void)(wq); (void)(timeout); (cond) ? 1L : 1L; })
+#endif
+static inline void kbase_hwcnt_backend_csf_on_after_mcu_off(void *iface) { (void)iface; }
+static inline void kbase_hwcnt_backend_csf_on_after_mcu_off_reset(void *iface) { (void)iface; }
+static inline void kbase_hwcnt_backend_csf_on_after_mcu_on(void *iface) { (void)iface; }
+static inline void kbase_hwcnt_backend_csf_protm_exited(void *iface) { (void)iface; }
+static inline void kbase_synchronize_irqs(struct kbase_device *kbdev) { (void)kbdev; }
+static inline void kbase_ipa_control_protm_exited(struct kbase_device *kbdev) { (void)kbdev; }
+
+
+#ifndef ERR_PTR
+static inline void *ERR_PTR(long error) { return (void *)(intptr_t)error; }
+static inline long PTR_ERR(const void *ptr) { return (long)(intptr_t)ptr; }
+static inline bool IS_ERR(const void *ptr) { return (uintptr_t)ptr >= (uintptr_t)-4095L; }
+#endif
+static inline struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags, ...)
+{
+	(void)fmt; (void)flags;
+	return alloc_workqueue("ordered", 0, 1);
+}
+
+
+static inline int dev_pm_genpd_set_performance_state(struct device *dev, unsigned int state) { (void)dev; (void)state; return 0; }
+static inline void kbase_devfreq_set_core_mask(struct kbase_device *kbdev, u64 core_mask)
+{
+	if (kbdev)
+		kbdev->current_core_mask = core_mask;
+}
+
+static inline void kbase_pm_get_dvfs_metrics(struct kbase_device *kbdev,
+					     struct kbasep_pm_metrics *last,
+					     struct kbasep_pm_metrics *diff)
+{
+	(void)kbdev; (void)last;
+	if (diff)
+		memset(diff, 0, sizeof(*diff));
+}
 
 #endif /* _MALI_KBASE_UKSHIM_H_ */

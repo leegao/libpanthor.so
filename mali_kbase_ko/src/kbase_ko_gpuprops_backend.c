@@ -72,6 +72,31 @@ int kbase_backend_gpuprops_get_features(struct kbase_device *kbdev,
  * of kernel shim headers while executing unmodified upstream mali_kbase_gpuprops.c
  * and mali_kbase_disjoint_events.c.
  */
+static int kbase_ko_native_protm_enable(struct protected_mode_device *pdev)
+{
+	struct kbase_device *kbdev = pdev ? (struct kbase_device *)pdev->data : NULL;
+	if (kbdev)
+		kbdev->protected_mode = true;
+	return 0;
+}
+
+static int kbase_ko_native_protm_disable(struct protected_mode_device *pdev)
+{
+	struct kbase_device *kbdev = pdev ? (struct kbase_device *)pdev->data : NULL;
+	if (kbdev) {
+		kbdev->protected_mode = false;
+		kbdev->pm.backend.reset_done = true;
+	}
+	return 0;
+}
+
+static const struct protected_mode_ops g_kbase_ko_protected_ops = {
+	.protected_mode_enable = kbase_ko_native_protm_enable,
+	.protected_mode_disable = kbase_ko_native_protm_disable,
+};
+
+static struct protected_mode_device g_kbase_ko_protected_dev;
+
 void *kbase_ko_kbdev_create(void)
 {
 	struct kbase_device *kbdev = (struct kbase_device *)calloc(1, sizeof(*kbdev));
@@ -142,6 +167,9 @@ void *kbase_ko_kbdev_create(void)
 	(void)kbase_csf_timeout_init(kbdev);
 	(void)kbase_csf_protected_memory_init(kbdev);
 	kbdev->mmu_mode = kbase_mmu_mode_get_aarch64();
+	g_kbase_ko_protected_dev.data = kbdev;
+	kbdev->protected_dev = &g_kbase_ko_protected_dev;
+	kbdev->protected_ops = &g_kbase_ko_protected_ops;
 	if (!kbdev->mgm_dev) {
 		kbdev->mgm_dev = &kbase_native_mgm_dev;
 	}
@@ -151,6 +179,10 @@ void *kbase_ko_kbdev_create(void)
 	INIT_LIST_HEAD(&kbdev->csf.user_reg.list);
 	(void)kbase_mem_pool_init(&kbdev->pgd_mem_pool, 64, 0, 0, kbdev);
 	(void)kbase_mem_pool_init(&kbdev->mem_pools.small[0], 256, 0, 0, kbdev);
+	if (kbdev->gpu_props.curr_config.l2_present == 0)
+		kbdev->gpu_props.curr_config.l2_present = kbdev->gpu_props.l2_present ? kbdev->gpu_props.l2_present : 0x1ULL;
+	if (kbdev->gpu_props.curr_config.shader_present == 0)
+		kbdev->gpu_props.curr_config.shader_present = kbdev->gpu_props.shader_present ? kbdev->gpu_props.shader_present : 0x7fULL;
 	kbdev->gpu_props_init_done = true;
 	return kbdev;
 }

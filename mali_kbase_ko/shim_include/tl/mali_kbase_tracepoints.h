@@ -74,4 +74,12 @@
 #define KBASE_TLSTREAM_REGION_FREE(...) do {} while (0)
 #define KBASE_TLSTREAM_REGION_GROW_ON_FAULT(...) do {} while (0)
 #define KBASE_TLSTREAM_REGION_SHRINK(...) do {} while (0)
+
+#ifndef KBASE_TLSTREAM_JD_GPU_SOFT_RESET
+#define KBASE_TLSTREAM_JD_GPU_SOFT_RESET(...) do {} while (0)
+#define KBASE_TLSTREAM_AUX_DEVFREQ_TARGET(...) do {} while (0)
+#define KBASE_TLSTREAM_TL_KBASE_DEVICE_L2_CORE_STATE(...) do {} while (0)
+#define KBASE_TLSTREAM_TL_KBASE_DEVICE_MCU_STATE(...) do {} while (0)
+#endif
+
 #endif

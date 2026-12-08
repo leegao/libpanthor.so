@@ -64,6 +64,8 @@ add_library(mali_kbase_ko STATIC
     kernel_subset/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem.c
     kernel_subset/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c
+    kernel_subset/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c
+    kernel_subset/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c
     src/kbase_ko_shim_runtime.c
     src/kbase_ko_gpuprops_backend.c
 )
@@ -176,3 +178,25 @@ target_compile_options(test_v28_mmu_mem_lifted PRIVATE
 )
 target_link_libraries(test_v28_mmu_mem_lifted PRIVATE mali_kbase_ko pthread)
 add_test(NAME test_v28_mmu_mem_lifted COMMAND test_v28_mmu_mem_lifted)
+
+add_executable(test_v29_pm_driver_devfreq
+    tests/test_v29_pm_driver_devfreq.c
+)
+target_include_directories(test_v29_pm_driver_devfreq PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/uapi
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/csf
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/context
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/drivers/gpu/arm/midgard/hw_access/regmap
+)
+target_compile_options(test_v29_pm_driver_devfreq PRIVATE
+    -include ${CMAKE_CURRENT_SOURCE_DIR}/shim_include/linux/kconfig.h
+)
+target_link_libraries(test_v29_pm_driver_devfreq PRIVATE mali_kbase_ko pthread)
+add_test(NAME test_v29_pm_driver_devfreq COMMAND test_v29_pm_driver_devfreq)

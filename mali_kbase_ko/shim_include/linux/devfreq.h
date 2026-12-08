@@ -1,6 +1,7 @@
 #ifndef _KBASE_SHIM_LINUX_DEVFREQ_H_
 #define _KBASE_SHIM_LINUX_DEVFREQ_H_
 #include <mali_kbase.h>
+#include <linux/device.h>
 struct devfreq_dev_status {
 	unsigned long total_time;
 	unsigned long busy_time;
@@ -18,6 +19,7 @@ struct devfreq_dev_profile {
 	unsigned int max_state;
 };
 struct devfreq {
+	struct device dev;
 	struct devfreq_dev_profile *profile;
 	unsigned long previous_freq;
 	struct mutex lock;
@@ -30,4 +32,11 @@ static inline struct devfreq *devfreq_add_device(struct device *dev, struct devf
 static inline int devfreq_remove_device(struct devfreq *devfreq) { (void)devfreq; return 0; }
 static inline int devfreq_suspend_device(struct devfreq *df) { (void)df; return 0; }
 static inline int devfreq_resume_device(struct devfreq *df) { (void)df; return 0; }
+static inline int devfreq_register_opp_notifier(struct device *dev, struct devfreq *devfreq) { (void)dev; (void)devfreq; return 0; }
+static inline int devfreq_unregister_opp_notifier(struct device *dev, struct devfreq *devfreq) { (void)dev; (void)devfreq; return 0; }
+static inline struct dev_pm_opp *devfreq_recommended_opp(struct device *dev, unsigned long *freq, u32 flags)
+{
+	(void)dev; (void)freq; (void)flags;
+	return (struct dev_pm_opp *)(intptr_t)(-ENODEV);
+}
 #endif

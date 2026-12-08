@@ -4,7 +4,7 @@
 #ifndef GLB_PROGRESS_TIMER_TIMEOUT_MAX
 #define GLB_PROGRESS_TIMER_TIMEOUT_MAX 0xFFFFFFFFULL
 #endif
-static inline void *dev_get_drvdata(const struct device *dev) { (void)dev; return NULL; }
+#include <linux/device.h>
 static inline void kbase_device_set_timeout(struct kbase_device *kbdev,
 					    enum kbase_timeout_selector selector,
 					    u64 timeout_cycles, u32 cycle_multiplier)
