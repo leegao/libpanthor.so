@@ -233,7 +233,7 @@ static void fr_chase_extra_locked(uint16_t backend, uint32_t nr, const void *arg
 	if (!arg)
 		return;
 	if (backend == MALI_UAPI_BACKEND_PANTHOR) {
-		if (nr == 0x45U) { /* DRM_IOCTL_PANTHOR_VM_BIND */
+		if (nr == 0x43U) { /* DRM_IOCTL_PANTHOR_VM_BIND */
 			const struct fr_panthor_vm_bind_args *vb =
 				(const struct fr_panthor_vm_bind_args *)arg;
 			if (vb->ops.array && vb->ops.count > 0 && vb->ops.stride > 0) {
