@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include "mali_emu_log.h"
+#include "generated/panthor_uapi_ioctls_gen.h"
+#include "generated/kbase_uapi_ioctls_gen.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -513,100 +515,10 @@ void mali_emu_watch_va_log(enum mali_emu_log_cat cat,
 
 const char *mali_emu_drm_ioctl_name(unsigned int nr)
 {
-	switch (nr) {
-	case 0x00: return "DRM_IOCTL_VERSION";
-	case 0x09: return "DRM_IOCTL_GEM_CLOSE";
-	case 0x0C: return "DRM_IOCTL_GET_CAP";
-	case 0x2D: return "DRM_IOCTL_PRIME_HANDLE_TO_FD";
-	case 0x2E: return "DRM_IOCTL_PRIME_FD_TO_HANDLE";
-	case 0x40: return "DRM_IOCTL_PANTHOR_DEV_QUERY";
-	case 0x41: return "DRM_IOCTL_PANTHOR_VM_CREATE";
-	case 0x42: return "DRM_IOCTL_PANTHOR_VM_DESTROY";
-	case 0x43: return "DRM_IOCTL_PANTHOR_VM_BIND";
-	case 0x44: return "DRM_IOCTL_PANTHOR_VM_GET_STATE";
-	case 0x45: return "DRM_IOCTL_PANTHOR_BO_CREATE";
-	case 0x46: return "DRM_IOCTL_PANTHOR_BO_MMAP_OFFSET";
-	case 0x47: return "DRM_IOCTL_PANTHOR_GROUP_CREATE";
-	case 0x48: return "DRM_IOCTL_PANTHOR_GROUP_DESTROY";
-	case 0x49: return "DRM_IOCTL_PANTHOR_GROUP_SUBMIT";
-	case 0x4A: return "DRM_IOCTL_PANTHOR_GROUP_GET_STATE";
-	case 0x4B: return "DRM_IOCTL_PANTHOR_TILER_HEAP_CREATE";
-	case 0x4C: return "DRM_IOCTL_PANTHOR_TILER_HEAP_DESTROY";
-	case 0x4D: return "DRM_IOCTL_PANTHOR_BO_SET_LABEL";
-	case 0x4E: return "DRM_IOCTL_PANTHOR_SET_USER_MMIO_OFFSET";
-	case 0x4F: return "DRM_IOCTL_PANTHOR_BO_SYNC";
-	case 0x50: return "DRM_IOCTL_PANTHOR_BO_QUERY_INFO";
-	case 0xBF: return "DRM_IOCTL_SYNCOBJ_CREATE";
-	case 0xC0: return "DRM_IOCTL_SYNCOBJ_DESTROY";
-	case 0xC1: return "DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD";
-	case 0xC2: return "DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE";
-	case 0xC3: return "DRM_IOCTL_SYNCOBJ_WAIT";
-	case 0xC4: return "DRM_IOCTL_SYNCOBJ_RESET";
-	case 0xC5: return "DRM_IOCTL_SYNCOBJ_SIGNAL";
-	case 0xCA: return "DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT";
-	case 0xCB: return "DRM_IOCTL_SYNCOBJ_QUERY";
-	case 0xCC: return "DRM_IOCTL_SYNCOBJ_TRANSFER";
-	case 0xCD: return "DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL";
-	case 0xCF: return "DRM_IOCTL_SYNCOBJ_EVENTFD";
-	default:   return "DRM_IOCTL_UNKNOWN";
-	}
+	return panthor_uapi_ioctl_nr_name(nr);
 }
 
 const char *mali_emu_kbase_ioctl_name(unsigned int nr)
 {
-	switch (nr) {
-	case 0:  return "KBASE_IOCTL_VERSION_CHECK_RESERVED";
-	case 1:  return "KBASE_IOCTL_SET_FLAGS";
-	case 3:  return "KBASE_IOCTL_GET_GPUPROPS";
-	case 5:  return "KBASE_IOCTL_MEM_ALLOC";
-	case 6:  return "KBASE_IOCTL_MEM_QUERY";
-	case 7:  return "KBASE_IOCTL_MEM_FREE";
-	case 12: return "KBASE_IOCTL_DISJOINT_QUERY";
-	case 13: return "KBASE_IOCTL_GET_DDK_VERSION";
-	case 14: return "KBASE_IOCTL_MEM_JIT_INIT";
-	case 15: return "KBASE_IOCTL_MEM_SYNC";
-	case 16: return "KBASE_IOCTL_MEM_FIND_CPU_OFFSET";
-	case 17: return "KBASE_IOCTL_GET_CONTEXT_ID";
-	case 20: return "KBASE_IOCTL_MEM_COMMIT";
-	case 21: return "KBASE_IOCTL_MEM_ALIAS";
-	case 22: return "KBASE_IOCTL_MEM_IMPORT";
-	case 23: return "KBASE_IOCTL_MEM_FLAGS_CHANGE";
-	case 24: return "KBASE_IOCTL_STREAM_CREATE";
-	case 18: return "KBASE_IOCTL_TLSTREAM_ACQUIRE";
-	case 19: return "KBASE_IOCTL_TLSTREAM_FLUSH";
-	case 25: return "KBASE_IOCTL_FENCE_VALIDATE";
-	case 27: return "KBASE_IOCTL_MEM_PROFILE_ADD";
-	case 29: return "KBASE_IOCTL_STICKY_RESOURCE_MAP";
-	case 30: return "KBASE_IOCTL_STICKY_RESOURCE_UNMAP";
-	case 31: return "KBASE_IOCTL_MEM_FIND_GPU_START_AND_OFFSET";
-	case 36: return "KBASE_IOCTL_CS_QUEUE_REGISTER";
-	case 37: return "KBASE_IOCTL_CS_QUEUE_KICK";
-	case 38: return "KBASE_IOCTL_MEM_EXEC_INIT";
-	case 39: return "KBASE_IOCTL_CS_QUEUE_BIND";
-	case 40: return "KBASE_IOCTL_CS_QUEUE_REGISTER_EX";
-	case 41: return "KBASE_IOCTL_CS_QUEUE_TERMINATE";
-	case 42: return "KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6";
-	case 43: return "KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE";
-	case 44: return "KBASE_IOCTL_CS_EVENT_SIGNAL";
-	case 45: return "KBASE_IOCTL_KCPU_QUEUE_CREATE";
-	case 46: return "KBASE_IOCTL_KCPU_QUEUE_DELETE";
-	case 47: return "KBASE_IOCTL_KCPU_QUEUE_ENQUEUE";
-	case 48: return "KBASE_IOCTL_CS_TILER_HEAP_INIT";
-	case 49: return "KBASE_IOCTL_CS_TILER_HEAP_TERM";
-	case 50: return "KBASE_IOCTL_GET_CPU_GPU_TIMEINFO";
-	case 51: return "KBASE_IOCTL_CS_GET_GLB_IFACE";
-	case 52: return "KBASE_IOCTL_VERSION_CHECK";
-	case 53: return "KBASE_IOCTL_CS_CPU_QUEUE_DUMP";
-	case 54: return "KBASE_IOCTL_CONTEXT_PRIORITY_CHECK";
-	case 56: return "KBASE_IOCTL_KINSTR_PRFCNT_ENUM_INFO";
-	case 57: return "KBASE_IOCTL_KINSTR_PRFCNT_SETUP";
-	case 58: return "KBASE_IOCTL_CS_QUEUE_GROUP_CREATE";
-	case 59: return "KBASE_IOCTL_MEM_ALLOC_EX";
-	case 55: return "KBASE_IOCTL_SET_LIMITED_CORE_COUNT";
-	case 61: return "KBASE_IOCTL_QUEUE_GROUP_CLEAR_FAULTS";
-	case 62: return "KBASE_IOCTL_CS_TILER_HEAP_SIZE";
-	case 63: return "KBASE_IOCTL_CS_QUEUE_GROUP_CREATE";
-	case 60: return "KBASE_IOCTL_READ_USER_PAGE";
-	default: return "KBASE_IOCTL_UNKNOWN";
-	}
+	return kbase_uapi_ioctl_nr_name(nr);
 }

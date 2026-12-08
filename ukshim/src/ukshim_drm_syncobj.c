@@ -41,6 +41,7 @@
 
 extern bool ukshim_vfs_is_sync_file_fd(int fd);
 extern void ukshim_vfs_notify_fd_closed(int fd);
+extern void ukshim_vfs_notify_fd_dup(int oldfd, int newfd);
 
 typedef int (*real_open_fn)(const char *, int, ...);
 typedef int (*real_ioctl_fn)(int, unsigned long, ...);
@@ -993,6 +994,50 @@ void ukshim_syncobj_notify_fd_closed(int fd)
 		drm_syncobj_put(so);
 	}
 	ukshim_vfs_notify_fd_closed(fd);
+}
+
+
+void ukshim_syncobj_notify_fd_dup(int oldfd, int newfd)
+{
+	if (oldfd < 0 || newfd < 0 || oldfd == newfd)
+		return;
+	struct drm_syncobj *replaced = NULL;
+	pthread_mutex_lock(&g_mirror_lock);
+	int src_idx = -1;
+	int dst_idx = -1;
+	int free_idx = -1;
+	for (u32 i = 0; i < UKSHIM_MAX_HOST_EXPORT_FDS; i++) {
+		if (g_host_export_fds[i].active) {
+			if (g_host_export_fds[i].fd == oldfd)
+				src_idx = (int)i;
+			if (g_host_export_fds[i].fd == newfd)
+				dst_idx = (int)i;
+		} else if (free_idx < 0) {
+			free_idx = (int)i;
+		}
+	}
+	if (dst_idx >= 0) {
+		replaced = g_host_export_fds[dst_idx].so;
+		g_host_export_fds[dst_idx].active = false;
+		g_host_export_fds[dst_idx].so = NULL;
+		if (free_idx < 0)
+			free_idx = dst_idx;
+	}
+	if (src_idx >= 0 && g_host_export_fds[src_idx].so && free_idx >= 0) {
+		struct drm_syncobj *so = g_host_export_fds[src_idx].so;
+		drm_syncobj_get(so);
+		g_host_export_fds[free_idx].active = true;
+		g_host_export_fds[free_idx].fd = newfd;
+		g_host_export_fds[free_idx].so = so;
+	}
+	pthread_mutex_unlock(&g_mirror_lock);
+	if (replaced) {
+		bool last_ref = (kref_read(&replaced->refcount) <= 1);
+		if (last_ref)
+			mirror_detach_so(replaced);
+		drm_syncobj_put(replaced);
+	}
+	ukshim_vfs_notify_fd_dup(oldfd, newfd);
 }
 
 struct dma_fence *ukshim_syncfd_get_fence(int fd)

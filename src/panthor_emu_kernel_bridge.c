@@ -13,6 +13,7 @@
 #include "panthor_vgpu.h"
 #include "panthor_host_abi.h"
 #include "mali_emu_log.h"
+#include "generated/panthor_uapi_ioctls_gen.h"
 #include "mali_uapi_recorder.h"
 
 #include <errno.h>
@@ -359,17 +360,41 @@ static int handle_drm_get_cap(struct drm_get_cap *c)
 static enum mali_emu_log_cat classify_drm_ioctl_cat(unsigned int nr)
 {
 	switch (nr) {
-	case 0xBF: case 0xC0: case 0xC1: case 0xC2: case 0xC3:
-	case 0xC4: case 0xC5: case 0xCA: case 0xCB: case 0xCC:
-	case 0xCD: case 0xCF:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_CREATE:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_DESTROY:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_HANDLE_TO_FD:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_FD_TO_HANDLE:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_WAIT:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_RESET:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_SIGNAL:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_TIMELINE_WAIT:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_QUERY:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_TRANSFER:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_TIMELINE_SIGNAL:
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_EVENTFD:
 		return MALI_EMU_CAT_SYNCOBJ;
-	case 0x09: case 0x2D: case 0x2E: case 0x45: case 0x46:
-	case 0x4D: case 0x4F: case 0x50:
+	case DRM_CORE_IOCTL_NR_GEM_CLOSE:
+	case DRM_CORE_IOCTL_NR_PRIME_HANDLE_TO_FD:
+	case DRM_CORE_IOCTL_NR_PRIME_FD_TO_HANDLE:
+	case PANTHOR_IOCTL_NR_BO_CREATE:
+	case PANTHOR_IOCTL_NR_BO_MMAP_OFFSET:
+	case PANTHOR_IOCTL_NR_BO_SET_LABEL:
+	case PANTHOR_IOCTL_NR_BO_SYNC:
+	case PANTHOR_IOCTL_NR_BO_QUERY_INFO:
 		return MALI_EMU_CAT_BO;
-	case 0x41: case 0x42: case 0x43: case 0x44:
+	case PANTHOR_IOCTL_NR_VM_CREATE:
+	case PANTHOR_IOCTL_NR_VM_DESTROY:
+	case PANTHOR_IOCTL_NR_VM_BIND:
+	case PANTHOR_IOCTL_NR_VM_GET_STATE:
 		return MALI_EMU_CAT_MMU;
-	case 0x40: case 0x47: case 0x48: case 0x49: case 0x4A:
-	case 0x4B: case 0x4C: case 0x4E:
+	case PANTHOR_IOCTL_NR_DEV_QUERY:
+	case PANTHOR_IOCTL_NR_GROUP_CREATE:
+	case PANTHOR_IOCTL_NR_GROUP_DESTROY:
+	case PANTHOR_IOCTL_NR_GROUP_SUBMIT:
+	case PANTHOR_IOCTL_NR_GROUP_GET_STATE:
+	case PANTHOR_IOCTL_NR_TILER_HEAP_CREATE:
+	case PANTHOR_IOCTL_NR_TILER_HEAP_DESTROY:
+	case PANTHOR_IOCTL_NR_SET_USER_MMIO_OFFSET:
 		return MALI_EMU_CAT_PANTHOR;
 	default:
 		return MALI_EMU_CAT_DRM;
@@ -382,97 +407,97 @@ static void format_drm_ioctl_params(unsigned int nr, const void *arg, char *buf,
 	if (!arg)
 		return;
 	switch (nr) {
-	case 0x0C: {
+	case DRM_CORE_IOCTL_NR_GET_CAP: {
 		const struct drm_get_cap *c = (const struct drm_get_cap *)arg;
 		snprintf(buf, cap, "cap=%llu", (unsigned long long)c->capability);
 		break;
 	}
-	case 0x09: {
+	case DRM_CORE_IOCTL_NR_GEM_CLOSE: {
 		const struct drm_gem_close *g = (const struct drm_gem_close *)arg;
 		snprintf(buf, cap, "handle=%u", g->handle);
 		break;
 	}
-	case 0x2D: case 0x2E: {
+	case DRM_CORE_IOCTL_NR_PRIME_HANDLE_TO_FD: case DRM_CORE_IOCTL_NR_PRIME_FD_TO_HANDLE: {
 		const struct drm_prime_handle *ph = (const struct drm_prime_handle *)arg;
 		snprintf(buf, cap, "handle=%u flags=0x%x fd=%d", ph->handle, ph->flags, ph->fd);
 		break;
 	}
-	case 0x40: {
+	case PANTHOR_IOCTL_NR_DEV_QUERY: {
 		const struct drm_panthor_dev_query *dq = (const struct drm_panthor_dev_query *)arg;
 		snprintf(buf, cap, "type=%u size=%u ptr=0x%llx", dq->type, dq->size, (unsigned long long)dq->pointer);
 		break;
 	}
-	case 0x43: {
+	case PANTHOR_IOCTL_NR_VM_BIND: {
 		const struct drm_panthor_vm_bind *vb = (const struct drm_panthor_vm_bind *)arg;
 		snprintf(buf, cap, "vm_id=%u flags=0x%x ops=%u", vb->vm_id, vb->flags, vb->ops.count);
 		break;
 	}
-	case 0x45: {
+	case PANTHOR_IOCTL_NR_BO_CREATE: {
 		const struct drm_panthor_bo_create *bc = (const struct drm_panthor_bo_create *)arg;
 		snprintf(buf, cap, "size=%llu flags=0x%x excl_vm=%u", (unsigned long long)bc->size, bc->flags, bc->exclusive_vm_id);
 		break;
 	}
-	case 0x46: {
+	case PANTHOR_IOCTL_NR_BO_MMAP_OFFSET: {
 		const struct drm_panthor_bo_mmap_offset *bm = (const struct drm_panthor_bo_mmap_offset *)arg;
 		snprintf(buf, cap, "handle=%u", bm->handle);
 		break;
 	}
-	case 0x49: {
+	case PANTHOR_IOCTL_NR_GROUP_SUBMIT: {
 		const struct drm_panthor_group_submit *gs = (const struct drm_panthor_group_submit *)arg;
 		snprintf(buf, cap, "group=%u queues=%u", gs->group_handle, gs->queue_submits.count);
 		break;
 	}
-	case 0x4E: {
+	case PANTHOR_IOCTL_NR_SET_USER_MMIO_OFFSET: {
 		const struct drm_panthor_set_user_mmio_offset *su = (const struct drm_panthor_set_user_mmio_offset *)arg;
 		snprintf(buf, cap, "offset=0x%llx", (unsigned long long)su->offset);
 		break;
 	}
-	case 0xBF: {
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_CREATE: {
 		const struct drm_syncobj_create *sc = (const struct drm_syncobj_create *)arg;
 		snprintf(buf, cap, "flags=0x%x", sc->flags);
 		break;
 	}
-	case 0xC0: {
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_DESTROY: {
 		const struct drm_syncobj_destroy *sd = (const struct drm_syncobj_destroy *)arg;
 		snprintf(buf, cap, "handle=%u", sd->handle);
 		break;
 	}
-	case 0xC1: case 0xC2: {
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_HANDLE_TO_FD: case DRM_CORE_IOCTL_NR_SYNCOBJ_FD_TO_HANDLE: {
 		const struct drm_syncobj_handle *sh = (const struct drm_syncobj_handle *)arg;
 		snprintf(buf, cap, "handle=%u flags=0x%x fd=%d", sh->handle, sh->flags, sh->fd);
 		break;
 	}
-	case 0xC3: {
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_WAIT: {
 		const struct drm_syncobj_wait *sw = (const struct drm_syncobj_wait *)arg;
 		u32 h0 = (sw->handles && sw->count_handles > 0) ? ((const u32 *)(uintptr_t)sw->handles)[0] : 0;
 		snprintf(buf, cap, "count=%u h0=%u flags=0x%x timeout=%lld", sw->count_handles, h0, sw->flags, (long long)sw->timeout_nsec);
 		break;
 	}
-	case 0xCA: {
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_TIMELINE_WAIT: {
 		const struct drm_syncobj_timeline_wait *tw = (const struct drm_syncobj_timeline_wait *)arg;
 		u32 h0 = (tw->handles && tw->count_handles > 0) ? ((const u32 *)(uintptr_t)tw->handles)[0] : 0;
 		u64 p0 = (tw->points && tw->count_handles > 0) ? ((const u64 *)(uintptr_t)tw->points)[0] : 0;
 		snprintf(buf, cap, "count=%u h0=%u pt0=%llu flags=0x%x timeout=%lld", tw->count_handles, h0, (unsigned long long)p0, tw->flags, (long long)tw->timeout_nsec);
 		break;
 	}
-	case 0xC4: case 0xC5: {
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_RESET: case DRM_CORE_IOCTL_NR_SYNCOBJ_SIGNAL: {
 		const struct drm_syncobj_array *sa = (const struct drm_syncobj_array *)arg;
 		u32 h0 = (sa->handles && sa->count_handles > 0) ? ((const u32 *)(uintptr_t)sa->handles)[0] : 0;
 		snprintf(buf, cap, "count=%u h0=%u", sa->count_handles, h0);
 		break;
 	}
-	case 0xCB: case 0xCD: {
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_QUERY: case DRM_CORE_IOCTL_NR_SYNCOBJ_TIMELINE_SIGNAL: {
 		const struct drm_syncobj_timeline_array *ta = (const struct drm_syncobj_timeline_array *)arg;
 		u32 h0 = (ta->handles && ta->count_handles > 0) ? ((const u32 *)(uintptr_t)ta->handles)[0] : 0;
 		snprintf(buf, cap, "count=%u h0=%u flags=0x%x", ta->count_handles, h0, ta->flags);
 		break;
 	}
-	case 0xCC: {
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_TRANSFER: {
 		const struct drm_syncobj_transfer *tr = (const struct drm_syncobj_transfer *)arg;
 		snprintf(buf, cap, "src=%u@%llu dst=%u@%llu flags=0x%x", tr->src_handle, (unsigned long long)tr->src_point, tr->dst_handle, (unsigned long long)tr->dst_point, tr->flags);
 		break;
 	}
-	case 0xCF: {
+	case DRM_CORE_IOCTL_NR_SYNCOBJ_EVENTFD: {
 		const struct { __u32 handle; __u32 flags; __u64 point; __s32 fd; __u32 pad; } *ev = (const void *)arg;
 		snprintf(buf, cap, "handle=%u pt=%llu fd=%d flags=0x%x pad=%u", ev->handle, (unsigned long long)ev->point, ev->fd, ev->flags, ev->pad);
 		break;

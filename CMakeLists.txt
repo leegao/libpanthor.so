@@ -372,3 +372,34 @@ target_include_directories(test_v19_watch_va_cqs PRIVATE
 )
 target_link_libraries(test_v19_watch_va_cqs PRIVATE mali_kbase_ko panthor_host_runtime pthread)
 add_test(NAME test_v19_watch_va_cqs COMMAND test_v19_watch_va_cqs)
+
+add_executable(test_v21_uapi_recorder_and_ioctls tests/test_v21_uapi_recorder_and_ioctls.cpp)
+target_include_directories(test_v21_uapi_recorder_and_ioctls PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${PANTHOR_KERNEL_ROOT}/include/uapi
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+)
+target_compile_definitions(test_v21_uapi_recorder_and_ioctls PRIVATE
+    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
+)
+target_link_libraries(test_v21_uapi_recorder_and_ioctls PRIVATE panthor_emu_core pthread)
+add_test(NAME test_v21_uapi_recorder_and_ioctls COMMAND test_v21_uapi_recorder_and_ioctls)
+
+add_test(NAME test_gen_uapi_ioctl_headers_check
+    COMMAND ${Python3_EXECUTABLE} -B -m tools.gen_uapi_ioctl_headers --check
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+add_executable(test_v21_vkcts_regressions tests/test_v21_vkcts_regressions.cpp)
+target_include_directories(test_v21_vkcts_regressions PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${PANTHOR_KERNEL_ROOT}/include/uapi
+    ${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+)
+target_compile_definitions(test_v21_vkcts_regressions PRIVATE
+    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
+)
+target_link_libraries(test_v21_vkcts_regressions PRIVATE panthor_emu_core mali_kbase_ko pthread)
+add_test(NAME test_v21_vkcts_regressions COMMAND test_v21_vkcts_regressions)

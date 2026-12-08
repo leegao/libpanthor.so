@@ -56,6 +56,7 @@ int ukshim_syncobj_handle_to_fd(struct drm_file *filp, u32 handle, u32 flags, s3
 int ukshim_syncobj_fd_to_handle(struct drm_file *filp, s32 fd, u32 flags, u32 *io_handle);
 int ukshim_syncobj_eventfd(struct drm_file *filp, u32 handle, u64 point, s32 fd, u32 flags);
 void ukshim_syncobj_notify_fd_closed(int fd);
+void ukshim_syncobj_notify_fd_dup(int oldfd, int newfd);
 bool ukshim_syncobj_is_emulated_sync_fd(int fd);
 
 /* Wayland host-kernel syncobj mirror observer hooks */

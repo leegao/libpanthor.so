@@ -21,8 +21,10 @@
 #include <sys/eventfd.h>
 extern bool ukshim_syncobj_is_emulated_sync_fd(int fd);
 extern void ukshim_syncobj_notify_fd_closed(int fd);
+extern void ukshim_syncobj_notify_fd_dup(int oldfd, int newfd);
 extern void ukshim_vfs_notify_fd_closed(int fd);
 #include <sys/ioctl.h>
+#include "generated/panthor_uapi_ioctls_gen.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -80,6 +82,7 @@ struct real_syms {
 	int (*close_fn)(int);
 	int (*dup_fn)(int);
 	int (*dup2_fn)(int, int);
+	int (*dup3_fn)(int, int, int);
 	int (*fcntl_fn)(int, int, ...);
 	int (*fstat_fn)(int, struct stat *);
 	int (*stat_fn)(const char *, struct stat *);
@@ -104,6 +107,7 @@ static void resolve_real_syms(void)
 	g_real.close_fn = dlsym(RTLD_NEXT, "close");
 	g_real.dup_fn = dlsym(RTLD_NEXT, "dup");
 	g_real.dup2_fn = dlsym(RTLD_NEXT, "dup2");
+	g_real.dup3_fn = dlsym(RTLD_NEXT, "dup3");
 	g_real.fcntl_fn = dlsym(RTLD_NEXT, "fcntl");
 	g_real.fstat_fn = dlsym(RTLD_NEXT, "fstat");
 	g_real.stat_fn = dlsym(RTLD_NEXT, "stat");
@@ -258,7 +262,28 @@ int dup(int oldfd)
 	resolve_real_syms();
 	if (panthor_emu_is_panthor_fd(oldfd))
 		return panthor_emu_dup_drm(oldfd);
-	return g_real.dup_fn(oldfd);
+	int newfd = g_real.dup_fn(oldfd);
+	if (newfd >= 0)
+		ukshim_syncobj_notify_fd_dup(oldfd, newfd);
+	return newfd;
+}
+
+int dup2(int oldfd, int newfd)
+{
+	resolve_real_syms();
+	int r = g_real.dup2_fn(oldfd, newfd);
+	if (r >= 0 && oldfd != r)
+		ukshim_syncobj_notify_fd_dup(oldfd, r);
+	return r;
+}
+
+int dup3(int oldfd, int newfd, int flags)
+{
+	resolve_real_syms();
+	int r = g_real.dup3_fn ? g_real.dup3_fn(oldfd, newfd, flags) : -1;
+	if (r >= 0 && oldfd != r)
+		ukshim_syncobj_notify_fd_dup(oldfd, r);
+	return r;
 }
 
 int fcntl(int fd, int cmd, ...)
@@ -275,7 +300,10 @@ int fcntl(int fd, int cmd, ...)
 			return 0;
 		return 0;
 	}
-	return g_real.fcntl_fn(fd, cmd, arg);
+	int r = g_real.fcntl_fn(fd, cmd, arg);
+	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0)
+		ukshim_syncobj_notify_fd_dup(fd, r);
+	return r;
 }
 
 int fstat(int fd, struct stat *statbuf)
@@ -311,7 +339,7 @@ int ioctl(int fd, unsigned long request, ...)
 	int r = g_real.ioctl_fn(fd, request, arg);
 	/* memfd fallback FDs are host-coherent; emulate DMA_BUF_IOCTL_SYNC and
 	 * DMA_BUF_IOCTL_{EXPORT,IMPORT}_SYNC_FILE when host rejects memfd or emulated sync_file FDs. */
-	if (r < 0 && request == 0x40086200UL /* DMA_BUF_IOCTL_SYNC */ &&
+	if (r < 0 && _IOC_TYPE(request) == DMABUF_UAPI_IOCTL_BASE && _IOC_NR(request) == DMABUF_IOCTL_NR_SYNC &&
 	    (errno == ENOTTY || errno == EINVAL)) {
 		struct stat st_buf;
 		if (fstat(fd, &st_buf) == 0 && S_ISREG(st_buf.st_mode)) {
@@ -343,7 +371,7 @@ int ioctl(int fd, unsigned long request, ...)
 		errno = sret < 0 ? -sret : EINVAL;
 		return -1;
 	}
-	if (r < 0 && request == 0x40086203UL /* DMA_BUF_IOCTL_IMPORT_SYNC_FILE */ &&
+	if (r < 0 && _IOC_TYPE(request) == DMABUF_UAPI_IOCTL_BASE && _IOC_NR(request) == DMABUF_IOCTL_NR_IMPORT_SYNC_FILE &&
 	    arg != NULL && (errno == ENOTTY || errno == EINVAL)) {
 		const struct { uint32_t flags; int32_t fd; } *isf = arg;
 		int sret = panthor_emu_dmabuf_import_sync_file(fd, isf->flags, isf->fd);
@@ -492,7 +520,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 int drmGetCap(int fd, uint64_t capability, uint64_t *value)
 {
 	struct { uint64_t capability; uint64_t value; } req = { capability, 0 };
-	int r = ioctl(fd, _IOWR('d', 0x0c, req), &req); if (getenv("PANTHOR_EMU_DEBUG")) fprintf(stderr, "[preload] drmGetCap(fd=%d, cap=%llu) -> %d val=%llu\n", fd, (unsigned long long)capability, r, (unsigned long long)req.value);
+	int r = ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_GET_CAP, req), &req); if (getenv("PANTHOR_EMU_DEBUG")) fprintf(stderr, "[preload] drmGetCap(fd=%d, cap=%llu) -> %d val=%llu\n", fd, (unsigned long long)capability, r, (unsigned long long)req.value);
 	if (r == 0 && value)
 		*value = req.value;
 	return r;
@@ -501,13 +529,13 @@ int drmGetCap(int fd, uint64_t capability, uint64_t *value)
 int drmCloseBufferHandle(int fd, uint32_t handle)
 {
 	struct { uint32_t handle; uint32_t pad; } req = { handle, 0 };
-	return ioctl(fd, _IOW('d', 0x09, req), &req);
+	return ioctl(fd, _IOW('d', DRM_CORE_IOCTL_NR_GEM_CLOSE, req), &req);
 }
 
 int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
 {
 	struct { uint32_t handle; uint32_t flags; } req = { 0, flags };
-	int r = ioctl(fd, _IOWR('d', 0xbf, req), &req);
+	int r = ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_CREATE, req), &req);
 	if (r == 0 && handle)
 		*handle = req.handle;
 	return r;
@@ -516,7 +544,7 @@ int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
 int drmSyncobjDestroy(int fd, uint32_t handle)
 {
 	struct { uint32_t handle; uint32_t pad; } req = { handle, 0 };
-	return ioctl(fd, _IOWR('d', 0xc0, req), &req);
+	return ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_DESTROY, req), &req);
 }
 
 int drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t timeout_nsec,
@@ -536,7 +564,7 @@ int drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t time
 	req.timeout_nsec = timeout_nsec;
 	req.count_handles = num_handles;
 	req.flags = flags;
-	int r = ioctl(fd, _IOWR('d', 0xc3, req), &req);
+	int r = ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_WAIT, req), &req);
 	if (r == 0 && first_signaled)
 		*first_signaled = req.first_signaled;
 	return r;
@@ -561,7 +589,7 @@ int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned
 	req.timeout_nsec = timeout_nsec;
 	req.count_handles = num_handles;
 	req.flags = flags;
-	int r = ioctl(fd, _IOWR('d', 0xca, req), &req);
+	int r = ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_TIMELINE_WAIT, req), &req);
 	if (r == 0 && first_signaled)
 		*first_signaled = req.first_signaled;
 	return r;
@@ -572,7 +600,7 @@ int drmSyncobjReset(int fd, const uint32_t *handles, uint32_t handle_count)
 	struct { uint64_t handles; uint32_t count_handles; uint32_t pad; } req = {
 		(uintptr_t)handles, handle_count, 0
 	};
-	return ioctl(fd, _IOWR('d', 0xc4, req), &req);
+	return ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_RESET, req), &req);
 }
 
 int drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t handle_count)
@@ -580,7 +608,7 @@ int drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t handle_count)
 	struct { uint64_t handles; uint32_t count_handles; uint32_t pad; } req = {
 		(uintptr_t)handles, handle_count, 0
 	};
-	return ioctl(fd, _IOWR('d', 0xc5, req), &req);
+	return ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_SIGNAL, req), &req);
 }
 
 int drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points, uint32_t handle_count)
@@ -588,7 +616,7 @@ int drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points, 
 	struct { uint64_t handles; uint64_t points; uint32_t count_handles; uint32_t flags; } req = {
 		(uintptr_t)handles, (uintptr_t)points, handle_count, 0
 	};
-	return ioctl(fd, _IOWR('d', 0xcd, req), &req);
+	return ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_TIMELINE_SIGNAL, req), &req);
 }
 
 int drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points, uint32_t handle_count, uint32_t flags)
@@ -596,7 +624,7 @@ int drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points, uint32_t handl
 	struct { uint64_t handles; uint64_t points; uint32_t count_handles; uint32_t flags; } req = {
 		(uintptr_t)handles, (uintptr_t)points, handle_count, flags
 	};
-	return ioctl(fd, _IOWR('d', 0xcb, req), &req);
+	return ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_QUERY, req), &req);
 }
 
 int drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points, uint32_t handle_count)
@@ -615,13 +643,13 @@ int drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
 		uint32_t flags;
 		uint32_t pad;
 	} req = { src_handle, dst_handle, src_point, dst_point, flags, 0 };
-	return ioctl(fd, _IOWR('d', 0xcc, req), &req);
+	return ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_TRANSFER, req), &req);
 }
 
 int drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd)
 {
 	struct { uint32_t handle; uint32_t flags; int32_t fd; uint32_t pad; } req = { handle, 0, -1, 0 };
-	int r = ioctl(fd, _IOWR('d', 0xc1, req), &req);
+	int r = ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_HANDLE_TO_FD, req), &req);
 	if (r == 0 && obj_fd)
 		*obj_fd = req.fd;
 	return r;
@@ -630,7 +658,7 @@ int drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd)
 int drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle)
 {
 	struct { uint32_t handle; uint32_t flags; int32_t fd; uint32_t pad; } req = { 0, 0, obj_fd, 0 };
-	int r = ioctl(fd, _IOWR('d', 0xc2, req), &req);
+	int r = ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_FD_TO_HANDLE, req), &req);
 	if (r == 0 && handle)
 		*handle = req.handle;
 	return r;
@@ -641,7 +669,7 @@ int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
 	struct { uint32_t handle; uint32_t flags; int32_t fd; uint32_t pad; } req = {
 		handle, 1U /* DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE */, -1, 0
 	};
-	int r = ioctl(fd, _IOWR('d', 0xc1, req), &req);
+	int r = ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_HANDLE_TO_FD, req), &req);
 	if (r == 0 && sync_file_fd)
 		*sync_file_fd = req.fd;
 	return r;
@@ -652,13 +680,13 @@ int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
 	struct { uint32_t handle; uint32_t flags; int32_t fd; uint32_t pad; } req = {
 		handle, 1U /* DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE */, sync_file_fd, 0
 	};
-	return ioctl(fd, _IOWR('d', 0xc2, req), &req);
+	return ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_SYNCOBJ_FD_TO_HANDLE, req), &req);
 }
 
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
 {
 	struct { uint32_t handle; uint32_t flags; int32_t fd; } req = { handle, flags, -1 };
-	int r = ioctl(fd, _IOWR('d', 0x2d, req), &req);
+	int r = ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_PRIME_HANDLE_TO_FD, req), &req);
 	if (r == 0 && prime_fd)
 		*prime_fd = req.fd;
 	return r;
@@ -667,7 +695,7 @@ int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 {
 	struct { uint32_t handle; uint32_t flags; int32_t fd; } req = { 0, 0, prime_fd };
-	int r = ioctl(fd, _IOWR('d', 0x2e, req), &req);
+	int r = ioctl(fd, _IOWR('d', DRM_CORE_IOCTL_NR_PRIME_FD_TO_HANDLE, req), &req);
 	if (r == 0 && handle)
 		*handle = req.handle;
 	return r;

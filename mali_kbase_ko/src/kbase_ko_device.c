@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "kbase_ko_host_abi.h"
 #include "mali_emu_log.h"
+#include "generated/kbase_uapi_ioctls_gen.h"
 #include "mali_uapi_recorder.h"
 
 #include <errno.h>
@@ -33,7 +34,7 @@ void kbase_ko_get_cpu_gpu_timeinfo_from_upstream(void *kbdev_opaque,
 #include <gpu/arm/midgard/mali_kbase_mem_flags.h>
 #include <gpu/arm/midgard/csf/mali_kbase_csf_mem_flags.h>
 
-#define KBASE_MAX_ALLOCS 1024U
+#define KBASE_MAX_ALLOCS 8192U
 #define KBASE_MAX_GROUPS 32U
 #define KBASE_MAX_QUEUES 64U
 #define KBASE_MAX_KCPU   256U
@@ -635,13 +636,44 @@ static int handle_kcpu_enqueue_unlocked(struct kbase_ko_context *kctx,
 static enum mali_emu_log_cat classify_kbase_ioctl_cat(unsigned int nr)
 {
 	switch (nr) {
-	case 5: case 6: case 7: case 14: case 15: case 16: case 20: case 21: case 22: case 23: case 27: case 29: case 30: case 31: case 38: case 59: case 62:
+	case KBASE_IOCTL_NR_MEM_ALLOC:
+	case KBASE_IOCTL_NR_MEM_QUERY:
+	case KBASE_IOCTL_NR_MEM_FREE:
+	case KBASE_IOCTL_NR_MEM_JIT_INIT:
+	case KBASE_IOCTL_NR_MEM_SYNC:
+	case KBASE_IOCTL_NR_MEM_FIND_CPU_OFFSET:
+	case KBASE_IOCTL_NR_MEM_COMMIT:
+	case KBASE_IOCTL_NR_MEM_ALIAS:
+	case KBASE_IOCTL_NR_MEM_IMPORT:
+	case KBASE_IOCTL_NR_MEM_FLAGS_CHANGE:
+	case KBASE_IOCTL_NR_MEM_PROFILE_ADD:
+	case KBASE_IOCTL_NR_STICKY_RESOURCE_MAP:
+	case KBASE_IOCTL_NR_STICKY_RESOURCE_UNMAP:
+	case KBASE_IOCTL_NR_MEM_FIND_GPU_START_AND_OFFSET:
+	case KBASE_IOCTL_NR_MEM_EXEC_INIT:
+	case KBASE_IOCTL_NR_MEM_ALLOC_EX:
+	case KBASE_IOCTL_NR_CS_TILER_HEAP_SIZE:
 		return MALI_EMU_CAT_BO;
-	case 36: case 37: case 39: case 40: case 41: case 42: case 43: case 44: case 48: case 49: case 51: case 58:
+	case KBASE_IOCTL_NR_CS_QUEUE_REGISTER:
+	case KBASE_IOCTL_NR_CS_QUEUE_KICK:
+	case KBASE_IOCTL_NR_CS_QUEUE_BIND:
+	case KBASE_IOCTL_NR_CS_QUEUE_REGISTER_EX:
+	case KBASE_IOCTL_NR_CS_QUEUE_TERMINATE:
+	case KBASE_IOCTL_NR_CS_QUEUE_GROUP_CREATE_1_6:
+	case KBASE_IOCTL_NR_CS_QUEUE_GROUP_TERMINATE:
+	case KBASE_IOCTL_NR_CS_EVENT_SIGNAL:
+	case KBASE_IOCTL_NR_CS_TILER_HEAP_INIT:
+	case KBASE_IOCTL_NR_CS_TILER_HEAP_TERM:
+	case KBASE_IOCTL_NR_CS_GET_GLB_IFACE:
+	case KBASE_IOCTL_NR_CS_QUEUE_GROUP_CREATE_1_18:
+	case KBASE_IOCTL_NR_QUEUE_GROUP_CLEAR_FAULTS:
+	case KBASE_IOCTL_NR_CS_QUEUE_GROUP_CREATE:
 		return MALI_EMU_CAT_CSF;
-	case 45: case 46: case 47:
+	case KBASE_IOCTL_NR_KCPU_QUEUE_CREATE:
+	case KBASE_IOCTL_NR_KCPU_QUEUE_DELETE:
+	case KBASE_IOCTL_NR_KCPU_QUEUE_ENQUEUE:
 		return MALI_EMU_CAT_KCPU;
-	case 25:
+	case KBASE_IOCTL_NR_FENCE_VALIDATE:
 		return MALI_EMU_CAT_SYNCOBJ;
 	default:
 		return MALI_EMU_CAT_KBASE;
@@ -654,44 +686,44 @@ static void format_kbase_ioctl_params(unsigned int nr, const void *arg, char *bu
 	if (!arg)
 		return;
 	switch (nr) {
-	case 1: {
+	case KBASE_IOCTL_NR_SET_FLAGS: {
 		const struct kbase_ioctl_set_flags *sf = (const struct kbase_ioctl_set_flags *)arg;
 		snprintf(buf, cap, "create_flags=0x%x", sf->create_flags);
 		break;
 	}
-	case 3: {
+	case KBASE_IOCTL_NR_GET_GPUPROPS: {
 		const struct kbase_ioctl_get_gpuprops *gp = (const struct kbase_ioctl_get_gpuprops *)arg;
 		snprintf(buf, cap, "size=%u buf=0x%llx", gp->size, (unsigned long long)gp->buffer);
 		break;
 	}
-	case 5: {
+	case KBASE_IOCTL_NR_MEM_ALLOC: {
 		const union kbase_ioctl_mem_alloc *ma = (const union kbase_ioctl_mem_alloc *)arg;
 		snprintf(buf, cap, "va_pages=%llu commit=%llu flags=0x%llx",
 			 (unsigned long long)ma->in.va_pages, (unsigned long long)ma->in.commit_pages,
 			 (unsigned long long)ma->in.flags);
 		break;
 	}
-	case 7: {
+	case KBASE_IOCTL_NR_MEM_FREE: {
 		const struct kbase_ioctl_mem_free *mf = (const struct kbase_ioctl_mem_free *)arg;
 		snprintf(buf, cap, "gpu_addr=0x%llx", (unsigned long long)mf->gpu_addr);
 		break;
 	}
-	case 36: case 40: {
+	case KBASE_IOCTL_NR_CS_QUEUE_REGISTER: case KBASE_IOCTL_NR_CS_QUEUE_REGISTER_EX: {
 		const struct kbase_ioctl_cs_queue_register *qr = (const struct kbase_ioctl_cs_queue_register *)arg;
 		snprintf(buf, cap, "buf_va=0x%llx size=%u prio=%u", (unsigned long long)qr->buffer_gpu_addr, qr->buffer_size, qr->priority);
 		break;
 	}
-	case 37: {
+	case KBASE_IOCTL_NR_CS_QUEUE_KICK: {
 		const struct kbase_ioctl_cs_queue_kick *qk = (const struct kbase_ioctl_cs_queue_kick *)arg;
 		snprintf(buf, cap, "buf_va=0x%llx", (unsigned long long)qk->buffer_gpu_addr);
 		break;
 	}
-	case 39: {
+	case KBASE_IOCTL_NR_CS_QUEUE_BIND: {
 		const union kbase_ioctl_cs_queue_bind *qb = (const union kbase_ioctl_cs_queue_bind *)arg;
 		snprintf(buf, cap, "buf_va=0x%llx group=%u csi=%u", (unsigned long long)qb->in.buffer_gpu_addr, qb->in.group_handle, qb->in.csi_index);
 		break;
 	}
-	case 47: {
+	case KBASE_IOCTL_NR_KCPU_QUEUE_ENQUEUE: {
 		const struct kbase_ioctl_kcpu_queue_enqueue *ke = (const struct kbase_ioctl_kcpu_queue_enqueue *)arg;
 		snprintf(buf, cap, "id=%u nr_cmds=%u addr=0x%llx", ke->id, ke->nr_commands, (unsigned long long)ke->addr);
 		break;
@@ -945,11 +977,11 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		if (!ms || !find_alloc_by_va_unlocked(kctx, ms->gpu_va)) { ret = -EINVAL; break; }
 		break;
 	}
-	case 0x0e: /* KBASE_IOCTL_MEM_JIT_INIT */ {
+	case KBASE_IOCTL_NR_MEM_JIT_INIT: {
 		if (!arg) { ret = -EINVAL; break; }
 		break;
 	}
-	case 0x18: /* KBASE_IOCTL_STREAM_CREATE */ {
+	case KBASE_IOCTL_NR_STREAM_CREATE: {
 		const struct kbase_ioctl_stream_create *sc =
 			(const struct kbase_ioctl_stream_create *)arg;
 		if (!sc) { ret = -EINVAL; break; }

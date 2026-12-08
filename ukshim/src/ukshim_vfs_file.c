@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define UKSHIM_VFS_MAX_FDS 512U
@@ -38,7 +39,7 @@ static void ukshim_vfs_syncfile_signal_cb(struct dma_fence *fence, struct dma_fe
 		uint64_t one = 1;
 		ssize_t r = write(scb->dup_fd, &one, sizeof(one));
 		(void)r;
-		close(scb->dup_fd);
+		(void)syscall(SYS_close, scb->dup_fd);
 	}
 	free(scb);
 }
@@ -107,7 +108,7 @@ void fd_install(unsigned int fd, struct file *file)
 			ssize_t r = write((int)fd, &one, sizeof(one));
 			(void)r;
 		} else {
-			int dfd = dup((int)fd);
+			int dfd = (int)syscall(SYS_dup, (int)fd);
 			if (dfd >= 0) {
 				struct ukshim_vfs_syncfile_cb *scb =
 					(struct ukshim_vfs_syncfile_cb *)calloc(1, sizeof(*scb));
@@ -118,11 +119,11 @@ void fd_install(unsigned int fd, struct file *file)
 						uint64_t one = 1;
 						ssize_t r = write(dfd, &one, sizeof(one));
 						(void)r;
-						close(dfd);
+						(void)syscall(SYS_close, dfd);
 						free(scb);
 					}
 				} else {
-					close(dfd);
+					(void)syscall(SYS_close, dfd);
 				}
 			}
 		}
@@ -197,4 +198,44 @@ void ukshim_vfs_notify_fd_closed(int fd)
 	pthread_mutex_unlock(&g_vfs_lock);
 	if (filp)
 		fput(filp);
+}
+
+void ukshim_vfs_notify_fd_dup(int oldfd, int newfd)
+{
+	if (oldfd < 0 || newfd < 0 || oldfd == newfd)
+		return;
+	struct file *replaced = NULL;
+	pthread_mutex_lock(&g_vfs_lock);
+	int src_idx = -1;
+	int dst_idx = -1;
+	int free_idx = -1;
+	for (u32 i = 0; i < UKSHIM_VFS_MAX_FDS; i++) {
+		if (g_vfs_slots[i].active) {
+			if (g_vfs_slots[i].fd == oldfd)
+				src_idx = (int)i;
+			if (g_vfs_slots[i].fd == newfd)
+				dst_idx = (int)i;
+		} else if (free_idx < 0) {
+			free_idx = (int)i;
+		}
+	}
+	if (dst_idx >= 0) {
+		replaced = g_vfs_slots[dst_idx].file;
+		g_vfs_slots[dst_idx].active = false;
+		g_vfs_slots[dst_idx].file = NULL;
+		g_vfs_slots[dst_idx].is_sync_file = false;
+		if (free_idx < 0)
+			free_idx = dst_idx;
+	}
+	if (src_idx >= 0 && g_vfs_slots[src_idx].file && free_idx >= 0) {
+		struct file *filp = g_vfs_slots[src_idx].file;
+		atomic_inc(&filp->f_count);
+		g_vfs_slots[free_idx].active = true;
+		g_vfs_slots[free_idx].fd = newfd;
+		g_vfs_slots[free_idx].file = filp;
+		g_vfs_slots[free_idx].is_sync_file = g_vfs_slots[src_idx].is_sync_file;
+	}
+	pthread_mutex_unlock(&g_vfs_lock);
+	if (replaced)
+		fput(replaced);
 }

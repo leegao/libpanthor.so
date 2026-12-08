@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "mali_uapi_recorder.h"
+#include "generated/panthor_uapi_ioctls_gen.h"
+#include "generated/kbase_uapi_ioctls_gen.h"
 #include "mali_emu_log.h"
 
 #include <errno.h>
@@ -233,7 +235,7 @@ static void fr_chase_extra_locked(uint16_t backend, uint32_t nr, const void *arg
 	if (!arg)
 		return;
 	if (backend == MALI_UAPI_BACKEND_PANTHOR) {
-		if (nr == 0x43U) { /* DRM_IOCTL_PANTHOR_VM_BIND */
+		if (nr == PANTHOR_IOCTL_NR_VM_BIND) {
 			const struct fr_panthor_vm_bind_args *vb =
 				(const struct fr_panthor_vm_bind_args *)arg;
 			if (vb->ops.array && vb->ops.count > 0 && vb->ops.stride > 0) {
@@ -243,7 +245,7 @@ static void fr_chase_extra_locked(uint16_t backend, uint32_t nr, const void *arg
 						     (const void *)(uintptr_t)vb->ops.array,
 						     bytes, extra_off, extra_len);
 			}
-		} else if (nr == 0x49U) { /* DRM_IOCTL_PANTHOR_GROUP_SUBMIT */
+		} else if (nr == PANTHOR_IOCTL_NR_GROUP_SUBMIT) {
 			const struct fr_panthor_group_submit_args *gs =
 				(const struct fr_panthor_group_submit_args *)arg;
 			if (gs->queue_submits.array && gs->queue_submits.count > 0 &&
@@ -268,7 +270,7 @@ static void fr_chase_extra_locked(uint16_t backend, uint32_t nr, const void *arg
 			}
 		}
 	} else if (backend == MALI_UAPI_BACKEND_KBASE) {
-		if (nr == 47U) { /* KBASE_IOCTL_KCPU_QUEUE_ENQUEUE */
+		if (nr == KBASE_IOCTL_NR_KCPU_QUEUE_ENQUEUE) {
 			const struct fr_kbase_kcpu_enqueue *ke =
 				(const struct fr_kbase_kcpu_enqueue *)arg;
 			if (ke->addr && ke->nr_commands > 0) {
