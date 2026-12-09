@@ -29,7 +29,12 @@ int main()
 	/* 2. MEM_EXEC_INIT (valid & zero-pages rejection) */
 	struct kbase_ioctl_mem_exec_init ei {};
 	ei.va_pages = 512;
+#if BASE_UK_VERSION_MINOR >= 31
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_EXEC_INIT, &ei) == 0);
+#else
+	/* VX504X08X (UAPI 1.30) pre-initializes EXEC_VA_ZONE on CSF and returns -EPERM. */
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_EXEC_INIT, &ei) == -EPERM);
+#endif
 
 	ei.va_pages = 0;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_EXEC_INIT, &ei) == -EINVAL);

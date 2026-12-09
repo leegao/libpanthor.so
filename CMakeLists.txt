@@ -92,6 +92,7 @@ target_include_directories(test_m10_syncfile_kbase_direct PRIVATE
     ${CMAKE_SOURCE_DIR}/src
     ${PANTHOR_KO_DIR}/include
     ${PANTHOR_KO_DIR}/shim_include
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
     ${MALI_KBASE_KO_DIR}/include
     ${CSF_EMU_DIR}
 )
@@ -129,7 +130,8 @@ foreach(t IN ITEMS
 )
     add_executable(${t} tests/uapi_coverage/${t}.cpp)
     target_include_directories(${t} PRIVATE
-        ${MALI_KBASE_KO_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
+    ${MALI_KBASE_KO_DIR}/include
         ${MALI_KBASE_KO_DIR}/upstream/include/uapi
     )
     target_link_libraries(${t} PRIVATE mali_kbase_ko)
@@ -183,7 +185,8 @@ foreach(t IN ITEMS
 )
     add_executable(${t} tests/uapi_coverage/mali_kbase_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE
-        ${MALI_KBASE_KO_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
+    ${MALI_KBASE_KO_DIR}/include
         ${MALI_KBASE_KO_DIR}/upstream/include/uapi
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/uapi_coverage/mali_kbase_cts
     )
@@ -198,6 +201,7 @@ add_executable(test_v19_watch_va_cqs tests/test_v19_watch_va_cqs.cpp)
 target_include_directories(test_v19_watch_va_cqs PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CSF_EMU_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
     ${MALI_KBASE_KO_DIR}/include
     ${MALI_KBASE_KO_DIR}/upstream/include/uapi
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/uapi_coverage/mali_kbase_cts
@@ -230,6 +234,7 @@ target_include_directories(test_v21_vkcts_regressions PRIVATE
     ${PANTHOR_KO_DIR}/include
     ${PANTHOR_UPSTREAM_DIR}/include/uapi
     ${PANTHOR_KO_DIR}/shim_include
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
     ${MALI_KBASE_KO_DIR}/include
     ${MALI_KBASE_KO_DIR}/upstream/include/uapi
 )
@@ -241,6 +246,7 @@ add_test(NAME test_v21_vkcts_regressions COMMAND test_v21_vkcts_regressions)
 
 add_executable(test_v22_kbase_preload_dup_and_stress tests/test_v22_kbase_preload_dup_and_stress.cpp)
 target_include_directories(test_v22_kbase_preload_dup_and_stress PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
     ${MALI_KBASE_KO_DIR}/include
     ${MALI_KBASE_KO_DIR}/upstream/include/uapi
 )
@@ -254,6 +260,7 @@ add_test(NAME test_v22_kbase_preload_dup_and_stress COMMAND test_v22_kbase_prelo
 add_executable(test_v23_kbase_extmem_sync_and_mmu_fault tests/test_v23_kbase_extmem_sync_and_mmu_fault.cpp)
 target_include_directories(test_v23_kbase_extmem_sync_and_mmu_fault PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
     ${MALI_KBASE_KO_DIR}/include
     ${MALI_KBASE_KO_DIR}/upstream/include/uapi
 )

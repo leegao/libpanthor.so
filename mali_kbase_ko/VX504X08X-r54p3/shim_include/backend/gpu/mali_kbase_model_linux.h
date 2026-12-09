@@ -1,4 +1,0 @@
-#ifndef _KBASE_SHIM_BACKEND_GPU_MALI_KBASE_MODEL_LINUX_H_
-#define _KBASE_SHIM_BACKEND_GPU_MALI_KBASE_MODEL_LINUX_H_
-#include <mali_kbase.h>
-#endif

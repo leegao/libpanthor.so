@@ -81,7 +81,12 @@ int main()
 
 	struct kbase_ioctl_mem_exec_init ei {};
 	ei.va_pages = 256;
+#if BASE_UK_VERSION_MINOR >= 31
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_EXEC_INIT, &ei) == 0);
+#else
+	/* VX504X08X (UAPI 1.30) pre-initializes EXEC_VA_ZONE on CSF and returns -EPERM. */
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_EXEC_INIT, &ei) == -EPERM);
+#endif
 
 	/* 3. MEM_ALLOC + mmap + MEM_QUERY + MEM_COMMIT + MEM_FLAGS_CHANGE + MEM_SYNC + FIND_GPU_START_AND_OFFSET */
 	union kbase_ioctl_mem_alloc ma {};

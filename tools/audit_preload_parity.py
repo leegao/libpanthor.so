@@ -4,7 +4,7 @@
 Checks both dynamic symbol exports (via `nm -D --defined-only`) and source-level
 fd-duplication / fd-close notification invariants across:
   - build/libpanthor_emu.so             (panthor_ko/src/panthor_emu_preload.c)
-  - build/mali_kbase_ko/libmali_kbase_emu.so (mali_kbase_ko/AX504X08X-r54p3/src/kbase_emu_preload.c)
+  - build/mali_kbase_ko/libmali_kbase_emu.so (mali_kbase_ko/src/kbase_emu_preload.c)
 """
 
 from __future__ import annotations
@@ -155,7 +155,7 @@ def main() -> int:
     panthor_so = args.build_dir / "libpanthor_emu.so"
     kbase_so = args.build_dir / "mali_kbase_ko/libmali_kbase_emu.so"
     panthor_src = args.repo_root / "panthor_ko/src/panthor_emu_preload.c"
-    kbase_src = args.repo_root / "mali_kbase_ko/AX504X08X-r54p3/src/kbase_emu_preload.c"
+    kbase_src = args.repo_root / "mali_kbase_ko/src/kbase_emu_preload.c"
 
     errors: List[str] = []
     errors.extend(
