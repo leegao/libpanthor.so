@@ -286,31 +286,39 @@ def setup_panthor_upstream(
     return True
 
 
+KBASE_UPSTREAM_VARIANTS = (
+    ("AX504X08X-r54p3", "AX504X08X-SW-99002-r54p3-00eac0.tar.gz"),
+    ("VX504X08X-r54p3", "VX504X08X-SW-99002-r54p3-01eac0.tar.gz"),
+)
+
+
 def setup_kbase_upstream(
     repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
 ) -> bool:
     del prebuilts
-    candidates = [
-        predownloaded / "AX504X08X-SW-99002-r54p3-00eac0.tar.gz",
-    ]
-    archive = next((p for p in candidates if p.is_file()), None)
-    if not archive:
-        print(f"[skip] kbase_upstream: archive not found in {predownloaded}")
-        return False
-    manifest = repo_root / "mali_kbase_ko" / "AX504X08X-r54p3" / "upstream_files.txt"
-    dst = repo_root / "mali_kbase_ko" / "AX504X08X-r54p3" / "upstream"
-    count = extract_manifest_from_archive(
-        archive=archive,
-        manifest_path=manifest,
-        dest_dir=dst,
-        strip_prefixes=(
-            "mali_kbase_r54p3/driver/product/kernel/",
-            "driver/product/kernel/",
-        ),
-        clean=clean,
-    )
-    print(f"[ok]   kbase_upstream -> {dst} ({count} files from {archive.name})")
-    return True
+    any_ok = True
+    for variant, archive_name in KBASE_UPSTREAM_VARIANTS:
+        archive = predownloaded / archive_name
+        manifest = repo_root / "mali_kbase_ko" / variant / "upstream_files.txt"
+        dst = repo_root / "mali_kbase_ko" / variant / "upstream"
+        if not manifest.is_file():
+            continue
+        if not archive.is_file():
+            print(f"[skip] kbase_upstream ({variant}): {archive.name} not found in {predownloaded}")
+            any_ok = False
+            continue
+        count = extract_manifest_from_archive(
+            archive=archive,
+            manifest_path=manifest,
+            dest_dir=dst,
+            strip_prefixes=(
+                "mali_kbase_r54p3/driver/product/kernel/",
+                "driver/product/kernel/",
+            ),
+            clean=clean,
+        )
+        print(f"[ok]   kbase_upstream ({variant}) -> {dst} ({count} files from {archive.name})")
+    return any_ok
 
 
 def main() -> int:

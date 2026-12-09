@@ -203,8 +203,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--kbase-variant",
-        default="AX504X08X-r54p3",
-        help="Versioned directory under mali_kbase_ko/ (default: AX504X08X-r54p3)",
+        default="all",
+        help="Versioned directory under mali_kbase_ko/ or 'all' (default: all)",
     )
     parser.add_argument(
         "--only",
@@ -243,18 +243,30 @@ def main() -> int:
             panthor_archive,
             ("kernel-drm-next/", "panthor-drm-next/"),
         ))
+    kbase_variants = (
+        ("AX504X08X-r54p3", "AX504X08X-SW-99002-r54p3-00eac0.tar.gz"),
+        ("VX504X08X-r54p3", "VX504X08X-SW-99002-r54p3-01eac0.tar.gz"),
+    )
     if args.only in ("all", "kbase"):
-        kbase_root = repo_root / "mali_kbase_ko" / args.kbase_variant
-        targets.append((
-            f"mali_kbase_ko/{args.kbase_variant}",
-            kbase_root / "upstream",
-            kbase_root / "upstream_files.txt",
-            kbase_archive,
-            (
-                "mali_kbase_r54p3/driver/product/kernel/",
-                "driver/product/kernel/",
-            ),
-        ))
+        for variant, default_archive in kbase_variants:
+            if args.kbase_variant != "all" and args.kbase_variant != variant:
+                continue
+            kbase_root = repo_root / "mali_kbase_ko" / variant
+            arch = (
+                args.kbase_archive
+                if (args.kbase_archive and args.kbase_variant == variant)
+                else (repo_root / "predownloaded" / default_archive)
+            ).resolve()
+            targets.append((
+                f"mali_kbase_ko/{variant}",
+                kbase_root / "upstream",
+                kbase_root / "upstream_files.txt",
+                arch,
+                (
+                    "mali_kbase_r54p3/driver/product/kernel/",
+                    "driver/product/kernel/",
+                ),
+            ))
 
     results: List[TreeAuditResult] = []
     for name, up_dir, manifest_path, apath, prefixes in targets:

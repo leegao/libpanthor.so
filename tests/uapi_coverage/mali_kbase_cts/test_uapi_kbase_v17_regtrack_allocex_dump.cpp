@@ -34,7 +34,8 @@ int main()
 	}
 
 	/* 2. KBASE_IOCTL_MEM_ALLOC_EX r54p3 validation */
-	/* 2a. Non-zero extra[] rejected with -EINVAL */
+#if BASE_UK_VERSION_MINOR >= 31
+	/* 2a. Non-zero extra[] rejected with -EINVAL (AX r54p3 UAPI 1.38+) */
 	{
 		union kbase_ioctl_mem_alloc_ex ex {};
 		ex.in.va_pages = 1;
@@ -43,6 +44,7 @@ int main()
 		ex.in.extra[0] = 0xDEADBEEFULL;
 		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC_EX, &ex) == -EINVAL);
 	}
+#endif
 	/* 2b. fixed_address != 0 without BASE_MEM_FIXED rejected with -EINVAL */
 	{
 		union kbase_ioctl_mem_alloc_ex ex {};

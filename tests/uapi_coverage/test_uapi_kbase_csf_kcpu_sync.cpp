@@ -127,10 +127,12 @@ int main()
 	thi.in.target_in_flight = 1;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_INIT, &thi) == 0);
 
+#ifdef KBASE_IOCTL_CS_TILER_HEAP_SIZE
 	union kbase_ioctl_cs_tiler_heap_size ths {};
 	ths.in.heap_ptr = thi.out.gpu_heap_va;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_SIZE, &ths) == 0);
 	CHECK(ths.out.size == 2 * 128 * 1024);
+#endif
 
 	struct kbase_ioctl_cs_tiler_heap_term tht { thi.out.gpu_heap_va };
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_TERM, &tht) == 0);

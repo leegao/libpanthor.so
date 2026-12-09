@@ -97,13 +97,21 @@ int main()
 
 	/* MEM_SYNC: valid & unknown VA rejection */
 	struct kbase_ioctl_mem_sync ms {};
+#if BASE_UK_VERSION_MINOR >= 31
 	ms.gpu_va = gpu_va;
+#else
+	ms.handle = gpu_va;
+#endif
 	ms.user_addr = gpu_va;
 	ms.size = 4096;
 	ms.type = 1;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_SYNC, &ms) == 0);
 
+#if BASE_UK_VERSION_MINOR >= 31
 	ms.gpu_va = 0xDEADBEEF000ULL;
+#else
+	ms.handle = 0xDEADBEEF000ULL;
+#endif
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_SYNC, &ms) == -EINVAL);
 
 	CTS_CHECK(kbase_ko_munmap(sess.ctx(), ptr, 8 * 4096) == 0);

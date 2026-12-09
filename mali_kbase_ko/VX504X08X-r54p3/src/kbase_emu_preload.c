@@ -1,0 +1,678 @@
+#define _GNU_SOURCE
+#include "kbase_ko_host_abi.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+#define KBASE_FD_BASE 10000
+#define KBASE_MAX_FDS 64
+
+extern void ukshim_vfs_notify_fd_closed(int fd) __attribute__((weak));
+extern void ukshim_vfs_notify_fd_dup(int oldfd, int newfd) __attribute__((weak));
+
+struct kbase_fd_ref {
+	struct kbase_ko_context *ctx;
+	int refcount;
+};
+
+static pthread_mutex_t g_preload_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct kbase_ko_device *g_dev = NULL;
+static struct kbase_fd_ref *g_fds[KBASE_MAX_FDS];
+
+static bool is_mali_path(const char *path)
+{
+	if (!path)
+		return false;
+	return strcmp(path, "/dev/mali0") == 0 || strcmp(path, "/dev/mali") == 0;
+}
+
+static bool is_mali_fd_num(int fd)
+{
+	return fd >= KBASE_FD_BASE && fd < KBASE_FD_BASE + KBASE_MAX_FDS;
+}
+
+static struct kbase_ko_context *fd_to_ctx(int fd)
+{
+	if (!is_mali_fd_num(fd))
+		return NULL;
+	pthread_mutex_lock(&g_preload_lock);
+	struct kbase_fd_ref *r = g_fds[fd - KBASE_FD_BASE];
+	struct kbase_ko_context *c = r ? r->ctx : NULL;
+	pthread_mutex_unlock(&g_preload_lock);
+	return c;
+}
+
+static int alloc_mali_fd(void)
+{
+	pthread_mutex_lock(&g_preload_lock);
+	if (!g_dev)
+		g_dev = kbase_ko_device_create(NULL);
+	int slot = -1;
+	for (int i = 0; i < KBASE_MAX_FDS; i++) {
+		if (!g_fds[i]) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0 || !g_dev) {
+		pthread_mutex_unlock(&g_preload_lock);
+		errno = EMFILE;
+		return -1;
+	}
+	struct kbase_ko_context *ctx = kbase_ko_open(g_dev);
+	struct kbase_fd_ref *ref = ctx ? (struct kbase_fd_ref *)calloc(1, sizeof(*ref)) : NULL;
+	if (!ctx || !ref) {
+		if (ctx)
+			kbase_ko_close(ctx);
+		free(ref);
+		pthread_mutex_unlock(&g_preload_lock);
+		errno = ENOMEM;
+		return -1;
+	}
+	ref->ctx = ctx;
+	ref->refcount = 1;
+	g_fds[slot] = ref;
+	pthread_mutex_unlock(&g_preload_lock);
+	if (getenv("KBASE_EMU_DEBUG"))
+		fprintf(stderr, "[mali_kbase_emu] open(/dev/mali0) -> %d\n", KBASE_FD_BASE + slot);
+	return KBASE_FD_BASE + slot;
+}
+
+static int dup_mali_fd(int oldfd, int target_fd)
+{
+	if (!is_mali_fd_num(oldfd)) {
+		errno = EBADF;
+		return -1;
+	}
+	struct kbase_ko_context *to_close = NULL;
+	pthread_mutex_lock(&g_preload_lock);
+	struct kbase_fd_ref *src = g_fds[oldfd - KBASE_FD_BASE];
+	if (!src) {
+		pthread_mutex_unlock(&g_preload_lock);
+		errno = EBADF;
+		return -1;
+	}
+	if (target_fd == oldfd) {
+		pthread_mutex_unlock(&g_preload_lock);
+		return target_fd;
+	}
+	int dst_slot = -1;
+	if (target_fd >= 0) {
+		if (!is_mali_fd_num(target_fd)) {
+			pthread_mutex_unlock(&g_preload_lock);
+			errno = EBADF;
+			return -1;
+		}
+		dst_slot = target_fd - KBASE_FD_BASE;
+		struct kbase_fd_ref *old_dst = g_fds[dst_slot];
+		if (old_dst) {
+			old_dst->refcount--;
+			if (old_dst->refcount <= 0) {
+				to_close = old_dst->ctx;
+				free(old_dst);
+			}
+			g_fds[dst_slot] = NULL;
+		}
+	} else {
+		for (int i = 0; i < KBASE_MAX_FDS; i++) {
+			if (!g_fds[i]) {
+				dst_slot = i;
+				break;
+			}
+		}
+		if (dst_slot < 0) {
+			pthread_mutex_unlock(&g_preload_lock);
+			errno = EMFILE;
+			return -1;
+		}
+	}
+	src->refcount++;
+	g_fds[dst_slot] = src;
+	pthread_mutex_unlock(&g_preload_lock);
+	if (to_close)
+		kbase_ko_close(to_close);
+	return KBASE_FD_BASE + dst_slot;
+}
+
+int open(const char *pathname, int flags, ...)
+{
+	mode_t mode = 0;
+	if (flags & O_CREAT) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = (mode_t)va_arg(ap, int);
+		va_end(ap);
+	}
+	if (is_mali_path(pathname))
+		return alloc_mali_fd();
+	static int (*real_open)(const char *, int, ...) = NULL;
+	if (!real_open)
+		real_open = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+	return (flags & O_CREAT) ? real_open(pathname, flags, mode) : real_open(pathname, flags);
+}
+
+int open64(const char *pathname, int flags, ...)
+{
+	mode_t mode = 0;
+	if (flags & O_CREAT) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = (mode_t)va_arg(ap, int);
+		va_end(ap);
+	}
+	if (is_mali_path(pathname))
+		return alloc_mali_fd();
+	static int (*real_open64)(const char *, int, ...) = NULL;
+	if (!real_open64)
+		real_open64 = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64");
+	return (flags & O_CREAT) ? real_open64(pathname, flags, mode) : real_open64(pathname, flags);
+}
+
+int openat(int dirfd, const char *pathname, int flags, ...)
+{
+	mode_t mode = 0;
+	if (flags & O_CREAT) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = (mode_t)va_arg(ap, int);
+		va_end(ap);
+	}
+	if (is_mali_path(pathname))
+		return alloc_mali_fd();
+	static int (*real_openat)(int, const char *, int, ...) = NULL;
+	if (!real_openat)
+		real_openat = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat");
+	return (flags & O_CREAT) ? real_openat(dirfd, pathname, flags, mode)
+				 : real_openat(dirfd, pathname, flags);
+}
+
+int openat64(int dirfd, const char *pathname, int flags, ...)
+{
+	mode_t mode = 0;
+	if (flags & O_CREAT) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = (mode_t)va_arg(ap, int);
+		va_end(ap);
+	}
+	if (is_mali_path(pathname))
+		return alloc_mali_fd();
+	static int (*real_openat64)(int, const char *, int, ...) = NULL;
+	if (!real_openat64)
+		real_openat64 = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64");
+	if (!real_openat64)
+		real_openat64 = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat");
+	return (flags & O_CREAT) ? real_openat64(dirfd, pathname, flags, mode)
+				 : real_openat64(dirfd, pathname, flags);
+}
+
+int close(int fd)
+{
+	if (is_mali_fd_num(fd)) {
+		struct kbase_ko_context *to_close = NULL;
+		pthread_mutex_lock(&g_preload_lock);
+		struct kbase_fd_ref *ref = g_fds[fd - KBASE_FD_BASE];
+		g_fds[fd - KBASE_FD_BASE] = NULL;
+		if (ref) {
+			ref->refcount--;
+			if (ref->refcount <= 0) {
+				to_close = ref->ctx;
+				free(ref);
+			}
+		}
+		pthread_mutex_unlock(&g_preload_lock);
+		if (to_close)
+			kbase_ko_close(to_close);
+		return 0;
+	}
+	if (ukshim_vfs_notify_fd_closed)
+		ukshim_vfs_notify_fd_closed(fd);
+	static int (*real_close)(int) = NULL;
+	if (!real_close)
+		real_close = (int (*)(int))dlsym(RTLD_NEXT, "close");
+	return real_close(fd);
+}
+
+int dup(int oldfd)
+{
+	if (is_mali_fd_num(oldfd))
+		return dup_mali_fd(oldfd, -1);
+	static int (*real_dup)(int) = NULL;
+	if (!real_dup)
+		real_dup = (int (*)(int))dlsym(RTLD_NEXT, "dup");
+	int newfd = real_dup(oldfd);
+	if (newfd >= 0 && ukshim_vfs_notify_fd_dup)
+		ukshim_vfs_notify_fd_dup(oldfd, newfd);
+	return newfd;
+}
+
+int dup2(int oldfd, int newfd)
+{
+	if (is_mali_fd_num(oldfd))
+		return dup_mali_fd(oldfd, newfd);
+	static int (*real_dup2)(int, int) = NULL;
+	if (!real_dup2)
+		real_dup2 = (int (*)(int, int))dlsym(RTLD_NEXT, "dup2");
+	int r = real_dup2(oldfd, newfd);
+	if (r >= 0 && oldfd != r && ukshim_vfs_notify_fd_dup)
+		ukshim_vfs_notify_fd_dup(oldfd, r);
+	return r;
+}
+
+int dup3(int oldfd, int newfd, int flags)
+{
+	if (is_mali_fd_num(oldfd)) {
+		if (oldfd == newfd) {
+			errno = EINVAL;
+			return -1;
+		}
+		return dup_mali_fd(oldfd, newfd);
+	}
+	static int (*real_dup3)(int, int, int) = NULL;
+	if (!real_dup3)
+		real_dup3 = (int (*)(int, int, int))dlsym(RTLD_NEXT, "dup3");
+	int r = real_dup3 ? real_dup3(oldfd, newfd, flags) : -1;
+	if (r >= 0 && oldfd != r && ukshim_vfs_notify_fd_dup)
+		ukshim_vfs_notify_fd_dup(oldfd, r);
+	return r;
+}
+
+int fcntl(int fd, int cmd, ...)
+{
+	va_list ap;
+	va_start(ap, cmd);
+	unsigned long arg = va_arg(ap, unsigned long);
+	va_end(ap);
+	if (is_mali_fd_num(fd)) {
+		if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
+			return dup_mali_fd(fd, -1);
+		if (cmd == F_GETFD || cmd == F_GETFL)
+			return 0;
+		return 0;
+	}
+	static int (*real_fcntl)(int, int, ...) = NULL;
+	if (!real_fcntl)
+		real_fcntl = (int (*)(int, int, ...))dlsym(RTLD_NEXT, "fcntl");
+	int r = real_fcntl(fd, cmd, arg);
+	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0 && ukshim_vfs_notify_fd_dup)
+		ukshim_vfs_notify_fd_dup(fd, r);
+	return r;
+}
+
+int fcntl64(int fd, int cmd, ...)
+{
+	va_list ap;
+	va_start(ap, cmd);
+	unsigned long arg = va_arg(ap, unsigned long);
+	va_end(ap);
+	if (is_mali_fd_num(fd)) {
+		if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
+			return dup_mali_fd(fd, -1);
+		if (cmd == F_GETFD || cmd == F_GETFL)
+			return 0;
+		return 0;
+	}
+	static int (*real_fcntl64)(int, int, ...) = NULL;
+	if (!real_fcntl64)
+		real_fcntl64 = (int (*)(int, int, ...))dlsym(RTLD_NEXT, "fcntl64");
+	if (!real_fcntl64)
+		real_fcntl64 = (int (*)(int, int, ...))dlsym(RTLD_NEXT, "fcntl");
+	int r = real_fcntl64(fd, cmd, arg);
+	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0 && ukshim_vfs_notify_fd_dup)
+		ukshim_vfs_notify_fd_dup(fd, r);
+	return r;
+}
+
+int ioctl(int fd, unsigned long request, ...)
+{
+	va_list ap;
+	va_start(ap, request);
+	void *arg = va_arg(ap, void *);
+	va_end(ap);
+
+	struct kbase_ko_context *c = fd_to_ctx(fd);
+	if (c) {
+		int rc = kbase_ko_ioctl(c, request, arg);
+		if (getenv("KBASE_EMU_DEBUG"))
+			fprintf(stderr, "[mali_kbase_emu] ioctl(fd=%d, req=0x%lx) -> %d\n", fd, request, rc);
+		if (rc < 0) {
+			errno = -rc;
+			return -1;
+		}
+		return rc;
+	}
+	static int (*real_ioctl)(int, unsigned long, ...) = NULL;
+	if (!real_ioctl)
+		real_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
+	int r = real_ioctl(fd, request, arg);
+	if (r < 0 && _IOC_TYPE(request) == 'b' && _IOC_NR(request) == 0 &&
+	    (errno == ENOTTY || errno == EINVAL)) {
+		struct stat st_buf;
+		if (fstat(fd, &st_buf) == 0 && S_ISREG(st_buf.st_mode)) {
+			errno = 0;
+			return 0;
+		}
+	}
+	return r;
+}
+
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+{
+	struct kbase_ko_context *c = fd_to_ctx(fd);
+	if (c) {
+		void *r = kbase_ko_mmap(c, addr, length, prot, flags, offset);
+		if (getenv("KBASE_EMU_DEBUG")) fprintf(stderr, "[mali_kbase_emu] mmap(fd=%d, len=%zu, off=0x%lx) -> %p\n", fd, length, (unsigned long)offset, r);
+		return r;
+	}
+	static void *(*real_mmap)(void *, size_t, int, int, int, off_t) = NULL;
+	if (!real_mmap)
+		real_mmap = (void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_NEXT, "mmap");
+	return real_mmap(addr, length, prot, flags, fd, offset);
+}
+
+void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off64_t offset)
+{
+	struct kbase_ko_context *c = fd_to_ctx(fd);
+	if (c)
+		return kbase_ko_mmap(c, addr, length, prot, flags, (off_t)offset);
+	static void *(*real_mmap64)(void *, size_t, int, int, int, off64_t) = NULL;
+	if (!real_mmap64)
+		real_mmap64 = (void *(*)(void *, size_t, int, int, int, off64_t))dlsym(RTLD_NEXT, "mmap64");
+	return real_mmap64(addr, length, prot, flags, fd, offset);
+}
+
+int munmap(void *addr, size_t length)
+{
+	pthread_mutex_lock(&g_preload_lock);
+	for (int i = 0; i < KBASE_MAX_FDS; i++) {
+		if (g_fds[i] && g_fds[i]->ctx) {
+			struct kbase_ko_context *c = g_fds[i]->ctx;
+			pthread_mutex_unlock(&g_preload_lock);
+			if (kbase_ko_munmap(c, addr, length) == 0)
+				return 0;
+			pthread_mutex_lock(&g_preload_lock);
+		}
+	}
+	pthread_mutex_unlock(&g_preload_lock);
+	static int (*real_munmap)(void *, size_t) = NULL;
+	if (!real_munmap)
+		real_munmap = (int (*)(void *, size_t))dlsym(RTLD_NEXT, "munmap");
+	return real_munmap(addr, length);
+}
+
+int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+	static int (*real_poll)(struct pollfd *, nfds_t, int) = NULL;
+	if (!real_poll)
+		real_poll = (int (*)(struct pollfd *, nfds_t, int))dlsym(RTLD_NEXT, "poll");
+	if (fds && nfds > 0 && nfds <= 32) {
+		struct pollfd tmp[32];
+		bool has_mali = false;
+		for (nfds_t i = 0; i < nfds; i++) {
+			tmp[i] = fds[i];
+			struct kbase_ko_context *c = fd_to_ctx(fds[i].fd);
+			if (c) {
+				int efd = kbase_ko_get_event_fd(c);
+				if (efd >= 0) {
+					tmp[i].fd = efd;
+					has_mali = true;
+				}
+			}
+		}
+		if (has_mali) {
+			int r = real_poll(tmp, nfds, timeout);
+			for (nfds_t i = 0; i < nfds; i++)
+				fds[i].revents = tmp[i].revents;
+			return r;
+		}
+	}
+	return real_poll(fds, nfds, timeout);
+}
+
+ssize_t read(int fd, void *buf, size_t count)
+{
+	struct kbase_ko_context *c = fd_to_ctx(fd);
+	if (c)
+		return kbase_ko_read_event(c, buf, count);
+	static ssize_t (*real_read)(int, void *, size_t) = NULL;
+	if (!real_read)
+		real_read = (ssize_t (*)(int, void *, size_t))dlsym(RTLD_NEXT, "read");
+	return real_read(fd, buf, count);
+}
+
+int fstat(int fd, struct stat *st)
+{
+	if (fd_to_ctx(fd)) {
+		memset(st, 0, sizeof(*st));
+		st->st_mode = S_IFCHR | 0666;
+		st->st_rdev = makedev(10, 128);
+		st->st_nlink = 1;
+		return 0;
+	}
+	static int (*real_fstat)(int, struct stat *) = NULL;
+	if (!real_fstat)
+		real_fstat = (int (*)(int, struct stat *))dlsym(RTLD_NEXT, "fstat");
+	return real_fstat(fd, st);
+}
+
+int fstat64(int fd, struct stat64 *st)
+{
+	if (fd_to_ctx(fd)) {
+		memset(st, 0, sizeof(*st));
+		st->st_mode = S_IFCHR | 0666;
+		st->st_rdev = makedev(10, 128);
+		st->st_nlink = 1;
+		return 0;
+	}
+	static int (*real_fstat64)(int, struct stat64 *) = NULL;
+	if (!real_fstat64)
+		real_fstat64 = (int (*)(int, struct stat64 *))dlsym(RTLD_NEXT, "fstat64");
+	if (!real_fstat64)
+		real_fstat64 = (int (*)(int, struct stat64 *))dlsym(RTLD_NEXT, "fstat");
+	return real_fstat64(fd, st);
+}
+
+int stat(const char *pathname, struct stat *st)
+{
+	if (is_mali_path(pathname)) {
+		memset(st, 0, sizeof(*st));
+		st->st_mode = S_IFCHR | 0666;
+		st->st_rdev = makedev(10, 128);
+		st->st_nlink = 1;
+		return 0;
+	}
+	static int (*real_stat)(const char *, struct stat *) = NULL;
+	if (!real_stat)
+		real_stat = (int (*)(const char *, struct stat *))dlsym(RTLD_NEXT, "stat");
+	return real_stat(pathname, st);
+}
+
+int stat64(const char *pathname, struct stat64 *st)
+{
+	if (is_mali_path(pathname)) {
+		memset(st, 0, sizeof(*st));
+		st->st_mode = S_IFCHR | 0666;
+		st->st_rdev = makedev(10, 128);
+		st->st_nlink = 1;
+		return 0;
+	}
+	static int (*real_stat64)(const char *, struct stat64 *) = NULL;
+	if (!real_stat64)
+		real_stat64 = (int (*)(const char *, struct stat64 *))dlsym(RTLD_NEXT, "stat64");
+	if (!real_stat64)
+		real_stat64 = (int (*)(const char *, struct stat64 *))dlsym(RTLD_NEXT, "stat");
+	return real_stat64(pathname, st);
+}
+
+int access(const char *pathname, int mode)
+{
+	if (is_mali_path(pathname))
+		return 0;
+	static int (*real_access)(const char *, int) = NULL;
+	if (!real_access)
+		real_access = (int (*)(const char *, int))dlsym(RTLD_NEXT, "access");
+	return real_access(pathname, mode);
+}
+
+/*
+ * ABI-compatible MaliKbaseBackendOps table (abi_version = 1, 160 bytes) for
+ * ARM DDK r54p3 kbase_direct Vulkan ICD (`libmali_google_r54p3_vulkan_icd_kbase_direct.so`).
+ * Exporting `mali_kbase_backend_default_ops` allows LD_PRELOAD=libmali_kbase_emu.so
+ * to route all lifted ARM64 libGLES_mali.so /dev/mali0 syscalls directly into our
+ * source-lifted r54p3 mali_kbase.ko driver instead of libmali_kbase_emu_stub.so.
+ */
+struct mali_kbase_backend_ops_abi_v1 {
+	unsigned int abi_version;
+	unsigned int pad;
+	const char *name;
+	int (*open_mali)(const char *path, int flags, unsigned int mode);
+	int (*close_mali)(int fd);
+	int (*ioctl_mali)(int fd, unsigned long req, void *arg);
+	void *(*mmap_mali)(void *addr, size_t len, int prot, int flags, int fd, off_t off);
+	int (*munmap_mali)(void *addr, size_t len);
+	int (*poll_mali)(struct pollfd *fds, nfds_t nfds, int timeout);
+	ssize_t (*read_mali)(int fd, void *buf, size_t count);
+	void *dmabuf_create;
+	void *dmabuf_alloc;
+	void *sync_wait;
+	void *sync_merge;
+	void *get_stats;
+	void *reset_stats;
+	int (*is_mali_fd)(int fd);
+	int (*fstat_mali)(int fd, struct stat *st);
+	int (*stat_mali)(const char *path, struct stat *st);
+	int (*access_mali)(const char *path, int mode);
+	void *reserved;
+};
+
+static int kbase_backend_open_cb(const char *path, int flags, unsigned int mode)
+{
+	(void)flags;
+	(void)mode;
+	if (!is_mali_path(path))
+		return open(path, flags, mode);
+	return alloc_mali_fd();
+}
+
+static int kbase_backend_close_cb(int fd)
+{
+	return close(fd);
+}
+
+static int kbase_backend_ioctl_cb(int fd, unsigned long req, void *arg)
+{
+	return ioctl(fd, req, arg);
+}
+
+static void *kbase_backend_mmap_cb(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+	return mmap(addr, len, prot, flags, fd, off);
+}
+
+static int kbase_backend_munmap_cb(void *addr, size_t len)
+{
+	return munmap(addr, len);
+}
+
+static int kbase_backend_poll_cb(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+	return poll(fds, nfds, timeout);
+}
+
+static ssize_t kbase_backend_read_cb(int fd, void *buf, size_t count)
+{
+	return read(fd, buf, count);
+}
+
+static int kbase_backend_is_mali_fd_cb(int fd)
+{
+	return fd_to_ctx(fd) != NULL ? 1 : 0;
+}
+
+static int kbase_backend_access_cb(const char *path, int mode)
+{
+	if (is_mali_path(path))
+		return 0;
+	return access(path, mode);
+}
+
+static const struct mali_kbase_backend_ops_abi_v1 g_kbase_emu_backend_ops = {
+	.abi_version = 1U,
+	.pad = 0U,
+	.name = "libmali_kbase_emu-lifted-r54p3",
+	.open_mali = kbase_backend_open_cb,
+	.close_mali = kbase_backend_close_cb,
+	.ioctl_mali = kbase_backend_ioctl_cb,
+	.mmap_mali = kbase_backend_mmap_cb,
+	.munmap_mali = kbase_backend_munmap_cb,
+	.poll_mali = kbase_backend_poll_cb,
+	.read_mali = kbase_backend_read_cb,
+	.dmabuf_create = NULL,
+	.dmabuf_alloc = NULL,
+	.sync_wait = NULL,
+	.sync_merge = NULL,
+	.get_stats = NULL,
+	.reset_stats = NULL,
+	.is_mali_fd = kbase_backend_is_mali_fd_cb,
+	/* Keep fstat_mali/stat_mali NULL: lifted AArch64 libGLES_mali.so passes a
+	 * 128-byte AArch64 struct stat (st_mode at +16) rather than x86-64's 144-byte
+	 * struct stat (st_mode at +24); leaving these NULL lets the ICD runtime use
+	 * its AArch64-layout stat marshaller while POSIX stat/fstat stay x86-64 ABI. */
+	.fstat_mali = NULL,
+	.stat_mali = NULL,
+	.access_mali = kbase_backend_access_cb,
+	.reserved = NULL,
+};
+
+const void *mali_kbase_backend_default_ops(void)
+{
+	return &g_kbase_emu_backend_ops;
+}
+
+int mali_kbase_backend_open(const char *path, int flags, unsigned int mode)
+{
+	return kbase_backend_open_cb(path, flags, mode);
+}
+
+int mali_kbase_backend_close(int fd)
+{
+	return kbase_backend_close_cb(fd);
+}
+
+int mali_kbase_backend_ioctl(int fd, unsigned long req, void *arg)
+{
+	return kbase_backend_ioctl_cb(fd, req, arg);
+}
+
+void *mali_kbase_backend_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+	return kbase_backend_mmap_cb(addr, len, prot, flags, fd, off);
+}
+
+int mali_kbase_backend_munmap(void *addr, size_t len)
+{
+	return kbase_backend_munmap_cb(addr, len);
+}
+
+int mali_kbase_backend_poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+	return kbase_backend_poll_cb(fds, nfds, timeout);
+}
+
+ssize_t mali_kbase_backend_read(int fd, void *buf, size_t count)
+{
+	return kbase_backend_read_cb(fd, buf, count);
+}

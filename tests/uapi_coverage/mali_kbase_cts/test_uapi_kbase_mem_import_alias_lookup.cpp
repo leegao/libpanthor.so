@@ -110,10 +110,18 @@ int main()
 	src_ptr[0] = 0xF00DCAFEU;
 
 	struct base_mem_aliasing_info ainfo[2] = {};
+#if BASE_UK_VERSION_MINOR >= 31
 	ainfo[0].gpu_va = src_va;
+#else
+	ainfo[0].handle.basep.handle = src_va;
+#endif
 	ainfo[0].offset = 0;
 	ainfo[0].length = 1;
+#if BASE_UK_VERSION_MINOR >= 31
 	ainfo[1].gpu_va = BASEP_MEM_WRITE_ALLOC_PAGES_HANDLE;
+#else
+	ainfo[1].handle.basep.handle = BASEP_MEM_WRITE_ALLOC_PAGES_HANDLE;
+#endif
 	ainfo[1].offset = 0;
 	ainfo[1].length = 1;
 

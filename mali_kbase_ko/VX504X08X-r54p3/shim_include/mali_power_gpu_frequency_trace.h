@@ -1,0 +1,4 @@
+#ifndef _KBASE_SHIM_MALI_POWER_GPU_FREQUENCY_TRACE_H_
+#define _KBASE_SHIM_MALI_POWER_GPU_FREQUENCY_TRACE_H_
+#include <trace/events/power_gpu_frequency.h>
+#endif

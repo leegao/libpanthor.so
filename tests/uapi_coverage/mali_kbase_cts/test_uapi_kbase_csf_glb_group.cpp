@@ -60,14 +60,16 @@ int main()
 	gc_118.in.priority = 1;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &gc_118) == 0);
 
+#ifdef KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35
 	union kbase_ioctl_cs_queue_group_create_1_35 gc_135 {};
 	gc_135.in.compute_mask = 0xF;
 	gc_135.in.cs_min = 1;
 	gc_135.in.priority = 1;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35, &gc_135) == 0);
+	CTS_CHECK(gc_118.out.group_uid != gc_135.out.group_uid);
+#endif
 
 	CTS_CHECK(gc_cur.out.group_uid != gc_16.out.group_uid);
-	CTS_CHECK(gc_118.out.group_uid != gc_135.out.group_uid);
 
 	/* 3. QUEUE_GROUP_CLEAR_FAULTS */
 	uint64_t dummy_q_va = 0x100000ULL;
@@ -78,9 +80,12 @@ int main()
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_QUEUE_GROUP_CLEAR_FAULTS, &cf) == -EFAULT);
 
 	/* 4. Terminate all 4 groups + double-terminate check */
-	uint8_t handles[4] = {
+	uint8_t handles[] = {
 		gc_cur.out.group_handle, gc_16.out.group_handle,
-		gc_118.out.group_handle, gc_135.out.group_handle
+		gc_118.out.group_handle,
+#ifdef KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_35
+		gc_135.out.group_handle,
+#endif
 	};
 	for (uint8_t h : handles) {
 		struct kbase_ioctl_cs_queue_group_term gt {};

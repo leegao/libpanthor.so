@@ -120,6 +120,7 @@ foreach(t IN ITEMS
     )
     target_link_libraries(${t} PRIVATE panthor_emu_core)
     add_test(NAME ${t} COMMAND ${t})
+    set_tests_properties(${t} PROPERTIES ENVIRONMENT "PANTHOR_EMU_FW_DIR=${CMAKE_CURRENT_SOURCE_DIR}/firmware")
 endforeach()
 
 foreach(t IN ITEMS
@@ -212,6 +213,7 @@ target_include_directories(test_v21_uapi_recorder_and_ioctls PRIVATE
     ${MALI_KBASE_KO_DIR}/upstream/include/uapi
 )
 target_compile_definitions(test_v21_uapi_recorder_and_ioctls PRIVATE
+    MALI_USE_CSF=1
     PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
 )
 target_link_libraries(test_v21_uapi_recorder_and_ioctls PRIVATE panthor_emu_core pthread)

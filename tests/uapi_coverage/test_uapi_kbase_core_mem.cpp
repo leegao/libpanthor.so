@@ -120,7 +120,11 @@ int main()
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FLAGS_CHANGE, &fc) == 0);
 
 	struct kbase_ioctl_mem_sync ms {};
+#if BASE_UK_VERSION_MINOR >= 31
 	ms.gpu_va = gpu_va;
+#else
+	ms.handle = gpu_va;
+#endif
 	ms.user_addr = gpu_va;
 	ms.size = 4096;
 	ms.type = 1;
@@ -151,7 +155,11 @@ int main()
 	close(mfd);
 
 	struct base_mem_aliasing_info ainfo {};
+#if BASE_UK_VERSION_MINOR >= 31
 	ainfo.gpu_va = gpu_va;
+#else
+	ainfo.handle.basep.handle = gpu_va;
+#endif
 	ainfo.offset = 0;
 	ainfo.length = 2;
 	union kbase_ioctl_mem_alias mal {};

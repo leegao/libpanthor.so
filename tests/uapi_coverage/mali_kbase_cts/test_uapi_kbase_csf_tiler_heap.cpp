@@ -36,11 +36,13 @@ int main()
 	CTS_CHECK(hi.out.gpu_heap_va != 0 && hi.out.first_chunk_va != 0);
 	CTS_CHECK(hi.out.gpu_heap_va != hi.out.first_chunk_va);
 
+#ifdef KBASE_IOCTL_CS_TILER_HEAP_SIZE
 	union kbase_ioctl_cs_tiler_heap_size hs {};
 	hs.in.heap_ptr = hi.out.gpu_heap_va;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_TILER_HEAP_SIZE, &hs) == 0);
 	CTS_CHECK(hs.out.size == 3ULL * 64ULL * 1024ULL);
 	CTS_CHECK(hs.out.peak_size >= hs.out.size);
+#endif
 
 	/* 2. Legacy CS_TILER_HEAP_INIT_1_13 */
 	union kbase_ioctl_cs_tiler_heap_init_1_13 hi13 {};
@@ -51,19 +53,23 @@ int main()
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_TILER_HEAP_INIT_1_13, &hi13) == 0);
 	CTS_CHECK(hi13.out.gpu_heap_va != 0 && hi13.out.gpu_heap_va != hi.out.gpu_heap_va);
 
+#ifdef KBASE_IOCTL_CS_TILER_HEAP_SIZE
 	hs = {};
 	hs.in.heap_ptr = hi13.out.gpu_heap_va;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_TILER_HEAP_SIZE, &hs) == 0);
 	CTS_CHECK(hs.out.size == 64ULL * 1024ULL);
+#endif
 
 	/* 3. Terminate both heaps + double-term & post-term size check */
 	struct kbase_ioctl_cs_tiler_heap_term ht { hi.out.gpu_heap_va };
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_TILER_HEAP_TERM, &ht) == 0);
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_TILER_HEAP_TERM, &ht) == -EINVAL);
 
+#ifdef KBASE_IOCTL_CS_TILER_HEAP_SIZE
 	hs = {};
 	hs.in.heap_ptr = hi.out.gpu_heap_va;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_TILER_HEAP_SIZE, &hs) == -EINVAL);
+#endif
 
 	ht.gpu_heap_va = hi13.out.gpu_heap_va;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_TILER_HEAP_TERM, &ht) == 0);

@@ -100,7 +100,11 @@ int main()
 		u32p[4095] = 0x55667788U;
 
 		kbase_ioctl_mem_sync ms{};
+#if BASE_UK_VERSION_MINOR >= 31
 		ms.gpu_va = va64k;
+#else
+		ms.handle = va64k;
+#endif
 		ms.user_addr = reinterpret_cast<uintptr_t>(p64);
 		ms.size = 16 * 4096;
 		ms.type = 1;

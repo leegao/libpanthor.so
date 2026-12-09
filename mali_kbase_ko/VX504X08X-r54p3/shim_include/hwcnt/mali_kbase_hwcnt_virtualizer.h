@@ -1,0 +1,5 @@
+#ifndef _KBASE_SHIM_HWCNT_MALI_KBASE_HWCNT_VIRTUALIZER_H_
+#define _KBASE_SHIM_HWCNT_MALI_KBASE_HWCNT_VIRTUALIZER_H_
+#include <mali_kbase.h>
+struct kbase_hwcnt_virtualizer;
+#endif
