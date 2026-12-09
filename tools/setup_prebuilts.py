@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract predownloaded Vulkan ICD and VK CTS archives into third_party/prebuilts/.
+"""Extract predownloaded Vulkan ICD, VK CTS, and upstream kernel source archives.
 
 Targets (relative to repo root):
   - third_party/prebuilts/ddk_r54p3_vulkan_icd/
@@ -8,10 +8,15 @@ Targets (relative to repo root):
       from predownloaded/vulkan_panfrost.tar.xz
   - third_party/prebuilts/vkcts/
       from predownloaded/vkcts-bookworm-vulkan_headless-Release.zip
+  - panthor_ko/upstream/
+      manifest-driven from panthor_ko/upstream_files.txt + predownloaded/panthor_ko_src.zip
+  - mali_kbase_ko/AX504X08X-r54p3/upstream/
+      manifest-driven from mali_kbase_ko/AX504X08X-r54p3/upstream_files.txt
+      + predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
 
 Handles nested tarballs inside the VK CTS zip, normalizes common archive root
-prefixes, drops obsolete libmali_kbase_emu_stub.so, and refreshes mtimes on
-extracted files so TTL-based sandboxes never reap freshly unpacked assets.
+prefixes, and refreshes mtimes on extracted files so TTL-based sandboxes never
+reap freshly unpacked assets.
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 
 def touch_tree(root: Path) -> None:
@@ -91,7 +96,80 @@ def install_dir(src: Path, dst: Path, clean: bool) -> None:
     touch_tree(dst)
 
 
-def setup_ddk_r54p3(predownloaded: Path, prebuilts: Path, clean: bool) -> bool:
+def read_manifest(manifest_path: Path) -> List[str]:
+    entries: List[str] = []
+    for raw in manifest_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        entries.append(line)
+    return entries
+
+
+def normalize_member_name(name: str, strip_prefixes: Tuple[str, ...]) -> str:
+    norm = name
+    while norm.startswith("./"):
+        norm = norm[2:]
+    for pref in strip_prefixes:
+        if norm.startswith(pref):
+            norm = norm[len(pref):]
+            break
+    return norm
+
+
+def extract_manifest_from_archive(
+    archive: Path,
+    manifest_path: Path,
+    dest_dir: Path,
+    strip_prefixes: Tuple[str, ...],
+    clean: bool,
+) -> int:
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"upstream manifest not found: {manifest_path}")
+    wanted = read_manifest(manifest_path)
+    wanted_set = set(wanted)
+
+    extracted: Dict[str, bytes] = {}
+    if zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                norm = normalize_member_name(info.filename, strip_prefixes)
+                if norm in wanted_set:
+                    extracted[norm] = zf.read(info.filename)
+    else:
+        with tarfile.open(archive, "r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                norm = normalize_member_name(member.name, strip_prefixes)
+                if norm in wanted_set:
+                    fobj = tf.extractfile(member)
+                    if fobj is not None:
+                        extracted[norm] = fobj.read()
+
+    missing = [rel for rel in wanted if rel not in extracted]
+    if missing:
+        preview = ", ".join(missing[:5])
+        raise RuntimeError(
+            f"{len(missing)} manifest entries missing from {archive.name}: {preview}"
+        )
+
+    if clean and dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for rel in wanted:
+        out_path = dest_dir / rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(extracted[rel])
+    touch_tree(dest_dir)
+    return len(wanted)
+
+
+def setup_ddk_r54p3(
+    repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
+) -> bool:
     candidates = [
         predownloaded / "mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz",
         predownloaded / "ddk_r54p3_vulkan_icd.tar.xz",
@@ -118,7 +196,9 @@ def setup_ddk_r54p3(predownloaded: Path, prebuilts: Path, clean: bool) -> bool:
     return True
 
 
-def setup_vulkan_panfrost(predownloaded: Path, prebuilts: Path, clean: bool) -> bool:
+def setup_vulkan_panfrost(
+    repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
+) -> bool:
     candidates = [
         predownloaded / "vulkan_panfrost.tar.xz",
         predownloaded / "vulkan_panfrost-bookworm.tar.xz",
@@ -145,7 +225,9 @@ def setup_vulkan_panfrost(predownloaded: Path, prebuilts: Path, clean: bool) -> 
     return True
 
 
-def setup_vkcts(predownloaded: Path, prebuilts: Path, clean: bool) -> bool:
+def setup_vkcts(
+    repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
+) -> bool:
     candidates = [
         predownloaded / "vkcts-bookworm-vulkan_headless-Release.zip",
         predownloaded / "vkcts.zip",
@@ -183,10 +265,58 @@ def setup_vkcts(predownloaded: Path, prebuilts: Path, clean: bool) -> bool:
     return True
 
 
+def setup_panthor_upstream(
+    repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
+) -> bool:
+    del prebuilts
+    archive = predownloaded / "panthor_ko_src.zip"
+    if not archive.is_file():
+        print(f"[skip] panthor_upstream: archive not found at {archive}")
+        return False
+    manifest = repo_root / "panthor_ko" / "upstream_files.txt"
+    dst = repo_root / "panthor_ko" / "upstream"
+    count = extract_manifest_from_archive(
+        archive=archive,
+        manifest_path=manifest,
+        dest_dir=dst,
+        strip_prefixes=("kernel-drm-next/", "panthor-drm-next/"),
+        clean=clean,
+    )
+    print(f"[ok]   panthor_upstream -> {dst} ({count} files from {archive.name})")
+    return True
+
+
+def setup_kbase_upstream(
+    repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
+) -> bool:
+    del prebuilts
+    candidates = [
+        predownloaded / "AX504X08X-SW-99002-r54p3-00eac0.tar.gz",
+    ]
+    archive = next((p for p in candidates if p.is_file()), None)
+    if not archive:
+        print(f"[skip] kbase_upstream: archive not found in {predownloaded}")
+        return False
+    manifest = repo_root / "mali_kbase_ko" / "AX504X08X-r54p3" / "upstream_files.txt"
+    dst = repo_root / "mali_kbase_ko" / "AX504X08X-r54p3" / "upstream"
+    count = extract_manifest_from_archive(
+        archive=archive,
+        manifest_path=manifest,
+        dest_dir=dst,
+        strip_prefixes=(
+            "mali_kbase_r54p3/driver/product/kernel/",
+            "driver/product/kernel/",
+        ),
+        clean=clean,
+    )
+    print(f"[ok]   kbase_upstream -> {dst} ({count} files from {archive.name})")
+    return True
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
-        description="Extract predownloaded ICD and VK CTS archives into third_party/prebuilts/."
+        description="Extract predownloaded ICD, VK CTS, and upstream kernel source archives."
     )
     parser.add_argument(
         "--predownloaded-dir",
@@ -202,9 +332,17 @@ def main() -> int:
     )
     parser.add_argument(
         "--only",
-        choices=["all", "ddk_r54p3", "vulkan_panfrost", "vkcts"],
+        choices=[
+            "all",
+            "upstream",
+            "panthor_upstream",
+            "kbase_upstream",
+            "ddk_r54p3",
+            "vulkan_panfrost",
+            "vkcts",
+        ],
         default="all",
-        help="Extract only a specific bundle (default: all).",
+        help="Extract only a specific bundle or group (default: all).",
     )
     parser.add_argument(
         "--clean",
@@ -222,13 +360,20 @@ def main() -> int:
         "ddk_r54p3": setup_ddk_r54p3,
         "vulkan_panfrost": setup_vulkan_panfrost,
         "vkcts": setup_vkcts,
+        "panthor_upstream": setup_panthor_upstream,
+        "kbase_upstream": setup_kbase_upstream,
     }
-    targets = list(dispatch.keys()) if args.only == "all" else [args.only]
+    if args.only == "all":
+        targets = list(dispatch.keys())
+    elif args.only == "upstream":
+        targets = ["panthor_upstream", "kbase_upstream"]
+    else:
+        targets = [args.only]
 
     ok_count = 0
     missing: List[str] = []
     for name in targets:
-        if dispatch[name](args.predownloaded_dir, args.prebuilts_dir, args.clean):
+        if dispatch[name](repo_root, args.predownloaded_dir, args.prebuilts_dir, args.clean):
             ok_count += 1
         else:
             missing.append(name)

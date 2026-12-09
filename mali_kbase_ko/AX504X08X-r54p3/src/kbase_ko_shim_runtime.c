@@ -531,7 +531,7 @@ struct kbase_platform_config *kbase_get_platform_config(void)
 #include <linux/dma-buf.h>
 
 #include <sys/mman.h>
-#include "../../ukshim/include/linux/ukshim_phys_arena.h"
+#include <linux/ukshim_phys_arena.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <fcntl.h>

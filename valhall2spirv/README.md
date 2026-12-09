@@ -1,6 +1,6 @@
 # `valhall2spirv` Subproject
 
-Standalone Valhall-to-SPIR-V translator library consumed by `panthor_host_runtime` (`third_party/csf_emu/valhall_exec.c`).
+Standalone Valhall-to-SPIR-V translator library consumed by `panthor_host_runtime` (`src/csf_emu/valhall_exec.c`).
 
 ## Swapping In an External `valhall2spirv` Project
 

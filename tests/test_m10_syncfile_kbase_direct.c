@@ -24,10 +24,10 @@
 #include "mali_emu_log.h"
 #include "panthor_emu.h"
 #include <uapi/drm/drm.h>
-#include <uapi/gpu/arm/midgard/csf/mali_kbase_csf_ioctl.h>
-#include <uapi/gpu/arm/midgard/mali_kbase_ioctl.h>
-#include <uapi/gpu/arm/midgard/mali_base_kernel.h>
-#include <uapi/gpu/arm/midgard/mali_kbase_mem_flags.h>
+#include <gpu/arm/midgard/csf/mali_kbase_csf_ioctl.h>
+#include <gpu/arm/midgard/mali_kbase_ioctl.h>
+#include <gpu/arm/midgard/mali_base_kernel.h>
+#include <gpu/arm/midgard/mali_kbase_mem_flags.h>
 
 static int g_checks = 0;
 

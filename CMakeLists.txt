@@ -7,22 +7,21 @@ set(CMAKE_C_EXTENSIONS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 enable_testing()
 
-set(PANTHOR_KERNEL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset")
-set(PANTHOR_DRV_DIR "${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/panthor")
-set(CSF_EMU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/csf_emu")
+set(PANTHOR_KO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/panthor_ko")
+set(PANTHOR_UPSTREAM_DIR "${PANTHOR_KO_DIR}/upstream")
+set(CSF_EMU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/csf_emu")
 
-# Target 1: Pure userspace host runtime + Virtual GPU + Lifted CSF FW (csf_emu)
-# Strictly isolated from kernel_subset/include to avoid glibc/kernel header collisions.
 # Standalone valhall2spirv subproject (override VALHALL2SPIRV_DIR to drop in an external repo)
 set(VALHALL2SPIRV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/valhall2spirv" CACHE PATH
     "Path to valhall2spirv subproject")
 add_subdirectory("${VALHALL2SPIRV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/valhall2spirv")
 
+# Shared first-party userspace host runtime + physical arena + Lifted CSF FW (src/csf_emu)
+# Strictly isolated from kernel upstream headers to avoid glibc/kernel header collisions.
 add_library(panthor_host_runtime STATIC
-    ukshim/src/ukshim_phys_arena.c
+    src/ukshim_phys_arena.c
     src/mali_emu_log.c
     src/mali_uapi_recorder.c
-    src/panthor_vgpu.c
     ${CSF_EMU_DIR}/lifted_csffw.c
     ${CSF_EMU_DIR}/csffw_dump.c
     ${CSF_EMU_DIR}/valhall_exec.c
@@ -31,153 +30,18 @@ target_include_directories(panthor_host_runtime
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CSF_EMU_DIR}
-        ${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include
 )
 target_compile_options(panthor_host_runtime PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
 )
-add_library(ukshim_rbtree STATIC
-    ${PANTHOR_KERNEL_ROOT}/lib/rbtree.c
-)
-target_include_directories(ukshim_rbtree PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include
-    ${PANTHOR_KERNEL_ROOT}/include
-)
-target_compile_options(ukshim_rbtree PRIVATE
-    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
-)
-target_link_libraries(panthor_host_runtime PUBLIC pthread ${CMAKE_DL_LIBS} valhall2spirv ukshim_rbtree)
+target_link_libraries(panthor_host_runtime PUBLIC pthread ${CMAKE_DL_LIBS} valhall2spirv)
 
-# Target 2: Unmodified upstream kernel & DRM C sources compiled for x86-64 userspace
-add_library(panthor_kernel_lifted STATIC
-    ukshim/src/ukshim_core.c
-    kernel_subset/lib/xarray.c
-    kernel_subset/drivers/dma-buf/dma-fence.c
-    kernel_subset/drivers/dma-buf/dma-resv.c
-    kernel_subset/drivers/dma-buf/dma-fence-array.c
-    kernel_subset/drivers/dma-buf/dma-fence-chain.c
-    kernel_subset/drivers/dma-buf/dma-fence-unwrap.c
-  kernel_subset/drivers/dma-buf/sync_file.c
-  kernel_subset/drivers/gpu/drm/drm_vma_manager.c
-  ukshim/src/ukshim_vfs_file.c
-    kernel_subset/drivers/gpu/drm/scheduler/sched_rq.c
-    kernel_subset/drivers/gpu/drm/scheduler/sched_fence.c
-    kernel_subset/drivers/gpu/drm/scheduler/sched_entity.c
-    kernel_subset/drivers/gpu/drm/scheduler/sched_main.c
-    ukshim/src/ukshim_drm_gem.c
-    kernel_subset/drivers/gpu/drm/drm_syncobj.c
-    ukshim/src/ukshim_drm_syncobj.c
-    ukshim/src/ukshim_panthor_glue.c
-    ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_mm.c
-    ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_exec.c
-    ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_gpuvm.c
-    ${PANTHOR_KERNEL_ROOT}/drivers/iommu/io-pgtable.c
-    ${PANTHOR_KERNEL_ROOT}/drivers/iommu/io-pgtable-arm.c
-    ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_managed.c
-    ${PANTHOR_KERNEL_ROOT}/drivers/gpu/drm/drm_cache.c
-    ${PANTHOR_DRV_DIR}/panthor_hw.c
-    ${PANTHOR_DRV_DIR}/panthor_gpu.c
-    ${PANTHOR_DRV_DIR}/panthor_pwr.c
-    ${PANTHOR_DRV_DIR}/panthor_mmu.c
-    ${PANTHOR_DRV_DIR}/panthor_fw.c
-    ${PANTHOR_DRV_DIR}/panthor_heap.c
-    ${PANTHOR_DRV_DIR}/panthor_sched.c
-    ${PANTHOR_DRV_DIR}/panthor_device.c
-    ${PANTHOR_DRV_DIR}/panthor_drv.c
-    ${PANTHOR_DRV_DIR}/panthor_devfreq.c
-    ${PANTHOR_DRV_DIR}/panthor_gem.c
-)
-set_source_files_properties(kernel_subset/drivers/gpu/drm/scheduler/sched_main.c PROPERTIES COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include/ukshim_sched_main_fix.h")
-target_include_directories(panthor_kernel_lifted
-    PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include
-        ${PANTHOR_KERNEL_ROOT}/include
-        ${PANTHOR_KERNEL_ROOT}/include/uapi
-        ${PANTHOR_KERNEL_ROOT}/drivers/iommu
-        ${PANTHOR_DRV_DIR}
-)
-target_compile_definitions(panthor_kernel_lifted PRIVATE CONFIG_ARM_ARCH_TIMER=1 CONFIG_IOMMU_IO_PGTABLE_LPAE=1)
-target_compile_options(panthor_kernel_lifted PRIVATE
-    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
-    -Wno-missing-field-initializers -Wno-pointer-arith -Wno-unused-function
-)
-target_link_libraries(panthor_kernel_lifted PUBLIC panthor_host_runtime)
+# Linux DRM Panthor userspace kernel-driver library & /dev/dri/renderD128 emulator
+add_subdirectory(panthor_ko)
+target_link_libraries(panthor_host_runtime PUBLIC ukshim_rbtree)
 
-# Aggregate interface target
-add_library(panthor_lifted INTERFACE)
-target_link_libraries(panthor_lifted INTERFACE panthor_kernel_lifted panthor_host_runtime)
-
-
-# Target 3: Userspace DRM/IOCTL kernel bridge (static, safe for direct linking / basedpan)
-add_library(panthor_emu_core STATIC
-    src/panthor_emu_kernel_bridge.c
-)
-target_include_directories(panthor_emu_core
-    PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include
-        ${PANTHOR_KERNEL_ROOT}/include
-        ${PANTHOR_KERNEL_ROOT}/include/uapi
-        ${PANTHOR_DRV_DIR}
-)
-target_compile_definitions(panthor_emu_core PRIVATE
-    PANTHOR_DEFAULT_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
-)
-target_compile_options(panthor_emu_core PRIVATE
-    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
-)
-target_link_libraries(panthor_emu_core PUBLIC panthor_lifted)
-
-# Target 4: LD_PRELOAD shared library (`libpanthor_emu.so`) for unmodified Mesa libvulkan_panfrost.so
-add_library(panthor_emu SHARED
-    src/panthor_emu_preload.c
-)
-target_include_directories(panthor_emu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_options(panthor_emu PRIVATE
-    -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
-)
-target_link_libraries(panthor_emu PRIVATE panthor_emu_core dl pthread)
-
-add_executable(test_uapi_audit tests/test_uapi_audit.c)
-target_link_libraries(test_uapi_audit PRIVATE panthor_lifted)
-add_test(NAME test_uapi_audit COMMAND test_uapi_audit)
-
-add_executable(test_lpae_pgtable tests/test_lpae_pgtable.c)
-target_link_libraries(test_lpae_pgtable PRIVATE panthor_lifted)
-add_test(NAME test_lpae_pgtable COMMAND test_lpae_pgtable)
-
-add_executable(test_panthor_hw_boot tests/test_panthor_hw_boot.c)
-target_link_libraries(test_panthor_hw_boot PRIVATE panthor_lifted)
-add_test(NAME test_panthor_hw_boot COMMAND test_panthor_hw_boot)
-
-add_executable(test_drm_gpuvm_lpae tests/test_drm_gpuvm_lpae.c)
-target_link_libraries(test_drm_gpuvm_lpae PRIVATE panthor_lifted)
-add_test(NAME test_drm_gpuvm_lpae COMMAND test_drm_gpuvm_lpae)
-
-add_executable(test_csf_emu_async_lpae tests/test_csf_emu_async_lpae.c)
-target_link_libraries(test_csf_emu_async_lpae PRIVATE panthor_lifted)
-add_test(NAME test_csf_emu_async_lpae COMMAND test_csf_emu_async_lpae)
-
-add_executable(test_ukshim_subsystems tests/test_ukshim_subsystems.c)
-target_compile_definitions(test_ukshim_subsystems PRIVATE
-    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
-)
-target_link_libraries(test_ukshim_subsystems PRIVATE panthor_lifted)
-add_test(NAME test_ukshim_subsystems COMMAND test_ukshim_subsystems)
-
-add_executable(test_upstream_xarray_dmabuf_selftests tests/test_upstream_xarray_dmabuf_selftests.c)
-target_link_libraries(test_upstream_xarray_dmabuf_selftests PRIVATE panthor_kernel_lifted)
-add_test(NAME test_upstream_xarray_dmabuf_selftests COMMAND test_upstream_xarray_dmabuf_selftests)
-
-add_executable(test_panthor_mmu_fw_boot tests/test_panthor_mmu_fw_boot.c)
-target_compile_definitions(test_panthor_mmu_fw_boot PRIVATE
-    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
-)
-target_link_libraries(test_panthor_mmu_fw_boot PRIVATE panthor_lifted)
-add_test(NAME test_panthor_mmu_fw_boot COMMAND test_panthor_mmu_fw_boot)
+# Versioned ARM mali_kbase userspace kernel-driver library & /dev/mali0 emulator
+add_subdirectory(mali_kbase_ko)
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(
@@ -185,34 +49,7 @@ add_test(
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diff_equiv_traces.py
 )
 
-add_executable(test_panthor_group_submit tests/test_panthor_group_submit.c)
-target_include_directories(test_panthor_group_submit PRIVATE
-    ${PANTHOR_KERNEL_ROOT}/include/uapi
-)
-target_compile_definitions(test_panthor_group_submit PRIVATE
-    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
-)
-target_link_libraries(test_panthor_group_submit PRIVATE panthor_emu_core)
-add_test(NAME test_panthor_group_submit COMMAND test_panthor_group_submit)
-
-add_executable(test_semantic_audit_regressions tests/test_semantic_audit_regressions.c)
-target_link_libraries(test_semantic_audit_regressions PRIVATE panthor_lifted pthread)
-add_test(NAME test_semantic_audit_regressions COMMAND test_semantic_audit_regressions)
-
-
-add_executable(test_wsi_prime_syncobj_dump tests/test_wsi_prime_syncobj_dump.c)
-target_include_directories(test_wsi_prime_syncobj_dump PRIVATE
-    ${PANTHOR_KERNEL_ROOT}/include/uapi
-)
-target_compile_definitions(test_wsi_prime_syncobj_dump PRIVATE
-    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
-)
-target_link_libraries(test_wsi_prime_syncobj_dump PRIVATE panthor_emu_core)
-add_test(NAME test_wsi_prime_syncobj_dump COMMAND test_wsi_prime_syncobj_dump)
-
-# ARM mali_kbase r54p3 userspace kernel-driver library & /dev/mali0 emulator
-add_subdirectory(mali_kbase_ko)
-
+# Cross-driver / multi-ICD integration tests
 add_executable(test_m5_kbase_gpuprops_valhall_exec
     tests/test_m5_kbase_gpuprops_valhall_exec.c
 )
@@ -253,15 +90,15 @@ add_executable(test_m10_syncfile_kbase_direct tests/test_m10_syncfile_kbase_dire
 target_include_directories(test_m10_syncfile_kbase_direct PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/ukshim/include
-    ${CMAKE_SOURCE_DIR}/mali_kbase_ko/include
-    ${CMAKE_SOURCE_DIR}/third_party/csf_emu
+    ${PANTHOR_KO_DIR}/include
+    ${PANTHOR_KO_DIR}/shim_include
+    ${MALI_KBASE_KO_DIR}/include
+    ${CSF_EMU_DIR}
 )
 target_link_libraries(test_m10_syncfile_kbase_direct PRIVATE
     panthor_emu_core mali_kbase_ko pthread dl
 )
 add_test(NAME test_m10_syncfile_kbase_direct COMMAND test_m10_syncfile_kbase_direct)
-
 
 add_executable(uapi_replay tools/uapi_replay.c)
 target_link_libraries(uapi_replay PRIVATE mali_kbase_ko panthor_host_runtime)
@@ -278,7 +115,8 @@ foreach(t IN ITEMS
     add_executable(${t} tests/uapi_coverage/${t}.cpp)
     target_include_directories(${t} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include/uapi
+        ${PANTHOR_KO_DIR}/include
+        ${PANTHOR_UPSTREAM_DIR}/include/uapi
     )
     target_link_libraries(${t} PRIVATE panthor_emu_core)
     add_test(NAME ${t} COMMAND ${t})
@@ -290,8 +128,8 @@ foreach(t IN ITEMS
 )
     add_executable(${t} tests/uapi_coverage/${t}.cpp)
     target_include_directories(${t} PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+        ${MALI_KBASE_KO_DIR}/include
+        ${MALI_KBASE_KO_DIR}/upstream/include/uapi
     )
     target_link_libraries(${t} PRIVATE mali_kbase_ko)
     add_test(NAME ${t} COMMAND ${t})
@@ -312,19 +150,20 @@ foreach(t IN ITEMS
     test_uapi_panthor_gem_devfreq_lifecycle
     test_uapi_panthor_xarray_dma_resv
     test_uapi_panthor_dmabuf_sync_and_faults
-  test_uapi_panthor_vkmark_sync_and_fault
+    test_uapi_panthor_vkmark_sync_and_fault
 )
     add_executable(${t} tests/uapi_coverage/panthor_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/kernel_subset/include/uapi
+        ${PANTHOR_KO_DIR}/include
+        ${PANTHOR_UPSTREAM_DIR}/include/uapi
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/uapi_coverage/panthor_cts
     )
     target_link_libraries(${t} PRIVATE panthor_emu_core)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
 
-# ARM mali_kbase r54p3 UAPI CTS Suite (tests/uapi_coverage/mali_kbase_cts/test_uapi_*.cpp)
+# ARM mali_kbase UAPI CTS Suite (tests/uapi_coverage/mali_kbase_cts/test_uapi_*.cpp)
 foreach(t IN ITEMS
     test_uapi_kbase_version_context
     test_uapi_kbase_mem_alloc_lifecycle
@@ -343,24 +182,13 @@ foreach(t IN ITEMS
 )
     add_executable(${t} tests/uapi_coverage/mali_kbase_cts/${t}.cpp)
     target_include_directories(${t} PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+        ${MALI_KBASE_KO_DIR}/include
+        ${MALI_KBASE_KO_DIR}/upstream/include/uapi
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/uapi_coverage/mali_kbase_cts
     )
     target_link_libraries(${t} PRIVATE mali_kbase_ko)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
-
-add_executable(test_uapi_panthor_v18_vkmark_host_mirror tests/test_uapi_panthor_v18_vkmark_host_mirror.cpp)
-target_include_directories(test_uapi_panthor_v18_vkmark_host_mirror PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${PANTHOR_KERNEL_ROOT}/include/uapi
-)
-target_compile_definitions(test_uapi_panthor_v18_vkmark_host_mirror PRIVATE
-    PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
-)
-target_link_libraries(test_uapi_panthor_v18_vkmark_host_mirror PRIVATE panthor_emu_core pthread)
-add_test(NAME test_uapi_panthor_v18_vkmark_host_mirror COMMAND test_uapi_panthor_v18_vkmark_host_mirror)
 
 # Standalone headless WSI no-op Vulkan layer (decoupled from panthor_ko & mali_kbase_ko)
 add_subdirectory(tools/wsi_noop_layer)
@@ -368,9 +196,9 @@ add_subdirectory(tools/wsi_noop_layer)
 add_executable(test_v19_watch_va_cqs tests/test_v19_watch_va_cqs.cpp)
 target_include_directories(test_v19_watch_va_cqs PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/csf_emu
-    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+    ${CSF_EMU_DIR}
+    ${MALI_KBASE_KO_DIR}/include
+    ${MALI_KBASE_KO_DIR}/upstream/include/uapi
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/uapi_coverage/mali_kbase_cts
 )
 target_link_libraries(test_v19_watch_va_cqs PRIVATE mali_kbase_ko panthor_host_runtime pthread)
@@ -379,8 +207,9 @@ add_test(NAME test_v19_watch_va_cqs COMMAND test_v19_watch_va_cqs)
 add_executable(test_v21_uapi_recorder_and_ioctls tests/test_v21_uapi_recorder_and_ioctls.cpp)
 target_include_directories(test_v21_uapi_recorder_and_ioctls PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${PANTHOR_KERNEL_ROOT}/include/uapi
-    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+    ${PANTHOR_KO_DIR}/include
+    ${PANTHOR_UPSTREAM_DIR}/include/uapi
+    ${MALI_KBASE_KO_DIR}/upstream/include/uapi
 )
 target_compile_definitions(test_v21_uapi_recorder_and_ioctls PRIVATE
     PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
@@ -396,10 +225,11 @@ add_test(NAME test_gen_uapi_ioctl_headers_check
 add_executable(test_v21_vkcts_regressions tests/test_v21_vkcts_regressions.cpp)
 target_include_directories(test_v21_vkcts_regressions PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${PANTHOR_KERNEL_ROOT}/include/uapi
-    ${CMAKE_CURRENT_SOURCE_DIR}/ukshim/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+    ${PANTHOR_KO_DIR}/include
+    ${PANTHOR_UPSTREAM_DIR}/include/uapi
+    ${PANTHOR_KO_DIR}/shim_include
+    ${MALI_KBASE_KO_DIR}/include
+    ${MALI_KBASE_KO_DIR}/upstream/include/uapi
 )
 target_compile_definitions(test_v21_vkcts_regressions PRIVATE
     PANTHOR_TEST_FW_DIR="${CMAKE_CURRENT_SOURCE_DIR}/firmware"
@@ -409,8 +239,8 @@ add_test(NAME test_v21_vkcts_regressions COMMAND test_v21_vkcts_regressions)
 
 add_executable(test_v22_kbase_preload_dup_and_stress tests/test_v22_kbase_preload_dup_and_stress.cpp)
 target_include_directories(test_v22_kbase_preload_dup_and_stress PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+    ${MALI_KBASE_KO_DIR}/include
+    ${MALI_KBASE_KO_DIR}/upstream/include/uapi
 )
 target_compile_definitions(test_v22_kbase_preload_dup_and_stress PRIVATE
     KBASE_EMU_SO_PATH="$<TARGET_FILE:mali_kbase_emu>"
@@ -422,8 +252,8 @@ add_test(NAME test_v22_kbase_preload_dup_and_stress COMMAND test_v22_kbase_prelo
 add_executable(test_v23_kbase_extmem_sync_and_mmu_fault tests/test_v23_kbase_extmem_sync_and_mmu_fault.cpp)
 target_include_directories(test_v23_kbase_extmem_sync_and_mmu_fault PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/include/uapi
+    ${MALI_KBASE_KO_DIR}/include
+    ${MALI_KBASE_KO_DIR}/upstream/include/uapi
 )
 target_compile_definitions(test_v23_kbase_extmem_sync_and_mmu_fault PRIVATE
     KBASE_EMU_SO_PATH="$<TARGET_FILE:mali_kbase_emu>"
@@ -439,7 +269,3 @@ add_test(NAME test_audit_preload_parity
             --build-dir ${CMAKE_BINARY_DIR}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
-
-add_executable(test_v25_panthor_lifted tests/test_v25_panthor_lifted.c)
-target_link_libraries(test_v25_panthor_lifted PRIVATE panthor_lifted)
-add_test(NAME test_v25_panthor_lifted COMMAND test_v25_panthor_lifted)
