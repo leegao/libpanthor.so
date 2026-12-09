@@ -4,6 +4,17 @@
 #include <mali_kbase.h>
 #include <linux/device.h>
 
+#ifndef CSF_FIRMWARE_ENTRY_READ
+#define CSF_FIRMWARE_ENTRY_READ       (1ul << 0)
+#define CSF_FIRMWARE_ENTRY_WRITE      (1ul << 1)
+#define CSF_FIRMWARE_ENTRY_EXECUTE    (1ul << 2)
+#define CSF_FIRMWARE_ENTRY_CACHE_MODE (3ul << 3)
+#define CSF_FIRMWARE_ENTRY_PROTECTED  (1ul << 5)
+#define CSF_FIRMWARE_ENTRY_SHARED     (1ul << 30)
+#define CSF_FIRMWARE_ENTRY_ZERO       (1ul << 31)
+#endif
+
+
 #ifndef GLB_PROGRESS_TIMER_TIMEOUT_MAX
 #define GLB_PROGRESS_TIMER_TIMEOUT_MAX 0xFFFFFFFFULL
 #endif

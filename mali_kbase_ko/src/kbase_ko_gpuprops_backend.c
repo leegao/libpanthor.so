@@ -131,6 +131,9 @@ void *kbase_ko_kbdev_create(void)
 	}
 	kbase_ko_populate_g715_mmio(mmio_reg);
 	kbdev->reg = mmio_reg;
+	kbdev->reg_size = KBASE_DEVICE_REG_SIZE;
+	kbdev->as_free = (1U << BASE_MAX_NR_AS) - 1U;
+	kbdev->lowest_gpu_freq_khz = 100000U;
 	kbase_ko_register_mmio_window(mmio_reg, KBASE_DEVICE_REG_SIZE);
 	kbase_ko_register_active_kbdev(kbdev);
 
@@ -222,111 +225,16 @@ void *kbase_ko_kbdev_create(void)
 		kbdev->gpu_props.curr_config.l2_present = kbdev->gpu_props.l2_present ? kbdev->gpu_props.l2_present : 0x1ULL;
 	if (kbdev->gpu_props.curr_config.shader_present == 0)
 		kbdev->gpu_props.curr_config.shader_present = kbdev->gpu_props.shader_present ? kbdev->gpu_props.shader_present : 0x7fULL;
-	kbdev->csf.num_doorbells = CSF_NUM_DOORBELL_MAX;
-	INIT_LIST_HEAD(&kbdev->csf.firmware_interfaces);
-	INIT_LIST_HEAD(&kbdev->csf.firmware_config);
-	INIT_LIST_HEAD(&kbdev->csf.firmware_timeline_metadata);
-	INIT_LIST_HEAD(&kbdev->csf.firmware_trace_buffers.list);
 	mutex_init(&kbdev->fw_load_lock);
-	kbase_csf_pending_gpuq_kick_queues_init(kbdev);
-	(void)kbase_csf_doorbell_mapping_init(kbdev);
+	mutex_init(&kbdev->mmu_hw_mutex);
 	kbdev->csf.scheduler.csg_slots = kbdev->csf.scheduler.csg_slots_storage;
+	(void)kbase_csf_firmware_early_init(kbdev);
+	(void)kbase_csf_firmware_late_init(kbdev);
 	(void)kbase_csf_scheduler_early_init(kbdev);
-	{
-		const u32 num_groups = 4U;
-		const u32 num_streams = 8U;
-		struct kbase_csf_global_iface *iface = &kbdev->csf.global_iface;
-		iface->kbdev = kbdev;
-		iface->version = kbase_csf_interface_version(1, 1, 0);
-		iface->features = 0;
-		iface->prfcnt_size = 0;
-		iface->instr_features = 0;
-		iface->group_num = num_groups;
-		iface->groups = (struct kbase_csf_cmd_stream_group_info *)calloc(
-			num_groups, sizeof(*iface->groups));
-		if (iface->groups) {
-			for (u32 g = 0; g < num_groups; g++) {
-				iface->groups[g].gid = g;
-				iface->groups[g].features = 0;
-				iface->groups[g].stream_num = num_streams;
-				iface->groups[g].suspend_size = PAGE_SIZE;
-				iface->groups[g].streams = (struct kbase_csf_cmd_stream_info *)calloc(
-					num_streams, sizeof(*iface->groups[g].streams));
-				if (iface->groups[g].streams) {
-					for (u32 s = 0; s < num_streams; s++)
-						iface->groups[g].streams[s].features = (96U) | (8U << 8);
-				}
-			}
-		}
-	}
 	(void)kbase_sysfs_init(kbdev);
-#ifdef MALI_KBASE_VARIANT_VX504X08X
-	{
-		const u32 num_groups = 4;
-		const u32 num_streams = 8;
-		const size_t total_pages = 2U + num_groups * (2U + num_streams * 2U);
-		u8 *fw_pages = (u8 *)calloc(total_pages, PAGE_SIZE);
-		struct kbase_csf_global_iface *iface = &kbdev->csf.global_iface;
-		if (fw_pages && iface->groups) {
-			size_t pg = 0;
-			kbdev->csf.shared_interface = fw_pages;
-			iface->input = fw_pages + pg * PAGE_SIZE;
-			iface->output = fw_pages + (pg + 1U) * PAGE_SIZE;
-			pg += 2U;
-			for (u32 g = 0; g < num_groups; g++) {
-				iface->groups[g].kbdev = kbdev;
-				iface->groups[g].input = fw_pages + pg * PAGE_SIZE;
-				iface->groups[g].output = fw_pages + (pg + 1U) * PAGE_SIZE;
-				pg += 2U;
-				if (iface->groups[g].streams) {
-					for (u32 s = 0; s < num_streams; s++) {
-						iface->groups[g].streams[s].kbdev = kbdev;
-						iface->groups[g].streams[s].gid = g;
-						iface->groups[g].streams[s].sid = s;
-						iface->groups[g].streams[s].input = fw_pages + pg * PAGE_SIZE;
-						iface->groups[g].streams[s].output = fw_pages + (pg + 1U) * PAGE_SIZE;
-						pg += 2U;
-					}
-				}
-			}
-		} else {
-			free(fw_pages);
-		}
-	}
-#else
-	kbase_csf_fw_io_init(&kbdev->csf.fw_io, kbdev);
-	{
-		const u32 num_groups = 4;
-		const u32 num_streams = 8;
-		const size_t total_pages = 2U + num_groups * (2U + num_streams * 2U);
-		u8 *fw_pages = (u8 *)calloc(total_pages, PAGE_SIZE);
-		if (fw_pages && kbase_csf_fw_io_groups_pages_init(&kbdev->csf.fw_io, num_groups) == 0) {
-			size_t pg = 0;
-			kbdev->csf.shared_interface = fw_pages;
-			kbase_csf_fw_io_set_global_pages(&kbdev->csf.fw_io, fw_pages + pg * PAGE_SIZE,
-							  fw_pages + (pg + 1U) * PAGE_SIZE);
-			pg += 2U;
-			for (u32 g = 0; g < num_groups; g++) {
-				kbase_csf_fw_io_set_group_pages(&kbdev->csf.fw_io, g,
-								fw_pages + pg * PAGE_SIZE,
-								fw_pages + (pg + 1U) * PAGE_SIZE);
-				pg += 2U;
-				if (kbase_csf_fw_io_streams_pages_init(&kbdev->csf.fw_io, g, num_streams) == 0) {
-					for (u32 s = 0; s < num_streams; s++) {
-						kbase_csf_fw_io_set_stream_pages(&kbdev->csf.fw_io, g, s,
-										 fw_pages + pg * PAGE_SIZE,
-										 fw_pages + (pg + 1U) * PAGE_SIZE);
-						pg += 2U;
-					}
-				}
-			}
-		} else {
-			free(fw_pages);
-		}
-	}
-#endif
 	(void)kbase_reset_gpu_init(kbdev);
-	/* Configure 3 standard Mali IRQ lines (JOB=32, MMU=33, GPU=34) and install upstream ISRs. */
+	/* Configure 3 standard Mali IRQ lines (JOB=32, MMU=33, GPU=34) and install upstream ISRs
+	 * BEFORE booting CSF firmware so MCU_CONTROL=AUTO raises the real JOB_IRQ_GLOBAL_IF ISR. */
 	kbdev->nr_irqs = 3U;
 	kbdev->irqs[0].irq = 32U;
 	kbdev->irqs[1].irq = 33U;
@@ -341,6 +249,14 @@ void *kbase_ko_kbdev_create(void)
 		memcpy((u8 *)kbdev->reg + 0x1008U, &all_mask, sizeof(all_mask)); /* JOB_IRQ_MASK */
 		memcpy((u8 *)kbdev->reg + 0x2008U, &all_mask, sizeof(all_mask)); /* MMU_IRQ_MASK */
 	}
+	mutex_lock(&kbdev->fw_load_lock);
+	if (kbase_csf_firmware_load_init(kbdev) == 0) {
+		kbdev->csf.firmware_inited = true;
+		kbdev->pm.backend.mcu_desired = true;
+		kbdev->pm.backend.l2_desired = true;
+		kbdev->pm.backend.mcu_state = KBASE_MCU_ON;
+	}
+	mutex_unlock(&kbdev->fw_load_lock);
 	kbdev->gpu_props_init_done = true;
 	return kbdev;
 }
@@ -362,22 +278,19 @@ void kbase_ko_kbdev_destroy(void *kbdev_opaque)
 	}
 	kbase_sysfs_term(kbdev);
 	kbase_reset_gpu_term(kbdev);
-	kbase_csf_doorbell_mapping_term(kbdev);
-	kbase_csf_pending_gpuq_kick_queues_term(kbdev);
-	if (kbdev->csf.global_iface.groups) {
-		for (u32 g = 0; g < kbdev->csf.global_iface.group_num; g++)
-			free(kbdev->csf.global_iface.groups[g].streams);
-		free(kbdev->csf.global_iface.groups);
-		kbdev->csf.global_iface.groups = NULL;
-		kbdev->csf.global_iface.group_num = 0;
+	if (kbdev->csf.firmware_inited) {
+		unsigned long flags;
+		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+		kbdev->pm.backend.mcu_desired = false;
+		kbdev->pm.backend.l2_desired = false;
+		kbdev->pm.backend.mcu_state = KBASE_MCU_OFF;
+		kbdev->pm.backend.l2_state = KBASE_L2_OFF;
+		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+		kbase_csf_firmware_unload_term(kbdev);
+		kbdev->csf.firmware_inited = false;
 	}
-#ifndef MALI_KBASE_VARIANT_VX504X08X
-	kbase_csf_fw_io_term(&kbdev->csf.fw_io);
-#endif
-	if (kbdev->csf.shared_interface) {
-		free(kbdev->csf.shared_interface);
-		kbdev->csf.shared_interface = NULL;
-	}
+	kbase_csf_firmware_early_term(kbdev);
+	kbase_ko_async_quiesce_range(kbdev, sizeof(*kbdev));
 	kbase_mem_pool_term(&kbdev->fw_mem_pools.large);
 	kbase_mem_pool_term(&kbdev->fw_mem_pools.small);
 	kbase_mem_pool_group_term(&kbdev->mem_pools);
@@ -445,6 +358,16 @@ void kbase_ko_kbdev_get_hw_mask_counts(void *kbdev_opaque,
 static struct page *g_tracked_pages[KBASE_KO_MAX_TRACKED_PAGES];
 static pthread_mutex_t g_page_tbl_lock = PTHREAD_MUTEX_INITIALIZER;
 
+struct kbase_ko_ext_page_region {
+	uint64_t gpa;
+	size_t nr_pages;
+	struct page *pages;
+};
+
+static struct kbase_ko_ext_page_region *g_ext_page_regions = NULL;
+static size_t g_ext_page_region_count = 0;
+static size_t g_ext_page_region_cap = 0;
+
 phys_addr_t page_to_phys(struct page *p)
 {
 	return p ? p->phys_addr : 0;
@@ -452,12 +375,88 @@ phys_addr_t page_to_phys(struct page *p)
 
 struct page *phys_to_page(phys_addr_t phys)
 {
+	/* Mask out upper AArch64 LPAE attribute bits [63:48] and sub-page offset [11:0]. */
+	phys &= 0x0000FFFFFFFFF000ULL;
 	if (phys < UKSHIM_GPA_BASE)
 		return NULL;
-	uint32_t slot = (uint32_t)((phys - UKSHIM_GPA_BASE) >> PAGE_SHIFT);
-	if (slot >= KBASE_KO_MAX_TRACKED_PAGES)
+	uint64_t slot = (uint64_t)((phys - UKSHIM_GPA_BASE) >> PAGE_SHIFT);
+	if (slot < KBASE_KO_MAX_TRACKED_PAGES)
+		return g_tracked_pages[slot];
+	pthread_mutex_lock(&g_page_tbl_lock);
+	for (size_t i = 0; i < g_ext_page_region_count; i++) {
+		struct kbase_ko_ext_page_region *r = &g_ext_page_regions[i];
+		uint64_t end = r->gpa + ((uint64_t)r->nr_pages << PAGE_SHIFT);
+		if (phys >= r->gpa && phys < end) {
+			struct page *res = &r->pages[(phys - r->gpa) >> PAGE_SHIFT];
+			pthread_mutex_unlock(&g_page_tbl_lock);
+			return res;
+		}
+	}
+	pthread_mutex_unlock(&g_page_tbl_lock);
+	return NULL;
+}
+
+struct page *kbase_ko_register_external_pages(void *host_va, size_t size, uint64_t *out_gpa)
+{
+	if (!host_va || size == 0)
 		return NULL;
-	return g_tracked_pages[slot];
+	size_t aligned = (size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+	size_t nr_pages = aligned >> PAGE_SHIFT;
+	uint64_t gpa = ukshim_phys_register_external(host_va, aligned);
+	if (!gpa)
+		return NULL;
+	struct page *p = (struct page *)calloc(nr_pages, sizeof(*p));
+	if (!p) {
+		ukshim_phys_unregister_external(gpa, aligned);
+		return NULL;
+	}
+	for (size_t k = 0; k < nr_pages; k++) {
+		INIT_LIST_HEAD(&p[k].lru);
+		p[k].va = (uint8_t *)host_va + k * PAGE_SIZE;
+		p[k].phys_addr = gpa + ((phys_addr_t)k << PAGE_SHIFT);
+		p[k].order = 0;
+		p[k].refcount = 1;
+	}
+	pthread_mutex_lock(&g_page_tbl_lock);
+	if (g_ext_page_region_count == g_ext_page_region_cap) {
+		size_t new_cap = g_ext_page_region_cap ? g_ext_page_region_cap * 2 : 64;
+		struct kbase_ko_ext_page_region *grown = (struct kbase_ko_ext_page_region *)realloc(
+			g_ext_page_regions, new_cap * sizeof(*grown));
+		if (!grown) {
+			pthread_mutex_unlock(&g_page_tbl_lock);
+			ukshim_phys_unregister_external(gpa, aligned);
+			free(p);
+			return NULL;
+		}
+		g_ext_page_regions = grown;
+		g_ext_page_region_cap = new_cap;
+	}
+	g_ext_page_regions[g_ext_page_region_count].gpa = gpa;
+	g_ext_page_regions[g_ext_page_region_count].nr_pages = nr_pages;
+	g_ext_page_regions[g_ext_page_region_count].pages = p;
+	g_ext_page_region_count++;
+	pthread_mutex_unlock(&g_page_tbl_lock);
+	if (out_gpa)
+		*out_gpa = gpa;
+	return p;
+}
+
+void kbase_ko_unregister_external_pages(struct page *pages, size_t nr_pages)
+{
+	if (!pages || nr_pages == 0)
+		return;
+	uint64_t gpa = pages[0].phys_addr;
+	pthread_mutex_lock(&g_page_tbl_lock);
+	for (size_t i = 0; i < g_ext_page_region_count; i++) {
+		if (g_ext_page_regions[i].pages == pages) {
+			g_ext_page_regions[i] = g_ext_page_regions[g_ext_page_region_count - 1];
+			g_ext_page_region_count--;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_page_tbl_lock);
+	ukshim_phys_unregister_external(gpa, nr_pages << PAGE_SHIFT);
+	free(pages);
 }
 
 struct page *alloc_pages(gfp_t gfp_mask, unsigned int order)

@@ -71,8 +71,9 @@ add_library(mali_kbase_ko STATIC
     upstream/drivers/gpu/arm/midgard/thirdparty/mali_kbase_mmap.c
     upstream/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c
     upstream/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c
-    upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_fw_io_no_mali.c
-    upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_no_mali.c
+    upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_fw_io.c
+    upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware.c
+    upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_cfg.c
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_mcu_shared_reg.c
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_reset_gpu.c
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_log.c
@@ -326,3 +327,38 @@ target_include_directories(test_v39_mmap_sync_event_lpae PRIVATE
 )
 target_link_libraries(test_v39_mmap_sync_event_lpae PRIVATE mali_kbase_ko pthread)
 add_test(NAME test_v39_mmap_sync_event_lpae COMMAND test_v39_mmap_sync_event_lpae)
+
+add_executable(test_v40_g4_g5_fw_dmabuf_async ${MALI_KBASE_SHARED_DIR}/tests/test_v40_g4_g5_fw_dmabuf_async.c)
+target_include_directories(test_v40_g4_g5_fw_dmabuf_async PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${MALI_KBASE_SHARED_DIR}/include
+    ${MALI_KBASE_SHARED_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/include/uapi
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${MALI_KBASE_SHARED_DIR}/shim_include
+    ${MALI_KBASE_SHARED_DIR}/shim_include/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/csf
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/hw_access
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/hw_access/regmap
+)
+target_compile_options(test_v40_g4_g5_fw_dmabuf_async PRIVATE
+    -include ${MALI_KBASE_SHARED_DIR}/shim_include/linux/kconfig.h
+)
+target_link_libraries(test_v40_g4_g5_fw_dmabuf_async PRIVATE mali_kbase_ko pthread)
+add_test(NAME test_v40_g4_g5_fw_dmabuf_async COMMAND test_v40_g4_g5_fw_dmabuf_async)
+
+add_executable(test_v40_preload_epoll_mprotect ${MALI_KBASE_SHARED_DIR}/tests/test_v40_preload_epoll_mprotect.c)
+target_include_directories(test_v40_preload_epoll_mprotect PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${MALI_KBASE_SHARED_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/include/uapi
+)
+target_compile_definitions(test_v40_preload_epoll_mprotect PRIVATE
+    KBASE_EMU_SO_PATH="$<TARGET_FILE:mali_kbase_emu>"
+)
+target_link_libraries(test_v40_preload_epoll_mprotect PRIVATE dl pthread)
+add_dependencies(test_v40_preload_epoll_mprotect mali_kbase_emu)
+add_test(NAME test_v40_preload_epoll_mprotect COMMAND test_v40_preload_epoll_mprotect)

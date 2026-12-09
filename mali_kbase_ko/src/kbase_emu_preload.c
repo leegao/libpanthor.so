@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <linux/sync_file.h>
 #include <sys/mman.h>
@@ -23,6 +24,7 @@
 
 extern void ukshim_vfs_notify_fd_closed(int fd) __attribute__((weak));
 extern void ukshim_vfs_notify_fd_dup(int oldfd, int newfd) __attribute__((weak));
+extern int kbase_ko_dmabuf_ioctl(int fd, unsigned long req, void *arg);
 
 struct kbase_fd_ref {
 	struct kbase_ko_context *ctx;
@@ -372,6 +374,16 @@ int ioctl(int fd, unsigned long request, ...)
 			return src;
 		}
 	}
+	if (_IOC_TYPE(request) == 'b') {
+		int drc = kbase_ko_dmabuf_ioctl(fd, request, arg);
+		if (drc != -ENOTTY) {
+			if (drc < 0) {
+				errno = -drc;
+				return -1;
+			}
+			return drc;
+		}
+	}
 	static int (*real_ioctl)(int, unsigned long, ...) = NULL;
 	if (!real_ioctl)
 		real_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
@@ -458,6 +470,57 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 		}
 	}
 	return real_poll(fds, nfds, timeout);
+}
+
+int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+{
+	static int (*real_epoll_ctl)(int, int, int, struct epoll_event *) = NULL;
+	if (!real_epoll_ctl)
+		real_epoll_ctl = (int (*)(int, int, int, struct epoll_event *))dlsym(RTLD_NEXT, "epoll_ctl");
+	if (is_mali_fd_num(fd)) {
+		struct kbase_ko_context *c = fd_to_ctx(fd);
+		if (!c) {
+			errno = EBADF;
+			return -1;
+		}
+		int efd = kbase_ko_get_event_fd(c);
+		if (efd < 0) {
+			errno = EBADF;
+			return -1;
+		}
+		return real_epoll_ctl(epfd, op, efd, event);
+	}
+	return real_epoll_ctl(epfd, op, fd, event);
+}
+
+int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
+{
+	static int (*real_epoll_wait)(int, struct epoll_event *, int, int) = NULL;
+	if (!real_epoll_wait)
+		real_epoll_wait = (int (*)(int, struct epoll_event *, int, int))dlsym(RTLD_NEXT, "epoll_wait");
+	return real_epoll_wait(epfd, events, maxevents, timeout);
+}
+
+int epoll_pwait(int epfd, struct epoll_event *events, int maxevents, int timeout,
+		const sigset_t *sigmask)
+{
+	static int (*real_epoll_pwait)(int, struct epoll_event *, int, int, const sigset_t *) = NULL;
+	if (!real_epoll_pwait)
+		real_epoll_pwait = (int (*)(int, struct epoll_event *, int, int, const sigset_t *))dlsym(RTLD_NEXT, "epoll_pwait");
+	return real_epoll_pwait(epfd, events, maxevents, timeout, sigmask);
+}
+
+int mprotect(void *addr, size_t len, int prot)
+{
+	static int (*real_mprotect)(void *, size_t, int) = NULL;
+	if (!real_mprotect)
+		real_mprotect = (int (*)(void *, size_t, int))dlsym(RTLD_NEXT, "mprotect");
+	int vrc = kbase_ko_vma_mprotect(addr, len, prot);
+	if (vrc < 0) {
+		errno = -vrc;
+		return -1;
+	}
+	return real_mprotect(addr, len, prot);
 }
 
 ssize_t read(int fd, void *buf, size_t count)
@@ -693,4 +756,14 @@ int mali_kbase_backend_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 ssize_t mali_kbase_backend_read(int fd, void *buf, size_t count)
 {
 	return kbase_backend_read_cb(fd, buf, count);
+}
+
+__attribute__((destructor)) static void kbase_emu_preload_fini(void)
+{
+	pthread_mutex_lock(&g_preload_lock);
+	struct kbase_ko_device *dev = g_dev;
+	g_dev = NULL;
+	pthread_mutex_unlock(&g_preload_lock);
+	if (dev)
+		kbase_ko_device_destroy(dev);
 }

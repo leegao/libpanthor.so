@@ -40,10 +40,12 @@ drivers/gpu/arm/midgard/csf/mali_kbase_csf_csg.c
 drivers/gpu/arm/midgard/csf/mali_kbase_csf_csg.h
 drivers/gpu/arm/midgard/csf/mali_kbase_csf_event.c
 drivers/gpu/arm/midgard/csf/mali_kbase_csf_event.h
+drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware.c
+drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_cfg.c
 drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_cfg.h
+drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_core_dump.h
 drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_log.c
 drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_log.h
-drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_no_mali.c
 drivers/gpu/arm/midgard/csf/mali_kbase_csf_heap_context_alloc.c
 drivers/gpu/arm/midgard/csf/mali_kbase_csf_heap_context_alloc.h
 drivers/gpu/arm/midgard/csf/mali_kbase_csf_kcpu.c

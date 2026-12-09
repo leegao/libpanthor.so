@@ -33,9 +33,14 @@ struct dma_buf {
 	void *priv;
 	int fd;
 	int memfd;
+	unsigned long st_dev;
+	unsigned long st_ino;
 	void *virt_base;
+	struct page *ext_pages;
+	uint64_t ext_gpa;
 	struct page **pages;
 	size_t nr_pages;
+	uint64_t sync_count;
 	atomic_t refcount;
 };
 
@@ -62,5 +67,7 @@ int dma_buf_begin_cpu_access(struct dma_buf *dmabuf, enum dma_data_direction dir
 int dma_buf_end_cpu_access(struct dma_buf *dmabuf, enum dma_data_direction direction);
 int dma_buf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma, unsigned long pgoff);
 void get_dma_buf(struct dma_buf *dmabuf);
+int kbase_ko_dmabuf_ioctl(int fd, unsigned long req, void *arg);
+void kbase_ko_dmabuf_notify_close(int fd);
 
 #endif /* _KBASE_SHIM_LINUX_DMA_BUF_H_ */

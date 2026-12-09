@@ -4,6 +4,17 @@
 #include <mali_kbase.h>
 #include <linux/device.h>
 
+#ifndef CSF_FIRMWARE_ENTRY_READ
+#define CSF_FIRMWARE_ENTRY_READ       (1ul << 0)
+#define CSF_FIRMWARE_ENTRY_WRITE      (1ul << 1)
+#define CSF_FIRMWARE_ENTRY_EXECUTE    (1ul << 2)
+#define CSF_FIRMWARE_ENTRY_CACHE_MODE (3ul << 3)
+#define CSF_FIRMWARE_ENTRY_PROTECTED  (1ul << 5)
+#define CSF_FIRMWARE_ENTRY_SHARED     (1ul << 30)
+#define CSF_FIRMWARE_ENTRY_ZERO       (1ul << 31)
+#endif
+
+
 #ifndef GLB_PROGRESS_TIMER_TIMEOUT_MAX
 #define GLB_PROGRESS_TIMER_TIMEOUT_MAX 0xFFFFFFFFULL
 #endif
@@ -91,4 +102,11 @@ void kbase_csf_firmware_global_input_mask(const struct kbase_csf_global_iface *c
 u32 kbase_csf_firmware_global_input_read(const struct kbase_csf_global_iface *const iface, u32 offset);
 u32 kbase_csf_firmware_global_output(const struct kbase_csf_global_iface *const iface, u32 offset);
 
+
+#ifndef MIN_SUPPORTED_STREAMS_PER_GROUP
+#define MIN_SUPPORTED_STREAMS_PER_GROUP 1U
+#endif
+#ifndef MIN_SUPPORTED_CSGS
+#define MIN_SUPPORTED_CSGS 1U
+#endif
 #endif /* _KBASE_SHIM_MALI_KBASE_CSF_FIRMWARE_H_ */

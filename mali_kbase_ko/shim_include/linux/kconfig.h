@@ -3,6 +3,9 @@
 #ifndef CONFIG_64BIT
 #define CONFIG_64BIT 1
 #endif
+#ifndef CONFIG_SYSFS
+#define CONFIG_SYSFS 1
+#endif
 #ifndef IS_ENABLED
 #define __ukshim_arg_placeholder_1 0,
 #define __ukshim_take_second_arg(__ignored, val, ...) val

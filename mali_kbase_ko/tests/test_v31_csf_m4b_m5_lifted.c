@@ -51,7 +51,7 @@ static void test_m4b_csf_and_scheduler(struct kbase_device *kbdev)
 	/* Verify kbase_ko_kbdev_create() invoked lifted kbase_csf_scheduler_early_init(). */
 	V31_CHECK(kbdev->csf.scheduler.state == SCHED_SUSPENDED);
 	V31_CHECK(kbdev->csf.scheduler.csg_scheduling_period_ms > 0);
-	V31_CHECK(kbdev->csf.scheduler.csg_slots == kbdev->csf.scheduler.csg_slots_storage);
+	V31_CHECK(kbdev->csf.scheduler.csg_slots != NULL);
 	V31_CHECK(kbase_csf_scheduler_get_nr_active_csgs(kbdev) == 0);
 	V31_CHECK(!kbase_csf_scheduler_protected_mode_in_use(kbdev));
 

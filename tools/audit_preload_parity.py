@@ -40,6 +40,10 @@ REQUIRED_COMMON_POSIX_SYSCALLS: Tuple[str, ...] = (
 )
 
 REQUIRED_KBASE_EXTRA_SYSCALLS: Tuple[str, ...] = (
+    "epoll_ctl",
+    "epoll_pwait",
+    "epoll_wait",
+    "mprotect",
     "read",
 )
 

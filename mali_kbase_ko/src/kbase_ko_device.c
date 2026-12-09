@@ -51,6 +51,7 @@ struct kbase_ko_context {
 	uint32_t id;
 	void *as_handle;
 	int event_fd;
+	pthread_mutex_t event_lock;
 	void *user_reg_page;
 	void *lifted_ctx;
 };
@@ -103,6 +104,21 @@ void kbase_ko_device_get_stats(struct kbase_ko_device *dev, struct kbase_ko_stat
 	pthread_mutex_lock(&dev->lock);
 	*out = dev->stats;
 	pthread_mutex_unlock(&dev->lock);
+}
+
+static void kctx_signal_cpu_event_and_fd(struct kbase_ko_context *kctx)
+{
+	if (!kctx || !kctx->dev)
+		return;
+	struct kbase_ko_device *dev = kctx->dev;
+	pthread_mutex_lock(&kctx->event_lock);
+	if (kctx->lifted_ctx)
+		kbase_ko_lifted_signal_cpu_event(kctx->lifted_ctx);
+	if (kctx->event_fd >= 0 && dev->abi.os.signal_event_fd &&
+	    (!kctx->lifted_ctx || kbase_ko_lifted_poll(kctx->lifted_ctx) > 0)) {
+		dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
+	}
+	pthread_mutex_unlock(&kctx->event_lock);
 }
 
 static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx);
@@ -161,6 +177,7 @@ struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev)
 	pthread_mutex_unlock(&dev->lock);
 
 	kctx->as_handle = dev->abi.mmu.create_as(dev->abi.ctx, 48U);
+	pthread_mutex_init(&kctx->event_lock, NULL);
 	kctx->event_fd = dev->abi.os.alloc_event_fd ? dev->abi.os.alloc_event_fd(dev->abi.ctx) : -1;
 	kctx->lifted_ctx = kbase_ko_lifted_open(dev->kbdev, kctx,
 						csf_drain_bridge_cb,
@@ -192,6 +209,7 @@ void kbase_ko_close(struct kbase_ko_context *kctx)
 		dev->abi.mmu.destroy_as(dev->abi.ctx, kctx->as_handle);
 	if (kctx->event_fd >= 0 && dev->abi.os.close_event_fd)
 		dev->abi.os.close_event_fd(dev->abi.ctx, kctx->event_fd);
+	pthread_mutex_destroy(&kctx->event_lock);
 	pthread_mutex_destroy(&kctx->lock);
 	free(kctx);
 }
@@ -286,17 +304,12 @@ static void drain_one_lifted_queue_cb(void *user,
 
 static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx)
 {
-	struct kbase_ko_device *dev = kctx->dev;
 	for (int pass = 0; pass < 16; pass++) {
 		struct kbase_drain_pass_ctx pctx = { .kctx = kctx, .progress = false };
 		kbase_ko_lifted_csf_foreach_bound_queue(kctx->lifted_ctx,
 							drain_one_lifted_queue_cb, &pctx);
-		if (pctx.progress) {
-			if (kctx->lifted_ctx)
-				kbase_ko_lifted_signal_cpu_event(kctx->lifted_ctx);
-			if (kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
-				dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
-		}
+		if (pctx.progress)
+			kctx_signal_cpu_event_and_fd(kctx);
 		if (!pctx.progress)
 			break;
 	}
@@ -717,10 +730,8 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_EVENT_SIGNAL): {
 		ret = kbase_ko_lifted_csf_event_signal(kctx->lifted_ctx);
-		if (ret == 0 && kctx->lifted_ctx)
-			kbase_ko_lifted_signal_cpu_event(kctx->lifted_ctx);
-		if (kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
-			dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
+		if (ret == 0)
+			kctx_signal_cpu_event_and_fd(kctx);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_MEM_EXEC_INIT): {
@@ -886,10 +897,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 			if (ret == 0) {
 				kcpu_post_enqueue_bridge_unlocked(kctx, ke, &wva_snap);
 				drain_runnable_cs_queues_unlocked(kctx);
-				if (kctx->lifted_ctx)
-					kbase_ko_lifted_signal_cpu_event(kctx->lifted_ctx);
-				if (kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
-					dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
+				kctx_signal_cpu_event_and_fd(kctx);
 			}
 		}
 		break;
@@ -1069,24 +1077,28 @@ ssize_t kbase_ko_read_event(struct kbase_ko_context *kctx, void *buf, size_t cou
 {
 	if (!kctx || !buf || count == 0)
 		return 0;
+	pthread_mutex_lock(&kctx->event_lock);
+	if (kctx->event_fd >= 0) {
+		uint64_t drain_val = 0;
+		(void)read(kctx->event_fd, &drain_val, sizeof(drain_val));
+	}
 	if (kctx->lifted_ctx && kbase_ko_lifted_poll(kctx->lifted_ctx) > 0) {
 		ssize_t lr = kbase_ko_lifted_read(kctx->lifted_ctx, buf, count);
 		if (lr > 0) {
-			if (kctx->event_fd >= 0) {
-				uint64_t drain_val = 0;
-				(void)read(kctx->event_fd, &drain_val, sizeof(drain_val));
+			if (kbase_ko_lifted_poll(kctx->lifted_ctx) > 0 &&
+			    kctx->event_fd >= 0 && kctx->dev && kctx->dev->abi.os.signal_event_fd) {
+				kctx->dev->abi.os.signal_event_fd(kctx->dev->abi.ctx, kctx->event_fd);
 			}
+			pthread_mutex_unlock(&kctx->event_lock);
 			return lr;
 		}
 		if (lr < 0) {
+			pthread_mutex_unlock(&kctx->event_lock);
 			errno = (int)(-lr);
 			return -1;
 		}
 	}
-	if (kctx->event_fd >= 0) {
-		uint64_t val = 0;
-		(void)read(kctx->event_fd, &val, sizeof(val));
-	}
+	pthread_mutex_unlock(&kctx->event_lock);
 	errno = EAGAIN;
 	return -1;
 }

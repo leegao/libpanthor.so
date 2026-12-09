@@ -272,12 +272,12 @@ static inline bool kbase_refcount_dec_and_test(kbase_refcount_t *r)
 	return __atomic_sub_fetch(&r->counter, 1, __ATOMIC_SEQ_CST) == 0;
 }
 
-struct mutex { int locked; };
+struct mutex { pthread_mutex_t m; int locked; };
 #ifndef DEFINE_MUTEX
-#define DEFINE_MUTEX(name) struct mutex name = { 0 }
+#define DEFINE_MUTEX(name) struct mutex name = { PTHREAD_MUTEX_INITIALIZER, 0 }
 #endif
-static inline void mutex_lock(struct mutex *m) { if (m) m->locked = 1; }
-static inline void mutex_unlock(struct mutex *m) { if (m) m->locked = 0; }
+static inline void mutex_lock(struct mutex *m) { if (m) { pthread_mutex_lock(&m->m); m->locked = 1; } }
+static inline void mutex_unlock(struct mutex *m) { if (m) { m->locked = 0; pthread_mutex_unlock(&m->m); } }
 static inline void lockdep_assert_held(const struct mutex *m) { (void)m; }
 
 static inline void *kzalloc(size_t sz, int gfp) { (void)gfp; return calloc(1, sz); }
@@ -344,15 +344,18 @@ struct file_operations {
 	unsigned long (*get_unmapped_area)(struct file *, unsigned long, unsigned long, unsigned long, unsigned long);
 };
 typedef struct { int dummy; } wait_queue_head_t;
+uint64_t kbase_ko_wq_seq(const void *wq);
+void kbase_ko_wq_wake(const void *wq);
+void kbase_ko_wq_wait_seq(const void *wq, uint64_t seq, unsigned int timeout_ms);
 static inline void init_waitqueue_head(wait_queue_head_t *wq) { if (wq) wq->dummy = 0; }
-static inline void wake_up_interruptible(wait_queue_head_t *wq) { (void)wq; }
-static inline void wake_up_all(wait_queue_head_t *wq) { (void)wq; }
-static inline void wake_up(wait_queue_head_t *wq) { (void)wq; }
+static inline void wake_up_interruptible(wait_queue_head_t *wq) { if (wq) kbase_ko_wq_wake(wq); }
+static inline void wake_up_all(wait_queue_head_t *wq) { if (wq) kbase_ko_wq_wake(wq); }
+static inline void wake_up(wait_queue_head_t *wq) { if (wq) kbase_ko_wq_wake(wq); }
 #ifndef wait_event_interruptible
 #define wait_event_interruptible(wq, condition) ((void)(wq), (condition) ? 0 : 0)
 #endif
 #ifndef wait_event_killable_timeout
-#define wait_event_killable_timeout(wq, condition, timeout) ((void)(wq), (condition) ? (long)(timeout) : 1L)
+#define wait_event_killable_timeout(wq, condition, timeout) ((void)(wq), (condition) ? (((long)(timeout) > 0L) ? (long)(timeout) : 1L) : 1L)
 #endif
 #ifndef MMA_VIOLATION
 #define MMA_VIOLATION 0
@@ -458,11 +461,36 @@ struct clk;
 struct module { int refcnt; };
 static inline void module_put(struct module *m) { if (m) m->refcnt--; }
 
+struct kobject {
+	const char *name;
+	struct kobject *parent;
+	const struct kobj_type *ktype;
+	atomic_t refcount;
+};
+
+struct attribute {
+	const char *name;
+	unsigned short mode;
+};
+
+struct sysfs_ops {
+	ssize_t (*show)(struct kobject *, struct attribute *, char *);
+	ssize_t (*store)(struct kobject *, struct attribute *, const char *, size_t);
+};
+
+struct attribute_group;
+
+struct kobj_type {
+	void (*release)(struct kobject *kobj);
+	const struct sysfs_ops *sysfs_ops;
+	const struct attribute_group **default_groups;
+};
+
 struct device {
 	u64 *dma_mask;
 	u64 coherent_dma_mask;
 	void *dma_parms;
-	int kobj;
+	struct kobject kobj;
 	struct device_node *of_node;
 	void *driver_data;
 	struct {
@@ -1437,14 +1465,18 @@ void kbase_mmu_hw_configure(struct kbase_device *kbdev, struct kbase_as *as);
 
 #ifndef _KBASE_UKSHIM_COMPLETION_DEFINED
 #define _KBASE_UKSHIM_COMPLETION_DEFINED
-struct completion { int done; };
-static inline void init_completion(struct completion *c) { if (c) c->done = 0; }
-static inline void complete(struct completion *c) { if (c) c->done = 1; }
-static inline void complete_all(struct completion *c) { if (c) c->done = 1; }
-static inline unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t)
-{
-	return (c && c->done) ? (t ? t : 1UL) : 0UL;
-}
+struct completion { unsigned int done; };
+void init_completion(struct completion *c);
+void reinit_completion(struct completion *c);
+void complete(struct completion *c);
+void complete_all(struct completion *c);
+void wait_for_completion(struct completion *c);
+int wait_for_completion_interruptible(struct completion *c);
+int wait_for_completion_killable(struct completion *c);
+unsigned long wait_for_completion_timeout(struct completion *c, unsigned long timeout);
+long wait_for_completion_interruptible_timeout(struct completion *c, unsigned long timeout);
+bool try_wait_for_completion(struct completion *c);
+bool completion_done(struct completion *c);
 #endif
 static inline int atomic_cmpxchg(atomic_t *v, int old_val, int new_val)
 {
@@ -1626,13 +1658,13 @@ struct hrtimer {
 	enum hrtimer_restart (*function)(struct hrtimer *);
 	ktime_t expires;
 };
-static inline void hrtimer_init(struct hrtimer *t, int clock_id, enum hrtimer_mode mode) { (void)clock_id; (void)mode; memset(t, 0, sizeof(*t)); }
-static inline void hrtimer_start(struct hrtimer *t, ktime_t tim, enum hrtimer_mode mode) { (void)mode; if (t) t->expires = tim; }
-static inline int hrtimer_cancel(struct hrtimer *t) { (void)t; return 0; }
-static inline int hrtimer_try_to_cancel(struct hrtimer *t) { (void)t; return 0; }
-static inline bool hrtimer_active(const struct hrtimer *t) { (void)t; return false; }
-static inline bool hrtimer_is_queued(struct hrtimer *t) { (void)t; return false; }
-static inline u64 hrtimer_forward_now(struct hrtimer *t, ktime_t interval) { (void)t; (void)interval; return 1; }
+void hrtimer_init(struct hrtimer *t, int clock_id, enum hrtimer_mode mode);
+void hrtimer_start(struct hrtimer *t, ktime_t tim, enum hrtimer_mode mode);
+int hrtimer_cancel(struct hrtimer *t);
+int hrtimer_try_to_cancel(struct hrtimer *t);
+bool hrtimer_active(const struct hrtimer *t);
+bool hrtimer_is_queued(struct hrtimer *t);
+u64 hrtimer_forward_now(struct hrtimer *t, ktime_t interval);
 static inline ktime_t ns_to_ktime(u64 ns) { return (ktime_t)ns; }
 static inline ktime_t ms_to_ktime(u64 ms) { return (ktime_t)(ms * 1000000ULL); }
 static inline ktime_t ktime_set(const s64 secs, const unsigned long nsecs) { return (ktime_t)(secs * 1000000000LL + (s64)nsecs); }
@@ -1687,8 +1719,8 @@ static inline unsigned long find_first_zero_bit(const unsigned long *addr, unsig
 	}
 	return size;
 }
-static inline void mutex_init(struct mutex *m) { if (m) m->locked = 0; }
-static inline void mutex_destroy(struct mutex *m) { (void)m; }
+static inline void mutex_init(struct mutex *m) { if (m) { pthread_mutex_init(&m->m, NULL); m->locked = 0; } }
+static inline void mutex_destroy(struct mutex *m) { if (m) { pthread_mutex_destroy(&m->m); m->locked = 0; } }
 #ifndef pr_warn
 #define pr_warn(fmt, ...) do { (void)(fmt); } while (0)
 #endif
@@ -1964,6 +1996,67 @@ struct kbase_csf_fw_io { spinlock_t lock; bool gpu_suspended; };
 #define DEVICE_ATTR_WO(_name) struct device_attribute dev_attr_##_name = { .attr = { .name = #_name } }
 #endif
 
+struct kbase_csf_firmware_core_dump {
+	u32 mcu_regs_addr;
+	u16 version;
+	bool available;
+};
+
+struct kbase_timeline;
+
+
+#ifndef VERIFY_OCTAL_PERMISSIONS
+#define VERIFY_OCTAL_PERMISSIONS(perms) (perms)
+#endif
+#ifndef ATTRIBUTE_GROUPS
+#define ATTRIBUTE_GROUPS(_name) 	static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; 	static const struct attribute_group *_name##_groups[] = { &_name##_group, NULL }
+#endif
+#ifndef module_param_string
+#define module_param_string(name, string, len, perm)
+#endif
+#ifndef round_up
+#define round_up(x, y) ((((x) - 1) | ((y) - 1)) + 1)
+#endif
+
+static inline struct kobject *kobject_create_and_add(const char *name, struct kobject *parent)
+{
+	struct kobject *kobj = (struct kobject *)calloc(1, sizeof(*kobj));
+	if (kobj) {
+		kobj->name = name;
+		kobj->parent = parent;
+		atomic_set(&kobj->refcount, 1);
+	}
+	return kobj;
+}
+static inline int kobject_init_and_add(struct kobject *kobj, const struct kobj_type *ktype,
+				       struct kobject *parent, const char *fmt, ...)
+{
+	(void)fmt;
+	if (!kobj)
+		return -EINVAL;
+	kobj->ktype = ktype;
+	kobj->parent = parent;
+	atomic_set(&kobj->refcount, 1);
+	return 0;
+}
+static inline void kobject_del(struct kobject *kobj) { (void)kobj; }
+static inline void kobject_put(struct kobject *kobj)
+{
+	if (!kobj)
+		return;
+	if (__atomic_sub_fetch(&kobj->refcount.counter, 1, __ATOMIC_ACQ_REL) <= 0) {
+		if (kobj->ktype && kobj->ktype->release)
+			kobj->ktype->release(kobj);
+		else
+			free(kobj);
+	}
+}
+static inline int of_property_count_u32_elems(const struct device_node *np, const char *propname)
+{
+	(void)np; (void)propname;
+	return -EINVAL;
+}
+
 struct kbase_irq_info {
 	int irq;
 	unsigned long flags;
@@ -2076,7 +2169,7 @@ struct kbase_device {
 	struct kbase_irq_info irqs[3];
 	u32 nr_irqs;
 	bool infinite_cache_active_default;
-	void *timeline;
+	struct kbase_timeline *timeline;
 	atomic_t timeline_flags;
 	struct list_head entry;
 	struct work_struct protected_mode_hwcnt_disable_work;
@@ -2167,6 +2260,10 @@ struct kbase_device {
 		atomic_t pending_gpuq_kicks;
 		struct list_head pending_gpuq_kick_queues[KBASE_QUEUE_GROUP_PRIORITY_COUNT];
 		spinlock_t pending_gpuq_kick_queues_lock;
+		struct kobject *fw_cfg_kobj;
+		struct kbase_csf_firmware_core_dump fw_core_dump;
+		u32 *quirks_ext;
+		u32 page_fault_cnt_ptr_address;
 		u32 *page_fault_cnt_ptr;
 		u32 page_fault_cnt;
 		struct protected_memory_allocator_device *pma_dev;
@@ -2450,7 +2547,7 @@ void kbase_csf_scheduler_wakeup(struct kbase_device *kbdev);
 #define dev_WARN_ONCE(dev, cond, fmt, ...) do { (void)(dev); (void)(cond); (void)(fmt); } while (0)
 #endif
 #ifndef kbase_csf_wait_event_killable_timeout
-#define kbase_csf_wait_event_killable_timeout(kbdev, wq, cond, timeout) ((void)(kbdev), (void)(wq), (cond) ? (long)(timeout) : 1L)
+#define kbase_csf_wait_event_killable_timeout(kbdev, wq, cond, timeout) ((void)(kbdev), (void)(wq), (cond) ? (((long)(timeout) > 0L) ? (long)(timeout) : 1L) : 1L)
 #endif
 /* provided by lifted mmu/mali_kbase_mmu.c */
 /* provided by lifted mmu/mali_kbase_mmu.c */
@@ -2458,7 +2555,15 @@ void kbase_ctx_sched_remove_ctx_nolock(struct kbase_context *kctx);
 /* provided by lifted mali_kbase_mem[_linux].c */
 /* provided by lifted mali_kbase_mem[_linux].c */
 #ifndef wait_event
-#define wait_event(wq, cond) do { (void)(wq); (void)(cond); } while (0)
+#define wait_event(wq, cond) do { \
+	unsigned int __wq_spins = 0; \
+	while (!(cond)) { \
+		uint64_t __wq_seq = kbase_ko_wq_seq(&(wq)); \
+		if (cond) break; \
+		kbase_ko_wq_wait_seq(&(wq), __wq_seq, 25U); \
+		if (++__wq_spins >= 200U) break; \
+	} \
+} while (0)
 #ifndef WQ_HIGHPRI
 #define WQ_HIGHPRI (1U << 4)
 #endif
@@ -2468,7 +2573,7 @@ void kbase_ctx_sched_remove_ctx_nolock(struct kbase_context *kctx);
 #ifndef wait_event_killable
 #define wait_event_killable(wq, cond) ((void)(wq), (cond) ? 0 : 0)
 #endif
-static inline bool mutex_is_locked(struct mutex *m) { (void)m; return false; }
+static inline bool mutex_is_locked(struct mutex *m) { return m ? (m->locked != 0) : false; }
 #endif
 #ifndef KBASE_TLSTREAM_TL_NEW_CTX
 #define KBASE_TLSTREAM_TL_NEW_CTX(kbdev, kctx, id, tgid) do { (void)(kbdev); (void)(kctx); (void)(id); (void)(tgid); } while (0)
@@ -2654,9 +2759,11 @@ static inline bool schedule_work(struct work_struct *work)
 static inline int mutex_trylock(struct mutex *m)
 {
 	if (!m) return 0;
-	if (m->locked) return 0;
-	m->locked = 1;
-	return 1;
+	if (pthread_mutex_trylock(&m->m) == 0) {
+		m->locked = 1;
+		return 1;
+	}
+	return 0;
 }
 /* kbase_csf_fw_io_wait_event_timeout provided by upstream csf/mali_kbase_csf_fw_io.h */
 
@@ -2743,12 +2850,10 @@ static inline void kbase_timer_setup(struct timer_list *t, void (*cb)(struct tim
 {
 	if (t) { t->function = cb; t->expires = 0; }
 }
-static inline int mod_timer(struct timer_list *t, unsigned long expires)
-{
-	if (t) t->expires = expires;
-	return 0;
-}
-static inline int del_timer_sync(struct timer_list *t) { (void)t; return 0; }
+int mod_timer(struct timer_list *t, unsigned long expires);
+int del_timer(struct timer_list *t);
+int del_timer_sync(struct timer_list *t);
+int timer_pending(const struct timer_list *t);
 bool kbase_ko_queue_work(struct work_struct *w);
 bool kbase_ko_cancel_work_sync(struct work_struct *w);
 static inline bool cancel_work_sync(struct work_struct *w) { return kbase_ko_cancel_work_sync(w); }
@@ -2760,7 +2865,7 @@ static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w
 	(void)wq;
 	return kbase_ko_queue_work(w);
 }
-static inline void destroy_workqueue(struct workqueue_struct *wq) { free(wq); }
+void destroy_workqueue(struct workqueue_struct *wq);
 void kbase_csf_scheduler_enqueue_kcpuq_work(struct kbase_kcpu_command_queue *q);
 /* provided by lifted mali_kbase_mem[_linux].c */
 /* provided by lifted mali_kbase_mem[_linux].c */
@@ -2898,10 +3003,9 @@ void kbase_ctx_sched_release_ctx_lock(struct kbase_context *kctx);
 
 
 #ifndef KBASE_DEVICE_REG_SIZE
-#define KBASE_DEVICE_REG_SIZE 0x10000U
+#define KBASE_DEVICE_REG_SIZE 0x480000U
 #endif
 #ifndef DEVICE_ATTR_RW
-struct attribute { const char *name; };
 struct device_attribute { struct attribute attr; };
 #define DEVICE_ATTR_RW(_name) struct device_attribute dev_attr_##_name = { .attr = { .name = #_name } }
 #ifndef DEVICE_ATTR
@@ -3177,7 +3281,7 @@ static inline void __vm_flags_mod(struct vm_area_struct *vma, vm_flags_t set, vm
 	}
 }
 static inline bool flush_work(struct work_struct *work) { (void)work; return false; }
-static inline void flush_workqueue(struct workqueue_struct *wq) { (void)wq; }
+void flush_workqueue(struct workqueue_struct *wq);
 static inline dma_addr_t kbase_dma_addr_from_tagged(struct tagged_addr t)
 {
 	return (dma_addr_t)as_phys_addr_t(t);
@@ -3418,11 +3522,13 @@ static inline bool schedule_delayed_work(struct delayed_work *dwork, unsigned lo
 	(void)dwork; (void)delay;
 	return true;
 }
-static inline bool cancel_delayed_work_sync(struct delayed_work *dwork)
-{
-	(void)dwork;
-	return false;
-}
+bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay);
+bool cancel_delayed_work(struct delayed_work *dwork);
+bool cancel_delayed_work_sync(struct delayed_work *dwork);
+bool flush_delayed_work(struct delayed_work *dwork);
+void kbase_ko_async_quiesce_range(const void *base, size_t len);
+void kbase_ko_async_shutdown(void);
+void kbase_ko_vmcu_set_ack_suppress(bool suppress);
 static inline int kstrtoint(const char *s, unsigned int base, int *res)
 {
 	char *end = NULL;
@@ -3812,11 +3918,11 @@ int kbase_sync_imported_umm(struct kbase_context *kctx, struct kbase_va_region *
 int kbase_sync_now(struct kbase_context *kctx, struct basep_syncset *sset);
 void kbase_sync_single(struct kbase_context *kctx, struct tagged_addr t_cpu_pa, struct tagged_addr t_gpu_pa, off_t offset, size_t size, enum kbase_sync_type sync_fn);
 void kbase_sync_single_for_cpu(struct kbase_device *kbdev, dma_addr_t handle, size_t size, enum dma_data_direction dir);
-int kbase_timeline_init(void **timeline, void *flags);
+int kbase_timeline_init(struct kbase_timeline **timeline, void *flags);
 int kbase_timeline_io_acquire(struct kbase_device *kbdev, u32 flags);
 void kbase_timeline_io_debugfs_init(struct kbase_device *kbdev);
 void kbase_timeline_streams_flush(void *timeline);
-void kbase_timeline_term(void *timeline);
+void kbase_timeline_term(struct kbase_timeline *timeline);
 int kbase_update_region_flags(struct kbase_context *kctx, struct kbase_va_region *reg, unsigned long flags);
 void kbase_user_buf_empty_init(struct kbase_va_region *reg);
 int kbase_user_buf_from_dma_mapped_to_gpu_mapped(struct kbase_context *kctx, struct kbase_va_region *reg);

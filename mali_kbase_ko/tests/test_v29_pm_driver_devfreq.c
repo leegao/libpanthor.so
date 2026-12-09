@@ -67,8 +67,12 @@ static void test_lifted_pm_driver(struct kbase_device *kbdev)
 	V29_CHECK(kbdev->pm.backend.l2_state == KBASE_L2_ON);
 	V29_CHECK(kbase_pm_get_ready_cores(kbdev, KBASE_PM_CORE_L2) == 0x1ULL);
 
-	/* Verify CSF L2 powerdown -> powerup cycle via lifted pm_driver.c */
+	/* Verify CSF L2 powerdown -> powerup cycle via lifted pm_driver.c.
+	 * With real CSF firmware booted (firmware_inited==true), upstream pm_driver.c
+	 * gates L2 poweroff on MCU being OFF/not desired. */
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+	kbdev->pm.backend.mcu_desired = false;
+	kbdev->pm.backend.mcu_state = KBASE_MCU_OFF;
 	kbdev->pm.backend.l2_desired = false;
 	kbase_pm_update_state(kbdev);
 	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
@@ -76,6 +80,7 @@ static void test_lifted_pm_driver(struct kbase_device *kbdev)
 	V29_CHECK(kbase_pm_get_ready_cores(kbdev, KBASE_PM_CORE_L2) == 0ULL);
 
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+	kbdev->pm.backend.mcu_desired = true;
 	kbdev->pm.backend.l2_desired = true;
 	kbase_pm_update_state(kbdev);
 	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);

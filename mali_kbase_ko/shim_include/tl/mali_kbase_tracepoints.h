@@ -84,4 +84,22 @@
 #define KBASE_TLSTREAM_TL_KBASE_DEVICE_MCU_STATE(...) do {} while (0)
 #endif
 
+#ifndef KBASE_TLSTREAM_TL_KBASE_CSFFW_FW_DISABLING
+#define KBASE_TLSTREAM_TL_KBASE_CSFFW_FW_DISABLING(...) do {} while (0)
+#define KBASE_TLSTREAM_TL_KBASE_CSFFW_FW_ENABLING(...) do {} while (0)
+#define KBASE_TLSTREAM_TL_KBASE_CSFFW_FW_OFF(...) do {} while (0)
+#define KBASE_TLSTREAM_AUX_PROTECTED_ENTER_START(...) do {} while (0)
+#define KBASE_TLSTREAM_AUX_PROTECTED_ENTER_END(...) do {} while (0)
+#endif
+
+
+#ifndef KBASE_TLSTREAM_TL_KBASE_CSFFW_FW_RELOADING
+#define KBASE_TLSTREAM_TL_KBASE_CSFFW_FW_RELOADING(kbdev, ts) do { (void)(kbdev); (void)(ts); } while (0)
+#endif
+#ifndef KBASE_TLSTREAM_TL_KBASE_CSFFW_FW_REQUEST_HALT
+#define KBASE_TLSTREAM_TL_KBASE_CSFFW_FW_REQUEST_HALT(kbdev, ts) do { (void)(kbdev); (void)(ts); } while (0)
+#endif
+#ifndef KBASE_TLSTREAM_TL_KBASE_CSFFW_FW_REQUEST_SLEEP
+#define KBASE_TLSTREAM_TL_KBASE_CSFFW_FW_REQUEST_SLEEP(kbdev, ts) do { (void)(kbdev); (void)(ts); } while (0)
+#endif
 #endif

@@ -384,7 +384,6 @@ void *kbase_ko_lifted_open(void *kbdev_opaque,
 			if (!g_registered_kbdevs[i]) { g_registered_kbdevs[i] = kbdev; break; }
 		}
 	}
-	kbdev->csf.firmware_inited = true;
 	int minor = kbdev->mdev.minor;
 	pthread_mutex_unlock(&g_dev_reg_lock);
 
@@ -450,6 +449,14 @@ void kbase_ko_lifted_close(void *lctx_opaque)
 		}
 	}
 	lctx->synced_count = 0;
+
+	struct kbase_context *closing_kctx = lctx_get_kctx(lctx);
+	if (closing_kctx && lctx->kbdev && lctx->kbdev->csf.scheduler.kthread_running) {
+		/* VX504X08X kbase_csf_ctx_term() omits draining pending_sync_update;
+		 * drain before release() so mali-gpuq-kthread never dereferences a freed kctx. */
+		kbase_csf_scheduler_wait_for_kthread_pending_work(
+			lctx->kbdev, &closing_kctx->csf.pending_sync_update);
+	}
 
 	if (lctx->kbdev && lctx->kbdev->mdev.fops && lctx->kbdev->mdev.fops->release)
 		(void)lctx->kbdev->mdev.fops->release(&lctx->inode, &lctx->filp);
