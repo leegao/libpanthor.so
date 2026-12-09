@@ -149,6 +149,8 @@ int main(void)
 
 	struct kbase_ioctl_cs_queue_kick qk = { .buffer_gpu_addr = ring_gpu_va };
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_QUEUE_KICK, &qk) == 0);
+	for (int w = 0; w < 500 && *p_extract != 48ULL; w++)
+		usleep(1000);
 	CHECK(*p_extract == 48ULL);
 	CHECK(g_domain4_compute_calls == 1);
 	CHECK(g_domain4_last_spd_va == sync_gpu_va);

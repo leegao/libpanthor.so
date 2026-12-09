@@ -197,6 +197,8 @@ static void test_m5_5b_c_csf_and_doorbell_bridge(struct kbase_ko_context *kctx)
 	uint64_t udb_after = kbase_ko_lifted_get_user_doorbell_count();
 	V33_CHECK(udb_after == udb_before + 1ULL,
 		  "CS_QUEUE_KICK rang lifted kbase_csf_ring_cs_user_doorbell()");
+	for (int w = 0; w < 500 && *cs_extract != 3ULL * sizeof(uint64_t); w++)
+		usleep(1000);
 	V33_CHECK(*cs_extract == 3ULL * sizeof(uint64_t),
 		  "csf_emu drained all 3 instructions (CS_EXTRACT == CS_INSERT)");
 	V33_CHECK(sync_cpu[0] == 142ULL,

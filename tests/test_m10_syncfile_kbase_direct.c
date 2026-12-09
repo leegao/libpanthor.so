@@ -208,7 +208,9 @@ static void test_kbase_direct_uapi_and_per_csi_user_io(void)
 	struct kbase_ioctl_cs_queue_kick qk = { .buffer_gpu_addr = rb_va };
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_QUEUE_KICK, &qk) == 0);
 
-	/* Verify CS_EXTRACT updated at +0x2020 and SYNC_ADD32 wrote 7 */
+	/* Wait for async user-doorbell GPU worker to update CS_EXTRACT at +0x2020 */
+	for (int w = 0; w < 500 && *(volatile uint64_t *)((uint8_t *)uio + 0x2000 + 2 * 16) != 24ULL; w++)
+		usleep(1000);
 	CHECK(*(volatile uint64_t *)((uint8_t *)uio + 0x2000 + 2 * 16) == 24ULL);
 	CHECK(*(volatile uint32_t *)(uintptr_t)sync_va == 7U);
 

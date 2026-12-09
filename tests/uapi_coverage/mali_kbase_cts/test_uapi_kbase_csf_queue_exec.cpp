@@ -103,12 +103,16 @@ int main()
 
 	struct kbase_ioctl_cs_queue_kick qk0 { rb0_va };
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_QUEUE_KICK, &qk0) == 0);
-	/* Must have executed +1 and blocked at SYNC_WAIT32 */
+	/* Wait for async GPU worker to execute +1 and block at SYNC_WAIT32 */
+	for (int w = 0; w < 500 && __atomic_load_n(&data[0], __ATOMIC_ACQUIRE) != 1; w++)
+		usleep(1000);
 	CTS_CHECK(data[0] == 1);
 
 	/* Host satisfies CQS gate and wakes GPU via CS_EVENT_SIGNAL */
 	__atomic_store_n(&data[2], 1U, __ATOMIC_RELEASE);
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_EVENT_SIGNAL, nullptr) == 0);
+	for (int w = 0; w < 500 && (*ext0 != 8 * sizeof(uint64_t) || __atomic_load_n(&data[0], __ATOMIC_ACQUIRE) != 11); w++)
+		usleep(1000);
 	/* Must resume cleanly without re-running first +1: 1 + 10 == 11 */
 	CTS_CHECK(data[0] == 11);
 	CTS_CHECK(*ext0 == 8 * sizeof(uint64_t));
@@ -123,6 +127,8 @@ int main()
 
 	struct kbase_ioctl_cs_queue_kick qk1 { rb1_va };
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_QUEUE_KICK, &qk1) == 0);
+	for (int w = 0; w < 500 && (*ext1 != 3 * sizeof(uint64_t) || __atomic_load_n(&data[4], __ATOMIC_ACQUIRE) != 0x55AA1234U); w++)
+		usleep(1000);
 	CTS_CHECK(data[4] == 0x55AA1234U);
 	CTS_CHECK(*ext1 == 3 * sizeof(uint64_t));
 

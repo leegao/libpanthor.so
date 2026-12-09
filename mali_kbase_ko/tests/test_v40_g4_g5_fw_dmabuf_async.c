@@ -221,6 +221,8 @@ static void test_g4_2_zero_copy_dmabuf_gpu_exec(void)
 	memset(&kick, 0, sizeof(kick));
 	kick.buffer_gpu_addr = ring_va;
 	V40_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_QUEUE_KICK, &kick) == 0);
+	for (int w = 0; w < 500 && __atomic_load_n(&cpu_view[0], __ATOMIC_ACQUIRE) != 0x5023ULL; w++)
+		usleep(1000);
 
 	/* GPU read 0x5000 (written AFTER MEM_IMPORT) and added 0x23 -> 0x5023! */
 	V40_CHECK(cpu_view[0] == 0x5023ULL);

@@ -324,6 +324,8 @@ struct file_operations {
 	int (*open)(struct inode *, struct file *);
 	int (*release)(struct inode *, struct file *);
 	ssize_t (*read)(struct file *, char __user *, size_t, loff_t *);
+	ssize_t (*write)(struct file *, const char __user *, size_t, loff_t *);
+	loff_t (*llseek)(struct file *, loff_t, int);
 	__poll_t (*poll)(struct file *, poll_table *);
 	long (*unlocked_ioctl)(struct file *, unsigned int, unsigned long);
 	long (*compat_ioctl)(struct file *, unsigned int, unsigned long);
@@ -563,6 +565,7 @@ struct dma_fence {
 	u64 seqno;
 	atomic_t refcount;
 	int status; /* >0 signaled, 0 active, <0 error */
+	struct list_head cb_list;
 };
 
 long dma_fence_default_wait(struct dma_fence *fence, bool intr, long timeout);
@@ -624,6 +627,7 @@ struct page {
 	unsigned int order;
 	int refcount;
 	atomic_t _refcount;
+	bool is_external;
 };
 struct tagged_addr {
 	phys_addr_t tagged_addr;
@@ -1341,7 +1345,7 @@ enum kbase_context_flags {
 	KCTX_SCHEDULED = (1U << 4),
 };
 struct address_space { const struct movable_operations *m_ops; };
-struct inode { struct address_space *i_mapping; unsigned int i_rdev; };
+struct inode { struct address_space *i_mapping; unsigned int i_rdev; void *i_private; };
 struct file { int dummy; unsigned int f_mode; struct inode *f_inode; void *private_data; };
 struct pid { pid_t nr; };
 struct kbase_process {
@@ -2824,7 +2828,9 @@ int mod_timer(struct timer_list *t, unsigned long expires);
 int del_timer(struct timer_list *t);
 int del_timer_sync(struct timer_list *t);
 int timer_pending(const struct timer_list *t);
+bool kbase_ko_queue_work_on(struct workqueue_struct *wq, struct work_struct *w);
 bool kbase_ko_queue_work(struct work_struct *w);
+bool kbase_ko_flush_work(struct work_struct *w);
 bool kbase_ko_cancel_work_sync(struct work_struct *w);
 static inline bool cancel_work_sync(struct work_struct *w) { return kbase_ko_cancel_work_sync(w); }
 #ifndef INIT_WORK
@@ -2832,8 +2838,7 @@ static inline bool cancel_work_sync(struct work_struct *w) { return kbase_ko_can
 #endif
 static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
 {
-	(void)wq;
-	return kbase_ko_queue_work(w);
+	return kbase_ko_queue_work_on(wq, w);
 }
 void destroy_workqueue(struct workqueue_struct *wq);
 void kbase_csf_scheduler_enqueue_kcpuq_work(struct kbase_kcpu_command_queue *q);
@@ -2857,8 +2862,12 @@ static inline void dma_fence_init(struct dma_fence *f, const struct dma_fence_op
 	f->seqno = seqno;
 	f->status = 0;
 	atomic_set(&f->refcount, 1);
+	INIT_LIST_HEAD(&f->cb_list);
 }
 int kbase_ko_dma_fence_signal(struct dma_fence *f);
+int kbase_ko_dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
+				    void (*func)(struct dma_fence *, struct dma_fence_cb *));
+bool kbase_ko_dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *cb);
 static inline int dma_fence_signal(struct dma_fence *f)
 {
 	return kbase_ko_dma_fence_signal(f);
@@ -2870,13 +2879,11 @@ static inline void dma_fence_set_error_helper(struct dma_fence *f, int err)
 static inline int dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
 	void (*func)(struct dma_fence *, struct dma_fence_cb *))
 {
-	if (!f || f->status != 0) return -ENOENT;
-	(void)cb; (void)func;
-	return 0;
+	return kbase_ko_dma_fence_add_callback(f, cb, func);
 }
 static inline bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *cb)
 {
-	(void)f; (void)cb; return false;
+	return kbase_ko_dma_fence_remove_callback(f, cb);
 }
 struct sync_file *kbase_ko_sync_file_create(struct dma_fence *f);
 int kbase_ko_get_unused_fd_flags(unsigned int flags);
@@ -3233,7 +3240,7 @@ static inline void __vm_flags_mod(struct vm_area_struct *vma, vm_flags_t set, vm
 		vma->vm_flags &= ~clear;
 	}
 }
-static inline bool flush_work(struct work_struct *work) { (void)work; return false; }
+static inline bool flush_work(struct work_struct *work) { return kbase_ko_flush_work(work); }
 void flush_workqueue(struct workqueue_struct *wq);
 static inline dma_addr_t kbase_dma_addr_from_tagged(struct tagged_addr t)
 {
@@ -3894,4 +3901,12 @@ int wait_for_completion_interruptible(struct completion *x);
 u32 kbase_csf_interface_version(u32 major, u32 minor, u32 patch);
 bool kbase_csf_firmware_mcu_halted(struct kbase_device *kbdev);
 
+#include <linux/seq_file.h>
+#ifndef roundup
+#define roundup(x, y) ((((x) + ((y) - 1)) / (y)) * (y))
+#endif
+#include "mali_kbase_csf_firmware.h"
+int kbase_csf_scheduler_killable_wait_mcu_active(struct kbase_device *kbdev);
+int kbase_csf_firmware_req_core_dump(struct kbase_device *const kbdev);
+static inline int list_is_last(const struct list_head *list, const struct list_head *head) { return list->next == head; }
 #endif /* _MALI_KBASE_UKSHIM_H_ */

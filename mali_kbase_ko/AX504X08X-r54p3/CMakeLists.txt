@@ -74,6 +74,7 @@ add_library(mali_kbase_ko STATIC
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_fw_io.c
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware.c
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_cfg.c
+    upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_core_dump.c
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_mcu_shared_reg.c
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_reset_gpu.c
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_firmware_log.c
@@ -362,3 +363,24 @@ target_compile_definitions(test_v40_preload_epoll_mprotect PRIVATE
 target_link_libraries(test_v40_preload_epoll_mprotect PRIVATE dl pthread)
 add_dependencies(test_v40_preload_epoll_mprotect mali_kbase_emu)
 add_test(NAME test_v40_preload_epoll_mprotect COMMAND test_v40_preload_epoll_mprotect)
+
+add_executable(test_v41_g6_g7_g8_async_fault_wq ${MALI_KBASE_SHARED_DIR}/tests/test_v41_g6_g7_g8_async_fault_wq.c)
+target_include_directories(test_v41_g6_g7_g8_async_fault_wq PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${MALI_KBASE_SHARED_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/include/uapi
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${MALI_KBASE_SHARED_DIR}/shim_include
+    ${MALI_KBASE_SHARED_DIR}/shim_include/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/csf
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/hw_access
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/hw_access/regmap
+)
+target_compile_options(test_v41_g6_g7_g8_async_fault_wq PRIVATE
+    -include ${MALI_KBASE_SHARED_DIR}/shim_include/linux/kconfig.h
+)
+target_link_libraries(test_v41_g6_g7_g8_async_fault_wq PRIVATE mali_kbase_ko pthread)
+add_test(NAME test_v41_g6_g7_g8_async_fault_wq COMMAND test_v41_g6_g7_g8_async_fault_wq)

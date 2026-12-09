@@ -274,6 +274,10 @@ static void test_g3_2_strict_sync_file_and_merge(struct kbase_ko_context *kctx)
 	V39_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enq) == 0);
 	V39_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_EVENT_SIGNAL, NULL) == 0);
 
+	/* Wait for async workqueue to process KCPU queue and signal f1. */
+	struct pollfd fp1 = { .fd = f1.basep.fd, .events = POLLIN, .revents = 0 };
+	V39_CHECK(poll(&fp1, 1, 500) == 1 && (fp1.revents & POLLIN) != 0);
+
 	memset(&info1, 0, sizeof(info1));
 	V39_CHECK(kbase_ko_sync_file_ioctl(f1.basep.fd, SYNC_IOC_FILE_INFO, &info1) == 0);
 	V39_CHECK(info1.status == 1);
@@ -300,12 +304,13 @@ static void test_g3_2_strict_sync_file_and_merge(struct kbase_ko_context *kctx)
 	V39_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enq) == 0);
 	V39_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_EVENT_SIGNAL, NULL) == 0);
 
+	/* Wait for async workqueue to process KCPU queue and wake merged fence poll(). */
+	V39_CHECK(poll(&mpfd, 1, 500) == 1 && (mpfd.revents & POLLIN) != 0);
 	memset(&minfo, 0, sizeof(minfo));
 	minfo.num_fences = 2;
 	minfo.sync_fence_info = (uint64_t)(uintptr_t)fins;
 	V39_CHECK(kbase_ko_sync_file_ioctl(merge.fence, SYNC_IOC_FILE_INFO, &minfo) == 0);
 	V39_CHECK(minfo.status == 1 && fins[0].status == 1 && fins[1].status == 1);
-	V39_CHECK(poll(&mpfd, 1, 50) == 1 && (mpfd.revents & POLLIN) != 0);
 
 	struct kbase_ioctl_fence_validate fvm = { .fd = merge.fence };
 	V39_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_FENCE_VALIDATE, &fvm) == 0);
@@ -425,6 +430,8 @@ static void test_g3_4_direct_lpae_csf_and_mmu_irq(struct kbase_ko_context *kctx)
 
 	struct kbase_ioctl_cs_queue_kick qk = { .buffer_gpu_addr = ring_va };
 	V39_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_QUEUE_KICK, &qk) == 0);
+	for (int w = 0; w < 500 && *p_extract != 24ULL; w++)
+		usleep(1000);
 	V39_CHECK(*p_extract == 24ULL);
 	V39_CHECK(*target == 123ULL);
 
@@ -436,6 +443,8 @@ static void test_g3_4_direct_lpae_csf_and_mmu_irq(struct kbase_ko_context *kctx)
 	*p_insert = 48ULL;
 
 	V39_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_QUEUE_KICK, &qk) == 0);
+	for (int w = 0; w < 500 && kbase_ko_irq_get_count(33U) <= mmu_irq_before; w++)
+		usleep(1000);
 	V39_CHECK(kbase_ko_irq_get_count(33U) > mmu_irq_before);
 
 	V39_CHECK(kbase_ko_munmap(kctx, user_io, 3 * 4096) == 0);

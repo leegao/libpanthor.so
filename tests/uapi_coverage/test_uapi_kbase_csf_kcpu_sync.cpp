@@ -107,6 +107,8 @@ int main()
 
 	struct kbase_ioctl_cs_queue_kick qk { buf_va };
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_QUEUE_KICK, &qk) == 0);
+	for (int w = 0; w < 500 && (*cs_extract != 24 || *cqs32 != 1); w++)
+		usleep(1000);
 	CHECK(*cs_extract == 24 && *cqs32 == 1);
 
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_EVENT_SIGNAL, nullptr) == 0);

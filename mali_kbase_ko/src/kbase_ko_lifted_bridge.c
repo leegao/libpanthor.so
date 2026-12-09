@@ -533,6 +533,8 @@ int kbase_ko_lifted_ioctl(void *lctx_opaque, unsigned int cmd, void *arg)
 		case _IOC_NR(KBASE_IOCTL_MEM_FLAGS_CHANGE):
 		case _IOC_NR(KBASE_IOCTL_MEM_ALIAS):
 		case _IOC_NR(KBASE_IOCTL_MEM_IMPORT):
+		case _IOC_NR(KBASE_IOCTL_STICKY_RESOURCE_MAP):
+		case _IOC_NR(KBASE_IOCTL_STICKY_RESOURCE_UNMAP):
 		case _IOC_NR(KBASE_IOCTL_MEM_JIT_INIT):
 		case _IOC_NR(KBASE_IOCTL_MEM_EXEC_INIT):
 		case _IOC_NR(KBASE_IOCTL_CS_TILER_HEAP_INIT):
@@ -619,7 +621,9 @@ int kbase_ko_lifted_mmap(void *lctx_opaque, void *addr, size_t length,
 		return (int)(long)unmapped;
 	void *hint = (void *)(uintptr_t)unmapped;
 
-	void *reserved = mmap(hint, aligned_len, PROT_READ | PROT_WRITE,
+	extern void kbase_ko_install_sigsegv_handler(void);
+	kbase_ko_install_sigsegv_handler();
+	void *reserved = mmap(hint, aligned_len, PROT_NONE,
 			      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (reserved == MAP_FAILED)
 		return -ENOMEM;
@@ -652,26 +656,33 @@ int kbase_ko_lifted_mmap(void *lctx_opaque, void *addr, size_t length,
 		free(vma);
 		return err;
 	}
-	/* Trigger upstream fault (or dma_buf_mmap for UMM SAME_VA) to alias pages zero-copy. */
-	struct kbase_cpu_mapping *cmap = (struct kbase_cpu_mapping *)vma->vm_private_data;
+	/*
+	 * Alias UMM via dma_buf_mmap; USER_BUF CPU mmap uses a writable host copy
+	 * (while GPU LPAE walks share the original host pages zero-copy via external
+	 * page registration). Normal kbase VMAs remain PROT_NONE until first CPU
+	 * touch traps SIGSEGV into kbase_ko_handle_cpu_fault() -> vma->vm_ops->fault().
+	 */
+	/* Only normal kbase memory VMAs (not tracking/user_reg/user_io special handles) store kbase_cpu_mapping in vm_private_data. */
+	bool is_special_handle =
+		(pgoff == (BASE_MEM_MAP_TRACKING_HANDLE >> PAGE_SHIFT)) ||
+		(pgoff == (BASEP_MEM_CSF_USER_REG_PAGE_HANDLE >> PAGE_SHIFT)) ||
+		(pgoff >= (BASEP_MEM_CSF_USER_IO_PAGES_HANDLE >> PAGE_SHIFT) &&
+		 pgoff < (BASE_MEM_COOKIE_BASE >> PAGE_SHIFT));
+	struct kbase_cpu_mapping *cmap =
+		is_special_handle ? NULL : (struct kbase_cpu_mapping *)vma->vm_private_data;
 	if (cmap && cmap->alloc && cmap->alloc->type == KBASE_MEM_TYPE_IMPORTED_UMM &&
 	    cmap->alloc->imported.umm.dma_buf) {
 		(void)dma_buf_mmap(cmap->alloc->imported.umm.dma_buf, vma, 0);
 	} else if (cmap && cmap->alloc && cmap->alloc->type == KBASE_MEM_TYPE_IMPORTED_USER_BUF &&
 		   cmap->alloc->imported.user_buf.address != 0) {
+		(void)syscall(SYS_mprotect, reserved, aligned_len, PROT_READ | PROT_WRITE);
 		size_t cp = cmap->alloc->imported.user_buf.size;
 		if (cp > aligned_len)
 			cp = aligned_len;
 		memcpy((void *)vma->vm_start,
 		       (const void *)(uintptr_t)cmap->alloc->imported.user_buf.address, cp);
-	} else if (vma->vm_ops && vma->vm_ops->fault &&
-		   vma->vm_pgoff != PFN_DOWN(BASE_MEM_MAP_TRACKING_HANDLE)) {
-		struct vm_fault vmf;
-		memset(&vmf, 0, sizeof(vmf));
-		vmf.vma = vma;
-		vmf.address = vma->vm_start;
-		vmf.pgoff = vma->vm_pgoff;
-		(void)vma->vm_ops->fault(&vmf);
+		if (prot != (PROT_READ | PROT_WRITE))
+			(void)syscall(SYS_mprotect, reserved, aligned_len, prot);
 	}
 
 	if (lctx->vma_count < KBASE_KO_LIFTED_MAX_VMAS)
@@ -805,6 +816,8 @@ bool kbase_ko_lifted_csf_owns_user_io(void *lctx_opaque, void *addr)
 	return false;
 }
 
+extern uint64_t kbase_ko_get_user_doorbell_mmio_count(void);
+
 int kbase_ko_lifted_csf_queue_kick(void *lctx_opaque, void *kick_ioctl)
 {
 	struct kbase_ko_lifted_ctx *lctx = (struct kbase_ko_lifted_ctx *)lctx_opaque;
@@ -813,15 +826,20 @@ int kbase_ko_lifted_csf_queue_kick(void *lctx_opaque, void *kick_ioctl)
 	if (kbase_ko_lifted_ensure_kctx(lctx) != 0)
 		return -EPERM;
 
-	/* 1. Delegate through unmodified mali_kbase_core_linux.c -> kbase_csf_queue_kick(). */
+	uint64_t mmio_before = kbase_ko_get_user_doorbell_mmio_count();
+
+	/* Delegate through unmodified mali_kbase_core_linux.c -> kbase_csf_queue_kick(). */
 	int ret = kbase_ko_lifted_ioctl(lctx, KBASE_IOCTL_CS_QUEUE_KICK, kick_ioctl);
 	if (ret != 0)
 		return ret;
 
 	/*
-	 * 2. Synchronously drain kbdev->csf.pending_gpuq_kick_queues[] (in place of
-	 *    the async kbase_csf_scheduler_kthread) and ring lifted
-	 *    kbase_csf_ring_cs_user_doorbell(kbdev, queue) -> csf_emu.
+	 * Drain kbdev->csf.pending_gpuq_kick_queues[] and ring lifted
+	 * kbase_csf_ring_cs_user_doorbell(kbdev, queue) so the user doorbell MMIO
+	 * write wakes the async csf_emu worker. If the upstream scheduler kthread
+	 * popped the pending_kick entry before this loop ran without writing
+	 * DOORBELL_BLOCK_n, fall back to ringing the bound queue directly so no
+	 * kick is lost in the kthread-vs-ioctl race.
 	 */
 	struct kbase_device *kbdev = lctx->kbdev;
 	bool rang_any = false;
@@ -847,9 +865,31 @@ int kbase_ko_lifted_csf_queue_kick(void *lctx_opaque, void *kick_ioctl)
 	}
 	atomic_set(&kbdev->csf.pending_gpuq_kicks, false);
 
-	if (lctx->drain_cb)
+	if (!rang_any && kbase_ko_get_user_doorbell_mmio_count() == mmio_before) {
+		const struct kbase_ioctl_cs_queue_kick *k =
+			(const struct kbase_ioctl_cs_queue_kick *)kick_ioctl;
+		struct kbase_context *kctx = lctx_get_kctx(lctx);
+		if (kctx) {
+			for (uint32_t i = 0; i < KBASE_KO_LIFTED_MAX_QUEUES; i++) {
+				struct kbase_ko_queue_sidecar *sc = &lctx->queues[i];
+				if (!sc->active || sc->buffer_gpu_va != k->buffer_gpu_addr)
+					continue;
+				struct kbase_queue_group *g = kctx->csf.queue_groups[sc->group_handle];
+				struct kbase_queue *q =
+					(g && (size_t)sc->csi_index < ARRAY_SIZE(g->bound_queues)) ?
+					g->bound_queues[sc->csi_index] : NULL;
+				if (q) {
+					kbase_csf_ring_cs_user_doorbell(kbdev, q);
+					__atomic_add_fetch(&g_lifted_user_doorbell_count, 1ULL, __ATOMIC_SEQ_CST);
+				}
+				break;
+			}
+		}
+	}
+
+	const char *sync_env = getenv("KBASE_EMU_SYNC_DOORBELL");
+	if (sync_env && sync_env[0] == '1' && lctx->drain_cb)
 		lctx->drain_cb(lctx->owner_ctx);
-	(void)rang_any;
 	return 0;
 }
 

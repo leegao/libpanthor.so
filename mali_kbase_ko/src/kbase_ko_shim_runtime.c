@@ -19,6 +19,8 @@ void ukshim_phys_free_pages(void *va, size_t nr_pages);
 #include <sys/eventfd.h>
 #include <linux/sync_file.h>
 #include <sys/stat.h>
+#include <signal.h>
+#include <ucontext.h>
 
 static uint64_t g_kbase_doorbell_count = 0;
 
@@ -41,8 +43,6 @@ int anon_inode_getfd(const char *name, const struct file_operations *fops,
 	return fd;
 }
 
-#define KBASE_KO_MAX_SYNC_FILES 256
-#define KBASE_KO_MAX_MERGED_FENCES 8
 struct kbase_ko_sync_file_slot {
 	int active;
 	int fd;
@@ -51,20 +51,69 @@ struct kbase_ko_sync_file_slot {
 	struct sync_file *sf;
 	char name[32];
 	uint32_t num_fences;
-	struct dma_fence *fences[KBASE_KO_MAX_MERGED_FENCES];
+	uint32_t fences_cap;
+	struct dma_fence **fences;
 };
 static pthread_mutex_t g_kbase_sync_file_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct kbase_ko_sync_file_slot g_kbase_sync_files[KBASE_KO_MAX_SYNC_FILES];
+static pthread_mutex_t g_kbase_fence_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct kbase_ko_sync_file_slot *g_kbase_sync_files = NULL;
+static size_t g_kbase_sync_file_cap = 0;
+
+static void kbase_ko_fence_ensure_cb_list_locked(struct dma_fence *f)
+{
+	if (f && (!f->cb_list.next || !f->cb_list.prev))
+		INIT_LIST_HEAD(&f->cb_list);
+}
+
+int kbase_ko_dma_fence_add_callback(struct dma_fence *f, struct dma_fence_cb *cb,
+				    void (*func)(struct dma_fence *, struct dma_fence_cb *))
+{
+	if (!f || !cb || !func)
+		return -EINVAL;
+	pthread_mutex_lock(&g_kbase_fence_cb_lock);
+	if (f->status != 0) {
+		pthread_mutex_unlock(&g_kbase_fence_cb_lock);
+		return -ENOENT;
+	}
+	kbase_ko_fence_ensure_cb_list_locked(f);
+	cb->func = func;
+	INIT_LIST_HEAD(&cb->node);
+	list_add_tail(&cb->node, &f->cb_list);
+	pthread_mutex_unlock(&g_kbase_fence_cb_lock);
+	return 0;
+}
+
+bool kbase_ko_dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *cb)
+{
+	if (!f || !cb)
+		return false;
+	bool removed = false;
+	pthread_mutex_lock(&g_kbase_fence_cb_lock);
+	kbase_ko_fence_ensure_cb_list_locked(f);
+	struct dma_fence_cb *cur, *tmp;
+	list_for_each_entry_safe(cur, tmp, &f->cb_list, node) {
+		if (cur == cb) {
+			list_del_init(&cur->node);
+			removed = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_fence_cb_lock);
+	return removed;
+}
 
 static void kbase_ko_sync_slot_clear_locked(struct kbase_ko_sync_file_slot *slot)
 {
 	if (!slot || !slot->active)
 		return;
 	for (uint32_t j = 0; j < slot->num_fences; j++) {
-		if (slot->fences[j])
+		if (slot->fences && slot->fences[j])
 			dma_fence_put(slot->fences[j]);
-		slot->fences[j] = NULL;
 	}
+	free(slot->fences);
+	slot->fences = NULL;
+	slot->fences_cap = 0;
+	slot->num_fences = 0;
 	if (slot->sf) {
 		if (slot->sf->fence)
 			dma_fence_put(slot->sf->fence);
@@ -72,6 +121,26 @@ static void kbase_ko_sync_slot_clear_locked(struct kbase_ko_sync_file_slot *slot
 		free(slot->sf);
 	}
 	memset(slot, 0, sizeof(*slot));
+}
+
+static bool kbase_ko_sync_slot_set_fences_locked(struct kbase_ko_sync_file_slot *slot,
+						 struct dma_fence *const *list,
+						 uint32_t count)
+{
+	if (count == 0) {
+		slot->num_fences = 0;
+		return true;
+	}
+	struct dma_fence **arr = (struct dma_fence **)calloc(count, sizeof(*arr));
+	if (!arr)
+		return false;
+	for (uint32_t j = 0; j < count; j++)
+		arr[j] = list[j] ? dma_fence_get(list[j]) : NULL;
+	free(slot->fences);
+	slot->fences = arr;
+	slot->fences_cap = count;
+	slot->num_fences = count;
+	return true;
 }
 
 static int kbase_ko_sync_slot_all_signaled_locked(const struct kbase_ko_sync_file_slot *slot)
@@ -90,9 +159,9 @@ static int kbase_ko_sync_slot_all_signaled_locked(const struct kbase_ko_sync_fil
 
 static int kbase_ko_sync_slot_find_locked(int fd)
 {
-	for (int i = 0; i < KBASE_KO_MAX_SYNC_FILES; i++) {
+	for (size_t i = 0; i < g_kbase_sync_file_cap; i++) {
 		if (g_kbase_sync_files[i].active && g_kbase_sync_files[i].fd == fd)
-			return i;
+			return (int)i;
 	}
 	return -1;
 }
@@ -100,22 +169,34 @@ static int kbase_ko_sync_slot_find_locked(int fd)
 static int kbase_ko_sync_slot_alloc_locked(int fd)
 {
 	int slot = -1;
-	for (int i = 0; i < KBASE_KO_MAX_SYNC_FILES; i++) {
+	for (size_t i = 0; i < g_kbase_sync_file_cap; i++) {
 		if (g_kbase_sync_files[i].active && g_kbase_sync_files[i].fd == fd) {
-			slot = i;
+			slot = (int)i;
 			break;
 		}
 		if (slot < 0 && !g_kbase_sync_files[i].active)
-			slot = i;
+			slot = (int)i;
 	}
 	if (slot < 0) {
-		for (int i = 0; i < KBASE_KO_MAX_SYNC_FILES; i++) {
+		for (size_t i = 0; i < g_kbase_sync_file_cap; i++) {
 			struct stat st;
 			if (fstat(g_kbase_sync_files[i].fd, &st) != 0) {
-				slot = i;
+				slot = (int)i;
 				break;
 			}
 		}
+	}
+	if (slot < 0) {
+		size_t new_cap = g_kbase_sync_file_cap ? g_kbase_sync_file_cap * 2 : 64;
+		struct kbase_ko_sync_file_slot *grown = (struct kbase_ko_sync_file_slot *)realloc(
+			g_kbase_sync_files, new_cap * sizeof(*grown));
+		if (!grown)
+			return -1;
+		memset(grown + g_kbase_sync_file_cap, 0,
+		       (new_cap - g_kbase_sync_file_cap) * sizeof(*grown));
+		slot = (int)g_kbase_sync_file_cap;
+		g_kbase_sync_files = grown;
+		g_kbase_sync_file_cap = new_cap;
 	}
 	if (slot >= 0 && g_kbase_sync_files[slot].active)
 		kbase_ko_sync_slot_clear_locked(&g_kbase_sync_files[slot]);
@@ -170,10 +251,9 @@ void kbase_ko_fd_install(unsigned int fd, struct file *f)
 		g_kbase_sync_files[slot].sf = sf;
 		snprintf(g_kbase_sync_files[slot].name, sizeof(g_kbase_sync_files[slot].name),
 			 "mali_kbase_fence");
-		if (sf->fence) {
-			g_kbase_sync_files[slot].num_fences = 1;
-			g_kbase_sync_files[slot].fences[0] = dma_fence_get(sf->fence);
-		}
+		if (sf->fence)
+			(void)kbase_ko_sync_slot_set_fences_locked(&g_kbase_sync_files[slot],
+								   &sf->fence, 1);
 	}
 	pthread_mutex_unlock(&g_kbase_sync_file_lock);
 
@@ -233,21 +313,50 @@ void kbase_ko_sync_file_notify_dup(int oldfd, int newfd)
 	g_kbase_sync_files[dst].sf = dup_sf;
 	memcpy(g_kbase_sync_files[dst].name, g_kbase_sync_files[src].name,
 	       sizeof(g_kbase_sync_files[dst].name));
-	g_kbase_sync_files[dst].num_fences = g_kbase_sync_files[src].num_fences;
-	for (uint32_t j = 0; j < g_kbase_sync_files[src].num_fences; j++)
-		g_kbase_sync_files[dst].fences[j] = dma_fence_get(g_kbase_sync_files[src].fences[j]);
+	(void)kbase_ko_sync_slot_set_fences_locked(&g_kbase_sync_files[dst],
+						   g_kbase_sync_files[src].fences,
+						   g_kbase_sync_files[src].num_fences);
 	pthread_mutex_unlock(&g_kbase_sync_file_lock);
+}
+
+static void kbase_ko_dma_fence_fire_callbacks(struct dma_fence *f)
+{
+	if (!f)
+		return;
+	struct list_head local_cbs;
+	INIT_LIST_HEAD(&local_cbs);
+
+	pthread_mutex_lock(&g_kbase_fence_cb_lock);
+	if (f->status == 0)
+		f->status = 1;
+	kbase_ko_fence_ensure_cb_list_locked(f);
+	while (!list_empty(&f->cb_list)) {
+		struct list_head *n = f->cb_list.next;
+		list_del_init(n);
+		list_add_tail(n, &local_cbs);
+	}
+	pthread_mutex_unlock(&g_kbase_fence_cb_lock);
+
+	struct dma_fence_cb *cb, *tmp;
+	list_for_each_entry_safe(cb, tmp, &local_cbs, node) {
+		list_del_init(&cb->node);
+		if (cb->func)
+			cb->func(f, cb);
+	}
 }
 
 int kbase_ko_dma_fence_signal(struct dma_fence *f)
 {
 	if (!f)
 		return -EINVAL;
-	if (f->status == 0)
-		f->status = 1;
+	kbase_ko_dma_fence_fire_callbacks(f);
+
+	struct dma_fence **composites = NULL;
+	size_t comp_count = 0;
+	size_t comp_cap = 0;
 
 	pthread_mutex_lock(&g_kbase_sync_file_lock);
-	for (int i = 0; i < KBASE_KO_MAX_SYNC_FILES; i++) {
+	for (size_t i = 0; i < g_kbase_sync_file_cap; i++) {
 		struct kbase_ko_sync_file_slot *slot = &g_kbase_sync_files[i];
 		if (!slot->active || !slot->sf)
 			continue;
@@ -261,14 +370,31 @@ int kbase_ko_dma_fence_signal(struct dma_fence *f)
 			}
 		}
 		if (matches && kbase_ko_sync_slot_all_signaled_locked(slot)) {
-			if (slot->sf->fence && slot->sf->fence->status == 0)
-				slot->sf->fence->status = 1;
+			if (slot->sf->fence && slot->sf->fence != f && slot->sf->fence->status == 0) {
+				if (comp_count == comp_cap) {
+					size_t nc = comp_cap ? comp_cap * 2 : 8;
+					struct dma_fence **g = (struct dma_fence **)realloc(
+						composites, nc * sizeof(*g));
+					if (g) {
+						composites = g;
+						comp_cap = nc;
+					}
+				}
+				if (comp_count < comp_cap)
+					composites[comp_count++] = dma_fence_get(slot->sf->fence);
+			}
 			uint64_t one = 1ULL;
 			ssize_t r = write(slot->fd, &one, sizeof(one));
 			(void)r;
 		}
 	}
 	pthread_mutex_unlock(&g_kbase_sync_file_lock);
+
+	for (size_t i = 0; i < comp_count; i++) {
+		kbase_ko_dma_fence_fire_callbacks(composites[i]);
+		dma_fence_put(composites[i]);
+	}
+	free(composites);
 	return 0;
 }
 
@@ -360,7 +486,15 @@ int kbase_ko_sync_file_ioctl(int fd, unsigned long request, void *arg)
 			return -EINVAL;
 		}
 
-		struct dma_fence *merged_list[KBASE_KO_MAX_MERGED_FENCES];
+		uint32_t max_merged = g_kbase_sync_files[idx1].num_fences +
+				      g_kbase_sync_files[idx2].num_fences;
+		struct dma_fence **merged_list = max_merged
+			? (struct dma_fence **)calloc(max_merged, sizeof(*merged_list))
+			: NULL;
+		if (max_merged && !merged_list) {
+			pthread_mutex_unlock(&g_kbase_sync_file_lock);
+			return -ENOMEM;
+		}
 		uint32_t merged_count = 0;
 		const int src_indices[2] = { idx1, idx2 };
 		for (int s = 0; s < 2; s++) {
@@ -376,17 +510,19 @@ int kbase_ko_sync_file_ioctl(int fd, unsigned long request, void *arg)
 						break;
 					}
 				}
-				if (!dup && merged_count < KBASE_KO_MAX_MERGED_FENCES)
+				if (!dup)
 					merged_list[merged_count++] = cand;
 			}
 		}
 
 		struct dma_fence *composite = (struct dma_fence *)calloc(1, sizeof(*composite));
 		if (!composite) {
+			free(merged_list);
 			pthread_mutex_unlock(&g_kbase_sync_file_lock);
 			return -ENOMEM;
 		}
 		atomic_set(&composite->refcount, 1);
+		INIT_LIST_HEAD(&composite->cb_list);
 		int all_sig = 1;
 		for (uint32_t k = 0; k < merged_count; k++) {
 			if (merged_list[k]->status == 0)
@@ -397,11 +533,13 @@ int kbase_ko_sync_file_ioctl(int fd, unsigned long request, void *arg)
 		struct sync_file *sf = kbase_ko_sync_file_create(composite);
 		dma_fence_put(composite);
 		if (!sf) {
+			free(merged_list);
 			pthread_mutex_unlock(&g_kbase_sync_file_lock);
 			return -ENOMEM;
 		}
 		int new_fd = kbase_ko_get_unused_fd_flags(O_CLOEXEC);
 		if (new_fd < 0) {
+			free(merged_list);
 			dma_fence_put(sf->fence);
 			free(sf->file);
 			free(sf);
@@ -410,6 +548,7 @@ int kbase_ko_sync_file_ioctl(int fd, unsigned long request, void *arg)
 		}
 		int dst = kbase_ko_sync_slot_alloc_locked(new_fd);
 		if (dst < 0) {
+			free(merged_list);
 			close(new_fd);
 			dma_fence_put(sf->fence);
 			free(sf->file);
@@ -428,9 +567,9 @@ int kbase_ko_sync_file_ioctl(int fd, unsigned long request, void *arg)
 		memset(g_kbase_sync_files[dst].name, 0, sizeof(g_kbase_sync_files[dst].name));
 		snprintf(g_kbase_sync_files[dst].name, sizeof(g_kbase_sync_files[dst].name),
 			 "%.31s", merge->name[0] ? merge->name : "mali_merged");
-		g_kbase_sync_files[dst].num_fences = merged_count;
-		for (uint32_t k = 0; k < merged_count; k++)
-			g_kbase_sync_files[dst].fences[k] = dma_fence_get(merged_list[k]);
+		(void)kbase_ko_sync_slot_set_fences_locked(&g_kbase_sync_files[dst],
+							   merged_list, merged_count);
+		free(merged_list);
 		pthread_mutex_unlock(&g_kbase_sync_file_lock);
 
 		if (all_sig) {
@@ -451,6 +590,18 @@ int kbase_ko_sync_file_ioctl(int fd, unsigned long request, void *arg)
 
 /* kbase_csf_ring_doorbell() is provided by lifted csf/mali_kbase_csf_firmware_no_mali.c */
 static void (*g_kbase_doorbell_hook)(void *model);
+static void (*g_kbase_user_doorbell_hook)(void *kbdev, int doorbell_nr);
+static uint64_t g_kbase_user_doorbell_mmio_count = 0;
+
+void kbase_ko_register_user_doorbell_hook(void (*fn)(void *kbdev, int doorbell_nr))
+{
+	g_kbase_user_doorbell_hook = fn;
+}
+
+uint64_t kbase_ko_get_user_doorbell_mmio_count(void)
+{
+	return __atomic_load_n(&g_kbase_user_doorbell_mmio_count, __ATOMIC_SEQ_CST);
+}
 
 void kbase_ko_shim_set_doorbell_hook(void (*fn)(void *model))
 {
@@ -488,32 +639,100 @@ uint64_t kbase_ko_shim_doorbell_count(void)
 }
 
 static u64 g_kbase_timestamp_offset = 0;
+#define KBASE_KO_MAX_MMIO_WINDOWS 8
+struct kbase_ko_mmio_win {
+	u8 *base;
+	size_t size;
+	struct kbase_device *kbdev;
+};
+static struct kbase_ko_mmio_win g_kbase_mmio_wins[KBASE_KO_MAX_MMIO_WINDOWS];
 static u8 *g_kbase_mmio_base = NULL;
 static size_t g_kbase_mmio_size = 0;
 static struct kbase_device *g_kbase_active_kbdev = NULL;
 
 void kbase_ko_register_mmio_window(void *base, size_t size)
 {
+	if (!base || size == 0) {
+		/* Unregister the most recently registered active window if cleared. */
+		for (int i = KBASE_KO_MAX_MMIO_WINDOWS - 1; i >= 0; i--) {
+			if (g_kbase_mmio_wins[i].base == g_kbase_mmio_base) {
+				g_kbase_mmio_wins[i].base = NULL;
+				g_kbase_mmio_wins[i].size = 0;
+				g_kbase_mmio_wins[i].kbdev = NULL;
+				break;
+			}
+		}
+		g_kbase_mmio_base = NULL;
+		g_kbase_mmio_size = 0;
+		for (int i = KBASE_KO_MAX_MMIO_WINDOWS - 1; i >= 0; i--) {
+			if (g_kbase_mmio_wins[i].base) {
+				g_kbase_mmio_base = g_kbase_mmio_wins[i].base;
+				g_kbase_mmio_size = g_kbase_mmio_wins[i].size;
+				break;
+			}
+		}
+		return;
+	}
+	for (int i = 0; i < KBASE_KO_MAX_MMIO_WINDOWS; i++) {
+		if (!g_kbase_mmio_wins[i].base || g_kbase_mmio_wins[i].base == (u8 *)base) {
+			g_kbase_mmio_wins[i].base = (u8 *)base;
+			g_kbase_mmio_wins[i].size = size;
+			break;
+		}
+	}
 	g_kbase_mmio_base = (u8 *)base;
 	g_kbase_mmio_size = size;
 }
 
 void kbase_ko_register_active_kbdev(struct kbase_device *kbdev)
 {
+	if (!kbdev) {
+		for (int i = KBASE_KO_MAX_MMIO_WINDOWS - 1; i >= 0; i--) {
+			if (g_kbase_mmio_wins[i].kbdev == g_kbase_active_kbdev)
+				g_kbase_mmio_wins[i].kbdev = NULL;
+		}
+		g_kbase_active_kbdev = NULL;
+		for (int i = KBASE_KO_MAX_MMIO_WINDOWS - 1; i >= 0; i--) {
+			if (g_kbase_mmio_wins[i].kbdev) {
+				g_kbase_active_kbdev = g_kbase_mmio_wins[i].kbdev;
+				break;
+			}
+		}
+		return;
+	}
+	for (int i = 0; i < KBASE_KO_MAX_MMIO_WINDOWS; i++) {
+		if (g_kbase_mmio_wins[i].base == (u8 *)kbdev->reg) {
+			g_kbase_mmio_wins[i].kbdev = kbdev;
+			break;
+		}
+	}
 	g_kbase_active_kbdev = kbdev;
+}
+
+static bool kbase_ko_mmio_lookup(const volatile void __iomem *addr, u32 *out_off,
+				 struct kbase_device **out_kbdev)
+{
+	if (!addr)
+		return false;
+	uintptr_t p = (uintptr_t)addr;
+	for (int i = KBASE_KO_MAX_MMIO_WINDOWS - 1; i >= 0; i--) {
+		if (!g_kbase_mmio_wins[i].base)
+			continue;
+		uintptr_t b = (uintptr_t)g_kbase_mmio_wins[i].base;
+		if (p >= b && (p - b) < g_kbase_mmio_wins[i].size) {
+			*out_off = (u32)(p - b);
+			if (out_kbdev)
+				*out_kbdev = g_kbase_mmio_wins[i].kbdev ? g_kbase_mmio_wins[i].kbdev
+									: g_kbase_active_kbdev;
+			return true;
+		}
+	}
+	return false;
 }
 
 static bool kbase_ko_mmio_offset(const volatile void __iomem *addr, u32 *out_off)
 {
-	if (!g_kbase_mmio_base || !addr)
-		return false;
-	uintptr_t p = (uintptr_t)addr;
-	uintptr_t b = (uintptr_t)g_kbase_mmio_base;
-	if (p >= b && (p - b) < g_kbase_mmio_size) {
-		*out_off = (u32)(p - b);
-		return true;
-	}
-	return false;
+	return kbase_ko_mmio_lookup(addr, out_off, NULL);
 }
 
 u32 mali_readl(const volatile void __iomem *addr)
@@ -828,6 +1047,17 @@ void mali_writel(u32 val, volatile void __iomem *addr)
 				kbase_ko_vmcu_handle_doorbell0(g_kbase_active_kbdev);
 			if (g_kbase_doorbell_hook)
 				g_kbase_doorbell_hook(g_kbase_active_kbdev);
+			return;
+		} else if (off >= 0x90000U && off < KBASE_DEVICE_REG_SIZE &&
+			   ((off - 0x80000U) & 0xFFFFU) == 0U) { /* DOORBELL_BLOCK_n__DOORBELL (n >= 1) */
+			int db_nr = (int)((off - 0x80000U) >> 16);
+			struct kbase_device *win_kbdev = g_kbase_active_kbdev;
+			u32 tmp_off = 0;
+			(void)kbase_ko_mmio_lookup(addr, &tmp_off, &win_kbdev);
+			mmio_write32_raw(off, val);
+			__atomic_add_fetch(&g_kbase_user_doorbell_mmio_count, 1ULL, __ATOMIC_SEQ_CST);
+			if (g_kbase_user_doorbell_hook)
+				g_kbase_user_doorbell_hook(win_kbdev, db_nr);
 			return;
 		}
 	}
@@ -1196,7 +1426,7 @@ int kbase_ko_vma_mprotect(void *addr, size_t len, int prot)
 	if (end < start)
 		return -EINVAL;
 
-	bool matched = false;
+	bool demand_handled = false;
 	pthread_mutex_lock(&g_kbase_vma_lock);
 	for (uint32_t i = 0; i < KBASE_KO_MAX_VMAS; i++) {
 		struct vm_area_struct *vma = g_kbase_vmas[i];
@@ -1204,7 +1434,6 @@ int kbase_ko_vma_mprotect(void *addr, size_t len, int prot)
 			continue;
 		if (end <= vma->vm_start || start >= vma->vm_end)
 			continue;
-		matched = true;
 		if ((prot & PROT_WRITE) && !(vma->vm_flags & VM_MAYWRITE)) {
 			pthread_mutex_unlock(&g_kbase_vma_lock);
 			return -EACCES;
@@ -1222,9 +1451,16 @@ int kbase_ko_vma_mprotect(void *addr, size_t len, int prot)
 			if (prot & PROT_EXEC)
 				vma->vm_flags |= VM_EXEC;
 		}
+		if (vma->host_mmap_active && vma->vm_ops && vma->vm_ops->fault) {
+			unsigned long ov_start = (start > vma->vm_start) ? start : vma->vm_start;
+			unsigned long ov_end = (end < vma->vm_end) ? end : vma->vm_end;
+			if (ov_end > ov_start)
+				zap_vma_ptes(vma, ov_start, ov_end - ov_start);
+			demand_handled = true;
+		}
 	}
 	pthread_mutex_unlock(&g_kbase_vma_lock);
-	return matched ? 0 : 1;
+	return demand_handled ? 0 : 1;
 }
 
 static void kbase_ko_unmap_mapping_range_impl(struct address_space *mapping,
@@ -1281,6 +1517,123 @@ struct vm_area_struct *vma_lookup(struct mm_struct *mm, unsigned long addr)
 {
 	struct vm_area_struct *v = find_vma(mm, addr);
 	return (v && addr >= v->vm_start && addr < v->vm_end) ? v : NULL;
+}
+
+static uint64_t g_kbase_demand_faults = 0;
+static pthread_mutex_t g_sigsegv_install_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct sigaction g_prev_sigsegv_sa;
+static bool g_sigsegv_has_prev = false;
+static __thread int t_in_kbase_fault_handler = 0;
+
+uint64_t kbase_ko_get_demand_fault_count(void)
+{
+	return __atomic_load_n(&g_kbase_demand_faults, __ATOMIC_RELAXED);
+}
+
+/*
+ * Dispatch a host CPU page fault against lifted mali_kbase VMA metadata.
+ * Returns 0 if upstream vma->vm_ops->fault() populated the faulting page,
+ * or -EFAULT if the fault must propagate as SIGSEGV (unmapped tail,
+ * KBASE_REG_DONT_NEED, write-to-RO violation, or non-kbase address).
+ */
+int kbase_ko_handle_cpu_fault(void *fault_addr, bool is_write)
+{
+	unsigned long addr = (unsigned long)(uintptr_t)fault_addr;
+	struct vm_area_struct *vma = vma_lookup(current ? current->mm : NULL, addr);
+	if (!vma || !vma->host_mmap_active || !vma->vm_ops || !vma->vm_ops->fault)
+		return -EFAULT;
+	if (is_write && !(vma->vm_flags & VM_WRITE))
+		return -EFAULT;
+	if (!is_write && !(vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)))
+		return -EFAULT;
+
+	unsigned long page_addr = addr & ~(unsigned long)(PAGE_SIZE - 1UL);
+	struct vm_fault vmf;
+	memset(&vmf, 0, sizeof(vmf));
+	vmf.vma = vma;
+	vmf.address = page_addr;
+	vmf.pgoff = vma->vm_pgoff + ((page_addr - vma->vm_start) >> PAGE_SHIFT);
+	vmf.flags = is_write ? 0x1U : 0U;
+
+	uint64_t inserts_before = __atomic_load_n(&g_kbase_vma_pfn_inserts, __ATOMIC_RELAXED);
+	vm_fault_t ret = vma->vm_ops->fault(&vmf);
+	uint64_t inserts_after = __atomic_load_n(&g_kbase_vma_pfn_inserts, __ATOMIC_RELAXED);
+	if (ret != VM_FAULT_NOPAGE || inserts_after == inserts_before)
+		return -EFAULT;
+
+	__atomic_add_fetch(&g_kbase_demand_faults, 1, __ATOMIC_RELAXED);
+	return 0;
+}
+
+static void kbase_ko_sigsegv_handler(int sig, siginfo_t *si, void *ucontext)
+{
+	if (!t_in_kbase_fault_handler && si && si->si_addr) {
+		bool is_write = false;
+#if defined(__x86_64__)
+		if (ucontext) {
+			const ucontext_t *uc = (const ucontext_t *)ucontext;
+			#ifdef REG_ERR
+			is_write = ((uc->uc_mcontext.gregs[REG_ERR] & 0x2) != 0);
+#else
+			/* x86_64 glibc mcontext_t.gregs[19] is REG_ERR (bit 1 = write fault). */
+			is_write = ((uc->uc_mcontext.gregs[19] & 0x2) != 0);
+#endif
+		}
+#endif
+		t_in_kbase_fault_handler = 1;
+		int rc = kbase_ko_handle_cpu_fault(si->si_addr, is_write);
+		t_in_kbase_fault_handler = 0;
+		if (rc == 0)
+			return;
+		if (getenv("KBASE_EMU_DEBUG_FAULT")) {
+			struct vm_area_struct *fv = vma_lookup(current ? current->mm : NULL,
+							       (unsigned long)(uintptr_t)si->si_addr);
+			fprintf(stderr, "[kbase_fault] unhandled SIGSEGV addr=%p write=%d rc=%d vma=%p pgoff=0x%lx flags=0x%lx ops=%p fault=%p\n",
+				si->si_addr, is_write ? 1 : 0, rc, (void *)fv,
+				fv ? fv->vm_pgoff : 0UL, fv ? fv->vm_flags : 0UL,
+				fv ? (const void *)fv->vm_ops : NULL,
+				(fv && fv->vm_ops) ? (const void *)fv->vm_ops->fault : NULL);
+		}
+	}
+
+	if (g_sigsegv_has_prev) {
+		if ((g_prev_sigsegv_sa.sa_flags & SA_SIGINFO) && g_prev_sigsegv_sa.sa_sigaction &&
+		    g_prev_sigsegv_sa.sa_sigaction != kbase_ko_sigsegv_handler) {
+			g_prev_sigsegv_sa.sa_sigaction(sig, si, ucontext);
+			return;
+		}
+		if (!(g_prev_sigsegv_sa.sa_flags & SA_SIGINFO) &&
+		    g_prev_sigsegv_sa.sa_handler != SIG_DFL &&
+		    g_prev_sigsegv_sa.sa_handler != SIG_IGN &&
+		    g_prev_sigsegv_sa.sa_handler != NULL) {
+			g_prev_sigsegv_sa.sa_handler(sig);
+			return;
+		}
+	}
+
+	struct sigaction dfl;
+	memset(&dfl, 0, sizeof(dfl));
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	sigaction(SIGSEGV, &dfl, NULL);
+}
+
+void kbase_ko_install_sigsegv_handler(void)
+{
+	pthread_mutex_lock(&g_sigsegv_install_lock);
+	struct sigaction cur;
+	memset(&cur, 0, sizeof(cur));
+	if (sigaction(SIGSEGV, NULL, &cur) == 0 &&
+	    (!(cur.sa_flags & SA_SIGINFO) || cur.sa_sigaction != kbase_ko_sigsegv_handler)) {
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = kbase_ko_sigsegv_handler;
+		sa.sa_flags = SA_SIGINFO;
+		sigemptyset(&sa.sa_mask);
+		if (sigaction(SIGSEGV, &sa, &g_prev_sigsegv_sa) == 0)
+			g_sigsegv_has_prev = true;
+	}
+	pthread_mutex_unlock(&g_sigsegv_install_lock);
 }
 
 struct kbase_vma_span {
@@ -1368,19 +1721,31 @@ struct vm_area_struct *find_vma_intersection(struct mm_struct *mm,
 
 /* vmap/vunmap defined earlier in this file */
 
+extern struct page *kbase_ko_register_external_pages(void *host_va, size_t size,
+						      uint64_t *out_gpa);
+extern void kbase_ko_unregister_external_pages(struct page *pages, size_t nr_pages);
+
 static long kbase_ko_pin_user_pages_common(unsigned long start, unsigned long nr_pages,
 					   unsigned int gup_flags, struct page **pages)
 {
 	(void)gup_flags;
 	if (!pages || nr_pages == 0)
 		return 0;
+	bool page_aligned_va = (start != 0 && (start & (PAGE_SIZE - 1UL)) == 0);
 	for (unsigned long i = 0; i < nr_pages; i++) {
-		struct page *p = alloc_pages(GFP_KERNEL, 0);
-		if (!p)
-			return (long)i;
-		if (start != 0 && p->va)
-			memcpy(p->va, (const void *)(uintptr_t)(start + i * PAGE_SIZE), PAGE_SIZE);
-		atomic_set(&p->_refcount, 1);
+		struct page *p = NULL;
+		if (page_aligned_va) {
+			void *host_va = (void *)(uintptr_t)(start + i * PAGE_SIZE);
+			p = kbase_ko_register_external_pages(host_va, PAGE_SIZE, NULL);
+		}
+		if (!p) {
+			p = alloc_pages(GFP_KERNEL, 0);
+			if (!p)
+				return (long)i;
+			if (start != 0 && p->va)
+				memcpy(p->va, (const void *)(uintptr_t)(start + i * PAGE_SIZE), PAGE_SIZE);
+			atomic_set(&p->_refcount, 1);
+		}
 		pages[i] = p;
 	}
 	return (long)nr_pages;
@@ -1446,8 +1811,12 @@ void kbase_unpin_user_buf_page(struct page *page)
 {
 	if (!page)
 		return;
-	if (atomic_dec_return(&page->_refcount) <= 0)
-		__free_pages(page, 0);
+	if (atomic_dec_return(&page->_refcount) <= 0) {
+		if (page->is_external)
+			kbase_ko_unregister_external_pages(page, 1);
+		else
+			__free_pages(page, 0);
+	}
 }
 
 /* Scatterlist & DMA mapping */
@@ -1869,16 +2238,15 @@ int dma_buf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma, unsigned lo
 struct kbase_mem_phy_alloc *kbase_alloc_create(struct kbase_context *kctx, size_t nr_pages,
 					       enum kbase_memory_type type, int group_id)
 {
-	struct kbase_mem_phy_alloc *alloc = (struct kbase_mem_phy_alloc *)calloc(1, sizeof(*alloc));
+	size_t base_sz = (sizeof(struct kbase_mem_phy_alloc) + 7u) & ~(size_t)7u;
+	size_t pages_sz = nr_pages * sizeof(struct tagged_addr);
+	size_t dma_sz = (type == KBASE_MEM_TYPE_IMPORTED_USER_BUF) ? (nr_pages * sizeof(dma_addr_t)) : 0;
+	struct kbase_mem_phy_alloc *alloc =
+		(struct kbase_mem_phy_alloc *)calloc(1, base_sz + pages_sz + dma_sz);
 	if (!alloc)
 		return ERR_PTR(-ENOMEM);
-	if (nr_pages > 0) {
-		alloc->pages = (struct tagged_addr *)calloc(nr_pages, sizeof(struct tagged_addr));
-		if (!alloc->pages) {
-			free(alloc);
-			return ERR_PTR(-ENOMEM);
-		}
-	}
+	if (nr_pages > 0)
+		alloc->pages = (struct tagged_addr *)((uint8_t *)alloc + base_sz);
 	atomic_set(&alloc->kref, 1);
 	INIT_LIST_HEAD(&alloc->mappings);
 	INIT_LIST_HEAD(&alloc->evict_node);
@@ -1887,6 +2255,9 @@ struct kbase_mem_phy_alloc *kbase_alloc_create(struct kbase_context *kctx, size_
 	alloc->group_id = (u8)group_id;
 	if (type == KBASE_MEM_TYPE_NATIVE)
 		alloc->imported.native.kctx = kctx;
+	else if (type == KBASE_MEM_TYPE_IMPORTED_USER_BUF && nr_pages > 0)
+		alloc->imported.user_buf.dma_addrs =
+			(dma_addr_t *)((uint8_t *)alloc + base_sz + pages_sz);
 	return alloc;
 }
 
@@ -2786,23 +3157,30 @@ bool flush_delayed_work(struct delayed_work *dwork)
 	return false;
 }
 
+static void kbase_ko_wq_flush_pool(struct workqueue_struct *wq);
+
 void flush_workqueue(struct workqueue_struct *wq)
 {
-	if (!wq)
-		return;
-	pthread_mutex_lock(&g_timer_mtx);
-	if (g_timer_running_wq == wq && g_timer_thread_running &&
-	    !pthread_equal(pthread_self(), g_timer_tid)) {
-		while (g_timer_running_wq == wq)
-			pthread_cond_wait(&g_timer_done_cond, &g_timer_mtx);
+	if (wq) {
+		pthread_mutex_lock(&g_timer_mtx);
+		if (g_timer_running_wq == wq && g_timer_thread_running &&
+		    !pthread_equal(pthread_self(), g_timer_tid)) {
+			while (g_timer_running_wq == wq)
+				pthread_cond_wait(&g_timer_done_cond, &g_timer_mtx);
+		}
+		pthread_mutex_unlock(&g_timer_mtx);
 	}
-	pthread_mutex_unlock(&g_timer_mtx);
+	kbase_ko_wq_flush_pool(wq);
 }
+
+static void kbase_ko_wq_flush_pool(struct workqueue_struct *wq);
+static void kbase_ko_wq_quiesce_range(const void *base, size_t len);
 
 void destroy_workqueue(struct workqueue_struct *wq)
 {
 	if (!wq || wq == system_wq || wq == system_long_wq)
 		return;
+	kbase_ko_wq_flush_pool(wq);
 	pthread_mutex_lock(&g_timer_mtx);
 	for (int i = 0; i < g_timer_count; ) {
 		if (g_timers[i].wq == wq) {
@@ -2846,6 +3224,7 @@ void kbase_ko_async_quiesce_range(const void *base, size_t len)
 		}
 	}
 	pthread_mutex_unlock(&g_timer_mtx);
+	kbase_ko_wq_quiesce_range(base, len);
 }
 
 void kbase_ko_async_shutdown(void)
@@ -3258,77 +3637,325 @@ void kbase_ko_kern_log(const char *lvl, const char *func, int line, const char *
  * outermost spin_unlock() exits preserves deterministic synchronous completion
  * before ioctl() returns while avoiding spinlock self-deadlock.
  */
-#define KBASE_KO_MAX_DEFERRED_WORK 64
-static __thread int t_kbase_spinlock_depth = 0;
-static __thread int t_kbase_draining_work = 0;
-static __thread struct work_struct *t_kbase_deferred_work[KBASE_KO_MAX_DEFERRED_WORK];
-static __thread int t_kbase_deferred_work_count = 0;
+/*
+ * Real asynchronous pthread workqueue_struct worker pool (Phase G8).
+ * Executing queued work items on dedicated worker threads eliminates spinlock
+ * self-deadlock naturally and surfaces real asynchronous races between
+ * producer ioctls and background kbase workers.
+ */
+#define KBASE_KO_WQ_THREADS 2
+struct kbase_ko_wq_item {
+	struct workqueue_struct *wq;
+	struct work_struct *w;
+};
+struct kbase_ko_wq_worker_state {
+	pthread_t tid;
+	struct workqueue_struct *running_wq;
+	struct work_struct *running_w;
+	bool active;
+};
 
-static void kbase_ko_drain_deferred_work(void)
+static pthread_mutex_t g_wq_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wq_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_wq_done_cond = PTHREAD_COND_INITIALIZER;
+static struct kbase_ko_wq_item *g_wq_items = NULL;
+static size_t g_wq_count = 0;
+static size_t g_wq_cap = 0;
+static struct kbase_ko_wq_worker_state g_wq_workers[KBASE_KO_WQ_THREADS];
+static bool g_wq_started = false;
+static bool g_wq_stop = false;
+static uint64_t g_wq_executed_count = 0;
+
+uint64_t kbase_ko_get_wq_executed_count(void)
 {
-	if (t_kbase_draining_work || t_kbase_spinlock_depth > 0)
-		return;
-	t_kbase_draining_work = 1;
-	while (t_kbase_deferred_work_count > 0 && t_kbase_spinlock_depth == 0) {
-		struct work_struct *w = t_kbase_deferred_work[0];
-		t_kbase_deferred_work_count--;
-		if (t_kbase_deferred_work_count > 0) {
-			memmove(&t_kbase_deferred_work[0], &t_kbase_deferred_work[1],
-				(size_t)t_kbase_deferred_work_count * sizeof(w));
-		}
-		if (w && w->func)
-			w->func(w);
+	return __atomic_load_n(&g_wq_executed_count, __ATOMIC_RELAXED);
+}
+
+static bool kbase_ko_wq_item_busy_locked(const struct kbase_ko_wq_item *cand)
+{
+	for (int i = 0; i < KBASE_KO_WQ_THREADS; i++) {
+		if (!g_wq_workers[i].active || !g_wq_workers[i].running_w)
+			continue;
+		/* Linux workqueue invariant: a work_struct never runs concurrently with itself. */
+		if (g_wq_workers[i].running_w == cand->w)
+			return true;
+		/* Dedicated driver workqueues (kcpu_wq, fw_error_workq, etc.) are ordered. */
+		if (cand->wq && cand->wq != system_wq && cand->wq != system_long_wq &&
+		    g_wq_workers[i].running_wq == cand->wq)
+			return true;
 	}
-	t_kbase_draining_work = 0;
+	return false;
+}
+
+static void *kbase_ko_wq_worker_fn(void *arg)
+{
+	int slot = (int)(intptr_t)arg;
+	for (;;) {
+		pthread_mutex_lock(&g_wq_mtx);
+		size_t pick = (size_t)-1;
+		while (!g_wq_stop) {
+			for (size_t i = 0; i < g_wq_count; i++) {
+				if (!kbase_ko_wq_item_busy_locked(&g_wq_items[i])) {
+					pick = i;
+					break;
+				}
+			}
+			if (pick != (size_t)-1)
+				break;
+			pthread_cond_wait(&g_wq_cond, &g_wq_mtx);
+		}
+		if (g_wq_stop) {
+			pthread_mutex_unlock(&g_wq_mtx);
+			break;
+		}
+		struct kbase_ko_wq_item item = g_wq_items[pick];
+		g_wq_count--;
+		if (pick < g_wq_count) {
+			memmove(&g_wq_items[pick], &g_wq_items[pick + 1],
+				(g_wq_count - pick) * sizeof(g_wq_items[0]));
+		}
+		void (*fn)(struct work_struct *) = item.w ? item.w->func : NULL;
+		g_wq_workers[slot].running_wq = item.wq;
+		g_wq_workers[slot].running_w = item.w;
+		pthread_mutex_unlock(&g_wq_mtx);
+
+		if (item.w && fn)
+			fn(item.w);
+		__atomic_add_fetch(&g_wq_executed_count, 1, __ATOMIC_RELAXED);
+
+		pthread_mutex_lock(&g_wq_mtx);
+		g_wq_workers[slot].running_wq = NULL;
+		g_wq_workers[slot].running_w = NULL;
+		pthread_cond_broadcast(&g_wq_done_cond);
+		pthread_cond_broadcast(&g_wq_cond);
+		pthread_mutex_unlock(&g_wq_mtx);
+	}
+	return NULL;
+}
+
+static void kbase_ko_wq_ensure_started_locked(void)
+{
+	if (g_wq_started || g_wq_stop)
+		return;
+	g_wq_started = true;
+	for (int i = 0; i < KBASE_KO_WQ_THREADS; i++) {
+		g_wq_workers[i].running_wq = NULL;
+		g_wq_workers[i].running_w = NULL;
+		if (pthread_create(&g_wq_workers[i].tid, NULL, kbase_ko_wq_worker_fn,
+				   (void *)(intptr_t)i) == 0) {
+			g_wq_workers[i].active = true;
+		}
+	}
+}
+
+__attribute__((destructor)) static void kbase_ko_wq_pool_fini(void)
+{
+	pthread_t tids[KBASE_KO_WQ_THREADS];
+	bool active[KBASE_KO_WQ_THREADS];
+	pthread_mutex_lock(&g_wq_mtx);
+	g_wq_stop = true;
+	for (int i = 0; i < KBASE_KO_WQ_THREADS; i++) {
+		tids[i] = g_wq_workers[i].tid;
+		active[i] = g_wq_workers[i].active;
+		g_wq_workers[i].active = false;
+	}
+	pthread_cond_broadcast(&g_wq_cond);
+	pthread_mutex_unlock(&g_wq_mtx);
+
+	for (int i = 0; i < KBASE_KO_WQ_THREADS; i++) {
+		if (active[i])
+			pthread_join(tids[i], NULL);
+	}
+	pthread_mutex_lock(&g_wq_mtx);
+	free(g_wq_items);
+	g_wq_items = NULL;
+	g_wq_count = 0;
+	g_wq_cap = 0;
+	pthread_mutex_unlock(&g_wq_mtx);
+}
+
+static bool kbase_ko_wq_has_work_locked(struct workqueue_struct *wq, pthread_t self)
+{
+	for (size_t i = 0; i < g_wq_count; i++) {
+		if (!wq || g_wq_items[i].wq == wq)
+			return true;
+	}
+	for (int i = 0; i < KBASE_KO_WQ_THREADS; i++) {
+		if (!g_wq_workers[i].active || !g_wq_workers[i].running_w)
+			continue;
+		if (pthread_equal(g_wq_workers[i].tid, self))
+			continue;
+		if (!wq || g_wq_workers[i].running_wq == wq)
+			return true;
+	}
+	return false;
+}
+
+static void kbase_ko_wq_flush_pool(struct workqueue_struct *wq)
+{
+	pthread_t self = pthread_self();
+	pthread_mutex_lock(&g_wq_mtx);
+	while (g_wq_started && !g_wq_stop && kbase_ko_wq_has_work_locked(wq, self))
+		pthread_cond_wait(&g_wq_done_cond, &g_wq_mtx);
+	pthread_mutex_unlock(&g_wq_mtx);
+}
+
+static void kbase_ko_wq_quiesce_range(const void *base, size_t len)
+{
+	if (!base || len == 0)
+		return;
+	uintptr_t lo = (uintptr_t)base;
+	uintptr_t hi = lo + len;
+	pthread_t self = pthread_self();
+	pthread_mutex_lock(&g_wq_mtx);
+	for (size_t i = 0; i < g_wq_count; ) {
+		uintptr_t p = (uintptr_t)g_wq_items[i].w;
+		if (p >= lo && p < hi) {
+			g_wq_count--;
+			if (i < g_wq_count) {
+				memmove(&g_wq_items[i], &g_wq_items[i + 1],
+					(g_wq_count - i) * sizeof(g_wq_items[0]));
+			}
+		} else {
+			i++;
+		}
+	}
+	for (;;) {
+		bool running_in_range = false;
+		for (int i = 0; i < KBASE_KO_WQ_THREADS; i++) {
+			if (!g_wq_workers[i].active || !g_wq_workers[i].running_w)
+				continue;
+			if (pthread_equal(g_wq_workers[i].tid, self))
+				continue;
+			uintptr_t rp = (uintptr_t)g_wq_workers[i].running_w;
+			if (rp >= lo && rp < hi) {
+				running_in_range = true;
+				break;
+			}
+		}
+		if (!running_in_range)
+			break;
+		pthread_cond_wait(&g_wq_done_cond, &g_wq_mtx);
+	}
+	pthread_mutex_unlock(&g_wq_mtx);
 }
 
 void kbase_ko_spinlock_enter(void)
 {
-	t_kbase_spinlock_depth++;
 }
 
 void kbase_ko_spinlock_exit(void)
 {
-	if (t_kbase_spinlock_depth > 0)
-		t_kbase_spinlock_depth--;
-	if (t_kbase_spinlock_depth == 0 && t_kbase_deferred_work_count > 0)
-		kbase_ko_drain_deferred_work();
+}
+
+bool kbase_ko_queue_work_on(struct workqueue_struct *wq, struct work_struct *w)
+{
+	if (!w || !w->func)
+		return false;
+	pthread_mutex_lock(&g_wq_mtx);
+	if (g_wq_stop) {
+		pthread_mutex_unlock(&g_wq_mtx);
+		return false;
+	}
+	kbase_ko_wq_ensure_started_locked();
+	for (size_t i = 0; i < g_wq_count; i++) {
+		if (g_wq_items[i].w == w) {
+			pthread_mutex_unlock(&g_wq_mtx);
+			return false;
+		}
+	}
+	if (g_wq_count == g_wq_cap) {
+		size_t new_cap = g_wq_cap ? g_wq_cap * 2 : 64;
+		struct kbase_ko_wq_item *grown = (struct kbase_ko_wq_item *)realloc(
+			g_wq_items, new_cap * sizeof(*grown));
+		if (!grown) {
+			pthread_mutex_unlock(&g_wq_mtx);
+			return false;
+		}
+		g_wq_items = grown;
+		g_wq_cap = new_cap;
+	}
+	g_wq_items[g_wq_count].wq = wq;
+	g_wq_items[g_wq_count].w = w;
+	g_wq_count++;
+	pthread_cond_signal(&g_wq_cond);
+	pthread_mutex_unlock(&g_wq_mtx);
+	return true;
 }
 
 bool kbase_ko_queue_work(struct work_struct *w)
 {
-	if (!w || !w->func)
+	return kbase_ko_queue_work_on(system_wq, w);
+}
+
+bool kbase_ko_flush_work(struct work_struct *w)
+{
+	if (!w)
 		return false;
-	for (int i = 0; i < t_kbase_deferred_work_count; i++) {
-		if (t_kbase_deferred_work[i] == w)
-			return false;
+	pthread_t self = pthread_self();
+	bool waited = false;
+	pthread_mutex_lock(&g_wq_mtx);
+	for (;;) {
+		bool found = false;
+		for (size_t i = 0; i < g_wq_count; i++) {
+			if (g_wq_items[i].w == w) {
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			for (int i = 0; i < KBASE_KO_WQ_THREADS; i++) {
+				if (g_wq_workers[i].active &&
+				    g_wq_workers[i].running_w == w &&
+				    !pthread_equal(g_wq_workers[i].tid, self)) {
+					found = true;
+					break;
+				}
+			}
+		}
+		if (!found || g_wq_stop)
+			break;
+		waited = true;
+		pthread_cond_wait(&g_wq_done_cond, &g_wq_mtx);
 	}
-	if (t_kbase_spinlock_depth > 0 || t_kbase_draining_work) {
-		if (t_kbase_deferred_work_count < KBASE_KO_MAX_DEFERRED_WORK)
-			t_kbase_deferred_work[t_kbase_deferred_work_count++] = w;
-		return true;
-	}
-	if (t_kbase_deferred_work_count < KBASE_KO_MAX_DEFERRED_WORK)
-		t_kbase_deferred_work[t_kbase_deferred_work_count++] = w;
-	kbase_ko_drain_deferred_work();
-	return true;
+	pthread_mutex_unlock(&g_wq_mtx);
+	return waited;
 }
 
 bool kbase_ko_cancel_work_sync(struct work_struct *w)
 {
 	if (!w)
 		return false;
-	for (int i = 0; i < t_kbase_deferred_work_count; i++) {
-		if (t_kbase_deferred_work[i] == w) {
-			t_kbase_deferred_work_count--;
-			if (i < t_kbase_deferred_work_count) {
-				memmove(&t_kbase_deferred_work[i], &t_kbase_deferred_work[i + 1],
-					(size_t)(t_kbase_deferred_work_count - i) * sizeof(w));
+	pthread_t self = pthread_self();
+	bool was_pending = false;
+	pthread_mutex_lock(&g_wq_mtx);
+	for (size_t i = 0; i < g_wq_count; i++) {
+		if (g_wq_items[i].w == w) {
+			g_wq_count--;
+			if (i < g_wq_count) {
+				memmove(&g_wq_items[i], &g_wq_items[i + 1],
+					(g_wq_count - i) * sizeof(g_wq_items[0]));
 			}
-			return true;
+			was_pending = true;
+			break;
 		}
 	}
-	return false;
+	for (;;) {
+		bool running = false;
+		for (int i = 0; i < KBASE_KO_WQ_THREADS; i++) {
+			if (g_wq_workers[i].active &&
+			    g_wq_workers[i].running_w == w &&
+			    !pthread_equal(g_wq_workers[i].tid, self)) {
+				running = true;
+				break;
+			}
+		}
+		if (!running || g_wq_stop)
+			break;
+		pthread_cond_wait(&g_wq_done_cond, &g_wq_mtx);
+	}
+	pthread_mutex_unlock(&g_wq_mtx);
+	return was_pending;
 }
 
 void kbase_csf_tl_reader_reset(struct kbase_csf_tl_reader *self)
@@ -3430,20 +4057,7 @@ void release_firmware(const struct firmware *fw)
 	free((void *)fw);
 }
 
-int kbase_csf_firmware_core_dump_entry_parse(struct kbase_device *kbdev, const u32 *entry)
-{
-	if (!kbdev || !entry)
-		return -EINVAL;
-	kbdev->csf.fw_core_dump.version = (u16)(entry[0] & 0xFFFFU);
-	kbdev->csf.fw_core_dump.mcu_regs_addr = entry[1];
-	kbdev->csf.fw_core_dump.available = true;
-	return 0;
-}
-
-void kbase_csf_firmware_core_dump_init(struct kbase_device *const kbdev)
-{
-	(void)kbdev;
-}
+/* kbase_csf_firmware_core_dump_{entry_parse,init} are lifted from upstream csf/mali_kbase_csf_firmware_core_dump.c. */
 
 #ifndef MALI_KBASE_VARIANT_VX504X08X
 void kbase_csf_fw_io_mock_fw_global_write(struct kbase_csf_fw_io *fw_io, u32 offset, u32 value)

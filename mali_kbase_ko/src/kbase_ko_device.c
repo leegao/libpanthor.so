@@ -37,12 +37,28 @@ void kbase_ko_get_cpu_gpu_timeinfo_from_upstream(void *kbdev_opaque,
 
 #define KBASE_MAX_EVENTS 64U
 
+#define KBASE_KO_MAX_ACTIVE_CTXS 64U
+
+struct kbase_ko_context;
+
 struct kbase_ko_device {
 	struct kbase_ko_host_abi abi;
 	pthread_mutex_t lock;
 	uint32_t next_ctx_id;
 	struct kbase_ko_stats stats;
 	void *kbdev;
+	pthread_mutex_t csf_worker_lock;
+	pthread_cond_t csf_worker_cv;
+	pthread_cond_t csf_worker_idle_cv;
+	pthread_t csf_worker_thread;
+	bool csf_worker_started;
+	bool csf_worker_stop;
+	bool csf_worker_running;
+	uint64_t csf_worker_pending_gen;
+	uint64_t csf_worker_done_gen;
+	uint64_t csf_worker_async_drains;
+	pthread_t csf_worker_tid;
+	struct kbase_ko_context *active_ctxs[KBASE_KO_MAX_ACTIVE_CTXS];
 };
 
 struct kbase_ko_context {
@@ -54,7 +70,111 @@ struct kbase_ko_context {
 	pthread_mutex_t event_lock;
 	void *user_reg_page;
 	void *lifted_ctx;
+	bool closing;
 };
+
+extern void kbase_ko_register_user_doorbell_hook(void (*fn)(void *kbdev, int doorbell_nr));
+static pthread_mutex_t g_ko_dev_registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct kbase_ko_device *g_ko_active_devs[16];
+
+static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx);
+
+static void kbase_ko_csf_worker_wake(struct kbase_ko_device *dev)
+{
+	if (!dev || !dev->csf_worker_started)
+		return;
+	pthread_mutex_lock(&dev->csf_worker_lock);
+	dev->csf_worker_pending_gen++;
+	pthread_cond_signal(&dev->csf_worker_cv);
+	pthread_mutex_unlock(&dev->csf_worker_lock);
+}
+
+void kbase_ko_csf_worker_flush(struct kbase_ko_device *dev)
+{
+	if (!dev || !dev->csf_worker_started)
+		return;
+	pthread_mutex_lock(&dev->csf_worker_lock);
+	if (pthread_equal(pthread_self(), dev->csf_worker_tid)) {
+		pthread_mutex_unlock(&dev->csf_worker_lock);
+		return;
+	}
+	uint64_t target = dev->csf_worker_pending_gen;
+	while (!dev->csf_worker_stop &&
+	       (dev->csf_worker_done_gen < target || dev->csf_worker_running)) {
+		pthread_cond_wait(&dev->csf_worker_idle_cv, &dev->csf_worker_lock);
+	}
+	pthread_mutex_unlock(&dev->csf_worker_lock);
+}
+
+uint64_t kbase_ko_csf_worker_get_async_drains(struct kbase_ko_device *dev)
+{
+	if (!dev)
+		return 0;
+	pthread_mutex_lock(&dev->csf_worker_lock);
+	uint64_t n = dev->csf_worker_async_drains;
+	pthread_mutex_unlock(&dev->csf_worker_lock);
+	return n;
+}
+
+static void kbase_ko_on_user_doorbell_mmio(void *kbdev, int doorbell_nr)
+{
+	(void)doorbell_nr;
+	pthread_mutex_lock(&g_ko_dev_registry_lock);
+	struct kbase_ko_device *target = NULL;
+	for (size_t i = 0; i < 16; i++) {
+		if (g_ko_active_devs[i] && (!kbdev || g_ko_active_devs[i]->kbdev == kbdev)) {
+			target = g_ko_active_devs[i];
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_ko_dev_registry_lock);
+	if (target)
+		kbase_ko_csf_worker_wake(target);
+}
+
+static void *kbase_ko_csf_worker_main(void *arg)
+{
+	struct kbase_ko_device *dev = (struct kbase_ko_device *)arg;
+	pthread_mutex_lock(&dev->csf_worker_lock);
+	dev->csf_worker_tid = pthread_self();
+	for (;;) {
+		while (!dev->csf_worker_stop &&
+		       dev->csf_worker_done_gen == dev->csf_worker_pending_gen) {
+			pthread_cond_wait(&dev->csf_worker_cv, &dev->csf_worker_lock);
+		}
+		if (dev->csf_worker_stop)
+			break;
+		uint64_t target_gen = dev->csf_worker_pending_gen;
+		struct kbase_ko_context *ctxs[KBASE_KO_MAX_ACTIVE_CTXS];
+		size_t n_ctxs = 0;
+		for (size_t i = 0; i < KBASE_KO_MAX_ACTIVE_CTXS; i++) {
+			if (dev->active_ctxs[i] && !dev->active_ctxs[i]->closing)
+				ctxs[n_ctxs++] = dev->active_ctxs[i];
+		}
+		dev->csf_worker_running = true;
+		pthread_mutex_unlock(&dev->csf_worker_lock);
+
+		if (dev->abi.csf.ring_doorbell)
+			dev->abi.csf.ring_doorbell(dev->abi.ctx, 1U);
+		for (size_t i = 0; i < n_ctxs; i++) {
+			struct kbase_ko_context *kctx = ctxs[i];
+			pthread_mutex_lock(&kctx->lock);
+			if (!kctx->closing && kctx->lifted_ctx)
+				drain_runnable_cs_queues_unlocked(kctx);
+			pthread_mutex_unlock(&kctx->lock);
+		}
+
+		pthread_mutex_lock(&dev->csf_worker_lock);
+		dev->csf_worker_done_gen = target_gen;
+		dev->csf_worker_async_drains++;
+		dev->csf_worker_running = false;
+		pthread_cond_broadcast(&dev->csf_worker_idle_cv);
+	}
+	dev->csf_worker_running = false;
+	pthread_cond_broadcast(&dev->csf_worker_idle_cv);
+	pthread_mutex_unlock(&dev->csf_worker_lock);
+	return NULL;
+}
 
 /* Unmodified upstream mali_kbase_gpuprops.c + mali_kbase_disjoint_events.c bridge */
 extern void *kbase_ko_kbdev_create(void);
@@ -85,6 +205,20 @@ struct kbase_ko_device *kbase_ko_device_create(const struct kbase_ko_host_abi *a
 		free(dev);
 		return NULL;
 	}
+	pthread_mutex_init(&dev->csf_worker_lock, NULL);
+	pthread_cond_init(&dev->csf_worker_cv, NULL);
+	pthread_cond_init(&dev->csf_worker_idle_cv, NULL);
+	pthread_mutex_lock(&g_ko_dev_registry_lock);
+	for (size_t i = 0; i < 16; i++) {
+		if (!g_ko_active_devs[i]) {
+			g_ko_active_devs[i] = dev;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_ko_dev_registry_lock);
+	kbase_ko_register_user_doorbell_hook(kbase_ko_on_user_doorbell_mmio);
+	if (pthread_create(&dev->csf_worker_thread, NULL, kbase_ko_csf_worker_main, dev) == 0)
+		dev->csf_worker_started = true;
 	return dev;
 }
 
@@ -92,6 +226,25 @@ void kbase_ko_device_destroy(struct kbase_ko_device *dev)
 {
 	if (!dev)
 		return;
+	pthread_mutex_lock(&g_ko_dev_registry_lock);
+	for (size_t i = 0; i < 16; i++) {
+		if (g_ko_active_devs[i] == dev) {
+			g_ko_active_devs[i] = NULL;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_ko_dev_registry_lock);
+	if (dev->csf_worker_started) {
+		pthread_mutex_lock(&dev->csf_worker_lock);
+		dev->csf_worker_stop = true;
+		pthread_cond_broadcast(&dev->csf_worker_cv);
+		pthread_mutex_unlock(&dev->csf_worker_lock);
+		pthread_join(dev->csf_worker_thread, NULL);
+		dev->csf_worker_started = false;
+	}
+	pthread_cond_destroy(&dev->csf_worker_idle_cv);
+	pthread_cond_destroy(&dev->csf_worker_cv);
+	pthread_mutex_destroy(&dev->csf_worker_lock);
 	kbase_ko_kbdev_destroy(dev->kbdev);
 	pthread_mutex_destroy(&dev->lock);
 	free(dev);
@@ -120,8 +273,6 @@ static void kctx_signal_cpu_event_and_fd(struct kbase_ko_context *kctx)
 	}
 	pthread_mutex_unlock(&kctx->event_lock);
 }
-
-static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx);
 
 static void csf_drain_bridge_cb(void *owner_ctx)
 {
@@ -189,6 +340,14 @@ struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev)
 
 	uint64_t phys = 0;
 	kctx->user_reg_page = dev->abi.os.alloc_pages(dev->abi.ctx, 1, &phys);
+	pthread_mutex_lock(&dev->csf_worker_lock);
+	for (size_t i = 0; i < KBASE_KO_MAX_ACTIVE_CTXS; i++) {
+		if (!dev->active_ctxs[i]) {
+			dev->active_ctxs[i] = kctx;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&dev->csf_worker_lock);
 	return kctx;
 }
 
@@ -197,6 +356,19 @@ void kbase_ko_close(struct kbase_ko_context *kctx)
 	if (!kctx)
 		return;
 	struct kbase_ko_device *dev = kctx->dev;
+	if (dev && dev->csf_worker_started) {
+		pthread_mutex_lock(&dev->csf_worker_lock);
+		kctx->closing = true;
+		for (size_t i = 0; i < KBASE_KO_MAX_ACTIVE_CTXS; i++) {
+			if (dev->active_ctxs[i] == kctx) {
+				dev->active_ctxs[i] = NULL;
+				break;
+			}
+		}
+		while (dev->csf_worker_running)
+			pthread_cond_wait(&dev->csf_worker_idle_cv, &dev->csf_worker_lock);
+		pthread_mutex_unlock(&dev->csf_worker_lock);
+	}
 	if (kctx->as_handle)
 		kbase_ko_default_as_bind_lifted(kctx->as_handle, NULL, NULL);
 	if (kctx->lifted_ctx) {
@@ -730,8 +902,10 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_EVENT_SIGNAL): {
 		ret = kbase_ko_lifted_csf_event_signal(kctx->lifted_ctx);
-		if (ret == 0)
+		if (ret == 0) {
+			kbase_ko_csf_worker_wake(dev);
 			kctx_signal_cpu_event_and_fd(kctx);
+		}
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_MEM_EXEC_INIT): {
@@ -834,6 +1008,9 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_TERMINATE): {
 		if (!arg) { ret = -EINVAL; break; }
+		pthread_mutex_unlock(&kctx->lock);
+		kbase_ko_csf_worker_flush(dev);
+		pthread_mutex_lock(&kctx->lock);
 		ret = kbase_ko_lifted_csf_queue_terminate(kctx->lifted_ctx, arg);
 		break;
 	}
@@ -896,7 +1073,11 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, ke);
 			if (ret == 0) {
 				kcpu_post_enqueue_bridge_unlocked(kctx, ke, &wva_snap);
-				drain_runnable_cs_queues_unlocked(kctx);
+				const char *sync_env = getenv("KBASE_EMU_SYNC_DOORBELL");
+				if (sync_env && sync_env[0] == '1')
+					drain_runnable_cs_queues_unlocked(kctx);
+				else
+					kbase_ko_csf_worker_wake(dev);
 				kctx_signal_cpu_event_and_fd(kctx);
 			}
 		}

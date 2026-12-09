@@ -416,6 +416,8 @@ struct page *kbase_ko_register_external_pages(void *host_va, size_t size, uint64
 		p[k].phys_addr = gpa + ((phys_addr_t)k << PAGE_SHIFT);
 		p[k].order = 0;
 		p[k].refcount = 1;
+		atomic_set(&p[k]._refcount, 1);
+		p[k].is_external = true;
 	}
 	pthread_mutex_lock(&g_page_tbl_lock);
 	if (g_ext_page_region_count == g_ext_page_region_cap) {

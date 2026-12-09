@@ -25,6 +25,7 @@
 extern void ukshim_vfs_notify_fd_closed(int fd) __attribute__((weak));
 extern void ukshim_vfs_notify_fd_dup(int oldfd, int newfd) __attribute__((weak));
 extern int kbase_ko_dmabuf_ioctl(int fd, unsigned long req, void *arg);
+extern void kbase_ko_install_sigsegv_handler(void);
 
 struct kbase_fd_ref {
 	struct kbase_ko_context *ctx;
@@ -520,6 +521,8 @@ int mprotect(void *addr, size_t len, int prot)
 		errno = -vrc;
 		return -1;
 	}
+	if (vrc == 0)
+		return 0;
 	return real_mprotect(addr, len, prot);
 }
 
@@ -756,6 +759,11 @@ int mali_kbase_backend_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 ssize_t mali_kbase_backend_read(int fd, void *buf, size_t count)
 {
 	return kbase_backend_read_cb(fd, buf, count);
+}
+
+__attribute__((constructor)) static void kbase_emu_preload_init(void)
+{
+	kbase_ko_install_sigsegv_handler();
 }
 
 __attribute__((destructor)) static void kbase_emu_preload_fini(void)
