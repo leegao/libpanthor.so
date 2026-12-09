@@ -146,24 +146,6 @@ static void *csf_create_cs_state_cb(void *owner_ctx)
 	return kctx->dev->abi.csf.create_cs_state(kctx->dev->abi.ctx);
 }
 
-static int mmu_map_bridge_cb(void *owner_ctx, uint64_t gpu_va, uint64_t phys,
-			     void *host_va, size_t nr_pages, uint64_t flags)
-{
-	struct kbase_ko_context *kctx = (struct kbase_ko_context *)owner_ctx;
-	if (!kctx || !kctx->dev || !kctx->dev->abi.mmu.map)
-		return 0;
-	return kctx->dev->abi.mmu.map(kctx->dev->abi.ctx, kctx->as_handle,
-				      gpu_va, phys, host_va, nr_pages, flags);
-}
-
-static void mmu_unmap_bridge_cb(void *owner_ctx, uint64_t gpu_va, size_t nr_pages)
-{
-	struct kbase_ko_context *kctx = (struct kbase_ko_context *)owner_ctx;
-	if (!kctx || !kctx->dev || !kctx->dev->abi.mmu.unmap)
-		return;
-	kctx->dev->abi.mmu.unmap(kctx->dev->abi.ctx, kctx->as_handle, gpu_va, nr_pages);
-}
-
 struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev)
 {
 	if (!dev)
@@ -183,8 +165,10 @@ struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev)
 	kctx->lifted_ctx = kbase_ko_lifted_open(dev->kbdev, kctx,
 						csf_drain_bridge_cb,
 						csf_release_queue_bridge_cb,
-						mmu_map_bridge_cb,
-						mmu_unmap_bridge_cb);
+						NULL,
+						NULL);
+	if (kctx->as_handle && kctx->lifted_ctx)
+		kbase_ko_default_as_bind_lifted(kctx->as_handle, kctx->lifted_ctx, dev->kbdev);
 
 	uint64_t phys = 0;
 	kctx->user_reg_page = dev->abi.os.alloc_pages(dev->abi.ctx, 1, &phys);
@@ -196,6 +180,8 @@ void kbase_ko_close(struct kbase_ko_context *kctx)
 	if (!kctx)
 		return;
 	struct kbase_ko_device *dev = kctx->dev;
+	if (kctx->as_handle)
+		kbase_ko_default_as_bind_lifted(kctx->as_handle, NULL, NULL);
 	if (kctx->lifted_ctx) {
 		kbase_ko_lifted_close(kctx->lifted_ctx);
 		kctx->lifted_ctx = NULL;
@@ -305,8 +291,12 @@ static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx)
 		struct kbase_drain_pass_ctx pctx = { .kctx = kctx, .progress = false };
 		kbase_ko_lifted_csf_foreach_bound_queue(kctx->lifted_ctx,
 							drain_one_lifted_queue_cb, &pctx);
-		if (pctx.progress && kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
-			dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
+		if (pctx.progress) {
+			if (kctx->lifted_ctx)
+				kbase_ko_lifted_signal_cpu_event(kctx->lifted_ctx);
+			if (kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
+				dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
+		}
 		if (!pctx.progress)
 			break;
 	}
@@ -727,6 +717,8 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_EVENT_SIGNAL): {
 		ret = kbase_ko_lifted_csf_event_signal(kctx->lifted_ctx);
+		if (ret == 0 && kctx->lifted_ctx)
+			kbase_ko_lifted_signal_cpu_event(kctx->lifted_ctx);
 		if (kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
 			dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
 		break;
@@ -894,6 +886,8 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 			if (ret == 0) {
 				kcpu_post_enqueue_bridge_unlocked(kctx, ke, &wva_snap);
 				drain_runnable_cs_queues_unlocked(kctx);
+				if (kctx->lifted_ctx)
+					kbase_ko_lifted_signal_cpu_event(kctx->lifted_ctx);
 				if (kctx->event_fd >= 0 && dev->abi.os.signal_event_fd)
 					dev->abi.os.signal_event_fd(dev->abi.ctx, kctx->event_fd);
 			}
@@ -1084,19 +1078,17 @@ ssize_t kbase_ko_read_event(struct kbase_ko_context *kctx, void *buf, size_t cou
 			}
 			return lr;
 		}
-	}
-	if (kctx->event_fd >= 0) {
-		uint64_t val = 0;
-		ssize_t dr = read(kctx->event_fd, &val, sizeof(val));
-		if (dr < 0 && errno == EAGAIN) {
-			errno = EAGAIN;
+		if (lr < 0) {
+			errno = (int)(-lr);
 			return -1;
 		}
 	}
-	/* Return BASE_CSF_NOTIFICATION_EVENT (type=0, 64-byte struct base_csf_notification). */
-	size_t n = count < 64 ? count : 64;
-	memset(buf, 0, n);
-	return (ssize_t)n;
+	if (kctx->event_fd >= 0) {
+		uint64_t val = 0;
+		(void)read(kctx->event_fd, &val, sizeof(val));
+	}
+	errno = EAGAIN;
+	return -1;
 }
 
 void kbase_ko_device_signal_disjoint(struct kbase_ko_device *dev)

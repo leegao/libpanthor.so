@@ -31,7 +31,7 @@ int main()
 
 	struct kbase_ioctl_fence_validate fv {};
 	fv.fd = sfd;
-	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_FENCE_VALIDATE, &fv) == 0);
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_FENCE_VALIDATE, &fv) == -EINVAL);
 
 	fv.fd = -1;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_FENCE_VALIDATE, &fv) == -EINVAL);

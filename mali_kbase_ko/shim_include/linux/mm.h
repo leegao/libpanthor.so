@@ -264,4 +264,92 @@ static inline bool is_vmalloc_addr(const void *x)
 #define offset_in_page(p) ((unsigned long)(p) & ~PAGE_MASK)
 #endif
 
+#ifndef ALIGN
+#define ALIGN(x, a) (((x) + ((unsigned long)(a) - 1UL)) & ~((unsigned long)(a) - 1UL))
+#endif
+
+#ifndef SZ_2M
+#define SZ_2M (2UL << 20)
+#endif
+
+#ifndef TASK_SIZE
+#define TASK_SIZE 0x00007FFFF0000000UL
+#endif
+
+#ifndef TASK_UNMAPPED_BASE
+#define TASK_UNMAPPED_BASE 0x0000010000000000UL
+#endif
+
+#ifndef kbase_mmap_min_addr
+#define kbase_mmap_min_addr 0x10000UL
+#endif
+
+#ifndef IS_ERR_VALUE
+#define IS_ERR_VALUE(x) ((unsigned long)(void *)(x) >= (unsigned long)-4095)
+#endif
+
+#ifndef VM_UNMAPPED_AREA_TOPDOWN
+#define VM_UNMAPPED_AREA_TOPDOWN 1
+#endif
+
+struct vm_unmapped_area_info {
+	unsigned long flags;
+	unsigned long length;
+	unsigned long low_limit;
+	unsigned long high_limit;
+	unsigned long align_mask;
+	unsigned long align_offset;
+};
+
+struct ma_state {
+	void *tree;
+	unsigned long index;
+	unsigned long last;
+};
+
+#define MA_STATE(name, mt, start, end) 	struct ma_state name = { .tree = (void *)(mt), .index = (start), .last = (end) }
+
+static inline void mas_reset(struct ma_state *mas)
+{
+	if (mas) {
+		mas->index = 0;
+		mas->last = 0;
+	}
+}
+
+int mas_empty_area_rev(struct ma_state *mas, unsigned long min,
+		       unsigned long max, unsigned long size);
+
+static inline unsigned long arch_get_mmap_base(unsigned long addr, unsigned long base)
+{
+	(void)addr;
+	return base;
+}
+
+static inline unsigned long arch_get_mmap_end(unsigned long addr, unsigned long len,
+					      unsigned long flags)
+{
+	(void)addr;
+	(void)len;
+	(void)flags;
+	return TASK_SIZE;
+}
+
+static inline unsigned long kbase_mm_get_unmapped_area_helper(struct mm_struct *mm,
+							      struct file *filp,
+							      unsigned long addr,
+							      unsigned long len,
+							      unsigned long pgoff,
+							      unsigned long flags)
+{
+	(void)mm;
+	(void)filp;
+	(void)addr;
+	(void)len;
+	(void)pgoff;
+	(void)flags;
+	return (unsigned long)-ENOMEM;
+}
+
 #endif /* _KBASE_SHIM_LINUX_MM_H_ */
+

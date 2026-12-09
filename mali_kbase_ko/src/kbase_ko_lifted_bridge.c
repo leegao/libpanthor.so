@@ -70,7 +70,6 @@ struct kbase_ko_lifted_ctx {
 	kbase_ko_mmu_unmap_fn mmu_unmap_cb;
 	bool explicit_flags_set;
 	int next_doorbell_nr;
-	uint64_t next_same_va_hint;
 	uint32_t sync_gen;
 	uint32_t synced_count;
 	uint32_t hash_tombstones;
@@ -255,7 +254,7 @@ static void lctx_refault_grown_vmas(struct kbase_ko_lifted_ctx *lctx,
 
 static void lctx_sync_host_mmu(struct kbase_ko_lifted_ctx *lctx)
 {
-	if (!lctx || !lctx->mmu_map_cb || !lctx->mmu_unmap_cb)
+	if (!lctx)
 		return;
 	struct kbase_context *kctx = lctx_get_kctx(lctx);
 	if (!kctx)
@@ -288,9 +287,11 @@ static void lctx_sync_host_mmu(struct kbase_ko_lifted_ctx *lctx)
 				    sr->flags == (uint64_t)reg->flags)
 					continue;
 				size_t old_nents = sr->nents;
-				lctx->mmu_unmap_cb(lctx->owner_ctx,
-						   sr->start_pfn << PAGE_SHIFT, sr->va_pages);
-				lctx_map_region_runs(lctx, reg);
+				if (lctx->mmu_unmap_cb)
+					lctx->mmu_unmap_cb(lctx->owner_ctx,
+							   sr->start_pfn << PAGE_SHIFT, sr->va_pages);
+				if (lctx->mmu_map_cb)
+					lctx_map_region_runs(lctx, reg);
 				if (nents > old_nents)
 					lctx_refault_grown_vmas(lctx, reg, old_nents, nents);
 				sr->va_pages = reg->nr_pages;
@@ -321,9 +322,10 @@ static void lctx_sync_host_mmu(struct kbase_ko_lifted_ctx *lctx)
 	while (i < lctx->synced_count) {
 		if (lctx->synced_regs[i].gen != gen) {
 			uint64_t dead_pfn = lctx->synced_regs[i].start_pfn;
-			lctx->mmu_unmap_cb(lctx->owner_ctx,
-					   dead_pfn << PAGE_SHIFT,
-					   lctx->synced_regs[i].va_pages);
+			if (lctx->mmu_unmap_cb)
+				lctx->mmu_unmap_cb(lctx->owner_ctx,
+						   dead_pfn << PAGE_SHIFT,
+						   lctx->synced_regs[i].va_pages);
 			uint32_t dead_b = 0;
 			if (lctx_hash_find(lctx, dead_pfn, &dead_b) >= 0) {
 				lctx->synced_hash[dead_b] = -2;
@@ -401,7 +403,6 @@ void *kbase_ko_lifted_open(void *kbdev_opaque,
 	lctx->inode.i_mapping = &lctx->mapping;
 	lctx->filp.f_inode = &lctx->inode;
 	lctx->next_doorbell_nr = 1;
-	lctx->next_same_va_hint = 0x2000000000ULL;
 
 	/* Lifted kbase_open() in mali_kbase_core_linux.c creates struct kbase_file. */
 	int err = kbdev->mdev.fops->open(&lctx->inode, &lctx->filp);
@@ -601,14 +602,15 @@ int kbase_ko_lifted_mmap(void *lctx_opaque, void *addr, size_t length,
 		return err;
 
 	size_t aligned_len = (length + PAGE_SIZE - 1U) & ~(size_t)(PAGE_SIZE - 1U);
-	void *hint = addr;
-	if (!hint) {
-		uint64_t step = (aligned_len + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
-		if (lctx->next_same_va_hint + step >= 0xF0000000000ULL)
-			lctx->next_same_va_hint = 0x2000000000ULL;
-		hint = (void *)(uintptr_t)lctx->next_same_va_hint;
-		lctx->next_same_va_hint += step;
-	}
+	struct kbase_context *kctx = lctx_get_kctx(lctx);
+	if (!kctx)
+		return -EPERM;
+	unsigned long pgoff = (unsigned long)((uint64_t)offset >> PAGE_SHIFT);
+	unsigned long unmapped = kbase_context_get_unmapped_area(
+		kctx, (unsigned long)(uintptr_t)addr, aligned_len, pgoff, (unsigned long)flags);
+	if (IS_ERR_VALUE(unmapped))
+		return (int)(long)unmapped;
+	void *hint = (void *)(uintptr_t)unmapped;
 
 	void *reserved = mmap(hint, aligned_len, PROT_READ | PROT_WRITE,
 			      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -906,6 +908,15 @@ int kbase_ko_lifted_csf_event_signal(void *lctx_opaque)
 	return ret;
 }
 
+void kbase_ko_lifted_signal_cpu_event(void *lctx_opaque)
+{
+	struct kbase_ko_lifted_ctx *lctx = (struct kbase_ko_lifted_ctx *)lctx_opaque;
+	struct kbase_context *kctx = lctx_get_kctx(lctx);
+	if (!kctx)
+		return;
+	kbase_csf_event_signal_cpu_only(kctx);
+}
+
 void kbase_ko_lifted_csf_foreach_bound_queue(void *lctx_opaque,
 					     kbase_ko_bound_queue_iter_fn fn,
 					     void *user)
@@ -1061,6 +1072,7 @@ int kbase_ko_lpae_translate(void *lctx_opaque, uint64_t gpu_va, bool is_write,
 				if (out) *out = res;
 				return -EFAULT;
 			}
+			break;
 		}
 	}
 
@@ -1090,4 +1102,20 @@ int kbase_ko_lpae_translate(void *lctx_opaque, uint64_t gpu_va, bool is_write,
 	res.status = KBASE_KO_LPAE_OK;
 	if (out) *out = res;
 	return 0;
+}
+
+void *kbase_ko_lifted_find_same_va_host(void *lctx_opaque, uint64_t gpu_va, size_t access_bytes)
+{
+	struct kbase_ko_lifted_ctx *lctx = (struct kbase_ko_lifted_ctx *)lctx_opaque;
+	if (!lctx || gpu_va == 0ULL || access_bytes == 0U)
+		return NULL;
+	uint64_t end = gpu_va + (uint64_t)access_bytes;
+	for (uint32_t i = 0; i < lctx->vma_count; i++) {
+		struct vm_area_struct *vma = lctx->vmas[i];
+		if (!vma || !vma->host_mmap_active)
+			continue;
+		if (gpu_va >= (uint64_t)vma->vm_start && end <= (uint64_t)vma->vm_end)
+			return (void *)(uintptr_t)gpu_va;
+	}
+	return NULL;
 }

@@ -50,13 +50,13 @@ int main()
 		CTS_CHECK((flags & FD_CLOEXEC) != 0);
 	}
 
-	/* 3. FENCE_VALIDATE via unmodified kbase_sync_fence_validate() */
+	/* 3. FENCE_VALIDATE via unmodified kbase_sync_fence_validate() rejects non-sync_file stream FDs */
 	kbase_ioctl_fence_validate fv{};
 	fv.fd = sfd1;
-	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_FENCE_VALIDATE, &fv) == 0);
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_FENCE_VALIDATE, &fv) == -EINVAL);
 
 	fv.fd = sfd2;
-	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_FENCE_VALIDATE, &fv) == 0);
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_FENCE_VALIDATE, &fv) == -EINVAL);
 
 	/* Negative: invalid FD must fail with -EINVAL */
 	fv.fd = -1;

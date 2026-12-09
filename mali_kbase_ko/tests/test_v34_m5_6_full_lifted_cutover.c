@@ -269,7 +269,8 @@ static void test_m5_6c_lifted_kcpu_sync_and_faults(struct kbase_ko_context *kctx
 	int sfd = kbase_ko_ioctl(kctx, KBASE_IOCTL_STREAM_CREATE, &sc);
 	CHECK(sfd >= 0);
 	fv.fd = sfd;
-	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_FENCE_VALIDATE, &fv) == 0);
+	/* STREAM_CREATE fd is an anon_inode stream, not a sync_file; real Linux rejects with -EINVAL */
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_FENCE_VALIDATE, &fv) == -EINVAL);
 	fv.fd = -1;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_FENCE_VALIDATE, &fv) == -EINVAL);
 	close(sfd);

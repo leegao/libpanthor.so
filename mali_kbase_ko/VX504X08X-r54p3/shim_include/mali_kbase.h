@@ -597,8 +597,10 @@ struct kbase_clk_rate_trace_manager {
 #ifndef GPU_SYSC_ALLOC_COUNT
 #define GPU_SYSC_ALLOC_COUNT 8
 #endif
-static inline void spin_lock(spinlock_t *l) { pthread_mutex_lock(&l->m); }
-static inline void spin_unlock(spinlock_t *l) { pthread_mutex_unlock(&l->m); }
+void kbase_ko_spinlock_enter(void);
+void kbase_ko_spinlock_exit(void);
+static inline void spin_lock(spinlock_t *l) { pthread_mutex_lock(&l->m); kbase_ko_spinlock_enter(); }
+static inline void spin_unlock(spinlock_t *l) { pthread_mutex_unlock(&l->m); kbase_ko_spinlock_exit(); }
 #define spin_lock_irqsave(l, f) do { (void)(f); spin_lock(l); } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(f); spin_unlock(l); } while (0)
 
@@ -701,6 +703,8 @@ struct mm_struct {
 	atomic_t mm_users;
 	spinlock_t page_table_lock;
 	struct { atomic_long_t count[4]; } rss_stat;
+	unsigned long mmap_base;
+	int mm_mt;
 	void *private_data;
 };
 struct kbase_cpu_mapping {
@@ -2581,7 +2585,7 @@ static inline void kbase_mem_migrate_set_address_space_ops(struct kbase_device *
 #define preempt_enable() do {} while (0)
 #endif
 #ifndef spin_trylock
-static inline int spin_trylock(spinlock_t *l) { return pthread_mutex_trylock(&l->m) == 0; }
+static inline int spin_trylock(spinlock_t *l) { if (pthread_mutex_trylock(&l->m) == 0) { kbase_ko_spinlock_enter(); return 1; } return 0; }
 #endif
 #ifndef WARN_ONCE
 #define WARN_ONCE(cond, fmt, ...) WARN_ON(cond)
@@ -2597,9 +2601,6 @@ static inline struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned
 }
 #endif
 #ifndef destroy_workqueue
-#endif
-#ifndef INIT_WORK
-#define INIT_WORK(w, fn) do { (void)(w); (void)(fn); } while (0)
 #endif
 static inline bool is_partial(struct tagged_addr t) { (void)t; return false; }
 /* provided by lifted mali_kbase_mem[_linux].c */
@@ -2748,15 +2749,16 @@ static inline int mod_timer(struct timer_list *t, unsigned long expires)
 	return 0;
 }
 static inline int del_timer_sync(struct timer_list *t) { (void)t; return 0; }
-static inline bool cancel_work_sync(struct work_struct *w) { (void)w; return false; }
+bool kbase_ko_queue_work(struct work_struct *w);
+bool kbase_ko_cancel_work_sync(struct work_struct *w);
+static inline bool cancel_work_sync(struct work_struct *w) { return kbase_ko_cancel_work_sync(w); }
 #ifndef INIT_WORK
 #define INIT_WORK(w, fn) do { (w)->func = (fn); INIT_LIST_HEAD(&(w)->entry); } while (0)
 #endif
 static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
 {
 	(void)wq;
-	if (w && w->func) w->func(w);
-	return true;
+	return kbase_ko_queue_work(w);
 }
 static inline void destroy_workqueue(struct workqueue_struct *wq) { free(wq); }
 void kbase_csf_scheduler_enqueue_kcpuq_work(struct kbase_kcpu_command_queue *q);

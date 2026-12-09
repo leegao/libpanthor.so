@@ -144,7 +144,7 @@ int main()
 	CHECK(sfd >= 0);
 
 	struct kbase_ioctl_fence_validate fv { sfd };
-	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_FENCE_VALIDATE, &fv) == 0);
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_FENCE_VALIDATE, &fv) == -EINVAL);
 
 	struct kbase_ioctl_kcpu_queue_new kn {};
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_KCPU_QUEUE_CREATE, &kn) == 0);

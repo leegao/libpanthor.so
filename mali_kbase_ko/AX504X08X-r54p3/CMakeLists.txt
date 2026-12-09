@@ -68,6 +68,7 @@ add_library(mali_kbase_ko STATIC
     upstream/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu.c
     upstream/drivers/gpu/arm/midgard/mali_kbase_mem.c
     upstream/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c
+    upstream/drivers/gpu/arm/midgard/thirdparty/mali_kbase_mmap.c
     upstream/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c
     upstream/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_fw_io_no_mali.c
@@ -316,3 +317,12 @@ target_compile_options(test_v38_irq_hw_vma_lpae PRIVATE
 )
 target_link_libraries(test_v38_irq_hw_vma_lpae PRIVATE mali_kbase_ko pthread)
 add_test(NAME test_v38_irq_hw_vma_lpae COMMAND test_v38_irq_hw_vma_lpae)
+
+add_executable(test_v39_mmap_sync_event_lpae ${MALI_KBASE_SHARED_DIR}/tests/test_v39_mmap_sync_event_lpae.c)
+target_include_directories(test_v39_mmap_sync_event_lpae PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${MALI_KBASE_SHARED_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/include/uapi
+)
+target_link_libraries(test_v39_mmap_sync_event_lpae PRIVATE mali_kbase_ko pthread)
+add_test(NAME test_v39_mmap_sync_event_lpae COMMAND test_v39_mmap_sync_event_lpae)

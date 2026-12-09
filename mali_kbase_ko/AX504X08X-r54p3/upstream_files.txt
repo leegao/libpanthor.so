@@ -155,6 +155,7 @@ drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_hw.h
 drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_hw_direct.c
 drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_internal.h
 drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_mode_aarch64.c
+drivers/gpu/arm/midgard/thirdparty/mali_kbase_mmap.c
 include/linux/protected_memory_allocator.h
 include/uapi/gpu/arm/midgard/csf/mali_base_csf_kernel.h
 include/uapi/gpu/arm/midgard/csf/mali_kbase_csf_errors_dumpfault.h

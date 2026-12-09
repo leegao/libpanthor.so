@@ -93,6 +93,7 @@ int kbase_ko_lifted_csf_group_terminate(void *lctx_opaque, void *term_ioctl);
  * csf/mali_kbase_csf_event.c:kbase_csf_event_signal() -> kernel doorbell -> csf_emu.
  */
 int kbase_ko_lifted_csf_event_signal(void *lctx_opaque);
+void kbase_ko_lifted_signal_cpu_event(void *lctx_opaque);
 
 /* Iterates all bound lifted CSF queues that have a live csf_emu sidecar. */
 typedef void (*kbase_ko_bound_queue_iter_fn)(void *user,
@@ -145,6 +146,8 @@ struct kbase_ko_lpae_result {
  */
 int kbase_ko_lpae_translate(void *lctx_opaque, uint64_t gpu_va, bool is_write,
 			    struct kbase_ko_lpae_result *out);
+void *kbase_ko_lifted_find_same_va_host(void *lctx_opaque, uint64_t gpu_va, size_t access_bytes);
+void kbase_ko_default_as_bind_lifted(void *as_handle, void *lifted_ctx, void *kbdev);
 
 #ifdef __cplusplus
 }

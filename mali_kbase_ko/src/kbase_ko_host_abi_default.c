@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "kbase_ko_host_abi.h"
+#include "kbase_ko_lifted_bridge.h"
 #include "valhall_exec.h"
 #include "linux/ukshim_phys_arena.h"
 
@@ -27,9 +28,22 @@ struct kbase_mmu_mapping {
 struct kbase_default_as {
 	pthread_mutex_t lock;
 	uint32_t va_bits;
+	void *lifted_ctx;
+	void *kbdev;
 	struct kbase_mmu_mapping maps[KBASE_AS_MAX_MAPS];
 	uint32_t count;
 };
+
+void kbase_ko_default_as_bind_lifted(void *as_handle, void *lifted_ctx, void *kbdev)
+{
+	struct kbase_default_as *as = (struct kbase_default_as *)as_handle;
+	if (!as)
+		return;
+	pthread_mutex_lock(&as->lock);
+	as->lifted_ctx = lifted_ctx;
+	as->kbdev = kbdev;
+	pthread_mutex_unlock(&as->lock);
+}
 
 struct kbase_csf_exec_ctx {
 	const struct kbase_ko_host_abi *abi;
@@ -226,6 +240,33 @@ static void *default_mmu_va_to_host(void *ctx, void *as_handle, uint64_t gpu_va,
 	if (access_bytes == 0)
 		access_bytes = 1;
 
+	if (as->lifted_ctx) {
+		struct kbase_ko_lpae_result first;
+		if (kbase_ko_lpae_translate(as->lifted_ctx, gpu_va, false, &first) != 0 ||
+		    !first.host_ptr)
+			return NULL;
+		uint64_t page_off = gpu_va & (KBASE_PAGE_SIZE - 1ULL);
+		if (page_off + access_bytes <= KBASE_PAGE_SIZE)
+			return first.host_ptr;
+		/* Multi-page span: verify every covered 4 KiB page in the real LPAE page tables. */
+		uint64_t first_page_va = gpu_va & ~(KBASE_PAGE_SIZE - 1ULL);
+		uint8_t *first_page_host = (uint8_t *)first.host_ptr - page_off;
+		bool contiguous = true;
+		for (uint64_t pva = first_page_va + KBASE_PAGE_SIZE;
+		     pva < gpu_va + access_bytes; pva += KBASE_PAGE_SIZE) {
+			struct kbase_ko_lpae_result next;
+			if (kbase_ko_lpae_translate(as->lifted_ctx, pva, false, &next) != 0 ||
+			    !next.host_ptr)
+				return NULL;
+			if ((uint8_t *)next.host_ptr != first_page_host + (pva - first_page_va))
+				contiguous = false;
+		}
+		if (contiguous)
+			return first.host_ptr;
+		void *same_va = kbase_ko_lifted_find_same_va_host(as->lifted_ctx, gpu_va, access_bytes);
+		return same_va ? same_va : first.host_ptr;
+	}
+
 	pthread_mutex_lock(&as->lock);
 	void *res = NULL;
 	for (uint32_t i = 0; i < as->count; i++) {
@@ -249,6 +290,13 @@ static uint64_t default_mmu_va_to_phys(void *ctx, void *as_handle, uint64_t gpu_
 	if (!as || gpu_va == 0)
 		return 0;
 
+	if (as->lifted_ctx) {
+		struct kbase_ko_lpae_result res;
+		return (kbase_ko_lpae_translate(as->lifted_ctx, gpu_va, false, &res) == 0)
+			? res.phys_addr
+			: 0ULL;
+	}
+
 	pthread_mutex_lock(&as->lock);
 	uint64_t res = 0;
 	for (uint32_t i = 0; i < as->count; i++) {
@@ -268,6 +316,7 @@ static uint64_t default_mmu_va_to_phys(void *ctx, void *as_handle, uint64_t gpu_
 /* Domain 3: CSF firmware & scheduler backend wired to third_party/csf_emu */
 
 extern void kbase_ko_mmio_record_va_fault(uint64_t gpu_va, uint32_t fault_status);
+extern int kbase_ko_irq_raise(unsigned int irq);
 
 static void *kbase_csf_translate_cb(uint64_t gpu_va, size_t access_bytes, void *user)
 {
@@ -275,8 +324,10 @@ static void *kbase_csf_translate_cb(uint64_t gpu_va, size_t access_bytes, void *
 	if (!ectx || !ectx->as)
 		return NULL;
 	void *host = default_mmu_va_to_host(NULL, ectx->as, gpu_va, access_bytes);
-	if (!host && gpu_va != 0ULL)
+	if (!host && gpu_va != 0ULL) {
 		kbase_ko_mmio_record_va_fault(gpu_va, 0x2C3U);
+		(void)kbase_ko_irq_raise(33U);
+	}
 	return host;
 }
 

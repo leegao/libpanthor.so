@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <linux/sync_file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -238,6 +239,7 @@ int close(int fd)
 			kbase_ko_close(to_close);
 		return 0;
 	}
+	kbase_ko_sync_file_notify_close(fd);
 	if (ukshim_vfs_notify_fd_closed)
 		ukshim_vfs_notify_fd_closed(fd);
 	static int (*real_close)(int) = NULL;
@@ -254,8 +256,11 @@ int dup(int oldfd)
 	if (!real_dup)
 		real_dup = (int (*)(int))dlsym(RTLD_NEXT, "dup");
 	int newfd = real_dup(oldfd);
-	if (newfd >= 0 && ukshim_vfs_notify_fd_dup)
-		ukshim_vfs_notify_fd_dup(oldfd, newfd);
+	if (newfd >= 0) {
+		kbase_ko_sync_file_notify_dup(oldfd, newfd);
+		if (ukshim_vfs_notify_fd_dup)
+			ukshim_vfs_notify_fd_dup(oldfd, newfd);
+	}
 	return newfd;
 }
 
@@ -267,8 +272,11 @@ int dup2(int oldfd, int newfd)
 	if (!real_dup2)
 		real_dup2 = (int (*)(int, int))dlsym(RTLD_NEXT, "dup2");
 	int r = real_dup2(oldfd, newfd);
-	if (r >= 0 && oldfd != r && ukshim_vfs_notify_fd_dup)
-		ukshim_vfs_notify_fd_dup(oldfd, r);
+	if (r >= 0 && oldfd != r) {
+		kbase_ko_sync_file_notify_dup(oldfd, r);
+		if (ukshim_vfs_notify_fd_dup)
+			ukshim_vfs_notify_fd_dup(oldfd, r);
+	}
 	return r;
 }
 
@@ -353,6 +361,16 @@ int ioctl(int fd, unsigned long request, ...)
 			return -1;
 		}
 		return rc;
+	}
+	if (_IOC_TYPE(request) == SYNC_IOC_MAGIC) {
+		int src = kbase_ko_sync_file_ioctl(fd, request, arg);
+		if (src != -ENOTTY) {
+			if (src < 0) {
+				errno = -src;
+				return -1;
+			}
+			return src;
+		}
 	}
 	static int (*real_ioctl)(int, unsigned long, ...) = NULL;
 	if (!real_ioctl)

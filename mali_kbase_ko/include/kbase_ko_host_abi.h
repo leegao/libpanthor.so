@@ -135,6 +135,12 @@ int kbase_ko_poll_events(struct kbase_ko_context *kctx, int timeout_ms);
 int kbase_ko_get_event_fd(struct kbase_ko_context *kctx);
 ssize_t kbase_ko_read_event(struct kbase_ko_context *kctx, void *buf, size_t count);
 
+
+/* Exported sync_file ioctl & fd lifecycle hooks (SYNC_IOC_FILE_INFO, SYNC_IOC_MERGE). */
+int kbase_ko_sync_file_ioctl(int fd, unsigned long request, void *arg);
+void kbase_ko_sync_file_notify_close(int fd);
+void kbase_ko_sync_file_notify_dup(int oldfd, int newfd);
+
 #ifdef __cplusplus
 }
 #endif
