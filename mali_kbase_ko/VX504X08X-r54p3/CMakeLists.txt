@@ -25,6 +25,8 @@ add_library(mali_kbase_ko STATIC
     upstream/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_csf.c
     upstream/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_hw_direct.c
     upstream/drivers/gpu/arm/midgard/device/mali_kbase_device_hw.c
+    upstream/drivers/gpu/arm/midgard/device/backend/mali_kbase_device_hw_csf.c
+    upstream/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_irq_linux.c
     upstream/drivers/gpu/arm/midgard/gpu/mali_kbase_gpu.c
     upstream/drivers/gpu/arm/midgard/gpu/backend/mali_kbase_gpu_fault_csf.c
     upstream/drivers/gpu/arm/midgard/csf/mali_kbase_csf_event.c
@@ -293,3 +295,25 @@ target_include_directories(test_v34_m5_6_full_lifted_cutover PRIVATE
 )
 target_link_libraries(test_v34_m5_6_full_lifted_cutover PRIVATE mali_kbase_ko)
 add_test(NAME test_v34_m5_6_full_lifted_cutover COMMAND test_v34_m5_6_full_lifted_cutover)
+
+add_executable(test_v38_irq_hw_vma_lpae ${MALI_KBASE_SHARED_DIR}/tests/test_v38_irq_hw_vma_lpae.c)
+target_include_directories(test_v38_irq_hw_vma_lpae PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${MALI_KBASE_SHARED_DIR}/include
+    ${MALI_KBASE_SHARED_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/include/uapi
+    ${CMAKE_CURRENT_SOURCE_DIR}/shim_include
+    ${MALI_KBASE_SHARED_DIR}/shim_include
+    ${MALI_KBASE_SHARED_DIR}/shim_include/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/csf
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/mmu
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/hw_access
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/drivers/gpu/arm/midgard/hw_access/regmap
+)
+target_compile_options(test_v38_irq_hw_vma_lpae PRIVATE
+    -include ${MALI_KBASE_SHARED_DIR}/shim_include/linux/kconfig.h
+)
+target_link_libraries(test_v38_irq_hw_vma_lpae PRIVATE mali_kbase_ko pthread)
+add_test(NAME test_v38_irq_hw_vma_lpae COMMAND test_v38_irq_hw_vma_lpae)

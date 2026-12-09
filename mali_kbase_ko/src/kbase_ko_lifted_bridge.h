@@ -121,6 +121,31 @@ int kbase_ko_lifted_cpu_queue_dump(void *lctx_opaque, uint64_t buffer, uint64_t 
 uint64_t kbase_ko_lifted_get_user_doorbell_count(void);
 uint64_t kbase_ko_lifted_get_ioctl_delegated_count(void);
 
+/* AArch64 4-level LPAE page-table walk result (Phase G2). */
+enum kbase_ko_lpae_fault_kind {
+	KBASE_KO_LPAE_OK = 0,
+	KBASE_KO_LPAE_TRANSLATION_FAULT = 1,
+	KBASE_KO_LPAE_PERMISSION_FAULT = 2,
+};
+
+struct kbase_ko_lpae_result {
+	enum kbase_ko_lpae_fault_kind status;
+	uint64_t phys_addr;
+	void *host_ptr;
+	uint64_t raw_ate;
+	int fault_level;
+	bool writable;
+	bool executable;
+};
+
+/*
+ * Walks the lifted context's real AArch64 LPAE page tables (kctx->mmu.pgd)
+ * populated by mali_kbase_mmu.c + mali_kbase_mmu_mode_aarch64.c.
+ * Returns 0 on valid translation, -EFAULT on translation fault, -EACCES on permission fault.
+ */
+int kbase_ko_lpae_translate(void *lctx_opaque, uint64_t gpu_va, bool is_write,
+			    struct kbase_ko_lpae_result *out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -11,6 +11,7 @@
 #include <poll.h>
 
 #include <mali_kbase.h>
+#include <linux/ukshim_phys_arena.h>
 #include <gpu/arm/midgard/mali_kbase_ioctl.h>
 #include <gpu/arm/midgard/csf/mali_kbase_csf_ioctl.h>
 #include <mali_kbase_mem.h>
@@ -1006,5 +1007,87 @@ int kbase_ko_lifted_cpu_queue_dump(void *lctx_opaque, uint64_t buffer, uint64_t 
 			kbasep_printer_term(pr);
 		}
 	}
+	return 0;
+}
+
+int kbase_ko_lpae_translate(void *lctx_opaque, uint64_t gpu_va, bool is_write,
+			    struct kbase_ko_lpae_result *out)
+{
+	struct kbase_ko_lpae_result res;
+	memset(&res, 0, sizeof(res));
+	res.status = KBASE_KO_LPAE_TRANSLATION_FAULT;
+	res.fault_level = 0;
+
+	struct kbase_ko_lifted_ctx *lctx = (struct kbase_ko_lifted_ctx *)lctx_opaque;
+	struct kbase_context *kctx = lctx_get_kctx(lctx);
+	if (!kctx || !kctx->mmu.pgd) {
+		if (out) *out = res;
+		return -EFAULT;
+	}
+
+	uint64_t table_pa = (uint64_t)kctx->mmu.pgd;
+	uint64_t entry = 0;
+	int level = 0;
+
+	/* Walk AArch64 4-level LPAE page tables (levels 0..3, 9 bits/level, 4 KiB granule). */
+	for (level = 0; level < 4; level++) {
+		uint64_t *table = (uint64_t *)ukshim_phys_to_virt(table_pa);
+		if (!table) {
+			res.fault_level = level;
+			if (out) *out = res;
+			return -EFAULT;
+		}
+		unsigned int shift = (unsigned int)(39 - level * 9);
+		unsigned int idx = (unsigned int)((gpu_va >> shift) & 0x1FFULL);
+		entry = table[idx];
+		uint64_t desc_type = entry & 3ULL;
+
+		if (level < 3) {
+			if (desc_type == 3ULL) {
+				/* Valid next-level table descriptor. */
+				table_pa = entry & 0x0000FFFFFFFFF000ULL;
+				continue;
+			}
+			if (desc_type == 1ULL) {
+				/* Valid block/huge-page leaf ATE at level 0..2. */
+				break;
+			}
+			res.fault_level = level;
+			if (out) *out = res;
+			return -EFAULT;
+		} else {
+			if (desc_type != 3ULL) {
+				res.fault_level = 3;
+				if (out) *out = res;
+				return -EFAULT;
+			}
+		}
+	}
+
+	/* Mask out upper attribute bits (54:63) and lower 12 offset bits. */
+	uint64_t leaf_shift = (uint64_t)(39 - level * 9);
+	uint64_t page_mask = ~((1ULL << leaf_shift) - 1ULL) & 0x0000FFFFFFFFF000ULL;
+	uint64_t pa = (entry & page_mask) | (gpu_va & ((1ULL << leaf_shift) - 1ULL));
+
+	/* AArch64 AP[2:1] in bits [7:6]: 1 (0b01) = RW, 3 (0b11) = RO. */
+	uint64_t ap = (entry >> 6) & 3ULL;
+	bool writable = (ap == 1ULL || ap == 0ULL);
+	bool executable = ((entry & (1ULL << 54)) == 0ULL);
+
+	res.phys_addr = pa;
+	res.host_ptr = ukshim_phys_to_virt(pa);
+	res.raw_ate = entry;
+	res.fault_level = level;
+	res.writable = writable;
+	res.executable = executable;
+
+	if (is_write && !writable) {
+		res.status = KBASE_KO_LPAE_PERMISSION_FAULT;
+		if (out) *out = res;
+		return -EACCES;
+	}
+
+	res.status = KBASE_KO_LPAE_OK;
+	if (out) *out = res;
 	return 0;
 }

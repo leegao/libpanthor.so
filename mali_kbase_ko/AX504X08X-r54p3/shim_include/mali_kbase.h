@@ -63,6 +63,9 @@ typedef unsigned int gfp_t;
 #ifndef CONFIG_MALI_NO_MALI
 #define CONFIG_MALI_NO_MALI 0
 #endif
+#ifndef CONFIG_MALI_REAL_HW
+#define CONFIG_MALI_REAL_HW 1
+#endif
 
 #ifndef IS_ENABLED
 #define __UKSHIM_ARG_PLACEHOLDER_1 0,
@@ -2236,24 +2239,7 @@ enum kbase_csf_event_callback_action {
 	KBASE_CSF_EVENT_CALLBACK_REMOVE,
 };
 /* struct kbase_csf_notification defined above */
-enum dumpfault_error_type {
-	DF_CS_FAULT = 0,
-	DF_CS_FATAL,
-	DF_CSG_FATAL,
-	DF_GPU_PAGE_FAULT,
-	DF_GPU_BUS_FAULT,
-	DF_TILER_OOM,
-	DF_PROGRESS_TIMER_TIMEOUT,
-	DF_PROTECTED_MODE_EXIT_TIMEOUT,
-	DF_PROTECTED_MODE_ENTRY_FAILURE,
-	DF_FW_INTERNAL_ERROR,
-	DF_CSG_TERMINATE_TIMEOUT,
-	DF_PING_REQUEST_TIMEOUT,
-	DF_CSG_SUSPEND_TIMEOUT,
-	DF_CSG_START_TIMEOUT,
-	DF_CSG_EP_CFG_TIMEOUT,
-	DF_CSG_STATUS_UPDATE_TIMEOUT,
-};
+#include <gpu/arm/midgard/csf/mali_kbase_csf_errors_dumpfault.h>
 void kbase_event_wakeup(struct kbase_context *kctx);
 
 static inline u64 kbase_totalram_pages(void)
@@ -2674,6 +2660,9 @@ enum {
 };
 #ifndef dev_warn_ratelimited
 #define dev_warn_ratelimited(dev, fmt, ...) dev_warn(dev, fmt, ##__VA_ARGS__)
+#endif
+#ifndef dev_err_ratelimited
+#define dev_err_ratelimited(dev, fmt, ...) dev_err(dev, fmt, ##__VA_ARGS__)
 #endif
 #ifndef KBASE_TLSTREAM_TL_KBASE_ARRAY_BEGIN_KCPUQUEUE_EXECUTE_JIT_ALLOC_END
 #define KBASE_TLSTREAM_TL_KBASE_ARRAY_BEGIN_KCPUQUEUE_EXECUTE_JIT_ALLOC_END(...) do { } while (0)
@@ -3310,7 +3299,7 @@ static inline void kbase_hwcnt_backend_csf_on_after_mcu_off(void *iface) { (void
 static inline void kbase_hwcnt_backend_csf_on_after_mcu_off_reset(void *iface) { (void)iface; }
 static inline void kbase_hwcnt_backend_csf_on_after_mcu_on(void *iface) { (void)iface; }
 static inline void kbase_hwcnt_backend_csf_protm_exited(void *iface) { (void)iface; }
-static inline void kbase_synchronize_irqs(struct kbase_device *kbdev) { (void)kbdev; }
+void kbase_synchronize_irqs(struct kbase_device *kbdev);
 static inline void kbase_ipa_control_protm_exited(struct kbase_device *kbdev) { (void)kbdev; }
 
 

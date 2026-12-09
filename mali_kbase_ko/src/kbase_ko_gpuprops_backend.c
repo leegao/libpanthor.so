@@ -326,6 +326,21 @@ void *kbase_ko_kbdev_create(void)
 	}
 #endif
 	(void)kbase_reset_gpu_init(kbdev);
+	/* Configure 3 standard Mali IRQ lines (JOB=32, MMU=33, GPU=34) and install upstream ISRs. */
+	kbdev->nr_irqs = 3U;
+	kbdev->irqs[0].irq = 32U;
+	kbdev->irqs[1].irq = 33U;
+	kbdev->irqs[2].irq = 34U;
+	{
+		extern int kbase_install_interrupts(struct kbase_device *kbdev);
+		(void)kbase_install_interrupts(kbdev);
+	}
+	if (kbdev->reg) {
+		u32 all_mask = 0xFFFFFFFFU;
+		memcpy((u8 *)kbdev->reg + 0x28U, &all_mask, sizeof(all_mask));   /* GPU_IRQ_MASK */
+		memcpy((u8 *)kbdev->reg + 0x1008U, &all_mask, sizeof(all_mask)); /* JOB_IRQ_MASK */
+		memcpy((u8 *)kbdev->reg + 0x2008U, &all_mask, sizeof(all_mask)); /* MMU_IRQ_MASK */
+	}
 	kbdev->gpu_props_init_done = true;
 	return kbdev;
 }
@@ -341,6 +356,10 @@ void kbase_ko_kbdev_destroy(void *kbdev_opaque)
 	}
 	extern void kbase_ko_lifted_unregister_kbdev(struct kbase_device *kbdev);
 	kbase_ko_lifted_unregister_kbdev(kbdev);
+	{
+		extern void kbase_release_interrupts(struct kbase_device *kbdev);
+		kbase_release_interrupts(kbdev);
+	}
 	kbase_sysfs_term(kbdev);
 	kbase_reset_gpu_term(kbdev);
 	kbase_csf_doorbell_mapping_term(kbdev);

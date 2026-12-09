@@ -377,6 +377,19 @@ void mali_writel(u32 val, volatile void __iomem *addr)
 			mmio_write32_raw(0x2008U, val);
 			mmio_write32_raw(0x200CU, mmio_read32_raw(0x2000U) & val);
 			return;
+		} else if (off == 0x1000U) { /* JOB_IRQ_RAWSTAT */
+			mmio_write32_raw(0x1000U, val);
+			mmio_write32_raw(0x100CU, val & mmio_read32_raw(0x1008U));
+			return;
+		} else if (off == 0x1004U) { /* JOB_IRQ_CLEAR (W1C) */
+			u32 raw = mmio_read32_raw(0x1000U) & ~val;
+			mmio_write32_raw(0x1000U, raw);
+			mmio_write32_raw(0x100CU, raw & mmio_read32_raw(0x1008U));
+			return;
+		} else if (off == 0x1008U) { /* JOB_IRQ_MASK */
+			mmio_write32_raw(0x1008U, val);
+			mmio_write32_raw(0x100CU, mmio_read32_raw(0x1000U) & val);
+			return;
 		}
 	}
 	if (addr)
@@ -406,6 +419,19 @@ void kbase_ko_mmio_clear_mmu_fault(struct kbase_device *kbdev, u32 as_nr)
 	mmio_write32_raw(as_base + 0x1CU, 0U);
 	mmio_write32_raw(as_base + 0x20U, 0U);
 	mmio_write32_raw(as_base + 0x24U, 0U);
+}
+
+void kbase_ko_mmio_inject_gpu_fault(struct kbase_device *kbdev,
+				    u64 fault_addr, u32 fault_status)
+{
+	if (!kbdev || !kbdev->reg)
+		return;
+	mmio_write32_raw(0x3CU, fault_status);
+	mmio_write32_raw(0x40U, (u32)fault_addr);
+	mmio_write32_raw(0x44U, (u32)(fault_addr >> 32));
+	u32 raw = mmio_read32_raw(0x20U) | GPU_FAULT;
+	mmio_write32_raw(0x20U, raw);
+	mmio_write32_raw(0x2CU, raw & mmio_read32_raw(0x28U));
 }
 
 void mali_writeq(u64 val, volatile void __iomem *addr)
@@ -511,9 +537,7 @@ void platform_device_unregister(struct platform_device *pdev)
 
 /* Virtual-MMIO-backed PM driver hooks for lifted mali_kbase_pm*.c (M2). */
 
-/* 23 PM driver stubs retired in v29: now provided by lifted backend/gpu/mali_kbase_pm_driver.c */
-int kbase_pm_driver_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
-void kbase_pm_driver_term(struct kbase_device *kbdev) { (void)kbdev; }
+/* PM driver functions are provided by lifted backend/gpu/mali_kbase_pm_driver.c */
 static struct kbase_io_resources g_kbase_fake_io_resources = {
 	.job_irq_number = 32,
 	.mmu_irq_number = 33,
@@ -625,15 +649,40 @@ int remap_pfn_range(struct vm_area_struct *vma, unsigned long addr,
 	return 0;
 }
 
+static uint64_t g_kbase_vma_pte_zaps = 0;
+
+uint64_t kbase_ko_get_vma_pte_zaps(void)
+{
+	return __atomic_load_n(&g_kbase_vma_pte_zaps, __ATOMIC_RELAXED);
+}
+
 void zap_vma_ptes(struct vm_area_struct *vma, unsigned long address, unsigned long size)
 {
-	(void)vma; (void)address; (void)size;
+	if (!vma || !vma->host_mmap_active || size == 0)
+		return;
+	unsigned long start = address & ~(unsigned long)(PAGE_SIZE - 1);
+	unsigned long end = (address + size + PAGE_SIZE - 1) & ~(unsigned long)(PAGE_SIZE - 1);
+	if (start < vma->vm_start)
+		start = vma->vm_start;
+	if (end > vma->vm_end)
+		end = vma->vm_end;
+	if (end <= start)
+		return;
+	/* Replace unmapped/shrunk slab pages with PROT_NONE guard pages so stale CPU accesses fault. */
+	(void)mmap((void *)start, end - start, PROT_NONE,
+		   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	__atomic_add_fetch(&g_kbase_vma_pte_zaps, (end - start) >> PAGE_SHIFT,
+			   __ATOMIC_RELAXED);
 }
+
+static void kbase_ko_unmap_mapping_range_impl(struct address_space *mapping,
+					      loff_t holebegin, loff_t holelen);
 
 void unmap_mapping_range(struct address_space *mapping, loff_t const holebegin,
 			 loff_t const holelen, int even_cows)
 {
-	(void)mapping; (void)holebegin; (void)holelen; (void)even_cows;
+	(void)even_cows;
+	kbase_ko_unmap_mapping_range_impl(mapping, holebegin, holelen);
 }
 
 void kbase_va_region_alloc_put(struct kbase_context *kctx, struct kbase_va_region *reg)
@@ -685,6 +734,37 @@ void kbase_ko_shim_unregister_vma(struct vm_area_struct *vma)
 		if (g_kbase_vmas[i] == vma) {
 			g_kbase_vmas[i] = NULL;
 			break;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_vma_lock);
+}
+
+static void kbase_ko_unmap_mapping_range_impl(struct address_space *mapping,
+					      loff_t holebegin, loff_t holelen)
+{
+	if (!mapping || holebegin < 0)
+		return;
+	unsigned long hole_start = (unsigned long)(holebegin >> PAGE_SHIFT);
+	unsigned long hole_end = (holelen == 0)
+		? ~0UL
+		: hole_start + (unsigned long)((holelen + PAGE_SIZE - 1) >> PAGE_SHIFT);
+
+	pthread_mutex_lock(&g_kbase_vma_lock);
+	for (uint32_t i = 0; i < KBASE_KO_MAX_VMAS; i++) {
+		struct vm_area_struct *vma = g_kbase_vmas[i];
+		if (!vma || !vma->host_mmap_active || !vma->vm_file ||
+		    !vma->vm_file->f_inode || vma->vm_file->f_inode->i_mapping != mapping)
+			continue;
+		unsigned long vma_pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
+		unsigned long vma_pgoff_start = vma->vm_pgoff;
+		unsigned long vma_pgoff_end = vma_pgoff_start + vma_pages;
+		unsigned long ov_start = (hole_start > vma_pgoff_start) ? hole_start : vma_pgoff_start;
+		unsigned long ov_end = (hole_end < vma_pgoff_end) ? hole_end : vma_pgoff_end;
+		if (ov_end > ov_start) {
+			unsigned long zap_addr =
+				vma->vm_start + ((ov_start - vma_pgoff_start) << PAGE_SHIFT);
+			unsigned long zap_size = (ov_end - ov_start) << PAGE_SHIFT;
+			zap_vma_ptes(vma, zap_addr, zap_size);
 		}
 	}
 	pthread_mutex_unlock(&g_kbase_vma_lock);
@@ -1455,8 +1535,120 @@ void kbase_hwcnt_virtualizer_term(void *hvirt) { (void)hvirt; }
 int kbase_hwcnt_watchdog_if_timer_create(void *out) { (void)out; return 0; }
 void kbase_hwcnt_watchdog_if_timer_destroy(void *w) { (void)w; }
 
-int kbase_install_interrupts(struct kbase_device *kbdev) { (void)kbdev; return 0; }
-void kbase_release_interrupts(struct kbase_device *kbdev) { (void)kbdev; }
+/* kbase_install_interrupts / kbase_release_interrupts / kbase_synchronize_irqs are now provided by lifted backend/gpu/mali_kbase_irq_linux.c */
+#include <linux/interrupt.h>
+
+#define KBASE_KO_MAX_IRQ_HANDLERS 64U
+
+struct kbase_ko_irq_entry {
+	bool active;
+	unsigned int irq;
+	irq_handler_t handler;
+	void *dev_id;
+	unsigned long flags;
+	unsigned long count;
+	char name[64];
+};
+
+static struct kbase_ko_irq_entry g_kbase_irqs[KBASE_KO_MAX_IRQ_HANDLERS];
+static pthread_mutex_t g_kbase_irq_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags,
+		const char *name, void *dev)
+{
+	if (!handler || irq == 0U)
+		return -EINVAL;
+	pthread_mutex_lock(&g_kbase_irq_lock);
+	for (uint32_t i = 0; i < KBASE_KO_MAX_IRQ_HANDLERS; i++) {
+		if (!g_kbase_irqs[i].active) {
+			g_kbase_irqs[i].active = true;
+			g_kbase_irqs[i].irq = irq;
+			g_kbase_irqs[i].handler = handler;
+			g_kbase_irqs[i].dev_id = dev;
+			g_kbase_irqs[i].flags = flags;
+			g_kbase_irqs[i].count = 0;
+			snprintf(g_kbase_irqs[i].name, sizeof(g_kbase_irqs[i].name),
+				 "%s", name ? name : "mali");
+			pthread_mutex_unlock(&g_kbase_irq_lock);
+			return 0;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_irq_lock);
+	return -ENOSPC;
+}
+
+void free_irq(unsigned int irq, void *dev_id)
+{
+	pthread_mutex_lock(&g_kbase_irq_lock);
+	for (uint32_t i = 0; i < KBASE_KO_MAX_IRQ_HANDLERS; i++) {
+		if (g_kbase_irqs[i].active && g_kbase_irqs[i].irq == irq &&
+		    g_kbase_irqs[i].dev_id == dev_id) {
+			g_kbase_irqs[i].active = false;
+			g_kbase_irqs[i].handler = NULL;
+			g_kbase_irqs[i].dev_id = NULL;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_irq_lock);
+}
+
+__attribute__((weak)) void synchronize_irq(unsigned int irq)
+{
+	(void)irq;
+	pthread_mutex_lock(&g_kbase_irq_lock);
+	pthread_mutex_unlock(&g_kbase_irq_lock);
+}
+
+int kbase_ko_irq_raise(unsigned int irq)
+{
+	irq_handler_t handlers[8];
+	void *dev_ids[8];
+	uint32_t n = 0;
+	pthread_mutex_lock(&g_kbase_irq_lock);
+	for (uint32_t i = 0; i < KBASE_KO_MAX_IRQ_HANDLERS && n < 8U; i++) {
+		if (g_kbase_irqs[i].active && g_kbase_irqs[i].irq == irq &&
+		    g_kbase_irqs[i].handler) {
+			handlers[n] = g_kbase_irqs[i].handler;
+			dev_ids[n] = g_kbase_irqs[i].dev_id;
+			g_kbase_irqs[i].count++;
+			n++;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_irq_lock);
+
+	int handled = IRQ_NONE;
+	for (uint32_t i = 0; i < n; i++) {
+		if (handlers[i]((int)irq, dev_ids[i]) == IRQ_HANDLED)
+			handled = IRQ_HANDLED;
+	}
+	return handled;
+}
+
+int kbase_ko_irq_is_registered(unsigned int irq)
+{
+	int found = 0;
+	pthread_mutex_lock(&g_kbase_irq_lock);
+	for (uint32_t i = 0; i < KBASE_KO_MAX_IRQ_HANDLERS; i++) {
+		if (g_kbase_irqs[i].active && g_kbase_irqs[i].irq == irq) {
+			found = 1;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_irq_lock);
+	return found;
+}
+
+unsigned long kbase_ko_irq_get_count(unsigned int irq)
+{
+	unsigned long total = 0;
+	pthread_mutex_lock(&g_kbase_irq_lock);
+	for (uint32_t i = 0; i < KBASE_KO_MAX_IRQ_HANDLERS; i++) {
+		if (g_kbase_irqs[i].active && g_kbase_irqs[i].irq == irq)
+			total += g_kbase_irqs[i].count;
+	}
+	pthread_mutex_unlock(&g_kbase_irq_lock);
+	return total;
+}
 int kbase_ipa_control_init(struct kbase_device *kbdev) { (void)kbdev; return 0; }
 void kbase_ipa_control_term(struct kbase_device *kbdev) { (void)kbdev; }
 int kbase_kinstr_prfcnt_enum_info(void *ctx, void *enum_info) { (void)ctx; (void)enum_info; return -EINVAL; }

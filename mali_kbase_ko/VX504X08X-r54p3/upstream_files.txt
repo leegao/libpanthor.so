@@ -9,6 +9,7 @@ drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.h
 drivers/gpu/arm/midgard/backend/gpu/mali_kbase_gpuprops_backend.c
 drivers/gpu/arm/midgard/backend/gpu/mali_kbase_instr_defs.h
 drivers/gpu/arm/midgard/backend/gpu/mali_kbase_irq_internal.h
+drivers/gpu/arm/midgard/backend/gpu/mali_kbase_irq_linux.c
 drivers/gpu/arm/midgard/backend/gpu/mali_kbase_l2_mmu_config.c
 drivers/gpu/arm/midgard/backend/gpu/mali_kbase_l2_mmu_config.h
 drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_always_on.c
@@ -71,6 +72,7 @@ drivers/gpu/arm/midgard/csf/mali_kbase_csf_util.h
 drivers/gpu/arm/midgard/csf/mali_kbase_debug_csf_fault.c
 drivers/gpu/arm/midgard/csf/mali_kbase_debug_csf_fault.h
 drivers/gpu/arm/midgard/device/backend/mali_kbase_device_csf.c
+drivers/gpu/arm/midgard/device/backend/mali_kbase_device_hw_csf.c
 drivers/gpu/arm/midgard/device/mali_kbase_device.c
 drivers/gpu/arm/midgard/device/mali_kbase_device.h
 drivers/gpu/arm/midgard/device/mali_kbase_device_hw.c
