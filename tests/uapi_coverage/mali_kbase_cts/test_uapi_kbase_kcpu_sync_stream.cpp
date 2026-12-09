@@ -41,7 +41,7 @@ int main()
 	/* 2. Allocate CQS page (SAME_VA) */
 	uint64_t cqs_va = 0;
 	auto *cqs_mem = static_cast<uint8_t *>(sess.alloc_same_va(
-		1, BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR | BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR,
+		1, BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR | BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_CSF_EVENT,
 		&cqs_va));
 	CTS_CHECK(cqs_mem != nullptr);
 	auto *cqs32 = reinterpret_cast<volatile uint32_t *>(cqs_mem);
@@ -68,7 +68,7 @@ int main()
 
 	struct base_cqs_wait_info wait32_obj {};
 	wait32_obj.addr = cqs_va;
-	wait32_obj.val = 6; /* 1 + 5 */
+	wait32_obj.val = 5; /* strict > 5 satisfied by 6 */
 
 	struct base_cqs_wait_operation_info wait64_obj {};
 	wait64_obj.addr = cqs_va + 64;
@@ -108,17 +108,28 @@ int main()
 
 	cmds[7].type = BASE_KCPU_COMMAND_TYPE_ERROR_BARRIER;
 
+	/* Upstream r54p3 rejects nr_commands != 1 with -EINVAL */
 	struct kbase_ioctl_kcpu_queue_enqueue ke {};
 	ke.addr = reinterpret_cast<uint64_t>(cmds);
 	ke.nr_commands = 8;
 	ke.id = kn.id;
-	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &ke) == 0);
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &ke) == -EINVAL);
+
+	for (int ci = 0; ci < 8; ci++) {
+		ke.addr = reinterpret_cast<uint64_t>(&cmds[ci]);
+		ke.nr_commands = 1;
+		ke.id = kn.id;
+		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &ke) == 0);
+	}
 
 	CTS_CHECK(*cqs32 == 6U);
 	CTS_CHECK(*cqs64 == 0x100000007ULL);
-
-	struct pollfd pfd { sfd, POLLIN, 0 };
+	/* FENCE_SIGNAL writes the newly created out-fence sync_file fd into bf.basep.fd */
+	CTS_CHECK(bf.basep.fd >= 0);
+	struct pollfd pfd { bf.basep.fd, POLLIN, 0 };
 	CTS_CHECK(poll(&pfd, 1, 50) == 1 && (pfd.revents & POLLIN) != 0);
+	if (bf.basep.fd >= 0 && bf.basep.fd != sfd)
+		close(bf.basep.fd);
 
 	/* 4. Delete KCPU queue + negative checks */
 	struct kbase_ioctl_kcpu_queue_delete kd { kn.id };
@@ -127,7 +138,7 @@ int main()
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &ke) == -EINVAL);
 
 	close(sfd);
-	CTS_CHECK(sess.free_va(cqs_va) == 0);
+	CTS_CHECK(kbase_ko_munmap(sess.ctx(), reinterpret_cast<void *>(cqs_va), 4096) == 0);
 
 	return summary("mali_kbase_cts:kcpu_sync_stream");
 }

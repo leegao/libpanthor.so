@@ -47,20 +47,27 @@ int main()
 	kbase_ioctl_kcpu_queue_new qnew{};
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_KCPU_QUEUE_CREATE, &qnew) == 0);
 
-	base_kcpu_command cmds[5]{};
-	cmds[0].type = BASE_KCPU_COMMAND_TYPE_MAP_IMPORT;
-	cmds[0].info.import.handle = 0x100000ULL;
-	cmds[1].type = BASE_KCPU_COMMAND_TYPE_UNMAP_IMPORT;
-	cmds[1].info.import.handle = 0x100000ULL;
-	cmds[2].type = BASE_KCPU_COMMAND_TYPE_JIT_ALLOC;
-	cmds[3].type = BASE_KCPU_COMMAND_TYPE_GROUP_SUSPEND;
-	cmds[4].type = BASE_KCPU_COMMAND_TYPE_ERROR_BARRIER;
+	/* Upstream r54p3 enforces nr_commands == 1 and rejects invalid import handles */
+	base_kcpu_command cmds[2]{};
+	cmds[0].type = BASE_KCPU_COMMAND_TYPE_ERROR_BARRIER;
+	cmds[1].type = BASE_KCPU_COMMAND_TYPE_ERROR_BARRIER;
 
 	kbase_ioctl_kcpu_queue_enqueue enq{};
 	enq.addr = reinterpret_cast<uintptr_t>(cmds);
-	enq.nr_commands = 5;
+	enq.nr_commands = 2;
 	enq.id = qnew.id;
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enq) == -EINVAL);
+
+	enq.addr = reinterpret_cast<uintptr_t>(&cmds[0]);
+	enq.nr_commands = 1;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enq) == 0);
+
+	base_kcpu_command bad_unreg_imp{};
+	bad_unreg_imp.type = BASE_KCPU_COMMAND_TYPE_MAP_IMPORT;
+	bad_unreg_imp.info.import.handle = 0x100000ULL;
+	enq.addr = reinterpret_cast<uintptr_t>(&bad_unreg_imp);
+	enq.nr_commands = 1;
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enq) == -EINVAL);
 
 	/* MAP_IMPORT with handle == 0 must fail with -EINVAL */
 	base_kcpu_command bad_imp{};

@@ -118,7 +118,7 @@ static void test_kbase_as_max_maps_stress() {
 		std::memset(&ma, 0, sizeof(ma));
 		ma.in.va_pages = 1;
 		ma.in.commit_pages = 1;
-		ma.in.flags = 0x0f;
+		ma.in.flags = 0x0f | (1ULL << 29);
 		CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma) == 0);
 		CHECK(ma.out.gpu_va != 0);
 		vas.push_back(ma.out.gpu_va);

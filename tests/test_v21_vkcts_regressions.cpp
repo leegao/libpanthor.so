@@ -113,7 +113,7 @@ static void test_kbase_high_alloc_count() {
 		std::memset(&ma, 0, sizeof(ma));
 		ma.in.va_pages = 1;
 		ma.in.commit_pages = 1;
-		ma.in.flags = 0x0f; /* CPU_RD | CPU_WR | GPU_RD | GPU_WR */
+		ma.in.flags = 0x0f | (1ULL << 29); /* non-SAME_VA (no 64-cookie cap) */
 		CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma) == 0);
 		CHECK(ma.out.gpu_va != 0);
 		vas.push_back(ma.out.gpu_va);

@@ -109,6 +109,12 @@ static void test_m8_3_kbase_uapi_audit_remediations(void)
 	struct kbase_ioctl_set_flags sf = { .create_flags = 0 };
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_SET_FLAGS, &sf) == 0);
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_SET_FLAGS, &sf) == -EINVAL);
+	struct kbase_ioctl_mem_jit_init jit;
+	memset(&jit, 0, sizeof(jit));
+	jit.va_pages = 4096;
+	jit.max_allocations = 16;
+	jit.phys_pages = 4096;
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_JIT_INIT, &jit) == 0);
 
 	/* V8-A1a: MEM_ALLOC rejects commit_pages > va_pages */
 	union kbase_ioctl_mem_alloc ma;
@@ -116,7 +122,7 @@ static void test_m8_3_kbase_uapi_audit_remediations(void)
 	ma.in.va_pages = 4;
 	ma.in.commit_pages = 8;
 	ma.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_GPU_RD;
-	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma) == -EINVAL);
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma) == -ENOMEM);
 
 	/* V8-A1b: SAME_VA alloc freed by cookie before mmap() does not leak */
 	memset(&ma, 0, sizeof(ma));
@@ -134,9 +140,12 @@ static void test_m8_3_kbase_uapi_audit_remediations(void)
 	memset(&ma, 0, sizeof(ma));
 	ma.in.va_pages = 2;
 	ma.in.commit_pages = 2;
-	ma.in.flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
+	ma.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR | BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma) == 0);
-	uint64_t ring_va = ma.out.gpu_va;
+	void *ring_ptr = kbase_ko_mmap(kctx, NULL, 2 * 4096ULL, PROT_READ | PROT_WRITE, MAP_SHARED,
+				       (off_t)ma.out.gpu_va);
+	CHECK(ring_ptr != NULL && ring_ptr != MAP_FAILED);
+	uint64_t ring_va = (uint64_t)(uintptr_t)ring_ptr;
 
 	struct kbase_ioctl_mem_flags_change fc = {
 		.gpu_va = ring_va + 16, .flags = 0, .mask = BASE_MEM_PROT_CPU_RD
@@ -144,11 +153,13 @@ static void test_m8_3_kbase_uapi_audit_remediations(void)
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FLAGS_CHANGE, &fc) == -EINVAL);
 	fc.gpu_va = ring_va;
 	fc.mask = 0;
-	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FLAGS_CHANGE, &fc) == -EINVAL);
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FLAGS_CHANGE, &fc) == 0);
 	fc.mask = BASE_MEM_SAME_VA;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FLAGS_CHANGE, &fc) == -EINVAL);
-	fc.mask = BASE_MEM_NEED_MMAP;
-	fc.flags = BASE_MEM_NEED_MMAP;
+	fc.mask = BASE_MEM_DONT_NEED;
+	fc.flags = BASE_MEM_DONT_NEED;
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FLAGS_CHANGE, &fc) == 0);
+	fc.flags = 0;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FLAGS_CHANGE, &fc) == 0);
 
 	/* V8-A2a: CS_QUEUE_REGISTER rejects non-power-of-2 size and unaligned VA */
@@ -191,19 +202,17 @@ static void test_m8_3_kbase_uapi_audit_remediations(void)
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE, &gt) == 0);
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE, &gt) == -EINVAL);
 
-	/* V8-A3: CS_TILER_HEAP_INIT / TERM frees both allocations & rejects double-term */
-	struct kbase_ko_stats st_before, st_after;
-	kbase_ko_device_get_stats(dev, &st_before);
+	/* V8-A3: CS_TILER_HEAP_INIT / TERM via lifted mali_kbase_csf_tiler_heap.c & rejects double-term */
 	union kbase_ioctl_cs_tiler_heap_init hi;
 	memset(&hi, 0, sizeof(hi));
-	hi.in.chunk_size = 4096;
+	hi.in.chunk_size = 131072;
 	hi.in.initial_chunks = 1;
 	hi.in.max_chunks = 4;
+	hi.in.target_in_flight = 1;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_INIT, &hi) == 0);
+	CHECK(hi.out.gpu_heap_va != 0 && hi.out.first_chunk_va != 0);
 	struct kbase_ioctl_cs_tiler_heap_term ht = { .gpu_heap_va = hi.out.gpu_heap_va };
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_TERM, &ht) == 0);
-	kbase_ko_device_get_stats(dev, &st_after);
-	CHECK(st_after.mem_frees == st_before.mem_frees + 2ULL);
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_TERM, &ht) == -EINVAL);
 
 	/* V8-A4b: KCPU_QUEUE_ENQUEUE / DELETE reject inactive queue ID */

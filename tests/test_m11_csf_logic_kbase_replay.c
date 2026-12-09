@@ -159,7 +159,8 @@ static void test_kbase_cs_event_signal_and_kcpu_wait(void)
 	ma.in.commit_pages = 2;
 	ma.in.extension = 0;
 	ma.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
-		      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA;
+		      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA |
+		      BASE_MEM_CSF_EVENT;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma) == 0);
 	uint64_t mmap_cookie = ma.out.gpu_va;
 	void *host_buf = kbase_ko_mmap(kctx, NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, (off_t)mmap_cookie);
@@ -258,12 +259,14 @@ static void test_kbase_cs_event_signal_and_kcpu_wait(void)
 	cmds[1].info.cqs_wait_operation.objs = (uint64_t)(uintptr_t)&wait_op;
 	cmds[1].info.cqs_wait_operation.nr_objs = 1;
 
-	struct kbase_ioctl_kcpu_queue_enqueue ke = {
-		.addr = (uint64_t)(uintptr_t)cmds,
-		.nr_commands = 2,
-		.id = kn.id,
-	};
-	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &ke) == 0);
+	for (int ci = 0; ci < 2; ci++) {
+		struct kbase_ioctl_kcpu_queue_enqueue ke = {
+			.addr = (uint64_t)(uintptr_t)&cmds[ci],
+			.nr_commands = 1,
+			.id = kn.id,
+		};
+		CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &ke) == 0);
+	}
 	CHECK(*cqs64_obj == 7ULL);
 
 	kbase_ko_close(kctx);

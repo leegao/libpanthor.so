@@ -139,9 +139,9 @@ int main()
 	struct kbase_ioctl_cs_queue_group_term gt { gc.out.group_handle };
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE, &gt) == 0);
 
-	CTS_CHECK(sess.free_va(rb0_va) == 0);
-	CTS_CHECK(sess.free_va(rb1_va) == 0);
-	CTS_CHECK(sess.free_va(data_va) == 0);
+	CTS_CHECK(kbase_ko_munmap(sess.ctx(), rb0, 16 * 4096) == 0);
+	CTS_CHECK(kbase_ko_munmap(sess.ctx(), rb1, 16 * 4096) == 0);
+	CTS_CHECK(kbase_ko_munmap(sess.ctx(), reinterpret_cast<void *>(data_va), 2 * 4096) == 0);
 
 	return summary("mali_kbase_cts:csf_queue_exec");
 }

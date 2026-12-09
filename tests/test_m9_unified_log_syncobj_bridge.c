@@ -87,7 +87,7 @@ static void test_m9_1_unified_log_indent_and_ioctl_names(void)
 	memset(&ma, 0, sizeof(ma));
 	ma.in.va_pages = 2;
 	ma.in.commit_pages = 8; /* invalid: commit > va */
-	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma) == -EINVAL);
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma) == -ENOMEM);
 
 	/* Verify category-filtered backtrace for KBASE */
 	mali_emu_log_set_unwind_on_error(false);
@@ -125,7 +125,7 @@ static void test_m9_1_unified_log_indent_and_ioctl_names(void)
 	CHECK(strstr(logbuf, "DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD") != NULL);
 	CHECK(strstr(logbuf, "KBASE_IOCTL_VERSION_CHECK") != NULL);
 	CHECK(strstr(logbuf, "KBASE_IOCTL_MEM_ALLOC") != NULL);
-	CHECK(strstr(logbuf, "-> ERR ret=-22 errno=22") != NULL);
+	CHECK(strstr(logbuf, "-> ERR ret=-12 errno=12") != NULL);
 	CHECK(strstr(logbuf, "backtrace (KBASE_IOCTL_MEM_ALLOC") != NULL);
 	CHECK(strstr(logbuf, "backtrace (KBASE_IOCTL_GET_CONTEXT_ID") != NULL);
 	CHECK(strstr(logbuf, "exec g=1 s=2") != NULL);

@@ -310,6 +310,7 @@ struct vm_area_struct {
 	const struct vm_operations_struct *vm_ops;
 	void *vm_private_data;
 	struct file *vm_file;
+	bool host_mmap_active;
 };
 struct inode;
 struct vm_area_struct;
@@ -421,8 +422,10 @@ struct kbase_as {
 #define pr_err(fmt, ...)        do { (void)(fmt); } while (0)
 #define dev_notice(dev, fmt, ...) ((void)(dev))
 #define dev_info(dev, fmt, ...) ((void)(dev))
-#define dev_warn(dev, fmt, ...) ((void)(dev))
-#define dev_err(dev, fmt, ...)  ((void)(dev))
+extern int kbase_ko_kern_log_enabled(void);
+extern void kbase_ko_kern_log(const char *lvl, const char *func, int line, const char *fmt, ...);
+#define dev_warn(dev, fmt, ...) do { (void)(dev); if (kbase_ko_kern_log_enabled()) kbase_ko_kern_log("WARN", __func__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define dev_err(dev, fmt, ...)  do { (void)(dev); if (kbase_ko_kern_log_enabled()) kbase_ko_kern_log("ERR", __func__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
 #define dev_dbg(dev, fmt, ...)  ((void)(dev))
 
 enum dma_data_direction {
@@ -537,7 +540,8 @@ static inline int dma_fence_get_status(struct dma_fence *fence)
 	return fence ? fence->status : 0;
 }
 int anon_inode_getfd(const char *name, const struct file_operations *fops, void *priv, int flags);
-struct dma_fence *sync_file_get_fence(int fd);
+struct dma_fence *kbase_ko_sync_file_get_fence(int fd);
+static inline struct dma_fence *sync_file_get_fence(int fd) { return kbase_ko_sync_file_get_fence(fd); }
 static inline struct dma_fence *dma_fence_get(struct dma_fence *fence)
 {
 	if (fence)
@@ -798,7 +802,7 @@ static inline void kbase_va_region_no_user_free_inc(struct kbase_va_region *reg)
 /* provided by lifted mmu/mali_kbase_mmu.c */
 /* enum kbase_caller_mmu_sync_info from upstream mmu/mali_kbase_mmu.h */
 #ifndef BASEP_MEM_NO_USER_FREE
-#define BASEP_MEM_NO_USER_FREE (1ULL << 26)
+#define BASEP_MEM_NO_USER_FREE ((base_mem_alloc_flags)1 << 62)
 #endif
 #ifndef PFN_UP
 #define PFN_UP(x) (((x) + PAGE_SIZE - 1UL) >> PAGE_SHIFT)
@@ -2272,7 +2276,7 @@ static inline bool kbase_is_region_invalid(struct kbase_va_region *reg)
 }
 static inline bool kbase_is_region_invalid_or_free(struct kbase_va_region *reg)
 {
-	return (!reg || (reg->flags & KBASE_REG_FREE) || reg->start_pfn == 0);
+	return (!reg || (reg->flags & KBASE_REG_FREE));
 }
 static inline struct kbase_mem_phy_alloc *kbase_mem_phy_alloc_put(struct kbase_mem_phy_alloc *alloc)
 {
@@ -2292,17 +2296,9 @@ bool kbase_ctx_compat_mode(struct kbase_context *kctx);
 /* provided by lifted mali_kbase_mem[_linux].c */
 /* provided by lifted mali_kbase_mem[_linux].c */
 /* kbase_sticky_resource_release_force from lifted mali_kbase_mem.c */
-static inline void kbase_va_region_alloc_put(struct kbase_context *kctx, struct kbase_va_region *reg)
-{
-	(void)kctx; (void)reg;
-}
+extern void kbase_va_region_alloc_put(struct kbase_context *kctx, struct kbase_va_region *reg);
 
-static inline struct task_struct *kbase_ukshim_current(void)
-{
-	static struct task_struct cur = { .flags = 0, .pid = 1, .comm = "mali_app" };
-	cur.pid = getpid();
-	return &cur;
-}
+extern struct task_struct *kbase_ukshim_current(void);
 #ifndef current
 #define current kbase_ukshim_current()
 #endif
@@ -2766,11 +2762,10 @@ static inline void dma_fence_init(struct dma_fence *f, const struct dma_fence_op
 	f->status = 0;
 	atomic_set(&f->refcount, 1);
 }
+int kbase_ko_dma_fence_signal(struct dma_fence *f);
 static inline int dma_fence_signal(struct dma_fence *f)
 {
-	if (!f) return -EINVAL;
-	if (f->status == 0) f->status = 1;
-	return 0;
+	return kbase_ko_dma_fence_signal(f);
 }
 static inline void dma_fence_set_error_helper(struct dma_fence *f, int err)
 {
@@ -2787,15 +2782,14 @@ static inline bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fen
 {
 	(void)f; (void)cb; return false;
 }
-static inline struct sync_file *sync_file_create(struct dma_fence *f)
-{
-	struct sync_file *sf = (struct sync_file *)calloc(1, sizeof(*sf));
-	if (sf) sf->fence = f;
-	return sf;
-}
-static inline int get_unused_fd_flags(unsigned int flags) { (void)flags; return -ENOSYS; }
-static inline void fd_install(unsigned int fd, struct file *f) { (void)fd; (void)f; }
-static inline void put_unused_fd(unsigned int fd) { (void)fd; }
+struct sync_file *kbase_ko_sync_file_create(struct dma_fence *f);
+int kbase_ko_get_unused_fd_flags(unsigned int flags);
+void kbase_ko_fd_install(unsigned int fd, struct file *f);
+void kbase_ko_put_unused_fd(unsigned int fd);
+static inline struct sync_file *sync_file_create(struct dma_fence *f) { return kbase_ko_sync_file_create(f); }
+static inline int get_unused_fd_flags(unsigned int flags) { return kbase_ko_get_unused_fd_flags(flags); }
+static inline void fd_install(unsigned int fd, struct file *f) { kbase_ko_fd_install(fd, f); }
+static inline void put_unused_fd(unsigned int fd) { kbase_ko_put_unused_fd(fd); }
 #include "mali_kbase_csf_event.h"
 
 #ifndef KBASE_TLSTREAM_TL_KBASE_ARRAY_END_KCPUQUEUE_EXECUTE_JIT_ALLOC_END
@@ -2980,7 +2974,7 @@ static inline u8 kbase_get_lock_region_min_size_log2(const struct kbase_gpu_prop
 #define BASEP_MEM_ACTIVE_JIT_ALLOC KBASE_REG_ACTIVE_JIT_ALLOC
 #endif
 #ifndef BASEP_MEM_PERMANENT_KERNEL_MAPPING
-#define BASEP_MEM_PERMANENT_KERNEL_MAPPING KBASE_REG_PERMANENT_KERNEL_MAPPING
+#define BASEP_MEM_PERMANENT_KERNEL_MAPPING ((base_mem_alloc_flags)1 << 63)
 #endif
 #ifndef BASEP_MEM_FIRST_FREE_FLAG
 #define BASEP_MEM_FIRST_FREE_FLAG ((base_mem_alloc_flags)1 << (63 - BASEP_MEM_FLAGS_NR_BITS))
@@ -3231,6 +3225,8 @@ long kbase_pin_user_pages_remote(struct task_struct *tsk, struct mm_struct *mm, 
 				 struct vm_area_struct **vmas, int *locked);
 void kbase_unpin_user_buf_page(struct page *page);
 struct vm_area_struct *find_vma_intersection(struct mm_struct *mm, unsigned long start_addr, unsigned long end_addr);
+void kbase_ko_shim_register_vma(struct vm_area_struct *vma);
+void kbase_ko_shim_unregister_vma(struct vm_area_struct *vma);
 dma_addr_t dma_map_page_attrs(struct device *dev, struct page *page, size_t offset, size_t size,
 			      enum dma_data_direction dir, unsigned long attrs);
 void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t size,
@@ -3322,6 +3318,7 @@ static inline void kbase_ipa_control_protm_exited(struct kbase_device *kbdev) { 
 static inline void *ERR_PTR(long error) { return (void *)(intptr_t)error; }
 static inline long PTR_ERR(const void *ptr) { return (long)(intptr_t)ptr; }
 static inline bool IS_ERR(const void *ptr) { return (uintptr_t)ptr >= (uintptr_t)-4095L; }
+static inline int PTR_ERR_OR_ZERO(const void *ptr) { return IS_ERR(ptr) ? (int)PTR_ERR(ptr) : 0; }
 #endif
 static inline struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags, ...)
 {
@@ -3590,6 +3587,7 @@ struct kbase_ipa_control;
 #define module_exit(fn) static void __attribute__((unused)) (*_kbase_module_exit_##fn)(void) = (fn)
 #endif
 
+u64 kbase_backend_get_cycle_cnt(struct kbase_device *kbdev);
 int kstrtou32(const char *s, unsigned int base, u32 *res);
 int kstrtouint(const char *s, unsigned int base, unsigned int *res);
 int kstrtoull(const char *s, unsigned int base, unsigned long long *res);

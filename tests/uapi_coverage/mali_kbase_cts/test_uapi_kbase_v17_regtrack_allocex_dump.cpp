@@ -16,7 +16,9 @@ int main()
 		ma.in.flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
 			      BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR;
 		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC, &ma) == 0);
-		vas[i] = ma.out.gpu_va;
+		void *mp = kbase_ko_mmap(sess.ctx(), nullptr, 4 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<off_t>(ma.out.gpu_va));
+		CTS_CHECK(mp != MAP_FAILED);
+		vas[i] = reinterpret_cast<uint64_t>(mp);
 		CTS_CHECK(vas[i] != 0);
 	}
 	for (int i = 0; i < 16; i++) {
@@ -28,7 +30,7 @@ int main()
 		CTS_CHECK(fgo.out.offset == 2 * 4096ULL + 0x123);
 	}
 	for (int i = 0; i < 16; i++) {
-		CTS_CHECK(sess.free_va(vas[i]) == 0);
+		CTS_CHECK(kbase_ko_munmap(sess.ctx(), reinterpret_cast<void *>(vas[i]), 4 * 4096) == 0);
 	}
 
 	/* 2. KBASE_IOCTL_MEM_ALLOC_EX r54p3 validation */
@@ -47,7 +49,7 @@ int main()
 		ex.in.va_pages = 1;
 		ex.in.commit_pages = 1;
 		ex.in.flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
-		ex.in.fixed_address = 0x300000000ULL;
+		ex.in.fixed_address = 0x800300000000ULL;
 		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC_EX, &ex) == -EINVAL);
 	}
 	/* 2c. BASE_MEM_FIXED with unaligned or zero fixed_address rejected with -EINVAL */
@@ -67,9 +69,9 @@ int main()
 		ex_fixed.in.va_pages = 2;
 		ex_fixed.in.commit_pages = 2;
 		ex_fixed.in.flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_FIXED;
-		ex_fixed.in.fixed_address = 0x300000000ULL;
+		ex_fixed.in.fixed_address = 0x800300000000ULL;
 		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC_EX, &ex_fixed) == 0);
-		CTS_CHECK(ex_fixed.out.gpu_va == 0x300000000ULL);
+		CTS_CHECK(ex_fixed.out.gpu_va == 0x800300000000ULL);
 
 		union kbase_ioctl_mem_alloc_ex ex_fixable {};
 		ex_fixable.in.va_pages = 2;

@@ -156,19 +156,21 @@ static void test_kbase_preload_v23_posix_and_dmabuf_import() {
 	CHECK(fo.out.offset == 4096U);
 
 	CHECK(p_munmap(kmap, kBytes) == 0);
+	/* Upstream r54p3: munmap() already freed SAME_VA UMM region; MEM_FREE returns -EINVAL */
 	struct kbase_ioctl_mem_free mf = { mapped_va };
-	CHECK(p_ioctl(fd, KBASE_IOCTL_MEM_FREE, &mf) == 0);
+	CHECK(p_ioctl(fd, KBASE_IOCTL_MEM_FREE, &mf) < 0);
 
 	/* Also verify USER_BUFFER import path. */
-	std::vector<uint32_t> user_buf(1024, 0x55AA33CCU);
+	alignas(4096) uint32_t user_buf[1024];
+	for (size_t i = 0; i < 1024; i++) user_buf[i] = 0x55AA33CCU;
 	struct base_mem_import_user_buffer ub = {
-		(uint64_t)(uintptr_t)user_buf.data(),
-		user_buf.size() * sizeof(uint32_t),
+		(uint64_t)(uintptr_t)user_buf,
+		sizeof(user_buf),
 	};
 	std::memset(&mi, 0, sizeof(mi));
 	mi.in.phandle = (uint64_t)(uintptr_t)&ub;
 	mi.in.type = BASE_MEM_IMPORT_TYPE_USER_BUFFER;
-	mi.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_GPU_RD;
+	mi.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_GPU_RD | BASE_MEM_CACHED_CPU;
 	CHECK(p_ioctl(fd, KBASE_IOCTL_MEM_IMPORT, &mi) == 0);
 	CHECK(mi.out.va_pages == 1U && mi.out.gpu_va != 0ULL);
 	struct kbase_ioctl_mem_free mf_ub = { mi.out.gpu_va };
@@ -253,17 +255,18 @@ static void test_kbase_mmu_fault_and_clear_stress() {
 		/* Unmapped address lookup must return -EINVAL without crashing. */
 		union kbase_ioctl_mem_find_gpu_start_and_offset bad_fo;
 		std::memset(&bad_fo, 0, sizeof(bad_fo));
-		bad_fo.in.gpu_addr = 0xDEAD00000000ULL + (uint64_t)iter * 4096ULL;
+		bad_fo.in.gpu_addr = 0xFFFF000000000000ULL + (uint64_t)iter * 4096ULL;
 		bad_fo.in.size = 4096ULL;
 		CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FIND_GPU_START_AND_OFFSET, &bad_fo) == -EINVAL);
 
-		/* Free the region, then verify post-unmap lookup also fails cleanly. */
+		/* Free the pending cookie, then verify post-free MEM_QUERY fails cleanly. */
 		struct kbase_ioctl_mem_free mf = { va };
 		CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FREE, &mf) == 0);
-		std::memset(&bad_fo, 0, sizeof(bad_fo));
-		bad_fo.in.gpu_addr = va;
-		bad_fo.in.size = 4096ULL;
-		CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FIND_GPU_START_AND_OFFSET, &bad_fo) == -EINVAL);
+		union kbase_ioctl_mem_query mq;
+		std::memset(&mq, 0, sizeof(mq));
+		mq.in.gpu_addr = va;
+		mq.in.query = KBASE_MEM_QUERY_VA_SIZE;
+		CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_QUERY, &mq) == -EINVAL);
 
 		struct kbase_ioctl_queue_group_clear_faults cf;
 		std::memset(&cf, 0, sizeof(cf));

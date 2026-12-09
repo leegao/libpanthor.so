@@ -1,5 +1,6 @@
 #include <linux/seq_file.h>
 #include <mali_kbase.h>
+#include <linux/ukshim_phys_arena.h>
 #include <mali_kbase_reset_gpu.h>
 #include <mali_kbase_gpuprops.h>
 #include <mali_kbase_mem.h>
@@ -355,10 +356,9 @@ void kbase_ko_kbdev_get_hw_mask_counts(void *kbdev_opaque,
 }
 
 /* Userspace backing ops for unmodified upstream mali_kbase_mem_pool.c & mali_kbase_mem_pool_group.c */
-#define KBASE_KO_MAX_TRACKED_PAGES 16384U
+#define KBASE_KO_MAX_TRACKED_PAGES 65536U
 static struct page *g_tracked_pages[KBASE_KO_MAX_TRACKED_PAGES];
 static pthread_mutex_t g_page_tbl_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t g_next_page_slot = 1U;
 
 phys_addr_t page_to_phys(struct page *p)
 {
@@ -367,9 +367,9 @@ phys_addr_t page_to_phys(struct page *p)
 
 struct page *phys_to_page(phys_addr_t phys)
 {
-	if (phys < 0x10000000ULL)
+	if (phys < UKSHIM_GPA_BASE)
 		return NULL;
-	uint32_t slot = (uint32_t)((phys - 0x10000000ULL) >> PAGE_SHIFT);
+	uint32_t slot = (uint32_t)((phys - UKSHIM_GPA_BASE) >> PAGE_SHIFT);
 	if (slot >= KBASE_KO_MAX_TRACKED_PAGES)
 		return NULL;
 	return g_tracked_pages[slot];
@@ -382,34 +382,26 @@ struct page *alloc_pages(gfp_t gfp_mask, unsigned int order)
 	struct page *p = (struct page *)calloc(npages, sizeof(*p));
 	if (!p)
 		return NULL;
-	void *mem = calloc(npages, PAGE_SIZE);
-	if (!mem) {
+	uint64_t gpa = 0;
+	void *mem = ukshim_phys_alloc_pages(npages, &gpa);
+	if (!mem || gpa < UKSHIM_GPA_BASE) {
+		if (mem)
+			ukshim_phys_free_pages(mem, npages);
 		free(p);
 		return NULL;
 	}
+	uint32_t slot = (uint32_t)((gpa - UKSHIM_GPA_BASE) >> PAGE_SHIFT);
+	if (slot + npages > KBASE_KO_MAX_TRACKED_PAGES) {
+		ukshim_phys_free_pages(mem, npages);
+		free(p);
+		return NULL;
+	}
+	memset(mem, 0, npages * PAGE_SIZE);
 	pthread_mutex_lock(&g_page_tbl_lock);
-	uint32_t slot = 0;
-	for (uint32_t tries = 0; tries < KBASE_KO_MAX_TRACKED_PAGES; tries++) {
-		uint32_t cand = (g_next_page_slot + tries) % KBASE_KO_MAX_TRACKED_PAGES;
-		if (cand == 0) continue;
-		if (cand + npages <= KBASE_KO_MAX_TRACKED_PAGES) {
-			bool free_ok = true;
-			for (size_t k = 0; k < npages; k++) {
-				if (g_tracked_pages[cand + k] != NULL) { free_ok = false; break; }
-			}
-			if (free_ok) { slot = cand; g_next_page_slot = (uint32_t)((cand + npages) % KBASE_KO_MAX_TRACKED_PAGES); break; }
-		}
-	}
-	if (slot == 0) {
-		pthread_mutex_unlock(&g_page_tbl_lock);
-		free(mem);
-		free(p);
-		return NULL;
-	}
 	for (size_t k = 0; k < npages; k++) {
 		INIT_LIST_HEAD(&p[k].lru);
 		p[k].va = (uint8_t *)mem + k * PAGE_SIZE;
-		p[k].phys_addr = 0x10000000ULL + ((phys_addr_t)(slot + k) << PAGE_SHIFT);
+		p[k].phys_addr = gpa + ((phys_addr_t)k << PAGE_SHIFT);
 		p[k].order = order;
 		p[k].refcount = 1;
 		g_tracked_pages[slot + k] = &p[k];
@@ -424,13 +416,14 @@ void __free_pages(struct page *p, unsigned int order)
 		return;
 	size_t npages = (size_t)1U << order;
 	pthread_mutex_lock(&g_page_tbl_lock);
-	if (p->phys_addr >= 0x10000000ULL) {
-		uint32_t slot = (uint32_t)((p->phys_addr - 0x10000000ULL) >> PAGE_SHIFT);
+	if (p->phys_addr >= UKSHIM_GPA_BASE) {
+		uint32_t slot = (uint32_t)((p->phys_addr - UKSHIM_GPA_BASE) >> PAGE_SHIFT);
 		for (size_t k = 0; k < npages && slot + k < KBASE_KO_MAX_TRACKED_PAGES; k++)
 			g_tracked_pages[slot + k] = NULL;
 	}
 	pthread_mutex_unlock(&g_page_tbl_lock);
-	free(p->va);
+	if (p->va)
+		ukshim_phys_free_pages(p->va, npages);
 	free(p);
 }
 

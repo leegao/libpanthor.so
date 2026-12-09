@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 /*
  * Two-tier Guest-Physical Arena:
@@ -27,6 +28,7 @@ struct ext_region {
 
 static pthread_mutex_t g_arena_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_slab_base = NULL;
+static int g_slab_fd = -1;
 static uint8_t g_slab_bitmap[SLAB_ARENA_PAGES / 8];
 static uint64_t g_next_ext_gpa = UKSHIM_GPA_BASE + SLAB_ARENA_BYTES;
 static struct ext_region g_ext_regions[MAX_EXT_REGIONS];
@@ -50,6 +52,19 @@ static void ensure_init_locked(void)
 {
 	if (g_slab_base)
 		return;
+	int mfd = memfd_create("ukshim_phys_arena", MFD_CLOEXEC);
+	if (mfd >= 0 && ftruncate(mfd, (off_t)SLAB_ARENA_BYTES) == 0) {
+		void *p = mmap(NULL, SLAB_ARENA_BYTES, PROT_READ | PROT_WRITE,
+			       MAP_SHARED, mfd, 0);
+		if (p != MAP_FAILED) {
+			g_slab_fd = mfd;
+			g_slab_base = (uint8_t *)p;
+			return;
+		}
+		close(mfd);
+	} else if (mfd >= 0) {
+		close(mfd);
+	}
 	void *p = mmap(NULL, SLAB_ARENA_BYTES, PROT_READ | PROT_WRITE,
 		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (p != MAP_FAILED)
@@ -230,4 +245,14 @@ void *ukshim_phys_to_virt(uint64_t gpa)
 	}
 	pthread_mutex_unlock(&g_arena_lock);
 	return NULL;
+}
+
+int ukshim_phys_arena_get_slab_fd(uint64_t gpa, off_t *out_offset)
+{
+	if (g_slab_fd < 0 || gpa < UKSHIM_GPA_BASE ||
+	    gpa >= UKSHIM_GPA_BASE + SLAB_ARENA_BYTES)
+		return -1;
+	if (out_offset)
+		*out_offset = (off_t)(gpa - UKSHIM_GPA_BASE);
+	return g_slab_fd;
 }

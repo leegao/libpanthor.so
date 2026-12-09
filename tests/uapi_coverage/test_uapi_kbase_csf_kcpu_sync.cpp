@@ -51,6 +51,11 @@ int main()
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_VERSION_CHECK, &vc) == 0);
 	struct kbase_ioctl_set_flags sf {};
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_SET_FLAGS, &sf) == 0);
+	struct kbase_ioctl_mem_jit_init jit_init {};
+	jit_init.va_pages = 4096;
+	jit_init.max_allocations = 16;
+	jit_init.phys_pages = 4096;
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_JIT_INIT, &jit_init) == 0);
 
 	/* 1. CS_GET_GLB_IFACE */
 	union kbase_ioctl_cs_get_glb_iface glb {};
@@ -62,7 +67,8 @@ int main()
 	ma.in.va_pages = 2;
 	ma.in.commit_pages = 2;
 	ma.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
-		      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA;
+		      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA |
+		      BASE_MEM_CSF_EVENT;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma) == 0);
 	void *host_buf = kbase_ko_mmap(kctx, nullptr, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<off_t>(ma.out.gpu_va));
 	CHECK(host_buf != nullptr);
@@ -106,22 +112,25 @@ int main()
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_EVENT_SIGNAL, nullptr) == 0);
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_CPU_QUEUE_DUMP, nullptr) == 0);
 
+	uint64_t cf_queues[1] = { buf_va };
 	struct kbase_ioctl_queue_group_clear_faults cf {};
-	cf.addr = buf_va;
+	cf.addr = reinterpret_cast<uint64_t>(cf_queues);
 	cf.nr_queues = 1;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_QUEUE_GROUP_CLEAR_FAULTS, &cf) == 0);
 
-	/* 4. CS_TILER_HEAP_INIT + CS_TILER_HEAP_SIZE + CS_TILER_HEAP_TERM */
+	/* 4. MEM_JIT_INIT + CS_TILER_HEAP_INIT + CS_TILER_HEAP_SIZE + CS_TILER_HEAP_TERM */
+
 	union kbase_ioctl_cs_tiler_heap_init thi {};
-	thi.in.chunk_size = 64 * 1024;
+	thi.in.chunk_size = 128 * 1024;
 	thi.in.initial_chunks = 2;
 	thi.in.max_chunks = 8;
+	thi.in.target_in_flight = 1;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_INIT, &thi) == 0);
 
 	union kbase_ioctl_cs_tiler_heap_size ths {};
 	ths.in.heap_ptr = thi.out.gpu_heap_va;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_SIZE, &ths) == 0);
-	CHECK(ths.out.size == 2 * 64 * 1024);
+	CHECK(ths.out.size == 2 * 128 * 1024);
 
 	struct kbase_ioctl_cs_tiler_heap_term tht { thi.out.gpu_heap_va };
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_CS_TILER_HEAP_TERM, &tht) == 0);
@@ -139,7 +148,7 @@ int main()
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_KCPU_QUEUE_CREATE, &kn) == 0);
 
 	struct base_cqs_set cqs_set { buf_va + 4096 };
-	struct base_cqs_wait_info cqs_wait { buf_va + 4096, 2, 0 };
+	struct base_cqs_wait_info cqs_wait { buf_va + 4096, 1, 0 };
 	struct base_fence bf { { sfd, sfd } };
 
 	struct base_kcpu_command cmds[3] {};
@@ -152,15 +161,20 @@ int main()
 	cmds[2].type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL;
 	cmds[2].info.fence.fence = reinterpret_cast<uint64_t>(&bf);
 
-	struct kbase_ioctl_kcpu_queue_enqueue ke {};
-	ke.addr = reinterpret_cast<uint64_t>(cmds);
-	ke.nr_commands = 3;
-	ke.id = kn.id;
-	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &ke) == 0);
+	for (int ci = 0; ci < 3; ci++) {
+		struct kbase_ioctl_kcpu_queue_enqueue ke {};
+		ke.addr = reinterpret_cast<uint64_t>(&cmds[ci]);
+		ke.nr_commands = 1;
+		ke.id = kn.id;
+		CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &ke) == 0);
+	}
 	CHECK(*cqs32 == 2);
 
-	struct pollfd pfd { sfd, POLLIN, 0 };
+	CHECK(bf.basep.fd >= 0);
+	struct pollfd pfd { bf.basep.fd, POLLIN, 0 };
 	CHECK(poll(&pfd, 1, 10) == 1 && (pfd.revents & POLLIN));
+	if (bf.basep.fd >= 0 && bf.basep.fd != sfd)
+		close(bf.basep.fd);
 	close(sfd);
 
 	struct kbase_ioctl_kcpu_queue_delete kd { kn.id, {} };

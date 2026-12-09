@@ -260,3 +260,11 @@ target_include_directories(test_v33_m5_5_lifted_cutover PRIVATE
 )
 target_link_libraries(test_v33_m5_5_lifted_cutover PRIVATE mali_kbase_ko)
 add_test(NAME test_v33_m5_5_lifted_cutover COMMAND test_v33_m5_5_lifted_cutover)
+
+add_executable(test_v34_m5_6_full_lifted_cutover tests/test_v34_m5_6_full_lifted_cutover.c)
+target_include_directories(test_v34_m5_6_full_lifted_cutover PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/uapi
+)
+target_link_libraries(test_v34_m5_6_full_lifted_cutover PRIVATE mali_kbase_ko)
+add_test(NAME test_v34_m5_6_full_lifted_cutover COMMAND test_v34_m5_6_full_lifted_cutover)

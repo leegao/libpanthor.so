@@ -175,7 +175,7 @@ static void test_kbase_kcpu_watch_va(void)
 	uint64_t watched_va = 0;
 	void *cqs_mem = sess.alloc_same_va(
 		1, BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
-		   BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR,
+		   BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_CSF_EVENT,
 		&watched_va);
 	CHECK(cqs_mem != nullptr && watched_va != 0);
 	memset(cqs_mem, 0, 4096);
@@ -195,7 +195,7 @@ static void test_kbase_kcpu_watch_va(void)
 
 	struct base_cqs_wait_info wait_obj{};
 	wait_obj.addr = watched_va;
-	wait_obj.val = 101U;
+	wait_obj.val = 100U;
 
 	struct base_cqs_wait_operation_info wait_op_obj{};
 	wait_op_obj.addr = watched_va;
@@ -221,11 +221,13 @@ static void test_kbase_kcpu_watch_va(void)
 	cmds[3].info.cqs_wait_operation.objs = (uintptr_t)&wait_op_obj;
 	cmds[3].info.cqs_wait_operation.nr_objs = 1;
 
-	struct kbase_ioctl_kcpu_queue_enqueue enq{};
-	enq.addr = (uintptr_t)cmds;
-	enq.nr_commands = 4;
-	enq.id = kn.id;
-	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enq) == 0);
+	for (int ci = 0; ci < 4; ci++) {
+		struct kbase_ioctl_kcpu_queue_enqueue enq{};
+		enq.addr = (uintptr_t)&cmds[ci];
+		enq.nr_commands = 1;
+		enq.id = kn.id;
+		CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enq) == 0);
+	}
 
 	std::string log = read_tmpfile(logf);
 	char unwatched_hex[32];
@@ -234,7 +236,7 @@ static void test_kbase_kcpu_watch_va(void)
 	CHECK(log.find("[WVA][kcpu   ]") != std::string::npos);
 	CHECK(log.find("op=KCPU_CQS_SET before=0 after=1") != std::string::npos);
 	CHECK(log.find("op=KCPU_CQS_ADD64 before=1 val=100 after=101") != std::string::npos);
-	CHECK(log.find("op=KCPU_CQS_WAIT cur=101 ref=101 result=SATISFIED") != std::string::npos);
+	CHECK(log.find("op=KCPU_CQS_WAIT cur=101 ref=100 result=SATISFIED") != std::string::npos);
 	CHECK(log.find("op=KCPU_CQS_WAIT_GT64 cur=101 ref=50 result=SATISFIED") != std::string::npos);
 	CHECK(log.find(unwatched_hex) == std::string::npos);
 

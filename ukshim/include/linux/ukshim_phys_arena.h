@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +42,9 @@ void     ukshim_phys_unregister_external(uint64_t gpa, size_t size);
 
 uint64_t ukshim_virt_to_phys(const void *host_va);
 void    *ukshim_phys_to_virt(uint64_t gpa);
+
+/* Returns the backing memfd and byte offset for a slab GPA, or -1 if unavailable. */
+int ukshim_phys_arena_get_slab_fd(uint64_t gpa, off_t *out_offset);
 
 #ifdef __cplusplus
 }

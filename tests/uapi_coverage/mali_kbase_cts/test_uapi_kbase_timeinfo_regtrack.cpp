@@ -74,7 +74,9 @@ int main()
 			      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
 		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC, &ma) == 0);
 		CTS_CHECK(ma.out.gpu_va != 0);
-		vas[i] = ma.out.gpu_va;
+		void *mp = kbase_ko_mmap(sess.ctx(), nullptr, static_cast<size_t>(npages * 4096ULL), PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<off_t>(ma.out.gpu_va));
+		CTS_CHECK(mp != MAP_FAILED);
+		vas[i] = reinterpret_cast<uint64_t>(mp);
 		pages[i] = npages;
 	}
 
@@ -108,14 +110,12 @@ int main()
 	/* Free odd regions, verify lookup on freed VA fails, then re-allocate */
 	for (int i = 1; i < kRegions; i += 2) {
 		uint64_t freed_va = vas[i];
-		kbase_ioctl_mem_free mfr{};
-		mfr.gpu_addr = freed_va;
-		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_FREE, &mfr) == 0);
+		CTS_CHECK(kbase_ko_munmap(sess.ctx(), reinterpret_cast<void *>(vas[i]), static_cast<size_t>(pages[i] * 4096ULL)) == 0);
 
-		kbase_ioctl_mem_find_gpu_start_and_offset mf{};
-		mf.in.gpu_addr = freed_va;
-		mf.in.size = 4096;
-		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_FIND_GPU_START_AND_OFFSET, &mf) < 0);
+		kbase_ioctl_mem_query mq_freed{};
+		mq_freed.in.gpu_addr = freed_va;
+		mq_freed.in.query = KBASE_MEM_QUERY_VA_SIZE;
+		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_QUERY, &mq_freed) < 0);
 		vas[i] = 0;
 	}
 
@@ -128,13 +128,14 @@ int main()
 			      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
 		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC, &ma) == 0);
 		CTS_CHECK(ma.out.gpu_va != 0);
-		vas[i] = ma.out.gpu_va;
+		void *mp = kbase_ko_mmap(sess.ctx(), nullptr, 8 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<off_t>(ma.out.gpu_va));
+		CTS_CHECK(mp != MAP_FAILED);
+		vas[i] = reinterpret_cast<uint64_t>(mp);
+		pages[i] = 8;
 	}
 
 	for (int i = 0; i < kRegions; ++i) {
-		kbase_ioctl_mem_free mfr{};
-		mfr.gpu_addr = vas[i];
-		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_FREE, &mfr) == 0);
+		CTS_CHECK(kbase_ko_munmap(sess.ctx(), reinterpret_cast<void *>(vas[i]), static_cast<size_t>(pages[i] * 4096ULL)) == 0);
 	}
 
 	return kbase_cts::summary("kbase_timeinfo_regtrack");

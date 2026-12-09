@@ -9,14 +9,21 @@
 extern "C" {
 #endif
 
+#include <sys/types.h>
+
 typedef void (*kbase_ko_csf_drain_fn)(void *owner_ctx);
 typedef void (*kbase_ko_csf_queue_release_fn)(void *owner_ctx, void *user_io_pages, void *cs_state);
+typedef int (*kbase_ko_mmu_map_fn)(void *owner_ctx, uint64_t gpu_va, uint64_t phys,
+				   void *host_va, size_t nr_pages, uint64_t flags);
+typedef void (*kbase_ko_mmu_unmap_fn)(void *owner_ctx, uint64_t gpu_va, size_t nr_pages);
 
 /* Opens a lifted struct kbase_file via kbdev->mdev.fops->open (mali_kbase_core_linux.c). */
 void *kbase_ko_lifted_open(void *kbdev_opaque,
 			   void *owner_ctx,
 			   kbase_ko_csf_drain_fn drain_cb,
-			   kbase_ko_csf_queue_release_fn release_cb);
+			   kbase_ko_csf_queue_release_fn release_cb,
+			   kbase_ko_mmu_map_fn mmu_map_cb,
+			   kbase_ko_mmu_unmap_fn mmu_unmap_cb);
 
 /* Closes the lifted struct kbase_file via kbdev->mdev.fops->release. */
 void kbase_ko_lifted_close(void *lctx_opaque);
@@ -37,18 +44,13 @@ bool kbase_ko_lifted_is_flags_set(void *lctx_opaque);
 uint32_t kbase_ko_lifted_get_ctx_id(void *lctx_opaque);
 
 /*
- * Registers/unregisters a host-backed GPU VA allocation inside the real lifted
- * kbase_context RB-tree (mali_kbase_reg_track.c) with a native gpu_alloc so
- * unmodified csf/mali_kbase_csf.c queue registration and kick find it directly.
+ * Routes non-CSF BO and tracking-page mmap/munmap through kbdev->mdev.fops->mmap
+ * (unmodified mali_kbase_mem_linux.c:kbase_context_mmap) with zero-copy memfd
+ * slab aliasing and 44-bit-compatible SAME_VA hints.
  */
-int kbase_ko_lifted_register_region(void *lctx_opaque,
-				    uint64_t gpu_va,
-				    size_t va_pages,
-				    void *host_va,
-				    uint64_t flags,
-				    void *cookie_ptr);
-void kbase_ko_lifted_unregister_region(void *lctx_opaque, uint64_t gpu_va);
-void *kbase_ko_lifted_find_region_cookie(void *lctx_opaque, uint64_t gpu_va);
+int kbase_ko_lifted_mmap(void *lctx_opaque, void *addr, size_t length,
+			 int prot, int flags, off_t offset, void **out_ptr);
+int kbase_ko_lifted_munmap(void *lctx_opaque, void *addr, size_t length);
 
 /*
  * Completes a lifted CS_QUEUE_BIND when userspace mmap()s the returned
@@ -110,7 +112,8 @@ void kbase_ko_lifted_csf_foreach_bound_queue(void *lctx_opaque,
 					     void *user);
 
 
-int kbase_ko_lifted_kcpu_validate_enqueue(void *lctx_opaque, const void *enq_ioctl);
+int kbase_ko_lifted_poll(void *lctx_opaque);
+ssize_t kbase_ko_lifted_read(void *lctx_opaque, void *buf, size_t count);
 int kbase_ko_lifted_cpu_queue_dump(void *lctx_opaque, uint64_t buffer, uint64_t size,
 				   char *formatted_out, size_t formatted_cap);
 

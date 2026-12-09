@@ -74,7 +74,8 @@ int main()
 	struct kbase_ioctl_queue_group_clear_faults cf {};
 	cf.addr = reinterpret_cast<uint64_t>(&dummy_q_va);
 	cf.nr_queues = 1;
-	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_QUEUE_GROUP_CLEAR_FAULTS, &cf) == 0);
+	/* Upstream kbase_csf_queue_group_clear_faults rejects unregistered queue VA with -EFAULT */
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_QUEUE_GROUP_CLEAR_FAULTS, &cf) == -EFAULT);
 
 	/* 4. Terminate all 4 groups + double-terminate check */
 	uint8_t handles[4] = {

@@ -20,6 +20,12 @@ int main()
 	CTS_CHECK(sess.valid());
 	CTS_CHECK(sess.handshake_and_set_flags());
 
+	struct kbase_ioctl_mem_jit_init jit {};
+	jit.va_pages = 4096;
+	jit.max_allocations = 255;
+	jit.phys_pages = 4096;
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_JIT_INIT, &jit) == 0);
+
 	/* 1. Current CS_TILER_HEAP_INIT + CS_TILER_HEAP_SIZE */
 	union kbase_ioctl_cs_tiler_heap_init hi {};
 	hi.in.chunk_size = 64 * 1024;

@@ -95,7 +95,8 @@ int main(void)
 	ma_sync.in.va_pages = 1;
 	ma_sync.in.commit_pages = 1;
 	ma_sync.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
-			   BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA;
+			   BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA |
+			   BASE_MEM_CSF_EVENT;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma_sync) == 0);
 	uint64_t *sync_cpu = (uint64_t *)kbase_ko_mmap(
 		kctx, NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, (off_t)ma_sync.out.gpu_va);

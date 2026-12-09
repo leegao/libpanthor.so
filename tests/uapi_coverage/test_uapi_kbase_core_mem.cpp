@@ -87,6 +87,7 @@ int main()
 	union kbase_ioctl_mem_alloc ma {};
 	ma.in.va_pages = 4;
 	ma.in.commit_pages = 2;
+	ma.in.extension = 2;
 	ma.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
 		      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_SAME_VA | BASE_MEM_GROW_ON_GPF;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALLOC, &ma) == 0);
@@ -115,12 +116,14 @@ int main()
 	fc.flags = BASE_MEM_DONT_NEED;
 	fc.mask = BASE_MEM_DONT_NEED;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FLAGS_CHANGE, &fc) == 0);
+	fc.flags = 0;
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FLAGS_CHANGE, &fc) == 0);
 
 	struct kbase_ioctl_mem_sync ms {};
 	ms.gpu_va = gpu_va;
 	ms.user_addr = gpu_va;
 	ms.size = 4096;
-	ms.type = 0;
+	ms.type = 1;
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_SYNC, &ms) == 0);
 
 	union kbase_ioctl_mem_find_gpu_start_and_offset fo {};
@@ -159,9 +162,7 @@ int main()
 	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_ALIAS, &mal) == 0);
 	CHECK(mal.out.va_pages == 2);
 
-	struct kbase_ioctl_mem_free mf {};
-	mf.gpu_addr = gpu_va;
-	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_FREE, &mf) == 0);
+	CHECK(kbase_ko_munmap(kctx, host_va, 4 * 4096) == 0);
 
 	kbase_ko_close(kctx);
 	kbase_ko_device_destroy(kdev);

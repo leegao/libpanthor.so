@@ -42,11 +42,15 @@ int main()
 			      BASE_MEM_CACHED_CPU;
 		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC, &ma) == 0);
 		CTS_CHECK(ma.out.gpu_va != 0);
-		vas.push_back(ma.out.gpu_va);
+		void *mp = kbase_ko_mmap(sess.ctx(), nullptr, static_cast<size_t>(npages * 4096ULL),
+					 PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<off_t>(ma.out.gpu_va));
+		CTS_CHECK(mp != MAP_FAILED);
+		uint64_t mapped_va = reinterpret_cast<uint64_t>(mp);
+		vas.push_back(mapped_va);
 
 		/* Verify MEM_QUERY commit size */
 		kbase_ioctl_mem_query mq{};
-		mq.in.gpu_addr = ma.out.gpu_va;
+		mq.in.gpu_addr = mapped_va;
 		mq.in.query = KBASE_MEM_QUERY_COMMIT_SIZE;
 		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_QUERY, &mq) == 0);
 		CTS_CHECK(mq.out.value == npages);
@@ -56,11 +60,14 @@ int main()
 	kbase_ioctl_mem_alloc grow_ma{};
 	grow_ma.in.va_pages = 32;
 	grow_ma.in.commit_pages = 4;
+	grow_ma.in.extension = 4;
 	grow_ma.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
 			   BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
 			   BASE_MEM_GROW_ON_GPF;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC, &grow_ma) == 0);
-	uint64_t grow_va = grow_ma.out.gpu_va;
+	void *grow_p = kbase_ko_mmap(sess.ctx(), nullptr, 32 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<off_t>(grow_ma.out.gpu_va));
+	CTS_CHECK(grow_p != MAP_FAILED);
+	uint64_t grow_va = reinterpret_cast<uint64_t>(grow_p);
 	CTS_CHECK(grow_va != 0);
 
 	/* Grow to 16 pages via MEM_COMMIT */
@@ -96,7 +103,7 @@ int main()
 		ms.gpu_va = va64k;
 		ms.user_addr = reinterpret_cast<uintptr_t>(p64);
 		ms.size = 16 * 4096;
-		ms.type = 0;
+		ms.type = 1;
 		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_SYNC, &ms) == 0);
 
 		ms.type = 1;
@@ -115,12 +122,9 @@ int main()
 	CTS_CHECK(fgo.out.offset == 12288);
 
 	/* 6. Free all buffers and run a second allocation cycle (pool reuse) */
-	kbase_ioctl_mem_free mf{};
-	mf.gpu_addr = grow_va;
-	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_FREE, &mf) == 0);
+	CTS_CHECK(kbase_ko_munmap(sess.ctx(), grow_p, 32 * 4096) == 0);
 	for (uint64_t va : vas) {
-		mf.gpu_addr = va;
-		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_FREE, &mf) == 0);
+		CTS_CHECK(kbase_ko_munmap(sess.ctx(), reinterpret_cast<void *>(va), 4096) == 0);
 	}
 
 	kbase_ioctl_mem_alloc reuse{};
@@ -130,6 +134,7 @@ int main()
 			 BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC, &reuse) == 0);
 	CTS_CHECK(reuse.out.gpu_va != 0);
+	kbase_ioctl_mem_free mf{};
 	mf.gpu_addr = reuse.out.gpu_va;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_FREE, &mf) == 0);
 

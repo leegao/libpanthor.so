@@ -50,7 +50,7 @@ int main()
 	mp.len = 0;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_PROFILE_ADD, &mp) == -ENOMEM);
 
-	std::vector<char> huge(70000, 'A');
+	std::vector<char> huge(320000, 'A'); /* > upstream KBASE_MEM_PROFILE_MAX_BUF_SIZE (311560) */
 	mp.buffer = reinterpret_cast<uint64_t>(huge.data());
 	mp.len = static_cast<uint32_t>(huge.size());
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_PROFILE_ADD, &mp) == -EINVAL);

@@ -127,6 +127,13 @@ static void test_uapi_audit_closures(void)
 		  "CS_QUEUE_GROUP_TERMINATE succeeds");
 
 	/* CS_TILER_HEAP_INIT_1_13 */
+	struct kbase_ioctl_mem_jit_init jit;
+	memset(&jit, 0, sizeof(jit));
+	jit.va_pages = 4096;
+	jit.max_allocations = 255;
+	jit.phys_pages = 4096;
+	V32_CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_JIT_INIT, &jit) == 0, "MEM_JIT_INIT succeeds");
+
 	union kbase_ioctl_cs_tiler_heap_init_1_13 hi13;
 	memset(&hi13, 0, sizeof(hi13));
 	hi13.in.chunk_size = 131072U;

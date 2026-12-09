@@ -126,8 +126,12 @@ static void test_kbase_direct_uapi_and_per_csi_user_io(void)
 
 	/* 1. KBASE_IOCTL_MEM_JIT_INIT (nr=0x0e) */
 	CHECK(kbase_ko_ioctl(kctx, _IOW(0x80, 0x0e, uint64_t), NULL) == -EINVAL);
-	uint64_t jit_dummy[4] = { 0 };
-	CHECK(kbase_ko_ioctl(kctx, _IOW(0x80, 0x0e, jit_dummy), jit_dummy) == 0);
+	struct kbase_ioctl_mem_jit_init jit_req;
+	memset(&jit_req, 0, sizeof(jit_req));
+	jit_req.va_pages = 4096;
+	jit_req.max_allocations = 16;
+	jit_req.phys_pages = 4096;
+	CHECK(kbase_ko_ioctl(kctx, KBASE_IOCTL_MEM_JIT_INIT, &jit_req) == 0);
 
 	/* 2. KBASE_IOCTL_STREAM_CREATE (nr=0x18) */
 	CHECK(kbase_ko_ioctl(kctx, _IOW(0x80, 0x18, uint64_t), NULL) == -EINVAL);

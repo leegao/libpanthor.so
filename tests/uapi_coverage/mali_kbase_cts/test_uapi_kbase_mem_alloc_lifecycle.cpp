@@ -24,6 +24,7 @@ int main()
 	union kbase_ioctl_mem_alloc ma {};
 	ma.in.va_pages = 8;
 	ma.in.commit_pages = 2;
+	ma.in.extension = 2;
 	ma.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
 		      BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
 		      BASE_MEM_SAME_VA | BASE_MEM_GROW_ON_GPF;
@@ -99,15 +100,14 @@ int main()
 	ms.gpu_va = gpu_va;
 	ms.user_addr = gpu_va;
 	ms.size = 4096;
-	ms.type = 0;
+	ms.type = 1;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_SYNC, &ms) == 0);
 
 	ms.gpu_va = 0xDEADBEEF000ULL;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_SYNC, &ms) == -EINVAL);
 
 	CTS_CHECK(kbase_ko_munmap(sess.ctx(), ptr, 8 * 4096) == 0);
-	CTS_CHECK(sess.free_va(gpu_va) == 0);
-	CTS_CHECK(sess.free_va(gpu_va) == -EINVAL); /* double free */
+	CTS_CHECK(sess.free_va(gpu_va) == -EINVAL); /* munmap already freed SAME_VA */
 
 	/* Sequence 2: BASE_MEM_CSF_EVENT (1<<19) auto-promotes to SAME_VA */
 	union kbase_ioctl_mem_alloc ev_ma {};
@@ -124,9 +124,9 @@ int main()
 	mae.in.va_pages = 2;
 	mae.in.commit_pages = 2;
 	mae.in.flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR | BASE_MEM_FIXED;
-	mae.in.fixed_address = 0x200000000ULL;
+	mae.in.fixed_address = 0x800300000000ULL;
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_MEM_ALLOC_EX, &mae) == 0);
-	CTS_CHECK(mae.out.gpu_va == 0x200000000ULL);
+	CTS_CHECK(mae.out.gpu_va == 0x800300000000ULL);
 	CTS_CHECK(sess.free_va(mae.out.gpu_va) == 0);
 
 	return summary("mali_kbase_cts:mem_alloc_lifecycle");
