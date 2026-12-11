@@ -201,6 +201,13 @@ public:
 
     ShaderCache &shader_cache() { return shader_cache_; }
     bool has_bda() const { return has_bda_; }
+    const VkDispatch &vk() const { return vk_; }
+    VkDevice device() const { return device_; }
+    VkQueue queue() const { return queue_; }
+    VkCommandPool cmd_pool() const { return cmd_pool_; }
+    uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags props) const {
+        return find_mem_type(type_bits, props);
+    }
 
 private:
     bool load_icd(const char *override_path);

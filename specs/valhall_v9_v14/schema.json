@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://libpanthor.local/specs/valhall_v9_v14/schema.json",
+  "title": "Valhall v9-v14 Unified ISA & Layer-2 Operational Semantics Schema",
+  "type": "object",
+  "required": ["schema_version", "total_specs", "mesa_kraid_count", "ddk_overlay_count", "opcodes"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "total_specs": { "type": "integer", "const": 639 },
+    "mesa_kraid_count": { "type": "integer", "const": 627 },
+    "ddk_overlay_count": { "type": "integer", "const": 12 },
+    "opcodes": {
+      "type": "array",
+      "minItems": 639,
+      "maxItems": 639,
+      "items": {
+        "type": "object",
+        "required": [
+          "id", "name", "variant", "source", "exec_unit",
+          "since", "until", "sem_class", "dest_kind", "ftz_in", "ftz_out"
+        ],
+        "properties": {
+          "id": { "type": "integer", "minimum": 0, "maximum": 638 },
+          "name": { "type": "string", "minLength": 1 },
+          "variant": { "type": "string" },
+          "source": { "type": "string", "enum": ["mesa_kraid", "ddk_r54p3"] },
+          "exec_unit": { "type": "string", "minLength": 1 },
+          "since": { "type": "integer", "minimum": 9, "maximum": 14 },
+          "until": { "type": "integer", "minimum": 9, "maximum": 14 },
+          "sem_class": {
+            "type": "string",
+            "enum": [
+              "alu_fp", "alu_int", "alu_bitwise", "alu_shift", "alu_cmp",
+              "alu_sel", "alu_swar", "alu_cvt", "alu_sfu", "alu_cube",
+              "control_flow", "subgroup", "memory", "atomic",
+              "graphics", "texture", "raytracing", "geometry", "sync", "nop"
+            ]
+          },
+          "dest_kind": {
+            "type": "string",
+            "enum": ["full32", "full64", "packed_v2_mask", "scalar_h1", "staging", "none"]
+          },
+          "ftz_in": { "type": "boolean" },
+          "ftz_out": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

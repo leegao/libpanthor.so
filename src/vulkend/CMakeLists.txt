@@ -17,6 +17,7 @@ add_library(vulkend STATIC
     src/valhall_csf_gpu/vulkend_mem.cpp
     src/valhall_csf_gpu/vulkend_csf_decode.cpp
     src/valhall_csf_gpu/vulkend_descriptors.cpp
+    src/valhall_csf_gpu/vulkend_format_tile.cpp
     src/runtime/vulkend_shader_cache.cpp
     src/runtime/vulkend_runtime.cpp
     src/runtime/vulkend_device.cpp
@@ -53,6 +54,7 @@ foreach(t IN ITEMS
     test_vulkend_mem_faults
     test_vulkend_csf_decode
     test_vulkend_compute
+    test_vulkend_format_tile
 )
     add_executable(${t} "tests/${t}.cpp")
     set_target_properties(${t} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

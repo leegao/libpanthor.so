@@ -1,0 +1,151 @@
+#include "nterp/nterp_softfloat.h"
+#include "nterp/nterp_alu.h"
+#include "nterp/nterp_warp.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+static inline uint32_t f2u(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+static inline float u2f(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+
+int main() {
+    using namespace nterp;
+
+    constexpr uint32_t kPosZero = 0x00000000u;
+    constexpr uint32_t kNegZero = 0x80000000u;
+    constexpr uint32_t kPosOne  = 0x3F800000u;
+    constexpr uint32_t kNegOne  = 0xBF800000u;
+    constexpr uint32_t kPosInf  = 0x7F800000u;
+    constexpr uint32_t kNegInf  = 0xFF800000u;
+    constexpr uint32_t kSNaN1   = 0x7F800005u; // sNaN payload 5
+    constexpr uint32_t kNegNaN2 = 0xFF800009u; // -sNaN payload 9
+    constexpr uint32_t kSubnorm = 0x00000001u; // smallest +subnormal
+
+    // 1. FMIN / FMAX: -0.0 < +0.0 & NaN payload preservation
+    {
+        assert(sf32_min(kNegZero, kPosZero, false) == kNegZero);
+        assert(sf32_min(kPosZero, kNegZero, false) == kNegZero);
+        assert(sf32_max(kNegZero, kPosZero, false) == kPosZero);
+        assert(sf32_max(kPosZero, kNegZero, false) == kPosZero);
+
+        // Non-propagate: returns finite operand
+        assert(sf32_min(kSNaN1, kPosOne, false) == kPosOne);
+        assert(sf32_max(kPosOne, kSNaN1, false) == kPosOne);
+        // nan_propagate: preserves NaN sign & payload with quiet bit set
+        assert(sf32_min(kSNaN1, kPosOne, true) == (kSNaN1 | 0x00400000u));
+        assert(sf32_max(kNegNaN2, kPosOne, true) == (kNegNaN2 | 0x00400000u));
+        // Two NaNs with nan_propagate: total-order tie-break
+        assert(sf32_min(kSNaN1, kNegNaN2, true) == (kNegNaN2 | 0x00400000u));
+        assert(sf32_max(kSNaN1, kNegNaN2, true) == (kSNaN1 | 0x00400000u));
+
+        // FP16 -0.0 < +0.0 & NaN propagate
+        assert(sf16_min(0x8000u, 0x0000u, false) == 0x8000u);
+        assert(sf16_max(0x8000u, 0x0000u, false) == 0x0000u);
+        assert(sf16_max(0x7C05u, 0x3C00u, true)  == 0x7E05u);
+    }
+
+    // 2. Clamps: clamp_0_inf (-0.0 & NaN -> +0.0), clamp_m1_1 (NaN -> -1.0f), clamp_0_1
+    {
+        assert(sf32_clamp(kNegZero, NTERP_CLAMP_0_INF) == kPosZero);
+        assert(sf32_clamp(kSNaN1,   NTERP_CLAMP_0_INF) == kPosZero);
+        assert(sf32_clamp(kPosInf,  NTERP_CLAMP_0_INF) == kPosInf);
+        assert(sf32_clamp(kSNaN1,   NTERP_CLAMP_M1_1)  == kNegOne);
+        assert(sf32_clamp(f2u(2.5f), NTERP_CLAMP_M1_1) == kPosOne);
+        assert(sf32_clamp(f2u(-2.5f), NTERP_CLAMP_M1_1) == kNegOne);
+        assert(sf32_clamp(kSNaN1,   NTERP_CLAMP_0_1)   == kPosZero);
+        assert(sf32_clamp(f2u(2.0f), NTERP_CLAMP_0_1)  == kPosOne);
+    }
+
+    // 3. FMA_RSCALE / FMUL_RSCALE / FADD_RSCALE / FADD_LSCALE
+    {
+        // Basic power-of-2 scale: (1.5 * 2.0 + 1.0) * 2^3 = 32.0
+        assert(sf32_fma_rscale(f2u(1.5f), f2u(2.0f), f2u(1.0f), 3) == f2u(32.0f));
+        // .special=n: 0 * Inf + 2.0 -> (+0.0 + 2.0) * 2^1 = 4.0 (NOT NaN!)
+        assert(sf32_fma_rscale(kPosZero, kPosInf, f2u(2.0f), 1, NTERP_RSCALE_N) == f2u(4.0f));
+        // .special=n sign preservation: -0.0 * +Inf + -0.0 = -0.0
+        assert(sf32_fma_rscale(kNegZero, kPosInf, kNegZero, 0, NTERP_RSCALE_N) == kNegZero);
+        // .special=left: 0 * Inf returns src0 (+0.0), Inf * 0 returns src0 (+Inf)
+        assert(sf32_fmul_rscale(kPosZero, kPosInf, 0, NTERP_RSCALE_LEFT) == kPosZero);
+        assert(sf32_fmul_rscale(kPosInf, kPosZero, 0, NTERP_RSCALE_LEFT) == kPosInf);
+        // .special=n_add: 0 * NaN + 3.0 -> 3.0 * 2^2 = 12.0
+        assert(sf32_fma_rscale(kPosZero, kSNaN1, f2u(3.0f), 2, NTERP_RSCALE_N_ADD) == f2u(12.0f));
+        // FADD_LSCALE: 1.5 * 2^2 + 0.5 = 6.5
+        assert(sf32_fadd_lscale(f2u(1.5f), f2u(0.5f), 2) == f2u(6.5f));
+    }
+
+    // 4. FREXPE / FREXPM (none, .sqrt, .log) + self-verifying sqrt identity
+    {
+        assert(sf32_frexpe(f2u(1.0f), NTERP_FREXP_NONE) == 1);
+        assert(sf32_frexpm(f2u(1.0f), NTERP_FREXP_NONE) == f2u(0.5f));
+        // FREXPE.sqrt / FREXPM.sqrt exact identity: m * 2^(2*e) == x for both even & odd biased exponents
+        const float vals[] = {0.25f, 0.5f, 1.0f, 2.0f, 3.5f, 4.0f, 12.75f, 1024.0f};
+        for (float v : vals) {
+            int32_t e = sf32_frexpe(f2u(v), NTERP_FREXP_SQRT);
+            float m = u2f(sf32_frexpm(f2u(v), NTERP_FREXP_SQRT));
+            float recon = std::ldexp(m, 2 * e);
+            assert(recon == v);
+        }
+        // FREXPM.log(+/-Inf) = +/-1.0f
+        assert(sf32_frexpm(kPosInf, NTERP_FREXP_LOG) == kPosOne);
+        assert(sf32_frexpm(kNegInf, NTERP_FREXP_LOG) == kNegOne);
+        assert(sf32_frexpe(f2u(1.0f), NTERP_FREXP_LOG) == 0);
+        assert(sf32_frexpe(f2u(8.0f), NTERP_FREXP_LOG) == 3);
+    }
+
+    // 5. LDEXP (.none, .inf, .inf0)
+    {
+        assert(sf32_ldexp(f2u(1.5f), 4) == f2u(24.0f));
+        assert(sf32_ldexp(kPosInf, -16385, NTERP_LDEXP_INF) == kPosOne);
+        assert(sf32_ldexp(kNegInf, -20000, NTERP_LDEXP_INF) == kNegOne);
+        assert(sf32_ldexp(kPosInf, -100,   NTERP_LDEXP_INF) == kPosInf);
+        assert(sf32_ldexp(kPosZero, 16384, NTERP_LDEXP_INF0) == kPosOne);
+        assert(sf32_ldexp(kNegZero, 20000, NTERP_LDEXP_INF0) == kNegOne);
+        assert(sf32_ldexp(kPosZero, 100,   NTERP_LDEXP_INF0) == kPosZero);
+    }
+
+    // 6. FRCP / FRSQ dual-side FTZ + Cube
+    {
+        // Input subnormal flushes to +0.0 -> 1.0 / +0.0 = +Inf
+        assert(sf32_frcp(kSubnorm) == kPosInf);
+        assert(sf32_frsq(kSubnorm) == kPosInf);
+        // Output subnormal flushes to +0.0: 1.0 / 2^127 = 2^-127 (subnormal -> +0.0)
+        assert(sf32_frcp(f2u(std::ldexp(1.0f, 127))) == kPosZero);
+        assert(sf32_frcp(f2u(4.0f)) == f2u(0.25f));
+        assert(sf32_frsq(f2u(4.0f)) == f2u(0.5f));
+        // Cube face
+        assert(sf32_cubeface2(f2u(-5.0f), f2u(1.0f), f2u(2.0f)) == 1u); // -X
+        assert(sf32_cubeface1(f2u(-5.0f), f2u(1.0f), f2u(2.0f)) == f2u(5.0f));
+    }
+
+    // 7. Lane-isolated SWAR, modulo/saturating shifts, IDPADD, MUX, ICMP/FCMP, MKVEC
+    {
+        // v2i16 wraparound without carry into upper 16 bits!
+        assert(alu_iadd_v2i16(0x0001FFFFu, 0x00010001u, false, false) == 0x00020000u);
+        // v4i8 wraparound without carry across byte boundaries!
+        assert(alu_iadd_v4i8(0x00FF00FFu, 0x00010001u, false, false) == 0x00000000u);
+        // Signed saturating v4i8
+        assert(alu_iadd_v4i8(0x807F0000u, 0xFF010000u, true, true) == 0x807F0000u);
+        // Halving add (HADD) with round_up
+        assert(alu_hadd_v4i8(0x03020100u, 0x02020202u, false, true) == 0x03020201u);
+        // IABS & CLZ lane-isolated
+        assert(alu_iabs_v2i16(0xFFFE0003u) == 0x00020003u);
+        assert(alu_clz_v4u8(0x00010F80u) == 0x08070400u);
+        // Modulo vs saturating shift
+        assert(alu_lshift_i32(1u, 33u, true)  == 2u); // modulo 33 & 31 = 1
+        assert(alu_lshift_i32(1u, 33u, false) == 0u); // saturating -> 0
+        assert(alu_arshift_i32(0x80000000u, 40u, false) == 0xFFFFFFFFu);
+        // IDPADD: dot([-1, 2, -3, 4], [10, 20, 30, 40]) + 100 = -10+40-90+160+100 = 200
+        assert(alu_idpadd(0x04FD02FFu, 0x281E140Au, 100u, true, true) == 200u);
+        // MUX default int_zero vs fp_zero (-0.0 is fp_zero but NOT int_zero!)
+        assert(alu_mux_i32(0xAAAAu, 0xBBBBu, kNegZero, NTERP_MUX_INT_ZERO) == 0xBBBBu);
+        assert(alu_mux_i32(0xAAAAu, 0xBBBBu, kNegZero, NTERP_MUX_FP_ZERO)  == 0xAAAAu);
+        // MKVEC.v2i8 with D-18 b01 (4) and b02 (8)
+        assert(alu_mkvec_v2i8(0xDDCCBBAAu, 4 /*b01*/, 0x44332211u, 8 /*b02*/) == 0x3311BBAAu);
+    }
+
+    std::printf("[PASS] test_nterp_softfloat_alu: FMIN/FMAX, clamps, RSCALE, FREXPE/M, LDEXP, FRCP/FRSQ FTZ, SWAR, shifts, IDPADD, MUX, MKVEC\n");
+    return 0;
+}

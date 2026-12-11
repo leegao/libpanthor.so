@@ -1,0 +1,413 @@
+{
+  "schema_version": "1.0",
+  "source_binary": "libGLES_mali.so (Arm Mali DDK r54p3-00eac0)",
+  "ddk_only_opcodes": [
+    {
+      "name": "RT_RAY_BOX",
+      "variant": "",
+      "exec_unit": "msg",
+      "since": 11,
+      "until": 14,
+      "ddk_opcode_id": 793,
+      "ddk_xml_idx": 360,
+      "mask": "0x01ff00003f00ff00",
+      "value": "0x01d8000000000000",
+      "reserved_zero": "0x8000008000000000",
+      "s4_modinfo": [
+        "discard",
+        "end",
+        "reconverge",
+        "slot0",
+        "slot1",
+        "slot2",
+        "wait",
+        "wait0",
+        "wait01",
+        "wait012",
+        "wait0126",
+        "wait02",
+        "wait1",
+        "wait12",
+        "wait2",
+        "wait_resource"
+      ],
+      "sem_class": "raytracing"
+    },
+    {
+      "name": "RT_RAY_TRI",
+      "variant": "",
+      "exec_unit": "msg",
+      "since": 11,
+      "until": 14,
+      "ddk_opcode_id": 794,
+      "ddk_xml_idx": 361,
+      "mask": "0x01ff00003c000000",
+      "value": "0x01d9000000000000",
+      "reserved_zero": "0x8000008000000000",
+      "s4_modinfo": [
+        "discard",
+        "end",
+        "reconverge",
+        "slot0",
+        "slot1",
+        "slot2",
+        "t",
+        "uv",
+        "wait",
+        "wait0",
+        "wait01",
+        "wait012",
+        "wait0126",
+        "wait02",
+        "wait1",
+        "wait12",
+        "wait2",
+        "wait_resource"
+      ],
+      "sem_class": "raytracing"
+    },
+    {
+      "name": "RT_RAY_TRI_CO",
+      "variant": "i128_i288",
+      "exec_unit": "msg",
+      "since": 11,
+      "until": 14,
+      "ddk_opcode_id": 2053,
+      "ddk_xml_idx": 1954,
+      "mask": "0x01ff00003c000000",
+      "value": "0x01da000000000000",
+      "reserved_zero": "0x8000008000000000",
+      "s4_modinfo": [
+        "discard",
+        "end",
+        "reconverge",
+        "slot0",
+        "slot1",
+        "slot2",
+        "t",
+        "uv",
+        "wait",
+        "wait0",
+        "wait01",
+        "wait012",
+        "wait0126",
+        "wait02",
+        "wait1",
+        "wait12",
+        "wait2",
+        "wait_resource"
+      ],
+      "sem_class": "raytracing"
+    },
+    {
+      "name": "VIEWPORT_TRANSFORM",
+      "variant": "",
+      "exec_unit": "fma",
+      "since": 9,
+      "until": 14,
+      "ddk_opcode_id": 2725,
+      "ddk_xml_idx": 3326,
+      "mask": "0x01ff000000000000",
+      "value": "0x01db000000000000",
+      "reserved_zero": "0x8000000000000000",
+      "s4_modinfo": [],
+      "sem_class": "geometry"
+    },
+    {
+      "name": "VIEWPORT_TRANSFORM_W1",
+      "variant": "",
+      "exec_unit": "fma",
+      "since": 9,
+      "until": 14,
+      "ddk_opcode_id": 2726,
+      "ddk_xml_idx": 3327,
+      "mask": "0x01ff000000000000",
+      "value": "0x01dc000000000000",
+      "reserved_zero": "0x8000000000000000",
+      "s4_modinfo": [],
+      "sem_class": "geometry"
+    },
+    {
+      "name": "VIEWPORT_TRANSFORM_Z0W1",
+      "variant": "",
+      "exec_unit": "fma",
+      "since": 9,
+      "until": 14,
+      "ddk_opcode_id": 2727,
+      "ddk_xml_idx": 3328,
+      "mask": "0x01ff000000000000",
+      "value": "0x01dd000000000000",
+      "reserved_zero": "0x8000000000000000",
+      "s4_modinfo": [],
+      "sem_class": "geometry"
+    },
+    {
+      "name": "FAU_STORE",
+      "variant": "i32",
+      "exec_unit": "msg",
+      "since": 11,
+      "until": 14,
+      "ddk_opcode_id": 1107,
+      "ddk_xml_idx": 780,
+      "mask": "0x01ff000000000000",
+      "value": "0x01de000000000000",
+      "reserved_zero": "0x8000000000000000",
+      "s4_modinfo": [
+        "discard",
+        "end",
+        "reconverge",
+        "slot0",
+        "slot1",
+        "slot2",
+        "slot7",
+        "wait",
+        "wait0",
+        "wait01",
+        "wait012",
+        "wait0126",
+        "wait02",
+        "wait1",
+        "wait12",
+        "wait2",
+        "wait_resource"
+      ],
+      "sem_class": "memory"
+    },
+    {
+      "name": "FENCE",
+      "variant": "",
+      "exec_unit": "msg",
+      "since": 9,
+      "until": 14,
+      "ddk_opcode_id": 1135,
+      "ddk_xml_idx": 833,
+      "mask": "0x01ff000000000000",
+      "value": "0x01df000000000000",
+      "reserved_zero": "0x8000000000000000",
+      "s4_modinfo": [
+        "discard",
+        "end",
+        "reconverge",
+        "wait",
+        "wait0",
+        "wait01",
+        "wait012",
+        "wait0126",
+        "wait02",
+        "wait1",
+        "wait12",
+        "wait2",
+        "wait_resource"
+      ],
+      "sem_class": "sync"
+    },
+    {
+      "name": "CONDITIONAL_WAIT",
+      "variant": "",
+      "exec_unit": "msg",
+      "since": 9,
+      "until": 14,
+      "ddk_opcode_id": 1039,
+      "ddk_xml_idx": 710,
+      "mask": "0x01ff000000000000",
+      "value": "0x01e0000000000000",
+      "reserved_zero": "0x8000000000000000",
+      "s4_modinfo": [
+        "discard",
+        "end",
+        "reconverge",
+        "wait",
+        "wait0",
+        "wait01",
+        "wait012",
+        "wait0126",
+        "wait02",
+        "wait1",
+        "wait12",
+        "wait2",
+        "wait_resource"
+      ],
+      "sem_class": "sync"
+    },
+    {
+      "name": "ENTER_SIMD_STATE",
+      "variant": "",
+      "exec_unit": "msg",
+      "since": 11,
+      "until": 14,
+      "ddk_opcode_id": 528,
+      "ddk_xml_idx": 58,
+      "mask": "0x01ff00f800000000",
+      "value": "0x01e1000000000000",
+      "reserved_zero": "0x8000000000000000",
+      "s4_modinfo": [
+        "reconverge"
+      ],
+      "sem_class": "control_flow"
+    },
+    {
+      "name": "EXIT_SIMD_STATE",
+      "variant": "",
+      "exec_unit": "msg",
+      "since": 11,
+      "until": 14,
+      "ddk_opcode_id": 530,
+      "ddk_xml_idx": 60,
+      "mask": "0x01ff3fffffffff00",
+      "value": "0x01e2000000000000",
+      "reserved_zero": "0x8000000000000000",
+      "s4_modinfo": [
+        "reconverge"
+      ],
+      "sem_class": "control_flow"
+    },
+    {
+      "name": "AND_IMM",
+      "variant": "i16",
+      "exec_unit": "cvt",
+      "since": 11,
+      "until": 14,
+      "ddk_opcode_id": 860,
+      "ddk_xml_idx": 449,
+      "mask": "0x01ff000000000000",
+      "value": "0x01e3000000000000",
+      "reserved_zero": "0x8000000000000000",
+      "s4_modinfo": [
+        "discard",
+        "end",
+        "reconverge",
+        "wait",
+        "wait0",
+        "wait01",
+        "wait012",
+        "wait0126",
+        "wait02",
+        "wait1",
+        "wait12",
+        "wait2",
+        "wait_resource"
+      ],
+      "sem_class": "alu_bitwise"
+    }
+  ],
+  "modinfo_overrides": {
+    "FMA_RSCALE.f32": {
+      "special": [
+        "none",
+        "n",
+        "left",
+        "n_add"
+      ],
+      "round": [
+        "none",
+        "round_zero"
+      ],
+      "clamp": [
+        "none",
+        "clamp_0_inf",
+        "clamp_m1_1",
+        "clamp_0_1"
+      ]
+    },
+    "FMUL_RSCALE.f32": {
+      "special": [
+        "none",
+        "n",
+        "left"
+      ],
+      "round": [
+        "none",
+        "round_zero"
+      ],
+      "clamp": [
+        "none",
+        "clamp_0_inf",
+        "clamp_m1_1",
+        "clamp_0_1"
+      ]
+    },
+    "FADD_RSCALE.f32": {
+      "special": [
+        "none",
+        "n_add"
+      ],
+      "round": [
+        "none",
+        "round_zero"
+      ],
+      "clamp": [
+        "none",
+        "clamp_0_inf",
+        "clamp_m1_1",
+        "clamp_0_1"
+      ]
+    },
+    "LDEXP.f32": {
+      "inf": [
+        "none",
+        "inf",
+        "inf0"
+      ],
+      "round": [
+        "rte",
+        "round_up",
+        "round_down",
+        "round_zero",
+        "round_na"
+      ],
+      "clamp": []
+    },
+    "LDEXP.v2f16": {
+      "inf": [
+        "none",
+        "inf",
+        "inf0"
+      ],
+      "round": [
+        "rte",
+        "round_up",
+        "round_down",
+        "round_zero",
+        "round_na"
+      ],
+      "clamp": []
+    },
+    "MUX.i32": {
+      "mux_function": [
+        "neg",
+        "int_zero",
+        "fp_zero",
+        "bit"
+      ],
+      "default_mux_function": "int_zero"
+    },
+    "FMIN.f32": {
+      "nan_mode": [
+        "nan_suppress",
+        "nan_propagate"
+      ],
+      "clamp": [
+        "none",
+        "clamp_0_inf",
+        "clamp_m1_1",
+        "clamp_0_1"
+      ]
+    },
+    "FMAX.f32": {
+      "nan_mode": [
+        "nan_suppress",
+        "nan_propagate"
+      ],
+      "clamp": [
+        "none",
+        "clamp_0_inf",
+        "clamp_m1_1",
+        "clamp_0_1"
+      ]
+    },
+    "MKVEC.v2i8": {
+      "src2_default_swizzle": "b02",
+      "src2_virtual_kraid": "b01"
+    }
+  }
+}

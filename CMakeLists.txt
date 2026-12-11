@@ -278,3 +278,9 @@ add_test(NAME test_audit_preload_parity
             --build-dir ${CMAKE_BINARY_DIR}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
+
+# Host Vulkan execution backend (decoupled from valhall2spirv; Phases V0-V3+)
+add_subdirectory(src/vulkend)
+
+# Valhall v9-v14 Reference Interpreter (Phases N0-N3+)
+add_subdirectory(src/nterp)
