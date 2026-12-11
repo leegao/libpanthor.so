@@ -1,0 +1,107 @@
+#ifndef VULKEND_H
+#define VULKEND_H
+
+#include "vulkend_faults.h"
+#include "vulkend_mem.h"
+#include "vulkend_shader_provider.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum vulkend_exec_mode {
+    VULKEND_MODE_VULKAN_ONLY   = 0,
+    VULKEND_MODE_NTERP_ONLY    = 1,
+    VULKEND_MODE_LOCKSTEP_DIFF = 2,
+    VULKEND_MODE_DET_NOISE     = 3,
+} vulkend_exec_mode_t;
+
+typedef struct vulkend_config {
+    uint32_t gpu_arch;              /* 10, 11, 12, 13, or 14 */
+    uint32_t gpu_id;                /* Mali GPU_ID */
+    vulkend_exec_mode_t mode;
+    const char *host_icd_path;      /* NULL -> auto-discover libvulkan_lvp.so */
+    bool force_sync_per_kick;
+    size_t transient_arena_bytes;   /* 0 -> default 16 MiB */
+    vulkend_mem_ops_t mem_ops;
+    void *mem_ctx;
+    vulkend_fault_cb_t on_fault;
+    void *on_fault_user;
+} vulkend_config_t;
+
+typedef struct vulkend_stats {
+    uint64_t compute_dispatches;
+    uint64_t compute_indirect_dispatches;
+    uint64_t pso_cache_hits;
+    uint64_t pso_cache_misses;
+    uint64_t shader_module_hits;
+    uint64_t shader_module_misses;
+    uint64_t arena_alloc_bytes;
+    uint64_t arena_reclaimed_batches;
+    uint64_t faults_raised;
+} vulkend_stats_t;
+
+/** Context passed to direct software shader providers (e.g. src/nterp) or compute runner. */
+typedef struct vulkend_dispatch_ctx {
+    uint32_t as_nr;
+    uint32_t gpu_arch;
+    uint32_t wg_count[3];
+    uint32_t wg_size[3];
+    const uint8_t *code;
+    size_t code_bytes;
+    uint64_t code_hash;
+    const uint32_t *fau_words;      /* Up to 256 words (Pages 0..3) */
+    uint32_t fau_word_count;
+    uint32_t wls_size_bytes;
+    uint32_t tls_size_bytes;
+    struct vulkend_mem *mem;
+} vulkend_dispatch_ctx_t;
+
+struct vulkend_device;
+
+struct vulkend_device *vulkend_device_create(const vulkend_config_t *cfg);
+void vulkend_device_destroy(struct vulkend_device *dev);
+
+int vulkend_register_shader_provider(struct vulkend_device *dev,
+                                     const vulkend_shader_provider_ops_t *ops,
+                                     void *ctx,
+                                     int priority);
+
+/**
+ * Convenience helper for tests and overrides: registers an exact SPIR-V binary
+ * for a given 64-bit Valhall shader `code_hash` without needing any translator.
+ */
+int vulkend_register_spirv_override(struct vulkend_device *dev,
+                                    uint64_t code_hash,
+                                    const uint32_t *spirv_words,
+                                    size_t spirv_word_count);
+
+/**
+ * Executes a CSF RUN_COMPUTE (0x04) or RUN_COMPUTE_INDIRECT (0x2C) command
+ * given the 96-word CSF staging register file and address space number.
+ */
+int vulkend_exec_cs_compute(struct vulkend_device *dev,
+                            uint32_t as_nr,
+                            uint8_t opcode,
+                            const uint32_t *regs,
+                            uint32_t reg_count);
+
+int vulkend_on_flush_cache2(struct vulkend_device *dev, uint32_t flush_flags);
+int vulkend_on_sync_signal(struct vulkend_device *dev, uint32_t as_nr,
+                           uint64_t sync_va, uint64_t value, bool is_64bit);
+
+void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats);
+struct vulkend_mem *vulkend_device_mem(struct vulkend_device *dev);
+
+/** Computes 64-bit FNV-1a hash of a Valhall shader binary. */
+uint64_t vulkend_hash_code(const void *data, size_t len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VULKEND_H */

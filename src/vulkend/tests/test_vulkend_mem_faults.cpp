@@ -1,0 +1,133 @@
+#include "vulkend/vulkend.h"
+#include "vulkend/vulkend_faults.h"
+#include "vulkend/vulkend_mem.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+struct MockPage {
+    std::vector<uint8_t> data = std::vector<uint8_t>(4096u, 0);
+    uint64_t phys_addr = 0;
+    uint32_t perm_flags = 0;
+    bool valid = true;
+};
+
+struct MockMmu {
+    std::unordered_map<uint64_t, MockPage> pages; /* key: (as_nr << 40) | vpn */
+
+    static uint64_t key(uint32_t as_nr, uint64_t vpn) {
+        return (static_cast<uint64_t>(as_nr) << 40) | vpn;
+    }
+
+    void map(uint32_t as_nr, uint64_t gpu_va, uint64_t phys, uint32_t perms) {
+        MockPage p{};
+        p.phys_addr = phys & ~4095ULL;
+        p.perm_flags = perms;
+        p.valid = true;
+        pages[key(as_nr, gpu_va >> 12)] = std::move(p);
+    }
+
+    static bool lookup(void *ctx, uint32_t as_nr, uint64_t vpn, vulkend_page_info_t *out) {
+        auto *self = static_cast<MockMmu *>(ctx);
+        auto it = self->pages.find(key(as_nr, vpn));
+        if (it == self->pages.end() || !it->second.valid) {
+            out->valid = false;
+            out->fault_level = 3;
+            out->host_ptr = nullptr;
+            return false;
+        }
+        out->valid = true;
+        out->host_ptr = it->second.data.data();
+        out->phys_addr = it->second.phys_addr;
+        out->perm_flags = it->second.perm_flags;
+        out->cache_attr = 1;
+        out->fault_level = 0;
+        return true;
+    }
+};
+
+struct RecordedFault {
+    int count = 0;
+    vulkend_fault_info_t last{};
+};
+
+void record_fault(const vulkend_fault_info_t *fault, void *user) {
+    auto *rf = static_cast<RecordedFault *>(user);
+    rf->count++;
+    rf->last = *fault;
+}
+
+} // namespace
+
+int main() {
+    MockMmu mmu;
+    vulkend_mem_ops_t ops{};
+    ops.lookup_page = MockMmu::lookup;
+
+    struct vulkend_mem *mem = vulkend_mem_create(&ops, &mmu);
+    assert(mem != nullptr);
+
+    RecordedFault rf{};
+    vulkend_mem_set_fault_cb(mem, record_fault, &rf);
+
+    /* Non-SAME_VA cross-page buffer: GPU VA 0x40_0001_0FF0 spans pages 0x4000010 and 0x4000011 */
+    mmu.map(1, 0x4000010000ULL, 0x80000000ULL, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(1, 0x4000011000ULL, 0x90005000ULL, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+
+    uint8_t tx[64];
+    uint8_t rx[64] = {};
+    for (uint8_t i = 0; i < 64; ++i) tx[i] = static_cast<uint8_t>(i ^ 0xA5u);
+
+    assert(vulkend_mem_write(mem, 1, 0x4000010FF0ULL, tx, sizeof(tx)).ok);
+    assert(vulkend_mem_read(mem, 1, 0x4000010FF0ULL, rx, sizeof(rx), VULKEND_ACCESS_READ).ok);
+    assert(std::memcmp(tx, rx, sizeof(tx)) == 0);
+    assert(rf.count == 0);
+
+    /* Unmapped page -> TRANSLATION_FAULT_L3 (0xC3 | (READ<<8) = 0x1C3) */
+    vulkend_mem_status_t st =
+        vulkend_mem_read(mem, 1, 0x4000099000ULL, rx, 16, VULKEND_ACCESS_READ);
+    assert(!st.ok);
+    assert(st.fault_kind == VULKEND_FAULT_MMU_TRANSLATION);
+    assert(rf.count == 1);
+    assert(rf.last.as_faultstatus == 0x1C3u);
+    assert(rf.last.fault_va == 0x4000099000ULL);
+
+    /* RO page write -> PERMISSION_FAULT_L3 (0xC8|3 | (WRITE<<8) = 0x2CB) */
+    mmu.map(1, 0x4000050000ULL, 0xA0000000ULL, VULKEND_ACCESS_READ);
+    st = vulkend_mem_write(mem, 1, 0x4000050010ULL, tx, 4);
+    assert(!st.ok);
+    assert(st.fault_kind == VULKEND_FAULT_MMU_PERMISSION);
+    assert(rf.count == 2);
+    assert(rf.last.as_faultstatus == 0x2CBu);
+    assert(rf.last.fault_va == 0x4000050010ULL);
+
+    /* XN page exec -> PERMISSION_FAULT_L3 (0xC8|3 | (EXEC<<8) = 0x3CB) */
+    st = vulkend_mem_read(mem, 1, 0x4000050000ULL, rx, 8, VULKEND_ACCESS_EXEC);
+    assert(!st.ok);
+    assert(st.fault_kind == VULKEND_FAULT_MMU_PERMISSION);
+    assert(rf.count == 3);
+    assert(rf.last.as_faultstatus == 0x3CBu);
+
+    /* 2-level BDA radix table registration, translation, and RO write fault */
+    assert(vulkend_mem_bda_register(mem, 1, 0x4000050000ULL, 4096,
+                                    0xDEAD00001000ULL, VULKEND_ACCESS_READ));
+    uint64_t host_bda = 0;
+    assert(vulkend_mem_bda_translate(mem, 1, 0x4000050120ULL, VULKEND_ACCESS_READ,
+                                     &host_bda, &st));
+    assert(host_bda == 0xDEAD00001120ULL);
+
+    assert(!vulkend_mem_bda_translate(mem, 1, 0x4000050120ULL, VULKEND_ACCESS_WRITE,
+                                      &host_bda, &st));
+    assert(st.fault_kind == VULKEND_FAULT_MMU_PERMISSION);
+    assert(rf.count == 4);
+    assert(rf.last.as_faultstatus == 0x2CBu);
+
+    vulkend_mem_destroy(mem);
+    std::printf("PASS: test_vulkend_mem_faults (cross-page LPAE, RO/XN/BDA faults)\n");
+    return 0;
+}

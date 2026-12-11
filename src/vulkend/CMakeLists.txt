@@ -1,0 +1,68 @@
+cmake_minimum_required(VERSION 3.20)
+
+# Strictly decoupled from valhall2spirv: never add valhall2spirv or libvulkan.so.1 here.
+find_path(VULKEND_VULKAN_INCLUDE_DIR
+    NAMES vulkan/vulkan.h
+    HINTS
+        "$ENV{VULKAN_SDK}/include"
+        "/working_dir/c_10e3f35568c59d8e/build_env/tools/vulkan-headers/include"
+)
+
+if(NOT VULKEND_VULKAN_INCLUDE_DIR)
+    message(FATAL_ERROR "src/vulkend requires vulkan/vulkan.h (VK_NO_PROTOTYPES)")
+endif()
+
+add_library(vulkend STATIC
+    src/valhall_csf_gpu/vulkend_faults.cpp
+    src/valhall_csf_gpu/vulkend_mem.cpp
+    src/valhall_csf_gpu/vulkend_csf_decode.cpp
+    src/valhall_csf_gpu/vulkend_descriptors.cpp
+    src/runtime/vulkend_shader_cache.cpp
+    src/runtime/vulkend_runtime.cpp
+    src/runtime/vulkend_device.cpp
+)
+
+set_target_properties(vulkend PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+
+target_include_directories(vulkend
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/valhall_csf_gpu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime"
+        "${VULKEND_VULKAN_INCLUDE_DIR}"
+)
+
+target_compile_options(vulkend PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
+)
+
+target_link_libraries(vulkend PRIVATE pthread ${CMAKE_DL_LIBS})
+
+# CI drift gate for generated CSF v10-v14 descriptor unpackers
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(
+    NAME test_gen_csf_descriptors_check
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/gen_csf_descriptors.py" --check
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+
+foreach(t IN ITEMS
+    test_vulkend_arena
+    test_vulkend_mem_faults
+    test_vulkend_csf_decode
+    test_vulkend_compute
+)
+    add_executable(${t} "tests/${t}.cpp")
+    set_target_properties(${t} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(${t} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/valhall_csf_gpu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime"
+        "${VULKEND_VULKAN_INCLUDE_DIR}"
+    )
+    target_link_libraries(${t} PRIVATE vulkend pthread ${CMAKE_DL_LIBS})
+    add_test(NAME ${t} COMMAND ${t})
+endforeach()

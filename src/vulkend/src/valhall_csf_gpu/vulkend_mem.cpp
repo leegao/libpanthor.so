@@ -1,0 +1,281 @@
+#include "vulkend_csf_internal.h"
+
+#include <algorithm>
+#include <cstring>
+#include <unordered_map>
+
+namespace {
+
+constexpr uint64_t kPageSize = 4096ULL;
+constexpr uint64_t kPageMask = kPageSize - 1ULL;
+constexpr uint64_t kL1Bits = 10ULL;
+constexpr uint64_t kL1Mask = (1ULL << kL1Bits) - 1ULL;
+
+struct BdaL2Table {
+    std::unordered_map<uint64_t, vulkend_bda_radix_entry_t> leaves;
+};
+
+struct BdaAsRadix {
+    std::unordered_map<uint64_t, BdaL2Table> l1;
+};
+
+} // namespace
+
+struct vulkend_mem {
+    vulkend_mem_ops_t ops = {};
+    void *ops_ctx = nullptr;
+    vulkend_fault_cb_t fault_cb = nullptr;
+    void *fault_user = nullptr;
+    std::unordered_map<uint32_t, BdaAsRadix> bda_radix;
+};
+
+static vulkend_mem_status_t make_fault_status(struct vulkend_mem *mem,
+                                              vulkend_fault_kind_t kind,
+                                              vulkend_fault_access_t access,
+                                              uint32_t as_nr,
+                                              uint32_t level,
+                                              uint64_t fault_va,
+                                              const char *detail) {
+    vulkend_mem_status_t st{};
+    st.ok = false;
+    st.fault_kind = kind;
+    st.mali_fault_status = vulkend_encode_as_faultstatus(kind, level, access);
+    st.fault_va = fault_va;
+    vulkend::gpu::raise_fault(mem, mem->fault_cb, mem->fault_user, kind, access,
+                              as_nr, level, fault_va, 0, 0, detail);
+    return st;
+}
+
+static vulkend_fault_access_t to_fault_access(vulkend_mem_access_t access) {
+    if (access & VULKEND_ACCESS_EXEC) return VULKEND_FAULT_ACCESS_EXEC;
+    if (access & VULKEND_ACCESS_WRITE) return VULKEND_FAULT_ACCESS_WRITE;
+    return VULKEND_FAULT_ACCESS_READ;
+}
+
+extern "C" {
+
+struct vulkend_mem *vulkend_mem_create(const vulkend_mem_ops_t *ops, void *ops_ctx) {
+    auto *mem = new vulkend_mem();
+    if (ops) {
+        mem->ops = *ops;
+    }
+    mem->ops_ctx = ops_ctx;
+    return mem;
+}
+
+void vulkend_mem_destroy(struct vulkend_mem *mem) {
+    delete mem;
+}
+
+void vulkend_mem_set_fault_cb(struct vulkend_mem *mem,
+                              vulkend_fault_cb_t cb,
+                              void *user_data) {
+    if (!mem) return;
+    mem->fault_cb = cb;
+    mem->fault_user = user_data;
+}
+
+vulkend_mem_status_t vulkend_mem_check_page(struct vulkend_mem *mem,
+                                            uint32_t as_nr,
+                                            uint64_t gpu_va,
+                                            vulkend_mem_access_t required_access,
+                                            vulkend_page_info_t *out_info) {
+    vulkend_mem_status_t st{};
+    if (!mem || !mem->ops.lookup_page) {
+        return make_fault_status(mem, VULKEND_FAULT_MMU_TRANSLATION,
+                                 to_fault_access(required_access), as_nr, 3, gpu_va,
+                                 "vulkend_mem lookup_page callback not configured");
+    }
+
+    vulkend_page_info_t page{};
+    uint64_t vpn = gpu_va >> 12;
+    bool found = mem->ops.lookup_page(mem->ops_ctx, as_nr, vpn, &page);
+    if (!found || !page.valid || !page.host_ptr) {
+        return make_fault_status(mem, VULKEND_FAULT_MMU_TRANSLATION,
+                                 to_fault_access(required_access), as_nr,
+                                 page.fault_level & 3u, gpu_va,
+                                 "LPAE translation fault (unmapped page)");
+    }
+
+    if ((page.perm_flags & static_cast<uint32_t>(required_access)) !=
+        static_cast<uint32_t>(required_access)) {
+        return make_fault_status(mem, VULKEND_FAULT_MMU_PERMISSION,
+                                 to_fault_access(required_access), as_nr, 3, gpu_va,
+                                 "LPAE permission fault (RO write or XN exec)");
+    }
+
+    if (out_info) {
+        *out_info = page;
+    }
+    st.ok = true;
+    return st;
+}
+
+vulkend_mem_status_t vulkend_mem_read(struct vulkend_mem *mem,
+                                      uint32_t as_nr,
+                                      uint64_t gpu_va,
+                                      void *dst,
+                                      size_t len,
+                                      vulkend_mem_access_t access) {
+    vulkend_mem_status_t ok_st{};
+    ok_st.ok = true;
+    if (len == 0) return ok_st;
+    if (!dst) {
+        return make_fault_status(mem, VULKEND_FAULT_DATA_INVALID,
+                                 to_fault_access(access), as_nr, 3, gpu_va,
+                                 "NULL host destination buffer");
+    }
+
+    if (mem && mem->ops.lookup_range) {
+        void *host_ptr = nullptr;
+        uint32_t perms = 0;
+        if (mem->ops.lookup_range(mem->ops_ctx, as_nr, gpu_va, len, &host_ptr, &perms) &&
+            host_ptr && (perms & static_cast<uint32_t>(access)) == static_cast<uint32_t>(access)) {
+            std::memcpy(dst, host_ptr, len);
+            return ok_st;
+        }
+    }
+
+    auto *out = static_cast<uint8_t *>(dst);
+    size_t remaining = len;
+    uint64_t cur_va = gpu_va;
+
+    while (remaining > 0) {
+        vulkend_page_info_t page{};
+        vulkend_mem_status_t st = vulkend_mem_check_page(mem, as_nr, cur_va, access, &page);
+        if (!st.ok) {
+            return st;
+        }
+        size_t page_off = static_cast<size_t>(cur_va & kPageMask);
+        size_t chunk = std::min(remaining, static_cast<size_t>(kPageSize) - page_off);
+        std::memcpy(out, static_cast<const uint8_t *>(page.host_ptr) + page_off, chunk);
+        out += chunk;
+        cur_va += chunk;
+        remaining -= chunk;
+    }
+    return ok_st;
+}
+
+vulkend_mem_status_t vulkend_mem_write(struct vulkend_mem *mem,
+                                       uint32_t as_nr,
+                                       uint64_t gpu_va,
+                                       const void *src,
+                                       size_t len) {
+    vulkend_mem_status_t ok_st{};
+    ok_st.ok = true;
+    if (len == 0) return ok_st;
+    if (!src) {
+        return make_fault_status(mem, VULKEND_FAULT_DATA_INVALID,
+                                 VULKEND_FAULT_ACCESS_WRITE, as_nr, 3, gpu_va,
+                                 "NULL host source buffer");
+    }
+
+    if (mem && mem->ops.lookup_range) {
+        void *host_ptr = nullptr;
+        uint32_t perms = 0;
+        if (mem->ops.lookup_range(mem->ops_ctx, as_nr, gpu_va, len, &host_ptr, &perms) &&
+            host_ptr && (perms & VULKEND_ACCESS_WRITE) == VULKEND_ACCESS_WRITE) {
+            std::memcpy(host_ptr, src, len);
+            return ok_st;
+        }
+    }
+
+    const auto *in = static_cast<const uint8_t *>(src);
+    size_t remaining = len;
+    uint64_t cur_va = gpu_va;
+
+    while (remaining > 0) {
+        vulkend_page_info_t page{};
+        vulkend_mem_status_t st =
+            vulkend_mem_check_page(mem, as_nr, cur_va, VULKEND_ACCESS_WRITE, &page);
+        if (!st.ok) {
+            return st;
+        }
+        size_t page_off = static_cast<size_t>(cur_va & kPageMask);
+        size_t chunk = std::min(remaining, static_cast<size_t>(kPageSize) - page_off);
+        std::memcpy(static_cast<uint8_t *>(page.host_ptr) + page_off, in, chunk);
+        in += chunk;
+        cur_va += chunk;
+        remaining -= chunk;
+    }
+    return ok_st;
+}
+
+bool vulkend_mem_bda_register(struct vulkend_mem *mem,
+                              uint32_t as_nr,
+                              uint64_t guest_va,
+                              size_t len,
+                              uint64_t host_bda,
+                              uint32_t perm_flags) {
+    if (!mem || len == 0) return false;
+    BdaAsRadix &radix = mem->bda_radix[as_nr];
+
+    uint64_t start_vpn = guest_va >> 12;
+    uint64_t end_vpn = (guest_va + len - 1ULL) >> 12;
+    uint64_t page_offset = guest_va & kPageMask;
+    uint64_t host_base_page = host_bda - page_offset;
+
+    for (uint64_t vpn = start_vpn; vpn <= end_vpn; ++vpn) {
+        uint64_t l1_idx = (vpn >> kL1Bits);
+        uint64_t l2_idx = (vpn & kL1Mask);
+        uint64_t delta_bytes = (vpn - start_vpn) * kPageSize;
+        vulkend_bda_radix_entry_t entry{};
+        entry.guest_vpn = vpn;
+        entry.host_bda = host_base_page + delta_bytes;
+        entry.perm_flags = perm_flags;
+        entry.valid = 1u;
+        radix.l1[l1_idx].leaves[l2_idx] = entry;
+    }
+    return true;
+}
+
+bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
+                               uint32_t as_nr,
+                               uint64_t guest_va,
+                               vulkend_mem_access_t access,
+                               uint64_t *out_host_bda,
+                               vulkend_mem_status_t *out_status) {
+    if (!mem) return false;
+    uint64_t vpn = guest_va >> 12;
+    uint64_t off = guest_va & kPageMask;
+
+    auto as_it = mem->bda_radix.find(as_nr);
+    if (as_it != mem->bda_radix.end()) {
+        auto l1_it = as_it->second.l1.find(vpn >> kL1Bits);
+        if (l1_it != as_it->second.l1.end()) {
+            auto l2_it = l1_it->second.leaves.find(vpn & kL1Mask);
+            if (l2_it != l1_it->second.leaves.end() && l2_it->second.valid) {
+                const auto &e = l2_it->second;
+                if ((e.perm_flags & static_cast<uint32_t>(access)) !=
+                    static_cast<uint32_t>(access)) {
+                    vulkend_mem_status_t st = make_fault_status(
+                        mem, VULKEND_FAULT_MMU_PERMISSION, to_fault_access(access),
+                        as_nr, 3, guest_va, "BDA radix permission fault");
+                    if (out_status) *out_status = st;
+                    return false;
+                }
+                if (out_host_bda) *out_host_bda = e.host_bda + off;
+                if (out_status) {
+                    out_status->ok = true;
+                    out_status->fault_kind = VULKEND_FAULT_NONE;
+                    out_status->mali_fault_status = 0;
+                    out_status->fault_va = 0;
+                }
+                return true;
+            }
+        }
+    }
+
+    vulkend_mem_status_t st = make_fault_status(
+        mem, VULKEND_FAULT_MMU_TRANSLATION, to_fault_access(access),
+        as_nr, 3, guest_va, "BDA radix translation fault (unmapped guest VA)");
+    if (out_status) *out_status = st;
+    return false;
+}
+
+void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr) {
+    if (!mem) return;
+    mem->bda_radix.erase(as_nr);
+}
+
+} // extern "C"
