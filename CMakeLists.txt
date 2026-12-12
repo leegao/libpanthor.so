@@ -284,3 +284,11 @@ add_subdirectory(src/vulkend)
 
 # Valhall v9-v14 Reference Interpreter (Phases N0-N3+)
 add_subdirectory(src/nterp)
+
+# Wire live CSF -> src/nterp execution bridge into both LD_PRELOAD driver emulators
+target_sources(panthor_emu PRIVATE $<TARGET_OBJECTS:nterp_csf_bridge_obj>)
+target_link_libraries(panthor_emu PRIVATE nterp vulkend)
+if(TARGET mali_kbase_emu)
+    target_sources(mali_kbase_emu PRIVATE $<TARGET_OBJECTS:nterp_csf_bridge_obj>)
+    target_link_libraries(mali_kbase_emu PRIVATE nterp vulkend)
+endif()

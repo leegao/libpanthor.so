@@ -1,0 +1,289 @@
+#include "nterp/nterp_csf_bridge.h"
+#include "nterp/nterp_vulkend_adapter.h"
+#include "vulkend/vulkend_mem.h"
+#include "valhall_exec.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+std::atomic<uint64_t> g_compute_dispatches{0};
+std::atomic<uint64_t> g_compute_ok{0};
+std::atomic<uint64_t> g_compute_fallbacks{0};
+std::atomic<uint64_t> g_graphics_skipped{0};
+std::atomic<uint64_t> g_compute_budget_skipped{0};
+std::atomic<uint64_t> g_max_threads{16384u};
+std::atomic<bool> g_debug_log{false};
+
+struct CsfMemCtx {
+    static constexpr size_t kTlbEntries = 64u;
+    const struct csffw_emu_state *st = nullptr;
+    uint64_t tlb_vpn[kTlbEntries];
+    void    *tlb_host[kTlbEntries];
+
+    explicit CsfMemCtx(const struct csffw_emu_state *s) : st(s) {
+        for (size_t i = 0; i < kTlbEntries; ++i) {
+            tlb_vpn[i] = UINT64_MAX;
+            tlb_host[i] = nullptr;
+        }
+    }
+};
+
+static bool csf_lookup_page(void *ctx, uint32_t /*as_nr*/, uint64_t vpn,
+                            vulkend_page_info_t *out_info) {
+    auto *mctx = static_cast<CsfMemCtx *>(ctx);
+    if (!mctx || !mctx->st || !mctx->st->translate_va_fn || !out_info) {
+        return false;
+    }
+    size_t slot = static_cast<size_t>(vpn & (CsfMemCtx::kTlbEntries - 1u));
+    void *hp = nullptr;
+    if (mctx->tlb_vpn[slot] == vpn) {
+        hp = mctx->tlb_host[slot];
+    } else {
+        hp = mctx->st->translate_va_fn(vpn << 12, 4096u, mctx->st->translate_va_user);
+        if (!hp) {
+            return false;
+        }
+        mctx->tlb_vpn[slot] = vpn;
+        mctx->tlb_host[slot] = hp;
+    }
+    out_info->host_ptr = hp;
+    out_info->phys_addr = vpn << 12;
+    out_info->perm_flags = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC;
+    out_info->valid = true;
+    return true;
+}
+
+static size_t scan_shader_bytes(struct vulkend_mem *mem, uint64_t shader_va,
+                                std::vector<uint8_t> &out_code) {
+    out_code.clear();
+    if (!mem || shader_va == 0 || (shader_va & 7ULL) != 0) {
+        return 0;
+    }
+    constexpr size_t kMaxInsns = 2048u;
+    size_t max_reachable = 1u;
+    for (size_t i = 0; i < kMaxInsns; ++i) {
+        uint64_t raw = 0;
+        vulkend_mem_status_t st = vulkend_mem_read(mem, 0u, shader_va + i * 8ULL,
+                                                   &raw, 8u, VULKEND_ACCESS_READ);
+        if (!st.ok) {
+            break;
+        }
+        uint8_t bytes[8];
+        std::memcpy(bytes, &raw, 8u);
+        out_code.insert(out_code.end(), bytes, bytes + 8u);
+
+        /* Track forward Valhall BRANCH targets so early-exit END doesn't truncate shader */
+        uint32_t iclass = static_cast<uint32_t>((raw >> 52) & 0x1Fu);
+        uint32_t op1 = static_cast<uint32_t>((raw >> 48) & 0x0Fu);
+        if (iclass == 0x01u && op1 == 0x0Fu) { /* N1 BRANCH */
+            int32_t off = static_cast<int32_t>((raw >> 8) & 0x07FFFFFFu);
+            if (off & 0x04000000) off |= ~0x07FFFFFF;
+            int64_t target = static_cast<int64_t>(i) + 1LL + static_cast<int64_t>(off);
+            if (target > static_cast<int64_t>(max_reachable) && target <= static_cast<int64_t>(kMaxInsns)) {
+                max_reachable = static_cast<size_t>(target);
+            }
+        }
+
+        uint32_t flow = static_cast<uint32_t>((raw >> 59) & 0x0Fu);
+        if ((flow == 8u || flow == 15u) && (i + 1u) >= max_reachable) {
+            break;
+        }
+    }
+    return out_code.size();
+}
+
+static int csf_vulkend_hook_cb(void * /*user*/,
+                               const struct csffw_emu_state *st,
+                               const MaliCsfGpuRunInfo *info,
+                               const struct valhall_decoded_dispatch *dec) {
+    if (!st || !info || !dec || !st->translate_va_fn) {
+        return -1;
+    }
+
+    const bool is_compute = (info->opcode == 0x04u || info->opcode == 0x2Cu);
+    if (!is_compute) {
+        g_graphics_skipped.fetch_add(1u, std::memory_order_relaxed);
+        return -1;
+    }
+
+    g_compute_dispatches.fetch_add(1u, std::memory_order_relaxed);
+
+    if (dec->shader_va == 0) {
+        g_compute_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        return -1;
+    }
+
+    CsfMemCtx mctx(st);
+    vulkend_mem_ops_t mops{};
+    mops.lookup_page = csf_lookup_page;
+    struct vulkend_mem *mem = vulkend_mem_create(&mops, &mctx);
+    if (!mem) {
+        g_compute_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        return -1;
+    }
+
+    std::vector<uint8_t> code;
+    size_t code_bytes = scan_shader_bytes(mem, dec->shader_va, code);
+    if (code_bytes < 8u) {
+        vulkend_mem_destroy(mem);
+        g_compute_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        return -1;
+    }
+
+    /* Decode workgroup counts */
+    uint32_t wgx = info->wg_x;
+    uint32_t wgy = info->wg_y;
+    uint32_t wgz = info->wg_z;
+    if (info->opcode == 0x2Cu) { /* RUN_COMPUTE_INDIRECT */
+        uint64_t ind_va = (static_cast<uint64_t>(st->cshwif_regs[41]) << 32) |
+                          static_cast<uint64_t>(st->cshwif_regs[40]);
+        uint32_t dims[3] = {0, 0, 0};
+        if (ind_va != 0 && vulkend_mem_read(mem, 0u, ind_va, dims, sizeof(dims), VULKEND_ACCESS_READ).ok) {
+            wgx = dims[0];
+            wgy = dims[1];
+            wgz = dims[2];
+        }
+    }
+    if (wgx == 0 || wgy == 0 || wgz == 0) {
+        vulkend_mem_destroy(mem);
+        g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
+        return 0; /* Zero-workgroup dispatch is a valid no-op */
+    }
+
+    /* Decode local workgroup dimensions from CSF r33 (COMPUTE_SIZE_WORKGROUP) */
+    uint32_t r33 = st->cshwif_regs[33];
+    uint32_t lsx = (r33 & 0x3FFu) + 1u;
+    uint32_t lsy = ((r33 >> 10) & 0x3FFu) + 1u;
+    uint32_t lsz = ((r33 >> 20) & 0x3FFu) + 1u;
+
+    /* Guard against pathological huge dispatches timing out software execution
+     * (e.g., CTS fence-delay stress shaders submitting 2048 x 65536 threads).
+     * Configurable via PANTHOR_NTERP_MAX_THREADS (default 16384; 0 = unlimited). */
+    const uint64_t max_threads = g_max_threads.load(std::memory_order_relaxed);
+    uint64_t total_threads = static_cast<uint64_t>(wgx) * wgy * wgz * lsx * lsy * lsz;
+    if (max_threads > 0u && total_threads > max_threads) {
+        vulkend_mem_destroy(mem);
+        g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
+        return -1;
+    }
+
+    /* Unpack FAU uniform buffer from CSF r08:r09 (bits [47:0]=VA, [63:56]=64-bit slot count) */
+    uint32_t fau_words[256] = {};
+    uint32_t fau_word_count = 0;
+    uint64_t raw_fau = (static_cast<uint64_t>(st->cshwif_regs[9]) << 32) |
+                       static_cast<uint64_t>(st->cshwif_regs[8]);
+    uint64_t fau_va = raw_fau & 0x0000FFFFFFFFFFFFULL;
+    uint32_t fau_slots64 = static_cast<uint32_t>((raw_fau >> 56) & 0xFFu);
+    if (fau_va != 0 && fau_slots64 > 0) {
+        fau_word_count = fau_slots64 * 2u;
+        if (fau_word_count > 256u) fau_word_count = 256u;
+        if (!vulkend_mem_read(mem, 0u, fau_va, fau_words, fau_word_count * sizeof(uint32_t),
+                              VULKEND_ACCESS_READ).ok) {
+            fau_word_count = 0;
+        }
+    }
+
+    vulkend_dispatch_ctx_t dctx{};
+    dctx.as_nr = 0u;
+    dctx.gpu_arch = 11u; /* Valhall v11 (Mali-G715 / G615) */
+    dctx.wg_count[0] = wgx;
+    dctx.wg_count[1] = wgy;
+    dctx.wg_count[2] = wgz;
+    dctx.wg_size[0] = lsx;
+    dctx.wg_size[1] = lsy;
+    dctx.wg_size[2] = lsz;
+    dctx.code = code.data();
+    dctx.code_bytes = code.size();
+    dctx.code_hash = dec->shader_hash;
+    dctx.fau_words = fau_words;
+    dctx.fau_word_count = fau_word_count;
+    uint64_t raw_srt = info->srdt_va ? info->srdt_va
+                                     : ((static_cast<uint64_t>(st->cshwif_regs[1]) << 32) |
+                                        static_cast<uint64_t>(st->cshwif_regs[0]));
+    dctx.srt_va = raw_srt & ~0x3FULL;
+    dctx.srt_count = static_cast<uint32_t>(raw_srt & 0x3FULL);
+    dctx.mem = mem;
+
+    nterp::NterpVulkendAdapter adapter{};
+    int rc = adapter.execute_dispatch(&dctx);
+    vulkend_mem_destroy(mem);
+
+    if (g_debug_log.load(std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "[nterp_csf_bridge] RUN_COMPUTE shader=0x%llx insns=%zu wg=(%u,%u,%u) ls=(%u,%u,%u) fau=%u srt=0x%llx rc=%d fault=%u\n",
+                     static_cast<unsigned long long>(dec->shader_va),
+                     code_bytes / 8u, wgx, wgy, wgz, lsx, lsy, lsz, fau_word_count,
+                     static_cast<unsigned long long>(dctx.srt_va), rc,
+                     static_cast<unsigned>(adapter.last_fault));
+    }
+
+    if (rc == 0) {
+        g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
+        return 0;
+    }
+
+    g_compute_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+    return -1;
+}
+
+__attribute__((constructor))
+static void nterp_csf_bridge_auto_init(void) {
+    const char *env = std::getenv("PANTHOR_EXEC_BACKEND");
+    const char *mt = std::getenv("PANTHOR_NTERP_MAX_THREADS");
+    if (mt && mt[0] != '\0') {
+        g_max_threads.store(static_cast<uint64_t>(std::strtoull(mt, nullptr, 10)),
+                            std::memory_order_relaxed);
+    }
+    if (std::getenv("PANTHOR_EXEC_DEBUG")) {
+        g_debug_log.store(true, std::memory_order_relaxed);
+    }
+    if (!env || !env[0]) {
+        /* Default on for live nterp compute execution */
+        nterp_csf_bridge_install("nterp");
+        return;
+    }
+    nterp_csf_bridge_install(env);
+}
+
+} // namespace
+
+extern "C" {
+
+int nterp_csf_bridge_install(const char *mode) {
+    if (mode && (std::strcmp(mode, "off") == 0 ||
+                 std::strcmp(mode, "0") == 0 ||
+                 std::strcmp(mode, "legacy") == 0)) {
+        valhall_exec_set_vulkend_hook(nullptr, nullptr);
+        return 0;
+    }
+    valhall_exec_set_vulkend_hook(csf_vulkend_hook_cb, nullptr);
+    return 0;
+}
+
+void nterp_csf_bridge_uninstall(void) {
+    valhall_exec_set_vulkend_hook(nullptr, nullptr);
+}
+
+void nterp_csf_bridge_get_stats(nterp_csf_bridge_stats_t *out) {
+    if (!out) return;
+    out->compute_dispatches = g_compute_dispatches.load(std::memory_order_relaxed);
+    out->compute_executed_ok = g_compute_ok.load(std::memory_order_relaxed);
+    out->compute_fallbacks = g_compute_fallbacks.load(std::memory_order_relaxed);
+    out->graphics_skipped = g_graphics_skipped.load(std::memory_order_relaxed);
+    out->compute_budget_skipped = g_compute_budget_skipped.load(std::memory_order_relaxed);
+}
+
+void nterp_csf_bridge_reset_stats(void) {
+    g_compute_dispatches.store(0u, std::memory_order_relaxed);
+    g_compute_ok.store(0u, std::memory_order_relaxed);
+    g_compute_fallbacks.store(0u, std::memory_order_relaxed);
+    g_graphics_skipped.store(0u, std::memory_order_relaxed);
+    g_compute_budget_skipped.store(0u, std::memory_order_relaxed);
+}
+
+} // extern "C"

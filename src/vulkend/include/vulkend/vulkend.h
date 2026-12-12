@@ -66,6 +66,8 @@ typedef struct vulkend_dispatch_ctx {
     uint32_t fau_word_count;
     uint32_t wls_size_bytes;
     uint32_t tls_size_bytes;
+    uint64_t srt_va;
+    uint32_t srt_count;
     uint32_t ssbo_count;
     uint64_t ssbo_vas[16];
     uint32_t ssbo_sizes[16];

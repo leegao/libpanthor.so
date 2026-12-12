@@ -199,7 +199,7 @@ def load_and_validate():
                         restricts.append((pos, width, bm))
 
             # Record key operand/modifier positions
-            if fname in ("dest", "destination", "staging_register_write_index"):
+            if fname in ("dest", "destination", "dest_register_index", "staging_register_index", "staging_register_write_index"):
                 fields["dst_pos"] = pos
                 fields["dst_w"] = width
             elif fname == "src0":
@@ -238,11 +238,11 @@ def load_and_validate():
                 fields["muxf_pos"] = pos
             elif fname in ("nan_mode", "propagate_nan"):
                 fields["nan_mode_pos"] = pos
-            elif fname in ("swizzle0", "widen0", "lane0", "lanes0"):
+            elif fname in ("swizzle0", "swz0", "widen0", "lane0", "lanes0"):
                 fields["swz_pos"][0] = pos; fields["swz_w"][0] = width
-            elif fname in ("swizzle1", "widen1", "lane1", "lanes1"):
+            elif fname in ("swizzle1", "swz1", "widen1", "lane1", "lanes1"):
                 fields["swz_pos"][1] = pos; fields["swz_w"][1] = width
-            elif fname in ("swizzle2", "widen2", "lane2", "lanes2"):
+            elif fname in ("swizzle2", "swz2", "widen2", "lane2", "lanes2"):
                 fields["swz_pos"][2] = pos; fields["swz_w"][2] = width
             elif fname in ("abs0",):
                 fields["abs_pos"][0] = pos

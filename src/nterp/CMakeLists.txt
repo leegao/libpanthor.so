@@ -146,3 +146,40 @@ target_include_directories(test_vulkend_lockstep_diff PRIVATE
 )
 target_link_libraries(test_vulkend_lockstep_diff PRIVATE vulkend nterp pthread ${CMAKE_DL_LIBS})
 add_test(NAME test_vulkend_lockstep_diff COMMAND test_vulkend_lockstep_diff)
+
+# Live CSF-to-nterp execution bridge (linked into libpanthor_emu.so & libmali_kbase_emu.so)
+add_library(nterp_csf_bridge_obj OBJECT
+    src/nterp_csf_bridge.cpp
+)
+set_target_properties(nterp_csf_bridge_obj PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(nterp_csf_bridge_obj PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+    "${CMAKE_SOURCE_DIR}/src/vulkend/include"
+    "${CMAKE_SOURCE_DIR}/src/csf_emu"
+)
+target_compile_options(nterp_csf_bridge_obj PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
+)
+
+# Checkpoint v48: Live CSF-to-nterp compute execution bridge end-to-end test
+add_executable(test_nterp_csf_live_bridge
+    tests/test_nterp_csf_live_bridge.cpp
+    $<TARGET_OBJECTS:nterp_csf_bridge_obj>
+)
+set_target_properties(test_nterp_csf_live_bridge PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_nterp_csf_live_bridge PRIVATE -UNDEBUG)
+target_include_directories(test_nterp_csf_live_bridge PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/src/vulkend/include
+    ${CMAKE_SOURCE_DIR}/src/csf_emu
+)
+target_link_libraries(test_nterp_csf_live_bridge PRIVATE
+    nterp vulkend panthor_host_runtime pthread ${CMAKE_DL_LIBS}
+)
+add_test(NAME test_nterp_csf_live_bridge COMMAND test_nterp_csf_live_bridge)
