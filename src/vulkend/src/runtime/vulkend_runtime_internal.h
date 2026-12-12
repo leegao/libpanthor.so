@@ -44,6 +44,15 @@ struct VkDispatch {
     PFN_vkUnmapMemory unmap_mem = nullptr;
     PFN_vkGetBufferDeviceAddress get_buf_bda = nullptr;
 
+    PFN_vkCreateImage create_image = nullptr;
+    PFN_vkDestroyImage destroy_image = nullptr;
+    PFN_vkGetImageMemoryRequirements get_img_mem_req = nullptr;
+    PFN_vkBindImageMemory bind_img_mem = nullptr;
+    PFN_vkCreateImageView create_image_view = nullptr;
+    PFN_vkDestroyImageView destroy_image_view = nullptr;
+    PFN_vkCreateSampler create_sampler = nullptr;
+    PFN_vkDestroySampler destroy_sampler = nullptr;
+
     PFN_vkCreateShaderModule create_shader_module = nullptr;
     PFN_vkDestroyShaderModule destroy_shader_module = nullptr;
     PFN_vkCreateDescriptorSetLayout create_desc_set_layout = nullptr;
@@ -53,6 +62,7 @@ struct VkDispatch {
     PFN_vkCreatePipelineCache create_pipeline_cache = nullptr;
     PFN_vkDestroyPipelineCache destroy_pipeline_cache = nullptr;
     PFN_vkCreateComputePipelines create_compute_pipelines = nullptr;
+    PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;
     PFN_vkDestroyPipeline destroy_pipeline = nullptr;
 
     PFN_vkCreateDescriptorPool create_desc_pool = nullptr;
@@ -64,6 +74,7 @@ struct VkDispatch {
     PFN_vkCreateCommandPool create_cmd_pool = nullptr;
     PFN_vkDestroyCommandPool destroy_cmd_pool = nullptr;
     PFN_vkAllocateCommandBuffers alloc_cmd_bufs = nullptr;
+    PFN_vkFreeCommandBuffers free_cmd_bufs = nullptr;
     PFN_vkBeginCommandBuffer begin_cmd_buf = nullptr;
     PFN_vkEndCommandBuffer end_cmd_buf = nullptr;
     PFN_vkResetCommandPool reset_cmd_pool = nullptr;
@@ -72,6 +83,16 @@ struct VkDispatch {
     PFN_vkCmdBindDescriptorSets cmd_bind_desc_sets = nullptr;
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
     PFN_vkCmdPipelineBarrier cmd_pipeline_barrier = nullptr;
+    PFN_vkCmdCopyBufferToImage cmd_copy_buf_to_img = nullptr;
+    PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf = nullptr;
+    PFN_vkCmdBeginRendering cmd_begin_rendering = nullptr;
+    PFN_vkCmdEndRendering cmd_end_rendering = nullptr;
+    PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
+    PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
+    PFN_vkCmdBindVertexBuffers cmd_bind_vertex_buffers = nullptr;
+    PFN_vkCmdBindIndexBuffer cmd_bind_index_buffer = nullptr;
+    PFN_vkCmdDraw cmd_draw = nullptr;
+    PFN_vkCmdDrawIndexed cmd_draw_indexed = nullptr;
 
     PFN_vkCreateFence create_fence = nullptr;
     PFN_vkDestroyFence destroy_fence = nullptr;
@@ -138,6 +159,12 @@ struct CachedComputePso {
     bool uses_wls = false;
 };
 
+struct CachedGraphicsPso {
+    VkShaderModule vs_module = VK_NULL_HANDLE;
+    VkShaderModule fs_module = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+};
+
 struct RegisteredProvider {
     vulkend_shader_provider_ops_t ops = {};
     void *ctx = nullptr;
@@ -150,7 +177,8 @@ public:
     ~ShaderCache() = default;
 
     void init(const VkDispatch *vk, VkDevice dev, VkPipelineCache pipe_cache,
-              VkPipelineLayout compute_layout, size_t max_entries = 256);
+              VkPipelineLayout compute_layout, VkPipelineLayout graphics_layout,
+              size_t max_entries = 256);
     void destroy();
 
     void add_provider(const vulkend_shader_provider_ops_t *ops, void *ctx, int priority);
@@ -162,14 +190,28 @@ public:
                                vulkend_stats_t *stats,
                                bool *out_illegal_encoding);
 
+    bool get_or_create_graphics(const vulkend_shader_request_t *vs_req,
+                                const vulkend_shader_request_t *fs_req,
+                                uint64_t state_hash,
+                                const VkGraphicsPipelineCreateInfo *pipe_ci_template,
+                                CachedGraphicsPso *out_pso,
+                                vulkend_stats_t *stats,
+                                bool *out_illegal_encoding);
+
     const std::vector<RegisteredProvider> &providers() const { return providers_; }
     bool find_spirv_override(uint64_t code_hash, std::vector<uint32_t> *out_words) const;
 
 private:
+    bool resolve_shader_module(const vulkend_shader_request_t *req,
+                               VkShaderModule *out_mod,
+                               vulkend_spirv_output_t *out_meta,
+                               bool *out_illegal_encoding);
+
     const VkDispatch *vk_ = nullptr;
     VkDevice dev_ = VK_NULL_HANDLE;
     VkPipelineCache pipe_cache_ = VK_NULL_HANDLE;
     VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout graphics_layout_ = VK_NULL_HANDLE;
     size_t max_entries_ = 256;
 
     std::mutex mu_;
@@ -180,6 +222,11 @@ private:
                        std::pair<CachedComputePso, std::list<ShaderCacheKey>::iterator>,
                        ShaderCacheKeyHash>
         psos_;
+    std::list<ShaderCacheKey> gfx_lru_;
+    std::unordered_map<ShaderCacheKey,
+                       std::pair<CachedGraphicsPso, std::list<ShaderCacheKey>::iterator>,
+                       ShaderCacheKeyHash>
+        gfx_psos_;
 };
 
 class VulkanRuntime {
@@ -196,26 +243,41 @@ public:
                       vulkend_fault_cb_t fault_cb,
                       void *fault_user);
 
+    bool exec_graphics(const vulkend_graphics_pass_t *pass,
+                       vulkend_stats_t *stats,
+                       vulkend_fault_cb_t fault_cb,
+                       void *fault_user);
+
     int flush_cache2(uint32_t flush_flags);
     int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value, bool is_64bit);
 
     ShaderCache &shader_cache() { return shader_cache_; }
     bool has_bda() const { return has_bda_; }
+    bool has_dynamic_rendering() const { return has_dynamic_rendering_; }
     const VkDispatch &vk() const { return vk_; }
     VkDevice device() const { return device_; }
     VkQueue queue() const { return queue_; }
     VkCommandPool cmd_pool() const { return cmd_pool_; }
+    VkDescriptorPool desc_pool() const { return desc_pool_; }
+    VkDescriptorSetLayout gfx_set0_layout() const { return gfx_set0_layout_; }
+    VkDescriptorSetLayout gfx_set2_layout() const { return gfx_set2_layout_; }
+    VkPipelineLayout graphics_layout() const { return graphics_layout_; }
+    struct vulkend_mem *mem() const { return mem_; }
+    const vulkend_config_t &cfg() const { return cfg_; }
+    std::mutex &exec_mutex() { return exec_mu_; }
+
     uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags props) const {
         return find_mem_type(type_bits, props);
     }
+    bool submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val);
 
 private:
     bool load_icd(const char *override_path);
     bool create_device();
     bool init_arena(size_t bytes);
     bool init_compute_descriptors();
+    bool init_graphics_descriptors();
     uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags props) const;
-    bool submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val);
 
     vulkend_config_t cfg_{};
     struct vulkend_mem *mem_ = nullptr;
@@ -230,11 +292,15 @@ private:
     VkDescriptorSetLayout set0_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout set1_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout gfx_set0_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout gfx_set2_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout graphics_layout_ = VK_NULL_HANDLE;
     VkPipelineCache pipe_cache_ = VK_NULL_HANDLE;
     VkSemaphore timeline_sem_ = VK_NULL_HANDLE;
     uint64_t timeline_next_ = 1;
     bool has_bda_ = false;
     bool has_timeline_sem_ = false;
+    bool has_dynamic_rendering_ = false;
     FrameArena arena_{};
     ShaderCache shader_cache_{};
     std::mutex exec_mu_;

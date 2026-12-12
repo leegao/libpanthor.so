@@ -119,9 +119,14 @@ bool VulkanRuntime::create_device() {
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
+    VkPhysicalDeviceDynamicRenderingFeatures dr_feat{};
+    dr_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+    dr_feat.dynamicRendering = VK_TRUE;
+
     VkPhysicalDeviceTimelineSemaphoreFeatures ts_feat{};
     ts_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
     ts_feat.timelineSemaphore = VK_TRUE;
+    ts_feat.pNext = &dr_feat;
 
     VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat{};
     bda_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
@@ -137,13 +142,22 @@ bool VulkanRuntime::create_device() {
     if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) == VK_SUCCESS) {
         has_bda_ = true;
         has_timeline_sem_ = true;
+        has_dynamic_rendering_ = true;
     } else {
-        dci.pNext = nullptr;
-        if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) != VK_SUCCESS) {
-            return false;
+        ts_feat.pNext = nullptr;
+        if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) == VK_SUCCESS) {
+            has_bda_ = true;
+            has_timeline_sem_ = true;
+            has_dynamic_rendering_ = false;
+        } else {
+            dci.pNext = nullptr;
+            if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) != VK_SUCCESS) {
+                return false;
+            }
+            has_bda_ = false;
+            has_timeline_sem_ = false;
+            has_dynamic_rendering_ = false;
         }
-        has_bda_ = false;
-        has_timeline_sem_ = false;
     }
 
 #define LOAD_DEV(field, name) \
@@ -163,6 +177,14 @@ bool VulkanRuntime::create_device() {
     LOAD_DEV(map_mem, "vkMapMemory");
     LOAD_DEV(unmap_mem, "vkUnmapMemory");
     LOAD_DEV(get_buf_bda, "vkGetBufferDeviceAddress");
+    LOAD_DEV(create_image, "vkCreateImage");
+    LOAD_DEV(destroy_image, "vkDestroyImage");
+    LOAD_DEV(get_img_mem_req, "vkGetImageMemoryRequirements");
+    LOAD_DEV(bind_img_mem, "vkBindImageMemory");
+    LOAD_DEV(create_image_view, "vkCreateImageView");
+    LOAD_DEV(destroy_image_view, "vkDestroyImageView");
+    LOAD_DEV(create_sampler, "vkCreateSampler");
+    LOAD_DEV(destroy_sampler, "vkDestroySampler");
     LOAD_DEV(create_shader_module, "vkCreateShaderModule");
     LOAD_DEV(destroy_shader_module, "vkDestroyShaderModule");
     LOAD_DEV(create_desc_set_layout, "vkCreateDescriptorSetLayout");
@@ -172,6 +194,7 @@ bool VulkanRuntime::create_device() {
     LOAD_DEV(create_pipeline_cache, "vkCreatePipelineCache");
     LOAD_DEV(destroy_pipeline_cache, "vkDestroyPipelineCache");
     LOAD_DEV(create_compute_pipelines, "vkCreateComputePipelines");
+    LOAD_DEV(create_graphics_pipelines, "vkCreateGraphicsPipelines");
     LOAD_DEV(destroy_pipeline, "vkDestroyPipeline");
     LOAD_DEV(create_desc_pool, "vkCreateDescriptorPool");
     LOAD_DEV(destroy_desc_pool, "vkDestroyDescriptorPool");
@@ -181,6 +204,7 @@ bool VulkanRuntime::create_device() {
     LOAD_DEV(create_cmd_pool, "vkCreateCommandPool");
     LOAD_DEV(destroy_cmd_pool, "vkDestroyCommandPool");
     LOAD_DEV(alloc_cmd_bufs, "vkAllocateCommandBuffers");
+    LOAD_DEV(free_cmd_bufs, "vkFreeCommandBuffers");
     LOAD_DEV(begin_cmd_buf, "vkBeginCommandBuffer");
     LOAD_DEV(end_cmd_buf, "vkEndCommandBuffer");
     LOAD_DEV(reset_cmd_pool, "vkResetCommandPool");
@@ -188,6 +212,22 @@ bool VulkanRuntime::create_device() {
     LOAD_DEV(cmd_bind_desc_sets, "vkCmdBindDescriptorSets");
     LOAD_DEV(cmd_dispatch, "vkCmdDispatch");
     LOAD_DEV(cmd_pipeline_barrier, "vkCmdPipelineBarrier");
+    LOAD_DEV(cmd_copy_buf_to_img, "vkCmdCopyBufferToImage");
+    LOAD_DEV(cmd_copy_img_to_buf, "vkCmdCopyImageToBuffer");
+    LOAD_DEV(cmd_begin_rendering, "vkCmdBeginRendering");
+    if (!vk_.cmd_begin_rendering) {
+        LOAD_DEV(cmd_begin_rendering, "vkCmdBeginRenderingKHR");
+    }
+    LOAD_DEV(cmd_end_rendering, "vkCmdEndRendering");
+    if (!vk_.cmd_end_rendering) {
+        LOAD_DEV(cmd_end_rendering, "vkCmdEndRenderingKHR");
+    }
+    LOAD_DEV(cmd_set_viewport, "vkCmdSetViewport");
+    LOAD_DEV(cmd_set_scissor, "vkCmdSetScissor");
+    LOAD_DEV(cmd_bind_vertex_buffers, "vkCmdBindVertexBuffers");
+    LOAD_DEV(cmd_bind_index_buffer, "vkCmdBindIndexBuffer");
+    LOAD_DEV(cmd_draw, "vkCmdDraw");
+    LOAD_DEV(cmd_draw_indexed, "vkCmdDrawIndexed");
     LOAD_DEV(create_fence, "vkCreateFence");
     LOAD_DEV(destroy_fence, "vkDestroyFence");
     LOAD_DEV(wait_for_fences, "vkWaitForFences");
@@ -250,6 +290,7 @@ bool VulkanRuntime::init_arena(size_t bytes) {
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = cap;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (has_bda_) {
         bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -350,20 +391,78 @@ bool VulkanRuntime::init_compute_descriptors() {
         return false;
     }
 
-    VkDescriptorPoolSize pool_sizes[1] = {};
+    VkDescriptorPoolSize pool_sizes[3] = {};
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_sizes[0].descriptorCount = 64u * (3u + kMaxSrtSsboBindings);
+    pool_sizes[0].descriptorCount = 128u * (3u + kMaxSrtSsboBindings);
+    pool_sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    pool_sizes[1].descriptorCount = 128u * VULKEND_MAX_GFX_TEXTURES;
+    pool_sizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+    pool_sizes[2].descriptorCount = 128u * VULKEND_MAX_GFX_SAMPLERS;
 
     VkDescriptorPoolCreateInfo dp_ci{};
     dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dp_ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dp_ci.maxSets = 128u;
-    dp_ci.poolSizeCount = 1;
+    dp_ci.maxSets = 256u;
+    dp_ci.poolSizeCount = 3;
     dp_ci.pPoolSizes = pool_sizes;
     if (vk_.create_desc_pool(device_, &dp_ci, nullptr, &desc_pool_) != VK_SUCCESS) {
         return false;
     }
 
+    return true;
+}
+
+bool VulkanRuntime::init_graphics_descriptors() {
+    /*
+     * Graphics Set 0:
+     *   Binding 0 = Vertex FAU SSBO (up to 256 words, Pages 0..3)
+     *   Binding 1 = Fragment FAU SSBO (up to 256 words, Pages 0..3)
+     *   Binding 2 = Fault Feedback SSBO
+     */
+    VkDescriptorSetLayoutBinding s0[3] = {};
+    for (uint32_t i = 0; i < 3; ++i) {
+        s0[i].binding = i;
+        s0[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        s0[i].descriptorCount = 1;
+        s0[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo s0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    s0_ci.bindingCount = 3;
+    s0_ci.pBindings = s0;
+    if (vk_.create_desc_set_layout(device_, &s0_ci, nullptr, &gfx_set0_layout_) != VK_SUCCESS) {
+        return false;
+    }
+
+    /*
+     * Graphics Set 2 (Decoupled Mali Texture & Sampler Arrays):
+     *   Binding 0 = SAMPLED_IMAGE[VULKEND_MAX_GFX_TEXTURES]
+     *   Binding 1 = SAMPLER[VULKEND_MAX_GFX_SAMPLERS]
+     */
+    VkDescriptorSetLayoutBinding s2[2] = {};
+    s2[0].binding = 0;
+    s2[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    s2[0].descriptorCount = VULKEND_MAX_GFX_TEXTURES;
+    s2[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    s2[1].binding = 1;
+    s2[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    s2[1].descriptorCount = VULKEND_MAX_GFX_SAMPLERS;
+    s2[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    VkDescriptorSetLayoutCreateInfo s2_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    s2_ci.bindingCount = 2;
+    s2_ci.pBindings = s2;
+    if (vk_.create_desc_set_layout(device_, &s2_ci, nullptr, &gfx_set2_layout_) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkDescriptorSetLayout layouts[3] = {gfx_set0_layout_, set1_layout_, gfx_set2_layout_};
+    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl_ci.setLayoutCount = 3;
+    pl_ci.pSetLayouts = layouts;
+    if (vk_.create_pipeline_layout(device_, &pl_ci, nullptr, &graphics_layout_) != VK_SUCCESS) {
+        return false;
+    }
     return true;
 }
 
@@ -376,8 +475,9 @@ bool VulkanRuntime::init(const vulkend_config_t *cfg, struct vulkend_mem *mem) {
     if (!create_device()) return false;
     if (!init_arena(cfg->transient_arena_bytes)) return false;
     if (!init_compute_descriptors()) return false;
+    if (!init_graphics_descriptors()) return false;
 
-    shader_cache_.init(&vk_, device_, pipe_cache_, compute_layout_, 256u);
+    shader_cache_.init(&vk_, device_, pipe_cache_, compute_layout_, graphics_layout_, 256u);
     return true;
 }
 
@@ -395,6 +495,9 @@ void VulkanRuntime::destroy() {
     if (arena_.slab_mem != VK_NULL_HANDLE) vk_.free_mem(device_, arena_.slab_mem, nullptr);
     if (timeline_sem_ != VK_NULL_HANDLE) vk_.destroy_semaphore(device_, timeline_sem_, nullptr);
     if (desc_pool_ != VK_NULL_HANDLE) vk_.destroy_desc_pool(device_, desc_pool_, nullptr);
+    if (graphics_layout_ != VK_NULL_HANDLE) vk_.destroy_pipeline_layout(device_, graphics_layout_, nullptr);
+    if (gfx_set2_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, gfx_set2_layout_, nullptr);
+    if (gfx_set0_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, gfx_set0_layout_, nullptr);
     if (compute_layout_ != VK_NULL_HANDLE) vk_.destroy_pipeline_layout(device_, compute_layout_, nullptr);
     if (set0_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, set0_layout_, nullptr);
     if (set1_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, set1_layout_, nullptr);

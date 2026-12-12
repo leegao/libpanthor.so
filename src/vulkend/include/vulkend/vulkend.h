@@ -2,6 +2,7 @@
 #define VULKEND_H
 
 #include "vulkend_faults.h"
+#include "vulkend_graphics.h"
 #include "vulkend_mem.h"
 #include "vulkend_shader_provider.h"
 
@@ -36,6 +37,7 @@ typedef struct vulkend_config {
 typedef struct vulkend_stats {
     uint64_t compute_dispatches;
     uint64_t compute_indirect_dispatches;
+    uint64_t graphics_draws;
     uint64_t pso_cache_hits;
     uint64_t pso_cache_misses;
     uint64_t shader_module_hits;

@@ -6,12 +6,14 @@
 namespace vulkend::rt {
 
 void ShaderCache::init(const VkDispatch *vk, VkDevice dev, VkPipelineCache pipe_cache,
-                       VkPipelineLayout compute_layout, size_t max_entries) {
+                       VkPipelineLayout compute_layout, VkPipelineLayout graphics_layout,
+                       size_t max_entries) {
     std::lock_guard<std::mutex> lock(mu_);
     vk_ = vk;
     dev_ = dev;
     pipe_cache_ = pipe_cache;
     compute_layout_ = compute_layout;
+    graphics_layout_ = graphics_layout;
     max_entries_ = max_entries ? max_entries : 256u;
 }
 
@@ -26,9 +28,22 @@ void ShaderCache::destroy() {
                 vk_->destroy_shader_module(dev_, kv.second.first.module, nullptr);
             }
         }
+        for (auto &kv : gfx_psos_) {
+            if (kv.second.first.pipeline != VK_NULL_HANDLE) {
+                vk_->destroy_pipeline(dev_, kv.second.first.pipeline, nullptr);
+            }
+            if (kv.second.first.vs_module != VK_NULL_HANDLE) {
+                vk_->destroy_shader_module(dev_, kv.second.first.vs_module, nullptr);
+            }
+            if (kv.second.first.fs_module != VK_NULL_HANDLE) {
+                vk_->destroy_shader_module(dev_, kv.second.first.fs_module, nullptr);
+            }
+        }
     }
     psos_.clear();
     lru_.clear();
+    gfx_psos_.clear();
+    gfx_lru_.clear();
     providers_.clear();
     spirv_overrides_.clear();
 }
@@ -61,33 +76,11 @@ bool ShaderCache::find_spirv_override(uint64_t code_hash, std::vector<uint32_t> 
     return true;
 }
 
-bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
-                                        uint64_t state_hash,
-                                        CachedComputePso *out_pso,
-                                        vulkend_stats_t *stats,
+bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
+                                        VkShaderModule *out_mod,
+                                        vulkend_spirv_output_t *out_meta,
                                         bool *out_illegal_encoding) {
-    if (!req || !out_pso || !vk_ || dev_ == VK_NULL_HANDLE) return false;
-    if (out_illegal_encoding) *out_illegal_encoding = false;
-
-    ShaderCacheKey key{static_cast<uint32_t>(req->stage), req->code_hash, state_hash};
-    std::lock_guard<std::mutex> lock(mu_);
-
-    auto it = psos_.find(key);
-    if (it != psos_.end()) {
-        lru_.splice(lru_.begin(), lru_, it->second.second);
-        *out_pso = it->second.first;
-        if (stats) {
-            stats->pso_cache_hits++;
-            stats->shader_module_hits++;
-        }
-        return true;
-    }
-
-    if (stats) {
-        stats->pso_cache_misses++;
-        stats->shader_module_misses++;
-    }
-
+    if (!req || !out_mod) return false;
     std::vector<uint32_t> local_spirv;
     vulkend_spirv_output_t spirv_out{};
     const RegisteredProvider *used_provider = nullptr;
@@ -130,11 +123,11 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     VkShaderModule mod = VK_NULL_HANDLE;
     VkResult vr = vk_->create_shader_module(dev_, &sm_ci, nullptr, &mod);
 
-    CachedComputePso pso{};
-    pso.used_fau_words = spirv_out.used_fau_words;
-    pso.used_ssbo_mask = spirv_out.used_ssbo_mask;
-    pso.uses_bda = spirv_out.uses_bda;
-    pso.uses_wls = spirv_out.uses_wls;
+    if (out_meta) {
+        *out_meta = spirv_out;
+        out_meta->words = nullptr;
+        out_meta->word_count = 0;
+    }
 
     if (used_provider && used_provider->ops.free_spirv) {
         used_provider->ops.free_spirv(used_provider->ctx, &spirv_out);
@@ -143,6 +136,48 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     if (vr != VK_SUCCESS || mod == VK_NULL_HANDLE) {
         return false;
     }
+    *out_mod = mod;
+    return true;
+}
+
+bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
+                                        uint64_t state_hash,
+                                        CachedComputePso *out_pso,
+                                        vulkend_stats_t *stats,
+                                        bool *out_illegal_encoding) {
+    if (!req || !out_pso || !vk_ || dev_ == VK_NULL_HANDLE) return false;
+    if (out_illegal_encoding) *out_illegal_encoding = false;
+
+    ShaderCacheKey key{static_cast<uint32_t>(req->stage), req->code_hash, state_hash};
+    std::lock_guard<std::mutex> lock(mu_);
+
+    auto it = psos_.find(key);
+    if (it != psos_.end()) {
+        lru_.splice(lru_.begin(), lru_, it->second.second);
+        *out_pso = it->second.first;
+        if (stats) {
+            stats->pso_cache_hits++;
+            stats->shader_module_hits++;
+        }
+        return true;
+    }
+
+    if (stats) {
+        stats->pso_cache_misses++;
+        stats->shader_module_misses++;
+    }
+
+    VkShaderModule mod = VK_NULL_HANDLE;
+    vulkend_spirv_output_t meta{};
+    if (!resolve_shader_module(req, &mod, &meta, out_illegal_encoding)) {
+        return false;
+    }
+
+    CachedComputePso pso{};
+    pso.used_fau_words = meta.used_fau_words;
+    pso.used_ssbo_mask = meta.used_ssbo_mask;
+    pso.uses_bda = meta.uses_bda;
+    pso.uses_wls = meta.uses_wls;
 
     VkPipelineShaderStageCreateInfo stage_ci{};
     stage_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -156,7 +191,7 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     pipe_ci.layout = compute_layout_;
 
     VkPipeline pipe = VK_NULL_HANDLE;
-    vr = vk_->create_compute_pipelines(dev_, pipe_cache_, 1, &pipe_ci, nullptr, &pipe);
+    VkResult vr = vk_->create_compute_pipelines(dev_, pipe_cache_, 1, &pipe_ci, nullptr, &pipe);
     if (vr != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
         vk_->destroy_shader_module(dev_, mod, nullptr);
         return false;
@@ -182,6 +217,99 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
 
     lru_.push_front(key);
     psos_[key] = {pso, lru_.begin()};
+    *out_pso = pso;
+    return true;
+}
+
+bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
+                                         const vulkend_shader_request_t *fs_req,
+                                         uint64_t state_hash,
+                                         const VkGraphicsPipelineCreateInfo *pipe_ci_template,
+                                         CachedGraphicsPso *out_pso,
+                                         vulkend_stats_t *stats,
+                                         bool *out_illegal_encoding) {
+    if (!vs_req || !fs_req || !pipe_ci_template || !out_pso || !vk_ ||
+        dev_ == VK_NULL_HANDLE || !vk_->create_graphics_pipelines) {
+        return false;
+    }
+    if (out_illegal_encoding) *out_illegal_encoding = false;
+
+    uint64_t combined_hash = vs_req->code_hash ^ (fs_req->code_hash * 0x9e3779b97f4a7c15ULL);
+    ShaderCacheKey key{static_cast<uint32_t>(VULKEND_STAGE_FRAGMENT), combined_hash, state_hash};
+    std::lock_guard<std::mutex> lock(mu_);
+
+    auto it = gfx_psos_.find(key);
+    if (it != gfx_psos_.end()) {
+        gfx_lru_.splice(gfx_lru_.begin(), gfx_lru_, it->second.second);
+        *out_pso = it->second.first;
+        if (stats) {
+            stats->pso_cache_hits++;
+            stats->shader_module_hits += 2;
+        }
+        return true;
+    }
+
+    if (stats) {
+        stats->pso_cache_misses++;
+        stats->shader_module_misses += 2;
+    }
+
+    VkShaderModule vs_mod = VK_NULL_HANDLE;
+    VkShaderModule fs_mod = VK_NULL_HANDLE;
+    if (!resolve_shader_module(vs_req, &vs_mod, nullptr, out_illegal_encoding)) {
+        return false;
+    }
+    if (!resolve_shader_module(fs_req, &fs_mod, nullptr, out_illegal_encoding)) {
+        vk_->destroy_shader_module(dev_, vs_mod, nullptr);
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2] = {};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs_mod;
+    stages[0].pName = "main";
+
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs_mod;
+    stages[1].pName = "main";
+
+    VkGraphicsPipelineCreateInfo pipe_ci = *pipe_ci_template;
+    pipe_ci.stageCount = 2;
+    pipe_ci.pStages = stages;
+    pipe_ci.layout = graphics_layout_;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkResult vr = vk_->create_graphics_pipelines(dev_, pipe_cache_, 1, &pipe_ci, nullptr, &pipe);
+    if (vr != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
+        vk_->destroy_shader_module(dev_, vs_mod, nullptr);
+        vk_->destroy_shader_module(dev_, fs_mod, nullptr);
+        return false;
+    }
+
+    CachedGraphicsPso pso{vs_mod, fs_mod, pipe};
+
+    if (gfx_psos_.size() >= max_entries_ && !gfx_lru_.empty()) {
+        ShaderCacheKey victim = gfx_lru_.back();
+        gfx_lru_.pop_back();
+        auto vit = gfx_psos_.find(victim);
+        if (vit != gfx_psos_.end()) {
+            if (vit->second.first.pipeline != VK_NULL_HANDLE) {
+                vk_->destroy_pipeline(dev_, vit->second.first.pipeline, nullptr);
+            }
+            if (vit->second.first.vs_module != VK_NULL_HANDLE) {
+                vk_->destroy_shader_module(dev_, vit->second.first.vs_module, nullptr);
+            }
+            if (vit->second.first.fs_module != VK_NULL_HANDLE) {
+                vk_->destroy_shader_module(dev_, vit->second.first.fs_module, nullptr);
+            }
+            gfx_psos_.erase(vit);
+        }
+    }
+
+    gfx_lru_.push_front(key);
+    gfx_psos_[key] = {pso, gfx_lru_.begin()};
     *out_pso = pso;
     return true;
 }

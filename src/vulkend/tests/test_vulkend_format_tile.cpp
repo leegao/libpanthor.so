@@ -2,39 +2,47 @@
 #include "vulkend/vulkend_format_tile.h"
 #include "vulkend_runtime_internal.h"
 
-#include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
+#define CHECK(expr)                                                                        \
+    do {                                                                                   \
+        if (!(expr)) {                                                                     \
+            std::fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #expr);\
+            std::abort();                                                                  \
+        }                                                                                  \
+    } while (0)
+
 static void test_mali_format_table() {
     size_t n = vulkend_supported_format_count();
-    assert(n >= 100u);
+    CHECK(n >= 100u);
 
     vulkend_format_info_t info{};
-    assert(vulkend_lookup_mali_format(187, false, &info) == VULKEND_FAULT_NONE);
-    assert(info.vk_format == VK_FORMAT_R8G8B8A8_UNORM && info.bytes_per_block == 4);
+    CHECK(vulkend_lookup_mali_format(187, false, &info) == VULKEND_FAULT_NONE);
+    CHECK(info.vk_format == VK_FORMAT_R8G8B8A8_UNORM && info.bytes_per_block == 4);
 
-    assert(vulkend_lookup_mali_format(187, true, &info) == VULKEND_FAULT_NONE);
-    assert(info.vk_format == VK_FORMAT_R8G8B8A8_SRGB && info.is_srgb);
+    CHECK(vulkend_lookup_mali_format(187, true, &info) == VULKEND_FAULT_NONE);
+    CHECK(info.vk_format == VK_FORMAT_R8G8B8A8_SRGB && info.is_srgb);
 
-    assert(vulkend_lookup_mali_format(76, false, &info) == VULKEND_FAULT_NONE);
-    assert(info.vk_format == VK_FORMAT_D32_SFLOAT && info.is_depth && !info.is_stencil);
+    CHECK(vulkend_lookup_mali_format(76, false, &info) == VULKEND_FAULT_NONE);
+    CHECK(info.vk_format == VK_FORMAT_D32_SFLOAT && info.is_depth && !info.is_stencil);
 
-    assert(vulkend_lookup_mali_format(78, false, &info) == VULKEND_FAULT_NONE);
-    assert(info.vk_format == VK_FORMAT_D24_UNORM_S8_UINT && info.is_depth && info.is_stencil);
+    CHECK(vulkend_lookup_mali_format(78, false, &info) == VULKEND_FAULT_NONE);
+    CHECK(info.vk_format == VK_FORMAT_D24_UNORM_S8_UINT && info.is_depth && info.is_stencil);
 
-    assert(vulkend_lookup_mali_format(22, true, &info) == VULKEND_FAULT_NONE);
-    assert(info.vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK && info.is_compressed);
+    CHECK(vulkend_lookup_mali_format(22, true, &info) == VULKEND_FAULT_NONE);
+    CHECK(info.vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK && info.is_compressed);
 
-    assert(vulkend_lookup_mali_format(191, false, &info) == VULKEND_FAULT_NONE);
-    assert(info.vk_format == VK_FORMAT_R32G32B32A32_SFLOAT && info.bytes_per_block == 16);
+    CHECK(vulkend_lookup_mali_format(191, false, &info) == VULKEND_FAULT_NONE);
+    CHECK(info.vk_format == VK_FORMAT_R32G32B32A32_SFLOAT && info.bytes_per_block == 16);
 
     // Zero silent RGBA8 fallback: unknown/reserved codes must trap with VULKEND_FAULT_DATA_INVALID
-    assert(vulkend_lookup_mali_format(0, false, &info) == VULKEND_FAULT_DATA_INVALID);
-    assert(vulkend_lookup_mali_format(999, false, &info) == VULKEND_FAULT_DATA_INVALID);
-    assert(vulkend_lookup_mali_format(167, true, &info) == VULKEND_FAULT_DATA_INVALID);
+    CHECK(vulkend_lookup_mali_format(0, false, &info) == VULKEND_FAULT_DATA_INVALID);
+    CHECK(vulkend_lookup_mali_format(999, false, &info) == VULKEND_FAULT_DATA_INVALID);
+    CHECK(vulkend_lookup_mali_format(167, true, &info) == VULKEND_FAULT_DATA_INVALID);
 
     std::printf("  [OK] Mali format table: %zu distinct hardware codes + sRGB + 0 silent fallback\n", n);
 }
@@ -44,7 +52,7 @@ static void test_morton_all_bpps_and_non_pot() {
     for (uint32_t y = 0; y < 16; ++y) {
         for (uint32_t x = 0; x < 16; ++x) {
             uint32_t idx = vulkend_morton_16x16_index(x, y);
-            assert(idx < 256 && !seen[idx]);
+            CHECK(idx < 256 && !seen[idx]);
             seen[idx] = true;
         }
     }
@@ -68,17 +76,17 @@ static void test_morton_all_bpps_and_non_pot() {
                     }
                 }
             }
-            assert(vulkend_morton_retile(linear_in.data(), linear_in.size(),
-                                         tiled.data(), tiled.size(), w, h, bpp, stride) == VULKEND_FAULT_NONE);
-            assert(vulkend_morton_detile(tiled.data(), tiled.size(),
-                                         linear_out.data(), linear_out.size(), w, h, bpp, stride) == VULKEND_FAULT_NONE);
-            assert(linear_in == linear_out);
+            CHECK(vulkend_morton_retile(linear_in.data(), linear_in.size(),
+                                        tiled.data(), tiled.size(), w, h, bpp, stride) == VULKEND_FAULT_NONE);
+            CHECK(vulkend_morton_detile(tiled.data(), tiled.size(),
+                                        linear_out.data(), linear_out.size(), w, h, bpp, stride) == VULKEND_FAULT_NONE);
+            CHECK(linear_in == linear_out);
         }
     }
 
     uint8_t buf[64] = {};
-    assert(vulkend_morton_detile(buf, sizeof(buf), buf, sizeof(buf), 16, 16, 3, 48) == VULKEND_FAULT_DATA_INVALID);
-    assert(vulkend_morton_detile(buf, 16, buf, sizeof(buf), 16, 16, 4, 64) == VULKEND_FAULT_DATA_INVALID);
+    CHECK(vulkend_morton_detile(buf, sizeof(buf), buf, sizeof(buf), 16, 16, 3, 48) == VULKEND_FAULT_DATA_INVALID);
+    CHECK(vulkend_morton_detile(buf, 16, buf, sizeof(buf), 16, 16, 4, 64) == VULKEND_FAULT_DATA_INVALID);
     std::printf("  [OK] Morton 16x16 U-interleaved round-trips across 1/2/4/8/16 Bpp & non-PoT strides\n");
 }
 
@@ -107,31 +115,31 @@ static void test_afbc_and_afrc() {
             }
         }
         size_t hdr_b = 0, body_off = 0, total_b = 0;
-        assert(vulkend_afbc_calc_layout(&cfg, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE);
+        CHECK(vulkend_afbc_calc_layout(&cfg, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE);
         std::vector<uint8_t> afbc(total_b, 0);
         std::vector<uint8_t> dst(src.size(), 0);
-        assert(vulkend_afbc_encode(&cfg, src.data(), stride, afbc.data(), afbc.size()) == VULKEND_FAULT_NONE);
-        assert(vulkend_afbc_decode(&cfg, afbc.data(), afbc.size(), dst.data(), stride) == VULKEND_FAULT_NONE);
-        assert(src == dst);
+        CHECK(vulkend_afbc_encode(&cfg, src.data(), stride, afbc.data(), afbc.size()) == VULKEND_FAULT_NONE);
+        CHECK(vulkend_afbc_decode(&cfg, afbc.data(), afbc.size(), dst.data(), stride) == VULKEND_FAULT_NONE);
+        CHECK(src == dst);
 
         // Corrupt header test -> must trap with VULKEND_FAULT_DATA_INVALID
         uint32_t bad_off = static_cast<uint32_t>(afbc.size() + 4096u);
         std::memcpy(afbc.data(), &bad_off, 4);
         afbc[4] = 1;
-        assert(vulkend_afbc_decode(&cfg, afbc.data(), afbc.size(), dst.data(), stride) == VULKEND_FAULT_DATA_INVALID);
+        CHECK(vulkend_afbc_decode(&cfg, afbc.data(), afbc.size(), dst.data(), stride) == VULKEND_FAULT_DATA_INVALID);
     }
 
     vulkend_afrc_desc_t afrc_desc{32, 32, 3 /*R8G8B8A8_SCAN*/, VULKEND_AFRC_BS_32};
     uint32_t cu_b = 0, tx = 0, ty = 0;
     size_t req = 0;
-    assert(vulkend_afrc_calc_layout(&afrc_desc, &cu_b, &tx, &ty, &req) == VULKEND_FAULT_NONE);
-    assert(cu_b == 32 && tx == 8 && ty == 8 && req == 2048);
+    CHECK(vulkend_afrc_calc_layout(&afrc_desc, &cu_b, &tx, &ty, &req) == VULKEND_FAULT_NONE);
+    CHECK(cu_b == 32 && tx == 8 && ty == 8 && req == 2048);
     std::vector<uint8_t> afrc_buf(req, 0);
     afrc_buf[0] = 0xAA; afrc_buf[1] = 0xBB; afrc_buf[2] = 0xCC; afrc_buf[3] = 0xDD;
     std::vector<uint8_t> afrc_out(32 * 32 * 4, 0);
-    assert(vulkend_afrc_decode(&afrc_desc, afrc_buf.data(), afrc_buf.size(), afrc_out.data(), 32 * 4) == VULKEND_FAULT_NONE);
-    assert(afrc_out[0] == 0xAA && afrc_out[1] == 0xBB && afrc_out[2] == 0xCC && afrc_out[3] == 0xDD);
-    assert(vulkend_afrc_decode(&afrc_desc, afrc_buf.data(), 16, afrc_out.data(), 32 * 4) == VULKEND_FAULT_DATA_INVALID);
+    CHECK(vulkend_afrc_decode(&afrc_desc, afrc_buf.data(), afrc_buf.size(), afrc_out.data(), 32 * 4) == VULKEND_FAULT_NONE);
+    CHECK(afrc_out[0] == 0xAA && afrc_out[1] == 0xBB && afrc_out[2] == 0xCC && afrc_out[3] == 0xDD);
+    CHECK(vulkend_afrc_decode(&afrc_desc, afrc_buf.data(), 16, afrc_out.data(), 32 * 4) == VULKEND_FAULT_DATA_INVALID);
 
     std::printf("  [OK] AFBC v1.0-v1.3 (solid/uncomp/YTR/tiled/corrupt-trap) & AFRC verified\n");
 }
@@ -153,7 +161,7 @@ static void test_lavapipe_image_roundtrip() {
     auto pCopyBufToImg = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(vk.get_dev_proc(dev, "vkCmdCopyBufferToImage"));
     auto pCopyImgToBuf = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(vk.get_dev_proc(dev, "vkCmdCopyImageToBuffer"));
     auto pFreeCmdBufs = reinterpret_cast<PFN_vkFreeCommandBuffers>(vk.get_dev_proc(dev, "vkFreeCommandBuffers"));
-    assert(pCreateImage && pDestroyImage && pGetImgMemReq && pBindImgMem && pCopyBufToImg && pCopyImgToBuf);
+    CHECK(pCreateImage && pDestroyImage && pGetImgMemReq && pBindImgMem && pCopyBufToImg && pCopyImgToBuf);
 
     const uint32_t W = 32, H = 32, BPP = 4;
     const size_t img_bytes = W * H * BPP;
@@ -168,41 +176,41 @@ static void test_lavapipe_image_roundtrip() {
         }
     }
     std::vector<uint8_t> mali_tiled(img_bytes, 0);
-    assert(vulkend_morton_retile(linear_ref.data(), img_bytes, mali_tiled.data(), img_bytes, W, H, BPP, W * BPP) == VULKEND_FAULT_NONE);
+    CHECK(vulkend_morton_retile(linear_ref.data(), img_bytes, mali_tiled.data(), img_bytes, W, H, BPP, W * BPP) == VULKEND_FAULT_NONE);
     std::vector<uint8_t> upload_linear(img_bytes, 0);
-    assert(vulkend_morton_detile(mali_tiled.data(), img_bytes, upload_linear.data(), img_bytes, W, H, BPP, W * BPP) == VULKEND_FAULT_NONE);
+    CHECK(vulkend_morton_detile(mali_tiled.data(), img_bytes, upload_linear.data(), img_bytes, W, H, BPP, W * BPP) == VULKEND_FAULT_NONE);
 
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = img_bytes;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer src_buf = VK_NULL_HANDLE, dst_buf = VK_NULL_HANDLE;
-    assert(vk.create_buffer(dev, &bci, nullptr, &src_buf) == VK_SUCCESS);
-    assert(vk.create_buffer(dev, &bci, nullptr, &dst_buf) == VK_SUCCESS);
+    CHECK(vk.create_buffer(dev, &bci, nullptr, &src_buf) == VK_SUCCESS);
+    CHECK(vk.create_buffer(dev, &bci, nullptr, &dst_buf) == VK_SUCCESS);
 
     VkMemoryRequirements breq{};
     vk.get_buf_mem_req(dev, src_buf, &breq);
     uint32_t mem_idx = rt.find_memory_type(
         breq.memoryTypeBits,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    assert(mem_idx != UINT32_MAX);
+    CHECK(mem_idx != UINT32_MAX);
 
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = breq.size;
     mai.memoryTypeIndex = mem_idx;
     VkDeviceMemory src_mem = VK_NULL_HANDLE, dst_mem = VK_NULL_HANDLE;
-    assert(vk.alloc_mem(dev, &mai, nullptr, &src_mem) == VK_SUCCESS);
-    assert(vk.alloc_mem(dev, &mai, nullptr, &dst_mem) == VK_SUCCESS);
-    assert(vk.bind_buf_mem(dev, src_buf, src_mem, 0) == VK_SUCCESS);
-    assert(vk.bind_buf_mem(dev, dst_buf, dst_mem, 0) == VK_SUCCESS);
+    CHECK(vk.alloc_mem(dev, &mai, nullptr, &src_mem) == VK_SUCCESS);
+    CHECK(vk.alloc_mem(dev, &mai, nullptr, &dst_mem) == VK_SUCCESS);
+    CHECK(vk.bind_buf_mem(dev, src_buf, src_mem, 0) == VK_SUCCESS);
+    CHECK(vk.bind_buf_mem(dev, dst_buf, dst_mem, 0) == VK_SUCCESS);
 
     void *mapped = nullptr;
-    assert(vk.map_mem(dev, src_mem, 0, img_bytes, 0, &mapped) == VK_SUCCESS);
+    CHECK(vk.map_mem(dev, src_mem, 0, img_bytes, 0, &mapped) == VK_SUCCESS);
     std::memcpy(mapped, upload_linear.data(), img_bytes);
     vk.unmap_mem(dev, src_mem);
 
     vulkend_format_info_t fmt{};
-    assert(vulkend_lookup_mali_format(187 /*RGBA8_UNORM*/, false, &fmt) == VULKEND_FAULT_NONE);
+    CHECK(vulkend_lookup_mali_format(187 /*RGBA8_UNORM*/, false, &fmt) == VULKEND_FAULT_NONE);
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = fmt.vk_format;
@@ -214,7 +222,7 @@ static void test_lavapipe_image_roundtrip() {
     ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage img = VK_NULL_HANDLE;
-    assert(pCreateImage(dev, &ici, nullptr, &img) == VK_SUCCESS);
+    CHECK(pCreateImage(dev, &ici, nullptr, &img) == VK_SUCCESS);
 
     VkMemoryRequirements ireq{};
     pGetImgMemReq(dev, img, &ireq);
@@ -224,19 +232,19 @@ static void test_lavapipe_image_roundtrip() {
     imai.allocationSize = ireq.size;
     imai.memoryTypeIndex = imem_idx;
     VkDeviceMemory img_mem = VK_NULL_HANDLE;
-    assert(vk.alloc_mem(dev, &imai, nullptr, &img_mem) == VK_SUCCESS);
-    assert(pBindImgMem(dev, img, img_mem, 0) == VK_SUCCESS);
+    CHECK(vk.alloc_mem(dev, &imai, nullptr, &img_mem) == VK_SUCCESS);
+    CHECK(pBindImgMem(dev, img, img_mem, 0) == VK_SUCCESS);
 
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cbai.commandPool = rt.cmd_pool();
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    assert(vk.alloc_cmd_bufs(dev, &cbai, &cmd) == VK_SUCCESS);
+    CHECK(vk.alloc_cmd_bufs(dev, &cbai, &cmd) == VK_SUCCESS);
 
     VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    assert(vk.begin_cmd_buf(cmd, &cbi) == VK_SUCCESS);
+    CHECK(vk.begin_cmd_buf(cmd, &cbi) == VK_SUCCESS);
 
     VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -263,22 +271,22 @@ static void test_lavapipe_image_roundtrip() {
                             0, 0, nullptr, 0, nullptr, 1, &b2);
 
     pCopyImgToBuf(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buf, 1, &region);
-    assert(vk.end_cmd_buf(cmd) == VK_SUCCESS);
+    CHECK(vk.end_cmd_buf(cmd) == VK_SUCCESS);
 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    assert(vk.queue_submit(rt.queue(), 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
-    assert(vk.queue_wait_idle(rt.queue()) == VK_SUCCESS);
+    CHECK(vk.queue_submit(rt.queue(), 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+    CHECK(vk.queue_wait_idle(rt.queue()) == VK_SUCCESS);
 
     std::vector<uint8_t> readback_linear(img_bytes, 0);
-    assert(vk.map_mem(dev, dst_mem, 0, img_bytes, 0, &mapped) == VK_SUCCESS);
+    CHECK(vk.map_mem(dev, dst_mem, 0, img_bytes, 0, &mapped) == VK_SUCCESS);
     std::memcpy(readback_linear.data(), mapped, img_bytes);
     vk.unmap_mem(dev, dst_mem);
 
     std::vector<uint8_t> readback_tiled(img_bytes, 0);
-    assert(vulkend_morton_retile(readback_linear.data(), img_bytes, readback_tiled.data(), img_bytes, W, H, BPP, W * BPP) == VULKEND_FAULT_NONE);
-    assert(readback_tiled == mali_tiled);
+    CHECK(vulkend_morton_retile(readback_linear.data(), img_bytes, readback_tiled.data(), img_bytes, W, H, BPP, W * BPP) == VULKEND_FAULT_NONE);
+    CHECK(readback_tiled == mali_tiled);
 
     if (pFreeCmdBufs) pFreeCmdBufs(dev, rt.cmd_pool(), 1, &cmd);
     pDestroyImage(dev, img, nullptr);
@@ -292,7 +300,10 @@ static void test_lavapipe_image_roundtrip() {
 }
 
 static void test_ddk_vkcube_rt_capture() {
-    const char *path = "/working_dir/c_26737e68cf4ae517/artifacts/valhall2vulkan_ref/tests/data/vkcube_frame1/rt_color_after.bin";
+    const char *path = std::getenv("VULKEND_VKCUBE_RT_PATH");
+    if (!path || !path[0]) {
+        path = "/working_dir/c_1f0585a02792a494/artifacts/valhall2vulkan_ref/tests/data/vkcube_frame1/rt_color_after.bin";
+    }
     FILE *f = std::fopen(path, "rb");
     if (!f) {
         std::printf("  [SKIP] vkcube_frame1/rt_color_after.bin not present\n");
@@ -301,17 +312,17 @@ static void test_ddk_vkcube_rt_capture() {
     std::fseek(f, 0, SEEK_END);
     long sz = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
-    assert(sz >= 512 * 352 * 4);
+    CHECK(sz >= 512 * 352 * 4);
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    assert(std::fread(buf.data(), 1, buf.size(), f) == buf.size());
+    CHECK(std::fread(buf.data(), 1, buf.size(), f) == buf.size());
     std::fclose(f);
 
     const uint32_t W = 512, H = 352, BPP = 4;
     const size_t bytes = W * H * BPP;
     std::vector<uint8_t> linear(bytes), retiled(bytes);
-    assert(vulkend_morton_detile(buf.data(), bytes, linear.data(), bytes, W, H, BPP, W * BPP) == VULKEND_FAULT_NONE);
-    assert(vulkend_morton_retile(linear.data(), bytes, retiled.data(), bytes, W, H, BPP, W * BPP) == VULKEND_FAULT_NONE);
-    assert(std::memcmp(buf.data(), retiled.data(), bytes) == 0);
+    CHECK(vulkend_morton_detile(buf.data(), bytes, linear.data(), bytes, W, H, BPP, W * BPP) == VULKEND_FAULT_NONE);
+    CHECK(vulkend_morton_retile(linear.data(), bytes, retiled.data(), bytes, W, H, BPP, W * BPP) == VULKEND_FAULT_NONE);
+    CHECK(std::memcmp(buf.data(), retiled.data(), bytes) == 0);
     std::printf("  [OK] DDK r54p3 vkcube_frame1/rt_color_after.bin (%ld B) Morton round-trip bit-exact\n", sz);
 }
 

@@ -5,6 +5,9 @@ add_library(nterp STATIC
     src/nterp_warp.cpp
     src/nterp_softfloat.cpp
     src/nterp_alu.cpp
+    src/nterp_control_flow.cpp
+    src/nterp_scoreboard.cpp
+    src/nterp_mem.cpp
 )
 
 set_target_properties(nterp PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
@@ -32,6 +35,7 @@ add_test(
 # Task N1: Zero-allocation decoder & harvested v10/v11/v12 corpus + negative fault tests
 add_executable(test_nterp_decode tests/test_nterp_decode.cpp)
 set_target_properties(test_nterp_decode PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_nterp_decode PRIVATE -UNDEBUG)
 target_include_directories(test_nterp_decode PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/generated"
@@ -45,6 +49,7 @@ add_test(NAME test_nterp_decode COMMAND test_nterp_decode)
 # Task N2: 16/32-lane warp state & Stage A/C unit suite
 add_executable(test_nterp_stage_ac tests/test_nterp_stage_ac.cpp)
 set_target_properties(test_nterp_stage_ac PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_nterp_stage_ac PRIVATE -UNDEBUG)
 target_include_directories(test_nterp_stage_ac PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/generated"
@@ -55,9 +60,32 @@ add_test(NAME test_nterp_stage_ac COMMAND test_nterp_stage_ac)
 # Task N3: Bit-exact soft-float (_mali_*_sf32) & SWAR/SFU ALU boundary matrix
 add_executable(test_nterp_softfloat_alu tests/test_nterp_softfloat_alu.cpp)
 set_target_properties(test_nterp_softfloat_alu PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_nterp_softfloat_alu PRIVATE -UNDEBUG)
 target_include_directories(test_nterp_softfloat_alu PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/generated"
 )
 target_link_libraries(test_nterp_softfloat_alu PRIVATE nterp)
 add_test(NAME test_nterp_softfloat_alu COMMAND test_nterp_softfloat_alu)
+
+# Task N4: Divergent CFG reconvergence, 2x2 quad DISCARD, CLPER, WMASK, BARRIER, KABOOM
+add_executable(test_nterp_control_flow tests/test_nterp_control_flow.cpp)
+set_target_properties(test_nterp_control_flow PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_nterp_control_flow PRIVATE -UNDEBUG)
+target_include_directories(test_nterp_control_flow PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+)
+target_link_libraries(test_nterp_control_flow PRIVATE nterp)
+add_test(NAME test_nterp_control_flow COMMAND test_nterp_control_flow)
+
+# Task N5: LPAE memory, LOAD/STORE i8..i128, LD/ST_CHECKED, ATOM/ACMPXCHG, WLS/TLS, 8-slot scoreboard
+add_executable(test_nterp_mem_scoreboard tests/test_nterp_mem_scoreboard.cpp)
+set_target_properties(test_nterp_mem_scoreboard PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_nterp_mem_scoreboard PRIVATE -UNDEBUG)
+target_include_directories(test_nterp_mem_scoreboard PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+)
+target_link_libraries(test_nterp_mem_scoreboard PRIVATE nterp)
+add_test(NAME test_nterp_mem_scoreboard COMMAND test_nterp_mem_scoreboard)

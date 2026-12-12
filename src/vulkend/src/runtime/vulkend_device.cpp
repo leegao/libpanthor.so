@@ -94,6 +94,16 @@ int vulkend_exec_cs_compute(struct vulkend_device *dev,
     return dev->runtime.exec_compute(job, &dev->stats, on_fault_trampoline, dev) ? 0 : -1;
 }
 
+int vulkend_exec_graphics(struct vulkend_device *dev,
+                          const vulkend_graphics_pass_t *pass) {
+    if (!dev || !pass) return -1;
+    bool ok = dev->runtime.exec_graphics(pass, &dev->stats, on_fault_trampoline, dev);
+    if (ok) {
+        dev->stats.graphics_draws++;
+    }
+    return ok ? 0 : -1;
+}
+
 int vulkend_on_flush_cache2(struct vulkend_device *dev, uint32_t flush_flags) {
     if (!dev) return -1;
     return dev->runtime.flush_cache2(flush_flags);
