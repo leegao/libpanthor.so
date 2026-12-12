@@ -1,0 +1,297 @@
+#include "nterp/nterp.h"
+#include "nterp/nterp_vulkend_adapter.h"
+#include "vulkend/vulkend.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#define CHECK(expr)                                                                         \
+    do {                                                                                    \
+        if (!(expr)) {                                                                      \
+            std::fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+            std::abort();                                                                   \
+        }                                                                                   \
+    } while (0)
+
+namespace {
+
+struct Page {
+    std::vector<uint8_t> data;
+    uint32_t perm = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC;
+};
+
+struct MockGuestMem {
+    std::map<uint64_t, Page> pages;
+
+    void map(uint64_t va, size_t size, uint32_t perm = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC) {
+        uint64_t s = va >> 12;
+        uint64_t e = (va + size + 4095u) >> 12;
+        for (uint64_t vpn = s; vpn < e; ++vpn) {
+            auto &p = pages[vpn];
+            if (p.data.size() != 4096u) p.data.assign(4096u, 0u);
+            p.perm = perm;
+        }
+    }
+
+    static bool lookup_page(void *ctx, uint32_t /*as_nr*/, uint64_t vpn, vulkend_page_info_t *out) {
+        auto *self = static_cast<MockGuestMem *>(ctx);
+        auto it = self->pages.find(vpn);
+        if (it == self->pages.end()) {
+            out->valid = false;
+            out->fault_level = 3;
+            return false;
+        }
+        out->valid = true;
+        out->host_ptr = it->second.data.data();
+        out->phys_addr = vpn << 12;
+        out->perm_flags = it->second.perm;
+        out->fault_level = 0;
+        return true;
+    }
+};
+
+static uint64_t encode_valhall_op(nterp::NterpOpcode op,
+                                  uint8_t dst,
+                                  uint8_t src0,
+                                  uint8_t src1,
+                                  uint32_t imm32,
+                                  uint8_t flow) {
+    const nterp::NterpOpMeta &m = nterp::kNterpOpMeta[op];
+    uint64_t raw = m.value | m.reserved_one;
+    raw &= ~m.reserved_zero;
+    for (uint8_t r = 0; r < m.restrict_count; ++r) {
+        const auto &rr = nterp::kNterpRestrictRules[m.restrict_start + r];
+        uint32_t legal = static_cast<uint32_t>(__builtin_ctzll(rr.allowed_mask));
+        uint64_t fmask = (1ULL << rr.width) - 1ULL;
+        raw = (raw & ~(fmask << rr.pos)) | ((static_cast<uint64_t>(legal) & fmask) << rr.pos);
+    }
+    uint8_t dpos = (m.dst_w > 0 && m.dst_pos < 64u) ? m.dst_pos : 40u;
+    uint8_t dw = (m.dst_w > 0 && m.dst_pos < 64u) ? m.dst_w : 6u;
+    {
+        uint64_t dmask = (1ULL << dw) - 1ULL;
+        raw = (raw & ~(dmask << dpos)) | ((static_cast<uint64_t>(dst) & dmask) << dpos);
+    }
+    if (m.num_srcs >= 1u && m.src_pos[0] < 64u) {
+        raw = (raw & ~(0xFFULL << m.src_pos[0])) | (static_cast<uint64_t>(src0) << m.src_pos[0]);
+    }
+    if (m.num_srcs >= 2u && m.src_pos[1] < 64u) {
+        raw = (raw & ~(0xFFULL << m.src_pos[1])) | (static_cast<uint64_t>(src1) << m.src_pos[1]);
+    }
+    if (m.imm_w > 0 && m.imm_pos < 64u) {
+        uint64_t mask = (m.imm_w == 64u) ? ~0ULL : ((1ULL << m.imm_w) - 1ULL);
+        raw = (raw & ~(mask << m.imm_pos)) | ((static_cast<uint64_t>(imm32) & mask) << m.imm_pos);
+    } else if (imm32 != 0u) {
+        raw = (raw & ~(0xFFFFFFFFULL << 8)) | (static_cast<uint64_t>(imm32) << 8);
+    }
+    if (m.flow_pos < 64u) {
+        raw = (raw & ~(0xFULL << m.flow_pos)) | ((static_cast<uint64_t>(flow) & 0xFULL) << m.flow_pos);
+    }
+    raw = (raw & ~m.mask) | m.value;
+    raw = (raw | m.reserved_one) & ~m.reserved_zero;
+    return raw;
+}
+
+static std::vector<uint32_t> assemble_spirv(const std::string &asm_src, const char *tag) {
+    std::string spvasm = std::string("/tmp/vulkend_lockstep_") + tag + ".spvasm";
+    std::string spv = std::string("/tmp/vulkend_lockstep_") + tag + ".spv";
+    {
+        std::ofstream out(spvasm);
+        CHECK(out.is_open());
+        out << asm_src;
+    }
+    std::string cmd = "spirv-as --target-env vulkan1.2 \"" + spvasm + "\" -o \"" + spv + "\"";
+    CHECK(std::system(cmd.c_str()) == 0);
+
+    std::ifstream in(spv, std::ios::binary | std::ios::ate);
+    CHECK(in.is_open());
+    std::streamsize sz = in.tellg();
+    CHECK(sz > 0 && (sz % 4) == 0);
+    in.seekg(0, std::ios::beg);
+    std::vector<uint32_t> words(static_cast<size_t>(sz) / 4u);
+    in.read(reinterpret_cast<char *>(words.data()), sz);
+    return words;
+}
+
+/* SPIR-V compute shader: ssbo0[gid] = ssbo0[gid] + delta */
+static std::string make_add_spvasm(uint32_t delta) {
+    std::ostringstream ss;
+    ss << "OpCapability Shader\n"
+       << "OpMemoryModel Logical GLSL450\n"
+       << "OpEntryPoint GLCompute %main \"main\" %gid %ssbo0\n"
+       << "OpExecutionMode %main LocalSize 1 1 1\n"
+       << "OpDecorate %gid BuiltIn GlobalInvocationId\n"
+       << "OpDecorate %rtarr ArrayStride 4\n"
+       << "OpMemberDecorate %ssbo_t 0 Offset 0\n"
+       << "OpDecorate %ssbo_t Block\n"
+       << "OpDecorate %ssbo0 DescriptorSet 1\n"
+       << "OpDecorate %ssbo0 Binding 0\n"
+       << "%void = OpTypeVoid\n"
+       << "%fn = OpTypeFunction %void\n"
+       << "%u32 = OpTypeInt 32 0\n"
+       << "%v3u32 = OpTypeVector %u32 3\n"
+       << "%ptr_in_v3 = OpTypePointer Input %v3u32\n"
+       << "%ptr_in_u32 = OpTypePointer Input %u32\n"
+       << "%rtarr = OpTypeRuntimeArray %u32\n"
+       << "%ssbo_t = OpTypeStruct %rtarr\n"
+       << "%ptr_ssbo = OpTypePointer StorageBuffer %ssbo_t\n"
+       << "%ptr_u32 = OpTypePointer StorageBuffer %u32\n"
+       << "%gid = OpVariable %ptr_in_v3 Input\n"
+       << "%ssbo0 = OpVariable %ptr_ssbo StorageBuffer\n"
+       << "%c0 = OpConstant %u32 0\n"
+       << "%cdelta = OpConstant %u32 " << delta << "\n"
+       << "%main = OpFunction %void None %fn\n"
+       << "%lbl = OpLabel\n"
+       << "%gx_ptr = OpAccessChain %ptr_in_u32 %gid %c0\n"
+       << "%gx = OpLoad %u32 %gx_ptr\n"
+       << "%elem_ptr = OpAccessChain %ptr_u32 %ssbo0 %c0 %gx\n"
+       << "%cur = OpLoad %u32 %elem_ptr\n"
+       << "%sum = OpIAdd %u32 %cur %cdelta\n"
+       << "OpStore %elem_ptr %sum\n"
+       << "OpReturn\n"
+       << "OpFunctionEnd\n";
+    return ss.str();
+}
+
+static void write_csf_compute_descriptors(vulkend_mem *mem,
+                                          uint64_t spd_va,
+                                          uint64_t code_va,
+                                          uint64_t srt_va,
+                                          uint64_t ssbo_va,
+                                          uint32_t ssbo_size,
+                                          const uint64_t *prog,
+                                          size_t prog_bytes,
+                                          uint32_t regs[96]) {
+    CHECK(vulkend_mem_write(mem, 0, code_va, prog, prog_bytes).ok);
+
+    /* Minimal v10 Shader Program Descriptor (64B): word 2..3 = binary VA */
+    uint32_t spd[16] = {};
+    spd[0] = 8u | (1u << 4);
+    spd[2] = static_cast<uint32_t>(code_va & 0xFFFFFFFFu);
+    spd[3] = static_cast<uint32_t>(code_va >> 32);
+    CHECK(vulkend_mem_write(mem, 0, spd_va, spd, sizeof(spd)).ok);
+
+    /* SRDT at srt_va pointing to buffer descriptor table at srt_va + 256 */
+    const uint64_t tbl_va = srt_va + 256u;
+    uint32_t bufs[8] = {};
+    bufs[0] = 9u | (1u << 4); /* Buffer descriptor type */
+    bufs[1] = ssbo_size;
+    bufs[2] = static_cast<uint32_t>(ssbo_va & 0xFFFFFFFFu);
+    bufs[3] = static_cast<uint32_t>(ssbo_va >> 32);
+    CHECK(vulkend_mem_write(mem, 0, tbl_va, bufs, sizeof(bufs)).ok);
+
+    uint32_t srdt[4] = {};
+    srdt[0] = static_cast<uint32_t>(tbl_va & 0xFFFFFFFFu);
+    srdt[1] = (static_cast<uint32_t>(tbl_va >> 32) & 0xFFFFFFu) | (1u << 24);
+    srdt[2] = sizeof(bufs);
+    CHECK(vulkend_mem_write(mem, 0, srt_va, srdt, sizeof(srdt)).ok);
+
+    std::memset(regs, 0, 96u * sizeof(uint32_t));
+    regs[32] = 16u; /* wg_x */
+    regs[33] = 1u;  /* wg_y */
+    regs[34] = 1u;  /* wg_z */
+    const uint64_t fau_va = srt_va + 512u;
+    uint32_t fau[64] = {};
+    CHECK(vulkend_mem_write(mem, 0, fau_va, fau, sizeof(fau)).ok);
+    regs[40] = static_cast<uint32_t>(spd_va & 0xFFFFFFFFu);
+    regs[41] = static_cast<uint32_t>(spd_va >> 32);
+    regs[44] = static_cast<uint32_t>(fau_va & 0xFFFFFFFFu);
+    regs[45] = static_cast<uint32_t>(fau_va >> 32);
+    regs[46] = static_cast<uint32_t>(srt_va & 0xFFFFFFFFu);
+    regs[47] = static_cast<uint32_t>(srt_va >> 32);
+    regs[48] = 64u; /* fau_word_count */
+    regs[49] = 1u;  /* srt_table_count */
+}
+
+} // namespace
+
+int main() {
+    MockGuestMem gmem;
+    const uint64_t code_va = 0x10000ULL;
+    const uint64_t spd_va = 0x20000ULL;
+    const uint64_t srt_va = 0x30000ULL;
+    const uint64_t ssbo_va = 0x40000ULL;
+    gmem.map(code_va, 4096u);
+    gmem.map(spd_va, 4096u);
+    gmem.map(srt_va, 4096u);
+    gmem.map(ssbo_va, 4096u);
+
+    /* Real Valhall v10 compute shader: ssbo0[gid] = ssbo0[gid] + 7 */
+    uint64_t prog[3] = {
+        encode_valhall_op(nterp::NTERP_OP_LOAD_i32, 10, 0, 0, 0, 0),
+        encode_valhall_op(nterp::NTERP_OP_IADD_IMM_i32, 10, 10, 0, 7u, 0),
+        encode_valhall_op(nterp::NTERP_OP_STORE_i32, 10, 0, 0, 0, 15),
+    };
+    uint64_t code_hash = vulkend_hash_code(prog, sizeof(prog));
+
+    auto spv_match = assemble_spirv(make_add_spvasm(7u), "match");
+    auto spv_mismatch = assemble_spirv(make_add_spvasm(8u), "mismatch");
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 10;
+    cfg.mode = VULKEND_MODE_LOCKSTEP_DIFF;
+    cfg.mem_ops.lookup_page = MockGuestMem::lookup_page;
+    cfg.mem_ctx = &gmem;
+    cfg.on_fault = [](const vulkend_fault_info_t *f, void *) {
+        std::fprintf(stderr, "[fault] kind=%d va=0x%llx\n", (int)f->kind, (unsigned long long)f->fault_va);
+    };
+
+    vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+
+    nterp::NterpVulkendAdapter adapter{};
+    vulkend_shader_provider_ops_t nterp_ops = nterp::nterp_make_vulkend_provider_ops();
+    CHECK(vulkend_register_shader_provider(dev, &nterp_ops, &adapter, 50) == 0);
+    CHECK(vulkend_register_spirv_override(dev, code_hash, spv_match.data(), spv_match.size()) == 0);
+
+    vulkend_mem *vmem = vulkend_device_mem(dev);
+    uint32_t init_vals[16];
+    for (uint32_t i = 0; i < 16u; ++i) init_vals[i] = 10u * i;
+    CHECK(vulkend_mem_write(vmem, 0, ssbo_va, init_vals, sizeof(init_vals)).ok);
+
+    uint32_t regs[96];
+    write_csf_compute_descriptors(vmem, spd_va, code_va, srt_va, ssbo_va,
+                                  sizeof(init_vals), prog, sizeof(prog), regs);
+
+    /* Case 1: Matching SPIR-V (+7) vs Valhall nterp (+7) -> 0 lockstep diffs */
+    CHECK(vulkend_exec_cs_compute(dev, 0, 0x04 /* RUN_COMPUTE */, regs, 96) == 0);
+    vulkend_stats_t st{};
+    vulkend_get_stats(dev, &st);
+    CHECK(st.lockstep_checks == 1u);
+    CHECK(st.lockstep_diffs == 0u);
+    CHECK(adapter.dispatches_executed == 1u);
+
+    uint32_t out_vals[16] = {};
+    CHECK(vulkend_mem_read(vmem, 0, ssbo_va, out_vals, sizeof(out_vals), VULKEND_ACCESS_READ).ok);
+    for (uint32_t i = 0; i < 16u; ++i) {
+        CHECK(out_vals[i] == 10u * i + 7u);
+    }
+    std::printf("[PASS] Case 1: VULKEND_MODE_LOCKSTEP_DIFF matched Lavapipe vs src/nterp (0 diffs).\n");
+
+    /* Case 2: Divergent SPIR-V (+8) vs Valhall nterp (+7) -> caught cleanly (lockstep_diffs == 1) */
+    vulkend_device_destroy(dev);
+
+    dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+    CHECK(vulkend_register_shader_provider(dev, &nterp_ops, &adapter, 50) == 0);
+    CHECK(vulkend_register_spirv_override(dev, code_hash, spv_mismatch.data(), spv_mismatch.size()) == 0);
+    vmem = vulkend_device_mem(dev);
+    CHECK(vulkend_mem_write(vmem, 0, ssbo_va, init_vals, sizeof(init_vals)).ok);
+    write_csf_compute_descriptors(vmem, spd_va, code_va, srt_va, ssbo_va,
+                                  sizeof(init_vals), prog, sizeof(prog), regs);
+
+    CHECK(vulkend_exec_cs_compute(dev, 0, 0x04, regs, 96) != 0);
+    vulkend_get_stats(dev, &st);
+    CHECK(st.lockstep_checks == 1u);
+    CHECK(st.lockstep_diffs == 1u);
+    std::printf("[PASS] Case 2: VULKEND_MODE_LOCKSTEP_DIFF detected divergent SPIR-V vs src/nterp.\n");
+
+    vulkend_device_destroy(dev);
+    std::printf("ALL test_vulkend_lockstep_diff PASSED\n");
+    return 0;
+}

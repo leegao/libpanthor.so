@@ -1000,6 +1000,17 @@ void valhall_exec_clear_spv_registry(void)
 	pthread_mutex_unlock(&g_vexec_lock);
 }
 
+static valhall_exec_vulkend_fn g_vulkend_hook_fn = NULL;
+static void *g_vulkend_hook_user = NULL;
+
+void valhall_exec_set_vulkend_hook(valhall_exec_vulkend_fn fn, void *user)
+{
+	pthread_mutex_lock(&g_vexec_lock);
+	g_vulkend_hook_fn = fn;
+	g_vulkend_hook_user = user;
+	pthread_mutex_unlock(&g_vexec_lock);
+}
+
 int valhall_exec_on_gpu_run(const struct csffw_emu_state *st,
 			    const MaliCsfGpuRunInfo *info,
 			    struct valhall_decoded_dispatch *out_decoded)
@@ -1008,6 +1019,23 @@ int valhall_exec_on_gpu_run(const struct csffw_emu_state *st,
 	int rc = valhall_decode_dispatch(st, info, &dec);
 	if (rc != 0)
 		return rc;
+
+	/* V8 cutover: delegate to libvulkend backend when hook is registered. */
+	valhall_exec_vulkend_fn vk_fn = NULL;
+	void *vk_user = NULL;
+	pthread_mutex_lock(&g_vexec_lock);
+	vk_fn = g_vulkend_hook_fn;
+	vk_user = g_vulkend_hook_user;
+	pthread_mutex_unlock(&g_vexec_lock);
+	if (vk_fn && vk_fn(vk_user, st, info, &dec) == 0) {
+		pthread_mutex_lock(&g_vexec_lock);
+		g_vexec_stats.dispatches_decoded++;
+		g_vexec_stats.vulkend_runs++;
+		pthread_mutex_unlock(&g_vexec_lock);
+		if (out_decoded)
+			*out_decoded = dec;
+		return 0;
+	}
 
 	bool is_compute = (info->opcode == 0x04U || info->opcode == 0x09U);
 	const uint32_t *spv_words = NULL;

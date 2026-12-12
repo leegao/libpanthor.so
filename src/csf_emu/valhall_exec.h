@@ -64,7 +64,19 @@ struct valhall_exec_stats {
 	uint64_t lavapipe_errors;
 	uint64_t jit_translations;
 	uint64_t jit_cache_hits;
+	uint64_t vulkend_runs;
 };
+
+/*
+ * Optional V8 ecosystem cutover hook: when registered, valhall_exec_on_gpu_run()
+ * delegates decoded CSF dispatches to libvulkend (Vulkan / nterp / lockstep)
+ * instead of the legacy inline Lavapipe stub. Return 0 if handled.
+ */
+typedef int (*valhall_exec_vulkend_fn)(void *user,
+				       const struct csffw_emu_state *st,
+				       const MaliCsfGpuRunInfo *info,
+				       const struct valhall_decoded_dispatch *dec);
+void valhall_exec_set_vulkend_hook(valhall_exec_vulkend_fn fn, void *user);
 
 /*
  * Decode a Mali Valhall GPU dispatch (RUN_COMPUTE / RUN_IDVS / RUN_FRAGMENT)

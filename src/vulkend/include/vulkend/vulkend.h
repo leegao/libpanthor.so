@@ -49,6 +49,8 @@ typedef struct vulkend_stats {
     uint64_t cmd_batches_submitted;
     uint64_t cache_flushes;
     uint64_t sync_signals;
+    uint64_t lockstep_checks;
+    uint64_t lockstep_diffs;
 } vulkend_stats_t;
 
 /** Context passed to direct software shader providers (e.g. src/nterp) or compute runner. */
@@ -64,6 +66,9 @@ typedef struct vulkend_dispatch_ctx {
     uint32_t fau_word_count;
     uint32_t wls_size_bytes;
     uint32_t tls_size_bytes;
+    uint32_t ssbo_count;
+    uint64_t ssbo_vas[16];
+    uint32_t ssbo_sizes[16];
     struct vulkend_mem *mem;
 } vulkend_dispatch_ctx_t;
 

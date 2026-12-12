@@ -408,6 +408,11 @@ void nterp_stage_c_write32(NterpWarpState& warp, uint8_t lane, uint8_t dst_reg,
         return;
     }
 
+    if (dest_kind == NTERP_DEST_STAGING) {
+        dst = result;
+        return;
+    }
+
     // NTERP_DEST_FULL32 (with optional dest_width_narrow_m for f32->f16 narrowing):
     // dest_width == 3 (none) writes full 32 bits; 0/1/2 narrow f32 result to fp16.
     if (dest_width == 3u) {

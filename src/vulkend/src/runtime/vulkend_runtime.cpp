@@ -813,7 +813,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
                                  void *fault_user) {
     std::lock_guard<std::mutex> lock(exec_mu_);
 
-    if (cfg_.mode == VULKEND_MODE_NTERP_ONLY) {
+    auto build_dispatch_ctx = [&]() {
         vulkend_dispatch_ctx_t dctx{};
         dctx.as_nr = job.as_nr;
         dctx.gpu_arch = job.gpu_arch;
@@ -827,13 +827,43 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
         dctx.wls_size_bytes = job.tsd.wls_size_bytes;
         dctx.tls_size_bytes = job.tsd.tls_size_bytes;
         dctx.mem = mem_;
+        for (const auto &tbl : job.srt_tables) {
+            for (const auto &buf : tbl.buffers) {
+                if (dctx.ssbo_count >= 16u) break;
+                if (buf.address == 0 || buf.size_bytes == 0) continue;
+                dctx.ssbo_vas[dctx.ssbo_count] = buf.address;
+                dctx.ssbo_sizes[dctx.ssbo_count] = buf.size_bytes;
+                dctx.ssbo_count++;
+            }
+        }
+        return dctx;
+    };
 
+    if (cfg_.mode == VULKEND_MODE_NTERP_ONLY) {
+        vulkend_dispatch_ctx_t dctx = build_dispatch_ctx();
         for (const auto &prov : shader_cache_.providers()) {
             if (prov.ops.execute_direct) {
                 return prov.ops.execute_direct(prov.ctx, &dctx) == 0;
             }
         }
         return false;
+    }
+
+    const bool do_lockstep = (cfg_.mode == VULKEND_MODE_LOCKSTEP_DIFF);
+    vulkend_dispatch_ctx_t lockstep_ctx{};
+    std::vector<std::vector<uint8_t>> lockstep_initial;
+    if (do_lockstep) {
+        if (!flush_batch_locked(stats)) return false;
+        lockstep_ctx = build_dispatch_ctx();
+        lockstep_initial.resize(lockstep_ctx.ssbo_count);
+        for (uint32_t i = 0; i < lockstep_ctx.ssbo_count; ++i) {
+            lockstep_initial[i].resize(lockstep_ctx.ssbo_sizes[i]);
+            if (!vulkend_mem_read(mem_, job.as_nr, lockstep_ctx.ssbo_vas[i],
+                                  lockstep_initial[i].data(), lockstep_ctx.ssbo_sizes[i],
+                                  VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
+        }
     }
 
     vulkend_shader_request_t req{};
@@ -981,8 +1011,62 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
     batch_.fault_checks.push_back(BatchedFaultCheck{job.as_nr, fault_alloc, fault_cb, fault_user});
     batch_.kick_count++;
 
-    if (!use_async) {
-        return flush_batch_locked(stats);
+    if (!use_async || do_lockstep) {
+        if (!flush_batch_locked(stats)) return false;
+    }
+
+    if (do_lockstep) {
+        /* Capture Vulkan outputs, restore initial guest SSBOs, run execute_direct (nterp), and compare. */
+        std::vector<std::vector<uint8_t>> vk_out(lockstep_ctx.ssbo_count);
+        for (uint32_t i = 0; i < lockstep_ctx.ssbo_count; ++i) {
+            vk_out[i].resize(lockstep_ctx.ssbo_sizes[i]);
+            if (!vulkend_mem_read(mem_, job.as_nr, lockstep_ctx.ssbo_vas[i],
+                                  vk_out[i].data(), lockstep_ctx.ssbo_sizes[i],
+                                  VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
+            if (!vulkend_mem_write(mem_, job.as_nr, lockstep_ctx.ssbo_vas[i],
+                                   lockstep_initial[i].data(), lockstep_ctx.ssbo_sizes[i]).ok) {
+                return false;
+            }
+        }
+
+        bool ran_nterp = false;
+        for (const auto &prov : shader_cache_.providers()) {
+            if (prov.ops.execute_direct) {
+                if (prov.ops.execute_direct(prov.ctx, &lockstep_ctx) != 0) {
+                    return false;
+                }
+                ran_nterp = true;
+                break;
+            }
+        }
+        if (!ran_nterp) return false;
+
+        if (stats) stats->lockstep_checks++;
+        bool all_match = true;
+        for (uint32_t i = 0; i < lockstep_ctx.ssbo_count; ++i) {
+            std::vector<uint8_t> nterp_out(lockstep_ctx.ssbo_sizes[i]);
+            if (!vulkend_mem_read(mem_, job.as_nr, lockstep_ctx.ssbo_vas[i],
+                                  nterp_out.data(), lockstep_ctx.ssbo_sizes[i],
+                                  VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
+            for (size_t off = 0; off < nterp_out.size(); ++off) {
+                if (nterp_out[off] != vk_out[i][off]) {
+                    std::fprintf(stderr,
+                                 "[vulkend:lockstep] DIFF ssbo=%u va=0x%llx off=%zu nterp=0x%02x vulkan=0x%02x\n",
+                                 i, static_cast<unsigned long long>(lockstep_ctx.ssbo_vas[i]),
+                                 off, nterp_out[off], vk_out[i][off]);
+                    all_match = false;
+                    break;
+                }
+            }
+        }
+        if (!all_match) {
+            if (stats) stats->lockstep_diffs++;
+            return false;
+        }
     }
     return true;
 }

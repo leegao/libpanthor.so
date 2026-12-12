@@ -9,6 +9,7 @@ add_library(nterp STATIC
     src/nterp_scoreboard.cpp
     src/nterp_mem.cpp
     src/nterp_gfx.cpp
+    src/nterp_vulkend_adapter.cpp
 )
 
 set_target_properties(nterp PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
@@ -17,6 +18,7 @@ target_include_directories(nterp
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+        "${CMAKE_SOURCE_DIR}/src/vulkend/include"
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
@@ -101,3 +103,46 @@ target_include_directories(test_nterp_gfx_units PRIVATE
 )
 target_link_libraries(test_nterp_gfx_units PRIVATE nterp)
 add_test(NAME test_nterp_gfx_units COMMAND test_nterp_gfx_units)
+
+# Task N7: Single-source Z3 codegen drift gate & full-modifier miter
+add_test(
+    NAME test_gen_nterp_z3_check
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/verify/gen_nterp_z3.py" --check
+)
+add_test(
+    NAME test_nterp_z3_miter
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/verify/run_nterp_z3_miter.py"
+)
+
+# Task N8: Valhall v9-v14 ISA Coverage Audit Gate
+add_test(
+    NAME test_audit_valhall_isa_coverage
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/audit_valhall_isa_coverage.py"
+)
+
+# Task N8: Tier 1-3 Valhall ISA Conformance Test Suite
+add_executable(test_valhall_isa_cts ${CMAKE_SOURCE_DIR}/tests/valhall_isa_cts/test_valhall_isa_cts.cpp)
+set_target_properties(test_valhall_isa_cts PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_valhall_isa_cts PRIVATE -UNDEBUG)
+target_include_directories(test_valhall_isa_cts PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/src/vulkend/include
+)
+target_compile_definitions(test_valhall_isa_cts PRIVATE
+    VALHALL_CORPUS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/valhall_corpus_v10_v12.bin"
+)
+target_link_libraries(test_valhall_isa_cts PRIVATE nterp vulkend pthread ${CMAKE_DL_LIBS})
+add_test(NAME test_valhall_isa_cts COMMAND test_valhall_isa_cts)
+
+# Task V8: Lockstep differential verification (Lavapipe vs src/nterp)
+add_executable(test_vulkend_lockstep_diff ${CMAKE_SOURCE_DIR}/src/vulkend/tests/test_vulkend_lockstep_diff.cpp)
+set_target_properties(test_vulkend_lockstep_diff PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_vulkend_lockstep_diff PRIVATE -UNDEBUG)
+target_include_directories(test_vulkend_lockstep_diff PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/src/vulkend/include
+)
+target_link_libraries(test_vulkend_lockstep_diff PRIVATE vulkend nterp pthread ${CMAKE_DL_LIBS})
+add_test(NAME test_vulkend_lockstep_diff COMMAND test_vulkend_lockstep_diff)
