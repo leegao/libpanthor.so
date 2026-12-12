@@ -41,6 +41,9 @@ struct NterpGfxStageCtx {
     uint32_t rt_count = 1;
     uint32_t rt_internal_fmt[8] = {};
     NterpBlendState rt_blend[8] = {};
+    const struct NterpDecodedShader *rt_blend_shader[8] = {};
+    uint64_t rt_blend_shader_va[8] = {};
+    bool in_blend_shader = false;
     NterpVec4 rt_color[8][4] = {};
     uint32_t rt_raw[8][4][4] = {};
     uint8_t rt_written[8] = {};

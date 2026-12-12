@@ -65,9 +65,36 @@ struct DecodedComputeJob {
     uint32_t task_axis = 0;
     uint32_t task_increment = 0;
     DecodedShaderProgram spd;
+    bool has_pilot = false;
+    DecodedShaderProgram pilot_spd;
     DecodedThreadStorage tsd;
     FauBlock fau;
     std::vector<SrtTable> srt_tables;
+};
+
+struct DecodedIdvs2Job {
+    uint32_t gpu_arch = 12;
+    uint32_t as_nr = 0;
+    uint32_t vertex_count = 0;
+    uint32_t instance_count = 1;
+    uint64_t fbd_va = 0;
+    DecodedShaderProgram pos_spd;
+    DecodedShaderProgram vary_spd;
+    DecodedShaderProgram frag_spd;
+};
+
+struct DecodedFragment2Job {
+    uint32_t gpu_arch = 14;
+    uint32_t as_nr = 0;
+    uint64_t fbd_va = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t bound_min_x = 0;
+    uint32_t bound_min_y = 0;
+    uint32_t bound_max_x = 0;
+    uint32_t bound_max_y = 0;
+    uint32_t render_target_count = 0;
+    bool has_zs_crc_ext = false;
 };
 
 void raise_fault(struct vulkend_mem *mem,
@@ -129,5 +156,25 @@ bool scan_valhall_shader_binary(struct vulkend_mem *mem,
                                 std::vector<uint8_t> *out_code,
                                 vulkend_fault_cb_t fault_cb,
                                 void *fault_user);
+
+/** Decodes a v12+ RUN_IDVS2 (0x0A) draw command into position/varying/fragment SPDs and FBD VA. */
+bool decode_idvs2_job(struct vulkend_mem *mem,
+                      uint32_t gpu_arch,
+                      uint32_t as_nr,
+                      const uint32_t *regs,
+                      uint32_t reg_count,
+                      DecodedIdvs2Job *out_job,
+                      vulkend_fault_cb_t fault_cb,
+                      void *fault_user);
+
+/** Decodes a v14+ RUN_FRAGMENT2 (0x0B) command and its FramebufferParameters descriptor. */
+bool decode_fragment2_job(struct vulkend_mem *mem,
+                          uint32_t gpu_arch,
+                          uint32_t as_nr,
+                          const uint32_t *regs,
+                          uint32_t reg_count,
+                          DecodedFragment2Job *out_job,
+                          vulkend_fault_cb_t fault_cb,
+                          void *fault_user);
 
 } // namespace vulkend::gpu

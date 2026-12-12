@@ -79,6 +79,7 @@ bool VulkanRuntime::load_icd(const char *override_path) {
     LOAD_INST(destroy_instance, "vkDestroyInstance");
     LOAD_INST(enum_phys_devs, "vkEnumeratePhysicalDevices");
     LOAD_INST(get_phys_props, "vkGetPhysicalDeviceProperties");
+    LOAD_INST(get_phys_props2, "vkGetPhysicalDeviceProperties2");
     LOAD_INST(get_phys_feats, "vkGetPhysicalDeviceFeatures");
     LOAD_INST(get_mem_props, "vkGetPhysicalDeviceMemoryProperties");
     LOAD_INST(get_qf_props, "vkGetPhysicalDeviceQueueFamilyProperties");
@@ -127,6 +128,7 @@ bool VulkanRuntime::create_device() {
 
     bool ext_vertex_divisor = false;
     bool ext_index_uint8 = false;
+    bool ext_mem_host = false;
     if (vk_.enum_dev_exts) {
         uint32_t ext_count = 0;
         if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -137,6 +139,8 @@ bool VulkanRuntime::create_device() {
                         ext_vertex_divisor = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME) == 0) {
                         ext_index_uint8 = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
+                        ext_mem_host = true;
                     }
                 }
             }
@@ -166,6 +170,7 @@ bool VulkanRuntime::create_device() {
     std::vector<const char *> enabled_exts;
     if (ext_vertex_divisor) enabled_exts.push_back(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
     if (ext_index_uint8) enabled_exts.push_back(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME);
+    if (ext_mem_host) enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT u8_feat{};
     u8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
@@ -221,6 +226,7 @@ bool VulkanRuntime::create_device() {
         has_sync2_ = true;
         has_vertex_divisor_ = ext_vertex_divisor;
         has_index_type_uint8_ = ext_index_uint8;
+        has_ext_mem_host_ = ext_mem_host;
     } else {
         /* Fallback without optional extensions/sync2 */
         dr_feat.pNext = nullptr;
@@ -309,6 +315,13 @@ bool VulkanRuntime::create_device() {
         LOAD_DEV(cmd_begin_rendering, "vkCmdBeginRenderingKHR");
     }
     LOAD_DEV(cmd_end_rendering, "vkCmdEndRendering");
+    LOAD_DEV(create_render_pass, "vkCreateRenderPass");
+    LOAD_DEV(destroy_render_pass, "vkDestroyRenderPass");
+    LOAD_DEV(create_framebuffer, "vkCreateFramebuffer");
+    LOAD_DEV(destroy_framebuffer, "vkDestroyFramebuffer");
+    LOAD_DEV(cmd_begin_render_pass, "vkCmdBeginRenderPass");
+    LOAD_DEV(cmd_end_render_pass, "vkCmdEndRenderPass");
+    LOAD_DEV(get_mem_host_ptr_props, "vkGetMemoryHostPointerPropertiesEXT");
     if (!vk_.cmd_end_rendering) {
         LOAD_DEV(cmd_end_rendering, "vkCmdEndRenderingKHR");
     }
@@ -338,6 +351,20 @@ bool VulkanRuntime::create_device() {
 #undef LOAD_DEV
 
     vk_.get_queue(device_, queue_family_, 0, &queue_);
+    if (has_ext_mem_host_ && vk_.get_phys_props2) {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props{};
+        host_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &host_props;
+        vk_.get_phys_props2(phys_dev_, &props2);
+        if (host_props.minImportedHostPointerAlignment > 0) {
+            min_imported_host_align_ = host_props.minImportedHostPointerAlignment;
+        }
+    }
+    if (!vk_.get_mem_host_ptr_props) {
+        has_ext_mem_host_ = false;
+    }
 
     VkCommandPoolCreateInfo cp_ci{};
     cp_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -586,6 +613,14 @@ void VulkanRuntime::destroy() {
     if (compute_layout_ != VK_NULL_HANDLE) vk_.destroy_pipeline_layout(device_, compute_layout_, nullptr);
     if (set0_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, set0_layout_, nullptr);
     if (set1_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, set1_layout_, nullptr);
+    if (vk_.destroy_render_pass && device_ != VK_NULL_HANDLE) {
+        for (auto &kv : render_pass_cache_) {
+            if (kv.second != VK_NULL_HANDLE) {
+                vk_.destroy_render_pass(device_, kv.second, nullptr);
+            }
+        }
+        render_pass_cache_.clear();
+    }
     if (pipe_cache_ != VK_NULL_HANDLE) vk_.destroy_pipeline_cache(device_, pipe_cache_, nullptr);
     if (cmd_pool_ != VK_NULL_HANDLE) vk_.destroy_cmd_pool(device_, cmd_pool_, nullptr);
     if (device_ != VK_NULL_HANDLE) vk_.destroy_device(device_, nullptr);
@@ -807,10 +842,167 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
     return ok;
 }
 
-bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
+bool VulkanRuntime::try_import_host_buffer(void *host_ptr, size_t size,
+                                           VkBuffer *out_buf, VkDeviceMemory *out_mem,
+                                           VkDeviceSize *out_offset) const {
+    if (!has_ext_mem_host_ || !vk_.get_mem_host_ptr_props || !host_ptr || size == 0) {
+        return false;
+    }
+    VkDeviceSize align = min_imported_host_align_ ? min_imported_host_align_ : 4096u;
+    uintptr_t raw_addr = reinterpret_cast<uintptr_t>(host_ptr);
+    uintptr_t aligned_addr = raw_addr & ~(static_cast<uintptr_t>(align) - 1u);
+    VkDeviceSize sub_off = static_cast<VkDeviceSize>(raw_addr - aligned_addr);
+    VkDeviceSize aligned_size = align_up(static_cast<size_t>(sub_off + size), static_cast<size_t>(align));
+
+    VkExternalMemoryBufferCreateInfo ext_bci{};
+    ext_bci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ext_bci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.pNext = &ext_bci;
+    bci.size = aligned_size;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vk_.create_buffer(device_, &bci, nullptr, &buf) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkMemoryRequirements mem_req{};
+    vk_.get_buf_mem_req(device_, buf, &mem_req);
+
+    VkMemoryHostPointerPropertiesEXT hp_props{};
+    hp_props.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+    void *aligned_ptr = reinterpret_cast<void *>(aligned_addr);
+    if (vk_.get_mem_host_ptr_props(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                   aligned_ptr, &hp_props) != VK_SUCCESS) {
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return false;
+    }
+
+    uint32_t type_bits = mem_req.memoryTypeBits & hp_props.memoryTypeBits;
+    uint32_t mem_type = find_mem_type(type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (mem_type == UINT32_MAX) {
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return false;
+    }
+
+    VkImportMemoryHostPointerInfoEXT imp{};
+    imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    imp.pHostPointer = aligned_ptr;
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &imp;
+    mai.allocationSize = std::max<VkDeviceSize>(aligned_size, mem_req.size);
+    mai.memoryTypeIndex = mem_type;
+
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vk_.alloc_mem(device_, &mai, nullptr, &mem) != VK_SUCCESS) {
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return false;
+    }
+    if (vk_.bind_buf_mem(device_, buf, mem, 0) != VK_SUCCESS) {
+        vk_.free_mem(device_, mem, nullptr);
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return false;
+    }
+
+    *out_buf = buf;
+    *out_mem = mem;
+    *out_offset = sub_off;
+    return true;
+}
+
+bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                  vulkend_stats_t *stats,
                                  vulkend_fault_cb_t fault_cb,
                                  void *fault_user) {
+    vulkend::gpu::DecodedComputeJob job = job_in;
+    /* Pre-execute optional VULKEND_STAGE_PILOT (SRT -> FAU) shader before main compute stage. */
+    if (job.has_pilot) {
+        vulkend_shader_request_t preq{};
+        preq.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+        preq.gpu_arch = job.gpu_arch;
+        preq.stage = VULKEND_STAGE_PILOT;
+        preq.code = job.pilot_spd.code.data();
+        preq.code_bytes = job.pilot_spd.code.size();
+        preq.code_hash = job.pilot_spd.code_hash;
+        preq.workgroup_size[0] = 1u;
+        preq.workgroup_size[1] = 1u;
+        preq.workgroup_size[2] = 1u;
+        preq.fau_word_count = job.fau.word_count;
+        preq.max_srt_tables = static_cast<uint32_t>(job.srt_tables.size());
+
+        CachedComputePso pso_pilot{};
+        bool pilot_illegal = false;
+        if (shader_cache_.get_or_create_compute(&preq, 0x50494C4F54ULL, &pso_pilot, stats, &pilot_illegal)) {
+            std::lock_guard<std::mutex> plk(exec_mu_);
+            if (batch_.cmd != VK_NULL_HANDLE) {
+                flush_batch_locked(stats);
+            }
+            if (ensure_batch_open_locked()) {
+                ArenaAllocation pfau{}, pfault{}, pwls{};
+                size_t fau_bytes = std::max<size_t>(std::max<uint32_t>(job.fau.word_count, 64u) * 4u, 256u);
+                if (arena_alloc(fau_bytes, 64u, &pfau, stats) &&
+                    arena_alloc(sizeof(FaultFeedbackHeader), 64u, &pfault, stats) &&
+                    arena_alloc(64u, 64u, &pwls, stats)) {
+                    std::memset(pfau.cpu_ptr, 0, pfau.size);
+                    if (job.fau.word_count > 0) {
+                        std::memcpy(pfau.cpu_ptr, job.fau.words, job.fau.word_count * sizeof(uint32_t));
+                    }
+                    std::memset(pfault.cpu_ptr, 0, sizeof(FaultFeedbackHeader));
+                    VkDescriptorSetLayout layouts[2] = {set0_layout_, set1_layout_};
+                    VkDescriptorSet sets[2] = {};
+                    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                    ds_ai.descriptorPool = desc_pool_;
+                    ds_ai.descriptorSetCount = 2;
+                    ds_ai.pSetLayouts = layouts;
+                    if (vk_.alloc_desc_sets(device_, &ds_ai, sets) == VK_SUCCESS) {
+                        std::vector<VkDescriptorBufferInfo> bis;
+                        std::vector<VkWriteDescriptorSet> ws;
+                        bis.reserve(3u + kMaxSrtSsboBindings);
+                        ws.reserve(3u + kMaxSrtSsboBindings);
+                        auto pw = [&](VkDescriptorSet ds, uint32_t b, const ArenaAllocation &a) {
+                            bis.push_back({a.buffer, a.offset, a.size});
+                            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                            w.dstSet = ds;
+                            w.dstBinding = b;
+                            w.descriptorCount = 1;
+                            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                            w.pBufferInfo = &bis.back();
+                            ws.push_back(w);
+                        };
+                        pw(sets[0], 0, pfau);
+                        pw(sets[0], 1, pfault);
+                        pw(sets[0], 2, pwls);
+                        for (uint32_t i = 0; i < kMaxSrtSsboBindings; ++i) {
+                            pw(sets[1], i, pfau);
+                        }
+                        vk_.update_desc_sets(device_, static_cast<uint32_t>(ws.size()), ws.data(), 0, nullptr);
+                        vk_.cmd_bind_pipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pso_pilot.pipeline);
+                        vk_.cmd_bind_desc_sets(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_layout_,
+                                               0, 2, sets, 0, nullptr);
+                        vk_.cmd_dispatch(batch_.cmd, 1u, 1u, 1u);
+                        batch_.kick_count++;
+                        bool ok = flush_batch_locked(stats);
+                        if (ok) {
+                            uint32_t out_words = std::min<uint32_t>(
+                                static_cast<uint32_t>(pfau.size / sizeof(uint32_t)),
+                                vulkend::gpu::kMaxFauWords);
+                            std::memcpy(job.fau.words, pfau.cpu_ptr, out_words * sizeof(uint32_t));
+                            job.fau.word_count = std::max(job.fau.word_count, out_words);
+                            if (stats) stats->pilot_shader_runs++;
+                        }
+                    }
+                }
+            }
+        }
+    }
     std::lock_guard<std::mutex> lock(exec_mu_);
 
     auto build_dispatch_ctx = [&]() {
@@ -922,7 +1114,21 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
     std::memset(fault_alloc.cpu_ptr, 0, sizeof(FaultFeedbackHeader));
     std::memset(wls_alloc.cpu_ptr, 0, wls_alloc.size);
 
-    /* Gather SRT SSBO buffers, aliasing any already-staged in-flight slice in this batch. */
+    /* Gather SRT SSBO buffers: try Path A (VK_EXT_external_memory_host zero-copy import)
+     * when non-batched and guest pages are contiguous, otherwise Path B (FrameArena shadow). */
+    struct ImportedHostBuf {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+    };
+    std::vector<ImportedHostBuf> imported_bufs;
+    auto destroy_imported = [&]() {
+        for (auto &ib : imported_bufs) {
+            if (ib.buf != VK_NULL_HANDLE) vk_.destroy_buffer(device_, ib.buf, nullptr);
+            if (ib.mem != VK_NULL_HANDLE) vk_.free_mem(device_, ib.mem, nullptr);
+        }
+        imported_bufs.clear();
+    };
+
     std::vector<ArenaAllocation> kick_ssbos;
     for (const auto &tbl : job.srt_tables) {
         for (const auto &buf : tbl.buffers) {
@@ -941,14 +1147,39 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
                 }
             }
 
+            if (!aliased && !use_async && !do_lockstep && has_ext_mem_host_) {
+                void *hptr = nullptr;
+                if (vulkend_mem_try_contiguous_host_ptr(
+                        mem_, job.as_nr, buf.address, static_cast<size_t>(buf.size_bytes),
+                        VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE, &hptr)) {
+                    VkBuffer ibuf = VK_NULL_HANDLE;
+                    VkDeviceMemory imem = VK_NULL_HANDLE;
+                    VkDeviceSize ioff = 0;
+                    if (try_import_host_buffer(hptr, static_cast<size_t>(buf.size_bytes),
+                                               &ibuf, &imem, &ioff)) {
+                        imported_bufs.push_back({ibuf, imem});
+                        found.buffer = ibuf;
+                        found.offset = ioff;
+                        found.size = static_cast<VkDeviceSize>(buf.size_bytes);
+                        found.cpu_ptr = hptr;
+                        aliased = true;
+                        if (stats) stats->ext_mem_host_imports++;
+                    }
+                }
+            }
+
             if (!aliased) {
                 BatchedSsbo b{};
                 b.as_nr = job.as_nr;
                 b.guest_va = buf.address;
                 b.size_bytes = static_cast<size_t>(buf.size_bytes);
-                if (!arena_alloc(b.size_bytes, 64u, &b.alloc, stats)) return false;
+                if (!arena_alloc(b.size_bytes, 64u, &b.alloc, stats)) {
+                    destroy_imported();
+                    return false;
+                }
                 if (!vulkend_mem_read(mem_, job.as_nr, b.guest_va, b.alloc.cpu_ptr,
                                       b.size_bytes, VULKEND_ACCESS_READ).ok) {
+                    destroy_imported();
                     return false;
                 }
                 if (has_bda_ && b.alloc.bda != 0) {
@@ -1012,7 +1243,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
     batch_.kick_count++;
 
     if (!use_async || do_lockstep) {
-        if (!flush_batch_locked(stats)) return false;
+        bool flushed = flush_batch_locked(stats);
+        destroy_imported();
+        if (!flushed) return false;
     }
 
     if (do_lockstep) {

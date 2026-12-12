@@ -24,12 +24,13 @@ add_library(panthor_host_runtime STATIC
     src/mali_uapi_recorder.c
     ${CSF_EMU_DIR}/lifted_csffw.c
     ${CSF_EMU_DIR}/csffw_dump.c
-    ${CSF_EMU_DIR}/valhall_exec.c
+    ${CSF_EMU_DIR}/csf_vulkend_dispatch.cpp
 )
 target_include_directories(panthor_host_runtime
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CSF_EMU_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkend/include
 )
 target_compile_options(panthor_host_runtime PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
@@ -281,6 +282,7 @@ add_test(NAME test_audit_preload_parity
 
 # Host Vulkan execution backend (decoupled from valhall2spirv; Phases V0-V3+)
 add_subdirectory(src/vulkend)
+target_link_libraries(panthor_host_runtime PUBLIC vulkend)
 
 # Valhall v9-v14 Reference Interpreter (Phases N0-N3+)
 add_subdirectory(src/nterp)

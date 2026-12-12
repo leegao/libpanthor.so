@@ -162,6 +162,7 @@ target_include_directories(nterp_csf_bridge_obj PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/generated"
     "${CMAKE_SOURCE_DIR}/src/vulkend/include"
     "${CMAKE_SOURCE_DIR}/src/csf_emu"
+    "${CMAKE_SOURCE_DIR}/valhall2spirv/include"
 )
 target_compile_options(nterp_csf_bridge_obj PRIVATE
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
@@ -211,3 +212,9 @@ target_include_directories(test_vulkend_graphics_lockstep_diff PRIVATE
 )
 target_link_libraries(test_vulkend_graphics_lockstep_diff PRIVATE vulkend nterp valhall2spirv pthread ${CMAKE_DL_LIBS})
 add_test(NAME test_vulkend_graphics_lockstep_diff COMMAND test_vulkend_graphics_lockstep_diff)
+
+add_executable(test_nterp_v52_blend_earlyzs_tex tests/test_nterp_v52_blend_earlyzs_tex.cpp)
+set_target_properties(test_nterp_v52_blend_earlyzs_tex PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_nterp_v52_blend_earlyzs_tex PRIVATE -UNDEBUG)
+target_link_libraries(test_nterp_v52_blend_earlyzs_tex PRIVATE nterp vulkend pthread ${CMAKE_DL_LIBS})
+add_test(NAME test_nterp_v52_blend_earlyzs_tex COMMAND test_nterp_v52_blend_earlyzs_tex)

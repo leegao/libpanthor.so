@@ -350,6 +350,18 @@ int vulkend_exec_graphics(struct vulkend_device *dev,
     return ok ? 0 : -1;
 }
 
+int vulkend_exec_graphics_batch(struct vulkend_device *dev,
+                                const vulkend_graphics_pass_t *passes,
+                                uint32_t pass_count) {
+    if (!dev || !passes || pass_count == 0) return -1;
+    bool ok = dev->runtime.exec_graphics_batch(passes, pass_count, &dev->stats,
+                                               on_fault_trampoline, dev);
+    if (ok) {
+        dev->stats.graphics_draws += pass_count;
+    }
+    return ok ? 0 : -1;
+}
+
 bool vulkend_exec_csf_fragment_pass(struct vulkend_mem *mem, uint32_t as_nr, uint64_t fbd_va) {
     return exec_csf_fragment_clear(mem, as_nr, fbd_va);
 }
@@ -370,6 +382,27 @@ int vulkend_on_csf_gpu_run(struct vulkend_device *dev,
             return 0;
         }
         return -1;
+    }
+    if (opcode == 0x0Au) { /* RUN_IDVS2 (v12+) */
+        vulkend::gpu::DecodedIdvs2Job job{};
+        if (!vulkend::gpu::decode_idvs2_job(dev->mem, dev->cfg.gpu_arch, as_nr,
+                                            regs, reg_count, &job,
+                                            on_fault_trampoline, dev)) {
+            return -1;
+        }
+        return 0;
+    }
+    if (opcode == 0x0Bu) { /* RUN_FRAGMENT2 (v14+) */
+        vulkend::gpu::DecodedFragment2Job job{};
+        if (!vulkend::gpu::decode_fragment2_job(dev->mem, dev->cfg.gpu_arch, as_nr,
+                                                regs, reg_count, &job,
+                                                on_fault_trampoline, dev)) {
+            return -1;
+        }
+        if (exec_csf_fragment_clear(dev->mem, as_nr, job.fbd_va)) {
+            dev->stats.graphics_draws++;
+        }
+        return 0;
     }
     if (opcode == 0x05u || opcode == 0x06u || opcode == 0x08u) {
         /* RUN_TILING / RUN_IDVS / RUN_FULLSCREEN acknowledged by vulkend */

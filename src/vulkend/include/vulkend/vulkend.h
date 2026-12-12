@@ -28,6 +28,7 @@ typedef struct vulkend_config {
     const char *host_icd_path;      /* NULL -> auto-discover libvulkan_lvp.so */
     bool force_sync_per_kick;
     bool enable_async_batching;
+    bool force_legacy_renderpass;   /* Force cached VkRenderPass fallback even if dynamicRendering exists */
     size_t transient_arena_bytes;   /* 0 -> default 16 MiB */
     vulkend_mem_ops_t mem_ops;
     void *mem_ctx;
@@ -51,6 +52,10 @@ typedef struct vulkend_stats {
     uint64_t sync_signals;
     uint64_t lockstep_checks;
     uint64_t lockstep_diffs;
+    uint64_t ext_mem_host_imports;
+    uint64_t coalesced_render_passes;
+    uint64_t legacy_renderpass_draws;
+    uint64_t pilot_shader_runs;
 } vulkend_stats_t;
 
 /** Context passed to direct software shader providers (e.g. src/nterp) or compute runner. */

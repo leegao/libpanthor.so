@@ -1,6 +1,7 @@
 #include "vulkend_csf_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <unordered_map>
 
@@ -21,11 +22,24 @@ struct BdaAsRadix {
 
 } // namespace
 
+struct VulkendTlbEntry {
+    uint64_t mem_id = 0;
+    uint64_t vpn = ~0ULL;
+    uint32_t as_nr = ~0u;
+    vulkend_page_info_t page = {};
+};
+
+constexpr size_t kTlbSize = 1024u;
+constexpr size_t kTlbMask = kTlbSize - 1u;
+static std::atomic<uint64_t> g_vulkend_mem_next_id{1u};
+static thread_local VulkendTlbEntry g_vulkend_tlb[kTlbSize];
+
 struct vulkend_mem {
     vulkend_mem_ops_t ops = {};
     void *ops_ctx = nullptr;
     vulkend_fault_cb_t fault_cb = nullptr;
     void *fault_user = nullptr;
+    uint64_t mem_id = 0;
     std::unordered_map<uint32_t, BdaAsRadix> bda_radix;
 };
 
@@ -60,7 +74,12 @@ struct vulkend_mem *vulkend_mem_create(const vulkend_mem_ops_t *ops, void *ops_c
         mem->ops = *ops;
     }
     mem->ops_ctx = ops_ctx;
+    mem->mem_id = g_vulkend_mem_next_id.fetch_add(1u, std::memory_order_relaxed);
     return mem;
+}
+
+void vulkend_mem_invalidate_tlb(struct vulkend_mem *mem) {
+    if (mem) mem->mem_id = g_vulkend_mem_next_id.fetch_add(1u, std::memory_order_relaxed);
 }
 
 void vulkend_mem_destroy(struct vulkend_mem *mem) {
@@ -87,14 +106,23 @@ vulkend_mem_status_t vulkend_mem_check_page(struct vulkend_mem *mem,
                                  "vulkend_mem lookup_page callback not configured");
     }
 
-    vulkend_page_info_t page{};
     uint64_t vpn = gpu_va >> 12;
-    bool found = mem->ops.lookup_page(mem->ops_ctx, as_nr, vpn, &page);
-    if (!found || !page.valid || !page.host_ptr) {
-        return make_fault_status(mem, VULKEND_FAULT_MMU_TRANSLATION,
-                                 to_fault_access(required_access), as_nr,
-                                 page.fault_level & 3u, gpu_va,
-                                 "LPAE translation fault (unmapped page)");
+    VulkendTlbEntry &te = g_vulkend_tlb[vpn & kTlbMask];
+    vulkend_page_info_t page{};
+    if (te.mem_id == mem->mem_id && te.vpn == vpn && te.as_nr == as_nr && te.page.valid && te.page.host_ptr) {
+        page = te.page;
+    } else {
+        bool found = mem->ops.lookup_page(mem->ops_ctx, as_nr, vpn, &page);
+        if (!found || !page.valid || !page.host_ptr) {
+            return make_fault_status(mem, VULKEND_FAULT_MMU_TRANSLATION,
+                                     to_fault_access(required_access), as_nr,
+                                     page.fault_level & 3u, gpu_va,
+                                     "LPAE translation fault (unmapped page)");
+        }
+        te.mem_id = mem->mem_id;
+        te.vpn = vpn;
+        te.as_nr = as_nr;
+        te.page = page;
     }
 
     if ((page.perm_flags & static_cast<uint32_t>(required_access)) !=
@@ -276,6 +304,35 @@ bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
 void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr) {
     if (!mem) return;
     mem->bda_radix.erase(as_nr);
+}
+
+
+bool vulkend_mem_try_contiguous_host_ptr(struct vulkend_mem *mem,
+                                         uint32_t as_nr,
+                                         uint64_t gpu_va,
+                                         size_t size,
+                                         uint32_t required_perms,
+                                         void **out_host_ptr) {
+    if (!mem || !out_host_ptr || size == 0 || gpu_va == 0) return false;
+    *out_host_ptr = nullptr;
+    uint64_t start_vpn = gpu_va >> 12;
+    uint64_t end_vpn = (gpu_va + size - 1u) >> 12;
+    size_t first_off = static_cast<size_t>(gpu_va & 4095ULL);
+    uint8_t *expected_base = nullptr;
+    for (uint64_t vpn = start_vpn; vpn <= end_vpn; ++vpn) {
+        vulkend_page_info_t pg{};
+        if (!mem->ops.lookup_page || !mem->ops.lookup_page(mem->ops_ctx, as_nr, vpn, &pg)) return false;
+        if (!pg.valid || !pg.host_ptr) return false;
+        if ((pg.perm_flags & required_perms) != required_perms) return false;
+        auto *cur = static_cast<uint8_t *>(pg.host_ptr);
+        if (vpn == start_vpn) {
+            expected_base = cur;
+        } else if (cur != expected_base + (vpn - start_vpn) * 4096ULL) {
+            return false;
+        }
+    }
+    *out_host_ptr = expected_base + first_off;
+    return true;
 }
 
 } // extern "C"

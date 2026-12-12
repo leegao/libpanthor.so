@@ -266,9 +266,9 @@ static uint32_t apply_v2i16_swz(uint32_t v, uint8_t swz) noexcept {
     uint16_t h0 = static_cast<uint16_t>(v & 0xFFFFu);
     uint16_t h1 = static_cast<uint16_t>((v >> 16) & 0xFFFFu);
     switch (swz & 3u) {
-        case 0: return v; /* h01 */
+        case 0: return (static_cast<uint32_t>(h0) << 16) | h0; /* h00 */
         case 1: return (static_cast<uint32_t>(h0) << 16) | h1; /* h10 */
-        case 2: return (static_cast<uint32_t>(h0) << 16) | h0; /* h00 */
+        case 2: return v; /* h01 (identity) */
         case 3: return (static_cast<uint32_t>(h1) << 16) | h1; /* h11 */
         default: return v;
     }
@@ -321,11 +321,29 @@ static float snorm_to_f32(int32_t v, uint32_t bits) noexcept {
  * (float bits for UNORM/SNORM/SFLOAT formats, or uint32/int32 for integer formats),
  * applying the 12-bit Mali channel swizzle encoded in fmt22[11:0].
  */
+struct MaliFmtLutEntry {
+    bool known = false;
+    vulkend_format_info_t fi{};
+};
+
+static const MaliFmtLutEntry *get_mali_fmt_lut() noexcept {
+    static MaliFmtLutEntry lut[256];
+    static bool inited = false;
+    if (!inited) {
+        for (uint16_t c = 0; c < 256u; ++c) {
+            lut[c].known = (vulkend_lookup_mali_format(c, false, &lut[c].fi) == VULKEND_FAULT_NONE);
+        }
+        inited = true;
+    }
+    return lut;
+}
+
 static void unpack_mali_pixel(uint32_t fmt22, const uint8_t *in_buf, uint32_t bpp,
                               uint32_t out_rgba[4], bool *out_is_float) noexcept {
     uint32_t code = (fmt22 >> 12) & 0xFFu;
-    vulkend_format_info_t fi{};
-    bool known = (vulkend_lookup_mali_format(static_cast<uint16_t>(code), false, &fi) == VULKEND_FAULT_NONE);
+    const MaliFmtLutEntry &fe = get_mali_fmt_lut()[code];
+    const vulkend_format_info_t &fi = fe.fi;
+    bool known = fe.known;
 
     uint32_t raw_ch[4] = {0u, 0u, 0u, 0x3F800000u};
     bool is_float = true;
@@ -747,11 +765,47 @@ struct TexSurfaceInfo {
     bool afbc_ytr = false;
     bool afbc_tiled_hdr = false;
     uint32_t afbc_sb_size = 0;
+    const uint8_t *page0_host = nullptr;
+    uint32_t page0_avail = 0;
 };
+
+struct TexDescCacheEntry {
+    const void *mem = nullptr;
+    uint64_t srt_va = 0;
+    uint32_t tbl = ~0u;
+    uint32_t idx = ~0u;
+    bool ok = false;
+    TexSurfaceInfo info{};
+};
+static thread_local TexDescCacheEntry g_tex_desc_cache[8192];
+
+static bool read_tex_surface_info_uncached(const vulkend_dispatch_ctx_t *dispatch,
+                                           uint32_t tbl, uint32_t idx,
+                                           TexSurfaceInfo *out) noexcept;
 
 static bool read_tex_surface_info(const vulkend_dispatch_ctx_t *dispatch,
                                   uint32_t tbl, uint32_t idx,
                                   TexSurfaceInfo *out) noexcept {
+    if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
+    size_t slot = static_cast<size_t>((tbl * 131u + idx + (idx >> 1)) & 8191u);
+    TexDescCacheEntry &e = g_tex_desc_cache[slot];
+    if (e.mem == dispatch->mem && e.srt_va == dispatch->srt_va && e.tbl == tbl && e.idx == idx) {
+        if (e.ok) *out = e.info;
+        return e.ok;
+    }
+    bool ok = read_tex_surface_info_uncached(dispatch, tbl, idx, out);
+    e.mem = dispatch->mem;
+    e.srt_va = dispatch->srt_va;
+    e.tbl = tbl;
+    e.idx = idx;
+    e.ok = ok;
+    if (ok) e.info = *out;
+    return ok;
+}
+
+static bool read_tex_surface_info_uncached(const vulkend_dispatch_ctx_t *dispatch,
+                                           uint32_t tbl, uint32_t idx,
+                                           TexSurfaceInfo *out) noexcept {
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
     uint64_t rtd = 0;
     uint32_t rtd_idx = (tbl == 62u) ? idx : tbl;
@@ -786,10 +840,13 @@ static bool read_tex_surface_info(const vulkend_dispatch_ctx_t *dispatch,
         out->afbc_sb_size = (plane[0] >> 8) & 7u;
         out->afbc_ytr = ((plane[0] >> 16) & 1u) != 0;
         out->afbc_tiled_hdr = ((plane[0] >> 19) & 1u) != 0;
-        uint32_t pixfmt = out->fmt22 & 0xFFu;
-        if (pixfmt == 194u || pixfmt == 195u || pixfmt == 196u || pixfmt == 202u) out->bpp = 2u;
-        else if (pixfmt == 192u || pixfmt == 193u) out->bpp = 1u;
-        else out->bpp = 4u;
+        uint32_t code = (out->fmt22 >> 12) & 0xFFu;
+        vulkend_format_info_t fi{};
+        if (vulkend_lookup_mali_format(static_cast<uint16_t>(code), false, &fi) == VULKEND_FAULT_NONE && fi.bytes_per_block > 0u) {
+            out->bpp = fi.bytes_per_block;
+        } else {
+            out->bpp = 4u;
+        }
         out->row_stride = plane[4];
         out->slice_stride = plane[6];
     } else {
@@ -798,6 +855,15 @@ static bool read_tex_surface_info(const vulkend_dispatch_ctx_t *dispatch,
         out->bpp = clump_format_bpp(clump_fmt);
         out->row_stride = plane[4];
         out->slice_stride = plane[6];
+        if (out->plane_ptr != 0) {
+            vulkend_page_info_t pi{};
+            if (vulkend_mem_check_page(dispatch->mem, dispatch->as_nr, out->plane_ptr,
+                                       VULKEND_ACCESS_READ, &pi).ok && pi.valid && pi.host_ptr) {
+                uint32_t off = static_cast<uint32_t>(out->plane_ptr & 4095u);
+                out->page0_host = static_cast<const uint8_t *>(pi.host_ptr) + off;
+                out->page0_avail = 4096u - off;
+            }
+        }
     }
     return true;
 }
@@ -860,11 +926,13 @@ static bool resolve_lea_tex_addr(const vulkend_dispatch_ctx_t *dispatch,
  */
 static void decode_tex_handle(uint64_t handle, bool wide_indices,
                               uint32_t *out_tbl, uint32_t *out_idx) noexcept {
-    uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
     if (wide_indices) {
-        *out_tbl = (lo >> 24) & 0x3Fu;
-        *out_idx = lo & 0xFFFFFFu;
+        /* Mali Valhall v10+ wide 64-bit handle: hi32 = texture (tbl[31:24], idx[23:0]), lo32 = sampler. */
+        uint32_t hi = static_cast<uint32_t>(handle >> 32);
+        *out_tbl = (hi >> 24) & 0x3Fu;
+        *out_idx = hi & 0xFFFFFFu;
     } else {
+        uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
         /* Mali Valhall v10+ non-wide 32-bit image handle:
          * bits [31:27] = texture table (5 bits), bits [26:16] = texture index (11 bits);
          * bits [15:11] = sampler table (5 bits), bits [10:0]  = sampler index (11 bits). */
@@ -883,15 +951,50 @@ struct SamplerInfo {
     uint32_t border_rgba[4] = {0u, 0u, 0u, 0x3F800000u};
 };
 
+struct SamplerDescCacheEntry {
+    const void *mem = nullptr;
+    uint64_t srt_va = 0;
+    uint64_t handle = 0;
+    bool wide = false;
+    bool ok = false;
+    SamplerInfo info{};
+};
+static thread_local SamplerDescCacheEntry g_smp_desc_cache[8192];
+
+static bool read_sampler_info_uncached(const vulkend_dispatch_ctx_t *dispatch,
+                                       uint64_t handle, bool wide_indices,
+                                       SamplerInfo *out) noexcept;
+
 static bool read_sampler_info(const vulkend_dispatch_ctx_t *dispatch,
                               uint64_t handle, bool wide_indices,
                               SamplerInfo *out) noexcept {
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
+    size_t slot = static_cast<size_t>(((handle >> 16) ^ handle ^ (handle >> 1)) & 8191u);
+    SamplerDescCacheEntry &e = g_smp_desc_cache[slot];
+    if (e.mem == dispatch->mem && e.srt_va == dispatch->srt_va &&
+        e.handle == handle && e.wide == wide_indices) {
+        if (e.ok) *out = e.info;
+        return e.ok;
+    }
+    bool ok = read_sampler_info_uncached(dispatch, handle, wide_indices, out);
+    e.mem = dispatch->mem;
+    e.srt_va = dispatch->srt_va;
+    e.handle = handle;
+    e.wide = wide_indices;
+    e.ok = ok;
+    if (ok) e.info = *out;
+    return ok;
+}
+
+static bool read_sampler_info_uncached(const vulkend_dispatch_ctx_t *dispatch,
+                                       uint64_t handle, bool wide_indices,
+                                       SamplerInfo *out) noexcept {
+    if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
     uint32_t tbl = 0, idx = 0;
     if (wide_indices) {
-        uint32_t hi = static_cast<uint32_t>(handle >> 32);
-        tbl = (hi >> 24) & 0x3Fu;
-        idx = hi & 0xFFFFFFu;
+        uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
+        tbl = (lo >> 24) & 0x3Fu;
+        idx = lo & 0xFFFFFFu;
     } else {
         uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFu);
         tbl = (lo >> 11) & 0x1Fu;
@@ -1047,7 +1150,15 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
     uint64_t va = calc_texel_va(dispatch, si, static_cast<uint32_t>(ix),
                                 static_cast<uint32_t>(iy),
                                 static_cast<uint32_t>(iz));
-    if (va == 0 || !vulkend_mem_read(dispatch->mem, dispatch->as_nr, va, buf, bpp, VULKEND_ACCESS_READ).ok) {
+    if (va == 0) {
+        out_rgba[0] = out_rgba[1] = out_rgba[2] = out_rgba[3] = 0u;
+        return false;
+    }
+    if (si.page0_host && va >= si.plane_ptr && (va - si.plane_ptr) + bpp <= si.page0_avail) {
+        unpack_mali_pixel(si.fmt22, si.page0_host + (va - si.plane_ptr), bpp, out_rgba, nullptr);
+        return true;
+    }
+    if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr, va, buf, bpp, VULKEND_ACCESS_READ).ok) {
         out_rgba[0] = out_rgba[1] = out_rgba[2] = out_rgba[3] = 0u;
         return false;
     }
@@ -1072,8 +1183,9 @@ static bool exec_tex_op(NterpWarpState &warp,
     const bool is_gather = str_eq(op_name, "TEX_GATHER");
     const uint32_t gather_comp = static_cast<uint32_t>((insn.raw >> 14) & 3u);
 
-    for (uint8_t l = 0; l < nlanes; ++l) {
-        if (((active >> l) & 1u) == 0) continue;
+    const uint32_t active_clamped = (nlanes >= 32u) ? active : (active & ((1u << nlanes) - 1u));
+    for (uint32_t bm_l = active_clamped; bm_l != 0u; bm_l &= (bm_l - 1u)) {
+        const uint8_t l = static_cast<uint8_t>(__builtin_ctz(bm_l));
         uint64_t handle = nterp_read_src64(warp, l, insn.src[0], insn.fau_page);
         uint32_t tbl = 0, idx = 0;
         decode_tex_handle(handle, wide, &tbl, &idx);
@@ -1344,6 +1456,136 @@ static bool resolve_attr_addr(const vulkend_dispatch_ctx_t *dispatch,
     return true;
 }
 
+
+enum FastAluOp : uint8_t {
+    FALU_FALLBACK = 0,
+    FALU_MOV,
+    FALU_MOV_IMM,
+    FALU_IADD32,
+    FALU_ISUB32,
+    FALU_IMUL32,
+    FALU_LSHIFT32,
+    FALU_AND32,
+    FALU_OR32,
+    FALU_XOR32,
+    FALU_ICMP,
+    FALU_FADD_F32,
+    FALU_FMUL_F32,
+    FALU_FMA_F32,
+    FALU_CLZ32,
+};
+
+static inline uint32_t read_src32_fast(const NterpWarpState &warp, uint8_t lane,
+                                       uint8_t src_enc, uint8_t fau_page) noexcept {
+    if (src_enc < 0x80u) return warp.gpr[lane][src_enc & 0x3Fu];
+    if (src_enc < 0xC0u) return warp.fau_uniforms[((static_cast<uint32_t>(fau_page) & 3u) << 6) | (src_enc & 0x3Fu)];
+    return nterp_read_src32(warp, lane, src_enc, fau_page);
+}
+
+static inline void write_gpr32_fast(NterpWarpState &warp, uint8_t lane, uint8_t dst_reg,
+                                    uint32_t val, uint8_t dest_kind, uint8_t dest_width) noexcept {
+    if (dest_kind == NTERP_DEST_FULL32 && dest_width == 3u) {
+        warp.gpr[lane][dst_reg] = val;
+        return;
+    }
+    nterp_stage_c_write32(warp, lane, dst_reg, val,
+                          static_cast<NterpDestKind>(dest_kind), dest_width);
+}
+
+enum FastSpecialOp : uint8_t {
+    OPSP_OTHER = 0,
+    OPSP_ALU,
+    OPSP_NOP,
+    OPSP_TEX,
+    OPSP_LEA_BUF_IMM,
+    OPSP_WMASK,
+    OPSP_CLPER,
+    OPSP_LD_CVT,
+    OPSP_BRANCH,
+};
+
+struct OpFastEntry {
+    uint8_t is_pure_alu = 0;
+    uint8_t is_64 = 0;
+    uint8_t is_signed = 0;
+    uint8_t cmp_and = 0;
+    uint8_t cmp_or = 0;
+    uint8_t alu_op = FALU_FALLBACK;
+    uint8_t special_op = OPSP_OTHER;
+    uint8_t branch_flags = 0;
+};
+
+static const OpFastEntry *get_op_fast_table() noexcept {
+    static OpFastEntry tbl[kNterpTotalSpecs];
+    static bool inited = false;
+    if (!inited) {
+        for (size_t i = 0; i < kNterpTotalSpecs; ++i) {
+            const NterpOpMeta &m = kNterpOpMeta[i];
+            OpFastEntry &e = tbl[i];
+            const char *nm = m.name ? m.name : "";
+            const char *vr = m.variant ? m.variant : "";
+            e.is_64 = str_contains(vr, "64") ? 1u : 0u;
+            e.is_signed = (str_contains(vr, "s32") || str_contains(vr, "s64") ||
+                           str_contains(vr, "s16") || str_contains(vr, "s8")) ? 1u : 0u;
+            e.cmp_and = str_contains(nm, "ICMP_AND") ? 1u : 0u;
+            e.cmp_or = str_contains(nm, "ICMP_OR") ? 1u : 0u;
+
+            bool special = (m.sem_class >= NTERP_SEM_CONTROL_FLOW ||
+                            str_eq(nm, "BARRIER") || str_eq(nm, "WMASK") ||
+                            str_eq(nm, "CLPER") || str_eq(nm, "CLPER_OR") ||
+                            str_eq(nm, "JUMP") || str_eq(nm, "DISCARD") ||
+                            str_eq(nm, "ATEST") || str_eq(nm, "BLEND") ||
+                            str_eq(nm, "LD_TILE") || str_eq(nm, "ST_TILE") ||
+                            str_eq(nm, "ZS_EMIT") || str_eq(nm, "LD_VAR_SPECIAL") ||
+                            str_contains(nm, "TEX") || str_contains(nm, "LEA_") ||
+                            str_contains(nm, "LD_") || str_contains(nm, "ST_") ||
+                            str_contains(nm, "LOAD") || str_contains(nm, "STORE") ||
+                            str_contains(nm, "ATOM") || str_contains(nm, "BRANCH") ||
+                            str_contains(nm, "CALL") || str_contains(nm, "RET"));
+            e.is_pure_alu = special ? 0u : 1u;
+            if (e.is_pure_alu) {
+                e.special_op = OPSP_ALU;
+            } else if (m.sem_class == NTERP_SEM_NOP) {
+                e.special_op = OPSP_NOP;
+            } else if (str_eq(nm, "TEX_FETCH") || str_eq(nm, "TEX_SINGLE") || str_eq(nm, "TEX_GATHER")) {
+                e.special_op = OPSP_TEX;
+            } else if (str_eq(nm, "LEA_BUF_IMM") || str_eq(nm, "LEA_PKA")) {
+                e.special_op = OPSP_LEA_BUF_IMM;
+            } else if (str_eq(nm, "WMASK")) {
+                e.special_op = OPSP_WMASK;
+            } else if (str_eq(nm, "CLPER") || str_eq(nm, "CLPER_OR")) {
+                e.special_op = OPSP_CLPER;
+            } else if (str_eq(nm, "LD_CVT") || str_eq(nm, "ST_CVT")) {
+                e.special_op = OPSP_LD_CVT;
+            } else if (m.sem_class == NTERP_SEM_CONTROL_FLOW && str_contains(nm, "BRANCH")) {
+                e.special_op = OPSP_BRANCH;
+                if (str_contains(nm, "BRANCHZ")) e.branch_flags |= 1u;
+                else if (str_contains(nm, "BRANCHNZ")) e.branch_flags |= 2u;
+                if (str_eq(nm, "BRANCH")) e.branch_flags |= 4u;
+            }
+            if (e.is_pure_alu && !e.is_64) {
+                bool is_v2 = str_contains(vr, "v2") || str_contains(vr, "f16") || str_contains(vr, "i8") || str_contains(vr, "v4");
+                if (str_eq(nm, "MOV")) e.alu_op = FALU_MOV;
+                else if (str_eq(nm, "MOV_IMM")) e.alu_op = FALU_MOV_IMM;
+                else if (!is_v2 && m.sem_class == NTERP_SEM_ALU_INT && str_eq(nm, "IADD")) e.alu_op = FALU_IADD32;
+                else if (!is_v2 && m.sem_class == NTERP_SEM_ALU_INT && str_eq(nm, "ISUB")) e.alu_op = FALU_ISUB32;
+                else if (!is_v2 && m.sem_class == NTERP_SEM_ALU_INT && str_eq(nm, "IMUL")) e.alu_op = FALU_IMUL32;
+                else if (!is_v2 && str_eq(nm, "LSHIFT")) e.alu_op = FALU_LSHIFT32;
+                else if (!is_v2 && str_eq(nm, "AND")) e.alu_op = FALU_AND32;
+                else if (!is_v2 && str_eq(nm, "OR")) e.alu_op = FALU_OR32;
+                else if (!is_v2 && str_eq(nm, "XOR")) e.alu_op = FALU_XOR32;
+                else if (str_contains(nm, "ICMP")) e.alu_op = FALU_ICMP;
+                else if (!is_v2 && str_eq(nm, "FADD")) e.alu_op = FALU_FADD_F32;
+                else if (!is_v2 && str_eq(nm, "FMUL")) e.alu_op = FALU_FMUL_F32;
+                else if (!is_v2 && str_eq(nm, "FMA")) e.alu_op = FALU_FMA_F32;
+                else if (!is_v2 && str_eq(nm, "CLZ")) e.alu_op = FALU_CLZ32;
+            }
+        }
+        inited = true;
+    }
+    return tbl;
+}
+
 static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                                     NterpReconvStack &reconv,
                                     NterpScoreboard &sb,
@@ -1358,6 +1600,70 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
     const uint8_t nlanes = warp.num_lanes;
     const uint32_t active = warp.active_mask;
     const uint32_t non_helper = nterp_non_helper_mask(warp);
+    const OpFastEntry &op_fast = get_op_fast_table()[insn.opcode];
+    switch (op_fast.special_op) {
+        case OPSP_ALU:
+            goto alu_fast_path;
+        case OPSP_NOP:
+            warp.pc += 8u;
+            return NterpCfStatus::CONTINUE;
+        case OPSP_TEX:
+            exec_tex_op(warp, insn, meta.name, dispatch);
+            return NterpCfStatus::CONTINUE;
+        case OPSP_LEA_BUF_IMM:
+            goto lea_buf_fast_path;
+        case OPSP_WMASK:
+            goto wmask_fast_path;
+        case OPSP_CLPER:
+            goto clper_fast_path;
+        case OPSP_LD_CVT:
+            goto ld_cvt_fast_path;
+        case OPSP_BRANCH: {
+            const uint32_t am = (nlanes >= 32u) ? active : (active & ((1u << nlanes) - 1u));
+            int32_t raw_off = static_cast<int32_t>(insn.imm32 & 0x07FFFFFFu);
+            if (raw_off & 0x04000000) raw_off |= ~0x07FFFFFF;
+            bool is_z;
+            if (op_fast.branch_flags & 1u) is_z = true;
+            else if (op_fast.branch_flags & 2u) is_z = false;
+            else is_z = (((insn.raw >> 36) & 1u) != 0);
+            int32_t rel_from_pc = (op_fast.branch_flags & 4u) ? (raw_off + 1) : raw_off;
+            if (am != 0u && (am & (am - 1u)) == 0u) {
+                const uint8_t l = static_cast<uint8_t>(__builtin_ctz(am));
+                uint32_t cv = read_src32_fast(warp, l, insn.src[0], insn.fau_page);
+                bool take = is_z ? (cv == 0u) : (cv != 0u);
+                if (take) {
+                    int64_t disp = static_cast<int64_t>(rel_from_pc) * 8LL;
+                    if (disp < 0 && static_cast<uint64_t>(-disp) > warp.pc) {
+                        if (out_fault) *out_fault = NTERP_FAULT_INSTR_INVALID_PC;
+                        return NterpCfStatus::FAULT;
+                    }
+                    warp.pc = static_cast<uint64_t>(static_cast<int64_t>(warp.pc) + disp);
+                } else {
+                    warp.pc += 8u;
+                }
+                return NterpCfStatus::CONTINUE;
+            }
+            uint32_t cond_vals[kNterpMaxLanes] = {};
+            for (uint32_t bm = am; bm != 0u; bm &= (bm - 1u)) {
+                const uint8_t l = static_cast<uint8_t>(__builtin_ctz(bm));
+                cond_vals[l] = read_src32_fast(warp, l, insn.src[0], insn.fau_page);
+            }
+            uint64_t target_pc = static_cast<uint64_t>(static_cast<int64_t>(warp.pc) + static_cast<int64_t>(rel_from_pc) * 8LL);
+            NterpFault f = NTERP_FAULT_NONE;
+            NterpCfStatus cf = nterp_exec_branch(warp, reconv,
+                                                 is_z ? NterpBranchMode::BRANCHZ : NterpBranchMode::BRANCHNZ,
+                                                 rel_from_pc,
+                                                 target_pc > warp.pc ? target_pc : warp.pc + 8u,
+                                                 cond_vals, &f);
+            if (cf == NterpCfStatus::FAULT && f != NTERP_FAULT_NONE) {
+                if (out_fault) *out_fault = f;
+                return NterpCfStatus::FAULT;
+            }
+            return NterpCfStatus::CONTINUE;
+        }
+        default:
+            break;
+    }
 
     if (insn.sem_class == NTERP_SEM_NOP) {
         warp.pc += 8u;
@@ -1430,12 +1736,14 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
         return NterpCfStatus::CONTINUE;
     }
 
-    if (str_eq(meta.name, "LEA_PKA") || str_eq(meta.name, "LEA_BUF_IMM")) {
+lea_buf_fast_path:
+    if (op_fast.special_op == OPSP_LEA_BUF_IMM || str_eq(meta.name, "LEA_PKA") || str_eq(meta.name, "LEA_BUF_IMM")) {
         uint8_t dst_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-        for (uint8_t l = 0; l < nlanes; ++l) {
-            if (((active >> l) & 1u) == 0) continue;
+        const uint32_t am_lea = (nlanes >= 32u) ? active : (active & ((1u << nlanes) - 1u));
+        for (uint32_t bm = am_lea; bm != 0u; bm &= (bm - 1u)) {
+            const uint8_t l = static_cast<uint8_t>(__builtin_ctz(bm));
             uint32_t byte_off = (insn.num_srcs >= 1u)
-                                    ? nterp_read_src32(warp, l, insn.src[0], insn.fau_page)
+                                    ? read_src32_fast(warp, l, insn.src[0], insn.fau_page)
                                     : 0u;
             uint32_t tbl = 0, idx = 0;
             if (str_eq(meta.name, "LEA_PKA") && insn.num_srcs >= 2u) {
@@ -1537,36 +1845,44 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
         return NterpCfStatus::CONTINUE;
     }
 
-    if (str_eq(meta.name, "WMASK")) {
+wmask_fast_path:
+    if (op_fast.special_op == OPSP_WMASK || str_eq(meta.name, "WMASK")) {
         uint8_t dst_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
         uint8_t sg_enc = static_cast<uint8_t>((insn.raw >> 36) & 0xFu);
         uint32_t sg_size = 2u << (sg_enc & 3u);
         if (sg_size > nlanes) sg_size = nlanes;
-        uint32_t preds[kNterpMaxLanes] = {};
-        for (uint8_t l = 0; l < nlanes; ++l) {
-            if (((active >> l) & 1u) == 0) continue;
-            preds[l] = (insn.num_srcs >= 1u) ? nterp_read_src32(warp, l, insn.src[0], insn.fau_page) : 1u;
+        const uint32_t am = (nlanes >= 32u) ? active : (active & ((1u << nlanes) - 1u));
+        if (am != 0u && (am & (am - 1u)) == 0u) {
+            const uint8_t l = static_cast<uint8_t>(__builtin_ctz(am));
+            uint32_t pred = (insn.num_srcs >= 1u) ? read_src32_fast(warp, l, insn.src[0], insn.fau_page) : 1u;
+            uint32_t ballot = (pred != 0u) ? (1u << (l & (sg_size - 1u))) : 0u;
+            if (dst_reg < 64u) write_gpr32_fast(warp, l, dst_reg, ballot, insn.dest_kind, 3u);
+            warp.pc += 8u;
+            return NterpCfStatus::CONTINUE;
         }
-        for (uint8_t l = 0; l < nlanes; ++l) {
-            if (((active >> l) & 1u) == 0) continue;
+        uint32_t preds[kNterpMaxLanes] = {};
+        for (uint32_t bm = am; bm != 0u; bm &= (bm - 1u)) {
+            const uint8_t l = static_cast<uint8_t>(__builtin_ctz(bm));
+            preds[l] = (insn.num_srcs >= 1u) ? read_src32_fast(warp, l, insn.src[0], insn.fau_page) : 1u;
+        }
+        for (uint32_t bm = am; bm != 0u; bm &= (bm - 1u)) {
+            const uint8_t l = static_cast<uint8_t>(__builtin_ctz(bm));
             uint32_t sg_base = l & ~(sg_size - 1u);
             uint32_t ballot = 0;
             for (uint32_t k = 0; k < sg_size && (sg_base + k) < nlanes; ++k) {
                 uint32_t sl = sg_base + k;
-                if (((active >> sl) & 1u) != 0 && preds[sl] != 0u) {
+                if (((am >> sl) & 1u) != 0 && preds[sl] != 0u) {
                     ballot |= (1u << k);
                 }
             }
-            if (dst_reg < 64u) {
-                nterp_stage_c_write32(warp, l, dst_reg, ballot,
-                                      static_cast<NterpDestKind>(insn.dest_kind), 3u);
-            }
+            if (dst_reg < 64u) write_gpr32_fast(warp, l, dst_reg, ballot, insn.dest_kind, 3u);
         }
         warp.pc += 8u;
         return NterpCfStatus::CONTINUE;
     }
 
-    if (str_eq(meta.name, "CLPER") || str_eq(meta.name, "CLPER_OR")) {
+clper_fast_path:
+    if (op_fast.special_op == OPSP_CLPER || str_eq(meta.name, "CLPER") || str_eq(meta.name, "CLPER_OR")) {
         uint8_t dst_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
         uint8_t inactive_mode = static_cast<uint8_t>((insn.raw >> 22) & 0xFu);
         uint8_t lanes1 = static_cast<uint8_t>((insn.raw >> 26) & 0xFu);
@@ -1578,10 +1894,11 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
 
         uint32_t s0_all[kNterpMaxLanes] = {};
         uint32_t s1_all[kNterpMaxLanes] = {};
-        for (uint8_t l = 0; l < nlanes; ++l) {
-            if (((active >> l) & 1u) == 0) continue;
-            s0_all[l] = nterp_read_src32(warp, l, insn.src[0], insn.fau_page);
-            uint32_t raw_s1 = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : 0u;
+        const uint32_t am_clp = (nlanes >= 32u) ? active : (active & ((1u << nlanes) - 1u));
+        for (uint32_t bm = am_clp; bm != 0u; bm &= (bm - 1u)) {
+            const uint8_t l = static_cast<uint8_t>(__builtin_ctz(bm));
+            s0_all[l] = read_src32_fast(warp, l, insn.src[0], insn.fau_page);
+            uint32_t raw_s1 = (insn.num_srcs >= 2u) ? read_src32_fast(warp, l, insn.src[1], insn.fau_page) : 0u;
             uint32_t byte_idx = (lanes1 >= 4u && lanes1 <= 7u) ? (lanes1 - 4u) : (lanes1 & 3u);
             s1_all[l] = (raw_s1 >> (byte_idx * 8u)) & 0xFFu;
         }
@@ -1722,6 +2039,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
         return NterpCfStatus::CONTINUE;
     }
 
+ld_cvt_fast_path:
     if (str_eq(meta.name, "ST_CVT") || str_eq(meta.name, "LD_CVT")) {
         const bool is_st = str_eq(meta.name, "ST_CVT");
         uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -1855,6 +2173,64 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
         uint32_t rt = static_cast<uint32_t>((insn.raw >> 8) & 0x7u);
         uint32_t sr_cnt = static_cast<uint32_t>(((insn.raw >> 33) & 0x7u));
         if (gfx_ctx && rt < 8u) {
+            if (!gfx_ctx->in_blend_shader && gfx_ctx->rt_blend_shader[rt] != nullptr) {
+                /* Execute programmable Valhall blend shader (mode == 0). */
+                uint32_t bs_mask = 0u;
+                for (uint8_t l = 0; l < nlanes && l < 4u; ++l) {
+                    if (((non_helper >> l) & 1u) == 0) continue;
+                    uint32_t cov = (insn.src[2] != 0xFFu)
+                                       ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page)
+                                       : warp.gpr[l][60];
+                    if ((cov & 0xFFFFu) != 0u) bs_mask |= (1u << l);
+                }
+                if (bs_mask != 0u) {
+                    NterpWarpState bs_warp = warp;
+                    bs_warp.pc = 0u;
+                    bs_warp.active_mask = bs_mask;
+                    bs_warp.discard_mask = 0u;
+                    bs_warp.specials.shader_base_va = gfx_ctx->rt_blend_shader_va[rt];
+                    if (sr_reg != 0u) {
+                        for (uint8_t l = 0; l < 4u; ++l) {
+                            for (uint32_t c = 0; c < 4u && sr_reg + c < 64u; ++c) {
+                                bs_warp.gpr[l][c] = warp.gpr[l][sr_reg + c];
+                            }
+                        }
+                    }
+                    const NterpDecodedShader &bs = *gfx_ctx->rt_blend_shader[rt];
+                    const uint64_t bs_bytes = static_cast<uint64_t>(bs.insns.size()) * 8ULL;
+                    NterpReconvStack bs_reconv{};
+                    NterpScoreboard bs_sb{};
+                    bs_sb.reset();
+                    gfx_ctx->in_blend_shader = true;
+                    for (uint32_t bs_step = 0; bs_step < 4096u; ++bs_step) {
+                        if (bs_warp.pc >= bs_bytes || bs_warp.active_mask == 0u) {
+                            if (bs_reconv.depth > 0) {
+                                nterp_check_reconverge(bs_warp, bs_reconv);
+                                if (bs_warp.pc < bs_bytes && bs_warp.active_mask != 0u) continue;
+                            }
+                            break;
+                        }
+                        const NterpInsn &bs_insn = bs.insns[bs_warp.pc / 8u];
+                        NterpFault bf = NTERP_FAULT_NONE;
+                        uint64_t bva = 0;
+                        NterpCfStatus bcf = exec_warp_insn(bs_warp, bs_reconv, bs_sb, bs_insn,
+                                                           dispatch, srt_cache, bs_bytes,
+                                                           &bf, &bva, gfx_ctx);
+                        if (bcf == NterpCfStatus::FAULT) break;
+                        if (bs_insn.flow == 15u) {
+                            if (bs_reconv.depth > 0) {
+                                nterp_check_reconverge(bs_warp, bs_reconv);
+                                if (bs_warp.pc < bs_bytes && bs_warp.active_mask != 0u) continue;
+                            }
+                            break;
+                        }
+                        nterp_check_reconverge(bs_warp, bs_reconv);
+                    }
+                    gfx_ctx->in_blend_shader = false;
+                }
+                warp.pc += 8u;
+                return NterpCfStatus::CONTINUE;
+            }
             for (uint8_t l = 0; l < nlanes && l < 4u; ++l) {
                 if (((non_helper >> l) & 1u) == 0) continue;
                 uint32_t cov = (insn.src[2] != 0xFFu) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : warp.gpr[l][60];
@@ -1880,10 +2256,24 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         src_c.z = (sr_reg + 2u < 64u) ? bits_to_f32(warp.gpr[l][sr_reg + 2u]) : 0.0f;
                         src_c.w = (sr_reg + 3u < 64u) ? bits_to_f32(warp.gpr[l][sr_reg + 3u]) : 1.0f;
                     }
-                    gfx_ctx->rt_color[rt][l] = nterp_blend_pixel(src_c, gfx_ctx->rt_color[rt][l], gfx_ctx->rt_blend[rt]);
+                    if (gfx_ctx->in_blend_shader) {
+                        /* Blend shader emits an opaque BLEND to commit the already-blended pixel. */
+                        gfx_ctx->rt_color[rt][l] = src_c;
+                    } else {
+                        gfx_ctx->rt_color[rt][l] = nterp_blend_pixel(src_c, gfx_ctx->rt_color[rt][l], gfx_ctx->rt_blend[rt]);
+                    }
                     gfx_ctx->rt_written[rt] |= static_cast<uint8_t>(1u << l);
                 }
             }
+        }
+        warp.pc += 8u;
+        return NterpCfStatus::CONTINUE;
+    }
+
+    if (str_eq(meta.name, "JUMP")) {
+        if (gfx_ctx && gfx_ctx->in_blend_shader) {
+            warp.pc = code_bytes;
+            return NterpCfStatus::CONTINUE;
         }
         warp.pc += 8u;
         return NterpCfStatus::CONTINUE;
@@ -1912,9 +2302,21 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                     gfx_ctx->rt_written[rt] |= static_cast<uint8_t>(1u << l);
                 } else {
                     const NterpVec4 &c = gfx_ctx->rt_color[rt][l];
-                    uint32_t out_w[4] = { f32_to_bits(c.x), f32_to_bits(c.y), f32_to_bits(c.z), f32_to_bits(c.w) };
-                    for (uint32_t k = 0; k < vecsize && sr_reg + k < 64u; ++k) {
-                        warp.gpr[l][sr_reg + k] = out_w[k];
+                    uint32_t sr_cnt = static_cast<uint32_t>((insn.raw >> 33) & 0x7u);
+                    uint32_t regfmt = static_cast<uint32_t>((insn.raw >> 24) & 0x7u);
+                    if (sr_cnt == 2u || regfmt == 3u) {
+                        /* Packed v2f16 in 2 staging registers (used by Valhall blend shaders). */
+                        uint32_t w0 = static_cast<uint32_t>(f32_to_f16(c.x)) |
+                                      (static_cast<uint32_t>(f32_to_f16(c.y)) << 16);
+                        uint32_t w1 = static_cast<uint32_t>(f32_to_f16(c.z)) |
+                                      (static_cast<uint32_t>(f32_to_f16(c.w)) << 16);
+                        if (sr_reg + 0u < 64u) warp.gpr[l][sr_reg + 0u] = w0;
+                        if (sr_reg + 1u < 64u) warp.gpr[l][sr_reg + 1u] = w1;
+                    } else {
+                        uint32_t out_w[4] = { f32_to_bits(c.x), f32_to_bits(c.y), f32_to_bits(c.z), f32_to_bits(c.w) };
+                        for (uint32_t k = 0; k < vecsize && sr_reg + k < 64u; ++k) {
+                            warp.gpr[l][sr_reg + k] = out_w[k];
+                        }
                     }
                 }
             }
@@ -2249,9 +2651,9 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
         return NterpCfStatus::CONTINUE;
     }
 
-    const bool is_64_op = str_contains(meta.variant, "64");
-    const bool is_signed_op = str_contains(meta.variant, "s32") || str_contains(meta.variant, "s64") ||
-                              str_contains(meta.variant, "s16") || str_contains(meta.variant, "s8");
+alu_fast_path:
+    const bool is_64_op = (op_fast.is_64 != 0);
+    const bool is_signed_op = (op_fast.is_signed != 0);
 
     if (is_64_op && (str_contains(meta.name, "IADD") || str_contains(meta.name, "ISUB") ||
                      str_contains(meta.name, "IMUL") || str_eq(meta.name, "SHADD") ||
@@ -2274,13 +2676,14 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
         return NterpCfStatus::CONTINUE;
     }
 
-    for (uint8_t l = 0; l < nlanes; ++l) {
-        if (((active >> l) & 1u) == 0) continue;
+    const uint32_t active_clamped = (nlanes >= 32u) ? active : (active & ((1u << nlanes) - 1u));
+    for (uint32_t m_lane = active_clamped; m_lane != 0u; m_lane &= (m_lane - 1u)) {
+        const uint8_t l = static_cast<uint8_t>(__builtin_ctz(m_lane));
 
-        uint32_t raw_s0 = (insn.num_srcs >= 1u) ? nterp_read_src32(warp, l, insn.src[0], insn.fau_page) : 0u;
-        uint32_t imm_val = (kNterpOpMeta[insn.opcode].imm_w > 0) ? insn.imm32 : static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
-        uint32_t raw_s1 = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : imm_val;
-        uint32_t raw_s2 = (insn.src[2] != 0xFFu) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
+        uint32_t raw_s0 = (insn.num_srcs >= 1u) ? read_src32_fast(warp, l, insn.src[0], insn.fau_page) : 0u;
+        uint32_t imm_val = (meta.imm_w > 0) ? insn.imm32 : static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
+        uint32_t raw_s1 = (insn.num_srcs >= 2u) ? read_src32_fast(warp, l, insn.src[1], insn.fau_page) : imm_val;
+        uint32_t raw_s2 = (insn.src[2] != 0xFFu) ? read_src32_fast(warp, l, insn.src[2], insn.fau_page) : 0u;
 
         uint32_t s0 = apply_int_swz32(raw_s0, insn.swz[0], is_signed_op);
         uint32_t s1 = apply_int_swz32(raw_s1, insn.swz[1], is_signed_op);
@@ -2295,16 +2698,143 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             return bits;
         };
 
-        if (str_eq(meta.name, "FADD") || str_eq(meta.name, "FMUL") ||
+        auto apply_v2f16_mod = [](uint32_t bits, uint8_t swz, bool do_abs, bool do_neg) noexcept -> uint32_t {
+            uint32_t v = apply_v2i16_swz(bits, swz);
+            if (do_abs) v &= 0x7FFF7FFFu;
+            if (do_neg) v ^= 0x80008000u;
+            return v;
+        };
+
+        bool fast_done = true;
+        switch (op_fast.alu_op) {
+            case FALU_MOV:
+                res = (insn.num_srcs >= 1u) ? s0 : insn.imm32;
+                break;
+            case FALU_MOV_IMM:
+                res = static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
+                break;
+            case FALU_IADD32:
+                res = s0 + s1;
+                break;
+            case FALU_ISUB32:
+                res = s0 - s1;
+                break;
+            case FALU_IMUL32:
+                res = s0 * s1;
+                break;
+            case FALU_LSHIFT32: {
+                bool not2 = ((insn.raw >> 29) & 1u) != 0;
+                bool not_res = ((insn.raw >> 30) & 1u) != 0;
+                uint32_t c2 = not2 ? ~s2 : s2;
+                res = (s0 << (s1 & 0x1Fu)) | c2;
+                if (not_res) res = ~res;
+                break;
+            }
+            case FALU_AND32: {
+                bool not2 = ((insn.raw >> 29) & 1u) != 0;
+                bool not_res = ((insn.raw >> 30) & 1u) != 0;
+                uint32_t c2 = not2 ? ~s2 : s2;
+                res = s0 & (insn.num_srcs >= 3u ? c2 : (not2 ? ~s1 : s1));
+                if (not_res) res = ~res;
+                break;
+            }
+            case FALU_OR32: {
+                bool not2 = ((insn.raw >> 29) & 1u) != 0;
+                bool not_res = ((insn.raw >> 30) & 1u) != 0;
+                uint32_t c2 = not2 ? ~s2 : s2;
+                res = s0 | (insn.num_srcs >= 3u ? c2 : (not2 ? ~s1 : s1));
+                if (not_res) res = ~res;
+                break;
+            }
+            case FALU_XOR32: {
+                bool not2 = ((insn.raw >> 29) & 1u) != 0;
+                bool not_res = ((insn.raw >> 30) & 1u) != 0;
+                uint32_t c2 = not2 ? ~s2 : s2;
+                res = s0 ^ (insn.num_srcs >= 3u ? c2 : (not2 ? ~s1 : s1));
+                if (not_res) res = ~res;
+                break;
+            }
+            case FALU_ICMP: {
+                bool cond = eval_icmp(s0, s1, insn.cmpf_muxf, is_signed_op);
+                if (op_fast.cmp_and) cond = cond && (s2 != 0u);
+                else if (op_fast.cmp_or) cond = cond || (s2 != 0u);
+                uint32_t rt = static_cast<uint32_t>((insn.raw >> 30) & 3u);
+                if (rt == 2u) res = cond ? 0xFFFFFFFFu : 0u;
+                else if (rt == 1u) res = cond ? 0x3F800000u : 0u;
+                else res = cond ? 1u : 0u;
+                break;
+            }
+            case FALU_FADD_F32: {
+                uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+                uint32_t b = apply_fp32_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
+                uint32_t ea = a & 0x7F800000u, eb = b & 0x7F800000u;
+                if (ea != 0x7F800000u && eb != 0x7F800000u && (ea != 0u || (a & 0x7FFFFFu) == 0u) && (eb != 0u || (b & 0x7FFFFFu) == 0u)) {
+                    res = f32_to_bits(bits_to_f32(a) + bits_to_f32(b));
+                } else {
+                    res = sf32_fadd_rscale(a, b, 0);
+                }
+                uint8_t cl = static_cast<uint8_t>((insn.raw >> 32) & 3u);
+                if (cl != 0) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+                break;
+            }
+            case FALU_FMUL_F32: {
+                uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+                uint32_t b = apply_fp32_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
+                uint32_t ea = a & 0x7F800000u, eb = b & 0x7F800000u;
+                if (ea != 0x7F800000u && eb != 0x7F800000u && (ea != 0u || (a & 0x7FFFFFu) == 0u) && (eb != 0u || (b & 0x7FFFFFu) == 0u)) {
+                    res = f32_to_bits(bits_to_f32(a) * bits_to_f32(b));
+                } else {
+                    res = sf32_fmul_rscale(a, b, 0);
+                }
+                uint8_t cl = static_cast<uint8_t>((insn.raw >> 32) & 3u);
+                if (cl != 0) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+                break;
+            }
+            case FALU_FMA_F32: {
+                uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+                uint32_t b = apply_fp32_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
+                uint32_t c = apply_fp32_mod(raw_s2, insn.swz[2], ((insn.raw >> 35) & 1u) != 0, ((insn.raw >> 34) & 1u) != 0);
+                res = sf32_fma_rscale(a, b, c, 0);
+                uint8_t cl = static_cast<uint8_t>((insn.raw >> 32) & 3u);
+                if (cl != 0) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+                break;
+            }
+            case FALU_CLZ32:
+                res = (s0 == 0u) ? 32u : static_cast<uint32_t>(__builtin_clz(s0));
+                break;
+            default:
+                fast_done = false;
+                break;
+        }
+        if (fast_done) {
+        } else if (str_eq(meta.name, "FADD") || str_eq(meta.name, "FMUL") ||
             str_eq(meta.name, "FMIN") || str_eq(meta.name, "FMAX")) {
-            uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
-            uint32_t b = apply_fp32_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
-            if (str_eq(meta.name, "FADD")) res = sf32_fadd_rscale(a, b, 0);
-            else if (str_eq(meta.name, "FMUL")) res = sf32_fmul_rscale(a, b, 0);
-            else if (str_eq(meta.name, "FMIN")) res = sf32_min(a, b);
-            else res = sf32_max(a, b);
             uint8_t cl = static_cast<uint8_t>((insn.raw >> 32) & 3u);
-            if (cl != 0) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+            if (str_contains(meta.variant, "v2f16") || str_contains(meta.variant, "f16")) {
+                uint32_t va = apply_v2f16_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+                uint32_t vb = apply_v2f16_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
+                uint16_t out_h[2] = {};
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t a = f32_to_bits(f16_to_f32(static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu)));
+                    uint32_t b = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu)));
+                    uint32_t r = 0;
+                    if (str_eq(meta.name, "FADD")) r = sf32_fadd_rscale(a, b, 0);
+                    else if (str_eq(meta.name, "FMUL")) r = sf32_fmul_rscale(a, b, 0);
+                    else if (str_eq(meta.name, "FMIN")) r = sf32_min(a, b);
+                    else r = sf32_max(a, b);
+                    if (cl != 0) r = sf32_clamp(r, static_cast<NterpClampMode>(cl));
+                    out_h[h] = f32_to_f16(bits_to_f32(r));
+                }
+                res = static_cast<uint32_t>(out_h[0]) | (static_cast<uint32_t>(out_h[1]) << 16);
+            } else {
+                uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+                uint32_t b = apply_fp32_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
+                if (str_eq(meta.name, "FADD")) res = sf32_fadd_rscale(a, b, 0);
+                else if (str_eq(meta.name, "FMUL")) res = sf32_fmul_rscale(a, b, 0);
+                else if (str_eq(meta.name, "FMIN")) res = sf32_min(a, b);
+                else res = sf32_max(a, b);
+                if (cl != 0) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+            }
         } else if (str_eq(meta.name, "FNEG")) {
             if (str_contains(meta.variant, "v2")) res = raw_s0 ^ 0x80008000u;
             else res = raw_s0 ^ 0x80000000u;
@@ -2325,7 +2855,28 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             uint8_t rm = static_cast<uint8_t>((insn.raw >> 30) & 3u);
             res = sf32_fround(raw_s0, static_cast<NterpRoundMode>(rm));
         } else if (str_eq(meta.name, "FMA")) {
-            res = sf32_fma_rscale(raw_s0, raw_s1, raw_s2, 0);
+            uint8_t cl = static_cast<uint8_t>((insn.raw >> 32) & 3u);
+            if (str_contains(meta.variant, "v2f16") || str_contains(meta.variant, "f16")) {
+                uint32_t va = apply_v2f16_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+                uint32_t vb = apply_v2f16_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
+                uint32_t vc = apply_v2f16_mod(raw_s2, insn.swz[2], ((insn.raw >> 35) & 1u) != 0, ((insn.raw >> 34) & 1u) != 0);
+                uint16_t out_h[2] = {};
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t a = f32_to_bits(f16_to_f32(static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu)));
+                    uint32_t b = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu)));
+                    uint32_t c = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vc >> (h * 16)) & 0xFFFFu)));
+                    uint32_t r = sf32_fma_rscale(a, b, c, 0);
+                    if (cl != 0) r = sf32_clamp(r, static_cast<NterpClampMode>(cl));
+                    out_h[h] = f32_to_f16(bits_to_f32(r));
+                }
+                res = static_cast<uint32_t>(out_h[0]) | (static_cast<uint32_t>(out_h[1]) << 16);
+            } else {
+                uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+                uint32_t b = apply_fp32_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
+                uint32_t c = apply_fp32_mod(raw_s2, insn.swz[2], ((insn.raw >> 35) & 1u) != 0, ((insn.raw >> 34) & 1u) != 0);
+                res = sf32_fma_rscale(a, b, c, 0);
+                if (cl != 0) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+            }
         } else if (str_contains(meta.name, "FCMP")) {
             uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
             uint32_t b = apply_fp32_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
@@ -2336,6 +2887,20 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             if (rt == 2u) res = cond ? 0xFFFFFFFFu : 0u;
             else if (rt == 1u) res = cond ? 0x3F800000u : 0u;
             else res = cond ? 1u : 0u;
+        } else if (str_eq(meta.name, "F32_TO_F16")) {
+            uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+            uint8_t cl = static_cast<uint8_t>((insn.raw >> 32) & 3u);
+            if (cl != 0) a = sf32_clamp(a, static_cast<NterpClampMode>(cl));
+            res = static_cast<uint32_t>(f32_to_f16(bits_to_f32(a)));
+        } else if (str_eq(meta.name, "F16_TO_F32")) {
+            uint16_t h = (insn.swz[0] == 1u) ? static_cast<uint16_t>(raw_s0 >> 16)
+                                             : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
+            uint32_t a = f32_to_bits(f16_to_f32(h));
+            if (((insn.raw >> 39) & 1u) != 0) a &= 0x7FFFFFFFu;
+            if (((insn.raw >> 38) & 1u) != 0) a ^= 0x80000000u;
+            uint8_t cl = static_cast<uint8_t>((insn.raw >> 32) & 3u);
+            if (cl != 0) a = sf32_clamp(a, static_cast<NterpClampMode>(cl));
+            res = a;
         } else if (str_contains(meta.name, "F32_TO_S32")) {
             res = static_cast<uint32_t>(sf32_to_s32(raw_s0, NTERP_ROUND_RTZ));
         } else if (str_contains(meta.name, "F32_TO_U32")) {
@@ -2498,8 +3063,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
         if (dst_reg < 64u) {
             uint8_t dw = (meta.dest_width_w > 0) ? insn.dest_width : 3u;
             if (insn.sem_class != NTERP_SEM_ALU_FP && insn.dest_kind == NTERP_DEST_FULL32) dw = 3u;
-            nterp_stage_c_write32(warp, l, dst_reg, res,
-                                  static_cast<NterpDestKind>(insn.dest_kind), dw);
+            write_gpr32_fast(warp, l, dst_reg, res, insn.dest_kind, dw);
         }
     }
 
@@ -2605,13 +3169,24 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
     SrtCache srt_cache{};
     constexpr uint32_t kMaxSteps = 65536u;
 
-    if (warps_per_wg <= 1u) {
+    bool has_barrier = false;
+    for (size_t i = 0; i < num_insns; ++i) {
+        const char *nm = kNterpOpMeta[decoded[i].opcode].name;
+        if (str_eq(nm, "BARRIER")) {
+            has_barrier = true;
+            break;
+        }
+    }
+
+    if (warps_per_wg <= 1u || !has_barrier) {
+        const uint32_t wg_warps = std::min<uint32_t>(warps_per_wg, kNterpMaxWorkgroupWarps);
         NterpWarpState warp{};
         for (uint32_t wz = 0; wz < wgz; ++wz) {
             for (uint32_t wy = 0; wy < wgy; ++wy) {
                 for (uint32_t wx = 0; wx < wgx; ++wx) {
+                    for (uint32_t widx = 0; widx < wg_warps; ++widx) {
                     init_compute_warp(warp, dispatch, arch, warp_width,
-                                      wls_base_va, tls_base_va, wx, wy, wz, lsx, lsy, lsz, 0u);
+                                      wls_base_va, tls_base_va, wx, wy, wz, lsx, lsy, lsz, widx);
                     NterpReconvStack reconv{};
                     NterpScoreboard sb{};
                     sb.reset();
@@ -2657,6 +3232,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                         nterp_check_reconverge(warp, reconv);
                     }
                     warps_executed++;
+                    }
                 }
             }
         }
@@ -2768,12 +3344,20 @@ int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dis
         return -1;
     }
     const uint64_t code_bytes = static_cast<uint64_t>(shader.insns.size()) * 8ULL;
-    SrtCache srt_cache{};
+    const OpFastEntry *fast_tbl = get_op_fast_table();
+    static thread_local const void *tl_srt_mem = nullptr;
+    static thread_local uint64_t tl_srt_va = 0;
+    static thread_local SrtCache srt_cache{};
+    if (tl_srt_mem != dispatch->mem || tl_srt_va != dispatch->srt_va) {
+        std::memset(srt_cache.valid, 0, sizeof(srt_cache.valid));
+        tl_srt_mem = dispatch->mem;
+        tl_srt_va = dispatch->srt_va;
+    }
     NterpReconvStack reconv{};
     NterpScoreboard sb{};
     sb.reset();
 
-    constexpr uint32_t kMaxSteps = 65536u;
+    constexpr uint32_t kMaxSteps = 524288u;
     uint32_t step = 0;
     while (step < kMaxSteps) {
         if (warp.pc >= code_bytes || warp.active_mask == 0u) {
@@ -2790,7 +3374,108 @@ int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dis
             last_fault_pc = warp.pc;
             return -1;
         }
-        const NterpInsn &insn = shader.insns[warp.pc / 8u];
+        const NterpInsn &insn = shader.insns[warp.pc >> 3];
+        if (reconv.depth == 0u && (warp.active_mask & (warp.active_mask - 1u)) == 0u) {
+            const OpFastEntry &fe = fast_tbl[insn.opcode];
+            const uint8_t l0 = static_cast<uint8_t>(__builtin_ctz(warp.active_mask));
+            if (fe.special_op == OPSP_BRANCH) {
+                int32_t raw_off = static_cast<int32_t>(insn.imm32 & 0x07FFFFFFu);
+                if (raw_off & 0x04000000) raw_off |= ~0x07FFFFFF;
+                bool is_z = (fe.branch_flags & 1u) ? true :
+                            ((fe.branch_flags & 2u) ? false : (((insn.raw >> 36) & 1u) != 0));
+                uint32_t cv = read_src32_fast(warp, l0, insn.src[0], insn.fau_page);
+                if (is_z ? (cv == 0u) : (cv != 0u)) {
+                    int32_t rel = (fe.branch_flags & 4u) ? (raw_off + 1) : raw_off;
+                    int64_t disp = static_cast<int64_t>(rel) * 8LL;
+                    if (disp >= 0 || static_cast<uint64_t>(-disp) <= warp.pc) {
+                        warp.pc = static_cast<uint64_t>(static_cast<int64_t>(warp.pc) + disp);
+                        ++step;
+                        continue;
+                    }
+                } else {
+                    warp.pc += 8u;
+                    ++step;
+                    continue;
+                }
+            } else if (fe.special_op == OPSP_ALU && fe.alu_op != FALU_FALLBACK &&
+                       insn.dst < 64u && insn.dest_kind == NTERP_DEST_FULL32 &&
+                       (insn.sem_class != NTERP_SEM_ALU_FP || insn.dest_width == 3u)) {
+                uint32_t r0 = (insn.num_srcs >= 1u) ? read_src32_fast(warp, l0, insn.src[0], insn.fau_page) : 0u;
+                uint32_t r1 = (insn.num_srcs >= 2u) ? read_src32_fast(warp, l0, insn.src[1], insn.fau_page) : 0u;
+                uint32_t r2 = (insn.src[2] != 0xFFu) ? read_src32_fast(warp, l0, insn.src[2], insn.fau_page) : 0u;
+                uint32_t s0 = insn.swz[0] ? apply_int_swz32(r0, insn.swz[0], fe.is_signed != 0) : r0;
+                uint32_t s1 = insn.swz[1] ? apply_int_swz32(r1, insn.swz[1], fe.is_signed != 0) : r1;
+                uint32_t s2 = insn.swz[2] ? apply_int_swz32(r2, insn.swz[2], fe.is_signed != 0) : r2;
+                uint32_t res = 0;
+                bool handled = true;
+                switch (fe.alu_op) {
+                    case FALU_MOV: res = (insn.num_srcs >= 1u) ? s0 : insn.imm32; break;
+                    case FALU_MOV_IMM: res = static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu); break;
+                    case FALU_IADD32: res = s0 + s1; break;
+                    case FALU_ISUB32: res = s0 - s1; break;
+                    case FALU_IMUL32: res = s0 * s1; break;
+                    case FALU_LSHIFT32: {
+                        bool not2 = ((insn.raw >> 29) & 1u) != 0;
+                        bool not_res = ((insn.raw >> 30) & 1u) != 0;
+                        res = (s0 << (s1 & 0x1Fu)) | (not2 ? ~s2 : s2);
+                        if (not_res) res = ~res;
+                        break;
+                    }
+                    case FALU_AND32: {
+                        bool not2 = ((insn.raw >> 29) & 1u) != 0;
+                        bool not_res = ((insn.raw >> 30) & 1u) != 0;
+                        res = s0 & (insn.num_srcs >= 3u ? (not2 ? ~s2 : s2) : (not2 ? ~s1 : s1));
+                        if (not_res) res = ~res;
+                        break;
+                    }
+                    case FALU_OR32: {
+                        bool not2 = ((insn.raw >> 29) & 1u) != 0;
+                        bool not_res = ((insn.raw >> 30) & 1u) != 0;
+                        res = s0 | (insn.num_srcs >= 3u ? (not2 ? ~s2 : s2) : (not2 ? ~s1 : s1));
+                        if (not_res) res = ~res;
+                        break;
+                    }
+                    case FALU_XOR32: {
+                        bool not2 = ((insn.raw >> 29) & 1u) != 0;
+                        bool not_res = ((insn.raw >> 30) & 1u) != 0;
+                        res = s0 ^ (insn.num_srcs >= 3u ? (not2 ? ~s2 : s2) : (not2 ? ~s1 : s1));
+                        if (not_res) res = ~res;
+                        break;
+                    }
+                    case FALU_CLZ32:
+                        res = (s0 == 0u) ? 32u : static_cast<uint32_t>(__builtin_clz(s0));
+                        break;
+                    case FALU_ICMP: {
+                        bool cond = eval_icmp(s0, s1, insn.cmpf_muxf, fe.is_signed != 0);
+                        if (fe.cmp_and) cond = cond && (s2 != 0u);
+                        else if (fe.cmp_or) cond = cond || (s2 != 0u);
+                        uint32_t rt = static_cast<uint32_t>((insn.raw >> 30) & 3u);
+                        res = (rt == 2u) ? (cond ? 0xFFFFFFFFu : 0u) :
+                              (rt == 1u) ? (cond ? 0x3F800000u : 0u) : (cond ? 1u : 0u);
+                        break;
+                    }
+                    case FALU_FADD_F32:
+                        if (((insn.raw >> 32) & 0xFFu) == 0u && insn.swz[0] == 0u && insn.swz[1] == 0u &&
+                            (r0 & 0x7F800000u) != 0x7F800000u && (r1 & 0x7F800000u) != 0x7F800000u &&
+                            ((r0 & 0x7F800000u) != 0u || (r0 & 0x7FFFFFu) == 0u) &&
+                            ((r1 & 0x7F800000u) != 0u || (r1 & 0x7FFFFFu) == 0u)) {
+                            res = f32_to_bits(bits_to_f32(r0) + bits_to_f32(r1));
+                        } else {
+                            handled = false;
+                        }
+                        break;
+                    default:
+                        handled = false;
+                        break;
+                }
+                if (handled) {
+                    warp.gpr[l0][insn.dst] = res;
+                    warp.pc += 8u;
+                    ++step;
+                    continue;
+                }
+            }
+        }
         NterpFault f = NTERP_FAULT_NONE;
         uint64_t fva = 0;
         NterpCfStatus cf = exec_warp_insn(warp, reconv, sb, insn, dispatch, &srt_cache,

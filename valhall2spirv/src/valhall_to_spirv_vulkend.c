@@ -38,6 +38,18 @@ static int v2s_translate_to_spirv(void *ctx,
         return -1;
     }
 
+    /* Remap standalone Set 0 SSBO decorations to vulkend's Set 1 SRT SSBO ABI. */
+    for (size_t off = 5u; off < res.word_count; ) {
+        uint32_t hdr = res.words[off];
+        uint32_t wc = hdr >> 16;
+        uint32_t op = hdr & 0xFFFFu;
+        if (wc == 0 || off + wc > res.word_count) break;
+        if (op == 71u && wc == 4u && res.words[off + 2u] == 34u && res.words[off + 3u] == 0u) {
+            res.words[off + 3u] = 1u;
+        }
+        off += wc;
+    }
+
     out->words = res.words;
     out->word_count = res.word_count;
     out->used_fau_words = req->fau_word_count;

@@ -148,6 +148,7 @@ typedef struct vulkend_vertex_attr {
  */
 typedef struct vulkend_graphics_pass {
     uint32_t as_nr;
+    uint64_t fbd_va;                   /* Optional FBD VA for same-FBD pass coalescing */
     uint32_t width;
     uint32_t height;
 
@@ -232,6 +233,14 @@ struct vulkend_device;
  */
 int vulkend_exec_graphics(struct vulkend_device *dev,
                           const vulkend_graphics_pass_t *pass);
+
+/**
+ * Executes a sequence of graphics draws, coalescing consecutive draws that share
+ * the same non-zero `fbd_va` and compatible attachment layout into a single render pass.
+ */
+int vulkend_exec_graphics_batch(struct vulkend_device *dev,
+                                const vulkend_graphics_pass_t *passes,
+                                uint32_t pass_count);
 
 #ifdef __cplusplus
 }

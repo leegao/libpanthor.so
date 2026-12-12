@@ -243,6 +243,156 @@ bool decode_compute_job(struct vulkend_mem *mem,
         }
     }
 
+    /* Optional Pilot Shader Program Descriptor (r50:51) for VULKEND_STAGE_PILOT (SRT -> FAU). */
+    if (reg_count >= 52u) {
+        uint64_t pilot_spd_va = reg_u64(regs, reg_count, 50);
+        if (pilot_spd_va != 0) {
+            if ((pilot_spd_va & 63ULL) != 0) {
+                raise_fault(mem, fault_cb, fault_user, VULKEND_FAULT_DATA_INVALID,
+                            VULKEND_FAULT_ACCESS_READ, as_nr, 3, pilot_spd_va, 0, 0,
+                            "Pilot ShaderProgram descriptor VA is not 64B aligned");
+                return false;
+            }
+            uint32_t pwords[8] = {};
+            if (!vulkend_mem_read(mem, as_nr, pilot_spd_va, pwords, sizeof(pwords),
+                                  VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
+            switch (gpu_arch) {
+            case 10:
+                fill_spd_fields(vulkend::csf::v10::ShaderProgram::unpack(pwords), pilot_spd_va, &out_job->pilot_spd);
+                break;
+            case 12:
+                fill_spd_fields(vulkend::csf::v12::ShaderProgram::unpack(pwords), pilot_spd_va, &out_job->pilot_spd);
+                break;
+            case 13:
+                fill_spd_fields(vulkend::csf::v13::ShaderProgram::unpack(pwords), pilot_spd_va, &out_job->pilot_spd);
+                break;
+            case 14:
+                fill_spd_fields(vulkend::csf::v14::ShaderProgram::unpack(pwords), pilot_spd_va, &out_job->pilot_spd);
+                break;
+            case 11:
+            default:
+                fill_spd_fields(vulkend::csf::v11::ShaderProgram::unpack(pwords), pilot_spd_va, &out_job->pilot_spd);
+                break;
+            }
+            if (!scan_valhall_shader_binary(mem, gpu_arch, as_nr, out_job->pilot_spd.binary_va,
+                                            16u * 1024u, &out_job->pilot_spd.code, fault_cb, fault_user)) {
+                return false;
+            }
+            out_job->pilot_spd.code_hash =
+                vulkend_hash_code(out_job->pilot_spd.code.data(), out_job->pilot_spd.code.size());
+            out_job->has_pilot = true;
+        }
+    }
+
+    return true;
+}
+
+static bool decode_stage_spd(struct vulkend_mem *mem,
+                             uint32_t gpu_arch,
+                             uint32_t as_nr,
+                             uint64_t spd_va,
+                             DecodedShaderProgram *out_spd,
+                             vulkend_fault_cb_t fault_cb,
+                             void *fault_user) {
+    if (spd_va == 0) return true;
+    if ((spd_va & 63ULL) != 0) {
+        raise_fault(mem, fault_cb, fault_user, VULKEND_FAULT_DATA_INVALID,
+                    VULKEND_FAULT_ACCESS_READ, as_nr, 3, spd_va, 0, 0,
+                    "RUN_IDVS2 ShaderProgram descriptor VA is not 64B aligned");
+        return false;
+    }
+    uint32_t words[8] = {};
+    if (!vulkend_mem_read(mem, as_nr, spd_va, words, sizeof(words), VULKEND_ACCESS_READ).ok) {
+        return false;
+    }
+    switch (gpu_arch) {
+    case 10: fill_spd_fields(vulkend::csf::v10::ShaderProgram::unpack(words), spd_va, out_spd); break;
+    case 11: fill_spd_fields(vulkend::csf::v11::ShaderProgram::unpack(words), spd_va, out_spd); break;
+    case 13: fill_spd_fields(vulkend::csf::v13::ShaderProgram::unpack(words), spd_va, out_spd); break;
+    case 14: fill_spd_fields(vulkend::csf::v14::ShaderProgram::unpack(words), spd_va, out_spd); break;
+    case 12:
+    default: fill_spd_fields(vulkend::csf::v12::ShaderProgram::unpack(words), spd_va, out_spd); break;
+    }
+    if (!scan_valhall_shader_binary(mem, gpu_arch, as_nr, out_spd->binary_va,
+                                    64u * 1024u, &out_spd->code, fault_cb, fault_user)) {
+        return false;
+    }
+    out_spd->code_hash = vulkend_hash_code(out_spd->code.data(), out_spd->code.size());
+    return true;
+}
+
+bool decode_idvs2_job(struct vulkend_mem *mem,
+                      uint32_t gpu_arch,
+                      uint32_t as_nr,
+                      const uint32_t *regs,
+                      uint32_t reg_count,
+                      DecodedIdvs2Job *out_job,
+                      vulkend_fault_cb_t fault_cb,
+                      void *fault_user) {
+    if (!mem || !regs || reg_count < 48u || !out_job) return false;
+    *out_job = DecodedIdvs2Job{};
+    out_job->gpu_arch = (gpu_arch >= 12u) ? gpu_arch : 12u;
+    out_job->as_nr = as_nr;
+    out_job->vertex_count = regs[32];
+    out_job->instance_count = std::max(1u, regs[33]);
+    uint64_t pos_va  = reg_u64(regs, reg_count, 40);
+    uint64_t vary_va = reg_u64(regs, reg_count, 42);
+    uint64_t frag_va = reg_u64(regs, reg_count, 44);
+    out_job->fbd_va  = reg_u64(regs, reg_count, 46);
+
+    if (pos_va == 0) {
+        raise_fault(mem, fault_cb, fault_user, VULKEND_FAULT_DATA_INVALID,
+                    VULKEND_FAULT_ACCESS_READ, as_nr, 3, 0, 0, 0,
+                    "RUN_IDVS2 position SPD VA is null");
+        return false;
+    }
+    if (!decode_stage_spd(mem, out_job->gpu_arch, as_nr, pos_va, &out_job->pos_spd, fault_cb, fault_user)) {
+        return false;
+    }
+    if (!decode_stage_spd(mem, out_job->gpu_arch, as_nr, vary_va, &out_job->vary_spd, fault_cb, fault_user)) {
+        return false;
+    }
+    if (!decode_stage_spd(mem, out_job->gpu_arch, as_nr, frag_va, &out_job->frag_spd, fault_cb, fault_user)) {
+        return false;
+    }
+    return true;
+}
+
+bool decode_fragment2_job(struct vulkend_mem *mem,
+                          uint32_t gpu_arch,
+                          uint32_t as_nr,
+                          const uint32_t *regs,
+                          uint32_t reg_count,
+                          DecodedFragment2Job *out_job,
+                          vulkend_fault_cb_t fault_cb,
+                          void *fault_user) {
+    if (!mem || !regs || reg_count < 42u || !out_job) return false;
+    *out_job = DecodedFragment2Job{};
+    out_job->gpu_arch = (gpu_arch >= 14u) ? gpu_arch : 14u;
+    out_job->as_nr = as_nr;
+    uint64_t fbd_va = reg_u64(regs, reg_count, 40) & ~0x3FULL;
+    out_job->fbd_va = fbd_va;
+    if (fbd_va == 0) {
+        raise_fault(mem, fault_cb, fault_user, VULKEND_FAULT_DATA_INVALID,
+                    VULKEND_FAULT_ACCESS_READ, as_nr, 3, 0, 0, 0,
+                    "RUN_FRAGMENT2 FBD VA is null");
+        return false;
+    }
+    uint32_t fbp_words[16] = {};
+    if (!vulkend_mem_read(mem, as_nr, fbd_va, fbp_words, sizeof(fbp_words), VULKEND_ACCESS_READ).ok) {
+        return false;
+    }
+    auto fbp = vulkend::csf::v12::FramebufferParameters::unpack(fbp_words);
+    out_job->width = fbp.width + 1u;
+    out_job->height = fbp.height + 1u;
+    out_job->bound_min_x = fbp.bound_min_x;
+    out_job->bound_min_y = fbp.bound_min_y;
+    out_job->bound_max_x = fbp.bound_max_x;
+    out_job->bound_max_y = fbp.bound_max_y;
+    out_job->render_target_count = fbp.render_target_count + 1u;
+    out_job->has_zs_crc_ext = fbp.has_zs_crc_extension;
     return true;
 }
 

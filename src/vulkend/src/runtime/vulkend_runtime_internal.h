@@ -23,6 +23,7 @@ struct VkDispatch {
     PFN_vkDestroyInstance destroy_instance = nullptr;
     PFN_vkEnumeratePhysicalDevices enum_phys_devs = nullptr;
     PFN_vkGetPhysicalDeviceProperties get_phys_props = nullptr;
+    PFN_vkGetPhysicalDeviceProperties2 get_phys_props2 = nullptr;
     PFN_vkGetPhysicalDeviceFeatures get_phys_feats = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_qf_props = nullptr;
@@ -90,6 +91,13 @@ struct VkDispatch {
     PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf = nullptr;
     PFN_vkCmdBeginRendering cmd_begin_rendering = nullptr;
     PFN_vkCmdEndRendering cmd_end_rendering = nullptr;
+    PFN_vkCreateRenderPass create_render_pass = nullptr;
+    PFN_vkDestroyRenderPass destroy_render_pass = nullptr;
+    PFN_vkCreateFramebuffer create_framebuffer = nullptr;
+    PFN_vkDestroyFramebuffer destroy_framebuffer = nullptr;
+    PFN_vkCmdBeginRenderPass cmd_begin_render_pass = nullptr;
+    PFN_vkCmdEndRenderPass cmd_end_render_pass = nullptr;
+    PFN_vkGetMemoryHostPointerPropertiesEXT get_mem_host_ptr_props = nullptr;
     PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
     PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
     PFN_vkCmdBindVertexBuffers cmd_bind_vertex_buffers = nullptr;
@@ -284,6 +292,12 @@ public:
                        vulkend_fault_cb_t fault_cb,
                        void *fault_user);
 
+    bool exec_graphics_batch(const vulkend_graphics_pass_t *passes,
+                             uint32_t pass_count,
+                             vulkend_stats_t *stats,
+                             vulkend_fault_cb_t fault_cb,
+                             void *fault_user);
+
     int flush_cache2(uint32_t flush_flags, vulkend_stats_t *stats);
     int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value,
                     bool is_64bit, bool is_add, vulkend_stats_t *stats);
@@ -327,6 +341,19 @@ private:
     bool ensure_batch_open_locked();
     void emit_full_barrier_locked(VkCommandBuffer cmd);
     bool flush_batch_locked(vulkend_stats_t *stats);
+    bool try_import_host_buffer(void *host_ptr, size_t size,
+                                VkBuffer *out_buf, VkDeviceMemory *out_mem,
+                                VkDeviceSize *out_offset) const;
+    VkRenderPass get_or_create_render_pass(const VkFormat *color_fmts,
+                                           const VkAttachmentLoadOp *color_loads,
+                                           const VkAttachmentStoreOp *color_stores,
+                                           uint32_t rt_count,
+                                           VkSampleCountFlagBits samples,
+                                           bool has_resolve,
+                                           bool has_ds,
+                                           VkFormat ds_fmt,
+                                           VkAttachmentLoadOp depth_load,
+                                           VkAttachmentStoreOp depth_store);
 
     vulkend_config_t cfg_{};
     struct vulkend_mem *mem_ = nullptr;
@@ -354,6 +381,9 @@ private:
     bool has_index_type_uint8_ = false;
     bool has_sync2_ = false;
     bool has_precise_occlusion_ = false;
+    bool has_ext_mem_host_ = false;
+    VkDeviceSize min_imported_host_align_ = 4096u;
+    std::unordered_map<uint64_t, VkRenderPass> render_pass_cache_;
     bool is_llvmpipe_ = false;
     VkSampleCountFlags supported_color_samples_ = VK_SAMPLE_COUNT_1_BIT;
     VkSampleCountFlags supported_depth_samples_ = VK_SAMPLE_COUNT_1_BIT;

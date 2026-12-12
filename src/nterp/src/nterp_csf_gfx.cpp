@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <thread>
 #include <vector>
 
 namespace nterp {
@@ -155,6 +156,11 @@ struct MaliBlendDesc {
     float constant = 0.0f;
     uint32_t rgb_fn = 0u;
     uint32_t alpha_fn = 0u;
+    uint32_t raw[4] = {};
+    uint64_t shader_pc = 0u;
+    std::vector<uint8_t> shader_code;
+    NterpDecodedShader decoded_shader{};
+    bool has_decoded_shader = false;
 };
 
 static float eval_mali_blend_ch(uint32_t fn, float src, float dst, float src_a, float dst_a, float cst) noexcept {
@@ -338,12 +344,28 @@ static void parse_blend_and_ds(struct vulkend_mem *mem,
                 draw.blends[i].constant = static_cast<float>((b[0] >> 16) & 0xFFFFu) / 65535.0f;
                 draw.blends[i].rgb_fn = b[1] & 0xFFFu;
                 draw.blends[i].alpha_fn = (b[1] >> 12) & 0xFFFu;
+                for (int k = 0; k < 4; ++k) draw.blends[i].raw[k] = b[k];
+                if (mode == 0u) {
+                    uint64_t bs_va = (draw.frag_shader_va & 0xFFFFFFFF00000000ULL) |
+                                     static_cast<uint64_t>(b[3] & 0xFFFFFFF0u);
+                    draw.blends[i].shader_pc = bs_va;
+                    if (bs_va != 0) {
+                        scan_gfx_shader(mem, bs_va, draw.blends[i].shader_code);
+                        if (!draw.blends[i].shader_code.empty()) {
+                            NterpVulkendAdapter dec_adapter{};
+                            draw.blends[i].has_decoded_shader = (dec_adapter.decode_shader(
+                                draw.blends[i].shader_code.data(),
+                                draw.blends[i].shader_code.size(),
+                                11u, &draw.blends[i].decoded_shader) == 0);
+                        }
+                    }
+                }
             }
         }
     }
 
-    /* Depth/stencil descriptor at r48:r49 (32 bytes). */
-    uint64_t ds_va = reg64(st, 48u) & 0x0000FFFFFFFFFFFFULL;
+    /* Depth/stencil descriptor at r52:r53 (32 bytes) in Mali CSF RUN_IDVS. */
+    uint64_t ds_va = reg64(st, 52u) & 0x0000FFFFFFFFFFFFULL;
     if (ds_va != 0) {
         uint32_t ds[8] = {};
         if (vulkend_mem_read(mem, 0u, ds_va, ds, sizeof(ds), VULKEND_ACCESS_READ).ok) {
@@ -551,7 +573,6 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
                                uint64_t &occlusion_passed) noexcept {
     if (quad.coverage_mask == 0u) return;
 
-    /* Run early depth/stencil test per covered lane when shader is simple (no discard/zs_emit). */
     uint8_t live_mask = quad.coverage_mask;
     uint32_t px_idx[4] = {};
     for (uint8_t l = 0; l < 4u; ++l) {
@@ -564,6 +585,52 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
         }
     }
     if (live_mask == 0u) return;
+
+    /* Mali v10 DCD Flags 0 bits [5:4] = ZS Update Operation (0=Force Early, 2=Weak Early, 3=Force Late). */
+    const uint32_t zs_update_op = (draw.dcd_flags0 >> 4) & 3u;
+    const bool force_early_zs = (zs_update_op == 0u);
+    if (force_early_zs && (draw.ds.stencil_enable || draw.ds.depth_test || draw.ds.depth_write)) {
+        for (uint8_t l = 0; l < 4u; ++l) {
+            if (((live_mask >> l) & 1u) == 0u) continue;
+            uint32_t idx = px_idx[l];
+            float fz = quad.depth[l];
+            bool z_pass = true;
+            if (draw.ds.stencil_enable) {
+                uint32_t scmp = front_facing ? draw.ds.front_cmp : draw.ds.back_cmp;
+                uint8_t sref = front_facing ? draw.ds.front_ref : draw.ds.back_ref;
+                uint8_t svmask = front_facing ? draw.ds.front_vmask : draw.ds.back_vmask;
+                uint8_t swmask = front_facing ? draw.ds.front_wmask : draw.ds.back_wmask;
+                uint8_t cur_s = fb.stencil[idx];
+                if (!eval_func_u8(scmp, static_cast<uint8_t>(sref & svmask), static_cast<uint8_t>(cur_s & svmask))) {
+                    uint32_t op = front_facing ? draw.ds.front_sfail : draw.ds.back_sfail;
+                    uint8_t ns = apply_stencil_op(op, cur_s, sref);
+                    fb.stencil[idx] = static_cast<uint8_t>((cur_s & ~swmask) | (ns & swmask));
+                    live_mask &= static_cast<uint8_t>(~(1u << l));
+                    continue;
+                }
+            }
+            if (draw.ds.depth_test) {
+                z_pass = eval_func_f(draw.ds.depth_func, fz, fb.depth[idx]);
+            }
+            if (draw.ds.stencil_enable) {
+                uint8_t sref = front_facing ? draw.ds.front_ref : draw.ds.back_ref;
+                uint8_t swmask = front_facing ? draw.ds.front_wmask : draw.ds.back_wmask;
+                uint8_t cur_s = fb.stencil[idx];
+                uint32_t op = z_pass ? (front_facing ? draw.ds.front_dpass : draw.ds.back_dpass)
+                                     : (front_facing ? draw.ds.front_dfail : draw.ds.back_dfail);
+                uint8_t ns = apply_stencil_op(op, cur_s, sref);
+                fb.stencil[idx] = static_cast<uint8_t>((cur_s & ~swmask) | (ns & swmask));
+            }
+            if (!z_pass) {
+                live_mask &= static_cast<uint8_t>(~(1u << l));
+                continue;
+            }
+            if (draw.ds.depth_write) {
+                fb.depth[idx] = fz;
+            }
+        }
+        if (live_mask == 0u) return;
+    }
 
     NterpGfxStageCtx gfx_ctx{};
     gfx_ctx.stage = NterpGfxStageCtx::Stage::FRAGMENT;
@@ -585,6 +652,10 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
         gfx_ctx.rt_blend[rt].write_mask = draw.blends[rt].write_mask;
         gfx_ctx.rt_blend[rt].blend_shader = mali_blend_shader_cb;
         gfx_ctx.rt_blend[rt].blend_shader_user = const_cast<MaliBlendDesc *>(&draw.blends[rt]);
+        if (draw.blends[rt].mode == 0u && draw.blends[rt].has_decoded_shader) {
+            gfx_ctx.rt_blend_shader[rt] = &draw.blends[rt].decoded_shader;
+            gfx_ctx.rt_blend_shader_va[rt] = draw.blends[rt].shader_pc;
+        }
         for (uint8_t l = 0; l < 4u; ++l) {
             if ((live_mask >> l) & 1u) {
                 gfx_ctx.rt_color[rt][l] = fb.color[rt][px_idx[l]];
@@ -600,13 +671,18 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
     }
 
     NterpWarpState warp{};
-    warp.init(frag_shader.arch, 16u);
-    warp.active_mask = 0xFu; /* Full 2x2 quad active for derivatives; uncovered lanes are helpers */
-    warp.discard_mask = static_cast<uint32_t>((~live_mask) & 0xFu);
+    warp.init(frag_shader.arch, 4u);
+    bool is_point_draw = ((draw.prim_flags & 0xFu) == 1u);
+    warp.active_mask = is_point_draw ? live_mask : 0xFu;
+    warp.discard_mask = is_point_draw ? 0u : static_cast<uint32_t>((~live_mask) & 0xFu);
     warp.specials.resource_table_pointer = frag_dctx.srt_va;
     warp.specials.shader_base_va = draw.frag_shader_va;
     warp.specials.thread_local_pointer = draw.frag_tls;
     warp.specials.workgroup_local_pointer = draw.frag_wls;
+    for (uint32_t rt = 0; rt < 8u; ++rt) {
+        warp.specials.blend_descriptor[rt] =
+            (static_cast<uint64_t>(draw.blends[rt].raw[3]) << 32) | draw.blends[rt].raw[2];
+    }
     if (frag_dctx.fau_words && frag_dctx.fau_word_count > 0) {
         uint32_t n = std::min<uint32_t>(frag_dctx.fau_word_count, kNterpFauWords);
         std::memcpy(warp.fau_uniforms, frag_dctx.fau_words, n * sizeof(uint32_t));
@@ -641,36 +717,38 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
         bool z_pass = true;
         bool s_pass = true;
 
-        if (draw.ds.stencil_enable) {
-            uint32_t scmp = front_facing ? draw.ds.front_cmp : draw.ds.back_cmp;
-            uint8_t sref = front_facing ? draw.ds.front_ref : draw.ds.back_ref;
-            uint8_t svmask = front_facing ? draw.ds.front_vmask : draw.ds.back_vmask;
-            uint8_t swmask = front_facing ? draw.ds.front_wmask : draw.ds.back_wmask;
-            uint8_t cur_s = fb.stencil[idx];
-            s_pass = eval_func_u8(scmp, static_cast<uint8_t>(sref & svmask), static_cast<uint8_t>(cur_s & svmask));
-            if (!s_pass) {
-                uint32_t op = front_facing ? draw.ds.front_sfail : draw.ds.back_sfail;
+        if (!force_early_zs) {
+            if (draw.ds.stencil_enable) {
+                uint32_t scmp = front_facing ? draw.ds.front_cmp : draw.ds.back_cmp;
+                uint8_t sref = front_facing ? draw.ds.front_ref : draw.ds.back_ref;
+                uint8_t svmask = front_facing ? draw.ds.front_vmask : draw.ds.back_vmask;
+                uint8_t swmask = front_facing ? draw.ds.front_wmask : draw.ds.back_wmask;
+                uint8_t cur_s = fb.stencil[idx];
+                s_pass = eval_func_u8(scmp, static_cast<uint8_t>(sref & svmask), static_cast<uint8_t>(cur_s & svmask));
+                if (!s_pass) {
+                    uint32_t op = front_facing ? draw.ds.front_sfail : draw.ds.back_sfail;
+                    uint8_t ns = apply_stencil_op(op, cur_s, sref);
+                    fb.stencil[idx] = static_cast<uint8_t>((cur_s & ~swmask) | (ns & swmask));
+                    continue;
+                }
+            }
+            if (draw.ds.depth_test) {
+                z_pass = eval_func_f(draw.ds.depth_func, fz, fb.depth[idx]);
+            }
+            if (draw.ds.stencil_enable) {
+                uint8_t sref = front_facing ? draw.ds.front_ref : draw.ds.back_ref;
+                uint8_t swmask = front_facing ? draw.ds.front_wmask : draw.ds.back_wmask;
+                uint8_t cur_s = fb.stencil[idx];
+                uint32_t op = z_pass ? (front_facing ? draw.ds.front_dpass : draw.ds.back_dpass)
+                                     : (front_facing ? draw.ds.front_dfail : draw.ds.back_dfail);
                 uint8_t ns = apply_stencil_op(op, cur_s, sref);
                 fb.stencil[idx] = static_cast<uint8_t>((cur_s & ~swmask) | (ns & swmask));
-                continue;
             }
-        }
-        if (draw.ds.depth_test) {
-            z_pass = eval_func_f(draw.ds.depth_func, fz, fb.depth[idx]);
-        }
-        if (draw.ds.stencil_enable) {
-            uint8_t sref = front_facing ? draw.ds.front_ref : draw.ds.back_ref;
-            uint8_t swmask = front_facing ? draw.ds.front_wmask : draw.ds.back_wmask;
-            uint8_t cur_s = fb.stencil[idx];
-            uint32_t op = z_pass ? (front_facing ? draw.ds.front_dpass : draw.ds.back_dpass)
-                                 : (front_facing ? draw.ds.front_dfail : draw.ds.back_dfail);
-            uint8_t ns = apply_stencil_op(op, cur_s, sref);
-            fb.stencil[idx] = static_cast<uint8_t>((cur_s & ~swmask) | (ns & swmask));
-        }
-        if (!z_pass) continue;
+            if (!z_pass) continue;
 
-        if (draw.ds.depth_write) {
-            fb.depth[idx] = fz;
+            if (draw.ds.depth_write) {
+                fb.depth[idx] = fz;
+            }
         }
         occlusion_passed++;
 
@@ -869,6 +947,22 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
     NterpDecodedShader frag_shader{};
     if (adapter.decode_shader(draw.frag_code.data(), draw.frag_code.size(), 11u, &frag_shader) != 0) {
         return false;
+    }
+    if (debug_log >= 2) {
+        for (uint32_t rt = 0; rt < 8u; ++rt) {
+            if (draw.blends[rt].mode == 0u && draw.blends[rt].has_decoded_shader) {
+                std::fprintf(stderr, "  [gfx_blend_shader rt=%u va=0x%llx insns=%zu]\n",
+                             rt, static_cast<unsigned long long>(draw.blends[rt].shader_pc),
+                             draw.blends[rt].decoded_shader.insns.size());
+                for (size_t k = 0; k < draw.blends[rt].decoded_shader.insns.size(); ++k) {
+                    const auto &di = draw.blends[rt].decoded_shader.insns[k];
+                    std::fprintf(stderr, "    bs[%02zx]: %016llx %-14s.%-5s dst=%u srcs=[%u,%u,%u] flow=%u\n",
+                                 k * 8u, (unsigned long long)di.raw, kNterpOpMeta[di.opcode].name,
+                                 kNterpOpMeta[di.opcode].variant, di.dst, di.src[0], di.src[1], di.src[2],
+                                 static_cast<unsigned>((di.raw >> 59) & 0xFu));
+                }
+            }
+        }
     }
 
     vulkend_dispatch_ctx_t frag_dctx{};
@@ -1094,9 +1188,34 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
         uint32_t vb_stride = has_vary ? kVaryStride : 0u;
 
         if (draw_mode == 1u) { /* Points */
-            for (uint32_t i = 0; i < vcount; ++i) {
-                rasterize_point_live(adapter, frag_dctx, frag_shader, draw, verts[i], i,
-                                     vb_ptr, vb_stride, fb, occlusion_passed);
+            if (vcount >= 512u && !debug_log) {
+                /* Partition points by integer row parity so the two threads touch
+                 * strictly disjoint framebuffer rows with zero pixel-write races. */
+                uint64_t occ_even = 0u, occ_odd = 0u;
+                std::thread t_odd([&]() {
+                    NterpVulkendAdapter worker_adapter;
+                    for (uint32_t i = 0; i < vcount; ++i) {
+                        int32_t py = static_cast<int32_t>(std::floor(verts[i].y));
+                        if ((py & 1) != 0) {
+                            rasterize_point_live(worker_adapter, frag_dctx, frag_shader, draw, verts[i], i,
+                                                 vb_ptr, vb_stride, fb, occ_odd);
+                        }
+                    }
+                });
+                for (uint32_t i = 0; i < vcount; ++i) {
+                    int32_t py = static_cast<int32_t>(std::floor(verts[i].y));
+                    if ((py & 1) == 0) {
+                        rasterize_point_live(adapter, frag_dctx, frag_shader, draw, verts[i], i,
+                                             vb_ptr, vb_stride, fb, occ_even);
+                    }
+                }
+                t_odd.join();
+                occlusion_passed += occ_even + occ_odd;
+            } else {
+                for (uint32_t i = 0; i < vcount; ++i) {
+                    rasterize_point_live(adapter, frag_dctx, frag_shader, draw, verts[i], i,
+                                         vb_ptr, vb_stride, fb, occlusion_passed);
+                }
             }
         } else if (draw_mode == 2u) { /* Lines */
             for (uint32_t i = 0; i + 1u < vcount; i += 2u) {
@@ -1148,6 +1267,13 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
     if (debug_log >= 2) {
         NterpVec4 mid = (fb.rt_count > 0 && fb.width > 128 && fb.height > 128) ? fb.color[0][100 * fb.width + 128] : NterpVec4{};
         NterpVec4 bg = (fb.rt_count > 0 && !fb.color[0].empty()) ? fb.color[0][0] : NterpVec4{};
+        std::fprintf(stderr, "[nterp_csf_gfx] dcd0=0x%x zs_upd=%u ds=(t=%d w=%d fn=%u) z_samp=(%.3f,%.3f,%.3f) b0_raw=(0x%08x,0x%08x,0x%08x,0x%08x)\n",
+                     draw.dcd_flags0, (draw.dcd_flags0 >> 4) & 3u,
+                     draw.ds.depth_test ? 1 : 0, draw.ds.depth_write ? 1 : 0, draw.ds.depth_func,
+                     fb.depth.empty() ? -1.0f : fb.depth[0],
+                     fb.depth.size() > 512 ? fb.depth[512] : -1.0f,
+                     fb.depth.empty() ? -1.0f : fb.depth.back(),
+                     draw.blends[0].raw[0], draw.blends[0].raw[1], draw.blends[0].raw[2], draw.blends[0].raw[3]);
         std::fprintf(stderr, "[nterp_csf_gfx] mid=(%.2f,%.2f,%.2f,%.2f) bg=(%.2f,%.2f,%.2f,%.2f) blend0=(mode=%u wm=0x%x) rt0=(wb=%u blk=%u swz=0x%x int=%u raw=%d)\n",
                      mid.x, mid.y, mid.z, mid.w, bg.x, bg.y, bg.z, bg.w,
                      draw.blends[0].mode, draw.blends[0].write_mask,
@@ -1287,6 +1413,87 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
     return true;
 }
 
+
+static uint32_t zs_format_bpp(uint32_t zs_fmt) noexcept {
+    switch (zs_fmt) {
+        case 1u: return 2u; /* D16 */
+        case 2u: return 3u; /* D24 */
+        case 4u: return 4u; /* D24X8 */
+        case 5u: return 4u; /* D24S8 */
+        case 14u: return 4u; /* D32 */
+        default: return 0u;
+    }
+}
+
+static void pack_zs_pixel(float z, uint8_t s, uint32_t zs_fmt, uint8_t out[4]) noexcept {
+    std::memset(out, 0, 4u);
+    switch (zs_fmt) {
+        case 1u: { /* D16 */
+            uint16_t v = static_cast<uint16_t>(std::lround(clamp01(z) * 65535.0f));
+            std::memcpy(out, &v, 2u);
+            break;
+        }
+        case 2u: { /* D24 */
+            uint32_t v = static_cast<uint32_t>(std::lround(clamp01(z) * 16777215.0f)) & 0xFFFFFFu;
+            out[0] = static_cast<uint8_t>(v & 0xFFu);
+            out[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            out[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            break;
+        }
+        case 4u: { /* D24X8 */
+            uint32_t v = static_cast<uint32_t>(std::lround(clamp01(z) * 16777215.0f)) & 0xFFFFFFu;
+            std::memcpy(out, &v, 4u);
+            break;
+        }
+        case 5u: { /* D24S8 */
+            uint32_t v = (static_cast<uint32_t>(std::lround(clamp01(z) * 16777215.0f)) & 0xFFFFFFu) |
+                         (static_cast<uint32_t>(s) << 24);
+            std::memcpy(out, &v, 4u);
+            break;
+        }
+        case 14u: { /* D32 */
+            std::memcpy(out, &z, 4u);
+            break;
+        }
+        default: break;
+    }
+}
+
+static void unpack_zs_pixel(const uint8_t *in, uint32_t zs_fmt, float &z, uint8_t &s) noexcept {
+    switch (zs_fmt) {
+        case 1u: { /* D16 */
+            uint16_t v = 0;
+            std::memcpy(&v, in, 2u);
+            z = static_cast<float>(v) / 65535.0f;
+            break;
+        }
+        case 2u: { /* D24 */
+            uint32_t v = static_cast<uint32_t>(in[0]) | (static_cast<uint32_t>(in[1]) << 8) |
+                         (static_cast<uint32_t>(in[2]) << 16);
+            z = static_cast<float>(v) / 16777215.0f;
+            break;
+        }
+        case 4u: { /* D24X8 */
+            uint32_t v = 0;
+            std::memcpy(&v, in, 4u);
+            z = static_cast<float>(v & 0xFFFFFFu) / 16777215.0f;
+            break;
+        }
+        case 5u: { /* D24S8 */
+            uint32_t v = 0;
+            std::memcpy(&v, in, 4u);
+            z = static_cast<float>(v & 0xFFFFFFu) / 16777215.0f;
+            s = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            break;
+        }
+        case 14u: { /* D32 */
+            std::memcpy(&z, in, 4u);
+            break;
+        }
+        default: break;
+    }
+}
+
 bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                                  uint32_t as_nr,
                                  uint64_t fbd_va,
@@ -1335,6 +1542,69 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
     const size_t npix = static_cast<size_t>(fb.width) * fb.height;
     fb.depth.assign(npix, z_clear);
     fb.stencil.assign(npix, s_clear);
+
+    bool z_write_en = ((fbp[12] >> 18) & 1u) != 0;
+    bool z_preload_en = ((fbp[12] >> 19) & 1u) != 0;
+    bool s_write_en = ((fbp[12] >> 8) & 1u) != 0;
+    bool s_preload_en = ((fbp[12] >> 9) & 1u) != 0;
+    uint32_t zs_fmt = 0u, zs_blk_fmt = 0u, zs_row_stride = 0u, zs_afbc_body_off = 0u;
+    uint64_t zs_va = 0u;
+    if (has_zs_ext) {
+        uint32_t zse[16] = {};
+        if (vulkend_mem_read(mem, as_nr, base_va + 128ULL, zse, sizeof(zse), VULKEND_ACCESS_READ).ok) {
+            zs_fmt = zse[0] & 0xFu;
+            zs_blk_fmt = (zse[0] >> 4) & 0xFu;
+            zs_va = (static_cast<uint64_t>(zse[9]) << 32) | zse[8];
+            zs_row_stride = zse[10];
+            zs_afbc_body_off = zse[11];
+        }
+    }
+    uint32_t zs_bpp = zs_format_bpp(zs_fmt);
+    if (has_zs_ext && (z_preload_en || s_preload_en) && zs_va != 0u && zs_bpp > 0u) {
+        if (zs_blk_fmt == 2u) { /* Linear */
+            uint32_t rstride = zs_row_stride ? zs_row_stride : fb.width * zs_bpp;
+            std::vector<uint8_t> row_buf(static_cast<size_t>(fb.max_x - fb.min_x + 1u) * zs_bpp);
+            for (uint32_t y = fb.min_y; y <= fb.max_y; ++y) {
+                uint64_t va = zs_va + static_cast<uint64_t>(y) * rstride + static_cast<uint64_t>(fb.min_x) * zs_bpp;
+                if (vulkend_mem_read(mem, as_nr, va, row_buf.data(), row_buf.size(), VULKEND_ACCESS_READ).ok) {
+                    for (uint32_t x = fb.min_x; x <= fb.max_x; ++x) {
+                        size_t idx = static_cast<size_t>(y) * fb.width + x;
+                        float dz = fb.depth[idx];
+                        uint8_t ds = fb.stencil[idx];
+                        unpack_zs_pixel(row_buf.data() + static_cast<size_t>(x - fb.min_x) * zs_bpp, zs_fmt, dz, ds);
+                        if (z_preload_en) fb.depth[idx] = dz;
+                        if (s_preload_en && zs_fmt == 5u) fb.stencil[idx] = ds;
+                    }
+                }
+            }
+        } else if (zs_blk_fmt == 1u) { /* Tiled U-Interleaved 16x16 */
+            uint32_t tile_bytes = 256u * zs_bpp;
+            uint32_t tiles_x = (fb.width + 15u) / 16u;
+            uint32_t tile_row_stride = zs_row_stride ? zs_row_stride : (tiles_x * tile_bytes);
+            std::vector<uint8_t> tbuf(tile_bytes);
+            for (uint32_t ty = fb.min_y / 16u; ty <= fb.max_y / 16u; ++ty) {
+                for (uint32_t tx = fb.min_x / 16u; tx <= fb.max_x / 16u; ++tx) {
+                    uint64_t tva = zs_va + static_cast<uint64_t>(ty) * tile_row_stride + static_cast<uint64_t>(tx) * tile_bytes;
+                    if (!vulkend_mem_read(mem, as_nr, tva, tbuf.data(), tbuf.size(), VULKEND_ACCESS_READ).ok) continue;
+                    for (uint32_t ly = 0; ly < 16u; ++ly) {
+                        uint32_t y = ty * 16u + ly;
+                        if (y < fb.min_y || y > fb.max_y) continue;
+                        for (uint32_t lx = 0; lx < 16u; ++lx) {
+                            uint32_t x = tx * 16u + lx;
+                            if (x < fb.min_x || x > fb.max_x) continue;
+                            uint32_t uidx = morton_interleave_16x16(lx, ly);
+                            size_t idx = static_cast<size_t>(y) * fb.width + x;
+                            float dz = fb.depth[idx];
+                            uint8_t ds = fb.stencil[idx];
+                            unpack_zs_pixel(tbuf.data() + static_cast<size_t>(uidx) * zs_bpp, zs_fmt, dz, ds);
+                            if (z_preload_en) fb.depth[idx] = dz;
+                            if (s_preload_en && zs_fmt == 5u) fb.stencil[idx] = ds;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     for (uint32_t rt = 0; rt < fb.rt_count; ++rt) {
         uint32_t rtd[16] = {};
@@ -1557,6 +1827,95 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                                 vulkend_mem_write(mem, as_nr, va, px, ri.bpp);
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Write back Depth/Stencil target when z_write_enable or s_write_enable is set. */
+    if (has_zs_ext && (z_write_en || s_write_en) && zs_va != 0u && zs_bpp > 0u) {
+        if (debug_log >= 2) {
+            std::fprintf(stderr, "[nterp_csf_gfx] ZS_WB fmt=%u blk=%u bpp=%u dst=0x%llx stride=%u body_off=%u\n",
+                         zs_fmt, zs_blk_fmt, zs_bpp, static_cast<unsigned long long>(zs_va), zs_row_stride, zs_afbc_body_off);
+        }
+        if (zs_blk_fmt == 2u) { /* Linear */
+            uint32_t rstride = zs_row_stride ? zs_row_stride : fb.width * zs_bpp;
+            std::vector<uint8_t> row_buf(static_cast<size_t>(fb.max_x - fb.min_x + 1u) * zs_bpp);
+            for (uint32_t y = fb.min_y; y <= fb.max_y; ++y) {
+                for (uint32_t x = fb.min_x; x <= fb.max_x; ++x) {
+                    size_t idx = static_cast<size_t>(y) * fb.width + x;
+                    uint8_t px[4] = {};
+                    pack_zs_pixel(fb.depth[idx], fb.stencil[idx], zs_fmt, px);
+                    std::memcpy(row_buf.data() + static_cast<size_t>(x - fb.min_x) * zs_bpp, px, zs_bpp);
+                }
+                uint64_t va = zs_va + static_cast<uint64_t>(y) * rstride + static_cast<uint64_t>(fb.min_x) * zs_bpp;
+                vulkend_mem_write(mem, as_nr, va, row_buf.data(), row_buf.size());
+            }
+        } else if (zs_blk_fmt == 1u) { /* Tiled U-Interleaved 16x16 */
+            uint32_t tile_bytes = 256u * zs_bpp;
+            uint32_t tiles_x = (fb.width + 15u) / 16u;
+            uint32_t tile_row_stride = zs_row_stride ? zs_row_stride : (tiles_x * tile_bytes);
+            std::vector<uint8_t> tbuf(tile_bytes, 0);
+            for (uint32_t ty = fb.min_y / 16u; ty <= fb.max_y / 16u; ++ty) {
+                for (uint32_t tx = fb.min_x / 16u; tx <= fb.max_x / 16u; ++tx) {
+                    std::fill(tbuf.begin(), tbuf.end(), 0);
+                    for (uint32_t ly = 0; ly < 16u; ++ly) {
+                        uint32_t y = ty * 16u + ly;
+                        if (y < fb.min_y || y > fb.max_y) continue;
+                        for (uint32_t lx = 0; lx < 16u; ++lx) {
+                            uint32_t x = tx * 16u + lx;
+                            if (x < fb.min_x || x > fb.max_x) continue;
+                            size_t idx = static_cast<size_t>(y) * fb.width + x;
+                            uint8_t px[4] = {};
+                            pack_zs_pixel(fb.depth[idx], fb.stencil[idx], zs_fmt, px);
+                            uint32_t uidx = morton_interleave_16x16(lx, ly);
+                            std::memcpy(tbuf.data() + static_cast<size_t>(uidx) * zs_bpp, px, zs_bpp);
+                        }
+                    }
+                    uint64_t tva = zs_va + static_cast<uint64_t>(ty) * tile_row_stride + static_cast<uint64_t>(tx) * tile_bytes;
+                    vulkend_mem_write(mem, as_nr, tva, tbuf.data(), tbuf.size());
+                }
+            }
+        } else if (zs_blk_fmt == 12u || zs_blk_fmt == 13u) { /* AFBC ZS */
+            std::vector<uint8_t> lin(static_cast<size_t>(fb.width) * fb.height * zs_bpp, 0);
+            for (uint32_t y = 0; y < fb.height; ++y) {
+                for (uint32_t x = 0; x < fb.width; ++x) {
+                    size_t idx = static_cast<size_t>(y) * fb.width + x;
+                    uint8_t px[4] = {};
+                    pack_zs_pixel(fb.depth[idx], fb.stencil[idx], zs_fmt, px);
+                    std::memcpy(lin.data() + idx * zs_bpp, px, zs_bpp);
+                }
+            }
+            vulkend_afbc_desc_t desc{};
+            desc.width = fb.width;
+            desc.height = fb.height;
+            desc.bpp = zs_bpp;
+            desc.sb_size = VULKEND_AFBC_SB_16X16;
+            desc.ytr = false;
+            desc.split_block = false;
+            desc.tiled_headers = (zs_blk_fmt == 13u);
+            size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
+            if (vulkend_afbc_calc_layout(&desc, &hdr_bytes, &body_off, &total_bytes) == VULKEND_FAULT_NONE &&
+                total_bytes <= (64u << 20)) {
+                std::vector<uint8_t> enc(total_bytes, 0);
+                if (vulkend_afbc_encode(&desc, lin.data(), fb.width * zs_bpp, enc.data(), enc.size()) == VULKEND_FAULT_NONE) {
+                    size_t dst_body_off = (zs_afbc_body_off != 0u) ? zs_afbc_body_off : body_off;
+                    if (dst_body_off != body_off) {
+                        int64_t delta = static_cast<int64_t>(dst_body_off) - static_cast<int64_t>(body_off);
+                        for (size_t off = 0; off < hdr_bytes; off += 16u) {
+                            uint32_t poff = 0;
+                            std::memcpy(&poff, enc.data() + off, 4u);
+                            if (poff != 0u && poff != 0xFFFFFFFFu) {
+                                uint32_t adj = static_cast<uint32_t>(static_cast<int64_t>(poff) + delta);
+                                std::memcpy(enc.data() + off, &adj, 4u);
+                            }
+                        }
+                        vulkend_mem_write(mem, as_nr, zs_va, enc.data(), hdr_bytes);
+                        vulkend_mem_write(mem, as_nr, zs_va + dst_body_off,
+                                          enc.data() + body_off, total_bytes - body_off);
+                    } else {
+                        vulkend_mem_write(mem, as_nr, zs_va, enc.data(), enc.size());
                     }
                 }
             }

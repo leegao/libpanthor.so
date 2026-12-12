@@ -13,6 +13,7 @@ typedef struct nterp_csf_bridge_stats {
     uint64_t compute_fallbacks;
     uint64_t graphics_skipped;
     uint64_t compute_budget_skipped;
+    uint64_t compute_vulkend_routed;
 } nterp_csf_bridge_stats_t;
 
 /*

@@ -121,6 +121,19 @@ bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
                                vulkend_mem_status_t *out_status);
 
 void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr);
+void vulkend_mem_invalidate_tlb(struct vulkend_mem *mem);
+
+/**
+ * Checks whether `[gpu_va, gpu_va + size)` is LPAE-mapped with `required_perms`
+ * across contiguous host virtual memory. On success writes the base host pointer
+ * to `*out_host_ptr` and returns true (enabling VK_EXT_external_memory_host Path A).
+ */
+bool vulkend_mem_try_contiguous_host_ptr(struct vulkend_mem *mem,
+                                         uint32_t as_nr,
+                                         uint64_t gpu_va,
+                                         size_t size,
+                                         uint32_t required_perms,
+                                         void **out_host_ptr);
 
 #ifdef __cplusplus
 }
