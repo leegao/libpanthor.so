@@ -1,5 +1,7 @@
 #include "nterp/nterp_csf_bridge.h"
 #include "nterp/nterp_vulkend_adapter.h"
+#include "nterp_decode_gen.h"
+#include "nterp_isa_tables_gen.h"
 #include "vulkend/vulkend_mem.h"
 #include "valhall_exec.h"
 
@@ -17,7 +19,7 @@ std::atomic<uint64_t> g_compute_fallbacks{0};
 std::atomic<uint64_t> g_graphics_skipped{0};
 std::atomic<uint64_t> g_compute_budget_skipped{0};
 std::atomic<uint64_t> g_max_threads{16384u};
-std::atomic<bool> g_debug_log{false};
+std::atomic<int> g_debug_log{0};
 
 struct CsfMemCtx {
     static constexpr size_t kTlbEntries = 64u;
@@ -172,11 +174,16 @@ static int csf_vulkend_hook_cb(void * /*user*/,
         return -1;
     }
 
-    /* Unpack FAU uniform buffer from CSF r08:r09 (bits [47:0]=VA, [63:56]=64-bit slot count) */
+    /* Unpack FAU uniform buffer from CSF r08..r15 using RUN_COMPUTE FAU Select [47:46]
+     * and SRT from r00..r07 using SRT Select [41:40] (specs/csf/v10.xml). */
+    const uint32_t srt_sel = static_cast<uint32_t>((info->insn >> 40) & 3u);
+    const uint32_t fau_sel = static_cast<uint32_t>((info->insn >> 46) & 3u);
+    const uint32_t srt_reg = srt_sel * 2u;
+    const uint32_t fau_reg = 8u + fau_sel * 2u;
     uint32_t fau_words[256] = {};
     uint32_t fau_word_count = 0;
-    uint64_t raw_fau = (static_cast<uint64_t>(st->cshwif_regs[9]) << 32) |
-                       static_cast<uint64_t>(st->cshwif_regs[8]);
+    uint64_t raw_fau = (static_cast<uint64_t>(st->cshwif_regs[fau_reg + 1u]) << 32) |
+                       static_cast<uint64_t>(st->cshwif_regs[fau_reg]);
     uint64_t fau_va = raw_fau & 0x0000FFFFFFFFFFFFULL;
     uint32_t fau_slots64 = static_cast<uint32_t>((raw_fau >> 56) & 0xFFu);
     if (fau_va != 0 && fau_slots64 > 0) {
@@ -202,24 +209,72 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     dctx.code_hash = dec->shader_hash;
     dctx.fau_words = fau_words;
     dctx.fau_word_count = fau_word_count;
-    uint64_t raw_srt = info->srdt_va ? info->srdt_va
-                                     : ((static_cast<uint64_t>(st->cshwif_regs[1]) << 32) |
-                                        static_cast<uint64_t>(st->cshwif_regs[0]));
+    uint64_t raw_srt = ((static_cast<uint64_t>(st->cshwif_regs[srt_reg + 1u]) << 32) |
+                        static_cast<uint64_t>(st->cshwif_regs[srt_reg]));
+    if (raw_srt == 0) {
+        raw_srt = info->srdt_va;
+    }
     dctx.srt_va = raw_srt & ~0x3FULL;
     dctx.srt_count = static_cast<uint32_t>(raw_srt & 0x3FULL);
     dctx.mem = mem;
 
     nterp::NterpVulkendAdapter adapter{};
+    const uint32_t tsd_sel = static_cast<uint32_t>((info->insn >> 44) & 3u);
+    const uint32_t tsd_reg = 24u + tsd_sel * 2u;
+    uint64_t tsd_va = ((static_cast<uint64_t>(st->cshwif_regs[tsd_reg + 1u]) << 32) |
+                       static_cast<uint64_t>(st->cshwif_regs[tsd_reg])) & 0x0000FFFFFFFFFFFFULL;
+    if (tsd_va != 0) {
+        uint32_t tsd[8] = {};
+        if (vulkend_mem_read(mem, 0u, tsd_va, tsd, sizeof(tsd), VULKEND_ACCESS_READ).ok) {
+            adapter.tls_base_va = (static_cast<uint64_t>(tsd[3] & 0xFFFFu) << 32) | tsd[2];
+            adapter.wls_base_va = (static_cast<uint64_t>(tsd[5]) << 32) | tsd[4];
+        }
+    }
     int rc = adapter.execute_dispatch(&dctx);
     vulkend_mem_destroy(mem);
 
-    if (g_debug_log.load(std::memory_order_relaxed)) {
+    int dbg_lvl = g_debug_log.load(std::memory_order_relaxed);
+    if (dbg_lvl > 0) {
+        const char *fault_op_name = "-";
+        uint64_t fault_raw = 0;
+        if (rc != 0 && adapter.last_fault_pc + 8u <= code.size()) {
+            std::memcpy(&fault_raw, code.data() + adapter.last_fault_pc, 8u);
+            nterp::NterpInsn fi{};
+            if (nterp::nterp_decode(fault_raw, dctx.gpu_arch, &fi) == nterp::NTERP_FAULT_NONE) {
+                fault_op_name = nterp::kNterpOpMeta[fi.opcode].name;
+            }
+        }
         std::fprintf(stderr,
-                     "[nterp_csf_bridge] RUN_COMPUTE shader=0x%llx insns=%zu wg=(%u,%u,%u) ls=(%u,%u,%u) fau=%u srt=0x%llx rc=%d fault=%u\n",
+                     "[nterp_csf_bridge] RUN_COMPUTE shader=0x%llx insns=%zu wg=(%u,%u,%u) ls=(%u,%u,%u) fau=%u srt=0x%llx wls=0x%llx rc=%d fault=%u pc=0x%llx va=0x%llx op=%s\n",
                      static_cast<unsigned long long>(dec->shader_va),
                      code_bytes / 8u, wgx, wgy, wgz, lsx, lsy, lsz, fau_word_count,
-                     static_cast<unsigned long long>(dctx.srt_va), rc,
-                     static_cast<unsigned>(adapter.last_fault));
+                     static_cast<unsigned long long>(dctx.srt_va), static_cast<unsigned long long>(adapter.wls_base_va), rc,
+                     static_cast<unsigned>(adapter.last_fault),
+                     static_cast<unsigned long long>(adapter.last_fault_pc),
+                     static_cast<unsigned long long>(adapter.last_fault_va),
+                     fault_op_name);
+        if (dbg_lvl >= 2) {
+            std::fprintf(stderr, "  FAU(%u):", fau_word_count);
+            for (uint32_t fi = 0; fi < fau_word_count && fi < 16u; ++fi) {
+                std::fprintf(stderr, " u%u=0x%08x", fi, fau_words[fi]);
+            }
+            std::fprintf(stderr, "\n");
+            for (size_t off = 0; off + 8u <= code.size() && off < 512u; off += 8u) {
+                uint64_t raw = 0;
+                std::memcpy(&raw, code.data() + off, 8u);
+                nterp::NterpInsn di{};
+                const char *nm = "?";
+                const char *vr = "";
+                if (nterp::nterp_decode(raw, dctx.gpu_arch, &di) == nterp::NTERP_FAULT_NONE) {
+                    nm = nterp::kNterpOpMeta[di.opcode].name;
+                    vr = nterp::kNterpOpMeta[di.opcode].variant;
+                }
+                std::fprintf(stderr, "  %03zx: %016llx %-12s.%-6s dst=%u srcs=[%u,%u,%u] swz=[%u,%u,%u]\n",
+                             off, static_cast<unsigned long long>(raw), nm, vr,
+                             di.dst, di.src[0], di.src[1], di.src[2],
+                             di.swz[0], di.swz[1], di.swz[2]);
+            }
+        }
     }
 
     if (rc == 0) {
@@ -239,8 +294,10 @@ static void nterp_csf_bridge_auto_init(void) {
         g_max_threads.store(static_cast<uint64_t>(std::strtoull(mt, nullptr, 10)),
                             std::memory_order_relaxed);
     }
-    if (std::getenv("PANTHOR_EXEC_DEBUG")) {
-        g_debug_log.store(true, std::memory_order_relaxed);
+    if (const char *dbg = std::getenv("PANTHOR_EXEC_DEBUG")) {
+        if (dbg[0] != '\0' && dbg[0] != '0') {
+            g_debug_log.store(std::atoi(dbg), std::memory_order_relaxed);
+        }
     }
     if (!env || !env[0]) {
         /* Default on for live nterp compute execution */

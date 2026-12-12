@@ -20,6 +20,9 @@ struct NterpVulkendAdapter {
     uint64_t instructions_executed = 0;
     NterpFault last_fault = NTERP_FAULT_NONE;
     uint64_t last_fault_pc = 0;
+    uint64_t last_fault_va = 0;
+    uint64_t wls_base_va = 0;
+    uint64_t tls_base_va = 0;
 
     int execute_dispatch(const vulkend_dispatch_ctx_t *dispatch) noexcept;
 };

@@ -183,3 +183,7 @@ target_link_libraries(test_nterp_csf_live_bridge PRIVATE
     nterp vulkend panthor_host_runtime pthread ${CMAKE_DL_LIBS}
 )
 add_test(NAME test_nterp_csf_live_bridge COMMAND test_nterp_csf_live_bridge)
+
+add_executable(test_nterp_v49_images_subgroups_ddk tests/test_nterp_v49_images_subgroups_ddk.cpp)
+target_link_libraries(test_nterp_v49_images_subgroups_ddk PRIVATE nterp vulkend)
+add_test(NAME test_nterp_v49_images_subgroups_ddk COMMAND test_nterp_v49_images_subgroups_ddk)
