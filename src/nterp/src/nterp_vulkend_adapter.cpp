@@ -2002,6 +2002,84 @@ clper_fast_path:
         return NterpCfStatus::CONTINUE;
     }
 
+    if (str_eq(meta.name, "LD_TEX") || str_eq(meta.name, "LD_TEX_IMM")) {
+        uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        const bool is_imm = str_eq(meta.name, "LD_TEX_IMM");
+        uint32_t reg_fmt = static_cast<uint32_t>((insn.raw >> 24) & 7u);
+        uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+        for (uint8_t l = 0; l < nlanes; ++l) {
+            if (((active >> l) & 1u) == 0) continue;
+            uint32_t xy = (insn.num_srcs >= 1u) ? nterp_read_src32(warp, l, insn.src[0], insn.fau_page) : 0u;
+            uint32_t zw = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : 0u;
+            uint32_t x = xy & 0xFFFFu;
+            uint32_t y = (xy >> 16) & 0xFFFFu;
+            uint32_t z = (zw >> 16) & 0xFFFFu;
+            uint32_t tbl = 0, idx = 0;
+            if (is_imm) {
+                tbl = static_cast<uint32_t>((insn.raw >> 16) & 0xFu);
+                if ((tbl & 12u) == 12u) tbl |= 60u;
+                idx = static_cast<uint32_t>((insn.raw >> 20) & 0xFu);
+            } else {
+                uint32_t pkt = (insn.src[2] != 0xFFu) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
+                tbl = (pkt >> 24) & 0x3Fu;
+                idx = pkt & 0xFFFFFFu;
+            }
+            TexSurfaceInfo si{};
+            if (!read_tex_surface_info(dispatch, tbl, idx, &si)) {
+                if (out_fault_va) *out_fault_va = dispatch->srt_va;
+                if (out_fault) *out_fault = NTERP_FAULT_MMU_TRANSLATION;
+                return NterpCfStatus::FAULT;
+            }
+            uint32_t mali_fmt = (si.fmt22 >> 12) & 0xFFu;
+            bool is_raw = (mali_fmt <= 4u) || (mali_fmt == 8u) || (mali_fmt == 9u) || (mali_fmt == 10u);
+            if (is_raw && !si.is_afbc) {
+                uint32_t bpp = std::min<uint32_t>(si.bpp, 16u);
+                if (bpp == 0u) bpp = mali_pixel_fmt_bpp(si.fmt22, vecsize * ((reg_fmt & 1u) ? 2u : 4u));
+                uint32_t nregs = (bpp + 3u) / 4u;
+                uint64_t va = calc_texel_va(dispatch, si, x, y, z);
+                uint8_t in_buf[16] = {};
+                if (va != 0u) {
+                    vulkend_mem_status_t st = vulkend_mem_read(dispatch->mem, dispatch->as_nr, va, in_buf, bpp, VULKEND_ACCESS_READ);
+                    if (!st.ok) {
+                        if (out_fault_va) *out_fault_va = va;
+                        if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
+                                                        ? NTERP_FAULT_MMU_PERMISSION
+                                                        : NTERP_FAULT_MMU_TRANSLATION;
+                        return NterpCfStatus::FAULT;
+                    }
+                }
+                for (uint32_t r = 0; r < nregs && r < 4u && sr_reg + r < 64u; ++r) {
+                    uint32_t w = 0u;
+                    size_t chunk = std::min<size_t>(4u, bpp - r * 4u);
+                    std::memcpy(&w, in_buf + r * 4u, chunk);
+                    warp.gpr[l][sr_reg + r] = w;
+                }
+            } else {
+                uint32_t rgba[4] = {0u, 0u, 0u, 0x3F800000u};
+                sample_texel_rgba(dispatch, si, static_cast<int32_t>(x), static_cast<int32_t>(y),
+                                  static_cast<int32_t>(z), false, rgba);
+                if (reg_fmt == 3u || reg_fmt == 5u || reg_fmt == 7u) {
+                    uint32_t nregs = (vecsize + 1u) / 2u;
+                    for (uint32_t r = 0; r < nregs && sr_reg + r < 64u; ++r) {
+                        uint16_t lo = (reg_fmt == 3u) ? f32_to_f16(bits_to_f32(rgba[r * 2u]))
+                                                      : static_cast<uint16_t>(rgba[r * 2u] & 0xFFFFu);
+                        uint16_t hi = (r * 2u + 1u < vecsize)
+                                          ? ((reg_fmt == 3u) ? f32_to_f16(bits_to_f32(rgba[r * 2u + 1u]))
+                                                             : static_cast<uint16_t>(rgba[r * 2u + 1u] & 0xFFFFu))
+                                          : 0u;
+                        warp.gpr[l][sr_reg + r] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+                    }
+                } else {
+                    for (uint32_t c = 0; c < vecsize && c < 4u && sr_reg + c < 64u; ++c) {
+                        warp.gpr[l][sr_reg + c] = rgba[c];
+                    }
+                }
+            }
+        }
+        warp.pc += 8u;
+        return NterpCfStatus::CONTINUE;
+    }
+
     if (str_eq(meta.name, "LEA_TEX") || str_eq(meta.name, "LEA_TEX_IMM")) {
         uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
         const bool is_imm = str_eq(meta.name, "LEA_TEX_IMM");
@@ -3062,8 +3140,13 @@ alu_fast_path:
         uint8_t dst_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
         if (dst_reg < 64u) {
             uint8_t dw = (meta.dest_width_w > 0) ? insn.dest_width : 3u;
-            if (insn.sem_class != NTERP_SEM_ALU_FP && insn.dest_kind == NTERP_DEST_FULL32) dw = 3u;
-            write_gpr32_fast(warp, l, dst_reg, res, insn.dest_kind, dw);
+            uint8_t dk = insn.dest_kind;
+            if (op_fast.alu_op == FALU_MOV_IMM && meta.dest_width_w > 0 && dw != 3u) {
+                dk = NTERP_DEST_PACKED_V2_MASK;
+            } else if (insn.sem_class != NTERP_SEM_ALU_FP && dk == NTERP_DEST_FULL32) {
+                dw = 3u;
+            }
+            write_gpr32_fast(warp, l, dst_reg, res, dk, dw);
         }
     }
 
@@ -3399,7 +3482,7 @@ int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dis
                 }
             } else if (fe.special_op == OPSP_ALU && fe.alu_op != FALU_FALLBACK &&
                        insn.dst < 64u && insn.dest_kind == NTERP_DEST_FULL32 &&
-                       (insn.sem_class != NTERP_SEM_ALU_FP || insn.dest_width == 3u)) {
+                       ((insn.sem_class != NTERP_SEM_ALU_FP && fe.alu_op != FALU_MOV_IMM) || insn.dest_width == 3u)) {
                 uint32_t r0 = (insn.num_srcs >= 1u) ? read_src32_fast(warp, l0, insn.src[0], insn.fau_page) : 0u;
                 uint32_t r1 = (insn.num_srcs >= 2u) ? read_src32_fast(warp, l0, insn.src[1], insn.fau_page) : 0u;
                 uint32_t r2 = (insn.src[2] != 0xFFu) ? read_src32_fast(warp, l0, insn.src[2], insn.fau_page) : 0u;

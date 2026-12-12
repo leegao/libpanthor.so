@@ -328,6 +328,15 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     g_compute_dispatches.fetch_add(1u, std::memory_order_relaxed);
 
     if (dec->shader_va == 0) {
+        if (g_debug_log.load(std::memory_order_relaxed) > 0) {
+            const uint32_t *spdp = (info->spd_va && st->translate_va_fn) ? static_cast<const uint32_t *>(st->translate_va_fn(info->spd_va, 32, st->translate_va_user)) : nullptr;
+            std::fprintf(stderr, "[nterp_csf_bridge] SKIP_NO_SHADER op=0x%02x insn=0x%llx spd=0x%llx spdp=%p w0..3=(%08x %08x %08x %08x) w4..7=(%08x %08x %08x %08x) wg=(%u,%u,%u)\n",
+                         info->opcode, (unsigned long long)info->insn, (unsigned long long)info->spd_va,
+                         (const void *)spdp,
+                         spdp ? spdp[0] : 0u, spdp ? spdp[1] : 0u, spdp ? spdp[2] : 0u, spdp ? spdp[3] : 0u,
+                         spdp ? spdp[4] : 0u, spdp ? spdp[5] : 0u, spdp ? spdp[6] : 0u, spdp ? spdp[7] : 0u,
+                         info->wg_x, info->wg_y, info->wg_z);
+        }
         g_compute_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return -1;
     }
@@ -365,6 +374,10 @@ static int csf_vulkend_hook_cb(void * /*user*/,
         }
     }
     if (wgx == 0 || wgy == 0 || wgz == 0) {
+        if (g_debug_log.load(std::memory_order_relaxed) > 0) {
+            std::fprintf(stderr, "[nterp_csf_bridge] SKIP_ZERO_WG op=0x%02x shader=0x%llx wg=(%u,%u,%u) r33=0x%08x\n",
+                         info->opcode, (unsigned long long)dec->shader_va, wgx, wgy, wgz, st->cshwif_regs[33]);
+        }
         vulkend_mem_destroy(mem);
         g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
         return 0; /* Zero-workgroup dispatch is a valid no-op */

@@ -317,8 +317,18 @@ static void csffw_invoke_gpu_run(struct csffw_emu_state *st, uint8_t opcode, uin
      *   r33      : compute workgroup dimensions / task axis
      *   r37..r39 : compute groupCount (wg_x, wg_y, wg_z)
      *   r40..r41 : FBD (Framebuffer Descriptor for RUN_FRAGMENT) */
-    info.srdt_va = csffw_read_reg64(st, 6U);
-    info.spd_va = csffw_read_reg64(st, 16U) ? csffw_read_reg64(st, 16U) : csffw_read_reg64(st, 22U);
+    if (opcode == CS_OPCODE_RUN_COMPUTE || opcode == CS_OPCODE_RUN_COMPUTE_INDIRECT) {
+        uint32_t srt_sel = (uint32_t)((insn >> 40) & 3U);
+        uint32_t spd_sel = (uint32_t)((insn >> 42) & 3U);
+        info.srdt_va = csffw_read_reg64(st, srt_sel * 2U);
+        info.spd_va = csffw_read_reg64(st, 16U + spd_sel * 2U);
+        if (info.spd_va == 0) {
+            info.spd_va = csffw_read_reg64(st, 16U) ? csffw_read_reg64(st, 16U) : csffw_read_reg64(st, 22U);
+        }
+    } else {
+        info.srdt_va = csffw_read_reg64(st, 6U);
+        info.spd_va = csffw_read_reg64(st, 16U) ? csffw_read_reg64(st, 16U) : csffw_read_reg64(st, 22U);
+    }
     info.r33_task_axis_or_cfg = st->cshwif_regs[33];
     info.wg_x = st->cshwif_regs[37];
     info.wg_y = st->cshwif_regs[38];

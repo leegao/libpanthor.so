@@ -218,3 +218,9 @@ set_target_properties(test_nterp_v52_blend_earlyzs_tex PROPERTIES CXX_STANDARD 2
 target_compile_options(test_nterp_v52_blend_earlyzs_tex PRIVATE -UNDEBUG)
 target_link_libraries(test_nterp_v52_blend_earlyzs_tex PRIVATE nterp vulkend pthread ${CMAKE_DL_LIBS})
 add_test(NAME test_nterp_v52_blend_earlyzs_tex COMMAND test_nterp_v52_blend_earlyzs_tex)
+
+add_executable(test_nterp_v53_ddk_parity tests/test_nterp_v53_ddk_parity.cpp)
+set_target_properties(test_nterp_v53_ddk_parity PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_include_directories(test_nterp_v53_ddk_parity PRIVATE ${CMAKE_SOURCE_DIR}/src/csf_emu)
+target_link_libraries(test_nterp_v53_ddk_parity PRIVATE nterp vulkend panthor_host_runtime pthread ${CMAKE_DL_LIBS})
+add_test(NAME test_nterp_v53_ddk_parity COMMAND test_nterp_v53_ddk_parity)

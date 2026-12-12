@@ -1108,7 +1108,7 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
                              draw.pos_fau[0], draw.pos_fau[1], draw.pos_fau[2], draw.pos_fau[3],
                              draw.pos_fau[4], draw.pos_fau[5], draw.pos_fau[6], draw.pos_fau[7]);
             }
-            if (debug_log >= 2 && prc != 0) {
+            if ((debug_log >= 2 && prc != 0) || (debug_log >= 3 && base == 0)) {
                 for (size_t k = 0; k < pos_shader.insns.size(); ++k) {
                     const auto &di = pos_shader.insns[k];
                     std::fprintf(stderr, "    pos[%02zx]: %016llx %-14s.%-5s dst=%u srcs=[%u,%u,%u]\n",
@@ -1178,6 +1178,14 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
             verts[i].y = xyzw[1];
             verts[i].z = xyzw[2];
             verts[i].inv_w = (xyzw[3] != 0.0f) ? xyzw[3] : 1.0f;
+            if (debug_log >= 3 && i == 0 && !has_vary) {
+                for (size_t k = 0; k < frag_shader.insns.size(); ++k) {
+                    const auto &di = frag_shader.insns[k];
+                    std::fprintf(stderr, "    frag[%02zx]: %016llx %-14s.%-5s dst=%u srcs=[%u,%u,%u]\n",
+                                 k * 8u, (unsigned long long)di.raw, kNterpOpMeta[di.opcode].name, kNterpOpMeta[di.opcode].variant,
+                                 di.dst, di.src[0], di.src[1], di.src[2]);
+                }
+            }
             if (debug_log >= 2 && i < 6u) {
                 std::fprintf(stderr, "  [gfx_vtx %u] pos=(%.2f, %.2f, %.4f, inv_w=%.4f)\n",
                              i, verts[i].x, verts[i].y, verts[i].z, verts[i].inv_w);
