@@ -104,7 +104,7 @@ static uint64_t read_fau_special64(const NterpWarpState& warp, uint8_t lane,
             case 5:
                 if (warp.gpu_arch >= 13) return warp.specials.prepass_state;
                 break;
-            case 15: return warp.pc;
+            case 15: return (warp.specials.shader_base_va != 0ULL) ? (warp.specials.shader_base_va + warp.pc + 8ULL) : warp.pc;
             default: break;
         }
     }

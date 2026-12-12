@@ -3,6 +3,7 @@ project(valhall2spirv C)
 
 add_library(valhall2spirv STATIC
     src/valhall_to_spirv.c
+    src/valhall_to_spirv_vulkend.c
 )
 
 set_target_properties(valhall2spirv PROPERTIES
@@ -13,6 +14,7 @@ set_target_properties(valhall2spirv PROPERTIES
 
 target_include_directories(valhall2spirv PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkend/include
 )
 
 target_compile_options(valhall2spirv PRIVATE

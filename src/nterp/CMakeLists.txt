@@ -150,6 +150,7 @@ add_test(NAME test_vulkend_lockstep_diff COMMAND test_vulkend_lockstep_diff)
 # Live CSF-to-nterp execution bridge (linked into libpanthor_emu.so & libmali_kbase_emu.so)
 add_library(nterp_csf_bridge_obj OBJECT
     src/nterp_csf_bridge.cpp
+    src/nterp_csf_gfx.cpp
 )
 set_target_properties(nterp_csf_bridge_obj PROPERTIES
     CXX_STANDARD 20
@@ -192,3 +193,21 @@ add_executable(test_nterp_v50_compute_lpae tests/test_nterp_v50_compute_lpae.cpp
 target_include_directories(test_nterp_v50_compute_lpae PRIVATE ${CMAKE_SOURCE_DIR}/src/csf_emu)
 target_link_libraries(test_nterp_v50_compute_lpae PRIVATE nterp vulkend panthor_host_runtime)
 add_test(NAME test_nterp_v50_compute_lpae COMMAND test_nterp_v50_compute_lpae)
+
+add_executable(test_nterp_v51_compute_gfx tests/test_nterp_v51_compute_gfx.cpp)
+set_target_properties(test_nterp_v51_compute_gfx PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_nterp_v51_compute_gfx PRIVATE -UNDEBUG)
+target_link_libraries(test_nterp_v51_compute_gfx PRIVATE nterp vulkend pthread ${CMAKE_DL_LIBS})
+add_test(NAME test_nterp_v51_compute_gfx COMMAND test_nterp_v51_compute_gfx)
+
+add_executable(test_vulkend_graphics_lockstep_diff ${CMAKE_SOURCE_DIR}/src/vulkend/tests/test_vulkend_graphics_lockstep_diff.cpp)
+set_target_properties(test_vulkend_graphics_lockstep_diff PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_vulkend_graphics_lockstep_diff PRIVATE -UNDEBUG)
+target_include_directories(test_vulkend_graphics_lockstep_diff PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/src/vulkend/include
+    ${CMAKE_SOURCE_DIR}/valhall2spirv/include
+)
+target_link_libraries(test_vulkend_graphics_lockstep_diff PRIVATE vulkend nterp valhall2spirv pthread ${CMAKE_DL_LIBS})
+add_test(NAME test_vulkend_graphics_lockstep_diff COMMAND test_vulkend_graphics_lockstep_diff)

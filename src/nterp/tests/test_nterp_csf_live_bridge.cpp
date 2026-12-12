@@ -272,7 +272,7 @@ int test_budget_guard_and_off_fallback() {
     MaliCsfGpuRunInfo info{};
     info.opcode = 0x04u;
     info.spd_va = kSpdVa;
-    info.wg_x = 1024u; // 1024 * 64 = 65536 > default 16384 budget
+    info.wg_x = 65536u; // 65536 * 64 = 4194304 > default 2097152 budget
     info.wg_y = 1u;
     info.wg_z = 1u;
 

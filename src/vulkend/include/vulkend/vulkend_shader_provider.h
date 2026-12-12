@@ -62,6 +62,8 @@ typedef struct vulkend_spirv_output {
 } vulkend_spirv_output_t;
 
 struct vulkend_dispatch_ctx;
+struct vulkend_mem;
+struct vulkend_graphics_pass;
 
 typedef struct vulkend_shader_provider_ops {
     const char *name;
@@ -71,6 +73,9 @@ typedef struct vulkend_shader_provider_ops {
     void (*free_spirv)(void *ctx, vulkend_spirv_output_t *out);
     int (*execute_direct)(void *ctx,
                           const struct vulkend_dispatch_ctx *dispatch);
+    int (*execute_graphics_direct)(void *ctx,
+                                   struct vulkend_mem *mem,
+                                   const struct vulkend_graphics_pass *pass);
 } vulkend_shader_provider_ops_t;
 
 #ifdef __cplusplus

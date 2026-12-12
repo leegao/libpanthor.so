@@ -1,6 +1,8 @@
 #include "vulkend_runtime_internal.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 struct vulkend_device {
@@ -30,8 +32,8 @@ uint32_t morton_interleave_16x16(uint32_t lx, uint32_t ly) {
     uint32_t xy = x ^ y;
     uint32_t idx = 0;
     for (uint32_t b = 0; b < 4u; ++b) {
-        idx |= ((xy >> b) & 1u) << (2u * b);
-        idx |= ((y >> b) & 1u) << (2u * b + 1u);
+        idx |= ((y >> b) & 1u) << (2u * b);
+        idx |= ((xy >> b) & 1u) << (2u * b + 1u);
     }
     return idx;
 }
@@ -195,6 +197,17 @@ bool exec_csf_fragment_clear(struct vulkend_mem *mem, uint32_t as_nr, uint64_t f
         uint8_t px[16] = {};
         uint32_t bpp = 4u;
         pack_rt_clear_pixel(int_fmt, wb_fmt, swizzle, clr, px, &bpp);
+        static int rtd_dbg = -1;
+        if (rtd_dbg < 0) {
+            const char *e = std::getenv("PANTHOR_EXEC_DEBUG");
+            rtd_dbg = e ? std::atoi(e) : 0;
+        }
+        if (rtd_dbg >= 3) {
+            std::fprintf(stderr, "[rtd_clear] fbd=0x%llx rt=%u wh=(%u,%u) box=(%u..%u,%u..%u) int=%u wb=%u blk=%u swz=0x%x clr=(0x%x,0x%x) px=%02x%02x bpp=%u dst=0x%llx stride=%u\n",
+                         (unsigned long long)base_va, rt, width, height, min_x, max_x, min_y, max_y,
+                         int_fmt, wb_fmt, blk_fmt, swizzle, clr[0], clr[1], px[0], px[1], bpp,
+                         (unsigned long long)dst_va, row_stride);
+        }
         if (row_stride == 0) row_stride = width * bpp;
 
         if (blk_fmt == 2u) { /* Linear */

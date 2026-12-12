@@ -23,6 +23,7 @@ struct NterpFauSpecials {
     uint32_t core_id = 0;
     uint64_t shader_output = 0;    // v12+
     uint64_t prepass_state = 0;    // v13+
+    uint64_t shader_base_va = 0;
 };
 
 struct NterpWarpState {

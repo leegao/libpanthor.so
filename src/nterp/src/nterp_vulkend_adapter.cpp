@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -733,11 +735,18 @@ struct TexSurfaceInfo {
     uint32_t width = 1;
     uint32_t height = 1;
     uint32_t max_z = 1;
+    uint32_t array_size = 1;
+    uint32_t levels = 1;
     uint32_t clump_ord = 0;
     uint32_t bpp = 4;
+    uint64_t surfaces_va = 0;
     uint64_t plane_ptr = 0;
     uint32_t row_stride = 0;
     uint32_t slice_stride = 0;
+    bool is_afbc = false;
+    bool afbc_ytr = false;
+    bool afbc_tiled_hdr = false;
+    uint32_t afbc_sb_size = 0;
 };
 
 static bool read_tex_surface_info(const vulkend_dispatch_ctx_t *dispatch,
@@ -759,41 +768,79 @@ static bool read_tex_surface_info(const vulkend_dispatch_ctx_t *dispatch,
     out->fmt22 = (tex[0] >> 10) & 0x3FFFFFu;
     out->width = (tex[1] & 0xFFFFu) + 1u;
     out->height = ((tex[1] >> 16) & 0xFFFFu) + 1u;
-    uint64_t surfaces_va = (static_cast<uint64_t>(tex[5]) << 32) | static_cast<uint64_t>(tex[4]);
-    uint32_t array_size = (tex[6] & 0xFFFFu) + 1u;
+    out->levels = ((tex[2] >> 16) & 0x1Fu) + 1u;
+    out->surfaces_va = (static_cast<uint64_t>(tex[5]) << 32) | static_cast<uint64_t>(tex[4]);
+    out->array_size = (tex[6] & 0xFFFFu) + 1u;
     uint32_t depth = (tex[7] & 0xFFFFu) + 1u;
-    out->max_z = std::max(array_size, depth);
+    out->max_z = std::max(out->array_size, depth);
 
     uint32_t plane[8] = {};
-    if (surfaces_va == 0 ||
-        !vulkend_mem_read(dispatch->mem, dispatch->as_nr, surfaces_va, plane, 32u, VULKEND_ACCESS_READ).ok) {
+    if (out->surfaces_va == 0 ||
+        !vulkend_mem_read(dispatch->mem, dispatch->as_nr, out->surfaces_va, plane, 32u, VULKEND_ACCESS_READ).ok) {
         return false;
     }
-    out->clump_ord = (plane[0] >> 8) & 0xFu;
-    uint32_t clump_fmt = (plane[0] >> 24) & 0xFFu;
-    out->bpp = clump_format_bpp(clump_fmt);
+    uint32_t plane_type = (plane[0] >> 4) & 0xFu;
     out->plane_ptr = (static_cast<uint64_t>(plane[3]) << 32) | static_cast<uint64_t>(plane[2]);
-    out->row_stride = plane[4];
-    out->slice_stride = plane[6];
+    if (plane_type == 6u) { /* AFBC Plane (specs/csf/v10.xml :: AFBC Plane) */
+        out->is_afbc = true;
+        out->afbc_sb_size = (plane[0] >> 8) & 7u;
+        out->afbc_ytr = ((plane[0] >> 16) & 1u) != 0;
+        out->afbc_tiled_hdr = ((plane[0] >> 19) & 1u) != 0;
+        uint32_t pixfmt = out->fmt22 & 0xFFu;
+        if (pixfmt == 194u || pixfmt == 195u || pixfmt == 196u || pixfmt == 202u) out->bpp = 2u;
+        else if (pixfmt == 192u || pixfmt == 193u) out->bpp = 1u;
+        else out->bpp = 4u;
+        out->row_stride = plane[4];
+        out->slice_stride = plane[6];
+    } else {
+        out->clump_ord = (plane[0] >> 8) & 0xFu;
+        uint32_t clump_fmt = (plane[0] >> 24) & 0xFFu;
+        out->bpp = clump_format_bpp(clump_fmt);
+        out->row_stride = plane[4];
+        out->slice_stride = plane[6];
+    }
     return true;
 }
 
-static uint64_t calc_texel_va(const TexSurfaceInfo &si, uint32_t x, uint32_t y, uint32_t z) noexcept {
+static uint64_t calc_texel_va(const vulkend_dispatch_ctx_t *dispatch,
+                              const TexSurfaceInfo &si, uint32_t x, uint32_t y, uint32_t z) noexcept {
     if (si.plane_ptr == 0 || x >= si.width || y >= si.height || z >= si.max_z) return 0ULL;
-    if (si.clump_ord == 1u) {
+    uint64_t base_ptr = si.plane_ptr;
+    uint32_t row_stride = si.row_stride;
+    uint32_t slice_stride = si.slice_stride;
+    uint32_t clump_ord = si.clump_ord;
+    uint32_t bpp = si.bpp;
+    uint32_t z_off = z;
+    if (z > 0u && si.array_size > 1u && dispatch && dispatch->mem && si.surfaces_va != 0) {
+        /* Mali v10 array textures store one 32-byte Generic Plane descriptor per (layer, mip_level). */
+        uint64_t layer_plane_va = si.surfaces_va + static_cast<uint64_t>(z) * static_cast<uint64_t>(si.levels) * 32ULL;
+        uint32_t plane[8] = {};
+        if (vulkend_mem_read(dispatch->mem, dispatch->as_nr, layer_plane_va, plane, 32u, VULKEND_ACCESS_READ).ok) {
+            uint64_t lp = (static_cast<uint64_t>(plane[3]) << 32) | static_cast<uint64_t>(plane[2]);
+            if (lp != 0) {
+                base_ptr = lp;
+                clump_ord = (plane[0] >> 8) & 0xFu;
+                bpp = clump_format_bpp((plane[0] >> 24) & 0xFFu);
+                row_stride = plane[4];
+                slice_stride = plane[6];
+                z_off = 0u;
+            }
+        }
+    }
+    if (clump_ord == 1u) {
         uint32_t tx = x >> 4;
         uint32_t ty = y >> 4;
         uint32_t u_idx = morton_16x16_idx(x & 15u, y & 15u);
-        uint32_t t_stride = (si.row_stride > 0u) ? si.row_stride : ((si.width + 15u) / 16u) * 256u * si.bpp;
-        return si.plane_ptr + static_cast<uint64_t>(z) * si.slice_stride +
+        uint32_t t_stride = (row_stride > 0u) ? row_stride : ((si.width + 15u) / 16u) * 256u * bpp;
+        return base_ptr + static_cast<uint64_t>(z_off) * slice_stride +
                static_cast<uint64_t>(ty) * t_stride +
-               static_cast<uint64_t>(tx) * 256ULL * si.bpp +
-               static_cast<uint64_t>(u_idx) * si.bpp;
+               static_cast<uint64_t>(tx) * 256ULL * bpp +
+               static_cast<uint64_t>(u_idx) * bpp;
     }
-    uint32_t r_stride = (si.row_stride > 0u) ? si.row_stride : si.width * si.bpp;
-    return si.plane_ptr + static_cast<uint64_t>(z) * si.slice_stride +
+    uint32_t r_stride = (row_stride > 0u) ? row_stride : si.width * bpp;
+    return base_ptr + static_cast<uint64_t>(z_off) * slice_stride +
            static_cast<uint64_t>(y) * r_stride +
-           static_cast<uint64_t>(x) * si.bpp;
+           static_cast<uint64_t>(x) * bpp;
 }
 
 static bool resolve_lea_tex_addr(const vulkend_dispatch_ctx_t *dispatch,
@@ -803,7 +850,7 @@ static bool resolve_lea_tex_addr(const vulkend_dispatch_ctx_t *dispatch,
     TexSurfaceInfo si{};
     if (!read_tex_surface_info(dispatch, tbl, idx, &si)) return false;
     if (out_cvt) *out_cvt = si.fmt22 | ((si.bpp & 0xFFu) << 24);
-    if (out_va) *out_va = calc_texel_va(si, x, y, z);
+    if (out_va) *out_va = calc_texel_va(dispatch, si, x, y, z);
     return true;
 }
 
@@ -850,17 +897,18 @@ static bool read_sampler_info(const vulkend_dispatch_ctx_t *dispatch,
         tbl = (lo >> 11) & 0x1Fu;
         idx = lo & 0x7FFu;
     }
+    uint32_t rtd_idx = (tbl == 62u) ? idx : tbl;
+    uint64_t rtd_va = (dispatch->srt_va & ~0x3FULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
     uint64_t rtd_entry[2] = {};
-    if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr,
-                          dispatch->srt_va + static_cast<uint64_t>(tbl) * 16ULL,
+    if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr, rtd_va,
                           rtd_entry, sizeof(rtd_entry), VULKEND_ACCESS_READ).ok) {
         return false;
     }
-    uint64_t table_va = rtd_entry[0] & ~0x3FULL;
+    uint64_t table_va = rtd_entry[0] & 0x0000FFFFFFFFFFFFULL;
     if (table_va == 0) return false;
+    uint64_t smp_va = (tbl == 62u) ? table_va : (table_va + static_cast<uint64_t>(idx) * 32ULL);
     uint32_t smp[8] = {};
-    if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr,
-                          table_va + static_cast<uint64_t>(idx) * 32ULL,
+    if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr, smp_va,
                           smp, sizeof(smp), VULKEND_ACCESS_READ).ok) {
         return false;
     }
@@ -930,11 +978,75 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
         out_rgba[3] = 0x3F800000u;
         return true;
     }
-    uint64_t va = calc_texel_va(si, static_cast<uint32_t>(ix),
-                                static_cast<uint32_t>(iy),
-                                static_cast<uint32_t>(iz));
     uint8_t buf[16] = {};
     uint32_t bpp = std::min<uint32_t>(si.bpp, 16u);
+    if (si.is_afbc && si.plane_ptr != 0 && bpp >= 1u && bpp <= 4u) {
+        const uint32_t sb_w = (si.afbc_sb_size == 1u) ? 32u : (si.afbc_sb_size == 2u ? 64u : 16u);
+        const uint32_t sb_h = (si.afbc_sb_size == 1u) ? 8u  : (si.afbc_sb_size == 2u ? 4u  : 16u);
+        const uint32_t sb_cols = (si.width + sb_w - 1u) / sb_w;
+        const uint32_t ux = static_cast<uint32_t>(ix);
+        const uint32_t uy = static_cast<uint32_t>(iy);
+        const uint32_t sbx = ux / sb_w;
+        const uint32_t sby = uy / sb_h;
+        uint32_t hidx = 0u;
+        if (si.afbc_tiled_hdr) {
+            uint32_t tile_cols = (sb_cols + 7u) / 8u;
+            hidx = ((sby / 8u) * tile_cols + (sbx / 8u)) * 64u + (sby % 8u) * 8u + (sbx % 8u);
+        } else {
+            hidx = sby * sb_cols + sbx;
+        }
+        uint8_t hdr[16] = {};
+        if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr,
+                              si.plane_ptr + static_cast<uint64_t>(hidx) * 16ULL,
+                              hdr, 16u, VULKEND_ACCESS_READ).ok) {
+            out_rgba[0] = out_rgba[1] = out_rgba[2] = out_rgba[3] = 0u;
+            return false;
+        }
+        auto get_sub_sz = [&](uint32_t sidx) -> uint32_t {
+            uint32_t bit_off = 32u + sidx * 6u;
+            uint32_t bo = bit_off / 8u, bi = bit_off % 8u;
+            uint32_t v = static_cast<uint32_t>(hdr[bo]) |
+                         (bo + 1u < 16u ? (static_cast<uint32_t>(hdr[bo + 1u]) << 8) : 0u);
+            return (v >> bi) & 0x3Fu;
+        };
+        auto inv_ytr = [&](uint8_t px[4]) {
+            if (!si.afbc_ytr || bpp < 3u) return;
+            uint8_t y = px[0], u = px[1], v = px[2];
+            px[0] = static_cast<uint8_t>(y + u);
+            px[1] = y;
+            px[2] = static_cast<uint8_t>(y + v);
+        };
+        uint32_t payload_off = 0u;
+        std::memcpy(&payload_off, hdr, 4u);
+        if (payload_off == 0xFFFFFFFFu) {
+            std::memcpy(buf, hdr + 8, bpp);
+            inv_ytr(buf);
+        } else if (payload_off != 0u) {
+            const uint32_t sub_cols = sb_w / 4u;
+            const uint32_t lx = ux % sb_w;
+            const uint32_t ly = uy % sb_h;
+            const uint32_t target_sidx = (ly / 4u) * sub_cols + (lx / 4u);
+            uint64_t sub_off = 0ULL;
+            for (uint32_t s = 0; s < target_sidx; ++s) {
+                uint32_t sz = get_sub_sz(s);
+                if (sz == 1u) sub_off += 16ULL * bpp;
+                else sub_off += sz;
+            }
+            uint32_t tsz = get_sub_sz(target_sidx);
+            if (tsz == 1u) {
+                uint64_t px_va = si.plane_ptr + payload_off + sub_off +
+                                 static_cast<uint64_t>((ly % 4u) * 4u + (lx % 4u)) * bpp;
+                if (vulkend_mem_read(dispatch->mem, dispatch->as_nr, px_va, buf, bpp, VULKEND_ACCESS_READ).ok) {
+                    inv_ytr(buf);
+                }
+            }
+        }
+        unpack_mali_pixel(si.fmt22, buf, bpp, out_rgba, nullptr);
+        return true;
+    }
+    uint64_t va = calc_texel_va(dispatch, si, static_cast<uint32_t>(ix),
+                                static_cast<uint32_t>(iy),
+                                static_cast<uint32_t>(iz));
     if (va == 0 || !vulkend_mem_read(dispatch->mem, dispatch->as_nr, va, buf, bpp, VULKEND_ACCESS_READ).ok) {
         out_rgba[0] = out_rgba[1] = out_rgba[2] = out_rgba[3] = 0u;
         return false;
@@ -1001,26 +1113,100 @@ static bool exec_tex_op(NterpWarpState &warp,
                 float v = (dim >= 1u && sr_in + 1u < 64u) ? bits_to_f32(warp.gpr[l][sr_in + 1u]) : 0.0f;
                 float su = smp.normalized ? (u * static_cast<float>(si.width)) : u;
                 float sv = (dim >= 1u) ? (smp.normalized ? (v * static_cast<float>(si.height)) : v) : 0.0f;
-                int32_t iz = 0;
-                bool border = false;
+                float sw = 0.0f;
+                int32_t array_z = 0;
                 if (dim == 2u && sr_in + 2u < 64u) {
                     float w = bits_to_f32(warp.gpr[l][sr_in + 2u]);
-                    float sw = smp.normalized ? (w * static_cast<float>(si.max_z)) : w;
-                    iz = apply_wrap_coord(static_cast<int32_t>(std::floor(sw)), si.max_z, smp.wrap_r, &border);
+                    sw = smp.normalized ? (w * static_cast<float>(si.max_z)) : w;
                 } else if (array_en) {
                     uint32_t z_reg = sr_in + ((dim == 0u) ? 1u : 2u);
                     if (z_reg < 64u) {
-                        iz = static_cast<int32_t>(std::floor(bits_to_f32(warp.gpr[l][z_reg]) + 0.5f));
-                        if (iz < 0) iz = 0;
-                        if (static_cast<uint32_t>(iz) >= si.max_z) iz = static_cast<int32_t>(si.max_z - 1u);
+                        array_z = static_cast<int32_t>(std::floor(bits_to_f32(warp.gpr[l][z_reg]) + 0.5f));
+                        if (array_z < 0) array_z = 0;
+                        if (static_cast<uint32_t>(array_z) >= si.max_z) array_z = static_cast<int32_t>(si.max_z - 1u);
                     }
                 }
-                int32_t ix = apply_wrap_coord(static_cast<int32_t>(std::floor(su)), si.width, smp.wrap_s, &border);
-                int32_t iy = (dim >= 1u) ? apply_wrap_coord(static_cast<int32_t>(std::floor(sv)), si.height, smp.wrap_t, &border) : 0;
-                if (border) {
-                    for (int c = 0; c < 4; ++c) out_vals[c] = smp.border_rgba[c];
+
+                auto sample_tap = [&](int32_t tx, int32_t ty, int32_t tz, uint32_t dst[4]) {
+                    bool tap_border = false;
+                    int32_t wx = apply_wrap_coord(tx, si.width, smp.wrap_s, &tap_border);
+                    int32_t wy = (dim >= 1u) ? apply_wrap_coord(ty, si.height, smp.wrap_t, &tap_border) : 0;
+                    int32_t wz = (dim == 2u) ? apply_wrap_coord(tz, si.max_z, smp.wrap_r, &tap_border) : array_z;
+                    if (tap_border) {
+                        for (int c = 0; c < 4; ++c) dst[c] = smp.border_rgba[c];
+                    } else {
+                        sample_texel_rgba(dispatch, si, wx, wy, wz, true, dst);
+                    }
+                };
+
+                static int tex_dbg = -1;
+                if (tex_dbg < 0) {
+                    const char *e = std::getenv("PANTHOR_EXEC_DEBUG");
+                    tex_dbg = e ? std::atoi(e) : 0;
+                }
+                if (tex_dbg >= 3 && l == 0) {
+                    std::fprintf(stderr, "[tex_single] dim=%u arr=%d wide=%d tbl=%u idx=%u w=%u h=%u z=%u ord=%u bpp=%u fmt22=0x%x u=%.6f su=%.4f wrap=(%u,%u,%u) norm=%d near=(%d,%d)\n",
+                                 dim, array_en ? 1 : 0, wide ? 1 : 0, tbl, idx, si.width, si.height, si.max_z, si.clump_ord, si.bpp, si.fmt22,
+                                 u, su, smp.wrap_s, smp.wrap_t, smp.wrap_r, smp.normalized ? 1 : 0, smp.min_nearest ? 1 : 0, smp.mag_nearest ? 1 : 0);
+                }
+                const bool linear_filter = (!smp.min_nearest || !smp.mag_nearest);
+                if (!linear_filter) {
+                    int32_t ix = static_cast<int32_t>(std::floor(su));
+                    int32_t iy = (dim >= 1u) ? static_cast<int32_t>(std::floor(sv)) : 0;
+                    int32_t iz = (dim == 2u) ? static_cast<int32_t>(std::floor(sw)) : array_z;
+                    sample_tap(ix, iy, iz, out_vals);
+                } else if (dim == 0u) {
+                    float fx = su - 0.5f;
+                    int32_t x0 = static_cast<int32_t>(std::floor(fx));
+                    float ax = fx - static_cast<float>(x0);
+                    uint32_t t0[4], t1[4];
+                    sample_tap(x0, 0, array_z, t0);
+                    sample_tap(x0 + 1, 0, array_z, t1);
+                    for (int c = 0; c < 4; ++c) {
+                        float r = bits_to_f32(t0[c]) * (1.0f - ax) + bits_to_f32(t1[c]) * ax;
+                        out_vals[c] = f32_to_bits(r);
+                    }
+                } else if (dim == 1u) {
+                    float fx = su - 0.5f;
+                    float fy = sv - 0.5f;
+                    int32_t x0 = static_cast<int32_t>(std::floor(fx));
+                    int32_t y0 = static_cast<int32_t>(std::floor(fy));
+                    float ax = fx - static_cast<float>(x0);
+                    float ay = fy - static_cast<float>(y0);
+                    uint32_t t00[4], t10[4], t01[4], t11[4];
+                    sample_tap(x0,     y0,     array_z, t00);
+                    sample_tap(x0 + 1, y0,     array_z, t10);
+                    sample_tap(x0,     y0 + 1, array_z, t01);
+                    sample_tap(x0 + 1, y0 + 1, array_z, t11);
+                    for (int c = 0; c < 4; ++c) {
+                        float top = bits_to_f32(t00[c]) * (1.0f - ax) + bits_to_f32(t10[c]) * ax;
+                        float bot = bits_to_f32(t01[c]) * (1.0f - ax) + bits_to_f32(t11[c]) * ax;
+                        out_vals[c] = f32_to_bits(top * (1.0f - ay) + bot * ay);
+                    }
                 } else {
-                    sample_texel_rgba(dispatch, si, ix, iy, iz, true, out_vals);
+                    float fx = su - 0.5f;
+                    float fy = sv - 0.5f;
+                    float fz = sw - 0.5f;
+                    int32_t x0 = static_cast<int32_t>(std::floor(fx));
+                    int32_t y0 = static_cast<int32_t>(std::floor(fy));
+                    int32_t z0 = static_cast<int32_t>(std::floor(fz));
+                    float ax = fx - static_cast<float>(x0);
+                    float ay = fy - static_cast<float>(y0);
+                    float az = fz - static_cast<float>(z0);
+                    uint32_t t[8][4];
+                    for (int dz = 0; dz < 2; ++dz)
+                        for (int dy = 0; dy < 2; ++dy)
+                            for (int dx = 0; dx < 2; ++dx)
+                                sample_tap(x0 + dx, y0 + dy, z0 + dz, t[dz * 4 + dy * 2 + dx]);
+                    for (int c = 0; c < 4; ++c) {
+                        float c00 = bits_to_f32(t[0][c]) * (1.0f - ax) + bits_to_f32(t[1][c]) * ax;
+                        float c10 = bits_to_f32(t[2][c]) * (1.0f - ax) + bits_to_f32(t[3][c]) * ax;
+                        float c01 = bits_to_f32(t[4][c]) * (1.0f - ax) + bits_to_f32(t[5][c]) * ax;
+                        float c11 = bits_to_f32(t[6][c]) * (1.0f - ax) + bits_to_f32(t[7][c]) * ax;
+                        float c0 = c00 * (1.0f - ay) + c10 * ay;
+                        float c1 = c01 * (1.0f - ay) + c11 * ay;
+                        out_vals[c] = f32_to_bits(c0 * (1.0f - az) + c1 * az);
+                    }
                 }
             }
         }
@@ -1064,10 +1250,54 @@ static uint32_t mali_pixel_fmt_bpp(uint32_t fmt22, uint32_t fallback_stride) noe
     return 4u;
 }
 
+static bool gfx_buf_try_write(NterpGfxStageCtx *gfx_ctx, uint64_t va,
+                              const void *data, size_t size) noexcept {
+    if (!gfx_ctx) return false;
+    std::vector<uint8_t> *buf = nullptr;
+    uint64_t off = 0;
+    if (va >= kNterpGfxPosBufVaBase && va < kNterpGfxPosBufVaBase + kNterpGfxBufVaRange) {
+        buf = gfx_ctx->pos_buf;
+        off = va - kNterpGfxPosBufVaBase;
+    } else if (va >= kNterpGfxVaryBufVaBase && va < kNterpGfxVaryBufVaBase + kNterpGfxBufVaRange) {
+        buf = gfx_ctx->vary_buf;
+        off = va - kNterpGfxVaryBufVaBase;
+    } else {
+        return false;
+    }
+    if (!buf || off + size > kNterpGfxBufVaRange) return true;
+    if (off + size > buf->size()) {
+        buf->resize(static_cast<size_t>(off + size), 0u);
+    }
+    std::memcpy(buf->data() + off, data, size);
+    return true;
+}
+
+static bool gfx_buf_try_read(const NterpGfxStageCtx *gfx_ctx, uint64_t va,
+                             void *out, size_t size) noexcept {
+    if (!gfx_ctx) return false;
+    const std::vector<uint8_t> *buf = nullptr;
+    uint64_t off = 0;
+    if (va >= kNterpGfxPosBufVaBase && va < kNterpGfxPosBufVaBase + kNterpGfxBufVaRange) {
+        buf = gfx_ctx->pos_buf;
+        off = va - kNterpGfxPosBufVaBase;
+    } else if (va >= kNterpGfxVaryBufVaBase && va < kNterpGfxVaryBufVaBase + kNterpGfxBufVaRange) {
+        buf = gfx_ctx->vary_buf;
+        off = va - kNterpGfxVaryBufVaBase;
+    } else {
+        return false;
+    }
+    std::memset(out, 0, size);
+    if (buf && off < buf->size()) {
+        size_t avail = std::min<size_t>(size, buf->size() - static_cast<size_t>(off));
+        std::memcpy(out, buf->data() + off, avail);
+    }
+    return true;
+}
+
 static bool resolve_attr_addr(const vulkend_dispatch_ctx_t *dispatch,
                               SrtCache *srt_cache,
                               uint32_t attr_tbl, uint32_t attr_idx,
-                              uint32_t elem_idx,
+                              uint32_t vert_idx, uint32_t inst_idx,
                               uint64_t *out_va, uint32_t *out_cvt,
                               uint32_t *out_bpp) noexcept {
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0) return false;
@@ -1085,9 +1315,23 @@ static bool resolve_attr_addr(const vulkend_dispatch_ctx_t *dispatch,
     }
     uint32_t fmt22 = (attr[0] >> 10) & 0x3FFFFFu;
     uint32_t buf_tbl = attr[1] & 0x3Fu;
+    uint32_t freq = (attr[1] >> 6) & 3u;
     int32_t offset = static_cast<int32_t>(attr[2]);
     uint32_t buf_idx = attr[3];
     uint32_t stride = attr[4];
+    uint32_t elem_idx = (freq == 1u) ? inst_idx : vert_idx;
+    if (freq == 1u) {
+        /* Mali non-power-of-two instance divisor: R=(attr[1]>>24)&0x1F, E=(attr[1]>>29)&1, D=attr[5]. */
+        uint32_t div_r = (attr[1] >> 24) & 0x1Fu;
+        uint32_t div_e = (attr[1] >> 29) & 1u;
+        uint32_t div_d = attr[5];
+        if (div_d != 0u) {
+            uint64_t prod = static_cast<uint64_t>(elem_idx) * static_cast<uint64_t>(div_d);
+            elem_idx = static_cast<uint32_t>((prod >> 32) >> div_r);
+        } else if (div_r != 0u && div_e == 0u) {
+            elem_idx >>= div_r;
+        }
+    }
     uint64_t buf_va = resolve_srt_buffer_va(dispatch, srt_cache, buf_tbl, buf_idx);
     if (buf_va == 0) return false;
     uint64_t elem_va = static_cast<uint64_t>(
@@ -1108,7 +1352,8 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                                     SrtCache *srt_cache,
                                     uint64_t code_bytes,
                                     NterpFault *out_fault,
-                                    uint64_t *out_fault_va) noexcept {
+                                    uint64_t *out_fault_va,
+                                    NterpGfxStageCtx *gfx_ctx = nullptr) noexcept {
     const NterpOpMeta &meta = kNterpOpMeta[insn.opcode];
     const uint8_t nlanes = warp.num_lanes;
     const uint32_t active = warp.active_mask;
@@ -1158,6 +1403,24 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             }
             return NterpCfStatus::CONTINUE;
         }
+        if (str_eq(meta.name, "DISCARD")) {
+            uint8_t cmpf = static_cast<uint8_t>((insn.raw >> 32) & 7u);
+            for (uint8_t l = 0; l < nlanes; ++l) {
+                if (((active >> l) & 1u) == 0) continue;
+                uint32_t a = nterp_read_src32(warp, l, insn.src[0], insn.fau_page);
+                uint32_t b = nterp_read_src32(warp, l, insn.src[1], insn.fau_page);
+                if ((insn.abs_mask & 1u) != 0) a &= 0x7FFFFFFFu;
+                if ((insn.neg_mask & 1u) != 0) a ^= 0x80000000u;
+                if ((insn.abs_mask & 2u) != 0) b &= 0x7FFFFFFFu;
+                if ((insn.neg_mask & 2u) != 0) b ^= 0x80000000u;
+                if (eval_fcmp(a, b, cmpf)) {
+                    warp.discard_mask |= (1u << l);
+                    if (gfx_ctx && l < 4u) gfx_ctx->discard_mask |= static_cast<uint8_t>(1u << l);
+                }
+            }
+            warp.pc += 8u;
+            return NterpCfStatus::CONTINUE;
+        }
         warp.pc += 8u;
         return NterpCfStatus::CONTINUE;
     }
@@ -1180,10 +1443,20 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                 tbl = (pkt >> 24) & 0x3Fu;
                 idx = pkt & 0xFFFFFFu;
             } else {
-                tbl = static_cast<uint32_t>((insn.raw >> 24) & 0x3Fu);
-                idx = static_cast<uint32_t>((insn.raw >> 16) & 0xFFu);
+                tbl = static_cast<uint32_t>((insn.raw >> 8) & 0xFu);
+                if ((tbl & 12u) == 12u) tbl |= 60u;
+                idx = static_cast<uint32_t>((insn.raw >> 12) & 0xFu);
             }
-            uint64_t base_va = resolve_srt_buffer_va(dispatch, srt_cache, tbl, idx);
+            uint64_t base_va = 0;
+            if (gfx_ctx && tbl == 61u && idx == 0u) {
+                base_va = (gfx_ctx->stage == NterpGfxStageCtx::Stage::VARYING)
+                              ? kNterpGfxVaryBufVaBase
+                              : kNterpGfxPosBufVaBase;
+            } else if (gfx_ctx && (tbl == 60u || (tbl == 61u && idx == 1u))) {
+                base_va = kNterpGfxVaryBufVaBase;
+            } else {
+                base_va = resolve_srt_buffer_va(dispatch, srt_cache, tbl, idx);
+            }
             uint64_t ea = base_va + static_cast<uint64_t>(byte_off);
             if (dst_reg + 1u < 64u) {
                 nterp_stage_c_write64(warp, l, dst_reg, ea);
@@ -1217,6 +1490,9 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                 for (uint32_t r = 0; r < nregs && r < 4u; ++r) {
                     uint32_t w = (sr_reg + r < 64u) ? warp.gpr[l][sr_reg + r] : 0u;
                     std::memcpy(buf + r * 4u, &w, 4u);
+                }
+                if (gfx_buf_try_write(gfx_ctx, lane_va, buf, xfer_bytes)) {
+                    continue;
                 }
                 vulkend_mem_status_t st = vulkend_mem_write(dispatch->mem, dispatch->as_nr,
                                                             lane_va, buf, xfer_bytes);
@@ -1360,7 +1636,8 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
         uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
         for (uint8_t l = 0; l < nlanes; ++l) {
             if (((active >> l) & 1u) == 0) continue;
-            uint32_t elem_idx = (insn.num_srcs >= 1u) ? nterp_read_src32(warp, l, insn.src[0], insn.fau_page) : 0u;
+            uint32_t vert_idx = (insn.num_srcs >= 1u) ? nterp_read_src32(warp, l, insn.src[0], insn.fau_page) : 0u;
+            uint32_t inst_idx = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : 0u;
             uint32_t tbl = 0, idx = 0;
             if (is_imm) {
                 tbl = static_cast<uint32_t>((insn.raw >> 16) & 0xFu);
@@ -1374,7 +1651,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             uint64_t elem_va = 0;
             uint32_t cvt_desc = 0;
             uint32_t bpp = 4u;
-            if (!resolve_attr_addr(dispatch, srt_cache, tbl, idx, elem_idx, &elem_va, &cvt_desc, &bpp)) {
+            if (!resolve_attr_addr(dispatch, srt_cache, tbl, idx, vert_idx, inst_idx, &elem_va, &cvt_desc, &bpp)) {
                 if (out_fault_va) *out_fault_va = dispatch->srt_va;
                 if (out_fault) *out_fault = NTERP_FAULT_MMU_TRANSLATION;
                 return NterpCfStatus::FAULT;
@@ -1417,7 +1694,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             uint32_t zw = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : 0u;
             uint32_t x = xy & 0xFFFFu;
             uint32_t y = (xy >> 16) & 0xFFFFu;
-            uint32_t z = zw & 0xFFFFu;
+            uint32_t z = (zw >> 16) & 0xFFFFu;
             uint32_t tbl = 0, idx = 0;
             if (is_imm) {
                 tbl = static_cast<uint32_t>((insn.raw >> 16) & 0xFu);
@@ -1542,6 +1819,238 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                             warp.gpr[l][sr_reg + c] = rgba[c];
                         }
                     }
+                }
+            }
+        }
+        warp.pc += 8u;
+        return NterpCfStatus::CONTINUE;
+    }
+
+    if (str_eq(meta.name, "ATEST")) {
+        uint8_t dst_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        for (uint8_t l = 0; l < nlanes; ++l) {
+            if (((active >> l) & 1u) == 0) continue;
+            uint32_t cov = (insn.num_srcs >= 1u) ? nterp_read_src32(warp, l, insn.src[0], insn.fau_page) : 0xFFFFu;
+            float alpha = (insn.num_srcs >= 2u) ? bits_to_f32(nterp_read_src32(warp, l, insn.src[1], insn.fau_page)) : 1.0f;
+            if ((warp.discard_mask >> l) & 1u) {
+                cov = 0u;
+            } else if (gfx_ctx) {
+                cov &= gfx_ctx->sample_mask;
+                if (gfx_ctx->alpha_to_coverage && alpha <= 0.0f) {
+                    cov = 0u;
+                    warp.discard_mask |= (1u << l);
+                    if (l < 4u) gfx_ctx->discard_mask |= static_cast<uint8_t>(1u << l);
+                }
+            }
+            if (dst_reg < 64u) {
+                warp.gpr[l][dst_reg] = cov;
+            }
+        }
+        warp.pc += 8u;
+        return NterpCfStatus::CONTINUE;
+    }
+
+    if (str_eq(meta.name, "BLEND")) {
+        uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        uint32_t rt = static_cast<uint32_t>((insn.raw >> 8) & 0x7u);
+        uint32_t sr_cnt = static_cast<uint32_t>(((insn.raw >> 33) & 0x7u));
+        if (gfx_ctx && rt < 8u) {
+            for (uint8_t l = 0; l < nlanes && l < 4u; ++l) {
+                if (((non_helper >> l) & 1u) == 0) continue;
+                uint32_t cov = (insn.src[2] != 0xFFu) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : warp.gpr[l][60];
+                if ((cov & 0xFFFFu) == 0u) continue;
+                if (gfx_ctx->rt_is_raw[rt]) {
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        gfx_ctx->rt_raw[rt][l][c] = (sr_reg + c < 64u) ? warp.gpr[l][sr_reg + c] : 0u;
+                    }
+                    gfx_ctx->rt_written[rt] |= static_cast<uint8_t>(1u << l);
+                } else {
+                    NterpVec4 src_c{};
+                    if (sr_cnt == 2u) {
+                        /* Packed f16x4 in 2 staging regs */
+                        uint32_t w0 = (sr_reg + 0u < 64u) ? warp.gpr[l][sr_reg + 0u] : 0u;
+                        uint32_t w1 = (sr_reg + 1u < 64u) ? warp.gpr[l][sr_reg + 1u] : 0u;
+                        src_c.x = f16_to_f32(static_cast<uint16_t>(w0 & 0xFFFFu));
+                        src_c.y = f16_to_f32(static_cast<uint16_t>(w0 >> 16));
+                        src_c.z = f16_to_f32(static_cast<uint16_t>(w1 & 0xFFFFu));
+                        src_c.w = f16_to_f32(static_cast<uint16_t>(w1 >> 16));
+                    } else {
+                        src_c.x = (sr_reg + 0u < 64u) ? bits_to_f32(warp.gpr[l][sr_reg + 0u]) : 0.0f;
+                        src_c.y = (sr_reg + 1u < 64u) ? bits_to_f32(warp.gpr[l][sr_reg + 1u]) : 0.0f;
+                        src_c.z = (sr_reg + 2u < 64u) ? bits_to_f32(warp.gpr[l][sr_reg + 2u]) : 0.0f;
+                        src_c.w = (sr_reg + 3u < 64u) ? bits_to_f32(warp.gpr[l][sr_reg + 3u]) : 1.0f;
+                    }
+                    gfx_ctx->rt_color[rt][l] = nterp_blend_pixel(src_c, gfx_ctx->rt_color[rt][l], gfx_ctx->rt_blend[rt]);
+                    gfx_ctx->rt_written[rt] |= static_cast<uint8_t>(1u << l);
+                }
+            }
+        }
+        warp.pc += 8u;
+        return NterpCfStatus::CONTINUE;
+    }
+
+    if (str_eq(meta.name, "LD_TILE") || str_eq(meta.name, "ST_TILE")) {
+        const bool is_st = str_eq(meta.name, "ST_TILE");
+        uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+        uint32_t rt = 0u;
+        if (insn.num_srcs >= 3u && insn.src[2] != 0xFFu) {
+            uint32_t cvt = nterp_read_src32(warp, 0u, insn.src[2], insn.fau_page);
+            rt = (cvt >> 4) & 0x7u;
+        }
+        if (gfx_ctx && rt < 8u) {
+            for (uint8_t l = 0; l < nlanes && l < 4u; ++l) {
+                uint32_t mask = is_st ? non_helper : active;
+                if (((mask >> l) & 1u) == 0) continue;
+                if (is_st) {
+                    NterpVec4 c{};
+                    c.x = (sr_reg + 0u < 64u) ? bits_to_f32(warp.gpr[l][sr_reg + 0u]) : 0.0f;
+                    c.y = (sr_reg + 1u < 64u) ? bits_to_f32(warp.gpr[l][sr_reg + 1u]) : 0.0f;
+                    c.z = (sr_reg + 2u < 64u) ? bits_to_f32(warp.gpr[l][sr_reg + 2u]) : 0.0f;
+                    c.w = (sr_reg + 3u < 64u) ? bits_to_f32(warp.gpr[l][sr_reg + 3u]) : 1.0f;
+                    gfx_ctx->rt_color[rt][l] = c;
+                    gfx_ctx->rt_written[rt] |= static_cast<uint8_t>(1u << l);
+                } else {
+                    const NterpVec4 &c = gfx_ctx->rt_color[rt][l];
+                    uint32_t out_w[4] = { f32_to_bits(c.x), f32_to_bits(c.y), f32_to_bits(c.z), f32_to_bits(c.w) };
+                    for (uint32_t k = 0; k < vecsize && sr_reg + k < 64u; ++k) {
+                        warp.gpr[l][sr_reg + k] = out_w[k];
+                    }
+                }
+            }
+        }
+        warp.pc += 8u;
+        return NterpCfStatus::CONTINUE;
+    }
+
+    if (str_eq(meta.name, "ZS_EMIT")) {
+        if (gfx_ctx) {
+            bool emit_z = ((insn.raw >> 24) & 1u) != 0;
+            bool emit_s = ((insn.raw >> 25) & 1u) != 0;
+            for (uint8_t l = 0; l < nlanes && l < 4u; ++l) {
+                if (((non_helper >> l) & 1u) == 0) continue;
+                if (emit_z && insn.num_srcs >= 1u) {
+                    gfx_ctx->frag_depth[l] = bits_to_f32(nterp_read_src32(warp, l, insn.src[0], insn.fau_page));
+                }
+                if (emit_s && insn.num_srcs >= 2u) {
+                    gfx_ctx->frag_stencil[l] = static_cast<uint8_t>(nterp_read_src32(warp, l, insn.src[1], insn.fau_page) & 0xFFu);
+                }
+                gfx_ctx->frag_zs_emitted |= static_cast<uint8_t>(1u << l);
+            }
+        }
+        warp.pc += 8u;
+        return NterpCfStatus::CONTINUE;
+    }
+
+    if (str_eq(meta.name, "LD_VAR_SPECIAL")) {
+        uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        uint32_t var_kind = static_cast<uint32_t>((insn.raw >> 12) & 0xFu);
+        uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+        for (uint8_t l = 0; l < nlanes && l < 4u; ++l) {
+            if (((active >> l) & 1u) == 0) continue;
+            float vals[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            if (gfx_ctx && gfx_ctx->quad) {
+                const NterpQuadContext &q = *gfx_ctx->quad;
+                if (var_kind == 0u || var_kind == 2u) { /* FragCoord */
+                    vals[0] = static_cast<float>(q.quad_x + (l & 1u)) + 0.5f;
+                    vals[1] = static_cast<float>(q.quad_y + ((l >> 1) & 1u)) + 0.5f;
+                    vals[2] = q.depth[l];
+                    float inv_w = (q.tri[0] && q.tri[1] && q.tri[2])
+                        ? (q.bary[l][0] * q.tri[0]->inv_w + q.bary[l][1] * q.tri[1]->inv_w + q.bary[l][2] * q.tri[2]->inv_w)
+                        : 1.0f;
+                    vals[3] = inv_w;
+                } else if (var_kind == 1u) { /* PointCoord */
+                    vals[0] = 0.5f; vals[1] = 0.5f;
+                }
+            }
+            for (uint32_t c = 0; c < vecsize && sr_reg + c < 64u; ++c) {
+                warp.gpr[l][sr_reg + c] = f32_to_bits(vals[c]);
+            }
+        }
+        warp.pc += 8u;
+        return NterpCfStatus::CONTINUE;
+    }
+
+    if (str_contains(meta.name, "LD_VAR")) {
+        uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        const bool is_buf = str_contains(meta.name, "BUF");
+        const uint32_t src_fmt = is_buf ? static_cast<uint32_t>((insn.raw >> 24) & 3u) : 2u;
+        const bool is_flat = str_contains(meta.name, "FLAT") || (is_buf && (src_fmt == 0u || src_fmt == 1u));
+        const bool is_f16 = str_contains(meta.variant, "f16");
+        const bool src_is_f16 = is_f16 || (is_buf && (src_fmt == 1u || src_fmt == 3u));
+        uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+        uint32_t byte_off = 0u;
+        if (str_contains(meta.name, "BUF_IMM")) {
+            byte_off = (dispatch->gpu_arch >= 11u)
+                ? static_cast<uint32_t>((insn.raw >> 8) & 0x7FFu)
+                : static_cast<uint32_t>((insn.raw >> 16) & 0xFFu);
+        } else if (str_contains(meta.name, "IMM")) {
+            byte_off = static_cast<uint32_t>(((insn.raw >> 16) & 0xFu) * 16u);
+        } else if (insn.num_srcs >= 2u && insn.src[1] != 0xFFu) {
+            byte_off = nterp_read_src32(warp, 0u, insn.src[1], insn.fau_page);
+        }
+        const uint32_t elem_sz = src_is_f16 ? 2u : 4u;
+        for (uint8_t l = 0; l < nlanes && l < 4u; ++l) {
+            if (((active >> l) & 1u) == 0) continue;
+            uint32_t out_words[4] = {};
+            if (gfx_ctx && gfx_ctx->vary_buf && gfx_ctx->quad && gfx_ctx->vary_stride > 0u) {
+                const NterpQuadContext &q = *gfx_ctx->quad;
+                auto read_v_f32 = [&](uint32_t vi, uint32_t comp) -> float {
+                    size_t off = static_cast<size_t>(gfx_ctx->tri_vidx[vi]) * gfx_ctx->vary_stride +
+                                 byte_off + comp * elem_sz;
+                    if (off + elem_sz > gfx_ctx->vary_buf->size()) return 0.0f;
+                    if (src_is_f16) {
+                        uint16_t h = 0;
+                        std::memcpy(&h, gfx_ctx->vary_buf->data() + off, 2u);
+                        return f16_to_f32(h);
+                    }
+                    uint32_t w = 0;
+                    std::memcpy(&w, gfx_ctx->vary_buf->data() + off, 4u);
+                    return bits_to_f32(w);
+                };
+                if (is_flat) {
+                    for (uint32_t c = 0; c < vecsize && c < 4u; ++c) {
+                        size_t off = static_cast<size_t>(gfx_ctx->tri_vidx[0]) * gfx_ctx->vary_stride +
+                                     byte_off + c * elem_sz;
+                        if (off + elem_sz <= gfx_ctx->vary_buf->size()) {
+                            if (src_is_f16 && !is_f16) {
+                                uint16_t h = 0;
+                                std::memcpy(&h, gfx_ctx->vary_buf->data() + off, 2u);
+                                out_words[c] = f32_to_bits(f16_to_f32(h));
+                            } else if (src_is_f16) {
+                                uint16_t h = 0;
+                                std::memcpy(&h, gfx_ctx->vary_buf->data() + off, 2u);
+                                out_words[c] = h;
+                            } else {
+                                std::memcpy(&out_words[c], gfx_ctx->vary_buf->data() + off, 4u);
+                            }
+                        }
+                    }
+                } else {
+                    float w0 = q.tri[0] ? q.tri[0]->inv_w : 1.0f;
+                    float w1 = q.tri[1] ? q.tri[1]->inv_w : 1.0f;
+                    float w2 = q.tri[2] ? q.tri[2]->inv_w : 1.0f;
+                    float b0 = q.bary[l][0] * w0;
+                    float b1 = q.bary[l][1] * w1;
+                    float b2 = q.bary[l][2] * w2;
+                    float bsum = b0 + b1 + b2;
+                    float inv_bsum = (std::fabs(bsum) > 1e-12f) ? (1.0f / bsum) : 0.0f;
+                    for (uint32_t c = 0; c < vecsize && c < 4u; ++c) {
+                        float v = (b0 * read_v_f32(0u, c) + b1 * read_v_f32(1u, c) + b2 * read_v_f32(2u, c)) * inv_bsum;
+                        out_words[c] = f32_to_bits(v);
+                    }
+                }
+            }
+            if (is_f16 && !is_flat) {
+                uint32_t nregs = (vecsize + 1u) / 2u;
+                for (uint32_t r = 0; r < nregs && sr_reg + r < 64u; ++r) {
+                    uint16_t h0 = f32_to_f16(bits_to_f32(out_words[r * 2u]));
+                    uint16_t h1 = (r * 2u + 1u < vecsize) ? f32_to_f16(bits_to_f32(out_words[r * 2u + 1u])) : 0u;
+                    warp.gpr[l][sr_reg + r] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+                }
+            } else {
+                for (uint32_t c = 0; c < vecsize && sr_reg + c < 64u; ++c) {
+                    warp.gpr[l][sr_reg + c] = out_words[c];
                 }
             }
         }
@@ -1683,6 +2192,9 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                     uint32_t w = (sr_reg + r < 64u) ? warp.gpr[l][sr_reg + r] : 0u;
                     std::memcpy(buf + r * 4u, &w, 4u);
                 }
+                if (gfx_buf_try_write(gfx_ctx, lane_va, buf, xfer_bytes)) {
+                    continue;
+                }
                 vulkend_mem_status_t st = vulkend_mem_write(dispatch->mem, dispatch->as_nr,
                                                             lane_va, buf, xfer_bytes);
                 if (!st.ok) {
@@ -1696,6 +2208,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                 }
             } else {
                 uint8_t buf[16] = {};
+                if (!gfx_buf_try_read(gfx_ctx, lane_va, buf, xfer_bytes)) {
                 vulkend_mem_status_t st = vulkend_mem_read(dispatch->mem, dispatch->as_nr,
                                                            lane_va, buf, xfer_bytes,
                                                            VULKEND_ACCESS_READ);
@@ -1707,6 +2220,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                                          : NTERP_FAULT_MMU_TRANSLATION;
                     }
                     return NterpCfStatus::FAULT;
+                }
                 }
                 if (sr_reg < 64u) {
                     if (xfer_bytes <= 4u) {
@@ -1773,7 +2287,9 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
         uint32_t s2 = apply_int_swz32(raw_s2, insn.swz[2], is_signed_op);
         uint32_t res = s0;
 
-        auto apply_fp32_mod = [](uint32_t bits, bool do_abs, bool do_neg) noexcept -> uint32_t {
+        auto apply_fp32_mod = [](uint32_t bits, uint8_t swz, bool do_abs, bool do_neg) noexcept -> uint32_t {
+            if (swz == 1u) bits = f32_to_bits(f16_to_f32(static_cast<uint16_t>(bits & 0xFFFFu)));
+            else if (swz == 2u) bits = f32_to_bits(f16_to_f32(static_cast<uint16_t>(bits >> 16)));
             if (do_abs) bits &= 0x7FFFFFFFu;
             if (do_neg) bits ^= 0x80000000u;
             return bits;
@@ -1781,8 +2297,8 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
 
         if (str_eq(meta.name, "FADD") || str_eq(meta.name, "FMUL") ||
             str_eq(meta.name, "FMIN") || str_eq(meta.name, "FMAX")) {
-            uint32_t a = apply_fp32_mod(raw_s0, ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
-            uint32_t b = apply_fp32_mod(raw_s1, ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
+            uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+            uint32_t b = apply_fp32_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
             if (str_eq(meta.name, "FADD")) res = sf32_fadd_rscale(a, b, 0);
             else if (str_eq(meta.name, "FMUL")) res = sf32_fmul_rscale(a, b, 0);
             else if (str_eq(meta.name, "FMIN")) res = sf32_min(a, b);
@@ -1796,10 +2312,10 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             if (str_contains(meta.variant, "v2")) res = raw_s0 & 0x7FFF7FFFu;
             else res = raw_s0 & 0x7FFFFFFFu;
         } else if (str_eq(meta.name, "FRCP") || str_eq(meta.name, "FRCP_APPROX")) {
-            uint32_t a = apply_fp32_mod(raw_s0, ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+            uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
             res = sf32_frcp(a);
         } else if (str_eq(meta.name, "FRSQ") || str_eq(meta.name, "FRSQ_APPROX")) {
-            uint32_t a = apply_fp32_mod(raw_s0, ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+            uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
             res = sf32_frsq(a);
         } else if (str_eq(meta.name, "FEXP")) {
             res = sf32_fexp(raw_s0);
@@ -1811,12 +2327,12 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
         } else if (str_eq(meta.name, "FMA")) {
             res = sf32_fma_rscale(raw_s0, raw_s1, raw_s2, 0);
         } else if (str_contains(meta.name, "FCMP")) {
-            uint32_t a = apply_fp32_mod(raw_s0, ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
-            uint32_t b = apply_fp32_mod(raw_s1, ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
+            uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+            uint32_t b = apply_fp32_mod(raw_s1, insn.swz[1], ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
             bool cond = eval_fcmp(a, b, insn.cmpf_muxf);
             if (str_contains(meta.name, "FCMP_AND")) cond = cond && (s2 != 0u);
             else if (str_contains(meta.name, "FCMP_OR")) cond = cond || (s2 != 0u);
-            uint32_t rt = static_cast<uint32_t>((insn.raw >> 29) & 3u);
+            uint32_t rt = static_cast<uint32_t>((insn.raw >> 30) & 3u);
             if (rt == 2u) res = cond ? 0xFFFFFFFFu : 0u;
             else if (rt == 1u) res = cond ? 0x3F800000u : 0u;
             else res = cond ? 1u : 0u;
@@ -1828,6 +2344,8 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             res = f32_to_bits(static_cast<float>(static_cast<int32_t>(s0)));
         } else if (str_contains(meta.name, "U32_TO_F32")) {
             res = f32_to_bits(static_cast<float>(s0));
+        } else if (str_eq(meta.name, "ADR")) {
+            res = s0 + static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
         } else if (str_eq(meta.name, "MOV_IMM")) {
             res = static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
         } else if (str_eq(meta.name, "MOV")) {
@@ -1839,7 +2357,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             } else if (str_contains(meta.name, "ICMP_OR")) {
                 cond = cond || (s2 != 0u);
             }
-            uint32_t rt = static_cast<uint32_t>((insn.raw >> 29) & 3u);
+            uint32_t rt = static_cast<uint32_t>((insn.raw >> 30) & 3u);
             if (rt == 2u) res = cond ? 0xFFFFFFFFu : 0u;
             else if (rt == 1u) res = cond ? 0x3F800000u : 0u;
             else res = cond ? 1u : 0u;
@@ -1950,6 +2468,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             else if (str_contains(meta.name, "AND")) res = bw0 & (insn.num_srcs >= 3u ? c2 : (not2 ? ~bw1 : bw1));
             else if (str_contains(meta.name, "OR")) res = bw0 | (insn.num_srcs >= 3u ? c2 : (not2 ? ~bw1 : bw1));
             else if (str_contains(meta.name, "XOR")) res = bw0 ^ (insn.num_srcs >= 3u ? c2 : (not2 ? ~bw1 : bw1));
+            else if (str_eq(meta.name, "SWZ")) res = bw0;
             else res = ~bw0;
             if (not_res) res = ~res;
         } else if (insn.sem_class == NTERP_SEM_ALU_SWAR) {
@@ -2126,7 +2645,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                         }
                         instructions_executed++;
                         step++;
-                        if (insn.flow == 8u || insn.flow == 15u) {
+                        if (insn.flow == 15u) {
                             if (reconv.depth > 0) {
                                 nterp_check_reconverge(warp, reconv);
                                 if (warp.pc < dispatch->code_bytes && warp.active_mask != 0u) {
@@ -2187,7 +2706,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                                 return NterpCfStatus::FAULT;
                             }
                             instructions_executed++;
-                            if (insn.flow == 8u || insn.flow == 15u) {
+                            if (insn.flow == 15u) {
                                 if (rc.depth > 0) {
                                     nterp_check_reconverge(w, rc);
                                     if (w.pc < dispatch->code_bytes && w.active_mask != 0u) {
@@ -2213,12 +2732,266 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
     return 0;
 }
 
+int NterpVulkendAdapter::decode_shader(const uint8_t *code, size_t code_bytes, uint8_t arch,
+                                       NterpDecodedShader *out_shader) noexcept {
+    last_fault = NTERP_FAULT_NONE;
+    last_fault_pc = 0;
+    if (!out_shader || !code || code_bytes < 8u || (code_bytes % 8u) != 0u) {
+        last_fault = NTERP_FAULT_DATA_INVALID;
+        return -1;
+    }
+    const uint8_t clamped_arch = static_cast<uint8_t>(std::clamp<uint32_t>(arch, 9u, 14u));
+    const size_t num_insns = code_bytes / 8u;
+    out_shader->arch = clamped_arch;
+    out_shader->insns.resize(num_insns);
+    for (size_t i = 0; i < num_insns; ++i) {
+        uint64_t raw = read_u64_le(code + i * 8u);
+        NterpFault f = nterp_decode(raw, clamped_arch, &out_shader->insns[i]);
+        if (f != NTERP_FAULT_NONE) {
+            last_fault = f;
+            last_fault_pc = i * 8u;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dispatch,
+                                               const NterpDecodedShader &shader,
+                                               NterpWarpState &warp,
+                                               NterpGfxStageCtx *gfx_ctx) noexcept {
+    last_fault = NTERP_FAULT_NONE;
+    last_fault_pc = 0;
+    last_fault_va = 0;
+    if (!dispatch || !dispatch->mem || shader.insns.empty()) {
+        last_fault = NTERP_FAULT_DATA_INVALID;
+        return -1;
+    }
+    const uint64_t code_bytes = static_cast<uint64_t>(shader.insns.size()) * 8ULL;
+    SrtCache srt_cache{};
+    NterpReconvStack reconv{};
+    NterpScoreboard sb{};
+    sb.reset();
+
+    constexpr uint32_t kMaxSteps = 65536u;
+    uint32_t step = 0;
+    while (step < kMaxSteps) {
+        if (warp.pc >= code_bytes || warp.active_mask == 0u) {
+            if (reconv.depth > 0) {
+                nterp_check_reconverge(warp, reconv);
+                if (warp.pc < code_bytes && warp.active_mask != 0u) {
+                    continue;
+                }
+            }
+            break;
+        }
+        if ((warp.pc & 7u) != 0u) {
+            last_fault = NTERP_FAULT_INSTR_INVALID_PC;
+            last_fault_pc = warp.pc;
+            return -1;
+        }
+        const NterpInsn &insn = shader.insns[warp.pc / 8u];
+        NterpFault f = NTERP_FAULT_NONE;
+        uint64_t fva = 0;
+        NterpCfStatus cf = exec_warp_insn(warp, reconv, sb, insn, dispatch, &srt_cache,
+                                          code_bytes, &f, &fva, gfx_ctx);
+        if (cf == NterpCfStatus::FAULT) {
+            last_fault = f;
+            last_fault_pc = warp.pc;
+            last_fault_va = fva;
+            return -1;
+        }
+        instructions_executed++;
+        step++;
+        if (insn.flow == 15u) {
+            if (reconv.depth > 0) {
+                nterp_check_reconverge(warp, reconv);
+                if (warp.pc < code_bytes && warp.active_mask != 0u) {
+                    continue;
+                }
+            }
+            break;
+        }
+        nterp_check_reconverge(warp, reconv);
+    }
+    warps_executed++;
+    return 0;
+}
+
+static int adapter_execute_graphics_direct_cb(void *ctx,
+                                            struct vulkend_mem *mem,
+                                            const struct vulkend_graphics_pass *pass) {
+    if (!ctx || !mem || !pass) return -1;
+    return static_cast<NterpVulkendAdapter *>(ctx)->execute_graphics_pass(mem, pass);
+}
+
+int NterpVulkendAdapter::execute_graphics_pass(struct vulkend_mem *mem,
+                                               const struct vulkend_graphics_pass *pass) noexcept {
+    if (!mem || !pass || pass->width == 0 || pass->height == 0 ||
+        pass->rt_count == 0 || pass->rt_count > VULKEND_MAX_COLOR_RTS) {
+        return -1;
+    }
+
+    const uint32_t w = pass->width;
+    const uint32_t h = pass->height;
+    const size_t npix = static_cast<size_t>(w) * h;
+    std::vector<NterpVec4> fb_color[VULKEND_MAX_COLOR_RTS];
+    vulkend_format_info_t rt_fmts[VULKEND_MAX_COLOR_RTS] = {};
+
+    for (uint32_t i = 0; i < pass->rt_count; ++i) {
+        const vulkend_color_rt_t &rt = pass->rts[i];
+        if (vulkend_lookup_mali_format(rt.mali_format, rt.srgb, &rt_fmts[i]) != VULKEND_FAULT_NONE) {
+            return -1;
+        }
+        NterpVec4 clr{rt.clear_color[0], rt.clear_color[1], rt.clear_color[2], rt.clear_color[3]};
+        fb_color[i].assign(npix, clr);
+    }
+
+    /* Execute fragment shader quads if a Valhall fragment binary is provided. */
+    if (pass->fs_code && pass->fs_code_bytes >= 8u && (pass->fs_code_bytes % 8u) == 0u) {
+        NterpDecodedShader fs_shader{};
+        if (decode_shader(pass->fs_code, pass->fs_code_bytes, 11u, &fs_shader) != 0) {
+            return -1;
+        }
+        vulkend_dispatch_ctx_t fs_dctx{};
+        fs_dctx.as_nr = pass->as_nr;
+        fs_dctx.gpu_arch = 11u;
+        fs_dctx.code = pass->fs_code;
+        fs_dctx.code_bytes = pass->fs_code_bytes;
+        fs_dctx.fau_words = pass->fs_fau_words;
+        fs_dctx.fau_word_count = pass->fs_fau_word_count;
+        fs_dctx.mem = mem;
+
+        const uint32_t x0 = static_cast<uint32_t>(std::max<int32_t>(0, pass->scissor.offset.x));
+        const uint32_t y0 = static_cast<uint32_t>(std::max<int32_t>(0, pass->scissor.offset.y));
+        const uint32_t x1 = (pass->scissor.extent.width > 0)
+            ? std::min<uint32_t>(w, x0 + pass->scissor.extent.width) : w;
+        const uint32_t y1 = (pass->scissor.extent.height > 0)
+            ? std::min<uint32_t>(h, y0 + pass->scissor.extent.height) : h;
+
+        NterpScreenVertex dummy{};
+        for (uint32_t qy = (y0 & ~1u); qy < y1; qy += 2u) {
+            for (uint32_t qx = (x0 & ~1u); qx < x1; qx += 2u) {
+                NterpQuadContext quad{};
+                quad.quad_x = qx;
+                quad.quad_y = qy;
+                quad.tri[0] = &dummy; quad.tri[1] = &dummy; quad.tri[2] = &dummy;
+                uint8_t live = 0;
+                for (uint8_t l = 0; l < 4u; ++l) {
+                    uint32_t px = qx + (l & 1u);
+                    uint32_t py = qy + ((l >> 1) & 1u);
+                    quad.bary[l][0] = 1.0f;
+                    if (px >= x0 && px < x1 && py >= y0 && py < y1) {
+                        live |= static_cast<uint8_t>(1u << l);
+                    }
+                }
+                if (live == 0) continue;
+                quad.coverage_mask = live;
+
+                NterpGfxStageCtx gfx_ctx{};
+                gfx_ctx.stage = NterpGfxStageCtx::Stage::FRAGMENT;
+                gfx_ctx.quad = &quad;
+                for (uint32_t i = 0; i < pass->rt_count; ++i) {
+                    gfx_ctx.rt_internal_fmt[i] = 1u;
+                    gfx_ctx.rt_blend[i].blend_enable = false;
+                    gfx_ctx.rt_blend[i].write_mask = pass->rts[i].write_mask ? pass->rts[i].write_mask : 0xFu;
+                    for (uint8_t l = 0; l < 4u; ++l) {
+                        if ((live >> l) & 1u) {
+                            size_t idx = static_cast<size_t>(qy + ((l >> 1) & 1u)) * w + (qx + (l & 1u));
+                            gfx_ctx.rt_color[i][l] = fb_color[i][idx];
+                        }
+                    }
+                }
+                NterpWarpState warp{};
+                warp.init(fs_shader.arch, 16u);
+                warp.active_mask = 0xFu;
+                warp.discard_mask = static_cast<uint32_t>((~live) & 0xFu);
+                if (fs_dctx.fau_words && fs_dctx.fau_word_count > 0) {
+                    uint32_t n = std::min<uint32_t>(fs_dctx.fau_word_count, kNterpFauWords);
+                    std::memcpy(warp.fau_uniforms, fs_dctx.fau_words, n * sizeof(uint32_t));
+                }
+                for (uint8_t l = 0; l < 4u; ++l) {
+                    uint32_t px = qx + (l & 1u);
+                    uint32_t py = qy + ((l >> 1) & 1u);
+                    warp.gpr[l][59] = ((py & 0xFFFFu) << 16) | (px & 0xFFFFu);
+                    warp.gpr[l][60] = ((live >> l) & 1u) ? 0x0000FFFFu : 0u;
+                    warp.gpr[l][61] = 1u;
+                }
+                if (execute_graphics_warp(&fs_dctx, fs_shader, warp, &gfx_ctx) != 0) {
+                    return -1;
+                }
+                for (uint32_t i = 0; i < pass->rt_count; ++i) {
+                    uint32_t wm = gfx_ctx.rt_written[i] & live & ~warp.discard_mask;
+                    for (uint8_t l = 0; l < 4u; ++l) {
+                        if ((wm >> l) & 1u) {
+                            size_t idx = static_cast<size_t>(qy + ((l >> 1) & 1u)) * w + (qx + (l & 1u));
+                            fb_color[i][idx] = gfx_ctx.rt_color[i][l];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    auto to_u8 = [](float v) -> uint8_t {
+        if (v <= 0.0f) return 0u;
+        if (v >= 1.0f) return 255u;
+        return static_cast<uint8_t>(std::lround(v * 255.0f));
+    };
+
+    for (uint32_t i = 0; i < pass->rt_count; ++i) {
+        const vulkend_color_rt_t &rt = pass->rts[i];
+        if (rt.store_op != VK_ATTACHMENT_STORE_OP_STORE || rt.guest_va == 0) continue;
+        const uint32_t bpp = rt_fmts[i].bytes_per_block;
+        if (bpp != 4u) continue;
+        const uint32_t tight_stride = w * bpp;
+        std::vector<uint8_t> linear(static_cast<size_t>(tight_stride) * h, 0u);
+        for (size_t p = 0; p < npix; ++p) {
+            linear[p * 4u + 0u] = to_u8(fb_color[i][p].x);
+            linear[p * 4u + 1u] = to_u8(fb_color[i][p].y);
+            linear[p * 4u + 2u] = to_u8(fb_color[i][p].z);
+            linear[p * 4u + 3u] = to_u8(fb_color[i][p].w);
+        }
+        if (rt.block_format == VULKEND_BLOCK_AFBC || rt.block_format == VULKEND_BLOCK_AFBC_TILED) {
+            vulkend_afbc_desc_t d = rt.afbc_desc;
+            d.width = w; d.height = h; d.bpp = bpp;
+            if (rt.block_format == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
+            size_t total = 0;
+            if (vulkend_afbc_calc_layout(&d, nullptr, nullptr, &total) != VULKEND_FAULT_NONE) return -1;
+            std::vector<uint8_t> enc(total, 0u);
+            if (vulkend_afbc_encode(&d, linear.data(), tight_stride, enc.data(), enc.size()) != VULKEND_FAULT_NONE) {
+                return -1;
+            }
+            if (!vulkend_mem_write(mem, pass->as_nr, rt.guest_va, enc.data(), enc.size()).ok) return -1;
+        } else if (rt.block_format == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
+            uint32_t tx = (w + 15u) / 16u, ty = (h + 15u) / 16u;
+            std::vector<uint8_t> tiled(static_cast<size_t>(tx) * ty * 256u * bpp, 0u);
+            if (vulkend_morton_retile(linear.data(), linear.size(), tiled.data(), tiled.size(),
+                                      w, h, bpp, tight_stride) != VULKEND_FAULT_NONE) {
+                return -1;
+            }
+            if (!vulkend_mem_write(mem, pass->as_nr, rt.guest_va, tiled.data(), tiled.size()).ok) return -1;
+        } else {
+            uint32_t stride = rt.row_stride ? rt.row_stride : tight_stride;
+            for (uint32_t y = 0; y < h; ++y) {
+                if (!vulkend_mem_write(mem, pass->as_nr, rt.guest_va + static_cast<uint64_t>(y) * stride,
+                                       linear.data() + static_cast<size_t>(y) * tight_stride,
+                                       tight_stride).ok) {
+                    return -1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 vulkend_shader_provider_ops_t nterp_make_vulkend_provider_ops() noexcept {
     vulkend_shader_provider_ops_t ops{};
     ops.name = "nterp_direct";
     ops.translate_to_spirv = nullptr;
     ops.free_spirv = nullptr;
     ops.execute_direct = adapter_execute_direct_cb;
+    ops.execute_graphics_direct = adapter_execute_graphics_direct_cb;
     return ops;
 }
 

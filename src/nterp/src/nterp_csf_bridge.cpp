@@ -1,4 +1,5 @@
 #include "nterp/nterp_csf_bridge.h"
+#include "nterp_csf_gfx.h"
 #include "nterp/nterp_vulkend_adapter.h"
 #include "nterp_decode_gen.h"
 #include "nterp_isa_tables_gen.h"
@@ -19,7 +20,7 @@ std::atomic<uint64_t> g_compute_ok{0};
 std::atomic<uint64_t> g_compute_fallbacks{0};
 std::atomic<uint64_t> g_graphics_skipped{0};
 std::atomic<uint64_t> g_compute_budget_skipped{0};
-std::atomic<uint64_t> g_max_threads{16384u};
+std::atomic<uint64_t> g_max_threads{2097152u};
 std::atomic<int> g_debug_log{0};
 
 struct CsfMemCtx {
@@ -144,7 +145,7 @@ static size_t scan_shader_bytes(struct vulkend_mem *mem, uint64_t shader_va,
         }
 
         uint32_t flow = static_cast<uint32_t>((raw >> 59) & 0x0Fu);
-        if ((flow == 8u || flow == 15u) && (i + 1u) >= max_reachable) {
+        if (flow == 15u && (i + 1u) >= max_reachable) {
             break;
         }
     }
@@ -166,12 +167,33 @@ static int csf_vulkend_hook_cb(void * /*user*/,
         gfx_mops.lookup_page = csf_lookup_page;
         struct vulkend_mem *gfx_mem = vulkend_mem_create(&gfx_mops, &gfx_mctx);
         if (gfx_mem) {
-            vulkend_mem_set_fault_cb(gfx_mem, csf_on_vulkend_fault, &gfx_mctx);
+            /* Speculative descriptor/shader scans in GFX must not inject spurious MMU faults. */
+            int dbg_g = g_debug_log.load(std::memory_order_relaxed);
+            if (info->opcode == 0x06u) { /* RUN_IDVS */
+                bool ok = nterp::nterp_csf_gfx_queue_idvs(st, info, dec, gfx_mem, dbg_g);
+                vulkend_mem_destroy(gfx_mem);
+                if (ok) {
+                    g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
+                    return 0;
+                }
+                g_graphics_skipped.fetch_add(1u, std::memory_order_relaxed);
+                return 0;
+            }
+            if (info->opcode == 0x08u) { /* RUN_FULLSCREEN */
+                bool ok = nterp::nterp_csf_gfx_queue_fullscreen(st, info, dec, gfx_mem, dbg_g);
+                vulkend_mem_destroy(gfx_mem);
+                if (ok) {
+                    g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
+                    return 0;
+                }
+                g_graphics_skipped.fetch_add(1u, std::memory_order_relaxed);
+                return 0;
+            }
             if (info->opcode == 0x07u) { /* RUN_FRAGMENT */
                 uint64_t fbd_va = info->fbd_va ? info->fbd_va
                                                : ((static_cast<uint64_t>(st->cshwif_regs[41]) << 32) | st->cshwif_regs[40]);
-                bool ok = vulkend_exec_csf_fragment_pass(gfx_mem, 0u, fbd_va);
-                if (g_debug_log.load(std::memory_order_relaxed) > 0) {
+                bool ok = nterp::nterp_csf_gfx_exec_fragment(gfx_mem, 0u, fbd_va, dbg_g);
+                if (dbg_g > 0) {
                     std::fprintf(stderr, "[nterp_csf_bridge] RUN_FRAGMENT fbd=0x%llx ok=%d\n",
                                  static_cast<unsigned long long>(fbd_va), ok ? 1 : 0);
                 }
@@ -185,10 +207,51 @@ static int csf_vulkend_hook_cb(void * /*user*/,
             }
             vulkend_mem_destroy(gfx_mem);
         }
-        if (g_debug_log.load(std::memory_order_relaxed) > 0) {
-            std::fprintf(stderr, "[nterp_csf_bridge] GFX_CMD opcode=0x%02x shader=0x%llx fbd=0x%llx\n",
-                         info->opcode, static_cast<unsigned long long>(dec->shader_va),
+        int dbg_g = g_debug_log.load(std::memory_order_relaxed);
+        if (dbg_g > 0) {
+            std::fprintf(stderr, "[nterp_csf_bridge] GFX_CMD opcode=0x%02x insn=0x%016llx shader=0x%llx vary=0x%llx frag=0x%llx fbd=0x%llx\n",
+                         info->opcode, static_cast<unsigned long long>(info->insn),
+                         static_cast<unsigned long long>(dec->shader_va),
+                         static_cast<unsigned long long>(dec->vary_shader_va),
+                         static_cast<unsigned long long>(dec->frag_shader_va),
                          static_cast<unsigned long long>(info->fbd_va));
+            if (dbg_g >= 2) {
+                for (int r = 0; r < 64; r += 8) {
+                    std::fprintf(stderr, "  r%02d..r%02d: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                 r, r + 7,
+                                 st->cshwif_regs[r], st->cshwif_regs[r+1], st->cshwif_regs[r+2], st->cshwif_regs[r+3],
+                                 st->cshwif_regs[r+4], st->cshwif_regs[r+5], st->cshwif_regs[r+6], st->cshwif_regs[r+7]);
+                }
+            }
+            if (dbg_g >= 3) {
+                CsfMemCtx dmctx(st);
+                vulkend_mem_ops_t dmops{};
+                dmops.lookup_page = csf_lookup_page;
+                struct vulkend_mem *dmem = vulkend_mem_create(&dmops, &dmctx);
+                if (dmem) {
+                    auto dump_sh = [&](const char *tag, uint64_t sva) {
+                        if (!sva) return;
+                        std::vector<uint8_t> sc;
+                        scan_shader_bytes(dmem, sva, sc);
+                        std::fprintf(stderr, "  [%s shader 0x%llx, %zu insns]:\n", tag, (unsigned long long)sva, sc.size() / 8u);
+                        for (size_t off = 0; off + 8u <= sc.size() && off < 512u; off += 8u) {
+                            uint64_t raw = 0; std::memcpy(&raw, sc.data() + off, 8u);
+                            nterp::NterpInsn di{};
+                            const char *nm = "?", *vr = "";
+                            if (nterp::nterp_decode(raw, 11u, &di) == nterp::NTERP_FAULT_NONE) {
+                                nm = nterp::kNterpOpMeta[di.opcode].name;
+                                vr = nterp::kNterpOpMeta[di.opcode].variant;
+                            }
+                            std::fprintf(stderr, "    %03zx: %016llx %-14s.%-6s dst=%u srcs=[%u,%u,%u]\n",
+                                         off, (unsigned long long)raw, nm, vr, di.dst, di.src[0], di.src[1], di.src[2]);
+                        }
+                    };
+                    dump_sh("POS", dec->shader_va);
+                    dump_sh("VARY", dec->vary_shader_va);
+                    dump_sh("FRAG", dec->frag_shader_va);
+                    vulkend_mem_destroy(dmem);
+                }
+            }
         }
         g_graphics_skipped.fetch_add(1u, std::memory_order_relaxed);
         return 0;

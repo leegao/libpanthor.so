@@ -385,6 +385,15 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         pass->rt_count == 0 || pass->rt_count > VULKEND_MAX_COLOR_RTS) {
         return false;
     }
+
+    if (cfg_.mode == VULKEND_MODE_NTERP_ONLY) {
+        for (const auto &prov : shader_cache_.providers()) {
+            if (prov.ops.execute_graphics_direct) {
+                return prov.ops.execute_graphics_direct(prov.ctx, mem_, pass) == 0;
+            }
+        }
+        return false;
+    }
     if (!has_dynamic_rendering_ || !vk_.cmd_begin_rendering || !vk_.cmd_end_rendering ||
         !vk_.create_image || !vk_.create_image_view || !vk_.create_sampler ||
         !vk_.create_graphics_pipelines) {
@@ -433,6 +442,49 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                       pass->as_nr, 0, pass->ds.guest_va, 0, 0,
                                       "unmapped or non-ZS Mali depth/stencil format");
             return false;
+        }
+    }
+
+    /* In VULKEND_MODE_LOCKSTEP_DIFF, snapshot initial guest RT surfaces before Vulkan executes. */
+    const bool do_lockstep = (cfg_.mode == VULKEND_MODE_LOCKSTEP_DIFF);
+    auto calc_rt_guest_bytes = [&](uint32_t i) -> size_t {
+        const vulkend_color_rt_t &rt = pass->rts[i];
+        const uint32_t bpp = rt_fmts[i].bytes_per_block;
+        if (rt.block_format == VULKEND_BLOCK_AFBC || rt.block_format == VULKEND_BLOCK_AFBC_TILED) {
+            vulkend_afbc_desc_t d = rt.afbc_desc;
+            d.width = pass->width;
+            d.height = pass->height;
+            d.bpp = bpp;
+            if (rt.block_format == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
+            size_t total = 0;
+            if (vulkend_afbc_calc_layout(&d, nullptr, nullptr, &total) == VULKEND_FAULT_NONE) return total;
+            return 0u;
+        }
+        if (rt.block_format == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
+            uint32_t tx = (pass->width + 15u) / 16u;
+            uint32_t ty = (pass->height + 15u) / 16u;
+            return static_cast<size_t>(tx) * ty * 256u * bpp;
+        }
+        uint32_t stride = rt.row_stride ? rt.row_stride : (pass->width * bpp);
+        return static_cast<size_t>(stride) * pass->height;
+    };
+    std::vector<std::vector<uint8_t>> lockstep_rt_initial;
+    std::vector<size_t> lockstep_rt_bytes;
+    if (do_lockstep) {
+        lockstep_rt_initial.resize(pass->rt_count);
+        lockstep_rt_bytes.assign(pass->rt_count, 0u);
+        for (uint32_t i = 0; i < pass->rt_count; ++i) {
+            const vulkend_color_rt_t &rt = pass->rts[i];
+            if (rt.store_op != VK_ATTACHMENT_STORE_OP_STORE || rt.guest_va == 0) continue;
+            size_t nbytes = calc_rt_guest_bytes(i);
+            if (nbytes == 0) return false;
+            lockstep_rt_bytes[i] = nbytes;
+            lockstep_rt_initial[i].resize(nbytes);
+            if (!vulkend_mem_read(mem_, pass->as_nr, rt.guest_va,
+                                  lockstep_rt_initial[i].data(), nbytes,
+                                  VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
         }
     }
 
@@ -1349,6 +1401,61 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     arena_commit_batch(tval);
     arena_reclaim_completed(stats);
     cleanup();
+
+    if (wb_ok && do_lockstep) {
+        std::vector<std::vector<uint8_t>> vk_rt_out(pass->rt_count);
+        for (uint32_t i = 0; i < pass->rt_count; ++i) {
+            if (lockstep_rt_bytes[i] == 0) continue;
+            vk_rt_out[i].resize(lockstep_rt_bytes[i]);
+            if (!vulkend_mem_read(mem_, pass->as_nr, pass->rts[i].guest_va,
+                                  vk_rt_out[i].data(), lockstep_rt_bytes[i],
+                                  VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
+            if (!vulkend_mem_write(mem_, pass->as_nr, pass->rts[i].guest_va,
+                                   lockstep_rt_initial[i].data(), lockstep_rt_bytes[i]).ok) {
+                return false;
+            }
+        }
+
+        bool ran_ref = false;
+        for (const auto &prov : shader_cache_.providers()) {
+            if (prov.ops.execute_graphics_direct) {
+                if (prov.ops.execute_graphics_direct(prov.ctx, mem_, pass) != 0) {
+                    return false;
+                }
+                ran_ref = true;
+                break;
+            }
+        }
+        if (!ran_ref) return false;
+
+        if (stats) stats->lockstep_checks++;
+        bool all_match = true;
+        for (uint32_t i = 0; i < pass->rt_count; ++i) {
+            if (lockstep_rt_bytes[i] == 0) continue;
+            std::vector<uint8_t> ref_out(lockstep_rt_bytes[i]);
+            if (!vulkend_mem_read(mem_, pass->as_nr, pass->rts[i].guest_va,
+                                  ref_out.data(), lockstep_rt_bytes[i],
+                                  VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
+            for (size_t off = 0; off < ref_out.size(); ++off) {
+                if (ref_out[off] != vk_rt_out[i][off]) {
+                    std::fprintf(stderr,
+                                 "[vulkend:lockstep_gfx] DIFF rt=%u va=0x%llx off=%zu nterp=0x%02x vulkan=0x%02x\n",
+                                 i, static_cast<unsigned long long>(pass->rts[i].guest_va),
+                                 off, ref_out[off], vk_rt_out[i][off]);
+                    all_match = false;
+                    break;
+                }
+            }
+        }
+        if (!all_match) {
+            if (stats) stats->lockstep_diffs++;
+            return false;
+        }
+    }
     return wb_ok;
 }
 
