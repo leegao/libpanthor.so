@@ -106,13 +106,19 @@ int vulkend_exec_graphics(struct vulkend_device *dev,
 
 int vulkend_on_flush_cache2(struct vulkend_device *dev, uint32_t flush_flags) {
     if (!dev) return -1;
-    return dev->runtime.flush_cache2(flush_flags);
+    return dev->runtime.flush_cache2(flush_flags, &dev->stats);
 }
 
 int vulkend_on_sync_signal(struct vulkend_device *dev, uint32_t as_nr,
                            uint64_t sync_va, uint64_t value, bool is_64bit) {
     if (!dev) return -1;
-    return dev->runtime.sync_signal(as_nr, sync_va, value, is_64bit);
+    return dev->runtime.sync_signal(as_nr, sync_va, value, is_64bit, false, &dev->stats);
+}
+
+int vulkend_on_sync_add(struct vulkend_device *dev, uint32_t as_nr,
+                        uint64_t sync_va, uint64_t delta, bool is_64bit) {
+    if (!dev) return -1;
+    return dev->runtime.sync_signal(as_nr, sync_va, delta, is_64bit, true, &dev->stats);
 }
 
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats) {

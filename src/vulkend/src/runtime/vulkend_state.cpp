@@ -14,6 +14,7 @@ struct OwnedImage {
     VkImageView view = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t depth = 1;
@@ -39,6 +40,18 @@ static VkImageType image_type_for_view(VkImageViewType vt) {
             return VK_IMAGE_TYPE_3D;
         default:
             return VK_IMAGE_TYPE_2D;
+    }
+}
+
+static bool map_sample_count(uint32_t n, VkSampleCountFlagBits *out) {
+    switch (n) {
+        case 0:
+        case 1: *out = VK_SAMPLE_COUNT_1_BIT; return true;
+        case 2: *out = VK_SAMPLE_COUNT_2_BIT; return true;
+        case 4: *out = VK_SAMPLE_COUNT_4_BIT; return true;
+        case 8: *out = VK_SAMPLE_COUNT_8_BIT; return true;
+        case 16: *out = VK_SAMPLE_COUNT_16_BIT; return true;
+        default: return false;
     }
 }
 
@@ -221,6 +234,7 @@ static bool create_owned_image(const VulkanRuntime &rt,
                                VkImageViewType view_type,
                                VkFormat format,
                                VkImageAspectFlags aspect,
+                               VkSampleCountFlagBits samples,
                                uint32_t width,
                                uint32_t height,
                                uint32_t depth,
@@ -238,7 +252,7 @@ static bool create_owned_image(const VulkanRuntime &rt,
     ici.extent = {width, height, depth};
     ici.mipLevels = mip_levels;
     ici.arrayLayers = array_layers;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.samples = samples;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -300,6 +314,7 @@ static bool create_owned_image(const VulkanRuntime &rt,
 
     out->format = format;
     out->aspect = aspect;
+    out->samples = samples;
     out->width = width;
     out->height = height;
     out->depth = depth;
@@ -361,6 +376,11 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                   void *fault_user) {
     std::lock_guard<std::mutex> lock(exec_mu_);
 
+    /* Drain any open async compute batch so guest memory & descriptor pools are synchronized. */
+    if (batch_.cmd != VK_NULL_HANDLE) {
+        if (!flush_batch_locked(stats)) return false;
+    }
+
     if (!pass || pass->width == 0 || pass->height == 0 ||
         pass->rt_count == 0 || pass->rt_count > VULKEND_MAX_COLOR_RTS) {
         return false;
@@ -370,6 +390,22 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         !vk_.create_graphics_pipelines) {
         return false;
     }
+
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    if (!map_sample_count(pass->sample_count, &samples)) {
+        vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
+                                  VULKEND_FAULT_DATA_INVALID, VULKEND_FAULT_ACCESS_WRITE,
+                                  pass->as_nr, 0, 0, 0, 0,
+                                  "invalid MSAA sample count");
+        return false;
+    }
+    /* Clamp requested MSAA count down to highest host-ICD-supported sample count if needed. */
+    VkSampleCountFlags avail_samples = supported_color_samples_;
+    if (pass->ds.enabled) avail_samples &= supported_depth_samples_;
+    while (samples > VK_SAMPLE_COUNT_1_BIT && (avail_samples & samples) == 0) {
+        samples = static_cast<VkSampleCountFlagBits>(samples >> 1);
+    }
+    const bool is_msaa = (samples != VK_SAMPLE_COUNT_1_BIT);
 
     /* Validate all color RT formats via vulkend_format_tile (0 silent RGBA8 fallback). */
     vulkend_format_info_t rt_fmts[VULKEND_MAX_COLOR_RTS] = {};
@@ -402,16 +438,25 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
     /* Track owned temporary Vulkan objects for deterministic teardown. */
     std::vector<OwnedImage> rt_images(pass->rt_count);
+    std::vector<OwnedImage> msaa_rt_images(is_msaa ? pass->rt_count : 0u);
     OwnedImage ds_image{};
     OwnedImage dummy_tex{};
     std::vector<OwnedImage> tex_images;
     std::vector<VkSampler> samplers_to_destroy;
     VkSampler dummy_sampler = VK_NULL_HANDLE;
+    VkQueryPool occ_pool = VK_NULL_HANDLE;
+    VkQueryPool ts_pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
 
     auto cleanup = [&]() {
         if (cmd != VK_NULL_HANDLE && vk_.free_cmd_bufs) {
             vk_.free_cmd_bufs(device_, cmd_pool_, 1, &cmd);
+        }
+        if (occ_pool != VK_NULL_HANDLE && vk_.destroy_query_pool) {
+            vk_.destroy_query_pool(device_, occ_pool, nullptr);
+        }
+        if (ts_pool != VK_NULL_HANDLE && vk_.destroy_query_pool) {
+            vk_.destroy_query_pool(device_, ts_pool, nullptr);
         }
         for (VkSampler s : samplers_to_destroy) {
             if (s != VK_NULL_HANDLE) vk_.destroy_sampler(device_, s, nullptr);
@@ -422,13 +467,14 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         for (auto &ti : tex_images) destroy_owned_image(*this, ti);
         destroy_owned_image(*this, dummy_tex);
         destroy_owned_image(*this, ds_image);
+        for (auto &mi : msaa_rt_images) destroy_owned_image(*this, mi);
         for (auto &ri : rt_images) destroy_owned_image(*this, ri);
     };
 
     /* Create dummy 1x1 texture & nearest sampler for unbound Set 2 slots. */
     if (!create_owned_image(*this, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D,
                             VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                            1, 1, 1, 1, 1,
+                            VK_SAMPLE_COUNT_1_BIT, 1, 1, 1, 1, 1,
                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                             nullptr, &dummy_tex)) {
         cleanup();
@@ -447,11 +493,11 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         return false;
     }
 
-    /* Create MRT color attachment images. */
+    /* Create 1x MRT color attachment images (resolve target when MSAA is active). */
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         if (!create_owned_image(*this, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D,
                                 vk_rt_fmts[i], VK_IMAGE_ASPECT_COLOR_BIT,
-                                pass->width, pass->height, 1, 1, 1,
+                                VK_SAMPLE_COUNT_1_BIT, pass->width, pass->height, 1, 1, 1,
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -459,20 +505,56 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             cleanup();
             return false;
         }
+        if (is_msaa) {
+            if (!create_owned_image(*this, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D,
+                                    vk_rt_fmts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                                    samples, pass->width, pass->height, 1, 1, 1,
+                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                    nullptr, &msaa_rt_images[i])) {
+                cleanup();
+                return false;
+            }
+        }
     }
 
-    /* Create Depth/Stencil attachment image if enabled. */
+    /* Create Depth/Stencil attachment image if enabled (matching MSAA sample count). */
     VkImageAspectFlags ds_aspect = 0;
     if (pass->ds.enabled) {
         if (ds_fmt.is_depth) ds_aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
         if (ds_fmt.is_stencil) ds_aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
         if (!create_owned_image(*this, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D,
                                 ds_fmt.vk_format, ds_aspect,
-                                pass->width, pass->height, 1, 1, 1,
+                                samples, pass->width, pass->height, 1, 1, 1,
                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                 nullptr, &ds_image)) {
+            cleanup();
+            return false;
+        }
+    }
+
+    /* Create optional Occlusion & Timestamp VkQueryPools. */
+    const bool want_occ = (pass->occlusion_query_va != 0 && vk_.create_query_pool &&
+                           vk_.cmd_reset_query_pool && vk_.cmd_begin_query &&
+                           vk_.cmd_end_query && vk_.get_query_pool_results);
+    const bool want_ts = ((pass->timestamp_begin_va != 0 || pass->timestamp_end_va != 0) &&
+                          vk_.create_query_pool && vk_.cmd_reset_query_pool &&
+                          vk_.cmd_write_timestamp && vk_.get_query_pool_results);
+    if (want_occ) {
+        VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qci.queryType = VK_QUERY_TYPE_OCCLUSION;
+        qci.queryCount = 1;
+        if (vk_.create_query_pool(device_, &qci, nullptr, &occ_pool) != VK_SUCCESS) {
+            cleanup();
+            return false;
+        }
+    }
+    if (want_ts) {
+        VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qci.queryCount = 2;
+        if (vk_.create_query_pool(device_, &qci, nullptr, &ts_pool) != VK_SUCCESS) {
             cleanup();
             return false;
         }
@@ -523,6 +605,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
             if (!create_owned_image(*this, image_type_for_view(vt), vt,
                                     tfmt.vk_format, VK_IMAGE_ASPECT_COLOR_BIT,
+                                    VK_SAMPLE_COUNT_1_BIT,
                                     td.width, td.height, depth, mips, layers,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                     &td.swizzle, &tex_images[i])) {
@@ -598,11 +681,11 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
 
-    /* Pre-load existing guest RT data when load_op == LOAD_OP_LOAD. */
+    /* Pre-load existing guest RT data when load_op == LOAD_OP_LOAD (1x mode). */
     bool rt_preloaded[VULKEND_MAX_COLOR_RTS] = {};
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         const vulkend_color_rt_t &rt = pass->rts[i];
-        if (rt.load_op == VK_ATTACHMENT_LOAD_OP_LOAD && rt.guest_va != 0) {
+        if (!is_msaa && rt.load_op == VK_ATTACHMENT_LOAD_OP_LOAD && rt.guest_va != 0) {
             std::vector<uint8_t> linear_rt;
             if (!read_guest_surface_to_linear(mem_, pass->as_nr, rt.guest_va,
                                               rt.block_format, &rt.afbc_desc,
@@ -654,7 +737,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     }
     std::memset(fault_fb_alloc.cpu_ptr, 0, 64u);
 
-    /* Upload vertex buffers and optional index buffer via LPAE into the ring arena. */
+    /* Upload vertex buffers via LPAE into the ring arena. */
     std::vector<ArenaAllocation> vb_allocs(pass->vertex_binding_count);
     for (uint32_t i = 0; i < pass->vertex_binding_count; ++i) {
         const vulkend_vertex_binding_t &vb = pass->vertex_bindings[i];
@@ -672,16 +755,67 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
 
+    /* Upload index buffer (with automatic uint8 -> uint16 widening fallback if host ICD lacks EXT). */
     ArenaAllocation ib_alloc{};
+    VkIndexType bound_index_type = pass->index_type;
     if (pass->indexed && pass->index_buffer_bytes > 0) {
-        if (!arena_alloc(pass->index_buffer_bytes, 64u, &ib_alloc, stats)) {
+        bool widen_u8 = (pass->index_type == VK_INDEX_TYPE_UINT8_EXT && !has_index_type_uint8_);
+        if (widen_u8) {
+            std::vector<uint8_t> raw_u8(pass->index_buffer_bytes, 0);
+            if (!vulkend_mem_read(mem_, pass->as_nr, pass->index_buffer_va,
+                                  raw_u8.data(), raw_u8.size(), VULKEND_ACCESS_READ).ok) {
+                cleanup();
+                return false;
+            }
+            if (!arena_alloc(raw_u8.size() * sizeof(uint16_t), 64u, &ib_alloc, stats)) {
+                cleanup();
+                return false;
+            }
+            auto *dst = static_cast<uint16_t *>(ib_alloc.cpu_ptr);
+            for (size_t i = 0; i < raw_u8.size(); ++i) {
+                if (pass->primitive_restart_enable && raw_u8[i] == 0xFFu) {
+                    dst[i] = 0xFFFFu;
+                } else {
+                    dst[i] = static_cast<uint16_t>(raw_u8[i]);
+                }
+            }
+            bound_index_type = VK_INDEX_TYPE_UINT16;
+        } else {
+            if (!arena_alloc(pass->index_buffer_bytes, 64u, &ib_alloc, stats)) {
+                cleanup();
+                return false;
+            }
+            if (!vulkend_mem_read(mem_, pass->as_nr, pass->index_buffer_va,
+                                  ib_alloc.cpu_ptr, pass->index_buffer_bytes,
+                                  VULKEND_ACCESS_READ).ok) {
+                cleanup();
+                return false;
+            }
+        }
+    }
+
+    /* Upload optional indirect draw buffer via LPAE. */
+    ArenaAllocation ind_alloc{};
+    uint32_t ind_stride = 0;
+    if (pass->indirect_draw) {
+        if (pass->indirect_draw_count == 0 || pass->indirect_buffer_va == 0) {
             cleanup();
             return false;
         }
-        vulkend_mem_status_t st = vulkend_mem_read(mem_, pass->as_nr, pass->index_buffer_va,
-                                                   ib_alloc.cpu_ptr, pass->index_buffer_bytes,
-                                                   VULKEND_ACCESS_READ);
-        if (!st.ok) {
+        uint32_t min_stride = pass->indexed ? static_cast<uint32_t>(sizeof(VkDrawIndexedIndirectCommand))
+                                            : static_cast<uint32_t>(sizeof(VkDrawIndirectCommand));
+        ind_stride = pass->indirect_stride ? pass->indirect_stride : min_stride;
+        if (ind_stride < min_stride) {
+            cleanup();
+            return false;
+        }
+        size_t ind_bytes = static_cast<size_t>(pass->indirect_draw_count) * ind_stride;
+        if (!arena_alloc(ind_bytes, 64u, &ind_alloc, stats)) {
+            cleanup();
+            return false;
+        }
+        if (!vulkend_mem_read(mem_, pass->as_nr, pass->indirect_buffer_va,
+                              ind_alloc.cpu_ptr, ind_bytes, VULKEND_ACCESS_READ).ok) {
             cleanup();
             return false;
         }
@@ -689,10 +823,17 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
     /* Build Graphics Pipeline state and compute deterministic state hash for PSO LRU cache. */
     std::vector<VkVertexInputBindingDescription> vk_vbinds(pass->vertex_binding_count);
+    std::vector<VkVertexInputBindingDivisorDescriptionEXT> vk_divisors;
     for (uint32_t i = 0; i < pass->vertex_binding_count; ++i) {
         vk_vbinds[i].binding = pass->vertex_bindings[i].binding;
         vk_vbinds[i].stride = pass->vertex_bindings[i].stride;
         vk_vbinds[i].inputRate = pass->vertex_bindings[i].input_rate;
+        if (pass->vertex_bindings[i].divisor_zero || pass->vertex_bindings[i].divisor > 1u) {
+            VkVertexInputBindingDivisorDescriptionEXT dd{};
+            dd.binding = pass->vertex_bindings[i].binding;
+            dd.divisor = pass->vertex_bindings[i].divisor_zero ? 0u : pass->vertex_bindings[i].divisor;
+            vk_divisors.push_back(dd);
+        }
     }
     std::vector<VkVertexInputAttributeDescription> vk_vattrs(pass->vertex_attr_count);
     for (uint32_t i = 0; i < pass->vertex_attr_count; ++i) {
@@ -702,7 +843,15 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         vk_vattrs[i].offset = pass->vertex_attrs[i].offset;
     }
 
+    VkPipelineVertexInputDivisorStateCreateInfoEXT div_ci{
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT};
+    div_ci.vertexBindingDivisorCount = static_cast<uint32_t>(vk_divisors.size());
+    div_ci.pVertexBindingDivisors = vk_divisors.empty() ? nullptr : vk_divisors.data();
+
     VkPipelineVertexInputStateCreateInfo vi_ci{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    if (!vk_divisors.empty() && has_vertex_divisor_) {
+        vi_ci.pNext = &div_ci;
+    }
     vi_ci.vertexBindingDescriptionCount = static_cast<uint32_t>(vk_vbinds.size());
     vi_ci.pVertexBindingDescriptions = vk_vbinds.empty() ? nullptr : vk_vbinds.data();
     vi_ci.vertexAttributeDescriptionCount = static_cast<uint32_t>(vk_vattrs.size());
@@ -710,7 +859,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
     VkPipelineInputAssemblyStateCreateInfo ia_ci{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia_ci.topology = pass->topology;
-    ia_ci.primitiveRestartEnable = VK_FALSE;
+    ia_ci.primitiveRestartEnable = pass->primitive_restart_enable ? VK_TRUE : VK_FALSE;
 
     VkPipelineViewportStateCreateInfo vp_ci{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vp_ci.viewportCount = 1;
@@ -725,8 +874,11 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     rs_ci.depthBiasSlopeFactor = pass->ds.depth_bias_slope;
     rs_ci.lineWidth = 1.0f;
 
+    VkSampleMask effective_sample_mask = pass->sample_mask ? pass->sample_mask : 0xFFFFFFFFu;
     VkPipelineMultisampleStateCreateInfo ms_ci{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms_ci.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms_ci.rasterizationSamples = samples;
+    ms_ci.pSampleMask = &effective_sample_mask;
+    ms_ci.alphaToCoverageEnable = pass->alpha_to_coverage ? VK_TRUE : VK_FALSE;
 
     VkPipelineDepthStencilStateCreateInfo ds_ci{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds_ci.depthTestEnable = (pass->ds.enabled && pass->ds.depth_test_enable) ? VK_TRUE : VK_FALSE;
@@ -737,6 +889,9 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     ds_ci.back = to_vk_stencil(pass->ds.back);
 
     VkPipelineColorBlendAttachmentState cb_atts[VULKEND_MAX_COLOR_RTS] = {};
+    const uint8_t *chained_blend_code = nullptr;
+    size_t chained_blend_bytes = 0;
+    uint64_t blend_hashes[VULKEND_MAX_COLOR_RTS] = {};
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         const vulkend_color_rt_t &rt = pass->rts[i];
         cb_atts[i].blendEnable = rt.blend_enable ? VK_TRUE : VK_FALSE;
@@ -751,6 +906,11 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                                      VK_COLOR_COMPONENT_G_BIT |
                                                      VK_COLOR_COMPONENT_B_BIT |
                                                      VK_COLOR_COMPONENT_A_BIT);
+        blend_hashes[i] = rt.blend_shader_hash;
+        if (!chained_blend_code && rt.blend_shader_code && rt.blend_shader_bytes > 0) {
+            chained_blend_code = rt.blend_shader_code;
+            chained_blend_bytes = rt.blend_shader_bytes;
+        }
     }
     VkPipelineColorBlendStateCreateInfo cb_ci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb_ci.attachmentCount = pass->rt_count;
@@ -785,6 +945,10 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     state_hash = fnv1a_mix(state_hash, &rend_ci.depthAttachmentFormat, sizeof(VkFormat));
     state_hash = fnv1a_mix(state_hash, &rend_ci.stencilAttachmentFormat, sizeof(VkFormat));
     state_hash = fnv1a_mix(state_hash, &ia_ci.topology, sizeof(ia_ci.topology));
+    state_hash = fnv1a_mix(state_hash, &ia_ci.primitiveRestartEnable, sizeof(ia_ci.primitiveRestartEnable));
+    state_hash = fnv1a_mix(state_hash, &samples, sizeof(samples));
+    state_hash = fnv1a_mix(state_hash, &effective_sample_mask, sizeof(effective_sample_mask));
+    state_hash = fnv1a_mix(state_hash, &ms_ci.alphaToCoverageEnable, sizeof(ms_ci.alphaToCoverageEnable));
     state_hash = fnv1a_mix(state_hash, &rs_ci.cullMode, sizeof(rs_ci.cullMode));
     state_hash = fnv1a_mix(state_hash, &rs_ci.frontFace, sizeof(rs_ci.frontFace));
     state_hash = fnv1a_mix(state_hash, &ds_ci.depthTestEnable, sizeof(ds_ci.depthTestEnable));
@@ -794,8 +958,12 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     state_hash = fnv1a_mix(state_hash, &ds_ci.front, sizeof(ds_ci.front));
     state_hash = fnv1a_mix(state_hash, &ds_ci.back, sizeof(ds_ci.back));
     state_hash = fnv1a_mix(state_hash, cb_atts, pass->rt_count * sizeof(VkPipelineColorBlendAttachmentState));
+    state_hash = fnv1a_mix(state_hash, blend_hashes, pass->rt_count * sizeof(uint64_t));
     if (!vk_vbinds.empty()) {
         state_hash = fnv1a_mix(state_hash, vk_vbinds.data(), vk_vbinds.size() * sizeof(VkVertexInputBindingDescription));
+    }
+    if (!vk_divisors.empty()) {
+        state_hash = fnv1a_mix(state_hash, vk_divisors.data(), vk_divisors.size() * sizeof(VkVertexInputBindingDivisorDescriptionEXT));
     }
     if (!vk_vattrs.empty()) {
         state_hash = fnv1a_mix(state_hash, vk_vattrs.data(), vk_vattrs.size() * sizeof(VkVertexInputAttributeDescription));
@@ -817,6 +985,8 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     fs_req.code = pass->fs_code;
     fs_req.code_bytes = pass->fs_code_bytes;
     fs_req.code_hash = pass->fs_code_hash;
+    fs_req.secondary_code = chained_blend_code;
+    fs_req.secondary_bytes = chained_blend_bytes;
     fs_req.fau_word_count = fs_fau_n;
     fs_req.rt_count = pass->rt_count;
 
@@ -916,6 +1086,14 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         return false;
     }
 
+    if (occ_pool != VK_NULL_HANDLE) {
+        vk_.cmd_reset_query_pool(cmd, occ_pool, 0, 1);
+    }
+    if (ts_pool != VK_NULL_HANDLE) {
+        vk_.cmd_reset_query_pool(cmd, ts_pool, 0, 2);
+        vk_.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts_pool, 0);
+    }
+
     /* Transition dummy texture to SHADER_READ_ONLY_OPTIMAL. */
     emit_image_barrier(vk_, cmd, dummy_tex.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -941,10 +1119,17 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, up.final_stage);
     }
 
-    /* Transition non-preloaded color RTs and D/S attachment to attachment layouts. */
+    /* Transition color RTs (and MSAA attachments) and D/S attachment to attachment layouts. */
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         if (!rt_preloaded[i]) {
             emit_image_barrier(vk_, cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                               0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        }
+        if (is_msaa) {
+            emit_image_barrier(vk_, cmd, msaa_rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -961,15 +1146,22 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
     }
 
-    /* Begin VK_KHR_dynamic_rendering pass. */
+    /* Begin VK_KHR_dynamic_rendering pass (with automatic MSAA average resolve to 1x guest RT). */
     VkRenderingAttachmentInfo color_atts[VULKEND_MAX_COLOR_RTS] = {};
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         color_atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        color_atts[i].imageView = rt_images[i].view;
         color_atts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         color_atts[i].loadOp = pass->rts[i].load_op;
         color_atts[i].storeOp = pass->rts[i].store_op;
         std::memcpy(color_atts[i].clearValue.color.float32, pass->rts[i].clear_color, 16u);
+        if (is_msaa) {
+            color_atts[i].imageView = msaa_rt_images[i].view;
+            color_atts[i].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            color_atts[i].resolveImageView = rt_images[i].view;
+            color_atts[i].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        } else {
+            color_atts[i].imageView = rt_images[i].view;
+        }
     }
 
     VkRenderingAttachmentInfo depth_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -1023,19 +1215,56 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
 
+    if (occ_pool != VK_NULL_HANDLE) {
+        VkQueryControlFlags qf = (pass->occlusion_query_precise && has_precise_occlusion_)
+                                     ? static_cast<VkQueryControlFlags>(VK_QUERY_CONTROL_PRECISE_BIT)
+                                     : 0u;
+        vk_.cmd_begin_query(cmd, occ_pool, 0, qf);
+    }
+
     uint32_t inst_count = pass->instance_count ? pass->instance_count : 1u;
     if (pass->indexed && ib_alloc.buffer != VK_NULL_HANDLE) {
-        vk_.cmd_bind_index_buffer(cmd, ib_alloc.buffer, ib_alloc.offset, pass->index_type);
-        vk_.cmd_draw_indexed(cmd, pass->index_count, inst_count,
-                             pass->first_index, pass->vertex_offset, pass->first_instance);
+        vk_.cmd_bind_index_buffer(cmd, ib_alloc.buffer, ib_alloc.offset, bound_index_type);
+        if (pass->indirect_draw && vk_.cmd_draw_indexed_indirect) {
+            if (is_llvmpipe_ && ib_alloc.offset != 0) {
+                /* Work around Mesa 22.3 Lavapipe bug where vkCmdDrawIndexedIndirect drops
+                 * non-zero vkCmdBindIndexBuffer offsets; replay the LPAE-staged commands. */
+                const auto *base = static_cast<const uint8_t *>(ind_alloc.cpu_ptr);
+                for (uint32_t d = 0; d < pass->indirect_draw_count; ++d) {
+                    VkDrawIndexedIndirectCommand ic{};
+                    std::memcpy(&ic, base + static_cast<size_t>(d) * ind_stride, sizeof(ic));
+                    if (ic.indexCount > 0 && ic.instanceCount > 0) {
+                        vk_.cmd_draw_indexed(cmd, ic.indexCount, ic.instanceCount,
+                                             ic.firstIndex, ic.vertexOffset, ic.firstInstance);
+                    }
+                }
+            } else {
+                vk_.cmd_draw_indexed_indirect(cmd, ind_alloc.buffer, ind_alloc.offset,
+                                              pass->indirect_draw_count, ind_stride);
+            }
+        } else {
+            vk_.cmd_draw_indexed(cmd, pass->index_count, inst_count,
+                                 pass->first_index, pass->vertex_offset, pass->first_instance);
+        }
+    } else if (pass->indirect_draw && vk_.cmd_draw_indirect) {
+        vk_.cmd_draw_indirect(cmd, ind_alloc.buffer, ind_alloc.offset,
+                              pass->indirect_draw_count, ind_stride);
     } else {
         vk_.cmd_draw(cmd, pass->vertex_count, inst_count,
                      pass->first_vertex, pass->first_instance);
     }
 
+    if (occ_pool != VK_NULL_HANDLE) {
+        vk_.cmd_end_query(cmd, occ_pool, 0);
+    }
+
     vk_.cmd_end_rendering(cmd);
 
-    /* Copy stored MRT color attachments to staging buffers for guest writeback. */
+    if (ts_pool != VK_NULL_HANDLE) {
+        vk_.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool, 1);
+    }
+
+    /* Copy stored MRT color attachments (1x or resolved) to staging buffers for guest writeback. */
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         if (rt_readback[i].buffer != VK_NULL_HANDLE) {
             emit_image_barrier(vk_, cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
@@ -1060,7 +1289,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     }
 
     uint64_t tval = 0;
-    bool sub_ok = submit_and_wait_timeline(cmd, &tval);
+    bool sub_ok = submit_and_wait_timeline(cmd, &tval, stats);
     if (!sub_ok) {
         cleanup();
         return false;
@@ -1080,6 +1309,39 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                                fault_cb, fault_user)) {
                 wb_ok = false;
                 break;
+            }
+        }
+    }
+
+    /* Write back occlusion & timestamp query results via LPAE vulkend_mem_write. */
+    if (wb_ok && occ_pool != VK_NULL_HANDLE) {
+        uint64_t occ_samples = 0;
+        VkResult qr = vk_.get_query_pool_results(
+            device_, occ_pool, 0, 1, sizeof(occ_samples), &occ_samples,
+            sizeof(occ_samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        if (qr != VK_SUCCESS ||
+            !vulkend_mem_write(mem_, pass->as_nr, pass->occlusion_query_va,
+                               &occ_samples, sizeof(occ_samples)).ok) {
+            wb_ok = false;
+        }
+    }
+    if (wb_ok && ts_pool != VK_NULL_HANDLE) {
+        uint64_t ts_vals[2] = {};
+        VkResult qr = vk_.get_query_pool_results(
+            device_, ts_pool, 0, 2, sizeof(ts_vals), ts_vals,
+            sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        if (qr != VK_SUCCESS) {
+            wb_ok = false;
+        } else {
+            if (pass->timestamp_begin_va != 0 &&
+                !vulkend_mem_write(mem_, pass->as_nr, pass->timestamp_begin_va,
+                                   &ts_vals[0], sizeof(uint64_t)).ok) {
+                wb_ok = false;
+            }
+            if (wb_ok && pass->timestamp_end_va != 0 &&
+                !vulkend_mem_write(mem_, pass->as_nr, pass->timestamp_end_va,
+                                   &ts_vals[1], sizeof(uint64_t)).ok) {
+                wb_ok = false;
             }
         }
     }

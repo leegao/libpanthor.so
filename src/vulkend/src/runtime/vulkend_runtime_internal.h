@@ -23,8 +23,10 @@ struct VkDispatch {
     PFN_vkDestroyInstance destroy_instance = nullptr;
     PFN_vkEnumeratePhysicalDevices enum_phys_devs = nullptr;
     PFN_vkGetPhysicalDeviceProperties get_phys_props = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures get_phys_feats = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_qf_props = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties enum_dev_exts = nullptr;
     PFN_vkCreateDevice create_device = nullptr;
     PFN_vkGetDeviceProcAddr get_dev_proc = nullptr;
 
@@ -83,6 +85,7 @@ struct VkDispatch {
     PFN_vkCmdBindDescriptorSets cmd_bind_desc_sets = nullptr;
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
     PFN_vkCmdPipelineBarrier cmd_pipeline_barrier = nullptr;
+    PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2 = nullptr;
     PFN_vkCmdCopyBufferToImage cmd_copy_buf_to_img = nullptr;
     PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf = nullptr;
     PFN_vkCmdBeginRendering cmd_begin_rendering = nullptr;
@@ -93,6 +96,16 @@ struct VkDispatch {
     PFN_vkCmdBindIndexBuffer cmd_bind_index_buffer = nullptr;
     PFN_vkCmdDraw cmd_draw = nullptr;
     PFN_vkCmdDrawIndexed cmd_draw_indexed = nullptr;
+    PFN_vkCmdDrawIndirect cmd_draw_indirect = nullptr;
+    PFN_vkCmdDrawIndexedIndirect cmd_draw_indexed_indirect = nullptr;
+
+    PFN_vkCreateQueryPool create_query_pool = nullptr;
+    PFN_vkDestroyQueryPool destroy_query_pool = nullptr;
+    PFN_vkCmdResetQueryPool cmd_reset_query_pool = nullptr;
+    PFN_vkCmdBeginQuery cmd_begin_query = nullptr;
+    PFN_vkCmdEndQuery cmd_end_query = nullptr;
+    PFN_vkCmdWriteTimestamp cmd_write_timestamp = nullptr;
+    PFN_vkGetQueryPoolResults get_query_pool_results = nullptr;
 
     PFN_vkCreateFence create_fence = nullptr;
     PFN_vkDestroyFence destroy_fence = nullptr;
@@ -229,6 +242,29 @@ private:
         gfx_psos_;
 };
 
+/** Pending SSBO slice staged inside an open async command buffer batch. */
+struct BatchedSsbo {
+    uint32_t as_nr = 0;
+    uint64_t guest_va = 0;
+    size_t size_bytes = 0;
+    ArenaAllocation alloc{};
+};
+
+/** Pending fault-feedback header checked when an async batch completes. */
+struct BatchedFaultCheck {
+    uint32_t as_nr = 0;
+    ArenaAllocation fault_alloc{};
+    vulkend_fault_cb_t fault_cb = nullptr;
+    void *fault_user = nullptr;
+};
+
+struct AsyncBatchState {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    uint32_t kick_count = 0;
+    std::vector<BatchedSsbo> ssbos;
+    std::vector<BatchedFaultCheck> fault_checks;
+};
+
 class VulkanRuntime {
 public:
     bool init(const vulkend_config_t *cfg, struct vulkend_mem *mem);
@@ -248,12 +284,20 @@ public:
                        vulkend_fault_cb_t fault_cb,
                        void *fault_user);
 
-    int flush_cache2(uint32_t flush_flags);
-    int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value, bool is_64bit);
+    int flush_cache2(uint32_t flush_flags, vulkend_stats_t *stats);
+    int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value,
+                    bool is_64bit, bool is_add, vulkend_stats_t *stats);
 
     ShaderCache &shader_cache() { return shader_cache_; }
     bool has_bda() const { return has_bda_; }
     bool has_dynamic_rendering() const { return has_dynamic_rendering_; }
+    bool has_vertex_divisor() const { return has_vertex_divisor_; }
+    bool has_index_type_uint8() const { return has_index_type_uint8_; }
+    bool has_sync2() const { return has_sync2_; }
+    bool has_precise_occlusion() const { return has_precise_occlusion_; }
+    VkSampleCountFlags supported_color_samples() const { return supported_color_samples_; }
+    VkSampleCountFlags supported_depth_samples() const { return supported_depth_samples_; }
+
     const VkDispatch &vk() const { return vk_; }
     VkDevice device() const { return device_; }
     VkQueue queue() const { return queue_; }
@@ -269,7 +313,8 @@ public:
     uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags props) const {
         return find_mem_type(type_bits, props);
     }
-    bool submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val);
+    bool submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val,
+                                  vulkend_stats_t *stats = nullptr);
 
 private:
     bool load_icd(const char *override_path);
@@ -278,6 +323,10 @@ private:
     bool init_compute_descriptors();
     bool init_graphics_descriptors();
     uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags props) const;
+
+    bool ensure_batch_open_locked();
+    void emit_full_barrier_locked(VkCommandBuffer cmd);
+    bool flush_batch_locked(vulkend_stats_t *stats);
 
     vulkend_config_t cfg_{};
     struct vulkend_mem *mem_ = nullptr;
@@ -301,7 +350,15 @@ private:
     bool has_bda_ = false;
     bool has_timeline_sem_ = false;
     bool has_dynamic_rendering_ = false;
+    bool has_vertex_divisor_ = false;
+    bool has_index_type_uint8_ = false;
+    bool has_sync2_ = false;
+    bool has_precise_occlusion_ = false;
+    bool is_llvmpipe_ = false;
+    VkSampleCountFlags supported_color_samples_ = VK_SAMPLE_COUNT_1_BIT;
+    VkSampleCountFlags supported_depth_samples_ = VK_SAMPLE_COUNT_1_BIT;
     FrameArena arena_{};
+    AsyncBatchState batch_{};
     ShaderCache shader_cache_{};
     std::mutex exec_mu_;
 };

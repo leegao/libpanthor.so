@@ -27,6 +27,7 @@ typedef struct vulkend_config {
     vulkend_exec_mode_t mode;
     const char *host_icd_path;      /* NULL -> auto-discover libvulkan_lvp.so */
     bool force_sync_per_kick;
+    bool enable_async_batching;
     size_t transient_arena_bytes;   /* 0 -> default 16 MiB */
     vulkend_mem_ops_t mem_ops;
     void *mem_ctx;
@@ -45,6 +46,9 @@ typedef struct vulkend_stats {
     uint64_t arena_alloc_bytes;
     uint64_t arena_reclaimed_batches;
     uint64_t faults_raised;
+    uint64_t cmd_batches_submitted;
+    uint64_t cache_flushes;
+    uint64_t sync_signals;
 } vulkend_stats_t;
 
 /** Context passed to direct software shader providers (e.g. src/nterp) or compute runner. */
@@ -92,9 +96,16 @@ int vulkend_exec_cs_compute(struct vulkend_device *dev,
                             const uint32_t *regs,
                             uint32_t reg_count);
 
+/** Emits a pipeline barrier on FLUSH_CACHE2 (in-band when batching is active). */
 int vulkend_on_flush_cache2(struct vulkend_device *dev, uint32_t flush_flags);
+
+/** Flushes any pending async batch, reclaims timeline arena batches, and writes SYNC_SET32/64. */
 int vulkend_on_sync_signal(struct vulkend_device *dev, uint32_t as_nr,
                            uint64_t sync_va, uint64_t value, bool is_64bit);
+
+/** Flushes any pending async batch, reclaims timeline arena batches, and atomically adds SYNC_ADD32/64. */
+int vulkend_on_sync_add(struct vulkend_device *dev, uint32_t as_nr,
+                        uint64_t sync_va, uint64_t delta, bool is_64bit);
 
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats);
 struct vulkend_mem *vulkend_device_mem(struct vulkend_device *dev);

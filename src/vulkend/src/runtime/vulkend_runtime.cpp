@@ -79,8 +79,10 @@ bool VulkanRuntime::load_icd(const char *override_path) {
     LOAD_INST(destroy_instance, "vkDestroyInstance");
     LOAD_INST(enum_phys_devs, "vkEnumeratePhysicalDevices");
     LOAD_INST(get_phys_props, "vkGetPhysicalDeviceProperties");
+    LOAD_INST(get_phys_feats, "vkGetPhysicalDeviceFeatures");
     LOAD_INST(get_mem_props, "vkGetPhysicalDeviceMemoryProperties");
     LOAD_INST(get_qf_props, "vkGetPhysicalDeviceQueueFamilyProperties");
+    LOAD_INST(enum_dev_exts, "vkEnumerateDeviceExtensionProperties");
     LOAD_INST(create_device, "vkCreateDevice");
     LOAD_INST(get_dev_proc, "vkGetDeviceProcAddr");
 #undef LOAD_INST
@@ -98,6 +100,48 @@ bool VulkanRuntime::create_device() {
         return false;
     }
     phys_dev_ = pdevs[0];
+
+    if (vk_.get_phys_props) {
+        VkPhysicalDeviceProperties props{};
+        vk_.get_phys_props(phys_dev_, &props);
+        supported_color_samples_ = props.limits.framebufferColorSampleCounts;
+        supported_depth_samples_ = props.limits.framebufferDepthSampleCounts;
+        is_llvmpipe_ = (std::strstr(props.deviceName, "llvmpipe") != nullptr);
+    }
+
+    VkPhysicalDeviceFeatures avail_feats{};
+    VkPhysicalDeviceFeatures enabled_feats{};
+    if (vk_.get_phys_feats) {
+        vk_.get_phys_feats(phys_dev_, &avail_feats);
+        if (avail_feats.occlusionQueryPrecise) {
+            enabled_feats.occlusionQueryPrecise = VK_TRUE;
+            has_precise_occlusion_ = true;
+        }
+        if (avail_feats.drawIndirectFirstInstance) {
+            enabled_feats.drawIndirectFirstInstance = VK_TRUE;
+        }
+        if (avail_feats.multiDrawIndirect) {
+            enabled_feats.multiDrawIndirect = VK_TRUE;
+        }
+    }
+
+    bool ext_vertex_divisor = false;
+    bool ext_index_uint8 = false;
+    if (vk_.enum_dev_exts) {
+        uint32_t ext_count = 0;
+        if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
+            std::vector<VkExtensionProperties> exts(ext_count);
+            if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, exts.data()) == VK_SUCCESS) {
+                for (const auto &e : exts) {
+                    if (std::strcmp(e.extensionName, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) == 0) {
+                        ext_vertex_divisor = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME) == 0) {
+                        ext_index_uint8 = true;
+                    }
+                }
+            }
+        }
+    }
 
     uint32_t qf_count = 0;
     vk_.get_qf_props(phys_dev_, &qf_count, nullptr);
@@ -119,9 +163,37 @@ bool VulkanRuntime::create_device() {
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
+    std::vector<const char *> enabled_exts;
+    if (ext_vertex_divisor) enabled_exts.push_back(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+    if (ext_index_uint8) enabled_exts.push_back(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME);
+
+    VkPhysicalDeviceIndexTypeUint8FeaturesEXT u8_feat{};
+    u8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
+    u8_feat.indexTypeUint8 = VK_TRUE;
+
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div_feat{};
+    div_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+    div_feat.vertexAttributeInstanceRateDivisor = VK_TRUE;
+    div_feat.vertexAttributeInstanceRateZeroDivisor = VK_TRUE;
+
+    VkPhysicalDeviceSynchronization2Features sync2_feat{};
+    sync2_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+    sync2_feat.synchronization2 = VK_TRUE;
+
     VkPhysicalDeviceDynamicRenderingFeatures dr_feat{};
     dr_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
     dr_feat.dynamicRendering = VK_TRUE;
+    dr_feat.pNext = &sync2_feat;
+
+    void **tail_pnext = &sync2_feat.pNext;
+    if (ext_vertex_divisor) {
+        *tail_pnext = &div_feat;
+        tail_pnext = &div_feat.pNext;
+    }
+    if (ext_index_uint8) {
+        *tail_pnext = &u8_feat;
+        tail_pnext = &u8_feat.pNext;
+    }
 
     VkPhysicalDeviceTimelineSemaphoreFeatures ts_feat{};
     ts_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
@@ -138,25 +210,39 @@ bool VulkanRuntime::create_device() {
     dci.pNext = &bda_feat;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
+    dci.ppEnabledExtensionNames = enabled_exts.empty() ? nullptr : enabled_exts.data();
+    dci.pEnabledFeatures = &enabled_feats;
 
     if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) == VK_SUCCESS) {
         has_bda_ = true;
         has_timeline_sem_ = true;
         has_dynamic_rendering_ = true;
+        has_sync2_ = true;
+        has_vertex_divisor_ = ext_vertex_divisor;
+        has_index_type_uint8_ = ext_index_uint8;
     } else {
-        ts_feat.pNext = nullptr;
+        /* Fallback without optional extensions/sync2 */
+        dr_feat.pNext = nullptr;
+        dci.enabledExtensionCount = 0;
+        dci.ppEnabledExtensionNames = nullptr;
         if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) == VK_SUCCESS) {
             has_bda_ = true;
             has_timeline_sem_ = true;
-            has_dynamic_rendering_ = false;
+            has_dynamic_rendering_ = true;
         } else {
-            dci.pNext = nullptr;
-            if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) != VK_SUCCESS) {
-                return false;
+            ts_feat.pNext = nullptr;
+            if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) == VK_SUCCESS) {
+                has_bda_ = true;
+                has_timeline_sem_ = true;
+            } else {
+                dci.pNext = nullptr;
+                dci.pEnabledFeatures = nullptr;
+                has_precise_occlusion_ = false;
+                if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) != VK_SUCCESS) {
+                    return false;
+                }
             }
-            has_bda_ = false;
-            has_timeline_sem_ = false;
-            has_dynamic_rendering_ = false;
         }
     }
 
@@ -212,6 +298,10 @@ bool VulkanRuntime::create_device() {
     LOAD_DEV(cmd_bind_desc_sets, "vkCmdBindDescriptorSets");
     LOAD_DEV(cmd_dispatch, "vkCmdDispatch");
     LOAD_DEV(cmd_pipeline_barrier, "vkCmdPipelineBarrier");
+    LOAD_DEV(cmd_pipeline_barrier2, "vkCmdPipelineBarrier2");
+    if (!vk_.cmd_pipeline_barrier2) {
+        LOAD_DEV(cmd_pipeline_barrier2, "vkCmdPipelineBarrier2KHR");
+    }
     LOAD_DEV(cmd_copy_buf_to_img, "vkCmdCopyBufferToImage");
     LOAD_DEV(cmd_copy_img_to_buf, "vkCmdCopyImageToBuffer");
     LOAD_DEV(cmd_begin_rendering, "vkCmdBeginRendering");
@@ -228,6 +318,15 @@ bool VulkanRuntime::create_device() {
     LOAD_DEV(cmd_bind_index_buffer, "vkCmdBindIndexBuffer");
     LOAD_DEV(cmd_draw, "vkCmdDraw");
     LOAD_DEV(cmd_draw_indexed, "vkCmdDrawIndexed");
+    LOAD_DEV(cmd_draw_indirect, "vkCmdDrawIndirect");
+    LOAD_DEV(cmd_draw_indexed_indirect, "vkCmdDrawIndexedIndirect");
+    LOAD_DEV(create_query_pool, "vkCreateQueryPool");
+    LOAD_DEV(destroy_query_pool, "vkDestroyQueryPool");
+    LOAD_DEV(cmd_reset_query_pool, "vkCmdResetQueryPool");
+    LOAD_DEV(cmd_begin_query, "vkCmdBeginQuery");
+    LOAD_DEV(cmd_end_query, "vkCmdEndQuery");
+    LOAD_DEV(cmd_write_timestamp, "vkCmdWriteTimestamp");
+    LOAD_DEV(get_query_pool_results, "vkGetQueryPoolResults");
     LOAD_DEV(create_fence, "vkCreateFence");
     LOAD_DEV(destroy_fence, "vkDestroyFence");
     LOAD_DEV(wait_for_fences, "vkWaitForFences");
@@ -291,6 +390,7 @@ bool VulkanRuntime::init_arena(size_t bytes) {
     bci.size = cap;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (has_bda_) {
         bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -343,12 +443,6 @@ bool VulkanRuntime::init_arena(size_t bytes) {
 }
 
 bool VulkanRuntime::init_compute_descriptors() {
-    /*
-     * Set 0 (System & Sideband):
-     *   Binding 0 = Stage FAU SSBO/UBO (up to 256 words, Pages 0..3)
-     *   Binding 1 = BDA Radix / Fault Feedback SSBO (FaultFeedbackHeader)
-     *   Binding 2 = WLS/TLS Backing Buffer
-     */
     VkDescriptorSetLayoutBinding s0_bindings[3] = {};
     for (uint32_t i = 0; i < 3; ++i) {
         s0_bindings[i].binding = i;
@@ -365,7 +459,6 @@ bool VulkanRuntime::init_compute_descriptors() {
         return false;
     }
 
-    /* Set 1: SRT Buffer SSBO bindings (0..15) */
     VkDescriptorSetLayoutBinding s1_bindings[kMaxSrtSsboBindings] = {};
     for (uint32_t i = 0; i < kMaxSrtSsboBindings; ++i) {
         s1_bindings[i].binding = i;
@@ -413,12 +506,6 @@ bool VulkanRuntime::init_compute_descriptors() {
 }
 
 bool VulkanRuntime::init_graphics_descriptors() {
-    /*
-     * Graphics Set 0:
-     *   Binding 0 = Vertex FAU SSBO (up to 256 words, Pages 0..3)
-     *   Binding 1 = Fragment FAU SSBO (up to 256 words, Pages 0..3)
-     *   Binding 2 = Fault Feedback SSBO
-     */
     VkDescriptorSetLayoutBinding s0[3] = {};
     for (uint32_t i = 0; i < 3; ++i) {
         s0[i].binding = i;
@@ -433,11 +520,6 @@ bool VulkanRuntime::init_graphics_descriptors() {
         return false;
     }
 
-    /*
-     * Graphics Set 2 (Decoupled Mali Texture & Sampler Arrays):
-     *   Binding 0 = SAMPLED_IMAGE[VULKEND_MAX_GFX_TEXTURES]
-     *   Binding 1 = SAMPLER[VULKEND_MAX_GFX_SAMPLERS]
-     */
     VkDescriptorSetLayoutBinding s2[2] = {};
     s2[0].binding = 0;
     s2[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -483,6 +565,9 @@ bool VulkanRuntime::init(const vulkend_config_t *cfg, struct vulkend_mem *mem) {
 
 void VulkanRuntime::destroy() {
     std::lock_guard<std::mutex> lock(exec_mu_);
+    if (batch_.cmd != VK_NULL_HANDLE) {
+        flush_batch_locked(nullptr);
+    }
     shader_cache_.destroy();
     if (vk_.device_wait_idle && device_ != VK_NULL_HANDLE) {
         vk_.device_wait_idle(device_);
@@ -519,7 +604,6 @@ bool VulkanRuntime::arena_alloc(size_t size, size_t align,
 
     size_t aligned_head = align_up(static_cast<size_t>(arena_.head), a);
     if (aligned_head + sz > static_cast<size_t>(arena_.capacity)) {
-        /* Wrap ring to 0 if tail allows, or reclaim completed batches. */
         arena_reclaim_completed(stats);
         aligned_head = align_up(static_cast<size_t>(arena_.head), a);
         if (aligned_head + sz > static_cast<size_t>(arena_.capacity)) {
@@ -575,7 +659,8 @@ void VulkanRuntime::arena_reclaim_completed(vulkend_stats_t *stats) {
     }
 }
 
-bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val) {
+bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val,
+                                             vulkend_stats_t *stats) {
     uint64_t sig_val = timeline_next_++;
     VkFenceCreateInfo fci{};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -599,11 +684,127 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
 
     VkResult vr = vk_.queue_submit(queue_, 1, &si, fence);
     if (vr == VK_SUCCESS) {
-        vr = vk_.wait_for_fences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (stats) stats->cmd_batches_submitted++;
+        if (has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE && vk_.wait_semaphores) {
+            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &timeline_sem_;
+            wi.pValues = &sig_val;
+            vr = vk_.wait_semaphores(device_, &wi, UINT64_MAX);
+        } else {
+            vr = vk_.wait_for_fences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        }
     }
     vk_.destroy_fence(device_, fence, nullptr);
     if (out_val) *out_val = sig_val;
     return vr == VK_SUCCESS;
+}
+
+bool VulkanRuntime::ensure_batch_open_locked() {
+    if (batch_.cmd != VK_NULL_HANDLE) return true;
+
+    vk_.reset_cmd_pool(device_, cmd_pool_, 0);
+    vk_.reset_desc_pool(device_, desc_pool_, 0);
+
+    VkCommandBufferAllocateInfo cb_ai{};
+    cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cb_ai.commandPool = cmd_pool_;
+    cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cb_ai.commandBufferCount = 1;
+    if (vk_.alloc_cmd_bufs(device_, &cb_ai, &batch_.cmd) != VK_SUCCESS) {
+        batch_.cmd = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vk_.begin_cmd_buf(batch_.cmd, &bi) != VK_SUCCESS) {
+        vk_.free_cmd_bufs(device_, cmd_pool_, 1, &batch_.cmd);
+        batch_.cmd = VK_NULL_HANDLE;
+        return false;
+    }
+    batch_.kick_count = 0;
+    return true;
+}
+
+void VulkanRuntime::emit_full_barrier_locked(VkCommandBuffer cmd) {
+    if (cmd == VK_NULL_HANDLE) return;
+    if (has_sync2_ && vk_.cmd_pipeline_barrier2) {
+        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vk_.cmd_pipeline_barrier2(cmd, &dep);
+    } else if (vk_.cmd_pipeline_barrier) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vk_.cmd_pipeline_barrier(cmd,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+}
+
+bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
+    if (batch_.cmd == VK_NULL_HANDLE) return true;
+
+    VkCommandBuffer cmd = batch_.cmd;
+    batch_.cmd = VK_NULL_HANDLE;
+    batch_.kick_count = 0;
+
+    auto pending_ssbos = std::move(batch_.ssbos);
+    auto pending_faults = std::move(batch_.fault_checks);
+    batch_.ssbos.clear();
+    batch_.fault_checks.clear();
+
+    if (vk_.end_cmd_buf(cmd) != VK_SUCCESS) {
+        return false;
+    }
+
+    uint64_t done_val = 0;
+    bool sub_ok = submit_and_wait_timeline(cmd, &done_val, stats);
+    if (!sub_ok) {
+        arena_commit_batch(done_val);
+        arena_reclaim_completed(stats);
+        return false;
+    }
+
+    bool ok = true;
+    for (const auto &fc : pending_faults) {
+        const auto *ff = static_cast<const FaultFeedbackHeader *>(fc.fault_alloc.cpu_ptr);
+        if (ff->fault_count > 0) {
+            uint64_t fva = static_cast<uint64_t>(ff->fault_va_lo) |
+                           (static_cast<uint64_t>(ff->fault_va_hi) << 32);
+            vulkend_fault_kind_t fkind = (ff->fault_type == VULKEND_FAULT_MMU_PERMISSION)
+                                             ? VULKEND_FAULT_MMU_PERMISSION
+                                             : VULKEND_FAULT_MMU_TRANSLATION;
+            vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
+                                      VULKEND_FAULT_ACCESS_WRITE, fc.as_nr, 3, fva, 0, 0,
+                                      "Shader indirect BDA fault via Fault Feedback SSBO");
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok) {
+        for (const auto &b : pending_ssbos) {
+            if (!vulkend_mem_write(mem_, b.as_nr, b.guest_va, b.alloc.cpu_ptr, b.size_bytes).ok) {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    arena_commit_batch(done_val);
+    arena_reclaim_completed(stats);
+    return ok;
 }
 
 bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
@@ -612,7 +813,6 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
                                  void *fault_user) {
     std::lock_guard<std::mutex> lock(exec_mu_);
 
-    /* Check if direct software provider (src/nterp) is requested and available */
     if (cfg_.mode == VULKEND_MODE_NTERP_ONLY) {
         vulkend_dispatch_ctx_t dctx{};
         dctx.as_nr = job.as_nr;
@@ -666,7 +866,15 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
         return false;
     }
 
-    /* Stage FAU (up to 256 words), Fault Feedback SSBO, and WLS/TLS into Arena */
+    /* Flush if batch descriptor budget is nearly full. */
+    const bool use_async = (cfg_.enable_async_batching && !cfg_.force_sync_per_kick);
+    if (use_async && batch_.kick_count >= 64u) {
+        if (!flush_batch_locked(stats)) return false;
+    }
+
+    if (!ensure_batch_open_locked()) return false;
+
+    /* Stage FAU, Fault Feedback SSBO, and WLS/TLS into Arena */
     ArenaAllocation fau_alloc{};
     ArenaAllocation fault_alloc{};
     ArenaAllocation wls_alloc{};
@@ -684,35 +892,47 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
     std::memset(fault_alloc.cpu_ptr, 0, sizeof(FaultFeedbackHeader));
     std::memset(wls_alloc.cpu_ptr, 0, wls_alloc.size);
 
-    /* Gather SRT SSBO buffers through LPAE validation into Arena shadow slices */
-    struct BoundSsbo {
-        uint64_t guest_va = 0;
-        size_t size_bytes = 0;
-        ArenaAllocation alloc{};
-    };
-    std::vector<BoundSsbo> ssbos;
+    /* Gather SRT SSBO buffers, aliasing any already-staged in-flight slice in this batch. */
+    std::vector<ArenaAllocation> kick_ssbos;
     for (const auto &tbl : job.srt_tables) {
         for (const auto &buf : tbl.buffers) {
-            if (ssbos.size() >= kMaxSrtSsboBindings) break;
+            if (kick_ssbos.size() >= kMaxSrtSsboBindings) break;
             if (buf.address == 0 || buf.size_bytes == 0) continue;
-            BoundSsbo b{};
-            b.guest_va = buf.address;
-            b.size_bytes = static_cast<size_t>(buf.size_bytes);
-            if (!arena_alloc(b.size_bytes, 64u, &b.alloc, stats)) return false;
-            if (!vulkend_mem_read(mem_, job.as_nr, b.guest_va, b.alloc.cpu_ptr,
-                                  b.size_bytes, VULKEND_ACCESS_READ).ok) {
-                return false;
+
+            ArenaAllocation found{};
+            bool aliased = false;
+            for (const auto &existing : batch_.ssbos) {
+                if (existing.as_nr == job.as_nr &&
+                    existing.guest_va == buf.address &&
+                    existing.size_bytes == static_cast<size_t>(buf.size_bytes)) {
+                    found = existing.alloc;
+                    aliased = true;
+                    break;
+                }
             }
-            if (has_bda_ && b.alloc.bda != 0) {
-                vulkend_mem_bda_register(mem_, job.as_nr, b.guest_va, b.size_bytes,
-                                         b.alloc.bda,
-                                         VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+
+            if (!aliased) {
+                BatchedSsbo b{};
+                b.as_nr = job.as_nr;
+                b.guest_va = buf.address;
+                b.size_bytes = static_cast<size_t>(buf.size_bytes);
+                if (!arena_alloc(b.size_bytes, 64u, &b.alloc, stats)) return false;
+                if (!vulkend_mem_read(mem_, job.as_nr, b.guest_va, b.alloc.cpu_ptr,
+                                      b.size_bytes, VULKEND_ACCESS_READ).ok) {
+                    return false;
+                }
+                if (has_bda_ && b.alloc.bda != 0) {
+                    vulkend_mem_bda_register(mem_, job.as_nr, b.guest_va, b.size_bytes,
+                                             b.alloc.bda,
+                                             VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+                }
+                found = b.alloc;
+                batch_.ssbos.push_back(b);
             }
-            ssbos.push_back(b);
+            kick_ssbos.push_back(found);
         }
     }
 
-    vk_.reset_desc_pool(device_, desc_pool_, 0);
     VkDescriptorSetLayout layouts[2] = {set0_layout_, set1_layout_};
     VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSetAllocateInfo ds_ai{};
@@ -748,82 +968,60 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job,
     push_write(sets[0], 1, fault_alloc);
     push_write(sets[0], 2, wls_alloc);
     for (uint32_t i = 0; i < kMaxSrtSsboBindings; ++i) {
-        const ArenaAllocation &a = (i < ssbos.size()) ? ssbos[i].alloc : fau_alloc;
+        const ArenaAllocation &a = (i < kick_ssbos.size()) ? kick_ssbos[i] : fau_alloc;
         push_write(sets[1], i, a);
     }
     vk_.update_desc_sets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 
-    vk_.reset_cmd_pool(device_, cmd_pool_, 0);
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkCommandBufferAllocateInfo cb_ai{};
-    cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cb_ai.commandPool = cmd_pool_;
-    cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cb_ai.commandBufferCount = 1;
-    if (vk_.alloc_cmd_bufs(device_, &cb_ai, &cmd) != VK_SUCCESS) return false;
-
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vk_.begin_cmd_buf(cmd, &bi) != VK_SUCCESS) return false;
-
-    vk_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pso.pipeline);
-    vk_.cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_layout_,
+    vk_.cmd_bind_pipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pso.pipeline);
+    vk_.cmd_bind_desc_sets(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_layout_,
                            0, 2, sets, 0, nullptr);
-    vk_.cmd_dispatch(cmd, job.wg_count[0], job.wg_count[1], job.wg_count[2]);
+    vk_.cmd_dispatch(batch_.cmd, job.wg_count[0], job.wg_count[1], job.wg_count[2]);
 
-    if (vk_.end_cmd_buf(cmd) != VK_SUCCESS) return false;
+    batch_.fault_checks.push_back(BatchedFaultCheck{job.as_nr, fault_alloc, fault_cb, fault_user});
+    batch_.kick_count++;
 
-    uint64_t done_val = 0;
-    if (!submit_and_wait_timeline(cmd, &done_val)) return false;
-
-    /* Check Fault Feedback SSBO (Set 0, Binding 1) for indirect BDA faults */
-    const auto *ff = static_cast<const FaultFeedbackHeader *>(fault_alloc.cpu_ptr);
-    if (ff->fault_count > 0) {
-        uint64_t fva = static_cast<uint64_t>(ff->fault_va_lo) |
-                       (static_cast<uint64_t>(ff->fault_va_hi) << 32);
-        vulkend_fault_kind_t fkind = (ff->fault_type == VULKEND_FAULT_MMU_PERMISSION)
-                                         ? VULKEND_FAULT_MMU_PERMISSION
-                                         : VULKEND_FAULT_MMU_TRANSLATION;
-        vulkend::gpu::raise_fault(mem_, fault_cb, fault_user, fkind,
-                                  VULKEND_FAULT_ACCESS_WRITE, job.as_nr, 3, fva, 0, 0,
-                                  "Shader indirect BDA fault via Fault Feedback SSBO");
-        arena_commit_batch(done_val);
-        arena_reclaim_completed(stats);
-        return false;
+    if (!use_async) {
+        return flush_batch_locked(stats);
     }
-
-    /* Scatter modified SSBOs back to guest memory through LPAE write validation */
-    for (const auto &b : ssbos) {
-        if (!vulkend_mem_write(mem_, job.as_nr, b.guest_va, b.alloc.cpu_ptr, b.size_bytes).ok) {
-            arena_commit_batch(done_val);
-            arena_reclaim_completed(stats);
-            return false;
-        }
-    }
-
-    arena_commit_batch(done_val);
-    arena_reclaim_completed(stats);
     return true;
 }
 
-int VulkanRuntime::flush_cache2(uint32_t flush_flags) {
+int VulkanRuntime::flush_cache2(uint32_t flush_flags, vulkend_stats_t *stats) {
     (void)flush_flags;
     std::lock_guard<std::mutex> lock(exec_mu_);
+    if (stats) stats->cache_flushes++;
+    if (batch_.cmd != VK_NULL_HANDLE) {
+        emit_full_barrier_locked(batch_.cmd);
+        return 0;
+    }
     if (vk_.queue_wait_idle && queue_ != VK_NULL_HANDLE) {
         vk_.queue_wait_idle(queue_);
     }
     return 0;
 }
 
-int VulkanRuntime::sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value, bool is_64bit) {
+int VulkanRuntime::sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value,
+                               bool is_64bit, bool is_add, vulkend_stats_t *stats) {
     std::lock_guard<std::mutex> lock(exec_mu_);
-    if (vk_.queue_wait_idle && queue_ != VK_NULL_HANDLE) {
-        vk_.queue_wait_idle(queue_);
+    if (!flush_batch_locked(stats)) {
+        return -1;
     }
+    if (stats) stats->sync_signals++;
+
     size_t sz = is_64bit ? 8u : 4u;
-    uint32_t val32 = static_cast<uint32_t>(value);
-    const void *src = is_64bit ? static_cast<const void *>(&value)
+    uint64_t final_val = value;
+    if (is_add) {
+        uint64_t cur = 0;
+        if (!vulkend_mem_read(mem_, as_nr, sync_va, &cur, sz, VULKEND_ACCESS_READ).ok) {
+            return -1;
+        }
+        final_val = is_64bit ? (cur + value)
+                             : static_cast<uint64_t>(static_cast<uint32_t>(cur) +
+                                                     static_cast<uint32_t>(value));
+    }
+    uint32_t val32 = static_cast<uint32_t>(final_val);
+    const void *src = is_64bit ? static_cast<const void *>(&final_val)
                                : static_cast<const void *>(&val32);
     return vulkend_mem_write(mem_, as_nr, sync_va, src, sz).ok ? 0 : -1;
 }

@@ -85,7 +85,21 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
     vulkend_spirv_output_t spirv_out{};
     const RegisteredProvider *used_provider = nullptr;
 
-    auto ov_it = spirv_overrides_.find(req->code_hash);
+    /*
+     * When secondary_code (e.g. a programmable blend shader) is chained onto the
+     * request, check for a combined-hash override first, then invoke providers
+     * which receive both primary and secondary binaries verbatim.
+     */
+    bool has_secondary = (req->secondary_code != nullptr && req->secondary_bytes > 0);
+    auto ov_it = spirv_overrides_.end();
+    if (has_secondary) {
+        uint64_t sec_hash = vulkend_hash_code(req->secondary_code, req->secondary_bytes);
+        uint64_t chained_hash = req->code_hash ^ (sec_hash * 0x9e3779b97f4a7c15ULL);
+        ov_it = spirv_overrides_.find(chained_hash);
+    } else {
+        ov_it = spirv_overrides_.find(req->code_hash);
+    }
+
     if (ov_it != spirv_overrides_.end()) {
         local_spirv = ov_it->second;
         spirv_out.words = local_spirv.data();
@@ -108,6 +122,17 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
                 break;
             }
             if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
+        }
+        /* Fallback to base code_hash override if no provider handled secondary_code */
+        if (!spirv_out.words && has_secondary) {
+            auto base_it = spirv_overrides_.find(req->code_hash);
+            if (base_it != spirv_overrides_.end()) {
+                local_spirv = base_it->second;
+                spirv_out.words = local_spirv.data();
+                spirv_out.word_count = local_spirv.size();
+                spirv_out.used_fau_words = req->fau_word_count;
+                spirv_out.used_ssbo_mask = 0xFFFFFFFFu;
+            }
         }
     }
 
@@ -235,6 +260,10 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     if (out_illegal_encoding) *out_illegal_encoding = false;
 
     uint64_t combined_hash = vs_req->code_hash ^ (fs_req->code_hash * 0x9e3779b97f4a7c15ULL);
+    if (fs_req->secondary_code && fs_req->secondary_bytes > 0) {
+        uint64_t sec_hash = vulkend_hash_code(fs_req->secondary_code, fs_req->secondary_bytes);
+        combined_hash ^= sec_hash * 0xbf58476d1ce4e5b9ULL;
+    }
     ShaderCacheKey key{static_cast<uint32_t>(VULKEND_STAGE_FRAGMENT), combined_hash, state_hash};
     std::lock_guard<std::mutex> lock(mu_);
 

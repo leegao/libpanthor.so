@@ -8,6 +8,7 @@ add_library(nterp STATIC
     src/nterp_control_flow.cpp
     src/nterp_scoreboard.cpp
     src/nterp_mem.cpp
+    src/nterp_gfx.cpp
 )
 
 set_target_properties(nterp PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
@@ -89,3 +90,14 @@ target_include_directories(test_nterp_mem_scoreboard PRIVATE
 )
 target_link_libraries(test_nterp_mem_scoreboard PRIVATE nterp)
 add_test(NAME test_nterp_mem_scoreboard COMMAND test_nterp_mem_scoreboard)
+
+# Task N6: Software graphics units (LD_VAR, TEX, ATEST/r60, BLEND, LD/ST_TILE) & 2x2-quad rasterizer
+add_executable(test_nterp_gfx_units tests/test_nterp_gfx_units.cpp)
+set_target_properties(test_nterp_gfx_units PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_nterp_gfx_units PRIVATE -UNDEBUG)
+target_include_directories(test_nterp_gfx_units PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+)
+target_link_libraries(test_nterp_gfx_units PRIVATE nterp)
+add_test(NAME test_nterp_gfx_units COMMAND test_nterp_gfx_units)

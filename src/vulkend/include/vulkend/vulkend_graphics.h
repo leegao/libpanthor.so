@@ -19,7 +19,7 @@ extern "C" {
 #define VULKEND_MAX_VERTEX_ATTRS    16U
 #define VULKEND_MAX_STAGE_FAU_WORDS 256U
 
-/** Per-RT color attachment + fixed-function blend description. */
+/** Per-RT color attachment, fixed-function blend, and optional programmable blend shader. */
 typedef struct vulkend_color_rt {
     uint16_t mali_format;              /* specs/csf/v10.xml :: Format */
     bool srgb;
@@ -41,6 +41,11 @@ typedef struct vulkend_color_rt {
     VkBlendFactor src_alpha_factor;
     VkBlendFactor dst_alpha_factor;
     VkBlendOp alpha_blend_op;
+
+    /* Programmable blend shader chaining (passed via secondary_code to shader provider) */
+    uint64_t blend_shader_hash;        /* Non-zero -> chained blend shader keyed into PSO */
+    const uint8_t *blend_shader_code;  /* Optional Valhall blend shader binary */
+    size_t blend_shader_bytes;
 } vulkend_color_rt_t;
 
 /** Stencil test/op state for front or back faces. */
@@ -115,13 +120,15 @@ typedef struct vulkend_sampler_desc {
     float lod_bias;
 } vulkend_sampler_desc_t;
 
-/** Vertex buffer binding from guest memory. */
+/** Vertex buffer binding from guest memory, with optional instanced divisor. */
 typedef struct vulkend_vertex_binding {
     uint32_t binding;
     uint64_t guest_va;
     uint32_t size_bytes;
     uint32_t stride;
     VkVertexInputRate input_rate;
+    uint32_t divisor;                  /* 0 -> default (1); >1 -> VK_EXT_vertex_attribute_divisor */
+    bool divisor_zero;                 /* true -> explicit divisor 0 (all instances read element 0) */
 } vulkend_vertex_binding_t;
 
 /** Vertex attribute layout. */
@@ -134,8 +141,10 @@ typedef struct vulkend_vertex_attr {
 
 /**
  * Complete canonical graphics draw pass executed via VK_KHR_dynamic_rendering.
- * Supports up to 8 MRT color attachments, Depth/Stencil, multi-texture/sampler Set 2,
- * independent Vertex and Fragment 256-word FAU blocks, and Morton/AFBC upload & readback.
+ * Supports up to 8 MRT color attachments, Depth/Stencil, MSAA (2x-16x + resolve),
+ * programmable blend shader chaining, instanced vertex divisors, uint8 indices +
+ * primitive restart, indirect draws, occlusion/timestamp queries, multi-texture Set 2,
+ * independent Vertex/Fragment 256-word FAU blocks, and Morton/AFBC upload & readback.
  */
 typedef struct vulkend_graphics_pass {
     uint32_t as_nr;
@@ -147,10 +156,16 @@ typedef struct vulkend_graphics_pass {
     vulkend_color_rt_t rts[VULKEND_MAX_COLOR_RTS];
     vulkend_depth_stencil_t ds;
 
+    /* MSAA & sample mask */
+    uint32_t sample_count;             /* 0 or 1 -> 1x; 2, 4, 8, 16 -> MSAA + average resolve */
+    uint32_t sample_mask;              /* 0 -> all samples enabled (0xFFFFFFFFu) */
+    bool alpha_to_coverage;
+
     /* Rasterizer, viewport, scissor & blend constants */
     VkViewport viewport;               /* width==0 -> default {0,0,width,height,0,1} */
     VkRect2D scissor;                  /* extent.width==0 -> default {0,0,width,height} */
     VkPrimitiveTopology topology;
+    bool primitive_restart_enable;     /* Enables 0xFF / 0xFFFF / 0xFFFFFFFF restart index */
     VkCullModeFlags cull_mode;
     VkFrontFace front_face;
     float blend_constants[4];
@@ -193,13 +208,26 @@ typedef struct vulkend_graphics_pass {
     uint32_t first_index;
     int32_t vertex_offset;
     uint32_t first_instance;
+
+    /* Indirect draw parameters (VkDrawIndirectCommand / VkDrawIndexedIndirectCommand) */
+    bool indirect_draw;
+    uint64_t indirect_buffer_va;
+    uint32_t indirect_draw_count;
+    uint32_t indirect_stride;          /* 0 -> tight sizeof(VkDraw[Indexed]IndirectCommand) */
+
+    /* Occlusion & timestamp queries written back to guest memory via vulkend_mem_write */
+    uint64_t occlusion_query_va;       /* Non-zero -> writes uint64_t passed-samples count */
+    bool occlusion_query_precise;      /* VK_QUERY_CONTROL_PRECISE_BIT when supported */
+    uint64_t timestamp_begin_va;       /* Non-zero -> writes uint64_t begin GPU timestamp */
+    uint64_t timestamp_end_va;         /* Non-zero -> writes uint64_t end GPU timestamp */
 } vulkend_graphics_pass_t;
 
 struct vulkend_device;
 
 /**
  * Executes a core graphics pass via VK_KHR_dynamic_rendering with MRT, Depth/Stencil,
- * multi-texture/sampler Set 2, and LPAE + Morton/AFBC upload & writeback.
+ * MSAA + resolve, blend shader chaining, vertex divisors, uint8 indices + restart,
+ * indirect draws, occlusion/timestamp queries, multi-texture Set 2, and LPAE + Morton/AFBC.
  * Returns 0 on success, negative on error or fault.
  */
 int vulkend_exec_graphics(struct vulkend_device *dev,
