@@ -111,6 +111,28 @@ int vulkend_on_sync_signal(struct vulkend_device *dev, uint32_t as_nr,
                            uint64_t sync_va, uint64_t value, bool is_64bit);
 
 /** Flushes any pending async batch, reclaims timeline arena batches, and atomically adds SYNC_ADD32/64. */
+/**
+ * Unified CSF GPU endpoint dispatch entrypoint for RUN_COMPUTE (0x04),
+ * RUN_TILING (0x05), RUN_IDVS (0x06), RUN_FRAGMENT (0x07),
+ * RUN_FULLSCREEN (0x08), and RUN_COMPUTE_INDIRECT (0x2C).
+ */
+/** Decodes a live Mali v10 FBD + RTD[0..7] and executes clear/writeback via vulkend_mem. */
+bool vulkend_exec_csf_fragment_pass(struct vulkend_mem *mem, uint32_t as_nr, uint64_t fbd_va);
+
+int vulkend_on_csf_gpu_run(struct vulkend_device *dev,
+                           uint32_t as_nr,
+                           uint8_t opcode,
+                           const uint32_t *regs,
+                           uint32_t reg_count);
+
+/**
+ * Evaluates a CSF SYNC_WAIT32/64 condition after flushing pending async batches.
+ * Returns 0 if satisfied, 1 if still blocked, or -1 on MMU fault / error.
+ */
+int vulkend_on_sync_wait(struct vulkend_device *dev, uint32_t as_nr,
+                         uint64_t sync_va, uint64_t ref_val,
+                         uint32_t cond, bool is_64bit);
+
 int vulkend_on_sync_add(struct vulkend_device *dev, uint32_t as_nr,
                         uint64_t sync_va, uint64_t delta, bool is_64bit);
 

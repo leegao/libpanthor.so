@@ -331,6 +331,27 @@ static void *kbase_csf_translate_cb(uint64_t gpu_va, size_t access_bytes, void *
 	return host;
 }
 
+static bool kbase_csf_lookup_page_cb(uint64_t gpu_va, MaliCsfPageInfo *out_info, void *user_data)
+{
+	struct kbase_csf_exec_ctx *ectx = (struct kbase_csf_exec_ctx *)user_data;
+	if (!ectx || !ectx->as || !ectx->as->lifted_ctx || !out_info)
+		return false;
+	struct kbase_ko_lpae_result res;
+	if (kbase_ko_lpae_translate(ectx->as->lifted_ctx, gpu_va & ~0xFFFULL, false, &res) != 0 ||
+	    !res.host_ptr)
+		return false;
+	uint32_t perms = CSFFW_PERM_READ;
+	if (res.writable)
+		perms |= CSFFW_PERM_WRITE;
+	if (res.executable)
+		perms |= CSFFW_PERM_EXEC;
+	out_info->host_ptr = res.host_ptr;
+	out_info->phys_addr = res.phys_addr;
+	out_info->perm_flags = perms;
+	out_info->valid = true;
+	return true;
+}
+
 static void kbase_csf_gpu_run_cb(struct csffw_emu_state *st,
 				 const MaliCsfGpuRunInfo *info,
 				 void *user)
@@ -412,6 +433,7 @@ static int default_csf_exec_queue(void *ctx, void *as_handle, void *cs_state,
 		.abi_ctx = ctx,
 	};
 	csffw_emu_set_va_translator(emu, kbase_csf_translate_cb, &ectx);
+	csffw_emu_set_page_lookup(emu, kbase_csf_lookup_page_cb, &ectx);
 	csffw_emu_set_gpu_run_hook(emu, kbase_csf_gpu_run_cb, &ectx);
 	emu->dump_group_id = desc->group_handle;
 	emu->dump_slot_id = desc->csi_index;
@@ -456,6 +478,7 @@ static int default_csf_resume_queue(void *ctx, void *as_handle, void *cs_state,
 		.abi_ctx = ctx,
 	};
 	csffw_emu_set_va_translator(emu, kbase_csf_translate_cb, &ectx);
+	csffw_emu_set_page_lookup(emu, kbase_csf_lookup_page_cb, &ectx);
 	csffw_emu_set_gpu_run_hook(emu, kbase_csf_gpu_run_cb, &ectx);
 	emu->dump_group_id = desc->group_handle;
 	emu->dump_slot_id = desc->csi_index;

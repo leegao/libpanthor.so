@@ -6,7 +6,7 @@
 namespace nterp {
 
 inline constexpr uint32_t kNterpMaxReconvDepth = 64u;
-inline constexpr uint32_t kNterpMaxWorkgroupWarps = 32u;
+inline constexpr uint32_t kNterpMaxWorkgroupWarps = 64u;
 
 /** Outcome of stepping a single control-flow instruction on a warp. */
 enum class NterpCfStatus : uint8_t {
@@ -159,8 +159,8 @@ struct NterpWorkgroup {
     uint32_t num_warps = 0;
     NterpWarpState* warps[kNterpMaxWorkgroupWarps] = {};
     NterpReconvStack* stacks[kNterpMaxWorkgroupWarps] = {};
-    uint32_t arrived_mask = 0;
-    uint32_t exited_mask = 0;
+    uint64_t arrived_mask = 0;
+    uint64_t exited_mask = 0;
     uint32_t barrier_epochs = 0;
 
     void init(uint32_t count, NterpWarpState* warp_arr, NterpReconvStack* stack_arr) noexcept;

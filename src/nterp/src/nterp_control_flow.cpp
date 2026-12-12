@@ -258,13 +258,13 @@ NterpFault NterpWorkgroup::run(
                                       NterpReconvStack&, NterpFault*)>& step_fn,
     uint32_t max_steps_per_warp) noexcept {
     if (num_warps == 0) return NTERP_FAULT_NONE;
-    const uint32_t all_mask = (num_warps >= 32u) ? 0xFFFFFFFFu : ((1u << num_warps) - 1u);
+    const uint64_t all_mask = (num_warps >= 64u) ? ~0ULL : ((1ULL << num_warps) - 1ULL);
     uint32_t steps[kNterpMaxWorkgroupWarps] = {};
 
     while (exited_mask != all_mask) {
         bool made_progress = false;
         for (uint32_t w = 0; w < num_warps; ++w) {
-            const uint32_t bit = 1u << w;
+            const uint64_t bit = 1ULL << w;
             if ((exited_mask & bit) || (arrived_mask & bit)) continue;
             if (steps[w] >= max_steps_per_warp) return NTERP_FAULT_DATA_INVALID;
 

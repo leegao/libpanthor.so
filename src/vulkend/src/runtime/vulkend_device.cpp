@@ -1,5 +1,6 @@
 #include "vulkend_runtime_internal.h"
 
+#include <algorithm>
 #include <cstring>
 
 struct vulkend_device {
@@ -17,6 +18,238 @@ static void on_fault_trampoline(const vulkend_fault_info_t *fault, void *user_da
         dev->cfg.on_fault(fault, dev->cfg.on_fault_user);
     }
 }
+
+
+namespace {
+
+uint32_t morton_interleave_16x16(uint32_t lx, uint32_t ly) {
+    /* Mali 16x16 U-interleaved (Morton) offset within a 16x16 tile:
+     * u_order(x, y) interleaves bits of (x ^ y) and y. */
+    uint32_t x = lx & 0xFu;
+    uint32_t y = ly & 0xFu;
+    uint32_t xy = x ^ y;
+    uint32_t idx = 0;
+    for (uint32_t b = 0; b < 4u; ++b) {
+        idx |= ((xy >> b) & 1u) << (2u * b);
+        idx |= ((y >> b) & 1u) << (2u * b + 1u);
+    }
+    return idx;
+}
+
+uint32_t color_format_bpp(uint32_t color_fmt) {
+    switch (color_fmt) {
+        case 0u: case 16u: return 1u;  /* RAW8, R8 */
+        case 1u: case 17u: case 20u: case 21u: case 28u: case 29u: return 2u; /* RAW16, R8G8, R4G4B4A4, R5G6B5, R5G5B5A1, A1B5G5R5 */
+        case 2u: case 18u: return 3u;  /* RAW24, R8G8B8 */
+        case 3u: case 19u: case 22u: case 24u: case 25u: return 4u; /* RAW32, R8G8B8A8, R10G10B10A2, A2B10G10R10 */
+        case 4u: return 6u;            /* RAW48 */
+        case 5u: return 8u;            /* RAW64 */
+        case 6u: return 12u;           /* RAW96 */
+        case 7u: return 16u;           /* RAW128 */
+        default: return 4u;
+    }
+}
+
+void pack_rt_clear_pixel(uint32_t internal_fmt, uint32_t wb_fmt, uint32_t swizzle,
+                         const uint32_t clr[4], uint8_t out_px[16], uint32_t *out_bpp) {
+    uint32_t bpp = color_format_bpp(wb_fmt);
+    *out_bpp = bpp;
+    std::memset(out_px, 0, 16u);
+    /* Raw internal formats (RAW8..RAW128 = 32..36 or Raw Value = 0) store bit-exact clear data in clr[0..3]. */
+    if (internal_fmt == 0u || internal_fmt >= 32u || wb_fmt <= 7u) {
+        std::memcpy(out_px, clr, bpp <= 16u ? bpp : 16u);
+        return;
+    }
+    /* Decode normalized RGBA8 channels from Internal Format (default R8G8B8A8 = 1). */
+    uint32_t c0 = clr[0];
+    uint8_t ch[4] = {
+        static_cast<uint8_t>(c0 & 0xFFu),
+        static_cast<uint8_t>((c0 >> 8) & 0xFFu),
+        static_cast<uint8_t>((c0 >> 16) & 0xFFu),
+        static_cast<uint8_t>((c0 >> 24) & 0xFFu),
+    };
+    /* Mali 32-bit internal tile buffer clear word layout (Panfrost/PanVK pan_pack_color):
+     *   R5G6B5A0 (5): R in [9:5], G in [19:14], B in [29:25]
+     *   R5G5B5A1 (6): R in [9:5], G in [19:15], B in [29:25], A in [31]
+     *   R4G4B4A4 (4): R in [7:4], G in [15:12], B in [23:20], A in [31:28] */
+    if (internal_fmt == 5u) { /* R5G6B5A0 */
+        ch[0] = static_cast<uint8_t>((((c0 >> 5) & 0x1Fu) * 255u + 15u) / 31u);
+        ch[1] = static_cast<uint8_t>((((c0 >> 14) & 0x3Fu) * 255u + 31u) / 63u);
+        ch[2] = static_cast<uint8_t>((((c0 >> 25) & 0x1Fu) * 255u + 15u) / 31u);
+        ch[3] = 255u;
+    } else if (internal_fmt == 6u) { /* R5G5B5A1 */
+        ch[0] = static_cast<uint8_t>((((c0 >> 5) & 0x1Fu) * 255u + 15u) / 31u);
+        ch[1] = static_cast<uint8_t>((((c0 >> 15) & 0x1Fu) * 255u + 15u) / 31u);
+        ch[2] = static_cast<uint8_t>((((c0 >> 25) & 0x1Fu) * 255u + 15u) / 31u);
+        ch[3] = ((c0 >> 31) & 1u) ? 255u : 0u;
+    } else if (internal_fmt == 4u) { /* R4G4B4A4 */
+        ch[0] = static_cast<uint8_t>(((c0 >> 4) & 0xFu) * 17u);
+        ch[1] = static_cast<uint8_t>(((c0 >> 12) & 0xFu) * 17u);
+        ch[2] = static_cast<uint8_t>(((c0 >> 20) & 0xFu) * 17u);
+        ch[3] = static_cast<uint8_t>(((c0 >> 28) & 0xFu) * 17u);
+    }
+
+    /* Apply 12-bit component swizzle (3 bits per output lane: 0=R,1=G,2=B,3=A,4=0,5=1). */
+    uint8_t sw[4] = { ch[0], ch[1], ch[2], ch[3] };
+    if (swizzle != 0u) {
+        for (int i = 0; i < 4; ++i) {
+            uint32_t s = (swizzle >> (i * 3)) & 7u;
+            if (s < 4u) sw[i] = ch[s];
+            else if (s == 4u) sw[i] = 0u;
+            else if (s == 5u) sw[i] = 255u;
+        }
+    }
+
+    switch (wb_fmt) {
+        case 16u: /* R8 */
+            out_px[0] = sw[0];
+            break;
+        case 17u: /* R8G8 */
+            out_px[0] = sw[0]; out_px[1] = sw[1];
+            break;
+        case 18u: /* R8G8B8 */
+            out_px[0] = sw[0]; out_px[1] = sw[1]; out_px[2] = sw[2];
+            break;
+        case 19u: /* R8G8B8A8 */
+            out_px[0] = sw[0]; out_px[1] = sw[1]; out_px[2] = sw[2]; out_px[3] = sw[3];
+            break;
+        case 20u: { /* R4G4B4A4 */
+            uint16_t v = static_cast<uint16_t>(((sw[0] >> 4) & 0xFu) |
+                                               (((sw[1] >> 4) & 0xFu) << 4) |
+                                               (((sw[2] >> 4) & 0xFu) << 8) |
+                                               (((sw[3] >> 4) & 0xFu) << 12));
+            std::memcpy(out_px, &v, 2u);
+            break;
+        }
+        case 21u: { /* R5G6B5 */
+            uint16_t v = static_cast<uint16_t>(((sw[0] >> 3) & 0x1Fu) |
+                                               (((sw[1] >> 2) & 0x3Fu) << 5) |
+                                               (((sw[2] >> 3) & 0x1Fu) << 11));
+            std::memcpy(out_px, &v, 2u);
+            break;
+        }
+        case 28u: { /* R5G5B5A1 */
+            uint16_t v = static_cast<uint16_t>(((sw[0] >> 3) & 0x1Fu) |
+                                               (((sw[1] >> 3) & 0x1Fu) << 5) |
+                                               (((sw[2] >> 3) & 0x1Fu) << 10) |
+                                               ((sw[3] >= 128u ? 1u : 0u) << 15));
+            std::memcpy(out_px, &v, 2u);
+            break;
+        }
+        case 29u: { /* A1B5G5R5 */
+            uint16_t v = static_cast<uint16_t>((sw[3] >= 128u ? 1u : 0u) |
+                                               (((sw[2] >> 3) & 0x1Fu) << 1) |
+                                               (((sw[1] >> 3) & 0x1Fu) << 6) |
+                                               (((sw[0] >> 3) & 0x1Fu) << 11));
+            std::memcpy(out_px, &v, 2u);
+            break;
+        }
+        default:
+            std::memcpy(out_px, clr, bpp <= 16u ? bpp : 16u);
+            break;
+    }
+}
+
+bool exec_csf_fragment_clear(struct vulkend_mem *mem, uint32_t as_nr, uint64_t fbd_va) {
+    uint64_t base_va = fbd_va & ~0x3FULL;
+    if (!mem || base_va == 0) return false;
+    uint32_t fbp[16] = {};
+    if (!vulkend_mem_read(mem, as_nr, base_va, fbp, sizeof(fbp), VULKEND_ACCESS_READ).ok) {
+        return false;
+    }
+    uint32_t width = (fbp[8] & 0xFFFFu) + 1u;
+    uint32_t height = ((fbp[8] >> 16) & 0xFFFFu) + 1u;
+    uint32_t min_x = fbp[9] & 0xFFFFu;
+    uint32_t min_y = (fbp[9] >> 16) & 0xFFFFu;
+    uint32_t max_x = fbp[10] & 0xFFFFu;
+    uint32_t max_y = (fbp[10] >> 16) & 0xFFFFu;
+    if (max_x >= width) max_x = width - 1u;
+    if (max_y >= height) max_y = height - 1u;
+    if (min_x > max_x || min_y > max_y || width > 8192u || height > 8192u) return false;
+
+    uint32_t rt_count = ((fbp[11] >> 19) & 0xFu) + 1u;
+    if (rt_count > 8u) rt_count = 8u;
+    bool has_zs_ext = ((fbp[12] >> 21) & 1u) != 0;
+    uint64_t rt_base_va = base_va + 128ULL + (has_zs_ext ? 64ULL : 0ULL);
+
+    bool any_written = false;
+    for (uint32_t rt = 0; rt < rt_count; ++rt) {
+        uint32_t rtd[16] = {};
+        if (!vulkend_mem_read(mem, as_nr, rt_base_va + rt * 64ULL, rtd, sizeof(rtd), VULKEND_ACCESS_READ).ok) {
+            continue;
+        }
+        bool write_en = (rtd[1] & 1u) != 0;
+        bool clean_write = ((rtd[1] >> 31) & 1u) != 0;
+        uint32_t blk_fmt = (rtd[1] >> 8) & 0xFu;
+        if (!write_en || !clean_write || (blk_fmt != 1u && blk_fmt != 2u)) {
+            continue;
+        }
+        uint64_t dst_va = (static_cast<uint64_t>(rtd[9]) << 32) | rtd[8];
+        uint32_t row_stride = rtd[10];
+        if (dst_va == 0) continue;
+
+        uint32_t int_fmt = (rtd[0] >> 26) & 0x3Fu;
+        uint32_t wb_fmt = (rtd[1] >> 3) & 0x1Fu;
+        uint32_t swizzle = (rtd[1] >> 16) & 0xFFFu;
+        uint32_t clr[4] = { rtd[12], rtd[13], rtd[14], rtd[15] };
+        uint8_t px[16] = {};
+        uint32_t bpp = 4u;
+        pack_rt_clear_pixel(int_fmt, wb_fmt, swizzle, clr, px, &bpp);
+        if (row_stride == 0) row_stride = width * bpp;
+
+        if (blk_fmt == 2u) { /* Linear */
+            uint32_t span = max_x - min_x + 1u;
+            uint8_t row_buf[1024];
+            for (uint32_t y = min_y; y <= max_y; ++y) {
+                uint32_t x = min_x;
+                while (x <= max_x) {
+                    uint32_t chunk_px = std::min<uint32_t>(max_x - x + 1u, static_cast<uint32_t>(sizeof(row_buf)) / bpp);
+                    for (uint32_t i = 0; i < chunk_px; ++i) {
+                        std::memcpy(row_buf + i * bpp, px, bpp);
+                    }
+                    uint64_t va = dst_va + static_cast<uint64_t>(y) * row_stride + static_cast<uint64_t>(x) * bpp;
+                    vulkend_mem_write(mem, as_nr, va, row_buf, chunk_px * bpp);
+                    x += chunk_px;
+                }
+            }
+            (void)span;
+            any_written = true;
+        } else if (blk_fmt == 1u) { /* 16x16 Tiled U-Interleaved */
+            uint32_t tile_bytes = 256u * bpp;
+            uint8_t tile_buf[256u * 16u];
+            for (uint32_t i = 0; i < 256u; ++i) {
+                std::memcpy(tile_buf + i * bpp, px, bpp);
+            }
+            uint32_t tx0 = min_x >> 4, tx1 = max_x >> 4;
+            uint32_t ty0 = min_y >> 4, ty1 = max_y >> 4;
+            for (uint32_t ty = ty0; ty <= ty1; ++ty) {
+                for (uint32_t tx = tx0; tx <= tx1; ++tx) {
+                    uint64_t tile_va = dst_va + static_cast<uint64_t>(ty) * row_stride +
+                                       static_cast<uint64_t>(tx) * tile_bytes;
+                    uint32_t x0 = tx << 4, y0 = ty << 4;
+                    if (x0 >= min_x && (x0 + 15u) <= max_x && y0 >= min_y && (y0 + 15u) <= max_y) {
+                        vulkend_mem_write(mem, as_nr, tile_va, tile_buf, tile_bytes);
+                    } else {
+                        uint32_t ly0 = (y0 < min_y) ? (min_y - y0) : 0u;
+                        uint32_t ly1 = (y0 + 15u > max_y) ? (max_y - y0) : 15u;
+                        uint32_t lx0 = (x0 < min_x) ? (min_x - x0) : 0u;
+                        uint32_t lx1 = (x0 + 15u > max_x) ? (max_x - x0) : 15u;
+                        for (uint32_t ly = ly0; ly <= ly1; ++ly) {
+                            for (uint32_t lx = lx0; lx <= lx1; ++lx) {
+                                uint64_t va = tile_va + static_cast<uint64_t>(morton_interleave_16x16(lx, ly)) * bpp;
+                                vulkend_mem_write(mem, as_nr, va, px, bpp);
+                            }
+                        }
+                    }
+                }
+            }
+            any_written = true;
+        }
+    }
+    return any_written;
+}
+
+} // namespace
 
 extern "C" {
 
@@ -102,6 +335,55 @@ int vulkend_exec_graphics(struct vulkend_device *dev,
         dev->stats.graphics_draws++;
     }
     return ok ? 0 : -1;
+}
+
+bool vulkend_exec_csf_fragment_pass(struct vulkend_mem *mem, uint32_t as_nr, uint64_t fbd_va) {
+    return exec_csf_fragment_clear(mem, as_nr, fbd_va);
+}
+
+int vulkend_on_csf_gpu_run(struct vulkend_device *dev,
+                           uint32_t as_nr,
+                           uint8_t opcode,
+                           const uint32_t *regs,
+                           uint32_t reg_count) {
+    if (!dev || !regs || reg_count < 48u) return -1;
+    if (opcode == 0x04u || opcode == 0x2Cu) {
+        return vulkend_exec_cs_compute(dev, as_nr, opcode, regs, reg_count);
+    }
+    if (opcode == 0x07u) { /* RUN_FRAGMENT */
+        uint64_t fbd_va = (static_cast<uint64_t>(regs[41]) << 32) | regs[40];
+        if (exec_csf_fragment_clear(dev->mem, as_nr, fbd_va)) {
+            dev->stats.graphics_draws++;
+            return 0;
+        }
+        return -1;
+    }
+    if (opcode == 0x05u || opcode == 0x06u || opcode == 0x08u) {
+        /* RUN_TILING / RUN_IDVS / RUN_FULLSCREEN acknowledged by vulkend */
+        return 0;
+    }
+    return -1;
+}
+
+int vulkend_on_sync_wait(struct vulkend_device *dev, uint32_t as_nr,
+                         uint64_t sync_va, uint64_t ref_val,
+                         uint32_t cond, bool is_64bit) {
+    if (!dev || sync_va == 0) return -1;
+    dev->runtime.flush_cache2(0u, &dev->stats);
+    uint64_t cur = 0;
+    size_t sz = is_64bit ? 8u : 4u;
+    if (!vulkend_mem_read(dev->mem, as_nr, sync_va, &cur, sz, VULKEND_ACCESS_READ).ok) {
+        return -1;
+    }
+    bool ok = false;
+    switch (cond & 3u) {
+        case 0u: ok = (cur <= ref_val); break; /* LE */
+        case 1u: ok = (cur > ref_val);  break; /* GT */
+        case 2u: ok = (cur >= ref_val); break; /* GE */
+        case 3u: ok = (cur == ref_val); break; /* EQ */
+        default: ok = (cur >= ref_val); break;
+    }
+    return ok ? 0 : 1;
 }
 
 int vulkend_on_flush_cache2(struct vulkend_device *dev, uint32_t flush_flags) {

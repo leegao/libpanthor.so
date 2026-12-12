@@ -187,3 +187,8 @@ add_test(NAME test_nterp_csf_live_bridge COMMAND test_nterp_csf_live_bridge)
 add_executable(test_nterp_v49_images_subgroups_ddk tests/test_nterp_v49_images_subgroups_ddk.cpp)
 target_link_libraries(test_nterp_v49_images_subgroups_ddk PRIVATE nterp vulkend)
 add_test(NAME test_nterp_v49_images_subgroups_ddk COMMAND test_nterp_v49_images_subgroups_ddk)
+
+add_executable(test_nterp_v50_compute_lpae tests/test_nterp_v50_compute_lpae.cpp)
+target_include_directories(test_nterp_v50_compute_lpae PRIVATE ${CMAKE_SOURCE_DIR}/src/csf_emu)
+target_link_libraries(test_nterp_v50_compute_lpae PRIVATE nterp vulkend panthor_host_runtime)
+add_test(NAME test_nterp_v50_compute_lpae COMMAND test_nterp_v50_compute_lpae)

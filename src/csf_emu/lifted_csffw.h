@@ -113,6 +113,25 @@ struct csffw_emu_state;
  */
 typedef void *(*MaliCsfTranslateVaFn)(uint64_t gpu_va, size_t len, void *user_data);
 
+#define CSFFW_PERM_READ  (1U << 0)
+#define CSFFW_PERM_WRITE (1U << 1)
+#define CSFFW_PERM_EXEC  (1U << 2)
+
+/** Resolved GPU page translation and real LPAE page-table permissions. */
+typedef struct MaliCsfPageInfo {
+    void    *host_ptr;
+    uint64_t phys_addr;
+    uint32_t perm_flags; /* Bitmask of CSFFW_PERM_{READ,WRITE,EXEC} */
+    bool     valid;
+} MaliCsfPageInfo;
+
+/** Looks up a 4 KiB GPU page and returns its host mapping and LPAE permissions. */
+typedef bool (*MaliCsfLookupPageFn)(uint64_t gpu_va, MaliCsfPageInfo *out_info, void *user_data);
+
+/** Injects a GPU MMU translation or permission fault back into the virtual GPU. */
+typedef void (*MaliCsfInjectMmuFaultFn)(uint64_t fault_va, uint32_t access_flags,
+                                        bool is_permission_fault, void *user_data);
+
 /** Decoded metadata passed to `MaliCsfGpuRunHookFn` on every GPU endpoint dispatch. */
 typedef struct MaliCsfGpuRunInfo {
     uint8_t opcode;
@@ -216,6 +235,10 @@ struct csffw_emu_state {
     /* Callback interfaces & execution telemetry */
     MaliCsfTranslateVaFn translate_va_fn;
     void *translate_va_user;
+    MaliCsfLookupPageFn lookup_page_fn;
+    void *lookup_page_user;
+    MaliCsfInjectMmuFaultFn inject_mmu_fault_fn;
+    void *inject_mmu_fault_user;
     MaliCsfGpuRunHookFn gpu_run_hook_fn;
     void *gpu_run_hook_user;
     MaliCsfExecStats stats;
@@ -238,6 +261,16 @@ void csffw_emu_state_init(struct csffw_emu_state *st);
 void csffw_emu_set_va_translator(struct csffw_emu_state *st,
                                  MaliCsfTranslateVaFn fn,
                                  void *user_data);
+
+/** Installs an LPAE page-lookup callback returning host VA, GPA, and real R/W/X permissions. */
+void csffw_emu_set_page_lookup(struct csffw_emu_state *st,
+                               MaliCsfLookupPageFn fn,
+                               void *user_data);
+
+/** Installs an MMU fault injection callback for translation/permission faults. */
+void csffw_emu_set_mmu_fault_injector(struct csffw_emu_state *st,
+                                      MaliCsfInjectMmuFaultFn fn,
+                                      void *user_data);
 
 /** Installs a custom GPU endpoint run hook (NULL restores `default_valhall_gpu_run_stub`). */
 void csffw_emu_set_gpu_run_hook(struct csffw_emu_state *st,

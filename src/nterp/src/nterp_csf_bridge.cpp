@@ -2,6 +2,7 @@
 #include "nterp/nterp_vulkend_adapter.h"
 #include "nterp_decode_gen.h"
 #include "nterp_isa_tables_gen.h"
+#include "vulkend/vulkend.h"
 #include "vulkend/vulkend_mem.h"
 #include "valhall_exec.h"
 
@@ -26,38 +27,89 @@ struct CsfMemCtx {
     const struct csffw_emu_state *st = nullptr;
     uint64_t tlb_vpn[kTlbEntries];
     void    *tlb_host[kTlbEntries];
+    uint64_t tlb_phys[kTlbEntries];
+    uint32_t tlb_perm[kTlbEntries];
 
     explicit CsfMemCtx(const struct csffw_emu_state *s) : st(s) {
         for (size_t i = 0; i < kTlbEntries; ++i) {
             tlb_vpn[i] = UINT64_MAX;
             tlb_host[i] = nullptr;
+            tlb_phys[i] = 0;
+            tlb_perm[i] = 0;
         }
     }
 };
 
+static uint32_t map_csf_perms_to_vulkend(uint32_t csf_perms) {
+    uint32_t vp = 0;
+    if (csf_perms & CSFFW_PERM_READ)  vp |= VULKEND_ACCESS_READ;
+    if (csf_perms & CSFFW_PERM_WRITE) vp |= VULKEND_ACCESS_WRITE;
+    if (csf_perms & CSFFW_PERM_EXEC)  vp |= VULKEND_ACCESS_EXEC;
+    return vp;
+}
+
 static bool csf_lookup_page(void *ctx, uint32_t /*as_nr*/, uint64_t vpn,
                             vulkend_page_info_t *out_info) {
     auto *mctx = static_cast<CsfMemCtx *>(ctx);
-    if (!mctx || !mctx->st || !mctx->st->translate_va_fn || !out_info) {
+    if (!mctx || !mctx->st || !out_info) {
         return false;
     }
     size_t slot = static_cast<size_t>(vpn & (CsfMemCtx::kTlbEntries - 1u));
-    void *hp = nullptr;
     if (mctx->tlb_vpn[slot] == vpn) {
-        hp = mctx->tlb_host[slot];
-    } else {
-        hp = mctx->st->translate_va_fn(vpn << 12, 4096u, mctx->st->translate_va_user);
-        if (!hp) {
+        out_info->host_ptr = mctx->tlb_host[slot];
+        out_info->phys_addr = mctx->tlb_phys[slot];
+        out_info->perm_flags = mctx->tlb_perm[slot];
+        out_info->valid = true;
+        return true;
+    }
+    if (mctx->st->lookup_page_fn) {
+        MaliCsfPageInfo pinfo{};
+        if (!mctx->st->lookup_page_fn(vpn << 12, &pinfo, mctx->st->lookup_page_user) ||
+            !pinfo.valid || !pinfo.host_ptr) {
             return false;
         }
+        uint32_t perms = map_csf_perms_to_vulkend(pinfo.perm_flags);
         mctx->tlb_vpn[slot] = vpn;
-        mctx->tlb_host[slot] = hp;
+        mctx->tlb_host[slot] = pinfo.host_ptr;
+        mctx->tlb_phys[slot] = pinfo.phys_addr;
+        mctx->tlb_perm[slot] = perms;
+        out_info->host_ptr = pinfo.host_ptr;
+        out_info->phys_addr = pinfo.phys_addr;
+        out_info->perm_flags = perms;
+        out_info->valid = true;
+        return true;
     }
+    if (!mctx->st->translate_va_fn) {
+        return false;
+    }
+    void *hp = mctx->st->translate_va_fn(vpn << 12, 4096u, mctx->st->translate_va_user);
+    if (!hp) {
+        return false;
+    }
+    uint32_t fallback_perms = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC;
+    mctx->tlb_vpn[slot] = vpn;
+    mctx->tlb_host[slot] = hp;
+    mctx->tlb_phys[slot] = vpn << 12;
+    mctx->tlb_perm[slot] = fallback_perms;
     out_info->host_ptr = hp;
     out_info->phys_addr = vpn << 12;
-    out_info->perm_flags = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC;
+    out_info->perm_flags = fallback_perms;
     out_info->valid = true;
     return true;
+}
+
+static void csf_on_vulkend_fault(const vulkend_fault_info_t *fault, void *user_data) {
+    auto *mctx = static_cast<CsfMemCtx *>(user_data);
+    if (!fault || !mctx || !mctx->st || !mctx->st->inject_mmu_fault_fn) {
+        return;
+    }
+    if (fault->kind == VULKEND_FAULT_MMU_TRANSLATION ||
+        fault->kind == VULKEND_FAULT_MMU_PERMISSION) {
+        uint32_t access = (fault->access == 2u) ? CSFFW_PERM_WRITE : CSFFW_PERM_READ;
+        mctx->st->inject_mmu_fault_fn(fault->fault_va, access,
+                                      fault->kind == VULKEND_FAULT_MMU_PERMISSION,
+                                      mctx->st->inject_mmu_fault_user);
+    }
 }
 
 static size_t scan_shader_bytes(struct vulkend_mem *mem, uint64_t shader_va,
@@ -72,7 +124,7 @@ static size_t scan_shader_bytes(struct vulkend_mem *mem, uint64_t shader_va,
         uint64_t raw = 0;
         vulkend_mem_status_t st = vulkend_mem_read(mem, 0u, shader_va + i * 8ULL,
                                                    &raw, 8u, VULKEND_ACCESS_READ);
-        if (!st.ok) {
+        if (!st.ok || (raw == 0ULL && i >= max_reachable)) {
             break;
         }
         uint8_t bytes[8];
@@ -86,8 +138,8 @@ static size_t scan_shader_bytes(struct vulkend_mem *mem, uint64_t shader_va,
             int32_t off = static_cast<int32_t>((raw >> 8) & 0x07FFFFFFu);
             if (off & 0x04000000) off |= ~0x07FFFFFF;
             int64_t target = static_cast<int64_t>(i) + 1LL + static_cast<int64_t>(off);
-            if (target > static_cast<int64_t>(max_reachable) && target <= static_cast<int64_t>(kMaxInsns)) {
-                max_reachable = static_cast<size_t>(target);
+            if (target >= 0 && (target + 1LL) > static_cast<int64_t>(max_reachable) && (target + 1LL) <= static_cast<int64_t>(kMaxInsns)) {
+                max_reachable = static_cast<size_t>(target + 1LL);
             }
         }
 
@@ -109,8 +161,37 @@ static int csf_vulkend_hook_cb(void * /*user*/,
 
     const bool is_compute = (info->opcode == 0x04u || info->opcode == 0x2Cu);
     if (!is_compute) {
+        CsfMemCtx gfx_mctx(st);
+        vulkend_mem_ops_t gfx_mops{};
+        gfx_mops.lookup_page = csf_lookup_page;
+        struct vulkend_mem *gfx_mem = vulkend_mem_create(&gfx_mops, &gfx_mctx);
+        if (gfx_mem) {
+            vulkend_mem_set_fault_cb(gfx_mem, csf_on_vulkend_fault, &gfx_mctx);
+            if (info->opcode == 0x07u) { /* RUN_FRAGMENT */
+                uint64_t fbd_va = info->fbd_va ? info->fbd_va
+                                               : ((static_cast<uint64_t>(st->cshwif_regs[41]) << 32) | st->cshwif_regs[40]);
+                bool ok = vulkend_exec_csf_fragment_pass(gfx_mem, 0u, fbd_va);
+                if (g_debug_log.load(std::memory_order_relaxed) > 0) {
+                    std::fprintf(stderr, "[nterp_csf_bridge] RUN_FRAGMENT fbd=0x%llx ok=%d\n",
+                                 static_cast<unsigned long long>(fbd_va), ok ? 1 : 0);
+                }
+                vulkend_mem_destroy(gfx_mem);
+                if (ok) {
+                    g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
+                    return 0;
+                }
+                g_graphics_skipped.fetch_add(1u, std::memory_order_relaxed);
+                return 0;
+            }
+            vulkend_mem_destroy(gfx_mem);
+        }
+        if (g_debug_log.load(std::memory_order_relaxed) > 0) {
+            std::fprintf(stderr, "[nterp_csf_bridge] GFX_CMD opcode=0x%02x shader=0x%llx fbd=0x%llx\n",
+                         info->opcode, static_cast<unsigned long long>(dec->shader_va),
+                         static_cast<unsigned long long>(info->fbd_va));
+        }
         g_graphics_skipped.fetch_add(1u, std::memory_order_relaxed);
-        return -1;
+        return 0;
     }
 
     g_compute_dispatches.fetch_add(1u, std::memory_order_relaxed);
@@ -128,6 +209,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
         g_compute_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return -1;
     }
+    vulkend_mem_set_fault_cb(mem, csf_on_vulkend_fault, &mctx);
 
     std::vector<uint8_t> code;
     size_t code_bytes = scan_shader_bytes(mem, dec->shader_va, code);
@@ -169,9 +251,15 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     const uint64_t max_threads = g_max_threads.load(std::memory_order_relaxed);
     uint64_t total_threads = static_cast<uint64_t>(wgx) * wgy * wgz * lsx * lsy * lsz;
     if (max_threads > 0u && total_threads > max_threads) {
+        if (g_debug_log.load(std::memory_order_relaxed) > 0) {
+            std::fprintf(stderr, "[nterp_csf_bridge] BUDGET_SKIP shader=0x%llx threads=%llu max=%llu\n",
+                         static_cast<unsigned long long>(dec->shader_va),
+                         static_cast<unsigned long long>(total_threads),
+                         static_cast<unsigned long long>(max_threads));
+        }
         vulkend_mem_destroy(mem);
         g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
-        return -1;
+        return 0;
     }
 
     /* Unpack FAU uniform buffer from CSF r08..r15 using RUN_COMPUTE FAU Select [47:46]
@@ -255,7 +343,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                      fault_op_name);
         if (dbg_lvl >= 2) {
             std::fprintf(stderr, "  FAU(%u):", fau_word_count);
-            for (uint32_t fi = 0; fi < fau_word_count && fi < 16u; ++fi) {
+            for (uint32_t fi = 0; fi < fau_word_count && fi < 32u; ++fi) {
                 std::fprintf(stderr, " u%u=0x%08x", fi, fau_words[fi]);
             }
             std::fprintf(stderr, "\n");

@@ -242,6 +242,22 @@ void csffw_emu_set_va_translator(struct csffw_emu_state *st,
     st->translate_va_user = user_data;
 }
 
+void csffw_emu_set_page_lookup(struct csffw_emu_state *st,
+                               MaliCsfLookupPageFn fn,
+                               void *user_data) {
+    if (!st) return;
+    st->lookup_page_fn = fn;
+    st->lookup_page_user = user_data;
+}
+
+void csffw_emu_set_mmu_fault_injector(struct csffw_emu_state *st,
+                                      MaliCsfInjectMmuFaultFn fn,
+                                      void *user_data) {
+    if (!st) return;
+    st->inject_mmu_fault_fn = fn;
+    st->inject_mmu_fault_user = user_data;
+}
+
 void csffw_emu_set_gpu_run_hook(struct csffw_emu_state *st,
                                 MaliCsfGpuRunHookFn fn,
                                 void *user_data) {

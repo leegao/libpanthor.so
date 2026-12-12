@@ -88,6 +88,8 @@ struct vgpu_as_state {
 	uint64_t lockaddr;
 	uint64_t transcfg;
 	uint32_t status;
+	uint32_t faultstatus;
+	uint64_t faultaddress;
 };
 
 struct vgpu_cs_ring {
@@ -235,6 +237,43 @@ static void *vgpu_csf_translate_va_cb(uint64_t gpu_va, size_t len, void *user_da
 	return w.host_va;
 }
 
+static bool vgpu_csf_lookup_page_cb(uint64_t gpu_va, MaliCsfPageInfo *out_info, void *user_data)
+{
+	struct vgpu_csf_ctx *c = (struct vgpu_csf_ctx *)user_data;
+	struct panthor_lpae_walk_result w;
+	if (!c || !out_info || !panthor_vgpu_translate_as(c->vgpu, c->as_nr, gpu_va & ~0xFFFULL, &w))
+		return false;
+	/* ARMv8 Stage-1 LPAE attributes: AP[2] (bit 7) = 1 -> read-only; UXN (bit 54) = 1 -> non-exec. */
+	uint32_t perms = CSFFW_PERM_READ;
+	if ((w.raw_pte & (1ULL << 7)) == 0)
+		perms |= CSFFW_PERM_WRITE;
+	if ((w.raw_pte & (1ULL << 54)) == 0)
+		perms |= CSFFW_PERM_EXEC;
+	out_info->host_ptr = w.host_va;
+	out_info->phys_addr = w.gpa;
+	out_info->perm_flags = perms;
+	out_info->valid = true;
+	return true;
+}
+
+static void vgpu_csf_inject_mmu_fault_cb(uint64_t fault_va, uint32_t access_flags,
+					 bool is_permission_fault, void *user_data)
+{
+	struct vgpu_csf_ctx *c = (struct vgpu_csf_ctx *)user_data;
+	if (!c || !c->vgpu || c->as_nr >= 16U)
+		return;
+	/* Record fault status (0xC3 = permission fault, 0xC1 = translation fault) and address. */
+	uint32_t fault_code = is_permission_fault ? 0xC3U : 0xC1U;
+	uint32_t access_type = (access_flags & CSFFW_PERM_WRITE) ? 3U :
+	                       ((access_flags & CSFFW_PERM_EXEC) ? 1U : 2U);
+	uint32_t status = (access_type << 8) | fault_code;
+	pthread_mutex_lock(&c->vgpu->lock);
+	c->vgpu->as[c->as_nr].faultstatus = status;
+	c->vgpu->as[c->as_nr].faultaddress = fault_va;
+	raise_irq_unlocked(c->vgpu, PANTHOR_IRQ_MMU, (1U << c->as_nr));
+	pthread_mutex_unlock(&c->vgpu->lock);
+}
+
 static void vgpu_csf_gpu_run_hook(struct csffw_emu_state *st,
 				  const MaliCsfGpuRunInfo *info,
 				  void *user_data)
@@ -344,6 +383,8 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				uint64_t prev_syncs = emu->stats.sync_ops;
 				uint64_t prev_faults = emu->stats.fault_ops;
 				csffw_emu_set_va_translator(emu, vgpu_csf_translate_va_cb, &ctx);
+				csffw_emu_set_page_lookup(emu, vgpu_csf_lookup_page_cb, &ctx);
+				csffw_emu_set_mmu_fault_injector(emu, vgpu_csf_inject_mmu_fault_cb, &ctx);
 				csffw_emu_set_gpu_run_hook(emu, vgpu_csf_gpu_run_hook, &ctx);
 				emu->trace_enabled = (mali_emu_log_get_level() >= MALI_EMU_LOG_VERBOSE ||
 						      getenv("PANTHOR_EMU_CSF_TRACE") != NULL);

@@ -1027,14 +1027,16 @@ int valhall_exec_on_gpu_run(const struct csffw_emu_state *st,
 	vk_fn = g_vulkend_hook_fn;
 	vk_user = g_vulkend_hook_user;
 	pthread_mutex_unlock(&g_vexec_lock);
-	if (vk_fn && vk_fn(vk_user, st, info, &dec) == 0) {
+	if (vk_fn) {
+		int vrc = vk_fn(vk_user, st, info, &dec);
 		pthread_mutex_lock(&g_vexec_lock);
 		g_vexec_stats.dispatches_decoded++;
-		g_vexec_stats.vulkend_runs++;
+		if (vrc == 0)
+			g_vexec_stats.vulkend_runs++;
 		pthread_mutex_unlock(&g_vexec_lock);
 		if (out_decoded)
 			*out_decoded = dec;
-		return 0;
+		return vrc;
 	}
 
 	bool is_compute = (info->opcode == 0x04U || info->opcode == 0x09U);

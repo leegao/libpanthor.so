@@ -8,6 +8,7 @@
 #include "vulkend/vulkend_format_tile.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -27,6 +28,58 @@ static uint64_t read_u64_le(const uint8_t *p) noexcept {
     uint64_t v = 0;
     std::memcpy(&v, p, sizeof(v));
     return v;
+}
+
+static float bits_to_f32(uint32_t bits) noexcept {
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4u);
+    return f;
+}
+
+static uint32_t f32_to_bits(float f) noexcept {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, 4u);
+    return bits;
+}
+
+static float f16_to_f32(uint16_t h) noexcept {
+    uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            float v = static_cast<float>(mant) / 1024.0f * (1.0f / 16384.0f);
+            bits = f32_to_bits(sign ? -v : v);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    return bits_to_f32(bits);
+}
+
+static uint16_t f32_to_f16(float f) noexcept {
+    uint32_t bits = f32_to_bits(f);
+    uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+    int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp == 128) {
+        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    }
+    if (exp > 15) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    if (exp < -14) {
+        if (exp < -24) return sign;
+        mant |= 0x800000u;
+        uint32_t shift = static_cast<uint32_t>(-14 - exp + 13);
+        return static_cast<uint16_t>(sign | (mant >> shift));
+    }
+    return static_cast<uint16_t>(sign | ((exp + 15) << 10) | ((mant + 0x1000u) >> 13));
 }
 
 static uint32_t apply_int_swz32(uint32_t v, uint8_t swz, bool is_signed) noexcept {
@@ -103,6 +156,22 @@ static bool eval_icmp(uint32_t a, uint32_t b, uint8_t cmpf, bool is_signed) noex
     }
 }
 
+static bool eval_fcmp(uint32_t a_bits, uint32_t b_bits, uint8_t cmpf) noexcept {
+    float a = bits_to_f32(a_bits);
+    float b = bits_to_f32(b_bits);
+    switch (cmpf & 7u) {
+        case 0: return a == b;
+        case 1: return a > b;
+        case 2: return a >= b;
+        case 3: return a != b;
+        case 4: return a < b;
+        case 5: return a <= b;
+        case 6: return (a == b) || (a < b) || (a > b); /* ordered */
+        case 7: return std::isnan(a) || std::isnan(b); /* unordered */
+        default: return false;
+    }
+}
+
 static size_t mem_width_bytes(const char *variant) noexcept {
     if (!variant || !variant[0]) return 4u;
     if (str_contains(variant, "i128") || str_contains(variant, "128")) return 16u;
@@ -139,10 +208,8 @@ static uint64_t resolve_srt_buffer_va(const vulkend_dispatch_ctx_t *dispatch,
         }
     } else {
         /* Mali CSF v10+ Resource Table Descriptor: 16 bytes (Address in bits [55:0]),
-         * Buffer Descriptor: 32 bytes (Type/flags in word 0, Size in word 1, Address in words 2..3). */
-        /* Valhall table 62 (0x3E) is a 1-level direct RTD lookup: entry_idx indexes
-         * the 16-byte Resource Table Descriptor array directly and returns rtd[entry_idx].Address.
-         * Tables 0..59 perform 2-level lookup: rtd[table_idx].Address -> 32-byte Buffer[entry_idx]. */
+         * Buffer Descriptor: 32 bytes (Type/flags in word 0, Size in word 1, Address in words 2..3).
+         * Table 62 (0x3E) is a 1-level direct RTD lookup; tables 0..59 are 2-level. */
         uint64_t rtd = 0;
         uint32_t rtd_idx = (table_idx == 62u) ? entry_idx : table_idx;
         uint64_t rtd_va = (dispatch->srt_va & ~0x3FULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
@@ -220,35 +287,463 @@ static uint32_t clper_inactive_val(uint8_t mode) noexcept {
     }
 }
 
-static uint8_t f32_to_unorm8(uint32_t bits) noexcept {
-    float f = 0.0f;
-    std::memcpy(&f, &bits, 4u);
+static uint32_t quantize_unorm(float f, uint32_t bits) noexcept {
+    uint32_t max_v = (1u << bits) - 1u;
     if (!(f > 0.0f)) return 0u;
-    if (f >= 1.0f) return 255u;
-    return static_cast<uint8_t>(f * 255.0f + 0.5f);
+    if (f >= 1.0f) return max_v;
+    return static_cast<uint32_t>(f * static_cast<float>(max_v) + 0.5f);
 }
 
-static uint8_t f32_to_snorm8(uint32_t bits) noexcept {
-    float f = 0.0f;
-    std::memcpy(&f, &bits, 4u);
-    if (f <= -1.0f) return static_cast<uint8_t>(static_cast<int8_t>(-127));
-    if (f >= 1.0f) return static_cast<uint8_t>(static_cast<int8_t>(127));
-    int32_t v = static_cast<int32_t>(f * 127.0f + (f >= 0.0f ? 0.5f : -0.5f));
-    return static_cast<uint8_t>(static_cast<int8_t>(v));
+static int32_t quantize_snorm(float f, uint32_t bits) noexcept {
+    int32_t max_v = static_cast<int32_t>((1u << (bits - 1u)) - 1u);
+    if (f <= -1.0f) return -max_v;
+    if (f >= 1.0f) return max_v;
+    return static_cast<int32_t>(f * static_cast<float>(max_v) + (f >= 0.0f ? 0.5f : -0.5f));
 }
 
-static uint32_t unorm8_to_f32(uint8_t v) noexcept {
-    float f = static_cast<float>(v) / 255.0f;
-    uint32_t bits = 0;
-    std::memcpy(&bits, &f, 4u);
-    return bits;
+static float unorm_to_f32(uint32_t v, uint32_t bits) noexcept {
+    uint32_t max_v = (1u << bits) - 1u;
+    return static_cast<float>(v & max_v) / static_cast<float>(max_v);
 }
 
-static bool resolve_lea_tex_addr(const vulkend_dispatch_ctx_t *dispatch,
-                                 uint32_t tbl, uint32_t idx,
-                                 uint32_t x, uint32_t y, uint32_t z,
-                                 uint64_t *out_va, uint32_t *out_cvt) noexcept {
-    if (!dispatch || !dispatch->mem || dispatch->srt_va == 0) return false;
+static float snorm_to_f32(int32_t v, uint32_t bits) noexcept {
+    int32_t max_v = static_cast<int32_t>((1u << (bits - 1u)) - 1u);
+    float f = static_cast<float>(v) / static_cast<float>(max_v);
+    if (f < -1.0f) f = -1.0f;
+    if (f > 1.0f) f = 1.0f;
+    return f;
+}
+
+/**
+ * Decodes a pixel from raw memory bytes into 4 logical RGBA 32-bit values
+ * (float bits for UNORM/SNORM/SFLOAT formats, or uint32/int32 for integer formats),
+ * applying the 12-bit Mali channel swizzle encoded in fmt22[11:0].
+ */
+static void unpack_mali_pixel(uint32_t fmt22, const uint8_t *in_buf, uint32_t bpp,
+                              uint32_t out_rgba[4], bool *out_is_float) noexcept {
+    uint32_t code = (fmt22 >> 12) & 0xFFu;
+    vulkend_format_info_t fi{};
+    bool known = (vulkend_lookup_mali_format(static_cast<uint16_t>(code), false, &fi) == VULKEND_FAULT_NONE);
+
+    uint32_t raw_ch[4] = {0u, 0u, 0u, 0x3F800000u};
+    bool is_float = true;
+
+    if (!known) {
+        is_float = false;
+        uint32_t nwords = std::min<uint32_t>(4u, (bpp + 3u) / 4u);
+        for (uint32_t r = 0; r < nwords; ++r) {
+            uint32_t w = 0;
+            size_t chunk = std::min<size_t>(4u, bpp - r * 4u);
+            std::memcpy(&w, in_buf + r * 4u, chunk);
+            raw_ch[r] = w;
+        }
+    } else {
+        switch (fi.vk_format) {
+            case VK_FORMAT_R8_UNORM:
+            case VK_FORMAT_R8G8_UNORM:
+            case VK_FORMAT_R8G8B8_UNORM:
+            case VK_FORMAT_R8G8B8A8_UNORM: {
+                uint32_t nc = fi.bytes_per_block;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c)
+                    raw_ch[c] = f32_to_bits(unorm_to_f32(in_buf[c], 8u));
+                break;
+            }
+            case VK_FORMAT_R8_SNORM:
+            case VK_FORMAT_R8G8_SNORM:
+            case VK_FORMAT_R8G8B8_SNORM:
+            case VK_FORMAT_R8G8B8A8_SNORM: {
+                uint32_t nc = fi.bytes_per_block;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c)
+                    raw_ch[c] = f32_to_bits(snorm_to_f32(static_cast<int8_t>(in_buf[c]), 8u));
+                break;
+            }
+            case VK_FORMAT_R8_UINT:
+            case VK_FORMAT_R8G8_UINT:
+            case VK_FORMAT_R8G8B8_UINT:
+            case VK_FORMAT_R8G8B8A8_UINT: {
+                is_float = false;
+                raw_ch[3] = 1u;
+                uint32_t nc = fi.bytes_per_block;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c) raw_ch[c] = in_buf[c];
+                break;
+            }
+            case VK_FORMAT_R8_SINT:
+            case VK_FORMAT_R8G8_SINT:
+            case VK_FORMAT_R8G8B8_SINT:
+            case VK_FORMAT_R8G8B8A8_SINT: {
+                is_float = false;
+                raw_ch[3] = 1u;
+                uint32_t nc = fi.bytes_per_block;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c)
+                    raw_ch[c] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(in_buf[c])));
+                break;
+            }
+            case VK_FORMAT_R16_UNORM:
+            case VK_FORMAT_R16G16_UNORM:
+            case VK_FORMAT_R16G16B16_UNORM:
+            case VK_FORMAT_R16G16B16A16_UNORM: {
+                uint32_t nc = fi.bytes_per_block / 2u;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                    uint16_t v = 0;
+                    std::memcpy(&v, in_buf + c * 2u, 2u);
+                    raw_ch[c] = f32_to_bits(unorm_to_f32(v, 16u));
+                }
+                break;
+            }
+            case VK_FORMAT_R16_SNORM:
+            case VK_FORMAT_R16G16_SNORM:
+            case VK_FORMAT_R16G16B16_SNORM:
+            case VK_FORMAT_R16G16B16A16_SNORM: {
+                uint32_t nc = fi.bytes_per_block / 2u;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                    int16_t v = 0;
+                    std::memcpy(&v, in_buf + c * 2u, 2u);
+                    raw_ch[c] = f32_to_bits(snorm_to_f32(v, 16u));
+                }
+                break;
+            }
+            case VK_FORMAT_R16_UINT:
+            case VK_FORMAT_R16G16_UINT:
+            case VK_FORMAT_R16G16B16_UINT:
+            case VK_FORMAT_R16G16B16A16_UINT: {
+                is_float = false;
+                raw_ch[3] = 1u;
+                uint32_t nc = fi.bytes_per_block / 2u;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                    uint16_t v = 0;
+                    std::memcpy(&v, in_buf + c * 2u, 2u);
+                    raw_ch[c] = v;
+                }
+                break;
+            }
+            case VK_FORMAT_R16_SINT:
+            case VK_FORMAT_R16G16_SINT:
+            case VK_FORMAT_R16G16B16_SINT:
+            case VK_FORMAT_R16G16B16A16_SINT: {
+                is_float = false;
+                raw_ch[3] = 1u;
+                uint32_t nc = fi.bytes_per_block / 2u;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                    int16_t v = 0;
+                    std::memcpy(&v, in_buf + c * 2u, 2u);
+                    raw_ch[c] = static_cast<uint32_t>(static_cast<int32_t>(v));
+                }
+                break;
+            }
+            case VK_FORMAT_R16_SFLOAT:
+            case VK_FORMAT_R16G16_SFLOAT:
+            case VK_FORMAT_R16G16B16_SFLOAT:
+            case VK_FORMAT_R16G16B16A16_SFLOAT: {
+                uint32_t nc = fi.bytes_per_block / 2u;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                    uint16_t v = 0;
+                    std::memcpy(&v, in_buf + c * 2u, 2u);
+                    raw_ch[c] = f32_to_bits(f16_to_f32(v));
+                }
+                break;
+            }
+            case VK_FORMAT_R32_SFLOAT:
+            case VK_FORMAT_R32G32_SFLOAT:
+            case VK_FORMAT_R32G32B32_SFLOAT:
+            case VK_FORMAT_R32G32B32A32_SFLOAT: {
+                uint32_t nc = fi.bytes_per_block / 4u;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                    std::memcpy(&raw_ch[c], in_buf + c * 4u, 4u);
+                }
+                break;
+            }
+            case VK_FORMAT_R32_UINT:
+            case VK_FORMAT_R32G32_UINT:
+            case VK_FORMAT_R32G32B32_UINT:
+            case VK_FORMAT_R32G32B32A32_UINT:
+            case VK_FORMAT_R32_SINT:
+            case VK_FORMAT_R32G32_SINT:
+            case VK_FORMAT_R32G32B32_SINT:
+            case VK_FORMAT_R32G32B32A32_SINT: {
+                is_float = false;
+                raw_ch[3] = 1u;
+                uint32_t nc = fi.bytes_per_block / 4u;
+                for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                    std::memcpy(&raw_ch[c], in_buf + c * 4u, 4u);
+                }
+                break;
+            }
+            case VK_FORMAT_R5G6B5_UNORM_PACK16: {
+                uint16_t p = 0;
+                std::memcpy(&p, in_buf, 2u);
+                raw_ch[0] = f32_to_bits(unorm_to_f32((p >> 0) & 0x1Fu, 5u));
+                raw_ch[1] = f32_to_bits(unorm_to_f32((p >> 5) & 0x3Fu, 6u));
+                raw_ch[2] = f32_to_bits(unorm_to_f32((p >> 11) & 0x1Fu, 5u));
+                raw_ch[3] = 0x3F800000u;
+                break;
+            }
+            case VK_FORMAT_R5G5B5A1_UNORM_PACK16: {
+                uint16_t p = 0;
+                std::memcpy(&p, in_buf, 2u);
+                raw_ch[0] = f32_to_bits(unorm_to_f32((p >> 0) & 0x1Fu, 5u));
+                raw_ch[1] = f32_to_bits(unorm_to_f32((p >> 5) & 0x1Fu, 5u));
+                raw_ch[2] = f32_to_bits(unorm_to_f32((p >> 10) & 0x1Fu, 5u));
+                raw_ch[3] = f32_to_bits(unorm_to_f32((p >> 15) & 0x1u, 1u));
+                break;
+            }
+            case VK_FORMAT_A1R5G5B5_UNORM_PACK16: {
+                /* Mali A1_BGR5_UNORM (code 66): bit 0 = A1, bits [5:1] = ch0, [10:6] = ch1, [15:11] = ch2 */
+                uint16_t p = 0;
+                std::memcpy(&p, in_buf, 2u);
+                raw_ch[3] = f32_to_bits(unorm_to_f32((p >> 0) & 0x1u, 1u));
+                raw_ch[0] = f32_to_bits(unorm_to_f32((p >> 1) & 0x1Fu, 5u));
+                raw_ch[1] = f32_to_bits(unorm_to_f32((p >> 6) & 0x1Fu, 5u));
+                raw_ch[2] = f32_to_bits(unorm_to_f32((p >> 11) & 0x1Fu, 5u));
+                break;
+            }
+            case VK_FORMAT_R4G4B4A4_UNORM_PACK16: {
+                uint16_t p = 0;
+                std::memcpy(&p, in_buf, 2u);
+                raw_ch[0] = f32_to_bits(unorm_to_f32((p >> 0) & 0xFu, 4u));
+                raw_ch[1] = f32_to_bits(unorm_to_f32((p >> 4) & 0xFu, 4u));
+                raw_ch[2] = f32_to_bits(unorm_to_f32((p >> 8) & 0xFu, 4u));
+                raw_ch[3] = f32_to_bits(unorm_to_f32((p >> 12) & 0xFu, 4u));
+                break;
+            }
+            case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            case VK_FORMAT_A2R10G10B10_UNORM_PACK32: {
+                uint32_t p = 0;
+                std::memcpy(&p, in_buf, 4u);
+                raw_ch[0] = f32_to_bits(unorm_to_f32((p >> 0) & 0x3FFu, 10u));
+                raw_ch[1] = f32_to_bits(unorm_to_f32((p >> 10) & 0x3FFu, 10u));
+                raw_ch[2] = f32_to_bits(unorm_to_f32((p >> 20) & 0x3FFu, 10u));
+                raw_ch[3] = f32_to_bits(unorm_to_f32((p >> 30) & 0x3u, 2u));
+                break;
+            }
+            case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+            case VK_FORMAT_A2R10G10B10_UINT_PACK32: {
+                is_float = false;
+                uint32_t p = 0;
+                std::memcpy(&p, in_buf, 4u);
+                raw_ch[0] = (p >> 0) & 0x3FFu;
+                raw_ch[1] = (p >> 10) & 0x3FFu;
+                raw_ch[2] = (p >> 20) & 0x3FFu;
+                raw_ch[3] = (p >> 30) & 0x3u;
+                break;
+            }
+            default: {
+                is_float = false;
+                uint32_t nwords = std::min<uint32_t>(4u, (bpp + 3u) / 4u);
+                for (uint32_t r = 0; r < nwords; ++r) {
+                    uint32_t w = 0;
+                    size_t chunk = std::min<size_t>(4u, bpp - r * 4u);
+                    std::memcpy(&w, in_buf + r * 4u, chunk);
+                    raw_ch[r] = w;
+                }
+                break;
+            }
+        }
+    }
+
+    for (uint32_t c = 0; c < 4u; ++c) out_rgba[c] = raw_ch[c];
+    if (out_is_float) *out_is_float = is_float;
+}
+
+/**
+ * Packs 4 logical RGBA 32-bit register values into raw memory bytes according to
+ * the Mali pixel format code and swizzle in fmt22.
+ */
+static void pack_mali_pixel(uint32_t fmt22, uint32_t reg_fmt, const uint32_t in_rgba[4],
+                            uint32_t bpp, uint8_t out_buf[16]) noexcept {
+    std::memset(out_buf, 0, 16u);
+    uint32_t code = (fmt22 >> 12) & 0xFFu;
+    vulkend_format_info_t fi{};
+    bool known = (vulkend_lookup_mali_format(static_cast<uint16_t>(code), false, &fi) == VULKEND_FAULT_NONE);
+
+    uint32_t ch[4] = {in_rgba[0], in_rgba[1], in_rgba[2], in_rgba[3]};
+
+    auto as_f32 = [&](uint32_t idx) noexcept -> float {
+        if (reg_fmt == 4u) return static_cast<float>(static_cast<int32_t>(ch[idx]));
+        if (reg_fmt == 6u) return static_cast<float>(ch[idx]);
+        return bits_to_f32(ch[idx]);
+    };
+
+    if (!known) {
+        uint32_t nregs = std::min<uint32_t>(4u, (bpp + 3u) / 4u);
+        for (uint32_t r = 0; r < nregs; ++r) std::memcpy(out_buf + r * 4u, &ch[r], 4u);
+        return;
+    }
+
+    switch (fi.vk_format) {
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8B8_UNORM:
+        case VK_FORMAT_R8G8B8A8_UNORM: {
+            uint32_t nc = fi.bytes_per_block;
+            for (uint32_t c = 0; c < nc && c < 4u; ++c)
+                out_buf[c] = static_cast<uint8_t>(quantize_unorm(as_f32(c), 8u));
+            break;
+        }
+        case VK_FORMAT_R8_SNORM:
+        case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R8G8B8_SNORM:
+        case VK_FORMAT_R8G8B8A8_SNORM: {
+            uint32_t nc = fi.bytes_per_block;
+            for (uint32_t c = 0; c < nc && c < 4u; ++c)
+                out_buf[c] = static_cast<uint8_t>(static_cast<int8_t>(quantize_snorm(as_f32(c), 8u)));
+            break;
+        }
+        case VK_FORMAT_R8_UINT:
+        case VK_FORMAT_R8G8_UINT:
+        case VK_FORMAT_R8G8B8_UINT:
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT: {
+            uint32_t nc = fi.bytes_per_block;
+            for (uint32_t c = 0; c < nc && c < 4u; ++c)
+                out_buf[c] = static_cast<uint8_t>(ch[c] & 0xFFu);
+            break;
+        }
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16B16_UNORM:
+        case VK_FORMAT_R16G16B16A16_UNORM: {
+            uint32_t nc = fi.bytes_per_block / 2u;
+            for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                uint16_t v = static_cast<uint16_t>(quantize_unorm(as_f32(c), 16u));
+                std::memcpy(out_buf + c * 2u, &v, 2u);
+            }
+            break;
+        }
+        case VK_FORMAT_R16_SNORM:
+        case VK_FORMAT_R16G16_SNORM:
+        case VK_FORMAT_R16G16B16_SNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM: {
+            uint32_t nc = fi.bytes_per_block / 2u;
+            for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                int16_t v = static_cast<int16_t>(quantize_snorm(as_f32(c), 16u));
+                std::memcpy(out_buf + c * 2u, &v, 2u);
+            }
+            break;
+        }
+        case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R16G16B16_UINT:
+        case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT: {
+            uint32_t nc = fi.bytes_per_block / 2u;
+            for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                uint16_t v = static_cast<uint16_t>(ch[c] & 0xFFFFu);
+                std::memcpy(out_buf + c * 2u, &v, 2u);
+            }
+            break;
+        }
+        case VK_FORMAT_R16_SFLOAT:
+        case VK_FORMAT_R16G16_SFLOAT:
+        case VK_FORMAT_R16G16B16_SFLOAT:
+        case VK_FORMAT_R16G16B16A16_SFLOAT: {
+            uint32_t nc = fi.bytes_per_block / 2u;
+            for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                uint16_t v = f32_to_f16(as_f32(c));
+                std::memcpy(out_buf + c * 2u, &v, 2u);
+            }
+            break;
+        }
+        case VK_FORMAT_R32_SFLOAT:
+        case VK_FORMAT_R32G32_SFLOAT:
+        case VK_FORMAT_R32G32B32_SFLOAT:
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32B32_UINT:
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT: {
+            uint32_t nc = fi.bytes_per_block / 4u;
+            for (uint32_t c = 0; c < nc && c < 4u; ++c) {
+                std::memcpy(out_buf + c * 4u, &ch[c], 4u);
+            }
+            break;
+        }
+        case VK_FORMAT_R5G6B5_UNORM_PACK16: {
+            uint16_t p = static_cast<uint16_t>(
+                (quantize_unorm(as_f32(0), 5u) << 0) |
+                (quantize_unorm(as_f32(1), 6u) << 5) |
+                (quantize_unorm(as_f32(2), 5u) << 11));
+            std::memcpy(out_buf, &p, 2u);
+            break;
+        }
+        case VK_FORMAT_R5G5B5A1_UNORM_PACK16: {
+            uint16_t p = static_cast<uint16_t>(
+                (quantize_unorm(as_f32(0), 5u) << 0) |
+                (quantize_unorm(as_f32(1), 5u) << 5) |
+                (quantize_unorm(as_f32(2), 5u) << 10) |
+                (quantize_unorm(as_f32(3), 1u) << 15));
+            std::memcpy(out_buf, &p, 2u);
+            break;
+        }
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: {
+            uint16_t p = static_cast<uint16_t>(
+                (quantize_unorm(as_f32(3), 1u) << 0) |
+                (quantize_unorm(as_f32(0), 5u) << 1) |
+                (quantize_unorm(as_f32(1), 5u) << 6) |
+                (quantize_unorm(as_f32(2), 5u) << 11));
+            std::memcpy(out_buf, &p, 2u);
+            break;
+        }
+        case VK_FORMAT_R4G4B4A4_UNORM_PACK16: {
+            uint16_t p = static_cast<uint16_t>(
+                (quantize_unorm(as_f32(0), 4u) << 0) |
+                (quantize_unorm(as_f32(1), 4u) << 4) |
+                (quantize_unorm(as_f32(2), 4u) << 8) |
+                (quantize_unorm(as_f32(3), 4u) << 12));
+            std::memcpy(out_buf, &p, 2u);
+            break;
+        }
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32: {
+            uint32_t p = (quantize_unorm(as_f32(0), 10u) << 0) |
+                         (quantize_unorm(as_f32(1), 10u) << 10) |
+                         (quantize_unorm(as_f32(2), 10u) << 20) |
+                         (quantize_unorm(as_f32(3), 2u) << 30);
+            std::memcpy(out_buf, &p, 4u);
+            break;
+        }
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+        case VK_FORMAT_A2R10G10B10_UINT_PACK32: {
+            uint32_t p = ((ch[0] & 0x3FFu) << 0) |
+                         ((ch[1] & 0x3FFu) << 10) |
+                         ((ch[2] & 0x3FFu) << 20) |
+                         ((ch[3] & 0x3u) << 30);
+            std::memcpy(out_buf, &p, 4u);
+            break;
+        }
+        default: {
+            uint32_t nregs = std::min<uint32_t>(4u, (bpp + 3u) / 4u);
+            for (uint32_t r = 0; r < nregs; ++r) std::memcpy(out_buf + r * 4u, &ch[r], 4u);
+            break;
+        }
+    }
+}
+
+struct TexSurfaceInfo {
+    uint32_t fmt22 = 0;
+    uint32_t width = 1;
+    uint32_t height = 1;
+    uint32_t max_z = 1;
+    uint32_t clump_ord = 0;
+    uint32_t bpp = 4;
+    uint64_t plane_ptr = 0;
+    uint32_t row_stride = 0;
+    uint32_t slice_stride = 0;
+};
+
+static bool read_tex_surface_info(const vulkend_dispatch_ctx_t *dispatch,
+                                  uint32_t tbl, uint32_t idx,
+                                  TexSurfaceInfo *out) noexcept {
+    if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
     uint64_t rtd = 0;
     uint32_t rtd_idx = (tbl == 62u) ? idx : tbl;
     uint64_t rtd_va = (dispatch->srt_va & ~0x3FULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
@@ -261,48 +756,299 @@ static bool resolve_lea_tex_addr(const vulkend_dispatch_ctx_t *dispatch,
     if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr, tex_va, tex, 32u, VULKEND_ACCESS_READ).ok) {
         return false;
     }
-    uint32_t fmt22 = (tex[0] >> 10) & 0x3FFFFFu;
-    uint32_t width = (tex[1] & 0xFFFFu) + 1u;
-    uint32_t height = ((tex[1] >> 16) & 0xFFFFu) + 1u;
+    out->fmt22 = (tex[0] >> 10) & 0x3FFFFFu;
+    out->width = (tex[1] & 0xFFFFu) + 1u;
+    out->height = ((tex[1] >> 16) & 0xFFFFu) + 1u;
     uint64_t surfaces_va = (static_cast<uint64_t>(tex[5]) << 32) | static_cast<uint64_t>(tex[4]);
     uint32_t array_size = (tex[6] & 0xFFFFu) + 1u;
     uint32_t depth = (tex[7] & 0xFFFFu) + 1u;
-    uint32_t max_z = std::max(array_size, depth);
+    out->max_z = std::max(array_size, depth);
 
     uint32_t plane[8] = {};
     if (surfaces_va == 0 ||
         !vulkend_mem_read(dispatch->mem, dispatch->as_nr, surfaces_va, plane, 32u, VULKEND_ACCESS_READ).ok) {
         return false;
     }
-    uint32_t clump_ord = (plane[0] >> 8) & 0xFu;
+    out->clump_ord = (plane[0] >> 8) & 0xFu;
     uint32_t clump_fmt = (plane[0] >> 24) & 0xFFu;
-    uint32_t bpp = clump_format_bpp(clump_fmt);
-    uint64_t plane_ptr = (static_cast<uint64_t>(plane[3]) << 32) | static_cast<uint64_t>(plane[2]);
-    uint32_t row_stride = plane[4];
-    uint32_t slice_stride = plane[6];
+    out->bpp = clump_format_bpp(clump_fmt);
+    out->plane_ptr = (static_cast<uint64_t>(plane[3]) << 32) | static_cast<uint64_t>(plane[2]);
+    out->row_stride = plane[4];
+    out->slice_stride = plane[6];
+    return true;
+}
 
-    if (out_cvt) *out_cvt = fmt22 | ((bpp & 0xFFu) << 24);
-    if (plane_ptr == 0 || x >= width || y >= height || z >= max_z) {
-        if (out_va) *out_va = 0;
-        return true;
-    }
-    uint64_t addr = 0;
-    if (clump_ord == 1u) {
+static uint64_t calc_texel_va(const TexSurfaceInfo &si, uint32_t x, uint32_t y, uint32_t z) noexcept {
+    if (si.plane_ptr == 0 || x >= si.width || y >= si.height || z >= si.max_z) return 0ULL;
+    if (si.clump_ord == 1u) {
         uint32_t tx = x >> 4;
         uint32_t ty = y >> 4;
         uint32_t u_idx = morton_16x16_idx(x & 15u, y & 15u);
-        uint32_t t_stride = (row_stride > 0u) ? row_stride : ((width + 15u) / 16u) * 256u * bpp;
-        addr = plane_ptr + static_cast<uint64_t>(z) * slice_stride +
+        uint32_t t_stride = (si.row_stride > 0u) ? si.row_stride : ((si.width + 15u) / 16u) * 256u * si.bpp;
+        return si.plane_ptr + static_cast<uint64_t>(z) * si.slice_stride +
                static_cast<uint64_t>(ty) * t_stride +
-               static_cast<uint64_t>(tx) * 256ULL * bpp +
-               static_cast<uint64_t>(u_idx) * bpp;
-    } else {
-        uint32_t r_stride = (row_stride > 0u) ? row_stride : width * bpp;
-        addr = plane_ptr + static_cast<uint64_t>(z) * slice_stride +
-               static_cast<uint64_t>(y) * r_stride +
-               static_cast<uint64_t>(x) * bpp;
+               static_cast<uint64_t>(tx) * 256ULL * si.bpp +
+               static_cast<uint64_t>(u_idx) * si.bpp;
     }
-    if (out_va) *out_va = addr;
+    uint32_t r_stride = (si.row_stride > 0u) ? si.row_stride : si.width * si.bpp;
+    return si.plane_ptr + static_cast<uint64_t>(z) * si.slice_stride +
+           static_cast<uint64_t>(y) * r_stride +
+           static_cast<uint64_t>(x) * si.bpp;
+}
+
+static bool resolve_lea_tex_addr(const vulkend_dispatch_ctx_t *dispatch,
+                                 uint32_t tbl, uint32_t idx,
+                                 uint32_t x, uint32_t y, uint32_t z,
+                                 uint64_t *out_va, uint32_t *out_cvt) noexcept {
+    TexSurfaceInfo si{};
+    if (!read_tex_surface_info(dispatch, tbl, idx, &si)) return false;
+    if (out_cvt) *out_cvt = si.fmt22 | ((si.bpp & 0xFFu) << 24);
+    if (out_va) *out_va = calc_texel_va(si, x, y, z);
+    return true;
+}
+
+/**
+ * Decodes a Valhall texture handle (from TEX_FETCH / TEX_SINGLE / TEX_GATHER src0)
+ * into (table_idx, entry_idx) in the Shader Resource Table.
+ */
+static void decode_tex_handle(uint64_t handle, bool wide_indices,
+                              uint32_t *out_tbl, uint32_t *out_idx) noexcept {
+    uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
+    if (wide_indices) {
+        *out_tbl = (lo >> 24) & 0x3Fu;
+        *out_idx = lo & 0xFFFFFFu;
+    } else {
+        /* Mali Valhall v10+ non-wide 32-bit image handle:
+         * bits [31:27] = texture table (5 bits), bits [26:16] = texture index (11 bits);
+         * bits [15:11] = sampler table (5 bits), bits [10:0]  = sampler index (11 bits). */
+        *out_tbl = (lo >> 27) & 0x1Fu;
+        *out_idx = (lo >> 16) & 0x7FFu;
+    }
+}
+
+struct SamplerInfo {
+    uint32_t wrap_s = 9u; /* Clamp to Edge */
+    uint32_t wrap_t = 9u;
+    uint32_t wrap_r = 9u;
+    bool normalized = true;
+    bool min_nearest = true;
+    bool mag_nearest = true;
+    uint32_t border_rgba[4] = {0u, 0u, 0u, 0x3F800000u};
+};
+
+static bool read_sampler_info(const vulkend_dispatch_ctx_t *dispatch,
+                              uint64_t handle, bool wide_indices,
+                              SamplerInfo *out) noexcept {
+    if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
+    uint32_t tbl = 0, idx = 0;
+    if (wide_indices) {
+        uint32_t hi = static_cast<uint32_t>(handle >> 32);
+        tbl = (hi >> 24) & 0x3Fu;
+        idx = hi & 0xFFFFFFu;
+    } else {
+        uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFu);
+        tbl = (lo >> 11) & 0x1Fu;
+        idx = lo & 0x7FFu;
+    }
+    uint64_t rtd_entry[2] = {};
+    if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr,
+                          dispatch->srt_va + static_cast<uint64_t>(tbl) * 16ULL,
+                          rtd_entry, sizeof(rtd_entry), VULKEND_ACCESS_READ).ok) {
+        return false;
+    }
+    uint64_t table_va = rtd_entry[0] & ~0x3FULL;
+    if (table_va == 0) return false;
+    uint32_t smp[8] = {};
+    if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr,
+                          table_va + static_cast<uint64_t>(idx) * 32ULL,
+                          smp, sizeof(smp), VULKEND_ACCESS_READ).ok) {
+        return false;
+    }
+    out->wrap_r = (smp[0] >> 8) & 0xFu;
+    out->wrap_t = (smp[0] >> 12) & 0xFu;
+    out->wrap_s = (smp[0] >> 16) & 0xFu;
+    out->normalized = ((smp[0] >> 25) & 1u) != 0;
+    out->min_nearest = ((smp[0] >> 27) & 1u) != 0;
+    out->mag_nearest = ((smp[0] >> 28) & 1u) != 0;
+    out->border_rgba[0] = smp[4];
+    out->border_rgba[1] = smp[5];
+    out->border_rgba[2] = smp[6];
+    out->border_rgba[3] = smp[7];
+    return true;
+}
+
+static int32_t apply_wrap_coord(int32_t i, uint32_t dim, uint32_t wrap_mode, bool *is_border) noexcept {
+    if (dim == 0) return 0;
+    int32_t n = static_cast<int32_t>(dim);
+    switch (wrap_mode) {
+        case 8u: { /* Repeat */
+            int32_t m = i % n;
+            return (m < 0) ? (m + n) : m;
+        }
+        case 12u: { /* Mirrored Repeat */
+            int32_t period = 2 * n;
+            int32_t m = i % period;
+            if (m < 0) m += period;
+            return (m >= n) ? (period - 1 - m) : m;
+        }
+        case 11u: /* Clamp to Border */
+        case 15u: /* Mirrored Clamp to Border */
+            if (wrap_mode == 15u && i < 0) i = -1 - i;
+            if (i < 0 || i >= n) {
+                if (is_border) *is_border = true;
+                return 0;
+            }
+            return i;
+        case 13u: /* Mirrored Clamp to Edge */
+            if (i < 0) i = -1 - i;
+            return (i >= n) ? (n - 1) : i;
+        case 9u: /* Clamp to Edge */
+        default:
+            if (i < 0) return 0;
+            if (i >= n) return n - 1;
+            return i;
+    }
+}
+
+static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
+                              const TexSurfaceInfo &si,
+                              int32_t ix, int32_t iy, int32_t iz,
+                              bool clamp_edge,
+                              uint32_t out_rgba[4]) noexcept {
+    if (clamp_edge) {
+        if (ix < 0) ix = 0;
+        if (iy < 0) iy = 0;
+        if (iz < 0) iz = 0;
+        if (static_cast<uint32_t>(ix) >= si.width) ix = static_cast<int32_t>(si.width - 1u);
+        if (static_cast<uint32_t>(iy) >= si.height) iy = static_cast<int32_t>(si.height - 1u);
+        if (static_cast<uint32_t>(iz) >= si.max_z) iz = static_cast<int32_t>(si.max_z - 1u);
+    } else if (ix < 0 || iy < 0 || iz < 0 ||
+               static_cast<uint32_t>(ix) >= si.width ||
+               static_cast<uint32_t>(iy) >= si.height ||
+               static_cast<uint32_t>(iz) >= si.max_z) {
+        out_rgba[0] = out_rgba[1] = out_rgba[2] = 0u;
+        out_rgba[3] = 0x3F800000u;
+        return true;
+    }
+    uint64_t va = calc_texel_va(si, static_cast<uint32_t>(ix),
+                                static_cast<uint32_t>(iy),
+                                static_cast<uint32_t>(iz));
+    uint8_t buf[16] = {};
+    uint32_t bpp = std::min<uint32_t>(si.bpp, 16u);
+    if (va == 0 || !vulkend_mem_read(dispatch->mem, dispatch->as_nr, va, buf, bpp, VULKEND_ACCESS_READ).ok) {
+        out_rgba[0] = out_rgba[1] = out_rgba[2] = out_rgba[3] = 0u;
+        return false;
+    }
+    unpack_mali_pixel(si.fmt22, buf, bpp, out_rgba, nullptr);
+    return true;
+}
+
+static bool exec_tex_op(NterpWarpState &warp,
+                        const NterpInsn &insn,
+                        const char *op_name,
+                        const vulkend_dispatch_ctx_t *dispatch) noexcept {
+    const uint8_t nlanes = warp.num_lanes;
+    const uint32_t active = warp.active_mask;
+    const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+    const uint8_t sr_out = static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
+    const uint32_t write_mask = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
+    const uint32_t dim = static_cast<uint32_t>((insn.raw >> 28) & 3u);
+    const bool array_en = ((insn.raw >> 10) & 1u) != 0;
+    const bool wide = ((insn.raw >> 8) & 1u) != 0;
+    const bool reg_w32 = ((insn.raw >> 46) & 1u) != 0;
+    const bool is_fetch = str_eq(op_name, "TEX_FETCH");
+    const bool is_gather = str_eq(op_name, "TEX_GATHER");
+    const uint32_t gather_comp = static_cast<uint32_t>((insn.raw >> 14) & 3u);
+
+    for (uint8_t l = 0; l < nlanes; ++l) {
+        if (((active >> l) & 1u) == 0) continue;
+        uint64_t handle = nterp_read_src64(warp, l, insn.src[0], insn.fau_page);
+        uint32_t tbl = 0, idx = 0;
+        decode_tex_handle(handle, wide, &tbl, &idx);
+
+        TexSurfaceInfo si{};
+        uint32_t out_vals[4] = {0u, 0u, 0u, 0u};
+        if (read_tex_surface_info(dispatch, tbl, idx, &si)) {
+            if (is_fetch) {
+                int32_t x = static_cast<int32_t>(warp.gpr[l][sr_in]);
+                int32_t y = (dim >= 1u && sr_in + 1u < 64u) ? static_cast<int32_t>(warp.gpr[l][sr_in + 1u]) : 0;
+                int32_t z = 0;
+                if ((dim == 2u || array_en)) {
+                    uint32_t z_reg = sr_in + ((dim == 0u) ? 1u : 2u);
+                    if (z_reg < 64u) z = static_cast<int32_t>(warp.gpr[l][z_reg]);
+                }
+                sample_texel_rgba(dispatch, si, x, y, z, false, out_vals);
+            } else if (is_gather) {
+                float u = bits_to_f32(warp.gpr[l][sr_in]);
+                float v = (sr_in + 1u < 64u) ? bits_to_f32(warp.gpr[l][sr_in + 1u]) : 0.0f;
+                int32_t z = (array_en && sr_in + 2u < 64u) ? static_cast<int32_t>(warp.gpr[l][sr_in + 2u]) : 0;
+                int32_t i0 = static_cast<int32_t>(std::floor(u * static_cast<float>(si.width) - 0.5f));
+                int32_t j0 = static_cast<int32_t>(std::floor(v * static_cast<float>(si.height) - 0.5f));
+                uint32_t t00[4], t10[4], t11[4], t01[4];
+                sample_texel_rgba(dispatch, si, i0,     j0,     z, true, t00);
+                sample_texel_rgba(dispatch, si, i0 + 1, j0,     z, true, t10);
+                sample_texel_rgba(dispatch, si, i0 + 1, j0 + 1, z, true, t11);
+                sample_texel_rgba(dispatch, si, i0,     j0 + 1, z, true, t01);
+                out_vals[0] = t01[gather_comp];
+                out_vals[1] = t11[gather_comp];
+                out_vals[2] = t10[gather_comp];
+                out_vals[3] = t00[gather_comp];
+            } else {
+                /* TEX_SINGLE */
+                SamplerInfo smp{};
+                read_sampler_info(dispatch, handle, wide, &smp);
+                float u = bits_to_f32(warp.gpr[l][sr_in]);
+                float v = (dim >= 1u && sr_in + 1u < 64u) ? bits_to_f32(warp.gpr[l][sr_in + 1u]) : 0.0f;
+                float su = smp.normalized ? (u * static_cast<float>(si.width)) : u;
+                float sv = (dim >= 1u) ? (smp.normalized ? (v * static_cast<float>(si.height)) : v) : 0.0f;
+                int32_t iz = 0;
+                bool border = false;
+                if (dim == 2u && sr_in + 2u < 64u) {
+                    float w = bits_to_f32(warp.gpr[l][sr_in + 2u]);
+                    float sw = smp.normalized ? (w * static_cast<float>(si.max_z)) : w;
+                    iz = apply_wrap_coord(static_cast<int32_t>(std::floor(sw)), si.max_z, smp.wrap_r, &border);
+                } else if (array_en) {
+                    uint32_t z_reg = sr_in + ((dim == 0u) ? 1u : 2u);
+                    if (z_reg < 64u) {
+                        iz = static_cast<int32_t>(std::floor(bits_to_f32(warp.gpr[l][z_reg]) + 0.5f));
+                        if (iz < 0) iz = 0;
+                        if (static_cast<uint32_t>(iz) >= si.max_z) iz = static_cast<int32_t>(si.max_z - 1u);
+                    }
+                }
+                int32_t ix = apply_wrap_coord(static_cast<int32_t>(std::floor(su)), si.width, smp.wrap_s, &border);
+                int32_t iy = (dim >= 1u) ? apply_wrap_coord(static_cast<int32_t>(std::floor(sv)), si.height, smp.wrap_t, &border) : 0;
+                if (border) {
+                    for (int c = 0; c < 4; ++c) out_vals[c] = smp.border_rgba[c];
+                } else {
+                    sample_texel_rgba(dispatch, si, ix, iy, iz, true, out_vals);
+                }
+            }
+        }
+
+        if (reg_w32) {
+            uint32_t dst_off = 0u;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (((write_mask >> c) & 1u) != 0u) {
+                    if (sr_out + dst_off < 64u) warp.gpr[l][sr_out + dst_off] = out_vals[c];
+                    dst_off++;
+                }
+            }
+        } else {
+            uint16_t hvals[4] = {};
+            uint32_t cnt = 0u;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (((write_mask >> c) & 1u) != 0u) {
+                    hvals[cnt++] = f32_to_f16(bits_to_f32(out_vals[c]));
+                }
+            }
+            for (uint32_t r = 0; r * 2u < cnt && sr_out + r < 64u; ++r) {
+                uint32_t packed = static_cast<uint32_t>(hvals[r * 2u]) |
+                                  ((r * 2u + 1u < cnt) ? (static_cast<uint32_t>(hvals[r * 2u + 1u]) << 16) : 0u);
+                warp.gpr[l][sr_out + r] = packed;
+            }
+        }
+    }
+    warp.pc += 8u;
     return true;
 }
 
@@ -354,15 +1100,15 @@ static bool resolve_attr_addr(const vulkend_dispatch_ctx_t *dispatch,
     return true;
 }
 
-static bool exec_warp_insn(NterpWarpState &warp,
-                           NterpReconvStack &reconv,
-                           NterpScoreboard &sb,
-                           const NterpInsn &insn,
-                           const vulkend_dispatch_ctx_t *dispatch,
-                           SrtCache *srt_cache,
-                           uint64_t code_bytes,
-                           NterpFault *out_fault,
-                           uint64_t *out_fault_va) noexcept {
+static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
+                                    NterpReconvStack &reconv,
+                                    NterpScoreboard &sb,
+                                    const NterpInsn &insn,
+                                    const vulkend_dispatch_ctx_t *dispatch,
+                                    SrtCache *srt_cache,
+                                    uint64_t code_bytes,
+                                    NterpFault *out_fault,
+                                    uint64_t *out_fault_va) noexcept {
     const NterpOpMeta &meta = kNterpOpMeta[insn.opcode];
     const uint8_t nlanes = warp.num_lanes;
     const uint32_t active = warp.active_mask;
@@ -370,13 +1116,16 @@ static bool exec_warp_insn(NterpWarpState &warp,
 
     if (insn.sem_class == NTERP_SEM_NOP) {
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
     }
 
-    if (insn.sem_class == NTERP_SEM_SYNC) {
+    if (insn.sem_class == NTERP_SEM_SYNC || str_eq(meta.name, "BARRIER")) {
         sb.wait(warp, 0xFFu);
         warp.pc += 8u;
-        return true;
+        if (str_eq(meta.name, "BARRIER")) {
+            return NterpCfStatus::BARRIER_WAIT;
+        }
+        return NterpCfStatus::CONTINUE;
     }
 
     if (insn.sem_class == NTERP_SEM_CONTROL_FLOW) {
@@ -405,12 +1154,17 @@ static bool exec_warp_insn(NterpWarpState &warp,
                                                  cond_vals, &f);
             if (cf == NterpCfStatus::FAULT && f != NTERP_FAULT_NONE) {
                 if (out_fault) *out_fault = f;
-                return false;
+                return NterpCfStatus::FAULT;
             }
-            return true;
+            return NterpCfStatus::CONTINUE;
         }
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
+    }
+
+    if (str_eq(meta.name, "TEX_FETCH") || str_eq(meta.name, "TEX_SINGLE") || str_eq(meta.name, "TEX_GATHER")) {
+        exec_tex_op(warp, insn, meta.name, dispatch);
+        return NterpCfStatus::CONTINUE;
     }
 
     if (str_eq(meta.name, "LEA_PKA") || str_eq(meta.name, "LEA_BUF_IMM")) {
@@ -436,7 +1190,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
             }
         }
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
     }
 
     if (str_eq(meta.name, "LD_PKA") || str_eq(meta.name, "ST_PKA")) {
@@ -471,7 +1225,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
                     if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
                                                     ? NTERP_FAULT_MMU_PERMISSION
                                                     : NTERP_FAULT_MMU_TRANSLATION;
-                    return false;
+                    return NterpCfStatus::FAULT;
                 }
             } else {
                 uint8_t buf[16] = {};
@@ -482,7 +1236,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
                     if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
                                                     ? NTERP_FAULT_MMU_PERMISSION
                                                     : NTERP_FAULT_MMU_TRANSLATION;
-                    return false;
+                    return NterpCfStatus::FAULT;
                 }
                 if (sr_reg < 64u) {
                     if (xfer_bytes <= 4u) {
@@ -504,7 +1258,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
             }
         }
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
     }
 
     if (str_eq(meta.name, "WMASK")) {
@@ -533,7 +1287,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
             }
         }
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
     }
 
     if (str_eq(meta.name, "CLPER") || str_eq(meta.name, "CLPER_OR")) {
@@ -595,7 +1349,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
             }
         }
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
     }
 
     if (str_eq(meta.name, "LEA_ATTR_IMM") || str_eq(meta.name, "LEA_ATTR") ||
@@ -603,7 +1357,6 @@ static bool exec_warp_insn(NterpWarpState &warp,
         const bool is_lea = str_eq(meta.name, "LEA_ATTR_IMM") || str_eq(meta.name, "LEA_ATTR");
         const bool is_imm = str_eq(meta.name, "LEA_ATTR_IMM") || str_eq(meta.name, "LD_ATTR_IMM");
         uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-        uint32_t reg_fmt = static_cast<uint32_t>((insn.raw >> 24) & 7u);
         uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
         for (uint8_t l = 0; l < nlanes; ++l) {
             if (((active >> l) & 1u) == 0) continue;
@@ -614,7 +1367,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
                 if ((tbl & 12u) == 12u) tbl |= 60u;
                 idx = static_cast<uint32_t>((insn.raw >> 20) & 0xFu);
             } else {
-                uint32_t pkt = (insn.num_srcs >= 3u) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
+                uint32_t pkt = (insn.src[2] != 0xFFu) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
                 tbl = (pkt >> 24) & 0x3Fu;
                 idx = pkt & 0xFFFFFFu;
             }
@@ -624,7 +1377,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
             if (!resolve_attr_addr(dispatch, srt_cache, tbl, idx, elem_idx, &elem_va, &cvt_desc, &bpp)) {
                 if (out_fault_va) *out_fault_va = dispatch->srt_va;
                 if (out_fault) *out_fault = NTERP_FAULT_MMU_TRANSLATION;
-                return false;
+                return NterpCfStatus::FAULT;
             }
             if (is_lea) {
                 if (sr_reg + 2u < 64u) {
@@ -642,26 +1395,17 @@ static bool exec_warp_insn(NterpWarpState &warp,
                     if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
                                                     ? NTERP_FAULT_MMU_PERMISSION
                                                     : NTERP_FAULT_MMU_TRANSLATION;
-                    return false;
+                    return NterpCfStatus::FAULT;
                 }
-                if (bpp == 4u && vecsize == 4u && reg_fmt != 0u) {
-                    for (uint32_t c = 0; c < 4u && sr_reg + c < 64u; ++c) {
-                        warp.gpr[l][sr_reg + c] = (reg_fmt == 2u) ? unorm8_to_f32(in_buf[c])
-                                                                  : static_cast<uint32_t>(in_buf[c]);
-                    }
-                } else {
-                    uint32_t nregs = (bpp + 3u) / 4u;
-                    for (uint32_t r = 0; r < nregs && r < 4u && sr_reg + r < 64u; ++r) {
-                        uint32_t w = 0;
-                        size_t chunk = std::min<size_t>(4u, bpp - r * 4u);
-                        std::memcpy(&w, in_buf + r * 4u, chunk);
-                        warp.gpr[l][sr_reg + r] = w;
-                    }
+                uint32_t rgba[4] = {};
+                unpack_mali_pixel(cvt_desc & 0x3FFFFFu, in_buf, bpp, rgba, nullptr);
+                for (uint32_t c = 0; c < vecsize && sr_reg + c < 64u; ++c) {
+                    warp.gpr[l][sr_reg + c] = rgba[c];
                 }
             }
         }
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
     }
 
     if (str_eq(meta.name, "LEA_TEX") || str_eq(meta.name, "LEA_TEX_IMM")) {
@@ -680,7 +1424,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
                 if ((tbl & 12u) == 12u) tbl |= 60u;
                 idx = static_cast<uint32_t>((insn.raw >> 20) & 0xFu);
             } else {
-                uint32_t pkt = (insn.num_srcs >= 3u) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
+                uint32_t pkt = (insn.src[2] != 0xFFu) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
                 tbl = (pkt >> 24) & 0x3Fu;
                 idx = pkt & 0xFFFFFFu;
             }
@@ -689,7 +1433,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
             if (!resolve_lea_tex_addr(dispatch, tbl, idx, x, y, z, &texel_va, &cvt_desc)) {
                 if (out_fault_va) *out_fault_va = dispatch->srt_va;
                 if (out_fault) *out_fault = NTERP_FAULT_MMU_TRANSLATION;
-                return false;
+                return NterpCfStatus::FAULT;
             }
             if (sr_reg + 2u < 64u) {
                 warp.gpr[l][sr_reg + 0u] = static_cast<uint32_t>(texel_va & 0xFFFFFFFFULL);
@@ -698,7 +1442,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
             }
         }
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
     }
 
     if (str_eq(meta.name, "ST_CVT") || str_eq(meta.name, "LD_CVT")) {
@@ -711,7 +1455,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
             uint32_t mask = is_st ? non_helper : active;
             if (((mask >> l) & 1u) == 0) continue;
             uint64_t base_va = nterp_read_src64(warp, l, insn.src[0], insn.fau_page);
-            uint32_t cvt = (insn.num_srcs >= 3u) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
+            uint32_t cvt = (insn.src[2] != 0xFFu) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
             if (base_va == 0) {
                 if (!is_st && sr_reg < 64u) {
                     for (uint32_t c = 0; c < vecsize && sr_reg + c < 64u; ++c) warp.gpr[l][sr_reg + c] = 0u;
@@ -719,37 +1463,39 @@ static bool exec_warp_insn(NterpWarpState &warp,
                 continue;
             }
             uint64_t lane_va = base_va + byte_off;
+            uint32_t fmt22 = cvt & 0x3FFFFFu;
             uint32_t bpp = (cvt >> 24) & 0xFFu;
             uint32_t mali_fmt = (cvt >> 12) & 0xFFu;
             bool raw_bit = ((cvt >> 22) & 1u) != 0;
+            bool is_raw = raw_bit || (mali_fmt <= 4u) || (mali_fmt == 8u) || (mali_fmt == 9u) || (mali_fmt == 10u);
             if (bpp == 0 || bpp > 16u) {
-                bpp = vecsize * ((reg_fmt & 1u) ? 2u : 4u);
-                if (mali_fmt == 187u || mali_fmt == 155u || mali_fmt == 219u || mali_fmt == 123u) bpp = 4u;
+                bpp = mali_pixel_fmt_bpp(fmt22, vecsize * ((reg_fmt & 1u) ? 2u : 4u));
             }
             if (is_st) {
                 uint8_t out_buf[16] = {};
-                if (reg_fmt == 0u || raw_bit || mali_fmt < 16u) {
+                if (is_raw) {
                     uint32_t nregs = (bpp + 3u) / 4u;
                     for (uint32_t r = 0; r < nregs && r < 4u && sr_reg + r < 64u; ++r) {
                         std::memcpy(out_buf + r * 4u, &warp.gpr[l][sr_reg + r], 4u);
                     }
-                } else if (bpp == 4u && vecsize == 4u) {
-                    for (uint32_t c = 0; c < 4u && sr_reg + c < 64u; ++c) {
-                        uint32_t v = warp.gpr[l][sr_reg + c];
-                        if (reg_fmt == 2u) {
-                            out_buf[c] = (mali_fmt == 123u) ? f32_to_snorm8(v) : f32_to_unorm8(v);
-                        } else {
-                            out_buf[c] = static_cast<uint8_t>(v & 0xFFu);
+                } else {
+                    uint32_t rgba[4] = {0u, 0u, 0u, 0x3F800000u};
+                    if (reg_fmt == 3u || reg_fmt == 5u || reg_fmt == 7u) {
+                        /* 16-bit packed components (2 per 32-bit staging reg) */
+                        for (uint32_t c = 0; c < vecsize && c < 4u; ++c) {
+                            uint32_t r = c / 2u;
+                            uint32_t w = (sr_reg + r < 64u) ? warp.gpr[l][sr_reg + r] : 0u;
+                            uint16_t h = static_cast<uint16_t>((c & 1u) ? (w >> 16) : (w & 0xFFFFu));
+                            if (reg_fmt == 3u) rgba[c] = f32_to_bits(f16_to_f32(h));
+                            else if (reg_fmt == 5u) rgba[c] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(h)));
+                            else rgba[c] = static_cast<uint32_t>(h);
+                        }
+                    } else {
+                        for (uint32_t c = 0; c < vecsize && c < 4u && sr_reg + c < 64u; ++c) {
+                            rgba[c] = warp.gpr[l][sr_reg + c];
                         }
                     }
-                } else if (bpp == 2u && vecsize == 1u && sr_reg < 64u) {
-                    uint16_t h = static_cast<uint16_t>(warp.gpr[l][sr_reg] & 0xFFFFu);
-                    std::memcpy(out_buf, &h, 2u);
-                } else {
-                    uint32_t nregs = (bpp + 3u) / 4u;
-                    for (uint32_t r = 0; r < nregs && r < 4u && sr_reg + r < 64u; ++r) {
-                        std::memcpy(out_buf + r * 4u, &warp.gpr[l][sr_reg + r], 4u);
-                    }
+                    pack_mali_pixel(fmt22, reg_fmt, rgba, bpp, out_buf);
                 }
                 vulkend_mem_status_t st = vulkend_mem_write(dispatch->mem, dispatch->as_nr, lane_va, out_buf, bpp);
                 if (!st.ok) {
@@ -757,7 +1503,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
                     if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
                                                     ? NTERP_FAULT_MMU_PERMISSION
                                                     : NTERP_FAULT_MMU_TRANSLATION;
-                    return false;
+                    return NterpCfStatus::FAULT;
                 }
             } else {
                 uint8_t in_buf[16] = {};
@@ -767,47 +1513,50 @@ static bool exec_warp_insn(NterpWarpState &warp,
                     if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
                                                     ? NTERP_FAULT_MMU_PERMISSION
                                                     : NTERP_FAULT_MMU_TRANSLATION;
-                    return false;
+                    return NterpCfStatus::FAULT;
                 }
-                if (reg_fmt == 0u || raw_bit || mali_fmt < 16u) {
+                if (is_raw) {
                     uint32_t nregs = (bpp + 3u) / 4u;
                     for (uint32_t r = 0; r < nregs && r < 4u && sr_reg + r < 64u; ++r) {
                         uint32_t w = 0;
                         size_t chunk = std::min<size_t>(4u, bpp - r * 4u);
                         std::memcpy(&w, in_buf + r * 4u, chunk);
                         warp.gpr[l][sr_reg + r] = w;
-                    }
-                } else if (bpp == 4u && vecsize == 4u) {
-                    for (uint32_t c = 0; c < 4u && sr_reg + c < 64u; ++c) {
-                        if (reg_fmt == 2u) {
-                            warp.gpr[l][sr_reg + c] = unorm8_to_f32(in_buf[c]);
-                        } else if (reg_fmt == 4u) {
-                            warp.gpr[l][sr_reg + c] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(in_buf[c])));
-                        } else {
-                            warp.gpr[l][sr_reg + c] = static_cast<uint32_t>(in_buf[c]);
-                        }
                     }
                 } else {
-                    uint32_t nregs = (bpp + 3u) / 4u;
-                    for (uint32_t r = 0; r < nregs && r < 4u && sr_reg + r < 64u; ++r) {
-                        uint32_t w = 0;
-                        size_t chunk = std::min<size_t>(4u, bpp - r * 4u);
-                        std::memcpy(&w, in_buf + r * 4u, chunk);
-                        warp.gpr[l][sr_reg + r] = w;
+                    uint32_t rgba[4] = {};
+                    unpack_mali_pixel(fmt22, in_buf, bpp, rgba, nullptr);
+                    if (reg_fmt == 3u || reg_fmt == 5u || reg_fmt == 7u) {
+                        uint32_t nregs = (vecsize + 1u) / 2u;
+                        for (uint32_t r = 0; r < nregs && sr_reg + r < 64u; ++r) {
+                            uint16_t lo = (reg_fmt == 3u) ? f32_to_f16(bits_to_f32(rgba[r * 2u]))
+                                                          : static_cast<uint16_t>(rgba[r * 2u] & 0xFFFFu);
+                            uint16_t hi = (r * 2u + 1u < vecsize)
+                                              ? ((reg_fmt == 3u) ? f32_to_f16(bits_to_f32(rgba[r * 2u + 1u]))
+                                                                 : static_cast<uint16_t>(rgba[r * 2u + 1u] & 0xFFFFu))
+                                              : 0u;
+                            warp.gpr[l][sr_reg + r] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+                        }
+                    } else {
+                        for (uint32_t c = 0; c < vecsize && c < 4u && sr_reg + c < 64u; ++c) {
+                            warp.gpr[l][sr_reg + c] = rgba[c];
+                        }
                     }
                 }
             }
         }
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
     }
 
-    if (insn.sem_class == NTERP_SEM_MEMORY) {
+    if (insn.sem_class == NTERP_SEM_MEMORY || insn.sem_class == NTERP_SEM_ATOMIC) {
         const bool is_store = str_contains(meta.name, "STORE") || str_contains(meta.name, "ST_");
-        const bool is_atom = str_contains(meta.name, "ATOM") || str_contains(meta.name, "ACMPXCHG");
+        const bool is_atom = str_contains(meta.name, "ATOM") || str_contains(meta.name, "ACMPXCHG") || str_eq(meta.name, "AXCHG");
         const size_t xfer_bytes = mem_width_bytes(meta.variant);
         const bool sign_ext = ((insn.raw >> 39) & 1u) != 0;
-        int32_t byte_off = static_cast<int32_t>(static_cast<int16_t>(insn.imm32 & 0xFFFFu));
+        int32_t byte_off = is_atom
+            ? static_cast<int32_t>(static_cast<uint8_t>((insn.raw >> 8) & 0xFFu)) * 4
+            : static_cast<int32_t>(static_cast<int16_t>(insn.imm32 & 0xFFFFu));
         uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
 
         for (uint8_t l = 0; l < nlanes; ++l) {
@@ -816,7 +1565,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
 
             uint64_t base_va = 0;
             bool synthetic_stride = false;
-            if (insn.num_srcs > 0 && insn.src[0] < 0xC0u) {
+            if (insn.num_srcs > 0 && insn.src[0] != 0xFFu) {
                 base_va = nterp_read_src64(warp, l, insn.src[0], insn.fau_page);
                 if (dispatch->ssbo_count > 0 && base_va == dispatch->ssbo_vas[0] &&
                     (insn.src[0] & 0x3Fu) == 0u && code_bytes <= 24u) {
@@ -841,17 +1590,56 @@ static bool exec_warp_insn(NterpWarpState &warp,
                     if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
                                                     ? NTERP_FAULT_MMU_PERMISSION
                                                     : NTERP_FAULT_MMU_TRANSLATION;
-                    return false;
+                    return NterpCfStatus::FAULT;
                 }
-                uint64_t arg = (aw == 8u && sr_reg + 1u < 64u)
-                                   ? (static_cast<uint64_t>(warp.gpr[l][sr_reg]) |
-                                      (static_cast<uint64_t>(warp.gpr[l][sr_reg + 1u]) << 32))
-                                   : static_cast<uint64_t>(warp.gpr[l][sr_reg]);
+                uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                uint8_t sr_out = static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
+                uint64_t arg = (aw == 8u && sr_in + 1u < 64u)
+                                   ? (static_cast<uint64_t>(warp.gpr[l][sr_in]) |
+                                      (static_cast<uint64_t>(warp.gpr[l][sr_in + 1u]) << 32))
+                                   : static_cast<uint64_t>(warp.gpr[l][sr_in]);
                 uint64_t new_val = old_val;
-                uint32_t atom_opc = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
-                if (str_eq(meta.name, "ATOM") || str_eq(meta.name, "ATOM_RETURN")) {
+                bool do_write = true;
+                bool do_return = false;
+                uint8_t ret_reg = sr_out;
+
+                if (str_eq(meta.name, "ATOM1") || str_eq(meta.name, "ATOM1_RETURN")) {
+                    uint32_t atom1_opc = static_cast<uint32_t>((insn.raw >> 22) & 0x7u);
+                    switch (atom1_opc) {
+                        case 0: new_val = old_val + 1ULL; break; /* ainc */
+                        case 1: new_val = old_val - 1ULL; break; /* adec */
+                        case 2: new_val = std::max<uint64_t>(old_val, 1ULL); break; /* aumax1 */
+                        case 3:
+                            new_val = (aw == 8u)
+                                ? static_cast<uint64_t>(std::max<int64_t>(static_cast<int64_t>(old_val), 1LL))
+                                : static_cast<uint64_t>(static_cast<uint32_t>(std::max<int32_t>(static_cast<int32_t>(old_val), 1)));
+                            break; /* asmax1 */
+                        case 4: new_val = old_val | 1ULL; break; /* aor1 */
+                        default: new_val = old_val + 1ULL; break;
+                    }
+                    do_return = str_eq(meta.name, "ATOM1_RETURN");
+                    ret_reg = sr_in; /* S2 class writes back to staging_register_index [45:40] */
+                } else if (str_eq(meta.name, "ACMPXCHG")) {
+                    uint64_t cmp_val = arg;
+                    uint64_t swap_val = 0;
+                    if (aw == 8u && sr_in + 3u < 64u) {
+                        swap_val = static_cast<uint64_t>(warp.gpr[l][sr_in + 2u]) |
+                                   (static_cast<uint64_t>(warp.gpr[l][sr_in + 3u]) << 32);
+                    } else if (sr_in + 1u < 64u) {
+                        swap_val = static_cast<uint64_t>(warp.gpr[l][sr_in + 1u]);
+                    }
+                    if (old_val == cmp_val) new_val = swap_val;
+                    else do_write = false;
+                    do_return = true;
+                    ret_reg = sr_out;
+                } else if (str_eq(meta.name, "AXCHG")) {
+                    new_val = arg;
+                    do_return = true;
+                    ret_reg = sr_out;
+                } else {
+                    uint32_t atom_opc = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
                     switch (atom_opc) {
-                        case 0: case 1: case 2: new_val = old_val + arg; break; /* aaddu/aadds/aadd */
+                        case 0: case 1: case 2: new_val = old_val + arg; break; /* aadd */
                         case 8: /* asmin */
                             new_val = (aw == 8u)
                                 ? static_cast<uint64_t>(std::min<int64_t>(static_cast<int64_t>(old_val), static_cast<int64_t>(arg)))
@@ -870,23 +1658,23 @@ static bool exec_warp_insn(NterpWarpState &warp,
                         case 15: new_val = arg; break; /* axchg */
                         default: new_val = old_val + arg; break;
                     }
-                } else if (str_contains(meta.name, "ADD") || str_contains(meta.variant, "add")) new_val = old_val + arg;
-                else if (str_contains(meta.name, "AND") || str_contains(meta.variant, "and")) new_val = old_val & arg;
-                else if (str_contains(meta.name, "OR") || str_contains(meta.variant, "or")) new_val = old_val | arg;
-                else if (str_contains(meta.name, "XOR") || str_contains(meta.variant, "xor")) new_val = old_val ^ arg;
-                else if (str_contains(meta.name, "XCHG") || str_contains(meta.variant, "xchg")) new_val = arg;
-                else new_val = old_val + arg;
-                st = vulkend_mem_write(dispatch->mem, dispatch->as_nr, lane_va, &new_val, aw);
-                if (!st.ok) {
-                    if (out_fault_va) *out_fault_va = lane_va;
-                    if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
-                                                    ? NTERP_FAULT_MMU_PERMISSION
-                                                    : NTERP_FAULT_MMU_TRANSLATION;
-                    return false;
+                    do_return = str_contains(meta.name, "RETURN");
+                    ret_reg = sr_out;
                 }
-                if (sr_reg < 64u && (str_contains(meta.name, "RETURN") || str_contains(meta.name, "ACMPXCHG"))) {
-                    if (aw == 8u && sr_reg + 1u < 64u) nterp_stage_c_write64(warp, l, sr_reg, old_val);
-                    else warp.gpr[l][sr_reg] = static_cast<uint32_t>(old_val);
+
+                if (do_write) {
+                    st = vulkend_mem_write(dispatch->mem, dispatch->as_nr, lane_va, &new_val, aw);
+                    if (!st.ok) {
+                        if (out_fault_va) *out_fault_va = lane_va;
+                        if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
+                                                        ? NTERP_FAULT_MMU_PERMISSION
+                                                        : NTERP_FAULT_MMU_TRANSLATION;
+                        return NterpCfStatus::FAULT;
+                    }
+                }
+                if (do_return && ret_reg < 64u) {
+                    if (aw == 8u && ret_reg + 1u < 64u) nterp_stage_c_write64(warp, l, ret_reg, old_val);
+                    else warp.gpr[l][ret_reg] = static_cast<uint32_t>(old_val);
                 }
             } else if (is_store) {
                 uint8_t buf[16] = {};
@@ -904,7 +1692,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
                                          ? NTERP_FAULT_MMU_PERMISSION
                                          : NTERP_FAULT_MMU_TRANSLATION;
                     }
-                    return false;
+                    return NterpCfStatus::FAULT;
                 }
             } else {
                 uint8_t buf[16] = {};
@@ -918,7 +1706,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
                                          ? NTERP_FAULT_MMU_PERMISSION
                                          : NTERP_FAULT_MMU_TRANSLATION;
                     }
-                    return false;
+                    return NterpCfStatus::FAULT;
                 }
                 if (sr_reg < 64u) {
                     if (xfer_bytes <= 4u) {
@@ -944,27 +1732,32 @@ static bool exec_warp_insn(NterpWarpState &warp,
             }
         }
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
     }
 
     const bool is_64_op = str_contains(meta.variant, "64");
     const bool is_signed_op = str_contains(meta.variant, "s32") || str_contains(meta.variant, "s64") ||
                               str_contains(meta.variant, "s16") || str_contains(meta.variant, "s8");
 
-    if (is_64_op && (str_contains(meta.name, "IADD") || str_contains(meta.name, "ISUB") || str_eq(meta.name, "SHADD"))) {
+    if (is_64_op && (str_contains(meta.name, "IADD") || str_contains(meta.name, "ISUB") ||
+                     str_contains(meta.name, "IMUL") || str_eq(meta.name, "SHADD") ||
+                     str_eq(meta.name, "SEG_ADD"))) {
         uint8_t dst_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
         uint32_t sh = str_eq(meta.name, "SHADD") ? static_cast<uint32_t>((insn.raw >> 20) & 7u) : 0u;
         for (uint8_t l = 0; l < nlanes; ++l) {
             if (((active >> l) & 1u) == 0) continue;
             uint64_t a = read_src64_widened(warp, l, insn.src[0], insn.fau_page, insn.swz[0], is_signed_op);
             uint64_t b = read_src64_widened(warp, l, insn.src[1], insn.fau_page, insn.swz[1], is_signed_op);
-            uint64_t r = str_contains(meta.name, "ISUB") ? (a - b) : (a + (b << sh));
+            uint64_t r = 0;
+            if (str_contains(meta.name, "ISUB")) r = a - b;
+            else if (str_contains(meta.name, "IMUL")) r = a * b;
+            else r = a + (b << sh);
             if (dst_reg + 1u < 64u) {
                 nterp_stage_c_write64(warp, l, dst_reg, r);
             }
         }
         warp.pc += 8u;
-        return true;
+        return NterpCfStatus::CONTINUE;
     }
 
     for (uint8_t l = 0; l < nlanes; ++l) {
@@ -973,7 +1766,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
         uint32_t raw_s0 = (insn.num_srcs >= 1u) ? nterp_read_src32(warp, l, insn.src[0], insn.fau_page) : 0u;
         uint32_t imm_val = (kNterpOpMeta[insn.opcode].imm_w > 0) ? insn.imm32 : static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
         uint32_t raw_s1 = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : imm_val;
-        uint32_t raw_s2 = (insn.num_srcs >= 3u) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
+        uint32_t raw_s2 = (insn.src[2] != 0xFFu) ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
 
         uint32_t s0 = apply_int_swz32(raw_s0, insn.swz[0], is_signed_op);
         uint32_t s1 = apply_int_swz32(raw_s1, insn.swz[1], is_signed_op);
@@ -985,6 +1778,7 @@ static bool exec_warp_insn(NterpWarpState &warp,
             if (do_neg) bits ^= 0x80000000u;
             return bits;
         };
+
         if (str_eq(meta.name, "FADD") || str_eq(meta.name, "FMUL") ||
             str_eq(meta.name, "FMIN") || str_eq(meta.name, "FMAX")) {
             uint32_t a = apply_fp32_mod(raw_s0, ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
@@ -995,18 +1789,45 @@ static bool exec_warp_insn(NterpWarpState &warp,
             else res = sf32_max(a, b);
             uint8_t cl = static_cast<uint8_t>((insn.raw >> 32) & 3u);
             if (cl != 0) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+        } else if (str_eq(meta.name, "FNEG")) {
+            if (str_contains(meta.variant, "v2")) res = raw_s0 ^ 0x80008000u;
+            else res = raw_s0 ^ 0x80000000u;
+        } else if (str_eq(meta.name, "FABS")) {
+            if (str_contains(meta.variant, "v2")) res = raw_s0 & 0x7FFF7FFFu;
+            else res = raw_s0 & 0x7FFFFFFFu;
+        } else if (str_eq(meta.name, "FRCP") || str_eq(meta.name, "FRCP_APPROX")) {
+            uint32_t a = apply_fp32_mod(raw_s0, ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+            res = sf32_frcp(a);
+        } else if (str_eq(meta.name, "FRSQ") || str_eq(meta.name, "FRSQ_APPROX")) {
+            uint32_t a = apply_fp32_mod(raw_s0, ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+            res = sf32_frsq(a);
+        } else if (str_eq(meta.name, "FEXP")) {
+            res = sf32_fexp(raw_s0);
+        } else if (str_eq(meta.name, "FLOGD")) {
+            res = sf32_flogd(raw_s0);
+        } else if (str_eq(meta.name, "FROUND")) {
+            uint8_t rm = static_cast<uint8_t>((insn.raw >> 30) & 3u);
+            res = sf32_fround(raw_s0, static_cast<NterpRoundMode>(rm));
         } else if (str_eq(meta.name, "FMA")) {
             res = sf32_fma_rscale(raw_s0, raw_s1, raw_s2, 0);
+        } else if (str_contains(meta.name, "FCMP")) {
+            uint32_t a = apply_fp32_mod(raw_s0, ((insn.raw >> 39) & 1u) != 0, ((insn.raw >> 38) & 1u) != 0);
+            uint32_t b = apply_fp32_mod(raw_s1, ((insn.raw >> 37) & 1u) != 0, ((insn.raw >> 36) & 1u) != 0);
+            bool cond = eval_fcmp(a, b, insn.cmpf_muxf);
+            if (str_contains(meta.name, "FCMP_AND")) cond = cond && (s2 != 0u);
+            else if (str_contains(meta.name, "FCMP_OR")) cond = cond || (s2 != 0u);
+            uint32_t rt = static_cast<uint32_t>((insn.raw >> 29) & 3u);
+            if (rt == 2u) res = cond ? 0xFFFFFFFFu : 0u;
+            else if (rt == 1u) res = cond ? 0x3F800000u : 0u;
+            else res = cond ? 1u : 0u;
         } else if (str_contains(meta.name, "F32_TO_S32")) {
             res = static_cast<uint32_t>(sf32_to_s32(raw_s0, NTERP_ROUND_RTZ));
         } else if (str_contains(meta.name, "F32_TO_U32")) {
             res = sf32_to_u32(raw_s0, NTERP_ROUND_RTZ);
         } else if (str_contains(meta.name, "S32_TO_F32")) {
-            float out = static_cast<float>(static_cast<int32_t>(s0));
-            std::memcpy(&res, &out, 4u);
+            res = f32_to_bits(static_cast<float>(static_cast<int32_t>(s0)));
         } else if (str_contains(meta.name, "U32_TO_F32")) {
-            float out = static_cast<float>(s0);
-            std::memcpy(&res, &out, 4u);
+            res = f32_to_bits(static_cast<float>(s0));
         } else if (str_eq(meta.name, "MOV_IMM")) {
             res = static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
         } else if (str_eq(meta.name, "MOV")) {
@@ -1023,11 +1844,47 @@ static bool exec_warp_insn(NterpWarpState &warp,
             else if (rt == 1u) res = cond ? 0x3F800000u : 0u;
             else res = cond ? 1u : 0u;
         } else if (str_contains(meta.name, "CSEL")) {
-            uint32_t s3 = (insn.num_srcs >= 4u) ? nterp_read_src32(warp, l, insn.src[3], insn.fau_page) : s2;
-            bool cond = eval_icmp(s0, s1, insn.cmpf_muxf, is_signed_op);
-            res = cond ? s2 : s3;
+            /* R4_CSEL encodes src3 in bits [31:24] and cmpf in bits [34:32] */
+            uint8_t src3_enc = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
+            uint32_t raw_s3 = nterp_read_src32(warp, l, src3_enc, insn.fau_page);
+            uint8_t cmpf = static_cast<uint8_t>((insn.raw >> 32) & 7u);
+            if (str_contains(meta.variant, "f32")) {
+                bool cond = eval_fcmp(raw_s0, raw_s1, cmpf);
+                res = cond ? raw_s2 : raw_s3;
+            } else if (str_contains(meta.variant, "v2")) {
+                uint16_t a0 = static_cast<uint16_t>(raw_s0 & 0xFFFFu), a1 = static_cast<uint16_t>(raw_s0 >> 16);
+                uint16_t b0 = static_cast<uint16_t>(raw_s1 & 0xFFFFu), b1 = static_cast<uint16_t>(raw_s1 >> 16);
+                bool c0 = str_contains(meta.variant, "f16")
+                              ? eval_fcmp(f32_to_bits(f16_to_f32(a0)), f32_to_bits(f16_to_f32(b0)), cmpf)
+                              : eval_icmp(is_signed_op ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(a0))) : a0,
+                                          is_signed_op ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(b0))) : b0,
+                                          cmpf, is_signed_op);
+                bool c1 = str_contains(meta.variant, "f16")
+                              ? eval_fcmp(f32_to_bits(f16_to_f32(a1)), f32_to_bits(f16_to_f32(b1)), cmpf)
+                              : eval_icmp(is_signed_op ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(a1))) : a1,
+                                          is_signed_op ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(b1))) : b1,
+                                          cmpf, is_signed_op);
+                uint16_t r0 = static_cast<uint16_t>(c0 ? (raw_s2 & 0xFFFFu) : (raw_s3 & 0xFFFFu));
+                uint16_t r1 = static_cast<uint16_t>(c1 ? (raw_s2 >> 16) : (raw_s3 >> 16));
+                res = static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 16);
+            } else {
+                bool cond = eval_icmp(s0, s1, cmpf, is_signed_op);
+                res = cond ? raw_s2 : raw_s3;
+            }
         } else if (str_contains(meta.name, "MKVEC")) {
-            res = (s0 & 0xFFFFu) | ((s1 & 0xFFFFu) << 16);
+            if (str_contains(meta.variant, "v2i8")) {
+                uint32_t lane0 = static_cast<uint32_t>((insn.raw >> 38) & 3u);
+                uint32_t lane1 = static_cast<uint32_t>((insn.raw >> 36) & 3u);
+                uint32_t b0 = (raw_s0 >> (lane0 * 8u)) & 0xFFu;
+                uint32_t b1 = (raw_s1 >> (lane1 * 8u)) & 0xFFu;
+                res = b0 | (b1 << 8) | ((raw_s2 & 0xFFFFu) << 16);
+            } else {
+                uint32_t lane0 = static_cast<uint32_t>((insn.raw >> 28) & 1u);
+                uint32_t lane1 = static_cast<uint32_t>((insn.raw >> 26) & 1u);
+                uint32_t h0 = (raw_s0 >> (lane0 * 16u)) & 0xFFFFu;
+                uint32_t h1 = (raw_s1 >> (lane1 * 16u)) & 0xFFFFu;
+                res = h0 | (h1 << 16);
+            }
         } else if (insn.sem_class == NTERP_SEM_ALU_SEL || str_contains(meta.name, "MUX")) {
             res = alu_mux_i32(s0, s1, s2, static_cast<NterpMuxf>(insn.cmpf_muxf & 3u));
         } else if (str_eq(meta.name, "SHADD")) {
@@ -1074,33 +1931,34 @@ static bool exec_warp_insn(NterpWarpState &warp,
                                    : std::max(s0, s1);
             } else res = s0 + s1;
         } else if (insn.sem_class == NTERP_SEM_ALU_BITWISE || insn.sem_class == NTERP_SEM_ALU_SHIFT) {
+            bool is_v2_bw = str_contains(meta.variant, "v2");
+            uint32_t bw0 = is_v2_bw ? apply_v2i16_swz(raw_s0, insn.swz[0]) : s0;
+            uint32_t bw1 = is_v2_bw ? apply_v2i16_swz(raw_s1, insn.swz[1]) : s1;
             bool not2 = ((insn.raw >> 29) & 1u) != 0;
             bool not_res = ((insn.raw >> 30) & 1u) != 0;
             uint32_t c2 = not2 ? ~s2 : s2;
-            uint32_t sh = s1 & 0x1Fu;
-            if (str_contains(meta.name, "LSHIFT_OR")) res = (s0 << sh) | c2;
-            else if (str_contains(meta.name, "LSHIFT_AND")) res = (s0 << sh) & c2;
-            else if (str_contains(meta.name, "LSHIFT_XOR")) res = (s0 << sh) ^ c2;
-            else if (str_contains(meta.name, "LSHIFT")) res = (s0 << sh) | c2;
-            else if (str_contains(meta.name, "ARSHIFT")) res = alu_arshift_i32(s0, s1, true);
-            else if (str_contains(meta.name, "RSHIFT_OR")) res = (is_signed_op ? static_cast<uint32_t>(static_cast<int32_t>(s0) >> sh) : (s0 >> sh)) | c2;
-            else if (str_contains(meta.name, "RSHIFT_AND")) res = (is_signed_op ? static_cast<uint32_t>(static_cast<int32_t>(s0) >> sh) : (s0 >> sh)) & c2;
-            else if (str_contains(meta.name, "RSHIFT_XOR")) res = (is_signed_op ? static_cast<uint32_t>(static_cast<int32_t>(s0) >> sh) : (s0 >> sh)) ^ c2;
-            else if (str_contains(meta.name, "RSHIFT")) res = alu_rshift_i32(s0, s1, true);
-            else if (str_contains(meta.name, "AND")) res = s0 & c2;
-            else if (str_contains(meta.name, "OR")) res = s0 | c2;
-            else if (str_contains(meta.name, "XOR")) res = s0 ^ c2;
-            else res = ~s0;
+            uint32_t sh = bw1 & 0x1Fu;
+            if (str_contains(meta.name, "LSHIFT_OR")) res = (bw0 << sh) | c2;
+            else if (str_contains(meta.name, "LSHIFT_AND")) res = (bw0 << sh) & c2;
+            else if (str_contains(meta.name, "LSHIFT_XOR")) res = (bw0 << sh) ^ c2;
+            else if (str_contains(meta.name, "LSHIFT")) res = (bw0 << sh) | c2;
+            else if (str_contains(meta.name, "ARSHIFT")) res = alu_arshift_i32(bw0, bw1, true);
+            else if (str_contains(meta.name, "RSHIFT_OR")) res = (is_signed_op ? static_cast<uint32_t>(static_cast<int32_t>(bw0) >> sh) : (bw0 >> sh)) | c2;
+            else if (str_contains(meta.name, "RSHIFT_AND")) res = (is_signed_op ? static_cast<uint32_t>(static_cast<int32_t>(bw0) >> sh) : (bw0 >> sh)) & c2;
+            else if (str_contains(meta.name, "RSHIFT_XOR")) res = (is_signed_op ? static_cast<uint32_t>(static_cast<int32_t>(bw0) >> sh) : (bw0 >> sh)) ^ c2;
+            else if (str_contains(meta.name, "RSHIFT")) res = alu_rshift_i32(bw0, bw1, true);
+            else if (str_contains(meta.name, "AND")) res = bw0 & (insn.num_srcs >= 3u ? c2 : (not2 ? ~bw1 : bw1));
+            else if (str_contains(meta.name, "OR")) res = bw0 | (insn.num_srcs >= 3u ? c2 : (not2 ? ~bw1 : bw1));
+            else if (str_contains(meta.name, "XOR")) res = bw0 ^ (insn.num_srcs >= 3u ? c2 : (not2 ? ~bw1 : bw1));
+            else res = ~bw0;
             if (not_res) res = ~res;
         } else if (insn.sem_class == NTERP_SEM_ALU_SWAR) {
             bool is_v4 = str_contains(meta.variant, "v4") || str_contains(meta.variant, "i8");
             if (is_v4) {
                 res = str_contains(meta.name, "SUB") ? alu_isub_v4i8(s0, s1) : alu_iadd_v4i8(s0, s1);
             } else {
-                uint32_t a = apply_v2i16_swz(nterp_read_src32(warp, l, insn.src[0], insn.fau_page), insn.swz[0]);
-                uint32_t b = (insn.num_srcs >= 2u)
-                                 ? apply_v2i16_swz(nterp_read_src32(warp, l, insn.src[1], insn.fau_page), insn.swz[1])
-                                 : 0u;
+                uint32_t a = apply_v2i16_swz(raw_s0, insn.swz[0]);
+                uint32_t b = (insn.num_srcs >= 2u) ? apply_v2i16_swz(raw_s1, insn.swz[1]) : 0u;
                 res = str_contains(meta.name, "SUB") ? alu_isub_v2i16(a, b) : alu_iadd_v2i16(a, b);
             }
         } else if (insn.sem_class == NTERP_SEM_ALU_FP) {
@@ -1115,20 +1973,6 @@ static bool exec_warp_insn(NterpWarpState &warp,
             else if (str_contains(meta.name, "FMAX")) res = sf32_max(a, b);
             else res = sf32_fadd_rscale(a, b, 0);
             if (ftz_out) res = sf32_ftz(res);
-        } else if (str_contains(meta.name, "S32_TO_F32")) {
-            float f = static_cast<float>(static_cast<int32_t>(s0));
-            std::memcpy(&res, &f, 4u);
-        } else if (str_contains(meta.name, "U32_TO_F32")) {
-            float f = static_cast<float>(s0);
-            std::memcpy(&res, &f, 4u);
-        } else if (str_contains(meta.name, "F32_TO_S32")) {
-            float f = 0.0f;
-            std::memcpy(&f, &s0, 4u);
-            res = static_cast<uint32_t>(static_cast<int32_t>(f));
-        } else if (str_contains(meta.name, "F32_TO_U32")) {
-            float f = 0.0f;
-            std::memcpy(&f, &s0, 4u);
-            res = static_cast<uint32_t>(f);
         }
 
         uint8_t dst_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -1142,7 +1986,59 @@ static bool exec_warp_insn(NterpWarpState &warp,
 
     warp.pc += 8u;
     (void)code_bytes;
-    return true;
+    return NterpCfStatus::CONTINUE;
+}
+
+static void init_compute_warp(NterpWarpState &warp,
+                              const vulkend_dispatch_ctx_t *dispatch,
+                              uint8_t arch, uint8_t warp_width,
+                              uint64_t wls_base_va, uint64_t tls_base_va,
+                              uint32_t wx, uint32_t wy, uint32_t wz,
+                              uint32_t lsx, uint32_t lsy, uint32_t lsz,
+                              uint32_t widx) noexcept {
+    warp.init(arch, warp_width);
+    warp.specials.resource_table_pointer = dispatch->srt_va;
+    warp.specials.workgroup_local_pointer = wls_base_va;
+    warp.specials.thread_local_pointer = tls_base_va;
+    if (dispatch->fau_words && dispatch->fau_word_count > 0) {
+        uint32_t copy_n = std::min<uint32_t>(dispatch->fau_word_count, kNterpFauWords);
+        std::memcpy(warp.fau_uniforms, dispatch->fau_words, copy_n * sizeof(uint32_t));
+    }
+
+    const uint32_t total_local = lsx * lsy * lsz;
+    const uint32_t lane_base = widx * warp_width;
+    uint32_t active_mask = 0;
+    for (uint8_t l = 0; l < warp_width; ++l) {
+        uint32_t lid = lane_base + l;
+        if (lid >= total_local) break;
+        active_mask |= (1u << l);
+        uint32_t lx = lid % lsx;
+        uint32_t ly = (lid / lsx) % lsy;
+        uint32_t lz = lid / (lsx * lsy);
+
+        uint32_t global_x = wx * lsx + lx;
+        uint32_t global_y = wy * lsy + ly;
+        uint32_t global_z = wz * lsz + lz;
+
+        warp.gpr[l][55] = ((ly & 0xFFFFu) << 16) | (lx & 0xFFFFu);
+        warp.gpr[l][56] = lz & 0xFFFFu;
+        warp.gpr[l][57] = wx;
+        warp.gpr[l][58] = wy;
+        warp.gpr[l][59] = wz;
+        warp.gpr[l][60] = global_x;
+        warp.gpr[l][61] = global_y;
+        warp.gpr[l][62] = global_z;
+
+        if (dispatch->ssbo_count >= 1u) {
+            warp.gpr[l][0] = static_cast<uint32_t>(dispatch->ssbo_vas[0] & 0xFFFFFFFFu);
+            warp.gpr[l][1] = static_cast<uint32_t>(dispatch->ssbo_vas[0] >> 32);
+        }
+        if (dispatch->ssbo_count >= 2u) {
+            warp.gpr[l][2] = static_cast<uint32_t>(dispatch->ssbo_vas[1] & 0xFFFFFFFFu);
+            warp.gpr[l][3] = static_cast<uint32_t>(dispatch->ssbo_vas[1] >> 32);
+        }
+    }
+    warp.active_mask = active_mask;
 }
 
 static int adapter_execute_direct_cb(void *ctx, const struct vulkend_dispatch_ctx *dispatch) {
@@ -1188,65 +2084,20 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
     const uint32_t warps_per_wg = (total_local + warp_width - 1u) / warp_width;
 
     SrtCache srt_cache{};
-    NterpWarpState warp{};
-    warp.init(arch, warp_width);
-    warp.specials.resource_table_pointer = dispatch->srt_va;
-    warp.specials.workgroup_local_pointer = wls_base_va;
-    warp.specials.thread_local_pointer = tls_base_va;
-    if (dispatch->fau_words && dispatch->fau_word_count > 0) {
-        uint32_t copy_n = std::min<uint32_t>(dispatch->fau_word_count, kNterpFauWords);
-        std::memcpy(warp.fau_uniforms, dispatch->fau_words, copy_n * sizeof(uint32_t));
-    }
+    constexpr uint32_t kMaxSteps = 65536u;
 
-    for (uint32_t wz = 0; wz < wgz; ++wz) {
-        for (uint32_t wy = 0; wy < wgy; ++wy) {
-            for (uint32_t wx = 0; wx < wgx; ++wx) {
-                for (uint32_t widx = 0; widx < warps_per_wg; ++widx) {
-                    warp.pc = 0;
-                    warp.discard_mask = 0;
-                    warp.scoreboard_pending = 0;
-                    std::memset(warp.gpr, 0, static_cast<size_t>(warp_width) * sizeof(warp.gpr[0]));
-
-                    const uint32_t lane_base = widx * warp_width;
-                    uint32_t active_mask = 0;
-                    for (uint8_t l = 0; l < warp_width; ++l) {
-                        uint32_t lid = lane_base + l;
-                        if (lid >= total_local) break;
-                        active_mask |= (1u << l);
-                        uint32_t lx = lid % lsx;
-                        uint32_t ly = (lid / lsx) % lsy;
-                        uint32_t lz = lid / (lsx * lsy);
-
-                        uint32_t global_x = wx * lsx + lx;
-                        uint32_t global_y = wy * lsy + ly;
-                        uint32_t global_z = wz * lsz + lz;
-
-                        warp.gpr[l][55] = ((ly & 0xFFFFu) << 16) | (lx & 0xFFFFu);
-                        warp.gpr[l][56] = lz & 0xFFFFu;
-                        warp.gpr[l][57] = wx;
-                        warp.gpr[l][58] = wy;
-                        warp.gpr[l][59] = wz;
-                        warp.gpr[l][60] = global_x;
-                        warp.gpr[l][61] = global_y;
-                        warp.gpr[l][62] = global_z;
-
-                        if (dispatch->ssbo_count >= 1u) {
-                            warp.gpr[l][0] = static_cast<uint32_t>(dispatch->ssbo_vas[0] & 0xFFFFFFFFu);
-                            warp.gpr[l][1] = static_cast<uint32_t>(dispatch->ssbo_vas[0] >> 32);
-                        }
-                        if (dispatch->ssbo_count >= 2u) {
-                            warp.gpr[l][2] = static_cast<uint32_t>(dispatch->ssbo_vas[1] & 0xFFFFFFFFu);
-                            warp.gpr[l][3] = static_cast<uint32_t>(dispatch->ssbo_vas[1] >> 32);
-                        }
-                    }
-                    warp.active_mask = active_mask;
-
+    if (warps_per_wg <= 1u) {
+        NterpWarpState warp{};
+        for (uint32_t wz = 0; wz < wgz; ++wz) {
+            for (uint32_t wy = 0; wy < wgy; ++wy) {
+                for (uint32_t wx = 0; wx < wgx; ++wx) {
+                    init_compute_warp(warp, dispatch, arch, warp_width,
+                                      wls_base_va, tls_base_va, wx, wy, wz, lsx, lsy, lsz, 0u);
                     NterpReconvStack reconv{};
                     NterpScoreboard sb{};
                     sb.reset();
 
                     uint32_t step = 0;
-                    constexpr uint32_t kMaxSteps = 65536u;
                     while (step < kMaxSteps) {
                         if (warp.pc >= dispatch->code_bytes || warp.active_mask == 0u) {
                             if (reconv.depth > 0) {
@@ -1265,8 +2116,9 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                         const NterpInsn &insn = decoded[warp.pc / 8u];
                         NterpFault f = NTERP_FAULT_NONE;
                         uint64_t fva = 0;
-                        if (!exec_warp_insn(warp, reconv, sb, insn, dispatch, &srt_cache,
-                                            dispatch->code_bytes, &f, &fva)) {
+                        NterpCfStatus cf = exec_warp_insn(warp, reconv, sb, insn, dispatch, &srt_cache,
+                                                          dispatch->code_bytes, &f, &fva);
+                        if (cf == NterpCfStatus::FAULT) {
                             last_fault = f;
                             last_fault_pc = warp.pc;
                             last_fault_va = fva;
@@ -1286,6 +2138,72 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                         nterp_check_reconverge(warp, reconv);
                     }
                     warps_executed++;
+                }
+            }
+        }
+    } else {
+        const uint32_t wg_warps = std::min<uint32_t>(warps_per_wg, kNterpMaxWorkgroupWarps);
+        std::vector<NterpWarpState> warps(wg_warps);
+        std::vector<NterpReconvStack> reconvs(wg_warps);
+        std::vector<NterpScoreboard> sbs(wg_warps);
+
+        for (uint32_t wz = 0; wz < wgz; ++wz) {
+            for (uint32_t wy = 0; wy < wgy; ++wy) {
+                for (uint32_t wx = 0; wx < wgx; ++wx) {
+                    for (uint32_t widx = 0; widx < wg_warps; ++widx) {
+                        init_compute_warp(warps[widx], dispatch, arch, warp_width,
+                                          wls_base_va, tls_base_va, wx, wy, wz, lsx, lsy, lsz, widx);
+                        reconvs[widx].reset();
+                        sbs[widx].reset();
+                    }
+
+                    NterpWorkgroup wg{};
+                    wg.init(wg_warps, warps.data(), reconvs.data());
+                    NterpFault wg_fault = wg.run(
+                        [&](uint32_t widx, NterpWarpState &w, NterpReconvStack &rc, NterpFault *out_f) -> NterpCfStatus {
+                            if (w.pc >= dispatch->code_bytes || w.active_mask == 0u) {
+                                if (rc.depth > 0) {
+                                    nterp_check_reconverge(w, rc);
+                                    if (w.pc < dispatch->code_bytes && w.active_mask != 0u) {
+                                        return NterpCfStatus::CONTINUE;
+                                    }
+                                }
+                                return NterpCfStatus::END_WARP;
+                            }
+                            if ((w.pc & 7u) != 0u) {
+                                if (out_f) *out_f = NTERP_FAULT_INSTR_INVALID_PC;
+                                last_fault_pc = w.pc;
+                                return NterpCfStatus::FAULT;
+                            }
+                            const NterpInsn &insn = decoded[w.pc / 8u];
+                            NterpFault f = NTERP_FAULT_NONE;
+                            uint64_t fva = 0;
+                            NterpCfStatus cf = exec_warp_insn(w, rc, sbs[widx], insn, dispatch, &srt_cache,
+                                                              dispatch->code_bytes, &f, &fva);
+                            if (cf == NterpCfStatus::FAULT) {
+                                if (out_f) *out_f = f;
+                                last_fault_pc = w.pc;
+                                last_fault_va = fva;
+                                return NterpCfStatus::FAULT;
+                            }
+                            instructions_executed++;
+                            if (insn.flow == 8u || insn.flow == 15u) {
+                                if (rc.depth > 0) {
+                                    nterp_check_reconverge(w, rc);
+                                    if (w.pc < dispatch->code_bytes && w.active_mask != 0u) {
+                                        return NterpCfStatus::CONTINUE;
+                                    }
+                                }
+                                return NterpCfStatus::END_WARP;
+                            }
+                            return cf;
+                        },
+                        kMaxSteps);
+                    if (wg_fault != NTERP_FAULT_NONE) {
+                        last_fault = wg_fault;
+                        return -1;
+                    }
+                    warps_executed += wg_warps;
                 }
             }
         }
