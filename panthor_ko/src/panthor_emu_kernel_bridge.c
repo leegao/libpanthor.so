@@ -522,6 +522,9 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg);
 struct panthor_dmabuf_resv_slot {
 	bool active;
 	int fd;
+	bool has_stat;
+	dev_t st_dev;
+	ino_t st_ino;
 	struct drm_gem_object *obj;
 };
 static struct panthor_dmabuf_resv_slot g_dmabuf_resv[PANTHOR_MAX_DMABUF_RESV];
@@ -531,12 +534,17 @@ static void panthor_dmabuf_resv_register(int fd, struct drm_gem_object *obj)
 {
 	if (fd < 0 || !obj)
 		return;
+	struct stat st;
+	bool has_stat = (fstat(fd, &st) == 0);
 	pthread_mutex_lock(&g_dmabuf_resv_lock);
 	for (int i = 0; i < PANTHOR_MAX_DMABUF_RESV; i++) {
 		if (g_dmabuf_resv[i].active && g_dmabuf_resv[i].fd == fd) {
 			drm_gem_object_put(g_dmabuf_resv[i].obj);
 			drm_gem_object_get(obj);
 			g_dmabuf_resv[i].obj = obj;
+			g_dmabuf_resv[i].has_stat = has_stat;
+			g_dmabuf_resv[i].st_dev = has_stat ? st.st_dev : 0;
+			g_dmabuf_resv[i].st_ino = has_stat ? st.st_ino : 0;
 			pthread_mutex_unlock(&g_dmabuf_resv_lock);
 			return;
 		}
@@ -545,6 +553,9 @@ static void panthor_dmabuf_resv_register(int fd, struct drm_gem_object *obj)
 		if (!g_dmabuf_resv[i].active) {
 			g_dmabuf_resv[i].active = true;
 			g_dmabuf_resv[i].fd = fd;
+			g_dmabuf_resv[i].has_stat = has_stat;
+			g_dmabuf_resv[i].st_dev = has_stat ? st.st_dev : 0;
+			g_dmabuf_resv[i].st_ino = has_stat ? st.st_ino : 0;
 			drm_gem_object_get(obj);
 			g_dmabuf_resv[i].obj = obj;
 			break;
@@ -557,10 +568,17 @@ static struct drm_gem_object *panthor_dmabuf_resv_lookup(int fd)
 {
 	if (fd < 0)
 		return NULL;
+	struct stat st;
+	bool has_stat = (fstat(fd, &st) == 0);
 	struct drm_gem_object *obj = NULL;
 	pthread_mutex_lock(&g_dmabuf_resv_lock);
 	for (int i = 0; i < PANTHOR_MAX_DMABUF_RESV; i++) {
-		if (g_dmabuf_resv[i].active && g_dmabuf_resv[i].fd == fd) {
+		if (!g_dmabuf_resv[i].active)
+			continue;
+		if (g_dmabuf_resv[i].fd == fd ||
+		    (has_stat && g_dmabuf_resv[i].has_stat &&
+		     g_dmabuf_resv[i].st_dev == st.st_dev &&
+		     g_dmabuf_resv[i].st_ino == st.st_ino)) {
 			obj = g_dmabuf_resv[i].obj;
 			drm_gem_object_get(obj);
 			break;
@@ -791,27 +809,46 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			return -1;
 		}
 		int memfd = -1;
+		uint64_t bo_gpa = 0;
 		size_t bo_sz = 0;
-		ret = ukshim_drm_gem_get_backing(obj, &memfd, NULL, NULL, &bo_sz);
+		ret = ukshim_drm_gem_get_backing(obj, &memfd, NULL, &bo_gpa, &bo_sz);
 		ph->fd = -1;
-		if (ret == 0 && memfd >= 0) {
-			/* Prefer real kernel dma_buf via /dev/udmabuf so X11 DRI3 and Wayland
-			 * zwp_linux_dmabuf_v1 accept the exported FD on headed Linux hosts. */
-			int ufd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
-			if (ufd >= 0) {
-				struct udmabuf_create uc;
-				memset(&uc, 0, sizeof(uc));
-				uc.memfd = (uint32_t)memfd;
-				uc.flags = (ph->flags & DRM_CLOEXEC) ? UDMABUF_FLAGS_CLOEXEC : 0;
-				uc.offset = 0;
-				uc.size = bo_sz ? (uint64_t)bo_sz : PAGE_SIZE;
-				int dmabuf_fd = ioctl(ufd, UDMABUF_CREATE, &uc);
-				close(ufd);
-				if (dmabuf_fd >= 0)
-					ph->fd = dmabuf_fd;
+		if (ret == 0) {
+			int src_fd = memfd;
+			off_t src_off = 0;
+			if (src_fd < 0 && bo_gpa)
+				src_fd = ukshim_phys_arena_get_slab_fd(bo_gpa, &src_off);
+			if (src_fd >= 0) {
+				/* Prefer real kernel dma_buf via /dev/udmabuf so X11 DRI3 and Wayland
+				 * zwp_linux_dmabuf_v1 accept the exported FD on headed Linux hosts. */
+				int ufd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+				if (ufd >= 0) {
+					struct udmabuf_create uc;
+					memset(&uc, 0, sizeof(uc));
+					uc.memfd = (uint32_t)src_fd;
+					uc.flags = (ph->flags & DRM_CLOEXEC) ? UDMABUF_FLAGS_CLOEXEC : 0;
+					uc.offset = (uint64_t)src_off;
+					uc.size = bo_sz ? (uint64_t)bo_sz : PAGE_SIZE;
+					int dmabuf_fd = ioctl(ufd, UDMABUF_CREATE, &uc);
+					close(ufd);
+					if (dmabuf_fd >= 0)
+						ph->fd = dmabuf_fd;
+				}
 			}
-			if (ph->fd < 0)
+			if (ph->fd < 0 && memfd >= 0) {
 				ph->fd = (ph->flags & DRM_CLOEXEC) ? fcntl(memfd, F_DUPFD_CLOEXEC, 0) : dup(memfd);
+			} else if (ph->fd < 0) {
+				/* Slab-backed BO in headless/sandbox without /dev/udmabuf: create a
+				 * lightweight sized placeholder memfd keyed by (st_dev, st_ino) for
+				 * zero-copy PRIME_FD_TO_HANDLE re-import. */
+				int pfd = memfd_create("panthor_prime", (ph->flags & DRM_CLOEXEC) ? MFD_CLOEXEC : 0);
+				if (pfd >= 0) {
+					if (ftruncate(pfd, (off_t)(bo_sz ? bo_sz : PAGE_SIZE)) == 0)
+						ph->fd = pfd;
+					else
+						close(pfd);
+				}
+			}
 		}
 		if (ph->fd >= 0)
 			panthor_dmabuf_resv_register(ph->fd, obj);
@@ -833,8 +870,13 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		if (ret == 0) {
 			struct drm_gem_object *obj = drm_gem_object_lookup(filp, handle);
 			if (obj) {
-				int dup_fd = fcntl(ph->fd, F_DUPFD_CLOEXEC, 0);
 				int arc = -EINVAL;
+				struct drm_gem_object *src_obj = panthor_dmabuf_resv_lookup(ph->fd);
+				if (src_obj) {
+					arc = ukshim_drm_gem_share_backing(obj, src_obj);
+					drm_gem_object_put(src_obj);
+				}
+				int dup_fd = (arc == 0) ? -1 : fcntl(ph->fd, F_DUPFD_CLOEXEC, 0);
 				if (dup_fd >= 0) {
 					size_t aligned_sz = (size_t)((sz + PAGE_SIZE - 1ULL) & ~(u64)(PAGE_SIZE - 1ULL));
 					void *va = mmap(NULL, aligned_sz, PROT_READ | PROT_WRITE, MAP_SHARED, dup_fd, 0);
@@ -960,11 +1002,16 @@ void *panthor_emu_mmap_drm(void *addr, size_t len, int prot, int flags, int fd, 
 	if (obj) {
 		int memfd = -1;
 		void *host_va = NULL;
+		uint64_t bo_gpa = 0;
 		size_t bo_sz = 0;
-		int ret = ukshim_drm_gem_get_backing(obj, &memfd, &host_va, NULL, &bo_sz);
+		int ret = ukshim_drm_gem_get_backing(obj, &memfd, &host_va, &bo_gpa, &bo_sz);
 		drm_gem_object_put(obj);
-		if (ret == 0 && memfd >= 0) {
-			void *p = mmap(addr, len, prot, (flags & ~MAP_ANONYMOUS) | MAP_SHARED, memfd, 0);
+		int map_fd = memfd;
+		off_t map_off = 0;
+		if (ret == 0 && map_fd < 0 && bo_gpa)
+			map_fd = ukshim_phys_arena_get_slab_fd(bo_gpa, &map_off);
+		if (ret == 0 && map_fd >= 0) {
+			void *p = mmap(addr, len, prot, (flags & ~MAP_ANONYMOUS) | MAP_SHARED, map_fd, map_off);
 			if (p != MAP_FAILED) {
 				pthread_mutex_lock(&g_mmaps_lock);
 				for (int i = 0; i < EMU_MAX_MMAPS; i++) {

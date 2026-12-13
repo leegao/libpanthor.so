@@ -594,6 +594,7 @@ void pack_mali_pixel(uint32_t fmt22, uint32_t reg_fmt, const uint32_t in_rgba[4]
 
 struct TexSurfaceInfo {
     uint32_t fmt22 = 0;
+    uint32_t tex_dim = 2; /* 0=Cube, 1=1D, 2=2D, 3=3D */
     uint32_t width = 1;
     uint32_t height = 1;
     uint32_t max_z = 1;
@@ -674,6 +675,7 @@ static bool read_tex_surface_info_uncached(const vulkend_dispatch_ctx_t *dispatc
     out->levels = ((tex[2] >> 16) & 0x1Fu) + 1u;
     out->surfaces_va = (static_cast<uint64_t>(tex[5]) << 32) | static_cast<uint64_t>(tex[4]);
     const uint32_t tex_dim = (tex[0] >> 4) & 7u; /* 0=Cube, 1=1D, 2=2D, 3=3D */
+    out->tex_dim = tex_dim;
     out->array_size = (tex[6] & 0xFFFFu) + 1u;
     if (tex_dim == 0u) {
         /* Mali Cube Texture descriptors store cube count in array_size with 6 planes per cube. */
@@ -763,12 +765,18 @@ static uint64_t calc_texel_va(const vulkend_dispatch_ctx_t *dispatch,
            static_cast<uint64_t>(x) * bpp;
 }
 
+static inline uint32_t unpack_tex_coord_z(uint32_t tex_dim, uint32_t zw) noexcept {
+    /* Valhall LEA_TEX / LD_TEX src1 packs 3D z-slice in [15:0] and array layer in [31:16]. */
+    return (tex_dim == 3u) ? (zw & 0xFFFFu) : ((zw >> 16) & 0xFFFFu);
+}
+
 bool resolve_lea_tex_addr(const vulkend_dispatch_ctx_t *dispatch,
                                  uint32_t tbl, uint32_t idx,
-                                 uint32_t x, uint32_t y, uint32_t z,
+                                 uint32_t x, uint32_t y, uint32_t zw,
                                  uint64_t *out_va, uint32_t *out_cvt) noexcept {
     TexSurfaceInfo si{};
     if (!read_tex_surface_info(dispatch, tbl, idx, &si)) return false;
+    uint32_t z = unpack_tex_coord_z(si.tex_dim, zw);
     if (out_cvt) *out_cvt = si.fmt22 | ((si.bpp & 0xFFu) << 24);
     if (out_va) *out_va = calc_texel_va(dispatch, si, x, y, z);
     return true;
@@ -1462,7 +1470,6 @@ bool exec_ld_tex_op(NterpWarpState &warp,
         uint32_t zw = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : 0u;
         uint32_t x = xy & 0xFFFFu;
         uint32_t y = (xy >> 16) & 0xFFFFu;
-        uint32_t z = zw & 0xFFFFu; /* Valhall LEA_TEX/LD_TEX src1 packs z in [15:0], sample/lod in [31:16]. */
         uint32_t tbl = 0, idx = 0;
         if (is_imm) {
             tbl = static_cast<uint32_t>((insn.raw >> 16) & 0xFu);
@@ -1479,6 +1486,7 @@ bool exec_ld_tex_op(NterpWarpState &warp,
             if (out_fault) *out_fault = NTERP_FAULT_MMU_TRANSLATION;
             return false;
         }
+        uint32_t z = unpack_tex_coord_z(si.tex_dim, zw);
         uint32_t mali_fmt = (si.fmt22 >> 12) & 0xFFu;
         bool is_raw = (mali_fmt <= 4u) || (mali_fmt == 8u) || (mali_fmt == 9u) || (mali_fmt == 10u);
         if (is_raw && !si.is_afbc) {

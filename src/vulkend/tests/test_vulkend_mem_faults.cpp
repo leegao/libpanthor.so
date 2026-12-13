@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -126,6 +127,23 @@ int main() {
     assert(st.fault_kind == VULKEND_FAULT_MMU_PERMISSION);
     assert(rf.count == 4);
     assert(rf.last.as_faultstatus == 0x2CBu);
+
+    auto check_eq = [](uint32_t got, uint32_t exp, const char *label) {
+        if (got != exp) {
+            std::fprintf(stderr, "FAIL %s: got=0x%x expected=0x%x\n", label, got, exp);
+            std::abort();
+        }
+    };
+    check_eq(vulkend_encode_as_faultstatus(VULKEND_FAULT_TILER_OOM, 0, VULKEND_FAULT_ACCESS_WRITE),
+             0x260u, "TILER_OOM");
+    check_eq(vulkend_encode_as_faultstatus(VULKEND_FAULT_CS_INVALID, 0, VULKEND_FAULT_ACCESS_READ),
+             0x149u, "CS_INVALID");
+    check_eq(vulkend_encode_as_faultstatus(VULKEND_FAULT_GPU_INTERNAL, 0, static_cast<vulkend_fault_access_t>(0)),
+             0x068u, "GPU_INTERNAL");
+    check_eq(vulkend_encode_as_faultstatus(VULKEND_FAULT_DATA_INVALID, 0, VULKEND_FAULT_ACCESS_READ),
+             0x158u, "DATA_INVALID");
+    check_eq(vulkend_encode_as_faultstatus(VULKEND_FAULT_INSTR_INVALID_ENC, 0, VULKEND_FAULT_ACCESS_EXEC),
+             0x350u, "INSTR_INVALID_ENC");
 
     vulkend_mem_destroy(mem);
     std::printf("PASS: test_vulkend_mem_faults (cross-page LPAE, RO/XN/BDA faults)\n");

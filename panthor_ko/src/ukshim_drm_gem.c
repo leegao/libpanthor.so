@@ -13,6 +13,7 @@
 #include <string.h>
 
 struct ukshim_gem_backing {
+	int refcount;
 	int memfd;
 	void *host_va;
 	uint64_t gpa;
@@ -66,6 +67,7 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 	struct ukshim_gem_backing *bk = (struct ukshim_gem_backing *)calloc(1, sizeof(*bk));
 	if (!bk)
 		return ERR_PTR(-ENOMEM);
+	bk->refcount = 1;
 	bk->memfd = -1;
 	bk->size = aligned;
 	bk->nr_pages = nr_pages;
@@ -113,18 +115,20 @@ void drm_gem_put_pages(struct drm_gem_object *obj, struct page **pages,
 	if (!obj || !obj->ukshim_backing)
 		return;
 	struct ukshim_gem_backing *bk = (struct ukshim_gem_backing *)obj->ukshim_backing;
+	obj->ukshim_backing = NULL;
+	if (__atomic_sub_fetch(&bk->refcount, 1, __ATOMIC_ACQ_REL) > 0)
+		return;
 	if (bk->pages) {
 		for (size_t i = 0; i < bk->nr_pages; i++)
 			free(bk->pages[i]);
 		free(bk->pages);
 	}
 	const struct panthor_host_abi *abi = panthor_host_abi_get();
-	if (abi && abi->mem_bo_free && bk->memfd >= 0)
+	if (abi && abi->mem_bo_free)
 		abi->mem_bo_free(abi->backend_ctx, bk->memfd, bk->host_va, bk->size);
 	else if (bk->host_va)
 		ukshim_phys_free_pages(bk->host_va, bk->nr_pages);
 	free(bk);
-	obj->ukshim_backing = NULL;
 }
 
 
@@ -143,6 +147,7 @@ int ukshim_drm_gem_attach_backing(struct drm_gem_object *obj, int fd, void *host
 	struct ukshim_gem_backing *bk = (struct ukshim_gem_backing *)calloc(1, sizeof(*bk));
 	if (!bk)
 		return -ENOMEM;
+	bk->refcount = 1;
 	bk->memfd = fd;
 	bk->host_va = host_va;
 	bk->gpa = gpa;
@@ -164,6 +169,28 @@ int ukshim_drm_gem_attach_backing(struct drm_gem_object *obj, int fd, void *host
 	}
 	obj->size = aligned;
 	obj->ukshim_backing = bk;
+	return 0;
+}
+
+int ukshim_drm_gem_share_backing(struct drm_gem_object *dst, struct drm_gem_object *src)
+{
+	if (!dst || !src)
+		return -EINVAL;
+	if (!src->ukshim_backing) {
+		struct page **pgs = drm_gem_get_pages(src);
+		if (IS_ERR(pgs))
+			return (int)PTR_ERR(pgs);
+	}
+	struct ukshim_gem_backing *bk = (struct ukshim_gem_backing *)src->ukshim_backing;
+	if (!bk)
+		return -EINVAL;
+	if (dst->ukshim_backing == bk)
+		return 0;
+	__atomic_add_fetch(&bk->refcount, 1, __ATOMIC_ACQ_REL);
+	if (dst->ukshim_backing)
+		drm_gem_put_pages(dst, NULL, false, false);
+	dst->size = bk->size;
+	dst->ukshim_backing = bk;
 	return 0;
 }
 

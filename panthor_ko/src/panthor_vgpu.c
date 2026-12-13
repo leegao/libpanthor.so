@@ -618,6 +618,19 @@ static int vgpu_mem_bo_alloc(void *ctx, size_t size, uint32_t flags,
 {
 	(void)ctx; (void)flags;
 	size_t aligned = (size + UKSHIM_PAGE_SIZE - 1) & UKSHIM_PAGE_MASK;
+	size_t nr_pages = aligned >> UKSHIM_PAGE_SHIFT;
+
+	/* Prefer the shared ukshim_phys_arena slab so BO allocations do not consume
+	 * one process file descriptor per BO (avoiding EMFILE under ulimit -n 1024). */
+	uint64_t slab_gpa = 0;
+	void *slab_va = ukshim_phys_alloc_pages(nr_pages, &slab_gpa);
+	if (slab_va && slab_gpa) {
+		*out_memfd = -1;
+		*out_host_va = slab_va;
+		*out_gpa = slab_gpa;
+		return 0;
+	}
+
 	int fd = memfd_create("panthor_bo", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (fd < 0)
 		fd = memfd_create("panthor_bo", MFD_CLOEXEC);
@@ -651,14 +664,18 @@ static void vgpu_mem_bo_free(void *ctx, int memfd, void *host_va, size_t size)
 {
 	(void)ctx;
 	size_t aligned = (size + UKSHIM_PAGE_SIZE - 1) & UKSHIM_PAGE_MASK;
+	if (memfd < 0) {
+		if (host_va)
+			ukshim_phys_free_pages(host_va, aligned >> UKSHIM_PAGE_SHIFT);
+		return;
+	}
 	if (host_va) {
 		uint64_t gpa = ukshim_virt_to_phys(host_va);
 		if (gpa)
 			ukshim_phys_unregister_external(gpa, aligned);
 		munmap(host_va, aligned);
 	}
-	if (memfd >= 0)
-		close(memfd);
+	close(memfd);
 }
 
 static void vgpu_mmu_as_notify(void *ctx, uint32_t as_nr,

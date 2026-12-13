@@ -1047,7 +1047,6 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         uint32_t zw = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : 0u;
                         uint32_t x = xy & 0xFFFFu;
                         uint32_t y = (xy >> 16) & 0xFFFFu;
-                        uint32_t z = zw & 0xFFFFu; /* Valhall LEA_TEX/LD_TEX src1 packs z in [15:0], sample/lod in [31:16]. */
                         uint32_t tbl = 0, idx = 0;
                         if (is_imm) {
                             tbl = static_cast<uint32_t>((insn.raw >> 16) & 0xFu);
@@ -1060,7 +1059,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         }
                         uint64_t texel_va = 0;
                         uint32_t cvt_desc = 0;
-                        if (!resolve_lea_tex_addr(dispatch, tbl, idx, x, y, z, &texel_va, &cvt_desc)) {
+                        if (!resolve_lea_tex_addr(dispatch, tbl, idx, x, y, zw, &texel_va, &cvt_desc)) {
                             if (out_fault_va) *out_fault_va = dispatch->srt_va;
                             if (out_fault) *out_fault = NTERP_FAULT_MMU_TRANSLATION;
                             return NterpCfStatus::FAULT;

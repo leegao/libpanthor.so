@@ -259,6 +259,27 @@ WAVE7_CASES: List[str] = [
 ]
 
 
+
+WAVE8_CASES: List[str] = [
+    # Indirect indexed draw & multi-draw (3 cases)
+    "dEQP-VK.draw.renderpass.indirect_draw.indexed.indirect_draw.triangle_list",
+    "dEQP-VK.draw.renderpass.indirect_draw.indexed.indirect_draw.triangle_list_multi_draw",
+    "dEQP-VK.draw.renderpass.indirect_draw.indexed.indirect_draw.triangle_strip",
+    # Synchronization2 binary semaphore, fence & barrier (3 cases)
+    "dEQP-VK.synchronization2.op.single_queue.binary_semaphore.write_copy_buffer_read_copy_buffer.buffer_16384",
+    "dEQP-VK.synchronization2.op.single_queue.fence.write_fill_buffer_read_copy_buffer.buffer_16384",
+    "dEQP-VK.synchronization2.op.single_queue.barrier.write_fill_buffer_read_copy_buffer.buffer_16384",
+    # Compute SSBO atomic operations (3 cases)
+    "dEQP-VK.glsl.atomic_operations.add_unsigned_compute",
+    "dEQP-VK.glsl.atomic_operations.min_signed_compute",
+    "dEQP-VK.glsl.atomic_operations.comp_swap_unsigned_compute",
+    # Dynamic state: viewport, scissor & blend constants (3 cases)
+    "dEQP-VK.dynamic_state.monolithic.vp_state.viewport",
+    "dEQP-VK.dynamic_state.monolithic.vp_state.scissor",
+    "dEQP-VK.dynamic_state.monolithic.cb_state.blend_constants",
+]
+
+
 def build_icd_env(
     icd: str,
     repo_root: Path,
@@ -426,7 +447,8 @@ def main() -> int:
     parser.add_argument("--case", action="append", default=[], help="Specific case(s) to run.")
     parser.add_argument("--wave6", action="store_true", help="Run the 16-case Wave-6 expansion suite.")
     parser.add_argument("--wave7", action="store_true", help="Run the 24-case Wave-7 expansion suite (subgroups, 3D/cube textures, dynamic rendering).")
-    parser.add_argument("--all-waves", action="store_true", help="Run Wave-1..5 (160) + Wave-6 (16) + Wave-7 (24) = 200 cases.")
+    parser.add_argument("--wave8", action="store_true", help="Run the 12-case Wave-8 expansion suite (indirect draw, sync2, compute atomics, dynamic state, MSAA resolve).")
+    parser.add_argument("--all-waves", action="store_true", help="Run Wave-1..5 (160) + Wave-6 (16) + Wave-7 (24) + Wave-8 (12) = 212 cases.")
     parser.add_argument("--filter", default="", help="Optional substring filter on selected cases.")
     parser.add_argument("--out-json", type=Path, default=None, help="Write full JSON report here.")
     args = parser.parse_args()
@@ -457,7 +479,9 @@ def main() -> int:
         ]
     else:
         if args.all_waves:
-            cases = DEFAULT_CASES + WAVE6_CASES + WAVE7_CASES
+            cases = DEFAULT_CASES + WAVE6_CASES + WAVE7_CASES + WAVE8_CASES
+        elif args.wave8:
+            cases = WAVE8_CASES
         elif args.wave7:
             cases = WAVE7_CASES
         elif args.wave6:

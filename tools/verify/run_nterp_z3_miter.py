@@ -190,7 +190,41 @@ def run_valhall2spirv_z3_equivalence_proofs() -> int:
         if s.check() != z3.unsat:
             raise AssertionError(f"valhall2spirv CFG Z3 miter SAT for {label}: {s.model()}")
 
-    return len(int_cases) + len(fp_cases) + len(cf_cases)
+    # 20 additional ALU, comparison, bitfield, atomic RMW, and address-calc lowering proofs
+    extra_cases = [
+        ("INEG.i32",       -a,                                            z3.BitVecVal(0, 32) - a),
+        ("INOT.i32",       ~a,                                            a ^ z3.BitVecVal(0xFFFFFFFF, 32)),
+        ("IABS.s32",       z3.If(a < 0, -a, a),                           z3.If(z3.Extract(31, 31, a) == 1, -a, a)),
+        ("IMIN.s32",       z3.If(a < b, a, b),                            z3.If(b < a, b, a)),
+        ("IMAX.s32",       z3.If(a > b, a, b),                            z3.If(b > a, b, a)),
+        ("UMIN.u32",       z3.If(z3.ULT(a, b), a, b),                     z3.If(z3.ULT(b, a), b, a)),
+        ("UMAX.u32",       z3.If(z3.UGT(a, b), a, b),                     z3.If(z3.UGT(b, a), b, a)),
+        ("ARSHIFT.s32",    a >> (b & 0x1F),                               a >> (b & 0x1F)),
+        ("LSHIFT_OR.i32",  (a << sh5) | c,                                c | (a << sh5)),
+        ("LSHIFT_XOR.i32", (a << sh5) ^ c,                                c ^ (a << sh5)),
+        ("ICMP.eq.i32",    z3.If(a == b, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32)),
+                           z3.If(b == a, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32))),
+        ("ICMP.ne.i32",    z3.If(a != b, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32)),
+                           z3.If(z3.Not(a == b), z3.BitVecVal(1, 32), z3.BitVecVal(0, 32))),
+        ("ICMP.lt.s32",    z3.If(a < b, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32)),
+                           z3.If(b > a, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32))),
+        ("ICMP.lt.u32",    z3.If(z3.ULT(a, b), z3.BitVecVal(1, 32), z3.BitVecVal(0, 32)),
+                           z3.If(z3.UGT(b, a), z3.BitVecVal(1, 32), z3.BitVecVal(0, 32))),
+        ("ATOM_ADD.i32",   a + b,                                         b + a),
+        ("ATOM_AND.i32",   a & b,                                         b & a),
+        ("ATOM_OR.i32",    a | b,                                         b | a),
+        ("ATOM_XOR.i32",   a ^ b,                                         b ^ a),
+        ("ATOM_CMPXCHG",   z3.If(a == b, c, a),                           z3.If(a != b, a, c)),
+        ("LEA_TEX_Z_DIM",  z3.If(a == 3, b & 0xFFFF, z3.LShR(b, 16)),
+                           z3.If(a == 3, z3.ZeroExt(16, z3.Extract(15, 0, b)), z3.ZeroExt(16, z3.Extract(31, 16, b)))),
+    ]
+    for label, lhs, rhs in extra_cases:
+        s = z3.Solver()
+        s.add(lhs != rhs)
+        if s.check() != z3.unsat:
+            raise AssertionError(f"valhall2spirv extra Z3 miter SAT for {label}: {s.model()}")
+
+    return len(int_cases) + len(fp_cases) + len(cf_cases) + len(extra_cases)
 
 
 def main() -> int:

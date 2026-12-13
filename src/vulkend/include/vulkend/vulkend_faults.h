@@ -18,9 +18,9 @@ typedef enum vulkend_fault_kind {
     VULKEND_FAULT_MMU_PERMISSION = 2,  /* AS_FAULTSTATUS 0xC8..0xCB */
     VULKEND_FAULT_DATA_INVALID = 3,    /* Misaligned/corrupt descriptor (0x58) */
     VULKEND_FAULT_INSTR_INVALID_ENC = 4, /* Illegal Valhall opcode/ModInfo (0x50) */
-    VULKEND_FAULT_CS_INVALID = 5,      /* Illegal CS command / parameter */
-    VULKEND_FAULT_TILER_OOM = 6,       /* Tiler heap chunk exhausted */
-    VULKEND_FAULT_GPU_INTERNAL = 7,    /* Host Vulkan device lost / OOM */
+    VULKEND_FAULT_CS_INVALID = 5,      /* Illegal CS command / parameter (0x49) */
+    VULKEND_FAULT_TILER_OOM = 6,       /* Tiler heap chunk exhausted (0x60) */
+    VULKEND_FAULT_GPU_INTERNAL = 7,    /* Host Vulkan device lost / OOM (0x68) */
 } vulkend_fault_kind_t;
 
 /** Access direction encoded in Mali AS_FAULTSTATUS[9:8]. */

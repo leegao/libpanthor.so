@@ -43,7 +43,7 @@ void pack_mali_pixel(uint32_t fmt22, uint32_t reg_fmt, const uint32_t in_rgba[4]
 /** Resolves LEA_TEX / LEA_TEX_IMM texel byte address and format conversion descriptor. */
 bool resolve_lea_tex_addr(const vulkend_dispatch_ctx_t *dispatch,
                           uint32_t table_idx, uint32_t tex_idx,
-                          uint32_t coord_x, uint32_t coord_y, uint32_t coord_z,
+                          uint32_t coord_x, uint32_t coord_y, uint32_t coord_zw,
                           uint64_t *out_va, uint32_t *out_cvt) noexcept;
 
 /** Executes TEX_FETCH, TEX_SINGLE, or TEX_GATHER across all active lanes of a warp. */

@@ -1,5 +1,7 @@
 #include "panthor_cts_common.hpp"
+#include <dirent.h>
 #include <string>
+#include <vector>
 
 using namespace panthor_cts;
 
@@ -12,6 +14,18 @@ using namespace panthor_cts;
  *   3. Negative compliance: zero-size BO, invalid flags, NO_MMAP mmap rejection,
  *      BO_SET_LABEL > 4096 bytes, BO_SYNC out-of-bounds offset/size, invalid handle
  */
+static int count_open_fds()
+{
+	DIR *d = opendir("/proc/self/fd");
+	if (!d)
+		return -1;
+	int n = 0;
+	while (readdir(d) != nullptr)
+		n++;
+	closedir(d);
+	return n;
+}
+
 int main()
 {
 	PanthorClient cli;
@@ -123,6 +137,62 @@ int main()
 	CTS_CHECK(cli.close_gem(dev_bo) == 0);
 	CTS_CHECK(cli.close_gem(bo) == 0);
 	CTS_CHECK(cli.destroy_vm(vm_id) == 0);
+
+		/* Sequence 4: Slab-backed BO allocation avoids per-BO memfd exhaustion
+	 * (>1024 simultaneous BOs under default ulimit -n 1024) and supports
+	 * zero-copy PRIME export/import. */
+	int fds_before = count_open_fds();
+	CTS_CHECK(fds_before > 0);
+	constexpr size_t kBulkBoCount = 1200;
+	std::vector<uint32_t> bulk_bos;
+	bulk_bos.reserve(kBulkBoCount);
+	for (size_t i = 0; i < kBulkBoCount; i++) {
+		uint32_t h = cli.create_bo(4096, 0, 0);
+		CTS_CHECK(h > 0);
+		bulk_bos.push_back(h);
+	}
+	int fds_after = count_open_fds();
+	CTS_CHECK(fds_after > 0);
+	CTS_CHECK((fds_after - fds_before) < 32);
+
+	/* Verify mmap + write/read on the last bulk BO and zero-copy PRIME roundtrip. */
+	uint32_t tail_bo = bulk_bos.back();
+	uint64_t tail_off = cli.bo_mmap_offset(tail_bo);
+	CTS_CHECK(tail_off != 0);
+	auto *tail_ptr = static_cast<uint32_t *>(cli.mmap_bo(tail_off, 4096));
+	CTS_CHECK(tail_ptr != MAP_FAILED);
+	if (tail_ptr != MAP_FAILED) {
+		tail_ptr[0] = 0xCAFEBABEU;
+		struct drm_prime_handle ph {};
+		ph.handle = tail_bo;
+		ph.flags = DRM_CLOEXEC | DRM_RDWR;
+		ph.fd = -1;
+		CTS_CHECK(cli.ioctl_call(DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph) == 0);
+		CTS_CHECK(ph.fd >= 0);
+		if (ph.fd >= 0) {
+			struct drm_prime_handle imp {};
+			imp.fd = ph.fd;
+			CTS_CHECK(cli.ioctl_call(DRM_IOCTL_PRIME_FD_TO_HANDLE, &imp) == 0);
+			CTS_CHECK(imp.handle > 0);
+			if (imp.handle > 0) {
+				uint64_t imp_off = cli.bo_mmap_offset(imp.handle);
+				CTS_CHECK(imp_off != 0);
+				auto *imp_ptr = static_cast<uint32_t *>(cli.mmap_bo(imp_off, 4096));
+				CTS_CHECK(imp_ptr != MAP_FAILED);
+				if (imp_ptr != MAP_FAILED) {
+					CTS_CHECK(imp_ptr[0] == 0xCAFEBABEU);
+					imp_ptr[1] = 0x12345678U;
+					CTS_CHECK(tail_ptr[1] == 0x12345678U);
+					CTS_CHECK(cli.munmap_bo(imp_ptr, 4096) == 0);
+				}
+				CTS_CHECK(cli.close_gem(imp.handle) == 0);
+			}
+			close(ph.fd);
+		}
+		CTS_CHECK(cli.munmap_bo(tail_ptr, 4096) == 0);
+	}
+	for (uint32_t h : bulk_bos)
+		CTS_CHECK(cli.close_gem(h) == 0);
 
 	return summary("panthor_cts:bo_lifecycle");
 }

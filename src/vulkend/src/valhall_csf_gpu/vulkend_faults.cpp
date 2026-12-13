@@ -13,6 +13,12 @@ extern "C" uint32_t vulkend_encode_as_faultstatus(vulkend_fault_kind_t kind,
         exc = 0x58u;
     } else if (kind == VULKEND_FAULT_INSTR_INVALID_ENC) {
         exc = 0x50u;
+    } else if (kind == VULKEND_FAULT_CS_INVALID) {
+        exc = 0x49u; /* DRM_PANTHOR_EXCEPTION_CS_INSTR_INVALID */
+    } else if (kind == VULKEND_FAULT_TILER_OOM) {
+        exc = 0x60u; /* DRM_PANTHOR_EXCEPTION_OOM */
+    } else if (kind == VULKEND_FAULT_GPU_INTERNAL) {
+        exc = 0x68u; /* DRM_PANTHOR_EXCEPTION_CSF_FW_INTERNAL_ERROR */
     }
     return exc | ((static_cast<uint32_t>(access) & 0x3u) << 8);
 }

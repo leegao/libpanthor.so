@@ -352,11 +352,78 @@ void test_var_tex_cube_afbc_per_face() {
     std::printf("[PASS] test_var_tex_cube_afbc_per_face\n");
 }
 
+void test_lea_tex_1d_array_layer_unpack() {
+    TestMem tm;
+    vulkend_mem_ops_t ops{};
+    ops.lookup_page = TestMem::lookup_page;
+    struct vulkend_mem *mem = vulkend_mem_create(&ops, &tm);
+    CHECK(mem != nullptr);
+
+    const uint64_t srt_va = TestMem::kBase + 0x0000ULL;
+    const uint64_t tex_tbl_va = TestMem::kBase + 0x0400ULL;
+    const uint64_t plane_va = TestMem::kBase + 0x0C00ULL;
+    const uint64_t tex_data_va = TestMem::kBase + 0x1000ULL;
+    const uint64_t fau_va = TestMem::kBase + 0x4000ULL;
+
+    tm.write64(srt_va + 2u * 16u, tex_tbl_va);
+    /* 1D-array texture (tex_dim=1, array_size=4, width=8, height=1, depth=1):
+     * row_stride=32, slice_stride=64. */
+    write_rgba8_unorm_tex_desc(tm, tex_tbl_va, 1u /*1D*/, 8u, 1u, 1u, 4u, 1u, plane_va);
+    write_generic_plane(tm, plane_va, tex_data_va, 32u, 64u, 8u, 1u);
+
+    tm.write32(fau_va + 4u * 4u, (2u << 24) | 0u);
+    const uint64_t lea_insns[2] = {
+        0x0877842640434241ULL, /* LEA_TEX dst=r4, src0=r1(xy), src1=r2(zw), src2=r3(pkt) */
+        0x7800c00000000000ULL,
+    };
+    NterpVulkendAdapter adapter{};
+    adapter.invalidate_descriptor_caches();
+    NterpDecodedShader lea_shader{};
+    CHECK(adapter.decode_shader(reinterpret_cast<const uint8_t *>(lea_insns), sizeof(lea_insns), 11u, &lea_shader) == 0);
+
+    vulkend_dispatch_ctx_t dctx{};
+    dctx.mem = mem;
+    dctx.as_nr = 0u;
+    dctx.gpu_arch = 11u;
+    dctx.srt_va = srt_va;
+    dctx.fau_words = reinterpret_cast<const uint32_t *>(tm.mem.data() + (fau_va - TestMem::kBase));
+    dctx.fau_word_count = 16u;
+    dctx.wg_size[0] = 4u; dctx.wg_size[1] = 1u; dctx.wg_size[2] = 1u;
+    dctx.wg_count[0] = 1u; dctx.wg_count[1] = 1u; dctx.wg_count[2] = 1u;
+    NterpGfxStageCtx dummy_gfx{};
+
+    /* Layer 0 with non-zero low-16 bits in src1 must still resolve to layer 0. */
+    NterpWarpState w0{};
+    w0.num_lanes = 4u;
+    w0.active_mask = 0x1u;
+    w0.gpr[0][1] = (0u << 16) | 3u;  /* x=3, y=0 */
+    w0.gpr[0][2] = (0u << 16) | 2u;  /* array_layer=0 in [31:16], stale z=2 in [15:0] */
+    w0.gpr[0][3] = (2u << 24) | 0u;
+    CHECK(adapter.execute_graphics_warp(&dctx, lea_shader, w0, &dummy_gfx) == 0);
+    uint64_t va0 = static_cast<uint64_t>(w0.gpr[0][4]) | (static_cast<uint64_t>(w0.gpr[0][5]) << 32);
+    CHECK(va0 == tex_data_va + 0u * 64u + 3u * 4u);
+
+    /* Layer 2 packed in src1[31:16] must resolve to slice 2 without clobbering layer 0. */
+    NterpWarpState w2{};
+    w2.num_lanes = 4u;
+    w2.active_mask = 0x1u;
+    w2.gpr[0][1] = (0u << 16) | 3u;  /* x=3, y=0 */
+    w2.gpr[0][2] = (2u << 16) | 0u;  /* array_layer=2 in [31:16] */
+    w2.gpr[0][3] = (2u << 24) | 0u;
+    CHECK(adapter.execute_graphics_warp(&dctx, lea_shader, w2, &dummy_gfx) == 0);
+    uint64_t va2 = static_cast<uint64_t>(w2.gpr[0][4]) | (static_cast<uint64_t>(w2.gpr[0][5]) << 32);
+    CHECK(va2 == tex_data_va + 2u * 64u + 3u * 4u);
+
+    vulkend_mem_destroy(mem);
+    std::printf("[PASS] test_lea_tex_1d_array_layer_unpack\n");
+}
+
 } // namespace
 
 int main() {
     test_lea_tex_3d_z_unpack_and_var_tex_3d();
     test_var_tex_cube_afbc_per_face();
+    test_lea_tex_1d_array_layer_unpack();
     std::printf("[PASS] test_nterp_v60_var_tex_3d_cube\n");
     return 0;
 }
