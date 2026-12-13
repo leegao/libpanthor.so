@@ -1,0 +1,2551 @@
+{
+  "counts": {
+    "panvk": {
+      "PASS": 130,
+      "TIMEOUT": 2,
+      "NOT_SUPPORTED": 23,
+      "RESOURCE_ERROR": 4,
+      "CRASH": 1
+    },
+    "ddk_r54p3": {
+      "PASS": 109,
+      "FAIL": 2,
+      "NOT_SUPPORTED": 43,
+      "TIMEOUT": 3,
+      "WARNING": 2,
+      "CRASH": 1
+    }
+  },
+  "results": [
+    {
+      "case": "dEQP-VK.info.build",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Not validated",
+        "elapsed_s": 0.039,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Not validated",
+        "elapsed_s": 0.653,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.info.device",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Not validated",
+        "elapsed_s": 0.049,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Not validated",
+        "elapsed_s": 0.594,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.info.device_extensions",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.051,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.673,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.info.device_memory_properties",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Querying memory properties succeeded",
+        "elapsed_s": 0.045,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Querying memory properties succeeded",
+        "elapsed_s": 0.633,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.info.device_mandatory_features",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Passed",
+        "elapsed_s": 0.05,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "FAIL",
+        "detail": "Not all mandatory features are supported, see log and vkspec.html#features-requirements",
+        "elapsed_s": 0.624,
+        "returncode": 1
+      }
+    },
+    {
+      "case": "dEQP-VK.api.smoke.create_sampler",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Creating sampler succeeded",
+        "elapsed_s": 0.059,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Creating sampler succeeded",
+        "elapsed_s": 0.659,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.smoke.create_shader",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Creating shader module succeeded",
+        "elapsed_s": 0.183,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Creating shader module succeeded",
+        "elapsed_s": 0.793,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.smoke.triangle",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Rendering succeeded",
+        "elapsed_s": 0.534,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Rendering succeeded",
+        "elapsed_s": 1.001,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.smoke.asm_triangle",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Rendering succeeded",
+        "elapsed_s": 0.43,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Rendering succeeded",
+        "elapsed_s": 0.896,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.smoke.compute",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.251,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.88,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.device_init.create_device_features2.basic",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.071,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.675,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.device_init.create_device_global_priority.basic",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.078,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.753,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.device_init.create_device_global_priority_query.basic",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.088,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.717,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.object_management.single.buffer_storage_small",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Ok",
+        "elapsed_s": 0.058,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Ok",
+        "elapsed_s": 0.66,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.object_management.single.buffer_storage_large",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Ok",
+        "elapsed_s": 0.056,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Ok",
+        "elapsed_s": 0.672,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.object_management.single.buffer_uniform_small",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Ok",
+        "elapsed_s": 0.058,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Ok",
+        "elapsed_s": 0.657,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.object_management.single.buffer_view_storage_r8g8b8a8_unorm",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Ok",
+        "elapsed_s": 0.053,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Ok",
+        "elapsed_s": 0.645,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.allocation.basic.size_128.forward.count_1",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.065,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.742,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.allocation.basic.size_128.forward.count_100",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.115,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.763,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.allocation.basic.size_128.mixed.count_1",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.056,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.706,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.mapping.dedicated_alloc.buffer.full.1048577.flush",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.093,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.73,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.mapping.dedicated_alloc.buffer.full.1048577.invalidate",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.083,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.716,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.mapping.dedicated_alloc.buffer.full.1048577.remap",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.086,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.711,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.smoke.fences",
+      "panvk": {
+        "status": "PASS",
+        "detail": "synchronization-fences passed",
+        "elapsed_s": 0.542,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "synchronization-fences passed",
+        "elapsed_s": 1.003,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.smoke.binary_semaphores",
+      "panvk": {
+        "status": "PASS",
+        "detail": "synchronization-semaphores passed",
+        "elapsed_s": 0.803,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "synchronization-semaphores passed",
+        "elapsed_s": 1.148,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.smoke.compute",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.221,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.82,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.fence.empty_submit",
+      "panvk": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.043,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.637,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.fence.one",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic one fence tests passed",
+        "elapsed_s": 0.05,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic one fence tests passed",
+        "elapsed_s": 0.66,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.fence.multi",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic multi fence tests passed",
+        "elapsed_s": 0.051,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic multi fence tests passed",
+        "elapsed_s": 0.605,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.fence.multi_waitall_false",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic multi fence test without waitAll passed",
+        "elapsed_s": 0.048,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic multi fence test without waitAll passed",
+        "elapsed_s": 0.641,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.fence.multiple_signaled",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.049,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.619,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.binary_semaphore.one_queue",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with one queue passed",
+        "elapsed_s": 0.047,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with one queue passed",
+        "elapsed_s": 0.627,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.binary_semaphore.chain",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore chain test passed",
+        "elapsed_s": 0.893,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore chain test passed",
+        "elapsed_s": 1.342,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.binary_semaphore.multi_queue",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with multi queue passed",
+        "elapsed_s": 0.064,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with multi queue passed",
+        "elapsed_s": 0.693,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.timeline_semaphore.one_queue",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with one queue passed",
+        "elapsed_s": 0.043,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with one queue passed",
+        "elapsed_s": 0.636,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.timeline_semaphore.chain",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore chain test passed",
+        "elapsed_s": 0.869,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore chain test passed",
+        "elapsed_s": 0.976,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.timeline_semaphore.two_threads",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.05,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.629,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_all_current_value",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.045,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.618,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.memory.opaque_fd.dedicated.buffer.info",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.074,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.665,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.memory.opaque_fd.dedicated.buffer.bind_export_import_bind",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.079,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "External handle type doesn't support exporting buffer at vktApiExternalMemoryTests.cpp:4278",
+        "elapsed_s": 0.616,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.fence.sync_fd.dup_temporary",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.403,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.991,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.fence.sync_fd.export_multiple_times_temporary",
+      "panvk": {
+        "status": "TIMEOUT",
+        "detail": "killed via SIGKILL after timeout",
+        "elapsed_s": 8.032,
+        "returncode": -9,
+        "tail": [
+          "[drm INFO] Mali-G715 id 0xb802 major 0x0 minor 0x0 status 0x0",
+          "[drm INFO] Features: L2:0x7130206 Tiler:0x809 Mem:0x1 MMU:0x2830 AS:0xff",
+          "[drm INFO] shader_present=0x7f l2_present=0x1 tiler_present=0x1",
+          "[drm WARN] Firmware protected mode entry is not supported, ignoring",
+          "[drm INFO] Firmware git sha: 814b47b551159067b67a37c4e9adda458ad9d852 ",
+          "[drm INFO] CSF FW using interface v1.1.0, Features 0 Instrumentation features 0",
+          "WARNING: panvk is not a conformant Vulkan implementation, testing use only.",
+          "WARNING: panvk is not a conformant Vulkan implementation, testing use only.",
+          "Writing test log into /dev/null",
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.api.external.fence.sync_fd.export_multiple_times_temporary'.."
+        ]
+      },
+      "ddk_r54p3": {
+        "status": "TIMEOUT",
+        "detail": "killed via SIGKILL after timeout",
+        "elapsed_s": 8.06,
+        "returncode": -9,
+        "tail": [
+          "Writing test log into /dev/null",
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.api.external.fence.sync_fd.export_multiple_times_temporary'.."
+        ]
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.semaphore.sync_fd.dup_temporary",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.411,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.066,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.semaphore.opaque_fd.dup2_permanent",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.197,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Semaphore doesn't support exporting in external type at vktApiExternalMemoryTests.cpp:4244",
+        "elapsed_s": 0.663,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.partial",
+      "panvk": {
+        "status": "PASS",
+        "detail": "CopiesAndBlitting test",
+        "elapsed_s": 0.067,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "CopiesAndBlitting test",
+        "elapsed_s": 0.637,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.regions",
+      "panvk": {
+        "status": "PASS",
+        "detail": "CopiesAndBlitting test",
+        "elapsed_s": 0.072,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "CopiesAndBlitting test",
+        "elapsed_s": 0.658,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.compute.pipeline.basic.atomic_barrier_sum_small",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.228,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.857,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.compute.pipeline.basic.concurrent_compute",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Test passed",
+        "elapsed_s": 0.297,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Test passed",
+        "elapsed_s": 0.979,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.draw.renderpass.simple_draw.simple_draw_triangle_list",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.48,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.013,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.draw.renderpass.simple_draw.simple_draw_instanced_triangle_list",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.49,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.011,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.query_pool.occlusion_query.basic_precise",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Query result verification passed",
+        "elapsed_s": 0.161,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Query result verification passed",
+        "elapsed_s": 0.8,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.colorspace.basic",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Rendering tests succeeded",
+        "elapsed_s": 4.6,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_swapchain_colorspace is not supported at vktTestCase.cpp:1412",
+        "elapsed_s": 0.663,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.colorspace.extensions",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_swapchain_colorspace supported, but no non-SRGB_NONLINEAR_KHR surface formats found. at vktWsiColorSpaceTests.cpp:387",
+        "elapsed_s": 0.056,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_swapchain_colorspace is not supported at vktTestCase.cpp:1412",
+        "elapsed_s": 0.616,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.semaphore.opaque_fd.dup2_temporary",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.196,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Semaphore doesn't support exporting in external type at vktApiExternalMemoryTests.cpp:4244",
+        "elapsed_s": 0.68,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.semaphore.opaque_fd.dup3_permanent",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.198,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Semaphore doesn't support exporting in external type at vktApiExternalMemoryTests.cpp:4244",
+        "elapsed_s": 0.637,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.fence.opaque_fd.dup2_permanent",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.2,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Fence doesn't support exporting in external type at vktApiExternalMemoryTests.cpp:4260",
+        "elapsed_s": 0.649,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.fence.opaque_fd.dup3_permanent",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.195,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Fence doesn't support exporting in external type at vktApiExternalMemoryTests.cpp:4260",
+        "elapsed_s": 0.653,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.fence.sync_fd.dup2_temporary",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.533,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.155,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.semaphore.sync_fd.dup2_temporary",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.561,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.126,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization2.smoke.binary_semaphores",
+      "panvk": {
+        "status": "PASS",
+        "detail": "synchronization-semaphores passed",
+        "elapsed_s": 0.792,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "synchronization-semaphores passed",
+        "elapsed_s": 1.196,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization2.basic.binary_semaphore.chain",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore chain test passed",
+        "elapsed_s": 0.887,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore chain test passed",
+        "elapsed_s": 1.009,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization2.basic.timeline_semaphore.one_queue",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with one queue passed",
+        "elapsed_s": 0.045,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with one queue passed",
+        "elapsed_s": 0.624,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization2.basic.timeline_semaphore.chain",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore chain test passed",
+        "elapsed_s": 0.839,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore chain test passed",
+        "elapsed_s": 0.954,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.allocation.basic.size_128.forward.count_1000",
+      "panvk": {
+        "status": "RESOURCE_ERROR",
+        "detail": "res: VK_ERROR_OUT_OF_DEVICE_MEMORY at vktMemoryAllocationTests.cpp:510",
+        "elapsed_s": 0.182,
+        "returncode": 1,
+        "tail": [
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.memory.allocation.basic.size_128.forward.count_1000'..",
+          "  ResourceError (res: VK_ERROR_OUT_OF_DEVICE_MEMORY at vktMemoryAllocationTests.cpp:510)",
+          "DONE!",
+          "Test run totals:",
+          "  Passed:        0/1 (0.0%)",
+          "  Failed:        1/1 (100.0%)",
+          "  Not supported: 0/1 (0.0%)",
+          "  Warnings:      0/1 (0.0%)",
+          "  Waived:        0/1 (0.0%)",
+          "Test run was ABORTED!"
+        ]
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.949,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.command_buffers.allocate_many_primary",
+      "panvk": {
+        "status": "PASS",
+        "detail": "allocateManyPrimaryBuffersTest succeded: created 10000 command buffers",
+        "elapsed_s": 0.22,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "allocateManyPrimaryBuffersTest succeded: created 10000 command buffers",
+        "elapsed_s": 1.292,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.device_init.create_device_queue2.basic",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Protected memory feature is not supported at vktApiDeviceInitializationTests.cpp:2059",
+        "elapsed_s": 0.059,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Protected memory feature is not supported at vktApiDeviceInitializationTests.cpp:2059",
+        "elapsed_s": 0.627,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.sparse_resources.buffer.index_buffer.device_group_sparse_binding",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Sparse binding device group tests not supported with 1 physical device at vktSparseResourcesBase.cpp:124",
+        "elapsed_s": 0.237,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Requested core feature is not supported: sparseBinding at vktTestCase.cpp:1507",
+        "elapsed_s": 0.65,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.sparse_resources.buffer.index_buffer.device_group_sparse_residency",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Sparse binding device group tests not supported with 1 physical device at vktSparseResourcesBase.cpp:124",
+        "elapsed_s": 0.239,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Requested core feature is not supported: sparseBinding at vktTestCase.cpp:1507",
+        "elapsed_s": 0.659,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.sparse_resources.image_sparse_residency.2d.a8_unorm.512_256_1",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Format does not support writes without format at vktSparseResourcesImageSparseResidency.cpp:287",
+        "elapsed_s": 0.067,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Format does not support writes without format at vktSparseResourcesImageSparseResidency.cpp:287",
+        "elapsed_s": 0.658,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.sparse_resources.shader_intrinsics.2d_array_sparse_fetch.b10x6g10x6r10x6g10x6_422_unorm_4pack16.128_128_8",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Requested core feature is not supported: shaderResourceResidency at vktTestCase.cpp:1507",
+        "elapsed_s": 0.061,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Requested core feature is not supported: shaderResourceResidency at vktTestCase.cpp:1507",
+        "elapsed_s": 0.663,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization2.basic.binary_semaphore.multi_queue",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with multi queue passed",
+        "elapsed_s": 0.063,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with multi queue passed",
+        "elapsed_s": 0.692,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization2.basic.binary_semaphore.multi_queue_typed",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with multi queue passed",
+        "elapsed_s": 0.069,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with multi queue passed",
+        "elapsed_s": 0.676,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization2.basic.timeline_semaphore.multi_queue",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with multi queue passed",
+        "elapsed_s": 0.068,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Basic semaphore tests with multi queue passed",
+        "elapsed_s": 0.678,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.synchronization2.op.multi_queue.binary_semaphore.write_blit_image_read_blit_image.image_128_r32_uint_concurrent",
+      "panvk": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.206,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Concurrent requires more than 1 queue family at vktSynchronizationOperationMultiQueueTests.cpp:1246",
+        "elapsed_s": 0.773,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.memory.opaque_fd.dedicated.image.info",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.069,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.629,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.memory.opaque_fd.dedicated.image.bind_export_import_bind",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.08,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "External handle type doesn't support exporting image at vktApiExternalMemoryTests.cpp:4312",
+        "elapsed_s": 0.656,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.memory.opaque_fd.dedicated.image.export_bind_import_bind",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.089,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "External handle type doesn't support exporting image at vktApiExternalMemoryTests.cpp:4312",
+        "elapsed_s": 0.636,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.memory.opaque_fd.suballocated.image.info",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.073,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.664,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.memory.opaque_fd.suballocated.image.bind_export_import_bind",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.079,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "External handle type doesn't support exporting image at vktApiExternalMemoryTests.cpp:4312",
+        "elapsed_s": 0.656,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.external.memory.opaque_fd.suballocated.image.export_bind_import_bind",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.075,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "External handle type doesn't support exporting image at vktApiExternalMemoryTests.cpp:4312",
+        "elapsed_s": 0.657,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.allocation.random.0",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.193,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 3.717,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.allocation.random.1",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.235,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 7.792,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.allocation.random.10",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.235,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "TIMEOUT",
+        "detail": "killed via SIGKILL after timeout",
+        "elapsed_s": 8.245,
+        "returncode": 0,
+        "tail": [
+          "Writing test log into /dev/null",
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.memory.allocation.random.10'..",
+          "  Pass (Pass)",
+          "DONE!",
+          "Test run totals:",
+          "  Passed:        1/1 (100.0%)",
+          "  Failed:        0/1 (0.0%)",
+          "  Not supported: 0/1 (0.0%)",
+          "  Warnings:      0/1 (0.0%)",
+          "  Waived:        0/1 (0.0%)"
+        ]
+      }
+    },
+    {
+      "case": "dEQP-VK.memory.allocation.random.11",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.236,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.298,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.pipeline.monolithic.blend.format.r8g8b8a8_unorm.states.color_1mca_1mca_rsub_alpha_o_1mdc_sub-color_sc_dc_add_alpha_1mcc_ca_add-color_sc_da_rsub_alpha_sa_ca_min-color_o_1msc_max_alpha_ca_1msc_max",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Result image matches reference",
+        "elapsed_s": 0.67,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "FAIL",
+        "detail": "Image mismatch",
+        "elapsed_s": 1.306,
+        "returncode": 1
+      }
+    },
+    {
+      "case": "dEQP-VK.pipeline.monolithic.push_constant.compute_pipeline.non_uniform_index",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_KHR_maintenance12 is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.526,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_KHR_maintenance12 is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 1.147,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.pipeline.monolithic.push_constant.compute_pipeline.overwrite",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.722,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.356,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.pipeline.monolithic.push_constant.compute_pipeline.simple_test",
+      "panvk": {
+        "status": "PASS",
+        "detail": "result image matches with reference",
+        "elapsed_s": 0.692,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "result image matches with reference",
+        "elapsed_s": 1.296,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.pipeline.monolithic.creation_feedback.compute_tests.compute_stage",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.636,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "WARNING",
+        "detail": "Cached pipeline or stage did not hit the cache",
+        "elapsed_s": 1.315,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.pipeline.monolithic.creation_feedback.compute_tests.compute_stage_delayed_destroy",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.662,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "WARNING",
+        "detail": "Cached pipeline or stage did not hit the cache",
+        "elapsed_s": 1.253,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.pipeline.monolithic.creation_feedback.compute_tests.compute_stage_no_cache",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.655,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.252,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.ubo.single_basic_type.std140.bool.both",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Full white image ok",
+        "elapsed_s": 0.347,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Full white image ok",
+        "elapsed_s": 0.976,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.ubo.single_basic_type.std140.bool.both_comp_access",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Full white image ok",
+        "elapsed_s": 0.353,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Full white image ok",
+        "elapsed_s": 0.965,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.ubo.single_basic_type.std140.bool.compute",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Exclusive compute queue not supported. at vktTestCase.cpp:990",
+        "elapsed_s": 0.277,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Exclusive compute queue not supported. at vktTestCase.cpp:990",
+        "elapsed_s": 0.874,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.ssbo.layout.single_basic_type.std430.bool",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Result comparison and counter values are OK",
+        "elapsed_s": 0.238,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Result comparison and counter values are OK",
+        "elapsed_s": 0.878,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.ssbo.layout.single_basic_type.std430.bvec2",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Result comparison and counter values are OK",
+        "elapsed_s": 0.239,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Result comparison and counter values are OK",
+        "elapsed_s": 0.87,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.ssbo.layout.single_basic_type.std430.bvec3",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Result comparison and counter values are OK",
+        "elapsed_s": 0.261,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Result comparison and counter values are OK",
+        "elapsed_s": 0.879,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.texture.filtering.2d.formats.r8g8b8a8_unorm.cubic",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_filter_cubic is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.055,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_filter_cubic is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.641,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.texture.filtering.2d.formats.r8g8b8a8_unorm.cubic_compute",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_filter_cubic is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.053,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_filter_cubic is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.633,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.texture.filtering.2d.formats.r8g8b8a8_unorm.cubic_mipmap_linear",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_filter_cubic is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.051,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_filter_cubic is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.633,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.robustness.buffer_access.through_pointers.compute.reads.16B_in_memory_with_scalar_f32",
+      "panvk": {
+        "status": "PASS",
+        "detail": "All values OK",
+        "elapsed_s": 0.08,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "All values OK",
+        "elapsed_s": 0.785,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.robustness.buffer_access.through_pointers.compute.reads.16B_in_memory_with_scalar_s32",
+      "panvk": {
+        "status": "PASS",
+        "detail": "All values OK",
+        "elapsed_s": 0.097,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "All values OK",
+        "elapsed_s": 0.766,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.robustness.buffer_access.through_pointers.compute.reads.16B_in_memory_with_scalar_s64",
+      "panvk": {
+        "status": "PASS",
+        "detail": "All values OK",
+        "elapsed_s": 0.09,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "All values OK",
+        "elapsed_s": 0.792,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.query_pool.statistics_query.host_query_reset.clipping_invocations.primary.32bits_cmdcopyquerypoolresults_line_list_clear_color_geometry",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Pipeline statistics queries are not supported at vktQueryPoolStatisticsTests.cpp:512",
+        "elapsed_s": 0.095,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Pipeline statistics queries are not supported at vktQueryPoolStatisticsTests.cpp:512",
+        "elapsed_s": 0.683,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.query_pool.statistics_query.host_query_reset.clipping_invocations.primary.32bits_cmdcopyquerypoolresults_line_list_clear_color_vertex",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Pipeline statistics queries are not supported at vktQueryPoolStatisticsTests.cpp:512",
+        "elapsed_s": 0.091,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Pipeline statistics queries are not supported at vktQueryPoolStatisticsTests.cpp:512",
+        "elapsed_s": 0.687,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.subgroups.basic.compute.subgroupbarrier",
+      "panvk": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.299,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 1.02,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.subgroups.basic.compute.subgroupbarrier_requiredsubgroupsize",
+      "panvk": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.312,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 1.001,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.subgroups.basic.compute.subgroupelect",
+      "panvk": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.288,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 1.015,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory_model.message_passing.core11.u32.coherent.control_and_memory_barrier.atomicwrite.subgroup.payload_local.buffer.guard_nonlocal.buffer.comp",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Test variant uses memory type which is not supported at vktMemoryModelMessagePassing.cpp:380",
+        "elapsed_s": 0.121,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Subgroup features not supported at vktMemoryModelMessagePassing.cpp:235",
+        "elapsed_s": 0.711,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.memory_model.message_passing.core11.u32.coherent.control_and_memory_barrier.atomicwrite.subgroup.payload_local.image.guard_nonlocal.buffer.comp",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Test variant uses memory type which is not supported at vktMemoryModelMessagePassing.cpp:380",
+        "elapsed_s": 0.116,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Subgroup features not supported at vktMemoryModelMessagePassing.cpp:235",
+        "elapsed_s": 0.73,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.fragment_operations.early_fragment.discard_early_and_late_fragment_tests_depth",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_AMD_shader_early_and_late_fragment_tests is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.047,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_AMD_shader_early_and_late_fragment_tests is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.627,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.fragment_operations.early_fragment.discard_early_and_late_fragment_tests_stencil",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_AMD_shader_early_and_late_fragment_tests is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.048,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_AMD_shader_early_and_late_fragment_tests is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.624,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.fragment_operations.early_fragment.discard_early_fragment_tests_depth",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Success",
+        "elapsed_s": 0.134,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Success",
+        "elapsed_s": 0.734,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.clipping.clip_volume.clipped.large_points",
+      "panvk": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.211,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.925,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.clipping.clip_volume.clipped.wide_lines_axis_aligned",
+      "panvk": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.216,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.935,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.clipping.clip_volume.clipped.wide_lines_diagonal",
+      "panvk": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.236,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "OK",
+        "elapsed_s": 0.884,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.rasterization.primitives.dynamic_stipple.bresenham_line_strip",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Stippled Bresenham lines not supported at vktRasterizationTests.cpp:5636",
+        "elapsed_s": 0.067,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Stippled Bresenham lines not supported at vktRasterizationTests.cpp:5636",
+        "elapsed_s": 0.693,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.rasterization.primitives.dynamic_stipple.bresenham_line_strip_wide",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Stippled Bresenham lines not supported at vktRasterizationTests.cpp:5636",
+        "elapsed_s": 0.059,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Stippled Bresenham lines not supported at vktRasterizationTests.cpp:5636",
+        "elapsed_s": 0.682,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.spirv_assembly.instruction.compute.opnop.all",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Output match with expected",
+        "elapsed_s": 0.353,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Output match with expected",
+        "elapsed_s": 0.973,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.glsl.builtin.function.common.abs.int_highp_compute",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.236,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.909,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.glsl.builtin.function.common.abs.int_mediump_compute",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.231,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.854,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.glsl.builtin.function.common.abs.ivec2_highp_compute",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.228,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.899,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.descriptor_indexing.after_bind_and_loop.combined_image_sampler",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.17,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.568,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.descriptor_indexing.after_bind_and_loop.combined_image_sampler_after_bind",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.111,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.576,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.descriptor_indexing.after_bind_and_loop.combined_image_sampler_after_bind_in_loop",
+      "panvk": {
+        "status": "TIMEOUT",
+        "detail": "killed via SIGKILL after timeout",
+        "elapsed_s": 8.031,
+        "returncode": -9,
+        "tail": [
+          "[drm INFO] clock rate = 24000000",
+          "[drm INFO] Mali-G715 id 0xb802 major 0x0 minor 0x0 status 0x0",
+          "[drm INFO] Features: L2:0x7130206 Tiler:0x809 Mem:0x1 MMU:0x2830 AS:0xff",
+          "[drm INFO] shader_present=0x7f l2_present=0x1 tiler_present=0x1",
+          "[drm WARN] Firmware protected mode entry is not supported, ignoring",
+          "[drm INFO] Firmware git sha: 814b47b551159067b67a37c4e9adda458ad9d852 ",
+          "[drm INFO] CSF FW using interface v1.1.0, Features 0 Instrumentation features 0",
+          "WARNING: panvk is not a conformant Vulkan implementation, testing use only.",
+          "Writing test log into /dev/null",
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.descriptor_indexing.after_bind_and_loop.combined_image_sampler_after_bind_in_loop'.."
+        ]
+      },
+      "ddk_r54p3": {
+        "status": "TIMEOUT",
+        "detail": "killed via SIGKILL after timeout",
+        "elapsed_s": 8.051,
+        "returncode": -9,
+        "tail": [
+          "Writing test log into /dev/null",
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.descriptor_indexing.after_bind_and_loop.combined_image_sampler_after_bind_in_loop'.."
+        ]
+      }
+    },
+    {
+      "case": "dEQP-VK.image.atomic_operations.add.1d.notransfer.normal_read.normal_img.r32f_end_result",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "shaderImageFloat32AtomicAdd not supported at vktImageAtomicOperationTests.cpp:1086",
+        "elapsed_s": 0.168,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_shader_atomic_float is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.806,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.image.atomic_operations.add.1d.notransfer.normal_read.normal_img.r32f_end_result_linear",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "shaderImageFloat32AtomicAdd not supported at vktImageAtomicOperationTests.cpp:1086",
+        "elapsed_s": 0.164,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Format doesn't support atomic storage with linear tiling at vktImageAtomicOperationTests.cpp:1028",
+        "elapsed_s": 0.771,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.compute.pipeline.indirect_dispatch.gen_in_compute.empty_command",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.278,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.931,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.compute.pipeline.indirect_dispatch.gen_in_compute.empty_command_x",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.282,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.979,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.compute.pipeline.indirect_dispatch.gen_in_compute.empty_command_x_device_address",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_KHR_device_address_commands is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.169,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_KHR_device_address_commands is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.783,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.buffer.basic.max_size",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.053,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.668,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.buffer.basic.max_size_sparse",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.055,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "Sparse bindings feature is not supported at vktApiBufferTests.cpp:742",
+        "elapsed_s": 0.656,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.buffer.basic.size_max_uint64",
+      "panvk": {
+        "status": "NOT_SUPPORTED",
+        "detail": "vkCreateBuffer with a size larger than maxBufferSize is not valid usage at vktApiBufferTests.cpp:737",
+        "elapsed_s": 0.052,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "vkCreateBuffer with a size larger than maxBufferSize is not valid usage at vktApiBufferTests.cpp:737",
+        "elapsed_s": 0.659,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.image_clearing.core.clear_color_image.2d.linear.multiple_layers.a1b5g5r5_unorm_pack16",
+      "panvk": {
+        "status": "CRASH",
+        "detail": "terminated by SIGSEGV",
+        "elapsed_s": 6.112,
+        "returncode": -11,
+        "tail": [
+          "[drm INFO] clock rate = 24000000",
+          "[drm INFO] Mali-G715 id 0xb802 major 0x0 minor 0x0 status 0x0",
+          "[drm INFO] Features: L2:0x7130206 Tiler:0x809 Mem:0x1 MMU:0x2830 AS:0xff",
+          "[drm INFO] shader_present=0x7f l2_present=0x1 tiler_present=0x1",
+          "[drm WARN] Firmware protected mode entry is not supported, ignoring",
+          "[drm INFO] Firmware git sha: 814b47b551159067b67a37c4e9adda458ad9d852 ",
+          "[drm INFO] CSF FW using interface v1.1.0, Features 0 Instrumentation features 0",
+          "WARNING: panvk is not a conformant Vulkan implementation, testing use only.",
+          "Writing test log into /dev/null",
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.api.image_clearing.core.clear_color_image.2d.linear.multiple_layers.a1b5g5r5_unorm_pack16'.."
+        ]
+      },
+      "ddk_r54p3": {
+        "status": "CRASH",
+        "detail": "rc=139:   target implementation = 'Vulkan Headless' |  | Test case 'dEQP-VK.api.image_clearing.core.clear_color_image.2d.linear.multiple_layers.a1b5g5r5_unorm_pack16'..",
+        "elapsed_s": 0.896,
+        "returncode": 139,
+        "tail": [
+          "Writing test log into /dev/null",
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.api.image_clearing.core.clear_color_image.2d.linear.multiple_layers.a1b5g5r5_unorm_pack16'.."
+        ]
+      }
+    },
+    {
+      "case": "dEQP-VK.api.image_clearing.core.clear_color_image.2d.linear.multiple_layers.a1b5g5r5_unorm_pack16_1x33",
+      "panvk": {
+        "status": "PASS",
+        "detail": "cmdClearColorImage passed",
+        "elapsed_s": 0.353,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "cmdClearColorImage passed",
+        "elapsed_s": 0.758,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.descriptor_pool.out_of_bounds_set_count_1024_combined_sampler",
+      "panvk": {
+        "status": "RESOURCE_ERROR",
+        "detail": "vk.allocateMemory(device, pAllocateInfo, pAllocator, &object",
+        "elapsed_s": 0.452,
+        "returncode": 1,
+        "tail": [
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.api.descriptor_pool.out_of_bounds_set_count_1024_combined_sampler'..",
+          "  ResourceError (vk.allocateMemory(device, pAllocateInfo, pAllocator, &object): VK_ERROR_OUT_OF_DEVICE_MEMORY at vkRefUtilImpl.inl:242)",
+          "DONE!",
+          "Test run totals:",
+          "  Passed:        0/1 (0.0%)",
+          "  Failed:        1/1 (100.0%)",
+          "  Not supported: 0/1 (0.0%)",
+          "  Warnings:      0/1 (0.0%)",
+          "  Waived:        0/1 (0.0%)",
+          "Test run was ABORTED!"
+        ]
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.806,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.descriptor_pool.out_of_bounds_set_count_1024_storage_buffer",
+      "panvk": {
+        "status": "RESOURCE_ERROR",
+        "detail": "vk.allocateMemory(device, pAllocateInfo, pAllocator, &object",
+        "elapsed_s": 0.442,
+        "returncode": 1,
+        "tail": [
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.api.descriptor_pool.out_of_bounds_set_count_1024_storage_buffer'..",
+          "  ResourceError (vk.allocateMemory(device, pAllocateInfo, pAllocator, &object): VK_ERROR_OUT_OF_DEVICE_MEMORY at vkRefUtilImpl.inl:242)",
+          "DONE!",
+          "Test run totals:",
+          "  Passed:        0/1 (0.0%)",
+          "  Failed:        1/1 (100.0%)",
+          "  Not supported: 0/1 (0.0%)",
+          "  Warnings:      0/1 (0.0%)",
+          "  Waived:        0/1 (0.0%)",
+          "Test run was ABORTED!"
+        ]
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.457,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.descriptor_pool.out_of_bounds_set_count_1024_uniform_buffer",
+      "panvk": {
+        "status": "RESOURCE_ERROR",
+        "detail": "vk.allocateMemory(device, pAllocateInfo, pAllocator, &object",
+        "elapsed_s": 0.452,
+        "returncode": 1,
+        "tail": [
+          "dEQP Core f7c0ac5a350d3c0550a942e83dd69d61130992c2 (0xf7c0ac5a) starting..",
+          "  target implementation = 'Vulkan Headless'",
+          "Test case 'dEQP-VK.api.descriptor_pool.out_of_bounds_set_count_1024_uniform_buffer'..",
+          "  ResourceError (vk.allocateMemory(device, pAllocateInfo, pAllocator, &object): VK_ERROR_OUT_OF_DEVICE_MEMORY at vkRefUtilImpl.inl:242)",
+          "DONE!",
+          "Test run totals:",
+          "  Passed:        0/1 (0.0%)",
+          "  Failed:        1/1 (100.0%)",
+          "  Not supported: 0/1 (0.0%)",
+          "  Warnings:      0/1 (0.0%)",
+          "  Waived:        0/1 (0.0%)",
+          "Test run was ABORTED!"
+        ]
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.461,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.pipeline.pipeline_layout.lifetime.compute",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.211,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.86,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.pipeline.pipeline_layout.lifetime.destroy_after_compute_pipeline_construction",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.246,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.878,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.pipeline.pipeline_layout.lifetime.destroy_after_end",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.228,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.897,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.combined_image_sampler_immutable.compute.descriptor_array.1d",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.3,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.955,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.combined_image_sampler_immutable.compute.descriptor_array.1d_array",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.304,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.898,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.command_buffers.allocate_many_secondary",
+      "panvk": {
+        "status": "PASS",
+        "detail": "allocateManySecondaryBuffersTest succeded: created 10000 command buffers",
+        "elapsed_s": 0.219,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "allocateManySecondaryBuffersTest succeded: created 10000 command buffers",
+        "elapsed_s": 1.307,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.command_buffers.allocate_single_primary",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Buffer was created correctly.",
+        "elapsed_s": 0.066,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Buffer was created correctly.",
+        "elapsed_s": 0.637,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.pipeline.renderpass.destroy_pipeline_renderpass",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.522,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.062,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.api.pipeline.renderpass.framebuffer_compatible_renderpass",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.065,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.703,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.line_list.1",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.496,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.049,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.line_strip.1",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.494,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.049,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_list.1",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.481,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 1.051,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_strip.1",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.464,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Pass",
+        "elapsed_s": 0.962,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.colorspace.basic",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Rendering tests succeeded",
+        "elapsed_s": 4.622,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_swapchain_colorspace is not supported at vktTestCase.cpp:1412",
+        "elapsed_s": 0.653,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.swapchain.create.clipped",
+      "panvk": {
+        "status": "PASS",
+        "detail": "No sub-case failed",
+        "elapsed_s": 0.081,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_attachment_feedback_loop_layout is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.691,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.swapchain.create.composite_alpha",
+      "panvk": {
+        "status": "PASS",
+        "detail": "No sub-case failed",
+        "elapsed_s": 0.075,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_attachment_feedback_loop_layout is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.635,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.swapchain.create.exclusive_nonzero_queues",
+      "panvk": {
+        "status": "PASS",
+        "detail": "No sub-case failed",
+        "elapsed_s": 0.073,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_attachment_feedback_loop_layout is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.676,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.swapchain.create.image_array_layers",
+      "panvk": {
+        "status": "PASS",
+        "detail": "No sub-case failed",
+        "elapsed_s": 0.073,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_attachment_feedback_loop_layout is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.67,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.swapchain.create.image_extent",
+      "panvk": {
+        "status": "PASS",
+        "detail": "No sub-case failed",
+        "elapsed_s": 0.086,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_attachment_feedback_loop_layout is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.645,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.swapchain.create.image_format",
+      "panvk": {
+        "status": "PASS",
+        "detail": "No sub-case failed",
+        "elapsed_s": 0.074,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "NOT_SUPPORTED",
+        "detail": "VK_EXT_attachment_feedback_loop_layout is not supported at vktTestCase.cpp:1404",
+        "elapsed_s": 0.647,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.swapchain.acquire.too_many",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Acquire too many swapchain images test succeeded",
+        "elapsed_s": 0.072,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Acquire too many swapchain images test succeeded",
+        "elapsed_s": 0.695,
+        "returncode": 0
+      }
+    },
+    {
+      "case": "dEQP-VK.wsi.headless.swapchain.acquire.too_many_timeout",
+      "panvk": {
+        "status": "PASS",
+        "detail": "Acquire too many swapchain images test succeeded",
+        "elapsed_s": 0.067,
+        "returncode": 0
+      },
+      "ddk_r54p3": {
+        "status": "PASS",
+        "detail": "Acquire too many swapchain images test succeeded",
+        "elapsed_s": 0.732,
+        "returncode": 0
+      }
+    }
+  ]
+}

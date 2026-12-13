@@ -31,3 +31,9 @@ VK_ICD_FILENAMES="$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json" \
 LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
 vulkaninfo
 ```
+
+---
+
+```bash
+python3 -B tools/run_vk_cts_headless.py --build-dir build --icd both --out-json cts_out.json
+```
