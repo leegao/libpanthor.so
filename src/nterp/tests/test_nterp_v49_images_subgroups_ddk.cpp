@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -288,6 +289,80 @@ void test_lea_tex_st_cvt() {
     std::printf("  [OK] test_lea_tex_st_cvt\n");
 }
 
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        std::abort(); \
+    } \
+} while (0)
+
+/* Test 5 (v55): Reusing the same srt_va across draws after mutating RTD/Buffer descriptors
+ * must not serve stale cached buffer addresses (regression for DDK out_of_bounds_set_count_1024). */
+void test_srt_cache_invalidation_same_va_reuse() {
+    FlatMem mem;
+    struct vulkend_mem *vmem = mem.make_vmem();
+    CHECK(vmem != nullptr);
+
+    const uint64_t srt_va   = FlatMem::kBase + 0x1000ULL;
+    const uint64_t tbl_a_va = FlatMem::kBase + 0x2000ULL;
+    const uint64_t tbl_b_va = FlatMem::kBase + 0x2040ULL;
+    const uint64_t buf_a_va = FlatMem::kBase + 0x4000ULL;
+    const uint64_t buf_b_va = FlatMem::kBase + 0x5000ULL;
+
+    /* Buffer descriptors (32 bytes each; words 2..3 hold the 64-bit buffer VA). */
+    mem.write<uint32_t>(tbl_a_va + 0u, 0x19u);
+    mem.write<uint32_t>(tbl_a_va + 4u, 4u);
+    mem.write<uint64_t>(tbl_a_va + 8u, buf_a_va);
+
+    mem.write<uint32_t>(tbl_b_va + 0u, 0x19u);
+    mem.write<uint32_t>(tbl_b_va + 4u, 4u);
+    mem.write<uint64_t>(tbl_b_va + 8u, buf_b_va);
+
+    mem.write<uint32_t>(buf_a_va, 0x11111111u);
+    mem.write<uint32_t>(buf_b_va, 0x22222222u);
+
+    /* RTD[4] initially points to tbl_a_va. */
+    mem.write<uint64_t>(srt_va + 4ULL * 16ULL, tbl_a_va);
+
+    /* Exact DDK fragment LD_PKA.i32 dst=0, srcs=[0 (0xC0), u1 (0x81)] with end flow. */
+    const uint64_t code[] = {
+        0x786a8082180081c0ULL, /* LD_PKA.i32 dst=0, srcs=[0, u1], flow=END */
+    };
+
+    nterp::NterpVulkendAdapter adapter{};
+    nterp::NterpDecodedShader shader{};
+    CHECK(adapter.decode_shader(reinterpret_cast<const uint8_t *>(code), sizeof(code), 11u, &shader) == 0);
+
+    uint32_t fau[2] = {0u, 0x04000000u}; /* u1 = tbl=4, idx=0 */
+    vulkend_dispatch_ctx_t dctx{};
+    dctx.gpu_arch = 11u;
+    dctx.srt_va = srt_va;
+    dctx.fau_words = fau;
+    dctx.fau_word_count = 2u;
+    dctx.mem = vmem;
+
+    nterp::NterpGfxStageCtx gfx_ctx{};
+    gfx_ctx.stage = nterp::NterpGfxStageCtx::Stage::FRAGMENT;
+
+    /* Draw 1: expect buf_a_va -> 0x11111111 */
+    nterp::NterpVulkendAdapter::invalidate_descriptor_caches();
+    nterp::NterpWarpState w1{};
+    w1.init(11u, 4u); w1.active_mask = 0x1u; w1.fau_uniforms[0] = fau[0]; w1.fau_uniforms[1] = fau[1];
+    CHECK(adapter.execute_graphics_warp(&dctx, shader, w1, &gfx_ctx) == 0);
+    CHECK(w1.gpr[0][0] == 0x11111111u);
+
+    /* Draw 2: mutate RTD[4] at the EXACT SAME srt_va to point to tbl_b_va -> 0x22222222 */
+    mem.write<uint64_t>(srt_va + 4ULL * 16ULL, tbl_b_va);
+    nterp::NterpVulkendAdapter::invalidate_descriptor_caches();
+    nterp::NterpWarpState w2{};
+    w2.init(11u, 4u); w2.active_mask = 0x1u; w2.fau_uniforms[0] = fau[0]; w2.fau_uniforms[1] = fau[1];
+    CHECK(adapter.execute_graphics_warp(&dctx, shader, w2, &gfx_ctx) == 0);
+    CHECK(w2.gpr[0][0] == 0x22222222u);
+
+    vulkend_mem_destroy(vmem);
+    std::printf("  [OK] test_srt_cache_invalidation_same_va_reuse\n");
+}
+
 } // namespace
 
 int main() {
@@ -296,6 +371,7 @@ int main() {
     test_preload_wmask_clz();
     test_lea_ld_attr_st_cvt();
     test_lea_tex_st_cvt();
+    test_srt_cache_invalidation_same_va_reuse();
     std::printf("ALL PASSED\n");
     return 0;
 }

@@ -104,12 +104,24 @@ int main()
 	CTS_CHECK(ti2.out.timestamp >= ti1.out.timestamp);
 	CTS_CHECK(ti2.out.cycle_counter >= ti1.out.cycle_counter);
 
+	/* Upstream mali_kbase_core_linux.c: READ_USER_PAGE only permits offset==LATEST_FLUSH (0)
+	 * with padding==0 and returns LATEST_FLUSH (POWER_DOWN_LATEST_FLUSH_VALUE=1) in val_lo, 0 in val_hi. */
 	union kbase_ioctl_read_user_page rp1 {}, rp2 {};
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_READ_USER_PAGE, &rp1) == 0);
+	CTS_CHECK(rp1.out.val_lo == 1u && rp1.out.val_hi == 0u);
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_READ_USER_PAGE, &rp2) == 0);
 	uint64_t r1 = (static_cast<uint64_t>(rp1.out.val_hi) << 32) | rp1.out.val_lo;
 	uint64_t r2 = (static_cast<uint64_t>(rp2.out.val_hi) << 32) | rp2.out.val_lo;
 	CTS_CHECK(r2 >= r1);
+
+	union kbase_ioctl_read_user_page rp_bad_off {};
+	rp_bad_off.in.offset = 4u;
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_READ_USER_PAGE, &rp_bad_off) == -EINVAL);
+
+	union kbase_ioctl_read_user_page rp_bad_pad {};
+	rp_bad_pad.in.offset = 0u;
+	rp_bad_pad.in.padding = 1u;
+	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_READ_USER_PAGE, &rp_bad_pad) == -EINVAL);
 
 	return summary("mali_kbase_cts:version_context");
 }

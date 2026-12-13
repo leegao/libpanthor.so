@@ -155,6 +155,9 @@ int main(int argc, char **argv)
 					/* Skip pointer-bearing IOCTLs whose raw user pointers aren't remapped */
 					if (r->ioctl_nr == 3 || r->ioctl_nr == 47 || r->ioctl_nr == 51)
 						continue;
+					/* READ_USER_PAGE (nr=60) is a union whose post-ioctl out.val_lo clobbers in.offset. */
+					if (r->ioctl_nr == 60 && argp && r->ret >= 0)
+						memset(arg_buf, 0, r->arg_len);
 					int rc = kbase_ko_ioctl(kctx, (unsigned long)r->ioctl_req, argp);
 					replayed++;
 					if ((rc >= 0 && r->ret >= 0) || (rc < 0 && r->ret < 0))

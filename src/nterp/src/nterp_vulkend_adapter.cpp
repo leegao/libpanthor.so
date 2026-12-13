@@ -769,7 +769,10 @@ struct TexSurfaceInfo {
     uint32_t page0_avail = 0;
 };
 
+static thread_local uint64_t g_desc_cache_epoch = 1u;
+
 struct TexDescCacheEntry {
+    uint64_t epoch = 0;
     const void *mem = nullptr;
     uint64_t srt_va = 0;
     uint32_t tbl = ~0u;
@@ -789,11 +792,13 @@ static bool read_tex_surface_info(const vulkend_dispatch_ctx_t *dispatch,
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
     size_t slot = static_cast<size_t>((tbl * 131u + idx + (idx >> 1)) & 8191u);
     TexDescCacheEntry &e = g_tex_desc_cache[slot];
-    if (e.mem == dispatch->mem && e.srt_va == dispatch->srt_va && e.tbl == tbl && e.idx == idx) {
+    if (e.epoch == g_desc_cache_epoch && e.mem == dispatch->mem &&
+        e.srt_va == dispatch->srt_va && e.tbl == tbl && e.idx == idx) {
         if (e.ok) *out = e.info;
         return e.ok;
     }
     bool ok = read_tex_surface_info_uncached(dispatch, tbl, idx, out);
+    e.epoch = g_desc_cache_epoch;
     e.mem = dispatch->mem;
     e.srt_va = dispatch->srt_va;
     e.tbl = tbl;
@@ -952,6 +957,7 @@ struct SamplerInfo {
 };
 
 struct SamplerDescCacheEntry {
+    uint64_t epoch = 0;
     const void *mem = nullptr;
     uint64_t srt_va = 0;
     uint64_t handle = 0;
@@ -971,12 +977,13 @@ static bool read_sampler_info(const vulkend_dispatch_ctx_t *dispatch,
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
     size_t slot = static_cast<size_t>(((handle >> 16) ^ handle ^ (handle >> 1)) & 8191u);
     SamplerDescCacheEntry &e = g_smp_desc_cache[slot];
-    if (e.mem == dispatch->mem && e.srt_va == dispatch->srt_va &&
-        e.handle == handle && e.wide == wide_indices) {
+    if (e.epoch == g_desc_cache_epoch && e.mem == dispatch->mem &&
+        e.srt_va == dispatch->srt_va && e.handle == handle && e.wide == wide_indices) {
         if (e.ok) *out = e.info;
         return e.ok;
     }
     bool ok = read_sampler_info_uncached(dispatch, handle, wide_indices, out);
+    e.epoch = g_desc_cache_epoch;
     e.mem = dispatch->mem;
     e.srt_va = dispatch->srt_va;
     e.handle = handle;
@@ -1828,6 +1835,17 @@ lea_buf_fast_path:
                         std::memcpy(&v, buf, xfer_bytes);
                         if (sign_ext && xfer_bytes == 1u) v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(v & 0xFFu)));
                         else if (sign_ext && xfer_bytes == 2u) v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFFu)));
+                        static int pka_dbg = -1;
+                        if (pka_dbg < 0) {
+                            const char *e = std::getenv("PANTHOR_EXEC_DEBUG");
+                            pka_dbg = e ? std::atoi(e) : 0;
+                        }
+                        if (pka_dbg >= 3 && l == 0) {
+                            std::fprintf(stderr, "[ld_pka] srt=0x%llx pkt=0x%08x tbl=%u idx=%u off=%u base=0x%llx va=0x%llx val=0x%08x\n",
+                                         (unsigned long long)(dispatch ? dispatch->srt_va : 0ULL),
+                                         pkt, tbl, idx, byte_off,
+                                         (unsigned long long)base_va, (unsigned long long)lane_va, v);
+                        }
                         nterp_stage_c_write32(warp, l, sr_reg, v,
                                               static_cast<NterpDestKind>(insn.dest_kind), insn.dest_width);
                     } else {
@@ -3249,6 +3267,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
     const uint8_t warp_width = (arch >= 14u) ? 32u : 16u;
     const uint32_t warps_per_wg = (total_local + warp_width - 1u) / warp_width;
 
+    invalidate_descriptor_caches();
     SrtCache srt_cache{};
     constexpr uint32_t kMaxSteps = 65536u;
 
@@ -3415,6 +3434,11 @@ int NterpVulkendAdapter::decode_shader(const uint8_t *code, size_t code_bytes, u
     return 0;
 }
 
+void NterpVulkendAdapter::invalidate_descriptor_caches() noexcept {
+    ++g_desc_cache_epoch;
+    if (g_desc_cache_epoch == 0u) g_desc_cache_epoch = 1u;
+}
+
 int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dispatch,
                                                const NterpDecodedShader &shader,
                                                NterpWarpState &warp,
@@ -3428,11 +3452,17 @@ int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dis
     }
     const uint64_t code_bytes = static_cast<uint64_t>(shader.insns.size()) * 8ULL;
     const OpFastEntry *fast_tbl = get_op_fast_table();
+    if (!gfx_ctx) {
+        /* Standalone warp calls without a draw context must not reuse stale descriptors. */
+        invalidate_descriptor_caches();
+    }
+    static thread_local uint64_t tl_srt_epoch = 0;
     static thread_local const void *tl_srt_mem = nullptr;
     static thread_local uint64_t tl_srt_va = 0;
     static thread_local SrtCache srt_cache{};
-    if (tl_srt_mem != dispatch->mem || tl_srt_va != dispatch->srt_va) {
+    if (tl_srt_epoch != g_desc_cache_epoch || tl_srt_mem != dispatch->mem || tl_srt_va != dispatch->srt_va) {
         std::memset(srt_cache.valid, 0, sizeof(srt_cache.valid));
+        tl_srt_epoch = g_desc_cache_epoch;
         tl_srt_mem = dispatch->mem;
         tl_srt_va = dispatch->srt_va;
     }

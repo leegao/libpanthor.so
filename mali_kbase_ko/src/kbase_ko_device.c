@@ -340,6 +340,11 @@ struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev)
 
 	uint64_t phys = 0;
 	kctx->user_reg_page = dev->abi.os.alloc_pages(dev->abi.ctx, 1, &phys);
+	if (kctx->user_reg_page) {
+		/* Upstream mali_kbase_csf.c initializes USER_REG_PAGE[LATEST_FLUSH] to
+		 * POWER_DOWN_LATEST_FLUSH_VALUE (1). */
+		*(uint32_t *)kctx->user_reg_page = 1u;
+	}
 	pthread_mutex_lock(&dev->csf_worker_lock);
 	for (size_t i = 0; i < KBASE_KO_MAX_ACTIVE_CTXS; i++) {
 		if (!dev->active_ctxs[i]) {
@@ -1084,11 +1089,15 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_READ_USER_PAGE): {
+		/* Upstream kbase_ioctl_read_user_page (mali_kbase_core_linux.c):
+		 * Only offset == LATEST_FLUSH (0x0000) with padding == 0 is valid;
+		 * returns the 32-bit LATEST_FLUSH counter in val_lo and 0 in val_hi. */
 		union kbase_ioctl_read_user_page *rp = (union kbase_ioctl_read_user_page *)arg;
 		if (!rp) { ret = -EINVAL; break; }
-		uint64_t ns = dev->abi.os.monotonic_ns ? dev->abi.os.monotonic_ns(dev->abi.ctx) : 0;
-		rp->out.val_lo = (uint32_t)(ns & 0xFFFFFFFFULL);
-		rp->out.val_hi = (uint32_t)(ns >> 32);
+		if (rp->in.offset != 0u || rp->in.padding != 0u) { ret = -EINVAL; break; }
+		uint32_t flush_id = kctx->user_reg_page ? *(volatile uint32_t *)kctx->user_reg_page : 1u;
+		rp->out.val_lo = flush_id ? flush_id : 1u;
+		rp->out.val_hi = 0u;
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_GET_DDK_VERSION): {

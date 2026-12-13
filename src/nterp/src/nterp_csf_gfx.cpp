@@ -942,6 +942,8 @@ static void rasterize_line_live(NterpVulkendAdapter &adapter,
 static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
                             const QueuedGfxDraw &draw, HostFb &fb, int debug_log) noexcept {
     if (draw.frag_code.empty()) return false;
+    /* Guest drivers reuse command-buffer descriptor pool VAs across draws. */
+    NterpVulkendAdapter::invalidate_descriptor_caches();
 
     NterpVulkendAdapter adapter{};
     NterpDecodedShader frag_shader{};
@@ -1363,6 +1365,16 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
                      (unsigned long long)reg64(st, 38u), (unsigned long long)reg64(st, 48u),
                      (unsigned long long)reg64(st, 50u), (unsigned long long)reg64(st, 52u),
                      (unsigned long long)reg64(st, 54u), st->cshwif_regs[59]);
+    }
+    if (debug_log >= 3) {
+        std::fprintf(stderr, "[nterp_csf_gfx] frag_srt=0x%llx (sel=%d r0=0x%llx r4=0x%llx) frag_fau_raw=0x%llx cnt=%u u0..u3=(0x%x,0x%x,0x%x,0x%x)\n",
+                     (unsigned long long)draw.frag_srt_va, frag_srt_sel ? 1 : 0,
+                     (unsigned long long)reg64(st, 0u), (unsigned long long)reg64(st, 4u),
+                     (unsigned long long)reg64(st, 12u), draw.frag_fau_cnt,
+                     draw.frag_fau_cnt > 0 ? draw.frag_fau[0] : 0u,
+                     draw.frag_fau_cnt > 1 ? draw.frag_fau[1] : 0u,
+                     draw.frag_fau_cnt > 2 ? draw.frag_fau[2] : 0u,
+                     draw.frag_fau_cnt > 3 ? draw.frag_fau[3] : 0u);
     }
     if (debug_log >= 2) {
         std::fprintf(stderr, "[nterp_csf_gfx] insn=0x%llx r32..r37=(%u,%u,%u,%d,%u,%u) r56=0x%x ovr=0x%x idx_va=0x%llx\n",

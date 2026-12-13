@@ -89,6 +89,9 @@ struct NterpVulkendAdapter {
                               NterpWarpState &warp,
                               NterpGfxStageCtx *gfx_ctx) noexcept;
 
+    /** Invalidates thread-local SRT, texture, and sampler descriptor caches across draws/dispatches. */
+    static void invalidate_descriptor_caches() noexcept;
+
     /** Executes a vulkend_graphics_pass_t directly in software for interpreter/lockstep modes. */
     int execute_graphics_pass(struct vulkend_mem *mem,
                               const struct vulkend_graphics_pass *pass) noexcept;
