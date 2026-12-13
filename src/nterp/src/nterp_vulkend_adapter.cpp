@@ -662,6 +662,8 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                                 vals[3] = inv_w;
                             } else if (var_kind == 1u) {
                                 vals[0] = 0.5f; vals[1] = 0.5f;
+                            } else if (var_kind == 3u) {
+                                vals[0] = q.depth[l];
                             }
                         }
                         for (uint32_t c = 0; c < vecsize && sr_reg + c < 64u; ++c) {

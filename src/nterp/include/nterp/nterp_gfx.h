@@ -150,6 +150,7 @@ struct NterpScreenVertex {
     float z = 0.0f;       // Depth in [0, 1]
     float inv_w = 1.0f;   // 1 / clip.w for perspective-correct interpolation
     NterpVec4 varyings[kNterpMaxVaryings] = {};
+    float point_size = 1.0f; // Screen-space gl_PointSize (pixels)
 };
 
 struct NterpQuadContext {

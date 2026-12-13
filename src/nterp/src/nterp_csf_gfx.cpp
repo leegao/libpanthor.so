@@ -325,7 +325,7 @@ static void parse_blend_and_ds(struct vulkend_mem *mem,
     /* Blend descriptors at r50:r51 (low 4 bits = count - 1 or count, base aligned to 16B). */
     uint64_t raw_blend = reg64(st, 50u);
     uint64_t blend_va = raw_blend & 0x0000FFFFFFFFFFF0ULL;
-    uint32_t cnt = static_cast<uint32_t>(raw_blend & 0xFu);
+    uint32_t cnt = static_cast<uint32_t>(raw_blend & 0x7u);
     if (cnt == 0u && blend_va != 0) cnt = 1u;
     if (cnt > 8u) cnt = 8u;
     draw.blend_count = cnt;
@@ -338,7 +338,7 @@ static void parse_blend_and_ds(struct vulkend_mem *mem,
                 uint8_t cmask = static_cast<uint8_t>((b[1] >> 28) & 0xFu);
                 bool enable = ((b[0] >> 9) & 1u) != 0;
                 draw.blends[i].mode = mode;
-                draw.blends[i].write_mask = (mode == 3u) ? 0u : (enable ? cmask : (cmask ? cmask : 0xFu));
+                draw.blends[i].write_mask = (mode == 3u) ? 0u : ((mode == 0u) ? (cmask ? cmask : 0xFu) : (enable ? cmask : (cmask ? cmask : 0xFu)));
                 draw.blends[i].srgb = ((b[0] >> 10) & 1u) != 0;
                 draw.blends[i].alpha_to_one = ((b[0] >> 8) & 1u) != 0;
                 draw.blends[i].constant = static_cast<float>((b[0] >> 16) & 0xFFFFu) / 65535.0f;
@@ -553,6 +553,7 @@ struct HostFb {
     uint32_t width = 0, height = 0;
     uint32_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
     uint32_t rt_count = 0;
+    uint32_t zs_fmt = 0;
     RtDescInfo rts[8] = {};
     std::vector<NterpVec4> color[8];
     std::vector<uint32_t> raw_color[8]; /* 4 u32s per pixel for raw/integer RTs */
@@ -586,6 +587,19 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
     }
     if (live_mask == 0u) return;
 
+    auto clamp_draw_depth = [&draw, &fb](float z) noexcept {
+        if (std::isfinite(draw.min_z) && std::isfinite(draw.max_z) &&
+            (draw.min_z != 0.0f || draw.max_z != 0.0f)) {
+            float lo = std::min(draw.min_z, draw.max_z);
+            float hi = std::max(draw.min_z, draw.max_z);
+            z = std::clamp(z, lo, hi);
+        }
+        if (fb.zs_fmt != 14u) {
+            z = clamp01(z);
+        }
+        return z;
+    };
+
     /* Mali v10 DCD Flags 0 bits [5:4] = ZS Update Operation (0=Force Early, 2=Weak Early, 3=Force Late). */
     const uint32_t zs_update_op = (draw.dcd_flags0 >> 4) & 3u;
     const bool force_early_zs = (zs_update_op == 0u);
@@ -593,7 +607,7 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
         for (uint8_t l = 0; l < 4u; ++l) {
             if (((live_mask >> l) & 1u) == 0u) continue;
             uint32_t idx = px_idx[l];
-            float fz = quad.depth[l];
+            float fz = clamp_draw_depth(quad.depth[l]);
             bool z_pass = true;
             if (draw.ds.stencil_enable) {
                 uint32_t scmp = front_facing ? draw.ds.front_cmp : draw.ds.back_cmp;
@@ -713,7 +727,7 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
     for (uint8_t l = 0; l < 4u; ++l) {
         if (((surviving >> l) & 1u) == 0u) continue;
         uint32_t idx = px_idx[l];
-        float fz = gfx_ctx.frag_depth[l];
+        float fz = clamp_draw_depth(gfx_ctx.frag_depth[l]);
         bool z_pass = true;
         bool s_pass = true;
 
@@ -873,27 +887,73 @@ static void rasterize_point_live(NterpVulkendAdapter &adapter,
                                  uint32_t vary_stride,
                                  HostFb &fb,
                                  uint64_t &occlusion_passed) noexcept {
-    int32_t px = static_cast<int32_t>(std::floor(v.x));
-    int32_t py = static_cast<int32_t>(std::floor(v.y));
     int32_t clip_x0 = static_cast<int32_t>(std::max(fb.min_x, draw.scissor_min_x));
     int32_t clip_y0 = static_cast<int32_t>(std::max(fb.min_y, draw.scissor_min_y));
     int32_t clip_x1 = static_cast<int32_t>(std::min(fb.max_x, draw.scissor_max_x));
     int32_t clip_y1 = static_cast<int32_t>(std::min(fb.max_y, draw.scissor_max_y));
-    if (px < clip_x0 || px > clip_x1 || py < clip_y0 || py > clip_y1) return;
+    if (clip_x0 > clip_x1 || clip_y0 > clip_y1) return;
 
-    NterpQuadContext quad{};
-    quad.quad_x = static_cast<uint32_t>(px) & ~1u;
-    quad.quad_y = static_cast<uint32_t>(py) & ~1u;
-    quad.tri[0] = &v; quad.tri[1] = &v; quad.tri[2] = &v;
-    uint8_t lane = static_cast<uint8_t>(((py & 1) << 1) | (px & 1));
-    quad.coverage_mask = static_cast<uint8_t>(1u << lane);
-    for (uint8_t l = 0; l < 4u; ++l) {
-        quad.bary[l][0] = 1.0f; quad.bary[l][1] = 0.0f; quad.bary[l][2] = 0.0f;
-        quad.depth[l] = v.z;
+    float ps = (std::isfinite(v.point_size) && v.point_size > 1.0f) ? v.point_size : 1.0f;
+    if (ps <= 1.0f) {
+        int32_t px = static_cast<int32_t>(std::floor(v.x));
+        int32_t py = static_cast<int32_t>(std::floor(v.y));
+        if (px < clip_x0 || px > clip_x1 || py < clip_y0 || py > clip_y1) return;
+
+        NterpQuadContext quad{};
+        quad.quad_x = static_cast<uint32_t>(px) & ~1u;
+        quad.quad_y = static_cast<uint32_t>(py) & ~1u;
+        quad.tri[0] = &v; quad.tri[1] = &v; quad.tri[2] = &v;
+        uint8_t lane = static_cast<uint8_t>(((py & 1) << 1) | (px & 1));
+        quad.coverage_mask = static_cast<uint8_t>(1u << lane);
+        for (uint8_t l = 0; l < 4u; ++l) {
+            quad.bary[l][0] = 1.0f; quad.bary[l][1] = 0.0f; quad.bary[l][2] = 0.0f;
+            quad.depth[l] = v.z;
+        }
+        uint32_t tv[3] = {vidx, vidx, vidx};
+        exec_fragment_quad(adapter, frag_dctx, frag_shader, draw, quad, tv, true,
+                           vary_buf, vary_stride, fb, occlusion_passed);
+        return;
     }
+
+    float half = 0.5f * ps;
+    float x_lo = v.x - half, x_hi = v.x + half;
+    float y_lo = v.y - half, y_hi = v.y + half;
+    int32_t min_x = std::max(clip_x0, static_cast<int32_t>(std::floor(x_lo)));
+    int32_t max_x = std::min(clip_x1, static_cast<int32_t>(std::ceil(x_hi)));
+    int32_t min_y = std::max(clip_y0, static_cast<int32_t>(std::floor(y_lo)));
+    int32_t max_y = std::min(clip_y1, static_cast<int32_t>(std::ceil(y_hi)));
+    if (min_x > max_x || min_y > max_y) return;
+
+    uint32_t qx0 = static_cast<uint32_t>(min_x) & ~1u;
+    uint32_t qy0 = static_cast<uint32_t>(min_y) & ~1u;
+    uint32_t qx1 = static_cast<uint32_t>(max_x) & ~1u;
+    uint32_t qy1 = static_cast<uint32_t>(max_y) & ~1u;
     uint32_t tv[3] = {vidx, vidx, vidx};
-    exec_fragment_quad(adapter, frag_dctx, frag_shader, draw, quad, tv, true,
-                       vary_buf, vary_stride, fb, occlusion_passed);
+    for (uint32_t qy = qy0; qy <= qy1; qy += 2u) {
+        for (uint32_t qx = qx0; qx <= qx1; qx += 2u) {
+            NterpQuadContext quad{};
+            quad.quad_x = qx;
+            quad.quad_y = qy;
+            quad.tri[0] = &v; quad.tri[1] = &v; quad.tri[2] = &v;
+            for (uint8_t l = 0; l < 4u; ++l) {
+                int32_t px = static_cast<int32_t>(qx + (l & 1u));
+                int32_t py = static_cast<int32_t>(qy + ((l >> 1) & 1u));
+                quad.bary[l][0] = 1.0f; quad.bary[l][1] = 0.0f; quad.bary[l][2] = 0.0f;
+                quad.depth[l] = v.z;
+                if (px >= clip_x0 && px <= clip_x1 && py >= clip_y0 && py <= clip_y1) {
+                    float cx = static_cast<float>(px) + 0.5f;
+                    float cy = static_cast<float>(py) + 0.5f;
+                    if (cx >= x_lo && cx < x_hi && cy >= y_lo && cy < y_hi) {
+                        quad.coverage_mask |= static_cast<uint8_t>(1u << l);
+                    }
+                }
+            }
+            if (quad.coverage_mask != 0u) {
+                exec_fragment_quad(adapter, frag_dctx, frag_shader, draw, quad, tv, true,
+                                   vary_buf, vary_stride, fb, occlusion_passed);
+            }
+        }
+    }
 }
 
 static void rasterize_line_live(NterpVulkendAdapter &adapter,
@@ -952,6 +1012,12 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
     }
     if (debug_log >= 2) {
         for (uint32_t rt = 0; rt < 8u; ++rt) {
+            if (rt < draw.blend_count) {
+                const auto &bd = draw.blends[rt];
+                std::fprintf(stderr, "  [gfx_blend rt=%u mode=%u wm=0x%x srgb=%d a2o=%d cst=%.4f rgb_fn=0x%03x a_fn=0x%03x raw=(%08x %08x %08x %08x)]\n",
+                             rt, bd.mode, bd.write_mask, bd.srgb ? 1 : 0, bd.alpha_to_one ? 1 : 0,
+                             bd.constant, bd.rgb_fn, bd.alpha_fn, bd.raw[0], bd.raw[1], bd.raw[2], bd.raw[3]);
+            }
             if (draw.blends[rt].mode == 0u && draw.blends[rt].has_decoded_shader) {
                 std::fprintf(stderr, "  [gfx_blend_shader rt=%u va=0x%llx insns=%zu]\n",
                              rt, static_cast<unsigned long long>(draw.blends[rt].shader_pc),
@@ -1068,11 +1134,12 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
         }
     }
 
+    constexpr uint32_t kPosStride = 128u;
     constexpr uint32_t kVaryStride = 256u;
 
     for (uint32_t inst = 0; inst < icount; ++inst) {
         uint32_t inst_id = draw.base_instance + inst;
-        std::vector<uint8_t> pos_buf(static_cast<size_t>(vcount) * 16u, 0u);
+        std::vector<uint8_t> pos_buf(static_cast<size_t>(vcount) * kPosStride, 0u);
         std::vector<uint8_t> vary_buf(has_vary ? static_cast<size_t>(vcount) * kVaryStride : 0u, 0u);
         std::vector<NterpScreenVertex> verts(vcount);
 
@@ -1097,7 +1164,7 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
             }
             for (uint32_t l = 0; l < lanes; ++l) {
                 uint32_t vi = base + l;
-                pw.gpr[l][59] = vi * 16u;
+                pw.gpr[l][59] = vi * kPosStride;
                 pw.gpr[l][60] = indices[vi];
                 pw.gpr[l][61] = inst_id;
                 pw.gpr[l][62] = vi;
@@ -1173,13 +1240,23 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
 
         for (uint32_t i = 0; i < vcount; ++i) {
             float xyzw[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-            if (static_cast<size_t>(i) * 16u + 16u <= pos_buf.size()) {
-                std::memcpy(xyzw, pos_buf.data() + static_cast<size_t>(i) * 16u, 16u);
+            if (static_cast<size_t>(i) * kPosStride + 16u <= pos_buf.size()) {
+                std::memcpy(xyzw, pos_buf.data() + static_cast<size_t>(i) * kPosStride, 16u);
             }
             verts[i].x = xyzw[0];
             verts[i].y = xyzw[1];
             verts[i].z = xyzw[2];
             verts[i].inv_w = (xyzw[3] != 0.0f) ? xyzw[3] : 1.0f;
+            for (size_t ps_off : {16u, 64u}) {
+                if (static_cast<size_t>(i) * kPosStride + ps_off + 2u <= pos_buf.size()) {
+                    uint16_t ps_f16 = 0;
+                    std::memcpy(&ps_f16, pos_buf.data() + static_cast<size_t>(i) * kPosStride + ps_off, 2u);
+                    if (ps_f16 != 0u) {
+                        float ps = nterp_f16_to_f32(ps_f16);
+                        if (std::isfinite(ps) && ps > 0.0f) { verts[i].point_size = ps; break; }
+                    }
+                }
+            }
             if (debug_log >= 3 && i == 0 && !has_vary) {
                 for (size_t k = 0; k < frag_shader.insns.size(); ++k) {
                     const auto &di = frag_shader.insns[k];
@@ -1198,7 +1275,11 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
         uint32_t vb_stride = has_vary ? kVaryStride : 0u;
 
         if (draw_mode == 1u) { /* Points */
-            if (vcount >= 512u && !debug_log) {
+            bool any_large_pt = false;
+            for (uint32_t i = 0; i < vcount; ++i) {
+                if (verts[i].point_size > 1.0f) { any_large_pt = true; break; }
+            }
+            if (vcount >= 512u && !debug_log && !any_large_pt) {
                 /* Partition points by integer row parity so the two threads touch
                  * strictly disjoint framebuffer rows with zero pixel-write races. */
                 uint64_t occ_even = 0u, occ_odd = 0u;
@@ -1277,7 +1358,7 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
     if (debug_log >= 2) {
         NterpVec4 mid = (fb.rt_count > 0 && fb.width > 128 && fb.height > 128) ? fb.color[0][100 * fb.width + 128] : NterpVec4{};
         NterpVec4 bg = (fb.rt_count > 0 && !fb.color[0].empty()) ? fb.color[0][0] : NterpVec4{};
-        std::fprintf(stderr, "[nterp_csf_gfx] dcd0=0x%x zs_upd=%u ds=(t=%d w=%d fn=%u) z_samp=(%.3f,%.3f,%.3f) b0_raw=(0x%08x,0x%08x,0x%08x,0x%08x)\n",
+        std::fprintf(stderr, "[nterp_csf_gfx] zs_fmt=%u dcd0=0x%x zs_upd=%u ds=(t=%d w=%d fn=%u) z_samp=(%.3f,%.3f,%.3f) b0_raw=(0x%08x,0x%08x,0x%08x,0x%08x)\n", fb.zs_fmt,
                      draw.dcd_flags0, (draw.dcd_flags0 >> 4) & 3u,
                      draw.ds.depth_test ? 1 : 0, draw.ds.depth_write ? 1 : 0, draw.ds.depth_func,
                      fb.depth.empty() ? -1.0f : fb.depth[0],
@@ -1340,7 +1421,7 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
     draw.first_vertex = st->cshwif_regs[32];
     draw.vertex_count = st->cshwif_regs[33];
     draw.instance_count = st->cshwif_regs[34];
-    draw.base_instance = st->cshwif_regs[35];
+    draw.base_instance = st->cshwif_regs[37];
     draw.base_vertex = static_cast<int32_t>(st->cshwif_regs[36]);
     draw.index_array_size = st->cshwif_regs[39];
     draw.index_array_va = reg64(st, 54u) & 0x0000FFFFFFFFFFFFULL;
@@ -1377,6 +1458,9 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
                      draw.frag_fau_cnt > 3 ? draw.frag_fau[3] : 0u);
     }
     if (debug_log >= 2) {
+        std::fprintf(stderr, "[nterp_csf_gfx] scissor=(%u,%u,%u,%u) z_range=(%.4f,%.4f) occ_va=0x%llx\n",
+                     draw.scissor_min_x, draw.scissor_min_y, draw.scissor_max_x, draw.scissor_max_y,
+                     draw.min_z, draw.max_z, static_cast<unsigned long long>(draw.occlusion_va));
         std::fprintf(stderr, "[nterp_csf_gfx] insn=0x%llx r32..r37=(%u,%u,%u,%d,%u,%u) r56=0x%x ovr=0x%x idx_va=0x%llx\n",
                      static_cast<unsigned long long>(info->insn),
                      st->cshwif_regs[32], st->cshwif_regs[33], st->cshwif_regs[34],
@@ -1573,6 +1657,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         uint32_t zse[16] = {};
         if (vulkend_mem_read(mem, as_nr, base_va + 128ULL, zse, sizeof(zse), VULKEND_ACCESS_READ).ok) {
             zs_fmt = zse[0] & 0xFu;
+            fb.zs_fmt = zs_fmt;
             zs_blk_fmt = (zse[0] >> 4) & 0xFu;
             zs_va = (static_cast<uint64_t>(zse[9]) << 32) | zse[8];
             zs_row_stride = zse[10];

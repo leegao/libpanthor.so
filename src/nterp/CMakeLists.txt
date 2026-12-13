@@ -237,3 +237,15 @@ target_include_directories(test_nterp_v56_dsl_scoreboard PRIVATE
 )
 target_link_libraries(test_nterp_v56_dsl_scoreboard PRIVATE nterp vulkend)
 add_test(NAME test_nterp_v56_dsl_scoreboard COMMAND test_nterp_v56_dsl_scoreboard)
+
+# Checkpoint v57 (M-57): ARM DDK r54p3 graphics parity (LD_VAR_SPECIAL frag_z, large points, depth clamp, blend)
+add_executable(test_nterp_v57_gfx_parity tests/test_nterp_v57_gfx_parity.cpp)
+set_target_properties(test_nterp_v57_gfx_parity PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_include_directories(test_nterp_v57_gfx_parity PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+    "${CMAKE_SOURCE_DIR}/src/vulkend/include"
+    "${CMAKE_SOURCE_DIR}/src/csf_emu"
+)
+target_link_libraries(test_nterp_v57_gfx_parity PRIVATE nterp vulkend panthor_host_runtime pthread ${CMAKE_DL_LIBS})
+add_test(NAME test_nterp_v57_gfx_parity COMMAND test_nterp_v57_gfx_parity)
