@@ -684,8 +684,12 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
         gfx_ctx.frag_stencil[l] = ((live_mask >> l) & 1u) ? fb.stencil[px_idx[l]] : 0u;
     }
 
-    NterpWarpState warp{};
-    warp.init(frag_shader.arch, 4u);
+    static thread_local NterpWarpState warp{};
+    warp.gpu_arch = frag_shader.arch;
+    warp.num_lanes = 4u;
+    warp.pc = 0u;
+    warp.scoreboard_pending = 0u;
+    std::memset(warp.gpr, 0, 4u * sizeof(warp.gpr[0]));
     bool is_point_draw = ((draw.prim_flags & 0xFu) == 1u);
     warp.active_mask = is_point_draw ? live_mask : 0xFu;
     warp.discard_mask = is_point_draw ? 0u : static_cast<uint32_t>((~live_mask) & 0xFu);

@@ -1,3 +1,4 @@
+#include "nterp_eval_gen.h"
 #include "nterp/nterp.h"
 #include "nterp/nterp_alu.h"
 #include "nterp/nterp_control_flow.h"
@@ -341,11 +342,77 @@ static void test_tier4_639_spec_exec_coverage() {
                 decoded_ok, kNterpTotalSpecs, exec_ok, expected_traps);
 }
 
+
+static void test_tier5_not2_bit35_modifier_sweep() {
+    /*
+     * Regression lock for Valhall bitwise/shift not2 (bit 35) vs bit 29 (unrelated).
+     * Looks up LSHIFT_AND.i32 directly from kNterpOpMeta so exact_val/exact_mask stay
+     * spec-grounded, then sweeps not2 (bit 35) x not_result (bit 30) with decoy bit 29.
+     */
+    uint32_t lshift_and_id = kNterpTotalSpecs;
+    for (uint32_t id = 0; id < kNterpTotalSpecs; ++id) {
+        if (std::strcmp(kNterpOpMeta[id].name, "LSHIFT_AND") == 0 &&
+            std::strcmp(kNterpOpMeta[id].variant, "i32") == 0 &&
+            kNterpOpMeta[id].since <= 11u && kNterpOpMeta[id].until >= 11u) {
+            lshift_and_id = id;
+            break;
+        }
+    }
+    CHECK(lshift_and_id < kNterpTotalSpecs);
+    const NterpOpMeta &meta = kNterpOpMeta[lshift_and_id];
+    uint64_t base_raw = encode_op(static_cast<NterpOpcode>(lshift_and_id), 0u, 0u, 1u, 0u, 8u);
+    if (meta.num_srcs >= 3u && meta.src_pos[2] < 64u) {
+        base_raw = (base_raw & ~(0xFFULL << meta.src_pos[2])) | (2ULL << meta.src_pos[2]);
+    }
+    const uint64_t exact_mask = meta.mask | meta.reserved_zero | meta.reserved_one;
+    bool bit29_free = (exact_mask & (1ULL << 29)) == 0ULL;
+    for (uint8_t r = 0; r < meta.restrict_count; ++r) {
+        const auto &rr = nterp::kNterpRestrictRules[meta.restrict_start + r];
+        if (29u >= rr.pos && 29u < rr.pos + rr.width) bit29_free = false;
+    }
+
+    const uint32_t kTestVals[4] = {0x00000000u, 0xFFFFFFFFu, 0x12345678u, 0x80000001u};
+    uint32_t checked = 0;
+    for (uint32_t a : kTestVals) {
+        for (uint32_t c : kTestVals) {
+            for (uint32_t not2 = 0; not2 <= 1u; ++not2) {
+                for (uint32_t not_res = 0; not_res <= 1u; ++not_res) {
+                    uint64_t raw = base_raw & ~(1ULL << 35) & ~(1ULL << 30);
+                    raw |= (static_cast<uint64_t>(not2) << 35) |
+                           (static_cast<uint64_t>(not_res) << 30);
+                    /* Set bit 29 to the opposite of not2 (when unconstrained) to prove bit 29 is NOT not2. */
+                    if (bit29_free) {
+                        raw = (raw & ~(1ULL << 29)) | (static_cast<uint64_t>(not2 ^ 1u) << 29);
+                    }
+                    nterp::NterpInsn insn{};
+                    CHECK(nterp::nterp_decode(raw, 11u, &insn) == nterp::NTERP_FAULT_NONE);
+                    nterp::NterpWarpState warp{};
+                    warp.init(11u, 16u);
+                    warp.active_mask = 1u;
+                    warp.gpr[0][0] = a;
+                    warp.gpr[0][1] = 4u;
+                    warp.gpr[0][2] = c;
+                    uint32_t got = nterp::nterp_eval_alu32_lane(insn, warp, 0u);
+                    uint32_t shifted = a << 4u;
+                    uint32_t rhs = not2 ? ~c : c;
+                    uint32_t expected = shifted & rhs;
+                    if (not_res) expected = ~expected;
+                    CHECK(got == expected);
+                    checked++;
+                }
+            }
+        }
+    }
+    std::printf("[PASS] Tier 5: not2 (bit 35) x not_result (bit 30) x decoy bit 29 sweep (%u vectors verified).\n",
+                checked);
+}
+
 int main() {
     test_tier1_639_spec_matrix();
     test_tier2_real_shader_corpus();
     test_tier3_direct_dispatch_and_faults();
     test_tier4_639_spec_exec_coverage();
+    test_tier5_not2_bit35_modifier_sweep();
     std::printf("ALL test_valhall_isa_cts PASSED\n");
     return 0;
 }

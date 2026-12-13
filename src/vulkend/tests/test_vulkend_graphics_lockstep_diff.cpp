@@ -283,9 +283,153 @@ static void test_graphics_lockstep_diff() {
 
 } // namespace
 
+
+static bool spirv_has_set_binding(const uint32_t *words, size_t count,
+                                  uint32_t target_set, uint32_t target_binding) {
+    uint32_t set_id = 0, bind_id = 0;
+    for (size_t off = 5u; off < count; ) {
+        uint32_t hdr = words[off];
+        uint32_t wc = hdr >> 16;
+        uint32_t op = hdr & 0xFFFFu;
+        if (wc == 0 || off + wc > count) break;
+        if (op == 71u && wc == 4u) {
+            uint32_t id = words[off + 1u];
+            uint32_t dec = words[off + 2u];
+            uint32_t val = words[off + 3u];
+            if (dec == 34u && val == target_set) set_id = id;
+            if (dec == 33u && val == target_binding) {
+                bind_id = id;
+                if (set_id == bind_id && bind_id != 0) return true;
+            }
+        }
+        off += wc;
+    }
+    return false;
+}
+
+static void test_valhall2spirv_graphics_and_bda_lowering() {
+    valhall_to_spirv_vulkend_ctx_t vctx{};
+    vctx.default_num_buffers = 2u;
+    vulkend_shader_provider_ops_t v2s_ops = valhall_to_spirv_make_vulkend_provider_ops();
+
+    /* 1. Compute + GPU-side 2-level BDA radix (Set 0 Binding 14) + Fault Feedback (Set 0 Binding 15). */
+    uint64_t comp_bda[3] = {
+        valhall_encode_insn(VH_OP_LOAD_I32, 0u, 0u, 0u, 0u, false),
+        valhall_encode_alu_imm16(VH_OP_IADD_IMM_I32, 1u, 0u, 11u, false),
+        valhall_encode_insn(VH_OP_STORE_I32, 1u, 1u, 0u, 0u, true),
+    };
+    vulkend_shader_request_t creq{};
+    creq.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+    creq.gpu_arch = 11u;
+    creq.stage = VULKEND_STAGE_COMPUTE;
+    creq.code = reinterpret_cast<const uint8_t *>(comp_bda);
+    creq.code_bytes = sizeof(comp_bda);
+    creq.code_hash = 0x5900000000000001ULL;
+    creq.max_srt_tables = 2u;
+    creq.enable_bda_xlate_hook = true;
+
+    vulkend_spirv_output_t cout{};
+    CHECK(v2s_ops.translate_to_spirv(&vctx, &creq, &cout) == 0);
+    CHECK(cout.words != nullptr && cout.word_count >= 5u && cout.words[0] == 0x07230203u);
+    CHECK(cout.uses_bda);
+    CHECK(spirv_has_set_binding(cout.words, cout.word_count, 0u, 14u));
+    CHECK(spirv_has_set_binding(cout.words, cout.word_count, 0u, 15u));
+    v2s_ops.free_spirv(&vctx, &cout);
+
+    /* 2. Vertex + Fragment + Programmable Blend lowering via valhall2spirv on Lavapipe in LOCKSTEP_DIFF. */
+    uint64_t vs_code[4] = {
+        valhall_encode_f32_imm(0u, 0.0f, false),
+        valhall_encode_f32_imm(1u, 0.0f, false),
+        valhall_encode_f32_imm(2u, 0.0f, false),
+        valhall_encode_f32_imm(3u, 1.0f, true),
+    };
+    /* Real Valhall v11 MOV.i32 r0, 0xC0 (zero) — valid in both valhall2spirv and nterp_decode. */
+    uint64_t fs_code[1] = {
+        0x7891c000000000c0ULL,
+    };
+    uint64_t blend_code[2] = {
+        valhall_encode_f32_imm(4u, 0.50f, false),
+        valhall_encode_insn(VH_OP_FMUL_F32, 0u, 0u, 4u, 0u, true),
+    };
+
+    /* Verify standalone fragment + chained blend translation via valhall2spirv. */
+    vulkend_shader_request_t freq{};
+    freq.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+    freq.gpu_arch = 11u;
+    freq.stage = VULKEND_STAGE_FRAGMENT;
+    freq.code = reinterpret_cast<const uint8_t *>(fs_code);
+    freq.code_bytes = sizeof(fs_code);
+    freq.code_hash = 0x5900000000000002ULL;
+    freq.secondary_code = reinterpret_cast<const uint8_t *>(blend_code);
+    freq.secondary_bytes = sizeof(blend_code);
+    vulkend_spirv_output_t fout{};
+    CHECK(v2s_ops.translate_to_spirv(&vctx, &freq, &fout) == 0);
+    CHECK(fout.words != nullptr && fout.word_count >= 5u && fout.words[0] == 0x07230203u);
+    v2s_ops.free_spirv(&vctx, &fout);
+
+    /* Run live graphics pass using valhall2spirv (no SPIR-V overrides) in VULKEND_MODE_LOCKSTEP_DIFF. */
+    MockGuestMem guest;
+    const uint64_t kRtVa = 0x400000ULL;
+    guest.map(kRtVa, 64u * 1024u);
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 11u;
+    cfg.mode = VULKEND_MODE_LOCKSTEP_DIFF;
+    cfg.enable_async_batching = false;
+    cfg.force_sync_per_kick = true;
+    cfg.mem_ops.lookup_page = MockGuestMem::lookup_page;
+    cfg.mem_ctx = &guest;
+
+    struct vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+
+    nterp::NterpVulkendAdapter adapter{};
+    vulkend_shader_provider_ops_t nterp_ops = nterp::nterp_make_vulkend_provider_ops();
+    CHECK(vulkend_register_shader_provider(dev, &v2s_ops, &vctx, 100) == 0);
+    CHECK(vulkend_register_shader_provider(dev, &nterp_ops, &adapter, 50) == 0);
+
+    vulkend_graphics_pass_t pass{};
+    pass.as_nr = 0u;
+    pass.width = 16u;
+    pass.height = 16u;
+    pass.sample_count = 1u;
+    pass.rt_count = 1u;
+    pass.rts[0].mali_format = 187u;
+    pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+    pass.rts[0].guest_va = kRtVa;
+    pass.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    pass.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    pass.rts[0].clear_color[0] = 0.25f;
+    pass.rts[0].clear_color[1] = 0.50f;
+    pass.rts[0].clear_color[2] = 0.75f;
+    pass.rts[0].clear_color[3] = 1.00f;
+    pass.vs_code = reinterpret_cast<const uint8_t *>(vs_code);
+    pass.vs_code_bytes = sizeof(vs_code);
+    pass.vs_code_hash = 0x5900000000000010ULL;
+    pass.fs_code = reinterpret_cast<const uint8_t *>(fs_code);
+    pass.fs_code_bytes = sizeof(fs_code);
+    pass.fs_code_hash = 0x5900000000000020ULL;
+    pass.rts[0].blend_shader_code = reinterpret_cast<const uint8_t *>(blend_code);
+    pass.rts[0].blend_shader_bytes = sizeof(blend_code);
+    pass.rts[0].blend_shader_hash = 0x5900000000000030ULL;
+    pass.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    pass.vertex_count = 3u;
+    pass.instance_count = 1u;
+
+    CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+    vulkend_stats_t st{};
+    vulkend_get_stats(dev, &st);
+    CHECK(st.lockstep_checks == 1u);
+    CHECK(st.lockstep_diffs == 0u);
+    vulkend_device_destroy(dev);
+
+    std::printf("[PASS] valhall2spirv graphics (VS+FS+Blend) & BDA Set0:B14/B15 lowering + Lavapipe LOCKSTEP_DIFF (0 diffs)\n");
+}
+
 int main() {
     test_valhall2spirv_vulkend_provider();
     test_graphics_lockstep_diff();
+    test_valhall2spirv_graphics_and_bda_lowering();
     std::printf("ALL test_vulkend_graphics_lockstep_diff CHECKS PASSED\n");
     return 0;
 }

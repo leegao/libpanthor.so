@@ -443,8 +443,17 @@ static int csf_vulkend_hook_cb(void * /*user*/,
             g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
             return 0;
         }
+        uint64_t sh_hash = dec->shader_hash;
+        if (sh_hash == 0u) {
+            sh_hash = 14695981039346656037ULL;
+            for (uint8_t b : code) {
+                sh_hash ^= static_cast<uint64_t>(b);
+                sh_hash *= 1099511628211ULL;
+            }
+            if (sh_hash == 0u) sh_hash = 1ULL;
+        }
         int vk_rc = g_vulkend_router.try_run_compute(
-            st, dec->shader_hash, wgx, wgy, wgz, lsx, lsy, lsz,
+            st, sh_hash, wgx, wgy, wgz, lsx, lsy, lsz,
             dec->spd_va, tsd_va, fau_va, fau_word_count, srt_va, srt_count);
         if (g_debug_log.load(std::memory_order_relaxed) > 0) {
             std::fprintf(stderr, "[nterp_csf_bridge] VULKEND_ROUTE shader=0x%llx threads=%llu max=%llu rc=%d\n",
@@ -479,9 +488,18 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     dctx.wg_size[0] = lsx;
     dctx.wg_size[1] = lsy;
     dctx.wg_size[2] = lsz;
+    uint64_t dctx_hash = dec->shader_hash;
+    if (dctx_hash == 0u) {
+        dctx_hash = 14695981039346656037ULL;
+        for (uint8_t b : code) {
+            dctx_hash ^= static_cast<uint64_t>(b);
+            dctx_hash *= 1099511628211ULL;
+        }
+        if (dctx_hash == 0u) dctx_hash = 1ULL;
+    }
     dctx.code = code.data();
     dctx.code_bytes = code.size();
-    dctx.code_hash = dec->shader_hash;
+    dctx.code_hash = dctx_hash;
     dctx.fau_words = fau_words;
     dctx.fau_word_count = fau_word_count;
     dctx.srt_va = srt_va;
@@ -526,7 +544,8 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                 std::fprintf(stderr, " u%u=0x%08x", fi, fau_words[fi]);
             }
             std::fprintf(stderr, "\n");
-            for (size_t off = 0; off + 8u <= code.size() && off < 512u; off += 8u) {
+            const size_t max_off = (dbg_lvl >= 3) ? code.size() : 512u;
+            for (size_t off = 0; off + 8u <= code.size() && off < max_off; off += 8u) {
                 uint64_t raw = 0;
                 std::memcpy(&raw, code.data() + off, 8u);
                 nterp::NterpInsn di{};

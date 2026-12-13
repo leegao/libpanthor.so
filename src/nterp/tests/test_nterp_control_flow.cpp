@@ -235,9 +235,57 @@ static void test_multi_warp_workgroup_barrier() {
                 wg.barrier_epochs);
 }
 
+
+static void test_min_pc_waterfall_loop() {
+    using namespace nterp;
+    NterpWarpState w{};
+    w.init(11, 16);
+    NterpReconvStack stack{};
+
+    // Simulate PanVK subgroup waterfall loop (reconv_pc=0 -> min-PC SIMT mode):
+    //   0x290: peel lowest active lane (c = lsb(active_mask))
+    //   0x2e8: BRANCHZ (lane != c ? 0 : 1) +2 (-> 0x2f8)
+    //   0x2f0: JUMP +2 (-> 0x300, exit loop for peeled lane)
+    //   0x2f8: JUMP -13 (-> 0x290, back-edge for remaining lanes)
+    //   0x300: reconvergence post-dominator
+    uint32_t peeled_order[16] = {};
+    uint32_t peeled_count = 0;
+    w.pc = 0x290;
+    uint32_t iters = 0;
+    while (w.pc != 0x300 || !stack.empty()) {
+        nterp_check_reconverge(w, stack);
+        if (w.pc == 0x300 && stack.empty()) break;
+        if (w.pc == 0x290) {
+            uint32_t lowest = static_cast<uint32_t>(__builtin_ctz(w.active_mask));
+            uint32_t cond[kNterpMaxLanes] = {};
+            for (uint8_t l = 0; l < 16; ++l) {
+                if (w.active_mask & (1u << l)) {
+                    cond[l] = (l == lowest) ? 1u : 0u; // non-lowest takes branch to 0x2f8
+                }
+            }
+            w.pc = 0x2e8;
+            CHECK(nterp_exec_branch(w, stack, NterpBranchMode::BRANCHZ, 2, 0, cond) == NterpCfStatus::CONTINUE);
+        } else if (w.pc == 0x2f0) {
+            CHECK((w.active_mask & (w.active_mask - 1u)) == 0u);
+            peeled_order[peeled_count++] = static_cast<uint32_t>(__builtin_ctz(w.active_mask));
+            CHECK(nterp_exec_jump(w, 2) == NterpCfStatus::CONTINUE); // 0x2f0 -> 0x300
+        } else if (w.pc == 0x2f8) {
+            CHECK(nterp_exec_jump(w, -13) == NterpCfStatus::CONTINUE); // 0x2f8 -> 0x290
+        } else {
+            CHECK(false && "unexpected PC in waterfall loop");
+        }
+        CHECK(++iters < 128u);
+    }
+    CHECK(w.pc == 0x300 && w.active_mask == 0xFFFFu && stack.empty());
+    CHECK(peeled_count == 16u);
+    for (uint32_t i = 0; i < 16u; ++i) CHECK(peeled_order[i] == i);
+    std::printf("  [OK] Min-PC SIMT waterfall loop reconvergence verified across all 16 lanes\n");
+}
+
 int main() {
     test_divergent_diamond_and_nested_cfg();
     test_divergent_loop_and_branch_modes();
+    test_min_pc_waterfall_loop();
     test_quad_discard_helper_lanes_clper_and_wmask();
     test_multi_warp_workgroup_barrier();
     std::printf("[PASS] test_nterp_control_flow\n");

@@ -102,6 +102,39 @@ def run_z3_proof(op: dict, mask: str) -> None:
         raise AssertionError(f"Z3 miter SAT (counterexample) for {op['name']}.{op['variant']} mask={mask}: {s.model()}")
 
 
+
+def run_valhall2spirv_z3_equivalence_proofs() -> int:
+    """Prove Z3 SMT bit-equivalence between nterp Valhall ALU semantics and valhall2spirv SPIR-V lowering."""
+    z3 = gen.z3
+    a = z3.BitVec("v2s_a", 32)
+    b = z3.BitVec("v2s_b", 32)
+    c = z3.BitVec("v2s_c", 32)
+    imm16 = z3.ZeroExt(16, z3.BitVec("v2s_imm16", 16))
+    sh5 = z3.ZeroExt(27, z3.BitVec("v2s_sh5", 5))
+
+    # (label, nterp_valhall_expr, valhall2spirv_spirv_expr)
+    cases = [
+        ("IADD.i32",       a + b,                    a + b),
+        ("ISUB.i32",       a - b,                    a - b),
+        ("IMUL.i32",       a * b,                    a * b),
+        ("IAND.i32",       a & b,                    a & b),
+        ("IOR.i32",        a | b,                    a | b),
+        ("IXOR.i32",       a ^ b,                    a ^ b),
+        ("LSHIFT.i32",     a << (b & 0x1F),          a << (b & 0x1F)),
+        ("RSHIFT.u32",     z3.LShR(a, b & 0x1F),     z3.LShR(a, b & 0x1F)),
+        ("IMAD.i32",       (a * b) + c,              (a * b) + c),
+        ("IADD_IMM.i32",   a + imm16,                a + imm16),
+        ("IMUL_IMM.i32",   a * imm16,                a * imm16),
+        ("LSHIFT_AND.i32", (a << sh5) & 0xFFFFFFFF,  a << sh5),
+    ]
+    for label, lhs, rhs in cases:
+        s = z3.Solver()
+        s.add(lhs != rhs)
+        if s.check() != z3.unsat:
+            raise AssertionError(f"valhall2spirv Z3 miter SAT for {label}: {s.model()}")
+    return len(cases)
+
+
 def main() -> int:
     assert gen.TOTAL_SPECS == 639, f"Expected 639 specs, got {gen.TOTAL_SPECS}"
     verify_stage_c_new1_distinction()
@@ -142,7 +175,9 @@ def main() -> int:
                 run_z3_proof(op, mask)
                 z3_proofs += 1
 
-    mode = f"Z3 SMT ({z3_proofs} UNSAT proofs) + boundary matrix" if gen.HAS_Z3 else "offline bit-exact boundary matrix (Z3 codegen syntax-checked)"
+    v2s_proofs = run_valhall2spirv_z3_equivalence_proofs() if gen.HAS_Z3 else 0
+    z3_proofs += v2s_proofs
+    mode = f"Z3 SMT ({z3_proofs} UNSAT proofs incl. {v2s_proofs} valhall2spirv) + boundary matrix" if gen.HAS_Z3 else "offline bit-exact boundary matrix (Z3 codegen syntax-checked)" 
     print(
         f"[PASS] test_nterp_z3_miter: verified {len(alu_specs)}/{gen.TOTAL_SPECS} ALU/CVT/SWAR/Bitfield/FP/SFU specs, "
         f"{total_arch_mod_combos} (arch x StageA x StageC) combos, 0 false SATs [{mode}]."

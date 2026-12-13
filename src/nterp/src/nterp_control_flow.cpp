@@ -67,16 +67,48 @@ NterpCfStatus nterp_exec_branch(NterpWarpState& warp,
         return NterpCfStatus::CONTINUE;
     }
 
-    // Divergent branch: push reconvergence frame
+    // When no static post-dominator reconv_pc is provided (standard Valhall ISA),
+    // use lowest-PC-first (min-PC) SIMT scheduling so arbitrary waterfall loops,
+    // break/continue, and nested diamonds reconverge at the true post-dominator.
+    if (reconv_pc == 0 || stack.min_pc_mode) {
+        stack.min_pc_mode = true;
+        auto add_bucket = [&](uint64_t bpc, uint32_t bmask) -> bool {
+            if (bmask == 0) return true;
+            for (uint32_t i = 0; i < stack.depth; ++i) {
+                if (stack.frames[i].pending_pc == bpc) {
+                    stack.frames[i].pending_mask |= bmask;
+                    return true;
+                }
+            }
+            if (stack.depth >= kNterpMaxReconvDepth) return false;
+            NterpReconvFrame& nf = stack.frames[stack.depth++];
+            nf.reconv_pc = bpc;
+            nf.pending_pc = bpc;
+            nf.pending_mask = bmask;
+            nf.has_deferred = true;
+            return true;
+        };
+        if (!add_bucket(fallthrough_pc, fall_mask) || !add_bucket(target_pc, taken_mask)) {
+            if (out_fault) *out_fault = NTERP_FAULT_DATA_INVALID;
+            return NterpCfStatus::FAULT;
+        }
+        uint32_t best = 0;
+        for (uint32_t i = 1; i < stack.depth; ++i) {
+            if (stack.frames[i].pending_pc < stack.frames[best].pending_pc) best = i;
+        }
+        warp.pc = stack.frames[best].pending_pc;
+        warp.active_mask = stack.frames[best].pending_mask;
+        stack.frames[best] = stack.frames[--stack.depth];
+        return NterpCfStatus::CONTINUE;
+    }
+
+    // Explicit structured reconv_pc mode (used by unit tests with static post-dominators).
     if (stack.depth >= kNterpMaxReconvDepth) {
         if (out_fault) *out_fault = NTERP_FAULT_DATA_INVALID;
         return NterpCfStatus::FAULT;
     }
 
-    uint64_t merge_pc = (reconv_pc != 0) ? reconv_pc : std::max(fallthrough_pc, target_pc);
-
-    // If this is a divergent loop back-edge (target_pc <= warp.pc) whose fallthrough exits
-    // the loop, execute the continuing loop lanes first and defer the exited lanes at fallthrough.
+    uint64_t merge_pc = reconv_pc;
     NterpReconvFrame& f = stack.frames[stack.depth++];
     f.reconv_pc = merge_pc;
     if (target_pc <= warp.pc) {
@@ -86,7 +118,6 @@ NterpCfStatus nterp_exec_branch(NterpWarpState& warp,
         warp.active_mask = taken_mask;
         warp.pc = target_pc;
     } else {
-        // Forward diamond / if-then-else: run fallthrough (then-block) first, defer taken path.
         f.pending_pc = target_pc;
         f.pending_mask = taken_mask;
         f.has_deferred = (target_pc != merge_pc);
@@ -122,6 +153,50 @@ NterpCfStatus nterp_exec_jump_ex(NterpWarpState& warp,
 }
 
 bool nterp_check_reconverge(NterpWarpState& warp, NterpReconvStack& stack) noexcept {
+    if (stack.depth == 0) {
+        stack.min_pc_mode = false;
+        return false;
+    }
+    if (stack.min_pc_mode) {
+        bool changed = false;
+        if (warp.active_mask != 0) {
+            for (uint32_t i = 0; i < stack.depth; ++i) {
+                if (stack.frames[i].pending_pc == warp.pc) {
+                    warp.active_mask |= stack.frames[i].pending_mask;
+                    stack.frames[i] = stack.frames[--stack.depth];
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (stack.depth == 0) {
+            stack.min_pc_mode = false;
+            return changed;
+        }
+        uint32_t best = 0;
+        for (uint32_t i = 1; i < stack.depth; ++i) {
+            if (stack.frames[i].pending_pc < stack.frames[best].pending_pc) best = i;
+        }
+        if (warp.active_mask == 0) {
+            warp.pc = stack.frames[best].pending_pc;
+            warp.active_mask = stack.frames[best].pending_mask;
+            stack.frames[best] = stack.frames[--stack.depth];
+            if (stack.depth == 0) stack.min_pc_mode = false;
+            return true;
+        }
+        if (stack.frames[best].pending_pc < warp.pc) {
+            const uint64_t next_pc = stack.frames[best].pending_pc;
+            const uint32_t next_mask = stack.frames[best].pending_mask;
+            stack.frames[best].reconv_pc = warp.pc;
+            stack.frames[best].pending_pc = warp.pc;
+            stack.frames[best].pending_mask = warp.active_mask;
+            stack.frames[best].has_deferred = true;
+            warp.pc = next_pc;
+            warp.active_mask = next_mask;
+            return true;
+        }
+        return changed;
+    }
     bool changed = false;
     while (stack.depth > 0) {
         NterpReconvFrame& top = stack.frames[stack.depth - 1];

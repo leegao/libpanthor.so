@@ -158,16 +158,25 @@ static inline void retire_flow_wait(NterpWarpState &warp, NterpScoreboard &sb,
 }
 
 static uint32_t clper_inactive_val(uint8_t inactive_mode) noexcept {
-    switch (inactive_mode) {
-        case 0: return 0u;
-        case 1: return 0xFFFFFFFFu;
-        case 2: return 0x7FFFFFFFu;
-        case 3: return 0x80000000u;
-        case 4: return 0x3F800000u;
-        case 5: return 0xBF800000u;
-        case 6: return 0x7F800000u;
-        case 7: return 0xFF800000u;
-        default: return 0u;
+    // Matches clper_inactive_result_m in specs/valhall_v9_v14/isa-v9-v14.xml.
+    switch (inactive_mode & 0xFu) {
+        case 0:  return 0x00000000u; // zero
+        case 1:  return 0xFFFFFFFFu; // umax
+        case 2:  return 0x00000001u; // i1
+        case 3:  return 0x00010001u; // v2i1
+        case 4:  return 0x80000000u; // smin
+        case 5:  return 0x7FFFFFFFu; // smax
+        case 6:  return 0x80008000u; // v2smin
+        case 7:  return 0x7FFF7FFFu; // v2smax
+        case 8:  return 0x80808080u; // v4smin
+        case 9:  return 0x7F7F7F7Fu; // v4smax
+        case 10: return 0x3F800000u; // f1
+        case 11: return 0x3C003C00u; // v2f1
+        case 12: return 0xFF800000u; // infn
+        case 13: return 0x7F800000u; // inf
+        case 14: return 0xFC00FC00u; // v2infn
+        case 15: return 0x7C007C00u; // v2inf
+        default: return 0x00000000u;
     }
 }
 
@@ -219,13 +228,11 @@ static NterpCfStatus exec_branch_insn(NterpWarpState &warp,
         const uint8_t l = static_cast<uint8_t>(__builtin_ctz(bm));
         cond_vals[l] = apply_br_combine(read_src32_fast(warp, l, insn.src[0], insn.fau_page));
     }
-    uint64_t target_pc = static_cast<uint64_t>(
-        static_cast<int64_t>(warp.pc) + static_cast<int64_t>(rel_from_pc) * 8LL);
     NterpFault f = NTERP_FAULT_NONE;
     NterpCfStatus cf = nterp_exec_branch(warp, reconv,
                                          is_z ? NterpBranchMode::BRANCHZ : NterpBranchMode::BRANCHNZ,
                                          rel_from_pc,
-                                         target_pc > warp.pc ? target_pc : warp.pc + 8u,
+                                         0ull,
                                          cond_vals, &f);
     if (cf == NterpCfStatus::FAULT && f != NTERP_FAULT_NONE) {
         if (out_fault) *out_fault = f;
@@ -233,6 +240,76 @@ static NterpCfStatus exec_branch_insn(NterpWarpState &warp,
     }
     return NterpCfStatus::CONTINUE;
 }
+
+/**
+ * Per-dispatch 8-entry direct-mapped software TLB caching validated host page
+ * pointers and LPAE permission masks from vulkend_mem_check_page(). Preserves
+ * exact LPAE fault delivery on unmapped or permission-denied accesses.
+ */
+struct FastMemTlb {
+    struct Entry {
+        uint64_t vpn = ~0ULL;
+        uint8_t *host = nullptr;
+        uint32_t perms = 0;
+    };
+    Entry entries[8];
+
+    inline bool read(struct vulkend_mem *mem, uint32_t as_nr, uint64_t va,
+                     void *dst, size_t len, vulkend_mem_status_t *out_st) noexcept {
+        uint32_t off = static_cast<uint32_t>(va & 4095u);
+        if (off + len <= 4096u) {
+            uint64_t vpn = va >> 12;
+            Entry &e = entries[vpn & 7u];
+            if (e.vpn == vpn && e.host && (e.perms & VULKEND_ACCESS_READ)) {
+                std::memcpy(dst, e.host + off, len);
+                out_st->ok = true;
+                return true;
+            }
+            vulkend_page_info_t info{};
+            vulkend_mem_status_t st = vulkend_mem_check_page(mem, as_nr, va, VULKEND_ACCESS_READ, &info);
+            if (!st.ok) {
+                *out_st = st;
+                return false;
+            }
+            e.vpn = vpn;
+            e.host = static_cast<uint8_t *>(info.host_ptr);
+            e.perms = info.perm_flags;
+            std::memcpy(dst, e.host + off, len);
+            out_st->ok = true;
+            return true;
+        }
+        *out_st = vulkend_mem_read(mem, as_nr, va, dst, len, VULKEND_ACCESS_READ);
+        return out_st->ok;
+    }
+
+    inline bool write(struct vulkend_mem *mem, uint32_t as_nr, uint64_t va,
+                      const void *src, size_t len, vulkend_mem_status_t *out_st) noexcept {
+        uint32_t off = static_cast<uint32_t>(va & 4095u);
+        if (off + len <= 4096u) {
+            uint64_t vpn = va >> 12;
+            Entry &e = entries[vpn & 7u];
+            if (e.vpn == vpn && e.host && (e.perms & VULKEND_ACCESS_WRITE)) {
+                std::memcpy(e.host + off, src, len);
+                out_st->ok = true;
+                return true;
+            }
+            vulkend_page_info_t info{};
+            vulkend_mem_status_t st = vulkend_mem_check_page(mem, as_nr, va, VULKEND_ACCESS_WRITE, &info);
+            if (!st.ok) {
+                *out_st = st;
+                return false;
+            }
+            e.vpn = vpn;
+            e.host = static_cast<uint8_t *>(info.host_ptr);
+            e.perms = info.perm_flags;
+            std::memcpy(e.host + off, src, len);
+            out_st->ok = true;
+            return true;
+        }
+        *out_st = vulkend_mem_write(mem, as_nr, va, src, len);
+        return out_st->ok;
+    }
+};
 
 static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                                     NterpReconvStack &reconv,
@@ -243,7 +320,8 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                                     uint64_t code_bytes,
                                     NterpFault *out_fault,
                                     uint64_t *out_fault_va,
-                                    NterpGfxStageCtx *gfx_ctx = nullptr) noexcept {
+                                    NterpGfxStageCtx *gfx_ctx = nullptr,
+                                    FastMemTlb *tlb = nullptr) noexcept {
     const NterpEvalRule &rule = kNterpEvalRules[insn.opcode];
     const uint8_t nlanes = warp.num_lanes;
     const uint32_t active = warp.active_mask;
@@ -521,6 +599,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                                     if (bcf == NterpCfStatus::FAULT) break;
                                     if (bs_insn.flow == 15u) {
                                         if (bs_reconv.depth > 0) {
+                                            bs_warp.active_mask = 0u;
                                             nterp_check_reconverge(bs_warp, bs_reconv);
                                             if (bs_warp.pc < bs_bytes && bs_warp.active_mask != 0u) continue;
                                         }
@@ -1147,8 +1226,13 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         if (is_atom) {
                             uint64_t old_val = 0;
                             size_t aw = (xfer_bytes >= 8u) ? 8u : 4u;
-                            vulkend_mem_status_t st = vulkend_mem_read(dispatch->mem, dispatch->as_nr,
-                                                                       lane_va, &old_val, aw, VULKEND_ACCESS_READ);
+                            vulkend_mem_status_t st{};
+                            if (tlb) {
+                                tlb->read(dispatch->mem, dispatch->as_nr, lane_va, &old_val, aw, &st);
+                            } else {
+                                st = vulkend_mem_read(dispatch->mem, dispatch->as_nr,
+                                                      lane_va, &old_val, aw, VULKEND_ACCESS_READ);
+                            }
                             if (!st.ok) {
                                 if (out_fault_va) *out_fault_va = lane_va;
                                 if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
@@ -1225,7 +1309,11 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                             }
 
                             if (do_write) {
-                                st = vulkend_mem_write(dispatch->mem, dispatch->as_nr, lane_va, &new_val, aw);
+                                if (tlb) {
+                                    tlb->write(dispatch->mem, dispatch->as_nr, lane_va, &new_val, aw, &st);
+                                } else {
+                                    st = vulkend_mem_write(dispatch->mem, dispatch->as_nr, lane_va, &new_val, aw);
+                                }
                                 if (!st.ok) {
                                     if (out_fault_va) *out_fault_va = lane_va;
                                     if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
@@ -1248,8 +1336,13 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                             if (gfx_buf_try_write(gfx_ctx, lane_va, buf, xfer_bytes)) {
                                 continue;
                             }
-                            vulkend_mem_status_t st = vulkend_mem_write(dispatch->mem, dispatch->as_nr,
-                                                                        lane_va, buf, xfer_bytes);
+                            vulkend_mem_status_t st{};
+                            if (tlb) {
+                                tlb->write(dispatch->mem, dispatch->as_nr, lane_va, buf, xfer_bytes, &st);
+                            } else {
+                                st = vulkend_mem_write(dispatch->mem, dispatch->as_nr,
+                                                       lane_va, buf, xfer_bytes);
+                            }
                             if (!st.ok) {
                                 if (out_fault_va) *out_fault_va = lane_va;
                                 if (out_fault) {
@@ -1262,9 +1355,14 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         } else {
                             uint8_t buf[16] = {};
                             if (!gfx_buf_try_read(gfx_ctx, lane_va, buf, xfer_bytes)) {
-                                vulkend_mem_status_t st = vulkend_mem_read(dispatch->mem, dispatch->as_nr,
-                                                                           lane_va, buf, xfer_bytes,
-                                                                           VULKEND_ACCESS_READ);
+                                vulkend_mem_status_t st{};
+                                if (tlb) {
+                                    tlb->read(dispatch->mem, dispatch->as_nr, lane_va, buf, xfer_bytes, &st);
+                                } else {
+                                    st = vulkend_mem_read(dispatch->mem, dispatch->as_nr,
+                                                          lane_va, buf, xfer_bytes,
+                                                          VULKEND_ACCESS_READ);
+                                }
                                 if (!st.ok) {
                                     if (out_fault_va) *out_fault_va = lane_va;
                                     if (out_fault) {
@@ -1378,17 +1476,86 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
 
     const uint8_t arch = static_cast<uint8_t>(std::clamp<uint32_t>(dispatch->gpu_arch, 9u, 14u));
     const size_t num_insns = dispatch->code_bytes / 8u;
-    std::vector<NterpInsn> decoded(num_insns);
-
-    for (size_t i = 0; i < num_insns; ++i) {
-        uint64_t raw = read_u64_le(dispatch->code + i * 8u);
-        NterpFault f = nterp_decode(raw, arch, &decoded[i]);
-        if (f != NTERP_FAULT_NONE) {
-            last_fault = f;
-            last_fault_pc = i * 8u;
-            return -1;
+    const uint64_t first_word = read_u64_le(dispatch->code);
+    const uint64_t last_word = read_u64_le(dispatch->code + (num_insns - 1u) * 8u);
+    uint64_t sh_hash = dispatch->code_hash;
+    if (sh_hash == 0u) {
+        sh_hash = 14695981039346656037ULL;
+        for (size_t i = 0; i < num_insns; ++i) {
+            uint64_t w = read_u64_le(dispatch->code + i * 8u);
+            sh_hash ^= w;
+            sh_hash *= 1099511628211ULL;
         }
+        if (sh_hash == 0u) sh_hash = 1ULL;
     }
+
+    struct CachedDecodedShader {
+        uint64_t hash = 0;
+        uint64_t first_word = 0;
+        uint64_t last_word = 0;
+        size_t code_bytes = 0;
+        uint8_t arch = 0;
+        bool has_barrier = false;
+        uint64_t used_regs_mask = ~0ULL;
+        std::vector<NterpInsn> insns;
+    };
+    static thread_local CachedDecodedShader tl_shader_cache[16];
+    CachedDecodedShader &cache_slot = tl_shader_cache[sh_hash & 15u];
+    const bool cache_hit = (cache_slot.hash == sh_hash &&
+                            cache_slot.code_bytes == dispatch->code_bytes &&
+                            cache_slot.arch == arch &&
+                            cache_slot.first_word == first_word &&
+                            cache_slot.last_word == last_word &&
+                            cache_slot.insns.size() == num_insns);
+    if (!cache_hit) {
+        std::vector<NterpInsn> tmp_decoded(num_insns);
+        bool tmp_barrier = false;
+        uint64_t tmp_used_mask = 0ULL;
+        for (size_t i = 0; i < num_insns; ++i) {
+            uint64_t raw = read_u64_le(dispatch->code + i * 8u);
+            NterpFault f = nterp_decode(raw, arch, &tmp_decoded[i]);
+            if (f != NTERP_FAULT_NONE) {
+                last_fault = f;
+                last_fault_pc = i * 8u;
+                return -1;
+            }
+            const NterpInsn &di = tmp_decoded[i];
+            const NterpEvalRule &rule = kNterpEvalRules[di.opcode];
+            if (rule.op == NTERP_EOP_BARRIER) tmp_barrier = true;
+            if (rule.op == NTERP_EOP_TEX_FETCH || rule.op == NTERP_EOP_TEX_GATHER ||
+                rule.op == NTERP_EOP_TEX_OTHER || rule.op == NTERP_EOP_TEX_SINGLE ||
+                rule.op == NTERP_EOP_LD_TEX || rule.op == NTERP_EOP_LEA_TEX ||
+                rule.op == NTERP_EOP_BLEND || rule.op == NTERP_EOP_LD_VAR ||
+                rule.op == NTERP_EOP_LD_VAR_SPECIAL ||
+                rule.op == NTERP_EOP_ST_TILE || rule.op == NTERP_EOP_LD_TILE) {
+                tmp_used_mask = ~0ULL;
+            } else if (tmp_used_mask != ~0ULL) {
+                auto mark_range = [&](uint8_t r) {
+                    if (r < 64u) {
+                        uint8_t end = static_cast<uint8_t>(std::min<uint32_t>(64u, static_cast<uint32_t>(r) + 4u));
+                        for (uint8_t k = r; k < end; ++k) tmp_used_mask |= (1ULL << k);
+                    }
+                };
+                if (di.dst < 64u) mark_range(di.dst);
+                for (uint8_t s = 0; s < di.num_srcs && s < 4u; ++s) {
+                    if (di.src[s] < 0x80u) mark_range(di.src[s] & 0x3Fu);
+                }
+                mark_range(static_cast<uint8_t>((di.raw >> 40) & 0x3Fu));
+                mark_range(static_cast<uint8_t>((di.raw >> 16) & 0x3Fu));
+            }
+        }
+        cache_slot.hash = sh_hash;
+        cache_slot.first_word = first_word;
+        cache_slot.last_word = last_word;
+        cache_slot.code_bytes = dispatch->code_bytes;
+        cache_slot.arch = arch;
+        cache_slot.has_barrier = tmp_barrier;
+        cache_slot.used_regs_mask = tmp_used_mask;
+        cache_slot.insns = std::move(tmp_decoded);
+    }
+    const std::vector<NterpInsn> &decoded = cache_slot.insns;
+    const bool has_barrier = cache_slot.has_barrier;
+    const uint64_t used_regs_mask = cache_slot.used_regs_mask;
 
     const uint32_t wgx = std::max<uint32_t>(dispatch->wg_count[0], 1u);
     const uint32_t wgy = std::max<uint32_t>(dispatch->wg_count[1], 1u);
@@ -1403,15 +1570,8 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
 
     invalidate_descriptor_caches();
     SrtCache srt_cache{};
+    FastMemTlb mem_tlb{};
     constexpr uint32_t kMaxSteps = 65536u;
-
-    bool has_barrier = false;
-    for (size_t i = 0; i < num_insns; ++i) {
-        if (kNterpEvalRules[decoded[i].opcode].op == NTERP_EOP_BARRIER) {
-            has_barrier = true;
-            break;
-        }
-    }
 
     if (warps_per_wg <= 1u || !has_barrier) {
         const uint32_t wg_warps = std::min<uint32_t>(warps_per_wg, kNterpMaxWorkgroupWarps);
@@ -1425,7 +1585,9 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
             std::memcpy(warp.fau_uniforms, dispatch->fau_words, copy_n * sizeof(uint32_t));
         }
         NterpReconvStack reconv{};
-        NterpScoreboard sb{};
+        static thread_local NterpScoreboard sb{};
+        if (sb_seed != 0u || sb.reorder_seed != 0u) sb.reset(sb_seed);
+        const bool selective_zero = (used_regs_mask != ~0ULL);
         for (uint32_t wz = 0; wz < wgz; ++wz) {
             for (uint32_t wy = 0; wy < wgy; ++wy) {
                 for (uint32_t wx = 0; wx < wgx; ++wx) {
@@ -1433,13 +1595,23 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                         warp.pc = 0;
                         warp.discard_mask = 0;
                         warp.scoreboard_pending = 0;
-                        std::memset(warp.gpr, 0, static_cast<size_t>(warp_width) * sizeof(warp.gpr[0]));
                         const uint32_t lane_base = widx * warp_width;
                         uint32_t active_mask = 0;
+                        if (!selective_zero) {
+                            std::memset(warp.gpr, 0, static_cast<size_t>(warp_width) * sizeof(warp.gpr[0]));
+                        }
                         for (uint8_t l = 0; l < warp_width; ++l) {
                             uint32_t lid = lane_base + l;
                             if (lid >= total_local) break;
                             active_mask |= (1u << l);
+                            if (selective_zero) {
+                                uint64_t m = used_regs_mask;
+                                while (m != 0ULL) {
+                                    unsigned r = static_cast<unsigned>(__builtin_ctzll(m));
+                                    warp.gpr[l][r] = 0u;
+                                    m &= (m - 1ULL);
+                                }
+                            }
                             uint32_t lx = lid % lsx;
                             uint32_t ly = (lid / lsx) % lsy;
                             uint32_t lz = lid / (lsx * lsy);
@@ -1457,9 +1629,14 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                             }
                         }
                         warp.active_mask = active_mask;
-                        reconv.reset();
-                        sb.reset(sb_seed);
+                        if (reconv.depth != 0u) reconv.reset();
+                        if (sb_seed != 0u) sb.reset(sb_seed);
 
+                        static const int kWarpTraceLvl = []() {
+                            const char *e = std::getenv("PANTHOR_EXEC_DEBUG");
+                            return e ? std::atoi(e) : 0;
+                        }();
+                        const bool trace_warp = (kWarpTraceLvl >= 4 && wx == 0 && wy == 0 && wz == 0 && widx == 0);
                         uint32_t step = 0;
                         while (step < kMaxSteps) {
                             if (warp.pc >= dispatch->code_bytes || warp.active_mask == 0u) {
@@ -1476,21 +1653,31 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                                 last_fault_pc = warp.pc;
                                 return -1;
                             }
-                            const NterpInsn &insn = decoded[warp.pc / 8u];
+                            const uint64_t insn_pc_dbg = warp.pc;
+                            const uint32_t active_dbg = warp.active_mask;
+                            const NterpInsn &insn = decoded[warp.pc >> 3];
                             NterpFault f = NTERP_FAULT_NONE;
                             uint64_t fva = 0;
                             NterpCfStatus cf = exec_warp_insn(warp, reconv, sb, insn, dispatch, &srt_cache,
-                                                              dispatch->code_bytes, &f, &fva);
+                                                              dispatch->code_bytes, &f, &fva, nullptr, &mem_tlb);
                             if (cf == NterpCfStatus::FAULT) {
                                 last_fault = f;
                                 last_fault_pc = warp.pc;
                                 last_fault_va = fva;
                                 return -1;
                             }
+                            if (trace_warp && step < 400u) {
+                                uint32_t dst_v = (insn.dst < 64u) ? warp.gpr[0][insn.dst] : 0u;
+                                std::fprintf(stderr, "  [w0 step=%03u pc=%03llx am=0x%x %s.%s dst=r%u->0x%x next_pc=%03llx]\n",
+                                             step, static_cast<unsigned long long>(insn_pc_dbg), active_dbg,
+                                             kNterpOpMeta[insn.opcode].name, kNterpOpMeta[insn.opcode].variant,
+                                             insn.dst, dst_v, static_cast<unsigned long long>(warp.pc));
+                            }
                             instructions_executed++;
                             step++;
                             if (insn.flow == 15u) {
                                 if (reconv.depth > 0) {
+                                    warp.active_mask = 0u;
                                     nterp_check_reconverge(warp, reconv);
                                     if (warp.pc < dispatch->code_bytes && warp.active_mask != 0u) {
                                         continue;
@@ -1498,7 +1685,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                                 }
                                 break;
                             }
-                            nterp_check_reconverge(warp, reconv);
+                            if (reconv.depth > 0) nterp_check_reconverge(warp, reconv);
                         }
                         if (sb.reorder_seed != 0u && sb.pending_mask() != 0u) {
                             sb.wait(warp, 0xFFu);
@@ -1547,7 +1734,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                             NterpFault f = NTERP_FAULT_NONE;
                             uint64_t fva = 0;
                             NterpCfStatus cf = exec_warp_insn(w, rc, sbs[widx], insn, dispatch, &srt_cache,
-                                                              dispatch->code_bytes, &f, &fva);
+                                                              dispatch->code_bytes, &f, &fva, nullptr, &mem_tlb);
                             if (cf == NterpCfStatus::FAULT) {
                                 if (out_f) *out_f = f;
                                 last_fault_pc = w.pc;
@@ -1557,6 +1744,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                             instructions_executed++;
                             if (insn.flow == 15u) {
                                 if (rc.depth > 0) {
+                                    w.active_mask = 0u;
                                     nterp_check_reconverge(w, rc);
                                     if (w.pc < dispatch->code_bytes && w.active_mask != 0u) {
                                         return NterpCfStatus::CONTINUE;
@@ -1643,7 +1831,9 @@ int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dis
     }
     NterpReconvStack reconv{};
     static thread_local NterpScoreboard sb{};
-    sb.reset(resolve_scoreboard_seed(scoreboard_fuzz_seed));
+    const uint64_t gfx_sb_seed = resolve_scoreboard_seed(scoreboard_fuzz_seed);
+    if (gfx_sb_seed != 0u || sb.reorder_seed != 0u) sb.reset(gfx_sb_seed);
+    FastMemTlb mem_tlb{};
 
     constexpr uint32_t kMaxSteps = 524288u;
     uint32_t step = 0;
@@ -1663,37 +1853,54 @@ int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dis
             return -1;
         }
         const NterpInsn &insn = shader.insns[warp.pc >> 3];
-        if (reconv.depth == 0u && (warp.active_mask & (warp.active_mask - 1u)) == 0u) {
-            const NterpEvalRule &rule = kNterpEvalRules[insn.opcode];
-            const uint8_t l0 = static_cast<uint8_t>(__builtin_ctz(warp.active_mask));
-            if (rule.dispatch == NTERP_EDISP_ALU32 || rule.dispatch == NTERP_EDISP_ALU64) {
-                nterp_eval_alu_single_lane(warp, insn, l0);
-                warp.pc += 8u;
-                retire_flow_wait(warp, sb, insn);
-                instructions_executed++;
-                ++step;
-                if (insn.flow == 15u) break;
-                continue;
+        const NterpEvalRule &rule = kNterpEvalRules[insn.opcode];
+        if (rule.dispatch == NTERP_EDISP_ALU32 || rule.dispatch == NTERP_EDISP_ALU64) {
+            if ((warp.active_mask & (warp.active_mask - 1u)) == 0u) {
+                nterp_eval_alu_single_lane(warp, insn, static_cast<uint8_t>(__builtin_ctz(warp.active_mask)));
+            } else {
+                nterp_eval_alu_warp(warp, insn);
             }
-            if (rule.op == NTERP_EOP_BRANCH) {
-                NterpFault bf = NTERP_FAULT_NONE;
-                NterpCfStatus bcf = exec_branch_insn(warp, reconv, insn, rule, &bf);
-                if (bcf == NterpCfStatus::FAULT) {
-                    last_fault = bf;
-                    last_fault_pc = warp.pc;
-                    return -1;
+            warp.pc += 8u;
+            if (sb.reorder_seed != 0u) retire_flow_wait(warp, sb, insn);
+            instructions_executed++;
+            ++step;
+            if (insn.flow == 15u) {
+                if (reconv.depth > 0) {
+                    warp.active_mask = 0u;
+                    nterp_check_reconverge(warp, reconv);
+                    if (warp.pc < code_bytes && warp.active_mask != 0u) continue;
                 }
-                retire_flow_wait(warp, sb, insn);
-                instructions_executed++;
-                ++step;
-                if (insn.flow == 15u) break;
-                continue;
+                break;
             }
+            if (reconv.depth > 0) nterp_check_reconverge(warp, reconv);
+            continue;
+        }
+        if (rule.op == NTERP_EOP_BRANCH) {
+            NterpFault bf = NTERP_FAULT_NONE;
+            NterpCfStatus bcf = exec_branch_insn(warp, reconv, insn, rule, &bf);
+            if (bcf == NterpCfStatus::FAULT) {
+                last_fault = bf;
+                last_fault_pc = warp.pc;
+                return -1;
+            }
+            if (sb.reorder_seed != 0u) retire_flow_wait(warp, sb, insn);
+            instructions_executed++;
+            ++step;
+            if (insn.flow == 15u) {
+                if (reconv.depth > 0) {
+                    warp.active_mask = 0u;
+                    nterp_check_reconverge(warp, reconv);
+                    if (warp.pc < code_bytes && warp.active_mask != 0u) continue;
+                }
+                break;
+            }
+            if (reconv.depth > 0) nterp_check_reconverge(warp, reconv);
+            continue;
         }
         NterpFault f = NTERP_FAULT_NONE;
         uint64_t fva = 0;
         NterpCfStatus cf = exec_warp_insn(warp, reconv, sb, insn, dispatch, &srt_cache,
-                                          code_bytes, &f, &fva, gfx_ctx);
+                                          code_bytes, &f, &fva, gfx_ctx, &mem_tlb);
         if (cf == NterpCfStatus::FAULT) {
             last_fault = f;
             last_fault_pc = warp.pc;
@@ -1704,6 +1911,7 @@ int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dis
         step++;
         if (insn.flow == 15u) {
             if (reconv.depth > 0) {
+                warp.active_mask = 0u;
                 nterp_check_reconverge(warp, reconv);
                 if (warp.pc < code_bytes && warp.active_mask != 0u) {
                     continue;
@@ -1711,7 +1919,7 @@ int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dis
             }
             break;
         }
-        nterp_check_reconverge(warp, reconv);
+        if (reconv.depth > 0) nterp_check_reconverge(warp, reconv);
     }
     if (sb.reorder_seed != 0u && sb.pending_mask() != 0u) {
         sb.wait(warp, 0xFFu);

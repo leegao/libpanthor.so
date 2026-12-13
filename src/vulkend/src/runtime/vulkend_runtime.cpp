@@ -470,9 +470,10 @@ bool VulkanRuntime::init_arena(size_t bytes) {
 }
 
 bool VulkanRuntime::init_compute_descriptors() {
-    VkDescriptorSetLayoutBinding s0_bindings[3] = {};
-    for (uint32_t i = 0; i < 3; ++i) {
-        s0_bindings[i].binding = i;
+    VkDescriptorSetLayoutBinding s0_bindings[5] = {};
+    const uint32_t s0_slots[5] = {0u, 1u, 2u, 14u, 15u};
+    for (uint32_t i = 0; i < 5u; ++i) {
+        s0_bindings[i].binding = s0_slots[i];
         s0_bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         s0_bindings[i].descriptorCount = 1;
         s0_bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -480,7 +481,7 @@ bool VulkanRuntime::init_compute_descriptors() {
 
     VkDescriptorSetLayoutCreateInfo s0_ci{};
     s0_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    s0_ci.bindingCount = 3;
+    s0_ci.bindingCount = 5u;
     s0_ci.pBindings = s0_bindings;
     if (vk_.create_desc_set_layout(device_, &s0_ci, nullptr, &set0_layout_) != VK_SUCCESS) {
         return false;
@@ -513,7 +514,7 @@ bool VulkanRuntime::init_compute_descriptors() {
 
     VkDescriptorPoolSize pool_sizes[3] = {};
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_sizes[0].descriptorCount = 128u * (3u + kMaxSrtSsboBindings);
+    pool_sizes[0].descriptorCount = 128u * (5u + kMaxSrtSsboBindings);
     pool_sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     pool_sizes[1].descriptorCount = 128u * VULKEND_MAX_GFX_TEXTURES;
     pool_sizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -533,15 +534,16 @@ bool VulkanRuntime::init_compute_descriptors() {
 }
 
 bool VulkanRuntime::init_graphics_descriptors() {
-    VkDescriptorSetLayoutBinding s0[3] = {};
-    for (uint32_t i = 0; i < 3; ++i) {
-        s0[i].binding = i;
+    VkDescriptorSetLayoutBinding s0[5] = {};
+    const uint32_t gfx_s0_slots[5] = {0u, 1u, 2u, 14u, 15u};
+    for (uint32_t i = 0; i < 5u; ++i) {
+        s0[i].binding = gfx_s0_slots[i];
         s0[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         s0[i].descriptorCount = 1;
         s0[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     }
     VkDescriptorSetLayoutCreateInfo s0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    s0_ci.bindingCount = 3;
+    s0_ci.bindingCount = 5u;
     s0_ci.pBindings = s0;
     if (vk_.create_desc_set_layout(device_, &s0_ci, nullptr, &gfx_set0_layout_) != VK_SUCCESS) {
         return false;

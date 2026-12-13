@@ -1035,15 +1035,26 @@ bool exec_tex_op(NterpWarpState &warp,
     const uint32_t gather_comp = static_cast<uint32_t>((insn.raw >> 14) & 3u);
 
     const uint32_t active_clamped = (nlanes >= 32u) ? active : (active & ((1u << nlanes) - 1u));
+    bool have_last_handle = false;
+    uint64_t last_handle = 0;
+    bool last_si_ok = false;
+    TexSurfaceInfo last_si{};
+    bool have_last_smp = false;
+    SamplerInfo last_smp{};
     for (uint32_t bm_l = active_clamped; bm_l != 0u; bm_l &= (bm_l - 1u)) {
         const uint8_t l = static_cast<uint8_t>(__builtin_ctz(bm_l));
         uint64_t handle = nterp_read_src64(warp, l, insn.src[0], insn.fau_page);
-        uint32_t tbl = 0, idx = 0;
-        decode_tex_handle(handle, wide, &tbl, &idx);
-
-        TexSurfaceInfo si{};
+        if (!have_last_handle || handle != last_handle) {
+            uint32_t tbl = 0, idx = 0;
+            decode_tex_handle(handle, wide, &tbl, &idx);
+            last_handle = handle;
+            have_last_handle = true;
+            last_si_ok = read_tex_surface_info(dispatch, tbl, idx, &last_si);
+            have_last_smp = false;
+        }
+        const TexSurfaceInfo &si = last_si;
         uint32_t out_vals[4] = {0u, 0u, 0u, 0u};
-        if (read_tex_surface_info(dispatch, tbl, idx, &si)) {
+        if (last_si_ok) {
             if (is_fetch) {
                 int32_t x = static_cast<int32_t>(warp.gpr[l][sr_in]);
                 int32_t y = (dim >= 1u && sr_in + 1u < 64u) ? static_cast<int32_t>(warp.gpr[l][sr_in + 1u]) : 0;
@@ -1070,8 +1081,11 @@ bool exec_tex_op(NterpWarpState &warp,
                 out_vals[3] = t00[gather_comp];
             } else {
                 /* TEX_SINGLE */
-                SamplerInfo smp{};
-                read_sampler_info(dispatch, handle, wide, &smp);
+                if (!have_last_smp) {
+                    read_sampler_info(dispatch, handle, wide, &last_smp);
+                    have_last_smp = true;
+                }
+                const SamplerInfo &smp = last_smp;
                 float u = bits_to_f32(warp.gpr[l][sr_in]);
                 float v = (dim >= 1u && sr_in + 1u < 64u) ? bits_to_f32(warp.gpr[l][sr_in + 1u]) : 0.0f;
                 float su = smp.normalized ? (u * static_cast<float>(si.width)) : u;
@@ -1108,8 +1122,10 @@ bool exec_tex_op(NterpWarpState &warp,
                     tex_dbg = e ? std::atoi(e) : 0;
                 }
                 if (tex_dbg >= 3 && l == 0) {
+                    uint32_t dtbl = 0, didx = 0;
+                    decode_tex_handle(handle, wide, &dtbl, &didx);
                     std::fprintf(stderr, "[tex_single] dim=%u arr=%d wide=%d tbl=%u idx=%u w=%u h=%u z=%u ord=%u bpp=%u fmt22=0x%x u=%.6f su=%.4f wrap=(%u,%u,%u) norm=%d near=(%d,%d)\n",
-                                 dim, array_en ? 1 : 0, wide ? 1 : 0, tbl, idx, si.width, si.height, si.max_z, si.clump_ord, si.bpp, si.fmt22,
+                                 dim, array_en ? 1 : 0, wide ? 1 : 0, dtbl, didx, si.width, si.height, si.max_z, si.clump_ord, si.bpp, si.fmt22,
                                  u, su, smp.wrap_s, smp.wrap_t, smp.wrap_r, smp.normalized ? 1 : 0, smp.min_nearest ? 1 : 0, smp.mag_nearest ? 1 : 0);
                 }
                 const bool linear_filter = (!smp.min_nearest || !smp.mag_nearest);

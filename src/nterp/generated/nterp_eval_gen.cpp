@@ -860,7 +860,7 @@ uint64_t nterp_eval_alu64_lane(const NterpInsn &insn, const NterpWarpState &warp
                      ? read_src64_widened(warp, lane, insn.src[2], insn.fau_page, insn.swz[2], is_signed)
                      : 0ULL;
     uint32_t sh = static_cast<uint32_t>(b & 63u);
-    bool not2 = (rule.stage_flags & kNterpRuleNot2) && (((insn.raw >> 29) & 1u) != 0u);
+    bool not2 = (rule.stage_flags & kNterpRuleNot2) && (((insn.raw >> 35) & 1u) != 0u);
     bool not_res = (rule.stage_flags & kNterpRuleNotRes) && (((insn.raw >> 30) & 1u) != 0u);
     uint64_t c2 = not2 ? ~c : c;
     uint64_t r = a;
@@ -939,7 +939,7 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         s2 = apply_int_swz32(raw_s2, insn.swz[2], is_signed);
     }
 
-    const bool not2 = (rule.stage_flags & kNterpRuleNot2) && (((insn.raw >> 29) & 1u) != 0u);
+    const bool not2 = (rule.stage_flags & kNterpRuleNot2) && (((insn.raw >> 35) & 1u) != 0u);
     const bool not_res = (rule.stage_flags & kNterpRuleNotRes) && (((insn.raw >> 30) & 1u) != 0u);
     const uint32_t c2 = not2 ? ~s2 : s2;
     const uint8_t cl = (rule.stage_flags & kNterpRuleClamp) ? static_cast<uint8_t>((insn.raw >> 32) & 3u) : 0u;

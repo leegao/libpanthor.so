@@ -13,8 +13,8 @@ extern "C" {
 #define VALHALL2SPIRV_ABI_VERSION 1U
 
 /*
- * Valhall 64-bit compute instruction opcodes recognized by the default
- * in-process Valhall-to-SPIR-V JIT translator (bits [56:48] of each 64-bit word).
+ * Valhall 64-bit instruction opcodes recognized by the default in-process
+ * Valhall-to-SPIR-V JIT translator (bits [56:48] of each 64-bit word).
  */
 enum valhall_jit_op {
 	VH_OP_VALHALL_BLEND      = 0x05CU, /* Real Valhall BLEND fragment epilogue */
@@ -41,6 +41,24 @@ enum valhall_jit_op {
 	VH_OP_VALHALL_LSHIFT_AND = 0x0B4U, /* Real Valhall LSHIFT_AND.i32 */
 	VH_OP_IADD_IMM_I32 = 0x110U, /* dst = reg[src0] + imm16 (bits [23:8]) */
 	VH_OP_IMUL_IMM_I32 = 0x111U, /* dst = reg[src0] * imm16 (bits [23:8]) */
+};
+
+/** Shader stage selector for valhall_to_spirv_translate_ex(). */
+enum valhall_spirv_stage {
+	VH_STAGE_COMPUTE  = 0U,
+	VH_STAGE_VERTEX   = 1U,
+	VH_STAGE_FRAGMENT = 2U,
+	VH_STAGE_BLEND    = 3U,
+};
+
+/** Extended translation options for compute, vertex, fragment, blend, and BDA hooks. */
+struct valhall_to_spirv_options {
+	uint32_t stage;                 /* enum valhall_spirv_stage */
+	uint32_t num_buffers;           /* Compute SRT SSBO count (1..16) */
+	const uint8_t *secondary_code;  /* Optional chained IDVS varying or blend shader */
+	size_t secondary_bytes;
+	bool enable_bda_xlate_hook;     /* Emit Set 0 Binding 14 BDA radix + Binding 15 fault SSBO */
+	uint32_t fau_word_count;
 };
 
 static inline uint64_t valhall_encode_insn(uint32_t op, uint32_t dst,
@@ -90,6 +108,8 @@ struct valhall_to_spirv_result {
 	size_t word_count;
 	uint32_t translated_insns;
 	bool saw_store;
+	bool uses_bda;
+	bool chained_secondary;
 };
 
 /*
@@ -109,6 +129,12 @@ int valhall_to_spirv_translate(const uint8_t *valhall_code,
 			       size_t max_bytes,
 			       uint32_t num_buffers,
 			       struct valhall_to_spirv_result *out);
+
+/** Stage-aware translator supporting compute, vertex, fragment, blend, and BDA hooks. */
+int valhall_to_spirv_translate_ex(const uint8_t *valhall_code,
+				  size_t max_bytes,
+				  const struct valhall_to_spirv_options *opts,
+				  struct valhall_to_spirv_result *out);
 
 void valhall_to_spirv_free(struct valhall_to_spirv_result *res);
 

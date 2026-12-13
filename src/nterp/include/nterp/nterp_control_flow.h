@@ -44,8 +44,9 @@ struct NterpReconvFrame {
 struct NterpReconvStack {
     NterpReconvFrame frames[kNterpMaxReconvDepth] = {};
     uint32_t depth = 0;
+    bool min_pc_mode = false;
 
-    void reset() noexcept { depth = 0; }
+    void reset() noexcept { depth = 0; min_pc_mode = false; }
     bool empty() const noexcept { return depth == 0; }
 };
 
