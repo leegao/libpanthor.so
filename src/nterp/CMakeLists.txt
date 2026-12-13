@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 add_library(nterp STATIC
     generated/nterp_decode_gen.cpp
+    generated/nterp_eval_gen.cpp
     src/nterp_warp.cpp
     src/nterp_softfloat.cpp
     src/nterp_alu.cpp
@@ -9,6 +10,7 @@ add_library(nterp STATIC
     src/nterp_scoreboard.cpp
     src/nterp_mem.cpp
     src/nterp_gfx.cpp
+    src/nterp_tex_fmt.cpp
     src/nterp_vulkend_adapter.cpp
 )
 
@@ -224,3 +226,14 @@ set_target_properties(test_nterp_v53_ddk_parity PROPERTIES CXX_STANDARD 20 CXX_S
 target_include_directories(test_nterp_v53_ddk_parity PRIVATE ${CMAKE_SOURCE_DIR}/src/csf_emu)
 target_link_libraries(test_nterp_v53_ddk_parity PRIVATE nterp vulkend panthor_host_runtime pthread ${CMAKE_DL_LIBS})
 add_test(NAME test_nterp_v53_ddk_parity COMMAND test_nterp_v53_ddk_parity)
+
+# Checkpoint v56 (M-56): Single-source Layer-2 DSL evaluator & 20-seed scoreboard fuzzing
+add_executable(test_nterp_v56_dsl_scoreboard tests/test_nterp_v56_dsl_scoreboard.cpp)
+set_target_properties(test_nterp_v56_dsl_scoreboard PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_include_directories(test_nterp_v56_dsl_scoreboard PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+    "${CMAKE_SOURCE_DIR}/src/vulkend/include"
+)
+target_link_libraries(test_nterp_v56_dsl_scoreboard PRIVATE nterp vulkend)
+add_test(NAME test_nterp_v56_dsl_scoreboard COMMAND test_nterp_v56_dsl_scoreboard)

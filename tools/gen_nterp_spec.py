@@ -25,6 +25,9 @@ import sys
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import nterp_dsl
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPEC_DIR = os.path.join(REPO_ROOT, "specs", "valhall_v9_v14")
 OUT_DIR = os.path.join(REPO_ROOT, "src", "nterp", "generated")
@@ -652,10 +655,14 @@ def emit_files(specs):
     cpp.append("} // namespace nterp")
     cpp.append("")
 
+    ast_list, overlay = nterp_dsl.load_dsl_ast()
     return {
         os.path.join(OUT_DIR, "nterp_isa_tables_gen.h"): "\n".join(h_tables),
         os.path.join(OUT_DIR, "nterp_decode_gen.h"): "\n".join(h_decode),
         os.path.join(OUT_DIR, "nterp_decode_gen.cpp"): "\n".join(cpp),
+        os.path.join(OUT_DIR, "nterp_eval_gen.h"): nterp_dsl.emit_eval_header(ast_list),
+        os.path.join(OUT_DIR, "nterp_eval_gen.cpp"): nterp_dsl.emit_eval_source(ast_list),
+        str(nterp_dsl.GEN_Z3_PATH): nterp_dsl.emit_z3_python(ast_list, overlay),
     }
 
 
@@ -685,8 +692,8 @@ def main():
         print(f"gen_nterp_spec.py --check PASS: 639 specs (627 mesa_kraid + 12 ddk_r54p3), 0 drift.")
         return 0
 
-    os.makedirs(OUT_DIR, exist_ok=True)
     for path, content in files.items():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
             f.write(content)
         print(f"Generated {os.path.relpath(path, REPO_ROOT)} ({len(content)} bytes)")

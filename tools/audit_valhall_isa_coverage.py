@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SEMANTICS_PATH = REPO_ROOT / "specs" / "valhall_v9_v14" / "semantics_v9_v14.json"
 OVERLAY_PATH = REPO_ROOT / "specs" / "valhall_v9_v14" / "ddk_r54p3_overlay.json"
 ISA_TABLES_H = REPO_ROOT / "src" / "nterp" / "generated" / "nterp_isa_tables_gen.h"
+EVAL_GEN_H = REPO_ROOT / "src" / "nterp" / "generated" / "nterp_eval_gen.h"
 Z3_GEN_PY = REPO_ROOT / "tools" / "verify" / "generated" / "nterp_z3_gen.py"
 
 
@@ -64,17 +65,27 @@ def main() -> int:
     c_mod_den = len(mod_overrides) + len(dest_kinds)
     c_mod = 100.0 * c_mod_num / c_mod_den if c_mod_den else 100.0
 
+    # 4. C_ir: verify Layer-2 typed IR coverage (schema v2.0) and C++ evaluator header
+    assert sem.get("schema_version") == "2.0", f"Expected schema_version 2.0, got {sem.get('schema_version')}"
+    ir_covered = sum(1 for o in opcodes if isinstance(o.get("ir"), dict) and o["ir"].get("op"))
+    c_ir = 100.0 * ir_covered / total
+    eval_hdr = EVAL_GEN_H.read_text(encoding="utf-8")
+    has_eval_table = "kNterpEvalRules[kNterpTotalSpecs]" in eval_hdr
+
     ok = (
         c_enc == 100.0
         and c_arch == 100.0
         and c_mod == 100.0
+        and c_ir == 100.0
+        and has_eval_table
         and covered_gens == {9, 10, 11, 12, 13, 14}
     )
 
     print(
         f"[{'PASS' if ok else 'FAIL'}] audit_valhall_isa_coverage: "
         f"specs={total}/639 C_enc={c_enc:.1f}% C_arch={c_arch:.1f}% (v9..v14) "
-        f"C_mod={c_mod:.1f}% (modinfo={mod_covered}/{len(mod_overrides)}, dest_kinds={dest_covered}/{len(dest_kinds)})"
+        f"C_mod={c_mod:.1f}% (modinfo={mod_covered}/{len(mod_overrides)}, dest_kinds={dest_covered}/{len(dest_kinds)}) "
+        f"C_ir={c_ir:.1f}%"
     )
     return 0 if ok else 1
 

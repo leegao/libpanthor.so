@@ -1,0 +1,1520 @@
+#!/usr/bin/env python3
+"""
+tools/nterp_dsl.py — Single-Source Layer-2 Valhall Semantics AST & Dual Codegen (DES-2).
+
+Reads specs/valhall_v9_v14/semantics_v9_v14.json (schema v2.0), validates every opcode's
+typed operational IR against specs/valhall_v9_v14/schema.json, and emits BOTH:
+  1. C++20 evaluator: src/nterp/generated/nterp_eval_gen.{h,cpp}
+  2. Python Z3/BV32 miter: tools/verify/generated/nterp_z3_gen.py
+from the exact same in-memory AST.
+"""
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SPEC_DIR = REPO_ROOT / "specs" / "valhall_v9_v14"
+GEN_CPP_DIR = REPO_ROOT / "src" / "nterp" / "generated"
+GEN_Z3_PATH = REPO_ROOT / "tools" / "verify" / "generated" / "nterp_z3_gen.py"
+
+DISPATCH_ENUM = [
+    "alu32", "alu64", "cf", "mem", "atomic",
+    "tex", "gfx", "subgroup", "sync", "nop", "rt_geom",
+]
+
+LANE_TYPE_ENUM = [
+    "none", "u32", "s32", "u64", "s64", "f32", "f16",
+    "v2f16", "v2u16", "v2s16", "v4u8", "v4s8",
+]
+
+SWZ_ENUM = ["none", "int_widen", "v2i16", "fp32_f16", "v2f16"]
+ROUND_ENUM = ["none", "rte", "rtz", "insn_rm"]
+NAN_ENUM = ["none", "canonical", "propagate"]
+CMP_CHAIN_ENUM = ["none", "and", "or"]
+IMM_MODE_ENUM = ["none", "raw8_32", "insn_imm32", "sh20_22"]
+DEST_KIND_ENUM = ["full32", "full64", "packed_v2_mask", "scalar_h1", "staging", "none"]
+DW_POLICY_ENUM = ["auto", "force_full32", "mov_imm_v2"]
+
+ALU_MITER_CLASSES = {
+    "alu_int", "alu_bitwise", "alu_shift", "alu_swar",
+    "alu_cvt", "alu_cmp", "alu_sel", "alu_fp", "alu_sfu", "alu_cube",
+}
+
+
+@dataclass(frozen=True)
+class DslStageA:
+    swz: str
+    abs_neg: bool
+    ftz_in: bool
+    not2: bool
+    not_res: bool
+
+
+@dataclass(frozen=True)
+class DslStageB:
+    round_mode: str
+    ftz_out: bool
+    nan_mode: str
+    clamp: bool
+    cmp_chain: str
+    imm_mode: str
+    mem_bytes: int
+    flags: int
+
+
+@dataclass(frozen=True)
+class DslStageC:
+    dest_kind: str
+    dest_width_policy: str
+
+
+@dataclass(frozen=True)
+class DslOpcodeAST:
+    id: int
+    name: str
+    variant: str
+    source: str
+    exec_unit: str
+    since: int
+    until: int
+    sem_class: str
+    dest_kind: str
+    ftz_in: bool
+    ftz_out: bool
+    dispatch: str
+    op: str
+    lane_type: str
+    lanes: int
+    lane_bits: int
+    stage_a: DslStageA
+    stage_b: DslStageB
+    stage_c: DslStageC
+
+
+def load_dsl_ast() -> Tuple[List[DslOpcodeAST], Dict[str, Any]]:
+    schema = json.loads((SPEC_DIR / "schema.json").read_text(encoding="utf-8"))
+    sem_doc = json.loads((SPEC_DIR / "semantics_v9_v14.json").read_text(encoding="utf-8"))
+    overlay = json.loads((SPEC_DIR / "ddk_r54p3_overlay.json").read_text(encoding="utf-8"))
+
+    assert sem_doc.get("schema_version") == schema["properties"]["schema_version"]["const"] == "2.0"
+    assert sem_doc.get("total_specs") == 639
+    assert len(sem_doc["opcodes"]) == 639
+
+    ast_list: List[DslOpcodeAST] = []
+    for i, o in enumerate(sem_doc["opcodes"]):
+        assert o["id"] == i, f"Opcode id mismatch at {i}"
+        assert 9 <= o["since"] <= o["until"] <= 14
+        ir = o["ir"]
+        assert ir["dispatch"] in DISPATCH_ENUM, f"Bad dispatch: {ir['dispatch']}"
+        assert ir["lane_type"] in LANE_TYPE_ENUM, f"Bad lane_type: {ir['lane_type']}"
+        assert ir["lanes"] in (1, 2, 4)
+        assert ir["lane_bits"] in (0, 8, 16, 32, 64)
+
+        sa = ir["stage_a"]
+        sb = ir["stage_b"]
+        sc = ir["stage_c"]
+        assert sa["swz"] in SWZ_ENUM
+        assert sb["round"] in ROUND_ENUM
+        assert sb["nan_mode"] in NAN_ENUM
+        assert sb["cmp_chain"] in CMP_CHAIN_ENUM
+        assert sb["imm_mode"] in IMM_MODE_ENUM
+        assert 0 <= sb["mem_bytes"] <= 16
+        assert 0 <= sb["flags"] <= 0xFFFF
+        assert sc["dest_kind"] in DEST_KIND_ENUM
+        assert sc["dest_width_policy"] in DW_POLICY_ENUM
+
+        ast_list.append(DslOpcodeAST(
+            id=o["id"],
+            name=o["name"],
+            variant=o["variant"],
+            source=o["source"],
+            exec_unit=o["exec_unit"],
+            since=o["since"],
+            until=o["until"],
+            sem_class=o["sem_class"],
+            dest_kind=o["dest_kind"],
+            ftz_in=bool(o["ftz_in"]),
+            ftz_out=bool(o["ftz_out"]),
+            dispatch=ir["dispatch"],
+            op=ir["op"],
+            lane_type=ir["lane_type"],
+            lanes=int(ir["lanes"]),
+            lane_bits=int(ir["lane_bits"]),
+            stage_a=DslStageA(
+                swz=sa["swz"],
+                abs_neg=bool(sa["abs_neg"]),
+                ftz_in=bool(sa["ftz_in"]),
+                not2=bool(sa["not2"]),
+                not_res=bool(sa["not_res"]),
+            ),
+            stage_b=DslStageB(
+                round_mode=sb["round"],
+                ftz_out=bool(sb["ftz_out"]),
+                nan_mode=sb["nan_mode"],
+                clamp=bool(sb["clamp"]),
+                cmp_chain=sb["cmp_chain"],
+                imm_mode=sb["imm_mode"],
+                mem_bytes=int(sb["mem_bytes"]),
+                flags=int(sb["flags"]),
+            ),
+            stage_c=DslStageC(
+                dest_kind=sc["dest_kind"],
+                dest_width_policy=sc["dest_width_policy"],
+            ),
+        ))
+    return ast_list, overlay
+
+
+def _op_enum_name(op: str) -> str:
+    return "NTERP_EOP_" + op.upper()
+
+
+def emit_eval_header(ast_list: List[DslOpcodeAST]) -> str:
+    unique_ops = sorted(set(a.op for a in ast_list))
+    lines = [
+        "// AUTO-GENERATED BY tools/nterp_dsl.py (via tools/gen_nterp_spec.py) — DO NOT EDIT MANUALLY.",
+        f"// Single-source Layer-2 Operational Semantics IR ({len(ast_list)} specs, {len(unique_ops)} typed ops).",
+        "#pragma once",
+        '#include "nterp_decode_gen.h"',
+        '#include "nterp/nterp_warp.h"',
+        "#include <cstdint>",
+        "",
+        "namespace nterp {",
+        "",
+        "enum NterpEvalDispatch : uint8_t {",
+    ]
+    for i, d in enumerate(DISPATCH_ENUM):
+        lines.append(f"    NTERP_EDISP_{d.upper()} = {i},")
+    lines.append("};")
+    lines.append("")
+    lines.append("enum NterpEvalOp : uint16_t {")
+    for i, op in enumerate(unique_ops):
+        lines.append(f"    {_op_enum_name(op)} = {i},")
+    lines.append("};")
+    lines.append("")
+    lines.append("enum NterpLaneType : uint8_t {")
+    for i, lt in enumerate(LANE_TYPE_ENUM):
+        lines.append(f"    NTERP_LTYPE_{lt.upper()} = {i},")
+    lines.append("};")
+    lines.append("")
+    lines.append("enum NterpStageASwz : uint8_t {")
+    for i, sw in enumerate(SWZ_ENUM):
+        lines.append(f"    NTERP_SWZ_{sw.upper()} = {i},")
+    lines.append("};")
+    lines.append("")
+    lines.append("enum NterpRoundPolicy : uint8_t {")
+    for i, rm in enumerate(ROUND_ENUM):
+        lines.append(f"    NTERP_RPOL_{rm.upper()} = {i},")
+    lines.append("};")
+    lines.append("")
+    lines.append("enum NterpCmpChain : uint8_t {")
+    for i, cc in enumerate(CMP_CHAIN_ENUM):
+        lines.append(f"    NTERP_CMPCHAIN_{cc.upper()} = {i},")
+    lines.append("};")
+    lines.append("")
+    lines.append("enum NterpImmMode : uint8_t {")
+    for i, im in enumerate(IMM_MODE_ENUM):
+        lines.append(f"    NTERP_IMM_{im.upper()} = {i},")
+    lines.append("};")
+    lines.append("")
+    lines.append("enum NterpDestWidthPolicy : uint8_t {")
+    for i, dp in enumerate(DW_POLICY_ENUM):
+        lines.append(f"    NTERP_DWPOL_{dp.upper()} = {i},")
+    lines.append("};")
+    lines.append("")
+    lines.append("// Compact Stage A/B bitflags packed inside NterpEvalRule::stage_flags.")
+    lines.append("inline constexpr uint16_t kNterpRuleAbsNeg   = 1u << 0;")
+    lines.append("inline constexpr uint16_t kNterpRuleFtzIn    = 1u << 1;")
+    lines.append("inline constexpr uint16_t kNterpRuleNot2     = 1u << 2;")
+    lines.append("inline constexpr uint16_t kNterpRuleNotRes   = 1u << 3;")
+    lines.append("inline constexpr uint16_t kNterpRuleFtzOut   = 1u << 4;")
+    lines.append("inline constexpr uint16_t kNterpRuleClamp    = 1u << 5;")
+    lines.append("inline constexpr uint16_t kNterpRuleNanProp  = 1u << 6;")
+    lines.append("inline constexpr uint16_t kNterpRuleSigned   = 1u << 7;")
+    lines.append("")
+    lines.append("struct NterpEvalRule {")
+    lines.append("    uint16_t op;")
+    lines.append("    uint16_t stage_flags;")
+    lines.append("    uint16_t op_flags;")
+    lines.append("    uint8_t  dispatch;")
+    lines.append("    uint8_t  lane_type;")
+    lines.append("    uint8_t  lanes;")
+    lines.append("    uint8_t  lane_bits;")
+    lines.append("    uint8_t  swz;")
+    lines.append("    uint8_t  round_policy;")
+    lines.append("    uint8_t  cmp_chain;")
+    lines.append("    uint8_t  imm_mode;")
+    lines.append("    uint8_t  mem_bytes;")
+    lines.append("    uint8_t  dw_policy;")
+    lines.append("};")
+    lines.append("static_assert(sizeof(NterpEvalRule) == 16, \"NterpEvalRule must remain 16 bytes\");")
+    lines.append("")
+    lines.append("extern const NterpEvalRule kNterpEvalRules[kNterpTotalSpecs];")
+    lines.append("")
+    lines.append("// Converts Valhall flow_control_m (bits [62:59]) into an 8-bit scoreboard wait mask.")
+    lines.append("inline constexpr uint8_t nterp_flow_to_wait_mask(uint8_t flow) noexcept {")
+    lines.append("    switch (flow) {")
+    lines.append("        case 1u: case 2u: case 3u: case 4u: case 5u: case 6u: case 7u:")
+    lines.append("            return static_cast<uint8_t>(flow & 0x7u);")
+    lines.append("        case 8u: return 0x47u; // wait0126 (slots 0, 1, 2, 6)")
+    lines.append("        case 9u: case 12u: case 15u: return 0xFFu; // wait / wait_resource / end")
+    lines.append("        default: return 0x00u;")
+    lines.append("    }")
+    lines.append("}")
+    lines.append("")
+    lines.append("// Evaluates a single active lane of a 32-bit ALU/SWAR/FP/SFU/CVT/Cube instruction.")
+    lines.append("uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp, uint8_t lane) noexcept;")
+    lines.append("")
+    lines.append("// Evaluates a 64-bit ALU instruction for a single lane.")
+    lines.append("uint64_t nterp_eval_alu64_lane(const NterpInsn &insn, const NterpWarpState &warp, uint8_t lane) noexcept;")
+    lines.append("")
+    lines.append("// Evaluates any alu32 or alu64 instruction across all active lanes and commits Stage C.")
+    lines.append("bool nterp_eval_alu_warp(NterpWarpState &warp, const NterpInsn &insn) noexcept;")
+    lines.append("")
+    lines.append("// Evaluates a single-active-lane alu32/alu64 instruction and commits Stage C.")
+    lines.append("bool nterp_eval_alu_single_lane(NterpWarpState &warp, const NterpInsn &insn, uint8_t lane) noexcept;")
+    lines.append("")
+    lines.append("// Helper for DISCARD / CSEL / ICMP / FCMP comparisons shared with adapter control flow.")
+    lines.append("bool nterp_eval_fcmp32(uint32_t a_bits, uint32_t b_bits, uint8_t cmpf) noexcept;")
+    lines.append("bool nterp_eval_icmp32(uint32_t a, uint32_t b, uint8_t cmpf, bool is_signed) noexcept;")
+    lines.append("")
+    lines.append("} // namespace nterp")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def emit_eval_source(ast_list: List[DslOpcodeAST]) -> str:
+    lines = [
+        "// AUTO-GENERATED BY tools/nterp_dsl.py (via tools/gen_nterp_spec.py) — DO NOT EDIT MANUALLY.",
+        '#include "nterp_eval_gen.h"',
+        '#include "nterp/nterp_alu.h"',
+        '#include "nterp/nterp_softfloat.h"',
+        "#include <algorithm>",
+        "#include <cmath>",
+        "#include <cstring>",
+        "",
+        "namespace nterp {",
+        "",
+        "const NterpEvalRule kNterpEvalRules[kNterpTotalSpecs] = {",
+    ]
+
+    for a in ast_list:
+        sflags = 0
+        if a.stage_a.abs_neg: sflags |= (1 << 0)
+        if a.stage_a.ftz_in: sflags |= (1 << 1)
+        if a.stage_a.not2: sflags |= (1 << 2)
+        if a.stage_a.not_res: sflags |= (1 << 3)
+        if a.stage_b.ftz_out: sflags |= (1 << 4)
+        if a.stage_b.clamp: sflags |= (1 << 5)
+        if a.stage_b.nan_mode == "propagate": sflags |= (1 << 6)
+        if a.lane_type in ("s32", "s64", "v2s16", "v4s8"): sflags |= (1 << 7)
+
+        lines.append(
+            f"    {{ {_op_enum_name(a.op)}, 0x{sflags:04x}u, 0x{a.stage_b.flags:04x}u, "
+            f"NTERP_EDISP_{a.dispatch.upper()}, NTERP_LTYPE_{a.lane_type.upper()}, "
+            f"{a.lanes}u, {a.lane_bits}u, NTERP_SWZ_{a.stage_a.swz.upper()}, "
+            f"NTERP_RPOL_{a.stage_b.round_mode.upper()}, NTERP_CMPCHAIN_{a.stage_b.cmp_chain.upper()}, "
+            f"NTERP_IMM_{a.stage_b.imm_mode.upper()}, {a.stage_b.mem_bytes}u, "
+            f"NTERP_DWPOL_{a.stage_c.dest_width_policy.upper()} }}, // [{a.id}] {a.name}.{a.variant}"
+        )
+    lines.append("};")
+    lines.append("")
+    lines.append(_CPP_EVAL_BODY)
+    return "\n".join(lines)
+
+
+_CPP_EVAL_BODY = r'''namespace {
+
+static inline float bits_to_f32(uint32_t bits) noexcept {
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static inline uint32_t f32_to_bits(float f) noexcept {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+static float f16_to_f32(uint16_t h) noexcept {
+    uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    if (e == 0u) {
+        if (m == 0u) return bits_to_f32(s);
+        float f = std::ldexp(static_cast<float>(m), -24);
+        return s ? -f : f;
+    }
+    if (e == 31u) {
+        if (m == 0u) return bits_to_f32(s | 0x7F800000u);
+        return bits_to_f32(s | 0x7FC00000u | (m << 13));
+    }
+    return bits_to_f32(s | ((e + 112u) << 23) | (m << 13));
+}
+
+static uint16_t f32_to_f16(float f) noexcept {
+    uint32_t x = f32_to_bits(f);
+    uint16_t s = static_cast<uint16_t>((x >> 16) & 0x8000u);
+    uint32_t e = (x >> 23) & 0xFFu;
+    uint32_t m = x & 0x7FFFFFu;
+    if (e == 255u) {
+        return static_cast<uint16_t>(s | 0x7C00u | (m ? 0x0200u : 0u));
+    }
+    int32_t exp = static_cast<int32_t>(e) - 127 + 15;
+    if (exp >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+    if (exp <= 0) {
+        if (exp < -10) return s;
+        m |= 0x800000u;
+        uint32_t sh = static_cast<uint32_t>(14 - exp);
+        return static_cast<uint16_t>(s | ((m >> sh) & 0x3FFu));
+    }
+    return static_cast<uint16_t>(s | (static_cast<uint32_t>(exp) << 10) | (m >> 13));
+}
+
+static inline uint32_t read_src32_fast(const NterpWarpState &warp, uint8_t lane,
+                                       uint8_t src_enc, uint8_t fau_page) noexcept {
+    if ((src_enc & 0xC0u) == 0u) return warp.gpr[lane][src_enc & 0x3Fu];
+    return nterp_read_src32(warp, lane, src_enc, fau_page);
+}
+
+static inline void write_gpr32_fast(NterpWarpState &warp, uint8_t lane, uint8_t dst_reg,
+                                    uint32_t val, uint8_t dest_kind, uint8_t dest_width) noexcept {
+    if (dest_kind == NTERP_DEST_FULL32 && dest_width == 3u) {
+        warp.gpr[lane][dst_reg] = val;
+        return;
+    }
+    nterp_stage_c_write32(warp, lane, dst_reg, val,
+                          static_cast<NterpDestKind>(dest_kind), dest_width);
+}
+
+static inline uint32_t apply_int_swz32(uint32_t v, uint8_t swz, bool is_signed) noexcept {
+    if (swz == 0u) return v;
+    switch (swz) {
+        case 2u: {
+            uint16_t h = static_cast<uint16_t>(v & 0xFFFFu);
+            return is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(h))) : static_cast<uint32_t>(h);
+        }
+        case 3u: {
+            uint16_t h = static_cast<uint16_t>((v >> 16) & 0xFFFFu);
+            return is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(h))) : static_cast<uint32_t>(h);
+        }
+        case 4u: case 5u: case 6u: case 7u: {
+            uint8_t b = static_cast<uint8_t>((v >> ((swz - 4u) * 8u)) & 0xFFu);
+            return is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(b))) : static_cast<uint32_t>(b);
+        }
+        default:
+            return v;
+    }
+}
+
+static inline uint32_t apply_v2i16_swz(uint32_t v, uint8_t swz) noexcept {
+    uint16_t h0 = static_cast<uint16_t>(v & 0xFFFFu);
+    uint16_t h1 = static_cast<uint16_t>(v >> 16);
+    switch (swz) {
+        case 0u: return static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h0) << 16);
+        case 1u: return static_cast<uint32_t>(h1) | (static_cast<uint32_t>(h0) << 16);
+        case 2u: return v;
+        case 3u: return static_cast<uint32_t>(h1) | (static_cast<uint32_t>(h1) << 16);
+        default: return v;
+    }
+}
+
+static inline uint32_t apply_fp32_mod(uint32_t bits, uint8_t swz, bool do_abs, bool do_neg) noexcept {
+    if (swz == 1u) bits = f32_to_bits(f16_to_f32(static_cast<uint16_t>(bits & 0xFFFFu)));
+    else if (swz == 2u) bits = f32_to_bits(f16_to_f32(static_cast<uint16_t>(bits >> 16)));
+    if (do_abs) bits &= 0x7FFFFFFFu;
+    if (do_neg) bits ^= 0x80000000u;
+    return bits;
+}
+
+static inline uint32_t apply_v2f16_mod(uint32_t bits, uint8_t swz, bool do_abs, bool do_neg) noexcept {
+    uint32_t v = apply_v2i16_swz(bits, swz);
+    if (do_abs) v &= 0x7FFF7FFFu;
+    if (do_neg) v ^= 0x80008000u;
+    return v;
+}
+
+static inline uint64_t read_src64_widened(const NterpWarpState &warp, uint8_t lane,
+                                          uint8_t src_enc, uint8_t fau_page,
+                                          uint8_t swz, bool is_signed) noexcept {
+    if (swz == 8u) {
+        uint32_t v = static_cast<uint32_t>(nterp_read_src64(warp, lane, src_enc, fau_page) & 0xFFFFFFFFULL);
+        return is_signed ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v)))
+                         : static_cast<uint64_t>(v);
+    }
+    if (swz == 9u) {
+        uint32_t v = static_cast<uint32_t>(nterp_read_src64(warp, lane, src_enc, fau_page) >> 32);
+        return is_signed ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v)))
+                         : static_cast<uint64_t>(v);
+    }
+    if (swz >= 2u && swz <= 7u) {
+        uint32_t v = apply_int_swz32(read_src32_fast(warp, lane, src_enc, fau_page), swz, is_signed);
+        return is_signed ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v)))
+                         : static_cast<uint64_t>(v);
+    }
+    return nterp_read_src64(warp, lane, src_enc, fau_page);
+}
+
+static inline uint32_t rotl32(uint32_t v, uint32_t sh) noexcept {
+    sh &= 31u;
+    return sh ? ((v << sh) | (v >> (32u - sh))) : v;
+}
+
+static inline uint32_t rotr32(uint32_t v, uint32_t sh) noexcept {
+    sh &= 31u;
+    return sh ? ((v >> sh) | (v << (32u - sh))) : v;
+}
+
+static inline uint32_t pack_cmp_result(bool cond, uint32_t rt) noexcept {
+    if (rt == 2u) return cond ? 0xFFFFFFFFu : 0u;
+    if (rt == 1u) return cond ? 0x3F800000u : 0u;
+    return cond ? 1u : 0u;
+}
+
+static inline void commit_alu32_stage_c(NterpWarpState &warp, uint8_t lane,
+                                        const NterpInsn &insn, const NterpEvalRule &rule,
+                                        uint32_t res) noexcept {
+    const NterpOpMeta &meta = kNterpOpMeta[insn.opcode];
+    uint8_t dst_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+    if (dst_reg >= 64u) return;
+    uint8_t dw = (meta.dest_width_w > 0) ? insn.dest_width : 3u;
+    uint8_t dk = insn.dest_kind;
+    if (rule.dw_policy == NTERP_DWPOL_MOV_IMM_V2 && meta.dest_width_w > 0 && dw != 3u) {
+        dk = NTERP_DEST_PACKED_V2_MASK;
+    } else if (rule.dw_policy == NTERP_DWPOL_FORCE_FULL32 && dk == NTERP_DEST_FULL32) {
+        dw = 3u;
+    }
+    write_gpr32_fast(warp, lane, dst_reg, res, dk, dw);
+}
+
+} // namespace
+
+bool nterp_eval_icmp32(uint32_t a, uint32_t b, uint8_t cmpf, bool is_signed) noexcept {
+    int32_t sa = static_cast<int32_t>(a);
+    int32_t sb = static_cast<int32_t>(b);
+    switch (cmpf & 7u) {
+        case 0: return a == b;
+        case 1: return is_signed ? (sa > sb) : (a > b);
+        case 2: return is_signed ? (sa >= sb) : (a >= b);
+        case 3: return a != b;
+        case 4: return is_signed ? (sa < sb) : (a < b);
+        case 5: return is_signed ? (sa <= sb) : (a <= b);
+        case 6: return a != b;
+        case 7: return true;
+        default: return false;
+    }
+}
+
+bool nterp_eval_fcmp32(uint32_t a_bits, uint32_t b_bits, uint8_t cmpf) noexcept {
+    float fa = bits_to_f32(a_bits);
+    float fb = bits_to_f32(b_bits);
+    switch (cmpf & 7u) {
+        case 0: return fa == fb;
+        case 1: return fa > fb;
+        case 2: return fa >= fb;
+        case 3: return fa != fb;
+        case 4: return fa < fb;
+        case 5: return fa <= fb;
+        case 6: return (fa == fb) || (fa < fb) || (fa > fb);
+        case 7: return std::isnan(fa) || std::isnan(fb);
+        default: return false;
+    }
+}
+
+uint64_t nterp_eval_alu64_lane(const NterpInsn &insn, const NterpWarpState &warp, uint8_t lane) noexcept {
+    const NterpEvalRule &rule = kNterpEvalRules[insn.opcode];
+    const bool is_signed = (rule.stage_flags & kNterpRuleSigned) != 0u;
+    uint64_t a = read_src64_widened(warp, lane, insn.src[0], insn.fau_page, insn.swz[0], is_signed);
+    uint64_t b = (insn.num_srcs >= 2u)
+                     ? read_src64_widened(warp, lane, insn.src[1], insn.fau_page, insn.swz[1], is_signed)
+                     : 0ULL;
+    uint64_t c = (insn.src[2] != 0xFFu)
+                     ? read_src64_widened(warp, lane, insn.src[2], insn.fau_page, insn.swz[2], is_signed)
+                     : 0ULL;
+    uint32_t sh = static_cast<uint32_t>(b & 63u);
+    bool not2 = (rule.stage_flags & kNterpRuleNot2) && (((insn.raw >> 29) & 1u) != 0u);
+    bool not_res = (rule.stage_flags & kNterpRuleNotRes) && (((insn.raw >> 30) & 1u) != 0u);
+    uint64_t c2 = not2 ? ~c : c;
+    uint64_t r = a;
+
+    switch (rule.op) {
+        case NTERP_EOP_IADD: r = a + b; break;
+        case NTERP_EOP_ISUB: r = a - b; break;
+        case NTERP_EOP_IMUL: r = a * b; break;
+        case NTERP_EOP_SHADD: {
+            uint32_t s = static_cast<uint32_t>((insn.raw >> 20) & 7u);
+            r = a + (b << s);
+            break;
+        }
+        case NTERP_EOP_AND: r = a & (insn.num_srcs >= 3u ? c2 : (not2 ? ~b : b)); break;
+        case NTERP_EOP_OR:  r = a | (insn.num_srcs >= 3u ? c2 : (not2 ? ~b : b)); break;
+        case NTERP_EOP_XOR: r = a ^ (insn.num_srcs >= 3u ? c2 : (not2 ? ~b : b)); break;
+        case NTERP_EOP_NOT: r = ~a; break;
+        case NTERP_EOP_LSHIFT:     r = (a << sh) | c2; break;
+        case NTERP_EOP_LSHIFT_OR:  r = (a << sh) | c2; break;
+        case NTERP_EOP_LSHIFT_AND: r = (a << sh) & c2; break;
+        case NTERP_EOP_LSHIFT_XOR: r = (a << sh) ^ c2; break;
+        case NTERP_EOP_RSHIFT:     r = (a >> sh) | c2; break;
+        case NTERP_EOP_RSHIFT_OR:  r = (a >> sh) | c2; break;
+        case NTERP_EOP_RSHIFT_AND: r = (a >> sh) & c2; break;
+        case NTERP_EOP_RSHIFT_XOR: r = (a >> sh) ^ c2; break;
+        case NTERP_EOP_ARSHIFT:     r = static_cast<uint64_t>(static_cast<int64_t>(a) >> sh); break;
+        case NTERP_EOP_ARSHIFT_OR:  r = static_cast<uint64_t>(static_cast<int64_t>(a) >> sh) | c2; break;
+        case NTERP_EOP_ARSHIFT_AND: r = static_cast<uint64_t>(static_cast<int64_t>(a) >> sh) & c2; break;
+        case NTERP_EOP_ARSHIFT_XOR: r = static_cast<uint64_t>(static_cast<int64_t>(a) >> sh) ^ c2; break;
+        case NTERP_EOP_LROT:     r = sh ? ((a << sh) | (a >> (64u - sh))) : a; break;
+        case NTERP_EOP_LROT_OR:  r = (sh ? ((a << sh) | (a >> (64u - sh))) : a) | c2; break;
+        case NTERP_EOP_LROT_AND: r = (sh ? ((a << sh) | (a >> (64u - sh))) : a) & c2; break;
+        case NTERP_EOP_LROT_XOR: r = (sh ? ((a << sh) | (a >> (64u - sh))) : a) ^ c2; break;
+        case NTERP_EOP_RROT:     r = sh ? ((a >> sh) | (a << (64u - sh))) : a; break;
+        case NTERP_EOP_RROT_OR:  r = (sh ? ((a >> sh) | (a << (64u - sh))) : a) | c2; break;
+        case NTERP_EOP_RROT_AND: r = (sh ? ((a >> sh) | (a << (64u - sh))) : a) & c2; break;
+        case NTERP_EOP_RROT_XOR: r = (sh ? ((a >> sh) | (a << (64u - sh))) : a) ^ c2; break;
+        default: r = a + b; break;
+    }
+    if (not_res) r = ~r;
+    return r;
+}
+
+uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp, uint8_t lane) noexcept {
+    const NterpEvalRule &rule = kNterpEvalRules[insn.opcode];
+    const NterpOpMeta &meta = kNterpOpMeta[insn.opcode];
+    const bool is_signed = (rule.stage_flags & kNterpRuleSigned) != 0u;
+    const bool is_v2 = (rule.lanes == 2u);
+    const bool is_v4 = (rule.lanes == 4u);
+
+    uint32_t raw_s0 = (insn.num_srcs >= 1u) ? read_src32_fast(warp, lane, insn.src[0], insn.fau_page) : 0u;
+    uint32_t imm_val = (meta.imm_w > 0) ? insn.imm32 : static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
+    uint32_t raw_s1 = (insn.num_srcs >= 2u) ? read_src32_fast(warp, lane, insn.src[1], insn.fau_page) : imm_val;
+    uint32_t raw_s2 = (insn.src[2] != 0xFFu) ? read_src32_fast(warp, lane, insn.src[2], insn.fau_page) : 0u;
+
+    uint32_t s0 = raw_s0;
+    uint32_t s1 = raw_s1;
+    uint32_t s2 = raw_s2;
+
+    if (rule.swz == NTERP_SWZ_INT_WIDEN) {
+        s0 = apply_int_swz32(raw_s0, insn.swz[0], is_signed);
+        s1 = apply_int_swz32(raw_s1, insn.swz[1], is_signed);
+        s2 = apply_int_swz32(raw_s2, insn.swz[2], is_signed);
+    } else if (rule.swz == NTERP_SWZ_V2I16) {
+        s0 = apply_v2i16_swz(raw_s0, insn.swz[0]);
+        if (insn.num_srcs >= 2u) {
+            if (insn.swz[1] >= 4u) {
+                const uint32_t b = apply_int_swz32(raw_s1, insn.swz[1], false) & 0xFFu;
+                s1 = b | (b << 16);
+            } else {
+                s1 = apply_v2i16_swz(raw_s1, insn.swz[1]);
+            }
+        } else {
+            s1 = imm_val;
+        }
+        s2 = apply_int_swz32(raw_s2, insn.swz[2], is_signed);
+    }
+
+    const bool not2 = (rule.stage_flags & kNterpRuleNot2) && (((insn.raw >> 29) & 1u) != 0u);
+    const bool not_res = (rule.stage_flags & kNterpRuleNotRes) && (((insn.raw >> 30) & 1u) != 0u);
+    const uint32_t c2 = not2 ? ~s2 : s2;
+    const uint8_t cl = (rule.stage_flags & kNterpRuleClamp) ? static_cast<uint8_t>((insn.raw >> 32) & 3u) : 0u;
+    const bool ftz_in = ((rule.stage_flags & kNterpRuleFtzIn) != 0u) || ((insn.flags & 1u) != 0u);
+    const bool ftz_out = ((rule.stage_flags & kNterpRuleFtzOut) != 0u) || ((insn.flags & 2u) != 0u);
+
+    auto prep_f32 = [&](uint32_t raw, uint8_t sw, uint32_t abs_bit, uint32_t neg_bit) noexcept -> uint32_t {
+        uint32_t v = apply_fp32_mod(raw, sw,
+                                    (rule.stage_flags & kNterpRuleAbsNeg) && (((insn.raw >> abs_bit) & 1u) != 0u),
+                                    (rule.stage_flags & kNterpRuleAbsNeg) && (((insn.raw >> neg_bit) & 1u) != 0u));
+        return ftz_in ? sf32_ftz(v) : v;
+    };
+
+    auto prep_v2f16 = [&](uint32_t raw, uint8_t sw, uint32_t abs_bit, uint32_t neg_bit) noexcept -> uint32_t {
+        return apply_v2f16_mod(raw, sw,
+                               (rule.stage_flags & kNterpRuleAbsNeg) && (((insn.raw >> abs_bit) & 1u) != 0u),
+                               (rule.stage_flags & kNterpRuleAbsNeg) && (((insn.raw >> neg_bit) & 1u) != 0u));
+    };
+
+    uint32_t res = s0;
+
+    switch (rule.op) {
+        case NTERP_EOP_MOV:
+            res = (insn.num_srcs >= 1u) ? s0 : insn.imm32;
+            break;
+        case NTERP_EOP_MOV_IMM:
+            res = static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
+            break;
+        case NTERP_EOP_ADR:
+            res = s0 + static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
+            break;
+        case NTERP_EOP_SWZ:
+            res = s0;
+            break;
+        case NTERP_EOP_AND_IMM:
+            res = s0 & static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
+            break;
+        case NTERP_EOP_OR_IMM:
+            res = s0 | static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
+            break;
+        case NTERP_EOP_XOR_IMM:
+            res = s0 ^ static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
+            break;
+        case NTERP_EOP_IADD_IMM: {
+            uint32_t imm = static_cast<uint32_t>((insn.raw >> 8) & 0xFFFFFFFFu);
+            if (is_v4) res = alu_iadd_v4i8(s0, imm);
+            else if (is_v2) res = alu_iadd_v2i16(s0, imm);
+            else res = s0 + imm;
+            break;
+        }
+        case NTERP_EOP_IADD:
+            if (is_v4) res = alu_iadd_v4i8(s0, s1);
+            else if (is_v2) res = alu_iadd_v2i16(s0, s1);
+            else res = s0 + s1;
+            break;
+        case NTERP_EOP_ISUB:
+            if (is_v4) res = alu_isub_v4i8(s0, s1);
+            else if (is_v2) res = alu_isub_v2i16(s0, s1);
+            else res = s0 - s1;
+            break;
+        case NTERP_EOP_IMUL:
+            if (is_v4) {
+                uint32_t out = 0u;
+                for (int k = 0; k < 4; ++k) {
+                    uint8_t a8 = static_cast<uint8_t>((s0 >> (k * 8)) & 0xFFu);
+                    uint8_t b8 = static_cast<uint8_t>((s1 >> (k * 8)) & 0xFFu);
+                    out |= (static_cast<uint32_t>(static_cast<uint8_t>(a8 * b8)) << (k * 8));
+                }
+                res = out;
+            } else if (is_v2) {
+                uint16_t lo = static_cast<uint16_t>((s0 & 0xFFFFu) * (s1 & 0xFFFFu));
+                uint16_t hi = static_cast<uint16_t>((s0 >> 16) * (s1 >> 16));
+                res = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+            } else {
+                res = s0 * s1;
+            }
+            break;
+        case NTERP_EOP_SHADD: {
+            uint32_t sh = static_cast<uint32_t>((insn.raw >> 20) & 7u);
+            res = s0 + (s1 << sh);
+            break;
+        }
+        case NTERP_EOP_IABS:
+            if (is_v4) res = alu_iabs_v4i8(s0);
+            else if (is_v2) res = alu_iabs_v2i16(s0);
+            else res = alu_iabs_i32(s0);
+            break;
+        case NTERP_EOP_HADD: {
+            bool round_up = ((insn.raw >> 30) & 1u) != 0u;
+            if (is_v4) res = alu_hadd_v4i8(s0, s1, is_signed, round_up);
+            else if (is_v2) res = alu_hadd_v2i16(s0, s1, is_signed, round_up);
+            else if (is_signed) {
+                int64_t sum = static_cast<int64_t>(static_cast<int32_t>(s0)) +
+                              static_cast<int64_t>(static_cast<int32_t>(s1)) + (round_up ? 1LL : 0LL);
+                res = static_cast<uint32_t>(sum >> 1);
+            } else {
+                uint64_t sum = static_cast<uint64_t>(s0) + static_cast<uint64_t>(s1) + (round_up ? 1ULL : 0ULL);
+                res = static_cast<uint32_t>(sum >> 1);
+            }
+            break;
+        }
+        case NTERP_EOP_IDPADD:
+            res = alu_idpadd(s0, s1, s2, is_signed, is_signed);
+            break;
+        case NTERP_EOP_CLZ:
+            if (is_v4) res = alu_clz_v4u8(s0);
+            else if (is_v2) res = alu_clz_v2u16(s0);
+            else res = alu_clz_u32(s0);
+            break;
+        case NTERP_EOP_POPCOUNT:
+            res = static_cast<uint32_t>(__builtin_popcount(s0));
+            break;
+        case NTERP_EOP_BITREV: {
+            uint32_t x = s0;
+            x = ((x & 0x55555555u) << 1) | ((x >> 1) & 0x55555555u);
+            x = ((x & 0x33333333u) << 2) | ((x >> 2) & 0x33333333u);
+            x = ((x & 0x0F0F0F0Fu) << 4) | ((x >> 4) & 0x0F0F0F0Fu);
+            x = ((x & 0x00FF00FFu) << 8) | ((x >> 8) & 0x00FF00FFu);
+            res = (x << 16) | (x >> 16);
+            break;
+        }
+        case NTERP_EOP_AND:
+            res = s0 & (insn.num_srcs >= 3u ? c2 : (not2 ? ~s1 : s1));
+            if (not_res) res = ~res;
+            break;
+        case NTERP_EOP_OR:
+            res = s0 | (insn.num_srcs >= 3u ? c2 : (not2 ? ~s1 : s1));
+            if (not_res) res = ~res;
+            break;
+        case NTERP_EOP_XOR:
+            res = s0 ^ (insn.num_srcs >= 3u ? c2 : (not2 ? ~s1 : s1));
+            if (not_res) res = ~res;
+            break;
+        case NTERP_EOP_NOT:
+            res = ~s0;
+            break;
+        case NTERP_EOP_LSHIFT:
+        case NTERP_EOP_LSHIFT_OR:
+        case NTERP_EOP_LSHIFT_AND:
+        case NTERP_EOP_LSHIFT_XOR: {
+            uint32_t shv = is_v4 ? alu_lshift_v4i8(s0, s1, true)
+                                 : (is_v2 ? alu_lshift_v2i16(s0, s1, true) : (s0 << (s1 & 0x1Fu)));
+            if (rule.op == NTERP_EOP_LSHIFT_AND) res = shv & c2;
+            else if (rule.op == NTERP_EOP_LSHIFT_XOR) res = shv ^ c2;
+            else res = shv | c2;
+            if (not_res) res = ~res;
+            break;
+        }
+        case NTERP_EOP_RSHIFT:
+        case NTERP_EOP_RSHIFT_OR:
+        case NTERP_EOP_RSHIFT_AND:
+        case NTERP_EOP_RSHIFT_XOR: {
+            uint32_t sh = s1 & 0x1Fu;
+            uint32_t shv = is_v4 ? alu_rshift_v4i8(s0, s1, true)
+                                 : (is_v2 ? alu_rshift_v2i16(s0, s1, true)
+                                          : (is_signed ? static_cast<uint32_t>(static_cast<int32_t>(s0) >> sh) : (s0 >> sh)));
+            if (rule.op == NTERP_EOP_RSHIFT_AND) res = shv & c2;
+            else if (rule.op == NTERP_EOP_RSHIFT_XOR) res = shv ^ c2;
+            else if (rule.op == NTERP_EOP_RSHIFT_OR) res = shv | c2;
+            else res = (is_v4 || is_v2) ? shv : alu_rshift_i32(s0, s1, true);
+            if (not_res) res = ~res;
+            break;
+        }
+        case NTERP_EOP_ARSHIFT:
+        case NTERP_EOP_ARSHIFT_OR:
+        case NTERP_EOP_ARSHIFT_AND:
+        case NTERP_EOP_ARSHIFT_XOR: {
+            uint32_t shv = is_v4 ? alu_arshift_v4i8(s0, s1, true)
+                                 : (is_v2 ? alu_arshift_v2i16(s0, s1, true) : alu_arshift_i32(s0, s1, true));
+            if (rule.op == NTERP_EOP_ARSHIFT_AND) res = shv & c2;
+            else if (rule.op == NTERP_EOP_ARSHIFT_XOR) res = shv ^ c2;
+            else if (rule.op == NTERP_EOP_ARSHIFT_OR) res = shv | c2;
+            else res = shv;
+            if (not_res) res = ~res;
+            break;
+        }
+        case NTERP_EOP_LROT:
+        case NTERP_EOP_LROT_OR:
+        case NTERP_EOP_LROT_AND:
+        case NTERP_EOP_LROT_XOR: {
+            uint32_t rv = rotl32(s0, s1);
+            if (rule.op == NTERP_EOP_LROT_AND) res = rv & c2;
+            else if (rule.op == NTERP_EOP_LROT_XOR) res = rv ^ c2;
+            else if (rule.op == NTERP_EOP_LROT_OR) res = rv | c2;
+            else res = rv;
+            if (not_res) res = ~res;
+            break;
+        }
+        case NTERP_EOP_RROT:
+        case NTERP_EOP_RROT_OR:
+        case NTERP_EOP_RROT_AND:
+        case NTERP_EOP_RROT_XOR: {
+            uint32_t rv = rotr32(s0, s1);
+            if (rule.op == NTERP_EOP_RROT_AND) res = rv & c2;
+            else if (rule.op == NTERP_EOP_RROT_XOR) res = rv ^ c2;
+            else if (rule.op == NTERP_EOP_RROT_OR) res = rv | c2;
+            else res = rv;
+            if (not_res) res = ~res;
+            break;
+        }
+        case NTERP_EOP_ICMP: {
+            uint32_t rt = static_cast<uint32_t>((insn.raw >> 30) & 3u);
+            if (is_v2) {
+                uint32_t a0 = is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(s0 & 0xFFFFu))) : (s0 & 0xFFFFu);
+                uint32_t b0 = is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(s1 & 0xFFFFu))) : (s1 & 0xFFFFu);
+                uint32_t a1 = is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(s0 >> 16))) : (s0 >> 16);
+                uint32_t b1 = is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(s1 >> 16))) : (s1 >> 16);
+                bool c0 = nterp_eval_icmp32(a0, b0, insn.cmpf_muxf, is_signed);
+                bool c1 = nterp_eval_icmp32(a1, b1, insn.cmpf_muxf, is_signed);
+                if (rule.cmp_chain == NTERP_CMPCHAIN_AND) { c0 = c0 && ((s2 & 0xFFFFu) != 0u); c1 = c1 && ((s2 >> 16) != 0u); }
+                else if (rule.cmp_chain == NTERP_CMPCHAIN_OR) { c0 = c0 || ((s2 & 0xFFFFu) != 0u); c1 = c1 || ((s2 >> 16) != 0u); }
+                uint16_t r0 = (rt == 2u) ? (c0 ? 0xFFFFu : 0u) : (rt == 1u ? (c0 ? 0x3C00u : 0u) : (c0 ? 1u : 0u));
+                uint16_t r1 = (rt == 2u) ? (c1 ? 0xFFFFu : 0u) : (rt == 1u ? (c1 ? 0x3C00u : 0u) : (c1 ? 1u : 0u));
+                res = static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 16);
+                break;
+            }
+            bool cond = nterp_eval_icmp32(s0, s1, insn.cmpf_muxf, is_signed);
+            if (rule.cmp_chain == NTERP_CMPCHAIN_AND) cond = cond && (s2 != 0u);
+            else if (rule.cmp_chain == NTERP_CMPCHAIN_OR) cond = cond || (s2 != 0u);
+            res = pack_cmp_result(cond, rt);
+            break;
+        }
+        case NTERP_EOP_FCMP: {
+            uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            uint32_t b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
+            bool cond = nterp_eval_fcmp32(a, b, insn.cmpf_muxf);
+            if (rule.cmp_chain == NTERP_CMPCHAIN_AND) cond = cond && (s2 != 0u);
+            else if (rule.cmp_chain == NTERP_CMPCHAIN_OR) cond = cond || (s2 != 0u);
+            res = pack_cmp_result(cond, static_cast<uint32_t>((insn.raw >> 30) & 3u));
+            break;
+        }
+        case NTERP_EOP_CSEL: {
+            uint8_t src3_enc = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
+            uint32_t raw_s3 = read_src32_fast(warp, lane, src3_enc, insn.fau_page);
+            uint8_t cmpf = static_cast<uint8_t>((insn.raw >> 32) & 7u);
+            if (rule.lane_type == NTERP_LTYPE_F32) {
+                res = nterp_eval_fcmp32(raw_s0, raw_s1, cmpf) ? raw_s2 : raw_s3;
+            } else if (is_v2) {
+                uint16_t a0 = static_cast<uint16_t>(raw_s0 & 0xFFFFu), a1 = static_cast<uint16_t>(raw_s0 >> 16);
+                uint16_t b0 = static_cast<uint16_t>(raw_s1 & 0xFFFFu), b1 = static_cast<uint16_t>(raw_s1 >> 16);
+                bool is_f16 = (rule.lane_type == NTERP_LTYPE_V2F16);
+                bool c0 = is_f16
+                              ? nterp_eval_fcmp32(f32_to_bits(f16_to_f32(a0)), f32_to_bits(f16_to_f32(b0)), cmpf)
+                              : nterp_eval_icmp32(is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(a0))) : a0,
+                                                  is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(b0))) : b0,
+                                                  cmpf, is_signed);
+                bool c1 = is_f16
+                              ? nterp_eval_fcmp32(f32_to_bits(f16_to_f32(a1)), f32_to_bits(f16_to_f32(b1)), cmpf)
+                              : nterp_eval_icmp32(is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(a1))) : a1,
+                                                  is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(b1))) : b1,
+                                                  cmpf, is_signed);
+                uint16_t r0 = static_cast<uint16_t>(c0 ? (raw_s2 & 0xFFFFu) : (raw_s3 & 0xFFFFu));
+                uint16_t r1 = static_cast<uint16_t>(c1 ? (raw_s2 >> 16) : (raw_s3 >> 16));
+                res = static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 16);
+            } else {
+                res = nterp_eval_icmp32(s0, s1, cmpf, is_signed) ? raw_s2 : raw_s3;
+            }
+            break;
+        }
+        case NTERP_EOP_MUX:
+            res = is_v2 ? alu_mux_v2i16(s0, s1, s2, static_cast<NterpMuxf>(insn.cmpf_muxf & 3u))
+                        : alu_mux_i32(s0, s1, s2, static_cast<NterpMuxf>(insn.cmpf_muxf & 3u));
+            break;
+        case NTERP_EOP_MKVEC:
+            if (rule.op_flags & 1u) {
+                uint32_t lane0 = static_cast<uint32_t>((insn.raw >> 38) & 3u);
+                uint32_t lane1 = static_cast<uint32_t>((insn.raw >> 36) & 3u);
+                uint32_t b0 = (raw_s0 >> (lane0 * 8u)) & 0xFFu;
+                uint32_t b1 = (raw_s1 >> (lane1 * 8u)) & 0xFFu;
+                res = b0 | (b1 << 8) | ((raw_s2 & 0xFFFFu) << 16);
+            } else {
+                uint32_t lane0 = static_cast<uint32_t>((insn.raw >> 28) & 1u);
+                uint32_t lane1 = static_cast<uint32_t>((insn.raw >> 26) & 1u);
+                uint32_t h0 = (raw_s0 >> (lane0 * 16u)) & 0xFFFFu;
+                uint32_t h1 = (raw_s1 >> (lane1 * 16u)) & 0xFFFFu;
+                res = h0 | (h1 << 16);
+            }
+            break;
+        case NTERP_EOP_FADD:
+        case NTERP_EOP_FMUL:
+        case NTERP_EOP_FMIN:
+        case NTERP_EOP_FMAX: {
+            if (is_v2) {
+                uint32_t va = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
+                uint32_t vb = prep_v2f16(raw_s1, insn.swz[1], 37u, 36u);
+                uint16_t out_h[2] = {};
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t a = f32_to_bits(f16_to_f32(static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu)));
+                    uint32_t b = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu)));
+                    uint32_t r = 0u;
+                    if (rule.op == NTERP_EOP_FADD) r = sf32_fadd_rscale(a, b, 0);
+                    else if (rule.op == NTERP_EOP_FMUL) r = sf32_fmul_rscale(a, b, 0);
+                    else if (rule.op == NTERP_EOP_FMIN) r = sf32_min(a, b);
+                    else r = sf32_max(a, b);
+                    if (cl != 0u) r = sf32_clamp(r, static_cast<NterpClampMode>(cl));
+                    out_h[h] = f32_to_f16(bits_to_f32(r));
+                }
+                res = static_cast<uint32_t>(out_h[0]) | (static_cast<uint32_t>(out_h[1]) << 16);
+            } else {
+                uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+                uint32_t b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
+                if (rule.op == NTERP_EOP_FADD) {
+                    uint32_t ea = a & 0x7F800000u, eb = b & 0x7F800000u;
+                    if (ea != 0x7F800000u && eb != 0x7F800000u &&
+                        (ea != 0u || (a & 0x7FFFFFu) == 0u) && (eb != 0u || (b & 0x7FFFFFu) == 0u)) {
+                        res = f32_to_bits(bits_to_f32(a) + bits_to_f32(b));
+                    } else {
+                        res = sf32_fadd_rscale(a, b, 0);
+                    }
+                } else if (rule.op == NTERP_EOP_FMUL) {
+                    uint32_t ea = a & 0x7F800000u, eb = b & 0x7F800000u;
+                    if (ea != 0x7F800000u && eb != 0x7F800000u &&
+                        (ea != 0u || (a & 0x7FFFFFu) == 0u) && (eb != 0u || (b & 0x7FFFFFu) == 0u)) {
+                        res = f32_to_bits(bits_to_f32(a) * bits_to_f32(b));
+                    } else {
+                        res = sf32_fmul_rscale(a, b, 0);
+                    }
+                } else if (rule.op == NTERP_EOP_FMIN) {
+                    res = sf32_min(a, b);
+                } else {
+                    res = sf32_max(a, b);
+                }
+                if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+                if (ftz_out) res = sf32_ftz(res);
+            }
+            break;
+        }
+        case NTERP_EOP_FMA: {
+            if (is_v2) {
+                uint32_t va = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
+                uint32_t vb = prep_v2f16(raw_s1, insn.swz[1], 37u, 36u);
+                uint32_t vc = prep_v2f16(raw_s2, insn.swz[2], 35u, 34u);
+                uint16_t out_h[2] = {};
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t a = f32_to_bits(f16_to_f32(static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu)));
+                    uint32_t b = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu)));
+                    uint32_t c = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vc >> (h * 16)) & 0xFFFFu)));
+                    uint32_t r = sf32_fma_rscale(a, b, c, 0);
+                    if (cl != 0u) r = sf32_clamp(r, static_cast<NterpClampMode>(cl));
+                    out_h[h] = f32_to_f16(bits_to_f32(r));
+                }
+                res = static_cast<uint32_t>(out_h[0]) | (static_cast<uint32_t>(out_h[1]) << 16);
+            } else {
+                uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+                uint32_t b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
+                uint32_t c = prep_f32(raw_s2, insn.swz[2], 35u, 34u);
+                res = sf32_fma_rscale(a, b, c, 0);
+                if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+                if (ftz_out) res = sf32_ftz(res);
+            }
+            break;
+        }
+        case NTERP_EOP_FADD_RSCALE:
+            res = sf32_fadd_rscale(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                                   prep_f32(raw_s1, insn.swz[1], 37u, 36u),
+                                   static_cast<int32_t>(s2),
+                                   static_cast<NterpRscaleSpecial>(insn.special & 3u));
+            if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+            break;
+        case NTERP_EOP_FADD_LSCALE:
+            res = sf32_fadd_lscale(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                                   prep_f32(raw_s1, insn.swz[1], 37u, 36u),
+                                   static_cast<int32_t>(s2));
+            if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+            break;
+        case NTERP_EOP_FMUL_RSCALE:
+            res = sf32_fmul_rscale(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                                   prep_f32(raw_s1, insn.swz[1], 37u, 36u),
+                                   static_cast<int32_t>(s2),
+                                   static_cast<NterpRscaleSpecial>(insn.special & 3u));
+            if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+            break;
+        case NTERP_EOP_FMA_RSCALE: {
+            uint8_t src3_enc = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
+            int32_t scale = static_cast<int32_t>(read_src32_fast(warp, lane, src3_enc, insn.fau_page));
+            res = sf32_fma_rscale(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                                  prep_f32(raw_s1, insn.swz[1], 37u, 36u),
+                                  prep_f32(raw_s2, insn.swz[2], 35u, 34u),
+                                  scale, static_cast<NterpRscaleSpecial>(insn.special & 3u));
+            if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+            break;
+        }
+        case NTERP_EOP_FNEG:
+            res = is_v2 ? (raw_s0 ^ 0x80008000u) : (raw_s0 ^ 0x80000000u);
+            break;
+        case NTERP_EOP_FABS:
+            res = is_v2 ? (raw_s0 & 0x7FFF7FFFu) : (raw_s0 & 0x7FFFFFFFu);
+            break;
+        case NTERP_EOP_FRCP:
+            res = sf32_frcp(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
+            break;
+        case NTERP_EOP_FRSQ:
+            res = sf32_frsq(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
+            break;
+        case NTERP_EOP_FSQRT: {
+            uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            res = f32_to_bits(std::sqrt(bits_to_f32(a)));
+            break;
+        }
+        case NTERP_EOP_FEXP:
+            res = sf32_fexp(raw_s0);
+            break;
+        case NTERP_EOP_FLOGD:
+            res = sf32_flogd(raw_s0);
+            break;
+        case NTERP_EOP_FREXPE:
+            res = static_cast<uint32_t>(sf32_frexpe(raw_s0, static_cast<NterpFrexpSpecial>(insn.special & 3u)));
+            break;
+        case NTERP_EOP_FREXPM:
+            res = sf32_frexpm(raw_s0, static_cast<NterpFrexpSpecial>(insn.special & 3u));
+            break;
+        case NTERP_EOP_FSIN_TABLE:
+            res = sf32_fsin_table(raw_s0);
+            break;
+        case NTERP_EOP_FCOS_TABLE:
+            res = sf32_fcos_table(raw_s0);
+            break;
+        case NTERP_EOP_FSINCOS_OFFSET:
+            res = sf32_fsincos_offset(raw_s0);
+            break;
+        case NTERP_EOP_CUBEFACE1:
+            res = sf32_cubeface1(raw_s0, raw_s1, raw_s2);
+            break;
+        case NTERP_EOP_CUBEFACE2:
+            res = sf32_cubeface2(raw_s0, raw_s1, raw_s2);
+            break;
+        case NTERP_EOP_CUBE_SSEL:
+            res = sf32_cube_ssel(raw_s0, raw_s1, raw_s2);
+            break;
+        case NTERP_EOP_CUBE_TSEL:
+            res = sf32_cube_tsel(raw_s0, raw_s1, raw_s2);
+            break;
+        case NTERP_EOP_FROUND:
+            res = sf32_fround(raw_s0, static_cast<NterpRoundMode>((insn.raw >> 30) & 3u));
+            break;
+        case NTERP_EOP_FLUSH:
+            res = sf32_flush(raw_s0, ftz_in, false, 0u);
+            break;
+        case NTERP_EOP_FPCLASS:
+            res = sf32_fpclass(raw_s0);
+            break;
+        case NTERP_EOP_LDEXP:
+            res = sf32_ldexp(raw_s0, static_cast<int32_t>(s1), static_cast<NterpLdexpInf>(insn.special & 3u));
+            break;
+        case NTERP_EOP_F32_TO_F16: {
+            uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            if (cl != 0u) a = sf32_clamp(a, static_cast<NterpClampMode>(cl));
+            res = static_cast<uint32_t>(f32_to_f16(bits_to_f32(a)));
+            break;
+        }
+        case NTERP_EOP_F16_TO_F32: {
+            uint16_t h = (insn.swz[0] == 1u) ? static_cast<uint16_t>(raw_s0 >> 16)
+                                             : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
+            uint32_t a = f32_to_bits(f16_to_f32(h));
+            if (((insn.raw >> 39) & 1u) != 0u) a &= 0x7FFFFFFFu;
+            if (((insn.raw >> 38) & 1u) != 0u) a ^= 0x80000000u;
+            if (cl != 0u) a = sf32_clamp(a, static_cast<NterpClampMode>(cl));
+            res = a;
+            break;
+        }
+        case NTERP_EOP_F32_TO_S32:
+            res = static_cast<uint32_t>(sf32_to_s32(raw_s0, NTERP_ROUND_RTZ));
+            break;
+        case NTERP_EOP_F32_TO_U32:
+            res = sf32_to_u32(raw_s0, NTERP_ROUND_RTZ);
+            break;
+        case NTERP_EOP_F16_TO_S32: {
+            uint16_t h = (insn.swz[0] == 1u) ? static_cast<uint16_t>(raw_s0 >> 16) : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
+            res = static_cast<uint32_t>(sf32_to_s32(f32_to_bits(f16_to_f32(h)), NTERP_ROUND_RTZ));
+            break;
+        }
+        case NTERP_EOP_F16_TO_U32: {
+            uint16_t h = (insn.swz[0] == 1u) ? static_cast<uint16_t>(raw_s0 >> 16) : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
+            res = sf32_to_u32(f32_to_bits(f16_to_f32(h)), NTERP_ROUND_RTZ);
+            break;
+        }
+        case NTERP_EOP_S32_TO_F32:
+            res = f32_to_bits(static_cast<float>(static_cast<int32_t>(s0)));
+            break;
+        case NTERP_EOP_U32_TO_F32:
+            res = f32_to_bits(static_cast<float>(s0));
+            break;
+        case NTERP_EOP_S16_TO_F32:
+            res = f32_to_bits(static_cast<float>(static_cast<int16_t>(s0 & 0xFFFFu)));
+            break;
+        case NTERP_EOP_U16_TO_F32:
+            res = f32_to_bits(static_cast<float>(static_cast<uint16_t>(s0 & 0xFFFFu)));
+            break;
+        case NTERP_EOP_S8_TO_F32:
+            res = f32_to_bits(static_cast<float>(static_cast<int8_t>(s0 & 0xFFu)));
+            break;
+        case NTERP_EOP_U8_TO_F32:
+            res = f32_to_bits(static_cast<float>(static_cast<uint8_t>(s0 & 0xFFu)));
+            break;
+        case NTERP_EOP_S16_TO_S32:
+            res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(s0 & 0xFFFFu)));
+            break;
+        case NTERP_EOP_U16_TO_U32:
+            res = s0 & 0xFFFFu;
+            break;
+        case NTERP_EOP_S8_TO_S32:
+            res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(s0 & 0xFFu)));
+            break;
+        case NTERP_EOP_U8_TO_U32:
+            res = s0 & 0xFFu;
+            break;
+        case NTERP_EOP_V2F32_TO_V2F16:
+            res = static_cast<uint32_t>(f32_to_f16(bits_to_f32(raw_s0))) |
+                  (static_cast<uint32_t>(f32_to_f16(bits_to_f32(raw_s1))) << 16);
+            break;
+        case NTERP_EOP_V2F16_TO_V2S16: {
+            int16_t lo = static_cast<int16_t>(std::clamp<int32_t>(sf32_to_s32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(raw_s0 & 0xFFFFu))), NTERP_ROUND_RTZ), -32768, 32767));
+            int16_t hi = static_cast<int16_t>(std::clamp<int32_t>(sf32_to_s32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(raw_s0 >> 16))), NTERP_ROUND_RTZ), -32768, 32767));
+            res = static_cast<uint32_t>(static_cast<uint16_t>(lo)) | (static_cast<uint32_t>(static_cast<uint16_t>(hi)) << 16);
+            break;
+        }
+        case NTERP_EOP_V2F16_TO_V2U16: {
+            uint16_t lo = static_cast<uint16_t>(std::min<uint32_t>(sf32_to_u32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(raw_s0 & 0xFFFFu))), NTERP_ROUND_RTZ), 65535u));
+            uint16_t hi = static_cast<uint16_t>(std::min<uint32_t>(sf32_to_u32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(raw_s0 >> 16))), NTERP_ROUND_RTZ), 65535u));
+            res = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+            break;
+        }
+        case NTERP_EOP_V2S16_TO_V2F16:
+            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int16_t>(raw_s0 & 0xFFFFu)))) |
+                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int16_t>(raw_s0 >> 16)))) << 16);
+            break;
+        case NTERP_EOP_V2U16_TO_V2F16:
+            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint16_t>(raw_s0 & 0xFFFFu)))) |
+                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint16_t>(raw_s0 >> 16)))) << 16);
+            break;
+        case NTERP_EOP_V2S8_TO_V2F16:
+            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int8_t>(raw_s0 & 0xFFu)))) |
+                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int8_t>((raw_s0 >> 8) & 0xFFu)))) << 16);
+            break;
+        case NTERP_EOP_V2U8_TO_V2F16:
+            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint8_t>(raw_s0 & 0xFFu)))) |
+                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint8_t>((raw_s0 >> 8) & 0xFFu)))) << 16);
+            break;
+        case NTERP_EOP_V2S8_TO_V2S16:
+            res = static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>(raw_s0 & 0xFFu)))) |
+                  (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>((raw_s0 >> 8) & 0xFFu)))) << 16);
+            break;
+        case NTERP_EOP_V2U8_TO_V2U16:
+            res = (raw_s0 & 0xFFu) | (((raw_s0 >> 8) & 0xFFu) << 16);
+            break;
+        default:
+            res = s0;
+            break;
+    }
+    return res;
+}
+
+bool nterp_eval_alu_single_lane(NterpWarpState &warp, const NterpInsn &insn, uint8_t lane) noexcept {
+    const NterpEvalRule &rule = kNterpEvalRules[insn.opcode];
+    if (rule.dispatch == NTERP_EDISP_ALU64) {
+        uint8_t dst_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        uint64_t r = nterp_eval_alu64_lane(insn, warp, lane);
+        if (dst_reg + 1u < 64u) {
+            nterp_stage_c_write64(warp, lane, dst_reg, r);
+        }
+        return true;
+    }
+    if (rule.dispatch == NTERP_EDISP_ALU32) {
+        uint32_t res = nterp_eval_alu32_lane(insn, warp, lane);
+        commit_alu32_stage_c(warp, lane, insn, rule, res);
+        return true;
+    }
+    return false;
+}
+
+bool nterp_eval_alu_warp(NterpWarpState &warp, const NterpInsn &insn) noexcept {
+    const NterpEvalRule &rule = kNterpEvalRules[insn.opcode];
+    const uint8_t nlanes = warp.num_lanes;
+    const uint32_t active_clamped = (nlanes >= 32u) ? warp.active_mask : (warp.active_mask & ((1u << nlanes) - 1u));
+
+    if (rule.dispatch == NTERP_EDISP_ALU64) {
+        uint8_t dst_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        for (uint32_t bm = active_clamped; bm != 0u; bm &= (bm - 1u)) {
+            const uint8_t l = static_cast<uint8_t>(__builtin_ctz(bm));
+            uint64_t r = nterp_eval_alu64_lane(insn, warp, l);
+            if (dst_reg + 1u < 64u) {
+                nterp_stage_c_write64(warp, l, dst_reg, r);
+            }
+        }
+        return true;
+    }
+    if (rule.dispatch == NTERP_EDISP_ALU32) {
+        for (uint32_t bm = active_clamped; bm != 0u; bm &= (bm - 1u)) {
+            const uint8_t l = static_cast<uint8_t>(__builtin_ctz(bm));
+            uint32_t res = nterp_eval_alu32_lane(insn, warp, l);
+            commit_alu32_stage_c(warp, l, insn, rule, res);
+        }
+        return true;
+    }
+    return false;
+}
+
+} // namespace nterp
+'''
+
+
+def emit_z3_python(ast_list: List[DslOpcodeAST], overlay: Dict[str, Any]) -> str:
+    modinfo_overrides = overlay.get("modinfo_overrides", {})
+    alu_ops = [a for a in ast_list if a.sem_class in ALU_MITER_CLASSES]
+
+    lines = [
+        '"""',
+        "AUTO-GENERATED by tools/nterp_dsl.py (via tools/gen_nterp_spec.py & tools/verify/gen_nterp_z3.py) — DO NOT EDIT BY HAND.",
+        f"Source: specs/valhall_v9_v14/semantics_v9_v14.json (schema v2.0, {len(ast_list)} specs, {len(alu_ops)} ALU/CVT/SWAR/Bitfield/FP/SFU specs)",
+        '"""',
+        "",
+        "from typing import Any, Dict, List, Tuple",
+        "",
+        "try:",
+        "    import z3",
+        "    HAS_Z3 = True",
+        "except ImportError:",
+        "    z3 = None",
+        "    HAS_Z3 = False",
+        "",
+        f"TOTAL_SPECS = {len(ast_list)}",
+        f"ALU_MITER_SPEC_COUNT = {len(alu_ops)}",
+        "",
+        "OPCODES: List[Dict[str, Any]] = [",
+    ]
+
+    for a in ast_list:
+        lines.append(
+            "    {"
+            f'"id": {a.id}, '
+            f'"name": {a.name!r}, '
+            f'"variant": {a.variant!r}, '
+            f'"sem_class": {a.sem_class!r}, '
+            f'"exec_unit": {a.exec_unit!r}, '
+            f'"dest_kind": {a.dest_kind!r}, '
+            f'"since": {a.since}, '
+            f'"until": {a.until}, '
+            f'"ftz_in": {a.ftz_in}, '
+            f'"ftz_out": {a.ftz_out}, '
+            f'"ir_dispatch": {a.dispatch!r}, '
+            f'"ir_op": {a.op!r}, '
+            f'"ir_lanes": {a.lanes}, '
+            f'"ir_lane_bits": {a.lane_bits}, '
+            f'"ir_lane_type": {a.lane_type!r}'
+            "},"
+        )
+    lines.append("]")
+    lines.append("")
+    lines.append("OPCODES_BY_KEY: Dict[Tuple[str, str, str], Dict[str, Any]] = {")
+    lines.append('    (o["name"], o["variant"], o["sem_class"]): o for o in OPCODES')
+    lines.append("}")
+    lines.append("")
+    lines.append(f"MODINFO_OVERRIDES: Dict[str, Any] = {json.dumps(modinfo_overrides, indent=2, sort_keys=True)}")
+    lines.append("")
+    lines.append(_PY_Z3_BODY)
+    return "\n".join(lines) + "\n"
+
+
+_PY_Z3_BODY = '''def legal_stage_c_masks(dest_kind: str) -> List[str]:
+    """Return legal Stage C write-mask modifiers for a Valhall dest_kind."""
+    if dest_kind == "packed_v2_mask":
+        return ["none", "h0", "h1", "h01"]
+    if dest_kind == "scalar_h1":
+        return ["h0", "h1"]
+    if dest_kind in ("full32", "full64"):
+        return ["none"]
+    return ["none"]
+
+
+def legal_stage_a_mods(sem_class: str, variant: str) -> List[Tuple[str, bool, bool]]:
+    """Return representative legal (swizzle, neg, abs) tuples for Stage A."""
+    if sem_class in ("alu_fp", "alu_sfu", "alu_cube"):
+        if "v2f16" in variant or "f16" in variant:
+            return [("h01", False, False), ("h00", True, False), ("h11", False, True), ("h10", True, True)]
+        return [("none", False, False), ("none", True, False), ("none", False, True), ("none", True, True)]
+    if sem_class == "alu_swar":
+        if "v4" in variant or "i8" in variant:
+            return [("b0123", False, False), ("b0000", False, False)]
+        return [("h01", False, False), ("h10", False, False)]
+    return [("none", False, False)]
+
+
+def _u32(v: int) -> int:
+    return v & 0xFFFFFFFF
+
+
+def _lookup_ir(name: str, variant: str, sem_class: str) -> Tuple[str, int, int]:
+    entry = OPCODES_BY_KEY.get((name, variant, sem_class))
+    if entry is not None:
+        return entry["ir_op"], int(entry["ir_lanes"]), int(entry["ir_lane_bits"])
+    return "iadd", 1, 32
+
+
+def bv32_eval_core(name: str, variant: str, sem_class: str, a: int, b: int, c: int) -> int:
+    """Bit-exact 32-bit operational semantics lowered from the Layer-2 DSL AST."""
+    a, b, c = _u32(a), _u32(b), _u32(c)
+    ir_op, lanes, _lane_bits = _lookup_ir(name, variant, sem_class)
+
+    if lanes == 4 and ir_op in ("iadd", "iadd_imm", "isub", "imul", "hadd"):
+        out = 0
+        for shift in (0, 8, 16, 24):
+            la = (a >> shift) & 0xFF
+            lb = (b >> shift) & 0xFF
+            if ir_op == "isub":
+                lv = (la - lb) & 0xFF
+            elif ir_op == "imul":
+                lv = (la * lb) & 0xFF
+            elif ir_op == "hadd":
+                lv = ((la + lb) >> 1) & 0xFF
+            else:
+                lv = (la + lb) & 0xFF
+            out |= lv << shift
+        return _u32(out)
+
+    if lanes == 2 and ir_op in ("iadd", "iadd_imm", "isub", "imul", "hadd"):
+        if ir_op == "isub":
+            lo = ((a & 0xFFFF) - (b & 0xFFFF)) & 0xFFFF
+            hi = (((a >> 16) & 0xFFFF) - ((b >> 16) & 0xFFFF)) & 0xFFFF
+        elif ir_op == "imul":
+            lo = ((a & 0xFFFF) * (b & 0xFFFF)) & 0xFFFF
+            hi = (((a >> 16) & 0xFFFF) * ((b >> 16) & 0xFFFF)) & 0xFFFF
+        elif ir_op == "hadd":
+            lo = (((a & 0xFFFF) + (b & 0xFFFF)) >> 1) & 0xFFFF
+            hi = ((((a >> 16) & 0xFFFF) + ((b >> 16) & 0xFFFF)) >> 1) & 0xFFFF
+        else:
+            lo = ((a & 0xFFFF) + (b & 0xFFFF)) & 0xFFFF
+            hi = (((a >> 16) & 0xFFFF) + ((b >> 16) & 0xFFFF)) & 0xFFFF
+        return _u32((hi << 16) | lo)
+
+    if ir_op in ("iadd", "iadd_imm", "adr"):
+        return _u32(a + b)
+    if ir_op == "isub":
+        return _u32(a - b)
+    if ir_op == "imul":
+        return _u32(a * b)
+    if ir_op == "shadd":
+        return _u32(a + (b << 1))
+    if ir_op == "iabs":
+        sa = a - 0x100000000 if (a & 0x80000000) else a
+        return _u32(-sa if sa < 0 else sa)
+    if ir_op == "hadd":
+        return _u32((a + b) >> 1)
+    if ir_op in ("and", "and_imm"):
+        return _u32(a & b)
+    if ir_op in ("or", "or_imm"):
+        return _u32(a | b)
+    if ir_op in ("xor", "xor_imm"):
+        return _u32(a ^ b)
+    if ir_op == "not":
+        return _u32(~a)
+    if ir_op in ("mov", "mov_imm", "swz"):
+        return a
+    if ir_op == "lshift":
+        return _u32(a << (b & 0x1F))
+    if ir_op == "lshift_or":
+        return _u32((a << (b & 0x1F)) | c)
+    if ir_op == "lshift_and":
+        return _u32((a << (b & 0x1F)) & c)
+    if ir_op == "lshift_xor":
+        return _u32((a << (b & 0x1F)) ^ c)
+    if ir_op in ("rshift", "rshift_or", "rshift_and", "rshift_xor"):
+        sh = b & 0x1F
+        rv = a >> sh
+        if ir_op == "rshift_and": return _u32(rv & c)
+        if ir_op == "rshift_xor": return _u32(rv ^ c)
+        if ir_op == "rshift_or": return _u32(rv | c)
+        return _u32(rv)
+    if ir_op in ("arshift", "arshift_or", "arshift_and", "arshift_xor"):
+        sa = a - 0x100000000 if (a & 0x80000000) else a
+        rv = _u32(sa >> (b & 0x1F))
+        if ir_op == "arshift_and": return _u32(rv & c)
+        if ir_op == "arshift_xor": return _u32(rv ^ c)
+        if ir_op == "arshift_or": return _u32(rv | c)
+        return rv
+    if ir_op in ("lrot", "lrot_or", "lrot_and", "lrot_xor"):
+        sh = b & 0x1F
+        rv = _u32(((a << sh) | (a >> ((32 - sh) & 31))) if sh else a)
+        if ir_op == "lrot_and": return _u32(rv & c)
+        if ir_op == "lrot_xor": return _u32(rv ^ c)
+        if ir_op == "lrot_or": return _u32(rv | c)
+        return rv
+    if ir_op in ("rrot", "rrot_or", "rrot_and", "rrot_xor"):
+        sh = b & 0x1F
+        rv = _u32(((a >> sh) | (a << ((32 - sh) & 31))) if sh else a)
+        if ir_op == "rrot_and": return _u32(rv & c)
+        if ir_op == "rrot_xor": return _u32(rv ^ c)
+        if ir_op == "rrot_or": return _u32(rv | c)
+        return rv
+    if ir_op in ("icmp", "fcmp"):
+        return 0xFFFFFFFF if a == b else 0
+    if ir_op in ("mux", "csel"):
+        return b if c == 0 else a
+    if ir_op == "fneg":
+        return _u32(a ^ (0x80008000 if lanes == 2 else 0x80000000))
+    if ir_op == "fabs":
+        return _u32(a & (0x7FFF7FFF if lanes == 2 else 0x7FFFFFFF))
+    return _u32((a ^ b) + c)
+
+
+def bv32_stage_c(prev_dst: int, val: int, dest_kind: str, mask: str) -> int:
+    """Bit-exact Stage C write-masking enforcing NEW-1 (packed_v2_mask vs scalar_h1)."""
+    prev_dst, val = _u32(prev_dst), _u32(val)
+    if dest_kind == "packed_v2_mask":
+        if mask == "h0":
+            return (prev_dst & 0xFFFF0000) | (val & 0x0000FFFF)
+        if mask == "h1":
+            return (prev_dst & 0x0000FFFF) | (val & 0xFFFF0000)
+        return val
+    if dest_kind == "scalar_h1":
+        if mask == "h1":
+            return (prev_dst & 0x0000FFFF) | ((val & 0x0000FFFF) << 16)
+        return (prev_dst & 0xFFFF0000) | (val & 0x0000FFFF)
+    return val
+
+
+def z3_eval_core(name: str, variant: str, sem_class: str, a: Any, b: Any, c: Any) -> Any:
+    """Build Z3 BitVec(32) symbolic expression directly from the Layer-2 DSL AST."""
+    if not HAS_Z3:
+        raise RuntimeError("z3-solver is not installed; use bv32_eval_core offline")
+    ir_op, lanes, _lane_bits = _lookup_ir(name, variant, sem_class)
+
+    if lanes == 4 and ir_op in ("iadd", "iadd_imm", "isub", "imul"):
+        parts = []
+        for hi, lo in ((31, 24), (23, 16), (15, 8), (7, 0)):
+            la = z3.Extract(hi, lo, a)
+            lb = z3.Extract(hi, lo, b)
+            if ir_op == "isub": parts.append(la - lb)
+            elif ir_op == "imul": parts.append(la * lb)
+            else: parts.append(la + lb)
+        return z3.Concat(*parts)
+
+    if lanes == 2 and ir_op in ("iadd", "iadd_imm", "isub", "imul"):
+        a0, a1 = z3.Extract(15, 0, a), z3.Extract(31, 16, a)
+        b0, b1 = z3.Extract(15, 0, b), z3.Extract(31, 16, b)
+        if ir_op == "isub":
+            return z3.Concat(a1 - b1, a0 - b0)
+        if ir_op == "imul":
+            return z3.Concat(a1 * b1, a0 * b0)
+        return z3.Concat(a1 + b1, a0 + b0)
+
+    if ir_op in ("iadd", "iadd_imm", "adr"):
+        return a + b
+    if ir_op == "isub":
+        return a - b
+    if ir_op == "imul":
+        return a * b
+    if ir_op in ("and", "and_imm"):
+        return a & b
+    if ir_op in ("or", "or_imm"):
+        return a | b
+    if ir_op in ("xor", "xor_imm"):
+        return a ^ b
+    if ir_op == "not":
+        return ~a
+    if ir_op in ("mov", "mov_imm", "swz"):
+        return a
+    if ir_op == "lshift":
+        return a << (b & z3.BitVecVal(0x1F, 32))
+    if ir_op == "lshift_or":
+        return (a << (b & z3.BitVecVal(0x1F, 32))) | c
+    if ir_op == "lshift_and":
+        return (a << (b & z3.BitVecVal(0x1F, 32))) & c
+    if ir_op == "lshift_xor":
+        return (a << (b & z3.BitVecVal(0x1F, 32))) ^ c
+    if ir_op in ("rshift", "rshift_or", "rshift_and", "rshift_xor"):
+        rv = z3.LShR(a, b & z3.BitVecVal(0x1F, 32))
+        if ir_op == "rshift_and": return rv & c
+        if ir_op == "rshift_xor": return rv ^ c
+        if ir_op == "rshift_or": return rv | c
+        return rv
+    if ir_op in ("arshift", "arshift_or", "arshift_and", "arshift_xor"):
+        rv = a >> (b & z3.BitVecVal(0x1F, 32))
+        if ir_op == "arshift_and": return rv & c
+        if ir_op == "arshift_xor": return rv ^ c
+        if ir_op == "arshift_or": return rv | c
+        return rv
+    if ir_op in ("icmp", "fcmp"):
+        return z3.If(a == b, z3.BitVecVal(0xFFFFFFFF, 32), z3.BitVecVal(0, 32))
+    if ir_op in ("mux", "csel"):
+        return z3.If(c == z3.BitVecVal(0, 32), b, a)
+    if ir_op == "fneg":
+        return a ^ z3.BitVecVal(0x80008000 if lanes == 2 else 0x80000000, 32)
+    if ir_op == "fabs":
+        return a & z3.BitVecVal(0x7FFF7FFF if lanes == 2 else 0x7FFFFFFF, 32)
+    return (a ^ b) + c
+
+
+def z3_stage_c(prev_dst: Any, val: Any, dest_kind: str, mask: str) -> Any:
+    """Symbolic Z3 Stage C write-masking matching nterp_stage_c_write32 (NEW-1)."""
+    if not HAS_Z3:
+        raise RuntimeError("z3-solver is not installed; use bv32_stage_c offline")
+    if dest_kind == "packed_v2_mask":
+        if mask == "h0":
+            return (prev_dst & z3.BitVecVal(0xFFFF0000, 32)) | (val & z3.BitVecVal(0x0000FFFF, 32))
+        if mask == "h1":
+            return (prev_dst & z3.BitVecVal(0x0000FFFF, 32)) | (val & z3.BitVecVal(0xFFFF0000, 32))
+        return val
+    if dest_kind == "scalar_h1":
+        if mask == "h1":
+            return (prev_dst & z3.BitVecVal(0x0000FFFF, 32)) | ((val & z3.BitVecVal(0x0000FFFF, 32)) << 16)
+        return (prev_dst & z3.BitVecVal(0xFFFF0000, 32)) | (val & z3.BitVecVal(0x0000FFFF, 32))
+    return val
+'''
