@@ -26,6 +26,7 @@ extern void ukshim_vfs_notify_fd_closed(int fd) __attribute__((weak));
 extern void ukshim_vfs_notify_fd_dup(int oldfd, int newfd) __attribute__((weak));
 extern int kbase_ko_dmabuf_ioctl(int fd, unsigned long req, void *arg);
 extern void kbase_ko_install_sigsegv_handler(void);
+extern bool ukshim_phys_is_in_slab(const void *host_va);
 
 struct kbase_fd_ref {
 	struct kbase_ko_context *ctx;
@@ -296,8 +297,11 @@ int dup3(int oldfd, int newfd, int flags)
 	if (!real_dup3)
 		real_dup3 = (int (*)(int, int, int))dlsym(RTLD_NEXT, "dup3");
 	int r = real_dup3 ? real_dup3(oldfd, newfd, flags) : -1;
-	if (r >= 0 && oldfd != r && ukshim_vfs_notify_fd_dup)
-		ukshim_vfs_notify_fd_dup(oldfd, r);
+	if (r >= 0 && oldfd != r) {
+		kbase_ko_sync_file_notify_dup(oldfd, r);
+		if (ukshim_vfs_notify_fd_dup)
+			ukshim_vfs_notify_fd_dup(oldfd, r);
+	}
 	return r;
 }
 
@@ -318,8 +322,11 @@ int fcntl(int fd, int cmd, ...)
 	if (!real_fcntl)
 		real_fcntl = (int (*)(int, int, ...))dlsym(RTLD_NEXT, "fcntl");
 	int r = real_fcntl(fd, cmd, arg);
-	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0 && ukshim_vfs_notify_fd_dup)
-		ukshim_vfs_notify_fd_dup(fd, r);
+	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0) {
+		kbase_ko_sync_file_notify_dup(fd, r);
+		if (ukshim_vfs_notify_fd_dup)
+			ukshim_vfs_notify_fd_dup(fd, r);
+	}
 	return r;
 }
 
@@ -342,8 +349,11 @@ int fcntl64(int fd, int cmd, ...)
 	if (!real_fcntl64)
 		real_fcntl64 = (int (*)(int, int, ...))dlsym(RTLD_NEXT, "fcntl");
 	int r = real_fcntl64(fd, cmd, arg);
-	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0 && ukshim_vfs_notify_fd_dup)
-		ukshim_vfs_notify_fd_dup(fd, r);
+	if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0) {
+		kbase_ko_sync_file_notify_dup(fd, r);
+		if (ukshim_vfs_notify_fd_dup)
+			ukshim_vfs_notify_fd_dup(fd, r);
+	}
 	return r;
 }
 
@@ -438,6 +448,8 @@ int munmap(void *addr, size_t length)
 		}
 	}
 	pthread_mutex_unlock(&g_preload_lock);
+	if (ukshim_phys_is_in_slab(addr))
+		return 0;
 	static int (*real_munmap)(void *, size_t) = NULL;
 	if (!real_munmap)
 		real_munmap = (int (*)(void *, size_t))dlsym(RTLD_NEXT, "munmap");

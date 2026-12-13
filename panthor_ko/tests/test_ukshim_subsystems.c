@@ -199,11 +199,41 @@ static int test_gem_memfd_and_csffw_a13(void)
 	return 0;
 }
 
+static int test_phys_arena_v58_slab_and_alignment(void)
+{
+	/* Verify ukshim_phys_is_in_slab() distinguishes slab pages from stack/heap,
+	 * and that 1 GiB sparse slab handles >256 MiB cumulative allocations and
+	 * non-power-of-two allocations (e.g. 733 pages) without over-aligning. */
+	uint64_t gpa1 = 0, gpa2 = 0, gpa3 = 0;
+	void *p1 = ukshim_phys_alloc_pages(16254, &gpa1);
+	void *p2 = ukshim_phys_alloc_pages(15572, &gpa2);
+	void *p3 = ukshim_phys_alloc_pages(733, &gpa3);
+	CHECK(p1 != NULL && p2 != NULL && p3 != NULL);
+	CHECK(ukshim_phys_is_in_slab(p1));
+	CHECK(ukshim_phys_is_in_slab(p3));
+	int stack_var = 0;
+	CHECK(!ukshim_phys_is_in_slab(&stack_var));
+	CHECK(!ukshim_phys_is_in_slab(NULL));
+
+	/* Verify LPAE 2 MiB block alignment (512 pages) is still preserved. */
+	uint64_t gpa_2m = 0;
+	void *p_2m = ukshim_phys_alloc_pages(512, &gpa_2m);
+	CHECK(p_2m != NULL);
+	CHECK((gpa_2m & ((512ULL << 12) - 1ULL)) == 0);
+
+	ukshim_phys_free_pages(p_2m, 512);
+	ukshim_phys_free_pages(p3, 733);
+	ukshim_phys_free_pages(p2, 15572);
+	ukshim_phys_free_pages(p1, 16254);
+	return 0;
+}
+
 int main(void)
 {
 	CHECK(test_xarray() == 0);
 	CHECK(test_dma_fence_and_sched() == 0);
 	CHECK(test_gem_memfd_and_csffw_a13() == 0);
+	CHECK(test_phys_arena_v58_slab_and_alignment() == 0);
 	printf("test_ukshim_subsystems: PASS (xarray, dma_fence, drm_sched, gem_memfd, csffw_A13)\n");
 	return 0;
 }

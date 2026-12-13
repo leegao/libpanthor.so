@@ -429,7 +429,15 @@ static void format_drm_ioctl_params(unsigned int nr, const void *arg, char *buf,
 	}
 	case PANTHOR_IOCTL_NR_VM_BIND: {
 		const struct drm_panthor_vm_bind *vb = (const struct drm_panthor_vm_bind *)arg;
-		snprintf(buf, cap, "vm_id=%u flags=0x%x ops=%u", vb->vm_id, vb->flags, vb->ops.count);
+		if (vb->ops.count > 0 && vb->ops.array) {
+			const struct drm_panthor_vm_bind_op *op0 =
+				(const struct drm_panthor_vm_bind_op *)(uintptr_t)vb->ops.array;
+			snprintf(buf, cap, "vm_id=%u flags=0x%x ops=%u op0=(flags=0x%x bo=%u va=0x%llx sz=0x%llx)",
+				 vb->vm_id, vb->flags, vb->ops.count, op0->flags, op0->bo_handle,
+				 (unsigned long long)op0->va, (unsigned long long)op0->size);
+		} else {
+			snprintf(buf, cap, "vm_id=%u flags=0x%x ops=%u", vb->vm_id, vb->flags, vb->ops.count);
+		}
 		break;
 	}
 	case PANTHOR_IOCTL_NR_BO_CREATE: {

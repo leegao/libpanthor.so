@@ -206,6 +206,29 @@ DEFAULT_CASES: List[str] = [
 ]
 
 
+
+# Wave-6 (Checkpoint v58): Extended Compute, Shared Memory, Subgroup Barriers/Arithmetic,
+# Image Clearing, Renderpass Strip, and Dynamic Rendering Point List (16 cases).
+WAVE6_CASES: List[str] = [
+    "dEQP-VK.subgroups.basic.compute.subgroupmemorybarrier",
+    "dEQP-VK.subgroups.basic.compute.subgroupmemorybarrierbuffer",
+    "dEQP-VK.subgroups.basic.compute.subgroupmemorybarriershared",
+    "dEQP-VK.subgroups.arithmetic.compute.subgroupadd_uint",
+    "dEQP-VK.subgroups.arithmetic.compute.subgroupmin_int",
+    "dEQP-VK.compute.pipeline.basic.ubo_to_ssbo_single_invocation",
+    "dEQP-VK.compute.pipeline.basic.copy_ssbo_single_invocation",
+    "dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_invocations",
+    "dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_groups",
+    "dEQP-VK.compute.pipeline.basic.shared_var_single_invocation",
+    "dEQP-VK.compute.pipeline.basic.shared_var_single_group",
+    "dEQP-VK.compute.pipeline.basic.ssbo_local_barrier_single_group",
+    "dEQP-VK.api.image_clearing.core.clear_color_image.2d.optimal.single_layer.r8g8b8a8_unorm",
+    "dEQP-VK.api.image_clearing.core.clear_color_image.2d.linear.single_layer.r8g8b8a8_unorm",
+    "dEQP-VK.draw.renderpass.simple_draw.simple_draw_triangle_strip",
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.point_list.1",
+]
+
+
 def build_icd_env(
     icd: str,
     repo_root: Path,
@@ -371,7 +394,9 @@ def main() -> int:
     parser.add_argument("--log-level", default="error", help="MALI_EMU_LOG_LEVEL (default: error).")
     parser.add_argument("--cases-file", type=Path, default=None, help="Optional newline-separated cases file.")
     parser.add_argument("--case", action="append", default=[], help="Specific case(s) to run.")
-    parser.add_argument("--filter", default="", help="Optional substring filter on DEFAULT_CASES.")
+    parser.add_argument("--wave6", action="store_true", help="Run the 16-case Wave-6 expansion suite.")
+    parser.add_argument("--all-waves", action="store_true", help="Run Wave-1..5 (160) + Wave-6 (16) = 176 cases.")
+    parser.add_argument("--filter", default="", help="Optional substring filter on selected cases.")
     parser.add_argument("--out-json", type=Path, default=None, help="Write full JSON report here.")
     args = parser.parse_args()
 
@@ -400,7 +425,12 @@ def main() -> int:
             if ln.strip() and not ln.startswith("#")
         ]
     else:
-        cases = DEFAULT_CASES
+        if args.all_waves:
+            cases = DEFAULT_CASES + WAVE6_CASES
+        elif args.wave6:
+            cases = WAVE6_CASES
+        else:
+            cases = DEFAULT_CASES
         if args.filter:
             cases = [c for c in cases if args.filter in c]
 

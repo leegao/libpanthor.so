@@ -15,7 +15,7 @@
  *  2. An external mapping table for memfd-backed GEM BOs whose host VA lives
  *     outside the slab arena, assigned non-overlapping GPAs above the slab.
  */
-#define SLAB_ARENA_BYTES (256ULL * 1024ULL * 1024ULL)
+#define SLAB_ARENA_BYTES (1024ULL * 1024ULL * 1024ULL)
 #define SLAB_ARENA_PAGES (SLAB_ARENA_BYTES >> UKSHIM_PAGE_SHIFT)
 #define MAX_EXT_REGIONS  4096
 
@@ -99,25 +99,42 @@ void *ukshim_phys_alloc_pages(size_t nr_pages, uint64_t *out_gpa)
 		return NULL;
 	}
 
-	/* Align multi-page allocations to power-of-two page boundary for LPAE. */
+	/* Align power-of-two LPAE block allocations (up to 2 MiB) to their natural boundary. */
 	size_t align = 1;
-	while (align < nr_pages)
-		align <<= 1;
+	if (nr_pages > 1 && nr_pages <= 512 && (nr_pages & (nr_pages - 1)) == 0)
+		align = nr_pages;
 
 	size_t found = SLAB_ARENA_PAGES;
-	for (size_t i = 0; i + nr_pages <= SLAB_ARENA_PAGES; i += align) {
-		bool ok = true;
-		for (size_t j = 0; j < nr_pages; j++) {
-			if (bitmap_test(i + j)) {
-				ok = false;
+	if (nr_pages == 1) {
+		for (size_t byte_idx = 0; byte_idx < sizeof(g_slab_bitmap); byte_idx++) {
+			if (g_slab_bitmap[byte_idx] == 0xFFU)
+				continue;
+			for (size_t bit = 0; bit < 8; bit++) {
+				if ((g_slab_bitmap[byte_idx] & (1U << bit)) == 0) {
+					size_t idx = (byte_idx << 3) | bit;
+					bitmap_set(idx);
+					found = idx;
+					break;
+				}
+			}
+			if (found != SLAB_ARENA_PAGES)
+				break;
+		}
+	} else {
+		for (size_t i = 0; i + nr_pages <= SLAB_ARENA_PAGES; i += align) {
+			bool ok = true;
+			for (size_t j = 0; j < nr_pages; j++) {
+				if (bitmap_test(i + j)) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok) {
+				for (size_t j = 0; j < nr_pages; j++)
+					bitmap_set(i + j);
+				found = i;
 				break;
 			}
-		}
-		if (ok) {
-			for (size_t j = 0; j < nr_pages; j++)
-				bitmap_set(i + j);
-			found = i;
-			break;
 		}
 	}
 
@@ -255,4 +272,17 @@ int ukshim_phys_arena_get_slab_fd(uint64_t gpa, off_t *out_offset)
 	if (out_offset)
 		*out_offset = (off_t)(gpa - UKSHIM_GPA_BASE);
 	return g_slab_fd;
+}
+
+bool ukshim_phys_is_in_slab(const void *host_va)
+{
+	if (!host_va)
+		return false;
+	uintptr_t addr = (uintptr_t)host_va;
+	pthread_mutex_lock(&g_arena_lock);
+	bool in_slab = (g_slab_base != NULL &&
+			addr >= (uintptr_t)g_slab_base &&
+			addr < (uintptr_t)g_slab_base + SLAB_ARENA_BYTES);
+	pthread_mutex_unlock(&g_arena_lock);
+	return in_slab;
 }

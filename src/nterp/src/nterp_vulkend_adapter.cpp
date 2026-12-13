@@ -1416,14 +1416,48 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
     if (warps_per_wg <= 1u || !has_barrier) {
         const uint32_t wg_warps = std::min<uint32_t>(warps_per_wg, kNterpMaxWorkgroupWarps);
         NterpWarpState warp{};
+        warp.init(arch, warp_width);
+        warp.specials.resource_table_pointer = dispatch->srt_va;
+        warp.specials.workgroup_local_pointer = wls_base_va;
+        warp.specials.thread_local_pointer = tls_base_va;
+        if (dispatch->fau_words && dispatch->fau_word_count > 0) {
+            uint32_t copy_n = std::min<uint32_t>(dispatch->fau_word_count, kNterpFauWords);
+            std::memcpy(warp.fau_uniforms, dispatch->fau_words, copy_n * sizeof(uint32_t));
+        }
+        NterpReconvStack reconv{};
+        NterpScoreboard sb{};
         for (uint32_t wz = 0; wz < wgz; ++wz) {
             for (uint32_t wy = 0; wy < wgy; ++wy) {
                 for (uint32_t wx = 0; wx < wgx; ++wx) {
                     for (uint32_t widx = 0; widx < wg_warps; ++widx) {
-                        init_compute_warp(warp, dispatch, arch, warp_width,
-                                          wls_base_va, tls_base_va, wx, wy, wz, lsx, lsy, lsz, widx);
-                        NterpReconvStack reconv{};
-                        NterpScoreboard sb{};
+                        warp.pc = 0;
+                        warp.discard_mask = 0;
+                        warp.scoreboard_pending = 0;
+                        std::memset(warp.gpr, 0, static_cast<size_t>(warp_width) * sizeof(warp.gpr[0]));
+                        const uint32_t lane_base = widx * warp_width;
+                        uint32_t active_mask = 0;
+                        for (uint8_t l = 0; l < warp_width; ++l) {
+                            uint32_t lid = lane_base + l;
+                            if (lid >= total_local) break;
+                            active_mask |= (1u << l);
+                            uint32_t lx = lid % lsx;
+                            uint32_t ly = (lid / lsx) % lsy;
+                            uint32_t lz = lid / (lsx * lsy);
+                            warp.gpr[l][55] = ((ly & 0xFFFFu) << 16) | (lx & 0xFFFFu);
+                            warp.gpr[l][56] = lz & 0xFFFFu;
+                            warp.gpr[l][57] = wx;
+                            warp.gpr[l][58] = wy;
+                            warp.gpr[l][59] = wz;
+                            warp.gpr[l][60] = wx * lsx + lx;
+                            warp.gpr[l][61] = wy * lsy + ly;
+                            warp.gpr[l][62] = wz * lsz + lz;
+                            for (uint32_t s = 0; s < dispatch->ssbo_count && s < 4u; ++s) {
+                                warp.gpr[l][s * 2u] = static_cast<uint32_t>(dispatch->ssbo_vas[s] & 0xFFFFFFFFULL);
+                                warp.gpr[l][s * 2u + 1u] = static_cast<uint32_t>(dispatch->ssbo_vas[s] >> 32);
+                            }
+                        }
+                        warp.active_mask = active_mask;
+                        reconv.reset();
                         sb.reset(sb_seed);
 
                         uint32_t step = 0;
@@ -1608,7 +1642,7 @@ int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dis
         tl_srt_va = dispatch->srt_va;
     }
     NterpReconvStack reconv{};
-    NterpScoreboard sb{};
+    static thread_local NterpScoreboard sb{};
     sb.reset(resolve_scoreboard_seed(scoreboard_fuzz_seed));
 
     constexpr uint32_t kMaxSteps = 524288u;

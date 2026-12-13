@@ -21,6 +21,7 @@ void ukshim_phys_free_pages(void *va, size_t nr_pages);
 #include <sys/stat.h>
 #include <signal.h>
 #include <ucontext.h>
+#include <execinfo.h>
 
 static uint64_t g_kbase_doorbell_count = 0;
 
@@ -1593,6 +1594,9 @@ static void kbase_ko_sigsegv_handler(int sig, siginfo_t *si, void *ucontext)
 				fv ? fv->vm_pgoff : 0UL, fv ? fv->vm_flags : 0UL,
 				fv ? (const void *)fv->vm_ops : NULL,
 				(fv && fv->vm_ops) ? (const void *)fv->vm_ops->fault : NULL);
+			void *bt[16];
+			int nbt = backtrace(bt, 16);
+			backtrace_symbols_fd(bt, nbt, 2);
 		}
 	}
 

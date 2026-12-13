@@ -45,6 +45,7 @@ void    *ukshim_phys_to_virt(uint64_t gpa);
 
 /* Returns the backing memfd and byte offset for a slab GPA, or -1 if unavailable. */
 int ukshim_phys_arena_get_slab_fd(uint64_t gpa, off_t *out_offset);
+bool ukshim_phys_is_in_slab(const void *host_va);
 
 #ifdef __cplusplus
 }

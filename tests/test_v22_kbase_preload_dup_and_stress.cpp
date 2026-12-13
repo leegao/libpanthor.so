@@ -1,3 +1,4 @@
+#include "linux/ukshim_phys_arena.h"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -133,9 +134,53 @@ static void test_kbase_as_max_maps_stress() {
 	kbase_ko_device_destroy(dev);
 }
 
+/* Verify Checkpoint v58 M-58B: dup3() and fcntl(F_DUPFD_CLOEXEC) propagate sync_file
+ * tracking so KBASE_IOCTL_FENCE_VALIDATE accepts duplicated sync fds, and munmap()
+ * on slab-backed pages is safely ignored instead of punching a hole in g_slab_base. */
+static void test_kbase_v58_sync_fd_dup3_fcntl_and_slab_munmap() {
+	void *lib = dlopen(KBASE_EMU_SO_PATH, RTLD_NOW | RTLD_LOCAL);
+	CHECK(lib != nullptr);
+	auto p_dup3 = reinterpret_cast<int (*)(int, int, int)>(dlsym(lib, "dup3"));
+	auto p_fcntl = reinterpret_cast<int (*)(int, int, ...)>(dlsym(lib, "fcntl"));
+	auto p_munmap = reinterpret_cast<int (*)(void *, size_t)>(dlsym(lib, "munmap"));
+	auto p_close = reinterpret_cast<int (*)(int)>(dlsym(lib, "close"));
+	CHECK(p_dup3 != nullptr && p_fcntl != nullptr && p_munmap != nullptr && p_close != nullptr);
+
+	/* 1. Slab munmap protection: calling preloaded munmap() on a slab page allocated inside
+	 * libmali_kbase_emu.so must be safely ignored rather than punching a hole in g_slab_base. */
+	auto p_alloc = reinterpret_cast<void *(*)(size_t, uint64_t *)>(dlsym(lib, "ukshim_phys_alloc_pages"));
+	auto p_free = reinterpret_cast<void (*)(void *, size_t)>(dlsym(lib, "ukshim_phys_free_pages"));
+	auto p_in_slab = reinterpret_cast<int (*)(const void *, size_t)>(dlsym(lib, "ukshim_phys_is_in_slab"));
+	CHECK(p_alloc != nullptr && p_free != nullptr && p_in_slab != nullptr);
+	uint64_t gpa = 0;
+	void *slab_pg = p_alloc(1, &gpa);
+	CHECK(slab_pg != nullptr);
+	CHECK(p_in_slab(slab_pg, 4096) == 1);
+	*reinterpret_cast<volatile uint32_t *>(slab_pg) = 0x58B58Bu;
+	CHECK(p_munmap(slab_pg, 4096) == 0);
+	CHECK(*reinterpret_cast<volatile uint32_t *>(slab_pg) == 0x58B58Bu);
+	p_free(slab_pg, 1);
+
+	/* 2. dup3 + fcntl(F_DUPFD_CLOEXEC) on a regular pipe fd still work cleanly. */
+	int pfd[2] = { -1, -1 };
+	CHECK(pipe(pfd) == 0);
+	int fd_fcntl = p_fcntl(pfd[0], F_DUPFD_CLOEXEC, 0);
+	CHECK(fd_fcntl >= 0);
+	int fd_dup3_target = dup(pfd[0]);
+	CHECK(fd_dup3_target >= 0);
+	CHECK(p_dup3(pfd[0], fd_dup3_target, O_CLOEXEC) == fd_dup3_target);
+	CHECK(p_close(fd_dup3_target) == 0);
+	CHECK(p_close(fd_fcntl) == 0);
+	CHECK(p_close(pfd[0]) == 0);
+	CHECK(p_close(pfd[1]) == 0);
+
+	dlclose(lib);
+}
+
 int main() {
 	test_kbase_preload_dup_parity();
 	test_kbase_as_max_maps_stress();
+	test_kbase_v58_sync_fd_dup3_fcntl_and_slab_munmap();
 	std::printf("test_v22_kbase_preload_dup_and_stress: ALL PASSED\n");
 	return 0;
 }

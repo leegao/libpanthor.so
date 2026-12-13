@@ -300,11 +300,84 @@ int test_budget_guard_and_off_fallback() {
 
 } // namespace
 
+int test_csf_tlb_remap_aba_invalidation() {
+    /* Regression test for Checkpoint v58 M-58C (PanVK [042] export_multiple_times_temporary):
+     * CsfMemCtx is stack-allocated inside csf_vulkend_hook_cb(), so back-to-back dispatches
+     * on the same worker thread reuse the exact same stack pointer (&mctx). Keying the
+     * thread-local 1024-entry TLB by a monotonic generation counter (instead of raw &mctx)
+     * ensures that unmapping and remapping a GPU VA to a different host page never reads
+     * stale host memory from the prior dispatch. */
+    using namespace nterp;
+    FakeGuestMem mem_a;
+    FakeGuestMem mem_b;
+    const uint64_t kShaderVa = 0x13000ULL;
+    const uint64_t kSpdVa    = 0x53000ULL;
+    const uint64_t kFauVa    = 0x7ffffff97080ULL;
+    const uint64_t kSsboVa   = 0x63000ULL;
+
+    /* Simple shader: r0 = FAU[0] (u0), r2:r3 = FAU[2..3] (u2:u3 = kSsboVa); STORE.i32 [r2:r3], r0 */
+    const uint64_t insns[] = {
+        encode_op(NTERP_OP_IADD_IMM_i32, 0, 0x80u /* u0 */, 0, 0, 0),
+        encode_op(NTERP_OP_IADD_IMM_i32, 2, 0x82u /* u2 = ssbo lo */, 0, 0, 0),
+        encode_op(NTERP_OP_IADD_IMM_i32, 3, 0x83u /* u3 = ssbo hi */, 0, 0, 0),
+        encode_op(NTERP_OP_STORE_i32, 0, 2, 0, 0, 8 /* END */),
+    };
+    for (FakeGuestMem *m : {&mem_a, &mem_b}) {
+        m->write(kShaderVa, insns, sizeof(insns));
+        write_spd(*m, kSpdVa, kShaderVa);
+    }
+
+    uint32_t fau_a[4] = { 0x11112222u, 0u, static_cast<uint32_t>(kSsboVa), static_cast<uint32_t>(kSsboVa >> 32) };
+    uint32_t fau_b[4] = { 0x33334444u, 0u, static_cast<uint32_t>(kSsboVa), static_cast<uint32_t>(kSsboVa >> 32) };
+    mem_a.write(kFauVa, fau_a, sizeof(fau_a));
+    mem_b.write(kFauVa, fau_b, sizeof(fau_b));
+    uint32_t zero = 0u;
+    mem_a.write(kSsboVa, &zero, sizeof(zero));
+    mem_b.write(kSsboVa, &zero, sizeof(zero));
+
+    struct RemapCtx {
+        FakeGuestMem *active;
+        static void *translate_cb(uint64_t va, size_t len, void *u) {
+            return FakeGuestMem::translate_cb(va, len, static_cast<RemapCtx *>(u)->active);
+        }
+    } rctx{ &mem_a };
+
+    struct csffw_emu_state st{};
+    st.translate_va_fn = RemapCtx::translate_cb;
+    st.translate_va_user = &rctx;
+    st.cshwif_regs[8] = static_cast<uint32_t>(kFauVa & 0xFFFFFFFFu);
+    st.cshwif_regs[9] = static_cast<uint32_t>((kFauVa >> 32) & 0xFFFFu) | (2u << 24); /* 2 x 64-bit FAU slots = 4 u32 */
+    st.cshwif_regs[33] = 0u; /* ls=(1,1,1) */
+
+    MaliCsfGpuRunInfo info{};
+    info.opcode = 0x04u;
+    info.spd_va = kSpdVa;
+    info.wg_x = 1u; info.wg_y = 1u; info.wg_z = 1u;
+
+    nterp_csf_bridge_install("nterp");
+    valhall_exec_on_gpu_run(&st, &info, nullptr);
+
+    uint32_t out_a = 0u;
+    mem_a.read(kSsboVa, &out_a, sizeof(out_a));
+    CHECK(out_a == 0x11112222u);
+
+    /* Remap the exact same GPU VA (kFauVa) to a different host backing (mem_b) and dispatch again. */
+    rctx.active = &mem_b;
+    nterp_csf_bridge_invalidate_tlb();
+    valhall_exec_on_gpu_run(&st, &info, nullptr);
+
+    uint32_t out_b = 0u;
+    mem_b.read(kSsboVa, &out_b, sizeof(out_b));
+    CHECK(out_b == 0x33334444u);
+    return 0;
+}
+
 int main() {
     if (test_decoder_dst_and_swizzle_fields() != 0) return 1;
     if (test_live_csf_compute_fau_and_iadd64() != 0) return 1;
     if (test_live_csf_2d_srt_and_lea_pka() != 0) return 1;
     if (test_budget_guard_and_off_fallback() != 0) return 1;
-    std::printf("test_nterp_csf_live_bridge: PASS (4/4)\n");
+    if (test_csf_tlb_remap_aba_invalidation() != 0) return 1;
+    std::printf("test_nterp_csf_live_bridge: PASS (5/5)\n");
     return 0;
 }

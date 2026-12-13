@@ -354,7 +354,7 @@ void kbase_ko_kbdev_get_hw_mask_counts(void *kbdev_opaque,
 }
 
 /* Userspace backing ops for unmodified upstream mali_kbase_mem_pool.c & mali_kbase_mem_pool_group.c */
-#define KBASE_KO_MAX_TRACKED_PAGES 65536U
+#define KBASE_KO_MAX_TRACKED_PAGES 262144U
 static struct page *g_tracked_pages[KBASE_KO_MAX_TRACKED_PAGES];
 static pthread_mutex_t g_page_tbl_lock = PTHREAD_MUTEX_INITIALIZER;
 

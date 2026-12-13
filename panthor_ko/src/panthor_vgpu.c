@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+extern void nterp_csf_bridge_invalidate_tlb(void) __attribute__((weak));
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -670,6 +671,8 @@ static void vgpu_mmu_as_notify(void *ctx, uint32_t as_nr,
 		vgpu->stats.as_updates++;
 	else if (op == PANTHOR_MMU_AS_FLUSH_PT || op == PANTHOR_MMU_AS_FLUSH_MEM)
 		vgpu->stats.as_flushes++;
+	if (nterp_csf_bridge_invalidate_tlb)
+		nterp_csf_bridge_invalidate_tlb();
 	emit_equiv(vgpu, MALI_EQ_AS_UPDATE, as_nr, (uint64_t)op,
 		   transtab, transcfg, lockaddr);
 	(void)memattr;

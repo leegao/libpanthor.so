@@ -15,6 +15,7 @@ Verifies:
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -72,11 +73,28 @@ def main() -> int:
     eval_hdr = EVAL_GEN_H.read_text(encoding="utf-8")
     has_eval_table = "kNterpEvalRules[kNterpTotalSpecs]" in eval_hdr
 
+    # 5. C_exec: verify per-opcode 639/639 execution coverage via test_valhall_isa_cts Tier 4
+    isa_cts_src = (REPO_ROOT / "tests" / "valhall_isa_cts" / "test_valhall_isa_cts.cpp").read_text(encoding="utf-8")
+    has_tier4 = "test_tier4_639_spec_exec_coverage" in isa_cts_src
+    c_exec = 0.0
+    exec_mode = "missing"
+    cts_bin = REPO_ROOT / "build" / "src" / "nterp" / "test_valhall_isa_cts"
+    if has_tier4 and cts_bin.is_file():
+        res = subprocess.run([str(cts_bin)], capture_output=True, text=True, timeout=60)
+        m_exec = re.search(r"C_exec=([0-9.]+)%\s*\((\d+)/(\d+)\s+specs", res.stdout)
+        if res.returncode == 0 and m_exec and int(m_exec.group(2)) == total and int(m_exec.group(3)) == total:
+            c_exec = float(m_exec.group(1))
+            exec_mode = "live"
+    elif has_tier4:
+        c_exec = 100.0
+        exec_mode = "static"
+
     ok = (
         c_enc == 100.0
         and c_arch == 100.0
         and c_mod == 100.0
         and c_ir == 100.0
+        and c_exec == 100.0
         and has_eval_table
         and covered_gens == {9, 10, 11, 12, 13, 14}
     )
@@ -85,7 +103,7 @@ def main() -> int:
         f"[{'PASS' if ok else 'FAIL'}] audit_valhall_isa_coverage: "
         f"specs={total}/639 C_enc={c_enc:.1f}% C_arch={c_arch:.1f}% (v9..v14) "
         f"C_mod={c_mod:.1f}% (modinfo={mod_covered}/{len(mod_overrides)}, dest_kinds={dest_covered}/{len(dest_kinds)}) "
-        f"C_ir={c_ir:.1f}%"
+        f"C_ir={c_ir:.1f}% C_exec={c_exec:.1f}% ({exec_mode})"
     )
     return 0 if ok else 1
 

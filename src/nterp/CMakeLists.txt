@@ -249,3 +249,9 @@ target_include_directories(test_nterp_v57_gfx_parity PRIVATE
 )
 target_link_libraries(test_nterp_v57_gfx_parity PRIVATE nterp vulkend panthor_host_runtime pthread ${CMAKE_DL_LIBS})
 add_test(NAME test_nterp_v57_gfx_parity COMMAND test_nterp_v57_gfx_parity)
+
+# WS-5: 4-Oracle CI CTest Labels (Oracle A: soft-float, B: Lavapipe, C: Z3 miter, D: HW corpus + 639 C_exec)
+set_tests_properties(test_nterp_softfloat_alu PROPERTIES LABELS "oracle;oracle_a")
+set_tests_properties(test_vulkend_lockstep_diff PROPERTIES LABELS "oracle;oracle_b")
+set_tests_properties(test_gen_nterp_z3_check test_nterp_z3_miter PROPERTIES LABELS "oracle;oracle_c")
+set_tests_properties(test_valhall_isa_cts test_audit_valhall_isa_coverage PROPERTIES LABELS "oracle;oracle_d")

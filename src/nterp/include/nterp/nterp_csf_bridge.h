@@ -30,6 +30,7 @@ int nterp_csf_bridge_install(const char *mode);
 void nterp_csf_bridge_uninstall(void);
 void nterp_csf_bridge_get_stats(nterp_csf_bridge_stats_t *out);
 void nterp_csf_bridge_reset_stats(void);
+void nterp_csf_bridge_invalidate_tlb(void);
 
 #ifdef __cplusplus
 }

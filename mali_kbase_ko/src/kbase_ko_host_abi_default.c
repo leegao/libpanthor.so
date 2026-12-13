@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+extern void nterp_csf_bridge_invalidate_tlb(void) __attribute__((weak));
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -226,6 +227,7 @@ static int default_mmu_unmap(void *ctx, void *as_handle, uint64_t gpu_va, size_t
 
 static void default_mmu_flush_tlb(void *ctx, void *as_handle)
 {
+	if (nterp_csf_bridge_invalidate_tlb) nterp_csf_bridge_invalidate_tlb();
 	(void)ctx;
 	(void)as_handle;
 }
