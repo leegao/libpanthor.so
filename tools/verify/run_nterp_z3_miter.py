@@ -34,6 +34,12 @@ ALU_CLASSES = {
     "alu_cube",
 }
 
+EXTENDED_CLASSES = {
+    "atomic",
+    "control_flow",
+    "subgroup",
+}
+
 BOUNDARY_VECTORS = [
     (0x00000000, 0x00000000, 0x00000000, 0xA5A55A5A),
     (0x0000FFFF, 0x00000001, 0x00000001, 0x12345678),
@@ -100,6 +106,85 @@ def run_z3_proof(op: dict, mask: str) -> None:
     res = s.check()
     if res != z3.unsat:
         raise AssertionError(f"Z3 miter SAT (counterexample) for {op['name']}.{op['variant']} mask={mask}: {s.model()}")
+
+
+def run_z3_extended_proof(op: dict) -> int:
+    """Prove symbolic Z3 UNSAT invariants for atomic (12), control_flow (7), and subgroup (4) specs."""
+    z3 = gen.z3
+    sc = op["sem_class"]
+    ir_op = op["ir_op"]
+    proofs = 0
+
+    def prove_unsat(label: str, violation: object) -> None:
+        nonlocal proofs
+        s = z3.Solver()
+        s.add(violation)
+        if s.check() != z3.unsat:
+            raise AssertionError(f"Z3 extended miter SAT for {op['name']}.{op['variant']} ({label}): {s.model()}")
+        proofs += 1
+
+    if sc == "atomic":
+        bits = 64 if "64" in op["variant"] else 32
+        old_v = z3.BitVec("at_old", bits)
+        swap_v = z3.BitVec("at_swap", bits)
+        cmp_v = z3.BitVec("at_cmp", bits)
+        new_m, ret_v = gen.z3_eval_atomic(ir_op, old_v, swap_v, cmp_v, bits)
+        prove_unsat("return_old", ret_v != old_v)
+        if ir_op == "acmpxchg":
+            # Verify sr[0]=swap_val, sr[1]=cmp_val contract on both match and mismatch paths.
+            prove_unsat("match_writes_swap", z3.And(old_v == cmp_v, new_m != swap_v))
+            prove_unsat("mismatch_preserves_old", z3.And(old_v != cmp_v, new_m != old_v))
+        elif ir_op == "axchg":
+            prove_unsat("unconditional_swap", new_m != swap_v)
+        elif ir_op == "atom1":
+            one = z3.BitVecVal(1, bits)
+            prove_unsat("inc_dec_inverse", (new_m - one) != old_v)
+        else:
+            prove_unsat("add_commutativity", new_m != (swap_v + old_v))
+        return proofs
+
+    if sc == "control_flow":
+        pc = z3.BitVec("cf_pc", 32)
+        rel = z3.SignExt(16, z3.BitVec("cf_rel16", 16))
+        cond = z3.BitVec("cf_cond", 32)
+        mask = z3.BitVec("cf_mask", 32)
+        next_pc, next_mask = gen.z3_eval_control_flow(ir_op, pc, rel, cond, mask)
+        if ir_op == "branch":
+            prove_unsat("branch_duality", next_pc != z3.If(cond == z3.BitVecVal(0, 32), pc + z3.BitVecVal(1, 32), pc + rel))
+            prove_unsat("branch_preserves_mask", next_mask != mask)
+        elif ir_op == "jump":
+            prove_unsat("jump_unconditional", next_pc != (pc + rel))
+            prove_unsat("jump_preserves_mask", next_mask != mask)
+        elif ir_op == "discard":
+            # Discard is monotone (never reactivates an inactive lane) and idempotent.
+            prove_unsat("discard_monotone", (next_mask & ~mask) != z3.BitVecVal(0, 32))
+            _, twice_mask = gen.z3_eval_control_flow(ir_op, pc, rel, cond, next_mask)
+            prove_unsat("discard_idempotent", twice_mask != next_mask)
+        else:
+            prove_unsat("cf_noop_pc", next_pc != (pc + z3.BitVecVal(1, 32)))
+            prove_unsat("cf_noop_mask", next_mask != mask)
+        return proofs
+
+    if sc == "subgroup":
+        lanes4 = tuple(z3.BitVec(f"sg_l{i}", 32) for i in range(4))
+        sel = z3.BitVec("sg_sel", 32)
+        c_val = z3.BitVec("sg_c", 32)
+        active = z3.BitVec("sg_active", 32)
+        res = gen.z3_eval_subgroup(op["name"], ir_op, lanes4, sel, c_val, active)
+        if ir_op == "wmask":
+            prove_unsat("wmask_subset_of_active", (res & ~active) != z3.BitVecVal(0, 32))
+            full_res = gen.z3_eval_subgroup(op["name"], ir_op, lanes4, sel, z3.BitVecVal(0xFFFFFFFF, 32), active)
+            prove_unsat("wmask_full_identity", full_res != active)
+        else:
+            # Verify index wrapping mod 4 and self-lane identity (with c_val=0 for CLPER_OR).
+            zero = z3.BitVecVal(0, 32)
+            res_zero_c = gen.z3_eval_subgroup(op["name"], ir_op, lanes4, z3.BitVecVal(2, 32), zero, active)
+            prove_unsat("clper_lane2_identity", res_zero_c != lanes4[2])
+            res_wrapped = gen.z3_eval_subgroup(op["name"], ir_op, lanes4, sel + z3.BitVecVal(4, 32), c_val, active)
+            prove_unsat("clper_mod4_wrap", res_wrapped != res)
+        return proofs
+
+    return 0
 
 
 
@@ -267,11 +352,32 @@ def main() -> int:
                 run_z3_proof(op, mask)
                 z3_proofs += 1
 
+    ext_specs = [o for o in gen.OPCODES if o["sem_class"] in EXTENDED_CLASSES]
+    assert len(ext_specs) == gen.EXTENDED_MITER_SPEC_COUNT
+    assert len(alu_specs) + len(ext_specs) == gen.Z3_MITER_SPEC_COUNT
+
+    ext_z3_proofs = 0
+    for op in ext_specs:
+        assert 9 <= op["since"] <= op["until"] <= 14, f"Invalid arch range on {op}"
+        for a, b, c, _prev in BOUNDARY_VECTORS:
+            out = gen.bv32_eval_core(op["name"], op["variant"], op["sem_class"], a, b, c)
+            assert 0 <= out <= 0xFFFFFFFF
+        if gen.HAS_Z3:
+            ext_z3_proofs += run_z3_extended_proof(op)
+
+    z3_proofs += ext_z3_proofs
     v2s_proofs = run_valhall2spirv_z3_equivalence_proofs() if gen.HAS_Z3 else 0
     z3_proofs += v2s_proofs
-    mode = f"Z3 SMT ({z3_proofs} UNSAT proofs incl. {v2s_proofs} valhall2spirv) + boundary matrix" if gen.HAS_Z3 else "offline bit-exact boundary matrix (Z3 codegen syntax-checked)" 
+    total_verified = len(alu_specs) + len(ext_specs)
+    mode = (
+        f"Z3 SMT ({z3_proofs} UNSAT proofs: {z3_proofs - ext_z3_proofs - v2s_proofs} ALU + "
+        f"{ext_z3_proofs} atomic/cf/subgroup + {v2s_proofs} valhall2spirv) + boundary matrix"
+        if gen.HAS_Z3
+        else "offline bit-exact boundary matrix (Z3 codegen syntax-checked)"
+    )
     print(
-        f"[PASS] test_nterp_z3_miter: verified {len(alu_specs)}/{gen.TOTAL_SPECS} ALU/CVT/SWAR/Bitfield/FP/SFU specs, "
+        f"[PASS] test_nterp_z3_miter: verified {total_verified}/{gen.TOTAL_SPECS} specs "
+        f"({len(alu_specs)} ALU + {len(ext_specs)} atomic/control_flow/subgroup), "
         f"{total_arch_mod_combos} (arch x StageA x StageC) combos, 0 false SATs [{mode}]."
     )
     return 0

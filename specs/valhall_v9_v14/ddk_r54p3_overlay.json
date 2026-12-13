@@ -409,5 +409,27 @@
       "src2_default_swizzle": "b02",
       "src2_virtual_kraid": "b01"
     }
+  },
+  "arch_until_overrides": {
+    "F16_TO_S32": 11,
+    "F16_TO_U32": 11,
+    "HADD.s32": 11,
+    "HADD.u32": 11,
+    "HADD.v2s16": 11,
+    "HADD.v2u16": 11,
+    "HADD.v4s8": 11,
+    "HADD.v4u8": 11,
+    "IABS.v4s8": 11,
+    "S16_TO_F32": 11,
+    "S8_TO_F32": 11,
+    "U16_TO_F32": 11,
+    "U8_TO_F32": 11,
+    "V2F16_TO_V2S16": 11,
+    "V2F16_TO_V2U16": 11,
+    "V2F32_TO_V2F16": 11,
+    "V2S16_TO_V2F16": 11,
+    "V2S8_TO_V2F16": 11,
+    "V2U16_TO_V2F16": 11,
+    "V2U8_TO_V2F16": 11
   }
 }

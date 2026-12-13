@@ -186,7 +186,6 @@ static void test_tier2_real_shader_corpus() {
     uint32_t probe_shaders = 0;
     uint64_t probe_insns = 0;
     uint64_t probe_decoded = 0;
-    uint64_t probe_known_gaps = 0;
     std::string line;
     while (std::getline(pf, line)) {
         if (line.empty() || line[0] == '#') continue;
@@ -201,22 +200,12 @@ static void test_tier2_real_shader_corpus() {
             uint64_t raw = std::stoull(hex_word, nullptr, 16);
             NterpInsn insn{};
             NterpFault flt = nterp_decode(raw, static_cast<uint8_t>(arch_u), &insn);
-            if (flt == NTERP_FAULT_NONE) {
-                if (insn.opcode < (sizeof(kNterpOpMeta) / sizeof(kNterpOpMeta[0])) && !seen_ops[insn.opcode]) {
-                    seen_ops[insn.opcode] = true;
-                    unique_ops++;
-                }
-                probe_decoded++;
-            } else {
-                /* Tracked v61 Oracle D gaps: 14 dst=r63 (0xFF) CVT/IABS encodings on op8=0x90/0x91/0xA5
-                 * and 1 HADD.u32 (op8=0xA0, op2=0x0B) encoding in r54p3 probes. */
-                uint32_t op8 = static_cast<uint32_t>((raw >> 48) & 0xFFu);
-                uint32_t dst_byte = static_cast<uint32_t>((raw >> 40) & 0xFFu);
-                bool is_tracked = ((op8 == 0x90u || op8 == 0x91u || op8 == 0xA5u) && dst_byte == 0xFFu) ||
-                                  (raw == 0x00a0c000000bc040ULL);
-                CHECK(is_tracked);
-                probe_known_gaps++;
+            CHECK(flt == NTERP_FAULT_NONE);
+            if (insn.opcode < (sizeof(kNterpOpMeta) / sizeof(kNterpOpMeta[0])) && !seen_ops[insn.opcode]) {
+                seen_ops[insn.opcode] = true;
+                unique_ops++;
             }
+            probe_decoded++;
             probe_insns++;
             n++;
         }
@@ -225,16 +214,14 @@ static void test_tier2_real_shader_corpus() {
     }
     CHECK(probe_shaders == 106u);
     CHECK(probe_insns == 1361u);
-    CHECK(probe_decoded == 1346u);
-    CHECK(probe_known_gaps == 15u);
+    CHECK(probe_decoded == 1361u);
     total_shaders += probe_shaders;
     total_insns += probe_insns;
     CHECK(total_insns == 69590u);
-    std::printf("[PASS] Tier 2: %llu/%llu real Valhall instructions decoded across %u shaders (%u unique opcodes, %llu tracked r54p3 probe gaps).\n",
-                static_cast<unsigned long long>(total_insns - probe_known_gaps),
+    std::printf("[PASS] Tier 2: %llu/%llu real Valhall instructions decoded across %u shaders (%u unique opcodes, 0 gaps).\n",
                 static_cast<unsigned long long>(total_insns),
-                total_shaders, unique_ops,
-                static_cast<unsigned long long>(probe_known_gaps));
+                static_cast<unsigned long long>(total_insns),
+                total_shaders, unique_ops);
 }
 
 /* Tier 3: End-to-end direct Valhall compute dispatch via NterpVulkendAdapter + LPAE memory */

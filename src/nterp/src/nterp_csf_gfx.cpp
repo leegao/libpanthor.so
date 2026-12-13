@@ -298,6 +298,7 @@ struct QueuedGfxDraw {
     uint32_t first_vertex = 0;
     uint32_t vertex_count = 0;
     uint32_t instance_count = 1;
+    uint32_t first_index = 0;
     int32_t base_vertex = 0;
     uint32_t base_instance = 0;
     uint32_t index_array_size = 0;
@@ -1125,15 +1126,15 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
             indices[i] = static_cast<uint32_t>(static_cast<int32_t>(draw.first_vertex + i) + draw.base_vertex);
         } else if (idx_type == 1u) {
             uint8_t v = 0;
-            vulkend_mem_read(mem, as_nr, draw.index_array_va + i, &v, 1u, VULKEND_ACCESS_READ);
+            vulkend_mem_read(mem, as_nr, draw.index_array_va + (static_cast<uint64_t>(draw.first_index) + i), &v, 1u, VULKEND_ACCESS_READ);
             indices[i] = static_cast<uint32_t>(static_cast<int32_t>(v) + draw.base_vertex);
         } else if (idx_type == 2u) {
             uint16_t v = 0;
-            vulkend_mem_read(mem, as_nr, draw.index_array_va + i * 2ULL, &v, 2u, VULKEND_ACCESS_READ);
+            vulkend_mem_read(mem, as_nr, draw.index_array_va + (static_cast<uint64_t>(draw.first_index) + i) * 2ULL, &v, 2u, VULKEND_ACCESS_READ);
             indices[i] = static_cast<uint32_t>(static_cast<int32_t>(v) + draw.base_vertex);
         } else {
             uint32_t v = 0;
-            vulkend_mem_read(mem, as_nr, draw.index_array_va + i * 4ULL, &v, 4u, VULKEND_ACCESS_READ);
+            vulkend_mem_read(mem, as_nr, draw.index_array_va + (static_cast<uint64_t>(draw.first_index) + i) * 4ULL, &v, 4u, VULKEND_ACCESS_READ);
             indices[i] = static_cast<uint32_t>(static_cast<int32_t>(v) + draw.base_vertex);
         }
     }
@@ -1425,6 +1426,7 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
     draw.first_vertex = st->cshwif_regs[32];
     draw.vertex_count = st->cshwif_regs[33];
     draw.instance_count = st->cshwif_regs[34];
+    draw.first_index = st->cshwif_regs[35];
     draw.base_instance = st->cshwif_regs[37];
     draw.base_vertex = static_cast<int32_t>(st->cshwif_regs[36]);
     draw.index_array_size = st->cshwif_regs[39];

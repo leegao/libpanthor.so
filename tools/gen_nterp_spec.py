@@ -106,6 +106,7 @@ def load_and_validate():
         return out
 
     modinfo_overrides = overlay.get("modinfo_overrides", {})
+    arch_until_overrides = overlay.get("arch_until_overrides", {})
 
     specs = []
     xml_insns = root.findall("instruction")
@@ -117,7 +118,13 @@ def load_and_validate():
         variant = ins.attrib.get("variant", "")
         since = int(ins.attrib.get("since", "9"))
         until = int(ins.attrib.get("until", "14"))
+        full_key_tmp = f"{name}.{variant}" if variant else name
+        if full_key_tmp in arch_until_overrides:
+            until = max(until, int(arch_until_overrides[full_key_tmp]))
         assert sem["name"] == name and sem["variant"] == variant
+        assert sem["since"] == since and sem["until"] == until, (
+            f"Arch range mismatch for {full_key_tmp}: xml/overlay={since}..{until}, sem={sem['since']}..{sem['until']}"
+        )
 
         mask = 0
         val = 0

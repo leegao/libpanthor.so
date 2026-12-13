@@ -280,6 +280,26 @@ WAVE8_CASES: List[str] = [
 ]
 
 
+WAVE9_CASES: List[str] = [
+    # Storage image load/store (3 cases)
+    "dEQP-VK.image.load_store.with_format.2d.r32_uint",
+    "dEQP-VK.image.load_store.with_format.2d.r32_sfloat",
+    "dEQP-VK.image.load_store.with_format.2d.r8g8b8a8_unorm",
+    # Storage image atomic operations (3 cases)
+    "dEQP-VK.image.atomic_operations.add.2d.notransfer.normal_read.normal_img.r32ui_end_result",
+    "dEQP-VK.image.atomic_operations.exchange.2d.notransfer.normal_read.normal_img.r32ui_end_result",
+    "dEQP-VK.image.atomic_operations.compare_exchange.2d.notransfer.normal_read.normal_img.r32ui_end_result",
+    # Multisample resolve (3 cases)
+    "dEQP-VK.api.copy_and_blit.core.resolve_image.whole_array_image.4_bit",
+    "dEQP-VK.api.copy_and_blit.core.resolve_image.whole_array_image.8_bit",
+    "dEQP-VK.api.copy_and_blit.core.resolve_image.whole_array_image.32_bit",
+    # Push descriptors & indirect compute dispatch (3 cases)
+    "dEQP-VK.api.descriptor_set.descriptor_set_layout.empty_set.push_descriptor",
+    "dEQP-VK.compute.pipeline.indirect_dispatch.upload_buffer.multi_dispatch",
+    "dEQP-VK.compute.pipeline.indirect_dispatch.upload_buffer.large_offset_multiple_invocations",
+]
+
+
 def build_icd_env(
     icd: str,
     repo_root: Path,
@@ -447,8 +467,9 @@ def main() -> int:
     parser.add_argument("--case", action="append", default=[], help="Specific case(s) to run.")
     parser.add_argument("--wave6", action="store_true", help="Run the 16-case Wave-6 expansion suite.")
     parser.add_argument("--wave7", action="store_true", help="Run the 24-case Wave-7 expansion suite (subgroups, 3D/cube textures, dynamic rendering).")
-    parser.add_argument("--wave8", action="store_true", help="Run the 12-case Wave-8 expansion suite (indirect draw, sync2, compute atomics, dynamic state, MSAA resolve).")
-    parser.add_argument("--all-waves", action="store_true", help="Run Wave-1..5 (160) + Wave-6 (16) + Wave-7 (24) + Wave-8 (12) = 212 cases.")
+    parser.add_argument("--wave8", action="store_true", help="Run the 12-case Wave-8 expansion suite (indirect draw, sync2, compute atomics, dynamic state).")
+    parser.add_argument("--wave9", action="store_true", help="Run the 12-case Wave-9 expansion suite (storage image load/store & atomics, MSAA resolve, push descriptors, indirect compute).")
+    parser.add_argument("--all-waves", action="store_true", help="Run Wave-1..5 (160) + Wave-6 (16) + Wave-7 (24) + Wave-8 (12) + Wave-9 (12) = 224 cases.")
     parser.add_argument("--filter", default="", help="Optional substring filter on selected cases.")
     parser.add_argument("--out-json", type=Path, default=None, help="Write full JSON report here.")
     args = parser.parse_args()
@@ -479,7 +500,9 @@ def main() -> int:
         ]
     else:
         if args.all_waves:
-            cases = DEFAULT_CASES + WAVE6_CASES + WAVE7_CASES + WAVE8_CASES
+            cases = DEFAULT_CASES + WAVE6_CASES + WAVE7_CASES + WAVE8_CASES + WAVE9_CASES
+        elif args.wave9:
+            cases = WAVE9_CASES
         elif args.wave8:
             cases = WAVE8_CASES
         elif args.wave7:

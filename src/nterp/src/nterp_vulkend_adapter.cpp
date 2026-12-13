@@ -1266,13 +1266,16 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                                 }
                                 ret_reg = sr_in;
                             } else if (rule.op == NTERP_EOP_ACMPXCHG) {
-                                uint64_t cmp_val = arg;
-                                uint64_t swap_val = 0;
+                                // Valhall ACMPXCHG (@sw, @sr, [addr]):
+                                // sr[0] (or sr[0:1] for i64) is the swap/new value;
+                                // sr[1] (or sr[2:3] for i64) is the expected compare value.
+                                uint64_t swap_val = arg;
+                                uint64_t cmp_val = 0;
                                 if (aw == 8u && sr_in + 3u < 64u) {
-                                    swap_val = static_cast<uint64_t>(warp.gpr[l][sr_in + 2u]) |
-                                               (static_cast<uint64_t>(warp.gpr[l][sr_in + 3u]) << 32);
+                                    cmp_val = static_cast<uint64_t>(warp.gpr[l][sr_in + 2u]) |
+                                              (static_cast<uint64_t>(warp.gpr[l][sr_in + 3u]) << 32);
                                 } else if (sr_in + 1u < 64u) {
-                                    swap_val = static_cast<uint64_t>(warp.gpr[l][sr_in + 1u]);
+                                    cmp_val = static_cast<uint64_t>(warp.gpr[l][sr_in + 1u]);
                                 }
                                 if (old_val == cmp_val) new_val = swap_val;
                                 else do_write = false;
