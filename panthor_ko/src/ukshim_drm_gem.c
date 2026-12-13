@@ -90,7 +90,7 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 
 	bk->pages = (struct page **)calloc(nr_pages, sizeof(struct page *));
 	if (!bk->pages) {
-		if (abi && abi->mem_bo_free && bk->memfd >= 0)
+		if (abi && abi->mem_bo_free)
 			abi->mem_bo_free(abi->backend_ctx, bk->memfd, bk->host_va, bk->size);
 		free(bk);
 		return ERR_PTR(-ENOMEM);

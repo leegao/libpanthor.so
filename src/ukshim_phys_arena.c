@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "linux/ukshim_phys_arena.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,8 +53,16 @@ static void ensure_init_locked(void)
 {
 	if (g_slab_base)
 		return;
-	int mfd = memfd_create("ukshim_phys_arena", MFD_CLOEXEC);
+	int mfd = memfd_create("ukshim_phys_arena", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (mfd < 0)
+		mfd = memfd_create("ukshim_phys_arena", MFD_CLOEXEC);
 	if (mfd >= 0 && ftruncate(mfd, (off_t)SLAB_ARENA_BYTES) == 0) {
+		/* Seal against shrink: udmabuf_create on current kernels rejects
+		 * unsealed memfds with EINVAL (it pins the exported pages), which
+		 * would break PRIME_HANDLE_TO_FD export of slab-backed BOs to
+		 * headed compositors. The slab size is fixed here and never
+		 * truncated down afterwards, so F_SEAL_SHRINK is safe. */
+		(void)fcntl(mfd, F_ADD_SEALS, F_SEAL_SHRINK);
 		void *p = mmap(NULL, SLAB_ARENA_BYTES, PROT_READ | PROT_WRITE,
 			       MAP_SHARED, mfd, 0);
 		if (p != MAP_FAILED) {
