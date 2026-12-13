@@ -166,6 +166,7 @@ struct LazyVulkendRouter {
     struct vulkend_device *dev = nullptr;
     bool init_failed = false;
     CsfMemCtx mctx{nullptr};
+    nterp::NterpVulkendAdapter lockstep_adapter{};
     std::unordered_set<uint64_t> untranslatable_hashes;
 
     int try_run_compute(const struct csffw_emu_state *st,
@@ -179,8 +180,10 @@ struct LazyVulkendRouter {
         if (init_failed || spd_va == 0) return -1;
         if (shader_hash != 0 && untranslatable_hashes.count(shader_hash)) return -1;
         if (!dev) {
+            const char *ls_env = std::getenv("PANTHOR_VULKEND_LOCKSTEP");
+            const bool enable_lockstep = (ls_env && std::strcmp(ls_env, "1") == 0);
             vulkend_config_t cfg{};
-            cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+            cfg.mode = enable_lockstep ? VULKEND_MODE_LOCKSTEP_DIFF : VULKEND_MODE_VULKAN_ONLY;
             cfg.gpu_arch = 11u;
             cfg.mem_ops.lookup_page = csf_lookup_page;
             cfg.mem_ctx = &mctx;
@@ -191,6 +194,10 @@ struct LazyVulkendRouter {
             }
             vulkend_shader_provider_ops_t spv_ops = valhall_to_spirv_make_vulkend_provider_ops();
             vulkend_register_shader_provider(dev, &spv_ops, nullptr, 100);
+            if (enable_lockstep) {
+                vulkend_shader_provider_ops_t nterp_ops = nterp::nterp_make_vulkend_provider_ops();
+                vulkend_register_shader_provider(dev, &nterp_ops, &lockstep_adapter, 50);
+            }
         }
         uint32_t vregs[50] = {};
         vregs[32] = wgx;
@@ -467,12 +474,26 @@ static int csf_vulkend_hook_cb(void * /*user*/,
             g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
             return 0;
         }
-        /* Fall back to software nterp up to 65536 threads (e.g. PanVK 256x256 copy/clear
-         * compute shaders using TEX_FETCH/ST_CVT) when vulkend cannot run the shader;
-         * budget-skip larger untranslated stress/delay dispatches (e.g. >65536-thread
-         * fence-delay loops) so software emulation does not time out. */
-        constexpr uint64_t kMaxNterpFallbackThreads = 65536ULL;
-        if (total_threads > kMaxNterpFallbackThreads) {
+        /* Fall back to software nterp up to 65536 threads for general shaders, and up to
+         * 524288 threads for straight-line (no backward branch) transfer/copy shaders such as
+         * PanVK 3D texture uploads (63x57x67 = 274k threads) and 400x300 image readbacks
+         * (121k threads). Looping stress/delay dispatches (>65536 threads) stay budget-skipped. */
+        bool has_backward_branch = false;
+        for (size_t off = 0; off + 8u <= code.size(); off += 8u) {
+            uint64_t w = 0;
+            std::memcpy(&w, code.data() + off, 8u);
+            uint32_t op8 = static_cast<uint32_t>((w >> 48) & 0xFFu);
+            /* Valhall BRANCHZ/BRANCHZI/BRANCHZ_I16 (0x1F) with negative 27-bit signed offset. */
+            if (op8 == 0x1Fu) {
+                int32_t rel = static_cast<int32_t>(static_cast<uint32_t>((w >> 8) & 0x07FFFFFFu) << 5) >> 5;
+                if (rel <= 0) {
+                    has_backward_branch = true;
+                    break;
+                }
+            }
+        }
+        const uint64_t max_fallback_threads = has_backward_branch ? 65536ULL : 524288ULL;
+        if (total_threads > max_fallback_threads) {
             vulkend_mem_destroy(mem);
             g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
             return 0;

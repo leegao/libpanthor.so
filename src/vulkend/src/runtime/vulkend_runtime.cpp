@@ -1098,13 +1098,16 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
 
     if (!ensure_batch_open_locked()) return false;
 
-    /* Stage FAU, Fault Feedback SSBO, and WLS/TLS into Arena */
+    /* Stage FAU, Fault Feedback SSBO, WLS/TLS, and 2-level BDA radix table into Arena */
+    constexpr size_t kBdaRadixEntries = 1024u;
     ArenaAllocation fau_alloc{};
     ArenaAllocation fault_alloc{};
     ArenaAllocation wls_alloc{};
+    ArenaAllocation bda_radix_alloc{};
     if (!arena_alloc(std::max<size_t>(job.fau.word_count * 4u, 64u), 64u, &fau_alloc, stats) ||
         !arena_alloc(sizeof(FaultFeedbackHeader), 64u, &fault_alloc, stats) ||
-        !arena_alloc(std::max<size_t>(job.tsd.wls_size_bytes, 64u), 64u, &wls_alloc, stats)) {
+        !arena_alloc(std::max<size_t>(job.tsd.wls_size_bytes, 64u), 64u, &wls_alloc, stats) ||
+        !arena_alloc(kBdaRadixEntries * sizeof(uint32_t), 64u, &bda_radix_alloc, stats)) {
         return false;
     }
 
@@ -1115,6 +1118,26 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     }
     std::memset(fault_alloc.cpu_ptr, 0, sizeof(FaultFeedbackHeader));
     std::memset(wls_alloc.cpu_ptr, 0, wls_alloc.size);
+
+    auto *radix_u32 = static_cast<uint32_t *>(bda_radix_alloc.cpu_ptr);
+    std::memset(radix_u32, 0, kBdaRadixEntries * sizeof(uint32_t));
+    /* Slot 0 is valid for 0-based invocation offsets; mark all mapped SRT buffer VPNs valid. */
+    radix_u32[0] = 1u;
+    for (const auto &tbl : job.srt_tables) {
+        for (const auto &buf : tbl.buffers) {
+            if (buf.address == 0 || buf.size_bytes == 0) continue;
+            uint64_t vpn_start = buf.address >> 12;
+            uint64_t vpn_end = (buf.address + buf.size_bytes - 1u) >> 12;
+            uint64_t span = vpn_end - vpn_start + 1u;
+            if (span >= kBdaRadixEntries) {
+                for (size_t i = 0; i < kBdaRadixEntries; ++i) radix_u32[i] = 1u;
+                break;
+            }
+            for (uint64_t vpn = vpn_start; vpn <= vpn_end; ++vpn) {
+                radix_u32[vpn & (kBdaRadixEntries - 1u)] = 1u;
+            }
+        }
+    }
 
     /* Gather SRT SSBO buffers: try Path A (VK_EXT_external_memory_host zero-copy import)
      * when non-batched and guest pages are contiguous, otherwise Path B (FrameArena shadow). */
@@ -1207,8 +1230,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
 
     std::vector<VkDescriptorBufferInfo> buf_infos;
     std::vector<VkWriteDescriptorSet> writes;
-    buf_infos.reserve(3u + kMaxSrtSsboBindings);
-    writes.reserve(3u + kMaxSrtSsboBindings);
+    buf_infos.reserve(5u + kMaxSrtSsboBindings);
+    writes.reserve(5u + kMaxSrtSsboBindings);
 
     auto push_write = [&](VkDescriptorSet dst_set, uint32_t binding, const ArenaAllocation &a) {
         VkDescriptorBufferInfo bi{};
@@ -1230,6 +1253,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     push_write(sets[0], 0, fau_alloc);
     push_write(sets[0], 1, fault_alloc);
     push_write(sets[0], 2, wls_alloc);
+    push_write(sets[0], 14, bda_radix_alloc);
+    push_write(sets[0], 15, fault_alloc);
     for (uint32_t i = 0; i < kMaxSrtSsboBindings; ++i) {
         const ArenaAllocation &a = (i < kick_ssbos.size()) ? kick_ssbos[i] : fau_alloc;
         push_write(sets[1], i, a);

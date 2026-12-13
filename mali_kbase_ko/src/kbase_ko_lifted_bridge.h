@@ -95,6 +95,9 @@ int kbase_ko_lifted_csf_group_terminate(void *lctx_opaque, void *term_ioctl);
 int kbase_ko_lifted_csf_event_signal(void *lctx_opaque);
 void kbase_ko_lifted_signal_cpu_event(void *lctx_opaque);
 
+/* Binds the context's host eventfd to &kctx->event_queue for async wakeups. */
+void kbase_ko_lifted_bind_event_fd(void *lctx_opaque, int event_fd);
+
 /* Iterates all bound lifted CSF queues that have a live csf_emu sidecar. */
 typedef void (*kbase_ko_bound_queue_iter_fn)(void *user,
 					     uint32_t slot_idx,

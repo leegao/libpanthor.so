@@ -228,6 +228,36 @@ WAVE6_CASES: List[str] = [
     "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.point_list.1",
 ]
 
+WAVE7_CASES: List[str] = [
+    # Compute subgroup shuffle, clustered, and quad operations (10 cases)
+    "dEQP-VK.subgroups.shuffle.compute.subgroupshuffle_uint",
+    "dEQP-VK.subgroups.shuffle.compute.subgroupshuffle_float",
+    "dEQP-VK.subgroups.shuffle.compute.subgroupshuffleup_uint",
+    "dEQP-VK.subgroups.shuffle.compute.subgroupshuffledown_uint",
+    "dEQP-VK.subgroups.clustered.compute.subgroupclusteredadd_uint",
+    "dEQP-VK.subgroups.clustered.compute.subgroupclusteredadd_float",
+    "dEQP-VK.subgroups.clustered.compute.subgroupclusteredmax_int",
+    "dEQP-VK.subgroups.quad.compute.subgroupquadbroadcast_uint",
+    "dEQP-VK.subgroups.quad.compute.subgroupquadswaphorizontal_uint",
+    "dEQP-VK.subgroups.quad.compute.subgroupquadswapvertical_float",
+    # 3D and cube texture sampling (8 cases)
+    "dEQP-VK.texture.filtering.3d.combinations.nearest.nearest.clamp_to_edge.clamp_to_edge.clamp_to_edge",
+    "dEQP-VK.texture.filtering.3d.combinations.linear.linear.clamp_to_edge.clamp_to_edge.clamp_to_edge",
+    "dEQP-VK.texture.filtering.3d.combinations.nearest.nearest.repeat.repeat.repeat",
+    "dEQP-VK.texture.filtering.3d.combinations.linear.linear.repeat.repeat.repeat",
+    "dEQP-VK.texture.filtering.3d.combinations.nearest.nearest.mirrored_repeat.mirrored_repeat.mirrored_repeat",
+    "dEQP-VK.texture.filtering.cube.combinations.nearest.nearest.clamp_to_edge.clamp_to_edge.seamless",
+    "dEQP-VK.texture.filtering.cube.combinations.nearest.nearest.clamp_to_edge.clamp_to_edge.non_seamless",
+    "dEQP-VK.texture.filtering.cube.combinations.linear.linear.clamp_to_edge.clamp_to_edge.non_seamless",
+    # Dynamic rendering draws and multi-clear passes (6 cases)
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.simple_draw.simple_draw_triangle_list",
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.simple_draw.simple_draw_triangle_strip",
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.simple_draw.simple_draw_instanced_triangle_list",
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_list.1",
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.multiple_clears_within_render_pass.clear_clear_c_r8g8b8a8_unorm_big_triangle",
+    "dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.multiple_clears_within_render_pass.clear_clear_c_r8g8b8a8_unorm_triangles",
+]
+
 
 def build_icd_env(
     icd: str,
@@ -395,7 +425,8 @@ def main() -> int:
     parser.add_argument("--cases-file", type=Path, default=None, help="Optional newline-separated cases file.")
     parser.add_argument("--case", action="append", default=[], help="Specific case(s) to run.")
     parser.add_argument("--wave6", action="store_true", help="Run the 16-case Wave-6 expansion suite.")
-    parser.add_argument("--all-waves", action="store_true", help="Run Wave-1..5 (160) + Wave-6 (16) = 176 cases.")
+    parser.add_argument("--wave7", action="store_true", help="Run the 24-case Wave-7 expansion suite (subgroups, 3D/cube textures, dynamic rendering).")
+    parser.add_argument("--all-waves", action="store_true", help="Run Wave-1..5 (160) + Wave-6 (16) + Wave-7 (24) = 200 cases.")
     parser.add_argument("--filter", default="", help="Optional substring filter on selected cases.")
     parser.add_argument("--out-json", type=Path, default=None, help="Write full JSON report here.")
     args = parser.parse_args()
@@ -426,7 +457,9 @@ def main() -> int:
         ]
     else:
         if args.all_waves:
-            cases = DEFAULT_CASES + WAVE6_CASES
+            cases = DEFAULT_CASES + WAVE6_CASES + WAVE7_CASES
+        elif args.wave7:
+            cases = WAVE7_CASES
         elif args.wave6:
             cases = WAVE6_CASES
         else:

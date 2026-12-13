@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/sync_file.h>
+#include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -477,6 +478,89 @@ static int test_g8_sync_file_callbacks_and_wq(void)
 	return 0;
 }
 
+extern void kbase_ko_wq_bind_eventfd(const void *wq, int event_fd);
+extern void kbase_ko_wq_unbind_eventfd(const void *wq);
+extern void kbase_ko_wq_wake(const void *wq);
+
+struct v60_async_wake_work {
+	struct work_struct work;
+	const void *wq_key;
+};
+
+static void v60_async_wake_fn(struct work_struct *w)
+{
+	struct v60_async_wake_work *item = container_of(w, struct v60_async_wake_work, work);
+	kbase_ko_wq_wake(item->wq_key);
+}
+
+struct v60_fence_signal_work {
+	struct work_struct work;
+	struct dma_fence *fence;
+};
+
+static void v60_fence_signal_fn(struct work_struct *w)
+{
+	struct v60_fence_signal_work *item = container_of(w, struct v60_fence_signal_work, work);
+	kbase_ko_dma_fence_signal(item->fence);
+}
+
+/*
+ * Regression tests for Checkpoint v60 concurrency fixes:
+ * (1) Async wake_up_interruptible() on a bound wait_queue_head_t wakes host eventfd.
+ * (2) Concurrent dma_fence_signal() vs kbase_ko_fd_install() never loses an eventfd wakeup.
+ */
+static int test_v60_wq_eventfd_and_fd_install_race(void)
+{
+	uint64_t fake_wq = 0;
+	int efd = kbase_ko_get_unused_fd_flags(O_CLOEXEC);
+	V41_CHECK(efd >= 0);
+
+	kbase_ko_wq_bind_eventfd(&fake_wq, efd);
+	struct v60_async_wake_work ww;
+	memset(&ww, 0, sizeof(ww));
+	ww.wq_key = &fake_wq;
+	INIT_WORK(&ww.work, v60_async_wake_fn);
+	V41_CHECK(queue_work(system_wq, &ww.work) == true);
+
+	struct pollfd pfd = { .fd = efd, .events = POLLIN, .revents = 0 };
+	V41_CHECK(poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN) != 0);
+	uint64_t val = 0;
+	V41_CHECK(read(efd, &val, sizeof(val)) == (ssize_t)sizeof(val) && val >= 1ULL);
+
+	kbase_ko_wq_unbind_eventfd(&fake_wq);
+	kbase_ko_wq_wake(&fake_wq);
+	pfd.revents = 0;
+	V41_CHECK(poll(&pfd, 1, 0) == 0);
+	close(efd);
+
+	for (int i = 0; i < 64; i++) {
+		struct dma_fence *f = (struct dma_fence *)calloc(1, sizeof(*f));
+		V41_CHECK(f != NULL);
+		dma_fence_init(f, NULL, NULL, 0x60ULL, (u64)(i + 1));
+		struct sync_file *sf = kbase_ko_sync_file_create(f);
+		V41_CHECK(sf != NULL);
+		int sfd = kbase_ko_get_unused_fd_flags(O_CLOEXEC);
+		V41_CHECK(sfd >= 0);
+
+		struct v60_fence_signal_work sw;
+		memset(&sw, 0, sizeof(sw));
+		sw.fence = f;
+		INIT_WORK(&sw.work, v60_fence_signal_fn);
+		V41_CHECK(queue_work(system_wq, &sw.work) == true);
+		kbase_ko_fd_install((unsigned int)sfd, sf->file);
+
+		struct pollfd spfd = { .fd = sfd, .events = POLLIN, .revents = 0 };
+		V41_CHECK(poll(&spfd, 1, 1000) == 1 && (spfd.revents & POLLIN) != 0);
+
+		flush_workqueue(system_wq);
+		kbase_ko_sync_file_notify_close(sfd);
+		close(sfd);
+		dma_fence_put(f);
+	}
+	printf("  [PASS] v60 async wq->eventfd wake bridge + 64x fd_install/dma_fence_signal TOCTOU stress\n");
+	return 0;
+}
+
 int main(void)
 {
 	printf("=== Checkpoint v41: Phases G6 / G7 / G8 Verification ===\n");
@@ -491,6 +575,8 @@ int main(void)
 	if (test_g7_demand_fault_and_user_buf(ctx) != 0)
 		return 1;
 	if (test_g8_sync_file_callbacks_and_wq() != 0)
+		return 1;
+	if (test_v60_wq_eventfd_and_fd_install_race() != 0)
 		return 1;
 
 	kbase_ko_close(ctx);

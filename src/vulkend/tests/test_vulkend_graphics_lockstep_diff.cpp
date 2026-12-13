@@ -426,10 +426,152 @@ static void test_valhall2spirv_graphics_and_bda_lowering() {
     std::printf("[PASS] valhall2spirv graphics (VS+FS+Blend) & BDA Set0:B14/B15 lowering + Lavapipe LOCKSTEP_DIFF (0 diffs)\n");
 }
 
+static uint64_t encode_real_valhall_op(nterp::NterpOpcode op,
+                                       uint8_t dst,
+                                       uint8_t src0,
+                                       uint8_t src1,
+                                       uint32_t imm32,
+                                       uint8_t flow) {
+    const nterp::NterpOpMeta &m = nterp::kNterpOpMeta[op];
+    uint64_t raw = m.value | m.reserved_one;
+    raw &= ~m.reserved_zero;
+    for (uint8_t r = 0; r < m.restrict_count; ++r) {
+        const auto &rr = nterp::kNterpRestrictRules[m.restrict_start + r];
+        uint32_t legal = static_cast<uint32_t>(__builtin_ctzll(rr.allowed_mask));
+        uint64_t fmask = (1ULL << rr.width) - 1ULL;
+        raw = (raw & ~(fmask << rr.pos)) | ((static_cast<uint64_t>(legal) & fmask) << rr.pos);
+    }
+    uint8_t dpos = (m.dst_w > 0 && m.dst_pos < 64u) ? m.dst_pos : 40u;
+    uint8_t dw = (m.dst_w > 0 && m.dst_pos < 64u) ? m.dst_w : 6u;
+    {
+        uint64_t dmask = (1ULL << dw) - 1ULL;
+        raw = (raw & ~(dmask << dpos)) | ((static_cast<uint64_t>(dst) & dmask) << dpos);
+    }
+    if (m.num_srcs >= 1u && m.src_pos[0] < 64u) {
+        raw = (raw & ~(0xFFULL << m.src_pos[0])) | (static_cast<uint64_t>(src0) << m.src_pos[0]);
+    }
+    if (m.num_srcs >= 2u && m.src_pos[1] < 64u) {
+        raw = (raw & ~(0xFFULL << m.src_pos[1])) | (static_cast<uint64_t>(src1) << m.src_pos[1]);
+    }
+    if (m.imm_w > 0 && m.imm_pos < 64u) {
+        uint64_t mask = (m.imm_w == 64u) ? ~0ULL : ((1ULL << m.imm_w) - 1ULL);
+        raw = (raw & ~(mask << m.imm_pos)) | ((static_cast<uint64_t>(imm32) & mask) << m.imm_pos);
+    } else if (imm32 != 0u) {
+        raw = (raw & ~(0xFFFFFFFFULL << 8)) | (static_cast<uint64_t>(imm32) << 8);
+    }
+    if (m.flow_pos < 64u) {
+        raw = (raw & ~(0xFULL << m.flow_pos)) | ((static_cast<uint64_t>(flow) & 0xFULL) << m.flow_pos);
+    }
+    raw = (raw & ~m.mask) | m.value;
+    raw = (raw | m.reserved_one) & ~m.reserved_zero;
+    return raw;
+}
+
+static void test_valhall2spirv_compute_bda_lockstep_live() {
+    MockGuestMem guest;
+    const uint64_t code_va = 0x10000ULL;
+    const uint64_t spd_va = 0x20000ULL;
+    const uint64_t srt_va = 0x30000ULL;
+    const uint64_t ssbo_va = 0x40000ULL;
+    guest.map(code_va, 4096u);
+    guest.map(spd_va, 4096u);
+    guest.map(srt_va, 4096u);
+    guest.map(ssbo_va, 4096u);
+
+    /* Real Valhall v11 compute shader: ssbo0[gid] = ssbo0[gid] + 11 (translated live via valhall2spirv). */
+    uint64_t prog[3] = {
+        encode_real_valhall_op(nterp::NTERP_OP_LOAD_i32, 10, 0, 0, 0, 0),
+        encode_real_valhall_op(nterp::NTERP_OP_IADD_IMM_i32, 10, 10, 0, 11u, 0),
+        encode_real_valhall_op(nterp::NTERP_OP_STORE_i32, 10, 0, 0, 0, 15),
+    };
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 11u;
+    cfg.mode = VULKEND_MODE_LOCKSTEP_DIFF;
+    cfg.enable_async_batching = false;
+    cfg.force_sync_per_kick = true;
+    cfg.mem_ops.lookup_page = MockGuestMem::lookup_page;
+    cfg.mem_ctx = &guest;
+
+    struct vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+
+    valhall_to_spirv_vulkend_ctx_t vctx{};
+    vctx.default_num_buffers = 1u;
+    vulkend_shader_provider_ops_t v2s_ops = valhall_to_spirv_make_vulkend_provider_ops();
+    nterp::NterpVulkendAdapter adapter{};
+    vulkend_shader_provider_ops_t nterp_ops = nterp::nterp_make_vulkend_provider_ops();
+    CHECK(vulkend_register_shader_provider(dev, &v2s_ops, &vctx, 100) == 0);
+    CHECK(vulkend_register_shader_provider(dev, &nterp_ops, &adapter, 50) == 0);
+
+    struct vulkend_mem *vmem = vulkend_device_mem(dev);
+    CHECK(vulkend_mem_write(vmem, 0, code_va, prog, sizeof(prog)).ok);
+
+    uint32_t spd[16] = {};
+    spd[0] = 8u | (1u << 4);
+    spd[2] = static_cast<uint32_t>(code_va & 0xFFFFFFFFu);
+    spd[3] = static_cast<uint32_t>(code_va >> 32);
+    CHECK(vulkend_mem_write(vmem, 0, spd_va, spd, sizeof(spd)).ok);
+
+    uint32_t init_vals[16];
+    for (uint32_t i = 0; i < 16u; ++i) init_vals[i] = 100u + i * 3u;
+    CHECK(vulkend_mem_write(vmem, 0, ssbo_va, init_vals, sizeof(init_vals)).ok);
+
+    const uint64_t tbl_va = srt_va + 256u;
+    uint32_t bufs[8] = {};
+    bufs[0] = 9u | (1u << 4);
+    bufs[1] = sizeof(init_vals);
+    bufs[2] = static_cast<uint32_t>(ssbo_va & 0xFFFFFFFFu);
+    bufs[3] = static_cast<uint32_t>(ssbo_va >> 32);
+    CHECK(vulkend_mem_write(vmem, 0, tbl_va, bufs, sizeof(bufs)).ok);
+
+    uint32_t srdt[4] = {};
+    srdt[0] = static_cast<uint32_t>(tbl_va & 0xFFFFFFFFu);
+    srdt[1] = (static_cast<uint32_t>(tbl_va >> 32) & 0xFFFFFFu) | (1u << 24);
+    srdt[2] = sizeof(bufs);
+    CHECK(vulkend_mem_write(vmem, 0, srt_va, srdt, sizeof(srdt)).ok);
+
+    const uint64_t fau_va = srt_va + 512u;
+    uint32_t fau[64] = {};
+    CHECK(vulkend_mem_write(vmem, 0, fau_va, fau, sizeof(fau)).ok);
+
+    uint32_t regs[96] = {};
+    regs[32] = 16u;
+    regs[33] = 1u;
+    regs[34] = 1u;
+    regs[40] = static_cast<uint32_t>(spd_va & 0xFFFFFFFFu);
+    regs[41] = static_cast<uint32_t>(spd_va >> 32);
+    regs[44] = static_cast<uint32_t>(fau_va & 0xFFFFFFFFu);
+    regs[45] = static_cast<uint32_t>(fau_va >> 32);
+    regs[46] = static_cast<uint32_t>(srt_va & 0xFFFFFFFFu);
+    regs[47] = static_cast<uint32_t>(srt_va >> 32);
+    regs[48] = 64u;
+    regs[49] = 1u;
+
+    CHECK(vulkend_exec_cs_compute(dev, 0, 0x04, regs, 96) == 0);
+
+    vulkend_stats_t st{};
+    vulkend_get_stats(dev, &st);
+    CHECK(vctx.translate_successes >= 1u);
+    CHECK(st.lockstep_checks == 1u);
+    CHECK(st.lockstep_diffs == 0u);
+    CHECK(adapter.dispatches_executed == 1u);
+
+    uint32_t out_vals[16] = {};
+    CHECK(vulkend_mem_read(vmem, 0, ssbo_va, out_vals, sizeof(out_vals), VULKEND_ACCESS_READ).ok);
+    for (uint32_t i = 0; i < 16u; ++i) {
+        CHECK(out_vals[i] == init_vals[i] + 11u);
+    }
+
+    vulkend_device_destroy(dev);
+    std::printf("[PASS] valhall2spirv live compute BDA Set0:B14/B15 + Lavapipe LOCKSTEP_DIFF (0 diffs)\n");
+}
+
 int main() {
     test_valhall2spirv_vulkend_provider();
     test_graphics_lockstep_diff();
     test_valhall2spirv_graphics_and_bda_lowering();
+    test_valhall2spirv_compute_bda_lockstep_live();
     std::printf("ALL test_vulkend_graphics_lockstep_diff CHECKS PASSED\n");
     return 0;
 }

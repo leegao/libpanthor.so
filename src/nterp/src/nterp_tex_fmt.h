@@ -50,7 +50,8 @@ bool resolve_lea_tex_addr(const vulkend_dispatch_ctx_t *dispatch,
 bool exec_tex_op(NterpWarpState &warp,
                  const NterpInsn &insn,
                  uint16_t eval_op,
-                 const vulkend_dispatch_ctx_t *dispatch) noexcept;
+                 const vulkend_dispatch_ctx_t *dispatch,
+                 const NterpGfxStageCtx *gfx_ctx = nullptr) noexcept;
 
 /** Executes LD_TEX / LD_TEX_IMM across all active lanes of a warp. */
 bool exec_ld_tex_op(NterpWarpState &warp,

@@ -237,8 +237,15 @@ void kbase_ko_fd_install(unsigned int fd, struct file *f)
 	if (!f || !f->private_data)
 		return;
 	struct sync_file *sf = (struct sync_file *)f->private_data;
-	int already_signaled = (sf->fence && sf->fence->status != 0);
+	int already_signaled = 0;
 
+	/*
+	 * Check fence signaled state strictly under g_kbase_sync_file_lock AFTER
+	 * registering the slot. Checking sf->fence->status before locking creates
+	 * a TOCTOU lost-wakeup race with kbase_ko_dma_fence_signal() on the async
+	 * CSF/KCPU worker: the worker can signal the fence and scan the table
+	 * before fd is registered, leaving eventfd unreadably stuck at 0.
+	 */
 	pthread_mutex_lock(&g_kbase_sync_file_lock);
 	int slot = kbase_ko_sync_slot_alloc_locked((int)fd);
 	if (slot >= 0) {
@@ -255,6 +262,9 @@ void kbase_ko_fd_install(unsigned int fd, struct file *f)
 		if (sf->fence)
 			(void)kbase_ko_sync_slot_set_fences_locked(&g_kbase_sync_files[slot],
 								   &sf->fence, 1);
+		already_signaled = kbase_ko_sync_slot_all_signaled_locked(&g_kbase_sync_files[slot]);
+	} else {
+		already_signaled = (sf->fence && __atomic_load_n(&sf->fence->status, __ATOMIC_ACQUIRE) != 0);
 	}
 	pthread_mutex_unlock(&g_kbase_sync_file_lock);
 
@@ -2491,6 +2501,57 @@ uint64_t kbase_ko_wq_seq(const void *wq)
 	return seq;
 }
 
+#define KBASE_KO_WQ_EVENTFD_MAX 64U
+struct kbase_ko_wq_eventfd_entry {
+	const void *wq;
+	int event_fd;
+};
+static pthread_mutex_t g_wq_eventfd_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct kbase_ko_wq_eventfd_entry g_wq_eventfds[KBASE_KO_WQ_EVENTFD_MAX];
+
+/*
+ * Binds a wait_queue_head_t address (such as &kctx->event_queue) to a host
+ * eventfd so that asynchronous wake_up_interruptible() calls from worker
+ * threads (e.g. kcpu_wq after CQS_SET) wake userspace poll() just like Linux's
+ * poll_wait() -> pollwake() callback.
+ */
+void kbase_ko_wq_bind_eventfd(const void *wq, int event_fd)
+{
+	if (!wq || event_fd < 0)
+		return;
+	pthread_mutex_lock(&g_wq_eventfd_lock);
+	int free_slot = -1;
+	for (size_t i = 0; i < KBASE_KO_WQ_EVENTFD_MAX; i++) {
+		if (g_wq_eventfds[i].wq == wq) {
+			g_wq_eventfds[i].event_fd = event_fd;
+			pthread_mutex_unlock(&g_wq_eventfd_lock);
+			return;
+		}
+		if (free_slot < 0 && !g_wq_eventfds[i].wq)
+			free_slot = (int)i;
+	}
+	if (free_slot >= 0) {
+		g_wq_eventfds[free_slot].wq = wq;
+		g_wq_eventfds[free_slot].event_fd = event_fd;
+	}
+	pthread_mutex_unlock(&g_wq_eventfd_lock);
+}
+
+void kbase_ko_wq_unbind_eventfd(const void *wq)
+{
+	if (!wq)
+		return;
+	pthread_mutex_lock(&g_wq_eventfd_lock);
+	for (size_t i = 0; i < KBASE_KO_WQ_EVENTFD_MAX; i++) {
+		if (g_wq_eventfds[i].wq == wq) {
+			g_wq_eventfds[i].wq = NULL;
+			g_wq_eventfds[i].event_fd = -1;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_wq_eventfd_lock);
+}
+
 void kbase_ko_wq_wake(const void *wq)
 {
 	struct kbase_ko_comp_bucket *b = kbase_ko_comp_bucket_for(wq);
@@ -2498,6 +2559,21 @@ void kbase_ko_wq_wake(const void *wq)
 	b->wq_seq++;
 	pthread_cond_broadcast(&b->cond);
 	pthread_mutex_unlock(&b->mtx);
+
+	int wake_fd = -1;
+	pthread_mutex_lock(&g_wq_eventfd_lock);
+	for (size_t i = 0; i < KBASE_KO_WQ_EVENTFD_MAX; i++) {
+		if (g_wq_eventfds[i].wq == wq) {
+			wake_fd = g_wq_eventfds[i].event_fd;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_wq_eventfd_lock);
+	if (wake_fd >= 0) {
+		uint64_t one = 1ULL;
+		ssize_t r = write(wake_fd, &one, sizeof(one));
+		(void)r;
+	}
 }
 
 void kbase_ko_wq_wait_seq(const void *wq, uint64_t seq, unsigned int timeout_ms)

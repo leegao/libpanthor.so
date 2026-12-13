@@ -673,7 +673,12 @@ static bool read_tex_surface_info_uncached(const vulkend_dispatch_ctx_t *dispatc
     out->height = ((tex[1] >> 16) & 0xFFFFu) + 1u;
     out->levels = ((tex[2] >> 16) & 0x1Fu) + 1u;
     out->surfaces_va = (static_cast<uint64_t>(tex[5]) << 32) | static_cast<uint64_t>(tex[4]);
+    const uint32_t tex_dim = (tex[0] >> 4) & 7u; /* 0=Cube, 1=1D, 2=2D, 3=3D */
     out->array_size = (tex[6] & 0xFFFFu) + 1u;
+    if (tex_dim == 0u) {
+        /* Mali Cube Texture descriptors store cube count in array_size with 6 planes per cube. */
+        out->array_size *= 6u;
+    }
     uint32_t depth = (tex[7] & 0xFFFFu) + 1u;
     out->max_z = std::max(out->array_size, depth);
 
@@ -949,9 +954,19 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
         } else {
             hidx = sby * sb_cols + sbx;
         }
+        uint64_t afbc_plane_ptr = si.plane_ptr;
+        if (iz > 0 && si.array_size > 1u && si.surfaces_va != 0) {
+            uint64_t layer_plane_va = si.surfaces_va +
+                static_cast<uint64_t>(iz) * static_cast<uint64_t>(si.levels) * 32ULL;
+            uint32_t lp_words[8] = {};
+            if (vulkend_mem_read(dispatch->mem, dispatch->as_nr, layer_plane_va, lp_words, 32u, VULKEND_ACCESS_READ).ok) {
+                uint64_t lp = (static_cast<uint64_t>(lp_words[3]) << 32) | static_cast<uint64_t>(lp_words[2]);
+                if (lp != 0) afbc_plane_ptr = lp;
+            }
+        }
         uint8_t hdr[16] = {};
         if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr,
-                              si.plane_ptr + static_cast<uint64_t>(hidx) * 16ULL,
+                              afbc_plane_ptr + static_cast<uint64_t>(hidx) * 16ULL,
                               hdr, 16u, VULKEND_ACCESS_READ).ok) {
             out_rgba[0] = out_rgba[1] = out_rgba[2] = out_rgba[3] = 0u;
             return false;
@@ -988,7 +1003,7 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
             }
             uint32_t tsz = get_sub_sz(target_sidx);
             if (tsz == 1u) {
-                uint64_t px_va = si.plane_ptr + payload_off + sub_off +
+                uint64_t px_va = afbc_plane_ptr + payload_off + sub_off +
                                  static_cast<uint64_t>((ly % 4u) * 4u + (lx % 4u)) * bpp;
                 if (vulkend_mem_read(dispatch->mem, dispatch->as_nr, px_va, buf, bpp, VULKEND_ACCESS_READ).ok) {
                     inv_ytr(buf);
@@ -1017,19 +1032,61 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
     return true;
 }
 
+static void project_cube_coord(float rx, float ry, float rz,
+                               float *out_u, float *out_v, int32_t *out_face) noexcept {
+    const float ax = std::fabs(rx);
+    const float ay = std::fabs(ry);
+    const float az = std::fabs(rz);
+    float sc = 0.0f, tc = 0.0f, ma = 1.0f;
+    int32_t face = 0;
+    if (ax >= ay && ax >= az) {
+        ma = ax;
+        if (rx >= 0.0f) { face = 0; sc = -rz; tc = -ry; }
+        else            { face = 1; sc =  rz; tc = -ry; }
+    } else if (ay >= ax && ay >= az) {
+        ma = ay;
+        if (ry >= 0.0f) { face = 2; sc =  rx; tc =  rz; }
+        else            { face = 3; sc =  rx; tc = -rz; }
+    } else {
+        ma = az;
+        if (rz >= 0.0f) { face = 4; sc =  rx; tc = -ry; }
+        else            { face = 5; sc = -rx; tc = -ry; }
+    }
+    const float inv_ma = (ma > 0.0f) ? (0.5f / ma) : 0.0f;
+    *out_u = sc * inv_ma + 0.5f;
+    *out_v = tc * inv_ma + 0.5f;
+    *out_face = face;
+}
+
 bool exec_tex_op(NterpWarpState &warp,
-                        const NterpInsn &insn,
-                        uint16_t eval_op,
-                 const vulkend_dispatch_ctx_t *dispatch) noexcept {
+                 const NterpInsn &insn,
+                 uint16_t eval_op,
+                 const vulkend_dispatch_ctx_t *dispatch,
+                 const NterpGfxStageCtx *gfx_ctx) noexcept {
     const uint8_t nlanes = warp.num_lanes;
     const uint32_t active = warp.active_mask;
+    const uint32_t iclass = static_cast<uint32_t>((insn.raw >> 52) & 0x1Fu);
+    const bool is_var_tex = (iclass == 0x13u); /* Valhall S3A: VAR_TEX[_BUF]_{SINGLE,GATHER,GRADIENT,DUAL} */
+    const bool is_var_buf = is_var_tex && (((insn.raw >> 48) & 8u) == 0u);
+    const bool var_src_f16 = is_var_tex && (((insn.raw >> 11) & 1u) != 0);
+    const bool var_proj_en = is_var_tex && (((insn.raw >> 9) & 1u) != 0) && (((insn.raw >> 28) & 3u) != 3u);
+
     const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-    const uint8_t sr_out = static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
-    const uint32_t write_mask = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
+    const uint8_t sr_out = is_var_tex
+        ? static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu)
+        : static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
+    const bool reg_w32 = is_var_tex
+        ? (((insn.raw >> 24) & 1u) != 0)
+        : (((insn.raw >> 46) & 1u) != 0);
+    uint32_t write_mask = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
+    if (is_var_tex) {
+        const uint32_t nregs = static_cast<uint32_t>(((insn.raw >> 36) & 7u) + 1u);
+        const uint32_t ncomps = std::min<uint32_t>(4u, nregs << (reg_w32 ? 0u : 1u));
+        write_mask = (1u << ncomps) - 1u;
+    }
     const uint32_t dim = static_cast<uint32_t>((insn.raw >> 28) & 3u);
     const bool array_en = ((insn.raw >> 10) & 1u) != 0;
     const bool wide = ((insn.raw >> 8) & 1u) != 0;
-    const bool reg_w32 = ((insn.raw >> 46) & 1u) != 0;
     const bool is_fetch = (eval_op == NTERP_EOP_TEX_FETCH);
     const bool is_gather = (eval_op == NTERP_EOP_TEX_GATHER);
     const uint32_t gather_comp = static_cast<uint32_t>((insn.raw >> 14) & 3u);
@@ -1086,23 +1143,89 @@ bool exec_tex_op(NterpWarpState &warp,
                     have_last_smp = true;
                 }
                 const SamplerInfo &smp = last_smp;
-                float u = bits_to_f32(warp.gpr[l][sr_in]);
-                float v = (dim >= 1u && sr_in + 1u < 64u) ? bits_to_f32(warp.gpr[l][sr_in + 1u]) : 0.0f;
-                float su = smp.normalized ? (u * static_cast<float>(si.width)) : u;
-                float sv = (dim >= 1u) ? (smp.normalized ? (v * static_cast<float>(si.height)) : v) : 0.0f;
-                float sw = 0.0f;
-                int32_t array_z = 0;
-                if (dim == 2u && sr_in + 2u < 64u) {
-                    float w = bits_to_f32(warp.gpr[l][sr_in + 2u]);
-                    sw = smp.normalized ? (w * static_cast<float>(si.max_z)) : w;
-                } else if (array_en) {
-                    uint32_t z_reg = sr_in + ((dim == 0u) ? 1u : 2u);
-                    if (z_reg < 64u) {
-                        array_z = static_cast<int32_t>(std::floor(bits_to_f32(warp.gpr[l][z_reg]) + 0.5f));
-                        if (array_z < 0) array_z = 0;
-                        if (static_cast<uint32_t>(array_z) >= si.max_z) array_z = static_cast<int32_t>(si.max_z - 1u);
+                float raw_c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (is_var_tex) {
+                    uint32_t ncoords = (dim == 0u) ? 1u : (dim == 1u ? 2u : 3u);
+                    if (array_en && ncoords < 4u) ncoords++;
+                    if (var_proj_en && ncoords < 4u) ncoords++;
+                    uint32_t raw_off = (insn.num_srcs >= 3u && insn.src[2] != 0xFFu)
+                        ? nterp_read_src32(warp, l, insn.src[2], insn.fau_page) : 0u;
+                    uint32_t byte_off = is_var_buf ? raw_off : (raw_off * 16u);
+                    uint32_t elem_sz = var_src_f16 ? 2u : 4u;
+                    if (gfx_ctx && gfx_ctx->vary_buf && gfx_ctx->quad && gfx_ctx->vary_stride > 0u && l < 4u) {
+                        const NterpQuadContext &q = *gfx_ctx->quad;
+                        auto read_vf = [&](uint32_t vi, uint32_t comp) -> float {
+                            size_t off = static_cast<size_t>(gfx_ctx->tri_vidx[vi]) * gfx_ctx->vary_stride +
+                                         byte_off + comp * elem_sz;
+                            if (off + elem_sz > gfx_ctx->vary_buf->size()) return 0.0f;
+                            if (var_src_f16) {
+                                uint16_t h = 0;
+                                std::memcpy(&h, gfx_ctx->vary_buf->data() + off, 2u);
+                                return f16_to_f32(h);
+                            }
+                            uint32_t w = 0;
+                            std::memcpy(&w, gfx_ctx->vary_buf->data() + off, 4u);
+                            return bits_to_f32(w);
+                        };
+                        float w0 = q.tri[0] ? q.tri[0]->inv_w : 1.0f;
+                        float w1 = q.tri[1] ? q.tri[1]->inv_w : 1.0f;
+                        float w2 = q.tri[2] ? q.tri[2]->inv_w : 1.0f;
+                        float b0 = q.bary[l][0] * w0;
+                        float b1 = q.bary[l][1] * w1;
+                        float b2 = q.bary[l][2] * w2;
+                        float bsum = b0 + b1 + b2;
+                        float inv_bsum = (std::fabs(bsum) > 1e-12f) ? (1.0f / bsum) : 0.0f;
+                        for (uint32_t c = 0; c < ncoords && c < 4u; ++c) {
+                            raw_c[c] = (b0 * read_vf(0u, c) + b1 * read_vf(1u, c) + b2 * read_vf(2u, c)) * inv_bsum;
+                        }
+                        if (var_proj_en && ncoords >= 2u && std::fabs(raw_c[ncoords - 1u]) > 1e-12f) {
+                            float inv_p = 1.0f / raw_c[ncoords - 1u];
+                            for (uint32_t c = 0; c + 1u < ncoords; ++c) raw_c[c] *= inv_p;
+                        }
+                    }
+                } else {
+                    raw_c[0] = bits_to_f32(warp.gpr[l][sr_in]);
+                    if (dim >= 1u && sr_in + 1u < 64u) raw_c[1] = bits_to_f32(warp.gpr[l][sr_in + 1u]);
+                    if (dim >= 2u && sr_in + 2u < 64u) raw_c[2] = bits_to_f32(warp.gpr[l][sr_in + 2u]);
+                    if (array_en) {
+                        uint32_t z_off = (dim == 0u) ? 1u : ((dim == 1u) ? 2u : 3u);
+                        if (sr_in + z_off < 64u) raw_c[z_off] = bits_to_f32(warp.gpr[l][sr_in + z_off]);
                     }
                 }
+
+                float u = raw_c[0];
+                float v = (dim >= 1u) ? raw_c[1] : 0.0f;
+                float sw = 0.0f;
+                int32_t array_z = 0;
+                const bool is_cube = (dim == 3u);
+                if (is_cube) {
+                    int32_t face = 0;
+                    if (is_var_tex) {
+                        project_cube_coord(raw_c[0], raw_c[1], raw_c[2], &u, &v, &face);
+                    } else {
+                        /* Non-VAR TEX_SINGLE.cube receives pre-projected (u, v) and integer face in sr_in+2. */
+                        face = (sr_in + 2u < 64u) ? static_cast<int32_t>(warp.gpr[l][sr_in + 2u] & 7u) : 0;
+                        if (face > 5) face = 5;
+                    }
+                    int32_t cube_layer = 0;
+                    if (array_en) {
+                        cube_layer = static_cast<int32_t>(std::floor(raw_c[3] + 0.5f));
+                        if (cube_layer < 0) cube_layer = 0;
+                    }
+                    array_z = cube_layer * 6 + face;
+                    if (static_cast<uint32_t>(array_z) >= si.max_z) {
+                        array_z = static_cast<int32_t>(si.max_z - 1u);
+                    }
+                } else if (dim == 2u) {
+                    sw = smp.normalized ? (raw_c[2] * static_cast<float>(si.max_z)) : raw_c[2];
+                } else if (array_en) {
+                    float z_val = (dim == 0u) ? raw_c[1] : raw_c[2];
+                    array_z = static_cast<int32_t>(std::floor(z_val + 0.5f));
+                    if (array_z < 0) array_z = 0;
+                    if (static_cast<uint32_t>(array_z) >= si.max_z) array_z = static_cast<int32_t>(si.max_z - 1u);
+                }
+                float su = (smp.normalized || is_cube) ? (u * static_cast<float>(si.width)) : u;
+                float sv = (dim >= 1u) ? ((smp.normalized || is_cube) ? (v * static_cast<float>(si.height)) : v) : 0.0f;
 
                 auto sample_tap = [&](int32_t tx, int32_t ty, int32_t tz, uint32_t dst[4]) {
                     bool tap_border = false;
@@ -1124,9 +1247,9 @@ bool exec_tex_op(NterpWarpState &warp,
                 if (tex_dbg >= 3 && l == 0) {
                     uint32_t dtbl = 0, didx = 0;
                     decode_tex_handle(handle, wide, &dtbl, &didx);
-                    std::fprintf(stderr, "[tex_single] dim=%u arr=%d wide=%d tbl=%u idx=%u w=%u h=%u z=%u ord=%u bpp=%u fmt22=0x%x u=%.6f su=%.4f wrap=(%u,%u,%u) norm=%d near=(%d,%d)\n",
-                                 dim, array_en ? 1 : 0, wide ? 1 : 0, dtbl, didx, si.width, si.height, si.max_z, si.clump_ord, si.bpp, si.fmt22,
-                                 u, su, smp.wrap_s, smp.wrap_t, smp.wrap_r, smp.normalized ? 1 : 0, smp.min_nearest ? 1 : 0, smp.mag_nearest ? 1 : 0);
+                    std::fprintf(stderr, "[tex_single] dim=%u arr=%d wide=%d tbl=%u idx=%u w=%u h=%u z=%u lvls=%u ss=%u ord=%u bpp=%u fmt22=0x%x u=%.6f su=%.4f az=%d wrap=(%u,%u,%u) norm=%d near=(%d,%d)\n",
+                                 dim, array_en ? 1 : 0, wide ? 1 : 0, dtbl, didx, si.width, si.height, si.max_z, si.levels, si.slice_stride, si.clump_ord, si.bpp, si.fmt22,
+                                 u, su, array_z, smp.wrap_s, smp.wrap_t, smp.wrap_r, smp.normalized ? 1 : 0, smp.min_nearest ? 1 : 0, smp.mag_nearest ? 1 : 0);
                 }
                 const bool linear_filter = (!smp.min_nearest || !smp.mag_nearest);
                 if (!linear_filter) {
@@ -1145,7 +1268,7 @@ bool exec_tex_op(NterpWarpState &warp,
                         float r = bits_to_f32(t0[c]) * (1.0f - ax) + bits_to_f32(t1[c]) * ax;
                         out_vals[c] = f32_to_bits(r);
                     }
-                } else if (dim == 1u) {
+                } else if (dim == 1u || dim == 3u) {
                     float fx = su - 0.5f;
                     float fy = sv - 0.5f;
                     int32_t x0 = static_cast<int32_t>(std::floor(fx));
@@ -1339,7 +1462,7 @@ bool exec_ld_tex_op(NterpWarpState &warp,
         uint32_t zw = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : 0u;
         uint32_t x = xy & 0xFFFFu;
         uint32_t y = (xy >> 16) & 0xFFFFu;
-        uint32_t z = (zw >> 16) & 0xFFFFu;
+        uint32_t z = zw & 0xFFFFu; /* Valhall LEA_TEX/LD_TEX src1 packs z in [15:0], sample/lod in [31:16]. */
         uint32_t tbl = 0, idx = 0;
         if (is_imm) {
             tbl = static_cast<uint32_t>((insn.raw >> 16) & 0xFu);

@@ -1087,7 +1087,23 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         return false;
     }
 
-    /* Allocate and update Set 0 (VS/FS FAU + Fault FB) and Set 2 (Textures + Samplers). */
+    /* Allocate BDA radix table for graphics Set 0 Binding 14/15. */
+    constexpr size_t kGfxBdaRadixEntries = 1024u;
+    ArenaAllocation gfx_bda_radix{};
+    if (!arena_alloc(kGfxBdaRadixEntries * sizeof(uint32_t), 64u, &gfx_bda_radix, stats)) {
+        cleanup();
+        return false;
+    }
+    auto *gfx_radix_u32 = static_cast<uint32_t *>(gfx_bda_radix.cpu_ptr);
+    std::memset(gfx_radix_u32, 0, kGfxBdaRadixEntries * sizeof(uint32_t));
+    gfx_radix_u32[0] = 1u;
+    for (uint32_t i = 0; i < pass->rt_count; ++i) {
+        if (pass->rts[i].guest_va != 0) {
+            gfx_radix_u32[(pass->rts[i].guest_va >> 12) & (kGfxBdaRadixEntries - 1u)] = 1u;
+        }
+    }
+
+    /* Allocate and update Set 0 (VS/FS FAU + Fault FB + BDA Radix) and Set 2 (Textures + Samplers). */
     vk_.reset_desc_pool(device_, desc_pool_, 0);
     VkDescriptorSetLayout set_layouts[3] = {gfx_set0_layout_, set1_layout_, gfx_set2_layout_};
     VkDescriptorSet sets[3] = {};
@@ -1100,9 +1116,12 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         return false;
     }
 
-    VkDescriptorBufferInfo s0_bufs[3] = {
+    const uint32_t s0_bindings[5] = {0u, 1u, 2u, 14u, 15u};
+    VkDescriptorBufferInfo s0_bufs[5] = {
         {vs_fau_alloc.buffer, vs_fau_alloc.offset, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t)},
         {fs_fau_alloc.buffer, fs_fau_alloc.offset, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t)},
+        {fault_fb_alloc.buffer, fault_fb_alloc.offset, 64u},
+        {gfx_bda_radix.buffer, gfx_bda_radix.offset, kGfxBdaRadixEntries * sizeof(uint32_t)},
         {fault_fb_alloc.buffer, fault_fb_alloc.offset, 64u},
     };
     VkDescriptorImageInfo s2_imgs[VULKEND_MAX_GFX_TEXTURES] = {};
@@ -1115,30 +1134,30 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         s2_samps[i].sampler = bound_samplers[i];
     }
 
-    VkWriteDescriptorSet writes[5] = {};
-    for (uint32_t i = 0; i < 3; ++i) {
+    VkWriteDescriptorSet writes[7] = {};
+    for (uint32_t i = 0; i < 5u; ++i) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = sets[0];
-        writes[i].dstBinding = i;
+        writes[i].dstBinding = s0_bindings[i];
         writes[i].descriptorCount = 1;
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i].pBufferInfo = &s0_bufs[i];
     }
-    writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[3].dstSet = sets[2];
-    writes[3].dstBinding = 0;
-    writes[3].descriptorCount = VULKEND_MAX_GFX_TEXTURES;
-    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    writes[3].pImageInfo = s2_imgs;
+    writes[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[5].dstSet = sets[2];
+    writes[5].dstBinding = 0;
+    writes[5].descriptorCount = VULKEND_MAX_GFX_TEXTURES;
+    writes[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[5].pImageInfo = s2_imgs;
 
-    writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[4].dstSet = sets[2];
-    writes[4].dstBinding = 1;
-    writes[4].descriptorCount = VULKEND_MAX_GFX_SAMPLERS;
-    writes[4].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-    writes[4].pImageInfo = s2_samps;
+    writes[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[6].dstSet = sets[2];
+    writes[6].dstBinding = 1;
+    writes[6].descriptorCount = VULKEND_MAX_GFX_SAMPLERS;
+    writes[6].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    writes[6].pImageInfo = s2_samps;
 
-    vk_.update_desc_sets(device_, 5, writes, 0, nullptr);
+    vk_.update_desc_sets(device_, 7, writes, 0, nullptr);
 
     /* Allocate readback staging buffers for all stored color attachments. */
     ArenaAllocation rt_readback[VULKEND_MAX_COLOR_RTS] = {};

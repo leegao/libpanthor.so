@@ -379,7 +379,7 @@ static int translate_compute_spirv(const uint8_t *valhall_code,
 		uint32_t src2 = (uint32_t)((w >> 16) & 0x3FU);
 		uint32_t flow = (uint32_t)((w >> 59) & 0xFU);
 
-		if (op == VH_OP_LOAD_I32 || op == VH_OP_VALHALL_LOAD_I32) {
+		if (op == VH_OP_LOAD_I32 || op == VH_OP_VALHALL_LOAD_I32 || op == VH_OP_VALHALL_LOAD_MEM) {
 			if (enable_bda_xlate_hook && !emitted_bda) {
 				emit_bda_xlate_check(&body, &next_id, reg_ssa[src0]);
 				emitted_bda = true;
@@ -391,12 +391,12 @@ static int translate_compute_spirv(const uint8_t *valhall_code,
 			spv_emit4(&body, SPV_OP_LOAD, ID_UINT, val_id, ptr_id);
 			reg_ssa[dst] = val_id;
 			translated++;
-		} else if (op == VH_OP_STORE_I32 || op == VH_OP_VALHALL_STORE_I32) {
+		} else if (op == VH_OP_STORE_I32 || (op & 0xFFU) == VH_OP_VALHALL_STORE_I32) {
 			if (enable_bda_xlate_hook && !emitted_bda) {
 				emit_bda_xlate_check(&body, &next_id, reg_ssa[src0]);
 				emitted_bda = true;
 			}
-			uint32_t val_reg = (op == VH_OP_VALHALL_STORE_I32) ? dst : src0;
+			uint32_t val_reg = ((op & 0xFFU) == VH_OP_VALHALL_STORE_I32) ? dst : src0;
 			uint32_t ptr_id = next_id++;
 			spv_emit6(&body, SPV_OP_ACCESS_CHAIN, ID_PTR_UNIFORM_UINT, ptr_id,
 				  out_buf_var, ID_CONST_0, ID_GID_VAL);

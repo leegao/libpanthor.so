@@ -37,7 +37,8 @@ enum valhall_jit_op {
 	VH_OP_FSUB_F32     = 0x0B1U, /* dst = f32(src0) - f32(src1) */
 	VH_OP_FMUL_F32     = 0x0B2U, /* dst = f32(src0) * f32(src1) */
 	VH_OP_FMA_F32      = 0x0B3U, /* dst = f32(src0) * f32(src1) + f32(src2) */
-	VH_OP_VALHALL_LOAD_I32   = 0x06BU, /* Real Valhall LOAD (staging reg in [45:40]) */
+	VH_OP_VALHALL_LOAD_MEM   = 0x060U, /* Real Valhall LOAD.i32 (staging reg in [45:40]) */
+	VH_OP_VALHALL_LOAD_I32   = 0x06BU, /* Real Valhall LD_BUFFER (staging reg in [45:40]) */
 	VH_OP_VALHALL_LSHIFT_AND = 0x0B4U, /* Real Valhall LSHIFT_AND.i32 */
 	VH_OP_IADD_IMM_I32 = 0x110U, /* dst = reg[src0] + imm16 (bits [23:8]) */
 	VH_OP_IMUL_IMM_I32 = 0x111U, /* dst = reg[src0] * imm16 (bits [23:8]) */

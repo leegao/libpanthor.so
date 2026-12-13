@@ -390,7 +390,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
             if (rule.op == NTERP_EOP_TEX_FETCH || rule.op == NTERP_EOP_TEX_SINGLE ||
                 rule.op == NTERP_EOP_TEX_GATHER) {
                 if (sb.reorder_seed == 0u) {
-                    exec_tex_op(warp, insn, rule.op, dispatch);
+                    exec_tex_op(warp, insn, rule.op, dispatch, gfx_ctx);
                     return NterpCfStatus::CONTINUE;
                 }
                 uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -401,7 +401,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         saved_regs[l][r] = warp.gpr[l][sr_reg + r];
                     }
                 }
-                exec_tex_op(warp, insn, rule.op, dispatch);
+                exec_tex_op(warp, insn, rule.op, dispatch, gfx_ctx);
                 StagedWriteBatch batch{};
                 for (uint8_t l = 0; l < nlanes; ++l) {
                     if (((active >> l) & 1u) == 0) continue;
@@ -1047,7 +1047,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         uint32_t zw = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : 0u;
                         uint32_t x = xy & 0xFFFFu;
                         uint32_t y = (xy >> 16) & 0xFFFFu;
-                        uint32_t z = (zw >> 16) & 0xFFFFu;
+                        uint32_t z = zw & 0xFFFFu; /* Valhall LEA_TEX/LD_TEX src1 packs z in [15:0], sample/lod in [31:16]. */
                         uint32_t tbl = 0, idx = 0;
                         if (is_imm) {
                             tbl = static_cast<uint32_t>((insn.raw >> 16) & 0xFu);

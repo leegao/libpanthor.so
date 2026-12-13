@@ -250,6 +250,14 @@ target_include_directories(test_nterp_v57_gfx_parity PRIVATE
 target_link_libraries(test_nterp_v57_gfx_parity PRIVATE nterp vulkend panthor_host_runtime pthread ${CMAKE_DL_LIBS})
 add_test(NAME test_nterp_v57_gfx_parity COMMAND test_nterp_v57_gfx_parity)
 
+add_executable(test_nterp_v60_var_tex_3d_cube tests/test_nterp_v60_var_tex_3d_cube.cpp)
+target_link_libraries(test_nterp_v60_var_tex_3d_cube PRIVATE nterp vulkend)
+target_include_directories(test_nterp_v60_var_tex_3d_cube PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/src/vulkend/include
+)
+add_test(NAME test_nterp_v60_var_tex_3d_cube COMMAND test_nterp_v60_var_tex_3d_cube)
+
 # WS-5: 4-Oracle CI CTest Labels (Oracle A: soft-float, B: Lavapipe, C: Z3 miter, D: HW corpus + 639 C_exec)
 set_tests_properties(test_nterp_softfloat_alu PROPERTIES LABELS "oracle;oracle_a")
 set_tests_properties(test_vulkend_lockstep_diff PROPERTIES LABELS "oracle;oracle_b")

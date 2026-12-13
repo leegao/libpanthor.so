@@ -70,6 +70,8 @@ struct kbase_ko_lifted_ctx {
 	kbase_ko_mmu_unmap_fn mmu_unmap_cb;
 	bool explicit_flags_set;
 	int next_doorbell_nr;
+	int event_fd;
+	const void *bound_event_wq;
 	uint32_t sync_gen;
 	uint32_t synced_count;
 	uint32_t hash_tombstones;
@@ -88,6 +90,8 @@ static pthread_mutex_t g_dev_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 #define KBASE_KO_MAX_REG_KBDEVS 64U
 static struct kbase_device *g_registered_kbdevs[KBASE_KO_MAX_REG_KBDEVS];
 extern void kbase_device_list_term(struct kbase_device *kbdev);
+extern void kbase_ko_wq_bind_eventfd(const void *wq, int event_fd);
+extern void kbase_ko_wq_unbind_eventfd(const void *wq);
 
 void kbase_ko_lifted_unregister_kbdev(struct kbase_device *kbdev)
 {
@@ -127,6 +131,26 @@ static struct kbase_context *lctx_get_kctx(struct kbase_ko_lifted_ctx *lctx)
 	if (atomic_read(&kfile->setup_state) != KBASE_FILE_COMPLETE)
 		return NULL;
 	return kfile->kctx;
+}
+
+static void lctx_ensure_event_wq_bound(struct kbase_ko_lifted_ctx *lctx)
+{
+	if (!lctx || lctx->event_fd < 0 || lctx->bound_event_wq)
+		return;
+	struct kbase_context *kctx = lctx_get_kctx(lctx);
+	if (!kctx)
+		return;
+	lctx->bound_event_wq = &kctx->event_queue;
+	kbase_ko_wq_bind_eventfd(lctx->bound_event_wq, lctx->event_fd);
+}
+
+void kbase_ko_lifted_bind_event_fd(void *lctx_opaque, int event_fd)
+{
+	struct kbase_ko_lifted_ctx *lctx = (struct kbase_ko_lifted_ctx *)lctx_opaque;
+	if (!lctx)
+		return;
+	lctx->event_fd = event_fd;
+	lctx_ensure_event_wq_bound(lctx);
 }
 
 
@@ -402,6 +426,8 @@ void *kbase_ko_lifted_open(void *kbdev_opaque,
 	lctx->inode.i_mapping = &lctx->mapping;
 	lctx->filp.f_inode = &lctx->inode;
 	lctx->next_doorbell_nr = 1;
+	lctx->event_fd = -1;
+	lctx->bound_event_wq = NULL;
 
 	/* Lifted kbase_open() in mali_kbase_core_linux.c creates struct kbase_file. */
 	int err = kbdev->mdev.fops->open(&lctx->inode, &lctx->filp);
@@ -450,6 +476,10 @@ void kbase_ko_lifted_close(void *lctx_opaque)
 	}
 	lctx->synced_count = 0;
 
+	if (lctx->bound_event_wq) {
+		kbase_ko_wq_unbind_eventfd(lctx->bound_event_wq);
+		lctx->bound_event_wq = NULL;
+	}
 	struct kbase_context *closing_kctx = lctx_get_kctx(lctx);
 	if (closing_kctx && lctx->kbdev && lctx->kbdev->csf.scheduler.kthread_running) {
 		/* VX504X08X kbase_csf_ctx_term() omits draining pending_sync_update;
@@ -519,8 +549,10 @@ int kbase_ko_lifted_ioctl(void *lctx_opaque, unsigned int cmd, void *arg)
 	long ret = lctx->kbdev->mdev.fops->unlocked_ioctl(&lctx->filp, cmd, (unsigned long)arg);
 
 	if (nr == _IOC_NR(KBASE_IOCTL_SET_FLAGS)) {
-		if (ret == 0)
+		if (ret == 0) {
 			lctx->explicit_flags_set = true;
+			lctx_ensure_event_wq_bound(lctx);
+		}
 		else if (ret == -EPERM && atomic_read(&kfile->setup_state) == KBASE_FILE_COMPLETE)
 			ret = -EINVAL;
 	}
@@ -583,6 +615,7 @@ int kbase_ko_lifted_ensure_kctx(void *lctx_opaque)
 		if (err < 0)
 			return (int)err;
 	}
+	lctx_ensure_event_wq_bound(lctx);
 	return lctx_get_kctx(lctx) ? 0 : -EPERM;
 }
 

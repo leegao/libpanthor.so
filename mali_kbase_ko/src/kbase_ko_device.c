@@ -335,6 +335,8 @@ struct kbase_ko_context *kbase_ko_open(struct kbase_ko_device *dev)
 						csf_release_queue_bridge_cb,
 						NULL,
 						NULL);
+	if (kctx->lifted_ctx && kctx->event_fd >= 0)
+		kbase_ko_lifted_bind_event_fd(kctx->lifted_ctx, kctx->event_fd);
 	if (kctx->as_handle && kctx->lifted_ctx)
 		kbase_ko_default_as_bind_lifted(kctx->as_handle, kctx->lifted_ctx, dev->kbdev);
 
