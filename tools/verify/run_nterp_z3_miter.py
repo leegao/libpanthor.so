@@ -38,6 +38,8 @@ EXTENDED_CLASSES = {
     "atomic",
     "control_flow",
     "subgroup",
+    "memory",
+    "sync",
 }
 
 BOUNDARY_VECTORS = [
@@ -182,6 +184,50 @@ def run_z3_extended_proof(op: dict) -> int:
             prove_unsat("clper_lane2_identity", res_zero_c != lanes4[2])
             res_wrapped = gen.z3_eval_subgroup(op["name"], ir_op, lanes4, sel + z3.BitVecVal(4, 32), c_val, active)
             prove_unsat("clper_mod4_wrap", res_wrapped != res)
+        return proofs
+
+    if sc == "memory":
+        base_va = z3.BitVec("mem_base", 64)
+        hi_junk = z3.BitVec("mem_hi16", 16)
+        base_hi = z3.Concat(hi_junk, z3.Extract(47, 0, base_va))
+        off = z3.SignExt(48, z3.BitVec("mem_off16", 16))
+        idx = z3.ZeroExt(32, z3.BitVec("mem_idx32", 32))
+        stride = z3.ZeroExt(32, z3.BitVec("mem_stride32", 32))
+        val = z3.BitVec("mem_val", 64)
+        mb = int(op.get("mem_bytes", 0))
+        mask48 = z3.BitVecVal(0x0000FFFFFFFFFFFF, 64)
+
+        if ir_op in gen.STRIDED_MEMORY_IR_OPS:
+            eff, masked = gen.z3_eval_memory(ir_op, base_va, idx, stride, val, mb)
+            eff_hi, _ = gen.z3_eval_memory(ir_op, base_hi, idx, stride, val, mb)
+            prove_unsat("va48_upper_ignored", eff != eff_hi)
+            eff_next, _ = gen.z3_eval_memory(ir_op, base_va, idx + z3.BitVecVal(1, 64), stride, val, mb)
+            prove_unsat("stride_linear_step", (eff_next - eff) != stride)
+        elif ir_op == "mem_noop":
+            eff, masked = gen.z3_eval_memory(ir_op, base_va, off, z3.BitVecVal(1, 64), val, mb)
+            eff_hi, _ = gen.z3_eval_memory(ir_op, base_hi, off, z3.BitVecVal(1, 64), val, mb)
+            prove_unsat("va48_upper_ignored", eff != eff_hi)
+            prove_unsat("noop_preserves_val", masked != val)
+        else:
+            eff, masked = gen.z3_eval_memory(ir_op, base_va, off, z3.BitVecVal(1, 64), val, mb)
+            eff_hi, _ = gen.z3_eval_memory(ir_op, base_hi, off, z3.BitVecVal(1, 64), val, mb)
+            prove_unsat("va48_upper_ignored", eff != eff_hi)
+            prove_unsat("offset_additivity", eff != ((base_va & mask48) + off))
+
+        if ir_op != "mem_noop" and 1 <= mb < 8:
+            prove_unsat("width_mask_upper_zero", z3.LShR(masked, mb * 8) != z3.BitVecVal(0, 64))
+        return proofs
+
+    if sc == "sync":
+        active = z3.BitVec("sy_active", 32)
+        pending = z3.BitVec("sy_pending", 8)
+        wait = z3.BitVec("sy_wait", 8)
+        epoch = z3.BitVec("sy_epoch", 32)
+        next_active, next_pending, next_epoch = gen.z3_eval_sync(ir_op, active, pending, wait, epoch)
+        prove_unsat("sync_preserves_active_mask", next_active != active)
+        prove_unsat("sync_clears_waited_slots", (next_pending & wait) != z3.BitVecVal(0, 8))
+        prove_unsat("sync_monotone_clear", (next_pending & ~pending) != z3.BitVecVal(0, 8))
+        prove_unsat("sync_advances_epoch", next_epoch != (epoch + z3.BitVecVal(1, 32)))
         return proofs
 
     return 0
@@ -371,13 +417,13 @@ def main() -> int:
     total_verified = len(alu_specs) + len(ext_specs)
     mode = (
         f"Z3 SMT ({z3_proofs} UNSAT proofs: {z3_proofs - ext_z3_proofs - v2s_proofs} ALU + "
-        f"{ext_z3_proofs} atomic/cf/subgroup + {v2s_proofs} valhall2spirv) + boundary matrix"
+        f"{ext_z3_proofs} atomic/cf/subgroup/memory/sync + {v2s_proofs} valhall2spirv) + boundary matrix"
         if gen.HAS_Z3
         else "offline bit-exact boundary matrix (Z3 codegen syntax-checked)"
     )
     print(
         f"[PASS] test_nterp_z3_miter: verified {total_verified}/{gen.TOTAL_SPECS} specs "
-        f"({len(alu_specs)} ALU + {len(ext_specs)} atomic/control_flow/subgroup), "
+        f"({len(alu_specs)} ALU + {len(ext_specs)} atomic/control_flow/subgroup/memory/sync), "
         f"{total_arch_mod_combos} (arch x StageA x StageC) combos, 0 false SATs [{mode}]."
     )
     return 0

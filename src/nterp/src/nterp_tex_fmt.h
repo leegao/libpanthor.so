@@ -13,6 +13,7 @@ struct SrtCache {
     static constexpr size_t kCap = 16u;
     uint32_t keys[kCap];
     uint64_t vals[kCap];
+    uint32_t strides[kCap];
     uint8_t  valid[kCap];
     SrtCache() noexcept { std::memset(valid, 0, sizeof(valid)); }
 };
@@ -23,11 +24,14 @@ uint64_t nterp_desc_cache_epoch() noexcept;
 /** Bumps the thread-local descriptor cache epoch to invalidate SRT/tex/sampler caches. */
 void nterp_bump_desc_cache_epoch() noexcept;
 
-/** Resolves a Mali Shader Resource Table (SRT) buffer descriptor virtual address. */
+/** Resolves a Mali Shader Resource Table (SRT) buffer descriptor virtual address and optional stride.
+ *  For Buffer Type == 3 (Structure, Type == 9), *out_stride receives desc[4] (element stride in bytes);
+ *  for Simple buffers (Buffer Type == 1) and direct table-62 lookups, *out_stride is 1. */
 uint64_t resolve_srt_buffer_va(const vulkend_dispatch_ctx_t *dispatch,
                                SrtCache *cache,
                                uint32_t table_idx,
-                               uint32_t entry_idx) noexcept;
+                               uint32_t entry_idx,
+                               uint32_t *out_stride = nullptr) noexcept;
 
 /** Returns bytes-per-pixel for a 22-bit Mali pixel format code. */
 uint32_t mali_pixel_fmt_bpp(uint32_t fmt22, uint32_t stride_hint) noexcept;

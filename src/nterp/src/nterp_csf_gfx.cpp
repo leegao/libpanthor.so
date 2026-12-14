@@ -27,11 +27,6 @@ static float u32_to_f32(uint32_t u) noexcept {
     return f;
 }
 
-static uint32_t f32_to_u32(float f) noexcept {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, 4u);
-    return u;
-}
 
 static float clamp01(float v) noexcept {
     if (std::isnan(v) || v < 0.0f) return 0.0f;
@@ -127,7 +122,19 @@ static void read_fau_words(struct vulkend_mem *mem, uint64_t raw_fau,
     *out_count = 0;
     uint64_t va = raw_fau & 0x0000FFFFFFFFFFFFULL;
     uint32_t slots64 = static_cast<uint32_t>((raw_fau >> 56) & 0xFFu);
-    if (!mem || va == 0 || slots64 == 0) return;
+    if (!mem || va == 0) return;
+    if (slots64 == 0u) {
+        /* Frame Shader DCDs (Pre/Post-Frame) can pass a non-null FAU VA with Count=0 in bits[63:56].
+           Read up to 64 words (32 slots) while mapped. */
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < 64u; ++i) {
+            uint32_t w = 0;
+            if (!vulkend_mem_read(mem, 0u, va + i * 4ULL, &w, 4u, VULKEND_ACCESS_READ).ok) break;
+            out_words[n++] = w;
+        }
+        *out_count = n;
+        return;
+    }
     uint32_t n = std::min<uint32_t>(slots64 * 2u, 256u);
     if (vulkend_mem_read(mem, 0u, va, out_words, n * sizeof(uint32_t), VULKEND_ACCESS_READ).ok) {
         *out_count = n;
@@ -208,7 +215,7 @@ static NterpVec4 mali_blend_shader_cb(const NterpVec4 &src, const NterpVec4 &dst
     if (bd->mode == 3u) { /* Off */
         return dst;
     }
-    if (bd->mode == 1u) { /* Opaque */
+    if (bd->mode == 1u || (bd->mode == 0u && !bd->has_decoded_shader)) { /* Opaque (or Shader mode with null/inline-opaque descriptor) */
         if (bd->write_mask & 1u) out.x = s.x;
         if (bd->write_mask & 2u) out.y = s.y;
         if (bd->write_mask & 4u) out.z = s.z;
@@ -320,11 +327,11 @@ struct QueuedGfxDraw {
 std::mutex g_gfx_queue_mu;
 std::unordered_map<uint64_t, std::vector<QueuedGfxDraw>> g_gfx_queues;
 
-static void parse_blend_and_ds(struct vulkend_mem *mem,
-                               const struct csffw_emu_state *st,
-                               QueuedGfxDraw &draw) noexcept {
-    /* Blend descriptors at r50:r51 (low 4 bits = count - 1 or count, base aligned to 16B). */
-    uint64_t raw_blend = reg64(st, 50u);
+static void parse_blend_and_ds_raw(struct vulkend_mem *mem,
+                                   uint32_t as_nr,
+                                   uint64_t raw_blend,
+                                   uint64_t ds_va,
+                                   QueuedGfxDraw &draw) noexcept {
     uint64_t blend_va = raw_blend & 0x0000FFFFFFFFFFF0ULL;
     uint32_t cnt = static_cast<uint32_t>(raw_blend & 0x7u);
     if (cnt == 0u && blend_va != 0) cnt = 1u;
@@ -334,7 +341,7 @@ static void parse_blend_and_ds(struct vulkend_mem *mem,
         draw.blends[i] = MaliBlendDesc{};
         if (blend_va != 0 && i < cnt) {
             uint32_t b[4] = {};
-            if (vulkend_mem_read(mem, 0u, blend_va + i * 16ULL, b, sizeof(b), VULKEND_ACCESS_READ).ok) {
+            if (vulkend_mem_read(mem, as_nr, blend_va + i * 16ULL, b, sizeof(b), VULKEND_ACCESS_READ).ok) {
                 uint32_t mode = b[2] & 3u;
                 uint8_t cmask = static_cast<uint8_t>((b[1] >> 28) & 0xFu);
                 bool enable = ((b[0] >> 9) & 1u) != 0;
@@ -365,11 +372,10 @@ static void parse_blend_and_ds(struct vulkend_mem *mem,
         }
     }
 
-    /* Depth/stencil descriptor at r52:r53 (32 bytes) in Mali CSF RUN_IDVS. */
-    uint64_t ds_va = reg64(st, 52u) & 0x0000FFFFFFFFFFFFULL;
+    ds_va &= 0x0000FFFFFFFFFFFFULL;
     if (ds_va != 0) {
         uint32_t ds[8] = {};
-        if (vulkend_mem_read(mem, 0u, ds_va, ds, sizeof(ds), VULKEND_ACCESS_READ).ok) {
+        if (vulkend_mem_read(mem, as_nr, ds_va, ds, sizeof(ds), VULKEND_ACCESS_READ).ok) {
             draw.ds.front_cmp = (ds[0] >> 4) & 7u;
             draw.ds.front_sfail = (ds[0] >> 7) & 7u;
             draw.ds.front_dfail = (ds[0] >> 10) & 7u;
@@ -390,6 +396,12 @@ static void parse_blend_and_ds(struct vulkend_mem *mem,
             draw.ds.depth_test = (draw.ds.depth_func != 7u) || draw.ds.depth_write;
         }
     }
+}
+
+static void parse_blend_and_ds(struct vulkend_mem *mem,
+                               const struct csffw_emu_state *st,
+                               QueuedGfxDraw &draw) noexcept {
+    parse_blend_and_ds_raw(mem, 0u, reg64(st, 50u), reg64(st, 52u), draw);
 }
 
 /* Converts a float RGBA color to Mali writeback format bytes with swizzle & optional sRGB. */
@@ -544,6 +556,8 @@ struct RtDescInfo {
     uint32_t swizzle = 0u;
     uint32_t bpp = 4u;
     uint32_t row_stride = 0u;
+    uint32_t wb_msaa = 0u;
+    uint32_t surface_stride = 0u;
     uint32_t afbc_body_offset = 0u;
     uint64_t dst_va = 0u;
     uint32_t clr[4] = {};
@@ -555,12 +569,33 @@ struct HostFb {
     uint32_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
     uint32_t rt_count = 0;
     uint32_t zs_fmt = 0;
+    uint32_t layer_index = 0;
+    uint32_t sample_count = 1;
+    uint32_t cur_sample_id = 0;
     RtDescInfo rts[8] = {};
     std::vector<NterpVec4> color[8];
+    std::vector<NterpVec4> msaa_color[8];
     std::vector<uint32_t> raw_color[8]; /* 4 u32s per pixel for raw/integer RTs */
     std::vector<float> depth;
     std::vector<uint8_t> stencil;
 };
+
+static void msaa_sample_offset(uint32_t sample_count, uint32_t s, float *ox, float *oy) noexcept {
+    static constexpr float kPos2[2][2] = {{0.75f, 0.75f}, {0.25f, 0.25f}};
+    static constexpr float kPos4[4][2] = {
+        {0.375f, 0.125f}, {0.875f, 0.375f}, {0.125f, 0.625f}, {0.625f, 0.875f}
+    };
+    static constexpr float kPos8[8][2] = {
+        {0.5625f, 0.3125f}, {0.4375f, 0.6875f}, {0.8125f, 0.5625f}, {0.3125f, 0.1875f},
+        {0.1875f, 0.8125f}, {0.0625f, 0.4375f}, {0.6875f, 0.9375f}, {0.9375f, 0.0625f}
+    };
+    if (sample_count == 2u && s < 2u) { *ox = kPos2[s][0]; *oy = kPos2[s][1]; return; }
+    if (sample_count == 4u && s < 4u) { *ox = kPos4[s][0]; *oy = kPos4[s][1]; return; }
+    if (sample_count == 8u && s < 8u) { *ox = kPos8[s][0]; *oy = kPos8[s][1]; return; }
+    uint32_t g = (sample_count == 16u) ? 4u : 1u;
+    *ox = (static_cast<float>(s % g) + 0.5f) / static_cast<float>(g);
+    *oy = (static_cast<float>((s / g) % g) + 0.5f) / static_cast<float>(g);
+}
 
 static void exec_fragment_quad(NterpVulkendAdapter &adapter,
                                const vulkend_dispatch_ctx_t &frag_dctx,
@@ -572,7 +607,8 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
                                std::vector<uint8_t> *vary_buf,
                                uint32_t vary_stride,
                                HostFb &fb,
-                               uint64_t &occlusion_passed) noexcept {
+                               uint64_t &occlusion_passed,
+                               const uint16_t *sample_cov = nullptr) noexcept {
     if (quad.coverage_mask == 0u) return;
 
     uint8_t live_mask = quad.coverage_mask;
@@ -711,8 +747,8 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
         uint32_t py = quad.quad_y + ((l >> 1) & 1u);
         warp.gpr[l][59] = ((py & 0xFFFFu) << 16) | (px & 0xFFFFu);
         warp.gpr[l][60] = ((live_mask >> l) & 1u) ? 0x0000FFFFu : 0u;
-        warp.gpr[l][61] = front_facing ? 1u : 0u;
-        warp.gpr[l][62] = f32_to_u32(quad.depth[l]);
+        warp.gpr[l][61] = (front_facing ? 1u : 0u) | ((fb.cur_sample_id & 0x1Fu) << 16);
+        warp.gpr[l][62] = fb.layer_index & 0xFFu;
     }
 
     if (adapter.execute_graphics_warp(&frag_dctx, frag_shader, warp, &gfx_ctx) != 0) {
@@ -780,6 +816,16 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
                 std::memcpy(&fb.raw_color[rt][idx * 4u], gfx_ctx.rt_raw[rt][l], 16u);
             } else {
                 fb.color[rt][idx] = gfx_ctx.rt_color[rt][l];
+                if (!fb.msaa_color[rt].empty() && fb.sample_count > 1u) {
+                    const uint16_t smask = sample_cov
+                        ? sample_cov[l]
+                        : static_cast<uint16_t>((1u << fb.sample_count) - 1u);
+                    for (uint32_t s = 0; s < fb.sample_count; ++s) {
+                        if ((smask >> s) & 1u) {
+                            fb.msaa_color[rt][idx * fb.sample_count + s] = gfx_ctx.rt_color[rt][l];
+                        }
+                    }
+                }
             }
         }
     }
@@ -846,6 +892,8 @@ static void rasterize_triangle_live(NterpVulkendAdapter &adapter,
             quad.tri[1] = &v1;
             quad.tri[2] = &v2;
 
+            uint16_t sample_cov[4] = {0u, 0u, 0u, 0u};
+            const bool use_msaa = (fb.sample_count > 1u && fb.sample_count <= 16u);
             for (uint8_t l = 0; l < 4u; ++l) {
                 uint32_t px = qx + (l & 1u);
                 uint32_t py = qy + ((l >> 1) & 1u);
@@ -856,27 +904,45 @@ static void rasterize_triangle_live(NterpVulkendAdapter &adapter,
                 float e1 = edge(v2.x, v2.y, v0.x, v0.y, sx, sy);
                 float e2 = edge(v0.x, v0.y, v1.x, v1.y, sx, sy);
 
-                float se0 = e0 * sign;
-                float se1 = e1 * sign;
-                float se2 = e2 * sign;
-
                 quad.bary[l][0] = e0 * inv_area;
                 quad.bary[l][1] = e1 * inv_area;
                 quad.bary[l][2] = e2 * inv_area;
                 quad.depth[l] = quad.bary[l][0] * v0.z + quad.bary[l][1] * v1.z + quad.bary[l][2] * v2.z;
 
-                bool inside = (se0 > 0.0f || (se0 == 0.0f && tl0)) &&
-                              (se1 > 0.0f || (se1 == 0.0f && tl1)) &&
-                              (se2 > 0.0f || (se2 == 0.0f && tl2));
-                if (inside &&
+                const bool in_clip =
                     static_cast<int32_t>(px) >= clip_x0 && static_cast<int32_t>(px) <= clip_x1 &&
-                    static_cast<int32_t>(py) >= clip_y0 && static_cast<int32_t>(py) <= clip_y1) {
-                    quad.coverage_mask |= static_cast<uint8_t>(1u << l);
+                    static_cast<int32_t>(py) >= clip_y0 && static_cast<int32_t>(py) <= clip_y1;
+                if (!in_clip) continue;
+                if (use_msaa) {
+                    uint16_t sm = 0u;
+                    for (uint32_t s = 0; s < fb.sample_count; ++s) {
+                        float ox = 0.5f, oy = 0.5f;
+                        msaa_sample_offset(fb.sample_count, s, &ox, &oy);
+                        float me0 = edge(v1.x, v1.y, v2.x, v2.y, static_cast<float>(px) + ox, static_cast<float>(py) + oy) * sign;
+                        float me1 = edge(v2.x, v2.y, v0.x, v0.y, static_cast<float>(px) + ox, static_cast<float>(py) + oy) * sign;
+                        float me2 = edge(v0.x, v0.y, v1.x, v1.y, static_cast<float>(px) + ox, static_cast<float>(py) + oy) * sign;
+                        if ((me0 > 0.0f || (me0 == 0.0f && tl0)) &&
+                            (me1 > 0.0f || (me1 == 0.0f && tl1)) &&
+                            (me2 > 0.0f || (me2 == 0.0f && tl2))) {
+                            sm |= static_cast<uint16_t>(1u << s);
+                        }
+                    }
+                    sample_cov[l] = sm;
+                    if (sm != 0u) quad.coverage_mask |= static_cast<uint8_t>(1u << l);
+                } else {
+                    float se0 = e0 * sign;
+                    float se1 = e1 * sign;
+                    float se2 = e2 * sign;
+                    bool inside = (se0 > 0.0f || (se0 == 0.0f && tl0)) &&
+                                  (se1 > 0.0f || (se1 == 0.0f && tl1)) &&
+                                  (se2 > 0.0f || (se2 == 0.0f && tl2));
+                    if (inside) quad.coverage_mask |= static_cast<uint8_t>(1u << l);
                 }
             }
             if (quad.coverage_mask != 0u) {
                 exec_fragment_quad(adapter, frag_dctx, frag_shader, draw, quad, tri_vidx,
-                                   is_front, vary_buf, vary_stride, fb, occlusion_passed);
+                                   is_front, vary_buf, vary_stride, fb, occlusion_passed,
+                                   use_msaa ? sample_cov : nullptr);
             }
         }
     }
@@ -1051,6 +1117,28 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
     uint64_t occlusion_passed = 0;
 
     if (draw.is_fullscreen) {
+        if (debug_log >= 4) {
+            std::fprintf(stderr, "[nterp_csf_gfx] FULLSCREEN_FRAG va=0x%llx insns=%zu fau=%u srt=0x%llx\n",
+                         static_cast<unsigned long long>(draw.frag_shader_va),
+                         frag_shader.insns.size(), draw.frag_fau_cnt,
+                         static_cast<unsigned long long>(draw.frag_srt_va));
+            for (size_t i = 0; i < frag_shader.insns.size(); ++i) {
+                const auto &in = frag_shader.insns[i];
+                const auto &m = kNterpOpMeta[in.opcode];
+                std::fprintf(stderr, "  %03zu: %016llx %-12s %-7s dst=%u srcs=[%u,%u,%u] swz=[%u,%u,%u]\n",
+                             i * 8u, static_cast<unsigned long long>(in.raw),
+                             m.name ? m.name : "?", m.variant ? m.variant : "",
+                             in.dst, in.src[0], in.src[1], in.src[2],
+                             in.swz[0], in.swz[1], in.swz[2]);
+            }
+            if (draw.frag_fau_cnt > 0u) {
+                std::fprintf(stderr, "  FRAG_FAU(%u):", draw.frag_fau_cnt);
+                for (uint32_t i = 0; i < std::min<uint32_t>(draw.frag_fau_cnt, 32u); ++i) {
+                    std::fprintf(stderr, " u%u=0x%08x", i, draw.frag_fau[i]);
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
         uint32_t x0 = std::max(fb.min_x, draw.scissor_min_x);
         uint32_t y0 = std::max(fb.min_y, draw.scissor_min_y);
         uint32_t x1 = std::min(fb.max_x, draw.scissor_max_x);
@@ -1509,7 +1597,9 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
     draw.scissor_max_y = (st->cshwif_regs[43] >> 16) & 0xFFFFu;
     draw.dcd_flags0 = st->cshwif_regs[57];
     draw.dcd_flags1 = st->cshwif_regs[58];
-    parse_blend_and_ds(mem, st, draw);
+    /* RUN_FULLSCREEN does not use r50:r51 (Blend) or r52:r53 (Depth/Stencil);
+       those registers may hold stale pointers from prior dispatches. Default to
+       opaque color write with depth/stencil disabled. */
 
     if (debug_log >= 2) {
         std::fprintf(stderr, "[nterp_csf_gfx] QUEUE_FULLSCREEN tiler=0x%llx frag=0x%llx(%zu) box=(%u..%u,%u..%u)\n",
@@ -1643,6 +1733,8 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         return vulkend_exec_csf_fragment_pass(mem, as_nr, fbd_va);
     }
 
+    fb.layer_index = (fbp[0] >> 24) & 0xFFu;
+    fb.sample_count = 1u << (fbp[11] & 7u);
     fb.rt_count = std::min<uint32_t>(((fbp[11] >> 19) & 0xFu) + 1u, 8u);
     bool has_zs_ext = ((fbp[12] >> 21) & 1u) != 0;
     uint8_t s_clear = static_cast<uint8_t>(fbp[12] & 0xFFu);
@@ -1728,6 +1820,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         ri.write_en = (rtd[1] & 1u) != 0;
         ri.wb_fmt = (rtd[1] >> 3) & 0x1Fu;
         ri.blk_fmt = (rtd[1] >> 8) & 0xFu;
+        ri.wb_msaa = (rtd[1] >> 12) & 3u;
         ri.srgb = ((rtd[1] >> 14) & 1u) != 0;
         ri.swizzle = (rtd[1] >> 16) & 0xFFFu;
         ri.clean_write = ((rtd[1] >> 31) & 1u) != 0;
@@ -1736,13 +1829,18 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         ri.afbc_wide = ((rtd[2] >> 2) & 1u) != 0;
         ri.dst_va = (static_cast<uint64_t>(rtd[9]) << 32) | rtd[8];
         ri.bpp = color_format_bpp(ri.wb_fmt);
-        ri.row_stride = rtd[10] ? rtd[10] : (fb.width * ri.bpp);
+        const uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
+        ri.row_stride = raw_rstride ? raw_rstride : (fb.width * ri.bpp);
+        ri.surface_stride = rtd[11];
         ri.afbc_body_offset = rtd[11];
         ri.is_raw = (ri.int_fmt == 0u || ri.int_fmt >= 32u || ri.wb_fmt <= 7u);
         for (int k = 0; k < 4; ++k) ri.clr[k] = rtd[12 + k];
         ri.clear_rgba = decode_rtd_clear_rgba(ri.int_fmt, ri.clr);
 
         fb.color[rt].assign(npix, ri.clear_rgba);
+        if (fb.sample_count > 1u && fb.sample_count <= 16u && !ri.is_raw) {
+            fb.msaa_color[rt].assign(npix * fb.sample_count, ri.clear_rgba);
+        }
         if (ri.is_raw) {
             fb.raw_color[rt].resize(npix * 4u);
             for (size_t p = 0; p < npix; ++p) {
@@ -1823,8 +1921,94 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         }
     }
 
+    if (debug_log >= 4 && draws.empty()) {
+        uint32_t fbp2[16] = {};
+        vulkend_mem_read(mem, as_nr, base_va + 64ULL, fbp2, sizeof(fbp2), VULKEND_ACCESS_READ);
+        std::fprintf(stderr, "[nterp_csf_gfx] FBD_EMPTY_DRAWS fbd=0x%llx tiler=0x%llx rt_cnt=%u wh=(%u,%u) fbp0..7=(%08x %08x %08x %08x %08x %08x %08x %08x) fbp11=0x%08x pre=(%08x %08x %08x %08x)\n",
+                     static_cast<unsigned long long>(base_va), static_cast<unsigned long long>(tiler_va),
+                     fb.rt_count, fb.width, fb.height,
+                     fbp[0], fbp[1], fbp[2], fbp[3], fbp[4], fbp[5], fbp[6], fbp[7], fbp[11],
+                     fbp2[0], fbp2[1], fbp2[2], fbp2[3]);
+        for (uint32_t rt = 0; rt < fb.rt_count; ++rt) {
+            uint32_t rtd[16] = {};
+            vulkend_mem_read(mem, as_nr, rt_base_va + rt * 64ULL, rtd, sizeof(rtd), VULKEND_ACCESS_READ);
+            std::fprintf(stderr, "  rtd[%u]: %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x\n",
+                         rt, rtd[0], rtd[1], rtd[2], rtd[3], rtd[4], rtd[5], rtd[6], rtd[7],
+                         rtd[8], rtd[9], rtd[10], rtd[11]);
+        }
+    }
+    auto run_frame_shader_dcd = [&](uint64_t dcd_va) {
+        uint32_t d[32] = {};
+        if (!vulkend_mem_read(mem, as_nr, dcd_va, d, sizeof(d), VULKEND_ACCESS_READ).ok) return;
+        uint64_t spd_va = ((static_cast<uint64_t>(d[27]) << 32) | d[26]) & 0x0000FFFFFFFFFFFFULL;
+        if (spd_va == 0) return;
+        QueuedGfxDraw fd{};
+        fd.is_fullscreen = true;
+        fd.frag_shader_va = read_spd_shader_va(mem, spd_va);
+        if (fd.frag_shader_va == 0) return;
+        scan_gfx_shader(mem, fd.frag_shader_va, fd.frag_code);
+        if (fd.frag_code.empty()) return;
+        fd.frag_srt_va = (((static_cast<uint64_t>(d[25]) << 32) | d[24]) & 0x0000FFFFFFFFFFFFULL) & ~0x3FULL;
+        uint64_t raw_fau = (static_cast<uint64_t>(d[31]) << 32) | d[30];
+        read_fau_words(mem, raw_fau, fd.frag_fau, &fd.frag_fau_cnt);
+        uint64_t tsd_va = ((static_cast<uint64_t>(d[29]) << 32) | d[28]) & 0x0000FFFFFFFFFFFFULL;
+        read_tsd_ptrs(mem, tsd_va, &fd.frag_tls, &fd.frag_wls);
+        fd.dcd_flags0 = d[0];
+        fd.dcd_flags1 = d[1];
+        fd.scissor_min_x = fb.min_x;
+        fd.scissor_min_y = fb.min_y;
+        fd.scissor_max_x = fb.max_x;
+        fd.scissor_max_y = fb.max_y;
+        uint64_t raw_blend = (static_cast<uint64_t>(d[13]) << 32) | d[12];
+        uint64_t ds_va = (static_cast<uint64_t>(d[11]) << 32) | d[10];
+        parse_blend_and_ds_raw(mem, as_nr, raw_blend, ds_va, fd);
+        if (fb.sample_count > 1u && fb.sample_count <= 16u) {
+            std::vector<NterpVec4> accum[8];
+            for (uint32_t rt = 0; rt < fb.rt_count; ++rt) {
+                accum[rt].assign(npix, NterpVec4{0.0f, 0.0f, 0.0f, 0.0f});
+            }
+            for (uint32_t s = 0; s < fb.sample_count; ++s) {
+                fb.cur_sample_id = s;
+                run_queued_draw(mem, as_nr, fd, fb, debug_log);
+                for (uint32_t rt = 0; rt < fb.rt_count; ++rt) {
+                    for (size_t i = 0; i < npix; ++i) {
+                        accum[rt][i].x += fb.color[rt][i].x;
+                        accum[rt][i].y += fb.color[rt][i].y;
+                        accum[rt][i].z += fb.color[rt][i].z;
+                        accum[rt][i].w += fb.color[rt][i].w;
+                    }
+                }
+            }
+            fb.cur_sample_id = 0u;
+            const float inv_n = 1.0f / static_cast<float>(fb.sample_count);
+            for (uint32_t rt = 0; rt < fb.rt_count; ++rt) {
+                for (size_t i = 0; i < npix; ++i) {
+                    fb.color[rt][i].x = accum[rt][i].x * inv_n;
+                    fb.color[rt][i].y = accum[rt][i].y * inv_n;
+                    fb.color[rt][i].z = accum[rt][i].z * inv_n;
+                    fb.color[rt][i].w = accum[rt][i].w * inv_n;
+                }
+            }
+        } else {
+            run_queued_draw(mem, as_nr, fd, fb, debug_log);
+        }
+    };
+
+    const uint64_t frame_dcds_va = ((static_cast<uint64_t>(fbp[7]) << 32) | fbp[6]) & 0x0000FFFFFFFFFFFFULL;
+    const uint32_t pre0_mode = fbp[0] & 7u;
+    const uint32_t pre1_mode = (fbp[0] >> 3) & 7u;
+    const uint32_t post_mode = (fbp[0] >> 6) & 7u;
+    if (frame_dcds_va != 0) {
+        if (pre0_mode != 0u) run_frame_shader_dcd(frame_dcds_va + 0ULL);
+        if (pre1_mode != 0u) run_frame_shader_dcd(frame_dcds_va + 128ULL);
+    }
+
     for (const auto &d : draws) {
         run_queued_draw(mem, as_nr, d, fb, debug_log);
+    }
+
+    if (frame_dcds_va != 0 && post_mode != 0u) {
+        run_frame_shader_dcd(frame_dcds_va + 256ULL);
     }
 
     /* Write back all active RTs (Linear and 16x16 U-Interleaved). */
@@ -1886,56 +2070,77 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
             }
             continue;
         }
-        if (ri.blk_fmt == 2u) {
-            std::vector<uint8_t> row_buf(static_cast<size_t>(fb.max_x - fb.min_x + 1u) * ri.bpp);
-            for (uint32_t y = fb.min_y; y <= fb.max_y; ++y) {
-                for (uint32_t x = fb.min_x; x <= fb.max_x; ++x) {
-                    size_t idx = static_cast<size_t>(y) * fb.width + x;
-                    uint8_t px[16] = {};
-                    const uint32_t *rawp = ri.is_raw ? &fb.raw_color[rt][idx * 4u] : ri.clr;
-                    pack_rgba_to_wb(fb.color[rt][idx], rawp, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
-                    std::memcpy(row_buf.data() + static_cast<size_t>(x - fb.min_x) * ri.bpp, px, ri.bpp);
+        const bool msaa_layered = (!fb.msaa_color[rt].empty() && fb.sample_count > 1u &&
+                                   ri.wb_msaa == 3u && ri.surface_stride > 0u);
+        const bool msaa_average = (!fb.msaa_color[rt].empty() && fb.sample_count > 1u &&
+                                   ri.wb_msaa == 1u && !draws.empty());
+        const uint32_t wb_surfaces = msaa_layered ? fb.sample_count : 1u;
+        auto get_wb_color = [&](size_t idx, uint32_t surf) -> NterpVec4 {
+            if (msaa_layered) return fb.msaa_color[rt][idx * fb.sample_count + surf];
+            if (msaa_average) {
+                NterpVec4 acc{0.0f, 0.0f, 0.0f, 0.0f};
+                for (uint32_t s = 0; s < fb.sample_count; ++s) {
+                    const auto &c = fb.msaa_color[rt][idx * fb.sample_count + s];
+                    acc.x += c.x; acc.y += c.y; acc.z += c.z; acc.w += c.w;
                 }
-                uint64_t va = ri.dst_va + static_cast<uint64_t>(y) * ri.row_stride + static_cast<uint64_t>(fb.min_x) * ri.bpp;
-                vulkend_mem_write(mem, as_nr, va, row_buf.data(), row_buf.size());
+                const float inv = 1.0f / static_cast<float>(fb.sample_count);
+                return NterpVec4{acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv};
             }
-        } else {
-            uint32_t tile_bytes = 256u * ri.bpp;
-            std::vector<uint8_t> tile_buf(tile_bytes);
-            uint32_t tx0 = fb.min_x >> 4, tx1 = fb.max_x >> 4;
-            uint32_t ty0 = fb.min_y >> 4, ty1 = fb.max_y >> 4;
-            for (uint32_t ty = ty0; ty <= ty1; ++ty) {
-                for (uint32_t tx = tx0; tx <= tx1; ++tx) {
-                    uint64_t tile_va = ri.dst_va + static_cast<uint64_t>(ty) * ri.row_stride +
-                                       static_cast<uint64_t>(tx) * tile_bytes;
-                    uint32_t x0 = tx << 4, y0 = ty << 4;
-                    bool full_tile = (x0 >= fb.min_x && (x0 + 15u) <= fb.max_x &&
-                                      y0 >= fb.min_y && (y0 + 15u) <= fb.max_y);
-                    if (full_tile) {
-                        for (uint32_t ly = 0; ly < 16u; ++ly) {
-                            for (uint32_t lx = 0; lx < 16u; ++lx) {
-                                size_t idx = static_cast<size_t>(y0 + ly) * fb.width + (x0 + lx);
-                                uint8_t px[16] = {};
-                                const uint32_t *rawp = ri.is_raw ? &fb.raw_color[rt][idx * 4u] : ri.clr;
-                                pack_rgba_to_wb(fb.color[rt][idx], rawp, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
-                                std::memcpy(tile_buf.data() + static_cast<size_t>(morton_interleave_16x16(lx, ly)) * ri.bpp,
-                                            px, ri.bpp);
+            return fb.color[rt][idx];
+        };
+        for (uint32_t surf = 0; surf < wb_surfaces; ++surf) {
+            const uint64_t surf_dst_va = ri.dst_va + static_cast<uint64_t>(surf) * ri.surface_stride;
+            if (ri.blk_fmt == 2u) {
+                std::vector<uint8_t> row_buf(static_cast<size_t>(fb.max_x - fb.min_x + 1u) * ri.bpp);
+                for (uint32_t y = fb.min_y; y <= fb.max_y; ++y) {
+                    for (uint32_t x = fb.min_x; x <= fb.max_x; ++x) {
+                        size_t idx = static_cast<size_t>(y) * fb.width + x;
+                        uint8_t px[16] = {};
+                        const uint32_t *rawp = ri.is_raw ? &fb.raw_color[rt][idx * 4u] : ri.clr;
+                        pack_rgba_to_wb(get_wb_color(idx, surf), rawp, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
+                        std::memcpy(row_buf.data() + static_cast<size_t>(x - fb.min_x) * ri.bpp, px, ri.bpp);
+                    }
+                    uint64_t va = surf_dst_va + static_cast<uint64_t>(y) * ri.row_stride + static_cast<uint64_t>(fb.min_x) * ri.bpp;
+                    vulkend_mem_write(mem, as_nr, va, row_buf.data(), row_buf.size());
+                }
+            } else {
+                uint32_t tile_bytes = 256u * ri.bpp;
+                std::vector<uint8_t> tile_buf(tile_bytes);
+                uint32_t tx0 = fb.min_x >> 4, tx1 = fb.max_x >> 4;
+                uint32_t ty0 = fb.min_y >> 4, ty1 = fb.max_y >> 4;
+                for (uint32_t ty = ty0; ty <= ty1; ++ty) {
+                    for (uint32_t tx = tx0; tx <= tx1; ++tx) {
+                        uint64_t tile_va = surf_dst_va + static_cast<uint64_t>(ty) * ri.row_stride +
+                                           static_cast<uint64_t>(tx) * tile_bytes;
+                        uint32_t x0 = tx << 4, y0 = ty << 4;
+                        bool full_tile = (x0 >= fb.min_x && (x0 + 15u) <= fb.max_x &&
+                                          y0 >= fb.min_y && (y0 + 15u) <= fb.max_y);
+                        if (full_tile) {
+                            for (uint32_t ly = 0; ly < 16u; ++ly) {
+                                for (uint32_t lx = 0; lx < 16u; ++lx) {
+                                    size_t idx = static_cast<size_t>(y0 + ly) * fb.width + (x0 + lx);
+                                    uint8_t px[16] = {};
+                                    const uint32_t *rawp = ri.is_raw ? &fb.raw_color[rt][idx * 4u] : ri.clr;
+                                    pack_rgba_to_wb(get_wb_color(idx, surf), rawp, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
+                                    std::memcpy(tile_buf.data() + static_cast<size_t>(morton_interleave_16x16(lx, ly)) * ri.bpp,
+                                                px, ri.bpp);
+                                }
                             }
-                        }
-                        vulkend_mem_write(mem, as_nr, tile_va, tile_buf.data(), tile_bytes);
-                    } else {
-                        uint32_t ly0 = (y0 < fb.min_y) ? (fb.min_y - y0) : 0u;
-                        uint32_t ly1 = (y0 + 15u > fb.max_y) ? (fb.max_y - y0) : 15u;
-                        uint32_t lx0 = (x0 < fb.min_x) ? (fb.min_x - x0) : 0u;
-                        uint32_t lx1 = (x0 + 15u > fb.max_x) ? (fb.max_x - x0) : 15u;
-                        for (uint32_t ly = ly0; ly <= ly1; ++ly) {
-                            for (uint32_t lx = lx0; lx <= lx1; ++lx) {
-                                size_t idx = static_cast<size_t>(y0 + ly) * fb.width + (x0 + lx);
-                                uint8_t px[16] = {};
-                                const uint32_t *rawp = ri.is_raw ? &fb.raw_color[rt][idx * 4u] : ri.clr;
-                                pack_rgba_to_wb(fb.color[rt][idx], rawp, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
-                                uint64_t va = tile_va + static_cast<uint64_t>(morton_interleave_16x16(lx, ly)) * ri.bpp;
-                                vulkend_mem_write(mem, as_nr, va, px, ri.bpp);
+                            vulkend_mem_write(mem, as_nr, tile_va, tile_buf.data(), tile_bytes);
+                        } else {
+                            uint32_t ly0 = (y0 < fb.min_y) ? (fb.min_y - y0) : 0u;
+                            uint32_t ly1 = (y0 + 15u > fb.max_y) ? (fb.max_y - y0) : 15u;
+                            uint32_t lx0 = (x0 < fb.min_x) ? (fb.min_x - x0) : 0u;
+                            uint32_t lx1 = (x0 + 15u > fb.max_x) ? (fb.max_x - x0) : 15u;
+                            for (uint32_t ly = ly0; ly <= ly1; ++ly) {
+                                for (uint32_t lx = lx0; lx <= lx1; ++lx) {
+                                    size_t idx = static_cast<size_t>(y0 + ly) * fb.width + (x0 + lx);
+                                    uint8_t px[16] = {};
+                                    const uint32_t *rawp = ri.is_raw ? &fb.raw_color[rt][idx * 4u] : ri.clr;
+                                    pack_rgba_to_wb(get_wb_color(idx, surf), rawp, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
+                                    uint64_t va = tile_va + static_cast<uint64_t>(morton_interleave_16x16(lx, ly)) * ri.bpp;
+                                    vulkend_mem_write(mem, as_nr, va, px, ri.bpp);
+                                }
                             }
                         }
                     }

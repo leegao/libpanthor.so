@@ -925,13 +925,13 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         s1 = apply_int_swz32(raw_s1, insn.swz[1], is_signed);
         s2 = apply_int_swz32(raw_s2, insn.swz[2], is_signed);
     } else if (rule.swz == NTERP_SWZ_V2I16) {
-        s0 = apply_v2i16_swz(raw_s0, insn.swz[0]);
+        s0 = nterp_stage_a_v2i16(raw_s0, insn.swz[0], is_signed);
         if (insn.num_srcs >= 2u) {
-            if (insn.swz[1] >= 4u) {
+            if ((rule.stage_flags & kNterpRuleNot2) != 0u && insn.swz[1] >= 4u) {
                 const uint32_t b = apply_int_swz32(raw_s1, insn.swz[1], false) & 0xFFu;
                 s1 = b | (b << 16);
             } else {
-                s1 = apply_v2i16_swz(raw_s1, insn.swz[1]);
+                s1 = nterp_stage_a_v2i16(raw_s1, insn.swz[1], is_signed);
             }
         } else {
             s1 = imm_val;

@@ -68,20 +68,24 @@ static uint16_t f32_to_f16(float f) noexcept {
 
 uint64_t resolve_srt_buffer_va(const vulkend_dispatch_ctx_t *dispatch,
                                       SrtCache *cache,
-                                      uint32_t table_idx, uint32_t entry_idx) noexcept {
+                                      uint32_t table_idx, uint32_t entry_idx,
+                                      uint32_t *out_stride) noexcept {
     uint32_t key = (table_idx << 16) | (entry_idx & 0xFFFFu);
     size_t slot = (table_idx * 7u + entry_idx) & (SrtCache::kCap - 1u);
     if (cache && cache->valid[slot] && cache->keys[slot] == key) {
+        if (out_stride) *out_stride = cache->strides[slot];
         return cache->vals[slot];
     }
     uint64_t res = 0;
+    uint32_t stride = 1u;
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0) {
         if (dispatch && entry_idx < dispatch->ssbo_count) {
             res = dispatch->ssbo_vas[entry_idx];
         }
     } else {
         /* Mali CSF v10+ Resource Table Descriptor: 16 bytes (Address in bits [55:0]),
-         * Buffer Descriptor: 32 bytes (Type/flags in word 0, Size in word 1, Address in words 2..3).
+         * Buffer Descriptor: 32 bytes (Type in word 0[3:0]=9, Buffer type in word 0[7:4]:
+         * 1=Simple, 3=Structure with element Stride in word 4, Size in word 1, Address in words 2..3).
          * Table 62 (0x3E) is a 1-level direct RTD lookup; tables 0..59 are 2-level. */
         uint64_t rtd = 0;
         uint32_t rtd_idx = (table_idx == 62u) ? entry_idx : table_idx;
@@ -93,19 +97,26 @@ uint64_t resolve_srt_buffer_va(const vulkend_dispatch_ctx_t *dispatch,
             res = rtd & 0x0000FFFFFFFFFFFFULL;
         } else {
             uint64_t table_va = rtd & 0x0000FFFFFFFFFFFFULL;
-            uint32_t desc[4] = {};
+            uint32_t desc[5] = {};
             uint64_t entry_va = table_va + static_cast<uint64_t>(entry_idx) * 32ULL;
-            st = vulkend_mem_read(dispatch->mem, dispatch->as_nr, entry_va, desc, 16u, VULKEND_ACCESS_READ);
+            st = vulkend_mem_read(dispatch->mem, dispatch->as_nr, entry_va, desc, sizeof(desc), VULKEND_ACCESS_READ);
             if (st.ok) {
                 res = (static_cast<uint64_t>(desc[3]) << 32) | static_cast<uint64_t>(desc[2]);
+                uint32_t desc_type = desc[0] & 0xFu;
+                uint32_t buf_type = (desc[0] >> 4) & 0xFu;
+                if (desc_type == 9u && buf_type == 3u && desc[4] != 0u) {
+                    stride = desc[4];
+                }
             }
         }
     }
     if (cache) {
         cache->keys[slot] = key;
         cache->vals[slot] = res;
+        cache->strides[slot] = stride;
         cache->valid[slot] = 1u;
     }
+    if (out_stride) *out_stride = stride;
     return res;
 }
 
@@ -600,6 +611,7 @@ struct TexSurfaceInfo {
     uint32_t max_z = 1;
     uint32_t array_size = 1;
     uint32_t levels = 1;
+    uint32_t sample_count = 1;
     uint32_t clump_ord = 0;
     uint32_t bpp = 4;
     uint64_t surfaces_va = 0;
@@ -673,6 +685,7 @@ static bool read_tex_surface_info_uncached(const vulkend_dispatch_ctx_t *dispatc
     out->width = (tex[1] & 0xFFFFu) + 1u;
     out->height = ((tex[1] >> 16) & 0xFFFFu) + 1u;
     out->levels = ((tex[2] >> 16) & 0x1Fu) + 1u;
+    out->sample_count = 1u << ((tex[3] >> 13) & 7u);
     out->surfaces_va = (static_cast<uint64_t>(tex[5]) << 32) | static_cast<uint64_t>(tex[4]);
     const uint32_t tex_dim = (tex[0] >> 4) & 7u; /* 0=Cube, 1=1D, 2=2D, 3=3D */
     out->tex_dim = tex_dim;
@@ -690,7 +703,7 @@ static bool read_tex_surface_info_uncached(const vulkend_dispatch_ctx_t *dispatc
         return false;
     }
     uint32_t plane_type = (plane[0] >> 4) & 0xFu;
-    out->plane_ptr = (static_cast<uint64_t>(plane[3]) << 32) | static_cast<uint64_t>(plane[2]);
+    out->plane_ptr = (static_cast<uint64_t>(plane[3] & 0xFFFFu) << 32) | static_cast<uint64_t>(plane[2]);
     if (plane_type == 6u) { /* AFBC Plane (specs/csf/v10.xml :: AFBC Plane) */
         out->is_afbc = true;
         out->afbc_sb_size = (plane[0] >> 8) & 7u;
@@ -703,13 +716,13 @@ static bool read_tex_surface_info_uncached(const vulkend_dispatch_ctx_t *dispatc
         } else {
             out->bpp = 4u;
         }
-        out->row_stride = plane[4];
+        out->row_stride = plane[4] & 0x07FFFFFFu;
         out->slice_stride = plane[6];
     } else {
         out->clump_ord = (plane[0] >> 8) & 0xFu;
         uint32_t clump_fmt = (plane[0] >> 24) & 0xFFu;
         out->bpp = clump_format_bpp(clump_fmt);
-        out->row_stride = plane[4];
+        out->row_stride = plane[4] & 0x07FFFFFFu;
         out->slice_stride = plane[6];
         if (out->plane_ptr != 0) {
             vulkend_page_info_t pi{};
@@ -725,8 +738,10 @@ static bool read_tex_surface_info_uncached(const vulkend_dispatch_ctx_t *dispatc
 }
 
 static uint64_t calc_texel_va(const vulkend_dispatch_ctx_t *dispatch,
-                              const TexSurfaceInfo &si, uint32_t x, uint32_t y, uint32_t z) noexcept {
+                              const TexSurfaceInfo &si, uint32_t x, uint32_t y, uint32_t z,
+                              uint32_t sample = 0u) noexcept {
     if (si.plane_ptr == 0 || x >= si.width || y >= si.height || z >= si.max_z) return 0ULL;
+    if (sample >= si.sample_count) return 0ULL;
     uint64_t base_ptr = si.plane_ptr;
     uint32_t row_stride = si.row_stride;
     uint32_t slice_stride = si.slice_stride;
@@ -738,29 +753,33 @@ static uint64_t calc_texel_va(const vulkend_dispatch_ctx_t *dispatch,
         uint64_t layer_plane_va = si.surfaces_va + static_cast<uint64_t>(z) * static_cast<uint64_t>(si.levels) * 32ULL;
         uint32_t plane[8] = {};
         if (vulkend_mem_read(dispatch->mem, dispatch->as_nr, layer_plane_va, plane, 32u, VULKEND_ACCESS_READ).ok) {
-            uint64_t lp = (static_cast<uint64_t>(plane[3]) << 32) | static_cast<uint64_t>(plane[2]);
+            uint64_t lp = (static_cast<uint64_t>(plane[3] & 0xFFFFu) << 32) | static_cast<uint64_t>(plane[2]);
             if (lp != 0) {
                 base_ptr = lp;
                 clump_ord = (plane[0] >> 8) & 0xFu;
                 bpp = clump_format_bpp((plane[0] >> 24) & 0xFFu);
-                row_stride = plane[4];
+                row_stride = plane[4] & 0x07FFFFFFu;
                 slice_stride = plane[6];
                 z_off = 0u;
             }
         }
     }
+    /* Mali MSAA Generic Planes lay out consecutive samples spaced by slice_stride within each layer. */
+    const uint64_t slice_off = (si.sample_count > 1u)
+        ? (static_cast<uint64_t>(z_off) * si.sample_count + sample) * slice_stride
+        : static_cast<uint64_t>(z_off) * slice_stride;
     if (clump_ord == 1u) {
         uint32_t tx = x >> 4;
         uint32_t ty = y >> 4;
         uint32_t u_idx = morton_16x16_idx(x & 15u, y & 15u);
         uint32_t t_stride = (row_stride > 0u) ? row_stride : ((si.width + 15u) / 16u) * 256u * bpp;
-        return base_ptr + static_cast<uint64_t>(z_off) * slice_stride +
+        return base_ptr + slice_off +
                static_cast<uint64_t>(ty) * t_stride +
                static_cast<uint64_t>(tx) * 256ULL * bpp +
                static_cast<uint64_t>(u_idx) * bpp;
     }
     uint32_t r_stride = (row_stride > 0u) ? row_stride : si.width * bpp;
-    return base_ptr + static_cast<uint64_t>(z_off) * slice_stride +
+    return base_ptr + slice_off +
            static_cast<uint64_t>(y) * r_stride +
            static_cast<uint64_t>(x) * bpp;
 }
@@ -777,8 +796,9 @@ bool resolve_lea_tex_addr(const vulkend_dispatch_ctx_t *dispatch,
     TexSurfaceInfo si{};
     if (!read_tex_surface_info(dispatch, tbl, idx, &si)) return false;
     uint32_t z = unpack_tex_coord_z(si.tex_dim, zw);
+    uint32_t sample = (si.sample_count > 1u && si.tex_dim != 3u) ? (zw & 0xFFFFu) : 0u;
     if (out_cvt) *out_cvt = si.fmt22 | ((si.bpp & 0xFFu) << 24);
-    if (out_va) *out_va = calc_texel_va(dispatch, si, x, y, z);
+    if (out_va) *out_va = calc_texel_va(dispatch, si, x, y, z, sample);
     return true;
 }
 
@@ -929,7 +949,8 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
                               const TexSurfaceInfo &si,
                               int32_t ix, int32_t iy, int32_t iz,
                               bool clamp_edge,
-                              uint32_t out_rgba[4]) noexcept {
+                              uint32_t out_rgba[4],
+                              uint32_t sample = 0u) noexcept {
     if (clamp_edge) {
         if (ix < 0) ix = 0;
         if (iy < 0) iy = 0;
@@ -1023,7 +1044,7 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
     }
     uint64_t va = calc_texel_va(dispatch, si, static_cast<uint32_t>(ix),
                                 static_cast<uint32_t>(iy),
-                                static_cast<uint32_t>(iz));
+                                static_cast<uint32_t>(iz), sample);
     if (va == 0) {
         out_rgba[0] = out_rgba[1] = out_rgba[2] = out_rgba[3] = 0u;
         return false;
@@ -1128,7 +1149,17 @@ bool exec_tex_op(NterpWarpState &warp,
                     uint32_t z_reg = sr_in + ((dim == 0u) ? 1u : 2u);
                     if (z_reg < 64u) z = static_cast<int32_t>(warp.gpr[l][z_reg]);
                 }
-                sample_texel_rgba(dispatch, si, x, y, z, false, out_vals);
+                const bool texel_off = ((insn.raw >> 11) & 1u) != 0;
+                uint32_t sample = 0u;
+                if (si.sample_count > 1u) {
+                    if (texel_off) {
+                        uint32_t samp_reg = sr_in + ((dim == 0u) ? 1u : 2u) + (array_en ? 1u : 0u);
+                        if (samp_reg < 64u) sample = (warp.gpr[l][samp_reg] >> 16) & 0xFFu;
+                    } else if (!wide) {
+                        sample = static_cast<uint32_t>((handle >> 40) & 0xFFu);
+                    }
+                }
+                sample_texel_rgba(dispatch, si, x, y, z, false, out_vals, sample);
             } else if (is_gather) {
                 float u = bits_to_f32(warp.gpr[l][sr_in]);
                 float v = (sr_in + 1u < 64u) ? bits_to_f32(warp.gpr[l][sr_in + 1u]) : 0.0f;

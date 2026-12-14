@@ -777,7 +777,19 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                     for (uint8_t l = 0; l < nlanes && l < 4u; ++l) {
                         if (((active >> l) & 1u) == 0) continue;
                         uint32_t out_words[4] = {};
-                        if (gfx_ctx && gfx_ctx->vary_buf && gfx_ctx->quad && gfx_ctx->vary_stride > 0u) {
+                        if (gfx_ctx && gfx_ctx->quad && (!gfx_ctx->vary_buf || gfx_ctx->vary_stride == 0u)) {
+                            const uint32_t px = gfx_ctx->quad->quad_x + (l & 1u);
+                            const uint32_t py = gfx_ctx->quad->quad_y + ((l >> 1) & 1u);
+                            const float fc[4] = {
+                                static_cast<float>(px) + 0.5f,
+                                static_cast<float>(py) + 0.5f,
+                                gfx_ctx->quad->depth[l],
+                                1.0f
+                            };
+                            for (uint32_t c = 0; c < vecsize && c < 4u; ++c) {
+                                out_words[c] = f32_to_bits(fc[c]);
+                            }
+                        } else if (gfx_ctx && gfx_ctx->vary_buf && gfx_ctx->quad && gfx_ctx->vary_stride > 0u) {
                             const NterpQuadContext &q = *gfx_ctx->quad;
                             auto read_v_f32 = [&](uint32_t vi, uint32_t comp) -> float {
                                 size_t off = static_cast<size_t>(gfx_ctx->tri_vidx[vi]) * gfx_ctx->vary_stride +
@@ -874,6 +886,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                             idx = static_cast<uint32_t>((insn.raw >> 12) & 0xFu);
                         }
                         uint64_t base_va = 0;
+                        uint32_t stride = 1u;
                         if (gfx_ctx && tbl == 61u && idx == 0u) {
                             base_va = (gfx_ctx->stage == NterpGfxStageCtx::Stage::VARYING)
                                           ? kNterpGfxVaryBufVaBase
@@ -881,9 +894,9 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         } else if (gfx_ctx && (tbl == 60u || (tbl == 61u && idx == 1u))) {
                             base_va = kNterpGfxVaryBufVaBase;
                         } else {
-                            base_va = resolve_srt_buffer_va(dispatch, srt_cache, tbl, idx);
+                            base_va = resolve_srt_buffer_va(dispatch, srt_cache, tbl, idx, &stride);
                         }
-                        uint64_t ea = base_va + static_cast<uint64_t>(byte_off);
+                        uint64_t ea = base_va + static_cast<uint64_t>(byte_off) * static_cast<uint64_t>(stride);
                         if (dst_reg + 1u < 64u) {
                             nterp_stage_c_write64(warp, l, dst_reg, ea);
                         }
@@ -904,8 +917,9 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         uint32_t pkt = (insn.num_srcs >= 2u) ? nterp_read_src32(warp, l, insn.src[1], insn.fau_page) : 0u;
                         uint32_t tbl = (pkt >> 24) & 0x3Fu;
                         uint32_t idx = pkt & 0xFFFFFFu;
-                        uint64_t base_va = resolve_srt_buffer_va(dispatch, srt_cache, tbl, idx);
-                        uint64_t lane_va = base_va + static_cast<uint64_t>(byte_off);
+                        uint32_t stride = 1u;
+                        uint64_t base_va = resolve_srt_buffer_va(dispatch, srt_cache, tbl, idx, &stride);
+                        uint64_t lane_va = base_va + static_cast<uint64_t>(byte_off) * static_cast<uint64_t>(stride);
                         uint8_t buf[16] = {};
                         vulkend_mem_status_t st = vulkend_mem_read(dispatch->mem, dispatch->as_nr,
                                                                    lane_va, buf, xfer_bytes, VULKEND_ACCESS_READ);
@@ -1196,7 +1210,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                     const size_t xfer_bytes = rule.mem_bytes ? rule.mem_bytes : 4u;
                     const bool sign_ext = ((insn.raw >> 39) & 1u) != 0;
                     int32_t byte_off = is_atom
-                        ? static_cast<int32_t>(static_cast<uint8_t>((insn.raw >> 8) & 0xFFu)) * 4
+                        ? static_cast<int32_t>(static_cast<uint8_t>((insn.raw >> 8) & 0xFFu))
                         : static_cast<int32_t>(static_cast<int16_t>(insn.imm32 & 0xFFFFu));
                     uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
                     StagedWriteBatch batch{};
