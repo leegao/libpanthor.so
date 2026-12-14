@@ -162,16 +162,25 @@ static int v2s_translate_to_spirv(void *ctx,
                  out->unsupported_opcode, out->fault_pc_offset);
         emit_v2s_diag(req->diag_sink, VULKEND_DIAG_WARNING, out->fault_pc_offset, msg);
     } else if (out->status == VULKEND_TRANSLATE_ERR_OUT_OF_MEMORY) {
+        out->illegal_encoding = false;
         emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, out->fault_pc_offset,
                       "valhall2spirv: out of memory during translation");
-    } else {
-        out->status = VULKEND_TRANSLATE_ERR_ILLEGAL_ENC;
+    } else if (out->status == VULKEND_TRANSLATE_ERR_ILLEGAL_ENC) {
         out->illegal_encoding = true;
         if (vctx) vctx->translate_illegal_encs++;
         vh_shader_cache_store_negative(&cache_key, (int32_t)out->status,
                                        out->unsupported_opcode, out->fault_pc_offset);
         emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, out->fault_pc_offset,
                       "valhall2spirv: illegal instruction encoding");
+    } else if (out->status == VULKEND_TRANSLATE_ERR_CFG_IRREDUCIBLE) {
+        out->illegal_encoding = false;
+        emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, out->fault_pc_offset,
+                      "valhall2spirv: irreducible CFG could not be structurized");
+    } else {
+        out->status = VULKEND_TRANSLATE_ERR_INTERNAL;
+        out->illegal_encoding = false;
+        emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, out->fault_pc_offset,
+                      "valhall2spirv: internal translation or SPIR-V validation error");
     }
     return -1;
 }

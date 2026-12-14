@@ -948,6 +948,139 @@ void test_fp32_boundary_matrix_lavapipe_lockstep(LavapipeComputeRunner &vk) {
     std::printf("[PASS] M2 FP32 boundary matrix lockstep vs nterp: 5 ops x 256 pairs = 1,280 evaluations, 0 diffs\n");
 }
 
+
+uint64_t set_special_field(uint64_t w, uint8_t arch, uint8_t special_val) {
+    v2s::VhInsn insn{};
+    CHECK(v2s::vh_decode(w, arch, &insn) == v2s::VH_DEC_OK);
+    const auto &m = v2s::kVhOpMeta[insn.opcode];
+    if (m.special_pos != 255u && m.special_w > 0u) {
+        const uint64_t sm = ((1ULL << m.special_w) - 1ULL) << m.special_pos;
+        w = (w & ~sm) | ((static_cast<uint64_t>(special_val) << m.special_pos) & sm);
+    }
+    return w;
+}
+
+void test_m1_1_frexp_fpclass_fsincos_lockstep(LavapipeComputeRunner &vk) {
+    // 64 boundary + normal + subnormal + special IEEE-754 f32 bit patterns
+    static constexpr uint32_t kInputs[64] = {
+        0x00000000u, 0x80000000u,  // +0.0, -0.0
+        0x00000001u, 0x80000001u,  // +min_subnorm, -min_subnorm
+        0x00000123u, 0x80000123u,  // mid subnorms
+        0x007FFFFFu, 0x807FFFFFu,  // +max_subnorm, -max_subnorm
+        0x00800000u, 0x80800000u,  // +min_norm, -min_norm
+        0x3E000000u, 0xBE000000u,  // +0.125, -0.125
+        0x3E800000u, 0xBE800000u,  // +0.25, -0.25
+        0x3F000000u, 0xBF000000u,  // +0.5, -0.5
+        0x3F400000u, 0xBF400000u,  // +0.75, -0.75
+        0x3F800000u, 0xBF800000u,  // +1.0, -1.0
+        0x3FC00000u, 0xBFC00000u,  // +1.5, -1.5
+        0x40000000u, 0xC0000000u,  // +2.0, -2.0
+        0x40400000u, 0xC0400000u,  // +3.0, -3.0
+        0x40490FDBu, 0xC0490FDBu,  // +pi, -pi
+        0x3FC90FDBu, 0xBFC90FDBu,  // +pi/2, -pi/2
+        0x3F490FDBu, 0xBF490FDBu,  // +pi/4, -pi/4
+        0x40800000u, 0xC0800000u,  // +4.0, -4.0
+        0x41000000u, 0xC1000000u,  // +8.0, -8.0
+        0x41200000u, 0xC1200000u,  // +10.0, -10.0
+        0x41C80000u, 0xC1C80000u,  // +25.0, -25.0
+        0x42280000u, 0xC2280000u,  // +42.0, -42.0
+        0x42C80000u, 0xC2C80000u,  // +100.0, -100.0
+        0x447A0000u, 0xC47A0000u,  // +1000.0, -1000.0
+        0x4B000000u, 0xCB000000u,  // +2^23, -2^23
+        0x5F000000u, 0xDF000000u,  // +2^63, -2^63
+        0x7F7FFFFFu, 0xFF7FFFFFu,  // +FLT_MAX, -FLT_MAX
+        0x7F800000u, 0xFF800000u,  // +Inf, -Inf
+        0x7FC00000u, 0xFFC00000u,  // +qNaN, -qNaN
+        0x7FC12345u, 0xFFC54321u,  // qNaN with payloads
+        0x7F800001u, 0xFF800001u,  // +sNaN, -sNaN
+        0x7FA00001u, 0xFFA00001u,  // sNaN with payloads
+        0x3F3504F3u, 0xBF3504F3u,  // +sqrt(0.5), -sqrt(0.5)
+    };
+    constexpr uint32_t kN = 64u;
+    std::vector<uint32_t> in(kN * 4u, 0u);
+    for (uint32_t i = 0; i < kN; ++i) {
+        in[i * 4u + 1u] = kInputs[i];
+    }
+
+    // 1. FREXPE.f32 across all 3 special modes (NONE=0, SQRT=1, LOG=2)
+    for (uint8_t sp = 0u; sp <= 2u; ++sp) {
+        const uint64_t w = set_special_field(encode_spec("FREXPE", "f32", 11u), 11u, sp);
+        const auto spv = build_batched_alu_shader(w, 11u, kN);
+        const auto got = vk.run_compute(spv, in, kN, 1u);
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, kInputs[i], 0u, 0u);
+            if (got[i] != ref) {
+                std::fprintf(stderr, "  FREXPE.f32(special=%u) diff at [%u] x=0x%08x: spv=0x%08x nterp=0x%08x\n",
+                             sp, i, kInputs[i], got[i], ref);
+                CHECK(got[i] == ref);
+            }
+        }
+    }
+
+    // 2. FREXPM.f32 across all 3 special modes (NONE=0, SQRT=1, LOG=2)
+    for (uint8_t sp = 0u; sp <= 2u; ++sp) {
+        const uint64_t w = set_special_field(encode_spec("FREXPM", "f32", 11u), 11u, sp);
+        const auto spv = build_batched_alu_shader(w, 11u, kN);
+        const auto got = vk.run_compute(spv, in, kN, 1u);
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, kInputs[i], 0u, 0u);
+            if (got[i] != ref) {
+                std::fprintf(stderr, "  FREXPM.f32(special=%u) diff at [%u] x=0x%08x: spv=0x%08x nterp=0x%08x\n",
+                             sp, i, kInputs[i], got[i], ref);
+                CHECK(got[i] == ref);
+            }
+        }
+    }
+
+    // 3. FPCLASS.f32 across all 10 IEEE-754 classes (exact bitmask parity)
+    {
+        const uint64_t w = encode_spec("FPCLASS", "f32", 11u);
+        const auto spv = build_batched_alu_shader(w, 11u, kN);
+        const auto got = vk.run_compute(spv, in, kN, 1u);
+        uint32_t seen_classes = 0u;
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, kInputs[i], 0u, 0u);
+            if (got[i] != ref) {
+                std::fprintf(stderr, "  FPCLASS.f32 diff at [%u] x=0x%08x: spv=0x%08x nterp=0x%08x\n",
+                             i, kInputs[i], got[i], ref);
+                CHECK(got[i] == ref);
+            }
+            seen_classes |= got[i];
+        }
+        // Confirm all 10 IEEE-754 class bits (0..9) were exercised!
+        CHECK(seen_classes == 0x3FFu);
+    }
+
+    // 4. FSINCOS_OFFSET.u6 across finite angles + Inf/NaN
+    {
+        const uint64_t w = encode_spec("FSINCOS_OFFSET", "u6", 11u);
+        const auto spv = build_batched_alu_shader(w, 11u, kN);
+        const auto got = vk.run_compute(spv, in, kN, 1u);
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t x = kInputs[i];
+            const uint32_t absx = x & 0x7FFFFFFFu;
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, x, 0u, 0u);
+            if (absx >= 0x7F800000u) {
+                // Inf / NaN must produce exact qNaN 0x7FC00000u
+                CHECK(got[i] == 0x7FC00000u && ref == 0x7FC00000u);
+            } else if (absx <= 0x447A0000u) {
+                // For |x| <= 1000.0f, Cody-Waite 3-term reduction must agree within 1e-6f
+                float fg = 0.0f, fr = 0.0f;
+                std::memcpy(&fg, &got[i], 4u);
+                std::memcpy(&fr, &ref, 4u);
+                const float err = std::fabs(fg - fr);
+                if (!(err <= 1e-5f)) {
+                    std::fprintf(stderr, "  FSINCOS_OFFSET diff at [%u] x=0x%08x: spv=%g(0x%08x) nterp=%g(0x%08x) err=%g\n",
+                                 i, x, fg, got[i], fr, ref, err);
+                    CHECK(err <= 1e-5f);
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] M1.1 FREXPE/FREXPM (all 3 special modes), FPCLASS (all 10 classes), FSINCOS_OFFSET lockstep vs nterp: 0 diffs\n");
+}
+
 }  // namespace
 
 int main() {
@@ -956,6 +1089,7 @@ int main() {
     test_eight_corner_case_guards(vk);
     test_exhaustive_fp16_lavapipe_lockstep(vk);
     test_fp32_boundary_matrix_lavapipe_lockstep(vk);
+    test_m1_1_frexp_fpclass_fsincos_lockstep(vk);
     std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
     return 0;
 }

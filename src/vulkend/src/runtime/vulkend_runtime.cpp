@@ -1114,7 +1114,10 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         preq.workgroup_size[1] = 1u;
         preq.workgroup_size[2] = 1u;
         preq.fau_word_count = job.fau.word_count;
+        preq.wls_size_bytes = job.tsd.wls_size_bytes;
+        preq.tls_size_bytes = job.tsd.tls_size_bytes;
         preq.max_srt_tables = static_cast<uint32_t>(job.srt_tables.size());
+        preq.enable_bda_xlate_hook = has_bda_;
         preq.descriptor_layout = vulkend_default_descriptor_layout();
 
         CachedComputePso pso_pilot{};
@@ -1125,27 +1128,66 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 flush_batch_locked(stats);
             }
             if (ensure_batch_open_locked()) {
-                ArenaAllocation pfau{}, pfault{}, pwls{};
+                constexpr size_t kPilotBdaHashTableBytes =
+                    VULKEND_BDA_HASH_SLOTS * sizeof(vulkend_bda_hash_slot_t);
+                ArenaAllocation pfau{}, pfault{}, pwls{}, ptls{}, pbda_radix{};
                 size_t fau_bytes = std::max<size_t>(std::max<uint32_t>(job.fau.word_count, 64u) * 4u, 256u);
+                size_t wls_bytes = std::max<size_t>(job.tsd.wls_size_bytes, 64u);
+                size_t tls_bytes = std::max<size_t>(job.tsd.tls_size_bytes, 64u);
                 if (arena_alloc(fau_bytes, 64u, &pfau, stats) &&
                     arena_alloc(sizeof(FaultFeedbackHeader), 64u, &pfault, stats) &&
-                    arena_alloc(64u, 64u, &pwls, stats)) {
+                    arena_alloc(wls_bytes, 64u, &pwls, stats) &&
+                    arena_alloc(tls_bytes, 64u, &ptls, stats) &&
+                    arena_alloc(kPilotBdaHashTableBytes, 64u, &pbda_radix, stats)) {
                     std::memset(pfau.cpu_ptr, 0, pfau.size);
                     if (job.fau.word_count > 0) {
                         std::memcpy(pfau.cpu_ptr, job.fau.words, job.fau.word_count * sizeof(uint32_t));
                     }
                     std::memset(pfault.cpu_ptr, 0, sizeof(FaultFeedbackHeader));
-                    VkDescriptorSetLayout layouts[2] = {set0_layout_, set1_layout_};
-                    VkDescriptorSet sets[2] = {};
+                    std::memset(pwls.cpu_ptr, 0, pwls.size);
+                    std::memset(ptls.cpu_ptr, 0, ptls.size);
+
+                    /* Stage any SRT buffers into the arena and register them for BDA loads. */
+                    std::vector<ArenaAllocation> pilot_ssbos;
+                    for (const auto &tbl : job.srt_tables) {
+                        for (const auto &buf : tbl.buffers) {
+                            if (pilot_ssbos.size() >= kMaxSrtSsboBindings) break;
+                            if (buf.address == 0 || buf.size_bytes == 0) continue;
+                            ArenaAllocation salloc{};
+                            if (!arena_alloc(static_cast<size_t>(buf.size_bytes), 64u, &salloc, stats)) {
+                                break;
+                            }
+                            if (!vulkend_mem_read(mem_, job.as_nr, buf.address, salloc.cpu_ptr,
+                                                  static_cast<size_t>(buf.size_bytes),
+                                                  VULKEND_ACCESS_READ).ok) {
+                                break;
+                            }
+                            if (has_bda_ && salloc.bda != 0) {
+                                vulkend_mem_bda_register(mem_, job.as_nr, buf.address,
+                                                         static_cast<size_t>(buf.size_bytes),
+                                                         salloc.bda,
+                                                         VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+                            }
+                            pilot_ssbos.push_back(salloc);
+                        }
+                    }
+
+                    vulkend_mem_bda_fill_hash_table(
+                        mem_, job.as_nr,
+                        static_cast<vulkend_bda_hash_slot_t *>(pbda_radix.cpu_ptr),
+                        VULKEND_BDA_HASH_SLOTS);
+
+                    VkDescriptorSetLayout layouts[3] = {set0_layout_, set1_layout_, set3_layout_};
+                    VkDescriptorSet sets[3] = {};
                     VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
                     ds_ai.descriptorPool = desc_pool_;
-                    ds_ai.descriptorSetCount = 2;
+                    ds_ai.descriptorSetCount = 3;
                     ds_ai.pSetLayouts = layouts;
                     if (vk_.alloc_desc_sets(device_, &ds_ai, sets) == VK_SUCCESS) {
                         std::vector<VkDescriptorBufferInfo> bis;
                         std::vector<VkWriteDescriptorSet> ws;
-                        bis.reserve(3u + kMaxSrtSsboBindings);
-                        ws.reserve(3u + kMaxSrtSsboBindings);
+                        bis.reserve(7u + kMaxSrtSsboBindings);
+                        ws.reserve(7u + kMaxSrtSsboBindings);
                         auto pw = [&](VkDescriptorSet ds, uint32_t b, const ArenaAllocation &a) {
                             bis.push_back({a.buffer, a.offset, a.size});
                             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -1159,24 +1201,34 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                         pw(sets[0], 0, pfau);
                         pw(sets[0], 1, pfault);
                         pw(sets[0], 2, pwls);
+                        pw(sets[0], 14, pbda_radix);
+                        pw(sets[0], 15, pfault);
                         for (uint32_t i = 0; i < kMaxSrtSsboBindings; ++i) {
-                            pw(sets[1], i, pfau);
+                            const ArenaAllocation &a = (i < pilot_ssbos.size()) ? pilot_ssbos[i] : pfau;
+                            pw(sets[1], i, a);
                         }
+                        pw(sets[2], 8, pwls);
+                        pw(sets[2], 9, ptls);
                         vk_.update_desc_sets(device_, static_cast<uint32_t>(ws.size()), ws.data(), 0, nullptr);
                         vk_.cmd_bind_pipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pso_pilot.pipeline);
                         vk_.cmd_bind_desc_sets(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_layout_,
                                                0, 2, sets, 0, nullptr);
+                        vk_.cmd_bind_desc_sets(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_layout_,
+                                               3, 1, &sets[2], 0, nullptr);
                         vk_.cmd_dispatch(batch_.cmd, 1u, 1u, 1u);
+                        batch_.fault_checks.push_back(
+                            BatchedFaultCheck{job.as_nr, pfault, fault_cb, fault_user});
                         batch_.kick_count++;
                         bool ok = flush_batch_locked(stats);
-                        if (ok) {
-                            uint32_t out_words = std::min<uint32_t>(
-                                static_cast<uint32_t>(pfau.size / sizeof(uint32_t)),
-                                vulkend::gpu::kMaxFauWords);
-                            std::memcpy(job.fau.words, pfau.cpu_ptr, out_words * sizeof(uint32_t));
-                            job.fau.word_count = std::max(job.fau.word_count, out_words);
-                            if (stats) stats->pilot_shader_runs++;
+                        if (stats) stats->pilot_shader_runs++;
+                        if (!ok) {
+                            return false;
                         }
+                        uint32_t out_words = std::min<uint32_t>(
+                            static_cast<uint32_t>(pfau.size / sizeof(uint32_t)),
+                            vulkend::gpu::kMaxFauWords);
+                        std::memcpy(job.fau.words, pfau.cpu_ptr, out_words * sizeof(uint32_t));
+                        job.fau.word_count = std::max(job.fau.word_count, out_words);
                     }
                 }
             }

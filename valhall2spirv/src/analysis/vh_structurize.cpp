@@ -1239,8 +1239,16 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     if (out_stats) *out_stats = stats;
 
     if (opts.validate_spirv) {
+        if (const char *inj = std::getenv("VALHALL2SPIRV_TEST_INJECT_VAL_FAILURE")) {
+            if (inj[0] == '1' && out_spirv.size() >= 6u && out_spirv.back() == 0x00010038u) {
+                // Inject a duplicate OpReturn right before OpFunctionEnd so spirv-dis succeeds
+                // while spirv-val rejects the module with a real validation diagnostic.
+                out_spirv.back() = 0x000100FDu;
+                out_spirv.push_back(0x00010038u);
+            }
+        }
         SpvValidateReport vr = validate_spirv_out_of_process(
-            out_spirv.data(), out_spirv.size(), nullptr, mod.last_valhall_pc_bytes());
+            out_spirv.data(), out_spirv.size(), opts.diag_sink, mod.last_valhall_pc_bytes());
         if (vr.status == SpvValidateStatus::SkippedNotFound) {
             static bool warned_missing_spv_val = false;
             if (!warned_missing_spv_val) {
@@ -1257,6 +1265,19 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             set_diag(out_diag, 0u, VH_OP_INVALID, msg.c_str());
             return VhCfgStatus::ErrInternal;
         }
+    }
+
+    if (opts.diag_sink && opts.diag_sink->emit) {
+        char info_buf[256];
+        std::snprintf(info_buf, sizeof(info_buf),
+                      "valhall2spirv: structurization stats: blocks=%u natural_loops=%u "
+                      "reducible_selections=%u reducible_loops=%u irreducible_fallbacks=%u "
+                      "ssa_forwards=%u func_vars=%u spirv_words=%zu",
+                      stats.num_blocks, stats.num_natural_loops,
+                      stats.num_reducible_selections, stats.num_reducible_loops,
+                      stats.num_irreducible_fallbacks, stats.num_ssa_forwards,
+                      stats.num_func_vars, out_spirv.size());
+        opts.diag_sink->emit(opts.diag_sink->user_data, VULKEND_DIAG_INFO, 0u, info_buf);
     }
 
     return VhCfgStatus::Ok;
@@ -1326,6 +1347,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.wls_size_bytes = req->wls_size_bytes;
     opts.tls_size_bytes = req->tls_size_bytes;
     opts.enable_bda_xlate_hook = req->enable_bda_xlate_hook;
+    opts.diag_sink = req->diag_sink;
     if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {
         if (venv[0] == '1') opts.validate_spirv = true;
         else if (venv[0] == '0') opts.validate_spirv = false;
@@ -1340,6 +1362,19 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     if (st != v2s::VhCfgStatus::Ok || spv.empty()) {
         out->fault_pc_offset = diag.fault_pc * 8u;
         out->unsupported_opcode = diag.fault_opcode;
+        if (req->diag_sink && req->diag_sink->emit && !diag.message.empty()) {
+            // Note: spirv-val failures were already emitted directly by validate_spirv_out_of_process.
+            const bool already_emitted_val =
+                (st == v2s::VhCfgStatus::ErrInternal &&
+                 diag.message.find("--- spirv-dis ---") != std::string::npos);
+            if (!already_emitted_val) {
+                const vulkend_diag_severity_t sev =
+                    (st == v2s::VhCfgStatus::ErrUnsupportedOp) ? VULKEND_DIAG_WARNING
+                                                               : VULKEND_DIAG_ERROR;
+                req->diag_sink->emit(req->diag_sink->user_data, sev,
+                                     out->fault_pc_offset, diag.message.c_str());
+            }
+        }
         switch (st) {
             case v2s::VhCfgStatus::ErrUnsupportedOp:
                 out->status = VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP;

@@ -371,6 +371,265 @@ void test_default_backend_cutover_and_rollback() {
     std::printf("[PASS] Default backend cutover (valhall2spirv) and rollback (nterp/off) verified\n");
 }
 
+
+struct CapturedDiag {
+    vulkend_diag_severity_t severity;
+    uint32_t pc_bytes;
+    std::string message;
+};
+
+struct DiagCapture {
+    std::vector<CapturedDiag> entries;
+    static void emit(void *user_data,
+                     vulkend_diag_severity_t severity,
+                     uint32_t pc_offset_bytes,
+                     const char *message) {
+        auto *self = static_cast<DiagCapture *>(user_data);
+        self->entries.push_back({severity, pc_offset_bytes, message ? std::string(message) : std::string()});
+    }
+};
+
+void test_m1_2_m1_3_err_internal_and_diag_sink() {
+    const char *tmp_cache = "test_m1_diag_cache.bin";
+    (void)std::remove(tmp_cache);
+    setenv("VALHALL2SPIRV_CACHE_PATH", tmp_cache, 1);
+    unsetenv("VALHALL2SPIRV_CACHE_DISABLE");
+    vh_shader_cache_reset_memory();
+
+    const uint64_t good_prog[2] = {
+        encode_valhall_op(nterp::NTERP_OP_IADD_IMM_i32, 0, 0, 0, 7u, 0),
+        encode_valhall_op(nterp::NTERP_OP_MOV_i32, 1, 0, 0, 0, 15),
+    };
+
+    valhall_to_spirv_vulkend_ctx_t vctx{};
+    vulkend_shader_provider_ops_t ops = valhall_to_spirv_make_vulkend_provider_ops();
+
+    // Part A: Success path emits VULKEND_DIAG_INFO with structurization stats
+    {
+        DiagCapture cap{};
+        vulkend_diagnostics_sink_t sink{DiagCapture::emit, &cap};
+
+        vulkend_shader_request_t req{};
+        req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+        req.gpu_arch = 11u;
+        req.stage = VULKEND_STAGE_COMPUTE;
+        req.code = reinterpret_cast<const uint8_t *>(good_prog);
+        req.code_bytes = sizeof(good_prog);
+        req.descriptor_layout = vulkend_default_descriptor_layout();
+        req.diag_sink = &sink;
+
+        vulkend_spirv_output_t out{};
+        CHECK(ops.translate_to_spirv(&vctx, &req, &out) == 0);
+        CHECK(out.status == VULKEND_TRANSLATE_OK);
+        ops.free_spirv(&vctx, &out);
+
+        bool found_stats = false;
+        for (const auto &e : cap.entries) {
+            if (e.severity == VULKEND_DIAG_INFO &&
+                e.message.find("structurization stats:") != std::string::npos &&
+                e.message.find("blocks=") != std::string::npos &&
+                e.message.find("natural_loops=") != std::string::npos &&
+                e.message.find("irreducible_fallbacks=") != std::string::npos) {
+                found_stats = true;
+            }
+        }
+        CHECK(found_stats);
+    }
+
+    // Part B: Injected spirv-val failure must preserve ERR_INTERNAL (illegal_encoding == false),
+    // deliver spirv-dis output to diag_sink, and NOT poison the negative cache.
+    {
+        (void)std::remove(tmp_cache);
+        vh_shader_cache_reset_memory();
+        vctx = valhall_to_spirv_vulkend_ctx_t{};
+        DiagCapture cap{};
+        vulkend_diagnostics_sink_t sink{DiagCapture::emit, &cap};
+
+        setenv("VALHALL2SPIRV_VALIDATE_SPIRV", "1", 1);
+        setenv("VALHALL2SPIRV_TEST_INJECT_VAL_FAILURE", "1", 1);
+
+        vulkend_shader_request_t req{};
+        req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+        req.gpu_arch = 11u;
+        req.stage = VULKEND_STAGE_COMPUTE;
+        req.code = reinterpret_cast<const uint8_t *>(good_prog);
+        req.code_bytes = sizeof(good_prog);
+        req.descriptor_layout = vulkend_default_descriptor_layout();
+        req.diag_sink = &sink;
+
+        vulkend_spirv_output_t out{};
+        const int rc = ops.translate_to_spirv(&vctx, &req, &out);
+        unsetenv("VALHALL2SPIRV_TEST_INJECT_VAL_FAILURE");
+        unsetenv("VALHALL2SPIRV_VALIDATE_SPIRV");
+
+        CHECK(rc != 0);
+        CHECK(out.status == VULKEND_TRANSLATE_ERR_INTERNAL);
+        CHECK(!out.illegal_encoding);
+        CHECK(vctx.translate_illegal_encs == 0u);
+
+        bool found_spv_dis = false;
+        for (const auto &e : cap.entries) {
+            if (e.severity == VULKEND_DIAG_ERROR &&
+                e.message.find("--- spirv-dis ---") != std::string::npos &&
+                e.message.find("OpCapability") != std::string::npos) {
+                found_spv_dis = true;
+            }
+        }
+        CHECK(found_spv_dis);
+
+        // Retry without fault injection: must NOT hit negative cache, must succeed cleanly!
+        vulkend_spirv_output_t out2{};
+        CHECK(ops.translate_to_spirv(&vctx, &req, &out2) == 0);
+        CHECK(out2.status == VULKEND_TRANSLATE_OK);
+        CHECK(vctx.negative_cache_hits == 0u);
+        ops.free_spirv(&vctx, &out2);
+    }
+
+    unsetenv("VALHALL2SPIRV_CACHE_PATH");
+    vh_shader_cache_reset_memory();
+    (void)std::remove(tmp_cache);
+    std::printf("[PASS] M1.2/M1.3 ERR_INTERNAL preserved (not cached as illegal_encoding) and diag_sink receives spirv-dis + stats\n");
+}
+
+struct PilotFaultCapture {
+    uint32_t count = 0u;
+    vulkend_fault_info_t last{};
+    static void on_fault(const vulkend_fault_info_t *info, void *user) {
+        auto *self = static_cast<PilotFaultCapture *>(user);
+        self->count++;
+        if (info) self->last = *info;
+    }
+};
+
+void test_m1_4_pilot_bda_load_and_fault_reporting() {
+    vh_shader_cache_reset_memory();
+
+    MockGuestMem guest;
+    const uint64_t main_code_va  = 0x10000ULL;
+    const uint64_t pilot_code_va = 0x12000ULL;
+    const uint64_t main_spd_va   = 0x20000ULL;
+    const uint64_t pilot_spd_va  = 0x21000ULL;
+    const uint64_t fau_va        = 0x30000ULL;
+    const uint64_t srt_va        = 0x40000ULL;
+    const uint64_t mapped_buf_va = 0x50000ULL;
+    const uint64_t unmapped_va   = 0xDEAD0000ULL;
+
+    guest.map(main_code_va, 4096u);
+    guest.map(pilot_code_va, 4096u);
+    guest.map(main_spd_va, 4096u);
+    guest.map(pilot_spd_va, 4096u);
+    guest.map(fau_va, 4096u);
+    guest.map(srt_va, 4096u);
+    guest.map(mapped_buf_va, 4096u);
+
+    PilotFaultCapture fcap{};
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 11u;
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.force_sync_per_kick = true;
+    cfg.mem_ops.lookup_page = MockGuestMem::lookup_page;
+    cfg.mem_ctx = &guest;
+    cfg.on_fault = PilotFaultCapture::on_fault;
+    cfg.on_fault_user = &fcap;
+
+    struct vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+
+    valhall_to_spirv_vulkend_ctx_t vctx{};
+    vulkend_shader_provider_ops_t ops = valhall_to_spirv_make_vulkend_provider_ops();
+    CHECK(vulkend_register_shader_provider(dev, &ops, &vctx, 100) == 0);
+    struct vulkend_mem *vmem = vulkend_device_mem(dev);
+
+    // Main compute shader: trivial NOP (FLOW_END)
+    const uint64_t main_prog[1] = {
+        encode_valhall_op(nterp::NTERP_OP_MOV_i32, 0, 0, 0, 0, 15),
+    };
+    // Pilot shader: loads 64-bit guest VA from FAU u0:u1 into r0:r1, then LOAD.i32 r2, [r0:r1]
+    // With enable_bda_xlate_hook=true, LOAD.i32 probes Set 0 Binding 14 (BDA hash table)
+    // and writes a fault record to Set 0 Binding 15 (pfault) on unmapped VA!
+    const uint64_t pilot_prog[3] = {
+        encode_valhall_op(nterp::NTERP_OP_MOV_i32, 0, 0x80 | 0, 0, 0, 0),
+        encode_valhall_op(nterp::NTERP_OP_MOV_i32, 1, 0x80 | 1, 0, 0, 0),
+        encode_valhall_op(nterp::NTERP_OP_LOAD_i32, 2, 0, 0, 0, 15),
+    };
+    CHECK(vulkend_mem_write(vmem, 0, main_code_va, main_prog, sizeof(main_prog)).ok);
+    CHECK(vulkend_mem_write(vmem, 0, pilot_code_va, pilot_prog, sizeof(pilot_prog)).ok);
+
+    const uint32_t mapped_magic = 0xCAFEBABEu;
+    CHECK(vulkend_mem_write(vmem, 0, mapped_buf_va, &mapped_magic, sizeof(mapped_magic)).ok);
+
+    // Write Shader Program Descriptors (main + pilot)
+    uint32_t main_spd[16] = {};
+    main_spd[0] = 8u | (1u << 4);
+    main_spd[2] = static_cast<uint32_t>(main_code_va & 0xFFFFFFFFu);
+    main_spd[3] = static_cast<uint32_t>(main_code_va >> 32);
+    CHECK(vulkend_mem_write(vmem, 0, main_spd_va, main_spd, sizeof(main_spd)).ok);
+
+    uint32_t pilot_spd[16] = {};
+    pilot_spd[0] = 8u | (1u << 4);
+    pilot_spd[2] = static_cast<uint32_t>(pilot_code_va & 0xFFFFFFFFu);
+    pilot_spd[3] = static_cast<uint32_t>(pilot_code_va >> 32);
+    CHECK(vulkend_mem_write(vmem, 0, pilot_spd_va, pilot_spd, sizeof(pilot_spd)).ok);
+
+    // Write a 1-entry Shader Resource Table (SRT) containing mapped_buf_va so it is staged into BDA table
+    uint32_t srt_desc[8] = {};
+    srt_desc[0] = 9u | (1u << 4);  // Buffer descriptor type
+    srt_desc[1] = 256u;
+    srt_desc[2] = static_cast<uint32_t>(mapped_buf_va & 0xFFFFFFFFu);
+    srt_desc[3] = static_cast<uint32_t>(mapped_buf_va >> 32);
+    CHECK(vulkend_mem_write(vmem, 0, srt_va, srt_desc, sizeof(srt_desc)).ok);
+
+    // SRDT entry (8 bytes): table_ptr | (entry_count << 0) — check decode_srt_tables layout
+    uint32_t regs[96] = {};
+    regs[32] = 1u; regs[33] = 1u; regs[34] = 1u;
+    regs[40] = static_cast<uint32_t>(main_spd_va & 0xFFFFFFFFu);
+    regs[41] = static_cast<uint32_t>(main_spd_va >> 32);
+    regs[44] = static_cast<uint32_t>(fau_va & 0xFFFFFFFFu);
+    regs[45] = static_cast<uint32_t>(fau_va >> 32);
+    regs[48] = 16u;
+    regs[50] = static_cast<uint32_t>(pilot_spd_va & 0xFFFFFFFFu);
+    regs[51] = static_cast<uint32_t>(pilot_spd_va >> 32);
+
+    // Write a 1-entry SRDT at srdt_va pointing to srt_va (1 buffer entry = mapped_buf_va)
+    const uint64_t srdt_va = 0x41000ULL;
+    guest.map(srdt_va, 4096u);
+    uint32_t srdt_entry[4] = {};
+    srdt_entry[0] = static_cast<uint32_t>(srt_va & 0xFFFFFFFFu);
+    srdt_entry[1] = (static_cast<uint32_t>(srt_va >> 32) & 0xFFFFFFu) | (1u << 24);
+    srdt_entry[2] = sizeof(srt_desc);
+    CHECK(vulkend_mem_write(vmem, 0, srdt_va, srdt_entry, sizeof(srdt_entry)).ok);
+    regs[46] = static_cast<uint32_t>(srdt_va & 0xFFFFFFFFu);
+    regs[47] = static_cast<uint32_t>(srdt_va >> 32);
+    regs[49] = 1u;
+
+    // Case 1: Mapped BDA load in pilot shader (via Set 0 Binding 14 BDA hash table) -> 0 faults
+    uint32_t fau_words[16] = {};
+    fau_words[0] = static_cast<uint32_t>(mapped_buf_va & 0xFFFFFFFFu);
+    fau_words[1] = static_cast<uint32_t>(mapped_buf_va >> 32);
+    CHECK(vulkend_mem_write(vmem, 0, fau_va, fau_words, sizeof(fau_words)).ok);
+    CHECK(vulkend_exec_cs_compute(dev, 0, 0x04, regs, 96) == 0);
+
+    vulkend_stats_t st{};
+    vulkend_get_stats(dev, &st);
+    CHECK(st.pilot_shader_runs == 1u);
+    CHECK(fcap.count == 0u);
+
+    // Case 2: Unmapped BDA load in pilot shader -> Set 0 Binding 15 fault buffer reports fault_va
+    fau_words[0] = static_cast<uint32_t>(unmapped_va & 0xFFFFFFFFu);
+    fau_words[1] = static_cast<uint32_t>(unmapped_va >> 32);
+    CHECK(vulkend_mem_write(vmem, 0, fau_va, fau_words, sizeof(fau_words)).ok);
+    CHECK(vulkend_exec_cs_compute(dev, 0, 0x04, regs, 96) != 0);
+
+    vulkend_get_stats(dev, &st);
+    CHECK(st.pilot_shader_runs == 2u);
+    CHECK(fcap.count == 1u);
+    CHECK(fcap.last.fault_va == unmapped_va);
+
+    vulkend_device_destroy(dev);
+    std::printf("[PASS] M1.4 Pilot shader BDA load and Set 0 Binding 15 fault reporting verified (va=0x%llx)\n",
+                static_cast<unsigned long long>(fcap.last.fault_va));
+}
+
 }  // namespace
 
 int main() {
@@ -381,6 +640,8 @@ int main() {
     test_sha256_keys_icd_salt_and_xdg_default();
     test_compute_stage_rejects_gfx_attribute_ops();
     test_default_backend_cutover_and_rollback();
+    test_m1_2_m1_3_err_internal_and_diag_sink();
+    test_m1_4_pilot_bda_load_and_fault_reporting();
     std::printf("ALL test_valhall2spirv_v71_audit CHECKS PASSED\n");
     return 0;
 }

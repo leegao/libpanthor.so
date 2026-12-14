@@ -784,7 +784,7 @@ bool vh_lower_alu64_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
         case VH_LOP_RROT_OR:  r = m.emit_bitwise_or(t64, emit_rotr64(ctx, a, b), c2); break;
         case VH_LOP_RROT_AND: r = m.emit_bitwise_and(t64, emit_rotr64(ctx, a, b), c2); break;
         case VH_LOP_RROT_XOR: r = m.emit_bitwise_xor(t64, emit_rotr64(ctx, a, b), c2); break;
-        default: r = m.emit_i_add(t64, a, b); break;
+        default: return false;
     }
     if (not_res) {
         r = m.emit_not(t64, r);
@@ -1651,10 +1651,154 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             res = r;
             break;
         }
-        default:
-            // FREXPE / FREXPM / FSINCOS_OFFSET / FPCLASS fall through to identity placeholder
-            res = s0;
+        case VH_LOP_FREXPE: {
+            const SpvTypeId tb = ctx.t_bool();
+            const SpvId c0 = m.const_u32(0u);
+            const SpvId absx = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x7FFFFFFFu));
+            const SpvId is_zero = m.emit_i_equal(tb, absx, c0);
+            const SpvId is_inf_nan = m.emit_u_greater_than_equal(tb, absx, m.const_u32(0x7F800000u));
+            const SpvId is_special = m.emit_logical_or(tb, is_zero, is_inf_nan);
+            const SpvId raw_exp = m.emit_shift_right_logical(t32, absx, m.const_u32(23u));
+            const SpvId is_subnorm = m.emit_logical_and(tb, m.emit_i_equal(tb, raw_exp, c0),
+                                                        m.emit_logical_not(tb, is_zero));
+
+            const SpvTypeId frexp_members[2] = {tf32, t32};
+            const SpvTypeId t_frexp = m.type_struct(frexp_members, 0x46525850u);
+            const SpvId fx = m.emit_bitcast(tf32, raw_s0);
+            const SpvId fr = m.emit_glsl_ext(t_frexp, spv::GLSLstd450::FrexpStruct, std::array<SpvId, 1>{fx});
+            const uint32_t idx1[1] = {1u};
+            const SpvId norm_frexp_e = m.emit_composite_extract(t32, fr, idx1);
+
+            // Normalize subnormals explicitly via FindUMsb so drivers whose FrexpStruct
+            // ignores subnormals (e.g. Mesa NIR nir_lower_frexp) still match nterp bit-for-bit.
+            const SpvId mant = m.emit_bitwise_and(t32, absx, m.const_u32(0x007FFFFFu));
+            const SpvId safe_mant = m.emit_select(t32, is_subnorm, mant, m.const_u32(1u));
+            const SpvId msb = m.emit_glsl_ext(t32, spv::GLSLstd450::FindUMsb, std::array<SpvId, 1>{safe_mant});
+            const SpvId sub_frexp_e = m.emit_i_sub(t32, msb, m.const_u32(148u));  // (msb - 22) - 126
+            const SpvId frexp_e = m.emit_select(t32, is_subnorm, sub_frexp_e, norm_frexp_e);
+
+            const uint32_t special = insn.special & 3u;
+            SpvId adj_e = c0;
+            if (special == 0u) {
+                adj_e = frexp_e;
+            } else if (special == 1u) {
+                const SpvId e_plus_1 = m.emit_i_add(t32, frexp_e, m.const_u32(1u));
+                adj_e = m.emit_shift_right_arithmetic(t32, e_plus_1, m.const_u32(1u));
+            } else if (special == 2u) {
+                adj_e = m.emit_i_sub(t32, frexp_e, m.const_u32(1u));
+            }
+            res = m.emit_select(t32, is_special, c0, adj_e);
             break;
+        }
+        case VH_LOP_FREXPM: {
+            const SpvTypeId tb = ctx.t_bool();
+            const SpvId c0 = m.const_u32(0u);
+            const SpvId sign = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x80000000u));
+            const SpvId absx = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x7FFFFFFFu));
+            const SpvId is_zero = m.emit_i_equal(tb, absx, c0);
+            const SpvId is_nan = m.emit_u_greater_than(tb, absx, m.const_u32(0x7F800000u));
+            const SpvId is_inf = m.emit_i_equal(tb, absx, m.const_u32(0x7F800000u));
+            const SpvId raw_exp = m.emit_shift_right_logical(t32, absx, m.const_u32(23u));
+            const SpvId is_subnorm = m.emit_logical_and(tb, m.emit_i_equal(tb, raw_exp, c0),
+                                                        m.emit_logical_not(tb, is_zero));
+
+            const SpvTypeId frexp_members[2] = {tf32, t32};
+            const SpvTypeId t_frexp = m.type_struct(frexp_members, 0x46525850u);
+            const SpvId fx = m.emit_bitcast(tf32, raw_s0);
+            const SpvId fr = m.emit_glsl_ext(t_frexp, spv::GLSLstd450::FrexpStruct, std::array<SpvId, 1>{fx});
+            const uint32_t idx0[1] = {0u};
+            const uint32_t idx1[1] = {1u};
+            const SpvId norm_sig_bits = m.emit_bitcast(t32, m.emit_composite_extract(tf32, fr, idx0));
+            const SpvId norm_frexp_e = m.emit_composite_extract(t32, fr, idx1);
+
+            const SpvId mant = m.emit_bitwise_and(t32, absx, m.const_u32(0x007FFFFFu));
+            const SpvId safe_mant = m.emit_select(t32, is_subnorm, mant, m.const_u32(1u));
+            const SpvId msb = m.emit_glsl_ext(t32, spv::GLSLstd450::FindUMsb, std::array<SpvId, 1>{safe_mant});
+            const SpvId sub_sh = m.emit_i_sub(t32, m.const_u32(23u), msb);
+            const SpvId sub_mant = m.emit_bitwise_and(t32, m.emit_shift_left_logical(t32, safe_mant, sub_sh),
+                                                      m.const_u32(0x007FFFFFu));
+            const SpvId sub_sig_bits = m.emit_bitwise_or(t32, m.emit_bitwise_or(t32, sign, m.const_u32(126u << 23)),
+                                                         sub_mant);
+            const SpvId sub_frexp_e = m.emit_i_sub(t32, msb, m.const_u32(148u));
+
+            const SpvId sig_bits = m.emit_select(t32, is_subnorm, sub_sig_bits, norm_sig_bits);
+            const SpvId frexp_e = m.emit_select(t32, is_subnorm, sub_frexp_e, norm_frexp_e);
+            const SpvId sig_no_exp = m.emit_bitwise_and(t32, sig_bits, m.const_u32(0x807FFFFFu));
+
+            const uint32_t special = insn.special & 3u;
+            SpvId normal_res = raw_s0;
+            if (special == 0u) {
+                normal_res = sig_bits;
+            } else if (special == 1u) {
+                const SpvId odd = m.emit_i_not_equal(tb, m.emit_bitwise_and(t32, frexp_e, m.const_u32(1u)), c0);
+                const SpvId new_e = m.emit_select(t32, odd, m.const_u32(125u << 23), m.const_u32(126u << 23));
+                normal_res = m.emit_bitwise_or(t32, sig_no_exp, new_e);
+            } else if (special == 2u) {
+                normal_res = m.emit_bitwise_or(t32, sig_no_exp, m.const_u32(127u << 23));
+            }
+
+            const SpvId qnan_res = m.emit_bitwise_or(t32, raw_s0, m.const_u32(0x00400000u));
+            const SpvId inf_res = (special == 2u)
+                ? m.emit_bitwise_or(t32, sign, m.const_u32(0x3F800000u))
+                : raw_s0;
+
+            SpvId r = m.emit_select(t32, is_inf, inf_res, normal_res);
+            r = m.emit_select(t32, is_nan, qnan_res, r);
+            res = m.emit_select(t32, is_zero, raw_s0, r);
+            break;
+        }
+        case VH_LOP_FPCLASS: {
+            const SpvTypeId tb = ctx.t_bool();
+            const SpvId c0 = m.const_u32(0u);
+            const SpvId neg = m.emit_i_not_equal(tb, m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x80000000u)), c0);
+            const SpvId exp = m.emit_bitwise_and(t32, m.emit_shift_right_logical(t32, raw_s0, m.const_u32(23u)),
+                                                 m.const_u32(0xFFu));
+            const SpvId mant = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x007FFFFFu));
+            const SpvId exp_is_ff = m.emit_i_equal(tb, exp, m.const_u32(0xFFu));
+            const SpvId exp_is_0 = m.emit_i_equal(tb, exp, c0);
+            const SpvId mant_is_0 = m.emit_i_equal(tb, mant, c0);
+            const SpvId is_qnan = m.emit_i_not_equal(tb, m.emit_bitwise_and(t32, mant, m.const_u32(0x00400000u)), c0);
+
+            const SpvId nan_mask = m.emit_select(t32, is_qnan, m.const_u32(1u << 1), m.const_u32(1u << 0));
+            const SpvId inf_mask = m.emit_select(t32, neg, m.const_u32(1u << 2), m.const_u32(1u << 9));
+            const SpvId ff_mask = m.emit_select(t32, mant_is_0, inf_mask, nan_mask);
+
+            const SpvId zero_mask = m.emit_select(t32, neg, m.const_u32(1u << 5), m.const_u32(1u << 6));
+            const SpvId sub_mask = m.emit_select(t32, neg, m.const_u32(1u << 4), m.const_u32(1u << 7));
+            const SpvId z_mask = m.emit_select(t32, mant_is_0, zero_mask, sub_mask);
+
+            const SpvId norm_mask = m.emit_select(t32, neg, m.const_u32(1u << 3), m.const_u32(1u << 8));
+            const SpvId fin_mask = m.emit_select(t32, exp_is_0, z_mask, norm_mask);
+            res = m.emit_select(t32, exp_is_ff, ff_mask, fin_mask);
+            break;
+        }
+        case VH_LOP_FSINCOS_OFFSET: {
+            const SpvTypeId tb = ctx.t_bool();
+            const SpvId absx = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x7FFFFFFFu));
+            const SpvId is_bad = m.emit_u_greater_than_equal(tb, absx, m.const_u32(0x7F800000u));
+
+            const SpvId f = m.emit_bitcast(tf32, raw_s0);
+            // 3-term Cody-Waite reduction of x modulo pi/2 to [-pi/4, +pi/4].
+            const SpvId inv_half_pi = m.const_f32_bits(0x3F22F983u);  // 2 / pi
+            const SpvId v = m.emit_f_mul(tf32, f, inv_half_pi);
+            const SpvId abs_v = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{v});
+            const SpvId q_abs = m.emit_glsl_ext(
+                tf32, spv::GLSLstd450::Floor,
+                std::array<SpvId, 1>{m.emit_f_add(tf32, abs_v, m.const_f32(0.5f))});
+            const SpvId is_neg = m.emit_f_ord_less_than(tb, v, m.const_f32(0.0f));
+            const SpvId q = m.emit_select(tf32, is_neg, m.emit_f_negate(tf32, q_abs), q_abs);
+
+            const SpvId hp_hi = m.const_f32_bits(0x3FC90000u);   // 1.5703125f
+            const SpvId hp_mid = m.const_f32_bits(0x39FDA000u);  // 4.837512969970703125e-4f
+            const SpvId hp_lo = m.const_f32_bits(0x33A22169u);   // 7.549789948768648e-8f
+            const SpvId r1 = m.emit_f_sub(tf32, f, m.emit_f_mul(tf32, q, hp_hi));
+            const SpvId r2 = m.emit_f_sub(tf32, r1, m.emit_f_mul(tf32, q, hp_mid));
+            const SpvId r3 = m.emit_f_sub(tf32, r2, m.emit_f_mul(tf32, q, hp_lo));
+            res = m.emit_select(t32, is_bad, m.const_u32(0x7FC00000u), m.emit_bitcast(t32, r3));
+            break;
+        }
+        default:
+            return false;
     }
 
     ctx.commit_stage_c32(insn, rule, res);
