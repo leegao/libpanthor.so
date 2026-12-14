@@ -1,0 +1,48 @@
+#pragma once
+
+#include "frontend/vh_cfg.h"
+#include "ir/spv_module.h"
+#include "lower/vh_combinators.h"
+
+#include <vector>
+
+namespace v2s {
+
+struct VhSubgroupScanResult {
+    bool uses_subgroup = false;
+    bool uses_ballot = false;
+    bool uses_shuffle = false;
+};
+
+/** Scans `cfg` to determine required GroupNonUniform capabilities and built-ins. */
+VhSubgroupScanResult vh_scan_subgroup_usage(const VhCfg &cfg) noexcept;
+
+/** Returns true if `insn` is a Milestone 5 subgroup instruction (`WMASK`, `CLPER`, `CLPER_OR`). */
+bool vh_is_supported_subgroup(const VhInsn &insn) noexcept;
+
+/**
+ * Lowers Valhall subgroup instructions (`WMASK`, `CLPER`, `CLPER_OR`) to SPIR-V
+ * GroupNonUniform operations (`OpGroupNonUniformBallot`, `OpGroupNonUniformShuffle`).
+ */
+class VhSubgroupLower {
+public:
+    VhSubgroupLower(SpvModule &mod, const VhSubgroupScanResult &scan, bool debug_symbols);
+
+    /** Declares `SubgroupLocalInvocationId` Input built-in and appends it to `out_interface`. */
+    void declare_builtins(std::vector<SpvId> &out_interface);
+
+    /** Lowers a single `VH_LDISP_SUBGROUP` instruction. */
+    bool lower_insn(VhLowerCtx &ctx, const VhInsn &insn);
+
+private:
+    bool lower_wmask(VhLowerCtx &ctx, const VhInsn &insn);
+    bool lower_clper(VhLowerCtx &ctx, const VhInsn &insn);
+    SpvId load_subgroup_local_id();
+
+    SpvModule &mod_;
+    VhSubgroupScanResult scan_;
+    bool debug_symbols_ = false;
+    SpvId gl_subgroup_local_id_{0u};
+};
+
+}  // namespace v2s

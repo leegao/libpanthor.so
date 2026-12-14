@@ -172,7 +172,9 @@ VhMemLower::VhMemLower(SpvModule &mod,
                        uint32_t wls_size_bytes,
                        uint32_t tls_size_bytes,
                        bool synthetic_short_ssbo0,
-                       bool debug_symbols)
+                       bool debug_symbols,
+                       bool is_compute_stage,
+                       uint32_t fau_binding_override)
     : mod_(mod),
       layout_(layout.layout_valid ? layout : vulkend_default_descriptor_layout()),
       scan_(scan),
@@ -181,6 +183,8 @@ VhMemLower::VhMemLower(SpvModule &mod,
       tls_words_(std::max<uint32_t>((tls_size_bytes + 3u) / 4u, scan.uses_tls ? 64u : 0u)),
       synthetic_short_ssbo0_(synthetic_short_ssbo0),
       debug_symbols_(debug_symbols),
+      is_compute_stage_(is_compute_stage),
+      fau_binding_(fau_binding_override == 0xFFFFFFFFu ? layout_.fau_binding : fau_binding_override),
       used_ssbo_mask_(scan.used_ssbo_mask) {
     srt_ssbos_.fill(SpvId{0u});
     addr_origin_.fill(VhStaticAddrOrigin{});
@@ -206,7 +210,7 @@ void VhMemLower::declare_descriptors_and_builtins(std::vector<SpvId> &out_interf
     // Set 0 Binding 0: FAU SSBO
     fau_buf_ = mod_.emit_global_variable(t_ptr_ssbo_blk, spv::StorageClass::StorageBuffer);
     mod_.decorate_u32(fau_buf_, spv::Decoration::DescriptorSet, layout_.fau_set);
-    mod_.decorate_u32(fau_buf_, spv::Decoration::Binding, layout_.fau_binding);
+    mod_.decorate_u32(fau_buf_, spv::Decoration::Binding, fau_binding_);
     mod_.decorate(fau_buf_, spv::Decoration::NonWritable);
     out_interface.push_back(fau_buf_);
     if (debug_symbols_) mod_.debug_name(fau_buf_, "fau_buf");
@@ -301,6 +305,8 @@ void VhMemLower::declare_descriptors_and_builtins(std::vector<SpvId> &out_interf
             mod_.debug_name(tls_ssbo_, "tls_ssbo");
         }
     }
+
+    if (!is_compute_stage_) return;
 
     // Compute Built-ins: GlobalInvocationId, LocalInvocationId, WorkgroupId, LocalInvocationIndex
     const SpvTypeId t_ptr_in_v3u32 = mod_.type_pointer(spv::StorageClass::Input, t_v3u32_);

@@ -19,6 +19,9 @@ enum class TypeInternTag : uint32_t {
     Struct = 8,
     Pointer = 9,
     Function = 10,
+    Image = 11,
+    Sampler = 12,
+    SampledImage = 13,
 };
 
 enum class ConstInternTag : uint32_t {
@@ -416,6 +419,59 @@ SpvTypeId SpvModule::type_function(SpvTypeId return_type, std::span<const SpvTyp
     }
     const SpvTypeId id = emit_type_function(return_type.as_id(), param_ids);
     type_intern_.insert(key.data(), static_cast<uint32_t>(key.size()), id.raw());
+    return id;
+}
+
+SpvTypeId SpvModule::type_image(SpvTypeId sampled_type,
+                                spv::Dim dim,
+                                uint32_t depth,
+                                uint32_t arrayed,
+                                uint32_t ms,
+                                uint32_t sampled,
+                                spv::ImageFormat image_format) {
+    if (dim == spv::Dim::Dim1D) {
+        require_capability(sampled == 2u ? spv::Capability::Image1D : spv::Capability::Sampled1D);
+    } else if (dim == spv::Dim::Cube && arrayed != 0u) {
+        require_capability(sampled == 2u ? spv::Capability::ImageCubeArray : spv::Capability::SampledCubeArray);
+    }
+    const uint32_t key[8] = {
+        static_cast<uint32_t>(TypeInternTag::Image),
+        sampled_type.raw(),
+        static_cast<uint32_t>(dim),
+        depth,
+        arrayed,
+        ms,
+        sampled,
+        static_cast<uint32_t>(image_format),
+    };
+    if (const uint32_t found = type_intern_.find(key, 8u)) {
+        return SpvTypeId{found};
+    }
+    const SpvTypeId id = emit_type_image(sampled_type.as_id(), dim, depth, arrayed, ms, sampled, image_format);
+    type_intern_.insert(key, 8u, id.raw());
+    return id;
+}
+
+SpvTypeId SpvModule::type_sampler() {
+    const uint32_t key[1] = {static_cast<uint32_t>(TypeInternTag::Sampler)};
+    if (const uint32_t found = type_intern_.find(key, 1u)) {
+        return SpvTypeId{found};
+    }
+    const SpvTypeId id = emit_type_sampler();
+    type_intern_.insert(key, 1u, id.raw());
+    return id;
+}
+
+SpvTypeId SpvModule::type_sampled_image(SpvTypeId image_type) {
+    const uint32_t key[2] = {
+        static_cast<uint32_t>(TypeInternTag::SampledImage),
+        image_type.raw(),
+    };
+    if (const uint32_t found = type_intern_.find(key, 2u)) {
+        return SpvTypeId{found};
+    }
+    const SpvTypeId id = emit_type_sampled_image(image_type.as_id());
+    type_intern_.insert(key, 2u, id.raw());
     return id;
 }
 

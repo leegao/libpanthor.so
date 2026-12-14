@@ -10,6 +10,9 @@ add_library(valhall2spirv STATIC
     generated/valhall_spirv_lower_gen.cpp
     src/lower/vh_combinators.cpp
     src/lower/vh_mem_lower.cpp
+    src/lower/vh_subgroup_lower.cpp
+    src/lower/vh_tex_lower.cpp
+    src/lower/vh_gfx_lower.cpp
     src/frontend/vh_cfg.cpp
     src/analysis/vh_dom.cpp
     src/analysis/vh_liveness.cpp
@@ -119,6 +122,25 @@ if(V2S_TEST_VULKAN_INCLUDE_DIR)
     )
     target_compile_options(test_valhall2spirv_m4_mem PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME test_valhall2spirv_m4_mem COMMAND test_valhall2spirv_m4_mem)
+
+    add_executable(test_valhall2spirv_m5_gfx_tex
+        tests/test_valhall2spirv_m5_gfx_tex.cpp
+    )
+    set_target_properties(test_valhall2spirv_m5_gfx_tex PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+    target_include_directories(test_valhall2spirv_m5_gfx_tex PRIVATE
+        ${V2S_TEST_VULKAN_INCLUDE_DIR}
+    )
+    target_link_libraries(test_valhall2spirv_m5_gfx_tex PRIVATE
+        valhall2spirv
+        nterp
+        vulkend
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(test_valhall2spirv_m5_gfx_tex PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME test_valhall2spirv_m5_gfx_tex COMMAND test_valhall2spirv_m5_gfx_tex)
 endif()
 
 find_package(Python3 COMPONENTS Interpreter QUIET)

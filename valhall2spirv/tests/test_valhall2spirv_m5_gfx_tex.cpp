@@ -1,0 +1,935 @@
+#include "analysis/vh_structurize.h"
+#include "ir/spv_validate.h"
+#include "lower/vh_gfx_lower.h"
+#include "lower/vh_subgroup_lower.h"
+#include "lower/vh_tex_lower.h"
+#include "nterp/nterp_vulkend_adapter.h"
+#include "valhall_spirv_lower_gen.h"
+#include "valhall_to_spirv_vulkend.h"
+#include "vulkend/vulkend.h"
+#include "vulkend/vulkend_mem.h"
+
+#include <vulkan/vulkan.h>
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <unordered_map>
+#include <vector>
+
+#define CHECK(cond)                                                                           \
+    do {                                                                                      \
+        if (!(cond)) {                                                                        \
+            std::fprintf(stderr, "[FAIL] %s:%d: CHECK(%s) failed\n", __FILE__, __LINE__,      \
+                         #cond);                                                              \
+            std::abort();                                                                     \
+        }                                                                                     \
+    } while (0)
+
+namespace {
+
+uint32_t f2u(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+
+uint64_t encode_vh_op(uint16_t op_id,
+                      uint8_t dst_or_sr,
+                      uint8_t src0,
+                      uint8_t src1,
+                      uint32_t imm16,
+                      uint8_t flow_ctrl,
+                      uint64_t extra_bits = 0ULL) {
+    CHECK(op_id < nterp::kNterpTotalSpecs);
+    const auto &m = nterp::kNterpOpMeta[op_id];
+    uint64_t raw = 0ULL;
+    raw |= static_cast<uint64_t>(src0 & 0xFFu);
+    raw |= static_cast<uint64_t>(src1 & 0xFFu) << 8;
+    if (imm16 != 0u) {
+        raw |= static_cast<uint64_t>(imm16 & 0xFFFFu) << 8;
+    }
+    if (v2s::kVhLowerRules[op_id].dispatch <= v2s::VH_LDISP_ALU64) {
+        raw |= (3ULL << 46);
+    }
+    raw |= static_cast<uint64_t>(dst_or_sr & 0x3Fu) << 40;
+    raw |= static_cast<uint64_t>(flow_ctrl & 0xFu) << 59;
+    raw |= extra_bits;
+    raw = (raw & ~m.mask) | m.value;
+    raw = (raw | m.reserved_one) & ~m.reserved_zero;
+
+    const auto &dm = v2s::kVhOpMeta[op_id];
+    for (uint16_t ri = 0; ri < dm.restrict_count; ++ri) {
+        const auto &rule = v2s::kVhRestrictRules[dm.restrict_start + ri];
+        const uint64_t fmask = (1ULL << rule.width) - 1ULL;
+        const uint32_t cur = static_cast<uint32_t>((raw >> rule.pos) & fmask);
+        if (((rule.allowed_mask >> cur) & 1ULL) == 0ULL && rule.allowed_mask != 0ULL) {
+            const uint32_t first_ok = static_cast<uint32_t>(__builtin_ctzll(rule.allowed_mask));
+            raw = (raw & ~(fmask << rule.pos)) | (static_cast<uint64_t>(first_ok) << rule.pos);
+        }
+    }
+    return raw;
+}
+
+uint16_t find_op_by_name(const char *name, const char *variant = nullptr) {
+    for (uint16_t i = 0; i < v2s::kVhTotalSpecs; ++i) {
+        if (std::strcmp(v2s::kVhOpMeta[i].name, name) == 0) {
+            if (!variant || std::strcmp(v2s::kVhOpMeta[i].variant, variant) == 0) {
+                return i;
+            }
+        }
+    }
+    std::fprintf(stderr, "Opcode not found: %s.%s\n", name, variant ? variant : "*");
+    std::abort();
+}
+
+struct SparseGuestMem {
+    std::unordered_map<uint64_t, std::vector<uint8_t>> pages;
+
+    void map(uint64_t va, size_t size_bytes) {
+        const uint64_t start = (va & 0x0000FFFFFFFFFFFFULL) & ~0xFFFULL;
+        const uint64_t end = ((va & 0x0000FFFFFFFFFFFFULL) + size_bytes + 0xFFFULL) & ~0xFFFULL;
+        for (uint64_t p = start; p < end; p += 4096u) {
+            if (pages.find(p) == pages.end()) {
+                pages[p].assign(4096u, 0u);
+            }
+        }
+    }
+
+    void write(uint64_t va, const void *src, size_t len) {
+        map(va, len);
+        const auto *in = static_cast<const uint8_t *>(src);
+        size_t off = 0;
+        while (off < len) {
+            const uint64_t cur = (va + off) & 0x0000FFFFFFFFFFFFULL;
+            const uint64_t pg = cur & ~0xFFFULL;
+            const size_t pg_off = static_cast<size_t>(cur & 0xFFFu);
+            const size_t chunk = std::min(len - off, static_cast<size_t>(4096u - pg_off));
+            std::memcpy(pages[pg].data() + pg_off, in + off, chunk);
+            off += chunk;
+        }
+    }
+
+    void read(uint64_t va, void *dst, size_t len) {
+        auto *out = static_cast<uint8_t *>(dst);
+        size_t off = 0;
+        while (off < len) {
+            const uint64_t cur = (va + off) & 0x0000FFFFFFFFFFFFULL;
+            const uint64_t pg = cur & ~0xFFFULL;
+            const size_t pg_off = static_cast<size_t>(cur & 0xFFFu);
+            const size_t chunk = std::min(len - off, static_cast<size_t>(4096u - pg_off));
+            auto it = pages.find(pg);
+            if (it != pages.end()) {
+                std::memcpy(out + off, it->second.data() + pg_off, chunk);
+            } else {
+                std::memset(out + off, 0, chunk);
+            }
+            off += chunk;
+        }
+    }
+
+    static bool lookup_page(void *ctx, uint32_t /*as_nr*/, uint64_t vpn,
+                            vulkend_page_info_t *out) {
+        auto *self = static_cast<SparseGuestMem *>(ctx);
+        const uint64_t va_page = (vpn << 12) & 0x0000FFFFFFFFFFFFULL;
+        auto it = self->pages.find(va_page);
+        if (it == self->pages.end()) return false;
+        out->host_ptr = it->second.data();
+        out->phys_addr = va_page;
+        out->perm_flags = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC;
+        out->valid = true;
+        return true;
+    }
+};
+
+// Exhaustive spirv-val --target-env vulkan1.3 sweep of all M5 specs
+void test_m5_spec_sweeps() {
+    uint32_t tex_checked = 0u;
+    uint32_t gfx_checked = 0u;
+    uint32_t sub_checked = 0u;
+
+    for (uint16_t op = 0; op < v2s::kVhTotalSpecs; ++op) {
+        const auto &rule = v2s::kVhLowerRules[op];
+        const uint8_t arch = v2s::kVhOpMeta[op].since;
+        const uint64_t w = encode_vh_op(op, 0u, 1u, 2u, 0u, 8u /* FLOW_END */);
+        v2s::VhInsn decoded{};
+        if (v2s::vh_decode(w, arch, &decoded) != v2s::VH_DEC_OK) {
+            continue;
+        }
+
+        if (rule.dispatch == v2s::VH_LDISP_TEX ||
+            (rule.dispatch == v2s::VH_LDISP_MEM &&
+             (rule.op == v2s::VH_LOP_LD_TEX || rule.op == v2s::VH_LOP_LEA_TEX))) {
+            for (v2s::VhShaderStage stg : {v2s::VhShaderStage::Compute, v2s::VhShaderStage::Fragment}) {
+                v2s::VhCfgTranslateOptions opts{};
+                opts.gpu_arch = arch;
+                opts.stage = stg;
+                opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+                opts.validate_spirv = true;
+                opts.debug_symbols = true;
+                std::vector<uint32_t> spv;
+                v2s::VhCfgDiag diag{};
+                const auto st = v2s::vh_translate_shader_cfg(&w, 1u, opts, spv, nullptr, &diag);
+                if (st != v2s::VhCfgStatus::Ok) {
+                    std::fprintf(stderr, "TEX spec sweep failed: %s.%s (op=%u, stage=%u): %s\n",
+                                 v2s::kVhOpMeta[op].name, v2s::kVhOpMeta[op].variant, op,
+                                 static_cast<unsigned>(stg), diag.message.c_str());
+                    std::abort();
+                }
+            }
+            ++tex_checked;
+        } else if (rule.dispatch == v2s::VH_LDISP_GFX ||
+                   (rule.dispatch == v2s::VH_LDISP_CF && rule.op == v2s::VH_LOP_DISCARD) ||
+                   (rule.dispatch == v2s::VH_LDISP_MEM &&
+                    (rule.op == v2s::VH_LOP_LD_ATTR || rule.op == v2s::VH_LOP_LEA_ATTR ||
+                     rule.op == v2s::VH_LOP_LD_CVT || rule.op == v2s::VH_LOP_ST_CVT ||
+                     rule.op == v2s::VH_LOP_LD_PKA || rule.op == v2s::VH_LOP_LEA_PKA))) {
+            const bool is_vs = (rule.dispatch == v2s::VH_LDISP_MEM);
+            v2s::VhCfgTranslateOptions opts{};
+            opts.gpu_arch = arch;
+            opts.stage = is_vs ? v2s::VhShaderStage::Vertex : v2s::VhShaderStage::Fragment;
+            opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+            opts.validate_spirv = true;
+            opts.debug_symbols = true;
+            std::vector<uint32_t> spv;
+            v2s::VhCfgDiag diag{};
+            const auto st = v2s::vh_translate_shader_cfg(&w, 1u, opts, spv, nullptr, &diag);
+            if (st != v2s::VhCfgStatus::Ok) {
+                std::fprintf(stderr, "GFX spec sweep failed: %s.%s (op=%u): %s\n",
+                             v2s::kVhOpMeta[op].name, v2s::kVhOpMeta[op].variant, op,
+                             diag.message.c_str());
+                std::abort();
+            }
+            ++gfx_checked;
+        } else if (rule.dispatch == v2s::VH_LDISP_SUBGROUP) {
+            for (uint32_t lane_op = 0u; lane_op < 5u; ++lane_op) {
+                const uint64_t w_lo = encode_vh_op(op, 0u, 1u, 2u, 0u, 8u,
+                                                   static_cast<uint64_t>(lane_op) << 32);
+                v2s::VhCfgTranslateOptions opts{};
+                opts.gpu_arch = arch;
+                opts.stage = v2s::VhShaderStage::Compute;
+                opts.abi_mode = v2s::VhComputeAbiMode::ProbeTest;
+                opts.validate_spirv = true;
+                std::vector<uint32_t> spv;
+                v2s::VhCfgDiag diag{};
+                const auto st = v2s::vh_translate_shader_cfg(&w_lo, 1u, opts, spv, nullptr, &diag);
+                if (st != v2s::VhCfgStatus::Ok) {
+                    std::fprintf(stderr, "SUBGROUP spec sweep failed: %s.%s (lane_op=%u): %s\n",
+                                 v2s::kVhOpMeta[op].name, v2s::kVhOpMeta[op].variant, lane_op,
+                                 diag.message.c_str());
+                    std::abort();
+                }
+            }
+            ++sub_checked;
+        }
+    }
+
+    CHECK(tex_checked >= 35u);
+    CHECK(gfx_checked >= 28u);
+    CHECK(sub_checked >= 4u);
+
+    const uint16_t op_ld_attr_imm = find_op_by_name("LD_ATTR_IMM");
+    const uint16_t op_st_cvt = find_op_by_name("ST_CVT");
+    const uint16_t op_ld_var_imm = find_op_by_name("LD_VAR_IMM");
+    const uint16_t op_blend = find_op_by_name("BLEND");
+    const uint16_t op_fadd = find_op_by_name("FADD", "f32");
+
+    {
+        const uint64_t pos_code[2] = {
+            encode_vh_op(op_ld_attr_imm, 0u, 59u, 60u, 0u, 0u, (3ULL << 28)),
+            encode_vh_op(op_st_cvt, 0u, 0u, 0u, 0u, 8u, (3ULL << 28)),
+        };
+        const uint64_t var_code[2] = {
+            encode_vh_op(op_ld_attr_imm, 0u, 59u, 60u, 0u, 0u, (1ULL << 20)),
+            encode_vh_op(op_st_cvt, 0u, 0u, 0u, 0u, 8u, (3ULL << 28)),
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = v2s::VhShaderStage::Vertex;
+        opts.secondary_words = var_code;
+        opts.secondary_word_count = 2u;
+        opts.validate_spirv = true;
+        opts.debug_symbols = true;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        const auto st = v2s::vh_translate_shader_cfg(pos_code, 2u, opts, spv, nullptr, &diag);
+        CHECK(st == v2s::VhCfgStatus::Ok && !spv.empty());
+    }
+
+    {
+        const uint64_t frag_code[2] = {
+            encode_vh_op(op_ld_var_imm, 0u, 0u, 0u, 0u, 0u, 0ULL),
+            encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, 0ULL),
+        };
+        const uint64_t blend_code[2] = {
+            encode_vh_op(op_fadd, 0u, 0u, 0u, 0u, 0u, 0ULL),
+            encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, 0ULL),
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = v2s::VhShaderStage::Fragment;
+        opts.secondary_words = blend_code;
+        opts.secondary_word_count = 2u;
+        opts.validate_spirv = true;
+        opts.debug_symbols = true;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        const auto st = v2s::vh_translate_shader_cfg(frag_code, 2u, opts, spv, nullptr, &diag);
+        CHECK(st == v2s::VhCfgStatus::Ok && !spv.empty());
+    }
+
+    std::printf("[PASS] M5 spec sweeps (TEX=%u, GFX=%u, SUBGROUP=%u) + IDVS/Blend chaining: 100%% spirv-val clean\n",
+                tex_checked, gfx_checked, sub_checked);
+}
+
+// Minimal Vulkan Lavapipe Compute Runner
+struct LavapipeCtx {
+    void *lib = nullptr;
+    PFN_vkGetInstanceProcAddr gipa = nullptr;
+    VkInstance inst = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t qfam = 0;
+    VkCommandPool pool = VK_NULL_HANDLE;
+
+    PFN_vkCreateInstance CreateInstance = nullptr;
+    PFN_vkDestroyInstance DestroyInstance = nullptr;
+    PFN_vkEnumeratePhysicalDevices EnumPhys = nullptr;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetQProps = nullptr;
+    PFN_vkGetPhysicalDeviceMemoryProperties GetMemProps = nullptr;
+    PFN_vkCreateDevice CreateDevice = nullptr;
+    PFN_vkDestroyDevice DestroyDevice = nullptr;
+    PFN_vkGetDeviceQueue GetDeviceQueue = nullptr;
+    PFN_vkCreateCommandPool CreateCommandPool = nullptr;
+    PFN_vkDestroyCommandPool DestroyCommandPool = nullptr;
+    PFN_vkAllocateCommandBuffers AllocCmd = nullptr;
+    PFN_vkFreeCommandBuffers FreeCmd = nullptr;
+    PFN_vkBeginCommandBuffer BeginCmd = nullptr;
+    PFN_vkEndCommandBuffer EndCmd = nullptr;
+    PFN_vkQueueSubmit QueueSubmit = nullptr;
+    PFN_vkQueueWaitIdle QueueWaitIdle = nullptr;
+    PFN_vkCreateBuffer CreateBuffer = nullptr;
+    PFN_vkDestroyBuffer DestroyBuffer = nullptr;
+    PFN_vkGetBufferMemoryRequirements GetBufMemReq = nullptr;
+    PFN_vkAllocateMemory AllocMem = nullptr;
+    PFN_vkFreeMemory FreeMem = nullptr;
+    PFN_vkBindBufferMemory BindBufMem = nullptr;
+    PFN_vkMapMemory MapMem = nullptr;
+    PFN_vkUnmapMemory UnmapMem = nullptr;
+    PFN_vkCreateShaderModule CreateShader = nullptr;
+    PFN_vkDestroyShaderModule DestroyShader = nullptr;
+    PFN_vkCreateDescriptorSetLayout CreateDsl = nullptr;
+    PFN_vkDestroyDescriptorSetLayout DestroyDsl = nullptr;
+    PFN_vkCreatePipelineLayout CreatePipeLayout = nullptr;
+    PFN_vkDestroyPipelineLayout DestroyPipeLayout = nullptr;
+    PFN_vkCreateComputePipelines CreateComputePipe = nullptr;
+    PFN_vkDestroyPipeline DestroyPipe = nullptr;
+    PFN_vkCreateDescriptorPool CreateDescPool = nullptr;
+    PFN_vkDestroyDescriptorPool DestroyDescPool = nullptr;
+    PFN_vkAllocateDescriptorSets AllocDescSets = nullptr;
+    PFN_vkUpdateDescriptorSets UpdateDescSets = nullptr;
+    PFN_vkCmdBindPipeline CmdBindPipe = nullptr;
+    PFN_vkCmdBindDescriptorSets CmdBindDesc = nullptr;
+    PFN_vkCmdDispatch CmdDispatch = nullptr;
+
+    bool init() {
+        lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return false;
+        gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr"));
+        if (!gipa) return false;
+
+        CreateInstance = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        if (CreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+
+#define LOAD_I(fn, var) var = reinterpret_cast<PFN_##fn>(gipa(inst, #fn)); CHECK(var != nullptr)
+        LOAD_I(vkDestroyInstance, DestroyInstance);
+        LOAD_I(vkEnumeratePhysicalDevices, EnumPhys);
+        LOAD_I(vkGetPhysicalDeviceQueueFamilyProperties, GetQProps);
+        LOAD_I(vkGetPhysicalDeviceMemoryProperties, GetMemProps);
+        LOAD_I(vkCreateDevice, CreateDevice);
+        LOAD_I(vkDestroyDevice, DestroyDevice);
+        LOAD_I(vkGetDeviceQueue, GetDeviceQueue);
+        LOAD_I(vkCreateCommandPool, CreateCommandPool);
+        LOAD_I(vkDestroyCommandPool, DestroyCommandPool);
+        LOAD_I(vkAllocateCommandBuffers, AllocCmd);
+        LOAD_I(vkFreeCommandBuffers, FreeCmd);
+        LOAD_I(vkBeginCommandBuffer, BeginCmd);
+        LOAD_I(vkEndCommandBuffer, EndCmd);
+        LOAD_I(vkQueueSubmit, QueueSubmit);
+        LOAD_I(vkQueueWaitIdle, QueueWaitIdle);
+        LOAD_I(vkCreateBuffer, CreateBuffer);
+        LOAD_I(vkDestroyBuffer, DestroyBuffer);
+        LOAD_I(vkGetBufferMemoryRequirements, GetBufMemReq);
+        LOAD_I(vkAllocateMemory, AllocMem);
+        LOAD_I(vkFreeMemory, FreeMem);
+        LOAD_I(vkBindBufferMemory, BindBufMem);
+        LOAD_I(vkMapMemory, MapMem);
+        LOAD_I(vkUnmapMemory, UnmapMem);
+        LOAD_I(vkCreateShaderModule, CreateShader);
+        LOAD_I(vkDestroyShaderModule, DestroyShader);
+        LOAD_I(vkCreateDescriptorSetLayout, CreateDsl);
+        LOAD_I(vkDestroyDescriptorSetLayout, DestroyDsl);
+        LOAD_I(vkCreatePipelineLayout, CreatePipeLayout);
+        LOAD_I(vkDestroyPipelineLayout, DestroyPipeLayout);
+        LOAD_I(vkCreateComputePipelines, CreateComputePipe);
+        LOAD_I(vkDestroyPipeline, DestroyPipe);
+        LOAD_I(vkCreateDescriptorPool, CreateDescPool);
+        LOAD_I(vkDestroyDescriptorPool, DestroyDescPool);
+        LOAD_I(vkAllocateDescriptorSets, AllocDescSets);
+        LOAD_I(vkUpdateDescriptorSets, UpdateDescSets);
+        LOAD_I(vkCmdBindPipeline, CmdBindPipe);
+        LOAD_I(vkCmdBindDescriptorSets, CmdBindDesc);
+        LOAD_I(vkCmdDispatch, CmdDispatch);
+#undef LOAD_I
+
+        uint32_t cnt = 0;
+        EnumPhys(inst, &cnt, nullptr);
+        if (cnt == 0) return false;
+        std::vector<VkPhysicalDevice> devs(cnt);
+        EnumPhys(inst, &cnt, devs.data());
+        phys = devs[0];
+
+        uint32_t qcnt = 0;
+        GetQProps(phys, &qcnt, nullptr);
+        std::vector<VkQueueFamilyProperties> qps(qcnt);
+        GetQProps(phys, &qcnt, qps.data());
+        qfam = 0;
+        for (uint32_t i = 0; i < qcnt; ++i) {
+            if (qps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                qfam = i;
+                break;
+            }
+        }
+
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = qfam;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        if (CreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) return false;
+        GetDeviceQueue(dev, qfam, 0, &queue);
+
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.queueFamilyIndex = qfam;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        CHECK(CreateCommandPool(dev, &cpci, nullptr, &pool) == VK_SUCCESS);
+        return true;
+    }
+
+    uint32_t find_mem_type(uint32_t bits, VkMemoryPropertyFlags props) {
+        VkPhysicalDeviceMemoryProperties mp{};
+        GetMemProps(phys, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            if ((bits & (1u << i)) && ((mp.memoryTypes[i].propertyFlags & props) == props)) {
+                return i;
+            }
+        }
+        std::abort();
+    }
+
+    void make_buffer(size_t sz, VkBufferUsageFlags usage, VkBuffer &buf, VkDeviceMemory &mem) {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = sz;
+        bci.usage = usage;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        CHECK(CreateBuffer(dev, &bci, nullptr, &buf) == VK_SUCCESS);
+        VkMemoryRequirements mr{};
+        GetBufMemReq(dev, buf, &mr);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = find_mem_type(
+            mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        CHECK(AllocMem(dev, &mai, nullptr, &mem) == VK_SUCCESS);
+        CHECK(BindBufMem(dev, buf, mem, 0) == VK_SUCCESS);
+    }
+
+    std::vector<uint32_t> run_probe_compute(const std::vector<uint32_t> &spv,
+                                            const std::array<uint32_t, 128> &in_words,
+                                            uint32_t out_word_count,
+                                            uint32_t wg_x = 1u) {
+        VkBuffer in_buf, out_buf;
+        VkDeviceMemory in_mem, out_mem;
+        make_buffer(sizeof(in_words), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, in_buf, in_mem);
+        make_buffer(std::max<size_t>(out_word_count * 4u, 16u), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, out_buf, out_mem);
+
+        void *p = nullptr;
+        CHECK(MapMem(dev, in_mem, 0, sizeof(in_words), 0, &p) == VK_SUCCESS);
+        std::memcpy(p, in_words.data(), sizeof(in_words));
+        UnmapMem(dev, in_mem);
+
+        VkDescriptorSetLayoutBinding binds[2]{};
+        binds[0].binding = 0;
+        binds[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binds[0].descriptorCount = 1;
+        binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        binds[1] = binds[0];
+        binds[1].binding = 1;
+
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = 2;
+        dslci.pBindings = binds;
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        CHECK(CreateDsl(dev, &dslci, nullptr, &dsl) == VK_SUCCESS);
+
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &dsl;
+        VkPipelineLayout pl = VK_NULL_HANDLE;
+        CHECK(CreatePipeLayout(dev, &plci, nullptr, &pl) == VK_SUCCESS);
+
+        VkShaderModuleCreateInfo smci{};
+        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smci.codeSize = spv.size() * 4u;
+        smci.pCode = spv.data();
+        VkShaderModule sm = VK_NULL_HANDLE;
+        CHECK(CreateShader(dev, &smci, nullptr, &sm) == VK_SUCCESS);
+
+        VkComputePipelineCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpci.stage.module = sm;
+        cpci.stage.pName = "main";
+        cpci.layout = pl;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        CHECK(CreateComputePipe(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe) == VK_SUCCESS);
+
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 1;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &dps;
+        VkDescriptorPool dp = VK_NULL_HANDLE;
+        CHECK(CreateDescPool(dev, &dpci, nullptr, &dp) == VK_SUCCESS);
+
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = dp;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &dsl;
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        CHECK(AllocDescSets(dev, &dsai, &ds) == VK_SUCCESS);
+
+        VkDescriptorBufferInfo bi[2] = {{in_buf, 0, sizeof(in_words)}, {out_buf, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet ws[2]{};
+        for (int i = 0; i < 2; ++i) {
+            ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[i].dstSet = ds;
+            ws[i].dstBinding = static_cast<uint32_t>(i);
+            ws[i].descriptorCount = 1;
+            ws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            ws[i].pBufferInfo = &bi[i];
+        }
+        UpdateDescSets(dev, 2, ws, 0, nullptr);
+
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        CHECK(AllocCmd(dev, &cbai, &cmd) == VK_SUCCESS);
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        CHECK(BeginCmd(cmd, &cbbi) == VK_SUCCESS);
+        CmdBindPipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        CmdBindDesc(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
+        CmdDispatch(cmd, wg_x, 1, 1);
+        CHECK(EndCmd(cmd) == VK_SUCCESS);
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        CHECK(QueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+        CHECK(QueueWaitIdle(queue) == VK_SUCCESS);
+
+        std::vector<uint32_t> out(out_word_count, 0u);
+        CHECK(MapMem(dev, out_mem, 0, out_word_count * 4u, 0, &p) == VK_SUCCESS);
+        std::memcpy(out.data(), p, out_word_count * 4u);
+        UnmapMem(dev, out_mem);
+
+        FreeCmd(dev, pool, 1, &cmd);
+        DestroyDescPool(dev, dp, nullptr);
+        DestroyPipe(dev, pipe, nullptr);
+        DestroyShader(dev, sm, nullptr);
+        DestroyPipeLayout(dev, pl, nullptr);
+        DestroyDsl(dev, dsl, nullptr);
+        DestroyBuffer(dev, in_buf, nullptr);
+        DestroyBuffer(dev, out_buf, nullptr);
+        FreeMem(dev, in_mem, nullptr);
+        FreeMem(dev, out_mem, nullptr);
+        return out;
+    }
+
+    ~LavapipeCtx() {
+        if (dev) {
+            if (pool) DestroyCommandPool(dev, pool, nullptr);
+            DestroyDevice(dev, nullptr);
+        }
+        if (inst) DestroyInstance(inst, nullptr);
+        if (lib) dlclose(lib);
+    }
+};
+
+// alu_cube (CUBEFACE1, CUBEFACE2, CUBE_SSEL, CUBE_TSEL) live Lavapipe vs exact reference
+void test_alu_cube_lockstep(LavapipeCtx &vk) {
+    const uint16_t op_cf1 = find_op_by_name("CUBEFACE1");
+    const uint16_t op_cf2 = find_op_by_name("CUBEFACE2");
+    const uint16_t op_ssel = find_op_by_name("CUBE_SSEL");
+    const uint16_t op_tsel = find_op_by_name("CUBE_TSEL");
+
+    const uint64_t code[4] = {
+        encode_vh_op(op_cf1, 3u, 0u, 1u, 0u, 0u, 2ULL << 16),
+        encode_vh_op(op_cf2, 4u, 0u, 1u, 0u, 0u, 2ULL << 16),
+        encode_vh_op(op_ssel, 5u, 0u, 2u, 0u, 0u, 4ULL << 16),
+        encode_vh_op(op_tsel, 6u, 2u, 1u, 0u, 8u, 4ULL << 16),
+    };
+
+    v2s::VhCfgTranslateOptions opts{};
+    opts.gpu_arch = 11u;
+    opts.stage = v2s::VhShaderStage::Compute;
+    opts.abi_mode = v2s::VhComputeAbiMode::ProbeTest;
+    opts.spd_preload_mask = 0x7ULL;
+    opts.output_reg_mask = 0x78ULL;
+    opts.validate_spirv = true;
+
+    std::vector<uint32_t> spv;
+    v2s::VhCfgDiag diag{};
+    CHECK(v2s::vh_translate_shader_cfg(code, 4u, opts, spv, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+
+    struct Vec3 { float x, y, z; };
+    const Vec3 cases[] = {
+        { 3.0f,  1.0f, -0.5f},
+        {-4.0f,  0.5f,  2.0f},
+        { 1.0f,  5.0f, -2.0f},
+        {-1.0f, -6.0f,  2.0f},
+        { 0.5f, -1.5f,  7.0f},
+        {-0.5f,  1.5f, -8.0f},
+        { 2.0f,  2.0f,  1.0f},
+        { 1.0f,  2.0f,  2.0f},
+    };
+
+    for (const auto &c : cases) {
+        std::array<uint32_t, 128> in_words{};
+        in_words[0] = f2u(c.x);
+        in_words[1] = f2u(c.y);
+        in_words[2] = f2u(c.z);
+        const auto gpu_out = vk.run_probe_compute(spv, in_words, 4u);
+
+        const float ax = std::fabs(c.x), ay = std::fabs(c.y), az = std::fabs(c.z);
+        const float ref_ma = std::fmax(std::fmax(ax, ay), az);
+        uint32_t ref_face = 0u;
+        if (ax >= ay && ax >= az) ref_face = (c.x >= 0.0f) ? 0u : 1u;
+        else if (ay >= az)        ref_face = (c.y >= 0.0f) ? 2u : 3u;
+        else                      ref_face = (c.z >= 0.0f) ? 4u : 5u;
+
+        float ref_s = 0.0f, ref_t = 0.0f;
+        switch (ref_face) {
+            case 0u: ref_s = -c.z; ref_t = -c.y; break;
+            case 1u: ref_s =  c.z; ref_t = -c.y; break;
+            case 2u: ref_s =  c.x; ref_t =  c.z; break;
+            case 3u: ref_s =  c.x; ref_t = -c.z; break;
+            case 4u: ref_s =  c.x; ref_t = -c.y; break;
+            default: ref_s = -c.x; ref_t = -c.y; break;
+        }
+
+        CHECK(gpu_out[0] == f2u(ref_ma));
+        CHECK(gpu_out[1] == ref_face);
+        CHECK(gpu_out[2] == f2u(ref_s));
+        CHECK(gpu_out[3] == f2u(ref_t));
+    }
+    std::printf("[PASS] alu_cube (CUBEFACE1/2, CUBE_SSEL/TSEL): 8/8 faces & tie-breakers 0-diff on Lavapipe\n");
+}
+
+// Subgroup WMASK & CLPER live execution on Lavapipe
+void test_subgroup_live(LavapipeCtx &vk) {
+    const uint16_t op_wmask = find_op_by_name("WMASK");
+    const uint16_t op_clper = find_op_by_name("CLPER");
+
+    const uint64_t code[2] = {
+        encode_vh_op(op_wmask, 3u, 0u, 0u, 0u, 0u, 0ULL),
+        encode_vh_op(op_clper, 4u, 1u, 2u, 0u, 8u, 0ULL),
+    };
+
+    v2s::VhCfgTranslateOptions opts{};
+    opts.gpu_arch = 11u;
+    opts.stage = v2s::VhShaderStage::Compute;
+    opts.abi_mode = v2s::VhComputeAbiMode::ProbeTest;
+    opts.spd_preload_mask = 0x7ULL;
+    opts.output_reg_mask = 0x18ULL;
+    opts.validate_spirv = true;
+
+    std::vector<uint32_t> spv;
+    CHECK(v2s::vh_translate_shader_cfg(code, 2u, opts, spv) == v2s::VhCfgStatus::Ok);
+
+    std::array<uint32_t, 128> in_words{};
+    in_words[0] = 1u;
+    in_words[1] = 0xCAFEBABEu;
+    in_words[2] = 0u;
+    const auto out = vk.run_probe_compute(spv, in_words, 2u, 1u);
+    CHECK((out[0] & 1u) == 1u);
+    CHECK(out[1] == 0xCAFEBABEu);
+    std::printf("[PASS] Subgroup WMASK (ballot=0x%x) & CLPER (val=0x%08x) live on Lavapipe\n",
+                out[0], out[1]);
+}
+
+// Live Lavapipe Graphics via vulkend + valhall2spirv:
+//   1) Real Valhall VS + FS (FAU color + BLEND)
+//   2) Real Valhall FS + Programmable Blend Epilogue (secondary_code doubles R)
+//   3) Real Valhall FS with DISCARD.f32 (OpDemoteToHelperInvocation)
+//   4) Real Valhall FS with 2D TEX_SINGLE sampling Set 2 texture/sampler array
+void test_graphics_live_vulkend() {
+    SparseGuestMem gmem{};
+    constexpr uint64_t kFbVa = 0x100000ULL;
+    constexpr uint64_t kVbVa = 0x200000ULL;
+    constexpr uint64_t kTexVa = 0x300000ULL;
+    constexpr uint32_t kW = 16u, kH = 16u;
+
+    struct Vertex { float pos[4]; };
+    const Vertex verts[3] = {
+        {{-1.0f, -1.0f, 0.0f, 1.0f}},
+        {{ 3.0f, -1.0f, 0.0f, 1.0f}},
+        {{-1.0f,  3.0f, 0.0f, 1.0f}},
+    };
+    gmem.write(kVbVa, verts, sizeof(verts));
+
+    // Solid 4x4 RGBA8 texture with texel (40, 160, 220, 255)
+    std::vector<uint8_t> tex_pixels(4u * 4u * 4u);
+    for (size_t i = 0; i < 16u; ++i) {
+        tex_pixels[i * 4u + 0u] = 40u;
+        tex_pixels[i * 4u + 1u] = 160u;
+        tex_pixels[i * 4u + 2u] = 220u;
+        tex_pixels[i * 4u + 3u] = 255u;
+    }
+    gmem.write(kTexVa, tex_pixels.data(), tex_pixels.size());
+    gmem.map(kFbVa, kW * kH * 4u);
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 11u;
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.mem_ops.lookup_page = SparseGuestMem::lookup_page;
+    cfg.mem_ctx = &gmem;
+    struct vulkend_device *vdev = vulkend_device_create(&cfg);
+    CHECK(vdev != nullptr);
+
+    valhall_to_spirv_vulkend_ctx_t spv_ctx{};
+    vulkend_shader_provider_ops_t ops = valhall_to_spirv_make_vulkend_provider_ops();
+    CHECK(vulkend_register_shader_provider(vdev, &ops, &spv_ctx, 100) == 0);
+
+    const uint16_t op_ld_attr_imm = find_op_by_name("LD_ATTR_IMM");
+    const uint16_t op_st_cvt = find_op_by_name("ST_CVT");
+    const uint16_t op_mov_i32 = find_op_by_name("MOV", "i32");
+    const uint16_t op_fadd = find_op_by_name("FADD", "f32");
+    const uint16_t op_blend = find_op_by_name("BLEND");
+    const uint16_t op_discard = find_op_by_name("DISCARD", "f32");
+    const uint16_t op_tex_single = find_op_by_name("TEX_SINGLE");
+
+    // Vertex shader: LD_ATTR_IMM Loc 0 -> r0..r3 -> ST_CVT gl_Position
+    const uint64_t vs_code[2] = {
+        encode_vh_op(op_ld_attr_imm, 0u, 59u, 60u, 0u, 0u, (3ULL << 28)),
+        encode_vh_op(op_st_cvt, 0u, 0u, 0u, 0u, 8u, (3ULL << 28)),
+    };
+
+    // FS A: Load RGBA color from FAU u0..u3 (src encoding 0x80..0x83) -> r0..r3 -> BLEND
+    const uint64_t fs_fau_color[5] = {
+        encode_vh_op(op_mov_i32, 0u, 0x80u, 0u, 0u, 0u),
+        encode_vh_op(op_mov_i32, 1u, 0x81u, 0u, 0u, 0u),
+        encode_vh_op(op_mov_i32, 2u, 0x82u, 0u, 0u, 0u),
+        encode_vh_op(op_mov_i32, 3u, 0x83u, 0u, 0u, 0u),
+        encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, (4ULL << 33)),
+    };
+
+    // Blend epilogue: r0 = r0 + r0 (doubles Red), then BLEND
+    const uint64_t blend_double_r[2] = {
+        encode_vh_op(op_fadd, 0u, 0u, 0u, 0u, 0u),
+        encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, (4ULL << 33)),
+    };
+
+    // FS C: DISCARD.f32 (r0 == r0 -> true -> OpDemoteToHelperInvocation)
+    const uint64_t fs_discard[6] = {
+        encode_vh_op(op_mov_i32, 0u, 0x80u, 0u, 0u, 0u),
+        encode_vh_op(op_mov_i32, 1u, 0x81u, 0u, 0u, 0u),
+        encode_vh_op(op_mov_i32, 2u, 0x82u, 0u, 0u, 0u),
+        encode_vh_op(op_mov_i32, 3u, 0x83u, 0u, 0u, 0u),
+        encode_vh_op(op_discard, 0u, 0u, 0u, 0u, 0u, (0ULL << 32)),
+        encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, (4ULL << 33)),
+    };
+
+    // FS D: 2D Texture sampling via TEX_SINGLE (u=0.5, v=0.5 from FAU u0,u1 -> r4,r5;
+    // tex_idx=0, samp_idx=0 in r6; TEX_SINGLE writes r0..r3 -> BLEND)
+    const uint64_t fs_tex2d[5] = {
+        encode_vh_op(op_mov_i32, 4u, 0x80u, 0u, 0u, 0u),
+        encode_vh_op(op_mov_i32, 5u, 0x81u, 0u, 0u, 0u),
+        encode_vh_op(op_mov_i32, 6u, 0x82u, 0u, 0u, 0u),  // descriptor index 0
+        // TEX_SINGLE: sr_out=r0 (bits 40..45), sr_in=r4 (bits 16..21), dim=2D (1 << 28),
+        // write_mask=0xF (0xF << 32), reg_w32=1 (1 << 46), src0=r6 (tex/samp handle)
+        encode_vh_op(op_tex_single, 4u, 6u, 0u, 0u, 0u,
+                     (0ULL << 16) | (0xFULL << 22) | (1ULL << 28) | (1ULL << 46)),
+        encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, (4ULL << 33)),
+    };
+
+    const uint32_t fau_color[4] = {f2u(0.25f), f2u(0.50f), f2u(0.75f), f2u(1.0f)};
+    const uint32_t fau_uv[4] = {f2u(0.5f), f2u(0.5f), 0u, 0u};
+
+    vulkend_vertex_binding_t vbind{};
+    vbind.binding = 0u;
+    vbind.guest_va = kVbVa;
+    vbind.size_bytes = sizeof(verts);
+    vbind.stride = sizeof(Vertex);
+    vbind.input_rate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+    vulkend_vertex_attr_t vattr{};
+    vattr.location = 0u;
+    vattr.binding = 0u;
+    vattr.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    vattr.offset = 0u;
+
+    std::vector<uint8_t> fb(kW * kH * 4u, 0u);
+
+    auto run_gfx = [&](const uint64_t *fs_p, size_t fs_sz,
+                       const uint32_t *fau_p, uint32_t fau_n,
+                       const uint64_t *bl_p, size_t bl_sz,
+                       bool bind_tex) {
+        vulkend_graphics_pass_t pass{};
+        pass.width = kW;
+        pass.height = kH;
+        pass.rt_count = 1u;
+        pass.rts[0].mali_format = 187u;  // RGBA8_UNORM
+        pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+        pass.rts[0].guest_va = kFbVa;
+        pass.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        pass.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+        pass.rts[0].clear_color[0] = 0.0f;
+        pass.rts[0].clear_color[1] = 0.0f;
+        pass.rts[0].clear_color[2] = 0.0f;
+        pass.rts[0].clear_color[3] = 1.0f;
+        if (bl_p && bl_sz > 0u) {
+            pass.rts[0].blend_shader_code = reinterpret_cast<const uint8_t *>(bl_p);
+            pass.rts[0].blend_shader_bytes = bl_sz;
+            pass.rts[0].blend_shader_hash = vulkend_hash_code(bl_p, bl_sz);
+        }
+        pass.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        pass.vs_code = reinterpret_cast<const uint8_t *>(vs_code);
+        pass.vs_code_bytes = sizeof(vs_code);
+        pass.vs_code_hash = vulkend_hash_code(vs_code, sizeof(vs_code));
+        pass.fs_code = reinterpret_cast<const uint8_t *>(fs_p);
+        pass.fs_code_bytes = fs_sz;
+        pass.fs_code_hash = vulkend_hash_code(fs_p, fs_sz);
+        pass.fs_fau_words = fau_p;
+        pass.fs_fau_word_count = fau_n;
+        pass.vertex_bindings = &vbind;
+        pass.vertex_binding_count = 1u;
+        pass.vertex_attrs = &vattr;
+        pass.vertex_attr_count = 1u;
+        pass.vertex_count = 3u;
+
+        vulkend_texture_desc_t tdesc{};
+        vulkend_sampler_desc_t sdesc{};
+        if (bind_tex) {
+            tdesc.slot = 0u;
+            tdesc.view_type = VK_IMAGE_VIEW_TYPE_2D;
+            tdesc.mali_format = 187u;
+            tdesc.block_format = VULKEND_BLOCK_LINEAR;
+            tdesc.width = 4u;
+            tdesc.height = 4u;
+            tdesc.depth = 1u;
+            tdesc.mip_levels = 1u;
+            tdesc.array_layers = 1u;
+            tdesc.guest_va = kTexVa;
+            tdesc.swizzle = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                             VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+            sdesc.slot = 0u;
+            sdesc.min_filter = VK_FILTER_NEAREST;
+            sdesc.mag_filter = VK_FILTER_NEAREST;
+            sdesc.mip_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sdesc.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sdesc.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sdesc.address_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            pass.textures = &tdesc;
+            pass.texture_count = 1u;
+            pass.samplers = &sdesc;
+            pass.sampler_count = 1u;
+        }
+
+        CHECK(vulkend_exec_graphics(vdev, &pass) == 0);
+        gmem.read(kFbVa, fb.data(), fb.size());
+    };
+
+
+
+    // Pass A: Real Valhall VS + FS (expect ~(64, 128, 191, 255))
+    run_gfx(fs_fau_color, sizeof(fs_fau_color), fau_color, 4u, nullptr, 0u, false);
+    CHECK(std::abs(static_cast<int>(fb[0]) - 64) <= 2);
+    CHECK(std::abs(static_cast<int>(fb[1]) - 128) <= 2);
+    CHECK(std::abs(static_cast<int>(fb[2]) - 191) <= 2);
+    CHECK(fb[3] == 255u);
+    std::printf("[PASS] Live Lavapipe VS+FS (LD_ATTR_IMM+ST_CVT -> FAU+BLEND): RGBA=(%u,%u,%u,%u)\n",
+                fb[0], fb[1], fb[2], fb[3]);
+
+    // Pass B: Programmable Blend Epilogue (doubles R: 64 -> 128)
+    run_gfx(fs_fau_color, sizeof(fs_fau_color), fau_color, 4u, blend_double_r, sizeof(blend_double_r), false);
+    CHECK(std::abs(static_cast<int>(fb[0]) - 128) <= 2);
+    CHECK(std::abs(static_cast<int>(fb[1]) - 128) <= 2);
+    CHECK(std::abs(static_cast<int>(fb[2]) - 191) <= 2);
+    CHECK(fb[3] == 255u);
+    std::printf("[PASS] Live Lavapipe Programmable Blend Epilogue: RGBA=(%u,%u,%u,%u)\n",
+                fb[0], fb[1], fb[2], fb[3]);
+
+    // Pass C: DISCARD.f32 (OpDemoteToHelperInvocation -> clear color 0,0,0,255)
+    run_gfx(fs_discard, sizeof(fs_discard), fau_color, 4u, nullptr, 0u, false);
+    CHECK(fb[0] == 0u && fb[1] == 0u && fb[2] == 0u && fb[3] == 255u);
+    std::printf("[PASS] Live Lavapipe DISCARD.f32 (OpDemoteToHelperInvocation): RGBA=(%u,%u,%u,%u)\n",
+                fb[0], fb[1], fb[2], fb[3]);
+
+    // Pass D: Live 2D Texture Sampling via TEX_SINGLE on Set 2 (expect (40, 160, 220, 255))
+    run_gfx(fs_tex2d, sizeof(fs_tex2d), fau_uv, 4u, nullptr, 0u, true);
+    CHECK(std::abs(static_cast<int>(fb[0]) - 40) <= 2);
+    CHECK(std::abs(static_cast<int>(fb[1]) - 160) <= 2);
+    CHECK(std::abs(static_cast<int>(fb[2]) - 220) <= 2);
+    CHECK(fb[3] == 255u);
+    std::printf("[PASS] Live Lavapipe 2D TEX_SINGLE (Set 2 SampledImage+Sampler): RGBA=(%u,%u,%u,%u)\n",
+                fb[0], fb[1], fb[2], fb[3]);
+
+    CHECK(spv_ctx.translate_successes >= 4u);
+    CHECK(spv_ctx.translate_illegal_encs == 0u);
+    vulkend_device_destroy(vdev);
+}
+
+}  // namespace
+
+int main() {
+    test_m5_spec_sweeps();
+
+    LavapipeCtx vk{};
+    CHECK(vk.init());
+    test_alu_cube_lockstep(vk);
+    test_subgroup_live(vk);
+    test_graphics_live_vulkend();
+
+    std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
+    return 0;
+}

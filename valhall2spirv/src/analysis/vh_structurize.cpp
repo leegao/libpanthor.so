@@ -2,13 +2,17 @@
 
 #include "ir/spv_validate.h"
 #include "lower/vh_combinators.h"
+#include "lower/vh_gfx_lower.h"
 #include "lower/vh_mem_lower.h"
-#include <cstdlib>
-#include <cstring>
+#include "lower/vh_subgroup_lower.h"
+#include "lower/vh_tex_lower.h"
 #include "valhall_spirv_lower_gen.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <unordered_map>
 
@@ -22,6 +26,22 @@ void set_diag(VhCfgDiag *diag, uint32_t pc, uint16_t op, const char *msg) {
     diag->fault_opcode = op;
     diag->message = msg ? msg : "";
 }
+
+enum class EpilogueMode : uint8_t {
+    ComputeProbe = 0,
+    BareReturn = 1,
+    VertexExit = 2,
+    FragmentPrepareBlend = 3,
+    FragmentExit = 4,
+    BlendExit = 5,
+};
+
+enum class PreloadMode : uint8_t {
+    Compute = 0,
+    Vertex = 1,
+    Fragment = 2,
+    BlendChained = 3,
+};
 
 /**
  * Lowers a Valhall BRANCH condition (including bits [39:37] combine mode and
@@ -64,8 +84,8 @@ SpvId emit_branch_cond_bool(VhLowerCtx &ctx, const VhBranchCond &cond) {
 
 /**
  * Pre-validates that every reachable non-branch instruction in `cfg` has a
- * registered lowering entry (ALU32/ALU64/NOP/CF_NOOP). Returns
- * ErrUnsupportedOp on any unimplemented opcode so callers fall back cleanly.
+ * registered lowering entry (ALU32/ALU64/MEM/ATOMIC/SYNC/SUBGROUP/TEX/GFX/NOP).
+ * Returns ErrUnsupportedOp on any unimplemented opcode so callers fall back cleanly.
  */
 VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhCfgDiag *out_diag) {
     for (const auto &bb : cfg.blocks) {
@@ -81,6 +101,9 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhCfgDiag *out_diag) {
                 continue;
             }
             if (valhall_spirv_lower_table[insn.opcode] == nullptr &&
+                !vh_is_supported_subgroup(insn) &&
+                !vh_is_supported_tex(insn) &&
+                !vh_is_supported_gfx(insn) &&
                 !vh_is_supported_mem_atomic_sync(insn)) {
                 char buf[128];
                 std::snprintf(buf, sizeof(buf), "unsupported opcode '%s.%s' (id=%u) at PC %u",
@@ -94,6 +117,32 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhCfgDiag *out_diag) {
     return VhCfgStatus::Ok;
 }
 
+void merge_mem_scan(VhMemScanResult &dst, const VhMemScanResult &src) noexcept {
+    dst.uses_bda = dst.uses_bda || src.uses_bda;
+    dst.uses_wls = dst.uses_wls || src.uses_wls;
+    dst.uses_tls = dst.uses_tls || src.uses_tls;
+    dst.uses_barrier = dst.uses_barrier || src.uses_barrier;
+    dst.uses_atomics_i64 = dst.uses_atomics_i64 || src.uses_atomics_i64;
+    dst.uses_subword_bda_store = dst.uses_subword_bda_store || src.uses_subword_bda_store;
+    dst.used_ssbo_mask |= src.used_ssbo_mask;
+}
+
+void merge_subgroup_scan(VhSubgroupScanResult &dst, const VhSubgroupScanResult &src) noexcept {
+    dst.uses_subgroup = dst.uses_subgroup || src.uses_subgroup;
+    dst.uses_ballot = dst.uses_ballot || src.uses_ballot;
+    dst.uses_shuffle = dst.uses_shuffle || src.uses_shuffle;
+}
+
+void merge_tex_scan(VhTexScanResult &dst, const VhTexScanResult &src) noexcept {
+    dst.has_tex_ops = dst.has_tex_ops || src.has_tex_ops;
+    dst.uses_tex = dst.uses_tex || src.uses_tex;
+    dst.uses_sampler = dst.uses_sampler || src.uses_sampler;
+    dst.uses_storage_img = dst.uses_storage_img || src.uses_storage_img;
+    dst.dim_mask |= src.dim_mask;
+    dst.storage_img_mask |= src.storage_img_mask;
+    dst.var_tex_loc_mask |= src.var_tex_loc_mask;
+}
+
 /**
  * Dry-run structural checker verifying that the reducible fast path can emit
  * `cfg` with 0 block duplication, single-exit natural loops, single-level
@@ -104,7 +153,6 @@ public:
     ReducibleDryRun(const VhCfg &cfg, const VhDomInfo &dom)
         : cfg_(cfg), dom_(dom), visited_(cfg.blocks.size(), 0u) {
         for (uint32_t i = 0u; i < dom_.loops.size(); ++i) {
-            // Multiple loops can share a header in degenerate cases; record outermost first.
             if (header_to_loop_.find(dom_.loops[i].header) == header_to_loop_.end()) {
                 header_to_loop_[dom_.loops[i].header] = i;
             } else {
@@ -135,16 +183,13 @@ private:
             if (active_loop >= 0) {
                 const auto &L = dom_.loops[static_cast<uint32_t>(active_loop)];
                 if (curr == L.header) {
-                    // Valid continue back-edge to enclosing loop header.
                     return true;
                 }
                 if (!dom_.in_loop(curr, static_cast<uint32_t>(active_loop))) {
-                    // Must target the enclosing loop's unique exit (single-level break).
                     return (!L.exits.empty() && curr == L.exits[0]);
                 }
             }
 
-            // Entering a nested natural loop?
             const int32_t new_loop = loop_for_header(curr);
             if (new_loop >= 0 && new_loop != active_loop) {
                 const auto &L = dom_.loops[static_cast<uint32_t>(new_loop)];
@@ -157,7 +202,7 @@ private:
             }
 
             if (visited_[curr]) {
-                return false;  // Unstructured DAG join; fall back to state machine.
+                return false;
             }
             visited_[curr] = 1u;
 
@@ -170,7 +215,6 @@ private:
                 continue;
             }
 
-            // CondBranch
             const uint32_t t = bb.succ[0];
             const uint32_t f = bb.succ[1];
             uint32_t merge = (dom_.ipdom[curr] >= 0 &&
@@ -178,7 +222,6 @@ private:
                                  ? static_cast<uint32_t>(dom_.ipdom[curr])
                                  : UINT32_MAX;
 
-            // If merge is outside the active loop, clamp selection stop to loop exit (or none).
             bool merge_inside = true;
             if (merge == UINT32_MAX || merge == stop_blk) {
                 merge_inside = false;
@@ -241,9 +284,13 @@ public:
                     const VhLivenessInfo &live,
                     VhHybridRegFile &regs,
                     const VhCfgTranslateOptions &opts,
+                    EpilogueMode epilogue_mode,
                     SpvId out_buf,
                     SpvTypeId t_ptr_ssbo_u32,
                     VhMemLower *mem_lower,
+                    VhSubgroupLower *subgroup_lower,
+                    VhTexLower *tex_lower,
+                    VhGfxLower *gfx_lower,
                     VhCfgTranslateStats &stats)
         : mod_(mod),
           cfg_(cfg),
@@ -252,9 +299,13 @@ public:
           regs_(regs),
           ctx_(mod, regs, opts.gpu_arch),
           opts_(opts),
+          epilogue_mode_(epilogue_mode),
           out_buf_(out_buf),
           t_ptr_ssbo_u32_(t_ptr_ssbo_u32),
           mem_lower_(mem_lower),
+          subgroup_lower_(subgroup_lower),
+          tex_lower_(tex_lower),
+          gfx_lower_(gfx_lower),
           stats_(stats) {
         for (uint32_t i = 0u; i < dom_.loops.size(); ++i) {
             if (header_to_loop_.find(dom_.loops[i].header) == header_to_loop_.end()) {
@@ -263,26 +314,66 @@ public:
         }
     }
 
-    /** Emits output_reg_mask registers to Set 0 Binding 1 and returns. */
-    void emit_epilogue_and_return(bool from_cross_vars_only) {
-        if (!out_buf_.valid() || opts_.abi_mode == VhComputeAbiMode::VulkendReconciled) {
-            mod_.emit_return();
-            return;
+    /** Emits stage-appropriate shader exit / epilogue and OpReturn. */
+    void emit_epilogue_and_return(bool /*from_cross_vars_only*/) {
+        switch (epilogue_mode_) {
+            case EpilogueMode::ComputeProbe: {
+                if (out_buf_.valid()) {
+                    const SpvId c0 = mod_.const_u32(0u);
+                    uint64_t om = opts_.output_reg_mask;
+                    uint32_t out_slot = 0u;
+                    while (om != 0ULL) {
+                        const uint32_t r = static_cast<uint32_t>(__builtin_ctzll(om));
+                        om &= (om - 1ULL);
+                        const SpvId val = regs_.read_gpr32(static_cast<uint8_t>(r));
+                        const SpvId idxs[2] = {c0, mod_.const_u32(out_slot++)};
+                        const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, out_buf_, idxs);
+                        mod_.emit_store(ptr, val);
+                    }
+                }
+                mod_.emit_return();
+                return;
+            }
+            case EpilogueMode::VertexExit: {
+                if (gfx_lower_) {
+                    gfx_lower_->emit_vertex_exit(regs_.read_gpr32(0u), regs_.read_gpr32(1u),
+                                                 regs_.read_gpr32(2u), regs_.read_gpr32(3u));
+                }
+                mod_.emit_return();
+                return;
+            }
+            case EpilogueMode::FragmentPrepareBlend: {
+                if (gfx_lower_) {
+                    (void)gfx_lower_->prepare_blend_epilogue_inputs(
+                        regs_.read_gpr32(0u), regs_.read_gpr32(1u),
+                        regs_.read_gpr32(2u), regs_.read_gpr32(3u));
+                }
+                mod_.emit_return();
+                return;
+            }
+            case EpilogueMode::FragmentExit: {
+                if (gfx_lower_) {
+                    gfx_lower_->emit_fragment_exit(regs_.read_gpr32(0u), regs_.read_gpr32(1u),
+                                                   regs_.read_gpr32(2u), regs_.read_gpr32(3u),
+                                                   false);
+                }
+                mod_.emit_return();
+                return;
+            }
+            case EpilogueMode::BlendExit: {
+                if (gfx_lower_) {
+                    gfx_lower_->emit_fragment_exit(regs_.read_gpr32(0u), regs_.read_gpr32(1u),
+                                                   regs_.read_gpr32(2u), regs_.read_gpr32(3u),
+                                                   true);
+                }
+                mod_.emit_return();
+                return;
+            }
+            case EpilogueMode::BareReturn:
+            default:
+                mod_.emit_return();
+                return;
         }
-        const SpvId c0 = mod_.const_u32(0u);
-        uint64_t om = opts_.output_reg_mask;
-        uint32_t out_slot = 0u;
-        while (om != 0ULL) {
-            const uint32_t r = static_cast<uint32_t>(__builtin_ctzll(om));
-            om &= (om - 1ULL);
-            const SpvId val = from_cross_vars_only
-                                  ? regs_.read_gpr32(static_cast<uint8_t>(r))
-                                  : regs_.read_gpr32(static_cast<uint8_t>(r));
-            const SpvId idxs[2] = {c0, mod_.const_u32(out_slot++)};
-            const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, out_buf_, idxs);
-            mod_.emit_store(ptr, val);
-        }
-        mod_.emit_return();
     }
 
     /** Lowers all non-branch instructions of basic block `bb_idx`. */
@@ -300,6 +391,27 @@ public:
             if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
                 continue;
             }
+            if (vh_is_supported_subgroup(insn)) {
+                if (!subgroup_lower_ || !subgroup_lower_->lower_insn(ctx_, insn)) {
+                    return false;
+                }
+                invalidate_dest_regs(insn);
+                continue;
+            }
+            if (vh_is_supported_tex(insn)) {
+                if (!tex_lower_ || !tex_lower_->lower_insn(ctx_, insn)) {
+                    return false;
+                }
+                invalidate_staging_regs(insn);
+                continue;
+            }
+            if (vh_is_supported_gfx(insn)) {
+                if (!gfx_lower_ || !gfx_lower_->lower_insn(ctx_, insn)) {
+                    return false;
+                }
+                invalidate_staging_regs(insn);
+                continue;
+            }
             if (vh_is_supported_mem_atomic_sync(insn)) {
                 if (!mem_lower_ || !mem_lower_->lower_insn(ctx_, insn, pc)) {
                     return false;
@@ -309,24 +421,11 @@ public:
             if (!vh_lower_alu_insn(ctx_, insn)) {
                 return false;
             }
-            if (mem_lower_) {
-                const VhOpMeta &meta = kVhOpMeta[insn.opcode];
-                if (meta.dest_kind != VH_DEST_NONE && meta.dst_w > 0u) {
-                    const uint8_t dst = (insn.dst < 64u) ? insn.dst
-                                                         : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-                    mem_lower_->invalidate_reg(dst);
-                    if (meta.dest_kind == VH_DEST_FULL64 && dst + 1u < 64u) {
-                        mem_lower_->invalidate_reg(static_cast<uint8_t>(dst + 1u));
-                    }
-                }
-            }
+            invalidate_dest_regs(insn);
         }
         return !mod_.oom();
     }
 
-    // -----------------------------------------------------------------------
-    // Path A: Reducible Fast Path (OpSelectionMerge + OpLoopMerge)
-    // -----------------------------------------------------------------------
     struct LoopScope {
         int32_t loop_idx = -1;
         uint32_t header = UINT32_MAX;
@@ -343,9 +442,6 @@ public:
         return emit_region(0u, UINT32_MAX, SpvLabelId{0u}, dummy_reach, no_loop, true);
     }
 
-    // -----------------------------------------------------------------------
-    // Path B: Irreducible / General State-Machine (OpLoopMerge + OpSwitch)
-    // -----------------------------------------------------------------------
     bool emit_state_machine(SpvId state_var, SpvId trip_var) {
         ++stats_.num_irreducible_fallbacks;
         const uint32_t n = static_cast<uint32_t>(cfg_.blocks.size());
@@ -379,12 +475,10 @@ public:
 
         mod_.emit_branch(sm_hdr.as_id());
 
-        // Loop header
         mod_.emit_label_id(sm_hdr);
         mod_.emit_loop_merge(sm_exit.as_id(), sm_cont.as_id(), spv::LoopControlMask::None);
         mod_.emit_branch(sm_disp.as_id());
 
-        // Dispatch block
         mod_.emit_label_id(sm_disp);
         if (trip_var.valid() && opts_.fuzzer_trip_guard > 0u) {
             const SpvLabelId trip_ok_lbl = mod_.alloc_label_id();
@@ -438,6 +532,27 @@ public:
     }
 
 private:
+    void invalidate_dest_regs(const VhInsn &insn) noexcept {
+        if (!mem_lower_) return;
+        const VhOpMeta &meta = kVhOpMeta[insn.opcode];
+        if (meta.dest_kind != VH_DEST_NONE && meta.dst_w > 0u) {
+            const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                 : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+            mem_lower_->invalidate_reg(dst);
+            if (meta.dest_kind == VH_DEST_FULL64 && dst + 1u < 64u) {
+                mem_lower_->invalidate_reg(static_cast<uint8_t>(dst + 1u));
+            }
+        }
+    }
+
+    void invalidate_staging_regs(const VhInsn &insn) noexcept {
+        if (!mem_lower_) return;
+        const uint8_t sr = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        for (uint32_t i = 0u; i < 4u && sr + i < 64u; ++i) {
+            mem_lower_->invalidate_reg(static_cast<uint8_t>(sr + i));
+        }
+    }
+
     bool emit_region(uint32_t curr,
                      uint32_t stop_blk,
                      SpvLabelId stop_lbl,
@@ -465,7 +580,6 @@ private:
                 }
             }
 
-            // Entering a natural loop?
             auto it = header_to_loop_.find(curr);
             if (it != header_to_loop_.end() &&
                 static_cast<int32_t>(it->second) != loop.loop_idx) {
@@ -521,7 +635,6 @@ private:
                 mod_.emit_label_id(merge_lbl);
                 if (!exit_reached || exit_blk == UINT32_MAX) {
                     if (exit_reached) {
-                        // Trip guard broke out of an exitless loop -> dump epilogue and return.
                         regs_.begin_block(UINT32_MAX);
                         emit_epilogue_and_return(true);
                     } else {
@@ -561,7 +674,6 @@ private:
             return emit_region(bb.succ[0], stop_blk, stop_lbl, stop_reached, loop, false);
         }
 
-        // CondBranch -> OpSelectionMerge
         ++stats_.num_reducible_selections;
         const SpvId cond_b = emit_branch_cond_bool(ctx_, bb.cond);
         regs_.flush_block(live_.live_out[curr]);
@@ -582,8 +694,6 @@ private:
 
         const SpvLabelId sel_merge_lbl = mod_.alloc_label_id();
         const uint32_t arm_stop = merge_inside ? merge : stop_blk;
-        // Always target this selection's OWN merge block (SPIR-V §2.11.1 forbids
-        // jumping directly from an inner selection to an enclosing selection's merge).
         const SpvLabelId arm_stop_lbl = sel_merge_lbl;
 
         bool sel_merge_reached = false;
@@ -657,65 +767,228 @@ private:
     VhHybridRegFile &regs_;
     VhLowerCtx ctx_;
     const VhCfgTranslateOptions &opts_;
+    EpilogueMode epilogue_mode_;
     SpvId out_buf_{0u};
     SpvTypeId t_ptr_ssbo_u32_{0u};
     VhMemLower *mem_lower_ = nullptr;
+    VhSubgroupLower *subgroup_lower_ = nullptr;
+    VhTexLower *tex_lower_ = nullptr;
+    VhGfxLower *gfx_lower_ = nullptr;
     VhCfgTranslateStats &stats_;
     SpvId trip_var_{0u};
     std::unordered_map<uint32_t, uint32_t> header_to_loop_;
 };
 
+/**
+ * Emits the body of a single Valhall CFG inside an already-opened SPIR-V
+ * function (`OpFunction` already emitted; caller emits `OpFunctionEnd`).
+ */
+bool emit_cfg_function_body(SpvModule &mod,
+                            const VhCfg &cfg,
+                            const VhDomInfo &dom,
+                            const VhLivenessInfo &live,
+                            bool use_reducible,
+                            bool init_gfx_state_here,
+                            PreloadMode preload_mode,
+                            EpilogueMode epilogue_mode,
+                            uint64_t pre_mask,
+                            bool is_reconciled,
+                            SpvId in_buf,
+                            SpvId out_buf,
+                            SpvTypeId t_u32,
+                            SpvTypeId t_ptr_fn_u32,
+                            SpvTypeId t_ptr_ssbo_u32,
+                            const VhCfgTranslateOptions &opts,
+                            VhMemLower *mem_lower,
+                            VhSubgroupLower *subgroup_lower,
+                            VhTexLower *tex_lower,
+                            VhGfxLower *gfx_lower,
+                            VhCfgTranslateStats &stats) {
+    (void)mod.emit_label();
+
+    SpvId state_var{0u};
+    if (!use_reducible) {
+        state_var = mod.emit_function_variable(t_ptr_fn_u32);
+        if (opts.debug_symbols) mod.debug_name(state_var, "cfg_state");
+    }
+    SpvId trip_var{0u};
+    if (opts.fuzzer_trip_guard > 0u && (!use_reducible || !dom.loops.empty())) {
+        trip_var = mod.emit_function_variable(t_ptr_fn_u32);
+        if (opts.debug_symbols) mod.debug_name(trip_var, "fuzzer_trip_cnt");
+    }
+
+    VhHybridRegFile regs(mod, in_buf, t_u32, t_ptr_ssbo_u32, live.cross_mask, pre_mask,
+                         is_reconciled ? 0u : 64u, is_reconciled ? 255u : 63u);
+    regs.emit_function_vars(opts.debug_symbols);
+
+    if (init_gfx_state_here && gfx_lower) {
+        gfx_lower->init_function_state();
+    }
+
+    regs.emit_entry_preload(live.live_in[0]);
+
+    if (preload_mode == PreloadMode::Compute && mem_lower) {
+        std::array<SpvId, 8> bi;
+        mem_lower->emit_compute_builtin_preloads(bi);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            regs.set_builtin_preload(static_cast<uint8_t>(55u + i), bi[i]);
+        }
+    } else if (preload_mode == PreloadMode::Vertex && gfx_lower) {
+        SpvId vi{0u};
+        SpvId ii{0u};
+        gfx_lower->emit_vertex_builtin_preloads(vi, ii);
+        regs.set_builtin_preload(59u, vi);
+        regs.set_builtin_preload(60u, ii);
+    } else if (preload_mode == PreloadMode::BlendChained && gfx_lower) {
+        const auto rt0 = gfx_lower->load_rt0_u32x4();
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            regs.set_builtin_preload(static_cast<uint8_t>(c), rt0[c]);
+        }
+    }
+
+    if (trip_var.valid() && use_reducible) {
+        mod.emit_store(trip_var, mod.const_u32(0u));
+    }
+
+    CfgSpirvEmitter emitter(mod, cfg, dom, live, regs, opts, epilogue_mode, out_buf,
+                            t_ptr_ssbo_u32, mem_lower, subgroup_lower, tex_lower, gfx_lower,
+                            stats);
+    const bool ok = use_reducible ? emitter.emit_reducible(trip_var)
+                                  : emitter.emit_state_machine(state_var, trip_var);
+    if (!ok) return false;
+
+    stats.num_func_vars += regs.num_func_vars();
+    stats.num_ssa_forwards += regs.num_ssa_forwards();
+    stats.num_loads += regs.num_loads_emitted();
+    stats.num_stores += regs.num_stores_emitted();
+    return true;
+}
+
 }  // namespace
 
-VhCfgStatus vh_translate_compute_cfg(const uint64_t *words,
-                                     size_t word_count,
-                                     const VhCfgTranslateOptions &opts,
-                                     std::vector<uint32_t> &out_spirv,
-                                     VhCfgTranslateStats *out_stats,
-                                     VhCfgDiag *out_diag) {
+VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
+                                    size_t word_count,
+                                    const VhCfgTranslateOptions &opts,
+                                    std::vector<uint32_t> &out_spirv,
+                                    VhCfgTranslateStats *out_stats,
+                                    VhCfgDiag *out_diag) {
     out_spirv.clear();
     VhCfgTranslateStats stats{};
 
-    // Pass 1: Decode & CFG discovery
-    VhCfg cfg{};
-    const VhCfgStatus p1 = vh_build_cfg(words, word_count, opts.gpu_arch, cfg, out_diag);
+    const bool is_compute = (opts.stage == VhShaderStage::Compute);
+    const bool is_reconciled = !is_compute || (opts.abi_mode == VhComputeAbiMode::VulkendReconciled);
+    const bool has_secondary = (opts.secondary_words != nullptr && opts.secondary_word_count > 0u &&
+                                (opts.stage == VhShaderStage::Vertex ||
+                                 opts.stage == VhShaderStage::Fragment));
+
+    // Pass 1: Decode & CFG discovery (primary + optional IDVS varying or blend epilogue)
+    VhCfg primary_cfg{};
+    const VhCfgStatus p1 = vh_build_cfg(words, word_count, opts.gpu_arch, primary_cfg, out_diag);
     if (p1 != VhCfgStatus::Ok) {
         return p1;
     }
-
-    const VhCfgStatus op_st = validate_supported_ops(cfg, out_diag);
+    const VhCfgStatus op_st = validate_supported_ops(primary_cfg, out_diag);
     if (op_st != VhCfgStatus::Ok) {
         return op_st;
     }
 
+    VhCfg secondary_cfg{};
+    const VhCfg *sec_cfg_ptr = nullptr;
+    if (has_secondary) {
+        const VhCfgStatus p1s = vh_build_cfg(
+            opts.secondary_words, opts.secondary_word_count, opts.gpu_arch, secondary_cfg, out_diag);
+        if (p1s != VhCfgStatus::Ok) {
+            return p1s;
+        }
+        const VhCfgStatus op_sts = validate_supported_ops(secondary_cfg, out_diag);
+        if (op_sts != VhCfgStatus::Ok) {
+            return op_sts;
+        }
+        sec_cfg_ptr = &secondary_cfg;
+    }
+
     // Pass 2A: Cooper-Harvey-Kennedy Dom/PostDom + Natural Loops + Synthetic Latches
-    VhDomInfo dom{};
-    vh_compute_dom_info(cfg, dom);
-    vh_insert_synthetic_latches(cfg, dom);
+    VhDomInfo primary_dom{};
+    vh_compute_dom_info(primary_cfg, primary_dom);
+    vh_insert_synthetic_latches(primary_cfg, primary_dom);
 
-    stats.num_blocks = static_cast<uint32_t>(cfg.blocks.size());
-    stats.num_natural_loops = static_cast<uint32_t>(dom.loops.size());
-    stats.num_synthetic_latches = dom.synthetic_latches_inserted;
-    stats.is_irreducible = dom.is_irreducible;
+    VhDomInfo secondary_dom{};
+    if (has_secondary) {
+        vh_compute_dom_info(secondary_cfg, secondary_dom);
+        vh_insert_synthetic_latches(secondary_cfg, secondary_dom);
+    }
 
-    const bool is_reconciled = (opts.abi_mode == VhComputeAbiMode::VulkendReconciled);
+    stats.num_blocks = static_cast<uint32_t>(primary_cfg.blocks.size() +
+                                             (has_secondary ? secondary_cfg.blocks.size() : 0u));
+    stats.num_natural_loops = static_cast<uint32_t>(primary_dom.loops.size() +
+                                                    (has_secondary ? secondary_dom.loops.size() : 0u));
+    stats.num_synthetic_latches = primary_dom.synthetic_latches_inserted +
+                                  (has_secondary ? secondary_dom.synthetic_latches_inserted : 0u);
+    stats.is_irreducible = primary_dom.is_irreducible ||
+                           (has_secondary && secondary_dom.is_irreducible);
 
     // Pass 3: 64-bit bitmask liveness
-    VhLivenessInfo live{};
-    const uint64_t out_mask = is_reconciled ? 0ULL : opts.output_reg_mask;
-    const uint64_t pre_mask = is_reconciled ? 0ULL : opts.spd_preload_mask;
-    vh_compute_liveness(cfg, out_mask, pre_mask, live);
-    stats.cross_mask = live.cross_mask;
+    VhLivenessInfo primary_live{};
+    uint64_t primary_out_mask = 0ULL;
+    uint64_t primary_pre_mask = 0ULL;
+    if (is_compute) {
+        primary_out_mask = is_reconciled ? 0ULL : opts.output_reg_mask;
+        primary_pre_mask = is_reconciled ? 0ULL : opts.spd_preload_mask;
+    } else if (opts.stage == VhShaderStage::Vertex) {
+        primary_out_mask = 0xFULL;
+        primary_pre_mask = (1ULL << 59u) | (1ULL << 60u);
+    } else {
+        primary_out_mask = 0xFULL;
+        primary_pre_mask = 0ULL;
+    }
+    vh_compute_liveness(primary_cfg, primary_out_mask, primary_pre_mask, primary_live);
+    stats.cross_mask = primary_live.cross_mask;
 
-    // Decide Reducible Fast Path vs Irreducible/General State Machine
-    ReducibleDryRun dry(cfg, dom);
-    const bool use_reducible = !opts.force_state_machine && dry.check();
+    VhLivenessInfo secondary_live{};
+    uint64_t secondary_pre_mask = 0ULL;
+    if (has_secondary) {
+        const uint64_t sec_out_mask = (opts.stage == VhShaderStage::Fragment) ? 0xFULL : 0ULL;
+        secondary_pre_mask = (opts.stage == VhShaderStage::Vertex)
+                                 ? ((1ULL << 59u) | (1ULL << 60u))
+                                 : 0xFULL;
+        vh_compute_liveness(secondary_cfg, sec_out_mask, secondary_pre_mask, secondary_live);
+        stats.cross_mask |= secondary_live.cross_mask;
+    }
 
-    // Pre-scan memory/BDA/WLS/TLS usage when emitting the reconciled Set 0..3 ABI
+    ReducibleDryRun dry_primary(primary_cfg, primary_dom);
+    const bool primary_reducible = !opts.force_state_machine && dry_primary.check();
+    bool secondary_reducible = true;
+    if (has_secondary) {
+        ReducibleDryRun dry_secondary(secondary_cfg, secondary_dom);
+        secondary_reducible = !opts.force_state_machine && dry_secondary.check();
+    }
+
+    // Pre-scan memory, subgroup, texture, and graphics interface usage
     VhMemScanResult mem_scan{};
     if (is_reconciled) {
-        mem_scan = vh_scan_mem_usage(cfg, opts.srt_ssbo_count, opts.wls_size_bytes,
+        mem_scan = vh_scan_mem_usage(primary_cfg, opts.srt_ssbo_count, opts.wls_size_bytes,
                                      opts.tls_size_bytes, opts.enable_bda_xlate_hook);
+        if (has_secondary) {
+            merge_mem_scan(mem_scan,
+                           vh_scan_mem_usage(secondary_cfg, opts.srt_ssbo_count, 0u, 0u,
+                                             opts.enable_bda_xlate_hook));
+        }
+    }
+
+    VhSubgroupScanResult subgroup_scan = vh_scan_subgroup_usage(primary_cfg);
+    if (has_secondary) {
+        merge_subgroup_scan(subgroup_scan, vh_scan_subgroup_usage(secondary_cfg));
+    }
+
+    VhTexScanResult tex_scan = vh_scan_tex_usage(primary_cfg);
+    if (has_secondary) {
+        merge_tex_scan(tex_scan, vh_scan_tex_usage(secondary_cfg));
+    }
+
+    VhGfxScanResult gfx_scan{};
+    if (!is_compute) {
+        gfx_scan = vh_scan_gfx_usage(primary_cfg, sec_cfg_ptr, opts.stage, opts.gpu_arch,
+                                     tex_scan.var_tex_loc_mask);
     }
 
     // Pass 5: Module preamble & descriptor interface
@@ -741,12 +1014,23 @@ VhCfgStatus vh_translate_compute_cfg(const uint64_t *words,
     SpvTypeId t_ptr_ssbo_u32{0u};
     std::vector<SpvId> iface;
     std::unique_ptr<VhMemLower> mem_lower;
+    std::unique_ptr<VhSubgroupLower> subgroup_lower;
+    std::unique_ptr<VhTexLower> tex_lower;
+    std::unique_ptr<VhGfxLower> gfx_lower;
 
     if (is_reconciled) {
-        const bool synth_short = (cfg.insns.size() <= 3u && opts.srt_ssbo_count > 0u);
+        const bool synth_short = is_compute && (primary_cfg.insns.size() <= 3u && opts.srt_ssbo_count > 0u);
+        const uint32_t fau_override = is_compute
+                                          ? 0xFFFFFFFFu
+                                          : ((opts.stage == VhShaderStage::Fragment ||
+                                              opts.stage == VhShaderStage::Blend)
+                                                 ? 1u
+                                                 : 0u);
         mem_lower = std::make_unique<VhMemLower>(
             mod, opts.descriptor_layout, mem_scan, opts.srt_ssbo_count,
-            opts.wls_size_bytes, opts.tls_size_bytes, synth_short, opts.debug_symbols);
+            is_compute ? opts.wls_size_bytes : 0u,
+            is_compute ? opts.tls_size_bytes : 0u,
+            synth_short, opts.debug_symbols, is_compute, fau_override);
         mem_lower->declare_descriptors_and_builtins(iface);
         mem_lower->emit_bda_translate_helper();
         in_buf = mem_lower->fau_buf();
@@ -779,56 +1063,118 @@ VhCfgStatus vh_translate_compute_cfg(const uint64_t *words,
         }
     }
 
-    const SpvId main_fn = mod.emit_function(t_void, spv::FunctionControlMask::None, t_fn.as_id());
-    mod.emit_entry_point(spv::ExecutionModel::GLCompute, main_fn, "main", iface);
-    const uint32_t ls[3] = {
-        opts.workgroup_size[0] ? opts.workgroup_size[0] : 1u,
-        opts.workgroup_size[1] ? opts.workgroup_size[1] : 1u,
-        opts.workgroup_size[2] ? opts.workgroup_size[2] : 1u,
-    };
-    mod.emit_execution_mode(main_fn, spv::ExecutionMode::LocalSize, ls);
-    if (opts.debug_symbols) mod.debug_name(main_fn, "main");
-
-    // Entry block: all OpVariable Function declarations MUST come first (§2.16.1).
-    (void)mod.emit_label();
-
-    SpvId state_var{0u};
-    if (!use_reducible) {
-        state_var = mod.emit_function_variable(t_ptr_fn_u32);
-        if (opts.debug_symbols) mod.debug_name(state_var, "cfg_state");
-    }
-    SpvId trip_var{0u};
-    if (opts.fuzzer_trip_guard > 0u && (!use_reducible || !dom.loops.empty())) {
-        trip_var = mod.emit_function_variable(t_ptr_fn_u32);
-        if (opts.debug_symbols) mod.debug_name(trip_var, "fuzzer_trip_cnt");
+    if (subgroup_scan.uses_subgroup) {
+        subgroup_lower = std::make_unique<VhSubgroupLower>(mod, subgroup_scan, opts.debug_symbols);
+        subgroup_lower->declare_builtins(iface);
     }
 
-    VhHybridRegFile regs(mod, in_buf, t_u32, t_ptr_ssbo_u32, live.cross_mask, pre_mask,
-                         is_reconciled ? 0u : 64u, is_reconciled ? 255u : 63u);
-    regs.emit_function_vars(opts.debug_symbols);
-    regs.emit_entry_preload(live.live_in[0]);
-    if (mem_lower) {
-        std::array<SpvId, 8> bi;
-        mem_lower->emit_compute_builtin_preloads(bi);
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            regs.set_builtin_preload(static_cast<uint8_t>(55u + i), bi[i]);
+    if (tex_scan.has_tex_ops || tex_scan.uses_tex || tex_scan.uses_storage_img) {
+        const bool is_frag = (opts.stage == VhShaderStage::Fragment ||
+                              opts.stage == VhShaderStage::Blend);
+        tex_lower = std::make_unique<VhTexLower>(
+            mod, opts.descriptor_layout, tex_scan, is_frag, opts.debug_symbols);
+        tex_lower->declare_descriptors(iface);
+    }
+
+    if (!is_compute) {
+        gfx_lower = std::make_unique<VhGfxLower>(
+            mod, opts.stage, opts.gpu_arch, opts.rt_count, gfx_scan, opts.debug_symbols);
+        gfx_lower->declare_stage_interface(iface);
+        if (tex_lower && (opts.stage == VhShaderStage::Fragment ||
+                          opts.stage == VhShaderStage::Blend)) {
+            VhGfxLower *gfx_raw = gfx_lower.get();
+            tex_lower->set_varying_fetcher(
+                [gfx_raw](uint32_t loc, bool) -> SpvId { return gfx_raw->load_varying_vec4(loc); });
         }
     }
-    if (trip_var.valid() && use_reducible) {
-        mod.emit_store(trip_var, mod.const_u32(0u));
+
+    // Emit functions (single-pass inside %main, or chained helpers %fn_pos+%fn_var / %fn_frag+%fn_blend)
+    SpvId main_fn{0u};
+    if (has_secondary) {
+        const bool is_vs = (opts.stage == VhShaderStage::Vertex);
+        const SpvId fn_primary = mod.emit_function(t_void, spv::FunctionControlMask::None, t_fn.as_id());
+        if (opts.debug_symbols) mod.debug_name(fn_primary, is_vs ? "fn_pos" : "fn_frag");
+        if (gfx_lower) gfx_lower->set_in_varying_pass(false);
+        const bool ok1 = emit_cfg_function_body(
+            mod, primary_cfg, primary_dom, primary_live, primary_reducible, false,
+            is_vs ? PreloadMode::Vertex : PreloadMode::Fragment,
+            is_vs ? EpilogueMode::VertexExit : EpilogueMode::FragmentPrepareBlend,
+            primary_pre_mask, is_reconciled, in_buf, out_buf, t_u32, t_ptr_fn_u32, t_ptr_ssbo_u32,
+            opts, mem_lower.get(), subgroup_lower.get(), tex_lower.get(), gfx_lower.get(), stats);
+        if (!ok1) {
+            set_diag(out_diag, 0u, VH_OP_INVALID, "SPIR-V primary helper emission failed");
+            return VhCfgStatus::ErrInternal;
+        }
+        mod.emit_function_end();
+
+        const SpvId fn_secondary = mod.emit_function(t_void, spv::FunctionControlMask::None, t_fn.as_id());
+        if (opts.debug_symbols) mod.debug_name(fn_secondary, is_vs ? "fn_var" : "fn_blend");
+        if (gfx_lower) gfx_lower->set_in_varying_pass(is_vs);
+        const bool ok2 = emit_cfg_function_body(
+            mod, secondary_cfg, secondary_dom, secondary_live, secondary_reducible, false,
+            is_vs ? PreloadMode::Vertex : PreloadMode::BlendChained,
+            is_vs ? EpilogueMode::BareReturn : EpilogueMode::BlendExit,
+            secondary_pre_mask, is_reconciled, in_buf, out_buf, t_u32, t_ptr_fn_u32, t_ptr_ssbo_u32,
+            opts, mem_lower.get(), subgroup_lower.get(), tex_lower.get(), gfx_lower.get(), stats);
+        if (!ok2) {
+            set_diag(out_diag, 0u, VH_OP_INVALID, "SPIR-V secondary helper emission failed");
+            return VhCfgStatus::ErrInternal;
+        }
+        mod.emit_function_end();
+
+        main_fn = mod.emit_function(t_void, spv::FunctionControlMask::None, t_fn.as_id());
+        if (opts.debug_symbols) mod.debug_name(main_fn, "main");
+        (void)mod.emit_label();
+        if (gfx_lower) gfx_lower->init_function_state();
+        (void)mod.emit_function_call(t_void, fn_primary, {});
+        (void)mod.emit_function_call(t_void, fn_secondary, {});
+        mod.emit_return();
+        mod.emit_function_end();
+    } else {
+        main_fn = mod.emit_function(t_void, spv::FunctionControlMask::None, t_fn.as_id());
+        if (opts.debug_symbols) mod.debug_name(main_fn, "main");
+        PreloadMode pmode = PreloadMode::Compute;
+        EpilogueMode emode = is_reconciled ? EpilogueMode::BareReturn : EpilogueMode::ComputeProbe;
+        if (opts.stage == VhShaderStage::Vertex) {
+            pmode = PreloadMode::Vertex;
+            emode = EpilogueMode::VertexExit;
+        } else if (opts.stage == VhShaderStage::Fragment) {
+            pmode = PreloadMode::Fragment;
+            emode = EpilogueMode::FragmentExit;
+        } else if (opts.stage == VhShaderStage::Blend) {
+            pmode = PreloadMode::Fragment;
+            emode = EpilogueMode::BlendExit;
+        }
+        const bool ok = emit_cfg_function_body(
+            mod, primary_cfg, primary_dom, primary_live, primary_reducible, !is_compute,
+            pmode, emode, primary_pre_mask, is_reconciled, in_buf, out_buf, t_u32, t_ptr_fn_u32,
+            t_ptr_ssbo_u32, opts, mem_lower.get(), subgroup_lower.get(), tex_lower.get(),
+            gfx_lower.get(), stats);
+        if (!ok) {
+            set_diag(out_diag, 0u, VH_OP_INVALID, "SPIR-V CFG emission failed (OOM or lowering error)");
+            return VhCfgStatus::ErrInternal;
+        }
+        mod.emit_function_end();
     }
 
-    // Pass 2B + Pass 4: Emit structured CFG + lowered Valhall blocks
-    CfgSpirvEmitter emitter(mod, cfg, dom, live, regs, opts, out_buf, t_ptr_ssbo_u32,
-                            mem_lower.get(), stats);
-    const bool ok = use_reducible ? emitter.emit_reducible(trip_var)
-                                  : emitter.emit_state_machine(state_var, trip_var);
-    if (!ok) {
-        set_diag(out_diag, 0u, VH_OP_INVALID, "SPIR-V CFG emission failed (OOM or lowering error)");
-        return VhCfgStatus::ErrInternal;
+    // Entry point & stage execution modes
+    spv::ExecutionModel exec_model = spv::ExecutionModel::GLCompute;
+    if (opts.stage == VhShaderStage::Vertex) {
+        exec_model = spv::ExecutionModel::Vertex;
+    } else if (opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend) {
+        exec_model = spv::ExecutionModel::Fragment;
     }
-
-    mod.emit_function_end();
+    mod.emit_entry_point(exec_model, main_fn, "main", iface);
+    if (is_compute) {
+        const uint32_t ls[3] = {
+            opts.workgroup_size[0] ? opts.workgroup_size[0] : 1u,
+            opts.workgroup_size[1] ? opts.workgroup_size[1] : 1u,
+            opts.workgroup_size[2] ? opts.workgroup_size[2] : 1u,
+        };
+        mod.emit_execution_mode(main_fn, spv::ExecutionMode::LocalSize, ls);
+    } else if (gfx_lower) {
+        gfx_lower->emit_execution_modes(main_fn);
+    }
 
     // Pass 6: Finalize & optional out-of-process spirv-val
     if (!mod.finalize(out_spirv)) {
@@ -836,14 +1182,19 @@ VhCfgStatus vh_translate_compute_cfg(const uint64_t *words,
         return VhCfgStatus::ErrLimitExceeded;
     }
 
-    stats.num_func_vars = regs.num_func_vars();
-    stats.num_ssa_forwards = regs.num_ssa_forwards();
-    stats.num_loads = regs.num_loads_emitted();
-    stats.num_stores = regs.num_stores_emitted();
     if (mem_lower) {
         stats.uses_bda = mem_lower->uses_bda();
         stats.uses_wls = mem_lower->uses_wls();
         stats.used_ssbo_mask = mem_lower->used_ssbo_mask();
+    }
+    if (tex_lower) {
+        stats.used_texture_mask = tex_lower->used_texture_mask();
+        stats.used_sampler_mask = tex_lower->used_sampler_mask();
+        stats.used_storage_img_mask = tex_lower->used_storage_img_mask();
+    }
+    if (gfx_lower) {
+        stats.uses_discard = gfx_lower->uses_discard();
+        stats.writes_frag_depth = gfx_lower->writes_frag_depth();
     }
     if (out_stats) *out_stats = stats;
 
@@ -864,15 +1215,54 @@ VhCfgStatus vh_translate_compute_cfg(const uint64_t *words,
     return VhCfgStatus::Ok;
 }
 
+VhCfgStatus vh_translate_compute_cfg(const uint64_t *words,
+                                     size_t word_count,
+                                     const VhCfgTranslateOptions &opts,
+                                     std::vector<uint32_t> &out_spirv,
+                                     VhCfgTranslateStats *out_stats,
+                                     VhCfgDiag *out_diag) {
+    VhCfgTranslateOptions copts = opts;
+    copts.stage = VhShaderStage::Compute;
+    return vh_translate_shader_cfg(words, word_count, copts, out_spirv, out_stats, out_diag);
+}
+
 }  // namespace v2s
 
-extern "C" int vh_translate_vulkend_compute_c(const vulkend_shader_request_t *req,
-                                              vulkend_spirv_output_t *out) {
+extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req,
+                                             vulkend_spirv_output_t *out) {
     if (!req || !out || !req->code || req->code_bytes == 0u || (req->code_bytes % 8u) != 0u) {
         return -1;
     }
+    if (req->secondary_code && req->secondary_bytes > 0u && (req->secondary_bytes % 8u) != 0u) {
+        out->status = VULKEND_TRANSLATE_ERR_ILLEGAL_ENC;
+        out->illegal_encoding = true;
+        return -3;
+    }
+
     v2s::VhCfgTranslateOptions opts{};
     opts.gpu_arch = static_cast<uint8_t>((req->gpu_arch >= 9u && req->gpu_arch <= 14u) ? req->gpu_arch : 11u);
+    switch (req->stage) {
+        case VULKEND_STAGE_COMPUTE:
+            opts.stage = v2s::VhShaderStage::Compute;
+            break;
+        case VULKEND_STAGE_VERTEX:
+            opts.stage = v2s::VhShaderStage::Vertex;
+            break;
+        case VULKEND_STAGE_FRAGMENT:
+            opts.stage = v2s::VhShaderStage::Fragment;
+            break;
+        case VULKEND_STAGE_BLEND:
+            opts.stage = v2s::VhShaderStage::Blend;
+            break;
+        default:
+            out->status = VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP;
+            return -2;
+    }
+    opts.rt_count = req->rt_count ? req->rt_count : 1u;
+    if (req->secondary_code && req->secondary_bytes > 0u) {
+        opts.secondary_words = reinterpret_cast<const uint64_t *>(req->secondary_code);
+        opts.secondary_word_count = req->secondary_bytes / 8u;
+    }
     opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
     opts.descriptor_layout = req->descriptor_layout.layout_valid
                                  ? req->descriptor_layout
@@ -888,7 +1278,7 @@ extern "C" int vh_translate_vulkend_compute_c(const vulkend_shader_request_t *re
     std::vector<uint32_t> spv;
     v2s::VhCfgTranslateStats stats{};
     v2s::VhCfgDiag diag{};
-    const v2s::VhCfgStatus st = v2s::vh_translate_compute_cfg(
+    const v2s::VhCfgStatus st = v2s::vh_translate_shader_cfg(
         reinterpret_cast<const uint64_t *>(req->code), req->code_bytes / 8u,
         opts, spv, &stats, &diag);
     if (st != v2s::VhCfgStatus::Ok || spv.empty()) {
@@ -922,7 +1312,17 @@ extern "C" int vh_translate_vulkend_compute_c(const vulkend_shader_request_t *re
     out->word_count = spv.size();
     out->used_fau_words = req->fau_word_count;
     out->used_ssbo_mask = stats.used_ssbo_mask;
+    out->used_texture_mask = stats.used_texture_mask;
+    out->used_sampler_mask = stats.used_sampler_mask;
+    out->used_storage_img_mask = stats.used_storage_img_mask;
     out->uses_bda = stats.uses_bda;
     out->uses_wls = stats.uses_wls;
+    out->uses_discard = stats.uses_discard;
+    out->writes_frag_depth = stats.writes_frag_depth;
     return 0;
+}
+
+extern "C" int vh_translate_vulkend_compute_c(const vulkend_shader_request_t *req,
+                                              vulkend_spirv_output_t *out) {
+    return vh_translate_vulkend_shader_c(req, out);
 }

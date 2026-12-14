@@ -88,7 +88,9 @@ public:
                uint32_t wls_size_bytes,
                uint32_t tls_size_bytes,
                bool synthetic_short_ssbo0,
-               bool debug_symbols);
+               bool debug_symbols,
+               bool is_compute_stage = true,
+               uint32_t fau_binding_override = 0xFFFFFFFFu);
 
     /**
      * Emits all Set 0..3 storage buffer variables, Workgroup/Private arrays, and
@@ -157,6 +159,8 @@ private:
     uint32_t tls_words_ = 0u;
     bool synthetic_short_ssbo0_ = false;
     bool debug_symbols_ = false;
+    bool is_compute_stage_ = true;
+    uint32_t fau_binding_ = 0u;
     uint32_t used_ssbo_mask_ = 0u;
 
     // Common SPIR-V types

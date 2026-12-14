@@ -1566,8 +1566,72 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
         case VH_LOP_V2U8_TO_V2U16:
             res = pack_v2i16(ctx, extract_lane8(ctx, raw_s0, 0u, false), extract_lane8(ctx, raw_s0, 1u, false));
             break;
+        case VH_LOP_CUBEFACE1: {
+            const SpvId fx = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{m.emit_bitcast(tf32, raw_s0)});
+            const SpvId fy = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{m.emit_bitcast(tf32, raw_s1)});
+            const SpvId fz = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{m.emit_bitcast(tf32, raw_s2)});
+            const SpvId mxy = m.emit_glsl_ext(tf32, spv::GLSLstd450::NMax, std::array<SpvId, 2>{fx, fy});
+            const SpvId ma = m.emit_glsl_ext(tf32, spv::GLSLstd450::NMax, std::array<SpvId, 2>{mxy, fz});
+            res = m.emit_bitcast(t32, ma);
+            break;
+        }
+        case VH_LOP_CUBEFACE2: {
+            const SpvTypeId tb = ctx.t_bool();
+            // Mali face index: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z
+            const SpvId vx = m.emit_bitcast(tf32, raw_s0);
+            const SpvId vy = m.emit_bitcast(tf32, raw_s1);
+            const SpvId vz = m.emit_bitcast(tf32, raw_s2);
+            const SpvId ax = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{vx});
+            const SpvId ay = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{vy});
+            const SpvId az = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{vz});
+            const SpvId f0 = m.const_f32(0.0f);
+            const SpvId x_dom = m.emit_logical_and(tb, m.emit_f_ord_greater_than_equal(tb, ax, ay),
+                                                   m.emit_f_ord_greater_than_equal(tb, ax, az));
+            const SpvId y_dom = m.emit_logical_and(tb, m.emit_f_ord_greater_than_equal(tb, ay, ax),
+                                                   m.emit_f_ord_greater_than_equal(tb, ay, az));
+            const SpvId fx_face = m.emit_select(t32, m.emit_f_ord_greater_than_equal(tb, vx, f0),
+                                                m.const_u32(0u), m.const_u32(1u));
+            const SpvId fy_face = m.emit_select(t32, m.emit_f_ord_greater_than_equal(tb, vy, f0),
+                                                m.const_u32(2u), m.const_u32(3u));
+            const SpvId fz_face = m.emit_select(t32, m.emit_f_ord_greater_than_equal(tb, vz, f0),
+                                                m.const_u32(4u), m.const_u32(5u));
+            const SpvId yz_face = m.emit_select(t32, y_dom, fy_face, fz_face);
+            res = m.emit_select(t32, x_dom, fx_face, yz_face);
+            break;
+        }
+        case VH_LOP_CUBE_SSEL: {
+            const SpvTypeId tb = ctx.t_bool();
+            // face 0: -y; face 1: +y; face 5: -x; default (2,3,4): +x
+            const SpvId sign = m.const_u32(0x80000000u);
+            const SpvId neg_x = m.emit_bitwise_xor(t32, raw_s0, sign);
+            const SpvId neg_y = m.emit_bitwise_xor(t32, raw_s1, sign);
+            SpvId r = raw_s0;
+            r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(5u)), neg_x, r);
+            r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(1u)), raw_s1, r);
+            r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(0u)), neg_y, r);
+            res = r;
+            break;
+        }
+        case VH_LOP_CUBE_TSEL: {
+            const SpvTypeId tb = ctx.t_bool();
+            // face 2: +x; face 3: -x; face 0,1,4,5: -y; default: +y
+            const SpvId sign = m.const_u32(0x80000000u);
+            const SpvId neg_x = m.emit_bitwise_xor(t32, raw_s0, sign);
+            const SpvId neg_y = m.emit_bitwise_xor(t32, raw_s1, sign);
+            const SpvId is_0 = m.emit_i_equal(tb, raw_s2, m.const_u32(0u));
+            const SpvId is_1 = m.emit_i_equal(tb, raw_s2, m.const_u32(1u));
+            const SpvId is_4 = m.emit_i_equal(tb, raw_s2, m.const_u32(4u));
+            const SpvId is_5 = m.emit_i_equal(tb, raw_s2, m.const_u32(5u));
+            const SpvId is_neg_y = m.emit_logical_or(tb, m.emit_logical_or(tb, is_0, is_1),
+                                                     m.emit_logical_or(tb, is_4, is_5));
+            SpvId r = m.emit_select(t32, is_neg_y, neg_y, raw_s1);
+            r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(3u)), neg_x, r);
+            r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(2u)), raw_s0, r);
+            res = r;
+            break;
+        }
         default:
-            // FREXPE / FREXPM / FSINCOS_OFFSET / FPCLASS / CUBEFACE* fall through to identity placeholder until M5
+            // FREXPE / FREXPM / FSINCOS_OFFSET / FPCLASS fall through to identity placeholder
             res = s0;
             break;
     }

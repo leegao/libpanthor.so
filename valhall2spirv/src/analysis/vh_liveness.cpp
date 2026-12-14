@@ -51,6 +51,78 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
             }
             return;
         }
+        if (rule.op == VH_LOP_LD_ATTR || rule.op == VH_LOP_LEA_ATTR ||
+            rule.op == VH_LOP_LD_TEX || rule.op == VH_LOP_LEA_TEX ||
+            rule.op == VH_LOP_LD_CVT || rule.op == VH_LOP_ST_CVT ||
+            rule.op == VH_LOP_LD_PKA || rule.op == VH_LOP_LEA_PKA) {
+            for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
+                if (insn.src[i] < 64u) reads |= (1ULL << insn.src[i]);
+            }
+            const uint8_t sr = (insn.dst < 64u) ? insn.dst
+                                                : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+            const uint32_t cnt = (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LEA_TEX) ? 3u
+                               : (rule.op == VH_LOP_LEA_PKA ? 2u : 4u);
+            for (uint32_t r = 0u; r < cnt && sr + r < 64u; ++r) {
+                if (rule.op == VH_LOP_ST_CVT) reads |= (1ULL << (sr + r));
+                else writes |= (1ULL << (sr + r));
+            }
+        }
+        return;
+    }
+
+    if (rule.dispatch == VH_LDISP_TEX) {
+        for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
+            if (insn.src[i] < 64u) {
+                reads |= (1ULL << insn.src[i]);
+                if (i == 0u && insn.src[i] + 1u < 64u) reads |= (1ULL << (insn.src[i] + 1u));
+            }
+        }
+        const uint32_t iclass = static_cast<uint32_t>((insn.raw >> 52) & 0x1Fu);
+        const bool is_var_tex = (iclass == 0x13u);
+        const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        const uint8_t sr_out = is_var_tex ? sr_in : static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
+        if (!is_var_tex) {
+            for (uint32_t r = 0u; r < 6u && sr_in + r < 64u; ++r) {
+                reads |= (1ULL << (sr_in + r));
+            }
+        }
+        for (uint32_t r = 0u; r < 4u && sr_out + r < 64u; ++r) {
+            writes |= (1ULL << (sr_out + r));
+        }
+        return;
+    }
+
+    if (rule.dispatch == VH_LDISP_GFX) {
+        for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
+            if (insn.src[i] < 64u) reads |= (1ULL << insn.src[i]);
+        }
+        const uint8_t sr = (insn.dst < 64u) ? insn.dst
+                                            : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        if (rule.op == VH_LOP_BLEND || rule.op == VH_LOP_ST_TILE) {
+            for (uint32_t r = 0u; r < 4u && sr + r < 64u; ++r) reads |= (1ULL << (sr + r));
+            if (rule.op == VH_LOP_BLEND) reads |= (1ULL << 60u);
+        } else if (rule.op == VH_LOP_LD_VAR || rule.op == VH_LOP_LD_VAR_SPECIAL || rule.op == VH_LOP_LD_TILE) {
+            for (uint32_t r = 0u; r < 4u && sr + r < 64u; ++r) writes |= (1ULL << (sr + r));
+        } else if (rule.op == VH_LOP_ATEST) {
+            if (sr < 64u) writes |= (1ULL << sr);
+        }
+        return;
+    }
+
+    if (rule.dispatch == VH_LDISP_SUBGROUP) {
+        for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
+            if (insn.src[i] < 64u) reads |= (1ULL << insn.src[i]);
+        }
+        const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                             : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        if (dst < 64u) writes |= (1ULL << dst);
+        return;
+    }
+
+    if (rule.dispatch == VH_LDISP_CF && rule.op == VH_LOP_DISCARD) {
+        for (uint8_t i = 0u; i < insn.num_srcs && i < 2u; ++i) {
+            if (insn.src[i] < 64u) reads |= (1ULL << insn.src[i]);
+        }
         return;
     }
 

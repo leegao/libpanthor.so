@@ -5,8 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern int vh_translate_vulkend_compute_c(const vulkend_shader_request_t *req,
-                                          vulkend_spirv_output_t *out);
+extern int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req,
+                                         vulkend_spirv_output_t *out);
 
 static void emit_v2s_diag(const vulkend_diagnostics_sink_t *sink,
                           vulkend_diag_severity_t severity,
@@ -73,10 +73,10 @@ static int v2s_translate_to_spirv(void *ctx,
             return -1;
     }
 
-    if (req->stage == VULKEND_STAGE_COMPUTE) {
+    {
         vulkend_spirv_output_t cpp_out;
         memset(&cpp_out, 0, sizeof(cpp_out));
-        int crc = vh_translate_vulkend_compute_c(req, &cpp_out);
+        int crc = vh_translate_vulkend_shader_c(req, &cpp_out);
         if (crc == 0 && cpp_out.words && cpp_out.word_count > 0) {
             *out = cpp_out;
             if (vctx) vctx->translate_successes++;

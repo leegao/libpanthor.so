@@ -179,6 +179,15 @@ public:
     SpvTypeId type_struct(std::span<const SpvTypeId> member_types, uint32_t distinct_tag = 0u);
     SpvTypeId type_pointer(spv::StorageClass storage_class, SpvTypeId pointee_type);
     SpvTypeId type_function(SpvTypeId return_type, std::span<const SpvTypeId> param_types = {});
+    SpvTypeId type_image(SpvTypeId sampled_type,
+                         spv::Dim dim,
+                         uint32_t depth,
+                         uint32_t arrayed,
+                         uint32_t ms,
+                         uint32_t sampled,
+                         spv::ImageFormat image_format);
+    SpvTypeId type_sampler();
+    SpvTypeId type_sampled_image(SpvTypeId image_type);
 
     // Hash-interned constant constructors (unbounded; replaces MAX_DYN_CONSTS 64U)
     SpvId const_bool(bool value);

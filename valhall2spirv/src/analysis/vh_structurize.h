@@ -4,6 +4,7 @@
 #include "analysis/vh_liveness.h"
 #include "frontend/vh_cfg.h"
 #include "ir/spv_module.h"
+#include "lower/vh_gfx_lower.h"
 #include "lower/vh_mem_lower.h"
 
 #include <cstdint>
@@ -13,6 +14,10 @@ namespace v2s {
 
 struct VhCfgTranslateOptions {
     uint8_t gpu_arch = 11u;
+    VhShaderStage stage = VhShaderStage::Compute;
+    uint32_t rt_count = 1u;
+    const uint64_t *secondary_words = nullptr;
+    size_t secondary_word_count = 0u;
     uint64_t spd_preload_mask = 0xFFULL;  // Registers preloaded from Set 0 Binding 0 [0..63]
     uint64_t output_reg_mask = 0xFFULL;   // Registers written to Set 0 Binding 1 at shader exit
     uint32_t fuzzer_trip_guard = 0u;      // 0 = disabled (normal/debug); >0 = opt-in fuzzer loop cap
@@ -44,15 +49,29 @@ struct VhCfgTranslateStats {
     bool uses_bda = false;
     bool uses_wls = false;
     uint32_t used_ssbo_mask = 0u;
+    uint32_t used_texture_mask = 0u;
+    uint32_t used_sampler_mask = 0u;
+    uint32_t used_storage_img_mask = 0u;
+    bool uses_discard = false;
+    bool writes_frag_depth = false;
 };
 
 /**
  * End-to-end Pass 1 -> Pass 2 -> Pass 3 -> Pass 4 -> Pass 5 -> Pass 6
- * translator for multi-instruction Valhall compute programs with arbitrary
- * control flow (if/else diamonds, nested loops, break/continue, early
- * FLOW_END, and irreducible 2-entry loops).
+ * translator for Valhall Compute, Vertex (+ optional IDVS varying), Fragment
+ * (+ optional programmable Blend epilogue), and standalone Blend shaders.
+ */
+VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
+                                    size_t word_count,
+                                    const VhCfgTranslateOptions &opts,
+                                    std::vector<uint32_t> &out_spirv,
+                                    VhCfgTranslateStats *out_stats = nullptr,
+                                    VhCfgDiag *out_diag = nullptr);
+
+/**
+ * Compute-stage convenience wrapper delegating to `vh_translate_shader_cfg`.
  *
- * SSBO layout (matches M2/M3 compute lockstep harness):
+ * ProbeTest SSBO layout (matches M2/M3 compute lockstep harness):
  *   Set 0 Binding 0 (in_buf, u32[]):  [0..63] = initial GPRs r0..r63, [64..127] = FAU u0..u63
  *   Set 0 Binding 1 (out_buf, u32[]): packed output registers in ascending bit order of output_reg_mask
  */
