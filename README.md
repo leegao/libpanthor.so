@@ -37,3 +37,9 @@ vulkaninfo
 ```bash
 python3 -B tools/run_vk_cts_headless.py --build-dir build --icd both --out-json cts_out.json
 ```
+
+---
+
+```bash
+python3 -B tools/verify/fuzz_valhall2spirv.py   --duration-sec 600 --workers "$(nproc)" --seed 7202   --vk-icd /usr/share/vulkan/icd.d/lvp_icd.json   --auto-shrink --save-failures ./fuzz_failures_10min --json-report ./fuzz_report_10min.json
+```
