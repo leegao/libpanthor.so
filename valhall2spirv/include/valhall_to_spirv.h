@@ -60,6 +60,10 @@ struct valhall_to_spirv_options {
 	size_t secondary_bytes;
 	bool enable_bda_xlate_hook;     /* Emit Set 0 Binding 14 BDA radix + Binding 15 fault SSBO */
 	uint32_t fau_word_count;
+	uint32_t srt_descriptor_set;    /* DescriptorSet for SRT SSBOs (0 standalone, 1 vulkend ABI v2) */
+	uint32_t bda_descriptor_set;    /* DescriptorSet for BDA/fault SSBOs (default 0) */
+	uint32_t bda_radix_binding;     /* Binding for BDA radix SSBO (0 -> default 14) */
+	uint32_t fault_fb_binding;      /* Binding for Fault Feedback SSBO (0 -> default 15) */
 };
 
 static inline uint64_t valhall_encode_insn(uint32_t op, uint32_t dst,
@@ -111,6 +115,8 @@ struct valhall_to_spirv_result {
 	bool saw_store;
 	bool uses_bda;
 	bool chained_secondary;
+	uint32_t first_unsupported_op;
+	uint32_t fault_pc_offset;
 };
 
 /*

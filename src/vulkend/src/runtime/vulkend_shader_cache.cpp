@@ -111,12 +111,12 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
             if (!prov.ops.translate_to_spirv) continue;
             vulkend_spirv_output_t tmp{};
             int rc = prov.ops.translate_to_spirv(prov.ctx, req, &tmp);
-            if (tmp.illegal_encoding) {
+            if (tmp.illegal_encoding || tmp.status == VULKEND_TRANSLATE_ERR_ILLEGAL_ENC) {
                 if (out_illegal_encoding) *out_illegal_encoding = true;
                 if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
                 return false;
             }
-            if (rc == 0 && tmp.words && tmp.word_count > 0) {
+            if (rc == 0 && tmp.status == VULKEND_TRANSLATE_OK && tmp.words && tmp.word_count > 0) {
                 spirv_out = tmp;
                 used_provider = &prov;
                 break;

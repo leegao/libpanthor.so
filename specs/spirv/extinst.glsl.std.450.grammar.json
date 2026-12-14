@@ -1,0 +1,975 @@
+{
+  "copyright": [
+    "Derived from Khronos SPIR-V GLSL.std.450 extended instruction set (verified against SPIRV-Tools spirv-dis)."
+  ],
+  "version": 1,
+  "revision": 2,
+  "instructions": [
+    {
+      "opname": "Round",
+      "opcode": 1,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "RoundEven",
+      "opcode": 2,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Trunc",
+      "opcode": 3,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "FAbs",
+      "opcode": 4,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "SAbs",
+      "opcode": 5,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "FSign",
+      "opcode": 6,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "SSign",
+      "opcode": 7,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Floor",
+      "opcode": 8,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Ceil",
+      "opcode": 9,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Fract",
+      "opcode": 10,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Radians",
+      "opcode": 11,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Degrees",
+      "opcode": 12,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Sin",
+      "opcode": 13,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Cos",
+      "opcode": 14,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Tan",
+      "opcode": 15,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Asin",
+      "opcode": 16,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Acos",
+      "opcode": 17,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Atan",
+      "opcode": 18,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Sinh",
+      "opcode": 19,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Cosh",
+      "opcode": 20,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Tanh",
+      "opcode": 21,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Asinh",
+      "opcode": 22,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Acosh",
+      "opcode": 23,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Atanh",
+      "opcode": 24,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Atan2",
+      "opcode": 25,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "Pow",
+      "opcode": 26,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "Exp",
+      "opcode": 27,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Log",
+      "opcode": 28,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Exp2",
+      "opcode": 29,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Log2",
+      "opcode": 30,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Sqrt",
+      "opcode": 31,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "InverseSqrt",
+      "opcode": 32,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Determinant",
+      "opcode": 33,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "MatrixInverse",
+      "opcode": 34,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Modf",
+      "opcode": 35,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "ModfStruct",
+      "opcode": 36,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "FMin",
+      "opcode": 37,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "UMin",
+      "opcode": 38,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "SMin",
+      "opcode": 39,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "FMax",
+      "opcode": 40,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "UMax",
+      "opcode": 41,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "SMax",
+      "opcode": 42,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "FClamp",
+      "opcode": 43,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg2"
+        }
+      ]
+    },
+    {
+      "opname": "UClamp",
+      "opcode": 44,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg2"
+        }
+      ]
+    },
+    {
+      "opname": "SClamp",
+      "opcode": 45,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg2"
+        }
+      ]
+    },
+    {
+      "opname": "FMix",
+      "opcode": 46,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg2"
+        }
+      ]
+    },
+    {
+      "opname": "IMix",
+      "opcode": 47,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg2"
+        }
+      ]
+    },
+    {
+      "opname": "Step",
+      "opcode": 48,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "SmoothStep",
+      "opcode": 49,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg2"
+        }
+      ]
+    },
+    {
+      "opname": "Fma",
+      "opcode": 50,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg2"
+        }
+      ]
+    },
+    {
+      "opname": "Frexp",
+      "opcode": 51,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "FrexpStruct",
+      "opcode": 52,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Ldexp",
+      "opcode": 53,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "PackSnorm4x8",
+      "opcode": 54,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "PackUnorm4x8",
+      "opcode": 55,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "PackSnorm2x16",
+      "opcode": 56,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "PackUnorm2x16",
+      "opcode": 57,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "PackHalf2x16",
+      "opcode": 58,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "PackDouble2x32",
+      "opcode": 59,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "UnpackSnorm2x16",
+      "opcode": 60,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "UnpackUnorm2x16",
+      "opcode": 61,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "UnpackHalf2x16",
+      "opcode": 62,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "UnpackSnorm4x8",
+      "opcode": 63,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "UnpackUnorm4x8",
+      "opcode": 64,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "UnpackDouble2x32",
+      "opcode": 65,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Length",
+      "opcode": 66,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "Distance",
+      "opcode": 67,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "Cross",
+      "opcode": 68,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "Normalize",
+      "opcode": 69,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "FaceForward",
+      "opcode": 70,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg2"
+        }
+      ]
+    },
+    {
+      "opname": "Reflect",
+      "opcode": 71,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "Refract",
+      "opcode": 72,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg2"
+        }
+      ]
+    },
+    {
+      "opname": "FindILsb",
+      "opcode": 73,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "FindSMsb",
+      "opcode": 74,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "FindUMsb",
+      "opcode": 75,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "InterpolateAtCentroid",
+      "opcode": 76,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        }
+      ]
+    },
+    {
+      "opname": "InterpolateAtSample",
+      "opcode": 77,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "InterpolateAtOffset",
+      "opcode": 78,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "NMin",
+      "opcode": 79,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "NMax",
+      "opcode": 80,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        }
+      ]
+    },
+    {
+      "opname": "NClamp",
+      "opcode": 81,
+      "operands": [
+        {
+          "kind": "IdRef",
+          "name": "arg0"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg1"
+        },
+        {
+          "kind": "IdRef",
+          "name": "arg2"
+        }
+      ]
+    }
+  ]
+}

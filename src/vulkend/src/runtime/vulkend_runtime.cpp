@@ -939,6 +939,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         preq.workgroup_size[2] = 1u;
         preq.fau_word_count = job.fau.word_count;
         preq.max_srt_tables = static_cast<uint32_t>(job.srt_tables.size());
+        preq.descriptor_layout = vulkend_default_descriptor_layout();
 
         CachedComputePso pso_pilot{};
         bool pilot_illegal = false;
@@ -1074,6 +1075,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     req.tls_size_bytes = job.tsd.tls_size_bytes;
     req.max_srt_tables = static_cast<uint32_t>(job.srt_tables.size());
     req.enable_bda_xlate_hook = has_bda_;
+    req.descriptor_layout = vulkend_default_descriptor_layout();
 
     CachedComputePso pso{};
     bool illegal_enc = false;

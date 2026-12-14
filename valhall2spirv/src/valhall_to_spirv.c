@@ -337,11 +337,18 @@ static void emit_bda_xlate_check(struct spv_buf *body, uint32_t *next_id, uint32
 
 static int translate_compute_spirv(const uint8_t *valhall_code,
 				   size_t max_bytes,
-				   uint32_t num_buffers,
-				   bool enable_bda_xlate_hook,
+				   const struct valhall_to_spirv_options *opts,
 				   struct valhall_to_spirv_result *out)
 {
+	const uint32_t num_buffers = opts ? opts->num_buffers : 2U;
+	const bool enable_bda_xlate_hook = opts ? opts->enable_bda_xlate_hook : false;
+	const uint32_t srt_set = opts ? opts->srt_descriptor_set : 0U;
+	const uint32_t bda_set = opts ? opts->bda_descriptor_set : 0U;
+	const uint32_t bda_binding = (opts && opts->bda_radix_binding != 0U) ? opts->bda_radix_binding : 14U;
+	const uint32_t fault_binding = (opts && opts->fault_fb_binding != 0U) ? opts->fault_fb_binding : 15U;
 	bool two_bufs = (num_buffers >= 2U);
+	uint32_t first_unsupported = 0U;
+	uint32_t first_unsupported_pc = 0U;
 	uint32_t out_buf_var = two_bufs ? ID_BUF1_VAR : ID_BUF0_VAR;
 
 	struct spv_buf body = { 0 };
@@ -407,6 +414,9 @@ static int translate_compute_spirv(const uint8_t *valhall_code,
 						 reg_ssa, ID_UINT, ID_FLOAT, ID_CONST_0,
 						 w, op, dst, src0, src1, src2)) {
 			translated++;
+		} else if (first_unsupported == 0U && op != 0U) {
+			first_unsupported = op;
+			first_unsupported_pc = (uint32_t)(i * 8U);
 		}
 
 		if (flow == 0x8U || flow == 0xFU || ((w >> 56) & 0xFFU) == 0x78U)
@@ -415,6 +425,8 @@ static int translate_compute_spirv(const uint8_t *valhall_code,
 
 	if (translated == 0 || !saw_store || body.oom) {
 		free(body.data);
+		out->first_unsupported_op = first_unsupported;
+		out->fault_pc_offset = first_unsupported_pc;
 		return body.oom ? -ENOMEM : -ENOTSUP;
 	}
 
@@ -442,19 +454,19 @@ static int translate_compute_spirv(const uint8_t *valhall_code,
 	spv_emit4(&mod, SPV_OP_DECORATE, ID_RUNTIME_ARR_UINT, 6U, 4U);
 	spv_emit5(&mod, SPV_OP_MEMBER_DECORATE, ID_BUF_STRUCT, 0U, 35U, 0U);
 	spv_emit3(&mod, SPV_OP_DECORATE, ID_BUF_STRUCT, 3U);
-	spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF0_VAR, 34U, 0U);
+	spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF0_VAR, 34U, srt_set);
 	spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF0_VAR, 33U, 0U);
 	if (two_bufs) {
-		spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF1_VAR, 34U, 0U);
+		spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF1_VAR, 34U, srt_set);
 		spv_emit4(&mod, SPV_OP_DECORATE, ID_BUF1_VAR, 33U, 1U);
 	}
 	if (emitted_bda) {
-		/* Set 0 Binding 14: 2-level BDA radix SSBO */
-		spv_emit4(&mod, SPV_OP_DECORATE, ID_BDA_RADIX_VAR, 34U, 0U);
-		spv_emit4(&mod, SPV_OP_DECORATE, ID_BDA_RADIX_VAR, 33U, 14U);
-		/* Set 0 Binding 15: Fault Feedback SSBO */
-		spv_emit4(&mod, SPV_OP_DECORATE, ID_FAULT_FB_VAR, 34U, 0U);
-		spv_emit4(&mod, SPV_OP_DECORATE, ID_FAULT_FB_VAR, 33U, 15U);
+		/* BDA radix SSBO */
+		spv_emit4(&mod, SPV_OP_DECORATE, ID_BDA_RADIX_VAR, 34U, bda_set);
+		spv_emit4(&mod, SPV_OP_DECORATE, ID_BDA_RADIX_VAR, 33U, bda_binding);
+		/* Fault Feedback SSBO */
+		spv_emit4(&mod, SPV_OP_DECORATE, ID_FAULT_FB_VAR, 34U, bda_set);
+		spv_emit4(&mod, SPV_OP_DECORATE, ID_FAULT_FB_VAR, 33U, fault_binding);
 	}
 
 	spv_emit2(&mod, SPV_OP_TYPE_VOID, ID_VOID);
@@ -727,8 +739,7 @@ int valhall_to_spirv_translate_ex(const uint8_t *valhall_code,
 	if (opts->stage == VH_STAGE_COMPUTE) {
 		if (g_custom_backend && !opts->enable_bda_xlate_hook)
 			return g_custom_backend(valhall_code, max_bytes, opts->num_buffers, out);
-		return translate_compute_spirv(valhall_code, max_bytes, opts->num_buffers,
-					       opts->enable_bda_xlate_hook, out);
+		return translate_compute_spirv(valhall_code, max_bytes, opts, out);
 	}
 	if (opts->stage == VH_STAGE_VERTEX ||
 	    opts->stage == VH_STAGE_FRAGMENT ||

@@ -1060,6 +1060,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     vs_req.code_bytes = pass->vs_code_bytes;
     vs_req.code_hash = pass->vs_code_hash;
     vs_req.fau_word_count = vs_fau_n;
+    vs_req.descriptor_layout = vulkend_default_descriptor_layout();
 
     vulkend_shader_request_t fs_req{};
     fs_req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
@@ -1072,6 +1073,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     fs_req.secondary_bytes = chained_blend_bytes;
     fs_req.fau_word_count = fs_fau_n;
     fs_req.rt_count = pass->rt_count;
+    fs_req.descriptor_layout = vulkend_default_descriptor_layout();
 
     CachedGraphicsPso pso{};
     bool illegal_enc = false;
@@ -1862,6 +1864,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             vs_req.code = p.vs_code;
             vs_req.code_bytes = p.vs_code_bytes;
             vs_req.code_hash = p.vs_code_hash;
+            vs_req.descriptor_layout = vulkend_default_descriptor_layout();
 
             vulkend_shader_request_t fs_req{};
             fs_req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
@@ -1870,6 +1873,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             fs_req.code = p.fs_code;
             fs_req.code_bytes = p.fs_code_bytes;
             fs_req.code_hash = p.fs_code_hash;
+            fs_req.descriptor_layout = vulkend_default_descriptor_layout();
 
             bool illegal = false;
             if (!shader_cache_.get_or_create_graphics(&vs_req, &fs_req, sh, &pipe_ci,

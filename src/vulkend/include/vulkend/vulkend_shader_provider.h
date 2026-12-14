@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define VULKEND_SHADER_PROVIDER_ABI_VERSION 1U
+#define VULKEND_SHADER_PROVIDER_ABI_VERSION 2U
 
 typedef enum vulkend_shader_stage {
     VULKEND_STAGE_COMPUTE  = 0,
@@ -19,6 +19,69 @@ typedef enum vulkend_shader_stage {
     VULKEND_STAGE_PILOT    = 4,
     VULKEND_STAGE_BLEND    = 5,
 } vulkend_shader_stage_t;
+
+typedef enum vulkend_translate_status {
+    VULKEND_TRANSLATE_OK                  =  0,
+    VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP  = -1,
+    VULKEND_TRANSLATE_ERR_ILLEGAL_ENC     = -2,
+    VULKEND_TRANSLATE_ERR_CFG_IRREDUCIBLE = -3,
+    VULKEND_TRANSLATE_ERR_OUT_OF_MEMORY   = -4,
+    VULKEND_TRANSLATE_ERR_INTERNAL        = -5,
+} vulkend_translate_status_t;
+
+typedef enum vulkend_diag_severity {
+    VULKEND_DIAG_INFO    = 0,
+    VULKEND_DIAG_WARNING = 1,
+    VULKEND_DIAG_ERROR   = 2,
+} vulkend_diag_severity_t;
+
+/**
+ * Optional diagnostics sink passed from src/vulkend (or test harnesses) into
+ * shader providers to capture warnings, spirv-val failures, and PC traces.
+ */
+typedef struct vulkend_diagnostics_sink {
+    void (*emit)(void *user_data,
+                 vulkend_diag_severity_t severity,
+                 uint32_t pc_offset_bytes,
+                 const char *message);
+    void *user_data;
+} vulkend_diagnostics_sink_t;
+
+/**
+ * Explicit reconciled Descriptor Set 0..3 ABI layout passed in ABI v2 requests,
+ * eliminating post-hoc SPIR-V OpDecorate binary patching.
+ */
+typedef struct vulkend_descriptor_layout {
+    bool layout_valid;
+    uint32_t fau_set;
+    uint32_t fau_binding;
+    uint32_t bda_table_set;
+    uint32_t bda_table_binding;
+    uint32_t fault_fb_set;
+    uint32_t fault_fb_binding;
+    uint32_t srt_ssbo_set;
+    uint32_t srt_ssbo_base_binding;
+    uint32_t srt_ssbo_count;
+    uint32_t tex_set;
+    uint32_t storage_img_set;
+} vulkend_descriptor_layout_t;
+
+static inline vulkend_descriptor_layout_t vulkend_default_descriptor_layout(void) {
+    vulkend_descriptor_layout_t layout;
+    layout.layout_valid = true;
+    layout.fau_set = 0U;
+    layout.fau_binding = 0U;
+    layout.bda_table_set = 0U;
+    layout.bda_table_binding = 14U;
+    layout.fault_fb_set = 0U;
+    layout.fault_fb_binding = 15U;
+    layout.srt_ssbo_set = 1U;
+    layout.srt_ssbo_base_binding = 0U;
+    layout.srt_ssbo_count = 16U;
+    layout.tex_set = 2U;
+    layout.storage_img_set = 3U;
+    return layout;
+}
 
 /**
  * Self-contained shader translation request passed from src/vulkend to any
@@ -43,11 +106,15 @@ typedef struct vulkend_shader_request {
     const uint32_t *rt_vk_formats;
     uint32_t max_srt_tables;
     bool enable_bda_xlate_hook;
+    vulkend_descriptor_layout_t descriptor_layout;
+    const vulkend_diagnostics_sink_t *diag_sink;
 } vulkend_shader_request_t;
 
 typedef struct vulkend_spirv_output {
     uint32_t *words;
     size_t word_count;
+    vulkend_translate_status_t status;
+    uint32_t unsupported_opcode;
     uint32_t used_fau_words;
     uint32_t used_ssbo_mask;
     uint32_t used_texture_mask;

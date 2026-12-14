@@ -1,22 +1,63 @@
 cmake_minimum_required(VERSION 3.16)
-project(valhall2spirv C)
+project(valhall2spirv LANGUAGES C CXX)
 
 add_library(valhall2spirv STATIC
     src/valhall_to_spirv.c
     src/valhall_to_spirv_vulkend.c
+    src/ir/spv_module.cpp
+    src/ir/spv_validate.cpp
 )
 
 set_target_properties(valhall2spirv PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     C_STANDARD 11
     C_STANDARD_REQUIRED ON
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
 )
 
 target_include_directories(valhall2spirv PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/generated
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkend/include
 )
 
 target_compile_options(valhall2spirv PRIVATE
     -Wall -Wextra -Wno-unused-parameter
 )
+
+add_executable(v2s_cli
+    tools/v2s_cli.cpp
+)
+set_target_properties(v2s_cli PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+)
+target_link_libraries(v2s_cli PRIVATE valhall2spirv)
+target_compile_options(v2s_cli PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+add_executable(test_valhall2spirv_m1
+    tests/test_valhall2spirv_m1.cpp
+)
+set_target_properties(test_valhall2spirv_m1 PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+)
+target_link_libraries(test_valhall2spirv_m1 PRIVATE valhall2spirv)
+target_compile_options(test_valhall2spirv_m1 PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+add_test(NAME test_valhall2spirv_m1 COMMAND test_valhall2spirv_m1)
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND)
+    add_test(
+        NAME test_gen_spirv_emitter_check
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_spirv_emitter.py --check
+    )
+    add_test(
+        NAME test_spirv_z3_lifter_selftest
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/verify/run_spirv_z3_lifter_selftest.py
+                --v2s-cli $<TARGET_FILE:v2s_cli>
+    )
+endif()

@@ -1,7 +1,34 @@
 #include "valhall_to_spirv_vulkend.h"
 
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static void emit_v2s_diag(const vulkend_diagnostics_sink_t *sink,
+                          vulkend_diag_severity_t severity,
+                          uint32_t pc_bytes,
+                          const char *message) {
+    if (sink && sink->emit && message) {
+        sink->emit(sink->user_data, severity, pc_bytes, message);
+    }
+}
+
+void valhall_to_spirv_record_unsupported_op(valhall_to_spirv_vulkend_ctx_t *ctx,
+                                            uint32_t opcode_9bit) {
+    if (!ctx) return;
+    ctx->translate_unsupported_ops++;
+    ctx->unsupported_op_counts[opcode_9bit & (VALHALL2SPIRV_OPCODE_HISTOGRAM_SIZE - 1U)]++;
+}
+
+uint64_t valhall_to_spirv_total_unsupported_ops(const valhall_to_spirv_vulkend_ctx_t *ctx) {
+    if (!ctx) return 0U;
+    uint64_t total = 0U;
+    for (uint32_t i = 0U; i < VALHALL2SPIRV_OPCODE_HISTOGRAM_SIZE; ++i) {
+        total += ctx->unsupported_op_counts[i];
+    }
+    return total;
+}
 
 static int v2s_translate_to_spirv(void *ctx,
                                   const vulkend_shader_request_t *req,
@@ -14,7 +41,11 @@ static int v2s_translate_to_spirv(void *ctx,
 
     if (req->abi_version != VULKEND_SHADER_PROVIDER_ABI_VERSION ||
         !req->code || req->code_bytes == 0 || (req->code_bytes % 8u) != 0) {
+        out->status = VULKEND_TRANSLATE_ERR_ILLEGAL_ENC;
         out->illegal_encoding = true;
+        if (vctx) vctx->translate_illegal_encs++;
+        emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, 0u,
+                      "valhall2spirv: ABI mismatch or unaligned/empty shader binary");
         return -1;
     }
 
@@ -33,8 +64,15 @@ static int v2s_translate_to_spirv(void *ctx,
             vh_stage = VH_STAGE_BLEND;
             break;
         default:
+            out->status = VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP;
+            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_WARNING, 0u,
+                          "valhall2spirv: unsupported shader stage; falling back to nterp");
             return -1;
     }
+
+    const vulkend_descriptor_layout_t layout = req->descriptor_layout.layout_valid
+        ? req->descriptor_layout
+        : vulkend_default_descriptor_layout();
 
     uint32_t num_buffers = req->max_srt_tables;
     if (num_buffers == 0) {
@@ -50,37 +88,52 @@ static int v2s_translate_to_spirv(void *ctx,
     opts.secondary_bytes = req->secondary_bytes;
     opts.enable_bda_xlate_hook = req->enable_bda_xlate_hook;
     opts.fau_word_count = req->fau_word_count;
+    opts.srt_descriptor_set = layout.srt_ssbo_set;
+    opts.bda_descriptor_set = layout.bda_table_set;
+    opts.bda_radix_binding = layout.bda_table_binding;
+    opts.fault_fb_binding = layout.fault_fb_binding;
 
     struct valhall_to_spirv_result res;
     memset(&res, 0, sizeof(res));
-    if (valhall_to_spirv_translate_ex(req->code, req->code_bytes, &opts, &res) != 0 ||
-        !res.words || res.word_count == 0) {
+    int rc = valhall_to_spirv_translate_ex(req->code, req->code_bytes, &opts, &res);
+    if (rc != 0 || !res.words || res.word_count == 0) {
         valhall_to_spirv_free(&res);
-        out->illegal_encoding = true;
+        if (rc == -ENOMEM) {
+            out->status = VULKEND_TRANSLATE_ERR_OUT_OF_MEMORY;
+            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, res.fault_pc_offset,
+                          "valhall2spirv: out of memory during translation");
+        } else if (rc == -ENOTSUP) {
+            uint32_t first_op = res.first_unsupported_op;
+            if (first_op == 0u && req->code_bytes >= 8u) {
+                uint64_t w0 = 0;
+                memcpy(&w0, req->code, sizeof(w0));
+                first_op = (uint32_t)((w0 >> 48) & 0x1FFu);
+            }
+            out->status = VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP;
+            out->unsupported_opcode = first_op;
+            out->fault_pc_offset = res.fault_pc_offset;
+            valhall_to_spirv_record_unsupported_op(vctx, first_op);
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "valhall2spirv: unsupported Valhall opcode 0x%03x at PC=0x%04x",
+                     first_op, res.fault_pc_offset);
+            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_WARNING, res.fault_pc_offset, msg);
+        } else {
+            out->status = VULKEND_TRANSLATE_ERR_ILLEGAL_ENC;
+            out->illegal_encoding = true;
+            out->fault_pc_offset = res.fault_pc_offset;
+            if (vctx) vctx->translate_illegal_encs++;
+            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, res.fault_pc_offset,
+                          "valhall2spirv: illegal instruction encoding");
+        }
         return -1;
     }
 
     if (req->stage == VULKEND_STAGE_COMPUTE) {
-        /*
-         * Remap standalone Set 0 SRT SSBO decorations (IDs 5 and 6) to vulkend's
-         * Set 1 SRT SSBO ABI, preserving Set 0 Binding 14 (BDA radix) and Set 0
-         * Binding 15 (Fault Feedback SSBO) in Set 0.
-         */
-        for (size_t off = 5u; off < res.word_count; ) {
-            uint32_t hdr = res.words[off];
-            uint32_t wc = hdr >> 16;
-            uint32_t op = hdr & 0xFFFFu;
-            if (wc == 0 || off + wc > res.word_count) break;
-            if (op == 71u && wc == 4u &&
-                (res.words[off + 1u] == 5u || res.words[off + 1u] == 6u) &&
-                res.words[off + 2u] == 34u && res.words[off + 3u] == 0u) {
-                res.words[off + 3u] = 1u;
-            }
-            off += wc;
-        }
         out->used_ssbo_mask = (num_buffers >= 32u) ? 0xFFFFFFFFu : ((1u << num_buffers) - 1u);
     }
 
+    out->status = VULKEND_TRANSLATE_OK;
     out->words = res.words;
     out->word_count = res.word_count;
     out->used_fau_words = req->fau_word_count;

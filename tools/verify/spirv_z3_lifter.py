@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""
+Real Tier-2 Z3 Symbolic SPIR-V Lifter for valhall2spirv.
+
+Decodes real emitted SPIR-V uint32_t[] binaries directly from
+specs/spirv/spirv.core.grammar.json and specs/spirv/extinst.glsl.std.450.grammar.json
+into Z3 BitVec(32/64), FP(Float32/Float16), and Bool expressions, including
+structured CFG path-condition merging (OpSelectionMerge / OpBranchConditional /
+OpBranch / OpPhi via z3.If).
+
+Also provides an incremental (spec_hash, spirv_sha256) UNSAT proof cache for
+fast per-CL CI verification.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import z3
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+CORE_GRAMMAR_PATH = REPO_ROOT / "specs" / "spirv" / "spirv.core.grammar.json"
+GLSL_GRAMMAR_PATH = REPO_ROOT / "specs" / "spirv" / "extinst.glsl.std.450.grammar.json"
+
+SPV_MAGIC = 0x07230203
+
+
+def _load_grammars() -> tuple[dict[int, dict[str, Any]], dict[int, str]]:
+    core = json.loads(CORE_GRAMMAR_PATH.read_text(encoding="utf-8"))
+    glsl = json.loads(GLSL_GRAMMAR_PATH.read_text(encoding="utf-8"))
+    op_table: dict[int, dict[str, Any]] = {}
+    for ins in core["instructions"]:
+        op_table.setdefault(int(ins["opcode"]), ins)
+    glsl_table: dict[int, str] = {int(ins["opcode"]): ins["opname"] for ins in glsl["instructions"]}
+    return op_table, glsl_table
+
+
+_CORE_OPS, _GLSL_OPS = _load_grammars()
+
+
+def _decode_literal_string(words: list[int], start: int) -> tuple[str, int]:
+    raw = bytearray()
+    idx = start
+    while idx < len(words):
+        w = words[idx]
+        idx += 1
+        for shift in (0, 8, 16, 24):
+            b = (w >> shift) & 0xFF
+            if b == 0:
+                return raw.decode("utf-8", errors="replace"), idx
+            raw.append(b)
+    return raw.decode("utf-8", errors="replace"), idx
+
+
+@dataclass
+class SpirvInsn:
+    opcode: int
+    opname: str
+    words: list[int]
+    result_type: int | None = None
+    result_id: int | None = None
+
+
+@dataclass
+class SpirvType:
+    kind: str  # void, bool, int, float, vector, runtime_array, struct, pointer, function
+    width: int = 0
+    signed: bool = False
+    elem_type: int | None = None
+    count: int = 0
+    storage_class: int | None = None
+    members: list[int] = field(default_factory=list)
+
+
+@dataclass
+class LiftedResult:
+    stores: dict[tuple[int, int, int], z3.ExprRef]
+    ssa: dict[int, z3.ExprRef]
+    spirv_sha256: str
+    decoded_insns: int
+
+
+class SpirvZ3Lifter:
+    """Decodes a SPIR-V binary via core grammar and symbolically lifts it to Z3."""
+
+    def __init__(self, spirv_bytes: bytes) -> None:
+        if len(spirv_bytes) < 20 or (len(spirv_bytes) % 4) != 0:
+            raise ValueError(f"Invalid SPIR-V byte length: {len(spirv_bytes)}")
+        self.spirv_bytes = spirv_bytes
+        self.spirv_sha256 = hashlib.sha256(spirv_bytes).hexdigest()
+        self.words = list(struct.unpack(f"<{len(spirv_bytes) // 4}I", spirv_bytes))
+        if self.words[0] != SPV_MAGIC:
+            raise ValueError(f"Bad SPIR-V magic: {self.words[0]:#x}")
+        self.version = self.words[1]
+        self.bound = self.words[3]
+        self.insns: list[SpirvInsn] = self._decode_instructions()
+
+    def _decode_instructions(self) -> list[SpirvInsn]:
+        insns: list[SpirvInsn] = []
+        off = 5
+        n = len(self.words)
+        while off < n:
+            hdr = self.words[off]
+            wc = hdr >> 16
+            op = hdr & 0xFFFF
+            if wc == 0 or off + wc > n:
+                raise ValueError(f"Malformed SPIR-V instruction at word {off}: wc={wc}")
+            w = self.words[off : off + wc]
+            spec = _CORE_OPS.get(op)
+            opname = spec["opname"] if spec else f"OpUnknown_{op}"
+            res_type: int | None = None
+            res_id: int | None = None
+            if spec:
+                operands = spec.get("operands", [])
+                pos = 1
+                if operands and operands[0]["kind"] == "IdResultType" and pos < wc:
+                    res_type = w[pos]
+                    pos += 1
+                    if len(operands) > 1 and operands[1]["kind"] == "IdResult" and pos < wc:
+                        res_id = w[pos]
+                elif operands and operands[0]["kind"] == "IdResult" and pos < wc:
+                    res_id = w[pos]
+            insns.append(SpirvInsn(op, opname, w, res_type, res_id))
+            off += wc
+        return insns
+
+    def lift_compute_entry(
+        self,
+        buffer_inputs: dict[tuple[int, int, int], z3.ExprRef],
+        gid_x: z3.BitVecRef | None = None,
+    ) -> LiftedResult:
+        """
+        Symbolically executes the entry-point function.
+        `buffer_inputs` maps (descriptor_set, binding, element_index) -> Z3 BitVec(32).
+        Element index `-1` acts as a wildcard fallback for dynamic `gid_x` indexing.
+        """
+        types: dict[int, SpirvType] = {}
+        decorations: dict[int, dict[int, list[int]]] = {}
+        ext_imports: dict[int, str] = {}
+        ssa: dict[int, Any] = {}
+        var_info: dict[int, tuple[int, int]] = {}  # var_id -> (ptr_type_id, storage_class)
+        ptr_map: dict[int, tuple[str, Any]] = {}   # ptr_id -> ("buf", (set, binding, idx)) | ("func", var_id) | ("builtin", name)
+
+        if gid_x is None:
+            gid_x = z3.BitVecVal(0, 32)
+
+        # Pass 1: collect decorations, ext imports, types, constants, and global variables.
+        func_start = -1
+        for i, ins in enumerate(self.insns):
+            op = ins.opname
+            w = ins.words
+            if op == "OpDecorate":
+                decorations.setdefault(w[1], {})[w[2]] = w[3:]
+            elif op == "OpExtInstImport":
+                name, _ = _decode_literal_string(w, 2)
+                ext_imports[w[1]] = name
+            elif op == "OpTypeVoid":
+                types[w[1]] = SpirvType("void")
+            elif op == "OpTypeBool":
+                types[w[1]] = SpirvType("bool")
+            elif op == "OpTypeInt":
+                types[w[1]] = SpirvType("int", width=w[2], signed=(w[3] != 0))
+            elif op == "OpTypeFloat":
+                types[w[1]] = SpirvType("float", width=w[2])
+            elif op == "OpTypeVector":
+                types[w[1]] = SpirvType("vector", elem_type=w[2], count=w[3])
+            elif op == "OpTypeRuntimeArray":
+                types[w[1]] = SpirvType("runtime_array", elem_type=w[2])
+            elif op == "OpTypeStruct":
+                types[w[1]] = SpirvType("struct", members=w[2:])
+            elif op == "OpTypePointer":
+                types[w[1]] = SpirvType("pointer", storage_class=w[2], elem_type=w[3])
+            elif op == "OpTypeFunction":
+                types[w[1]] = SpirvType("function", elem_type=w[2], members=w[3:])
+            elif op == "OpConstantTrue":
+                ssa[w[2]] = z3.BoolVal(True)
+            elif op == "OpConstantFalse":
+                ssa[w[2]] = z3.BoolVal(False)
+            elif op == "OpConstant":
+                ty = types[w[1]]
+                if ty.kind == "int":
+                    if ty.width == 64:
+                        val64 = w[3] | (w[4] << 32)
+                        ssa[w[2]] = z3.BitVecVal(val64, 64)
+                    else:
+                        ssa[w[2]] = z3.BitVecVal(w[3], ty.width)
+                elif ty.kind == "float":
+                    if ty.width == 32:
+                        ssa[w[2]] = z3.fpBVToFP(z3.BitVecVal(w[3], 32), z3.Float32())
+                    elif ty.width == 16:
+                        ssa[w[2]] = z3.fpBVToFP(z3.BitVecVal(w[3] & 0xFFFF, 16), z3.Float16())
+            elif op == "OpVariable" and func_start < 0:
+                var_id = w[2]
+                sc = w[3]
+                var_info[var_id] = (w[1], sc)
+                decs = decorations.get(var_id, {})
+                if 11 in decs and decs[11] == [28]:  # BuiltIn GlobalInvocationId
+                    ptr_map[var_id] = ("builtin", "GlobalInvocationId")
+                elif 34 in decs or 33 in decs:  # DescriptorSet / Binding
+                    dset = decs.get(34, [0])[0]
+                    dbind = decs.get(33, [0])[0]
+                    ptr_map[var_id] = ("buf", (dset, dbind, None))
+            elif op == "OpFunction":
+                func_start = i
+                break
+
+        if func_start < 0:
+            raise ValueError("No OpFunction found in SPIR-V module")
+
+        # Partition the first function into basic blocks.
+        blocks: list[tuple[int, list[SpirvInsn]]] = []
+        cur_label: int | None = None
+        cur_insns: list[SpirvInsn] = []
+        for ins in self.insns[func_start + 1 :]:
+            if ins.opname == "OpFunctionEnd":
+                if cur_label is not None:
+                    blocks.append((cur_label, cur_insns))
+                break
+            if ins.opname == "OpLabel":
+                if cur_label is not None:
+                    blocks.append((cur_label, cur_insns))
+                cur_label = ins.words[1]
+                cur_insns = []
+            elif cur_label is not None:
+                cur_insns.append(ins)
+
+        if not blocks:
+            raise ValueError("Function has no basic blocks")
+
+        # Path conditions for structured DAGs (OpSelectionMerge / OpBranchConditional / OpPhi).
+        entry_label = blocks[0][0]
+        block_cond: dict[int, z3.BoolRef] = {entry_label: z3.BoolVal(True)}
+        edge_cond: dict[tuple[int, int], z3.BoolRef] = {}
+        func_vars: dict[int, z3.ExprRef] = {}
+        stores: dict[tuple[int, int, int], z3.ExprRef] = {}
+
+        def _or_cond(cur: z3.BoolRef | None, add: z3.BoolRef) -> z3.BoolRef:
+            return add if cur is None else z3.Or(cur, add)
+
+        def _as_bv32(expr: Any) -> z3.BitVecRef:
+            if z3.is_bv(expr):
+                return expr
+            if z3.is_fp(expr):
+                return z3.fpToIEEEBV(expr)
+            raise TypeError(f"Expected BV/FP, got {type(expr)}")
+
+        def _as_fp(expr: Any, width: int) -> z3.FPRef:
+            if z3.is_fp(expr):
+                return expr
+            sort = z3.Float32() if width == 32 else z3.Float16()
+            return z3.fpBVToFP(expr, sort)
+
+        def _eval_glsl(op_name: str, res_ty: SpirvType, args: list[Any]) -> Any:
+            if op_name == "FAbs":
+                return z3.fpAbs(args[0])
+            if op_name == "Fma":
+                return z3.fpFMA(z3.RNE(), args[0], args[1], args[2])
+            if op_name in ("FMin", "NMin"):
+                a, b = args[0], args[1]
+                return z3.If(z3.fpIsNaN(a), b, z3.If(z3.fpIsNaN(b), a, z3.fpMin(a, b)))
+            if op_name in ("FMax", "NMax"):
+                a, b = args[0], args[1]
+                return z3.If(z3.fpIsNaN(a), b, z3.If(z3.fpIsNaN(b), a, z3.fpMax(a, b)))
+            if op_name in ("FClamp", "NClamp"):
+                x, lo, hi = args[0], args[1], args[2]
+                return _eval_glsl("NMin", res_ty, [_eval_glsl("NMax", res_ty, [x, lo]), hi])
+            if op_name == "SMin":
+                return z3.If(args[0] < args[1], args[0], args[1])
+            if op_name == "SMax":
+                return z3.If(args[0] > args[1], args[0], args[1])
+            if op_name == "UMin":
+                return z3.If(z3.ULT(args[0], args[1]), args[0], args[1])
+            if op_name == "UMax":
+                return z3.If(z3.UGT(args[0], args[1]), args[0], args[1])
+            if op_name == "SClamp":
+                x, lo, hi = args[0], args[1], args[2]
+                return z3.If(x < lo, lo, z3.If(x > hi, hi, x))
+            if op_name == "UClamp":
+                x, lo, hi = args[0], args[1], args[2]
+                return z3.If(z3.ULT(x, lo), lo, z3.If(z3.UGT(x, hi), hi, x))
+            raise NotImplementedError(f"Unsupported GLSL.std.450 op: {op_name}")
+
+        for label_id, insn_list in blocks:
+            cond_here = block_cond.get(label_id, z3.BoolVal(True))
+            for ins in insn_list:
+                op = ins.opname
+                w = ins.words
+
+                if op in ("OpLine", "OpNoLine", "OpNop", "OpSelectionMerge", "OpLoopMerge"):
+                    continue
+                elif op == "OpVariable":
+                    var_id = w[2]
+                    ptr_map[var_id] = ("func", var_id)
+                    ty = types[types[w[1]].elem_type]
+                    func_vars[var_id] = z3.BitVecVal(0, ty.width or 32)
+                elif op == "OpAccessChain":
+                    res_id = w[2]
+                    base = ptr_map.get(w[3])
+                    idx_ids = w[4:]
+                    if base is None:
+                        raise ValueError(f"OpAccessChain on unknown base %{w[3]}")
+                    kind, info = base
+                    if kind == "builtin":
+                        ptr_map[res_id] = ("builtin_elem", (info, 0))
+                    elif kind == "buf":
+                        dset, dbind, _ = info
+                        elem_idx = -1
+                        if len(idx_ids) >= 2:
+                            idx_expr = ssa.get(idx_ids[-1])
+                            if idx_expr is not None and z3.is_bv_value(idx_expr):
+                                elem_idx = idx_expr.as_long()
+                        ptr_map[res_id] = ("buf", (dset, dbind, elem_idx))
+                elif op == "OpLoad":
+                    res_id = w[2]
+                    p = ptr_map.get(w[3])
+                    if p is None:
+                        raise ValueError(f"OpLoad from unknown pointer %{w[3]}")
+                    kind, info = p
+                    if kind == "builtin_elem":
+                        ssa[res_id] = gid_x
+                    elif kind == "func":
+                        ssa[res_id] = func_vars[info]
+                    elif kind == "buf":
+                        dset, dbind, idx = info
+                        if (dset, dbind, idx) in stores:
+                            ssa[res_id] = stores[(dset, dbind, idx)]
+                        elif (dset, dbind, idx) in buffer_inputs:
+                            ssa[res_id] = buffer_inputs[(dset, dbind, idx)]
+                        elif (dset, dbind, -1) in buffer_inputs:
+                            ssa[res_id] = buffer_inputs[(dset, dbind, -1)]
+                        else:
+                            ssa[res_id] = z3.BitVec(f"buf_s{dset}_b{dbind}_i{idx}", 32)
+                elif op == "OpStore":
+                    p = ptr_map.get(w[1])
+                    val = ssa[w[2]]
+                    if p is None:
+                        raise ValueError(f"OpStore to unknown pointer %{w[1]}")
+                    kind, info = p
+                    if kind == "func":
+                        prev = func_vars.get(info, val)
+                        func_vars[info] = z3.If(cond_here, val, prev)
+                    elif kind == "buf":
+                        dset, dbind, idx = info
+                        key = (dset, dbind, idx)
+                        if key in stores:
+                            stores[key] = z3.If(cond_here, val, stores[key])
+                        else:
+                            stores[key] = val
+                elif op == "OpPhi":
+                    res_id = w[2]
+                    pairs = [(w[k], w[k + 1]) for k in range(3, len(w), 2)]
+                    expr = ssa[pairs[-1][0]]
+                    for val_id, pred_lbl in reversed(pairs[:-1]):
+                        ec = edge_cond.get((pred_lbl, label_id), z3.BoolVal(False))
+                        expr = z3.If(ec, ssa[val_id], expr)
+                    ssa[res_id] = expr
+                elif op == "OpBranch":
+                    target = w[1]
+                    edge_cond[(label_id, target)] = _or_cond(edge_cond.get((label_id, target)), cond_here)
+                    block_cond[target] = _or_cond(block_cond.get(target), cond_here)
+                elif op == "OpBranchConditional":
+                    c = ssa[w[1]]
+                    t_lbl, f_lbl = w[2], w[3]
+                    tc = z3.And(cond_here, c)
+                    fc = z3.And(cond_here, z3.Not(c))
+                    edge_cond[(label_id, t_lbl)] = _or_cond(edge_cond.get((label_id, t_lbl)), tc)
+                    edge_cond[(label_id, f_lbl)] = _or_cond(edge_cond.get((label_id, f_lbl)), fc)
+                    block_cond[t_lbl] = _or_cond(block_cond.get(t_lbl), tc)
+                    block_cond[f_lbl] = _or_cond(block_cond.get(f_lbl), fc)
+                elif op == "OpReturn":
+                    continue
+                elif op == "OpBitcast":
+                    res_ty = types[w[1]]
+                    src = ssa[w[3]]
+                    if res_ty.kind == "float":
+                        ssa[w[2]] = _as_fp(src, res_ty.width)
+                    elif res_ty.kind == "int":
+                        ssa[w[2]] = _as_bv32(src)
+                    else:
+                        ssa[w[2]] = src
+                elif op == "OpIAdd":
+                    ssa[w[2]] = ssa[w[3]] + ssa[w[4]]
+                elif op == "OpISub":
+                    ssa[w[2]] = ssa[w[3]] - ssa[w[4]]
+                elif op == "OpIMul":
+                    ssa[w[2]] = ssa[w[3]] * ssa[w[4]]
+                elif op == "OpSNegate":
+                    ssa[w[2]] = -ssa[w[3]]
+                elif op == "OpSDiv":
+                    ssa[w[2]] = ssa[w[3]] / ssa[w[4]]
+                elif op == "OpUDiv":
+                    ssa[w[2]] = z3.UDiv(ssa[w[3]], ssa[w[4]])
+                elif op == "OpSRem":
+                    ssa[w[2]] = z3.SRem(ssa[w[3]], ssa[w[4]])
+                elif op == "OpUMod":
+                    ssa[w[2]] = z3.URem(ssa[w[3]], ssa[w[4]])
+                elif op == "OpBitwiseAnd":
+                    ssa[w[2]] = ssa[w[3]] & ssa[w[4]]
+                elif op == "OpBitwiseOr":
+                    ssa[w[2]] = ssa[w[3]] | ssa[w[4]]
+                elif op == "OpBitwiseXor":
+                    ssa[w[2]] = ssa[w[3]] ^ ssa[w[4]]
+                elif op == "OpNot":
+                    ssa[w[2]] = ~ssa[w[3]]
+                elif op == "OpShiftLeftLogical":
+                    ssa[w[2]] = ssa[w[3]] << ssa[w[4]]
+                elif op == "OpShiftRightLogical":
+                    ssa[w[2]] = z3.LShR(ssa[w[3]], ssa[w[4]])
+                elif op == "OpShiftRightArithmetic":
+                    ssa[w[2]] = ssa[w[3]] >> ssa[w[4]]
+                elif op == "OpIEqual":
+                    ssa[w[2]] = ssa[w[3]] == ssa[w[4]]
+                elif op == "OpINotEqual":
+                    ssa[w[2]] = ssa[w[3]] != ssa[w[4]]
+                elif op == "OpSLessThan":
+                    ssa[w[2]] = ssa[w[3]] < ssa[w[4]]
+                elif op == "OpSLessThanEqual":
+                    ssa[w[2]] = ssa[w[3]] <= ssa[w[4]]
+                elif op == "OpSGreaterThan":
+                    ssa[w[2]] = ssa[w[3]] > ssa[w[4]]
+                elif op == "OpSGreaterThanEqual":
+                    ssa[w[2]] = ssa[w[3]] >= ssa[w[4]]
+                elif op == "OpULessThan":
+                    ssa[w[2]] = z3.ULT(ssa[w[3]], ssa[w[4]])
+                elif op == "OpULessThanEqual":
+                    ssa[w[2]] = z3.ULE(ssa[w[3]], ssa[w[4]])
+                elif op == "OpUGreaterThan":
+                    ssa[w[2]] = z3.UGT(ssa[w[3]], ssa[w[4]])
+                elif op == "OpUGreaterThanEqual":
+                    ssa[w[2]] = z3.UGE(ssa[w[3]], ssa[w[4]])
+                elif op == "OpLogicalAnd":
+                    ssa[w[2]] = z3.And(ssa[w[3]], ssa[w[4]])
+                elif op == "OpLogicalOr":
+                    ssa[w[2]] = z3.Or(ssa[w[3]], ssa[w[4]])
+                elif op == "OpLogicalNot":
+                    ssa[w[2]] = z3.Not(ssa[w[3]])
+                elif op == "OpSelect":
+                    ssa[w[2]] = z3.If(ssa[w[3]], ssa[w[4]], ssa[w[5]])
+                elif op == "OpFAdd":
+                    ssa[w[2]] = z3.fpAdd(z3.RNE(), ssa[w[3]], ssa[w[4]])
+                elif op == "OpFSub":
+                    ssa[w[2]] = z3.fpSub(z3.RNE(), ssa[w[3]], ssa[w[4]])
+                elif op == "OpFMul":
+                    ssa[w[2]] = z3.fpMul(z3.RNE(), ssa[w[3]], ssa[w[4]])
+                elif op == "OpFDiv":
+                    ssa[w[2]] = z3.fpDiv(z3.RNE(), ssa[w[3]], ssa[w[4]])
+                elif op == "OpFNegate":
+                    ssa[w[2]] = z3.fpNeg(ssa[w[3]])
+                elif op == "OpIsNan":
+                    ssa[w[2]] = z3.fpIsNaN(ssa[w[3]])
+                elif op == "OpIsInf":
+                    ssa[w[2]] = z3.fpIsInf(ssa[w[3]])
+                elif op == "OpExtInst":
+                    set_name = ext_imports.get(w[3], "")
+                    if set_name != "GLSL.std.450":
+                        raise NotImplementedError(f"Unsupported ExtInst set: {set_name}")
+                    ext_op = _GLSL_OPS.get(w[4], f"Unknown_{w[4]}")
+                    args = [ssa[aid] for aid in w[5:]]
+                    ssa[w[2]] = _eval_glsl(ext_op, types[w[1]], args)
+                else:
+                    raise NotImplementedError(f"Unsupported SPIR-V instruction in Z3 lifter: {op}")
+
+        return LiftedResult(
+            stores=stores,
+            ssa=ssa,
+            spirv_sha256=self.spirv_sha256,
+            decoded_insns=len(self.insns),
+        )
+
+
+class ProofCache:
+    """
+    Incremental (spec_hash, spirv_sha256) UNSAT proof cache for per-CL CI runs.
+    Only caches verified UNSAT proofs; never caches SAT or UNKNOWN outcomes.
+    """
+
+    def __init__(self, cache_path: Path) -> None:
+        self.cache_path = cache_path
+        self.hits = 0
+        self.misses = 0
+        self._entries: dict[str, dict[str, str]] = {}
+        if cache_path.exists():
+            try:
+                data = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._entries = data
+            except (json.JSONDecodeError, OSError):
+                self._entries = {}
+
+    @staticmethod
+    def make_key(spec_hash: str, spirv_sha256: str) -> str:
+        return f"{spec_hash}:{spirv_sha256}"
+
+    def is_proven_unsat(self, spec_hash: str, spirv_sha256: str) -> bool:
+        key = self.make_key(spec_hash, spirv_sha256)
+        if key in self._entries and self._entries[key].get("status") == "unsat":
+            self.hits += 1
+            return True
+        self.misses += 1
+        return False
+
+    def record_unsat(self, spec_hash: str, spirv_sha256: str, label: str) -> None:
+        key = self.make_key(spec_hash, spirv_sha256)
+        self._entries[key] = {"status": "unsat", "label": label}
+
+    def save(self) -> None:
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self.cache_path.write_text(json.dumps(self._entries, indent=2, sort_keys=True) + "\n", encoding="utf-8")
