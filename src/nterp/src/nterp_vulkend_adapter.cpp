@@ -1987,6 +1987,26 @@ int NterpVulkendAdapter::execute_graphics_pass(struct vulkend_mem *mem,
         }
         NterpVec4 clr{rt.clear_color[0], rt.clear_color[1], rt.clear_color[2], rt.clear_color[3]};
         fb_color[i].assign(npix, clr);
+        if (rt.load_op == VK_ATTACHMENT_LOAD_OP_LOAD && rt.guest_va != 0 &&
+            rt_fmts[i].bytes_per_block == 4u && rt.block_format == VULKEND_BLOCK_LINEAR) {
+            const uint32_t stride = rt.row_stride ? rt.row_stride : (w * 4u);
+            std::vector<uint8_t> raw(static_cast<size_t>(stride) * h, 0u);
+            if (!vulkend_mem_read(mem, pass->as_nr, rt.guest_va, raw.data(), raw.size(),
+                                  VULKEND_ACCESS_READ).ok) {
+                return -1;
+            }
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const size_t off = static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4u;
+                    fb_color[i][static_cast<size_t>(y) * w + x] = NterpVec4{
+                        static_cast<float>(raw[off + 0u]) / 255.0f,
+                        static_cast<float>(raw[off + 1u]) / 255.0f,
+                        static_cast<float>(raw[off + 2u]) / 255.0f,
+                        static_cast<float>(raw[off + 3u]) / 255.0f,
+                    };
+                }
+            }
+        }
     }
 
     /* Execute fragment shader quads if a Valhall fragment binary is provided. */

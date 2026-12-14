@@ -27,6 +27,7 @@ struct VhGfxScanResult {
     bool uses_discard = false;
     bool uses_atest = false;
     bool uses_blend_op = false;
+    bool uses_ld_tile = false;
     bool uses_st_cvt = false;
 };
 
@@ -117,6 +118,8 @@ private:
     bool lower_st_tile(VhLowerCtx &ctx, const VhInsn &insn);
 
     SpvId pack_u32x4_to_v4f32(SpvId w0, SpvId w1, SpvId w2, SpvId w3);
+    SpvId decode_tile_rt_u32(VhLowerCtx &ctx, const VhInsn &insn);
+    SpvId load_subpass_input_v4f32(uint32_t rt);
     void store_gl_position(SpvId v4f32);
 
     SpvModule &mod_;
@@ -140,6 +143,8 @@ private:
     SpvId gl_frag_depth_out_{0u};
     std::array<SpvId, kMaxLocations> var_in_vars_;
     std::array<SpvId, kMaxColorRts> color_out_vars_;
+    SpvTypeId t_subpass_img_{0u};
+    std::array<SpvId, kMaxColorRts> subpass_input_vars_;
 
     // Function-local fragment state
     std::array<SpvId, kMaxColorRts> rt_color_vars_;

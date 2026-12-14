@@ -688,7 +688,7 @@ bool VulkanRuntime::init_compute_descriptors() {
         return false;
     }
 
-    VkDescriptorPoolSize pool_sizes[4] = {};
+    VkDescriptorPoolSize pool_sizes[5] = {};
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     pool_sizes[0].descriptorCount = 128u * (7u + kMaxSrtSsboBindings);
     pool_sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -697,12 +697,14 @@ bool VulkanRuntime::init_compute_descriptors() {
     pool_sizes[2].descriptorCount = 128u * VULKEND_MAX_GFX_SAMPLERS;
     pool_sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     pool_sizes[3].descriptorCount = 128u * 8u;
+    pool_sizes[4].type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    pool_sizes[4].descriptorCount = 128u * VULKEND_MAX_COLOR_RTS;
 
     VkDescriptorPoolCreateInfo dp_ci{};
     dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dp_ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dp_ci.maxSets = 512u;
-    dp_ci.poolSizeCount = 4;
+    dp_ci.poolSizeCount = 5;
     dp_ci.pPoolSizes = pool_sizes;
     if (vk_.create_desc_pool(device_, &dp_ci, nullptr, &desc_pool_) != VK_SUCCESS) {
         return false;
@@ -745,9 +747,24 @@ bool VulkanRuntime::init_graphics_descriptors() {
         return false;
     }
 
-    VkDescriptorSetLayout layouts[3] = {gfx_set0_layout_, set1_layout_, gfx_set2_layout_};
+    VkDescriptorSetLayoutBinding s3[VULKEND_MAX_COLOR_RTS] = {};
+    for (uint32_t i = 0; i < VULKEND_MAX_COLOR_RTS; ++i) {
+        s3[i].binding = 10u + i;
+        s3[i].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        s3[i].descriptorCount = 1;
+        s3[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo s3_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    s3_ci.bindingCount = VULKEND_MAX_COLOR_RTS;
+    s3_ci.pBindings = s3;
+    if (vk_.create_desc_set_layout(device_, &s3_ci, nullptr, &gfx_set3_layout_) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkDescriptorSetLayout layouts[4] = {
+        gfx_set0_layout_, set1_layout_, gfx_set2_layout_, gfx_set3_layout_};
     VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    pl_ci.setLayoutCount = 3;
+    pl_ci.setLayoutCount = 4;
     pl_ci.pSetLayouts = layouts;
     if (vk_.create_pipeline_layout(device_, &pl_ci, nullptr, &graphics_layout_) != VK_SUCCESS) {
         return false;
@@ -788,6 +805,7 @@ void VulkanRuntime::destroy() {
     if (timeline_sem_ != VK_NULL_HANDLE) vk_.destroy_semaphore(device_, timeline_sem_, nullptr);
     if (desc_pool_ != VK_NULL_HANDLE) vk_.destroy_desc_pool(device_, desc_pool_, nullptr);
     if (graphics_layout_ != VK_NULL_HANDLE) vk_.destroy_pipeline_layout(device_, graphics_layout_, nullptr);
+    if (gfx_set3_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, gfx_set3_layout_, nullptr);
     if (gfx_set2_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, gfx_set2_layout_, nullptr);
     if (gfx_set0_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, gfx_set0_layout_, nullptr);
     if (compute_layout_ != VK_NULL_HANDLE) vk_.destroy_pipeline_layout(device_, compute_layout_, nullptr);

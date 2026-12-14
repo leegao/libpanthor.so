@@ -47,6 +47,7 @@ void ShaderCache::destroy() {
     providers_.clear();
     spirv_overrides_.clear();
     neg_cache_.clear();
+    input_att_cache_.clear();
 }
 
 void ShaderCache::add_provider(const vulkend_shader_provider_ops_t *ops, void *ctx, int priority) {
@@ -62,6 +63,7 @@ void ShaderCache::add_provider(const vulkend_shader_provider_ops_t *ops, void *c
                          return a.priority > b.priority;
                      });
     neg_cache_.clear();
+    input_att_cache_.clear();
 }
 
 void ShaderCache::add_spirv_override(uint64_t code_hash, const uint32_t *words, size_t word_count) {
@@ -69,6 +71,7 @@ void ShaderCache::add_spirv_override(uint64_t code_hash, const uint32_t *words, 
     std::lock_guard<std::mutex> lock(mu_);
     spirv_overrides_[code_hash].assign(words, words + word_count);
     neg_cache_.clear();
+    input_att_cache_.clear();
 }
 
 bool ShaderCache::find_spirv_override(uint64_t code_hash, std::vector<uint32_t> *out_words) const {
@@ -268,6 +271,62 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     return true;
 }
 
+static bool spirv_has_input_attachment_cap(const uint32_t *words, size_t word_count) {
+    if (!words || word_count < 5u) return false;
+    size_t idx = 5u;
+    while (idx < word_count) {
+        uint32_t wc = words[idx] >> 16;
+        uint32_t op = words[idx] & 0xFFFFu;
+        if (wc == 0u || idx + wc > word_count) break;
+        if (op == 17u && wc >= 2u && words[idx + 1u] == 40u) {
+            return true;
+        }
+        if (op == 15u || op == 16u || op == 54u) break;
+        idx += wc;
+    }
+    return false;
+}
+
+bool ShaderCache::probe_fs_input_attachments(const vulkend_shader_request_t *fs_req) {
+    if (!fs_req) return false;
+    uint64_t sec_hash = (fs_req->secondary_code && fs_req->secondary_bytes > 0)
+                            ? vulkend_hash_code(fs_req->secondary_code, fs_req->secondary_bytes)
+                            : 0ULL;
+    ShaderCacheKey key{static_cast<uint32_t>(fs_req->stage), fs_req->code_hash, sec_hash};
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = input_att_cache_.find(key);
+    if (it != input_att_cache_.end()) {
+        return it->second;
+    }
+
+    auto ov = spirv_overrides_.find(fs_req->code_hash);
+    if (ov != spirv_overrides_.end()) {
+        bool has_ia = spirv_has_input_attachment_cap(ov->second.data(), ov->second.size());
+        input_att_cache_[key] = has_ia;
+        return has_ia;
+    }
+
+    bool has_ia = false;
+    for (const auto &p : providers_) {
+        if (!p.ops.translate_to_spirv) continue;
+        vulkend_spirv_output_t spirv_out{};
+        int rc = p.ops.translate_to_spirv(p.ctx, fs_req, &spirv_out);
+        if (rc == 0 && spirv_out.words && spirv_out.word_count > 0) {
+            has_ia = spirv_has_input_attachment_cap(spirv_out.words, spirv_out.word_count);
+            if (p.ops.free_spirv) {
+                p.ops.free_spirv(p.ctx, &spirv_out);
+            }
+            break;
+        }
+        if (spirv_out.words && p.ops.free_spirv) {
+            p.ops.free_spirv(p.ctx, &spirv_out);
+        }
+    }
+    if (input_att_cache_.size() >= 2048u) input_att_cache_.clear();
+    input_att_cache_[key] = has_ia;
+    return has_ia;
+}
+
 bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
                                          const vulkend_shader_request_t *fs_req,
                                          uint64_t state_hash,
@@ -282,6 +341,10 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     if (out_illegal_encoding) *out_illegal_encoding = false;
 
     uint64_t combined_hash = vs_req->code_hash ^ (fs_req->code_hash * 0x9e3779b97f4a7c15ULL);
+    if (vs_req->secondary_code && vs_req->secondary_bytes > 0) {
+        uint64_t vsec_hash = vulkend_hash_code(vs_req->secondary_code, vs_req->secondary_bytes);
+        combined_hash ^= vsec_hash * 0x94d049bb133111ebULL;
+    }
     if (fs_req->secondary_code && fs_req->secondary_bytes > 0) {
         uint64_t sec_hash = vulkend_hash_code(fs_req->secondary_code, fs_req->secondary_bytes);
         combined_hash ^= sec_hash * 0xbf58476d1ce4e5b9ULL;

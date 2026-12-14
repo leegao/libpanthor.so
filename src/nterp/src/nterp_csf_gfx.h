@@ -1,9 +1,12 @@
 #pragma once
 
+#include "vulkend/vulkend_graphics.h"
 #include "vulkend/vulkend_mem.h"
 #include "valhall_exec.h"
 
+#include <array>
 #include <cstdint>
+#include <vector>
 
 namespace nterp {
 
@@ -36,6 +39,37 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                                  uint32_t as_nr,
                                  uint64_t fbd_va,
                                  int debug_log) noexcept;
+
+struct PreparedVulkendGfxPass {
+    uint64_t tiler_va = 0;
+    bool has_draws = false;
+    std::vector<vulkend_graphics_pass_t> passes;
+    std::vector<std::vector<uint8_t>> vs_codes;
+    std::vector<std::vector<uint8_t>> vary_codes;
+    std::vector<std::vector<uint8_t>> fs_codes;
+    std::vector<std::vector<uint8_t>> blend_codes;
+    std::vector<std::array<uint32_t, 256>> vs_faus;
+    std::vector<std::array<uint32_t, 256>> fs_faus;
+    std::vector<std::vector<float>> host_vbs;
+    std::vector<vulkend_vertex_binding_t> vbinds;
+    std::vector<std::vector<vulkend_vertex_attr_t>> vattrs;
+    std::vector<std::vector<vulkend_texture_desc_t>> tex_descs;
+    std::vector<std::vector<vulkend_sampler_desc_t>> samp_descs;
+};
+
+/**
+ * Translates queued RUN_IDVS / RUN_FULLSCREEN draws and FBD/RTD state at fbd_va
+ * into canonical vulkend_graphics_pass_t records without consuming the tiler queue.
+ * Returns true if at least one draw was prepared for vulkend_exec_graphics().
+ */
+bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
+                                   uint32_t as_nr,
+                                   uint64_t fbd_va,
+                                   PreparedVulkendGfxPass *out,
+                                   int debug_log) noexcept;
+
+/** Consumes queued draws for tiler_va after vulkend_exec_graphics() succeeds. */
+void nterp_csf_gfx_consume_tiler_queue(uint64_t tiler_va) noexcept;
 
 /** Discards any pending queued draws (used by unit tests between isolated runs). */
 void nterp_csf_gfx_clear_queues() noexcept;

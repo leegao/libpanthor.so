@@ -22,6 +22,7 @@ extern "C" {
 /** Per-RT color attachment, fixed-function blend, and optional programmable blend shader. */
 typedef struct vulkend_color_rt {
     uint16_t mali_format;              /* specs/csf/v10.xml :: Format */
+    uint16_t swizzle;                  /* 0 or 0x688 = RGBA identity; 0x60a = BGRA */
     bool srgb;
     vulkend_block_format_t block_format;
     vulkend_afbc_desc_t afbc_desc;     /* Used when block_format is AFBC / AFBC_TILED */
@@ -129,6 +130,7 @@ typedef struct vulkend_vertex_binding {
     VkVertexInputRate input_rate;
     uint32_t divisor;                  /* 0 -> default (1); >1 -> VK_EXT_vertex_attribute_divisor */
     bool divisor_zero;                 /* true -> explicit divisor 0 (all instances read element 0) */
+    const void *host_data;             /* Optional host-staged vertex buffer (bypasses guest_va read) */
 } vulkend_vertex_binding_t;
 
 /** Vertex attribute layout. */
@@ -176,6 +178,8 @@ typedef struct vulkend_graphics_pass {
     uint64_t fs_code_hash;
     const uint8_t *vs_code;
     size_t vs_code_bytes;
+    const uint8_t *vs_secondary_code;  /* Optional IDVS varying shader binary */
+    size_t vs_secondary_bytes;
     const uint8_t *fs_code;
     size_t fs_code_bytes;
 

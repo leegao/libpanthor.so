@@ -221,6 +221,8 @@ public:
                                 vulkend_stats_t *stats,
                                 bool *out_illegal_encoding);
 
+    bool probe_fs_input_attachments(const vulkend_shader_request_t *fs_req);
+
     const std::vector<RegisteredProvider> &providers() const { return providers_; }
     bool find_spirv_override(uint64_t code_hash, std::vector<uint32_t> *out_words) const;
 
@@ -253,6 +255,8 @@ private:
         gfx_psos_;
     /* Negative cache: maps (stage, code_hash, sec_hash) -> is_illegal_encoding. */
     std::unordered_map<ShaderCacheKey, bool, ShaderCacheKeyHash> neg_cache_;
+    /* Cached OpCapability InputAttachment scan per (stage, code_hash, sec_hash). */
+    std::unordered_map<ShaderCacheKey, bool, ShaderCacheKeyHash> input_att_cache_;
 };
 
 /** Pending SSBO slice staged inside an open async command buffer batch. */
@@ -325,6 +329,7 @@ public:
     VkDescriptorPool desc_pool() const { return desc_pool_; }
     VkDescriptorSetLayout gfx_set0_layout() const { return gfx_set0_layout_; }
     VkDescriptorSetLayout gfx_set2_layout() const { return gfx_set2_layout_; }
+    VkDescriptorSetLayout gfx_set3_layout() const { return gfx_set3_layout_; }
     VkPipelineLayout graphics_layout() const { return graphics_layout_; }
     struct vulkend_mem *mem() const { return mem_; }
     const vulkend_config_t &cfg() const { return cfg_; }
@@ -359,7 +364,8 @@ private:
                                            bool has_ds,
                                            VkFormat ds_fmt,
                                            VkAttachmentLoadOp depth_load,
-                                           VkAttachmentStoreOp depth_store);
+                                           VkAttachmentStoreOp depth_store,
+                                           bool has_input_attachments = false);
 
     vulkend_config_t cfg_{};
     struct vulkend_mem *mem_ = nullptr;
@@ -378,6 +384,7 @@ private:
     VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout gfx_set0_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout gfx_set2_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout gfx_set3_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout graphics_layout_ = VK_NULL_HANDLE;
     VkPipelineCache pipe_cache_ = VK_NULL_HANDLE;
     VkSemaphore timeline_sem_ = VK_NULL_HANDLE;

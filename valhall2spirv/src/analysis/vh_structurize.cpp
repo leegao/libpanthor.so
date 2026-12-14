@@ -852,6 +852,9 @@ bool emit_cfg_function_body(SpvModule &mod,
         if (opts.debug_symbols) mod.debug_name(trip_var, "fuzzer_trip_cnt");
     }
 
+    if (opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend) {
+        pre_mask |= (1ULL << 60);
+    }
     VhHybridRegFile regs(mod, in_buf, t_u32, t_ptr_ssbo_u32, live.cross_mask, pre_mask,
                          is_reconciled ? 0u : 64u, is_reconciled ? 255u : 63u);
     regs.emit_function_vars(opts.debug_symbols);
@@ -879,6 +882,10 @@ bool emit_cfg_function_body(SpvModule &mod,
         for (uint32_t c = 0u; c < 4u; ++c) {
             regs.set_builtin_preload(static_cast<uint8_t>(c), rt0[c]);
         }
+        regs.set_builtin_preload(60u, mod.const_u32(0x0000FFFFu));
+    } else if (opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend) {
+        /* Mali Valhall fragment entry preloads r60 with the 16-bit sample coverage mask. */
+        regs.set_builtin_preload(60u, mod.const_u32(0x0000FFFFu));
     }
 
     if (trip_var.valid() && use_reducible) {

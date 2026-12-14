@@ -17,7 +17,7 @@ uint32_t decode_ld_var_loc(const VhInsn &insn, const VhLowerRule &rule, uint8_t 
     } else if ((rule.op_flags & 4u) != 0u) {
         byte_off = static_cast<uint32_t>(((insn.raw >> 16) & 0xFu) * 16u);
     }
-    return (byte_off / 16u) & 0xFu;
+    return ((byte_off & 15u) != 0u) ? (8u + ((byte_off / 16u) & 7u)) : ((byte_off / 16u) & 7u);
 }
 
 bool decode_ld_var_is_flat(const VhInsn &insn, const VhLowerRule &rule) noexcept {
@@ -75,6 +75,9 @@ void scan_cfg_gfx(const VhCfg &cfg,
                 break;
             case VH_LOP_BLEND:
                 res.uses_blend_op = true;
+                break;
+            case VH_LOP_LD_TILE:
+                res.uses_ld_tile = true;
                 break;
             default:
                 break;
@@ -224,6 +227,26 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
                 mod_.debug_name(color_out_vars_[rt], nm);
             }
             out_interface.push_back(color_out_vars_[rt]);
+        }
+        if (scan_.uses_ld_tile) {
+            mod_.require_capability(spv::Capability::InputAttachment);
+            t_subpass_img_ = mod_.type_image(t_f32, spv::Dim::SubpassData,
+                                             0u, 0u, 0u, 2u, spv::ImageFormat::Unknown);
+            const SpvTypeId t_ptr_uc_subpass =
+                mod_.type_pointer(spv::StorageClass::UniformConstant, t_subpass_img_);
+            for (uint32_t rt = 0u; rt < rt_count_; ++rt) {
+                subpass_input_vars_[rt] =
+                    mod_.emit_global_variable(t_ptr_uc_subpass, spv::StorageClass::UniformConstant);
+                mod_.decorate_u32(subpass_input_vars_[rt], spv::Decoration::DescriptorSet, 3u);
+                mod_.decorate_u32(subpass_input_vars_[rt], spv::Decoration::Binding, 10u + rt);
+                mod_.decorate_u32(subpass_input_vars_[rt], spv::Decoration::InputAttachmentIndex, rt);
+                if (debug_symbols_) {
+                    char nm[28];
+                    std::snprintf(nm, sizeof(nm), "f_subpass_rt%u", rt);
+                    mod_.debug_name(subpass_input_vars_[rt], nm);
+                }
+                out_interface.push_back(subpass_input_vars_[rt]);
+            }
         }
         if (scan_.uses_frag_depth) {
             const SpvTypeId t_ptr_out_f32 = mod_.type_pointer(spv::StorageClass::Output, t_f32);
@@ -405,7 +428,7 @@ bool VhGfxLower::lower_st_cvt(VhLowerCtx &ctx, const VhInsn &insn) {
 
     if (stage_ == VhShaderStage::Vertex) {
         if (in_varying_pass_) {
-            const uint32_t loc = (byte_off / 16u) & 0xFu;
+            const uint32_t loc = ((byte_off & 15u) != 0u) ? (8u + ((byte_off / 16u) & 7u)) : ((byte_off / 16u) & 7u);
             if (var_out_vars_[loc].valid()) {
                 mod_.emit_store(var_out_vars_[loc], v4);
             }
@@ -443,10 +466,7 @@ bool VhGfxLower::lower_ld_var(VhLowerCtx &ctx, const VhInsn &insn, const VhLower
     const SpvTypeId t_v2f32 = mod_.type_vector(t_f32, 2u);
 
     const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-    const bool is_buf = (rule.op_flags & 1u) != 0u;
-    const uint32_t src_fmt = is_buf ? static_cast<uint32_t>((insn.raw >> 24) & 3u) : 2u;
     const bool is_f16 = (rule.op_flags & 8u) != 0u;
-    const bool src_is_f16 = is_f16 || (is_buf && (src_fmt == 1u || src_fmt == 3u));
     const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
     const uint32_t loc = decode_ld_var_loc(insn, rule, gpu_arch_);
 
@@ -457,7 +477,7 @@ bool VhGfxLower::lower_ld_var(VhLowerCtx &ctx, const VhInsn &insn, const VhLower
         cf[c] = mod_.emit_composite_extract(t_f32, v4, ci);
     }
 
-    if (src_is_f16) {
+    if (is_f16) {
         const uint32_t nregs = (vecsize + 1u) / 2u;
         for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
             const SpvId lo = cf[r * 2u];
@@ -640,9 +660,35 @@ bool VhGfxLower::lower_blend(VhLowerCtx &ctx, const VhInsn &insn) {
     return !mod_.oom();
 }
 
+SpvId VhGfxLower::decode_tile_rt_u32(VhLowerCtx &ctx, const VhInsn &insn) {
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    if (insn.num_srcs >= 3u && insn.src[2] != 0xFFu) {
+        const SpvId cvt = ctx.decode_src32(insn.src[2], insn.fau_page);
+        const SpvId shifted = mod_.emit_shift_right_logical(t_u32, cvt, mod_.const_u32(4u));
+        return mod_.emit_bitwise_and(t_u32, shifted, mod_.const_u32(7u));
+    }
+    return mod_.const_u32(0u);
+}
+
+SpvId VhGfxLower::load_subpass_input_v4f32(uint32_t rt) {
+    const SpvTypeId t_f32 = mod_.type_float(32u);
+    const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
+    if (rt < rt_count_ && subpass_input_vars_[rt].valid() && t_subpass_img_.valid()) {
+        const SpvTypeId t_i32 = mod_.type_int(32u, true);
+        const SpvTypeId t_v2i32 = mod_.type_vector(t_i32, 2u);
+        const SpvId zero = mod_.const_i32(0);
+        const SpvId coord = mod_.const_composite(t_v2i32, std::array<SpvId, 2>{zero, zero});
+        const SpvId img = mod_.emit_load(t_subpass_img_, subpass_input_vars_[rt]);
+        return mod_.emit_image_read(t_v4f32, img, coord);
+    }
+    const SpvId f0 = mod_.const_f32(0.0f);
+    return mod_.const_composite(t_v4f32, std::array<SpvId, 4>{f0, f0, f0, mod_.const_f32(1.0f)});
+}
+
 bool VhGfxLower::lower_ld_tile(VhLowerCtx &ctx, const VhInsn &insn) {
     const SpvTypeId t_u32 = mod_.type_int(32u, false);
     const SpvTypeId t_f32 = mod_.type_float(32u);
+    const SpvTypeId t_bool = mod_.type_bool();
     const SpvTypeId t_v2f32 = mod_.type_vector(t_f32, 2u);
     const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
 
@@ -650,15 +696,20 @@ bool VhGfxLower::lower_ld_tile(VhLowerCtx &ctx, const VhInsn &insn) {
     const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
     const uint32_t sr_cnt = static_cast<uint32_t>((insn.raw >> 33) & 0x7u);
     const uint32_t regfmt = static_cast<uint32_t>((insn.raw >> 24) & 0x7u);
-    const uint32_t rt = 0u;
 
-    SpvId v4{0u};
-    if ((stage_ == VhShaderStage::Fragment || stage_ == VhShaderStage::Blend) &&
-        rt < rt_count_ && rt_color_vars_[rt].valid()) {
-        v4 = mod_.emit_load(t_v4f32, rt_color_vars_[rt]);
-    } else {
-        const SpvId f0 = mod_.const_f32(0.0f);
-        v4 = mod_.const_composite(t_v4f32, std::array<SpvId, 4>{f0, f0, f0, mod_.const_f32(1.0f)});
+    const SpvId f0 = mod_.const_f32(0.0f);
+    SpvId v4 = mod_.const_composite(t_v4f32, std::array<SpvId, 4>{f0, f0, f0, mod_.const_f32(1.0f)});
+    if (stage_ == VhShaderStage::Fragment || stage_ == VhShaderStage::Blend) {
+        const SpvId rt_id = decode_tile_rt_u32(ctx, insn);
+        for (uint32_t rt = 0u; rt < rt_count_; ++rt) {
+            if (!rt_color_vars_[rt].valid()) continue;
+            const SpvId stored = mod_.emit_load(t_v4f32, rt_color_vars_[rt]);
+            const SpvId written = mod_.emit_load(t_bool, rt_written_vars_[rt]);
+            const SpvId subpass_c = load_subpass_input_v4f32(rt);
+            const SpvId rt_val = mod_.emit_select(t_v4f32, written, stored, subpass_c);
+            const SpvId is_rt = mod_.emit_i_equal(t_bool, rt_id, mod_.const_u32(rt));
+            v4 = mod_.emit_select(t_v4f32, is_rt, rt_val, v4);
+        }
     }
 
     std::array<SpvId, 4> cf;
@@ -689,15 +740,24 @@ bool VhGfxLower::lower_st_tile(VhLowerCtx &ctx, const VhInsn &insn) {
     if (stage_ != VhShaderStage::Fragment && stage_ != VhShaderStage::Blend) {
         return true;
     }
+    const SpvTypeId t_f32 = mod_.type_float(32u);
+    const SpvTypeId t_bool = mod_.type_bool();
+    const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
     const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-    const uint32_t rt = 0u;
-    if (rt >= rt_count_) return true;
     const SpvId w0 = (sr_reg + 0u < 64u) ? ctx.regs().read_gpr32(sr_reg + 0u) : mod_.const_u32(0u);
     const SpvId w1 = (sr_reg + 1u < 64u) ? ctx.regs().read_gpr32(sr_reg + 1u) : mod_.const_u32(0u);
     const SpvId w2 = (sr_reg + 2u < 64u) ? ctx.regs().read_gpr32(sr_reg + 2u) : mod_.const_u32(0u);
     const SpvId w3 = (sr_reg + 3u < 64u) ? ctx.regs().read_gpr32(sr_reg + 3u) : mod_.const_u32(0x3F800000u);
-    mod_.emit_store(rt_color_vars_[rt], pack_u32x4_to_v4f32(w0, w1, w2, w3));
-    mod_.emit_store(rt_written_vars_[rt], mod_.const_bool(true));
+    const SpvId new_color = pack_u32x4_to_v4f32(w0, w1, w2, w3);
+    const SpvId rt_id = decode_tile_rt_u32(ctx, insn);
+
+    for (uint32_t rt = 0u; rt < rt_count_; ++rt) {
+        const SpvId is_rt = mod_.emit_i_equal(t_bool, rt_id, mod_.const_u32(rt));
+        const SpvId cur_c = mod_.emit_load(t_v4f32, rt_color_vars_[rt]);
+        const SpvId cur_w = mod_.emit_load(t_bool, rt_written_vars_[rt]);
+        mod_.emit_store(rt_color_vars_[rt], mod_.emit_select(t_v4f32, is_rt, new_color, cur_c));
+        mod_.emit_store(rt_written_vars_[rt], mod_.emit_select(t_bool, is_rt, mod_.const_bool(true), cur_w));
+    }
     return !mod_.oom();
 }
 
@@ -772,6 +832,9 @@ void VhGfxLower::emit_fragment_exit(SpvId r0, SpvId r1, SpvId r2, SpvId r3, bool
         if (rt == 0u) {
             final_c = mod_.emit_select(t_v4f32, written, stored, fallback_v4);
             (void)after_blend_epilogue;
+        } else if (subpass_input_vars_[rt].valid()) {
+            const SpvId subpass_c = load_subpass_input_v4f32(rt);
+            final_c = mod_.emit_select(t_v4f32, written, stored, subpass_c);
         }
         mod_.emit_store(color_out_vars_[rt], final_c);
     }

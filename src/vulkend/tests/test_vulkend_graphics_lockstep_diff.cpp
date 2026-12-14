@@ -572,11 +572,236 @@ static void test_valhall2spirv_compute_bda_lockstep_live() {
     std::printf("[PASS] valhall2spirv live compute BDA Set0:B14/B15 + Lavapipe LOCKSTEP_DIFF (0 diffs)\n");
 }
 
+static uint64_t enc_v11_tile_op(bool is_st, uint8_t sr_reg, uint8_t src2_cvt, uint8_t flow = 0u) {
+    const uint64_t op1 = is_st ? 9ULL : 8ULL;
+    const uint64_t sr_ctl = is_st ? 1ULL : 2ULL;
+    return (static_cast<uint64_t>(flow & 0xFu) << 59) |
+           (7ULL << 52) | (op1 << 48) | (sr_ctl << 46) |
+           (static_cast<uint64_t>(sr_reg & 0x3Fu) << 40) |
+           (4ULL << 33) | (3ULL << 28) | (2ULL << 24) |
+           (static_cast<uint64_t>(src2_cvt) << 16) |
+           (0xC0ULL << 8) | 0xC0ULL;
+}
+
+static uint64_t enc_v11_fadd_f32(uint8_t dst, uint8_t s0, uint8_t s1, uint8_t flow = 0u) {
+    return (static_cast<uint64_t>(flow & 0xFu) << 59) |
+           (10ULL << 52) | (4ULL << 48) | (3ULL << 46) |
+           (static_cast<uint64_t>(dst & 0x3Fu) << 40) |
+           (static_cast<uint64_t>(s1) << 8) | static_cast<uint64_t>(s0);
+}
+
+static uint64_t enc_v11_ld_attr_imm_v4(uint8_t sr_reg, uint32_t attr_idx, uint8_t flow = 0u) {
+    return (static_cast<uint64_t>(flow & 0xFu) << 59) |
+           (6ULL << 52) | (6ULL << 48) | (2ULL << 46) |
+           (static_cast<uint64_t>(sr_reg & 0x3Fu) << 40) |
+           (4ULL << 33) | (3ULL << 28) | (2ULL << 24) |
+           (static_cast<uint64_t>(attr_idx & 0xFu) << 20) |
+           (0xC0ULL << 8) | 0xC0ULL;
+}
+
+static bool spirv_has_capability(const uint32_t *words, size_t count, uint32_t cap) {
+    for (size_t off = 5u; off < count; ) {
+        uint32_t hdr = words[off];
+        uint32_t wc = hdr >> 16;
+        uint32_t op = hdr & 0xFFFFu;
+        if (wc == 0 || off + wc > count) break;
+        if (op == 17u && wc >= 2u && words[off + 1u] == cap) return true;
+        off += wc;
+    }
+    return false;
+}
+
+static void test_valhall2spirv_multi_rt_subpass_blend_lockstep() {
+    /* Fullscreen triangle VS via LD_ATTR_IMM attr0 -> r0..r3 (gl_Position). */
+    const uint64_t vs_code[1] = {
+        enc_v11_ld_attr_imm_v4(0u, 0u, 15u),
+    };
+
+    /* Multi-RT read-modify-write programmable blend FS:
+     *   fau[0] = (0 << 4) -> RT0 conversion desc
+     *   fau[1] = (1 << 4) -> RT1 conversion desc
+     *   fau[2] = 0.25f    -> additive delta for RT0.r
+     *   fau[3] = 0.25f    -> additive delta for RT1.b
+     * Reads existing RT0 & RT1 pixels via LD_TILE (SubpassData), blends each, and writes back via ST_TILE. */
+    const uint64_t fs_code[6] = {
+        enc_v11_tile_op(false, 0u, 0x80u, 0u),  /* LD_TILE r0..r3, rt=0 (u0) */
+        enc_v11_fadd_f32(0u, 0u, 0x82u, 0u),    /* FADD.f32 r0, r0, u2 (+0.25) */
+        enc_v11_tile_op(true,  0u, 0x80u, 0u),  /* ST_TILE r0..r3, rt=0 (u0) */
+        enc_v11_tile_op(false, 4u, 0x81u, 0u),  /* LD_TILE r4..r7, rt=1 (u1) */
+        enc_v11_fadd_f32(6u, 6u, 0x83u, 0u),    /* FADD.f32 r6, r6, u3 (+0.25) */
+        enc_v11_tile_op(true,  4u, 0x81u, 15u), /* ST_TILE r4..r7, rt=1 (u1) + end */
+    };
+
+    /* Verify SPIR-V emits OpCapability InputAttachment (40) + Set 3 Bindings 10 & 11. */
+    valhall_to_spirv_vulkend_ctx_t vctx{};
+    vctx.default_num_buffers = 1u;
+    vulkend_shader_provider_ops_t v2s_ops = valhall_to_spirv_make_vulkend_provider_ops();
+    vulkend_shader_request_t freq{};
+    freq.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+    freq.gpu_arch = 11u;
+    freq.stage = VULKEND_STAGE_FRAGMENT;
+    freq.code = reinterpret_cast<const uint8_t *>(fs_code);
+    freq.code_bytes = sizeof(fs_code);
+    freq.code_hash = 0x7500000000000002ULL;
+    freq.fau_word_count = 4u;
+    freq.rt_count = 2u;
+    freq.descriptor_layout = vulkend_default_descriptor_layout();
+    vulkend_spirv_output_t fout{};
+    CHECK(v2s_ops.translate_to_spirv(&vctx, &freq, &fout) == 0);
+    CHECK(fout.words != nullptr && fout.word_count >= 5u && fout.words[0] == 0x07230203u);
+    CHECK(spirv_has_capability(fout.words, fout.word_count, 40u));
+    CHECK(spirv_has_set_binding(fout.words, fout.word_count, 3u, 10u));
+    CHECK(spirv_has_set_binding(fout.words, fout.word_count, 3u, 11u));
+    v2s_ops.free_spirv(&vctx, &fout);
+
+    /* Execute on Lavapipe in VULKEND_MODE_LOCKSTEP_DIFF against src/nterp. */
+    MockGuestMem guest;
+    const uint64_t kVbVa  = 0x600000ULL;
+    const uint64_t kRt0Va = 0x610000ULL;
+    const uint64_t kRt1Va = 0x620000ULL;
+    guest.map(kVbVa,  4096u);
+    guest.map(kRt0Va, 64u * 1024u);
+    guest.map(kRt1Va, 64u * 1024u);
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 11u;
+    cfg.mode = VULKEND_MODE_LOCKSTEP_DIFF;
+    cfg.enable_async_batching = false;
+    cfg.force_sync_per_kick = true;
+    cfg.mem_ops.lookup_page = MockGuestMem::lookup_page;
+    cfg.mem_ctx = &guest;
+
+    struct vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+
+    nterp::NterpVulkendAdapter adapter{};
+    vulkend_shader_provider_ops_t nterp_ops = nterp::nterp_make_vulkend_provider_ops();
+    CHECK(vulkend_register_shader_provider(dev, &v2s_ops, &vctx, 100) == 0);
+    CHECK(vulkend_register_shader_provider(dev, &nterp_ops, &adapter, 50) == 0);
+
+    struct vulkend_mem *vmem = vulkend_device_mem(dev);
+
+    /* Fullscreen triangle covering the entire 16x16 framebuffer. */
+    const float verts[12] = {
+        -1.0f, -1.0f, 0.0f, 1.0f,
+         3.0f, -1.0f, 0.0f, 1.0f,
+        -1.0f,  3.0f, 0.0f, 1.0f,
+    };
+    CHECK(vulkend_mem_write(vmem, 0u, kVbVa, verts, sizeof(verts)).ok);
+
+    /* Pre-populate destination RT0 = {64, 128, 0, 255} and RT1 = {0, 64, 128, 255}. */
+    constexpr uint32_t kW = 16u, kH = 16u;
+    std::vector<uint8_t> init_rt0(kW * kH * 4u);
+    std::vector<uint8_t> init_rt1(kW * kH * 4u);
+    for (uint32_t p = 0; p < kW * kH; ++p) {
+        init_rt0[p * 4u + 0u] = 64u;
+        init_rt0[p * 4u + 1u] = 128u;
+        init_rt0[p * 4u + 2u] = 0u;
+        init_rt0[p * 4u + 3u] = 255u;
+        init_rt1[p * 4u + 0u] = 0u;
+        init_rt1[p * 4u + 1u] = 64u;
+        init_rt1[p * 4u + 2u] = 128u;
+        init_rt1[p * 4u + 3u] = 255u;
+    }
+    CHECK(vulkend_mem_write(vmem, 0u, kRt0Va, init_rt0.data(), init_rt0.size()).ok);
+    CHECK(vulkend_mem_write(vmem, 0u, kRt1Va, init_rt1.data(), init_rt1.size()).ok);
+
+    auto f2u = [](float f) -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4u);
+        return u;
+    };
+    const uint32_t fs_fau[4] = {
+        0u << 4,
+        1u << 4,
+        f2u(0.25f),
+        f2u(0.25f),
+    };
+
+    vulkend_graphics_pass_t pass{};
+    pass.as_nr = 0u;
+    pass.width = kW;
+    pass.height = kH;
+    pass.sample_count = 1u;
+    pass.rt_count = 2u;
+
+    pass.rts[0].mali_format = 187u; /* RGBA8_UNORM */
+    pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+    pass.rts[0].guest_va = kRt0Va;
+    pass.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+    pass.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+
+    pass.rts[1].mali_format = 187u; /* RGBA8_UNORM */
+    pass.rts[1].block_format = VULKEND_BLOCK_LINEAR;
+    pass.rts[1].guest_va = kRt1Va;
+    pass.rts[1].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+    pass.rts[1].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+
+    pass.vs_code = reinterpret_cast<const uint8_t *>(vs_code);
+    pass.vs_code_bytes = sizeof(vs_code);
+    pass.vs_code_hash = 0x7500000000000001ULL;
+    pass.fs_code = reinterpret_cast<const uint8_t *>(fs_code);
+    pass.fs_code_bytes = sizeof(fs_code);
+    pass.fs_code_hash = 0x7500000000000002ULL;
+    pass.fs_fau_words = fs_fau;
+    pass.fs_fau_word_count = 4u;
+
+    vulkend_vertex_binding_t vb{};
+    vb.binding = 0u;
+    vb.stride = 16u;
+    vb.input_rate = VK_VERTEX_INPUT_RATE_VERTEX;
+    vb.guest_va = kVbVa;
+    vb.size_bytes = sizeof(verts);
+    vulkend_vertex_attr_t va{};
+    va.location = 0u;
+    va.binding = 0u;
+    va.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    va.offset = 0u;
+    pass.vertex_binding_count = 1u;
+    pass.vertex_bindings = &vb;
+    pass.vertex_attr_count = 1u;
+    pass.vertex_attrs = &va;
+
+    pass.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    pass.vertex_count = 3u;
+    pass.instance_count = 1u;
+
+    CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+
+    vulkend_stats_t st{};
+    vulkend_get_stats(dev, &st);
+    CHECK(st.legacy_renderpass_draws >= 1u);
+    CHECK(st.lockstep_checks == 1u);
+    CHECK(st.lockstep_diffs == 0u);
+
+    std::vector<uint8_t> out_rt0(kW * kH * 4u, 0u);
+    std::vector<uint8_t> out_rt1(kW * kH * 4u, 0u);
+    CHECK(vulkend_mem_read(vmem, 0u, kRt0Va, out_rt0.data(), out_rt0.size(), VULKEND_ACCESS_READ).ok);
+    CHECK(vulkend_mem_read(vmem, 0u, kRt1Va, out_rt1.data(), out_rt1.size(), VULKEND_ACCESS_READ).ok);
+    for (uint32_t p = 0; p < kW * kH; ++p) {
+        /* RT0: R 64->128 (+0.25), G preserved 128, B 0, A 255 */
+        CHECK(out_rt0[p * 4u + 0u] == 128u);
+        CHECK(out_rt0[p * 4u + 1u] == 128u);
+        CHECK(out_rt0[p * 4u + 2u] == 0u);
+        CHECK(out_rt0[p * 4u + 3u] == 255u);
+        /* RT1: R 0, G preserved 64, B 128->191 (+0.25), A 255 */
+        CHECK(out_rt1[p * 4u + 0u] == 0u);
+        CHECK(out_rt1[p * 4u + 1u] == 64u);
+        CHECK(out_rt1[p * 4u + 2u] == 192u || out_rt1[p * 4u + 2u] == 191u);
+        CHECK(out_rt1[p * 4u + 3u] == 255u);
+    }
+
+    vulkend_device_destroy(dev);
+    std::printf("[PASS] multi-RT (RT0+RT1) SubpassData LD_TILE/ST_TILE programmable blend LOCKSTEP_DIFF (0 diffs, legacy_rp=%llu)\n",
+                static_cast<unsigned long long>(st.legacy_renderpass_draws));
+}
+
 int main() {
     test_valhall2spirv_vulkend_provider();
     test_graphics_lockstep_diff();
     test_valhall2spirv_graphics_and_bda_lowering();
     test_valhall2spirv_compute_bda_lockstep_live();
+    test_valhall2spirv_multi_rt_subpass_blend_lockstep();
     std::printf("ALL test_vulkend_graphics_lockstep_diff CHECKS PASSED\n");
     return 0;
 }

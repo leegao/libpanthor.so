@@ -914,7 +914,59 @@ void test_graphics_live_vulkend() {
     std::printf("[PASS] Live Lavapipe 2D TEX_SINGLE (Set 2 SampledImage+Sampler): RGBA=(%u,%u,%u,%u)\n",
                 fb[0], fb[1], fb[2], fb[3]);
 
-    CHECK(spv_ctx.translate_successes >= 4u);
+    // Pass E: Fragment ATEST reading preloaded r60 (0xFFFF coverage mask) must NOT demote live pixels
+    const uint64_t fs_atest_fau[] = {
+        0x087dbc0200ead07cULL, // ATEST r60, r60, 1.0f, 0xea (exact PanVK v11 encoding)
+        fs_fau_color[0],
+        fs_fau_color[1],
+        fs_fau_color[2],
+        fs_fau_color[3],
+        fs_fau_color[4],
+    };
+    run_gfx(fs_atest_fau, sizeof(fs_atest_fau), fau_color, 4u, nullptr, 0u, false);
+    CHECK(std::abs(static_cast<int>(fb[0]) - 64) <= 2);
+    CHECK(std::abs(static_cast<int>(fb[1]) - 128) <= 2);
+    CHECK(std::abs(static_cast<int>(fb[2]) - 191) <= 2);
+    CHECK(fb[3] == 255u);
+    std::printf("[PASS] Live Lavapipe ATEST r60 preload (non-demoted): RGBA=(%u,%u,%u,%u)\n",
+                fb[0], fb[1], fb[2], fb[3]);
+
+    // Pass F: LD_VAR_BUF_IMM.f32 with src_fmt=3 (f16 varying buffer widened to f32 GPR) must NOT emit PackHalf2x16
+    {
+        const uint64_t fs_ldvar_f16buf_to_f32[] = {
+            0x685c8102030000c0ULL, // LD_VAR_BUF_IMM.f32 r1, src_fmt=3 (f16 in buf -> f32 in GPR)
+            0x0091c000000000d0ULL, // MOV.i32 r0, 1.0f
+            0x0091c200000000d0ULL, // MOV.i32 r2, 1.0f
+            0x4891c300000000d0ULL, // MOV.i32 r3, 1.0f
+            0x787f4008327c0084ULL, // BLEND r0..r3
+        };
+        struct valhall_to_spirv_options opts{};
+        opts.stage = VH_STAGE_FRAGMENT;
+        opts.num_buffers = 1u;
+        struct valhall_to_spirv_result res{};
+        CHECK(valhall_to_spirv_translate_ex(
+                  reinterpret_cast<const uint8_t *>(fs_ldvar_f16buf_to_f32),
+                  sizeof(fs_ldvar_f16buf_to_f32), &opts, &res) == 0);
+        CHECK(res.words != nullptr && res.word_count > 5u);
+        // Verify no GLSLstd450::PackHalf2x16 (ext opcode 58) is emitted for LD_VAR_BUF_IMM.f32
+        bool found_pack_half = false;
+        size_t pos = 5u;
+        while (pos < res.word_count) {
+            uint32_t hdr = res.words[pos];
+            uint32_t wc = hdr >> 16;
+            uint32_t op = hdr & 0xFFFFu;
+            if (wc == 0u || pos + wc > res.word_count) break;
+            if (op == 12u /* OpExtInst */ && wc >= 5u && res.words[pos + 4u] == 58u /* PackHalf2x16 */) {
+                found_pack_half = true;
+            }
+            pos += wc;
+        }
+        CHECK(!found_pack_half);
+        valhall_to_spirv_free(&res);
+        std::printf("[PASS] LD_VAR_BUF_IMM.f32 src_fmt=3 emits f32 GPR (no PackHalf2x16)\n");
+    }
+
+    CHECK(spv_ctx.translate_successes >= 5u);
     CHECK(spv_ctx.translate_illegal_encs == 0u);
     vulkend_device_destroy(vdev);
 }

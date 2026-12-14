@@ -372,12 +372,184 @@ int test_csf_tlb_remap_aba_invalidation() {
     return 0;
 }
 
+static int test_live_csf_graphics_vulkend_routing_and_rollback() {
+    using namespace nterp;
+    FakeGuestMem mem;
+    const uint64_t kTilerVa   = 0x70000ULL;
+    const uint64_t kFbdVa     = 0x71000ULL;
+    const uint64_t kPosSpdVa  = 0x72000ULL;
+    const uint64_t kFragSpdVa = 0x72100ULL;
+    const uint64_t kPosVa     = 0x73000ULL;
+    const uint64_t kFragVa    = 0x73100ULL;
+    const uint64_t kPosFauVa  = 0x73200ULL;
+    const uint64_t kVbVa      = 0x73400ULL;
+    const uint64_t kFbVa      = 0x74000ULL;
+    const uint32_t kW = 8u, kH = 8u;
+
+    const float verts[12] = {
+        -1.0f, -1.0f, 0.0f, 1.0f,
+         3.0f, -1.0f, 0.0f, 1.0f,
+        -1.0f,  3.0f, 0.0f, 1.0f,
+    };
+    mem.write(kVbVa, verts, sizeof(verts));
+
+    const uint32_t pos_fau[4] = {
+        static_cast<uint32_t>(kVbVa & 0xFFFFFFFFu),
+        static_cast<uint32_t>(kVbVa >> 32),
+        static_cast<uint32_t>(0x00FF000000000000ULL & 0xFFFFFFFFu),
+        static_cast<uint32_t>(0x00FF000000000000ULL >> 32),
+    };
+    mem.write(kPosFauVa, pos_fau, sizeof(pos_fau));
+
+    const uint64_t pos_insns[] = {
+        0x00a0440000003c3cULL, /* IADD.u32 r4, r60, r60 (2*vid) */
+        0x00a0440000000404ULL, /* IADD.u32 r4, r4, r4   (4*vid) */
+        0x00a0440000000404ULL, /* IADD.u32 r4, r4, r4   (8*vid) */
+        0x00a0440000000404ULL, /* IADD.u32 r4, r4, r4   (16*vid) */
+        0x01a3c60000008004ULL, /* IADD.u64 r6:r7, r4, u0:u1 (kVbVa + 16*vid) */
+        0x0060800218000006ULL, /* LOAD.i32 r0, [r6:r7 + 0] */
+        0x0060810218000406ULL, /* LOAD.i32 r1, [r6:r7 + 4] */
+        0x0060820218000806ULL, /* LOAD.i32 r2, [r6:r7 + 8] */
+        0x0060830218000c06ULL, /* LOAD.i32 r3, [r6:r7 + 12] */
+        0x0091ca000000003bULL, /* MOV.i32 r10, r59 */
+        0x01a3c8000000820aULL, /* IADD.u64 r8:r9, r59, u2:u3 (0x00FF000000000000ULL + vi*kPosStride) */
+        0x0061400218000008ULL, /* STORE.i32 r0, [r8:r9 + 0] */
+        0x0061410218000408ULL, /* STORE.i32 r1, [r8:r9 + 4] */
+        0x0061420218000808ULL, /* STORE.i32 r2, [r8:r9 + 8] */
+        0x4061430218000c08ULL, /* STORE.i32 r3, [r8:r9 + 12] (END) */
+    };
+    mem.write(kPosVa, pos_insns, sizeof(pos_insns));
+
+    const uint64_t frag_insns[] = {
+        0x0091c000000000d0ULL,
+        0x0091c100000000c0ULL,
+        0x0091c200000000d0ULL,
+        0x4891c300000000d0ULL,
+        0x787f4008327c0084ULL,
+    };
+    mem.write(kFragVa, frag_insns, sizeof(frag_insns));
+
+    uint32_t pos_spd[4] = {};
+    pos_spd[2] = static_cast<uint32_t>(kPosVa & 0xFFFFFFFFu);
+    pos_spd[3] = static_cast<uint32_t>(kPosVa >> 32);
+    mem.write(kPosSpdVa, pos_spd, sizeof(pos_spd));
+
+    uint32_t frag_spd[4] = {};
+    frag_spd[2] = static_cast<uint32_t>(kFragVa & 0xFFFFFFFFu);
+    frag_spd[3] = static_cast<uint32_t>(kFragVa >> 32);
+    mem.write(kFragSpdVa, frag_spd, sizeof(frag_spd));
+
+    uint32_t fbd_and_rtd[48] = {};
+    fbd_and_rtd[8] = (kW - 1u) | ((kH - 1u) << 16);
+    fbd_and_rtd[9] = 0u;
+    fbd_and_rtd[10] = (kW - 1u) | ((kH - 1u) << 16);
+    fbd_and_rtd[11] = 0u;
+    fbd_and_rtd[14] = static_cast<uint32_t>(kTilerVa & 0xFFFFFFFFu);
+    fbd_and_rtd[15] = static_cast<uint32_t>(kTilerVa >> 32);
+
+    uint32_t *rtd = &fbd_and_rtd[32];
+    rtd[0] = (1u << 26);
+    rtd[1] = (1u << 0) | (19u << 3) | (2u << 8) | (0x688u << 16) | (1u << 31);
+    rtd[8] = static_cast<uint32_t>(kFbVa & 0xFFFFFFFFu);
+    rtd[9] = static_cast<uint32_t>(kFbVa >> 32);
+    rtd[10] = kW * 4u;
+    mem.write(kFbdVa, fbd_and_rtd, sizeof(fbd_and_rtd));
+
+    auto run_idvs_pass = [&](const char *backend, uint8_t out_px[4], nterp_csf_bridge_stats_t *out_stats) {
+        std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+        mem.write(kFbVa, zeros.data(), zeros.size());
+
+        struct csffw_emu_state st{};
+        st.translate_va_fn = FakeGuestMem::translate_cb;
+        st.translate_va_user = &mem;
+        const uint64_t pos_fau_desc = kPosFauVa | (2ULL << 56);
+        st.cshwif_regs[8]  = static_cast<uint32_t>(pos_fau_desc & 0xFFFFFFFFu);
+        st.cshwif_regs[9]  = static_cast<uint32_t>(pos_fau_desc >> 32);
+        st.cshwif_regs[16] = static_cast<uint32_t>(kPosSpdVa & 0xFFFFFFFFu);
+        st.cshwif_regs[17] = static_cast<uint32_t>(kPosSpdVa >> 32);
+        st.cshwif_regs[20] = static_cast<uint32_t>(kFragSpdVa & 0xFFFFFFFFu);
+        st.cshwif_regs[21] = static_cast<uint32_t>(kFragSpdVa >> 32);
+        st.cshwif_regs[32] = 0u;
+        st.cshwif_regs[33] = 3u;
+        st.cshwif_regs[34] = 1u;
+        st.cshwif_regs[40] = static_cast<uint32_t>(kTilerVa & 0xFFFFFFFFu);
+        st.cshwif_regs[41] = static_cast<uint32_t>(kTilerVa >> 32);
+        st.cshwif_regs[42] = 0u;
+        st.cshwif_regs[43] = (kW - 1u) | ((kH - 1u) << 16);
+        st.cshwif_regs[44] = 0x00000000u;
+        st.cshwif_regs[45] = 0x3f800000u;
+        st.cshwif_regs[56] = 8u;
+
+        nterp_csf_bridge_reset_stats();
+        nterp_csf_bridge_install(backend);
+
+        MaliCsfGpuRunInfo idvs_info{};
+        idvs_info.opcode = 0x06u;
+        valhall_exec_on_gpu_run(&st, &idvs_info, nullptr);
+
+        MaliCsfGpuRunInfo frag_info{};
+        frag_info.opcode = 0x07u;
+        frag_info.fbd_va = kFbdVa | 3u;
+        valhall_exec_on_gpu_run(&st, &frag_info, nullptr);
+
+        nterp_csf_bridge_get_stats(out_stats);
+        mem.read(kFbVa, out_px, 4u);
+    };
+
+    uint8_t px_vulkend[4] = {}, px_nterp[4] = {};
+    nterp_csf_bridge_stats_t st_vulkend{}, st_nterp{};
+
+    run_idvs_pass("valhall2spirv", px_vulkend, &st_vulkend);
+    CHECK(st_vulkend.graphics_vulkend_routed == 1u);
+    CHECK(st_vulkend.graphics_fallbacks == 0u);
+    CHECK(px_vulkend[0] == 255u && px_vulkend[1] == 0u && px_vulkend[2] == 255u && px_vulkend[3] == 255u);
+
+    run_idvs_pass("nterp", px_nterp, &st_nterp);
+    CHECK(st_nterp.graphics_vulkend_routed == 0u);
+    CHECK(px_nterp[0] == 255u && px_nterp[1] == 0u && px_nterp[2] == 255u && px_nterp[3] == 255u);
+
+    {
+        std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+        mem.write(kFbVa, zeros.data(), zeros.size());
+        struct csffw_emu_state st{};
+        st.translate_va_fn = FakeGuestMem::translate_cb;
+        st.translate_va_user = &mem;
+        st.cshwif_regs[20] = static_cast<uint32_t>(kFragSpdVa & 0xFFFFFFFFu);
+        st.cshwif_regs[21] = static_cast<uint32_t>(kFragSpdVa >> 32);
+        st.cshwif_regs[40] = static_cast<uint32_t>(kTilerVa & 0xFFFFFFFFu);
+        st.cshwif_regs[41] = static_cast<uint32_t>(kTilerVa >> 32);
+        st.cshwif_regs[42] = 0u;
+        st.cshwif_regs[43] = (kW - 1u) | ((kH - 1u) << 16);
+
+        nterp_csf_bridge_reset_stats();
+        nterp_csf_bridge_install("valhall2spirv");
+        MaliCsfGpuRunInfo fs_info{};
+        fs_info.opcode = 0x08u;
+        valhall_exec_on_gpu_run(&st, &fs_info, nullptr);
+        MaliCsfGpuRunInfo frag_info{};
+        frag_info.opcode = 0x07u;
+        frag_info.fbd_va = kFbdVa | 3u;
+        valhall_exec_on_gpu_run(&st, &frag_info, nullptr);
+
+        nterp_csf_bridge_stats_t st_fb{};
+        nterp_csf_bridge_get_stats(&st_fb);
+        uint8_t px_fb[4] = {};
+        mem.read(kFbVa, px_fb, 4u);
+        CHECK(st_fb.graphics_vulkend_routed == 0u);
+        CHECK(st_fb.graphics_fallbacks == 1u);
+        CHECK(px_fb[0] == 255u && px_fb[1] == 0u && px_fb[2] == 255u && px_fb[3] == 255u);
+    }
+
+    nterp_csf_bridge_install("nterp");
+    return 0;
+}
 int main() {
     if (test_decoder_dst_and_swizzle_fields() != 0) return 1;
     if (test_live_csf_compute_fau_and_iadd64() != 0) return 1;
     if (test_live_csf_2d_srt_and_lea_pka() != 0) return 1;
     if (test_budget_guard_and_off_fallback() != 0) return 1;
     if (test_csf_tlb_remap_aba_invalidation() != 0) return 1;
-    std::printf("test_nterp_csf_live_bridge: PASS (5/5)\n");
+    if (test_live_csf_graphics_vulkend_routing_and_rollback() != 0) return 1;
+    std::printf("test_nterp_csf_live_bridge: PASS (6/6)\n");
     return 0;
 }
