@@ -1,5 +1,6 @@
 #include "ir/spv_module.h"
 #include "ir/spv_validate.h"
+#include "lower/vh_combinators.h"
 #include "valhall_to_spirv.h"
 
 #include <cstdint>
@@ -174,6 +175,9 @@ int main(int argc, char **argv) {
     uint32_t stage = VH_STAGE_COMPUTE;
     uint32_t num_buffers = 2u;
     uint32_t srt_set = 0u;
+    uint8_t gpu_arch = 11u;
+    bool probe_alu = false;
+    bool debug_symbols = false;
     bool do_validate = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -186,6 +190,12 @@ int main(int argc, char **argv) {
             out_path = argv[++i];
         } else if (arg == "--smoke-spv" && i + 1 < argc) {
             smoke_kind = argv[++i];
+        } else if (arg == "--probe-alu") {
+            probe_alu = true;
+        } else if (arg == "--arch" && i + 1 < argc) {
+            gpu_arch = static_cast<uint8_t>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (arg == "--debug-symbols") {
+            debug_symbols = true;
         } else if (arg == "--buffers" && i + 1 < argc) {
             num_buffers = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         } else if (arg == "--srt-set" && i + 1 < argc) {
@@ -203,7 +213,7 @@ int main(int argc, char **argv) {
                 return 2;
             }
         } else {
-            std::fprintf(stderr, "Usage: v2s_cli (--words HEX,... | --in FILE | --smoke-spv KIND) [--out FILE] [--stage S] [--buffers N] [--srt-set N] [--validate]\n");
+            std::fprintf(stderr, "Usage: v2s_cli (--words HEX,... | --in FILE | --smoke-spv KIND) [--probe-alu] [--arch N] [--debug-symbols] [--out FILE] [--stage S] [--buffers N] [--srt-set N] [--validate]\n");
             return 2;
         }
     }
@@ -212,6 +222,19 @@ int main(int argc, char **argv) {
     if (!smoke_kind.empty()) {
         if (!build_smoke_shader(smoke_kind, spv_words)) {
             std::fprintf(stderr, "v2s_cli: failed to build smoke shader '%s'\n", smoke_kind.c_str());
+            return 1;
+        }
+    } else if (probe_alu) {
+        std::vector<uint64_t> w64;
+        if (words_csv.empty() || !parse_hex_words(words_csv, w64) || w64.size() != 1u) {
+            std::fprintf(stderr, "v2s_cli: --probe-alu requires a single 64-bit --words HEX value\n");
+            return 2;
+        }
+        uint16_t opcode = 0u;
+        if (!v2s::build_alu_probe_module(w64[0], gpu_arch, spv_words, &opcode, debug_symbols)) {
+            std::fprintf(stderr, "v2s_cli: --probe-alu failed for word=0x%016llx arch=v%u (opcode=0x%03x)\n",
+                         static_cast<unsigned long long>(w64[0]), static_cast<unsigned>(gpu_arch),
+                         static_cast<unsigned>(opcode));
             return 1;
         }
     } else {

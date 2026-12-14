@@ -246,7 +246,10 @@ uint32_t sf32_fadd_rscale(uint32_t a, uint32_t b, int32_t exp,
 uint32_t sf32_fmul_rscale(uint32_t a, uint32_t b, int32_t exp,
                           NterpRscaleSpecial special,
                           NterpRoundMode rmode) noexcept {
-    return sf32_fma_rscale(a, b, 0x00000000u /*+0.0f*/, exp, special, rmode);
+    // Match the product sign on the additive zero so (-0.0) + (-0.0) preserves
+    // -0.0 and (+0.0) + (+0.0) preserves +0.0 across all IEEE-754 rounding modes.
+    uint32_t signed_zero = (a ^ b) & 0x80000000u;
+    return sf32_fma_rscale(a, b, signed_zero, exp, special, rmode);
 }
 
 uint32_t sf32_fadd_lscale(uint32_t a, uint32_t b, int32_t exp,

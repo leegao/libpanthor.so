@@ -1,0 +1,961 @@
+#include "ir/spv_module.h"
+#include "ir/spv_validate.h"
+#include "lower/vh_combinators.h"
+#include "valhall_spirv_lower_gen.h"
+#include "vh_decode_gen.h"
+
+#include "nterp/nterp.h"
+#include "nterp/nterp_warp.h"
+#include "nterp_eval_gen.h"
+
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <vector>
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::fprintf(stderr, "[FAIL] %s:%d: CHECK(%s)\n", __FILE__, __LINE__, #cond); \
+            std::abort();                                                                \
+        }                                                                                \
+    } while (0)
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Minimal self-contained Lavapipe / Vulkan 1.3 Compute Runner (dlopen)
+// ---------------------------------------------------------------------------
+class LavapipeComputeRunner {
+public:
+    bool init() {
+        lib_ = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!lib_) return false;
+        get_inst_proc_ = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib_, "vkGetInstanceProcAddr"));
+        if (!get_inst_proc_) return false;
+
+        auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(get_inst_proc_(VK_NULL_HANDLE, "vkCreateInstance"));
+        if (!create_instance) return false;
+
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.pApplicationName = "test_valhall2spirv_m2_alu";
+        app.apiVersion = VK_API_VERSION_1_3;
+
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        if (create_instance(&ici, nullptr, &instance_) != VK_SUCCESS) return false;
+
+        destroy_instance_ = load_inst<PFN_vkDestroyInstance>("vkDestroyInstance");
+        enum_phys_ = load_inst<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
+        get_qfp_ = load_inst<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
+        get_mem_props_ = load_inst<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties");
+        create_device_ = load_inst<PFN_vkCreateDevice>("vkCreateDevice");
+        get_dev_proc_ = load_inst<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+
+        uint32_t pd_cnt = 0;
+        if (enum_phys_(instance_, &pd_cnt, nullptr) != VK_SUCCESS || pd_cnt == 0) return false;
+        std::vector<VkPhysicalDevice> pds(pd_cnt);
+        if (enum_phys_(instance_, &pd_cnt, pds.data()) != VK_SUCCESS) return false;
+        phys_ = pds[0];
+
+        uint32_t qf_cnt = 0;
+        get_qfp_(phys_, &qf_cnt, nullptr);
+        std::vector<VkQueueFamilyProperties> qfps(qf_cnt);
+        get_qfp_(phys_, &qf_cnt, qfps.data());
+        queue_family_ = UINT32_MAX;
+        for (uint32_t i = 0; i < qf_cnt; ++i) {
+            if (qfps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                queue_family_ = i;
+                break;
+            }
+        }
+        if (queue_family_ == UINT32_MAX) return false;
+
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = queue_family_;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+
+        VkPhysicalDeviceVulkan12Features feat12{};
+        feat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        feat12.shaderFloat16 = VK_TRUE;
+
+        VkPhysicalDeviceFeatures feat10{};
+        feat10.shaderInt64 = VK_TRUE;
+
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &feat12;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.pEnabledFeatures = &feat10;
+
+        if (create_device_(phys_, &dci, nullptr, &device_) != VK_SUCCESS) return false;
+
+        destroy_device_ = load_dev<PFN_vkDestroyDevice>("vkDestroyDevice");
+        get_queue_ = load_dev<PFN_vkGetDeviceQueue>("vkGetDeviceQueue");
+        create_buf_ = load_dev<PFN_vkCreateBuffer>("vkCreateBuffer");
+        destroy_buf_ = load_dev<PFN_vkDestroyBuffer>("vkDestroyBuffer");
+        get_buf_req_ = load_dev<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements");
+        alloc_mem_ = load_dev<PFN_vkAllocateMemory>("vkAllocateMemory");
+        free_mem_ = load_dev<PFN_vkFreeMemory>("vkFreeMemory");
+        bind_buf_mem_ = load_dev<PFN_vkBindBufferMemory>("vkBindBufferMemory");
+        map_mem_ = load_dev<PFN_vkMapMemory>("vkMapMemory");
+        unmap_mem_ = load_dev<PFN_vkUnmapMemory>("vkUnmapMemory");
+        create_dsl_ = load_dev<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout");
+        destroy_dsl_ = load_dev<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout");
+        create_pl_ = load_dev<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout");
+        destroy_pl_ = load_dev<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout");
+        create_sm_ = load_dev<PFN_vkCreateShaderModule>("vkCreateShaderModule");
+        destroy_sm_ = load_dev<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
+        create_cp_ = load_dev<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
+        destroy_pipe_ = load_dev<PFN_vkDestroyPipeline>("vkDestroyPipeline");
+        create_dp_ = load_dev<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool");
+        destroy_dp_ = load_dev<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool");
+        alloc_ds_ = load_dev<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets");
+        update_ds_ = load_dev<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets");
+        create_cmd_pool_ = load_dev<PFN_vkCreateCommandPool>("vkCreateCommandPool");
+        destroy_cmd_pool_ = load_dev<PFN_vkDestroyCommandPool>("vkDestroyCommandPool");
+        alloc_cmd_ = load_dev<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers");
+        free_cmd_ = load_dev<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers");
+        begin_cmd_ = load_dev<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer");
+        end_cmd_ = load_dev<PFN_vkEndCommandBuffer>("vkEndCommandBuffer");
+        cmd_bind_pipe_ = load_dev<PFN_vkCmdBindPipeline>("vkCmdBindPipeline");
+        cmd_bind_ds_ = load_dev<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets");
+        cmd_dispatch_ = load_dev<PFN_vkCmdDispatch>("vkCmdDispatch");
+        queue_submit_ = load_dev<PFN_vkQueueSubmit>("vkQueueSubmit");
+        queue_wait_ = load_dev<PFN_vkQueueWaitIdle>("vkQueueWaitIdle");
+
+        get_queue_(device_, queue_family_, 0, &queue_);
+
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.queueFamilyIndex = queue_family_;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if (create_cmd_pool_(device_, &cpci, nullptr, &cmd_pool_) != VK_SUCCESS) return false;
+
+        VkDescriptorSetLayoutBinding bindings[2]{};
+        bindings[0].binding = 0;
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[0].descriptorCount = 1;
+        bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        bindings[1].binding = 1;
+        bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[1].descriptorCount = 1;
+        bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = 2;
+        dslci.pBindings = bindings;
+        if (create_dsl_(device_, &dslci, nullptr, &dsl_) != VK_SUCCESS) return false;
+
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &dsl_;
+        if (create_pl_(device_, &plci, nullptr, &pipe_layout_) != VK_SUCCESS) return false;
+
+        return true;
+    }
+
+    ~LavapipeComputeRunner() {
+        if (device_) {
+            if (pipe_layout_) destroy_pl_(device_, pipe_layout_, nullptr);
+            if (dsl_) destroy_dsl_(device_, dsl_, nullptr);
+            if (cmd_pool_) destroy_cmd_pool_(device_, cmd_pool_, nullptr);
+            destroy_device_(device_, nullptr);
+        }
+        if (instance_) destroy_instance_(instance_, nullptr);
+        if (lib_) dlclose(lib_);
+    }
+
+    std::vector<uint32_t> run_compute(const std::vector<uint32_t> &spirv,
+                                      const std::vector<uint32_t> &in_data,
+                                      uint32_t out_count,
+                                      uint32_t group_x = 1u) {
+        VkBuffer in_buf = VK_NULL_HANDLE, out_buf = VK_NULL_HANDLE;
+        VkDeviceMemory in_mem = VK_NULL_HANDLE, out_mem = VK_NULL_HANDLE;
+        const VkDeviceSize in_bytes = std::max<VkDeviceSize>(16u, in_data.size() * sizeof(uint32_t));
+        const VkDeviceSize out_bytes = std::max<VkDeviceSize>(16u, out_count * sizeof(uint32_t));
+        CHECK(alloc_ssbo(in_bytes, in_buf, in_mem));
+        CHECK(alloc_ssbo(out_bytes, out_buf, out_mem));
+
+        void *mapped = nullptr;
+        CHECK(map_mem_(device_, in_mem, 0, in_bytes, 0, &mapped) == VK_SUCCESS);
+        std::memcpy(mapped, in_data.data(), in_data.size() * sizeof(uint32_t));
+        unmap_mem_(device_, in_mem);
+
+        VkShaderModuleCreateInfo smci{};
+        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smci.codeSize = spirv.size() * sizeof(uint32_t);
+        smci.pCode = spirv.data();
+        VkShaderModule sm = VK_NULL_HANDLE;
+        CHECK(create_sm_(device_, &smci, nullptr, &sm) == VK_SUCCESS);
+
+        VkComputePipelineCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpci.stage.module = sm;
+        cpci.stage.pName = "main";
+        cpci.layout = pipe_layout_;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        CHECK(create_cp_(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe) == VK_SUCCESS);
+
+        VkDescriptorPoolSize pool_sz{};
+        pool_sz.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        pool_sz.descriptorCount = 2;
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 1;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &pool_sz;
+        VkDescriptorPool dp = VK_NULL_HANDLE;
+        CHECK(create_dp_(device_, &dpci, nullptr, &dp) == VK_SUCCESS);
+
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = dp;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &dsl_;
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        CHECK(alloc_ds_(device_, &dsai, &ds) == VK_SUCCESS);
+
+        VkDescriptorBufferInfo bi[2]{};
+        bi[0] = {in_buf, 0, in_bytes};
+        bi[1] = {out_buf, 0, out_bytes};
+        VkWriteDescriptorSet wds[2]{};
+        for (int i = 0; i < 2; ++i) {
+            wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wds[i].dstSet = ds;
+            wds[i].dstBinding = static_cast<uint32_t>(i);
+            wds[i].descriptorCount = 1;
+            wds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            wds[i].pBufferInfo = &bi[i];
+        }
+        update_ds_(device_, 2, wds, 0, nullptr);
+
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = cmd_pool_;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        CHECK(alloc_cmd_(device_, &cbai, &cmd) == VK_SUCCESS);
+
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        CHECK(begin_cmd_(cmd, &cbbi) == VK_SUCCESS);
+        cmd_bind_pipe_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        cmd_bind_ds_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
+        cmd_dispatch_(cmd, group_x, 1, 1);
+        CHECK(end_cmd_(cmd) == VK_SUCCESS);
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        CHECK(queue_submit_(queue_, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+        CHECK(queue_wait_(queue_) == VK_SUCCESS);
+
+        std::vector<uint32_t> out(out_count, 0u);
+        CHECK(map_mem_(device_, out_mem, 0, out_bytes, 0, &mapped) == VK_SUCCESS);
+        std::memcpy(out.data(), mapped, out_count * sizeof(uint32_t));
+        unmap_mem_(device_, out_mem);
+
+        free_cmd_(device_, cmd_pool_, 1, &cmd);
+        destroy_dp_(device_, dp, nullptr);
+        destroy_pipe_(device_, pipe, nullptr);
+        destroy_sm_(device_, sm, nullptr);
+        destroy_buf_(device_, in_buf, nullptr);
+        destroy_buf_(device_, out_buf, nullptr);
+        free_mem_(device_, in_mem, nullptr);
+        free_mem_(device_, out_mem, nullptr);
+        return out;
+    }
+
+private:
+    template <typename T>
+    T load_inst(const char *name) {
+        return reinterpret_cast<T>(get_inst_proc_(instance_, name));
+    }
+    template <typename T>
+    T load_dev(const char *name) {
+        return reinterpret_cast<T>(get_dev_proc_(device_, name));
+    }
+
+    uint32_t find_host_mem_type(uint32_t bits) {
+        VkPhysicalDeviceMemoryProperties mp{};
+        get_mem_props_(phys_, &mp);
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) return i;
+        }
+        return UINT32_MAX;
+    }
+
+    bool alloc_ssbo(VkDeviceSize sz, VkBuffer &buf, VkDeviceMemory &mem) {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = sz;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (create_buf_(device_, &bci, nullptr, &buf) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        get_buf_req_(device_, buf, &req);
+        const uint32_t mt = find_host_mem_type(req.memoryTypeBits);
+        if (mt == UINT32_MAX) return false;
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mt;
+        if (alloc_mem_(device_, &mai, nullptr, &mem) != VK_SUCCESS) return false;
+        return bind_buf_mem_(device_, buf, mem, 0) == VK_SUCCESS;
+    }
+
+    void *lib_ = nullptr;
+    PFN_vkGetInstanceProcAddr get_inst_proc_ = nullptr;
+    PFN_vkDestroyInstance destroy_instance_ = nullptr;
+    PFN_vkEnumeratePhysicalDevices enum_phys_ = nullptr;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties get_qfp_ = nullptr;
+    PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props_ = nullptr;
+    PFN_vkCreateDevice create_device_ = nullptr;
+    PFN_vkGetDeviceProcAddr get_dev_proc_ = nullptr;
+    PFN_vkDestroyDevice destroy_device_ = nullptr;
+    PFN_vkGetDeviceQueue get_queue_ = nullptr;
+    PFN_vkCreateBuffer create_buf_ = nullptr;
+    PFN_vkDestroyBuffer destroy_buf_ = nullptr;
+    PFN_vkGetBufferMemoryRequirements get_buf_req_ = nullptr;
+    PFN_vkAllocateMemory alloc_mem_ = nullptr;
+    PFN_vkFreeMemory free_mem_ = nullptr;
+    PFN_vkBindBufferMemory bind_buf_mem_ = nullptr;
+    PFN_vkMapMemory map_mem_ = nullptr;
+    PFN_vkUnmapMemory unmap_mem_ = nullptr;
+    PFN_vkCreateDescriptorSetLayout create_dsl_ = nullptr;
+    PFN_vkDestroyDescriptorSetLayout destroy_dsl_ = nullptr;
+    PFN_vkCreatePipelineLayout create_pl_ = nullptr;
+    PFN_vkDestroyPipelineLayout destroy_pl_ = nullptr;
+    PFN_vkCreateShaderModule create_sm_ = nullptr;
+    PFN_vkDestroyShaderModule destroy_sm_ = nullptr;
+    PFN_vkCreateComputePipelines create_cp_ = nullptr;
+    PFN_vkDestroyPipeline destroy_pipe_ = nullptr;
+    PFN_vkCreateDescriptorPool create_dp_ = nullptr;
+    PFN_vkDestroyDescriptorPool destroy_dp_ = nullptr;
+    PFN_vkAllocateDescriptorSets alloc_ds_ = nullptr;
+    PFN_vkUpdateDescriptorSets update_ds_ = nullptr;
+    PFN_vkCreateCommandPool create_cmd_pool_ = nullptr;
+    PFN_vkDestroyCommandPool destroy_cmd_pool_ = nullptr;
+    PFN_vkAllocateCommandBuffers alloc_cmd_ = nullptr;
+    PFN_vkFreeCommandBuffers free_cmd_ = nullptr;
+    PFN_vkBeginCommandBuffer begin_cmd_ = nullptr;
+    PFN_vkEndCommandBuffer end_cmd_ = nullptr;
+    PFN_vkCmdBindPipeline cmd_bind_pipe_ = nullptr;
+    PFN_vkCmdBindDescriptorSets cmd_bind_ds_ = nullptr;
+    PFN_vkCmdDispatch cmd_dispatch_ = nullptr;
+    PFN_vkQueueSubmit queue_submit_ = nullptr;
+    PFN_vkQueueWaitIdle queue_wait_ = nullptr;
+
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkPhysicalDevice phys_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue queue_ = VK_NULL_HANDLE;
+    VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
+    VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
+    uint32_t queue_family_ = 0u;
+};
+
+// ---------------------------------------------------------------------------
+// Batched Probe Shader Builder (64 threads/group, 4 u32 inputs per thread)
+// ---------------------------------------------------------------------------
+class BatchedRegFile final : public v2s::VhRegFile {
+public:
+    BatchedRegFile(v2s::SpvModule &mod, v2s::SpvId in_buf, v2s::SpvTypeId t_ptr_u32, v2s::SpvId base_idx)
+        : mod_(mod), in_buf_(in_buf), t_ptr_u32_(t_ptr_u32), base_idx_(base_idx) {
+        t_u32_ = mod_.type_int(32u, false);
+        c0_ = mod_.const_u32(0u);
+    }
+
+    v2s::SpvId read_gpr32(uint8_t reg) override {
+        if (reg < 4u && written_[reg].raw() != 0u) return written_[reg];
+        if (reg < 4u) {
+            const v2s::SpvId idx = mod_.emit_i_add(t_u32_, base_idx_, mod_.const_u32(reg));
+            const v2s::SpvId idxs[2] = {c0_, idx};
+            const v2s::SpvId p = mod_.emit_access_chain(t_ptr_u32_, in_buf_, idxs);
+            return mod_.emit_load(t_u32_, p);
+        }
+        return mod_.const_u32(0u);
+    }
+
+    void write_gpr32(uint8_t reg, v2s::SpvId val_u32) override {
+        if (reg < 4u) written_[reg] = val_u32;
+    }
+
+    v2s::SpvId read_fau32(uint8_t, uint8_t) override { return mod_.const_u32(0u); }
+    v2s::SpvId read_special64(uint8_t, uint8_t) override { return mod_.const_u64(0ULL); }
+
+    v2s::SpvId dst0() const { return written_[0]; }
+
+private:
+    v2s::SpvModule &mod_;
+    v2s::SpvId in_buf_{0u};
+    v2s::SpvTypeId t_ptr_u32_{0u};
+    v2s::SpvId base_idx_{0u};
+    v2s::SpvTypeId t_u32_{0u};
+    v2s::SpvId c0_{0u};
+    v2s::SpvId written_[4]{v2s::SpvId{0u}, v2s::SpvId{0u}, v2s::SpvId{0u}, v2s::SpvId{0u}};
+};
+
+std::vector<uint32_t> build_batched_alu_shader(uint64_t raw_insn, uint8_t gpu_arch, uint32_t local_size_x = 64u) {
+    v2s::VhInsn insn{};
+    CHECK(v2s::vh_decode(raw_insn, gpu_arch, &insn) == v2s::VH_DEC_OK);
+    const v2s::VhLowerRule &rule = v2s::kVhLowerRules[insn.opcode];
+    CHECK(rule.dispatch == v2s::VH_LDISP_ALU32);
+
+    v2s::SpvModule mod(v2s::spv::kVersion1_6);
+    mod.require_capability(v2s::spv::Capability::Shader);
+    mod.emit_memory_model(v2s::spv::AddressingModel::Logical, v2s::spv::MemoryModel::GLSL450);
+
+    const v2s::SpvTypeId t_void = mod.type_void();
+    const v2s::SpvTypeId t_fn = mod.type_function(t_void);
+    const v2s::SpvTypeId t_u32 = mod.type_int(32u, false);
+    const v2s::SpvTypeId t_v3u32 = mod.type_vector(t_u32, 3u);
+    const v2s::SpvTypeId t_arr = mod.type_runtime_array(t_u32);
+    mod.decorate_u32(t_arr.as_id(), v2s::spv::Decoration::ArrayStride, 4u);
+    const v2s::SpvTypeId members[1] = {t_arr};
+    const v2s::SpvTypeId t_blk = mod.type_struct(members, 1u);
+    mod.decorate(t_blk.as_id(), v2s::spv::Decoration::Block);
+    mod.member_decorate_u32(t_blk, 0u, v2s::spv::Decoration::Offset, 0u);
+
+    const v2s::SpvTypeId t_ptr_blk = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_blk);
+    const v2s::SpvTypeId t_ptr_u32 = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_u32);
+    const v2s::SpvTypeId t_ptr_in_v3 = mod.type_pointer(v2s::spv::StorageClass::Input, t_v3u32);
+    const v2s::SpvTypeId t_ptr_in_u32 = mod.type_pointer(v2s::spv::StorageClass::Input, t_u32);
+
+    const v2s::SpvId in_buf = mod.emit_global_variable(t_ptr_blk, v2s::spv::StorageClass::StorageBuffer);
+    mod.decorate_u32(in_buf, v2s::spv::Decoration::DescriptorSet, 0u);
+    mod.decorate_u32(in_buf, v2s::spv::Decoration::Binding, 0u);
+
+    const v2s::SpvId out_buf = mod.emit_global_variable(t_ptr_blk, v2s::spv::StorageClass::StorageBuffer);
+    mod.decorate_u32(out_buf, v2s::spv::Decoration::DescriptorSet, 0u);
+    mod.decorate_u32(out_buf, v2s::spv::Decoration::Binding, 1u);
+
+    const v2s::SpvId gid_var = mod.emit_global_variable(t_ptr_in_v3, v2s::spv::StorageClass::Input);
+    mod.decorate_u32(gid_var, v2s::spv::Decoration::BuiltIn, static_cast<uint32_t>(v2s::spv::BuiltIn::GlobalInvocationId));
+
+    const v2s::SpvId main_fn = mod.emit_function(t_void, v2s::spv::FunctionControlMask::None, t_fn.as_id());
+    const v2s::SpvId iface[3] = {in_buf, out_buf, gid_var};
+    mod.emit_entry_point(v2s::spv::ExecutionModel::GLCompute, main_fn, "main", iface);
+    const uint32_t ls[3] = {local_size_x, 1u, 1u};
+    mod.emit_execution_mode(main_fn, v2s::spv::ExecutionMode::LocalSize, ls);
+
+    (void)mod.emit_label();
+    const v2s::SpvId c0 = mod.const_u32(0u);
+    const v2s::SpvId gid_idx[1] = {c0};
+    const v2s::SpvId gid_ptr = mod.emit_access_chain(t_ptr_in_u32, gid_var, gid_idx);
+    const v2s::SpvId gid_x = mod.emit_load(t_u32, gid_ptr);
+    const v2s::SpvId base_idx = mod.emit_i_mul(t_u32, gid_x, mod.const_u32(4u));
+
+    BatchedRegFile regs(mod, in_buf, t_ptr_u32, base_idx);
+    v2s::VhLowerCtx ctx(mod, regs, gpu_arch);
+    CHECK(v2s::vh_lower_alu32_dispatch(ctx, insn, rule));
+
+    const v2s::SpvId out_idxs[2] = {c0, gid_x};
+    const v2s::SpvId out_ptr = mod.emit_access_chain(t_ptr_u32, out_buf, out_idxs);
+    mod.emit_store(out_ptr, regs.dst0());
+    mod.emit_return();
+    mod.emit_function_end();
+
+    std::vector<uint32_t> spv;
+    CHECK(mod.finalize(spv));
+    const auto rep = v2s::validate_spirv_out_of_process(spv.data(), spv.size());
+    CHECK(rep.status == v2s::SpvValidateStatus::Ok);
+    return spv;
+}
+
+uint32_t eval_nterp_single(uint64_t raw_insn, uint8_t gpu_arch,
+                           uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    using namespace nterp;
+    NterpInsn insn{};
+    CHECK(nterp_decode(raw_insn, gpu_arch, &insn) == NTERP_FAULT_NONE);
+    NterpWarpState warp{};
+    warp.num_lanes = 1u;
+    warp.active_mask = 1u;
+    warp.gpu_arch = gpu_arch;
+    warp.gpr[0][0] = r0;
+    warp.gpr[0][1] = r1;
+    warp.gpr[0][2] = r2;
+    warp.gpr[0][3] = r3;
+    const uint32_t core = nterp_eval_alu32_lane(insn, warp, 0u);
+    const NterpOpMeta &meta = kNterpOpMeta[insn.opcode];
+    const NterpEvalRule &rule = kNterpEvalRules[insn.opcode];
+    uint8_t dw = (meta.dest_width_w > 0u) ? insn.dest_width : 3u;
+    uint8_t dk = insn.dest_kind;
+    if (rule.dw_policy == NTERP_DWPOL_FORCE_FULL32) {
+        dk = NTERP_DEST_FULL32;
+        dw = 3u;
+    }
+    nterp_stage_c_write32(warp, 0u, 0u, core, static_cast<NterpDestKind>(dk), dw);
+    return warp.gpr[0][0];
+}
+
+// Lookup a spec's canonical encoding by exact name + variant + arch.
+uint64_t encode_spec(const char *name, const char *variant, uint8_t arch,
+                     uint8_t dst = 0u, uint8_t s0 = 1u, uint8_t s1 = 2u, uint8_t s2 = 3u,
+                     uint8_t dst_width = 3u, bool v2_swz_id = false) {
+    for (uint32_t i = 0; i < v2s::kVhTotalSpecs; ++i) {
+        const auto &m = v2s::kVhOpMeta[i];
+        if (std::strcmp(m.name, name) == 0 && std::strcmp(m.variant, variant) == 0 &&
+            arch >= m.since && arch <= m.until) {
+            uint64_t w = m.value | m.reserved_one;
+            const uint64_t mask = m.mask | m.reserved_zero | m.reserved_one;
+            uint64_t defs = (static_cast<uint64_t>(dst) << 40) |
+                            (static_cast<uint64_t>(s0) << 0) |
+                            (static_cast<uint64_t>(s1) << 8) |
+                            (static_cast<uint64_t>(s2) << 16);
+            w = (w & mask) | (defs & ~mask);
+            if (v2_swz_id) {
+                for (int k = 0; k < 2; ++k) {
+                    if (m.swz_pos[k] != 255u && m.swz_w[k] >= 2u) {
+                        const uint64_t sm = ((1ULL << m.swz_w[k]) - 1ULL) << m.swz_pos[k];
+                        if ((mask & sm) == 0ULL) w = (w & ~sm) | (2ULL << m.swz_pos[k]);
+                    }
+                }
+            }
+            if (m.dest_width_pos != 255u && m.dest_width_w > 0u) {
+                const uint64_t dwm = ((1ULL << m.dest_width_w) - 1ULL) << m.dest_width_pos;
+                if ((mask & dwm) == 0ULL) {
+                    w = (w & ~dwm) | (static_cast<uint64_t>(dst_width & 3u) << m.dest_width_pos);
+                }
+            }
+            for (uint32_t r = 0; r < m.restrict_count; ++r) {
+                const auto &rr = v2s::kVhRestrictRules[m.restrict_start + r];
+                const uint64_t fm = ((1ULL << rr.width) - 1ULL) << rr.pos;
+                const uint32_t cur = static_cast<uint32_t>((w >> rr.pos) & ((1ULL << rr.width) - 1ULL));
+                if (((rr.allowed_mask >> cur) & 1ULL) == 0ULL) {
+                    for (uint32_t c = 0; c < (1u << rr.width); ++c) {
+                        if ((rr.allowed_mask >> c) & 1ULL) {
+                            w = (w & ~fm) | (static_cast<uint64_t>(c) << rr.pos);
+                            break;
+                        }
+                    }
+                }
+            }
+            return w;
+        }
+    }
+    std::fprintf(stderr, "encode_spec failed: %s.%s (v%u)\n", name, variant, arch);
+    std::abort();
+}
+
+bool is_f32_nan(uint32_t u) { return ((u & 0x7F800000u) == 0x7F800000u) && ((u & 0x007FFFFFu) != 0u); }
+bool is_f16_nan(uint16_t h) { return ((h & 0x7C00u) == 0x7C00u) && ((h & 0x03FFu) != 0u); }
+
+bool f32_bits_match(uint32_t a, uint32_t b) {
+    if (is_f32_nan(a) && is_f32_nan(b)) return true;
+    return a == b;
+}
+
+bool v2f16_bits_match(uint32_t a, uint32_t b) {
+    const uint16_t a0 = static_cast<uint16_t>(a & 0xFFFFu), b0 = static_cast<uint16_t>(b & 0xFFFFu);
+    const uint16_t a1 = static_cast<uint16_t>(a >> 16), b1 = static_cast<uint16_t>(b >> 16);
+    const bool m0 = (is_f16_nan(a0) && is_f16_nan(b0)) || (a0 == b0);
+    const bool m1 = (is_f16_nan(a1) && is_f16_nan(b1)) || (a1 == b1);
+    return m0 && m1;
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: All 8 Semantic Corner-Case Guards on Lavapipe
+// ---------------------------------------------------------------------------
+void test_eight_corner_case_guards(LavapipeComputeRunner &vk) {
+    // Guard 1: Shift count >= bit-width saturation (0 for logical, sign-fill for arithmetic)
+    {
+        const uint64_t w_lsl = encode_spec("LSHIFT", "i32", 11u);
+        const uint64_t w_lsr = encode_spec("RSHIFT", "i32", 11u);
+        const uint64_t w_asr = encode_spec("ARSHIFT", "i32", 11u);
+        std::vector<uint32_t> spv_lsl, spv_lsr, spv_asr;
+        CHECK(v2s::build_alu_probe_module(w_lsl, 11u, spv_lsl));
+        CHECK(v2s::build_alu_probe_module(w_lsr, 11u, spv_lsr));
+        CHECK(v2s::build_alu_probe_module(w_asr, 11u, spv_asr));
+
+        // r1=0x80000001, r2=32 (out of bounds for 32-bit shift)
+        std::vector<uint32_t> in(12u, 0u);
+        in[1] = 0x80000001u;
+        in[2] = 32u;
+        CHECK(vk.run_compute(spv_lsl, in, 2u)[0] == 0u);
+        CHECK(vk.run_compute(spv_lsr, in, 2u)[0] == 0u);
+        CHECK(vk.run_compute(spv_asr, in, 2u)[0] == 0xFFFFFFFFu);
+
+        in[1] = 0x7FFFFFFFu;
+        in[2] = 63u;
+        CHECK(vk.run_compute(spv_asr, in, 2u)[0] == 0x00000000u);
+    }
+
+    // Guard 2: Float-to-int NaN -> 0 & out-of-range saturation at exact float boundary 2147483520.0f / 4294967040.0f
+    {
+        const uint64_t w_s = encode_spec("F32_TO_S32", "", 11u);
+        const uint64_t w_u = encode_spec("F32_TO_U32", "", 11u);
+        const auto spv_s = build_batched_alu_shader(w_s, 11u, 16u);
+        const auto spv_u = build_batched_alu_shader(w_u, 11u, 16u);
+
+        const uint32_t cases[16] = {
+            0x7FC00000u,  // +qNaN -> 0
+            0xFFC00001u,  // -qNaN -> 0
+            0x7F800000u,  // +Inf  -> INT_MAX / UINT_MAX
+            0xFF800000u,  // -Inf  -> INT_MIN / 0
+            0x4EFFFFFFu,  // 2147483520.0f (exact max representable < 2^31)
+            0x4F000000u,  // 2147483648.0f (2^31 -> saturates to 0x7FFFFFFF for s32)
+            0xCF000000u,  // -2147483648.0f (-2^31 -> 0x80000000 for s32, 0 for u32)
+            0xCF000001u,  // < -2^31 -> 0x80000000 for s32, 0 for u32
+            0x4F7FFFFFu,  // 4294967040.0f (exact max representable < 2^32)
+            0x4F800000u,  // 4294967296.0f (2^32 -> saturates to 0xFFFFFFFF for u32)
+            0xBF800000u,  // -1.0f -> -1 for s32, 0 for u32
+            0x00000000u,  // +0.0f -> 0
+            0x80000000u,  // -0.0f -> 0
+            0x42280000u,  // 42.0f -> 42
+            0xC2280000u,  // -42.0f -> -42 / 0
+            0x3F800000u,  // 1.0f -> 1
+        };
+        std::vector<uint32_t> in(16u * 4u, 0u);
+        for (uint32_t i = 0; i < 16u; ++i) in[i * 4u + 1u] = cases[i];
+
+        const auto out_s = vk.run_compute(spv_s, in, 16u, 1u);
+        const auto out_u = vk.run_compute(spv_u, in, 16u, 1u);
+
+        CHECK(out_s[0] == 0u && out_u[0] == 0u);                     // +qNaN
+        CHECK(out_s[1] == 0u && out_u[1] == 0u);                     // -qNaN
+        CHECK(out_s[2] == 0x7FFFFFFFu && out_u[2] == 0xFFFFFFFFu);   // +Inf
+        CHECK(out_s[3] == 0x80000000u && out_u[3] == 0u);            // -Inf
+        CHECK(out_s[4] == 2147483520u && out_u[4] == 2147483520u);   // 2147483520.0f
+        CHECK(out_s[5] == 0x7FFFFFFFu && out_u[5] == 2147483648u);   // 2^31
+        CHECK(out_s[6] == 0x80000000u && out_u[6] == 0u);            // -2^31
+        CHECK(out_s[7] == 0x80000000u && out_u[7] == 0u);            // < -2^31
+        CHECK(out_s[8] == 0x7FFFFFFFu && out_u[8] == 4294967040u);   // 4294967040.0f
+        CHECK(out_s[9] == 0x7FFFFFFFu && out_u[9] == 0xFFFFFFFFu);   // 2^32
+        CHECK(out_s[10] == 0xFFFFFFFFu && out_u[10] == 0u);          // -1.0f
+        CHECK(out_s[13] == 42u && out_u[13] == 42u);                 // 42.0f
+    }
+
+    // Guard 3: Integer div/mod by zero & INT_MIN / -1 SIGFPE trap guard
+    {
+        v2s::SpvModule mod(v2s::spv::kVersion1_6);
+        mod.require_capability(v2s::spv::Capability::Shader);
+        mod.emit_memory_model(v2s::spv::AddressingModel::Logical, v2s::spv::MemoryModel::GLSL450);
+        const auto t_void = mod.type_void();
+        const auto t_fn = mod.type_function(t_void);
+        const auto t_u32 = mod.type_int(32u, false);
+        const auto t_arr = mod.type_runtime_array(t_u32);
+        mod.decorate_u32(t_arr.as_id(), v2s::spv::Decoration::ArrayStride, 4u);
+        const v2s::SpvTypeId m1[1] = {t_arr};
+        const auto t_blk = mod.type_struct(m1, 1u);
+        mod.decorate(t_blk.as_id(), v2s::spv::Decoration::Block);
+        mod.member_decorate_u32(t_blk, 0u, v2s::spv::Decoration::Offset, 0u);
+        const auto t_pblk = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_blk);
+        const auto t_pu32 = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_u32);
+        const auto in_b = mod.emit_global_variable(t_pblk, v2s::spv::StorageClass::StorageBuffer);
+        mod.decorate_u32(in_b, v2s::spv::Decoration::DescriptorSet, 0u);
+        mod.decorate_u32(in_b, v2s::spv::Decoration::Binding, 0u);
+        const auto out_b = mod.emit_global_variable(t_pblk, v2s::spv::StorageClass::StorageBuffer);
+        mod.decorate_u32(out_b, v2s::spv::Decoration::DescriptorSet, 0u);
+        mod.decorate_u32(out_b, v2s::spv::Decoration::Binding, 1u);
+
+        const auto fn = mod.emit_function(t_void, v2s::spv::FunctionControlMask::None, t_fn.as_id());
+        const v2s::SpvId iface[2] = {in_b, out_b};
+        mod.emit_entry_point(v2s::spv::ExecutionModel::GLCompute, fn, "main", iface);
+        const uint32_t ls[3] = {1u, 1u, 1u};
+        mod.emit_execution_mode(fn, v2s::spv::ExecutionMode::LocalSize, ls);
+        (void)mod.emit_label();
+
+        struct DummyRegs final : public v2s::VhRegFile {
+            v2s::SpvId read_gpr32(uint8_t) override { return v2s::SpvId{0u}; }
+            void write_gpr32(uint8_t, v2s::SpvId) override {}
+            v2s::SpvId read_fau32(uint8_t, uint8_t) override { return v2s::SpvId{0u}; }
+            v2s::SpvId read_special64(uint8_t, uint8_t) override { return v2s::SpvId{0u}; }
+        } dummy;
+        v2s::VhLowerCtx ctx(mod, dummy, 11u);
+        const auto c0 = mod.const_u32(0u);
+        auto ld = [&](uint32_t i) {
+            const v2s::SpvId ix[2] = {c0, mod.const_u32(i)};
+            return mod.emit_load(t_u32, mod.emit_access_chain(t_pu32, in_b, ix));
+        };
+        auto st = [&](uint32_t i, v2s::SpvId v) {
+            const v2s::SpvId ix[2] = {c0, mod.const_u32(i)};
+            mod.emit_store(mod.emit_access_chain(t_pu32, out_b, ix), v);
+        };
+        const auto num = ld(0u), den = ld(1u);
+        st(0u, ctx.emit_safe_sdiv32(num, den));
+        st(1u, ctx.emit_safe_udiv32(num, den));
+        st(2u, ctx.emit_safe_srem32(num, den));
+        st(3u, ctx.emit_safe_urem32(num, den));
+        mod.emit_return();
+        mod.emit_function_end();
+
+        std::vector<uint32_t> spv;
+        CHECK(mod.finalize(spv));
+        CHECK(v2s::validate_spirv_out_of_process(spv.data(), spv.size()).status == v2s::SpvValidateStatus::Ok);
+
+        // Test div by zero: must NOT SIGFPE!
+        auto r0 = vk.run_compute(spv, {42u, 0u, 0u, 0u}, 4u);
+        CHECK(r0[0] == 0u && r0[1] == 0u && r0[2] == 0u && r0[3] == 0u);
+        // Test INT_MIN / -1: must NOT SIGFPE!
+        auto r1 = vk.run_compute(spv, {0x80000000u, 0xFFFFFFFFu, 0u, 0u}, 4u);
+        CHECK(r1[0] == 0x80000000u && r1[2] == 0u);
+        // Normal division
+        auto r2 = vk.run_compute(spv, {100u, 7u, 0u, 0u}, 4u);
+        CHECK(r2[0] == 14u && r2[1] == 14u && r2[2] == 2u && r2[3] == 2u);
+    }
+
+    // Guard 4: FMIN/FMAX IEEE-754-2008 NMin/NMax + signed-zero tie handling
+    {
+        const uint64_t w_min = encode_spec("FMIN", "f32", 11u);
+        const uint64_t w_max = encode_spec("FMAX", "f32", 11u);
+        std::vector<uint32_t> spv_min, spv_max;
+        CHECK(v2s::build_alu_probe_module(w_min, 11u, spv_min));
+        CHECK(v2s::build_alu_probe_module(w_max, 11u, spv_max));
+
+        std::vector<uint32_t> in(12u, 0u);
+        // (-0.0f, +0.0f) -> FMIN = -0.0f, FMAX = +0.0f
+        in[1] = 0x80000000u; in[2] = 0x00000000u;
+        CHECK(vk.run_compute(spv_min, in, 2u)[0] == 0x80000000u);
+        CHECK(vk.run_compute(spv_max, in, 2u)[0] == 0x00000000u);
+        // (+0.0f, -0.0f) -> FMIN = -0.0f, FMAX = +0.0f
+        in[1] = 0x00000000u; in[2] = 0x80000000u;
+        CHECK(vk.run_compute(spv_min, in, 2u)[0] == 0x80000000u);
+        CHECK(vk.run_compute(spv_max, in, 2u)[0] == 0x00000000u);
+        // (qNaN, 1.0f) -> 1.0f
+        in[1] = 0x7FC00000u; in[2] = 0x3F800000u;
+        CHECK(vk.run_compute(spv_min, in, 2u)[0] == 0x3F800000u);
+        CHECK(vk.run_compute(spv_max, in, 2u)[0] == 0x3F800000u);
+    }
+
+    // Guard 5: cmp_chain (.and / .or + rt=2 0xFFFFFFFF mask)
+    {
+        const uint64_t w_and = encode_spec("ICMP_AND", "u32", 11u) | (2ULL << 30);  // rt=2 (0xFFFFFFFF), cmpf=0 (eq)
+        std::vector<uint32_t> spv;
+        CHECK(v2s::build_alu_probe_module(w_and, 11u, spv));
+        std::vector<uint32_t> in(12u, 0u);
+        in[1] = 7u; in[2] = 7u; in[3] = 1u;  // (7 == 7) && (1 != 0) -> 0xFFFFFFFF
+        CHECK(vk.run_compute(spv, in, 2u)[0] == 0xFFFFFFFFu);
+        in[3] = 0u;                          // (7 == 7) && (0 != 0) -> 0x00000000
+        CHECK(vk.run_compute(spv, in, 2u)[0] == 0x00000000u);
+    }
+
+    // Guard 6: DDK FADD_RSCALE / FMUL_RSCALE (GLSL.std.450 Ldexp) + ModInfo rejection
+    {
+        const uint64_t w_rscale = (encode_spec("FMUL_RSCALE", "f32", 11u) & ~(0xFFULL << 24)) | (3ULL << 24);
+        std::vector<uint32_t> spv;
+        CHECK(v2s::build_alu_probe_module(w_rscale, 11u, spv));
+        std::vector<uint32_t> in(12u, 0u);
+        in[1] = 0x3FC00000u;  // 1.5f
+        in[2] = 0x40000000u;  // 2.0f
+        in[3] = 3u;           // scale = 2^3 = 8 -> (1.5 * 2.0) * 8 = 24.0f (0x41C00000)
+        CHECK(vk.run_compute(spv, in, 2u)[0] == 0x41C00000u);
+
+        // Verify illegal reserved bit (bit 63 = 1) is rejected by vh_decode (ModInfo / reserved check)
+        std::vector<uint32_t> bad_spv;
+        CHECK(!v2s::build_alu_probe_module(w_rscale | (1ULL << 63), 11u, bad_spv));
+    }
+
+    // Guard 7: Stage A .abs strictly before .neg + ftz_in subnormal flush
+    {
+        uint64_t w_fadd = encode_spec("FADD", "f32", 11u);
+        // Set abs0 (bit 33) and neg0 (bit 32) — verify from kVhOpMeta
+        v2s::VhInsn dec{};
+        CHECK(v2s::vh_decode(w_fadd, 11u, &dec) == v2s::VH_DEC_OK);
+        const auto &meta = v2s::kVhOpMeta[dec.opcode];
+        if (meta.abs_pos[0] != 255u && meta.neg_pos[0] != 255u) {
+            w_fadd |= (1ULL << meta.abs_pos[0]) | (1ULL << meta.neg_pos[0]);
+            std::vector<uint32_t> spv;
+            CHECK(v2s::build_alu_probe_module(w_fadd, 11u, spv));
+            std::vector<uint32_t> in(12u, 0u);
+            in[1] = 0xC0600000u;  // -3.5f -> -abs(-3.5f) = -3.5f (NOT +3.5f!)
+            in[2] = 0x00000000u;  // +0.0f
+            CHECK(vk.run_compute(spv, in, 2u)[0] == 0xC0600000u);
+        }
+    }
+
+    // Guard 8: Stage C NEW-1 (packed_v2_mask h1 writes core[31:16] in-place vs scalar_h1 shifts core[15:0] -> [31:16])
+    {
+        const uint64_t w_packed_h1 = encode_spec("IADD", "v2u16", 11u, 0u, 1u, 2u, 3u, /*dst_width=*/2u, /*v2_swz_id=*/true);
+        const uint64_t w_scalar_h1 = encode_spec("F32_TO_F16", "", 11u, 0u, 1u, 2u, 3u, /*dst_width=*/2u, /*v2_swz_id=*/false);
+        std::vector<uint32_t> spv_p, spv_s;
+        CHECK(v2s::build_alu_probe_module(w_packed_h1, 11u, spv_p));
+        CHECK(v2s::build_alu_probe_module(w_scalar_h1, 11u, spv_s));
+
+        std::vector<uint32_t> in(12u, 0u);
+        in[0] = 0xAABBCCDDu;
+        in[1] = 0x00010002u;
+        in[2] = 0x00030004u;
+        // packed_v2_mask h1: core = 0x00040006 -> writes 0x0004 to [31:16], preserves 0xCCDD in [15:0]
+        CHECK(vk.run_compute(spv_p, in, 2u)[0] == 0x0004CCDDu);
+
+        in[0] = 0xAABBCCDDu;
+        in[1] = 0x3F800000u;  // 1.0f -> f16 0x3C00 in core[15:0] -> scalar_h1 shifts 0x3C00 to [31:16], preserves 0xCCDD
+        CHECK(vk.run_compute(spv_s, in, 2u)[0] == 0x3C00CCDDu);
+    }
+
+    std::printf("[PASS] M2 All 8 Semantic Corner-Case Guards verified on live Lavapipe\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Exhaustive FP16 (all 65,536 inputs 0x0000..0xFFFF) Lockstep vs nterp
+// ---------------------------------------------------------------------------
+void test_exhaustive_fp16_lavapipe_lockstep(LavapipeComputeRunner &vk) {
+    constexpr uint32_t kN = 65536u;
+    constexpr uint32_t kLocal = 64u;
+    constexpr uint32_t kGroups = kN / kLocal;
+
+    // 2a. F16_TO_F32 across all 65,536 16-bit bit patterns
+    {
+        const uint64_t w = encode_spec("F16_TO_F32", "", 11u);
+        const auto spv = build_batched_alu_shader(w, 11u, kLocal);
+        std::vector<uint32_t> in(kN * 4u, 0u);
+        for (uint32_t i = 0; i < kN; ++i) in[i * 4u + 1u] = i;
+
+        const auto got = vk.run_compute(spv, in, kN, kGroups);
+        uint32_t diffs = 0u;
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, i, 0u, 0u);
+            if (!f32_bits_match(got[i], ref)) {
+                if (diffs < 5u) {
+                    std::fprintf(stderr, "  F16_TO_F32 diff at 0x%04x: spv=0x%08x nterp=0x%08x\n", i, got[i], ref);
+                }
+                ++diffs;
+            }
+        }
+        CHECK(diffs == 0u);
+    }
+
+    // 2b. FADD.v2f16 across all 65,536 16-bit patterns (lane 0 = i, lane 1 = ~i; b = (1.5h, -0.5h))
+    {
+        const uint64_t w = encode_spec("FADD", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, /*v2_swz_id=*/true);
+        const auto spv = build_batched_alu_shader(w, 11u, kLocal);
+        const uint32_t b_val = 0xB8003E00u;  // lo=1.5h (0x3E00), hi=-0.5h (0xB800)
+        std::vector<uint32_t> in(kN * 4u, 0u);
+        for (uint32_t i = 0; i < kN; ++i) {
+            in[i * 4u + 1u] = i | (((~i) & 0xFFFFu) << 16);
+            in[i * 4u + 2u] = b_val;
+        }
+        const auto got = vk.run_compute(spv, in, kN, kGroups);
+        uint32_t diffs = 0u;
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t a_val = i | (((~i) & 0xFFFFu) << 16);
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, a_val, b_val, 0u);
+            if (!v2f16_bits_match(got[i], ref)) {
+                if (diffs < 5u) {
+                    std::fprintf(stderr, "  FADD.v2f16 diff at 0x%04x: a=0x%08x spv=0x%08x nterp=0x%08x\n",
+                                 i, a_val, got[i], ref);
+                }
+                ++diffs;
+            }
+        }
+        CHECK(diffs == 0u);
+    }
+
+    // 2c. FMUL.v2f16 across all 65,536 16-bit patterns (lane 0 = i, lane 1 = i ^ 0x8000; b = (2.0h, -0.25h))
+    {
+        const uint64_t w = encode_spec("FMUL", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, /*v2_swz_id=*/true);
+        const auto spv = build_batched_alu_shader(w, 11u, kLocal);
+        const uint32_t b_val = 0xB4004000u;  // lo=2.0h (0x4000), hi=-0.25h (0xB400)
+        std::vector<uint32_t> in(kN * 4u, 0u);
+        for (uint32_t i = 0; i < kN; ++i) {
+            in[i * 4u + 1u] = i | (((i ^ 0x8000u) & 0xFFFFu) << 16);
+            in[i * 4u + 2u] = b_val;
+        }
+        const auto got = vk.run_compute(spv, in, kN, kGroups);
+        uint32_t diffs = 0u;
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t a_val = i | (((i ^ 0x8000u) & 0xFFFFu) << 16);
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, a_val, b_val, 0u);
+            if (!v2f16_bits_match(got[i], ref)) {
+                if (diffs < 5u) {
+                    std::fprintf(stderr, "  FMUL.v2f16 diff at 0x%04x: a=0x%08x spv=0x%08x nterp=0x%08x\n",
+                                 i, a_val, got[i], ref);
+                }
+                ++diffs;
+            }
+        }
+        CHECK(diffs == 0u);
+    }
+
+    std::printf("[PASS] M2 Exhaustive FP16 Lavapipe lockstep vs nterp: 65,536 x 3 = 196,608 evaluations, 0 diffs\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: FP32 Boundary / ULP Matrix Lockstep vs nterp on Lavapipe
+// ---------------------------------------------------------------------------
+void test_fp32_boundary_matrix_lavapipe_lockstep(LavapipeComputeRunner &vk) {
+    static constexpr uint32_t kVals[16] = {
+        0x00000000u,  // +0.0f
+        0x80000000u,  // -0.0f
+        0x00000001u,  // +min_subnormal
+        0x00800000u,  // +min_normal
+        0x3F000000u,  // 0.5f
+        0x3F800000u,  // 1.0f
+        0xBF800000u,  // -1.0f
+        0x3FC00000u,  // 1.5f
+        0x40490FDBu,  // pi
+        0xC2280000u,  // -42.0f
+        0x4EFFFFFFu,  // 2147483520.0f
+        0x7F7FFFFFu,  // +FLT_MAX
+        0xFF7FFFFFu,  // -FLT_MAX
+        0x7F800000u,  // +Inf
+        0xFF800000u,  // -Inf
+        0x7FC00000u,  // qNaN
+    };
+    constexpr uint32_t kPairs = 16u * 16u;  // 256 pairs
+
+    const char *ops[] = {"FADD", "FMUL", "FMA", "FMIN", "FMAX"};
+    for (const char *opname : ops) {
+        const uint64_t w = encode_spec(opname, "f32", 11u);
+        const auto spv = build_batched_alu_shader(w, 11u, 64u);
+        std::vector<uint32_t> in(kPairs * 4u, 0u);
+        for (uint32_t i = 0; i < 16u; ++i) {
+            for (uint32_t j = 0; j < 16u; ++j) {
+                const uint32_t idx = i * 16u + j;
+                in[idx * 4u + 1u] = kVals[i];
+                in[idx * 4u + 2u] = kVals[j];
+                in[idx * 4u + 3u] = 0x3FC00000u;  // c = 1.5f for FMA
+            }
+        }
+        const auto got = vk.run_compute(spv, in, kPairs, kPairs / 64u);
+        uint32_t diffs = 0u;
+        for (uint32_t idx = 0; idx < kPairs; ++idx) {
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, in[idx * 4u + 1u], in[idx * 4u + 2u], in[idx * 4u + 3u]);
+            if (!f32_bits_match(got[idx], ref)) {
+                if (diffs < 5u) {
+                    std::fprintf(stderr, "  %s.f32 diff at (%u,%u): a=0x%08x b=0x%08x spv=0x%08x nterp=0x%08x\n",
+                                 opname, idx / 16u, idx % 16u, in[idx * 4u + 1u], in[idx * 4u + 2u], got[idx], ref);
+                }
+                ++diffs;
+            }
+        }
+        CHECK(diffs == 0u);
+    }
+
+    std::printf("[PASS] M2 FP32 boundary matrix lockstep vs nterp: 5 ops x 256 pairs = 1,280 evaluations, 0 diffs\n");
+}
+
+}  // namespace
+
+int main() {
+    LavapipeComputeRunner vk;
+    CHECK(vk.init());
+    test_eight_corner_case_guards(vk);
+    test_exhaustive_fp16_lavapipe_lockstep(vk);
+    test_fp32_boundary_matrix_lavapipe_lockstep(vk);
+    std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
+    return 0;
+}

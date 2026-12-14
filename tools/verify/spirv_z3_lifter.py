@@ -4,9 +4,9 @@ Real Tier-2 Z3 Symbolic SPIR-V Lifter for valhall2spirv.
 
 Decodes real emitted SPIR-V uint32_t[] binaries directly from
 specs/spirv/spirv.core.grammar.json and specs/spirv/extinst.glsl.std.450.grammar.json
-into Z3 BitVec(32/64), FP(Float32/Float16), and Bool expressions, including
-structured CFG path-condition merging (OpSelectionMerge / OpBranchConditional /
-OpBranch / OpPhi via z3.If).
+into Z3 BitVec(32/64), FP(Float32/Float16), Vector (tuple), and Bool expressions,
+including structured CFG path-condition merging (OpSelectionMerge /
+OpBranchConditional / OpBranch / OpPhi via z3.If).
 
 Also provides an incremental (spec_hash, spirv_sha256) UNSAT proof cache for
 fast per-CL CI verification.
@@ -57,6 +57,59 @@ def _decode_literal_string(words: list[int], start: int) -> tuple[str, int]:
     return raw.decode("utf-8", errors="replace"), idx
 
 
+def _bv_popcount(x: z3.BitVecRef) -> z3.BitVecRef:
+    w = x.size()
+    acc = z3.BitVecVal(0, w)
+    for i in range(w):
+        acc = acc + z3.ZeroExt(w - 1, z3.Extract(i, i, x))
+    return acc
+
+
+def _bv_bitreverse(x: z3.BitVecRef) -> z3.BitVecRef:
+    w = x.size()
+    return z3.Concat(*[z3.Extract(i, i, x) for i in range(w)])
+
+
+def _bv_find_umsb(x: z3.BitVecRef) -> z3.BitVecRef:
+    w = x.size()
+    res = z3.BitVecVal(0xFFFFFFFF if w == 32 else (1 << w) - 1, w)
+    for i in range(w):
+        res = z3.If(z3.Extract(i, i, x) == z3.BitVecVal(1, 1), z3.BitVecVal(i, w), res)
+    return res
+
+
+def _bv_extract_field(base: z3.BitVecRef, offset: z3.BitVecRef, count: z3.BitVecRef, signed: bool) -> z3.BitVecRef:
+    w = base.size()
+    if z3.is_bv_value(offset) and z3.is_bv_value(count):
+        off = offset.as_long()
+        cnt = count.as_long()
+        if cnt == 0:
+            return z3.BitVecVal(0, w)
+        if cnt >= w and off == 0:
+            return base
+        hi = min(w - 1, off + cnt - 1)
+        lo = min(w - 1, off)
+        bits = z3.Extract(hi, lo, base)
+        ext = w - (hi - lo + 1)
+        if ext <= 0:
+            return bits
+        return z3.SignExt(ext, bits) if signed else z3.ZeroExt(ext, bits)
+
+    # General symbolic offset/count path matching SPIR-V OpBitField{S,U}Extract.
+    w_val = z3.BitVecVal(w, w)
+    zero = z3.BitVecVal(0, w)
+    one = z3.BitVecVal(1, w)
+    shifted = z3.LShR(base, offset)
+    mask = z3.If(z3.UGE(count, w_val), z3.BitVecVal((1 << w) - 1, w), (one << count) - one)
+    uval = shifted & mask
+    if not signed:
+        return z3.If(count == zero, zero, uval)
+    # Sign-extend from bit (count - 1).
+    sign_bit = (uval & (one << (count - one))) != zero
+    sign_fill = ~mask
+    return z3.If(count == zero, zero, z3.If(sign_bit, uval | sign_fill, uval))
+
+
 @dataclass
 class SpirvInsn:
     opcode: int
@@ -80,7 +133,7 @@ class SpirvType:
 @dataclass
 class LiftedResult:
     stores: dict[tuple[int, int, int], z3.ExprRef]
-    ssa: dict[int, z3.ExprRef]
+    ssa: dict[int, Any]
     spirv_sha256: str
     decoded_insns: int
 
@@ -143,8 +196,8 @@ class SpirvZ3Lifter:
         decorations: dict[int, dict[int, list[int]]] = {}
         ext_imports: dict[int, str] = {}
         ssa: dict[int, Any] = {}
-        var_info: dict[int, tuple[int, int]] = {}  # var_id -> (ptr_type_id, storage_class)
-        ptr_map: dict[int, tuple[str, Any]] = {}   # ptr_id -> ("buf", (set, binding, idx)) | ("func", var_id) | ("builtin", name)
+        var_info: dict[int, tuple[int, int]] = {}
+        ptr_map: dict[int, tuple[str, Any]] = {}
 
         if gid_x is None:
             gid_x = z3.BitVecVal(0, 32)
@@ -194,6 +247,8 @@ class SpirvZ3Lifter:
                         ssa[w[2]] = z3.fpBVToFP(z3.BitVecVal(w[3], 32), z3.Float32())
                     elif ty.width == 16:
                         ssa[w[2]] = z3.fpBVToFP(z3.BitVecVal(w[3] & 0xFFFF, 16), z3.Float16())
+            elif op == "OpConstantComposite":
+                ssa[w[2]] = tuple(ssa[cid] for cid in w[3:])
             elif op == "OpVariable" and func_start < 0:
                 var_id = w[2]
                 sc = w[3]
@@ -232,7 +287,6 @@ class SpirvZ3Lifter:
         if not blocks:
             raise ValueError("Function has no basic blocks")
 
-        # Path conditions for structured DAGs (OpSelectionMerge / OpBranchConditional / OpPhi).
         entry_label = blocks[0][0]
         block_cond: dict[int, z3.BoolRef] = {entry_label: z3.BoolVal(True)}
         edge_cond: dict[tuple[int, int], z3.BoolRef] = {}
@@ -242,12 +296,16 @@ class SpirvZ3Lifter:
         def _or_cond(cur: z3.BoolRef | None, add: z3.BoolRef) -> z3.BoolRef:
             return add if cur is None else z3.Or(cur, add)
 
-        def _as_bv32(expr: Any) -> z3.BitVecRef:
+        def _as_bv(expr: Any) -> z3.BitVecRef:
+            if isinstance(expr, tuple):
+                # Pack vector elements little-endian (lane 0 in LSBs).
+                elems = [_as_bv(e) for e in expr]
+                return z3.Concat(*reversed(elems))
             if z3.is_bv(expr):
                 return expr
             if z3.is_fp(expr):
                 return z3.fpToIEEEBV(expr)
-            raise TypeError(f"Expected BV/FP, got {type(expr)}")
+            raise TypeError(f"Expected BV/FP/tuple, got {type(expr)}")
 
         def _as_fp(expr: Any, width: int) -> z3.FPRef:
             if z3.is_fp(expr):
@@ -255,7 +313,26 @@ class SpirvZ3Lifter:
             sort = z3.Float32() if width == 32 else z3.Float16()
             return z3.fpBVToFP(expr, sort)
 
-        def _eval_glsl(op_name: str, res_ty: SpirvType, args: list[Any]) -> Any:
+        def _fp_sort(width: int) -> z3.FPSortRef:
+            if width == 32:
+                return z3.Float32()
+            if width == 16:
+                return z3.Float16()
+            if width == 64:
+                return z3.Float64()
+            raise ValueError(f"Unsupported float width {width}")
+
+        def _apply_unary(fn: Any, x: Any) -> Any:
+            if isinstance(x, tuple):
+                return tuple(fn(e) for e in x)
+            return fn(x)
+
+        def _apply_binary(fn: Any, x: Any, y: Any) -> Any:
+            if isinstance(x, tuple) and isinstance(y, tuple):
+                return tuple(fn(a, b) for a, b in zip(x, y))
+            return fn(x, y)
+
+        def _eval_glsl_scalar(op_name: str, res_ty: SpirvType, args: list[Any]) -> Any:
             if op_name == "FAbs":
                 return z3.fpAbs(args[0])
             if op_name == "Fma":
@@ -268,7 +345,7 @@ class SpirvZ3Lifter:
                 return z3.If(z3.fpIsNaN(a), b, z3.If(z3.fpIsNaN(b), a, z3.fpMax(a, b)))
             if op_name in ("FClamp", "NClamp"):
                 x, lo, hi = args[0], args[1], args[2]
-                return _eval_glsl("NMin", res_ty, [_eval_glsl("NMax", res_ty, [x, lo]), hi])
+                return _eval_glsl_scalar("NMin", res_ty, [_eval_glsl_scalar("NMax", res_ty, [x, lo]), hi])
             if op_name == "SMin":
                 return z3.If(args[0] < args[1], args[0], args[1])
             if op_name == "SMax":
@@ -283,7 +360,28 @@ class SpirvZ3Lifter:
             if op_name == "UClamp":
                 x, lo, hi = args[0], args[1], args[2]
                 return z3.If(z3.ULT(x, lo), lo, z3.If(z3.UGT(x, hi), hi, x))
+            if op_name == "FindUMsb":
+                return _bv_find_umsb(args[0])
+            if op_name == "RoundEven":
+                return z3.fpRoundToIntegral(z3.RNE(), args[0])
+            if op_name == "Floor":
+                return z3.fpRoundToIntegral(z3.RTN(), args[0])
+            if op_name == "Ceil":
+                return z3.fpRoundToIntegral(z3.RTP(), args[0])
+            if op_name == "Trunc":
+                return z3.fpRoundToIntegral(z3.RTZ(), args[0])
+            if op_name == "Sqrt":
+                return z3.fpSqrt(z3.RNE(), args[0])
             raise NotImplementedError(f"Unsupported GLSL.std.450 op: {op_name}")
+
+        def _eval_glsl(op_name: str, res_ty: SpirvType, args: list[Any]) -> Any:
+            if res_ty.kind == "vector" and isinstance(args[0], tuple):
+                elem_ty = types[res_ty.elem_type]
+                return tuple(
+                    _eval_glsl_scalar(op_name, elem_ty, [a[i] if isinstance(a, tuple) else a for a in args])
+                    for i in range(res_ty.count)
+                )
+            return _eval_glsl_scalar(op_name, res_ty, args)
 
         for label_id, insn_list in blocks:
             cond_here = block_cond.get(label_id, z3.BoolVal(True))
@@ -374,15 +472,75 @@ class SpirvZ3Lifter:
                     block_cond[f_lbl] = _or_cond(block_cond.get(f_lbl), fc)
                 elif op == "OpReturn":
                     continue
+                elif op == "OpCompositeConstruct":
+                    ssa[w[2]] = tuple(ssa[cid] for cid in w[3:])
+                elif op == "OpCompositeExtract":
+                    src = ssa[w[3]]
+                    idx = w[4]
+                    ssa[w[2]] = src[idx]
                 elif op == "OpBitcast":
                     res_ty = types[w[1]]
                     src = ssa[w[3]]
                     if res_ty.kind == "float":
-                        ssa[w[2]] = _as_fp(src, res_ty.width)
+                        ssa[w[2]] = _as_fp(_as_bv(src), res_ty.width)
                     elif res_ty.kind == "int":
-                        ssa[w[2]] = _as_bv32(src)
+                        ssa[w[2]] = _as_bv(src)
+                    elif res_ty.kind == "vector":
+                        elem_ty = types[res_ty.elem_type]
+                        bv = _as_bv(src)
+                        ew = elem_ty.width
+                        lanes = []
+                        for li in range(res_ty.count):
+                            piece = z3.Extract((li + 1) * ew - 1, li * ew, bv)
+                            lanes.append(_as_fp(piece, ew) if elem_ty.kind == "float" else piece)
+                        ssa[w[2]] = tuple(lanes)
                     else:
                         ssa[w[2]] = src
+                elif op == "OpUConvert":
+                    res_ty = types[w[1]]
+                    src = ssa[w[3]]
+                    sw = src.size()
+                    dw = res_ty.width
+                    if dw > sw:
+                        ssa[w[2]] = z3.ZeroExt(dw - sw, src)
+                    elif dw < sw:
+                        ssa[w[2]] = z3.Extract(dw - 1, 0, src)
+                    else:
+                        ssa[w[2]] = src
+                elif op == "OpSConvert":
+                    res_ty = types[w[1]]
+                    src = ssa[w[3]]
+                    sw = src.size()
+                    dw = res_ty.width
+                    if dw > sw:
+                        ssa[w[2]] = z3.SignExt(dw - sw, src)
+                    elif dw < sw:
+                        ssa[w[2]] = z3.Extract(dw - 1, 0, src)
+                    else:
+                        ssa[w[2]] = src
+                elif op == "OpConvertSToF":
+                    res_ty = types[w[1]]
+                    ssa[w[2]] = z3.fpSignedToFP(z3.RNE(), ssa[w[3]], _fp_sort(res_ty.width))
+                elif op == "OpConvertUToF":
+                    res_ty = types[w[1]]
+                    ssa[w[2]] = z3.fpUnsignedToFP(z3.RNE(), ssa[w[3]], _fp_sort(res_ty.width))
+                elif op == "OpConvertFToS":
+                    res_ty = types[w[1]]
+                    ssa[w[2]] = z3.fpToSBV(z3.RTZ(), ssa[w[3]], z3.BitVecSort(res_ty.width))
+                elif op == "OpConvertFToU":
+                    res_ty = types[w[1]]
+                    ssa[w[2]] = z3.fpToUBV(z3.RTZ(), ssa[w[3]], z3.BitVecSort(res_ty.width))
+                elif op == "OpFConvert":
+                    res_ty = types[w[1]]
+                    ssa[w[2]] = z3.fpFPToFP(z3.RNE(), ssa[w[3]], _fp_sort(res_ty.width))
+                elif op == "OpBitFieldUExtract":
+                    ssa[w[2]] = _bv_extract_field(ssa[w[3]], ssa[w[4]], ssa[w[5]], signed=False)
+                elif op == "OpBitFieldSExtract":
+                    ssa[w[2]] = _bv_extract_field(ssa[w[3]], ssa[w[4]], ssa[w[5]], signed=True)
+                elif op == "OpBitCount":
+                    ssa[w[2]] = _bv_popcount(ssa[w[3]])
+                elif op == "OpBitReverse":
+                    ssa[w[2]] = _bv_bitreverse(ssa[w[3]])
                 elif op == "OpIAdd":
                     ssa[w[2]] = ssa[w[3]] + ssa[w[4]]
                 elif op == "OpISub":
@@ -440,21 +598,47 @@ class SpirvZ3Lifter:
                 elif op == "OpLogicalNot":
                     ssa[w[2]] = z3.Not(ssa[w[3]])
                 elif op == "OpSelect":
-                    ssa[w[2]] = z3.If(ssa[w[3]], ssa[w[4]], ssa[w[5]])
+                    c_expr, t_expr, f_expr = ssa[w[3]], ssa[w[4]], ssa[w[5]]
+                    if isinstance(c_expr, tuple):
+                        ssa[w[2]] = tuple(z3.If(ci, ti, fi) for ci, ti, fi in zip(c_expr, t_expr, f_expr))
+                    elif isinstance(t_expr, tuple):
+                        ssa[w[2]] = tuple(z3.If(c_expr, ti, fi) for ti, fi in zip(t_expr, f_expr))
+                    else:
+                        ssa[w[2]] = z3.If(c_expr, t_expr, f_expr)
                 elif op == "OpFAdd":
-                    ssa[w[2]] = z3.fpAdd(z3.RNE(), ssa[w[3]], ssa[w[4]])
+                    ssa[w[2]] = _apply_binary(lambda a, b: z3.fpAdd(z3.RNE(), a, b), ssa[w[3]], ssa[w[4]])
                 elif op == "OpFSub":
-                    ssa[w[2]] = z3.fpSub(z3.RNE(), ssa[w[3]], ssa[w[4]])
+                    ssa[w[2]] = _apply_binary(lambda a, b: z3.fpSub(z3.RNE(), a, b), ssa[w[3]], ssa[w[4]])
                 elif op == "OpFMul":
-                    ssa[w[2]] = z3.fpMul(z3.RNE(), ssa[w[3]], ssa[w[4]])
+                    ssa[w[2]] = _apply_binary(lambda a, b: z3.fpMul(z3.RNE(), a, b), ssa[w[3]], ssa[w[4]])
                 elif op == "OpFDiv":
-                    ssa[w[2]] = z3.fpDiv(z3.RNE(), ssa[w[3]], ssa[w[4]])
+                    ssa[w[2]] = _apply_binary(lambda a, b: z3.fpDiv(z3.RNE(), a, b), ssa[w[3]], ssa[w[4]])
                 elif op == "OpFNegate":
-                    ssa[w[2]] = z3.fpNeg(ssa[w[3]])
+                    ssa[w[2]] = _apply_unary(z3.fpNeg, ssa[w[3]])
+                elif op == "OpFOrdEqual":
+                    ssa[w[2]] = _apply_binary(z3.fpEQ, ssa[w[3]], ssa[w[4]])
+                elif op == "OpFOrdNotEqual":
+                    ssa[w[2]] = _apply_binary(
+                        lambda a, b: z3.And(z3.Not(z3.fpIsNaN(a)), z3.Not(z3.fpIsNaN(b)), z3.Not(z3.fpEQ(a, b))),
+                        ssa[w[3]], ssa[w[4]],
+                    )
+                elif op == "OpFUnordNotEqual":
+                    ssa[w[2]] = _apply_binary(
+                        lambda a, b: z3.Or(z3.fpIsNaN(a), z3.fpIsNaN(b), z3.Not(z3.fpEQ(a, b))),
+                        ssa[w[3]], ssa[w[4]],
+                    )
+                elif op == "OpFOrdLessThan":
+                    ssa[w[2]] = _apply_binary(z3.fpLT, ssa[w[3]], ssa[w[4]])
+                elif op == "OpFOrdLessThanEqual":
+                    ssa[w[2]] = _apply_binary(z3.fpLEQ, ssa[w[3]], ssa[w[4]])
+                elif op == "OpFOrdGreaterThan":
+                    ssa[w[2]] = _apply_binary(z3.fpGT, ssa[w[3]], ssa[w[4]])
+                elif op == "OpFOrdGreaterThanEqual":
+                    ssa[w[2]] = _apply_binary(z3.fpGEQ, ssa[w[3]], ssa[w[4]])
                 elif op == "OpIsNan":
-                    ssa[w[2]] = z3.fpIsNaN(ssa[w[3]])
+                    ssa[w[2]] = _apply_unary(z3.fpIsNaN, ssa[w[3]])
                 elif op == "OpIsInf":
-                    ssa[w[2]] = z3.fpIsInf(ssa[w[3]])
+                    ssa[w[2]] = _apply_unary(z3.fpIsInf, ssa[w[3]])
                 elif op == "OpExtInst":
                     set_name = ext_imports.get(w[3], "")
                     if set_name != "GLSL.std.450":

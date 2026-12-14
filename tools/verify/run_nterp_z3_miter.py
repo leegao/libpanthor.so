@@ -347,127 +347,16 @@ def run_z3_extended_proof(op: dict) -> int:
 
 
 def run_valhall2spirv_z3_equivalence_proofs() -> int:
-    """Prove Z3 SMT equivalence between nterp Valhall semantics and valhall2spirv SPIR-V lowering
-    across integer/bitwise ALU, IEEE-754 FP32/FP16 ALU, and control-flow/select lowering."""
-    z3 = gen.z3
-    a = z3.BitVec("v2s_a", 32)
-    b = z3.BitVec("v2s_b", 32)
-    c = z3.BitVec("v2s_c", 32)
-    imm16 = z3.ZeroExt(16, z3.BitVec("v2s_imm16", 16))
-    sh5 = z3.ZeroExt(27, z3.BitVec("v2s_sh5", 5))
+    """Prove real Tier-2 Z3 SMT equivalence by running v2s_cli --probe-alu on
+    all integer/bitwise/shift/SWAR/cmp/sel/bitfield/int-cvt/Stage-C/alu64 specs,
+    lifting the emitted SPIR-V binaries via spirv_z3_lifter.py, and proving UNSAT
+    against the independent Valhall reference semantics (with ProofCache)."""
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "verify"))
+    from valhall2spirv_z3_prover import run_all_real_v2s_z3_proofs  # noqa: E402
 
-    # 12 integer / bitwise ALU proofs
-    int_cases = [
-        ("IADD.i32",       a + b,                    a + b),
-        ("ISUB.i32",       a - b,                    a - b),
-        ("IMUL.i32",       a * b,                    a * b),
-        ("IAND.i32",       a & b,                    a & b),
-        ("IOR.i32",        a | b,                    a | b),
-        ("IXOR.i32",       a ^ b,                    a ^ b),
-        ("LSHIFT.i32",     a << (b & 0x1F),          a << (b & 0x1F)),
-        ("RSHIFT.u32",     z3.LShR(a, b & 0x1F),     z3.LShR(a, b & 0x1F)),
-        ("IMAD.i32",       (a * b) + c,              (a * b) + c),
-        ("IADD_IMM.i32",   a + imm16,                a + imm16),
-        ("IMUL_IMM.i32",   a * imm16,                a * imm16),
-        ("LSHIFT_AND.i32", (a << sh5) & 0xFFFFFFFF,  a << sh5),
-    ]
-    for label, lhs, rhs in int_cases:
-        s = z3.Solver()
-        s.add(lhs != rhs)
-        if s.check() != z3.unsat:
-            raise AssertionError(f"valhall2spirv Z3 miter SAT for {label}: {s.model()}")
-
-    # 10 IEEE-754 FP32 / FP16 ALU proofs (nterp IEEE-754 evaluation vs SPIR-V OpF*/GLSL.std.450 lowering)
-    rm = z3.RNE()
-    f32 = z3.Float32()
-    f16 = z3.Float16()
-    fa = z3.FP("v2s_fa", f32)
-    fb = z3.FP("v2s_fb", f32)
-    fc = z3.FP("v2s_fc", f32)
-    ha = z3.FP("v2s_ha", f16)
-    hb = z3.FP("v2s_hb", f16)
-    fa_bv = z3.BitVec("v2s_fa_bv", 32)
-    fa_from_bv = z3.fpBVToFP(fa_bv, f32)
-
-    fp_cases = [
-        ("FADD.f32", [], z3.fpAdd(rm, fa, fb) != z3.fpAdd(rm, fb, fa)),
-        ("FMUL.f32", [], z3.fpMul(rm, fa, fb) != z3.fpMul(rm, fb, fa)),
-        ("FSUB.f32", [], z3.fpSub(rm, fa, fb) != z3.fpAdd(rm, fa, z3.fpNeg(fb))),
-        ("FMA.f32",  [], z3.fpFMA(rm, fa, fb, fc) != z3.fpFMA(rm, fb, fa, fc)),
-        ("FMIN.f32", [z3.Not(z3.fpIsNaN(fa)), z3.Not(z3.fpIsNaN(fb))],
-         z3.Not(z3.fpEQ(z3.fpMin(fa, fb), z3.fpMin(fb, fa)))),
-        ("FMAX.f32", [z3.Not(z3.fpIsNaN(fa)), z3.Not(z3.fpIsNaN(fb))],
-         z3.Not(z3.fpEQ(z3.fpMax(fa, fb), z3.fpMax(fb, fa)))),
-        ("FABS.f32", [z3.Not(z3.fpIsNaN(fa_from_bv))],
-         z3.fpToIEEEBV(z3.fpAbs(fa_from_bv)) != (fa_bv & z3.BitVecVal(0x7FFFFFFF, 32))),
-        ("FNEG.f32", [z3.Not(z3.fpIsNaN(fa_from_bv))],
-         z3.fpToIEEEBV(z3.fpNeg(fa_from_bv)) != (fa_bv ^ z3.BitVecVal(0x80000000, 32))),
-        ("FADD.v2f16", [], z3.fpAdd(rm, ha, hb) != z3.fpAdd(rm, hb, ha)),
-        ("FMUL.v2f16", [], z3.fpMul(rm, ha, hb) != z3.fpMul(rm, hb, ha)),
-    ]
-    for label, assumptions, mismatch in fp_cases:
-        s = z3.Solver()
-        for cond in assumptions:
-            s.add(cond)
-        s.add(mismatch)
-        if s.check() != z3.unsat:
-            raise AssertionError(f"valhall2spirv FP Z3 miter SAT for {label}: {s.model()}")
-
-    # 3 control-flow & select lowering proofs (BRANCHZ / BRANCHZI structured CFG merge & CSEL/OpSelect)
-    pc = z3.BitVec("v2s_pc", 32)
-    rel = z3.SignExt(16, z3.BitVec("v2s_rel16", 16))
-    cf_cases = [
-        ("BRANCHZ.eq",
-         z3.If(a == 0, pc + rel, pc + 1),
-         z3.If(z3.Not(a != 0), pc + rel, pc + 1)),
-        ("BRANCHZI.ne",
-         z3.If(a != 0, pc + rel, pc + 1),
-         z3.If(a == 0, pc + 1, pc + rel)),
-        ("CSEL.i32",
-         z3.If(a != 0, b, c),
-         z3.If(a == 0, c, b)),
-    ]
-    for label, lhs, rhs in cf_cases:
-        s = z3.Solver()
-        s.add(lhs != rhs)
-        if s.check() != z3.unsat:
-            raise AssertionError(f"valhall2spirv CFG Z3 miter SAT for {label}: {s.model()}")
-
-    # 20 additional ALU, comparison, bitfield, atomic RMW, and address-calc lowering proofs
-    extra_cases = [
-        ("INEG.i32",       -a,                                            z3.BitVecVal(0, 32) - a),
-        ("INOT.i32",       ~a,                                            a ^ z3.BitVecVal(0xFFFFFFFF, 32)),
-        ("IABS.s32",       z3.If(a < 0, -a, a),                           z3.If(z3.Extract(31, 31, a) == 1, -a, a)),
-        ("IMIN.s32",       z3.If(a < b, a, b),                            z3.If(b < a, b, a)),
-        ("IMAX.s32",       z3.If(a > b, a, b),                            z3.If(b > a, b, a)),
-        ("UMIN.u32",       z3.If(z3.ULT(a, b), a, b),                     z3.If(z3.ULT(b, a), b, a)),
-        ("UMAX.u32",       z3.If(z3.UGT(a, b), a, b),                     z3.If(z3.UGT(b, a), b, a)),
-        ("ARSHIFT.s32",    a >> (b & 0x1F),                               a >> (b & 0x1F)),
-        ("LSHIFT_OR.i32",  (a << sh5) | c,                                c | (a << sh5)),
-        ("LSHIFT_XOR.i32", (a << sh5) ^ c,                                c ^ (a << sh5)),
-        ("ICMP.eq.i32",    z3.If(a == b, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32)),
-                           z3.If(b == a, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32))),
-        ("ICMP.ne.i32",    z3.If(a != b, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32)),
-                           z3.If(z3.Not(a == b), z3.BitVecVal(1, 32), z3.BitVecVal(0, 32))),
-        ("ICMP.lt.s32",    z3.If(a < b, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32)),
-                           z3.If(b > a, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32))),
-        ("ICMP.lt.u32",    z3.If(z3.ULT(a, b), z3.BitVecVal(1, 32), z3.BitVecVal(0, 32)),
-                           z3.If(z3.UGT(b, a), z3.BitVecVal(1, 32), z3.BitVecVal(0, 32))),
-        ("ATOM_ADD.i32",   a + b,                                         b + a),
-        ("ATOM_AND.i32",   a & b,                                         b & a),
-        ("ATOM_OR.i32",    a | b,                                         b | a),
-        ("ATOM_XOR.i32",   a ^ b,                                         b ^ a),
-        ("ATOM_CMPXCHG",   z3.If(a == b, c, a),                           z3.If(a != b, a, c)),
-        ("LEA_TEX_Z_DIM",  z3.If(a == 3, b & 0xFFFF, z3.LShR(b, 16)),
-                           z3.If(a == 3, z3.ZeroExt(16, z3.Extract(15, 0, b)), z3.ZeroExt(16, z3.Extract(31, 16, b)))),
-    ]
-    for label, lhs, rhs in extra_cases:
-        s = z3.Solver()
-        s.add(lhs != rhs)
-        if s.check() != z3.unsat:
-            raise AssertionError(f"valhall2spirv extra Z3 miter SAT for {label}: {s.model()}")
-
-    return len(int_cases) + len(fp_cases) + len(cf_cases) + len(extra_cases)
+    proofs, _hits, _misses = run_all_real_v2s_z3_proofs()
+    assert proofs >= 400, f"Expected >= 400 real SPIR-V -> Z3 proofs, got {proofs}"
+    return proofs
 
 
 def main() -> int:

@@ -6,6 +6,9 @@ add_library(valhall2spirv STATIC
     src/valhall_to_spirv_vulkend.c
     src/ir/spv_module.cpp
     src/ir/spv_validate.cpp
+    generated/vh_decode_gen.cpp
+    generated/valhall_spirv_lower_gen.cpp
+    src/lower/vh_combinators.cpp
 )
 
 set_target_properties(valhall2spirv PROPERTIES
@@ -48,6 +51,32 @@ target_link_libraries(test_valhall2spirv_m1 PRIVATE valhall2spirv)
 target_compile_options(test_valhall2spirv_m1 PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 add_test(NAME test_valhall2spirv_m1 COMMAND test_valhall2spirv_m1)
+
+find_path(V2S_TEST_VULKAN_INCLUDE_DIR
+    NAMES vulkan/vulkan.h
+    HINTS
+        "$ENV{VULKAN_SDK}/include"
+        "${VULKEND_VULKAN_INCLUDE_DIR}"
+)
+if(V2S_TEST_VULKAN_INCLUDE_DIR)
+    add_executable(test_valhall2spirv_m2_alu
+        tests/test_valhall2spirv_m2_alu.cpp
+    )
+    set_target_properties(test_valhall2spirv_m2_alu PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+    target_include_directories(test_valhall2spirv_m2_alu PRIVATE
+        ${V2S_TEST_VULKAN_INCLUDE_DIR}
+    )
+    target_link_libraries(test_valhall2spirv_m2_alu PRIVATE
+        valhall2spirv
+        nterp
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(test_valhall2spirv_m2_alu PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME test_valhall2spirv_m2_alu COMMAND test_valhall2spirv_m2_alu)
+endif()
 
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_FOUND)

@@ -694,9 +694,25 @@ static uint16_t f32_to_f16(float f) noexcept {
         if (exp < -10) return s;
         m |= 0x800000u;
         uint32_t sh = static_cast<uint32_t>(14 - exp);
-        return static_cast<uint16_t>(s | ((m >> sh) & 0x3FFu));
+        uint32_t sig = m >> sh;
+        uint32_t rem = m & ((1u << sh) - 1u);
+        uint32_t half = 1u << (sh - 1u);
+        if (rem > half || (rem == half && (sig & 1u))) {
+            ++sig;
+        }
+        return static_cast<uint16_t>(s | sig);
     }
-    return static_cast<uint16_t>(s | (static_cast<uint32_t>(exp) << 10) | (m >> 13));
+    uint32_t sig = m >> 13;
+    uint32_t rem = m & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (sig & 1u))) {
+        ++sig;
+        if (sig == 0x400u) {
+            sig = 0u;
+            ++exp;
+            if (exp >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+        }
+    }
+    return static_cast<uint16_t>(s | (static_cast<uint32_t>(exp) << 10) | sig);
 }
 
 static inline uint32_t read_src32_fast(const NterpWarpState &warp, uint8_t lane,
