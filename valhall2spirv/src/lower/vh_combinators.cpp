@@ -630,12 +630,33 @@ SpvId VhLowerCtx::emit_clz32(SpvId val_u32) {
 }
 
 SpvId VhLowerCtx::emit_stage_c32(SpvId prev_u32, SpvId core_u32, uint8_t dest_kind, uint8_t dest_width) {
-    if (dest_kind == VH_DEST_FULL32 || dest_kind == VH_DEST_STAGING) {
+    if (dest_kind == VH_DEST_STAGING) {
         return core_u32;
     }
     const SpvId mask_lo = mod_.const_u32(0x0000FFFFu);
     const SpvId mask_hi = mod_.const_u32(0xFFFF0000u);
     const SpvId sh16 = mod_.const_u32(16u);
+
+    if (dest_kind == VH_DEST_FULL32) {
+        if (dest_width == 3u) {
+            return core_u32;
+        }
+        // Mirror nterp_stage_c_write32: FULL32 with dest_width 0/1/2 narrows f32 -> fp16 into h01/h0/h1.
+        const SpvId hu = mod_.emit_bitwise_and(t_u32_, emit_f32_bits_to_f16_bits(core_u32), mask_lo);
+        if (dest_width == 0u) {
+            return mod_.emit_bitwise_or(t_u32_, hu, mod_.emit_shift_left_logical(t_u32_, hu, sh16));
+        }
+        if (dest_width == 1u) {
+            return mod_.emit_bitwise_or(t_u32_, mod_.emit_bitwise_and(t_u32_, prev_u32, mask_hi), hu);
+        }
+        if (dest_width == 2u) {
+            return mod_.emit_bitwise_or(
+                t_u32_,
+                mod_.emit_bitwise_and(t_u32_, prev_u32, mask_lo),
+                mod_.emit_shift_left_logical(t_u32_, hu, sh16));
+        }
+        return core_u32;
+    }
 
     if (dest_kind == VH_DEST_PACKED_V2_MASK) {
         if (dest_width == 1u) {

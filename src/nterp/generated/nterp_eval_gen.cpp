@@ -1096,8 +1096,8 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         case NTERP_EOP_LSHIFT_OR:
         case NTERP_EOP_LSHIFT_AND:
         case NTERP_EOP_LSHIFT_XOR: {
-            uint32_t shv = is_v4 ? alu_lshift_v4i8(s0, s1, true)
-                                 : (is_v2 ? alu_lshift_v2i16(s0, s1, true) : (s0 << (s1 & 0x1Fu)));
+            uint32_t shv = is_v4 ? alu_lshift_v4i8(s0, s1, false)
+                                 : (is_v2 ? alu_lshift_v2i16(s0, s1, false) : alu_lshift_i32(s0, s1 & 0xFFu, false));
             if (rule.op == NTERP_EOP_LSHIFT_AND) res = shv & c2;
             else if (rule.op == NTERP_EOP_LSHIFT_XOR) res = shv ^ c2;
             else res = shv | c2;
@@ -1108,14 +1108,14 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         case NTERP_EOP_RSHIFT_OR:
         case NTERP_EOP_RSHIFT_AND:
         case NTERP_EOP_RSHIFT_XOR: {
-            uint32_t sh = s1 & 0x1Fu;
-            uint32_t shv = is_v4 ? alu_rshift_v4i8(s0, s1, true)
-                                 : (is_v2 ? alu_rshift_v2i16(s0, s1, true)
-                                          : (is_signed ? static_cast<uint32_t>(static_cast<int32_t>(s0) >> sh) : (s0 >> sh)));
+            uint32_t shv = is_v4 ? alu_rshift_v4i8(s0, s1, false)
+                                 : (is_v2 ? alu_rshift_v2i16(s0, s1, false)
+                                          : (is_signed ? alu_arshift_i32(s0, s1 & 0xFFu, false)
+                                                       : alu_rshift_i32(s0, s1 & 0xFFu, false)));
             if (rule.op == NTERP_EOP_RSHIFT_AND) res = shv & c2;
             else if (rule.op == NTERP_EOP_RSHIFT_XOR) res = shv ^ c2;
             else if (rule.op == NTERP_EOP_RSHIFT_OR) res = shv | c2;
-            else res = (is_v4 || is_v2) ? shv : alu_rshift_i32(s0, s1, true);
+            else res = shv;
             if (not_res) res = ~res;
             break;
         }
@@ -1123,8 +1123,8 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         case NTERP_EOP_ARSHIFT_OR:
         case NTERP_EOP_ARSHIFT_AND:
         case NTERP_EOP_ARSHIFT_XOR: {
-            uint32_t shv = is_v4 ? alu_arshift_v4i8(s0, s1, true)
-                                 : (is_v2 ? alu_arshift_v2i16(s0, s1, true) : alu_arshift_i32(s0, s1, true));
+            uint32_t shv = is_v4 ? alu_arshift_v4i8(s0, s1, false)
+                                 : (is_v2 ? alu_arshift_v2i16(s0, s1, false) : alu_arshift_i32(s0, s1 & 0xFFu, false));
             if (rule.op == NTERP_EOP_ARSHIFT_AND) res = shv & c2;
             else if (rule.op == NTERP_EOP_ARSHIFT_XOR) res = shv ^ c2;
             else if (rule.op == NTERP_EOP_ARSHIFT_OR) res = shv | c2;

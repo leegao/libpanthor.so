@@ -8,6 +8,12 @@ namespace v2s {
 
 namespace {
 
+// In Valhall ISA, source encodings 0x00..0x3F are GPRs r0..r63 (keep) and
+// 0x40..0x7F are GPRs r0..r63 with the register-discard bit (^rN, bit 6) set.
+// Liveness must treat both ranges as reading GPR (enc & 0x3F).
+inline bool is_gpr_src(uint8_t enc) noexcept { return enc < 0x80u; }
+inline uint8_t gpr_src_idx(uint8_t enc) noexcept { return static_cast<uint8_t>(enc & 0x3Fu); }
+
 void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noexcept {
     reads = 0ULL;
     writes = 0ULL;
@@ -17,16 +23,16 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
     const VhLowerRule &rule = kVhLowerRules[insn.opcode];
 
     if (rule.op == VH_LOP_BRANCH) {
-        if (insn.src[0] < 64u) {
-            reads |= (1ULL << insn.src[0]);
+        if (is_gpr_src(insn.src[0])) {
+            reads |= (1ULL << gpr_src_idx(insn.src[0]));
         }
         return;
     }
 
     if (rule.dispatch == VH_LDISP_MEM) {
         if (rule.op == VH_LOP_LEA_BUF) {
-            if (insn.num_srcs >= 1u && insn.src[0] < 64u) {
-                reads |= (1ULL << insn.src[0]);
+            if (insn.num_srcs >= 1u && is_gpr_src(insn.src[0])) {
+                reads |= (1ULL << gpr_src_idx(insn.src[0]));
             }
             const uint8_t dst = (insn.dst < 64u) ? insn.dst
                                                  : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -39,9 +45,10 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
         if (rule.op == VH_LOP_LOAD || rule.op == VH_LOP_STORE) {
             const uint32_t xfer = rule.mem_bytes ? static_cast<uint32_t>(rule.mem_bytes) : 4u;
             const uint32_t nregs = (xfer + 3u) / 4u;
-            if (insn.num_srcs >= 1u && insn.src[0] < 64u) {
-                reads |= (1ULL << insn.src[0]);
-                if (insn.src[0] + 1u < 64u) reads |= (1ULL << (insn.src[0] + 1u));
+            if (insn.num_srcs >= 1u && is_gpr_src(insn.src[0])) {
+                const uint8_t r0 = gpr_src_idx(insn.src[0]);
+                reads |= (1ULL << r0);
+                if (r0 + 1u < 64u) reads |= (1ULL << (r0 + 1u));
             }
             const uint8_t sr = (insn.dst < 64u) ? insn.dst
                                                 : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -56,7 +63,7 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
             rule.op == VH_LOP_LD_CVT || rule.op == VH_LOP_ST_CVT ||
             rule.op == VH_LOP_LD_PKA || rule.op == VH_LOP_LEA_PKA) {
             for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
-                if (insn.src[i] < 64u) reads |= (1ULL << insn.src[i]);
+                if (is_gpr_src(insn.src[i])) reads |= (1ULL << gpr_src_idx(insn.src[i]));
             }
             const uint8_t sr = (insn.dst < 64u) ? insn.dst
                                                 : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -66,19 +73,20 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
                 if (rule.op == VH_LOP_ST_CVT) reads |= (1ULL << (sr + r));
                 else writes |= (1ULL << (sr + r));
             }
+            return;
         }
-        return;
     }
 
     if (rule.dispatch == VH_LDISP_TEX) {
         for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
-            if (insn.src[i] < 64u) {
-                reads |= (1ULL << insn.src[i]);
-                if (i == 0u && insn.src[i] + 1u < 64u) reads |= (1ULL << (insn.src[i] + 1u));
+            if (is_gpr_src(insn.src[i])) {
+                const uint8_t r = gpr_src_idx(insn.src[i]);
+                reads |= (1ULL << r);
+                if (i == 0u && r + 1u < 64u) reads |= (1ULL << (r + 1u));
             }
         }
         const uint32_t iclass = static_cast<uint32_t>((insn.raw >> 52) & 0x1Fu);
-        const bool is_var_tex = (iclass == 0x13u);
+        const bool is_var_tex = (iclass == 0x16u || iclass == 0x17u);
         const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
         const uint8_t sr_out = is_var_tex ? sr_in : static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
         if (!is_var_tex) {
@@ -94,7 +102,7 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
 
     if (rule.dispatch == VH_LDISP_GFX) {
         for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
-            if (insn.src[i] < 64u) reads |= (1ULL << insn.src[i]);
+            if (is_gpr_src(insn.src[i])) reads |= (1ULL << gpr_src_idx(insn.src[i]));
         }
         const uint8_t sr = (insn.dst < 64u) ? insn.dst
                                             : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -111,8 +119,8 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
 
     if (rule.dispatch == VH_LDISP_RT_GEOM) {
         const uint8_t sr = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-        const uint8_t s0 = (insn.num_srcs >= 1u && insn.src[0] < 64u) ? insn.src[0] : 0u;
-        const uint8_t s1 = (insn.num_srcs >= 2u && insn.src[1] < 64u) ? insn.src[1] : 4u;
+        const uint8_t s0 = (insn.num_srcs >= 1u && is_gpr_src(insn.src[0])) ? gpr_src_idx(insn.src[0]) : 0u;
+        const uint8_t s1 = (insn.num_srcs >= 2u && is_gpr_src(insn.src[1])) ? gpr_src_idx(insn.src[1]) : 4u;
         if (rule.op == VH_LOP_RT_RAY_BOX || rule.op == VH_LOP_RT_RAY_TRI || rule.op == VH_LOP_RT_RAY_TRI_CO) {
             for (uint32_t r = 0u; r < 6u && sr + r < 64u; ++r) reads |= (1ULL << (sr + r));
             if (rule.op == VH_LOP_RT_RAY_BOX) {
@@ -133,7 +141,7 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
 
     if (rule.dispatch == VH_LDISP_SUBGROUP) {
         for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
-            if (insn.src[i] < 64u) reads |= (1ULL << insn.src[i]);
+            if (is_gpr_src(insn.src[i])) reads |= (1ULL << gpr_src_idx(insn.src[i]));
         }
         const uint8_t dst = (insn.dst < 64u) ? insn.dst
                                              : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -143,16 +151,17 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
 
     if (rule.dispatch == VH_LDISP_CF && rule.op == VH_LOP_DISCARD) {
         for (uint8_t i = 0u; i < insn.num_srcs && i < 2u; ++i) {
-            if (insn.src[i] < 64u) reads |= (1ULL << insn.src[i]);
+            if (is_gpr_src(insn.src[i])) reads |= (1ULL << gpr_src_idx(insn.src[i]));
         }
         return;
     }
 
     if (rule.dispatch == VH_LDISP_ATOMIC) {
         const bool is_i64 = (rule.mem_bytes >= 8u);
-        if (insn.num_srcs >= 1u && insn.src[0] < 64u) {
-            reads |= (1ULL << insn.src[0]);
-            if (insn.src[0] + 1u < 64u) reads |= (1ULL << (insn.src[0] + 1u));
+        if (insn.num_srcs >= 1u && is_gpr_src(insn.src[0])) {
+            const uint8_t r0 = gpr_src_idx(insn.src[0]);
+            reads |= (1ULL << r0);
+            if (r0 + 1u < 64u) reads |= (1ULL << (r0 + 1u));
         }
         const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
         const uint8_t sr_out = static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
@@ -178,21 +187,23 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
     const bool is_alu64 = (rule.dispatch == VH_LDISP_ALU64);
     for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
         const uint8_t s = insn.src[i];
-        if (s < 64u) {
-            reads |= (1ULL << s);
-            if (is_alu64 && s + 1u < 64u) {
+        if (is_gpr_src(s)) {
+            const uint8_t r = gpr_src_idx(s);
+            reads |= (1ULL << r);
+            if (is_alu64 && r + 1u < 64u) {
                 if (i == 0u || rule.swz != VH_SWZ_INT_WIDEN) {
-                    reads |= (1ULL << (s + 1u));
+                    reads |= (1ULL << (r + 1u));
                 }
             }
         }
     }
 
-    // DDK RSCALE instructions encode their 3rd source (scale exponent) in bits [31:24].
-    if (rule.op == VH_LOP_FMUL_RSCALE || rule.op == VH_LOP_FMA_RSCALE || rule.op == VH_LOP_FADD_RSCALE) {
+    // DDK RSCALE and CSEL instructions encode an extra GPR source in bits [31:24].
+    if (rule.op == VH_LOP_FMUL_RSCALE || rule.op == VH_LOP_FMA_RSCALE ||
+        rule.op == VH_LOP_FADD_RSCALE || rule.op == VH_LOP_CSEL) {
         const uint8_t s3 = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
-        if (s3 < 64u) {
-            reads |= (1ULL << s3);
+        if (is_gpr_src(s3)) {
+            reads |= (1ULL << gpr_src_idx(s3));
         }
     }
 
@@ -202,7 +213,9 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
             writes |= (1ULL << dst);
             if (meta.dest_kind == VH_DEST_FULL64 && dst + 1u < 64u) {
                 writes |= (1ULL << (dst + 1u));
-            } else if (meta.dest_kind == VH_DEST_PACKED_V2_MASK || meta.dest_kind == VH_DEST_SCALAR_H1) {
+            } else if (meta.dest_kind == VH_DEST_PACKED_V2_MASK || meta.dest_kind == VH_DEST_SCALAR_H1 ||
+                       (meta.dest_kind == VH_DEST_FULL32 && meta.dest_width_w > 0u && insn.dest_width != 3u &&
+                        rule.dw_policy != VH_DWPOL_FORCE_FULL32)) {
                 // Stage C reads previous dst to preserve the unmodified 16-bit half.
                 reads |= (1ULL << dst);
             }

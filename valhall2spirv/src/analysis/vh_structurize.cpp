@@ -88,7 +88,7 @@ SpvId emit_branch_cond_bool(VhLowerCtx &ctx, const VhBranchCond &cond) {
  * registered lowering entry (ALU32/ALU64/MEM/ATOMIC/SYNC/SUBGROUP/TEX/GFX/NOP).
  * Returns ErrUnsupportedOp on any unimplemented opcode so callers fall back cleanly.
  */
-VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhShaderStage stage, bool strict_compute_gfx, VhCfgDiag *out_diag) {
+VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhShaderStage stage, bool strict_compute_gfx, bool allow_mem_ops, VhCfgDiag *out_diag) {
     for (const auto &bb : cfg.blocks) {
         const uint32_t body_end = bb.term_is_branch_insn ? (bb.end_pc - 1u) : bb.end_pc;
         for (uint32_t pc = bb.start_pc; pc < body_end; ++pc) {
@@ -105,6 +105,15 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhShaderStage stage, bool s
                 char buf[128];
                 std::snprintf(buf, sizeof(buf),
                               "gfx/attribute opcode '%s.%s' (id=%u) unsupported in compute stage at PC %u",
+                              kVhOpMeta[insn.opcode].name, kVhOpMeta[insn.opcode].variant,
+                              static_cast<unsigned>(insn.opcode), pc);
+                set_diag(out_diag, pc, insn.opcode, buf);
+                return VhCfgStatus::ErrUnsupportedOp;
+            }
+            if (!allow_mem_ops && vh_is_supported_mem_atomic_sync(insn)) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "memory/atomic/sync opcode '%s.%s' (id=%u) requires ComputeRuntime or graphics ABI at PC %u",
                               kVhOpMeta[insn.opcode].name, kVhOpMeta[insn.opcode].variant,
                               static_cast<unsigned>(insn.opcode), pc);
                 set_diag(out_diag, pc, insn.opcode, buf);
@@ -914,7 +923,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         return p1;
     }
     const bool strict_compute_gfx = (opts.abi_mode != VhComputeAbiMode::ProbeTest && opts.enable_bda_xlate_hook);
-    const VhCfgStatus op_st = validate_supported_ops(primary_cfg, opts.stage, strict_compute_gfx, out_diag);
+    const bool allow_mem_ops = (opts.stage != VhShaderStage::Compute) || (opts.abi_mode != VhComputeAbiMode::ProbeTest);
+    const VhCfgStatus op_st = validate_supported_ops(primary_cfg, opts.stage, strict_compute_gfx, allow_mem_ops, out_diag);
     if (op_st != VhCfgStatus::Ok) {
         return op_st;
     }
@@ -927,7 +937,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         if (p1s != VhCfgStatus::Ok) {
             return p1s;
         }
-        const VhCfgStatus op_sts = validate_supported_ops(secondary_cfg, opts.stage, strict_compute_gfx, out_diag);
+        const VhCfgStatus op_sts = validate_supported_ops(secondary_cfg, opts.stage, strict_compute_gfx, allow_mem_ops, out_diag);
         if (op_sts != VhCfgStatus::Ok) {
             return op_sts;
         }

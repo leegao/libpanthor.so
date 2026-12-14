@@ -36,7 +36,7 @@ bool VhRtGeomLower::lower_rt_ray_box(VhLowerCtx &ctx, const VhInsn &insn) {
     const SpvTypeId t_bool = ctx.t_bool();
 
     const uint8_t sr = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-    const uint8_t s0 = (insn.num_srcs >= 1u && insn.src[0] < 64u) ? insn.src[0] : 0u;
+    const uint8_t s0 = (insn.num_srcs >= 1u && insn.src[0] < 0x80u) ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0u;
 
     const SpvId ox = read_f32_reg(ctx, sr);
     const SpvId oy = read_f32_reg(ctx, static_cast<uint8_t>(sr + 1u));
@@ -99,8 +99,8 @@ bool VhRtGeomLower::lower_rt_ray_tri(VhLowerCtx &ctx, const VhInsn &insn, bool c
     const SpvTypeId t_bool = ctx.t_bool();
 
     const uint8_t sr = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-    const uint8_t s0 = (insn.num_srcs >= 1u && insn.src[0] < 64u) ? insn.src[0] : 0u;
-    const uint8_t s1 = (insn.num_srcs >= 2u && insn.src[1] < 64u) ? insn.src[1] : 4u;
+    const uint8_t s0 = (insn.num_srcs >= 1u && insn.src[0] < 0x80u) ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0u;
+    const uint8_t s1 = (insn.num_srcs >= 2u && insn.src[1] < 0x80u) ? static_cast<uint8_t>(insn.src[1] & 0x3Fu) : 4u;
 
     const SpvId ox = read_f32_reg(ctx, sr);
     const SpvId oy = read_f32_reg(ctx, static_cast<uint8_t>(sr + 1u));
@@ -188,7 +188,7 @@ bool VhRtGeomLower::lower_viewport_transform(VhLowerCtx &ctx,
     //   VIEWPORT_TRANSFORM_W1:   w = 1.0 (inv_w = 1.0)
     //   VIEWPORT_TRANSFORM_Z0W1: z = 0.0, w = 1.0
     const SpvTypeId t_f32 = ctx.t_f32();
-    const uint8_t s0 = (insn.num_srcs >= 1u && insn.src[0] < 64u) ? insn.src[0] : 0u;
+    const uint8_t s0 = (insn.num_srcs >= 1u && insn.src[0] < 0x80u) ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0u;
     const uint8_t dst = (insn.dst < 64u) ? insn.dst : s0;
 
     const SpvId x = read_f32_reg(ctx, s0);

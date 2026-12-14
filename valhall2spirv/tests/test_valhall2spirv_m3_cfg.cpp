@@ -892,6 +892,8 @@ int run_batch_lockstep(const char *path) {
     uint32_t executed_vk = 0u;
     uint32_t reducible_cnt = 0u;
     uint32_t irred_cnt = 0u;
+    uint32_t corpus_ok = 0u;
+    uint32_t corpus_rejected = 0u;
 
     while (true) {
         uint32_t hdr32[2] = {};
@@ -916,13 +918,22 @@ int run_batch_lockstep(const char *path) {
 
         const bool do_val = (tail32[1] & 1u) != 0u;
         const bool do_vk = (tail32[1] & 2u) != 0u;
+        const bool allow_clean_reject = (tail32[1] & 4u) != 0u;
+        uint8_t gpu_arch = static_cast<uint8_t>((tail32[1] >> 8) & 0xFFu);
+        if (gpu_arch == 0u) gpu_arch = 11u;
 
         v2s::VhCfgTranslateOptions opts{};
-        opts.gpu_arch = 11u;
+        opts.gpu_arch = gpu_arch;
         opts.spd_preload_mask = masks[0];
         opts.output_reg_mask = masks[1];
         opts.fuzzer_trip_guard = tail32[0];
         opts.validate_spirv = do_val;
+        if (allow_clean_reject) {
+            opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+            opts.srt_ssbo_count = 4u;
+            opts.wls_size_bytes = 4096u;
+            opts.tls_size_bytes = 4096u;
+        }
 
         std::vector<uint32_t> spv;
         v2s::VhCfgTranslateStats stats{};
@@ -930,10 +941,19 @@ int run_batch_lockstep(const char *path) {
         const v2s::VhCfgStatus st = v2s::vh_translate_compute_cfg(
             words.data(), words.size(), opts, spv, &stats, &diag);
         if (st != v2s::VhCfgStatus::Ok) {
+            if (allow_clean_reject &&
+                (st == v2s::VhCfgStatus::ErrIllegalEncoding ||
+                 st == v2s::VhCfgStatus::ErrUnsupportedOp ||
+                 st == v2s::VhCfgStatus::ErrLimitExceeded)) {
+                ++corpus_rejected;
+                ++total;
+                continue;
+            }
             std::fprintf(stderr, "FAIL_CASE=%u REASON=translate_or_val status=%u pc=%u msg=%s\n",
                          total, static_cast<unsigned>(st), diag.fault_pc, diag.message.c_str());
             return 1;
         }
+        if (allow_clean_reject) ++corpus_ok;
         if (do_val) ++validated;
         if (stats.num_irreducible_fallbacks > 0u) ++irred_cnt;
         else ++reducible_cnt;
@@ -944,7 +964,7 @@ int run_batch_lockstep(const char *path) {
                 runner_ready = true;
             }
             const uint32_t out_cnt = static_cast<uint32_t>(__builtin_popcountll(opts.output_reg_mask));
-            const auto expected = run_nterp_program(words, 11u, init_regs, opts.spd_preload_mask, opts.output_reg_mask);
+            const auto expected = run_nterp_program(words, gpu_arch, init_regs, opts.spd_preload_mask, opts.output_reg_mask);
             const auto actual = runner.run_compute(spv, init_regs, out_cnt);
             if (expected != actual) {
                 std::fprintf(stderr, "FAIL_CASE=%u REASON=lockstep_diff\n", total);
@@ -961,12 +981,116 @@ int run_batch_lockstep(const char *path) {
         ++total;
     }
 
-    std::printf("BATCH_OK total=%u validated=%u executed_vk=%u reducible=%u irreducible=%u\n",
-                total, validated, executed_vk, reducible_cnt, irred_cnt);
+    std::printf("BATCH_OK total=%u validated=%u executed_vk=%u reducible=%u irreducible=%u corpus_ok=%u corpus_rejected=%u\n",
+                total, validated, executed_vk, reducible_cnt, irred_cnt, corpus_ok, corpus_rejected);
     return 0;
 }
 
 }  // namespace
+
+
+void test_v72_fuzzer_regressions(LavapipeComputeRunner &runner) {
+    // Regression 1 (v72 fuzzer Shard 1 #3): RSHIFT_AND.v4i8 saturating shift parity
+    // between src/nterp and valhall2spirv when shift amount >= lane width (8 bits).
+    {
+        const std::vector<uint64_t> words = {
+            0x001fc09000000400ULL,
+            0x00a24500000a0205ULL,
+            0x00b543290205c005ULL,
+            0x00b6830040030501ULL, // RSHIFT_AND.v4i8.h1 with out-of-range lane shifts
+            0x001fc010000002c0ULL,
+            0x0101c30000000100ULL,
+            0x00b4c5095100c002ULL,
+            0x00b5453b02060301ULL,
+            0x7910c4fffffea7c0ULL,
+        };
+        const std::vector<uint32_t> init = {
+            65536u, 2487209310u, 1487566069u, 2504513534u,
+            64746769u, 3417051881u, 1818261773u
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.spd_preload_mask = 0x7FULL;
+        opts.output_reg_mask = 0x7FULL;
+        opts.validate_spirv = true;
+        std::vector<uint32_t> spv;
+        CHECK(v2s::vh_translate_compute_cfg(words.data(), words.size(), opts, spv) == v2s::VhCfgStatus::Ok);
+        const auto expected = run_nterp_program(words, 11u, init, opts.spd_preload_mask, opts.output_reg_mask);
+        const auto actual = runner.run_compute(spv, init, 7u);
+        CHECK(expected == actual);
+    }
+
+    // Regression 2 (v72 fuzzer Shard 0 #43): Stage C VH_DEST_FULL32 f32 -> f16 narrowing
+    // (dest_width = 1/2 -> h0/h1) preserving untouched halfword + liveness.
+    {
+        // FABS.f32.h1 r5, r0 (r0 = -2.5f = 0xc0200000 -> +2.5f -> f16 0x4100 in h1, preserve r5.h0 = 0x43d1)
+        const std::vector<uint64_t> words = {
+            0x78a485900000c000ULL, // FABS.f32.h1 r5, r0, flow=END
+        };
+        const std::vector<uint32_t> init = {
+            0xc0200000u, 0u, 0u, 0u, 0u, 0x4ae743d1u
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.spd_preload_mask = 0x3FULL;
+        opts.output_reg_mask = 0x3FULL;
+        opts.validate_spirv = true;
+        std::vector<uint32_t> spv;
+        CHECK(v2s::vh_translate_compute_cfg(words.data(), words.size(), opts, spv) == v2s::VhCfgStatus::Ok);
+        const auto expected = run_nterp_program(words, 11u, init, opts.spd_preload_mask, opts.output_reg_mask);
+        const auto actual = runner.run_compute(spv, init, 6u);
+        CHECK(expected == actual);
+        CHECK(actual[5] == 0x410043d1u);
+    }
+
+    // Regression 3 (v72 fuzzer Shard 0 #21813 & Shard 1 #3284, ddmin-minimized):
+    // Valhall register-discard bit (^rN, 0x40..0x7F) on CSEL.s32 src3 in vh_liveness.cpp.
+    {
+        const std::vector<uint64_t> words1 = { 0x7958440344030202ULL };
+        const std::vector<uint32_t> init1 = {
+            0x83c643a1u, 0x1a06b743u, 0x452b3b92u, 0xffffffffu,
+            0x851dbe80u, 0x740a1330u, 0x8d76bb30u
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.spd_preload_mask = 0x7FULL;
+        opts.output_reg_mask = 0x7FULL;
+        opts.validate_spirv = true;
+        std::vector<uint32_t> spv;
+        CHECK(v2s::vh_translate_compute_cfg(words1.data(), words1.size(), opts, spv) == v2s::VhCfgStatus::Ok);
+        const auto expected = run_nterp_program(words1, 11u, init1, opts.spd_preload_mask, opts.output_reg_mask);
+        const auto actual = runner.run_compute(spv, init1, 7u);
+        CHECK(expected == actual);
+        CHECK(actual[4] == 0x851dbe80u);
+
+        const std::vector<uint64_t> words2 = { 0x7958850445020102ULL };
+        const std::vector<uint32_t> init2 = {
+            0x1u, 0xa01e9c24u, 0xcd55f85cu, 0x28703c44u,
+            0x3e504028u, 0xfbcf88f5u, 0xfe806fdau
+        };
+        spv.clear();
+        CHECK(v2s::vh_translate_compute_cfg(words2.data(), words2.size(), opts, spv) == v2s::VhCfgStatus::Ok);
+        const auto exp2 = run_nterp_program(words2, 11u, init2, opts.spd_preload_mask, opts.output_reg_mask);
+        const auto act2 = runner.run_compute(spv, init2, 7u);
+        CHECK(exp2 == act2);
+        CHECK(act2[5] == 0xfbcf88f5u);
+    }
+
+    // Regression 4 (v72 fuzzer Shard 0 #2): ProbeTest ABI must reject memory ops
+    // with ErrUnsupportedOp (never ErrInternal).
+    {
+        const std::vector<uint64_t> words = { 0x78617d0258008000ULL };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 10u;
+        opts.abi_mode = v2s::VhComputeAbiMode::ProbeTest;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        const auto st = v2s::vh_translate_compute_cfg(words.data(), words.size(), opts, spv, nullptr, &diag);
+        CHECK(st == v2s::VhCfgStatus::ErrUnsupportedOp);
+    }
+
+    std::printf("[PASS] test_v72_fuzzer_regressions (4 shrunk fuzzer bugs verified)\n");
+}
 
 int main(int argc, char **argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--batch-lockstep") {
@@ -982,6 +1106,7 @@ int main(int argc, char **argv) {
     test_reducible_diamonds_and_cmp(runner);
     test_loops_nested_break_continue_and_early_end(runner);
     test_irreducible_two_entry_loop(runner);
+    test_v72_fuzzer_regressions(runner);
 
     std::printf("[ALL PASS] test_valhall2spirv_m3_cfg\n");
     return 0;
