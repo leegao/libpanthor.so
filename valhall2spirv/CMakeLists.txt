@@ -161,6 +161,27 @@ if(V2S_TEST_VULKAN_INCLUDE_DIR)
     )
     target_compile_options(test_valhall2spirv_m6_cutover PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME test_valhall2spirv_m6_cutover COMMAND test_valhall2spirv_m6_cutover)
+
+    add_executable(test_valhall2spirv_v71_audit
+        tests/test_valhall2spirv_v71_audit.cpp
+        $<TARGET_OBJECTS:nterp_csf_bridge_obj>
+    )
+    set_target_properties(test_valhall2spirv_v71_audit PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+    target_include_directories(test_valhall2spirv_v71_audit PRIVATE
+        ${V2S_TEST_VULKAN_INCLUDE_DIR}
+    )
+    target_link_libraries(test_valhall2spirv_v71_audit PRIVATE
+        valhall2spirv
+        nterp
+        vulkend
+        panthor_host_runtime
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(test_valhall2spirv_v71_audit PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME test_valhall2spirv_v71_audit COMMAND test_valhall2spirv_v71_audit)
 endif()
 
 find_package(Python3 COMPONENTS Interpreter QUIET)

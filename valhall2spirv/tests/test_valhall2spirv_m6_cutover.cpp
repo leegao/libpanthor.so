@@ -599,6 +599,7 @@ void test_translation_latency_benchmarks() {
         v2s::VhCfgTranslateOptions opts{};
         opts.gpu_arch = 11u;
         opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.validate_spirv = false;  // Benchmark pure translation latency, not out-of-process spirv-val.
         std::vector<uint32_t> spv;
 
         constexpr int kRuns = 25;

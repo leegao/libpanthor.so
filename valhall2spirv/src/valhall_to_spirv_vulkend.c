@@ -8,15 +8,7 @@
 extern int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req,
                                          vulkend_spirv_output_t *out);
 
-extern uint64_t vh_shader_cache_make_key(uint32_t stage,
-                                         uint32_t gpu_arch,
-                                         const uint8_t *code,
-                                         size_t code_bytes,
-                                         const uint8_t *secondary_code,
-                                         size_t secondary_bytes,
-                                         uint32_t layout_hash);
-extern int vh_shader_cache_lookup(uint64_t key, uint32_t **out_words, size_t *out_word_count);
-extern void vh_shader_cache_store(uint64_t key, const uint32_t *words, size_t word_count);
+#include "cache/vh_shader_cache.h"
 
 static valhall_to_spirv_translate_fn g_custom_backend = NULL;
 
@@ -94,6 +86,8 @@ static int v2s_translate_to_spirv(void *ctx,
         case VULKEND_STAGE_VERTEX:
         case VULKEND_STAGE_FRAGMENT:
         case VULKEND_STAGE_BLEND:
+        case VULKEND_STAGE_VARYING:
+        case VULKEND_STAGE_PILOT:
             break;
         default:
             out->status = VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP;
@@ -112,13 +106,14 @@ static int v2s_translate_to_spirv(void *ctx,
     const uint32_t gpu_arch = (req->gpu_arch >= 9u && req->gpu_arch <= 14u) ? req->gpu_arch : 11u;
     const uint32_t layout_hash = hash_descriptor_layout(
         &layout, num_buffers, req->enable_bda_xlate_hook, req->rt_count ? req->rt_count : 1u);
-    const uint64_t cache_key = vh_shader_cache_make_key(
+    vh_shader_cache_key_t cache_key;
+    vh_shader_cache_make_key(
         (uint32_t)req->stage, gpu_arch, req->code, req->code_bytes,
-        req->secondary_code, req->secondary_bytes, layout_hash);
+        req->secondary_code, req->secondary_bytes, layout_hash, &cache_key);
 
     uint32_t *cached_words = NULL;
     size_t cached_wc = 0u;
-    if (vh_shader_cache_lookup(cache_key, &cached_words, &cached_wc) != 0) {
+    if (vh_shader_cache_lookup(&cache_key, &cached_words, &cached_wc) != 0) {
         out->status = VULKEND_TRANSLATE_OK;
         out->words = cached_words;
         out->word_count = cached_wc;
@@ -131,13 +126,26 @@ static int v2s_translate_to_spirv(void *ctx,
         }
         return 0;
     }
+
+    int32_t neg_status = 0;
+    uint32_t neg_op = 0u;
+    uint32_t neg_pc = 0u;
+    if (vh_shader_cache_lookup_negative(&cache_key, &neg_status, &neg_op, &neg_pc) != 0) {
+        out->status = (vulkend_translate_status_t)neg_status;
+        out->unsupported_opcode = neg_op;
+        out->fault_pc_offset = neg_pc;
+        out->illegal_encoding = (out->status == VULKEND_TRANSLATE_ERR_ILLEGAL_ENC);
+        if (vctx) vctx->negative_cache_hits++;
+        return -1;
+    }
+
     if (vctx) vctx->cache_misses++;
 
     vulkend_spirv_output_t cpp_out;
     memset(&cpp_out, 0, sizeof(cpp_out));
     int crc = vh_translate_vulkend_shader_c(req, &cpp_out);
     if (crc == 0 && cpp_out.words && cpp_out.word_count > 0) {
-        vh_shader_cache_store(cache_key, cpp_out.words, cpp_out.word_count);
+        vh_shader_cache_store(&cache_key, cpp_out.words, cpp_out.word_count);
         *out = cpp_out;
         if (vctx) vctx->translate_successes++;
         return 0;
@@ -146,6 +154,8 @@ static int v2s_translate_to_spirv(void *ctx,
     *out = cpp_out;
     if (out->status == VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP) {
         valhall_to_spirv_record_unsupported_op(vctx, out->unsupported_opcode);
+        vh_shader_cache_store_negative(&cache_key, (int32_t)out->status,
+                                       out->unsupported_opcode, out->fault_pc_offset);
         char msg[128];
         snprintf(msg, sizeof(msg),
                  "valhall2spirv: unsupported Valhall opcode 0x%03x at PC=0x%04x",
@@ -158,6 +168,8 @@ static int v2s_translate_to_spirv(void *ctx,
         out->status = VULKEND_TRANSLATE_ERR_ILLEGAL_ENC;
         out->illegal_encoding = true;
         if (vctx) vctx->translate_illegal_encs++;
+        vh_shader_cache_store_negative(&cache_key, (int32_t)out->status,
+                                       out->unsupported_opcode, out->fault_pc_offset);
         emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, out->fault_pc_offset,
                       "valhall2spirv: illegal instruction encoding");
     }
@@ -207,6 +219,8 @@ int valhall_to_spirv_translate_ex(const uint8_t *valhall_code,
         case VH_STAGE_VERTEX:   req.stage = VULKEND_STAGE_VERTEX;   break;
         case VH_STAGE_FRAGMENT: req.stage = VULKEND_STAGE_FRAGMENT; break;
         case VH_STAGE_BLEND:    req.stage = VULKEND_STAGE_BLEND;    break;
+        case VH_STAGE_VARYING:  req.stage = VULKEND_STAGE_VARYING;  break;
+        case VH_STAGE_PILOT:    req.stage = VULKEND_STAGE_PILOT;    break;
         default:                return -ENOTSUP;
     }
     req.code = valhall_code;

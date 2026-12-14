@@ -64,7 +64,7 @@ VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
     res.uses_wls = (wls_size_bytes > 0u);
     res.uses_tls = (tls_size_bytes > 0u);
 
-    const bool short_synth = (cfg.insns.size() <= 16u && srt_ssbo_count > 0u);
+    const bool short_synth = (!force_bda_hook && cfg.insns.size() <= 16u && srt_ssbo_count > 0u);
     std::array<VhAddrSpace, 64> reg_space{};
     reg_space.fill(VhAddrSpace::GenericBda);
     std::array<uint32_t, 64> reg_bind{};

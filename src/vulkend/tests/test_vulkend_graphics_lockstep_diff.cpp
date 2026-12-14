@@ -477,11 +477,15 @@ static void test_valhall2spirv_compute_bda_lockstep_live() {
     guest.map(srt_va, 4096u);
     guest.map(ssbo_va, 4096u);
 
-    /* Real Valhall v11 compute shader: ssbo0[gid] = ssbo0[gid] + 11 (translated live via valhall2spirv). */
-    uint64_t prog[3] = {
-        encode_real_valhall_op(nterp::NTERP_OP_LOAD_i32, 10, 0, 0, 0, 0),
+    /* Real Valhall v11 compute shader using genuine 48-bit BDA from FAU u0:u1 + gid.x * 4. */
+    uint64_t prog[7] = {
+        encode_real_valhall_op(nterp::NTERP_OP_IADD_u32, 2, 60, 60, 0, 0),
+        encode_real_valhall_op(nterp::NTERP_OP_IADD_u32, 2, 2, 2, 0, 0),
+        encode_real_valhall_op(nterp::NTERP_OP_IADD_u32, 4, 0x80 | 0, 2, 0, 0),
+        encode_real_valhall_op(nterp::NTERP_OP_MOV_i32, 5, 0x80 | 1, 0, 0, 0),
+        encode_real_valhall_op(nterp::NTERP_OP_LOAD_i32, 10, 4, 0, 0, 0),
         encode_real_valhall_op(nterp::NTERP_OP_IADD_IMM_i32, 10, 10, 0, 11u, 0),
-        encode_real_valhall_op(nterp::NTERP_OP_STORE_i32, 10, 0, 0, 0, 15),
+        encode_real_valhall_op(nterp::NTERP_OP_STORE_i32, 10, 4, 0, 0, 15),
     };
 
     vulkend_config_t cfg{};
@@ -532,6 +536,8 @@ static void test_valhall2spirv_compute_bda_lockstep_live() {
 
     const uint64_t fau_va = srt_va + 512u;
     uint32_t fau[64] = {};
+    fau[0] = static_cast<uint32_t>(ssbo_va & 0xFFFFFFFFu);
+    fau[1] = static_cast<uint32_t>(ssbo_va >> 32);
     CHECK(vulkend_mem_write(vmem, 0, fau_va, fau, sizeof(fau)).ok);
 
     uint32_t regs[96] = {};

@@ -17,6 +17,8 @@ enum valhall_spirv_stage {
 	VH_STAGE_VERTEX   = 1U,
 	VH_STAGE_FRAGMENT = 2U,
 	VH_STAGE_BLEND    = 3U,
+	VH_STAGE_VARYING  = 4U,
+	VH_STAGE_PILOT    = 5U,
 };
 
 /** Extended translation options for compute, vertex, fragment, blend, and BDA hooks. */

@@ -46,6 +46,7 @@ void ShaderCache::destroy() {
     gfx_lru_.clear();
     providers_.clear();
     spirv_overrides_.clear();
+    neg_cache_.clear();
 }
 
 void ShaderCache::add_provider(const vulkend_shader_provider_ops_t *ops, void *ctx, int priority) {
@@ -60,12 +61,14 @@ void ShaderCache::add_provider(const vulkend_shader_provider_ops_t *ops, void *c
                      [](const RegisteredProvider &a, const RegisteredProvider &b) {
                          return a.priority > b.priority;
                      });
+    neg_cache_.clear();
 }
 
 void ShaderCache::add_spirv_override(uint64_t code_hash, const uint32_t *words, size_t word_count) {
     if (!words || word_count == 0) return;
     std::lock_guard<std::mutex> lock(mu_);
     spirv_overrides_[code_hash].assign(words, words + word_count);
+    neg_cache_.clear();
 }
 
 bool ShaderCache::find_spirv_override(uint64_t code_hash, std::vector<uint32_t> *out_words) const {
@@ -92,9 +95,11 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
      * which receive both primary and secondary binaries verbatim.
      */
     bool has_secondary = (req->secondary_code != nullptr && req->secondary_bytes > 0);
+    uint64_t sec_hash = has_secondary ? vulkend_hash_code(req->secondary_code, req->secondary_bytes) : 0u;
+    ShaderCacheKey neg_key{static_cast<uint32_t>(req->stage), req->code_hash, sec_hash};
+
     auto ov_it = spirv_overrides_.end();
     if (has_secondary) {
-        uint64_t sec_hash = vulkend_hash_code(req->secondary_code, req->secondary_bytes);
         uint64_t chained_hash = req->code_hash ^ (sec_hash * 0x9e3779b97f4a7c15ULL);
         ov_it = spirv_overrides_.find(chained_hash);
     } else {
@@ -108,6 +113,11 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
         spirv_out.used_fau_words = req->fau_word_count;
         spirv_out.used_ssbo_mask = 0xFFFFFFFFu;
     } else {
+        auto neg_it = neg_cache_.find(neg_key);
+        if (neg_it != neg_cache_.end()) {
+            if (out_illegal_encoding) *out_illegal_encoding = neg_it->second;
+            return false;
+        }
         for (const auto &prov : providers_) {
             if (!prov.ops.translate_to_spirv) continue;
             vulkend_spirv_output_t tmp{};
@@ -115,6 +125,8 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
             if (tmp.illegal_encoding || tmp.status == VULKEND_TRANSLATE_ERR_ILLEGAL_ENC) {
                 if (out_illegal_encoding) *out_illegal_encoding = true;
                 if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
+                if (neg_cache_.size() >= 2048u) neg_cache_.clear();
+                neg_cache_[neg_key] = true;
                 return false;
             }
             if (rc == 0 && tmp.status == VULKEND_TRANSLATE_OK && tmp.words && tmp.word_count > 0) {
@@ -138,6 +150,10 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
     }
 
     if (!spirv_out.words || spirv_out.word_count == 0) {
+        if (!providers_.empty()) {
+            if (neg_cache_.size() >= 2048u) neg_cache_.clear();
+            neg_cache_[neg_key] = false;
+        }
         return false;
     }
 

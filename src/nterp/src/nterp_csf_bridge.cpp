@@ -26,6 +26,12 @@ std::atomic<uint64_t> g_compute_budget_skipped{0};
 std::atomic<uint64_t> g_compute_vulkend_routed{0};
 std::atomic<uint64_t> g_max_threads{32768u};
 std::atomic<int> g_debug_log{0};
+enum class ExecBackendMode : int {
+    Off = 0,
+    Valhall2Spirv = 1,
+    Nterp = 2,
+};
+std::atomic<int> g_exec_backend_mode{static_cast<int>(ExecBackendMode::Valhall2Spirv)};
 
 std::atomic<uint64_t> g_csf_mmu_tlb_gen{1u};
 
@@ -432,24 +438,28 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     uint64_t tsd_va = ((static_cast<uint64_t>(st->cshwif_regs[tsd_reg + 1u]) << 32) |
                        static_cast<uint64_t>(st->cshwif_regs[tsd_reg])) & 0x0000FFFFFFFFFFFFULL;
 
-    /* Route large compute dispatches (> PANTHOR_NTERP_MAX_THREADS, default 32768) to
-     * Lavapipe via libvulkend; skip pathological >1M-thread fence-delay stress shaders
-     * that would otherwise time out software execution. */
+    /* Route compute dispatches to valhall2spirv/libvulkend by default (PANTHOR_EXEC_BACKEND
+     * unset or "valhall2spirv"), or on large dispatches (> PANTHOR_NTERP_MAX_THREADS) when
+     * rolled back via PANTHOR_EXEC_BACKEND=nterp; skip pathological >1M-thread stress shaders. */
     const uint64_t max_threads = g_max_threads.load(std::memory_order_relaxed);
     constexpr uint64_t kMaxVulkendComputeThreads = 1048576ULL;
     uint64_t total_threads = static_cast<uint64_t>(wgx) * wgy * wgz * lsx * lsy * lsz;
-    if (max_threads > 0u && total_threads > max_threads) {
-        if (total_threads > kMaxVulkendComputeThreads) {
-            if (g_debug_log.load(std::memory_order_relaxed) > 0) {
-                std::fprintf(stderr, "[nterp_csf_bridge] BUDGET_SKIP shader=0x%llx threads=%llu cap=%llu\n",
-                             static_cast<unsigned long long>(dec->shader_va),
-                             static_cast<unsigned long long>(total_threads),
-                             static_cast<unsigned long long>(kMaxVulkendComputeThreads));
-            }
-            vulkend_mem_destroy(mem);
-            g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
-            return 0;
+    const bool prefer_v2s =
+        (g_exec_backend_mode.load(std::memory_order_relaxed) ==
+         static_cast<int>(ExecBackendMode::Valhall2Spirv));
+    const bool over_nterp_cap = (max_threads > 0u && total_threads > max_threads);
+    if (over_nterp_cap && total_threads > kMaxVulkendComputeThreads) {
+        if (g_debug_log.load(std::memory_order_relaxed) > 0) {
+            std::fprintf(stderr, "[nterp_csf_bridge] BUDGET_SKIP shader=0x%llx threads=%llu cap=%llu\n",
+                         static_cast<unsigned long long>(dec->shader_va),
+                         static_cast<unsigned long long>(total_threads),
+                         static_cast<unsigned long long>(kMaxVulkendComputeThreads));
         }
+        vulkend_mem_destroy(mem);
+        g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
+        return 0;
+    }
+    if (prefer_v2s || over_nterp_cap) {
         uint64_t sh_hash = dec->shader_hash;
         if (sh_hash == 0u) {
             sh_hash = 14695981039346656037ULL;
@@ -474,29 +484,31 @@ static int csf_vulkend_hook_cb(void * /*user*/,
             g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
             return 0;
         }
-        /* Fall back to software nterp up to 65536 threads for general shaders, and up to
-         * 524288 threads for straight-line (no backward branch) transfer/copy shaders such as
-         * PanVK 3D texture uploads (63x57x67 = 274k threads) and 400x300 image readbacks
-         * (121k threads). Looping stress/delay dispatches (>65536 threads) stay budget-skipped. */
-        bool has_backward_branch = false;
-        for (size_t off = 0; off + 8u <= code.size(); off += 8u) {
-            uint64_t w = 0;
-            std::memcpy(&w, code.data() + off, 8u);
-            uint32_t op8 = static_cast<uint32_t>((w >> 48) & 0xFFu);
-            /* Valhall BRANCHZ/BRANCHZI/BRANCHZ_I16 (0x1F) with negative 27-bit signed offset. */
-            if (op8 == 0x1Fu) {
-                int32_t rel = static_cast<int32_t>(static_cast<uint32_t>((w >> 8) & 0x07FFFFFFu) << 5) >> 5;
-                if (rel <= 0) {
-                    has_backward_branch = true;
-                    break;
+        if (over_nterp_cap) {
+            /* Fall back to software nterp up to 65536 threads for general shaders, and up to
+             * 524288 threads for straight-line (no backward branch) transfer/copy shaders such as
+             * PanVK 3D texture uploads (63x57x67 = 274k threads) and 400x300 image readbacks
+             * (121k threads). Looping stress/delay dispatches (>65536 threads) stay budget-skipped. */
+            bool has_backward_branch = false;
+            for (size_t off = 0; off + 8u <= code.size(); off += 8u) {
+                uint64_t w = 0;
+                std::memcpy(&w, code.data() + off, 8u);
+                uint32_t op8 = static_cast<uint32_t>((w >> 48) & 0xFFu);
+                /* Valhall BRANCHZ/BRANCHZI/BRANCHZ_I16 (0x1F) with negative 27-bit signed offset. */
+                if (op8 == 0x1Fu) {
+                    int32_t rel = static_cast<int32_t>(static_cast<uint32_t>((w >> 8) & 0x07FFFFFFu) << 5) >> 5;
+                    if (rel <= 0) {
+                        has_backward_branch = true;
+                        break;
+                    }
                 }
             }
-        }
-        const uint64_t max_fallback_threads = has_backward_branch ? 65536ULL : 524288ULL;
-        if (total_threads > max_fallback_threads) {
-            vulkend_mem_destroy(mem);
-            g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
-            return 0;
+            const uint64_t max_fallback_threads = has_backward_branch ? 65536ULL : 524288ULL;
+            if (total_threads > max_fallback_threads) {
+                vulkend_mem_destroy(mem);
+                g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
+                return 0;
+            }
         }
     }
 
@@ -607,8 +619,8 @@ static void nterp_csf_bridge_auto_init(void) {
         }
     }
     if (!env || !env[0]) {
-        /* Default on for live nterp compute execution */
-        nterp_csf_bridge_install("nterp");
+        /* Milestone 6 cutover: default to valhall2spirv (PANTHOR_EXEC_BACKEND=nterp rolls back). */
+        nterp_csf_bridge_install("valhall2spirv");
         return;
     }
     nterp_csf_bridge_install(env);
@@ -622,15 +634,30 @@ int nterp_csf_bridge_install(const char *mode) {
     if (mode && (std::strcmp(mode, "off") == 0 ||
                  std::strcmp(mode, "0") == 0 ||
                  std::strcmp(mode, "legacy") == 0)) {
+        g_exec_backend_mode.store(static_cast<int>(ExecBackendMode::Off), std::memory_order_relaxed);
         valhall_exec_set_vulkend_hook(nullptr, nullptr);
         return 0;
+    }
+    if (mode && std::strcmp(mode, "nterp") == 0) {
+        g_exec_backend_mode.store(static_cast<int>(ExecBackendMode::Nterp), std::memory_order_relaxed);
+    } else {
+        g_exec_backend_mode.store(static_cast<int>(ExecBackendMode::Valhall2Spirv), std::memory_order_relaxed);
     }
     valhall_exec_set_vulkend_hook(csf_vulkend_hook_cb, nullptr);
     return 0;
 }
 
 void nterp_csf_bridge_uninstall(void) {
+    g_exec_backend_mode.store(static_cast<int>(ExecBackendMode::Off), std::memory_order_relaxed);
     valhall_exec_set_vulkend_hook(nullptr, nullptr);
+}
+
+const char *nterp_csf_bridge_active_backend(void) {
+    switch (static_cast<ExecBackendMode>(g_exec_backend_mode.load(std::memory_order_relaxed))) {
+        case ExecBackendMode::Valhall2Spirv: return "valhall2spirv";
+        case ExecBackendMode::Nterp:         return "nterp";
+        default:                             return "off";
+    }
 }
 
 void nterp_csf_bridge_get_stats(nterp_csf_bridge_stats_t *out) {

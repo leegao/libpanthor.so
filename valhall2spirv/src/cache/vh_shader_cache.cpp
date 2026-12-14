@@ -3,18 +3,29 @@
 #include "valhall_spirv_lower_gen.h"
 #include "vh_decode_gen.h"
 
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <elf.h>
+#include <link.h>
+#endif
 
 namespace {
 
 constexpr uint32_t kCacheMagic = 0x56325343u;  // "V2SC"
-constexpr uint32_t kCacheVersion = 2u;
+constexpr uint32_t kCacheVersion = 3u;
 constexpr size_t kMaxCacheEntries = 2048u;
 
 struct Sha256Ctx {
@@ -111,22 +122,41 @@ static void sha256_final(Sha256Ctx &ctx, uint8_t out[32]) noexcept {
     }
 }
 
-static uint64_t fnv1a_update(uint64_t h, const void *ptr, size_t len) noexcept {
-    const auto *b = static_cast<const uint8_t *>(ptr);
-    for (size_t i = 0u; i < len; ++i) {
-        h ^= b[i];
-        h *= 1099511628211ULL;
+struct Key256 {
+    std::array<uint8_t, 32> b{};
+    bool operator==(const Key256 &o) const noexcept { return b == o.b; }
+};
+
+struct Key256Hash {
+    size_t operator()(const Key256 &k) const noexcept {
+        uint64_t h0 = 0u, h1 = 0u;
+        std::memcpy(&h0, k.b.data(), sizeof(h0));
+        std::memcpy(&h1, k.b.data() + 8u, sizeof(h1));
+        return static_cast<size_t>(h0 ^ (h1 * 0x9e3779b97f4a7c15ULL));
     }
-    return h;
+};
+
+static Key256 from_c_key(const vh_shader_cache_key_t &ck) noexcept {
+    Key256 k{};
+    std::memcpy(k.b.data(), ck.bytes, 32u);
+    return k;
 }
+
+struct NegEntry {
+    int32_t status = 0;
+    uint32_t unsupported_op = 0u;
+    uint32_t fault_pc = 0u;
+};
 
 struct DiskCacheState {
     std::mutex mu;
     bool loaded = false;
     std::string loaded_path;
+    uint8_t loaded_icd_sha[32] = {};
     uint8_t spec_sha256[32] = {};
     bool spec_computed = false;
-    std::unordered_map<uint64_t, std::vector<uint32_t>> entries;
+    std::unordered_map<Key256, std::vector<uint32_t>, Key256Hash> entries;
+    std::unordered_map<Key256, NegEntry, Key256Hash> neg_entries;
 };
 
 static DiskCacheState &get_state() {
@@ -142,7 +172,131 @@ static bool cache_disabled() {
 static std::string cache_path() {
     const char *env = std::getenv("VALHALL2SPIRV_CACHE_PATH");
     if (env && env[0] != '\0') return std::string(env);
+    const char *xdg = std::getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0] != '\0') {
+        return std::string(xdg) + "/libpanthor/shadercache.bin";
+    }
+    const char *home = std::getenv("HOME");
+    if (home && home[0] != '\0') {
+        return std::string(home) + "/.cache/libpanthor/shadercache.bin";
+    }
     return {};
+}
+
+static void ensure_parent_dirs(const std::string &file_path) {
+    const size_t slash = file_path.find_last_of('/');
+    if (slash == std::string::npos || slash == 0u) return;
+    std::string dir = file_path.substr(0u, slash);
+    std::string cur;
+    size_t pos = 0u;
+    if (!dir.empty() && dir[0] == '/') {
+        cur = "/";
+        pos = 1u;
+    }
+    while (pos < dir.size()) {
+        size_t next = dir.find('/', pos);
+        if (next == std::string::npos) next = dir.size();
+        if (next > pos) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur.append(dir, pos, next - pos);
+            (void)mkdir(cur.c_str(), 0755);
+        }
+        pos = next + 1u;
+    }
+}
+
+static bool is_icd_so_name(const char *name) {
+    if (!name || name[0] == '\0') return false;
+    std::string lower;
+    for (const char *p = name; *p; ++p) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+    }
+    return lower.find("vulkan_") != std::string::npos ||
+           lower.find("libvulkan_lvp") != std::string::npos ||
+           lower.find("panfrost") != std::string::npos ||
+           lower.find("panvk") != std::string::npos ||
+           lower.find("libgles_mali") != std::string::npos ||
+           lower.find("libmali") != std::string::npos ||
+           lower.find("_icd") != std::string::npos;
+}
+
+#if defined(__linux__)
+struct IcdNoteCollector {
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> items;
+};
+
+static int collect_icd_build_id_cb(struct dl_phdr_info *info, size_t /*size*/, void *data) {
+    if (!info || !info->dlpi_name || !is_icd_so_name(info->dlpi_name)) return 0;
+    auto *col = static_cast<IcdNoteCollector *>(data);
+    std::vector<uint8_t> bid;
+    for (ElfW(Half) i = 0u; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_NOTE || ph.p_memsz < sizeof(ElfW(Nhdr))) continue;
+        const auto *base = reinterpret_cast<const uint8_t *>(info->dlpi_addr + ph.p_vaddr);
+        size_t off = 0u;
+        while (off + sizeof(ElfW(Nhdr)) <= ph.p_memsz) {
+            ElfW(Nhdr) nh{};
+            std::memcpy(&nh, base + off, sizeof(nh));
+            off += sizeof(nh);
+            const size_t namesz_aligned = (nh.n_namesz + 3u) & ~size_t(3u);
+            const size_t descsz_aligned = (nh.n_descsz + 3u) & ~size_t(3u);
+            if (off + namesz_aligned + descsz_aligned > ph.p_memsz) break;
+            const char *note_name = reinterpret_cast<const char *>(base + off);
+            const uint8_t *note_desc = base + off + namesz_aligned;
+            if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4u &&
+                std::memcmp(note_name, "GNU", 4u) == 0 && nh.n_descsz > 0u && nh.n_descsz <= 64u) {
+                bid.assign(note_desc, note_desc + nh.n_descsz);
+                break;
+            }
+            off += namesz_aligned + descsz_aligned;
+        }
+        if (!bid.empty()) break;
+    }
+    col->items.emplace_back(std::string(info->dlpi_name), std::move(bid));
+    return 0;
+}
+#endif
+
+static void compute_icd_build_id_sha256(uint8_t out_digest[32]) {
+    Sha256Ctx ctx{};
+    sha256_init(ctx);
+    const char *override_id = std::getenv("VALHALL2SPIRV_ICD_BUILD_ID");
+    if (override_id && override_id[0] != '\0') {
+        const char tag[] = "ENV_ICD_BUILD_ID:";
+        sha256_update(ctx, tag, sizeof(tag) - 1u);
+        sha256_update(ctx, override_id, std::strlen(override_id));
+        sha256_final(ctx, out_digest);
+        return;
+    }
+
+#if defined(__linux__)
+    IcdNoteCollector col{};
+    dl_iterate_phdr(collect_icd_build_id_cb, &col);
+    if (!col.items.empty()) {
+        std::sort(col.items.begin(), col.items.end());
+        const char tag[] = "ELF_ICD_BUILD_ID:";
+        sha256_update(ctx, tag, sizeof(tag) - 1u);
+        for (const auto &it : col.items) {
+            const uint32_t nlen = static_cast<uint32_t>(it.first.size());
+            const uint32_t blen = static_cast<uint32_t>(it.second.size());
+            sha256_update(ctx, &nlen, sizeof(nlen));
+            sha256_update(ctx, it.first.data(), it.first.size());
+            sha256_update(ctx, &blen, sizeof(blen));
+            if (!it.second.empty()) {
+                sha256_update(ctx, it.second.data(), it.second.size());
+            }
+        }
+        sha256_final(ctx, out_digest);
+        return;
+    }
+#endif
+
+    const char *icd_files = std::getenv("VK_ICD_FILENAMES");
+    const char *fallback = (icd_files && icd_files[0] != '\0') ? icd_files : "default-icd";
+    const char tag[] = "VK_ICD_FILENAMES:";
+    sha256_update(ctx, tag, sizeof(tag) - 1u);
+    sha256_update(ctx, fallback, std::strlen(fallback));
+    sha256_final(ctx, out_digest);
 }
 
 static void ensure_spec_hash_locked(DiskCacheState &st) {
@@ -163,33 +317,39 @@ static void ensure_spec_hash_locked(DiskCacheState &st) {
     st.spec_computed = true;
 }
 
-static void ensure_loaded_locked(DiskCacheState &st, const std::string &path) {
-    if (st.loaded && st.loaded_path == path) return;
+static void ensure_loaded_locked(DiskCacheState &st, const std::string &path, const uint8_t icd_sha[32]) {
+    if (st.loaded && st.loaded_path == path && std::memcmp(st.loaded_icd_sha, icd_sha, 32u) == 0) {
+        return;
+    }
     st.entries.clear();
     st.loaded = true;
     st.loaded_path = path;
+    std::memcpy(st.loaded_icd_sha, icd_sha, 32u);
     if (path.empty()) return;
 
     FILE *fp = std::fopen(path.c_str(), "rb");
     if (!fp) return;
 
     uint32_t magic = 0u, ver = 0u, count = 0u;
-    uint8_t file_sha[32] = {};
+    uint8_t file_spec_sha[32] = {};
+    uint8_t file_icd_sha[32] = {};
     if (std::fread(&magic, sizeof(magic), 1u, fp) != 1u ||
         std::fread(&ver, sizeof(ver), 1u, fp) != 1u ||
-        std::fread(file_sha, sizeof(file_sha), 1u, fp) != 1u ||
+        std::fread(file_spec_sha, sizeof(file_spec_sha), 1u, fp) != 1u ||
+        std::fread(file_icd_sha, sizeof(file_icd_sha), 1u, fp) != 1u ||
         std::fread(&count, sizeof(count), 1u, fp) != 1u ||
         magic != kCacheMagic || ver != kCacheVersion ||
-        std::memcmp(file_sha, st.spec_sha256, 32u) != 0 ||
+        std::memcmp(file_spec_sha, st.spec_sha256, 32u) != 0 ||
+        std::memcmp(file_icd_sha, icd_sha, 32u) != 0 ||
         count > kMaxCacheEntries) {
         std::fclose(fp);
         return;
     }
 
     for (uint32_t i = 0u; i < count; ++i) {
-        uint64_t key = 0u;
+        Key256 key{};
         uint32_t wc = 0u;
-        if (std::fread(&key, sizeof(key), 1u, fp) != 1u ||
+        if (std::fread(key.b.data(), 1u, 32u, fp) != 32u ||
             std::fread(&wc, sizeof(wc), 1u, fp) != 1u ||
             wc == 0u || wc > (4u * 1024u * 1024u)) {
             break;
@@ -203,8 +363,9 @@ static void ensure_loaded_locked(DiskCacheState &st, const std::string &path) {
     std::fclose(fp);
 }
 
-static void flush_disk_locked(const DiskCacheState &st, const std::string &path) {
+static void flush_disk_locked(const DiskCacheState &st, const std::string &path, const uint8_t icd_sha[32]) {
     if (path.empty()) return;
+    ensure_parent_dirs(path);
     const std::string tmp = path + ".tmp";
     FILE *fp = std::fopen(tmp.c_str(), "wb");
     if (!fp) return;
@@ -215,12 +376,12 @@ static void flush_disk_locked(const DiskCacheState &st, const std::string &path)
     bool ok = (std::fwrite(&magic, sizeof(magic), 1u, fp) == 1u &&
                std::fwrite(&ver, sizeof(ver), 1u, fp) == 1u &&
                std::fwrite(st.spec_sha256, sizeof(st.spec_sha256), 1u, fp) == 1u &&
+               std::fwrite(icd_sha, 32u, 1u, fp) == 1u &&
                std::fwrite(&count, sizeof(count), 1u, fp) == 1u);
     for (const auto &kv : st.entries) {
         if (!ok) break;
-        const uint64_t key = kv.first;
         const uint32_t wc = static_cast<uint32_t>(kv.second.size());
-        ok = (std::fwrite(&key, sizeof(key), 1u, fp) == 1u &&
+        ok = (std::fwrite(kv.first.b.data(), 1u, 32u, fp) == 32u &&
               std::fwrite(&wc, sizeof(wc), 1u, fp) == 1u &&
               std::fwrite(kv.second.data(), sizeof(uint32_t), wc, fp) == wc);
     }
@@ -244,39 +405,56 @@ void vh_shader_cache_spec_sha256(uint8_t out_digest[32]) {
     std::memcpy(out_digest, st.spec_sha256, 32u);
 }
 
-uint64_t vh_shader_cache_make_key(uint32_t stage,
-                                  uint32_t gpu_arch,
-                                  const uint8_t *code,
-                                  size_t code_bytes,
-                                  const uint8_t *secondary_code,
-                                  size_t secondary_bytes,
-                                  uint32_t layout_hash) {
-    uint64_t h = 14695981039346656037ULL;
-    h = fnv1a_update(h, &stage, sizeof(stage));
-    h = fnv1a_update(h, &gpu_arch, sizeof(gpu_arch));
-    h = fnv1a_update(h, &layout_hash, sizeof(layout_hash));
-    h = fnv1a_update(h, &code_bytes, sizeof(code_bytes));
-    if (code && code_bytes > 0u) {
-        h = fnv1a_update(h, code, code_bytes);
-    }
-    h = fnv1a_update(h, &secondary_bytes, sizeof(secondary_bytes));
-    if (secondary_code && secondary_bytes > 0u) {
-        h = fnv1a_update(h, secondary_code, secondary_bytes);
-    }
-    return h;
+void vh_shader_cache_icd_build_id_sha256(uint8_t out_digest[32]) {
+    if (!out_digest) return;
+    compute_icd_build_id_sha256(out_digest);
 }
 
-int vh_shader_cache_lookup(uint64_t key, uint32_t **out_words, size_t *out_word_count) {
-    if (!out_words || !out_word_count || cache_disabled()) return 0;
+void vh_shader_cache_make_key(uint32_t stage,
+                              uint32_t gpu_arch,
+                              const uint8_t *code,
+                              size_t code_bytes,
+                              const uint8_t *secondary_code,
+                              size_t secondary_bytes,
+                              uint32_t layout_hash,
+                              vh_shader_cache_key_t *out_key) {
+    if (!out_key) return;
+    Sha256Ctx ctx{};
+    sha256_init(ctx);
+    const char domain[] = "V2SC_KEY_V3";
+    sha256_update(ctx, domain, sizeof(domain) - 1u);
+    sha256_update(ctx, &stage, sizeof(stage));
+    sha256_update(ctx, &gpu_arch, sizeof(gpu_arch));
+    sha256_update(ctx, &layout_hash, sizeof(layout_hash));
+    const uint64_t cb = static_cast<uint64_t>(code_bytes);
+    sha256_update(ctx, &cb, sizeof(cb));
+    if (code && code_bytes > 0u) {
+        sha256_update(ctx, code, code_bytes);
+    }
+    const uint64_t sb = static_cast<uint64_t>(secondary_bytes);
+    sha256_update(ctx, &sb, sizeof(sb));
+    if (secondary_code && secondary_bytes > 0u) {
+        sha256_update(ctx, secondary_code, secondary_bytes);
+    }
+    sha256_final(ctx, out_key->bytes);
+}
+
+int vh_shader_cache_lookup(const vh_shader_cache_key_t *key,
+                           uint32_t **out_words,
+                           size_t *out_word_count) {
+    if (!key || !out_words || !out_word_count || cache_disabled()) return 0;
     const std::string path = cache_path();
     if (path.empty()) return 0;
+
+    uint8_t icd_sha[32] = {};
+    compute_icd_build_id_sha256(icd_sha);
 
     auto &st = get_state();
     std::lock_guard<std::mutex> lk(st.mu);
     ensure_spec_hash_locked(st);
-    ensure_loaded_locked(st, path);
+    ensure_loaded_locked(st, path, icd_sha);
 
-    auto it = st.entries.find(key);
+    auto it = st.entries.find(from_c_key(*key));
     if (it == st.entries.end()) return 0;
 
     const size_t wc = it->second.size();
@@ -288,29 +466,78 @@ int vh_shader_cache_lookup(uint64_t key, uint32_t **out_words, size_t *out_word_
     return 1;
 }
 
-void vh_shader_cache_store(uint64_t key, const uint32_t *words, size_t word_count) {
-    if (!words || word_count == 0u || cache_disabled()) return;
+void vh_shader_cache_store(const vh_shader_cache_key_t *key,
+                           const uint32_t *words,
+                           size_t word_count) {
+    if (!key || !words || word_count == 0u || cache_disabled()) return;
     const std::string path = cache_path();
     if (path.empty()) return;
+
+    uint8_t icd_sha[32] = {};
+    compute_icd_build_id_sha256(icd_sha);
 
     auto &st = get_state();
     std::lock_guard<std::mutex> lk(st.mu);
     ensure_spec_hash_locked(st);
-    ensure_loaded_locked(st, path);
+    ensure_loaded_locked(st, path, icd_sha);
 
     if (st.entries.size() >= kMaxCacheEntries) {
         st.entries.clear();
     }
-    st.entries[key] = std::vector<uint32_t>(words, words + word_count);
-    flush_disk_locked(st, path);
+    st.entries[from_c_key(*key)] = std::vector<uint32_t>(words, words + word_count);
+    flush_disk_locked(st, path, icd_sha);
+}
+
+int vh_shader_cache_lookup_negative(const vh_shader_cache_key_t *key,
+                                    int32_t *out_status,
+                                    uint32_t *out_unsupported_op,
+                                    uint32_t *out_fault_pc) {
+    if (!key) return 0;
+    auto &st = get_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.neg_entries.find(from_c_key(*key));
+    if (it == st.neg_entries.end()) return 0;
+    if (out_status) *out_status = it->second.status;
+    if (out_unsupported_op) *out_unsupported_op = it->second.unsupported_op;
+    if (out_fault_pc) *out_fault_pc = it->second.fault_pc;
+    return 1;
+}
+
+void vh_shader_cache_store_negative(const vh_shader_cache_key_t *key,
+                                    int32_t status,
+                                    uint32_t unsupported_op,
+                                    uint32_t fault_pc) {
+    if (!key) return;
+    auto &st = get_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.neg_entries.size() >= kMaxCacheEntries) {
+        st.neg_entries.clear();
+    }
+    NegEntry ne{};
+    ne.status = status;
+    ne.unsupported_op = unsupported_op;
+    ne.fault_pc = fault_pc;
+    st.neg_entries[from_c_key(*key)] = ne;
+}
+
+size_t vh_shader_cache_get_path(char *out_buf, size_t out_cap) {
+    const std::string p = cache_disabled() ? std::string() : cache_path();
+    if (out_buf && out_cap > 0u) {
+        const size_t n = std::min(p.size(), out_cap - 1u);
+        if (n > 0u) std::memcpy(out_buf, p.data(), n);
+        out_buf[n] = '\0';
+    }
+    return p.size();
 }
 
 void vh_shader_cache_reset_memory(void) {
     auto &st = get_state();
     std::lock_guard<std::mutex> lk(st.mu);
     st.entries.clear();
+    st.neg_entries.clear();
     st.loaded = false;
     st.loaded_path.clear();
+    std::memset(st.loaded_icd_sha, 0, sizeof(st.loaded_icd_sha));
 }
 
 }  // extern "C"

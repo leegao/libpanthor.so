@@ -22,6 +22,7 @@ typedef struct valhall_to_spirv_vulkend_ctx {
     uint64_t translate_illegal_encs;    /* Incremented on each VULKEND_TRANSLATE_ERR_ILLEGAL_ENC */
     uint64_t cache_hits;                /* Incremented on shadercache.bin hit */
     uint64_t cache_misses;              /* Incremented on shadercache.bin miss */
+    uint64_t negative_cache_hits;       /* Incremented on negative-cache hit (skipped re-translation) */
     uint64_t unsupported_op_counts[VALHALL2SPIRV_OPCODE_HISTOGRAM_SIZE];
 } valhall_to_spirv_vulkend_ctx_t;
 

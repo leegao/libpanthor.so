@@ -326,7 +326,7 @@ void test_abi_v2_and_telemetry() {
     CHECK(!diags.empty() && diags[0].severity == VULKEND_DIAG_ERROR);
 
     vulkend_shader_request_t ureq = req;
-    ureq.stage = VULKEND_STAGE_PILOT;
+    ureq.stage = static_cast<vulkend_shader_stage_t>(99);
     diags.clear();
     CHECK(ops.translate_to_spirv(&ctx, &ureq, &out) != 0);
     CHECK(out.status == VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP);

@@ -250,6 +250,8 @@ private:
                        std::pair<CachedGraphicsPso, std::list<ShaderCacheKey>::iterator>,
                        ShaderCacheKeyHash>
         gfx_psos_;
+    /* Negative cache: maps (stage, code_hash, sec_hash) -> is_illegal_encoding. */
+    std::unordered_map<ShaderCacheKey, bool, ShaderCacheKeyHash> neg_cache_;
 };
 
 /** Pending SSBO slice staged inside an open async command buffer batch. */

@@ -88,7 +88,7 @@ SpvId emit_branch_cond_bool(VhLowerCtx &ctx, const VhBranchCond &cond) {
  * registered lowering entry (ALU32/ALU64/MEM/ATOMIC/SYNC/SUBGROUP/TEX/GFX/NOP).
  * Returns ErrUnsupportedOp on any unimplemented opcode so callers fall back cleanly.
  */
-VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhCfgDiag *out_diag) {
+VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhShaderStage stage, bool strict_compute_gfx, VhCfgDiag *out_diag) {
     for (const auto &bb : cfg.blocks) {
         const uint32_t body_end = bb.term_is_branch_insn ? (bb.end_pc - 1u) : bb.end_pc;
         for (uint32_t pc = bb.start_pc; pc < body_end; ++pc) {
@@ -100,6 +100,15 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhCfgDiag *out_diag) {
             const VhLowerRule &rule = kVhLowerRules[insn.opcode];
             if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_KABOOM || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
                 continue;
+            }
+            if (stage == VhShaderStage::Compute && strict_compute_gfx && vh_is_supported_gfx(insn)) {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf),
+                              "gfx/attribute opcode '%s.%s' (id=%u) unsupported in compute stage at PC %u",
+                              kVhOpMeta[insn.opcode].name, kVhOpMeta[insn.opcode].variant,
+                              static_cast<unsigned>(insn.opcode), pc);
+                set_diag(out_diag, pc, insn.opcode, buf);
+                return VhCfgStatus::ErrUnsupportedOp;
             }
             if (valhall_spirv_lower_table[insn.opcode] == nullptr &&
                 !vh_is_supported_subgroup(insn) &&
@@ -904,7 +913,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     if (p1 != VhCfgStatus::Ok) {
         return p1;
     }
-    const VhCfgStatus op_st = validate_supported_ops(primary_cfg, out_diag);
+    const bool strict_compute_gfx = (opts.abi_mode != VhComputeAbiMode::ProbeTest && opts.enable_bda_xlate_hook);
+    const VhCfgStatus op_st = validate_supported_ops(primary_cfg, opts.stage, strict_compute_gfx, out_diag);
     if (op_st != VhCfgStatus::Ok) {
         return op_st;
     }
@@ -917,7 +927,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         if (p1s != VhCfgStatus::Ok) {
             return p1s;
         }
-        const VhCfgStatus op_sts = validate_supported_ops(secondary_cfg, out_diag);
+        const VhCfgStatus op_sts = validate_supported_ops(secondary_cfg, opts.stage, strict_compute_gfx, out_diag);
         if (op_sts != VhCfgStatus::Ok) {
             return op_sts;
         }
@@ -1036,7 +1046,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     std::unique_ptr<VhGfxLower> gfx_lower;
 
     if (is_reconciled) {
-        const bool synth_short = is_compute && (primary_cfg.insns.size() <= 16u && opts.srt_ssbo_count > 0u);
+        const bool synth_short = is_compute && (!opts.enable_bda_xlate_hook && primary_cfg.insns.size() <= 16u && opts.srt_ssbo_count > 0u);
         const uint32_t fau_override = is_compute
                                           ? 0xFFFFFFFFu
                                           : ((opts.stage == VhShaderStage::Fragment ||
@@ -1155,6 +1165,9 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         if (opts.stage == VhShaderStage::Vertex) {
             pmode = PreloadMode::Vertex;
             emode = EpilogueMode::VertexExit;
+            if (gfx_lower && opts.is_varying_only) {
+                gfx_lower->set_in_varying_pass(true);
+            }
         } else if (opts.stage == VhShaderStage::Fragment) {
             pmode = PreloadMode::Fragment;
             emode = EpilogueMode::FragmentExit;
@@ -1218,8 +1231,15 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     if (opts.validate_spirv) {
         SpvValidateReport vr = validate_spirv_out_of_process(
             out_spirv.data(), out_spirv.size(), nullptr, mod.last_valhall_pc_bytes());
-        if (vr.status == SpvValidateStatus::InvalidSpirv ||
-            vr.status == SpvValidateStatus::SpawnError) {
+        if (vr.status == SpvValidateStatus::SkippedNotFound) {
+            static bool warned_missing_spv_val = false;
+            if (!warned_missing_spv_val) {
+                warned_missing_spv_val = true;
+                std::fprintf(stderr,
+                             "[valhall2spirv] WARNING: spirv-val not found in PATH or build_env; skipping debug SPIR-V validation\n");
+            }
+        } else if (vr.status == SpvValidateStatus::InvalidSpirv ||
+                   vr.status == SpvValidateStatus::SpawnError) {
             std::string msg = vr.validator_stderr;
             if (!vr.disassembly.empty()) {
                 msg += "\n--- spirv-dis ---\n" + vr.disassembly;
@@ -1260,10 +1280,15 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.gpu_arch = static_cast<uint8_t>((req->gpu_arch >= 9u && req->gpu_arch <= 14u) ? req->gpu_arch : 11u);
     switch (req->stage) {
         case VULKEND_STAGE_COMPUTE:
+        case VULKEND_STAGE_PILOT:
             opts.stage = v2s::VhShaderStage::Compute;
             break;
         case VULKEND_STAGE_VERTEX:
             opts.stage = v2s::VhShaderStage::Vertex;
+            break;
+        case VULKEND_STAGE_VARYING:
+            opts.stage = v2s::VhShaderStage::Vertex;
+            opts.is_varying_only = true;
             break;
         case VULKEND_STAGE_FRAGMENT:
             opts.stage = v2s::VhShaderStage::Fragment;
@@ -1291,6 +1316,10 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.wls_size_bytes = req->wls_size_bytes;
     opts.tls_size_bytes = req->tls_size_bytes;
     opts.enable_bda_xlate_hook = req->enable_bda_xlate_hook;
+    if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {
+        if (venv[0] == '1') opts.validate_spirv = true;
+        else if (venv[0] == '0') opts.validate_spirv = false;
+    }
 
     std::vector<uint32_t> spv;
     v2s::VhCfgTranslateStats stats{};

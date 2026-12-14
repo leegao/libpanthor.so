@@ -22,7 +22,12 @@ struct VhCfgTranslateOptions {
     uint64_t output_reg_mask = 0xFFULL;   // Registers written to Set 0 Binding 1 at shader exit
     uint32_t fuzzer_trip_guard = 0u;      // 0 = disabled (normal/debug); >0 = opt-in fuzzer loop cap
     bool debug_symbols = false;
+#ifndef NDEBUG
+    bool validate_spirv = true;
+#else
     bool validate_spirv = false;
+#endif
+    bool is_varying_only = false;
     bool force_state_machine = false;     // Testing knob: bypass reducible fast path
     VhComputeAbiMode abi_mode = VhComputeAbiMode::ProbeTest;
     vulkend_descriptor_layout_t descriptor_layout = vulkend_default_descriptor_layout();
