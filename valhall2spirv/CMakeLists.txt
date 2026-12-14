@@ -9,6 +9,10 @@ add_library(valhall2spirv STATIC
     generated/vh_decode_gen.cpp
     generated/valhall_spirv_lower_gen.cpp
     src/lower/vh_combinators.cpp
+    src/frontend/vh_cfg.cpp
+    src/analysis/vh_dom.cpp
+    src/analysis/vh_liveness.cpp
+    src/analysis/vh_structurize.cpp
 )
 
 set_target_properties(valhall2spirv PROPERTIES
@@ -56,6 +60,7 @@ find_path(V2S_TEST_VULKAN_INCLUDE_DIR
     NAMES vulkan/vulkan.h
     HINTS
         "$ENV{VULKAN_SDK}/include"
+        ENV CPATH
         "${VULKEND_VULKAN_INCLUDE_DIR}"
 )
 if(V2S_TEST_VULKAN_INCLUDE_DIR)
@@ -76,6 +81,24 @@ if(V2S_TEST_VULKAN_INCLUDE_DIR)
     )
     target_compile_options(test_valhall2spirv_m2_alu PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME test_valhall2spirv_m2_alu COMMAND test_valhall2spirv_m2_alu)
+
+    add_executable(test_valhall2spirv_m3_cfg
+        tests/test_valhall2spirv_m3_cfg.cpp
+    )
+    set_target_properties(test_valhall2spirv_m3_cfg PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+    target_include_directories(test_valhall2spirv_m3_cfg PRIVATE
+        ${V2S_TEST_VULKAN_INCLUDE_DIR}
+    )
+    target_link_libraries(test_valhall2spirv_m3_cfg PRIVATE
+        valhall2spirv
+        nterp
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(test_valhall2spirv_m3_cfg PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME test_valhall2spirv_m3_cfg COMMAND test_valhall2spirv_m3_cfg)
 endif()
 
 find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -89,4 +112,16 @@ if(Python3_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/verify/run_spirv_z3_lifter_selftest.py
                 --v2s-cli $<TARGET_FILE:v2s_cli>
     )
+    add_test(
+        NAME test_valhall2spirv_m3_ddmin_selftest
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/verify/ddmin.py --selftest
+    )
+    if(V2S_TEST_VULKAN_INCLUDE_DIR)
+        add_test(
+            NAME test_valhall2spirv_m3_fuzz_smoke
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/verify/fuzz_valhall2spirv.py
+                    --iterations 100 --workers 2 --spirv-val-every 1 --lavapipe-every 1
+                    --runner $<TARGET_FILE:test_valhall2spirv_m3_cfg>
+        )
+    endif()
 endif()

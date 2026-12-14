@@ -132,6 +132,11 @@ public:
     SpvId alloc_id() noexcept { return SpvId{next_id_++}; }
     SpvTypeId alloc_type_id() noexcept { return SpvTypeId{next_id_++}; }
     SpvLabelId alloc_label_id() noexcept { return SpvLabelId{next_id_++}; }
+    void emit_label_id(SpvLabelId id) noexcept {
+        const uint32_t s = begin_insn(SpvSection::Functions);
+        push_word(SpvSection::Functions, id.raw());
+        end_insn(SpvSection::Functions, s, spv::Op::OpLabel);
+    }
 
     void push_word(SpvSection sec, uint32_t word) noexcept {
         sections_[static_cast<uint8_t>(sec)].push(word);

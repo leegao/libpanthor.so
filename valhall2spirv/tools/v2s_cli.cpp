@@ -1,5 +1,6 @@
 #include "ir/spv_module.h"
 #include "ir/spv_validate.h"
+#include "analysis/vh_structurize.h"
 #include "lower/vh_combinators.h"
 #include "valhall_to_spirv.h"
 
@@ -177,6 +178,12 @@ int main(int argc, char **argv) {
     uint32_t srt_set = 0u;
     uint8_t gpu_arch = 11u;
     bool probe_alu = false;
+    bool translate_cfg = false;
+    bool force_sm = false;
+    bool print_stats = false;
+    uint64_t preload_mask = 0xFFULL;
+    uint64_t output_mask = 0xFFULL;
+    uint32_t trip_guard = 0u;
     bool debug_symbols = false;
     bool do_validate = false;
 
@@ -192,6 +199,18 @@ int main(int argc, char **argv) {
             smoke_kind = argv[++i];
         } else if (arg == "--probe-alu") {
             probe_alu = true;
+        } else if (arg == "--translate-cfg") {
+            translate_cfg = true;
+        } else if (arg == "--force-sm") {
+            force_sm = true;
+        } else if (arg == "--stats") {
+            print_stats = true;
+        } else if (arg == "--preload-mask" && i + 1 < argc) {
+            preload_mask = std::strtoull(argv[++i], nullptr, 0);
+        } else if (arg == "--output-mask" && i + 1 < argc) {
+            output_mask = std::strtoull(argv[++i], nullptr, 0);
+        } else if (arg == "--trip-guard" && i + 1 < argc) {
+            trip_guard = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         } else if (arg == "--arch" && i + 1 < argc) {
             gpu_arch = static_cast<uint8_t>(std::strtoul(argv[++i], nullptr, 0));
         } else if (arg == "--debug-symbols") {
@@ -223,6 +242,57 @@ int main(int argc, char **argv) {
         if (!build_smoke_shader(smoke_kind, spv_words)) {
             std::fprintf(stderr, "v2s_cli: failed to build smoke shader '%s'\n", smoke_kind.c_str());
             return 1;
+        }
+    } else if (translate_cfg) {
+        std::vector<uint64_t> w64;
+        if (!words_csv.empty()) {
+            if (!parse_hex_words(words_csv, w64)) {
+                std::fprintf(stderr, "v2s_cli: failed to parse --words\n");
+                return 2;
+            }
+        } else if (!in_path.empty()) {
+            std::ifstream ifs(in_path, std::ios::binary);
+            if (!ifs) {
+                std::fprintf(stderr, "v2s_cli: failed to open '%s'\n", in_path.c_str());
+                return 2;
+            }
+            std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)),
+                                     std::istreambuf_iterator<char>());
+            if (raw.empty() || (raw.size() % 8u) != 0u) {
+                std::fprintf(stderr, "v2s_cli: input file must be non-empty multiple of 8 bytes\n");
+                return 2;
+            }
+            w64.resize(raw.size() / 8u);
+            std::memcpy(w64.data(), raw.data(), raw.size());
+        } else {
+            std::fprintf(stderr, "v2s_cli: --translate-cfg requires --words or --in\n");
+            return 2;
+        }
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = gpu_arch;
+        opts.spd_preload_mask = preload_mask;
+        opts.output_reg_mask = output_mask;
+        opts.fuzzer_trip_guard = trip_guard;
+        opts.debug_symbols = debug_symbols;
+        opts.validate_spirv = false;
+        opts.force_state_machine = force_sm;
+        v2s::VhCfgTranslateStats stats{};
+        v2s::VhCfgDiag diag{};
+        const v2s::VhCfgStatus st = v2s::vh_translate_compute_cfg(
+            w64.data(), w64.size(), opts, spv_words, &stats, &diag);
+        if (st != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "v2s_cli: --translate-cfg failed status=%u pc=%u: %s\n",
+                         static_cast<unsigned>(st), diag.fault_pc, diag.message.c_str());
+            return 1;
+        }
+        if (print_stats) {
+            std::fprintf(stderr,
+                         "v2s_cfg_stats: blocks=%u loops=%u synth_latches=%u sel=%u red_loops=%u irred=%u vars=%u fwd=%u loads=%u stores=%u cross=0x%llx\n",
+                         stats.num_blocks, stats.num_natural_loops, stats.num_synthetic_latches,
+                         stats.num_reducible_selections, stats.num_reducible_loops,
+                         stats.num_irreducible_fallbacks, stats.num_func_vars,
+                         stats.num_ssa_forwards, stats.num_loads, stats.num_stores,
+                         static_cast<unsigned long long>(stats.cross_mask));
         }
     } else if (probe_alu) {
         std::vector<uint64_t> w64;

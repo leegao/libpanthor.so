@@ -1,0 +1,248 @@
+#include "analysis/vh_liveness.h"
+
+#include "valhall_spirv_lower_gen.h"
+
+#include <cstdio>
+
+namespace v2s {
+
+namespace {
+
+void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noexcept {
+    reads = 0ULL;
+    writes = 0ULL;
+    if (insn.opcode >= kVhTotalSpecs) return;
+
+    const VhOpMeta &meta = kVhOpMeta[insn.opcode];
+    const VhLowerRule &rule = kVhLowerRules[insn.opcode];
+
+    if (rule.op == VH_LOP_BRANCH) {
+        if (insn.src[0] < 64u) {
+            reads |= (1ULL << insn.src[0]);
+        }
+        return;
+    }
+
+    const bool is_alu64 = (rule.dispatch == VH_LDISP_ALU64);
+    for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
+        const uint8_t s = insn.src[i];
+        if (s < 64u) {
+            reads |= (1ULL << s);
+            if (is_alu64 && s + 1u < 64u) {
+                if (i == 0u || rule.swz != VH_SWZ_INT_WIDEN) {
+                    reads |= (1ULL << (s + 1u));
+                }
+            }
+        }
+    }
+
+    // DDK RSCALE instructions encode their 3rd source (scale exponent) in bits [31:24].
+    if (rule.op == VH_LOP_FMUL_RSCALE || rule.op == VH_LOP_FMA_RSCALE || rule.op == VH_LOP_FADD_RSCALE) {
+        const uint8_t s3 = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
+        if (s3 < 64u) {
+            reads |= (1ULL << s3);
+        }
+    }
+
+    if (meta.dest_kind != VH_DEST_NONE && meta.dst_w > 0u) {
+        const uint8_t dst = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        if (dst < 64u) {
+            writes |= (1ULL << dst);
+            if (meta.dest_kind == VH_DEST_FULL64 && dst + 1u < 64u) {
+                writes |= (1ULL << (dst + 1u));
+            } else if (meta.dest_kind == VH_DEST_PACKED_V2_MASK || meta.dest_kind == VH_DEST_SCALAR_H1) {
+                // Stage C reads previous dst to preserve the unmodified 16-bit half.
+                reads |= (1ULL << dst);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void vh_compute_liveness(const VhCfg &cfg,
+                         uint64_t output_reg_mask,
+                         uint64_t spd_preload_mask,
+                         VhLivenessInfo &out) {
+    out = VhLivenessInfo{};
+    const uint32_t n = static_cast<uint32_t>(cfg.blocks.size());
+    if (n == 0u) return;
+
+    out.gen.assign(n, 0ULL);
+    out.kill.assign(n, 0ULL);
+    out.live_in.assign(n, 0ULL);
+    out.live_out.assign(n, 0ULL);
+
+    for (uint32_t b = 0u; b < n; ++b) {
+        const auto &bb = cfg.blocks[b];
+        uint64_t g = 0ULL;
+        uint64_t k = 0ULL;
+        for (uint32_t pc = bb.start_pc; pc < bb.end_pc; ++pc) {
+            uint64_t r = 0ULL;
+            uint64_t w = 0ULL;
+            collect_insn_rw(cfg.insns[pc], r, w);
+            g |= (r & ~k);
+            k |= w;
+            out.used_mask |= (r | w);
+        }
+        out.gen[b] = g;
+        out.kill[b] = k;
+    }
+
+    // Iterative backward liveness fixed-point over 64-bit bitmasks.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (int32_t b = static_cast<int32_t>(n) - 1; b >= 0; --b) {
+            const auto &bb = cfg.blocks[static_cast<uint32_t>(b)];
+            uint64_t lo = (bb.term_kind == VhTermKind::End) ? output_reg_mask : 0ULL;
+            for (uint8_t s = 0u; s < bb.num_succs; ++s) {
+                lo |= out.live_in[bb.succ[s]];
+            }
+            const uint64_t li = out.gen[static_cast<uint32_t>(b)] |
+                                (lo & ~out.kill[static_cast<uint32_t>(b)]);
+            if (lo != out.live_out[static_cast<uint32_t>(b)] ||
+                li != out.live_in[static_cast<uint32_t>(b)]) {
+                out.live_out[static_cast<uint32_t>(b)] = lo;
+                out.live_in[static_cast<uint32_t>(b)] = li;
+                changed = true;
+            }
+        }
+    }
+
+    // A register needs an OpVariable Function slot iff it is live across at least one CFG edge.
+    uint64_t cross = 0ULL;
+    for (uint32_t b = 0u; b < n; ++b) {
+        const auto &bb = cfg.blocks[b];
+        for (uint8_t s = 0u; s < bb.num_succs; ++s) {
+            cross |= (out.live_out[b] & out.live_in[bb.succ[s]]);
+        }
+    }
+    // If any preloaded register is live into a non-entry block, it is already in `cross`.
+    (void)spd_preload_mask;
+    out.cross_mask = cross;
+}
+
+VhHybridRegFile::VhHybridRegFile(SpvModule &mod,
+                                 SpvId in_buf,
+                                 SpvTypeId t_u32,
+                                 SpvTypeId t_ptr_ssbo_u32,
+                                 uint64_t cross_mask,
+                                 uint64_t spd_preload_mask)
+    : mod_(mod),
+      in_buf_(in_buf),
+      t_u32_(t_u32),
+      t_ptr_ssbo_u32_(t_ptr_ssbo_u32),
+      t_ptr_fn_u32_(mod.type_pointer(spv::StorageClass::Function, t_u32)),
+      cross_mask_(cross_mask),
+      spd_preload_mask_(spd_preload_mask) {
+    for (uint32_t r = 0u; r < 64u; ++r) {
+        var_id_[r] = SpvId{0u};
+        preload_val_[r] = SpvId{0u};
+        local_val_[r] = SpvId{0u};
+    }
+}
+
+void VhHybridRegFile::emit_function_vars(bool debug_symbols) {
+    uint64_t m = cross_mask_;
+    while (m != 0ULL) {
+        const uint32_t r = static_cast<uint32_t>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
+        var_id_[r] = mod_.emit_function_variable(t_ptr_fn_u32_);
+        ++num_func_vars_;
+        if (debug_symbols) {
+            char name[16];
+            std::snprintf(name, sizeof(name), "r%u_var", r);
+            mod_.debug_name(var_id_[r], name);
+        }
+    }
+}
+
+SpvId VhHybridRegFile::load_in_buf_word(uint32_t word_index) {
+    const SpvId idxs[2] = {mod_.const_u32(0u), mod_.const_u32(word_index)};
+    const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, in_buf_, idxs);
+    return mod_.emit_load(t_u32_, ptr);
+}
+
+void VhHybridRegFile::emit_entry_preload(uint64_t entry_live_in) {
+    const SpvId c0 = mod_.const_u32(0u);
+    const uint64_t need_preload = spd_preload_mask_ & (entry_live_in | cross_mask_);
+    uint64_t pm = need_preload;
+    while (pm != 0ULL) {
+        const uint32_t r = static_cast<uint32_t>(__builtin_ctzll(pm));
+        pm &= (pm - 1ULL);
+        preload_val_[r] = load_in_buf_word(r);
+    }
+
+    // Initialize every cross_mask OpVariable Function slot cleanly at function entry.
+    uint64_t cm = cross_mask_;
+    while (cm != 0ULL) {
+        const uint32_t r = static_cast<uint32_t>(__builtin_ctzll(cm));
+        cm &= (cm - 1ULL);
+        const SpvId init_v = preload_val_[r].valid() ? preload_val_[r] : c0;
+        mod_.emit_store(var_id_[r], init_v);
+        ++num_stores_;
+    }
+}
+
+void VhHybridRegFile::begin_block(uint32_t bb_idx) noexcept {
+    cur_bb_ = bb_idx;
+    dirty_mask_ = 0ULL;
+    for (uint32_t r = 0u; r < 64u; ++r) {
+        local_val_[r] = SpvId{0u};
+    }
+    if (bb_idx == 0u) {
+        for (uint32_t r = 0u; r < 64u; ++r) {
+            if (preload_val_[r].valid() && ((cross_mask_ >> r) & 1ULL) == 0ULL) {
+                local_val_[r] = preload_val_[r];
+            }
+        }
+    }
+}
+
+void VhHybridRegFile::flush_block(uint64_t live_out_mask) {
+    uint64_t to_flush = dirty_mask_ & live_out_mask & cross_mask_;
+    while (to_flush != 0ULL) {
+        const uint32_t r = static_cast<uint32_t>(__builtin_ctzll(to_flush));
+        to_flush &= (to_flush - 1ULL);
+        mod_.emit_store(var_id_[r], local_val_[r]);
+        ++num_stores_;
+    }
+    dirty_mask_ = 0ULL;
+}
+
+SpvId VhHybridRegFile::read_gpr32(uint8_t reg) {
+    const uint8_t r = reg & 63u;
+    if (local_val_[r].valid()) {
+        ++num_ssa_forwards_;
+        return local_val_[r];
+    }
+    if ((cross_mask_ >> r) & 1ULL) {
+        const SpvId v = mod_.emit_load(t_u32_, var_id_[r]);
+        ++num_loads_;
+        local_val_[r] = v;
+        return v;
+    }
+    if (cur_bb_ == 0u && preload_val_[r].valid()) {
+        local_val_[r] = preload_val_[r];
+        return preload_val_[r];
+    }
+    return mod_.const_u32(0u);
+}
+
+void VhHybridRegFile::write_gpr32(uint8_t reg, SpvId val_u32) {
+    const uint8_t r = reg & 63u;
+    local_val_[r] = val_u32;
+    dirty_mask_ |= (1ULL << r);
+}
+
+SpvId VhHybridRegFile::read_fau32(uint8_t fau_page, uint8_t index) {
+    const uint32_t flat = 64u + ((static_cast<uint32_t>(fau_page) * 64u + static_cast<uint32_t>(index)) & 63u);
+    return load_in_buf_word(flat);
+}
+
+SpvId VhHybridRegFile::read_special64(uint8_t /*fau_page*/, uint8_t /*spec_idx*/) {
+    return mod_.const_u64(0ULL);
+}
+
+}  // namespace v2s
