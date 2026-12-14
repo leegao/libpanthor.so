@@ -300,6 +300,26 @@ WAVE9_CASES: List[str] = [
 ]
 
 
+WAVE10_CASES: List[str] = [
+    # Image blits & depth/stencil clear (3 cases)
+    "dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r8g8b8a8_unorm.r8g8b8a8_unorm.optimal_optimal_nearest",
+    "dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r8g8b8a8_unorm.r8g8b8a8_unorm.optimal_optimal_linear",
+    "dEQP-VK.api.image_clearing.core.clear_depth_stencil_image.2d.multiple_layers.d16_unorm",
+    # Subgroup vote & ballot (3 cases)
+    "dEQP-VK.subgroups.vote.compute.subgroupall_uint",
+    "dEQP-VK.subgroups.vote.compute.subgroupallequal_bool",
+    "dEQP-VK.subgroups.ballot.compute.compute",
+    # Compute bitwise SSBO atomics (3 cases)
+    "dEQP-VK.glsl.atomic_operations.and_unsigned_compute",
+    "dEQP-VK.glsl.atomic_operations.or_unsigned_compute",
+    "dEQP-VK.glsl.atomic_operations.xor_unsigned_compute",
+    # Instanced draw & depth clamp/clip (3 cases)
+    "dEQP-VK.draw.renderpass.simple_draw.simple_draw_instanced_triangle_strip",
+    "dEQP-VK.pipeline.monolithic.depth.depth_clamp_zero_one.d32_sfloat_no_clamp_no_clip",
+    "dEQP-VK.pipeline.monolithic.depth.depth_clamp_zero_one.d32_sfloat_s8_uint_no_clamp_no_clip",
+]
+
+
 def build_icd_env(
     icd: str,
     repo_root: Path,
@@ -469,7 +489,8 @@ def main() -> int:
     parser.add_argument("--wave7", action="store_true", help="Run the 24-case Wave-7 expansion suite (subgroups, 3D/cube textures, dynamic rendering).")
     parser.add_argument("--wave8", action="store_true", help="Run the 12-case Wave-8 expansion suite (indirect draw, sync2, compute atomics, dynamic state).")
     parser.add_argument("--wave9", action="store_true", help="Run the 12-case Wave-9 expansion suite (storage image load/store & atomics, MSAA resolve, push descriptors, indirect compute).")
-    parser.add_argument("--all-waves", action="store_true", help="Run Wave-1..5 (160) + Wave-6 (16) + Wave-7 (24) + Wave-8 (12) + Wave-9 (12) = 224 cases.")
+    parser.add_argument("--wave10", action="store_true", help="Run the 12-case Wave-10 expansion suite (AFBC blits, depth clear, subgroup vote/ballot, bitwise atomics, depth clamp/clip).")
+    parser.add_argument("--all-waves", action="store_true", help="Run Wave-1..5 (160) + Wave-6 (16) + Wave-7 (24) + Wave-8 (12) + Wave-9 (12) + Wave-10 (12) = 236 cases.")
     parser.add_argument("--filter", default="", help="Optional substring filter on selected cases.")
     parser.add_argument("--out-json", type=Path, default=None, help="Write full JSON report here.")
     args = parser.parse_args()
@@ -500,7 +521,9 @@ def main() -> int:
         ]
     else:
         if args.all_waves:
-            cases = DEFAULT_CASES + WAVE6_CASES + WAVE7_CASES + WAVE8_CASES + WAVE9_CASES
+            cases = DEFAULT_CASES + WAVE6_CASES + WAVE7_CASES + WAVE8_CASES + WAVE9_CASES + WAVE10_CASES
+        elif args.wave10:
+            cases = WAVE10_CASES
         elif args.wave9:
             cases = WAVE9_CASES
         elif args.wave8:

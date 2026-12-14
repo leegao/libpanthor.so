@@ -40,6 +40,11 @@ EXTENDED_CLASSES = {
     "subgroup",
     "memory",
     "sync",
+    "graphics",
+    "texture",
+    "raytracing",
+    "geometry",
+    "nop",
 }
 
 BOUNDARY_VECTORS = [
@@ -230,6 +235,113 @@ def run_z3_extended_proof(op: dict) -> int:
         prove_unsat("sync_advances_epoch", next_epoch != (epoch + z3.BitVecVal(1, 32)))
         return proofs
 
+    if sc == "graphics":
+        if ir_op in ("iadd", "isub"):
+            base64 = z3.BitVec("gfx_base64", 64)
+            off64 = z3.BitVec("gfx_off64", 64)
+            act = z3.BitVec("gfx_act", 32)
+            res, out_act = gen.z3_eval_graphics(ir_op, op["name"], base64, off64, off64, act)
+            if ir_op == "iadd":
+                prove_unsat("seg_add_sub_inverse", (res - off64) != base64)
+            else:
+                prove_unsat("seg_sub_add_inverse", (res + off64) != base64)
+            prove_unsat("seg_preserves_active", out_act != act)
+            return proofs
+        a = z3.BitVec("gfx_a", 32)
+        b = z3.BitVec("gfx_b", 32)
+        c = z3.BitVec("gfx_c", 32)
+        d = z3.BitVec("gfx_d", 32)
+        res, out_d = gen.z3_eval_graphics(ir_op, op["name"], a, b, c, d)
+        if ir_op == "ld_var":
+            if "FLAT" in op["name"]:
+                prove_unsat("ld_var_flat_provoking", res != a)
+            else:
+                res_const, _ = gen.z3_eval_graphics(ir_op, op["name"], a, a, c, d)
+                prove_unsat("ld_var_const_attrib", res_const != a)
+        elif ir_op == "ld_var_special":
+            res_w, _ = gen.z3_eval_graphics(ir_op, op["name"], a, b, c, d + z3.BitVecVal(4, 32))
+            res_0, _ = gen.z3_eval_graphics(ir_op, op["name"], a, b, c, z3.BitVecVal(0, 32))
+            prove_unsat("ld_var_special_idx0", res_0 != a)
+            prove_unsat("ld_var_special_mod4", z3.And((d & z3.BitVecVal(3, 32)) != z3.BitVecVal(3, 32), res_w != res))
+        elif ir_op == "blend":
+            res_zero, _ = gen.z3_eval_graphics(ir_op, op["name"], a, b, z3.BitVecVal(0, 32), d)
+            res_all, _ = gen.z3_eval_graphics(ir_op, op["name"], a, b, z3.BitVecVal(0xFFFFFFFF, 32), d)
+            prove_unsat("blend_mask0_preserves_dst", res_zero != b)
+            prove_unsat("blend_mask_all_writes_src", res_all != a)
+        elif ir_op == "atest":
+            prove_unsat("atest_monotone", (res & ~a) != z3.BitVecVal(0, 32))
+            res2, _ = gen.z3_eval_graphics(ir_op, op["name"], res, b, c, d)
+            prove_unsat("atest_idempotent", res2 != res)
+        else:
+            prove_unsat("zs_emit_preserves_active", out_d != d)
+            prove_unsat("zs_emit_depth_passthrough", res != a)
+        return proofs
+
+    if sc == "texture":
+        plane_va = z3.BitVec("tex_va", 64)
+        hi16 = z3.BitVec("tex_hi16", 16)
+        plane_hi = z3.Concat(hi16, z3.Extract(47, 0, plane_va))
+        cx = z3.BitVec("tex_cx", 32)
+        dim_x = z3.BitVec("tex_dim_x", 32)
+        z_layer = z3.BitVec("tex_z", 32)
+        samp = z3.BitVec("tex_s", 32)
+        scnt = z3.BitVec("tex_scnt", 32)
+        sstride = z3.BitVec("tex_sstride", 32)
+        va48, clamped_x, slice_off = gen.z3_eval_texture(ir_op, plane_va, cx, dim_x, z_layer, samp, scnt, sstride)
+        va48_hi, _, _ = gen.z3_eval_texture(ir_op, plane_hi, cx, dim_x, z_layer, samp, scnt, sstride)
+        prove_unsat("tex_va48_upper_ignored", va48 != va48_hi)
+        prove_unsat("tex_clamp_in_bounds", z3.And(z3.UGT(dim_x, z3.BitVecVal(0, 32)), z3.UGE(clamped_x, dim_x)))
+        _, _, slice_next = gen.z3_eval_texture(ir_op, plane_va, cx, dim_x, z_layer, samp + z3.BitVecVal(1, 32), scnt, sstride)
+        prove_unsat(
+            "tex_msaa_slice_step",
+            z3.And(z3.ULT(samp, z3.BitVecVal(0xFFFFFFFF, 32)), (slice_next - slice_off) != z3.ZeroExt(32, sstride)),
+        )
+        return proofs
+
+    if sc == "raytracing":
+        p0 = z3.BitVec("rt_p0", 32)
+        p1 = z3.BitVec("rt_p1", 32)
+        p2 = z3.BitVec("rt_p2", 32)
+        p3 = z3.BitVec("rt_p3", 32)
+        hit = gen.z3_eval_raytracing(ir_op, p0, p1, p2, p3)
+        if ir_op == "rt_ray_box":
+            prove_unsat("rt_box_empty_miss", z3.And(p0 > p1, hit != z3.BitVecVal(0, 1)))
+            prove_unsat("rt_box_after_tmax_miss", z3.And(p0 > p3, hit != z3.BitVecVal(0, 1)))
+        else:
+            prove_unsat("rt_tri_neg_u_miss", z3.And(p0 < z3.BitVecVal(0, 32), hit != z3.BitVecVal(0, 1)))
+            prove_unsat("rt_tri_neg_v_miss", z3.And(p1 < z3.BitVecVal(0, 32), hit != z3.BitVecVal(0, 1)))
+        return proofs
+
+    if sc == "geometry":
+        x_ndc = z3.BitVec("geo_x", 32)
+        z_ndc = z3.BitVec("geo_z", 32)
+        w_in = z3.BitVec("geo_w", 32)
+        sx = z3.BitVec("geo_sx", 32)
+        ox = z3.BitVec("geo_ox", 32)
+        xw0, z_out, w_out = gen.z3_eval_geometry(ir_op, z3.BitVecVal(0, 32), z_ndc, w_in, sx, ox)
+        prove_unsat("vp_zero_ndc_is_offset", xw0 != ox)
+        if ir_op == "viewport_transform_z0w1":
+            prove_unsat("vp_z0w1_z_is_zero", z_out != z3.BitVecVal(0, 32))
+            prove_unsat("vp_z0w1_w_is_one", w_out != z3.BitVecVal(1, 32))
+        elif ir_op == "viewport_transform_w1":
+            prove_unsat("vp_w1_w_is_one", w_out != z3.BitVecVal(1, 32))
+        else:
+            prove_unsat("vp_preserves_w", w_out != w_in)
+        return proofs
+
+    if sc == "nop":
+        pc = z3.BitVec("nop_pc", 32)
+        rv = z3.BitVec("nop_rv", 32)
+        act = z3.BitVec("nop_act", 32)
+        npc, nrv, nact, flt = gen.z3_eval_nop(ir_op, pc, rv, act)
+        if ir_op == "kaboom":
+            prove_unsat("kaboom_traps", flt == z3.BitVecVal(0, 32))
+            prove_unsat("kaboom_kills_lanes", nact != z3.BitVecVal(0, 32))
+        else:
+            prove_unsat("nop_advances_pc", npc != (pc + z3.BitVecVal(1, 32)))
+            prove_unsat("nop_preserves_state", z3.Or(nrv != rv, nact != act, flt != z3.BitVecVal(0, 32)))
+        return proofs
+
     return 0
 
 
@@ -417,13 +529,13 @@ def main() -> int:
     total_verified = len(alu_specs) + len(ext_specs)
     mode = (
         f"Z3 SMT ({z3_proofs} UNSAT proofs: {z3_proofs - ext_z3_proofs - v2s_proofs} ALU + "
-        f"{ext_z3_proofs} atomic/cf/subgroup/memory/sync + {v2s_proofs} valhall2spirv) + boundary matrix"
+        f"{ext_z3_proofs} all 10 extended classes + {v2s_proofs} valhall2spirv) + boundary matrix"
         if gen.HAS_Z3
         else "offline bit-exact boundary matrix (Z3 codegen syntax-checked)"
     )
     print(
         f"[PASS] test_nterp_z3_miter: verified {total_verified}/{gen.TOTAL_SPECS} specs "
-        f"({len(alu_specs)} ALU + {len(ext_specs)} atomic/control_flow/subgroup/memory/sync), "
+        f"({len(alu_specs)} ALU + {len(ext_specs)} all 10 extended classes), "
         f"{total_arch_mod_combos} (arch x StageA x StageC) combos, 0 false SATs [{mode}]."
     )
     return 0

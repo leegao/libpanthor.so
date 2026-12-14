@@ -989,7 +989,7 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
                 static_cast<uint64_t>(iz) * static_cast<uint64_t>(si.levels) * 32ULL;
             uint32_t lp_words[8] = {};
             if (vulkend_mem_read(dispatch->mem, dispatch->as_nr, layer_plane_va, lp_words, 32u, VULKEND_ACCESS_READ).ok) {
-                uint64_t lp = (static_cast<uint64_t>(lp_words[3]) << 32) | static_cast<uint64_t>(lp_words[2]);
+                uint64_t lp = (static_cast<uint64_t>(lp_words[3] & 0xFFFFu) << 32) | static_cast<uint64_t>(lp_words[2]);
                 if (lp != 0) afbc_plane_ptr = lp;
             }
         }

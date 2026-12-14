@@ -1628,17 +1628,26 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                                     m &= (m - 1ULL);
                                 }
                             }
-                            uint32_t lx = lid % lsx;
-                            uint32_t ly = (lid / lsx) % lsy;
-                            uint32_t lz = lid / (lsx * lsy);
-                            warp.gpr[l][55] = ((ly & 0xFFFFu) << 16) | (lx & 0xFFFFu);
-                            warp.gpr[l][56] = lz & 0xFFFFu;
-                            warp.gpr[l][57] = wx;
-                            warp.gpr[l][58] = wy;
-                            warp.gpr[l][59] = wz;
-                            warp.gpr[l][60] = wx * lsx + lx;
-                            warp.gpr[l][61] = wy * lsy + ly;
-                            warp.gpr[l][62] = wz * lsz + lz;
+                            uint32_t lx, ly, lz;
+                            if (lsy == 1u && lsz == 1u) {
+                                lx = lid;
+                                ly = 0u;
+                                lz = 0u;
+                            } else {
+                                lx = lid % lsx;
+                                uint32_t t = lid / lsx;
+                                ly = t % lsy;
+                                lz = t / lsy;
+                            }
+                            uint32_t *g = warp.gpr[l];
+                            g[55] = ((ly & 0xFFFFu) << 16) | (lx & 0xFFFFu);
+                            g[56] = lz & 0xFFFFu;
+                            g[57] = wx;
+                            g[58] = wy;
+                            g[59] = wz;
+                            g[60] = wx * lsx + lx;
+                            g[61] = wy * lsy + ly;
+                            g[62] = wz * lsz + lz;
                             for (uint32_t s = 0; s < dispatch->ssbo_count && s < 4u; ++s) {
                                 warp.gpr[l][s * 2u] = static_cast<uint32_t>(dispatch->ssbo_vas[s] & 0xFFFFFFFFULL);
                                 warp.gpr[l][s * 2u + 1u] = static_cast<uint32_t>(dispatch->ssbo_vas[s] >> 32);

@@ -234,6 +234,8 @@ struct DepthStencilDesc {
     bool stencil_enable = false;
     bool depth_write = false;
     bool depth_test = false;
+    bool depth_cull_enable = true;
+    uint32_t depth_clamp_mode = 2u; /* 0=None, 1=[0,1], 2=Bounds, 3=Bounds+[0,1] */
     uint32_t depth_func = 7u; /* Always */
     uint32_t front_cmp = 7u, front_sfail = 0u, front_dfail = 0u, front_dpass = 0u;
     uint32_t back_cmp = 7u, back_sfail = 0u, back_dfail = 0u, back_dpass = 0u;
@@ -391,6 +393,8 @@ static void parse_blend_and_ds_raw(struct vulkend_mem *mem,
             draw.ds.back_vmask = static_cast<uint8_t>((ds[1] >> 24) & 0xFFu);
             draw.ds.front_ref = static_cast<uint8_t>(ds[2] & 0xFFu);
             draw.ds.back_ref = static_cast<uint8_t>((ds[2] >> 8) & 0xFFu);
+            draw.ds.depth_cull_enable = ((ds[4] >> 22) & 1u) != 0;
+            draw.ds.depth_clamp_mode = (ds[4] >> 23) & 3u;
             draw.ds.depth_write = ((ds[4] >> 27) & 1u) != 0;
             draw.ds.depth_func = (ds[4] >> 29) & 7u;
             draw.ds.depth_test = (draw.ds.depth_func != 7u) || draw.ds.depth_write;
@@ -625,13 +629,15 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
     if (live_mask == 0u) return;
 
     auto clamp_draw_depth = [&draw, &fb](float z) noexcept {
-        if (std::isfinite(draw.min_z) && std::isfinite(draw.max_z) &&
-            (draw.min_z != 0.0f || draw.max_z != 0.0f)) {
-            float lo = std::min(draw.min_z, draw.max_z);
-            float hi = std::max(draw.min_z, draw.max_z);
-            z = std::clamp(z, lo, hi);
+        if (draw.ds.depth_clamp_mode == 2u || draw.ds.depth_clamp_mode == 3u) {
+            if (std::isfinite(draw.min_z) && std::isfinite(draw.max_z) &&
+                (draw.min_z != 0.0f || draw.max_z != 0.0f)) {
+                float lo = std::min(draw.min_z, draw.max_z);
+                float hi = std::max(draw.min_z, draw.max_z);
+                z = std::clamp(z, lo, hi);
+            }
         }
-        if (fb.zs_fmt != 14u) {
+        if (draw.ds.depth_clamp_mode == 1u || draw.ds.depth_clamp_mode == 3u || fb.zs_fmt != 14u) {
             z = clamp01(z);
         }
         return z;
@@ -1872,8 +1878,10 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                     }
                 }
             }
-        } else if (!ri.clean_write && ri.dst_va != 0 && (ri.blk_fmt == 12u || ri.blk_fmt == 13u) &&
-                   ri.bpp >= 1u && ri.bpp <= 4u) {
+        } else if (ri.dst_va != 0 && (ri.blk_fmt == 12u || ri.blk_fmt == 13u) &&
+                   ri.bpp >= 1u && ri.bpp <= 4u &&
+                   (!ri.clean_write || fb.min_x > 0u || fb.min_y > 0u ||
+                    fb.max_x + 1u < fb.width || fb.max_y + 1u < fb.height)) {
             vulkend_afbc_desc_t desc{};
             desc.width = fb.width;
             desc.height = fb.height;
@@ -1904,8 +1912,11 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                     std::vector<uint8_t> lin(static_cast<size_t>(fb.width) * fb.height * ri.bpp, 0);
                     if (vulkend_afbc_decode(&desc, afbc_buf.data(), afbc_buf.size(),
                                             lin.data(), fb.width * ri.bpp) == VULKEND_FAULT_NONE) {
-                        for (uint32_t y = fb.min_y; y <= fb.max_y; ++y) {
-                            for (uint32_t x = fb.min_x; x <= fb.max_x; ++x) {
+                        for (uint32_t y = 0u; y < fb.height; ++y) {
+                            for (uint32_t x = 0u; x < fb.width; ++x) {
+                                const bool in_bbox = (x >= fb.min_x && x <= fb.max_x &&
+                                                      y >= fb.min_y && y <= fb.max_y);
+                                if (ri.clean_write && in_bbox) continue;
                                 size_t idx = static_cast<size_t>(y) * fb.width + x;
                                 const uint8_t *px = lin.data() + idx * ri.bpp;
                                 if (ri.is_raw) {
