@@ -77,3 +77,4 @@ third_party/prebuilts/vkcts/
 shadercache.bin
 upstream/
 .obsidian/
+third_party/prebuilts/spirv-tools/
