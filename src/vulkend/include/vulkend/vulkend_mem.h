@@ -121,6 +121,37 @@ bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
                                vulkend_mem_status_t *out_status);
 
 void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr);
+
+/**
+ * GPU-side open-addressed 48-bit Guest-VA -> Host-BDA hash table slot
+ * bound at Set 0 Binding 14 (4,096 slots x 16 bytes = 64 KiB).
+ * A slot with host_bda == 0 is empty / unmapped.
+ */
+#define VULKEND_BDA_HASH_SLOTS 4096U
+#define VULKEND_BDA_HASH_MULT  0x9E3779B97F4A7C15ULL
+
+typedef struct vulkend_bda_hash_slot {
+    uint64_t guest_vpn;  /* 36-bit VPN: (guest_va & 0x0000FFFFFFFFFFFFULL) >> 12 */
+    uint64_t host_bda;   /* 4 KiB-aligned Host VkDeviceAddress (0 = empty) */
+} vulkend_bda_hash_slot_t;
+
+/**
+ * Populates a 64 KiB open-addressed GPU hash table from the per-AS bda_radix
+ * map using linear probing. Returns the number of mapped 4 KiB pages inserted.
+ */
+uint32_t vulkend_mem_bda_fill_hash_table(struct vulkend_mem *mem,
+                                         uint32_t as_nr,
+                                         vulkend_bda_hash_slot_t *slots,
+                                         uint32_t slot_count);
+
+/**
+ * CPU reference lookup matching the GPU %fn_bda_translate linear-probe hash
+ * algorithm. Returns the translated host BDA (page_base + page_off), or 0 if
+ * the 48-bit guest VA is unmapped.
+ */
+uint64_t vulkend_mem_bda_lookup_hash_table(const vulkend_bda_hash_slot_t *slots,
+                                           uint32_t slot_count,
+                                           uint64_t guest_va);
 void vulkend_mem_invalidate_tlb(struct vulkend_mem *mem);
 
 /**

@@ -273,8 +273,12 @@ int main() {
     }
     std::printf("[PASS] Case 1: VULKEND_MODE_LOCKSTEP_DIFF matched Lavapipe vs src/nterp (0 diffs).\n");
 
-    /* Case 2: Divergent SPIR-V (+8) vs Valhall nterp (+7) -> caught cleanly (lockstep_diffs == 1) */
+    /* Case 2: Divergent SPIR-V (+8) vs Valhall nterp (+7) -> caught cleanly (lockstep_diffs == 1)
+     * and emits Workstream 4C one-command reproducer bundle under VULKEND_REPRO_DIR. */
     vulkend_device_destroy(dev);
+
+    const std::string repro_root = "vulkend_repro_test_out";
+    setenv("VULKEND_REPRO_DIR", repro_root.c_str(), 1);
 
     dev = vulkend_device_create(&cfg);
     CHECK(dev != nullptr);
@@ -289,7 +293,27 @@ int main() {
     vulkend_get_stats(dev, &st);
     CHECK(st.lockstep_checks == 1u);
     CHECK(st.lockstep_diffs == 1u);
-    std::printf("[PASS] Case 2: VULKEND_MODE_LOCKSTEP_DIFF detected divergent SPIR-V vs src/nterp.\n");
+
+    char hash_dir[256];
+    std::snprintf(hash_dir, sizeof(hash_dir), "%s/repro_shader_%016llx",
+                  repro_root.c_str(), (unsigned long long)code_hash);
+    const char *expected_files[6] = {
+        "guest_shader.bin", "translated.spv", "initial_state.bin",
+        "nterp_final.bin", "vulkend_final.bin", "repro.sh",
+    };
+    for (const char *fn : expected_files) {
+        std::string full = std::string(hash_dir) + "/" + fn;
+        FILE *fp = std::fopen(full.c_str(), "rb");
+        CHECK(fp != nullptr);
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fclose(fp);
+        CHECK(sz > 0);
+    }
+    std::string run_repro = std::string("env -u BASH_ENV bash ") + hash_dir + "/repro.sh > /dev/null 2>&1";
+    CHECK(std::system(run_repro.c_str()) == 0);
+    unsetenv("VULKEND_REPRO_DIR");
+    std::printf("[PASS] Case 2: VULKEND_MODE_LOCKSTEP_DIFF detected mismatch + emitted reproducer bundle.\n");
 
     vulkend_device_destroy(dev);
     std::printf("ALL test_vulkend_lockstep_diff PASSED\n");

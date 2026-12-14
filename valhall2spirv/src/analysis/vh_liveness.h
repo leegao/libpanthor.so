@@ -43,7 +43,9 @@ public:
                     SpvTypeId t_u32,
                     SpvTypeId t_ptr_ssbo_u32,
                     uint64_t cross_mask,
-                    uint64_t spd_preload_mask);
+                    uint64_t spd_preload_mask,
+                    uint32_t fau_base_word = 64u,
+                    uint32_t fau_word_mask = 63u);
 
     /**
      * Emits OpVariable Function %u32 declarations for all `cross_mask` registers.
@@ -58,6 +60,9 @@ public:
      * so no OpLoad can ever read an uninitialized variable.
      */
     void emit_entry_preload(uint64_t entry_live_in);
+
+    /** Sets a compute built-in preload value for `reg` at function entry. */
+    void set_builtin_preload(uint8_t reg, SpvId val_u32);
 
     /** Resets intra-block local_val[64] and dirty_mask at the start of a basic block. */
     void begin_block(uint32_t bb_idx) noexcept;
@@ -88,6 +93,8 @@ private:
 
     uint64_t cross_mask_ = 0ULL;
     uint64_t spd_preload_mask_ = 0ULL;
+    uint32_t fau_base_word_ = 64u;
+    uint32_t fau_word_mask_ = 63u;
 
     SpvId var_id_[64];
     SpvId preload_val_[64];

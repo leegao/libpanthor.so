@@ -1089,21 +1089,17 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         return false;
     }
 
-    /* Allocate BDA radix table for graphics Set 0 Binding 14/15. */
-    constexpr size_t kGfxBdaRadixEntries = 1024u;
+    /* Allocate 64 KiB (4,096-slot) open-addressed BDA hash table for graphics Set 0 Binding 14. */
+    constexpr size_t kGfxBdaTableBytes = VULKEND_BDA_HASH_SLOTS * sizeof(vulkend_bda_hash_slot_t);
     ArenaAllocation gfx_bda_radix{};
-    if (!arena_alloc(kGfxBdaRadixEntries * sizeof(uint32_t), 64u, &gfx_bda_radix, stats)) {
+    if (!arena_alloc(kGfxBdaTableBytes, 64u, &gfx_bda_radix, stats)) {
         cleanup();
         return false;
     }
-    auto *gfx_radix_u32 = static_cast<uint32_t *>(gfx_bda_radix.cpu_ptr);
-    std::memset(gfx_radix_u32, 0, kGfxBdaRadixEntries * sizeof(uint32_t));
-    gfx_radix_u32[0] = 1u;
-    for (uint32_t i = 0; i < pass->rt_count; ++i) {
-        if (pass->rts[i].guest_va != 0) {
-            gfx_radix_u32[(pass->rts[i].guest_va >> 12) & (kGfxBdaRadixEntries - 1u)] = 1u;
-        }
-    }
+    vulkend_mem_bda_fill_hash_table(
+        mem_, pass->as_nr,
+        static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr),
+        VULKEND_BDA_HASH_SLOTS);
 
     /* Allocate and update Set 0 (VS/FS FAU + Fault FB + BDA Radix) and Set 2 (Textures + Samplers). */
     vk_.reset_desc_pool(device_, desc_pool_, 0);
@@ -1123,7 +1119,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         {vs_fau_alloc.buffer, vs_fau_alloc.offset, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t)},
         {fs_fau_alloc.buffer, fs_fau_alloc.offset, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t)},
         {fault_fb_alloc.buffer, fault_fb_alloc.offset, 64u},
-        {gfx_bda_radix.buffer, gfx_bda_radix.offset, kGfxBdaRadixEntries * sizeof(uint32_t)},
+        {gfx_bda_radix.buffer, gfx_bda_radix.offset, kGfxBdaTableBytes},
         {fault_fb_alloc.buffer, fault_fb_alloc.offset, 64u},
     };
     VkDescriptorImageInfo s2_imgs[VULKEND_MAX_GFX_TEXTURES] = {};

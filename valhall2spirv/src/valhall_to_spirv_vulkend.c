@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern int vh_translate_vulkend_compute_c(const vulkend_shader_request_t *req,
+                                          vulkend_spirv_output_t *out);
+
 static void emit_v2s_diag(const vulkend_diagnostics_sink_t *sink,
                           vulkend_diag_severity_t severity,
                           uint32_t pc_bytes,
@@ -68,6 +71,34 @@ static int v2s_translate_to_spirv(void *ctx,
             emit_v2s_diag(req->diag_sink, VULKEND_DIAG_WARNING, 0u,
                           "valhall2spirv: unsupported shader stage; falling back to nterp");
             return -1;
+    }
+
+    if (req->stage == VULKEND_STAGE_COMPUTE) {
+        vulkend_spirv_output_t cpp_out;
+        memset(&cpp_out, 0, sizeof(cpp_out));
+        int crc = vh_translate_vulkend_compute_c(req, &cpp_out);
+        if (crc == 0 && cpp_out.words && cpp_out.word_count > 0) {
+            *out = cpp_out;
+            if (vctx) vctx->translate_successes++;
+            return 0;
+        }
+        if (cpp_out.status == VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP) {
+            *out = cpp_out;
+            valhall_to_spirv_record_unsupported_op(vctx, out->unsupported_opcode);
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "valhall2spirv: unsupported Valhall opcode 0x%03x at PC=0x%04x",
+                     out->unsupported_opcode, out->fault_pc_offset);
+            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_WARNING, out->fault_pc_offset, msg);
+            return -1;
+        }
+        if (cpp_out.status == VULKEND_TRANSLATE_ERR_OUT_OF_MEMORY) {
+            *out = cpp_out;
+            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, out->fault_pc_offset,
+                          "valhall2spirv: out of memory during translation");
+            return -1;
+        }
+        /* Legacy synthetic valhall_encode_insn() mock tests fall through to legacy path. */
     }
 
     const vulkend_descriptor_layout_t layout = req->descriptor_layout.layout_valid

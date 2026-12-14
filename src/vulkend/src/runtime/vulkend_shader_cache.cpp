@@ -79,7 +79,8 @@ bool ShaderCache::find_spirv_override(uint64_t code_hash, std::vector<uint32_t> 
 bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
                                         VkShaderModule *out_mod,
                                         vulkend_spirv_output_t *out_meta,
-                                        bool *out_illegal_encoding) {
+                                        bool *out_illegal_encoding,
+                                        std::vector<uint32_t> *out_spv_words) {
     if (!req || !out_mod) return false;
     std::vector<uint32_t> local_spirv;
     vulkend_spirv_output_t spirv_out{};
@@ -148,6 +149,9 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
     VkShaderModule mod = VK_NULL_HANDLE;
     VkResult vr = vk_->create_shader_module(dev_, &sm_ci, nullptr, &mod);
 
+    if (out_spv_words && spirv_out.words && spirv_out.word_count > 0) {
+        out_spv_words->assign(spirv_out.words, spirv_out.words + spirv_out.word_count);
+    }
     if (out_meta) {
         *out_meta = spirv_out;
         out_meta->words = nullptr;
@@ -194,11 +198,13 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
 
     VkShaderModule mod = VK_NULL_HANDLE;
     vulkend_spirv_output_t meta{};
-    if (!resolve_shader_module(req, &mod, &meta, out_illegal_encoding)) {
+    std::vector<uint32_t> spv_words;
+    if (!resolve_shader_module(req, &mod, &meta, out_illegal_encoding, &spv_words)) {
         return false;
     }
 
     CachedComputePso pso{};
+    pso.spv_words = std::move(spv_words);
     pso.used_fau_words = meta.used_fau_words;
     pso.used_ssbo_mask = meta.used_ssbo_mask;
     pso.uses_bda = meta.uses_bda;

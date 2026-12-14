@@ -145,7 +145,48 @@ int main() {
     check_eq(vulkend_encode_as_faultstatus(VULKEND_FAULT_INSTR_INVALID_ENC, 0, VULKEND_FAULT_ACCESS_EXEC),
              0x350u, "INSTR_INVALID_ENC");
 
+    /* Workstream 4B: 4,096-slot (64 KiB) open-addressed 48-bit BDA hash table aliasing test */
+    const uint64_t va_alias_a = 0x0000A50012340000ULL;
+    const uint64_t va_alias_b = 0x00005A0012340000ULL;
+    const uint64_t bda_a = 0x00007F1100010000ULL;
+    const uint64_t bda_b = 0x00007F2200020000ULL;
+    if (!vulkend_mem_bda_register(mem, 1, va_alias_a, 8192u, bda_a,
+                                  VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE) ||
+        !vulkend_mem_bda_register(mem, 1, va_alias_b, 4096u, bda_b,
+                                  VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) {
+        std::fprintf(stderr, "FAIL: 48-bit BDA sparse register failed\n");
+        std::abort();
+    }
+
+    std::vector<vulkend_bda_hash_slot_t> bda_tbl(VULKEND_BDA_HASH_SLOTS);
+    const uint32_t populated = vulkend_mem_bda_fill_hash_table(mem, 1, bda_tbl.data(),
+                                                               VULKEND_BDA_HASH_SLOTS);
+    if (populated < 4u) {
+        std::fprintf(stderr, "FAIL: expected >=4 BDA hash entries, got %u\n", populated);
+        std::abort();
+    }
+
+    auto check_u64 = [](uint64_t got, uint64_t exp, const char *label) {
+        if (got != exp) {
+            std::fprintf(stderr, "FAIL %s: got=0x%llx expected=0x%llx\n", label,
+                         (unsigned long long)got, (unsigned long long)exp);
+            std::abort();
+        }
+    };
+    check_u64(vulkend_mem_bda_lookup_hash_table(bda_tbl.data(), VULKEND_BDA_HASH_SLOTS,
+                                                va_alias_a + 0x124u),
+              bda_a + 0x124u, "48-bit alias A page 0");
+    check_u64(vulkend_mem_bda_lookup_hash_table(bda_tbl.data(), VULKEND_BDA_HASH_SLOTS,
+                                                va_alias_a + 0x1340u),
+              bda_a + 0x1340u, "48-bit alias A page 1");
+    check_u64(vulkend_mem_bda_lookup_hash_table(bda_tbl.data(), VULKEND_BDA_HASH_SLOTS,
+                                                va_alias_b + 0x124u),
+              bda_b + 0x124u, "48-bit alias B (distinct upper 16 bits)");
+    check_u64(vulkend_mem_bda_lookup_hash_table(bda_tbl.data(), VULKEND_BDA_HASH_SLOTS,
+                                                0x0000DEADBEEF0040ULL),
+              0ULL, "unmapped 48-bit VA returns 0");
+
     vulkend_mem_destroy(mem);
-    std::printf("PASS: test_vulkend_mem_faults (cross-page LPAE, RO/XN/BDA faults)\n");
+    std::printf("PASS: test_vulkend_mem_faults (cross-page LPAE, RO/XN/BDA faults, 48-bit BDA hash)\n");
     return 0;
 }

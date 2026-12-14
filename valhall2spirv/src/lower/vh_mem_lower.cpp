@@ -1,0 +1,1117 @@
+#include "lower/vh_mem_lower.h"
+
+#include <algorithm>
+#include <cstdio>
+
+namespace v2s {
+
+namespace {
+
+constexpr uint32_t kStructTagSsboU32 = 10u;
+constexpr uint32_t kStructTagBdaSlot = 11u;
+constexpr uint32_t kStructTagBdaTable = 12u;
+
+// SPIR-V Scope & MemorySemantics constants (Vulkan 1.3)
+constexpr uint32_t kSpvScopeDevice = 1u;
+constexpr uint32_t kSpvScopeWorkgroup = 2u;
+constexpr uint32_t kSpvMemSemNone = 0x0000u;
+constexpr uint32_t kSpvMemSemAcquireUniform = 0x0042u;       // Acquire (0x2) | UniformMemory (0x40)
+constexpr uint32_t kSpvMemSemAcqRelUniform = 0x0048u;        // AcquireRelease (0x8) | UniformMemory (0x40)
+constexpr uint32_t kSpvMemSemAcqRelWorkgroup = 0x0108u;      // AcquireRelease (0x8) | WorkgroupMemory (0x100)
+constexpr uint32_t kSpvMemSemAcqRelDeviceAll = 0x0148u;      // AcquireRelease | UniformMemory | WorkgroupMemory
+
+uint32_t decode_lea_buf_table(uint64_t raw) noexcept {
+    uint32_t tbl = static_cast<uint32_t>((raw >> 8) & 0xFu);
+    if ((tbl & 12u) == 12u) tbl |= 60u;
+    return tbl;
+}
+
+uint32_t decode_lea_buf_index(uint64_t raw) noexcept {
+    return static_cast<uint32_t>((raw >> 12) & 0xFu);
+}
+
+}  // namespace
+
+bool vh_is_supported_mem_atomic_sync(const VhInsn &insn) noexcept {
+    if (insn.opcode >= kVhTotalSpecs) return false;
+    const VhLowerRule &rule = kVhLowerRules[insn.opcode];
+    switch (rule.dispatch) {
+        case VH_LDISP_MEM:
+            return rule.op == VH_LOP_LEA_BUF ||
+                   rule.op == VH_LOP_LOAD ||
+                   rule.op == VH_LOP_STORE ||
+                   rule.op == VH_LOP_MEM_NOOP;
+        case VH_LDISP_ATOMIC:
+            return rule.op == VH_LOP_ATOM ||
+                   rule.op == VH_LOP_ATOM1 ||
+                   rule.op == VH_LOP_AXCHG ||
+                   rule.op == VH_LOP_ACMPXCHG;
+        case VH_LDISP_SYNC:
+            return rule.op == VH_LOP_BARRIER ||
+                   rule.op == VH_LOP_FENCE ||
+                   rule.op == VH_LOP_FLUSH;
+        default:
+            return false;
+    }
+}
+
+VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
+                                  uint32_t srt_ssbo_count,
+                                  uint32_t wls_size_bytes,
+                                  uint32_t tls_size_bytes,
+                                  bool force_bda_hook) {
+    VhMemScanResult res{};
+    res.uses_wls = (wls_size_bytes > 0u);
+    res.uses_tls = (tls_size_bytes > 0u);
+
+    const bool short_synth = (cfg.insns.size() <= 3u && srt_ssbo_count > 0u);
+    std::array<VhAddrSpace, 64> reg_space{};
+    reg_space.fill(VhAddrSpace::GenericBda);
+    std::array<uint32_t, 64> reg_bind{};
+    reg_bind.fill(0u);
+    uint64_t written_regs = 0ULL;
+
+    for (const auto &bb : cfg.blocks) {
+        reg_space.fill(VhAddrSpace::GenericBda);
+        reg_bind.fill(0u);
+        const uint32_t body_end = bb.term_is_branch_insn ? (bb.end_pc - 1u) : bb.end_pc;
+        for (uint32_t pc = bb.start_pc; pc < body_end; ++pc) {
+            const VhInsn &insn = cfg.insns[pc];
+            if (insn.opcode >= kVhTotalSpecs) continue;
+            const VhLowerRule &rule = kVhLowerRules[insn.opcode];
+
+            if (rule.dispatch == VH_LDISP_SYNC) {
+                if (rule.op == VH_LOP_BARRIER) {
+                    res.uses_barrier = true;
+                }
+                continue;
+            }
+
+            if (rule.dispatch == VH_LDISP_MEM && rule.op == VH_LOP_LEA_BUF) {
+                const uint32_t tbl = decode_lea_buf_table(insn.raw);
+                const uint32_t idx = decode_lea_buf_index(insn.raw);
+                const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                     : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                if (dst < 64u) {
+                    written_regs |= (1ULL << dst);
+                    if (dst + 1u < 64u) written_regs |= (1ULL << (dst + 1u));
+                    if (tbl == 62u) {
+                        reg_space[dst] = VhAddrSpace::Wls;
+                        res.uses_wls = true;
+                    } else if (tbl == 63u) {
+                        reg_space[dst] = VhAddrSpace::Tls;
+                        res.uses_tls = true;
+                    } else if (tbl == 0u && idx < srt_ssbo_count && idx < 16u) {
+                        reg_space[dst] = VhAddrSpace::SrtSsbo;
+                        reg_bind[dst] = idx;
+                        res.used_ssbo_mask |= (1u << idx);
+                    } else {
+                        reg_space[dst] = VhAddrSpace::GenericBda;
+                        res.uses_bda = true;
+                    }
+                }
+                continue;
+            }
+
+            if (rule.dispatch == VH_LDISP_MEM &&
+                (rule.op == VH_LOP_LOAD || rule.op == VH_LOP_STORE)) {
+                const bool has_src0 = (insn.num_srcs > 0u && insn.src[0] != 0xFFu);
+                const uint8_t s0 = has_src0 ? insn.src[0] : 0xFFu;
+                if (short_synth && (!has_src0 || (s0 == 0u && ((written_regs & 1ULL) == 0ULL)))) {
+                    res.used_ssbo_mask |= 1u;
+                    continue;
+                }
+                if (has_src0 && s0 < 64u && reg_space[s0] != VhAddrSpace::GenericBda) {
+                    if (reg_space[s0] == VhAddrSpace::SrtSsbo) {
+                        res.used_ssbo_mask |= (1u << reg_bind[s0]);
+                    }
+                    continue;
+                }
+                res.uses_bda = true;
+                if (rule.op == VH_LOP_STORE && rule.mem_bytes > 0u && rule.mem_bytes < 4u) {
+                    res.uses_subword_bda_store = true;
+                }
+                continue;
+            }
+
+            if (rule.dispatch == VH_LDISP_ATOMIC) {
+                res.uses_bda = true;
+                if (rule.mem_bytes >= 8u) {
+                    res.uses_atomics_i64 = true;
+                }
+                continue;
+            }
+
+            // Non-LEA instruction writing a GPR invalidates its static address provenance.
+            const VhOpMeta &meta = kVhOpMeta[insn.opcode];
+            if (meta.dest_kind != VH_DEST_NONE && meta.dst_w > 0u) {
+                const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                     : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                if (dst < 64u) {
+                    written_regs |= (1ULL << dst);
+                    reg_space[dst] = VhAddrSpace::GenericBda;
+                    if (meta.dest_kind == VH_DEST_FULL64 && dst + 1u < 64u) {
+                        written_regs |= (1ULL << (dst + 1u));
+                        reg_space[dst + 1u] = VhAddrSpace::GenericBda;
+                    }
+                }
+            }
+        }
+    }
+
+    if (force_bda_hook && res.used_ssbo_mask == 0u && !res.uses_wls && !res.uses_tls) {
+        res.uses_bda = true;
+    }
+    return res;
+}
+
+VhMemLower::VhMemLower(SpvModule &mod,
+                       const vulkend_descriptor_layout_t &layout,
+                       const VhMemScanResult &scan,
+                       uint32_t srt_ssbo_count,
+                       uint32_t wls_size_bytes,
+                       uint32_t tls_size_bytes,
+                       bool synthetic_short_ssbo0,
+                       bool debug_symbols)
+    : mod_(mod),
+      layout_(layout.layout_valid ? layout : vulkend_default_descriptor_layout()),
+      scan_(scan),
+      srt_ssbo_count_(std::min<uint32_t>(srt_ssbo_count, 16u)),
+      wls_words_(std::max<uint32_t>((wls_size_bytes + 3u) / 4u, scan.uses_wls ? 256u : 0u)),
+      tls_words_(std::max<uint32_t>((tls_size_bytes + 3u) / 4u, scan.uses_tls ? 64u : 0u)),
+      synthetic_short_ssbo0_(synthetic_short_ssbo0),
+      debug_symbols_(debug_symbols),
+      used_ssbo_mask_(scan.used_ssbo_mask) {
+    srt_ssbos_.fill(SpvId{0u});
+    addr_origin_.fill(VhStaticAddrOrigin{});
+}
+
+void VhMemLower::declare_descriptors_and_builtins(std::vector<SpvId> &out_interface) {
+    t_void_ = mod_.type_void();
+    t_bool_ = mod_.type_bool();
+    t_u32_ = mod_.type_int(32u, false);
+    t_v3u32_ = mod_.type_vector(t_u32_, 3u);
+
+    const SpvTypeId t_rt_u32 = mod_.type_runtime_array(t_u32_);
+    mod_.decorate_u32(t_rt_u32.as_id(), spv::Decoration::ArrayStride, 4u);
+
+    const SpvTypeId ssbo_members[1] = {t_rt_u32};
+    const SpvTypeId t_ssbo_blk = mod_.type_struct(ssbo_members, kStructTagSsboU32);
+    mod_.decorate(t_ssbo_blk.as_id(), spv::Decoration::Block);
+    mod_.member_decorate_u32(t_ssbo_blk, 0u, spv::Decoration::Offset, 0u);
+
+    const SpvTypeId t_ptr_ssbo_blk = mod_.type_pointer(spv::StorageClass::StorageBuffer, t_ssbo_blk);
+    t_ptr_ssbo_u32_ = mod_.type_pointer(spv::StorageClass::StorageBuffer, t_u32_);
+
+    // Set 0 Binding 0: FAU SSBO
+    fau_buf_ = mod_.emit_global_variable(t_ptr_ssbo_blk, spv::StorageClass::StorageBuffer);
+    mod_.decorate_u32(fau_buf_, spv::Decoration::DescriptorSet, layout_.fau_set);
+    mod_.decorate_u32(fau_buf_, spv::Decoration::Binding, layout_.fau_binding);
+    mod_.decorate(fau_buf_, spv::Decoration::NonWritable);
+    out_interface.push_back(fau_buf_);
+    if (debug_symbols_) mod_.debug_name(fau_buf_, "fau_buf");
+
+    // Set 0 Binding 14 & Binding 15: 4,096-slot BDA Hash Table + Fault Feedback SSBO
+    if (scan_.uses_bda) {
+        t_u64_ = mod_.type_int(64u, false);
+        t_ptr_ssbo_u64_ = mod_.type_pointer(spv::StorageClass::StorageBuffer, t_u64_);
+        t_ptr_psb_u32_ = mod_.type_pointer(spv::StorageClass::PhysicalStorageBuffer, t_u32_);
+        t_ptr_psb_u64_ = mod_.type_pointer(spv::StorageClass::PhysicalStorageBuffer, t_u64_);
+
+        const SpvTypeId slot_members[2] = {t_u64_, t_u64_};
+        const SpvTypeId t_slot = mod_.type_struct(slot_members, kStructTagBdaSlot);
+        mod_.member_decorate_u32(t_slot, 0u, spv::Decoration::Offset, 0u);
+        mod_.member_decorate_u32(t_slot, 1u, spv::Decoration::Offset, 8u);
+
+        const SpvTypeId t_slot_arr = mod_.type_runtime_array(t_slot);
+        mod_.decorate_u32(t_slot_arr.as_id(), spv::Decoration::ArrayStride, 16u);
+
+        const SpvTypeId tbl_members[1] = {t_slot_arr};
+        const SpvTypeId t_tbl_blk = mod_.type_struct(tbl_members, kStructTagBdaTable);
+        mod_.decorate(t_tbl_blk.as_id(), spv::Decoration::Block);
+        mod_.member_decorate_u32(t_tbl_blk, 0u, spv::Decoration::Offset, 0u);
+
+        const SpvTypeId t_ptr_tbl = mod_.type_pointer(spv::StorageClass::StorageBuffer, t_tbl_blk);
+        bda_table_buf_ = mod_.emit_global_variable(t_ptr_tbl, spv::StorageClass::StorageBuffer);
+        mod_.decorate_u32(bda_table_buf_, spv::Decoration::DescriptorSet, layout_.bda_table_set);
+        mod_.decorate_u32(bda_table_buf_, spv::Decoration::Binding, layout_.bda_table_binding);
+        mod_.decorate(bda_table_buf_, spv::Decoration::NonWritable);
+        out_interface.push_back(bda_table_buf_);
+
+        fault_fb_buf_ = mod_.emit_global_variable(t_ptr_ssbo_blk, spv::StorageClass::StorageBuffer);
+        mod_.decorate_u32(fault_fb_buf_, spv::Decoration::DescriptorSet, layout_.fault_fb_set);
+        mod_.decorate_u32(fault_fb_buf_, spv::Decoration::Binding, layout_.fault_fb_binding);
+        out_interface.push_back(fault_fb_buf_);
+
+        if (debug_symbols_) {
+            mod_.debug_name(bda_table_buf_, "bda_hash_table");
+            mod_.debug_name(fault_fb_buf_, "fault_feedback");
+        }
+    }
+
+    // Set 1 Binding 0..N-1: SRT SSBOs
+    const uint32_t ssbo_cnt = std::min<uint32_t>(srt_ssbo_count_, layout_.srt_ssbo_count);
+    for (uint32_t i = 0u; i < ssbo_cnt; ++i) {
+        if ((scan_.used_ssbo_mask & (1u << i)) == 0u && !synthetic_short_ssbo0_) {
+            continue;
+        }
+        srt_ssbos_[i] = mod_.emit_global_variable(t_ptr_ssbo_blk, spv::StorageClass::StorageBuffer);
+        mod_.decorate_u32(srt_ssbos_[i], spv::Decoration::DescriptorSet, layout_.srt_ssbo_set);
+        mod_.decorate_u32(srt_ssbos_[i], spv::Decoration::Binding, layout_.srt_ssbo_base_binding + i);
+        out_interface.push_back(srt_ssbos_[i]);
+        if (debug_symbols_) {
+            char nm[24];
+            std::snprintf(nm, sizeof(nm), "srt_ssbo_%u", i);
+            mod_.debug_name(srt_ssbos_[i], nm);
+        }
+    }
+
+    // Set 3 Binding 8 (WLS) + Workgroup shared array
+    if (scan_.uses_wls && wls_words_ > 0u) {
+        const SpvTypeId t_wg_arr = mod_.type_array(t_u32_, mod_.const_u32(wls_words_));
+        const SpvTypeId t_ptr_wg_arr = mod_.type_pointer(spv::StorageClass::Workgroup, t_wg_arr);
+        t_ptr_wg_u32_ = mod_.type_pointer(spv::StorageClass::Workgroup, t_u32_);
+        wls_wg_arr_ = mod_.emit_global_variable(t_ptr_wg_arr, spv::StorageClass::Workgroup);
+        out_interface.push_back(wls_wg_arr_);
+
+        wls_ssbo_ = mod_.emit_global_variable(t_ptr_ssbo_blk, spv::StorageClass::StorageBuffer);
+        mod_.decorate_u32(wls_ssbo_, spv::Decoration::DescriptorSet, layout_.storage_img_set);
+        mod_.decorate_u32(wls_ssbo_, spv::Decoration::Binding, 8u);
+        out_interface.push_back(wls_ssbo_);
+        if (debug_symbols_) {
+            mod_.debug_name(wls_wg_arr_, "wls_shared");
+            mod_.debug_name(wls_ssbo_, "wls_ssbo");
+        }
+    }
+
+    // Set 3 Binding 9 (TLS) + Private scratch array
+    if (scan_.uses_tls && tls_words_ > 0u) {
+        const SpvTypeId t_priv_arr = mod_.type_array(t_u32_, mod_.const_u32(tls_words_));
+        const SpvTypeId t_ptr_priv_arr = mod_.type_pointer(spv::StorageClass::Private, t_priv_arr);
+        t_ptr_priv_u32_ = mod_.type_pointer(spv::StorageClass::Private, t_u32_);
+        tls_priv_arr_ = mod_.emit_global_variable(t_ptr_priv_arr, spv::StorageClass::Private);
+        out_interface.push_back(tls_priv_arr_);
+
+        tls_ssbo_ = mod_.emit_global_variable(t_ptr_ssbo_blk, spv::StorageClass::StorageBuffer);
+        mod_.decorate_u32(tls_ssbo_, spv::Decoration::DescriptorSet, layout_.storage_img_set);
+        mod_.decorate_u32(tls_ssbo_, spv::Decoration::Binding, 9u);
+        out_interface.push_back(tls_ssbo_);
+        if (debug_symbols_) {
+            mod_.debug_name(tls_priv_arr_, "tls_private");
+            mod_.debug_name(tls_ssbo_, "tls_ssbo");
+        }
+    }
+
+    // Compute Built-ins: GlobalInvocationId, LocalInvocationId, WorkgroupId, LocalInvocationIndex
+    const SpvTypeId t_ptr_in_v3u32 = mod_.type_pointer(spv::StorageClass::Input, t_v3u32_);
+    const SpvTypeId t_ptr_in_u32 = mod_.type_pointer(spv::StorageClass::Input, t_u32_);
+
+    gl_global_invoc_id_ = mod_.emit_global_variable(t_ptr_in_v3u32, spv::StorageClass::Input);
+    mod_.decorate_u32(gl_global_invoc_id_, spv::Decoration::BuiltIn,
+                      static_cast<uint32_t>(spv::BuiltIn::GlobalInvocationId));
+    out_interface.push_back(gl_global_invoc_id_);
+
+    gl_local_invoc_id_ = mod_.emit_global_variable(t_ptr_in_v3u32, spv::StorageClass::Input);
+    mod_.decorate_u32(gl_local_invoc_id_, spv::Decoration::BuiltIn,
+                      static_cast<uint32_t>(spv::BuiltIn::LocalInvocationId));
+    out_interface.push_back(gl_local_invoc_id_);
+
+    gl_workgroup_id_ = mod_.emit_global_variable(t_ptr_in_v3u32, spv::StorageClass::Input);
+    mod_.decorate_u32(gl_workgroup_id_, spv::Decoration::BuiltIn,
+                      static_cast<uint32_t>(spv::BuiltIn::WorkgroupId));
+    out_interface.push_back(gl_workgroup_id_);
+
+    gl_local_invoc_idx_ = mod_.emit_global_variable(t_ptr_in_u32, spv::StorageClass::Input);
+    mod_.decorate_u32(gl_local_invoc_idx_, spv::Decoration::BuiltIn,
+                      static_cast<uint32_t>(spv::BuiltIn::LocalInvocationIndex));
+    out_interface.push_back(gl_local_invoc_idx_);
+
+    if (debug_symbols_) {
+        mod_.debug_name(gl_global_invoc_id_, "gl_GlobalInvocationID");
+        mod_.debug_name(gl_local_invoc_id_, "gl_LocalInvocationID");
+        mod_.debug_name(gl_workgroup_id_, "gl_WorkGroupID");
+        mod_.debug_name(gl_local_invoc_idx_, "gl_LocalInvocationIndex");
+    }
+}
+
+void VhMemLower::emit_bda_translate_helper() {
+    if (!scan_.uses_bda || fn_bda_translate_.valid()) return;
+
+    const SpvTypeId params[2] = {t_u64_, t_u32_};
+    const SpvTypeId t_fn = mod_.type_function(t_u64_, params);
+    const SpvTypeId t_ptr_fn_u32 = mod_.type_pointer(spv::StorageClass::Function, t_u32_);
+    const SpvTypeId t_ptr_fn_u64 = mod_.type_pointer(spv::StorageClass::Function, t_u64_);
+
+    fn_bda_translate_ = mod_.emit_function(t_u64_, spv::FunctionControlMask::None, t_fn.as_id());
+    const SpvId p_guest_va = mod_.emit_function_parameter(t_u64_);
+    const SpvId p_fault_pc = mod_.emit_function_parameter(t_u32_);
+
+    if (debug_symbols_) {
+        mod_.debug_name(fn_bda_translate_, "fn_bda_translate");
+        mod_.debug_name(p_guest_va, "guest_va");
+        mod_.debug_name(p_fault_pc, "fault_pc");
+    }
+
+    const SpvId c0_u32 = mod_.const_u32(0u);
+    const SpvId c1_u32 = mod_.const_u32(1u);
+    const SpvId c2_u32 = mod_.const_u32(2u);
+    const SpvId c3_u32 = mod_.const_u32(3u);
+    const SpvId c4_u32 = mod_.const_u32(4u);
+    const SpvId c_slots = mod_.const_u32(kBdaHashSlots);
+    const SpvId c_mask = mod_.const_u32(kBdaHashMask);
+    const SpvId c0_u64 = mod_.const_u64(0ULL);
+    const SpvId c_va_mask = mod_.const_u64(kGuestVaMask);
+    const SpvId c_12_u64 = mod_.const_u64(12ULL);
+    const SpvId c_off_mask = mod_.const_u64(0xFFFULL);
+    const SpvId c_mult = mod_.const_u64(kBdaHashMult);
+    const SpvId c_52_u64 = mod_.const_u64(52ULL);
+    const SpvId c_32_u64 = mod_.const_u64(32ULL);
+
+    // Entry block: declare Function variables first (§2.16.1)
+    (void)mod_.emit_label();
+    const SpvId probe_var = mod_.emit_function_variable(t_ptr_fn_u32);
+    const SpvId res_var = mod_.emit_function_variable(t_ptr_fn_u64);
+    mod_.emit_store(probe_var, c0_u32);
+    mod_.emit_store(res_var, c0_u64);
+
+    const SpvId masked_va = mod_.emit_bitwise_and(t_u64_, p_guest_va, c_va_mask);
+    const SpvId vpn = mod_.emit_shift_right_logical(t_u64_, masked_va, c_12_u64);
+    const SpvId page_off = mod_.emit_bitwise_and(t_u64_, masked_va, c_off_mask);
+    const SpvId prod = mod_.emit_i_mul(t_u64_, vpn, c_mult);
+    const SpvId hash_u64 = mod_.emit_shift_right_logical(t_u64_, prod, c_52_u64);
+    const SpvId start_slot = mod_.emit_bitwise_and(t_u32_, mod_.emit_u_convert(t_u32_, hash_u64), c_mask);
+
+    const SpvLabelId lbl_hdr = mod_.alloc_label_id();
+    const SpvLabelId lbl_body = mod_.alloc_label_id();
+    const SpvLabelId lbl_check_vpn = mod_.alloc_label_id();
+    const SpvLabelId lbl_found = mod_.alloc_label_id();
+    const SpvLabelId lbl_after_match = mod_.alloc_label_id();
+    const SpvLabelId lbl_after_empty = mod_.alloc_label_id();
+    const SpvLabelId lbl_cont = mod_.alloc_label_id();
+    const SpvLabelId lbl_merge = mod_.alloc_label_id();
+
+    mod_.emit_branch(lbl_hdr.as_id());
+
+    // Loop header
+    mod_.emit_label_id(lbl_hdr);
+    const SpvId probe = mod_.emit_load(t_u32_, probe_var);
+    const SpvId in_range = mod_.emit_u_less_than(t_bool_, probe, c_slots);
+    mod_.emit_loop_merge(lbl_merge.as_id(), lbl_cont.as_id(), spv::LoopControlMask::None);
+    mod_.emit_branch_conditional(in_range, lbl_body.as_id(), lbl_merge.as_id());
+
+    // Loop body: probe slot = (start_slot + probe) & 4095
+    mod_.emit_label_id(lbl_body);
+    const SpvId slot_idx = mod_.emit_bitwise_and(t_u32_, mod_.emit_i_add(t_u32_, start_slot, probe), c_mask);
+    const SpvId bda_idxs[3] = {c0_u32, slot_idx, c1_u32};
+    const SpvId bda_ptr = mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, bda_idxs);
+    const SpvId host_bda = mod_.emit_load(t_u64_, bda_ptr);
+    const SpvId is_empty = mod_.emit_i_equal(t_bool_, host_bda, c0_u64);
+
+    mod_.emit_selection_merge(lbl_after_empty.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(is_empty, lbl_merge.as_id(), lbl_check_vpn.as_id());
+
+    mod_.emit_label_id(lbl_check_vpn);
+    const SpvId vpn_idxs[3] = {c0_u32, slot_idx, c0_u32};
+    const SpvId vpn_ptr = mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, vpn_idxs);
+    const SpvId slot_vpn = mod_.emit_load(t_u64_, vpn_ptr);
+    const SpvId is_match = mod_.emit_i_equal(t_bool_, slot_vpn, vpn);
+
+    mod_.emit_selection_merge(lbl_after_match.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(is_match, lbl_found.as_id(), lbl_after_match.as_id());
+
+    mod_.emit_label_id(lbl_found);
+    const SpvId translated = mod_.emit_i_add(t_u64_, host_bda, page_off);
+    mod_.emit_store(res_var, translated);
+    mod_.emit_branch(lbl_merge.as_id());
+
+    mod_.emit_label_id(lbl_after_match);
+    mod_.emit_branch(lbl_after_empty.as_id());
+
+    mod_.emit_label_id(lbl_after_empty);
+    mod_.emit_branch(lbl_cont.as_id());
+
+    // Continue block
+    mod_.emit_label_id(lbl_cont);
+    const SpvId next_probe = mod_.emit_i_add(t_u32_, probe, c1_u32);
+    mod_.emit_store(probe_var, next_probe);
+    mod_.emit_branch(lbl_hdr.as_id());
+
+    // Loop merge: check if unmapped (res == 0) and log fault into Set 0 Binding 15
+    mod_.emit_label_id(lbl_merge);
+    const SpvId res = mod_.emit_load(t_u64_, res_var);
+    const SpvId is_unmapped = mod_.emit_i_equal(t_bool_, res, c0_u64);
+
+    const SpvLabelId lbl_fault = mod_.alloc_label_id();
+    const SpvLabelId lbl_record = mod_.alloc_label_id();
+    const SpvLabelId lbl_fault_done = mod_.alloc_label_id();
+    const SpvLabelId lbl_ret = mod_.alloc_label_id();
+
+    mod_.emit_selection_merge(lbl_ret.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(is_unmapped, lbl_fault.as_id(), lbl_ret.as_id());
+
+    mod_.emit_label_id(lbl_fault);
+    const SpvId fb0_idxs[2] = {c0_u32, c0_u32};
+    const SpvId fb0_ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb0_idxs);
+    const SpvId prev_cnt = mod_.emit_atomic_i_add(
+        t_u32_, fb0_ptr, mod_.const_u32(kSpvScopeDevice), mod_.const_u32(kSpvMemSemNone), c1_u32);
+    const SpvId first_fault = mod_.emit_i_equal(t_bool_, prev_cnt, c0_u32);
+
+    mod_.emit_selection_merge(lbl_fault_done.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(first_fault, lbl_record.as_id(), lbl_fault_done.as_id());
+
+    mod_.emit_label_id(lbl_record);
+    const SpvId fb1_idxs[2] = {c0_u32, c1_u32};
+    const SpvId fb2_idxs[2] = {c0_u32, c2_u32};
+    const SpvId fb3_idxs[2] = {c0_u32, c3_u32};
+    const SpvId fb4_idxs[2] = {c0_u32, c4_u32};
+    const SpvId va_lo = mod_.emit_u_convert(t_u32_, p_guest_va);
+    const SpvId va_hi = mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, p_guest_va, c_32_u64));
+    mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb1_idxs),
+                    mod_.const_u32(kFaultTypeTranslation));
+    mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb2_idxs), va_lo);
+    mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb3_idxs), va_hi);
+    mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb4_idxs), p_fault_pc);
+    mod_.emit_branch(lbl_fault_done.as_id());
+
+    mod_.emit_label_id(lbl_fault_done);
+    mod_.emit_branch(lbl_ret.as_id());
+
+    mod_.emit_label_id(lbl_ret);
+    mod_.emit_return_value(res);
+    mod_.emit_function_end();
+}
+
+void VhMemLower::begin_block() noexcept {
+    addr_origin_.fill(VhStaticAddrOrigin{});
+}
+
+void VhMemLower::invalidate_reg(uint8_t reg) noexcept {
+    if (reg < 64u) {
+        addr_origin_[reg] = VhStaticAddrOrigin{};
+    }
+}
+
+void VhMemLower::emit_compute_builtin_preloads(std::array<SpvId, 8> &out_r55_to_r62) {
+    const SpvId lid_v = mod_.emit_load(t_v3u32_, gl_local_invoc_id_);
+    const SpvId wg_v = mod_.emit_load(t_v3u32_, gl_workgroup_id_);
+    const SpvId gid_v = mod_.emit_load(t_v3u32_, gl_global_invoc_id_);
+
+    const uint32_t idx0[1] = {0u};
+    const uint32_t idx1[1] = {1u};
+    const uint32_t idx2[1] = {2u};
+
+    const SpvId lx = mod_.emit_composite_extract(t_u32_, lid_v, idx0);
+    const SpvId ly = mod_.emit_composite_extract(t_u32_, lid_v, idx1);
+    const SpvId lz = mod_.emit_composite_extract(t_u32_, lid_v, idx2);
+
+    out_r55_to_r62[0] = mod_.emit_bitwise_or(
+        t_u32_,
+        mod_.emit_bitwise_and(t_u32_, lx, mod_.const_u32(0xFFFFu)),
+        mod_.emit_shift_left_logical(t_u32_,
+                                     mod_.emit_bitwise_and(t_u32_, ly, mod_.const_u32(0xFFFFu)),
+                                     mod_.const_u32(16u)));
+    out_r55_to_r62[1] = mod_.emit_bitwise_and(t_u32_, lz, mod_.const_u32(0xFFFFu));
+    out_r55_to_r62[2] = mod_.emit_composite_extract(t_u32_, wg_v, idx0);
+    out_r55_to_r62[3] = mod_.emit_composite_extract(t_u32_, wg_v, idx1);
+    out_r55_to_r62[4] = mod_.emit_composite_extract(t_u32_, wg_v, idx2);
+    out_r55_to_r62[5] = mod_.emit_composite_extract(t_u32_, gid_v, idx0);
+    out_r55_to_r62[6] = mod_.emit_composite_extract(t_u32_, gid_v, idx1);
+    out_r55_to_r62[7] = mod_.emit_composite_extract(t_u32_, gid_v, idx2);
+}
+
+SpvId VhMemLower::load_gid_x() {
+    const SpvId gid_v = mod_.emit_load(t_v3u32_, gl_global_invoc_id_);
+    const uint32_t idx0[1] = {0u};
+    return mod_.emit_composite_extract(t_u32_, gid_v, idx0);
+}
+
+SpvId VhMemLower::read_base_va64(VhLowerCtx &ctx, const VhInsn &insn) {
+    if (!t_u64_.valid()) t_u64_ = mod_.type_int(64u, false);
+    if (insn.num_srcs == 0u || insn.src[0] == 0xFFu) {
+        return mod_.const_u64(0ULL);
+    }
+    const uint8_t s0 = insn.src[0];
+    SpvId lo = ctx.decode_src32(s0, insn.fau_page);
+    SpvId hi = mod_.const_u32(0u);
+    if (s0 < 63u) {
+        hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+    } else if (s0 >= 128u && s0 < 191u) {
+        hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+    }
+    const SpvId lo64 = mod_.emit_u_convert(t_u64_, lo);
+    const SpvId hi64 = mod_.emit_shift_left_logical(t_u64_, mod_.emit_u_convert(t_u64_, hi),
+                                                    mod_.const_u64(32ULL));
+    return mod_.emit_bitwise_or(t_u64_, lo64, hi64);
+}
+
+SpvId VhMemLower::call_bda_translate(SpvId guest_va_u64, uint32_t pc_bytes) {
+    const SpvId args[2] = {guest_va_u64, mod_.const_u32(pc_bytes)};
+    return mod_.emit_function_call(t_u64_, fn_bda_translate_, args);
+}
+
+SpvId VhMemLower::emit_array_load_u32(SpvId arr_var, spv::StorageClass sc,
+                                      uint32_t arr_words, SpvId word_idx) {
+    const SpvId max_idx = mod_.const_u32(arr_words > 0u ? arr_words - 1u : 0u);
+    const SpvId in_b = mod_.emit_u_less_than(t_bool_, word_idx, mod_.const_u32(arr_words));
+    const SpvId safe_idx = mod_.emit_select(t_u32_, in_b, word_idx, max_idx);
+    const SpvTypeId ptr_t = (sc == spv::StorageClass::Workgroup) ? t_ptr_wg_u32_ : t_ptr_priv_u32_;
+    const SpvId idxs[1] = {safe_idx};
+    const SpvId ptr = mod_.emit_access_chain(ptr_t, arr_var, idxs);
+    return mod_.emit_load(t_u32_, ptr);
+}
+
+void VhMemLower::emit_array_store_u32(SpvId arr_var, spv::StorageClass sc,
+                                      uint32_t arr_words, SpvId word_idx, SpvId val_u32) {
+    const SpvId in_b = mod_.emit_u_less_than(t_bool_, word_idx, mod_.const_u32(arr_words));
+    const SpvLabelId lbl_st = mod_.alloc_label_id();
+    const SpvLabelId lbl_m = mod_.alloc_label_id();
+    mod_.emit_selection_merge(lbl_m.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(in_b, lbl_st.as_id(), lbl_m.as_id());
+
+    mod_.emit_label_id(lbl_st);
+    const SpvTypeId ptr_t = (sc == spv::StorageClass::Workgroup) ? t_ptr_wg_u32_ : t_ptr_priv_u32_;
+    const SpvId idxs[1] = {word_idx};
+    const SpvId ptr = mod_.emit_access_chain(ptr_t, arr_var, idxs);
+    mod_.emit_store(ptr, val_u32);
+    mod_.emit_branch(lbl_m.as_id());
+
+    mod_.emit_label_id(lbl_m);
+}
+
+SpvId VhMemLower::emit_ssbo_load_bytes(SpvId ssbo_var, SpvId byte_off_u32,
+                                       uint32_t xfer_bytes, bool sign_ext, uint32_t word_idx) {
+    const SpvId w_off = mod_.emit_i_add(
+        t_u32_,
+        mod_.emit_shift_right_logical(t_u32_, byte_off_u32, mod_.const_u32(2u)),
+        mod_.const_u32(word_idx));
+    const SpvId idxs[2] = {mod_.const_u32(0u), w_off};
+    const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, ssbo_var, idxs);
+    SpvId val = mod_.emit_load(t_u32_, ptr);
+
+    if (xfer_bytes == 1u) {
+        const SpvId sh = mod_.emit_shift_left_logical(
+            t_u32_, mod_.emit_bitwise_and(t_u32_, byte_off_u32, mod_.const_u32(3u)),
+            mod_.const_u32(3u));
+        val = mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, val, sh),
+                                    mod_.const_u32(0xFFu));
+        if (sign_ext) {
+            val = mod_.emit_shift_right_arithmetic(
+                t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(24u)),
+                mod_.const_u32(24u));
+        }
+    } else if (xfer_bytes == 2u) {
+        const SpvId sh = mod_.emit_shift_left_logical(
+            t_u32_, mod_.emit_bitwise_and(t_u32_, byte_off_u32, mod_.const_u32(2u)),
+            mod_.const_u32(3u));
+        val = mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, val, sh),
+                                    mod_.const_u32(0xFFFFu));
+        if (sign_ext) {
+            val = mod_.emit_shift_right_arithmetic(
+                t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(16u)),
+                mod_.const_u32(16u));
+        }
+    } else if (xfer_bytes == 3u) {
+        val = mod_.emit_bitwise_and(t_u32_, val, mod_.const_u32(0x00FFFFFFu));
+    }
+    return val;
+}
+
+void VhMemLower::emit_ssbo_store_bytes(SpvId ssbo_var, SpvId byte_off_u32,
+                                       uint32_t xfer_bytes, const SpvId *words, uint32_t nregs) {
+    const SpvId base_w = mod_.emit_shift_right_logical(t_u32_, byte_off_u32, mod_.const_u32(2u));
+    if (xfer_bytes < 4u) {
+        const SpvId idxs[2] = {mod_.const_u32(0u), base_w};
+        const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, ssbo_var, idxs);
+        const SpvId old_w = mod_.emit_load(t_u32_, ptr);
+        const uint32_t raw_mask = (xfer_bytes == 1u) ? 0xFFu : (xfer_bytes == 2u ? 0xFFFFu : 0xFFFFFFu);
+        const SpvId sh = mod_.emit_shift_left_logical(
+            t_u32_, mod_.emit_bitwise_and(t_u32_, byte_off_u32, mod_.const_u32(3u)),
+            mod_.const_u32(3u));
+        const SpvId mask = mod_.emit_shift_left_logical(t_u32_, mod_.const_u32(raw_mask), sh);
+        const SpvId inv_mask = mod_.emit_not(t_u32_, mask);
+        const SpvId ins = mod_.emit_shift_left_logical(
+            t_u32_, mod_.emit_bitwise_and(t_u32_, words[0], mod_.const_u32(raw_mask)), sh);
+        const SpvId merged = mod_.emit_bitwise_or(t_u32_, mod_.emit_bitwise_and(t_u32_, old_w, inv_mask), ins);
+        mod_.emit_store(ptr, merged);
+        return;
+    }
+    for (uint32_t r = 0u; r < nregs; ++r) {
+        const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
+        const SpvId idxs[2] = {mod_.const_u32(0u), w_idx};
+        const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, ssbo_var, idxs);
+        mod_.emit_store(ptr, words[r]);
+    }
+}
+
+bool VhMemLower::lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn) {
+    const uint32_t tbl = decode_lea_buf_table(insn.raw);
+    const uint32_t idx = decode_lea_buf_index(insn.raw);
+    const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                         : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+    const SpvId byte_off = (insn.num_srcs >= 1u && insn.src[0] != 0xFFu)
+                               ? ctx.decode_src32(insn.src[0], insn.fau_page)
+                               : mod_.const_u32(0u);
+
+    if (dst < 64u) {
+        VhStaticAddrOrigin orig{};
+        orig.byte_offset_u32 = byte_off;
+        if (tbl == 62u && wls_wg_arr_.valid()) {
+            orig.space = VhAddrSpace::Wls;
+        } else if (tbl == 63u && tls_priv_arr_.valid()) {
+            orig.space = VhAddrSpace::Tls;
+        } else if (tbl == 0u && idx < srt_ssbo_count_ && srt_ssbos_[idx].valid()) {
+            orig.space = VhAddrSpace::SrtSsbo;
+            orig.binding_index = idx;
+            used_ssbo_mask_ |= (1u << idx);
+        } else {
+            orig.space = VhAddrSpace::GenericBda;
+        }
+        addr_origin_[dst] = orig;
+        if (dst + 1u < 64u) {
+            addr_origin_[dst + 1u] = VhStaticAddrOrigin{};
+        }
+        ctx.regs().write_gpr32(dst, byte_off);
+        if (dst + 1u < 64u) {
+            ctx.regs().write_gpr32(static_cast<uint8_t>(dst + 1u), mod_.const_u32(0u));
+        }
+    }
+    return true;
+}
+
+bool VhMemLower::lower_load(VhLowerCtx &ctx, const VhInsn &insn,
+                            const VhLowerRule &rule, uint32_t pc_index) {
+    const uint32_t xfer_bytes = rule.mem_bytes ? static_cast<uint32_t>(rule.mem_bytes) : 4u;
+    const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
+    const bool sign_ext = ((insn.raw >> 39) & 1u) != 0u;
+    const int32_t imm_off = static_cast<int32_t>(static_cast<int16_t>(insn.imm32 & 0xFFFFu));
+    const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst
+                                            : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+    const bool has_src0 = (insn.num_srcs > 0u && insn.src[0] != 0xFFu);
+    const uint8_t s0 = has_src0 ? insn.src[0] : 0xFFu;
+
+    // Fast path 1: Synthetic short compute shader referencing SSBO0[gid]
+    if (synthetic_short_ssbo0_ && srt_ssbos_[0].valid() &&
+        (!has_src0 || (s0 == 0u && addr_origin_[0].space == VhAddrSpace::GenericBda && !scan_.uses_bda))) {
+        const SpvId gid_x = load_gid_x();
+        const SpvId byte_off = mod_.emit_i_add(
+            t_u32_,
+            mod_.emit_i_mul(t_u32_, gid_x, mod_.const_u32(xfer_bytes)),
+            mod_.const_u32(static_cast<uint32_t>(imm_off)));
+        for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
+            const SpvId w = emit_ssbo_load_bytes(srt_ssbos_[0], byte_off, xfer_bytes, sign_ext, r);
+            ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), w);
+            invalidate_reg(static_cast<uint8_t>(sr_reg + r));
+        }
+        used_ssbo_mask_ |= 1u;
+        return true;
+    }
+
+    // Fast path 2: Static SRT SSBO / WLS / TLS provenance from LEA_BUF_IMM (zero BDA overhead)
+    if (has_src0 && s0 < 64u && addr_origin_[s0].space != VhAddrSpace::GenericBda) {
+        const VhStaticAddrOrigin &orig = addr_origin_[s0];
+        const SpvId byte_off = (imm_off == 0)
+                                   ? orig.byte_offset_u32
+                                   : mod_.emit_i_add(t_u32_, orig.byte_offset_u32,
+                                                     mod_.const_u32(static_cast<uint32_t>(imm_off)));
+        if (orig.space == VhAddrSpace::SrtSsbo && srt_ssbos_[orig.binding_index].valid()) {
+            const SpvId ssbo = srt_ssbos_[orig.binding_index];
+            for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
+                const SpvId w = emit_ssbo_load_bytes(ssbo, byte_off, xfer_bytes, sign_ext, r);
+                ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), w);
+                invalidate_reg(static_cast<uint8_t>(sr_reg + r));
+            }
+            return true;
+        }
+        if (orig.space == VhAddrSpace::Wls && wls_wg_arr_.valid()) {
+            const SpvId base_w = mod_.emit_shift_right_logical(t_u32_, byte_off, mod_.const_u32(2u));
+            for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
+                const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
+                const SpvId w = emit_array_load_u32(wls_wg_arr_, spv::StorageClass::Workgroup,
+                                                    wls_words_, w_idx);
+                ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), w);
+                invalidate_reg(static_cast<uint8_t>(sr_reg + r));
+            }
+            return true;
+        }
+        if (orig.space == VhAddrSpace::Tls && tls_priv_arr_.valid()) {
+            const SpvId base_w = mod_.emit_shift_right_logical(t_u32_, byte_off, mod_.const_u32(2u));
+            for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
+                const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
+                const SpvId w = emit_array_load_u32(tls_priv_arr_, spv::StorageClass::Private,
+                                                    tls_words_, w_idx);
+                ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), w);
+                invalidate_reg(static_cast<uint8_t>(sr_reg + r));
+            }
+            return true;
+        }
+    }
+
+    // General path: 48-bit sparse BDA hash table translation via %fn_bda_translate
+    SpvId guest_va = read_base_va64(ctx, insn);
+    if (imm_off != 0) {
+        const uint64_t sext_off = static_cast<uint64_t>(static_cast<int64_t>(imm_off));
+        guest_va = mod_.emit_i_add(t_u64_, guest_va, mod_.const_u64(sext_off));
+    }
+
+    const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u);
+    const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
+
+    const SpvLabelId lbl_mapped = mod_.alloc_label_id();
+    const SpvLabelId lbl_unmapped = mod_.alloc_label_id();
+    const SpvLabelId lbl_merge = mod_.alloc_label_id();
+
+    mod_.emit_selection_merge(lbl_merge.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(is_mapped, lbl_mapped.as_id(), lbl_unmapped.as_id());
+
+    mod_.emit_label_id(lbl_mapped);
+    SpvId loaded_words[4] = {mod_.const_u32(0u), mod_.const_u32(0u),
+                             mod_.const_u32(0u), mod_.const_u32(0u)};
+    const uint32_t align4[1] = {4u};
+    if (xfer_bytes < 4u) {
+        const SpvId aligned_va = mod_.emit_bitwise_and(t_u64_, host_va, mod_.const_u64(~3ULL));
+        const SpvId sub_byte = mod_.emit_u_convert(
+            t_u32_, mod_.emit_bitwise_and(t_u64_, host_va, mod_.const_u64(3ULL)));
+        const SpvId sh = mod_.emit_shift_left_logical(t_u32_, sub_byte, mod_.const_u32(3u));
+        const SpvId ptr = mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, aligned_va);
+        SpvId w = mod_.emit_load(t_u32_, ptr, spv::MemoryAccessMask::Aligned, align4);
+        w = mod_.emit_shift_right_logical(t_u32_, w, sh);
+        if (xfer_bytes == 1u) {
+            w = mod_.emit_bitwise_and(t_u32_, w, mod_.const_u32(0xFFu));
+            if (sign_ext) {
+                w = mod_.emit_shift_right_arithmetic(
+                    t_u32_, mod_.emit_shift_left_logical(t_u32_, w, mod_.const_u32(24u)),
+                    mod_.const_u32(24u));
+            }
+        } else if (xfer_bytes == 2u) {
+            w = mod_.emit_bitwise_and(t_u32_, w, mod_.const_u32(0xFFFFu));
+            if (sign_ext) {
+                w = mod_.emit_shift_right_arithmetic(
+                    t_u32_, mod_.emit_shift_left_logical(t_u32_, w, mod_.const_u32(16u)),
+                    mod_.const_u32(16u));
+            }
+        } else {
+            w = mod_.emit_bitwise_and(t_u32_, w, mod_.const_u32(0x00FFFFFFu));
+        }
+        loaded_words[0] = w;
+    } else {
+        for (uint32_t r = 0u; r < nregs; ++r) {
+            const SpvId elem_va = (r == 0u)
+                                      ? host_va
+                                      : mod_.emit_i_add(t_u64_, host_va, mod_.const_u64(r * 4ULL));
+            const SpvId ptr = mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, elem_va);
+            SpvId w = mod_.emit_load(t_u32_, ptr, spv::MemoryAccessMask::Aligned, align4);
+            if (xfer_bytes == 6u && r == 1u) {
+                w = mod_.emit_bitwise_and(t_u32_, w, mod_.const_u32(0xFFFFu));
+            }
+            loaded_words[r] = w;
+        }
+    }
+    mod_.emit_branch(lbl_merge.as_id());
+
+    mod_.emit_label_id(lbl_unmapped);
+    mod_.emit_branch(lbl_merge.as_id());
+
+    mod_.emit_label_id(lbl_merge);
+    const SpvId c0 = mod_.const_u32(0u);
+    for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
+        const SpvPairIdId phi_ops[2] = {
+            {loaded_words[r], lbl_mapped.as_id()},
+            {c0, lbl_unmapped.as_id()},
+        };
+        const SpvId merged = mod_.emit_phi(t_u32_, phi_ops);
+        ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), merged);
+        invalidate_reg(static_cast<uint8_t>(sr_reg + r));
+    }
+    return true;
+}
+
+bool VhMemLower::lower_store(VhLowerCtx &ctx, const VhInsn &insn,
+                             const VhLowerRule &rule, uint32_t pc_index) {
+    const uint32_t xfer_bytes = rule.mem_bytes ? static_cast<uint32_t>(rule.mem_bytes) : 4u;
+    const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
+    const int32_t imm_off = static_cast<int32_t>(static_cast<int16_t>(insn.imm32 & 0xFFFFu));
+    const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst
+                                            : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+    const bool has_src0 = (insn.num_srcs > 0u && insn.src[0] != 0xFFu);
+    const uint8_t s0 = has_src0 ? insn.src[0] : 0xFFu;
+
+    SpvId words[4] = {mod_.const_u32(0u), mod_.const_u32(0u),
+                      mod_.const_u32(0u), mod_.const_u32(0u)};
+    for (uint32_t r = 0u; r < nregs; ++r) {
+        words[r] = (sr_reg + r < 64u) ? ctx.regs().read_gpr32(static_cast<uint8_t>(sr_reg + r))
+                                      : mod_.const_u32(0u);
+    }
+
+    // Fast path 1: Synthetic short compute shader referencing SSBO0[gid]
+    if (synthetic_short_ssbo0_ && srt_ssbos_[0].valid() &&
+        (!has_src0 || (s0 == 0u && addr_origin_[0].space == VhAddrSpace::GenericBda && !scan_.uses_bda))) {
+        const SpvId gid_x = load_gid_x();
+        const SpvId byte_off = mod_.emit_i_add(
+            t_u32_,
+            mod_.emit_i_mul(t_u32_, gid_x, mod_.const_u32(xfer_bytes)),
+            mod_.const_u32(static_cast<uint32_t>(imm_off)));
+        emit_ssbo_store_bytes(srt_ssbos_[0], byte_off, xfer_bytes, words, nregs);
+        used_ssbo_mask_ |= 1u;
+        return true;
+    }
+
+    // Fast path 2: Static SRT SSBO / WLS / TLS provenance from LEA_BUF_IMM
+    if (has_src0 && s0 < 64u && addr_origin_[s0].space != VhAddrSpace::GenericBda) {
+        const VhStaticAddrOrigin &orig = addr_origin_[s0];
+        const SpvId byte_off = (imm_off == 0)
+                                   ? orig.byte_offset_u32
+                                   : mod_.emit_i_add(t_u32_, orig.byte_offset_u32,
+                                                     mod_.const_u32(static_cast<uint32_t>(imm_off)));
+        if (orig.space == VhAddrSpace::SrtSsbo && srt_ssbos_[orig.binding_index].valid()) {
+            emit_ssbo_store_bytes(srt_ssbos_[orig.binding_index], byte_off, xfer_bytes, words, nregs);
+            return true;
+        }
+        if (orig.space == VhAddrSpace::Wls && wls_wg_arr_.valid()) {
+            const SpvId base_w = mod_.emit_shift_right_logical(t_u32_, byte_off, mod_.const_u32(2u));
+            for (uint32_t r = 0u; r < nregs; ++r) {
+                const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
+                emit_array_store_u32(wls_wg_arr_, spv::StorageClass::Workgroup,
+                                     wls_words_, w_idx, words[r]);
+            }
+            return true;
+        }
+        if (orig.space == VhAddrSpace::Tls && tls_priv_arr_.valid()) {
+            const SpvId base_w = mod_.emit_shift_right_logical(t_u32_, byte_off, mod_.const_u32(2u));
+            for (uint32_t r = 0u; r < nregs; ++r) {
+                const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
+                emit_array_store_u32(tls_priv_arr_, spv::StorageClass::Private,
+                                     tls_words_, w_idx, words[r]);
+            }
+            return true;
+        }
+    }
+
+    // General path: 48-bit sparse BDA hash table translation via %fn_bda_translate;
+    // unmapped page suppresses the store completely.
+    SpvId guest_va = read_base_va64(ctx, insn);
+    if (imm_off != 0) {
+        const uint64_t sext_off = static_cast<uint64_t>(static_cast<int64_t>(imm_off));
+        guest_va = mod_.emit_i_add(t_u64_, guest_va, mod_.const_u64(sext_off));
+    }
+
+    const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u);
+    const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
+
+    const SpvLabelId lbl_mapped = mod_.alloc_label_id();
+    const SpvLabelId lbl_merge = mod_.alloc_label_id();
+
+    mod_.emit_selection_merge(lbl_merge.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(is_mapped, lbl_mapped.as_id(), lbl_merge.as_id());
+
+    mod_.emit_label_id(lbl_mapped);
+    if (xfer_bytes == 1u) {
+        const SpvTypeId t_u8 = mod_.type_int(8u, false);
+        if (!t_ptr_psb_u8_.valid()) {
+            t_ptr_psb_u8_ = mod_.type_pointer(spv::StorageClass::PhysicalStorageBuffer, t_u8);
+        }
+        const uint32_t align1[1] = {1u};
+        const SpvId ptr = mod_.emit_convert_u_to_ptr(t_ptr_psb_u8_, host_va);
+        mod_.emit_store(ptr, mod_.emit_u_convert(t_u8, words[0]),
+                        spv::MemoryAccessMask::Aligned, align1);
+    } else if (xfer_bytes == 2u) {
+        const SpvTypeId t_u16 = mod_.type_int(16u, false);
+        if (!t_ptr_psb_u16_.valid()) {
+            t_ptr_psb_u16_ = mod_.type_pointer(spv::StorageClass::PhysicalStorageBuffer, t_u16);
+        }
+        const uint32_t align2[1] = {2u};
+        const SpvId ptr = mod_.emit_convert_u_to_ptr(t_ptr_psb_u16_, host_va);
+        mod_.emit_store(ptr, mod_.emit_u_convert(t_u16, words[0]),
+                        spv::MemoryAccessMask::Aligned, align2);
+    } else if (xfer_bytes == 3u) {
+        const SpvTypeId t_u8 = mod_.type_int(8u, false);
+        if (!t_ptr_psb_u8_.valid()) {
+            t_ptr_psb_u8_ = mod_.type_pointer(spv::StorageClass::PhysicalStorageBuffer, t_u8);
+        }
+        const uint32_t align1[1] = {1u};
+        for (uint32_t b = 0u; b < 3u; ++b) {
+            const SpvId bva = (b == 0u) ? host_va : mod_.emit_i_add(t_u64_, host_va, mod_.const_u64(b));
+            const SpvId sh_v = (b == 0u) ? words[0]
+                                         : mod_.emit_shift_right_logical(t_u32_, words[0], mod_.const_u32(b * 8u));
+            const SpvId ptr = mod_.emit_convert_u_to_ptr(t_ptr_psb_u8_, bva);
+            mod_.emit_store(ptr, mod_.emit_u_convert(t_u8, sh_v),
+                            spv::MemoryAccessMask::Aligned, align1);
+        }
+    } else {
+        const uint32_t align4[1] = {4u};
+        for (uint32_t r = 0u; r < nregs; ++r) {
+            const SpvId elem_va = (r == 0u)
+                                      ? host_va
+                                      : mod_.emit_i_add(t_u64_, host_va, mod_.const_u64(r * 4ULL));
+            if (xfer_bytes == 6u && r == 1u) {
+                const SpvTypeId t_u16 = mod_.type_int(16u, false);
+                if (!t_ptr_psb_u16_.valid()) {
+                    t_ptr_psb_u16_ = mod_.type_pointer(spv::StorageClass::PhysicalStorageBuffer, t_u16);
+                }
+                const uint32_t align2[1] = {2u};
+                const SpvId ptr = mod_.emit_convert_u_to_ptr(t_ptr_psb_u16_, elem_va);
+                mod_.emit_store(ptr, mod_.emit_u_convert(t_u16, words[1]),
+                                spv::MemoryAccessMask::Aligned, align2);
+            } else {
+                const SpvId ptr = mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, elem_va);
+                mod_.emit_store(ptr, words[r], spv::MemoryAccessMask::Aligned, align4);
+            }
+        }
+    }
+    mod_.emit_branch(lbl_merge.as_id());
+
+    mod_.emit_label_id(lbl_merge);
+    return true;
+}
+
+bool VhMemLower::lower_atomic(VhLowerCtx &ctx, const VhInsn &insn,
+                              const VhLowerRule &rule, uint32_t pc_index) {
+    const bool is_i64 = (rule.mem_bytes >= 8u);
+    if (is_i64) {
+        mod_.require_capability(spv::Capability::Int64Atomics);
+    }
+    const SpvTypeId t_atom = is_i64 ? t_u64_ : t_u32_;
+    const SpvTypeId t_ptr_atom = is_i64 ? t_ptr_psb_u64_ : t_ptr_psb_u32_;
+
+    const uint32_t byte_off = static_cast<uint32_t>((insn.raw >> 8) & 0xFFu);
+    const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+    const uint8_t sr_out = static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
+
+    auto read_reg_atom = [&](uint8_t r) -> SpvId {
+        const SpvId lo = (r < 64u) ? ctx.regs().read_gpr32(r) : mod_.const_u32(0u);
+        if (!is_i64) return lo;
+        const SpvId hi = (r + 1u < 64u) ? ctx.regs().read_gpr32(static_cast<uint8_t>(r + 1u))
+                                        : mod_.const_u32(0u);
+        return mod_.emit_bitwise_or(
+            t_u64_, mod_.emit_u_convert(t_u64_, lo),
+            mod_.emit_shift_left_logical(t_u64_, mod_.emit_u_convert(t_u64_, hi),
+                                         mod_.const_u64(32ULL)));
+    };
+
+    SpvId guest_va = read_base_va64(ctx, insn);
+    if (byte_off != 0u) {
+        guest_va = mod_.emit_i_add(t_u64_, guest_va, mod_.const_u64(byte_off));
+    }
+
+    const SpvId arg = read_reg_atom(sr_in);
+    SpvId cmp_val = is_i64 ? mod_.const_u64(0ULL) : mod_.const_u32(0u);
+    if (rule.op == VH_LOP_ACMPXCHG) {
+        cmp_val = read_reg_atom(static_cast<uint8_t>(sr_in + (is_i64 ? 2u : 1u)));
+    }
+
+    const bool do_return = (rule.op == VH_LOP_ACMPXCHG || rule.op == VH_LOP_AXCHG ||
+                            (rule.op_flags & 1u) != 0u);
+    const uint8_t ret_reg = (rule.op == VH_LOP_ATOM1) ? sr_in : sr_out;
+
+    const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u);
+    const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
+
+    const SpvLabelId lbl_mapped = mod_.alloc_label_id();
+    const SpvLabelId lbl_unmapped = mod_.alloc_label_id();
+    const SpvLabelId lbl_merge = mod_.alloc_label_id();
+
+    mod_.emit_selection_merge(lbl_merge.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(is_mapped, lbl_mapped.as_id(), lbl_unmapped.as_id());
+
+    mod_.emit_label_id(lbl_mapped);
+    const SpvId ptr = mod_.emit_convert_u_to_ptr(t_ptr_atom, host_va);
+    const SpvId scope_dev = mod_.const_u32(kSpvScopeDevice);
+    const SpvId sem_acqrel = mod_.const_u32(kSpvMemSemAcqRelUniform);
+    const SpvId sem_acq = mod_.const_u32(kSpvMemSemAcquireUniform);
+    const SpvId c1_atom = is_i64 ? mod_.const_u64(1ULL) : mod_.const_u32(1u);
+
+    SpvId old_val{0u};
+    if (rule.op == VH_LOP_ATOM1) {
+        const uint32_t atom1_opc = static_cast<uint32_t>((insn.raw >> 22) & 0x7u);
+        switch (atom1_opc) {
+            case 0u: old_val = mod_.emit_atomic_i_add(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
+            case 1u: old_val = mod_.emit_atomic_i_sub(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
+            case 2u: old_val = mod_.emit_atomic_u_max(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
+            case 3u: old_val = mod_.emit_atomic_s_max(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
+            case 4u: old_val = mod_.emit_atomic_or(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
+            default: old_val = mod_.emit_atomic_i_add(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
+        }
+    } else if (rule.op == VH_LOP_ACMPXCHG) {
+        old_val = mod_.emit_atomic_compare_exchange(
+            t_atom, ptr, scope_dev, sem_acqrel, sem_acq, arg, cmp_val);
+    } else if (rule.op == VH_LOP_AXCHG) {
+        old_val = mod_.emit_atomic_exchange(t_atom, ptr, scope_dev, sem_acqrel, arg);
+    } else {
+        const uint32_t atom_opc = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
+        switch (atom_opc) {
+            case 0u:
+            case 1u:
+            case 2u:  old_val = mod_.emit_atomic_i_add(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
+            case 8u:  old_val = mod_.emit_atomic_s_min(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
+            case 9u:  old_val = mod_.emit_atomic_s_max(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
+            case 10u: old_val = mod_.emit_atomic_u_min(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
+            case 11u: old_val = mod_.emit_atomic_u_max(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
+            case 12u: old_val = mod_.emit_atomic_and(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
+            case 13u: old_val = mod_.emit_atomic_or(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
+            case 14u: old_val = mod_.emit_atomic_xor(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
+            case 15u: old_val = mod_.emit_atomic_exchange(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
+            default:  old_val = mod_.emit_atomic_i_add(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
+        }
+    }
+    mod_.emit_branch(lbl_merge.as_id());
+
+    mod_.emit_label_id(lbl_unmapped);
+    mod_.emit_branch(lbl_merge.as_id());
+
+    mod_.emit_label_id(lbl_merge);
+    if (do_return && ret_reg < 64u) {
+        const SpvId zero_atom = is_i64 ? mod_.const_u64(0ULL) : mod_.const_u32(0u);
+        const SpvPairIdId phi_ops[2] = {
+            {old_val, lbl_mapped.as_id()},
+            {zero_atom, lbl_unmapped.as_id()},
+        };
+        const SpvId merged = mod_.emit_phi(t_atom, phi_ops);
+        if (is_i64) {
+            const SpvId lo = mod_.emit_u_convert(t_u32_, merged);
+            const SpvId hi = mod_.emit_u_convert(
+                t_u32_, mod_.emit_shift_right_logical(t_u64_, merged, mod_.const_u64(32ULL)));
+            ctx.regs().write_gpr32(ret_reg, lo);
+            invalidate_reg(ret_reg);
+            if (ret_reg + 1u < 64u) {
+                ctx.regs().write_gpr32(static_cast<uint8_t>(ret_reg + 1u), hi);
+                invalidate_reg(static_cast<uint8_t>(ret_reg + 1u));
+            }
+        } else {
+            ctx.regs().write_gpr32(ret_reg, merged);
+            invalidate_reg(ret_reg);
+        }
+    }
+    return true;
+}
+
+bool VhMemLower::lower_barrier(const VhLowerRule &rule) {
+    if (rule.op == VH_LOP_BARRIER) {
+        mod_.emit_control_barrier(mod_.const_u32(kSpvScopeWorkgroup),
+                                  mod_.const_u32(kSpvScopeWorkgroup),
+                                  mod_.const_u32(kSpvMemSemAcqRelWorkgroup));
+        return true;
+    }
+    mod_.emit_memory_barrier(mod_.const_u32(kSpvScopeDevice),
+                             mod_.const_u32(kSpvMemSemAcqRelDeviceAll));
+    return true;
+}
+
+bool VhMemLower::lower_insn(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index) {
+    if (insn.opcode >= kVhTotalSpecs) return false;
+    const VhLowerRule &rule = kVhLowerRules[insn.opcode];
+    switch (rule.dispatch) {
+        case VH_LDISP_MEM:
+            if (rule.op == VH_LOP_LEA_BUF) return lower_lea_buf(ctx, insn);
+            if (rule.op == VH_LOP_LOAD) return lower_load(ctx, insn, rule, pc_index);
+            if (rule.op == VH_LOP_STORE) return lower_store(ctx, insn, rule, pc_index);
+            if (rule.op == VH_LOP_MEM_NOOP) return true;
+            return false;
+        case VH_LDISP_ATOMIC:
+            return lower_atomic(ctx, insn, rule, pc_index);
+        case VH_LDISP_SYNC:
+            return lower_barrier(rule);
+        default:
+            return false;
+    }
+}
+
+}  // namespace v2s

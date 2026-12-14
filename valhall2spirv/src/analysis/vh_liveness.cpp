@@ -23,6 +23,64 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
         return;
     }
 
+    if (rule.dispatch == VH_LDISP_MEM) {
+        if (rule.op == VH_LOP_LEA_BUF) {
+            if (insn.num_srcs >= 1u && insn.src[0] < 64u) {
+                reads |= (1ULL << insn.src[0]);
+            }
+            const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                 : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+            if (dst < 64u) {
+                writes |= (1ULL << dst);
+                if (dst + 1u < 64u) writes |= (1ULL << (dst + 1u));
+            }
+            return;
+        }
+        if (rule.op == VH_LOP_LOAD || rule.op == VH_LOP_STORE) {
+            const uint32_t xfer = rule.mem_bytes ? static_cast<uint32_t>(rule.mem_bytes) : 4u;
+            const uint32_t nregs = (xfer + 3u) / 4u;
+            if (insn.num_srcs >= 1u && insn.src[0] < 64u) {
+                reads |= (1ULL << insn.src[0]);
+                if (insn.src[0] + 1u < 64u) reads |= (1ULL << (insn.src[0] + 1u));
+            }
+            const uint8_t sr = (insn.dst < 64u) ? insn.dst
+                                                : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+            for (uint32_t r = 0u; r < nregs && r < 4u && sr + r < 64u; ++r) {
+                if (rule.op == VH_LOP_STORE) reads |= (1ULL << (sr + r));
+                else writes |= (1ULL << (sr + r));
+            }
+            return;
+        }
+        return;
+    }
+
+    if (rule.dispatch == VH_LDISP_ATOMIC) {
+        const bool is_i64 = (rule.mem_bytes >= 8u);
+        if (insn.num_srcs >= 1u && insn.src[0] < 64u) {
+            reads |= (1ULL << insn.src[0]);
+            if (insn.src[0] + 1u < 64u) reads |= (1ULL << (insn.src[0] + 1u));
+        }
+        const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        const uint8_t sr_out = static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
+        if (rule.op != VH_LOP_ATOM1) {
+            if (sr_in < 64u) reads |= (1ULL << sr_in);
+            if (is_i64 && sr_in + 1u < 64u) reads |= (1ULL << (sr_in + 1u));
+            if (rule.op == VH_LOP_ACMPXCHG) {
+                const uint8_t cmp_r = static_cast<uint8_t>(sr_in + (is_i64 ? 2u : 1u));
+                if (cmp_r < 64u) reads |= (1ULL << cmp_r);
+                if (is_i64 && cmp_r + 1u < 64u) reads |= (1ULL << (cmp_r + 1u));
+            }
+        }
+        const bool do_ret = (rule.op == VH_LOP_ACMPXCHG || rule.op == VH_LOP_AXCHG ||
+                             (rule.op_flags & 1u) != 0u);
+        if (do_ret) {
+            const uint8_t ret_r = (rule.op == VH_LOP_ATOM1) ? sr_in : sr_out;
+            if (ret_r < 64u) writes |= (1ULL << ret_r);
+            if (is_i64 && ret_r + 1u < 64u) writes |= (1ULL << (ret_r + 1u));
+        }
+        return;
+    }
+
     const bool is_alu64 = (rule.dispatch == VH_LDISP_ALU64);
     for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
         const uint8_t s = insn.src[i];
@@ -128,14 +186,18 @@ VhHybridRegFile::VhHybridRegFile(SpvModule &mod,
                                  SpvTypeId t_u32,
                                  SpvTypeId t_ptr_ssbo_u32,
                                  uint64_t cross_mask,
-                                 uint64_t spd_preload_mask)
+                                 uint64_t spd_preload_mask,
+                                 uint32_t fau_base_word,
+                                 uint32_t fau_word_mask)
     : mod_(mod),
       in_buf_(in_buf),
       t_u32_(t_u32),
       t_ptr_ssbo_u32_(t_ptr_ssbo_u32),
       t_ptr_fn_u32_(mod.type_pointer(spv::StorageClass::Function, t_u32)),
       cross_mask_(cross_mask),
-      spd_preload_mask_(spd_preload_mask) {
+      spd_preload_mask_(spd_preload_mask),
+      fau_base_word_(fau_base_word),
+      fau_word_mask_(fau_word_mask) {
     for (uint32_t r = 0u; r < 64u; ++r) {
         var_id_[r] = SpvId{0u};
         preload_val_[r] = SpvId{0u};
@@ -181,6 +243,15 @@ void VhHybridRegFile::emit_entry_preload(uint64_t entry_live_in) {
         cm &= (cm - 1ULL);
         const SpvId init_v = preload_val_[r].valid() ? preload_val_[r] : c0;
         mod_.emit_store(var_id_[r], init_v);
+        ++num_stores_;
+    }
+}
+
+void VhHybridRegFile::set_builtin_preload(uint8_t reg, SpvId val_u32) {
+    const uint8_t r = reg & 63u;
+    preload_val_[r] = val_u32;
+    if ((cross_mask_ >> r) & 1ULL) {
+        mod_.emit_store(var_id_[r], val_u32);
         ++num_stores_;
     }
 }
@@ -237,7 +308,8 @@ void VhHybridRegFile::write_gpr32(uint8_t reg, SpvId val_u32) {
 }
 
 SpvId VhHybridRegFile::read_fau32(uint8_t fau_page, uint8_t index) {
-    const uint32_t flat = 64u + ((static_cast<uint32_t>(fau_page) * 64u + static_cast<uint32_t>(index)) & 63u);
+    const uint32_t flat = fau_base_word_ +
+                          ((static_cast<uint32_t>(fau_page) * 64u + static_cast<uint32_t>(index)) & fau_word_mask_);
     return load_in_buf_word(flat);
 }
 

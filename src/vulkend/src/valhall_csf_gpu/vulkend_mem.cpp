@@ -306,6 +306,65 @@ void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr) {
     mem->bda_radix.erase(as_nr);
 }
 
+static inline uint32_t bda_hash_slot_index(uint64_t guest_vpn, uint32_t slot_count) {
+    /* Power-of-two Fibonacci hash matching SPIR-V %fn_bda_translate. */
+    uint32_t h = static_cast<uint32_t>((guest_vpn * VULKEND_BDA_HASH_MULT) >> 52);
+    return h & (slot_count - 1u);
+}
+
+uint32_t vulkend_mem_bda_fill_hash_table(struct vulkend_mem *mem,
+                                         uint32_t as_nr,
+                                         vulkend_bda_hash_slot_t *slots,
+                                         uint32_t slot_count) {
+    if (!slots || slot_count == 0u || (slot_count & (slot_count - 1u)) != 0u) return 0u;
+    std::memset(slots, 0, static_cast<size_t>(slot_count) * sizeof(vulkend_bda_hash_slot_t));
+    if (!mem) return 0u;
+
+    auto as_it = mem->bda_radix.find(as_nr);
+    if (as_it == mem->bda_radix.end()) return 0u;
+
+    uint32_t inserted = 0u;
+    const uint32_t mask = slot_count - 1u;
+    for (const auto &l1_kv : as_it->second.l1) {
+        for (const auto &l2_kv : l1_kv.second.leaves) {
+            const vulkend_bda_radix_entry_t &e = l2_kv.second;
+            if (!e.valid || e.host_bda == 0ULL) continue;
+            const uint64_t vpn = e.guest_vpn & 0x0000000FFFFFFFFFULL;
+            uint32_t idx = bda_hash_slot_index(vpn, slot_count);
+            for (uint32_t probe = 0u; probe < slot_count; ++probe) {
+                vulkend_bda_hash_slot_t &dst = slots[(idx + probe) & mask];
+                if (dst.host_bda == 0ULL) {
+                    dst.guest_vpn = vpn;
+                    dst.host_bda = e.host_bda;
+                    ++inserted;
+                    break;
+                }
+                if (dst.guest_vpn == vpn) {
+                    dst.host_bda = e.host_bda;
+                    break;
+                }
+            }
+        }
+    }
+    return inserted;
+}
+
+uint64_t vulkend_mem_bda_lookup_hash_table(const vulkend_bda_hash_slot_t *slots,
+                                           uint32_t slot_count,
+                                           uint64_t guest_va) {
+    if (!slots || slot_count == 0u || (slot_count & (slot_count - 1u)) != 0u) return 0ULL;
+    const uint64_t vpn = (guest_va & 0x0000FFFFFFFFFFFFULL) >> 12;
+    const uint64_t off = guest_va & 0xFFFULL;
+    const uint32_t mask = slot_count - 1u;
+    const uint32_t base = bda_hash_slot_index(vpn, slot_count);
+    for (uint32_t probe = 0u; probe < slot_count; ++probe) {
+        const vulkend_bda_hash_slot_t &s = slots[(base + probe) & mask];
+        if (s.host_bda == 0ULL) return 0ULL;
+        if (s.guest_vpn == vpn) return s.host_bda + off;
+    }
+    return 0ULL;
+}
+
 
 bool vulkend_mem_try_contiguous_host_ptr(struct vulkend_mem *mem,
                                          uint32_t as_nr,

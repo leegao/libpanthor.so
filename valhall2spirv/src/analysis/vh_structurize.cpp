@@ -2,10 +2,14 @@
 
 #include "ir/spv_validate.h"
 #include "lower/vh_combinators.h"
+#include "lower/vh_mem_lower.h"
+#include <cstdlib>
+#include <cstring>
 #include "valhall_spirv_lower_gen.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <unordered_map>
 
 namespace v2s {
@@ -76,7 +80,8 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhCfgDiag *out_diag) {
             if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
                 continue;
             }
-            if (valhall_spirv_lower_table[insn.opcode] == nullptr) {
+            if (valhall_spirv_lower_table[insn.opcode] == nullptr &&
+                !vh_is_supported_mem_atomic_sync(insn)) {
                 char buf[128];
                 std::snprintf(buf, sizeof(buf), "unsupported opcode '%s.%s' (id=%u) at PC %u",
                               kVhOpMeta[insn.opcode].name, kVhOpMeta[insn.opcode].variant,
@@ -238,6 +243,7 @@ public:
                     const VhCfgTranslateOptions &opts,
                     SpvId out_buf,
                     SpvTypeId t_ptr_ssbo_u32,
+                    VhMemLower *mem_lower,
                     VhCfgTranslateStats &stats)
         : mod_(mod),
           cfg_(cfg),
@@ -248,6 +254,7 @@ public:
           opts_(opts),
           out_buf_(out_buf),
           t_ptr_ssbo_u32_(t_ptr_ssbo_u32),
+          mem_lower_(mem_lower),
           stats_(stats) {
         for (uint32_t i = 0u; i < dom_.loops.size(); ++i) {
             if (header_to_loop_.find(dom_.loops[i].header) == header_to_loop_.end()) {
@@ -258,6 +265,10 @@ public:
 
     /** Emits output_reg_mask registers to Set 0 Binding 1 and returns. */
     void emit_epilogue_and_return(bool from_cross_vars_only) {
+        if (!out_buf_.valid() || opts_.abi_mode == VhComputeAbiMode::VulkendReconciled) {
+            mod_.emit_return();
+            return;
+        }
         const SpvId c0 = mod_.const_u32(0u);
         uint64_t om = opts_.output_reg_mask;
         uint32_t out_slot = 0u;
@@ -278,6 +289,7 @@ public:
     bool lower_block_body(uint32_t bb_idx) {
         const auto &bb = cfg_.blocks[bb_idx];
         regs_.begin_block(bb_idx);
+        if (mem_lower_) mem_lower_->begin_block();
         const uint32_t body_end = bb.term_is_branch_insn ? (bb.end_pc - 1u) : bb.end_pc;
         for (uint32_t pc = bb.start_pc; pc < body_end; ++pc) {
             if (opts_.debug_symbols) {
@@ -288,8 +300,25 @@ public:
             if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
                 continue;
             }
+            if (vh_is_supported_mem_atomic_sync(insn)) {
+                if (!mem_lower_ || !mem_lower_->lower_insn(ctx_, insn, pc)) {
+                    return false;
+                }
+                continue;
+            }
             if (!vh_lower_alu_insn(ctx_, insn)) {
                 return false;
+            }
+            if (mem_lower_) {
+                const VhOpMeta &meta = kVhOpMeta[insn.opcode];
+                if (meta.dest_kind != VH_DEST_NONE && meta.dst_w > 0u) {
+                    const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                         : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                    mem_lower_->invalidate_reg(dst);
+                    if (meta.dest_kind == VH_DEST_FULL64 && dst + 1u < 64u) {
+                        mem_lower_->invalidate_reg(static_cast<uint8_t>(dst + 1u));
+                    }
+                }
             }
         }
         return !mod_.oom();
@@ -630,6 +659,7 @@ private:
     const VhCfgTranslateOptions &opts_;
     SpvId out_buf_{0u};
     SpvTypeId t_ptr_ssbo_u32_{0u};
+    VhMemLower *mem_lower_ = nullptr;
     VhCfgTranslateStats &stats_;
     SpvId trip_var_{0u};
     std::unordered_map<uint32_t, uint32_t> header_to_loop_;
@@ -668,55 +698,96 @@ VhCfgStatus vh_translate_compute_cfg(const uint64_t *words,
     stats.num_synthetic_latches = dom.synthetic_latches_inserted;
     stats.is_irreducible = dom.is_irreducible;
 
+    const bool is_reconciled = (opts.abi_mode == VhComputeAbiMode::VulkendReconciled);
+
     // Pass 3: 64-bit bitmask liveness
     VhLivenessInfo live{};
-    vh_compute_liveness(cfg, opts.output_reg_mask, opts.spd_preload_mask, live);
+    const uint64_t out_mask = is_reconciled ? 0ULL : opts.output_reg_mask;
+    const uint64_t pre_mask = is_reconciled ? 0ULL : opts.spd_preload_mask;
+    vh_compute_liveness(cfg, out_mask, pre_mask, live);
     stats.cross_mask = live.cross_mask;
 
     // Decide Reducible Fast Path vs Irreducible/General State Machine
     ReducibleDryRun dry(cfg, dom);
     const bool use_reducible = !opts.force_state_machine && dry.check();
 
-    // Pass 5: Module preamble & Set 0 Binding 0/1 compute interface
+    // Pre-scan memory/BDA/WLS/TLS usage when emitting the reconciled Set 0..3 ABI
+    VhMemScanResult mem_scan{};
+    if (is_reconciled) {
+        mem_scan = vh_scan_mem_usage(cfg, opts.srt_ssbo_count, opts.wls_size_bytes,
+                                     opts.tls_size_bytes, opts.enable_bda_xlate_hook);
+    }
+
+    // Pass 5: Module preamble & descriptor interface
     SpvModule mod(spv::kVersion1_6);
     mod.set_debug_symbols(opts.debug_symbols);
     mod.require_capability(spv::Capability::Shader);
-    mod.emit_memory_model(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+    if (is_reconciled && mem_scan.uses_bda) {
+        mod.require_capability(spv::Capability::PhysicalStorageBufferAddresses);
+        mod.require_capability(spv::Capability::Int64);
+        mod.emit_memory_model(spv::AddressingModel::PhysicalStorageBuffer64,
+                              spv::MemoryModel::GLSL450);
+    } else {
+        mod.emit_memory_model(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+    }
 
     const SpvTypeId t_void = mod.type_void();
     const SpvTypeId t_fn = mod.type_function(t_void);
     const SpvTypeId t_u32 = mod.type_int(32u, false);
-    const SpvTypeId t_arr = mod.type_runtime_array(t_u32);
-    mod.decorate_u32(t_arr.as_id(), spv::Decoration::ArrayStride, 4u);
-
-    const SpvTypeId members[1] = {t_arr};
-    const SpvTypeId t_blk = mod.type_struct(members, 1u);
-    mod.decorate(t_blk.as_id(), spv::Decoration::Block);
-    mod.member_decorate_u32(t_blk, 0u, spv::Decoration::Offset, 0u);
-
-    const SpvTypeId t_ptr_blk = mod.type_pointer(spv::StorageClass::StorageBuffer, t_blk);
-    const SpvTypeId t_ptr_ssbo_u32 = mod.type_pointer(spv::StorageClass::StorageBuffer, t_u32);
     const SpvTypeId t_ptr_fn_u32 = mod.type_pointer(spv::StorageClass::Function, t_u32);
 
-    const SpvId in_buf = mod.emit_global_variable(t_ptr_blk, spv::StorageClass::StorageBuffer);
-    mod.decorate_u32(in_buf, spv::Decoration::DescriptorSet, 0u);
-    mod.decorate_u32(in_buf, spv::Decoration::Binding, 0u);
+    SpvId in_buf{0u};
+    SpvId out_buf{0u};
+    SpvTypeId t_ptr_ssbo_u32{0u};
+    std::vector<SpvId> iface;
+    std::unique_ptr<VhMemLower> mem_lower;
 
-    const SpvId out_buf = mod.emit_global_variable(t_ptr_blk, spv::StorageClass::StorageBuffer);
-    mod.decorate_u32(out_buf, spv::Decoration::DescriptorSet, 0u);
-    mod.decorate_u32(out_buf, spv::Decoration::Binding, 1u);
+    if (is_reconciled) {
+        const bool synth_short = (cfg.insns.size() <= 3u && opts.srt_ssbo_count > 0u);
+        mem_lower = std::make_unique<VhMemLower>(
+            mod, opts.descriptor_layout, mem_scan, opts.srt_ssbo_count,
+            opts.wls_size_bytes, opts.tls_size_bytes, synth_short, opts.debug_symbols);
+        mem_lower->declare_descriptors_and_builtins(iface);
+        mem_lower->emit_bda_translate_helper();
+        in_buf = mem_lower->fau_buf();
+        t_ptr_ssbo_u32 = mem_lower->t_ptr_ssbo_u32();
+    } else {
+        const SpvTypeId t_arr = mod.type_runtime_array(t_u32);
+        mod.decorate_u32(t_arr.as_id(), spv::Decoration::ArrayStride, 4u);
+
+        const SpvTypeId members[1] = {t_arr};
+        const SpvTypeId t_blk = mod.type_struct(members, 1u);
+        mod.decorate(t_blk.as_id(), spv::Decoration::Block);
+        mod.member_decorate_u32(t_blk, 0u, spv::Decoration::Offset, 0u);
+
+        const SpvTypeId t_ptr_blk = mod.type_pointer(spv::StorageClass::StorageBuffer, t_blk);
+        t_ptr_ssbo_u32 = mod.type_pointer(spv::StorageClass::StorageBuffer, t_u32);
+
+        in_buf = mod.emit_global_variable(t_ptr_blk, spv::StorageClass::StorageBuffer);
+        mod.decorate_u32(in_buf, spv::Decoration::DescriptorSet, 0u);
+        mod.decorate_u32(in_buf, spv::Decoration::Binding, 0u);
+
+        out_buf = mod.emit_global_variable(t_ptr_blk, spv::StorageClass::StorageBuffer);
+        mod.decorate_u32(out_buf, spv::Decoration::DescriptorSet, 0u);
+        mod.decorate_u32(out_buf, spv::Decoration::Binding, 1u);
+
+        iface.push_back(in_buf);
+        iface.push_back(out_buf);
+        if (opts.debug_symbols) {
+            mod.debug_name(in_buf, "in_buf");
+            mod.debug_name(out_buf, "out_buf");
+        }
+    }
 
     const SpvId main_fn = mod.emit_function(t_void, spv::FunctionControlMask::None, t_fn.as_id());
-    const SpvId iface[2] = {in_buf, out_buf};
     mod.emit_entry_point(spv::ExecutionModel::GLCompute, main_fn, "main", iface);
-    const uint32_t ls[3] = {1u, 1u, 1u};
+    const uint32_t ls[3] = {
+        opts.workgroup_size[0] ? opts.workgroup_size[0] : 1u,
+        opts.workgroup_size[1] ? opts.workgroup_size[1] : 1u,
+        opts.workgroup_size[2] ? opts.workgroup_size[2] : 1u,
+    };
     mod.emit_execution_mode(main_fn, spv::ExecutionMode::LocalSize, ls);
-
-    if (opts.debug_symbols) {
-        mod.debug_name(main_fn, "main");
-        mod.debug_name(in_buf, "in_buf");
-        mod.debug_name(out_buf, "out_buf");
-    }
+    if (opts.debug_symbols) mod.debug_name(main_fn, "main");
 
     // Entry block: all OpVariable Function declarations MUST come first (§2.16.1).
     (void)mod.emit_label();
@@ -732,15 +803,24 @@ VhCfgStatus vh_translate_compute_cfg(const uint64_t *words,
         if (opts.debug_symbols) mod.debug_name(trip_var, "fuzzer_trip_cnt");
     }
 
-    VhHybridRegFile regs(mod, in_buf, t_u32, t_ptr_ssbo_u32, live.cross_mask, opts.spd_preload_mask);
+    VhHybridRegFile regs(mod, in_buf, t_u32, t_ptr_ssbo_u32, live.cross_mask, pre_mask,
+                         is_reconciled ? 0u : 64u, is_reconciled ? 255u : 63u);
     regs.emit_function_vars(opts.debug_symbols);
     regs.emit_entry_preload(live.live_in[0]);
+    if (mem_lower) {
+        std::array<SpvId, 8> bi;
+        mem_lower->emit_compute_builtin_preloads(bi);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            regs.set_builtin_preload(static_cast<uint8_t>(55u + i), bi[i]);
+        }
+    }
     if (trip_var.valid() && use_reducible) {
         mod.emit_store(trip_var, mod.const_u32(0u));
     }
 
     // Pass 2B + Pass 4: Emit structured CFG + lowered Valhall blocks
-    CfgSpirvEmitter emitter(mod, cfg, dom, live, regs, opts, out_buf, t_ptr_ssbo_u32, stats);
+    CfgSpirvEmitter emitter(mod, cfg, dom, live, regs, opts, out_buf, t_ptr_ssbo_u32,
+                            mem_lower.get(), stats);
     const bool ok = use_reducible ? emitter.emit_reducible(trip_var)
                                   : emitter.emit_state_machine(state_var, trip_var);
     if (!ok) {
@@ -760,6 +840,11 @@ VhCfgStatus vh_translate_compute_cfg(const uint64_t *words,
     stats.num_ssa_forwards = regs.num_ssa_forwards();
     stats.num_loads = regs.num_loads_emitted();
     stats.num_stores = regs.num_stores_emitted();
+    if (mem_lower) {
+        stats.uses_bda = mem_lower->uses_bda();
+        stats.uses_wls = mem_lower->uses_wls();
+        stats.used_ssbo_mask = mem_lower->used_ssbo_mask();
+    }
     if (out_stats) *out_stats = stats;
 
     if (opts.validate_spirv) {
@@ -780,3 +865,64 @@ VhCfgStatus vh_translate_compute_cfg(const uint64_t *words,
 }
 
 }  // namespace v2s
+
+extern "C" int vh_translate_vulkend_compute_c(const vulkend_shader_request_t *req,
+                                              vulkend_spirv_output_t *out) {
+    if (!req || !out || !req->code || req->code_bytes == 0u || (req->code_bytes % 8u) != 0u) {
+        return -1;
+    }
+    v2s::VhCfgTranslateOptions opts{};
+    opts.gpu_arch = static_cast<uint8_t>((req->gpu_arch >= 9u && req->gpu_arch <= 14u) ? req->gpu_arch : 11u);
+    opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+    opts.descriptor_layout = req->descriptor_layout.layout_valid
+                                 ? req->descriptor_layout
+                                 : vulkend_default_descriptor_layout();
+    opts.workgroup_size[0] = req->workgroup_size[0] ? req->workgroup_size[0] : 1u;
+    opts.workgroup_size[1] = req->workgroup_size[1] ? req->workgroup_size[1] : 1u;
+    opts.workgroup_size[2] = req->workgroup_size[2] ? req->workgroup_size[2] : 1u;
+    opts.srt_ssbo_count = req->max_srt_tables ? req->max_srt_tables : 2u;
+    opts.wls_size_bytes = req->wls_size_bytes;
+    opts.tls_size_bytes = req->tls_size_bytes;
+    opts.enable_bda_xlate_hook = req->enable_bda_xlate_hook;
+
+    std::vector<uint32_t> spv;
+    v2s::VhCfgTranslateStats stats{};
+    v2s::VhCfgDiag diag{};
+    const v2s::VhCfgStatus st = v2s::vh_translate_compute_cfg(
+        reinterpret_cast<const uint64_t *>(req->code), req->code_bytes / 8u,
+        opts, spv, &stats, &diag);
+    if (st != v2s::VhCfgStatus::Ok || spv.empty()) {
+        out->fault_pc_offset = diag.fault_pc * 8u;
+        out->unsupported_opcode = diag.fault_opcode;
+        switch (st) {
+            case v2s::VhCfgStatus::ErrUnsupportedOp:
+                out->status = VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP;
+                return -2;
+            case v2s::VhCfgStatus::ErrIllegalEncoding:
+                out->status = VULKEND_TRANSLATE_ERR_ILLEGAL_ENC;
+                out->illegal_encoding = true;
+                return -3;
+            case v2s::VhCfgStatus::ErrLimitExceeded:
+                out->status = VULKEND_TRANSLATE_ERR_OUT_OF_MEMORY;
+                return -4;
+            default:
+                out->status = VULKEND_TRANSLATE_ERR_INTERNAL;
+                return -1;
+        }
+    }
+
+    uint32_t *buf = static_cast<uint32_t *>(std::malloc(spv.size() * sizeof(uint32_t)));
+    if (!buf) {
+        out->status = VULKEND_TRANSLATE_ERR_OUT_OF_MEMORY;
+        return -4;
+    }
+    std::memcpy(buf, spv.data(), spv.size() * sizeof(uint32_t));
+    out->status = VULKEND_TRANSLATE_OK;
+    out->words = buf;
+    out->word_count = spv.size();
+    out->used_fau_words = req->fau_word_count;
+    out->used_ssbo_mask = stats.used_ssbo_mask;
+    out->uses_bda = stats.uses_bda;
+    out->uses_wls = stats.uses_wls;
+    return 0;
+}

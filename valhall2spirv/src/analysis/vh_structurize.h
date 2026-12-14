@@ -4,6 +4,7 @@
 #include "analysis/vh_liveness.h"
 #include "frontend/vh_cfg.h"
 #include "ir/spv_module.h"
+#include "lower/vh_mem_lower.h"
 
 #include <cstdint>
 #include <vector>
@@ -18,6 +19,13 @@ struct VhCfgTranslateOptions {
     bool debug_symbols = false;
     bool validate_spirv = false;
     bool force_state_machine = false;     // Testing knob: bypass reducible fast path
+    VhComputeAbiMode abi_mode = VhComputeAbiMode::ProbeTest;
+    vulkend_descriptor_layout_t descriptor_layout = vulkend_default_descriptor_layout();
+    uint32_t workgroup_size[3] = {1u, 1u, 1u};
+    uint32_t srt_ssbo_count = 0u;
+    uint32_t wls_size_bytes = 0u;
+    uint32_t tls_size_bytes = 0u;
+    bool enable_bda_xlate_hook = false;
 };
 
 struct VhCfgTranslateStats {
@@ -33,6 +41,9 @@ struct VhCfgTranslateStats {
     uint32_t num_stores = 0u;
     uint64_t cross_mask = 0ULL;
     bool is_irreducible = false;
+    bool uses_bda = false;
+    bool uses_wls = false;
+    uint32_t used_ssbo_mask = 0u;
 };
 
 /**

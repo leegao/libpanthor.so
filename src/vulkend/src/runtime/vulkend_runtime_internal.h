@@ -178,6 +178,7 @@ struct CachedComputePso {
     uint32_t used_ssbo_mask = 0;
     bool uses_bda = false;
     bool uses_wls = false;
+    std::vector<uint32_t> spv_words;
 };
 
 struct CachedGraphicsPso {
@@ -226,7 +227,8 @@ private:
     bool resolve_shader_module(const vulkend_shader_request_t *req,
                                VkShaderModule *out_mod,
                                vulkend_spirv_output_t *out_meta,
-                               bool *out_illegal_encoding);
+                               bool *out_illegal_encoding,
+                               std::vector<uint32_t> *out_spv_words = nullptr);
 
     const VkDispatch *vk_ = nullptr;
     VkDevice dev_ = VK_NULL_HANDLE;
@@ -367,6 +369,8 @@ private:
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout set0_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout set1_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set2_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set3_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout gfx_set0_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout gfx_set2_layout_ = VK_NULL_HANDLE;

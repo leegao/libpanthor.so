@@ -1,0 +1,200 @@
+#pragma once
+
+#include "frontend/vh_cfg.h"
+#include "ir/spv_module.h"
+#include "lower/vh_combinators.h"
+#include "valhall_spirv_lower_gen.h"
+#include "vulkend/vulkend_shader_provider.h"
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace v2s {
+
+/**
+ * Compute ABI mode for Pass 5 SPIR-V emission:
+ *  - ProbeTest: M2/M3 lockstep harness ABI (Set 0 Binding 0 = in_buf, Binding 1 = out_buf).
+ *  - VulkendReconciled: Production reconciled Set 0..3 ABI driven by vulkend_descriptor_layout_t.
+ */
+enum class VhComputeAbiMode : uint8_t {
+    ProbeTest = 0,
+    VulkendReconciled = 1,
+};
+
+/**
+ * Compile-time provenance tag for a 64-bit register pair written by LEA_BUF_IMM,
+ * enabling zero-overhead Set 1 SRT SSBO / WLS / TLS lowering without BDA hashing.
+ */
+enum class VhAddrSpace : uint8_t {
+    GenericBda = 0,
+    SrtSsbo = 1,
+    Wls = 2,
+    Tls = 3,
+};
+
+struct VhStaticAddrOrigin {
+    VhAddrSpace space = VhAddrSpace::GenericBda;
+    uint32_t binding_index = 0u;
+    SpvId byte_offset_u32{0u};
+};
+
+/**
+ * Pre-pass memory/sync usage summary collected across a decoded Valhall CFG.
+ */
+struct VhMemScanResult {
+    bool uses_bda = false;
+    bool uses_wls = false;
+    bool uses_tls = false;
+    bool uses_barrier = false;
+    bool uses_atomics_i64 = false;
+    bool uses_subword_bda_store = false;
+    uint32_t used_ssbo_mask = 0u;
+};
+
+/**
+ * Scans `cfg` to determine whether the shader requires PhysicalStorageBuffer64
+ * (`%fn_bda_translate`), Workgroup/WLS, Private/TLS, or 64-bit atomic capabilities.
+ */
+VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
+                                  uint32_t srt_ssbo_count,
+                                  uint32_t wls_size_bytes,
+                                  uint32_t tls_size_bytes,
+                                  bool force_bda_hook);
+
+/** Returns true if `insn` is a Milestone 4 memory, atomic, or sync op supported by VhMemLower. */
+bool vh_is_supported_mem_atomic_sync(const VhInsn &insn) noexcept;
+
+/**
+ * Milestone 4 memory, atomic, and barrier lowering context for Valhall compute shaders.
+ *
+ * Manages:
+ *  - Reconciled Set 0..3 descriptor variables from `vulkend_descriptor_layout_t`
+ *    (Set 0: B0 FAU, B14 4,096-slot BDA Hash Table, B15 Fault Feedback SSBO;
+ *     Set 1: B0..15 SRT SSBOs; Set 3: B8 WLS / B9 TLS + Workgroup/Private arrays)
+ *  - Reusable `%fn_bda_translate(uint64_t guest_va, uint32_t fault_pc) -> uint64_t`
+ *    performing 48-bit open-addressed linear-probe lookup with atomic Binding 15 fault logging
+ *  - Direct Set 1 SRT fast path for static `LEA_BUF_IMM` + `LOAD`/`STORE`
+ *  - All 12 Valhall `atomic` specs (`ATOM`, `ATOM1`, `ATOM_RETURN`, `ATOM1_RETURN`,
+ *    `AXCHG`, `ACMPXCHG` in `.i32` and `.i64`) with `Scope::Device` + `AcquireRelease`
+ *  - `BARRIER` (`OpControlBarrier`) and `FENCE` / `CONDITIONAL_WAIT` (`OpMemoryBarrier`)
+ */
+class VhMemLower {
+public:
+    VhMemLower(SpvModule &mod,
+               const vulkend_descriptor_layout_t &layout,
+               const VhMemScanResult &scan,
+               uint32_t srt_ssbo_count,
+               uint32_t wls_size_bytes,
+               uint32_t tls_size_bytes,
+               bool synthetic_short_ssbo0,
+               bool debug_symbols);
+
+    /**
+     * Emits all Set 0..3 storage buffer variables, Workgroup/Private arrays, and
+     * compute built-in Input variables, returning the full entry-point interface list.
+     */
+    void declare_descriptors_and_builtins(std::vector<SpvId> &out_interface);
+
+    /**
+     * Emits the reusable `%fn_bda_translate(u64 guest_va, u32 fault_pc) -> u64` helper
+     * function before `main` when `uses_bda` is true.
+     */
+    void emit_bda_translate_helper();
+
+    /** Clears intra-block static SRT/WLS/TLS address provenance on basic-block entry. */
+    void begin_block() noexcept;
+
+    /** Invalidates static provenance if `reg` is overwritten by a non-LEA instruction. */
+    void invalidate_reg(uint8_t reg) noexcept;
+
+    /** Emits compute built-in preloads into Valhall GPRs r55..r62 at shader entry. */
+    void emit_compute_builtin_preloads(std::array<SpvId, 8> &out_r55_to_r62);
+
+    /** Lowers a single Valhall memory, atomic, or sync instruction. */
+    bool lower_insn(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index);
+
+    SpvId fau_buf() const noexcept { return fau_buf_; }
+    SpvTypeId t_ptr_ssbo_u32() const noexcept { return t_ptr_ssbo_u32_; }
+    SpvId global_invoc_id_var() const noexcept { return gl_global_invoc_id_; }
+    SpvId local_invoc_id_var() const noexcept { return gl_local_invoc_id_; }
+    SpvId workgroup_id_var() const noexcept { return gl_workgroup_id_; }
+    SpvId local_invoc_idx_var() const noexcept { return gl_local_invoc_idx_; }
+    bool uses_bda() const noexcept { return scan_.uses_bda; }
+    bool uses_wls() const noexcept { return scan_.uses_wls; }
+    uint32_t used_ssbo_mask() const noexcept { return used_ssbo_mask_; }
+
+private:
+    static constexpr uint32_t kBdaHashSlots = 4096u;
+    static constexpr uint32_t kBdaHashMask = 4095u;
+    static constexpr uint64_t kBdaHashMult = 0x9E3779B97F4A7C15ULL;
+    static constexpr uint64_t kGuestVaMask = 0x0000FFFFFFFFFFFFULL;
+    static constexpr uint32_t kFaultTypeTranslation = 1u;
+
+    SpvId load_gid_x();
+    SpvId read_base_va64(VhLowerCtx &ctx, const VhInsn &insn);
+    SpvId call_bda_translate(SpvId guest_va_u64, uint32_t pc_bytes);
+
+    bool lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn);
+    bool lower_load(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
+    bool lower_store(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
+    bool lower_atomic(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
+    bool lower_barrier(const VhLowerRule &rule);
+
+    SpvId emit_ssbo_load_bytes(SpvId ssbo_var, SpvId byte_off_u32, uint32_t xfer_bytes,
+                               bool sign_ext, uint32_t word_idx);
+    void emit_ssbo_store_bytes(SpvId ssbo_var, SpvId byte_off_u32, uint32_t xfer_bytes,
+                               const SpvId *words, uint32_t nregs);
+    SpvId emit_array_load_u32(SpvId arr_var, spv::StorageClass sc, uint32_t arr_words, SpvId word_idx);
+    void emit_array_store_u32(SpvId arr_var, spv::StorageClass sc, uint32_t arr_words,
+                              SpvId word_idx, SpvId val_u32);
+
+    SpvModule &mod_;
+    vulkend_descriptor_layout_t layout_;
+    VhMemScanResult scan_;
+    uint32_t srt_ssbo_count_ = 0u;
+    uint32_t wls_words_ = 0u;
+    uint32_t tls_words_ = 0u;
+    bool synthetic_short_ssbo0_ = false;
+    bool debug_symbols_ = false;
+    uint32_t used_ssbo_mask_ = 0u;
+
+    // Common SPIR-V types
+    SpvTypeId t_void_{0u};
+    SpvTypeId t_bool_{0u};
+    SpvTypeId t_u32_{0u};
+    SpvTypeId t_u64_{0u};
+    SpvTypeId t_v3u32_{0u};
+    SpvTypeId t_ptr_ssbo_u32_{0u};
+    SpvTypeId t_ptr_ssbo_u64_{0u};
+    SpvTypeId t_ptr_psb_u32_{0u};
+    SpvTypeId t_ptr_psb_u64_{0u};
+    SpvTypeId t_ptr_psb_u16_{0u};
+    SpvTypeId t_ptr_psb_u8_{0u};
+    SpvTypeId t_ptr_wg_u32_{0u};
+    SpvTypeId t_ptr_priv_u32_{0u};
+
+    // Descriptor variables
+    SpvId fau_buf_{0u};
+    SpvId bda_table_buf_{0u};
+    SpvId fault_fb_buf_{0u};
+    std::array<SpvId, 16> srt_ssbos_;
+    SpvId wls_ssbo_{0u};
+    SpvId tls_ssbo_{0u};
+    SpvId wls_wg_arr_{0u};
+    SpvId tls_priv_arr_{0u};
+
+    // Compute built-in variables
+    SpvId gl_global_invoc_id_{0u};
+    SpvId gl_local_invoc_id_{0u};
+    SpvId gl_workgroup_id_{0u};
+    SpvId gl_local_invoc_idx_{0u};
+
+    // Reusable BDA helper function
+    SpvId fn_bda_translate_{0u};
+
+    // Intra-block static address provenance (keyed by low register index of 64-bit pair)
+    std::array<VhStaticAddrOrigin, 64> addr_origin_{};
+};
+
+}  // namespace v2s
