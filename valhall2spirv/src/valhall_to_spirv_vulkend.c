@@ -8,6 +8,26 @@
 extern int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req,
                                          vulkend_spirv_output_t *out);
 
+extern uint64_t vh_shader_cache_make_key(uint32_t stage,
+                                         uint32_t gpu_arch,
+                                         const uint8_t *code,
+                                         size_t code_bytes,
+                                         const uint8_t *secondary_code,
+                                         size_t secondary_bytes,
+                                         uint32_t layout_hash);
+extern int vh_shader_cache_lookup(uint64_t key, uint32_t **out_words, size_t *out_word_count);
+extern void vh_shader_cache_store(uint64_t key, const uint32_t *words, size_t word_count);
+
+static valhall_to_spirv_translate_fn g_custom_backend = NULL;
+
+void valhall_to_spirv_set_backend(valhall_to_spirv_translate_fn fn) {
+    g_custom_backend = fn;
+}
+
+const char *valhall_to_spirv_backend_name(void) {
+    return g_custom_backend ? "external-callback" : "spec-driven-valhall2spirv-v2";
+}
+
 static void emit_v2s_diag(const vulkend_diagnostics_sink_t *sink,
                           vulkend_diag_severity_t severity,
                           uint32_t pc_bytes,
@@ -15,6 +35,23 @@ static void emit_v2s_diag(const vulkend_diagnostics_sink_t *sink,
     if (sink && sink->emit && message) {
         sink->emit(sink->user_data, severity, pc_bytes, message);
     }
+}
+
+static uint32_t hash_descriptor_layout(const vulkend_descriptor_layout_t *l,
+                                       uint32_t num_buffers,
+                                       bool enable_bda,
+                                       uint32_t rt_count) {
+    uint32_t h = 2166136261u;
+    const uint32_t fields[12] = {
+        l->fau_set, l->fau_binding, l->bda_table_set, l->bda_table_binding,
+        l->fault_fb_set, l->fault_fb_binding, l->srt_ssbo_set, l->srt_ssbo_base_binding,
+        l->tex_set, l->storage_img_set, num_buffers, (rt_count << 1u) | (enable_bda ? 1u : 0u),
+    };
+    for (uint32_t i = 0u; i < 12u; ++i) {
+        h ^= fields[i];
+        h *= 16777619u;
+    }
+    return h;
 }
 
 void valhall_to_spirv_record_unsupported_op(valhall_to_spirv_vulkend_ctx_t *ctx,
@@ -52,126 +89,79 @@ static int v2s_translate_to_spirv(void *ctx,
         return -1;
     }
 
-    uint32_t vh_stage = VH_STAGE_COMPUTE;
     switch (req->stage) {
         case VULKEND_STAGE_COMPUTE:
-            vh_stage = VH_STAGE_COMPUTE;
-            break;
         case VULKEND_STAGE_VERTEX:
-            vh_stage = VH_STAGE_VERTEX;
-            break;
         case VULKEND_STAGE_FRAGMENT:
-            vh_stage = VH_STAGE_FRAGMENT;
-            break;
         case VULKEND_STAGE_BLEND:
-            vh_stage = VH_STAGE_BLEND;
             break;
         default:
             out->status = VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP;
+            if (vctx) vctx->translate_unsupported_ops++;
             emit_v2s_diag(req->diag_sink, VULKEND_DIAG_WARNING, 0u,
                           "valhall2spirv: unsupported shader stage; falling back to nterp");
             return -1;
     }
 
-    {
-        vulkend_spirv_output_t cpp_out;
-        memset(&cpp_out, 0, sizeof(cpp_out));
-        int crc = vh_translate_vulkend_shader_c(req, &cpp_out);
-        if (crc == 0 && cpp_out.words && cpp_out.word_count > 0) {
-            *out = cpp_out;
-            if (vctx) vctx->translate_successes++;
-            return 0;
-        }
-        if (cpp_out.status == VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP) {
-            *out = cpp_out;
-            valhall_to_spirv_record_unsupported_op(vctx, out->unsupported_opcode);
-            char msg[128];
-            snprintf(msg, sizeof(msg),
-                     "valhall2spirv: unsupported Valhall opcode 0x%03x at PC=0x%04x",
-                     out->unsupported_opcode, out->fault_pc_offset);
-            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_WARNING, out->fault_pc_offset, msg);
-            return -1;
-        }
-        if (cpp_out.status == VULKEND_TRANSLATE_ERR_OUT_OF_MEMORY) {
-            *out = cpp_out;
-            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, out->fault_pc_offset,
-                          "valhall2spirv: out of memory during translation");
-            return -1;
-        }
-        /* Legacy synthetic valhall_encode_insn() mock tests fall through to legacy path. */
-    }
-
     const vulkend_descriptor_layout_t layout = req->descriptor_layout.layout_valid
         ? req->descriptor_layout
         : vulkend_default_descriptor_layout();
+    const uint32_t num_buffers = req->max_srt_tables
+        ? req->max_srt_tables
+        : ((vctx && vctx->default_num_buffers > 0u) ? vctx->default_num_buffers : 2u);
+    const uint32_t gpu_arch = (req->gpu_arch >= 9u && req->gpu_arch <= 14u) ? req->gpu_arch : 11u;
+    const uint32_t layout_hash = hash_descriptor_layout(
+        &layout, num_buffers, req->enable_bda_xlate_hook, req->rt_count ? req->rt_count : 1u);
+    const uint64_t cache_key = vh_shader_cache_make_key(
+        (uint32_t)req->stage, gpu_arch, req->code, req->code_bytes,
+        req->secondary_code, req->secondary_bytes, layout_hash);
 
-    uint32_t num_buffers = req->max_srt_tables;
-    if (num_buffers == 0) {
-        num_buffers = (vctx && vctx->default_num_buffers > 0) ? vctx->default_num_buffers : 2u;
-    }
-    if (num_buffers > 16u) num_buffers = 16u;
-
-    struct valhall_to_spirv_options opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.stage = vh_stage;
-    opts.num_buffers = num_buffers;
-    opts.secondary_code = req->secondary_code;
-    opts.secondary_bytes = req->secondary_bytes;
-    opts.enable_bda_xlate_hook = req->enable_bda_xlate_hook;
-    opts.fau_word_count = req->fau_word_count;
-    opts.srt_descriptor_set = layout.srt_ssbo_set;
-    opts.bda_descriptor_set = layout.bda_table_set;
-    opts.bda_radix_binding = layout.bda_table_binding;
-    opts.fault_fb_binding = layout.fault_fb_binding;
-
-    struct valhall_to_spirv_result res;
-    memset(&res, 0, sizeof(res));
-    int rc = valhall_to_spirv_translate_ex(req->code, req->code_bytes, &opts, &res);
-    if (rc != 0 || !res.words || res.word_count == 0) {
-        valhall_to_spirv_free(&res);
-        if (rc == -ENOMEM) {
-            out->status = VULKEND_TRANSLATE_ERR_OUT_OF_MEMORY;
-            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, res.fault_pc_offset,
-                          "valhall2spirv: out of memory during translation");
-        } else if (rc == -ENOTSUP) {
-            uint32_t first_op = res.first_unsupported_op;
-            if (first_op == 0u && req->code_bytes >= 8u) {
-                uint64_t w0 = 0;
-                memcpy(&w0, req->code, sizeof(w0));
-                first_op = (uint32_t)((w0 >> 48) & 0x1FFu);
-            }
-            out->status = VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP;
-            out->unsupported_opcode = first_op;
-            out->fault_pc_offset = res.fault_pc_offset;
-            valhall_to_spirv_record_unsupported_op(vctx, first_op);
-            char msg[128];
-            snprintf(msg, sizeof(msg),
-                     "valhall2spirv: unsupported Valhall opcode 0x%03x at PC=0x%04x",
-                     first_op, res.fault_pc_offset);
-            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_WARNING, res.fault_pc_offset, msg);
-        } else {
-            out->status = VULKEND_TRANSLATE_ERR_ILLEGAL_ENC;
-            out->illegal_encoding = true;
-            out->fault_pc_offset = res.fault_pc_offset;
-            if (vctx) vctx->translate_illegal_encs++;
-            emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, res.fault_pc_offset,
-                          "valhall2spirv: illegal instruction encoding");
+    uint32_t *cached_words = NULL;
+    size_t cached_wc = 0u;
+    if (vh_shader_cache_lookup(cache_key, &cached_words, &cached_wc) != 0) {
+        out->status = VULKEND_TRANSLATE_OK;
+        out->words = cached_words;
+        out->word_count = cached_wc;
+        out->used_fau_words = req->fau_word_count;
+        out->uses_bda = req->enable_bda_xlate_hook;
+        out->uses_wls = (req->wls_size_bytes > 0u);
+        if (vctx) {
+            vctx->cache_hits++;
+            vctx->translate_successes++;
         }
-        return -1;
+        return 0;
+    }
+    if (vctx) vctx->cache_misses++;
+
+    vulkend_spirv_output_t cpp_out;
+    memset(&cpp_out, 0, sizeof(cpp_out));
+    int crc = vh_translate_vulkend_shader_c(req, &cpp_out);
+    if (crc == 0 && cpp_out.words && cpp_out.word_count > 0) {
+        vh_shader_cache_store(cache_key, cpp_out.words, cpp_out.word_count);
+        *out = cpp_out;
+        if (vctx) vctx->translate_successes++;
+        return 0;
     }
 
-    if (req->stage == VULKEND_STAGE_COMPUTE) {
-        out->used_ssbo_mask = (num_buffers >= 32u) ? 0xFFFFFFFFu : ((1u << num_buffers) - 1u);
+    *out = cpp_out;
+    if (out->status == VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP) {
+        valhall_to_spirv_record_unsupported_op(vctx, out->unsupported_opcode);
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "valhall2spirv: unsupported Valhall opcode 0x%03x at PC=0x%04x",
+                 out->unsupported_opcode, out->fault_pc_offset);
+        emit_v2s_diag(req->diag_sink, VULKEND_DIAG_WARNING, out->fault_pc_offset, msg);
+    } else if (out->status == VULKEND_TRANSLATE_ERR_OUT_OF_MEMORY) {
+        emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, out->fault_pc_offset,
+                      "valhall2spirv: out of memory during translation");
+    } else {
+        out->status = VULKEND_TRANSLATE_ERR_ILLEGAL_ENC;
+        out->illegal_encoding = true;
+        if (vctx) vctx->translate_illegal_encs++;
+        emit_v2s_diag(req->diag_sink, VULKEND_DIAG_ERROR, out->fault_pc_offset,
+                      "valhall2spirv: illegal instruction encoding");
     }
-
-    out->status = VULKEND_TRANSLATE_OK;
-    out->words = res.words;
-    out->word_count = res.word_count;
-    out->used_fau_words = req->fau_word_count;
-    out->uses_bda = res.uses_bda;
-    out->uses_wls = (req->wls_size_bytes > 0);
-    if (vctx) vctx->translate_successes++;
-    return 0;
+    return -1;
 }
 
 static void v2s_free_spirv(void *ctx, vulkend_spirv_output_t *out) {
@@ -191,4 +181,92 @@ vulkend_shader_provider_ops_t valhall_to_spirv_make_vulkend_provider_ops(void) {
     ops.execute_direct = NULL;
     ops.execute_graphics_direct = NULL;
     return ops;
+}
+
+int valhall_to_spirv_translate_ex(const uint8_t *valhall_code,
+                                  size_t max_bytes,
+                                  const struct valhall_to_spirv_options *opts,
+                                  struct valhall_to_spirv_result *out) {
+    if (!valhall_code || !out || max_bytes < 8u) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+
+    const uint32_t stage = opts ? opts->stage : VH_STAGE_COMPUTE;
+    const uint32_t num_buffers = (opts && opts->num_buffers > 0u) ? opts->num_buffers : 2u;
+
+    if (g_custom_backend && stage == VH_STAGE_COMPUTE &&
+        (!opts || (!opts->secondary_code && !opts->enable_bda_xlate_hook))) {
+        return g_custom_backend(valhall_code, max_bytes, num_buffers, out);
+    }
+
+    vulkend_shader_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+    req.gpu_arch = 11u;
+    switch (stage) {
+        case VH_STAGE_COMPUTE:  req.stage = VULKEND_STAGE_COMPUTE;  break;
+        case VH_STAGE_VERTEX:   req.stage = VULKEND_STAGE_VERTEX;   break;
+        case VH_STAGE_FRAGMENT: req.stage = VULKEND_STAGE_FRAGMENT; break;
+        case VH_STAGE_BLEND:    req.stage = VULKEND_STAGE_BLEND;    break;
+        default:                return -ENOTSUP;
+    }
+    req.code = valhall_code;
+    req.code_bytes = max_bytes & ~((size_t)7u);
+    req.max_srt_tables = num_buffers;
+    req.descriptor_layout = vulkend_default_descriptor_layout();
+    if (opts) {
+        req.secondary_code = opts->secondary_code;
+        req.secondary_bytes = opts->secondary_bytes;
+        req.enable_bda_xlate_hook = opts->enable_bda_xlate_hook;
+        req.fau_word_count = opts->fau_word_count;
+        req.descriptor_layout.srt_ssbo_set = opts->srt_descriptor_set;
+        if (opts->srt_descriptor_set == 0u && opts->fau_word_count == 0u) {
+            req.descriptor_layout.fau_set = 1u;
+        }
+        req.descriptor_layout.bda_table_set = opts->bda_descriptor_set;
+        if (opts->bda_radix_binding > 0u) {
+            req.descriptor_layout.bda_table_binding = opts->bda_radix_binding;
+        }
+        if (opts->fault_fb_binding > 0u) {
+            req.descriptor_layout.fault_fb_binding = opts->fault_fb_binding;
+        }
+    }
+
+    vulkend_spirv_output_t spv_out;
+    memset(&spv_out, 0, sizeof(spv_out));
+    int rc = v2s_translate_to_spirv(NULL, &req, &spv_out);
+    if (rc != 0 || !spv_out.words || spv_out.word_count == 0u) {
+        out->first_unsupported_op = spv_out.unsupported_opcode;
+        out->fault_pc_offset = spv_out.fault_pc_offset;
+        free(spv_out.words);
+        if (spv_out.status == VULKEND_TRANSLATE_ERR_OUT_OF_MEMORY) return -ENOMEM;
+        if (spv_out.status == VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP) return -ENOTSUP;
+        return -EINVAL;
+    }
+
+    out->words = spv_out.words;
+    out->word_count = spv_out.word_count;
+    out->translated_insns = (uint32_t)(req.code_bytes / 8u);
+    out->saw_store = (spv_out.used_ssbo_mask != 0u) || spv_out.uses_bda;
+    out->uses_bda = spv_out.uses_bda;
+    out->chained_secondary = (req.secondary_code != NULL && req.secondary_bytes > 0u);
+    return 0;
+}
+
+int valhall_to_spirv_translate(const uint8_t *valhall_code,
+                               size_t max_bytes,
+                               uint32_t num_buffers,
+                               struct valhall_to_spirv_result *out) {
+    struct valhall_to_spirv_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.stage = VH_STAGE_COMPUTE;
+    opts.num_buffers = num_buffers;
+    opts.srt_descriptor_set = 0u;
+    return valhall_to_spirv_translate_ex(valhall_code, max_bytes, &opts, out);
+}
+
+void valhall_to_spirv_free(struct valhall_to_spirv_result *res) {
+    if (!res) return;
+    free(res->words);
+    res->words = NULL;
+    res->word_count = 0;
 }

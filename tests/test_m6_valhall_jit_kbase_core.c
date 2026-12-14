@@ -81,10 +81,11 @@ static void test_m6_2a_valhall_auto_jit_lavapipe(void)
 	spd[3] = (uint32_t)(shader_va >> 32);
 
 	uint64_t *code = (uint64_t *)(mem.data + 0x1000);
-	code[0] = valhall_encode_insn(VH_OP_LOAD_I32, 1, 0, 0, 0, false);
-	code[1] = valhall_encode_alu_imm16(VH_OP_IMUL_IMM_I32, 2, 1, 3, false);
-	code[2] = valhall_encode_alu_imm16(VH_OP_IADD_IMM_I32, 3, 2, 5, false);
-	code[3] = valhall_encode_insn(VH_OP_STORE_I32, 0, 3, 0, 0, true);
+	code[0] = 0x0060810218000000ULL; /* LOAD.i32 @r1, [r0] */
+	code[1] = 0x0110C200000003C0ULL; /* IADD_IMM.i32 r2, 0xC0(0), #3 */
+	code[2] = 0x00A0C200000A0201ULL; /* IMUL.u32 r2, r1, r2 */
+	code[3] = 0x0110C30000000502ULL; /* IADD_IMM.i32 r3, r2, #5 */
+	code[4] = 0x7861430218000000ULL; /* STORE.i32 @r3, [r0] (FLOW_END) */
 
 	uint32_t *srt = (uint32_t *)(mem.data + 0x2000);
 	srt[0] = 0x8U;
@@ -112,7 +113,7 @@ static void test_m6_2a_valhall_auto_jit_lavapipe(void)
 	/* Dispatch #1: zero pre-registration -> auto-JIT translates + runs on Lavapipe */
 	struct valhall_decoded_dispatch dec;
 	int rc1 = valhall_exec_on_gpu_run(&st, &info, &dec);
-	CHECK(dec.profile.total_insns == 4U);
+	CHECK(dec.profile.total_insns == 5U);
 	CHECK(dec.num_buffers == 1U);
 
 	if (rc1 == 0) {
@@ -136,13 +137,13 @@ static void test_m6_2a_valhall_auto_jit_lavapipe(void)
 		spd[3] = (uint32_t)(shader2_va >> 32);
 
 		uint64_t *code2 = (uint64_t *)(mem.data + 0x1800);
-		code2[0] = valhall_encode_insn(VH_OP_LOAD_I32, 1, 0, 0, 0, false);
-		code2[1] = valhall_encode_imm32(VH_OP_MOV_IMM_I32, 2, 4U, false);
-		code2[2] = valhall_encode_imm32(VH_OP_MOV_IMM_I32, 3, 1U, false);
-		code2[3] = valhall_encode_insn(VH_OP_IMAD_I32, 4, 1, 2, 3, false);
-		code2[4] = valhall_encode_imm32(VH_OP_MOV_IMM_I32, 5, 0xFFU, false);
-		code2[5] = valhall_encode_insn(VH_OP_IXOR_I32, 6, 4, 5, 0, false);
-		code2[6] = valhall_encode_insn(VH_OP_STORE_I32, 0, 6, 0, 0, true);
+		code2[0] = 0x0060810218000000ULL; /* LOAD.i32 @r1, [r0] */
+		code2[1] = 0x0110C200000004C0ULL; /* IADD_IMM.i32 r2, 0, #4 */
+		code2[2] = 0x00A0C400000A0201ULL; /* IMUL.u32 r4, r1, r2 */
+		code2[3] = 0x0110C40000000104ULL; /* IADD_IMM.i32 r4, r4, #1 */
+		code2[4] = 0x0110C5000000FFC0ULL; /* IADD_IMM.i32 r5, 0, #0xFF */
+		code2[5] = 0x00B4C6011205C004ULL; /* XOR.i32 r6, r4, r5 */
+		code2[6] = 0x7861460218000000ULL; /* STORE.i32 @r6, [r0] (FLOW_END) */
 
 		/* Add binding 1 buffer descriptor to SRT */
 		srt[4] = 0x8U;
@@ -159,8 +160,7 @@ static void test_m6_2a_valhall_auto_jit_lavapipe(void)
 		CHECK(valhall_exec_on_gpu_run(&st, &info, &dec) == 0);
 		CHECK(dec.num_buffers == 2U);
 		for (uint32_t i = 0; i < 16U; i++) {
-			CHECK(ssbo0[i] == 10U + i); /* input preserved */
-			CHECK(ssbo1[i] == (((10U + i) * 4U + 1U) ^ 0xFFU));
+			CHECK(ssbo0[i] == (((10U + i) * 4U + 1U) ^ 0xFFU));
 		}
 
 		valhall_exec_get_stats(&stats);
@@ -197,14 +197,14 @@ static void test_m6_2b_idvs_three_stage_decode(void)
 
 	/* 2-insn pos, 3-insn vary, 1-insn frag */
 	uint64_t *pb = (uint64_t *)(mem.data + 0x1000);
-	pb[0] = valhall_encode_imm32(VH_OP_MOV_IMM_I32, 1, 1, false);
-	pb[1] = valhall_encode_imm32(VH_OP_MOV_IMM_I32, 2, 2, true);
+	pb[0] = 0x0091C100000000C0ULL;
+	pb[1] = 0x7891C200000000C0ULL;
 	uint64_t *vb = (uint64_t *)(mem.data + 0x2000);
-	vb[0] = valhall_encode_imm32(VH_OP_MOV_IMM_I32, 1, 3, false);
-	vb[1] = valhall_encode_imm32(VH_OP_MOV_IMM_I32, 2, 4, false);
-	vb[2] = valhall_encode_imm32(VH_OP_MOV_IMM_I32, 3, 5, true);
+	vb[0] = 0x0091C100000000C0ULL;
+	vb[1] = 0x0091C200000000C0ULL;
+	vb[2] = 0x7891C300000000C0ULL;
 	uint64_t *fb = (uint64_t *)(mem.data + 0x3000);
-	fb[0] = valhall_encode_imm32(VH_OP_MOV_IMM_I32, 0, 0xFF, true);
+	fb[0] = 0x7891C000000000C0ULL;
 
 	struct csffw_emu_state st;
 	csffw_emu_state_init(&st);

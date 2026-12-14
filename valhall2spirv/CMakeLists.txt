@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.16)
 project(valhall2spirv LANGUAGES C CXX)
 
 add_library(valhall2spirv STATIC
-    src/valhall_to_spirv.c
     src/valhall_to_spirv_vulkend.c
     src/ir/spv_module.cpp
     src/ir/spv_validate.cpp
@@ -13,6 +12,8 @@ add_library(valhall2spirv STATIC
     src/lower/vh_subgroup_lower.cpp
     src/lower/vh_tex_lower.cpp
     src/lower/vh_gfx_lower.cpp
+    src/lower/vh_rt_geom_lower.cpp
+    src/cache/vh_shader_cache.cpp
     src/frontend/vh_cfg.cpp
     src/analysis/vh_dom.cpp
     src/analysis/vh_liveness.cpp
@@ -141,6 +142,25 @@ if(V2S_TEST_VULKAN_INCLUDE_DIR)
     )
     target_compile_options(test_valhall2spirv_m5_gfx_tex PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME test_valhall2spirv_m5_gfx_tex COMMAND test_valhall2spirv_m5_gfx_tex)
+
+    add_executable(test_valhall2spirv_m6_cutover
+        tests/test_valhall2spirv_m6_cutover.cpp
+    )
+    set_target_properties(test_valhall2spirv_m6_cutover PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+    target_include_directories(test_valhall2spirv_m6_cutover PRIVATE
+        ${V2S_TEST_VULKAN_INCLUDE_DIR}
+    )
+    target_link_libraries(test_valhall2spirv_m6_cutover PRIVATE
+        valhall2spirv
+        nterp
+        vulkend
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(test_valhall2spirv_m6_cutover PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME test_valhall2spirv_m6_cutover COMMAND test_valhall2spirv_m6_cutover)
 endif()
 
 find_package(Python3 COMPONENTS Interpreter QUIET)

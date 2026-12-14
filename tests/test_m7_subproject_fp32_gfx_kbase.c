@@ -48,7 +48,7 @@ static int dummy_external_backend(const uint8_t *code, size_t max_bytes,
 
 static void test_m7_0_subproject_pluggable_backend(void)
 {
-	CHECK(strcmp(valhall_to_spirv_backend_name(), "builtin-valhall2spirv-v1") == 0);
+	CHECK(strcmp(valhall_to_spirv_backend_name(), "spec-driven-valhall2spirv-v2") == 0);
 	valhall_to_spirv_set_backend(dummy_external_backend);
 	CHECK(strcmp(valhall_to_spirv_backend_name(), "external-callback") == 0);
 	uint64_t dummy = 0;
@@ -56,7 +56,7 @@ static void test_m7_0_subproject_pluggable_backend(void)
 	CHECK(valhall_to_spirv_translate((const uint8_t *)&dummy, 8, 1, &res) == -ENOTSUP);
 	CHECK(g_custom_backend_calls == 1);
 	valhall_to_spirv_set_backend(NULL);
-	CHECK(strcmp(valhall_to_spirv_backend_name(), "builtin-valhall2spirv-v1") == 0);
+	CHECK(strcmp(valhall_to_spirv_backend_name(), "spec-driven-valhall2spirv-v2") == 0);
 	printf("[PASS] M7.0 standalone valhall2spirv subproject + pluggable backend hook\n");
 }
 
@@ -96,11 +96,11 @@ static void test_m7_2a_valhall_fp32_fma_lavapipe(void)
 
 	/* Valhall FP32 shader: out[i] = in[i] * 2.5f + 1.25f */
 	uint64_t *code = (uint64_t *)(mem.data + 0x1000);
-	code[0] = valhall_encode_insn(VH_OP_LOAD_I32, 1, 0, 0, 0, false);
-	code[1] = valhall_encode_f32_imm(2, 2.5f, false);
-	code[2] = valhall_encode_f32_imm(3, 1.25f, false);
-	code[3] = valhall_encode_insn(VH_OP_FMA_F32, 4, 1, 2, 3, false);
-	code[4] = valhall_encode_insn(VH_OP_STORE_I32, 0, 4, 0, 0, true);
+	code[0] = 0x0060810218000000ULL; /* LOAD.i32 @r1, [r0] */
+	code[1] = 0x0110C200000000C0ULL | (0x40200000ULL << 8); /* IADD_IMM.i32 r2, 0, 2.5f */
+	code[2] = 0x0110C300000000C0ULL | (0x3FA00000ULL << 8); /* IADD_IMM.i32 r3, 0, 1.25f */
+	code[3] = 0x00B2C40000030201ULL; /* FMA.f32 r4, r1, r2, r3 */
+	code[4] = 0x7861440218000000ULL; /* STORE.i32 @r4, [r0] (FLOW_END) */
 
 	uint32_t *srt = (uint32_t *)(mem.data + 0x2000);
 	srt[0] = 0x8U;

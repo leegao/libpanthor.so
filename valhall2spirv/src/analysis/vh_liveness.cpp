@@ -109,6 +109,28 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
         return;
     }
 
+    if (rule.dispatch == VH_LDISP_RT_GEOM) {
+        const uint8_t sr = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        const uint8_t s0 = (insn.num_srcs >= 1u && insn.src[0] < 64u) ? insn.src[0] : 0u;
+        const uint8_t s1 = (insn.num_srcs >= 2u && insn.src[1] < 64u) ? insn.src[1] : 4u;
+        if (rule.op == VH_LOP_RT_RAY_BOX || rule.op == VH_LOP_RT_RAY_TRI || rule.op == VH_LOP_RT_RAY_TRI_CO) {
+            for (uint32_t r = 0u; r < 6u && sr + r < 64u; ++r) reads |= (1ULL << (sr + r));
+            if (rule.op == VH_LOP_RT_RAY_BOX) {
+                for (uint32_t r = 0u; r < 6u && s0 + r < 64u; ++r) reads |= (1ULL << (s0 + r));
+            } else {
+                for (uint32_t r = 0u; r < 3u && s0 + r < 64u; ++r) reads |= (1ULL << (s0 + r));
+                for (uint32_t r = 0u; r < 6u && s1 + r < 64u; ++r) reads |= (1ULL << (s1 + r));
+            }
+            const uint32_t wcnt = (rule.op == VH_LOP_RT_RAY_BOX) ? 3u : 4u;
+            for (uint32_t r = 0u; r < wcnt && sr + r < 64u; ++r) writes |= (1ULL << (sr + r));
+        } else {
+            const uint8_t dst = (insn.dst < 64u) ? insn.dst : s0;
+            for (uint32_t r = 0u; r < 4u && s0 + r < 64u; ++r) reads |= (1ULL << (s0 + r));
+            for (uint32_t r = 0u; r < 4u && dst + r < 64u; ++r) writes |= (1ULL << (dst + r));
+        }
+        return;
+    }
+
     if (rule.dispatch == VH_LDISP_SUBGROUP) {
         for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
             if (insn.src[i] < 64u) reads |= (1ULL << insn.src[i]);

@@ -20,12 +20,14 @@ typedef struct valhall_to_spirv_vulkend_ctx {
     uint64_t translate_successes;       /* Incremented on each VULKEND_TRANSLATE_OK result */
     uint64_t translate_unsupported_ops; /* Incremented on each VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP */
     uint64_t translate_illegal_encs;    /* Incremented on each VULKEND_TRANSLATE_ERR_ILLEGAL_ENC */
+    uint64_t cache_hits;                /* Incremented on shadercache.bin hit */
+    uint64_t cache_misses;              /* Incremented on shadercache.bin miss */
     uint64_t unsupported_op_counts[VALHALL2SPIRV_OPCODE_HISTOGRAM_SIZE];
 } valhall_to_spirv_vulkend_ctx_t;
 
 /**
- * Returns a vulkend_shader_provider_ops_t vtable backed by valhall2spirv
- * (valhall_to_spirv_translate_ex / valhall_to_spirv_free).
+ * Returns a vulkend_shader_provider_ops_t vtable backed by the spec-driven
+ * valhall2spirv translator (`vh_translate_vulkend_shader_c`).
  */
 vulkend_shader_provider_ops_t valhall_to_spirv_make_vulkend_provider_ops(void);
 

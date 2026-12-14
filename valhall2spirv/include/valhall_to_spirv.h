@@ -4,45 +4,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define VALHALL2SPIRV_ABI_VERSION 1U
-
-/*
- * Valhall 64-bit instruction opcodes recognized by the default in-process
- * Valhall-to-SPIR-V JIT translator (bits [56:48] of each 64-bit word).
- */
-enum valhall_jit_op {
-	VH_OP_VALHALL_BLEND      = 0x05CU, /* Real Valhall BLEND fragment epilogue */
-	VH_OP_VALHALL_LEA_BUF    = 0x05EU, /* Real Valhall LEA_BUF_IMM */
-	VH_OP_VALHALL_STORE_I32  = 0x061U, /* Real Valhall STORE (staging reg in [45:40]) */
-	VH_OP_LOAD_I32     = 0x062U, /* dst = ssbo[in_binding][gid] */
-	VH_OP_STORE_I32    = 0x063U, /* ssbo[out_binding][gid] = reg[src0] */
-	VH_OP_MOV_IMM_I32  = 0x091U, /* dst = imm32 (bits [31:0]) */
-	VH_OP_MOV_F32      = 0x092U, /* dst = f32 bit-pattern (bits [31:0]) */
-	VH_OP_IADD_I32     = 0x0A0U, /* dst = reg[src0] + reg[src1] */
-	VH_OP_ISUB_I32     = 0x0A1U, /* dst = reg[src0] - reg[src1] */
-	VH_OP_IMUL_I32     = 0x0A2U, /* dst = reg[src0] * reg[src1] */
-	VH_OP_IAND_I32     = 0x0A3U, /* dst = reg[src0] & reg[src1] */
-	VH_OP_IOR_I32      = 0x0A4U, /* dst = reg[src0] | reg[src1] */
-	VH_OP_IXOR_I32     = 0x0A5U, /* dst = reg[src0] ^ reg[src1] */
-	VH_OP_LSHIFT_I32   = 0x0A6U, /* dst = reg[src0] << reg[src1] */
-	VH_OP_RSHIFT_I32   = 0x0A7U, /* dst = reg[src0] >> reg[src1] */
-	VH_OP_IMAD_I32     = 0x0A8U, /* dst = reg[src0] * reg[src1] + reg[src2] */
-	VH_OP_FADD_F32     = 0x0B0U, /* dst = f32(src0) + f32(src1) */
-	VH_OP_FSUB_F32     = 0x0B1U, /* dst = f32(src0) - f32(src1) */
-	VH_OP_FMUL_F32     = 0x0B2U, /* dst = f32(src0) * f32(src1) */
-	VH_OP_FMA_F32      = 0x0B3U, /* dst = f32(src0) * f32(src1) + f32(src2) */
-	VH_OP_VALHALL_LOAD_MEM   = 0x060U, /* Real Valhall LOAD.i32 (staging reg in [45:40]) */
-	VH_OP_VALHALL_LOAD_I32   = 0x06BU, /* Real Valhall LD_BUFFER (staging reg in [45:40]) */
-	VH_OP_VALHALL_LSHIFT_AND = 0x0B4U, /* Real Valhall LSHIFT_AND.i32 */
-	VH_OP_IADD_IMM_I32 = 0x110U, /* dst = reg[src0] + imm16 (bits [23:8]) */
-	VH_OP_IMUL_IMM_I32 = 0x111U, /* dst = reg[src0] * imm16 (bits [23:8]) */
-};
+#define VALHALL2SPIRV_ABI_VERSION 2U
 
 /** Shader stage selector for valhall_to_spirv_translate_ex(). */
 enum valhall_spirv_stage {
@@ -65,48 +32,6 @@ struct valhall_to_spirv_options {
 	uint32_t bda_radix_binding;     /* Binding for BDA radix SSBO (0 -> default 14) */
 	uint32_t fault_fb_binding;      /* Binding for Fault Feedback SSBO (0 -> default 15) */
 };
-
-static inline uint64_t valhall_encode_insn(uint32_t op, uint32_t dst,
-					   uint32_t src0, uint32_t src1,
-					   uint32_t src2, bool is_end)
-{
-	uint64_t flow = is_end ? 0xFULL : 0x0ULL;
-	return (flow << 59) |
-	       ((uint64_t)(op & 0x1FFU) << 48) |
-	       ((uint64_t)(dst & 0x3FU) << 40) |
-	       ((uint64_t)(src2 & 0xFFU) << 16) |
-	       ((uint64_t)(src1 & 0xFFU) << 8) |
-	       (uint64_t)(src0 & 0xFFU);
-}
-
-static inline uint64_t valhall_encode_imm32(uint32_t op, uint32_t dst,
-					    uint32_t imm32, bool is_end)
-{
-	uint64_t flow = is_end ? 0xFULL : 0x0ULL;
-	return (flow << 59) |
-	       ((uint64_t)(op & 0x1FFU) << 48) |
-	       ((uint64_t)(dst & 0x3FU) << 40) |
-	       (uint64_t)imm32;
-}
-
-static inline uint64_t valhall_encode_f32_imm(uint32_t dst, float val, bool is_end)
-{
-	uint32_t bits = 0;
-	memcpy(&bits, &val, sizeof(bits));
-	return valhall_encode_imm32(VH_OP_MOV_F32, dst, bits, is_end);
-}
-
-static inline uint64_t valhall_encode_alu_imm16(uint32_t op, uint32_t dst,
-						uint32_t src0, uint16_t imm16,
-						bool is_end)
-{
-	uint64_t flow = is_end ? 0xFULL : 0x0ULL;
-	return (flow << 59) |
-	       ((uint64_t)(op & 0x1FFU) << 48) |
-	       ((uint64_t)(dst & 0x3FU) << 40) |
-	       ((uint64_t)imm16 << 8) |
-	       (uint64_t)(src0 & 0xFFU);
-}
 
 struct valhall_to_spirv_result {
 	uint32_t *words;

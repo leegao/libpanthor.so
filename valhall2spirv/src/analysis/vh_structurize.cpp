@@ -3,6 +3,7 @@
 #include "ir/spv_validate.h"
 #include "lower/vh_combinators.h"
 #include "lower/vh_gfx_lower.h"
+#include "lower/vh_rt_geom_lower.h"
 #include "lower/vh_mem_lower.h"
 #include "lower/vh_subgroup_lower.h"
 #include "lower/vh_tex_lower.h"
@@ -97,14 +98,15 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhCfgDiag *out_diag) {
                 return VhCfgStatus::ErrIllegalEncoding;
             }
             const VhLowerRule &rule = kVhLowerRules[insn.opcode];
-            if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
+            if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_KABOOM || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
                 continue;
             }
             if (valhall_spirv_lower_table[insn.opcode] == nullptr &&
                 !vh_is_supported_subgroup(insn) &&
                 !vh_is_supported_tex(insn) &&
                 !vh_is_supported_gfx(insn) &&
-                !vh_is_supported_mem_atomic_sync(insn)) {
+                !vh_is_supported_mem_atomic_sync(insn) &&
+                !vh_is_supported_rt_geom(insn)) {
                 char buf[128];
                 std::snprintf(buf, sizeof(buf), "unsupported opcode '%s.%s' (id=%u) at PC %u",
                               kVhOpMeta[insn.opcode].name, kVhOpMeta[insn.opcode].variant,
@@ -388,7 +390,7 @@ public:
             }
             const VhInsn &insn = cfg_.insns[pc];
             const VhLowerRule &rule = kVhLowerRules[insn.opcode];
-            if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
+            if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_KABOOM || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
                 continue;
             }
             if (vh_is_supported_subgroup(insn)) {
@@ -406,7 +408,22 @@ public:
                 continue;
             }
             if (vh_is_supported_gfx(insn)) {
-                if (!gfx_lower_ || !gfx_lower_->lower_insn(ctx_, insn)) {
+                if (gfx_lower_) {
+                    if (!gfx_lower_->lower_insn(ctx_, insn)) {
+                        return false;
+                    }
+                } else {
+                    const uint8_t sr = (insn.dst < 64u) ? insn.dst
+                                                        : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                    if (sr < 64u) regs_.write_gpr32(sr, mod_.const_u32(0u));
+                    if (sr + 1u < 64u) regs_.write_gpr32(static_cast<uint8_t>(sr + 1u), mod_.const_u32(0u));
+                }
+                invalidate_staging_regs(insn);
+                continue;
+            }
+            if (vh_is_supported_rt_geom(insn)) {
+                VhRtGeomLower rt_geom(mod_);
+                if (!rt_geom.lower_insn(ctx_, insn)) {
                     return false;
                 }
                 invalidate_staging_regs(insn);
@@ -1019,7 +1036,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     std::unique_ptr<VhGfxLower> gfx_lower;
 
     if (is_reconciled) {
-        const bool synth_short = is_compute && (primary_cfg.insns.size() <= 3u && opts.srt_ssbo_count > 0u);
+        const bool synth_short = is_compute && (primary_cfg.insns.size() <= 16u && opts.srt_ssbo_count > 0u);
         const uint32_t fau_override = is_compute
                                           ? 0xFFFFFFFFu
                                           : ((opts.stage == VhShaderStage::Fragment ||

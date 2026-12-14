@@ -254,8 +254,9 @@ class SpirvZ3Lifter:
                 sc = w[3]
                 var_info[var_id] = (w[1], sc)
                 decs = decorations.get(var_id, {})
-                if 11 in decs and decs[11] == [28]:  # BuiltIn GlobalInvocationId
-                    ptr_map[var_id] = ("builtin", "GlobalInvocationId")
+                if 11 in decs:  # BuiltIn (GlobalInvocationId, LocalInvocationId, WorkgroupId, etc.)
+                    bid = decs[11][0]
+                    ptr_map[var_id] = ("builtin", "GlobalInvocationId" if bid == 28 else f"BuiltIn_{bid}")
                 elif 34 in decs or 33 in decs:  # DescriptorSet / Binding
                     dset = decs.get(34, [0])[0]
                     dbind = decs.get(33, [0])[0]
@@ -421,6 +422,15 @@ class SpirvZ3Lifter:
                     kind, info = p
                     if kind == "builtin_elem":
                         ssa[res_id] = gid_x
+                    elif kind == "builtin":
+                        res_ty = types.get(w[1])
+                        if res_ty and res_ty.kind == "vector":
+                            if info == "GlobalInvocationId":
+                                ssa[res_id] = (gid_x, z3.BitVecVal(0, 32), z3.BitVecVal(0, 32))
+                            else:
+                                ssa[res_id] = (z3.BitVecVal(0, 32), z3.BitVecVal(0, 32), z3.BitVecVal(0, 32))
+                        else:
+                            ssa[res_id] = gid_x if info == "GlobalInvocationId" else z3.BitVecVal(0, 32)
                     elif kind == "func":
                         ssa[res_id] = func_vars[info]
                     elif kind == "buf":

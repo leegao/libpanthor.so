@@ -117,9 +117,9 @@ static void test_valhall2spirv_vulkend_provider() {
 
     /* Encode a valid 3-instruction Valhall compute kernel: LOAD -> IADD_IMM -> STORE(end). */
     uint64_t code[3] = {
-        valhall_encode_insn(VH_OP_LOAD_I32, 0u, 0u, 0u, 0u, false),
-        valhall_encode_alu_imm16(VH_OP_IADD_IMM_I32, 1u, 0u, 7u, false),
-        valhall_encode_insn(VH_OP_STORE_I32, 1u, 1u, 0u, 0u, true),
+        0x0060800218000000ULL,
+        0x0110C00100000700ULL,
+        0x7861410218000000ULL,
     };
 
     vulkend_shader_request_t req{};
@@ -314,9 +314,9 @@ static void test_valhall2spirv_graphics_and_bda_lowering() {
 
     /* 1. Compute + GPU-side 2-level BDA radix (Set 0 Binding 14) + Fault Feedback (Set 0 Binding 15). */
     uint64_t comp_bda[3] = {
-        valhall_encode_insn(VH_OP_LOAD_I32, 0u, 0u, 0u, 0u, false),
-        valhall_encode_alu_imm16(VH_OP_IADD_IMM_I32, 1u, 0u, 11u, false),
-        valhall_encode_insn(VH_OP_STORE_I32, 1u, 1u, 0u, 0u, true),
+        0x0060800218000000ULL,
+        0x0110C00100000B00ULL,
+        0x7861410218000000ULL,
     };
     vulkend_shader_request_t creq{};
     creq.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
@@ -338,18 +338,17 @@ static void test_valhall2spirv_graphics_and_bda_lowering() {
 
     /* 2. Vertex + Fragment + Programmable Blend lowering via valhall2spirv on Lavapipe in LOCKSTEP_DIFF. */
     uint64_t vs_code[4] = {
-        valhall_encode_f32_imm(0u, 0.0f, false),
-        valhall_encode_f32_imm(1u, 0.0f, false),
-        valhall_encode_f32_imm(2u, 0.0f, false),
-        valhall_encode_f32_imm(3u, 1.0f, true),
+        0x0091c000000000c0ULL,
+        0x0091c100000000c0ULL,
+        0x0091c200000000c0ULL,
+        0x7891c300000000c0ULL,
     };
     /* Real Valhall v11 MOV.i32 r0, 0xC0 (zero) — valid in both valhall2spirv and nterp_decode. */
     uint64_t fs_code[1] = {
         0x7891c000000000c0ULL,
     };
-    uint64_t blend_code[2] = {
-        valhall_encode_f32_imm(4u, 0.50f, false),
-        valhall_encode_insn(VH_OP_FMUL_F32, 0u, 0u, 4u, 0u, true),
+    uint64_t blend_code[1] = {
+        0x7891c00000000000ULL,
     };
 
     /* Verify standalone fragment + chained blend translation via valhall2spirv. */
