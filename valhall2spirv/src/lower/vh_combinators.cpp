@@ -558,17 +558,98 @@ SpvId VhLowerCtx::emit_fclamp_f32_bits(SpvId f32_bits_u32, uint8_t clamp_mode) {
         return mod_.emit_bitcast(t_u32_, mod_.emit_select(t_f32_, is_nan, f0, mx));
     }
     if (clamp_mode == 2u) {
-        // clamp_m1_1: clamp(x, -1.0, 1.0) with NaN -> 0.0
+        // clamp_m1_1: clamp(x, -1.0, 1.0) with NaN -> -1.0f (matches DDK _mali_clamp1_sf32)
         const SpvId is_nan = mod_.emit_f_unord_not_equal(t_bool_, f, f);
         const SpvId args[3] = {f, fm1, f1};
         const SpvId cl = mod_.emit_glsl_ext(t_f32_, spv::GLSLstd450::NClamp, args);
-        return mod_.emit_bitcast(t_u32_, mod_.emit_select(t_f32_, is_nan, f0, cl));
+        return mod_.emit_bitcast(t_u32_, mod_.emit_select(t_f32_, is_nan, fm1, cl));
     }
     // clamp_0_1: clamp(x, 0.0, 1.0) with NaN -> 0.0
     const SpvId is_nan = mod_.emit_f_unord_not_equal(t_bool_, f, f);
     const SpvId args[3] = {f, f0, f1};
     const SpvId cl = mod_.emit_glsl_ext(t_f32_, spv::GLSLstd450::NClamp, args);
     return mod_.emit_bitcast(t_u32_, mod_.emit_select(t_f32_, is_nan, f0, cl));
+}
+
+SpvId VhLowerCtx::emit_fmin_ieee_v2f16(SpvId va_bits_u32, SpvId vb_bits_u32) {
+    const SpvId fa = mod_.emit_bitcast(t_v2f16(), va_bits_u32);
+    const SpvId fb = mod_.emit_bitcast(t_v2f16(), vb_bits_u32);
+    const SpvId args[2] = {fa, fb};
+    const SpvId nmin_u32 = mod_.emit_bitcast(t_u32_, mod_.emit_glsl_ext(t_v2f16(), spv::GLSLstd450::NMin, args));
+    const SpvId abs_mask16 = mod_.const_u32(0x7FFFu);
+    const SpvId c0 = mod_.const_u32(0u);
+    SpvId lanes[2];
+    for (uint32_t h = 0u; h < 2u; ++h) {
+        const SpvId la = extract_lane16(*this, va_bits_u32, h, false);
+        const SpvId lb = extract_lane16(*this, vb_bits_u32, h, false);
+        const SpvId lr = extract_lane16(*this, nmin_u32, h, false);
+        const SpvId both_zero = mod_.emit_logical_and(
+            t_bool_,
+            mod_.emit_i_equal(t_bool_, mod_.emit_bitwise_and(t_u32_, la, abs_mask16), c0),
+            mod_.emit_i_equal(t_bool_, mod_.emit_bitwise_and(t_u32_, lb, abs_mask16), c0));
+        lanes[h] = mod_.emit_select(t_u32_, both_zero, mod_.emit_bitwise_or(t_u32_, la, lb), lr);
+    }
+    return pack_v2i16(*this, lanes[0], lanes[1]);
+}
+
+SpvId VhLowerCtx::emit_fmax_ieee_v2f16(SpvId va_bits_u32, SpvId vb_bits_u32) {
+    const SpvId fa = mod_.emit_bitcast(t_v2f16(), va_bits_u32);
+    const SpvId fb = mod_.emit_bitcast(t_v2f16(), vb_bits_u32);
+    const SpvId args[2] = {fa, fb};
+    const SpvId nmax_u32 = mod_.emit_bitcast(t_u32_, mod_.emit_glsl_ext(t_v2f16(), spv::GLSLstd450::NMax, args));
+    const SpvId abs_mask16 = mod_.const_u32(0x7FFFu);
+    const SpvId c0 = mod_.const_u32(0u);
+    SpvId lanes[2];
+    for (uint32_t h = 0u; h < 2u; ++h) {
+        const SpvId la = extract_lane16(*this, va_bits_u32, h, false);
+        const SpvId lb = extract_lane16(*this, vb_bits_u32, h, false);
+        const SpvId lr = extract_lane16(*this, nmax_u32, h, false);
+        const SpvId both_zero = mod_.emit_logical_and(
+            t_bool_,
+            mod_.emit_i_equal(t_bool_, mod_.emit_bitwise_and(t_u32_, la, abs_mask16), c0),
+            mod_.emit_i_equal(t_bool_, mod_.emit_bitwise_and(t_u32_, lb, abs_mask16), c0));
+        lanes[h] = mod_.emit_select(t_u32_, both_zero, mod_.emit_bitwise_and(t_u32_, la, lb), lr);
+    }
+    return pack_v2i16(*this, lanes[0], lanes[1]);
+}
+
+SpvId VhLowerCtx::emit_fclamp_v2f16_bits(SpvId v2f16_bits_u32, uint8_t clamp_mode) {
+    if (clamp_mode == 0u) return v2f16_bits_u32;
+    if (clamp_mode == 1u) {
+        const SpvId c_inf = mod_.const_u32(0x7C00u);
+        const SpvId c0 = mod_.const_u32(0u);
+        SpvId lanes[2];
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const SpvId lx = extract_lane16(*this, v2f16_bits_u32, h, false);
+            const SpvId gt_inf = mod_.emit_u_greater_than(t_bool_, lx, c_inf);
+            lanes[h] = mod_.emit_select(t_u32_, gt_inf, c0, lx);
+        }
+        return pack_v2i16(*this, lanes[0], lanes[1]);
+    }
+    const SpvTypeId tf16 = t_f16();
+    const SpvId fv = mod_.emit_bitcast(t_v2f16(), v2f16_bits_u32);
+    const SpvId h0 = mod_.const_f16_bits(0x0000u);
+    const SpvId h1 = mod_.const_f16_bits(0x3C00u);
+    const SpvId hm1 = mod_.const_f16_bits(0xBC00u);
+    const SpvId c_inf = mod_.const_u32(0x7C00u);
+    SpvId out_elems[2];
+    for (uint32_t lane = 0u; lane < 2u; ++lane) {
+        const uint32_t idx[1] = {lane};
+        const SpvId x = mod_.emit_composite_extract(tf16, fv, idx);
+        if (clamp_mode == 2u) {
+            const SpvId is_nan = mod_.emit_f_unord_not_equal(t_bool_, x, x);
+            const SpvId args[3] = {x, hm1, h1};
+            const SpvId cl = mod_.emit_glsl_ext(tf16, spv::GLSLstd450::NClamp, args);
+            out_elems[lane] = mod_.emit_select(tf16, is_nan, hm1, cl);
+        } else {
+            const SpvId lx = extract_lane16(*this, v2f16_bits_u32, lane, false);
+            const SpvId gt_inf = mod_.emit_u_greater_than(t_bool_, lx, c_inf);
+            const SpvId args[3] = {x, h0, h1};
+            const SpvId cl = mod_.emit_glsl_ext(tf16, spv::GLSLstd450::NClamp, args);
+            out_elems[lane] = mod_.emit_select(tf16, gt_inf, h0, cl);
+        }
+    }
+    return mod_.emit_bitcast(t_u32_, mod_.emit_composite_construct(t_v2f16(), out_elems));
 }
 
 SpvId VhLowerCtx::emit_icmp32_bool(SpvId a_u32, SpvId b_u32, uint8_t cmpf, bool is_signed) {
@@ -603,6 +684,24 @@ SpvId VhLowerCtx::emit_fcmp32_bool(SpvId a_bits_u32, SpvId b_bits_u32, uint8_t c
         case 7u: {
             const SpvId na = mod_.emit_f_unord_not_equal(t_bool_, fa, fa);
             const SpvId nb = mod_.emit_f_unord_not_equal(t_bool_, fb, fb);
+            return mod_.emit_logical_or(t_bool_, na, nb);
+        }
+        default: return mod_.const_bool(false);
+    }
+}
+
+SpvId VhLowerCtx::emit_fcmp16_bool(SpvId fa_f16, SpvId fb_f16, uint8_t cmpf) {
+    switch (cmpf & 7u) {
+        case 0u: return mod_.emit_f_ord_equal(t_bool_, fa_f16, fb_f16);
+        case 1u: return mod_.emit_f_ord_greater_than(t_bool_, fa_f16, fb_f16);
+        case 2u: return mod_.emit_f_ord_greater_than_equal(t_bool_, fa_f16, fb_f16);
+        case 3u: return mod_.emit_f_unord_not_equal(t_bool_, fa_f16, fb_f16);
+        case 4u: return mod_.emit_f_ord_less_than(t_bool_, fa_f16, fb_f16);
+        case 5u: return mod_.emit_f_ord_less_than_equal(t_bool_, fa_f16, fb_f16);
+        case 6u: return mod_.emit_f_ord_not_equal(t_bool_, fa_f16, fb_f16);
+        case 7u: {
+            const SpvId na = mod_.emit_f_unord_not_equal(t_bool_, fa_f16, fa_f16);
+            const SpvId nb = mod_.emit_f_unord_not_equal(t_bool_, fb_f16, fb_f16);
             return mod_.emit_logical_or(t_bool_, na, nb);
         }
         default: return mod_.const_bool(false);
@@ -1203,16 +1302,39 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_FCMP: {
-            const SpvId a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
-            const SpvId b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
-            SpvId cond = ctx.emit_fcmp32_bool(a, b, insn.cmpf_muxf);
-            if (rule.cmp_chain != VH_CMPCHAIN_NONE) {
-                const SpvId c_nz = m.emit_i_not_equal(ctx.t_bool(), s2, m.const_u32(0u));
-                cond = (rule.cmp_chain == VH_CMPCHAIN_AND)
-                           ? m.emit_logical_and(ctx.t_bool(), cond, c_nz)
-                           : m.emit_logical_or(ctx.t_bool(), cond, c_nz);
+            const uint32_t rt = static_cast<uint32_t>((insn.raw >> 30) & 3u);
+            if (is_v2) {
+                const SpvId va = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
+                const SpvId vb = prep_v2f16(raw_s1, insn.swz[1], 37u, 36u);
+                const SpvId fa_v2 = m.emit_bitcast(ctx.t_v2f16(), va);
+                const SpvId fb_v2 = m.emit_bitcast(ctx.t_v2f16(), vb);
+                SpvId lanes[2];
+                for (uint32_t k = 0u; k < 2u; ++k) {
+                    const uint32_t idx[1] = {k};
+                    const SpvId fa = m.emit_composite_extract(ctx.t_f16(), fa_v2, idx);
+                    const SpvId fb = m.emit_composite_extract(ctx.t_f16(), fb_v2, idx);
+                    SpvId cond = ctx.emit_fcmp16_bool(fa, fb, insn.cmpf_muxf);
+                    if (rule.cmp_chain != VH_CMPCHAIN_NONE) {
+                        const SpvId c_nz = m.emit_i_not_equal(ctx.t_bool(), extract_lane16(ctx, s2, k, false), m.const_u32(0u));
+                        cond = (rule.cmp_chain == VH_CMPCHAIN_AND)
+                                   ? m.emit_logical_and(ctx.t_bool(), cond, c_nz)
+                                   : m.emit_logical_or(ctx.t_bool(), cond, c_nz);
+                    }
+                    lanes[k] = ctx.emit_pack_cmp_result16(cond, rt);
+                }
+                res = pack_v2i16(ctx, lanes[0], lanes[1]);
+            } else {
+                const SpvId a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+                const SpvId b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
+                SpvId cond = ctx.emit_fcmp32_bool(a, b, insn.cmpf_muxf);
+                if (rule.cmp_chain != VH_CMPCHAIN_NONE) {
+                    const SpvId c_nz = m.emit_i_not_equal(ctx.t_bool(), s2, m.const_u32(0u));
+                    cond = (rule.cmp_chain == VH_CMPCHAIN_AND)
+                               ? m.emit_logical_and(ctx.t_bool(), cond, c_nz)
+                               : m.emit_logical_or(ctx.t_bool(), cond, c_nz);
+                }
+                res = ctx.emit_pack_cmp_result32(cond, rt);
             }
-            res = ctx.emit_pack_cmp_result32(cond, static_cast<uint32_t>((insn.raw >> 30) & 3u));
             break;
         }
         case VH_LOP_CSEL: {
@@ -1224,14 +1346,22 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
                 res = m.emit_select(t32, cond, raw_s2, raw_s3);
             } else if (is_v2) {
                 const bool is_f16 = (rule.lane_type == VH_LTYPE_V2F16);
+                const SpvId fa_v2 = is_f16 ? m.emit_bitcast(ctx.t_v2f16(), raw_s0) : SpvId{0u};
+                const SpvId fb_v2 = is_f16 ? m.emit_bitcast(ctx.t_v2f16(), raw_s1) : SpvId{0u};
                 SpvId lanes[2];
                 for (uint32_t k = 0u; k < 2u; ++k) {
-                    const SpvId a16 = extract_lane16(ctx, raw_s0, k, is_signed && !is_f16);
-                    const SpvId b16 = extract_lane16(ctx, raw_s1, k, is_signed && !is_f16);
-                    const SpvId cond = is_f16
-                                           ? ctx.emit_fcmp32_bool(ctx.emit_f16_bits_to_f32_bits(a16),
-                                                                  ctx.emit_f16_bits_to_f32_bits(b16), cmpf)
-                                           : ctx.emit_icmp32_bool(a16, b16, cmpf, is_signed);
+                    SpvId cond{0u};
+                    if (is_f16) {
+                        const uint32_t idx[1] = {k};
+                        cond = ctx.emit_fcmp16_bool(
+                            m.emit_composite_extract(ctx.t_f16(), fa_v2, idx),
+                            m.emit_composite_extract(ctx.t_f16(), fb_v2, idx),
+                            cmpf);
+                    } else {
+                        const SpvId a16 = extract_lane16(ctx, raw_s0, k, is_signed);
+                        const SpvId b16 = extract_lane16(ctx, raw_s1, k, is_signed);
+                        cond = ctx.emit_icmp32_bool(a16, b16, cmpf, is_signed);
+                    }
                     const SpvId t16 = extract_lane16(ctx, raw_s2, k, false);
                     const SpvId f16 = extract_lane16(ctx, raw_s3, k, false);
                     lanes[k] = m.emit_select(t32, cond, t16, f16);
@@ -1302,24 +1432,18 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             if (is_v2) {
                 const SpvId va = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
                 const SpvId vb = prep_v2f16(raw_s1, insn.swz[1], 37u, 36u);
-                SpvId lanes[2];
-                for (uint32_t h = 0u; h < 2u; ++h) {
-                    const SpvId a = ctx.emit_f16_bits_to_f32_bits(extract_lane16(ctx, va, h, false));
-                    const SpvId b = ctx.emit_f16_bits_to_f32_bits(extract_lane16(ctx, vb, h, false));
-                    SpvId r{0u};
-                    if (rule.op == VH_LOP_FADD) {
-                        r = m.emit_bitcast(t32, m.emit_f_add(tf32, m.emit_bitcast(tf32, a), m.emit_bitcast(tf32, b)));
-                    } else if (rule.op == VH_LOP_FMUL) {
-                        r = m.emit_bitcast(t32, m.emit_f_mul(tf32, m.emit_bitcast(tf32, a), m.emit_bitcast(tf32, b)));
-                    } else if (rule.op == VH_LOP_FMIN) {
-                        r = ctx.emit_fmin_ieee32(a, b);
-                    } else {
-                        r = ctx.emit_fmax_ieee32(a, b);
-                    }
-                    if (cl != 0u) r = ctx.emit_fclamp_f32_bits(r, cl);
-                    lanes[h] = ctx.emit_f32_bits_to_f16_bits(r);
+                if (rule.op == VH_LOP_FADD) {
+                    const SpvTypeId tv2 = ctx.t_v2f16();
+                    res = m.emit_bitcast(t32, m.emit_f_add(tv2, m.emit_bitcast(tv2, va), m.emit_bitcast(tv2, vb)));
+                } else if (rule.op == VH_LOP_FMUL) {
+                    const SpvTypeId tv2 = ctx.t_v2f16();
+                    res = m.emit_bitcast(t32, m.emit_f_mul(tv2, m.emit_bitcast(tv2, va), m.emit_bitcast(tv2, vb)));
+                } else if (rule.op == VH_LOP_FMIN) {
+                    res = ctx.emit_fmin_ieee_v2f16(va, vb);
+                } else {
+                    res = ctx.emit_fmax_ieee_v2f16(va, vb);
                 }
-                res = pack_v2i16(ctx, lanes[0], lanes[1]);
+                if (cl != 0u) res = ctx.emit_fclamp_v2f16_bits(res, cl);
             } else {
                 const SpvId a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
                 const SpvId b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
@@ -1342,17 +1466,10 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
                 const SpvId va = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
                 const SpvId vb = prep_v2f16(raw_s1, insn.swz[1], 37u, 36u);
                 const SpvId vc = prep_v2f16(raw_s2, insn.swz[2], 35u, 34u);
-                SpvId lanes[2];
-                for (uint32_t h = 0u; h < 2u; ++h) {
-                    const SpvId fa = m.emit_bitcast(tf32, ctx.emit_f16_bits_to_f32_bits(extract_lane16(ctx, va, h, false)));
-                    const SpvId fb = m.emit_bitcast(tf32, ctx.emit_f16_bits_to_f32_bits(extract_lane16(ctx, vb, h, false)));
-                    const SpvId fc = m.emit_bitcast(tf32, ctx.emit_f16_bits_to_f32_bits(extract_lane16(ctx, vc, h, false)));
-                    const SpvId args[3] = {fa, fb, fc};
-                    SpvId r = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Fma, args));
-                    if (cl != 0u) r = ctx.emit_fclamp_f32_bits(r, cl);
-                    lanes[h] = ctx.emit_f32_bits_to_f16_bits(r);
-                }
-                res = pack_v2i16(ctx, lanes[0], lanes[1]);
+                const SpvTypeId tv2 = ctx.t_v2f16();
+                const SpvId args[3] = {m.emit_bitcast(tv2, va), m.emit_bitcast(tv2, vb), m.emit_bitcast(tv2, vc)};
+                res = m.emit_bitcast(t32, m.emit_glsl_ext(tv2, spv::GLSLstd450::Fma, args));
+                if (cl != 0u) res = ctx.emit_fclamp_v2f16_bits(res, cl);
             } else {
                 const SpvId fa = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));
                 const SpvId fb = m.emit_bitcast(tf32, prep_f32(raw_s1, insn.swz[1], 37u, 36u));
@@ -1402,10 +1519,21 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_FNEG:
-            res = m.emit_bitwise_xor(t32, raw_s0, m.const_u32(is_v2 ? 0x80008000u : 0x80000000u));
+            if (is_v2) {
+                const SpvTypeId tv2 = ctx.t_v2f16();
+                res = m.emit_bitcast(t32, m.emit_f_negate(tv2, m.emit_bitcast(tv2, raw_s0)));
+            } else {
+                res = m.emit_bitwise_xor(t32, raw_s0, m.const_u32(0x80000000u));
+            }
             break;
         case VH_LOP_FABS:
-            res = m.emit_bitwise_and(t32, raw_s0, m.const_u32(is_v2 ? 0x7FFF7FFFu : 0x7FFFFFFFu));
+            if (is_v2) {
+                const SpvTypeId tv2 = ctx.t_v2f16();
+                const SpvId args[1] = {m.emit_bitcast(tv2, raw_s0)};
+                res = m.emit_bitcast(t32, m.emit_glsl_ext(tv2, spv::GLSLstd450::FAbs, args));
+            } else {
+                res = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x7FFFFFFFu));
+            }
             break;
         case VH_LOP_FRCP: {
             const SpvId fa = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));

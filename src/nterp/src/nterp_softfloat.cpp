@@ -206,6 +206,78 @@ uint16_t sf16_clamp(uint16_t x, NterpClampMode mode) noexcept {
     return x;
 }
 
+static inline uint16_t f64_to_f16_rne(double d) noexcept {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &d, sizeof(bits));
+    const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
+    const int32_t raw_exp = static_cast<int32_t>((bits >> 52) & 0x7FFu);
+    const uint64_t mant = bits & 0x000FFFFFFFFFFFFFULL;
+    if (raw_exp == 0x7FF) {
+        return (mant == 0u) ? static_cast<uint16_t>(sign | 0x7C00u) : 0x7E00u;
+    }
+    if (raw_exp == 0 && mant == 0u) {
+        return sign;
+    }
+    const int32_t exp = raw_exp - 1023;
+    const uint64_t sig = (1ULL << 52) | mant;
+    if (exp >= -14) {
+        constexpr int shift = 42;
+        uint64_t q = sig >> shift;
+        const uint64_t rem = sig & ((1ULL << shift) - 1u);
+        const uint64_t half = 1ULL << (shift - 1);
+        if (rem > half || (rem == half && (q & 1u) != 0u)) {
+            ++q;
+        }
+        int32_t out_exp = exp;
+        if (q == 0x800u) {
+            q >>= 1;
+            ++out_exp;
+        }
+        if (out_exp > 15) {
+            return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+        return static_cast<uint16_t>(sign | static_cast<uint16_t>((out_exp + 15) << 10) |
+                                     static_cast<uint16_t>(q & 0x3FFu));
+    }
+    const int32_t shift = 28 - exp;
+    if (shift > 54) {
+        return sign;
+    }
+    uint64_t q = (shift < 64) ? (sig >> shift) : 0u;
+    const uint64_t rem = (shift < 64) ? (sig & ((1ULL << shift) - 1u)) : sig;
+    const uint64_t half = 1ULL << (shift - 1);
+    if (rem > half || (rem == half && (q & 1u) != 0u)) {
+        ++q;
+    }
+    return static_cast<uint16_t>(sign | static_cast<uint16_t>(q));
+}
+
+uint16_t sf16_add(uint16_t a, uint16_t b) noexcept {
+    if (f16_is_nan(a)) return static_cast<uint16_t>(a | 0x0200u);
+    if (f16_is_nan(b)) return static_cast<uint16_t>(b | 0x0200u);
+    const double da = static_cast<double>(nterp_f16_to_f32(a));
+    const double db = static_cast<double>(nterp_f16_to_f32(b));
+    return f64_to_f16_rne(da + db);
+}
+
+uint16_t sf16_mul(uint16_t a, uint16_t b) noexcept {
+    if (f16_is_nan(a)) return static_cast<uint16_t>(a | 0x0200u);
+    if (f16_is_nan(b)) return static_cast<uint16_t>(b | 0x0200u);
+    const double da = static_cast<double>(nterp_f16_to_f32(a));
+    const double db = static_cast<double>(nterp_f16_to_f32(b));
+    return f64_to_f16_rne(da * db);
+}
+
+uint16_t sf16_fma(uint16_t a, uint16_t b, uint16_t c) noexcept {
+    if (f16_is_nan(a)) return static_cast<uint16_t>(a | 0x0200u);
+    if (f16_is_nan(b)) return static_cast<uint16_t>(b | 0x0200u);
+    if (f16_is_nan(c)) return static_cast<uint16_t>(c | 0x0200u);
+    const double da = static_cast<double>(nterp_f16_to_f32(a));
+    const double db = static_cast<double>(nterp_f16_to_f32(b));
+    const double dc = static_cast<double>(nterp_f16_to_f32(c));
+    return f64_to_f16_rne(std::fma(da, db, dc));
+}
+
 uint32_t sf32_fma_rscale(uint32_t a, uint32_t b, uint32_t c, int32_t exp,
                          NterpRscaleSpecial special,
                          NterpRoundMode rmode) noexcept {

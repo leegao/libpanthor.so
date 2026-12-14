@@ -56,6 +56,9 @@ uint16_t sf16_max(uint16_t a, uint16_t b, bool nan_propagate = false) noexcept;
 // Arm DDK clamps (_mali_clamp1_sf32, clamp_0_inf, clamp_0_1)
 uint32_t sf32_clamp(uint32_t x, NterpClampMode mode) noexcept;
 uint16_t sf16_clamp(uint16_t x, NterpClampMode mode) noexcept;
+uint16_t sf16_add(uint16_t a, uint16_t b) noexcept;
+uint16_t sf16_mul(uint16_t a, uint16_t b) noexcept;
+uint16_t sf16_fma(uint16_t a, uint16_t b, uint16_t c) noexcept;
 
 // Arm DDK _mali_fma*_po2_scale_sf32 / FADD_RSCALE / FMUL_RSCALE / FADD_LSCALE
 uint32_t sf32_fma_rscale(uint32_t a, uint32_t b, uint32_t c, int32_t exp,

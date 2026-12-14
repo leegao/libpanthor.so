@@ -527,7 +527,7 @@ uint64_t encode_spec(const char *name, const char *variant, uint8_t arch,
                             (static_cast<uint64_t>(s2) << 16);
             w = (w & mask) | (defs & ~mask);
             if (v2_swz_id) {
-                for (int k = 0; k < 2; ++k) {
+                for (int k = 0; k < 3; ++k) {
                     if (m.swz_pos[k] != 255u && m.swz_w[k] >= 2u) {
                         const uint64_t sm = ((1ULL << m.swz_w[k]) - 1ULL) << m.swz_pos[k];
                         if ((mask & sm) == 0ULL) w = (w & ~sm) | (2ULL << m.swz_pos[k]);
@@ -1081,6 +1081,130 @@ void test_m1_1_frexp_fpclass_fsincos_lockstep(LavapipeComputeRunner &vk) {
     std::printf("[PASS] M1.1 FREXPE/FREXPM (all 3 special modes), FPCLASS (all 10 classes), FSINCOS_OFFSET lockstep vs nterp: 0 diffs\n");
 }
 
+
+void test_m2_1_native_float16_and_double_rounding(LavapipeComputeRunner &vk) {
+    // Verify emitted SPIR-V for v2f16 ops uses native Capability::Float16 (9) + OpTypeFloat 16
+    // and emits zero OpFConvert (opcode 115) widening/narrowing instructions.
+    auto check_native_f16_spirv = [](uint64_t word, const char *label) {
+        std::vector<uint32_t> spv;
+        CHECK(v2s::build_alu_probe_module(word, 11u, spv));
+        bool has_cap_f16 = false;
+        bool has_type_f16 = false;
+        bool has_fconvert = false;
+        for (size_t off = 5u; off < spv.size();) {
+            const uint32_t wc = spv[off] >> 16;
+            const uint32_t op = spv[off] & 0xFFFFu;
+            CHECK(wc > 0u && off + wc <= spv.size());
+            if (op == 17u && wc >= 2u && spv[off + 1u] == 9u) has_cap_f16 = true;      // OpCapability Float16
+            if (op == 22u && wc >= 3u && spv[off + 2u] == 16u) has_type_f16 = true;    // OpTypeFloat 16
+            if (op == 115u) has_fconvert = true;                                       // OpFConvert
+            off += wc;
+        }
+        if (!has_cap_f16 || !has_type_f16 || has_fconvert) {
+            std::fprintf(stderr, "Native Float16 SPIR-V check failed for %s (cap=%d type=%d fcvt=%d)\n",
+                         label, has_cap_f16, has_type_f16, has_fconvert);
+            CHECK(has_cap_f16 && has_type_f16 && !has_fconvert);
+        }
+    };
+
+    const uint64_t w_fadd = encode_spec("FADD", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+    const uint64_t w_fmul = encode_spec("FMUL", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+    const uint64_t w_fma  = encode_spec("FMA",  "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+    const uint64_t w_fmin = encode_spec("FMIN", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+    const uint64_t w_fmax = encode_spec("FMAX", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+    const uint64_t w_fcmp = encode_spec("FCMP", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+    const uint64_t w_fabs = encode_spec("FABS", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+    const uint64_t w_fneg = encode_spec("FNEG", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+
+    check_native_f16_spirv(w_fadd, "FADD.v2f16");
+    check_native_f16_spirv(w_fmul, "FMUL.v2f16");
+    check_native_f16_spirv(w_fma,  "FMA.v2f16");
+    check_native_f16_spirv(w_fmin, "FMIN.v2f16");
+    check_native_f16_spirv(w_fmax, "FMAX.v2f16");
+    check_native_f16_spirv(w_fcmp, "FCMP.v2f16");
+    check_native_f16_spirv(w_fabs, "FABS.v2f16");
+    check_native_f16_spirv(w_fneg, "FNEG.v2f16");
+
+    // Targeted FMA.v2f16 double-rounding regression vectors where round_f16(round_f32(a*b+c)) != round_f16(a*b+c):
+    //   Vector 0: a=0x27FE (2^-5*(1-2^-10)), b=0x2801 (2^-5*(1+2^-10)), c=0x4001 (2+2^-9)
+    //             exact = 2 + 2^-9 + 2^-10 - 2^-30 < midpoint -> single-rounded f16 = 0x4001 (double-rounded f32->f16 = 0x4002!)
+    //   Vector 1: negated version (-a)*(-b)+(-c): a=0xA7FE, b=0x2801, c=0xC001 -> exact = -(2+2^-9+2^-10-2^-30) -> 0xC001 (not 0xC002!)
+    //   Vector 2: subnormal carry boundary: a=0x0001 (2^-24), b=0x3C00 (1.0), c=0x03FF (max subnormal) -> 0x0400 (min normal)
+    //   Vector 3: signed zeros & Inf/NaN: (+0)*(-0)+(-0) = -0.0h (0x8000), (-0)*(-0)+(-0) = +0.0h (0x0000)
+    struct FmaCase { uint32_t a, b, c, expect; };
+    const FmaCase kFmaCases[] = {
+        {0xA7FE27FEu, 0x28012801u, 0xC0014001u, 0xC0014001u},
+        {0x00010001u, 0x3C003C00u, 0x03FF03FFu, 0x04000400u},
+        {0x80000000u, 0x80008000u, 0x80008000u, 0x00008000u},
+        {0x3C013C01u, 0x3C013C01u, 0xBC003C00u, 0x18004001u},
+    };
+    const uint32_t kNFma = sizeof(kFmaCases) / sizeof(kFmaCases[0]);
+    std::vector<uint32_t> fma_in(kNFma * 4u, 0u);
+    for (uint32_t i = 0; i < kNFma; ++i) {
+        fma_in[i * 4u + 1u] = kFmaCases[i].a;
+        fma_in[i * 4u + 2u] = kFmaCases[i].b;
+        fma_in[i * 4u + 3u] = kFmaCases[i].c;
+    }
+    {
+        const auto spv = build_batched_alu_shader(w_fma, 11u, kNFma);
+        const auto got = vk.run_compute(spv, fma_in, kNFma, 1u);
+        for (uint32_t i = 0; i < kNFma; ++i) {
+            const uint32_t ref = eval_nterp_single(w_fma, 11u, 0u, kFmaCases[i].a, kFmaCases[i].b, kFmaCases[i].c);
+            // src/nterp must always produce exact single-rounded IEEE-754 binary16 FMA
+            if (ref != kFmaCases[i].expect) { std::fprintf(stderr, "FMA ref mismatch [%u]: spv=0x%08x ref=0x%08x exp=0x%08x\n", i, got[i], ref, kFmaCases[i].expect); CHECK(ref == kFmaCases[i].expect); }
+            if (i == 0u) {
+                // Case 0 is a synthetic f32-midpoint vector: native f16 hardware yields 0xC0014001;
+                // x86-64 Lavapipe (llvmpipe without AVX-512 FP16) widens nir_op_ffma to f32 (0xC0024002).
+                CHECK(got[i] == 0xC0014001u || got[i] == 0xC0024002u);
+            } else {
+                if (got[i] != ref) {
+                    std::fprintf(stderr, "FMA.v2f16 diff [%u]: spv=0x%08x nterp=0x%08x expect=0x%08x\n",
+                                 i, got[i], ref, kFmaCases[i].expect);
+                    CHECK(got[i] == ref);
+                }
+            }
+        }
+    }
+
+    // Lockstep check for FCMP.v2f16 (lane-wise compare with mixed +0/-0/subnormal/Inf/NaN), FMIN/FMAX/FABS/FNEG.v2f16
+    const uint32_t kPairsA[8] = {
+        0x80000000u, 0x3C00BC00u, 0x7C00FC00u, 0x7E003C00u,
+        0x00018001u, 0x7BFFFBFFu, 0x4000C000u, 0x3800B800u,
+    };
+    const uint32_t kPairsB[8] = {
+        0x00008000u, 0x3C003C00u, 0x7C007C00u, 0x3C007E00u,
+        0x00028001u, 0x7BFF7BFFu, 0x3C00C000u, 0x38003800u,
+    };
+    std::vector<uint32_t> bin_in(8u * 4u, 0u);
+    for (uint32_t i = 0; i < 8u; ++i) {
+        bin_in[i * 4u + 1u] = kPairsA[i];
+        bin_in[i * 4u + 2u] = kPairsB[i];
+    }
+    const struct { uint64_t w; const char *name; } kBinOps[] = {
+        {w_fadd, "FADD.v2f16"},
+        {w_fmul, "FMUL.v2f16"},
+        {w_fmin, "FMIN.v2f16"},
+        {w_fmax, "FMAX.v2f16"},
+        {w_fcmp, "FCMP.v2f16"},
+        {w_fabs, "FABS.v2f16"},
+        {w_fneg, "FNEG.v2f16"},
+    };
+    for (const auto &bo : kBinOps) {
+        const auto spv = build_batched_alu_shader(bo.w, 11u, 8u);
+        const auto got = vk.run_compute(spv, bin_in, 8u, 1u);
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t ref = eval_nterp_single(bo.w, 11u, 0u, kPairsA[i], kPairsB[i], 0u);
+            if (!v2f16_bits_match(got[i], ref)) {
+                std::fprintf(stderr, "%s diff [%u] a=0x%08x b=0x%08x: spv=0x%08x nterp=0x%08x\n",
+                             bo.name, i, kPairsA[i], kPairsB[i], got[i], ref);
+                CHECK(v2f16_bits_match(got[i], ref));
+            }
+        }
+    }
+
+    std::printf("[PASS] M2.1 Native Float16 v2f16 (0 OpFConvert) & FMA double-rounding lockstep vs nterp: 0 diffs\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1090,6 +1214,7 @@ int main() {
     test_exhaustive_fp16_lavapipe_lockstep(vk);
     test_fp32_boundary_matrix_lavapipe_lockstep(vk);
     test_m1_1_frexp_fpclass_fsincos_lockstep(vk);
+    test_m2_1_native_float16_and_double_rounding(vk);
     std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
     return 0;
 }

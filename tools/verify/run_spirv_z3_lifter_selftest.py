@@ -105,7 +105,7 @@ def main() -> int:
         w2 = 0x7861410218000000
         spv_iadd = run_v2s_cli(args.v2s_cli, ["--words", f"{w0:#x},{w1:#x},{w2:#x}", "--buffers", "1", "--validate"])
         lifted_iadd = SpirvZ3Lifter(spv_iadd).lift_compute_entry({(0, 0, 0): a, (0, 0, -1): a})
-        out_iadd = lifted_iadd.stores.get((0, 0, 0), lifted_iadd.stores[(0, 0, -1)])
+        out_iadd = lifted_iadd.stores.get((0, 0, 0), lifted_iadd.stores.get((0, 0, -1)))
         prove_unsat("valhall_iadd_imm42", out_iadd, a + z3.BitVecVal(42, 32), cache, spec_hash_v1, lifted_iadd.spirv_sha256)
         print(f"[PASS] Tier-2 Z3 UNSAT: real v2s_cli Valhall IADD_IMM_I32 (+42) [{lifted_iadd.decoded_insns} insns]")
 

@@ -190,6 +190,7 @@ bool VulkanRuntime::load_icd(const char *override_path) {
     LOAD_INST(get_phys_props, "vkGetPhysicalDeviceProperties");
     LOAD_INST(get_phys_props2, "vkGetPhysicalDeviceProperties2");
     LOAD_INST(get_phys_feats, "vkGetPhysicalDeviceFeatures");
+    LOAD_INST(get_phys_feats2, "vkGetPhysicalDeviceFeatures2");
     LOAD_INST(get_mem_props, "vkGetPhysicalDeviceMemoryProperties");
     LOAD_INST(get_qf_props, "vkGetPhysicalDeviceQueueFamilyProperties");
     LOAD_INST(enum_dev_exts, "vkEnumerateDeviceExtensionProperties");
@@ -297,10 +298,21 @@ bool VulkanRuntime::create_device() {
     atomic64_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
     atomic64_feat.shaderBufferInt64Atomics = VK_TRUE;
 
+    VkPhysicalDeviceShaderFloat16Int8Features avail_f16i8{};
+    avail_f16i8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    bool queried_f16i8 = false;
+    if (vk_.get_phys_feats2) {
+        VkPhysicalDeviceFeatures2 feats2{};
+        feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        feats2.pNext = &avail_f16i8;
+        vk_.get_phys_feats2(phys_dev_, &feats2);
+        queried_f16i8 = true;
+    }
+
     VkPhysicalDeviceShaderFloat16Int8Features f16i8_feat{};
     f16i8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
-    f16i8_feat.shaderFloat16 = VK_TRUE;
-    f16i8_feat.shaderInt8 = VK_TRUE;
+    f16i8_feat.shaderFloat16 = queried_f16i8 ? avail_f16i8.shaderFloat16 : VK_TRUE;
+    f16i8_feat.shaderInt8 = queried_f16i8 ? avail_f16i8.shaderInt8 : VK_TRUE;
     f16i8_feat.pNext = &atomic64_feat;
 
     VkPhysicalDeviceSynchronization2Features sync2_feat{};
@@ -347,6 +359,7 @@ bool VulkanRuntime::create_device() {
         has_timeline_sem_ = true;
         has_dynamic_rendering_ = true;
         has_sync2_ = true;
+        has_shader_float16_ = (f16i8_feat.shaderFloat16 == VK_TRUE);
         has_vertex_divisor_ = ext_vertex_divisor;
         has_index_type_uint8_ = ext_index_uint8;
         has_ext_mem_host_ = ext_mem_host;

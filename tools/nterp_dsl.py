@@ -861,12 +861,29 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             break;
         }
         case NTERP_EOP_FCMP: {
-            uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
-            uint32_t b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
-            bool cond = nterp_eval_fcmp32(a, b, insn.cmpf_muxf);
-            if (rule.cmp_chain == NTERP_CMPCHAIN_AND) cond = cond && (s2 != 0u);
-            else if (rule.cmp_chain == NTERP_CMPCHAIN_OR) cond = cond || (s2 != 0u);
-            res = pack_cmp_result(cond, static_cast<uint32_t>((insn.raw >> 30) & 3u));
+            uint32_t rt = static_cast<uint32_t>((insn.raw >> 30) & 3u);
+            if (is_v2) {
+                uint32_t va = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
+                uint32_t vb = prep_v2f16(raw_s1, insn.swz[1], 37u, 36u);
+                uint16_t out_h[2] = {};
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t a = f32_to_bits(f16_to_f32(static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu)));
+                    uint32_t b = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu)));
+                    bool cond = nterp_eval_fcmp32(a, b, insn.cmpf_muxf);
+                    uint16_t c16 = static_cast<uint16_t>((s2 >> (h * 16)) & 0xFFFFu);
+                    if (rule.cmp_chain == NTERP_CMPCHAIN_AND) cond = cond && (c16 != 0u);
+                    else if (rule.cmp_chain == NTERP_CMPCHAIN_OR) cond = cond || (c16 != 0u);
+                    out_h[h] = cond ? static_cast<uint16_t>(rt == 2u ? 0xFFFFu : (rt == 1u ? 0x3C00u : 1u)) : 0u;
+                }
+                res = static_cast<uint32_t>(out_h[0]) | (static_cast<uint32_t>(out_h[1]) << 16);
+            } else {
+                uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+                uint32_t b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
+                bool cond = nterp_eval_fcmp32(a, b, insn.cmpf_muxf);
+                if (rule.cmp_chain == NTERP_CMPCHAIN_AND) cond = cond && (s2 != 0u);
+                else if (rule.cmp_chain == NTERP_CMPCHAIN_OR) cond = cond || (s2 != 0u);
+                res = pack_cmp_result(cond, rt);
+            }
             break;
         }
         case NTERP_EOP_CSEL: {
@@ -925,15 +942,15 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
                 uint32_t vb = prep_v2f16(raw_s1, insn.swz[1], 37u, 36u);
                 uint16_t out_h[2] = {};
                 for (int h = 0; h < 2; ++h) {
-                    uint32_t a = f32_to_bits(f16_to_f32(static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu)));
-                    uint32_t b = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu)));
-                    uint32_t r = 0u;
-                    if (rule.op == NTERP_EOP_FADD) r = sf32_fadd_rscale(a, b, 0);
-                    else if (rule.op == NTERP_EOP_FMUL) r = sf32_fmul_rscale(a, b, 0);
-                    else if (rule.op == NTERP_EOP_FMIN) r = sf32_min(a, b);
-                    else r = sf32_max(a, b);
-                    if (cl != 0u) r = sf32_clamp(r, static_cast<NterpClampMode>(cl));
-                    out_h[h] = f32_to_f16(bits_to_f32(r));
+                    uint16_t a16 = static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu);
+                    uint16_t b16 = static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu);
+                    uint16_t r16 = 0u;
+                    if (rule.op == NTERP_EOP_FADD) r16 = sf16_add(a16, b16);
+                    else if (rule.op == NTERP_EOP_FMUL) r16 = sf16_mul(a16, b16);
+                    else if (rule.op == NTERP_EOP_FMIN) r16 = sf16_min(a16, b16);
+                    else r16 = sf16_max(a16, b16);
+                    if (cl != 0u) r16 = sf16_clamp(r16, static_cast<NterpClampMode>(cl));
+                    out_h[h] = r16;
                 }
                 res = static_cast<uint32_t>(out_h[0]) | (static_cast<uint32_t>(out_h[1]) << 16);
             } else {
@@ -972,12 +989,12 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
                 uint32_t vc = prep_v2f16(raw_s2, insn.swz[2], 35u, 34u);
                 uint16_t out_h[2] = {};
                 for (int h = 0; h < 2; ++h) {
-                    uint32_t a = f32_to_bits(f16_to_f32(static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu)));
-                    uint32_t b = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu)));
-                    uint32_t c = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vc >> (h * 16)) & 0xFFFFu)));
-                    uint32_t r = sf32_fma_rscale(a, b, c, 0);
-                    if (cl != 0u) r = sf32_clamp(r, static_cast<NterpClampMode>(cl));
-                    out_h[h] = f32_to_f16(bits_to_f32(r));
+                    uint16_t a16 = static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu);
+                    uint16_t b16 = static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu);
+                    uint16_t c16 = static_cast<uint16_t>((vc >> (h * 16)) & 0xFFFFu);
+                    uint16_t r16 = sf16_fma(a16, b16, c16);
+                    if (cl != 0u) r16 = sf16_clamp(r16, static_cast<NterpClampMode>(cl));
+                    out_h[h] = r16;
                 }
                 res = static_cast<uint32_t>(out_h[0]) | (static_cast<uint32_t>(out_h[1]) << 16);
             } else {
@@ -1824,18 +1841,19 @@ def _z3_extract_field(word: int, pos: int, width: int) -> int:
 
 def _z3_small_const_u32(idx: int, arch: int) -> int:
     lut = (
-        0x00000000, 0x00000000, 0x3F800000, 0xBF800000,
-        0x00000001, 0xFFFFFFFF, 0x3C003C00, 0xBC00BC00,
-        0x3F000000, 0x40000000, 0x3DCCCCCD, 0x3E800000,
-        0x40490FDB, 0x3EA2F983, 0x3F317218, 0x3FB8AA3B,
-        0x00000002, 0x00000004, 0x00000008, 0x00000010,
-        0x00000020, 0x00000040, 0x00000080, 0x00000100,
-        0x0000FFFF, 0xFFFF0000, 0x7FFFFFFF, 0x80000000,
-        0x3F800000, 0x40000000, 0x40400000, 0x40800000,
+        0x00000000, 0xFFFFFFFF, 0x7FFFFFFF, 0xFAFCFDFE,
+        0x01000000, 0x80002000, 0x70605030, 0xC0B0A090,
+        0x03020100, 0x07060504, 0x0B0A0908, 0x0F0E0D0C,
+        0x13121110, 0x17161514, 0x1B1A1918, 0x1F1E1D1C,
+        0x3F800000, 0x3DCCCCCD, 0x3EA2F983, 0x3F317218,
+        0x40490FDB, 0x00000000, 0x477FFF00, 0x5C005BF8,
+        0x2E660000, 0x34000000, 0x38000000, 0x3C000000,
+        0x40000000, 0x44000000, 0x48000000, 0x42480000,
     )
-    if arch >= 14 and idx == 1:
-        return 0xFFFFFFFF
-    return lut[idx & 0x1F]
+    idx &= 0x1F
+    if idx == 21 and arch >= 11:
+        return 0x272428E0
+    return lut[idx]
 
 
 def _z3_decode_src32(enc: int, regs: List[Any], fau: List[Any], arch: int) -> Any:
@@ -1978,6 +1996,189 @@ def _z3_pack_cmp32(cond: Any, rt: int) -> Any:
     return z3.If(cond, z3.BitVecVal(1, 32), z3.BitVecVal(0, 32))
 
 
+def _z3_sfu_uf(name: str, arity: int = 1) -> Any:
+    if arity == 2:
+        return z3.Function(name, z3.Float32(), z3.BitVecSort(32), z3.Float32())
+    return z3.Function(name, z3.Float32(), z3.Float32())
+
+
+def _z3_find_umsb32(x: Any) -> Any:
+    res = z3.BitVecVal(0xFFFFFFFF, 32)
+    for i in range(32):
+        res = z3.If(z3.Extract(i, i, x) == z3.BitVecVal(1, 1), z3.BitVecVal(i, 32), res)
+    return res
+
+
+def _z3_f16_to_f32_bits(h16_in_u32: Any) -> Any:
+    h_fp = z3.fpBVToFP(z3.Extract(15, 0, h16_in_u32), z3.Float16())
+    return z3.fpToIEEEBV(z3.fpFPToFP(z3.RNE(), h_fp, z3.Float32()))
+
+
+def _z3_f32_to_f16_bits(f32_bits: Any) -> Any:
+    f_fp = z3.fpBVToFP(f32_bits, z3.Float32())
+    h_fp = z3.fpFPToFP(z3.RNE(), f_fp, z3.Float16())
+    return z3.ZeroExt(16, z3.fpToIEEEBV(h_fp))
+
+
+def _z3_ftz_f32(f32_bits: Any) -> Any:
+    exp_bits = f32_bits & z3.BitVecVal(0x7F800000, 32)
+    return z3.If(exp_bits == z3.BitVecVal(0, 32), f32_bits & z3.BitVecVal(0x80000000, 32), f32_bits)
+
+
+def _z3_apply_fp32_mod(raw_u32: Any, swz: int, do_abs: bool, do_neg: bool, ftz_in: bool) -> Any:
+    bits = raw_u32
+    if swz == 1:
+        bits = _z3_f16_to_f32_bits(bits)
+    elif swz == 2:
+        bits = _z3_f16_to_f32_bits(z3.LShR(bits, z3.BitVecVal(16, 32)))
+    if do_abs:
+        bits = bits & z3.BitVecVal(0x7FFFFFFF, 32)
+    if do_neg:
+        bits = bits ^ z3.BitVecVal(0x80000000, 32)
+    if ftz_in:
+        bits = _z3_ftz_f32(bits)
+    return bits
+
+
+def _z3_apply_v2f16_mod(raw_u32: Any, swz: int, do_abs: bool, do_neg: bool) -> Any:
+    v = _z3_apply_v2i16_swz(raw_u32, swz & 3, False)
+    if do_abs:
+        v = v & z3.BitVecVal(0x7FFF7FFF, 32)
+    if do_neg:
+        v = v ^ z3.BitVecVal(0x80008000, 32)
+    return v
+
+
+def _z3_nmin_fp(a: Any, b: Any) -> Any:
+    return z3.If(z3.fpIsNaN(a), b, z3.If(z3.fpIsNaN(b), a, z3.fpMin(a, b)))
+
+
+def _z3_nmax_fp(a: Any, b: Any) -> Any:
+    return z3.If(z3.fpIsNaN(a), b, z3.If(z3.fpIsNaN(b), a, z3.fpMax(a, b)))
+
+
+def _z3_fmin_ieee32(a_bv: Any, b_bv: Any) -> Any:
+    fa = z3.fpBVToFP(a_bv, z3.Float32())
+    fb = z3.fpBVToFP(b_bv, z3.Float32())
+    nmin_bv = z3.fpToIEEEBV(_z3_nmin_fp(fa, fb))
+    both_zero = z3.And((a_bv & z3.BitVecVal(0x7FFFFFFF, 32)) == z3.BitVecVal(0, 32),
+                       (b_bv & z3.BitVecVal(0x7FFFFFFF, 32)) == z3.BitVecVal(0, 32))
+    return z3.If(both_zero, a_bv | b_bv, nmin_bv)
+
+
+def _z3_fmax_ieee32(a_bv: Any, b_bv: Any) -> Any:
+    fa = z3.fpBVToFP(a_bv, z3.Float32())
+    fb = z3.fpBVToFP(b_bv, z3.Float32())
+    nmax_bv = z3.fpToIEEEBV(_z3_nmax_fp(fa, fb))
+    both_zero = z3.And((a_bv & z3.BitVecVal(0x7FFFFFFF, 32)) == z3.BitVecVal(0, 32),
+                       (b_bv & z3.BitVecVal(0x7FFFFFFF, 32)) == z3.BitVecVal(0, 32))
+    return z3.If(both_zero, a_bv & b_bv, nmax_bv)
+
+
+def _z3_fmin_ieee_v2f16(va_bv: Any, vb_bv: Any) -> Any:
+    lanes = []
+    for h in range(2):
+        la = z3.Extract(h * 16 + 15, h * 16, va_bv)
+        lb = z3.Extract(h * 16 + 15, h * 16, vb_bv)
+        nmin = z3.fpToIEEEBV(_z3_nmin_fp(z3.fpBVToFP(la, z3.Float16()), z3.fpBVToFP(lb, z3.Float16())))
+        bz = z3.And((la & z3.BitVecVal(0x7FFF, 16)) == z3.BitVecVal(0, 16),
+                    (lb & z3.BitVecVal(0x7FFF, 16)) == z3.BitVecVal(0, 16))
+        lanes.append(z3.If(bz, la | lb, nmin))
+    return z3.Concat(lanes[1], lanes[0])
+
+
+def _z3_fmax_ieee_v2f16(va_bv: Any, vb_bv: Any) -> Any:
+    lanes = []
+    for h in range(2):
+        la = z3.Extract(h * 16 + 15, h * 16, va_bv)
+        lb = z3.Extract(h * 16 + 15, h * 16, vb_bv)
+        nmax = z3.fpToIEEEBV(_z3_nmax_fp(z3.fpBVToFP(la, z3.Float16()), z3.fpBVToFP(lb, z3.Float16())))
+        bz = z3.And((la & z3.BitVecVal(0x7FFF, 16)) == z3.BitVecVal(0, 16),
+                    (lb & z3.BitVecVal(0x7FFF, 16)) == z3.BitVecVal(0, 16))
+        lanes.append(z3.If(bz, la & lb, nmax))
+    return z3.Concat(lanes[1], lanes[0])
+
+
+def _z3_fclamp_f32(f32_bv: Any, clamp_mode: int) -> Any:
+    if clamp_mode == 0:
+        return f32_bv
+    f = z3.fpBVToFP(f32_bv, z3.Float32())
+    f0 = z3.fpBVToFP(z3.BitVecVal(0x00000000, 32), z3.Float32())
+    f1 = z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32())
+    fm1 = z3.fpBVToFP(z3.BitVecVal(0xBF800000, 32), z3.Float32())
+    is_nan = z3.fpIsNaN(f)
+    if clamp_mode == 1:
+        return z3.fpToIEEEBV(z3.If(is_nan, f0, _z3_nmax_fp(f, f0)))
+    if clamp_mode == 2:
+        cl = _z3_nmin_fp(_z3_nmax_fp(f, fm1), f1)
+        return z3.fpToIEEEBV(z3.If(is_nan, fm1, cl))
+    cl = _z3_nmin_fp(_z3_nmax_fp(f, f0), f1)
+    return z3.fpToIEEEBV(z3.If(is_nan, f0, cl))
+
+
+def _z3_fclamp_v2f16(v2_bv: Any, clamp_mode: int) -> Any:
+    if clamp_mode == 0:
+        return v2_bv
+    h0 = z3.fpBVToFP(z3.BitVecVal(0x0000, 16), z3.Float16())
+    h1 = z3.fpBVToFP(z3.BitVecVal(0x3C00, 16), z3.Float16())
+    hm1 = z3.fpBVToFP(z3.BitVecVal(0xBC00, 16), z3.Float16())
+    lanes = []
+    for lane in range(2):
+        lx = z3.Extract(lane * 16 + 15, lane * 16, v2_bv)
+        if clamp_mode == 1:
+            lanes.append(z3.If(z3.UGT(lx, z3.BitVecVal(0x7C00, 16)), z3.BitVecVal(0, 16), lx))
+        elif clamp_mode == 2:
+            x = z3.fpBVToFP(lx, z3.Float16())
+            cl = _z3_nmin_fp(_z3_nmax_fp(x, hm1), h1)
+            lanes.append(z3.fpToIEEEBV(z3.If(z3.fpIsNaN(x), hm1, cl)))
+        else:
+            x = z3.fpBVToFP(lx, z3.Float16())
+            cl = _z3_nmin_fp(_z3_nmax_fp(x, h0), h1)
+            lanes.append(z3.If(z3.UGT(lx, z3.BitVecVal(0x7C00, 16)), z3.BitVecVal(0, 16), z3.fpToIEEEBV(cl)))
+    return z3.Concat(lanes[1], lanes[0])
+
+
+def _z3_fcmp_fp(fa: Any, fb: Any, cmpf: int) -> Any:
+    c = cmpf & 7
+    if c == 0: return z3.fpEQ(fa, fb)
+    if c == 1: return z3.fpGT(fa, fb)
+    if c == 2: return z3.fpGEQ(fa, fb)
+    if c == 3: return z3.Or(z3.fpIsNaN(fa), z3.fpIsNaN(fb), z3.Not(z3.fpEQ(fa, fb)))
+    if c == 4: return z3.fpLT(fa, fb)
+    if c == 5: return z3.fpLEQ(fa, fb)
+    if c == 6: return z3.And(z3.Not(z3.fpIsNaN(fa)), z3.Not(z3.fpIsNaN(fb)), z3.Not(z3.fpEQ(fa, fb)))
+    return z3.Or(z3.fpIsNaN(fa), z3.fpIsNaN(fb))
+
+
+def _z3_f32_to_s32_sat(f32_bv: Any) -> Any:
+    f = z3.fpBVToFP(f32_bv, z3.Float32())
+    is_nan = z3.fpIsNaN(f)
+    f_min = z3.fpBVToFP(z3.BitVecVal(0xCF000000, 32), z3.Float32())
+    f_max = z3.fpBVToFP(z3.BitVecVal(0x4EFFFFFF, 32), z3.Float32())
+    f0 = z3.fpBVToFP(z3.BitVecVal(0, 32), z3.Float32())
+    too_low = z3.fpLEQ(f, f_min)
+    too_high = z3.fpGT(f, f_max)
+    safe_f = z3.If(z3.Or(is_nan, too_low, too_high), f0, f)
+    conv = z3.fpToSBV(z3.RTZ(), safe_f, z3.BitVecSort(32))
+    return z3.If(is_nan, z3.BitVecVal(0, 32),
+                 z3.If(too_low, z3.BitVecVal(0x80000000, 32),
+                       z3.If(too_high, z3.BitVecVal(0x7FFFFFFF, 32), conv)))
+
+
+def _z3_f32_to_u32_sat(f32_bv: Any) -> Any:
+    f = z3.fpBVToFP(f32_bv, z3.Float32())
+    is_nan = z3.fpIsNaN(f)
+    f0 = z3.fpBVToFP(z3.BitVecVal(0, 32), z3.Float32())
+    f_max = z3.fpBVToFP(z3.BitVecVal(0x4F7FFFFF, 32), z3.Float32())
+    too_low = z3.fpLEQ(f, f0)
+    too_high = z3.fpGT(f, f_max)
+    bad_or_zero = z3.Or(is_nan, too_low)
+    safe_f = z3.If(z3.Or(bad_or_zero, too_high), f0, f)
+    conv = z3.fpToUBV(z3.RTZ(), safe_f, z3.BitVecSort(32))
+    return z3.If(bad_or_zero, z3.BitVecVal(0, 32),
+                 z3.If(too_high, z3.BitVecVal(0xFFFFFFFF, 32), conv))
+
+
 def z3_eval_alu64_insn(
     op_id: int, word: int, fields: Dict[str, Any], regs: List[Any], fau: List[Any]
 ) -> Any:
@@ -1992,7 +2193,7 @@ def z3_eval_alu64_insn(
         return None
     op = entry["ir_op"]
     supported_64 = {
-        "iadd", "isub", "imul", "and", "or", "xor", "not", "mov",
+        "iadd", "isub", "imul", "shadd", "and", "or", "xor", "not", "mov",
         "lshift", "lshift_or", "lshift_and", "lshift_xor",
         "rshift", "rshift_or", "rshift_and", "rshift_xor",
         "arshift", "arshift_or", "arshift_and", "arshift_xor",
@@ -2022,6 +2223,7 @@ def z3_eval_alu64_insn(
     if op == "iadd": r = a + b
     elif op == "isub": r = a - b
     elif op == "imul": r = a * b
+    elif op == "shadd": r = a + (b << z3.BitVecVal((word >> 20) & 7, 64))
     elif op == "and": r = (a & c2) if src_enc[2] != 0xFF else (a & b)
     elif op == "or": r = (a | c2) if src_enc[2] != 0xFF else (a | b)
     elif op == "xor": r = (a ^ c2) if src_enc[2] != 0xFF else (a ^ b)
@@ -2077,10 +2279,17 @@ def z3_eval_alu32_insn(
         "icmp", "csel", "mux",
         "s8_to_s32", "u8_to_u32", "s16_to_s32", "u16_to_u32",
         "v2s8_to_v2s16", "v2u8_to_v2u16",
+        "fadd", "fmul", "fma", "fmin", "fmax", "fabs", "fneg", "fcmp",
+        "fadd_rscale", "fadd_lscale", "fmul_rscale", "fma_rscale",
+        "fround", "flush", "ldexp", "frexpe", "frexpm", "fpclass",
+        "fsqrt", "frcp", "frsq", "fexp", "flogd", "fsin_table", "fcos_table", "fsincos_offset",
+        "f32_to_f16", "f16_to_f32", "f32_to_s32", "f32_to_u32", "f16_to_s32", "f16_to_u32",
+        "s32_to_f32", "u32_to_f32", "s16_to_f32", "u16_to_f32", "s8_to_f32", "u8_to_f32",
+        "v2f32_to_v2f16", "v2f16_to_v2s16", "v2f16_to_v2u16",
+        "v2s16_to_v2f16", "v2u16_to_v2f16", "v2s8_to_v2f16", "v2u8_to_v2f16",
+        "cubeface1", "cubeface2", "cube_ssel", "cube_tsel",
     }
     if op not in supported_32:
-        return None
-    if op == "csel" and entry["ir_lane_type"] in ("f32", "v2f16", "f16"):
         return None
 
     arch = int(entry["since"])
@@ -2213,7 +2422,7 @@ def z3_eval_alu32_insn(
         core = s0 ^ z3.BitVecVal((word >> 8) & 0xFFFFFFFF, 32)
     elif op == "not":
         core = ~s0
-    elif op in ("mov", "swz", "flush"):
+    elif op in ("mov", "swz"):
         core = s0
     elif op in ("mov_imm", "adr"):
         core = z3.BitVecVal((word >> 8) & 0xFFFFFFFF, 32)
@@ -2359,23 +2568,34 @@ def z3_eval_alu32_insn(
                 cond = z3.And(cond, s2 != z3.BitVecVal(0, 32))
             core = _z3_pack_cmp32(cond, rt)
     elif op == "csel":
-        cmpf = _z3_extract_field(word, fields["cmpf_pos"], fields["cmpf_w"])
-        s3 = _z3_decode_src32(src_enc[3], regs, fau, arch) if src_enc[3] != 0xFF else z3.BitVecVal(0, 32)
-        if is_v2:
-            c0 = _z3_icmp32(
-                z3.SignExt(16, z3.Extract(15, 0, s0)) if is_signed else z3.ZeroExt(16, z3.Extract(15, 0, s0)),
-                z3.SignExt(16, z3.Extract(15, 0, s1)) if is_signed else z3.ZeroExt(16, z3.Extract(15, 0, s1)),
-                cmpf, is_signed,
-            )
-            c1 = _z3_icmp32(
-                z3.SignExt(16, z3.Extract(31, 16, s0)) if is_signed else z3.ZeroExt(16, z3.Extract(31, 16, s0)),
-                z3.SignExt(16, z3.Extract(31, 16, s1)) if is_signed else z3.ZeroExt(16, z3.Extract(31, 16, s1)),
-                cmpf, is_signed,
-            )
-            core = z3.Concat(z3.If(c1, z3.Extract(31, 16, s2), z3.Extract(31, 16, s3)),
-                             z3.If(c0, z3.Extract(15, 0, s2), z3.Extract(15, 0, s3)))
+        cmpf = (word >> 32) & 7
+        src3_enc = (word >> 24) & 0xFF
+        raw_s3 = _z3_decode_src32(src3_enc, regs, fau, arch)
+        if entry["ir_lane_type"] == "f32":
+            cond = _z3_fcmp_fp(z3.fpBVToFP(raw_s0, z3.Float32()), z3.fpBVToFP(raw_s1, z3.Float32()), cmpf)
+            core = z3.If(cond, raw_s2, raw_s3)
+        elif is_v2:
+            is_f16 = (entry["ir_lane_type"] == "v2f16")
+            if is_f16:
+                c0 = _z3_fcmp_fp(z3.fpBVToFP(z3.Extract(15, 0, raw_s0), z3.Float16()),
+                                 z3.fpBVToFP(z3.Extract(15, 0, raw_s1), z3.Float16()), cmpf)
+                c1 = _z3_fcmp_fp(z3.fpBVToFP(z3.Extract(31, 16, raw_s0), z3.Float16()),
+                                 z3.fpBVToFP(z3.Extract(31, 16, raw_s1), z3.Float16()), cmpf)
+            else:
+                c0 = _z3_icmp32(
+                    z3.SignExt(16, z3.Extract(15, 0, raw_s0)) if is_signed else z3.ZeroExt(16, z3.Extract(15, 0, raw_s0)),
+                    z3.SignExt(16, z3.Extract(15, 0, raw_s1)) if is_signed else z3.ZeroExt(16, z3.Extract(15, 0, raw_s1)),
+                    cmpf, is_signed,
+                )
+                c1 = _z3_icmp32(
+                    z3.SignExt(16, z3.Extract(31, 16, raw_s0)) if is_signed else z3.ZeroExt(16, z3.Extract(31, 16, raw_s0)),
+                    z3.SignExt(16, z3.Extract(31, 16, raw_s1)) if is_signed else z3.ZeroExt(16, z3.Extract(31, 16, raw_s1)),
+                    cmpf, is_signed,
+                )
+            core = z3.Concat(z3.If(c1, z3.Extract(31, 16, raw_s2), z3.Extract(31, 16, raw_s3)),
+                             z3.If(c0, z3.Extract(15, 0, raw_s2), z3.Extract(15, 0, raw_s3)))
         else:
-            core = z3.If(_z3_icmp32(s0, s1, cmpf, is_signed), s2, s3)
+            core = z3.If(_z3_icmp32(s0, s1, cmpf, is_signed), raw_s2, raw_s3)
     elif op == "mux":
         muxf = _z3_extract_field(word, fields["muxf_pos"], 2)
         if is_v2:
@@ -2414,6 +2634,360 @@ def z3_eval_alu32_insn(
         core = z3.Concat(z3.SignExt(8, z3.Extract(15, 8, s0)), z3.SignExt(8, z3.Extract(7, 0, s0)))
     elif op == "v2u8_to_v2u16":
         core = z3.Concat(z3.ZeroExt(8, z3.Extract(15, 8, s0)), z3.ZeroExt(8, z3.Extract(7, 0, s0)))
+    elif op in ("fadd", "fmul", "fmin", "fmax"):
+        cl = _z3_extract_field(word, fields["clamp_pos"], 2) if fields["clamp_pos"] != 255 else 0
+        ftz_in = bool(entry["ftz_in"])
+        ftz_out = bool(entry["ftz_out"])
+        if is_v2:
+            va = _z3_apply_v2f16_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0)
+            vb = _z3_apply_v2f16_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0)
+            if op == "fadd":
+                lanes = [z3.fpToIEEEBV(z3.fpAdd(z3.RNE(),
+                    z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, va), z3.Float16()),
+                    z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, vb), z3.Float16()))) for h in range(2)]
+                core = z3.Concat(lanes[1], lanes[0])
+            elif op == "fmul":
+                lanes = [z3.fpToIEEEBV(z3.fpMul(z3.RNE(),
+                    z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, va), z3.Float16()),
+                    z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, vb), z3.Float16()))) for h in range(2)]
+                core = z3.Concat(lanes[1], lanes[0])
+            elif op == "fmin":
+                core = _z3_fmin_ieee_v2f16(va, vb)
+            else:
+                core = _z3_fmax_ieee_v2f16(va, vb)
+            if cl != 0:
+                core = _z3_fclamp_v2f16(core, cl)
+        else:
+            a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+            b = _z3_apply_fp32_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0, ftz_in)
+            if op == "fadd":
+                core = z3.fpToIEEEBV(z3.fpAdd(z3.RNE(), z3.fpBVToFP(a, z3.Float32()), z3.fpBVToFP(b, z3.Float32())))
+            elif op == "fmul":
+                core = z3.fpToIEEEBV(z3.fpMul(z3.RNE(), z3.fpBVToFP(a, z3.Float32()), z3.fpBVToFP(b, z3.Float32())))
+            elif op == "fmin":
+                core = _z3_fmin_ieee32(a, b)
+            else:
+                core = _z3_fmax_ieee32(a, b)
+            if cl != 0:
+                core = _z3_fclamp_f32(core, cl)
+            if ftz_out:
+                core = _z3_ftz_f32(core)
+    elif op == "fma":
+        cl = _z3_extract_field(word, fields["clamp_pos"], 2) if fields["clamp_pos"] != 255 else 0
+        ftz_in = bool(entry["ftz_in"])
+        ftz_out = bool(entry["ftz_out"])
+        if is_v2:
+            va = _z3_apply_v2f16_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0)
+            vb = _z3_apply_v2f16_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0)
+            vc = _z3_apply_v2f16_mod(raw_s2, swz[2], ((word >> 35) & 1) != 0, ((word >> 34) & 1) != 0)
+            lanes = [z3.fpToIEEEBV(z3.fpFMA(z3.RNE(),
+                z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, va), z3.Float16()),
+                z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, vb), z3.Float16()),
+                z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, vc), z3.Float16()))) for h in range(2)]
+            core = z3.Concat(lanes[1], lanes[0])
+            if cl != 0:
+                core = _z3_fclamp_v2f16(core, cl)
+        else:
+            a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+            b = _z3_apply_fp32_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0, ftz_in)
+            c = _z3_apply_fp32_mod(raw_s2, swz[2], ((word >> 35) & 1) != 0, ((word >> 34) & 1) != 0, ftz_in)
+            core = z3.fpToIEEEBV(z3.fpFMA(z3.RNE(), z3.fpBVToFP(a, z3.Float32()), z3.fpBVToFP(b, z3.Float32()), z3.fpBVToFP(c, z3.Float32())))
+            if cl != 0:
+                core = _z3_fclamp_f32(core, cl)
+            if ftz_out:
+                core = _z3_ftz_f32(core)
+    elif op in ("fadd_rscale", "fadd_lscale"):
+        cl = _z3_extract_field(word, fields["clamp_pos"], 2) if fields["clamp_pos"] != 255 else 0
+        ftz_in = bool(entry["ftz_in"])
+        a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+        b = _z3_apply_fp32_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0, ftz_in)
+        sm = z3.fpAdd(z3.RNE(), z3.fpBVToFP(a, z3.Float32()), z3.fpBVToFP(b, z3.Float32()))
+        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_ldexp_f32", 2)(sm, s2))
+        if cl != 0:
+            core = _z3_fclamp_f32(core, cl)
+    elif op == "fmul_rscale":
+        cl = _z3_extract_field(word, fields["clamp_pos"], 2) if fields["clamp_pos"] != 255 else 0
+        ftz_in = bool(entry["ftz_in"])
+        src3_enc = src_enc[3] if src_enc[3] != 0xFF else ((word >> 24) & 0xFF)
+        exp_bv = _z3_decode_src32(src3_enc, regs, fau, arch)
+        a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+        b = _z3_apply_fp32_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0, ftz_in)
+        pr = z3.fpMul(z3.RNE(), z3.fpBVToFP(a, z3.Float32()), z3.fpBVToFP(b, z3.Float32()))
+        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_ldexp_f32", 2)(pr, exp_bv))
+        if cl != 0:
+            core = _z3_fclamp_f32(core, cl)
+    elif op == "fma_rscale":
+        cl = _z3_extract_field(word, fields["clamp_pos"], 2) if fields["clamp_pos"] != 255 else 0
+        ftz_in = bool(entry["ftz_in"])
+        scale_bv = _z3_decode_src32((word >> 24) & 0xFF, regs, fau, arch)
+        a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+        b = _z3_apply_fp32_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0, ftz_in)
+        c = _z3_apply_fp32_mod(raw_s2, swz[2], ((word >> 35) & 1) != 0, ((word >> 34) & 1) != 0, ftz_in)
+        fv = z3.fpFMA(z3.RNE(), z3.fpBVToFP(a, z3.Float32()), z3.fpBVToFP(b, z3.Float32()), z3.fpBVToFP(c, z3.Float32()))
+        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_ldexp_f32", 2)(fv, scale_bv))
+        if cl != 0:
+            core = _z3_fclamp_f32(core, cl)
+    elif op == "fneg":
+        if is_v2:
+            lanes = [z3.fpToIEEEBV(z3.fpNeg(z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, raw_s0), z3.Float16()))) for h in range(2)]
+            core = z3.Concat(lanes[1], lanes[0])
+        else:
+            core = raw_s0 ^ z3.BitVecVal(0x80000000, 32)
+    elif op == "fabs":
+        if is_v2:
+            lanes = [z3.fpToIEEEBV(z3.fpAbs(z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, raw_s0), z3.Float16()))) for h in range(2)]
+            core = z3.Concat(lanes[1], lanes[0])
+        else:
+            core = raw_s0 & z3.BitVecVal(0x7FFFFFFF, 32)
+    elif op == "fcmp":
+        cmpf = _z3_extract_field(word, fields["cmpf_pos"], fields["cmpf_w"])
+        rt = (word >> 30) & 3
+        chain = entry["cmp_chain"]
+        if is_v2:
+            va = _z3_apply_v2f16_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0)
+            vb = _z3_apply_v2f16_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0)
+            lanes = []
+            for h in range(2):
+                cond = _z3_fcmp_fp(z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, va), z3.Float16()),
+                                   z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, vb), z3.Float16()), cmpf)
+                if chain == "and":
+                    cond = z3.And(cond, z3.Extract(h * 16 + 15, h * 16, s2) != z3.BitVecVal(0, 16))
+                elif chain == "or":
+                    cond = z3.Or(cond, z3.Extract(h * 16 + 15, h * 16, s2) != z3.BitVecVal(0, 16))
+                tv = z3.BitVecVal(0xFFFF if rt == 2 else (0x3C00 if rt == 1 else 1), 16)
+                lanes.append(z3.If(cond, tv, z3.BitVecVal(0, 16)))
+            core = z3.Concat(lanes[1], lanes[0])
+        else:
+            ftz_in = bool(entry["ftz_in"])
+            a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+            b = _z3_apply_fp32_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0, ftz_in)
+            cond = _z3_fcmp_fp(z3.fpBVToFP(a, z3.Float32()), z3.fpBVToFP(b, z3.Float32()), cmpf)
+            if chain == "and":
+                cond = z3.And(cond, s2 != z3.BitVecVal(0, 32))
+            elif chain == "or":
+                cond = z3.Or(cond, s2 != z3.BitVecVal(0, 32))
+            core = _z3_pack_cmp32(cond, rt)
+    elif op == "frcp":
+        ftz_in = bool(entry["ftz_in"])
+        a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+        f1 = z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32())
+        core = z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), f1, z3.fpBVToFP(a, z3.Float32())))
+    elif op == "frsq":
+        ftz_in = bool(entry["ftz_in"])
+        a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_inversesqrt_f32", 1)(z3.fpBVToFP(a, z3.Float32())))
+    elif op == "fsqrt":
+        ftz_in = bool(entry["ftz_in"])
+        a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+        core = z3.fpToIEEEBV(z3.fpSqrt(z3.RNE(), z3.fpBVToFP(a, z3.Float32())))
+    elif op == "fexp":
+        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_exp2_f32", 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
+    elif op == "flogd":
+        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_log2_f32", 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
+    elif op == "fsin_table":
+        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_sin_f32", 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
+    elif op == "fcos_table":
+        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_cos_f32", 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
+    elif op == "fround":
+        rm = (word >> 30) & 3
+        zrm = z3.RNE() if rm == 0 else (z3.RTZ() if rm == 1 else (z3.RTN() if rm == 2 else z3.RTP()))
+        core = z3.fpToIEEEBV(z3.fpRoundToIntegral(zrm, z3.fpBVToFP(raw_s0, z3.Float32())))
+    elif op == "flush":
+        core = _z3_ftz_f32(raw_s0) if bool(entry["ftz_in"]) else raw_s0
+    elif op == "ldexp":
+        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_ldexp_f32", 2)(z3.fpBVToFP(raw_s0, z3.Float32()), s1))
+    elif op == "f32_to_f16":
+        cl = _z3_extract_field(word, fields["clamp_pos"], 2) if fields["clamp_pos"] != 255 else 0
+        ftz_in = bool(entry["ftz_in"])
+        a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+        if cl != 0:
+            a = _z3_fclamp_f32(a, cl)
+        core = _z3_f32_to_f16_bits(a)
+    elif op == "f16_to_f32":
+        cl = _z3_extract_field(word, fields["clamp_pos"], 2) if fields["clamp_pos"] != 255 else 0
+        h = z3.LShR(raw_s0, z3.BitVecVal(16, 32)) if swz[0] == 1 else (raw_s0 & z3.BitVecVal(0xFFFF, 32))
+        a = _z3_f16_to_f32_bits(h)
+        if ((word >> 39) & 1) != 0:
+            a = a & z3.BitVecVal(0x7FFFFFFF, 32)
+        if ((word >> 38) & 1) != 0:
+            a = a ^ z3.BitVecVal(0x80000000, 32)
+        if cl != 0:
+            a = _z3_fclamp_f32(a, cl)
+        core = a
+    elif op == "f32_to_s32":
+        core = _z3_f32_to_s32_sat(raw_s0)
+    elif op == "f32_to_u32":
+        core = _z3_f32_to_u32_sat(raw_s0)
+    elif op == "f16_to_s32":
+        h = z3.LShR(raw_s0, z3.BitVecVal(16, 32)) if swz[0] == 1 else (raw_s0 & z3.BitVecVal(0xFFFF, 32))
+        core = _z3_f32_to_s32_sat(_z3_f16_to_f32_bits(h))
+    elif op == "f16_to_u32":
+        h = z3.LShR(raw_s0, z3.BitVecVal(16, 32)) if swz[0] == 1 else (raw_s0 & z3.BitVecVal(0xFFFF, 32))
+        core = _z3_f32_to_u32_sat(_z3_f16_to_f32_bits(h))
+    elif op == "s32_to_f32":
+        core = z3.fpToIEEEBV(z3.fpSignedToFP(z3.RNE(), s0, z3.Float32()))
+    elif op == "u32_to_f32":
+        core = z3.fpToIEEEBV(z3.fpUnsignedToFP(z3.RNE(), s0, z3.Float32()))
+    elif op == "s16_to_f32":
+        core = z3.fpToIEEEBV(z3.fpSignedToFP(z3.RNE(), z3.SignExt(16, z3.Extract(15, 0, s0)), z3.Float32()))
+    elif op == "u16_to_f32":
+        core = z3.fpToIEEEBV(z3.fpUnsignedToFP(z3.RNE(), z3.ZeroExt(16, z3.Extract(15, 0, s0)), z3.Float32()))
+    elif op == "s8_to_f32":
+        core = z3.fpToIEEEBV(z3.fpSignedToFP(z3.RNE(), z3.SignExt(24, z3.Extract(7, 0, s0)), z3.Float32()))
+    elif op == "u8_to_f32":
+        core = z3.fpToIEEEBV(z3.fpUnsignedToFP(z3.RNE(), z3.ZeroExt(24, z3.Extract(7, 0, s0)), z3.Float32()))
+    elif op == "v2f32_to_v2f16":
+        core = z3.Concat(z3.Extract(15, 0, _z3_f32_to_f16_bits(raw_s1)), z3.Extract(15, 0, _z3_f32_to_f16_bits(raw_s0)))
+    elif op == "v2f16_to_v2s16":
+        lanes = []
+        for k in range(2):
+            v = _z3_f32_to_s32_sat(_z3_f16_to_f32_bits(z3.ZeroExt(16, z3.Extract(k * 16 + 15, k * 16, raw_s0))))
+            c_lo = z3.BitVecVal(-32768 & 0xFFFFFFFF, 32)
+            c_hi = z3.BitVecVal(32767, 32)
+            cl_v = z3.If(v < c_lo, c_lo, z3.If(v > c_hi, c_hi, v))
+            lanes.append(z3.Extract(15, 0, cl_v))
+        core = z3.Concat(lanes[1], lanes[0])
+    elif op == "v2f16_to_v2u16":
+        lanes = []
+        for k in range(2):
+            v = _z3_f32_to_u32_sat(_z3_f16_to_f32_bits(z3.ZeroExt(16, z3.Extract(k * 16 + 15, k * 16, raw_s0))))
+            cl_v = z3.If(z3.ULT(v, z3.BitVecVal(65535, 32)), v, z3.BitVecVal(65535, 32))
+            lanes.append(z3.Extract(15, 0, cl_v))
+        core = z3.Concat(lanes[1], lanes[0])
+    elif op == "v2s16_to_v2f16":
+        lo = z3.Extract(15, 0, _z3_f32_to_f16_bits(z3.fpToIEEEBV(z3.fpSignedToFP(z3.RNE(), z3.SignExt(16, z3.Extract(15, 0, raw_s0)), z3.Float32()))))
+        hi = z3.Extract(15, 0, _z3_f32_to_f16_bits(z3.fpToIEEEBV(z3.fpSignedToFP(z3.RNE(), z3.SignExt(16, z3.Extract(31, 16, raw_s0)), z3.Float32()))))
+        core = z3.Concat(hi, lo)
+    elif op == "v2u16_to_v2f16":
+        lo = z3.Extract(15, 0, _z3_f32_to_f16_bits(z3.fpToIEEEBV(z3.fpUnsignedToFP(z3.RNE(), z3.ZeroExt(16, z3.Extract(15, 0, raw_s0)), z3.Float32()))))
+        hi = z3.Extract(15, 0, _z3_f32_to_f16_bits(z3.fpToIEEEBV(z3.fpUnsignedToFP(z3.RNE(), z3.ZeroExt(16, z3.Extract(31, 16, raw_s0)), z3.Float32()))))
+        core = z3.Concat(hi, lo)
+    elif op == "v2s8_to_v2f16":
+        lo = z3.Extract(15, 0, _z3_f32_to_f16_bits(z3.fpToIEEEBV(z3.fpSignedToFP(z3.RNE(), z3.SignExt(24, z3.Extract(7, 0, raw_s0)), z3.Float32()))))
+        hi = z3.Extract(15, 0, _z3_f32_to_f16_bits(z3.fpToIEEEBV(z3.fpSignedToFP(z3.RNE(), z3.SignExt(24, z3.Extract(15, 8, raw_s0)), z3.Float32()))))
+        core = z3.Concat(hi, lo)
+    elif op == "v2u8_to_v2f16":
+        lo = z3.Extract(15, 0, _z3_f32_to_f16_bits(z3.fpToIEEEBV(z3.fpUnsignedToFP(z3.RNE(), z3.ZeroExt(24, z3.Extract(7, 0, raw_s0)), z3.Float32()))))
+        hi = z3.Extract(15, 0, _z3_f32_to_f16_bits(z3.fpToIEEEBV(z3.fpUnsignedToFP(z3.RNE(), z3.ZeroExt(24, z3.Extract(15, 8, raw_s0)), z3.Float32()))))
+        core = z3.Concat(hi, lo)
+    elif op == "cubeface1":
+        fx = z3.fpAbs(z3.fpBVToFP(raw_s0, z3.Float32()))
+        fy = z3.fpAbs(z3.fpBVToFP(raw_s1, z3.Float32()))
+        fz = z3.fpAbs(z3.fpBVToFP(raw_s2, z3.Float32()))
+        core = z3.fpToIEEEBV(_z3_nmax_fp(_z3_nmax_fp(fx, fy), fz))
+    elif op == "cubeface2":
+        vx = z3.fpBVToFP(raw_s0, z3.Float32())
+        vy = z3.fpBVToFP(raw_s1, z3.Float32())
+        vz = z3.fpBVToFP(raw_s2, z3.Float32())
+        ax, ay, az = z3.fpAbs(vx), z3.fpAbs(vy), z3.fpAbs(vz)
+        f0 = z3.fpBVToFP(z3.BitVecVal(0, 32), z3.Float32())
+        x_dom = z3.And(z3.fpGEQ(ax, ay), z3.fpGEQ(ax, az))
+        y_dom = z3.And(z3.fpGEQ(ay, ax), z3.fpGEQ(ay, az))
+        fx_f = z3.If(z3.fpGEQ(vx, f0), z3.BitVecVal(0, 32), z3.BitVecVal(1, 32))
+        fy_f = z3.If(z3.fpGEQ(vy, f0), z3.BitVecVal(2, 32), z3.BitVecVal(3, 32))
+        fz_f = z3.If(z3.fpGEQ(vz, f0), z3.BitVecVal(4, 32), z3.BitVecVal(5, 32))
+        core = z3.If(x_dom, fx_f, z3.If(y_dom, fy_f, fz_f))
+    elif op == "cube_ssel":
+        neg_x = raw_s0 ^ z3.BitVecVal(0x80000000, 32)
+        neg_y = raw_s1 ^ z3.BitVecVal(0x80000000, 32)
+        r = z3.If(raw_s2 == z3.BitVecVal(5, 32), neg_x, raw_s0)
+        r = z3.If(raw_s2 == z3.BitVecVal(1, 32), raw_s1, r)
+        core = z3.If(raw_s2 == z3.BitVecVal(0, 32), neg_y, r)
+    elif op == "cube_tsel":
+        neg_x = raw_s0 ^ z3.BitVecVal(0x80000000, 32)
+        neg_y = raw_s1 ^ z3.BitVecVal(0x80000000, 32)
+        is_ny = z3.Or(raw_s2 == z3.BitVecVal(0, 32), raw_s2 == z3.BitVecVal(1, 32),
+                      raw_s2 == z3.BitVecVal(4, 32), raw_s2 == z3.BitVecVal(5, 32))
+        r = z3.If(is_ny, neg_y, raw_s1)
+        r = z3.If(raw_s2 == z3.BitVecVal(3, 32), neg_x, r)
+        core = z3.If(raw_s2 == z3.BitVecVal(2, 32), raw_s0, r)
+    elif op == "frexpe":
+        absx = raw_s0 & z3.BitVecVal(0x7FFFFFFF, 32)
+        is_zero = absx == z3.BitVecVal(0, 32)
+        is_special = z3.Or(is_zero, z3.UGE(absx, z3.BitVecVal(0x7F800000, 32)))
+        raw_exp = z3.LShR(absx, z3.BitVecVal(23, 32))
+        is_sub = z3.And(raw_exp == z3.BitVecVal(0, 32), z3.Not(is_zero))
+        norm_e = raw_exp - z3.BitVecVal(126, 32)
+        mant = absx & z3.BitVecVal(0x007FFFFF, 32)
+        msb = _z3_find_umsb32(z3.If(is_sub, mant, z3.BitVecVal(1, 32)))
+        sub_e = msb - z3.BitVecVal(148, 32)
+        frexp_e = z3.If(is_sub, sub_e, norm_e)
+        sp = _z3_extract_field(word, fields["special_pos"], fields["special_w"]) & 3 if fields["special_pos"] != 255 else 0
+        if sp == 0:
+            adj_e = frexp_e
+        elif sp == 1:
+            adj_e = (frexp_e + z3.BitVecVal(1, 32)) >> z3.BitVecVal(1, 32)
+        elif sp == 2:
+            adj_e = frexp_e - z3.BitVecVal(1, 32)
+        else:
+            adj_e = z3.BitVecVal(0, 32)
+        core = z3.If(is_special, z3.BitVecVal(0, 32), adj_e)
+    elif op == "frexpm":
+        sign = raw_s0 & z3.BitVecVal(0x80000000, 32)
+        absx = raw_s0 & z3.BitVecVal(0x7FFFFFFF, 32)
+        is_zero = absx == z3.BitVecVal(0, 32)
+        is_nan = z3.UGT(absx, z3.BitVecVal(0x7F800000, 32))
+        is_inf = absx == z3.BitVecVal(0x7F800000, 32)
+        raw_exp = z3.LShR(absx, z3.BitVecVal(23, 32))
+        is_sub = z3.And(raw_exp == z3.BitVecVal(0, 32), z3.Not(is_zero))
+        mant = absx & z3.BitVecVal(0x007FFFFF, 32)
+        norm_sig = sign | z3.BitVecVal(126 << 23, 32) | mant
+        norm_e = raw_exp - z3.BitVecVal(126, 32)
+        safe_m = z3.If(is_sub, mant, z3.BitVecVal(1, 32))
+        msb = _z3_find_umsb32(safe_m)
+        sub_mant = (safe_m << (z3.BitVecVal(23, 32) - msb)) & z3.BitVecVal(0x007FFFFF, 32)
+        sub_sig = sign | z3.BitVecVal(126 << 23, 32) | sub_mant
+        sub_e = msb - z3.BitVecVal(148, 32)
+        sig_bits = z3.If(is_sub, sub_sig, norm_sig)
+        frexp_e = z3.If(is_sub, sub_e, norm_e)
+        sig_no_exp = sig_bits & z3.BitVecVal(0x807FFFFF, 32)
+        sp = _z3_extract_field(word, fields["special_pos"], fields["special_w"]) & 3 if fields["special_pos"] != 255 else 0
+        if sp == 0:
+            nres = sig_bits
+        elif sp == 1:
+            odd = (frexp_e & z3.BitVecVal(1, 32)) != z3.BitVecVal(0, 32)
+            nres = sig_no_exp | z3.If(odd, z3.BitVecVal(125 << 23, 32), z3.BitVecVal(126 << 23, 32))
+        elif sp == 2:
+            nres = sig_no_exp | z3.BitVecVal(127 << 23, 32)
+        else:
+            nres = raw_s0
+        inf_res = (sign | z3.BitVecVal(0x3F800000, 32)) if sp == 2 else raw_s0
+        r = z3.If(is_inf, inf_res, nres)
+        r = z3.If(is_nan, raw_s0 | z3.BitVecVal(0x00400000, 32), r)
+        core = z3.If(is_zero, raw_s0, r)
+    elif op == "fpclass":
+        neg = (raw_s0 & z3.BitVecVal(0x80000000, 32)) != z3.BitVecVal(0, 32)
+        exp = z3.LShR(raw_s0, z3.BitVecVal(23, 32)) & z3.BitVecVal(0xFF, 32)
+        mant = raw_s0 & z3.BitVecVal(0x007FFFFF, 32)
+        exp_ff = exp == z3.BitVecVal(0xFF, 32)
+        exp_0 = exp == z3.BitVecVal(0, 32)
+        mant_0 = mant == z3.BitVecVal(0, 32)
+        is_qnan = (mant & z3.BitVecVal(0x00400000, 32)) != z3.BitVecVal(0, 32)
+        nan_m = z3.If(is_qnan, z3.BitVecVal(1 << 1, 32), z3.BitVecVal(1 << 0, 32))
+        inf_m = z3.If(neg, z3.BitVecVal(1 << 2, 32), z3.BitVecVal(1 << 9, 32))
+        zero_m = z3.If(neg, z3.BitVecVal(1 << 5, 32), z3.BitVecVal(1 << 6, 32))
+        sub_m = z3.If(neg, z3.BitVecVal(1 << 4, 32), z3.BitVecVal(1 << 7, 32))
+        norm_m = z3.If(neg, z3.BitVecVal(1 << 3, 32), z3.BitVecVal(1 << 8, 32))
+        core = z3.If(exp_ff, z3.If(mant_0, inf_m, nan_m),
+                     z3.If(exp_0, z3.If(mant_0, zero_m, sub_m), norm_m))
+    elif op == "fsincos_offset":
+        absx = raw_s0 & z3.BitVecVal(0x7FFFFFFF, 32)
+        is_bad = z3.UGE(absx, z3.BitVecVal(0x7F800000, 32))
+        fx = z3.fpBVToFP(raw_s0, z3.Float32())
+        inv_hpi = z3.fpBVToFP(z3.BitVecVal(0x3F22F983, 32), z3.Float32())
+        scaled = z3.fpMul(z3.RNE(), fx, inv_hpi)
+        abs_sc = z3.fpAbs(scaled)
+        half_f = z3.fpBVToFP(z3.BitVecVal(0x3F000000, 32), z3.Float32())
+        mag_q = z3.fpRoundToIntegral(z3.RTN(), z3.fpAdd(z3.RNE(), abs_sc, half_f))
+        zero_f = z3.fpBVToFP(z3.BitVecVal(0, 32), z3.Float32())
+        qf = z3.If(z3.fpLT(scaled, zero_f), z3.fpNeg(mag_q), mag_q)
+        p0 = z3.fpBVToFP(z3.BitVecVal(0x3FC90000, 32), z3.Float32())
+        p1 = z3.fpBVToFP(z3.BitVecVal(0x39FDA000, 32), z3.Float32())
+        p2 = z3.fpBVToFP(z3.BitVecVal(0x33A22169, 32), z3.Float32())
+        r0 = z3.fpSub(z3.RNE(), fx, z3.fpMul(z3.RNE(), qf, p0))
+        r1 = z3.fpSub(z3.RNE(), r0, z3.fpMul(z3.RNE(), qf, p1))
+        r2 = z3.fpSub(z3.RNE(), r1, z3.fpMul(z3.RNE(), qf, p2))
+        core = z3.If(is_bad, z3.BitVecVal(0x7FC00000, 32), z3.fpToIEEEBV(r2))
     else:
         return None
 
@@ -2422,9 +2996,6 @@ def z3_eval_alu32_insn(
     if entry["dw_policy"] == "force_full32":
         return core
     dk = entry["dest_kind"]
-    if dk == "scalar_h1" and dw == 0:
-        lo16 = z3.Extract(15, 0, core)
-        return z3.Concat(lo16, lo16)
     mask_str = "h0" if dw == 1 else ("h1" if dw == 2 else "none")
     return z3_stage_c(regs[0], core, dk, mask_str)
 

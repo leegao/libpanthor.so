@@ -25,6 +25,7 @@ struct VkDispatch {
     PFN_vkGetPhysicalDeviceProperties get_phys_props = nullptr;
     PFN_vkGetPhysicalDeviceProperties2 get_phys_props2 = nullptr;
     PFN_vkGetPhysicalDeviceFeatures get_phys_feats = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2 get_phys_feats2 = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_qf_props = nullptr;
     PFN_vkEnumerateDeviceExtensionProperties enum_dev_exts = nullptr;
@@ -312,6 +313,7 @@ public:
     bool has_vertex_divisor() const { return has_vertex_divisor_; }
     bool has_index_type_uint8() const { return has_index_type_uint8_; }
     bool has_sync2() const { return has_sync2_; }
+    bool has_shader_float16() const { return has_shader_float16_; }
     bool has_precise_occlusion() const { return has_precise_occlusion_; }
     VkSampleCountFlags supported_color_samples() const { return supported_color_samples_; }
     VkSampleCountFlags supported_depth_samples() const { return supported_depth_samples_; }
@@ -386,6 +388,7 @@ private:
     bool has_vertex_divisor_ = false;
     bool has_index_type_uint8_ = false;
     bool has_sync2_ = false;
+    bool has_shader_float16_ = false;
     bool has_precise_occlusion_ = false;
     bool has_ext_mem_host_ = false;
     VkDeviceSize min_imported_host_align_ = 4096u;

@@ -68,12 +68,16 @@ public:
     SpvId emit_fmin_ieee32(SpvId a_bits_u32, SpvId b_bits_u32);
     SpvId emit_fmax_ieee32(SpvId a_bits_u32, SpvId b_bits_u32);
     SpvId emit_fclamp_f32_bits(SpvId f32_bits_u32, uint8_t clamp_mode);
+    SpvId emit_fmin_ieee_v2f16(SpvId va_bits_u32, SpvId vb_bits_u32);
+    SpvId emit_fmax_ieee_v2f16(SpvId va_bits_u32, SpvId vb_bits_u32);
+    SpvId emit_fclamp_v2f16_bits(SpvId v2f16_bits_u32, uint8_t clamp_mode);
     SpvId emit_f16_bits_to_f32_bits(SpvId f16_in_low16_u32);
     SpvId emit_f32_bits_to_f16_bits(SpvId f32_bits_u32);
 
     // Comparison & SWAR helpers
     SpvId emit_icmp32_bool(SpvId a_u32, SpvId b_u32, uint8_t cmpf, bool is_signed);
     SpvId emit_fcmp32_bool(SpvId a_bits_u32, SpvId b_bits_u32, uint8_t cmpf);
+    SpvId emit_fcmp16_bool(SpvId fa_f16, SpvId fb_f16, uint8_t cmpf);
     SpvId emit_pack_cmp_result32(SpvId cond_bool, uint32_t rt);
     SpvId emit_pack_cmp_result16(SpvId cond_bool, uint32_t rt);
     SpvId emit_clz32(SpvId val_u32);

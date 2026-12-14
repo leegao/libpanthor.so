@@ -70,6 +70,25 @@ def _bv_bitreverse(x: z3.BitVecRef) -> z3.BitVecRef:
     return z3.Concat(*[z3.Extract(i, i, x) for i in range(w)])
 
 
+
+def _z3_sfu_uf(name: str, arity: int = 1) -> z3.FuncDeclRef:
+    if arity == 2:
+        return z3.Function(name, z3.Float32(), z3.BitVecSort(32), z3.Float32())
+    return z3.Function(name, z3.Float32(), z3.Float32())
+
+
+def _z3_frexp_struct_f32(x_fp: z3.FPRef) -> tuple[z3.FPRef, z3.BitVecRef]:
+    bv = z3.fpToIEEEBV(x_fp)
+    sign = bv & z3.BitVecVal(0x80000000, 32)
+    absx = bv & z3.BitVecVal(0x7FFFFFFF, 32)
+    is_zero = absx == z3.BitVecVal(0, 32)
+    raw_exp = z3.LShR(absx, z3.BitVecVal(23, 32))
+    mant = absx & z3.BitVecVal(0x007FFFFF, 32)
+    exp_out = z3.If(is_zero, z3.BitVecVal(0, 32), raw_exp - z3.BitVecVal(126, 32))
+    sig_bv = z3.If(is_zero, bv, sign | z3.BitVecVal(126 << 23, 32) | mant)
+    return z3.fpBVToFP(sig_bv, z3.Float32()), exp_out
+
+
 def _bv_find_umsb(x: z3.BitVecRef) -> z3.BitVecRef:
     w = x.size()
     res = z3.BitVecVal(0xFFFFFFFF if w == 32 else (1 << w) - 1, w)
@@ -373,6 +392,20 @@ class SpirvZ3Lifter:
                 return z3.fpRoundToIntegral(z3.RTZ(), args[0])
             if op_name == "Sqrt":
                 return z3.fpSqrt(z3.RNE(), args[0])
+            if op_name == "Ldexp":
+                return _z3_sfu_uf("glsl_ldexp_f32", 2)(args[0], args[1])
+            if op_name == "FrexpStruct":
+                return _z3_frexp_struct_f32(args[0])
+            if op_name == "InverseSqrt":
+                return _z3_sfu_uf("glsl_inversesqrt_f32", 1)(args[0])
+            if op_name == "Exp2":
+                return _z3_sfu_uf("glsl_exp2_f32", 1)(args[0])
+            if op_name == "Log2":
+                return _z3_sfu_uf("glsl_log2_f32", 1)(args[0])
+            if op_name == "Sin":
+                return _z3_sfu_uf("glsl_sin_f32", 1)(args[0])
+            if op_name == "Cos":
+                return _z3_sfu_uf("glsl_cos_f32", 1)(args[0])
             raise NotImplementedError(f"Unsupported GLSL.std.450 op: {op_name}")
 
         def _eval_glsl(op_name: str, res_ty: SpirvType, args: list[Any]) -> Any:
@@ -384,7 +417,16 @@ class SpirvZ3Lifter:
                 )
             return _eval_glsl_scalar(op_name, res_ty, args)
 
-        for label_id, insn_list in blocks:
+        block_idx_by_label = {lbl: idx for idx, (lbl, _) in enumerate(blocks)}
+        # Bounded symbolic execution queue supporting structured natural loops (back-edges)
+        exec_order: list[int] = list(range(len(blocks)))
+        backedge_counts: dict[tuple[int, int], int] = {}
+        max_backedge_unroll = 6
+        step_ptr = 0
+        while step_ptr < len(exec_order):
+            b_idx = exec_order[step_ptr]
+            step_ptr += 1
+            label_id, insn_list = blocks[b_idx]
             cond_here = block_cond.get(label_id, z3.BoolVal(True))
             for ins in insn_list:
                 op = ins.opname
@@ -411,8 +453,10 @@ class SpirvZ3Lifter:
                         elem_idx = -1
                         if len(idx_ids) >= 2:
                             idx_expr = ssa.get(idx_ids[-1])
-                            if idx_expr is not None and z3.is_bv_value(idx_expr):
-                                elem_idx = idx_expr.as_long()
+                            if idx_expr is not None:
+                                simp_idx = z3.simplify(idx_expr)
+                                if z3.is_bv_value(simp_idx):
+                                    elem_idx = simp_idx.as_long()
                         ptr_map[res_id] = ("buf", (dset, dbind, elem_idx))
                 elif op == "OpLoad":
                     res_id = w[2]
@@ -469,17 +513,49 @@ class SpirvZ3Lifter:
                     ssa[res_id] = expr
                 elif op == "OpBranch":
                     target = w[1]
-                    edge_cond[(label_id, target)] = _or_cond(edge_cond.get((label_id, target)), cond_here)
-                    block_cond[target] = _or_cond(block_cond.get(target), cond_here)
+                    t_idx = block_idx_by_label.get(target, -1)
+                    if 0 <= t_idx <= b_idx:
+                        # Structured loop back-edge: unroll header..latch if still feasible
+                        key = (label_id, target)
+                        cnt = backedge_counts.get(key, 0)
+                        if cnt < max_backedge_unroll:
+                            s_chk = z3.Solver()
+                            s_chk.add(cond_here)
+                            if s_chk.check() == z3.sat:
+                                backedge_counts[key] = cnt + 1
+                                for r_idx in range(t_idx, b_idx + 1):
+                                    r_lbl = blocks[r_idx][0]
+                                    block_cond.pop(r_lbl, None)
+                                edge_cond[(label_id, target)] = cond_here
+                                block_cond[target] = cond_here
+                                exec_order[step_ptr:step_ptr] = list(range(t_idx, b_idx + 1))
+                    else:
+                        edge_cond[(label_id, target)] = _or_cond(edge_cond.get((label_id, target)), cond_here)
+                        block_cond[target] = _or_cond(block_cond.get(target), cond_here)
                 elif op == "OpBranchConditional":
                     c = ssa[w[1]]
                     t_lbl, f_lbl = w[2], w[3]
                     tc = z3.And(cond_here, c)
                     fc = z3.And(cond_here, z3.Not(c))
-                    edge_cond[(label_id, t_lbl)] = _or_cond(edge_cond.get((label_id, t_lbl)), tc)
-                    edge_cond[(label_id, f_lbl)] = _or_cond(edge_cond.get((label_id, f_lbl)), fc)
-                    block_cond[t_lbl] = _or_cond(block_cond.get(t_lbl), tc)
-                    block_cond[f_lbl] = _or_cond(block_cond.get(f_lbl), fc)
+                    for dst_lbl, dst_c in ((t_lbl, tc), (f_lbl, fc)):
+                        t_idx = block_idx_by_label.get(dst_lbl, -1)
+                        if 0 <= t_idx <= b_idx:
+                            key = (label_id, dst_lbl)
+                            cnt = backedge_counts.get(key, 0)
+                            if cnt < max_backedge_unroll:
+                                s_chk = z3.Solver()
+                                s_chk.add(dst_c)
+                                if s_chk.check() == z3.sat:
+                                    backedge_counts[key] = cnt + 1
+                                    for r_idx in range(t_idx, b_idx + 1):
+                                        r_lbl = blocks[r_idx][0]
+                                        block_cond.pop(r_lbl, None)
+                                    edge_cond[(label_id, dst_lbl)] = dst_c
+                                    block_cond[dst_lbl] = dst_c
+                                    exec_order[step_ptr:step_ptr] = list(range(t_idx, b_idx + 1))
+                        else:
+                            edge_cond[(label_id, dst_lbl)] = _or_cond(edge_cond.get((label_id, dst_lbl)), dst_c)
+                            block_cond[dst_lbl] = _or_cond(block_cond.get(dst_lbl), dst_c)
                 elif op == "OpReturn":
                     continue
                 elif op == "OpCompositeConstruct":

@@ -1179,12 +1179,29 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             break;
         }
         case NTERP_EOP_FCMP: {
-            uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
-            uint32_t b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
-            bool cond = nterp_eval_fcmp32(a, b, insn.cmpf_muxf);
-            if (rule.cmp_chain == NTERP_CMPCHAIN_AND) cond = cond && (s2 != 0u);
-            else if (rule.cmp_chain == NTERP_CMPCHAIN_OR) cond = cond || (s2 != 0u);
-            res = pack_cmp_result(cond, static_cast<uint32_t>((insn.raw >> 30) & 3u));
+            uint32_t rt = static_cast<uint32_t>((insn.raw >> 30) & 3u);
+            if (is_v2) {
+                uint32_t va = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
+                uint32_t vb = prep_v2f16(raw_s1, insn.swz[1], 37u, 36u);
+                uint16_t out_h[2] = {};
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t a = f32_to_bits(f16_to_f32(static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu)));
+                    uint32_t b = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu)));
+                    bool cond = nterp_eval_fcmp32(a, b, insn.cmpf_muxf);
+                    uint16_t c16 = static_cast<uint16_t>((s2 >> (h * 16)) & 0xFFFFu);
+                    if (rule.cmp_chain == NTERP_CMPCHAIN_AND) cond = cond && (c16 != 0u);
+                    else if (rule.cmp_chain == NTERP_CMPCHAIN_OR) cond = cond || (c16 != 0u);
+                    out_h[h] = cond ? static_cast<uint16_t>(rt == 2u ? 0xFFFFu : (rt == 1u ? 0x3C00u : 1u)) : 0u;
+                }
+                res = static_cast<uint32_t>(out_h[0]) | (static_cast<uint32_t>(out_h[1]) << 16);
+            } else {
+                uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+                uint32_t b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
+                bool cond = nterp_eval_fcmp32(a, b, insn.cmpf_muxf);
+                if (rule.cmp_chain == NTERP_CMPCHAIN_AND) cond = cond && (s2 != 0u);
+                else if (rule.cmp_chain == NTERP_CMPCHAIN_OR) cond = cond || (s2 != 0u);
+                res = pack_cmp_result(cond, rt);
+            }
             break;
         }
         case NTERP_EOP_CSEL: {
@@ -1243,15 +1260,15 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
                 uint32_t vb = prep_v2f16(raw_s1, insn.swz[1], 37u, 36u);
                 uint16_t out_h[2] = {};
                 for (int h = 0; h < 2; ++h) {
-                    uint32_t a = f32_to_bits(f16_to_f32(static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu)));
-                    uint32_t b = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu)));
-                    uint32_t r = 0u;
-                    if (rule.op == NTERP_EOP_FADD) r = sf32_fadd_rscale(a, b, 0);
-                    else if (rule.op == NTERP_EOP_FMUL) r = sf32_fmul_rscale(a, b, 0);
-                    else if (rule.op == NTERP_EOP_FMIN) r = sf32_min(a, b);
-                    else r = sf32_max(a, b);
-                    if (cl != 0u) r = sf32_clamp(r, static_cast<NterpClampMode>(cl));
-                    out_h[h] = f32_to_f16(bits_to_f32(r));
+                    uint16_t a16 = static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu);
+                    uint16_t b16 = static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu);
+                    uint16_t r16 = 0u;
+                    if (rule.op == NTERP_EOP_FADD) r16 = sf16_add(a16, b16);
+                    else if (rule.op == NTERP_EOP_FMUL) r16 = sf16_mul(a16, b16);
+                    else if (rule.op == NTERP_EOP_FMIN) r16 = sf16_min(a16, b16);
+                    else r16 = sf16_max(a16, b16);
+                    if (cl != 0u) r16 = sf16_clamp(r16, static_cast<NterpClampMode>(cl));
+                    out_h[h] = r16;
                 }
                 res = static_cast<uint32_t>(out_h[0]) | (static_cast<uint32_t>(out_h[1]) << 16);
             } else {
@@ -1290,12 +1307,12 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
                 uint32_t vc = prep_v2f16(raw_s2, insn.swz[2], 35u, 34u);
                 uint16_t out_h[2] = {};
                 for (int h = 0; h < 2; ++h) {
-                    uint32_t a = f32_to_bits(f16_to_f32(static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu)));
-                    uint32_t b = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu)));
-                    uint32_t c = f32_to_bits(f16_to_f32(static_cast<uint16_t>((vc >> (h * 16)) & 0xFFFFu)));
-                    uint32_t r = sf32_fma_rscale(a, b, c, 0);
-                    if (cl != 0u) r = sf32_clamp(r, static_cast<NterpClampMode>(cl));
-                    out_h[h] = f32_to_f16(bits_to_f32(r));
+                    uint16_t a16 = static_cast<uint16_t>((va >> (h * 16)) & 0xFFFFu);
+                    uint16_t b16 = static_cast<uint16_t>((vb >> (h * 16)) & 0xFFFFu);
+                    uint16_t c16 = static_cast<uint16_t>((vc >> (h * 16)) & 0xFFFFu);
+                    uint16_t r16 = sf16_fma(a16, b16, c16);
+                    if (cl != 0u) r16 = sf16_clamp(r16, static_cast<NterpClampMode>(cl));
+                    out_h[h] = r16;
                 }
                 res = static_cast<uint32_t>(out_h[0]) | (static_cast<uint32_t>(out_h[1]) << 16);
             } else {
