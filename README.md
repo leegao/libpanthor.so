@@ -2,6 +2,9 @@
 Usespace (lifted) emulated panthor.ko  "kernel" module for testing/compatibility testing
 
 ```bash
+PANTHOR_EXEC_BACKEND=valhall2spirv \
+PANTHOR_EXEC_DEBUG=1 \
+VULKEND_HOST_ICD=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so \
 MALI_EMU_LOG_LEVEL=trace \
 MALI_EMU_UNWIND_ON_ERROR=1 \
 PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \

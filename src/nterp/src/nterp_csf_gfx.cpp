@@ -2489,7 +2489,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         if (mali_fmt == 0u || !map_blk_fmt_to_vulkend(blk_fmt, &vbf)) {
             return reject("rt_fmt", wb_fmt, blk_fmt);
         }
-        if (swizzle != 0u && swizzle != 0x688u && !(mali_fmt == 187u && swizzle == 0x60au)) {
+        if (swizzle != 0u && (swizzle != 0x688u && swizzle != 0x60au) && !(mali_fmt == 187u && swizzle == 0x60au)) {
             return reject("rt_swizzle", mali_fmt, swizzle);
         }
 
