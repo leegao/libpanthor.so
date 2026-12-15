@@ -16,6 +16,11 @@ enum class FuzzLane : uint8_t {
     LaneC_SpvDiff = 2,
 };
 
+enum class CompareMode : uint8_t {
+    ExactBits = 0,
+    FpNanCanon1Ulp = 1,
+};
+
 enum class FaultInjection : uint8_t {
     None = 0,
     Sigsegv = 1,
@@ -43,6 +48,7 @@ struct FuzzCase {
     FuzzLane lane = FuzzLane::LaneA_IsaSynth;
     uint8_t gpu_arch = 11;
     ShaderStage stage = ShaderStage::Compute;
+    CompareMode compare_mode = CompareMode::ExactBits;
     bool execute_lockstep = true;
     bool validate_spirv = true;
     FaultInjection inject_fault = FaultInjection::None;

@@ -1,0 +1,96 @@
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 60
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %4 "main" %10 %14 %22 %28 %58
+               OpDecorate %_struct_8 Block
+               OpMemberDecorate %_struct_8 0 BuiltIn Position
+               OpMemberDecorate %_struct_8 1 BuiltIn PointSize
+               OpDecorate %14 Location 0
+               OpDecorate %21 RelaxedPrecision
+               OpDecorate %22 Location 4
+               OpDecorate %27 RelaxedPrecision
+               OpDecorate %28 Location 5
+               OpDecorate %32 RelaxedPrecision
+               OpDecorate %35 RelaxedPrecision
+               OpDecorate %36 RelaxedPrecision
+               OpDecorate %37 RelaxedPrecision
+               OpDecorate %43 RelaxedPrecision
+               OpDecorate %44 RelaxedPrecision
+               OpDecorate %58 RelaxedPrecision
+               OpDecorate %58 Location 0
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+  %_struct_8 = OpTypeStruct %v4float %float
+%_ptr_Output__struct_8 = OpTypePointer Output %_struct_8
+         %10 = OpVariable %_ptr_Output__struct_8 Output
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+%_ptr_Input_v4float = OpTypePointer Input %v4float
+         %14 = OpVariable %_ptr_Input_v4float Input
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Function_v3uint = OpTypePointer Function %v3uint
+         %22 = OpVariable %_ptr_Input_v4float Input
+    %v3float = OpTypeVector %float 3
+         %28 = OpVariable %_ptr_Input_v4float Input
+     %uint_0 = OpConstant %uint 0
+         %34 = OpConstantComposite %v3uint %uint_0 %uint_0 %uint_0
+%_ptr_Function_v4float = OpTypePointer Function %v4float
+    %float_0 = OpConstant %float 0
+    %float_1 = OpConstant %float 1
+         %42 = OpConstantComposite %v4float %float_0 %float_0 %float_0 %float_1
+%_ptr_Function_float = OpTypePointer Function %float
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+%float_0_0299999993 = OpConstant %float 0.0299999993
+         %56 = OpConstantComposite %v4float %float_0_0299999993 %float_0_0299999993 %float_0_0299999993 %float_1
+         %58 = OpVariable %_ptr_Output_v4float Output
+          %4 = OpFunction %void None %3
+          %5 = OpLabel
+         %21 = OpVariable %_ptr_Function_v3uint Function
+         %27 = OpVariable %_ptr_Function_v3uint Function
+         %32 = OpVariable %_ptr_Function_v3uint Function
+         %39 = OpVariable %_ptr_Function_v4float Function
+         %15 = OpLoad %v4float %14
+         %17 = OpAccessChain %_ptr_Output_v4float %10 %int_0
+               OpStore %17 %15
+         %24 = OpLoad %v4float %22
+         %25 = OpVectorShuffle %v3float %24 %24 2 0 1
+         %26 = OpConvertFToU %v3uint %25
+               OpStore %21 %26
+         %29 = OpLoad %v4float %28
+         %30 = OpVectorShuffle %v3float %29 %29 1 2 0
+         %31 = OpConvertFToU %v3uint %30
+               OpStore %27 %31
+               OpStore %32 %34
+         %35 = OpLoad %v3uint %21
+         %36 = OpLoad %v3uint %27
+         %37 = OpBitwiseAnd %v3uint %35 %36
+               OpStore %32 %37
+               OpStore %39 %42
+         %43 = OpLoad %v3uint %32
+         %44 = OpConvertUToF %v3float %43
+         %46 = OpAccessChain %_ptr_Function_float %39 %uint_0
+         %47 = OpCompositeExtract %float %44 0
+               OpStore %46 %47
+         %49 = OpAccessChain %_ptr_Function_float %39 %uint_1
+         %50 = OpCompositeExtract %float %44 1
+               OpStore %49 %50
+         %52 = OpAccessChain %_ptr_Function_float %39 %uint_2
+         %53 = OpCompositeExtract %float %44 2
+               OpStore %52 %53
+         %54 = OpLoad %v4float %39
+         %57 = OpFMul %v4float %54 %56
+               OpStore %39 %57
+         %59 = OpLoad %v4float %39
+               OpStore %58 %59
+               OpReturn
+               OpFunctionEnd

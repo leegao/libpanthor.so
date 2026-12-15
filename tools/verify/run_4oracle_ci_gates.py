@@ -57,6 +57,7 @@ def main() -> int:
         ("Oracle C2 (Z3 Formal SMT Miter)", [sys.executable, str(REPO_ROOT / "tools/verify/run_nterp_z3_miter.py")]),
         ("Oracle D1 (Real Mali Corpus + 639 C_exec)", [str(build / "src/nterp/test_valhall_isa_cts")]),
         ("Oracle D2 (ISA Coverage Audit Gate)", [sys.executable, str(REPO_ROOT / "tools/audit_valhall_isa_coverage.py")]),
+        ("Fuzzer Smoke (Lanes A+B+C + Queue)", [str(build / "tools/fuzzer/test_panthor_fuzzer_smoke")]),
     ]
 
     all_ok = True
@@ -67,7 +68,7 @@ def main() -> int:
         if not ok:
             all_ok = False
 
-    print(f"\n4-Oracle CI Gate Summary: {'PASS (7/7)' if all_ok else 'FAIL'}")
+    print(f"\n4-Oracle CI Gate Summary: {'PASS (8/8)' if all_ok else 'FAIL'}")
     return 0 if all_ok else 1
 
 

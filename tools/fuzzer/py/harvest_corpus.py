@@ -17,6 +17,7 @@ validated spirv-fuzz donor directory.
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -124,6 +125,90 @@ def collect_valid_spv_donors(
     return len(all_donors)
 
 
+
+def import_external_spv_archive(
+    import_dirs: List[Path],
+    donor_dir: Path | None,
+    spirv_as: Path,
+    spirv_val: Path,
+    summary_path: Path | None,
+) -> List[Path]:
+    """Recursively imports .spv and .spvasm files from external archives
+    (GraphicsFuzz/Amber, DXVK/VKD3D-Proton, WGSL/Tint, or generated suites),
+    validates with spirv-val, tags spirv-fuzz donor eligibility, and returns
+    the validated .spv paths ready for offline Valhall compilation."""
+    seen: Set[str] = set()
+    validated: List[Path] = []
+    donor_eligible = 0
+    invalid = 0
+    assembled = 0
+
+    if donor_dir is not None:
+        donor_dir.mkdir(parents=True, exist_ok=True)
+        for existing in sorted(donor_dir.glob("*.spv")):
+            seen.add(hashlib.sha256(existing.read_bytes()).hexdigest())
+
+    tmp_asm_dir = Path(tempfile.mkdtemp(prefix="spv_import_asm_"))
+    candidates: List[Path] = []
+    for d in import_dirs:
+        if not d.is_dir():
+            continue
+        candidates.extend(sorted(d.rglob("*.spv")))
+        for asm in sorted(d.rglob("*.spvasm")):
+            dst = tmp_asm_dir / (hashlib.sha256(str(asm).encode()).hexdigest()[:16] + ".spv")
+            r = subprocess.run([str(spirv_as), "--target-env", "vulkan1.1", str(asm), "-o", str(dst)],
+                               capture_output=True, text=True)
+            if r.returncode == 0 and dst.is_file():
+                candidates.append(dst)
+                assembled += 1
+
+    for spv in candidates:
+        try:
+            data = spv.read_bytes()
+        except OSError:
+            continue
+        if len(data) < 20 or (len(data) % 4) != 0 or data[:4] != b"\x03\x02\x23\x07":
+            invalid += 1
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in seen:
+            continue
+        rv = subprocess.run([str(spirv_val), str(spv)], capture_output=True, text=True)
+        if rv.returncode != 0:
+            invalid += 1
+            continue
+        seen.add(digest)
+        validated.append(spv)
+        # Check spirv-fuzz donor eligibility (Vulkan 1.1 / SPIR-V 1.3 valid).
+        rv11 = subprocess.run([str(spirv_val), "--target-env", "vulkan1.1", str(spv)],
+                              capture_output=True, text=True)
+        if rv11.returncode == 0:
+            donor_eligible += 1
+            if donor_dir is not None:
+                (donor_dir / f"donor_{digest[:16]}.spv").write_bytes(data)
+
+    if donor_dir is not None:
+        all_donors = sorted(donor_dir.glob("*.spv"))
+        (donor_dir / "donors.txt").write_text(
+            "\n".join(str(p.resolve()) for p in all_donors) + ("\n" if all_donors else ""),
+            encoding="utf-8",
+        )
+
+    summary = {
+        "imported_dirs": [str(d) for d in import_dirs],
+        "assembled_spvasm": assembled,
+        "validated_unique": len(validated),
+        "donor_eligible": donor_eligible,
+        "rejected_invalid": invalid,
+    }
+    print(f"External SPIR-V import: validated={len(validated)} donor_eligible={donor_eligible} "
+          f"assembled_spvasm={assembled} invalid={invalid}")
+    if summary_path is not None:
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return validated
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description="Harvest multi-source Valhall shaders into NVHC v2")
@@ -143,6 +228,10 @@ def main() -> int:
                         help="Path to panfrost_vk_compile")
     parser.add_argument("--collect-spv-dir", action="append", default=[],
                         help="Directory of raw .spv files to validate into --donor-dir (repeatable)")
+    parser.add_argument("--import-spv-dir", action="append", default=[],
+                        help="External SPIR-V archive dir (.spv/.spvasm) to validate, tag donors, and compile (repeatable)")
+    parser.add_argument("--import-summary", default="",
+                        help="Optional JSON summary output path for --import-spv-dir")
     parser.add_argument("--donor-dir", default="",
                         help="Output directory for validated spirv-fuzz donors + donors.txt")
     parser.add_argument("--fill-specs", action="store_true",
@@ -180,6 +269,17 @@ def main() -> int:
         current = out_path
 
     spv_to_compile: List[Path] = []
+    if args.import_spv_dir:
+        spirv_as = repo_root / "third_party/prebuilts/spirv-tools/bin/spirv-as"
+        spirv_val = repo_root / "third_party/prebuilts/spirv-tools/bin/spirv-val"
+        imported = import_external_spv_archive(
+            [Path(d) for d in args.import_spv_dir],
+            Path(args.donor_dir) if args.donor_dir else None,
+            spirv_as,
+            spirv_val,
+            Path(args.import_summary) if args.import_summary else None,
+        )
+        spv_to_compile.extend(imported)
     for d in args.spv_dir:
         dp = Path(d)
         if dp.is_dir():

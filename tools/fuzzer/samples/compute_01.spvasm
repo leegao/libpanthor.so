@@ -1,0 +1,82 @@
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos SPIR-V Tools Assembler; 0
+; Bound: 55
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %2 "main" %gl_GlobalInvocationID
+               OpExecutionMode %2 LocalSize 1 1 1
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorate %_arr_int_uint_10 ArrayStride 4
+               OpMemberDecorate %_struct_5 0 Offset 0
+               OpDecorate %_struct_5 BufferBlock
+               OpDecorate %6 DescriptorSet 0
+               OpDecorate %6 Binding 1
+               OpMemberDecorate %_struct_7 0 Offset 0
+               OpDecorate %_struct_7 BufferBlock
+               OpDecorate %8 DescriptorSet 0
+               OpDecorate %8 Binding 0
+               OpDecorate %9 SpecId 0
+       %void = OpTypeVoid
+         %11 = OpTypeFunction %void
+        %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+    %int_200 = OpConstant %int 200
+     %uint_0 = OpConstant %uint 0
+    %uint_10 = OpConstant %uint 10
+%_ptr_Function_int = OpTypePointer Function %int
+ %_struct_21 = OpTypeStruct %int %int
+%_ptr_Function__struct_21 = OpTypePointer Function %_struct_21
+         %23 = OpTypeFunction %int %_ptr_Function_int %_ptr_Function__struct_21 %_ptr_Function__struct_21
+%_ptr_Function_uint = OpTypePointer Function %uint
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%_ptr_Input_uint = OpTypePointer Input %uint
+%_arr_int_uint_10 = OpTypeArray %int %uint_10
+  %_struct_5 = OpTypeStruct %_arr_int_uint_10
+%_ptr_Uniform__struct_5 = OpTypePointer Uniform %_struct_5
+          %6 = OpVariable %_ptr_Uniform__struct_5 Uniform
+  %_struct_7 = OpTypeStruct %_arr_int_uint_10
+%_ptr_Uniform__struct_7 = OpTypePointer Uniform %_struct_7
+          %8 = OpVariable %_ptr_Uniform__struct_7 Uniform
+         %29 = OpUndef %int
+          %9 = OpSpecConstant %int 0
+         %30 = OpSpecConstantComposite %_struct_21 %9 %29
+         %31 = OpConstantComposite %_struct_21 %29 %int_200
+%_ptr_Uniform_int = OpTypePointer Uniform %int
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+          %2 = OpFunction %void None %11
+         %33 = OpLabel
+         %34 = OpVariable %_ptr_Function_int Function
+         %35 = OpVariable %_ptr_Function__struct_21 Function
+         %36 = OpVariable %_ptr_Function__struct_21 Function
+         %37 = OpAccessChain %_ptr_Input_uint %gl_GlobalInvocationID %uint_0
+         %38 = OpLoad %uint %37
+         %39 = OpAccessChain %_ptr_Uniform_int %8 %int_0 %38
+         %40 = OpLoad %int %39
+               OpStore %34 %40
+               OpStore %35 %30
+               OpStore %36 %31
+         %41 = OpFunctionCall %int %42 %34 %35 %36
+         %43 = OpAccessChain %_ptr_Uniform_int %6 %int_0 %38
+               OpStore %43 %41
+               OpReturn
+               OpFunctionEnd
+         %42 = OpFunction %int None %23
+         %44 = OpFunctionParameter %_ptr_Function_int
+         %45 = OpFunctionParameter %_ptr_Function__struct_21
+         %46 = OpFunctionParameter %_ptr_Function__struct_21
+         %47 = OpLabel
+         %48 = OpLoad %int %44
+         %49 = OpAccessChain %_ptr_Function_int %45 %int_0
+         %50 = OpAccessChain %_ptr_Function_int %46 %int_1
+         %51 = OpLoad %int %49
+         %52 = OpLoad %int %50
+         %53 = OpIAdd %int %48 %51
+         %54 = OpIAdd %int %53 %52
+               OpReturnValue %54
+               OpFunctionEnd

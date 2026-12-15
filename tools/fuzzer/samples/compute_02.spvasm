@@ -1,0 +1,80 @@
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 52
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %4 "main" %gl_NumWorkGroups %gl_WorkGroupID
+               OpExecutionMode %4 LocalSize 1 1 1
+               OpDecorate %gl_NumWorkGroups BuiltIn NumWorkgroups
+               OpDecorate %gl_WorkGroupID BuiltIn WorkgroupId
+               OpDecorate %_runtimearr_uint ArrayStride 4
+               OpDecorate %_struct_36 BufferBlock
+               OpMemberDecorate %_struct_36 0 NonWritable
+               OpMemberDecorate %_struct_36 0 Offset 0
+               OpDecorate %38 NonWritable
+               OpDecorate %38 Binding 1
+               OpDecorate %38 DescriptorSet 0
+               OpDecorate %_struct_45 BufferBlock
+               OpMemberDecorate %_struct_45 0 Coherent
+               OpMemberDecorate %_struct_45 0 Offset 0
+               OpDecorate %47 Coherent
+               OpDecorate %47 Binding 0
+               OpDecorate %47 DescriptorSet 0
+               OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+%_ptr_Function_uint = OpTypePointer Function %uint
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_NumWorkGroups = OpVariable %_ptr_Input_v3uint Input
+     %uint_0 = OpConstant %uint 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+     %uint_1 = OpConstant %uint 1
+%gl_WorkGroupID = OpVariable %_ptr_Input_v3uint Input
+     %uint_2 = OpConstant %uint 2
+%_runtimearr_uint = OpTypeRuntimeArray %uint
+ %_struct_36 = OpTypeStruct %_runtimearr_uint
+%_ptr_Uniform__struct_36 = OpTypePointer Uniform %_struct_36
+         %38 = OpVariable %_ptr_Uniform__struct_36 Uniform
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+%_ptr_Uniform_uint = OpTypePointer Uniform %uint
+ %_struct_45 = OpTypeStruct %uint
+%_ptr_Uniform__struct_45 = OpTypePointer Uniform %_struct_45
+         %47 = OpVariable %_ptr_Uniform__struct_45 Uniform
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_1 %uint_1 %uint_1
+          %4 = OpFunction %void None %3
+          %5 = OpLabel
+          %8 = OpVariable %_ptr_Function_uint Function
+         %34 = OpVariable %_ptr_Function_uint Function
+         %14 = OpAccessChain %_ptr_Input_uint %gl_NumWorkGroups %uint_0
+         %15 = OpLoad %uint %14
+         %17 = OpAccessChain %_ptr_Input_uint %gl_NumWorkGroups %uint_1
+         %18 = OpLoad %uint %17
+         %19 = OpIMul %uint %15 %18
+         %22 = OpAccessChain %_ptr_Input_uint %gl_WorkGroupID %uint_2
+         %23 = OpLoad %uint %22
+         %24 = OpIMul %uint %19 %23
+         %25 = OpAccessChain %_ptr_Input_uint %gl_NumWorkGroups %uint_0
+         %26 = OpLoad %uint %25
+         %27 = OpAccessChain %_ptr_Input_uint %gl_WorkGroupID %uint_1
+         %28 = OpLoad %uint %27
+         %29 = OpIMul %uint %26 %28
+         %30 = OpIAdd %uint %24 %29
+         %31 = OpAccessChain %_ptr_Input_uint %gl_WorkGroupID %uint_0
+         %32 = OpLoad %uint %31
+         %33 = OpIAdd %uint %30 %32
+               OpStore %8 %33
+         %41 = OpLoad %uint %8
+         %43 = OpAccessChain %_ptr_Uniform_uint %38 %int_0 %41
+         %44 = OpLoad %uint %43
+               OpStore %34 %44
+         %48 = OpAccessChain %_ptr_Uniform_uint %47 %int_0
+         %49 = OpLoad %uint %34
+         %50 = OpAtomicIAdd %uint %48 %uint_1 %uint_0 %49
+               OpReturn
+               OpFunctionEnd

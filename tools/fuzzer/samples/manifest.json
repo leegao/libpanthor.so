@@ -1,0 +1,146 @@
+{
+  "seed": 80,
+  "description": "15 randomly sampled VK-CTS sweep-200 shaders (5 compute, 5 vertex, 5 fragment) for live PanVK + Arm DDK r54p3 execution and shader harvesting.",
+  "samples": [
+    {
+      "id": "compute_01",
+      "stage": "compute",
+      "file": "compute_01.spvasm",
+      "donor_source": "donor_6505a9d89ebad004.spv",
+      "sha256_prefix": "6505a9d89ebad004",
+      "bytes": 1224
+    },
+    {
+      "id": "compute_02",
+      "stage": "compute",
+      "file": "compute_02.spvasm",
+      "donor_source": "donor_819f8f320ee37fa6.spv",
+      "sha256_prefix": "819f8f320ee37fa6",
+      "bytes": 1244
+    },
+    {
+      "id": "compute_03",
+      "stage": "compute",
+      "file": "compute_03.spvasm",
+      "donor_source": "donor_66674edafb22a5a7.spv",
+      "sha256_prefix": "66674edafb22a5a7",
+      "bytes": 3180
+    },
+    {
+      "id": "compute_04",
+      "stage": "compute",
+      "file": "compute_04.spvasm",
+      "donor_source": "donor_d9f00d3a45ffcff1.spv",
+      "sha256_prefix": "d9f00d3a45ffcff1",
+      "bytes": 3480
+    },
+    {
+      "id": "compute_05",
+      "stage": "compute",
+      "file": "compute_05.spvasm",
+      "donor_source": "donor_8b13be6b71b18200.spv",
+      "sha256_prefix": "8b13be6b71b18200",
+      "bytes": 3716
+    },
+    {
+      "id": "vertex_01",
+      "stage": "vertex",
+      "file": "vertex_01.spvasm",
+      "donor_source": "donor_6abfadec5369d692.spv",
+      "sha256_prefix": "6abfadec5369d692",
+      "bytes": 1488,
+      "companion_fs": "companion_fs.spvasm",
+      "vertex_attrs": true
+    },
+    {
+      "id": "vertex_02",
+      "stage": "vertex",
+      "file": "vertex_02.spvasm",
+      "donor_source": "donor_6a621bd7797bf54a.spv",
+      "sha256_prefix": "6a621bd7797bf54a",
+      "bytes": 1352,
+      "companion_fs": "companion_fs.spvasm",
+      "vertex_attrs": true
+    },
+    {
+      "id": "vertex_03",
+      "stage": "vertex",
+      "file": "vertex_03.spvasm",
+      "donor_source": "donor_a614d423a0c136c7.spv",
+      "sha256_prefix": "a614d423a0c136c7",
+      "bytes": 1476,
+      "companion_fs": "companion_fs.spvasm",
+      "vertex_attrs": true
+    },
+    {
+      "id": "vertex_04",
+      "stage": "vertex",
+      "file": "vertex_04.spvasm",
+      "donor_source": "donor_75baac932ab46f0e.spv",
+      "sha256_prefix": "75baac932ab46f0e",
+      "bytes": 1396,
+      "companion_fs": "companion_fs.spvasm",
+      "vertex_attrs": true
+    },
+    {
+      "id": "vertex_05",
+      "stage": "vertex",
+      "file": "vertex_05.spvasm",
+      "donor_source": "donor_6d2439f05347973f.spv",
+      "sha256_prefix": "6d2439f05347973f",
+      "bytes": 1272,
+      "companion_fs": "companion_fs.spvasm",
+      "vertex_attrs": true
+    },
+    {
+      "id": "fragment_01",
+      "stage": "fragment",
+      "file": "fragment_01.spvasm",
+      "donor_source": "donor_09cedd7dcb703123.spv",
+      "sha256_prefix": "09cedd7dcb703123",
+      "bytes": 1284,
+      "companion_vs": "companion_vs.spvasm",
+      "vertex_attrs": false
+    },
+    {
+      "id": "fragment_02",
+      "stage": "fragment",
+      "file": "fragment_02.spvasm",
+      "donor_source": "donor_9eeede998fe9b292.spv",
+      "sha256_prefix": "9eeede998fe9b292",
+      "bytes": 1224,
+      "companion_vs": "companion_vs.spvasm",
+      "vertex_attrs": false
+    },
+    {
+      "id": "fragment_03",
+      "stage": "fragment",
+      "file": "fragment_03.spvasm",
+      "donor_source": "donor_e108795158db5230.spv",
+      "sha256_prefix": "e108795158db5230",
+      "bytes": 936,
+      "companion_vs": "companion_vs.spvasm",
+      "vertex_attrs": false
+    },
+    {
+      "id": "fragment_04",
+      "stage": "fragment",
+      "file": "fragment_04.spvasm",
+      "donor_source": "donor_f870264ad025aeab.spv",
+      "sha256_prefix": "f870264ad025aeab",
+      "bytes": 1216,
+      "companion_vs": "companion_vs.spvasm",
+      "vertex_attrs": false
+    },
+    {
+      "id": "fragment_05",
+      "stage": "fragment",
+      "file": "fragment_05.spvasm",
+      "donor_source": "donor_716930b0d2c21ed3.spv",
+      "sha256_prefix": "716930b0d2c21ed3",
+      "bytes": 1136,
+      "companion_vs": "companion_vs.spvasm",
+      "vertex_attrs": false
+    }
+  ]
+}

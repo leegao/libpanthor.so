@@ -1,0 +1,22 @@
+; Companion Fragment Shader for tools/fuzzer/samples/ vertex samples.
+; Consumes Location 0 vec4 varying and writes Location 0 RGBA color.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %in_loc0 %out_color
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %in_loc0 Location 0
+               OpDecorate %out_color Location 0
+       %void = OpTypeVoid
+       %fn_t = OpTypeFunction %void
+        %f32 = OpTypeFloat 32
+         %v4 = OpTypeVector %f32 4
+     %p_in_v = OpTypePointer Input %v4
+    %p_out_v = OpTypePointer Output %v4
+    %in_loc0 = OpVariable %p_in_v Input
+  %out_color = OpVariable %p_out_v Output
+       %main = OpFunction %void None %fn_t
+      %entry = OpLabel
+        %val = OpLoad %v4 %in_loc0
+               OpStore %out_color %val
+               OpReturn
+               OpFunctionEnd

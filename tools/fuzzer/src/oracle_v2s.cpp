@@ -8,6 +8,7 @@
 
 #include <cstring>
 #include <dlfcn.h>
+#include <cmath>
 #include <unistd.h>
 
 namespace panthor::fuzzer {
@@ -433,9 +434,18 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
         }
     }
 
+    sancov_reset_run();
+
     v2s::VhCfgTranslateOptions opts{};
     opts.gpu_arch = fc.gpu_arch;
-    opts.stage = v2s::VhShaderStage::Compute;
+    switch (fc.stage) {
+        case ShaderStage::Vertex: opts.stage = v2s::VhShaderStage::Vertex; break;
+        case ShaderStage::Varying: opts.stage = v2s::VhShaderStage::Vertex; break;
+        case ShaderStage::Fragment: opts.stage = v2s::VhShaderStage::Fragment; break;
+        case ShaderStage::Pilot: opts.stage = v2s::VhShaderStage::Compute; break;
+        case ShaderStage::Blend: opts.stage = v2s::VhShaderStage::Blend; break;
+        default: opts.stage = v2s::VhShaderStage::Compute; break;
+    }
     opts.abi_mode = fc.execute_lockstep
                         ? v2s::VhComputeAbiMode::ProbeTest
                         : v2s::VhComputeAbiMode::VulkendReconciled;
@@ -456,6 +466,7 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
                 res.failing_opcode = static_cast<uint16_t>(insn.opcode);
             }
         }
+        sancov_capture(res.coverage);
         if (st == v2s::VhCfgStatus::ErrInternal &&
             diag.message.find("spirv-val") != std::string::npos) {
             res.status = OracleStatus::SpirvValFail;
@@ -467,6 +478,7 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
         return res;
     }
 
+    sancov_capture(res.coverage);
     res.coverage.record_spirv_module(res.translated_spv.data(), res.translated_spv.size());
 
     if (!fc.execute_lockstep) {
@@ -490,8 +502,44 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
         return res;
     }
 
+    auto fp_regs_match = [](uint32_t a, uint32_t b) -> bool {
+        if (a == b) return true;
+        float fa = 0.0f, fb = 0.0f;
+        std::memcpy(&fa, &a, sizeof(float));
+        std::memcpy(&fb, &b, sizeof(float));
+        // Canonicalize NaNs: any two NaNs match.
+        if (std::isnan(fa) && std::isnan(fb)) return true;
+        // Treat +0.0 and -0.0 as equal in FP tolerance mode.
+        if (fa == 0.0f && fb == 0.0f) return true;
+        // Also check packed v2f16 NaN/zero/1-ULP equivalence when f32 differs.
+        auto f16_close = [](uint16_t x, uint16_t y) -> bool {
+            if (x == y) return true;
+            const bool x_nan = ((x & 0x7C00u) == 0x7C00u) && ((x & 0x03FFu) != 0u);
+            const bool y_nan = ((y & 0x7C00u) == 0x7C00u) && ((y & 0x03FFu) != 0u);
+            if (x_nan && y_nan) return true;
+            if (((x & 0x7FFFu) == 0u) && ((y & 0x7FFFu) == 0u)) return true;
+            if ((x & 0x8000u) == (y & 0x8000u)) {
+                uint16_t d = (x > y) ? static_cast<uint16_t>(x - y) : static_cast<uint16_t>(y - x);
+                if (d <= 1u) return true;
+            }
+            return false;
+        };
+        if (f16_close(static_cast<uint16_t>(a & 0xFFFFu), static_cast<uint16_t>(b & 0xFFFFu)) &&
+            f16_close(static_cast<uint16_t>(a >> 16), static_cast<uint16_t>(b >> 16))) {
+            return true;
+        }
+        if (std::isfinite(fa) && std::isfinite(fb) && ((a ^ b) & 0x80000000u) == 0u) {
+            const uint32_t ulp = (a > b) ? (a - b) : (b - a);
+            if (ulp <= 1u) return true;
+        }
+        return false;
+    };
+
     for (uint32_t r = 0; r < 64u; ++r) {
-        if (nterp_regs[r] != vk_regs[r]) {
+        const bool match = (fc.compare_mode == CompareMode::FpNanCanon1Ulp)
+                               ? fp_regs_match(nterp_regs[r], vk_regs[r])
+                               : (nterp_regs[r] == vk_regs[r]);
+        if (!match) {
             res.status = OracleStatus::DiffMismatch;
             res.diff_reg = r;
             res.nterp_val = nterp_regs[r];

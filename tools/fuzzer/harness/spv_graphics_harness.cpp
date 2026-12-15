@@ -57,7 +57,7 @@ uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties &props,
 void print_usage(const char *argv0) {
     std::fprintf(stderr,
                  "Usage: %s --vs=<vert.spv> --fs=<frag.spv> [--out-bin=<fb.rgba>]\n"
-                 "          [--width=64] [--height=64] [--vertices=6] [--compile-only]\n",
+                 "          [--width=64] [--height=64] [--vertices=6] [--vertex-attrs] [--compile-only]\n",
                  argv0);
 }
 
@@ -71,6 +71,7 @@ int main(int argc, char **argv) {
     uint32_t height = kDefaultHeight;
     uint32_t vertex_count = 6;
     bool compile_only = false;
+    bool vertex_attrs = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -92,6 +93,8 @@ int main(int argc, char **argv) {
             vertex_count = static_cast<uint32_t>(std::strtoul(arg.substr(11).c_str(), nullptr, 10));
         } else if (arg == "--compile-only") {
             compile_only = true;
+        } else if (arg == "--vertex-attrs") {
+            vertex_attrs = true;
         } else {
             std::fprintf(stderr, "spv_graphics_harness: unknown arg: %s\n", arg.c_str());
             return 2;
@@ -212,6 +215,7 @@ int main(int argc, char **argv) {
     auto cmd_begin_rp = reinterpret_cast<PFN_vkCmdBeginRenderPass>(load_d("vkCmdBeginRenderPass"));
     auto cmd_end_rp = reinterpret_cast<PFN_vkCmdEndRenderPass>(load_d("vkCmdEndRenderPass"));
     auto cmd_bind_p = reinterpret_cast<PFN_vkCmdBindPipeline>(load_d("vkCmdBindPipeline"));
+    auto cmd_bind_vb = reinterpret_cast<PFN_vkCmdBindVertexBuffers>(load_d("vkCmdBindVertexBuffers"));
     auto cmd_draw = reinterpret_cast<PFN_vkCmdDraw>(load_d("vkCmdDraw"));
     auto cmd_copy_i2b = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(load_d("vkCmdCopyImageToBuffer"));
     auto q_submit = reinterpret_cast<PFN_vkQueueSubmit>(load_d("vkQueueSubmit"));
@@ -267,8 +271,26 @@ int main(int argc, char **argv) {
     stages[1].module = fs_mod;
     stages[1].pName = "main";
 
+    VkVertexInputBindingDescription vb_desc{};
+    vb_desc.binding = 0;
+    vb_desc.stride = 8u * 4u * sizeof(float);
+    vb_desc.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+    VkVertexInputAttributeDescription va_descs[8]{};
+    for (uint32_t loc = 0; loc < 8u; ++loc) {
+        va_descs[loc].location = loc;
+        va_descs[loc].binding = 0;
+        va_descs[loc].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        va_descs[loc].offset = loc * 4u * sizeof(float);
+    }
+
     VkPipelineVertexInputStateCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    if (vertex_attrs) {
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &vb_desc;
+        vi.vertexAttributeDescriptionCount = 8;
+        vi.pVertexAttributeDescriptions = va_descs;
+    }
 
     VkPipelineInputAssemblyStateCreateInfo ia{};
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -423,8 +445,53 @@ int main(int argc, char **argv) {
     rpbi.clearValueCount = 1;
     rpbi.pClearValues = &clear_val;
 
+    VkBuffer vb_buf = VK_NULL_HANDLE;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    if (vertex_attrs) {
+        const uint32_t nverts = vertex_count < 6u ? 6u : vertex_count;
+        const size_t vb_bytes = static_cast<size_t>(nverts) * 8u * 4u * sizeof(float);
+        VkBufferCreateInfo vbci{};
+        vbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        vbci.size = vb_bytes;
+        vbci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        if (create_buf(dev, &vbci, nullptr, &vb_buf) != VK_SUCCESS) return 1;
+        VkMemoryRequirements vreq{};
+        get_breq(dev, vb_buf, &vreq);
+        uint32_t vmt = find_mem_type(mem_props, vreq.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (vmt == UINT32_MAX) vmt = find_mem_type(mem_props, vreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        VkMemoryAllocateInfo vmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, vreq.size, vmt};
+        if (alloc_mem(dev, &vmai, nullptr, &vb_mem) != VK_SUCCESS) return 1;
+        if (bind_buf(dev, vb_buf, vb_mem, 0) != VK_SUCCESS) return 1;
+        std::vector<float> vdata(static_cast<size_t>(nverts) * 32u, 0.0f);
+        static const float kQuad[6][4] = {
+            {-1.0f, -1.0f, 0.0f, 1.0f}, {1.0f, -1.0f, 0.0f, 1.0f}, {-1.0f, 1.0f, 0.0f, 1.0f},
+            {1.0f, -1.0f, 0.0f, 1.0f},  {1.0f, 1.0f, 0.0f, 1.0f},  {-1.0f, 1.0f, 0.0f, 1.0f},
+        };
+        for (uint32_t v = 0; v < nverts; ++v) {
+            float *dst = vdata.data() + static_cast<size_t>(v) * 32u;
+            const float *q = kQuad[v % 6u];
+            dst[0] = q[0]; dst[1] = q[1]; dst[2] = q[2]; dst[3] = q[3];
+            for (uint32_t loc = 1; loc < 8u; ++loc) {
+                dst[loc * 4 + 0] = 0.25f + 0.1f * static_cast<float>((v + loc) % 5u);
+                dst[loc * 4 + 1] = 0.50f + 0.08f * static_cast<float>((v + loc * 2u) % 5u);
+                dst[loc * 4 + 2] = 0.75f - 0.1f * static_cast<float>(loc % 4u);
+                dst[loc * 4 + 3] = 1.0f;
+            }
+        }
+        void *vptr = nullptr;
+        if (map_mem(dev, vb_mem, 0, vb_bytes, 0, &vptr) != VK_SUCCESS || !vptr) return 1;
+        std::memcpy(vptr, vdata.data(), vb_bytes);
+        unmap_mem(dev, vb_mem);
+    }
+
     cmd_begin_rp(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     cmd_bind_p(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    if (vertex_attrs && cmd_bind_vb && vb_buf != VK_NULL_HANDLE) {
+        VkDeviceSize vb_off = 0;
+        cmd_bind_vb(cb, 0, 1, &vb_buf, &vb_off);
+    }
     cmd_draw(cb, vertex_count, 1, 0, 0);
     cmd_end_rp(cb);
 
@@ -454,6 +521,8 @@ int main(int argc, char **argv) {
     }
 
     destroy_cmdp(dev, cmdp, nullptr);
+    if (vb_buf != VK_NULL_HANDLE) destroy_buf(dev, vb_buf, nullptr);
+    if (vb_mem != VK_NULL_HANDLE) free_mem(dev, vb_mem, nullptr);
     destroy_buf(dev, readback_buf, nullptr);
     free_mem(dev, buf_mem, nullptr);
     destroy_fb(dev, fb, nullptr);

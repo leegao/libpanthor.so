@@ -4,13 +4,17 @@
 # valhall2spirv/ may depend on or include anything from tools/fuzzer/.
 
 option(PANTHOR_FUZZER_ASAN "Build panthor_fuzzer with AddressSanitizer + UBSan" OFF)
+option(PANTHOR_FUZZER_SANCOV "Instrument panthor_fuzzer with -fsanitize-coverage=trace-pc-guard" OFF)
 
 add_library(panthor_fuzzer_core STATIC
     src/corpus_db.cpp
+    src/coverage_map.cpp
+    src/isa_synthesizer.cpp
     src/oracle_nterp.cpp
     src/oracle_spv_e2e.cpp
     src/oracle_v2s.cpp
     src/triage.cpp
+    src/valhall_mutator.cpp
     src/worker_pool.cpp
 )
 target_compile_features(panthor_fuzzer_core PUBLIC cxx_std_20)
@@ -100,9 +104,35 @@ add_dependencies(test_fuzzer_lane_c_e2e
 )
 add_test(NAME test_fuzzer_lane_c_e2e COMMAND test_fuzzer_lane_c_e2e)
 
+add_executable(test_panthor_fuzzer_smoke tests/test_panthor_fuzzer_smoke.cpp)
+target_compile_features(test_panthor_fuzzer_smoke PRIVATE cxx_std_20)
+target_compile_definitions(test_panthor_fuzzer_smoke PRIVATE
+    PANTHOR_REPO_ROOT="${CMAKE_SOURCE_DIR}"
+    PANTHOR_BUILD_DIR="${CMAKE_BINARY_DIR}"
+    PANTHOR_FUZZER_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}"
+)
+target_link_libraries(test_panthor_fuzzer_smoke PRIVATE panthor_fuzzer_core)
+add_dependencies(test_panthor_fuzzer_smoke
+    panthor_fuzzer
+    spv_compute_harness
+    spv_graphics_harness
+    VkLayer_panthor_spv_tap
+)
+add_test(NAME test_panthor_fuzzer_smoke COMMAND test_panthor_fuzzer_smoke)
+set_tests_properties(test_panthor_fuzzer_smoke PROPERTIES
+    ENVIRONMENT "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+)
+
 if(PANTHOR_FUZZER_ASAN)
-    foreach(_tgt panthor_fuzzer_core panthor_fuzzer test_fuzzer_worker_isolation test_fuzzer_lane_c_e2e)
+    foreach(_tgt panthor_fuzzer_core panthor_fuzzer test_fuzzer_worker_isolation test_fuzzer_lane_c_e2e test_panthor_fuzzer_smoke)
         target_compile_options(${_tgt} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
         target_link_options(${_tgt} PRIVATE -fsanitize=address,undefined)
+    endforeach()
+endif()
+
+if(PANTHOR_FUZZER_SANCOV)
+    target_compile_definitions(panthor_fuzzer_core PUBLIC PANTHOR_FUZZER_SANCOV_ENABLED=1)
+    foreach(_tgt panthor_fuzzer_core panthor_fuzzer)
+        target_compile_options(${_tgt} PRIVATE -fsanitize-coverage=trace-pc-guard)
     endforeach()
 endif()

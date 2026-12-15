@@ -65,3 +65,30 @@ python3 tools/fuzzer/py/harvest_corpus.py --tap-dir=panvk:/tmp/fuzz_tap/panvk \
     --tap-dir=ddk:/tmp/fuzz_tap/ddk_r54p3 --collect-spv-dir=/tmp/fuzz_tap/panvk/spv \
     --donor-dir=/tmp/spv_donors --fill-specs --out=/tmp/master_v2.nvh2
 ```
+
+## Lane A Profiles A1–A5, Lane B Mutator, & Coverage-Guided Mode (Milestones F4 & F5)
+
+```bash
+# 1. Run pre-submit multi-lane smoke test (Lanes A+B+C + CoverageQueue)
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+    ./build/tools/fuzzer/test_panthor_fuzzer_smoke
+
+# 2. Run all 5 ISA synthesizer profiles (A1 Int, A2 FP/FP16, A3 BDA/Atomics, A4 Subgroup/RT, A5 Graphics)
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+    ./build/tools/fuzzer/panthor_fuzzer --mode=isa --profile=all --cases=100 --workers=2
+
+# 3. Run coverage-guided structure-aware mutation over an NVHC v2 corpus
+./build/tools/fuzzer/panthor_fuzzer --mode=mutate --mutate-kind=structured --guided \
+    --corpus=master_v2.nvh2 --cases=500 --workers=2 --no-exec
+
+# 4. Run bitflip/garbage robustness fuzzing (0 crashes, 0 ErrInternal)
+./build/tools/fuzzer/panthor_fuzzer --mode=mutate --mutate-kind=bitflip \
+    --corpus=master_v2.nvh2 --cases=500 --workers=2 --no-exec
+
+# 5. Run the 15 sweep-200 sample harnesses (5 compute, 5 vertex, 5 fragment) on PanVK & Arm DDK r54p3
+python3 tools/fuzzer/samples/run_samples.py --icd=both --tap-dir=/tmp/samples_tap
+
+# 6. Generate 210 parametric stress shaders & import external SPIR-V archives
+python3 tools/fuzzer/py/corpus_generators/gen_glsl_templates.py --out-dir=/tmp/stress_spv
+python3 tools/fuzzer/py/harvest_corpus.py --import-spv-dir=/tmp/stress_spv --archs=11 --out=/tmp/stress.nvh2
+```

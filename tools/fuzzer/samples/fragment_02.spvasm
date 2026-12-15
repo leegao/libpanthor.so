@@ -1,0 +1,81 @@
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 50
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %4 "main" %13 %19 %48
+               OpExecutionMode %4 OriginUpperLeft
+               OpDecorate %9 RelaxedPrecision
+               OpDecorate %13 Location 1
+               OpDecorate %18 RelaxedPrecision
+               OpDecorate %19 Location 2
+               OpDecorate %26 RelaxedPrecision
+               OpDecorate %29 RelaxedPrecision
+               OpDecorate %30 RelaxedPrecision
+               OpDecorate %31 RelaxedPrecision
+               OpDecorate %32 RelaxedPrecision
+               OpDecorate %38 RelaxedPrecision
+               OpDecorate %39 RelaxedPrecision
+               OpDecorate %48 RelaxedPrecision
+               OpDecorate %48 Location 0
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+        %int = OpTypeInt 32 1
+      %v4int = OpTypeVector %int 4
+%_ptr_Function_v4int = OpTypePointer Function %v4int
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+%_ptr_Input_v4float = OpTypePointer Input %v4float
+         %13 = OpVariable %_ptr_Input_v4float Input
+%_ptr_Function_int = OpTypePointer Function %int
+         %19 = OpVariable %_ptr_Input_v4float Input
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+%_ptr_Input_float = OpTypePointer Input %float
+      %int_0 = OpConstant %int 0
+         %28 = OpConstantComposite %v4int %int_0 %int_0 %int_0 %int_0
+%_ptr_Function_v4float = OpTypePointer Function %v4float
+    %float_0 = OpConstant %float 0
+    %float_1 = OpConstant %float 1
+         %37 = OpConstantComposite %v4float %float_0 %float_0 %float_0 %float_1
+%float_0_00400000019 = OpConstant %float 0.00400000019
+         %42 = OpConstantComposite %v4float %float_0_00400000019 %float_0_00400000019 %float_0_00400000019 %float_0_00400000019
+  %float_0_5 = OpConstant %float 0.5
+         %45 = OpConstantComposite %v4float %float_0_5 %float_0_5 %float_0_5 %float_0_5
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+         %48 = OpVariable %_ptr_Output_v4float Output
+          %4 = OpFunction %void None %3
+          %5 = OpLabel
+          %9 = OpVariable %_ptr_Function_v4int Function
+         %18 = OpVariable %_ptr_Function_int Function
+         %26 = OpVariable %_ptr_Function_v4int Function
+         %34 = OpVariable %_ptr_Function_v4float Function
+         %14 = OpLoad %v4float %13
+         %15 = OpVectorShuffle %v4float %14 %14 1 2 3 0
+         %16 = OpConvertFToS %v4int %15
+               OpStore %9 %16
+         %23 = OpAccessChain %_ptr_Input_float %19 %uint_0
+         %24 = OpLoad %float %23
+         %25 = OpConvertFToS %int %24
+               OpStore %18 %25
+               OpStore %26 %28
+         %29 = OpLoad %v4int %9
+         %30 = OpLoad %int %18
+         %31 = OpCompositeConstruct %v4int %30 %30 %30 %30
+         %32 = OpShiftLeftLogical %v4int %29 %31
+               OpStore %26 %32
+               OpStore %34 %37
+         %38 = OpLoad %v4int %26
+         %39 = OpConvertSToF %v4float %38
+               OpStore %34 %39
+         %40 = OpLoad %v4float %34
+         %43 = OpFMul %v4float %40 %42
+         %46 = OpFAdd %v4float %43 %45
+               OpStore %34 %46
+         %49 = OpLoad %v4float %34
+               OpStore %48 %49
+               OpReturn
+               OpFunctionEnd

@@ -1,6 +1,8 @@
 #include "fuzzer/corpus_db.h"
 #include "fuzzer/coverage_map.h"
+#include "fuzzer/isa_synthesizer.h"
 #include "fuzzer/oracle_runner.h"
+#include "fuzzer/valhall_mutator.h"
 #include "fuzzer/oracle_spv_e2e.h"
 #include "fuzzer/triage.h"
 #include "fuzzer/worker_ipc.h"
@@ -22,75 +24,6 @@
 namespace {
 
 using namespace panthor::fuzzer;
-
-uint64_t enc_mov_i32(uint8_t dst, uint8_t src0, uint8_t flow = 0u) {
-    return 0x0091c00000000000ULL | (static_cast<uint64_t>(flow & 0xFu) << 59) |
-           (static_cast<uint64_t>(dst & 0x3Fu) << 40) | src0;
-}
-
-uint64_t enc_iadd_u32(uint8_t dst, uint8_t src0, uint8_t src1, uint8_t flow = 0u) {
-    return 0x00a0c00000000000ULL | (static_cast<uint64_t>(flow & 0xFu) << 59) |
-           (static_cast<uint64_t>(dst & 0x3Fu) << 40) |
-           (static_cast<uint64_t>(src1) << 8) | src0;
-}
-
-uint64_t enc_iadd_imm_i32(uint8_t dst, uint8_t src0, int32_t imm32, uint8_t flow = 0u) {
-    return 0x0110c00000000000ULL | (static_cast<uint64_t>(flow & 0xFu) << 59) |
-           (static_cast<uint64_t>(dst & 0x3Fu) << 40) |
-           (static_cast<uint64_t>(static_cast<uint32_t>(imm32)) << 8) | src0;
-}
-
-uint64_t enc_icmp_s32(uint8_t dst, uint8_t src0, uint8_t src1, uint8_t cmpf, uint8_t flow = 0u) {
-    return 0x00f8c00000c00000ULL | (static_cast<uint64_t>(flow & 0xFu) << 59) |
-           (static_cast<uint64_t>(dst & 0x3Fu) << 40) |
-           (static_cast<uint64_t>(cmpf & 7u) << 32) |
-           (static_cast<uint64_t>(src1) << 8) | src0;
-}
-
-/**
- * Synthesizes a valid straight-line Valhall compute shader probe consisting of
- * deterministic ALU operations on r0..r7 ending with FLOW_END (flow=15).
- */
-FuzzCase synth_isa_case(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu_arch,
-                        bool validate_spirv, bool execute_lockstep) {
-    FuzzCase fc;
-    fc.seed_id = seed_id;
-    fc.lane = FuzzLane::LaneA_IsaSynth;
-    fc.gpu_arch = gpu_arch;
-    fc.stage = ShaderStage::Compute;
-    fc.validate_spirv = validate_spirv;
-    fc.execute_lockstep = execute_lockstep;
-
-    for (uint32_t i = 0; i < 8; ++i) {
-        fc.initial_regs[i] = static_cast<uint32_t>(rng());
-    }
-
-    const uint32_t num_insns = 2 + static_cast<uint32_t>(rng() % 5);
-    fc.valhall_words.reserve(num_insns);
-    for (uint32_t i = 0; i < num_insns; ++i) {
-        const uint8_t flow = (i + 1 == num_insns) ? 15u : 0u;
-        const uint8_t dst = static_cast<uint8_t>(rng() % 8);
-        const uint8_t src0 = static_cast<uint8_t>(rng() % 8);
-        const uint8_t src1 = static_cast<uint8_t>(rng() % 8);
-        uint64_t word = 0;
-        switch (rng() % 4) {
-            case 0:
-                word = enc_iadd_u32(dst, src0, src1, flow);
-                break;
-            case 1:
-                word = enc_iadd_imm_i32(dst, src0, static_cast<int32_t>(rng() % 201) - 100, flow);
-                break;
-            case 2:
-                word = enc_mov_i32(dst, src0, flow);
-                break;
-            default:
-                word = enc_icmp_s32(dst, src0, src1, static_cast<uint8_t>(rng() % 6), flow);
-                break;
-        }
-        fc.valhall_words.push_back(word);
-    }
-    return fc;
-}
 
 bool read_file_bytes(const std::string &path, std::vector<uint8_t> &out) {
     std::ifstream ifs(path, std::ios::binary);
@@ -118,7 +51,10 @@ ShaderStage parse_stage(const std::string &s) {
 void print_usage(const char *argv0) {
     std::fprintf(stderr,
                  "Usage: %s [options]\n"
-                 "  --mode=isa|corpus|replay-single|convert-v1|corpus-info|ingest-tap|fill-specs|spv-e2e\n"
+                 "  --mode=isa|corpus|mutate|replay-single|convert-v1|corpus-info|ingest-tap|fill-specs|spv-e2e\n"
+                 "  --profile=a1|a2|a3|a4|a5|all  ISA profile for --mode=isa (default: all)\n"
+                 "  --mutate-kind=structured|bitflip|mixed  Mutation strategy for --mode=mutate (default: structured)\n"
+                 "  --guided             Enable coverage-guided power-scheduled queue in --mode=mutate\n"
                  "  --workers=N          Worker processes (default: 1)\n"
                  "  --timeout-ms=MS      Per-case watchdog timeout in ms (default: 2000; 8000 for spv-e2e)\n"
                  "  --cases=N            Number of ISA cases to run (default: 50)\n"
@@ -179,6 +115,9 @@ int main(int argc, char **argv) {
     std::string repo_root = PANTHOR_REPO_ROOT;
     std::string build_dir = PANTHOR_BUILD_DIR;
     ShaderStage stage = ShaderStage::Compute;
+    std::string profile_str = "all";
+    std::string mutate_kind_str = "structured";
+    bool guided = false;
     bool validate_spirv = true;
     bool execute_lockstep = true;
 
@@ -233,6 +172,12 @@ int main(int argc, char **argv) {
         } else if (starts("--stage=")) {
             stage_str = arg.substr(8);
             stage = parse_stage(stage_str);
+        } else if (starts("--profile=")) {
+            profile_str = arg.substr(10);
+        } else if (starts("--mutate-kind=")) {
+            mutate_kind_str = arg.substr(14);
+        } else if (arg == "--guided") {
+            guided = true;
         } else if (arg == "--no-validate") {
             validate_spirv = false;
         } else if (arg == "--no-exec") {
@@ -421,12 +366,128 @@ int main(int argc, char **argv) {
                    : 1;
     }
 
+    if (mode == "mutate") {
+        std::mt19937_64 rng(seed);
+        const MutateKind mkind = parse_mutate_kind(mutate_kind_str);
+        std::vector<FuzzCase> seeds;
+        if (!corpus_path.empty()) {
+            CorpusDb db;
+            if (!load_any_corpus(corpus_path, db)) {
+                std::fprintf(stderr, "Failed to load corpus: %s\n", corpus_path.c_str());
+                return 1;
+            }
+            for (const auto &entry : db.entries()) {
+                if (entry.valhall_bytes.empty() || (entry.valhall_bytes.size() % 8u) != 0u) continue;
+                FuzzCase fc{};
+                fc.lane = FuzzLane::LaneB_CorpusMut;
+                fc.gpu_arch = entry.gpu_arch;
+                fc.stage = entry.stage;
+                fc.validate_spirv = validate_spirv;
+                fc.execute_lockstep = execute_lockstep && !entry.exec_snapshot.ssbos.empty();
+                fc.valhall_words.resize(entry.valhall_bytes.size() / 8u);
+                std::memcpy(fc.valhall_words.data(), entry.valhall_bytes.data(), entry.valhall_bytes.size());
+                fc.fau_words = entry.exec_snapshot.fau_words;
+                seeds.push_back(std::move(fc));
+            }
+        }
+        if (seeds.empty()) {
+            // Seed with Profiles A1..A5 when no corpus file is provided.
+            for (uint32_t s = 0; s < 15u; ++s) {
+                seeds.push_back(synthesize_isa_case(IsaProfile::All, s, rng, gpu_arch,
+                                                    validate_spirv, execute_lockstep));
+            }
+        }
+
+        WorkerPoolConfig wcfg;
+        wcfg.num_workers = workers > 0 ? workers : 1;
+        wcfg.case_timeout_ms = timeout_ms > 0 ? timeout_ms : 2000;
+        wcfg.init_vulkan = execute_lockstep && (mkind != MutateKind::Bitflip);
+        WorkerPool pool(wcfg);
+        std::string start_err;
+        if (!pool.start(start_err)) {
+            std::fprintf(stderr, "Failed to start WorkerPool: %s\n", start_err.c_str());
+            return 1;
+        }
+
+        TriageStore triage(out_dir, argv[0]);
+        CoverageQueue queue;
+        for (const auto &s : seeds) queue.add_initial_seed(s);
+        CoverageMap total_cov;
+        uint64_t counts[8] = {};
+        auto t0 = std::chrono::steady_clock::now();
+
+        for (uint32_t i = 0; i < cases; ++i) {
+            FuzzCase base_fc{};
+            if (guided) {
+                const size_t qidx = queue.select_seed(rng);
+                base_fc = queue.materialize_case(qidx, i, validate_spirv);
+            } else {
+                base_fc = seeds[rng() % seeds.size()];
+            }
+            FuzzCase mut = mutate_valhall_case(base_fc, mkind, i, rng);
+            OracleResult res = pool.run_on_worker(i % wcfg.num_workers, mut);
+            counts[static_cast<uint8_t>(res.status)]++;
+            total_cov.merge(res.coverage);
+            if (guided) {
+                queue.record_result(mut, res.coverage);
+            }
+            if (res.status != OracleStatus::Ok &&
+                res.status != OracleStatus::TranslateExpectedReject) {
+                triage.record(mut, res);
+            }
+        }
+
+        auto t1 = std::chrono::steady_clock::now();
+        pool.stop();
+        double elapsed_sec = std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count();
+        double cps = elapsed_sec > 0.0 ? (static_cast<double>(cases) / elapsed_sec) : 0.0;
+        std::printf("panthor_fuzzer [mutate/%s%s]: %u cases in %.3fs (%.1f cases/sec, workers=%u, respawns=%llu, queue=%zu, promotions=%llu)\n",
+                    mutate_kind_name(mkind), guided ? "+guided" : "+uniform",
+                    cases, elapsed_sec, cps, wcfg.num_workers,
+                    static_cast<unsigned long long>(pool.respawn_count()),
+                    queue.size(), static_cast<unsigned long long>(queue.promotions()));
+        std::printf("  ok=%llu expected_reject=%llu internal_err=%llu spv_val_fail=%llu "
+                    "exec_err=%llu diff=%llu crash=%llu timeout=%llu\n",
+                    static_cast<unsigned long long>(counts[0]),
+                    static_cast<unsigned long long>(counts[1]),
+                    static_cast<unsigned long long>(counts[2]),
+                    static_cast<unsigned long long>(counts[3]),
+                    static_cast<unsigned long long>(counts[4]),
+                    static_cast<unsigned long long>(counts[5]),
+                    static_cast<unsigned long long>(counts[6]),
+                    static_cast<unsigned long long>(counts[7]));
+        std::printf("  coverage: specs=%u/639 mod_buckets=%u spv_opcodes=%u sancov_edges=%u unique_failure_buckets=%zu\n",
+                    total_cov.spec_count(), total_cov.mod_bucket_count(), total_cov.spv_op_count(),
+                    total_cov.edge_count(), triage.unique_buckets());
+        if (!json_report_path.empty()) {
+            std::ofstream jfs(json_report_path);
+            if (jfs.is_open()) {
+                jfs << "{\n"
+                    << "  \"mode\": \"mutate\",\n"
+                    << "  \"mutate_kind\": \"" << mutate_kind_name(mkind) << "\",\n"
+                    << "  \"guided\": " << (guided ? "true" : "false") << ",\n"
+                    << "  \"cases\": " << cases << ",\n"
+                    << "  \"elapsed_sec\": " << elapsed_sec << ",\n"
+                    << "  \"specs_covered\": " << total_cov.spec_count() << ",\n"
+                    << "  \"mod_buckets\": " << total_cov.mod_bucket_count() << ",\n"
+                    << "  \"spv_opcodes\": " << total_cov.spv_op_count() << ",\n"
+                    << "  \"sancov_edges\": " << total_cov.edge_count() << ",\n"
+                    << "  \"queue_size\": " << queue.size() << ",\n"
+                    << "  \"promotions\": " << queue.promotions() << ",\n"
+                    << "  \"unique_failure_buckets\": " << triage.unique_buckets() << "\n"
+                    << "}\n";
+            }
+        }
+        return triage.unique_buckets() == 0 ? 0 : 1;
+    }
+
     std::vector<FuzzCase> batch;
     if (mode == "isa") {
         std::mt19937_64 rng(seed);
+        const IsaProfile prof = parse_isa_profile(profile_str);
         batch.reserve(cases);
         for (uint32_t i = 0; i < cases; ++i) {
-            batch.push_back(synth_isa_case(i, rng, gpu_arch, validate_spirv, execute_lockstep));
+            batch.push_back(synthesize_isa_case(prof, i, rng, gpu_arch, validate_spirv, execute_lockstep));
         }
     } else if (mode == "corpus") {
         if (corpus_path.empty()) {

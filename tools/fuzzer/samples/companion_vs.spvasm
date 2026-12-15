@@ -1,0 +1,56 @@
+; Companion fullscreen-quad Vertex Shader for tools/fuzzer/samples/ fragment samples.
+; Emits gl_Position plus vec4 varyings at Locations 0, 1, and 2.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %gl_VertexIndex %out_pos %out_loc0 %out_loc1 %out_loc2
+               OpDecorate %gl_VertexIndex BuiltIn VertexIndex
+               OpDecorate %out_pos BuiltIn Position
+               OpDecorate %out_loc0 Location 0
+               OpDecorate %out_loc1 Location 1
+               OpDecorate %out_loc2 Location 2
+       %void = OpTypeVoid
+       %fn_t = OpTypeFunction %void
+        %i32 = OpTypeInt 32 1
+        %f32 = OpTypeFloat 32
+         %v4 = OpTypeVector %f32 4
+      %p_in_i = OpTypePointer Input %i32
+     %p_out_v = OpTypePointer Output %v4
+     %p_fn_v  = OpTypePointer Function %v4
+        %u32 = OpTypeInt 32 0
+         %c6 = OpConstant %u32 6
+     %arr_v4 = OpTypeArray %v4 %c6
+    %p_fn_a  = OpTypePointer Function %arr_v4
+        %f_n1 = OpConstant %f32 -1.0
+        %f_p1 = OpConstant %f32 1.0
+        %f_0  = OpConstant %f32 0.0
+        %f_025 = OpConstant %f32 0.25
+        %f_05  = OpConstant %f32 0.5
+        %f_075 = OpConstant %f32 0.75
+         %p0 = OpConstantComposite %v4 %f_n1 %f_n1 %f_0 %f_p1
+         %p1 = OpConstantComposite %v4 %f_p1 %f_n1 %f_0 %f_p1
+         %p2 = OpConstantComposite %v4 %f_n1 %f_p1 %f_0 %f_p1
+         %p3 = OpConstantComposite %v4 %f_p1 %f_n1 %f_0 %f_p1
+         %p4 = OpConstantComposite %v4 %f_p1 %f_p1 %f_0 %f_p1
+         %p5 = OpConstantComposite %v4 %f_n1 %f_p1 %f_0 %f_p1
+       %quad = OpConstantComposite %arr_v4 %p0 %p1 %p2 %p3 %p4 %p5
+       %col0 = OpConstantComposite %v4 %f_025 %f_05 %f_075 %f_p1
+       %col1 = OpConstantComposite %v4 %f_075 %f_025 %f_05 %f_p1
+       %col2 = OpConstantComposite %v4 %f_05 %f_075 %f_025 %f_p1
+%gl_VertexIndex = OpVariable %p_in_i Input
+    %out_pos = OpVariable %p_out_v Output
+   %out_loc0 = OpVariable %p_out_v Output
+   %out_loc1 = OpVariable %p_out_v Output
+   %out_loc2 = OpVariable %p_out_v Output
+       %main = OpFunction %void None %fn_t
+      %entry = OpLabel
+      %q_var = OpVariable %p_fn_a Function
+               OpStore %q_var %quad
+        %idx = OpLoad %i32 %gl_VertexIndex
+        %ptr = OpAccessChain %p_fn_v %q_var %idx
+        %pos = OpLoad %v4 %ptr
+               OpStore %out_pos %pos
+               OpStore %out_loc0 %col0
+               OpStore %out_loc1 %col1
+               OpStore %out_loc2 %col2
+               OpReturn
+               OpFunctionEnd

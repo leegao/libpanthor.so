@@ -27,6 +27,7 @@ struct SharedIpcBuf {
     uint8_t execute_lockstep;
     uint8_t validate_spirv;
     uint8_t inject_fault;
+    uint8_t compare_mode;
     uint32_t word_count;
     uint32_t fau_count;
     uint64_t valhall_words[kMaxValhallWords];
@@ -47,6 +48,7 @@ struct SharedIpcBuf {
     uint8_t spec_bits[CoverageMap::kSpecBytes];
     uint8_t mod_table[CoverageMap::kModTableBytes];
     uint8_t spv_op_bits[CoverageMap::kSpvOpBytes];
+    uint8_t edge_bits[CoverageMap::kEdgeBytes];
 };
 
 bool write_all(int fd, const void *buf, size_t n) {
@@ -118,6 +120,7 @@ void worker_loop(SharedIpcBuf *shm, int req_fd, int resp_fd, bool init_vulkan) {
         fc.execute_lockstep = (shm->execute_lockstep != 0);
         fc.validate_spirv = (shm->validate_spirv != 0);
         fc.inject_fault = static_cast<FaultInjection>(shm->inject_fault);
+        fc.compare_mode = static_cast<CompareMode>(shm->compare_mode);
         const uint32_t nw = std::min<uint32_t>(shm->word_count, kMaxValhallWords);
         fc.valhall_words.assign(shm->valhall_words, shm->valhall_words + nw);
         std::memcpy(fc.initial_regs.data(), shm->initial_regs, sizeof(shm->initial_regs));
@@ -144,6 +147,7 @@ void worker_loop(SharedIpcBuf *shm, int req_fd, int resp_fd, bool init_vulkan) {
         std::memcpy(shm->spec_bits, res.coverage.spec_bits.data(), CoverageMap::kSpecBytes);
         std::memcpy(shm->mod_table, res.coverage.mod_table.data(), CoverageMap::kModTableBytes);
         std::memcpy(shm->spv_op_bits, res.coverage.spv_op_bits.data(), CoverageMap::kSpvOpBytes);
+        std::memcpy(shm->edge_bits, res.coverage.edge_bits.data(), CoverageMap::kEdgeBytes);
 
         const uint8_t done = 0x55u;
         if (!write_all(resp_fd, &done, 1)) break;
@@ -305,6 +309,7 @@ OracleResult WorkerPool::run_on_worker(uint32_t worker_idx, const FuzzCase &fc) 
     shm->execute_lockstep = fc.execute_lockstep ? 1u : 0u;
     shm->validate_spirv = fc.validate_spirv ? 1u : 0u;
     shm->inject_fault = static_cast<uint8_t>(fc.inject_fault);
+    shm->compare_mode = static_cast<uint8_t>(fc.compare_mode);
     const uint32_t nw = static_cast<uint32_t>(
         std::min<size_t>(fc.valhall_words.size(), kMaxValhallWords));
     shm->word_count = nw;
@@ -370,6 +375,7 @@ OracleResult WorkerPool::run_on_worker(uint32_t worker_idx, const FuzzCase &fc) 
     std::memcpy(res.coverage.spec_bits.data(), shm->spec_bits, CoverageMap::kSpecBytes);
     std::memcpy(res.coverage.mod_table.data(), shm->mod_table, CoverageMap::kModTableBytes);
     std::memcpy(res.coverage.spv_op_bits.data(), shm->spv_op_bits, CoverageMap::kSpvOpBytes);
+    std::memcpy(res.coverage.edge_bits.data(), shm->edge_bits, CoverageMap::kEdgeBytes);
     return res;
 }
 
