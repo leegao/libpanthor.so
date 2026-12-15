@@ -180,13 +180,37 @@ size_t CorpusDb::Sha256Hash::operator()(const std::array<uint8_t, 32> &k) const 
     return h;
 }
 
+static uint32_t entry_richness_score(const CorpusEntry &e) noexcept {
+    uint32_t score = 0u;
+    if (!e.exec_snapshot.ssbos.empty()) score += 100u + static_cast<uint32_t>(e.exec_snapshot.ssbos.size());
+    if (!e.secondary_bytes.empty()) score += 20u;
+    if (!e.exec_snapshot.fau_words.empty()) score += 10u;
+    if (!e.source_spirv_bytes.empty()) score += 5u;
+    if (e.compiler != SourceCompiler::Unknown && e.compiler != SourceCompiler::Synth) score += 2u;
+    return score;
+}
+
 bool CorpusDb::add(CorpusEntry entry) {
     entry.sha256 = compute_entry_sha256(entry);
-    if (seen_.find(entry.sha256) != seen_.end()) {
+    auto it = seen_.find(entry.sha256);
+    if (it != seen_.end()) {
+        // On SHA-256 collision, upgrade in place if the incoming entry carries
+        // richer execution metadata (e.g., live SSBO snapshots or paired FS/blend).
+        CorpusEntry &cur = entries_[it->second];
+        if (entry_richness_score(entry) > entry_richness_score(cur)) {
+            if (entry.secondary_bytes.empty() && !cur.secondary_bytes.empty()) {
+                entry.secondary_bytes = std::move(cur.secondary_bytes);
+            }
+            if (entry.source_spirv_bytes.empty() && !cur.source_spirv_bytes.empty()) {
+                entry.source_spirv_bytes = std::move(cur.source_spirv_bytes);
+            }
+            compute_spec_bitmap(entry.valhall_bytes, entry.gpu_arch, entry.spec_id_bitmap);
+            cur = std::move(entry);
+        }
         return false;
     }
     compute_spec_bitmap(entry.valhall_bytes, entry.gpu_arch, entry.spec_id_bitmap);
-    seen_.insert(entry.sha256);
+    seen_.emplace(entry.sha256, entries_.size());
     entries_.push_back(std::move(entry));
     return true;
 }

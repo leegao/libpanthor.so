@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace panthor::fuzzer {
@@ -117,7 +117,7 @@ private:
     };
 
     std::vector<CorpusEntry> entries_;
-    std::unordered_set<std::array<uint8_t, 32>, Sha256Hash> seen_;
+    std::unordered_map<std::array<uint8_t, 32>, size_t, Sha256Hash> seen_;
 };
 
 }  // namespace panthor::fuzzer

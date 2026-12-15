@@ -185,21 +185,53 @@ int main() {
         OracleResult fres = v2s_oracle.run_case(fault_fc, nterp_oracle);
         if (fres.status != OracleStatus::Ok ||
             fres.detail.find("BDA fault matched") == std::string::npos ||
+            fres.detail.find("access=1") == std::string::npos ||
             fres.detail.find("0x0000dead0000") == std::string::npos) {
-            std::fprintf(stderr, "Guard-page BDA fault diff check failed: status=%s detail=%s\n",
+            std::fprintf(stderr, "Guard-page BDA READ fault diff check failed: status=%s detail=%s\n",
                          oracle_status_name(fres.status), fres.detail.c_str());
             return 1;
         }
-        std::printf("[PASS] A3 BDA guard-page fault differential check: %s\n", fres.detail.c_str());
+        std::printf("[PASS] A3 BDA guard-page READ fault differential check: %s\n", fres.detail.c_str());
 
-        // 5. Phase 1.2: A5 paired VS + FS + Blend + Depth non-clear pixel verification.
+        // Also verify unmapped STORE raises matching WRITE fault (access=2) on both backends.
+        FuzzCase wfault_fc = fault_fc;
+        wfault_fc.seed_id = 9002ULL;
+        wfault_fc.valhall_words = {
+            encode_op(nterp::NTERP_OP_MOV_i32, 4, 0x80u | 0u, 0, 0, 0),
+            encode_op(nterp::NTERP_OP_MOV_i32, 5, 0x80u | 1u, 0, 0, 0),
+            encode_op(nterp::NTERP_OP_MOV_i32, 10, 0x80u | 2u, 0, 0, 0),
+            encode_op(nterp::NTERP_OP_STORE_i32, 10, 4, 0, 0, 15),
+        };
+        OracleResult wfres = v2s_oracle.run_case(wfault_fc, nterp_oracle);
+        if (wfres.status != OracleStatus::Ok ||
+            wfres.detail.find("BDA fault matched") == std::string::npos ||
+            wfres.detail.find("access=2") == std::string::npos ||
+            wfres.detail.find("0x0000dead0000") == std::string::npos) {
+            std::fprintf(stderr, "Guard-page BDA WRITE fault diff check failed: status=%s detail=%s\n",
+                         oracle_status_name(wfres.status), wfres.detail.c_str());
+            return 1;
+        }
+        std::printf("[PASS] A3 BDA guard-page WRITE fault differential check: %s\n", wfres.detail.c_str());
+
+        // Verify A3 4x2x1 multi-thread workgroup synthesis & deterministic BARRIER lockstep.
+        FuzzCase a3_mt = synthesize_isa_case(IsaProfile::A3_MemBdaAtomic, 42u, rng, 11u, true, true);
+        CHECK(a3_mt.wg_size[0] == 4u && a3_mt.wg_size[1] == 2u && a3_mt.wg_size[2] == 1u);
+        OracleResult mtres = v2s_oracle.run_case(a3_mt, nterp_oracle);
+        CHECK(mtres.status == OracleStatus::Ok);
+        std::printf("[PASS] A3 4x2x1 multi-thread BARRIER lockstep: %s\n", oracle_status_name(mtres.status));
+
+        // 5. Phase 1.2: A5 paired VS + FS + real BLEND ALU + real ZS_EMIT D32F verification.
         for (uint64_t variant = 0; variant < 3u; ++variant) {
             FuzzCase gfx_fc = synthesize_isa_case(IsaProfile::A5_GraphicsStage,
                                                   variant * 3u, rng, 11u, true, true);
             CHECK(gfx_fc.exec_path == V2sExecPath::VulkendGraphics);
+            if (variant == 1u) CHECK(gfx_fc.blend_words.size() >= 2u);
+            if (variant == 2u) CHECK(gfx_fc.enable_depth_attachment);
             OracleResult gres = v2s_oracle.run_case(gfx_fc, nterp_oracle);
             if (gres.status != OracleStatus::Ok ||
-                gres.detail.find("modified_pixels=256") == std::string::npos) {
+                gres.detail.find("modified_pixels=256") == std::string::npos ||
+                (variant == 1u && gres.detail.find("blend=1") == std::string::npos) ||
+                (variant == 2u && gres.detail.find("modified_depth_pixels=256") == std::string::npos)) {
                 std::fprintf(stderr, "A5 graphics lockstep variant %llu failed: status=%s detail=%s\n",
                              static_cast<unsigned long long>(variant),
                              oracle_status_name(gres.status), gres.detail.c_str());
@@ -249,6 +281,30 @@ int main() {
         CHECK(rare_picks > 15u);
         std::printf("[PASS] CoverageQueue SanCov edge rarity scheduling: rare_picks=%zu/40\n",
                     rare_picks);
+    }
+
+    // 8. v83: CorpusDb upgrade-on-collision prefers entries with SSBO snapshots.
+    {
+        CorpusDb mdb;
+        CorpusEntry bare{};
+        bare.gpu_arch = 11u;
+        bare.stage = ShaderStage::Compute;
+        bare.compiler = SourceCompiler::Synth;
+        bare.valhall_bytes = {0xC0, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x91, 0x78};
+        CHECK(mdb.add(bare));
+        CHECK(mdb.entries()[0].exec_snapshot.ssbos.empty());
+
+        CorpusEntry rich = bare;
+        rich.compiler = SourceCompiler::PanVK;
+        SsboSnapshot snap{};
+        snap.guest_va = 0x100000ULL;
+        snap.data = {1, 2, 3, 4};
+        rich.exec_snapshot.ssbos.push_back(snap);
+        CHECK(!mdb.add(rich));  // Deduplicated, upgraded in place
+        CHECK(mdb.size() == 1u);
+        CHECK(mdb.entries()[0].exec_snapshot.ssbos.size() == 1u);
+        CHECK(mdb.entries()[0].compiler == SourceCompiler::PanVK);
+        std::printf("[PASS] CorpusDb upgrade-on-collision prefers richer SSBO snapshot entry\n");
     }
 
     return 0;

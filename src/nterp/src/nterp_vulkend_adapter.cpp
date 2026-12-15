@@ -2009,6 +2009,39 @@ int NterpVulkendAdapter::execute_graphics_pass(struct vulkend_mem *mem,
         }
     }
 
+    /* Optional D32_SFLOAT depth attachment backing buffer for lockstep parity. */
+    std::vector<float> fb_depth;
+    if (pass->ds.enabled && pass->ds.mali_format == 76u) {
+        fb_depth.assign(npix, pass->ds.clear_depth);
+        if (pass->ds.depth_load_op == VK_ATTACHMENT_LOAD_OP_LOAD && pass->ds.guest_va != 0 &&
+            pass->ds.block_format == VULKEND_BLOCK_LINEAR) {
+            const uint32_t tight_stride = w * 4u;
+            const uint32_t stride = pass->ds.row_stride ? pass->ds.row_stride : tight_stride;
+            std::vector<uint8_t> raw(static_cast<size_t>(stride) * h, 0u);
+            if (!vulkend_mem_read(mem, pass->as_nr, pass->ds.guest_va, raw.data(), raw.size(),
+                                  VULKEND_ACCESS_READ).ok) {
+                return -1;
+            }
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(&fb_depth[static_cast<size_t>(y) * w],
+                            raw.data() + static_cast<size_t>(y) * stride, tight_stride);
+            }
+        }
+    }
+
+    /* Decode optional programmable Valhall blend shaders per RT. */
+    NterpDecodedShader blend_shaders[8]{};
+    bool has_blend_shader[8] = {};
+    for (uint32_t i = 0; i < pass->rt_count && i < 8u; ++i) {
+        if (pass->rts[i].blend_shader_code && pass->rts[i].blend_shader_bytes >= 8u &&
+            (pass->rts[i].blend_shader_bytes % 8u) == 0u) {
+            if (decode_shader(pass->rts[i].blend_shader_code,
+                              pass->rts[i].blend_shader_bytes, 11u, &blend_shaders[i]) == 0) {
+                has_blend_shader[i] = true;
+            }
+        }
+    }
+
     /* Execute fragment shader quads if a Valhall fragment binary is provided. */
     if (pass->fs_code && pass->fs_code_bytes >= 8u && (pass->fs_code_bytes % 8u) == 0u) {
         NterpDecodedShader fs_shader{};
@@ -2057,10 +2090,21 @@ int NterpVulkendAdapter::execute_graphics_pass(struct vulkend_mem *mem,
                     gfx_ctx.rt_internal_fmt[i] = 1u;
                     gfx_ctx.rt_blend[i].blend_enable = false;
                     gfx_ctx.rt_blend[i].write_mask = pass->rts[i].write_mask ? pass->rts[i].write_mask : 0xFu;
+                    if (i < 8u && has_blend_shader[i]) {
+                        gfx_ctx.rt_blend_shader[i] = &blend_shaders[i];
+                    }
                     for (uint8_t l = 0; l < 4u; ++l) {
                         if ((live >> l) & 1u) {
                             size_t idx = static_cast<size_t>(qy + ((l >> 1) & 1u)) * w + (qx + (l & 1u));
                             gfx_ctx.rt_color[i][l] = fb_color[i][idx];
+                        }
+                    }
+                }
+                if (!fb_depth.empty()) {
+                    for (uint8_t l = 0; l < 4u; ++l) {
+                        if ((live >> l) & 1u) {
+                            size_t idx = static_cast<size_t>(qy + ((l >> 1) & 1u)) * w + (qx + (l & 1u));
+                            gfx_ctx.frag_depth[l] = fb_depth[idx];
                         }
                     }
                 }
@@ -2088,6 +2132,15 @@ int NterpVulkendAdapter::execute_graphics_pass(struct vulkend_mem *mem,
                         if ((wm >> l) & 1u) {
                             size_t idx = static_cast<size_t>(qy + ((l >> 1) & 1u)) * w + (qx + (l & 1u));
                             fb_color[i][idx] = gfx_ctx.rt_color[i][l];
+                        }
+                    }
+                }
+                if (!fb_depth.empty() && pass->ds.depth_write_enable) {
+                    uint32_t zm = gfx_ctx.frag_zs_emitted & live & ~warp.discard_mask;
+                    for (uint8_t l = 0; l < 4u; ++l) {
+                        if ((zm >> l) & 1u) {
+                            size_t idx = static_cast<size_t>(qy + ((l >> 1) & 1u)) * w + (qx + (l & 1u));
+                            fb_depth[idx] = gfx_ctx.frag_depth[l];
                         }
                     }
                 }
@@ -2141,6 +2194,17 @@ int NterpVulkendAdapter::execute_graphics_pass(struct vulkend_mem *mem,
                                        tight_stride).ok) {
                     return -1;
                 }
+            }
+        }
+    }
+    if (!fb_depth.empty() && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+        pass->ds.guest_va != 0 && pass->ds.block_format == VULKEND_BLOCK_LINEAR) {
+        const uint32_t tight_stride = w * 4u;
+        const uint32_t stride = pass->ds.row_stride ? pass->ds.row_stride : tight_stride;
+        for (uint32_t y = 0; y < h; ++y) {
+            if (!vulkend_mem_write(mem, pass->as_nr, pass->ds.guest_va + static_cast<uint64_t>(y) * stride,
+                                   &fb_depth[static_cast<size_t>(y) * w], tight_stride).ok) {
+                return -1;
             }
         }
     }

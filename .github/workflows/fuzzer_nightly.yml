@@ -66,19 +66,39 @@ jobs:
             --out-dir=fuzzer_soak_out/lane_a \
             --json-report=fuzzer_soak_out/lane_a/summary.json
 
+      - name: Harvest live-snapshot corpus and generate coverage report
+        run: |
+          mkdir -p fuzzer_soak_out/tap_panvk fuzzer_soak_out/templates_spv fuzzer_soak_out/coverage
+          python3 tools/fuzzer/py/corpus_generators/gen_glsl_templates.py \
+            --out-dir=fuzzer_soak_out/templates_spv
+          FIRST_SPV="$(ls fuzzer_soak_out/templates_spv/*.spv | head -n 1)"
+          PANTHOR_FUZZ_TAP_DIR="$PWD/fuzzer_soak_out/tap_panvk" \
+            ./build-asan/tools/fuzzer/panthor_fuzzer --mode=spv-e2e --icd=panvk \
+            --spv="$FIRST_SPV" || true
+          python3 tools/fuzzer/py/harvest_corpus.py \
+            --out=fuzzer_soak_out/nightly_corpus.nvh2 \
+            --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
+            --spv-dir=fuzzer_soak_out/templates_spv \
+            --tap-dir=panvk:fuzzer_soak_out/tap_panvk --archs=10,11,12,14 \
+            --fill-specs
+          python3 tools/fuzzer/py/coverage_report.py \
+            --corpus=fuzzer_soak_out/nightly_corpus.nvh2 \
+            --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
+            --json-out=fuzzer_soak_out/coverage/corpus_coverage.json \
+            --md-out=fuzzer_soak_out/coverage/corpus_coverage.md \
+            --html-out=fuzzer_soak_out/coverage/corpus_coverage.html
+
       - name: Run Lane B coverage-guided corpus mutation soak
         run: |
           mkdir -p fuzzer_soak_out/lane_b
           ./build-asan/tools/fuzzer/panthor_fuzzer \
-            --mode=seed-639 --out=fuzzer_soak_out/seed_639.nvh2
-          ./build-asan/tools/fuzzer/panthor_fuzzer \
             --mode=mutate --guided --workers=4 \
-            --corpus=fuzzer_soak_out/seed_639.nvh2 \
+            --corpus=fuzzer_soak_out/nightly_corpus.nvh2 \
             --cases="${{ inputs.lane_b_cases || '5000' }}" \
             --out-dir=fuzzer_soak_out/lane_b \
             --json-report=fuzzer_soak_out/lane_b/summary.json
 
-      - name: Run Lane C SPIR-V E2E differential soak (compute + graphics)
+      - name: Run Lane C SPIR-V E2E differential soak (compute + graphics --ubo-tex)
         run: |
           mkdir -p fuzzer_soak_out/lane_c_compute fuzzer_soak_out/lane_c_graphics
           python3 tools/fuzzer/py/spv_fuzz_driver.py \
@@ -87,7 +107,7 @@ jobs:
             --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
             --out-dir=fuzzer_soak_out/lane_c_compute
           python3 tools/fuzzer/py/spv_fuzz_driver.py \
-            --stage=graphics --mode=mixed --icd=both \
+            --stage=graphics --mode=mixed --icd=both --ubo-tex \
             --cases="${{ inputs.lane_c_cases || '50' }}" \
             --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
             --out-dir=fuzzer_soak_out/lane_c_graphics

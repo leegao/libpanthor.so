@@ -24,7 +24,8 @@ struct FaultFeedbackHeader {
     uint32_t fault_va_lo;
     uint32_t fault_va_hi;
     uint32_t fault_pc;
-    uint32_t reserved[11];
+    uint32_t fault_access; /* 1=VULKEND_FAULT_ACCESS_READ, 2=WRITE, 0=legacy WRITE */
+    uint32_t reserved[10];
 };
 
 static void write_lockstep_repro_bundle(
@@ -1028,8 +1029,11 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
             std::snprintf(fmsg, sizeof(fmsg),
                           "Shader indirect BDA fault via Fault Feedback SSBO (pc=0x%x count=%u)",
                           ff->fault_pc, ff->fault_count);
+            vulkend_fault_access_t faccess = (ff->fault_access == VULKEND_FAULT_ACCESS_READ)
+                                                 ? VULKEND_FAULT_ACCESS_READ
+                                                 : VULKEND_FAULT_ACCESS_WRITE;
             vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
-                                      VULKEND_FAULT_ACCESS_WRITE, fc.as_nr, 3, fva, 0, 0, fmsg);
+                                      faccess, fc.as_nr, 3, fva, 0, 0, fmsg);
             ok = false;
             break;
         }

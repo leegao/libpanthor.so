@@ -300,7 +300,8 @@ std::string find_newest_tap_file(const std::filesystem::path &tap_dir, const std
         }
         // Skip secondary/state files when looking for primary Valhall .bin
         if (ext == ".bin" && (fname.find(".sec.bin") != std::string::npos ||
-                              fname.find(".state.bin") != std::string::npos)) {
+                              fname.find(".state.bin") != std::string::npos ||
+                              fname.find(".ssbo") != std::string::npos)) {
             continue;
         }
         auto t = ent.last_write_time(ec);
@@ -320,7 +321,8 @@ bool TriageStore::record_spv_e2e(const std::string &spv_path,
                                  const std::string &verdict_name,
                                  bool nterp_replayed,
                                  const std::string &detail,
-                                 bool ubo_tex) {
+                                 bool ubo_tex,
+                                 const std::string &tap_dir_override) {
     namespace fs = std::filesystem;
     ++total_failures_;
 
@@ -381,9 +383,16 @@ bool TriageStore::record_spv_e2e(const std::string &spv_path,
         }
     }
 
-    // If PANTHOR_FUZZ_TAP_DIR is active, copy captured Valhall binary and translated SPIR-V.
-    if (const char *tap_env = std::getenv("PANTHOR_FUZZ_TAP_DIR"); tap_env && tap_env[0] != '\0') {
-        const fs::path tap_dir(tap_env);
+    // Prefer per-case isolated tap_dir_override (race-free under parallel execution);
+    // fall back to PANTHOR_FUZZ_TAP_DIR only if no per-case dir was supplied.
+    std::string resolved_tap = tap_dir_override;
+    if (resolved_tap.empty()) {
+        if (const char *tap_env = std::getenv("PANTHOR_FUZZ_TAP_DIR"); tap_env && tap_env[0] != '\0') {
+            resolved_tap = tap_env;
+        }
+    }
+    if (!resolved_tap.empty()) {
+        const fs::path tap_dir(resolved_tap);
         const std::string tap_vh = find_newest_tap_file(tap_dir, ".bin");
         if (!tap_vh.empty()) {
             const fs::path dst_vh = fs::path(bdir) / "guest_valhall.bin";

@@ -613,7 +613,7 @@ FuzzCase synth_a3_mem_bda_atomic(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
     fc.exec_path = V2sExecPath::VulkendCompute;
     fc.validate_spirv = validate_spirv;
     fc.execute_lockstep = execute_lockstep;
-    fc.wg_size = {1u, 1u, 1u};
+    fc.wg_size = {4u, 2u, 1u};
     fc.wg_count = {1u, 1u, 1u};
 
     // 4-page sparse 48-bit guest VA table; 0x0000DEAD0000ULL is intentionally unmapped (guard page).
@@ -673,7 +673,9 @@ FuzzCase synth_a3_mem_bda_atomic(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
             fc.valhall_words.push_back(w);
         }
         fc.valhall_words.push_back(enc_iadd_imm_i32(2, 2, static_cast<int32_t>(imm_add), 0u));
-        if (!bar_specs.empty() && (rng() & 1u) == 0u &&
+        // Always synchronize all 8 workgroup threads (4x2x1) between LOAD and STORE
+        // so multi-thread visibility is exercised deterministically under lockstep.
+        if (!bar_specs.empty() &&
             synth_spec_word(bar_specs[0], a, 0, {0}, rng, 0u, false, w)) {
             fc.valhall_words.push_back(w);
         }
@@ -698,12 +700,19 @@ FuzzCase synth_a3_mem_bda_atomic(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
         fc.valhall_words.push_back(enc_mov_i32(5, 0x85u, 0u));
         fc.valhall_words.push_back(enc_mov_i32(6, 0x86u, 0u));
         fc.valhall_words.push_back(enc_mov_i32(7, 0x87u, 0u));
+        // Deterministic payload registers r8..r11 for STORE/ATOM so all 8 threads
+        // in the 4x2x1 workgroup write/atomically-modify consistent values.
+        fc.valhall_words.push_back(enc_mov_i32(8, 0x80u, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(9, 0x82u, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(10, 0x84u, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(11, 0x86u, 0u));
 
         static const std::vector<std::string> kMemSpecs = {
             "LOAD.i32", "STORE.i32", "ATOM.i32", "ATOM1.i32", "ATOM_RETURN.i32",
             "BARRIER",
         };
         const auto specs = find_specs_matching(kMemSpecs, gpu_arch);
+        const auto bar_specs = find_specs_matching({"BARRIER"}, gpu_arch);
         // Restrict base pointer source registers to even 64-bit pairs {0, 2, 4, 6}
         // and clear large signed offsets so accesses stay within mapped pages (or
         // cleanly hit the unmapped guard page when use_guard is true).
@@ -714,9 +723,14 @@ FuzzCase synth_a3_mem_bda_atomic(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
             uint8_t a = gpu_arch;
             if (!specs.empty()) {
                 const uint32_t sp = specs[rng() % specs.size()];
-                if (synth_spec_word(sp, a, static_cast<uint8_t>(8u + (rng() % 4u)),
-                                    ptr_regs, rng, 0u, false, w)) {
-                    const auto &mm = nterp::kNterpOpMeta[sp];
+                const auto &mm = nterp::kNterpOpMeta[sp];
+                const bool is_reader = (std::string_view(mm.name).find("LOAD") != std::string_view::npos) ||
+                                       (std::string_view(mm.name).find("RETURN") != std::string_view::npos);
+                // Keep LOAD/ATOM_RETURN destinations in r12..r15 separate from STORE/ATOM
+                // payload registers r8..r11 so 4x2x1 threads never race on returned values.
+                const uint8_t sr_reg = is_reader ? static_cast<uint8_t>(12u + (rng() % 4u))
+                                                 : static_cast<uint8_t>(8u + (rng() % 4u));
+                if (synth_spec_word(sp, a, sr_reg, ptr_regs, rng, 0u, false, w)) {
                     if (mm.imm_pos != 255u && mm.imm_w > 0u && mm.imm_w < 64u) {
                         const uint64_t im = ((1ULL << mm.imm_w) - 1ULL) << mm.imm_pos;
                         if (((mm.mask | mm.reserved_one | mm.reserved_zero) & im) == 0ULL) {
@@ -726,6 +740,11 @@ FuzzCase synth_a3_mem_bda_atomic(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
                         }
                     }
                     fc.valhall_words.push_back(w);
+                    uint64_t bw = 0;
+                    if (i + 1u < num_insns && !bar_specs.empty() &&
+                        synth_spec_word(bar_specs[0], a, 0, {0}, rng, 0u, false, bw)) {
+                        fc.valhall_words.push_back(bw);
+                    }
                 }
             }
         }
@@ -814,6 +833,18 @@ FuzzCase synth_a5_graphics_stage(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
                (static_cast<uint64_t>(dst & 0x3Fu) << 40) |
                (static_cast<uint64_t>(s1) << 8) | static_cast<uint64_t>(s0);
     };
+    auto enc_v11_blend = [](uint8_t sr_reg, uint8_t rt, uint8_t flow) -> uint64_t {
+        return (static_cast<uint64_t>(flow & 0xFu) << 59) |
+               0x007f400030000000ULL |
+               (static_cast<uint64_t>(sr_reg & 0x3Fu) << 40) |
+               (4ULL << 33) | (0x3CULL << 16) |
+               (static_cast<uint64_t>(rt & 7u) << 8);
+    };
+    auto enc_v11_zs_emit = [](uint8_t z_src_reg, uint8_t flow) -> uint64_t {
+        return (static_cast<uint64_t>(flow & 0xFu) << 59) |
+               0x007e800200000000ULL |
+               (1ULL << 24) | static_cast<uint64_t>(z_src_reg);
+    };
 
     const uint32_t sub = static_cast<uint32_t>(seed_id % 3u);
     if (sub == 0u && execute_lockstep) {
@@ -850,16 +881,23 @@ FuzzCase synth_a5_graphics_stage(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
             fc.secondary_words.push_back(enc_v11_fadd_f32(ch, ch, 0x81u, 0u));
             fc.secondary_words.push_back(enc_v11_tile_op(true, 0u, 0x80u, 15u));
         } else if (gfx_variant == 1u) {
-            // Paired FS + chained programmable BLEND epilogue.
+            // Paired FS + chained programmable BLEND ALU epilogue:
+            //   FS loads tile r0..r3, adds u1 to r[ch], and hands off via BLEND to rt0;
+            //   Blend shader modifies r[(ch+1)%3] with FADD.f32 u2 and commits via ST_TILE.
+            const uint8_t ch2 = static_cast<uint8_t>((ch + 1u) % 3u);
             fc.secondary_words.push_back(enc_v11_tile_op(false, 0u, 0x80u, 0u));
             fc.secondary_words.push_back(enc_v11_fadd_f32(ch, ch, 0x81u, 0u));
-            fc.secondary_words.push_back(enc_v11_tile_op(true, 0u, 0x80u, 15u));
-            fc.blend_words.push_back(kNopEnd);
+            fc.secondary_words.push_back(enc_v11_blend(0u, 0u, 15u));
+            fc.blend_words.push_back(enc_v11_fadd_f32(ch2, ch2, 0x82u, 0u));
+            fc.blend_words.push_back(enc_v11_tile_op(true, 0u, 0x80u, 15u));
         } else {
-            // Paired FS with D32_SFLOAT depth attachment enabled + color tile write.
+            // Paired FS with D32_SFLOAT depth attachment + real ZS_EMIT (emit_z=1) writing
+            // gl_FragDepth = u2 (0.5f, distinct from clear_depth=1.0f and vertex z=0.25f).
             fc.enable_depth_attachment = true;
             fc.secondary_words.push_back(enc_v11_tile_op(false, 0u, 0x80u, 0u));
             fc.secondary_words.push_back(enc_v11_fadd_f32(ch, ch, 0x81u, 0u));
+            fc.secondary_words.push_back(enc_mov_i32(4u, 0x82u, 0u));
+            fc.secondary_words.push_back(enc_v11_zs_emit(4u, 0u));
             fc.secondary_words.push_back(enc_v11_tile_op(true, 0u, 0x80u, 15u));
         }
         return fc;

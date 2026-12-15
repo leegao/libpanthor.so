@@ -658,6 +658,9 @@ struct OracleV2s::Impl {
         regs[32] = std::max<uint32_t>(1u, fc.wg_count[0]);
         regs[33] = std::max<uint32_t>(1u, fc.wg_count[1]);
         regs[34] = std::max<uint32_t>(1u, fc.wg_count[2]);
+        regs[36] = std::max<uint32_t>(1u, fc.wg_size[0]);
+        regs[37] = std::max<uint32_t>(1u, fc.wg_size[1]);
+        regs[38] = std::max<uint32_t>(1u, fc.wg_size[2]);
         regs[40] = static_cast<uint32_t>(spd_va & 0xFFFFFFFFu);
         regs[41] = static_cast<uint32_t>(spd_va >> 32);
         regs[44] = static_cast<uint32_t>(fau_va & 0xFFFFFFFFu);
@@ -750,14 +753,17 @@ struct OracleV2s::Impl {
                 };
 
                 const bool presence_match = (vk_faults.empty() == nterp_faults.empty());
-                bool va_and_kind_match = false;
+                const bool count_match = (vk_faults.size() == nterp_faults.size());
+                bool va_kind_access_match = false;
                 if (presence_match && !vk_faults.empty()) {
                     const uint64_t vk_va = vk_faults[0].fault_va & 0x0000FFFFFFFFFFFFULL;
                     const uint64_t nt_va = nterp_faults[0].fault_va & 0x0000FFFFFFFFFFFFULL;
-                    va_and_kind_match = (vk_va == nt_va) && (vk_faults[0].kind == nterp_faults[0].kind);
+                    va_kind_access_match = (vk_va == nt_va) &&
+                                           (vk_faults[0].kind == nterp_faults[0].kind) &&
+                                           (vk_faults[0].access == nterp_faults[0].access);
                 }
 
-                if (!presence_match || !va_and_kind_match) {
+                if (!presence_match || !count_match || !va_kind_access_match) {
                     out_detail = "BDA fault mismatch: vulkan=[" + fmt_fault(vk_faults) +
                                  "] nterp=[" + fmt_fault(nterp_faults) + "]";
                     return OracleStatus::DiffMismatch;
@@ -920,9 +926,22 @@ struct OracleV2s::Impl {
                 }
             }
         }
+        uint32_t modified_depth_pixels = 0u;
+        if (fc.enable_depth_attachment) {
+            std::vector<float> out_ds(kW * kH, 1.0f);
+            if (vulkend_mem_read(mem, 0u, ds_va, out_ds.data(), out_ds.size() * sizeof(float),
+                                 VULKEND_ACCESS_READ)
+                    .ok) {
+                for (uint32_t p = 0; p < kW * kH; ++p) {
+                    if (out_ds[p] != 1.0f) ++modified_depth_pixels;
+                }
+            }
+        }
         out_detail = "gfx_lockstep_ok modified_pixels=" + std::to_string(modified_pixels) +
                      (fc.blend_words.empty() ? "" : " blend=1") +
-                     (fc.enable_depth_attachment ? " depth=D32F" : "");
+                     (fc.enable_depth_attachment
+                          ? (" depth=D32F modified_depth_pixels=" + std::to_string(modified_depth_pixels))
+                          : "");
         return OracleStatus::Ok;
     }
 

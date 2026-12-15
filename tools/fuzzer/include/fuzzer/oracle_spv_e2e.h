@@ -54,6 +54,7 @@ struct SpvE2eResult {
     uint8_t v2s_byte = 0;
     uint8_t nterp_byte = 0;
     std::string detail;
+    std::string tap_dir;  // Isolated per-case PANTHOR_FUZZ_TAP_DIR (populated on failure)
 };
 
 /**

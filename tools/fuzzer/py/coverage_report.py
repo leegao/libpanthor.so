@@ -104,17 +104,17 @@ def load_exact_spec_dw(fuzzer_bin: Path, corpus_path: Path) -> tuple[dict[int, s
     return spec_dws, spec_dw_counts, spec_dw_width
 
 
-def extract_dw_presence(entries: list, fuzzer_bin: Path | None = None, corpus_path: Path | None = None) -> dict[int, set[int]]:
-    """Extracts observed per-instruction dest_width values per covered spec_id.
+def extract_dw_presence(entries: list, fuzzer_bin: Path | None = None, corpus_path: Path | None = None) -> tuple[dict[int, set[int]], dict[int, int]]:
+    """Extracts observed per-instruction dest_width values and per-spec dw bit-widths.
 
     Prefers exact nterp_decode + kNterpOpMeta[spec_id].dest_width_pos via
     panthor_fuzzer --mode=dump-spec-dw; falls back to bitmap scan only if the
     fuzzer binary is unavailable.
     """
     if fuzzer_bin is not None and corpus_path is not None:
-        exact_dws, _, _ = load_exact_spec_dw(fuzzer_bin, corpus_path)
-        if exact_dws:
-            return exact_dws
+        exact_dws, _, spec_dw_width = load_exact_spec_dw(fuzzer_bin, corpus_path)
+        if exact_dws or spec_dw_width:
+            return exact_dws, spec_dw_width
     spec_dws: dict[int, set[int]] = {}
     for e in entries:
         raw = e["valhall_raw"]
@@ -126,7 +126,7 @@ def extract_dw_presence(entries: list, fuzzer_bin: Path | None = None, corpus_pa
         for spec_id in range(639):
             if (bm[spec_id >> 3] >> (spec_id & 7)) & 1:
                 spec_dws.setdefault(spec_id, set()).update(dws_in_shader)
-    return spec_dws
+    return spec_dws, {}
 
 
 def render_html_heatmap(report: dict, spec_hits: Counter, spec_names: dict, spec_dws: dict) -> str:
@@ -170,7 +170,7 @@ h1 {{ margin-bottom: 4px; }}
 <div class="meta">
   Shaders: <b>{report['total_shaders']}</b> |
   Covered specs: <b>{report['covered_specs']} / 639 ({report['coverage_pct']}%)</b> |
-  Zero-hit (spec, dw) pairs: <b>{report['zero_hit_spec_dw_count']} / {639 * 4}</b>
+  Zero-hit reachable (spec, dw) pairs: <b>{report['zero_hit_spec_dw_count']} / {report['total_reachable_spec_dw']}</b>
 </div>
 <div class="grid">
 {"".join(cells)}
@@ -209,15 +209,20 @@ def main() -> int:
             if (bm[spec_id >> 3] >> (spec_id & 7)) & 1:
                 spec_hits[spec_id] += 1
 
-    spec_dws = extract_dw_presence(entries, fuzzer_bin=fuzzer_bin, corpus_path=corpus_path)
+    spec_dws, spec_dw_width = extract_dw_presence(entries, fuzzer_bin=fuzzer_bin, corpus_path=corpus_path)
     zero_hit_spec_dw = []
+    total_reachable_spec_dw = 0
     for sid in range(639):
+        dw_w = spec_dw_width.get(sid, 2 if not spec_dw_width else 0)
+        n_dw = 1 << dw_w
+        total_reachable_spec_dw += n_dw
         seen_dw = spec_dws.get(sid, set())
-        missing_dws = [d for d in range(4) if d not in seen_dw]
+        missing_dws = [d for d in range(n_dw) if d not in seen_dw]
         if missing_dws:
             zero_hit_spec_dw.append({
                 "id": sid,
                 "name": spec_names.get(sid, f"spec_{sid}"),
+                "dw_width": dw_w,
                 "missing_dw": missing_dws,
             })
     zero_hit_pair_count = sum(len(x["missing_dw"]) for x in zero_hit_spec_dw)
@@ -240,6 +245,7 @@ def main() -> int:
         "total_specs": 639,
         "coverage_pct": round(100.0 * covered / 639.0, 2),
         "zero_hit_spec_dw_count": zero_hit_pair_count,
+        "total_reachable_spec_dw": total_reachable_spec_dw,
         "zero_hit_spec_dw_sample": zero_hit_spec_dw[:50],
         "by_compiler": dict(by_compiler),
         "by_stage": dict(by_stage),
@@ -257,7 +263,7 @@ def main() -> int:
         "",
         f"- **Total deduplicated shaders:** {len(entries)}",
         f"- **Valhall spec coverage:** **{covered} / 639 ({report['coverage_pct']}%)**",
-        f"- **Zero-hit `(spec_id, dw)` pairs:** {zero_hit_pair_count} / {639 * 4}",
+        f"- **Zero-hit reachable `(spec_id, dw)` pairs:** {zero_hit_pair_count} / {total_reachable_spec_dw}",
         f"- **By compiler:** {dict(by_compiler)}",
         f"- **By stage:** {dict(by_stage)}",
         f"- **By arch:** {dict(by_arch)}",
@@ -291,7 +297,7 @@ def main() -> int:
         )
 
     print(f"Coverage: {covered}/639 ({report['coverage_pct']}%) across {len(entries)} shaders, "
-          f"zero_hit_spec_dw={zero_hit_pair_count}/{639 * 4} "
+          f"zero_hit_spec_dw={zero_hit_pair_count}/{total_reachable_spec_dw} "
           f"(compilers={dict(by_compiler)}, stages={dict(by_stage)})")
     return 0
 

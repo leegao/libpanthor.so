@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -281,8 +282,13 @@ int main(int argc, char **argv) {
                 all_match = false;
                 if (triage.record_spv_e2e(
                         spv_path, fs_spv_path, guest_icd_name(icd),
-                        e2e_verdict_name(res.verdict), res.nterp_replayed, res.detail, ubo_tex)) {
+                        e2e_verdict_name(res.verdict), res.nterp_replayed, res.detail, ubo_tex,
+                        res.tap_dir)) {
                     std::printf(" triage_buckets=%zu", triage.unique_buckets());
+                }
+                if (!res.tap_dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(res.tap_dir, ec);
                 }
             }
             std::printf("\n");
@@ -291,6 +297,43 @@ int main(int argc, char **argv) {
     }
 
     if (timeout_ms == 0) timeout_ms = 2000;
+
+    if (mode == "merge") {
+        if (corpus_path.empty() || out_path.empty()) {
+            std::fprintf(stderr, "error: --mode=merge requires --corpus=a.nvh2,b.nvh2,... and --out=merged.nvh2\n");
+            return 2;
+        }
+        CorpusDb db;
+        size_t start = 0;
+        size_t files_loaded = 0;
+        while (start < corpus_path.size()) {
+            size_t comma = corpus_path.find(',', start);
+            std::string part = (comma == std::string::npos)
+                                   ? corpus_path.substr(start)
+                                   : corpus_path.substr(start, comma - start);
+            if (!part.empty()) {
+                if (!db.load_nvh2(part)) {
+                    std::fprintf(stderr, "error: failed to load %s\n", part.c_str());
+                    return 2;
+                }
+                ++files_loaded;
+            }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        if (!db.save_nvh2(out_path)) {
+            std::fprintf(stderr, "error: failed to save %s\n", out_path.c_str());
+            return 2;
+        }
+        size_t with_ssbo = 0, with_sec = 0;
+        for (const auto &e : db.entries()) {
+            if (!e.exec_snapshot.ssbos.empty()) ++with_ssbo;
+            if (!e.secondary_bytes.empty()) ++with_sec;
+        }
+        std::printf("Merged %zu files -> %zu unique shaders (%u/639 specs, with_ssbo=%zu, with_sec=%zu) into %s\n",
+                    files_loaded, db.size(), popcount_spec_bitmap(db.merged_spec_bitmap()), with_ssbo, with_sec, out_path.c_str());
+        return 0;
+    }
 
     if (mode == "dump-spec-names") {
         for (uint32_t id = 0; id < nterp::kNterpTotalSpecs; ++id) {

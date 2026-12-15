@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <poll.h>
 #include <signal.h>
@@ -24,6 +25,12 @@ std::atomic<uint64_t> g_run_seq{0};
 bool file_exists(const std::string &p) {
     struct stat st{};
     return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+void remove_dir_quiet(const std::string &path) {
+    if (path.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
 }
 
 void ensure_dir(const std::string &path) {
@@ -330,15 +337,27 @@ SpvE2eResult OracleSpvE2e::run_compute(const std::string &spv_path,
     }
 
     // 2. Guest ICD -> panthor_emu/kbase_emu -> valhall2spirv -> Host Vulkan.
+    // Use an isolated per-case tap directory when PANTHOR_FUZZ_TAP_DIR is not
+    // explicitly set by the caller (e.g., corpus harvesting), so concurrent
+    // Lane C runs capture race-free Valhall/SPV artifacts on failure.
+    const bool caller_tap = (std::getenv("PANTHOR_FUZZ_TAP_DIR") != nullptr &&
+                             std::getenv("PANTHOR_FUZZ_TAP_DIR")[0] != '\0');
+    const std::string case_tap_dir = caller_tap ? std::string() : (prefix + "_tap");
+    if (!case_tap_dir.empty()) ensure_dir(case_tap_dir);
+
     std::vector<std::pair<std::string, std::string>> guest_env;
     std::vector<std::string> guest_unset;
     build_guest_env(icd, "valhall2spirv", guest_env, guest_unset);
+    if (!case_tap_dir.empty()) {
+        guest_env.emplace_back("PANTHOR_FUZZ_TAP_DIR", case_tap_dir);
+    }
 
     SubprocResult v_res = run_harness(harness, make_args(spv_path, v2s_bin), guest_env, guest_unset);
     out.v2s_rc = v_res.exit_code;
     if (v_res.timed_out) {
         out.verdict = E2eVerdict::Timeout;
         out.detail = std::string(guest_icd_name(icd)) + " (valhall2spirv) timed out";
+        out.tap_dir = case_tap_dir;
         ::unlink(direct_bin.c_str());
         ::unlink(v2s_bin.c_str());
         return out;
@@ -348,6 +367,7 @@ SpvE2eResult OracleSpvE2e::run_compute(const std::string &spv_path,
         out.crash_signal = v_res.signal_num;
         out.detail = std::string(guest_icd_name(icd)) + " (valhall2spirv) crashed with signal " +
                      std::to_string(v_res.signal_num);
+        out.tap_dir = case_tap_dir;
         ::unlink(direct_bin.c_str());
         ::unlink(v2s_bin.c_str());
         return out;
@@ -357,6 +377,7 @@ SpvE2eResult OracleSpvE2e::run_compute(const std::string &spv_path,
         out.verdict = E2eVerdict::GuestExecError;
         out.detail = std::string(guest_icd_name(icd)) + " (valhall2spirv) failed (rc=" +
                      std::to_string(v_res.exit_code) + "): " + v_res.stderr_tail;
+        out.tap_dir = case_tap_dir;
         ::unlink(direct_bin.c_str());
         ::unlink(v2s_bin.c_str());
         return out;
@@ -365,10 +386,12 @@ SpvE2eResult OracleSpvE2e::run_compute(const std::string &spv_path,
     size_t diff_off = 0;
     if (buffers_equal(direct_bytes, v2s_bytes, 0, diff_off)) {
         out.verdict = E2eVerdict::Match;
+        remove_dir_quiet(case_tap_dir);
         ::unlink(direct_bin.c_str());
         ::unlink(v2s_bin.c_str());
         return out;
     }
+    out.tap_dir = case_tap_dir;
 
     // 3. Automatic 3-way replay on PANTHOR_EXEC_BACKEND=nterp to isolate root cause.
     out.nterp_replayed = true;
@@ -472,15 +495,24 @@ SpvE2eResult OracleSpvE2e::run_graphics(const std::string &vs_spv_path,
         return out;
     }
 
+    const bool caller_tap = (std::getenv("PANTHOR_FUZZ_TAP_DIR") != nullptr &&
+                             std::getenv("PANTHOR_FUZZ_TAP_DIR")[0] != '\0');
+    const std::string case_tap_dir = caller_tap ? std::string() : (prefix + "_tap");
+    if (!case_tap_dir.empty()) ensure_dir(case_tap_dir);
+
     std::vector<std::pair<std::string, std::string>> guest_env;
     std::vector<std::string> guest_unset;
     build_guest_env(icd, "valhall2spirv", guest_env, guest_unset);
+    if (!case_tap_dir.empty()) {
+        guest_env.emplace_back("PANTHOR_FUZZ_TAP_DIR", case_tap_dir);
+    }
 
     SubprocResult v_res = run_harness(harness, make_args(v2s_bin), guest_env, guest_unset);
     out.v2s_rc = v_res.exit_code;
     std::vector<uint8_t> v2s_bytes;
     if (v_res.timed_out) {
         out.verdict = E2eVerdict::Timeout;
+        out.tap_dir = case_tap_dir;
         ::unlink(direct_bin.c_str());
         ::unlink(v2s_bin.c_str());
         return out;
@@ -488,6 +520,7 @@ SpvE2eResult OracleSpvE2e::run_graphics(const std::string &vs_spv_path,
     if (v_res.signal_num != 0) {
         out.verdict = E2eVerdict::Crash;
         out.crash_signal = v_res.signal_num;
+        out.tap_dir = case_tap_dir;
         ::unlink(direct_bin.c_str());
         ::unlink(v2s_bin.c_str());
         return out;
@@ -495,6 +528,7 @@ SpvE2eResult OracleSpvE2e::run_graphics(const std::string &vs_spv_path,
     if (v_res.exit_code != 0 || !read_bytes(v2s_bin, v2s_bytes)) {
         out.verdict = E2eVerdict::GuestExecError;
         out.detail = v_res.stderr_tail;
+        out.tap_dir = case_tap_dir;
         ::unlink(direct_bin.c_str());
         ::unlink(v2s_bin.c_str());
         return out;
@@ -503,10 +537,12 @@ SpvE2eResult OracleSpvE2e::run_graphics(const std::string &vs_spv_path,
     size_t diff_off = 0;
     if (buffers_equal(direct_bytes, v2s_bytes, cfg_.pixel_tolerance, diff_off)) {
         out.verdict = E2eVerdict::Match;
+        remove_dir_quiet(case_tap_dir);
         ::unlink(direct_bin.c_str());
         ::unlink(v2s_bin.c_str());
         return out;
     }
+    out.tap_dir = case_tap_dir;
 
     out.nterp_replayed = true;
     out.first_diff_offset = diff_off;

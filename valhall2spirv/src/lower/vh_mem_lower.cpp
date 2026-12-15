@@ -343,7 +343,7 @@ void VhMemLower::declare_descriptors_and_builtins(std::vector<SpvId> &out_interf
 void VhMemLower::emit_bda_translate_helper() {
     if (!scan_.uses_bda || fn_bda_translate_.valid()) return;
 
-    const SpvTypeId params[2] = {t_u64_, t_u32_};
+    const SpvTypeId params[3] = {t_u64_, t_u32_, t_u32_};
     const SpvTypeId t_fn = mod_.type_function(t_u64_, params);
     const SpvTypeId t_ptr_fn_u32 = mod_.type_pointer(spv::StorageClass::Function, t_u32_);
     const SpvTypeId t_ptr_fn_u64 = mod_.type_pointer(spv::StorageClass::Function, t_u64_);
@@ -351,11 +351,13 @@ void VhMemLower::emit_bda_translate_helper() {
     fn_bda_translate_ = mod_.emit_function(t_u64_, spv::FunctionControlMask::None, t_fn.as_id());
     const SpvId p_guest_va = mod_.emit_function_parameter(t_u64_);
     const SpvId p_fault_pc = mod_.emit_function_parameter(t_u32_);
+    const SpvId p_fault_access = mod_.emit_function_parameter(t_u32_);
 
     if (debug_symbols_) {
         mod_.debug_name(fn_bda_translate_, "fn_bda_translate");
         mod_.debug_name(p_guest_va, "guest_va");
         mod_.debug_name(p_fault_pc, "fault_pc");
+        mod_.debug_name(p_fault_access, "fault_access");
     }
 
     const SpvId c0_u32 = mod_.const_u32(0u);
@@ -363,6 +365,7 @@ void VhMemLower::emit_bda_translate_helper() {
     const SpvId c2_u32 = mod_.const_u32(2u);
     const SpvId c3_u32 = mod_.const_u32(3u);
     const SpvId c4_u32 = mod_.const_u32(4u);
+    const SpvId c5_u32 = mod_.const_u32(5u);
     const SpvId c_slots = mod_.const_u32(kBdaHashSlots);
     const SpvId c_mask = mod_.const_u32(kBdaHashMask);
     const SpvId c0_u64 = mod_.const_u64(0ULL);
@@ -470,6 +473,7 @@ void VhMemLower::emit_bda_translate_helper() {
     const SpvId fb2_idxs[2] = {c0_u32, c2_u32};
     const SpvId fb3_idxs[2] = {c0_u32, c3_u32};
     const SpvId fb4_idxs[2] = {c0_u32, c4_u32};
+    const SpvId fb5_idxs[2] = {c0_u32, c5_u32};
     const SpvId va_lo = mod_.emit_u_convert(t_u32_, p_guest_va);
     const SpvId va_hi = mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, p_guest_va, c_32_u64));
     mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb1_idxs),
@@ -477,6 +481,7 @@ void VhMemLower::emit_bda_translate_helper() {
     mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb2_idxs), va_lo);
     mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb3_idxs), va_hi);
     mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb4_idxs), p_fault_pc);
+    mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb5_idxs), p_fault_access);
     mod_.emit_branch(lbl_fault_done.as_id());
 
     mod_.emit_label_id(lbl_fault_done);
@@ -550,8 +555,8 @@ SpvId VhMemLower::read_base_va64(VhLowerCtx &ctx, const VhInsn &insn) {
     return mod_.emit_bitwise_or(t_u64_, lo64, hi64);
 }
 
-SpvId VhMemLower::call_bda_translate(SpvId guest_va_u64, uint32_t pc_bytes) {
-    const SpvId args[2] = {guest_va_u64, mod_.const_u32(pc_bytes)};
+SpvId VhMemLower::call_bda_translate(SpvId guest_va_u64, uint32_t pc_bytes, uint32_t fault_access) {
+    const SpvId args[3] = {guest_va_u64, mod_.const_u32(pc_bytes), mod_.const_u32(fault_access)};
     return mod_.emit_function_call(t_u64_, fn_bda_translate_, args);
 }
 
@@ -759,7 +764,7 @@ bool VhMemLower::lower_load(VhLowerCtx &ctx, const VhInsn &insn,
         guest_va = mod_.emit_i_add(t_u64_, guest_va, mod_.const_u64(sext_off));
     }
 
-    const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u);
+    const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 
     const SpvLabelId lbl_mapped = mod_.alloc_label_id();
@@ -900,7 +905,7 @@ bool VhMemLower::lower_store(VhLowerCtx &ctx, const VhInsn &insn,
         guest_va = mod_.emit_i_add(t_u64_, guest_va, mod_.const_u64(sext_off));
     }
 
-    const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u);
+    const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessWrite);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 
     const SpvLabelId lbl_mapped = mod_.alloc_label_id();
@@ -1008,7 +1013,7 @@ bool VhMemLower::lower_atomic(VhLowerCtx &ctx, const VhInsn &insn,
                             (rule.op_flags & 1u) != 0u);
     const uint8_t ret_reg = (rule.op == VH_LOP_ATOM1) ? sr_in : sr_out;
 
-    const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u);
+    const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 
     const SpvLabelId lbl_mapped = mod_.alloc_label_id();

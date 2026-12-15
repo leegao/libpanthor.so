@@ -132,10 +132,12 @@ private:
     static constexpr uint64_t kBdaHashMult = 0x9E3779B97F4A7C15ULL;
     static constexpr uint64_t kGuestVaMask = 0x0000FFFFFFFFFFFFULL;
     static constexpr uint32_t kFaultTypeTranslation = 1u;
+    static constexpr uint32_t kFaultAccessRead = 1u;
+    static constexpr uint32_t kFaultAccessWrite = 2u;
 
     SpvId load_gid_x();
     SpvId read_base_va64(VhLowerCtx &ctx, const VhInsn &insn);
-    SpvId call_bda_translate(SpvId guest_va_u64, uint32_t pc_bytes);
+    SpvId call_bda_translate(SpvId guest_va_u64, uint32_t pc_bytes, uint32_t fault_access);
 
     bool lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn);
     bool lower_load(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
