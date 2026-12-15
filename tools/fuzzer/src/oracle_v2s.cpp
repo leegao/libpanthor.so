@@ -826,11 +826,51 @@ struct OracleV2s::Impl {
         }
         (void)vulkend_mem_write(mem, 0u, rt_va, init_rt.data(), init_rt.size());
 
-        const uint64_t vs_hash = vulkend_hash_code(fc.valhall_words.data(),
-                                                   fc.valhall_words.size() * sizeof(uint64_t));
+        // NterpVulkendAdapter::execute_graphics_pass() is a fullscreen fragment-pass
+        // reference that rasterizes every pixel in [0..kW)x[0..kH) without running vs_code.
+        // For Lane B corpus/mutated VS+FS pairs (whose real or mutated VS may emit a
+        // degenerate or offscreen triangle in Lavapipe), fc.valhall_words has already
+        // been translated and spirv-val checked by run_case(); pair the translated FS
+        // with the canonical pass-through fullscreen VS so Lavapipe and nterp rasterize
+        // identical fullscreen coverage.
+        std::vector<uint64_t> eff_vs_words;
+        std::vector<uint32_t> eff_vs_spv;
+        const uint64_t *vs_code_ptr = fc.valhall_words.data();
+        size_t vs_code_cnt = fc.valhall_words.size();
+        const uint32_t *vs_spv_ptr = vs_spv.data();
+        size_t vs_spv_cnt = vs_spv.size();
+        if (fc.lane == FuzzLane::LaneB_CorpusMut) {
+            auto enc_ld_attr_v4 = [](uint8_t sr_reg, uint32_t attr_idx, uint8_t flow) -> uint64_t {
+                return (static_cast<uint64_t>(flow & 0xFu) << 59) |
+                       (6ULL << 52) | (6ULL << 48) | (2ULL << 46) |
+                       (static_cast<uint64_t>(sr_reg & 0x3Fu) << 40) |
+                       (4ULL << 33) | (3ULL << 28) | (2ULL << 24) |
+                       (static_cast<uint64_t>(attr_idx & 0xFu) << 20) |
+                       (0xC0ULL << 8) | 0xC0ULL;
+            };
+            eff_vs_words = {
+                enc_ld_attr_v4(0u, 0u, 0u),
+                enc_ld_attr_v4(4u, 1u, 15u),
+            };
+            v2s::VhCfgTranslateOptions pv_opts{};
+            pv_opts.gpu_arch = fc.gpu_arch;
+            pv_opts.stage = v2s::VhShaderStage::Vertex;
+            pv_opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+            pv_opts.validate_spirv = false;
+            if (v2s::vh_translate_shader_cfg(eff_vs_words.data(), eff_vs_words.size(),
+                                             pv_opts, eff_vs_spv, nullptr, nullptr) ==
+                v2s::VhCfgStatus::Ok) {
+                vs_code_ptr = eff_vs_words.data();
+                vs_code_cnt = eff_vs_words.size();
+                vs_spv_ptr = eff_vs_spv.data();
+                vs_spv_cnt = eff_vs_spv.size();
+            }
+        }
+
+        const uint64_t vs_hash = vulkend_hash_code(vs_code_ptr, vs_code_cnt * sizeof(uint64_t));
         const uint64_t fs_hash = vulkend_hash_code(fc.secondary_words.data(),
                                                    fc.secondary_words.size() * sizeof(uint64_t));
-        if (vulkend_register_spirv_override(vulkend_dev, vs_hash, vs_spv.data(), vs_spv.size()) != 0 ||
+        if (vulkend_register_spirv_override(vulkend_dev, vs_hash, vs_spv_ptr, vs_spv_cnt) != 0 ||
             vulkend_register_spirv_override(vulkend_dev, fs_hash, fs_spv.data(), fs_spv.size()) != 0) {
             out_detail = "vulkend_register_spirv_override(gfx) failed";
             return OracleStatus::ExecError;
@@ -882,8 +922,8 @@ struct OracleV2s::Impl {
             pass.ds.depth_write_enable = true;
             pass.ds.depth_compare_op = VK_COMPARE_OP_LESS_OR_EQUAL;
         }
-        pass.vs_code = reinterpret_cast<const uint8_t *>(fc.valhall_words.data());
-        pass.vs_code_bytes = fc.valhall_words.size() * sizeof(uint64_t);
+        pass.vs_code = reinterpret_cast<const uint8_t *>(vs_code_ptr);
+        pass.vs_code_bytes = vs_code_cnt * sizeof(uint64_t);
         pass.vs_code_hash = vs_hash;
         pass.fs_code = reinterpret_cast<const uint8_t *>(fc.secondary_words.data());
         pass.fs_code_bytes = fc.secondary_words.size() * sizeof(uint64_t);
@@ -1188,6 +1228,22 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
             res.diff_reg = r;
             res.nterp_val = nterp_regs[r];
             res.vulkend_val = vk_regs[r];
+            uint32_t matched_spec = 0u;
+            uint32_t matched_pc = 0u;
+            uint32_t first_spec = 0u;
+            for (size_t wi = 0; wi < fc.valhall_words.size(); ++wi) {
+                nterp::NterpInsn insn{};
+                if (nterp::nterp_decode(fc.valhall_words[wi], fc.gpu_arch, &insn) ==
+                    nterp::NTERP_FAULT_NONE) {
+                    if (first_spec == 0u) first_spec = insn.opcode;
+                    if (insn.dst == r) {
+                        matched_spec = insn.opcode;
+                        matched_pc = static_cast<uint32_t>(wi * 8u);
+                    }
+                }
+            }
+            res.failing_opcode = (matched_spec != 0u) ? matched_spec : first_spec;
+            res.failing_pc = matched_pc;
             res.detail = "register mismatch";
             return res;
         }

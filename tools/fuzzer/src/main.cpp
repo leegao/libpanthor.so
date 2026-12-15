@@ -69,6 +69,7 @@ void print_usage(const char *argv0) {
                  "  --json-report=PATH   Optional JSON summary output path\n"
                  "  --input=PATH         Raw Valhall binary (for --mode=replay-single)\n"
                  "  --state=PATH         Initial 64xu32 register binary (for --mode=replay-single)\n"
+                 "  --secondary=PATH     Optional secondary Valhall binary (FS for paired graphics replay)\n"
                  "  --spv=PATH           Compute or Vertex SPIR-V path (for --mode=spv-e2e)\n"
                  "  --fs=PATH            Fragment SPIR-V path (for graphics --mode=spv-e2e)\n"
                  "  --ref-spv=PATH       Optional metamorphic reference S0 SPIR-V (for --mode=spv-e2e)\n"
@@ -150,6 +151,7 @@ int main(int argc, char **argv) {
     std::string json_report_path;
     std::string input_path;
     std::string state_path;
+    std::string secondary_path;
     std::string spv_path;
     std::string fs_spv_path;
     std::string ref_spv_path;
@@ -204,6 +206,8 @@ int main(int argc, char **argv) {
             input_path = arg.substr(8);
         } else if (starts("--state=")) {
             state_path = arg.substr(8);
+        } else if (starts("--secondary=")) {
+            secondary_path = arg.substr(12);
         } else if (starts("--spv=")) {
             spv_path = arg.substr(6);
         } else if (starts("--fs=")) {
@@ -507,6 +511,19 @@ int main(int argc, char **argv) {
             std::vector<uint8_t> st;
             if (read_file_bytes(state_path, st) && st.size() >= fc.initial_regs.size() * 4) {
                 std::memcpy(fc.initial_regs.data(), st.data(), fc.initial_regs.size() * 4);
+            }
+        }
+        if (!secondary_path.empty()) {
+            std::vector<uint8_t> sec_raw;
+            if (!read_file_bytes(secondary_path, sec_raw) || (sec_raw.size() % 8) != 0 || sec_raw.empty()) {
+                std::fprintf(stderr, "Failed to read valid secondary Valhall binary: %s\n",
+                             secondary_path.c_str());
+                return 1;
+            }
+            fc.secondary_words.resize(sec_raw.size() / 8);
+            std::memcpy(fc.secondary_words.data(), sec_raw.data(), sec_raw.size());
+            if (fc.stage == ShaderStage::Vertex && execute_lockstep) {
+                fc.exec_path = V2sExecPath::VulkendGraphics;
             }
         }
         OracleV2s v2s;

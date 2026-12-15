@@ -185,5 +185,14 @@ int main() {
     }
 
     std::printf("[PASS] test_nterp_softfloat_alu: FMIN/FMAX, clamps, RSCALE, FREXPE/M, LDEXP, FRCP/FRSQ FTZ, SWAR, shifts, IDPADD, MUX, MKVEC, Valhall sRGB chain\n");
+    
+    // Checkpoint v84: FRSQ.f32 float 1.0f/sqrtf(f) bit-exact parity check (0x703cf6eb -> 0x2714fbeb)
+    {
+        const uint32_t got = sf32_frsq(0x703cf6ebu);
+        if (got != 0x2714fbebu) {
+            std::fprintf(stderr, "FAIL v84 sf32_frsq(0x703cf6eb) = 0x%08x, want 0x2714fbeb\n", got);
+            return 1;
+        }
+    }
     return 0;
 }

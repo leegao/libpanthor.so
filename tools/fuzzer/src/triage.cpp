@@ -246,7 +246,11 @@ bool TriageStore::write_bundle(const std::string &dir,
                << "--arch=" << static_cast<unsigned>(fc.gpu_arch) << " "
                << "--stage=" << shader_stage_name(fc.stage) << " "
                << "--input=\"$DIR/guest_valhall.bin\" "
-               << "--state=\"$DIR/initial_state.bin\"\n";
+               << "--state=\"$DIR/initial_state.bin\"";
+            if (!fc.secondary_words.empty()) {
+                os << " --secondary=\"$DIR/secondary.bin\"";
+            }
+            os << "\n";
         }
         os.close();
         ::chmod(repro_path.c_str(), 0755);

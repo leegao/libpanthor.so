@@ -307,5 +307,73 @@ int main() {
         std::printf("[PASS] CorpusDb upgrade-on-collision prefers richer SSBO snapshot entry\n");
     }
 
-    return 0;
+    
+    // Checkpoint v84 regression: FADD_RSCALE.f32 (src0 + src2, src1=0xd0, scale=src3),
+    // FABS.v2f16 / FNEG.v2f16 sNaN preservation, FMA.v2f16 fused rounding, FRSQ.f32 accuracy.
+    {
+        OracleNterp nterp_v84;
+        OracleV2s v2s_v84;
+        std::string init_err;
+        if (v2s_v84.init(init_err)) {
+            auto run_exact = [&](const char *label, uint8_t arch, uint64_t word,
+                                 const std::array<uint32_t, 64> &init_r,
+                                 const std::vector<uint32_t> &fau,
+                                 uint32_t check_reg, uint32_t want_val) {
+                FuzzCase fc{};
+                fc.seed_id = 84000u;
+                fc.lane = FuzzLane::LaneA_IsaSynth;
+                fc.gpu_arch = arch;
+                fc.stage = ShaderStage::Compute;
+                fc.compare_mode = CompareMode::ExactBits;
+                fc.validate_spirv = true;
+                fc.execute_lockstep = true;
+                fc.valhall_words = {word | (15ULL << 59)};
+                fc.initial_regs = init_r;
+                fc.fau_words = fau;
+                OracleResult r = v2s_v84.run_case(fc, nterp_v84);
+                if (r.status != OracleStatus::Ok) {
+                    std::fprintf(stderr, "FAIL v84 %s: status=%d reg=r%u nterp=0x%08x vk=0x%08x (%s)\n",
+                                 label, static_cast<int>(r.status), r.diff_reg,
+                                 r.nterp_val, r.vulkend_val, r.detail.c_str());
+                    std::exit(1);
+                }
+                std::array<uint32_t, 64> out_r{};
+                std::string nerr;
+                if (!nterp_v84.execute_probe(fc, out_r, nerr) || out_r[check_reg] != want_val) {
+                    std::fprintf(stderr, "FAIL v84 %s value: r%u=0x%08x want=0x%08x\n",
+                                 label, check_reg, out_r[check_reg], want_val);
+                    std::exit(1);
+                }
+            };
+
+            // (a) FADD_RSCALE.f32 r0, r0, 0xd0 (+1.0f), r1, r2 (scale=-2): (1.5 + 0.5) * 2^-2 = 0.5f (0x3f000000)
+            std::array<uint32_t, 64> r_rscale{};
+            r_rscale[0] = 0x3fc00000u; // 1.5f
+            r_rscale[1] = 0x3f000000u; // 0.5f
+            r_rscale[2] = 0xfffffffeu; // -2
+            const uint64_t w_fadd_rscale =
+                0x0160c0000000d000ULL | (2ULL << 24) | (1ULL << 16) | 0ULL;
+            run_exact("FADD_RSCALE.f32", 11u, w_fadd_rscale, r_rscale, {}, 0u, 0x3f000000u);
+
+            // (b) FMA.v2f16 fused rounding: a=0x30bd, b=0x4835, c=0xbc00 -> 0x33de (not unfused 0x33e0)
+            std::array<uint32_t, 64> r_fma{};
+            r_fma[0] = 0x30bd30bdu;
+            r_fma[1] = 0x48354835u;
+            r_fma[2] = 0xbc00bc00u;
+            // FMA.v2f16 r0, r0, r1, r2 (op=0xb3, dst=r0, dw=3)
+            const uint64_t w_fma_v2f16 =
+                0x00b3c00000020100ULL;
+            run_exact("FMA.v2f16_fused", 11u, w_fma_v2f16, r_fma, {}, 0u, 0x33de33deu);
+
+            // (c) FRSQ.f32 r0, r6 (0x703cf6eb) -> 0x2714fbeb (exact 1.0f/sqrtf)
+            std::array<uint32_t, 64> r_frsq{};
+            r_frsq[6] = 0x703cf6ebu;
+            const uint64_t w_frsq = 0x009cc00000030006ULL;
+            run_exact("FRSQ.f32_exact", 11u, w_frsq, r_frsq, {}, 0u, 0x2714fbebu);
+
+            v2s_v84.shutdown();
+            std::printf("[PASS] Checkpoint v84 lockstep regressions (FADD_RSCALE, FMA.v2f16, FRSQ.f32)\n");
+        }
+    }
+return 0;
 }

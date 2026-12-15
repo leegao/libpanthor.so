@@ -1325,13 +1325,16 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             }
             break;
         }
-        case NTERP_EOP_FADD_RSCALE:
+        case NTERP_EOP_FADD_RSCALE: {
+            uint8_t src3_enc = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
+            int32_t scale = static_cast<int32_t>(read_src32_fast(warp, lane, src3_enc, insn.fau_page));
             res = sf32_fadd_rscale(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
-                                   prep_f32(raw_s1, insn.swz[1], 37u, 36u),
-                                   static_cast<int32_t>(s2),
+                                   prep_f32(raw_s2, insn.swz[2], 35u, 34u),
+                                   scale,
                                    static_cast<NterpRscaleSpecial>(insn.special & 3u));
             if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
             break;
+        }
         case NTERP_EOP_FADD_LSCALE:
             res = sf32_fadd_lscale_log(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
                                        prep_f32(raw_s1, insn.swz[1], 37u, 36u));

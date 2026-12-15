@@ -1477,8 +1477,16 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
                 const SpvId vb = prep_v2f16(raw_s1, insn.swz[1], 37u, 36u);
                 const SpvId vc = prep_v2f16(raw_s2, insn.swz[2], 35u, 34u);
                 const SpvTypeId tv2 = ctx.t_v2f16();
-                const SpvId args[3] = {m.emit_bitcast(tv2, va), m.emit_bitcast(tv2, vb), m.emit_bitcast(tv2, vc)};
-                res = m.emit_bitcast(t32, m.emit_glsl_ext(tv2, spv::GLSLstd450::Fma, args));
+                const SpvTypeId tv2f32 = ctx.t_v2f32();
+                // Promote to v2f32 before GLSLstd450::Fma so backends that lower
+                // fp16 FMA unfused (e.g. Lavapipe) still compute exact fused fp16 products.
+                const SpvId args[3] = {
+                    m.emit_f_convert(tv2f32, m.emit_bitcast(tv2, va)),
+                    m.emit_f_convert(tv2f32, m.emit_bitcast(tv2, vb)),
+                    m.emit_f_convert(tv2f32, m.emit_bitcast(tv2, vc)),
+                };
+                const SpvId fma32 = m.emit_glsl_ext(tv2f32, spv::GLSLstd450::Fma, args);
+                res = m.emit_bitcast(t32, m.emit_f_convert(tv2, fma32));
                 if (cl != 0u) res = ctx.emit_fclamp_v2f16_bits(res, cl);
             } else {
                 const SpvId fa = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));
@@ -1492,9 +1500,14 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_FADD_RSCALE: {
+            // Valhall FADD_RSCALE.f32 is an FMA_RSCALE alias with src1 fixed to +1.0f (0xd0),
+            // addend b in src2 (bits [23:16], abs2/neg2 at bits 35/34), and int32 scale in src3 (bits [31:24]).
+            const uint8_t src3_enc = (insn.src[3] != 0xFFu)
+                                         ? insn.src[3]
+                                         : static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
             const SpvId fa = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));
-            const SpvId fb = m.emit_bitcast(tf32, prep_f32(raw_s1, insn.swz[1], 37u, 36u));
-            const SpvId exp_i32 = m.emit_bitcast(ctx.t_i32(), s2);
+            const SpvId fb = m.emit_bitcast(tf32, prep_f32(raw_s2, insn.swz[2], 35u, 34u));
+            const SpvId exp_i32 = m.emit_bitcast(ctx.t_i32(), ctx.decode_src32(src3_enc, insn.fau_page));
             const SpvId sum = m.emit_f_add(tf32, fa, fb);
             const SpvId ld_args[2] = {sum, exp_i32};
             res = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Ldexp, ld_args));
@@ -1545,21 +1558,13 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_FNEG:
-            if (is_v2) {
-                const SpvTypeId tv2 = ctx.t_v2f16();
-                res = m.emit_bitcast(t32, m.emit_f_negate(tv2, m.emit_bitcast(tv2, raw_s0)));
-            } else {
-                res = m.emit_bitwise_xor(t32, raw_s0, m.const_u32(0x80000000u));
-            }
+            // Pure bitwise sign-bit flip preserves sNaN payloads on both f32 and v2f16
+            // (avoids f16->f32->f16 sNaN quietening in software Vulkan drivers).
+            res = m.emit_bitwise_xor(t32, raw_s0, m.const_u32(is_v2 ? 0x80008000u : 0x80000000u));
             break;
         case VH_LOP_FABS:
-            if (is_v2) {
-                const SpvTypeId tv2 = ctx.t_v2f16();
-                const SpvId args[1] = {m.emit_bitcast(tv2, raw_s0)};
-                res = m.emit_bitcast(t32, m.emit_glsl_ext(tv2, spv::GLSLstd450::FAbs, args));
-            } else {
-                res = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x7FFFFFFFu));
-            }
+            // Pure bitwise sign-bit clear preserves sNaN payloads on both f32 and v2f16.
+            res = m.emit_bitwise_and(t32, raw_s0, m.const_u32(is_v2 ? 0x7FFF7FFFu : 0x7FFFFFFFu));
             break;
         case VH_LOP_FRCP: {
             // Valhall FRCP flushes subnormals on input and output (matches sf32_frcp).
@@ -1570,10 +1575,13 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
         }
         case VH_LOP_FRSQ: {
             // Valhall FRSQ flushes subnormals on input and output (matches sf32_frsq).
+            // Emit 1.0f / sqrt(fa) instead of GLSLstd450::InverseSqrt to avoid low-precision
+            // ~11-bit rsqrtss approximations on software Vulkan drivers.
             const SpvId fa_bits = ctx.emit_ftz_f32_bits(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             const SpvId fa = m.emit_bitcast(tf32, fa_bits);
             const SpvId args[1] = {fa};
-            res = ctx.emit_ftz_f32_bits(m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::InverseSqrt, args)));
+            const SpvId sq = m.emit_glsl_ext(tf32, spv::GLSLstd450::Sqrt, args);
+            res = ctx.emit_ftz_f32_bits(m.emit_bitcast(t32, m.emit_f_div(tf32, m.const_f32(1.0f), sq)));
             break;
         }
         case VH_LOP_FSQRT: {

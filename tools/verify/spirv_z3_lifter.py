@@ -618,7 +618,11 @@ class SpirvZ3Lifter:
                     ssa[w[2]] = z3.fpToUBV(z3.RTZ(), ssa[w[3]], z3.BitVecSort(res_ty.width))
                 elif op == "OpFConvert":
                     res_ty = types[w[1]]
-                    ssa[w[2]] = z3.fpFPToFP(z3.RNE(), ssa[w[3]], _fp_sort(res_ty.width))
+                    if res_ty.kind == "vector":
+                        elem_ty = types[res_ty.elem_type]
+                        ssa[w[2]] = tuple(z3.fpFPToFP(z3.RNE(), elem, _fp_sort(elem_ty.width)) for elem in ssa[w[3]])
+                    else:
+                        ssa[w[2]] = z3.fpFPToFP(z3.RNE(), ssa[w[3]], _fp_sort(res_ty.width))
                 elif op == "OpBitFieldUExtract":
                     ssa[w[2]] = _bv_extract_field(ssa[w[3]], ssa[w[4]], ssa[w[5]], signed=False)
                 elif op == "OpBitFieldSExtract":

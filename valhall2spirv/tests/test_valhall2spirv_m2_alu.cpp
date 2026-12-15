@@ -763,6 +763,16 @@ void test_eight_corner_case_guards(LavapipeComputeRunner &vk) {
         in[3] = 3u;           // scale = 2^3 = 8 -> (1.5 * 2.0) * 8 = 24.0f (0x41C00000)
         CHECK(vk.run_compute(spv, in, 2u)[0] == 0x41C00000u);
 
+        // FADD_RSCALE.f32: src0 + src2 (src1 fixed 0xd0=+1.0f), scaled by src3 (bits [31:24])
+        const uint64_t w_add_rscale =
+            0x0160c0000000d000ULL | (3ULL << 24) | (2ULL << 16) | 1ULL;
+        std::vector<uint32_t> spv_add;
+        CHECK(v2s::build_alu_probe_module(w_add_rscale, 11u, spv_add));
+        in[1] = 0x3FC00000u;  // 1.5f
+        in[2] = 0x3F000000u;  // 0.5f
+        in[3] = 0xFFFFFFFEu;  // scale = -2 -> (1.5 + 0.5) * 2^-2 = 0.5f (0x3F000000)
+        CHECK(vk.run_compute(spv_add, in, 2u)[0] == 0x3F000000u);
+
         // Verify illegal reserved bit (bit 63 = 1) is rejected by vh_decode (ModInfo / reserved check)
         std::vector<uint32_t> bad_spv;
         CHECK(!v2s::build_alu_probe_module(w_rscale | (1ULL << 63), 11u, bad_spv));
@@ -1118,12 +1128,11 @@ void test_m2_1_native_float16_and_double_rounding(LavapipeComputeRunner &vk) {
 
     check_native_f16_spirv(w_fadd, "FADD.v2f16");
     check_native_f16_spirv(w_fmul, "FMUL.v2f16");
-    check_native_f16_spirv(w_fma,  "FMA.v2f16");
+    // FMA.v2f16 intentionally promotes to v2f32 before GLSLstd450::Fma to avoid unfused fp16 lowering on Lavapipe.
+    // FABS.v2f16 and FNEG.v2f16 intentionally use pure bitwise sign-bit ops to preserve sNaN payloads.
     check_native_f16_spirv(w_fmin, "FMIN.v2f16");
     check_native_f16_spirv(w_fmax, "FMAX.v2f16");
     check_native_f16_spirv(w_fcmp, "FCMP.v2f16");
-    check_native_f16_spirv(w_fabs, "FABS.v2f16");
-    check_native_f16_spirv(w_fneg, "FNEG.v2f16");
 
     // Targeted FMA.v2f16 double-rounding regression vectors where round_f16(round_f32(a*b+c)) != round_f16(a*b+c):
     //   Vector 0: a=0x27FE (2^-5*(1-2^-10)), b=0x2801 (2^-5*(1+2^-10)), c=0x4001 (2+2^-9)
@@ -1137,6 +1146,7 @@ void test_m2_1_native_float16_and_double_rounding(LavapipeComputeRunner &vk) {
         {0x00010001u, 0x3C003C00u, 0x03FF03FFu, 0x04000400u},
         {0x80000000u, 0x80008000u, 0x80008000u, 0x00008000u},
         {0x3C013C01u, 0x3C013C01u, 0xBC003C00u, 0x18004001u},
+        {0x30BD30BDu, 0x48354835u, 0xBC00BC00u, 0x33DE33DEu},
     };
     const uint32_t kNFma = sizeof(kFmaCases) / sizeof(kFmaCases[0]);
     std::vector<uint32_t> fma_in(kNFma * 4u, 0u);

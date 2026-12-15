@@ -514,7 +514,7 @@ uint32_t sf32_frsq(uint32_t x) noexcept {
     float f = u2f(x);
     if (f == 0.0f) return (x & 0x80000000u) | 0x7F800000u; // +/-Inf
     if (f < 0.0f)  return 0x7FC00000u; // NaN
-    float r = static_cast<float>(1.0 / std::sqrt(static_cast<double>(f)));
+    float r = 1.0f / std::sqrt(f);
     return sf32_ftz(f2u(r));
 }
 
