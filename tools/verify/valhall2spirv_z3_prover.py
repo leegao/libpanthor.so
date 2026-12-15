@@ -293,6 +293,23 @@ def _prove_sfu_ulp_bounds(
         elif op_name == "frsq":
             sfu_fp = nz3._z3_sfu_uf("glsl_inversesqrt_f32", 1)(x_fp)
             ideal_fp = z3.fpDiv(z3.RNE(), z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32()), z3.fpSqrt(z3.RNE(), x_fp))
+        elif op_name == "fexp":
+            q_fp = z3.fpSignedToFP(z3.RNE(), regs[1], z3.Float32())
+            sc_fp = z3.fpMul(z3.RNE(), q_fp, z3.fpBVToFP(z3.BitVecVal(0x33800000, 32), z3.Float32()))
+            sfu_fp = nz3._z3_sfu_uf("glsl_exp2_f32", 1)(sc_fp)
+            ideal_fn = z3.Function("ideal_fexp_f32", z3.Float32(), z3.Float32())
+            ideal_fp = ideal_fn(sc_fp)
+        elif op_name == "flogd":
+            x_exp = z3.LShR(regs[1], z3.BitVecVal(23, 32)) & z3.BitVecVal(0xFF, 32)
+            x_norm = z3.And(x_exp != z3.BitVecVal(0, 32), x_exp != z3.BitVecVal(255, 32))
+            m_bv = z3.If(x_norm, (regs[1] & z3.BitVecVal(0x807FFFFF, 32)) | z3.BitVecVal(0x3F800000, 32), regs[1])
+            m_fp = z3.fpBVToFP(m_bv, z3.Float32())
+            lg_fp = nz3._z3_sfu_uf("glsl_log2_f32", 1)(m_fp)
+            dm_fp = z3.fpSub(z3.RNE(), m_fp, z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32()))
+            q_bv = z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), lg_fp, dm_fp))
+            sfu_fp = z3.fpBVToFP(z3.If(m_bv == z3.BitVecVal(0x3F800000, 32), z3.BitVecVal(0x3FB8AA3B, 32), q_bv), z3.Float32())
+            ideal_fn = z3.Function("ideal_flogd_f32", z3.Float32(), z3.Float32())
+            ideal_fp = ideal_fn(x_fp)
         else:
             sfu_fp = nz3._z3_sfu_uf(uf_name, 1)(x_fp)
             ideal_fn = z3.Function(f"ideal_{op_name}_f32", z3.Float32(), z3.Float32())

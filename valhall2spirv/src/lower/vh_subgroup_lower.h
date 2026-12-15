@@ -34,6 +34,9 @@ public:
     /** Lowers a single `VH_LDISP_SUBGROUP` instruction. */
     bool lower_insn(VhLowerCtx &ctx, const VhInsn &insn);
 
+    /** Returns the declared `SubgroupLocalInvocationId` Input variable (or invalid if unused). */
+    SpvId gl_subgroup_local_id() const noexcept { return gl_subgroup_local_id_; }
+
 private:
     bool lower_wmask(VhLowerCtx &ctx, const VhInsn &insn);
     bool lower_clper(VhLowerCtx &ctx, const VhInsn &insn);

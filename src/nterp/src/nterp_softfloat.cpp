@@ -334,6 +334,15 @@ uint32_t sf32_fadd_lscale(uint32_t a, uint32_t b, int32_t exp,
     return f64_to_f32_round(sum, rmode);
 }
 
+uint32_t sf32_fadd_lscale_log(uint32_t a, uint32_t b,
+                              NterpRoundMode rmode) noexcept {
+    if (f32_is_nan(a)) return a | 0x00400000u;
+    if (f32_is_nan(b)) return b | 0x00400000u;
+    uint32_t exp_b = (b >> 23) & 0xFFu;
+    uint32_t b_scaled = (exp_b != 0u && exp_b != 255u) ? ((b & 0x807FFFFFu) | 0x3F800000u) : b;
+    return f64_to_f32_round(static_cast<double>(u2f(a)) + static_cast<double>(u2f(b_scaled)), rmode);
+}
+
 int32_t sf32_frexpe(uint32_t x, NterpFrexpSpecial special) noexcept {
     uint32_t absx = x & 0x7FFFFFFFu;
     if (absx == 0u || absx >= 0x7F800000u) return 0;
@@ -511,15 +520,24 @@ uint32_t sf32_frsq(uint32_t x) noexcept {
 
 uint32_t sf32_fexp(uint32_t x) noexcept {
     if (f32_is_nan(x)) return x | 0x00400000u;
-    return f2u(static_cast<float>(std::exp(static_cast<double>(u2f(x)))));
+    return f2u(static_cast<float>(std::exp2(static_cast<double>(u2f(x)))));
+}
+
+uint32_t sf32_fexp_q824(uint32_t q824_bits) noexcept {
+    float x = static_cast<float>(static_cast<int32_t>(q824_bits)) * (1.0f / 16777216.0f);
+    return f2u(static_cast<float>(std::exp2(static_cast<double>(x))));
 }
 
 uint32_t sf32_flogd(uint32_t x) noexcept {
     if (f32_is_nan(x)) return x | 0x00400000u;
-    float f = u2f(x);
-    if (f < 0.0f) return 0x7FC00000u;
-    if (f == 0.0f) return 0xFF800000u;
-    return f2u(static_cast<float>(std::log(static_cast<double>(f))));
+    uint32_t exp_x = (x >> 23) & 0xFFu;
+    uint32_t m_u = (exp_x != 0u && exp_x != 255u) ? ((x & 0x807FFFFFu) | 0x3F800000u) : x;
+    if (m_u == 0x3F800000u) return 0x3FB8AA3Bu; // 1 / ln(2)
+    float m = u2f(m_u);
+    if (m < 0.0f) return 0x7FC00000u;
+    if (m == 0.0f) return 0xFF800000u;
+    double lg = std::log2(static_cast<double>(m));
+    return f2u(static_cast<float>(lg / (static_cast<double>(m) - 1.0)));
 }
 
 uint32_t sf32_fsin_table(uint32_t x) noexcept {

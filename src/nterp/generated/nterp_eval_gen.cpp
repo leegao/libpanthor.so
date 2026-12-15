@@ -1333,18 +1333,20 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
             break;
         case NTERP_EOP_FADD_LSCALE:
-            res = sf32_fadd_lscale(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
-                                   prep_f32(raw_s1, insn.swz[1], 37u, 36u),
-                                   static_cast<int32_t>(s2));
+            res = sf32_fadd_lscale_log(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                                       prep_f32(raw_s1, insn.swz[1], 37u, 36u));
             if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
             break;
-        case NTERP_EOP_FMUL_RSCALE:
+        case NTERP_EOP_FMUL_RSCALE: {
+            uint8_t src3_enc = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
+            int32_t scale = static_cast<int32_t>(read_src32_fast(warp, lane, src3_enc, insn.fau_page));
             res = sf32_fmul_rscale(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
                                    prep_f32(raw_s1, insn.swz[1], 37u, 36u),
-                                   static_cast<int32_t>(s2),
+                                   scale,
                                    static_cast<NterpRscaleSpecial>(insn.special & 3u));
             if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
             break;
+        }
         case NTERP_EOP_FMA_RSCALE: {
             uint8_t src3_enc = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
             int32_t scale = static_cast<int32_t>(read_src32_fast(warp, lane, src3_enc, insn.fau_page));
@@ -1373,10 +1375,10 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             break;
         }
         case NTERP_EOP_FEXP:
-            res = sf32_fexp(raw_s0);
+            res = (!is_v2 && insn.num_srcs >= 2u) ? sf32_fexp_q824(raw_s0) : sf32_fexp(raw_s0);
             break;
         case NTERP_EOP_FLOGD:
-            res = sf32_flogd(raw_s0);
+            res = sf32_flogd(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             break;
         case NTERP_EOP_FREXPE:
             res = static_cast<uint32_t>(sf32_frexpe(raw_s0, static_cast<NterpFrexpSpecial>(insn.special & 3u)));

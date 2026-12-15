@@ -1481,14 +1481,30 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             }
             break;
         }
-        case VH_LOP_FADD_RSCALE:
-        case VH_LOP_FADD_LSCALE: {
+        case VH_LOP_FADD_RSCALE: {
             const SpvId fa = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             const SpvId fb = m.emit_bitcast(tf32, prep_f32(raw_s1, insn.swz[1], 37u, 36u));
             const SpvId exp_i32 = m.emit_bitcast(ctx.t_i32(), s2);
             const SpvId sum = m.emit_f_add(tf32, fa, fb);
             const SpvId ld_args[2] = {sum, exp_i32};
             res = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Ldexp, ld_args));
+            if (cl != 0u) res = ctx.emit_fclamp_f32_bits(res, cl);
+            break;
+        }
+        case VH_LOP_FADD_LSCALE: {
+            const SpvId fa = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));
+            const SpvId b_u = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
+            const SpvId b_exp = m.emit_bitwise_and(
+                t32, m.emit_shift_right_logical(t32, b_u, m.const_u32(23u)), m.const_u32(0xFFu));
+            const SpvId b_norm = m.emit_logical_and(
+                ctx.t_bool(),
+                m.emit_i_not_equal(ctx.t_bool(), b_exp, m.const_u32(0u)),
+                m.emit_i_not_equal(ctx.t_bool(), b_exp, m.const_u32(255u)));
+            const SpvId b_mant = m.emit_bitwise_or(
+                t32, m.emit_bitwise_and(t32, b_u, m.const_u32(0x807FFFFFu)), m.const_u32(0x3F800000u));
+            const SpvId b_scaled_u = m.emit_select(t32, b_norm, b_mant, b_u);
+            const SpvId sum = m.emit_f_add(tf32, fa, m.emit_bitcast(tf32, b_scaled_u));
+            res = m.emit_bitcast(t32, sum);
             if (cl != 0u) res = ctx.emit_fclamp_f32_bits(res, cl);
             break;
         }
@@ -1553,13 +1569,36 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_FEXP: {
-            const SpvId args[1] = {m.emit_bitcast(tf32, raw_s0)};
+            SpvId exp_arg{0u};
+            if (!is_v2 && insn.num_srcs >= 2u) {
+                const SpvId q_fp = m.emit_convert_s_to_f(tf32, m.emit_bitcast(ctx.t_i32(), raw_s0));
+                const SpvId scale = m.emit_bitcast(tf32, m.const_u32(0x33800000u));
+                exp_arg = m.emit_f_mul(tf32, q_fp, scale);
+            } else {
+                exp_arg = m.emit_bitcast(tf32, raw_s0);
+            }
+            const SpvId args[1] = {exp_arg};
             res = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Exp2, args));
             break;
         }
         case VH_LOP_FLOGD: {
-            const SpvId args[1] = {m.emit_bitcast(tf32, raw_s0)};
-            res = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Log2, args));
+            const SpvId x_u = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            const SpvId x_exp = m.emit_bitwise_and(
+                t32, m.emit_shift_right_logical(t32, x_u, m.const_u32(23u)), m.const_u32(0xFFu));
+            const SpvId x_norm = m.emit_logical_and(
+                ctx.t_bool(),
+                m.emit_i_not_equal(ctx.t_bool(), x_exp, m.const_u32(0u)),
+                m.emit_i_not_equal(ctx.t_bool(), x_exp, m.const_u32(255u)));
+            const SpvId m_mant = m.emit_bitwise_or(
+                t32, m.emit_bitwise_and(t32, x_u, m.const_u32(0x807FFFFFu)), m.const_u32(0x3F800000u));
+            const SpvId m_u = m.emit_select(t32, x_norm, m_mant, x_u);
+            const SpvId m_f = m.emit_bitcast(tf32, m_u);
+            const SpvId args[1] = {m_f};
+            const SpvId lg_f = m.emit_glsl_ext(tf32, spv::GLSLstd450::Log2, args);
+            const SpvId dm_f = m.emit_f_sub(tf32, m_f, m.emit_bitcast(tf32, m.const_u32(0x3F800000u)));
+            const SpvId q_u = m.emit_bitcast(t32, m.emit_f_div(tf32, lg_f, dm_f));
+            const SpvId is_one = m.emit_i_equal(ctx.t_bool(), m_u, m.const_u32(0x3F800000u));
+            res = m.emit_select(t32, is_one, m.const_u32(0x3FB8AA3Bu), q_u);
             break;
         }
         case VH_LOP_FSIN_TABLE: {

@@ -857,6 +857,9 @@ bool emit_cfg_function_body(SpvModule &mod,
     }
     VhHybridRegFile regs(mod, in_buf, t_u32, t_ptr_ssbo_u32, live.cross_mask, pre_mask,
                          is_reconciled ? 0u : 64u, is_reconciled ? 255u : 63u);
+    if (subgroup_lower && subgroup_lower->gl_subgroup_local_id().valid()) {
+        regs.set_subgroup_local_id(subgroup_lower->gl_subgroup_local_id());
+    }
     regs.emit_function_vars(opts.debug_symbols);
 
     if (init_gfx_state_here && gfx_lower) {

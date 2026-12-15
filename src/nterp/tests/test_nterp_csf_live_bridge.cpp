@@ -552,9 +552,137 @@ static int test_live_csf_graphics_vulkend_routing_and_rollback() {
         nterp_csf_bridge_get_stats(&st_fb);
         uint8_t px_fb[4] = {};
         mem.read(kFbVa, px_fb, 4u);
+        CHECK(st_fb.graphics_vulkend_routed == 1u);
+        CHECK(st_fb.graphics_fallbacks == 0u);
+        CHECK(px_fb[0] == 255u && px_fb[1] == 0u && px_fb[2] == 255u && px_fb[3] == 255u);
+    }
+
+    // Fallback test: POINT_LIST topology (prim_flags = 1) is not routed to vulkend and falls back cleanly to nterp.
+    {
+        std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+        mem.write(kFbVa, zeros.data(), zeros.size());
+        struct csffw_emu_state st{};
+        st.translate_va_fn = FakeGuestMem::translate_cb;
+        st.translate_va_user = &mem;
+        const uint64_t pos_fau_desc = kPosFauVa | (2ULL << 56);
+        st.cshwif_regs[8]  = static_cast<uint32_t>(pos_fau_desc & 0xFFFFFFFFu);
+        st.cshwif_regs[9]  = static_cast<uint32_t>(pos_fau_desc >> 32);
+        st.cshwif_regs[16] = static_cast<uint32_t>(kPosSpdVa & 0xFFFFFFFFu);
+        st.cshwif_regs[17] = static_cast<uint32_t>(kPosSpdVa >> 32);
+        st.cshwif_regs[20] = static_cast<uint32_t>(kFragSpdVa & 0xFFFFFFFFu);
+        st.cshwif_regs[21] = static_cast<uint32_t>(kFragSpdVa >> 32);
+        st.cshwif_regs[32] = 0u;
+        st.cshwif_regs[33] = 3u;
+        st.cshwif_regs[34] = 1u;
+        st.cshwif_regs[40] = static_cast<uint32_t>(kTilerVa & 0xFFFFFFFFu);
+        st.cshwif_regs[41] = static_cast<uint32_t>(kTilerVa >> 32);
+        st.cshwif_regs[42] = 0u;
+        st.cshwif_regs[43] = (kW - 1u) | ((kH - 1u) << 16);
+        st.cshwif_regs[44] = 0x00000000u;
+        st.cshwif_regs[45] = 0x3f800000u;
+        st.cshwif_regs[56] = 1u; /* POINT_LIST -> fallback */
+
+        nterp_csf_bridge_reset_stats();
+        nterp_csf_bridge_install("valhall2spirv");
+        MaliCsfGpuRunInfo idvs_info{};
+        idvs_info.opcode = 0x06u;
+        valhall_exec_on_gpu_run(&st, &idvs_info, nullptr);
+        MaliCsfGpuRunInfo frag_info{};
+        frag_info.opcode = 0x07u;
+        frag_info.fbd_va = kFbdVa | 3u;
+        valhall_exec_on_gpu_run(&st, &frag_info, nullptr);
+
+        nterp_csf_bridge_stats_t st_fb{};
+        nterp_csf_bridge_get_stats(&st_fb);
         CHECK(st_fb.graphics_vulkend_routed == 0u);
         CHECK(st_fb.graphics_fallbacks == 1u);
-        CHECK(px_fb[0] == 255u && px_fb[1] == 0u && px_fb[2] == 255u && px_fb[3] == 255u);
+    }
+
+    // 4x MSAA (average resolve) routes through vulkend with 0 lockstep diffs.
+    {
+        fbd_and_rtd[11] = 2u; /* 1 << 2 = 4x MSAA */
+        rtd[1] = (1u << 0) | (19u << 3) | (2u << 8) | (1u << 12) /* wb_msaa=Average */ | (0x688u << 16) | (1u << 31);
+        mem.write(kFbdVa, fbd_and_rtd, sizeof(fbd_and_rtd));
+
+        uint8_t px_msaa[4] = {};
+        nterp_csf_bridge_stats_t st_msaa{};
+        setenv("PANTHOR_VULKEND_LOCKSTEP", "1", 1);
+        run_idvs_pass("valhall2spirv", px_msaa, &st_msaa);
+        unsetenv("PANTHOR_VULKEND_LOCKSTEP");
+        CHECK(st_msaa.graphics_vulkend_routed == 1u);
+        CHECK(st_msaa.graphics_lockstep_checks == 1u);
+        CHECK(st_msaa.graphics_lockstep_diffs == 0u);
+        CHECK(st_msaa.graphics_fallbacks == 0u);
+        CHECK(px_msaa[0] == 255u && px_msaa[1] == 0u && px_msaa[2] == 255u && px_msaa[3] == 255u);
+
+        // Restore 1x FBD for subsequent subtest
+        fbd_and_rtd[11] = 0u;
+        rtd[1] = (1u << 0) | (19u << 3) | (2u << 8) | (0x688u << 16) | (1u << 31);
+        mem.write(kFbdVa, fbd_and_rtd, sizeof(fbd_and_rtd));
+    }
+
+    // Depth-clamp (depth_cull_enable=0, depth_clamp_mode=1 [0,1]) with vertex z=1.5f > 1.0f
+    // must NOT clip the triangle and must route through vulkend with 0 lockstep diffs.
+    {
+        const float verts_z15[12] = {
+            -1.0f, -1.0f, 1.5f, 1.0f,
+             3.0f, -1.0f, 1.5f, 1.0f,
+            -1.0f,  3.0f, 1.5f, 1.0f,
+        };
+        mem.write(kVbVa, verts_z15, sizeof(verts_z15));
+
+        const uint64_t kDsVa = 0x73600ULL;
+        uint32_t ds_desc[8] = {};
+        ds_desc[4] = (7u << 29) /* depth_func=ALWAYS */ | (0u << 22) /* depth_cull_enable=0 (clamp) */ | (1u << 23) /* depth_clamp_mode=[0,1] */;
+        mem.write(kDsVa, ds_desc, sizeof(ds_desc));
+
+        std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+        mem.write(kFbVa, zeros.data(), zeros.size());
+
+        struct csffw_emu_state st{};
+        st.translate_va_fn = FakeGuestMem::translate_cb;
+        st.translate_va_user = &mem;
+        const uint64_t pos_fau_desc = kPosFauVa | (2ULL << 56);
+        st.cshwif_regs[8]  = static_cast<uint32_t>(pos_fau_desc & 0xFFFFFFFFu);
+        st.cshwif_regs[9]  = static_cast<uint32_t>(pos_fau_desc >> 32);
+        st.cshwif_regs[16] = static_cast<uint32_t>(kPosSpdVa & 0xFFFFFFFFu);
+        st.cshwif_regs[17] = static_cast<uint32_t>(kPosSpdVa >> 32);
+        st.cshwif_regs[20] = static_cast<uint32_t>(kFragSpdVa & 0xFFFFFFFFu);
+        st.cshwif_regs[21] = static_cast<uint32_t>(kFragSpdVa >> 32);
+        st.cshwif_regs[32] = 0u;
+        st.cshwif_regs[33] = 3u;
+        st.cshwif_regs[34] = 1u;
+        st.cshwif_regs[40] = static_cast<uint32_t>(kTilerVa & 0xFFFFFFFFu);
+        st.cshwif_regs[41] = static_cast<uint32_t>(kTilerVa >> 32);
+        st.cshwif_regs[42] = 0u;
+        st.cshwif_regs[43] = (kW - 1u) | ((kH - 1u) << 16);
+        st.cshwif_regs[44] = 0x00000000u;
+        st.cshwif_regs[45] = 0x3f800000u;
+        st.cshwif_regs[52] = static_cast<uint32_t>(kDsVa & 0xFFFFFFFFu);
+        st.cshwif_regs[53] = static_cast<uint32_t>(kDsVa >> 32);
+        st.cshwif_regs[56] = 8u;
+
+        nterp_csf_bridge_reset_stats();
+        nterp_csf_bridge_install("valhall2spirv");
+        setenv("PANTHOR_VULKEND_LOCKSTEP", "1", 1);
+        MaliCsfGpuRunInfo idvs_info{};
+        idvs_info.opcode = 0x06u;
+        valhall_exec_on_gpu_run(&st, &idvs_info, nullptr);
+        MaliCsfGpuRunInfo frag_info{};
+        frag_info.opcode = 0x07u;
+        frag_info.fbd_va = kFbdVa | 3u;
+        valhall_exec_on_gpu_run(&st, &frag_info, nullptr);
+        unsetenv("PANTHOR_VULKEND_LOCKSTEP");
+
+        nterp_csf_bridge_stats_t st_dc{};
+        nterp_csf_bridge_get_stats(&st_dc);
+        uint8_t px_dc[4] = {};
+        mem.read(kFbVa, px_dc, 4u);
+        CHECK(st_dc.graphics_vulkend_routed == 1u);
+        CHECK(st_dc.graphics_lockstep_checks == 1u);
+        CHECK(st_dc.graphics_lockstep_diffs == 0u);
+        CHECK(st_dc.graphics_fallbacks == 0u);
+        CHECK(px_dc[0] == 255u && px_dc[1] == 0u && px_dc[2] == 255u && px_dc[3] == 255u);
     }
 
     nterp_csf_bridge_install("nterp");

@@ -78,6 +78,7 @@ typedef struct vulkend_depth_stencil {
     bool depth_test_enable;
     bool depth_write_enable;
     VkCompareOp depth_compare_op;
+    bool depth_clamp_enable;
     bool depth_bias_enable;
     float depth_bias_constant;
     float depth_bias_slope;

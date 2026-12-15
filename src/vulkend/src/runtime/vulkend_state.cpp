@@ -1012,6 +1012,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     vp_ci.scissorCount = 1;
 
     VkPipelineRasterizationStateCreateInfo rs_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs_ci.depthClampEnable = (pass->ds.depth_clamp_enable && has_depth_clamp_) ? VK_TRUE : VK_FALSE;
     rs_ci.polygonMode = VK_POLYGON_MODE_FILL;
     rs_ci.cullMode = pass->cull_mode;
     rs_ci.frontFace = pass->front_face;
@@ -1117,6 +1118,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     state_hash = fnv1a_mix(state_hash, &samples, sizeof(samples));
     state_hash = fnv1a_mix(state_hash, &effective_sample_mask, sizeof(effective_sample_mask));
     state_hash = fnv1a_mix(state_hash, &ms_ci.alphaToCoverageEnable, sizeof(ms_ci.alphaToCoverageEnable));
+    state_hash = fnv1a_mix(state_hash, &rs_ci.depthClampEnable, sizeof(rs_ci.depthClampEnable));
     state_hash = fnv1a_mix(state_hash, &rs_ci.cullMode, sizeof(rs_ci.cullMode));
     state_hash = fnv1a_mix(state_hash, &rs_ci.frontFace, sizeof(rs_ci.frontFace));
     state_hash = fnv1a_mix(state_hash, &ds_ci.depthTestEnable, sizeof(ds_ci.depthTestEnable));
@@ -1937,6 +1939,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             vp_ci.scissorCount = 1;
 
             VkPipelineRasterizationStateCreateInfo rs_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+            rs_ci.depthClampEnable = (p.ds.depth_clamp_enable && has_depth_clamp_) ? VK_TRUE : VK_FALSE;
             rs_ci.polygonMode = VK_POLYGON_MODE_FILL;
             rs_ci.cullMode = p.cull_mode;
             rs_ci.frontFace = p.front_face;
@@ -1988,6 +1991,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             sh = fnv1a_mix(sh, &p.rt_count, sizeof(p.rt_count));
             sh = fnv1a_mix(sh, vk_rt_fmts, p.rt_count * sizeof(VkFormat));
             sh = fnv1a_mix(sh, &ia_ci.topology, sizeof(ia_ci.topology));
+            sh = fnv1a_mix(sh, &rs_ci.depthClampEnable, sizeof(rs_ci.depthClampEnable));
             sh = fnv1a_mix(sh, &rs_ci.cullMode, sizeof(rs_ci.cullMode));
             sh = fnv1a_mix(sh, cb_atts, p.rt_count * sizeof(VkPipelineColorBlendAttachmentState));
             sh = fnv1a_mix(sh, vb_descs, p.vertex_binding_count * sizeof(VkVertexInputBindingDescription));

@@ -64,6 +64,9 @@ public:
     /** Sets a compute built-in preload value for `reg` at function entry. */
     void set_builtin_preload(uint8_t reg, SpvId val_u32);
 
+    /** Binds the SubgroupLocalInvocationId Input variable for special FAU 0xE2 (lane_id). */
+    void set_subgroup_local_id(SpvId var_id) noexcept { gl_subgroup_local_id_ = var_id; }
+
     /** Resets intra-block local_val[64] and dirty_mask at the start of a basic block. */
     void begin_block(uint32_t bb_idx) noexcept;
 
@@ -87,6 +90,7 @@ private:
 
     SpvModule &mod_;
     SpvId in_buf_{0u};
+    SpvId gl_subgroup_local_id_{0u};
     SpvTypeId t_u32_{0u};
     SpvTypeId t_ptr_ssbo_u32_{0u};
     SpvTypeId t_ptr_fn_u32_{0u};

@@ -1049,7 +1049,84 @@ void test_graphics_live_vulkend() {
         std::printf("[PASS] Fragment 2x2 quad CLPER preserves helper invocations (no Ballot mask)\n");
     }
 
-    CHECK(spv_ctx.translate_successes >= 6u);
+    // Pass J: Special FAU 0xE2 (fau_page=3 -> lane_id) in Fragment shader must declare
+    // BuiltIn SubgroupLocalInvocationId (41) and Capability GroupNonUniform (61).
+    {
+        const uint16_t op_xor = find_op_by_name("XOR", "i32");
+        const uint64_t fs_lane_id[2] = {
+            encode_vh_op(op_xor, 0u, 0xE2u, 0xC1u, 0u, 0u, (3ULL << 57) /* fau_page=3 */),
+            encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, (4ULL << 33)),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.validate_spirv = true;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_lane_id, 2u, fopts, spv, nullptr, &diag) ==
+              v2s::VhCfgStatus::Ok);
+        bool found_subgrp_local_id = false;
+        size_t pos = 5u;
+        while (pos < spv.size()) {
+            uint32_t hdr = spv[pos];
+            uint32_t wc = hdr >> 16;
+            uint32_t op = hdr & 0xFFFFu;
+            if (wc == 0u || pos + wc > spv.size()) break;
+            if (op == 71u /* OpDecorate */ && wc >= 4u &&
+                spv[pos + 2u] == 11u /* BuiltIn */ && spv[pos + 3u] == 41u /* SubgroupLocalInvocationId */) {
+                found_subgrp_local_id = true;
+            }
+            pos += wc;
+        }
+        CHECK(found_subgrp_local_id);
+        std::printf("[PASS] Fragment special FAU 0xE2 (lane_id) lowers to BuiltIn SubgroupLocalInvocationId\n");
+    }
+
+    // Pass K: Live Lavapipe Valhall hardware sRGB pow(x, 1/2.4) 9-op chain
+    // (FREXPE.log + S32_TO_F32 + FADD_LSCALE + FLOGD + FMA + FMUL_RSCALE(src3=24) + F32_TO_S32 + FEXP(q824)).
+    {
+        const uint16_t op_frexpe = find_op_by_name("FREXPE", "f32");
+        const uint16_t op_s32_to_f32 = find_op_by_name("S32_TO_F32");
+        const uint16_t op_fadd_lscale = find_op_by_name("FADD_LSCALE", "f32");
+        const uint16_t op_flogd = find_op_by_name("FLOGD", "f32");
+        const uint16_t op_fma = find_op_by_name("FMA", "f32");
+        const uint16_t op_fmul_rscale = find_op_by_name("FMUL_RSCALE", "f32");
+        const uint16_t op_f32_to_s32 = find_op_by_name("F32_TO_S32");
+        const uint16_t op_fexp = find_op_by_name("FEXP", "f32");
+
+        // FAU u0 = x (0.2f), u1 = -1.0f, u2 = 1/2.4f, u3 = 24 (int), u4 = 1.055f, u5 = -0.055f, u6 = 1.0f
+        const uint32_t fau_srgb[8] = {
+            f2u(0.2f), f2u(-1.0f), f2u(1.0f / 2.4f), 24u,
+            f2u(1.055f), f2u(-0.055f), f2u(1.0f), 0u,
+        };
+        const uint64_t fs_srgb[] = {
+            encode_vh_op(op_mov_i32,      10u, 0x80u, 0u, 0u, 0u),                             // r10 = x
+            encode_vh_op(op_frexpe,       11u, 10u,   0u, 0u, 0u, (2ULL << 24) /* .log */),    // r11 = frexpe.log(x)
+            encode_vh_op(op_s32_to_f32,   11u, 11u,   0u, 0u, 0u),                             // r11 = float(e)
+            encode_vh_op(op_fadd_lscale,  12u, 0x81u, 10u, 0u, 0u),                            // r12 = -1.0 + frexpm_log(x)
+            encode_vh_op(op_flogd,        13u, 10u,   0u, 0u, 0u),                             // r13 = log2(m)/(m-1)
+            encode_vh_op(op_fma,          14u, 12u,   13u, 0u, 0u, (11ULL << 16)),             // r14 = (m-1)*logd + e = log2(x)
+            encode_vh_op(op_fmul_rscale,  15u, 14u,   0x82u, 0u, 0u, (0x83ULL << 24)),         // r15 = log2(x)*(1/2.4)*2^24
+            encode_vh_op(op_f32_to_s32,   15u, 15u,   0u, 0u, 0u),                             // r15 = int(r15) (Q8.24)
+            encode_vh_op(op_fexp,         16u, 15u,   0xC0u, 0u, 0u),                          // r16 = exp2(r15 * 2^-24) = x^(1/2.4)
+            encode_vh_op(op_fma,          0u,  16u,   0x84u, 0u, 0u, (0x85ULL << 16)),         // r0 = 1.055 * x^(1/2.4) - 0.055
+            encode_vh_op(op_mov_i32,      1u,  0u,    0u, 0u, 0u),                             // r1 = r0
+            encode_vh_op(op_mov_i32,      2u,  0u,    0u, 0u, 0u),                             // r2 = r0
+            encode_vh_op(op_mov_i32,      3u,  0x86u, 0u, 0u, 0u),                             // r3 = 1.0f
+            encode_vh_op(op_blend,        0u,  0u,    0u, 0u, 8u, (4ULL << 33)),
+        };
+        run_gfx(fs_srgb, sizeof(fs_srgb), fau_srgb, 8u, nullptr, 0u, false);
+        // 1.055 * 0.2^(1/2.4) - 0.055 = 0.484529 -> round(0.484529 * 255) = 124 (0x7c)
+        CHECK(std::abs(static_cast<int>(fb[0]) - 124) <= 2);
+        CHECK(std::abs(static_cast<int>(fb[1]) - 124) <= 2);
+        CHECK(std::abs(static_cast<int>(fb[2]) - 124) <= 2);
+        CHECK(fb[3] == 255u);
+        std::printf("[PASS] Live Lavapipe Valhall hardware sRGB pow(0.2, 1/2.4) chain: RGBA=(%u,%u,%u,%u)\n",
+                    fb[0], fb[1], fb[2], fb[3]);
+    }
+
+    CHECK(spv_ctx.translate_successes >= 7u);
     CHECK(spv_ctx.translate_illegal_encs == 0u);
     vulkend_device_destroy(vdev);
 }

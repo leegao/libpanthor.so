@@ -36,6 +36,14 @@ VhSubgroupScanResult vh_scan_subgroup_usage(const VhCfg &cfg) noexcept {
     VhSubgroupScanResult res{};
     for (const auto &insn : cfg.insns) {
         if (insn.opcode >= kVhTotalSpecs) continue;
+        if (insn.fau_page == 3u) {
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint8_t se = insn.src[i];
+                if (se == 0xE2u || se == 0xE3u) {
+                    res.uses_subgroup = true;
+                }
+            }
+        }
         const VhLowerRule &rule = kVhLowerRules[insn.opcode];
         if (rule.dispatch != VH_LDISP_SUBGROUP) continue;
         res.uses_subgroup = true;

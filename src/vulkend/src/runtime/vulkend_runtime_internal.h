@@ -397,6 +397,7 @@ private:
     bool has_sync2_ = false;
     bool has_shader_float16_ = false;
     bool has_precise_occlusion_ = false;
+    bool has_depth_clamp_ = false;
     bool has_ext_mem_host_ = false;
     VkDeviceSize min_imported_host_align_ = 4096u;
     std::unordered_map<uint64_t, VkRenderPass> render_pass_cache_;

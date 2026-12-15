@@ -415,6 +415,16 @@ void unpack_mali_pixel(uint32_t fmt22, const uint8_t *in_buf, uint32_t bpp,
         }
     }
 
+    const bool is_srgb = ((fmt22 >> 20) & 1u) != 0u;
+    if (is_float && is_srgb) {
+        for (uint32_t c = 0; c < 3u; ++c) {
+            float v = bits_to_f32(raw_ch[c]);
+            float lin = (v <= 0.04045f)
+                            ? (v / 12.92f)
+                            : static_cast<float>(std::pow((static_cast<double>(v) + 0.055) / 1.055, 2.4));
+            raw_ch[c] = f32_to_bits(lin);
+        }
+    }
     for (uint32_t c = 0; c < 4u; ++c) out_rgba[c] = raw_ch[c];
     if (out_is_float) *out_is_float = is_float;
 }

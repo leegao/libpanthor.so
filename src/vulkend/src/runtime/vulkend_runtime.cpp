@@ -237,6 +237,10 @@ bool VulkanRuntime::create_device() {
         if (avail_feats.shaderInt64) {
             enabled_feats.shaderInt64 = VK_TRUE;
         }
+        if (avail_feats.depthClamp) {
+            enabled_feats.depthClamp = VK_TRUE;
+            has_depth_clamp_ = true;
+        }
     }
 
     bool ext_vertex_divisor = false;

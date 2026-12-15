@@ -1015,18 +1015,20 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
             break;
         case NTERP_EOP_FADD_LSCALE:
-            res = sf32_fadd_lscale(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
-                                   prep_f32(raw_s1, insn.swz[1], 37u, 36u),
-                                   static_cast<int32_t>(s2));
+            res = sf32_fadd_lscale_log(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                                       prep_f32(raw_s1, insn.swz[1], 37u, 36u));
             if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
             break;
-        case NTERP_EOP_FMUL_RSCALE:
+        case NTERP_EOP_FMUL_RSCALE: {
+            uint8_t src3_enc = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
+            int32_t scale = static_cast<int32_t>(read_src32_fast(warp, lane, src3_enc, insn.fau_page));
             res = sf32_fmul_rscale(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
                                    prep_f32(raw_s1, insn.swz[1], 37u, 36u),
-                                   static_cast<int32_t>(s2),
+                                   scale,
                                    static_cast<NterpRscaleSpecial>(insn.special & 3u));
             if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
             break;
+        }
         case NTERP_EOP_FMA_RSCALE: {
             uint8_t src3_enc = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
             int32_t scale = static_cast<int32_t>(read_src32_fast(warp, lane, src3_enc, insn.fau_page));
@@ -1055,10 +1057,10 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             break;
         }
         case NTERP_EOP_FEXP:
-            res = sf32_fexp(raw_s0);
+            res = (!is_v2 && insn.num_srcs >= 2u) ? sf32_fexp_q824(raw_s0) : sf32_fexp(raw_s0);
             break;
         case NTERP_EOP_FLOGD:
-            res = sf32_flogd(raw_s0);
+            res = sf32_flogd(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             break;
         case NTERP_EOP_FREXPE:
             res = static_cast<uint32_t>(sf32_frexpe(raw_s0, static_cast<NterpFrexpSpecial>(insn.special & 3u)));
@@ -2696,13 +2698,24 @@ def z3_eval_alu32_insn(
                 core = _z3_fclamp_f32(core, cl)
             if ftz_out:
                 core = _z3_ftz_f32(core)
-    elif op in ("fadd_rscale", "fadd_lscale"):
+    elif op == "fadd_rscale":
         cl = _z3_extract_field(word, fields["clamp_pos"], 2) if fields["clamp_pos"] != 255 else 0
         ftz_in = bool(entry["ftz_in"])
         a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
         b = _z3_apply_fp32_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0, ftz_in)
         sm = z3.fpAdd(z3.RNE(), z3.fpBVToFP(a, z3.Float32()), z3.fpBVToFP(b, z3.Float32()))
         core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_ldexp_f32", 2)(sm, s2))
+        if cl != 0:
+            core = _z3_fclamp_f32(core, cl)
+    elif op == "fadd_lscale":
+        cl = _z3_extract_field(word, fields["clamp_pos"], 2) if fields["clamp_pos"] != 255 else 0
+        ftz_in = bool(entry["ftz_in"])
+        a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+        b = _z3_apply_fp32_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0, ftz_in)
+        b_exp = z3.LShR(b, z3.BitVecVal(23, 32)) & z3.BitVecVal(0xFF, 32)
+        b_norm = z3.And(b_exp != z3.BitVecVal(0, 32), b_exp != z3.BitVecVal(255, 32))
+        b_scaled = z3.If(b_norm, (b & z3.BitVecVal(0x807FFFFF, 32)) | z3.BitVecVal(0x3F800000, 32), b)
+        core = z3.fpToIEEEBV(z3.fpAdd(z3.RNE(), z3.fpBVToFP(a, z3.Float32()), z3.fpBVToFP(b_scaled, z3.Float32())))
         if cl != 0:
             core = _z3_fclamp_f32(core, cl)
     elif op == "fmul_rscale":
@@ -2781,9 +2794,23 @@ def z3_eval_alu32_insn(
         a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
         core = z3.fpToIEEEBV(z3.fpSqrt(z3.RNE(), z3.fpBVToFP(a, z3.Float32())))
     elif op == "fexp":
-        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_exp2_f32", 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
+        if (not is_v2) and num_srcs >= 2:
+            q_fp = z3.fpSignedToFP(z3.RNE(), raw_s0, z3.Float32())
+            sc_fp = z3.fpMul(z3.RNE(), q_fp, z3.fpBVToFP(z3.BitVecVal(0x33800000, 32), z3.Float32()))
+            core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_exp2_f32", 1)(sc_fp))
+        else:
+            core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_exp2_f32", 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
     elif op == "flogd":
-        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_log2_f32", 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
+        ftz_in = bool(entry["ftz_in"])
+        x = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+        x_exp = z3.LShR(x, z3.BitVecVal(23, 32)) & z3.BitVecVal(0xFF, 32)
+        x_norm = z3.And(x_exp != z3.BitVecVal(0, 32), x_exp != z3.BitVecVal(255, 32))
+        m_bv = z3.If(x_norm, (x & z3.BitVecVal(0x807FFFFF, 32)) | z3.BitVecVal(0x3F800000, 32), x)
+        m_fp = z3.fpBVToFP(m_bv, z3.Float32())
+        lg_fp = _z3_sfu_uf("glsl_log2_f32", 1)(m_fp)
+        dm_fp = z3.fpSub(z3.RNE(), m_fp, z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32()))
+        q_bv = z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), lg_fp, dm_fp))
+        core = z3.If(m_bv == z3.BitVecVal(0x3F800000, 32), z3.BitVecVal(0x3FB8AA3B, 32), q_bv)
     elif op == "fsin_table":
         core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_sin_f32", 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
     elif op == "fcos_table":

@@ -8,6 +8,16 @@
 #include <cstdio>
 #include <cstring>
 
+#include <cstdlib>
+#define CHECK(cond)                                                                           \
+    do {                                                                                      \
+        if (!(cond)) {                                                                        \
+            std::fprintf(stderr, "[FAIL] %s:%d: CHECK(%s) failed\n", __FILE__, __LINE__,      \
+                         #cond);                                                              \
+            std::abort();                                                                     \
+        }                                                                                     \
+    } while (0)
+
 static inline uint32_t f2u(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 static inline float u2f(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 
@@ -146,6 +156,34 @@ int main() {
         assert(alu_mkvec_v2i8(0xDDCCBBAAu, 4 /*b01*/, 0x44332211u, 8 /*b02*/) == 0x3311BBAAu);
     }
 
-    std::printf("[PASS] test_nterp_softfloat_alu: FMIN/FMAX, clamps, RSCALE, FREXPE/M, LDEXP, FRCP/FRSQ FTZ, SWAR, shifts, IDPADD, MUX, MKVEC\n");
+    // 8. Valhall hardware sRGB pow(x, 1/2.4) chain: FADD_LSCALE.log, FLOGD, FMUL_RSCALE(src3=24), FEXP(Q8.24)
+    {
+        // FADD_LSCALE.log: a + frexpm_log(b) where normal b has biased exp forced to 127 ([1.0, 2.0))
+        CHECK(sf32_fadd_lscale_log(f2u(-1.0f), f2u(0.2f)) == f2u(-1.0f + 1.6f));
+        CHECK(sf32_fadd_lscale_log(f2u(-1.0f), f2u(1.0f)) == f2u(0.0f));
+        // FLOGD: log2(m) / (m - 1) with removable singularity 1/ln(2) at m = 1.0
+        CHECK(std::fabs(u2f(sf32_flogd(f2u(1.0f))) - (1.0f / std::log(2.0f))) < 1e-5f);
+        CHECK(std::fabs(u2f(sf32_flogd(f2u(0.2f))) - (std::log2(1.6f) / 0.6f)) < 1e-5f);
+        // FEXP(Q8.24): exp2(int32_t(s0) * 2^-24)
+        CHECK(std::fabs(u2f(sf32_fexp_q824(static_cast<uint32_t>(1 << 24))) - 2.0f) < 1e-5f);
+        CHECK(std::fabs(u2f(sf32_fexp_q824(static_cast<uint32_t>(-1 * (1 << 24)))) - 0.5f) < 1e-5f);
+
+        // Full 9-op Valhall sRGB power chain across representative linear inputs
+        const float xs[] = {0.01f, 0.05f, 0.2f, 0.5f, 0.75f, 1.0f};
+        for (float x : xs) {
+            uint32_t xu = f2u(x);
+            int32_t e = sf32_frexpe(xu, NTERP_FREXP_LOG);
+            uint32_t m_minus_1 = sf32_fadd_lscale_log(f2u(-1.0f), xu);
+            uint32_t logd = sf32_flogd(xu);
+            float log2_x = u2f(m_minus_1) * u2f(logd) + static_cast<float>(e);
+            uint32_t scaled = sf32_fmul_rscale(f2u(log2_x), f2u(1.0f / 2.4f), 24);
+            int32_t q824 = static_cast<int32_t>(std::lrintf(u2f(scaled)));
+            float got = u2f(sf32_fexp_q824(static_cast<uint32_t>(q824)));
+            float ref = std::pow(x, 1.0f / 2.4f);
+            CHECK(std::fabs(got - ref) < 1e-4f);
+        }
+    }
+
+    std::printf("[PASS] test_nterp_softfloat_alu: FMIN/FMAX, clamps, RSCALE, FREXPE/M, LDEXP, FRCP/FRSQ FTZ, SWAR, shifts, IDPADD, MUX, MKVEC, Valhall sRGB chain\n");
     return 0;
 }

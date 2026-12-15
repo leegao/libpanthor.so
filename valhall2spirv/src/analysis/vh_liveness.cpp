@@ -420,7 +420,11 @@ SpvId VhHybridRegFile::read_fau32(uint8_t fau_page, uint8_t index) {
     return load_in_buf_word(flat);
 }
 
-SpvId VhHybridRegFile::read_special64(uint8_t /*fau_page*/, uint8_t /*spec_idx*/) {
+SpvId VhHybridRegFile::read_special64(uint8_t fau_page, uint8_t spec_idx) {
+    if (fau_page == 3u && spec_idx == 1u && gl_subgroup_local_id_.valid()) {
+        const SpvId lid32 = mod_.emit_load(t_u32_, gl_subgroup_local_id_);
+        return mod_.emit_u_convert(mod_.type_int(64u, false), lid32);
+    }
     return mod_.const_u64(0ULL);
 }
 
