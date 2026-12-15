@@ -8,6 +8,7 @@ option(PANTHOR_FUZZER_ASAN "Build panthor_fuzzer with AddressSanitizer + UBSan" 
 add_library(panthor_fuzzer_core STATIC
     src/corpus_db.cpp
     src/oracle_nterp.cpp
+    src/oracle_spv_e2e.cpp
     src/oracle_v2s.cpp
     src/triage.cpp
     src/worker_pool.cpp
@@ -31,10 +32,45 @@ target_link_libraries(panthor_fuzzer_core
 
 add_executable(panthor_fuzzer src/main.cpp)
 target_compile_features(panthor_fuzzer PRIVATE cxx_std_20)
+target_compile_definitions(panthor_fuzzer PRIVATE
+    PANTHOR_REPO_ROOT="${CMAKE_SOURCE_DIR}"
+    PANTHOR_BUILD_DIR="${CMAKE_BINARY_DIR}"
+)
 target_include_directories(panthor_fuzzer PRIVATE
     ${CMAKE_SOURCE_DIR}/src/nterp/include
 )
 target_link_libraries(panthor_fuzzer PRIVATE panthor_fuzzer_core)
+
+# Opt-in Vulkan layer capturing guest SPIR-V modules on vkCreateShaderModule (Milestone F2.1)
+add_library(VkLayer_panthor_spv_tap SHARED
+    harness/csf_shader_tap.cpp
+)
+target_compile_features(VkLayer_panthor_spv_tap PRIVATE cxx_std_20)
+if(DEFINED WSI_NOOP_VULKAN_INCLUDE_DIR AND EXISTS "${WSI_NOOP_VULKAN_INCLUDE_DIR}")
+    target_include_directories(VkLayer_panthor_spv_tap PRIVATE "${WSI_NOOP_VULKAN_INCLUDE_DIR}")
+endif()
+target_link_libraries(VkLayer_panthor_spv_tap PRIVATE pthread)
+set(SPV_TAP_LAYER_LIB_PATH "${CMAKE_CURRENT_BINARY_DIR}/libVkLayer_panthor_spv_tap.so")
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/harness/VkLayer_panthor_spv_tap.json.in
+    ${CMAKE_CURRENT_BINARY_DIR}/VkLayer_panthor_spv_tap.json
+    @ONLY
+)
+
+# Standardized Compute & Graphics SPIR-V Harnesses (Milestone F3.1)
+add_executable(spv_compute_harness harness/spv_compute_harness.cpp)
+target_compile_features(spv_compute_harness PRIVATE cxx_std_20)
+if(DEFINED WSI_NOOP_VULKAN_INCLUDE_DIR AND EXISTS "${WSI_NOOP_VULKAN_INCLUDE_DIR}")
+    target_include_directories(spv_compute_harness PRIVATE "${WSI_NOOP_VULKAN_INCLUDE_DIR}")
+endif()
+target_link_libraries(spv_compute_harness PRIVATE dl)
+
+add_executable(spv_graphics_harness harness/spv_graphics_harness.cpp)
+target_compile_features(spv_graphics_harness PRIVATE cxx_std_20)
+if(DEFINED WSI_NOOP_VULKAN_INCLUDE_DIR AND EXISTS "${WSI_NOOP_VULKAN_INCLUDE_DIR}")
+    target_include_directories(spv_graphics_harness PRIVATE "${WSI_NOOP_VULKAN_INCLUDE_DIR}")
+endif()
+target_link_libraries(spv_graphics_harness PRIVATE dl)
 
 add_executable(test_fuzzer_worker_isolation tests/test_fuzzer_worker_isolation.cpp)
 target_compile_features(test_fuzzer_worker_isolation PRIVATE cxx_std_20)
@@ -48,8 +84,24 @@ set_tests_properties(test_fuzzer_worker_isolation PROPERTIES
     ENVIRONMENT "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
 )
 
+add_executable(test_fuzzer_lane_c_e2e tests/test_fuzzer_lane_c_e2e.cpp)
+target_compile_features(test_fuzzer_lane_c_e2e PRIVATE cxx_std_20)
+target_compile_definitions(test_fuzzer_lane_c_e2e PRIVATE
+    PANTHOR_REPO_ROOT="${CMAKE_SOURCE_DIR}"
+    PANTHOR_BUILD_DIR="${CMAKE_BINARY_DIR}"
+    PANTHOR_FUZZER_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}"
+)
+target_link_libraries(test_fuzzer_lane_c_e2e PRIVATE panthor_fuzzer_core)
+add_dependencies(test_fuzzer_lane_c_e2e
+    panthor_fuzzer
+    spv_compute_harness
+    spv_graphics_harness
+    VkLayer_panthor_spv_tap
+)
+add_test(NAME test_fuzzer_lane_c_e2e COMMAND test_fuzzer_lane_c_e2e)
+
 if(PANTHOR_FUZZER_ASAN)
-    foreach(_tgt panthor_fuzzer_core panthor_fuzzer test_fuzzer_worker_isolation)
+    foreach(_tgt panthor_fuzzer_core panthor_fuzzer test_fuzzer_worker_isolation test_fuzzer_lane_c_e2e)
         target_compile_options(${_tgt} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
         target_link_options(${_tgt} PRIVATE -fsanitize=address,undefined)
     endforeach()

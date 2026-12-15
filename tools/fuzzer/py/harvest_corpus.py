@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
 """
-Multi-source Valhall corpus harvester (Milestone F2.2).
+Multi-source Valhall & SPIR-V corpus harvester (Milestone F2.2).
 
 Combines:
   1. Legacy NVHC v1 fixtures (e.g. src/nterp/tests/fixtures/valhall_corpus_v10_v12.bin)
   2. Live CSF shader taps captured via PANTHOR_FUZZ_TAP_DIR (PanVK and/or Arm DDK r54p3)
-  3. Optional offline SPIR-V directories compiled via panfrost_vk_compile
-  4. Optional 639-spec gap filling (--fill-specs)
+  3. Offline SPIR-V directories (e.g. oracles/corpus_synth_probes/, bcn_bc7.spv)
+     compiled via third_party/prebuilts/vulkan_panfrost/panfrost_vk_compile
+     across configurable Valhall architectures (default: v10, v11, v12, v14)
+  4. Validated SPIR-V donor pool collection (--collect-spv-dir -> --donor-dir + donors.txt)
+  5. Optional 639-spec gap filling (--fill-specs)
 
-Outputs a single SHA-256-deduplicated NVHC v2 corpus (.nvh2).
+Outputs a single SHA-256-deduplicated NVHC v2 corpus (.nvh2) and an optional
+validated spirv-fuzz donor directory.
 """
 
 import argparse
+import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import List, Set
 
 
-def run_cmd(cmd, env=None):
+def run_cmd(cmd: List[str], env=None) -> str:
     res = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if res.returncode != 0:
         sys.stderr.write(f"Command failed ({res.returncode}): {' '.join(cmd)}\n")
@@ -31,27 +38,94 @@ def run_cmd(cmd, env=None):
     return res.stdout.strip()
 
 
-def compile_spv_dir_with_panfrost(spv_dir: Path, panfrost_cli: Path, out_tap: Path) -> int:
-    """Compiles *.spv files in spv_dir using panfrost_vk_compile into raw .bin files."""
-    if not panfrost_cli.is_file() or not spv_dir.is_dir():
+def compile_spv_paths_with_panfrost(
+    spv_paths: List[Path],
+    panfrost_cli: Path,
+    archs: List[int],
+    out_tap: Path,
+) -> int:
+    """Compiles .spv files via panfrost_vk_compile across target Valhall archs."""
+    if not panfrost_cli.is_file() or not spv_paths:
         return 0
     out_tap.mkdir(parents=True, exist_ok=True)
     compiled = 0
-    for spv in sorted(spv_dir.glob("*.spv")):
-        out_bin = out_tap / (spv.stem + ".bin")
-        res = subprocess.run(
-            [str(panfrost_cli), "--stage", "compute", "--gpu-id", "0xb802", str(spv), "-o", str(out_bin)],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode == 0 and out_bin.is_file() and out_bin.stat().st_size >= 8:
-            meta = out_tap / (spv.stem + ".meta")
-            meta.write_text(f"stage=compute\ngpu_arch=11\ncode_bytes={out_bin.stat().st_size}\nfau_count=0\n")
-            compiled += 1
+    for spv in spv_paths:
+        for arch in archs:
+            stem = f"{spv.stem}_v{arch}"
+            out_bin = out_tap / (stem + ".bin")
+            res = subprocess.run(
+                [str(panfrost_cli), "--arch", str(arch), str(spv), str(out_bin)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0 and out_bin.is_file() and out_bin.stat().st_size >= 8:
+                meta = out_tap / (stem + ".meta")
+                meta.write_text(
+                    f"stage=compute\ngpu_arch={arch}\ncode_bytes={out_bin.stat().st_size}\nfau_count=0\n",
+                    encoding="utf-8",
+                )
+                compiled += 1
     return compiled
 
 
+def collect_valid_spv_donors(
+    spv_dirs: List[Path],
+    extra_spv_files: List[Path],
+    donor_dir: Path,
+    spirv_val: Path,
+) -> int:
+    """Deduplicates (SHA-256) and validates .spv modules with spirv-val into donor_dir."""
+    donor_dir.mkdir(parents=True, exist_ok=True)
+    seen: Set[str] = set()
+    # Preserve any already-validated donors in donor_dir.
+    for existing in sorted(donor_dir.glob("*.spv")):
+        data = existing.read_bytes()
+        seen.add(hashlib.sha256(data).hexdigest())
+
+    candidates: List[Path] = []
+    for d in spv_dirs:
+        if d.is_dir():
+            candidates.extend(sorted(d.rglob("*.spv")))
+    for f in extra_spv_files:
+        if f.is_file():
+            candidates.append(f)
+
+    added = 0
+    for spv in candidates:
+        try:
+            data = spv.read_bytes()
+        except OSError:
+            continue
+        if len(data) < 20 or (len(data) % 4) != 0:
+            continue
+        if data[:4] != b"\x03\x02\x23\x07":
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in seen:
+            continue
+        r = subprocess.run(
+            [str(spirv_val), str(spv)],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            continue
+        dst = donor_dir / f"donor_{digest[:16]}.spv"
+        dst.write_bytes(data)
+        seen.add(digest)
+        added += 1
+
+    all_donors = sorted(donor_dir.glob("*.spv"))
+    (donor_dir / "donors.txt").write_text(
+        "\n".join(str(p.resolve()) for p in all_donors) + ("\n" if all_donors else ""),
+        encoding="utf-8",
+    )
+    print(f"SPIR-V donors in {donor_dir}: total={len(all_donors)} (newly_added={added})")
+    return len(all_donors)
+
+
 def main() -> int:
+    repo_root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description="Harvest multi-source Valhall shaders into NVHC v2")
     parser.add_argument("--fuzzer", default="build/tools/fuzzer/panthor_fuzzer",
                         help="Path to panthor_fuzzer binary")
@@ -59,10 +133,18 @@ def main() -> int:
                         help="Optional legacy NVHC v1 corpus to import first")
     parser.add_argument("--tap-dir", action="append", default=[],
                         help="Tapped shader dir as compiler:path (e.g. panvk:/path or ddk:/path)")
-    parser.add_argument("--spv-dir", default="",
-                        help="Optional directory of .spv compute shaders to compile via panfrost_vk_compile")
+    parser.add_argument("--spv-dir", action="append", default=[],
+                        help="Directory of .spv shaders to compile via panfrost_vk_compile (repeatable)")
+    parser.add_argument("--spv-file", action="append", default=[],
+                        help="Individual .spv file to compile via panfrost_vk_compile (repeatable)")
+    parser.add_argument("--archs", default="11",
+                        help="Comma-separated Valhall archs for panfrost_vk_compile (e.g. 10,11,12,14)")
     parser.add_argument("--panfrost-cli", default="third_party/prebuilts/vulkan_panfrost/panfrost_vk_compile",
                         help="Path to panfrost_vk_compile")
+    parser.add_argument("--collect-spv-dir", action="append", default=[],
+                        help="Directory of raw .spv files to validate into --donor-dir (repeatable)")
+    parser.add_argument("--donor-dir", default="",
+                        help="Output directory for validated spirv-fuzz donors + donors.txt")
     parser.add_argument("--fill-specs", action="store_true",
                         help="Synthesize minimal legal probes for any 0-hit spec IDs (achieves 639/639)")
     parser.add_argument("--out", required=True, help="Output NVHC v2 path (.nvh2)")
@@ -97,9 +179,23 @@ def main() -> int:
         print(run_cmd(cmd))
         current = out_path
 
-    if args.spv_dir and Path(args.spv_dir).is_dir():
+    spv_to_compile: List[Path] = []
+    for d in args.spv_dir:
+        dp = Path(d)
+        if dp.is_dir():
+            spv_to_compile.extend(sorted(dp.glob("*.spv")))
+    for f in args.spv_file:
+        fp = Path(f)
+        if fp.is_file():
+            spv_to_compile.append(fp)
+
+    if spv_to_compile:
+        archs = [int(x.strip()) for x in args.archs.split(",") if x.strip()]
         with tempfile.TemporaryDirectory(prefix="spv_harvest_") as td:
-            n = compile_spv_dir_with_panfrost(Path(args.spv_dir), Path(args.panfrost_cli), Path(td))
+            n = compile_spv_paths_with_panfrost(
+                spv_to_compile, Path(args.panfrost_cli), archs, Path(td)
+            )
+            print(f"panfrost_vk_compile produced {n} Valhall binaries across archs={archs}")
             if n > 0:
                 cmd = [str(fuzzer), "--mode=ingest-tap",
                        f"--tap-dir={td}", "--compiler=panvk", f"--out={out_path}"]
@@ -114,6 +210,15 @@ def main() -> int:
             cmd.append(f"--corpus={current}")
         print(run_cmd(cmd))
         current = out_path
+
+    if args.donor_dir:
+        spirv_val = repo_root / "third_party/prebuilts/spirv-tools/bin/spirv-val"
+        if not spirv_val.is_file():
+            found = shutil.which("spirv-val")
+            spirv_val = Path(found) if found else spirv_val
+        collect_dirs = [Path(d) for d in args.collect_spv_dir] + [Path(d) for d in args.spv_dir]
+        extra_files = [Path(f) for f in args.spv_file]
+        collect_valid_spv_donors(collect_dirs, extra_files, Path(args.donor_dir), spirv_val)
 
     if current is None:
         sys.stderr.write("No input sources provided.\n")

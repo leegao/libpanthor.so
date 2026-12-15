@@ -1,6 +1,7 @@
 #include "fuzzer/corpus_db.h"
 #include "fuzzer/coverage_map.h"
 #include "fuzzer/oracle_runner.h"
+#include "fuzzer/oracle_spv_e2e.h"
 #include "fuzzer/triage.h"
 #include "fuzzer/worker_ipc.h"
 
@@ -117,19 +118,23 @@ ShaderStage parse_stage(const std::string &s) {
 void print_usage(const char *argv0) {
     std::fprintf(stderr,
                  "Usage: %s [options]\n"
-                 "  --mode=isa|corpus|replay-single|convert-v1|corpus-info\n"
+                 "  --mode=isa|corpus|replay-single|convert-v1|corpus-info|ingest-tap|fill-specs|spv-e2e\n"
                  "  --workers=N          Worker processes (default: 1)\n"
-                 "  --timeout-ms=MS      Per-case watchdog timeout in ms (default: 2000)\n"
+                 "  --timeout-ms=MS      Per-case watchdog timeout in ms (default: 2000; 8000 for spv-e2e)\n"
                  "  --cases=N            Number of ISA cases to run (default: 50)\n"
                  "  --seed=N             PRNG seed (default: 1337)\n"
                  "  --arch=N             Valhall GPU arch 9..14 (default: 11)\n"
                  "  --corpus=PATH        NVHC v1 or v2 corpus file\n"
-                 "  --out=PATH           Output NVHC v2 path (for --mode=convert-v1)\n"
+                 "  --out=PATH           Output NVHC v2 path (for convert-v1/ingest-tap/fill-specs)\n"
                  "  --out-dir=DIR        Triage reproducer directory (default: fuzzer_out)\n"
                  "  --json-report=PATH   Optional JSON summary output path\n"
                  "  --input=PATH         Raw Valhall binary (for --mode=replay-single)\n"
                  "  --state=PATH         Initial 64xu32 register binary (for --mode=replay-single)\n"
-                 "  --stage=STAGE        Shader stage: compute|vertex|fragment (default: compute)\n"
+                 "  --spv=PATH           Compute or Vertex SPIR-V path (for --mode=spv-e2e)\n"
+                 "  --fs=PATH            Fragment SPIR-V path (for graphics --mode=spv-e2e)\n"
+                 "  --ref-spv=PATH       Optional metamorphic reference S0 SPIR-V (for --mode=spv-e2e)\n"
+                 "  --icd=panvk|ddk|both Guest ICD for --mode=spv-e2e (default: both)\n"
+                 "  --stage=STAGE        Shader stage: compute|vertex|fragment|graphics (default: compute)\n"
                  "  --no-validate        Skip spirv-val validation\n"
                  "  --no-exec            Skip Lavapipe lockstep execution\n",
                  argv0);
@@ -154,7 +159,7 @@ bool load_any_corpus(const std::string &path, CorpusDb &db) {
 int main(int argc, char **argv) {
     std::string mode = "isa";
     uint32_t workers = 1;
-    uint32_t timeout_ms = 2000;
+    uint32_t timeout_ms = 0;
     uint32_t cases = 50;
     uint64_t seed = 1337;
     uint8_t gpu_arch = 11;
@@ -166,6 +171,13 @@ int main(int argc, char **argv) {
     std::string json_report_path;
     std::string input_path;
     std::string state_path;
+    std::string spv_path;
+    std::string fs_spv_path;
+    std::string ref_spv_path;
+    std::string icd_str = "both";
+    std::string stage_str = "compute";
+    std::string repo_root = PANTHOR_REPO_ROOT;
+    std::string build_dir = PANTHOR_BUILD_DIR;
     ShaderStage stage = ShaderStage::Compute;
     bool validate_spirv = true;
     bool execute_lockstep = true;
@@ -206,8 +218,21 @@ int main(int argc, char **argv) {
             input_path = arg.substr(8);
         } else if (starts("--state=")) {
             state_path = arg.substr(8);
+        } else if (starts("--spv=")) {
+            spv_path = arg.substr(6);
+        } else if (starts("--fs=")) {
+            fs_spv_path = arg.substr(5);
+        } else if (starts("--ref-spv=")) {
+            ref_spv_path = arg.substr(10);
+        } else if (starts("--icd=")) {
+            icd_str = arg.substr(6);
+        } else if (starts("--repo-root=")) {
+            repo_root = arg.substr(12);
+        } else if (starts("--build-dir=")) {
+            build_dir = arg.substr(12);
         } else if (starts("--stage=")) {
-            stage = parse_stage(arg.substr(8));
+            stage_str = arg.substr(8);
+            stage = parse_stage(stage_str);
         } else if (arg == "--no-validate") {
             validate_spirv = false;
         } else if (arg == "--no-exec") {
@@ -218,6 +243,46 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+
+    if (mode == "spv-e2e") {
+        if (spv_path.empty()) {
+            std::fprintf(stderr, "--mode=spv-e2e requires --spv=<shader.spv>\n");
+            return 2;
+        }
+        SpvE2eConfig cfg;
+        cfg.repo_root = repo_root;
+        cfg.build_dir = build_dir;
+        cfg.timeout_ms = timeout_ms > 0 ? timeout_ms : 8000;
+        OracleSpvE2e oracle(cfg);
+
+        std::vector<GuestIcd> icds;
+        if (icd_str == "panvk") icds.push_back(GuestIcd::PanVK);
+        else if (icd_str == "ddk" || icd_str == "ddk_r54p3") icds.push_back(GuestIcd::DdkR54p3);
+        else {
+            icds.push_back(GuestIcd::PanVK);
+            icds.push_back(GuestIcd::DdkR54p3);
+        }
+
+        bool all_match = true;
+        for (GuestIcd icd : icds) {
+            SpvE2eResult res = (stage_str == "graphics" && !fs_spv_path.empty())
+                                   ? oracle.run_graphics(spv_path, fs_spv_path, icd)
+                                   : oracle.run_compute(spv_path, icd, ref_spv_path);
+            std::printf("SPV_E2E icd=%s verdict=%s nterp_replayed=%d",
+                        guest_icd_name(icd), e2e_verdict_name(res.verdict),
+                        res.nterp_replayed ? 1 : 0);
+            if (!res.detail.empty()) {
+                std::printf(" detail=%s", res.detail.c_str());
+            }
+            std::printf("\n");
+            if (res.verdict != E2eVerdict::Match) {
+                all_match = false;
+            }
+        }
+        return all_match ? 0 : 1;
+    }
+
+    if (timeout_ms == 0) timeout_ms = 2000;
 
     if (mode == "dump-spec-names") {
         for (uint32_t id = 0; id < nterp::kNterpTotalSpecs; ++id) {
@@ -383,8 +448,6 @@ int main(int argc, char **argv) {
             fc.gpu_arch = entry.gpu_arch;
             fc.stage = entry.stage;
             fc.validate_spirv = validate_spirv;
-            // Real harvested shaders require descriptor/buffer context for execution unless
-            // a snapshot is attached; translate + spirv-val runs unconditionally.
             fc.execute_lockstep = execute_lockstep && !entry.exec_snapshot.ssbos.empty();
             fc.valhall_words.resize(entry.valhall_bytes.size() / 8);
             std::memcpy(fc.valhall_words.data(), entry.valhall_bytes.data(),
