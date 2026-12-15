@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Parametric high-ROI shader stress generator (Milestone F5.2).
+"""Parametric high-ROI shader stress generator (Milestone F5.2 / v81).
 
-Generates >= 200 parameterized Vulkan 1.1/1.3 SPIR-V stress shaders across 6
+Generates >= 260 parameterized Vulkan 1.1/1.2 SPIR-V stress shaders across 11
 families targeting Valhall compiler and valhall2spirv corner cases:
-  1. switch_cfg     (40) : Multi-case OpSwitch (4..12 cases) + diamond branches
-  2. reg_spill      (40) : High register pressure (48..64 live SSA accumulators)
-  3. mixed_arith    (40) : Mixed f32/i32/u32 arithmetic, bitfields, GLSL.std.450
-  4. ssbo_chase     (30) : Dependent indirect SSBO indexing / pointer chasing
-  5. divergent_loop (30) : Thread-ID predicated loops with break/continue paths
-  6. frag_discard   (30) : Fragment OpKill (discard) + multi-channel color math
+  1.  switch_cfg      (40) : Multi-case OpSwitch (4..12 cases) + diamond branches
+  2.  reg_spill       (40) : High register pressure (48..64 live SSA accumulators)
+  3.  mixed_arith     (40) : Mixed f32/i32/u32 arithmetic, bitfields, GLSL.std.450
+  4.  ssbo_chase      (30) : Dependent indirect SSBO indexing / pointer chasing
+  5.  divergent_loop  (30) : Thread-ID predicated loops with break/continue paths
+  6.  frag_discard    (30) : Fragment OpKill (discard) + multi-channel color math
+  7.  narrow_wide     (15) : Float16 + Int8 + Int64 arithmetic and conversions
+  8.  bda_pointers    (10) : PhysicalStorageBuffer64 BDA pointer arithmetic/load/store
+  9.  subgroup_ballot (10) : GroupNonUniformBallot + Shuffle/ShuffleXor (LocalSize 8 1 1)
+  10. frag_mrt_depth  (10) : Dual-RT MRT (Location 0+1) + DepthReplacing gl_FragDepth
+  11. irreducible_cfg (10) : State-machine switch-inside-loop CFG for structurizer stress
 
 All compute shaders conform to the spv_compute_harness 2-SSBO ABI (set=0,
 binding=0 InputBuf; set=0, binding=1 OutputBuf). All fragment shaders conform
-to spv_graphics_harness (Location 0..2 inputs -> Location 0 RGBA output).
+to spv_graphics_harness (Location 0..1 inputs -> Location 0..1 RGBA output).
 Every shader is assembled and validated with vendored spirv-as & spirv-val.
 """
 
@@ -23,24 +28,60 @@ import sys
 from pathlib import Path
 
 
-def compute_header(need_gid: bool = False, need_glsl: bool = False) -> str:
-    ext = '%ext = OpExtInstImport "GLSL.std.450"\n' if need_glsl else ""
-    ep_vars = " %gl_gid" if need_gid else ""
-    gid_dec = "OpDecorate %gl_gid BuiltIn GlobalInvocationId\n" if need_gid else ""
-    gid_types = (
-        "%v3u = OpTypeVector %u32 3\n"
-        "%p_in_v3u = OpTypePointer Input %v3u\n"
-        "%p_in_u = OpTypePointer Input %u32\n"
-        "%gl_gid = OpVariable %p_in_v3u Input\n"
-        if need_gid
-        else ""
-    )
-    return f"""OpCapability Shader
-{ext}OpMemoryModel Logical GLSL450
+def compute_header(
+    need_gid: bool = False,
+    need_glsl: bool = False,
+    local_size: tuple[int, int, int] = (1, 1, 1),
+    extra_caps: list[str] | None = None,
+    extra_exts: list[str] | None = None,
+    memory_model: str = "Logical GLSL450",
+    need_lid: bool = False,
+    use_storage_buffer: bool = False,
+    extra_decs: list[str] | None = None,
+) -> str:
+    caps = ["OpCapability Shader"]
+    for c in extra_caps or []:
+        caps.append(f"OpCapability {c}")
+    exts = [f'OpExtension "{e}"' for e in (extra_exts or [])]
+    ext_inst = '%ext = OpExtInstImport "GLSL.std.450"\n' if need_glsl else ""
+    ep_vars_list = []
+    if need_gid:
+        ep_vars_list.append("%gl_gid")
+    if need_lid:
+        ep_vars_list.append("%gl_lid")
+    if use_storage_buffer:
+        ep_vars_list.extend(["%in_buf", "%out_buf"])
+    ep_vars = (" " + " ".join(ep_vars_list)) if ep_vars_list else ""
+
+    decs = []
+    if need_gid:
+        decs.append("OpDecorate %gl_gid BuiltIn GlobalInvocationId")
+    if need_lid:
+        decs.append("OpDecorate %gl_lid BuiltIn LocalInvocationId")
+    for d in extra_decs or []:
+        decs.append(d)
+    dec_block = ("\n".join(decs) + "\n") if decs else ""
+
+    builtin_types = ""
+    if need_gid or need_lid:
+        builtin_types += (
+            "%v3u = OpTypeVector %u32 3\n"
+            "%p_in_v3u = OpTypePointer Input %v3u\n"
+            "%p_in_u = OpTypePointer Input %u32\n"
+        )
+        if need_gid:
+            builtin_types += "%gl_gid = OpVariable %p_in_v3u Input\n"
+        if need_lid:
+            builtin_types += "%gl_lid = OpVariable %p_in_v3u Input\n"
+
+    caps_block = "\n".join(caps + exts)
+    lx, ly, lz = local_size
+    return f"""{caps_block}
+{ext_inst}OpMemoryModel {memory_model}
 OpEntryPoint GLCompute %main "main"{ep_vars}
-OpExecutionMode %main LocalSize 1 1 1
-{gid_dec}OpDecorate %arr_u ArrayStride 4
-OpDecorate %buf_s BufferBlock
+OpExecutionMode %main LocalSize {lx} {ly} {lz}
+{dec_block}OpDecorate %arr_u ArrayStride 4
+OpDecorate %buf_s {"Block" if use_storage_buffer else "BufferBlock"}
 OpMemberDecorate %buf_s 0 Offset 0
 OpDecorate %in_buf DescriptorSet 0
 OpDecorate %in_buf Binding 0
@@ -62,11 +103,11 @@ OpDecorate %out_buf Binding 1
 %i0 = OpConstant %i32 0
 %arr_u = OpTypeArray %u32 %c64
 %buf_s = OpTypeStruct %arr_u
-%p_buf = OpTypePointer Uniform %buf_s
-%p_u = OpTypePointer Uniform %u32
-%in_buf = OpVariable %p_buf Uniform
-%out_buf = OpVariable %p_buf Uniform
-{gid_types}"""
+%p_buf = OpTypePointer {"StorageBuffer" if use_storage_buffer else "Uniform"} %buf_s
+%p_u = OpTypePointer {"StorageBuffer" if use_storage_buffer else "Uniform"} %u32
+%in_buf = OpVariable %p_buf {"StorageBuffer" if use_storage_buffer else "Uniform"}
+%out_buf = OpVariable %p_buf {"StorageBuffer" if use_storage_buffer else "Uniform"}
+{builtin_types}"""
 
 
 def gen_switch_cfg(idx: int) -> str:
@@ -137,16 +178,13 @@ def gen_reg_spill(idx: int) -> str:
         "%p0 = OpAccessChain %p_u %in_buf %i0 %c0",
         "%v0 = OpLoad %u32 %p0",
     ]
-    # Phase 1: materialize nregs simultaneously live values
     for k in range(nregs):
         op = "OpIAdd" if (k + idx) % 2 == 0 else "OpBitwiseXor"
         prev = "%v0" if k == 0 else f"%r_{k - 1}"
         lines.append(f"%r_{k} = {op} %u32 {prev} %ci_{k}")
-    # Phase 2: cross-combine them so all nregs stay live across the middle
     for k in range(nregs):
         peer = (k + 17 + (idx % 7)) % nregs
         lines.append(f"%m_{k} = OpIAdd %u32 %r_{k} %r_{peer}")
-    # Phase 3: fold into output
     acc = "%m_0"
     for k in range(1, nregs):
         nxt = f"%acc_{k}"
@@ -215,7 +253,7 @@ def gen_ssbo_chase(idx: int) -> str:
     stride = 1 + (idx % 7)
     lines = [
         f"%kstride = OpConstant %u32 {stride}",
-        f"%kmask = OpConstant %u32 63",
+        "%kmask = OpConstant %u32 63",
         "%main = OpFunction %void None %fn_t",
         "%entry = OpLabel",
         "%p0 = OpAccessChain %p_u %in_buf %i0 %c0",
@@ -335,8 +373,259 @@ OpFunctionEnd
 """
 
 
+def gen_narrow_wide(idx: int) -> str:
+    """Float16 + Int8 + Int64 arithmetic and width conversions."""
+    k8 = 1 + (idx * 13) % 120
+    k64 = 0x100000005 + idx * 0x01010101
+    f16_k = 0.25 + 0.125 * (idx % 6)
+    return (
+        compute_header(extra_caps=["Float16", "Int8", "Int64"])
+        + f"""%f16 = OpTypeFloat 16
+%i8 = OpTypeInt 8 1
+%u64 = OpTypeInt 64 0
+%k8 = OpConstant %i8 {k8}
+%k64 = OpConstant %u64 {k64}
+%sh32 = OpConstant %u64 32
+%fh_k = OpConstant %f16 {f16_k}
+%main = OpFunction %void None %fn_t
+%entry = OpLabel
+%p0 = OpAccessChain %p_u %in_buf %i0 %c0
+%p1 = OpAccessChain %p_u %in_buf %i0 %c1
+%u0 = OpLoad %u32 %p0
+%u1 = OpLoad %u32 %p1
+%b0 = OpSConvert %i8 %u0
+%b1 = OpIAdd %i8 %b0 %k8
+%b2 = OpIMul %i8 %b1 %b0
+%b_ext = OpSConvert %i32 %b2
+%b_u = OpBitcast %u32 %b_ext
+%f0 = OpConvertUToF %f32 %u0
+%h0 = OpFConvert %f16 %f0
+%h1 = OpFMul %f16 %h0 %fh_k
+%h2 = OpFAdd %f16 %h1 %fh_k
+%f_back = OpFConvert %f32 %h2
+%h_bits = OpBitcast %u32 %f_back
+%w0 = OpUConvert %u64 %u0
+%w1 = OpUConvert %u64 %u1
+%w1_hi = OpShiftLeftLogical %u64 %w1 %sh32
+%w_full = OpBitwiseOr %u64 %w0 %w1_hi
+%w_sum = OpIAdd %u64 %w_full %k64
+%w_lo = OpUConvert %u32 %w_sum
+%w_hi64 = OpShiftRightLogical %u64 %w_sum %sh32
+%w_hi = OpUConvert %u32 %w_hi64
+%r0 = OpBitwiseXor %u32 %b_u %h_bits
+%r1 = OpIAdd %u32 %w_lo %w_hi
+%p_out0 = OpAccessChain %p_u %out_buf %i0 %c0
+%p_out1 = OpAccessChain %p_u %out_buf %i0 %c1
+OpStore %p_out0 %r0
+OpStore %p_out1 %r1
+OpReturn
+OpFunctionEnd
+"""
+    )
+
+
+def gen_bda_pointers(idx: int) -> str:
+    """PhysicalStorageBuffer64 BDA pointer construction, load, and store."""
+    stride_bytes = 4 * (1 + (idx % 4))
+    xor_k = 0x5A5A0001 + idx * 0x1111
+    return (
+        compute_header(
+            extra_caps=["Int64", "PhysicalStorageBufferAddresses"],
+            extra_exts=["SPV_KHR_physical_storage_buffer"],
+            memory_model="PhysicalStorageBuffer64 GLSL450",
+            use_storage_buffer=True,
+            extra_decs=["OpDecorate %bda_box Block", "OpMemberDecorate %bda_box 0 Offset 0"],
+        )
+        + f"""%u64 = OpTypeInt 64 0
+%bda_box = OpTypeStruct %u32
+%p_bda = OpTypePointer PhysicalStorageBuffer %bda_box
+%p_bda_u = OpTypePointer PhysicalStorageBuffer %u32
+%k_sh32 = OpConstant %u64 32
+%k_off = OpConstant %u64 {stride_bytes}
+%k_xor = OpConstant %u32 {xor_k}
+%main = OpFunction %void None %fn_t
+%entry = OpLabel
+%p0 = OpAccessChain %p_u %in_buf %i0 %c0
+%p1 = OpAccessChain %p_u %in_buf %i0 %c1
+%lo = OpLoad %u32 %p0
+%hi = OpLoad %u32 %p1
+%lo64 = OpUConvert %u64 %lo
+%hi64 = OpUConvert %u64 %hi
+%hi_sh = OpShiftLeftLogical %u64 %hi64 %k_sh32
+%addr0 = OpBitwiseOr %u64 %lo64 %hi_sh
+%addr1 = OpIAdd %u64 %addr0 %k_off
+%ptr0 = OpConvertUToPtr %p_bda %addr0
+%ptr1 = OpConvertUToPtr %p_bda %addr1
+%f0 = OpAccessChain %p_bda_u %ptr0 %i0
+%f1 = OpAccessChain %p_bda_u %ptr1 %i0
+%v0 = OpLoad %u32 %f0 Aligned 4
+%v1 = OpBitwiseXor %u32 %v0 %k_xor
+OpStore %f1 %v1 Aligned 4
+%p_out0 = OpAccessChain %p_u %out_buf %i0 %c0
+OpStore %p_out0 %v1
+OpReturn
+OpFunctionEnd
+"""
+    )
+
+
+def gen_subgroup_ballot(idx: int) -> str:
+    """GroupNonUniformBallot + Shuffle + ShuffleXor at LocalSize 8 1 1."""
+    mask = 1 + (idx % 7)
+    lane_sel = idx % 8
+    return (
+        compute_header(
+            local_size=(8, 1, 1),
+            extra_caps=["GroupNonUniform", "GroupNonUniformBallot", "GroupNonUniformShuffle"],
+            need_lid=True,
+        )
+        + f"""%v4u = OpTypeVector %u32 4
+%scope_sg = OpConstant %u32 3
+%k_mask = OpConstant %u32 {mask}
+%k_lane = OpConstant %u32 {lane_sel}
+%main = OpFunction %void None %fn_t
+%entry = OpLabel
+%p_lx = OpAccessChain %p_in_u %gl_lid %c0
+%lx = OpLoad %u32 %p_lx
+%p_in = OpAccessChain %p_u %in_buf %i0 %lx
+%val = OpLoad %u32 %p_in
+%bit = OpBitwiseAnd %u32 %val %c1
+%pred = OpINotEqual %bool %bit %c0
+%ballot = OpGroupNonUniformBallot %v4u %scope_sg %pred
+%b0 = OpCompositeExtract %u32 %ballot 0
+%shuf = OpGroupNonUniformShuffle %u32 %scope_sg %val %k_lane
+%sxor = OpGroupNonUniformShuffleXor %u32 %scope_sg %val %k_mask
+%mix0 = OpBitwiseXor %u32 %b0 %shuf
+%mix1 = OpIAdd %u32 %mix0 %sxor
+%p_out = OpAccessChain %p_u %out_buf %i0 %lx
+OpStore %p_out %mix1
+OpReturn
+OpFunctionEnd
+"""
+    )
+
+
+def gen_frag_mrt_depth(idx: int) -> str:
+    """Fragment shader with 2 MRT color outputs + gl_FragDepth replacement."""
+    depth_bias = 0.1 + 0.05 * (idx % 8)
+    scale = 0.4 + 0.1 * (idx % 5)
+    return f"""OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %in0 %in1 %out0 %out1 %out_depth
+OpExecutionMode %main OriginUpperLeft
+OpExecutionMode %main DepthReplacing
+OpDecorate %in0 Location 0
+OpDecorate %in1 Location 1
+OpDecorate %out0 Location 0
+OpDecorate %out1 Location 1
+OpDecorate %out_depth BuiltIn FragDepth
+%void = OpTypeVoid
+%fn_t = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v4 = OpTypeVector %f32 4
+%p_in = OpTypePointer Input %v4
+%p_out_v4 = OpTypePointer Output %v4
+%p_out_f = OpTypePointer Output %f32
+%f_bias = OpConstant %f32 {depth_bias}
+%f_sc = OpConstant %f32 {scale}
+%f_half = OpConstant %f32 0.5
+%v_sc = OpConstantComposite %v4 %f_sc %f_sc %f_sc %f_half
+%in0 = OpVariable %p_in Input
+%in1 = OpVariable %p_in Input
+%out0 = OpVariable %p_out_v4 Output
+%out1 = OpVariable %p_out_v4 Output
+%out_depth = OpVariable %p_out_f Output
+%main = OpFunction %void None %fn_t
+%entry = OpLabel
+%c0 = OpLoad %v4 %in0
+%c1 = OpLoad %v4 %in1
+%sum = OpFAdd %v4 %c0 %c1
+%diff = OpFSub %v4 %c0 %c1
+%rt0 = OpFMul %v4 %sum %v_sc
+%rt1 = OpFMul %v4 %diff %v_sc
+%r = OpCompositeExtract %f32 %c0 0
+%d0 = OpFMul %f32 %r %f_half
+%d1 = OpFAdd %f32 %d0 %f_bias
+OpStore %out0 %rt0
+OpStore %out1 %rt1
+OpStore %out_depth %d1
+OpReturn
+OpFunctionEnd
+"""
+
+
+def gen_irreducible_cfg(idx: int) -> str:
+    """State-machine switch-inside-loop CFG stressing structurizer & loop latches."""
+    max_steps = 5 + (idx % 7)
+    k0 = 11 + idx * 3
+    k1 = 29 + idx * 5
+    k2 = 47 + idx * 7
+    return (
+        compute_header()
+        + f"""%ksteps = OpConstant %u32 {max_steps}
+%k0 = OpConstant %u32 {k0}
+%k1 = OpConstant %u32 {k1}
+%k2 = OpConstant %u32 {k2}
+%main = OpFunction %void None %fn_t
+%entry = OpLabel
+%p0 = OpAccessChain %p_u %in_buf %i0 %c0
+%p1 = OpAccessChain %p_u %in_buf %i0 %c1
+%v0 = OpLoad %u32 %p0
+%v1 = OpLoad %u32 %p1
+%init_st = OpBitwiseAnd %u32 %v0 %c3
+OpBranch %loop_hdr
+%loop_hdr = OpLabel
+%step = OpPhi %u32 %c0 %entry %step_next %loop_cont
+%st = OpPhi %u32 %init_st %entry %st_next %loop_cont
+%acc = OpPhi %u32 %v1 %entry %acc_next %loop_cont
+%go = OpULessThan %bool %step %ksteps
+OpLoopMerge %loop_exit %loop_cont None
+OpBranchConditional %go %dispatch %loop_exit
+%dispatch = OpLabel
+OpSelectionMerge %sw_merge None
+OpSwitch %st %st_def 0 %st_0 1 %st_1 2 %st_2
+%st_0 = OpLabel
+%a0 = OpIAdd %u32 %acc %k0
+%b0 = OpBitwiseAnd %u32 %a0 %c1
+%ns0 = OpIAdd %u32 %b0 %c1
+OpBranch %sw_merge
+%st_1 = OpLabel
+%a1 = OpBitwiseXor %u32 %acc %k1
+%c_even = OpIEqual %bool %st %c1
+OpSelectionMerge %s1_m None
+OpBranchConditional %c_even %s1_t %s1_f
+%s1_t = OpLabel
+%ns1_t = OpIAdd %u32 %c1 %c1
+OpBranch %s1_m
+%s1_f = OpLabel
+OpBranch %s1_m
+%s1_m = OpLabel
+%ns1 = OpPhi %u32 %ns1_t %s1_t %c0 %s1_f
+OpBranch %sw_merge
+%st_2 = OpLabel
+%a2 = OpIMul %u32 %acc %k2
+OpBranch %sw_merge
+%st_def = OpLabel
+%ad = OpISub %u32 %acc %k0
+OpBranch %sw_merge
+%sw_merge = OpLabel
+%acc_next = OpPhi %u32 %a0 %st_0 %a1 %s1_m %a2 %st_2 %ad %st_def
+%st_next = OpPhi %u32 %ns0 %st_0 %ns1 %s1_m %c0 %st_2 %c1 %st_def
+OpBranch %loop_cont
+%loop_cont = OpLabel
+%step_next = OpIAdd %u32 %step %c1
+OpBranch %loop_hdr
+%loop_exit = OpLabel
+%p_out = OpAccessChain %p_u %out_buf %i0 %c0
+OpStore %p_out %acc
+OpReturn
+OpFunctionEnd
+"""
+    )
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate >=200 parametric stress SPIR-V shaders.")
+    ap = argparse.ArgumentParser(description="Generate >=260 parametric stress SPIR-V shaders.")
     ap.add_argument("--out-dir", required=True, help="Output directory for generated .spv shaders")
     ap.add_argument("--emit-spvasm", action="store_true", help="Also retain .spvasm source files")
     args = ap.parse_args()
@@ -348,17 +637,22 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     families = [
-        ("switch_cfg", 40, "compute", gen_switch_cfg),
-        ("reg_spill", 40, "compute", gen_reg_spill),
-        ("mixed_arith", 40, "compute", gen_mixed_arith),
-        ("ssbo_chase", 30, "compute", gen_ssbo_chase),
-        ("divergent_loop", 30, "compute", gen_divergent_loop),
-        ("frag_discard", 30, "fragment", gen_frag_discard),
+        ("switch_cfg", 40, "compute", "vulkan1.1", gen_switch_cfg),
+        ("reg_spill", 40, "compute", "vulkan1.1", gen_reg_spill),
+        ("mixed_arith", 40, "compute", "vulkan1.1", gen_mixed_arith),
+        ("ssbo_chase", 30, "compute", "vulkan1.1", gen_ssbo_chase),
+        ("divergent_loop", 30, "compute", "vulkan1.1", gen_divergent_loop),
+        ("frag_discard", 30, "fragment", "vulkan1.1", gen_frag_discard),
+        ("narrow_wide", 15, "compute", "vulkan1.1", gen_narrow_wide),
+        ("bda_pointers", 10, "compute", "vulkan1.2", gen_bda_pointers),
+        ("subgroup_ballot", 10, "compute", "vulkan1.1", gen_subgroup_ballot),
+        ("frag_mrt_depth", 10, "fragment", "vulkan1.1", gen_frag_mrt_depth),
+        ("irreducible_cfg", 10, "compute", "vulkan1.1", gen_irreducible_cfg),
     ]
 
     manifest = []
     failed = 0
-    for fam_name, count, stage, fn in families:
+    for fam_name, count, stage, target_env, fn in families:
         for i in range(count):
             name = f"{fam_name}_{i:03d}"
             asm_text = fn(i)
@@ -367,7 +661,7 @@ def main() -> int:
             asm_path.write_text(asm_text, encoding="utf-8")
 
             r_as = subprocess.run(
-                [str(spv_as), "--target-env", "vulkan1.1", str(asm_path), "-o", str(spv_path)],
+                [str(spv_as), "--target-env", target_env, str(asm_path), "-o", str(spv_path)],
                 capture_output=True,
                 text=True,
             )
@@ -376,7 +670,7 @@ def main() -> int:
                 failed += 1
                 continue
             r_val = subprocess.run(
-                [str(spv_val), "--target-env", "vulkan1.1", str(spv_path)],
+                [str(spv_val), "--target-env", target_env, str(spv_path)],
                 capture_output=True,
                 text=True,
             )
@@ -386,11 +680,19 @@ def main() -> int:
                 continue
             if not args.emit_spvasm:
                 asm_path.unlink(missing_ok=True)
-            manifest.append({"name": name, "family": fam_name, "stage": stage, "spv": spv_path.name})
+            manifest.append(
+                {
+                    "name": name,
+                    "family": fam_name,
+                    "stage": stage,
+                    "target_env": target_env,
+                    "spv": spv_path.name,
+                }
+            )
 
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Generated {len(manifest)} validated stress shaders in {out_dir} (failed={failed})")
-    return 0 if failed == 0 and len(manifest) >= 200 else 1
+    return 0 if failed == 0 and len(manifest) >= 260 else 1
 
 
 if __name__ == "__main__":

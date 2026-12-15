@@ -288,11 +288,22 @@ def _prove_sfu_ulp_bounds(
         # and an exact mathematical reference function `ideal_fn`.
         x_fp = z3.fpBVToFP(regs[1], z3.Float32())
         if op_name == "frcp":
-            sfu_fp = z3.fpDiv(z3.RNE(), z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32()), x_fp)
+            x_ftz = z3.fpBVToFP(nz3._z3_ftz_f32(regs[1]), z3.Float32())
+            sfu_fp = z3.fpBVToFP(
+                nz3._z3_ftz_f32(z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32()), x_ftz))),
+                z3.Float32(),
+            )
             ideal_fp = sfu_fp
         elif op_name == "frsq":
-            sfu_fp = nz3._z3_sfu_uf("glsl_inversesqrt_f32", 1)(x_fp)
-            ideal_fp = z3.fpDiv(z3.RNE(), z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32()), z3.fpSqrt(z3.RNE(), x_fp))
+            x_ftz = z3.fpBVToFP(nz3._z3_ftz_f32(regs[1]), z3.Float32())
+            sfu_fp = z3.fpBVToFP(
+                nz3._z3_ftz_f32(z3.fpToIEEEBV(nz3._z3_sfu_uf("glsl_inversesqrt_f32", 1)(x_ftz))),
+                z3.Float32(),
+            )
+            ideal_fp = z3.fpBVToFP(
+                nz3._z3_ftz_f32(z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32()), z3.fpSqrt(z3.RNE(), x_ftz)))),
+                z3.Float32(),
+            )
         elif op_name == "fexp":
             q_fp = z3.fpSignedToFP(z3.RNE(), regs[1], z3.Float32())
             sc_fp = z3.fpMul(z3.RNE(), q_fp, z3.fpBVToFP(z3.BitVecVal(0x33800000, 32), z3.Float32()))

@@ -18,7 +18,14 @@ enum class FuzzLane : uint8_t {
 
 enum class CompareMode : uint8_t {
     ExactBits = 0,
-    FpNanCanon1Ulp = 1,
+    FpExactNanCanon = 1,
+    FpNanCanon1Ulp = 2,
+};
+
+enum class V2sExecPath : uint8_t {
+    ProbeTest = 0,
+    VulkendCompute = 1,
+    VulkendGraphics = 2,
 };
 
 enum class FaultInjection : uint8_t {
@@ -49,12 +56,17 @@ struct FuzzCase {
     uint8_t gpu_arch = 11;
     ShaderStage stage = ShaderStage::Compute;
     CompareMode compare_mode = CompareMode::ExactBits;
+    V2sExecPath exec_path = V2sExecPath::ProbeTest;
     bool execute_lockstep = true;
     bool validate_spirv = true;
     FaultInjection inject_fault = FaultInjection::None;
+    std::array<uint32_t, 3> wg_size = {1u, 1u, 1u};
+    std::array<uint32_t, 3> wg_count = {1u, 1u, 1u};
     std::vector<uint64_t> valhall_words;
+    std::vector<uint64_t> secondary_words;
     std::array<uint32_t, 64> initial_regs{};
     std::vector<uint32_t> fau_words;
+    std::vector<SsboSnapshot> ssbo_snapshots;
 };
 
 struct OracleResult {
@@ -79,9 +91,11 @@ public:
 };
 
 /**
- * Persistent host Vulkan + `libvalhall2spirv` oracle.
+ * Persistent host Vulkan + `libvalhall2spirv` + `libvulkend` oracle.
  * Initializes Lavapipe / host Vulkan ICD once per worker process and reuses
- * staging buffers across thousands of cases.
+ * staging buffers across thousands of cases, supporting ProbeTest,
+ * VulkendReconciled compute (BDA/atomics/subgroups/SSBOs), and VulkendGraphics
+ * (paired VS+FS+Blend lockstep).
  */
 class OracleV2s {
 public:

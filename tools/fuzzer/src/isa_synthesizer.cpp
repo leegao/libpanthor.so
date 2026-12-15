@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_set>
 #include <vector>
 
 namespace panthor::fuzzer {
@@ -12,6 +13,7 @@ namespace panthor::fuzzer {
 namespace {
 
 constexpr uint64_t kNopEnd = 0x0000c00000000000ULL | (15ULL << 59);
+constexpr uint8_t kFlowEnd = 15u;
 
 uint64_t enc_mov_i32(uint8_t dst, uint8_t src0, uint8_t flow = 0u) {
     return 0x0091c00000000000ULL | (static_cast<uint64_t>(flow & 0xFu) << 59) |
@@ -37,16 +39,50 @@ uint64_t enc_icmp_s32(uint8_t dst, uint8_t src0, uint8_t src1, uint8_t cmpf, uin
            (static_cast<uint64_t>(src1) << 8) | src0;
 }
 
+uint64_t enc_branch(uint8_t src0, int32_t rel_from_next, bool is_z,
+                    uint8_t comb = 0u, uint8_t flow = 0u) {
+    return 0x001fc00000000000ULL | (static_cast<uint64_t>(flow & 0xFu) << 59) |
+           (static_cast<uint64_t>(comb & 7u) << 37) |
+           (static_cast<uint64_t>(is_z ? 1u : 0u) << 36) |
+           ((static_cast<uint64_t>(rel_from_next) & 0x07FFFFFFULL) << 8) |
+           static_cast<uint64_t>(src0);
+}
+
+uint64_t enc_jmp(int32_t rel_from_next, uint8_t flow = 0u) {
+    return enc_branch(0xC0u, rel_from_next, true, 0u, flow);
+}
+
+void set_flow_end(std::vector<uint64_t> &words) {
+    if (!words.empty()) {
+        words.back() = (words.back() & ~(0xFULL << 59)) | (static_cast<uint64_t>(kFlowEnd) << 59);
+    }
+}
+
+uint32_t rand_int_u32(std::mt19937_64 &rng) {
+    static constexpr uint32_t kEdges[] = {
+        0u, 1u, 2u, 0x0000FFFFu, 0xFFFF0000u, 0x7FFFFFFFu,
+        0x80000000u, 0xFFFFFFFFu, 0x00FF00FFu, 0x12345678u, 0xDEADBEEFu,
+    };
+    if ((rng() % 4u) == 0u) {
+        return kEdges[rng() % (sizeof(kEdges) / sizeof(kEdges[0]))];
+    }
+    return static_cast<uint32_t>(rng());
+}
+
 /**
- * Synthesizes a valid 64-bit Valhall instruction word for spec `spec_id` on
- * `gpu_arch`, applying all fixed/reserved/restrict constraints and optionally
- * placing randomized low register indices (r0..r7) in unmasked operand slots.
+ * Synthesizes a legal 64-bit Valhall instruction word for `spec_id` on `io_arch`
+ * using the exact field metadata in `nterp::kNterpOpMeta`, including ~20% `^rN`
+ * register-discard bit (`0x40`) toggling on GPR reads and full restrict-rule
+ * enforcement.
  */
-bool encode_from_spec_meta(uint32_t spec_id,
-                           uint8_t &io_arch,
-                           std::mt19937_64 &rng,
-                           uint8_t flow,
-                           uint64_t &out_word) {
+bool synth_spec_word(uint32_t spec_id,
+                     uint8_t &io_arch,
+                     uint8_t dst_reg,
+                     const std::vector<uint8_t> &read_regs,
+                     std::mt19937_64 &rng,
+                     uint8_t flow,
+                     bool allow_discard_toggle,
+                     uint64_t &out_word) {
     if (spec_id >= nterp::kNterpTotalSpecs) return false;
     const nterp::NterpOpMeta &m = nterp::kNterpOpMeta[spec_id];
     uint8_t arch = io_arch;
@@ -54,6 +90,120 @@ bool encode_from_spec_meta(uint32_t spec_id,
         arch = (m.since <= 11u && 11u <= m.until) ? 11u : m.since;
     }
 
+    const uint64_t mask = m.mask | m.reserved_zero | m.reserved_one;
+    uint64_t word = m.value | m.reserved_one;
+    uint64_t dyn = 0ULL;
+
+    if (m.dst_pos != 255u && m.dst_w > 0u) {
+        const uint64_t dmask = (1ULL << m.dst_w) - 1ULL;
+        dyn |= (static_cast<uint64_t>(dst_reg) & dmask) << m.dst_pos;
+    }
+
+    for (int s = 0; s < 4; ++s) {
+        const uint8_t pos = m.src_pos[s];
+        if (pos == 255u) continue;
+        uint8_t r = read_regs.empty()
+                        ? static_cast<uint8_t>(rng() % 8u)
+                        : read_regs[rng() % read_regs.size()];
+        // Toggle Valhall register-discard bit (^rN, 0x40..0x7F) on ~20% of GPR reads.
+        if (allow_discard_toggle && r < 64u && (rng() % 5u) == 0u) {
+            r |= 0x40u;
+        }
+        dyn |= static_cast<uint64_t>(r) << pos;
+    }
+
+    if (m.imm_pos != 255u && m.imm_w > 0u) {
+        const int32_t imm_s = static_cast<int32_t>(rng() % 1025u) - 512;
+        const uint64_t imask = (m.imm_w >= 64u) ? ~0ULL : ((1ULL << m.imm_w) - 1ULL);
+        dyn |= (static_cast<uint64_t>(static_cast<uint32_t>(imm_s)) & imask) << m.imm_pos;
+    }
+
+    if (m.cmpf_pos != 255u && m.cmpf_w > 0u) {
+        dyn |= static_cast<uint64_t>(rng() % 6u) << m.cmpf_pos;
+        if (std::strcmp(m.name, "CSEL") != 0) {
+            static constexpr uint64_t kResTypes[3] = {0ULL, 1ULL, 2ULL};
+            dyn |= kResTypes[rng() % 3u] << 30;
+        }
+    }
+
+    if (m.muxf_pos != 255u) {
+        dyn |= static_cast<uint64_t>(rng() % 4u) << m.muxf_pos;
+    }
+
+    word = (word & mask) | (dyn & ~mask);
+
+    // Randomize valid lane swizzles for v2* instructions.
+    const bool is_v2 = (m.variant && std::strncmp(m.variant, "v2", 2) == 0);
+    if (is_v2) {
+        for (int s = 0; s < 2; ++s) {
+            if (m.swz_pos[s] != 255u && m.swz_w[s] >= 2u) {
+                const uint64_t sm = ((1ULL << m.swz_w[s]) - 1ULL) << m.swz_pos[s];
+                if ((mask & sm) == 0ULL) {
+                    word = (word & ~sm) | (static_cast<uint64_t>(rng() % 4u) << m.swz_pos[s]);
+                }
+            }
+        }
+    }
+
+    // Randomize Stage C dest_width on packed_v2_mask / scalar_h1 ops; keep 3 on full32 f32 ops
+    // to avoid implementation-defined f32->f16 NaN payload narrowing diffs.
+    if (m.dest_width_pos != 255u && m.dest_width_w >= 2u) {
+        const uint64_t dw_mask = ((1ULL << m.dest_width_w) - 1ULL) << m.dest_width_pos;
+        if ((mask & dw_mask) == 0ULL) {
+            const bool is_f32_full =
+                (m.dest_kind == nterp::NTERP_DEST_FULL32 &&
+                 m.variant && std::strcmp(m.variant, "f32") == 0);
+            const uint64_t dw = is_f32_full ? 3ULL : (1ULL + (rng() % 3u));
+            word = (word & ~dw_mask) | (dw << m.dest_width_pos);
+        }
+    }
+
+    // Randomize abs/neg modifiers on ~25% of eligible operands.
+    for (int s = 0; s < 2; ++s) {
+        if (m.abs_pos[s] != 255u && (mask & (1ULL << m.abs_pos[s])) == 0ULL && (rng() % 4u) == 0u) {
+            word |= (1ULL << m.abs_pos[s]);
+        }
+        if (m.neg_pos[s] != 255u && (mask & (1ULL << m.neg_pos[s])) == 0ULL && (rng() % 4u) == 0u) {
+            word |= (1ULL << m.neg_pos[s]);
+        }
+    }
+
+    // Enforce all spec restrict rules.
+    for (uint8_t r = 0; r < m.restrict_count; ++r) {
+        const auto &rule = nterp::kNterpRestrictRules[m.restrict_start + r];
+        const uint64_t fmask = (rule.width >= 64u) ? ~0ULL : ((1ULL << rule.width) - 1ULL);
+        const uint64_t cur = (word >> rule.pos) & fmask;
+        if (cur >= 64u || (((rule.allowed_mask >> cur) & 1ULL) == 0ULL && rule.allowed_mask != 0ULL)) {
+            uint64_t cands[64];
+            uint32_t ncand = 0;
+            uint32_t lim = (rule.width < 6u) ? (1u << rule.width) : 64u;
+            for (uint32_t c = 0; c < lim; ++c) {
+                if ((rule.allowed_mask >> c) & 1ULL) cands[ncand++] = c;
+            }
+            if (ncand > 0u) {
+                const uint64_t pick = cands[rng() % ncand];
+                word = (word & ~(fmask << rule.pos)) | ((pick & fmask) << rule.pos);
+            }
+        }
+    }
+
+    if ((mask & (0xFULL << 59)) == 0ULL) {
+        word = (word & ~(0xFULL << 59)) | (static_cast<uint64_t>(flow & 0xFu) << 59);
+    }
+
+    auto try_decode = [&](uint64_t cand) -> bool {
+        nterp::NterpInsn dec{};
+        return nterp::nterp_decode(cand, arch, &dec) == nterp::NTERP_FAULT_NONE &&
+               dec.opcode == spec_id;
+    };
+
+    if (try_decode(word)) {
+        io_arch = arch;
+        out_word = word;
+        return true;
+    }
+
+    // Fall back to canonical restricted base + flow.
     uint64_t base = (m.value | m.reserved_one) & ~m.reserved_zero;
     for (uint8_t r = 0; r < m.restrict_count; ++r) {
         const auto &rule = nterp::kNterpRestrictRules[m.restrict_start + r];
@@ -64,56 +214,73 @@ bool encode_from_spec_meta(uint32_t spec_id,
             base = (base & ~(fmask << rule.pos)) | ((best & fmask) << rule.pos);
         }
     }
-
-    const uint64_t locked = m.mask | m.reserved_one | m.reserved_zero;
-    auto try_word = [&](uint64_t cand) -> bool {
-        nterp::NterpInsn dec{};
-        return nterp::nterp_decode(cand, arch, &dec) == nterp::NTERP_FAULT_NONE &&
-               dec.opcode == spec_id;
-    };
-
-    // Attempt to populate dst (40..45), src0 (0..5), src1 (8..13), and flow (59..62)
-    // when those bitfields are unconstrained by the opcode mask.
-    uint64_t cand = base;
-    const uint64_t dst_mask = 0x3FULL << 40;
-    const uint64_t src0_mask = 0x3FULL;
-    const uint64_t src1_mask = 0x3FULL << 8;
-    const uint64_t flow_mask = 0xFULL << 59;
-
-    if ((locked & dst_mask) == 0ULL) {
-        cand = (cand & ~dst_mask) | (static_cast<uint64_t>(rng() % 8u) << 40);
+    if ((mask & (0xFULL << 59)) == 0ULL) {
+        base = (base & ~(0xFULL << 59)) | (static_cast<uint64_t>(flow & 0xFu) << 59);
     }
-    if ((locked & src0_mask) == 0ULL) {
-        cand = (cand & ~src0_mask) | static_cast<uint64_t>(rng() % 8u);
-    }
-    if ((locked & src1_mask) == 0ULL) {
-        cand = (cand & ~src1_mask) | (static_cast<uint64_t>(rng() % 8u) << 8);
-    }
-    if ((locked & flow_mask) == 0ULL) {
-        cand = (cand & ~flow_mask) | (static_cast<uint64_t>(flow & 0xFu) << 59);
-    }
-
-    if (try_word(cand)) {
-        io_arch = arch;
-        out_word = cand;
-        return true;
-    }
-
-    // Fall back to base with flow only, then pure base.
-    uint64_t base_flow = ((locked & flow_mask) == 0ULL)
-                             ? ((base & ~flow_mask) | (static_cast<uint64_t>(flow & 0xFu) << 59))
-                             : base;
-    if (try_word(base_flow)) {
-        io_arch = arch;
-        out_word = base_flow;
-        return true;
-    }
-    if (try_word(base)) {
+    if (try_decode(base)) {
         io_arch = arch;
         out_word = base;
         return true;
     }
     return false;
+}
+
+struct A1SpecPool {
+    std::vector<uint32_t> alu32;
+    std::vector<uint32_t> alu64;
+};
+
+const A1SpecPool &get_a1_spec_pool(uint8_t gpu_arch) {
+    static A1SpecPool cached[16];
+    static bool built[16] = {};
+    const uint8_t idx = (gpu_arch < 16u) ? gpu_arch : 11u;
+    if (built[idx]) return cached[idx];
+
+    static const std::unordered_set<std::string> kSafeAlu32Names = {
+        "IADD", "IADD_IMM", "ISUB", "IMUL", "IABS", "HADD", "SHADD", "IDPADD",
+        "AND", "OR", "XOR", "AND_IMM", "OR_IMM", "XOR_IMM", "NOT",
+        "MOV", "MOV_IMM", "SWZ", "MKVEC",
+        "LSHIFT", "LSHIFT_OR", "LSHIFT_AND", "LSHIFT_XOR",
+        "RSHIFT", "RSHIFT_OR", "RSHIFT_AND", "RSHIFT_XOR",
+        "ARSHIFT", "ARSHIFT_OR", "ARSHIFT_AND", "ARSHIFT_XOR",
+        "LROT", "LROT_OR", "LROT_AND", "LROT_XOR",
+        "RROT", "RROT_OR", "RROT_AND", "RROT_XOR",
+        "CLZ", "POPCOUNT", "BITREV",
+        "ICMP", "CSEL", "MUX",
+        "S8_TO_S32", "U8_TO_U32", "S16_TO_S32", "U16_TO_U32",
+        "V2S8_TO_V2S16", "V2U8_TO_V2U16",
+        "FABS", "FNEG",
+    };
+    static const std::unordered_set<std::string> kSafeAlu64Names = {
+        "IADD", "ISUB", "IMUL", "AND", "OR", "XOR", "NOT", "MOV",
+        "LSHIFT", "LSHIFT_OR", "LSHIFT_AND", "LSHIFT_XOR",
+        "RSHIFT", "RSHIFT_OR", "RSHIFT_AND", "RSHIFT_XOR",
+        "ARSHIFT", "ARSHIFT_OR", "ARSHIFT_AND", "ARSHIFT_XOR",
+        "LROT", "LROT_OR", "LROT_AND", "LROT_XOR",
+        "RROT", "RROT_OR", "RROT_AND", "RROT_XOR",
+    };
+
+    A1SpecPool &pool = cached[idx];
+    for (uint32_t id = 0; id < nterp::kNterpTotalSpecs; ++id) {
+        const auto &m = nterp::kNterpOpMeta[id];
+        if (idx < m.since || idx > m.until) continue;
+        if (!m.name) continue;
+        const std::string name = m.name;
+        const std::string var = m.variant ? m.variant : "";
+        const bool is_64 = (m.dest_kind == nterp::NTERP_DEST_FULL64 ||
+                            var == "i64" || var == "u64" || var == "s64");
+        if (is_64) {
+            if (kSafeAlu64Names.count(name) > 0u) {
+                pool.alu64.push_back(id);
+            }
+            continue;
+        }
+        if (kSafeAlu32Names.count(name) == 0u) continue;
+        if (name == "CSEL" && (var == "f32" || var == "v2f16" || var == "f16")) continue;
+        pool.alu32.push_back(id);
+    }
+    built[idx] = true;
+    return pool;
 }
 
 std::vector<uint32_t> find_specs_matching(const std::vector<std::string> &prefixes,
@@ -128,7 +295,8 @@ std::vector<uint32_t> find_specs_matching(const std::vector<std::string> &prefix
             full.append(m.variant);
         }
         for (const auto &p : prefixes) {
-            if (full == p || (p.back() == '*' && full.rfind(p.substr(0, p.size() - 1), 0) == 0)) {
+            if (full == p ||
+                (!p.empty() && p.back() == '*' && full.rfind(p.substr(0, p.size() - 1), 0) == 0)) {
                 out.push_back(id);
                 break;
             }
@@ -138,7 +306,6 @@ std::vector<uint32_t> find_specs_matching(const std::vector<std::string> &prefix
 }
 
 void init_ieee_fp_edge_regs(std::array<uint32_t, 64> &regs, std::mt19937_64 &rng) {
-    // IEEE-754 f32 edge cases + packed v2f16 edge cases.
     static constexpr uint32_t kFpEdges[] = {
         0x00000000u,  // +0.0f
         0x80000000u,  // -0.0f
@@ -149,7 +316,7 @@ void init_ieee_fp_edge_regs(std::array<uint32_t, 64> &regs, std::mt19937_64 &rng
         0xBF800000u,  // -1.0f
         0x3F000000u,  // +0.5f
         0x40490FDBu,  // pi
-        0x4EFFFFFFu,  // 2147483520.0f (largest f32 < INT32_MAX)
+        0x4EFFFFFFu,  // largest f32 < INT32_MAX
         0x7F800000u,  // +Inf
         0xFF800000u,  // -Inf
         0x7FC00000u,  // qNaN
@@ -169,6 +336,33 @@ void init_ieee_fp_edge_regs(std::array<uint32_t, 64> &regs, std::mt19937_64 &rng
     }
 }
 
+std::vector<uint64_t> gen_alu_seq(const std::vector<uint32_t> &pool,
+                                  uint8_t gpu_arch,
+                                  uint32_t count,
+                                  const std::vector<uint8_t> &write_regs,
+                                  const std::vector<uint8_t> &read_regs,
+                                  std::mt19937_64 &rng) {
+    std::vector<uint64_t> seq;
+    seq.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t dst = write_regs[rng() % write_regs.size()];
+        uint64_t w = 0;
+        uint8_t arch = gpu_arch;
+        if (!pool.empty() &&
+            synth_spec_word(pool[rng() % pool.size()], arch, dst, read_regs, rng, 0u, true, w)) {
+            seq.push_back(w);
+        } else {
+            seq.push_back(enc_iadd_u32(dst, read_regs[rng() % read_regs.size()],
+                                       read_regs[rng() % read_regs.size()], 0u));
+        }
+    }
+    return seq;
+}
+
+/**
+ * Profile A1: Full 183+ spec bit-exact integer/SWAR/bitwise/shift/ALU64/SHADD
+ * synthesis embedded across all 9 Valhall CFG topologies (matching v72 parity).
+ */
 FuzzCase synth_a1_int_alu(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu_arch,
                           bool validate_spirv, bool execute_lockstep) {
     FuzzCase fc{};
@@ -177,44 +371,180 @@ FuzzCase synth_a1_int_alu(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu_ar
     fc.gpu_arch = gpu_arch;
     fc.stage = ShaderStage::Compute;
     fc.compare_mode = CompareMode::ExactBits;
+    fc.exec_path = V2sExecPath::ProbeTest;
     fc.validate_spirv = validate_spirv;
     fc.execute_lockstep = execute_lockstep;
 
-    static constexpr uint32_t kIntEdges[] = {
-        0u, 1u, 0xFFFFFFFFu, 0x7FFFFFFFu, 0x80000000u, 0x0000FFFFu, 0x12345678u,
-    };
+    const A1SpecPool &pool = get_a1_spec_pool(gpu_arch);
     for (uint32_t i = 0; i < 8u; ++i) {
-        fc.initial_regs[i] =
-            ((rng() % 3u) == 0u) ? kIntEdges[rng() % 7u] : static_cast<uint32_t>(rng());
+        fc.initial_regs[i] = rand_int_u32(rng);
     }
 
-    const uint32_t num_insns = 2u + static_cast<uint32_t>(rng() % 6u);
-    fc.valhall_words.reserve(num_insns);
-    for (uint32_t i = 0; i < num_insns; ++i) {
-        const uint8_t flow = (i + 1u == num_insns) ? 15u : 0u;
-        const uint8_t dst = static_cast<uint8_t>(rng() % 8u);
-        const uint8_t src0 = static_cast<uint8_t>(rng() % 8u);
-        const uint8_t src1 = static_cast<uint8_t>(rng() % 8u);
-        uint64_t w = 0;
-        switch (rng() % 4u) {
-            case 0:
-                w = enc_iadd_u32(dst, src0, src1, flow);
-                break;
-            case 1:
-                w = enc_iadd_imm_i32(dst, src0, static_cast<int32_t>(rng() % 201u) - 100, flow);
-                break;
-            case 2:
-                w = enc_mov_i32(dst, src0, flow);
-                break;
-            default:
-                w = enc_icmp_s32(dst, src0, src1, static_cast<uint8_t>(rng() % 6u), flow);
-                break;
-        }
-        fc.valhall_words.push_back(w);
+    const uint32_t topo = static_cast<uint32_t>(seed_id % 9u);
+    auto &words = fc.valhall_words;
+
+    if (topo == 0u) {
+        // straight_ssa
+        const uint32_t n = 3u + static_cast<uint32_t>(rng() % 10u);
+        words = gen_alu_seq(pool.alu32, gpu_arch, n, {3, 4, 5, 6, 7}, {0, 1, 2, 3, 4, 5, 6, 7}, rng);
+        words.push_back(enc_iadd_u32(7, 5, 6, kFlowEnd));
+    } else if (topo == 1u) {
+        // diamond
+        const uint8_t comb = static_cast<uint8_t>(rng() % 5u);
+        const bool is_z = (rng() & 1u) != 0u;
+        auto then_b = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 4u),
+                                  {3, 4, 5}, {0, 1, 2, 3, 4, 5, 6}, rng);
+        auto else_b = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 4u),
+                                  {3, 4, 5}, {0, 1, 2, 3, 4, 5, 6}, rng);
+        auto tail = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 2u),
+                                {4, 5, 6}, {1, 2, 3, 4, 5, 6}, rng);
+        set_flow_end(tail);
+        words.push_back(enc_branch(0, static_cast<int32_t>(then_b.size() + 1u), is_z, comb));
+        words.insert(words.end(), then_b.begin(), then_b.end());
+        words.push_back(enc_jmp(static_cast<int32_t>(else_b.size())));
+        words.insert(words.end(), else_b.begin(), else_b.end());
+        words.insert(words.end(), tail.begin(), tail.end());
+        static constexpr uint32_t kConds[] = {0u, 1u, 0x00010000u, 0x00010001u};
+        fc.initial_regs[0] = kConds[rng() % 4u];
+    } else if (topo == 2u) {
+        // nested_diamond
+        auto inner_a = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 3u),
+                                   {4, 5}, {0, 1, 2, 3, 4, 5}, rng);
+        auto inner_b = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 3u),
+                                   {4, 5}, {0, 1, 2, 3, 4, 5}, rng);
+        auto outer_e = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 3u),
+                                   {4, 5}, {0, 1, 2, 3, 4, 5}, rng);
+        auto tail = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 2u),
+                                {5, 6}, {2, 3, 4, 5, 6}, rng);
+        set_flow_end(tail);
+        std::vector<uint64_t> inner;
+        inner.push_back(enc_branch(1, static_cast<int32_t>(inner_a.size() + 1u),
+                                   (rng() & 1u) != 0u, static_cast<uint8_t>(rng() % 5u)));
+        inner.insert(inner.end(), inner_a.begin(), inner_a.end());
+        inner.push_back(enc_jmp(static_cast<int32_t>(inner_b.size())));
+        inner.insert(inner.end(), inner_b.begin(), inner_b.end());
+        words.push_back(enc_branch(0, static_cast<int32_t>(inner.size() + 1u),
+                                   (rng() & 1u) != 0u, static_cast<uint8_t>(rng() % 5u)));
+        words.insert(words.end(), inner.begin(), inner.end());
+        words.push_back(enc_jmp(static_cast<int32_t>(outer_e.size())));
+        words.insert(words.end(), outer_e.begin(), outer_e.end());
+        words.insert(words.end(), tail.begin(), tail.end());
+        fc.initial_regs[0] = static_cast<uint32_t>(rng() % 3u);
+        fc.initial_regs[1] = static_cast<uint32_t>(rng() % 3u);
+    } else if (topo == 3u) {
+        // natural_loop
+        auto body = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 4u),
+                                {1, 2, 3}, {0, 1, 2, 3, 4}, rng);
+        words.push_back(enc_branch(0, static_cast<int32_t>(body.size() + 2u), true, 0u));
+        words.insert(words.end(), body.begin(), body.end());
+        words.push_back(enc_iadd_imm_i32(0, 0, -1));
+        words.push_back(enc_jmp(-static_cast<int32_t>(body.size() + 3u)));
+        words.push_back(enc_iadd_u32(5, 1, 2, kFlowEnd));
+        fc.initial_regs[0] = static_cast<uint32_t>(rng() % 9u);
+    } else if (topo == 4u) {
+        // nested_loop
+        auto inner_b = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 3u),
+                                   {3, 4}, {0, 2, 3, 4}, rng);
+        const int32_t ilen = static_cast<int32_t>(inner_b.size());
+        words.push_back(enc_branch(0, 4 + ilen + 2, true, 0u));
+        words.push_back(enc_mov_i32(2, 1));
+        words.push_back(enc_branch(2, ilen + 2, true, 0u));
+        words.insert(words.end(), inner_b.begin(), inner_b.end());
+        words.push_back(enc_iadd_imm_i32(2, 2, -1));
+        words.push_back(enc_jmp(-(ilen + 3)));
+        words.push_back(enc_iadd_imm_i32(0, 0, -1));
+        words.push_back(enc_jmp(-(4 + ilen + 3)));
+        words.push_back(enc_iadd_u32(5, 3, 4, kFlowEnd));
+        fc.initial_regs[0] = static_cast<uint32_t>(rng() % 5u);
+        fc.initial_regs[1] = static_cast<uint32_t>(rng() % 4u);
+        fc.initial_regs[2] = 0u;
+    } else if (topo == 5u) {
+        // loop_break_continue
+        auto body = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 3u),
+                                {1, 5}, {0, 1, 3, 4, 5}, rng);
+        const int32_t exit_pc = 6 + static_cast<int32_t>(body.size()) + 1;
+        words.push_back(enc_branch(0, exit_pc - 1, true, 0u));
+        words.push_back(enc_iadd_imm_i32(0, 0, -1));
+        words.push_back(enc_icmp_s32(2, 0, 3, 0));
+        words.push_back(enc_branch(2, exit_pc - 4, false, 0u));
+        words.push_back(enc_icmp_s32(2, 0, 4, 0));
+        words.push_back(enc_branch(2, -6, false, 0u));
+        words.insert(words.end(), body.begin(), body.end());
+        const int32_t jmp_pc = static_cast<int32_t>(words.size());
+        words.push_back(enc_jmp(-jmp_pc - 1));
+        words.push_back(enc_iadd_u32(5, 1, 0, kFlowEnd));
+        fc.initial_regs[0] = static_cast<uint32_t>(rng() % 9u);
+        fc.initial_regs[2] = 0u;
+        fc.initial_regs[3] = static_cast<uint32_t>(rng() % 10u);
+        fc.initial_regs[4] = static_cast<uint32_t>(rng() % 10u);
+    } else if (topo == 6u) {
+        // early_flow_end
+        auto body = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 3u),
+                                {1, 4}, {0, 1, 4}, rng);
+        const int32_t exit_pc = 1 + static_cast<int32_t>(body.size()) + 5;
+        words.push_back(enc_branch(0, exit_pc - 1, true, 0u));
+        words.insert(words.end(), body.begin(), body.end());
+        words.push_back(enc_icmp_s32(2, 0, 3, 0));
+        words.push_back(enc_branch(2, 1, true, 0u));
+        words.push_back(enc_iadd_imm_i32(4, 1, static_cast<int32_t>(10 + (rng() % 400u)), kFlowEnd));
+        words.push_back(enc_iadd_imm_i32(0, 0, -1));
+        const int32_t jmp_pc = static_cast<int32_t>(words.size());
+        words.push_back(enc_jmp(-jmp_pc - 1));
+        words.push_back(enc_iadd_imm_i32(4, 1, static_cast<int32_t>(1 + (rng() % 50u)), kFlowEnd));
+        fc.initial_regs[0] = static_cast<uint32_t>(rng() % 8u);
+        fc.initial_regs[2] = 0u;
+        fc.initial_regs[3] = static_cast<uint32_t>(rng() % 10u);
+    } else if (topo == 7u) {
+        // irreducible_2entry
+        auto alu1 = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 3u),
+                                {1, 3}, {0, 1, 2, 3}, rng);
+        auto alu2 = gen_alu_seq(pool.alu32, gpu_arch, 1u + static_cast<uint32_t>(rng() % 3u),
+                                {1, 3}, {0, 1, 2, 3}, rng);
+        const int32_t b1_pc = 1;
+        const int32_t b2_pc = b1_pc + static_cast<int32_t>(alu1.size()) + 2;
+        const int32_t b3_pc = b2_pc + static_cast<int32_t>(alu2.size()) + 2;
+        words.push_back(enc_branch(0, b2_pc - 1, false, 0u));
+        words.insert(words.end(), alu1.begin(), alu1.end());
+        words.push_back(enc_iadd_imm_i32(2, 2, -1));
+        const int32_t b1_br_pc = static_cast<int32_t>(words.size());
+        words.push_back(enc_branch(2, b3_pc - b1_br_pc - 1, true, 0u));
+        words.insert(words.end(), alu2.begin(), alu2.end());
+        words.push_back(enc_iadd_imm_i32(2, 2, -1));
+        const int32_t b2_br_pc = static_cast<int32_t>(words.size());
+        words.push_back(enc_branch(2, b1_pc - b2_br_pc - 1, false, 0u));
+        words.push_back(enc_iadd_u32(4, 1, 3, kFlowEnd));
+        fc.initial_regs[0] = static_cast<uint32_t>(rng() & 1u);
+        fc.initial_regs[2] = 1u + static_cast<uint32_t>(rng() % 8u);
+    } else {
+        // alu64_diamond_loop
+        const auto &p64 = pool.alu64.empty() ? pool.alu32 : pool.alu64;
+        auto then_b = gen_alu_seq(p64, gpu_arch, 1u + static_cast<uint32_t>(rng() % 3u),
+                                  {2, 4}, {2, 4, 6}, rng);
+        auto else_b = gen_alu_seq(p64, gpu_arch, 1u + static_cast<uint32_t>(rng() % 3u),
+                                  {2, 4}, {2, 4, 6}, rng);
+        const int32_t exit_pc = 2 + static_cast<int32_t>(then_b.size()) + 1 +
+                                static_cast<int32_t>(else_b.size()) + 2;
+        words.push_back(enc_branch(0, exit_pc - 1, true, 0u));
+        words.push_back(enc_branch(1, static_cast<int32_t>(then_b.size() + 1u), true, 0u));
+        words.insert(words.end(), then_b.begin(), then_b.end());
+        words.push_back(enc_jmp(static_cast<int32_t>(else_b.size())));
+        words.insert(words.end(), else_b.begin(), else_b.end());
+        words.push_back(enc_iadd_imm_i32(0, 0, -1));
+        const int32_t jmp_pc = static_cast<int32_t>(words.size());
+        words.push_back(enc_jmp(-jmp_pc - 1));
+        words.push_back(enc_iadd_u32(7, 2, 4, kFlowEnd));
+        fc.initial_regs[0] = static_cast<uint32_t>(rng() % 6u);
+        fc.initial_regs[1] = static_cast<uint32_t>(rng() & 1u);
     }
+
     return fc;
 }
 
+/**
+ * Profile A2: IEEE-754 f32 / v2f16 edge-case synthesis.
+ * Splits exact IEEE operations (`CompareMode::FpExactNanCanon`) from
+ * transcendental SFU approximations (`CompareMode::FpNanCanon1Ulp`).
+ */
 FuzzCase synth_a2_fp_float16(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu_arch,
                              bool validate_spirv, bool execute_lockstep) {
     FuzzCase fc{};
@@ -222,97 +552,195 @@ FuzzCase synth_a2_fp_float16(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu
     fc.lane = FuzzLane::LaneA_IsaSynth;
     fc.gpu_arch = gpu_arch;
     fc.stage = ShaderStage::Compute;
-    fc.compare_mode = CompareMode::FpNanCanon1Ulp;
+    fc.exec_path = V2sExecPath::ProbeTest;
     fc.validate_spirv = validate_spirv;
     fc.execute_lockstep = execute_lockstep;
 
     init_ieee_fp_edge_regs(fc.initial_regs, rng);
 
-    static const std::vector<std::string> kFpSpecs = {
-        "FADD.f32", "FMUL.f32", "FMA.f32", "FMIN.f32", "FMAX.f32",
-        "FADD.v2f16", "FMUL.v2f16", "FRCP.f32", "FRSQ.f32",
-    };
-    const auto specs = find_specs_matching(kFpSpecs, gpu_arch);
+    const bool transcendental = (seed_id % 4u) == 3u;
+    fc.compare_mode = transcendental ? CompareMode::FpNanCanon1Ulp : CompareMode::FpExactNanCanon;
 
+    static const std::vector<std::string> kExactFpSpecs = {
+        "FADD.f32", "FMUL.f32", "FMA.f32", "FMIN.f32", "FMAX.f32",
+        "FADD.v2f16", "FMUL.v2f16", "FMA.v2f16", "FMIN.v2f16", "FMAX.v2f16",
+        "FCMP.f32", "FCMP.v2f16",
+        "FROUND.f32", "FROUND.v2f16",
+        "LDEXP.f32", "LDEXP.v2f16",
+        "FREXPE.f32", "FREXPM.f32", "FPCLASS.f32",
+        "F32_TO_S32", "F32_TO_U32", "S32_TO_F32", "U32_TO_F32",
+        "F16_TO_F32", "F32_TO_F16",
+    };
+    static const std::vector<std::string> kTransFpSpecs = {
+        "FRCP.f32", "FRSQ.f32", "FRCP.f16", "FRSQ.f16",
+        "FLOG2.f32", "FEXP2.f32",
+    };
+    const auto specs = find_specs_matching(transcendental ? kTransFpSpecs : kExactFpSpecs, gpu_arch);
+
+    const std::vector<uint8_t> regs = {0, 1, 2, 3, 4, 5, 6, 7};
     const uint32_t num_insns = 2u + static_cast<uint32_t>(rng() % 4u);
     for (uint32_t i = 0; i < num_insns; ++i) {
-        const uint8_t flow = (i + 1u == num_insns) ? 15u : 0u;
+        const uint8_t flow = (i + 1u == num_insns) ? kFlowEnd : 0u;
         uint64_t w = 0;
         uint8_t a = gpu_arch;
-        if (!specs.empty() && encode_from_spec_meta(specs[rng() % specs.size()], a, rng, flow, w)) {
+        const uint8_t dst = static_cast<uint8_t>(rng() % 8u);
+        if (!specs.empty() &&
+            synth_spec_word(specs[rng() % specs.size()], a, dst, regs, rng, flow, true, w)) {
             fc.valhall_words.push_back(w);
         }
     }
     if (fc.valhall_words.empty()) {
         fc.valhall_words.push_back(kNopEnd);
+    } else {
+        set_flow_end(fc.valhall_words);
     }
     return fc;
 }
 
+/**
+ * Profile A3: 48-bit BDA sparse page table (4 mapped pages + unmapped guard page),
+ * atomics, and workgroup barriers executed live via libvulkend lockstep diff
+ * on a 4x2x1 workgroup.
+ */
 FuzzCase synth_a3_mem_bda_atomic(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu_arch,
-                                 bool validate_spirv) {
+                                 bool validate_spirv, bool execute_lockstep) {
     FuzzCase fc{};
     fc.seed_id = seed_id;
     fc.lane = FuzzLane::LaneA_IsaSynth;
     fc.gpu_arch = gpu_arch;
     fc.stage = ShaderStage::Compute;
     fc.compare_mode = CompareMode::ExactBits;
+    fc.exec_path = V2sExecPath::VulkendCompute;
     fc.validate_spirv = validate_spirv;
-    // A3 exercises 48-bit BDA sparse page table, guard page, and atomic/barrier translation.
-    fc.execute_lockstep = false;
+    fc.execute_lockstep = execute_lockstep;
+    fc.wg_size = {4u, 2u, 1u};
+    fc.wg_count = {1u, 1u, 1u};
 
-    // 4-page sparse 48-bit guest VA table + unmapped guard page + BDA hash-table wrap-around.
-    static constexpr uint64_t kSparseVas[6] = {
+    // 4-page sparse 48-bit guest VA table; 0x0000DEAD0000ULL is intentionally unmapped (guard page).
+    static constexpr uint64_t kMappedVas[4] = {
         0x000010000000ULL,  // Page 0 (BDA hash slot 0 wrap-around)
         0x00000FFF0000ULL,  // Page 1 (BDA hash slot 4095 collision)
         0x000020004000ULL,  // Page 2 (sparse high VA)
         0x00007F000000ULL,  // Page 3 (48-bit upper range)
-        0x0000DEAD0000ULL,  // Unmapped guard page
-        0x000030001000ULL,  // WLS / TLS scratch base
     };
-    for (uint32_t p = 0; p < 6u; ++p) {
-        fc.initial_regs[p * 2u + 0u] = static_cast<uint32_t>(kSparseVas[p] & 0xFFFFFFFFULL);
-        fc.initial_regs[p * 2u + 1u] = static_cast<uint32_t>((kSparseVas[p] >> 32) & 0xFFFFFFFFULL);
+    fc.ssbo_snapshots.reserve(4);
+    fc.fau_words.reserve(10);
+    for (uint32_t p = 0; p < 4u; ++p) {
+        SsboSnapshot snap;
+        snap.guest_va = kMappedVas[p];
+        snap.data.resize(4096u, 0u);
+        for (uint32_t off = 0; off < 64u; off += 4u) {
+            uint32_t v = static_cast<uint32_t>(rng());
+            std::memcpy(snap.data.data() + off, &v, 4u);
+        }
+        fc.ssbo_snapshots.push_back(std::move(snap));
+        fc.fau_words.push_back(static_cast<uint32_t>(kMappedVas[p] & 0xFFFFFFFFULL));
+        fc.fau_words.push_back(static_cast<uint32_t>((kMappedVas[p] >> 32) & 0xFFFFFFFFULL));
+        fc.initial_regs[p * 2u + 0u] = static_cast<uint32_t>(kMappedVas[p] & 0xFFFFFFFFULL);
+        fc.initial_regs[p * 2u + 1u] = static_cast<uint32_t>((kMappedVas[p] >> 32) & 0xFFFFFFFFULL);
     }
+    // Unmapped guard VA in FAU[8..9].
+    static constexpr uint64_t kGuardVa = 0x0000DEAD0000ULL;
+    fc.fau_words.push_back(static_cast<uint32_t>(kGuardVa & 0xFFFFFFFFULL));
+    fc.fau_words.push_back(static_cast<uint32_t>((kGuardVa >> 32) & 0xFFFFFFFFULL));
 
-    static const std::vector<std::string> kMemSpecs = {
-        "LOAD.i32", "STORE.i32", "ATOM.i32", "ATOM1.i32", "ATOM_RETURN.i32",
-        "LD_BUFFER.i32", "BARRIER",
-    };
-    const auto specs = find_specs_matching(kMemSpecs, gpu_arch);
-    const uint32_t num_insns = 2u + static_cast<uint32_t>(rng() % 4u);
-    for (uint32_t i = 0; i < num_insns; ++i) {
+    // Even seeds emit structured live BDA load -> ALU -> barrier -> store/atomic sequences
+    // targeting mapped page 0 (FAU u0:u1 = 0x80/0x81) so lockstep diffs real memory writes.
+    // Odd seeds synthesize randomized LOAD/STORE/ATOM/LD_BUFFER/BARRIER spec combinations.
+    if ((seed_id & 1u) == 0u) {
+        const uint32_t imm_add = 1u + static_cast<uint32_t>(rng() % 63u);
+        // MOV r0, u0 (lo); MOV r1, u1 (hi)
+        fc.valhall_words.push_back(enc_mov_i32(0, 0x80u, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(1, 0x81u, 0u));
+        // LOAD.i32 @r2, r0 (offset 0, unsigned_offset)
+        const auto ld_specs = find_specs_matching({"LOAD.i32"}, gpu_arch);
+        const auto st_specs = find_specs_matching({"STORE.i32"}, gpu_arch);
+        const auto bar_specs = find_specs_matching({"BARRIER"}, gpu_arch);
         uint64_t w = 0;
         uint8_t a = gpu_arch;
-        if (!specs.empty() && encode_from_spec_meta(specs[rng() % specs.size()], a, rng, 0u, w)) {
+        auto clear_imm = [&](uint32_t sid, uint64_t &word) {
+            const auto &mm = nterp::kNterpOpMeta[sid];
+            if (mm.imm_pos != 255u && mm.imm_w > 0u && mm.imm_w < 64u) {
+                const uint64_t im = ((1ULL << mm.imm_w) - 1ULL) << mm.imm_pos;
+                if (((mm.mask | mm.reserved_one | mm.reserved_zero) & im) == 0ULL) {
+                    word &= ~im;
+                }
+            }
+        };
+        if (!ld_specs.empty() &&
+            synth_spec_word(ld_specs[0], a, 2, {0}, rng, 0u, false, w)) {
+            clear_imm(ld_specs[0], w);
             fc.valhall_words.push_back(w);
         }
+        fc.valhall_words.push_back(enc_iadd_imm_i32(2, 2, static_cast<int32_t>(imm_add), 0u));
+        if (!bar_specs.empty() && (rng() & 1u) == 0u &&
+            synth_spec_word(bar_specs[0], a, 0, {0}, rng, 0u, false, w)) {
+            fc.valhall_words.push_back(w);
+        }
+        if (!st_specs.empty() &&
+            synth_spec_word(st_specs[0], a, 2, {0}, rng, kFlowEnd, false, w)) {
+            clear_imm(st_specs[0], w);
+            fc.valhall_words.push_back(w);
+        } else {
+            fc.valhall_words.push_back(kNopEnd);
+        }
+    } else {
+        static const std::vector<std::string> kMemSpecs = {
+            "LOAD.i32", "STORE.i32", "ATOM.i32", "ATOM1.i32", "ATOM_RETURN.i32",
+            "LD_BUFFER.i32", "BARRIER",
+        };
+        const auto specs = find_specs_matching(kMemSpecs, gpu_arch);
+        const std::vector<uint8_t> regs = {0, 1, 2, 3, 4, 5, 6, 7};
+        const uint32_t num_insns = 2u + static_cast<uint32_t>(rng() % 4u);
+        for (uint32_t i = 0; i < num_insns; ++i) {
+            uint64_t w = 0;
+            uint8_t a = gpu_arch;
+            if (!specs.empty() &&
+                synth_spec_word(specs[rng() % specs.size()], a, static_cast<uint8_t>(rng() % 8u),
+                                regs, rng, 0u, false, w)) {
+                fc.valhall_words.push_back(w);
+            }
+        }
+        fc.valhall_words.push_back(kNopEnd);
     }
-    fc.valhall_words.push_back(kNopEnd);
     return fc;
 }
 
+/**
+ * Profile A4: Subgroup, vector packing, raytracing, and geometry instructions
+ * executed on an 8x1x1 workgroup via libvulkend lockstep diff.
+ */
 FuzzCase synth_a4_subgroup_rt_geom(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu_arch,
-                                   bool validate_spirv) {
+                                   bool validate_spirv, bool execute_lockstep) {
     FuzzCase fc{};
     fc.seed_id = seed_id;
     fc.lane = FuzzLane::LaneA_IsaSynth;
     fc.gpu_arch = gpu_arch;
     fc.stage = ShaderStage::Compute;
     fc.compare_mode = CompareMode::ExactBits;
+    fc.exec_path = V2sExecPath::VulkendCompute;
     fc.validate_spirv = validate_spirv;
-    fc.execute_lockstep = false;
+    fc.execute_lockstep = execute_lockstep;
+    fc.wg_size = {8u, 1u, 1u};
+    fc.wg_count = {1u, 1u, 1u};
+
+    for (uint32_t i = 0; i < 8u; ++i) {
+        fc.initial_regs[i] = rand_int_u32(rng);
+    }
 
     static const std::vector<std::string> kSubgRtSpecs = {
         "CLPER*", "BALLOT*", "SHUFFLE*", "RT_RAY_*", "VIEWPORT_TRANSFORM*",
-        "MKVEC*", "CLZ.u32",
+        "MKVEC*", "CLZ.u32", "POPCOUNT*",
     };
     const auto specs = find_specs_matching(kSubgRtSpecs, gpu_arch);
+    const std::vector<uint8_t> regs = {0, 1, 2, 3, 4, 5, 6, 7};
     const uint32_t num_insns = 2u + static_cast<uint32_t>(rng() % 4u);
     for (uint32_t i = 0; i < num_insns; ++i) {
         uint64_t w = 0;
         uint8_t a = gpu_arch;
-        if (!specs.empty() && encode_from_spec_meta(specs[rng() % specs.size()], a, rng, 0u, w)) {
+        if (!specs.empty() &&
+            synth_spec_word(specs[rng() % specs.size()], a, static_cast<uint8_t>(rng() % 8u),
+                            regs, rng, 0u, false, w)) {
             fc.valhall_words.push_back(w);
         }
     }
@@ -320,18 +748,65 @@ FuzzCase synth_a4_subgroup_rt_geom(uint64_t seed_id, std::mt19937_64 &rng, uint8
     return fc;
 }
 
+/**
+ * Profile A5: Paired Vertex + Fragment (+ Blend) graphics stage fuzzing.
+ * Even seeds run a paired VS + FS through live `vulkend_exec_graphics()`
+ * lockstep diff; odd seeds stress standalone Fragment/Blend/Vertex opcodes.
+ */
 FuzzCase synth_a5_graphics_stage(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu_arch,
-                                 bool validate_spirv) {
+                                 bool validate_spirv, bool execute_lockstep) {
     FuzzCase fc{};
     fc.seed_id = seed_id;
     fc.lane = FuzzLane::LaneA_IsaSynth;
     fc.gpu_arch = gpu_arch;
     fc.compare_mode = CompareMode::ExactBits;
     fc.validate_spirv = validate_spirv;
-    fc.execute_lockstep = false;
 
-    // Rotate across Vertex, Fragment, and Blend stages.
     const uint32_t sub = static_cast<uint32_t>(seed_id % 3u);
+    if (sub == 0u && execute_lockstep) {
+        // Paired VS + FS executed via libvulkend vulkend_exec_graphics() lockstep diff.
+        fc.stage = ShaderStage::Vertex;
+        fc.exec_path = V2sExecPath::VulkendGraphics;
+        fc.execute_lockstep = true;
+
+        // Minimal valid position VS: passthrough / FAU-driven ALU + FLOW_END.
+        fc.fau_words = {
+            0x3F800000u,  // 1.0f
+            0x3F000000u,  // 0.5f
+            0x00000000u,  // 0.0f
+            0x3F800000u,  // 1.0f
+        };
+        const auto vs_specs = find_specs_matching({"FADD.f32", "FMUL.f32", "MOV.i32"}, gpu_arch);
+        const std::vector<uint8_t> regs = {0, 1, 2, 3};
+        for (uint32_t i = 0; i < 2u; ++i) {
+            uint64_t w = 0;
+            uint8_t a = gpu_arch;
+            if (!vs_specs.empty() &&
+                synth_spec_word(vs_specs[rng() % vs_specs.size()], a,
+                                static_cast<uint8_t>(rng() % 4u), regs, rng, 0u, false, w)) {
+                fc.valhall_words.push_back(w);
+            }
+        }
+        fc.valhall_words.push_back(kNopEnd);
+
+        // Paired FS: blend/tile or constant color write + FLOW_END.
+        const auto fs_specs = find_specs_matching({"FADD.f32", "FMUL.f32", "BLEND", "ATEST"}, gpu_arch);
+        for (uint32_t i = 0; i < 2u; ++i) {
+            uint64_t w = 0;
+            uint8_t a = gpu_arch;
+            if (!fs_specs.empty() &&
+                synth_spec_word(fs_specs[rng() % fs_specs.size()], a,
+                                static_cast<uint8_t>(rng() % 4u), regs, rng, 0u, false, w)) {
+                fc.secondary_words.push_back(w);
+            }
+        }
+        fc.secondary_words.push_back(kNopEnd);
+        return fc;
+    }
+
+    // Standalone Fragment / Blend / Vertex opcode stress (translation + spirv-val).
+    fc.exec_path = V2sExecPath::ProbeTest;
+    fc.execute_lockstep = false;
     std::vector<std::string> patterns;
     if (sub == 0u) {
         fc.stage = ShaderStage::Vertex;
@@ -345,11 +820,14 @@ FuzzCase synth_a5_graphics_stage(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
     }
 
     const auto specs = find_specs_matching(patterns, gpu_arch);
+    const std::vector<uint8_t> regs = {0, 1, 2, 3, 4, 5, 6, 7};
     const uint32_t num_insns = 2u + static_cast<uint32_t>(rng() % 4u);
     for (uint32_t i = 0; i < num_insns; ++i) {
         uint64_t w = 0;
         uint8_t a = gpu_arch;
-        if (!specs.empty() && encode_from_spec_meta(specs[rng() % specs.size()], a, rng, 0u, w)) {
+        if (!specs.empty() &&
+            synth_spec_word(specs[rng() % specs.size()], a, static_cast<uint8_t>(rng() % 8u),
+                            regs, rng, 0u, false, w)) {
             fc.valhall_words.push_back(w);
         }
     }
@@ -404,11 +882,11 @@ FuzzCase synthesize_isa_case(IsaProfile profile,
         case IsaProfile::A2_FpFloat16:
             return synth_a2_fp_float16(seed_id, rng, gpu_arch, validate_spirv, execute_lockstep);
         case IsaProfile::A3_MemBdaAtomic:
-            return synth_a3_mem_bda_atomic(seed_id, rng, gpu_arch, validate_spirv);
+            return synth_a3_mem_bda_atomic(seed_id, rng, gpu_arch, validate_spirv, execute_lockstep);
         case IsaProfile::A4_SubgroupRtGeom:
-            return synth_a4_subgroup_rt_geom(seed_id, rng, gpu_arch, validate_spirv);
+            return synth_a4_subgroup_rt_geom(seed_id, rng, gpu_arch, validate_spirv, execute_lockstep);
         case IsaProfile::A5_GraphicsStage:
-            return synth_a5_graphics_stage(seed_id, rng, gpu_arch, validate_spirv);
+            return synth_a5_graphics_stage(seed_id, rng, gpu_arch, validate_spirv, execute_lockstep);
         case IsaProfile::All:
             break;
     }

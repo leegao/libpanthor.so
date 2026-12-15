@@ -2,16 +2,103 @@
 
 #include "analysis/vh_structurize.h"
 #include "ir/spv_validate.h"
+#include "nterp/nterp_vulkend_adapter.h"
 #include "nterp_decode_gen.h"
+#include "nterp_isa_tables_gen.h"
+#include "vulkend/vulkend.h"
+#include "valhall_to_spirv_vulkend.h"
+#include "vulkend/vulkend_graphics.h"
+#include "vulkend/vulkend_mem.h"
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <dlfcn.h>
-#include <cmath>
+#include <map>
 #include <unistd.h>
 
 namespace panthor::fuzzer {
+
+namespace {
+
+uint8_t extract_dest_width(uint32_t spec_id, uint64_t raw) noexcept {
+    if (spec_id < nterp::kNterpTotalSpecs) {
+        const auto &m = nterp::kNterpOpMeta[spec_id];
+        if (m.dst_w > 0u) return m.dst_w;
+    }
+    return static_cast<uint8_t>((raw >> 46) & 0x3u);
+}
+
+uint16_t pack_structurizer_flags(const v2s::VhCfgTranslateStats &st) noexcept {
+    uint16_t f = 0u;
+    if (st.num_blocks > 1u) f |= CoverageMap::kStructMultiBlock;
+    if (st.num_reducible_selections > 0u) f |= CoverageMap::kStructReducibleSel;
+    if (st.num_reducible_loops > 0u) f |= CoverageMap::kStructReducibleLoop;
+    if (st.num_irreducible_fallbacks > 0u || st.is_irreducible) {
+        f |= CoverageMap::kStructIrreducibleFallback;
+    }
+    if (st.num_natural_loops > 0u) f |= CoverageMap::kStructNaturalLoop;
+    if (st.num_synthetic_latches > 0u) f |= CoverageMap::kStructSyntheticLatch;
+    if (st.uses_bda) f |= CoverageMap::kStructUsesBda;
+    if (st.uses_wls) f |= CoverageMap::kStructUsesWls;
+    if (st.uses_discard) f |= CoverageMap::kStructUsesDiscard;
+    if (st.writes_frag_depth) f |= CoverageMap::kStructWritesDepth;
+    if (st.num_ssa_forwards > 0u) f |= CoverageMap::kStructHasSsaForwards;
+    if (st.num_func_vars > 0u) f |= CoverageMap::kStructHasFuncVars;
+    return f;
+}
+
+struct GuestPage {
+    std::vector<uint8_t> data;
+    uint32_t perm = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC;
+};
+
+struct FuzzGuestMem {
+    std::map<uint64_t, GuestPage> pages;
+    uint32_t fault_count = 0u;
+
+    void reset() {
+        pages.clear();
+        fault_count = 0u;
+    }
+
+    void map(uint64_t va, size_t size,
+             uint32_t perm = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC) {
+        const uint64_t s = va >> 12;
+        const uint64_t e = (va + size + 4095ULL) >> 12;
+        for (uint64_t vpn = s; vpn < e; ++vpn) {
+            auto &p = pages[vpn];
+            if (p.data.size() != 4096u) p.data.assign(4096u, 0u);
+            p.perm = perm;
+        }
+    }
+
+    static bool lookup_page(void *ctx, uint32_t /*as_nr*/, uint64_t vpn,
+                            vulkend_page_info_t *out) {
+        auto *self = static_cast<FuzzGuestMem *>(ctx);
+        auto it = self->pages.find(vpn);
+        if (it == self->pages.end()) {
+            out->valid = false;
+            out->fault_level = 3;
+            return false;
+        }
+        out->valid = true;
+        out->host_ptr = it->second.data.data();
+        out->phys_addr = vpn << 12;
+        out->perm_flags = it->second.perm;
+        out->fault_level = 0;
+        return true;
+    }
+
+    static void on_fault(const vulkend_fault_info_t * /*f*/, void *user) {
+        auto *self = static_cast<FuzzGuestMem *>(user);
+        if (self) ++self->fault_count;
+    }
+};
+
+}  // namespace
 
 struct OracleV2s::Impl {
     void *vk_lib = nullptr;
@@ -76,6 +163,12 @@ struct OracleV2s::Impl {
     uint32_t *out_mapped = nullptr;
     bool ready = false;
 
+    // Persistent libvulkend lockstep device for VulkendCompute (A3/A4/Lane B) & VulkendGraphics (A5).
+    FuzzGuestMem vulkend_gmem{};
+    nterp::NterpVulkendAdapter vulkend_nterp_adapter{};
+    struct vulkend_device *vulkend_dev = nullptr;
+    uint8_t vulkend_dev_arch = 0u;
+
     template <typename Fn>
     Fn load_inst(const char *name) const {
         return reinterpret_cast<Fn>(get_inst_proc(instance, name));
@@ -116,6 +209,45 @@ struct OracleV2s::Impl {
         void *ptr = nullptr;
         if (map_mem(device, mem, 0, sz, 0, &ptr) != VK_SUCCESS) return false;
         mapped = static_cast<uint32_t *>(ptr);
+        return true;
+    }
+
+    bool ensure_vulkend_device(uint8_t gpu_arch, std::string &err) {
+        if (vulkend_dev && vulkend_dev_arch == gpu_arch) return true;
+        if (vulkend_dev) {
+            vulkend_device_destroy(vulkend_dev);
+            vulkend_dev = nullptr;
+        }
+        vulkend_config_t cfg{};
+        cfg.gpu_arch = gpu_arch;
+        cfg.mode = VULKEND_MODE_LOCKSTEP_DIFF;
+        cfg.enable_async_batching = false;
+        cfg.force_sync_per_kick = true;
+        cfg.mem_ops.lookup_page = FuzzGuestMem::lookup_page;
+        cfg.mem_ctx = &vulkend_gmem;
+        cfg.on_fault = FuzzGuestMem::on_fault;
+        cfg.on_fault_user = &vulkend_gmem;
+
+        vulkend_dev = vulkend_device_create(&cfg);
+        if (!vulkend_dev) {
+            err = "vulkend_device_create failed";
+            return false;
+        }
+        vulkend_shader_provider_ops_t v2s_ops = valhall_to_spirv_make_vulkend_provider_ops();
+        if (vulkend_register_shader_provider(vulkend_dev, &v2s_ops, nullptr, 100) != 0) {
+            vulkend_device_destroy(vulkend_dev);
+            vulkend_dev = nullptr;
+            err = "vulkend_register_shader_provider(v2s) failed";
+            return false;
+        }
+        vulkend_shader_provider_ops_t nterp_ops = nterp::nterp_make_vulkend_provider_ops();
+        if (vulkend_register_shader_provider(vulkend_dev, &nterp_ops, &vulkend_nterp_adapter, 50) != 0) {
+            vulkend_device_destroy(vulkend_dev);
+            vulkend_dev = nullptr;
+            err = "vulkend_register_shader_provider(nterp) failed";
+            return false;
+        }
+        vulkend_dev_arch = gpu_arch;
         return true;
     }
 
@@ -297,13 +429,14 @@ struct OracleV2s::Impl {
             return false;
         }
 
-        if (!create_host_ssbo(64u * sizeof(uint32_t), in_buf, in_mem, in_mapped) ||
+        // ProbeTest in_buf holds [0..63] GPRs + [64..127] FAU words (128 u32s).
+        if (!create_host_ssbo(128u * sizeof(uint32_t), in_buf, in_mem, in_mapped) ||
             !create_host_ssbo(64u * sizeof(uint32_t), out_buf, out_mem, out_mapped)) {
             err = "create_host_ssbo failed";
             return false;
         }
 
-        VkDescriptorBufferInfo in_info{in_buf, 0, 64u * sizeof(uint32_t)};
+        VkDescriptorBufferInfo in_info{in_buf, 0, 128u * sizeof(uint32_t)};
         VkDescriptorBufferInfo out_info{out_buf, 0, 64u * sizeof(uint32_t)};
         VkWriteDescriptorSet writes[2]{};
         writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -324,15 +457,21 @@ struct OracleV2s::Impl {
         return true;
     }
 
-    bool exec_spv(const std::vector<uint32_t> &spv,
-                  const std::array<uint32_t, 64> &in_regs,
-                  std::array<uint32_t, 64> &out_regs,
-                  std::string &err) {
+    bool exec_probe_spv(const std::vector<uint32_t> &spv,
+                        const std::array<uint32_t, 64> &in_regs,
+                        const std::vector<uint32_t> &fau_words,
+                        std::array<uint32_t, 64> &out_regs,
+                        std::string &err) {
         if (!ready) {
             err = "Vulkan probe runner not initialized";
             return false;
         }
         std::memcpy(in_mapped, in_regs.data(), 64u * sizeof(uint32_t));
+        std::memset(in_mapped + 64u, 0, 64u * sizeof(uint32_t));
+        if (!fau_words.empty()) {
+            const size_t n = std::min<size_t>(fau_words.size(), 64u);
+            std::memcpy(in_mapped + 64u, fau_words.data(), n * sizeof(uint32_t));
+        }
         std::memset(out_mapped, 0, 64u * sizeof(uint32_t));
 
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -382,7 +521,210 @@ struct OracleV2s::Impl {
         return true;
     }
 
+    OracleStatus exec_vulkend_compute_lockstep(const FuzzCase &fc,
+                                               const std::vector<uint32_t> &spv,
+                                               std::string &out_detail) {
+        std::string err;
+        if (!ensure_vulkend_device(fc.gpu_arch, err)) {
+            out_detail = err;
+            return OracleStatus::ExecError;
+        }
+
+        vulkend_gmem.reset();
+        struct vulkend_mem *mem = vulkend_device_mem(vulkend_dev);
+        vulkend_mem_invalidate_tlb(mem);
+
+        const uint64_t code_va = 0x10000ULL;
+        const uint64_t spd_va = 0x20000ULL;
+        const uint64_t srt_va = 0x30000ULL;
+        const uint64_t default_ssbo_va = 0x40000ULL;
+
+        const size_t code_bytes = fc.valhall_words.size() * sizeof(uint64_t);
+        vulkend_gmem.map(code_va, std::max<size_t>(4096u, code_bytes));
+        vulkend_gmem.map(spd_va, 4096u);
+        vulkend_gmem.map(srt_va, 4096u);
+        vulkend_gmem.map(default_ssbo_va, 4096u);
+
+        // Map 4-page sparse 48-bit guest VA table for Profile A3 BDA/atomic tests
+        // (leaving 0x0000DEAD0000ULL unmapped as a guard page).
+        static constexpr uint64_t kSparseVas[4] = {
+            0x000010000000ULL,
+            0x00000FFF0000ULL,
+            0x000020004000ULL,
+            0x00007F000000ULL,
+        };
+        for (uint32_t p = 0; p < 4u; ++p) {
+            vulkend_gmem.map(kSparseVas[p], 4096u);
+            uint32_t init_words[16];
+            for (uint32_t k = 0; k < 16u; ++k) {
+                init_words[k] = 0x1000u * (p + 1u) + k;
+            }
+            (void)vulkend_mem_write(mem, 0, kSparseVas[p], init_words, sizeof(init_words));
+        }
+
+        // Write shader binary and SPD.
+        (void)vulkend_mem_write(mem, 0, code_va, fc.valhall_words.data(), code_bytes);
+        uint32_t spd[16] = {};
+        spd[0] = 8u | (1u << 4);
+        spd[2] = static_cast<uint32_t>(code_va & 0xFFFFFFFFu);
+        spd[3] = static_cast<uint32_t>(code_va >> 32);
+        (void)vulkend_mem_write(mem, 0, spd_va, spd, sizeof(spd));
+
+        // Build SRDT buffer descriptors from fc.ssbo_snapshots (or default 4 KB SSBO).
+        const uint64_t tbl_va = srt_va + 256u;
+        const uint32_t num_ssbos = fc.ssbo_snapshots.empty()
+                                       ? 1u
+                                       : static_cast<uint32_t>(std::min<size_t>(fc.ssbo_snapshots.size(), 4u));
+        uint32_t bufs[32] = {};
+        if (fc.ssbo_snapshots.empty()) {
+            uint32_t seed_buf[64];
+            for (uint32_t k = 0; k < 64u; ++k) seed_buf[k] = fc.initial_regs[k % 64u];
+            (void)vulkend_mem_write(mem, 0, default_ssbo_va, seed_buf, sizeof(seed_buf));
+            bufs[0] = 9u | (1u << 4);
+            bufs[1] = 4096u;
+            bufs[2] = static_cast<uint32_t>(default_ssbo_va & 0xFFFFFFFFu);
+            bufs[3] = static_cast<uint32_t>(default_ssbo_va >> 32);
+        } else {
+            for (uint32_t s = 0; s < num_ssbos; ++s) {
+                uint64_t sva = fc.ssbo_snapshots[s].guest_va;
+                if (sva == 0ULL) sva = default_ssbo_va + static_cast<uint64_t>(s) * 0x10000ULL;
+                const uint32_t ssz = static_cast<uint32_t>(
+                    std::max<size_t>(256u, fc.ssbo_snapshots[s].data.size()));
+                vulkend_gmem.map(sva, std::max<size_t>(4096u, ssz));
+                if (!fc.ssbo_snapshots[s].data.empty()) {
+                    (void)vulkend_mem_write(mem, 0, sva, fc.ssbo_snapshots[s].data.data(),
+                                            fc.ssbo_snapshots[s].data.size());
+                }
+                bufs[s * 8u + 0u] = 9u | (1u << 4);
+                bufs[s * 8u + 1u] = ssz;
+                bufs[s * 8u + 2u] = static_cast<uint32_t>(sva & 0xFFFFFFFFu);
+                bufs[s * 8u + 3u] = static_cast<uint32_t>(sva >> 32);
+            }
+        }
+        (void)vulkend_mem_write(mem, 0, tbl_va, bufs, num_ssbos * 8u * sizeof(uint32_t));
+
+        uint32_t srdt[4] = {};
+        srdt[0] = static_cast<uint32_t>(tbl_va & 0xFFFFFFFFu);
+        srdt[1] = (static_cast<uint32_t>(tbl_va >> 32) & 0xFFFFFFu) | (num_ssbos << 24);
+        srdt[2] = num_ssbos * 32u;
+        (void)vulkend_mem_write(mem, 0, srt_va, srdt, sizeof(srdt));
+
+        const uint64_t fau_va = srt_va + 512u;
+        uint32_t fau[64] = {};
+        if (!fc.fau_words.empty()) {
+            const size_t nf = std::min<size_t>(fc.fau_words.size(), 64u);
+            std::memcpy(fau, fc.fau_words.data(), nf * sizeof(uint32_t));
+        } else {
+            std::memcpy(fau, fc.initial_regs.data(), 16u * sizeof(uint32_t));
+        }
+        (void)vulkend_mem_write(mem, 0, fau_va, fau, sizeof(fau));
+
+        (void)spv;
+
+        uint32_t regs[96] = {};
+        regs[32] = std::max<uint32_t>(1u, fc.wg_count[0] * fc.wg_size[0]);
+        regs[33] = std::max<uint32_t>(1u, fc.wg_count[1] * fc.wg_size[1]);
+        regs[34] = std::max<uint32_t>(1u, fc.wg_count[2] * fc.wg_size[2]);
+        regs[40] = static_cast<uint32_t>(spd_va & 0xFFFFFFFFu);
+        regs[41] = static_cast<uint32_t>(spd_va >> 32);
+        regs[44] = static_cast<uint32_t>(fau_va & 0xFFFFFFFFu);
+        regs[45] = static_cast<uint32_t>(fau_va >> 32);
+        regs[46] = static_cast<uint32_t>(srt_va & 0xFFFFFFFFu);
+        regs[47] = static_cast<uint32_t>(srt_va >> 32);
+        regs[48] = 64u;
+        regs[49] = 1u;
+
+        vulkend_stats_t before{};
+        vulkend_get_stats(vulkend_dev, &before);
+        const int rc = vulkend_exec_cs_compute(vulkend_dev, 0u, 0x04u, regs, 96u);
+        vulkend_stats_t after{};
+        vulkend_get_stats(vulkend_dev, &after);
+
+        if (after.lockstep_diffs > before.lockstep_diffs) {
+            out_detail = "vulkend compute lockstep diff (Lavapipe != nterp)";
+            return OracleStatus::DiffMismatch;
+        }
+        if (rc != 0) {
+            if (vulkend_gmem.fault_count > 0u) {
+                return OracleStatus::Ok;
+            }
+            out_detail = "vulkend_exec_cs_compute returned error (rc=" + std::to_string(rc) + ", checks=" + std::to_string(after.lockstep_checks - before.lockstep_checks) + ", diffs=" + std::to_string(after.lockstep_diffs - before.lockstep_diffs) + ", faults=" + std::to_string(vulkend_gmem.fault_count) + ")";
+            return OracleStatus::ExecError;
+        }
+        return OracleStatus::Ok;
+    }
+
+    OracleStatus exec_vulkend_graphics_lockstep(const FuzzCase &fc,
+                                                const std::vector<uint32_t> &vs_spv,
+                                                const std::vector<uint32_t> &fs_spv,
+                                                std::string &out_detail) {
+        std::string err;
+        if (!ensure_vulkend_device(fc.gpu_arch, err)) {
+            out_detail = err;
+            return OracleStatus::ExecError;
+        }
+
+        vulkend_gmem.reset();
+        struct vulkend_mem *mem = vulkend_device_mem(vulkend_dev);
+        vulkend_mem_invalidate_tlb(mem);
+
+        const uint64_t rt_va = 0x100000ULL;
+        vulkend_gmem.map(rt_va, 64u * 1024u);
+
+        const uint64_t vs_hash = vulkend_hash_code(fc.valhall_words.data(),
+                                                   fc.valhall_words.size() * sizeof(uint64_t));
+        const uint64_t fs_hash = vulkend_hash_code(fc.secondary_words.data(),
+                                                   fc.secondary_words.size() * sizeof(uint64_t));
+        if (vulkend_register_spirv_override(vulkend_dev, vs_hash, vs_spv.data(), vs_spv.size()) != 0 ||
+            vulkend_register_spirv_override(vulkend_dev, fs_hash, fs_spv.data(), fs_spv.size()) != 0) {
+            out_detail = "vulkend_register_spirv_override(gfx) failed";
+            return OracleStatus::ExecError;
+        }
+
+        vulkend_graphics_pass_t pass{};
+        pass.as_nr = 0u;
+        pass.width = 16u;
+        pass.height = 16u;
+        pass.sample_count = 1u;
+        pass.rt_count = 1u;
+        pass.rts[0].mali_format = 187u;  // RGBA8_UNORM
+        pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+        pass.rts[0].guest_va = rt_va;
+        pass.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        pass.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+        pass.rts[0].clear_color[0] = 0.25f;
+        pass.rts[0].clear_color[1] = 0.50f;
+        pass.rts[0].clear_color[2] = 0.75f;
+        pass.rts[0].clear_color[3] = 1.00f;
+        pass.vs_code_hash = vs_hash;
+        pass.fs_code_hash = fs_hash;
+        pass.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        pass.vertex_count = 3u;
+        pass.instance_count = 1u;
+
+        vulkend_stats_t before{};
+        vulkend_get_stats(vulkend_dev, &before);
+        const int rc = vulkend_exec_graphics(vulkend_dev, &pass);
+        vulkend_stats_t after{};
+        vulkend_get_stats(vulkend_dev, &after);
+
+        if (after.lockstep_diffs > before.lockstep_diffs) {
+            out_detail = "vulkend graphics lockstep diff (Lavapipe != nterp)";
+            return OracleStatus::DiffMismatch;
+        }
+        if (rc != 0) {
+            out_detail = "vulkend_exec_graphics returned error";
+            return OracleStatus::ExecError;
+        }
+        return OracleStatus::Ok;
+    }
+
     void shutdown() {
+        if (vulkend_dev) {
+            vulkend_device_destroy(vulkend_dev);
+            vulkend_dev = nullptr;
+            vulkend_dev_arch = 0u;
+        }
         if (device) {
             if (in_mem) { unmap_mem(device, in_mem); free_mem(device, in_mem, nullptr); }
             if (out_mem) { unmap_mem(device, out_mem); free_mem(device, out_mem, nullptr); }
@@ -396,7 +738,10 @@ struct OracleV2s::Impl {
         }
         if (instance && destroy_inst) destroy_inst(instance, nullptr);
         if (vk_lib) ::dlclose(vk_lib);
-        *this = Impl{};
+        vk_lib = nullptr;
+        instance = VK_NULL_HANDLE;
+        device = VK_NULL_HANDLE;
+        ready = false;
     }
 };
 
@@ -430,7 +775,8 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
         nterp::NterpInsn insn{};
         if (nterp::nterp_decode(raw, fc.gpu_arch, &insn) == nterp::NTERP_FAULT_NONE) {
             const uint32_t stage_a = static_cast<uint32_t>((raw >> 24) & 0xFFFFu);
-            res.coverage.record_valhall_insn(static_cast<uint16_t>(insn.opcode), stage_a, 0u);
+            const uint8_t dw = extract_dest_width(insn.opcode, raw);
+            res.coverage.record_valhall_insn(static_cast<uint16_t>(insn.opcode), stage_a, dw);
         }
     }
 
@@ -446,14 +792,23 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
         case ShaderStage::Blend: opts.stage = v2s::VhShaderStage::Blend; break;
         default: opts.stage = v2s::VhShaderStage::Compute; break;
     }
-    opts.abi_mode = fc.execute_lockstep
+    opts.abi_mode = (fc.execute_lockstep && fc.exec_path == V2sExecPath::ProbeTest)
                         ? v2s::VhComputeAbiMode::ProbeTest
                         : v2s::VhComputeAbiMode::VulkendReconciled;
+    opts.workgroup_size[0] = std::max<uint32_t>(1u, fc.wg_size[0]);
+    opts.workgroup_size[1] = std::max<uint32_t>(1u, fc.wg_size[1]);
+    opts.workgroup_size[2] = std::max<uint32_t>(1u, fc.wg_size[2]);
+    opts.srt_ssbo_count = fc.ssbo_snapshots.empty()
+                              ? (fc.exec_path == V2sExecPath::VulkendCompute ? 1u : 0u)
+                              : static_cast<uint32_t>(fc.ssbo_snapshots.size());
     opts.validate_spirv = fc.validate_spirv;
 
+    v2s::VhCfgTranslateStats stats{};
     v2s::VhCfgDiag diag{};
     const auto st = v2s::vh_translate_shader_cfg(
-        fc.valhall_words.data(), fc.valhall_words.size(), opts, res.translated_spv, nullptr, &diag);
+        fc.valhall_words.data(), fc.valhall_words.size(), opts, res.translated_spv, &stats, &diag);
+
+    res.coverage.structurizer_flags |= pack_structurizer_flags(stats);
 
     if (st != v2s::VhCfgStatus::Ok) {
         res.failing_pc = diag.fault_pc;
@@ -486,6 +841,44 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
         return res;
     }
 
+    // VulkendCompute lockstep path (Profile A3 BDA/atomic/barrier, A4 subgroup, Lane B SSBOs).
+    if (fc.exec_path == V2sExecPath::VulkendCompute) {
+        std::string detail;
+        res.status = impl_->exec_vulkend_compute_lockstep(fc, res.translated_spv, detail);
+        res.detail = std::move(detail);
+        return res;
+    }
+
+    // VulkendGraphics lockstep path (Profile A5 paired VS + FS).
+    if (fc.exec_path == V2sExecPath::VulkendGraphics && !fc.secondary_words.empty()) {
+        v2s::VhCfgTranslateOptions fs_opts{};
+        fs_opts.gpu_arch = fc.gpu_arch;
+        fs_opts.stage = v2s::VhShaderStage::Fragment;
+        fs_opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fs_opts.validate_spirv = fc.validate_spirv;
+        std::vector<uint32_t> fs_spv;
+        v2s::VhCfgTranslateStats fs_stats{};
+        v2s::VhCfgDiag fs_diag{};
+        const auto fst = v2s::vh_translate_shader_cfg(
+            fc.secondary_words.data(), fc.secondary_words.size(), fs_opts, fs_spv, &fs_stats, &fs_diag);
+        res.coverage.structurizer_flags |= pack_structurizer_flags(fs_stats);
+        if (fst != v2s::VhCfgStatus::Ok) {
+            res.failing_pc = fs_diag.fault_pc;
+            res.failing_opcode = fs_diag.fault_opcode;
+            res.detail = "fs: " + fs_diag.message;
+            res.status = (fst == v2s::VhCfgStatus::ErrInternal)
+                             ? OracleStatus::TranslateInternalErr
+                             : OracleStatus::TranslateExpectedReject;
+            return res;
+        }
+        res.coverage.record_spirv_module(fs_spv.data(), fs_spv.size());
+        std::string detail;
+        res.status = impl_->exec_vulkend_graphics_lockstep(fc, res.translated_spv, fs_spv, detail);
+        res.detail = std::move(detail);
+        return res;
+    }
+
+    // ProbeTest lockstep path (Profiles A1, A2, A4 register-file differential).
     std::array<uint32_t, 64> nterp_regs{};
     std::string nterp_err;
     if (!nterp.execute_probe(fc, nterp_regs, nterp_err)) {
@@ -496,27 +889,42 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
 
     std::array<uint32_t, 64> vk_regs{};
     std::string vk_err;
-    if (!impl_->exec_spv(res.translated_spv, fc.initial_regs, vk_regs, vk_err)) {
+    if (!impl_->exec_probe_spv(res.translated_spv, fc.initial_regs, fc.fau_words, vk_regs, vk_err)) {
         res.status = OracleStatus::ExecError;
         res.detail = "vulkan: " + vk_err;
         return res;
     }
 
-    auto fp_regs_match = [](uint32_t a, uint32_t b) -> bool {
+    auto f16_is_nan = [](uint16_t x) -> bool {
+        return ((x & 0x7C00u) == 0x7C00u) && ((x & 0x03FFu) != 0u);
+    };
+
+    // Exact IEEE match with NaN canonicalization only (no 1-ULP slack, no +0.0 == -0.0).
+    auto fp_exact_nan_canon = [&](uint32_t a, uint32_t b) -> bool {
         if (a == b) return true;
         float fa = 0.0f, fb = 0.0f;
         std::memcpy(&fa, &a, sizeof(float));
         std::memcpy(&fb, &b, sizeof(float));
-        // Canonicalize NaNs: any two NaNs match.
         if (std::isnan(fa) && std::isnan(fb)) return true;
-        // Treat +0.0 and -0.0 as equal in FP tolerance mode.
+        const uint16_t a_lo = static_cast<uint16_t>(a & 0xFFFFu);
+        const uint16_t b_lo = static_cast<uint16_t>(b & 0xFFFFu);
+        const uint16_t a_hi = static_cast<uint16_t>(a >> 16);
+        const uint16_t b_hi = static_cast<uint16_t>(b >> 16);
+        const bool lo_ok = (a_lo == b_lo) || (f16_is_nan(a_lo) && f16_is_nan(b_lo));
+        const bool hi_ok = (a_hi == b_hi) || (f16_is_nan(a_hi) && f16_is_nan(b_hi));
+        return lo_ok && hi_ok;
+    };
+
+    // Transcendental tolerance: NaN canonicalization + <= 1 ULP bound.
+    auto fp_transcendental_1ulp = [&](uint32_t a, uint32_t b) -> bool {
+        if (fp_exact_nan_canon(a, b)) return true;
+        float fa = 0.0f, fb = 0.0f;
+        std::memcpy(&fa, &a, sizeof(float));
+        std::memcpy(&fb, &b, sizeof(float));
         if (fa == 0.0f && fb == 0.0f) return true;
-        // Also check packed v2f16 NaN/zero/1-ULP equivalence when f32 differs.
-        auto f16_close = [](uint16_t x, uint16_t y) -> bool {
+        auto f16_1ulp = [&](uint16_t x, uint16_t y) -> bool {
             if (x == y) return true;
-            const bool x_nan = ((x & 0x7C00u) == 0x7C00u) && ((x & 0x03FFu) != 0u);
-            const bool y_nan = ((y & 0x7C00u) == 0x7C00u) && ((y & 0x03FFu) != 0u);
-            if (x_nan && y_nan) return true;
+            if (f16_is_nan(x) && f16_is_nan(y)) return true;
             if (((x & 0x7FFFu) == 0u) && ((y & 0x7FFFu) == 0u)) return true;
             if ((x & 0x8000u) == (y & 0x8000u)) {
                 uint16_t d = (x > y) ? static_cast<uint16_t>(x - y) : static_cast<uint16_t>(y - x);
@@ -524,8 +932,8 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
             }
             return false;
         };
-        if (f16_close(static_cast<uint16_t>(a & 0xFFFFu), static_cast<uint16_t>(b & 0xFFFFu)) &&
-            f16_close(static_cast<uint16_t>(a >> 16), static_cast<uint16_t>(b >> 16))) {
+        if (f16_1ulp(static_cast<uint16_t>(a & 0xFFFFu), static_cast<uint16_t>(b & 0xFFFFu)) &&
+            f16_1ulp(static_cast<uint16_t>(a >> 16), static_cast<uint16_t>(b >> 16))) {
             return true;
         }
         if (std::isfinite(fa) && std::isfinite(fb) && ((a ^ b) & 0x80000000u) == 0u) {
@@ -536,9 +944,14 @@ OracleResult OracleV2s::run_case(const FuzzCase &fc, const OracleNterp &nterp) {
     };
 
     for (uint32_t r = 0; r < 64u; ++r) {
-        const bool match = (fc.compare_mode == CompareMode::FpNanCanon1Ulp)
-                               ? fp_regs_match(nterp_regs[r], vk_regs[r])
-                               : (nterp_regs[r] == vk_regs[r]);
+        bool match = false;
+        if (fc.compare_mode == CompareMode::FpExactNanCanon) {
+            match = fp_exact_nan_canon(nterp_regs[r], vk_regs[r]);
+        } else if (fc.compare_mode == CompareMode::FpNanCanon1Ulp) {
+            match = fp_transcendental_1ulp(nterp_regs[r], vk_regs[r]);
+        } else {
+            match = (nterp_regs[r] == vk_regs[r]);
+        }
         if (!match) {
             res.status = OracleStatus::DiffMismatch;
             res.diff_reg = r;

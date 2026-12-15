@@ -15,27 +15,42 @@ struct OracleResult;
 /**
  * Multi-signal coverage state tracked per case and merged across a fuzz run:
  *   1. Valhall spec ID bitmap (639 specs -> 80 bytes).
- *   2. (spec_id, stage_a_mod_hash, dw) cross-product hash table (16 KB).
+ *   2. (spec_id, stage_a_mod_hash, stage_c_dw) cross-product hash table (16 KB).
  *   3. Emitted SPIR-V opcode bitmap (1024 opcodes -> 128 bytes).
- *   4. Optional SanitizerCoverage (-fsanitize-coverage=trace-pc-guard) edge
- *      bitmap (16,384 edges -> 2,048 bytes).
+ *   4. CFG structurizer path bitmask (16 bits: reducible/irreducible/loops/BDA/WLS).
+ *   5. Optional SanitizerCoverage edge bitmap (64 KB = 524,288 PC edges).
  */
 struct CoverageMap {
     static constexpr size_t kSpecBytes = 80;
     static constexpr size_t kModTableBytes = 16384;
     static constexpr size_t kSpvOpBytes = 128;
-    static constexpr size_t kEdgeBytes = 2048;
+    static constexpr size_t kEdgeBytes = 65536;
+
+    static constexpr uint16_t kStructMultiBlock          = 1u << 0;
+    static constexpr uint16_t kStructReducibleSel        = 1u << 1;
+    static constexpr uint16_t kStructReducibleLoop       = 1u << 2;
+    static constexpr uint16_t kStructIrreducibleFallback = 1u << 3;
+    static constexpr uint16_t kStructNaturalLoop         = 1u << 4;
+    static constexpr uint16_t kStructSyntheticLatch      = 1u << 5;
+    static constexpr uint16_t kStructUsesBda             = 1u << 6;
+    static constexpr uint16_t kStructUsesWls             = 1u << 7;
+    static constexpr uint16_t kStructUsesDiscard         = 1u << 8;
+    static constexpr uint16_t kStructWritesDepth         = 1u << 9;
+    static constexpr uint16_t kStructHasSsaForwards      = 1u << 10;
+    static constexpr uint16_t kStructHasFuncVars         = 1u << 11;
 
     std::array<uint8_t, kSpecBytes> spec_bits{};
     std::array<uint8_t, kModTableBytes> mod_table{};
     std::array<uint8_t, kSpvOpBytes> spv_op_bits{};
     std::array<uint8_t, kEdgeBytes> edge_bits{};
+    uint16_t structurizer_flags = 0u;
 
     void clear() noexcept {
         spec_bits.fill(0);
         mod_table.fill(0);
         spv_op_bits.fill(0);
         edge_bits.fill(0);
+        structurizer_flags = 0u;
     }
 
     void record_valhall_insn(uint16_t spec_id, uint32_t stage_a_mod, uint8_t dw) noexcept {
@@ -69,6 +84,10 @@ struct CoverageMap {
     /** Merges `other` into this map; returns true if any new coverage bit was discovered. */
     bool merge(const CoverageMap &other) noexcept {
         bool novel = false;
+        if ((other.structurizer_flags & ~structurizer_flags) != 0u) {
+            structurizer_flags |= other.structurizer_flags;
+            novel = true;
+        }
         for (size_t i = 0; i < kSpecBytes; ++i) {
             const uint8_t diff = static_cast<uint8_t>(other.spec_bits[i] & ~spec_bits[i]);
             if (diff) {
@@ -125,6 +144,10 @@ struct CoverageMap {
         for (uint8_t b : edge_bits) c += static_cast<uint32_t>(__builtin_popcount(b));
         return c;
     }
+
+    uint32_t structurizer_path_count() const noexcept {
+        return static_cast<uint32_t>(__builtin_popcount(structurizer_flags));
+    }
 };
 
 /** Resets thread-local SanitizerCoverage edge trace before a single case run. */
@@ -140,19 +163,20 @@ bool sancov_enabled() noexcept;
  * Power-scheduled coverage-guided seed queue (Milestone F5.1).
  *
  * Tracks global hit frequencies across all 639 Valhall specs, 16,384
- * (spec_id, mod, dw) buckets, 1,024 SPIR-V opcodes, and SanCov edges.
- * Seeds covering rare buckets receive higher selection energy, decayed by
- * (1 + times_selected) so the fuzzer explores rare encodings before revisiting
- * saturated ones.
+ * (spec_id, mod, dw) buckets, 1,024 SPIR-V opcodes, 12 structurizer path
+ * classes, and 64 KB SanCov edges. Seeds covering rare buckets receive higher
+ * selection energy, decayed by (1 + times_selected).
  */
 class CoverageQueue {
 public:
     struct QueueEntry {
         std::vector<uint64_t> valhall_words;
+        std::vector<uint64_t> secondary_words;
         std::array<uint32_t, 64> initial_regs{};
         std::vector<uint32_t> fau_words;
         uint8_t gpu_arch = 11;
         uint8_t stage = 0;
+        uint8_t exec_path = 0;
         bool execute_lockstep = false;
         CoverageMap cov{};
         uint32_t times_selected = 0;
@@ -164,8 +188,8 @@ public:
 
     /**
      * Records an executed case and its coverage. If the case discovers any new
-     * spec bit, (spec_id, mod, dw) bucket, SPIR-V opcode, or SanCov edge, it is
-     * promoted into the queue and returns true.
+     * spec bit, (spec_id, mod, dw) bucket, SPIR-V opcode, structurizer path, or
+     * SanCov edge, it is promoted into the queue and returns true.
      */
     bool record_result(const FuzzCase &fc, const CoverageMap &cov);
 
@@ -187,6 +211,7 @@ private:
     std::array<uint32_t, 640> spec_freq_{};
     std::array<uint32_t, CoverageMap::kModTableBytes> mod_freq_{};
     std::array<uint32_t, 1024> spv_freq_{};
+    std::array<uint32_t, 16> struct_freq_{};
     uint64_t promotions_ = 0;
 };
 

@@ -1507,9 +1507,14 @@ def bv32_stage_c(prev_dst: int, val: int, dest_kind: str, mask: str) -> int:
             return (prev_dst & 0x0000FFFF) | (val & 0xFFFF0000)
         return val
     if dest_kind == "scalar_h1":
+        if mask == "h01":
+            lo16 = val & 0x0000FFFF
+            return lo16 | (lo16 << 16)
+        if mask == "h0":
+            return (prev_dst & 0xFFFF0000) | (val & 0x0000FFFF)
         if mask == "h1":
             return (prev_dst & 0x0000FFFF) | ((val & 0x0000FFFF) << 16)
-        return (prev_dst & 0xFFFF0000) | (val & 0x0000FFFF)
+        return val
     return val
 
 
@@ -1829,9 +1834,14 @@ def z3_stage_c(prev_dst: Any, val: Any, dest_kind: str, mask: str) -> Any:
             return (prev_dst & z3.BitVecVal(0x0000FFFF, 32)) | (val & z3.BitVecVal(0xFFFF0000, 32))
         return val
     if dest_kind == "scalar_h1":
+        if mask == "h01":
+            lo = z3.Extract(15, 0, val)
+            return z3.Concat(lo, lo)
+        if mask == "h0":
+            return (prev_dst & z3.BitVecVal(0xFFFF0000, 32)) | (val & z3.BitVecVal(0x0000FFFF, 32))
         if mask == "h1":
             return (prev_dst & z3.BitVecVal(0x0000FFFF, 32)) | ((val & z3.BitVecVal(0x0000FFFF, 32)) << 16)
-        return (prev_dst & z3.BitVecVal(0xFFFF0000, 32)) | (val & z3.BitVecVal(0x0000FFFF, 32))
+        return val
     return val
 
 
@@ -2782,13 +2792,13 @@ def z3_eval_alu32_insn(
             core = _z3_pack_cmp32(cond, rt)
     elif op == "frcp":
         ftz_in = bool(entry["ftz_in"])
-        a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
+        a = _z3_ftz_f32(_z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in))
         f1 = z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32())
-        core = z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), f1, z3.fpBVToFP(a, z3.Float32())))
+        core = _z3_ftz_f32(z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), f1, z3.fpBVToFP(a, z3.Float32()))))
     elif op == "frsq":
         ftz_in = bool(entry["ftz_in"])
-        a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
-        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_inversesqrt_f32", 1)(z3.fpBVToFP(a, z3.Float32())))
+        a = _z3_ftz_f32(_z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in))
+        core = _z3_ftz_f32(z3.fpToIEEEBV(_z3_sfu_uf("glsl_inversesqrt_f32", 1)(z3.fpBVToFP(a, z3.Float32()))))
     elif op == "fsqrt":
         ftz_in = bool(entry["ftz_in"])
         a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)
@@ -2822,7 +2832,19 @@ def z3_eval_alu32_insn(
     elif op == "flush":
         core = _z3_ftz_f32(raw_s0) if bool(entry["ftz_in"]) else raw_s0
     elif op == "ldexp":
-        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_ldexp_f32", 2)(z3.fpBVToFP(raw_s0, z3.Float32()), s1))
+        def _sclamp32(v: Any, lo_i: int, hi_i: int) -> Any:
+            lo_bv = z3.BitVecVal(lo_i & 0xFFFFFFFF, 32)
+            hi_bv = z3.BitVecVal(hi_i & 0xFFFFFFFF, 32)
+            return z3.If(v < lo_bv, lo_bv, z3.If(v > hi_bv, hi_bv, v))
+        rem = _sclamp32(s1, -378, 384)
+        cur = z3.fpBVToFP(raw_s0, z3.Float32())
+        uf_ldexp = _z3_sfu_uf("glsl_ldexp_f32", 2)
+        for _step in range(3):
+            ei = _sclamp32(rem, -126, 128)
+            cur = uf_ldexp(cur, ei)
+            if _step < 2:
+                rem = rem - ei
+        core = z3.fpToIEEEBV(cur)
     elif op == "f32_to_f16":
         cl = _z3_extract_field(word, fields["clamp_pos"], 2) if fields["clamp_pos"] != 255 else 0
         ftz_in = bool(entry["ftz_in"])
@@ -3023,7 +3045,7 @@ def z3_eval_alu32_insn(
     if entry["dw_policy"] == "force_full32":
         return core
     dk = entry["dest_kind"]
-    mask_str = "h0" if dw == 1 else ("h1" if dw == 2 else "none")
+    mask_str = "h01" if dw == 0 else ("h0" if dw == 1 else ("h1" if dw == 2 else "none"))
     return z3_stage_c(regs[0], core, dk, mask_str)
 
 

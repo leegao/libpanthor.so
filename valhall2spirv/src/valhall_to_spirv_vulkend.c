@@ -293,3 +293,22 @@ void valhall_to_spirv_free(struct valhall_to_spirv_result *res) {
     res->words = NULL;
     res->word_count = 0;
 }
+
+#ifdef V2S_SANCOV_WEAK_STUBS
+/* Weak fallback stubs so non-fuzzer binaries linking an instrumented
+ * libvalhall2spirv.a resolve SanCov symbols without pulling in tools/fuzzer/.
+ * panthor_fuzzer overrides these with strong definitions in coverage_map.cpp. */
+__attribute__((weak, no_sanitize_coverage))
+void __sanitizer_cov_trace_pc(void) {}
+
+__attribute__((weak, no_sanitize_coverage))
+void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *stop) {
+    (void)start;
+    (void)stop;
+}
+
+__attribute__((weak, no_sanitize_coverage))
+void __sanitizer_cov_trace_pc_guard(uint32_t *guard) {
+    (void)guard;
+}
+#endif

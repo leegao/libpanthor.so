@@ -69,6 +69,35 @@ def compile_spv_paths_with_panfrost(
     return compiled
 
 
+
+def compile_spv_paths_with_ddk(
+    spv_paths: List[Path],
+    compute_harness: Path,
+    ddk_icd_json: Path,
+    out_tap: Path,
+) -> int:
+    """Compiles compute .spv shaders offline via spv_compute_harness --compile-only
+    under the Arm DDK r54p3 ICD with PANTHOR_FUZZ_TAP_DIR set."""
+    if not compute_harness.is_file() or not ddk_icd_json.is_file() or not spv_paths:
+        return 0
+    out_tap.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["VK_ICD_FILENAMES"] = str(ddk_icd_json.resolve())
+    env["PANTHOR_FUZZ_TAP_DIR"] = str(out_tap.resolve())
+    env["PANTHOR_BACKING"] = "memfd"
+    before = len(list(out_tap.glob("*.bin")))
+    for spv in spv_paths:
+        subprocess.run(
+            [str(compute_harness), f"--spv={spv}", "--compile-only"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    after = len(list(out_tap.glob("*.bin")))
+    return max(0, after - before)
+
+
 def collect_valid_spv_donors(
     spv_dirs: List[Path],
     extra_spv_files: List[Path],
@@ -226,6 +255,10 @@ def main() -> int:
                         help="Comma-separated Valhall archs for panfrost_vk_compile (e.g. 10,11,12,14)")
     parser.add_argument("--panfrost-cli", default="third_party/prebuilts/vulkan_panfrost/panfrost_vk_compile",
                         help="Path to panfrost_vk_compile")
+    parser.add_argument("--ddk-compile", action="store_true",
+                        help="Also compile .spv inputs offline via Arm DDK r54p3 (spv_compute_harness --compile-only)")
+    parser.add_argument("--ddk-icd", default="build/src/panthor_ddk_icd.json",
+                        help="Path to Arm DDK r54p3 ICD manifest for --ddk-compile")
     parser.add_argument("--collect-spv-dir", action="append", default=[],
                         help="Directory of raw .spv files to validate into --donor-dir (repeatable)")
     parser.add_argument("--import-spv-dir", action="append", default=[],
@@ -303,6 +336,20 @@ def main() -> int:
                     cmd.append(f"--corpus={current}")
                 print(run_cmd(cmd))
                 current = out_path
+        if args.ddk_compile:
+            compute_harness = fuzzer.parent / "spv_compute_harness"
+            with tempfile.TemporaryDirectory(prefix="ddk_harvest_") as ddk_td:
+                nd = compile_spv_paths_with_ddk(
+                    spv_to_compile, compute_harness, Path(args.ddk_icd), Path(ddk_td)
+                )
+                print(f"DDK r54p3 offline compile tapped {nd} Valhall binaries")
+                if nd > 0:
+                    cmd = [str(fuzzer), "--mode=ingest-tap",
+                           f"--tap-dir={ddk_td}", "--compiler=ddk", f"--out={out_path}"]
+                    if current is not None:
+                        cmd.append(f"--corpus={current}")
+                    print(run_cmd(cmd))
+                    current = out_path
 
     if args.fill_specs:
         cmd = [str(fuzzer), "--mode=fill-specs", f"--out={out_path}"]

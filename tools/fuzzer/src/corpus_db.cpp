@@ -395,6 +395,12 @@ size_t CorpusDb::ingest_tap_dir(const std::string &dir_path, SourceCompiler comp
         if (!de.is_regular_file()) continue;
         const fs::path p = de.path();
         if (p.extension() != ".bin") continue;
+        const std::string fname = p.filename().string();
+        // Skip sidecar snapshot and secondary shader binaries.
+        if (fname.find(".ssbo") != std::string::npos ||
+            (fname.size() > 8u && fname.rfind(".sec.bin") == fname.size() - 8u)) {
+            continue;
+        }
 
         std::ifstream ifs(p, std::ios::binary);
         if (!ifs.is_open()) continue;
@@ -409,7 +415,9 @@ size_t CorpusDb::ingest_tap_dir(const std::string &dir_path, SourceCompiler comp
         entry.compiler = compiler;
         entry.valhall_bytes = std::move(bytes);
 
-        // Parse sibling .meta if present for stage, gpu_arch, and FAU words.
+        const std::string base_path = (p.parent_path() / p.stem()).string();
+
+        // Parse sibling .meta if present for stage, gpu_arch, FAU, workgroup, and SSBO VAs.
         fs::path meta_p = p;
         meta_p.replace_extension(".meta");
         std::ifstream mfs(meta_p);
@@ -435,9 +443,53 @@ size_t CorpusDb::ingest_tap_dir(const std::string &dir_path, SourceCompiler comp
                                 static_cast<uint32_t>(std::strtoul(tok.c_str(), nullptr, 16)));
                         }
                     }
+                } else if (line.rfind("wg_size=", 0) == 0) {
+                    unsigned x = 1, y = 1, z = 1;
+                    if (std::sscanf(line.c_str() + 8, "%u,%u,%u", &x, &y, &z) == 3) {
+                        entry.exec_snapshot.wg_size[0] = x; entry.exec_snapshot.wg_size[1] = y; entry.exec_snapshot.wg_size[2] = z;
+                    }
+                } else if (line.rfind("wg_count=", 0) == 0) {
+                    unsigned x = 1, y = 1, z = 1;
+                    if (std::sscanf(line.c_str() + 9, "%u,%u,%u", &x, &y, &z) == 3) {
+                        entry.exec_snapshot.wg_count[0] = x; entry.exec_snapshot.wg_count[1] = y; entry.exec_snapshot.wg_count[2] = z;
+                    }
+                } else if (line.rfind("ssbo_va_", 0) == 0) {
+                    const size_t eq = line.find('=');
+                    if (eq != std::string::npos) {
+                        const unsigned idx = static_cast<unsigned>(
+                            std::strtoul(line.substr(8, eq - 8).c_str(), nullptr, 10));
+                        const uint64_t va =
+                            std::strtoull(line.substr(eq + 1).c_str(), nullptr, 16);
+                        const std::string spath = base_path + ".ssbo" + std::to_string(idx) + ".bin";
+                        std::ifstream sfs(spath, std::ios::binary);
+                        if (sfs.is_open()) {
+                            SsboSnapshot sb;
+                            sb.guest_va = va;
+                            sb.data.assign((std::istreambuf_iterator<char>(sfs)),
+                                           std::istreambuf_iterator<char>());
+                            if (!sb.data.empty()) {
+                                entry.exec_snapshot.ssbos.push_back(std::move(sb));
+                            }
+                        }
+                    }
                 }
             }
         }
+
+        // Ingest optional sibling secondary shader (.sec.bin) and source SPIR-V (.spv).
+        {
+            std::ifstream secfs(base_path + ".sec.bin", std::ios::binary);
+            if (secfs.is_open()) {
+                entry.secondary_bytes.assign((std::istreambuf_iterator<char>(secfs)),
+                                             std::istreambuf_iterator<char>());
+            }
+            std::ifstream spvfs(base_path + ".spv", std::ios::binary);
+            if (spvfs.is_open()) {
+                entry.source_spirv_bytes.assign((std::istreambuf_iterator<char>(spvfs)),
+                                                std::istreambuf_iterator<char>());
+            }
+        }
+
         if (add(std::move(entry))) {
             ++added;
         }

@@ -1,6 +1,7 @@
 #include "fuzzer/coverage_map.h"
 #include "fuzzer/oracle_runner.h"
 #include "nterp/nterp.h"
+#include "nterp_isa_tables_gen.h"
 
 #include <algorithm>
 #include <atomic>
@@ -10,6 +11,17 @@ namespace {
 
 alignas(64) std::array<uint8_t, panthor::fuzzer::CoverageMap::kEdgeBytes> g_sancov_edges{};
 std::atomic<uint32_t> g_sancov_guard_count{0};
+std::atomic<uint64_t> g_sancov_pc_hits{0};
+
+constexpr uint32_t kEdgeBitsMask = (panthor::fuzzer::CoverageMap::kEdgeBytes * 8u) - 1u;
+
+uint8_t extract_dest_width(uint32_t spec_id, uint64_t raw) noexcept {
+    if (spec_id < nterp::kNterpTotalSpecs) {
+        const auto &m = nterp::kNterpOpMeta[spec_id];
+        if (m.dst_w > 0u) return m.dst_w;
+    }
+    return static_cast<uint8_t>((raw >> 46) & 0x3u);
+}
 
 }  // namespace
 
@@ -24,8 +36,20 @@ extern "C" void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *s
 extern "C" void __sanitizer_cov_trace_pc_guard(uint32_t *guard) {
     const uint32_t id = *guard;
     if (id == 0u) return;
-    const uint32_t bit = id & ((panthor::fuzzer::CoverageMap::kEdgeBytes * 8u) - 1u);
+    const uint32_t bit = id & kEdgeBitsMask;
     g_sancov_edges[bit >> 3] |= static_cast<uint8_t>(1u << (bit & 7u));
+}
+
+extern "C" void __sanitizer_cov_trace_pc(void) {
+    uint64_t pc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    pc ^= pc >> 30;
+    pc *= 0xbf58476d1ce4e5b9ULL;
+    pc ^= pc >> 27;
+    pc *= 0x94d049bb133111ebULL;
+    pc ^= pc >> 31;
+    const uint32_t bit = static_cast<uint32_t>(pc) & kEdgeBitsMask;
+    g_sancov_edges[bit >> 3] |= static_cast<uint8_t>(1u << (bit & 7u));
+    g_sancov_pc_hits.fetch_add(1u, std::memory_order_relaxed);
 }
 #endif
 
@@ -49,7 +73,8 @@ void sancov_capture(CoverageMap &cov) noexcept {
 
 bool sancov_enabled() noexcept {
 #if defined(PANTHOR_FUZZER_SANCOV_ENABLED)
-    return g_sancov_guard_count.load(std::memory_order_relaxed) > 0u;
+    return g_sancov_guard_count.load(std::memory_order_relaxed) > 0u ||
+           g_sancov_pc_hits.load(std::memory_order_relaxed) > 0u;
 #else
     return false;
 #endif
@@ -58,16 +83,19 @@ bool sancov_enabled() noexcept {
 void CoverageQueue::add_initial_seed(const FuzzCase &fc) {
     QueueEntry e{};
     e.valhall_words = fc.valhall_words;
+    e.secondary_words = fc.secondary_words;
     e.initial_regs = fc.initial_regs;
     e.fau_words = fc.fau_words;
     e.gpu_arch = fc.gpu_arch;
     e.stage = static_cast<uint8_t>(fc.stage);
+    e.exec_path = static_cast<uint8_t>(fc.exec_path);
     e.execute_lockstep = fc.execute_lockstep;
     for (uint64_t raw : fc.valhall_words) {
         nterp::NterpInsn insn{};
         if (nterp::nterp_decode(raw, fc.gpu_arch, &insn) == nterp::NTERP_FAULT_NONE) {
             const uint32_t stage_a = static_cast<uint32_t>((raw >> 24) & 0xFFFFu);
-            e.cov.record_valhall_insn(static_cast<uint16_t>(insn.opcode), stage_a, 0u);
+            const uint8_t dw = extract_dest_width(insn.opcode, raw);
+            e.cov.record_valhall_insn(static_cast<uint16_t>(insn.opcode), stage_a, dw);
         }
     }
     e.base_score = 1.0 + 0.15 * static_cast<double>(e.cov.spec_count()) +
@@ -91,6 +119,11 @@ bool CoverageQueue::record_result(const FuzzCase &fc, const CoverageMap &cov) {
             ++spv_freq_[op];
         }
     }
+    for (uint32_t b = 0; b < 16u; ++b) {
+        if ((cov.structurizer_flags >> b) & 1u) {
+            ++struct_freq_[b];
+        }
+    }
 
     const bool novel = global_cov_.merge(cov);
     if (!novel) {
@@ -99,15 +132,18 @@ bool CoverageQueue::record_result(const FuzzCase &fc, const CoverageMap &cov) {
 
     QueueEntry e{};
     e.valhall_words = fc.valhall_words;
+    e.secondary_words = fc.secondary_words;
     e.initial_regs = fc.initial_regs;
     e.fau_words = fc.fau_words;
     e.gpu_arch = fc.gpu_arch;
     e.stage = static_cast<uint8_t>(fc.stage);
+    e.exec_path = static_cast<uint8_t>(fc.exec_path);
     e.execute_lockstep = fc.execute_lockstep;
     e.cov = cov;
     e.base_score = 1.5 + 0.15 * static_cast<double>(cov.spec_count()) +
                    0.05 * static_cast<double>(cov.mod_bucket_count()) +
-                   0.05 * static_cast<double>(cov.spv_op_count());
+                   0.05 * static_cast<double>(cov.spv_op_count()) +
+                   0.30 * static_cast<double>(cov.structurizer_path_count());
     entries_.push_back(std::move(e));
     ++promotions_;
     return true;
@@ -128,6 +164,11 @@ double CoverageQueue::compute_entry_energy(const QueueEntry &e) const noexcept {
     for (uint32_t op = 0; op < 1024u; ++op) {
         if ((e.cov.spv_op_bits[op >> 3] >> (op & 7u)) & 1u) {
             rarity += 1.0 / static_cast<double>(1u + spv_freq_[op]);
+        }
+    }
+    for (uint32_t b = 0; b < 16u; ++b) {
+        if ((e.cov.structurizer_flags >> b) & 1u) {
+            rarity += 3.0 / static_cast<double>(1u + struct_freq_[b]);
         }
     }
     const double unvisited_bonus = (e.times_selected == 0u) ? 2.5 : 1.0;
@@ -179,9 +220,11 @@ FuzzCase CoverageQueue::materialize_case(size_t idx, uint64_t seed_id, bool vali
     fc.lane = FuzzLane::LaneB_CorpusMut;
     fc.gpu_arch = e.gpu_arch;
     fc.stage = static_cast<ShaderStage>(e.stage);
+    fc.exec_path = static_cast<V2sExecPath>(e.exec_path);
     fc.validate_spirv = validate_spirv;
     fc.execute_lockstep = e.execute_lockstep;
     fc.valhall_words = e.valhall_words;
+    fc.secondary_words = e.secondary_words;
     fc.initial_regs = e.initial_regs;
     fc.fau_words = e.fau_words;
     return fc;

@@ -82,6 +82,95 @@ void nterp_fuzz_tap_dump_shader(const char *stage,
     }
 }
 
+/**
+ * Optionally dumps compact compute execution snapshots (workgroup dims + up to 4
+ * readable 4 KB guest pages referenced by 48-bit pointers in FAU) alongside the
+ * shader binary when PANTHOR_FUZZ_TAP_DIR is set.
+ */
+void nterp_fuzz_tap_dump_compute_snapshot(uint8_t gpu_arch,
+                                          const uint8_t *code,
+                                          size_t code_bytes,
+                                          const uint32_t *fau_words,
+                                          uint32_t fau_count,
+                                          uint32_t lsx, uint32_t lsy, uint32_t lsz,
+                                          uint32_t wgx, uint32_t wgy, uint32_t wgz,
+                                          struct vulkend_mem *mem) noexcept {
+    static const char *tap_dir = []() -> const char * {
+        const char *env = std::getenv("PANTHOR_FUZZ_TAP_DIR");
+        return (env && env[0] != '\0') ? env : nullptr;
+    }();
+    if (!tap_dir || !code || code_bytes == 0u || (code_bytes % 8u) != 0u) return;
+
+    const char *stage = "compute";
+    uint64_t h = 14695981039346656037ULL;
+    for (const char *c = stage; *c; ++c) {
+        h ^= static_cast<uint8_t>(*c);
+        h *= 1099511628211ULL;
+    }
+    h ^= gpu_arch;
+    h *= 1099511628211ULL;
+    for (size_t i = 0; i < code_bytes; ++i) {
+        h ^= code[i];
+        h *= 1099511628211ULL;
+    }
+
+    char base[512];
+    std::snprintf(base, sizeof(base), "%s/%s_a%u_%016llx",
+                  tap_dir, stage, static_cast<unsigned>(gpu_arch),
+                  static_cast<unsigned long long>(h));
+
+    // Only dump snapshots once per unique shader hash.
+    char ssbo0_path[550];
+    std::snprintf(ssbo0_path, sizeof(ssbo0_path), "%s.ssbo0.bin", base);
+    struct stat st_buf{};
+    if (::stat(ssbo0_path, &st_buf) == 0) return;
+
+    char meta_path[540];
+    std::snprintf(meta_path, sizeof(meta_path), "%s.meta", base);
+    FILE *mf = std::fopen(meta_path, "ab");
+    if (!mf) return;
+    std::fprintf(mf, "wg_size=%u,%u,%u\nwg_count=%u,%u,%u\n",
+                 lsx, lsy, lsz, wgx, wgy, wgz);
+
+    if (mem && fau_words && fau_count >= 2u) {
+        uint64_t dumped_vas[4] = {};
+        uint32_t dumped = 0u;
+        uint8_t page_buf[4096];
+        for (uint32_t i = 0; i + 1u < fau_count && i < 64u && dumped < 4u; i += 2u) {
+            const uint64_t raw_va =
+                (static_cast<uint64_t>(fau_words[i + 1u]) << 32) | fau_words[i];
+            const uint64_t va = raw_va & 0x0000FFFFFFFFFFFFULL;
+            if (va < 0x10000ULL || (va & 0x3ULL) != 0ULL) continue;
+            const uint64_t page_va = va & ~0xFFFULL;
+            bool dup = false;
+            for (uint32_t j = 0; j < dumped; ++j) {
+                if (dumped_vas[j] == page_va) { dup = true; break; }
+            }
+            if (dup) continue;
+            if (!vulkend_mem_read(mem, 0u, page_va, page_buf, sizeof(page_buf),
+                                  VULKEND_ACCESS_READ).ok) {
+                continue;
+            }
+            char spath[560];
+            std::snprintf(spath, sizeof(spath), "%s.ssbo%u.bin", base, dumped);
+            int fd = ::open(spath, O_WRONLY | O_CREAT | O_EXCL, 0644);
+            if (fd >= 0) {
+                size_t wr = 0;
+                while (wr < sizeof(page_buf)) {
+                    ssize_t n = ::write(fd, page_buf + wr, sizeof(page_buf) - wr);
+                    if (n <= 0) break;
+                    wr += static_cast<size_t>(n);
+                }
+                ::close(fd);
+                std::fprintf(mf, "ssbo_va_%u=%016llx\n",
+                             dumped, static_cast<unsigned long long>(page_va));
+                dumped_vas[dumped++] = page_va;
+            }
+        }
+    }
+    std::fclose(mf);
+}
+
 } // namespace nterp
 
 namespace {
@@ -796,6 +885,9 @@ static int csf_vulkend_hook_cb(void * /*user*/,
      * rolled back via PANTHOR_EXEC_BACKEND=nterp; skip pathological >1M-thread stress shaders. */
     nterp::nterp_fuzz_tap_dump_shader("compute", 11u, code.data(), code.size(),
                                       fau_words, fau_word_count);
+    nterp::nterp_fuzz_tap_dump_compute_snapshot(11u, code.data(), code.size(),
+                                                fau_words, fau_word_count,
+                                                lsx, lsy, lsz, wgx, wgy, wgz, mem);
     const uint64_t max_threads = g_max_threads.load(std::memory_order_relaxed);
     constexpr uint64_t kMaxVulkendComputeThreads = 1048576ULL;
     uint64_t total_threads = static_cast<uint64_t>(wgx) * wgy * wgz * lsx * lsy * lsz;

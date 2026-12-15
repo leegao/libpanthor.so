@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-Valhall NVHC v2 Corpus Coverage Report Generator (Milestone F2.3).
+Valhall NVHC v2 Corpus Coverage Report Generator (Milestone F2.3 / v81).
 
 Parses an NVHC v2 corpus file directly, computes per-spec hit counts across all
-639 Valhall v9-v14 specs, breaks down entries by compiler/stage/arch, and emits
-both JSON and Markdown reports.
+639 Valhall v9-v14 specs plus a (spec_id, dw) 0-hit gap matrix, breaks down
+entries by compiler/stage/arch, and emits JSON, Markdown, and optional static
+HTML heatmap reports.
 """
 
 import argparse
+import html
 import json
 import struct
 import subprocess
@@ -61,6 +63,8 @@ def parse_nvh2(path: Path):
         name_len, vh_len, sec_len, spv_len = struct.unpack_from("<IIII", data, off + 116)
         name_start = off + 132
         name = data[name_start:name_start + name_len].decode("utf-8", errors="replace")
+        vh_start = name_start + name_len
+        vh_bytes = data[vh_start:vh_start + vh_len]
         entries.append({
             "sha256": sha,
             "gpu_arch": arch,
@@ -69,9 +73,81 @@ def parse_nvh2(path: Path):
             "has_snapshot": bool(flags & 1),
             "name": name,
             "valhall_bytes": vh_len,
+            "valhall_raw": vh_bytes,
             "bitmap": bitmap,
         })
     return entries
+
+
+def extract_dw_presence(entries: list) -> dict[int, set[int]]:
+    """Extracts observed 2-bit dest_width (bits [47:46]) per covered spec_id.
+
+    For each shader, records which dw values (0..3) appear in its instruction
+    stream alongside the specs active in that shader's bitmap.
+    """
+    spec_dws: dict[int, set[int]] = {}
+    for e in entries:
+        raw = e["valhall_raw"]
+        dws_in_shader = set()
+        for off in range(0, len(raw) - 7, 8):
+            w = struct.unpack_from("<Q", raw, off)[0]
+            dws_in_shader.add((w >> 46) & 0x3)
+        bm = e["bitmap"]
+        for spec_id in range(639):
+            if (bm[spec_id >> 3] >> (spec_id & 7)) & 1:
+                spec_dws.setdefault(spec_id, set()).update(dws_in_shader)
+    return spec_dws
+
+
+def render_html_heatmap(report: dict, spec_hits: Counter, spec_names: dict, spec_dws: dict) -> str:
+    max_hits = max(spec_hits.values(), default=1)
+    cells = []
+    for sid in range(639):
+        hits = spec_hits[sid]
+        name = html.escape(spec_names.get(sid, f"spec_{sid}"))
+        dws = sorted(spec_dws.get(sid, set()))
+        dw_str = ",".join(str(d) for d in dws) if dws else "none"
+        if hits == 0:
+            bg = "#f8d7da"
+            fg = "#721c24"
+        else:
+            ratio = min(1.0, hits / max(1.0, float(max_hits) ** 0.35))
+            green = int(235 - 110 * ratio)
+            bg = f"rgb({int(220 - 150 * ratio)}, {green}, {int(220 - 150 * ratio)})"
+            fg = "#111"
+        cells.append(
+            f'<div class="cell" style="background:{bg};color:{fg}" '
+            f'title="spec {sid}: {name} | hits={hits} | dw=[{dw_str}]">'
+            f'<span class="id">{sid}</span><span class="cnt">{hits}</span></div>'
+        )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Valhall 639-Spec Coverage Heatmap</title>
+<style>
+body {{ font-family: system-ui, -apple-system, sans-serif; margin: 24px; color: #1f2937; }}
+h1 {{ margin-bottom: 4px; }}
+.meta {{ color: #4b5563; margin-bottom: 16px; }}
+.grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(56px, 1fr)); gap: 4px; }}
+.cell {{ padding: 4px; border-radius: 4px; font-size: 11px; text-align: center; border: 1px solid #d1d5db; }}
+.cell .id {{ display: block; font-weight: 600; }}
+.cell .cnt {{ display: block; font-size: 10px; opacity: 0.85; }}
+</style>
+</head>
+<body>
+<h1>Valhall 639-Spec Coverage Heatmap ({html.escape(Path(report['corpus']).name)})</h1>
+<div class="meta">
+  Shaders: <b>{report['total_shaders']}</b> |
+  Covered specs: <b>{report['covered_specs']} / 639 ({report['coverage_pct']}%)</b> |
+  Zero-hit (spec, dw) pairs: <b>{report['zero_hit_spec_dw_count']} / {639 * 4}</b>
+</div>
+<div class="grid">
+{"".join(cells)}
+</div>
+</body>
+</html>
+"""
 
 
 def main() -> int:
@@ -81,6 +157,7 @@ def main() -> int:
                         help="Path to panthor_fuzzer binary (for spec names)")
     parser.add_argument("--json-out", default="", help="Optional JSON report path")
     parser.add_argument("--md-out", default="", help="Optional Markdown report path")
+    parser.add_argument("--html-out", default="", help="Optional static HTML 639-spec heatmap path")
     args = parser.parse_args()
 
     spec_names = load_spec_names(Path(args.fuzzer))
@@ -100,6 +177,19 @@ def main() -> int:
             if (bm[spec_id >> 3] >> (spec_id & 7)) & 1:
                 spec_hits[spec_id] += 1
 
+    spec_dws = extract_dw_presence(entries)
+    zero_hit_spec_dw = []
+    for sid in range(639):
+        seen_dw = spec_dws.get(sid, set())
+        missing_dws = [d for d in range(4) if d not in seen_dw]
+        if missing_dws:
+            zero_hit_spec_dw.append({
+                "id": sid,
+                "name": spec_names.get(sid, f"spec_{sid}"),
+                "missing_dw": missing_dws,
+            })
+    zero_hit_pair_count = sum(len(x["missing_dw"]) for x in zero_hit_spec_dw)
+
     covered = len(spec_hits)
     missing = [
         {"id": sid, "name": spec_names.get(sid, f"spec_{sid}")}
@@ -117,6 +207,8 @@ def main() -> int:
         "covered_specs": covered,
         "total_specs": 639,
         "coverage_pct": round(100.0 * covered / 639.0, 2),
+        "zero_hit_spec_dw_count": zero_hit_pair_count,
+        "zero_hit_spec_dw_sample": zero_hit_spec_dw[:50],
         "by_compiler": dict(by_compiler),
         "by_stage": dict(by_stage),
         "by_arch": dict(by_arch),
@@ -133,6 +225,7 @@ def main() -> int:
         "",
         f"- **Total deduplicated shaders:** {len(entries)}",
         f"- **Valhall spec coverage:** **{covered} / 639 ({report['coverage_pct']}%)**",
+        f"- **Zero-hit `(spec_id, dw)` pairs:** {zero_hit_pair_count} / {639 * 4}",
         f"- **By compiler:** {dict(by_compiler)}",
         f"- **By stage:** {dict(by_stage)}",
         f"- **By arch:** {dict(by_arch)}",
@@ -148,13 +241,25 @@ def main() -> int:
         md_lines.extend(["", f"## Missing Specs ({len(missing)})", ""])
         for m in missing[:30]:
             md_lines.append(f"- `{m['id']}`: `{m['name']}`")
+    if zero_hit_spec_dw:
+        md_lines.extend(["", f"## Sample `(spec_id, dw)` Gaps ({len(zero_hit_spec_dw)} specs with uncovered dw)", ""])
+        for g in zero_hit_spec_dw[:20]:
+            md_lines.append(f"- `{g['id']}` (`{g['name']}`): missing `dw={g['missing_dw']}`")
 
     md_text = "\n".join(md_lines) + "\n"
     if args.md_out:
         Path(args.md_out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.md_out).write_text(md_text)
 
-    print(f"Coverage: {covered}/639 ({report['coverage_pct']}%) across {len(entries)} shaders "
+    if args.html_out:
+        Path(args.html_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.html_out).write_text(
+            render_html_heatmap(report, spec_hits, spec_names, spec_dws),
+            encoding="utf-8",
+        )
+
+    print(f"Coverage: {covered}/639 ({report['coverage_pct']}%) across {len(entries)} shaders, "
+          f"zero_hit_spec_dw={zero_hit_pair_count}/{639 * 4} "
           f"(compilers={dict(by_compiler)}, stages={dict(by_stage)})")
     return 0
 

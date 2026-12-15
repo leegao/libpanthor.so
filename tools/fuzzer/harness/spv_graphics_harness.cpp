@@ -57,7 +57,7 @@ uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties &props,
 void print_usage(const char *argv0) {
     std::fprintf(stderr,
                  "Usage: %s --vs=<vert.spv> --fs=<frag.spv> [--out-bin=<fb.rgba>]\n"
-                 "          [--width=64] [--height=64] [--vertices=6] [--vertex-attrs] [--compile-only]\n",
+                 "          [--width=64] [--height=64] [--vertices=6] [--vertex-attrs] [--ubo-tex] [--compile-only]\n",
                  argv0);
 }
 
@@ -72,6 +72,7 @@ int main(int argc, char **argv) {
     uint32_t vertex_count = 6;
     bool compile_only = false;
     bool vertex_attrs = false;
+    bool ubo_tex = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -95,6 +96,8 @@ int main(int argc, char **argv) {
             compile_only = true;
         } else if (arg == "--vertex-attrs") {
             vertex_attrs = true;
+        } else if (arg == "--ubo-tex") {
+            ubo_tex = true;
         } else {
             std::fprintf(stderr, "spv_graphics_harness: unknown arg: %s\n", arg.c_str());
             return 2;
@@ -216,6 +219,17 @@ int main(int argc, char **argv) {
     auto cmd_end_rp = reinterpret_cast<PFN_vkCmdEndRenderPass>(load_d("vkCmdEndRenderPass"));
     auto cmd_bind_p = reinterpret_cast<PFN_vkCmdBindPipeline>(load_d("vkCmdBindPipeline"));
     auto cmd_bind_vb = reinterpret_cast<PFN_vkCmdBindVertexBuffers>(load_d("vkCmdBindVertexBuffers"));
+    auto create_dsl = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(load_d("vkCreateDescriptorSetLayout"));
+    auto destroy_dsl = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(load_d("vkDestroyDescriptorSetLayout"));
+    auto create_dp = reinterpret_cast<PFN_vkCreateDescriptorPool>(load_d("vkCreateDescriptorPool"));
+    auto destroy_dp = reinterpret_cast<PFN_vkDestroyDescriptorPool>(load_d("vkDestroyDescriptorPool"));
+    auto alloc_ds = reinterpret_cast<PFN_vkAllocateDescriptorSets>(load_d("vkAllocateDescriptorSets"));
+    auto update_ds = reinterpret_cast<PFN_vkUpdateDescriptorSets>(load_d("vkUpdateDescriptorSets"));
+    auto create_samp = reinterpret_cast<PFN_vkCreateSampler>(load_d("vkCreateSampler"));
+    auto destroy_samp = reinterpret_cast<PFN_vkDestroySampler>(load_d("vkDestroySampler"));
+    auto cmd_bind_ds = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(load_d("vkCmdBindDescriptorSets"));
+    auto cmd_barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(load_d("vkCmdPipelineBarrier"));
+    auto cmd_copy_b2i = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(load_d("vkCmdCopyBufferToImage"));
     auto cmd_draw = reinterpret_cast<PFN_vkCmdDraw>(load_d("vkCmdDraw"));
     auto cmd_copy_i2b = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(load_d("vkCmdCopyImageToBuffer"));
     auto q_submit = reinterpret_cast<PFN_vkQueueSubmit>(load_d("vkQueueSubmit"));
@@ -256,8 +270,30 @@ int main(int argc, char **argv) {
     VkRenderPass rp = VK_NULL_HANDLE;
     if (create_rp(dev, &rpci, nullptr, &rp) != VK_SUCCESS) return 1;
 
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    if (ubo_tex && create_dsl) {
+        VkDescriptorSetLayoutBinding bindings[2]{};
+        bindings[0].binding = 0;
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        bindings[0].descriptorCount = 1;
+        bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindings[1].binding = 1;
+        bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[1].descriptorCount = 1;
+        bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dsl_ci{};
+        dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dsl_ci.bindingCount = 2;
+        dsl_ci.pBindings = bindings;
+        if (create_dsl(dev, &dsl_ci, nullptr, &dsl) != VK_SUCCESS) return 1;
+    }
+
     VkPipelineLayoutCreateInfo plci{};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    if (dsl != VK_NULL_HANDLE) {
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &dsl;
+    }
     VkPipelineLayout pl = VK_NULL_HANDLE;
     if (create_pl(dev, &plci, nullptr, &pl) != VK_SUCCESS) return 1;
 
@@ -486,8 +522,143 @@ int main(int argc, char **argv) {
         unmap_mem(dev, vb_mem);
     }
 
+    VkBuffer ubo_buf = VK_NULL_HANDLE, tex_stage_buf = VK_NULL_HANDLE;
+    VkDeviceMemory ubo_mem = VK_NULL_HANDLE, tex_stage_mem = VK_NULL_HANDLE, tex_mem = VK_NULL_HANDLE;
+    VkImage tex_img = VK_NULL_HANDLE;
+    VkImageView tex_iv = VK_NULL_HANDLE;
+    VkSampler tex_samp = VK_NULL_HANDLE;
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    if (ubo_tex && dsl != VK_NULL_HANDLE) {
+        VkBufferCreateInfo uci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 64,
+                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        if (create_buf(dev, &uci, nullptr, &ubo_buf) != VK_SUCCESS) return 1;
+        VkMemoryRequirements ureq{};
+        get_breq(dev, ubo_buf, &ureq);
+        uint32_t umt = find_mem_type(mem_props, ureq.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (umt == UINT32_MAX) umt = find_mem_type(mem_props, ureq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        VkMemoryAllocateInfo umai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ureq.size, umt};
+        if (alloc_mem(dev, &umai, nullptr, &ubo_mem) != VK_SUCCESS || bind_buf(dev, ubo_buf, ubo_mem, 0) != VK_SUCCESS)
+            return 1;
+        float udata[16] = {1.0f, 0.5f, 0.25f, 1.0f, 0.25f, 0.75f, 0.5f, 1.0f,
+                           0.5f, 0.5f, 0.5f, 1.0f,  0.1f,  0.2f,  0.3f, 1.0f};
+        void *uptr = nullptr;
+        if (map_mem(dev, ubo_mem, 0, sizeof(udata), 0, &uptr) != VK_SUCCESS || !uptr) return 1;
+        std::memcpy(uptr, udata, sizeof(udata));
+        unmap_mem(dev, ubo_mem);
+
+        constexpr uint32_t kTexDim = 16;
+        VkImageCreateInfo tci{};
+        tci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        tci.imageType = VK_IMAGE_TYPE_2D;
+        tci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        tci.extent = {kTexDim, kTexDim, 1};
+        tci.mipLevels = 1;
+        tci.arrayLayers = 1;
+        tci.samples = VK_SAMPLE_COUNT_1_BIT;
+        tci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        tci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        tci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (create_img(dev, &tci, nullptr, &tex_img) != VK_SUCCESS) return 1;
+        VkMemoryRequirements treq{};
+        get_ireq(dev, tex_img, &treq);
+        uint32_t tmt = find_mem_type(mem_props, treq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (tmt == UINT32_MAX) tmt = find_mem_type(mem_props, treq.memoryTypeBits, 0);
+        VkMemoryAllocateInfo tmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, treq.size, tmt};
+        if (alloc_mem(dev, &tmai, nullptr, &tex_mem) != VK_SUCCESS || bind_img(dev, tex_img, tex_mem, 0) != VK_SUCCESS)
+            return 1;
+        VkImageViewCreateInfo tivci{};
+        tivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        tivci.image = tex_img;
+        tivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        tivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        tivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (create_iv(dev, &tivci, nullptr, &tex_iv) != VK_SUCCESS) return 1;
+        VkSamplerCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = VK_FILTER_NEAREST;
+        sci.minFilter = VK_FILTER_NEAREST;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (create_samp(dev, &sci, nullptr, &tex_samp) != VK_SUCCESS) return 1;
+
+        const size_t tex_bytes = kTexDim * kTexDim * 4;
+        VkBufferCreateInfo sbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, tex_bytes,
+                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        if (create_buf(dev, &sbci, nullptr, &tex_stage_buf) != VK_SUCCESS) return 1;
+        VkMemoryRequirements sreq{};
+        get_breq(dev, tex_stage_buf, &sreq);
+        uint32_t smt = find_mem_type(mem_props, sreq.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (smt == UINT32_MAX) smt = find_mem_type(mem_props, sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        VkMemoryAllocateInfo smai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, sreq.size, smt};
+        if (alloc_mem(dev, &smai, nullptr, &tex_stage_mem) != VK_SUCCESS ||
+            bind_buf(dev, tex_stage_buf, tex_stage_mem, 0) != VK_SUCCESS)
+            return 1;
+        std::vector<uint8_t> tpix(tex_bytes);
+        for (uint32_t y = 0; y < kTexDim; ++y) {
+            for (uint32_t x = 0; x < kTexDim; ++x) {
+                size_t idx = (y * kTexDim + x) * 4;
+                tpix[idx + 0] = static_cast<uint8_t>(x * 16);
+                tpix[idx + 1] = static_cast<uint8_t>(y * 16);
+                tpix[idx + 2] = static_cast<uint8_t>(((x ^ y) & 1) ? 200 : 55);
+                tpix[idx + 3] = 255;
+            }
+        }
+        void *sptr = nullptr;
+        if (map_mem(dev, tex_stage_mem, 0, tex_bytes, 0, &sptr) != VK_SUCCESS || !sptr) return 1;
+        std::memcpy(sptr, tpix.data(), tex_bytes);
+        unmap_mem(dev, tex_stage_mem);
+
+        VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tex_img,
+                                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        cmd_barrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+        VkBufferImageCopy treg{};
+        treg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        treg.imageExtent = {kTexDim, kTexDim, 1};
+        cmd_copy_b2i(cb, tex_stage_buf, tex_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &treg);
+        VkImageMemoryBarrier to_samp{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                     VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
+                                     VK_QUEUE_FAMILY_IGNORED, tex_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_samp);
+
+        VkDescriptorPoolSize psizes[2] = {
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+        };
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, psizes};
+        if (create_dp(dev, &dpci, nullptr, &dpool) != VK_SUCCESS) return 1;
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 1, &dsl};
+        if (alloc_ds(dev, &dsai, &dset) != VK_SUCCESS) return 1;
+        VkDescriptorBufferInfo dbi{ubo_buf, 0, 64};
+        VkDescriptorImageInfo dii{tex_samp, tex_iv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet writes[2]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = dset;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[0].pBufferInfo = &dbi;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = dset;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[1].pImageInfo = &dii;
+        update_ds(dev, 2, writes, 0, nullptr);
+    }
+
     cmd_begin_rp(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     cmd_bind_p(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    if (dset != VK_NULL_HANDLE && cmd_bind_ds) {
+        cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dset, 0, nullptr);
+    }
     if (vertex_attrs && cmd_bind_vb && vb_buf != VK_NULL_HANDLE) {
         VkDeviceSize vb_off = 0;
         cmd_bind_vb(cb, 0, 1, &vb_buf, &vb_off);
@@ -520,6 +691,16 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (dpool != VK_NULL_HANDLE) destroy_dp(dev, dpool, nullptr);
+    if (tex_samp != VK_NULL_HANDLE) destroy_samp(dev, tex_samp, nullptr);
+    if (tex_iv != VK_NULL_HANDLE) destroy_iv(dev, tex_iv, nullptr);
+    if (tex_img != VK_NULL_HANDLE) destroy_img(dev, tex_img, nullptr);
+    if (tex_mem != VK_NULL_HANDLE) free_mem(dev, tex_mem, nullptr);
+    if (tex_stage_buf != VK_NULL_HANDLE) destroy_buf(dev, tex_stage_buf, nullptr);
+    if (tex_stage_mem != VK_NULL_HANDLE) free_mem(dev, tex_stage_mem, nullptr);
+    if (ubo_buf != VK_NULL_HANDLE) destroy_buf(dev, ubo_buf, nullptr);
+    if (ubo_mem != VK_NULL_HANDLE) free_mem(dev, ubo_mem, nullptr);
+    if (dsl != VK_NULL_HANDLE) destroy_dsl(dev, dsl, nullptr);
     destroy_cmdp(dev, cmdp, nullptr);
     if (vb_buf != VK_NULL_HANDLE) destroy_buf(dev, vb_buf, nullptr);
     if (vb_mem != VK_NULL_HANDLE) free_mem(dev, vb_mem, nullptr);

@@ -63,6 +63,7 @@ void print_usage(const char *argv0) {
                  "  --corpus=PATH        NVHC v1 or v2 corpus file\n"
                  "  --out=PATH           Output NVHC v2 path (for convert-v1/ingest-tap/fill-specs)\n"
                  "  --out-dir=DIR        Triage reproducer directory (default: fuzzer_out)\n"
+                 "  --max-disk-mb=N      Max triage bundle storage in MiB (default: 512)\n"
                  "  --json-report=PATH   Optional JSON summary output path\n"
                  "  --input=PATH         Raw Valhall binary (for --mode=replay-single)\n"
                  "  --state=PATH         Initial 64xu32 register binary (for --mode=replay-single)\n"
@@ -90,6 +91,45 @@ bool load_any_corpus(const std::string &path, CorpusDb &db) {
     return false;
 }
 
+FuzzCase corpus_entry_to_case(const CorpusEntry &entry, uint64_t seed_id,
+                              bool validate_spirv, bool execute_lockstep) {
+    FuzzCase fc{};
+    fc.seed_id = seed_id;
+    fc.lane = FuzzLane::LaneB_CorpusMut;
+    fc.gpu_arch = entry.gpu_arch;
+    fc.stage = entry.stage;
+    fc.validate_spirv = validate_spirv;
+    fc.valhall_words.resize(entry.valhall_bytes.size() / 8u);
+    std::memcpy(fc.valhall_words.data(), entry.valhall_bytes.data(), entry.valhall_bytes.size());
+    if (!entry.secondary_bytes.empty() && (entry.secondary_bytes.size() % 8u) == 0u) {
+        fc.secondary_words.resize(entry.secondary_bytes.size() / 8u);
+        std::memcpy(fc.secondary_words.data(), entry.secondary_bytes.data(),
+                    entry.secondary_bytes.size());
+    }
+    fc.fau_words = entry.exec_snapshot.fau_words;
+    fc.wg_size = {entry.exec_snapshot.wg_size[0], entry.exec_snapshot.wg_size[1], entry.exec_snapshot.wg_size[2]};
+    fc.wg_count = {entry.exec_snapshot.wg_count[0], entry.exec_snapshot.wg_count[1], entry.exec_snapshot.wg_count[2]};
+    fc.ssbo_snapshots.reserve(entry.exec_snapshot.ssbos.size());
+    for (const auto &sb : entry.exec_snapshot.ssbos) {
+        SsboSnapshot snap;
+        snap.guest_va = sb.guest_va;
+        snap.data = sb.data;
+        fc.ssbo_snapshots.push_back(std::move(snap));
+    }
+    if (execute_lockstep && !fc.ssbo_snapshots.empty() && entry.stage == ShaderStage::Compute) {
+        fc.execute_lockstep = true;
+        fc.exec_path = V2sExecPath::VulkendCompute;
+    } else if (execute_lockstep && !fc.secondary_words.empty() &&
+               entry.stage == ShaderStage::Vertex) {
+        fc.execute_lockstep = true;
+        fc.exec_path = V2sExecPath::VulkendGraphics;
+    } else {
+        fc.execute_lockstep = false;
+        fc.exec_path = V2sExecPath::ProbeTest;
+    }
+    return fc;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -99,6 +139,7 @@ int main(int argc, char **argv) {
     uint32_t cases = 50;
     uint64_t seed = 1337;
     uint8_t gpu_arch = 11;
+    uint64_t max_disk_mb = 512;
     std::string corpus_path;
     std::string tap_dir;
     std::string compiler_str = "panvk";
@@ -141,6 +182,8 @@ int main(int argc, char **argv) {
             seed = std::strtoull(arg.substr(7).c_str(), nullptr, 10);
         } else if (starts("--arch=")) {
             gpu_arch = static_cast<uint8_t>(std::strtoul(arg.substr(7).c_str(), nullptr, 10));
+        } else if (starts("--max-disk-mb=")) {
+            max_disk_mb = std::strtoull(arg.substr(14).c_str(), nullptr, 10);
         } else if (starts("--tap-dir=")) {
             tap_dir = arg.substr(10);
         } else if (starts("--compiler=")) {
@@ -199,6 +242,7 @@ int main(int argc, char **argv) {
         cfg.build_dir = build_dir;
         cfg.timeout_ms = timeout_ms > 0 ? timeout_ms : 8000;
         OracleSpvE2e oracle(cfg);
+        TriageStore triage(out_dir, argv[0], max_disk_mb);
 
         std::vector<GuestIcd> icds;
         if (icd_str == "panvk") icds.push_back(GuestIcd::PanVK);
@@ -219,10 +263,15 @@ int main(int argc, char **argv) {
             if (!res.detail.empty()) {
                 std::printf(" detail=%s", res.detail.c_str());
             }
-            std::printf("\n");
             if (res.verdict != E2eVerdict::Match) {
                 all_match = false;
+                if (triage.record_spv_e2e(
+                        spv_path, fs_spv_path, guest_icd_name(icd),
+                        e2e_verdict_name(res.verdict), res.nterp_replayed, res.detail)) {
+                    std::printf(" triage_buckets=%zu", triage.unique_buckets());
+                }
             }
+            std::printf("\n");
         }
         return all_match ? 0 : 1;
     }
@@ -317,8 +366,12 @@ int main(int argc, char **argv) {
             return 1;
         }
         auto merged = db.merged_spec_bitmap();
-        std::printf("Corpus: %s\nEntries: %zu\nUnique Valhall specs covered: %u/639\n",
-                    corpus_path.c_str(), db.size(), popcount_spec_bitmap(merged));
+        size_t with_ssbo = 0;
+        for (const auto &e : db.entries()) {
+            if (!e.exec_snapshot.ssbos.empty()) ++with_ssbo;
+        }
+        std::printf("Corpus: %s\nEntries: %zu (with_ssbo=%zu)\nUnique Valhall specs covered: %u/639\n",
+                    corpus_path.c_str(), db.size(), with_ssbo, popcount_spec_bitmap(merged));
         return 0;
     }
 
@@ -355,9 +408,9 @@ int main(int argc, char **argv) {
         }
         OracleNterp nterp;
         OracleResult res = v2s.run_case(fc, nterp);
-        std::printf("Replay status: %s (spv_words=%zu, spec_bits=%u)\n",
+        std::printf("Replay status: %s (spv_words=%zu, spec_bits=%u, structurizer_paths=%u)\n",
                     oracle_status_name(res.status), res.translated_spv.size(),
-                    res.coverage.spec_count());
+                    res.coverage.spec_count(), res.coverage.structurizer_path_count());
         if (!res.detail.empty()) {
             std::printf("Detail: %s\n", res.detail.c_str());
         }
@@ -370,38 +423,34 @@ int main(int argc, char **argv) {
         std::mt19937_64 rng(seed);
         const MutateKind mkind = parse_mutate_kind(mutate_kind_str);
         std::vector<FuzzCase> seeds;
+        bool any_exec_seed = false;
         if (!corpus_path.empty()) {
             CorpusDb db;
             if (!load_any_corpus(corpus_path, db)) {
                 std::fprintf(stderr, "Failed to load corpus: %s\n", corpus_path.c_str());
                 return 1;
             }
+            uint64_t idx = 0;
             for (const auto &entry : db.entries()) {
                 if (entry.valhall_bytes.empty() || (entry.valhall_bytes.size() % 8u) != 0u) continue;
-                FuzzCase fc{};
-                fc.lane = FuzzLane::LaneB_CorpusMut;
-                fc.gpu_arch = entry.gpu_arch;
-                fc.stage = entry.stage;
-                fc.validate_spirv = validate_spirv;
-                fc.execute_lockstep = execute_lockstep && !entry.exec_snapshot.ssbos.empty();
-                fc.valhall_words.resize(entry.valhall_bytes.size() / 8u);
-                std::memcpy(fc.valhall_words.data(), entry.valhall_bytes.data(), entry.valhall_bytes.size());
-                fc.fau_words = entry.exec_snapshot.fau_words;
+                FuzzCase fc = corpus_entry_to_case(entry, idx++, validate_spirv, execute_lockstep);
+                if (fc.execute_lockstep) any_exec_seed = true;
                 seeds.push_back(std::move(fc));
             }
         }
         if (seeds.empty()) {
-            // Seed with Profiles A1..A5 when no corpus file is provided.
             for (uint32_t s = 0; s < 15u; ++s) {
-                seeds.push_back(synthesize_isa_case(IsaProfile::All, s, rng, gpu_arch,
-                                                    validate_spirv, execute_lockstep));
+                FuzzCase fc = synthesize_isa_case(IsaProfile::All, s, rng, gpu_arch,
+                                                  validate_spirv, execute_lockstep);
+                if (fc.execute_lockstep) any_exec_seed = true;
+                seeds.push_back(std::move(fc));
             }
         }
 
         WorkerPoolConfig wcfg;
         wcfg.num_workers = workers > 0 ? workers : 1;
         wcfg.case_timeout_ms = timeout_ms > 0 ? timeout_ms : 2000;
-        wcfg.init_vulkan = execute_lockstep && (mkind != MutateKind::Bitflip);
+        wcfg.init_vulkan = any_exec_seed && (mkind != MutateKind::Bitflip);
         WorkerPool pool(wcfg);
         std::string start_err;
         if (!pool.start(start_err)) {
@@ -409,33 +458,38 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        TriageStore triage(out_dir, argv[0]);
+        TriageStore triage(out_dir, argv[0], max_disk_mb);
         CoverageQueue queue;
         for (const auto &s : seeds) queue.add_initial_seed(s);
         CoverageMap total_cov;
         uint64_t counts[8] = {};
         auto t0 = std::chrono::steady_clock::now();
 
-        for (uint32_t i = 0; i < cases; ++i) {
-            FuzzCase base_fc{};
-            if (guided) {
-                const size_t qidx = queue.select_seed(rng);
-                base_fc = queue.materialize_case(qidx, i, validate_spirv);
-            } else {
-                base_fc = seeds[rng() % seeds.size()];
-            }
-            FuzzCase mut = mutate_valhall_case(base_fc, mkind, i, rng);
-            OracleResult res = pool.run_on_worker(i % wcfg.num_workers, mut);
-            counts[static_cast<uint8_t>(res.status)]++;
-            total_cov.merge(res.coverage);
-            if (guided) {
-                queue.record_result(mut, res.coverage);
-            }
-            if (res.status != OracleStatus::Ok &&
-                res.status != OracleStatus::TranslateExpectedReject) {
-                triage.record(mut, res);
-            }
-        }
+        pool.run_stream(
+            cases,
+            [&](size_t idx) -> FuzzCase {
+                FuzzCase base_fc{};
+                if (guided) {
+                    const size_t qidx = queue.select_seed(rng);
+                    base_fc = queue.materialize_case(qidx, idx, validate_spirv);
+                } else {
+                    base_fc = seeds[rng() % seeds.size()];
+                }
+                const FuzzCase *donor =
+                    seeds.size() > 1u ? &seeds[rng() % seeds.size()] : nullptr;
+                return mutate_valhall_case(base_fc, mkind, idx, rng, donor);
+            },
+            [&](size_t /*idx*/, const FuzzCase &mut, const OracleResult &res) {
+                counts[static_cast<uint8_t>(res.status)]++;
+                total_cov.merge(res.coverage);
+                if (guided) {
+                    queue.record_result(mut, res.coverage);
+                }
+                if (res.status != OracleStatus::Ok &&
+                    res.status != OracleStatus::TranslateExpectedReject) {
+                    triage.record(mut, res);
+                }
+            });
 
         auto t1 = std::chrono::steady_clock::now();
         pool.stop();
@@ -456,9 +510,10 @@ int main(int argc, char **argv) {
                     static_cast<unsigned long long>(counts[5]),
                     static_cast<unsigned long long>(counts[6]),
                     static_cast<unsigned long long>(counts[7]));
-        std::printf("  coverage: specs=%u/639 mod_buckets=%u spv_opcodes=%u sancov_edges=%u unique_failure_buckets=%zu\n",
+        std::printf("  coverage: specs=%u/639 mod_buckets=%u spv_opcodes=%u structurizer_paths=%u/12 sancov_edges=%u unique_failure_buckets=%zu\n",
                     total_cov.spec_count(), total_cov.mod_bucket_count(), total_cov.spv_op_count(),
-                    total_cov.edge_count(), triage.unique_buckets());
+                    total_cov.structurizer_path_count(), total_cov.edge_count(),
+                    triage.unique_buckets());
         if (!json_report_path.empty()) {
             std::ofstream jfs(json_report_path);
             if (jfs.is_open()) {
@@ -471,6 +526,7 @@ int main(int argc, char **argv) {
                     << "  \"specs_covered\": " << total_cov.spec_count() << ",\n"
                     << "  \"mod_buckets\": " << total_cov.mod_bucket_count() << ",\n"
                     << "  \"spv_opcodes\": " << total_cov.spv_op_count() << ",\n"
+                    << "  \"structurizer_paths\": " << total_cov.structurizer_path_count() << ",\n"
                     << "  \"sancov_edges\": " << total_cov.edge_count() << ",\n"
                     << "  \"queue_size\": " << queue.size() << ",\n"
                     << "  \"promotions\": " << queue.promotions() << ",\n"
@@ -482,12 +538,15 @@ int main(int argc, char **argv) {
     }
 
     std::vector<FuzzCase> batch;
+    bool any_exec = false;
     if (mode == "isa") {
         std::mt19937_64 rng(seed);
         const IsaProfile prof = parse_isa_profile(profile_str);
         batch.reserve(cases);
         for (uint32_t i = 0; i < cases; ++i) {
-            batch.push_back(synthesize_isa_case(prof, i, rng, gpu_arch, validate_spirv, execute_lockstep));
+            FuzzCase fc = synthesize_isa_case(prof, i, rng, gpu_arch, validate_spirv, execute_lockstep);
+            if (fc.execute_lockstep) any_exec = true;
+            batch.push_back(std::move(fc));
         }
     } else if (mode == "corpus") {
         if (corpus_path.empty()) {
@@ -503,17 +562,8 @@ int main(int argc, char **argv) {
         uint64_t idx = 0;
         for (const auto &entry : db.entries()) {
             if (entry.valhall_bytes.empty() || (entry.valhall_bytes.size() % 8) != 0) continue;
-            FuzzCase fc;
-            fc.seed_id = idx++;
-            fc.lane = FuzzLane::LaneB_CorpusMut;
-            fc.gpu_arch = entry.gpu_arch;
-            fc.stage = entry.stage;
-            fc.validate_spirv = validate_spirv;
-            fc.execute_lockstep = execute_lockstep && !entry.exec_snapshot.ssbos.empty();
-            fc.valhall_words.resize(entry.valhall_bytes.size() / 8);
-            std::memcpy(fc.valhall_words.data(), entry.valhall_bytes.data(),
-                        entry.valhall_bytes.size());
-            fc.fau_words = entry.exec_snapshot.fau_words;
+            FuzzCase fc = corpus_entry_to_case(entry, idx++, validate_spirv, execute_lockstep);
+            if (fc.execute_lockstep) any_exec = true;
             batch.push_back(std::move(fc));
         }
     } else {
@@ -525,7 +575,7 @@ int main(int argc, char **argv) {
     WorkerPoolConfig wcfg;
     wcfg.num_workers = workers > 0 ? workers : 1;
     wcfg.case_timeout_ms = timeout_ms > 0 ? timeout_ms : 2000;
-    wcfg.init_vulkan = execute_lockstep && (mode == "isa");
+    wcfg.init_vulkan = any_exec;
 
     WorkerPool pool(wcfg);
     std::string start_err;
@@ -534,7 +584,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    TriageStore triage(out_dir, argv[0]);
+    TriageStore triage(out_dir, argv[0], max_disk_mb);
     CoverageMap total_cov;
     uint64_t counts[8] = {};
 
@@ -567,8 +617,9 @@ int main(int argc, char **argv) {
                 static_cast<unsigned long long>(counts[5]),
                 static_cast<unsigned long long>(counts[6]),
                 static_cast<unsigned long long>(counts[7]));
-    std::printf("  coverage: specs=%u/639 mod_buckets=%u spv_opcodes=%u unique_failure_buckets=%zu\n",
+    std::printf("  coverage: specs=%u/639 mod_buckets=%u spv_opcodes=%u structurizer_paths=%u/12 sancov_edges=%u unique_failure_buckets=%zu\n",
                 total_cov.spec_count(), total_cov.mod_bucket_count(), total_cov.spv_op_count(),
+                total_cov.structurizer_path_count(), total_cov.edge_count(),
                 triage.unique_buckets());
 
     if (!json_report_path.empty()) {
@@ -592,6 +643,8 @@ int main(int argc, char **argv) {
                 << "  \"specs_covered\": " << total_cov.spec_count() << ",\n"
                 << "  \"mod_buckets\": " << total_cov.mod_bucket_count() << ",\n"
                 << "  \"spv_opcodes\": " << total_cov.spv_op_count() << ",\n"
+                << "  \"structurizer_paths\": " << total_cov.structurizer_path_count() << ",\n"
+                << "  \"sancov_edges\": " << total_cov.edge_count() << ",\n"
                 << "  \"unique_failure_buckets\": " << triage.unique_buckets() << "\n"
                 << "}\n";
         }

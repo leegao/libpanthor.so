@@ -52,13 +52,16 @@ int main() {
     CoverageMap lane_a_cov;
     uint32_t lane_a_ok = 0;
     uint32_t lane_a_bad = 0;
-    pool.run_batch(lane_a_cases, [&](size_t, const FuzzCase &, const OracleResult &res) {
+    pool.run_batch(lane_a_cases, [&](size_t, const FuzzCase &fc, const OracleResult &res) {
         lane_a_cov.merge(res.coverage);
         if (res.status == OracleStatus::Ok) {
             ++lane_a_ok;
         } else if (res.status != OracleStatus::TranslateExpectedReject) {
-            std::fprintf(stderr, "Lane A unexpected status=%s detail=%s\n",
-                         oracle_status_name(res.status), res.detail.c_str());
+            std::fprintf(stderr, "Lane A unexpected sid=%llu status=%s detail=%s diff_r%u(nterp=0x%08x,v2s=0x%08x)\n",
+                         static_cast<unsigned long long>(fc.seed_id),
+                         oracle_status_name(res.status), res.detail.c_str(),
+                         res.diff_reg, res.nterp_val, res.vulkend_val);
+            for (size_t wi = 0; wi < fc.valhall_words.size(); ++wi) std::fprintf(stderr, "  w[%zu]=0x%016llx\n", wi, static_cast<unsigned long long>(fc.valhall_words[wi]));
             ++lane_a_bad;
         }
     });

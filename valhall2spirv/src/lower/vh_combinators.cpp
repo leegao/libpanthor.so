@@ -775,6 +775,19 @@ SpvId VhLowerCtx::emit_stage_c32(SpvId prev_u32, SpvId core_u32, uint8_t dest_ki
         return core_u32;
     }
     if (dest_kind == VH_DEST_SCALAR_H1) {
+        if (dest_width == 0u) {
+            // h01: replicate core[15:0] into both halves
+            const SpvId lo = mod_.emit_bitwise_and(t_u32_, core_u32, mask_lo);
+            const SpvId hi = mod_.emit_shift_left_logical(t_u32_, lo, sh16);
+            return mod_.emit_bitwise_or(t_u32_, hi, lo);
+        }
+        if (dest_width == 1u) {
+            // h0: preserve prev[31:16], write core[15:0]
+            return mod_.emit_bitwise_or(
+                t_u32_,
+                mod_.emit_bitwise_and(t_u32_, prev_u32, mask_hi),
+                mod_.emit_bitwise_and(t_u32_, core_u32, mask_lo));
+        }
         if (dest_width == 2u) {
             // scalar_h1 (NEW-1): preserve prev[15:0], shift core[15:0] into [31:16]
             const SpvId shifted = mod_.emit_shift_left_logical(
@@ -782,11 +795,8 @@ SpvId VhLowerCtx::emit_stage_c32(SpvId prev_u32, SpvId core_u32, uint8_t dest_ki
             return mod_.emit_bitwise_or(
                 t_u32_, mod_.emit_bitwise_and(t_u32_, prev_u32, mask_lo), shifted);
         }
-        // h0: preserve prev[31:16], write core[15:0]
-        return mod_.emit_bitwise_or(
-            t_u32_,
-            mod_.emit_bitwise_and(t_u32_, prev_u32, mask_hi),
-            mod_.emit_bitwise_and(t_u32_, core_u32, mask_lo));
+        // dest_width == 3 (none): write full 32-bit result (matches nterp_stage_c_write32)
+        return core_u32;
     }
     return core_u32;
 }
@@ -1552,14 +1562,18 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             }
             break;
         case VH_LOP_FRCP: {
-            const SpvId fa = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));
-            res = m.emit_bitcast(t32, m.emit_f_div(tf32, m.const_f32(1.0f), fa));
+            // Valhall FRCP flushes subnormals on input and output (matches sf32_frcp).
+            const SpvId fa_bits = ctx.emit_ftz_f32_bits(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
+            const SpvId fa = m.emit_bitcast(tf32, fa_bits);
+            res = ctx.emit_ftz_f32_bits(m.emit_bitcast(t32, m.emit_f_div(tf32, m.const_f32(1.0f), fa)));
             break;
         }
         case VH_LOP_FRSQ: {
-            const SpvId fa = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));
+            // Valhall FRSQ flushes subnormals on input and output (matches sf32_frsq).
+            const SpvId fa_bits = ctx.emit_ftz_f32_bits(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
+            const SpvId fa = m.emit_bitcast(tf32, fa_bits);
             const SpvId args[1] = {fa};
-            res = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::InverseSqrt, args));
+            res = ctx.emit_ftz_f32_bits(m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::InverseSqrt, args)));
             break;
         }
         case VH_LOP_FSQRT: {
@@ -1625,8 +1639,24 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             res = ftz_in ? ctx.emit_ftz_f32_bits(raw_s0) : raw_s0;
             break;
         case VH_LOP_LDEXP: {
-            const SpvId args[2] = {m.emit_bitcast(tf32, raw_s0), m.emit_bitcast(ctx.t_i32(), s1)};
-            res = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Ldexp, args));
+            // GLSL.std.450 Ldexp is only defined for exp in [-126, 128]. Covering the full
+            // f32 subnormal-to-Inf range (2^-149 -> 2^+128 requires +277) takes 3 clamped
+            // steps in [-126, 128] (total span [-378, +384]), eliminating SPIR-V UB on
+            // extreme 32-bit integer exponents while matching sf32_ldexp bit-for-bit.
+            const SpvTypeId ti32 = ctx.t_i32();
+            const SpvId lo = m.const_i32(-126);
+            const SpvId hi = m.const_i32(128);
+            const SpvId c_all[3] = {m.emit_bitcast(ti32, s1), m.const_i32(-378), m.const_i32(384)};
+            SpvId rem = m.emit_glsl_ext(ti32, spv::GLSLstd450::SClamp, c_all);
+            SpvId cur = m.emit_bitcast(tf32, raw_s0);
+            for (int step = 0; step < 3; ++step) {
+                const SpvId ca[3] = {rem, lo, hi};
+                const SpvId ei = m.emit_glsl_ext(ti32, spv::GLSLstd450::SClamp, ca);
+                const SpvId la[2] = {cur, ei};
+                cur = m.emit_glsl_ext(tf32, spv::GLSLstd450::Ldexp, la);
+                if (step < 2) rem = m.emit_i_sub(ti32, rem, ei);
+            }
+            res = m.emit_bitcast(t32, cur);
             break;
         }
         case VH_LOP_F32_TO_F16: {
