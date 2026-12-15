@@ -8,6 +8,7 @@
 #include "fuzzer/worker_ipc.h"
 
 #include "nterp/nterp.h"
+#include "nterp_decode_gen.h"
 #include "nterp_isa_tables_gen.h"
 
 #include <chrono>
@@ -161,6 +162,8 @@ int main(int argc, char **argv) {
     bool guided = false;
     bool validate_spirv = true;
     bool execute_lockstep = true;
+    bool ubo_tex = false;
+    int pixel_tolerance_override = -1;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -225,6 +228,10 @@ int main(int argc, char **argv) {
             validate_spirv = false;
         } else if (arg == "--no-exec") {
             execute_lockstep = false;
+        } else if (arg == "--ubo-tex") {
+            ubo_tex = true;
+        } else if (starts("--pixel-tolerance=")) {
+            pixel_tolerance_override = std::atoi(arg.substr(18).c_str());
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", arg.c_str());
             print_usage(argv[0]);
@@ -241,6 +248,13 @@ int main(int argc, char **argv) {
         cfg.repo_root = repo_root;
         cfg.build_dir = build_dir;
         cfg.timeout_ms = timeout_ms > 0 ? timeout_ms : 8000;
+        cfg.ubo_tex = ubo_tex;
+        if (pixel_tolerance_override >= 0) {
+            cfg.pixel_tolerance = static_cast<uint8_t>(std::min(pixel_tolerance_override, 255));
+        } else if (stage_str == "graphics" && ubo_tex) {
+            // Allow 1-LSB UNORM8 rounding tolerance for textured graphics readback.
+            cfg.pixel_tolerance = 1;
+        }
         OracleSpvE2e oracle(cfg);
         TriageStore triage(out_dir, argv[0], max_disk_mb);
 
@@ -267,7 +281,7 @@ int main(int argc, char **argv) {
                 all_match = false;
                 if (triage.record_spv_e2e(
                         spv_path, fs_spv_path, guest_icd_name(icd),
-                        e2e_verdict_name(res.verdict), res.nterp_replayed, res.detail)) {
+                        e2e_verdict_name(res.verdict), res.nterp_replayed, res.detail, ubo_tex)) {
                     std::printf(" triage_buckets=%zu", triage.unique_buckets());
                 }
             }
@@ -285,6 +299,58 @@ int main(int argc, char **argv) {
                         (m.variant && m.variant[0]) ? "." : "",
                         (m.variant && m.variant[0]) ? m.variant : "",
                         static_cast<unsigned>(m.since), static_cast<unsigned>(m.until));
+        }
+        return 0;
+    }
+
+    if (mode == "dump-spec-dw") {
+        if (corpus_path.empty()) {
+            std::fprintf(stderr, "--mode=dump-spec-dw requires --corpus=<file.nvh2>\n");
+            return 2;
+        }
+        CorpusDb db;
+        if (!load_any_corpus(corpus_path, db)) {
+            std::fprintf(stderr, "Failed to load corpus: %s\n", corpus_path.c_str());
+            return 2;
+        }
+        // Accumulate exact per-instruction (spec_id, dw) counts using nterp_decode
+        // and kNterpOpMeta[spec_id].dest_width_pos / dest_width_w.
+        std::vector<std::array<uint64_t, 4>> counts(nterp::kNterpTotalSpecs, {0, 0, 0, 0});
+        for (const auto &entry : db.entries()) {
+            auto scan_bytes = [&](const std::vector<uint8_t> &bytes) {
+                const size_t nwords = bytes.size() / 8u;
+                for (size_t i = 0; i < nwords; ++i) {
+                    uint64_t raw = 0;
+                    std::memcpy(&raw, bytes.data() + i * 8u, 8u);
+                    nterp::NterpInsn insn{};
+                    if (nterp::nterp_decode(raw, entry.gpu_arch, &insn) == nterp::NTERP_FAULT_NONE &&
+                        insn.opcode < nterp::kNterpTotalSpecs) {
+                        const auto &meta = nterp::kNterpOpMeta[insn.opcode];
+                        uint32_t dw = 0u;
+                        if (meta.dest_width_w > 0u && meta.dest_width_pos < 64u) {
+                            const uint32_t mask = (1u << meta.dest_width_w) - 1u;
+                            dw = static_cast<uint32_t>((raw >> meta.dest_width_pos) & mask) & 3u;
+                        }
+                        counts[insn.opcode][dw]++;
+                    }
+                }
+            };
+            scan_bytes(entry.valhall_bytes);
+            if (!entry.secondary_bytes.empty()) {
+                scan_bytes(entry.secondary_bytes);
+            }
+        }
+        for (uint32_t id = 0; id < nterp::kNterpTotalSpecs; ++id) {
+            const auto &c = counts[id];
+            if ((c[0] | c[1] | c[2] | c[3]) == 0u) continue;
+            const auto &m = nterp::kNterpOpMeta[id];
+            std::printf("%u\t%u\t%llu\t%llu\t%llu\t%llu\n",
+                        id,
+                        static_cast<unsigned>(m.dest_width_w),
+                        static_cast<unsigned long long>(c[0]),
+                        static_cast<unsigned long long>(c[1]),
+                        static_cast<unsigned long long>(c[2]),
+                        static_cast<unsigned long long>(c[3]));
         }
         return 0;
     }

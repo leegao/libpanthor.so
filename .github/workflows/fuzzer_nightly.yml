@@ -1,0 +1,101 @@
+name: Panthor Fuzzer Nightly Soak (ASan + UBSan + SanCov)
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      lane_a_cases:
+        description: 'Lane A ISA synthesis cases'
+        required: false
+        default: '5000'
+      lane_b_cases:
+        description: 'Lane B coverage-guided mutation cases'
+        required: false
+        default: '5000'
+      lane_c_cases:
+        description: 'Lane C SPIR-V differential cases per stage'
+        required: false
+        default: '50'
+
+permissions:
+  contents: read
+
+jobs:
+  fuzzer-asan-sancov-soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:abort_on_error=1:symbolize=1'
+      UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+      VK_ICD_FILENAMES: '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build and Lavapipe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build python3 mesa-vulkan-drivers \
+            libvulkan-dev vulkan-tools
+
+      - name: Configure and build with ASan + UBSan + SanCov on valhall2spirv
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPANTHOR_FUZZER_ASAN=ON \
+            -DPANTHOR_FUZZER_SANCOV=ON
+          cmake --build build-asan -j$(nproc) --target \
+            panthor_fuzzer test_panthor_fuzzer_smoke \
+            spv_compute_harness spv_graphics_harness \
+            panthor_emu mali_kbase_emu
+
+      - name: Verify ASan/UBSan + SanCov smoke tests
+        run: |
+          ./build-asan/tools/fuzzer/test_panthor_fuzzer_smoke
+
+      - name: Run Lane A ISA synthesis soak (Profiles A1-A5)
+        run: |
+          mkdir -p fuzzer_soak_out/lane_a
+          ./build-asan/tools/fuzzer/panthor_fuzzer \
+            --mode=isa --profile=all --workers=4 \
+            --cases="${{ inputs.lane_a_cases || '5000' }}" \
+            --out-dir=fuzzer_soak_out/lane_a \
+            --json-report=fuzzer_soak_out/lane_a/summary.json
+
+      - name: Run Lane B coverage-guided corpus mutation soak
+        run: |
+          mkdir -p fuzzer_soak_out/lane_b
+          ./build-asan/tools/fuzzer/panthor_fuzzer \
+            --mode=seed-639 --out=fuzzer_soak_out/seed_639.nvh2
+          ./build-asan/tools/fuzzer/panthor_fuzzer \
+            --mode=mutate --guided --workers=4 \
+            --corpus=fuzzer_soak_out/seed_639.nvh2 \
+            --cases="${{ inputs.lane_b_cases || '5000' }}" \
+            --out-dir=fuzzer_soak_out/lane_b \
+            --json-report=fuzzer_soak_out/lane_b/summary.json
+
+      - name: Run Lane C SPIR-V E2E differential soak (compute + graphics)
+        run: |
+          mkdir -p fuzzer_soak_out/lane_c_compute fuzzer_soak_out/lane_c_graphics
+          python3 tools/fuzzer/py/spv_fuzz_driver.py \
+            --stage=compute --mode=mixed --icd=both \
+            --cases="${{ inputs.lane_c_cases || '50' }}" \
+            --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
+            --out-dir=fuzzer_soak_out/lane_c_compute
+          python3 tools/fuzzer/py/spv_fuzz_driver.py \
+            --stage=graphics --mode=mixed --icd=both \
+            --cases="${{ inputs.lane_c_cases || '50' }}" \
+            --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
+            --out-dir=fuzzer_soak_out/lane_c_graphics
+
+      - name: Upload triage bundles and coverage summaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: panthor-fuzzer-nightly-soak
+          path: fuzzer_soak_out/
+          retention-days: 14

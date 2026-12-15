@@ -261,12 +261,28 @@ int main(int argc, char **argv) {
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &color_ref;
 
+    VkSubpassDependency deps[2]{};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    deps[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
     VkRenderPassCreateInfo rpci{};
     rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
     rpci.attachmentCount = 1;
     rpci.pAttachments = &att;
     rpci.subpassCount = 1;
     rpci.pSubpasses = &subpass;
+    rpci.dependencyCount = 2;
+    rpci.pDependencies = deps;
     VkRenderPass rp = VK_NULL_HANDLE;
     if (create_rp(dev, &rpci, nullptr, &rp) != VK_SUCCESS) return 1;
 
@@ -617,16 +633,24 @@ int main(int argc, char **argv) {
                                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tex_img,
                                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        cmd_barrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+        VkCommandBuffer upload_cb = VK_NULL_HANDLE;
+        if (alloc_cb(dev, &cbai, &upload_cb) != VK_SUCCESS) return 1;
+        begin_cb(upload_cb, &cbbi);
+        cmd_barrier(upload_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
         VkBufferImageCopy treg{};
         treg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         treg.imageExtent = {kTexDim, kTexDim, 1};
-        cmd_copy_b2i(cb, tex_stage_buf, tex_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &treg);
+        cmd_copy_b2i(upload_cb, tex_stage_buf, tex_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &treg);
         VkImageMemoryBarrier to_samp{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
                                      VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
                                      VK_QUEUE_FAMILY_IGNORED, tex_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_samp);
+        cmd_barrier(upload_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_samp);
+        end_cb(upload_cb);
+        VkQueue uq = VK_NULL_HANDLE;
+        get_queue(dev, qf, 0, &uq);
+        VkSubmitInfo usi{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &upload_cb, 0, nullptr};
+        if (q_submit(uq, 1, &usi, VK_NULL_HANDLE) != VK_SUCCESS || q_wait(uq) != VK_SUCCESS) return 1;
 
         VkDescriptorPoolSize psizes[2] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},

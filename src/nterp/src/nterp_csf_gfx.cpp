@@ -1527,6 +1527,9 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
     if (!draw.frag_code.empty())
         nterp_fuzz_tap_dump_shader("fragment", 11u, draw.frag_code.data(), draw.frag_code.size(),
                                    draw.frag_fau, draw.frag_fau_cnt);
+    if (!draw.pos_code.empty() && !draw.frag_code.empty())
+        nterp_fuzz_tap_dump_graphics_pair(11u, draw.pos_code.data(), draw.pos_code.size(),
+                                          draw.frag_code.data(), draw.frag_code.size());
 
     read_tsd_ptrs(mem, reg64(st, 24u), &draw.pos_tls, &draw.pos_wls);
     read_tsd_ptrs(mem, reg64(st, vary_tsd_sel ? 26u : 24u), &draw.vary_tls, &draw.vary_wls);

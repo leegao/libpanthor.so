@@ -55,7 +55,8 @@ public:
                         const std::string &icd_name,
                         const std::string &verdict_name,
                         bool nterp_replayed,
-                        const std::string &detail);
+                        const std::string &detail,
+                        bool ubo_tex = false);
 
     size_t unique_buckets() const noexcept { return buckets_.size(); }
     uint64_t total_failures() const noexcept { return total_failures_; }

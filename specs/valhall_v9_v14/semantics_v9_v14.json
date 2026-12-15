@@ -4083,7 +4083,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "fp32_f16",
-          "abs_neg": true,
+          "abs_neg": false,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -4092,7 +4092,7 @@
           "round": "rte",
           "ftz_out": false,
           "nan_mode": "canonical",
-          "clamp": true,
+          "clamp": false,
           "cmp_chain": "none",
           "imm_mode": "raw8_32",
           "mem_bytes": 0,
@@ -4124,7 +4124,7 @@
         "lane_bits": 16,
         "stage_a": {
           "swz": "v2f16",
-          "abs_neg": true,
+          "abs_neg": false,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -4133,7 +4133,7 @@
           "round": "rte",
           "ftz_out": false,
           "nan_mode": "canonical",
-          "clamp": true,
+          "clamp": false,
           "cmp_chain": "none",
           "imm_mode": "raw8_32",
           "mem_bytes": 0,

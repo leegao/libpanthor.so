@@ -145,7 +145,7 @@ def generate_template_spvasm(rng: random.Random, idx: int) -> str:
     return _wrap_compute_spvasm(k1, k2, shift, 4, body)
 
 
-def generate_graphics_pair_spvasm(rng: random.Random, idx: int) -> Tuple[str, str]:
+def generate_graphics_pair_spvasm(rng: random.Random, idx: int, ubo_tex: bool = False) -> Tuple[str, str]:
     """Generates a valid 6-vertex fullscreen-quad VS + parametric FS pair for Lane C graphics."""
     r_k = round(0.15 + 0.1 * (idx % 7), 3)
     g_k = round(0.20 + 0.1 * ((idx * 3) % 7), 3)
@@ -197,7 +197,73 @@ OpStore %out_loc0 %col0
 OpReturn
 OpFunctionEnd
 """
-    fs = f"""OpCapability Shader
+    if ubo_tex:
+        ubo_idx = idx % 4
+        u_coord = round(0.125 + 0.1875 * (idx % 4), 4)
+        v_coord = round(0.125 + 0.1875 * ((idx // 4) % 4), 4)
+        fs = f"""OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %in_col %out_rgba
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %in_col Location 0
+OpDecorate %out_rgba Location 0
+OpDecorate %ubo_arr ArrayStride 16
+OpMemberDecorate %ubo_t 0 Offset 0
+OpDecorate %ubo_t Block
+OpDecorate %ubo DescriptorSet 0
+OpDecorate %ubo Binding 0
+OpDecorate %tex DescriptorSet 0
+OpDecorate %tex Binding 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%i32 = OpTypeInt 32 1
+%f32 = OpTypeFloat 32
+%v2 = OpTypeVector %f32 2
+%v4 = OpTypeVector %f32 4
+%c4 = OpConstant %i32 4
+%ubo_arr = OpTypeArray %v4 %c4
+%ubo_t = OpTypeStruct %ubo_arr
+%p_ubo = OpTypePointer Uniform %ubo_t
+%p_ubo_v4 = OpTypePointer Uniform %v4
+%img_t = OpTypeImage %f32 2D 0 0 0 1 Unknown
+%samp_img_t = OpTypeSampledImage %img_t
+%p_tex = OpTypePointer UniformConstant %samp_img_t
+%p_in = OpTypePointer Input %v4
+%p_out = OpTypePointer Output %v4
+%ubo = OpVariable %p_ubo Uniform
+%tex = OpVariable %p_tex UniformConstant
+%in_col = OpVariable %p_in Input
+%out_rgba = OpVariable %p_out Output
+%c0 = OpConstant %i32 0
+%cu = OpConstant %i32 {ubo_idx}
+%kr = OpConstant %f32 {r_k}
+%kg = OpConstant %f32 {g_k}
+%kb = OpConstant %f32 {b_k}
+%ka = OpConstant %f32 1.0
+%bias = OpConstantComposite %v4 %kr %kg %kb %ka
+%u_c = OpConstant %f32 {u_coord}
+%v_c = OpConstant %f32 {v_coord}
+%uv = OpConstantComposite %v2 %u_c %v_c
+%lod0 = OpConstant %f32 0.0
+%qtr = OpConstant %f32 0.25
+%vqtr = OpConstantComposite %v4 %qtr %qtr %qtr %ka
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%c = OpLoad %v4 %in_col
+%p_u = OpAccessChain %p_ubo_v4 %ubo %c0 %cu
+%uval = OpLoad %v4 %p_u
+%si = OpLoad %samp_img_t %tex
+%tval = OpImageSampleExplicitLod %v4 %si %uv Lod %lod0
+%s0 = OpFAdd %v4 %c %uval
+%s1 = OpFAdd %v4 %s0 %tval
+%s2 = OpFAdd %v4 %s1 %bias
+%r = OpFMul %v4 %s2 %vqtr
+OpStore %out_rgba %r
+OpReturn
+OpFunctionEnd
+"""
+    else:
+        fs = f"""OpCapability Shader
 OpMemoryModel Logical GLSL450
 OpEntryPoint Fragment %main "main" %in_col %out_rgba
 OpExecutionMode %main OriginUpperLeft
@@ -341,7 +407,8 @@ def run_e2e_oracle(fuzzer: Path, spv: Path, ref_spv: Optional[Path],
                    icd: str, timeout_ms: int,
                    stage: str = "compute",
                    fs_spv: Optional[Path] = None,
-                   triage_dir: Optional[Path] = None) -> Tuple[int, List[Dict[str, str]]]:
+                   triage_dir: Optional[Path] = None,
+                   ubo_tex: bool = False) -> Tuple[int, List[Dict[str, str]]]:
     cmd = [
         str(fuzzer),
         "--mode=spv-e2e",
@@ -352,6 +419,8 @@ def run_e2e_oracle(fuzzer: Path, spv: Path, ref_spv: Optional[Path],
     ]
     if fs_spv is not None:
         cmd.append(f"--fs={fs_spv}")
+    if ubo_tex and stage == "graphics":
+        cmd.append("--ubo-tex")
     if ref_spv is not None:
         cmd.append(f"--ref-spv={ref_spv}")
     if triage_dir is not None:
@@ -389,6 +458,8 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=Path("fuzzer_lane_c_out"),
                         help="Directory for triage & JSON summary")
     parser.add_argument("--timeout-ms", type=int, default=8000, help="Per-harness timeout in ms")
+    parser.add_argument("--ubo-tex", action="store_true",
+                        help="Enable UBO (Set 0 Binding 0) + 2D sampler (Set 0 Binding 1) for --stage=graphics")
     parser.add_argument("--shrink-failures", action="store_true",
                         help="Automatically run shrink_failure.py on V2S_BUG divergences")
     args = parser.parse_args()
@@ -427,12 +498,23 @@ def main() -> int:
             donors_file = td / "donors.txt"
             donors_file.write_text("\n".join(donor_paths) + "\n", encoding="utf-8")
 
+        fs_donors_file = args.donors
+        if args.stage == "graphics" and (fs_donors_file is None or not fs_donors_file.is_file()):
+            fs_donor_paths: List[str] = []
+            for d_idx in range(6):
+                _, d_fs_asm = generate_graphics_pair_spvasm(rng, d_idx, ubo_tex=args.ubo_tex)
+                d_fs_spv = td / f"fs_donor_{d_idx}.spv"
+                if assemble_and_validate(d_fs_asm, d_fs_spv, spirv_as, spirv_val):
+                    fs_donor_paths.append(str(d_fs_spv))
+            fs_donors_file = td / "fs_donors.txt"
+            fs_donors_file.write_text("\n".join(fs_donor_paths) + "\n", encoding="utf-8")
+
         for i in range(args.cases):
             fs_cand: Optional[Path] = None
             ref_spv: Optional[Path] = None
 
             if args.stage == "graphics":
-                vs_asm, fs_asm = generate_graphics_pair_spvasm(rng, i)
+                vs_asm, fs_asm = generate_graphics_pair_spvasm(rng, i, ubo_tex=args.ubo_tex)
                 vs_spv = td / f"vs_{i}.spv"
                 fs_spv = td / f"fs_{i}.spv"
                 if not assemble_and_validate(vs_asm, vs_spv, spirv_as, spirv_val):
@@ -443,8 +525,24 @@ def main() -> int:
                 fs_cand = fs_spv
                 submode = args.mode
                 if submode == "mixed":
-                    submode = "c2" if (i % 2 == 0) else "c3"
-                if submode == "c2":
+                    r = i % 10
+                    if r < 3:
+                        submode = "c1"
+                    elif r < 7:
+                        submode = "c2"
+                    else:
+                        submode = "c3"
+                if submode == "c1" and fs_donors_file is not None and fs_donors_file.is_file():
+                    fuzz_fs = td / f"fs_fuzz_{i}.spv"
+                    if mutate_spirv_fuzz(
+                        fs_spv, fuzz_fs, fs_donors_file, rng, spirv_fuzz, spirv_val,
+                        fuzzer_pass_limit=args.fuzzer_pass_limit,
+                    ):
+                        fs_cand = fuzz_fs
+                        mode_counts["c1_fuzz"] += 1
+                    else:
+                        mode_counts["c3_template"] += 1
+                elif submode == "c2":
                     opt_fs = td / f"fs_opt_{i}.spv"
                     if mutate_spirv_opt(fs_spv, opt_fs, rng, spirv_opt, spirv_val):
                         fs_cand = opt_fs
@@ -494,6 +592,7 @@ def main() -> int:
             rc, rows = run_e2e_oracle(
                 fuzzer, cand_spv, ref_spv, args.icd, args.timeout_ms,
                 stage=args.stage, fs_spv=fs_cand, triage_dir=triage_dir,
+                ubo_tex=args.ubo_tex,
             )
             for row in rows:
                 v = row.get("verdict", "UNKNOWN")
@@ -508,17 +607,25 @@ def main() -> int:
                     if ref_spv is not None:
                         shutil.copy2(ref_spv, fail_dir / "reference.spv")
                     failures.append({"case": i, "stage": args.stage, "submode": submode, "row": row, "dir": str(fail_dir)})
-                    if args.shrink_failures and v == "V2S_BUG" and args.stage == "compute":
+                    if args.shrink_failures and v in ("V2S_BUG", "ICD_OR_EMU_BUG", "TRIPLE_DIVERGE"):
                         shrink_py = Path(__file__).resolve().parent / "shrink_failure.py"
                         icd_arg = "panvk" if row.get("icd") == "panvk" else "ddk"
-                        subprocess.run([
+                        shrink_cmd = [
                             sys.executable, str(shrink_py),
-                            "--spv", str(saved_spv),
+                            "--mode", "spv",
+                            "--stage", args.stage,
                             "--out-dir", str(fail_dir / "shrunk"),
                             "--verdict", v,
                             "--icd", icd_arg,
                             "--fuzzer", str(fuzzer),
-                        ], check=False)
+                        ]
+                        if args.stage == "graphics" and fs_cand is not None:
+                            shrink_cmd.extend(["--vs", str(saved_spv), "--spv", str(fail_dir / "candidate_fs.spv")])
+                            if args.ubo_tex:
+                                shrink_cmd.append("--ubo-tex")
+                        else:
+                            shrink_cmd.extend(["--spv", str(saved_spv)])
+                        subprocess.run(shrink_cmd, check=False)
 
     elapsed = round(time.monotonic() - t0, 3)
     summary = {

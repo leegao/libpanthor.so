@@ -2,6 +2,7 @@
 
 #include "ir/spv_validate.h"
 
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -254,18 +255,82 @@ bool TriageStore::write_bundle(const std::string &dir,
     return true;
 }
 
+namespace {
+
+std::string normalize_spv_detail_signature(const std::string &detail) {
+    if (detail.empty()) return {};
+    // Strip volatile hex values (0x...) and numeric indices/addresses so distinct
+    // failure classes bucket separately while identical bugs deduplicate.
+    std::string out;
+    out.reserve(detail.size());
+    size_t i = 0;
+    while (i < detail.size() && out.size() < 160u) {
+        if (i + 1 < detail.size() && detail[i] == '0' && (detail[i + 1] == 'x' || detail[i + 1] == 'X')) {
+            out += "0x*";
+            i += 2;
+            while (i < detail.size() && std::isxdigit(static_cast<unsigned char>(detail[i]))) ++i;
+            continue;
+        }
+        if (std::isdigit(static_cast<unsigned char>(detail[i]))) {
+            out += '#';
+            while (i < detail.size() && std::isdigit(static_cast<unsigned char>(detail[i]))) ++i;
+            continue;
+        }
+        if (detail[i] == '\n' || detail[i] == '\r') {
+            out += ' ';
+            ++i;
+            continue;
+        }
+        out += detail[i++];
+    }
+    return out;
+}
+
+std::string find_newest_tap_file(const std::filesystem::path &tap_dir, const std::string &ext) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(tap_dir, ec)) return {};
+    fs::path best;
+    fs::file_time_type best_time{};
+    for (const auto &ent : fs::directory_iterator(tap_dir, ec)) {
+        if (!ent.is_regular_file(ec)) continue;
+        const std::string fname = ent.path().filename().string();
+        if (fname.size() < ext.size() || fname.compare(fname.size() - ext.size(), ext.size(), ext) != 0) {
+            continue;
+        }
+        // Skip secondary/state files when looking for primary Valhall .bin
+        if (ext == ".bin" && (fname.find(".sec.bin") != std::string::npos ||
+                              fname.find(".state.bin") != std::string::npos)) {
+            continue;
+        }
+        auto t = ent.last_write_time(ec);
+        if (!ec && (best.empty() || t > best_time)) {
+            best = ent.path();
+            best_time = t;
+        }
+    }
+    return best.string();
+}
+
+}  // namespace
+
 bool TriageStore::record_spv_e2e(const std::string &spv_path,
                                  const std::string &fs_spv_path,
                                  const std::string &icd_name,
                                  const std::string &verdict_name,
                                  bool nterp_replayed,
-                                 const std::string &detail) {
+                                 const std::string &detail,
+                                 bool ubo_tex) {
     namespace fs = std::filesystem;
     ++total_failures_;
 
+    const std::string norm_sig = normalize_spv_detail_signature(detail);
     uint64_t h = fnv1a_str(icd_name);
     h = fnv1a_str(verdict_name, h);
     h = fnv1a_str(fs_spv_path.empty() ? "compute" : "graphics", h);
+    if (!norm_sig.empty()) {
+        h = fnv1a_str(norm_sig, h);
+    }
 
     auto it = buckets_.find(h);
     if (it != buckets_.end()) {
@@ -307,7 +372,36 @@ bool TriageStore::record_spv_e2e(const std::string &spv_path,
     if (!fs_spv_path.empty()) {
         const fs::path dst_fs = fs::path(bdir) / "guest_fs.spv";
         fs::copy_file(fs_spv_path, dst_fs, fs::copy_options::overwrite_existing, ec);
-        if (!ec) bytes_written_ += static_cast<uint64_t>(fs::file_size(dst_fs, ec));
+        if (!ec) {
+            bytes_written_ += static_cast<uint64_t>(fs::file_size(dst_fs, ec));
+            const fs::path dst_fs_asm = fs::path(bdir) / "guest_fs.spvasm";
+            if (run_spirv_dis(dst_fs.string(), dst_fs_asm.string())) {
+                bytes_written_ += static_cast<uint64_t>(fs::file_size(dst_fs_asm, ec));
+            }
+        }
+    }
+
+    // If PANTHOR_FUZZ_TAP_DIR is active, copy captured Valhall binary and translated SPIR-V.
+    if (const char *tap_env = std::getenv("PANTHOR_FUZZ_TAP_DIR"); tap_env && tap_env[0] != '\0') {
+        const fs::path tap_dir(tap_env);
+        const std::string tap_vh = find_newest_tap_file(tap_dir, ".bin");
+        if (!tap_vh.empty()) {
+            const fs::path dst_vh = fs::path(bdir) / "guest_valhall.bin";
+            fs::copy_file(tap_vh, dst_vh, fs::copy_options::overwrite_existing, ec);
+            if (!ec) bytes_written_ += static_cast<uint64_t>(fs::file_size(dst_vh, ec));
+        }
+        const std::string tap_spv = find_newest_tap_file(tap_dir, ".spv");
+        if (!tap_spv.empty()) {
+            const fs::path dst_tspv = fs::path(bdir) / "translated.spv";
+            fs::copy_file(tap_spv, dst_tspv, fs::copy_options::overwrite_existing, ec);
+            if (!ec) {
+                bytes_written_ += static_cast<uint64_t>(fs::file_size(dst_tspv, ec));
+                const fs::path dst_tasm = fs::path(bdir) / "translated.spvasm";
+                if (run_spirv_dis(dst_tspv.string(), dst_tasm.string())) {
+                    bytes_written_ += static_cast<uint64_t>(fs::file_size(dst_tasm, ec));
+                }
+            }
+        }
     }
 
     {
@@ -349,6 +443,9 @@ bool TriageStore::record_spv_e2e(const std::string &spv_path,
                << "--spv=\"$DIR/guest.spv\"";
             if (!fs_spv_path.empty()) {
                 os << " --stage=graphics --fs=\"$DIR/guest_fs.spv\"";
+                if (ubo_tex) {
+                    os << " --ubo-tex";
+                }
             }
             os << "\n";
         }

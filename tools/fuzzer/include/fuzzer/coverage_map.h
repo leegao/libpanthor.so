@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace panthor::fuzzer {
@@ -174,6 +175,9 @@ public:
         std::vector<uint64_t> secondary_words;
         std::array<uint32_t, 64> initial_regs{};
         std::vector<uint32_t> fau_words;
+        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> ssbo_snapshots;
+        std::array<uint32_t, 3> wg_size{1, 1, 1};
+        std::array<uint32_t, 3> wg_count{1, 1, 1};
         uint8_t gpu_arch = 11;
         uint8_t stage = 0;
         uint8_t exec_path = 0;
@@ -212,6 +216,10 @@ private:
     std::array<uint32_t, CoverageMap::kModTableBytes> mod_freq_{};
     std::array<uint32_t, 1024> spv_freq_{};
     std::array<uint32_t, 16> struct_freq_{};
+    // Tracks per-byte SanCov edge frequency across the 64 KB edge bitmap (kEdgeBytes * 8 edges
+    // folded into kEdgeFreqBuckets buckets to keep O(1) scheduling memory overhead).
+    static constexpr size_t kEdgeFreqBuckets = 4096;
+    std::array<uint32_t, kEdgeFreqBuckets> edge_freq_{};
     uint64_t promotions_ = 0;
 };
 

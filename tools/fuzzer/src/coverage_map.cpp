@@ -86,6 +86,10 @@ void CoverageQueue::add_initial_seed(const FuzzCase &fc) {
     e.secondary_words = fc.secondary_words;
     e.initial_regs = fc.initial_regs;
     e.fau_words = fc.fau_words;
+    e.ssbo_snapshots.reserve(fc.ssbo_snapshots.size());
+    for (const auto &sb : fc.ssbo_snapshots) e.ssbo_snapshots.emplace_back(sb.guest_va, sb.data);
+    e.wg_size = fc.wg_size;
+    e.wg_count = fc.wg_count;
     e.gpu_arch = fc.gpu_arch;
     e.stage = static_cast<uint8_t>(fc.stage);
     e.exec_path = static_cast<uint8_t>(fc.exec_path);
@@ -124,6 +128,12 @@ bool CoverageQueue::record_result(const FuzzCase &fc, const CoverageMap &cov) {
             ++struct_freq_[b];
         }
     }
+    for (size_t i = 0; i < CoverageMap::kEdgeBytes; ++i) {
+        uint8_t bits = cov.edge_bits[i];
+        if (bits != 0u) {
+            edge_freq_[i & (kEdgeFreqBuckets - 1u)] += static_cast<uint32_t>(__builtin_popcount(bits));
+        }
+    }
 
     const bool novel = global_cov_.merge(cov);
     if (!novel) {
@@ -135,6 +145,10 @@ bool CoverageQueue::record_result(const FuzzCase &fc, const CoverageMap &cov) {
     e.secondary_words = fc.secondary_words;
     e.initial_regs = fc.initial_regs;
     e.fau_words = fc.fau_words;
+    e.ssbo_snapshots.reserve(fc.ssbo_snapshots.size());
+    for (const auto &sb : fc.ssbo_snapshots) e.ssbo_snapshots.emplace_back(sb.guest_va, sb.data);
+    e.wg_size = fc.wg_size;
+    e.wg_count = fc.wg_count;
     e.gpu_arch = fc.gpu_arch;
     e.stage = static_cast<uint8_t>(fc.stage);
     e.exec_path = static_cast<uint8_t>(fc.exec_path);
@@ -143,7 +157,8 @@ bool CoverageQueue::record_result(const FuzzCase &fc, const CoverageMap &cov) {
     e.base_score = 1.5 + 0.15 * static_cast<double>(cov.spec_count()) +
                    0.05 * static_cast<double>(cov.mod_bucket_count()) +
                    0.05 * static_cast<double>(cov.spv_op_count()) +
-                   0.30 * static_cast<double>(cov.structurizer_path_count());
+                   0.30 * static_cast<double>(cov.structurizer_path_count()) +
+                   0.08 * static_cast<double>(cov.edge_count());
     entries_.push_back(std::move(e));
     ++promotions_;
     return true;
@@ -169,6 +184,12 @@ double CoverageQueue::compute_entry_energy(const QueueEntry &e) const noexcept {
     for (uint32_t b = 0; b < 16u; ++b) {
         if ((e.cov.structurizer_flags >> b) & 1u) {
             rarity += 3.0 / static_cast<double>(1u + struct_freq_[b]);
+        }
+    }
+    for (size_t i = 0; i < CoverageMap::kEdgeBytes; ++i) {
+        if (e.cov.edge_bits[i] != 0u) {
+            const uint32_t freq = edge_freq_[i & (kEdgeFreqBuckets - 1u)];
+            rarity += 1.5 / static_cast<double>(1u + freq);
         }
     }
     const double unvisited_bonus = (e.times_selected == 0u) ? 2.5 : 1.0;
@@ -227,6 +248,13 @@ FuzzCase CoverageQueue::materialize_case(size_t idx, uint64_t seed_id, bool vali
     fc.secondary_words = e.secondary_words;
     fc.initial_regs = e.initial_regs;
     fc.fau_words = e.fau_words;
+    fc.ssbo_snapshots.reserve(e.ssbo_snapshots.size());
+    for (const auto &sb : e.ssbo_snapshots) {
+        SsboSnapshot snap; snap.guest_va = sb.first; snap.data = sb.second;
+        fc.ssbo_snapshots.push_back(std::move(snap));
+    }
+    fc.wg_size = e.wg_size;
+    fc.wg_count = e.wg_count;
     return fc;
 }
 

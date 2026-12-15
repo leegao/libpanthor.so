@@ -554,6 +554,68 @@ OpFunctionEnd
 """
 
 
+def gen_frag_mrt4(idx: int) -> str:
+    """Fragment shader with 4 MRT color outputs (Locations 0..3) + gl_FragDepth."""
+    depth_bias = 0.08 + 0.04 * (idx % 9)
+    scale0 = 0.25 + 0.1 * (idx % 6)
+    scale1 = 0.35 + 0.08 * ((idx + 2) % 5)
+    return f"""OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %in0 %in1 %out0 %out1 %out2 %out3 %out_depth
+OpExecutionMode %main OriginUpperLeft
+OpExecutionMode %main DepthReplacing
+OpDecorate %in0 Location 0
+OpDecorate %in1 Location 1
+OpDecorate %out0 Location 0
+OpDecorate %out1 Location 1
+OpDecorate %out2 Location 2
+OpDecorate %out3 Location 3
+OpDecorate %out_depth BuiltIn FragDepth
+%void = OpTypeVoid
+%fn_t = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v4 = OpTypeVector %f32 4
+%p_in = OpTypePointer Input %v4
+%p_out_v4 = OpTypePointer Output %v4
+%p_out_f = OpTypePointer Output %f32
+%f_bias = OpConstant %f32 {depth_bias}
+%f_sc0 = OpConstant %f32 {scale0}
+%f_sc1 = OpConstant %f32 {scale1}
+%f_half = OpConstant %f32 0.5
+%f_one = OpConstant %f32 1.0
+%v_sc0 = OpConstantComposite %v4 %f_sc0 %f_sc0 %f_sc0 %f_one
+%v_sc1 = OpConstantComposite %v4 %f_sc1 %f_sc1 %f_sc1 %f_one
+%in0 = OpVariable %p_in Input
+%in1 = OpVariable %p_in Input
+%out0 = OpVariable %p_out_v4 Output
+%out1 = OpVariable %p_out_v4 Output
+%out2 = OpVariable %p_out_v4 Output
+%out3 = OpVariable %p_out_v4 Output
+%out_depth = OpVariable %p_out_f Output
+%main = OpFunction %void None %fn_t
+%entry = OpLabel
+%c0 = OpLoad %v4 %in0
+%c1 = OpLoad %v4 %in1
+%sum = OpFAdd %v4 %c0 %c1
+%diff = OpFSub %v4 %c0 %c1
+%prod = OpFMul %v4 %c0 %c1
+%rt0 = OpFMul %v4 %sum %v_sc0
+%rt1 = OpFMul %v4 %diff %v_sc1
+%rt2 = OpFAdd %v4 %prod %v_sc0
+%rt3 = OpFSub %v4 %sum %prod
+%r = OpCompositeExtract %f32 %c0 0
+%d0 = OpFMul %f32 %r %f_half
+%d1 = OpFAdd %f32 %d0 %f_bias
+OpStore %out0 %rt0
+OpStore %out1 %rt1
+OpStore %out2 %rt2
+OpStore %out3 %rt3
+OpStore %out_depth %d1
+OpReturn
+OpFunctionEnd
+"""
+
+
 def gen_irreducible_cfg(idx: int) -> str:
     """State-machine switch-inside-loop CFG stressing structurizer & loop latches."""
     max_steps = 5 + (idx % 7)
@@ -637,17 +699,18 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     families = [
-        ("switch_cfg", 40, "compute", "vulkan1.1", gen_switch_cfg),
-        ("reg_spill", 40, "compute", "vulkan1.1", gen_reg_spill),
-        ("mixed_arith", 40, "compute", "vulkan1.1", gen_mixed_arith),
-        ("ssbo_chase", 30, "compute", "vulkan1.1", gen_ssbo_chase),
-        ("divergent_loop", 30, "compute", "vulkan1.1", gen_divergent_loop),
-        ("frag_discard", 30, "fragment", "vulkan1.1", gen_frag_discard),
-        ("narrow_wide", 15, "compute", "vulkan1.1", gen_narrow_wide),
-        ("bda_pointers", 10, "compute", "vulkan1.2", gen_bda_pointers),
-        ("subgroup_ballot", 10, "compute", "vulkan1.1", gen_subgroup_ballot),
-        ("frag_mrt_depth", 10, "fragment", "vulkan1.1", gen_frag_mrt_depth),
-        ("irreducible_cfg", 10, "compute", "vulkan1.1", gen_irreducible_cfg),
+        ("switch_cfg", 60, "compute", "vulkan1.1", gen_switch_cfg),
+        ("reg_spill", 60, "compute", "vulkan1.1", gen_reg_spill),
+        ("mixed_arith", 60, "compute", "vulkan1.1", gen_mixed_arith),
+        ("ssbo_chase", 50, "compute", "vulkan1.1", gen_ssbo_chase),
+        ("divergent_loop", 50, "compute", "vulkan1.1", gen_divergent_loop),
+        ("frag_discard", 45, "fragment", "vulkan1.1", gen_frag_discard),
+        ("narrow_wide", 35, "compute", "vulkan1.1", gen_narrow_wide),
+        ("bda_pointers", 30, "compute", "vulkan1.2", gen_bda_pointers),
+        ("subgroup_ballot", 30, "compute", "vulkan1.1", gen_subgroup_ballot),
+        ("frag_mrt_depth", 25, "fragment", "vulkan1.1", gen_frag_mrt_depth),
+        ("frag_mrt4", 25, "fragment", "vulkan1.1", gen_frag_mrt4),
+        ("irreducible_cfg", 30, "compute", "vulkan1.1", gen_irreducible_cfg),
     ]
 
     manifest = []
@@ -692,7 +755,7 @@ def main() -> int:
 
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Generated {len(manifest)} validated stress shaders in {out_dir} (failed={failed})")
-    return 0 if failed == 0 and len(manifest) >= 260 else 1
+    return 0 if failed == 0 and len(manifest) >= 500 else 1
 
 
 if __name__ == "__main__":

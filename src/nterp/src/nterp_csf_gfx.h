@@ -83,4 +83,10 @@ void nterp_fuzz_tap_dump_shader(const char *stage,
                                 const uint32_t *fau_words,
                                 uint32_t fau_count) noexcept;
 
+void nterp_fuzz_tap_dump_graphics_pair(uint8_t gpu_arch,
+                                       const uint8_t *vs_code,
+                                       size_t vs_bytes,
+                                       const uint8_t *fs_code,
+                                       size_t fs_bytes) noexcept;
+
 } // namespace nterp

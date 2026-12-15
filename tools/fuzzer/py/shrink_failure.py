@@ -148,6 +148,33 @@ def run_spv_shrink(args: argparse.Namespace, repo_root: Path, fuzzer: Path) -> i
             env_exports.append(f'export {k}="{v}"')
     env_block = "\n".join(env_exports)
 
+    is_graphics = (args.stage == "graphics")
+    if is_graphics and (args.vs is None or not args.vs.is_file()):
+        sys.stderr.write(f"Graphics shrink requires --vs=<vert.spv> (got: {args.vs})\n")
+        return 2
+    vs_copy: Optional[Path] = None
+    if is_graphics and args.vs is not None:
+        vs_copy = out_dir / "vertex.spv"
+        shutil.copy2(args.vs, vs_copy)
+
+    ubo_flag = " --ubo-tex" if (is_graphics and args.ubo_tex) else ""
+    if is_graphics and vs_copy is not None:
+        fuzzer_inv_interesting = (
+            f'"{fuzzer}" --mode=spv-e2e --stage=graphics --spv="{vs_copy}" --fs="$SPV"{ubo_flag} '
+            f'--icd="{args.icd}" --timeout-ms={args.timeout_ms}'
+        )
+        fuzzer_inv_repro = (
+            f'"{fuzzer}" --mode=spv-e2e --stage=graphics --spv="{vs_copy}" --fs="{out_dir / "reduced.spv"}"{ubo_flag} '
+            f'--icd="{args.icd}" --timeout-ms={args.timeout_ms}'
+        )
+    else:
+        fuzzer_inv_interesting = (
+            f'"{fuzzer}" --mode=spv-e2e --spv="$SPV" --icd="{args.icd}" --timeout-ms={args.timeout_ms}'
+        )
+        fuzzer_inv_repro = (
+            f'"{fuzzer}" --mode=spv-e2e --spv="{out_dir / "reduced.spv"}" --icd="{args.icd}" --timeout-ms={args.timeout_ms}'
+        )
+
     interesting = out_dir / "interesting.sh"
     interesting.write_text(
         f"""#!/usr/bin/env bash
@@ -155,7 +182,7 @@ set -euo pipefail
 SPV="$1"
 {env_block}
 "{spirv_val}" --target-env vulkan1.1 "$SPV" >/dev/null 2>&1 || exit 1
-OUT=$("{fuzzer}" --mode=spv-e2e --spv="$SPV" --icd="{args.icd}" --timeout-ms={args.timeout_ms} 2>&1 || true)
+OUT=$({fuzzer_inv_interesting} 2>&1 || true)
 echo "$OUT" | grep -q "verdict={args.verdict}"
 """,
         encoding="utf-8",
@@ -198,7 +225,7 @@ echo "$OUT" | grep -q "verdict={args.verdict}"
         f"""#!/usr/bin/env bash
 set -euo pipefail
 {env_block}
-"{fuzzer}" --mode=spv-e2e --spv="{reduced_spv}" --icd="{args.icd}" --timeout-ms={args.timeout_ms}
+{fuzzer_inv_repro}
 """,
         encoding="utf-8",
     )
@@ -216,7 +243,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Shrink a failing SPIR-V or Valhall shader")
     parser.add_argument("--mode", choices=["spv", "valhall"], default="spv",
                         help="Shrinking mode: spv (spirv-reduce) or valhall (ddmin)")
-    parser.add_argument("--spv", type=Path, default=None, help="Input failing .spv file (--mode=spv)")
+    parser.add_argument("--spv", type=Path, default=None, help="Input failing .spv file (--mode=spv; fragment shader when --stage=graphics)")
+    parser.add_argument("--vs", type=Path, default=None, help="Paired vertex shader .spv when --mode=spv --stage=graphics")
+    parser.add_argument("--ubo-tex", action="store_true", help="Pass --ubo-tex when --mode=spv --stage=graphics")
     parser.add_argument("--bin", type=Path, default=None, help="Input failing Valhall .bin file (--mode=valhall)")
     parser.add_argument("--state", type=Path, default=None, help="Optional initial register state .bin (--mode=valhall)")
     parser.add_argument("--arch", type=int, default=11, help="Valhall arch 9..14 (--mode=valhall)")

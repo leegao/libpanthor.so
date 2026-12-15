@@ -2,8 +2,10 @@
 #include "fuzzer/isa_synthesizer.h"
 #include "fuzzer/oracle_runner.h"
 #include "fuzzer/oracle_spv_e2e.h"
+#include "fuzzer/triage.h"
 #include "fuzzer/valhall_mutator.h"
 #include "fuzzer/worker_ipc.h"
+#include "nterp/nterp.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -122,6 +124,132 @@ int main() {
     SpvE2eResult r_ddk = e2e.run_compute(spv_out, GuestIcd::DdkR54p3);
     CHECK(r_ddk.verdict == E2eVerdict::Match);
     std::printf("[PASS] Lane C Dual-ICD E2E (compute_01): PanVK=MATCH, DDK_r54p3=MATCH\n");
+
+    // 4. Phase 1.1: A3 BDA guard-page fault differential check (0x0000DEAD0000ULL).
+    {
+        auto encode_op = [](nterp::NterpOpcode op, uint8_t dst, uint8_t s0, uint8_t s1,
+                            uint32_t imm32, uint8_t flow) -> uint64_t {
+            const nterp::NterpOpMeta &m = nterp::kNterpOpMeta[op];
+            uint64_t raw = (m.value | m.reserved_one) & ~m.reserved_zero;
+            for (uint8_t r = 0; r < m.restrict_count; ++r) {
+                const auto &rr = nterp::kNterpRestrictRules[m.restrict_start + r];
+                uint32_t legal = static_cast<uint32_t>(__builtin_ctzll(rr.allowed_mask));
+                uint64_t fmask = (1ULL << rr.width) - 1ULL;
+                raw = (raw & ~(fmask << rr.pos)) | ((static_cast<uint64_t>(legal) & fmask) << rr.pos);
+            }
+            uint8_t dpos = (m.dst_w > 0 && m.dst_pos < 64u) ? m.dst_pos : 40u;
+            uint8_t dw = (m.dst_w > 0 && m.dst_pos < 64u) ? m.dst_w : 6u;
+            uint64_t dmask = (1ULL << dw) - 1ULL;
+            raw = (raw & ~(dmask << dpos)) | ((static_cast<uint64_t>(dst) & dmask) << dpos);
+            if (m.num_srcs >= 1u && m.src_pos[0] < 64u) {
+                raw = (raw & ~(0xFFULL << m.src_pos[0])) | (static_cast<uint64_t>(s0) << m.src_pos[0]);
+            }
+            if (m.num_srcs >= 2u && m.src_pos[1] < 64u) {
+                raw = (raw & ~(0xFFULL << m.src_pos[1])) | (static_cast<uint64_t>(s1) << m.src_pos[1]);
+            }
+            if (m.imm_w > 0 && m.imm_pos < 64u) {
+                uint64_t mask = (m.imm_w == 64u) ? ~0ULL : ((1ULL << m.imm_w) - 1ULL);
+                raw = (raw & ~(mask << m.imm_pos)) | ((static_cast<uint64_t>(imm32) & mask) << m.imm_pos);
+            }
+            if (m.flow_pos < 64u) {
+                raw = (raw & ~(0xFULL << m.flow_pos)) | ((static_cast<uint64_t>(flow) & 0xFULL) << m.flow_pos);
+            }
+            return ((raw & ~m.mask) | m.value | m.reserved_one) & ~m.reserved_zero;
+        };
+
+        FuzzCase fault_fc{};
+        fault_fc.seed_id = 9001ULL;
+        fault_fc.lane = FuzzLane::LaneA_IsaSynth;
+        fault_fc.gpu_arch = 11u;
+        fault_fc.stage = ShaderStage::Compute;
+        fault_fc.exec_path = V2sExecPath::VulkendCompute;
+        fault_fc.execute_lockstep = true;
+        fault_fc.validate_spirv = true;
+        fault_fc.wg_size = {1u, 1u, 1u};
+        fault_fc.wg_count = {1u, 1u, 1u};
+        // FAU u0:u1 = unmapped guard-page VA 0x0000DEAD0000ULL.
+        fault_fc.fau_words = {0xDEAD0000u, 0x00000000u, 0x00040000u, 0x00000000u};
+        fault_fc.valhall_words = {
+            encode_op(nterp::NTERP_OP_MOV_i32, 4, 0x80u | 0u, 0, 0, 0),
+            encode_op(nterp::NTERP_OP_MOV_i32, 5, 0x80u | 1u, 0, 0, 0),
+            encode_op(nterp::NTERP_OP_LOAD_i32, 10, 4, 0, 0, 0),
+            encode_op(nterp::NTERP_OP_MOV_i32, 6, 0x80u | 2u, 0, 0, 0),
+            encode_op(nterp::NTERP_OP_MOV_i32, 7, 0x80u | 3u, 0, 0, 0),
+            encode_op(nterp::NTERP_OP_STORE_i32, 10, 6, 0, 0, 15),
+        };
+
+        OracleNterp nterp_oracle;
+        OracleV2s v2s_oracle;
+        std::string oerr;
+        CHECK(v2s_oracle.init(oerr));
+        OracleResult fres = v2s_oracle.run_case(fault_fc, nterp_oracle);
+        if (fres.status != OracleStatus::Ok ||
+            fres.detail.find("BDA fault matched") == std::string::npos ||
+            fres.detail.find("0x0000dead0000") == std::string::npos) {
+            std::fprintf(stderr, "Guard-page BDA fault diff check failed: status=%s detail=%s\n",
+                         oracle_status_name(fres.status), fres.detail.c_str());
+            return 1;
+        }
+        std::printf("[PASS] A3 BDA guard-page fault differential check: %s\n", fres.detail.c_str());
+
+        // 5. Phase 1.2: A5 paired VS + FS + Blend + Depth non-clear pixel verification.
+        for (uint64_t variant = 0; variant < 3u; ++variant) {
+            FuzzCase gfx_fc = synthesize_isa_case(IsaProfile::A5_GraphicsStage,
+                                                  variant * 3u, rng, 11u, true, true);
+            CHECK(gfx_fc.exec_path == V2sExecPath::VulkendGraphics);
+            OracleResult gres = v2s_oracle.run_case(gfx_fc, nterp_oracle);
+            if (gres.status != OracleStatus::Ok ||
+                gres.detail.find("modified_pixels=256") == std::string::npos) {
+                std::fprintf(stderr, "A5 graphics lockstep variant %llu failed: status=%s detail=%s\n",
+                             static_cast<unsigned long long>(variant),
+                             oracle_status_name(gres.status), gres.detail.c_str());
+                return 1;
+            }
+            std::printf("[PASS] A5 graphics lockstep variant %llu: %s\n",
+                        static_cast<unsigned long long>(variant), gres.detail.c_str());
+        }
+    }
+
+    // 6. Phase 3.1: Lane C normalized failure-signature bucketing.
+    {
+        TriageStore ts("", "panthor_fuzzer", 64);
+        CHECK(ts.record_spv_e2e("a.spv", "fs.spv", "panvk", "V2S_BUG", true,
+                                "V2S_BUG (Direct == Nterp != V2S): panvk pixel[0].R (byte[0]): direct=0x11 v2s=0x22 nterp=0x11"));
+        // Same failure class with different hex bytes/offsets must deduplicate into bucket 1.
+        CHECK(!ts.record_spv_e2e("b.spv", "fs.spv", "panvk", "V2S_BUG", true,
+                                 "V2S_BUG (Direct == Nterp != V2S): panvk pixel[42].R (byte[168]): direct=0xaa v2s=0xbb nterp=0xaa"));
+        // Different channel / failure class must open a distinct bucket.
+        CHECK(ts.record_spv_e2e("c.spv", "fs.spv", "panvk", "V2S_BUG", true,
+                                "V2S_BUG (Direct == Nterp != V2S): panvk pixel[0].G (byte[1]): direct=0x11 v2s=0x22 nterp=0x11"));
+        CHECK(ts.unique_buckets() == 2u);
+        std::printf("[PASS] Lane C normalized triage bucketing: 3 failures -> %zu unique buckets\n",
+                    ts.unique_buckets());
+    }
+
+    // 7. Phase 3.2: CoverageQueue SanCov edge rarity weighting.
+    {
+        CoverageQueue q;
+        FuzzCase c_common{}, c_rare{};
+        c_common.gpu_arch = 11u;
+        c_rare.gpu_arch = 11u;
+        CoverageMap cov_common{}, cov_rare{};
+        cov_common.edge_bits[0] = 0x01u;
+        cov_rare.edge_bits[10] = 0x01u;
+        CHECK(q.record_result(c_common, cov_common));
+        // Flood the common edge so its global frequency is high.
+        for (int k = 0; k < 50; ++k) {
+            q.record_result(c_common, cov_common);
+        }
+        CHECK(q.record_result(c_rare, cov_rare));
+        std::mt19937_64 rrng(42);
+        size_t rare_picks = 0;
+        for (int k = 0; k < 40; ++k) {
+            if (q.select_seed(rrng) == 1u) ++rare_picks;
+        }
+        CHECK(rare_picks > 15u);
+        std::printf("[PASS] CoverageQueue SanCov edge rarity scheduling: rare_picks=%zu/40\n",
+                    rare_picks);
+    }
 
     return 0;
 }

@@ -79,12 +79,42 @@ def parse_nvh2(path: Path):
     return entries
 
 
-def extract_dw_presence(entries: list) -> dict[int, set[int]]:
-    """Extracts observed 2-bit dest_width (bits [47:46]) per covered spec_id.
+def load_exact_spec_dw(fuzzer_bin: Path, corpus_path: Path) -> tuple[dict[int, set[int]], dict[int, list[int]], dict[int, int]]:
+    """Queries panthor_fuzzer --mode=dump-spec-dw for exact per-instruction (spec_id, dw) counts."""
+    spec_dws: dict[int, set[int]] = {}
+    spec_dw_counts: dict[int, list[int]] = {}
+    spec_dw_width: dict[int, int] = {}
+    if not fuzzer_bin.is_file():
+        return spec_dws, spec_dw_counts, spec_dw_width
+    r = subprocess.run(
+        [str(fuzzer_bin), "--mode=dump-spec-dw", f"--corpus={corpus_path}"],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        return spec_dws, spec_dw_counts, spec_dw_width
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 6 and parts[0].isdigit():
+            sid = int(parts[0])
+            dw_w = int(parts[1])
+            cnts = [int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5])]
+            spec_dw_width[sid] = dw_w
+            spec_dw_counts[sid] = cnts
+            spec_dws[sid] = {d for d, c in enumerate(cnts) if c > 0}
+    return spec_dws, spec_dw_counts, spec_dw_width
 
-    For each shader, records which dw values (0..3) appear in its instruction
-    stream alongside the specs active in that shader's bitmap.
+
+def extract_dw_presence(entries: list, fuzzer_bin: Path | None = None, corpus_path: Path | None = None) -> dict[int, set[int]]:
+    """Extracts observed per-instruction dest_width values per covered spec_id.
+
+    Prefers exact nterp_decode + kNterpOpMeta[spec_id].dest_width_pos via
+    panthor_fuzzer --mode=dump-spec-dw; falls back to bitmap scan only if the
+    fuzzer binary is unavailable.
     """
+    if fuzzer_bin is not None and corpus_path is not None:
+        exact_dws, _, _ = load_exact_spec_dw(fuzzer_bin, corpus_path)
+        if exact_dws:
+            return exact_dws
     spec_dws: dict[int, set[int]] = {}
     for e in entries:
         raw = e["valhall_raw"]
@@ -160,8 +190,10 @@ def main() -> int:
     parser.add_argument("--html-out", default="", help="Optional static HTML 639-spec heatmap path")
     args = parser.parse_args()
 
-    spec_names = load_spec_names(Path(args.fuzzer))
-    entries = parse_nvh2(Path(args.corpus))
+    fuzzer_bin = Path(args.fuzzer)
+    corpus_path = Path(args.corpus)
+    spec_names = load_spec_names(fuzzer_bin)
+    entries = parse_nvh2(corpus_path)
 
     spec_hits = Counter()
     by_compiler = Counter()
@@ -177,7 +209,7 @@ def main() -> int:
             if (bm[spec_id >> 3] >> (spec_id & 7)) & 1:
                 spec_hits[spec_id] += 1
 
-    spec_dws = extract_dw_presence(entries)
+    spec_dws = extract_dw_presence(entries, fuzzer_bin=fuzzer_bin, corpus_path=corpus_path)
     zero_hit_spec_dw = []
     for sid in range(639):
         seen_dw = spec_dws.get(sid, set())

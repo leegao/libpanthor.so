@@ -613,7 +613,7 @@ FuzzCase synth_a3_mem_bda_atomic(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
     fc.exec_path = V2sExecPath::VulkendCompute;
     fc.validate_spirv = validate_spirv;
     fc.execute_lockstep = execute_lockstep;
-    fc.wg_size = {4u, 2u, 1u};
+    fc.wg_size = {1u, 1u, 1u};
     fc.wg_count = {1u, 1u, 1u};
 
     // 4-page sparse 48-bit guest VA table; 0x0000DEAD0000ULL is intentionally unmapped (guard page).
@@ -685,20 +685,48 @@ FuzzCase synth_a3_mem_bda_atomic(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
             fc.valhall_words.push_back(kNopEnd);
         }
     } else {
+        // Initialize r0:r1..r6:r7 from FAU u0..u7 (or guard VA u8:u9) so both
+        // valhall2spirv and src/nterp see identical 48-bit guest pointers.
+        const bool use_guard = ((seed_id % 5u) == 3u);
+        const uint8_t fau_lo = use_guard ? 0x88u : 0x80u;
+        const uint8_t fau_hi = use_guard ? 0x89u : 0x81u;
+        fc.valhall_words.push_back(enc_mov_i32(0, fau_lo, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(1, fau_hi, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(2, 0x82u, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(3, 0x83u, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(4, 0x84u, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(5, 0x85u, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(6, 0x86u, 0u));
+        fc.valhall_words.push_back(enc_mov_i32(7, 0x87u, 0u));
+
         static const std::vector<std::string> kMemSpecs = {
             "LOAD.i32", "STORE.i32", "ATOM.i32", "ATOM1.i32", "ATOM_RETURN.i32",
-            "LD_BUFFER.i32", "BARRIER",
+            "BARRIER",
         };
         const auto specs = find_specs_matching(kMemSpecs, gpu_arch);
-        const std::vector<uint8_t> regs = {0, 1, 2, 3, 4, 5, 6, 7};
-        const uint32_t num_insns = 2u + static_cast<uint32_t>(rng() % 4u);
+        // Restrict base pointer source registers to even 64-bit pairs {0, 2, 4, 6}
+        // and clear large signed offsets so accesses stay within mapped pages (or
+        // cleanly hit the unmapped guard page when use_guard is true).
+        const std::vector<uint8_t> ptr_regs = {0, 2, 4, 6};
+        const uint32_t num_insns = 2u + static_cast<uint32_t>(rng() % 3u);
         for (uint32_t i = 0; i < num_insns; ++i) {
             uint64_t w = 0;
             uint8_t a = gpu_arch;
-            if (!specs.empty() &&
-                synth_spec_word(specs[rng() % specs.size()], a, static_cast<uint8_t>(rng() % 8u),
-                                regs, rng, 0u, false, w)) {
-                fc.valhall_words.push_back(w);
+            if (!specs.empty()) {
+                const uint32_t sp = specs[rng() % specs.size()];
+                if (synth_spec_word(sp, a, static_cast<uint8_t>(8u + (rng() % 4u)),
+                                    ptr_regs, rng, 0u, false, w)) {
+                    const auto &mm = nterp::kNterpOpMeta[sp];
+                    if (mm.imm_pos != 255u && mm.imm_w > 0u && mm.imm_w < 64u) {
+                        const uint64_t im = ((1ULL << mm.imm_w) - 1ULL) << mm.imm_pos;
+                        if (((mm.mask | mm.reserved_one | mm.reserved_zero) & im) == 0ULL) {
+                            w &= ~im;
+                            const uint64_t small_off = (static_cast<uint64_t>(rng() % 8u) * 4u) << mm.imm_pos;
+                            w |= (small_off & im);
+                        }
+                    }
+                    fc.valhall_words.push_back(w);
+                }
             }
         }
         fc.valhall_words.push_back(kNopEnd);
@@ -762,45 +790,78 @@ FuzzCase synth_a5_graphics_stage(uint64_t seed_id, std::mt19937_64 &rng, uint8_t
     fc.compare_mode = CompareMode::ExactBits;
     fc.validate_spirv = validate_spirv;
 
+    auto enc_v11_ld_attr_imm_v4 = [](uint8_t sr_reg, uint32_t attr_idx, uint8_t flow) -> uint64_t {
+        return (static_cast<uint64_t>(flow & 0xFu) << 59) |
+               (6ULL << 52) | (6ULL << 48) | (2ULL << 46) |
+               (static_cast<uint64_t>(sr_reg & 0x3Fu) << 40) |
+               (4ULL << 33) | (3ULL << 28) | (2ULL << 24) |
+               (static_cast<uint64_t>(attr_idx & 0xFu) << 20) |
+               (0xC0ULL << 8) | 0xC0ULL;
+    };
+    auto enc_v11_tile_op = [](bool is_st, uint8_t sr_reg, uint8_t src2_cvt, uint8_t flow) -> uint64_t {
+        const uint64_t op1 = is_st ? 9ULL : 8ULL;
+        const uint64_t sr_ctl = is_st ? 1ULL : 2ULL;
+        return (static_cast<uint64_t>(flow & 0xFu) << 59) |
+               (7ULL << 52) | (op1 << 48) | (sr_ctl << 46) |
+               (static_cast<uint64_t>(sr_reg & 0x3Fu) << 40) |
+               (4ULL << 33) | (3ULL << 28) | (2ULL << 24) |
+               (static_cast<uint64_t>(src2_cvt) << 16) |
+               (0xC0ULL << 8) | 0xC0ULL;
+    };
+    auto enc_v11_fadd_f32 = [](uint8_t dst, uint8_t s0, uint8_t s1, uint8_t flow) -> uint64_t {
+        return (static_cast<uint64_t>(flow & 0xFu) << 59) |
+               (10ULL << 52) | (4ULL << 48) | (3ULL << 46) |
+               (static_cast<uint64_t>(dst & 0x3Fu) << 40) |
+               (static_cast<uint64_t>(s1) << 8) | static_cast<uint64_t>(s0);
+    };
+
     const uint32_t sub = static_cast<uint32_t>(seed_id % 3u);
     if (sub == 0u && execute_lockstep) {
-        // Paired VS + FS executed via libvulkend vulkend_exec_graphics() lockstep diff.
+        // Paired VS + FS (+ optional programmable BLEND / depth attachment) executed
+        // via libvulkend vulkend_exec_graphics() lockstep diff.
         fc.stage = ShaderStage::Vertex;
         fc.exec_path = V2sExecPath::VulkendGraphics;
         fc.execute_lockstep = true;
 
-        // Minimal valid position VS: passthrough / FAU-driven ALU + FLOW_END.
+        static constexpr uint32_t kColorDeltas[4] = {
+            0x3E800000u,  // 0.25f
+            0x3E000000u,  // 0.125f
+            0x3EC00000u,  // 0.375f
+            0x3F000000u,  // 0.50f
+        };
         fc.fau_words = {
-            0x3F800000u,  // 1.0f
+            0x00000000u,  // RT0 conversion descriptor (0 << 4)
+            kColorDeltas[rng() % 4u],
             0x3F000000u,  // 0.5f
-            0x00000000u,  // 0.0f
             0x3F800000u,  // 1.0f
         };
-        const auto vs_specs = find_specs_matching({"FADD.f32", "FMUL.f32", "MOV.i32"}, gpu_arch);
-        const std::vector<uint8_t> regs = {0, 1, 2, 3};
-        for (uint32_t i = 0; i < 2u; ++i) {
-            uint64_t w = 0;
-            uint8_t a = gpu_arch;
-            if (!vs_specs.empty() &&
-                synth_spec_word(vs_specs[rng() % vs_specs.size()], a,
-                                static_cast<uint8_t>(rng() % 4u), regs, rng, 0u, false, w)) {
-                fc.valhall_words.push_back(w);
-            }
-        }
-        fc.valhall_words.push_back(kNopEnd);
 
-        // Paired FS: blend/tile or constant color write + FLOW_END.
-        const auto fs_specs = find_specs_matching({"FADD.f32", "FMUL.f32", "BLEND", "ATEST"}, gpu_arch);
-        for (uint32_t i = 0; i < 2u; ++i) {
-            uint64_t w = 0;
-            uint8_t a = gpu_arch;
-            if (!fs_specs.empty() &&
-                synth_spec_word(fs_specs[rng() % fs_specs.size()], a,
-                                static_cast<uint8_t>(rng() % 4u), regs, rng, 0u, false, w)) {
-                fc.secondary_words.push_back(w);
-            }
+        // Valid non-degenerate fullscreen triangle VS:
+        //   attr 0 -> r0..r3 (clip-space gl_Position covering the 16x16 RT)
+        //   attr 1 -> r4..r7 (per-vertex varying payload)
+        fc.valhall_words.push_back(enc_v11_ld_attr_imm_v4(0u, 0u, 0u));
+        fc.valhall_words.push_back(enc_v11_ld_attr_imm_v4(4u, 1u, 15u));
+
+        const uint32_t gfx_variant = static_cast<uint32_t>((seed_id / 3u) % 3u);
+        const uint8_t ch = static_cast<uint8_t>(rng() % 3u);
+        if (gfx_variant == 0u) {
+            // Live fullscreen color tile RMW: LD_TILE r0..r3 -> FADD.f32 r[ch], u1 -> ST_TILE r0..r3.
+            fc.secondary_words.push_back(enc_v11_tile_op(false, 0u, 0x80u, 0u));
+            fc.secondary_words.push_back(enc_v11_fadd_f32(ch, ch, 0x81u, 0u));
+            fc.secondary_words.push_back(enc_v11_tile_op(true, 0u, 0x80u, 15u));
+        } else if (gfx_variant == 1u) {
+            // Paired FS + chained programmable BLEND epilogue.
+            fc.secondary_words.push_back(enc_v11_tile_op(false, 0u, 0x80u, 0u));
+            fc.secondary_words.push_back(enc_v11_fadd_f32(ch, ch, 0x81u, 0u));
+            fc.secondary_words.push_back(enc_v11_tile_op(true, 0u, 0x80u, 15u));
+            fc.blend_words.push_back(kNopEnd);
+        } else {
+            // Paired FS with D32_SFLOAT depth attachment enabled + color tile write.
+            fc.enable_depth_attachment = true;
+            fc.secondary_words.push_back(enc_v11_tile_op(false, 0u, 0x80u, 0u));
+            fc.secondary_words.push_back(enc_v11_fadd_f32(ch, ch, 0x81u, 0u));
+            fc.secondary_words.push_back(enc_v11_tile_op(true, 0u, 0x80u, 15u));
         }
-        fc.secondary_words.push_back(kNopEnd);
         return fc;
     }
 

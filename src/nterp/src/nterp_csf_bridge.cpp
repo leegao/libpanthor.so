@@ -87,6 +87,48 @@ void nterp_fuzz_tap_dump_shader(const char *stage,
  * readable 4 KB guest pages referenced by 48-bit pointers in FAU) alongside the
  * shader binary when PANTHOR_FUZZ_TAP_DIR is set.
  */
+void nterp_fuzz_tap_dump_graphics_pair(uint8_t gpu_arch,
+                                       const uint8_t *vs_code,
+                                       size_t vs_bytes,
+                                       const uint8_t *fs_code,
+                                       size_t fs_bytes) noexcept {
+    static const char *tap_dir = []() -> const char * {
+        const char *env = std::getenv("PANTHOR_FUZZ_TAP_DIR");
+        return (env && env[0] != '\0') ? env : nullptr;
+    }();
+    if (!tap_dir || !vs_code || vs_bytes == 0u || (vs_bytes % 8u) != 0u ||
+        !fs_code || fs_bytes == 0u || (fs_bytes % 8u) != 0u) {
+        return;
+    }
+
+    const char *stage = "vertex";
+    uint64_t h = 14695981039346656037ULL;
+    for (const char *c = stage; *c; ++c) {
+        h ^= static_cast<uint8_t>(*c);
+        h *= 1099511628211ULL;
+    }
+    h ^= gpu_arch;
+    h *= 1099511628211ULL;
+    for (size_t i = 0; i < vs_bytes; ++i) {
+        h ^= vs_code[i];
+        h *= 1099511628211ULL;
+    }
+
+    char sec_path[550];
+    std::snprintf(sec_path, sizeof(sec_path), "%s/%s_a%u_%016llx.sec.bin",
+                  tap_dir, stage, static_cast<unsigned>(gpu_arch),
+                  static_cast<unsigned long long>(h));
+    int fd = ::open(sec_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return;
+    size_t written = 0;
+    while (written < fs_bytes) {
+        ssize_t n = ::write(fd, fs_code + written, fs_bytes - written);
+        if (n <= 0) break;
+        written += static_cast<size_t>(n);
+    }
+    ::close(fd);
+}
+
 void nterp_fuzz_tap_dump_compute_snapshot(uint8_t gpu_arch,
                                           const uint8_t *code,
                                           size_t code_bytes,
@@ -94,6 +136,8 @@ void nterp_fuzz_tap_dump_compute_snapshot(uint8_t gpu_arch,
                                           uint32_t fau_count,
                                           uint32_t lsx, uint32_t lsy, uint32_t lsz,
                                           uint32_t wgx, uint32_t wgy, uint32_t wgz,
+                                          uint64_t srt_va,
+                                          uint32_t srt_count,
                                           struct vulkend_mem *mem) noexcept {
     static const char *tap_dir = []() -> const char * {
         const char *env = std::getenv("PANTHOR_FUZZ_TAP_DIR");
@@ -132,24 +176,22 @@ void nterp_fuzz_tap_dump_compute_snapshot(uint8_t gpu_arch,
     std::fprintf(mf, "wg_size=%u,%u,%u\nwg_count=%u,%u,%u\n",
                  lsx, lsy, lsz, wgx, wgy, wgz);
 
-    if (mem && fau_words && fau_count >= 2u) {
+    if (mem) {
         uint64_t dumped_vas[4] = {};
         uint32_t dumped = 0u;
         uint8_t page_buf[4096];
-        for (uint32_t i = 0; i + 1u < fau_count && i < 64u && dumped < 4u; i += 2u) {
-            const uint64_t raw_va =
-                (static_cast<uint64_t>(fau_words[i + 1u]) << 32) | fau_words[i];
+
+        auto try_dump_va = [&](uint64_t raw_va) {
+            if (dumped >= 4u) return;
             const uint64_t va = raw_va & 0x0000FFFFFFFFFFFFULL;
-            if (va < 0x10000ULL || (va & 0x3ULL) != 0ULL) continue;
+            if (va < 0x10000ULL || va >= 0x0000FFFFFFFF0000ULL || (va & 0x3ULL) != 0ULL) return;
             const uint64_t page_va = va & ~0xFFFULL;
-            bool dup = false;
             for (uint32_t j = 0; j < dumped; ++j) {
-                if (dumped_vas[j] == page_va) { dup = true; break; }
+                if (dumped_vas[j] == page_va) return;
             }
-            if (dup) continue;
             if (!vulkend_mem_read(mem, 0u, page_va, page_buf, sizeof(page_buf),
                                   VULKEND_ACCESS_READ).ok) {
-                continue;
+                return;
             }
             char spath[560];
             std::snprintf(spath, sizeof(spath), "%s.ssbo%u.bin", base, dumped);
@@ -165,6 +207,64 @@ void nterp_fuzz_tap_dump_compute_snapshot(uint8_t gpu_arch,
                 std::fprintf(mf, "ssbo_va_%u=%016llx\n",
                              dumped, static_cast<unsigned long long>(page_va));
                 dumped_vas[dumped++] = page_va;
+            }
+        };
+
+        auto scan_desc_table = [&](uint64_t table_va, uint32_t scan_cnt) {
+            if (table_va < 0x10000ULL) return;
+            for (uint32_t d = 0; d < scan_cnt && dumped < 4u; ++d) {
+                uint32_t dw[4] = {};
+                if (!vulkend_mem_read(mem, 0u, table_va + static_cast<uint64_t>(d) * 16ULL,
+                                      dw, sizeof(dw), VULKEND_ACCESS_READ).ok) {
+                    break;
+                }
+                const uint32_t dtype = dw[0] & 0xFu;
+                // Valhall Buffer Descriptor (type 1 = buffer/attr, type 8 = storage/uniform buffer)
+                if ((dtype == 1u || dtype == 8u) && dw[1] > 0u) {
+                    const uint64_t buf_va = (static_cast<uint64_t>(dw[3]) << 32) | dw[2];
+                    try_dump_va(buf_va);
+                } else {
+                    // PanVK/DDK descriptor-set buffer entries often store {uint64_t va, uint32_t size}
+                    // directly in dw[0..1] (or dw[2..3]).
+                    const uint64_t va0 = (static_cast<uint64_t>(dw[1]) << 32) | dw[0];
+                    try_dump_va(va0);
+                    if (dumped < 4u) {
+                        const uint64_t va2 = (static_cast<uint64_t>(dw[3]) << 32) | dw[2];
+                        try_dump_va(va2);
+                    }
+                }
+            }
+        };
+
+        // 1. Primary path: walk Valhall Shader Resource Table (SRDT) buffer descriptors.
+        // Valhall resource table entries are 64-byte aligned (bits [47:6]) with count in [5:0].
+        const uint32_t ntables = (srt_va >= 0x10000ULL) ? std::min<uint32_t>(srt_count ? srt_count : 4u, 8u) : 0u;
+        for (uint32_t t = 0; t < ntables && dumped < 4u; ++t) {
+            uint64_t entry = 0;
+            if (!vulkend_mem_read(mem, 0u, srt_va + static_cast<uint64_t>(t) * 8ULL,
+                                  &entry, sizeof(entry), VULKEND_ACCESS_READ).ok) {
+                break;
+            }
+            const uint64_t table_va = entry & 0x0000FFFFFFFFFFC0ULL;
+            const uint32_t desc_cnt = std::min<uint32_t>(static_cast<uint32_t>(entry & 0x3Fu), 16u);
+            scan_desc_table(table_va, desc_cnt > 0u ? desc_cnt : 4u);
+        }
+
+        // 2. Secondary path: FAU 64-bit slots may carry either a Resource Table pointer
+        // ((table_va & ~0x3F) | count, used by PanVK/DDK push-descriptor UBOs/SSBOs)
+        // or a direct 48-bit buffer pointer (BDA / direct SSBO VA).
+        if (fau_words && fau_count >= 2u) {
+            for (uint32_t i = 0; i + 1u < fau_count && i < 64u && dumped < 4u; i += 2u) {
+                const uint64_t raw_va =
+                    (static_cast<uint64_t>(fau_words[i + 1u]) << 32) | fau_words[i];
+                const uint64_t tbl_va = raw_va & 0x0000FFFFFFFFFFC0ULL;
+                const uint32_t cnt = static_cast<uint32_t>(raw_va & 0x3Fu);
+                if (tbl_va >= 0x10000ULL && cnt > 0u && cnt <= 16u) {
+                    scan_desc_table(tbl_va, cnt);
+                }
+                if (dumped < 4u) {
+                    try_dump_va(raw_va);
+                }
             }
         }
     }
@@ -885,9 +985,12 @@ static int csf_vulkend_hook_cb(void * /*user*/,
      * rolled back via PANTHOR_EXEC_BACKEND=nterp; skip pathological >1M-thread stress shaders. */
     nterp::nterp_fuzz_tap_dump_shader("compute", 11u, code.data(), code.size(),
                                       fau_words, fau_word_count);
+    vulkend_mem_set_fault_cb(mem, nullptr, nullptr);
     nterp::nterp_fuzz_tap_dump_compute_snapshot(11u, code.data(), code.size(),
                                                 fau_words, fau_word_count,
-                                                lsx, lsy, lsz, wgx, wgy, wgz, mem);
+                                                lsx, lsy, lsz, wgx, wgy, wgz,
+                                                srt_va, srt_count, mem);
+    vulkend_mem_set_fault_cb(mem, csf_on_vulkend_fault, &mctx);
     const uint64_t max_threads = g_max_threads.load(std::memory_order_relaxed);
     constexpr uint64_t kMaxVulkendComputeThreads = 1048576ULL;
     uint64_t total_threads = static_cast<uint64_t>(wgx) * wgy * wgz * lsx * lsy * lsz;

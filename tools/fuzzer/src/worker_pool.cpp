@@ -17,6 +17,7 @@ namespace {
 
 constexpr size_t kMaxValhallWords = 4096;
 constexpr size_t kMaxSecondaryWords = 2048;
+constexpr size_t kMaxBlendWords = 256;
 constexpr size_t kMaxFauWords = 256;
 constexpr size_t kMaxSpvWords = 65536;
 constexpr size_t kMaxDetailLen = 512;
@@ -34,14 +35,17 @@ struct SharedIpcBuf {
     uint8_t inject_fault;
     uint8_t compare_mode;
     uint8_t exec_path;
+    uint8_t enable_depth_attachment;
     uint32_t wg_size[3];
     uint32_t wg_count[3];
     uint32_t word_count;
     uint32_t secondary_word_count;
+    uint32_t blend_word_count;
     uint32_t fau_count;
     uint32_t ssbo_count;
     uint64_t valhall_words[kMaxValhallWords];
     uint64_t secondary_words[kMaxSecondaryWords];
+    uint64_t blend_words[kMaxBlendWords];
     uint32_t initial_regs[64];
     uint32_t fau_words[kMaxFauWords];
     uint64_t ssbo_vas[kMaxSsbos];
@@ -136,6 +140,7 @@ void worker_loop(SharedIpcBuf *shm, int req_fd, int resp_fd, bool init_vulkan) {
         fc.inject_fault = static_cast<FaultInjection>(shm->inject_fault);
         fc.compare_mode = static_cast<CompareMode>(shm->compare_mode);
         fc.exec_path = static_cast<V2sExecPath>(shm->exec_path);
+        fc.enable_depth_attachment = shm->enable_depth_attachment != 0;
         for (int k = 0; k < 3; ++k) {
             fc.wg_size[k] = shm->wg_size[k];
             fc.wg_count[k] = shm->wg_count[k];
@@ -144,6 +149,8 @@ void worker_loop(SharedIpcBuf *shm, int req_fd, int resp_fd, bool init_vulkan) {
         fc.valhall_words.assign(shm->valhall_words, shm->valhall_words + nw);
         const uint32_t nsec = std::min<uint32_t>(shm->secondary_word_count, kMaxSecondaryWords);
         fc.secondary_words.assign(shm->secondary_words, shm->secondary_words + nsec);
+        const uint32_t nbld = std::min<uint32_t>(shm->blend_word_count, kMaxBlendWords);
+        fc.blend_words.assign(shm->blend_words, shm->blend_words + nbld);
         std::memcpy(fc.initial_regs.data(), shm->initial_regs, sizeof(shm->initial_regs));
         const uint32_t nf = std::min<uint32_t>(shm->fau_count, kMaxFauWords);
         fc.fau_words.assign(shm->fau_words, shm->fau_words + nf);
@@ -342,6 +349,7 @@ bool WorkerPool::submit_case(WorkerSlot &slot, const FuzzCase &fc) {
     shm->inject_fault = static_cast<uint8_t>(fc.inject_fault);
     shm->compare_mode = static_cast<uint8_t>(fc.compare_mode);
     shm->exec_path = static_cast<uint8_t>(fc.exec_path);
+    shm->enable_depth_attachment = fc.enable_depth_attachment ? 1u : 0u;
     for (int k = 0; k < 3; ++k) {
         shm->wg_size[k] = fc.wg_size[k];
         shm->wg_count[k] = fc.wg_count[k];
@@ -354,6 +362,10 @@ bool WorkerPool::submit_case(WorkerSlot &slot, const FuzzCase &fc) {
         std::min<size_t>(fc.secondary_words.size(), kMaxSecondaryWords));
     shm->secondary_word_count = nsec;
     if (nsec) std::memcpy(shm->secondary_words, fc.secondary_words.data(), nsec * sizeof(uint64_t));
+    const uint32_t nbld = static_cast<uint32_t>(
+        std::min<size_t>(fc.blend_words.size(), kMaxBlendWords));
+    shm->blend_word_count = nbld;
+    if (nbld) std::memcpy(shm->blend_words, fc.blend_words.data(), nbld * sizeof(uint64_t));
     std::memcpy(shm->initial_regs, fc.initial_regs.data(), sizeof(shm->initial_regs));
     const uint32_t nf = static_cast<uint32_t>(
         std::min<size_t>(fc.fau_words.size(), kMaxFauWords));

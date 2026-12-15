@@ -62,8 +62,10 @@ struct FuzzCase {
     FaultInjection inject_fault = FaultInjection::None;
     std::array<uint32_t, 3> wg_size = {1u, 1u, 1u};
     std::array<uint32_t, 3> wg_count = {1u, 1u, 1u};
+    bool enable_depth_attachment = false;
     std::vector<uint64_t> valhall_words;
     std::vector<uint64_t> secondary_words;
+    std::vector<uint64_t> blend_words;
     std::array<uint32_t, 64> initial_regs{};
     std::vector<uint32_t> fau_words;
     std::vector<SsboSnapshot> ssbo_snapshots;

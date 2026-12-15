@@ -191,7 +191,9 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
             const uint8_t r = gpr_src_idx(s);
             reads |= (1ULL << r);
             if (is_alu64 && r + 1u < 64u) {
-                if (i == 0u || rule.swz != VH_SWZ_INT_WIDEN) {
+                const uint8_t swz_i = (i < 3u) ? insn.swz[i] : 0u;
+                // decode_src64_widened reads both r and r+1 unless swz is 2..7 (8/16-bit widen from r).
+                if (!(swz_i >= 2u && swz_i <= 7u)) {
                     reads |= (1ULL << (r + 1u));
                 }
             }

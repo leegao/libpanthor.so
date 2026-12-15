@@ -434,11 +434,15 @@ SpvE2eResult OracleSpvE2e::run_graphics(const std::string &vs_spv_path,
     const std::string nterp_bin = prefix + "_nterp.rgba";
 
     auto make_args = [&](const std::string &out_bin) {
-        return std::vector<std::string>{
+        std::vector<std::string> args = {
             "--vs=" + vs_spv_path,
             "--fs=" + fs_spv_path,
             "--out-bin=" + out_bin,
         };
+        if (cfg_.ubo_tex) {
+            args.push_back("--ubo-tex");
+        }
+        return args;
     };
 
     std::vector<std::pair<std::string, std::string>> direct_env = {
@@ -530,9 +534,24 @@ SpvE2eResult OracleSpvE2e::run_graphics(const std::string &vs_spv_path,
     bool direct_eq_nterp = buffers_equal(direct_bytes, nterp_bytes, cfg_.pixel_tolerance, dn_diff);
     bool nterp_eq_v2s = buffers_equal(nterp_bytes, v2s_bytes, cfg_.pixel_tolerance, nv_diff);
 
-    if (direct_eq_nterp) out.verdict = E2eVerdict::V2sBug;
-    else if (nterp_eq_v2s) out.verdict = E2eVerdict::IcdOrEmuBug;
-    else out.verdict = E2eVerdict::TripleDiverge;
+    static constexpr const char *kRgbaCh[4] = {"R", "G", "B", "A"};
+    std::ostringstream oss;
+    oss << guest_icd_name(icd) << " pixel[" << (diff_off / 4u) << "]." << kRgbaCh[diff_off % 4u]
+        << " (byte[" << diff_off << "]): direct=0x" << std::hex
+        << static_cast<unsigned>(out.direct_byte)
+        << " v2s=0x" << static_cast<unsigned>(out.v2s_byte)
+        << " nterp=0x" << static_cast<unsigned>(out.nterp_byte);
+
+    if (direct_eq_nterp) {
+        out.verdict = E2eVerdict::V2sBug;
+        out.detail = "V2S_BUG (Direct == Nterp != V2S): " + oss.str();
+    } else if (nterp_eq_v2s) {
+        out.verdict = E2eVerdict::IcdOrEmuBug;
+        out.detail = "ICD_OR_EMU_BUG (Direct != Nterp == V2S): " + oss.str();
+    } else {
+        out.verdict = E2eVerdict::TripleDiverge;
+        out.detail = "TRIPLE_DIVERGE (Direct != Nterp != V2S): " + oss.str();
+    }
     return out;
 }
 

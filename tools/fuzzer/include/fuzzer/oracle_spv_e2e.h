@@ -38,6 +38,7 @@ struct SpvE2eConfig {
     uint32_t wg_y = 1;
     uint32_t wg_z = 1;
     uint8_t pixel_tolerance = 0;  // For graphics RGBA8 comparison
+    bool ubo_tex = false;         // Enable Set 0 Binding 0 UBO + Binding 1 sampler in graphics harness
 };
 
 struct SpvE2eResult {

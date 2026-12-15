@@ -79,3 +79,5 @@ shadercache.bin
 upstream/
 .obsidian/
 third_party/prebuilts/spirv-tools/
+*_repro_test_out/
+vulkend_repro_test_out/
