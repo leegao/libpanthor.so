@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -506,7 +507,23 @@ static int test_live_csf_graphics_vulkend_routing_and_rollback() {
 
     run_idvs_pass("nterp", px_nterp, &st_nterp);
     CHECK(st_nterp.graphics_vulkend_routed == 0u);
+    CHECK(st_nterp.compute_executed_ok == 2u);
     CHECK(px_nterp[0] == 255u && px_nterp[1] == 0u && px_nterp[2] == 255u && px_nterp[3] == 255u);
+
+    // Live CSF graphics lockstep (PANTHOR_VULKEND_LOCKSTEP=1) must snapshot, run vulkend,
+    // restore, run nterp_csf_gfx_exec_fragment(), and report 1 check / 0 diffs.
+    {
+        uint8_t px_ls[4] = {};
+        nterp_csf_bridge_stats_t st_ls{};
+        setenv("PANTHOR_VULKEND_LOCKSTEP", "1", 1);
+        run_idvs_pass("valhall2spirv", px_ls, &st_ls);
+        unsetenv("PANTHOR_VULKEND_LOCKSTEP");
+        CHECK(st_ls.graphics_vulkend_routed == 1u);
+        CHECK(st_ls.graphics_lockstep_checks == 1u);
+        CHECK(st_ls.graphics_lockstep_diffs == 0u);
+        CHECK(st_ls.graphics_fallbacks == 0u);
+        CHECK(px_ls[0] == 255u && px_ls[1] == 0u && px_ls[2] == 255u && px_ls[3] == 255u);
+    }
 
     {
         std::vector<uint8_t> zeros(kW * kH * 4u, 0u);

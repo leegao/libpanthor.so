@@ -43,7 +43,9 @@ void scan_cfg_gfx(const VhCfg &cfg,
                 res.uses_st_cvt = true;
                 if (stage == VhShaderStage::Vertex && is_secondary) {
                     const uint32_t byte_off = static_cast<uint32_t>((insn.raw >> 8) & 0xFFu);
-                    res.var_out_loc_mask |= (1u << ((byte_off / 16u) & 0xFu));
+                    const uint32_t loc = ((byte_off & 15u) != 0u) ? (8u + ((byte_off / 16u) & 7u))
+                                                                  : ((byte_off / 16u) & 7u);
+                    res.var_out_loc_mask |= (1u << loc);
                 }
             }
             continue;

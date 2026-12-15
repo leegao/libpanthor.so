@@ -321,14 +321,26 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
     const VhTexDimKey dk = decode_tex_dim_key(insn, lop);
 
     // Extract texture & sampler indices from compact/wide Valhall handle in src[0].
+    // Compact (wide=0): bits [26:16] = tex_idx, bits [10:0] = samp_idx.
+    // Wide    (wide=1): hi32 [23:0]  = tex_idx, lo32 [23:0] = samp_idx.
     SpvId tex_idx = mod_.const_u32(0u);
     SpvId samp_idx = mod_.const_u32(0u);
+    const bool is_wide = ((insn.raw >> 8) & 1u) != 0u;
     if (insn.num_srcs >= 1u && insn.src[0] != 0xFFu) {
         const SpvId h_lo = ctx.decode_src32(insn.src[0], insn.fau_page);
-        tex_idx = mod_.emit_bitwise_and(t_u32, h_lo, mod_.const_u32(0xFFu));
-        samp_idx = mod_.emit_bitwise_and(t_u32,
-                                         mod_.emit_shift_right_logical(t_u32, h_lo, mod_.const_u32(16u)),
-                                         mod_.const_u32(0xFFu));
+        if (is_wide) {
+            samp_idx = mod_.emit_bitwise_and(t_u32, h_lo, mod_.const_u32(0xFFFFFFu));
+            const uint8_t s0 = insn.src[0];
+            if (s0 < 63u || (s0 >= 0x80u && s0 < 0xBFu)) {
+                const SpvId h_hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+                tex_idx = mod_.emit_bitwise_and(t_u32, h_hi, mod_.const_u32(0xFFFFFFu));
+            }
+        } else {
+            tex_idx = mod_.emit_bitwise_and(t_u32,
+                                            mod_.emit_shift_right_logical(t_u32, h_lo, mod_.const_u32(16u)),
+                                            mod_.const_u32(0x7FFu));
+            samp_idx = mod_.emit_bitwise_and(t_u32, h_lo, mod_.const_u32(0x7FFu));
+        }
     }
 
     const SpvId img = load_sampled_image(dk, tex_idx);

@@ -2554,7 +2554,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         if (plane_ptr == 0u) return trej("plane0");
 
         *td = vulkend_texture_desc_t{};
-        td->slot = 0u;
+        td->slot = idx & 15u;
         td->view_type = VK_IMAGE_VIEW_TYPE_2D;
         td->mali_format = mali_code;
         td->srgb = tex_srgb;
@@ -2604,7 +2604,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
         };
         *sd = vulkend_sampler_desc_t{};
-        sd->slot = 0u;
+        sd->slot = smp_idx & 15u;
         sd->min_filter = VK_FILTER_LINEAR;
         sd->mag_filter = VK_FILTER_LINEAR;
         sd->mip_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -2627,6 +2627,16 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 sd->address_v = map_wrap((smp[0] >> 12) & 0xFu);
                 sd->address_w = map_wrap((smp[0] >> 8) & 0xFu);
             }
+        }
+        if (debug_log >= 2) {
+            uint8_t sample4[4] = {};
+            vulkend_mem_read(mem, as_nr, td->guest_va, sample4, 4u, VULKEND_ACCESS_READ);
+            std::fprintf(stderr,
+                         "[tex_stage] ok tbl=%u idx=%u smp_tbl=%u smp_idx=%u slot=%u/%u %ux%u fmt=%u blk=%u stride=%u va=0x%llx first4=%02x,%02x,%02x,%02x\n",
+                         tbl, idx, smp_tbl, smp_idx, td->slot, sd->slot,
+                         td->width, td->height, td->mali_format, static_cast<unsigned>(td->block_format),
+                         td->row_stride, static_cast<unsigned long long>(td->guest_va),
+                         sample4[0], sample4[1], sample4[2], sample4[3]);
         }
         return true;
     };

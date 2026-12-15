@@ -5,6 +5,7 @@
 #include "nterp_isa_tables_gen.h"
 #include "vulkend/vulkend.h"
 #include "vulkend/vulkend_mem.h"
+#include "vulkend/vulkend_format_tile.h"
 #include "valhall_to_spirv_vulkend.h"
 #include <mutex>
 #include "valhall_exec.h"
@@ -26,6 +27,8 @@ std::atomic<uint64_t> g_compute_budget_skipped{0};
 std::atomic<uint64_t> g_compute_vulkend_routed{0};
 std::atomic<uint64_t> g_graphics_vulkend_routed{0};
 std::atomic<uint64_t> g_graphics_fallbacks{0};
+std::atomic<uint64_t> g_graphics_lockstep_checks{0};
+std::atomic<uint64_t> g_graphics_lockstep_diffs{0};
 std::atomic<uint64_t> g_max_threads{32768u};
 std::atomic<int> g_debug_log{0};
 enum class ExecBackendMode : int {
@@ -169,10 +172,104 @@ static size_t scan_shader_bytes(struct vulkend_mem *mem, uint64_t shader_va,
     return out_code.size();
 }
 
+static bool is_vulkend_lockstep_env() {
+    const char *ls_env = std::getenv("PANTHOR_VULKEND_LOCKSTEP");
+    return (ls_env && std::strcmp(ls_env, "1") == 0);
+}
+
+struct RtSnapshotRegion {
+    uint32_t rt_index = 0;
+    uint32_t as_nr = 0;
+    uint64_t va = 0;
+    size_t size = 0;
+    std::vector<uint8_t> bytes;
+};
+
+/**
+ * Collects unique guest render-target byte ranges written by `prep` so live
+ * graphics lockstep can snapshot, restore, and diff `vulkend` against
+ * `nterp_csf_gfx_exec_fragment()` without reading unmapped AFBC gap pages.
+ */
+static bool collect_rt_snapshot_regions(struct vulkend_mem *mem,
+                                        const nterp::PreparedVulkendGfxPass &prep,
+                                        std::vector<RtSnapshotRegion> *out) {
+    out->clear();
+    auto add_region = [&](uint32_t rt_idx, uint32_t as_nr, uint64_t va, size_t sz) -> bool {
+        if (va == 0 || sz == 0) return true;
+        for (const auto &existing : *out) {
+            if (existing.as_nr == as_nr && existing.va == va && existing.size == sz) {
+                return true;
+            }
+        }
+        RtSnapshotRegion reg{};
+        reg.rt_index = rt_idx;
+        reg.as_nr = as_nr;
+        reg.va = va;
+        reg.size = sz;
+        reg.bytes.resize(sz);
+        if (!vulkend_mem_read(mem, as_nr, va, reg.bytes.data(), sz, VULKEND_ACCESS_READ).ok) {
+            return false;
+        }
+        out->push_back(std::move(reg));
+        return true;
+    };
+
+    for (const auto &pass : prep.passes) {
+        for (uint32_t i = 0; i < pass.rt_count && i < VULKEND_MAX_COLOR_RTS; ++i) {
+            const vulkend_color_rt_t &rt = pass.rts[i];
+            if (rt.store_op != VK_ATTACHMENT_STORE_OP_STORE || rt.guest_va == 0) continue;
+            vulkend_format_info_t fmt{};
+            if (vulkend_lookup_mali_format(rt.mali_format, rt.srgb, &fmt) != VULKEND_FAULT_NONE) {
+                return false;
+            }
+            const uint32_t bpp = fmt.bytes_per_block;
+            if (rt.block_format == VULKEND_BLOCK_AFBC || rt.block_format == VULKEND_BLOCK_AFBC_TILED) {
+                vulkend_afbc_desc_t d = rt.afbc_desc;
+                d.width = pass.width;
+                d.height = pass.height;
+                d.bpp = bpp;
+                if (rt.block_format == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
+                size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
+                if (vulkend_afbc_calc_layout(&d, &hdr_bytes, &body_off, &total_bytes) != VULKEND_FAULT_NONE ||
+                    total_bytes < body_off) {
+                    return false;
+                }
+                const size_t body_bytes = total_bytes - body_off;
+                const size_t actual_body_off = (rt.row_stride != 0u) ? static_cast<size_t>(rt.row_stride) : body_off;
+                if (!add_region(i, pass.as_nr, rt.guest_va, hdr_bytes)) return false;
+                if (!add_region(i, pass.as_nr, rt.guest_va + actual_body_off, body_bytes)) return false;
+            } else if (rt.block_format == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
+                uint32_t tx = (pass.width + 15u) / 16u;
+                uint32_t ty = (pass.height + 15u) / 16u;
+                size_t sz = static_cast<size_t>(tx) * ty * 256u * bpp;
+                if (!add_region(i, pass.as_nr, rt.guest_va, sz)) return false;
+            } else {
+                uint32_t stride = rt.row_stride ? rt.row_stride : (pass.width * bpp);
+                size_t sz = static_cast<size_t>(stride) * pass.height;
+                if (!add_region(i, pass.as_nr, rt.guest_va, sz)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool restore_rt_snapshot_regions(struct vulkend_mem *mem,
+                                        const std::vector<RtSnapshotRegion> &regions) {
+    for (const auto &reg : regions) {
+        if (!vulkend_mem_write(mem, reg.as_nr, reg.va, reg.bytes.data(), reg.size).ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct LazyVulkendRouter {
     std::mutex mu;
     struct vulkend_device *dev = nullptr;
+    struct vulkend_device *gfx_only_dev = nullptr;
     bool init_failed = false;
+    bool gfx_only_init_failed = false;
+    bool dev_lockstep_mode = false;
     CsfMemCtx mctx{nullptr};
     nterp::NterpVulkendAdapter lockstep_adapter{};
     std::unordered_set<uint64_t> untranslatable_hashes;
@@ -181,8 +278,8 @@ struct LazyVulkendRouter {
     bool ensure_device_locked() {
         if (init_failed) return false;
         if (dev) return true;
-        const char *ls_env = std::getenv("PANTHOR_VULKEND_LOCKSTEP");
-        const bool enable_lockstep = (ls_env && std::strcmp(ls_env, "1") == 0);
+        const bool enable_lockstep = is_vulkend_lockstep_env();
+        dev_lockstep_mode = enable_lockstep;
         vulkend_config_t cfg{};
         cfg.mode = enable_lockstep ? VULKEND_MODE_LOCKSTEP_DIFF : VULKEND_MODE_VULKAN_ONLY;
         cfg.gpu_arch = 11u;
@@ -202,10 +299,38 @@ struct LazyVulkendRouter {
         return true;
     }
 
+    /**
+     * Returns a VULKEND_MODE_VULKAN_ONLY device for live CSF graphics passes.
+     * In normal mode this reuses `dev` with zero overhead; when
+     * PANTHOR_VULKEND_LOCKSTEP=1 is active, live graphics lockstep diffs
+     * against the full `nterp_csf_gfx_exec_fragment()` rasterizer instead of
+     * `NterpVulkendAdapter::execute_graphics_pass()`'s synthetic fullscreen stub.
+     */
+    struct vulkend_device *ensure_gfx_device_locked() {
+        if (!ensure_device_locked()) return nullptr;
+        if (!dev_lockstep_mode) return dev;
+        if (gfx_only_init_failed) return nullptr;
+        if (gfx_only_dev) return gfx_only_dev;
+        vulkend_config_t cfg{};
+        cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+        cfg.gpu_arch = 11u;
+        cfg.mem_ops.lookup_page = csf_lookup_page;
+        cfg.mem_ctx = &mctx;
+        gfx_only_dev = vulkend_device_create(&cfg);
+        if (!gfx_only_dev) {
+            gfx_only_init_failed = true;
+            return nullptr;
+        }
+        vulkend_shader_provider_ops_t spv_ops = valhall_to_spirv_make_vulkend_provider_ops();
+        vulkend_register_shader_provider(gfx_only_dev, &spv_ops, nullptr, 100);
+        return gfx_only_dev;
+    }
+
     int try_run_graphics(const struct csffw_emu_state *st,
                          const nterp::PreparedVulkendGfxPass &prep) {
         std::lock_guard<std::mutex> lk(mu);
-        if (prep.passes.empty() || !ensure_device_locked()) return -1;
+        struct vulkend_device *gdev = ensure_gfx_device_locked();
+        if (prep.passes.empty() || !gdev) return -1;
         for (const auto &p : prep.passes) {
             uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
             if (key != 0 && untranslatable_gfx_hashes.count(key)) {
@@ -214,10 +339,10 @@ struct LazyVulkendRouter {
         }
         mctx.st = st;
         mctx.gen = g_csf_mmu_tlb_gen.load(std::memory_order_acquire);
-        vulkend_mem_invalidate_tlb(vulkend_device_mem(dev));
+        vulkend_mem_invalidate_tlb(vulkend_device_mem(gdev));
         int rc = 0;
         for (const auto &p : prep.passes) {
-            rc = vulkend_exec_graphics(dev, &p);
+            rc = vulkend_exec_graphics(gdev, &p);
             if (rc != 0) {
                 uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
                 if (key != 0) {
@@ -321,6 +446,12 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                     nterp::PreparedVulkendGfxPass prep{};
                     bool prepared = nterp::nterp_csf_gfx_prepare_vulkend(gfx_mem, 0u, fbd_va, &prep, dbg_g);
                     if (prep.has_draws) {
+                        const bool gfx_lockstep = is_vulkend_lockstep_env();
+                        std::vector<RtSnapshotRegion> initial_snaps;
+                        bool snapped = false;
+                        if (prepared && gfx_lockstep) {
+                            snapped = collect_rt_snapshot_regions(gfx_mem, prep, &initial_snaps);
+                        }
                         int vk_rc = prepared ? g_vulkend_router.try_run_graphics(st, prep) : -1;
                         if (dbg_g > 0) {
                             std::fprintf(stderr, "[nterp_csf_bridge] VULKEND_GFX_ROUTE fbd=0x%llx draws=%zu prepared=%d rc=%d\n",
@@ -328,11 +459,104 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                          prep.passes.size(), prepared ? 1 : 0, vk_rc);
                         }
                         if (vk_rc == 0) {
+                            if (gfx_lockstep && snapped && !initial_snaps.empty()) {
+                                std::vector<std::vector<uint8_t>> vk_bytes(initial_snaps.size());
+                                bool read_ok = true;
+                                for (size_t si = 0; si < initial_snaps.size(); ++si) {
+                                    vk_bytes[si].resize(initial_snaps[si].size);
+                                    if (!vulkend_mem_read(gfx_mem, initial_snaps[si].as_nr,
+                                                          initial_snaps[si].va, vk_bytes[si].data(),
+                                                          initial_snaps[si].size, VULKEND_ACCESS_READ).ok) {
+                                        read_ok = false;
+                                        break;
+                                    }
+                                }
+                                if (read_ok && restore_rt_snapshot_regions(gfx_mem, initial_snaps)) {
+                                    bool ref_ok = nterp::nterp_csf_gfx_exec_fragment(gfx_mem, 0u, fbd_va, dbg_g);
+                                    g_graphics_lockstep_checks.fetch_add(1u, std::memory_order_relaxed);
+                                    if (ref_ok) {
+                                        bool all_match = true;
+                                        size_t total_checked = 0;
+                                        for (size_t si = 0; si < initial_snaps.size(); ++si) {
+                                            std::vector<uint8_t> ref_bytes(initial_snaps[si].size);
+                                            if (!vulkend_mem_read(gfx_mem, initial_snaps[si].as_nr,
+                                                                  initial_snaps[si].va, ref_bytes.data(),
+                                                                  initial_snaps[si].size, VULKEND_ACCESS_READ).ok) {
+                                                all_match = false;
+                                                break;
+                                            }
+                                            total_checked += ref_bytes.size();
+                                            size_t first_off = 0, diff_cnt = 0;
+                                            uint32_t max_delta = 0;
+                                            uint8_t first_ref = 0, first_vk = 0;
+                                            for (size_t off = 0; off < ref_bytes.size(); ++off) {
+                                                if (ref_bytes[off] != vk_bytes[si][off]) {
+                                                    if (diff_cnt == 0) {
+                                                        first_off = off;
+                                                        first_ref = ref_bytes[off];
+                                                        first_vk = vk_bytes[si][off];
+                                                    }
+                                                    uint32_t d = (ref_bytes[off] > vk_bytes[si][off])
+                                                        ? static_cast<uint32_t>(ref_bytes[off] - vk_bytes[si][off])
+                                                        : static_cast<uint32_t>(vk_bytes[si][off] - ref_bytes[off]);
+                                                    if (d > max_delta) max_delta = d;
+                                                    diff_cnt++;
+                                                }
+                                            }
+                                            if (diff_cnt > 0) {
+                                                all_match = false;
+                                                std::fprintf(stderr,
+                                                             "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP DIFF fbd=0x%llx rt=%u va=0x%llx first_off=%zu nterp=0x%02x vulkan=0x%02x diff_bytes=%zu/%zu max_delta=%u\n",
+                                                             static_cast<unsigned long long>(fbd_va),
+                                                             initial_snaps[si].rt_index,
+                                                             static_cast<unsigned long long>(initial_snaps[si].va),
+                                                             first_off, first_ref, first_vk,
+                                                             diff_cnt, ref_bytes.size(), max_delta);
+                                                if (dbg_g >= 2 && first_off + 16u <= ref_bytes.size()) {
+                                                    std::fprintf(stderr, "  nterp[%zu..+16]:", first_off);
+                                                    for (size_t k = 0; k < 16; ++k) std::fprintf(stderr, " %02x", ref_bytes[first_off + k]);
+                                                    std::fprintf(stderr, "\n  vulkn[%zu..+16]:", first_off);
+                                                    for (size_t k = 0; k < 16; ++k) std::fprintf(stderr, " %02x", vk_bytes[si][first_off + k]);
+                                                    std::fprintf(stderr, "\n");
+                                                }
+                                            }
+                                        }
+                                        vulkend_mem_destroy(gfx_mem);
+                                        if (all_match) {
+                                            if (dbg_g > 0) {
+                                                std::fprintf(stderr,
+                                                             "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP PASS fbd=0x%llx regions=%zu bytes=%zu (0 diffs)\n",
+                                                             static_cast<unsigned long long>(fbd_va),
+                                                             initial_snaps.size(), total_checked);
+                                            }
+                                            g_graphics_vulkend_routed.fetch_add(1u, std::memory_order_relaxed);
+                                        } else {
+                                            g_graphics_lockstep_diffs.fetch_add(1u, std::memory_order_relaxed);
+                                            g_graphics_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+                                        }
+                                        g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
+                                        return 0;
+                                    }
+                                    /* Reference failed; restore vulkend output. */
+                                    for (size_t si = 0; si < initial_snaps.size(); ++si) {
+                                        vulkend_mem_write(gfx_mem, initial_snaps[si].as_nr,
+                                                          initial_snaps[si].va, vk_bytes[si].data(),
+                                                          initial_snaps[si].size);
+                                    }
+                                    vulkend_mem_destroy(gfx_mem);
+                                    g_graphics_vulkend_routed.fetch_add(1u, std::memory_order_relaxed);
+                                    g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
+                                    return 0;
+                                }
+                            }
                             nterp::nterp_csf_gfx_consume_tiler_queue(prep.tiler_va);
                             vulkend_mem_destroy(gfx_mem);
                             g_graphics_vulkend_routed.fetch_add(1u, std::memory_order_relaxed);
                             g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
                             return 0;
+                        }
+                        if (snapped && !initial_snaps.empty()) {
+                            restore_rt_snapshot_regions(gfx_mem, initial_snaps);
                         }
                         g_graphics_fallbacks.fetch_add(1u, std::memory_order_relaxed);
                     }
@@ -732,6 +956,8 @@ void nterp_csf_bridge_get_stats(nterp_csf_bridge_stats_t *out) {
     out->compute_vulkend_routed = g_compute_vulkend_routed.load(std::memory_order_relaxed);
     out->graphics_vulkend_routed = g_graphics_vulkend_routed.load(std::memory_order_relaxed);
     out->graphics_fallbacks = g_graphics_fallbacks.load(std::memory_order_relaxed);
+    out->graphics_lockstep_checks = g_graphics_lockstep_checks.load(std::memory_order_relaxed);
+    out->graphics_lockstep_diffs = g_graphics_lockstep_diffs.load(std::memory_order_relaxed);
 }
 
 void nterp_csf_bridge_invalidate_tlb(void) {
@@ -747,6 +973,8 @@ void nterp_csf_bridge_reset_stats(void) {
     g_compute_vulkend_routed.store(0u, std::memory_order_relaxed);
     g_graphics_vulkend_routed.store(0u, std::memory_order_relaxed);
     g_graphics_fallbacks.store(0u, std::memory_order_relaxed);
+    g_graphics_lockstep_checks.store(0u, std::memory_order_relaxed);
+    g_graphics_lockstep_diffs.store(0u, std::memory_order_relaxed);
 }
 
 } // extern "C"

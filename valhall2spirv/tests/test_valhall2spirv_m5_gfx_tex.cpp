@@ -813,7 +813,7 @@ void test_graphics_live_vulkend() {
     auto run_gfx = [&](const uint64_t *fs_p, size_t fs_sz,
                        const uint32_t *fau_p, uint32_t fau_n,
                        const uint64_t *bl_p, size_t bl_sz,
-                       bool bind_tex) {
+                       bool bind_tex, uint32_t tex_slot = 0u, uint32_t samp_slot = 0u) {
         vulkend_graphics_pass_t pass{};
         pass.width = kW;
         pass.height = kH;
@@ -850,7 +850,7 @@ void test_graphics_live_vulkend() {
         vulkend_texture_desc_t tdesc{};
         vulkend_sampler_desc_t sdesc{};
         if (bind_tex) {
-            tdesc.slot = 0u;
+            tdesc.slot = tex_slot;
             tdesc.view_type = VK_IMAGE_VIEW_TYPE_2D;
             tdesc.mali_format = 187u;
             tdesc.block_format = VULKEND_BLOCK_LINEAR;
@@ -862,7 +862,7 @@ void test_graphics_live_vulkend() {
             tdesc.guest_va = kTexVa;
             tdesc.swizzle = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
                              VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
-            sdesc.slot = 0u;
+            sdesc.slot = samp_slot;
             sdesc.min_filter = VK_FILTER_NEAREST;
             sdesc.mag_filter = VK_FILTER_NEAREST;
             sdesc.mip_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -966,7 +966,90 @@ void test_graphics_live_vulkend() {
         std::printf("[PASS] LD_VAR_BUF_IMM.f32 src_fmt=3 emits f32 GPR (no PackHalf2x16)\n");
     }
 
-    CHECK(spv_ctx.translate_successes >= 5u);
+    // Pass G: Non-zero Valhall compact texture/sampler handle ([26:16]=tex_idx=1, [10:0]=samp_idx=2)
+    // bound at Set 2 slots 1 and 2 must sample the expected RGBA (regression for swapped handle fields).
+    {
+        const uint32_t fau_uv_slot12[4] = {f2u(0.5f), f2u(0.5f), (1u << 16) | 2u, 0u};
+        run_gfx(fs_tex2d, sizeof(fs_tex2d), fau_uv_slot12, 4u, nullptr, 0u, true, 1u, 2u);
+        CHECK(std::abs(static_cast<int>(fb[0]) - 40) <= 2);
+        CHECK(std::abs(static_cast<int>(fb[1]) - 160) <= 2);
+        CHECK(std::abs(static_cast<int>(fb[2]) - 220) <= 2);
+        CHECK(fb[3] == 255u);
+        std::printf("[PASS] Live Lavapipe 2D TEX_SINGLE non-zero handle (tex=1, samp=2): RGBA=(%u,%u,%u,%u)\n",
+                    fb[0], fb[1], fb[2], fb[3]);
+    }
+
+    // Pass H: Secondary varying ST_CVT with byte_off=8 (non-16-byte aligned) must declare Location 8.
+    {
+        const uint64_t vs_var_off8[2] = {
+            encode_vh_op(op_ld_attr_imm, 0u, 59u, 60u, 0u, 0u, (3ULL << 28)),
+            encode_vh_op(op_st_cvt, 0u, 0u, 0u, 8u /* byte_off=8 -> loc=8 */, 8u, (3ULL << 28)),
+        };
+        v2s::VhCfgTranslateOptions vopts{};
+        vopts.gpu_arch = 11u;
+        vopts.stage = v2s::VhShaderStage::Vertex;
+        vopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        vopts.validate_spirv = true;
+        vopts.secondary_words = vs_var_off8;
+        vopts.secondary_word_count = 2u;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(vs_code, 2u, vopts, spv, nullptr, &diag) ==
+              v2s::VhCfgStatus::Ok);
+        bool found_loc8 = false;
+        size_t pos = 5u;
+        while (pos < spv.size()) {
+            uint32_t hdr = spv[pos];
+            uint32_t wc = hdr >> 16;
+            uint32_t op = hdr & 0xFFFFu;
+            if (wc == 0u || pos + wc > spv.size()) break;
+            if (op == 71u /* OpDecorate */ && wc >= 4u &&
+                spv[pos + 2u] == 30u /* Location */ && spv[pos + 3u] == 8u) {
+                found_loc8 = true;
+            }
+            pos += wc;
+        }
+        CHECK(found_loc8);
+        std::printf("[PASS] Secondary varying ST_CVT byte_off=8 declares Location 8\n");
+    }
+
+    // Pass I: Fragment 2x2 quad CLPER (sg_size=4) must NOT emit OpGroupNonUniformBallot
+    // (which excludes helper invocations and breaks edge dFdx/dFdy).
+    {
+        const uint16_t op_clper = find_op_by_name("CLPER");
+        const uint64_t fs_clper[2] = {
+            encode_vh_op(op_clper, 0u, 1u, 2u, 0u, 0u, (1ULL << 36) /* sg_enc=1 -> sg_size=4 */),
+            encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, (4ULL << 33)),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.validate_spirv = true;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        const auto st_clper = v2s::vh_translate_shader_cfg(fs_clper, 2u, fopts, spv, nullptr, &diag);
+        if (st_clper != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "Pass I CLPER diag: %s\n", diag.message.c_str());
+        }
+        CHECK(st_clper == v2s::VhCfgStatus::Ok);
+        bool found_ballot = false;
+        size_t pos = 5u;
+        while (pos < spv.size()) {
+            uint32_t hdr = spv[pos];
+            uint32_t wc = hdr >> 16;
+            uint32_t op = hdr & 0xFFFFu;
+            if (wc == 0u || pos + wc > spv.size()) break;
+            if (op == 339u /* OpGroupNonUniformBallot */) {
+                found_ballot = true;
+            }
+            pos += wc;
+        }
+        CHECK(!found_ballot);
+        std::printf("[PASS] Fragment 2x2 quad CLPER preserves helper invocations (no Ballot mask)\n");
+    }
+
+    CHECK(spv_ctx.translate_successes >= 6u);
     CHECK(spv_ctx.translate_illegal_encs == 0u);
     vulkend_device_destroy(vdev);
 }

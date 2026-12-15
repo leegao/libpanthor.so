@@ -58,8 +58,9 @@ bool vh_is_supported_subgroup(const VhInsn &insn) noexcept {
 
 VhSubgroupLower::VhSubgroupLower(SpvModule &mod,
                                  const VhSubgroupScanResult &scan,
-                                 bool debug_symbols)
-    : mod_(mod), scan_(scan), debug_symbols_(debug_symbols) {}
+                                 bool debug_symbols,
+                                 bool is_fragment_stage)
+    : mod_(mod), scan_(scan), debug_symbols_(debug_symbols), is_fragment_stage_(is_fragment_stage) {}
 
 void VhSubgroupLower::declare_builtins(std::vector<SpvId> &out_interface) {
     if (!scan_.uses_subgroup) return;
@@ -75,6 +76,9 @@ void VhSubgroupLower::declare_builtins(std::vector<SpvId> &out_interface) {
     gl_subgroup_local_id_ = mod_.emit_global_variable(t_ptr_in_u32, spv::StorageClass::Input);
     mod_.decorate_u32(gl_subgroup_local_id_, spv::Decoration::BuiltIn,
                       static_cast<uint32_t>(spv::BuiltIn::SubgroupLocalInvocationId));
+    if (is_fragment_stage_) {
+        mod_.decorate(gl_subgroup_local_id_, spv::Decoration::Flat);
+    }
     if (debug_symbols_) mod_.debug_name(gl_subgroup_local_id_, "gl_SubgroupInvocationID");
     out_interface.push_back(gl_subgroup_local_id_);
 }
@@ -202,16 +206,21 @@ bool VhSubgroupLower::lower_clper(VhLowerCtx &ctx, const VhInsn &insn) {
     const SpvId src_lane = mod_.emit_i_add(t_u32, sg_base, src_off_u);
     const SpvId shuffled = mod_.emit_group_non_uniform_shuffle(t_u32, scope_sg, s0, src_lane);
 
-    // Check active-lane mask via subgroup ballot so inactive source lanes yield inactive_v.
-    const SpvId active_v4 = mod_.emit_group_non_uniform_ballot(t_v4u32, scope_sg, mod_.const_bool(true));
-    const uint32_t idx0[1] = {0u};
-    const SpvId active_mask = mod_.emit_composite_extract(t_u32, active_v4, idx0);
-    const SpvId lane_bit = mod_.emit_shift_left_logical(t_u32, mod_.const_u32(1u),
-                                                        mod_.emit_bitwise_and(t_u32, src_lane, mod_.const_u32(31u)));
-    const SpvId lane_active = mod_.emit_i_not_equal(t_bool,
-                                                    mod_.emit_bitwise_and(t_u32, active_mask, lane_bit),
-                                                    mod_.const_u32(0u));
-    const SpvId valid = mod_.emit_logical_and(t_bool, mod_.emit_logical_not(t_bool, oob), lane_active);
+    // In Fragment stage, 2x2 quad CLPER (sg_size == 4) is used for screen-space derivatives
+    // (dFdx/dFdy) where helper invocations must remain readable. OpGroupNonUniformBallot excludes
+    // helper invocations in SPIR-V, so only mask by ballot outside Fragment 2x2 quad shuffles.
+    SpvId valid = mod_.emit_logical_not(t_bool, oob);
+    if (!(is_fragment_stage_ && sg_size == 4u)) {
+        const SpvId active_v4 = mod_.emit_group_non_uniform_ballot(t_v4u32, scope_sg, mod_.const_bool(true));
+        const uint32_t idx0[1] = {0u};
+        const SpvId active_mask = mod_.emit_composite_extract(t_u32, active_v4, idx0);
+        const SpvId lane_bit = mod_.emit_shift_left_logical(t_u32, mod_.const_u32(1u),
+                                                            mod_.emit_bitwise_and(t_u32, src_lane, mod_.const_u32(31u)));
+        const SpvId lane_active = mod_.emit_i_not_equal(t_bool,
+                                                        mod_.emit_bitwise_and(t_u32, active_mask, lane_bit),
+                                                        mod_.const_u32(0u));
+        valid = mod_.emit_logical_and(t_bool, valid, lane_active);
+    }
     const SpvId inactive_c = mod_.const_u32(clper_inactive_val(inactive_mode));
     const SpvId out_v = mod_.emit_select(t_u32, valid, shuffled, inactive_c);
 

@@ -16,6 +16,8 @@ typedef struct nterp_csf_bridge_stats {
     uint64_t compute_vulkend_routed;
     uint64_t graphics_vulkend_routed;
     uint64_t graphics_fallbacks;
+    uint64_t graphics_lockstep_checks;
+    uint64_t graphics_lockstep_diffs;
 } nterp_csf_bridge_stats_t;
 
 /*
@@ -24,7 +26,7 @@ typedef struct nterp_csf_bridge_stats {
  *
  * `mode`:
  *   "valhall2spirv" / "auto" / NULL -> default: try valhall2spirv via libvulkend first, fallback to src/nterp
- *   "nterp"                         -> rollback: execute RUN_COMPUTE on src/nterp (vulkend only > max_threads)
+ *   "nterp"                         -> rollback: execute RUN_COMPUTE and RUN_FRAGMENT on src/nterp (vulkend only > max_threads)
  *   "off" / "legacy" / "0"          -> uninstall hook
  *
  * Returns 0 on success.

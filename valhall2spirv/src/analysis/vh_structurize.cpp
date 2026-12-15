@@ -1108,7 +1108,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     }
 
     if (subgroup_scan.uses_subgroup) {
-        subgroup_lower = std::make_unique<VhSubgroupLower>(mod, subgroup_scan, opts.debug_symbols);
+        subgroup_lower = std::make_unique<VhSubgroupLower>(mod, subgroup_scan, opts.debug_symbols, opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend);
         subgroup_lower->declare_builtins(iface);
     }
 
