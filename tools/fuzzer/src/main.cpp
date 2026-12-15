@@ -1,0 +1,477 @@
+#include "fuzzer/corpus_db.h"
+#include "fuzzer/coverage_map.h"
+#include "fuzzer/oracle_runner.h"
+#include "fuzzer/triage.h"
+#include "fuzzer/worker_ipc.h"
+
+#include "nterp/nterp.h"
+#include "nterp_isa_tables_gen.h"
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace panthor::fuzzer;
+
+uint64_t enc_mov_i32(uint8_t dst, uint8_t src0, uint8_t flow = 0u) {
+    return 0x0091c00000000000ULL | (static_cast<uint64_t>(flow & 0xFu) << 59) |
+           (static_cast<uint64_t>(dst & 0x3Fu) << 40) | src0;
+}
+
+uint64_t enc_iadd_u32(uint8_t dst, uint8_t src0, uint8_t src1, uint8_t flow = 0u) {
+    return 0x00a0c00000000000ULL | (static_cast<uint64_t>(flow & 0xFu) << 59) |
+           (static_cast<uint64_t>(dst & 0x3Fu) << 40) |
+           (static_cast<uint64_t>(src1) << 8) | src0;
+}
+
+uint64_t enc_iadd_imm_i32(uint8_t dst, uint8_t src0, int32_t imm32, uint8_t flow = 0u) {
+    return 0x0110c00000000000ULL | (static_cast<uint64_t>(flow & 0xFu) << 59) |
+           (static_cast<uint64_t>(dst & 0x3Fu) << 40) |
+           (static_cast<uint64_t>(static_cast<uint32_t>(imm32)) << 8) | src0;
+}
+
+uint64_t enc_icmp_s32(uint8_t dst, uint8_t src0, uint8_t src1, uint8_t cmpf, uint8_t flow = 0u) {
+    return 0x00f8c00000c00000ULL | (static_cast<uint64_t>(flow & 0xFu) << 59) |
+           (static_cast<uint64_t>(dst & 0x3Fu) << 40) |
+           (static_cast<uint64_t>(cmpf & 7u) << 32) |
+           (static_cast<uint64_t>(src1) << 8) | src0;
+}
+
+/**
+ * Synthesizes a valid straight-line Valhall compute shader probe consisting of
+ * deterministic ALU operations on r0..r7 ending with FLOW_END (flow=15).
+ */
+FuzzCase synth_isa_case(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu_arch,
+                        bool validate_spirv, bool execute_lockstep) {
+    FuzzCase fc;
+    fc.seed_id = seed_id;
+    fc.lane = FuzzLane::LaneA_IsaSynth;
+    fc.gpu_arch = gpu_arch;
+    fc.stage = ShaderStage::Compute;
+    fc.validate_spirv = validate_spirv;
+    fc.execute_lockstep = execute_lockstep;
+
+    for (uint32_t i = 0; i < 8; ++i) {
+        fc.initial_regs[i] = static_cast<uint32_t>(rng());
+    }
+
+    const uint32_t num_insns = 2 + static_cast<uint32_t>(rng() % 5);
+    fc.valhall_words.reserve(num_insns);
+    for (uint32_t i = 0; i < num_insns; ++i) {
+        const uint8_t flow = (i + 1 == num_insns) ? 15u : 0u;
+        const uint8_t dst = static_cast<uint8_t>(rng() % 8);
+        const uint8_t src0 = static_cast<uint8_t>(rng() % 8);
+        const uint8_t src1 = static_cast<uint8_t>(rng() % 8);
+        uint64_t word = 0;
+        switch (rng() % 4) {
+            case 0:
+                word = enc_iadd_u32(dst, src0, src1, flow);
+                break;
+            case 1:
+                word = enc_iadd_imm_i32(dst, src0, static_cast<int32_t>(rng() % 201) - 100, flow);
+                break;
+            case 2:
+                word = enc_mov_i32(dst, src0, flow);
+                break;
+            default:
+                word = enc_icmp_s32(dst, src0, src1, static_cast<uint8_t>(rng() % 6), flow);
+                break;
+        }
+        fc.valhall_words.push_back(word);
+    }
+    return fc;
+}
+
+bool read_file_bytes(const std::string &path, std::vector<uint8_t> &out) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    ifs.seekg(0, std::ios::end);
+    std::streamoff sz = ifs.tellg();
+    if (sz < 0) return false;
+    ifs.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    if (sz > 0) {
+        ifs.read(reinterpret_cast<char *>(out.data()), sz);
+    }
+    return ifs.good() || ifs.eof();
+}
+
+ShaderStage parse_stage(const std::string &s) {
+    if (s == "vertex") return ShaderStage::Vertex;
+    if (s == "varying") return ShaderStage::Varying;
+    if (s == "fragment") return ShaderStage::Fragment;
+    if (s == "pilot") return ShaderStage::Pilot;
+    if (s == "blend") return ShaderStage::Blend;
+    return ShaderStage::Compute;
+}
+
+void print_usage(const char *argv0) {
+    std::fprintf(stderr,
+                 "Usage: %s [options]\n"
+                 "  --mode=isa|corpus|replay-single|convert-v1|corpus-info\n"
+                 "  --workers=N          Worker processes (default: 1)\n"
+                 "  --timeout-ms=MS      Per-case watchdog timeout in ms (default: 2000)\n"
+                 "  --cases=N            Number of ISA cases to run (default: 50)\n"
+                 "  --seed=N             PRNG seed (default: 1337)\n"
+                 "  --arch=N             Valhall GPU arch 9..14 (default: 11)\n"
+                 "  --corpus=PATH        NVHC v1 or v2 corpus file\n"
+                 "  --out=PATH           Output NVHC v2 path (for --mode=convert-v1)\n"
+                 "  --out-dir=DIR        Triage reproducer directory (default: fuzzer_out)\n"
+                 "  --json-report=PATH   Optional JSON summary output path\n"
+                 "  --input=PATH         Raw Valhall binary (for --mode=replay-single)\n"
+                 "  --state=PATH         Initial 64xu32 register binary (for --mode=replay-single)\n"
+                 "  --stage=STAGE        Shader stage: compute|vertex|fragment (default: compute)\n"
+                 "  --no-validate        Skip spirv-val validation\n"
+                 "  --no-exec            Skip Lavapipe lockstep execution\n",
+                 argv0);
+}
+
+bool load_any_corpus(const std::string &path, CorpusDb &db) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    char magic[4] = {};
+    uint32_t ver = 0;
+    ifs.read(magic, 4);
+    ifs.read(reinterpret_cast<char *>(&ver), 4);
+    ifs.close();
+    if (std::memcmp(magic, "NVH2", 4) == 0 && ver == 2) return db.load_nvh2(path);
+    if (std::memcmp(magic, "NVHC", 4) == 0 && ver == 1)
+        return db.import_nvh1(path, SourceCompiler::Hardware);
+    return false;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    std::string mode = "isa";
+    uint32_t workers = 1;
+    uint32_t timeout_ms = 2000;
+    uint32_t cases = 50;
+    uint64_t seed = 1337;
+    uint8_t gpu_arch = 11;
+    std::string corpus_path;
+    std::string tap_dir;
+    std::string compiler_str = "panvk";
+    std::string out_path;
+    std::string out_dir = "fuzzer_out";
+    std::string json_report_path;
+    std::string input_path;
+    std::string state_path;
+    ShaderStage stage = ShaderStage::Compute;
+    bool validate_spirv = true;
+    bool execute_lockstep = true;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto starts = [&](const char *prefix) {
+            return arg.rfind(prefix, 0) == 0;
+        };
+        if (arg == "--help" || arg == "-h") {
+            print_usage(argv[0]);
+            return 0;
+        } else if (starts("--mode=")) {
+            mode = arg.substr(7);
+        } else if (starts("--workers=")) {
+            workers = static_cast<uint32_t>(std::strtoul(arg.substr(10).c_str(), nullptr, 10));
+        } else if (starts("--timeout-ms=")) {
+            timeout_ms = static_cast<uint32_t>(std::strtoul(arg.substr(13).c_str(), nullptr, 10));
+        } else if (starts("--cases=")) {
+            cases = static_cast<uint32_t>(std::strtoul(arg.substr(8).c_str(), nullptr, 10));
+        } else if (starts("--seed=")) {
+            seed = std::strtoull(arg.substr(7).c_str(), nullptr, 10);
+        } else if (starts("--arch=")) {
+            gpu_arch = static_cast<uint8_t>(std::strtoul(arg.substr(7).c_str(), nullptr, 10));
+        } else if (starts("--tap-dir=")) {
+            tap_dir = arg.substr(10);
+        } else if (starts("--compiler=")) {
+            compiler_str = arg.substr(11);
+        } else if (starts("--corpus=")) {
+            corpus_path = arg.substr(9);
+        } else if (starts("--out=")) {
+            out_path = arg.substr(6);
+        } else if (starts("--out-dir=")) {
+            out_dir = arg.substr(10);
+        } else if (starts("--json-report=")) {
+            json_report_path = arg.substr(14);
+        } else if (starts("--input=")) {
+            input_path = arg.substr(8);
+        } else if (starts("--state=")) {
+            state_path = arg.substr(8);
+        } else if (starts("--stage=")) {
+            stage = parse_stage(arg.substr(8));
+        } else if (arg == "--no-validate") {
+            validate_spirv = false;
+        } else if (arg == "--no-exec") {
+            execute_lockstep = false;
+        } else {
+            std::fprintf(stderr, "Unknown argument: %s\n", arg.c_str());
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (mode == "dump-spec-names") {
+        for (uint32_t id = 0; id < nterp::kNterpTotalSpecs; ++id) {
+            const auto &m = nterp::kNterpOpMeta[id];
+            std::printf("%u\t%s%s%s\t%u\t%u\n", id, m.name,
+                        (m.variant && m.variant[0]) ? "." : "",
+                        (m.variant && m.variant[0]) ? m.variant : "",
+                        static_cast<unsigned>(m.since), static_cast<unsigned>(m.until));
+        }
+        return 0;
+    }
+
+    if (mode == "ingest-tap") {
+        if (tap_dir.empty() || out_path.empty()) {
+            std::fprintf(stderr, "--mode=ingest-tap requires --tap-dir=<dir> and --out=<out.nvh2>\n");
+            return 2;
+        }
+        CorpusDb db;
+        if (!corpus_path.empty()) {
+            load_any_corpus(corpus_path, db);
+        }
+        SourceCompiler comp = SourceCompiler::PanVK;
+        if (compiler_str == "ddk") comp = SourceCompiler::DdkR54p3;
+        else if (compiler_str == "synth") comp = SourceCompiler::Synth;
+        else if (compiler_str == "hw") comp = SourceCompiler::Hardware;
+        size_t added = db.ingest_tap_dir(tap_dir, comp);
+        if (!db.save_nvh2(out_path)) {
+            std::fprintf(stderr, "Failed to write NVHC v2 corpus: %s\n", out_path.c_str());
+            return 1;
+        }
+        std::printf("Ingested %zu new shaders from %s -> %s (total=%zu, unique_specs=%u/639)\n",
+                    added, tap_dir.c_str(), out_path.c_str(), db.size(),
+                    popcount_spec_bitmap(db.merged_spec_bitmap()));
+        return 0;
+    }
+
+    if (mode == "fill-specs") {
+        if (out_path.empty()) {
+            std::fprintf(stderr, "--mode=fill-specs requires --out=<out.nvh2> (optional --corpus=<in.nvh2>)\n");
+            return 2;
+        }
+        CorpusDb db;
+        if (!corpus_path.empty()) {
+            load_any_corpus(corpus_path, db);
+        }
+        uint32_t before = popcount_spec_bitmap(db.merged_spec_bitmap());
+        size_t added = db.fill_missing_specs();
+        uint32_t after = popcount_spec_bitmap(db.merged_spec_bitmap());
+        if (!db.save_nvh2(out_path)) {
+            std::fprintf(stderr, "Failed to write NVHC v2 corpus: %s\n", out_path.c_str());
+            return 1;
+        }
+        std::printf("Filled %zu missing specs -> %s (total=%zu, unique_specs: %u -> %u/639)\n",
+                    added, out_path.c_str(), db.size(), before, after);
+        return 0;
+    }
+
+    if (mode == "convert-v1") {
+        if (corpus_path.empty() || out_path.empty()) {
+            std::fprintf(stderr, "--mode=convert-v1 requires --corpus=<v1.bin> and --out=<v2.nvh2>\n");
+            return 2;
+        }
+        CorpusDb db;
+        if (!db.import_nvh1(corpus_path, SourceCompiler::Hardware)) {
+            std::fprintf(stderr, "Failed to import NVHC v1 corpus: %s\n", corpus_path.c_str());
+            return 1;
+        }
+        if (!db.save_nvh2(out_path)) {
+            std::fprintf(stderr, "Failed to write NVHC v2 corpus: %s\n", out_path.c_str());
+            return 1;
+        }
+        auto merged = db.merged_spec_bitmap();
+        std::printf("Converted %zu shaders from %s -> %s (unique Valhall specs: %u/639)\n",
+                    db.size(), corpus_path.c_str(), out_path.c_str(),
+                    popcount_spec_bitmap(merged));
+        return 0;
+    }
+
+    if (mode == "corpus-info") {
+        if (corpus_path.empty()) {
+            std::fprintf(stderr, "--mode=corpus-info requires --corpus=<path>\n");
+            return 2;
+        }
+        CorpusDb db;
+        if (!load_any_corpus(corpus_path, db)) {
+            std::fprintf(stderr, "Failed to load corpus: %s\n", corpus_path.c_str());
+            return 1;
+        }
+        auto merged = db.merged_spec_bitmap();
+        std::printf("Corpus: %s\nEntries: %zu\nUnique Valhall specs covered: %u/639\n",
+                    corpus_path.c_str(), db.size(), popcount_spec_bitmap(merged));
+        return 0;
+    }
+
+    if (mode == "replay-single") {
+        if (input_path.empty()) {
+            std::fprintf(stderr, "--mode=replay-single requires --input=<guest_valhall.bin>\n");
+            return 2;
+        }
+        std::vector<uint8_t> raw;
+        if (!read_file_bytes(input_path, raw) || (raw.size() % 8) != 0 || raw.empty()) {
+            std::fprintf(stderr, "Failed to read valid Valhall binary: %s\n", input_path.c_str());
+            return 1;
+        }
+        FuzzCase fc;
+        fc.seed_id = 0;
+        fc.lane = FuzzLane::LaneB_CorpusMut;
+        fc.gpu_arch = gpu_arch;
+        fc.stage = stage;
+        fc.validate_spirv = validate_spirv;
+        fc.execute_lockstep = execute_lockstep;
+        fc.valhall_words.resize(raw.size() / 8);
+        std::memcpy(fc.valhall_words.data(), raw.data(), raw.size());
+        if (!state_path.empty()) {
+            std::vector<uint8_t> st;
+            if (read_file_bytes(state_path, st) && st.size() >= fc.initial_regs.size() * 4) {
+                std::memcpy(fc.initial_regs.data(), st.data(), fc.initial_regs.size() * 4);
+            }
+        }
+        OracleV2s v2s;
+        std::string err;
+        if (execute_lockstep && !v2s.init(err)) {
+            std::fprintf(stderr, "OracleV2s init failed: %s\n", err.c_str());
+            return 1;
+        }
+        OracleNterp nterp;
+        OracleResult res = v2s.run_case(fc, nterp);
+        std::printf("Replay status: %s (spv_words=%zu, spec_bits=%u)\n",
+                    oracle_status_name(res.status), res.translated_spv.size(),
+                    res.coverage.spec_count());
+        if (!res.detail.empty()) {
+            std::printf("Detail: %s\n", res.detail.c_str());
+        }
+        return (res.status == OracleStatus::Ok || res.status == OracleStatus::TranslateExpectedReject)
+                   ? 0
+                   : 1;
+    }
+
+    std::vector<FuzzCase> batch;
+    if (mode == "isa") {
+        std::mt19937_64 rng(seed);
+        batch.reserve(cases);
+        for (uint32_t i = 0; i < cases; ++i) {
+            batch.push_back(synth_isa_case(i, rng, gpu_arch, validate_spirv, execute_lockstep));
+        }
+    } else if (mode == "corpus") {
+        if (corpus_path.empty()) {
+            std::fprintf(stderr, "--mode=corpus requires --corpus=<path>\n");
+            return 2;
+        }
+        CorpusDb db;
+        if (!load_any_corpus(corpus_path, db)) {
+            std::fprintf(stderr, "Failed to load corpus: %s\n", corpus_path.c_str());
+            return 1;
+        }
+        batch.reserve(db.size());
+        uint64_t idx = 0;
+        for (const auto &entry : db.entries()) {
+            if (entry.valhall_bytes.empty() || (entry.valhall_bytes.size() % 8) != 0) continue;
+            FuzzCase fc;
+            fc.seed_id = idx++;
+            fc.lane = FuzzLane::LaneB_CorpusMut;
+            fc.gpu_arch = entry.gpu_arch;
+            fc.stage = entry.stage;
+            fc.validate_spirv = validate_spirv;
+            // Real harvested shaders require descriptor/buffer context for execution unless
+            // a snapshot is attached; translate + spirv-val runs unconditionally.
+            fc.execute_lockstep = execute_lockstep && !entry.exec_snapshot.ssbos.empty();
+            fc.valhall_words.resize(entry.valhall_bytes.size() / 8);
+            std::memcpy(fc.valhall_words.data(), entry.valhall_bytes.data(),
+                        entry.valhall_bytes.size());
+            fc.fau_words = entry.exec_snapshot.fau_words;
+            batch.push_back(std::move(fc));
+        }
+    } else {
+        std::fprintf(stderr, "Unknown mode: %s\n", mode.c_str());
+        print_usage(argv[0]);
+        return 2;
+    }
+
+    WorkerPoolConfig wcfg;
+    wcfg.num_workers = workers > 0 ? workers : 1;
+    wcfg.case_timeout_ms = timeout_ms > 0 ? timeout_ms : 2000;
+    wcfg.init_vulkan = execute_lockstep && (mode == "isa");
+
+    WorkerPool pool(wcfg);
+    std::string start_err;
+    if (!pool.start(start_err)) {
+        std::fprintf(stderr, "Failed to start WorkerPool: %s\n", start_err.c_str());
+        return 1;
+    }
+
+    TriageStore triage(out_dir, argv[0]);
+    CoverageMap total_cov;
+    uint64_t counts[8] = {};
+
+    auto t0 = std::chrono::steady_clock::now();
+    pool.run_batch(batch, [&](size_t /*idx*/, const FuzzCase &fc, const OracleResult &res) {
+        counts[static_cast<uint8_t>(res.status)]++;
+        total_cov.merge(res.coverage);
+        if (res.status != OracleStatus::Ok &&
+            res.status != OracleStatus::TranslateExpectedReject) {
+            triage.record(fc, res);
+        }
+    });
+    auto t1 = std::chrono::steady_clock::now();
+    pool.stop();
+
+    double elapsed_sec =
+        std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count();
+    double cases_per_sec = elapsed_sec > 0.0 ? (static_cast<double>(batch.size()) / elapsed_sec) : 0.0;
+
+    std::printf("panthor_fuzzer [%s]: %zu cases in %.3fs (%.1f cases/sec, workers=%u, respawns=%llu)\n",
+                mode.c_str(), batch.size(), elapsed_sec, cases_per_sec, wcfg.num_workers,
+                static_cast<unsigned long long>(pool.respawn_count()));
+    std::printf("  ok=%llu expected_reject=%llu internal_err=%llu spv_val_fail=%llu "
+                "exec_err=%llu diff=%llu crash=%llu timeout=%llu\n",
+                static_cast<unsigned long long>(counts[0]),
+                static_cast<unsigned long long>(counts[1]),
+                static_cast<unsigned long long>(counts[2]),
+                static_cast<unsigned long long>(counts[3]),
+                static_cast<unsigned long long>(counts[4]),
+                static_cast<unsigned long long>(counts[5]),
+                static_cast<unsigned long long>(counts[6]),
+                static_cast<unsigned long long>(counts[7]));
+    std::printf("  coverage: specs=%u/639 mod_buckets=%u spv_opcodes=%u unique_failure_buckets=%zu\n",
+                total_cov.spec_count(), total_cov.mod_bucket_count(), total_cov.spv_op_count(),
+                triage.unique_buckets());
+
+    if (!json_report_path.empty()) {
+        std::ofstream jfs(json_report_path);
+        if (jfs.is_open()) {
+            jfs << "{\n"
+                << "  \"mode\": \"" << mode << "\",\n"
+                << "  \"cases\": " << batch.size() << ",\n"
+                << "  \"elapsed_sec\": " << elapsed_sec << ",\n"
+                << "  \"cases_per_sec\": " << cases_per_sec << ",\n"
+                << "  \"workers\": " << wcfg.num_workers << ",\n"
+                << "  \"respawns\": " << pool.respawn_count() << ",\n"
+                << "  \"ok\": " << counts[0] << ",\n"
+                << "  \"expected_reject\": " << counts[1] << ",\n"
+                << "  \"internal_err\": " << counts[2] << ",\n"
+                << "  \"spv_val_fail\": " << counts[3] << ",\n"
+                << "  \"exec_err\": " << counts[4] << ",\n"
+                << "  \"diff\": " << counts[5] << ",\n"
+                << "  \"crash\": " << counts[6] << ",\n"
+                << "  \"timeout\": " << counts[7] << ",\n"
+                << "  \"specs_covered\": " << total_cov.spec_count() << ",\n"
+                << "  \"mod_buckets\": " << total_cov.mod_bucket_count() << ",\n"
+                << "  \"spv_opcodes\": " << total_cov.spv_op_count() << ",\n"
+                << "  \"unique_failure_buckets\": " << triage.unique_buckets() << "\n"
+                << "}\n";
+        }
+    }
+
+    return triage.unique_buckets() == 0 ? 0 : 1;
+}

@@ -74,4 +74,13 @@ void nterp_csf_gfx_consume_tiler_queue(uint64_t tiler_va) noexcept;
 /** Discards any pending queued draws (used by unit tests between isolated runs). */
 void nterp_csf_gfx_clear_queues() noexcept;
 
+
+/** Opt-in shader tap when PANTHOR_FUZZ_TAP_DIR is set (zero-overhead no-op otherwise). */
+void nterp_fuzz_tap_dump_shader(const char *stage,
+                                uint8_t gpu_arch,
+                                const uint8_t *code,
+                                size_t code_bytes,
+                                const uint32_t *fau_words,
+                                uint32_t fau_count) noexcept;
+
 } // namespace nterp

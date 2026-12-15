@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""
+Valhall NVHC v2 Corpus Coverage Report Generator (Milestone F2.3).
+
+Parses an NVHC v2 corpus file directly, computes per-spec hit counts across all
+639 Valhall v9-v14 specs, breaks down entries by compiler/stage/arch, and emits
+both JSON and Markdown reports.
+"""
+
+import argparse
+import json
+import struct
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+STAGE_NAMES = {
+    0: "compute",
+    1: "vertex",
+    2: "varying",
+    3: "fragment",
+    4: "pilot",
+    5: "blend",
+}
+
+COMPILER_NAMES = {
+    0: "unknown",
+    1: "panvk",
+    2: "ddk_r54p3",
+    3: "synth",
+    4: "hardware",
+}
+
+
+def load_spec_names(fuzzer_bin: Path) -> dict:
+    res = subprocess.run([str(fuzzer_bin), "--mode=dump-spec-names"],
+                         capture_output=True, text=True, check=True)
+    names = {}
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            names[int(parts[0])] = parts[1]
+    return names
+
+
+def parse_nvh2(path: Path):
+    data = path.read_bytes()
+    if len(data) < 20 or data[:4] != b"NVH2":
+        raise ValueError(f"Not a valid NVH2 file: {path}")
+    version, count, index_offset = struct.unpack_from("<IIQ", data, 4)
+    if version != 2:
+        raise ValueError(f"Unsupported NVH2 version {version}")
+
+    offsets = [struct.unpack_from("<Q", data, index_offset + i * 40 + 32)[0] for i in range(count)]
+    entries = []
+    for off in offsets:
+        sha = data[off:off + 32].hex()
+        arch, stage, comp, flags = struct.unpack_from("<BBBB", data, off + 32)
+        bitmap = data[off + 36:off + 116]
+        name_len, vh_len, sec_len, spv_len = struct.unpack_from("<IIII", data, off + 116)
+        name_start = off + 132
+        name = data[name_start:name_start + name_len].decode("utf-8", errors="replace")
+        entries.append({
+            "sha256": sha,
+            "gpu_arch": arch,
+            "stage": STAGE_NAMES.get(stage, f"stage_{stage}"),
+            "compiler": COMPILER_NAMES.get(comp, f"comp_{comp}"),
+            "has_snapshot": bool(flags & 1),
+            "name": name,
+            "valhall_bytes": vh_len,
+            "bitmap": bitmap,
+        })
+    return entries
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate Valhall 639-spec coverage report for NVHC v2 corpus")
+    parser.add_argument("--corpus", required=True, help="Input NVHC v2 file")
+    parser.add_argument("--fuzzer", default="build/tools/fuzzer/panthor_fuzzer",
+                        help="Path to panthor_fuzzer binary (for spec names)")
+    parser.add_argument("--json-out", default="", help="Optional JSON report path")
+    parser.add_argument("--md-out", default="", help="Optional Markdown report path")
+    args = parser.parse_args()
+
+    spec_names = load_spec_names(Path(args.fuzzer))
+    entries = parse_nvh2(Path(args.corpus))
+
+    spec_hits = Counter()
+    by_compiler = Counter()
+    by_stage = Counter()
+    by_arch = Counter()
+
+    for e in entries:
+        by_compiler[e["compiler"]] += 1
+        by_stage[e["stage"]] += 1
+        by_arch[f"v{e['gpu_arch']}"] += 1
+        bm = e["bitmap"]
+        for spec_id in range(639):
+            if (bm[spec_id >> 3] >> (spec_id & 7)) & 1:
+                spec_hits[spec_id] += 1
+
+    covered = len(spec_hits)
+    missing = [
+        {"id": sid, "name": spec_names.get(sid, f"spec_{sid}")}
+        for sid in range(639)
+        if spec_hits[sid] == 0
+    ]
+    top_specs = [
+        {"id": sid, "name": spec_names.get(sid, f"spec_{sid}"), "shaders": cnt}
+        for sid, cnt in spec_hits.most_common(20)
+    ]
+
+    report = {
+        "corpus": str(args.corpus),
+        "total_shaders": len(entries),
+        "covered_specs": covered,
+        "total_specs": 639,
+        "coverage_pct": round(100.0 * covered / 639.0, 2),
+        "by_compiler": dict(by_compiler),
+        "by_stage": dict(by_stage),
+        "by_arch": dict(by_arch),
+        "top_specs": top_specs,
+        "missing_specs": missing,
+    }
+
+    if args.json_out:
+        Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json_out).write_text(json.dumps(report, indent=2) + "\n")
+
+    md_lines = [
+        f"# Valhall Corpus Coverage Report (`{Path(args.corpus).name}`)",
+        "",
+        f"- **Total deduplicated shaders:** {len(entries)}",
+        f"- **Valhall spec coverage:** **{covered} / 639 ({report['coverage_pct']}%)**",
+        f"- **By compiler:** {dict(by_compiler)}",
+        f"- **By stage:** {dict(by_stage)}",
+        f"- **By arch:** {dict(by_arch)}",
+        "",
+        "## Top 15 Specs by Shader Hit Count",
+        "",
+        "| Spec ID | Opcode | Shaders |",
+        "| ---: | :--- | ---: |",
+    ]
+    for item in top_specs[:15]:
+        md_lines.append(f"| {item['id']} | `{item['name']}` | {item['shaders']} |")
+    if missing:
+        md_lines.extend(["", f"## Missing Specs ({len(missing)})", ""])
+        for m in missing[:30]:
+            md_lines.append(f"- `{m['id']}`: `{m['name']}`")
+
+    md_text = "\n".join(md_lines) + "\n"
+    if args.md_out:
+        Path(args.md_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.md_out).write_text(md_text)
+
+    print(f"Coverage: {covered}/639 ({report['coverage_pct']}%) across {len(entries)} shaders "
+          f"(compilers={dict(by_compiler)}, stages={dict(by_stage)})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

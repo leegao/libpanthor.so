@@ -15,7 +15,74 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_set>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
+
+
+namespace nterp {
+
+void nterp_fuzz_tap_dump_shader(const char *stage,
+                                uint8_t gpu_arch,
+                                const uint8_t *code,
+                                size_t code_bytes,
+                                const uint32_t *fau_words,
+                                uint32_t fau_count) noexcept {
+    static const char *tap_dir = []() -> const char * {
+        const char *env = std::getenv("PANTHOR_FUZZ_TAP_DIR");
+        return (env && env[0] != '\0') ? env : nullptr;
+    }();
+    if (!tap_dir || !stage || !code || code_bytes == 0u || (code_bytes % 8u) != 0u) return;
+
+    uint64_t h = 14695981039346656037ULL;
+    for (const char *c = stage; *c; ++c) {
+        h ^= static_cast<uint8_t>(*c);
+        h *= 1099511628211ULL;
+    }
+    h ^= gpu_arch;
+    h *= 1099511628211ULL;
+    for (size_t i = 0; i < code_bytes; ++i) {
+        h ^= code[i];
+        h *= 1099511628211ULL;
+    }
+
+    char base[512];
+    std::snprintf(base, sizeof(base), "%s/%s_a%u_%016llx",
+                  tap_dir, stage, static_cast<unsigned>(gpu_arch),
+                  static_cast<unsigned long long>(h));
+    char bin_path[540];
+    std::snprintf(bin_path, sizeof(bin_path), "%s.bin", base);
+
+    // Atomic O_CREAT | O_EXCL deduplicates across concurrent processes without races.
+    int fd = ::open(bin_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return;
+    size_t written = 0;
+    while (written < code_bytes) {
+        ssize_t n = ::write(fd, code + written, code_bytes - written);
+        if (n <= 0) break;
+        written += static_cast<size_t>(n);
+    }
+    ::close(fd);
+
+    char meta_path[540];
+    std::snprintf(meta_path, sizeof(meta_path), "%s.meta", base);
+    FILE *mf = std::fopen(meta_path, "wb");
+    if (mf) {
+        std::fprintf(mf, "stage=%s\ngpu_arch=%u\ncode_bytes=%zu\nfau_count=%u\n",
+                     stage, static_cast<unsigned>(gpu_arch), code_bytes, fau_count);
+        if (fau_words && fau_count > 0u) {
+            std::fprintf(mf, "fau_hex=");
+            for (uint32_t i = 0; i < fau_count && i < 64u; ++i) {
+                std::fprintf(mf, "%08x%s", fau_words[i], (i + 1u < fau_count && i + 1u < 64u) ? "," : "");
+            }
+            std::fprintf(mf, "\n");
+        }
+        std::fclose(mf);
+    }
+}
+
+} // namespace nterp
 
 namespace {
 
@@ -727,6 +794,8 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     /* Route compute dispatches to valhall2spirv/libvulkend by default (PANTHOR_EXEC_BACKEND
      * unset or "valhall2spirv"), or on large dispatches (> PANTHOR_NTERP_MAX_THREADS) when
      * rolled back via PANTHOR_EXEC_BACKEND=nterp; skip pathological >1M-thread stress shaders. */
+    nterp::nterp_fuzz_tap_dump_shader("compute", 11u, code.data(), code.size(),
+                                      fau_words, fau_word_count);
     const uint64_t max_threads = g_max_threads.load(std::memory_order_relaxed);
     constexpr uint64_t kMaxVulkendComputeThreads = 1048576ULL;
     uint64_t total_threads = static_cast<uint64_t>(wgx) * wgy * wgz * lsx * lsy * lsz;

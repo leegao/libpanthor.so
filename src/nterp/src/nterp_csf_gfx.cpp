@@ -1518,6 +1518,15 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
     read_fau_words(mem, reg64(st, 8u), draw.pos_fau, &draw.pos_fau_cnt);
     read_fau_words(mem, reg64(st, vary_fau_sel ? 10u : 8u), draw.vary_fau, &draw.vary_fau_cnt);
     read_fau_words(mem, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
+    if (!draw.pos_code.empty())
+        nterp_fuzz_tap_dump_shader("vertex", 11u, draw.pos_code.data(), draw.pos_code.size(),
+                                   draw.pos_fau, draw.pos_fau_cnt);
+    if (!draw.vary_code.empty())
+        nterp_fuzz_tap_dump_shader("varying", 11u, draw.vary_code.data(), draw.vary_code.size(),
+                                   draw.vary_fau, draw.vary_fau_cnt);
+    if (!draw.frag_code.empty())
+        nterp_fuzz_tap_dump_shader("fragment", 11u, draw.frag_code.data(), draw.frag_code.size(),
+                                   draw.frag_fau, draw.frag_fau_cnt);
 
     read_tsd_ptrs(mem, reg64(st, 24u), &draw.pos_tls, &draw.pos_wls);
     read_tsd_ptrs(mem, reg64(st, vary_tsd_sel ? 26u : 24u), &draw.vary_tls, &draw.vary_wls);
