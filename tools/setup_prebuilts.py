@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract predownloaded Vulkan ICD, VK CTS, and upstream kernel source archives.
+"""Extract predownloaded Vulkan ICD, VK CTS, SPIRV-Tools, and upstream kernel source archives.
 
 Targets (relative to repo root):
   - third_party/prebuilts/ddk_r54p3_vulkan_icd/
@@ -8,6 +8,9 @@ Targets (relative to repo root):
       from predownloaded/vulkan_panfrost.tar.xz
   - third_party/prebuilts/vkcts/
       from predownloaded/vkcts-bookworm-vulkan_headless-Release.zip
+  - third_party/prebuilts/spirv-tools/
+      from predownloaded/spirv-tools-linux-x86_64.tar.xz
+      (binaries installed under spirv-tools/bin/, where consumers look for them)
   - panthor_ko/upstream/
       manifest-driven from panthor_ko/upstream_files.txt + predownloaded/panthor_ko_src.zip
   - mali_kbase_ko/AX504X08X-r54p3/upstream/
@@ -265,6 +268,42 @@ def setup_vkcts(
     return True
 
 
+def setup_spirv_tools(
+    repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
+) -> bool:
+    candidates = [
+        predownloaded / "spirv-tools-linux-x86_64.tar.xz",
+        predownloaded / "spirv-tools.tar.xz",
+    ]
+    archive = next((p for p in candidates if p.is_file()), None)
+    if not archive:
+        print(f"[skip] spirv_tools: archive not found in {predownloaded}")
+        return False
+
+    dst = prebuilts / "spirv-tools"
+    with tempfile.TemporaryDirectory(prefix="setup_spirv_tools_") as tmp:
+        staging = Path(tmp)
+        extract_tar_xz(archive, staging)
+        payload = find_payload_root(
+            staging,
+            ["bin/spirv-as", "bin/spirv-val", "spirv-as", "spirv-val"],
+        )
+        # The tarball is flat (./spirv-as, ./spirv-val, ...), but consumers
+        # (tools/fuzzer/*, valhall2spirv) look under spirv-tools/bin/.
+        # Normalize flat, bin/, and wrapped layouts to dst/bin/.
+        if (payload / "bin" / "spirv-as").exists() or (payload / "bin" / "spirv-val").exists():
+            bin_src = payload / "bin"
+        else:
+            bin_src = payload
+        install_dir(bin_src, dst / "bin", clean=clean)
+    bin_dst = dst / "bin"
+    for tool in bin_dst.iterdir():
+        if tool.is_file() and not tool.is_symlink():
+            tool.chmod(tool.stat().st_mode | 0o111)
+    print(f"[ok]   spirv_tools -> {dst} (from {archive.name})")
+    return True
+
+
 def setup_panthor_upstream(
     repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
 ) -> bool:
@@ -324,7 +363,7 @@ def setup_kbase_upstream(
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
-        description="Extract predownloaded ICD, VK CTS, and upstream kernel source archives."
+        description="Extract predownloaded ICD, VK CTS, SPIRV-Tools, and upstream kernel source archives."
     )
     parser.add_argument(
         "--predownloaded-dir",
@@ -348,6 +387,8 @@ def main() -> int:
             "ddk_r54p3",
             "vulkan_panfrost",
             "vkcts",
+            "spirv_tools",
+            "spirv-tools",
         ],
         default="all",
         help="Extract only a specific bundle or group (default: all).",
@@ -368,9 +409,12 @@ def main() -> int:
         "ddk_r54p3": setup_ddk_r54p3,
         "vulkan_panfrost": setup_vulkan_panfrost,
         "vkcts": setup_vkcts,
+        "spirv_tools": setup_spirv_tools,
         "panthor_upstream": setup_panthor_upstream,
         "kbase_upstream": setup_kbase_upstream,
     }
+    if args.only == "spirv-tools":
+        args.only = "spirv_tools"
     if args.only == "all":
         targets = list(dispatch.keys())
     elif args.only == "upstream":
