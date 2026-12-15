@@ -136,7 +136,7 @@ def main() -> int:
     build_dir = Path(args.build_dir).resolve() if args.build_dir else (repo / "build")
     samples_dir = Path(__file__).resolve().parent
     manifest = json.loads((samples_dir / "manifest.json").read_text())
-    spv_as = repo / "third_party/prebuilts/spirv-tools/bin/spirv-as"
+    spv_as = repo / "third_party/prebuilts/spirv-tools/spirv-as"
 
     samples = manifest["samples"]
     if args.sample:

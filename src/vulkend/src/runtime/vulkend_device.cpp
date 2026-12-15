@@ -330,6 +330,14 @@ int vulkend_exec_cs_compute(struct vulkend_device *dev,
     if (!vulkend::gpu::decode_compute_job(dev->mem, dev->cfg.gpu_arch, as_nr, opcode,
                                            regs, reg_count, &job,
                                            on_fault_trampoline, dev)) {
+        const char *e = std::getenv("PANTHOR_EXEC_DEBUG");
+        if (e && std::atoi(e) > 0) {
+            std::fprintf(stderr, "[vulkend] COMPUTE_REJECT why=decode_compute_job spd=0x%llx tsd=0x%llx fau=0x%llx srt=0x%llx\n",
+                         (unsigned long long)(((uint64_t)regs[41] << 32) | regs[40]),
+                         (unsigned long long)(((uint64_t)regs[43] << 32) | regs[42]),
+                         (unsigned long long)(((uint64_t)regs[45] << 32) | regs[44]),
+                         (unsigned long long)(((uint64_t)regs[47] << 32) | regs[46]));
+        }
         return -1;
     }
     if (job.is_indirect) {
@@ -337,7 +345,16 @@ int vulkend_exec_cs_compute(struct vulkend_device *dev,
     } else {
         dev->stats.compute_dispatches++;
     }
-    return dev->runtime.exec_compute(job, &dev->stats, on_fault_trampoline, dev) ? 0 : -1;
+    bool ok = dev->runtime.exec_compute(job, &dev->stats, on_fault_trampoline, dev);
+    if (!ok) {
+        const char *e = std::getenv("PANTHOR_EXEC_DEBUG");
+        if (e && std::atoi(e) > 0) {
+            std::fprintf(stderr, "[vulkend] COMPUTE_REJECT why=exec_compute shader=0x%llx insns=%zu spd=0x%llx tsd=0x%llx\n",
+                         (unsigned long long)job.spd.binary_va, job.spd.code.size() / 8u,
+                         (unsigned long long)(((uint64_t)regs[41] << 32) | regs[40]), (unsigned long long)(((uint64_t)regs[43] << 32) | regs[42]));
+        }
+    }
+    return ok ? 0 : -1;
 }
 
 int vulkend_exec_graphics(struct vulkend_device *dev,

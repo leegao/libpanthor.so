@@ -114,7 +114,7 @@ int main() {
     const std::string repo_root = PANTHOR_REPO_ROOT;
     const std::string build_dir = PANTHOR_BUILD_DIR;
     const std::string scratch = std::string(PANTHOR_FUZZER_TEST_SCRATCH) + "/lane_c_test_work";
-    const std::string spv_bin_dir = repo_root + "/third_party/prebuilts/spirv-tools/bin";
+    const std::string spv_bin_dir = repo_root + "/third_party/prebuilts/spirv-tools";
 
     CHECK(run_shell("rm -rf \"" + scratch + "\" && mkdir -p \"" + scratch + "\"") == 0);
 

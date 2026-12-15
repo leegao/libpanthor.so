@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "vulkend_runtime_internal.h"
 
 #include <algorithm>
@@ -127,7 +129,16 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
             int rc = prov.ops.translate_to_spirv(prov.ctx, req, &tmp);
             if (tmp.illegal_encoding || tmp.status == VULKEND_TRANSLATE_ERR_ILLEGAL_ENC) {
                 if (out_illegal_encoding) *out_illegal_encoding = true;
-                if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
+                if (const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG")) {
+                if (std::atoi(dbg_e) > 0) {
+                    std::fprintf(stderr, "[vulkend:cache] TRANSLATE_FAIL prov=%s stage=%u rc=%d status=%d unsupported_op=0x%x fault_pc=0x%x\n",
+                                 prov.ops.name ? prov.ops.name : "?",
+                                 static_cast<unsigned>(req->stage), rc,
+                                 static_cast<int>(tmp.status),
+                                 tmp.unsupported_opcode, tmp.fault_pc_offset);
+                }
+            }
+            if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
                 if (neg_cache_.size() >= 2048u) neg_cache_.clear();
                 neg_cache_[neg_key] = true;
                 return false;
@@ -136,6 +147,13 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
                 spirv_out = tmp;
                 used_provider = &prov;
                 break;
+            }
+            if (const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG"); dbg_e && std::atoi(dbg_e) > 0) {
+                std::fprintf(stderr, "[vulkend:cache] TRANSLATE_FAIL prov=%s stage=%u rc=%d status=%d unsupported_op=0x%x fault_pc=0x%x\n",
+                             prov.ops.name ? prov.ops.name : "?",
+                             static_cast<unsigned>(req->stage), rc,
+                             static_cast<int>(tmp.status),
+                             tmp.unsupported_opcode, tmp.fault_pc_offset);
             }
             if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
         }
@@ -182,6 +200,9 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
     }
 
     if (vr != VK_SUCCESS || mod == VK_NULL_HANDLE) {
+        if (const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG"); dbg_e && std::atoi(dbg_e) > 0) {
+            std::fprintf(stderr, "[vulkend:cache] CREATE_SHADER_MODULE_FAIL vr=%d words=%zu\n", (int)vr, spirv_out.word_count);
+        }
         return false;
     }
     *out_mod = mod;
@@ -243,6 +264,9 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult vr = vk_->create_compute_pipelines(dev_, pipe_cache_, 1, &pipe_ci, nullptr, &pipe);
     if (vr != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
+        if (const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG"); dbg_e && std::atoi(dbg_e) > 0) {
+            std::fprintf(stderr, "[vulkend:cache] CREATE_COMPUTE_PIPELINE_FAIL vr=%d spv_words=%zu\n", (int)vr, pso.spv_words.size());
+        }
         vk_->destroy_shader_module(dev_, mod, nullptr);
         return false;
     }

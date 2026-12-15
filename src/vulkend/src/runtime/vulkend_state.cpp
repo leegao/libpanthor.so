@@ -507,8 +507,26 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             return false;
         }
         vk_rt_fmts[i] = rt_fmts[i].vk_format;
-        if (pass->rts[i].mali_format == 187u && pass->rts[i].swizzle == 0x60au) {
-            vk_rt_fmts[i] = pass->rts[i].srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
+        if (pass->rts[i].swizzle == 0x60au) {
+            switch (pass->rts[i].mali_format) {
+                case 187u:
+                    vk_rt_fmts[i] = pass->rts[i].srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
+                    break;
+                case 67u:
+                    vk_rt_fmts[i] = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+                    break;
+                case 64u:
+                    vk_rt_fmts[i] = VK_FORMAT_B5G6R5_UNORM_PACK16;
+                    break;
+                case 65u:
+                    vk_rt_fmts[i] = VK_FORMAT_B5G5R5A1_UNORM_PACK16;
+                    break;
+                case 186u:
+                    vk_rt_fmts[i] = VK_FORMAT_B4G4R4A4_UNORM_PACK16;
+                    break;
+                default:
+                    break;
+            }
         }
     }
 
@@ -1181,7 +1199,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     }
 
     /* Allocate 64 KiB (4,096-slot) open-addressed BDA hash table for graphics Set 0 Binding 14. */
-    constexpr size_t kGfxBdaTableBytes = VULKEND_BDA_HASH_SLOTS * sizeof(vulkend_bda_hash_slot_t);
+    constexpr size_t kGfxBdaTableBytes = VULKEND_BDA_TOTAL_SLOTS * sizeof(vulkend_bda_hash_slot_t);
     ArenaAllocation gfx_bda_radix{};
     if (!arena_alloc(kGfxBdaTableBytes, 64u, &gfx_bda_radix, stats)) {
         cleanup();
@@ -1845,6 +1863,27 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
                 return false;
             }
             vk_rt_fmts[i] = rt_fmts[i].vk_format;
+            if (first.rts[i].swizzle == 0x60au) {
+                switch (first.rts[i].mali_format) {
+                    case 187u:
+                        vk_rt_fmts[i] = first.rts[i].srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
+                        break;
+                    case 67u:
+                        vk_rt_fmts[i] = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+                        break;
+                    case 64u:
+                        vk_rt_fmts[i] = VK_FORMAT_B5G6R5_UNORM_PACK16;
+                        break;
+                    case 65u:
+                        vk_rt_fmts[i] = VK_FORMAT_B5G5R5A1_UNORM_PACK16;
+                        break;
+                    case 186u:
+                        vk_rt_fmts[i] = VK_FORMAT_B4G4R4A4_UNORM_PACK16;
+                        break;
+                    default:
+                        break;
+                }
+            }
         }
 
         std::lock_guard<std::mutex> lock(exec_mu_);

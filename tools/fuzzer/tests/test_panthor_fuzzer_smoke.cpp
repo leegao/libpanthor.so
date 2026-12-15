@@ -102,28 +102,36 @@ int main() {
     std::printf("[PASS] Lane B Mutator + CoverageQueue: 30 cases, 0 bad, promotions=%llu\n",
                 static_cast<unsigned long long>(queue.promotions()));
 
-    // 3. Lane C: Dual-ICD E2E check on sweep-200 sample compute_01.spvasm.
+    // 3. Lane C: Dual-ICD E2E check on sweep-200 sample compute_01.spvasm (when kernel emulators are built).
     const std::string repo_root = PANTHOR_REPO_ROOT;
     const std::string build_dir = PANTHOR_BUILD_DIR;
-    const std::string scratch = std::string(PANTHOR_FUZZER_TEST_SCRATCH) + "/smoke_spv";
-    std::filesystem::create_directories(scratch);
-    const std::string spv_out = scratch + "/compute_01.spv";
-    const std::string as_cmd =
-        repo_root + "/third_party/prebuilts/spirv-tools/bin/spirv-as --target-env vulkan1.1 " +
-        repo_root + "/tools/fuzzer/samples/compute_01.spvasm -o " + spv_out;
-    CHECK(std::system(as_cmd.c_str()) == 0);
+    const std::string panthor_so = build_dir + "/libpanthor_emu.so";
+    const std::string kbase_so = build_dir + "/mali_kbase_ko/libmali_kbase_emu.so";
+    const std::string spirv_as = repo_root + "/third_party/prebuilts/spirv-tools/spirv-as";
+    if (std::filesystem::exists(panthor_so) && std::filesystem::exists(kbase_so) &&
+        std::filesystem::exists(spirv_as)) {
+        const std::string scratch = std::string(PANTHOR_FUZZER_TEST_SCRATCH) + "/smoke_spv";
+        std::filesystem::create_directories(scratch);
+        const std::string spv_out = scratch + "/compute_01.spv";
+        const std::string as_cmd =
+            spirv_as + " --target-env vulkan1.1 " +
+            repo_root + "/tools/fuzzer/samples/compute_01.spvasm -o " + spv_out;
+        CHECK(std::system(as_cmd.c_str()) == 0);
 
-    SpvE2eConfig e2e_cfg;
-    e2e_cfg.repo_root = repo_root;
-    e2e_cfg.build_dir = build_dir;
-    e2e_cfg.timeout_ms = 10000;
-    OracleSpvE2e e2e(e2e_cfg);
+        SpvE2eConfig e2e_cfg;
+        e2e_cfg.repo_root = repo_root;
+        e2e_cfg.build_dir = build_dir;
+        e2e_cfg.timeout_ms = 10000;
+        OracleSpvE2e e2e(e2e_cfg);
 
-    SpvE2eResult r_panvk = e2e.run_compute(spv_out, GuestIcd::PanVK);
-    CHECK(r_panvk.verdict == E2eVerdict::Match);
-    SpvE2eResult r_ddk = e2e.run_compute(spv_out, GuestIcd::DdkR54p3);
-    CHECK(r_ddk.verdict == E2eVerdict::Match);
-    std::printf("[PASS] Lane C Dual-ICD E2E (compute_01): PanVK=MATCH, DDK_r54p3=MATCH\n");
+        SpvE2eResult r_panvk = e2e.run_compute(spv_out, GuestIcd::PanVK);
+        CHECK(r_panvk.verdict == E2eVerdict::Match);
+        SpvE2eResult r_ddk = e2e.run_compute(spv_out, GuestIcd::DdkR54p3);
+        CHECK(r_ddk.verdict == E2eVerdict::Match);
+        std::printf("[PASS] Lane C Dual-ICD E2E (compute_01): PanVK=MATCH, DDK_r54p3=MATCH\n");
+    } else {
+        std::printf("[SKIP] Lane C Dual-ICD E2E (standalone fuzzer build without kernel emulators/prebuilts)\n");
+    }
 
     // 4. Phase 1.1: A3 BDA guard-page fault differential check (0x0000DEAD0000ULL).
     {

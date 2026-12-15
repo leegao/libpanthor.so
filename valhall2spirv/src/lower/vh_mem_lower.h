@@ -129,6 +129,9 @@ public:
 private:
     static constexpr uint32_t kBdaHashSlots = 4096u;
     static constexpr uint32_t kBdaHashMask = 4095u;
+    static constexpr uint32_t kSrtDirOffset = 4096u;
+    static constexpr uint32_t kSrtDirSlots = 64u;
+    static constexpr uint32_t kSrtDirMask = 63u;
     static constexpr uint64_t kBdaHashMult = 0x9E3779B97F4A7C15ULL;
     static constexpr uint64_t kGuestVaMask = 0x0000FFFFFFFFFFFFULL;
     static constexpr uint32_t kFaultTypeTranslation = 1u;
@@ -138,8 +141,13 @@ private:
     SpvId load_gid_x();
     SpvId read_base_va64(VhLowerCtx &ctx, const VhInsn &insn);
     SpvId call_bda_translate(SpvId guest_va_u64, uint32_t pc_bytes, uint32_t fault_access);
+    SpvId emit_srt_dir_ea(SpvId byte_off_u32, SpvId pkt_u32);
+    bool emit_bda_load_at_guest_va(VhLowerCtx &ctx, SpvId guest_va, uint8_t sr_reg,
+                                   uint32_t xfer_bytes, bool sign_ext, uint32_t pc_index);
 
     bool lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn);
+    bool lower_lea_pka(VhLowerCtx &ctx, const VhInsn &insn);
+    bool lower_ld_pka(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
     bool lower_load(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
     bool lower_store(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
     bool lower_atomic(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);

@@ -293,6 +293,18 @@ enum class ExecBackendMode : int {
     Nterp = 2,
 };
 std::atomic<int> g_exec_backend_mode{static_cast<int>(ExecBackendMode::Valhall2Spirv)};
+/* Opt-in fallback to software nterp when valhall2spirv/vulkend rejects a dispatch (default: off / fail early). */
+std::atomic<int> g_allow_nterp_fallback{-1};
+
+static bool is_allow_nterp_fallback_enabled() noexcept {
+    int explicit_val = g_allow_nterp_fallback.load(std::memory_order_relaxed);
+    if (explicit_val >= 0) {
+        return explicit_val != 0;
+    }
+    const char *env = std::getenv("PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK");
+    if (!env || !env[0]) return false;
+    return env[0] == '1' || env[0] == 'y' || env[0] == 'Y' || env[0] == 't' || env[0] == 'T';
+}
 
 std::atomic<uint64_t> g_csf_mmu_tlb_gen{1u};
 
@@ -376,6 +388,12 @@ static bool csf_lookup_page(void *ctx, uint32_t /*as_nr*/, uint64_t vpn,
 }
 
 static void csf_on_vulkend_fault(const vulkend_fault_info_t *fault, void *user_data) {
+    /* When opt-in nterp fallback is enabled, let the nterp fallback path validate and
+     * inject any genuine guest MMU fault rather than poisoning the queue on a vulkend
+     * routing/SRT translation miss. */
+    if (nterp_csf_bridge_get_allow_nterp_fallback()) {
+        return;
+    }
     auto *mctx = static_cast<CsfMemCtx *>(user_data);
     if (!fault || !mctx || !mctx->st || !mctx->st->inject_mmu_fault_fn) {
         return;
@@ -620,9 +638,19 @@ struct LazyVulkendRouter {
                         uint64_t fau_va, uint32_t fau_words,
                         uint64_t srt_va, uint32_t srt_count) {
         std::lock_guard<std::mutex> lk(mu);
-        if (spd_va == 0) return -1;
-        if (shader_hash != 0 && untranslatable_hashes.count(shader_hash)) return -1;
-        if (!ensure_device_locked()) return -1;
+        const int dbg = g_debug_log.load(std::memory_order_relaxed);
+        if (spd_va == 0) {
+            if (dbg > 0) std::fprintf(stderr, "[nterp_csf_bridge] VULKEND_COMPUTE_REJECT why=spd_va_zero\n");
+            return -1;
+        }
+        if (shader_hash != 0 && untranslatable_hashes.count(shader_hash)) {
+            if (dbg > 0) std::fprintf(stderr, "[nterp_csf_bridge] VULKEND_COMPUTE_REJECT why=cached_untranslatable hash=0x%llx\n", (unsigned long long)shader_hash);
+            return -1;
+        }
+        if (!ensure_device_locked()) {
+            if (dbg > 0) std::fprintf(stderr, "[nterp_csf_bridge] VULKEND_COMPUTE_REJECT why=device_init_failed\n");
+            return -1;
+        }
         uint32_t vregs[50] = {};
         vregs[32] = wgx;
         vregs[33] = wgy;
@@ -815,6 +843,17 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                             restore_rt_snapshot_regions(gfx_mem, initial_snaps);
                         }
                         g_graphics_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+                        if (!is_allow_nterp_fallback_enabled()) {
+                            std::fprintf(stderr,
+                                         "[nterp_csf_bridge] VULKEND_GFX_FAIL_EARLY fbd=0x%llx draws=%zu prepared=%d rc=%d (set PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1 to opt into nterp fallback)\n",
+                                         static_cast<unsigned long long>(fbd_va),
+                                         prep.passes.size(), prepared ? 1 : 0, vk_rc);
+                            if (prep.tiler_va != 0u) {
+                                nterp::nterp_csf_gfx_consume_tiler_queue(prep.tiler_va);
+                            }
+                            vulkend_mem_destroy(gfx_mem);
+                            return -1;
+                        }
                     }
                 }
                 bool ok = nterp::nterp_csf_gfx_exec_fragment(gfx_mem, 0u, fbd_va, dbg_g);
@@ -1034,6 +1073,15 @@ static int csf_vulkend_hook_cb(void * /*user*/,
             g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
             return 0;
         }
+        if (prefer_v2s && !is_allow_nterp_fallback_enabled()) {
+            std::fprintf(stderr,
+                         "[nterp_csf_bridge] VULKEND_COMPUTE_FAIL_EARLY shader=0x%llx threads=%llu rc=%d (set PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1 to opt into nterp fallback)\n",
+                         static_cast<unsigned long long>(dec->shader_va),
+                         static_cast<unsigned long long>(total_threads), vk_rc);
+            vulkend_mem_destroy(mem);
+            g_compute_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            return -1;
+        }
         if (over_nterp_cap) {
             /* Fall back to software nterp up to 65536 threads for general shaders, and up to
              * 524288 threads for straight-line (no backward branch) transfer/copy shaders such as
@@ -1226,6 +1274,14 @@ void nterp_csf_bridge_get_stats(nterp_csf_bridge_stats_t *out) {
 
 void nterp_csf_bridge_invalidate_tlb(void) {
     g_csf_mmu_tlb_gen.fetch_add(1u, std::memory_order_release);
+}
+
+void nterp_csf_bridge_set_allow_nterp_fallback(int allow) {
+    g_allow_nterp_fallback.store(allow < 0 ? -1 : (allow ? 1 : 0), std::memory_order_relaxed);
+}
+
+int nterp_csf_bridge_get_allow_nterp_fallback(void) {
+    return is_allow_nterp_fallback_enabled() ? 1 : 0;
 }
 
 void nterp_csf_bridge_reset_stats(void) {

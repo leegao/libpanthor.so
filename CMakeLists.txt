@@ -16,6 +16,28 @@ set(VALHALL2SPIRV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/valhall2spirv" CACHE PATH
     "Path to valhall2spirv subproject")
 add_subdirectory("${VALHALL2SPIRV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/valhall2spirv")
 
+option(PANTHOR_BUILD_KERNEL_EMUS "Build lifted panthor_ko and mali_kbase_ko userspace kernel emulators" ON)
+set(_PANTHOR_HAS_UPSTREAM_KERNELS OFF)
+if(EXISTS "${PANTHOR_UPSTREAM_DIR}/lib/rbtree.c" AND
+   EXISTS "${PANTHOR_UPSTREAM_DIR}/lib/xarray.c" AND
+   (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/AX504X08X-r54p3/upstream/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c" OR
+    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mali_kbase_ko/VX504X08X-r54p3/upstream/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c"))
+    set(_PANTHOR_HAS_UPSTREAM_KERNELS ON)
+endif()
+set(PANTHOR_KERNEL_EMUS_ENABLED OFF)
+if(PANTHOR_BUILD_KERNEL_EMUS AND _PANTHOR_HAS_UPSTREAM_KERNELS)
+    set(PANTHOR_KERNEL_EMUS_ENABLED ON)
+else()
+    message(STATUS "Upstream kernel sources absent or PANTHOR_BUILD_KERNEL_EMUS=OFF; skipping panthor_ko / mali_kbase_ko targets (run `python3 tools/setup_prebuilts.py` to provision upstream kernel sources).")
+endif()
+
+# Standalone headless WSI no-op Vulkan layer (decoupled from panthor_ko & mali_kbase_ko)
+add_subdirectory(tools/wsi_noop_layer)
+
+# Host Vulkan execution backend (decoupled from valhall2spirv; Phases V0-V3+)
+add_subdirectory(src/vulkend)
+
+if(PANTHOR_KERNEL_EMUS_ENABLED)
 # Shared first-party userspace host runtime + physical arena + Lifted CSF FW (src/csf_emu)
 # Strictly isolated from kernel upstream headers to avoid glibc/kernel header collisions.
 add_library(panthor_host_runtime STATIC
@@ -195,8 +217,6 @@ foreach(t IN ITEMS
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
 
-# Standalone headless WSI no-op Vulkan layer (decoupled from panthor_ko & mali_kbase_ko)
-add_subdirectory(tools/wsi_noop_layer)
 
 add_executable(test_v19_watch_va_cqs tests/test_v19_watch_va_cqs.cpp)
 target_include_directories(test_v19_watch_va_cqs PRIVATE
@@ -280,16 +300,17 @@ add_test(NAME test_audit_preload_parity
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
-# Host Vulkan execution backend (decoupled from valhall2spirv; Phases V0-V3+)
-add_subdirectory(src/vulkend)
 target_link_libraries(panthor_host_runtime PUBLIC vulkend)
+endif() # PANTHOR_KERNEL_EMUS_ENABLED
 
 # Valhall v9-v14 Reference Interpreter (Phases N0-N3+)
 add_subdirectory(src/nterp)
 
 # Wire live CSF -> src/nterp execution bridge into both LD_PRELOAD driver emulators
-target_sources(panthor_emu PRIVATE $<TARGET_OBJECTS:nterp_csf_bridge_obj>)
-target_link_libraries(panthor_emu PRIVATE nterp vulkend)
+if(TARGET panthor_emu)
+    target_sources(panthor_emu PRIVATE $<TARGET_OBJECTS:nterp_csf_bridge_obj>)
+    target_link_libraries(panthor_emu PRIVATE nterp vulkend)
+endif()
 if(TARGET mali_kbase_emu)
     target_sources(mali_kbase_emu PRIVATE $<TARGET_OBJECTS:nterp_csf_bridge_obj>)
     target_link_libraries(mali_kbase_emu PRIVATE nterp vulkend)

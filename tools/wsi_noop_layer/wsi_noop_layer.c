@@ -933,6 +933,110 @@ static uint32_t pick_memory_type(const VkPhysicalDeviceMemoryProperties *props,
 	return UINT32_MAX;
 }
 
+static uint32_t pick_host_visible_mem_type(
+	const VkPhysicalDeviceMemoryProperties *props,
+	uint32_t type_bits)
+{
+	const VkMemoryPropertyFlags want =
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+		if ((type_bits & (1u << i)) && (props->memoryTypes[i].propertyFlags & want) == want)
+			return i;
+	}
+	for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+		if ((type_bits & (1u << i)) &&
+		    (props->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+			return i;
+	}
+	return pick_memory_type(props, type_bits);
+}
+
+static void wsi_dump_swapchain_image_ppm(
+	struct wsi_device *wd,
+	VkQueue queue,
+	struct wsi_swapchain *sc,
+	uint32_t img_idx,
+	const char *dump_path)
+{
+	if (!wd || !sc || !dump_path || img_idx >= sc->image_count)
+		return;
+	const uint32_t w = sc->extent.width;
+	const uint32_t h = sc->extent.height;
+	if (w == 0 || h == 0)
+		return;
+
+	if (wd->queue_wait_idle)
+		(void)wd->queue_wait_idle(queue);
+
+	PFN_vkGetImageSubresourceLayout get_layout =
+		(PFN_vkGetImageSubresourceLayout)wd->next_gdpa(wd->device, "vkGetImageSubresourceLayout");
+	PFN_vkMapMemory map_mem =
+		(PFN_vkMapMemory)wd->next_gdpa(wd->device, "vkMapMemory");
+	PFN_vkUnmapMemory unmap_mem =
+		(PFN_vkUnmapMemory)wd->next_gdpa(wd->device, "vkUnmapMemory");
+	if (!map_mem || !unmap_mem) {
+		fprintf(stderr, "[wsi_noop] dump: missing vkMapMemory/vkUnmapMemory\n");
+		return;
+	}
+
+	VkSubresourceLayout layout;
+	memset(&layout, 0, sizeof(layout));
+	layout.rowPitch = (VkDeviceSize)w * 4ULL;
+	layout.size = (VkDeviceSize)w * (VkDeviceSize)h * 4ULL;
+	if (get_layout) {
+		VkImageSubresource sub;
+		memset(&sub, 0, sizeof(sub));
+		sub.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		get_layout(wd->device, sc->images[img_idx], &sub, &layout);
+	}
+	const VkDeviceSize map_size = layout.offset + layout.rowPitch * (VkDeviceSize)h;
+	void *mapped = NULL;
+	if (map_mem(wd->device, sc->memories[img_idx], 0, map_size, 0, &mapped) != VK_SUCCESS || !mapped) {
+		fprintf(stderr, "[wsi_noop] dump: vkMapMemory failed\n");
+		return;
+	}
+
+	FILE *fp = fopen(dump_path, "wb");
+	if (fp) {
+		fprintf(fp, "P6\n%u %u\n255\n", w, h);
+		const uint8_t *base = (const uint8_t *)mapped + layout.offset;
+		const bool is_bgra = (sc->format == VK_FORMAT_B8G8R8A8_UNORM ||
+				      sc->format == VK_FORMAT_B8G8R8A8_SRGB);
+		const bool is_a2b10 = (sc->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+		const bool is_a2r10 = (sc->format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+		for (uint32_t y = 0; y < h; y++) {
+			const uint8_t *row = base + (VkDeviceSize)y * layout.rowPitch;
+			for (uint32_t x = 0; x < w; x++) {
+				uint8_t rgb[3];
+				if (is_a2b10 || is_a2r10) {
+					uint32_t v;
+					memcpy(&v, row + x * 4, 4);
+					uint32_t c0 = ((v >> 0) & 0x3FFu) * 255u / 1023u;
+					uint32_t c1 = ((v >> 10) & 0x3FFu) * 255u / 1023u;
+					uint32_t c2 = ((v >> 20) & 0x3FFu) * 255u / 1023u;
+					rgb[0] = (uint8_t)(is_a2r10 ? c2 : c0);
+					rgb[1] = (uint8_t)c1;
+					rgb[2] = (uint8_t)(is_a2r10 ? c0 : c2);
+				} else if (is_bgra) {
+					rgb[0] = row[x * 4 + 2];
+					rgb[1] = row[x * 4 + 1];
+					rgb[2] = row[x * 4 + 0];
+				} else {
+					rgb[0] = row[x * 4 + 0];
+					rgb[1] = row[x * 4 + 1];
+					rgb[2] = row[x * 4 + 2];
+				}
+				fwrite(rgb, 1, 3, fp);
+			}
+		}
+		fclose(fp);
+		fprintf(stderr, "[wsi_noop] DUMPED frame=%llu %ux%u fmt=%d pitch=%llu -> %s\n",
+			(unsigned long long)sc->presented_frames, w, h, (int)sc->format,
+			(unsigned long long)layout.rowPitch, dump_path);
+	}
+	unmap_mem(wd->device, sc->memories[img_idx]);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateSwapchainKHR(
 	VkDevice device,
 	const VkSwapchainCreateInfoKHR *pCreateInfo,
@@ -975,7 +1079,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateSwapchainKHR(
 		ici.mipLevels = 1;
 		ici.arrayLayers = pCreateInfo->imageArrayLayers ? pCreateInfo->imageArrayLayers : 1;
 		ici.samples = VK_SAMPLE_COUNT_1_BIT;
-		ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+		const bool want_dump = (getenv("WSI_NOOP_DUMP_PATH") != NULL);
+		ici.tiling = want_dump ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
 		ici.usage = pCreateInfo->imageUsage;
 		ici.sharingMode = pCreateInfo->imageSharingMode;
 		ici.queueFamilyIndexCount = pCreateInfo->queueFamilyIndexCount;
@@ -989,7 +1094,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateSwapchainKHR(
 		VkMemoryRequirements reqs;
 		wd->get_img_mem_reqs(device, sc->images[i], &reqs);
 
-		uint32_t mem_type = pick_memory_type(&mem_props, reqs.memoryTypeBits);
+		uint32_t mem_type = want_dump
+			? pick_host_visible_mem_type(&mem_props, reqs.memoryTypeBits)
+			: pick_memory_type(&mem_props, reqs.memoryTypeBits);
 		if (mem_type == UINT32_MAX) {
 			res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
 			goto fail;
@@ -1162,8 +1269,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL wsi_QueuePresentKHR(
 	for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
 		struct wsi_swapchain *sc =
 			(struct wsi_swapchain *)(uintptr_t)pPresentInfo->pSwapchains[i];
-		if (sc && sc->magic == WSI_SWAPCHAIN_MAGIC)
+		if (sc && sc->magic == WSI_SWAPCHAIN_MAGIC) {
 			sc->presented_frames++;
+			const char *dump_path = getenv("WSI_NOOP_DUMP_PATH");
+			if (dump_path && dump_path[0] != '\0' && pPresentInfo->pImageIndices) {
+				const char *df_env = getenv("WSI_NOOP_DUMP_FRAME");
+				uint64_t target_frame = (df_env && df_env[0]) ? (uint64_t)strtoull(df_env, NULL, 10) : 1ULL;
+				if (sc->presented_frames == target_frame) {
+					wsi_dump_swapchain_image_ppm(wd, queue, sc, pPresentInfo->pImageIndices[i], dump_path);
+				}
+			}
+		}
 		if (pPresentInfo->pResults)
 			pPresentInfo->pResults[i] = VK_SUCCESS;
 	}

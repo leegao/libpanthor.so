@@ -253,25 +253,21 @@ static inline uint16_t f64_to_f16_rne(double d) noexcept {
 }
 
 uint16_t sf16_add(uint16_t a, uint16_t b) noexcept {
-    if (f16_is_nan(a)) return static_cast<uint16_t>(a | 0x0200u);
-    if (f16_is_nan(b)) return static_cast<uint16_t>(b | 0x0200u);
+    if (f16_is_nan(a) || f16_is_nan(b)) return 0x7E00u;
     const double da = static_cast<double>(nterp_f16_to_f32(a));
     const double db = static_cast<double>(nterp_f16_to_f32(b));
     return f64_to_f16_rne(da + db);
 }
 
 uint16_t sf16_mul(uint16_t a, uint16_t b) noexcept {
-    if (f16_is_nan(a)) return static_cast<uint16_t>(a | 0x0200u);
-    if (f16_is_nan(b)) return static_cast<uint16_t>(b | 0x0200u);
+    if (f16_is_nan(a) || f16_is_nan(b)) return 0x7E00u;
     const double da = static_cast<double>(nterp_f16_to_f32(a));
     const double db = static_cast<double>(nterp_f16_to_f32(b));
     return f64_to_f16_rne(da * db);
 }
 
 uint16_t sf16_fma(uint16_t a, uint16_t b, uint16_t c) noexcept {
-    if (f16_is_nan(a)) return static_cast<uint16_t>(a | 0x0200u);
-    if (f16_is_nan(b)) return static_cast<uint16_t>(b | 0x0200u);
-    if (f16_is_nan(c)) return static_cast<uint16_t>(c | 0x0200u);
+    if (f16_is_nan(a) || f16_is_nan(b) || f16_is_nan(c)) return 0x7E00u;
     const double da = static_cast<double>(nterp_f16_to_f32(a));
     const double db = static_cast<double>(nterp_f16_to_f32(b));
     const double dc = static_cast<double>(nterp_f16_to_f32(c));

@@ -197,6 +197,7 @@ int main(int argc, char **argv) {
     auto create_img = reinterpret_cast<PFN_vkCreateImage>(load_d("vkCreateImage"));
     auto destroy_img = reinterpret_cast<PFN_vkDestroyImage>(load_d("vkDestroyImage"));
     auto get_ireq = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(load_d("vkGetImageMemoryRequirements"));
+    auto get_isub = reinterpret_cast<PFN_vkGetImageSubresourceLayout>(load_d("vkGetImageSubresourceLayout"));
     auto bind_img = reinterpret_cast<PFN_vkBindImageMemory>(load_d("vkBindImageMemory"));
     auto create_iv = reinterpret_cast<PFN_vkCreateImageView>(load_d("vkCreateImageView"));
     auto destroy_iv = reinterpret_cast<PFN_vkDestroyImageView>(load_d("vkDestroyImageView"));
@@ -416,15 +417,17 @@ int main(int argc, char **argv) {
     img_ci.mipLevels = 1;
     img_ci.arrayLayers = 1;
     img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
-    img_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-    img_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    img_ci.tiling = VK_IMAGE_TILING_LINEAR;
+    img_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     img_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage img = VK_NULL_HANDLE;
     if (create_img(dev, &img_ci, nullptr, &img) != VK_SUCCESS) return 1;
 
     VkMemoryRequirements ireq{};
     get_ireq(dev, img, &ireq);
-    uint32_t imt = find_mem_type(mem_props, ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    uint32_t imt = find_mem_type(mem_props, ireq.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (imt == UINT32_MAX) imt = find_mem_type(mem_props, ireq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     if (imt == UINT32_MAX) imt = find_mem_type(mem_props, ireq.memoryTypeBits, 0);
     VkMemoryAllocateInfo imai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ireq.size, imt};
     VkDeviceMemory img_mem = VK_NULL_HANDLE;
@@ -573,13 +576,15 @@ int main(int argc, char **argv) {
         tci.mipLevels = 1;
         tci.arrayLayers = 1;
         tci.samples = VK_SAMPLE_COUNT_1_BIT;
-        tci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        tci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        tci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        tci.tiling = VK_IMAGE_TILING_LINEAR;
+        tci.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        tci.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
         if (create_img(dev, &tci, nullptr, &tex_img) != VK_SUCCESS) return 1;
         VkMemoryRequirements treq{};
         get_ireq(dev, tex_img, &treq);
-        uint32_t tmt = find_mem_type(mem_props, treq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        uint32_t tmt = find_mem_type(mem_props, treq.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (tmt == UINT32_MAX) tmt = find_mem_type(mem_props, treq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         if (tmt == UINT32_MAX) tmt = find_mem_type(mem_props, treq.memoryTypeBits, 0);
         VkMemoryAllocateInfo tmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, treq.size, tmt};
         if (alloc_mem(dev, &tmai, nullptr, &tex_mem) != VK_SUCCESS || bind_img(dev, tex_img, tex_mem, 0) != VK_SUCCESS)
@@ -624,28 +629,28 @@ int main(int argc, char **argv) {
                 tpix[idx + 3] = 255;
             }
         }
+        VkSubresourceLayout tlay{};
+        tlay.rowPitch = kTexDim * 4;
+        if (get_isub) {
+            VkImageSubresource tsub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+            get_isub(dev, tex_img, &tsub, &tlay);
+        }
         void *sptr = nullptr;
-        if (map_mem(dev, tex_stage_mem, 0, tex_bytes, 0, &sptr) != VK_SUCCESS || !sptr) return 1;
-        std::memcpy(sptr, tpix.data(), tex_bytes);
-        unmap_mem(dev, tex_stage_mem);
+        if (map_mem(dev, tex_mem, 0, treq.size, 0, &sptr) != VK_SUCCESS || !sptr) return 1;
+        for (uint32_t y = 0; y < kTexDim; ++y) {
+            std::memcpy(static_cast<uint8_t *>(sptr) + tlay.offset + y * tlay.rowPitch,
+                        tpix.data() + y * kTexDim * 4, kTexDim * 4);
+        }
+        unmap_mem(dev, tex_mem);
 
-        VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, tex_img,
-                                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VkCommandBuffer upload_cb = VK_NULL_HANDLE;
         if (alloc_cb(dev, &cbai, &upload_cb) != VK_SUCCESS) return 1;
         begin_cb(upload_cb, &cbbi);
-        cmd_barrier(upload_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
-        VkBufferImageCopy treg{};
-        treg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        treg.imageExtent = {kTexDim, kTexDim, 1};
-        cmd_copy_b2i(upload_cb, tex_stage_buf, tex_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &treg);
-        VkImageMemoryBarrier to_samp{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                     VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VkImageMemoryBarrier to_samp{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_HOST_WRITE_BIT,
+                                     VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_PREINITIALIZED,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
                                      VK_QUEUE_FAMILY_IGNORED, tex_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        cmd_barrier(upload_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_samp);
+        cmd_barrier(upload_cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_samp);
         end_cb(upload_cb);
         VkQueue uq = VK_NULL_HANDLE;
         get_queue(dev, qf, 0, &uq);
@@ -690,10 +695,6 @@ int main(int argc, char **argv) {
     cmd_draw(cb, vertex_count, 1, 0, 0);
     cmd_end_rp(cb);
 
-    VkBufferImageCopy region{};
-    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {width, height, 1};
-    cmd_copy_i2b(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf, 1, &region);
     end_cb(cb);
 
     VkQueue q = VK_NULL_HANDLE;
@@ -704,11 +705,21 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    VkSubresourceLayout ilay{};
+    ilay.rowPitch = static_cast<VkDeviceSize>(width) * 4u;
+    if (get_isub) {
+        VkImageSubresource isub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+        get_isub(dev, img, &isub, &ilay);
+    }
     std::vector<uint8_t> pixels(fb_bytes, 0);
     void *ptr = nullptr;
-    if (map_mem(dev, buf_mem, 0, fb_bytes, 0, &ptr) != VK_SUCCESS || !ptr) return 1;
-    std::memcpy(pixels.data(), ptr, fb_bytes);
-    unmap_mem(dev, buf_mem);
+    if (map_mem(dev, img_mem, 0, ireq.size, 0, &ptr) != VK_SUCCESS || !ptr) return 1;
+    for (uint32_t y = 0; y < height; ++y) {
+        std::memcpy(pixels.data() + static_cast<size_t>(y) * width * 4u,
+                    static_cast<const uint8_t *>(ptr) + ilay.offset + static_cast<size_t>(y) * ilay.rowPitch,
+                    static_cast<size_t>(width) * 4u);
+    }
+    unmap_mem(dev, img_mem);
     if (!out_bin_path.empty()) {
         if (!write_file(out_bin_path, pixels.data(), pixels.size())) {
             return 2;

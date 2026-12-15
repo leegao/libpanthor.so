@@ -540,6 +540,11 @@ int main(int argc, char **argv) {
         if (!res.detail.empty()) {
             std::printf("Detail: %s\n", res.detail.c_str());
         }
+        if (res.diff_reg >= 0) {
+            std::printf("Diff: r%d nterp=0x%08x vulkend=0x%08x (failing_op=%u pc=0x%x)\n",
+                        res.diff_reg, res.nterp_val, res.vulkend_val,
+                        res.failing_opcode, res.failing_pc);
+        }
         return (res.status == OracleStatus::Ok || res.status == OracleStatus::TranslateExpectedReject)
                    ? 0
                    : 1;

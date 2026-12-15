@@ -303,8 +303,8 @@ def main() -> int:
 
     spv_to_compile: List[Path] = []
     if args.import_spv_dir:
-        spirv_as = repo_root / "third_party/prebuilts/spirv-tools/bin/spirv-as"
-        spirv_val = repo_root / "third_party/prebuilts/spirv-tools/bin/spirv-val"
+        spirv_as = repo_root / "third_party/prebuilts/spirv-tools/spirv-as"
+        spirv_val = repo_root / "third_party/prebuilts/spirv-tools/spirv-val"
         imported = import_external_spv_archive(
             [Path(d) for d in args.import_spv_dir],
             Path(args.donor_dir) if args.donor_dir else None,
@@ -359,7 +359,7 @@ def main() -> int:
         current = out_path
 
     if args.donor_dir:
-        spirv_val = repo_root / "third_party/prebuilts/spirv-tools/bin/spirv-val"
+        spirv_val = repo_root / "third_party/prebuilts/spirv-tools/spirv-val"
         if not spirv_val.is_file():
             found = shutil.which("spirv-val")
             spirv_val = Path(found) if found else spirv_val

@@ -135,6 +135,59 @@ static void write_lockstep_repro_bundle(
 
 } // namespace
 
+
+static void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,
+                               const std::vector<vulkend::gpu::SrtTable> &tables) {
+    if (!srt_slots) return;
+    std::memset(srt_slots, 0, VULKEND_SRT_DIR_SLOTS * sizeof(vulkend_bda_hash_slot_t));
+    constexpr uint32_t kMask = VULKEND_SRT_DIR_SLOTS - 1u;
+    auto insert_slot = [&](uint32_t t, uint32_t idx, uint32_t eff_stride, uint64_t addr) {
+        const uint32_t key30 = ((t & 0x3Fu) << 24) | (idx & 0xFFFFFFu);
+        const uint64_t packed_key =
+            (1ULL << 63) |
+            (static_cast<uint64_t>(eff_stride & 0x7FFFFFFFu) << 32) |
+            static_cast<uint64_t>(key30);
+        uint32_t slot = (((t & 0x3Fu) * 31u) ^ (idx & 0xFFFFFFu)) & kMask;
+        for (uint32_t probe = 0u; probe < VULKEND_SRT_DIR_SLOTS; ++probe) {
+            uint32_t cur = (slot + probe) & kMask;
+            uint64_t existing = srt_slots[cur].guest_vpn;
+            if ((existing & (1ULL << 63)) == 0ULL ||
+                (existing & 0x3FFFFFFFULL) == static_cast<uint64_t>(key30)) {
+                srt_slots[cur].guest_vpn = packed_key;
+                srt_slots[cur].host_bda = addr;
+                break;
+            }
+        }
+    };
+    for (const auto &tbl : tables) {
+        if (tbl.address != 0 && tbl.size_bytes != 0) {
+            insert_slot(62u, tbl.table_idx, 1u, tbl.address);
+        }
+        for (const auto &buf : tbl.buffers) {
+            if (buf.address == 0 || buf.size_bytes == 0) continue;
+            const uint32_t t = buf.table_idx & 0x3Fu;
+            const uint32_t idx = buf.entry_idx & 0xFFFFFFu;
+            const uint32_t key30 = (t << 24) | idx;
+            const uint32_t eff_stride = (buf.stride != 0u) ? buf.stride : 1u;
+            const uint64_t packed_key =
+                (1ULL << 63) |
+                (static_cast<uint64_t>(eff_stride & 0x7FFFFFFFu) << 32) |
+                static_cast<uint64_t>(key30);
+            uint32_t slot = ((t * 31u) ^ idx) & kMask;
+            for (uint32_t probe = 0u; probe < VULKEND_SRT_DIR_SLOTS; ++probe) {
+                uint32_t cur = (slot + probe) & kMask;
+                uint64_t existing = srt_slots[cur].guest_vpn;
+                if ((existing & (1ULL << 63)) == 0ULL ||
+                    (existing & 0x3FFFFFFFULL) == static_cast<uint64_t>(key30)) {
+                    srt_slots[cur].guest_vpn = packed_key;
+                    srt_slots[cur].host_bda = buf.address;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 bool VulkanRuntime::load_icd(const char *override_path) {
     const char *candidates[5] = {
         override_path,
@@ -1168,7 +1221,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             }
             if (ensure_batch_open_locked()) {
                 constexpr size_t kPilotBdaHashTableBytes =
-                    VULKEND_BDA_HASH_SLOTS * sizeof(vulkend_bda_hash_slot_t);
+                    VULKEND_BDA_TOTAL_SLOTS * sizeof(vulkend_bda_hash_slot_t);
                 ArenaAllocation pfau{}, pfault{}, pwls{}, ptls{}, pbda_radix{};
                 size_t fau_bytes = std::max<size_t>(std::max<uint32_t>(job.fau.word_count, 64u) * 4u, 256u);
                 size_t wls_bytes = std::max<size_t>(job.tsd.wls_size_bytes, 64u);
@@ -1215,6 +1268,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                         mem_, job.as_nr,
                         static_cast<vulkend_bda_hash_slot_t *>(pbda_radix.cpu_ptr),
                         VULKEND_BDA_HASH_SLOTS);
+                    fill_srt_directory(
+                        static_cast<vulkend_bda_hash_slot_t *>(pbda_radix.cpu_ptr) + VULKEND_SRT_DIR_OFFSET,
+                        job.srt_tables);
 
                     VkDescriptorSetLayout layouts[3] = {set0_layout_, set1_layout_, set3_layout_};
                     VkDescriptorSet sets[3] = {};
@@ -1349,6 +1405,11 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     uint64_t state_hash = static_cast<uint64_t>(job.gpu_arch) ^
                           (static_cast<uint64_t>(job.fau.word_count) << 16);
     if (!shader_cache_.get_or_create_compute(&req, state_hash, &pso, stats, &illegal_enc)) {
+        const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG");
+        if (dbg_e && std::atoi(dbg_e) > 0) {
+            std::fprintf(stderr, "[vulkend] COMPUTE_PSO_FAIL shader=0x%llx insns=%zu illegal_enc=%d\n",
+                         (unsigned long long)job.spd.binary_va, job.spd.code.size() / 8u, (int)illegal_enc);
+        }
         if (illegal_enc) {
             vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
                                       VULKEND_FAULT_INSTR_INVALID_ENC,
@@ -1368,7 +1429,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     if (!ensure_batch_open_locked()) return false;
 
     /* Stage FAU, Fault Feedback SSBO, WLS/TLS, and 64 KiB (4,096-slot) BDA hash table into Arena */
-    constexpr size_t kBdaHashTableBytes = VULKEND_BDA_HASH_SLOTS * sizeof(vulkend_bda_hash_slot_t);
+    constexpr size_t kBdaHashTableBytes = VULKEND_BDA_TOTAL_SLOTS * sizeof(vulkend_bda_hash_slot_t);
     ArenaAllocation fau_alloc{};
     ArenaAllocation fault_alloc{};
     ArenaAllocation wls_alloc{};
@@ -1424,7 +1485,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 }
             }
 
-            if (!aliased && !use_async && !do_lockstep && has_ext_mem_host_) {
+            const char *fb_env = std::getenv("PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK");
+            const bool allow_fb = fb_env && (fb_env[0] == '1' || fb_env[0] == 'y' || fb_env[0] == 'Y' || fb_env[0] == 't' || fb_env[0] == 'T');
+            if (!aliased && !use_async && !do_lockstep && !allow_fb && has_ext_mem_host_) {
                 void *hptr = nullptr;
                 if (vulkend_mem_try_contiguous_host_ptr(
                         mem_, job.as_nr, buf.address, static_cast<size_t>(buf.size_bytes),
@@ -1463,6 +1526,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 b.guest_va = buf.address;
                 b.size_bytes = static_cast<size_t>(buf.size_bytes);
                 if (!arena_alloc(b.size_bytes, 64u, &b.alloc, stats)) {
+                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                        std::fprintf(stderr, "[vulkend] COMPUTE_SSBO_ARENA_FAIL va=0x%llx sz=%zu\n", (unsigned long long)b.guest_va, b.size_bytes);
                     destroy_imported();
                     return false;
                 }
@@ -1483,11 +1548,28 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         }
     }
 
+    /* Stage SRT descriptor table backing memory into the arena for tbl=62 (0x3e) LD_PKA/LEA_PKA reads (DDK r54p3). */
+    for (const auto &tbl : job.srt_tables) {
+        if (tbl.address == 0 || tbl.size_bytes == 0 || tbl.size_bytes > 65536u) continue;
+        ArenaAllocation talloc{};
+        if (arena_alloc(static_cast<size_t>(tbl.size_bytes), 64u, &talloc, stats) &&
+            vulkend_mem_read(mem_, job.as_nr, tbl.address, talloc.cpu_ptr,
+                             static_cast<size_t>(tbl.size_bytes), VULKEND_ACCESS_READ).ok &&
+            has_bda_ && talloc.bda != 0) {
+            vulkend_mem_bda_register(mem_, job.as_nr, tbl.address,
+                                     static_cast<size_t>(tbl.size_bytes),
+                                     talloc.bda, VULKEND_ACCESS_READ);
+        }
+    }
+
     /* Populate 64 KiB (4,096-slot) open-addressed BDA hash table from per-AS bda_radix map. */
     vulkend_mem_bda_fill_hash_table(
         mem_, job.as_nr,
         static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr),
         VULKEND_BDA_HASH_SLOTS);
+    fill_srt_directory(
+        static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr) + VULKEND_SRT_DIR_OFFSET,
+        job.srt_tables);
 
     VkDescriptorSetLayout layouts[3] = {set0_layout_, set1_layout_, set3_layout_};
     VkDescriptorSet sets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -1549,7 +1631,23 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     if (!use_async || do_lockstep) {
         bool flushed = flush_batch_locked(stats);
         destroy_imported();
-        if (!flushed) return false;
+        if (!flushed) {
+            if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0) {
+                std::fprintf(stderr, "[vulkend] COMPUTE_FLUSH_FAIL srt_tables=%zu kick_ssbos=%zu\n", job.srt_tables.size(), kick_ssbos.size());
+            for (const auto &t : job.srt_tables) {
+                for (const auto &b : t.buffers) {
+                    std::fprintf(stderr, "  srt[%u][%u] type=%u btype=%u addr=0x%llx sz=%llu stride=%u\n",
+                                 b.table_idx, b.entry_idx, b.descriptor_type, b.buffer_type,
+                                 (unsigned long long)b.address, (unsigned long long)b.size_bytes, b.stride);
+                }
+            }
+            const auto *fh = static_cast<const FaultFeedbackHeader *>(fault_alloc.cpu_ptr);
+            std::fprintf(stderr, "  fault_hdr: count=%u kind=%u access=%u va=0x%llx pc=0x%x\n",
+                         fh->fault_count, fh->fault_type, fh->fault_access,
+                         (unsigned long long)(((uint64_t)fh->fault_va_hi << 32) | fh->fault_va_lo), fh->fault_pc);
+            }
+            return false;
+        }
     }
 
     if (do_lockstep) {

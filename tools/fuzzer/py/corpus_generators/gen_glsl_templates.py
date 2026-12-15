@@ -693,8 +693,8 @@ def main() -> int:
     args = ap.parse_args()
 
     repo = Path(__file__).resolve().parents[4]
-    spv_as = repo / "third_party/prebuilts/spirv-tools/bin/spirv-as"
-    spv_val = repo / "third_party/prebuilts/spirv-tools/bin/spirv-val"
+    spv_as = repo / "third_party/prebuilts/spirv-tools/spirv-as"
+    spv_val = repo / "third_party/prebuilts/spirv-tools/spirv-val"
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 

@@ -171,6 +171,7 @@ target_compile_options(nterp_csf_bridge_obj PRIVATE
 )
 
 # Checkpoint v48: Live CSF-to-nterp compute execution bridge end-to-end test
+if(TARGET panthor_host_runtime)
 add_executable(test_nterp_csf_live_bridge
     tests/test_nterp_csf_live_bridge.cpp
     $<TARGET_OBJECTS:nterp_csf_bridge_obj>
@@ -308,3 +309,5 @@ set_tests_properties(test_nterp_softfloat_alu PROPERTIES LABELS "oracle;oracle_a
 set_tests_properties(test_vulkend_lockstep_diff PROPERTIES LABELS "oracle;oracle_b")
 set_tests_properties(test_gen_nterp_z3_check test_nterp_z3_miter PROPERTIES LABELS "oracle;oracle_c")
 set_tests_properties(test_valhall_isa_cts test_audit_valhall_isa_coverage PROPERTIES LABELS "oracle;oracle_d")
+
+endif() # TARGET panthor_host_runtime

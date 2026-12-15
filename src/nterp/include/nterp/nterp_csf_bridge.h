@@ -25,7 +25,7 @@ typedef struct nterp_csf_bridge_stats {
  * valhall_exec_set_vulkend_hook().
  *
  * `mode`:
- *   "valhall2spirv" / "auto" / NULL -> default: try valhall2spirv via libvulkend first, fallback to src/nterp
+ *   "valhall2spirv" / "auto" / NULL -> default: execute via valhall2spirv/libvulkend (fail early on reject unless PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1)
  *   "nterp"                         -> rollback: execute RUN_COMPUTE and RUN_FRAGMENT on src/nterp (vulkend only > max_threads)
  *   "off" / "legacy" / "0"          -> uninstall hook
  *
@@ -37,6 +37,8 @@ const char *nterp_csf_bridge_active_backend(void);
 void nterp_csf_bridge_get_stats(nterp_csf_bridge_stats_t *out);
 void nterp_csf_bridge_reset_stats(void);
 void nterp_csf_bridge_invalidate_tlb(void);
+void nterp_csf_bridge_set_allow_nterp_fallback(int allow);
+int nterp_csf_bridge_get_allow_nterp_fallback(void);
 
 #ifdef __cplusplus
 }

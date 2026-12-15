@@ -117,8 +117,7 @@ bool vh_is_supported_gfx(const VhInsn &insn) noexcept {
     }
     if (rule.dispatch == VH_LDISP_MEM) {
         return rule.op == VH_LOP_LD_ATTR || rule.op == VH_LOP_LEA_ATTR ||
-               rule.op == VH_LOP_LD_CVT || rule.op == VH_LOP_ST_CVT ||
-               rule.op == VH_LOP_LD_PKA || rule.op == VH_LOP_LEA_PKA;
+               rule.op == VH_LOP_LD_CVT || rule.op == VH_LOP_ST_CVT;
     }
     return false;
 }
@@ -364,8 +363,6 @@ bool VhGfxLower::lower_insn(VhLowerCtx &ctx, const VhInsn &insn) {
             case VH_LOP_LEA_ATTR: return lower_ld_attr(ctx, insn, true, is_imm);
             case VH_LOP_ST_CVT:   return lower_st_cvt(ctx, insn);
             case VH_LOP_LD_CVT:   return lower_ld_cvt(ctx, insn);
-            case VH_LOP_LD_PKA:   return lower_ld_pka(ctx, insn, false);
-            case VH_LOP_LEA_PKA:  return lower_ld_pka(ctx, insn, true);
             default:              return false;
         }
     }

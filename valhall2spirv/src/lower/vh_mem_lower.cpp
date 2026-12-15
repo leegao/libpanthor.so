@@ -38,6 +38,8 @@ bool vh_is_supported_mem_atomic_sync(const VhInsn &insn) noexcept {
     switch (rule.dispatch) {
         case VH_LDISP_MEM:
             return rule.op == VH_LOP_LEA_BUF ||
+                   rule.op == VH_LOP_LEA_PKA ||
+                   rule.op == VH_LOP_LD_PKA ||
                    rule.op == VH_LOP_LOAD ||
                    rule.op == VH_LOP_STORE ||
                    rule.op == VH_LOP_MEM_NOOP;
@@ -114,9 +116,24 @@ VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
             }
 
             if (rule.dispatch == VH_LDISP_MEM &&
+                (rule.op == VH_LOP_LEA_PKA || rule.op == VH_LOP_LD_PKA)) {
+                res.uses_bda = true;
+                const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                     : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                const uint32_t cnt = (rule.op == VH_LOP_LEA_PKA)
+                                         ? 2u
+                                         : std::min<uint32_t>(((rule.mem_bytes ? static_cast<uint32_t>(rule.mem_bytes) : 4u) + 3u) / 4u, 4u);
+                for (uint32_t r = 0u; r < cnt && dst + r < 64u; ++r) {
+                    written_regs |= (1ULL << (dst + r));
+                    reg_space[dst + r] = VhAddrSpace::GenericBda;
+                }
+                continue;
+            }
+
+            if (rule.dispatch == VH_LDISP_MEM &&
                 (rule.op == VH_LOP_LOAD || rule.op == VH_LOP_STORE)) {
                 const bool has_src0 = (insn.num_srcs > 0u && insn.src[0] != 0xFFu);
-                const uint8_t s0 = has_src0 ? insn.src[0] : 0xFFu;
+                const uint8_t s0 = (has_src0 && insn.src[0] < 128u) ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0xFFu;
                 if (short_synth && (!has_src0 || (s0 == 0u && ((written_regs & 1ULL) == 0ULL)))) {
                     res.used_ssbo_mask |= 1u;
                     continue;
@@ -544,8 +561,11 @@ SpvId VhMemLower::read_base_va64(VhLowerCtx &ctx, const VhInsn &insn) {
     const uint8_t s0 = insn.src[0];
     SpvId lo = ctx.decode_src32(s0, insn.fau_page);
     SpvId hi = mod_.const_u32(0u);
-    if (s0 < 63u) {
-        hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+    if (s0 < 128u) {
+        const uint8_t gpr = static_cast<uint8_t>(s0 & 0x3Fu);
+        if (gpr < 63u) {
+            hi = ctx.decode_src32(static_cast<uint8_t>(gpr + 1u), insn.fau_page);
+        }
     } else if (s0 >= 128u && s0 < 191u) {
         hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
     }
@@ -681,9 +701,21 @@ bool VhMemLower::lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn) {
         if (dst + 1u < 64u) {
             addr_origin_[dst + 1u] = VhStaticAddrOrigin{};
         }
-        ctx.regs().write_gpr32(dst, byte_off);
-        if (dst + 1u < 64u) {
-            ctx.regs().write_gpr32(static_cast<uint8_t>(dst + 1u), mod_.const_u32(0u));
+        if (is_compute_stage_ && orig.space == VhAddrSpace::GenericBda && bda_table_buf_.valid()) {
+            const uint32_t pkt_imm = ((tbl & 0x3Fu) << 24) | (idx & 0xFFFFFFu);
+            const SpvId ea64 = emit_srt_dir_ea(byte_off, mod_.const_u32(pkt_imm));
+            const SpvId lo = mod_.emit_u_convert(t_u32_, ea64);
+            const SpvId hi = mod_.emit_u_convert(
+                t_u32_, mod_.emit_shift_right_logical(t_u64_, ea64, mod_.const_u64(32ULL)));
+            ctx.regs().write_gpr32(dst, lo);
+            if (dst + 1u < 64u) {
+                ctx.regs().write_gpr32(static_cast<uint8_t>(dst + 1u), hi);
+            }
+        } else {
+            ctx.regs().write_gpr32(dst, byte_off);
+            if (dst + 1u < 64u) {
+                ctx.regs().write_gpr32(static_cast<uint8_t>(dst + 1u), mod_.const_u32(0u));
+            }
         }
     }
     return true;
@@ -698,7 +730,7 @@ bool VhMemLower::lower_load(VhLowerCtx &ctx, const VhInsn &insn,
     const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst
                                             : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
     const bool has_src0 = (insn.num_srcs > 0u && insn.src[0] != 0xFFu);
-    const uint8_t s0 = has_src0 ? insn.src[0] : 0xFFu;
+    const uint8_t s0 = (has_src0 && insn.src[0] < 128u) ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0xFFu;
 
     // Fast path 1: Synthetic short compute shader referencing SSBO0[gid]
     if (synthetic_short_ssbo0_ && srt_ssbos_[0].valid() &&
@@ -763,7 +795,108 @@ bool VhMemLower::lower_load(VhLowerCtx &ctx, const VhInsn &insn,
         const uint64_t sext_off = static_cast<uint64_t>(static_cast<int64_t>(imm_off));
         guest_va = mod_.emit_i_add(t_u64_, guest_va, mod_.const_u64(sext_off));
     }
+    return emit_bda_load_at_guest_va(ctx, guest_va, sr_reg, xfer_bytes, sign_ext, pc_index);
+}
 
+SpvId VhMemLower::emit_srt_dir_ea(SpvId byte_off_u32, SpvId pkt_u32) {
+    if (!bda_table_buf_.valid()) {
+        return mod_.emit_u_convert(t_u64_, byte_off_u32);
+    }
+    const SpvId key30 = mod_.emit_bitwise_and(t_u32_, pkt_u32, mod_.const_u32(0x3FFFFFFFu));
+    const SpvId tbl = mod_.emit_shift_right_logical(t_u32_, key30, mod_.const_u32(24u));
+    const SpvId idx = mod_.emit_bitwise_and(t_u32_, key30, mod_.const_u32(0x00FFFFFFu));
+    const SpvId h0 = mod_.emit_bitwise_and(
+        t_u32_,
+        mod_.emit_bitwise_xor(t_u32_, mod_.emit_i_mul(t_u32_, tbl, mod_.const_u32(31u)), idx),
+        mod_.const_u32(kSrtDirMask));
+    const SpvId target_key = mod_.emit_bitwise_or(
+        t_u64_, mod_.const_u64(1ULL << 63), mod_.emit_u_convert(t_u64_, key30));
+    const SpvId key_mask = mod_.const_u64(0x800000003FFFFFFFULL);
+    const SpvId c0 = mod_.const_u32(0u);
+    const SpvId c1 = mod_.const_u32(1u);
+
+    SpvId found_va = mod_.const_u64(0ULL);
+    SpvId found_stride = mod_.const_u64(1ULL);
+    for (uint32_t probe = 0u; probe < 8u; ++probe) {
+        const SpvId slot_off = (probe == 0u)
+                                   ? h0
+                                   : mod_.emit_bitwise_and(
+                                         t_u32_, mod_.emit_i_add(t_u32_, h0, mod_.const_u32(probe)),
+                                         mod_.const_u32(kSrtDirMask));
+        const SpvId abs_slot = mod_.emit_i_add(t_u32_, mod_.const_u32(kSrtDirOffset), slot_off);
+        const SpvId idx_a[3] = {c0, abs_slot, c0};
+        const SpvId idx_b[3] = {c0, abs_slot, c1};
+        const SpvId ptr_a = mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx_a);
+        const SpvId ptr_b = mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx_b);
+        const SpvId slot_a = mod_.emit_load(t_u64_, ptr_a);
+        const SpvId slot_b = mod_.emit_load(t_u64_, ptr_b);
+        const SpvId masked = mod_.emit_bitwise_and(t_u64_, slot_a, key_mask);
+        const SpvId is_match = mod_.emit_i_equal(t_bool_, masked, target_key);
+        const SpvId stride64 = mod_.emit_bitwise_and(
+            t_u64_, mod_.emit_shift_right_logical(t_u64_, slot_a, mod_.const_u64(32ULL)),
+            mod_.const_u64(0x7FFFFFFFULL));
+        found_va = mod_.emit_select(t_u64_, is_match, slot_b, found_va);
+        found_stride = mod_.emit_select(t_u64_, is_match, stride64, found_stride);
+    }
+    const SpvId off64 = mod_.emit_u_convert(t_u64_, byte_off_u32);
+    const SpvId scaled = mod_.emit_i_mul(t_u64_, off64, found_stride);
+    return mod_.emit_i_add(t_u64_, found_va, scaled);
+}
+
+bool VhMemLower::lower_lea_pka(VhLowerCtx &ctx, const VhInsn &insn) {
+    if (!is_compute_stage_) {
+        const uint8_t dst = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        for (uint32_t c = 0u; c < 2u && dst + c < 64u; ++c)
+            ctx.regs().write_gpr32(static_cast<uint8_t>(dst + c), mod_.const_u32(0u));
+        return !mod_.oom();
+    }
+    const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                         : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+    const SpvId byte_off = (insn.num_srcs >= 1u && insn.src[0] != 0xFFu)
+                               ? ctx.decode_src32(insn.src[0], insn.fau_page)
+                               : mod_.const_u32(0u);
+    const SpvId pkt = (insn.num_srcs >= 2u && insn.src[1] != 0xFFu)
+                          ? ctx.decode_src32(insn.src[1], insn.fau_page)
+                          : mod_.const_u32(0u);
+    const SpvId ea64 = emit_srt_dir_ea(byte_off, pkt);
+    if (dst < 64u) {
+        addr_origin_[dst] = VhStaticAddrOrigin{};
+        if (dst + 1u < 64u) addr_origin_[dst + 1u] = VhStaticAddrOrigin{};
+        const SpvId lo = mod_.emit_u_convert(t_u32_, ea64);
+        const SpvId hi = mod_.emit_u_convert(
+            t_u32_, mod_.emit_shift_right_logical(t_u64_, ea64, mod_.const_u64(32ULL)));
+        ctx.regs().write_gpr32(dst, lo);
+        if (dst + 1u < 64u) {
+            ctx.regs().write_gpr32(static_cast<uint8_t>(dst + 1u), hi);
+        }
+    }
+    return !mod_.oom();
+}
+
+bool VhMemLower::lower_ld_pka(VhLowerCtx &ctx, const VhInsn &insn,
+                              const VhLowerRule &rule, uint32_t pc_index) {
+    if (!is_compute_stage_) {
+        const uint8_t sr = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+        if (sr < 64u) ctx.regs().write_gpr32(sr, mod_.const_u32(0u));
+        return !mod_.oom();
+    }
+    const uint32_t xfer_bytes = rule.mem_bytes ? static_cast<uint32_t>(rule.mem_bytes) : 4u;
+    const bool sign_ext = ((insn.raw >> 39) & 1u) != 0u;
+    const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst
+                                            : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+    const SpvId byte_off = (insn.num_srcs >= 1u && insn.src[0] != 0xFFu)
+                               ? ctx.decode_src32(insn.src[0], insn.fau_page)
+                               : mod_.const_u32(0u);
+    const SpvId pkt = (insn.num_srcs >= 2u && insn.src[1] != 0xFFu)
+                          ? ctx.decode_src32(insn.src[1], insn.fau_page)
+                          : mod_.const_u32(0u);
+    const SpvId guest_va = emit_srt_dir_ea(byte_off, pkt);
+    return emit_bda_load_at_guest_va(ctx, guest_va, sr_reg, xfer_bytes, sign_ext, pc_index);
+}
+
+bool VhMemLower::emit_bda_load_at_guest_va(VhLowerCtx &ctx, SpvId guest_va, uint8_t sr_reg,
+                                           uint32_t xfer_bytes, bool sign_ext, uint32_t pc_index) {
+    const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
     const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 
@@ -844,7 +977,7 @@ bool VhMemLower::lower_store(VhLowerCtx &ctx, const VhInsn &insn,
     const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst
                                             : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
     const bool has_src0 = (insn.num_srcs > 0u && insn.src[0] != 0xFFu);
-    const uint8_t s0 = has_src0 ? insn.src[0] : 0xFFu;
+    const uint8_t s0 = (has_src0 && insn.src[0] < 128u) ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0xFFu;
 
     SpvId words[4] = {mod_.const_u32(0u), mod_.const_u32(0u),
                       mod_.const_u32(0u), mod_.const_u32(0u)};
@@ -1112,6 +1245,8 @@ bool VhMemLower::lower_insn(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_ind
     switch (rule.dispatch) {
         case VH_LDISP_MEM:
             if (rule.op == VH_LOP_LEA_BUF) return lower_lea_buf(ctx, insn);
+            if (rule.op == VH_LOP_LEA_PKA) return lower_lea_pka(ctx, insn);
+            if (rule.op == VH_LOP_LD_PKA) return lower_ld_pka(ctx, insn, rule, pc_index);
             if (rule.op == VH_LOP_LOAD) return lower_load(ctx, insn, rule, pc_index);
             if (rule.op == VH_LOP_STORE) return lower_store(ctx, insn, rule, pc_index);
             if (rule.op == VH_LOP_MEM_NOOP) return true;

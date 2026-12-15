@@ -1,6 +1,6 @@
 # `tools/fuzzer/` — Differential Fuzzer & Corpus Harness
 
-Self-contained differential fuzzing and corpus-management suite for `valhall2spirv` + `nterp` + host Vulkan (`Lavapipe`), with vendored `spirv-tools` under `third_party/prebuilts/spirv-tools/bin/`.
+Self-contained differential fuzzing and corpus-management suite for `valhall2spirv` + `nterp` + host Vulkan (`Lavapipe`), with vendored `spirv-tools` under `third_party/prebuilts/spirv-tools/`.
 
 ## Build
 

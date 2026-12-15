@@ -51,7 +51,7 @@ SPIRV_OPT_PASSES = [
 
 
 def find_spirv_tool(repo_root: Path, name: str) -> Path:
-    vendored = repo_root / "third_party/prebuilts/spirv-tools/bin" / name
+    vendored = repo_root / "third_party/prebuilts/spirv-tools" / name
     if vendored.is_file():
         return vendored
     found = shutil.which(name)

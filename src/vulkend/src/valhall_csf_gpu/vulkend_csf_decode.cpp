@@ -79,15 +79,15 @@ bool scan_valhall_shader_binary(struct vulkend_mem *mem,
         out_code->insert(out_code->end(), bytes, bytes + sizeof(insn));
 
         uint32_t flow = static_cast<uint32_t>((insn >> 59) & 0xFu);
-        /* Detect Valhall BRANCH / BRANCHZ / BRANCHZI / JUMP forward offsets. */
-        uint32_t major_op = static_cast<uint32_t>((insn >> 48) & 0x7FFu);
-        if (major_op == 0x00Au || major_op == 0x00Bu || major_op == 0x01Au || major_op == 0x01Bu) {
-            int32_t rel_words = static_cast<int32_t>(insn & 0x07FFFFFFu);
+        /* Detect Valhall BRANCH / BRANCHZ forward relative offsets (v9..v14:
+         * mask 0x01ffc00000000000 == value 0x001fc00000000000, signed 27-bit imm in [34:8]). */
+        if ((insn & 0x01ffc00000000000ULL) == 0x001fc00000000000ULL) {
+            int32_t rel_words = static_cast<int32_t>((insn >> 8) & 0x07FFFFFFu);
             if (rel_words & 0x04000000) {
                 rel_words |= static_cast<int32_t>(0xF8000000u);
             }
             if (rel_words > 0) {
-                size_t target = idx + static_cast<size_t>(rel_words);
+                size_t target = idx + static_cast<size_t>(rel_words) + 1u;
                 if (target < max_insns && target > max_target_idx) {
                     max_target_idx = target;
                 }
@@ -162,10 +162,10 @@ bool decode_compute_job(struct vulkend_mem *mem,
     uint32_t fau_words = (reg_count > 48 && regs[48] > 0) ? regs[48] : 64u;
     uint32_t srt_table_count = (reg_count > 49 && regs[49] > 0) ? regs[49] : 1u;
 
-    if (spd_va == 0 || (spd_va & 63ULL) != 0) {
+    if (spd_va == 0 || (spd_va & 31ULL) != 0) {
         raise_fault(mem, fault_cb, fault_user, VULKEND_FAULT_DATA_INVALID,
                     VULKEND_FAULT_ACCESS_READ, as_nr, 3, spd_va, 0, 0,
-                    "ShaderProgram descriptor VA is null or not 64B aligned");
+                    "ShaderProgram descriptor VA is null or not 32B aligned");
         return false;
     }
 
@@ -247,10 +247,10 @@ bool decode_compute_job(struct vulkend_mem *mem,
     if (reg_count >= 52u) {
         uint64_t pilot_spd_va = reg_u64(regs, reg_count, 50);
         if (pilot_spd_va != 0) {
-            if ((pilot_spd_va & 63ULL) != 0) {
+            if ((pilot_spd_va & 31ULL) != 0) {
                 raise_fault(mem, fault_cb, fault_user, VULKEND_FAULT_DATA_INVALID,
                             VULKEND_FAULT_ACCESS_READ, as_nr, 3, pilot_spd_va, 0, 0,
-                            "Pilot ShaderProgram descriptor VA is not 64B aligned");
+                            "Pilot ShaderProgram descriptor VA is not 32B aligned");
                 return false;
             }
             uint32_t pwords[8] = {};
@@ -297,10 +297,10 @@ static bool decode_stage_spd(struct vulkend_mem *mem,
                              vulkend_fault_cb_t fault_cb,
                              void *fault_user) {
     if (spd_va == 0) return true;
-    if ((spd_va & 63ULL) != 0) {
+    if ((spd_va & 31ULL) != 0) {
         raise_fault(mem, fault_cb, fault_user, VULKEND_FAULT_DATA_INVALID,
                     VULKEND_FAULT_ACCESS_READ, as_nr, 3, spd_va, 0, 0,
-                    "RUN_IDVS2 ShaderProgram descriptor VA is not 64B aligned");
+                    "RUN_IDVS2 ShaderProgram descriptor VA is not 32B aligned");
         return false;
     }
     uint32_t words[8] = {};

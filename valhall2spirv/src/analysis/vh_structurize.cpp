@@ -101,7 +101,7 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhShaderStage stage, bool s
             if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_KABOOM || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
                 continue;
             }
-            if (stage == VhShaderStage::Compute && strict_compute_gfx && vh_is_supported_gfx(insn)) {
+            if (stage == VhShaderStage::Compute && strict_compute_gfx && (vh_is_supported_gfx(insn) || vh_is_supported_tex(insn))) {
                 char buf[128];
                 std::snprintf(buf, sizeof(buf),
                               "gfx/attribute opcode '%s.%s' (id=%u) unsupported in compute stage at PC %u",

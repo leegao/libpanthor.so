@@ -413,8 +413,21 @@ static void pack_rgba_to_wb(const NterpVec4 &c, const uint32_t raw4[4], bool is_
                             uint32_t wb_fmt, uint32_t swizzle, bool srgb,
                             uint8_t out_px[16], uint32_t bpp) noexcept {
     std::memset(out_px, 0, 16u);
-    if (is_raw || wb_fmt <= 7u) {
+    if (is_raw || (wb_fmt <= 7u && wb_fmt != 5u && wb_fmt != 7u)) {
         std::memcpy(out_px, raw4, std::min<uint32_t>(bpp, 16u));
+        return;
+    }
+    if (wb_fmt == 5u) { /* Non-raw RGBA16F (e.g. int_fmt=18) */
+        uint16_t h[4] = {
+            nterp_f32_to_f16_rte(c.x), nterp_f32_to_f16_rte(c.y),
+            nterp_f32_to_f16_rte(c.z), nterp_f32_to_f16_rte(c.w),
+        };
+        std::memcpy(out_px, h, 8u);
+        return;
+    }
+    if (wb_fmt == 7u) { /* Non-raw RGBA32F */
+        float f[4] = { c.x, c.y, c.z, c.w };
+        std::memcpy(out_px, f, 16u);
         return;
     }
     float ch[4] = {
@@ -465,6 +478,14 @@ static void pack_rgba_to_wb(const NterpVec4 &c, const uint32_t raw4[4], bool is_
             std::memcpy(out_px, &v, 4u);
             break;
         }
+        case 25u: { /* A2B10G10R10 */
+            uint32_t v = (static_cast<uint32_t>(std::lround(sw[3] * 3.0f)) & 0x3u) |
+                         ((static_cast<uint32_t>(std::lround(sw[2] * 1023.0f)) & 0x3FFu) << 2) |
+                         ((static_cast<uint32_t>(std::lround(sw[1] * 1023.0f)) & 0x3FFu) << 12) |
+                         ((static_cast<uint32_t>(std::lround(sw[0] * 1023.0f)) & 0x3FFu) << 22);
+            std::memcpy(out_px, &v, 4u);
+            break;
+        }
         case 28u: {
             uint16_t v = static_cast<uint16_t>(
                 (static_cast<uint32_t>(std::lround(sw[0] * 31.0f)) & 0x1Fu) |
@@ -497,11 +518,51 @@ static NterpVec4 unpack_wb_to_rgba(const uint8_t in_px[16], uint32_t wb_fmt,
         case 17u: sw[0] = in_px[0] / 255.0f; sw[1] = in_px[1] / 255.0f; break;
         case 18u: sw[0] = in_px[0] / 255.0f; sw[1] = in_px[1] / 255.0f; sw[2] = in_px[2] / 255.0f; break;
         case 19u: sw[0] = in_px[0] / 255.0f; sw[1] = in_px[1] / 255.0f; sw[2] = in_px[2] / 255.0f; sw[3] = in_px[3] / 255.0f; break;
+        case 20u: { /* R4G4B4A4 */
+            uint16_t v = 0; std::memcpy(&v, in_px, 2u);
+            sw[0] = (v & 0xFu) / 15.0f;
+            sw[1] = ((v >> 4) & 0xFu) / 15.0f;
+            sw[2] = ((v >> 8) & 0xFu) / 15.0f;
+            sw[3] = ((v >> 12) & 0xFu) / 15.0f;
+            break;
+        }
         case 21u: {
             uint16_t v = 0; std::memcpy(&v, in_px, 2u);
             sw[0] = (v & 0x1Fu) / 31.0f;
             sw[1] = ((v >> 5) & 0x3Fu) / 63.0f;
             sw[2] = ((v >> 11) & 0x1Fu) / 31.0f;
+            break;
+        }
+        case 24u: { /* R10G10B10A2 */
+            uint32_t v = 0; std::memcpy(&v, in_px, 4u);
+            sw[0] = (v & 0x3FFu) / 1023.0f;
+            sw[1] = ((v >> 10) & 0x3FFu) / 1023.0f;
+            sw[2] = ((v >> 20) & 0x3FFu) / 1023.0f;
+            sw[3] = ((v >> 30) & 0x3u) / 3.0f;
+            break;
+        }
+        case 25u: { /* A2B10G10R10 */
+            uint32_t v = 0; std::memcpy(&v, in_px, 4u);
+            sw[3] = (v & 0x3u) / 3.0f;
+            sw[2] = ((v >> 2) & 0x3FFu) / 1023.0f;
+            sw[1] = ((v >> 12) & 0x3FFu) / 1023.0f;
+            sw[0] = ((v >> 22) & 0x3FFu) / 1023.0f;
+            break;
+        }
+        case 28u: { /* R5G5B5A1 */
+            uint16_t v = 0; std::memcpy(&v, in_px, 2u);
+            sw[0] = (v & 0x1Fu) / 31.0f;
+            sw[1] = ((v >> 5) & 0x1Fu) / 31.0f;
+            sw[2] = ((v >> 10) & 0x1Fu) / 31.0f;
+            sw[3] = ((v >> 15) & 1u) ? 1.0f : 0.0f;
+            break;
+        }
+        case 29u: { /* A1B5G5R5 */
+            uint16_t v = 0; std::memcpy(&v, in_px, 2u);
+            sw[3] = (v & 1u) ? 1.0f : 0.0f;
+            sw[2] = ((v >> 1) & 0x1Fu) / 31.0f;
+            sw[1] = ((v >> 6) & 0x1Fu) / 31.0f;
+            sw[0] = ((v >> 11) & 0x1Fu) / 31.0f;
             break;
         }
         default:
@@ -525,10 +586,25 @@ static NterpVec4 unpack_wb_to_rgba(const uint8_t in_px[16], uint32_t wb_fmt,
 }
 
 static NterpVec4 decode_rtd_clear_rgba(uint32_t int_fmt, const uint32_t clr[4]) noexcept {
+    if (int_fmt == 35u || int_fmt == 18u) { /* RAW64 / RGBA16F: 4x packed f16 in clr[0..1] */
+        return { nterp_f16_to_f32(static_cast<uint16_t>(clr[0] & 0xFFFFu)),
+                 nterp_f16_to_f32(static_cast<uint16_t>((clr[0] >> 16) & 0xFFFFu)),
+                 nterp_f16_to_f32(static_cast<uint16_t>(clr[1] & 0xFFFFu)),
+                 nterp_f16_to_f32(static_cast<uint16_t>((clr[1] >> 16) & 0xFFFFu)) };
+    }
+    if (int_fmt == 16u || int_fmt == 17u) { /* R16F / RG16F */
+        return { nterp_f16_to_f32(static_cast<uint16_t>(clr[0] & 0xFFFFu)),
+                 (int_fmt == 17u) ? nterp_f16_to_f32(static_cast<uint16_t>((clr[0] >> 16) & 0xFFFFu)) : 0.0f,
+                 0.0f, 1.0f };
+    }
     if (int_fmt == 0u || int_fmt >= 32u) {
         return { u32_to_f32(clr[0]), u32_to_f32(clr[1]), u32_to_f32(clr[2]), u32_to_f32(clr[3]) };
     }
     uint32_t c0 = clr[0];
+    if (int_fmt == 2u) { /* R10G10B10A2 */
+        return { (c0 & 0x3FFu) / 1023.0f, ((c0 >> 10) & 0x3FFu) / 1023.0f,
+                 ((c0 >> 20) & 0x3FFu) / 1023.0f, ((c0 >> 30) & 0x3u) / 3.0f };
+    }
     if (int_fmt == 5u) {
         return { ((c0 >> 5) & 0x1Fu) / 31.0f, ((c0 >> 14) & 0x3Fu) / 63.0f,
                  ((c0 >> 25) & 0x1Fu) / 31.0f, 1.0f };
@@ -1857,7 +1933,8 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         ri.row_stride = raw_rstride ? raw_rstride : (fb.width * ri.bpp);
         ri.surface_stride = rtd[11];
         ri.afbc_body_offset = rtd[11];
-        ri.is_raw = (ri.int_fmt == 0u || ri.int_fmt >= 32u || ri.wb_fmt <= 7u);
+        const bool int_is_float = (ri.int_fmt >= 16u && ri.int_fmt <= 20u);
+        ri.is_raw = !int_is_float && (ri.int_fmt == 0u || ri.int_fmt >= 32u || ri.wb_fmt <= 7u);
         for (int k = 0; k < 4; ++k) ri.clr[k] = rtd[12 + k];
         ri.clear_rgba = decode_rtd_clear_rgba(ri.int_fmt, ri.clr);
 
@@ -2279,15 +2356,35 @@ static uint64_t fnv1a_bytes(const uint8_t *data, size_t len) noexcept {
     return h ? h : 1ULL;
 }
 
-static uint16_t map_wb_fmt_to_mali_format(uint32_t wb_fmt) noexcept {
+/* Maps Mali CSF v10+ (Internal Format, Writeback Format) to Mali PixelFormat code (specs/csf/v11.xml). */
+static uint16_t map_wb_fmt_to_mali_format(uint32_t int_fmt, uint32_t wb_fmt) noexcept {
+    const bool is_float_int = (int_fmt >= 16u && int_fmt <= 20u);
+    if (is_float_int) {
+        switch (wb_fmt) {
+            case 16u: return 199u; /* R16F */
+            case 17u: return 207u; /* RG16F */
+            case 18u: return 215u; /* RGB16F */
+            case 19u: return 223u; /* RGBA16F */
+            case 20u: return 89u;  /* RG11F_B10F */
+            case 5u:  return 223u; /* RAW64 -> RGBA16F */
+            case 7u:  return 191u; /* RAW128 -> RGBA32F */
+            default:  return 0u;
+        }
+    }
     switch (wb_fmt) {
+        case 5u:  return 223u; /* RAW64 -> RGBA16F */
+        case 7u:  return 191u; /* RAW128 -> RGBA32F */
         case 16u: return 163u; /* R8_UNORM */
         case 17u: return 171u; /* RG8_UNORM */
+        case 18u: return 179u; /* RGB8_UNORM */
         case 19u: return 187u; /* RGBA8_UNORM */
-        case 22u: return 67u;  /* RGB10_A2_UNORM */
-        case 24u: return 89u;  /* R11G11B10F */
-        case 5u:  return 223u; /* RGBA16F */
-        case 7u:  return 191u; /* RGBA32F */
+        case 20u: return 186u; /* RGBA4_UNORM */
+        case 21u: return 64u;  /* RGB565 */
+        case 22u: return 179u; /* R8G8B8_FROM_R8G8B8A2 */
+        case 24u: return 67u;  /* R10G10B10A2 -> RGB10_A2_UNORM */
+        case 25u: return 68u;  /* A2B10G10R10 -> A2_BGR10_UNORM */
+        case 28u: return 65u;  /* R5G5B5A1 -> RGB5_A1_UNORM */
+        case 29u: return 66u;  /* A1B5G5R5 -> A1_BGR5_UNORM */
         default:  return 0u;
     }
 }
@@ -2479,17 +2576,22 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         bool clean_write = ((rtd[1] >> 31) & 1u) != 0;
         uint32_t wb_msaa = (rtd[1] >> 12) & 3u;
         bool is_raw = (int_fmt == 0u || int_fmt >= 32u || wb_fmt <= 7u);
-        if (is_raw) return reject("rt_raw", int_fmt, wb_fmt);
+        const bool supported_raw_fp = is_raw && (wb_fmt == 5u || wb_fmt == 7u);
+        if (is_raw && !supported_raw_fp) return reject("rt_raw", int_fmt, wb_fmt);
         if (is_msaa && (!clean_write || wb_msaa == 3u)) {
             return reject("msaa_rt", clean_write ? 1u : 0u, wb_msaa);
         }
 
-        uint16_t mali_fmt = map_wb_fmt_to_mali_format(wb_fmt);
+        uint16_t mali_fmt = map_wb_fmt_to_mali_format(int_fmt, wb_fmt);
         vulkend_block_format_t vbf = VULKEND_BLOCK_LINEAR;
         if (mali_fmt == 0u || !map_blk_fmt_to_vulkend(blk_fmt, &vbf)) {
             return reject("rt_fmt", wb_fmt, blk_fmt);
         }
-        if (swizzle != 0u && (swizzle != 0x688u && swizzle != 0x60au) && !(mali_fmt == 187u && swizzle == 0x60au)) {
+        const bool bgra_swizzle_ok =
+            (swizzle == 0x60au) &&
+            (mali_fmt == 187u || mali_fmt == 67u || mali_fmt == 64u ||
+             mali_fmt == 65u || mali_fmt == 186u || mali_fmt == 89u);
+        if (swizzle != 0u && swizzle != 0x688u && !bgra_swizzle_ok) {
             return reject("rt_swizzle", mali_fmt, swizzle);
         }
 
@@ -2718,7 +2820,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             const char *nm = kNterpOpMeta[insn.opcode].name;
             if (!nm) return reject("frag_unknown", off);
             if (std::strcmp(nm, "BLEND") == 0 && (((raw >> 33) & 7u) == 2u)) {
-                return reject("blend_f16", i, off);
+                const uint32_t brt = static_cast<uint32_t>((raw >> 8) & 0x7u);
+                const bool rt_is_fp16 = (brt < rt_count && base_rts[brt].mali_format == 223u);
+                if (!rt_is_fp16) {
+                    return reject("blend_f16", i, off);
+                }
             }
             if (std::strncmp(nm, "LOAD", 4) == 0 ||
                 std::strncmp(nm, "STORE", 5) == 0 ||

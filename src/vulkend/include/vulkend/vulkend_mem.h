@@ -128,6 +128,9 @@ void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr);
  * A slot with host_bda == 0 is empty / unmapped.
  */
 #define VULKEND_BDA_HASH_SLOTS 4096U
+#define VULKEND_SRT_DIR_OFFSET VULKEND_BDA_HASH_SLOTS
+#define VULKEND_SRT_DIR_SLOTS 64U
+#define VULKEND_BDA_TOTAL_SLOTS (VULKEND_BDA_HASH_SLOTS + VULKEND_SRT_DIR_SLOTS)
 #define VULKEND_BDA_HASH_MULT  0x9E3779B97F4A7C15ULL
 
 typedef struct vulkend_bda_hash_slot {

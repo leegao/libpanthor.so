@@ -78,7 +78,7 @@ int main() {
 
     /* 80 instructions (640 bytes): insn 0 branches forward +70 to insn 70; insn 20 has early END; insn 79 has final END */
     std::vector<uint64_t> insns(80, 0x0000000000000000ULL);
-    insns[0] = (0x00AULL << 48) | 70ULL; /* Forward BRANCH +70 */
+    insns[0] = (0x001fc00000000000ULL | ((static_cast<uint64_t>(70ULL) & 0x07FFFFFFULL) << 8)); /* Forward BRANCH +70 */
     insns[20] = (0xFULL << 59);           /* Non-dominant END */
     insns[79] = (0xFULL << 59);           /* Final terminal END */
     const uint64_t kBinVa = 0x5000010F80ULL; /* Crosses 4 KiB page boundary! */
@@ -154,7 +154,15 @@ int main() {
     assert(job.srt_tables[1].buffers[0].table_idx == 1u);
     assert(job.srt_tables[1].buffers[0].entry_idx == 0u);
 
-    /* 3. Misaligned SPD (not 64B aligned) -> DATA_INVALID_FAULT (0x58) */
+    /* 2b. 32B-aligned SPD (specs/csf/v11.xml align="32") -> valid */
+    const uint64_t spd32_va = kSpdVa + 32ULL;
+    mmu.map_rw(spd32_va, spd, sizeof(spd));
+    regs[40] = static_cast<uint32_t>(spd32_va & 0xFFFFFFFFu);
+    regs[41] = static_cast<uint32_t>(spd32_va >> 32);
+    assert(vulkend::gpu::decode_compute_job(mem, 11, 0, 0x04, regs, 96, &job, on_fault, &fl));
+    assert(fl.count == 0);
+
+    /* 3. Misaligned SPD (not 32B aligned) -> DATA_INVALID_FAULT (0x58) */
     regs[40] += 4u;
     assert(!vulkend::gpu::decode_compute_job(mem, 11, 0, 0x04, regs, 96, &job, on_fault, &fl));
     assert(fl.count == 1);

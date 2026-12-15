@@ -210,7 +210,9 @@ std::string find_spirv_tool(const char *tool_name) {
         std::error_code ec;
         fs::path dir = fs::current_path(ec);
         for (int depth = 0; !ec && depth < 6 && !dir.empty(); ++depth) {
-            fs::path cand = dir / "third_party" / "prebuilts" / "spirv-tools" / "bin" / tool_name;
+            fs::path cand = dir / "third_party" / "prebuilts" / "spirv-tools" / tool_name;
+            if (is_executable_file(cand)) return cand.string();
+            cand = dir / "third_party" / "prebuilts" / "spirv-tools" / "bin" / tool_name;
             if (is_executable_file(cand)) return cand.string();
             fs::path parent = dir.parent_path();
             if (parent == dir) break;

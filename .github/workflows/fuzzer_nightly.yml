@@ -40,18 +40,35 @@ jobs:
             clang cmake ninja-build python3 mesa-vulkan-drivers \
             libvulkan-dev vulkan-tools
 
+      - name: Provision optional prebuilt archives and upstream kernel sources
+        run: |
+          if [ -d predownloaded ]; then
+            python3 tools/setup_prebuilts.py
+          else
+            echo "predownloaded/ not present; configuring standalone ASan+SanCov fuzzer build."
+          fi
+
       - name: Configure and build with ASan + UBSan + SanCov on valhall2spirv
         run: |
+          KERNEL_EMUS=OFF
+          EXTRA_TARGETS=""
+          if [ -f panthor_ko/upstream/lib/rbtree.c ] && \
+             [ -f panthor_ko/upstream/lib/xarray.c ] && \
+             [ -f mali_kbase_ko/AX504X08X-r54p3/upstream/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c ]; then
+            KERNEL_EMUS=ON
+            EXTRA_TARGETS="panthor_emu mali_kbase_emu"
+          fi
           cmake -S . -B build-asan -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPANTHOR_BUILD_KERNEL_EMUS="${KERNEL_EMUS}" \
             -DPANTHOR_FUZZER_ASAN=ON \
             -DPANTHOR_FUZZER_SANCOV=ON
           cmake --build build-asan -j$(nproc) --target \
             panthor_fuzzer test_panthor_fuzzer_smoke \
             spv_compute_harness spv_graphics_harness \
-            panthor_emu mali_kbase_emu
+            ${EXTRA_TARGETS}
 
       - name: Verify ASan/UBSan + SanCov smoke tests
         run: |
@@ -66,20 +83,23 @@ jobs:
             --out-dir=fuzzer_soak_out/lane_a \
             --json-report=fuzzer_soak_out/lane_a/summary.json
 
-      - name: Harvest live-snapshot corpus and generate coverage report
+      - name: Harvest corpus and generate coverage report
         run: |
           mkdir -p fuzzer_soak_out/tap_panvk fuzzer_soak_out/templates_spv fuzzer_soak_out/coverage
-          python3 tools/fuzzer/py/corpus_generators/gen_glsl_templates.py \
-            --out-dir=fuzzer_soak_out/templates_spv
-          FIRST_SPV="$(ls fuzzer_soak_out/templates_spv/*.spv | head -n 1)"
-          PANTHOR_FUZZ_TAP_DIR="$PWD/fuzzer_soak_out/tap_panvk" \
-            ./build-asan/tools/fuzzer/panthor_fuzzer --mode=spv-e2e --icd=panvk \
-            --spv="$FIRST_SPV" || true
+          TAP_ARGS=""
+          if [ -f build-asan/libpanthor_emu.so ] && [ -d third_party/prebuilts/vulkan_panfrost ]; then
+            python3 tools/fuzzer/py/corpus_generators/gen_glsl_templates.py \
+              --out-dir=fuzzer_soak_out/templates_spv
+            FIRST_SPV="$(ls fuzzer_soak_out/templates_spv/*.spv | head -n 1)"
+            PANTHOR_FUZZ_TAP_DIR="$PWD/fuzzer_soak_out/tap_panvk" \
+              ./build-asan/tools/fuzzer/panthor_fuzzer --mode=spv-e2e --icd=panvk \
+              --spv="$FIRST_SPV" || true
+            TAP_ARGS="--spv-dir=fuzzer_soak_out/templates_spv --tap-dir=panvk:fuzzer_soak_out/tap_panvk"
+          fi
           python3 tools/fuzzer/py/harvest_corpus.py \
             --out=fuzzer_soak_out/nightly_corpus.nvh2 \
             --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
-            --spv-dir=fuzzer_soak_out/templates_spv \
-            --tap-dir=panvk:fuzzer_soak_out/tap_panvk --archs=10,11,12,14 \
+            ${TAP_ARGS} --archs=10,11,12,14 \
             --fill-specs
           python3 tools/fuzzer/py/coverage_report.py \
             --corpus=fuzzer_soak_out/nightly_corpus.nvh2 \
@@ -100,6 +120,10 @@ jobs:
 
       - name: Run Lane C SPIR-V E2E differential soak (compute + graphics --ubo-tex)
         run: |
+          if [ ! -f build-asan/libpanthor_emu.so ] || [ ! -d third_party/prebuilts/vulkan_panfrost ]; then
+            echo "Prebuilt guest ICDs/kernel emulators not present; skipping Lane C live E2E soak."
+            exit 0
+          fi
           mkdir -p fuzzer_soak_out/lane_c_compute fuzzer_soak_out/lane_c_graphics
           python3 tools/fuzzer/py/spv_fuzz_driver.py \
             --stage=compute --mode=mixed --icd=both \
