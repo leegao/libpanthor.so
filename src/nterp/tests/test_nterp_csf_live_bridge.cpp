@@ -864,10 +864,10 @@ static int test_v85_rt_formats_swizzle_and_opt_in_fallback() {
         mem.write(kFragBinVa, frag_insns, sizeof(frag_insns));
     }
 
-    /* Case C: Unsupported blk_fmt=0 (AFBC) fails early when fallback=0 (FB stays 0x5A) */
+    /* Case C: Unsupported blk_fmt=15 fails early when fallback=0 (FB stays 0x5A) */
     {
         nterp_csf_bridge_stats_t st{};
-        run_rtd_case(1u, 19u, 0x688u, 0u, 4u, 0, false, &st);
+        run_rtd_case(1u, 19u, 0x688u, 15u, 4u, 0, false, &st);
         CHECK(st.graphics_vulkend_routed == 0u);
         CHECK(st.graphics_fallbacks == 1u);
         uint8_t px[4] = {};

@@ -2436,6 +2436,83 @@ static VkStencilOp map_mali_stencil_op(uint32_t op) noexcept {
     }
 }
 
+static bool map_mali_blend_factor(uint32_t op_c, bool inv_c, bool is_alpha, VkBlendFactor *out) noexcept {
+    switch (op_c) {
+        case 1u: *out = inv_c ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO; return true;
+        case 2u: *out = inv_c ? VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR : VK_BLEND_FACTOR_SRC_COLOR; return true;
+        case 3u: *out = inv_c ? VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR : VK_BLEND_FACTOR_DST_COLOR; return true;
+        case 5u: *out = inv_c ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_SRC_ALPHA; return true;
+        case 6u: *out = inv_c ? VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA : VK_BLEND_FACTOR_DST_ALPHA; return true;
+        case 7u:
+            *out = is_alpha
+                ? (inv_c ? VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA : VK_BLEND_FACTOR_CONSTANT_ALPHA)
+                : (inv_c ? VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR : VK_BLEND_FACTOR_CONSTANT_COLOR);
+            return true;
+        default: return false;
+    }
+}
+
+static bool map_mali_fixed_blend_ch(uint32_t fn, bool is_alpha,
+                                    VkBlendOp *out_op, VkBlendFactor *out_src, VkBlendFactor *out_dst) noexcept {
+    const uint32_t op_a = fn & 3u;
+    const bool neg_a = ((fn >> 3) & 1u) != 0;
+    const uint32_t op_b = (fn >> 4) & 3u;
+    const bool neg_b = ((fn >> 7) & 1u) != 0;
+    const uint32_t op_c = (fn >> 8) & 7u;
+    const bool inv_c = ((fn >> 11) & 1u) != 0;
+
+    if (op_c == 1u && !inv_c) {
+        if (neg_a) return false;
+        *out_op = VK_BLEND_OP_ADD;
+        if (op_a == 2u) { *out_src = VK_BLEND_FACTOR_ONE; *out_dst = VK_BLEND_FACTOR_ZERO; return true; }
+        if (op_a == 3u) { *out_src = VK_BLEND_FACTOR_ZERO; *out_dst = VK_BLEND_FACTOR_ONE; return true; }
+        *out_src = VK_BLEND_FACTOR_ZERO; *out_dst = VK_BLEND_FACTOR_ZERO; return true;
+    }
+    VkBlendFactor fc = VK_BLEND_FACTOR_ZERO;
+    VkBlendFactor ifc = VK_BLEND_FACTOR_ONE;
+    if (!map_mali_blend_factor(op_c, inv_c, is_alpha, &fc) ||
+        !map_mali_blend_factor(op_c, !inv_c, is_alpha, &ifc)) {
+        return false;
+    }
+    if (op_b == 0u) {
+        if (op_a == 0u || op_a == 1u) {
+            *out_op = neg_b ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_SUBTRACT;
+            *out_src = fc; *out_dst = fc; return true;
+        }
+        if (op_a == 3u && !neg_a && !neg_b) {
+            *out_op = VK_BLEND_OP_ADD; *out_src = fc; *out_dst = ifc; return true;
+        }
+        if (op_a == 2u && !neg_a && neg_b) {
+            *out_op = VK_BLEND_OP_ADD; *out_src = ifc; *out_dst = fc; return true;
+        }
+        return false;
+    }
+    if (op_b == 1u && !neg_b && (op_a == 0u || op_a == 1u)) {
+        *out_op = VK_BLEND_OP_ADD; *out_src = fc; *out_dst = fc; return true;
+    }
+    if (op_b == 2u) {
+        if ((op_a == 0u || op_a == 1u) && !neg_b) {
+            *out_op = VK_BLEND_OP_ADD; *out_src = fc; *out_dst = VK_BLEND_FACTOR_ZERO; return true;
+        }
+        if (op_a == 3u && !neg_a) {
+            *out_op = neg_b ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
+            *out_src = fc; *out_dst = VK_BLEND_FACTOR_ONE; return true;
+        }
+        return false;
+    }
+    if (op_b == 3u) {
+        if ((op_a == 0u || op_a == 1u) && !neg_b) {
+            *out_op = VK_BLEND_OP_ADD; *out_src = VK_BLEND_FACTOR_ZERO; *out_dst = fc; return true;
+        }
+        if (op_a == 2u && !neg_a) {
+            *out_op = neg_b ? VK_BLEND_OP_SUBTRACT : VK_BLEND_OP_ADD;
+            *out_src = VK_BLEND_FACTOR_ONE; *out_dst = fc; return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 static bool map_mali_topology(uint32_t prim_type, VkPrimitiveTopology *out) noexcept {
     switch (prim_type) {
         case 1u:  *out = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; return true;
@@ -2584,7 +2661,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
 
         uint16_t mali_fmt = map_wb_fmt_to_mali_format(int_fmt, wb_fmt);
         vulkend_block_format_t vbf = VULKEND_BLOCK_LINEAR;
-        if (mali_fmt == 0u || !map_blk_fmt_to_vulkend(blk_fmt, &vbf)) {
+        const bool rt_no_write = (blk_fmt == 0u);
+        if (mali_fmt == 0u || (!rt_no_write && !map_blk_fmt_to_vulkend(blk_fmt, &vbf))) {
             return reject("rt_fmt", wb_fmt, blk_fmt);
         }
         const bool bgra_swizzle_ok =
@@ -2600,7 +2678,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         crt.swizzle = static_cast<uint16_t>(swizzle);
         crt.srgb = srgb;
         crt.block_format = vbf;
-        crt.guest_va = (static_cast<uint64_t>(rtd[9]) << 32) | rtd[8];
+        crt.guest_va = rt_no_write ? 0ULL : ((static_cast<uint64_t>(rtd[9]) << 32) | rtd[8]);
+        if (rt_no_write) {
+            crt.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            crt.write_disable = true;
+        }
         uint32_t bpp = color_format_bpp(wb_fmt);
         uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
         crt.row_stride = raw_rstride ? raw_rstride : (width * bpp);
@@ -2985,11 +3067,28 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 p.rts[rt].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
             }
             const MaliBlendDesc &bd = d.blends[rt];
-            if (bd.mode == 2u || bd.mode == 3u) {
+            if (bd.mode == 2u) {
                 return reject("blend_mode", rt, bd.mode);
             }
             p.rts[rt].blend_enable = false;
             p.rts[rt].write_mask = bd.write_mask ? bd.write_mask : 0xFu;
+            if (bd.mode == 3u) {
+                p.rts[rt].write_disable = true;
+            } else if (false) {
+                if (bd.alpha_to_one ||
+                    !map_mali_fixed_blend_ch(bd.rgb_fn, false,
+                                             &p.rts[rt].color_blend_op,
+                                             &p.rts[rt].src_color_factor,
+                                             &p.rts[rt].dst_color_factor) ||
+                    !map_mali_fixed_blend_ch(bd.alpha_fn, true,
+                                             &p.rts[rt].alpha_blend_op,
+                                             &p.rts[rt].src_alpha_factor,
+                                             &p.rts[rt].dst_alpha_factor)) {
+                    return reject("blend_mode", rt, bd.mode);
+                }
+                p.rts[rt].blend_enable = true;
+                for (int k = 0; k < 4; ++k) p.blend_constants[k] = bd.constant;
+            }
             if (bd.mode == 0u && bd.has_decoded_shader && !bd.shader_code.empty()) {
                 if (out->blend_codes[i].empty()) {
                     out->blend_codes[i] = bd.shader_code;
@@ -3089,7 +3188,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
              * exact clip-space gl_Position + varyings into a host vertex buffer, paired
              * with a canonical pass-through Valhall VS so valhall2spirv + Lavapipe execute
              * rasterization and the real guest Valhall fragment shader natively. */
-            if (d.instance_count != 1u || d.vertex_count > 4096u || p.primitive_restart_enable) {
+            const bool list_topo = (topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+                                    topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+                                    topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
+            const uint64_t total_verts64 = static_cast<uint64_t>(d.vertex_count) * static_cast<uint64_t>(d.instance_count);
+            if ((d.instance_count > 1u && !list_topo) || total_verts64 > 65536ULL || p.primitive_restart_enable) {
                 return reject("idvs_limits", d.vertex_count, d.instance_count);
             }
             NterpVulkendAdapter adapter{};
@@ -3142,18 +3245,19 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 }
             }
 
+            const uint32_t total_verts = static_cast<uint32_t>(total_verts64);
             constexpr uint32_t kPosStride = 128u;
             constexpr uint32_t kVaryStride = 256u;
-            std::vector<uint8_t> pos_buf(static_cast<size_t>(vcount) * kPosStride, 0u);
-            std::vector<uint8_t> vary_buf(has_vary ? static_cast<size_t>(vcount) * kVaryStride : 0u, 0u);
+            std::vector<uint8_t> pos_buf(static_cast<size_t>(total_verts) * kPosStride, 0u);
+            std::vector<uint8_t> vary_buf(has_vary ? static_cast<size_t>(total_verts) * kVaryStride : 0u, 0u);
             NterpGfxStageCtx pos_ctx{};
             pos_ctx.stage = NterpGfxStageCtx::Stage::POSITION;
             pos_ctx.pos_buf = &pos_buf;
             pos_ctx.vary_buf = &vary_buf;
             pos_ctx.vary_stride = kVaryStride;
 
-            for (uint32_t base = 0; base < vcount; base += 16u) {
-                uint32_t lanes = std::min<uint32_t>(16u, vcount - base);
+            for (uint32_t base = 0; base < total_verts; base += 16u) {
+                uint32_t lanes = std::min<uint32_t>(16u, total_verts - base);
                 NterpWarpState pw{};
                 pw.init(pos_shader.arch, 16u);
                 pw.active_mask = (lanes == 16u) ? 0xFFFFu : ((1u << lanes) - 1u);
@@ -3166,10 +3270,12 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                                 std::min<uint32_t>(pos_dctx.fau_word_count, kNterpFauWords) * sizeof(uint32_t));
                 }
                 for (uint32_t l = 0; l < lanes; ++l) {
-                    uint32_t vi = base + l;
-                    pw.gpr[l][59] = vi * kPosStride;
+                    uint32_t gvi = base + l;
+                    uint32_t inst = gvi / vcount;
+                    uint32_t vi = gvi % vcount;
+                    pw.gpr[l][59] = gvi * kPosStride;
                     pw.gpr[l][60] = indices[vi];
-                    pw.gpr[l][61] = d.base_instance;
+                    pw.gpr[l][61] = d.base_instance + inst;
                     pw.gpr[l][62] = vi;
                 }
                 if (adapter.execute_graphics_warp(&pos_dctx, pos_shader, pw, &pos_ctx) != 0) {
@@ -3193,10 +3299,12 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                                     std::min<uint32_t>(vary_dctx.fau_word_count, kNterpFauWords) * sizeof(uint32_t));
                     }
                     for (uint32_t l = 0; l < lanes; ++l) {
-                        uint32_t vi = base + l;
-                        vw.gpr[l][59] = vi * kVaryStride;
+                        uint32_t gvi = base + l;
+                        uint32_t inst = gvi / vcount;
+                        uint32_t vi = gvi % vcount;
+                        vw.gpr[l][59] = gvi * kVaryStride;
                         vw.gpr[l][60] = indices[vi];
-                        vw.gpr[l][61] = d.base_instance;
+                        vw.gpr[l][61] = d.base_instance + inst;
                         vw.gpr[l][62] = vi;
                     }
                     if (adapter.execute_graphics_warp(&vary_dctx, vary_shader, vw, &vary_ctx) != 0) {
@@ -3211,8 +3319,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
             const uint32_t num_vars = static_cast<uint32_t>(active_locs.size());
             const uint32_t floats_per_vert = (1u + num_vars) * 4u;
-            out->host_vbs[i].assign(static_cast<size_t>(vcount) * floats_per_vert, 0.0f);
-            for (uint32_t vi = 0; vi < vcount; ++vi) {
+            out->host_vbs[i].assign(static_cast<size_t>(total_verts) * floats_per_vert, 0.0f);
+            for (uint32_t vi = 0; vi < total_verts; ++vi) {
                 float xyzw[4] = {0.0f, 0.0f, 0.0f, 1.0f};
                 std::memcpy(xyzw, pos_buf.data() + static_cast<size_t>(vi) * kPosStride, 16u);
                 if (!std::isfinite(xyzw[0]) || !std::isfinite(xyzw[1]) ||
@@ -3281,7 +3389,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 append_u64(out->vary_codes[i], enc_v11_st_cvt_v4(0u, boff, fl));
             }
             p.indexed = false;
-            p.vertex_count = vcount;
+            p.vertex_count = total_verts;
             p.first_vertex = 0u;
             p.instance_count = 1u;
             p.first_instance = 0u;

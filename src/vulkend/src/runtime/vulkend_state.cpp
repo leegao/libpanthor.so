@@ -1067,11 +1067,12 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         cb_atts[i].srcAlphaBlendFactor = rt.src_alpha_factor;
         cb_atts[i].dstAlphaBlendFactor = rt.dst_alpha_factor;
         cb_atts[i].alphaBlendOp = rt.alpha_blend_op;
-        cb_atts[i].colorWriteMask = rt.write_mask ? rt.write_mask
-                                                  : (VK_COLOR_COMPONENT_R_BIT |
-                                                     VK_COLOR_COMPONENT_G_BIT |
-                                                     VK_COLOR_COMPONENT_B_BIT |
-                                                     VK_COLOR_COMPONENT_A_BIT);
+        cb_atts[i].colorWriteMask = rt.write_disable ? 0u
+                                    : (rt.write_mask ? rt.write_mask
+                                                     : (VK_COLOR_COMPONENT_R_BIT |
+                                                        VK_COLOR_COMPONENT_G_BIT |
+                                                        VK_COLOR_COMPONENT_B_BIT |
+                                                        VK_COLOR_COMPONENT_A_BIT));
         blend_hashes[i] = rt.blend_shader_hash;
         if (!chained_blend_code && rt.blend_shader_code && rt.blend_shader_bytes > 0) {
             chained_blend_code = rt.blend_shader_code;
@@ -1206,6 +1207,12 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         cleanup();
         return false;
     }
+    struct StagedFsBdaBuf {
+        uint64_t guest_va = 0;
+        size_t size_bytes = 0;
+        const void *cpu_ptr = nullptr;
+    };
+    std::vector<StagedFsBdaBuf> staged_fs_bufs;
     std::vector<vulkend::gpu::SrtTable> fs_srt_tables;
     if (pass->fs_srdt_va != 0 && pass->fs_srt_table_count > 0 && has_bda_) {
         if (vulkend::gpu::decode_srt_tables(mem_, cfg_.gpu_arch, pass->as_nr,
@@ -1226,13 +1233,20 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 for (const auto &buf : tbl.buffers) {
                     if (buf.address == 0 || buf.size_bytes == 0 || buf.size_bytes > (16ULL << 20)) continue;
                     ArenaAllocation balloc{};
+                    vulkend_page_info_t bpi{};
+                    const bool writable = vulkend_mem_probe_page(mem_, pass->as_nr, buf.address & ~0xFFFULL, &bpi) &&
+                                          ((bpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u);
+                    const uint32_t perms = writable ? (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE) : VULKEND_ACCESS_READ;
                     if (arena_alloc(static_cast<size_t>(buf.size_bytes), 64u, &balloc, stats) &&
                         vulkend_mem_read(mem_, pass->as_nr, buf.address, balloc.cpu_ptr,
                                          static_cast<size_t>(buf.size_bytes), VULKEND_ACCESS_READ).ok &&
                         balloc.bda != 0) {
                         vulkend_mem_bda_register(mem_, pass->as_nr, buf.address,
                                                  static_cast<size_t>(buf.size_bytes),
-                                                 balloc.bda, VULKEND_ACCESS_READ);
+                                                 balloc.bda, perms);
+                        if (writable) {
+                            staged_fs_bufs.push_back({buf.address, static_cast<size_t>(buf.size_bytes), balloc.cpu_ptr});
+                        }
                     }
                 }
             }
@@ -1666,6 +1680,16 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
 
+    /* Flush writable fragment SRT buffers (e.g. ATOM1 counters) back to guest memory. */
+    if (wb_ok) {
+        for (const auto &sb : staged_fs_bufs) {
+            if (!vulkend_mem_write(mem_, pass->as_nr, sb.guest_va, sb.cpu_ptr, sb.size_bytes).ok) {
+                wb_ok = false;
+                break;
+            }
+        }
+    }
+
     /* Write back occlusion & timestamp query results via LPAE vulkend_mem_write. */
     if (wb_ok && occ_pool != VK_NULL_HANDLE) {
         uint64_t occ_samples = 0;
@@ -2073,7 +2097,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
                 cb_atts[i].srcAlphaBlendFactor = rt.src_alpha_factor;
                 cb_atts[i].dstAlphaBlendFactor = rt.dst_alpha_factor;
                 cb_atts[i].alphaBlendOp = rt.alpha_blend_op;
-                cb_atts[i].colorWriteMask = rt.write_mask ? rt.write_mask : 0xFu;
+                cb_atts[i].colorWriteMask = rt.write_disable ? 0u : (rt.write_mask ? rt.write_mask : 0xFu);
             }
             VkPipelineColorBlendStateCreateInfo cb_ci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
             cb_ci.attachmentCount = p.rt_count;

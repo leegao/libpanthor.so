@@ -1639,7 +1639,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             }
             const uint32_t mali_fmt = (td.fmt22 >> 12) & 0xFFu;
             const bool is_raw = (mali_fmt <= 4u) || (mali_fmt == 8u) || (mali_fmt == 9u) || (mali_fmt == 10u);
-            if (!is_raw) {
+            if (!is_raw && !td.is_attr) {
                 vulkend_format_info_t fi{};
                 bool fmt_ok = false;
                 if (vulkend_lookup_mali_format(static_cast<uint16_t>(mali_fmt), false, &fi) == VULKEND_FAULT_NONE) {
@@ -1656,7 +1656,20 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                         case VK_FORMAT_R16G16_UINT:
                         case VK_FORMAT_R16G16B16A16_UINT:
                         case VK_FORMAT_R32_UINT:
+                        case VK_FORMAT_R32_SINT:
                         case VK_FORMAT_R32_SFLOAT:
+                        case VK_FORMAT_R32G32_UINT:
+                        case VK_FORMAT_R32G32_SINT:
+                        case VK_FORMAT_R32G32_SFLOAT:
+                        case VK_FORMAT_R32G32B32_UINT:
+                        case VK_FORMAT_R32G32B32_SINT:
+                        case VK_FORMAT_R32G32B32_SFLOAT:
+                        case VK_FORMAT_R32G32B32A32_UINT:
+                        case VK_FORMAT_R32G32B32A32_SINT:
+                        case VK_FORMAT_R32G32B32A32_SFLOAT:
+                        case VK_FORMAT_R16_SFLOAT:
+                        case VK_FORMAT_R16G16_SFLOAT:
+                        case VK_FORMAT_R16G16B16A16_SFLOAT:
                             fmt_ok = true;
                             break;
                         default:
@@ -1722,8 +1735,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             }
             bool already = false;
             for (const auto &existing : batch_.ssbos) {
-                if (existing.as_nr == job.as_nr && existing.guest_va == td.plane_va &&
-                    existing.size_bytes >= td.surface_bytes) {
+                if (existing.as_nr == job.as_nr &&
+                    existing.guest_va <= td.plane_va &&
+                    (td.plane_va - existing.guest_va) + td.surface_bytes <= existing.size_bytes) {
                     already = true;
                     break;
                 }

@@ -103,9 +103,10 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhShaderStage stage, bool s
             }
             const bool is_compute_bda_tex_cvt =
                 allow_mem_ops &&
-                ((rule.dispatch == VH_LDISP_TEX && rule.op == VH_LOP_TEX_FETCH) ||
+                ((rule.dispatch == VH_LDISP_TEX && (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
                  (rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
+                   rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR ||
                    rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT)));
             if (stage == VhShaderStage::Compute && strict_compute_gfx && !is_compute_bda_tex_cvt &&
                 (vh_is_supported_gfx(insn) || vh_is_supported_tex(insn))) {
@@ -426,9 +427,10 @@ public:
                 continue;
             }
             if (mem_lower_ && mem_lower_->is_compute_stage() && mem_lower_->uses_bda() &&
-                ((rule.dispatch == VH_LDISP_TEX && rule.op == VH_LOP_TEX_FETCH) ||
+                ((rule.dispatch == VH_LDISP_TEX && (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
                  (rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
+                   rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR ||
                    rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT)))) {
                 if (!mem_lower_->lower_insn(ctx_, insn, pc)) {
                     return false;

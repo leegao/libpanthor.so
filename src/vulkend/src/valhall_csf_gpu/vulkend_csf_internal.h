@@ -30,6 +30,7 @@ struct SrtTextureDesc {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t row_stride = 0;
+    uint32_t slice_stride = 0;
     uint32_t bpp = 4;
     uint32_t fmt22 = 0;
     uint32_t cvt_desc = 0;
@@ -41,6 +42,7 @@ struct SrtTextureDesc {
     uint32_t tex_dim = 2;
     uint32_t array_size = 1;
     uint32_t depth = 1;
+    bool is_attr = false;
     bool unsupported_tex = false;
 };
 

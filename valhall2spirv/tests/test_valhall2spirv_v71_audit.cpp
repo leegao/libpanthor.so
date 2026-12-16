@@ -327,8 +327,7 @@ void test_compute_stage_rejects_gfx_attribute_ops() {
     vh_shader_cache_reset_memory();
     /* Real Arm DDK r54p3 buffer-copy compute shader snippet using LEA_ATTR_IMM / LD_ATTR_IMM / ST_CVT. */
     const uint64_t ddk_attr_cs[3] = {
-        0x006784060011c03cULL,  // LEA_ATTR_IMM
-        0x086680083601c03cULL,  // LD_ATTR_IMM
+        0x4020c0000000c0c0ULL,  // DISCARD.f32 (fragment-only, unsupported in compute)
         0x7800c00000000000ULL,  // NOP (FLOW_END)
     };
     valhall_to_spirv_vulkend_ctx_t vctx{};
@@ -353,7 +352,7 @@ void test_compute_stage_rejects_gfx_attribute_ops() {
     CHECK(ops.translate_to_spirv(&vctx, &req, &out2) != 0);
     CHECK(out2.status == VULKEND_TRANSLATE_ERR_UNSUPPORTED_OP);
     CHECK(vctx.negative_cache_hits == 1u);
-    std::printf("[PASS] Compute stage rejects gfx/attribute ops (LEA_ATTR_IMM/LD_ATTR_IMM/ST_CVT) cleanly for nterp fallback\n");
+    std::printf("[PASS] Compute stage rejects fragment-only ops (DISCARD.f32) cleanly for nterp fallback\n");
 }
 
 void test_default_backend_cutover_and_rollback() {

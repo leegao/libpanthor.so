@@ -168,7 +168,43 @@ int main() {
     assert(fl.count == 1);
     assert(fl.last.kind == VULKEND_FAULT_DATA_INVALID);
 
+    /* 4. DDK Attribute descriptor (desc_type=5) with contains_descriptors=0 SRDT */
+    uint32_t ddk_buf[8] = {};
+    ddk_buf[0] = 9u | (1u << 4);
+    ddk_buf[1] = 256u;
+    ddk_buf[2] = 0x00008000u;
+    ddk_buf[3] = 0x00000050u;
+    const uint64_t kDdkTbl0 = 0x5000060000ULL;
+    mmu.map_rw(kDdkTbl0, ddk_buf, sizeof(ddk_buf));
+
+    uint32_t ddk_attr[8] = {};
+    ddk_attr[0] = 5u | (0x00002000u << 10); /* Attribute (5) */
+    ddk_attr[1] = 0u; /* buf_table = 0 */
+    ddk_attr[2] = 64u; /* offset = 64 */
+    ddk_attr[3] = 0u; /* buf_index = 0 */
+    ddk_attr[4] = 16u; /* stride = 16 */
+    const uint64_t kDdkTbl1 = 0x5000061000ULL;
+    mmu.map_rw(kDdkTbl1, ddk_attr, sizeof(ddk_attr));
+
+    uint32_t ddk_srdt[8] = {};
+    ddk_srdt[0] = static_cast<uint32_t>(kDdkTbl0);
+    ddk_srdt[1] = static_cast<uint32_t>(kDdkTbl0 >> 32) & 0xFFFFFFu; /* contains_descriptors=0 */
+    ddk_srdt[2] = 32u;
+    ddk_srdt[4] = static_cast<uint32_t>(kDdkTbl1);
+    ddk_srdt[5] = static_cast<uint32_t>(kDdkTbl1 >> 32) & 0xFFFFFFu; /* contains_descriptors=0 */
+    ddk_srdt[6] = 32u;
+    const uint64_t kDdkSrdt = 0x5000062000ULL;
+    mmu.map_rw(kDdkSrdt, ddk_srdt, sizeof(ddk_srdt));
+    std::vector<vulkend::gpu::SrtTable> ddk_tables;
+    assert(vulkend::gpu::decode_srt_tables(mem, 11, 0, kDdkSrdt, 2u, &ddk_tables, on_fault, &fl));
+    assert(ddk_tables.size() == 2u);
+    assert(ddk_tables[0].buffers.size() == 1u);
+    assert(ddk_tables[1].textures.size() == 1u);
+    assert(ddk_tables[1].textures[0].is_attr);
+    assert(ddk_tables[1].textures[0].plane_va == 0x5000008000ULL + 64ULL);
+    assert(ddk_tables[1].textures[0].row_stride == 16u);
+
     vulkend_mem_destroy(mem);
-    std::printf("PASS: test_vulkend_csf_decode (v10..v14, >64-insn scan, 256-word FAU, 2D SRT)\n");
+    std::printf("PASS: test_vulkend_csf_decode (v10..v14, >64-insn scan, 256-word FAU, 2D SRT, DDK Attr)\n");
     return 0;
 }

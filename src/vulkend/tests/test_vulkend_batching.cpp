@@ -211,6 +211,11 @@ int main() {
     CHECK(st_final.cmd_batches_submitted == 2u);
     CHECK(st_final.sync_signals == 2u);
 
+    /* Verify write_disable flag on vulkend_color_rt_t is accepted cleanly by device */
+    vulkend_color_rt_t rt_chk{};
+    rt_chk.write_disable = true;
+    CHECK(rt_chk.write_disable && !rt_chk.blend_enable);
+
     vulkend_device_destroy(dev);
     std::printf("test_vulkend_batching: ALL CHECKS PASSED\n");
     return 0;

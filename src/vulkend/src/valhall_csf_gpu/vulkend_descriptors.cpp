@@ -7,23 +7,48 @@ namespace vulkend::gpu {
 
 namespace {
 
-template <typename ResourceT, typename BufferT>
+struct PendingSrtAttr {
+    uint32_t table_idx = 0;
+    uint32_t entry_idx = 0;
+    uint32_t format = 0;
+    uint32_t buf_table = 0;
+    uint32_t buf_index = 0;
+    int32_t offset = 0;
+    uint32_t stride = 0;
+};
+
+uint32_t attr_pixel_fmt_bpp(uint32_t fmt22, uint32_t stride) {
+    const uint32_t code = (fmt22 >> 12) & 0xFFu;
+    if (code <= 4u) return 1u << code;
+    vulkend_format_info_t fi{};
+    if (vulkend_lookup_mali_format(static_cast<uint16_t>(code), false, &fi) == VULKEND_FAULT_NONE &&
+        fi.bytes_per_block >= 1u && fi.bytes_per_block <= 16u) {
+        return fi.bytes_per_block;
+    }
+    if (stride >= 1u && stride <= 16u) return stride;
+    return 4u;
+}
+
+template <typename ResourceT, typename BufferT, typename AttributeT>
 bool unpack_one_srt_table(struct vulkend_mem *mem,
                           uint32_t as_nr,
                           uint32_t table_idx,
                           const uint32_t *res_words,
-                          SrtTable *out_tbl) {
+                          SrtTable *out_tbl,
+                          std::vector<PendingSrtAttr> *out_attrs) {
     ResourceT res = ResourceT::unpack(res_words);
     out_tbl->table_idx = table_idx;
     out_tbl->address = res.address;
     out_tbl->size_bytes = res.size;
     out_tbl->contains_descriptors = res.contains_descriptors;
 
-    if (!res.contains_descriptors || res.address == 0 || res.size == 0) {
+    uint32_t desc_bytes = BufferT::kBytes;
+    const bool maybe_ddk_table = !res.contains_descriptors && res.address != 0 &&
+                                 res.size >= desc_bytes && (res.size % desc_bytes) == 0 &&
+                                 res.size <= 64ULL * desc_bytes;
+    if ((!res.contains_descriptors && !maybe_ddk_table) || res.address == 0 || res.size == 0) {
         return true;
     }
-
-    uint32_t desc_bytes = BufferT::kBytes;
     uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(res.size / desc_bytes, 64u));
     for (uint32_t entry_idx = 0; entry_idx < count; ++entry_idx) {
         uint32_t buf_words[8] = {};
@@ -32,8 +57,23 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
             return false;
         }
         const uint32_t desc_type = buf_words[0] & 0xFu;
-        /* Mali Descriptor Type 2 = Texture, 9 = Buffer, 0 = Null */
+        /* Mali Descriptor Type 2 = Texture, 5 = Attribute, 9 = Buffer, 0 = Null */
         if (desc_type == 0u) {
+            continue;
+        }
+        if (desc_type == 5u) {
+            AttributeT a = AttributeT::unpack(buf_words);
+            if (out_attrs) {
+                PendingSrtAttr pa{};
+                pa.table_idx = table_idx;
+                pa.entry_idx = entry_idx;
+                pa.format = a.format;
+                pa.buf_table = a.table;
+                pa.buf_index = a.buffer_index;
+                pa.offset = static_cast<int32_t>(a.offset);
+                pa.stride = a.stride;
+                out_attrs->push_back(pa);
+            }
             continue;
         }
         if (desc_type == 2u) {
@@ -83,9 +123,14 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     : (is_u
                         ? (raw_stride ? raw_stride : ((tw + 15u) / 16u) * 256u * bpp)
                         : (raw_stride ? raw_stride : tw * bpp));
-                const uint64_t surf_bytes = is_u
+                const uint32_t slice_stride = plane[6];
+                const uint32_t layers = std::max(tarr, tdepth);
+                const uint64_t layer_bytes = is_u
                     ? static_cast<uint64_t>((th + 15u) / 16u) * eff_stride
                     : static_cast<uint64_t>(th) * eff_stride;
+                const uint64_t surf_bytes = (layers > 1u && slice_stride >= layer_bytes)
+                    ? static_cast<uint64_t>(layers) * slice_stride
+                    : layer_bytes * layers;
                 if (plane_va != 0 && surf_bytes > 0 && surf_bytes <= (64ULL << 20)) {
                     SrtTextureDesc td{};
                     td.table_idx = table_idx;
@@ -95,6 +140,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     td.width = tw;
                     td.height = th;
                     td.row_stride = eff_stride;
+                    td.slice_stride = slice_stride;
                     td.bpp = bpp;
                     td.fmt22 = fmt22;
                     td.cvt_desc = fmt22 | ((bpp & 0xFFu) << 24);
@@ -125,6 +171,9 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                 td.unsupported_tex = true;
                 out_tbl->textures.push_back(td);
             }
+            continue;
+        }
+        if (maybe_ddk_table && desc_type != 9u) {
             continue;
         }
         BufferT b = BufferT::unpack(buf_words);
@@ -164,6 +213,7 @@ bool decode_srt_tables(struct vulkend_mem *mem,
         return false;
     }
 
+    std::vector<PendingSrtAttr> pending_attrs;
     uint32_t clamped_tables = std::min(table_count, kMaxSrtTables);
     for (uint32_t t = 0; t < clamped_tables; ++t) {
         uint32_t res_words[4] = {};
@@ -176,29 +226,65 @@ bool decode_srt_tables(struct vulkend_mem *mem,
         bool ok = false;
         switch (gpu_arch) {
         case 10:
-            ok = unpack_one_srt_table<vulkend::csf::v10::Resource, vulkend::csf::v10::Buffer>(
-                mem, as_nr, t, res_words, &tbl);
+            ok = unpack_one_srt_table<vulkend::csf::v10::Resource, vulkend::csf::v10::Buffer, vulkend::csf::v10::Attribute>(
+                mem, as_nr, t, res_words, &tbl, &pending_attrs);
             break;
         case 12:
-            ok = unpack_one_srt_table<vulkend::csf::v12::Resource, vulkend::csf::v12::Buffer>(
-                mem, as_nr, t, res_words, &tbl);
+            ok = unpack_one_srt_table<vulkend::csf::v12::Resource, vulkend::csf::v12::Buffer, vulkend::csf::v12::Attribute>(
+                mem, as_nr, t, res_words, &tbl, &pending_attrs);
             break;
         case 13:
-            ok = unpack_one_srt_table<vulkend::csf::v13::Resource, vulkend::csf::v13::Buffer>(
-                mem, as_nr, t, res_words, &tbl);
+            ok = unpack_one_srt_table<vulkend::csf::v13::Resource, vulkend::csf::v13::Buffer, vulkend::csf::v13::Attribute>(
+                mem, as_nr, t, res_words, &tbl, &pending_attrs);
             break;
         case 14:
-            ok = unpack_one_srt_table<vulkend::csf::v14::Resource, vulkend::csf::v14::Buffer>(
-                mem, as_nr, t, res_words, &tbl);
+            ok = unpack_one_srt_table<vulkend::csf::v14::Resource, vulkend::csf::v14::Buffer, vulkend::csf::v14::Attribute>(
+                mem, as_nr, t, res_words, &tbl, &pending_attrs);
             break;
         case 11:
         default:
-            ok = unpack_one_srt_table<vulkend::csf::v11::Resource, vulkend::csf::v11::Buffer>(
-                mem, as_nr, t, res_words, &tbl);
+            ok = unpack_one_srt_table<vulkend::csf::v11::Resource, vulkend::csf::v11::Buffer, vulkend::csf::v11::Attribute>(
+                mem, as_nr, t, res_words, &tbl, &pending_attrs);
             break;
         }
         if (!ok) return false;
         out_tables->push_back(std::move(tbl));
+    }
+
+    for (const auto &pa : pending_attrs) {
+        uint64_t buf_va = 0;
+        uint64_t buf_bytes = 0;
+        if (pa.buf_table < out_tables->size()) {
+            for (const auto &b : (*out_tables)[pa.buf_table].buffers) {
+                if (b.entry_idx == pa.buf_index && b.address != 0) {
+                    buf_va = b.address;
+                    buf_bytes = b.size_bytes;
+                    break;
+                }
+            }
+        }
+        if (buf_va == 0 || pa.table_idx >= out_tables->size()) continue;
+        const int64_t signed_va = static_cast<int64_t>(buf_va) + static_cast<int64_t>(pa.offset);
+        if (signed_va <= 0) continue;
+        const uint64_t base_va = static_cast<uint64_t>(signed_va);
+        const uint64_t rem_bytes = (pa.offset >= 0 && buf_bytes > static_cast<uint64_t>(pa.offset))
+            ? (buf_bytes - static_cast<uint64_t>(pa.offset))
+            : buf_bytes;
+        const uint64_t surf_bytes = std::min<uint64_t>(rem_bytes ? rem_bytes : 4096ULL, 64ULL << 20);
+        const uint32_t bpp = attr_pixel_fmt_bpp(pa.format, pa.stride);
+        SrtTextureDesc td{};
+        td.table_idx = pa.table_idx;
+        td.entry_idx = pa.entry_idx;
+        td.plane_va = base_va;
+        td.surface_bytes = surf_bytes;
+        td.width = 0xFFFFFFFFu;
+        td.height = 0xFFFFFFFFu;
+        td.row_stride = pa.stride;
+        td.bpp = bpp;
+        td.fmt22 = pa.format;
+        td.cvt_desc = pa.format | ((bpp & 0xFFu) << 24);
+        td.is_attr = true;
+        (*out_tables)[pa.table_idx].textures.push_back(td);
     }
     return true;
 }

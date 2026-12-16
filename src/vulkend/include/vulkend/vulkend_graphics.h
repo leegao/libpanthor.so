@@ -35,6 +35,7 @@ typedef struct vulkend_color_rt {
 
     /* Fixed-function blend state */
     bool blend_enable;
+    bool write_disable;
     VkColorComponentFlags write_mask;  /* 0 -> default RGBA (0xF) */
     VkBlendFactor src_color_factor;
     VkBlendFactor dst_color_factor;

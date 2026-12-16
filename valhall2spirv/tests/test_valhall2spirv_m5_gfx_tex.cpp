@@ -1160,6 +1160,36 @@ int main() {
     test_subgroup_live(vk);
     test_graphics_live_vulkend();
 
+    /* Compute-stage LEA_ATTR_IMM / LD_ATTR_IMM / TEX_SINGLE BDA lowering */
+    {
+        auto find_op = [&](const char *name) -> uint16_t {
+            for (uint16_t i = 0; i < v2s::kVhTotalSpecs; ++i) {
+                if (std::strcmp(v2s::kVhOpMeta[i].name, name) == 0) return i;
+            }
+            return 0xFFFFu;
+        };
+        const uint16_t op_lea_attr = find_op("LEA_ATTR_IMM");
+        const uint16_t op_ld_attr  = find_op("LD_ATTR_IMM");
+        const uint16_t op_tex_sgl  = find_op("TEX_SINGLE");
+        CHECK(op_lea_attr != 0xFFFFu && op_ld_attr != 0xFFFFu && op_tex_sgl != 0xFFFFu);
+
+        const uint64_t comp_attr_tex[] = {
+            encode_vh_op(op_lea_attr, 0u, 0xC0u, 0u, 0u, 0u),
+            encode_vh_op(op_ld_attr,  2u, 0xC0u, 0u, 0u, 0u),
+            encode_vh_op(op_tex_sgl,  0u, 0x80u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = v2s::VhShaderStage::Compute;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.validate_spirv = true;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(comp_attr_tex, 3u, opts, spv, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        CHECK(!spv.empty());
+        std::printf("[PASS] Compute LEA_ATTR_IMM + LD_ATTR_IMM + TEX_SINGLE spirv-val clean\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }
