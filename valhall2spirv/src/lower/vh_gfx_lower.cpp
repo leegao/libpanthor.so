@@ -127,13 +127,15 @@ VhGfxLower::VhGfxLower(SpvModule &mod,
                        uint8_t gpu_arch,
                        uint32_t rt_count,
                        const VhGfxScanResult &scan,
-                       bool debug_symbols)
+                       bool debug_symbols,
+                       bool early_fragment_tests)
     : mod_(mod),
       stage_(stage),
       gpu_arch_(gpu_arch),
       rt_count_(std::clamp(rt_count ? rt_count : 1u, 1u, kMaxColorRts)),
       scan_(scan),
-      debug_symbols_(debug_symbols) {}
+      debug_symbols_(debug_symbols),
+      early_fragment_tests_(early_fragment_tests) {}
 
 void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
     const SpvTypeId t_i32 = mod_.type_int(32u, true);
@@ -283,6 +285,8 @@ void VhGfxLower::emit_execution_modes(SpvId main_fn) {
         mod_.emit_execution_mode(main_fn, spv::ExecutionMode::OriginUpperLeft);
         if (scan_.uses_frag_depth) {
             mod_.emit_execution_mode(main_fn, spv::ExecutionMode::DepthReplacing);
+        } else if (early_fragment_tests_) {
+            mod_.emit_execution_mode(main_fn, spv::ExecutionMode::EarlyFragmentTests);
         }
     }
 }

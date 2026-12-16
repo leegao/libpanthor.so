@@ -28,6 +28,7 @@ struct valhall_to_spirv_options {
 	const uint8_t *secondary_code;  /* Optional chained IDVS varying or blend shader */
 	size_t secondary_bytes;
 	bool enable_bda_xlate_hook;     /* Emit Set 0 Binding 14 BDA radix + Binding 15 fault SSBO */
+	bool early_fragment_tests;      /* Emit OpExecutionMode EarlyFragmentTests on fragment shader */
 	uint32_t fau_word_count;
 	uint32_t srt_descriptor_set;    /* DescriptorSet for SRT SSBOs (0 standalone, 1 vulkend ABI v2) */
 	uint32_t bda_descriptor_set;    /* DescriptorSet for BDA/fault SSBOs (default 0) */

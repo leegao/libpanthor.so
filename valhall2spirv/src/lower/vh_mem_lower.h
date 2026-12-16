@@ -159,7 +159,7 @@ private:
         SpvId bpp{0u};
         SpvId flags{0u};
     };
-    TexDirLookup emit_tex_dir_lookup(SpvId tbl_u32, SpvId idx_u32, SpvId xy_u32, bool is_attr = false, bool is_tex_single = false, SpvId u_bits = SpvId{0u}, SpvId v_bits = SpvId{0u});
+    TexDirLookup emit_tex_dir_lookup(SpvId tbl_u32, SpvId idx_u32, SpvId xy_u32, SpvId zw_u32 = SpvId{0u}, bool is_attr = false, bool is_tex_single = false, SpvId u_bits = SpvId{0u}, SpvId v_bits = SpvId{0u}, bool z_is_direct = false, bool z_is_norm_f32 = false);
     bool lower_lea_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm, bool is_attr = false);
     bool lower_ld_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm, uint32_t pc_index, bool is_attr = false);
     bool lower_st_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index);

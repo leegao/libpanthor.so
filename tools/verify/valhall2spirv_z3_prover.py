@@ -48,7 +48,7 @@ import nterp_dsl as dsl  # noqa: E402
 import nterp_z3_gen as nz3  # noqa: E402
 from spirv_z3_lifter import ProofCache, SpirvZ3Lifter  # noqa: E402
 
-CACHE_EPOCH = "v74-m2-full-fp-cfg-mem"
+CACHE_EPOCH = "v90-m2-full-fp-cfg-mem-f16fma"
 FLOW_END = 15
 
 # Ops whose 32-bit output represents IEEE-754 floating-point bits (either 1x f32
@@ -721,12 +721,23 @@ def run_all_real_v2s_z3_proofs(
 
         lifted = SpirvZ3Lifter(spv_bytes).lift_compute_entry(buf_in)
         actual_lo = lifted.stores[(0, 1, 0)]
-        s = z3.Solver()
-        s.add(z3.Not(_bv_eq_for_ast(actual_lo, exp_lo, ast)))
-        if s.check() != z3.unsat:
-            raise AssertionError(
-                f"valhall2spirv Z3 miter SAT vs nterp_z3_gen for {label} (v{arch}, 0x{word:016x}): {s.model()}"
-            )
+        if ast.op in V2F16_OUT_OPS or (ast.lane_type == "v2f16" and ast.op in FP32_OUT_OPS):
+            for lane_idx, (hi_b, lo_b) in enumerate(((15, 0), (31, 16))):
+                a_h = z3.Extract(hi_b, lo_b, actual_lo)
+                b_h = z3.Extract(hi_b, lo_b, exp_lo)
+                s = z3.Solver()
+                s.add(z3.Not(z3.Or(a_h == b_h, z3.And(_is_nan16(a_h), _is_nan16(b_h)))))
+                if s.check() != z3.unsat:
+                    raise AssertionError(
+                        f"valhall2spirv Z3 miter SAT (lane {lane_idx}) vs nterp_z3_gen for {label} (v{arch}, 0x{word:016x}): {s.model()}"
+                    )
+        else:
+            s = z3.Solver()
+            s.add(z3.Not(_bv_eq_for_ast(actual_lo, exp_lo, ast)))
+            if s.check() != z3.unsat:
+                raise AssertionError(
+                    f"valhall2spirv Z3 miter SAT vs nterp_z3_gen for {label} (v{arch}, 0x{word:016x}): {s.model()}"
+                )
         if exp_hi is not None:
             actual_hi = lifted.stores[(0, 1, 1)]
             s2 = z3.Solver()
@@ -736,6 +747,8 @@ def run_all_real_v2s_z3_proofs(
                     f"valhall2spirv Z3 miter SAT (hi32) vs nterp_z3_gen for {label}: {s2.model()}"
                 )
         cache.record_unsat(spec_key, spv_sha, label)
+        if cache.misses % 20 == 0:
+            cache.save()
         counts[cls] += 1
 
     # 1. Sweep ALL 373 ALU32 and 63 ALU64 specs mitered directly against nterp_z3_gen.py (0 skips)

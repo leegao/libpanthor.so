@@ -36,6 +36,7 @@ struct VhCfgTranslateOptions {
     uint32_t wls_size_bytes = 0u;
     uint32_t tls_size_bytes = 0u;
     bool enable_bda_xlate_hook = false;
+    bool early_fragment_tests = false;
     const vulkend_diagnostics_sink_t *diag_sink = nullptr;
 };
 

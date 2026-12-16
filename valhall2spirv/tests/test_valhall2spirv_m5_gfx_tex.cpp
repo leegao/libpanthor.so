@@ -1190,6 +1190,51 @@ int main() {
         std::printf("[PASS] Compute LEA_ATTR_IMM + LD_ATTR_IMM + TEX_SINGLE spirv-val clean\n");
     }
 
+    /* WS2: EarlyFragmentTests execution mode gated by opts.early_fragment_tests */
+    {
+        const uint64_t fs_simple[] = {
+            0x0091c000000000d0ULL, /* MOV.i32 r0, 1.0f */
+            0x0091c100000000d0ULL, /* MOV.i32 r1, 1.0f */
+            0x0091c200000000d0ULL, /* MOV.i32 r2, 1.0f */
+            0x4891c300000000d0ULL, /* MOV.i32 r3, 1.0f */
+            0x787f4008327c0084ULL, /* BLEND r0..r3 */
+        };
+        auto has_early_frag_tests = [](const uint32_t *words, size_t n) -> bool {
+            size_t pos = 5u;
+            while (pos < n) {
+                uint32_t hdr = words[pos];
+                uint32_t wc = hdr >> 16;
+                uint32_t op = hdr & 0xFFFFu;
+                if (wc == 0u || pos + wc > n) break;
+                if (op == 16u /* OpExecutionMode */ && wc >= 3u && words[pos + 2u] == 9u /* EarlyFragmentTests */) {
+                    return true;
+                }
+                pos += wc;
+            }
+            return false;
+        };
+        struct valhall_to_spirv_options opts_on{};
+        opts_on.stage = VH_STAGE_FRAGMENT;
+        opts_on.num_buffers = 1u;
+        opts_on.early_fragment_tests = 1u;
+        struct valhall_to_spirv_result res_on{};
+        CHECK(valhall_to_spirv_translate_ex(
+                  reinterpret_cast<const uint8_t *>(fs_simple), sizeof(fs_simple), &opts_on, &res_on) == 0);
+        CHECK(has_early_frag_tests(res_on.words, res_on.word_count));
+        valhall_to_spirv_free(&res_on);
+
+        struct valhall_to_spirv_options opts_off{};
+        opts_off.stage = VH_STAGE_FRAGMENT;
+        opts_off.num_buffers = 1u;
+        opts_off.early_fragment_tests = 0u;
+        struct valhall_to_spirv_result res_off{};
+        CHECK(valhall_to_spirv_translate_ex(
+                  reinterpret_cast<const uint8_t *>(fs_simple), sizeof(fs_simple), &opts_off, &res_off) == 0);
+        CHECK(!has_early_frag_tests(res_off.words, res_off.word_count));
+        valhall_to_spirv_free(&res_off);
+        std::printf("[PASS] WS2 EarlyFragmentTests execution mode emission verified (on=1, off=0)\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

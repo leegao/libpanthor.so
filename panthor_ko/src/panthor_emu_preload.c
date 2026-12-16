@@ -121,8 +121,30 @@ static void resolve_real_syms(void)
 	g_real_inited = true;
 }
 
+/*
+ * Thread-local host DRM passthrough depth. When > 0 (entered by vulkend while
+ * initializing a real hardware host Vulkan ICD such as RADV/ANV in the same
+ * LD_PRELOAD process), virtual Panthor DRM discovery and /dev/dri/renderD128
+ * path interception are temporarily bypassed on the calling thread so the host
+ * ICD can enumerate and open real PCI DRM render nodes directly.
+ */
+static __thread int g_host_drm_passthrough_depth = 0;
+
+void panthor_emu_push_host_drm_passthrough(void)
+{
+	++g_host_drm_passthrough_depth;
+}
+
+void panthor_emu_pop_host_drm_passthrough(void)
+{
+	if (g_host_drm_passthrough_depth > 0)
+		--g_host_drm_passthrough_depth;
+}
+
 static bool is_virtual_drm_path(const char *path)
 {
+	if (g_host_drm_passthrough_depth > 0)
+		return false;
 	return path && (strcmp(path, VIRTUAL_RENDER_NODE) == 0 ||
 			strcmp(path, "/dev/dri/card0") == 0);
 }
@@ -444,6 +466,10 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 /* libdrm discovery & wrapper interposition for Mesa libvulkan_panfrost.so */
 int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)
 {
+	if (g_host_drm_passthrough_depth > 0) {
+		int (*real_fn)(uint32_t, drmDevicePtr *, int) = dlsym(RTLD_NEXT, "drmGetDevices2");
+		return real_fn ? real_fn(flags, devices, max_devices) : 0;
+	}
 	(void)flags;
 	if (!devices || max_devices <= 0)
 		return 1;
@@ -466,7 +492,7 @@ int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
 
 int drmGetDeviceFromDevId(dev_t dev_id, uint32_t flags, drmDevicePtr *device)
 {
-	if (dev_id == makedev(226, 128) && device) {
+	if (g_host_drm_passthrough_depth == 0 && dev_id == makedev(226, 128) && device) {
 		*device = alloc_synthetic_panthor_device();
 		return *device ? 0 : -ENOMEM;
 	}

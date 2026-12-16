@@ -104,6 +104,7 @@ typedef struct vulkend_texture_desc {
     uint32_t array_layers;             /* >= 1 */
     uint64_t guest_va;
     uint32_t row_stride;               /* 0 -> tight width * bpp */
+    uint32_t slice_stride;             /* 0 -> tight layer/slice size */
     VkComponentMapping swizzle;
 } vulkend_texture_desc_t;
 
@@ -174,6 +175,7 @@ typedef struct vulkend_graphics_pass {
     VkCullModeFlags cull_mode;
     VkFrontFace front_face;
     float blend_constants[4];
+    bool early_fragment_tests;         /* Emit EarlyFragmentTests when DCD force-early ZS is set */
 
     /* Shader hashes (resolved via vulkend_shader_provider / SPIR-V override) */
     uint64_t vs_code_hash;

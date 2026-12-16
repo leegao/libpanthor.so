@@ -59,7 +59,8 @@ public:
                uint8_t gpu_arch,
                uint32_t rt_count,
                const VhGfxScanResult &scan,
-               bool debug_symbols);
+               bool debug_symbols,
+               bool early_fragment_tests = false);
 
     /** Declares stage Input/Output variables and built-ins; appends them to `out_interface`. */
     void declare_stage_interface(std::vector<SpvId> &out_interface);
@@ -128,6 +129,7 @@ private:
     uint32_t rt_count_ = 1u;
     VhGfxScanResult scan_;
     bool debug_symbols_ = false;
+    bool early_fragment_tests_ = false;
     bool in_varying_pass_ = false;
 
     // Vertex stage interface

@@ -460,6 +460,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     probe_fs_req.secondary_bytes = probe_blend_bytes;
     probe_fs_req.fau_word_count = std::min<uint32_t>(pass->fs_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
     probe_fs_req.rt_count = pass->rt_count;
+    probe_fs_req.early_fragment_tests = pass->early_fragment_tests;
     probe_fs_req.descriptor_layout = vulkend_default_descriptor_layout();
     const bool has_input_attachments = shader_cache_.probe_fs_input_attachments(&probe_fs_req);
     const bool use_legacy_rp = (!has_dynamic_rendering_ || !vk_.cmd_begin_rendering ||
@@ -771,14 +772,35 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 return false;
             }
 
+            const uint32_t total_slices = layers * depth;
             std::vector<uint8_t> linear_tex;
-            if (!read_guest_surface_to_linear(mem_, pass->as_nr, td.guest_va,
-                                              td.block_format, &td.afbc_desc,
-                                              td.width, td.height, tfmt.bytes_per_block,
-                                              td.row_stride, &linear_tex,
-                                              fault_cb, fault_user)) {
-                cleanup();
-                return false;
+            if (total_slices <= 1u) {
+                if (!read_guest_surface_to_linear(mem_, pass->as_nr, td.guest_va,
+                                                  td.block_format, &td.afbc_desc,
+                                                  td.width, td.height, tfmt.bytes_per_block,
+                                                  td.row_stride, &linear_tex,
+                                                  fault_cb, fault_user)) {
+                    cleanup();
+                    return false;
+                }
+            } else {
+                const uint64_t def_slice_bytes =
+                    static_cast<uint64_t>(td.width) * td.height * tfmt.bytes_per_block;
+                const uint64_t slice_step = td.slice_stride ? static_cast<uint64_t>(td.slice_stride) : def_slice_bytes;
+                linear_tex.reserve(static_cast<size_t>(def_slice_bytes) * total_slices);
+                for (uint32_t sl = 0u; sl < total_slices; ++sl) {
+                    std::vector<uint8_t> slice_buf;
+                    if (!read_guest_surface_to_linear(mem_, pass->as_nr,
+                                                      td.guest_va + static_cast<uint64_t>(sl) * slice_step,
+                                                      td.block_format, &td.afbc_desc,
+                                                      td.width, td.height, tfmt.bytes_per_block,
+                                                      td.row_stride, &slice_buf,
+                                                      fault_cb, fault_user)) {
+                        cleanup();
+                        return false;
+                    }
+                    linear_tex.insert(linear_tex.end(), slice_buf.begin(), slice_buf.end());
+                }
             }
 
             ArenaAllocation stg{};
@@ -799,7 +821,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             up.height = td.height;
             up.depth = depth;
             up.mip_levels = 1;
-            up.array_layers = 1;
+            up.array_layers = layers;
             uploads.push_back(up);
 
             bound_tex_views[td.slot] = tex_images[i].view;
@@ -1180,6 +1202,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     fs_req.code_bytes = pass->fs_code_bytes;
     fs_req.code_hash = pass->fs_code_hash;
     fs_req.secondary_code = chained_blend_code;
+    fs_req.early_fragment_tests = pass->early_fragment_tests;
     fs_req.secondary_bytes = chained_blend_bytes;
     fs_req.fau_word_count = fs_fau_n;
     fs_req.rt_count = pass->rt_count;

@@ -88,7 +88,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
             const uint64_t surfaces_va = (static_cast<uint64_t>(buf_words[5]) << 32) | buf_words[4];
             uint32_t plane[8] = {};
             bool decoded_ok = false;
-            if (surfaces_va != 0 && (tex_dim == 1u || tex_dim == 2u) && tw <= 8192u && th <= 8192u &&
+            if (surfaces_va != 0 && (tex_dim == 1u || tex_dim == 2u || tex_dim == 3u) && tw <= 8192u && th <= 8192u &&
                 vulkend_mem_read(mem, as_nr, surfaces_va, plane, 32u, VULKEND_ACCESS_READ).ok) {
                 const uint32_t plane_type = (plane[0] >> 4) & 0xFu;
                 const uint32_t clump_ord = (plane[0] >> 8) & 0xFu;
@@ -123,13 +123,50 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     : (is_u
                         ? (raw_stride ? raw_stride : ((tw + 15u) / 16u) * 256u * bpp)
                         : (raw_stride ? raw_stride : tw * bpp));
-                const uint32_t slice_stride = plane[6];
+                uint32_t eff_slice_stride = plane[6];
                 const uint32_t layers = std::max(tarr, tdepth);
                 const uint64_t layer_bytes = is_u
                     ? static_cast<uint64_t>((th + 15u) / 16u) * eff_stride
                     : static_cast<uint64_t>(th) * eff_stride;
-                const uint64_t surf_bytes = (layers > 1u && slice_stride >= layer_bytes)
-                    ? static_cast<uint64_t>(layers) * slice_stride
+                bool uniform_slices_ok = true;
+                if (tarr > 1u && tlevels == 1u && tsamples == 1u && !is_afbc) {
+                    /* Mali v10+ array textures store one 32-byte Plane descriptor per layer.
+                     * Verify layers are uniformly strided so base + z * eff_slice_stride is exact. */
+                    if (tarr > 256u) {
+                        uniform_slices_ok = false;
+                    } else {
+                        uint64_t derived_stride = 0;
+                        for (uint32_t l = 1u; l < tarr; ++l) {
+                            uint32_t lp[8] = {};
+                            if (!vulkend_mem_read(mem, as_nr, surfaces_va + static_cast<uint64_t>(l) * 32ULL, lp, 32u, VULKEND_ACCESS_READ).ok) {
+                                uniform_slices_ok = false;
+                                break;
+                            }
+                            const uint64_t l_va = (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | static_cast<uint64_t>(lp[2]);
+                            if (l_va <= plane_va) {
+                                uniform_slices_ok = false;
+                                break;
+                            }
+                            if (l == 1u) {
+                                derived_stride = l_va - plane_va;
+                                if (derived_stride < layer_bytes || derived_stride > 0xFFFFFFFFULL) {
+                                    uniform_slices_ok = false;
+                                    break;
+                                }
+                            } else if (l_va != plane_va + static_cast<uint64_t>(l) * derived_stride) {
+                                uniform_slices_ok = false;
+                                break;
+                            }
+                        }
+                        if (uniform_slices_ok && derived_stride > 0) {
+                            eff_slice_stride = static_cast<uint32_t>(derived_stride);
+                        }
+                    }
+                } else if (tdepth > 1u) {
+                    uniform_slices_ok = !is_afbc && (eff_slice_stride >= layer_bytes);
+                }
+                const uint64_t surf_bytes = (layers > 1u && eff_slice_stride >= layer_bytes)
+                    ? static_cast<uint64_t>(layers - 1u) * eff_slice_stride + layer_bytes
                     : layer_bytes * layers;
                 if (plane_va != 0 && surf_bytes > 0 && surf_bytes <= (64ULL << 20)) {
                     SrtTextureDesc td{};
@@ -140,7 +177,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     td.width = tw;
                     td.height = th;
                     td.row_stride = eff_stride;
-                    td.slice_stride = slice_stride;
+                    td.slice_stride = eff_slice_stride;
                     td.bpp = bpp;
                     td.fmt22 = fmt22;
                     td.cvt_desc = fmt22 | ((bpp & 0xFFu) << 24);
@@ -156,7 +193,9 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     td.array_size = tarr;
                     const uint32_t mf = (fmt22 >> 12) & 0xFFu;
                     const bool raw_clump = (mf <= 4u) || (mf == 8u) || (mf == 9u) || (mf == 10u);
-                    td.unsupported_tex = ((tex_dim != 2u && !(tex_dim == 1u && raw_clump)) || (!raw_clump && (is_u || is_afbc) && (tw <= 1u || th <= 1u)) || tdepth > 1u || tarr > 1u || tlevels > 1u || tsamples > 1u);
+                    const bool dim_ok = (tex_dim == 2u) || (tex_dim == 3u && !is_afbc) || (tex_dim == 1u && raw_clump);
+                    td.unsupported_tex = (!dim_ok || (!raw_clump && (is_u || is_afbc) && (tw <= 1u || th <= 1u)) ||
+                                          !uniform_slices_ok || tlevels > 1u || tsamples > 1u);
                     out_tbl->textures.push_back(td);
                     decoded_ok = true;
                 }

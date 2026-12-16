@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "vulkend_csf_internal.h"
 #include "vulkend_csf_v10_v14_gen.h"
 
@@ -203,6 +204,106 @@ int main() {
     assert(ddk_tables[1].textures[0].is_attr);
     assert(ddk_tables[1].textures[0].plane_va == 0x5000008000ULL + 64ULL);
     assert(ddk_tables[1].textures[0].row_stride == 16u);
+
+    /* WS3: 3D texture + uniform-stride 2D-array vs non-uniform 2D-array decode (release-safe checks) */
+    auto check_or_die = [](bool cond, const char *expr) {
+        if (!cond) {
+            std::fprintf(stderr, "FAIL: %s\n", expr);
+            std::exit(1);
+        }
+    };
+    {
+        /* 3D texture: 4x4x3 RGBA8 linear, row_stride=16, slice_stride=256 */
+        uint32_t plane3d[8] = {};
+        plane3d[0] = (1u << 4) | (0u << 8) | (2u << 24); /* Generic linear, 4 bpp */
+        plane3d[2] = 0x00010000u;
+        plane3d[3] = 0x00000050u;
+        plane3d[4] = 16u;
+        plane3d[6] = 256u;
+        const uint64_t kPlane3dVa = 0x5000070000ULL;
+        mmu.map_rw(kPlane3dVa, plane3d, sizeof(plane3d));
+
+        uint32_t tex3d[8] = {};
+        tex3d[0] = 2u | (3u << 4); /* desc_type=2 (Texture), tex_dim=3 (3D) */
+        tex3d[1] = 3u | (3u << 16); /* 4x4 */
+        tex3d[4] = static_cast<uint32_t>(kPlane3dVa);
+        tex3d[5] = static_cast<uint32_t>(kPlane3dVa >> 32);
+        tex3d[6] = 0u; /* array_size=1 */
+        tex3d[7] = 2u; /* depth=3 */
+        const uint64_t kTbl3dVa = 0x5000071000ULL;
+        mmu.map_rw(kTbl3dVa, tex3d, sizeof(tex3d));
+
+        /* Uniform-stride 2D-array: 4x4, array_size=3, planes at base, base+256, base+512 */
+        uint32_t planes_uni[24] = {};
+        for (uint32_t l = 0; l < 3u; ++l) {
+            planes_uni[l * 8u + 0u] = (1u << 4) | (0u << 8) | (2u << 24);
+            planes_uni[l * 8u + 2u] = 0x00020000u + l * 256u;
+            planes_uni[l * 8u + 3u] = 0x00000050u;
+            planes_uni[l * 8u + 4u] = 16u;
+        }
+        const uint64_t kPlanesUniVa = 0x5000072000ULL;
+        mmu.map_rw(kPlanesUniVa, planes_uni, sizeof(planes_uni));
+
+        uint32_t tex_uni[8] = {};
+        tex_uni[0] = 2u | (2u << 4); /* desc_type=2, tex_dim=2 (2D) */
+        tex_uni[1] = 3u | (3u << 16); /* 4x4 */
+        tex_uni[4] = static_cast<uint32_t>(kPlanesUniVa);
+        tex_uni[5] = static_cast<uint32_t>(kPlanesUniVa >> 32);
+        tex_uni[6] = 2u; /* array_size=3 */
+        tex_uni[7] = 0u; /* depth=1 */
+
+        /* Non-uniform 2D-array: planes at base, base+256, base+768 -> must set unsupported_tex */
+        uint32_t planes_nonuni[24] = {};
+        const uint32_t offs[3] = {0u, 256u, 768u};
+        for (uint32_t l = 0; l < 3u; ++l) {
+            planes_nonuni[l * 8u + 0u] = (1u << 4) | (0u << 8) | (2u << 24);
+            planes_nonuni[l * 8u + 2u] = 0x00030000u + offs[l];
+            planes_nonuni[l * 8u + 3u] = 0x00000050u;
+            planes_nonuni[l * 8u + 4u] = 16u;
+        }
+        const uint64_t kPlanesNonUniVa = 0x5000073000ULL;
+        mmu.map_rw(kPlanesNonUniVa, planes_nonuni, sizeof(planes_nonuni));
+
+        uint32_t tex_nonuni[8] = {};
+        tex_nonuni[0] = 2u | (2u << 4);
+        tex_nonuni[1] = 3u | (3u << 16);
+        tex_nonuni[4] = static_cast<uint32_t>(kPlanesNonUniVa);
+        tex_nonuni[5] = static_cast<uint32_t>(kPlanesNonUniVa >> 32);
+        tex_nonuni[6] = 2u; /* array_size=3 */
+        tex_nonuni[7] = 0u;
+
+        uint32_t tbl_arr[16] = {};
+        std::memcpy(tbl_arr, tex_uni, sizeof(tex_uni));
+        std::memcpy(tbl_arr + 8, tex_nonuni, sizeof(tex_nonuni));
+        const uint64_t kTblArrVa = 0x5000074000ULL;
+        mmu.map_rw(kTblArrVa, tbl_arr, sizeof(tbl_arr));
+
+        uint32_t ws3_srdt[8] = {};
+        ws3_srdt[0] = static_cast<uint32_t>(kTbl3dVa);
+        ws3_srdt[1] = (static_cast<uint32_t>(kTbl3dVa >> 32) & 0xFFFFFFu) | (1u << 24);
+        ws3_srdt[2] = 32u;
+        ws3_srdt[4] = static_cast<uint32_t>(kTblArrVa);
+        ws3_srdt[5] = (static_cast<uint32_t>(kTblArrVa >> 32) & 0xFFFFFFu) | (1u << 24);
+        ws3_srdt[6] = 64u;
+        const uint64_t kWs3SrdtVa = 0x5000075000ULL;
+        mmu.map_rw(kWs3SrdtVa, ws3_srdt, sizeof(ws3_srdt));
+
+        std::vector<vulkend::gpu::SrtTable> ws3_tables;
+        check_or_die(vulkend::gpu::decode_srt_tables(mem, 11, 0, kWs3SrdtVa, 2u, &ws3_tables, on_fault, &fl),
+                     "decode_srt_tables ws3");
+        check_or_die(ws3_tables.size() == 2u, "ws3_tables.size() == 2");
+        check_or_die(ws3_tables[0].textures.size() == 1u, "3D tex decoded");
+        check_or_die(!ws3_tables[0].textures[0].unsupported_tex, "3D tex supported");
+        check_or_die(ws3_tables[0].textures[0].tex_dim == 3u, "3D tex_dim == 3");
+        check_or_die(ws3_tables[0].textures[0].depth == 3u, "3D depth == 3");
+        check_or_die(ws3_tables[0].textures[0].slice_stride == 256u, "3D slice_stride == 256");
+
+        check_or_die(ws3_tables[1].textures.size() == 2u, "2D-array texs decoded");
+        check_or_die(!ws3_tables[1].textures[0].unsupported_tex, "uniform 2D-array supported");
+        check_or_die(ws3_tables[1].textures[0].array_size == 3u, "uniform 2D-array size == 3");
+        check_or_die(ws3_tables[1].textures[0].slice_stride == 256u, "uniform 2D-array slice_stride == 256");
+        check_or_die(ws3_tables[1].textures[1].unsupported_tex, "non-uniform 2D-array rejected");
+    }
 
     vulkend_mem_destroy(mem);
     std::printf("PASS: test_vulkend_csf_decode (v10..v14, >64-insn scan, 256-word FAU, 2D SRT, DDK Attr)\n");

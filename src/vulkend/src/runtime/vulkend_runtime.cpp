@@ -231,24 +231,72 @@ static void fill_tex_directory(vulkend_bda_hash_slot_t *tex_slots,
                                    (is_raw ? 2u : 0u) |
                                    ((unpack_mode & 7u) << 2);
             const uint32_t key30 = ((td.table_idx & 0x3Fu) << 24) | (td.entry_idx & 0xFFFFFFu);
-            tex_slots[out_k * 2u + 0u].guest_vpn =
+            const uint32_t base_slot = out_k * VULKEND_TEX_DIR_SLOTS_PER_ENTRY;
+            tex_slots[base_slot + 0u].guest_vpn =
                 (1ULL << 63) |
                 (static_cast<uint64_t>(flags & 0x7Fu) << 56) |
                 (static_cast<uint64_t>(td.bpp & 0xFFu) << 48) |
+                (static_cast<uint64_t>(td.tex_dim & 7u) << 40) |
                 static_cast<uint64_t>(key30);
-            tex_slots[out_k * 2u + 0u].host_bda = td.plane_va;
-            tex_slots[out_k * 2u + 1u].guest_vpn =
+            tex_slots[base_slot + 0u].host_bda = td.plane_va;
+            tex_slots[base_slot + 1u].guest_vpn =
                 (static_cast<uint64_t>(td.height) << 32) | static_cast<uint64_t>(td.width);
             const uint32_t cvt_with_mode =
                 ((unpack_mode & 7u) << 29) | ((td.bpp & 0x1Fu) << 24) | (td.cvt_desc & 0x00FFFFFFu);
-            tex_slots[out_k * 2u + 1u].host_bda =
+            tex_slots[base_slot + 1u].host_bda =
                 (static_cast<uint64_t>(cvt_with_mode) << 32) | static_cast<uint64_t>(td.row_stride);
+            const uint32_t max_z = std::max<uint32_t>(1u, std::max<uint32_t>(td.depth, td.array_size));
+            tex_slots[base_slot + 2u].guest_vpn =
+                (static_cast<uint64_t>(max_z) << 32) | static_cast<uint64_t>(td.slice_stride);
+            tex_slots[base_slot + 2u].host_bda = 0ULL;
             ++out_k;
         }
     }
 }
 
+namespace {
+
+/**
+ * RAII guard that temporarily bypasses libpanthor_emu.so's /dev/dri and
+ * drmGetDevices2() interposition on the calling thread via late-bound dlsym,
+ * allowing hardware host Vulkan ICDs (RADV, ANV, NVK) to enumerate and open
+ * real PCI DRM devices without introducing any link dependency on panthor_emu.
+ */
+class HostDrmPassthroughGuard {
+public:
+    HostDrmPassthroughGuard() {
+        auto push_fn = reinterpret_cast<void (*)()>(
+            dlsym(RTLD_DEFAULT, "panthor_emu_push_host_drm_passthrough"));
+        pop_fn_ = reinterpret_cast<void (*)()>(
+            dlsym(RTLD_DEFAULT, "panthor_emu_pop_host_drm_passthrough"));
+        if (push_fn && pop_fn_) {
+            push_fn();
+            active_ = true;
+        }
+    }
+    ~HostDrmPassthroughGuard() {
+        if (active_ && pop_fn_) pop_fn_();
+    }
+    HostDrmPassthroughGuard(const HostDrmPassthroughGuard &) = delete;
+    HostDrmPassthroughGuard &operator=(const HostDrmPassthroughGuard &) = delete;
+
+private:
+    void (*pop_fn_)() = nullptr;
+    bool active_ = false;
+};
+
+static bool vulkend_init_debug_enabled() {
+    const char *v = std::getenv("VULKEND_DEBUG");
+    if (v && v[0] && v[0] != '0') return true;
+    const char *p = std::getenv("PANTHOR_EXEC_DEBUG");
+    return p && p[0] && p[0] != '0';
+}
+
+} // namespace
+
 bool VulkanRuntime::load_icd(const char *override_path) {
+    HostDrmPassthroughGuard drm_guard;
+    const bool dbg = vulkend_init_debug_enabled();
     const char *candidates[5] = {
         override_path,
         std::getenv("VULKEND_HOST_ICD"),
@@ -257,10 +305,17 @@ bool VulkanRuntime::load_icd(const char *override_path) {
         "libvulkan_lvp.so",
     };
 
+    const char *loaded_path = nullptr;
     for (const char *path : candidates) {
         if (!path || !path[0]) continue;
         void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!dl) continue;
+        if (!dl) {
+            if (dbg) {
+                std::fprintf(stderr, "[vulkend] load_icd dlopen(%s) failed: %s\n",
+                             path, dlerror() ? dlerror() : "unknown");
+            }
+            continue;
+        }
         auto get_ip = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
             dlsym(dl, "vk_icdGetInstanceProcAddr"));
         if (!get_ip) {
@@ -268,19 +323,30 @@ bool VulkanRuntime::load_icd(const char *override_path) {
                 dlsym(dl, "vkGetInstanceProcAddr"));
         }
         if (!get_ip) {
+            if (dbg) {
+                std::fprintf(stderr, "[vulkend] load_icd missing vkGetInstanceProcAddr in %s\n", path);
+            }
             dlclose(dl);
             continue;
         }
         vk_.icd_dl = dl;
         vk_.get_inst_proc = get_ip;
+        loaded_path = path;
         break;
     }
 
-    if (!vk_.icd_dl || !vk_.get_inst_proc) return false;
+    if (!vk_.icd_dl || !vk_.get_inst_proc) {
+        std::fprintf(stderr, "[vulkend] load_icd failed: no usable host Vulkan ICD found (VULKEND_HOST_ICD=%s)\n",
+                     std::getenv("VULKEND_HOST_ICD") ? std::getenv("VULKEND_HOST_ICD") : "<unset>");
+        return false;
+    }
 
     vk_.create_instance = reinterpret_cast<PFN_vkCreateInstance>(
         vk_.get_inst_proc(VK_NULL_HANDLE, "vkCreateInstance"));
-    if (!vk_.create_instance) return false;
+    if (!vk_.create_instance) {
+        std::fprintf(stderr, "[vulkend] load_icd(%s): vkCreateInstance not resolved\n", loaded_path);
+        return false;
+    }
 
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -291,9 +357,14 @@ bool VulkanRuntime::load_icd(const char *override_path) {
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
 
-    if (vk_.create_instance(&ici, nullptr, &instance_) != VK_SUCCESS ||
-        instance_ == VK_NULL_HANDLE) {
+    VkResult inst_res = vk_.create_instance(&ici, nullptr, &instance_);
+    if (inst_res != VK_SUCCESS || instance_ == VK_NULL_HANDLE) {
+        std::fprintf(stderr, "[vulkend] load_icd(%s): vkCreateInstance failed (VkResult=%d)\n",
+                     loaded_path, static_cast<int>(inst_res));
         return false;
+    }
+    if (dbg) {
+        std::fprintf(stderr, "[vulkend] load_icd: loaded %s\n", loaded_path);
     }
 
 #define LOAD_INST(field, name) \
@@ -316,8 +387,13 @@ bool VulkanRuntime::load_icd(const char *override_path) {
 }
 
 bool VulkanRuntime::create_device() {
+    HostDrmPassthroughGuard drm_guard;
+    const bool dbg = vulkend_init_debug_enabled();
     uint32_t dev_count = 0;
-    if (vk_.enum_phys_devs(instance_, &dev_count, nullptr) != VK_SUCCESS || dev_count == 0) {
+    VkResult enum_res = vk_.enum_phys_devs(instance_, &dev_count, nullptr);
+    if (enum_res != VK_SUCCESS || dev_count == 0) {
+        std::fprintf(stderr, "[vulkend] create_device: vkEnumeratePhysicalDevices failed (VkResult=%d count=%u)\n",
+                     static_cast<int>(enum_res), dev_count);
         return false;
     }
     std::vector<VkPhysicalDevice> pdevs(dev_count);
@@ -332,6 +408,10 @@ bool VulkanRuntime::create_device() {
         supported_color_samples_ = props.limits.framebufferColorSampleCounts;
         supported_depth_samples_ = props.limits.framebufferDepthSampleCounts;
         is_llvmpipe_ = (std::strstr(props.deviceName, "llvmpipe") != nullptr);
+        if (dbg) {
+            std::fprintf(stderr, "[vulkend] create_device: physical device[0]=%s (llvmpipe=%d)\n",
+                         props.deviceName, is_llvmpipe_ ? 1 : 0);
+        }
     }
 
     VkPhysicalDeviceFeatures avail_feats{};
@@ -499,7 +579,10 @@ bool VulkanRuntime::create_device() {
                 dci.pNext = nullptr;
                 dci.pEnabledFeatures = nullptr;
                 has_precise_occlusion_ = false;
-                if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) != VK_SUCCESS) {
+                VkResult dev_res = vk_.create_device(phys_dev_, &dci, nullptr, &device_);
+                if (dev_res != VK_SUCCESS) {
+                    std::fprintf(stderr, "[vulkend] create_device: all vkCreateDevice tiers failed (final VkResult=%d)\n",
+                                 static_cast<int>(dev_res));
                     return false;
                 }
             }

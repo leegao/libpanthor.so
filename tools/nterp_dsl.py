@@ -2695,11 +2695,10 @@ def z3_eval_alu32_insn(
             va = _z3_apply_v2f16_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0)
             vb = _z3_apply_v2f16_mod(raw_s1, swz[1], ((word >> 37) & 1) != 0, ((word >> 36) & 1) != 0)
             vc = _z3_apply_v2f16_mod(raw_s2, swz[2], ((word >> 35) & 1) != 0, ((word >> 34) & 1) != 0)
-            lanes = [z3.fpToIEEEBV(z3.fpFPToFP(z3.RNE(), z3.fpFMA(z3.RNE(),
-                z3.fpFPToFP(z3.RNE(), z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, va), z3.Float16()), z3.Float32()),
-                z3.fpFPToFP(z3.RNE(), z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, vb), z3.Float16()), z3.Float32()),
-                z3.fpFPToFP(z3.RNE(), z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, vc), z3.Float16()), z3.Float32())),
-                z3.Float16())) for h in range(2)]
+            lanes = [z3.fpToIEEEBV(z3.fpFMA(z3.RNE(),
+                z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, va), z3.Float16()),
+                z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, vb), z3.Float16()),
+                z3.fpBVToFP(z3.Extract(h * 16 + 15, h * 16, vc), z3.Float16()))) for h in range(2)]
             core = z3.Concat(lanes[1], lanes[0])
             if cl != 0:
                 core = _z3_fclamp_v2f16(core, cl)

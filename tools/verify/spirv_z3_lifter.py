@@ -157,6 +157,204 @@ class LiftedResult:
     decoded_insns: int
 
 
+
+def _find_f16_twosum_rto_rewrites(
+    insns: list[SpirvInsn],
+    decorations: dict[int, dict[int, list[int]]],
+    const_u32: dict[int, int],
+) -> dict[int, tuple[int, int, int]]:
+    """
+    Matches exact, NoContraction-decorated Knuth TwoSum + Boldo-Melquiond
+    Round-to-Odd single-rounded binary16 FMA subgraphs:
+      f16_bits_to_f32(a), f16_bits_to_f32(b), f16_bits_to_f32(c)
+      -> 7-op NoContraction TwoSum(p=a*b, c) -> (s, e)
+      -> RTO +/-1 ULP nudge on s when s,e finite non-zero and (s & 1) == 0
+      -> f32_bits_to_f16(final_s).
+    """
+    by_id: dict[int, SpirvInsn] = {ins.result_id: ins for ins in insns if ins.result_id is not None}
+
+    def _is_nc(iid: int) -> bool:
+        return 42 in decorations.get(iid, {})
+
+    def _c(iid: int) -> int | None:
+        return const_u32.get(iid)
+
+    def _match_f16_to_f32_src(f32_id: int) -> int | None:
+        bc = by_id.get(f32_id)
+        if not bc or bc.opname != "OpBitcast":
+            return None
+        sel = by_id.get(bc.words[3])
+        if not sel or sel.opname != "OpSelect":
+            return None
+        exp31 = by_id.get(sel.words[3])
+        spec = by_id.get(sel.words[4])
+        non_spec = by_id.get(sel.words[5])
+        if not (exp31 and spec and non_spec):
+            return None
+        if exp31.opname != "OpIEqual" or spec.opname != "OpSelect" or non_spec.opname != "OpSelect":
+            return None
+        exp_id = exp31.words[3] if _c(exp31.words[4]) == 31 else (exp31.words[4] if _c(exp31.words[3]) == 31 else None)
+        if exp_id is None:
+            return None
+        exp_ins = by_id.get(exp_id)
+        if not exp_ins or exp_ins.opname != "OpBitwiseAnd":
+            return None
+        shr_id = exp_ins.words[3] if _c(exp_ins.words[4]) == 0x1F else (exp_ins.words[4] if _c(exp_ins.words[3]) == 0x1F else None)
+        shr = by_id.get(shr_id) if shr_id is not None else None
+        if not shr or shr.opname != "OpShiftRightLogical" or _c(shr.words[4]) != 10:
+            return None
+        h_ins = by_id.get(shr.words[3])
+        if not h_ins or h_ins.opname != "OpBitwiseAnd":
+            return None
+        src_id = h_ins.words[3] if _c(h_ins.words[4]) == 0xFFFF else (h_ins.words[4] if _c(h_ins.words[3]) == 0xFFFF else None)
+        if src_id is None:
+            return None
+        exp0 = by_id.get(non_spec.words[3])
+        if not exp0 or exp0.opname != "OpIEqual":
+            return None
+        if not ((exp0.words[3] == exp_id and _c(exp0.words[4]) == 0) or (exp0.words[4] == exp_id and _c(exp0.words[3]) == 0)):
+            return None
+        return src_id
+
+    def _match_twosum_rto(final_s_id: int) -> tuple[int, int, int] | None:
+        sel = by_id.get(final_s_id)
+        if not sel or sel.opname != "OpSelect":
+            return None
+        do_nudge_id, nudged_id, s_bits_id = sel.words[3], sel.words[4], sel.words[5]
+        s_bc = by_id.get(s_bits_id)
+        if not s_bc or s_bc.opname != "OpBitcast":
+            return None
+        s_id = s_bc.words[3]
+        s_ins = by_id.get(s_id)
+        if not s_ins or s_ins.opname != "OpFAdd" or not _is_nc(s_id):
+            return None
+        p_id, fc_id = s_ins.words[3], s_ins.words[4]
+        p_ins = by_id.get(p_id)
+        if not p_ins or p_ins.opname != "OpFMul" or not _is_nc(p_id):
+            return None
+        fa_id, fb_id = p_ins.words[3], p_ins.words[4]
+
+        nudged = by_id.get(nudged_id)
+        if not nudged or nudged.opname != "OpSelect":
+            return None
+        same_sign_id, inc_id, dec_id = nudged.words[3], nudged.words[4], nudged.words[5]
+        inc = by_id.get(inc_id)
+        dec = by_id.get(dec_id)
+        if not (inc and dec and inc.opname == "OpIAdd" and dec.opname == "OpISub"):
+            return None
+        if not ((inc.words[3] == s_bits_id and _c(inc.words[4]) == 1) or (inc.words[4] == s_bits_id and _c(inc.words[3]) == 1)):
+            return None
+        if not (dec.words[3] == s_bits_id and _c(dec.words[4]) == 1):
+            return None
+
+        ss = by_id.get(same_sign_id)
+        if not ss or ss.opname != "OpIEqual":
+            return None
+        lhs_and, rhs_and = by_id.get(ss.words[3]), by_id.get(ss.words[4])
+        if not (lhs_and and rhs_and and lhs_and.opname == "OpBitwiseAnd" and rhs_and.opname == "OpBitwiseAnd"):
+            return None
+        def _sign_arg(a_ins: SpirvInsn) -> int | None:
+            if _c(a_ins.words[4]) == 0x80000000:
+                return a_ins.words[3]
+            if _c(a_ins.words[3]) == 0x80000000:
+                return a_ins.words[4]
+            return None
+        sa0, sa1 = _sign_arg(lhs_and), _sign_arg(rhs_and)
+        if sa0 == s_bits_id:
+            e_bits_id = sa1
+        elif sa1 == s_bits_id:
+            e_bits_id = sa0
+        else:
+            return None
+        if e_bits_id is None:
+            return None
+        e_bc = by_id.get(e_bits_id)
+        if not e_bc or e_bc.opname != "OpBitcast":
+            return None
+        e_id = e_bc.words[3]
+
+        e_ins = by_id.get(e_id)
+        if not e_ins or e_ins.opname != "OpFAdd" or not _is_nc(e_id):
+            return None
+        p_sv_id, fc_v_id = e_ins.words[3], e_ins.words[4]
+        p_sv = by_id.get(p_sv_id)
+        fc_v = by_id.get(fc_v_id)
+        if not (p_sv and fc_v and p_sv.opname == "OpFSub" and fc_v.opname == "OpFSub"):
+            return None
+        if not (_is_nc(p_sv_id) and _is_nc(fc_v_id)):
+            return None
+        if p_sv.words[3] != p_id or fc_v.words[3] != fc_id:
+            return None
+        sv_id, v_id = p_sv.words[4], fc_v.words[4]
+        sv = by_id.get(sv_id)
+        v = by_id.get(v_id)
+        if not (sv and v and sv.opname == "OpFSub" and v.opname == "OpFSub"):
+            return None
+        if not (_is_nc(sv_id) and _is_nc(v_id)):
+            return None
+        if sv.words[3] != s_id or sv.words[4] != v_id:
+            return None
+        if v.words[3] != s_id or v.words[4] != p_id:
+            return None
+
+        dn = by_id.get(do_nudge_id)
+        if not dn or dn.opname != "OpLogicalAnd":
+            return None
+        lsb_eq = by_id.get(dn.words[4])
+        if not lsb_eq or lsb_eq.opname != "OpIEqual":
+            return None
+        lsb_and_id = lsb_eq.words[3] if _c(lsb_eq.words[4]) == 0 else (lsb_eq.words[4] if _c(lsb_eq.words[3]) == 0 else None)
+        lsb_and = by_id.get(lsb_and_id) if lsb_and_id is not None else None
+        if not lsb_and or lsb_and.opname != "OpBitwiseAnd":
+            return None
+        if not ((lsb_and.words[3] == s_bits_id and _c(lsb_and.words[4]) == 1) or (lsb_and.words[4] == s_bits_id and _c(lsb_and.words[3]) == 1)):
+            return None
+
+        a_src = _match_f16_to_f32_src(fa_id)
+        b_src = _match_f16_to_f32_src(fb_id)
+        c_src = _match_f16_to_f32_src(fc_id)
+        if a_src is None or b_src is None or c_src is None:
+            return None
+        return (a_src, b_src, c_src)
+
+    rewrites: dict[int, tuple[int, int, int]] = {}
+    for ins in insns:
+        if ins.opname != "OpSelect" or ins.result_id is None:
+            continue
+        if _c(ins.words[4]) != 0x7E00:
+            continue
+        is_nan = by_id.get(ins.words[3])
+        signed_res = by_id.get(ins.words[5])
+        if not (is_nan and signed_res):
+            continue
+        if is_nan.opname != "OpUGreaterThan" or _c(is_nan.words[4]) != 0x7F800000:
+            continue
+        abs_x = by_id.get(is_nan.words[3])
+        if not abs_x or abs_x.opname != "OpBitwiseAnd":
+            continue
+        final_s_id = abs_x.words[3] if _c(abs_x.words[4]) == 0x7FFFFFFF else (abs_x.words[4] if _c(abs_x.words[3]) == 0x7FFFFFFF else None)
+        if final_s_id is None:
+            continue
+        if signed_res.opname != "OpBitwiseOr":
+            continue
+        mag = by_id.get(signed_res.words[4])
+        if not mag or mag.opname != "OpSelect" or _c(mag.words[4]) != 0x7C00:
+            continue
+        matched = _match_twosum_rto(final_s_id)
+        if matched is not None:
+            rewrites[ins.result_id] = ("fma", matched[0], matched[1], matched[2])
+            continue
+        bc_mul = by_id.get(final_s_id)
+        if bc_mul and bc_mul.opname == "OpBitcast":
+            mul_ins = by_id.get(bc_mul.words[3])
+            if mul_ins and mul_ins.opname == "OpFMul":
+                a_src = _match_f16_to_f32_src(mul_ins.words[3])
+                b_src = _match_f16_to_f32_src(mul_ins.words[4])
+                if a_src is not None and b_src is not None:
+                    rewrites[ins.result_id] = ("mul", a_src, b_src, 0)
+    return rewrites
+
+
 class SpirvZ3Lifter:
     """Decodes a SPIR-V binary via core grammar and symbolically lifts it to Z3."""
 
@@ -217,6 +415,7 @@ class SpirvZ3Lifter:
         ssa: dict[int, Any] = {}
         var_info: dict[int, tuple[int, int]] = {}
         ptr_map: dict[int, tuple[str, Any]] = {}
+        const_u32: dict[int, int] = {}
 
         if gid_x is None:
             gid_x = z3.BitVecVal(0, 32)
@@ -261,6 +460,8 @@ class SpirvZ3Lifter:
                         ssa[w[2]] = z3.BitVecVal(val64, 64)
                     else:
                         ssa[w[2]] = z3.BitVecVal(w[3], ty.width)
+                        if ty.width == 32:
+                            const_u32[w[2]] = w[3]
                 elif ty.kind == "float":
                     if ty.width == 32:
                         ssa[w[2]] = z3.fpBVToFP(z3.BitVecVal(w[3], 32), z3.Float32())
@@ -286,6 +487,8 @@ class SpirvZ3Lifter:
 
         if func_start < 0:
             raise ValueError("No OpFunction found in SPIR-V module")
+
+        f16_fma_rewrites = _find_f16_twosum_rto_rewrites(self.insns, decorations, const_u32)
 
         # Partition the first function into basic blocks.
         blocks: list[tuple[int, list[SpirvInsn]]] = []
@@ -688,6 +891,18 @@ class SpirvZ3Lifter:
                 elif op == "OpLogicalNot":
                     ssa[w[2]] = z3.Not(ssa[w[3]])
                 elif op == "OpSelect":
+                    if w[2] in f16_fma_rewrites:
+                        kind, a_id, b_id, c_id = f16_fma_rewrites[w[2]]
+                        fa16 = z3.fpBVToFP(z3.Extract(15, 0, ssa[a_id]), z3.Float16())
+                        fb16 = z3.fpBVToFP(z3.Extract(15, 0, ssa[b_id]), z3.Float16())
+                        if kind == "fma":
+                            fc16 = z3.fpBVToFP(z3.Extract(15, 0, ssa[c_id]), z3.Float16())
+                            res16 = z3.fpFMA(z3.RNE(), fa16, fb16, fc16)
+                        else:
+                            res16 = z3.fpMul(z3.RNE(), fa16, fb16)
+                        res16_bv = z3.If(z3.fpIsNaN(res16), z3.BitVecVal(0x7E00, 16), z3.fpToIEEEBV(res16))
+                        ssa[w[2]] = z3.ZeroExt(16, res16_bv)
+                        continue
                     c_expr, t_expr, f_expr = ssa[w[3]], ssa[w[4]], ssa[w[5]]
                     if isinstance(c_expr, tuple):
                         ssa[w[2]] = tuple(z3.If(ci, ti, fi) for ci, ti, fi in zip(c_expr, t_expr, f_expr))

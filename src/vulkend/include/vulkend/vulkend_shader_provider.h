@@ -106,6 +106,7 @@ typedef struct vulkend_shader_request {
     const uint32_t *rt_vk_formats;
     uint32_t max_srt_tables;
     bool enable_bda_xlate_hook;
+    bool early_fragment_tests;
     vulkend_descriptor_layout_t descriptor_layout;
     const vulkend_diagnostics_sink_t *diag_sink;
 } vulkend_shader_request_t;

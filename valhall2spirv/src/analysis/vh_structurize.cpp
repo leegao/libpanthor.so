@@ -1159,7 +1159,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
 
     if (!is_compute) {
         gfx_lower = std::make_unique<VhGfxLower>(
-            mod, opts.stage, opts.gpu_arch, opts.rt_count, gfx_scan, opts.debug_symbols);
+            mod, opts.stage, opts.gpu_arch, opts.rt_count, gfx_scan, opts.debug_symbols,
+            opts.early_fragment_tests);
         gfx_lower->declare_stage_interface(iface);
         if (tex_lower && (opts.stage == VhShaderStage::Fragment ||
                           opts.stage == VhShaderStage::Blend)) {
@@ -1391,6 +1392,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.wls_size_bytes = req->wls_size_bytes;
     opts.tls_size_bytes = req->tls_size_bytes;
     opts.enable_bda_xlate_hook = req->enable_bda_xlate_hook;
+    opts.early_fragment_tests = req->early_fragment_tests;
     opts.diag_sink = req->diag_sink;
     if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {
         if (venv[0] == '1') opts.validate_spirv = true;

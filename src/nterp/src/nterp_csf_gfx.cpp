@@ -2731,6 +2731,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
 
     auto stage_srt_2d_texture = [&](uint64_t srt_va, uint32_t tbl, uint32_t idx,
                                     uint32_t smp_tbl, uint32_t smp_idx,
+                                    uint32_t insn_dim, bool insn_array,
                                     vulkend_texture_desc_t *td,
                                     vulkend_sampler_desc_t *sd) -> bool {
         auto trej = [&](const char *w, uint64_t a=0, uint64_t b=0) -> bool {
@@ -2752,7 +2753,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t levels = ((tex[2] >> 16) & 0x1Fu) + 1u;
         uint32_t sc = 1u << ((tex[3] >> 13) & 7u);
         uint32_t arr = (tex[6] & 0xFFFFu) + 1u;
-        if (tex_dim != 2u || levels != 1u || sc != 1u || arr != 1u || tw > 4096u || th > 4096u) return trej("geom", (tex_dim<<16)|(levels<<8)|sc, (tw<<16)|th);
+        uint32_t tdepth = (tex_dim == 3u) ? (((tex[2] >> 0) & 0xFFFFu) + 1u) : 1u;
+        if ((tex_dim != 1u && tex_dim != 2u && tex_dim != 3u) || levels != 1u || sc != 1u ||
+            arr > 256u || tdepth > 256u || tw > 4096u || th > 4096u) {
+            return trej("geom", (tex_dim<<16)|(levels<<8)|sc, (tw<<16)|th);
+        }
         uint32_t fmt22 = (tex[0] >> 10) & 0x3FFFFFu;
         uint16_t mali_code = static_cast<uint16_t>((fmt22 >> 12) & 0xFFu);
         bool tex_srgb = ((fmt22 >> 20) & 1u) != 0;
@@ -2765,18 +2770,51 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint64_t plane_ptr = (static_cast<uint64_t>(plane[3] & 0xFFFFu) << 32) | static_cast<uint64_t>(plane[2]);
         if (plane_ptr == 0u) return trej("plane0");
 
+        uint32_t slice_stride = plane[6];
+        if (arr > 1u) {
+            if (plane_type == 6u) return trej("arr_afbc", arr);
+            uint64_t derived_stride = 0;
+            for (uint32_t l = 1u; l < arr; ++l) {
+                uint32_t lp[8] = {};
+                if (!vulkend_mem_read(mem, as_nr, surfaces_va + static_cast<uint64_t>(l) * 32ULL, lp, 32u, VULKEND_ACCESS_READ).ok) {
+                    return trej("arr_plane_rd", l);
+                }
+                const uint64_t l_va = (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | static_cast<uint64_t>(lp[2]);
+                if (l_va <= plane_ptr) return trej("arr_va", l, l_va);
+                if (l == 1u) {
+                    derived_stride = l_va - plane_ptr;
+                    if (derived_stride == 0 || derived_stride > 0xFFFFFFFFULL) return trej("arr_stride", derived_stride);
+                } else if (l_va != plane_ptr + static_cast<uint64_t>(l) * derived_stride) {
+                    return trej("arr_nonuniform", l, l_va);
+                }
+            }
+            if (derived_stride > 0) slice_stride = static_cast<uint32_t>(derived_stride);
+        } else if (tdepth > 1u && plane_type == 6u) {
+            return trej("3d_afbc", tdepth);
+        }
+
+        VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+        if (insn_dim == 0u) {
+            view_type = insn_array ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+        } else if (insn_dim == 1u) {
+            view_type = insn_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        } else if (insn_dim == 2u) {
+            view_type = VK_IMAGE_VIEW_TYPE_3D;
+        }
+
         *td = vulkend_texture_desc_t{};
         td->slot = idx & 15u;
-        td->view_type = VK_IMAGE_VIEW_TYPE_2D;
+        td->view_type = view_type;
         td->mali_format = mali_code;
         td->srgb = tex_srgb;
         td->width = tw;
-        td->height = th;
-        td->depth = 1u;
+        td->height = (insn_dim == 0u) ? 1u : th;
+        td->depth = (insn_dim == 2u) ? tdepth : 1u;
         td->mip_levels = 1u;
-        td->array_layers = 1u;
+        td->array_layers = (insn_array || arr > 1u) ? arr : 1u;
         td->guest_va = plane_ptr;
         td->row_stride = plane[4] & 0x07FFFFFFu;
+        td->slice_stride = slice_stride;
         if (plane_type == 6u) {
             bool tiled_hdr = ((plane[0] >> 19) & 1u) != 0;
             td->block_format = tiled_hdr ? VULKEND_BLOCK_AFBC_TILED : VULKEND_BLOCK_AFBC;
@@ -2891,6 +2929,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t frag_var_mask = 0u;
         uint32_t frag_var_f16_mask = 0u;
         bool frag_uses_tex = false;
+        uint32_t frag_tex_dim = 1u;
+        bool frag_tex_arr = false;
         uint32_t tex_tbl = 0u, tex_idx = 0u, smp_tbl = 0u, smp_idx = 0u;
         for (size_t off = 0; off + 8u <= d.frag_code.size(); off += 8u) {
             uint64_t raw = 0;
@@ -2943,7 +2983,9 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 const uint32_t tdim = static_cast<uint32_t>((raw >> 28) & 3u);
                 const bool tarr = ((raw >> 10) & 1u) != 0;
                 const bool twide = ((raw >> 8) & 1u) != 0;
-                if (tdim != 1u || tarr) return reject("tex_dim", tdim, tarr ? 1u : 0u);
+                if (tdim == 3u) return reject("tex_dim", tdim, tarr ? 1u : 0u);
+                frag_tex_dim = tdim;
+                frag_tex_arr = tarr;
                 uint64_t handle = 0ULL;
                 if (insn.num_srcs >= 1u) {
                     uint8_t s0 = insn.src[0];
@@ -2979,7 +3021,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         if (frag_uses_tex) {
             vulkend_texture_desc_t td{};
             vulkend_sampler_desc_t sd{};
-            if (!stage_srt_2d_texture(d.frag_srt_va, tex_tbl, tex_idx, smp_tbl, smp_idx, &td, &sd)) {
+            if (!stage_srt_2d_texture(d.frag_srt_va, tex_tbl, tex_idx, smp_tbl, smp_idx, frag_tex_dim, frag_tex_arr, &td, &sd)) {
                 return reject("tex_stage", tex_tbl, tex_idx);
             }
             out->tex_descs[i].push_back(td);
@@ -3067,14 +3109,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 p.rts[rt].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
             }
             const MaliBlendDesc &bd = d.blends[rt];
-            if (bd.mode == 2u) {
-                return reject("blend_mode", rt, bd.mode);
-            }
             p.rts[rt].blend_enable = false;
             p.rts[rt].write_mask = bd.write_mask ? bd.write_mask : 0xFu;
             if (bd.mode == 3u) {
                 p.rts[rt].write_disable = true;
-            } else if (false) {
+            } else if (bd.mode == 2u) {
                 if (bd.alpha_to_one ||
                     !map_mali_fixed_blend_ch(bd.rgb_fn, false,
                                              &p.rts[rt].color_blend_op,
@@ -3104,6 +3143,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
 
         p.ds = base_ds;
         p.ds.depth_clamp_enable = !d.is_fullscreen && !d.ds.depth_cull_enable;
+        p.early_fragment_tests = (((d.dcd_flags0 >> 4) & 3u) == 0u);
         if (p.ds.enabled) {
             if (i > 0) {
                 p.ds.depth_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;

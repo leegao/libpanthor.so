@@ -105,7 +105,8 @@ static int v2s_translate_to_spirv(void *ctx,
         : ((vctx && vctx->default_num_buffers > 0u) ? vctx->default_num_buffers : 2u);
     const uint32_t gpu_arch = (req->gpu_arch >= 9u && req->gpu_arch <= 14u) ? req->gpu_arch : 11u;
     const uint32_t layout_hash = hash_descriptor_layout(
-        &layout, num_buffers, req->enable_bda_xlate_hook, req->rt_count ? req->rt_count : 1u);
+        &layout, num_buffers, req->enable_bda_xlate_hook, req->rt_count ? req->rt_count : 1u) ^
+        (req->early_fragment_tests ? 0xE471F701u : 0u);
     vh_shader_cache_key_t cache_key;
     vh_shader_cache_make_key(
         (uint32_t)req->stage, gpu_arch, req->code, req->code_bytes,
@@ -240,6 +241,7 @@ int valhall_to_spirv_translate_ex(const uint8_t *valhall_code,
         req.secondary_code = opts->secondary_code;
         req.secondary_bytes = opts->secondary_bytes;
         req.enable_bda_xlate_hook = opts->enable_bda_xlate_hook;
+        req.early_fragment_tests = opts->early_fragment_tests;
         req.fau_word_count = opts->fau_word_count;
         req.descriptor_layout.srt_ssbo_set = opts->srt_descriptor_set;
         if (opts->srt_descriptor_set == 0u && opts->fau_word_count == 0u) {
