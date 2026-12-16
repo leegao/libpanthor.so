@@ -170,61 +170,64 @@ jobs:
             --out-dir="fuzzer_soak_out/lane_a-${{ matrix.asan == 'true' && 'asan' || 'plain' }}" \
             --json-report="fuzzer_soak_out/lane_a-${{ matrix.asan == 'true' && 'asan' || 'plain' }}/summary.json" || true
 
-      - name: Harvest corpus and generate coverage report (ASan+UBSan only)
-        if: matrix.asan == 'true'
+      - name: Harvest corpus and generate coverage report
         run: |
-          mkdir -p fuzzer_soak_out/tap_panvk fuzzer_soak_out/templates_spv fuzzer_soak_out/coverage
+          BUILD_DIR="build-${{ matrix.asan == 'true' && 'asan' || 'plain' }}"
+          VARIANT="${{ matrix.asan == 'true' && 'asan' || 'plain' }}"
+          mkdir -p fuzzer_soak_out/tap_panvk-${VARIANT} fuzzer_soak_out/templates_spv-${VARIANT} fuzzer_soak_out/coverage-${VARIANT}
           TAP_ARGS=""
-          if [ -f build-asan/libpanthor_emu.so ] && [ -d third_party/prebuilts/vulkan_panfrost ]; then
+          if [ -f "$BUILD_DIR/libpanthor_emu.so" ] && [ -d third_party/prebuilts/vulkan_panfrost ]; then
             python3 tools/fuzzer/py/corpus_generators/gen_glsl_templates.py \
-              --out-dir=fuzzer_soak_out/templates_spv
-            FIRST_SPV="$(ls fuzzer_soak_out/templates_spv/*.spv | head -n 1)"
-            PANTHOR_FUZZ_TAP_DIR="$PWD/fuzzer_soak_out/tap_panvk" \
-              ./build-asan/tools/fuzzer/panthor_fuzzer --mode=spv-e2e --icd=panvk \
+              --out-dir=fuzzer_soak_out/templates_spv-${VARIANT}
+            FIRST_SPV="$(ls fuzzer_soak_out/templates_spv-${VARIANT}/*.spv | head -n 1)"
+            PANTHOR_FUZZ_TAP_DIR="$PWD/fuzzer_soak_out/tap_panvk-${VARIANT}" \
+              "$BUILD_DIR/tools/fuzzer/panthor_fuzzer" --mode=spv-e2e --icd=panvk \
               --spv="$FIRST_SPV" || true
-            TAP_ARGS="--spv-dir=fuzzer_soak_out/templates_spv --tap-dir=panvk:fuzzer_soak_out/tap_panvk"
+            TAP_ARGS="--spv-dir=fuzzer_soak_out/templates_spv-${VARIANT} --tap-dir=panvk:fuzzer_soak_out/tap_panvk-${VARIANT}"
           fi
           python3 tools/fuzzer/py/harvest_corpus.py \
-            --out=fuzzer_soak_out/nightly_corpus.nvh2 \
-            --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
+            --out=fuzzer_soak_out/nightly_corpus-${VARIANT}.nvh2 \
+            --fuzzer="$BUILD_DIR/tools/fuzzer/panthor_fuzzer" \
             ${TAP_ARGS} --archs=10,11,12,14 \
             --fill-specs
           python3 tools/fuzzer/py/coverage_report.py \
-            --corpus=fuzzer_soak_out/nightly_corpus.nvh2 \
-            --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
-            --json-out=fuzzer_soak_out/coverage/corpus_coverage.json \
-            --md-out=fuzzer_soak_out/coverage/corpus_coverage.md \
-            --html-out=fuzzer_soak_out/coverage/corpus_coverage.html
+            --corpus=fuzzer_soak_out/nightly_corpus-${VARIANT}.nvh2 \
+            --fuzzer="$BUILD_DIR/tools/fuzzer/panthor_fuzzer" \
+            --json-out=fuzzer_soak_out/coverage-${VARIANT}/corpus_coverage.json \
+            --md-out=fuzzer_soak_out/coverage-${VARIANT}/corpus_coverage.md \
+            --html-out=fuzzer_soak_out/coverage-${VARIANT}/corpus_coverage.html
 
-      - name: Run Lane B coverage-guided corpus mutation soak (ASan+UBSan only)
-        if: matrix.asan == 'true'
+      - name: Run Lane B coverage-guided corpus mutation soak
         run: |
-          mkdir -p fuzzer_soak_out/lane_b
-          ./build-asan/tools/fuzzer/panthor_fuzzer \
+          BUILD_DIR="build-${{ matrix.asan == 'true' && 'asan' || 'plain' }}"
+          VARIANT="${{ matrix.asan == 'true' && 'asan' || 'plain' }}"
+          mkdir -p fuzzer_soak_out/lane_b-${VARIANT}
+          "$BUILD_DIR/tools/fuzzer/panthor_fuzzer" \
             --mode=mutate --guided --workers=4 \
-            --corpus=fuzzer_soak_out/nightly_corpus.nvh2 \
+            --corpus=fuzzer_soak_out/nightly_corpus-${VARIANT}.nvh2 \
             --cases="${{ inputs.lane_b_cases || '5000' }}" \
-            --out-dir=fuzzer_soak_out/lane_b \
-            --json-report=fuzzer_soak_out/lane_b/summary.json || true
+            --out-dir=fuzzer_soak_out/lane_b-${VARIANT} \
+            --json-report=fuzzer_soak_out/lane_b-${VARIANT}/summary.json || true
 
-      - name: Run Lane C SPIR-V E2E differential soak (compute + graphics --ubo-tex) (ASan+UBSan only)
-        if: matrix.asan == 'true'
+      - name: Run Lane C SPIR-V E2E differential soak (compute + graphics --ubo-tex)
         run: |
-          if [ ! -f build-asan/libpanthor_emu.so ] || [ ! -d third_party/prebuilts/vulkan_panfrost ]; then
+          BUILD_DIR="build-${{ matrix.asan == 'true' && 'asan' || 'plain' }}"
+          VARIANT="${{ matrix.asan == 'true' && 'asan' || 'plain' }}"
+          if [ ! -f "$BUILD_DIR/libpanthor_emu.so" ] || [ ! -d third_party/prebuilts/vulkan_panfrost ]; then
             echo "Prebuilt guest ICDs/kernel emulators not present; skipping Lane C live E2E soak."
             exit 0
           fi
-          mkdir -p fuzzer_soak_out/lane_c_compute fuzzer_soak_out/lane_c_graphics
+          mkdir -p fuzzer_soak_out/lane_c_compute-${VARIANT} fuzzer_soak_out/lane_c_graphics-${VARIANT}
           python3 tools/fuzzer/py/spv_fuzz_driver.py \
             --stage=compute --mode=mixed --icd=both \
             --cases="${{ inputs.lane_c_cases || '50' }}" \
-            --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
-            --out-dir=fuzzer_soak_out/lane_c_compute
+            --fuzzer="$BUILD_DIR/tools/fuzzer/panthor_fuzzer" \
+            --out-dir=fuzzer_soak_out/lane_c_compute-${VARIANT}
           python3 tools/fuzzer/py/spv_fuzz_driver.py \
             --stage=graphics --mode=mixed --icd=both --ubo-tex \
             --cases="${{ inputs.lane_c_cases || '50' }}" \
-            --fuzzer=build-asan/tools/fuzzer/panthor_fuzzer \
-            --out-dir=fuzzer_soak_out/lane_c_graphics
+            --fuzzer="$BUILD_DIR/tools/fuzzer/panthor_fuzzer" \
+            --out-dir=fuzzer_soak_out/lane_c_graphics-${VARIANT}
 
       - name: Upload triage bundles and coverage summaries
         if: always()
