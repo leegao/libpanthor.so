@@ -28,7 +28,7 @@ jobs:
     env:
       ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:abort_on_error=1:symbolize=1'
       UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
-      VK_ICD_FILENAMES: '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json'
+      # VK_ICD_FILENAMES is detected below (Mesa renamed lvp_icd.x86_64.json -> lvp_icd.json)
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -39,6 +39,19 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang cmake ninja-build python3 mesa-vulkan-drivers \
             libvulkan-dev vulkan-tools
+
+      - name: Detect Lavapipe ICD path
+        run: |
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.json ]; then
+            echo "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json" >> $GITHUB_ENV
+          elif [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            echo "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json" >> $GITHUB_ENV
+          else
+            echo "ERROR: no Lavapipe ICD JSON found in /usr/share/vulkan/icd.d/" >&2
+            ls /usr/share/vulkan/icd.d/ >&2
+            exit 1
+          fi
+          echo "Using VK_ICD_FILENAMES=$VK_ICD_FILENAMES"
 
       - name: Prepopulate predownloaded archives from release bundles
         run: |

@@ -113,7 +113,12 @@ void worker_loop(SharedIpcBuf *shm, int req_fd, int resp_fd, bool init_vulkan) {
     OracleV2s v2s{};
     if (init_vulkan) {
         std::string err;
-        (void)v2s.init(err);
+        if (!v2s.init(err)) {
+            std::fprintf(stderr, "worker Vulkan init failed: %s\n", err.c_str());
+            const uint8_t fail_byte = 0x00u;
+            write_all(resp_fd, &fail_byte, 1);
+            ::_exit(1);
+        }
     }
 
     const uint8_t ready_byte = 0xAAu;
