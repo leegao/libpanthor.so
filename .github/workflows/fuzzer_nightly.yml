@@ -43,24 +43,48 @@ jobs:
       - name: Prepopulate predownloaded archives from release bundles
         run: |
           mkdir -p predownloaded
-          curl -L -f -o predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz \
-            https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
-          curl -L -f -o predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz \
-            https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
-          curl -L -f -o predownloaded/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz \
-            https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.63-vulkan-icd/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz
-          curl -L -f -o predownloaded/panthor_ko_src.zip \
-            https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip
-          curl -L -f -o predownloaded/spirv-tools-linux-x86_64.tar.xz \
-            https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/spirv-tools-linux-x86_64.tar.xz
-          curl -L -f -o predownloaded/vkcts-bookworm-vulkan_headless-Release.zip \
-            https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcts-bookworm-vulkan_headless-Release.zip
-          curl -L -f -o predownloaded/vulkan_panfrost.tar.xz \
-            https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz
+          download() {
+            local url="$1" out="$2"
+            for i in 1 2 3; do
+              if curl -L -f --retry 3 --connect-timeout 30 -o "$out" "$url"; then
+                if [ -s "$out" ]; then
+                  echo "Downloaded $out"
+                  return 0
+                fi
+              fi
+              echo "Attempt $i failed for $url, retrying..."
+              sleep 5
+            done
+            echo "ERROR: failed to download $url" >&2
+            exit 1
+          }
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
+          download https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.63-vulkan-icd/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz predownloaded/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/spirv-tools-linux-x86_64.tar.xz predownloaded/spirv-tools-linux-x86_64.tar.xz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcts-bookworm-vulkan_headless-Release.zip predownloaded/vkcts-bookworm-vulkan_headless-Release.zip
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
 
       - name: Provision optional prebuilt archives and upstream kernel sources
         run: |
-          python3 tools/setup_prebuilts.py
+          python3 tools/setup_prebuilts.py --strict
+
+      - name: Verify prebuilts are present
+        run: |
+          for d in spirv-tools vulkan_panfrost; do
+            if [ ! -d "third_party/prebuilts/$d" ]; then
+              echo "ERROR: third_party/prebuilts/$d missing after setup_prebuilts.py" >&2
+              exit 1
+            fi
+          done
+          for tool in spirv-as spirv-val spirv-dis; do
+            if [ ! -x "third_party/prebuilts/spirv-tools/$tool" ]; then
+              echo "ERROR: third_party/prebuilts/spirv-tools/$tool missing or not executable" >&2
+              exit 1
+            fi
+          done
+          echo "Prebuilts verified: spirv-tools + vulkan_panfrost present"
 
       - name: Configure and build with ASan + UBSan + SanCov on valhall2spirv
         run: |
