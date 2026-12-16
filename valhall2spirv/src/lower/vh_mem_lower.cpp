@@ -17,7 +17,10 @@ constexpr uint32_t kSpvScopeWorkgroup = 2u;
 constexpr uint32_t kSpvMemSemNone = 0x0000u;
 constexpr uint32_t kSpvMemSemAcquireUniform = 0x0042u;       // Acquire (0x2) | UniformMemory (0x40)
 constexpr uint32_t kSpvMemSemAcqRelUniform = 0x0048u;        // AcquireRelease (0x8) | UniformMemory (0x40)
+constexpr uint32_t kSpvMemSemAcquireWorkgroup = 0x0102u;     // Acquire (0x2) | WorkgroupMemory (0x100)
 constexpr uint32_t kSpvMemSemAcqRelWorkgroup = 0x0108u;      // AcquireRelease (0x8) | WorkgroupMemory (0x100)
+constexpr uint32_t kVhPtrTagWlsHi = 0x80000000u;             // Bit 63: Workgroup Local Storage (WLS) tagged offset
+constexpr uint32_t kVhPtrTagTlsHi = 0x40000000u;             // Bit 62: Thread Local Storage (TLS) tagged offset
 constexpr uint32_t kSpvMemSemAcqRelDeviceAll = 0x0148u;      // AcquireRelease | UniformMemory | WorkgroupMemory
 
 uint32_t decode_lea_buf_table(uint64_t raw) noexcept {
@@ -80,6 +83,13 @@ VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
         for (uint32_t pc = bb.start_pc; pc < body_end; ++pc) {
             const VhInsn &insn = cfg.insns[pc];
             if (insn.opcode >= kVhTotalSpecs) continue;
+            if ((insn.fau_page & 3u) == 1u) {
+                for (uint8_t si = 0u; si < insn.num_srcs && si < 4u; ++si) {
+                    const uint8_t sv = insn.src[si];
+                    if ((sv & 0xFEu) == 0xE6u) res.uses_wls = true;
+                    else if ((sv & 0xFEu) == 0xE2u) res.uses_tls = true;
+                }
+            }
             const VhLowerRule &rule = kVhLowerRules[insn.opcode];
 
             if (rule.dispatch == VH_LDISP_SYNC) {
@@ -579,6 +589,9 @@ SpvId VhMemLower::read_base_va64(VhLowerCtx &ctx, const VhInsn &insn) {
         return mod_.const_u64(0ULL);
     }
     const uint8_t s0 = insn.src[0];
+    if (s0 >= 0xE0u) {
+        return ctx.regs().read_special64(insn.fau_page & 3u, static_cast<uint8_t>((s0 - 0xE0u) >> 1));
+    }
     SpvId lo = ctx.decode_src32(s0, insn.fau_page);
     SpvId hi = mod_.const_u32(0u);
     if (s0 < 128u) {
@@ -721,7 +734,18 @@ bool VhMemLower::lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn) {
         if (dst + 1u < 64u) {
             addr_origin_[dst + 1u] = VhStaticAddrOrigin{};
         }
-        if (orig.space == VhAddrSpace::GenericBda && bda_table_buf_.valid()) {
+        if (orig.space == VhAddrSpace::Wls) {
+            ctx.regs().write_gpr32(dst, byte_off);
+            if (dst + 1u < 64u) {
+                ctx.regs().write_gpr32(static_cast<uint8_t>(dst + 1u), mod_.const_u32(kVhPtrTagWlsHi));
+            }
+        } else if (orig.space == VhAddrSpace::Tls) {
+            ctx.regs().write_gpr32(dst, byte_off);
+            if (dst + 1u < 64u) {
+                ctx.regs().write_gpr32(static_cast<uint8_t>(dst + 1u), mod_.const_u32(kVhPtrTagTlsHi));
+            }
+        } else if ((orig.space == VhAddrSpace::GenericBda || orig.space == VhAddrSpace::SrtSsbo) &&
+                   bda_table_buf_.valid()) {
             const uint32_t pkt_imm = ((tbl & 0x3Fu) << 24) | (idx & 0xFFFFFFu);
             const SpvId ea64 = emit_srt_dir_ea(byte_off, mod_.const_u32(pkt_imm));
             const SpvId lo = mod_.emit_u_convert(t_u32_, ea64);
@@ -814,6 +838,51 @@ bool VhMemLower::lower_load(VhLowerCtx &ctx, const VhInsn &insn,
     if (imm_off != 0) {
         const uint64_t sext_off = static_cast<uint64_t>(static_cast<int64_t>(imm_off));
         guest_va = mod_.emit_i_add(t_u64_, guest_va, mod_.const_u64(sext_off));
+    }
+    if ((scan_.uses_wls && wls_wg_arr_.valid()) || (scan_.uses_tls && tls_priv_arr_.valid())) {
+        const SpvId tag_bits = mod_.emit_u_convert(
+            t_u32_, mod_.emit_shift_right_logical(t_u64_, guest_va, mod_.const_u64(62ULL)));
+        const SpvId is_wls = (scan_.uses_wls && wls_wg_arr_.valid())
+                                 ? mod_.emit_i_equal(t_bool_, tag_bits, mod_.const_u32(2u))
+                                 : mod_.const_bool(false);
+        const SpvId is_tls = (scan_.uses_tls && tls_priv_arr_.valid())
+                                 ? mod_.emit_i_equal(t_bool_, tag_bits, mod_.const_u32(1u))
+                                 : mod_.const_bool(false);
+        const SpvId is_local = mod_.emit_logical_or(t_bool_, is_wls, is_tls);
+        const SpvLabelId lbl_local = mod_.alloc_label_id();
+        const SpvLabelId lbl_bda = mod_.alloc_label_id();
+        const SpvLabelId lbl_done = mod_.alloc_label_id();
+        mod_.emit_selection_merge(lbl_done.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(is_local, lbl_local.as_id(), lbl_bda.as_id());
+
+        mod_.emit_label_id(lbl_local);
+        const SpvId off32 = mod_.emit_u_convert(t_u32_, guest_va);
+        const SpvId base_w = mod_.emit_shift_right_logical(t_u32_, off32, mod_.const_u32(2u));
+        for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
+            const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
+            SpvId w = mod_.const_u32(0u);
+            if (scan_.uses_wls && wls_wg_arr_.valid() && scan_.uses_tls && tls_priv_arr_.valid()) {
+                const SpvId w_wls = emit_array_load_u32(wls_wg_arr_, spv::StorageClass::Workgroup, wls_words_, w_idx);
+                const SpvId w_tls = emit_array_load_u32(tls_priv_arr_, spv::StorageClass::Private, tls_words_, w_idx);
+                w = mod_.emit_select(t_u32_, is_wls, w_wls, w_tls);
+            } else if (scan_.uses_wls && wls_wg_arr_.valid()) {
+                w = emit_array_load_u32(wls_wg_arr_, spv::StorageClass::Workgroup, wls_words_, w_idx);
+            } else {
+                w = emit_array_load_u32(tls_priv_arr_, spv::StorageClass::Private, tls_words_, w_idx);
+            }
+            ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), w);
+        }
+        mod_.emit_branch(lbl_done.as_id());
+
+        mod_.emit_label_id(lbl_bda);
+        emit_bda_load_at_guest_va(ctx, guest_va, sr_reg, xfer_bytes, sign_ext, pc_index);
+        mod_.emit_branch(lbl_done.as_id());
+
+        mod_.emit_label_id(lbl_done);
+        for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
+            invalidate_reg(static_cast<uint8_t>(sr_reg + r));
+        }
+        return true;
     }
     return emit_bda_load_at_guest_va(ctx, guest_va, sr_reg, xfer_bytes, sign_ext, pc_index);
 }
@@ -1058,6 +1127,62 @@ bool VhMemLower::lower_store(VhLowerCtx &ctx, const VhInsn &insn,
         guest_va = mod_.emit_i_add(t_u64_, guest_va, mod_.const_u64(sext_off));
     }
 
+    const bool has_local_tag = (scan_.uses_wls && wls_wg_arr_.valid()) || (scan_.uses_tls && tls_priv_arr_.valid());
+    SpvLabelId lbl_store_done{0u};
+    if (has_local_tag) {
+        const SpvId tag_bits = mod_.emit_u_convert(
+            t_u32_, mod_.emit_shift_right_logical(t_u64_, guest_va, mod_.const_u64(62ULL)));
+        const SpvId is_wls = (scan_.uses_wls && wls_wg_arr_.valid())
+                                 ? mod_.emit_i_equal(t_bool_, tag_bits, mod_.const_u32(2u))
+                                 : mod_.const_bool(false);
+        const SpvId is_tls = (scan_.uses_tls && tls_priv_arr_.valid())
+                                 ? mod_.emit_i_equal(t_bool_, tag_bits, mod_.const_u32(1u))
+                                 : mod_.const_bool(false);
+        const SpvId is_local = mod_.emit_logical_or(t_bool_, is_wls, is_tls);
+        const SpvLabelId lbl_local = mod_.alloc_label_id();
+        const SpvLabelId lbl_bda = mod_.alloc_label_id();
+        lbl_store_done = mod_.alloc_label_id();
+        mod_.emit_selection_merge(lbl_store_done.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(is_local, lbl_local.as_id(), lbl_bda.as_id());
+
+        mod_.emit_label_id(lbl_local);
+        const SpvId off32 = mod_.emit_u_convert(t_u32_, guest_va);
+        const SpvId base_w = mod_.emit_shift_right_logical(t_u32_, off32, mod_.const_u32(2u));
+        if (scan_.uses_wls && wls_wg_arr_.valid() && scan_.uses_tls && tls_priv_arr_.valid()) {
+            const SpvLabelId lbl_wls = mod_.alloc_label_id();
+            const SpvLabelId lbl_tls = mod_.alloc_label_id();
+            const SpvLabelId lbl_loc_m = mod_.alloc_label_id();
+            mod_.emit_selection_merge(lbl_loc_m.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(is_wls, lbl_wls.as_id(), lbl_tls.as_id());
+            mod_.emit_label_id(lbl_wls);
+            for (uint32_t r = 0u; r < nregs; ++r) {
+                const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
+                emit_array_store_u32(wls_wg_arr_, spv::StorageClass::Workgroup, wls_words_, w_idx, words[r]);
+            }
+            mod_.emit_branch(lbl_loc_m.as_id());
+            mod_.emit_label_id(lbl_tls);
+            for (uint32_t r = 0u; r < nregs; ++r) {
+                const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
+                emit_array_store_u32(tls_priv_arr_, spv::StorageClass::Private, tls_words_, w_idx, words[r]);
+            }
+            mod_.emit_branch(lbl_loc_m.as_id());
+            mod_.emit_label_id(lbl_loc_m);
+        } else if (scan_.uses_wls && wls_wg_arr_.valid()) {
+            for (uint32_t r = 0u; r < nregs; ++r) {
+                const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
+                emit_array_store_u32(wls_wg_arr_, spv::StorageClass::Workgroup, wls_words_, w_idx, words[r]);
+            }
+        } else {
+            for (uint32_t r = 0u; r < nregs; ++r) {
+                const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
+                emit_array_store_u32(tls_priv_arr_, spv::StorageClass::Private, tls_words_, w_idx, words[r]);
+            }
+        }
+        mod_.emit_branch(lbl_store_done.as_id());
+
+        mod_.emit_label_id(lbl_bda);
+    }
+
     const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessWrite);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 
@@ -1124,6 +1249,10 @@ bool VhMemLower::lower_store(VhLowerCtx &ctx, const VhInsn &insn,
     mod_.emit_branch(lbl_merge.as_id());
 
     mod_.emit_label_id(lbl_merge);
+    if (has_local_tag) {
+        mod_.emit_branch(lbl_store_done.as_id());
+        mod_.emit_label_id(lbl_store_done);
+    }
     return true;
 }
 
@@ -1165,6 +1294,106 @@ bool VhMemLower::lower_atomic(VhLowerCtx &ctx, const VhInsn &insn,
     const bool do_return = (rule.op == VH_LOP_ACMPXCHG || rule.op == VH_LOP_AXCHG ||
                             (rule.op_flags & 1u) != 0u);
     const uint8_t ret_reg = (rule.op == VH_LOP_ATOM1) ? sr_in : sr_out;
+    const SpvId c1_atom = is_i64 ? mod_.const_u64(1ULL) : mod_.const_u32(1u);
+
+    auto emit_atomic_at_ptr = [&](SpvId ptr, SpvId scope, SpvId sem_ar, SpvId sem_a) -> SpvId {
+        if (rule.op == VH_LOP_ATOM1) {
+            const uint32_t atom1_opc = static_cast<uint32_t>((insn.raw >> 22) & 0x7u);
+            switch (atom1_opc) {
+                case 0u: return mod_.emit_atomic_i_add(t_atom, ptr, scope, sem_ar, c1_atom);
+                case 1u: return mod_.emit_atomic_i_sub(t_atom, ptr, scope, sem_ar, c1_atom);
+                case 2u: return mod_.emit_atomic_u_max(t_atom, ptr, scope, sem_ar, c1_atom);
+                case 3u: return mod_.emit_atomic_s_max(t_atom, ptr, scope, sem_ar, c1_atom);
+                case 4u: return mod_.emit_atomic_or(t_atom, ptr, scope, sem_ar, c1_atom);
+                default: return mod_.emit_atomic_i_add(t_atom, ptr, scope, sem_ar, c1_atom);
+            }
+        }
+        if (rule.op == VH_LOP_ACMPXCHG) {
+            return mod_.emit_atomic_compare_exchange(t_atom, ptr, scope, sem_ar, sem_a, arg, cmp_val);
+        }
+        if (rule.op == VH_LOP_AXCHG) {
+            return mod_.emit_atomic_exchange(t_atom, ptr, scope, sem_ar, arg);
+        }
+        const uint32_t atom_opc = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
+        switch (atom_opc) {
+            case 0u:
+            case 1u:
+            case 2u:  return mod_.emit_atomic_i_add(t_atom, ptr, scope, sem_ar, arg);
+            case 8u:  return mod_.emit_atomic_s_min(t_atom, ptr, scope, sem_ar, arg);
+            case 9u:  return mod_.emit_atomic_s_max(t_atom, ptr, scope, sem_ar, arg);
+            case 10u: return mod_.emit_atomic_u_min(t_atom, ptr, scope, sem_ar, arg);
+            case 11u: return mod_.emit_atomic_u_max(t_atom, ptr, scope, sem_ar, arg);
+            case 12u: return mod_.emit_atomic_and(t_atom, ptr, scope, sem_ar, arg);
+            case 13u: return mod_.emit_atomic_or(t_atom, ptr, scope, sem_ar, arg);
+            case 14u: return mod_.emit_atomic_xor(t_atom, ptr, scope, sem_ar, arg);
+            case 15u: return mod_.emit_atomic_exchange(t_atom, ptr, scope, sem_ar, arg);
+            default:  return mod_.emit_atomic_i_add(t_atom, ptr, scope, sem_ar, arg);
+        }
+    };
+
+    auto write_ret_atom = [&](SpvId val) {
+        if (!do_return || ret_reg >= 64u) return;
+        if (is_i64) {
+            const SpvId lo = mod_.emit_u_convert(t_u32_, val);
+            const SpvId hi = mod_.emit_u_convert(
+                t_u32_, mod_.emit_shift_right_logical(t_u64_, val, mod_.const_u64(32ULL)));
+            ctx.regs().write_gpr32(ret_reg, lo);
+            invalidate_reg(ret_reg);
+            if (ret_reg + 1u < 64u) {
+                ctx.regs().write_gpr32(static_cast<uint8_t>(ret_reg + 1u), hi);
+                invalidate_reg(static_cast<uint8_t>(ret_reg + 1u));
+            }
+        } else {
+            ctx.regs().write_gpr32(ret_reg, val);
+            invalidate_reg(ret_reg);
+        }
+    };
+
+    // Fast path: static intra-block WLS provenance for 32-bit Workgroup atomics
+    const bool has_s0 = (insn.num_srcs > 0u && insn.src[0] != 0xFFu && insn.src[0] < 128u);
+    const uint8_t s0 = has_s0 ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0xFFu;
+    if (!is_i64 && has_s0 && s0 < 64u && addr_origin_[s0].space == VhAddrSpace::Wls && wls_wg_arr_.valid()) {
+        const SpvId boff = (byte_off == 0u)
+                               ? addr_origin_[s0].byte_offset_u32
+                               : mod_.emit_i_add(t_u32_, addr_origin_[s0].byte_offset_u32, mod_.const_u32(byte_off));
+        const SpvId w_idx = mod_.emit_shift_right_logical(t_u32_, boff, mod_.const_u32(2u));
+        const SpvId safe_idx = mod_.emit_select(t_u32_, mod_.emit_u_less_than(t_bool_, w_idx, mod_.const_u32(wls_words_)), w_idx, mod_.const_u32(wls_words_ - 1u));
+        const SpvId idxs[1] = {safe_idx};
+        const SpvId wptr = mod_.emit_access_chain(t_ptr_wg_u32_, wls_wg_arr_, idxs);
+        const SpvId wold = emit_atomic_at_ptr(wptr, mod_.const_u32(kSpvScopeWorkgroup),
+                                              mod_.const_u32(kSpvMemSemAcqRelWorkgroup),
+                                              mod_.const_u32(kSpvMemSemAcquireWorkgroup));
+        write_ret_atom(wold);
+        return true;
+    }
+
+    // Dynamic WLS tagged-pointer check when shader uses WLS across basic blocks
+    const bool check_wls_tag = (!is_i64 && scan_.uses_wls && wls_wg_arr_.valid());
+    SpvLabelId lbl_wls{0u}, lbl_bda_path{0u}, lbl_outer_merge{0u};
+    SpvId wls_old_val{0u};
+    if (check_wls_tag) {
+        const SpvId tag_bits = mod_.emit_u_convert(
+            t_u32_, mod_.emit_shift_right_logical(t_u64_, guest_va, mod_.const_u64(62ULL)));
+        const SpvId is_wls = mod_.emit_i_equal(t_bool_, tag_bits, mod_.const_u32(2u));
+        lbl_wls = mod_.alloc_label_id();
+        lbl_bda_path = mod_.alloc_label_id();
+        lbl_outer_merge = mod_.alloc_label_id();
+        mod_.emit_selection_merge(lbl_outer_merge.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(is_wls, lbl_wls.as_id(), lbl_bda_path.as_id());
+
+        mod_.emit_label_id(lbl_wls);
+        const SpvId boff = mod_.emit_u_convert(t_u32_, guest_va);
+        const SpvId w_idx = mod_.emit_shift_right_logical(t_u32_, boff, mod_.const_u32(2u));
+        const SpvId safe_idx = mod_.emit_select(t_u32_, mod_.emit_u_less_than(t_bool_, w_idx, mod_.const_u32(wls_words_)), w_idx, mod_.const_u32(wls_words_ - 1u));
+        const SpvId idxs[1] = {safe_idx};
+        const SpvId wptr = mod_.emit_access_chain(t_ptr_wg_u32_, wls_wg_arr_, idxs);
+        wls_old_val = emit_atomic_at_ptr(wptr, mod_.const_u32(kSpvScopeWorkgroup),
+                                         mod_.const_u32(kSpvMemSemAcqRelWorkgroup),
+                                         mod_.const_u32(kSpvMemSemAcquireWorkgroup));
+        mod_.emit_branch(lbl_outer_merge.as_id());
+
+        mod_.emit_label_id(lbl_bda_path);
+    }
 
     const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
@@ -1178,71 +1407,37 @@ bool VhMemLower::lower_atomic(VhLowerCtx &ctx, const VhInsn &insn,
 
     mod_.emit_label_id(lbl_mapped);
     const SpvId ptr = mod_.emit_convert_u_to_ptr(t_ptr_atom, host_va);
-    const SpvId scope_dev = mod_.const_u32(kSpvScopeDevice);
-    const SpvId sem_acqrel = mod_.const_u32(kSpvMemSemAcqRelUniform);
-    const SpvId sem_acq = mod_.const_u32(kSpvMemSemAcquireUniform);
-    const SpvId c1_atom = is_i64 ? mod_.const_u64(1ULL) : mod_.const_u32(1u);
-
-    SpvId old_val{0u};
-    if (rule.op == VH_LOP_ATOM1) {
-        const uint32_t atom1_opc = static_cast<uint32_t>((insn.raw >> 22) & 0x7u);
-        switch (atom1_opc) {
-            case 0u: old_val = mod_.emit_atomic_i_add(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
-            case 1u: old_val = mod_.emit_atomic_i_sub(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
-            case 2u: old_val = mod_.emit_atomic_u_max(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
-            case 3u: old_val = mod_.emit_atomic_s_max(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
-            case 4u: old_val = mod_.emit_atomic_or(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
-            default: old_val = mod_.emit_atomic_i_add(t_atom, ptr, scope_dev, sem_acqrel, c1_atom); break;
-        }
-    } else if (rule.op == VH_LOP_ACMPXCHG) {
-        old_val = mod_.emit_atomic_compare_exchange(
-            t_atom, ptr, scope_dev, sem_acqrel, sem_acq, arg, cmp_val);
-    } else if (rule.op == VH_LOP_AXCHG) {
-        old_val = mod_.emit_atomic_exchange(t_atom, ptr, scope_dev, sem_acqrel, arg);
-    } else {
-        const uint32_t atom_opc = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
-        switch (atom_opc) {
-            case 0u:
-            case 1u:
-            case 2u:  old_val = mod_.emit_atomic_i_add(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
-            case 8u:  old_val = mod_.emit_atomic_s_min(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
-            case 9u:  old_val = mod_.emit_atomic_s_max(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
-            case 10u: old_val = mod_.emit_atomic_u_min(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
-            case 11u: old_val = mod_.emit_atomic_u_max(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
-            case 12u: old_val = mod_.emit_atomic_and(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
-            case 13u: old_val = mod_.emit_atomic_or(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
-            case 14u: old_val = mod_.emit_atomic_xor(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
-            case 15u: old_val = mod_.emit_atomic_exchange(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
-            default:  old_val = mod_.emit_atomic_i_add(t_atom, ptr, scope_dev, sem_acqrel, arg); break;
-        }
-    }
+    const SpvId old_val = emit_atomic_at_ptr(ptr, mod_.const_u32(kSpvScopeDevice),
+                                             mod_.const_u32(kSpvMemSemAcqRelUniform),
+                                             mod_.const_u32(kSpvMemSemAcquireUniform));
     mod_.emit_branch(lbl_merge.as_id());
 
     mod_.emit_label_id(lbl_unmapped);
     mod_.emit_branch(lbl_merge.as_id());
 
     mod_.emit_label_id(lbl_merge);
+    SpvId bda_merged{0u};
     if (do_return && ret_reg < 64u) {
         const SpvId zero_atom = is_i64 ? mod_.const_u64(0ULL) : mod_.const_u32(0u);
         const SpvPairIdId phi_ops[2] = {
             {old_val, lbl_mapped.as_id()},
             {zero_atom, lbl_unmapped.as_id()},
         };
-        const SpvId merged = mod_.emit_phi(t_atom, phi_ops);
-        if (is_i64) {
-            const SpvId lo = mod_.emit_u_convert(t_u32_, merged);
-            const SpvId hi = mod_.emit_u_convert(
-                t_u32_, mod_.emit_shift_right_logical(t_u64_, merged, mod_.const_u64(32ULL)));
-            ctx.regs().write_gpr32(ret_reg, lo);
-            invalidate_reg(ret_reg);
-            if (ret_reg + 1u < 64u) {
-                ctx.regs().write_gpr32(static_cast<uint8_t>(ret_reg + 1u), hi);
-                invalidate_reg(static_cast<uint8_t>(ret_reg + 1u));
-            }
-        } else {
-            ctx.regs().write_gpr32(ret_reg, merged);
-            invalidate_reg(ret_reg);
+        bda_merged = mod_.emit_phi(t_atom, phi_ops);
+    }
+
+    if (check_wls_tag) {
+        mod_.emit_branch(lbl_outer_merge.as_id());
+        mod_.emit_label_id(lbl_outer_merge);
+        if (do_return && ret_reg < 64u) {
+            const SpvPairIdId outer_phi[2] = {
+                {wls_old_val, lbl_wls.as_id()},
+                {bda_merged, lbl_merge.as_id()},
+            };
+            write_ret_atom(mod_.emit_phi(t_atom, outer_phi));
         }
+    } else if (do_return && ret_reg < 64u) {
+        write_ret_atom(bda_merged);
     }
     return true;
 }

@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "vulkend_csf_internal.h"
 #include "vulkend_csf_v10_v14_gen.h"
 
@@ -169,9 +171,16 @@ bool decode_compute_job(struct vulkend_mem *mem,
         return false;
     }
 
+    auto dbg_fail = [&](const char *step, uint64_t va) -> bool {
+        if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 2) {
+            std::fprintf(stderr, "[vulkend] decode_compute_job FAIL step=%s as=%u va=0x%llx\n",
+                         step, as_nr, (unsigned long long)va);
+        }
+        return false;
+    };
     uint32_t spd_words[8] = {};
     if (!vulkend_mem_read(mem, as_nr, spd_va, spd_words, sizeof(spd_words), VULKEND_ACCESS_READ).ok) {
-        return false;
+        return dbg_fail("read_spd", spd_va);
     }
 
     switch (gpu_arch) {
@@ -195,7 +204,7 @@ bool decode_compute_job(struct vulkend_mem *mem,
 
     if (!scan_valhall_shader_binary(mem, gpu_arch, as_nr, out_job->spd.binary_va,
                                     64u * 1024u, &out_job->spd.code, fault_cb, fault_user)) {
-        return false;
+        return dbg_fail("scan_binary", out_job->spd.binary_va);
     }
     out_job->spd.code_hash = vulkend_hash_code(out_job->spd.code.data(), out_job->spd.code.size());
 
@@ -208,7 +217,7 @@ bool decode_compute_job(struct vulkend_mem *mem,
         }
         uint32_t tsd_words[8] = {};
         if (!vulkend_mem_read(mem, as_nr, tsd_va, tsd_words, sizeof(tsd_words), VULKEND_ACCESS_READ).ok) {
-            return false;
+            return dbg_fail("read_tsd", tsd_va);
         }
         switch (gpu_arch) {
         case 10:
@@ -232,14 +241,14 @@ bool decode_compute_job(struct vulkend_mem *mem,
 
     if (fau_va != 0) {
         if (!decode_fau_block(mem, as_nr, fau_va, fau_words, &out_job->fau, fault_cb, fault_user)) {
-            return false;
+            return dbg_fail("decode_fau", fau_va);
         }
     }
 
     if (srdt_va != 0) {
         if (!decode_srt_tables(mem, gpu_arch, as_nr, srdt_va, srt_table_count,
                                &out_job->srt_tables, fault_cb, fault_user)) {
-            return false;
+            return dbg_fail("decode_srt", srdt_va);
         }
     }
 

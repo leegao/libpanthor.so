@@ -1747,17 +1747,13 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         }
     }
 
-    /* Stage direct 48-bit guest VA pointers carried in compute FAU words (e.g. PanVK copy-image-to-buffer dst BDA). */
-    bool has_srt_textures = false;
-    for (const auto &tbl : job.srt_tables) {
-        if (!tbl.textures.empty()) { has_srt_textures = true; break; }
-    }
-    if (has_bda_ && has_srt_textures && job.fau.word_count >= 2u) {
+    /* Stage direct 48-bit guest VA pointers carried in compute FAU words (e.g. buffer copies, push-constant BDAs). */
+    if (has_bda_ && job.fau.word_count >= 2u) {
         for (uint32_t wi = 0; wi + 1u < job.fau.word_count; ++wi) {
             const uint64_t raw = (static_cast<uint64_t>(job.fau.words[wi + 1u]) << 32) |
                                  static_cast<uint64_t>(job.fau.words[wi]);
             const uint64_t va = raw & 0x0000FFFFFFFFFFFFULL;
-            if (va < 0x10000ULL || (va & 3ULL) != 0ULL) continue;
+            if (va < 0x10000ULL) continue;
             if ((raw >> 48) != 0ULL) continue;
             const uint64_t base_page = va & ~0xFFFULL;
             vulkend_page_info_t pi{};
@@ -1911,6 +1907,14 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             std::fprintf(stderr, "  fault_hdr: count=%u kind=%u access=%u va=0x%llx pc=0x%x\n",
                          fh->fault_count, fh->fault_type, fh->fault_access,
                          (unsigned long long)(((uint64_t)fh->fault_va_hi << 32) | fh->fault_va_lo), fh->fault_pc);
+            if (std::atoi(de) >= 3) {
+                const size_t n_insns = job.spd.code.size() / 8u;
+                const uint64_t *raw = reinterpret_cast<const uint64_t *>(job.spd.code.data());
+                for (size_t i = 0; i < n_insns && i < 32u; ++i) {
+                    std::fprintf(stderr, "  insn[0x%02zx] = 0x%016llx\n", i * 8u,
+                                 (unsigned long long)raw[i]);
+                }
+            }
             }
             return false;
         }

@@ -1126,12 +1126,30 @@ void test_m2_1_native_float16_and_double_rounding(LavapipeComputeRunner &vk) {
     const uint64_t w_fabs = encode_spec("FABS", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
     const uint64_t w_fneg = encode_spec("FNEG", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
 
-    check_native_f16_spirv(w_fadd, "FADD.v2f16");
-    check_native_f16_spirv(w_fmul, "FMUL.v2f16");
-    // FMA.v2f16 intentionally promotes to v2f32 before GLSLstd450::Fma to avoid unfused fp16 lowering on Lavapipe.
-    // FABS.v2f16 and FNEG.v2f16 intentionally use pure bitwise sign-bit ops to preserve sNaN payloads.
-    check_native_f16_spirv(w_fmin, "FMIN.v2f16");
-    check_native_f16_spirv(w_fmax, "FMAX.v2f16");
+    // FADD/FMUL/FMIN/FMAX/FMA on v2f16 intentionally use exact pure-integer IEEE-754
+    // binary16 <-> binary32 widening/narrowing (0 OpFConvert) so Mesa 22.3.6 Lavapipe's
+    // llvmpipe cannot flush fp16 subnormals to zero or double-round FMA.v2f16.
+    auto check_no_fconvert = [](uint64_t word, const char *label) {
+        std::vector<uint32_t> spv;
+        CHECK(v2s::build_alu_probe_module(word, 11u, spv));
+        bool has_fconvert = false;
+        for (size_t off = 5u; off < spv.size();) {
+            const uint32_t wc = spv[off] >> 16;
+            const uint32_t op = spv[off] & 0xFFFFu;
+            CHECK(wc > 0u && off + wc <= spv.size());
+            if (op == 115u) has_fconvert = true;
+            off += wc;
+        }
+        if (has_fconvert) {
+            std::fprintf(stderr, "Unexpected OpFConvert in %s\n", label);
+            CHECK(!has_fconvert);
+        }
+    };
+    check_no_fconvert(w_fadd, "FADD.v2f16");
+    check_no_fconvert(w_fmul, "FMUL.v2f16");
+    check_no_fconvert(w_fma,  "FMA.v2f16");
+    check_no_fconvert(w_fmin, "FMIN.v2f16");
+    check_no_fconvert(w_fmax, "FMAX.v2f16");
     check_native_f16_spirv(w_fcmp, "FCMP.v2f16");
 
     // Targeted FMA.v2f16 double-rounding regression vectors where round_f16(round_f32(a*b+c)) != round_f16(a*b+c):
@@ -1289,6 +1307,48 @@ int main() {
     test_m1_1_frexp_fpclass_fsincos_lockstep(vk);
     test_m2_1_native_float16_and_double_rounding(vk);
     test_v86_fp_nan_canonicalization(vk);
+    // WS1 v87 regression: exact fp16 subnormal preservation, FMIN/FMAX NaN canonicalization,
+    // and Knuth TwoSum exact single-rounded FMA.v2f16 (all 6 soak_v86 Lane A buckets).
+    {
+        // 1. FMA.v2f16 midpoint + subnormal residual: 1.75 * -1.84765625 + 2^-24 = -3.2333984375 + 2^-24 -> 0xC277 (not 0xC278)
+        const uint64_t w_fma16 = encode_spec("FMA", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+        const auto spv_fma16 = build_batched_alu_shader(w_fma16, 11u, 1u);
+        std::vector<uint32_t> in_fma = {0u, 0x3F003F00u, 0xBF64BF64u, 0x00010001u};
+        const auto got_fma = vk.run_compute(spv_fma16, in_fma, 1u, 1u);
+        const uint32_t ref_fma = eval_nterp_single(w_fma16, 11u, 0u, 0x3F003F00u, 0xBF64BF64u, 0x00010001u);
+        CHECK(ref_fma == 0xC277C277u);
+        CHECK(got_fma[0] == 0xC277C277u);
+
+        // 2. FMUL.v2f16: +Inf * +subnormal (0x0001) == +Inf (0x7C00), never NaN
+        const uint64_t w_fmul16 = encode_spec("FMUL", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+        const auto spv_fmul16 = build_batched_alu_shader(w_fmul16, 11u, 1u);
+        std::vector<uint32_t> in_mul = {0u, 0x7C00FC00u, 0x00018001u, 0u};
+        const auto got_mul = vk.run_compute(spv_fmul16, in_mul, 1u, 1u);
+        const uint32_t ref_mul = eval_nterp_single(w_fmul16, 11u, 0u, 0x7C00FC00u, 0x00018001u, 0u);
+        CHECK(ref_mul == 0x7C007C00u);
+        CHECK(got_mul[0] == ref_mul);
+
+        // 3. FMIN/FMAX.v2f16: non-canonical f16 NaN (0x7F80) canonicalizes to 0x7E00, subnormals preserved
+        const uint64_t w_fmin16 = encode_spec("FMIN", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+        const uint64_t w_fmax16 = encode_spec("FMAX", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+        std::vector<uint32_t> in_mm = {0u, 0x7F808001u, 0x7F80BF80u, 0u};
+        const auto got_min = vk.run_compute(build_batched_alu_shader(w_fmin16, 11u, 1u), in_mm, 1u, 1u);
+        const auto got_max = vk.run_compute(build_batched_alu_shader(w_fmax16, 11u, 1u), in_mm, 1u, 1u);
+        CHECK(got_min[0] == eval_nterp_single(w_fmin16, 11u, 0u, 0x7F808001u, 0x7F80BF80u, 0u));
+        CHECK(got_max[0] == eval_nterp_single(w_fmax16, 11u, 0u, 0x7F808001u, 0x7F80BF80u, 0u));
+        CHECK((got_min[0] >> 16) == 0x7E00u);
+        CHECK((got_max[0] & 0xFFFFu) == 0x8001u);
+
+        // 4. F16_TO_F32: f16 subnormal 0x8001 (-2^-24) -> exact f32 0xB3800000 (not -0.0f)
+        const uint64_t w_f16_to_f32 = encode_spec("F16_TO_F32", "", 11u, 0u, 1u, 2u, 3u, 3u, false);
+        std::vector<uint32_t> in_cvt = {0u, 0x00018001u, 0u, 0u};
+        const auto got_cvt = vk.run_compute(build_batched_alu_shader(w_f16_to_f32, 11u, 1u), in_cvt, 1u, 1u);
+        const uint32_t ref_cvt = eval_nterp_single(w_f16_to_f32, 11u, 0u, 0x00018001u, 0u, 0u);
+        CHECK(ref_cvt == 0xB3800000u);
+        CHECK(got_cvt[0] == 0xB3800000u);
+
+        std::printf("[PASS] WS1 v87 fp16 subnormal preservation, NaN canonicalization & TwoSum FMA.v2f16: 0 diffs\n");
+    }
     std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
     return 0;
 }

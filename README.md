@@ -47,15 +47,12 @@ python3 -B tools/run_vk_cts_headless.py --build-dir build --icd both --out-json 
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json   # use lvp_icd.x86_64.json on Debian Bookworm
 export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0
 
-# Lane A (Fresh ISA) & Lane B (Guided Mutate)
-./build/tools/fuzzer/panthor_fuzzer --mode=isa --profile=all --cases=1000 --workers=2 --seed=8601 --out-dir=triage_lane_a
-./build/tools/fuzzer/panthor_fuzzer --mode=mutate --mutate-kind=mixed --guided --corpus=tools/fuzzer/corpus/master_v2.nvh2 --cases=2000 --workers=2 --seed=8602 --out-dir=triage_lane_b
+# Lanes A (compute/ALU), B (graphics/fragment), and C (SPIR-V graphics) via the unified runner
+python3 tools/fuzzer/py/run_local_fuzzer.py --lane=all --seconds=300 --out-dir=triage_local
 
-# Lane C Dual-ICD Compute & Graphics --ubo-tex
-python3 tools/fuzzer/py/spv_fuzz_driver.py --mode=mixed --stage=compute --icd=both --cases=20 --seed=8603 --out-dir=triage_lane_c_compute
-python3 tools/fuzzer/py/spv_fuzz_driver.py --mode=c3 --stage=graphics --ubo-tex --icd=both --cases=20 --seed=8604 --out-dir=triage_lane_c_ubo_tex
+# Replay a single saved bucket
+python3 tools/fuzzer/py/run_local_fuzzer.py --lane=replay --bucket=triage_local/lane_a/bucket_<hash>
 
-# Replay & shrink a saved Lane A/B bucket
-bash triage_lane_a/bucket_<hash>/repro.sh
-python3 tools/fuzzer/py/shrink_failure.py --mode=valhall --bin=triage_lane_a/bucket_<hash>/guest_shader.bin --state=triage_lane_a/bucket_<hash>/initial_state.bin --out-dir=shrunk_lane_a
+# Shrink a saved failure
+python3 tools/fuzzer/py/shrink_failure.py --mode=valhall --bin=triage_local/lane_a/bucket_<hash>/guest_shader.bin --state=triage_local/lane_a/bucket_<hash>/initial_state.bin --out-dir=shrunk_lane_a
 ```

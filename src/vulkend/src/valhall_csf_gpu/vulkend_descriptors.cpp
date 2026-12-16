@@ -110,7 +110,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     td.array_size = tarr;
                     const uint32_t mf = (fmt22 >> 12) & 0xFFu;
                     const bool raw_clump = (mf <= 4u) || (mf == 8u) || (mf == 9u) || (mf == 10u);
-                    td.unsupported_tex = ((tex_dim != 2u && !(tex_dim == 1u && raw_clump)) || (!raw_clump && (tw <= 1u || th <= 1u)) || tdepth > 1u || tarr > 1u || tlevels > 1u || tsamples > 1u);
+                    td.unsupported_tex = ((tex_dim != 2u && !(tex_dim == 1u && raw_clump)) || (!raw_clump && (is_u || is_afbc) && (tw <= 1u || th <= 1u)) || tdepth > 1u || tarr > 1u || tlevels > 1u || tsamples > 1u);
                     out_tbl->textures.push_back(td);
                     decoded_ok = true;
                 }

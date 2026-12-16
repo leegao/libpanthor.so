@@ -294,12 +294,11 @@ uint32_t sf32_fma_rscale(uint32_t a, uint32_t b, uint32_t c, int32_t exp,
         uint32_t s = (a ^ b) & 0x80000000u;
         prod = static_cast<double>(u2f(s));
     } else {
-        if (f32_is_nan(a)) return a | 0x00400000u;
-        if (f32_is_nan(b)) return b | 0x00400000u;
+        if (f32_is_nan(a) || f32_is_nan(b)) return 0x7FC00000u;
         prod = static_cast<double>(u2f(a)) * static_cast<double>(u2f(b));
     }
 
-    if (f32_is_nan(c)) return c | 0x00400000u;
+    if (f32_is_nan(c)) return 0x7FC00000u;
     double sum = prod + static_cast<double>(u2f(c));
     double scaled = std::ldexp(sum, e);
     return f64_to_f32_round(scaled, rmode);
@@ -323,8 +322,7 @@ uint32_t sf32_fmul_rscale(uint32_t a, uint32_t b, int32_t exp,
 uint32_t sf32_fadd_lscale(uint32_t a, uint32_t b, int32_t exp,
                           NterpRoundMode rmode) noexcept {
     int32_t e = std::clamp(exp, -512, 512);
-    if (f32_is_nan(a)) return a | 0x00400000u;
-    if (f32_is_nan(b)) return b | 0x00400000u;
+    if (f32_is_nan(a) || f32_is_nan(b)) return 0x7FC00000u;
     double scaled_a = std::ldexp(static_cast<double>(u2f(a)), e);
     double sum = scaled_a + static_cast<double>(u2f(b));
     return f64_to_f32_round(sum, rmode);
@@ -332,8 +330,7 @@ uint32_t sf32_fadd_lscale(uint32_t a, uint32_t b, int32_t exp,
 
 uint32_t sf32_fadd_lscale_log(uint32_t a, uint32_t b,
                               NterpRoundMode rmode) noexcept {
-    if (f32_is_nan(a)) return a | 0x00400000u;
-    if (f32_is_nan(b)) return b | 0x00400000u;
+    if (f32_is_nan(a) || f32_is_nan(b)) return 0x7FC00000u;
     uint32_t exp_b = (b >> 23) & 0xFFu;
     uint32_t b_scaled = (exp_b != 0u && exp_b != 255u) ? ((b & 0x807FFFFFu) | 0x3F800000u) : b;
     return f64_to_f32_round(static_cast<double>(u2f(a)) + static_cast<double>(u2f(b_scaled)), rmode);
