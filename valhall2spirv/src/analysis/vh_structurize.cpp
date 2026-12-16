@@ -878,6 +878,9 @@ bool emit_cfg_function_body(SpvModule &mod,
     if (subgroup_lower && subgroup_lower->gl_subgroup_local_id().valid()) {
         regs.set_subgroup_local_id(subgroup_lower->gl_subgroup_local_id());
     }
+    if (opts.stage == VhShaderStage::Compute && mem_lower && mem_lower->local_invoc_idx_var().valid()) {
+        regs.set_compute_local_idx(mem_lower->local_invoc_idx_var());
+    }
     regs.emit_function_vars(opts.debug_symbols);
 
     if (init_gfx_state_here && gfx_lower) {
@@ -1129,7 +1132,16 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     }
 
     if (subgroup_scan.uses_subgroup) {
-        subgroup_lower = std::make_unique<VhSubgroupLower>(mod, subgroup_scan, opts.debug_symbols, opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend);
+        const SpvId comp_lidx = (is_compute && mem_lower) ? mem_lower->local_invoc_idx_var() : SpvId{0u};
+        const uint32_t total_wg = is_compute
+            ? ((opts.workgroup_size[0] ? opts.workgroup_size[0] : 1u) *
+               (opts.workgroup_size[1] ? opts.workgroup_size[1] : 1u) *
+               (opts.workgroup_size[2] ? opts.workgroup_size[2] : 1u))
+            : 0u;
+        subgroup_lower = std::make_unique<VhSubgroupLower>(
+            mod, subgroup_scan, opts.debug_symbols,
+            opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend,
+            comp_lidx, total_wg);
         subgroup_lower->declare_builtins(iface);
     }
 

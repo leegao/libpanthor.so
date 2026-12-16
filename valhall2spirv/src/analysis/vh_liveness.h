@@ -67,6 +67,9 @@ public:
     /** Binds the SubgroupLocalInvocationId Input variable for special FAU 0xE2 (lane_id). */
     void set_subgroup_local_id(SpvId var_id) noexcept { gl_subgroup_local_id_ = var_id; }
 
+    /** Binds the compute LocalInvocationIndex Input variable for architectural 16-lane warp lane_id (LocalInvocationIndex & 15). */
+    void set_compute_local_idx(SpvId var_id) noexcept { gl_compute_local_idx_ = var_id; }
+
     /** Resets intra-block local_val[64] and dirty_mask at the start of a basic block. */
     void begin_block(uint32_t bb_idx) noexcept;
 
@@ -91,6 +94,7 @@ private:
     SpvModule &mod_;
     SpvId in_buf_{0u};
     SpvId gl_subgroup_local_id_{0u};
+    SpvId gl_compute_local_idx_{0u};
     SpvTypeId t_u32_{0u};
     SpvTypeId t_ptr_ssbo_u32_{0u};
     SpvTypeId t_ptr_fn_u32_{0u};

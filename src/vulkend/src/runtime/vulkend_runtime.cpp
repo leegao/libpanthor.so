@@ -1114,8 +1114,10 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
 
     auto pending_ssbos = std::move(batch_.ssbos);
     auto pending_faults = std::move(batch_.fault_checks);
+    auto pending_bda_as = std::move(batch_.bda_as_nrs);
     batch_.ssbos.clear();
     batch_.fault_checks.clear();
+    batch_.bda_as_nrs.clear();
 
     if (vk_.end_cmd_buf(cmd) != VK_SUCCESS) {
         return false;
@@ -1126,6 +1128,9 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
     if (!sub_ok) {
         arena_commit_batch(done_val);
         arena_reclaim_completed(stats);
+        for (uint32_t as_nr : pending_bda_as) {
+            vulkend_mem_bda_clear_as(mem_, as_nr);
+        }
         return false;
     }
 
@@ -1163,6 +1168,9 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
 
     arena_commit_batch(done_val);
     arena_reclaim_completed(stats);
+    for (uint32_t as_nr : pending_bda_as) {
+        vulkend_mem_bda_clear_as(mem_, as_nr);
+    }
     return ok;
 }
 
@@ -1315,6 +1323,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                 break;
                             }
                             if (has_bda_ && salloc.bda != 0) {
+                                if (std::find(batch_.bda_as_nrs.begin(), batch_.bda_as_nrs.end(), job.as_nr) == batch_.bda_as_nrs.end()) {
+                                    batch_.bda_as_nrs.push_back(job.as_nr);
+                                }
                                 vulkend_mem_bda_register(mem_, job.as_nr, buf.address,
                                                          static_cast<size_t>(buf.size_bytes),
                                                          salloc.bda,
@@ -1519,6 +1530,12 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         VkDeviceMemory mem = VK_NULL_HANDLE;
     };
     std::vector<ImportedHostBuf> imported_bufs;
+    auto record_bda_as = [&](uint32_t as_nr) {
+        if (std::find(batch_.bda_as_nrs.begin(), batch_.bda_as_nrs.end(), as_nr) == batch_.bda_as_nrs.end()) {
+            batch_.bda_as_nrs.push_back(as_nr);
+        }
+    };
+    record_bda_as(job.as_nr);
     auto destroy_imported = [&]() {
         for (auto &ib : imported_bufs) {
             if (ib.buf != VK_NULL_HANDLE) vk_.destroy_buffer(device_, ib.buf, nullptr);

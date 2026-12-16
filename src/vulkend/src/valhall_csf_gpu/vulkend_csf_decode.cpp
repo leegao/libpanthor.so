@@ -67,6 +67,7 @@ bool scan_valhall_shader_binary(struct vulkend_mem *mem,
     size_t cap = max_scan_bytes ? max_scan_bytes : (64u * 1024u);
     size_t max_insns = cap / 8u;
     size_t max_target_idx = 0;
+    bool seen_end = false;
 
     for (size_t idx = 0; idx < max_insns; ++idx) {
         uint64_t insn = 0;
@@ -77,12 +78,17 @@ bool scan_valhall_shader_binary(struct vulkend_mem *mem,
             return false;
         }
 
+
         const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&insn);
         out_code->insert(out_code->end(), bytes, bytes + sizeof(insn));
 
         uint32_t flow = static_cast<uint32_t>((insn >> 59) & 0xFu);
-        /* Detect Valhall BRANCH / BRANCHZ forward relative offsets (v9..v14:
+        if (flow == kValhallFlowEnd) {
+            seen_end = true;
+        }
+        /* Detect Valhall BRANCH / BRANCHZ relative offsets (v9..v14:
          * mask 0x01ffc00000000000 == value 0x001fc00000000000, signed 27-bit imm in [34:8]). */
+        bool is_uncond_back_branch = false;
         if ((insn & 0x01ffc00000000000ULL) == 0x001fc00000000000ULL) {
             int32_t rel_words = static_cast<int32_t>((insn >> 8) & 0x07FFFFFFu);
             if (rel_words & 0x04000000) {
@@ -93,10 +99,13 @@ bool scan_valhall_shader_binary(struct vulkend_mem *mem,
                 if (target < max_insns && target > max_target_idx) {
                     max_target_idx = target;
                 }
+            } else if (rel_words < 0 && (insn & 0xFFu) == 0xC0u) {
+                /* Unconditional loop back-edge (BRANCHZ #0, neg_offset). */
+                is_uncond_back_branch = true;
             }
         }
 
-        if (flow == kValhallFlowEnd && idx >= max_target_idx) {
+        if ((flow == kValhallFlowEnd || (seen_end && is_uncond_back_branch)) && idx >= max_target_idx) {
             return true;
         }
     }

@@ -613,6 +613,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         if (ts_pool != VK_NULL_HANDLE && vk_.destroy_query_pool) {
             vk_.destroy_query_pool(device_, ts_pool, nullptr);
         }
+        vulkend_mem_bda_clear_as(mem_, pass->as_nr);
         for (VkSampler s : samplers_to_destroy) {
             if (s != VK_NULL_HANDLE) vk_.destroy_sampler(device_, s, nullptr);
         }

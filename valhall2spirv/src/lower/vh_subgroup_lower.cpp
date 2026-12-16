@@ -67,8 +67,13 @@ bool vh_is_supported_subgroup(const VhInsn &insn) noexcept {
 VhSubgroupLower::VhSubgroupLower(SpvModule &mod,
                                  const VhSubgroupScanResult &scan,
                                  bool debug_symbols,
-                                 bool is_fragment_stage)
-    : mod_(mod), scan_(scan), debug_symbols_(debug_symbols), is_fragment_stage_(is_fragment_stage) {}
+                                 bool is_fragment_stage,
+                                 SpvId compute_local_idx,
+                                 uint32_t total_wg_threads)
+    : mod_(mod), scan_(scan), debug_symbols_(debug_symbols),
+      is_fragment_stage_(is_fragment_stage),
+      gl_compute_local_idx_(compute_local_idx),
+      total_wg_threads_(total_wg_threads) {}
 
 void VhSubgroupLower::declare_builtins(std::vector<SpvId> &out_interface) {
     if (!scan_.uses_subgroup) return;
@@ -123,7 +128,25 @@ bool VhSubgroupLower::lower_wmask(VhLowerCtx &ctx, const VhInsn &insn) {
 
     const uint8_t sg_enc = static_cast<uint8_t>((insn.raw >> 36) & 0xFu);
     const uint32_t sg_size = 2u << (sg_enc & 3u);
-    if (sg_size < 32u) {
+    const bool is_const_true = (insn.num_srcs == 0u || insn.src[0] == 0xFFu || insn.src[0] == 0xC1u);
+    if (!is_fragment_stage_ && gl_compute_local_idx_.valid() && total_wg_threads_ > 0u && is_const_true) {
+        /* Emulate Valhall's architectural 16-lane linear LocalInvocationIndex warp mask so
+         * non-power-of-two LocalSize workgroups match Mali hardware on 4/8-wide host subgroups. */
+        const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
+        const SpvId warp_base = mod_.emit_bitwise_and(t_u32, lidx, mod_.const_u32(~(sg_size - 1u)));
+        const SpvId rem = mod_.emit_i_sub(t_u32, mod_.const_u32(total_wg_threads_), warp_base);
+        const SpvId less = mod_.emit_u_less_than(t_bool, rem, mod_.const_u32(sg_size));
+        const SpvId active_lanes = mod_.emit_select(t_u32, less, rem, mod_.const_u32(sg_size));
+        if (sg_size >= 32u) {
+            const SpvId is_full = mod_.emit_u_greater_than_equal(t_bool, active_lanes, mod_.const_u32(32u));
+            const SpvId partial = mod_.emit_i_sub(
+                t_u32, mod_.emit_shift_left_logical(t_u32, mod_.const_u32(1u), active_lanes), mod_.const_u32(1u));
+            ballot = mod_.emit_select(t_u32, is_full, mod_.const_u32(0xFFFFFFFFu), partial);
+        } else {
+            ballot = mod_.emit_i_sub(
+                t_u32, mod_.emit_shift_left_logical(t_u32, mod_.const_u32(1u), active_lanes), mod_.const_u32(1u));
+        }
+    } else if (sg_size < 32u) {
         const SpvId lid = load_subgroup_local_id();
         const SpvId sg_base = mod_.emit_bitwise_and(t_u32, lid, mod_.const_u32(~(sg_size - 1u)));
         const SpvId shifted = mod_.emit_shift_right_logical(t_u32, ballot, sg_base);

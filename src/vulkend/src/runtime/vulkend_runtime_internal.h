@@ -280,6 +280,7 @@ struct AsyncBatchState {
     uint32_t kick_count = 0;
     std::vector<BatchedSsbo> ssbos;
     std::vector<BatchedFaultCheck> fault_checks;
+    std::vector<uint32_t> bda_as_nrs;
 };
 
 class VulkanRuntime {

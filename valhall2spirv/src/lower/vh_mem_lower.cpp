@@ -858,6 +858,8 @@ bool VhMemLower::lower_load(VhLowerCtx &ctx, const VhInsn &insn,
         mod_.emit_label_id(lbl_local);
         const SpvId off32 = mod_.emit_u_convert(t_u32_, guest_va);
         const SpvId base_w = mod_.emit_shift_right_logical(t_u32_, off32, mod_.const_u32(2u));
+        SpvId local_vals[4] = {mod_.const_u32(0u), mod_.const_u32(0u),
+                               mod_.const_u32(0u), mod_.const_u32(0u)};
         for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
             const SpvId w_idx = (r == 0u) ? base_w : mod_.emit_i_add(t_u32_, base_w, mod_.const_u32(r));
             SpvId w = mod_.const_u32(0u);
@@ -870,16 +872,26 @@ bool VhMemLower::lower_load(VhLowerCtx &ctx, const VhInsn &insn,
             } else {
                 w = emit_array_load_u32(tls_priv_arr_, spv::StorageClass::Private, tls_words_, w_idx);
             }
-            ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), w);
+            local_vals[r] = w;
         }
         mod_.emit_branch(lbl_done.as_id());
 
         mod_.emit_label_id(lbl_bda);
-        emit_bda_load_at_guest_va(ctx, guest_va, sr_reg, xfer_bytes, sign_ext, pc_index);
+        SpvId bda_vals[4] = {mod_.const_u32(0u), mod_.const_u32(0u),
+                             mod_.const_u32(0u), mod_.const_u32(0u)};
+        SpvLabelId bda_merge_lbl = lbl_bda;
+        emit_bda_load_at_guest_va(ctx, guest_va, sr_reg, xfer_bytes, sign_ext, pc_index,
+                                  bda_vals, &bda_merge_lbl);
         mod_.emit_branch(lbl_done.as_id());
 
         mod_.emit_label_id(lbl_done);
         for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
+            const SpvPairIdId phi_ops[2] = {
+                {local_vals[r], lbl_local.as_id()},
+                {bda_vals[r], bda_merge_lbl.as_id()},
+            };
+            const SpvId merged = mod_.emit_phi(t_u32_, phi_ops);
+            ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), merged);
             invalidate_reg(static_cast<uint8_t>(sr_reg + r));
         }
         return true;
@@ -984,7 +996,9 @@ bool VhMemLower::lower_ld_pka(VhLowerCtx &ctx, const VhInsn &insn,
 }
 
 bool VhMemLower::emit_bda_load_at_guest_va(VhLowerCtx &ctx, SpvId guest_va, uint8_t sr_reg,
-                                           uint32_t xfer_bytes, bool sign_ext, uint32_t pc_index) {
+                                           uint32_t xfer_bytes, bool sign_ext, uint32_t pc_index,
+                                           SpvId *out_merged_words,
+                                           SpvLabelId *out_merge_lbl) {
     const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
     const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
@@ -1045,6 +1059,7 @@ bool VhMemLower::emit_bda_load_at_guest_va(VhLowerCtx &ctx, SpvId guest_va, uint
     mod_.emit_branch(lbl_merge.as_id());
 
     mod_.emit_label_id(lbl_merge);
+    if (out_merge_lbl) *out_merge_lbl = lbl_merge;
     const SpvId c0 = mod_.const_u32(0u);
     for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
         const SpvPairIdId phi_ops[2] = {
@@ -1052,8 +1067,12 @@ bool VhMemLower::emit_bda_load_at_guest_va(VhLowerCtx &ctx, SpvId guest_va, uint
             {c0, lbl_unmapped.as_id()},
         };
         const SpvId merged = mod_.emit_phi(t_u32_, phi_ops);
-        ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), merged);
-        invalidate_reg(static_cast<uint8_t>(sr_reg + r));
+        if (out_merged_words) {
+            out_merged_words[r] = merged;
+        } else {
+            ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), merged);
+            invalidate_reg(static_cast<uint8_t>(sr_reg + r));
+        }
     }
     return true;
 }

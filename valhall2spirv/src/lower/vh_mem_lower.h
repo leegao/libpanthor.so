@@ -146,7 +146,9 @@ private:
     SpvId call_bda_translate(SpvId guest_va_u64, uint32_t pc_bytes, uint32_t fault_access);
     SpvId emit_srt_dir_ea(SpvId byte_off_u32, SpvId pkt_u32);
     bool emit_bda_load_at_guest_va(VhLowerCtx &ctx, SpvId guest_va, uint8_t sr_reg,
-                                   uint32_t xfer_bytes, bool sign_ext, uint32_t pc_index);
+                                   uint32_t xfer_bytes, bool sign_ext, uint32_t pc_index,
+                                   SpvId *out_merged_words = nullptr,
+                                   SpvLabelId *out_merge_lbl = nullptr);
 
     bool lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn);
     bool lower_lea_pka(VhLowerCtx &ctx, const VhInsn &insn);

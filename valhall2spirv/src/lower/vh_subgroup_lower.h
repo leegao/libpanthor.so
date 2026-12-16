@@ -26,7 +26,7 @@ bool vh_is_supported_subgroup(const VhInsn &insn) noexcept;
  */
 class VhSubgroupLower {
 public:
-    VhSubgroupLower(SpvModule &mod, const VhSubgroupScanResult &scan, bool debug_symbols, bool is_fragment_stage = false);
+    VhSubgroupLower(SpvModule &mod, const VhSubgroupScanResult &scan, bool debug_symbols, bool is_fragment_stage = false, SpvId compute_local_idx = SpvId{0u}, uint32_t total_wg_threads = 0u);
 
     /** Declares `SubgroupLocalInvocationId` Input built-in and appends it to `out_interface`. */
     void declare_builtins(std::vector<SpvId> &out_interface);
@@ -47,6 +47,8 @@ private:
     bool debug_symbols_ = false;
     bool is_fragment_stage_ = false;
     SpvId gl_subgroup_local_id_{0u};
+    SpvId gl_compute_local_idx_{0u};
+    uint32_t total_wg_threads_ = 0u;
 };
 
 }  // namespace v2s
