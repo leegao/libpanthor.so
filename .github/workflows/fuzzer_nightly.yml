@@ -22,13 +22,17 @@ permissions:
   contents: read
 
 jobs:
-  fuzzer-asan-sancov-soak:
+  fuzzer-soak:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        asan: [true, false]
     env:
+      # VK_ICD_FILENAMES is detected below (Mesa renamed lvp_icd.x86_64.json -> lvp_icd.json)
       ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1:abort_on_error=1:symbolize=1'
       UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
-      # VK_ICD_FILENAMES is detected below (Mesa renamed lvp_icd.x86_64.json -> lvp_icd.json)
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -113,7 +117,7 @@ jobs:
           done
           echo "Kernel upstream sources verified"
 
-      - name: Configure and build with ASan + UBSan + SanCov on valhall2spirv
+      - name: Configure and build (${{ matrix.asan == 'true' && 'ASan+UBSan+SanCov' || 'plain' }})
         run: |
           KERNEL_EMUS=OFF
           EXTRA_TARGETS=""
@@ -123,40 +127,51 @@ jobs:
             KERNEL_EMUS=ON
             EXTRA_TARGETS="panthor_emu mali_kbase_emu"
           fi
-          cmake -S . -B build-asan -G Ninja \
+          BUILD_DIR="build-${{ matrix.asan == 'true' && 'asan' || 'plain' }}"
+          ASAN_FLAG="OFF"
+          SANCOV_FLAG="OFF"
+          if [ "${{ matrix.asan }}" = "true" ]; then
+            ASAN_FLAG="ON"
+            SANCOV_FLAG="ON"
+          fi
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPANTHOR_BUILD_KERNEL_EMUS="${KERNEL_EMUS}" \
-            -DPANTHOR_FUZZER_ASAN=ON \
-            -DPANTHOR_FUZZER_SANCOV=ON
-          cmake --build build-asan -j$(nproc) --target \
+            -DPANTHOR_FUZZER_ASAN="${ASAN_FLAG}" \
+            -DPANTHOR_FUZZER_SANCOV="${SANCOV_FLAG}"
+          cmake --build "$BUILD_DIR" -j$(nproc) --target \
             panthor_fuzzer test_panthor_fuzzer_smoke \
             spv_compute_harness spv_graphics_harness \
             ${EXTRA_TARGETS}
 
       - name: Verify kernel emulator was built
         run: |
-          if [ ! -f build-asan/libpanthor_emu.so ]; then
-            echo "ERROR: build-asan/libpanthor_emu.so not built; KERNEL_EMUS may have been OFF" >&2
+          BUILD_DIR="build-${{ matrix.asan == 'true' && 'asan' || 'plain' }}"
+          if [ ! -f "$BUILD_DIR/libpanthor_emu.so" ]; then
+            echo "ERROR: $BUILD_DIR/libpanthor_emu.so not built; KERNEL_EMUS may have been OFF" >&2
             exit 1
           fi
-          echo "Kernel emulator verified: build-asan/libpanthor_emu.so present"
+          echo "Kernel emulator verified: $BUILD_DIR/libpanthor_emu.so present"
 
-      - name: Verify ASan/UBSan + SanCov smoke tests
+      - name: Run smoke test (${{ matrix.asan == 'true' && 'ASan+UBSan' || 'plain' }})
         run: |
-          ./build-asan/tools/fuzzer/test_panthor_fuzzer_smoke || true
+          BUILD_DIR="build-${{ matrix.asan == 'true' && 'asan' || 'plain' }}"
+          "$BUILD_DIR/tools/fuzzer/test_panthor_fuzzer_smoke" || true
 
-      - name: Run Lane A ISA synthesis soak (Profiles A1-A5)
+      - name: Run Lane A ISA synthesis soak (Profiles A1-A5) (${{ matrix.asan == 'true' && 'ASan+UBSan' || 'plain' }})
         run: |
-          mkdir -p fuzzer_soak_out/lane_a
-          ./build-asan/tools/fuzzer/panthor_fuzzer \
+          BUILD_DIR="build-${{ matrix.asan == 'true' && 'asan' || 'plain' }}"
+          mkdir -p fuzzer_soak_out/lane_a-${{ matrix.asan == 'true' && 'asan' || 'plain' }}
+          "$BUILD_DIR/tools/fuzzer/panthor_fuzzer" \
             --mode=isa --profile=all --workers=4 \
             --cases="${{ inputs.lane_a_cases || '5000' }}" \
-            --out-dir=fuzzer_soak_out/lane_a \
-            --json-report=fuzzer_soak_out/lane_a/summary.json || true
+            --out-dir="fuzzer_soak_out/lane_a-${{ matrix.asan == 'true' && 'asan' || 'plain' }}" \
+            --json-report="fuzzer_soak_out/lane_a-${{ matrix.asan == 'true' && 'asan' || 'plain' }}/summary.json" || true
 
-      - name: Harvest corpus and generate coverage report
+      - name: Harvest corpus and generate coverage report (ASan+UBSan only)
+        if: matrix.asan == 'true'
         run: |
           mkdir -p fuzzer_soak_out/tap_panvk fuzzer_soak_out/templates_spv fuzzer_soak_out/coverage
           TAP_ARGS=""
@@ -181,7 +196,8 @@ jobs:
             --md-out=fuzzer_soak_out/coverage/corpus_coverage.md \
             --html-out=fuzzer_soak_out/coverage/corpus_coverage.html
 
-      - name: Run Lane B coverage-guided corpus mutation soak
+      - name: Run Lane B coverage-guided corpus mutation soak (ASan+UBSan only)
+        if: matrix.asan == 'true'
         run: |
           mkdir -p fuzzer_soak_out/lane_b
           ./build-asan/tools/fuzzer/panthor_fuzzer \
@@ -191,7 +207,8 @@ jobs:
             --out-dir=fuzzer_soak_out/lane_b \
             --json-report=fuzzer_soak_out/lane_b/summary.json || true
 
-      - name: Run Lane C SPIR-V E2E differential soak (compute + graphics --ubo-tex)
+      - name: Run Lane C SPIR-V E2E differential soak (compute + graphics --ubo-tex) (ASan+UBSan only)
+        if: matrix.asan == 'true'
         run: |
           if [ ! -f build-asan/libpanthor_emu.so ] || [ ! -d third_party/prebuilts/vulkan_panfrost ]; then
             echo "Prebuilt guest ICDs/kernel emulators not present; skipping Lane C live E2E soak."
@@ -213,6 +230,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: panthor-fuzzer-nightly-soak
+          name: panthor-fuzzer-nightly-soak-${{ matrix.asan == 'true' && 'asan' || 'plain' }}
           path: fuzzer_soak_out/
           retention-days: 14
