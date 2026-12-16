@@ -86,6 +86,20 @@ jobs:
           done
           echo "Prebuilts verified: spirv-tools + vulkan_panfrost present"
 
+      - name: Verify kernel upstream sources are present
+        run: |
+          for f in \
+            panthor_ko/upstream/lib/rbtree.c \
+            panthor_ko/upstream/lib/xarray.c \
+            mali_kbase_ko/AX504X08X-r54p3/upstream/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: kernel upstream source missing: $f" >&2
+              echo "setup_prebuilts.py may not have extracted it from the predownloaded archives." >&2
+              exit 1
+            fi
+          done
+          echo "Kernel upstream sources verified"
+
       - name: Configure and build with ASan + UBSan + SanCov on valhall2spirv
         run: |
           KERNEL_EMUS=OFF
@@ -107,6 +121,14 @@ jobs:
             panthor_fuzzer test_panthor_fuzzer_smoke \
             spv_compute_harness spv_graphics_harness \
             ${EXTRA_TARGETS}
+
+      - name: Verify kernel emulator was built
+        run: |
+          if [ ! -f build-asan/libpanthor_emu.so ]; then
+            echo "ERROR: build-asan/libpanthor_emu.so not built; KERNEL_EMUS may have been OFF" >&2
+            exit 1
+          fi
+          echo "Kernel emulator verified: build-asan/libpanthor_emu.so present"
 
       - name: Verify ASan/UBSan + SanCov smoke tests
         run: |
