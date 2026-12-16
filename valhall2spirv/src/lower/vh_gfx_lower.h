@@ -23,12 +23,14 @@ struct VhGfxScanResult {
     uint32_t var_in_loc_mask = 0u;    // Fragment Input Locations 0..15 read by LD_VAR* or VAR_TEX*
     uint32_t var_in_flat_mask = 0u;   // Subset of var_in_loc_mask with Flat interpolation
     bool uses_frag_coord = false;
+    bool uses_front_facing = false;
     bool uses_frag_depth = false;
     bool uses_discard = false;
     bool uses_atest = false;
     bool uses_blend_op = false;
     bool uses_ld_tile = false;
     bool uses_st_cvt = false;
+    bool writes_point_size = false;
 };
 
 /**
@@ -77,6 +79,18 @@ public:
     /** Loads `VertexIndex` (u32) and `InstanceIndex` (u32) for Vertex stage preloading. */
     void emit_vertex_builtin_preloads(SpvId &out_vertex_index_u32, SpvId &out_instance_index_u32);
 
+    /** Returns true if `gl_FragCoord` input built-in was declared for this fragment shader. */
+    bool has_frag_coord() const noexcept { return gl_frag_coord_in_.valid(); }
+
+    /** Computes Mali Valhall fragment `r59` preload: `((uint(gl_FragCoord.y) & 0xFFFF) << 16) | (uint(gl_FragCoord.x) & 0xFFFF)`. */
+    SpvId emit_frag_pos_xy_u32();
+
+    /** Returns true if `gl_FrontFacing` input built-in was declared for this fragment shader. */
+    bool has_front_facing() const noexcept { return gl_front_facing_in_.valid(); }
+
+    /** Computes Mali Valhall fragment `r61` preload: `gl_FrontFacing ? 1u : 0u`. */
+    SpvId emit_frag_front_facing_u32();
+
     /** Sets whether `ST_CVT` is currently lowering the IDVS varying shader (`secondary_code`). */
     void set_in_varying_pass(bool v) noexcept { in_varying_pass_ = v; }
 
@@ -122,6 +136,7 @@ private:
     SpvId decode_tile_rt_u32(VhLowerCtx &ctx, const VhInsn &insn);
     SpvId load_subpass_input_v4f32(uint32_t rt);
     void store_gl_position(SpvId v4f32);
+    void store_gl_point_size(SpvId f32_val);
 
     SpvModule &mod_;
     VhShaderStage stage_;
@@ -142,6 +157,7 @@ private:
 
     // Fragment stage interface
     SpvId gl_frag_coord_in_{0u};
+    SpvId gl_front_facing_in_{0u};
     SpvId gl_frag_depth_out_{0u};
     std::array<SpvId, kMaxLocations> var_in_vars_;
     std::array<SpvId, kMaxColorRts> color_out_vars_;

@@ -1301,11 +1301,25 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 span += 4096u;
             }
             if (span == 0) continue;
+            bool already_staged = false;
+            for (const auto &sb : staged_fs_bufs) {
+                if (base_page >= (sb.guest_va & ~0xFFFULL) &&
+                    base_page < sb.guest_va + sb.size_bytes) {
+                    already_staged = true;
+                    break;
+                }
+            }
+            if (already_staged) continue;
+            const bool f_writable = (fpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u;
+            const uint32_t f_perms = f_writable ? (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE) : VULKEND_ACCESS_READ;
             ArenaAllocation palloc{};
             if (arena_alloc(span, 64u, &palloc, stats) && palloc.bda != 0) {
                 if (vulkend_mem_read(mem_, pass->as_nr, base_page, palloc.cpu_ptr, span, VULKEND_ACCESS_READ).ok) {
                     vulkend_mem_bda_register(mem_, pass->as_nr, base_page, span,
-                                             palloc.bda, VULKEND_ACCESS_READ);
+                                             palloc.bda, f_perms);
+                    if (f_writable) {
+                        staged_fs_bufs.push_back({base_page, span, palloc.cpu_ptr});
+                    }
                 }
             }
         }

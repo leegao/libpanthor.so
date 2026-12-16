@@ -41,14 +41,25 @@ void scan_cfg_gfx(const VhCfg &cfg,
                 res.attr_in_loc_mask |= (1u << (idx & 0xFu));
             } else if (rule.op == VH_LOP_ST_CVT) {
                 res.uses_st_cvt = true;
-                if (stage == VhShaderStage::Vertex && is_secondary) {
+                if (stage == VhShaderStage::Vertex) {
                     const uint32_t byte_off = static_cast<uint32_t>((insn.raw >> 8) & 0xFFu);
-                    const uint32_t loc = ((byte_off & 15u) != 0u) ? (8u + ((byte_off / 16u) & 7u))
-                                                                  : ((byte_off / 16u) & 7u);
-                    res.var_out_loc_mask |= (1u << loc);
+                    if (is_secondary) {
+                        const uint32_t loc = ((byte_off & 15u) != 0u) ? (8u + ((byte_off / 16u) & 7u))
+                                                                      : ((byte_off / 16u) & 7u);
+                        res.var_out_loc_mask |= (1u << loc);
+                    } else if (byte_off == 16u || byte_off == 64u) {
+                        res.writes_point_size = true;
+                    }
                 }
             }
             continue;
+        }
+        for (uint8_t si = 0u; si < insn.num_srcs && si < 4u; ++si) {
+            if (insn.src[si] < 0x80u) {
+                const uint8_t reg = insn.src[si] & 0x3Fu;
+                if (reg == 59u) res.uses_frag_coord = true;
+                if (reg == 61u) res.uses_front_facing = true;
+            }
         }
         if (rule.dispatch == VH_LDISP_CF && rule.op == VH_LOP_DISCARD) {
             res.uses_discard = true;
@@ -145,11 +156,22 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
     const SpvTypeId t_ptr_out_v4f = mod_.type_pointer(spv::StorageClass::Output, t_v4f32);
 
     if (stage_ == VhShaderStage::Vertex) {
-        const SpvTypeId members[1] = {t_v4f32};
-        const SpvTypeId t_per_vert = mod_.type_struct(members, 0x56455254u);
-        mod_.decorate(t_per_vert.as_id(), spv::Decoration::Block);
-        mod_.member_decorate_u32(t_per_vert, 0u, spv::Decoration::BuiltIn,
-                                 static_cast<uint32_t>(spv::BuiltIn::Position));
+        SpvTypeId t_per_vert{0u};
+        if (scan_.writes_point_size) {
+            const SpvTypeId members[2] = {t_v4f32, t_f32};
+            t_per_vert = mod_.type_struct(members, 0x56455255u);
+            mod_.decorate(t_per_vert.as_id(), spv::Decoration::Block);
+            mod_.member_decorate_u32(t_per_vert, 0u, spv::Decoration::BuiltIn,
+                                     static_cast<uint32_t>(spv::BuiltIn::Position));
+            mod_.member_decorate_u32(t_per_vert, 1u, spv::Decoration::BuiltIn,
+                                     static_cast<uint32_t>(spv::BuiltIn::PointSize));
+        } else {
+            const SpvTypeId members[1] = {t_v4f32};
+            t_per_vert = mod_.type_struct(members, 0x56455254u);
+            mod_.decorate(t_per_vert.as_id(), spv::Decoration::Block);
+            mod_.member_decorate_u32(t_per_vert, 0u, spv::Decoration::BuiltIn,
+                                     static_cast<uint32_t>(spv::BuiltIn::Position));
+        }
         const SpvTypeId t_ptr_out_pv = mod_.type_pointer(spv::StorageClass::Output, t_per_vert);
         gl_per_vertex_out_ = mod_.emit_global_variable(t_ptr_out_pv, spv::StorageClass::Output);
         if (debug_symbols_) mod_.debug_name(gl_per_vertex_out_, "gl_PerVertex");
@@ -206,6 +228,14 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
                               static_cast<uint32_t>(spv::BuiltIn::FragCoord));
             if (debug_symbols_) mod_.debug_name(gl_frag_coord_in_, "gl_FragCoord");
             out_interface.push_back(gl_frag_coord_in_);
+        }
+        if (scan_.uses_front_facing) {
+            const SpvTypeId t_ptr_in_bool = mod_.type_pointer(spv::StorageClass::Input, mod_.type_bool());
+            gl_front_facing_in_ = mod_.emit_global_variable(t_ptr_in_bool, spv::StorageClass::Input);
+            mod_.decorate_u32(gl_front_facing_in_, spv::Decoration::BuiltIn,
+                              static_cast<uint32_t>(spv::BuiltIn::FrontFacing));
+            if (debug_symbols_) mod_.debug_name(gl_front_facing_in_, "gl_FrontFacing");
+            out_interface.push_back(gl_front_facing_in_);
         }
         for (uint32_t loc = 0u; loc < kMaxLocations; ++loc) {
             if (((scan_.var_in_loc_mask >> loc) & 1u) == 0u) continue;
@@ -313,6 +343,33 @@ void VhGfxLower::init_function_state() {
     }
 }
 
+SpvId VhGfxLower::emit_frag_pos_xy_u32() {
+    if (!gl_frag_coord_in_.valid()) return mod_.const_u32(0u);
+    const SpvTypeId t_f32 = mod_.type_float(32u);
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
+    const SpvId fc = mod_.emit_load(t_v4f32, gl_frag_coord_in_);
+    const uint32_t c0[1] = {0u};
+    const uint32_t c1[1] = {1u};
+    const SpvId fx = mod_.emit_composite_extract(t_f32, fc, c0);
+    const SpvId fy = mod_.emit_composite_extract(t_f32, fc, c1);
+    const SpvId ux = mod_.emit_convert_f_to_u(t_u32, fx);
+    const SpvId uy = mod_.emit_convert_f_to_u(t_u32, fy);
+    const SpvId mask16 = mod_.const_u32(0xFFFFu);
+    const SpvId lx = mod_.emit_bitwise_and(t_u32, ux, mask16);
+    const SpvId ly = mod_.emit_bitwise_and(t_u32, uy, mask16);
+    const SpvId ly_hi = mod_.emit_shift_left_logical(t_u32, ly, mod_.const_u32(16u));
+    return mod_.emit_bitwise_or(t_u32, lx, ly_hi);
+}
+
+SpvId VhGfxLower::emit_frag_front_facing_u32() {
+    if (!gl_front_facing_in_.valid()) return mod_.const_u32(1u);
+    const SpvTypeId t_bool = mod_.type_bool();
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvId ff = mod_.emit_load(t_bool, gl_front_facing_in_);
+    return mod_.emit_select(t_u32, ff, mod_.const_u32(1u), mod_.const_u32(0u));
+}
+
 void VhGfxLower::emit_vertex_builtin_preloads(SpvId &out_vertex_index_u32,
                                               SpvId &out_instance_index_u32) {
     const SpvTypeId t_i32 = mod_.type_int(32u, true);
@@ -351,6 +408,14 @@ void VhGfxLower::store_gl_position(SpvId v4f32) {
     const SpvId idx0[1] = {mod_.const_i32(0)};
     const SpvId pos_ptr = mod_.emit_access_chain(t_ptr_out_v4f, gl_per_vertex_out_, idx0);
     mod_.emit_store(pos_ptr, v4f32);
+}
+
+void VhGfxLower::store_gl_point_size(SpvId f32_val) {
+    const SpvTypeId t_f32 = mod_.type_float(32u);
+    const SpvTypeId t_ptr_out_f32 = mod_.type_pointer(spv::StorageClass::Output, t_f32);
+    const SpvId idx1[1] = {mod_.const_i32(1)};
+    const SpvId ps_ptr = mod_.emit_access_chain(t_ptr_out_f32, gl_per_vertex_out_, idx1);
+    mod_.emit_store(ps_ptr, f32_val);
 }
 
 bool VhGfxLower::lower_insn(VhLowerCtx &ctx, const VhInsn &insn) {
@@ -435,6 +500,9 @@ bool VhGfxLower::lower_st_cvt(VhLowerCtx &ctx, const VhInsn &insn) {
             if (var_out_vars_[loc].valid()) {
                 mod_.emit_store(var_out_vars_[loc], v4);
             }
+        } else if ((byte_off == 16u || byte_off == 64u) && scan_.writes_point_size) {
+            const SpvTypeId t_f32 = mod_.type_float(32u);
+            store_gl_point_size(mod_.emit_bitcast(t_f32, w[0]));
         } else {
             store_gl_position(v4);
             if (pos_written_var_.valid()) {

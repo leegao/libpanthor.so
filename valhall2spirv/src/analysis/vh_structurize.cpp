@@ -910,8 +910,14 @@ bool emit_cfg_function_body(SpvModule &mod,
         }
         regs.set_builtin_preload(60u, mod.const_u32(0x0000FFFFu));
     } else if (opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend) {
-        /* Mali Valhall fragment entry preloads r60 with the 16-bit sample coverage mask. */
+        /* Mali Valhall fragment entry preloads r59 with (y<<16)|x pixel coords and r60 with 16-bit coverage mask. */
+        if (gfx_lower && gfx_lower->has_frag_coord()) {
+            regs.set_builtin_preload(59u, gfx_lower->emit_frag_pos_xy_u32());
+        }
         regs.set_builtin_preload(60u, mod.const_u32(0x0000FFFFu));
+        if (gfx_lower && gfx_lower->has_front_facing()) {
+            regs.set_builtin_preload(61u, gfx_lower->emit_frag_front_facing_u32());
+        }
     }
 
     if (trip_var.valid() && use_reducible) {

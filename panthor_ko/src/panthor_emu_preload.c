@@ -463,11 +463,45 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 	return g_real.poll_fn(fds, nfds, timeout);
 }
 
+/*
+ * Resolve a real libdrm.so.2 symbol bypassing libpanthor_emu.so's interposition.
+ *
+ * When a host Vulkan ICD (e.g. RADV libvulkan_radeon.so) is loaded via
+ * dlopen(..., RTLD_LOCAL), its DT_NEEDED libdrm.so.2 resides only in that
+ * local symbol scope and is NOT visible to dlsym(RTLD_NEXT, ...). Falling back
+ * to dlopen("libdrm.so.2", RTLD_LAZY | RTLD_LOCAL [| RTLD_NOLOAD]) queries
+ * libdrm's own symbol table directly.
+ */
+static void *g_libdrm_handle = NULL;
+static bool g_libdrm_probed = false;
+
+static void *resolve_real_libdrm_sym(const char *name)
+{
+	void *sym = dlsym(RTLD_NEXT, name);
+	if (sym)
+		return sym;
+	pthread_mutex_lock(&g_synth_mu);
+	if (!g_libdrm_probed) {
+		g_libdrm_probed = true;
+		g_libdrm_handle = dlopen("libdrm.so.2", RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+		if (!g_libdrm_handle)
+			g_libdrm_handle = dlopen("libdrm.so.2", RTLD_LAZY | RTLD_LOCAL);
+	}
+	void *handle = g_libdrm_handle;
+	pthread_mutex_unlock(&g_synth_mu);
+	sym = handle ? dlsym(handle, name) : NULL;
+	if (!sym && (getenv("PANTHOR_EMU_DEBUG") || getenv("VULKEND_DEBUG"))) {
+		fprintf(stderr, "[preload] WARNING: failed to resolve real libdrm symbol '%s' (libdrm_handle=%p)\n",
+			name, handle);
+	}
+	return sym;
+}
+
 /* libdrm discovery & wrapper interposition for Mesa libvulkan_panfrost.so */
 int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices)
 {
 	if (g_host_drm_passthrough_depth > 0) {
-		int (*real_fn)(uint32_t, drmDevicePtr *, int) = dlsym(RTLD_NEXT, "drmGetDevices2");
+		int (*real_fn)(uint32_t, drmDevicePtr *, int) = resolve_real_libdrm_sym("drmGetDevices2");
 		return real_fn ? real_fn(flags, devices, max_devices) : 0;
 	}
 	(void)flags;
@@ -481,7 +515,7 @@ int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
 {
 	(void)flags;
 	if (!panthor_emu_is_panthor_fd(fd)) {
-		int (*real_fn)(int, uint32_t, drmDevicePtr *) = dlsym(RTLD_NEXT, "drmGetDevice2");
+		int (*real_fn)(int, uint32_t, drmDevicePtr *) = resolve_real_libdrm_sym("drmGetDevice2");
 		return real_fn ? real_fn(fd, flags, device) : -ENODEV;
 	}
 	if (!device)
@@ -496,7 +530,7 @@ int drmGetDeviceFromDevId(dev_t dev_id, uint32_t flags, drmDevicePtr *device)
 		*device = alloc_synthetic_panthor_device();
 		return *device ? 0 : -ENOMEM;
 	}
-	int (*real_fn)(dev_t, uint32_t, drmDevicePtr *) = dlsym(RTLD_NEXT, "drmGetDeviceFromDevId");
+	int (*real_fn)(dev_t, uint32_t, drmDevicePtr *) = resolve_real_libdrm_sym("drmGetDeviceFromDevId");
 	return real_fn ? real_fn(dev_id, flags, device) : -ENODEV;
 }
 
@@ -509,7 +543,7 @@ void drmFreeDevice(drmDevicePtr *device)
 		*device = NULL;
 		return;
 	}
-	void (*real_free)(drmDevicePtr *) = dlsym(RTLD_NEXT, "drmFreeDevice");
+	void (*real_free)(drmDevicePtr *) = resolve_real_libdrm_sym("drmFreeDevice");
 	if (real_free)
 		real_free(device);
 }
@@ -523,7 +557,7 @@ void drmFreeDevices(drmDevicePtr devices[], int count)
 drmVersionPtr drmGetVersion(int fd)
 {
 	if (!panthor_emu_is_panthor_fd(fd)) {
-		drmVersionPtr (*real_fn)(int) = dlsym(RTLD_NEXT, "drmGetVersion");
+		drmVersionPtr (*real_fn)(int) = resolve_real_libdrm_sym("drmGetVersion");
 		return real_fn ? real_fn(fd) : NULL;
 	}
 	drmVersionPtr v = (drmVersionPtr)calloc(1, sizeof(*v));
@@ -553,13 +587,23 @@ void drmFreeVersion(drmVersionPtr v)
 		free(v);
 		return;
 	}
-	void (*real_free)(drmVersionPtr) = dlsym(RTLD_NEXT, "drmFreeVersion");
+	void (*real_free)(drmVersionPtr) = resolve_real_libdrm_sym("drmFreeVersion");
 	if (real_free)
 		real_free(v);
 }
 
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
+	if (!panthor_emu_is_panthor_fd(fd)) {
+		int (*real_fn)(int, unsigned long, void *) = resolve_real_libdrm_sym("drmIoctl");
+		if (real_fn)
+			return real_fn(fd, request, arg);
+		int ret;
+		do {
+			ret = ioctl(fd, request, arg);
+		} while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+		return ret;
+	}
 	return ioctl(fd, request, arg);
 }
 

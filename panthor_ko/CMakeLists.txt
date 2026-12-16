@@ -227,3 +227,11 @@ set_tests_properties(
     PROPERTIES
         ENVIRONMENT "PANTHOR_EMU_FW_DIR=${CMAKE_SOURCE_DIR}/firmware"
 )
+
+add_executable(test_v91_preload_rtld_local tests/test_v91_preload_rtld_local.c)
+target_link_libraries(test_v91_preload_rtld_local PRIVATE dl)
+add_dependencies(test_v91_preload_rtld_local panthor_emu)
+add_test(NAME test_v91_preload_rtld_local COMMAND test_v91_preload_rtld_local)
+set_tests_properties(test_v91_preload_rtld_local PROPERTIES
+    ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:panthor_emu>;PANTHOR_EMU_FW_DIR=${CMAKE_SOURCE_DIR}/firmware"
+)

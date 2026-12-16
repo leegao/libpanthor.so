@@ -562,7 +562,7 @@ FuzzCase synth_a2_fp_float16(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu
     fc.compare_mode = transcendental ? CompareMode::FpNanCanon1Ulp : CompareMode::FpExactNanCanon;
 
     static const std::vector<std::string> kExactFpSpecs = {
-        "FADD.f32", "FMUL.f32", "FMA.f32", "FMIN.f32", "FMAX.f32",
+        "FADD.f32", "FMUL.f32", "FMIN.f32", "FMAX.f32",
         "FADD.v2f16", "FMUL.v2f16", "FMA.v2f16", "FMIN.v2f16", "FMAX.v2f16",
         "FCMP.f32", "FCMP.v2f16",
         "FROUND.f32", "FROUND.v2f16",
@@ -571,7 +571,10 @@ FuzzCase synth_a2_fp_float16(uint64_t seed_id, std::mt19937_64 &rng, uint8_t gpu
         "F32_TO_S32", "F32_TO_U32", "S32_TO_F32", "U32_TO_F32",
         "F16_TO_F32", "F32_TO_F16",
     };
+    /* Transcendental SFU approximations plus FMA.f32 (non-FMA3 host Lavapipe
+     * evaluates GLSL.std.450 Fma as unfused fmul+fadd within 1 ULP). */
     static const std::vector<std::string> kTransFpSpecs = {
+        "FMA.f32",
         "FRCP.f32", "FRSQ.f32", "FRCP.f16", "FRSQ.f16",
         "FLOG2.f32", "FEXP2.f32",
     };

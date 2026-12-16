@@ -2920,7 +2920,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             if (d.vertex_count == 0 || d.instance_count == 0) {
                 return reject("zero_vcount", d.vertex_count, d.instance_count);
             }
-            if (!map_mali_topology(d.prim_flags & 0xFu, &topo) || topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) {
+            if (!map_mali_topology(d.prim_flags & 0xFu, &topo)) {
                 return reject("topology", d.prim_flags);
             }
         }
@@ -2942,8 +2942,9 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             const char *nm = kNterpOpMeta[insn.opcode].name;
             if (!nm) return reject("frag_unknown", off);
             /* BLEND sr_cnt==2 (packed 4xf16) is supported on all RT formats via VhGfxLower. */
+            const bool frag_has_bda = (d.frag_srt_va != 0u || d.frag_fau_cnt >= 2u);
             if (std::strncmp(nm, "STORE", 5) == 0 ||
-                std::strncmp(nm, "ATOM", 4) == 0 ||
+                (std::strncmp(nm, "ATOM", 4) == 0 && !frag_has_bda) ||
                 std::strncmp(nm, "ST_PKA", 6) == 0 ||
                 std::strncmp(nm, "LD_ATTR", 7) == 0 ||
                 std::strncmp(nm, "LEA_ATTR", 8) == 0 ||
@@ -2952,7 +2953,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 std::strncmp(nm, "ST_TEX", 6) == 0 ||
                 std::strncmp(nm, "TEX_FETCH", 9) == 0 ||
                 std::strncmp(nm, "TEX_GATHER", 10) == 0 ||
-                (std::strncmp(nm, "LOAD", 4) == 0 && (d.is_fullscreen || d.frag_srt_va == 0))) {
+                (std::strncmp(nm, "LOAD", 4) == 0 && !frag_has_bda)) {
                 return reject(nm, i, 2);
             }
             if (std::strncmp(nm, "LD_VAR_BUF_IMM", 14) == 0) {
@@ -3173,10 +3174,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             /* RUN_FULLSCREEN (0x08): synthesize a clip-space fullscreen triangle paired
              * with a canonical pass-through Valhall VS so Lavapipe rasterizes every pixel
              * inside the scissor rectangle using the guest Valhall fragment shader. */
+            /* Counter-clockwise in Vulkan screen space (+Y down) so gl_FrontFacing is true. */
             out->host_vbs[i] = {
                 -1.0f, -1.0f, 0.0f, 1.0f,
-                 3.0f, -1.0f, 0.0f, 1.0f,
                 -1.0f,  3.0f, 0.0f, 1.0f,
+                 3.0f, -1.0f, 0.0f, 1.0f,
             };
             out->vbinds[i] = vulkend_vertex_binding_t{};
             out->vbinds[i].binding = 0u;
@@ -3358,7 +3360,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 if ((frag_var_mask >> loc) & 1u) active_locs.push_back(loc);
             }
             const uint32_t num_vars = static_cast<uint32_t>(active_locs.size());
-            const uint32_t floats_per_vert = (1u + num_vars) * 4u;
+            const uint32_t has_point_size = (topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ? 1u : 0u;
+            const uint32_t floats_per_vert = (1u + num_vars + has_point_size) * 4u;
             out->host_vbs[i].assign(static_cast<size_t>(total_verts) * floats_per_vert, 0.0f);
             for (uint32_t vi = 0; vi < total_verts; ++vi) {
                 float xyzw[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -3398,6 +3401,20 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                         }
                     }
                 }
+                if (has_point_size) {
+                    float pt_sz = 1.0f;
+                    for (size_t ps_off : {16u, 64u}) {
+                        if (static_cast<size_t>(vi) * kPosStride + ps_off + 2u <= pos_buf.size()) {
+                            uint16_t ps_f16 = 0u;
+                            std::memcpy(&ps_f16, pos_buf.data() + static_cast<size_t>(vi) * kPosStride + ps_off, 2u);
+                            if (ps_f16 != 0u) {
+                                float ps = nterp_f16_to_f32(ps_f16);
+                                if (std::isfinite(ps) && ps > 0.0f) { pt_sz = ps; break; }
+                            }
+                        }
+                    }
+                    dst[(1u + num_vars) * 4u + 0u] = pt_sz;
+                }
             }
 
             out->vbinds[i] = vulkend_vertex_binding_t{};
@@ -3407,8 +3424,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             out->vbinds[i].stride = floats_per_vert * sizeof(float);
             out->vbinds[i].input_rate = VK_VERTEX_INPUT_RATE_VERTEX;
 
-            out->vattrs[i].resize(1u + num_vars);
-            for (uint32_t a = 0u; a < 1u + num_vars; ++a) {
+            out->vattrs[i].resize(1u + num_vars + has_point_size);
+            for (uint32_t a = 0u; a < 1u + num_vars + has_point_size; ++a) {
                 out->vattrs[i][a].location = a;
                 out->vattrs[i][a].binding = 0u;
                 out->vattrs[i][a].format = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -3420,7 +3437,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             p.vertex_attr_count = static_cast<uint32_t>(out->vattrs[i].size());
 
             append_u64(out->vs_codes[i], enc_v11_ld_attr_imm_v4(0u, 0u, 0u));
-            append_u64(out->vs_codes[i], enc_v11_st_cvt_v4(0u, 0u, 15u));
+            append_u64(out->vs_codes[i], enc_v11_st_cvt_v4(0u, 0u, has_point_size ? 0u : 15u));
+            if (has_point_size) {
+                append_u64(out->vs_codes[i], enc_v11_ld_attr_imm_v4(0u, 1u + num_vars, 0u));
+                append_u64(out->vs_codes[i], enc_v11_st_cvt_v4(0u, 16u, 15u));
+            }
             for (uint32_t k = 0u; k < num_vars; ++k) {
                 uint32_t loc = active_locs[k];
                 uint32_t boff = (loc >= 8u) ? ((loc - 8u) * 16u + 8u) : (loc * 16u);
@@ -3482,6 +3503,24 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                          p0.ds.enabled?1:0, p0.ds.depth_test_enable?1:0, p0.ds.depth_write_enable?1:0, (unsigned)p0.ds.depth_compare_op, p0.ds.clear_depth,
                          p0.rts[0].mali_format, (unsigned)p0.rts[0].block_format, p0.rts[0].swizzle, p0.rts[0].write_mask);
             std::fprintf(stderr, "  p0 blend_bytes=%zu mode=%u has_bs=%d vs_bytes=%zu vary_bytes=%zu fs_bytes=%zu\n", p0.rts[0].blend_shader_bytes, draws[0].blends[0].mode, draws[0].blends[0].has_decoded_shader?1:0, p0.vs_code_bytes, p0.vs_secondary_bytes, p0.fs_code_bytes);
+            if (debug_log >= 3) {
+                std::fprintf(stderr, "  p0 fs_srdt=0x%llx fs_fau_cnt=%u:",
+                             (unsigned long long)p0.fs_srdt_va, p0.fs_fau_word_count);
+                for (uint32_t fi = 0; fi < std::min<uint32_t>(p0.fs_fau_word_count, 16u); ++fi) {
+                    std::fprintf(stderr, " [%u]=0x%x", fi, p0.fs_fau_words[fi]);
+                }
+                std::fprintf(stderr, "\n");
+                for (size_t off = 0; off + 8u <= p0.fs_code_bytes; off += 8u) {
+                    uint64_t raw = 0;
+                    std::memcpy(&raw, p0.fs_code + off, 8u);
+                    NterpInsn insn{};
+                    if (nterp_decode(raw, 11u, &insn) == NTERP_FAULT_NONE) {
+                        std::fprintf(stderr, "    fs[%02zu] %-18s raw=0x%016llx dst=%u srcs=(%u,%u,%u) fau_pg=%u\n",
+                                     off / 8u, kNterpOpMeta[insn.opcode].name, (unsigned long long)raw,
+                                     insn.dst, insn.src[0], insn.src[1], insn.src[2], insn.fau_page);
+                    }
+                }
+            }
             if (!out->host_vbs[0].empty()) {
                 for (size_t vi = 0; vi < std::min<size_t>(6, p0.vertex_count); ++vi) {
                     size_t stride_f = out->vbinds[0].stride / 4u;
