@@ -10,7 +10,7 @@ Targets (relative to repo root):
       from predownloaded/vkcts-bookworm-vulkan_headless-Release.zip
   - third_party/prebuilts/spirv-tools/
       from predownloaded/spirv-tools-linux-x86_64.tar.xz
-      (binaries installed under spirv-tools/bin/, where consumers look for them)
+      (binaries installed flat into spirv-tools/, matching the tarball layout)
   - panthor_ko/upstream/
       manifest-driven from panthor_ko/upstream_files.txt + predownloaded/panthor_ko_src.zip
   - mali_kbase_ko/AX504X08X-r54p3/upstream/
@@ -286,18 +286,10 @@ def setup_spirv_tools(
         extract_tar_xz(archive, staging)
         payload = find_payload_root(
             staging,
-            ["bin/spirv-as", "bin/spirv-val", "spirv-as", "spirv-val"],
+            ["spirv-as", "spirv-val"],
         )
-        # The tarball is flat (./spirv-as, ./spirv-val, ...), but consumers
-        # (tools/fuzzer/*, valhall2spirv) look under spirv-tools/bin/.
-        # Normalize flat, bin/, and wrapped layouts to dst/bin/.
-        if (payload / "bin" / "spirv-as").exists() or (payload / "bin" / "spirv-val").exists():
-            bin_src = payload / "bin"
-        else:
-            bin_src = payload
-        install_dir(bin_src, dst / "bin", clean=clean)
-    bin_dst = dst / "bin"
-    for tool in bin_dst.iterdir():
+        install_dir(payload, dst, clean=clean)
+    for tool in dst.iterdir():
         if tool.is_file() and not tool.is_symlink():
             tool.chmod(tool.stat().st_mode | 0o111)
     print(f"[ok]   spirv_tools -> {dst} (from {archive.name})")
