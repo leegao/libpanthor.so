@@ -623,9 +623,9 @@ bool VhGfxLower::lower_blend(VhLowerCtx &ctx, const VhInsn &insn) {
     if (stage_ != VhShaderStage::Fragment && stage_ != VhShaderStage::Blend) {
         return true;
     }
-    const SpvTypeId t_f32 = mod_.type_float(32u);
-    const SpvTypeId t_v2f32 = mod_.type_vector(t_f32, 2u);
-    const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
+    /* Manual IEEE-754 binary16 unpack via emit_f16_bits_to_f32_bits avoids
+     * Mesa 22.3 Lavapipe constant-folding bugs on GLSLstd450::UnpackHalf2x16
+     * (which dropped the high 16-bit lane on immediate 0x3c003c00). */
 
     const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
     const uint32_t rt = static_cast<uint32_t>((insn.raw >> 8) & 0x7u);
@@ -634,18 +634,16 @@ bool VhGfxLower::lower_blend(VhLowerCtx &ctx, const VhInsn &insn) {
 
     SpvId color{0u};
     if (sr_cnt == 2u) {
+        const SpvTypeId t_u32 = mod_.type_int(32u, false);
         const SpvId w0 = (sr_reg + 0u < 64u) ? ctx.regs().read_gpr32(sr_reg + 0u) : mod_.const_u32(0u);
         const SpvId w1 = (sr_reg + 1u < 64u) ? ctx.regs().read_gpr32(sr_reg + 1u) : mod_.const_u32(0u);
-        const SpvId rg = mod_.emit_glsl_ext(t_v2f32, spv::GLSLstd450::UnpackHalf2x16,
-                                            std::array<SpvId, 1>{w0});
-        const SpvId ba = mod_.emit_glsl_ext(t_v2f32, spv::GLSLstd450::UnpackHalf2x16,
-                                            std::array<SpvId, 1>{w1});
-        const uint32_t i0[1] = {0u}, i1[1] = {1u};
-        const SpvId r = mod_.emit_composite_extract(t_f32, rg, i0);
-        const SpvId g = mod_.emit_composite_extract(t_f32, rg, i1);
-        const SpvId b = mod_.emit_composite_extract(t_f32, ba, i0);
-        const SpvId a = mod_.emit_composite_extract(t_f32, ba, i1);
-        color = mod_.emit_composite_construct(t_v4f32, std::array<SpvId, 4>{r, g, b, a});
+        const SpvId mask16 = mod_.const_u32(0xFFFFu);
+        const SpvId sh16 = mod_.const_u32(16u);
+        const SpvId r_u = ctx.emit_f16_bits_to_f32_bits(mod_.emit_bitwise_and(t_u32, w0, mask16));
+        const SpvId g_u = ctx.emit_f16_bits_to_f32_bits(mod_.emit_shift_right_logical(t_u32, w0, sh16));
+        const SpvId b_u = ctx.emit_f16_bits_to_f32_bits(mod_.emit_bitwise_and(t_u32, w1, mask16));
+        const SpvId a_u = ctx.emit_f16_bits_to_f32_bits(mod_.emit_shift_right_logical(t_u32, w1, sh16));
+        color = pack_u32x4_to_v4f32(r_u, g_u, b_u, a_u);
     } else {
         const SpvId w0 = (sr_reg + 0u < 64u) ? ctx.regs().read_gpr32(sr_reg + 0u) : mod_.const_u32(0u);
         const SpvId w1 = (sr_reg + 1u < 64u) ? ctx.regs().read_gpr32(sr_reg + 1u) : mod_.const_u32(0u);

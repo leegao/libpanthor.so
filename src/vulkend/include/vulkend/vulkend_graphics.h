@@ -226,6 +226,10 @@ typedef struct vulkend_graphics_pass {
     bool occlusion_query_precise;      /* VK_QUERY_CONTROL_PRECISE_BIT when supported */
     uint64_t timestamp_begin_va;       /* Non-zero -> writes uint64_t begin GPU timestamp */
     uint64_t timestamp_end_va;         /* Non-zero -> writes uint64_t end GPU timestamp */
+
+    /* Optional fragment-stage Shader Resource Table (SRDT) for BDA/LD_PKA/LEA_PKA reads */
+    uint64_t fs_srdt_va;               /* 0 -> no fragment SRT staging */
+    uint32_t fs_srt_table_count;       /* Number of 16-byte resource table entries (0..64) */
 } vulkend_graphics_pass_t;
 
 struct vulkend_device;

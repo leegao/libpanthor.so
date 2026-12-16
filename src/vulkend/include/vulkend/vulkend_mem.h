@@ -94,6 +94,16 @@ vulkend_mem_status_t vulkend_mem_check_page(struct vulkend_mem *mem,
                                             vulkend_page_info_t *out_info);
 
 /**
+ * Silent LPAE page probe for speculative staging (e.g., FAU pointer discovery).
+ * Returns true iff the 4 KiB page containing `gpu_va` is valid and mapped,
+ * without ever invoking the fault callback on unmapped pages.
+ */
+bool vulkend_mem_probe_page(struct vulkend_mem *mem,
+                            uint32_t as_nr,
+                            uint64_t gpu_va,
+                            vulkend_page_info_t *out_info);
+
+/**
  * Updates/populates a CPU-accessible 2-level Guest-VA-to-Host-BDA radix table
  * entry for `[guest_va, guest_va + size)` pointing at `host_bda` with `perm_flags`.
  * Used by the runtime to map guest BDA buffers into Vulkan PhysicalStorageBuffer64
@@ -130,7 +140,10 @@ void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr);
 #define VULKEND_BDA_HASH_SLOTS 4096U
 #define VULKEND_SRT_DIR_OFFSET VULKEND_BDA_HASH_SLOTS
 #define VULKEND_SRT_DIR_SLOTS 64U
-#define VULKEND_BDA_TOTAL_SLOTS (VULKEND_BDA_HASH_SLOTS + VULKEND_SRT_DIR_SLOTS)
+#define VULKEND_TEX_DIR_OFFSET (VULKEND_SRT_DIR_OFFSET + VULKEND_SRT_DIR_SLOTS)
+#define VULKEND_TEX_DIR_MAX_ENTRIES 32u
+#define VULKEND_TEX_DIR_SLOTS  (VULKEND_TEX_DIR_MAX_ENTRIES * 2u)
+#define VULKEND_BDA_TOTAL_SLOTS (VULKEND_BDA_HASH_SLOTS + VULKEND_SRT_DIR_SLOTS + VULKEND_TEX_DIR_SLOTS)
 #define VULKEND_BDA_HASH_MULT  0x9E3779B97F4A7C15ULL
 
 typedef struct vulkend_bda_hash_slot {

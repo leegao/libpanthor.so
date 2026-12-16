@@ -139,6 +139,33 @@ vulkend_mem_status_t vulkend_mem_check_page(struct vulkend_mem *mem,
     return st;
 }
 
+bool vulkend_mem_probe_page(struct vulkend_mem *mem,
+                            uint32_t as_nr,
+                            uint64_t gpu_va,
+                            vulkend_page_info_t *out_info) {
+    if (!mem || !mem->ops.lookup_page) return false;
+    const uint64_t vpn = gpu_va >> 12;
+    VulkendTlbEntry &te = g_vulkend_tlb[vpn & kTlbMask];
+    vulkend_page_info_t page{};
+    if (te.mem_id == mem->mem_id && te.vpn == vpn && te.as_nr == as_nr &&
+        te.page.valid && te.page.host_ptr) {
+        page = te.page;
+    } else {
+        bool found = mem->ops.lookup_page(mem->ops_ctx, as_nr, vpn, &page);
+        if (!found || !page.valid || !page.host_ptr) {
+            return false;
+        }
+        te.mem_id = mem->mem_id;
+        te.vpn = vpn;
+        te.as_nr = as_nr;
+        te.page = page;
+    }
+    if (out_info) {
+        *out_info = page;
+    }
+    return true;
+}
+
 vulkend_mem_status_t vulkend_mem_read(struct vulkend_mem *mem,
                                       uint32_t as_nr,
                                       uint64_t gpu_va,

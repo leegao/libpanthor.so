@@ -298,6 +298,7 @@ struct QueuedGfxDraw {
     std::vector<uint8_t> frag_code;
 
     uint64_t pos_srt_va = 0, vary_srt_va = 0, frag_srt_va = 0;
+    uint32_t frag_srt_count = 0;
     uint32_t pos_fau[256] = {}, vary_fau[256] = {}, frag_fau[256] = {};
     uint32_t pos_fau_cnt = 0, vary_fau_cnt = 0, frag_fau_cnt = 0;
     uint64_t pos_tls = 0, pos_wls = 0;
@@ -1589,7 +1590,7 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
 
     draw.pos_srt_va = reg64(st, 0u) & ~0x3FULL;
     draw.vary_srt_va = reg64(st, vary_srt_sel ? 2u : 0u) & ~0x3FULL;
-    draw.frag_srt_va = reg64(st, frag_srt_sel ? 4u : 0u) & ~0x3FULL;
+    { uint64_t raw_fsrt = reg64(st, frag_srt_sel ? 4u : 0u); draw.frag_srt_va = raw_fsrt & ~0x3FULL; draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
 
     read_fau_words(mem, reg64(st, 8u), draw.pos_fau, &draw.pos_fau_cnt);
     read_fau_words(mem, reg64(st, vary_fau_sel ? 10u : 8u), draw.vary_fau, &draw.vary_fau_cnt);
@@ -1686,8 +1687,7 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
     draw.tiler_va = tiler_va;
     draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, reg64(st, 20u));
     scan_gfx_shader(mem, draw.frag_shader_va, draw.frag_code);
-    draw.frag_srt_va = reg64(st, 4u) & ~0x3FULL;
-    if (draw.frag_srt_va == 0) draw.frag_srt_va = reg64(st, 0u) & ~0x3FULL;
+    { uint64_t raw_fsrt = reg64(st, 4u); if ((raw_fsrt & ~0x3FULL) == 0) raw_fsrt = reg64(st, 0u); draw.frag_srt_va = raw_fsrt & ~0x3FULL; draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
     read_fau_words(mem, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
     read_tsd_ptrs(mem, reg64(st, 28u) ? reg64(st, 28u) : reg64(st, 24u), &draw.frag_tls, &draw.frag_wls);
 
@@ -2054,7 +2054,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         if (fd.frag_shader_va == 0) return;
         scan_gfx_shader(mem, fd.frag_shader_va, fd.frag_code);
         if (fd.frag_code.empty()) return;
-        fd.frag_srt_va = (((static_cast<uint64_t>(d[25]) << 32) | d[24]) & 0x0000FFFFFFFFFFFFULL) & ~0x3FULL;
+        { uint64_t raw_fsrt = ((static_cast<uint64_t>(d[25]) << 32) | d[24]) & 0x0000FFFFFFFFFFFFULL; fd.frag_srt_va = raw_fsrt & ~0x3FULL; fd.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
         uint64_t raw_fau = (static_cast<uint64_t>(d[31]) << 32) | d[30];
         read_fau_words(mem, raw_fau, fd.frag_fau, &fd.frag_fau_cnt);
         uint64_t tsd_va = ((static_cast<uint64_t>(d[29]) << 32) | d[28]) & 0x0000FFFFFFFFFFFFULL;
@@ -2819,27 +2819,18 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
             const char *nm = kNterpOpMeta[insn.opcode].name;
             if (!nm) return reject("frag_unknown", off);
-            if (std::strcmp(nm, "BLEND") == 0 && (((raw >> 33) & 7u) == 2u)) {
-                const uint32_t brt = static_cast<uint32_t>((raw >> 8) & 0x7u);
-                const bool rt_is_fp16 = (brt < rt_count && base_rts[brt].mali_format == 223u);
-                if (!rt_is_fp16) {
-                    return reject("blend_f16", i, off);
-                }
-            }
-            if (std::strncmp(nm, "LOAD", 4) == 0 ||
-                std::strncmp(nm, "STORE", 5) == 0 ||
+            /* BLEND sr_cnt==2 (packed 4xf16) is supported on all RT formats via VhGfxLower. */
+            if (std::strncmp(nm, "STORE", 5) == 0 ||
                 std::strncmp(nm, "ATOM", 4) == 0 ||
-                std::strncmp(nm, "LD_BUFFER", 9) == 0 ||
-                std::strncmp(nm, "LD_PKA", 6) == 0 ||
                 std::strncmp(nm, "ST_PKA", 6) == 0 ||
                 std::strncmp(nm, "LD_ATTR", 7) == 0 ||
                 std::strncmp(nm, "LEA_ATTR", 8) == 0 ||
-                std::strncmp(nm, "LEA_BUF", 7) == 0 ||
                 std::strncmp(nm, "LD_TEX", 6) == 0 ||
                 std::strncmp(nm, "LEA_TEX", 7) == 0 ||
                 std::strncmp(nm, "ST_TEX", 6) == 0 ||
                 std::strncmp(nm, "TEX_FETCH", 9) == 0 ||
-                std::strncmp(nm, "TEX_GATHER", 10) == 0) {
+                std::strncmp(nm, "TEX_GATHER", 10) == 0 ||
+                (std::strncmp(nm, "LOAD", 4) == 0 && (d.is_fullscreen || d.frag_srt_va == 0))) {
                 return reject(nm, i, 2);
             }
             if (std::strncmp(nm, "LD_VAR_BUF_IMM", 14) == 0) {
@@ -3326,6 +3317,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             p.sampler_count = static_cast<uint32_t>(out->samp_descs[i].size());
         }
         p.occlusion_query_va = d.occlusion_va;
+        p.fs_srdt_va = d.frag_srt_va;
+        p.fs_srt_table_count = d.frag_srt_va ? (d.frag_srt_count ? d.frag_srt_count : 1u) : 0u;
     }
 
     if (debug_log >= 2) {

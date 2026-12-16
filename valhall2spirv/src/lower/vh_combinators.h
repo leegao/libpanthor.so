@@ -73,6 +73,8 @@ public:
     SpvId emit_fclamp_v2f16_bits(SpvId v2f16_bits_u32, uint8_t clamp_mode);
     SpvId emit_f16_bits_to_f32_bits(SpvId f16_in_low16_u32);
     SpvId emit_f32_bits_to_f16_bits(SpvId f32_bits_u32);
+    SpvId emit_canon_nan_f32_bits(SpvId f32_bits_u32);
+    SpvId emit_canon_nan_v2f16_bits(SpvId v2f16_bits_u32);
 
     // Comparison & SWAR helpers
     SpvId emit_icmp32_bool(SpvId a_u32, SpvId b_u32, uint8_t cmpf, bool is_signed);

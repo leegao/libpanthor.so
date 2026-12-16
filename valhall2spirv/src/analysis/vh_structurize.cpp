@@ -101,7 +101,14 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhShaderStage stage, bool s
             if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_KABOOM || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
                 continue;
             }
-            if (stage == VhShaderStage::Compute && strict_compute_gfx && (vh_is_supported_gfx(insn) || vh_is_supported_tex(insn))) {
+            const bool is_compute_bda_tex_cvt =
+                allow_mem_ops &&
+                ((rule.dispatch == VH_LDISP_TEX && rule.op == VH_LOP_TEX_FETCH) ||
+                 (rule.dispatch == VH_LDISP_MEM &&
+                  (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
+                   rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT)));
+            if (stage == VhShaderStage::Compute && strict_compute_gfx && !is_compute_bda_tex_cvt &&
+                (vh_is_supported_gfx(insn) || vh_is_supported_tex(insn))) {
                 char buf[128];
                 std::snprintf(buf, sizeof(buf),
                               "gfx/attribute opcode '%s.%s' (id=%u) unsupported in compute stage at PC %u",
@@ -416,6 +423,17 @@ public:
                     return false;
                 }
                 invalidate_dest_regs(insn);
+                continue;
+            }
+            if (mem_lower_ && mem_lower_->is_compute_stage() && mem_lower_->uses_bda() &&
+                ((rule.dispatch == VH_LDISP_TEX && rule.op == VH_LOP_TEX_FETCH) ||
+                 (rule.dispatch == VH_LDISP_MEM &&
+                  (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
+                   rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT)))) {
+                if (!mem_lower_->lower_insn(ctx_, insn, pc)) {
+                    return false;
+                }
+                invalidate_staging_regs(insn);
                 continue;
             }
             if (vh_is_supported_tex(insn)) {
@@ -1115,7 +1133,9 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         subgroup_lower->declare_builtins(iface);
     }
 
-    if (tex_scan.has_tex_ops || tex_scan.uses_tex || tex_scan.uses_storage_img) {
+    const bool bda_handles_compute_tex = is_compute && is_reconciled && mem_scan.uses_bda;
+    if ((tex_scan.uses_tex && (!bda_handles_compute_tex || tex_scan.uses_sampler)) ||
+        (!bda_handles_compute_tex && (tex_scan.has_tex_ops || tex_scan.uses_storage_img))) {
         const bool is_frag = (opts.stage == VhShaderStage::Fragment ||
                               opts.stage == VhShaderStage::Blend);
         tex_lower = std::make_unique<VhTexLower>(

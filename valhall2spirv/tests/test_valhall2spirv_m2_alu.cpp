@@ -1215,6 +1215,69 @@ void test_m2_1_native_float16_and_double_rounding(LavapipeComputeRunner &vk) {
     std::printf("[PASS] M2.1 Native Float16 v2f16 (0 OpFConvert) & FMA double-rounding lockstep vs nterp: 0 diffs\n");
 }
 
+
+void test_v86_fp_nan_canonicalization(LavapipeComputeRunner &vk) {
+    // Regression test for WS1 (Campaign 2 Lane A 11 FP/NaN buckets):
+    // Non-canonical payload/negative NaNs and 0*Inf must canonicalize to Valhall qNaN
+    // (0x7FC00000 for f32, 0x7E00 for each f16 lane) in FADD/FMUL/FMA.
+    const uint64_t w_fadd_f32 = encode_spec("FADD", "f32",   11u, 0u, 1u, 2u, 3u, 3u, false);
+    const uint64_t w_fmul_f32 = encode_spec("FMUL", "f32",   11u, 0u, 1u, 2u, 3u, 3u, false);
+    const uint64_t w_fma_f32  = encode_spec("FMA",  "f32",   11u, 0u, 1u, 2u, 3u, 3u, false);
+    const uint64_t w_fadd_f16 = encode_spec("FADD", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+    const uint64_t w_fmul_f16 = encode_spec("FMUL", "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+    const uint64_t w_fma_f16  = encode_spec("FMA",  "v2f16", 11u, 0u, 1u, 2u, 3u, 3u, true);
+
+    const std::array<uint32_t, 4> f32_a = {0xFFC01234u, 0x7F800001u, 0x00000000u, 0x7F800000u};
+    const std::array<uint32_t, 4> f32_b = {0x3F800000u, 0x3F800000u, 0x7F800000u, 0xFF800000u};
+    const std::array<uint32_t, 4> f32_c = {0x00000000u, 0x00000000u, 0x3F800000u, 0xFFC05678u};
+    std::vector<uint32_t> in_f32(4u * 4u, 0u);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        in_f32[i * 4u + 1u] = f32_a[i];
+        in_f32[i * 4u + 2u] = f32_b[i];
+        in_f32[i * 4u + 3u] = f32_c[i];
+    }
+
+    for (uint64_t w : {w_fadd_f32, w_fmul_f32, w_fma_f32}) {
+        const auto spv = build_batched_alu_shader(w, 11u, 4u);
+        const auto got = vk.run_compute(spv, in_f32, 4u, 1u);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, f32_a[i], f32_b[i], f32_c[i]);
+            if ((ref & 0x7FFFFFFFu) > 0x7F800000u) {
+                CHECK(got[i] == 0x7FC00000u);
+            } else {
+                CHECK(got[i] == ref);
+            }
+        }
+    }
+
+    const std::array<uint32_t, 4> f16_a = {0xFE017E01u, 0x00007C00u, 0x7C00FC00u, 0xFFFF7FFFu};
+    const std::array<uint32_t, 4> f16_b = {0x3C003C00u, 0x7C000000u, 0xFC007C00u, 0x3C003C00u};
+    const std::array<uint32_t, 4> f16_c = {0x00000000u, 0x3C003C00u, 0x00000000u, 0xFE127E34u};
+    std::vector<uint32_t> in_f16(4u * 4u, 0u);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        in_f16[i * 4u + 1u] = f16_a[i];
+        in_f16[i * 4u + 2u] = f16_b[i];
+        in_f16[i * 4u + 3u] = f16_c[i];
+    }
+    for (uint64_t w : {w_fadd_f16, w_fmul_f16, w_fma_f16}) {
+        const auto spv = build_batched_alu_shader(w, 11u, 4u);
+        const auto got = vk.run_compute(spv, in_f16, 4u, 1u);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, f16_a[i], f16_b[i], f16_c[i]);
+            for (int lane = 0; lane < 2; ++lane) {
+                const uint16_t gl = static_cast<uint16_t>((got[i] >> (lane * 16)) & 0xFFFFu);
+                const uint16_t rl = static_cast<uint16_t>((ref >> (lane * 16)) & 0xFFFFu);
+                if ((rl & 0x7FFFu) > 0x7C00u) {
+                    CHECK(gl == 0x7E00u);
+                } else {
+                    CHECK(gl == rl);
+                }
+            }
+        }
+    }
+    std::printf("[PASS] WS1 FP/NaN canonicalization (f32 + v2f16 exact bit parity vs nterp)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1225,6 +1288,7 @@ int main() {
     test_fp32_boundary_matrix_lavapipe_lockstep(vk);
     test_m1_1_frexp_fpclass_fsincos_lockstep(vk);
     test_m2_1_native_float16_and_double_rounding(vk);
+    test_v86_fp_nan_canonicalization(vk);
     std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
     return 0;
 }

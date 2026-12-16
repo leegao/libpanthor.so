@@ -1126,6 +1126,24 @@ void test_graphics_live_vulkend() {
                     fb[0], fb[1], fb[2], fb[3]);
     }
 
+
+    // WS2 regression: BLEND sr_cnt==2 with constant 0x3c003c00 (f16 1.0, 1.0) on RGBA8 RT.
+    // Guards against Mesa 22.3.6 Lavapipe miscompiling GLSLstd450::UnpackHalf2x16 on constant immediates.
+    {
+        const uint32_t fau_const_f16[2] = {0x3C000000u, 0x3C003C00u}; // R=0.0, G=1.0, B=1.0, A=1.0
+        const uint64_t fs_blend_f16[] = {
+            encode_vh_op(op_mov_i32, 0u, 0x80u, 0u, 0u, 0u),
+            encode_vh_op(op_mov_i32, 1u, 0x81u, 0u, 0u, 0u),
+            encode_vh_op(op_blend,   0u, 0u,    0u, 0u, 8u, (2ULL << 33)),
+        };
+        run_gfx(fs_blend_f16, sizeof(fs_blend_f16), fau_const_f16, 2u, nullptr, 0u, false);
+        CHECK(fb[0] == 0u);
+        CHECK(fb[1] == 255u);
+        CHECK(fb[2] == 255u);
+        CHECK(fb[3] == 255u);
+        std::printf("[PASS] WS2 BLEND sr_cnt==2 constant f16 (0x3c003c00) RGBA8 alpha=255 verified\n");
+    }
+
     CHECK(spv_ctx.translate_successes >= 7u);
     CHECK(spv_ctx.translate_illegal_encs == 0u);
     vulkend_device_destroy(vdev);

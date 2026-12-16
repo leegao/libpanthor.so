@@ -410,4 +410,7 @@ private:
     std::mutex exec_mu_;
 };
 
+void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,
+                        const std::vector<vulkend::gpu::SrtTable> &tables);
+
 } // namespace vulkend::rt

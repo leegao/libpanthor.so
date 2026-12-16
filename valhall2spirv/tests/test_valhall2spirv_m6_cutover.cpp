@@ -625,6 +625,91 @@ void test_translation_latency_benchmarks() {
     std::printf("[PASS] Translation latency benchmarks within Milestone 6 budgets\n");
 }
 
+
+void test_v86_compute_tex_cvt_bda_validation() {
+    // WS4 regression: DDK vkCmdCopyImageToBuffer pattern (LEA_TEX_IMM + LD_TEX_IMM + ST_CVT)
+    // and PanVK TEX_FETCH pattern must translate and pass spirv-val under VulkendReconciled Compute ABI.
+    auto find_op = [](const char *name) -> uint16_t {
+        for (uint16_t i = 0; i < v2s::kVhTotalSpecs; ++i) {
+            if (std::strcmp(v2s::kVhOpMeta[i].name, name) == 0) return i;
+        }
+        return 0xFFFFu;
+    };
+    const uint16_t op_lea_tex = find_op("LEA_TEX_IMM");
+    const uint16_t op_ld_tex  = find_op("LD_TEX_IMM");
+    const uint16_t op_st_cvt  = find_op("ST_CVT");
+    const uint16_t op_ld_cvt  = find_op("LD_CVT");
+    const uint16_t op_tf      = find_op("TEX_FETCH");
+    CHECK(op_lea_tex != 0xFFFFu && op_ld_tex != 0xFFFFu && op_st_cvt != 0xFFFFu &&
+          op_ld_cvt != 0xFFFFu && op_tf != 0xFFFFu);
+
+    auto mk = [](uint16_t op, uint64_t extra) -> uint64_t {
+        const auto &m = v2s::kVhOpMeta[op];
+        const uint64_t fixed = m.mask | m.reserved_zero | m.reserved_one;
+        return (m.value | m.reserved_one) | (extra & ~fixed);
+    };
+    const uint64_t prog_ddk[] = {
+        0x0067842600143f41ULL,  // Real DDK r54p3 LEA_TEX_IMM r4..r6, tbl=4, idx=1
+        0x0866802836044743ULL,  // Real DDK r54p3 LD_TEX_IMM r0..r3, tbl=4, idx=0
+        0x5071404836460044ULL,  // Real DDK r54p3 ST_CVT r0..r3 -> [r4:r5], r6
+        0x7891C00000000000ULL,  // NOP.return
+    };
+    const uint64_t prog_panvk[] = {
+        mk(op_tf, (0ULL << 40) | (4ULL << 16) | (1ULL << 46) | (2ULL << 33) | (0xFULL << 22) | (1ULL << 28)), // TEX_FETCH.2d.w32
+        0x7891C00000000000ULL,
+    };
+
+    v2s::VhCfgTranslateOptions opts{};
+    opts.gpu_arch = 11u;
+    opts.stage = v2s::VhShaderStage::Compute;
+    opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+    opts.validate_spirv = true;
+    opts.enable_bda_xlate_hook = true;
+
+    std::vector<uint32_t> spv;
+    v2s::VhCfgDiag diag{};
+    auto st1 = v2s::vh_translate_shader_cfg(prog_ddk, sizeof(prog_ddk) / 8u, opts, spv, nullptr, &diag);
+    if (st1 != v2s::VhCfgStatus::Ok) {
+        std::fprintf(stderr, "WS4 DDK compute tex/cvt failed: %s\n", diag.message.c_str());
+    }
+    CHECK(st1 == v2s::VhCfgStatus::Ok && !spv.empty());
+
+    spv.clear();
+    diag = {};
+    auto st2 = v2s::vh_translate_shader_cfg(prog_panvk, sizeof(prog_panvk) / 8u, opts, spv, nullptr, &diag);
+    if (st2 != v2s::VhCfgStatus::Ok) {
+        std::fprintf(stderr, "WS4 PanVK compute TEX_FETCH failed: %s\n", diag.message.c_str());
+    }
+    CHECK(st2 == v2s::VhCfgStatus::Ok && !spv.empty());
+    std::printf("[PASS] WS4 Compute LEA_TEX/LD_TEX/ST_CVT/LD_CVT/TEX_FETCH BDA lowering + spirv-val verified\n");
+    // WS3 regression: Fragment LD_PKA / LEA_PKA / LEA_BUF must lower through Set 0 Binding 14 BDA/SRT dir
+    // and pass spirv-val under VulkendReconciled Fragment ABI.
+    const uint16_t op_ld_pka  = find_op("LD_PKA");
+    const uint16_t op_lea_pka = find_op("LEA_BUF_IMM");
+    const uint16_t op_blend   = find_op("BLEND");
+    CHECK(op_ld_pka != 0xFFFFu && op_lea_pka != 0xFFFFu && op_blend != 0xFFFFu);
+    {
+        const uint64_t prog_frag_pka[] = {
+            mk(op_lea_pka, (4ULL << 40)),
+            mk(op_ld_pka,  (0ULL << 40) | (4ULL << 0)),
+            mk(op_blend,   (0ULL << 40) | (4ULL << 33)),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.validate_spirv = true;
+        fopts.enable_bda_xlate_hook = true;
+        fopts.rt_count = 1u;
+        spv.clear();
+        diag = {};
+        auto st3 = v2s::vh_translate_shader_cfg(prog_frag_pka, sizeof(prog_frag_pka) / 8u, fopts, spv, nullptr, &diag);
+        CHECK(st3 == v2s::VhCfgStatus::Ok && !spv.empty());
+        std::printf("[PASS] WS3 Fragment LEA_BUF/LD_BUFFER BDA/SRT lowering + spirv-val verified\n");
+    }
+
+}
+
 }  // namespace
 
 int main() {
@@ -634,6 +719,7 @@ int main() {
     test_live_lavapipe_rt_geom(vk);
     test_disk_shader_cache_and_invalidation();
     test_translation_latency_benchmarks();
+    test_v86_compute_tex_cvt_bda_validation();
     std::printf("[PASS] ALL Milestone 6 valhall2spirv cutover & 639/639 tests passed!\n");
     return 0;
 }

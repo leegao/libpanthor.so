@@ -1205,10 +1205,82 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         cleanup();
         return false;
     }
+    std::vector<vulkend::gpu::SrtTable> fs_srt_tables;
+    if (pass->fs_srdt_va != 0 && pass->fs_srt_table_count > 0 && has_bda_) {
+        if (vulkend::gpu::decode_srt_tables(mem_, cfg_.gpu_arch, pass->as_nr,
+                                            pass->fs_srdt_va, pass->fs_srt_table_count,
+                                            &fs_srt_tables, nullptr, nullptr)) {
+            for (const auto &tbl : fs_srt_tables) {
+                if (tbl.address != 0 && tbl.size_bytes != 0 && tbl.size_bytes <= 65536u) {
+                    ArenaAllocation talloc{};
+                    if (arena_alloc(static_cast<size_t>(tbl.size_bytes), 64u, &talloc, stats) &&
+                        vulkend_mem_read(mem_, pass->as_nr, tbl.address, talloc.cpu_ptr,
+                                         static_cast<size_t>(tbl.size_bytes), VULKEND_ACCESS_READ).ok &&
+                        talloc.bda != 0) {
+                        vulkend_mem_bda_register(mem_, pass->as_nr, tbl.address,
+                                                 static_cast<size_t>(tbl.size_bytes),
+                                                 talloc.bda, VULKEND_ACCESS_READ);
+                    }
+                }
+                for (const auto &buf : tbl.buffers) {
+                    if (buf.address == 0 || buf.size_bytes == 0 || buf.size_bytes > (16ULL << 20)) continue;
+                    ArenaAllocation balloc{};
+                    if (arena_alloc(static_cast<size_t>(buf.size_bytes), 64u, &balloc, stats) &&
+                        vulkend_mem_read(mem_, pass->as_nr, buf.address, balloc.cpu_ptr,
+                                         static_cast<size_t>(buf.size_bytes), VULKEND_ACCESS_READ).ok &&
+                        balloc.bda != 0) {
+                        vulkend_mem_bda_register(mem_, pass->as_nr, buf.address,
+                                                 static_cast<size_t>(buf.size_bytes),
+                                                 balloc.bda, VULKEND_ACCESS_READ);
+                    }
+                }
+            }
+        }
+    }
+    /* Also stage any direct 48-bit guest VA pointers carried in fragment FAU words (PanVK push-UBO/BDA/blit-src). */
+    if (has_bda_ && pass->fs_fau_words && pass->fs_fau_word_count >= 2u) {
+        const uint32_t fn = std::min<uint32_t>(pass->fs_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
+        for (uint32_t wi = 0; wi + 1u < fn; ++wi) {
+            const uint64_t raw = (static_cast<uint64_t>(pass->fs_fau_words[wi + 1u]) << 32) |
+                                 static_cast<uint64_t>(pass->fs_fau_words[wi]);
+            if ((raw >> 48) != 0ULL) continue;
+            const uint64_t va = raw & 0x0000FFFFFFFFFFFFULL;
+            if (va < 0x10000ULL || (va & 3ULL) != 0ULL) continue;
+            const uint64_t base_page = va & ~0xFFFULL;
+            vulkend_page_info_t fpi{};
+            if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page, &fpi) ||
+                (fpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                continue;
+            }
+            size_t span = 0;
+            constexpr size_t kMaxFragFauSpan = 64u * 1024u;
+            while (span < kMaxFragFauSpan) {
+                vulkend_page_info_t pchk{};
+                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page + span, &pchk) ||
+                    (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                    break;
+                }
+                span += 4096u;
+            }
+            if (span == 0) continue;
+            ArenaAllocation palloc{};
+            if (arena_alloc(span, 64u, &palloc, stats) && palloc.bda != 0) {
+                if (vulkend_mem_read(mem_, pass->as_nr, base_page, palloc.cpu_ptr, span, VULKEND_ACCESS_READ).ok) {
+                    vulkend_mem_bda_register(mem_, pass->as_nr, base_page, span,
+                                             palloc.bda, VULKEND_ACCESS_READ);
+                }
+            }
+        }
+    }
     vulkend_mem_bda_fill_hash_table(
         mem_, pass->as_nr,
         static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr),
         VULKEND_BDA_HASH_SLOTS);
+    fill_srt_directory(
+        static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr) + VULKEND_SRT_DIR_OFFSET,
+        fs_srt_tables);
+    std::memset(static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr) + VULKEND_TEX_DIR_OFFSET,
+                0, VULKEND_TEX_DIR_SLOTS * sizeof(vulkend_bda_hash_slot_t));
 
     /* Allocate and update Set 0 (VS/FS FAU + Fault FB + BDA Radix), Set 2 (Textures + Samplers), and Set 3 (SubpassData Input Attachments). */
     vk_.reset_desc_pool(device_, desc_pool_, 0);
@@ -1823,6 +1895,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
         if (a.sample_count != b.sample_count || (a.sample_count > 1u)) return false;
         if (a.ds.enabled || b.ds.enabled) return false;
         if (a.texture_count > 0 || b.texture_count > 0) return false;
+        if (a.fs_srdt_va != 0 || b.fs_srdt_va != 0) return false;
         if (a.indexed || b.indexed || a.indirect_draw || b.indirect_draw) return false;
         for (uint32_t i = 0; i < a.rt_count; ++i) {
             if (a.rts[i].blend_shader_code || b.rts[i].blend_shader_code) return false;

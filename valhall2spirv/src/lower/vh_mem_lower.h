@@ -124,6 +124,7 @@ public:
     SpvId local_invoc_idx_var() const noexcept { return gl_local_invoc_idx_; }
     bool uses_bda() const noexcept { return scan_.uses_bda; }
     bool uses_wls() const noexcept { return scan_.uses_wls; }
+    bool is_compute_stage() const noexcept { return is_compute_stage_; }
     uint32_t used_ssbo_mask() const noexcept { return used_ssbo_mask_; }
 
 private:
@@ -132,6 +133,8 @@ private:
     static constexpr uint32_t kSrtDirOffset = 4096u;
     static constexpr uint32_t kSrtDirSlots = 64u;
     static constexpr uint32_t kSrtDirMask = 63u;
+    static constexpr uint32_t kTexDirOffset = 4160u;
+    static constexpr uint32_t kTexDirMaxEntries = 32u;
     static constexpr uint64_t kBdaHashMult = 0x9E3779B97F4A7C15ULL;
     static constexpr uint64_t kGuestVaMask = 0x0000FFFFFFFFFFFFULL;
     static constexpr uint32_t kFaultTypeTranslation = 1u;
@@ -148,6 +151,18 @@ private:
     bool lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn);
     bool lower_lea_pka(VhLowerCtx &ctx, const VhInsn &insn);
     bool lower_ld_pka(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
+    struct TexDirLookup {
+        SpvId guest_va{0u};
+        SpvId cvt_desc{0u};
+        SpvId bpp{0u};
+        SpvId flags{0u};
+    };
+    TexDirLookup emit_tex_dir_lookup(SpvId tbl_u32, SpvId idx_u32, SpvId xy_u32);
+    bool lower_lea_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm);
+    bool lower_ld_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm, uint32_t pc_index);
+    bool lower_st_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index);
+    bool lower_ld_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index);
+    bool lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index);
     bool lower_load(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
     bool lower_store(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
     bool lower_atomic(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
