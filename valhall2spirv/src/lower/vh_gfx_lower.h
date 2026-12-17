@@ -30,6 +30,7 @@ struct VhGfxScanResult {
     bool uses_blend_op = false;
     bool uses_ld_tile = false;
     bool uses_st_cvt = false;
+    bool uses_idvs_vary_buf_store = false;
     bool writes_point_size = false;
 };
 
@@ -41,7 +42,8 @@ VhGfxScanResult vh_scan_gfx_usage(const VhCfg &primary_cfg,
                                   const VhCfg *secondary_cfg,
                                   VhShaderStage stage,
                                   uint8_t gpu_arch,
-                                  uint32_t extra_var_in_loc_mask) noexcept;
+                                  uint32_t extra_var_in_loc_mask,
+                                  bool vs_use_bda_attr = false) noexcept;
 
 /** Returns true if `insn` is a Milestone 5 graphics or vertex-attribute/convert op. */
 bool vh_is_supported_gfx(const VhInsn &insn) noexcept;
@@ -110,6 +112,12 @@ public:
     /** Writes `gl_Position` at Vertex shader exit (using r0..r3 if ST_CVT did not write it). */
     void emit_vertex_exit(SpvId r0, SpvId r1, SpvId r2, SpvId r3);
 
+    /** Handles PanVK IDVS LEA_BUF_IMM(tbl=61/60) + STORE position/varying writes. */
+    void emit_idvs_buf_store(bool is_pos_buf, uint32_t byte_off, uint32_t xfer_bytes, const SpvId words[4]);
+
+    /** Flushes Private IDVS varying shadow words to Location 0..15 Output variables. */
+    void emit_vertex_vary_flush();
+
     /**
      * Captures primary Fragment output into `rt_color_vars_[0]` (falling back to r0..r3 when
      * no `BLEND`/`ST_TILE` executed) and returns the 4 `u32` words to seed a blend epilogue.
@@ -143,6 +151,7 @@ private:
     SpvId decode_tile_rt_u32(VhLowerCtx &ctx, const VhInsn &insn);
     SpvId load_subpass_input_v4f32(uint32_t rt);
     void store_gl_position(SpvId v4f32);
+    void emit_idvs_position_write(const SpvId w[4]);
     void store_gl_point_size(SpvId f32_val);
 
     SpvModule &mod_;
@@ -168,6 +177,7 @@ private:
     std::array<SpvId, kMaxLocations> attr_in_vars_;
     std::array<SpvId, kMaxLocations> var_out_vars_;
     SpvId pos_written_var_{0u};
+    std::array<SpvId, 32> vary_priv_words_;
 
     // Fragment stage interface
     SpvId gl_frag_coord_in_{0u};

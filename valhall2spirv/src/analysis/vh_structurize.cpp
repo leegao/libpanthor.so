@@ -364,6 +364,7 @@ public:
             }
             case EpilogueMode::VertexExit: {
                 if (gfx_lower_) {
+                    gfx_lower_->emit_vertex_vary_flush();
                     gfx_lower_->emit_vertex_exit(regs_.read_gpr32(0u), regs_.read_gpr32(1u),
                                                  regs_.read_gpr32(2u), regs_.read_gpr32(3u));
                 }
@@ -433,6 +434,8 @@ public:
             if (mem_lower_ && mem_lower_->uses_bda() &&
                 ((mem_lower_->allow_bda_tex() && rule.dispatch == VH_LDISP_TEX &&
                   (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
+                 (mem_lower_->allow_bda_attr() && rule.dispatch == VH_LDISP_MEM &&
+                  (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR)) ||
                  (mem_lower_->is_compute_stage() && rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
                    rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR ||
@@ -907,8 +910,9 @@ bool emit_cfg_function_body(SpvModule &mod,
         SpvId vi{0u};
         SpvId ii{0u};
         gfx_lower->emit_vertex_builtin_preloads(vi, ii);
-        regs.set_builtin_preload(59u, vi);
-        regs.set_builtin_preload(60u, ii);
+        regs.set_builtin_preload(59u, mod.const_u32(0u));
+        regs.set_builtin_preload(60u, vi);
+        regs.set_builtin_preload(61u, ii);
     } else if (preload_mode == PreloadMode::BlendChained && gfx_lower) {
         const auto rt0 = gfx_lower->load_rt0_u32x4();
         for (uint32_t c = 0u; c < 4u; ++c) {
@@ -1070,7 +1074,10 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     VhGfxScanResult gfx_scan{};
     if (!is_compute) {
         gfx_scan = vh_scan_gfx_usage(primary_cfg, sec_cfg_ptr, opts.stage, opts.gpu_arch,
-                                     tex_scan.var_tex_loc_mask);
+                                     tex_scan.var_tex_loc_mask, opts.vs_use_bda_attr);
+        if (opts.frag_use_bda_tex || opts.vs_use_bda_attr) {
+            mem_scan.uses_bda = true;
+        }
     }
 
     // Pass 5: Module preamble & descriptor interface
@@ -1108,14 +1115,12 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
                                               opts.stage == VhShaderStage::Blend)
                                                  ? 1u
                                                  : 0u);
-        if (!is_compute && opts.frag_use_bda_tex) {
-            mem_scan.uses_bda = true;
-        }
         mem_lower = std::make_unique<VhMemLower>(
             mod, opts.descriptor_layout, mem_scan, opts.srt_ssbo_count,
             is_compute ? opts.wls_size_bytes : 0u,
             is_compute ? opts.tls_size_bytes : 0u,
-            synth_short, opts.debug_symbols, is_compute, fau_override, opts.frag_use_bda_tex);
+            synth_short, opts.debug_symbols, is_compute, fau_override,
+            opts.frag_use_bda_tex, opts.vs_use_bda_attr);
         mem_lower->declare_descriptors_and_builtins(iface);
         mem_lower->emit_bda_translate_helper();
         in_buf = mem_lower->fau_buf();
@@ -1187,6 +1192,13 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             tex_lower->set_varying_fetcher(
                 [gfx_raw](uint32_t loc, bool) -> SpvId { return gfx_raw->load_varying_vec4(loc); });
         }
+        if (mem_lower && opts.stage == VhShaderStage::Vertex) {
+            VhGfxLower *gfx_raw = gfx_lower.get();
+            mem_lower->set_idvs_output_writer(
+                [gfx_raw](bool is_pos_buf, uint32_t byte_off, uint32_t xfer_bytes, const SpvId words[4]) {
+                    gfx_raw->emit_idvs_buf_store(is_pos_buf, byte_off, xfer_bytes, words);
+                });
+        }
     }
 
     // Emit functions (single-pass inside %main, or chained helpers %fn_pos+%fn_var / %fn_frag+%fn_blend)
@@ -1232,6 +1244,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         if (gfx_lower) gfx_lower->init_function_state();
         (void)mod.emit_function_call(t_void, fn_primary, {});
         (void)mod.emit_function_call(t_void, fn_secondary, {});
+        if (is_vs && gfx_lower) gfx_lower->emit_vertex_vary_flush();
         mod.emit_return();
         mod.emit_function_end();
     } else {
@@ -1426,6 +1439,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.idvs_frag_var_f16_mask = req->idvs_frag_var_f16_mask;
     opts.frag_rt_uint_mask = req->frag_rt_uint_mask;
     opts.frag_use_bda_tex = req->frag_use_bda_tex;
+    opts.vs_use_bda_attr = req->vs_use_bda_attr;
     opts.diag_sink = req->diag_sink;
     if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {
         if (venv[0] == '1') opts.validate_spirv = true;

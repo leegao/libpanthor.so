@@ -43,6 +43,10 @@ struct SrtTextureDesc {
     uint32_t array_size = 1;
     uint32_t depth = 1;
     bool is_attr = false;
+    uint8_t attr_freq = 0;
+    uint8_t attr_div_r = 0;
+    uint8_t attr_div_e = 0;
+    uint32_t attr_div_d = 0;
     bool unsupported_tex = false;
 };
 
@@ -218,6 +222,11 @@ bool decode_fragment2_job(struct vulkend_mem *mem,
 
 void fill_tex_directory(vulkend_bda_hash_slot_t *tex_slots,
                         const std::vector<SrtTable> &tables);
+void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
+                           const std::vector<SrtTable> &tables,
+                           uint32_t key_ns_bits,
+                           bool clear_first,
+                           bool attrs_only);
 void fill_samp_directory(vulkend_bda_hash_slot_t *samp_slots,
                          const std::vector<SrtTable> &tables);
 

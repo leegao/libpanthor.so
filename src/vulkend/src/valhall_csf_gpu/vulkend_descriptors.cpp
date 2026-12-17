@@ -15,6 +15,10 @@ struct PendingSrtAttr {
     uint32_t buf_index = 0;
     int32_t offset = 0;
     uint32_t stride = 0;
+    uint8_t freq = 0;
+    uint8_t div_r = 0;
+    uint8_t div_e = 0;
+    uint32_t div_d = 0;
 };
 
 uint32_t attr_pixel_fmt_bpp(uint32_t fmt22, uint32_t stride) {
@@ -92,6 +96,10 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                 pa.buf_index = a.buffer_index;
                 pa.offset = static_cast<int32_t>(a.offset);
                 pa.stride = a.stride;
+                pa.freq = static_cast<uint8_t>((buf_words[1] >> 6) & 3u);
+                pa.div_r = static_cast<uint8_t>((buf_words[1] >> 24) & 0x1Fu);
+                pa.div_e = static_cast<uint8_t>((buf_words[1] >> 29) & 1u);
+                pa.div_d = buf_words[5];
                 out_attrs->push_back(pa);
             }
             continue;
@@ -336,13 +344,19 @@ bool decode_srt_tables(struct vulkend_mem *mem,
         td.entry_idx = pa.entry_idx;
         td.plane_va = base_va;
         td.surface_bytes = surf_bytes;
-        td.width = 0xFFFFFFFFu;
-        td.height = 0xFFFFFFFFu;
+        td.width = static_cast<uint32_t>(pa.freq & 3u) |
+                   (static_cast<uint32_t>(pa.div_r & 0x1Fu) << 8) |
+                   (static_cast<uint32_t>(pa.div_e & 1u) << 16);
+        td.height = pa.div_d;
         td.row_stride = pa.stride;
         td.bpp = bpp;
         td.fmt22 = pa.format;
         td.cvt_desc = pa.format | ((bpp & 0xFFu) << 24);
         td.is_attr = true;
+        td.attr_freq = pa.freq;
+        td.attr_div_r = pa.div_r;
+        td.attr_div_e = pa.div_e;
+        td.attr_div_d = pa.div_d;
         (*out_tables)[pa.table_idx].textures.push_back(td);
     }
     return true;
@@ -374,12 +388,18 @@ bool decode_fau_block(struct vulkend_mem *mem,
 }
 
 
-void fill_tex_directory(vulkend_bda_hash_slot_t *tex_slots,
-                        const std::vector<SrtTable> &tables) {
+void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
+                           const std::vector<SrtTable> &tables,
+                           uint32_t key_ns_bits,
+                           bool clear_first,
+                           bool attrs_only) {
     if (!tex_slots) return;
-    std::memset(tex_slots, 0, VULKEND_TEX_DIR_SLOTS * sizeof(vulkend_bda_hash_slot_t));
+    if (clear_first) {
+        std::memset(tex_slots, 0, VULKEND_TEX_DIR_SLOTS * sizeof(vulkend_bda_hash_slot_t));
+    }
     for (const auto &tbl : tables) {
         for (const auto &td : tbl.textures) {
+            if (attrs_only && !td.is_attr) continue;
             if (td.plane_va == 0 || td.surface_bytes == 0) continue;
             const uint32_t mali_fmt = (td.fmt22 >> 12) & 0xFFu;
             const bool is_raw = (mali_fmt <= 4u) || (mali_fmt == 8u) || (mali_fmt == 9u) || (mali_fmt == 10u);
@@ -405,23 +425,83 @@ void fill_tex_directory(vulkend_bda_hash_slot_t *tex_slots,
                         case VK_FORMAT_R16G16B16A16_UINT:
                             unpack_mode = 3u;
                             break;
+                        case VK_FORMAT_R16_SFLOAT:
+                        case VK_FORMAT_R16G16_SFLOAT:
+                        case VK_FORMAT_R16G16B16_SFLOAT:
+                        case VK_FORMAT_R16G16B16A16_SFLOAT:
+                            unpack_mode = 4u;
+                            break;
+                        case VK_FORMAT_R8_SNORM:
+                        case VK_FORMAT_R8G8_SNORM:
+                        case VK_FORMAT_R8G8B8_SNORM:
+                        case VK_FORMAT_R8G8B8A8_SNORM:
+                            unpack_mode = 5u;
+                            break;
+                        case VK_FORMAT_R16_UNORM:
+                        case VK_FORMAT_R16G16_UNORM:
+                        case VK_FORMAT_R16G16B16_UNORM:
+                        case VK_FORMAT_R16G16B16A16_UNORM:
+                            unpack_mode = 6u;
+                            break;
+                        case VK_FORMAT_R16_SNORM:
+                        case VK_FORMAT_R16G16_SNORM:
+                        case VK_FORMAT_R16G16B16_SNORM:
+                        case VK_FORMAT_R16G16B16A16_SNORM:
+                            unpack_mode = 7u;
+                            break;
+                        case VK_FORMAT_R8_SINT:
+                        case VK_FORMAT_R8G8_SINT:
+                        case VK_FORMAT_R8G8B8_SINT:
+                        case VK_FORMAT_R8G8B8A8_SINT:
+                            unpack_mode = 8u;
+                            break;
+                        case VK_FORMAT_R16_SINT:
+                        case VK_FORMAT_R16G16_SINT:
+                        case VK_FORMAT_R16G16B16_SINT:
+                        case VK_FORMAT_R16G16B16A16_SINT:
+                            unpack_mode = 9u;
+                            break;
                         default:
                             unpack_mode = 0u;
                             break;
                     }
                 }
             }
+            bool is_int_fmt = (unpack_mode == 2u || unpack_mode == 3u ||
+                               unpack_mode == 8u || unpack_mode == 9u);
+            if (!is_raw && !is_int_fmt) {
+                vulkend_format_info_t fi_chk{};
+                if (vulkend_lookup_mali_format(static_cast<uint16_t>(mali_fmt), false, &fi_chk) == VULKEND_FAULT_NONE) {
+                    switch (fi_chk.vk_format) {
+                        case VK_FORMAT_R32_UINT:
+                        case VK_FORMAT_R32G32_UINT:
+                        case VK_FORMAT_R32G32B32_UINT:
+                        case VK_FORMAT_R32G32B32A32_UINT:
+                        case VK_FORMAT_R32_SINT:
+                        case VK_FORMAT_R32G32_SINT:
+                        case VK_FORMAT_R32G32B32_SINT:
+                        case VK_FORMAT_R32G32B32A32_SINT:
+                            is_int_fmt = true;
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
             const uint32_t flags = (td.is_u_interleaved ? 1u : 0u) |
                                    (is_raw ? 2u : 0u) |
-                                   ((unpack_mode & 7u) << 2);
-            const uint32_t key30 = ((td.table_idx & 0x3Fu) << 24) | (td.entry_idx & 0xFFFFFFu);
-            const uint64_t target_key = (1ULL << 63) | static_cast<uint64_t>(key30);
-            const uint32_t h0 = (key30 * VULKEND_DIR_FIB_HASH_MULT) >> VULKEND_TEX_DIR_HASH_SHIFT;
+                                   ((unpack_mode & 0xFu) << 2) |
+                                   (is_int_fmt ? 0x40u : 0u);
+            const uint32_t key32 = (key_ns_bits & 0xC0000000u) |
+                                   ((td.table_idx & 0x3Fu) << 24) |
+                                   (td.entry_idx & 0xFFFFFFu);
+            const uint64_t target_key = (1ULL << 63) | static_cast<uint64_t>(key32);
+            const uint32_t h0 = (key32 * VULKEND_DIR_FIB_HASH_MULT) >> VULKEND_TEX_DIR_HASH_SHIFT;
             uint32_t target_bucket = VULKEND_TEX_DIR_MAX_ENTRIES;
             for (uint32_t p = 0u; p < VULKEND_TEX_DIR_PROBE_STEPS; ++p) {
                 const uint32_t b = (h0 + p) & VULKEND_TEX_DIR_HASH_MASK;
                 const uint64_t cur = tex_slots[b * VULKEND_TEX_DIR_SLOTS_PER_ENTRY].guest_vpn;
-                if (cur == 0ULL || (cur & 0x800000003FFFFFFFULL) == target_key) {
+                if (cur == 0ULL || (cur & 0x80000000FFFFFFFFULL) == target_key) {
                     target_bucket = b;
                     break;
                 }
@@ -433,7 +513,7 @@ void fill_tex_directory(vulkend_bda_hash_slot_t *tex_slots,
                 (static_cast<uint64_t>(flags & 0x7Fu) << 56) |
                 (static_cast<uint64_t>(td.bpp & 0xFFu) << 48) |
                 (static_cast<uint64_t>(td.tex_dim & 7u) << 40) |
-                static_cast<uint64_t>(key30);
+                static_cast<uint64_t>(key32);
             tex_slots[base_slot + 0u].host_bda = td.plane_va;
             tex_slots[base_slot + 1u].guest_vpn =
                 (static_cast<uint64_t>(td.height) << 32) | static_cast<uint64_t>(td.width);
@@ -447,6 +527,11 @@ void fill_tex_directory(vulkend_bda_hash_slot_t *tex_slots,
             tex_slots[base_slot + 2u].host_bda = 0ULL;
         }
     }
+}
+
+void fill_tex_directory(vulkend_bda_hash_slot_t *tex_slots,
+                        const std::vector<SrtTable> &tables) {
+    fill_tex_directory_ns(tex_slots, tables, 0u, true, false);
 }
 
 void fill_samp_directory(vulkend_bda_hash_slot_t *samp_slots,

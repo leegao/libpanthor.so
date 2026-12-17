@@ -7,6 +7,7 @@
 #include "vulkend/vulkend_shader_provider.h"
 
 #include <array>
+#include <functional>
 #include <cstdint>
 #include <vector>
 
@@ -31,6 +32,8 @@ enum class VhAddrSpace : uint8_t {
     SrtSsbo = 1,
     Wls = 2,
     Tls = 3,
+    IdvsPosOut = 4,
+    IdvsVaryOut = 5,
 };
 
 struct VhStaticAddrOrigin {
@@ -91,7 +94,8 @@ public:
                bool debug_symbols,
                bool is_compute_stage = true,
                uint32_t fau_binding_override = 0xFFFFFFFFu,
-               bool allow_bda_tex = false);
+               bool allow_bda_tex = false,
+               bool allow_bda_attr = false);
 
     /**
      * Emits all Set 0..3 storage buffer variables, Workgroup/Private arrays, and
@@ -131,6 +135,9 @@ public:
     /** Selects which 64-slot SRT directory in Set 0 Binding 14 LEA_BUF/LEA_PKA reads from. */
     void set_srt_dir_offset(uint32_t offset) noexcept { srt_dir_offset_ = offset; }
 
+    using IdvsOutputWriter = std::function<void(bool is_pos_buf, uint32_t byte_off, uint32_t xfer_bytes, const SpvId words[4])>;
+    void set_idvs_output_writer(IdvsOutputWriter fn) { idvs_output_writer_ = std::move(fn); }
+
     SpvId fau_buf() const noexcept { return fau_buf_; }
     SpvTypeId t_ptr_ssbo_u32() const noexcept { return t_ptr_ssbo_u32_; }
     SpvId global_invoc_id_var() const noexcept { return gl_global_invoc_id_; }
@@ -141,6 +148,7 @@ public:
     bool uses_wls() const noexcept { return scan_.uses_wls; }
     bool is_compute_stage() const noexcept { return is_compute_stage_; }
     bool allow_bda_tex() const noexcept { return allow_bda_tex_; }
+    bool allow_bda_attr() const noexcept { return allow_bda_attr_; }
     uint32_t used_ssbo_mask() const noexcept { return used_ssbo_mask_; }
 
 private:
@@ -198,7 +206,7 @@ private:
         SpvId normalized{0u};
         SpvId linear_filter{0u};
     };
-    TexDirEntry emit_tex_dir_entry(SpvId tbl_u32, SpvId idx_u32);
+    TexDirEntry emit_tex_dir_entry(SpvId tbl_u32, SpvId idx_u32, uint32_t key_ns_bits = 0u);
     SampDirEntry emit_samp_dir_lookup(SpvId smp_tbl_u32, SpvId smp_idx_u32);
     SpvId emit_wrap_coord_s32(SpvId coord_s32, SpvId dim_u32, SpvId wrap_mode_u32);
     SpvId emit_tex_addr_from_entry(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32, SpvId z_u32);
@@ -234,6 +242,8 @@ private:
     bool debug_symbols_ = false;
     bool is_compute_stage_ = true;
     bool allow_bda_tex_ = true;
+    bool allow_bda_attr_ = false;
+    IdvsOutputWriter idvs_output_writer_;
     uint32_t fau_binding_ = 0u;
     uint32_t used_ssbo_mask_ = 0u;
     uint32_t srt_dir_offset_ = kSrtDirOffset;

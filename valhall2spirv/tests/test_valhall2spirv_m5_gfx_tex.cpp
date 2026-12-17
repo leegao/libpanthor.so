@@ -1369,6 +1369,90 @@ int main() {
         std::printf("[PASS] v96 WS2 16-lane workgroup subgroup emulation + workgroup_size differentiation verified\n");
     }
 
+    {
+        /* v97: PanVK native GPU IDVS (LEA_BUF_IMM tbl=61/60 + STORE gl_Position / gl_PointSize / varying)
+         * and BDA LD_ATTR_IMM (r60=gl_VertexIndex, r61=gl_InstanceIndex, W-fill without fmt22 swizzle). */
+        auto find_op = [&](const char *name, const char *variant = nullptr) -> uint16_t {
+            for (uint16_t i = 0; i < v2s::kVhTotalSpecs; ++i) {
+                if (!v2s::kVhOpMeta[i].name || std::strcmp(v2s::kVhOpMeta[i].name, name) != 0) continue;
+                if (variant && (!v2s::kVhOpMeta[i].variant || std::strcmp(v2s::kVhOpMeta[i].variant, variant) != 0)) continue;
+                return i;
+            }
+            return UINT16_MAX;
+        };
+        const uint16_t op_ld_attr_imm  = find_op("LD_ATTR_IMM");
+        const uint16_t op_lea_buf_imm  = find_op("LEA_BUF_IMM");
+        const uint16_t op_store_i128   = find_op("STORE", "i128");
+        const uint16_t op_store_i16    = find_op("STORE", "i16");
+        CHECK(op_ld_attr_imm != UINT16_MAX && op_lea_buf_imm != UINT16_MAX);
+        CHECK(op_store_i128 != UINT16_MAX && op_store_i16 != UINT16_MAX);
+
+        auto encode_lea_buf = [&](uint8_t dst, uint8_t src0, uint32_t tbl, uint32_t idx) -> uint64_t {
+            uint64_t w = encode_vh_op(op_lea_buf_imm, dst, src0, 0u, 0u, 0u);
+            w = (w & ~(0xFULL << 8)) | (static_cast<uint64_t>(tbl & 0xFu) << 8);
+            w = (w & ~(0xFULL << 12)) | (static_cast<uint64_t>(idx & 0xFu) << 12);
+            return w;
+        };
+        const uint64_t vs_idvs[] = {
+            /* LD_ATTR_IMM r0..r3, r60, r61, attr=0 */
+            encode_vh_op(op_ld_attr_imm, 0u, 60u, 61u, 0u, 0u) | (3ULL << 28),
+            /* LEA_BUF_IMM r4, r59, table=61 (position), idx=0 */
+            encode_lea_buf(4u, 59u, 61u, 0u),
+            /* STORE.i128 r0, [r4 + 0] -> gl_Position */
+            encode_vh_op(op_store_i128, 0u, 4u, 0u, 0u, 0u),
+            /* STORE.i16 r0, [r4 + 0] -> gl_PointSize (must not overwrite gl_Position) */
+            encode_vh_op(op_store_i16, 0u, 4u, 0u, 0u, 0u),
+            /* LEA_BUF_IMM r6, r59, table=60 (varying), idx=0 */
+            encode_lea_buf(6u, 59u, 60u, 0u),
+            /* STORE.i128 r0, [r6 + 0] -> varying location 0 */
+            encode_vh_op(op_store_i128, 0u, 6u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = v2s::VhShaderStage::Vertex;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.vs_use_bda_attr = true;
+        opts.idvs_screen_space_pos = true;
+        opts.validate_spirv = true;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        auto st = v2s::vh_translate_shader_cfg(vs_idvs, 6u, opts, spv, nullptr, &diag);
+        if (st != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "v97 IDVS BDA VS fail: %s\n", diag.message.c_str());
+        }
+        CHECK(st == v2s::VhCfgStatus::Ok);
+        CHECK(!spv.empty());
+        auto has_op = [&](uint16_t target_op) -> bool {
+            for (size_t pos = 5; pos < spv.size(); ) {
+                uint32_t wc = spv[pos] >> 16;
+                uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+                if (wc == 0 || pos + wc > spv.size()) break;
+                if (op == target_op) return true;
+                pos += wc;
+            }
+            return false;
+        };
+        auto has_builtin = [&](uint32_t bi) -> bool {
+            for (size_t pos = 5; pos < spv.size(); ) {
+                uint32_t wc = spv[pos] >> 16;
+                uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+                if (wc == 0 || pos + wc > spv.size()) break;
+                if (op == 71u /* OpDecorate */ && wc >= 4u && spv[pos + 2] == 11u /* BuiltIn */ && spv[pos + 3] == bi)
+                    return true;
+                if (op == 72u /* OpMemberDecorate */ && wc >= 5u && spv[pos + 3] == 11u && spv[pos + 4] == bi)
+                    return true;
+                pos += wc;
+            }
+            return false;
+        };
+        CHECK(has_op(static_cast<uint16_t>(v2s::spv::Op::OpConvertUToPtr))); /* BDA vertex buffer load */
+        CHECK(has_builtin(0u));  /* BuiltIn Position */
+        CHECK(has_builtin(1u));  /* BuiltIn PointSize */
+        CHECK(has_builtin(42u)); /* BuiltIn VertexIndex */
+        CHECK(has_builtin(43u)); /* BuiltIn InstanceIndex */
+        std::printf("[PASS] v97 PanVK native GPU IDVS (LEA_BUF_IMM+STORE pos/ptsize/vary) + BDA LD_ATTR_IMM verified\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

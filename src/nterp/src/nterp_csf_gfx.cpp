@@ -3108,12 +3108,20 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         /* Check if pos_code is a canonical ST_CVT VS or an IDVS shader eligible for native GPU VS lowering. */
         bool pos_is_canonical = !d.is_fullscreen;
         bool pos_saw_st_cvt = false;
+        bool pos_saw_idvs_out = false;
+        bool vs_uses_attr = false;
         bool native_gpu_idvs_ok = !d.is_fullscreen;
+        const char *native_reject_why = "ok";
         if (const char *ngi = std::getenv("PANTHOR_NATIVE_GPU_IDVS")) {
-            if (ngi[0] == '0') native_gpu_idvs_ok = false;
+            if (ngi[0] == '0') {
+                native_gpu_idvs_ok = false;
+                native_reject_why = "env_disabled";
+            }
         }
         bool vs_uses_lea_buf = false;
         auto scan_idvs_stage = [&](const std::vector<uint8_t> &code, bool is_pos) -> bool {
+            uint64_t reg_written = 0ULL;
+            uint64_t idvs_out_addr_regs = 0ULL;
             for (size_t off = 0; off + 8u <= code.size(); off += 8u) {
                 uint64_t raw = 0;
                 std::memcpy(&raw, code.data() + off, 8u);
@@ -3123,30 +3131,73 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 }
                 const char *nm = kNterpOpMeta[insn.opcode].name;
                 if (!nm) return false;
+                /* Check for live-in r62 reads (before any local write to r62 in this stage). */
+                for (uint8_t si = 0; si < insn.num_srcs && si < 4u; ++si) {
+                    if (insn.src[si] < 0x80u && (insn.src[si] & 0x3Fu) == 62u) {
+                        if ((reg_written & (1ULL << 62u)) == 0ULL) {
+                            if (native_gpu_idvs_ok) native_reject_why = is_pos ? "pos_r62" : "vary_r62";
+                            native_gpu_idvs_ok = false;
+                        }
+                    }
+                }
                 if (is_pos && std::strcmp(nm, "ST_CVT") == 0) pos_saw_st_cvt = true;
                 if (std::strncmp(nm, "LEA_BUF", 7) == 0) {
                     if (is_pos) pos_is_canonical = false;
                     vs_uses_lea_buf = true;
+                    uint32_t tbl = static_cast<uint32_t>((raw >> 8) & 0xFu);
+                    if ((tbl & 12u) == 12u) tbl |= 60u;
+                    const uint32_t idx = static_cast<uint32_t>((raw >> 12) & 0xFu);
+                    const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                         : static_cast<uint8_t>((raw >> 40) & 0x3Fu);
+                    if (dst < 64u) {
+                        if ((tbl == 61u && idx <= 1u) || tbl == 60u) {
+                            idvs_out_addr_regs |= (1ULL << dst);
+                        } else {
+                            idvs_out_addr_regs &= ~(1ULL << dst);
+                        }
+                    }
                 }
-                if (is_pos && (std::strncmp(nm, "LD_ATTR", 7) == 0 ||
-                               std::strncmp(nm, "LEA_ATTR", 8) == 0 ||
-                               std::strncmp(nm, "LOAD", 4) == 0 ||
+                if (std::strncmp(nm, "LD_ATTR", 7) == 0 ||
+                    std::strncmp(nm, "LEA_ATTR", 8) == 0) {
+                    if (is_pos) pos_is_canonical = false;
+                    vs_uses_attr = true;
+                }
+                if (is_pos && (std::strncmp(nm, "LOAD", 4) == 0 ||
                                std::strncmp(nm, "STORE", 5) == 0 ||
                                std::strncmp(nm, "ATOM", 4) == 0)) {
                     pos_is_canonical = false;
                 }
-                if (std::strncmp(nm, "LD_ATTR", 7) == 0 ||
-                    std::strncmp(nm, "LEA_ATTR", 8) == 0 ||
-                    std::strncmp(nm, "STORE", 5) == 0 ||
-                    std::strncmp(nm, "ATOM", 4) == 0 ||
-                    std::strncmp(nm, "TEX", 3) == 0 ||
-                    std::strncmp(nm, "LD_TILE", 7) == 0 ||
-                    std::strncmp(nm, "BLEND", 5) == 0) {
+                if (std::strncmp(nm, "STORE", 5) == 0) {
+                    const bool has_s0 = (insn.num_srcs >= 1u && insn.src[0] < 0x80u);
+                    const uint8_t addr_r = has_s0 ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0xFFu;
+                    if (addr_r < 64u && ((idvs_out_addr_regs >> addr_r) & 1ULL) != 0ULL) {
+                        if (is_pos) pos_saw_idvs_out = true;
+                    } else {
+                        if (native_gpu_idvs_ok) native_reject_why = "STORE_non_idvs";
+                        native_gpu_idvs_ok = false;
+                    }
+                } else if (std::strncmp(nm, "ADR", 3) == 0 ||
+                           std::strncmp(nm, "ATOM", 4) == 0 ||
+                           std::strncmp(nm, "TEX", 3) == 0 ||
+                           std::strncmp(nm, "LD_TILE", 7) == 0 ||
+                           std::strncmp(nm, "BLEND", 5) == 0) {
+                    if (native_gpu_idvs_ok) native_reject_why = nm;
                     native_gpu_idvs_ok = false;
                 }
-                for (uint8_t si = 0; si < insn.num_srcs && si < 4u; ++si) {
-                    if (insn.src[si] < 0x80u && (insn.src[si] & 0x3Fu) == 62u) {
-                        native_gpu_idvs_ok = false;
+                /* Track registers written by this instruction for live-in r62 detection
+                 * and clear stale idvs_out_addr_regs bits on overwrite. */
+                if (insn.dst < 64u) {
+                    uint8_t nregs = 1u;
+                    if (std::strncmp(nm, "LD_", 3) == 0 || std::strncmp(nm, "LOAD", 4) == 0) {
+                        nregs = 4u;
+                    } else if (std::strncmp(nm, "LEA_", 4) == 0) {
+                        nregs = 2u;
+                    }
+                    const bool is_lea_buf = (std::strncmp(nm, "LEA_BUF", 7) == 0);
+                    for (uint8_t r = 0u; r < nregs && static_cast<uint32_t>(insn.dst) + r < 64u; ++r) {
+                        const uint8_t gr = static_cast<uint8_t>(insn.dst + r);
+                        reg_written |= (1ULL << gr);
+                        if (!is_lea_buf) idvs_out_addr_regs &= ~(1ULL << gr);
                     }
                 }
             }
@@ -3157,22 +3208,41 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 return reject("pos_decode", i);
             }
             if (!d.vary_code.empty() && !scan_idvs_stage(d.vary_code, false)) {
+                if (native_gpu_idvs_ok) native_reject_why = "vary_decode";
                 native_gpu_idvs_ok = false;
             }
         }
-        if (!pos_saw_st_cvt) {
+        if (!pos_saw_st_cvt && !pos_saw_idvs_out) {
             pos_is_canonical = false;
+            if (native_gpu_idvs_ok) native_reject_why = "no_pos_out";
             native_gpu_idvs_ok = false;
         }
         if (const char *dbg = std::getenv("PANTHOR_EXEC_DEBUG"); dbg && std::atoi(dbg) >= 2 && !d.is_fullscreen) {
+            const int dbg_lvl = std::atoi(dbg);
             std::fprintf(stderr,
-                         "[nterp_gfx] IDVS_ROUTE draw=%zu mode=%s canonical=%d native_ok=%d "
+                         "[nterp_gfx] IDVS_ROUTE draw=%zu mode=%s canonical=%d native_ok=%d why=%s "
                          "verts=%u pos_srt=0x%llx(%u) vary_srt=0x%llx(%u) frag_srt=0x%llx(%u)\n",
                          i, (pos_is_canonical || native_gpu_idvs_ok) ? "gpu_idvs" : "cpu_idvs",
-                         pos_is_canonical ? 1 : 0, native_gpu_idvs_ok ? 1 : 0, d.vertex_count,
+                         pos_is_canonical ? 1 : 0, native_gpu_idvs_ok ? 1 : 0, native_reject_why, d.vertex_count,
                          (unsigned long long)d.pos_srt_va, d.pos_srt_count,
                          (unsigned long long)d.vary_srt_va, d.vary_srt_count,
                          (unsigned long long)d.frag_srt_va, d.frag_srt_count);
+            if (dbg_lvl >= 3) {
+                auto dump_code = [](const char *tag, const std::vector<uint8_t> &code) {
+                    for (size_t off = 0; off + 8u <= code.size(); off += 8u) {
+                        uint64_t raw = 0;
+                        std::memcpy(&raw, code.data() + off, 8u);
+                        NterpInsn insn{};
+                        if (nterp_decode(raw, 11u, &insn) == NTERP_FAULT_NONE) {
+                            std::fprintf(stderr, "    %s[%02zu] %-18s raw=0x%016llx dst=%u srcs=(%u,%u,%u) fau_pg=%u\n",
+                                         tag, off / 8u, kNterpOpMeta[insn.opcode].name, (unsigned long long)raw,
+                                         insn.dst, insn.src[0], insn.src[1], insn.src[2], insn.fau_page);
+                        }
+                    }
+                };
+                dump_code("pos", d.pos_code);
+                dump_code("vary", d.vary_code);
+            }
         }
 
         vulkend_graphics_pass_t &p = out->passes[i];
@@ -3342,6 +3412,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 p.vs_vary_srt_table_count = d.vary_srt_va ? (d.vary_srt_count ? d.vary_srt_count : 8u) : 0u;
                 p.idvs_screen_space_pos = true;
                 p.idvs_frag_var_f16_mask = frag_var_f16_mask;
+                p.vs_use_bda_attr = vs_uses_attr;
             }
             uint32_t idx_type = (d.prim_flags >> 8) & 3u;
             if (idx_type != 0u && d.index_array_va != 0u) {
@@ -3358,7 +3429,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             } else {
                 p.indexed = false;
                 p.vertex_count = d.vertex_count;
-                p.first_vertex = d.first_vertex;
+                p.first_vertex = static_cast<uint32_t>(static_cast<int32_t>(d.first_vertex) + d.base_vertex);
             }
             p.instance_count = d.instance_count;
             p.first_instance = d.base_instance;

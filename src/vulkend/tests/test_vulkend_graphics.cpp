@@ -487,6 +487,60 @@ static void test_v96_depth_readback_and_depth_clip_disable(vulkend_device *dev, 
     std::printf("  [OK] v96 depth_clip_disable + D32_SFLOAT depth readback (z0=%.3f)\n", z0);
 }
 
+static void test_v97_gpu_idvs_bda_attr_directory(vulkend_device *dev, MockMmu &mmu) {
+    const uint64_t kAttrVbVa   = 0x520000ULL;
+    const uint64_t kAttrBufVa  = 0x530000ULL;
+    const uint64_t kAttrDescVa = 0x540000ULL;
+    mmu.map(kAttrVbVa,   4096, VULKEND_ACCESS_READ);
+    mmu.map(kAttrBufVa,  4096, VULKEND_ACCESS_READ);
+    mmu.map(kAttrDescVa, 4096, VULKEND_ACCESS_READ);
+
+    const float vb_data[9] = {
+        -1.0f, -1.0f, 0.0f,
+         3.0f, -1.0f, 0.0f,
+        -1.0f,  3.0f, 0.0f,
+    };
+    mmu.write(kAttrVbVa, vb_data, sizeof(vb_data));
+
+    /* Valhall Attribute Buffer Descriptor (32B): type=1 (1D array), stride=12, size=36, ptr=kAttrVbVa */
+    uint32_t attr_buf[8] = {};
+    attr_buf[0] = 1u;
+    attr_buf[1] = 12u;
+    attr_buf[2] = static_cast<uint32_t>(kAttrVbVa & 0xFFFFFFFFu);
+    attr_buf[3] = static_cast<uint32_t>(kAttrVbVa >> 32);
+    attr_buf[4] = sizeof(vb_data);
+    mmu.write(kAttrBufVa, attr_buf, sizeof(attr_buf));
+
+    /* Valhall Attribute Descriptor (8B): buf_idx=0, fmt22=0xb7010 (R32G32B32_SFLOAT), offset=0 */
+    uint32_t attr_desc[2] = {};
+    attr_desc[0] = (0xb7010u << 10);
+    attr_desc[1] = 0u;
+    mmu.write(kAttrDescVa, attr_desc, sizeof(attr_desc));
+
+    PassBundle b = make_base_pass(32, 32, 0x100000ULL, 0x110000ULL, 0x200000ULL, 0x210000ULL, 0, 0);
+    b.pass.rt_count = 1;
+    const uint64_t kVsSrdtVa = 0x550000ULL;
+    mmu.map(kVsSrdtVa, 4096, VULKEND_ACCESS_READ);
+    /* Valhall SRDT entries (16 bytes each): table 0 -> attr desc, table 1 -> attr buf desc */
+    uint64_t srdt[4] = {
+        (kAttrDescVa & ~0x3FULL) | 1ULL, 0ULL,
+        (kAttrBufVa  & ~0x3FULL) | 1ULL, 0ULL,
+    };
+    mmu.write(kVsSrdtVa, srdt, sizeof(srdt));
+
+    b.pass.vs_use_bda_attr = true;
+    b.pass.idvs_screen_space_pos = true;
+    b.pass.vs_srdt_va = kVsSrdtVa;
+    b.pass.vs_srt_table_count = 2u;
+    bind_bundle_ptrs(b);
+
+    CHECK(vulkend_exec_graphics(dev, &b.pass) == 0);
+    uint8_t px[4] = {};
+    mmu.read(0x200000ULL + (16u * 32u + 16u) * 4u, px, 4u);
+    CHECK(px[3] == 0xFFu);
+    std::printf("  [OK] v97 GPU IDVS BDA attribute directory staging + execution verified\n");
+}
+
 int main() {
     MockMmu mmu;
     vulkend_config_t cfg{};
@@ -509,6 +563,7 @@ int main() {
     test_afbc_texture_and_rt_roundtrip(dev, mmu);
     test_graphics_fault_traps(dev, mmu);
     test_v96_depth_readback_and_depth_clip_disable(dev, mmu);
+    test_v97_gpu_idvs_bda_attr_directory(dev, mmu);
 
     vulkend_device_destroy(dev);
     std::printf("[PASS] test_vulkend_graphics\n");

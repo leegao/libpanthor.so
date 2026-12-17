@@ -30,15 +30,56 @@ void scan_cfg_gfx(const VhCfg &cfg,
                   bool is_secondary,
                   VhShaderStage stage,
                   uint8_t gpu_arch,
+                  bool vs_use_bda_attr,
                   VhGfxScanResult &res) noexcept {
+    uint64_t idvs_pos_regs = 0ULL;
+    uint64_t idvs_vary_regs = 0ULL;
     for (const auto &insn : cfg.insns) {
         if (insn.opcode >= kVhTotalSpecs) continue;
         const VhLowerRule &rule = kVhLowerRules[insn.opcode];
         if (rule.dispatch == VH_LDISP_MEM) {
             if (rule.op == VH_LOP_LD_ATTR) {
-                const bool is_imm = (rule.op_flags & 1u) != 0u;
-                const uint32_t idx = is_imm ? (static_cast<uint32_t>((insn.raw >> 20) & 0xFu)) : 0u;
-                res.attr_in_loc_mask |= (1u << (idx & 0xFu));
+                if (!vs_use_bda_attr) {
+                    const bool is_imm = (rule.op_flags & 1u) != 0u;
+                    const uint32_t idx = is_imm ? (static_cast<uint32_t>((insn.raw >> 20) & 0xFu)) : 0u;
+                    res.attr_in_loc_mask |= (1u << (idx & 0xFu));
+                }
+            } else if (rule.op == VH_LOP_LEA_BUF && stage == VhShaderStage::Vertex) {
+                uint32_t tbl = static_cast<uint32_t>((insn.raw >> 8) & 0xFu);
+                if ((tbl & 12u) == 12u) tbl |= 60u;
+                const uint32_t idx = static_cast<uint32_t>((insn.raw >> 12) & 0xFu);
+                const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                     : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                if (dst < 64u) {
+                    idvs_pos_regs &= ~(1ULL << dst);
+                    idvs_vary_regs &= ~(1ULL << dst);
+                    if (tbl == 61u && idx == 0u) {
+                        if (is_secondary) idvs_vary_regs |= (1ULL << dst);
+                        else idvs_pos_regs |= (1ULL << dst);
+                    } else if (tbl == 60u || (tbl == 61u && idx == 1u)) {
+                        idvs_vary_regs |= (1ULL << dst);
+                    }
+                }
+            } else if (rule.op == VH_LOP_STORE && stage == VhShaderStage::Vertex) {
+                const bool has_s0 = (insn.num_srcs > 0u && insn.src[0] != 0xFFu && insn.src[0] < 128u);
+                const uint8_t s0 = has_s0 ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0xFFu;
+                const int32_t imm_off = static_cast<int32_t>(static_cast<int16_t>(insn.imm32 & 0xFFFFu));
+                const uint32_t xfer = rule.mem_bytes ? static_cast<uint32_t>(rule.mem_bytes) : 4u;
+                if (s0 < 64u && ((idvs_pos_regs >> s0) & 1ULL) != 0ULL) {
+                    res.uses_st_cvt = true;
+                    if (imm_off == 16 || imm_off == 64 || xfer <= 4u) {
+                        res.writes_point_size = true;
+                    }
+                } else if (s0 < 64u && ((idvs_vary_regs >> s0) & 1ULL) != 0ULL && imm_off >= 0) {
+                    res.uses_idvs_vary_buf_store = true;
+                    const uint32_t boff = static_cast<uint32_t>(imm_off);
+                    const uint32_t loc = ((boff & 15u) != 0u) ? (8u + ((boff / 16u) & 7u))
+                                                              : ((boff / 16u) & 7u);
+                    res.var_out_loc_mask |= (1u << loc);
+                    if ((boff & 15u) == 0u && xfer > 8u && loc < 8u) {
+                        res.var_out_loc_mask |= (1u << (loc + 8u));
+                    }
+                }
             } else if (rule.op == VH_LOP_ST_CVT) {
                 res.uses_st_cvt = true;
                 if (stage == VhShaderStage::Vertex) {
@@ -53,6 +94,10 @@ void scan_cfg_gfx(const VhCfg &cfg,
                 }
             }
             continue;
+        }
+        if (insn.dst < 64u) {
+            idvs_pos_regs &= ~(1ULL << insn.dst);
+            idvs_vary_regs &= ~(1ULL << insn.dst);
         }
         for (uint8_t si = 0u; si < insn.num_srcs && si < 4u; ++si) {
             if (insn.src[si] < 0x80u) {
@@ -104,12 +149,13 @@ VhGfxScanResult vh_scan_gfx_usage(const VhCfg &primary_cfg,
                                   const VhCfg *secondary_cfg,
                                   VhShaderStage stage,
                                   uint8_t gpu_arch,
-                                  uint32_t extra_var_in_loc_mask) noexcept {
+                                  uint32_t extra_var_in_loc_mask,
+                                  bool vs_use_bda_attr) noexcept {
     VhGfxScanResult res{};
     res.var_in_loc_mask = extra_var_in_loc_mask;
-    scan_cfg_gfx(primary_cfg, false, stage, gpu_arch, res);
+    scan_cfg_gfx(primary_cfg, false, stage, gpu_arch, vs_use_bda_attr, res);
     if (secondary_cfg) {
-        scan_cfg_gfx(*secondary_cfg, true, stage, gpu_arch, res);
+        scan_cfg_gfx(*secondary_cfg, true, stage, gpu_arch, vs_use_bda_attr, res);
     }
     return res;
 }
@@ -232,6 +278,14 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
             if (debug_symbols_) mod_.debug_name(pos_written_var_, "pos_written");
             out_interface.push_back(pos_written_var_);
         }
+        if (scan_.uses_idvs_vary_buf_store) {
+            const SpvTypeId t_u32 = mod_.type_int(32u, false);
+            const SpvTypeId t_ptr_priv_u32 = mod_.type_pointer(spv::StorageClass::Private, t_u32);
+            for (uint32_t wi = 0u; wi < 32u; ++wi) {
+                vary_priv_words_[wi] = mod_.emit_global_variable(t_ptr_priv_u32, spv::StorageClass::Private);
+                out_interface.push_back(vary_priv_words_[wi]);
+            }
+        }
         return;
     }
 
@@ -344,6 +398,15 @@ void VhGfxLower::emit_function_vars() {}
 void VhGfxLower::init_function_state() {
     if (pos_written_var_.valid()) {
         mod_.emit_store(pos_written_var_, mod_.const_bool(false));
+    }
+    if (scan_.uses_idvs_vary_buf_store) {
+        const SpvId c0 = mod_.const_u32(0u);
+        const SpvId c1f = mod_.const_u32(0x3F800000u);
+        for (uint32_t wi = 0u; wi < 32u; ++wi) {
+            if (vary_priv_words_[wi].valid()) {
+                mod_.emit_store(vary_priv_words_[wi], ((wi & 3u) == 3u) ? c1f : c0);
+            }
+        }
     }
     if (stage_ == VhShaderStage::Fragment || stage_ == VhShaderStage::Blend) {
         const SpvTypeId t_f32 = mod_.type_float(32u);
@@ -513,11 +576,9 @@ bool VhGfxLower::lower_st_cvt(VhLowerCtx &ctx, const VhInsn &insn) {
     const SpvId v4 = pack_u32x4_to_v4f32(w[0], w[1], w[2], w[3]);
 
     if (stage_ == VhShaderStage::Vertex) {
-        const SpvTypeId t_u32 = mod_.type_int(32u, false);
         const SpvTypeId t_f32 = mod_.type_float(32u);
         const SpvTypeId t_v2f32 = mod_.type_vector(t_f32, 2u);
         const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
-        const SpvTypeId t_bool = mod_.type_bool();
         if (in_varying_pass_) {
             const uint32_t loc = ((byte_off & 15u) != 0u) ? (8u + ((byte_off / 16u) & 7u)) : ((byte_off / 16u) & 7u);
             if (var_out_vars_[loc].valid()) {
@@ -548,48 +609,121 @@ bool VhGfxLower::lower_st_cvt(VhLowerCtx &ctx, const VhInsn &insn) {
                 store_gl_point_size(mod_.emit_bitcast(t_f32, w[0]));
             }
         } else {
-            SpvId pos_v4 = v4;
-            if (idvs_screen_space_pos_ && fau_buf_.valid() && t_ptr_ssbo_u32_.valid()) {
-                auto load_meta_f32 = [&](uint32_t idx) -> SpvId {
-                    const SpvId idxs[2] = {mod_.const_u32(0u), mod_.const_u32(idvs_meta_fau_offset_words_ + idx)};
-                    const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, fau_buf_, idxs);
-                    return mod_.emit_bitcast(t_f32, mod_.emit_load(t_u32, ptr));
-                };
-                const SpvId inv_fb_w = load_meta_f32(0u);
-                const SpvId inv_fb_h = load_meta_f32(1u);
-                const SpvId sx = mod_.emit_bitcast(t_f32, w[0]);
-                const SpvId sy = mod_.emit_bitcast(t_f32, w[1]);
-                SpvId sz = mod_.emit_bitcast(t_f32, w[2]);
-                const SpvId inv_w = mod_.emit_bitcast(t_f32, w[3]);
-                const SpvId clip_w = mod_.emit_f_div(t_f32, mod_.const_f32(1.0f), inv_w);
-                const SpvId ndc_x = mod_.emit_f_sub(
-                    t_f32, mod_.emit_f_mul(t_f32, mod_.emit_f_mul(t_f32, sx, inv_fb_w), mod_.const_f32(2.0f)),
-                    mod_.const_f32(1.0f));
-                const SpvId ndc_y = mod_.emit_f_sub(
-                    t_f32, mod_.emit_f_mul(t_f32, mod_.emit_f_mul(t_f32, sy, inv_fb_h), mod_.const_f32(2.0f)),
-                    mod_.const_f32(1.0f));
-                if (!idvs_depth_clamp_enable_) {
-                    const SpvId lt0 = mod_.emit_f_ord_less_than(t_bool, sz, mod_.const_f32(0.0f));
-                    const SpvId ge_eps = mod_.emit_f_ord_greater_than_equal(t_bool, sz, mod_.const_f32(-1e-3f));
-                    sz = mod_.emit_select(t_f32, mod_.emit_logical_and(t_bool, lt0, ge_eps), mod_.const_f32(0.0f), sz);
-                    const SpvId gt1 = mod_.emit_f_ord_greater_than(t_bool, sz, mod_.const_f32(1.0f));
-                    const SpvId le_eps = mod_.emit_f_ord_less_than_equal(t_bool, sz, mod_.const_f32(1.001f));
-                    sz = mod_.emit_select(t_f32, mod_.emit_logical_and(t_bool, gt1, le_eps), mod_.const_f32(1.0f), sz);
-                }
-                pos_v4 = mod_.emit_composite_construct(
-                    t_v4f32, std::array<SpvId, 4>{
-                                 mod_.emit_f_mul(t_f32, ndc_x, clip_w),
-                                 mod_.emit_f_mul(t_f32, ndc_y, clip_w),
-                                 mod_.emit_f_mul(t_f32, sz, clip_w),
-                                 clip_w});
-            }
-            store_gl_position(pos_v4);
-            if (pos_written_var_.valid()) {
-                mod_.emit_store(pos_written_var_, mod_.const_bool(true));
-            }
+            emit_idvs_position_write(w);
         }
     }
     return !mod_.oom();
+}
+
+void VhGfxLower::emit_idvs_position_write(const SpvId w[4]) {
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_f32 = mod_.type_float(32u);
+    const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
+    const SpvTypeId t_bool = mod_.type_bool();
+    SpvId pos_v4 = pack_u32x4_to_v4f32(w[0], w[1], w[2], w[3]);
+    if (idvs_screen_space_pos_ && fau_buf_.valid() && t_ptr_ssbo_u32_.valid()) {
+        auto load_meta_f32 = [&](uint32_t idx) -> SpvId {
+            const SpvId idxs[2] = {mod_.const_u32(0u), mod_.const_u32(idvs_meta_fau_offset_words_ + idx)};
+            const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, fau_buf_, idxs);
+            return mod_.emit_bitcast(t_f32, mod_.emit_load(t_u32, ptr));
+        };
+        const SpvId inv_fb_w = load_meta_f32(0u);
+        const SpvId inv_fb_h = load_meta_f32(1u);
+        const SpvId sx = mod_.emit_bitcast(t_f32, w[0]);
+        const SpvId sy = mod_.emit_bitcast(t_f32, w[1]);
+        SpvId sz = mod_.emit_bitcast(t_f32, w[2]);
+        const SpvId inv_w = mod_.emit_bitcast(t_f32, w[3]);
+        const SpvId clip_w = mod_.emit_f_div(t_f32, mod_.const_f32(1.0f), inv_w);
+        const SpvId ndc_x = mod_.emit_f_sub(
+            t_f32, mod_.emit_f_mul(t_f32, mod_.emit_f_mul(t_f32, sx, inv_fb_w), mod_.const_f32(2.0f)),
+            mod_.const_f32(1.0f));
+        const SpvId ndc_y = mod_.emit_f_sub(
+            t_f32, mod_.emit_f_mul(t_f32, mod_.emit_f_mul(t_f32, sy, inv_fb_h), mod_.const_f32(2.0f)),
+            mod_.const_f32(1.0f));
+        if (!idvs_depth_clamp_enable_) {
+            const SpvId lt0 = mod_.emit_f_ord_less_than(t_bool, sz, mod_.const_f32(0.0f));
+            const SpvId ge_eps = mod_.emit_f_ord_greater_than_equal(t_bool, sz, mod_.const_f32(-1e-3f));
+            sz = mod_.emit_select(t_f32, mod_.emit_logical_and(t_bool, lt0, ge_eps), mod_.const_f32(0.0f), sz);
+            const SpvId gt1 = mod_.emit_f_ord_greater_than(t_bool, sz, mod_.const_f32(1.0f));
+            const SpvId le_eps = mod_.emit_f_ord_less_than_equal(t_bool, sz, mod_.const_f32(1.001f));
+            sz = mod_.emit_select(t_f32, mod_.emit_logical_and(t_bool, gt1, le_eps), mod_.const_f32(1.0f), sz);
+        }
+        pos_v4 = mod_.emit_composite_construct(
+            t_v4f32, std::array<SpvId, 4>{
+                         mod_.emit_f_mul(t_f32, ndc_x, clip_w),
+                         mod_.emit_f_mul(t_f32, ndc_y, clip_w),
+                         mod_.emit_f_mul(t_f32, sz, clip_w),
+                         clip_w});
+    }
+    store_gl_position(pos_v4);
+    if (pos_written_var_.valid()) {
+        mod_.emit_store(pos_written_var_, mod_.const_bool(true));
+    }
+}
+
+void VhGfxLower::emit_idvs_buf_store(bool is_pos_buf, uint32_t byte_off, uint32_t xfer_bytes, const SpvId words[4]) {
+    if (stage_ != VhShaderStage::Vertex) return;
+    const SpvTypeId t_f32 = mod_.type_float(32u);
+    const SpvTypeId t_v2f32 = mod_.type_vector(t_f32, 2u);
+    if (is_pos_buf) {
+        if ((byte_off == 16u || byte_off == 64u || xfer_bytes <= 4u) && scan_.writes_point_size) {
+            if (idvs_screen_space_pos_ || xfer_bytes == 2u) {
+                const SpvId lo = mod_.emit_glsl_ext(t_v2f32, spv::GLSLstd450::UnpackHalf2x16,
+                                                    std::array<SpvId, 1>{words[0]});
+                const uint32_t c0[1] = {0u};
+                store_gl_point_size(mod_.emit_composite_extract(t_f32, lo, c0));
+            } else {
+                store_gl_point_size(mod_.emit_bitcast(t_f32, words[0]));
+            }
+        } else if (byte_off == 0u && xfer_bytes >= 12u) {
+            emit_idvs_position_write(words);
+        }
+        return;
+    }
+    if (!scan_.uses_idvs_vary_buf_store) return;
+    const uint32_t nwords = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
+    const uint32_t base_w = byte_off / 4u;
+    for (uint32_t w = 0u; w < nwords; ++w) {
+        const uint32_t idx = base_w + w;
+        if (idx < 32u && vary_priv_words_[idx].valid()) {
+            mod_.emit_store(vary_priv_words_[idx], words[w]);
+        }
+    }
+}
+
+void VhGfxLower::emit_vertex_vary_flush() {
+    if (stage_ != VhShaderStage::Vertex || !scan_.uses_idvs_vary_buf_store) return;
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_f32 = mod_.type_float(32u);
+    const SpvTypeId t_v2f32 = mod_.type_vector(t_f32, 2u);
+    const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
+    for (uint32_t loc = 0u; loc < kMaxLocations; ++loc) {
+        if (!var_out_vars_[loc].valid()) continue;
+        const uint32_t base_w = (loc < 8u) ? (loc * 4u) : ((loc - 8u) * 4u + 2u);
+        SpvId w[4] = {mod_.const_u32(0u), mod_.const_u32(0u), mod_.const_u32(0u), mod_.const_u32(0x3F800000u)};
+        const uint32_t cnt = (loc < 8u) ? 4u : 2u;
+        for (uint32_t c = 0u; c < cnt; ++c) {
+            if (base_w + c < 32u && vary_priv_words_[base_w + c].valid()) {
+                w[c] = mod_.emit_load(t_u32, vary_priv_words_[base_w + c]);
+            }
+        }
+        SpvId out_v4 = pack_u32x4_to_v4f32(w[0], w[1], w[2], w[3]);
+        if (((idvs_frag_var_f16_mask_ >> loc) & 1u) != 0u) {
+            const SpvId lo = mod_.emit_glsl_ext(t_v2f32, spv::GLSLstd450::UnpackHalf2x16,
+                                                std::array<SpvId, 1>{w[0]});
+            const SpvId hi = mod_.emit_glsl_ext(t_v2f32, spv::GLSLstd450::UnpackHalf2x16,
+                                                std::array<SpvId, 1>{w[1]});
+            const uint32_t c0[1] = {0u};
+            const uint32_t c1[1] = {1u};
+            out_v4 = mod_.emit_composite_construct(
+                t_v4f32, std::array<SpvId, 4>{
+                             mod_.emit_composite_extract(t_f32, lo, c0),
+                             mod_.emit_composite_extract(t_f32, lo, c1),
+                             mod_.emit_composite_extract(t_f32, hi, c0),
+                             mod_.emit_composite_extract(t_f32, hi, c1)});
+        }
+        mod_.emit_store(var_out_vars_[loc], out_v4);
+    }
 }
 
 bool VhGfxLower::lower_ld_cvt(VhLowerCtx &ctx, const VhInsn &insn) {

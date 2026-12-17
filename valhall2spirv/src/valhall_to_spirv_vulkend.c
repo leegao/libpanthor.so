@@ -113,6 +113,7 @@ static int v2s_translate_to_spirv(void *ctx,
         (req->idvs_frag_var_f16_mask * 0x9E3779B1u) ^
         ((uint32_t)req->frag_rt_uint_mask * 0x85EBCA6Bu) ^
         (req->frag_use_bda_tex ? 0x3C6EF372u : 0u) ^
+        (req->vs_use_bda_attr ? 0x517CC1B7u : 0u) ^
         (req->workgroup_size[0] * 0x27D4EB2Du) ^
         (req->workgroup_size[1] * 0x165667B1u) ^
         (req->workgroup_size[2] * 0xD3A2646Cu);
