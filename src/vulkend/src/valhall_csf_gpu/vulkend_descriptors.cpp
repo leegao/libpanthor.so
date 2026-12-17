@@ -1,4 +1,5 @@
 #include "vulkend_csf_internal.h"
+#include "vulkend/vulkend_desc_audit.h"
 #include "vulkend_csf_v10_v14_gen.h"
 
 #include <algorithm>
@@ -69,6 +70,13 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
             continue;
         }
         if (desc_type == 1u) {
+            if (!maybe_ddk_table && desc_bytes >= 32u && vulkend_strict_emu_enabled()) {
+                vulkend_desc_audit_finding_t finding{};
+                if (vulkend_audit_sampler_words(buf_words, 8u, &finding)) {
+                    vulkend_desc_audit_log(&finding, "srt_sampler");
+                    return false;
+                }
+            }
             SrtSamplerDesc sd{};
             sd.table_idx = table_idx;
             sd.entry_idx = entry_idx;
@@ -105,6 +113,13 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
             continue;
         }
         if (desc_type == 2u) {
+            if (!maybe_ddk_table && desc_bytes >= 32u && vulkend_strict_emu_enabled()) {
+                vulkend_desc_audit_finding_t finding{};
+                if (vulkend_audit_texture_words(buf_words, 8u, &finding)) {
+                    vulkend_desc_audit_log(&finding, "srt_texture");
+                    return false;
+                }
+            }
             const uint32_t tex_dim = (buf_words[0] >> 4) & 7u;
             const uint32_t fmt22 = (buf_words[0] >> 10) & 0x3FFFFFu;
             const uint32_t tw = (buf_words[1] & 0xFFFFu) + 1u;

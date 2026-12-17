@@ -365,10 +365,12 @@ static inline uint32_t bda_hash_slot_index(uint64_t guest_vpn, uint32_t slot_cou
     return h & (slot_count - 1u);
 }
 
-uint32_t vulkend_mem_bda_fill_hash_table(struct vulkend_mem *mem,
-                                         uint32_t as_nr,
-                                         vulkend_bda_hash_slot_t *slots,
-                                         uint32_t slot_count) {
+uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
+                                            uint32_t as_nr,
+                                            vulkend_bda_hash_slot_t *slots,
+                                            uint32_t slot_count,
+                                            uint32_t *out_overflowed) {
+    if (out_overflowed) *out_overflowed = 0u;
     if (!slots || slot_count == 0u || (slot_count & (slot_count - 1u)) != 0u) return 0u;
     std::memset(slots, 0, static_cast<size_t>(slot_count) * sizeof(vulkend_bda_hash_slot_t));
     if (!mem) return 0u;
@@ -404,13 +406,20 @@ uint32_t vulkend_mem_bda_fill_hash_table(struct vulkend_mem *mem,
             if (!placed) ++overflowed;
         }
     }
+    if (out_overflowed) *out_overflowed = overflowed;
     if (overflowed > 0u) {
         std::fprintf(stderr,
-                     "[vulkend_mem] WARNING: BDA hash table overflow on AS %u: "
-                     "dropped %u pages (capacity=%u slots)\n",
+                     "[EMU_FAIL_LOUD] [BDA_HASH_OVERFLOW] as=%u dropped=%u capacity=%u\n",
                      as_nr, overflowed, slot_count);
     }
     return inserted;
+}
+
+uint32_t vulkend_mem_bda_fill_hash_table(struct vulkend_mem *mem,
+                                         uint32_t as_nr,
+                                         vulkend_bda_hash_slot_t *slots,
+                                         uint32_t slot_count) {
+    return vulkend_mem_bda_fill_hash_table_ex(mem, as_nr, slots, slot_count, nullptr);
 }
 
 uint64_t vulkend_mem_bda_lookup_hash_table(const vulkend_bda_hash_slot_t *slots,

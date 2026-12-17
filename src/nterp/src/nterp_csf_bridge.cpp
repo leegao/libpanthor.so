@@ -1041,18 +1041,25 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     const bool prefer_v2s =
         (g_exec_backend_mode.load(std::memory_order_relaxed) ==
          static_cast<int>(ExecBackendMode::Valhall2Spirv));
+    const bool strict_emu = []() {
+        const char *e = std::getenv("PANTHOR_STRICT_EMU");
+        return e != nullptr && e[0] == '1';
+    }();
     const bool over_nterp_cap = (max_threads > 0u && total_threads > max_threads);
     if (over_nterp_cap && kMaxVulkendComputeThreads > 0u &&
         total_threads > kMaxVulkendComputeThreads) {
-        if (g_debug_log.load(std::memory_order_relaxed) > 0) {
-            std::fprintf(stderr, "[nterp_csf_bridge] BUDGET_SKIP shader=0x%llx threads=%llu cap=%llu\n",
+        const bool fail_loud = strict_emu || (prefer_v2s && !is_allow_nterp_fallback_enabled());
+        if (fail_loud || g_debug_log.load(std::memory_order_relaxed) > 0) {
+            std::fprintf(stderr,
+                         "%s[COMPUTE_BUDGET_EXCEEDED] shader=0x%llx threads=%llu cap=%llu\n",
+                         fail_loud ? "[EMU_FAIL_LOUD] " : "[nterp_csf_bridge] ",
                          static_cast<unsigned long long>(dec->shader_va),
                          static_cast<unsigned long long>(total_threads),
                          static_cast<unsigned long long>(kMaxVulkendComputeThreads));
         }
         vulkend_mem_destroy(mem);
         g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
-        return 0;
+        return fail_loud ? -1 : 0;
     }
     if (prefer_v2s || over_nterp_cap) {
         uint64_t sh_hash = dec->shader_hash;
@@ -1109,9 +1116,16 @@ static int csf_vulkend_hook_cb(void * /*user*/,
             }
             const uint64_t max_fallback_threads = has_backward_branch ? 65536ULL : 524288ULL;
             if (total_threads > max_fallback_threads) {
+                if (strict_emu) {
+                    std::fprintf(stderr,
+                                 "[EMU_FAIL_LOUD] [COMPUTE_BUDGET_EXCEEDED] fallback shader=0x%llx threads=%llu cap=%llu\n",
+                                 static_cast<unsigned long long>(dec->shader_va),
+                                 static_cast<unsigned long long>(total_threads),
+                                 static_cast<unsigned long long>(max_fallback_threads));
+                }
                 vulkend_mem_destroy(mem);
                 g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
-                return 0;
+                return strict_emu ? -1 : 0;
             }
         }
     }

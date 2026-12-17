@@ -167,11 +167,27 @@ static void csffw_write_reg64(struct csffw_emu_state *st, uint32_t even_reg, uin
     st->cshwif_regs[even_reg + 1] = (uint32_t)(val >> 32);
 }
 
+static int csffw_strict_emu_enabled(void) {
+    const char *e = getenv("PANTHOR_STRICT_EMU");
+    return (e != NULL && e[0] == '1');
+}
+
 void default_valhall_gpu_run_stub(struct csffw_emu_state *st,
                                   const MaliCsfGpuRunInfo *info,
                                   void *user_data) {
     (void)user_data;
     if (!st || !info) return;
+    if (csffw_strict_emu_enabled()) {
+        fprintf(stderr,
+                "[EMU_FAIL_LOUD] [CSF_STUB_FALLBACK] default_valhall_gpu_run_stub invoked for op=%s(0x%02x) pc=0x%llx\n",
+                csffw_opcode_name(info->opcode), (unsigned)info->opcode,
+                (unsigned long long)st->cshwif_pc);
+        st->fault_code = 73U; /* CS_INVALID_INSTRUCTION / CS_FATAL */
+        st->fault_pc = st->cshwif_pc;
+        st->csi_state = CSFFW_CSI_FAULT;
+        st->stats.fault_ops++;
+        return;
+    }
 
     switch (info->opcode) {
     case CS_OPCODE_RUN_COMPUTE:
@@ -835,8 +851,13 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
     }
 
     default:
-        /* Unknown non-critical CSF v11 extension opcodes are ignored so streams
-         * containing newer hardware hints still execute to SYNC_ADD completion. */
+        if (csffw_strict_emu_enabled()) {
+            fprintf(stderr,
+                    "[EMU_FAIL_LOUD] [CSF_UNHANDLED_OPCODE] op=0x%02x pc=0x%llx raw=0x%016llx\n",
+                    opcode, (unsigned long long)st->cshwif_pc, (unsigned long long)insn);
+            return csffw_raise_invalid_insn_fault(st);
+        }
+        /* Legacy non-strict mode: ignore unknown CSF v11 extension opcodes. */
         return CSFFW_OP_RET_COMPLETED;
     }
 }

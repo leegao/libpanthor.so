@@ -1,6 +1,7 @@
 #include "vulkend/vulkend_format_tile.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -581,26 +582,14 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
                             }
                         }
                     } else {
-                        // Delta-compressed subblock: sz_code bytes of payload; verify bounds
-                        if (cursor + sz_code > afbc_src_size) {
-                            return VULKEND_FAULT_DATA_INVALID;
-                        }
-                        // Base pixel in first desc->bpp bytes (broadcast if sz_code < uncomp_sub_bytes)
-                        uint8_t base_px[4] = {};
-                        uint32_t copy_n = std::min<uint32_t>(sz_code, desc->bpp);
-                        std::memcpy(base_px, afbc_src + cursor, copy_n);
-                        if (desc->ytr) ytr_inverse(base_px, desc->bpp);
-                        cursor += sz_code;
-                        for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
-                            uint32_t py = base_y + sub_y * 4u + py_l;
-                            if (py >= desc->height) break;
-                            uint8_t *row = linear_dst + static_cast<size_t>(py) * linear_row_stride;
-                            for (uint32_t px_l = 0; px_l < 4u; ++px_l) {
-                                uint32_t px = base_x + sub_x * 4u + px_l;
-                                if (px >= desc->width) break;
-                                std::memcpy(row + static_cast<size_t>(px) * desc->bpp, base_px, desc->bpp);
-                            }
-                        }
+                        // Delta-compressed AFBC subblocks are not yet decoded; fail loud
+                        // rather than silently broadcasting a single pixel across the 4x4 block.
+                        std::fprintf(stderr,
+                                     "[EMU_FAIL_LOUD] [AFBC_UNSUPPORTED] delta-compressed subblock "
+                                     "sz_code=%u bpp=%u sb=(%u,%u) sub=(%u,%u) img=%ux%u ytr=%d\n",
+                                     sz_code, desc->bpp, sbx, sby, sub_x, sub_y,
+                                     desc->width, desc->height, desc->ytr ? 1 : 0);
+                        return VULKEND_FAULT_DATA_INVALID;
                     }
                 }
             }
@@ -651,25 +640,12 @@ vulkend_fault_kind_t vulkend_afrc_decode(const vulkend_afrc_desc_t *desc,
     uint32_t bpp = ((desc->afrc_format & 3u) + 1u); // R8=1, RG8=2, RGB8=3, RGBA8=4
     if (linear_row_stride < desc->width * bpp) return VULKEND_FAULT_DATA_INVALID;
 
-    for (uint32_t y_t = 0; y_t < ty; ++y_t) {
-        for (uint32_t x_t = 0; x_t < tx; ++x_t) {
-            const uint8_t *cu = afrc_src + (static_cast<size_t>(y_t) * tx + x_t) * cu_bytes;
-            // Fixed-rate coding unit: first bpp bytes carry DC base color when compressed
-            uint8_t dc[4] = {};
-            std::memcpy(dc, cu, bpp);
-            for (uint32_t ly = 0; ly < 4u; ++ly) {
-                uint32_t py = y_t * 4u + ly;
-                if (py >= desc->height) break;
-                uint8_t *row = linear_dst + static_cast<size_t>(py) * linear_row_stride;
-                for (uint32_t lx = 0; lx < 4u; ++lx) {
-                    uint32_t px = x_t * 4u + lx;
-                    if (px >= desc->width) break;
-                    std::memcpy(row + static_cast<size_t>(px) * bpp, dc, bpp);
-                }
-            }
-        }
-    }
-    return VULKEND_FAULT_NONE;
+    std::fprintf(stderr,
+                 "[EMU_FAIL_LOUD] [AFRC_UNSUPPORTED] fmt=0x%x block_size=%u cu_bytes=%u img=%ux%u\n",
+                 static_cast<unsigned>(desc->afrc_format),
+                 static_cast<unsigned>(desc->block_size),
+                 cu_bytes, desc->width, desc->height);
+    return VULKEND_FAULT_DATA_INVALID;
 }
 
 } // extern "C"

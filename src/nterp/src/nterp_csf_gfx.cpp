@@ -2,6 +2,7 @@
 #include "nterp/nterp_gfx.h"
 #include "nterp/nterp_vulkend_adapter.h"
 #include "vulkend/vulkend.h"
+#include "vulkend/vulkend_desc_audit.h"
 
 #include <algorithm>
 #include <cmath>
@@ -232,6 +233,8 @@ static NterpVec4 mali_blend_shader_cb(const NterpVec4 &src, const NterpVec4 &dst
 
 struct DepthStencilDesc {
     bool stencil_enable = false;
+    bool has_raw = false;
+    uint32_t raw[8] = {};
     bool depth_write = false;
     bool depth_test = false;
     bool depth_cull_enable = true;
@@ -399,6 +402,8 @@ static void parse_blend_and_ds_raw(struct vulkend_mem *mem,
             draw.ds.depth_write = ((ds[4] >> 27) & 1u) != 0;
             draw.ds.depth_func = (ds[4] >> 29) & 7u;
             draw.ds.depth_test = (draw.ds.depth_func != 7u) || draw.ds.depth_write;
+            draw.ds.has_raw = true;
+            for (int k = 0; k < 8; ++k) draw.ds.raw[k] = ds[k];
         }
     }
 }
@@ -2566,6 +2571,15 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         return false;
     };
 
+    const bool strict_emu = vulkend_strict_emu_enabled();
+    if (strict_emu) {
+        vulkend_desc_audit_finding_t finding{};
+        if (vulkend_audit_fbd_words(fbp, 16u, &finding)) {
+            vulkend_desc_audit_log(&finding, "gfx_prepare");
+            return reject("strict_desc_audit_fbd", finding.word_index, finding.value);
+        }
+    }
+
     uint32_t width = (fbp[8] & 0xFFFFu) + 1u;
     uint32_t height = ((fbp[8] >> 16) & 0xFFFFu) + 1u;
     uint32_t min_x = fbp[9] & 0xFFFFu;
@@ -2705,6 +2719,13 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         if (!vulkend_mem_read(mem, as_nr, rt_base_va + rt * 64ULL, rtd, sizeof(rtd), VULKEND_ACCESS_READ).ok) {
             return false;
         }
+        if (strict_emu) {
+            vulkend_desc_audit_finding_t finding{};
+            if (vulkend_audit_rt_words(rtd, 16u, &finding)) {
+                vulkend_desc_audit_log(&finding, "gfx_prepare");
+                return reject("strict_desc_audit_rt", rt, finding.value);
+            }
+        }
         uint32_t int_fmt = (rtd[0] >> 26) & 0x3Fu;
         bool write_en = (rtd[1] & 1u) != 0;
         uint32_t wb_fmt = (rtd[1] >> 3) & 0x1Fu;
@@ -2786,6 +2807,27 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             crt.clear_color[1] = crgba.y;
             crt.clear_color[2] = crgba.z;
             crt.clear_color[3] = crgba.w;
+        }
+    }
+
+    if (strict_emu) {
+        for (size_t di = 0; di < draws.size(); ++di) {
+            const QueuedGfxDraw &draw = draws[di];
+            vulkend_desc_audit_finding_t finding{};
+            if (vulkend_audit_dcd_flags0(draw.dcd_flags0, &finding)) {
+                vulkend_desc_audit_log(&finding, "gfx_prepare");
+                return reject("strict_desc_audit_dcd", di, finding.value);
+            }
+            for (uint32_t bi = 0; bi < draw.blend_count && bi < 8u; ++bi) {
+                if (vulkend_audit_bd_words(draw.blends[bi].raw, 4u, &finding)) {
+                    vulkend_desc_audit_log(&finding, "gfx_prepare");
+                    return reject("strict_desc_audit_bd", bi, finding.value);
+                }
+            }
+            if (draw.ds.has_raw && vulkend_audit_zsd_words(draw.ds.raw, 8u, &finding)) {
+                vulkend_desc_audit_log(&finding, "gfx_prepare");
+                return reject("strict_desc_audit_zsd", di, finding.value);
+            }
         }
     }
 

@@ -188,6 +188,16 @@ uint32_t vulkend_mem_bda_fill_hash_table(struct vulkend_mem *mem,
                                          uint32_t slot_count);
 
 /**
+ * Same as vulkend_mem_bda_fill_hash_table, additionally reporting the number of
+ * dropped pages via out_overflowed (if non-NULL) so callers can fail loudly.
+ */
+uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
+                                            uint32_t as_nr,
+                                            vulkend_bda_hash_slot_t *slots,
+                                            uint32_t slot_count,
+                                            uint32_t *out_overflowed);
+
+/**
  * CPU reference lookup matching the GPU %fn_bda_translate linear-probe hash
  * algorithm. Returns the translated host BDA (page_base + page_off), or 0 if
  * the 48-bit guest VA is unmapped.

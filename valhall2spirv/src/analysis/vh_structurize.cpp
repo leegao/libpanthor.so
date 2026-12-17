@@ -98,7 +98,18 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhShaderStage stage, bool s
                 return VhCfgStatus::ErrIllegalEncoding;
             }
             const VhLowerRule &rule = kVhLowerRules[insn.opcode];
-            if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_KABOOM || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
+            if (rule.op == VH_LOP_KABOOM) {
+                const char *strict_env = std::getenv("PANTHOR_STRICT_EMU");
+                if (strict_env && strict_env[0] == '1') {
+                    std::fprintf(stderr,
+                                 "[EMU_FAIL_LOUD] [VALHALL_KABOOM] shader contains KABOOM trap at PC %u\n",
+                                 pc);
+                    set_diag(out_diag, pc, insn.opcode, "KABOOM trap instruction rejected in PANTHOR_STRICT_EMU=1");
+                    return VhCfgStatus::ErrUnsupportedOp;
+                }
+                continue;
+            }
+            if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
                 continue;
             }
             const bool is_compute_bda_tex_cvt =
@@ -1345,6 +1356,17 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         SpvValidateReport vr = validate_spirv_out_of_process(
             out_spirv.data(), out_spirv.size(), opts.diag_sink, mod.last_valhall_pc_bytes());
         if (vr.status == SpvValidateStatus::SkippedNotFound) {
+            const char *strict_env = std::getenv("PANTHOR_STRICT_EMU");
+            const char *req_env = std::getenv("VALHALL2SPIRV_REQUIRE_SPIRV_VAL");
+            const bool require_val =
+                (strict_env && strict_env[0] == '1') || (req_env && req_env[0] == '1');
+            if (require_val) {
+                std::fprintf(stderr,
+                             "[EMU_FAIL_LOUD] [SPIRV_VAL_MISSING] spirv-val not found in PATH or build_env\n");
+                set_diag(out_diag, 0u, VH_OP_INVALID,
+                         "spirv-val not found in PATH or build_env (required in strict/test mode)");
+                return VhCfgStatus::ErrInternal;
+            }
             static bool warned_missing_spv_val = false;
             if (!warned_missing_spv_val) {
                 warned_missing_spv_val = true;

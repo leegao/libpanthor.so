@@ -1236,10 +1236,11 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
             vulkend_fault_access_t faccess = (ff->fault_access == VULKEND_FAULT_ACCESS_READ)
                                                  ? VULKEND_FAULT_ACCESS_READ
                                                  : VULKEND_FAULT_ACCESS_WRITE;
-            if (std::getenv("VULKEND_DEBUG")) {
-                std::fprintf(stderr, "[vulkend:bda_fault] as=%u va=0x%llx access=%d %s\n",
-                             fc.as_nr, static_cast<unsigned long long>(fva),
-                             static_cast<int>(faccess), fmsg);
+            if (std::getenv("VULKEND_DEBUG") || std::getenv("PANTHOR_STRICT_EMU")) {
+                std::fprintf(stderr,
+                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=compute as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u\n",
+                             fc.as_nr, ff->fault_count, static_cast<unsigned long long>(fva),
+                             ff->fault_pc, static_cast<int>(faccess), ff->fault_type);
             }
             vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
                                       faccess, fc.as_nr, 3, fva, 0, 0, fmsg);
@@ -1559,10 +1560,19 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                         }
                     }
 
-                    vulkend_mem_bda_fill_hash_table(
+                    uint32_t pbda_overflow = 0u;
+                    vulkend_mem_bda_fill_hash_table_ex(
                         mem_, job.as_nr,
                         static_cast<vulkend_bda_hash_slot_t *>(pbda_radix.cpu_ptr),
-                        VULKEND_BDA_HASH_SLOTS);
+                        VULKEND_BDA_HASH_SLOTS, &pbda_overflow);
+                    if (pbda_overflow > 0u) {
+                        vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
+                                                  VULKEND_FAULT_DATA_INVALID,
+                                                  VULKEND_FAULT_ACCESS_READ,
+                                                  job.as_nr, 3, 0, 0, 0,
+                                                  "BDA hash table overflow in compute pilot");
+                        return false;
+                    }
                     fill_srt_directory(
                         static_cast<vulkend_bda_hash_slot_t *>(pbda_radix.cpu_ptr) + VULKEND_SRT_DIR_OFFSET,
                         job.srt_tables);
@@ -1878,10 +1888,12 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     for (const auto &tbl : job.srt_tables) {
         for (const auto &td : tbl.textures) {
             if (td.unsupported_tex || td.plane_va == 0 || td.surface_bytes == 0) {
-                if (std::getenv("PANTHOR_EXEC_DEBUG")) {
-                    std::fprintf(stderr, "[vulkend] TEX_UNSUP dim=%u %ux%u arr=%u d=%u va=0x%llx fmt22=0x%x\n",
-                                 td.tex_dim, td.width, td.height, td.array_size, td.depth,
-                                 (unsigned long long)td.plane_va, td.fmt22);
+                if (std::getenv("PANTHOR_EXEC_DEBUG") || std::getenv("PANTHOR_STRICT_EMU")) {
+                    std::fprintf(stderr,
+                                 "[EMU_FAIL_LOUD] [UNSUPPORTED_TEX] stage=compute table=%u entry=%u dim=%u %ux%u arr=%u d=%u va=0x%llx fmt22=0x%x afbc=%d u_int=%d\n",
+                                 td.table_idx, td.entry_idx, td.tex_dim, td.width, td.height,
+                                 td.array_size, td.depth, (unsigned long long)td.plane_va,
+                                 td.fmt22, td.is_afbc ? 1 : 0, td.is_u_interleaved ? 1 : 0);
                 }
                 destroy_imported();
                 return false;
@@ -2100,7 +2112,17 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
 
     /* Populate open-addressed BDA hash table + SRT dir (and optional Tex/Samp dirs) from per-AS bda_radix map. */
     auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr);
-    vulkend_mem_bda_fill_hash_table(mem_, job.as_nr, bda_slots, VULKEND_BDA_HASH_SLOTS);
+    uint32_t bda_overflow = 0u;
+    vulkend_mem_bda_fill_hash_table_ex(mem_, job.as_nr, bda_slots, VULKEND_BDA_HASH_SLOTS, &bda_overflow);
+    if (bda_overflow > 0u) {
+        vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
+                                  VULKEND_FAULT_DATA_INVALID,
+                                  VULKEND_FAULT_ACCESS_READ,
+                                  job.as_nr, 3, 0, 0, 0,
+                                  "BDA hash table overflow in compute dispatch");
+        destroy_imported();
+        return false;
+    }
     fill_srt_directory(bda_slots + VULKEND_SRT_DIR_OFFSET, job.srt_tables);
     if (has_compute_tex_or_samp) {
         vulkend::gpu::fill_tex_directory(bda_slots + VULKEND_TEX_DIR_OFFSET, job.srt_tables);

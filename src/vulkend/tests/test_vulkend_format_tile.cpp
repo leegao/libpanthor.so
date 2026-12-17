@@ -122,6 +122,16 @@ static void test_afbc_and_afrc() {
         CHECK(vulkend_afbc_decode(&cfg, afbc.data(), afbc.size(), dst.data(), stride) == VULKEND_FAULT_NONE);
         CHECK(src == dst);
 
+        // Delta-compressed AFBC subblock (sz_code > 1) -> must fail loud instead of broadcasting 1 pixel
+        {
+            std::vector<uint8_t> delta_afbc = afbc;
+            // Ensure superblock 0 points to a valid body offset and set subblock 0 size code to 4 (delta-compressed)
+            uint32_t valid_off = static_cast<uint32_t>(body_off);
+            std::memcpy(delta_afbc.data(), &valid_off, 4);
+            delta_afbc[4] = static_cast<uint8_t>((delta_afbc[4] & 0xC0u) | 4u);
+            CHECK(vulkend_afbc_decode(&cfg, delta_afbc.data(), delta_afbc.size(), dst.data(), stride) == VULKEND_FAULT_DATA_INVALID);
+        }
+
         // Corrupt header test -> must trap with VULKEND_FAULT_DATA_INVALID
         uint32_t bad_off = static_cast<uint32_t>(afbc.size() + 4096u);
         std::memcpy(afbc.data(), &bad_off, 4);
@@ -137,11 +147,11 @@ static void test_afbc_and_afrc() {
     std::vector<uint8_t> afrc_buf(req, 0);
     afrc_buf[0] = 0xAA; afrc_buf[1] = 0xBB; afrc_buf[2] = 0xCC; afrc_buf[3] = 0xDD;
     std::vector<uint8_t> afrc_out(32 * 32 * 4, 0);
-    CHECK(vulkend_afrc_decode(&afrc_desc, afrc_buf.data(), afrc_buf.size(), afrc_out.data(), 32 * 4) == VULKEND_FAULT_NONE);
-    CHECK(afrc_out[0] == 0xAA && afrc_out[1] == 0xBB && afrc_out[2] == 0xCC && afrc_out[3] == 0xDD);
+    // Phase 0 fail-loud: AFRC decode must reject with VULKEND_FAULT_DATA_INVALID instead of DC broadcast.
+    CHECK(vulkend_afrc_decode(&afrc_desc, afrc_buf.data(), afrc_buf.size(), afrc_out.data(), 32 * 4) == VULKEND_FAULT_DATA_INVALID);
     CHECK(vulkend_afrc_decode(&afrc_desc, afrc_buf.data(), 16, afrc_out.data(), 32 * 4) == VULKEND_FAULT_DATA_INVALID);
 
-    std::printf("  [OK] AFBC v1.0-v1.3 (solid/uncomp/YTR/tiled/corrupt-trap) & AFRC verified\n");
+    std::printf("  [OK] AFBC v1.0-v1.3 (solid/uncomp/YTR/tiled/delta-fail-loud/corrupt-trap) & AFRC fail-loud verified\n");
 }
 
 static void test_lavapipe_image_roundtrip() {

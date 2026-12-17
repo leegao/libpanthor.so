@@ -1,7 +1,10 @@
 #include "vulkend_runtime_internal.h"
+#include "vulkend/vulkend_desc_audit.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <sys/stat.h>
 #include <vector>
 
 namespace vulkend::rt {
@@ -499,6 +502,60 @@ static VkStencilOpState to_vk_stencil(const vulkend_stencil_op_state_t &s) {
 
 } // namespace
 
+namespace {
+
+std::atomic<uint64_t> g_dump_pass_seq{0};
+
+void dump_surface_ppm(const char *path,
+                      const uint8_t *pixels,
+                      uint32_t width,
+                      uint32_t height,
+                      uint32_t bpp) {
+    if (!path || !pixels || width == 0u || height == 0u || bpp == 0u) return;
+    FILE *fp = std::fopen(path, "wb");
+    if (!fp) return;
+    std::fprintf(fp, "P6\n%u %u\n255\n", width, height);
+    std::vector<uint8_t> row_rgb(static_cast<size_t>(width) * 3u, 0u);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t *src = pixels + static_cast<size_t>(y) * width * bpp;
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint8_t *p = src + static_cast<size_t>(x) * bpp;
+            if (bpp >= 3u) {
+                row_rgb[x * 3u + 0u] = p[0];
+                row_rgb[x * 3u + 1u] = p[1];
+                row_rgb[x * 3u + 2u] = p[2];
+            } else if (bpp == 2u) {
+                row_rgb[x * 3u + 0u] = p[0];
+                row_rgb[x * 3u + 1u] = p[1];
+                row_rgb[x * 3u + 2u] = 0u;
+            } else {
+                row_rgb[x * 3u + 0u] = p[0];
+                row_rgb[x * 3u + 1u] = p[0];
+                row_rgb[x * 3u + 2u] = p[0];
+            }
+        }
+        std::fwrite(row_rgb.data(), 1u, row_rgb.size(), fp);
+    }
+    std::fclose(fp);
+}
+
+size_t count_nonzero_pixels(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t bpp) {
+    if (!pixels || bpp == 0u) return 0u;
+    size_t nz = 0u;
+    const size_t n = static_cast<size_t>(width) * height;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t *p = pixels + i * bpp;
+        bool any = false;
+        for (uint32_t c = 0; c < bpp; ++c) {
+            if (p[c] != 0u) { any = true; break; }
+        }
+        if (any) ++nz;
+    }
+    return nz;
+}
+
+}  // namespace
+
 bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                   vulkend_stats_t *stats,
                                   vulkend_fault_cb_t fault_cb,
@@ -954,6 +1011,14 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 for (uint8_t b : linear_tex) if (b != 0) ++nz;
                 std::fprintf(stderr, "[vulkend_tex] slot=%u %ux%u mips=%u layers=%u bf=%u bytes=%zu nz=%zu\n",
                              td.slot, td.width, td.height, mips, layers, (unsigned)td.block_format, linear_tex.size(), nz);
+            }
+            if (const char *dump_dir = std::getenv("PANTHOR_DUMP_PASSES"); dump_dir && dump_dir[0] != '\0') {
+                ::mkdir(dump_dir, 0755);
+                const uint64_t cur_seq = g_dump_pass_seq.load(std::memory_order_relaxed);
+                char tpath[512];
+                std::snprintf(tpath, sizeof(tpath), "%s/pass_%04llu_tex%u.ppm",
+                              dump_dir, static_cast<unsigned long long>(cur_seq), td.slot);
+                dump_surface_ppm(tpath, linear_tex.data(), td.width, td.height, tfmt.bytes_per_block);
             }
             ArenaAllocation stg{};
             if (!arena_alloc(linear_tex.size(), 64u, &stg, stats)) {
@@ -1681,7 +1746,19 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
         for (const auto &tbl : fs_srt_tables) {
             for (const auto &td : tbl.textures) {
-                if (td.unsupported_tex || td.plane_va == 0 || td.surface_bytes == 0) continue;
+                if (td.unsupported_tex) {
+                    std::fprintf(stderr,
+                                 "[EMU_FAIL_LOUD] [UNSUPPORTED_TEX] stage=graphics table=%u entry=%u dim=%u %ux%u arr=%u d=%u va=0x%llx fmt22=0x%x afbc=%d u_int=%d\n",
+                                 td.table_idx, td.entry_idx, td.tex_dim, td.width, td.height,
+                                 td.array_size, td.depth, (unsigned long long)td.plane_va,
+                                 td.fmt22, td.is_afbc ? 1 : 0, td.is_u_interleaved ? 1 : 0);
+                    if (vulkend_strict_emu_enabled()) {
+                        cleanup();
+                        return false;
+                    }
+                    continue;
+                }
+                if (td.plane_va == 0 || td.surface_bytes == 0) continue;
                 if (td.is_afbc) {
                     vulkend_afbc_desc_t ad{};
                     ad.width = td.width;
@@ -1780,7 +1857,17 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     stage_fau_bda_ptrs(pass->vs_vary_fau_words, vs_vary_fau_n);
 
     auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr);
-    vulkend_mem_bda_fill_hash_table(mem_, pass->as_nr, bda_slots, VULKEND_BDA_HASH_SLOTS);
+    uint32_t gfx_bda_overflow = 0u;
+    vulkend_mem_bda_fill_hash_table_ex(mem_, pass->as_nr, bda_slots, VULKEND_BDA_HASH_SLOTS, &gfx_bda_overflow);
+    if (gfx_bda_overflow > 0u) {
+        vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
+                                  VULKEND_FAULT_DATA_INVALID,
+                                  VULKEND_FAULT_ACCESS_READ,
+                                  pass->as_nr, 3, 0, 0, 0,
+                                  "BDA hash table overflow in graphics pass");
+        cleanup();
+        return false;
+    }
     fill_srt_directory(bda_slots + VULKEND_SRT_DIR_OFFSET,
                        !fs_srt_tables.empty() ? fs_srt_tables : effective_vs_srt);
     fill_srt_directory(bda_slots + VULKEND_VS_SRT_DIR_OFFSET, effective_vs_srt);
@@ -2228,10 +2315,83 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         return false;
     }
 
+    const auto *fb = static_cast<const uint32_t *>(fault_fb_alloc.cpu_ptr);
+    const uint32_t gfx_fault_count = fb ? fb[0] : 0u;
+    const uint64_t gfx_fault_va = fb ? ((static_cast<uint64_t>(fb[3]) << 32) | fb[2]) : 0ULL;
+    const uint32_t gfx_fault_pc = fb ? fb[4] : 0u;
+    const uint32_t gfx_fault_acc = fb ? fb[5] : 0u;
+    const uint32_t gfx_fault_type = fb ? fb[1] : 0u;
     if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 3 && pass->vs_use_bda_attr) {
-        const auto *fb = static_cast<const uint32_t *>(fault_fb_alloc.cpu_ptr);
         std::fprintf(stderr, "[vulkend_attr_post] fault_fb=(%u,%u,va=0x%llx,pc=%u,acc=%u)\n",
-                     fb[0], fb[1], (unsigned long long)((uint64_t(fb[3]) << 32) | fb[2]), fb[4], fb[5]);
+                     gfx_fault_count, gfx_fault_type, (unsigned long long)gfx_fault_va,
+                     gfx_fault_pc, gfx_fault_acc);
+    }
+    if (gfx_fault_count > 0u) {
+        std::fprintf(stderr,
+                     "[EMU_FAIL_LOUD] [BDA_FAULT] stage=graphics as=%u count=%u first_va=0x%llx pc=0x%x access=%u type=%u\n",
+                     pass->as_nr, gfx_fault_count, (unsigned long long)gfx_fault_va,
+                     gfx_fault_pc, gfx_fault_acc, gfx_fault_type);
+        if (vulkend_strict_emu_enabled()) {
+            const vulkend_fault_kind_t fkind = (gfx_fault_type == VULKEND_FAULT_MMU_PERMISSION)
+                                                   ? VULKEND_FAULT_MMU_PERMISSION
+                                                   : VULKEND_FAULT_MMU_TRANSLATION;
+            const vulkend_fault_access_t facc = (gfx_fault_acc == VULKEND_FAULT_ACCESS_READ)
+                                                    ? VULKEND_FAULT_ACCESS_READ
+                                                    : VULKEND_FAULT_ACCESS_WRITE;
+            char fmsg[128];
+            std::snprintf(fmsg, sizeof(fmsg),
+                          "Graphics shader BDA fault via Fault Feedback SSBO (pc=0x%x count=%u)",
+                          gfx_fault_pc, gfx_fault_count);
+            vulkend::gpu::raise_fault(mem_, fault_cb, fault_user, fkind, facc,
+                                      pass->as_nr, 3, gfx_fault_va, 0, 0, fmsg);
+            cleanup();
+            return false;
+        }
+    }
+    if (const char *dump_dir = std::getenv("PANTHOR_DUMP_PASSES"); dump_dir && dump_dir[0] != '\0') {
+        ::mkdir(dump_dir, 0755);
+        const uint64_t seq = g_dump_pass_seq.fetch_add(1u, std::memory_order_relaxed);
+        char meta_path[512];
+        std::snprintf(meta_path, sizeof(meta_path), "%s/pass_%04llu_meta.json",
+                      dump_dir, static_cast<unsigned long long>(seq));
+        FILE *mf = std::fopen(meta_path, "wb");
+        if (mf) {
+            std::fprintf(mf, "{\n");
+            std::fprintf(mf, "  \"pass_seq\": %llu,\n", static_cast<unsigned long long>(seq));
+            std::fprintf(mf, "  \"backend\": \"vulkend\",\n");
+            std::fprintf(mf, "  \"width\": %u,\n", pass->width);
+            std::fprintf(mf, "  \"height\": %u,\n", pass->height);
+            std::fprintf(mf, "  \"vs_hash\": \"0x%016llx\",\n", static_cast<unsigned long long>(pass->vs_code_hash));
+            std::fprintf(mf, "  \"fs_hash\": \"0x%016llx\",\n", static_cast<unsigned long long>(pass->fs_code_hash));
+            std::fprintf(mf, "  \"vs_use_bda_attr\": %s,\n", pass->vs_use_bda_attr ? "true" : "false");
+            std::fprintf(mf, "  \"frag_use_bda_tex\": %s,\n", pass->frag_use_bda_tex ? "true" : "false");
+            std::fprintf(mf, "  \"fault_count\": %u,\n", gfx_fault_count);
+            std::fprintf(mf, "  \"fault_va\": \"0x%llx\",\n", static_cast<unsigned long long>(gfx_fault_va));
+            std::fprintf(mf, "  \"fault_pc\": \"0x%x\",\n", gfx_fault_pc);
+            std::fprintf(mf, "  \"rts\": [\n");
+            for (uint32_t i = 0; i < pass->rt_count; ++i) {
+                size_t nz = 0u;
+                char ppm_name[128] = "";
+                if (rt_readback[i].buffer != VK_NULL_HANDLE && rt_readback[i].cpu_ptr) {
+                    const auto *px = static_cast<const uint8_t *>(rt_readback[i].cpu_ptr);
+                    nz = count_nonzero_pixels(px, pass->width, pass->height, rt_fmts[i].bytes_per_block);
+                    std::snprintf(ppm_name, sizeof(ppm_name), "pass_%04llu_rt%u.ppm",
+                                  static_cast<unsigned long long>(seq), i);
+                    char ppm_path[512];
+                    std::snprintf(ppm_path, sizeof(ppm_path), "%s/%s", dump_dir, ppm_name);
+                    dump_surface_ppm(ppm_path, px, pass->width, pass->height, rt_fmts[i].bytes_per_block);
+                }
+                std::fprintf(mf,
+                             "    {\"index\": %u, \"guest_va\": \"0x%llx\", \"blk\": %u, \"bpp\": %u, \"vk_format\": %u, \"nonzero_pixels\": %zu, \"ppm\": \"%s\"}%s\n",
+                             i, static_cast<unsigned long long>(pass->rts[i].guest_va),
+                             static_cast<unsigned>(pass->rts[i].block_format),
+                             rt_fmts[i].bytes_per_block,
+                             static_cast<unsigned>(rt_fmts[i].vk_format),
+                             nz, ppm_name, (i + 1u < pass->rt_count) ? "," : "");
+            }
+            std::fprintf(mf, "  ]\n}\n");
+            std::fclose(mf);
+        }
     }
     /* Write back all stored MRTs to guest memory (retiling Morton / encoding AFBC). */
     bool wb_ok = true;
