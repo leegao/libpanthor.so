@@ -38,6 +38,10 @@ vulkaninfo
 ---
 
 ```bash
+export PANTHOR_EXEC_BACKEND=valhall2spirv
+export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0
+export VULKEND_HOST_ICD=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
+
 python3 -B tools/run_vk_cts_headless.py --build-dir build --icd both --out-json cts_out.json
 ```
 
