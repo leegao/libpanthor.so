@@ -21,7 +21,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang cmake ninja-build python3 mesa-vulkan-drivers \
-            libvulkan-dev vulkan-tools xvfb
+            libvulkan-dev vulkan-tools xvfb ffmpeg \
+            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0 \
+            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1 \
+            libwayland-client0 libx11-xcb1
 
       - name: Detect Lavapipe host ICD library
         run: |
@@ -77,6 +80,10 @@ jobs:
               exit 1
             fi
           done
+          if ldd third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so | grep -q "not found"; then
+            ldd third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so >&2
+            exit 1
+          fi
 
       - name: Configure and build panthor_emu
         run: |
@@ -91,8 +98,25 @@ jobs:
             exit 1
           fi
 
-      - name: Run vkcube on PanVK -> panthor_emu (vulkend Lavapipe)
+      - name: Run vkcube on PanVK -> panthor_emu (vulkend Lavapipe) and capture screenshot
         run: |
+          mkdir -p frames
+          Xvfb :99 -screen 0 640x480x24 -nolisten tcp &
+          XVFB_PID=$!
+          for _ in $(seq 1 50); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.1
+          done
+
+          ffmpeg -y -f x11grab -framerate 60 -video_size 640x480 -i :99 frames/frame_%04d.ppm </dev/null >/dev/null 2>&1 &
+          FFMPEG_PID=$!
+          for _ in $(seq 1 50); do
+            [ -f frames/frame_0001.ppm ] && break
+            sleep 0.1
+          done
+
+          set +e
+          DISPLAY=:99 \
           PANTHOR_EXEC_BACKEND=valhall2spirv \
           PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0 \
           VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
@@ -100,4 +124,47 @@ jobs:
           VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
           PANTHOR_EMU_FW_DIR="$PWD/firmware" \
           LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
-          xvfb-run -a timeout 60 vkcube --wsi xcb --c 10
+          timeout 60 vkcube --wsi xcb --width 500 --height 500 --c 10
+          VKCUBE_RC=$?
+          set -e
+
+          kill -INT "$FFMPEG_PID" 2>/dev/null || true
+          wait "$FFMPEG_PID" 2>/dev/null || true
+          kill "$XVFB_PID" 2>/dev/null || true
+          wait "$XVFB_PID" 2>/dev/null || true
+
+          LAST_PPM="$(python3 - <<'PY'
+          import glob, pathlib
+          frames = sorted(pathlib.Path("frames").glob("frame_*.ppm"))
+          chosen = None
+          for p in reversed(frames):
+              data = p.read_bytes()
+              # Skip P6 header (3 whitespace-separated tokens + 255\n)
+              parts = data.split(b"\n", 3)
+              pixels = parts[3] if len(parts) == 4 else data
+              if any(pixels):
+                  chosen = p
+                  break
+          if chosen is None and frames:
+              chosen = frames[-1]
+          if chosen is not None:
+              print(chosen)
+          PY
+          )"
+          if [ -n "$LAST_PPM" ] && [ -f "$LAST_PPM" ]; then
+            ffmpeg -y -i "$LAST_PPM" vkcube_screenshot.png </dev/null >/dev/null 2>&1
+            echo "Saved screenshot from $LAST_PPM -> vkcube_screenshot.png"
+          else
+            echo "WARNING: no captured frames found in frames/" >&2
+          fi
+
+          exit "$VKCUBE_RC"
+
+      - name: Upload vkcube screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vkcube-panvk-screenshot
+          path: vkcube_screenshot.png
+          if-no-files-found: warn
+          retention-days: 14
