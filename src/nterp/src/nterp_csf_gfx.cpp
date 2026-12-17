@@ -2372,6 +2372,7 @@ static uint16_t map_wb_fmt_to_mali_format(uint32_t int_fmt, uint32_t wb_fmt) noe
         }
     }
     switch (wb_fmt) {
+        case 3u:  return 133u; /* RAW32 -> R32_UINT */
         case 5u:  return 223u; /* RAW64 -> RGBA16F */
         case 7u:  return 191u; /* RAW128 -> RGBA32F */
         case 16u: return 163u; /* R8_UNORM */
@@ -2583,9 +2584,13 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     if (max_x >= width) max_x = width - 1u;
     if (max_y >= height) max_y = height - 1u;
     if (width == 0 || height == 0 || width > 4096u || height > 4096u ||
-        min_x > 0u || min_y > 0u || max_x + 1u != width || max_y + 1u != height) {
+        min_x > max_x || min_y > max_y) {
         return reject("dims", (width << 16) | height, (min_x << 16) | max_x);
     }
+    VkRect2D base_render_area = {
+        {static_cast<int32_t>(min_x), static_cast<int32_t>(min_y)},
+        {max_x - min_x + 1u, max_y - min_y + 1u},
+    };
 
     uint32_t sample_count = 1u << (fbp[11] & 7u);
     uint32_t rt_count = std::min<uint32_t>(((fbp[11] >> 19) & 0xFu) + 1u, 8u);
@@ -2653,8 +2658,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         bool clean_write = ((rtd[1] >> 31) & 1u) != 0;
         uint32_t wb_msaa = (rtd[1] >> 12) & 3u;
         bool is_raw = (int_fmt == 0u || int_fmt >= 32u || wb_fmt <= 7u);
-        const bool supported_raw_fp = is_raw && (wb_fmt == 5u || wb_fmt == 7u);
-        if (is_raw && !supported_raw_fp) return reject("rt_raw", int_fmt, wb_fmt);
+        const bool supported_raw_rt = is_raw && (wb_fmt == 3u || wb_fmt == 5u || wb_fmt == 7u);
+        if (is_raw && !supported_raw_rt) return reject("rt_raw", int_fmt, wb_fmt);
         if (is_msaa && (!clean_write || wb_msaa == 3u)) {
             return reject("msaa_rt", clean_write ? 1u : 0u, wb_msaa);
         }
@@ -2700,11 +2705,15 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         crt.load_op = clean_write ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         crt.store_op = write_en ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         uint32_t clr[4] = {rtd[12], rtd[13], rtd[14], rtd[15]};
-        NterpVec4 crgba = decode_rtd_clear_rgba(int_fmt, clr);
-        crt.clear_color[0] = crgba.x;
-        crt.clear_color[1] = crgba.y;
-        crt.clear_color[2] = crgba.z;
-        crt.clear_color[3] = crgba.w;
+        if (is_raw && wb_fmt == 3u) {
+            std::memcpy(crt.clear_color, clr, sizeof(crt.clear_color));
+        } else {
+            NterpVec4 crgba = decode_rtd_clear_rgba(int_fmt, clr);
+            crt.clear_color[0] = crgba.x;
+            crt.clear_color[1] = crgba.y;
+            crt.clear_color[2] = crgba.z;
+            crt.clear_color[3] = crgba.w;
+        }
     }
 
     auto enc_v11_ld_attr_imm_v4 = [](uint8_t sr_reg, uint32_t attr_idx, uint8_t flow) -> uint64_t {
@@ -2903,6 +2912,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     out->fs_codes.resize(n);
     out->blend_codes.resize(n);
     out->vs_faus.resize(n);
+    out->vs_vary_faus.resize(n);
     out->fs_faus.resize(n);
     out->host_vbs.resize(n);
     out->vbinds.resize(n);
@@ -3033,29 +3043,71 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             return reject("fs_vary", frag_var_mask);
         }
 
-        /* Check if pos_code is a canonical ST_CVT VS or a live Mali IDVS position shader. */
+        /* Check if pos_code is a canonical ST_CVT VS or an IDVS shader eligible for native GPU VS lowering. */
         bool pos_is_canonical = !d.is_fullscreen;
         bool pos_saw_st_cvt = false;
-        for (size_t off = 0; !d.is_fullscreen && off + 8u <= d.pos_code.size(); off += 8u) {
-            uint64_t raw = 0;
-            std::memcpy(&raw, d.pos_code.data() + off, 8u);
-            NterpInsn insn{};
-            if (nterp_decode(raw, 11u, &insn) != NTERP_FAULT_NONE) {
-                return reject("pos_decode", off);
+        bool native_gpu_idvs_ok = !d.is_fullscreen;
+        if (const char *ngi = std::getenv("PANTHOR_NATIVE_GPU_IDVS")) {
+            if (ngi[0] == '0') native_gpu_idvs_ok = false;
+        }
+        bool vs_uses_lea_buf = false;
+        auto scan_idvs_stage = [&](const std::vector<uint8_t> &code, bool is_pos) -> bool {
+            for (size_t off = 0; off + 8u <= code.size(); off += 8u) {
+                uint64_t raw = 0;
+                std::memcpy(&raw, code.data() + off, 8u);
+                NterpInsn insn{};
+                if (nterp_decode(raw, 11u, &insn) != NTERP_FAULT_NONE) {
+                    return false;
+                }
+                const char *nm = kNterpOpMeta[insn.opcode].name;
+                if (!nm) return false;
+                if (is_pos && std::strcmp(nm, "ST_CVT") == 0) pos_saw_st_cvt = true;
+                if (std::strncmp(nm, "LEA_BUF", 7) == 0) {
+                    if (is_pos) pos_is_canonical = false;
+                    vs_uses_lea_buf = true;
+                }
+                if (is_pos && (std::strncmp(nm, "LD_ATTR", 7) == 0 ||
+                               std::strncmp(nm, "LEA_ATTR", 8) == 0 ||
+                               std::strncmp(nm, "LOAD", 4) == 0 ||
+                               std::strncmp(nm, "STORE", 5) == 0 ||
+                               std::strncmp(nm, "ATOM", 4) == 0)) {
+                    pos_is_canonical = false;
+                }
+                if (std::strncmp(nm, "LD_ATTR", 7) == 0 ||
+                    std::strncmp(nm, "LEA_ATTR", 8) == 0 ||
+                    std::strncmp(nm, "STORE", 5) == 0 ||
+                    std::strncmp(nm, "ATOM", 4) == 0 ||
+                    std::strncmp(nm, "TEX", 3) == 0 ||
+                    std::strncmp(nm, "LD_TILE", 7) == 0 ||
+                    std::strncmp(nm, "BLEND", 5) == 0) {
+                    native_gpu_idvs_ok = false;
+                }
+                for (uint8_t si = 0; si < insn.num_srcs && si < 4u; ++si) {
+                    if (insn.src[si] < 0x80u && (insn.src[si] & 0x3Fu) == 62u) {
+                        native_gpu_idvs_ok = false;
+                    }
+                }
             }
-            const char *nm = kNterpOpMeta[insn.opcode].name;
-            if (!nm) return reject("pos_unknown", off);
-            if (std::strcmp(nm, "ST_CVT") == 0) pos_saw_st_cvt = true;
-            if (std::strncmp(nm, "LEA_BUF", 7) == 0 ||
-                std::strncmp(nm, "LD_ATTR", 7) == 0 ||
-                std::strncmp(nm, "LEA_ATTR", 8) == 0 ||
-                std::strncmp(nm, "LOAD", 4) == 0 ||
-                std::strncmp(nm, "STORE", 5) == 0 ||
-                std::strncmp(nm, "ATOM", 4) == 0) {
-                pos_is_canonical = false;
+            return true;
+        };
+        if (!d.is_fullscreen) {
+            if (!scan_idvs_stage(d.pos_code, true)) {
+                return reject("pos_decode", i);
+            }
+            if (!d.vary_code.empty() && !scan_idvs_stage(d.vary_code, false)) {
+                native_gpu_idvs_ok = false;
             }
         }
-        if (!pos_saw_st_cvt) pos_is_canonical = false;
+        if (!pos_saw_st_cvt) {
+            pos_is_canonical = false;
+            native_gpu_idvs_ok = false;
+        }
+        if (vs_uses_lea_buf && d.pos_srt_va != 0 && d.frag_srt_va != 0 && d.pos_srt_va != d.frag_srt_va) {
+            native_gpu_idvs_ok = false;
+        }
+        if (vs_uses_lea_buf && d.vary_srt_va != 0 && d.pos_srt_va != 0 && d.vary_srt_va != d.pos_srt_va) {
+            native_gpu_idvs_ok = false;
+        }
 
         vulkend_graphics_pass_t &p = out->passes[i];
         p.as_nr = as_nr;
@@ -3093,15 +3145,18 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             p.viewport.maxDepth = d.max_z;
         }
 
-        uint32_t sx0 = std::min(d.scissor_min_x, width - 1u);
-        uint32_t sy0 = std::min(d.scissor_min_y, height - 1u);
-        uint32_t sx1 = std::min(d.scissor_max_x, width - 1u);
-        uint32_t sy1 = std::min(d.scissor_max_y, height - 1u);
+        p.render_area = base_render_area;
+        uint32_t sx0 = std::max(std::min(d.scissor_min_x, width - 1u), min_x);
+        uint32_t sy0 = std::max(std::min(d.scissor_min_y, height - 1u), min_y);
+        uint32_t sx1 = std::min(std::min(d.scissor_max_x, width - 1u), max_x);
+        uint32_t sy1 = std::min(std::min(d.scissor_max_y, height - 1u), max_y);
         if (sx0 <= sx1 && sy0 <= sy1) {
             p.scissor.offset.x = static_cast<int32_t>(sx0);
             p.scissor.offset.y = static_cast<int32_t>(sy0);
             p.scissor.extent.width = sx1 - sx0 + 1u;
             p.scissor.extent.height = sy1 - sy0 + 1u;
+        } else {
+            p.scissor = base_render_area;
         }
 
         for (uint32_t rt = 0; rt < rt_count; ++rt) {
@@ -3205,14 +3260,27 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             p.first_vertex = 0u;
             p.instance_count = 1u;
             p.first_instance = 0u;
-        } else if (pos_is_canonical) {
+        } else if (pos_is_canonical || native_gpu_idvs_ok) {
             out->vs_codes[i] = d.pos_code;
             out->vary_codes[i] = d.vary_code;
+            if (!pos_is_canonical) {
+                std::memcpy(out->vs_vary_faus[i].data(), d.vary_fau, sizeof(d.vary_fau));
+                p.vs_vary_fau_words = out->vs_vary_faus[i].data();
+                p.vs_vary_fau_word_count = d.vary_fau_cnt;
+                p.vs_srdt_va = d.pos_srt_va;
+                p.vs_srt_table_count = d.pos_srt_va ? 8u : 0u;
+                p.vs_vary_srdt_va = d.vary_srt_va;
+                p.vs_vary_srt_table_count = d.vary_srt_va ? 8u : 0u;
+                p.idvs_screen_space_pos = true;
+                p.idvs_frag_var_f16_mask = frag_var_f16_mask;
+            }
             uint32_t idx_type = (d.prim_flags >> 8) & 3u;
             if (idx_type != 0u && d.index_array_va != 0u) {
                 p.indexed = true;
                 p.index_buffer_va = d.index_array_va;
-                p.index_buffer_bytes = d.index_array_size;
+                const uint32_t elem_sz = (idx_type == 1u) ? 1u : (idx_type == 2u) ? 2u : 4u;
+                const uint32_t min_bytes = (d.first_index + d.vertex_count) * elem_sz;
+                p.index_buffer_bytes = std::max<uint32_t>(d.index_array_size, min_bytes);
                 p.index_type = (idx_type == 1u) ? VK_INDEX_TYPE_UINT8_EXT :
                                (idx_type == 2u) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
                 p.index_count = d.vertex_count;
@@ -3269,20 +3337,29 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             const uint32_t vcount = d.vertex_count;
             const uint32_t idx_type = (d.prim_flags >> 8) & 7u;
             std::vector<uint32_t> indices(vcount);
-            for (uint32_t vi = 0; vi < vcount; ++vi) {
-                if (idx_type == 0u || d.index_array_va == 0u) {
+            if (idx_type == 0u || d.index_array_va == 0u) {
+                for (uint32_t vi = 0; vi < vcount; ++vi) {
                     indices[vi] = static_cast<uint32_t>(static_cast<int32_t>(d.first_vertex + vi) + d.base_vertex);
-                } else if (idx_type == 1u) {
-                    uint8_t v = 0;
-                    if (!vulkend_mem_read(mem, as_nr, d.index_array_va + (static_cast<uint64_t>(d.first_index) + vi), &v, 1u, VULKEND_ACCESS_READ).ok) return reject("idx_read", vi);
-                    indices[vi] = static_cast<uint32_t>(static_cast<int32_t>(v) + d.base_vertex);
-                } else if (idx_type == 2u) {
-                    uint16_t v = 0;
-                    if (!vulkend_mem_read(mem, as_nr, d.index_array_va + (static_cast<uint64_t>(d.first_index) + vi) * 2ULL, &v, 2u, VULKEND_ACCESS_READ).ok) return reject("idx_read", vi);
-                    indices[vi] = static_cast<uint32_t>(static_cast<int32_t>(v) + d.base_vertex);
-                } else {
-                    uint32_t v = 0;
-                    if (!vulkend_mem_read(mem, as_nr, d.index_array_va + (static_cast<uint64_t>(d.first_index) + vi) * 4ULL, &v, 4u, VULKEND_ACCESS_READ).ok) return reject("idx_read", vi);
+                }
+            } else {
+                const size_t elem_sz = (idx_type == 1u) ? 1u : (idx_type == 2u) ? 2u : 4u;
+                std::vector<uint8_t> raw_idx(static_cast<size_t>(vcount) * elem_sz);
+                if (!vulkend_mem_read(mem, as_nr,
+                                      d.index_array_va + static_cast<uint64_t>(d.first_index) * elem_sz,
+                                      raw_idx.data(), raw_idx.size(), VULKEND_ACCESS_READ).ok) {
+                    return reject("idx_read", vcount);
+                }
+                for (uint32_t vi = 0; vi < vcount; ++vi) {
+                    uint32_t v = 0u;
+                    if (idx_type == 1u) {
+                        v = raw_idx[vi];
+                    } else if (idx_type == 2u) {
+                        uint16_t v16 = 0u;
+                        std::memcpy(&v16, raw_idx.data() + static_cast<size_t>(vi) * 2u, 2u);
+                        v = v16;
+                    } else {
+                        std::memcpy(&v, raw_idx.data() + static_cast<size_t>(vi) * 4u, 4u);
+                    }
                     indices[vi] = static_cast<uint32_t>(static_cast<int32_t>(v) + d.base_vertex);
                 }
             }

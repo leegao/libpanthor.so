@@ -233,6 +233,19 @@ typedef struct vulkend_graphics_pass {
     /* Optional fragment-stage Shader Resource Table (SRDT) for BDA/LD_PKA/LEA_PKA reads */
     uint64_t fs_srdt_va;               /* 0 -> no fragment SRT staging */
     uint32_t fs_srt_table_count;       /* Number of 16-byte resource table entries (0..64) */
+
+    /* Optional vertex/varying-stage SRDT & native GPU IDVS lowering metadata */
+    uint64_t vs_srdt_va;               /* 0 -> no vertex position SRT staging */
+    uint32_t vs_srt_table_count;       /* Number of 16-byte resource table entries (0..64) */
+    uint64_t vs_vary_srdt_va;          /* 0 -> reuse vs_srdt_va */
+    uint32_t vs_vary_srt_table_count;
+    const uint32_t *vs_vary_fau_words; /* Optional separate FAU words for IDVS varying shader */
+    uint32_t vs_vary_fau_word_count;
+    bool idvs_screen_space_pos;        /* Position shader ST_CVT outputs Mali screen-space (sx, sy, z, 1/w) */
+    uint32_t idvs_frag_var_f16_mask;   /* Bitmask of varying locations packed as f16x4 in vary_code ST_CVT */
+
+    /* Optional sub-rectangle render area (extent == {0,0} defaults to full {width, height}) */
+    VkRect2D render_area;
 } vulkend_graphics_pass_t;
 
 struct vulkend_device;

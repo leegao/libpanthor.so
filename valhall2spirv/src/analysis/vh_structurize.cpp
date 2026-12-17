@@ -858,7 +858,8 @@ bool emit_cfg_function_body(SpvModule &mod,
                             VhSubgroupLower *subgroup_lower,
                             VhTexLower *tex_lower,
                             VhGfxLower *gfx_lower,
-                            VhCfgTranslateStats &stats) {
+                            VhCfgTranslateStats &stats,
+                            uint32_t fau_base_override = 0u) {
     (void)mod.emit_label();
 
     SpvId state_var{0u};
@@ -876,7 +877,7 @@ bool emit_cfg_function_body(SpvModule &mod,
         pre_mask |= (1ULL << 60);
     }
     VhHybridRegFile regs(mod, in_buf, t_u32, t_ptr_ssbo_u32, live.cross_mask, pre_mask,
-                         is_reconciled ? 0u : 64u, is_reconciled ? 255u : 63u);
+                         is_reconciled ? fau_base_override : 64u, is_reconciled ? 255u : 63u);
     if (subgroup_lower && subgroup_lower->gl_subgroup_local_id().valid()) {
         regs.set_subgroup_local_id(subgroup_lower->gl_subgroup_local_id());
     }
@@ -1166,7 +1167,9 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     if (!is_compute) {
         gfx_lower = std::make_unique<VhGfxLower>(
             mod, opts.stage, opts.gpu_arch, opts.rt_count, gfx_scan, opts.debug_symbols,
-            opts.early_fragment_tests);
+            opts.early_fragment_tests, opts.idvs_screen_space_pos,
+            opts.idvs_depth_clamp_enable, opts.idvs_meta_fau_offset_words,
+            opts.idvs_frag_var_f16_mask, in_buf, t_ptr_ssbo_u32, opts.frag_rt_uint_mask);
         gfx_lower->declare_stage_interface(iface);
         if (tex_lower && (opts.stage == VhShaderStage::Fragment ||
                           opts.stage == VhShaderStage::Blend)) {
@@ -1203,7 +1206,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             is_vs ? PreloadMode::Vertex : PreloadMode::BlendChained,
             is_vs ? EpilogueMode::BareReturn : EpilogueMode::BlendExit,
             secondary_pre_mask, is_reconciled, in_buf, out_buf, t_u32, t_ptr_fn_u32, t_ptr_ssbo_u32,
-            opts, mem_lower.get(), subgroup_lower.get(), tex_lower.get(), gfx_lower.get(), stats);
+            opts, mem_lower.get(), subgroup_lower.get(), tex_lower.get(), gfx_lower.get(), stats,
+            is_vs ? opts.idvs_vary_fau_offset_words : 0u);
         if (!ok2) {
             set_diag(out_diag, 0u, VH_OP_INVALID, "SPIR-V secondary helper emission failed");
             return VhCfgStatus::ErrInternal;
@@ -1399,6 +1403,12 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.tls_size_bytes = req->tls_size_bytes;
     opts.enable_bda_xlate_hook = req->enable_bda_xlate_hook;
     opts.early_fragment_tests = req->early_fragment_tests;
+    opts.idvs_screen_space_pos = req->idvs_screen_space_pos;
+    opts.idvs_depth_clamp_enable = req->idvs_depth_clamp_enable;
+    opts.idvs_vary_fau_offset_words = req->idvs_vary_fau_offset_words;
+    opts.idvs_meta_fau_offset_words = req->idvs_meta_fau_offset_words;
+    opts.idvs_frag_var_f16_mask = req->idvs_frag_var_f16_mask;
+    opts.frag_rt_uint_mask = req->frag_rt_uint_mask;
     opts.diag_sink = req->diag_sink;
     if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {
         if (venv[0] == '1') opts.validate_spirv = true;

@@ -106,7 +106,12 @@ static int v2s_translate_to_spirv(void *ctx,
     const uint32_t gpu_arch = (req->gpu_arch >= 9u && req->gpu_arch <= 14u) ? req->gpu_arch : 11u;
     const uint32_t layout_hash = hash_descriptor_layout(
         &layout, num_buffers, req->enable_bda_xlate_hook, req->rt_count ? req->rt_count : 1u) ^
-        (req->early_fragment_tests ? 0xE471F701u : 0u);
+        (req->early_fragment_tests ? 0xE471F701u : 0u) ^
+        (req->idvs_screen_space_pos ? 0x1D755C01u : 0u) ^
+        (req->idvs_depth_clamp_enable ? 0xDC1A4902u : 0u) ^
+        (req->idvs_vary_fau_offset_words * 0x01000193u) ^
+        (req->idvs_frag_var_f16_mask * 0x9E3779B1u) ^
+        ((uint32_t)req->frag_rt_uint_mask * 0x85EBCA6Bu);
     vh_shader_cache_key_t cache_key;
     vh_shader_cache_make_key(
         (uint32_t)req->stage, gpu_arch, req->code, req->code_bytes,

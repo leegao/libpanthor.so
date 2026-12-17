@@ -12,14 +12,18 @@ struct OwnedImage {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    VkImageType img_type = VK_IMAGE_TYPE_2D;
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkImageUsageFlags usage = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t depth = 1;
     uint32_t mip_levels = 1;
     uint32_t array_layers = 1;
+    bool poolable = false;
 };
 
 static inline uint64_t fnv1a_mix(uint64_t h, const void *data, size_t len) {
@@ -293,6 +297,38 @@ static bool create_owned_image(const VulkanRuntime &rt,
     const VkDispatch &vk = rt.vk();
     VkDevice dev = rt.device();
 
+    const bool can_pool = (swizzle == nullptr);
+    if (can_pool) {
+        auto &pool = rt.image_pool();
+        for (size_t i = 0; i < pool.size(); ++i) {
+            const PooledImageEntry &pe = pool[i];
+            if (pe.img_type == img_type && pe.view_type == view_type &&
+                pe.format == format && pe.aspect == aspect &&
+                pe.samples == samples && pe.width == width &&
+                pe.height == height && pe.depth == depth &&
+                pe.mip_levels == mip_levels && pe.array_layers == array_layers &&
+                pe.usage == usage) {
+                out->image = pe.image;
+                out->mem = pe.mem;
+                out->view = pe.view;
+                out->img_type = img_type;
+                out->view_type = view_type;
+                out->format = format;
+                out->aspect = aspect;
+                out->samples = samples;
+                out->usage = usage;
+                out->width = width;
+                out->height = height;
+                out->depth = depth;
+                out->mip_levels = mip_levels;
+                out->array_layers = array_layers;
+                out->poolable = true;
+                pool.erase(pool.begin() + static_cast<ptrdiff_t>(i));
+                return true;
+            }
+        }
+    }
+
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = img_type;
     ici.format = format;
@@ -359,20 +395,53 @@ static bool create_owned_image(const VulkanRuntime &rt,
         return false;
     }
 
+    out->img_type = img_type;
+    out->view_type = view_type;
     out->format = format;
     out->aspect = aspect;
     out->samples = samples;
+    out->usage = usage;
     out->width = width;
     out->height = height;
     out->depth = depth;
     out->mip_levels = mip_levels;
     out->array_layers = array_layers;
+    out->poolable = can_pool;
     return true;
 }
 
 static void destroy_owned_image(const VulkanRuntime &rt, OwnedImage &img) {
     const VkDispatch &vk = rt.vk();
     VkDevice dev = rt.device();
+    if (img.poolable && img.image != VK_NULL_HANDLE && img.view != VK_NULL_HANDLE && img.mem != VK_NULL_HANDLE) {
+        auto &pool = rt.image_pool();
+        constexpr size_t kMaxPooledImages = 16u;
+        while (pool.size() >= kMaxPooledImages) {
+            PooledImageEntry ev = pool.front();
+            pool.erase(pool.begin());
+            if (ev.view != VK_NULL_HANDLE) vk.destroy_image_view(dev, ev.view, nullptr);
+            if (ev.image != VK_NULL_HANDLE) vk.destroy_image(dev, ev.image, nullptr);
+            if (ev.mem != VK_NULL_HANDLE) vk.free_mem(dev, ev.mem, nullptr);
+        }
+        PooledImageEntry pe{};
+        pe.img_type = img.img_type;
+        pe.view_type = img.view_type;
+        pe.format = img.format;
+        pe.aspect = img.aspect;
+        pe.width = img.width;
+        pe.height = img.height;
+        pe.depth = img.depth;
+        pe.mip_levels = img.mip_levels;
+        pe.array_layers = img.array_layers;
+        pe.samples = img.samples;
+        pe.usage = img.usage;
+        pe.image = img.image;
+        pe.mem = img.mem;
+        pe.view = img.view;
+        pool.push_back(pe);
+        img = OwnedImage{};
+        return;
+    }
     if (img.view != VK_NULL_HANDLE) vk.destroy_image_view(dev, img.view, nullptr);
     if (img.image != VK_NULL_HANDLE) vk.destroy_image(dev, img.image, nullptr);
     if (img.mem != VK_NULL_HANDLE) vk.free_mem(dev, img.mem, nullptr);
@@ -861,11 +930,27 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
 
-    /* Pre-load existing guest RT data when load_op == LOAD_OP_LOAD (1x mode). */
+    /* Compute clamped render_area; partial sub-rects require preloading existing guest RT pixels outside the rect. */
+    VkRect2D render_area = {{0, 0}, {pass->width, pass->height}};
+    if (pass->render_area.extent.width > 0u && pass->render_area.extent.height > 0u) {
+        const int32_t ox = std::max<int32_t>(0, std::min<int32_t>(pass->render_area.offset.x, static_cast<int32_t>(pass->width) - 1));
+        const int32_t oy = std::max<int32_t>(0, std::min<int32_t>(pass->render_area.offset.y, static_cast<int32_t>(pass->height) - 1));
+        const uint32_t ew = std::min<uint32_t>(pass->render_area.extent.width, pass->width - static_cast<uint32_t>(ox));
+        const uint32_t eh = std::min<uint32_t>(pass->render_area.extent.height, pass->height - static_cast<uint32_t>(oy));
+        if (ew > 0u && eh > 0u) {
+            render_area = {{ox, oy}, {ew, eh}};
+        }
+    }
+    const bool is_partial_area =
+        (render_area.offset.x > 0 || render_area.offset.y > 0 ||
+         static_cast<uint32_t>(render_area.offset.x) + render_area.extent.width < pass->width ||
+         static_cast<uint32_t>(render_area.offset.y) + render_area.extent.height < pass->height);
+
+    /* Pre-load existing guest RT data when load_op == LOAD_OP_LOAD or rendering a partial sub-rectangle (1x mode). */
     bool rt_preloaded[VULKEND_MAX_COLOR_RTS] = {};
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         const vulkend_color_rt_t &rt = pass->rts[i];
-        if (!is_msaa && rt.load_op == VK_ATTACHMENT_LOAD_OP_LOAD && rt.guest_va != 0) {
+        if (!is_msaa && (rt.load_op == VK_ATTACHMENT_LOAD_OP_LOAD || is_partial_area) && rt.guest_va != 0) {
             std::vector<uint8_t> linear_rt;
             if (!read_guest_surface_to_linear(mem_, pass->as_nr, rt.guest_va,
                                               rt.block_format, &rt.afbc_desc,
@@ -900,19 +985,36 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
 
-    /* Upload independent Vertex & Fragment FAU (up to 256 words each) + Fault Feedback SSBO. */
+    /* Upload independent Vertex & Fragment FAU (up to 256 words each, or 516 words for native IDVS) + Fault Feedback SSBO. */
     ArenaAllocation vs_fau_alloc{}, fs_fau_alloc{}, fault_fb_alloc{};
     uint32_t vs_fau_n = std::min<uint32_t>(pass->vs_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
+    uint32_t vs_vary_fau_n = std::min<uint32_t>(pass->vs_vary_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
     uint32_t fs_fau_n = std::min<uint32_t>(pass->fs_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
-    if (!arena_alloc(VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t), 64u, &vs_fau_alloc, stats) ||
+    const size_t vs_fau_total_words = pass->idvs_screen_space_pos
+                                          ? (2u * VULKEND_MAX_STAGE_FAU_WORDS + 4u)
+                                          : VULKEND_MAX_STAGE_FAU_WORDS;
+    const size_t vs_fau_bytes = vs_fau_total_words * sizeof(uint32_t);
+    if (!arena_alloc(vs_fau_bytes, 64u, &vs_fau_alloc, stats) ||
         !arena_alloc(VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t), 64u, &fs_fau_alloc, stats) ||
         !arena_alloc(64u, 64u, &fault_fb_alloc, stats)) {
         cleanup();
         return false;
     }
-    std::memset(vs_fau_alloc.cpu_ptr, 0, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t));
+    std::memset(vs_fau_alloc.cpu_ptr, 0, vs_fau_bytes);
     if (pass->vs_fau_words && vs_fau_n > 0) {
         std::memcpy(vs_fau_alloc.cpu_ptr, pass->vs_fau_words, vs_fau_n * sizeof(uint32_t));
+    }
+    if (pass->idvs_screen_space_pos) {
+        auto *vs_words = static_cast<uint32_t *>(vs_fau_alloc.cpu_ptr);
+        const uint32_t *vary_src = pass->vs_vary_fau_words ? pass->vs_vary_fau_words : pass->vs_fau_words;
+        const uint32_t vary_cnt = pass->vs_vary_fau_words ? vs_vary_fau_n : vs_fau_n;
+        if (vary_src && vary_cnt > 0) {
+            std::memcpy(vs_words + VULKEND_MAX_STAGE_FAU_WORDS, vary_src, vary_cnt * sizeof(uint32_t));
+        }
+        float inv_w = (pass->width > 0u) ? (1.0f / static_cast<float>(pass->width)) : 0.0f;
+        float inv_h = (pass->height > 0u) ? (1.0f / static_cast<float>(pass->height)) : 0.0f;
+        std::memcpy(vs_words + 2u * VULKEND_MAX_STAGE_FAU_WORDS + 0u, &inv_w, sizeof(float));
+        std::memcpy(vs_words + 2u * VULKEND_MAX_STAGE_FAU_WORDS + 1u, &inv_h, sizeof(float));
     }
     std::memset(fs_fau_alloc.cpu_ptr, 0, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t));
     if (pass->fs_fau_words && fs_fau_n > 0) {
@@ -1192,7 +1294,37 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     vs_req.secondary_bytes = pass->vs_secondary_bytes;
     vs_req.fau_word_count = vs_fau_n;
     vs_req.enable_bda_xlate_hook = has_bda_;
+    vs_req.idvs_screen_space_pos = pass->idvs_screen_space_pos;
+    vs_req.idvs_depth_clamp_enable = pass->ds.depth_clamp_enable;
+    vs_req.idvs_vary_fau_offset_words = pass->idvs_screen_space_pos ? VULKEND_MAX_STAGE_FAU_WORDS : 0u;
+    vs_req.idvs_meta_fau_offset_words = pass->idvs_screen_space_pos ? (2u * VULKEND_MAX_STAGE_FAU_WORDS) : 0u;
+    vs_req.idvs_frag_var_f16_mask = pass->idvs_frag_var_f16_mask;
     vs_req.descriptor_layout = vulkend_default_descriptor_layout();
+    uint8_t frag_rt_uint_mask = 0u;
+    for (uint32_t i = 0; i < pass->rt_count && i < 8u; ++i) {
+        switch (rt_fmts[i].vk_format) {
+            case VK_FORMAT_R8_UINT:
+            case VK_FORMAT_R8G8_UINT:
+            case VK_FORMAT_R8G8B8A8_UINT:
+            case VK_FORMAT_R16_UINT:
+            case VK_FORMAT_R16G16_UINT:
+            case VK_FORMAT_R16G16B16A16_UINT:
+            case VK_FORMAT_R32_UINT:
+            case VK_FORMAT_R32G32_UINT:
+            case VK_FORMAT_R32G32B32A32_UINT:
+                frag_rt_uint_mask |= static_cast<uint8_t>(1u << i);
+                break;
+            default:
+                break;
+        }
+    }
+    uint32_t idvs_hash_meta[4] = {
+        pass->idvs_screen_space_pos ? 1u : 0u,
+        pass->ds.depth_clamp_enable ? 1u : 0u,
+        pass->idvs_frag_var_f16_mask,
+        static_cast<uint32_t>(frag_rt_uint_mask),
+    };
+    state_hash = fnv1a_mix(state_hash, idvs_hash_meta, sizeof(idvs_hash_meta));
 
     vulkend_shader_request_t fs_req{};
     fs_req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
@@ -1207,6 +1339,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     fs_req.fau_word_count = fs_fau_n;
     fs_req.rt_count = pass->rt_count;
     fs_req.enable_bda_xlate_hook = has_bda_;
+    fs_req.frag_rt_uint_mask = frag_rt_uint_mask;
     fs_req.descriptor_layout = vulkend_default_descriptor_layout();
 
     CachedGraphicsPso pso{};
@@ -1275,6 +1408,102 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             }
         }
     }
+    /* Stage optional vertex/varying SRDT tables & buffers into the same graphics BDA hash table. */
+    std::vector<vulkend::gpu::SrtTable> vs_srt_tables;
+    auto stage_srt_va = [&](uint64_t srdt_va, uint32_t cnt, std::vector<vulkend::gpu::SrtTable> *out_tbls) {
+        if (srdt_va == 0 || cnt == 0 || !has_bda_) return;
+        std::vector<vulkend::gpu::SrtTable> tbls;
+        if (!vulkend::gpu::decode_srt_tables(mem_, cfg_.gpu_arch, pass->as_nr, srdt_va, cnt, &tbls, nullptr, nullptr)) {
+            return;
+        }
+        for (const auto &tbl : tbls) {
+            if (tbl.address != 0 && tbl.size_bytes != 0 && tbl.size_bytes <= 65536u) {
+                ArenaAllocation talloc{};
+                if (arena_alloc(static_cast<size_t>(tbl.size_bytes), 64u, &talloc, stats) &&
+                    vulkend_mem_read(mem_, pass->as_nr, tbl.address, talloc.cpu_ptr,
+                                     static_cast<size_t>(tbl.size_bytes), VULKEND_ACCESS_READ).ok &&
+                    talloc.bda != 0) {
+                    vulkend_mem_bda_register(mem_, pass->as_nr, tbl.address,
+                                             static_cast<size_t>(tbl.size_bytes),
+                                             talloc.bda, VULKEND_ACCESS_READ);
+                }
+            }
+            for (const auto &buf : tbl.buffers) {
+                if (buf.address == 0 || buf.size_bytes == 0 || buf.size_bytes > (16ULL << 20)) continue;
+                ArenaAllocation balloc{};
+                if (arena_alloc(static_cast<size_t>(buf.size_bytes), 64u, &balloc, stats) &&
+                    vulkend_mem_read(mem_, pass->as_nr, buf.address, balloc.cpu_ptr,
+                                     static_cast<size_t>(buf.size_bytes), VULKEND_ACCESS_READ).ok &&
+                    balloc.bda != 0) {
+                    vulkend_mem_bda_register(mem_, pass->as_nr, buf.address,
+                                             static_cast<size_t>(buf.size_bytes),
+                                             balloc.bda, VULKEND_ACCESS_READ);
+                }
+            }
+        }
+        if (out_tbls && out_tbls->empty()) *out_tbls = std::move(tbls);
+    };
+    if (pass->vs_srdt_va != 0 && pass->vs_srdt_va != pass->fs_srdt_va) {
+        stage_srt_va(pass->vs_srdt_va, pass->vs_srt_table_count, &vs_srt_tables);
+    }
+    if (pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va != pass->vs_srdt_va &&
+        pass->vs_vary_srdt_va != pass->fs_srdt_va) {
+        stage_srt_va(pass->vs_vary_srdt_va, pass->vs_vary_srt_table_count, &vs_srt_tables);
+    }
+    /* Stage direct 48-bit guest VA pointers carried in vertex/varying FAU words (e.g. vertex buffers, UBOs),
+     * deduplicating already-staged ranges so multiple attributes into the same vertex buffer copy once. */
+    std::vector<std::pair<uint64_t, uint64_t>> staged_vs_ranges;
+    auto stage_vs_fau_ptrs = [&](const uint32_t *words, uint32_t cnt) {
+        if (!has_bda_ || !words || cnt < 2u) return;
+        const uint32_t vn = std::min<uint32_t>(cnt, VULKEND_MAX_STAGE_FAU_WORDS);
+        for (uint32_t wi = 0; wi + 1u < vn; ++wi) {
+            const uint64_t raw = (static_cast<uint64_t>(words[wi + 1u]) << 32) |
+                                 static_cast<uint64_t>(words[wi]);
+            if ((raw >> 48) != 0ULL) continue;
+            const uint64_t va = raw & 0x0000FFFFFFFFFFFFULL;
+            if (va < 0x10000ULL || (va & 3ULL) != 0ULL) continue;
+            const uint64_t base_page = va & ~0xFFFULL;
+            bool already_staged = false;
+            for (const auto &rng : staged_vs_ranges) {
+                if (base_page >= rng.first && base_page < rng.second) {
+                    already_staged = true;
+                    break;
+                }
+            }
+            if (already_staged) continue;
+            vulkend_page_info_t vpi{};
+            if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page, &vpi) ||
+                (vpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                continue;
+            }
+            size_t span = 0;
+            constexpr size_t kMaxVsFauSpan = 4u * 1024u * 1024u;
+            while (span < kMaxVsFauSpan) {
+                vulkend_page_info_t pchk{};
+                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page + span, &pchk) ||
+                    (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                    break;
+                }
+                span += 4096u;
+            }
+            if (span == 0) continue;
+            ArenaAllocation palloc{};
+            if (arena_alloc(span, 64u, &palloc, stats) && palloc.bda != 0) {
+                if (vulkend_mem_read(mem_, pass->as_nr, base_page, palloc.cpu_ptr, span, VULKEND_ACCESS_READ).ok) {
+                    vulkend_mem_bda_register(mem_, pass->as_nr, base_page, span,
+                                             palloc.bda, VULKEND_ACCESS_READ);
+                    staged_vs_ranges.emplace_back(base_page, base_page + span);
+                }
+            }
+        }
+    };
+    if (pass->idvs_screen_space_pos) {
+        stage_vs_fau_ptrs(pass->vs_fau_words, pass->vs_fau_word_count);
+        if (pass->vs_vary_fau_words && pass->vs_vary_fau_words != pass->vs_fau_words) {
+            stage_vs_fau_ptrs(pass->vs_vary_fau_words, pass->vs_vary_fau_word_count);
+        }
+    }
+
     /* Also stage any direct 48-bit guest VA pointers carried in fragment FAU words (PanVK push-UBO/BDA/blit-src). */
     if (has_bda_ && pass->fs_fau_words && pass->fs_fau_word_count >= 2u) {
         const uint32_t fn = std::min<uint32_t>(pass->fs_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
@@ -1330,7 +1559,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         VULKEND_BDA_HASH_SLOTS);
     fill_srt_directory(
         static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr) + VULKEND_SRT_DIR_OFFSET,
-        fs_srt_tables);
+        !fs_srt_tables.empty() ? fs_srt_tables : vs_srt_tables);
     std::memset(static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr) + VULKEND_TEX_DIR_OFFSET,
                 0, VULKEND_TEX_DIR_SLOTS * sizeof(vulkend_bda_hash_slot_t));
 
@@ -1350,7 +1579,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
     const uint32_t s0_bindings[5] = {0u, 1u, 2u, 14u, 15u};
     VkDescriptorBufferInfo s0_bufs[5] = {
-        {vs_fau_alloc.buffer, vs_fau_alloc.offset, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t)},
+        {vs_fau_alloc.buffer, vs_fau_alloc.offset, vs_fau_bytes},
         {fs_fau_alloc.buffer, fs_fau_alloc.offset, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t)},
         {fault_fb_alloc.buffer, fault_fb_alloc.offset, 64u},
         {gfx_bda_radix.buffer, gfx_bda_radix.offset, kGfxBdaTableBytes},
@@ -1539,7 +1768,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     }
 
     VkRenderingInfo rinfo{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    rinfo.renderArea = {{0, 0}, {pass->width, pass->height}};
+    rinfo.renderArea = render_area;
     rinfo.layerCount = 1;
     rinfo.colorAttachmentCount = pass->rt_count;
     rinfo.pColorAttachments = color_atts;
@@ -1583,7 +1812,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         VkRenderPassBeginInfo rp_bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rp_bi.renderPass = legacy_rp;
         rp_bi.framebuffer = legacy_fb;
-        rp_bi.renderArea = {{0, 0}, {pass->width, pass->height}};
+        rp_bi.renderArea = render_area;
         rp_bi.clearValueCount = static_cast<uint32_t>(fb_clears.size());
         rp_bi.pClearValues = fb_clears.data();
         vk_.cmd_begin_render_pass(cmd, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
@@ -1957,7 +2186,10 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
         if (a.sample_count != b.sample_count || (a.sample_count > 1u)) return false;
         if (a.ds.enabled || b.ds.enabled) return false;
         if (a.texture_count > 0 || b.texture_count > 0) return false;
-        if (a.fs_srdt_va != 0 || b.fs_srdt_va != 0) return false;
+        if (a.fs_srdt_va != 0 || b.fs_srdt_va != 0 ||
+            a.vs_srdt_va != 0 || b.vs_srdt_va != 0 ||
+            a.idvs_screen_space_pos || b.idvs_screen_space_pos ||
+            a.render_area.extent.width != 0u || b.render_area.extent.width != 0u) return false;
         if (a.indexed || b.indexed || a.indirect_draw || b.indirect_draw) return false;
         for (uint32_t i = 0; i < a.rt_count; ++i) {
             if (a.rts[i].blend_shader_code || b.rts[i].blend_shader_code) return false;

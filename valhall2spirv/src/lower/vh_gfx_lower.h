@@ -62,7 +62,14 @@ public:
                uint32_t rt_count,
                const VhGfxScanResult &scan,
                bool debug_symbols,
-               bool early_fragment_tests = false);
+               bool early_fragment_tests = false,
+               bool idvs_screen_space_pos = false,
+               bool idvs_depth_clamp_enable = false,
+               uint32_t idvs_meta_fau_offset_words = 0u,
+               uint32_t idvs_frag_var_f16_mask = 0u,
+               SpvId fau_buf = SpvId{0u},
+               SpvTypeId t_ptr_ssbo_u32 = SpvTypeId{0u},
+               uint8_t frag_rt_uint_mask = 0u);
 
     /** Declares stage Input/Output variables and built-ins; appends them to `out_interface`. */
     void declare_stage_interface(std::vector<SpvId> &out_interface);
@@ -145,6 +152,13 @@ private:
     VhGfxScanResult scan_;
     bool debug_symbols_ = false;
     bool early_fragment_tests_ = false;
+    bool idvs_screen_space_pos_ = false;
+    bool idvs_depth_clamp_enable_ = false;
+    uint32_t idvs_meta_fau_offset_words_ = 0u;
+    uint32_t idvs_frag_var_f16_mask_ = 0u;
+    uint8_t frag_rt_uint_mask_ = 0u;
+    SpvId fau_buf_{0u};
+    SpvTypeId t_ptr_ssbo_u32_{0u};
     bool in_varying_pass_ = false;
 
     // Vertex stage interface

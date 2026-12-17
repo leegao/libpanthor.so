@@ -107,6 +107,12 @@ typedef struct vulkend_shader_request {
     uint32_t max_srt_tables;
     bool enable_bda_xlate_hook;
     bool early_fragment_tests;
+    bool idvs_screen_space_pos;
+    bool idvs_depth_clamp_enable;
+    uint32_t idvs_vary_fau_offset_words;
+    uint32_t idvs_meta_fau_offset_words;
+    uint32_t idvs_frag_var_f16_mask;
+    uint8_t frag_rt_uint_mask;
     vulkend_descriptor_layout_t descriptor_layout;
     const vulkend_diagnostics_sink_t *diag_sink;
 } vulkend_shader_request_t;

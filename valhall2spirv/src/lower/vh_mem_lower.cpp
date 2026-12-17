@@ -1475,7 +1475,7 @@ bool VhMemLower::lower_barrier(const VhLowerRule &rule) {
 }
 
 
-VhMemLower::TexDirLookup VhMemLower::emit_tex_dir_lookup(SpvId tbl_u32, SpvId idx_u32, SpvId xy_u32, SpvId zw_u32, bool is_attr, bool is_tex_single, SpvId u_bits, SpvId v_bits, bool z_is_direct, bool z_is_norm_f32) {
+VhMemLower::TexDirLookup VhMemLower::emit_tex_dir_lookup(SpvId tbl_u32, SpvId idx_u32, SpvId xy_u32, SpvId zw_u32, bool is_attr, bool is_tex_single, SpvId u_bits, SpvId v_bits, bool z_is_direct, bool z_is_norm_f32, bool z_is_array_f32) {
     TexDirLookup out{};
     const SpvId c0 = mod_.const_u32(0u);
     const SpvId c1 = mod_.const_u32(1u);
@@ -1620,13 +1620,15 @@ VhMemLower::TexDirLookup VhMemLower::emit_tex_dir_lookup(SpvId tbl_u32, SpvId id
         t_u32_, mod_.emit_i_not_equal(t_bool_, raw_max_z, c0), raw_max_z, c1);
     SpvId z = c0;
     if (!is_attr && zw_u32.valid()) {
-        if (z_is_norm_f32) {
+        if (z_is_norm_f32 || z_is_array_f32) {
             const SpvTypeId t_f32 = mod_.type_float(32u);
             const SpvTypeId t_s32 = mod_.type_int(32u, true);
             const SpvId wf = mod_.emit_bitcast(t_f32, zw_u32);
-            const SpvId df = mod_.emit_convert_u_to_f(t_f32, max_z);
-            const SpvId w_scaled[1] = {mod_.emit_f_mul(t_f32, wf, df)};
-            const SpvId zs = mod_.emit_convert_f_to_s(t_s32, mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, w_scaled));
+            const SpvId z_pre = z_is_norm_f32
+                                    ? mod_.emit_f_mul(t_f32, wf, mod_.emit_convert_u_to_f(t_f32, max_z))
+                                    : mod_.emit_f_add(t_f32, wf, mod_.const_f32(0.5f));
+            const SpvId z_arg[1] = {z_pre};
+            const SpvId zs = mod_.emit_convert_f_to_s(t_s32, mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, z_arg));
             const SpvId one_s = mod_.emit_bitcast(t_s32, c1);
             const SpvId zero_s = mod_.emit_bitcast(t_s32, c0);
             const SpvId d_m1 = mod_.emit_i_sub(t_s32, mod_.emit_bitcast(t_s32, max_z), one_s);
@@ -2067,15 +2069,17 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
     SpvId z_val = mod_.const_u32(0u);
     bool z_direct = false;
     bool z_norm = false;
+    bool z_array_f32 = false;
     if (dim == 2u || array_en) {
         const uint32_t z_reg = sr_in + ((dim == 0u) ? 1u : 2u);
         if (z_reg < 64u) {
             z_val = ctx.regs().read_gpr32(static_cast<uint8_t>(z_reg));
             z_direct = true;
             z_norm = is_tex_single && (dim == 2u);
+            z_array_f32 = is_tex_single && array_en && (dim != 2u);
         }
     }
-    const TexDirLookup lk = emit_tex_dir_lookup(tbl_u32, idx_u32, xy, z_val, false, is_tex_single, x_val, y_val, z_direct, z_norm);
+    const TexDirLookup lk = emit_tex_dir_lookup(tbl_u32, idx_u32, xy, z_val, false, is_tex_single, x_val, y_val, z_direct, z_norm, z_array_f32);
     const SpvId host_va = call_bda_translate(lk.guest_va, pc_index * 8u, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 

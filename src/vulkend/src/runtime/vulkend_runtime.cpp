@@ -1020,6 +1020,14 @@ void VulkanRuntime::destroy() {
     if (set1_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, set1_layout_, nullptr);
     if (set2_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, set2_layout_, nullptr);
     if (set3_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, set3_layout_, nullptr);
+    if (device_ != VK_NULL_HANDLE) {
+        for (auto &pe : image_pool_) {
+            if (pe.view != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, pe.view, nullptr);
+            if (pe.image != VK_NULL_HANDLE && vk_.destroy_image) vk_.destroy_image(device_, pe.image, nullptr);
+            if (pe.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, pe.mem, nullptr);
+        }
+        image_pool_.clear();
+    }
     if (vk_.destroy_render_pass && device_ != VK_NULL_HANDLE) {
         for (auto &kv : render_pass_cache_) {
             if (kv.second != VK_NULL_HANDLE) {

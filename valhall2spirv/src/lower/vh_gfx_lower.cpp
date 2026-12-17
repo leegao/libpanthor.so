@@ -139,14 +139,28 @@ VhGfxLower::VhGfxLower(SpvModule &mod,
                        uint32_t rt_count,
                        const VhGfxScanResult &scan,
                        bool debug_symbols,
-                       bool early_fragment_tests)
+                       bool early_fragment_tests,
+                       bool idvs_screen_space_pos,
+                       bool idvs_depth_clamp_enable,
+                       uint32_t idvs_meta_fau_offset_words,
+                       uint32_t idvs_frag_var_f16_mask,
+                       SpvId fau_buf,
+                       SpvTypeId t_ptr_ssbo_u32,
+                       uint8_t frag_rt_uint_mask)
     : mod_(mod),
       stage_(stage),
       gpu_arch_(gpu_arch),
       rt_count_(std::clamp(rt_count ? rt_count : 1u, 1u, kMaxColorRts)),
       scan_(scan),
       debug_symbols_(debug_symbols),
-      early_fragment_tests_(early_fragment_tests) {}
+      early_fragment_tests_(early_fragment_tests),
+      idvs_screen_space_pos_(idvs_screen_space_pos),
+      idvs_depth_clamp_enable_(idvs_depth_clamp_enable),
+      idvs_meta_fau_offset_words_(idvs_meta_fau_offset_words),
+      idvs_frag_var_f16_mask_(idvs_frag_var_f16_mask),
+      frag_rt_uint_mask_(frag_rt_uint_mask),
+      fau_buf_(fau_buf),
+      t_ptr_ssbo_u32_(t_ptr_ssbo_u32) {}
 
 void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
     const SpvTypeId t_i32 = mod_.type_int(32u, true);
@@ -251,8 +265,12 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
             }
             out_interface.push_back(var_in_vars_[loc]);
         }
+        const SpvTypeId t_v4u32 = mod_.type_vector(mod_.type_int(32u, false), 4u);
+        const SpvTypeId t_ptr_out_v4u = mod_.type_pointer(spv::StorageClass::Output, t_v4u32);
         for (uint32_t rt = 0u; rt < rt_count_; ++rt) {
-            color_out_vars_[rt] = mod_.emit_global_variable(t_ptr_out_v4f, spv::StorageClass::Output);
+            const bool is_uint_rt = ((frag_rt_uint_mask_ >> rt) & 1u) != 0u;
+            color_out_vars_[rt] = mod_.emit_global_variable(
+                is_uint_rt ? t_ptr_out_v4u : t_ptr_out_v4f, spv::StorageClass::Output);
             mod_.decorate_u32(color_out_vars_[rt], spv::Decoration::Location, rt);
             if (debug_symbols_) {
                 char nm[24];
@@ -495,16 +513,77 @@ bool VhGfxLower::lower_st_cvt(VhLowerCtx &ctx, const VhInsn &insn) {
     const SpvId v4 = pack_u32x4_to_v4f32(w[0], w[1], w[2], w[3]);
 
     if (stage_ == VhShaderStage::Vertex) {
+        const SpvTypeId t_u32 = mod_.type_int(32u, false);
+        const SpvTypeId t_f32 = mod_.type_float(32u);
+        const SpvTypeId t_v2f32 = mod_.type_vector(t_f32, 2u);
+        const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
+        const SpvTypeId t_bool = mod_.type_bool();
         if (in_varying_pass_) {
             const uint32_t loc = ((byte_off & 15u) != 0u) ? (8u + ((byte_off / 16u) & 7u)) : ((byte_off / 16u) & 7u);
             if (var_out_vars_[loc].valid()) {
-                mod_.emit_store(var_out_vars_[loc], v4);
+                SpvId out_v4 = v4;
+                if (((idvs_frag_var_f16_mask_ >> loc) & 1u) != 0u) {
+                    const SpvId lo = mod_.emit_glsl_ext(t_v2f32, spv::GLSLstd450::UnpackHalf2x16,
+                                                        std::array<SpvId, 1>{w[0]});
+                    const SpvId hi = mod_.emit_glsl_ext(t_v2f32, spv::GLSLstd450::UnpackHalf2x16,
+                                                        std::array<SpvId, 1>{w[1]});
+                    const uint32_t c0[1] = {0u};
+                    const uint32_t c1[1] = {1u};
+                    out_v4 = mod_.emit_composite_construct(
+                        t_v4f32, std::array<SpvId, 4>{
+                                     mod_.emit_composite_extract(t_f32, lo, c0),
+                                     mod_.emit_composite_extract(t_f32, lo, c1),
+                                     mod_.emit_composite_extract(t_f32, hi, c0),
+                                     mod_.emit_composite_extract(t_f32, hi, c1)});
+                }
+                mod_.emit_store(var_out_vars_[loc], out_v4);
             }
         } else if ((byte_off == 16u || byte_off == 64u) && scan_.writes_point_size) {
-            const SpvTypeId t_f32 = mod_.type_float(32u);
-            store_gl_point_size(mod_.emit_bitcast(t_f32, w[0]));
+            if (idvs_screen_space_pos_) {
+                const SpvId lo = mod_.emit_glsl_ext(t_v2f32, spv::GLSLstd450::UnpackHalf2x16,
+                                                    std::array<SpvId, 1>{w[0]});
+                const uint32_t c0[1] = {0u};
+                store_gl_point_size(mod_.emit_composite_extract(t_f32, lo, c0));
+            } else {
+                store_gl_point_size(mod_.emit_bitcast(t_f32, w[0]));
+            }
         } else {
-            store_gl_position(v4);
+            SpvId pos_v4 = v4;
+            if (idvs_screen_space_pos_ && fau_buf_.valid() && t_ptr_ssbo_u32_.valid()) {
+                auto load_meta_f32 = [&](uint32_t idx) -> SpvId {
+                    const SpvId idxs[2] = {mod_.const_u32(0u), mod_.const_u32(idvs_meta_fau_offset_words_ + idx)};
+                    const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, fau_buf_, idxs);
+                    return mod_.emit_bitcast(t_f32, mod_.emit_load(t_u32, ptr));
+                };
+                const SpvId inv_fb_w = load_meta_f32(0u);
+                const SpvId inv_fb_h = load_meta_f32(1u);
+                const SpvId sx = mod_.emit_bitcast(t_f32, w[0]);
+                const SpvId sy = mod_.emit_bitcast(t_f32, w[1]);
+                SpvId sz = mod_.emit_bitcast(t_f32, w[2]);
+                const SpvId inv_w = mod_.emit_bitcast(t_f32, w[3]);
+                const SpvId clip_w = mod_.emit_f_div(t_f32, mod_.const_f32(1.0f), inv_w);
+                const SpvId ndc_x = mod_.emit_f_sub(
+                    t_f32, mod_.emit_f_mul(t_f32, mod_.emit_f_mul(t_f32, sx, inv_fb_w), mod_.const_f32(2.0f)),
+                    mod_.const_f32(1.0f));
+                const SpvId ndc_y = mod_.emit_f_sub(
+                    t_f32, mod_.emit_f_mul(t_f32, mod_.emit_f_mul(t_f32, sy, inv_fb_h), mod_.const_f32(2.0f)),
+                    mod_.const_f32(1.0f));
+                if (!idvs_depth_clamp_enable_) {
+                    const SpvId lt0 = mod_.emit_f_ord_less_than(t_bool, sz, mod_.const_f32(0.0f));
+                    const SpvId ge_eps = mod_.emit_f_ord_greater_than_equal(t_bool, sz, mod_.const_f32(-1e-3f));
+                    sz = mod_.emit_select(t_f32, mod_.emit_logical_and(t_bool, lt0, ge_eps), mod_.const_f32(0.0f), sz);
+                    const SpvId gt1 = mod_.emit_f_ord_greater_than(t_bool, sz, mod_.const_f32(1.0f));
+                    const SpvId le_eps = mod_.emit_f_ord_less_than_equal(t_bool, sz, mod_.const_f32(1.001f));
+                    sz = mod_.emit_select(t_f32, mod_.emit_logical_and(t_bool, gt1, le_eps), mod_.const_f32(1.0f), sz);
+                }
+                pos_v4 = mod_.emit_composite_construct(
+                    t_v4f32, std::array<SpvId, 4>{
+                                 mod_.emit_f_mul(t_f32, ndc_x, clip_w),
+                                 mod_.emit_f_mul(t_f32, ndc_y, clip_w),
+                                 mod_.emit_f_mul(t_f32, sz, clip_w),
+                                 clip_w});
+            }
+            store_gl_position(pos_v4);
             if (pos_written_var_.valid()) {
                 mod_.emit_store(pos_written_var_, mod_.const_bool(true));
             }
@@ -905,7 +984,13 @@ void VhGfxLower::emit_fragment_exit(SpvId r0, SpvId r1, SpvId r2, SpvId r3, bool
             const SpvId subpass_c = load_subpass_input_v4f32(rt);
             final_c = mod_.emit_select(t_v4f32, written, stored, subpass_c);
         }
-        mod_.emit_store(color_out_vars_[rt], final_c);
+        const bool is_uint_rt = ((frag_rt_uint_mask_ >> rt) & 1u) != 0u;
+        if (is_uint_rt) {
+            const SpvTypeId t_v4u32 = mod_.type_vector(mod_.type_int(32u, false), 4u);
+            mod_.emit_store(color_out_vars_[rt], mod_.emit_bitcast(t_v4u32, final_c));
+        } else {
+            mod_.emit_store(color_out_vars_[rt], final_c);
+        }
     }
 }
 

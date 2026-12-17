@@ -193,8 +193,8 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     td.array_size = tarr;
                     const uint32_t mf = (fmt22 >> 12) & 0xFFu;
                     const bool raw_clump = (mf <= 4u) || (mf == 8u) || (mf == 9u) || (mf == 10u);
-                    const bool dim_ok = (tex_dim == 2u) || (tex_dim == 3u && !is_afbc) || (tex_dim == 1u && raw_clump);
-                    td.unsupported_tex = (!dim_ok || (!raw_clump && (is_u || is_afbc) && (tw <= 1u || th <= 1u)) ||
+                    const bool dim_ok = (tex_dim == 2u) || ((tex_dim == 1u || tex_dim == 3u) && !is_afbc);
+                    td.unsupported_tex = (!dim_ok || (!raw_clump && is_afbc && (tw <= 1u || th <= 1u)) ||
                                           !uniform_slices_ok || tlevels > 1u || tsamples > 1u);
                     out_tbl->textures.push_back(td);
                     decoded_ok = true;

@@ -37,6 +37,12 @@ struct VhCfgTranslateOptions {
     uint32_t tls_size_bytes = 0u;
     bool enable_bda_xlate_hook = false;
     bool early_fragment_tests = false;
+    bool idvs_screen_space_pos = false;
+    bool idvs_depth_clamp_enable = false;
+    uint32_t idvs_vary_fau_offset_words = 0u;
+    uint32_t idvs_meta_fau_offset_words = 0u;
+    uint32_t idvs_frag_var_f16_mask = 0u;
+    uint8_t frag_rt_uint_mask = 0u;
     const vulkend_diagnostics_sink_t *diag_sink = nullptr;
 };
 

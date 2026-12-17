@@ -188,6 +188,23 @@ struct CachedGraphicsPso {
     VkPipeline pipeline = VK_NULL_HANDLE;
 };
 
+struct PooledImageEntry {
+    VkImageType img_type = VK_IMAGE_TYPE_2D;
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags aspect = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t depth = 1;
+    uint32_t mip_levels = 1;
+    uint32_t array_layers = 1;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkImageUsageFlags usage = 0;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
+
 struct RegisteredProvider {
     vulkend_shader_provider_ops_t ops = {};
     void *ctx = nullptr;
@@ -334,6 +351,7 @@ public:
     VkPipelineLayout graphics_layout() const { return graphics_layout_; }
     struct vulkend_mem *mem() const { return mem_; }
     const vulkend_config_t &cfg() const { return cfg_; }
+    std::vector<PooledImageEntry> &image_pool() const { return image_pool_; }
     std::mutex &exec_mutex() { return exec_mu_; }
 
     uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags props) const {
@@ -401,6 +419,7 @@ private:
     bool has_depth_clamp_ = false;
     bool has_ext_mem_host_ = false;
     VkDeviceSize min_imported_host_align_ = 4096u;
+    mutable std::vector<PooledImageEntry> image_pool_;
     std::unordered_map<uint64_t, VkRenderPass> render_pass_cache_;
     bool is_llvmpipe_ = false;
     VkSampleCountFlags supported_color_samples_ = VK_SAMPLE_COUNT_1_BIT;
