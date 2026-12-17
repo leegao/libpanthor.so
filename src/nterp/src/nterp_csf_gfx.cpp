@@ -298,7 +298,7 @@ struct QueuedGfxDraw {
     std::vector<uint8_t> frag_code;
 
     uint64_t pos_srt_va = 0, vary_srt_va = 0, frag_srt_va = 0;
-    uint32_t frag_srt_count = 0;
+    uint32_t pos_srt_count = 0, vary_srt_count = 0, frag_srt_count = 0;
     uint32_t pos_fau[256] = {}, vary_fau[256] = {}, frag_fau[256] = {};
     uint32_t pos_fau_cnt = 0, vary_fau_cnt = 0, frag_fau_cnt = 0;
     uint64_t pos_tls = 0, pos_wls = 0;
@@ -1588,8 +1588,8 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
     if (draw.vary_shader_va != 0) scan_gfx_shader(mem, draw.vary_shader_va, draw.vary_code);
     scan_gfx_shader(mem, draw.frag_shader_va, draw.frag_code);
 
-    draw.pos_srt_va = reg64(st, 0u) & ~0x3FULL;
-    draw.vary_srt_va = reg64(st, vary_srt_sel ? 2u : 0u) & ~0x3FULL;
+    { uint64_t raw_psrt = reg64(st, 0u); draw.pos_srt_va = raw_psrt & ~0x3FULL; draw.pos_srt_count = static_cast<uint32_t>(raw_psrt & 0x3Fu); }
+    { uint64_t raw_vsrt = reg64(st, vary_srt_sel ? 2u : 0u); draw.vary_srt_va = raw_vsrt & ~0x3FULL; draw.vary_srt_count = static_cast<uint32_t>(raw_vsrt & 0x3Fu); }
     { uint64_t raw_fsrt = reg64(st, frag_srt_sel ? 4u : 0u); draw.frag_srt_va = raw_fsrt & ~0x3FULL; draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
 
     read_fau_words(mem, reg64(st, 8u), draw.pos_fau, &draw.pos_fau_cnt);
@@ -3163,11 +3163,15 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             pos_is_canonical = false;
             native_gpu_idvs_ok = false;
         }
-        if (vs_uses_lea_buf && d.pos_srt_va != 0 && d.frag_srt_va != 0 && d.pos_srt_va != d.frag_srt_va) {
-            native_gpu_idvs_ok = false;
-        }
-        if (vs_uses_lea_buf && d.vary_srt_va != 0 && d.pos_srt_va != 0 && d.vary_srt_va != d.pos_srt_va) {
-            native_gpu_idvs_ok = false;
+        if (const char *dbg = std::getenv("PANTHOR_EXEC_DEBUG"); dbg && std::atoi(dbg) >= 2 && !d.is_fullscreen) {
+            std::fprintf(stderr,
+                         "[nterp_gfx] IDVS_ROUTE draw=%zu mode=%s canonical=%d native_ok=%d "
+                         "verts=%u pos_srt=0x%llx(%u) vary_srt=0x%llx(%u) frag_srt=0x%llx(%u)\n",
+                         i, (pos_is_canonical || native_gpu_idvs_ok) ? "gpu_idvs" : "cpu_idvs",
+                         pos_is_canonical ? 1 : 0, native_gpu_idvs_ok ? 1 : 0, d.vertex_count,
+                         (unsigned long long)d.pos_srt_va, d.pos_srt_count,
+                         (unsigned long long)d.vary_srt_va, d.vary_srt_count,
+                         (unsigned long long)d.frag_srt_va, d.frag_srt_count);
         }
 
         vulkend_graphics_pass_t &p = out->passes[i];
@@ -3330,9 +3334,9 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 p.vs_vary_fau_words = out->vs_vary_faus[i].data();
                 p.vs_vary_fau_word_count = d.vary_fau_cnt;
                 p.vs_srdt_va = d.pos_srt_va;
-                p.vs_srt_table_count = d.pos_srt_va ? 8u : 0u;
+                p.vs_srt_table_count = d.pos_srt_va ? (d.pos_srt_count ? d.pos_srt_count : 8u) : 0u;
                 p.vs_vary_srdt_va = d.vary_srt_va;
-                p.vs_vary_srt_table_count = d.vary_srt_va ? 8u : 0u;
+                p.vs_vary_srt_table_count = d.vary_srt_va ? (d.vary_srt_count ? d.vary_srt_count : 8u) : 0u;
                 p.idvs_screen_space_pos = true;
                 p.idvs_frag_var_f16_mask = frag_var_f16_mask;
             }

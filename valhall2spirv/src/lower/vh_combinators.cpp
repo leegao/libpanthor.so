@@ -381,7 +381,7 @@ SpvId VhLowerCtx::emit_f16_bits_to_f32_bits(SpvId f16_in_low16_u32) {
     return mod_.emit_select(t_u32_, exp_is_31, spec_res, non_spec);
 }
 
-SpvId VhLowerCtx::emit_f32_bits_to_f16_bits(SpvId f32_bits_u32) {
+SpvId VhLowerCtx::emit_f32_bits_to_f16_bits(SpvId f32_bits_u32, bool preserve_nan_sign) {
     // Pure-integer IEEE-754 binary32 -> binary16 RNE conversion preserving subnormals
     // and canonicalizing all NaNs to 0x7E00 (immune to Lavapipe OpFConvert FTZ).
     const SpvId c0 = mod_.const_u32(0u);
@@ -424,7 +424,10 @@ SpvId VhLowerCtx::emit_f32_bits_to_f16_bits(SpvId f32_bits_u32) {
     const SpvId fin_mag = mod_.emit_select(t_u32_, is_norm, norm_mag, sub_mag);
     const SpvId mag = mod_.emit_select(t_u32_, is_ovf, mod_.const_u32(0x7C00u), fin_mag);
     const SpvId signed_res = mod_.emit_bitwise_or(t_u32_, sign, mag);
-    return mod_.emit_select(t_u32_, is_nan, mod_.const_u32(0x7E00u), signed_res);
+    const SpvId qnan = preserve_nan_sign
+                           ? mod_.emit_bitwise_or(t_u32_, sign, mod_.const_u32(0x7E00u))
+                           : mod_.const_u32(0x7E00u);
+    return mod_.emit_select(t_u32_, is_nan, qnan, signed_res);
 }
 
 SpvId VhLowerCtx::emit_canon_nan_f32_bits(SpvId f32_bits_u32) {
@@ -803,7 +806,7 @@ SpvId VhLowerCtx::emit_stage_c32(SpvId prev_u32, SpvId core_u32, uint8_t dest_ki
             return core_u32;
         }
         // Mirror nterp_stage_c_write32: FULL32 with dest_width 0/1/2 narrows f32 -> fp16 into h01/h0/h1.
-        const SpvId hu = mod_.emit_bitwise_and(t_u32_, emit_f32_bits_to_f16_bits(core_u32), mask_lo);
+        const SpvId hu = mod_.emit_bitwise_and(t_u32_, emit_f32_bits_to_f16_bits(core_u32, true), mask_lo);
         if (dest_width == 0u) {
             return mod_.emit_bitwise_or(t_u32_, hu, mod_.emit_shift_left_logical(t_u32_, hu, sh16));
         }
@@ -1784,7 +1787,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
         case VH_LOP_F32_TO_F16: {
             SpvId a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
             if (cl != 0u) a = ctx.emit_fclamp_f32_bits(a, cl);
-            res = ctx.emit_f32_bits_to_f16_bits(a);
+            res = ctx.emit_f32_bits_to_f16_bits(a, true);
             break;
         }
         case VH_LOP_F16_TO_F32: {
@@ -1843,7 +1846,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             res = extract_lane8(ctx, s0, 0u, false);
             break;
         case VH_LOP_V2F32_TO_V2F16:
-            res = pack_v2i16(ctx, ctx.emit_f32_bits_to_f16_bits(raw_s0), ctx.emit_f32_bits_to_f16_bits(raw_s1));
+            res = pack_v2i16(ctx, ctx.emit_f32_bits_to_f16_bits(raw_s0, true), ctx.emit_f32_bits_to_f16_bits(raw_s1, true));
             break;
         case VH_LOP_V2F16_TO_V2S16: {
             const SpvId c_lo = m.const_i32(-32768);

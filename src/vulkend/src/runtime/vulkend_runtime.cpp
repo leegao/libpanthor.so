@@ -955,6 +955,23 @@ void VulkanRuntime::destroy() {
     if (set2_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, set2_layout_, nullptr);
     if (set3_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, set3_layout_, nullptr);
     if (device_ != VK_NULL_HANDLE) {
+        if (dummy_sampler_ != VK_NULL_HANDLE && vk_.destroy_sampler) {
+            vk_.destroy_sampler(device_, dummy_sampler_, nullptr);
+            dummy_sampler_ = VK_NULL_HANDLE;
+        }
+        if (dummy_tex_view_ != VK_NULL_HANDLE && vk_.destroy_image_view) {
+            vk_.destroy_image_view(device_, dummy_tex_view_, nullptr);
+            dummy_tex_view_ = VK_NULL_HANDLE;
+        }
+        if (dummy_tex_image_ != VK_NULL_HANDLE && vk_.destroy_image) {
+            vk_.destroy_image(device_, dummy_tex_image_, nullptr);
+            dummy_tex_image_ = VK_NULL_HANDLE;
+        }
+        if (dummy_tex_mem_ != VK_NULL_HANDLE && vk_.free_mem) {
+            vk_.free_mem(device_, dummy_tex_mem_, nullptr);
+            dummy_tex_mem_ = VK_NULL_HANDLE;
+        }
+        dummy_tex_ready_ = false;
         for (auto &pe : image_pool_) {
             if (pe.view != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, pe.view, nullptr);
             if (pe.image != VK_NULL_HANDLE && vk_.destroy_image) vk_.destroy_image(device_, pe.image, nullptr);
@@ -1320,7 +1337,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             }
             if (ensure_batch_open_locked()) {
                 constexpr size_t kPilotBdaHashTableBytes =
-                    VULKEND_BDA_TOTAL_SLOTS * sizeof(vulkend_bda_hash_slot_t);
+                    VULKEND_BDA_BASE_SLOTS * sizeof(vulkend_bda_hash_slot_t);
                 ArenaAllocation pfau{}, pfault{}, pwls{}, ptls{}, pbda_radix{};
                 size_t fau_bytes = std::max<size_t>(std::max<uint32_t>(job.fau.word_count, 64u) * 4u, 256u);
                 size_t wls_bytes = std::max<size_t>(job.tsd.wls_size_bytes, 64u);
@@ -1530,8 +1547,17 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
 
     if (!ensure_batch_open_locked()) return false;
 
-    /* Stage FAU, Fault Feedback SSBO, WLS/TLS, and 64 KiB (4,096-slot) BDA hash table into Arena */
-    constexpr size_t kBdaHashTableBytes = VULKEND_BDA_TOTAL_SLOTS * sizeof(vulkend_bda_hash_slot_t);
+    /* Stage FAU, Fault Feedback SSBO, WLS/TLS, and BDA hash table (+ optional Tex/Samp dirs) into Arena */
+    bool has_compute_tex_or_samp = false;
+    for (const auto &tbl : job.srt_tables) {
+        if (!tbl.textures.empty() || !tbl.samplers.empty()) {
+            has_compute_tex_or_samp = true;
+            break;
+        }
+    }
+    const size_t kBdaHashTableBytes =
+        (has_compute_tex_or_samp ? VULKEND_BDA_TOTAL_SLOTS : VULKEND_BDA_BASE_SLOTS) *
+        sizeof(vulkend_bda_hash_slot_t);
     ArenaAllocation fau_alloc{};
     ArenaAllocation fault_alloc{};
     ArenaAllocation wls_alloc{};
@@ -1914,20 +1940,14 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         }
     }
 
-    /* Populate 64 KiB (4,096-slot) open-addressed BDA hash table from per-AS bda_radix map. */
-    vulkend_mem_bda_fill_hash_table(
-        mem_, job.as_nr,
-        static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr),
-        VULKEND_BDA_HASH_SLOTS);
-    fill_srt_directory(
-        static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr) + VULKEND_SRT_DIR_OFFSET,
-        job.srt_tables);
-    vulkend::gpu::fill_tex_directory(
-        static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr) + VULKEND_TEX_DIR_OFFSET,
-        job.srt_tables);
-    vulkend::gpu::fill_samp_directory(
-        static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr) + VULKEND_SAMP_DIR_OFFSET,
-        job.srt_tables);
+    /* Populate open-addressed BDA hash table + SRT dir (and optional Tex/Samp dirs) from per-AS bda_radix map. */
+    auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr);
+    vulkend_mem_bda_fill_hash_table(mem_, job.as_nr, bda_slots, VULKEND_BDA_HASH_SLOTS);
+    fill_srt_directory(bda_slots + VULKEND_SRT_DIR_OFFSET, job.srt_tables);
+    if (has_compute_tex_or_samp) {
+        vulkend::gpu::fill_tex_directory(bda_slots + VULKEND_TEX_DIR_OFFSET, job.srt_tables);
+        vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, job.srt_tables);
+    }
 
     VkDescriptorSetLayout layouts[3] = {set0_layout_, set1_layout_, set3_layout_};
     VkDescriptorSet sets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};

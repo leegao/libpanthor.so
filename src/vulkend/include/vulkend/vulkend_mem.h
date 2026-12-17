@@ -134,13 +134,19 @@ void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr);
 
 /**
  * GPU-side open-addressed 48-bit Guest-VA -> Host-BDA hash table slot
- * bound at Set 0 Binding 14 (4,096 slots x 16 bytes = 64 KiB).
+ * bound at Set 0 Binding 14 (16,384 slots x 16 bytes = 256 KiB, 64 MiB VA span),
+ * followed by three 64-slot per-stage SRT directories (Fragment/Compute, Vertex
+ * Position, and Vertex Varying) and optional Texture/Sampler directories.
  * A slot with host_bda == 0 is empty / unmapped.
  */
-#define VULKEND_BDA_HASH_SLOTS 4096U
+#define VULKEND_BDA_HASH_SLOTS 16384U
+#define VULKEND_BDA_HASH_SHIFT 50U
 #define VULKEND_SRT_DIR_OFFSET VULKEND_BDA_HASH_SLOTS
 #define VULKEND_SRT_DIR_SLOTS 64U
-#define VULKEND_TEX_DIR_OFFSET (VULKEND_SRT_DIR_OFFSET + VULKEND_SRT_DIR_SLOTS)
+#define VULKEND_VS_SRT_DIR_OFFSET (VULKEND_SRT_DIR_OFFSET + VULKEND_SRT_DIR_SLOTS)
+#define VULKEND_VARY_SRT_DIR_OFFSET (VULKEND_VS_SRT_DIR_OFFSET + VULKEND_SRT_DIR_SLOTS)
+#define VULKEND_BDA_BASE_SLOTS (VULKEND_VARY_SRT_DIR_OFFSET + VULKEND_SRT_DIR_SLOTS)
+#define VULKEND_TEX_DIR_OFFSET VULKEND_BDA_BASE_SLOTS
 #define VULKEND_TEX_DIR_MAX_ENTRIES 8192u
 #define VULKEND_TEX_DIR_HASH_MASK (VULKEND_TEX_DIR_MAX_ENTRIES - 1u)
 #define VULKEND_TEX_DIR_HASH_SHIFT 19u
@@ -154,7 +160,7 @@ void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr);
 #define VULKEND_SAMP_DIR_PROBE_STEPS 16u
 #define VULKEND_SAMP_DIR_SLOTS VULKEND_SAMP_DIR_MAX_ENTRIES
 #define VULKEND_DIR_FIB_HASH_MULT 2654435769u
-#define VULKEND_BDA_TOTAL_SLOTS (VULKEND_BDA_HASH_SLOTS + VULKEND_SRT_DIR_SLOTS + VULKEND_TEX_DIR_SLOTS + VULKEND_SAMP_DIR_SLOTS)
+#define VULKEND_BDA_TOTAL_SLOTS (VULKEND_BDA_BASE_SLOTS + VULKEND_TEX_DIR_SLOTS + VULKEND_SAMP_DIR_SLOTS)
 #define VULKEND_BDA_HASH_MULT  0x9E3779B97F4A7C15ULL
 
 typedef struct vulkend_bda_hash_slot {

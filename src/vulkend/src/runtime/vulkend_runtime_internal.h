@@ -421,6 +421,11 @@ private:
     VkDeviceSize min_imported_host_align_ = 4096u;
     mutable std::vector<PooledImageEntry> image_pool_;
     std::unordered_map<uint64_t, VkRenderPass> render_pass_cache_;
+    VkImage dummy_tex_image_ = VK_NULL_HANDLE;
+    VkDeviceMemory dummy_tex_mem_ = VK_NULL_HANDLE;
+    VkImageView dummy_tex_view_ = VK_NULL_HANDLE;
+    VkSampler dummy_sampler_ = VK_NULL_HANDLE;
+    bool dummy_tex_ready_ = false;
     bool is_llvmpipe_ = false;
     VkSampleCountFlags supported_color_samples_ = VK_SAMPLE_COUNT_1_BIT;
     VkSampleCountFlags supported_depth_samples_ = VK_SAMPLE_COUNT_1_BIT;

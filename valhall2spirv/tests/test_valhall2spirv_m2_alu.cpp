@@ -1349,6 +1349,18 @@ int main() {
 
         std::printf("[PASS] WS1 v87 fp16 subnormal preservation, NaN canonicalization & TwoSum FMA.v2f16: 0 diffs\n");
     }
+    // v94 regression (soak_v93 Lane A bucket_b38134d9079c2e8a): f32->f16 narrowing preserves NaN sign bit.
+    {
+        const uint64_t w_f32_to_f16 = 0x00a480400000c002ULL; // dst=r0.h1, neg(r2)
+        const auto spv_nan = build_batched_alu_shader(w_f32_to_f16, 11u, 1u);
+        std::vector<uint32_t> in_nan = {0u, 0x00000001u, 0x7FC00000u, 0u};
+        const auto got_nan = vk.run_compute(spv_nan, in_nan, 1u, 1u);
+        const uint32_t ref_nan = eval_nterp_single(w_f32_to_f16, 11u, 0u, 0x00000001u, 0x7FC00000u, 0u);
+        CHECK((ref_nan >> 16) == 0xFE00u);
+        CHECK(got_nan[0] == ref_nan);
+        std::printf("[PASS] v94 f32->f16 negative qNaN sign-bit parity (0x%08x == 0x%08x)\n",
+                    got_nan[0], ref_nan);
+    }
     std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
     return 0;
 }

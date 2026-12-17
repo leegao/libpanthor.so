@@ -117,6 +117,19 @@ public:
     /** Lowers a single Valhall memory, atomic, or sync instruction. */
     bool lower_insn(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index);
 
+    static constexpr uint32_t kBdaHashSlots = 16384u;
+    static constexpr uint32_t kBdaHashMask = 16383u;
+    static constexpr uint32_t kBdaHashShift = 50u;
+    static constexpr uint32_t kSrtDirOffset = 16384u;
+    static constexpr uint32_t kSrtDirSlots = 64u;
+    static constexpr uint32_t kSrtDirMask = 63u;
+    static constexpr uint32_t kVsSrtDirOffset = kSrtDirOffset + kSrtDirSlots;
+    static constexpr uint32_t kVarySrtDirOffset = kVsSrtDirOffset + kSrtDirSlots;
+    static constexpr uint32_t kTexDirOffset = kVarySrtDirOffset + kSrtDirSlots;
+
+    /** Selects which 64-slot SRT directory in Set 0 Binding 14 LEA_BUF/LEA_PKA reads from. */
+    void set_srt_dir_offset(uint32_t offset) noexcept { srt_dir_offset_ = offset; }
+
     SpvId fau_buf() const noexcept { return fau_buf_; }
     SpvTypeId t_ptr_ssbo_u32() const noexcept { return t_ptr_ssbo_u32_; }
     SpvId global_invoc_id_var() const noexcept { return gl_global_invoc_id_; }
@@ -130,12 +143,6 @@ public:
     uint32_t used_ssbo_mask() const noexcept { return used_ssbo_mask_; }
 
 private:
-    static constexpr uint32_t kBdaHashSlots = 4096u;
-    static constexpr uint32_t kBdaHashMask = 4095u;
-    static constexpr uint32_t kSrtDirOffset = 4096u;
-    static constexpr uint32_t kSrtDirSlots = 64u;
-    static constexpr uint32_t kSrtDirMask = 63u;
-    static constexpr uint32_t kTexDirOffset = 4160u;
     static constexpr uint32_t kTexDirMaxEntries = 8192u;
     static constexpr uint32_t kTexDirHashMask = kTexDirMaxEntries - 1u;
     static constexpr uint32_t kTexDirHashShift = 19u;
@@ -228,6 +235,7 @@ private:
     bool allow_bda_tex_ = true;
     uint32_t fau_binding_ = 0u;
     uint32_t used_ssbo_mask_ = 0u;
+    uint32_t srt_dir_offset_ = kSrtDirOffset;
 
     // Common SPIR-V types
     SpvTypeId t_void_{0u};

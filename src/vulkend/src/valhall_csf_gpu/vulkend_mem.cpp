@@ -334,8 +334,9 @@ void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr) {
 }
 
 static inline uint32_t bda_hash_slot_index(uint64_t guest_vpn, uint32_t slot_count) {
-    /* Power-of-two Fibonacci hash matching SPIR-V %fn_bda_translate. */
-    uint32_t h = static_cast<uint32_t>((guest_vpn * VULKEND_BDA_HASH_MULT) >> 52);
+    /* Power-of-two Fibonacci hash matching SPIR-V %fn_bda_translate (shift = 64 - log2(slot_count)). */
+    const uint32_t shift = 64u - static_cast<uint32_t>(__builtin_ctz(slot_count));
+    uint32_t h = static_cast<uint32_t>((guest_vpn * VULKEND_BDA_HASH_MULT) >> shift);
     return h & (slot_count - 1u);
 }
 
@@ -351,6 +352,7 @@ uint32_t vulkend_mem_bda_fill_hash_table(struct vulkend_mem *mem,
     if (as_it == mem->bda_radix.end()) return 0u;
 
     uint32_t inserted = 0u;
+    uint32_t overflowed = 0u;
     const uint32_t mask = slot_count - 1u;
     for (const auto &l1_kv : as_it->second.l1) {
         for (const auto &l2_kv : l1_kv.second.leaves) {
@@ -358,20 +360,30 @@ uint32_t vulkend_mem_bda_fill_hash_table(struct vulkend_mem *mem,
             if (!e.valid || e.host_bda == 0ULL) continue;
             const uint64_t vpn = e.guest_vpn & 0x0000000FFFFFFFFFULL;
             uint32_t idx = bda_hash_slot_index(vpn, slot_count);
+            bool placed = false;
             for (uint32_t probe = 0u; probe < slot_count; ++probe) {
                 vulkend_bda_hash_slot_t &dst = slots[(idx + probe) & mask];
                 if (dst.host_bda == 0ULL) {
                     dst.guest_vpn = vpn;
                     dst.host_bda = e.host_bda;
                     ++inserted;
+                    placed = true;
                     break;
                 }
                 if (dst.guest_vpn == vpn) {
                     dst.host_bda = e.host_bda;
+                    placed = true;
                     break;
                 }
             }
+            if (!placed) ++overflowed;
         }
+    }
+    if (overflowed > 0u) {
+        std::fprintf(stderr,
+                     "[vulkend_mem] WARNING: BDA hash table overflow on AS %u: "
+                     "dropped %u pages (capacity=%u slots)\n",
+                     as_nr, overflowed, slot_count);
     }
     return inserted;
 }

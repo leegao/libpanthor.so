@@ -1192,6 +1192,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         const SpvId fn_primary = mod.emit_function(t_void, spv::FunctionControlMask::None, t_fn.as_id());
         if (opts.debug_symbols) mod.debug_name(fn_primary, is_vs ? "fn_pos" : "fn_frag");
         if (gfx_lower) gfx_lower->set_in_varying_pass(false);
+        if (mem_lower && is_vs) mem_lower->set_srt_dir_offset(VhMemLower::kVsSrtDirOffset);
         const bool ok1 = emit_cfg_function_body(
             mod, primary_cfg, primary_dom, primary_live, primary_reducible, false,
             is_vs ? PreloadMode::Vertex : PreloadMode::Fragment,
@@ -1207,6 +1208,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         const SpvId fn_secondary = mod.emit_function(t_void, spv::FunctionControlMask::None, t_fn.as_id());
         if (opts.debug_symbols) mod.debug_name(fn_secondary, is_vs ? "fn_var" : "fn_blend");
         if (gfx_lower) gfx_lower->set_in_varying_pass(is_vs);
+        if (mem_lower && is_vs) mem_lower->set_srt_dir_offset(VhMemLower::kVarySrtDirOffset);
         const bool ok2 = emit_cfg_function_body(
             mod, secondary_cfg, secondary_dom, secondary_live, secondary_reducible, false,
             is_vs ? PreloadMode::Vertex : PreloadMode::BlendChained,
@@ -1238,6 +1240,10 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             emode = EpilogueMode::VertexExit;
             if (gfx_lower && opts.is_varying_only) {
                 gfx_lower->set_in_varying_pass(true);
+            }
+            if (mem_lower) {
+                mem_lower->set_srt_dir_offset(opts.is_varying_only ? VhMemLower::kVarySrtDirOffset
+                                                                   : VhMemLower::kVsSrtDirOffset);
             }
         } else if (opts.stage == VhShaderStage::Fragment) {
             pmode = PreloadMode::Fragment;

@@ -5,6 +5,7 @@
 #include "vulkend/vulkend_format_tile.h"
 #include "vulkend/vulkend_graphics.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -796,12 +797,175 @@ static void test_valhall2spirv_multi_rt_subpass_blend_lockstep() {
                 static_cast<unsigned long long>(st.legacy_renderpass_draws));
 }
 
+static void test_v94_per_stage_srt_idvs_21516_verts() {
+    /* Reproduces vkmark's [vertex] device-local=true workload (21,516 vertices, 800x600)
+     * with distinct pos_srt_va != frag_srt_va staged into the unified Set 0 Binding 14
+     * per-stage SRT directories (VULKEND_SRT_DIR_OFFSET vs VULKEND_VS_SRT_DIR_OFFSET). */
+    MockGuestMem guest;
+    constexpr uint32_t kW = 800u;
+    constexpr uint32_t kH = 600u;
+    constexpr uint32_t kVerts = 21516u;
+    const uint64_t kRtVa      = 0x01000000ULL;
+    const uint64_t kPosSrdtVa = 0x02000000ULL;
+    const uint64_t kPosTblVa  = 0x02001000ULL;
+    const uint64_t kPosBufVa  = 0x02010000ULL;
+    const uint64_t kFsSrdtVa  = 0x03000000ULL;
+    const uint64_t kFsTblVa   = 0x03001000ULL;
+    const uint64_t kFsBufVa   = 0x03010000ULL;
+
+    guest.map(kRtVa, static_cast<size_t>(kW) * kH * 4u);
+    guest.map(kPosSrdtVa, 4096u);
+    guest.map(kPosTblVa, 4096u);
+    guest.map(kPosBufVa, static_cast<size_t>(kVerts) * 16u);
+    guest.map(kFsSrdtVa, 4096u);
+    guest.map(kFsTblVa, 4096u);
+    guest.map(kFsBufVa, 4096u);
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 11u;
+    cfg.mem_ops.lookup_page = MockGuestMem::lookup_page;
+    cfg.mem_ctx = &guest;
+    vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+
+    valhall_to_spirv_vulkend_ctx_t vctx{};
+    vctx.default_num_buffers = 2u;
+    vulkend_shader_provider_ops_t v2s_ops = valhall_to_spirv_make_vulkend_provider_ops();
+    CHECK(vulkend_register_shader_provider(dev, &v2s_ops, &vctx, 100) == 0);
+    vulkend_mem *vmem = vulkend_device_mem(dev);
+
+    /* Populate 21,516 vertices (7,172 triangles) covering the 800x600 viewport. */
+    std::vector<float> vbuf(static_cast<size_t>(kVerts) * 4u, 0.0f);
+    for (uint32_t t = 0u; t < kVerts; t += 3u) {
+        const float tri[3][4] = {
+            {-1.0f, -1.0f, 0.5f, 1.0f},
+            { 3.0f, -1.0f, 0.5f, 1.0f},
+            {-1.0f,  3.0f, 0.5f, 1.0f},
+        };
+        for (uint32_t v = 0u; v < 3u; ++v) {
+            std::memcpy(&vbuf[(t + v) * 4u], tri[v], 16u);
+        }
+    }
+    CHECK(vulkend_mem_write(vmem, 0u, kPosBufVa, vbuf.data(), vbuf.size() * sizeof(float)).ok);
+
+    const float fs_color[4] = {0.25f, 0.50f, 0.75f, 1.0f};
+    CHECK(vulkend_mem_write(vmem, 0u, kFsBufVa, fs_color, sizeof(fs_color)).ok);
+
+    auto write_single_srt = [&](uint64_t srdt_va, uint64_t tbl_va, uint64_t buf_va, uint32_t buf_sz) {
+        uint32_t bdesc[8] = {};
+        bdesc[0] = 9u | (1u << 4);
+        bdesc[1] = buf_sz;
+        bdesc[2] = static_cast<uint32_t>(buf_va & 0xFFFFFFFFu);
+        bdesc[3] = static_cast<uint32_t>(buf_va >> 32);
+        CHECK(vulkend_mem_write(vmem, 0u, tbl_va, bdesc, sizeof(bdesc)).ok);
+        uint32_t srdt[4] = {};
+        srdt[0] = static_cast<uint32_t>(tbl_va & 0xFFFFFFFFu);
+        srdt[1] = (static_cast<uint32_t>(tbl_va >> 32) & 0xFFFFFFu) | (1u << 24);
+        srdt[2] = sizeof(bdesc);
+        CHECK(vulkend_mem_write(vmem, 0u, srdt_va, srdt, sizeof(srdt)).ok);
+    };
+    write_single_srt(kPosSrdtVa, kPosTblVa, kPosBufVa, static_cast<uint32_t>(vbuf.size() * sizeof(float)));
+    write_single_srt(kFsSrdtVa, kFsTblVa, kFsBufVa, sizeof(fs_color));
+
+    auto f2u = [](float f) -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4u);
+        return u;
+    };
+    const uint32_t fs_fau[6] = {
+        0u << 4,
+        f2u(0.25f),
+        f2u(0.50f),
+        f2u(0.75f),
+        f2u(1.00f),
+        0u,
+    };
+
+    const uint64_t vs_code[1] = {
+        enc_v11_ld_attr_imm_v4(0u, 0u, 15u),
+    };
+    const uint64_t fs_code[5] = {
+        encode_real_valhall_op(nterp::NTERP_OP_MOV_i32, 0, 0x81, 0, 0, 0),
+        encode_real_valhall_op(nterp::NTERP_OP_MOV_i32, 1, 0x82, 0, 0, 0),
+        encode_real_valhall_op(nterp::NTERP_OP_MOV_i32, 2, 0x83, 0, 0, 0),
+        encode_real_valhall_op(nterp::NTERP_OP_MOV_i32, 3, 0x84, 0, 0, 0),
+        enc_v11_tile_op(true, 0u, 0x80u, 15u),
+    };
+
+    vulkend_vertex_binding_t vb{};
+    vb.binding = 0u;
+    vb.stride = 16u;
+    vb.input_rate = VK_VERTEX_INPUT_RATE_VERTEX;
+    vb.guest_va = kPosBufVa;
+    vb.size_bytes = static_cast<uint32_t>(vbuf.size() * sizeof(float));
+    vulkend_vertex_attr_t va{};
+    va.location = 0u;
+    va.binding = 0u;
+    va.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    va.offset = 0u;
+
+    vulkend_graphics_pass_t pass{};
+    pass.as_nr = 0u;
+    pass.width = kW;
+    pass.height = kH;
+    pass.sample_count = 1u;
+    pass.rt_count = 1u;
+    pass.rts[0].mali_format = 187u; /* RGBA8_UNORM */
+    pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+    pass.rts[0].guest_va = kRtVa;
+    pass.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    pass.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    pass.rts[0].write_mask = 0xFu;
+    pass.viewport = {0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+    pass.render_area = {{0, 0}, {kW, kH}};
+    pass.scissor = {{0, 0}, {kW, kH}};
+    pass.vs_code = reinterpret_cast<const uint8_t *>(vs_code);
+    pass.vs_code_bytes = sizeof(vs_code);
+    pass.vs_code_hash = 0x9400000000000001ULL;
+    pass.fs_code = reinterpret_cast<const uint8_t *>(fs_code);
+    pass.fs_code_bytes = sizeof(fs_code);
+    pass.fs_code_hash = 0x9400000000000002ULL;
+    pass.fs_fau_words = fs_fau;
+    pass.fs_fau_word_count = 6u;
+    pass.vs_srdt_va = kPosSrdtVa;
+    pass.vs_srt_table_count = 1u;
+    pass.vs_vary_srdt_va = kPosSrdtVa;
+    pass.vs_vary_srt_table_count = 1u;
+    pass.fs_srdt_va = kFsSrdtVa;
+    pass.fs_srt_table_count = 1u;
+    pass.vertex_binding_count = 1u;
+    pass.vertex_bindings = &vb;
+    pass.vertex_attr_count = 1u;
+    pass.vertex_attrs = &va;
+    pass.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    pass.vertex_count = kVerts;
+    pass.instance_count = 1u;
+
+    /* Warmup pass (populates PSO cache) + timed steady-state pass. */
+    CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+    auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    uint8_t center_px[4] = {};
+    const uint64_t center_off = (static_cast<uint64_t>(kH / 2u) * kW + (kW / 2u)) * 4u;
+    CHECK(vulkend_mem_read(vmem, 0u, kRtVa + center_off, center_px, 4u, VULKEND_ACCESS_READ).ok);
+    CHECK(center_px[0] == 64u && center_px[1] == 128u &&
+          (center_px[2] == 191u || center_px[2] == 192u) && center_px[3] == 255u);
+
+    vulkend_device_destroy(dev);
+    std::printf("[PASS] v94 per-stage SRT (pos_srt != frag_srt) 21,516-vert 800x600 IDVS (%.2f ms, center=%u,%u,%u,%u)\n",
+                ms, center_px[0], center_px[1], center_px[2], center_px[3]);
+}
+
 int main() {
     test_valhall2spirv_vulkend_provider();
     test_graphics_lockstep_diff();
     test_valhall2spirv_graphics_and_bda_lowering();
     test_valhall2spirv_compute_bda_lockstep_live();
     test_valhall2spirv_multi_rt_subpass_blend_lockstep();
+    test_v94_per_stage_srt_idvs_21516_verts();
     std::printf("ALL test_vulkend_graphics_lockstep_diff CHECKS PASSED\n");
     return 0;
 }

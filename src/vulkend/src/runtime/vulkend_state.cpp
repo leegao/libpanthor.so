@@ -660,10 +660,8 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     std::vector<OwnedImage> rt_images(pass->rt_count);
     std::vector<OwnedImage> msaa_rt_images(is_msaa ? pass->rt_count : 0u);
     OwnedImage ds_image{};
-    OwnedImage dummy_tex{};
     std::vector<OwnedImage> tex_images;
     std::vector<VkSampler> samplers_to_destroy;
-    VkSampler dummy_sampler = VK_NULL_HANDLE;
     VkQueryPool occ_pool = VK_NULL_HANDLE;
     VkQueryPool ts_pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -687,36 +685,40 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         for (VkSampler s : samplers_to_destroy) {
             if (s != VK_NULL_HANDLE) vk_.destroy_sampler(device_, s, nullptr);
         }
-        if (dummy_sampler != VK_NULL_HANDLE) {
-            vk_.destroy_sampler(device_, dummy_sampler, nullptr);
-        }
         for (auto &ti : tex_images) destroy_owned_image(*this, ti);
-        destroy_owned_image(*this, dummy_tex);
         destroy_owned_image(*this, ds_image);
         for (auto &mi : msaa_rt_images) destroy_owned_image(*this, mi);
         for (auto &ri : rt_images) destroy_owned_image(*this, ri);
     };
 
-    /* Create dummy 1x1 texture & nearest sampler for unbound Set 2 slots. */
-    if (!create_owned_image(*this, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D,
-                            VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                            VK_SAMPLE_COUNT_1_BIT, 1, 1, 1, 1, 1,
-                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                            nullptr, &dummy_tex)) {
-        cleanup();
-        return false;
+    /* Lazily create and cache the dummy 1x1 texture & nearest sampler for unbound Set 2 slots. */
+    if (dummy_tex_image_ == VK_NULL_HANDLE) {
+        OwnedImage dt{};
+        if (!create_owned_image(*this, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D,
+                                VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                                VK_SAMPLE_COUNT_1_BIT, 1, 1, 1, 1, 1,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                nullptr, &dt)) {
+            cleanup();
+            return false;
+        }
+        dummy_tex_image_ = dt.image;
+        dummy_tex_mem_ = dt.mem;
+        dummy_tex_view_ = dt.view;
+        dummy_tex_ready_ = false;
     }
-
-    VkSamplerCreateInfo dummy_sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    dummy_sci.magFilter = VK_FILTER_NEAREST;
-    dummy_sci.minFilter = VK_FILTER_NEAREST;
-    dummy_sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    dummy_sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    dummy_sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    dummy_sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    if (vk_.create_sampler(device_, &dummy_sci, nullptr, &dummy_sampler) != VK_SUCCESS) {
-        cleanup();
-        return false;
+    if (dummy_sampler_ == VK_NULL_HANDLE) {
+        VkSamplerCreateInfo dummy_sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        dummy_sci.magFilter = VK_FILTER_NEAREST;
+        dummy_sci.minFilter = VK_FILTER_NEAREST;
+        dummy_sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        dummy_sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        dummy_sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        dummy_sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (vk_.create_sampler(device_, &dummy_sci, nullptr, &dummy_sampler_) != VK_SUCCESS) {
+            cleanup();
+            return false;
+        }
     }
 
     /* Create 1x MRT color attachment images (resolve target when MSAA is active). */
@@ -790,7 +792,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
     /* Upload textures from guest memory (detiling Morton/AFBC via vulkend_format_tile). */
     VkImageView bound_tex_views[VULKEND_MAX_GFX_TEXTURES];
-    for (uint32_t i = 0; i < VULKEND_MAX_GFX_TEXTURES; ++i) bound_tex_views[i] = dummy_tex.view;
+    for (uint32_t i = 0; i < VULKEND_MAX_GFX_TEXTURES; ++i) bound_tex_views[i] = dummy_tex_view_;
 
     struct PendingImgUpload {
         VkImage dst_image = VK_NULL_HANDLE;
@@ -899,7 +901,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
     /* Create samplers for Set 2, Binding 1. */
     VkSampler bound_samplers[VULKEND_MAX_GFX_SAMPLERS];
-    for (uint32_t i = 0; i < VULKEND_MAX_GFX_SAMPLERS; ++i) bound_samplers[i] = dummy_sampler;
+    for (uint32_t i = 0; i < VULKEND_MAX_GFX_SAMPLERS; ++i) bound_samplers[i] = dummy_sampler_;
 
     if (pass->samplers && pass->sampler_count > 0) {
         for (uint32_t i = 0; i < pass->sampler_count; ++i) {
@@ -1357,8 +1359,10 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         return false;
     }
 
-    /* Allocate 64 KiB (4,096-slot) open-addressed BDA hash table for graphics Set 0 Binding 14. */
-    constexpr size_t kGfxBdaTableBytes = VULKEND_BDA_TOTAL_SLOTS * sizeof(vulkend_bda_hash_slot_t);
+    /* Allocate open-addressed BDA hash table + per-stage SRT dirs (and optional Tex/Samp dirs). */
+    const size_t kGfxBdaTableBytes =
+        (pass->frag_use_bda_tex ? VULKEND_BDA_TOTAL_SLOTS : VULKEND_BDA_BASE_SLOTS) *
+        sizeof(vulkend_bda_hash_slot_t);
     ArenaAllocation gfx_bda_radix{};
     if (!arena_alloc(kGfxBdaTableBytes, 64u, &gfx_bda_radix, stats)) {
         cleanup();
@@ -1411,6 +1415,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     }
     /* Stage optional vertex/varying SRDT tables & buffers into the same graphics BDA hash table. */
     std::vector<vulkend::gpu::SrtTable> vs_srt_tables;
+    std::vector<vulkend::gpu::SrtTable> vs_vary_srt_tables;
     auto stage_srt_va = [&](uint64_t srdt_va, uint32_t cnt, std::vector<vulkend::gpu::SrtTable> *out_tbls) {
         if (srdt_va == 0 || cnt == 0 || !has_bda_) return;
         std::vector<vulkend::gpu::SrtTable> tbls;
@@ -1449,7 +1454,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     }
     if (pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va != pass->vs_srdt_va &&
         pass->vs_vary_srdt_va != pass->fs_srdt_va) {
-        stage_srt_va(pass->vs_vary_srdt_va, pass->vs_vary_srt_table_count, &vs_srt_tables);
+        stage_srt_va(pass->vs_vary_srdt_va, pass->vs_vary_srt_table_count, &vs_vary_srt_tables);
     }
     /* Stage direct 48-bit guest VA pointers carried in vertex/varying FAU words (e.g. vertex buffers, UBOs),
      * deduplicating already-staged ranges so multiple attributes into the same vertex buffer copy once. */
@@ -1629,23 +1634,30 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             }
         }
     }
-    vulkend_mem_bda_fill_hash_table(
-        mem_, pass->as_nr,
-        static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr),
-        VULKEND_BDA_HASH_SLOTS);
-    fill_srt_directory(
-        static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr) + VULKEND_SRT_DIR_OFFSET,
-        !fs_srt_tables.empty() ? fs_srt_tables : vs_srt_tables);
-    if (pass->frag_use_bda_tex && !fs_srt_tables.empty()) {
-        vulkend::gpu::fill_tex_directory(
-            static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr) + VULKEND_TEX_DIR_OFFSET,
-            fs_srt_tables);
-        vulkend::gpu::fill_samp_directory(
-            static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr) + VULKEND_SAMP_DIR_OFFSET,
-            fs_srt_tables);
-    } else {
-        std::memset(static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr) + VULKEND_TEX_DIR_OFFSET,
-                    0, (VULKEND_TEX_DIR_SLOTS + VULKEND_SAMP_DIR_SLOTS) * sizeof(vulkend_bda_hash_slot_t));
+    const std::vector<vulkend::gpu::SrtTable> &effective_vs_srt =
+        (pass->vs_srdt_va != 0 && pass->vs_srdt_va == pass->fs_srdt_va)
+            ? fs_srt_tables
+            : (!vs_srt_tables.empty() ? vs_srt_tables : fs_srt_tables);
+    const std::vector<vulkend::gpu::SrtTable> &effective_vary_srt =
+        (pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->vs_srdt_va)
+            ? effective_vs_srt
+            : ((pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->fs_srdt_va)
+                   ? fs_srt_tables
+                   : (!vs_vary_srt_tables.empty() ? vs_vary_srt_tables : effective_vs_srt));
+    auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr);
+    vulkend_mem_bda_fill_hash_table(mem_, pass->as_nr, bda_slots, VULKEND_BDA_HASH_SLOTS);
+    fill_srt_directory(bda_slots + VULKEND_SRT_DIR_OFFSET,
+                       !fs_srt_tables.empty() ? fs_srt_tables : effective_vs_srt);
+    fill_srt_directory(bda_slots + VULKEND_VS_SRT_DIR_OFFSET, effective_vs_srt);
+    fill_srt_directory(bda_slots + VULKEND_VARY_SRT_DIR_OFFSET, effective_vary_srt);
+    if (pass->frag_use_bda_tex) {
+        if (!fs_srt_tables.empty()) {
+            vulkend::gpu::fill_tex_directory(bda_slots + VULKEND_TEX_DIR_OFFSET, fs_srt_tables);
+            vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, fs_srt_tables);
+        } else {
+            std::memset(bda_slots + VULKEND_TEX_DIR_OFFSET, 0,
+                        (VULKEND_TEX_DIR_SLOTS + VULKEND_SAMP_DIR_SLOTS) * sizeof(vulkend_bda_hash_slot_t));
+        }
     }
 
     /* Allocate and update Set 0 (VS/FS FAU + Fault FB + BDA Radix), Set 2 (Textures + Samplers), and Set 3 (SubpassData Input Attachments). */
@@ -1758,12 +1770,15 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         vk_.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts_pool, 0);
     }
 
-    /* Transition dummy texture to SHADER_READ_ONLY_OPTIMAL. */
-    emit_image_barrier(vk_, cmd, dummy_tex.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                       0, VK_ACCESS_SHADER_READ_BIT,
-                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    /* Transition cached dummy texture once to SHADER_READ_ONLY_OPTIMAL. */
+    if (!dummy_tex_ready_) {
+        emit_image_barrier(vk_, cmd, dummy_tex_image_, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           0, VK_ACCESS_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        dummy_tex_ready_ = true;
+    }
 
     /* Upload staged textures and pre-loaded LOAD_OP_LOAD RTs. */
     for (const auto &up : uploads) {

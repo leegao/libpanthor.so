@@ -423,7 +423,7 @@ void VhMemLower::emit_bda_translate_helper() {
     const SpvId c_12_u64 = mod_.const_u64(12ULL);
     const SpvId c_off_mask = mod_.const_u64(0xFFFULL);
     const SpvId c_mult = mod_.const_u64(kBdaHashMult);
-    const SpvId c_52_u64 = mod_.const_u64(52ULL);
+    const SpvId c_shift_u64 = mod_.const_u64(kBdaHashShift);
     const SpvId c_32_u64 = mod_.const_u64(32ULL);
 
     // Entry block: declare Function variables first (§2.16.1)
@@ -437,7 +437,7 @@ void VhMemLower::emit_bda_translate_helper() {
     const SpvId vpn = mod_.emit_shift_right_logical(t_u64_, masked_va, c_12_u64);
     const SpvId page_off = mod_.emit_bitwise_and(t_u64_, masked_va, c_off_mask);
     const SpvId prod = mod_.emit_i_mul(t_u64_, vpn, c_mult);
-    const SpvId hash_u64 = mod_.emit_shift_right_logical(t_u64_, prod, c_52_u64);
+    const SpvId hash_u64 = mod_.emit_shift_right_logical(t_u64_, prod, c_shift_u64);
     const SpvId start_slot = mod_.emit_bitwise_and(t_u32_, mod_.emit_u_convert(t_u32_, hash_u64), c_mask);
 
     const SpvLabelId lbl_hdr = mod_.alloc_label_id();
@@ -927,7 +927,7 @@ SpvId VhMemLower::emit_srt_dir_ea(SpvId byte_off_u32, SpvId pkt_u32) {
                                    : mod_.emit_bitwise_and(
                                          t_u32_, mod_.emit_i_add(t_u32_, h0, mod_.const_u32(probe)),
                                          mod_.const_u32(kSrtDirMask));
-        const SpvId abs_slot = mod_.emit_i_add(t_u32_, mod_.const_u32(kSrtDirOffset), slot_off);
+        const SpvId abs_slot = mod_.emit_i_add(t_u32_, mod_.const_u32(srt_dir_offset_), slot_off);
         const SpvId idx_a[3] = {c0, abs_slot, c0};
         const SpvId idx_b[3] = {c0, abs_slot, c1};
         const SpvId ptr_a = mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx_a);

@@ -72,7 +72,7 @@ public:
     SpvId emit_fmax_ieee_v2f16(SpvId va_bits_u32, SpvId vb_bits_u32);
     SpvId emit_fclamp_v2f16_bits(SpvId v2f16_bits_u32, uint8_t clamp_mode);
     SpvId emit_f16_bits_to_f32_bits(SpvId f16_in_low16_u32);
-    SpvId emit_f32_bits_to_f16_bits(SpvId f32_bits_u32);
+    SpvId emit_f32_bits_to_f16_bits(SpvId f32_bits_u32, bool preserve_nan_sign = false);
     SpvId emit_canon_nan_f32_bits(SpvId f32_bits_u32);
     SpvId emit_canon_nan_v2f16_bits(SpvId v2f16_bits_u32);
 

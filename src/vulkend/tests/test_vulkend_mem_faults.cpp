@@ -186,7 +186,39 @@ int main() {
                                                 0x0000DEADBEEF0040ULL),
               0ULL, "unmapped 48-bit VA returns 0");
 
+    /* Verify 16,384-slot BDA hash capacity (>4,096 pages = 24 MiB) and graceful overflow handling. */
+    static_assert(VULKEND_BDA_HASH_SLOTS == 16384u, "expected 16,384 BDA hash slots");
+    constexpr uint32_t kStressPages = 6000u;
+    const uint64_t kStressVaBase = 0x0000200000000000ULL;
+    const uint64_t kStressBdaBase = 0x0000000800000000ULL;
+    if (!vulkend_mem_bda_register(mem, 2, kStressVaBase,
+                                  static_cast<size_t>(kStressPages) * 4096u,
+                                  kStressBdaBase,
+                                  VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) {
+        std::fprintf(stderr, "FAIL: 6,000-page BDA register failed\n");
+        std::abort();
+    }
+    const uint32_t stress_pop = vulkend_mem_bda_fill_hash_table(mem, 2, bda_tbl.data(),
+                                                                VULKEND_BDA_HASH_SLOTS);
+    if (stress_pop != kStressPages) {
+        std::fprintf(stderr, "FAIL: expected %u BDA hash entries, got %u\n", kStressPages, stress_pop);
+        std::abort();
+    }
+    for (uint32_t pg = 0u; pg < kStressPages; pg += 37u) {
+        const uint64_t off = static_cast<uint64_t>(pg) * 4096u + 0x200u;
+        check_u64(vulkend_mem_bda_lookup_hash_table(bda_tbl.data(), VULKEND_BDA_HASH_SLOTS,
+                                                    kStressVaBase + off),
+                  kStressBdaBase + off, "16K BDA hash stress lookup");
+    }
+    /* Small 16-slot table must fill 16 entries and drop excess cleanly without hanging. */
+    std::vector<vulkend_bda_hash_slot_t> tiny_tbl(16u);
+    const uint32_t tiny_pop = vulkend_mem_bda_fill_hash_table(mem, 2, tiny_tbl.data(), 16u);
+    if (tiny_pop != 16u) {
+        std::fprintf(stderr, "FAIL: expected 16 filled entries on tiny overflow table, got %u\n", tiny_pop);
+        std::abort();
+    }
+
     vulkend_mem_destroy(mem);
-    std::printf("PASS: test_vulkend_mem_faults (cross-page LPAE, RO/XN/BDA faults, 48-bit BDA hash)\n");
+    std::printf("PASS: test_vulkend_mem_faults (cross-page LPAE, RO/XN/BDA faults, 16K 48-bit BDA hash)\n");
     return 0;
 }
