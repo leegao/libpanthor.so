@@ -454,6 +454,39 @@ static void test_graphics_fault_traps(vulkend_device *dev, MockMmu &mmu) {
     std::printf("  [OK] Graphics fault traps (RO RT -> MMU_PERMISSION, bad format -> DATA_INVALID)\n");
 }
 
+
+static void test_v96_depth_readback_and_depth_clip_disable(vulkend_device *dev, MockMmu &mmu) {
+    const uint64_t ds_va = 0x500000ULL;
+    const size_t ds_bytes = 32u * 32u * 4u;
+    mmu.map(ds_va, ds_bytes, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    std::vector<uint8_t> zeros(ds_bytes, 0u);
+    mmu.write(ds_va, zeros.data(), zeros.size());
+
+    PassBundle b = make_base_pass(32, 32, 0x100000ULL, 0x110000ULL, 0x200000ULL, 0x210000ULL, 0, 0);
+    b.pass.rt_count = 1;
+    b.pass.ds.enabled = true;
+    b.pass.ds.mali_format = 76; /* D32_SFLOAT */
+    b.pass.ds.block_format = VULKEND_BLOCK_LINEAR;
+    b.pass.ds.guest_va = ds_va;
+    b.pass.ds.row_stride = 32u * 4u;
+    b.pass.ds.depth_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    b.pass.ds.depth_store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    b.pass.ds.clear_depth = 0.75f;
+    b.pass.ds.depth_test_enable = true;
+    b.pass.ds.depth_write_enable = true;
+    b.pass.ds.depth_compare_op = VK_COMPARE_OP_ALWAYS;
+    b.pass.ds.depth_clip_disable = true;
+    b.pass.ds.depth_clamp_enable = false;
+    bind_bundle_ptrs(b);
+
+    CHECK(vulkend_exec_graphics(dev, &b.pass) == 0);
+    float z0 = 0.0f;
+    mmu.read(ds_va, &z0, sizeof(z0));
+    /* Depth buffer must be read back from Lavapipe (rendered triangle or clear z=0.75). */
+    CHECK(z0 > 0.2f && z0 <= 0.8f);
+    std::printf("  [OK] v96 depth_clip_disable + D32_SFLOAT depth readback (z0=%.3f)\n", z0);
+}
+
 int main() {
     MockMmu mmu;
     vulkend_config_t cfg{};
@@ -475,6 +508,7 @@ int main() {
     test_textured_depth_mrt_and_cache(dev, mmu);
     test_afbc_texture_and_rt_roundtrip(dev, mmu);
     test_graphics_fault_traps(dev, mmu);
+    test_v96_depth_readback_and_depth_clip_disable(dev, mmu);
 
     vulkend_device_destroy(dev);
     std::printf("[PASS] test_vulkend_graphics\n");

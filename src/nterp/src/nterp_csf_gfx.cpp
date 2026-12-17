@@ -2681,6 +2681,16 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         base_ds.block_format = vbf;
         base_ds.guest_va = zs_transient ? 0ULL : ((static_cast<uint64_t>(zse[9]) << 32) | zse[8]);
         base_ds.row_stride = zse[10];
+        if (!zs_transient && (vbf == VULKEND_BLOCK_AFBC || vbf == VULKEND_BLOCK_AFBC_TILED)) {
+            base_ds.afbc_desc.width = width;
+            base_ds.afbc_desc.height = height;
+            base_ds.afbc_desc.bpp = zs_format_bpp(zs_fmt);
+            base_ds.afbc_desc.sb_size = VULKEND_AFBC_SB_16X16;
+            base_ds.afbc_desc.ytr = false;
+            base_ds.afbc_desc.split_block = false;
+            base_ds.afbc_desc.tiled_headers = (vbf == VULKEND_BLOCK_AFBC_TILED);
+            base_ds.row_stride = zse[11]; /* AFBC body offset */
+        }
         base_ds.depth_load_op = z_preload_en ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
         base_ds.depth_store_op = z_write_en ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         base_ds.stencil_load_op = s_preload_en ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -2803,14 +2813,15 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint64_t tex_va = (tbl == 62u) ? table_va : (table_va + static_cast<uint64_t>(idx) * 32ULL);
         uint32_t tex[8] = {};
         if (!vulkend_mem_read(mem, as_nr, tex_va, tex, 32u, VULKEND_ACCESS_READ).ok) return trej("tex_rd", tex_va);
-        uint32_t tex_dim = (tex[0] >> 4) & 7u; /* 2 = 2D */
+        uint32_t tex_dim = (tex[0] >> 4) & 7u; /* 0=Cube, 1=1D, 2=2D, 3=3D */
         uint32_t tw = (tex[1] & 0xFFFFu) + 1u;
         uint32_t th = ((tex[1] >> 16) & 0xFFFFu) + 1u;
         uint32_t levels = ((tex[2] >> 16) & 0x1Fu) + 1u;
         uint32_t sc = 1u << ((tex[3] >> 13) & 7u);
         uint32_t arr = (tex[6] & 0xFFFFu) + 1u;
+        if (tex_dim == 0u) arr *= 6u; /* Cube stores cube count with 6 planes per cube. */
         uint32_t tdepth = (tex_dim == 3u) ? (((tex[2] >> 0) & 0xFFFFu) + 1u) : 1u;
-        if ((tex_dim != 1u && tex_dim != 2u && tex_dim != 3u) || levels != 1u || sc != 1u ||
+        if (tex_dim > 3u || levels == 0u || levels > 16u || sc != 1u ||
             arr > 256u || tdepth > 256u || tw > 4096u || th > 4096u) {
             return trej("geom", (tex_dim<<16)|(levels<<8)|sc, (tw<<16)|th);
         }
@@ -2827,25 +2838,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         if (plane_ptr == 0u) return trej("plane0");
 
         uint32_t slice_stride = plane[6];
-        if (arr > 1u) {
-            if (plane_type == 6u) return trej("arr_afbc", arr);
-            uint64_t derived_stride = 0;
-            for (uint32_t l = 1u; l < arr; ++l) {
-                uint32_t lp[8] = {};
-                if (!vulkend_mem_read(mem, as_nr, surfaces_va + static_cast<uint64_t>(l) * 32ULL, lp, 32u, VULKEND_ACCESS_READ).ok) {
-                    return trej("arr_plane_rd", l);
-                }
-                const uint64_t l_va = (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | static_cast<uint64_t>(lp[2]);
-                if (l_va <= plane_ptr) return trej("arr_va", l, l_va);
-                if (l == 1u) {
-                    derived_stride = l_va - plane_ptr;
-                    if (derived_stride == 0 || derived_stride > 0xFFFFFFFFULL) return trej("arr_stride", derived_stride);
-                } else if (l_va != plane_ptr + static_cast<uint64_t>(l) * derived_stride) {
-                    return trej("arr_nonuniform", l, l_va);
-                }
-            }
-            if (derived_stride > 0) slice_stride = static_cast<uint32_t>(derived_stride);
-        } else if (tdepth > 1u && plane_type == 6u) {
+        if (tdepth > 1u && plane_type == 6u) {
             return trej("3d_afbc", tdepth);
         }
 
@@ -2856,6 +2849,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             view_type = insn_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
         } else if (insn_dim == 2u) {
             view_type = VK_IMAGE_VIEW_TYPE_3D;
+        } else if (insn_dim == 3u) {
+            view_type = insn_array ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
         }
 
         *td = vulkend_texture_desc_t{};
@@ -2866,9 +2861,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         td->width = tw;
         td->height = (insn_dim == 0u) ? 1u : th;
         td->depth = (insn_dim == 2u) ? tdepth : 1u;
-        td->mip_levels = 1u;
-        td->array_layers = (insn_array || arr > 1u) ? arr : 1u;
+        td->mip_levels = levels;
+        td->array_layers = (insn_dim == 3u || insn_array || arr > 1u) ? arr : 1u;
         td->guest_va = plane_ptr;
+        td->surfaces_va = surfaces_va;
         td->row_stride = plane[4] & 0x07FFFFFFu;
         td->slice_stride = slice_stride;
         if (plane_type == 6u) {
@@ -2937,6 +2933,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 sd->address_u = map_wrap((smp[0] >> 16) & 0xFu);
                 sd->address_v = map_wrap((smp[0] >> 12) & 0xFu);
                 sd->address_w = map_wrap((smp[0] >> 8) & 0xFu);
+                sd->non_seamless_cube_map = ((smp[0] >> 23) & 1u) == 0u;
+                sd->mip_mode = (((smp[0] >> 30) & 3u) == 3u) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                sd->min_lod = static_cast<float>(smp[1] & 0xFFFFu) / 256.0f;
+                sd->max_lod = static_cast<float>((smp[1] >> 16) & 0xFFFFu) / 256.0f;
+                sd->lod_bias = static_cast<float>(static_cast<int16_t>(smp[2] & 0xFFFFu)) / 256.0f;
             }
         }
         if (debug_log >= 2) {
@@ -3051,7 +3052,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 const uint32_t tdim = static_cast<uint32_t>((raw >> 28) & 3u);
                 const bool tarr = ((raw >> 10) & 1u) != 0;
                 const bool twide = ((raw >> 8) & 1u) != 0;
-                if (tdim == 3u) return reject("tex_dim", tdim, tarr ? 1u : 0u);
+                /* tdim==3 (Cube / CubeArray) is supported via stage_srt_2d_texture and BDA tex. */
                 frag_tex_dim = tdim;
                 frag_tex_arr = tarr;
                 uint64_t handle = 0ULL;
@@ -3203,7 +3204,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         p.viewport.height = static_cast<float>(height);
         p.viewport.minDepth = 0.0f;
         p.viewport.maxDepth = 1.0f;
-        if (!d.is_fullscreen && std::isfinite(d.min_z) && std::isfinite(d.max_z) &&
+        const bool want_bounds_clamp = !d.is_fullscreen && (d.ds.depth_clamp_mode == 2u || d.ds.depth_clamp_mode == 3u);
+        if (want_bounds_clamp && std::isfinite(d.min_z) && std::isfinite(d.max_z) &&
             d.min_z >= 0.0f && d.min_z <= 1.0f && d.max_z >= 0.0f && d.max_z <= 1.0f &&
             (d.min_z != 0.0f || d.max_z != 0.0f)) {
             p.viewport.minDepth = d.min_z;
@@ -3264,7 +3266,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         }
 
         p.ds = base_ds;
-        p.ds.depth_clamp_enable = !d.is_fullscreen && !d.ds.depth_cull_enable;
+        p.ds.depth_clamp_enable = !d.is_fullscreen && (d.ds.depth_clamp_mode != 0u);
+        p.ds.depth_clip_disable = !d.is_fullscreen && !d.ds.depth_cull_enable;
         p.early_fragment_tests = (((d.dcd_flags0 >> 4) & 3u) == 0u);
         if (p.ds.enabled) {
             if (i > 0) {
@@ -3367,8 +3370,12 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             const bool list_topo = (topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
                                     topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
                                     topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
+            const bool expandable_strip_topo = (topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                                                topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
+                                                topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP);
             const uint64_t total_verts64 = static_cast<uint64_t>(d.vertex_count) * static_cast<uint64_t>(d.instance_count);
-            if ((d.instance_count > 1u && !list_topo) || total_verts64 > 65536ULL || p.primitive_restart_enable) {
+            if ((d.instance_count > 1u && !list_topo && !expandable_strip_topo) ||
+                total_verts64 > 65536ULL || p.primitive_restart_enable) {
                 return reject("idvs_limits", d.vertex_count, d.instance_count);
             }
             NterpVulkendAdapter adapter{};
@@ -3517,14 +3524,20 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 float ndc_x = (xyzw[0] / static_cast<float>(width)) * 2.0f - 1.0f;
                 float ndc_y = (xyzw[1] / static_cast<float>(height)) * 2.0f - 1.0f;
                 float *dst = out->host_vbs[i].data() + static_cast<size_t>(vi) * floats_per_vert;
-                float z_clamped = xyzw[2];
-                if (!p.ds.depth_clamp_enable) {
-                    if (z_clamped < 0.0f && z_clamped >= -1e-3f) z_clamped = 0.0f;
-                    else if (z_clamped > 1.0f && z_clamped <= 1.001f) z_clamped = 1.0f;
+                float z_ndc = xyzw[2];
+                if (p.viewport.minDepth != 0.0f || p.viewport.maxDepth != 1.0f) {
+                    float dz = p.viewport.maxDepth - p.viewport.minDepth;
+                    if (std::fabs(dz) > 1e-7f) {
+                        z_ndc = (xyzw[2] - p.viewport.minDepth) / dz;
+                    }
+                }
+                if (!p.ds.depth_clamp_enable && !p.ds.depth_clip_disable) {
+                    if (z_ndc < 0.0f && z_ndc >= -1e-3f) z_ndc = 0.0f;
+                    else if (z_ndc > 1.0f && z_ndc <= 1.001f) z_ndc = 1.0f;
                 }
                 dst[0] = ndc_x * w;
                 dst[1] = ndc_y * w;
-                dst[2] = z_clamped * w;
+                dst[2] = z_ndc * w;
                 dst[3] = w;
                 for (uint32_t k = 0u; k < num_vars; ++k) {
                     uint32_t loc = active_locs[k];
@@ -3560,6 +3573,58 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 }
             }
 
+            uint32_t draw_verts = total_verts;
+            if (d.instance_count > 1u && expandable_strip_topo) {
+                /* Expand per-instance strip/fan primitives into flat list vertices so a single
+                 * non-instanced host draw preserves per-instance primitive boundaries and winding. */
+                std::vector<float> expanded;
+                const auto push_vert = [&](uint32_t src_vi) {
+                    const float *vp = out->host_vbs[i].data() + static_cast<size_t>(src_vi) * floats_per_vert;
+                    expanded.insert(expanded.end(), vp, vp + floats_per_vert);
+                };
+                if (topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && vcount >= 3u) {
+                    expanded.reserve(static_cast<size_t>(d.instance_count) * (vcount - 2u) * 3u * floats_per_vert);
+                    for (uint32_t inst = 0u; inst < d.instance_count; ++inst) {
+                        const uint32_t base = inst * vcount;
+                        for (uint32_t k = 0u; k + 2u < vcount; ++k) {
+                            if ((k & 1u) == 0u) {
+                                push_vert(base + k);
+                                push_vert(base + k + 1u);
+                                push_vert(base + k + 2u);
+                            } else {
+                                push_vert(base + k + 1u);
+                                push_vert(base + k);
+                                push_vert(base + k + 2u);
+                            }
+                        }
+                    }
+                    p.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                } else if (topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN && vcount >= 3u) {
+                    expanded.reserve(static_cast<size_t>(d.instance_count) * (vcount - 2u) * 3u * floats_per_vert);
+                    for (uint32_t inst = 0u; inst < d.instance_count; ++inst) {
+                        const uint32_t base = inst * vcount;
+                        for (uint32_t k = 0u; k + 2u < vcount; ++k) {
+                            push_vert(base);
+                            push_vert(base + k + 1u);
+                            push_vert(base + k + 2u);
+                        }
+                    }
+                    p.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                } else if (topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP && vcount >= 2u) {
+                    expanded.reserve(static_cast<size_t>(d.instance_count) * (vcount - 1u) * 2u * floats_per_vert);
+                    for (uint32_t inst = 0u; inst < d.instance_count; ++inst) {
+                        const uint32_t base = inst * vcount;
+                        for (uint32_t k = 0u; k + 1u < vcount; ++k) {
+                            push_vert(base + k);
+                            push_vert(base + k + 1u);
+                        }
+                    }
+                    p.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+                }
+                draw_verts = static_cast<uint32_t>(expanded.size() / floats_per_vert);
+                out->host_vbs[i] = std::move(expanded);
+            }
+
             out->vbinds[i] = vulkend_vertex_binding_t{};
             out->vbinds[i].binding = 0u;
             out->vbinds[i].host_data = out->host_vbs[i].data();
@@ -3593,7 +3658,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 append_u64(out->vary_codes[i], enc_v11_st_cvt_v4(0u, boff, fl));
             }
             p.indexed = false;
-            p.vertex_count = total_verts;
+            p.vertex_count = draw_verts;
             p.first_vertex = 0u;
             p.instance_count = 1u;
             p.first_instance = 0u;

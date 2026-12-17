@@ -122,9 +122,22 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
             return false;
         }
         std::vector<uint8_t> raw(total, 0);
-        const size_t src_body = (linear_stride >= hdr && linear_stride != 0u) ? static_cast<size_t>(linear_stride) : body;
         if (!vulkend_mem_read(mem, as_nr, guest_va, raw.data(), hdr, VULKEND_ACCESS_READ).ok) {
             return false;
+        }
+        size_t src_body = (linear_stride >= hdr && linear_stride != 0u) ? static_cast<size_t>(linear_stride) : body;
+        if (linear_stride == 0u) {
+            size_t min_poff = SIZE_MAX;
+            for (size_t off = 0; off + 4u <= hdr; off += 16u) {
+                uint32_t poff = 0;
+                std::memcpy(&poff, raw.data() + off, 4u);
+                if (poff >= body && poff != 0xFFFFFFFFu && poff < (64u << 20)) {
+                    if (poff < min_poff) min_poff = poff;
+                }
+            }
+            if (min_poff != SIZE_MAX && min_poff > body) {
+                src_body = min_poff;
+            }
         }
         if (total > body) {
             if (!vulkend_mem_read(mem, as_nr, guest_va + src_body, raw.data() + body,
@@ -806,6 +819,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         uint32_t depth = 1;
         uint32_t mip_levels = 1;
         uint32_t array_layers = 1;
+        std::vector<VkBufferImageCopy> regions;
     };
     std::vector<PendingImgUpload> uploads;
 
@@ -845,7 +859,68 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
             const uint32_t total_slices = layers * depth;
             std::vector<uint8_t> linear_tex;
-            if (total_slices <= 1u) {
+            std::vector<VkBufferImageCopy> mip_regions;
+            if (td.surfaces_va != 0u && (mips > 1u || layers > 1u)) {
+                for (uint32_t m = 0u; m < mips; ++m) {
+                    const uint32_t mw = std::max(1u, td.width >> m);
+                    const uint32_t mh = std::max(1u, td.height >> m);
+                    const uint32_t md = std::max(1u, depth >> m);
+                    while ((linear_tex.size() & 15u) != 0u) linear_tex.push_back(0u);
+                    VkBufferImageCopy reg{};
+                    reg.bufferOffset = linear_tex.size();
+                    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
+                    reg.imageExtent = {mw, mh, md};
+                    mip_regions.push_back(reg);
+                    for (uint32_t l = 0u; l < layers; ++l) {
+                        uint32_t plane[8] = {};
+                        const uint64_t pva = td.surfaces_va +
+                                             (static_cast<uint64_t>(l) * mips + m) * 32ULL;
+                        if (!vulkend_mem_read(mem_, pass->as_nr, pva, plane, 32u,
+                                              VULKEND_ACCESS_READ).ok) {
+                            cleanup();
+                            return false;
+                        }
+                        const uint32_t ptype = (plane[0] >> 4) & 0xFu;
+                        const uint64_t pptr = (static_cast<uint64_t>(plane[3] & 0xFFFFu) << 32) |
+                                              static_cast<uint64_t>(plane[2]);
+                        const uint32_t pstride = (ptype == 6u) ? 0u : (plane[4] & 0x07FFFFFFu);
+                        const uint32_t psstep = plane[6];
+                        vulkend_block_format_t pbf = VULKEND_BLOCK_LINEAR;
+                        vulkend_afbc_desc_t pafbc{};
+                        if (ptype == 6u) {
+                            const bool thdr = ((plane[0] >> 19) & 1u) != 0;
+                            pbf = thdr ? VULKEND_BLOCK_AFBC_TILED : VULKEND_BLOCK_AFBC;
+                            pafbc.width = mw;
+                            pafbc.height = mh;
+                            pafbc.bpp = tfmt.bytes_per_block;
+                            pafbc.sb_size = (((plane[0] >> 8) & 7u) == 1u) ? VULKEND_AFBC_SB_32X8
+                                                                           : VULKEND_AFBC_SB_16X16;
+                            pafbc.ytr = ((plane[0] >> 16) & 1u) != 0;
+                            pafbc.split_block = ((plane[0] >> 17) & 1u) != 0;
+                            pafbc.tiled_headers = thdr;
+                        } else {
+                            const uint32_t cord = (plane[0] >> 8) & 0xFu;
+                            if (cord == 4u || cord == 1u) pbf = VULKEND_BLOCK_TILED_U_INTERLEAVED;
+                        }
+                        const uint64_t def_zbytes =
+                            static_cast<uint64_t>(mw) * mh * tfmt.bytes_per_block;
+                        const uint64_t zstep = psstep ? static_cast<uint64_t>(psstep) : def_zbytes;
+                        for (uint32_t z = 0u; z < md; ++z) {
+                            std::vector<uint8_t> slice_buf;
+                            if (!read_guest_surface_to_linear(mem_, pass->as_nr,
+                                                              pptr + static_cast<uint64_t>(z) * zstep,
+                                                              pbf, &pafbc,
+                                                              mw, mh, tfmt.bytes_per_block,
+                                                              pstride, &slice_buf,
+                                                              fault_cb, fault_user)) {
+                                cleanup();
+                                return false;
+                            }
+                            linear_tex.insert(linear_tex.end(), slice_buf.begin(), slice_buf.end());
+                        }
+                    }
+                }
+            } else if (total_slices <= 1u) {
                 if (!read_guest_surface_to_linear(mem_, pass->as_nr, td.guest_va,
                                                   td.block_format, &td.afbc_desc,
                                                   td.width, td.height, tfmt.bytes_per_block,
@@ -880,6 +955,9 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 return false;
             }
             std::memcpy(stg.cpu_ptr, linear_tex.data(), linear_tex.size());
+            for (auto &reg : mip_regions) {
+                reg.bufferOffset += stg.offset;
+            }
 
             PendingImgUpload up{};
             up.dst_image = tex_images[i].image;
@@ -891,9 +969,10 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             up.width = td.width;
             up.height = td.height;
             up.depth = depth;
-            up.mip_levels = 1;
+            up.mip_levels = mips;
             up.array_layers = layers;
-            uploads.push_back(up);
+            up.regions = std::move(mip_regions);
+            uploads.push_back(std::move(up));
 
             bound_tex_views[td.slot] = tex_images[i].view;
         }
@@ -911,6 +990,9 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 return false;
             }
             VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            if (has_non_seamless_cube_map_ && sd.non_seamless_cube_map) {
+                sci.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
+            }
             sci.magFilter = sd.mag_filter;
             sci.minFilter = sd.min_filter;
             sci.mipmapMode = sd.mip_mode;
@@ -1156,7 +1238,13 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     vp_ci.viewportCount = 1;
     vp_ci.scissorCount = 1;
 
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT dce_ci{
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT};
+    dce_ci.depthClipEnable = pass->ds.depth_clip_disable ? VK_FALSE : VK_TRUE;
     VkPipelineRasterizationStateCreateInfo rs_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    if (has_depth_clip_enable_ && pass->ds.depth_clip_disable) {
+        rs_ci.pNext = &dce_ci;
+    }
     rs_ci.depthClampEnable = (pass->ds.depth_clamp_enable && has_depth_clamp_) ? VK_TRUE : VK_FALSE;
     rs_ci.polygonMode = VK_POLYGON_MODE_FILL;
     rs_ci.cullMode = pass->cull_mode;
@@ -1265,6 +1353,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     state_hash = fnv1a_mix(state_hash, &effective_sample_mask, sizeof(effective_sample_mask));
     state_hash = fnv1a_mix(state_hash, &ms_ci.alphaToCoverageEnable, sizeof(ms_ci.alphaToCoverageEnable));
     state_hash = fnv1a_mix(state_hash, &rs_ci.depthClampEnable, sizeof(rs_ci.depthClampEnable));
+    state_hash = fnv1a_mix(state_hash, &pass->ds.depth_clip_disable, sizeof(pass->ds.depth_clip_disable));
     state_hash = fnv1a_mix(state_hash, &rs_ci.cullMode, sizeof(rs_ci.cullMode));
     state_hash = fnv1a_mix(state_hash, &rs_ci.frontFace, sizeof(rs_ci.frontFace));
     state_hash = fnv1a_mix(state_hash, &ds_ci.depthTestEnable, sizeof(ds_ci.depthTestEnable));
@@ -1760,12 +1849,19 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            0, VK_ACCESS_TRANSFER_WRITE_BIT,
                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy region{};
-        region.bufferOffset = up.staging.offset;
-        region.imageSubresource = {up.aspect, 0, 0, up.array_layers};
-        region.imageExtent = {up.width, up.height, up.depth};
-        vk_.cmd_copy_buf_to_img(cmd, up.staging.buffer, up.dst_image,
-                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        if (!up.regions.empty()) {
+            vk_.cmd_copy_buf_to_img(cmd, up.staging.buffer, up.dst_image,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    static_cast<uint32_t>(up.regions.size()),
+                                    up.regions.data());
+        } else {
+            VkBufferImageCopy region{};
+            region.bufferOffset = up.staging.offset;
+            region.imageSubresource = {up.aspect, 0, 0, up.array_layers};
+            region.imageExtent = {up.width, up.height, up.depth};
+            vk_.cmd_copy_buf_to_img(cmd, up.staging.buffer, up.dst_image,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        }
         emit_image_barrier(vk_, cmd, up.dst_image, up.aspect, up.mip_levels, up.array_layers,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, up.final_layout,
                            VK_ACCESS_TRANSFER_WRITE_BIT, up.final_access,
@@ -1990,6 +2086,38 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
 
+    ArenaAllocation ds_readback{};
+    uint32_t ds_depth_bpp = 0u;
+    if (pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+        pass->ds.guest_va != 0 && ds_fmt.is_depth && !is_msaa) {
+        if (ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT ||
+            ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+            ds_depth_bpp = 4u;
+        } else if (ds_fmt.vk_format == VK_FORMAT_D16_UNORM) {
+            ds_depth_bpp = 2u;
+        }
+        if (ds_depth_bpp > 0u) {
+            const size_t ds_bytes = static_cast<size_t>(pass->width) * pass->height * ds_depth_bpp;
+            if (arena_alloc(ds_bytes, 64u, &ds_readback, stats)) {
+                VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+                if (ds_fmt.is_stencil) ds_aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                emit_image_barrier(vk_, cmd, ds_image.image, ds_aspect, 1, 1,
+                                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                   VK_ACCESS_TRANSFER_READ_BIT,
+                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkBufferImageCopy region{};
+                region.bufferOffset = ds_readback.offset;
+                region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+                region.imageExtent = {pass->width, pass->height, 1};
+                vk_.cmd_copy_img_to_buf(cmd, ds_image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        ds_readback.buffer, 1, &region);
+            }
+        }
+    }
+
     if (vk_.end_cmd_buf(cmd) != VK_SUCCESS) {
         cleanup();
         return false;
@@ -2017,6 +2145,18 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 wb_ok = false;
                 break;
             }
+        }
+    }
+
+    if (wb_ok && ds_readback.buffer != VK_NULL_HANDLE && ds_depth_bpp > 0u) {
+        if (!write_linear_to_guest_surface(mem_, pass->as_nr, pass->ds.guest_va,
+                                           pass->ds.block_format, &pass->ds.afbc_desc,
+                                           pass->width, pass->height,
+                                           ds_depth_bpp,
+                                           pass->ds.row_stride,
+                                           static_cast<const uint8_t *>(ds_readback.cpu_ptr),
+                                           fault_cb, fault_user)) {
+            wb_ok = false;
         }
     }
 
@@ -2418,7 +2558,13 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             vp_ci.viewportCount = 1;
             vp_ci.scissorCount = 1;
 
+            VkPipelineRasterizationDepthClipStateCreateInfoEXT dce_ci{
+                VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT};
+            dce_ci.depthClipEnable = p.ds.depth_clip_disable ? VK_FALSE : VK_TRUE;
             VkPipelineRasterizationStateCreateInfo rs_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+            if (has_depth_clip_enable_ && p.ds.depth_clip_disable) {
+                rs_ci.pNext = &dce_ci;
+            }
             rs_ci.depthClampEnable = (p.ds.depth_clamp_enable && has_depth_clamp_) ? VK_TRUE : VK_FALSE;
             rs_ci.polygonMode = VK_POLYGON_MODE_FILL;
             rs_ci.cullMode = p.cull_mode;
@@ -2472,6 +2618,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             sh = fnv1a_mix(sh, vk_rt_fmts, p.rt_count * sizeof(VkFormat));
             sh = fnv1a_mix(sh, &ia_ci.topology, sizeof(ia_ci.topology));
             sh = fnv1a_mix(sh, &rs_ci.depthClampEnable, sizeof(rs_ci.depthClampEnable));
+            sh = fnv1a_mix(sh, &p.ds.depth_clip_disable, sizeof(p.ds.depth_clip_disable));
             sh = fnv1a_mix(sh, &rs_ci.cullMode, sizeof(rs_ci.cullMode));
             sh = fnv1a_mix(sh, cb_atts, p.rt_count * sizeof(VkPipelineColorBlendAttachmentState));
             sh = fnv1a_mix(sh, vb_descs, p.vertex_binding_count * sizeof(VkVertexInputBindingDescription));

@@ -21,25 +21,33 @@ VhSubgroupScanResult vh_scan_subgroup_usage(const VhCfg &cfg) noexcept;
 bool vh_is_supported_subgroup(const VhInsn &insn) noexcept;
 
 /**
- * Lowers Valhall subgroup instructions (`WMASK`, `CLPER`, `CLPER_OR`) to SPIR-V
- * GroupNonUniform operations (`OpGroupNonUniformBallot`, `OpGroupNonUniformShuffle`).
+ * Lowers Valhall subgroup instructions (`WMASK`, `CLPER`, `CLPER_OR`) to SPIR-V.
+ *
+ * In Compute shaders where the instruction lies in a uniform block (post-dominates entry
+ * and outside loops) and `total_wg_threads <= 1024`, `WMASK` and `CLPER` are emulated over
+ * Valhall's architectural 16-lane `LocalInvocationIndex` warps using a Workgroup shared array
+ * and `OpControlBarrier`. Otherwise, they lower to native `OpGroupNonUniform*` operations.
  */
 class VhSubgroupLower {
 public:
-    VhSubgroupLower(SpvModule &mod, const VhSubgroupScanResult &scan, bool debug_symbols, bool is_fragment_stage = false, SpvId compute_local_idx = SpvId{0u}, uint32_t total_wg_threads = 0u);
+    VhSubgroupLower(SpvModule &mod, const VhSubgroupScanResult &scan, bool debug_symbols,
+                    bool is_fragment_stage = false, SpvId compute_local_idx = SpvId{0u},
+                    uint32_t total_wg_threads = 0u);
 
-    /** Declares `SubgroupLocalInvocationId` Input built-in and appends it to `out_interface`. */
+    /** Declares `SubgroupLocalInvocationId` (and Workgroup scratch array for compute) in `out_interface`. */
     void declare_builtins(std::vector<SpvId> &out_interface);
 
     /** Lowers a single `VH_LDISP_SUBGROUP` instruction. */
-    bool lower_insn(VhLowerCtx &ctx, const VhInsn &insn);
+    bool lower_insn(VhLowerCtx &ctx, const VhInsn &insn, bool block_is_uniform = false);
 
     /** Returns the declared `SubgroupLocalInvocationId` Input variable (or invalid if unused). */
     SpvId gl_subgroup_local_id() const noexcept { return gl_subgroup_local_id_; }
 
 private:
-    bool lower_wmask(VhLowerCtx &ctx, const VhInsn &insn);
-    bool lower_clper(VhLowerCtx &ctx, const VhInsn &insn);
+    bool can_use_wg_emul(bool block_is_uniform, uint32_t sg_size) const noexcept;
+    void emit_wg_barrier();
+    bool lower_wmask(VhLowerCtx &ctx, const VhInsn &insn, bool block_is_uniform);
+    bool lower_clper(VhLowerCtx &ctx, const VhInsn &insn, bool block_is_uniform);
     SpvId load_subgroup_local_id();
 
     SpvModule &mod_;
@@ -49,6 +57,8 @@ private:
     SpvId gl_subgroup_local_id_{0u};
     SpvId gl_compute_local_idx_{0u};
     uint32_t total_wg_threads_ = 0u;
+    SpvId sg_shared_arr_{0u};
+    SpvTypeId t_ptr_wg_u32_{0u};
 };
 
 }  // namespace v2s

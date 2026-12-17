@@ -1317,6 +1317,58 @@ int main() {
                     ld_tex_checked);
     }
 
+    {
+        /* v96 WS2: 16-lane workgroup-shared WMASK/CLPER emulation + workgroup_size cache separation. */
+        uint16_t wmask_op = UINT16_MAX;
+        uint16_t clper_op = UINT16_MAX;
+        for (uint16_t op = 0; op < v2s::kVhTotalSpecs; ++op) {
+            if (wmask_op == UINT16_MAX && v2s::kVhOpMeta[op].name &&
+                std::strcmp(v2s::kVhOpMeta[op].name, "WMASK") == 0) {
+                wmask_op = op;
+            }
+            if (clper_op == UINT16_MAX && v2s::kVhOpMeta[op].name &&
+                std::strcmp(v2s::kVhOpMeta[op].name, "CLPER") == 0) {
+                clper_op = op;
+            }
+        }
+        CHECK(wmask_op != UINT16_MAX && clper_op != UINT16_MAX);
+        const uint64_t code[2] = {
+            encode_vh_op(wmask_op, 0u, 1u, 0u, 0u, 0u),
+            encode_vh_op(clper_op, 2u, 0u, 1u, 0u, 0u),
+        };
+        auto compile_for_wg = [&](uint32_t wgx) {
+            v2s::VhCfgTranslateOptions opts{};
+            opts.gpu_arch = 11u;
+            opts.stage = v2s::VhShaderStage::Compute;
+            opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+            opts.workgroup_size[0] = wgx;
+            opts.workgroup_size[1] = 1u;
+            opts.workgroup_size[2] = 1u;
+            opts.validate_spirv = true;
+            std::vector<uint32_t> spv;
+            v2s::VhCfgDiag diag{};
+            auto st = v2s::vh_translate_shader_cfg(code, 2u, opts, spv, nullptr, &diag);
+            if (st != v2s::VhCfgStatus::Ok) {
+                std::fprintf(stderr, "v96 sg16 fail (wgx=%u): %s\n", wgx, diag.message.c_str());
+            }
+            CHECK(st == v2s::VhCfgStatus::Ok);
+            CHECK(!spv.empty());
+            bool saw_barrier = false;
+            for (size_t i = 5; i < spv.size(); ) {
+                uint32_t wc = spv[i] >> 16;
+                uint16_t opc = static_cast<uint16_t>(spv[i] & 0xFFFFu);
+                if (opc == static_cast<uint16_t>(v2s::spv::Op::OpControlBarrier)) saw_barrier = true;
+                i += (wc ? wc : 1u);
+            }
+            CHECK(saw_barrier);
+            return spv;
+        };
+        std::vector<uint32_t> spv16 = compile_for_wg(16u);
+        std::vector<uint32_t> spv32 = compile_for_wg(32u);
+        CHECK(spv16 != spv32); /* Distinct workgroup sizes must emit distinct shared-memory bounds. */
+        std::printf("[PASS] v96 WS2 16-lane workgroup subgroup emulation + workgroup_size differentiation verified\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

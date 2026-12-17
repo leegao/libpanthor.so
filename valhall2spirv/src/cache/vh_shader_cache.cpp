@@ -421,7 +421,7 @@ void vh_shader_cache_make_key(uint32_t stage,
     if (!out_key) return;
     Sha256Ctx ctx{};
     sha256_init(ctx);
-    const char domain[] = "V2SC_KEY_V4";
+    const char domain[] = "V2SC_KEY_V5";
     sha256_update(ctx, domain, sizeof(domain) - 1u);
     sha256_update(ctx, &stage, sizeof(stage));
     sha256_update(ctx, &gpu_arch, sizeof(gpu_arch));

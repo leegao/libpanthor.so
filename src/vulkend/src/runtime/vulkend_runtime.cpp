@@ -380,6 +380,9 @@ bool VulkanRuntime::create_device() {
     bool ext_vertex_divisor = false;
     bool ext_index_uint8 = false;
     bool ext_mem_host = false;
+    bool ext_depth_clip_enable = false;
+    bool ext_depth_range_unrestricted = false;
+    bool ext_non_seamless_cube_map = false;
     if (vk_.enum_dev_exts) {
         uint32_t ext_count = 0;
         if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -392,6 +395,12 @@ bool VulkanRuntime::create_device() {
                         ext_index_uint8 = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
                         ext_mem_host = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME) == 0) {
+                        ext_depth_clip_enable = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME) == 0) {
+                        ext_depth_range_unrestricted = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME) == 0) {
+                        ext_non_seamless_cube_map = true;
                     }
                 }
             }
@@ -422,10 +431,21 @@ bool VulkanRuntime::create_device() {
     if (ext_vertex_divisor) enabled_exts.push_back(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
     if (ext_index_uint8) enabled_exts.push_back(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME);
     if (ext_mem_host) enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    if (ext_depth_clip_enable) enabled_exts.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    if (ext_depth_range_unrestricted) enabled_exts.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+    if (ext_non_seamless_cube_map) enabled_exts.push_back(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME);
 
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT u8_feat{};
     u8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
     u8_feat.indexTypeUint8 = VK_TRUE;
+
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT dce_feat{};
+    dce_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+    dce_feat.depthClipEnable = VK_TRUE;
+
+    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT nscm_feat{};
+    nscm_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+    nscm_feat.nonSeamlessCubeMap = VK_TRUE;
 
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div_feat{};
     div_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
@@ -472,6 +492,14 @@ bool VulkanRuntime::create_device() {
         *tail_pnext = &u8_feat;
         tail_pnext = &u8_feat.pNext;
     }
+    if (ext_depth_clip_enable) {
+        *tail_pnext = &dce_feat;
+        tail_pnext = &dce_feat.pNext;
+    }
+    if (ext_non_seamless_cube_map) {
+        *tail_pnext = &nscm_feat;
+        tail_pnext = &nscm_feat.pNext;
+    }
 
     VkPhysicalDeviceTimelineSemaphoreFeatures ts_feat{};
     ts_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
@@ -501,6 +529,8 @@ bool VulkanRuntime::create_device() {
         has_vertex_divisor_ = ext_vertex_divisor;
         has_index_type_uint8_ = ext_index_uint8;
         has_ext_mem_host_ = ext_mem_host;
+        has_depth_clip_enable_ = ext_depth_clip_enable;
+        has_non_seamless_cube_map_ = ext_non_seamless_cube_map;
     } else {
         /* Fallback without optional extensions/sync2 */
         dr_feat.pNext = nullptr;
@@ -1668,7 +1698,10 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     CachedComputePso pso{};
     bool illegal_enc = false;
     uint64_t state_hash = static_cast<uint64_t>(job.gpu_arch) ^
-                          (static_cast<uint64_t>(job.fau.word_count) << 16);
+                          (static_cast<uint64_t>(job.fau.word_count) << 16) ^
+                          (static_cast<uint64_t>(job.wg_size[0]) * 0x9E3779B97F4A7C15ULL) ^
+                          (static_cast<uint64_t>(job.wg_size[1]) * 0xBF58476D1CE4E5B9ULL) ^
+                          (static_cast<uint64_t>(job.wg_size[2]) * 0x94D049BB133111EBULL);
     if (!shader_cache_.get_or_create_compute(&req, state_hash, &pso, stats, &illegal_enc)) {
         const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG");
         if (dbg_e && std::atoi(dbg_e) > 0) {

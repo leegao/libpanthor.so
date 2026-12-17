@@ -420,7 +420,11 @@ public:
                 continue;
             }
             if (vh_is_supported_subgroup(insn)) {
-                if (!subgroup_lower_ || !subgroup_lower_->lower_insn(ctx_, insn)) {
+                const bool block_is_uniform =
+                    (bb_idx < dom_.num_blocks) &&
+                    dom_.post_dominates(bb_idx, 0u) &&
+                    (bb_idx < dom_.block_loop.size() && dom_.block_loop[bb_idx] < 0);
+                if (!subgroup_lower_ || !subgroup_lower_->lower_insn(ctx_, insn, block_is_uniform)) {
                     return false;
                 }
                 invalidate_dest_regs(insn);

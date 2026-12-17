@@ -68,6 +68,7 @@ typedef struct vulkend_depth_stencil {
     vulkend_block_format_t block_format;
     uint64_t guest_va;                 /* Optional guest VA for depth/stencil load/store */
     uint32_t row_stride;
+    vulkend_afbc_desc_t afbc_desc;
 
     VkAttachmentLoadOp depth_load_op;
     VkAttachmentStoreOp depth_store_op;
@@ -80,6 +81,7 @@ typedef struct vulkend_depth_stencil {
     bool depth_write_enable;
     VkCompareOp depth_compare_op;
     bool depth_clamp_enable;
+    bool depth_clip_disable;
     bool depth_bias_enable;
     float depth_bias_constant;
     float depth_bias_slope;
@@ -103,6 +105,7 @@ typedef struct vulkend_texture_desc {
     uint32_t mip_levels;               /* >= 1 */
     uint32_t array_layers;             /* >= 1 */
     uint64_t guest_va;
+    uint64_t surfaces_va;              /* Optional Mali surfaces plane array VA for multi-mip/layer textures */
     uint32_t row_stride;               /* 0 -> tight width * bpp */
     uint32_t slice_stride;             /* 0 -> tight layer/slice size */
     VkComponentMapping swizzle;
@@ -122,6 +125,7 @@ typedef struct vulkend_sampler_desc {
     float min_lod;
     float max_lod;
     float lod_bias;
+    bool non_seamless_cube_map;
 } vulkend_sampler_desc_t;
 
 /** Vertex buffer binding from guest memory, with optional instanced divisor. */

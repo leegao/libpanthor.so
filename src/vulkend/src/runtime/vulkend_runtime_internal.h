@@ -433,6 +433,8 @@ private:
     bool has_shader_float16_ = false;
     bool has_precise_occlusion_ = false;
     bool has_depth_clamp_ = false;
+    bool has_depth_clip_enable_ = false;
+    bool has_non_seamless_cube_map_ = false;
     bool has_ext_mem_host_ = false;
     VkDeviceSize min_imported_host_align_ = 4096u;
     mutable std::vector<PooledImageEntry> image_pool_;
