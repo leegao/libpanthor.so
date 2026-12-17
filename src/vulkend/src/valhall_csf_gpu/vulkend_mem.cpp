@@ -284,6 +284,30 @@ bool vulkend_mem_bda_register(struct vulkend_mem *mem,
     return true;
 }
 
+bool vulkend_mem_bda_probe(struct vulkend_mem *mem,
+                           uint32_t as_nr,
+                           uint64_t guest_va,
+                           vulkend_mem_access_t access,
+                           uint64_t *out_host_bda) {
+    if (out_host_bda) *out_host_bda = 0;
+    if (!mem) return false;
+    uint64_t vpn = guest_va >> 12;
+    uint64_t off = guest_va & kPageMask;
+
+    auto as_it = mem->bda_radix.find(as_nr);
+    if (as_it == mem->bda_radix.end()) return false;
+    auto l1_it = as_it->second.l1.find(vpn >> kL1Bits);
+    if (l1_it == as_it->second.l1.end()) return false;
+    auto l2_it = l1_it->second.leaves.find(vpn & kL1Mask);
+    if (l2_it == l1_it->second.leaves.end() || !l2_it->second.valid) return false;
+    const auto &e = l2_it->second;
+    if ((e.perm_flags & static_cast<uint32_t>(access)) != static_cast<uint32_t>(access)) {
+        return false;
+    }
+    if (out_host_bda) *out_host_bda = e.host_bda + off;
+    return true;
+}
+
 bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
                                uint32_t as_nr,
                                uint64_t guest_va,

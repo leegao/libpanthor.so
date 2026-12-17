@@ -741,6 +741,13 @@ static void format_kbase_ioctl_params(unsigned int nr, const void *arg, char *bu
 
 static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req, void *arg);
 
+/* Invalidate downstream GPU/CSF TLB caches whenever LPAE mappings change. */
+static inline void kbase_ko_flush_tlb(struct kbase_ko_context *kctx)
+{
+	if (kctx && kctx->dev && kctx->dev->abi.mmu.flush_tlb)
+		kctx->dev->abi.mmu.flush_tlb(kctx->dev->abi.ctx, kctx->as_handle);
+}
+
 int kbase_ko_ioctl(struct kbase_ko_context *kctx, unsigned long req, void *arg)
 {
 	unsigned int nr = _IOC_NR(req);
@@ -843,6 +850,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		if (ret == 0)
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_MEM_ALLOC, arg);
 		if (ret == 0) {
+			kbase_ko_flush_tlb(kctx);
 			pthread_mutex_lock(&dev->lock);
 			dev->stats.mem_allocs++;
 			pthread_mutex_unlock(&dev->lock);
@@ -865,6 +873,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 			(unsigned long long)req_fl, (unsigned long long)req_fa,
 			(unsigned long long)(ret == 0 ? ma->out.gpu_va : 0ULL), ret);
 		if (ret == 0) {
+			kbase_ko_flush_tlb(kctx);
 			pthread_mutex_lock(&dev->lock);
 			dev->stats.mem_allocs++;
 			pthread_mutex_unlock(&dev->lock);
@@ -877,6 +886,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		if (ret == 0)
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_MEM_FREE, arg);
 		if (ret == 0) {
+			kbase_ko_flush_tlb(kctx);
 			pthread_mutex_lock(&dev->lock);
 			dev->stats.mem_frees++;
 			pthread_mutex_unlock(&dev->lock);
@@ -891,6 +901,9 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
 		if (ret == 0)
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, (unsigned int)req, arg);
+		if (ret == 0 && (nr == _IOC_NR(KBASE_IOCTL_MEM_COMMIT) ||
+		                 nr == _IOC_NR(KBASE_IOCTL_MEM_FLAGS_CHANGE)))
+			kbase_ko_flush_tlb(kctx);
 		break;
 	}
 	case KBASE_IOCTL_NR_MEM_JIT_INIT: {
@@ -1139,6 +1152,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		if (ret == 0)
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, (unsigned int)req, arg);
 		if (ret == 0) {
+			kbase_ko_flush_tlb(kctx);
 			pthread_mutex_lock(&dev->lock);
 			dev->stats.mem_allocs++;
 			pthread_mutex_unlock(&dev->lock);
@@ -1223,6 +1237,8 @@ void *kbase_ko_mmap(struct kbase_ko_context *kctx, void *addr, size_t length,
 	/* Delegate tracking page, SAME_VA cookies, direct GPU VAs, UMM & alias maps to lifted kbase_mmap. */
 	void *mapped = NULL;
 	int mrc = kbase_ko_lifted_mmap(kctx->lifted_ctx, addr, length, prot, flags, offset, &mapped);
+	if (mrc == 0)
+		kbase_ko_flush_tlb(kctx);
 	pthread_mutex_unlock(&kctx->lock);
 	if (mrc != 0) {
 		errno = -mrc;
@@ -1245,6 +1261,8 @@ int kbase_ko_munmap(struct kbase_ko_context *kctx, void *addr, size_t length)
 		return 0;
 	}
 	int rc = kbase_ko_lifted_munmap(kctx->lifted_ctx, addr, length);
+	if (rc == 0)
+		kbase_ko_flush_tlb(kctx);
 	pthread_mutex_unlock(&kctx->lock);
 	return rc;
 }

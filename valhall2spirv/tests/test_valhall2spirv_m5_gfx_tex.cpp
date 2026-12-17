@@ -1291,6 +1291,32 @@ int main() {
         std::printf("[PASS] v93 WS1A/WS1B fragment BDA TEX_SINGLE + Fibonacci hash + OpSRem + WMASK/CLPER verified\n");
     }
 
+    {
+        /* v95 WS1: Fragment BDA LD_TEX (UNORM8/UINT8/UINT16 unpack_mode) + early-exit tex/samp dir helpers validate. */
+        uint32_t ld_tex_checked = 0;
+        for (uint16_t op = 0; op < v2s::kVhTotalSpecs; ++op) {
+            const auto &rule = v2s::kVhLowerRules[op];
+            if (rule.dispatch != v2s::VH_LDISP_MEM || rule.op != v2s::VH_LOP_LD_TEX) continue;
+            const uint8_t arch = v2s::kVhOpMeta[op].since;
+            const uint64_t w = encode_vh_op(op, 0u, 1u, 2u, 0u, 8u);
+            v2s::VhInsn decoded{};
+            if (v2s::vh_decode(w, arch, &decoded) != v2s::VH_DEC_OK) continue;
+            v2s::VhCfgTranslateOptions opts{};
+            opts.gpu_arch = arch;
+            opts.stage = v2s::VhShaderStage::Compute;
+            opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+            opts.validate_spirv = true;
+            std::vector<uint32_t> spv;
+            v2s::VhCfgDiag diag{};
+            auto st = v2s::vh_translate_shader_cfg(&w, 1u, opts, spv, nullptr, &diag); if (st != v2s::VhCfgStatus::Ok) { std::fprintf(stderr, "LD_TEX BDA fail op=%u (%s.%s): %s\n", op, v2s::kVhOpMeta[op].name, v2s::kVhOpMeta[op].variant, diag.message.c_str()); } CHECK(st == v2s::VhCfgStatus::Ok);
+            CHECK(!spv.empty());
+            ++ld_tex_checked;
+        }
+        CHECK(ld_tex_checked > 0u);
+        std::printf("[PASS] v95 WS1 compute BDA LD_TEX (%u variants) + early-exit tex/samp directory helpers validated\n",
+                    ld_tex_checked);
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

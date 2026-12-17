@@ -1380,35 +1380,32 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                             pass->fs_srdt_va, pass->fs_srt_table_count,
                                             &fs_srt_tables, nullptr, nullptr)) {
             for (const auto &tbl : fs_srt_tables) {
-                if (tbl.address != 0 && tbl.size_bytes != 0 && tbl.size_bytes <= 65536u) {
-                    ArenaAllocation talloc{};
-                    if (arena_alloc(static_cast<size_t>(tbl.size_bytes), 64u, &talloc, stats) &&
-                        vulkend_mem_read(mem_, pass->as_nr, tbl.address, talloc.cpu_ptr,
-                                         static_cast<size_t>(tbl.size_bytes), VULKEND_ACCESS_READ).ok &&
-                        talloc.bda != 0) {
-                        vulkend_mem_bda_register(mem_, pass->as_nr, tbl.address,
-                                                 static_cast<size_t>(tbl.size_bytes),
-                                                 talloc.bda, VULKEND_ACCESS_READ);
-                    }
-                }
                 for (const auto &buf : tbl.buffers) {
                     if (buf.address == 0 || buf.size_bytes == 0 || buf.size_bytes > (16ULL << 20)) continue;
-                    ArenaAllocation balloc{};
                     vulkend_page_info_t bpi{};
                     const bool writable = vulkend_mem_probe_page(mem_, pass->as_nr, buf.address & ~0xFFFULL, &bpi) &&
                                           ((bpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u);
-                    const uint32_t perms = writable ? (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE) : VULKEND_ACCESS_READ;
-                    if (arena_alloc(static_cast<size_t>(buf.size_bytes), 64u, &balloc, stats) &&
-                        vulkend_mem_read(mem_, pass->as_nr, buf.address, balloc.cpu_ptr,
-                                         static_cast<size_t>(buf.size_bytes), VULKEND_ACCESS_READ).ok &&
-                        balloc.bda != 0) {
-                        vulkend_mem_bda_register(mem_, pass->as_nr, buf.address,
-                                                 static_cast<size_t>(buf.size_bytes),
-                                                 balloc.bda, perms);
-                        if (writable) {
-                            staged_fs_bufs.push_back({buf.address, static_cast<size_t>(buf.size_bytes), balloc.cpu_ptr});
-                        }
+                    if (!writable) {
+                        (void)stage_bda_pages_ro(pass->as_nr, buf.address, static_cast<size_t>(buf.size_bytes), stats);
+                        continue;
                     }
+                    const uint64_t page_base = buf.address & ~0xFFFULL;
+                    const uint64_t page_end = (buf.address + buf.size_bytes + 0xFFFULL) & ~0xFFFULL;
+                    const size_t page_len = static_cast<size_t>(page_end - page_base);
+                    const size_t sub_off = static_cast<size_t>(buf.address - page_base);
+                    ArenaAllocation balloc{};
+                    if (arena_alloc(page_len, 64u, &balloc, stats) &&
+                        vulkend_mem_read(mem_, pass->as_nr, page_base, balloc.cpu_ptr,
+                                         page_len, VULKEND_ACCESS_READ).ok &&
+                        balloc.bda != 0) {
+                        vulkend_mem_bda_register(mem_, pass->as_nr, page_base, page_len,
+                                                 balloc.bda, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+                        staged_fs_bufs.push_back({buf.address, static_cast<size_t>(buf.size_bytes),
+                                                  static_cast<uint8_t *>(balloc.cpu_ptr) + sub_off});
+                    }
+                }
+                if (tbl.address != 0 && tbl.size_bytes != 0 && tbl.size_bytes <= 65536u) {
+                    (void)stage_bda_pages_ro(pass->as_nr, tbl.address, static_cast<size_t>(tbl.size_bytes), stats);
                 }
             }
         }
@@ -1424,27 +1421,11 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
         for (const auto &tbl : tbls) {
             if (tbl.address != 0 && tbl.size_bytes != 0 && tbl.size_bytes <= 65536u) {
-                ArenaAllocation talloc{};
-                if (arena_alloc(static_cast<size_t>(tbl.size_bytes), 64u, &talloc, stats) &&
-                    vulkend_mem_read(mem_, pass->as_nr, tbl.address, talloc.cpu_ptr,
-                                     static_cast<size_t>(tbl.size_bytes), VULKEND_ACCESS_READ).ok &&
-                    talloc.bda != 0) {
-                    vulkend_mem_bda_register(mem_, pass->as_nr, tbl.address,
-                                             static_cast<size_t>(tbl.size_bytes),
-                                             talloc.bda, VULKEND_ACCESS_READ);
-                }
+                (void)stage_bda_pages_ro(pass->as_nr, tbl.address, static_cast<size_t>(tbl.size_bytes), stats);
             }
             for (const auto &buf : tbl.buffers) {
                 if (buf.address == 0 || buf.size_bytes == 0 || buf.size_bytes > (16ULL << 20)) continue;
-                ArenaAllocation balloc{};
-                if (arena_alloc(static_cast<size_t>(buf.size_bytes), 64u, &balloc, stats) &&
-                    vulkend_mem_read(mem_, pass->as_nr, buf.address, balloc.cpu_ptr,
-                                     static_cast<size_t>(buf.size_bytes), VULKEND_ACCESS_READ).ok &&
-                    balloc.bda != 0) {
-                    vulkend_mem_bda_register(mem_, pass->as_nr, buf.address,
-                                             static_cast<size_t>(buf.size_bytes),
-                                             balloc.bda, VULKEND_ACCESS_READ);
-                }
+                (void)stage_bda_pages_ro(pass->as_nr, buf.address, static_cast<size_t>(buf.size_bytes), stats);
             }
         }
         if (out_tbls && out_tbls->empty()) *out_tbls = std::move(tbls);
@@ -1622,15 +1603,8 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                     }
                     continue;
                 }
-                ArenaAllocation talloc{};
-                if (arena_alloc(static_cast<size_t>(td.surface_bytes), 64u, &talloc, stats) && talloc.bda != 0) {
-                    if (vulkend_mem_read(mem_, pass->as_nr, td.plane_va, talloc.cpu_ptr,
-                                         static_cast<size_t>(td.surface_bytes), VULKEND_ACCESS_READ).ok) {
-                        vulkend_mem_bda_register(mem_, pass->as_nr, td.plane_va,
-                                                 static_cast<size_t>(td.surface_bytes),
-                                                 talloc.bda, VULKEND_ACCESS_READ);
-                    }
-                }
+                (void)stage_bda_pages_ro(pass->as_nr, td.plane_va,
+                                         static_cast<size_t>(td.surface_bytes), stats);
             }
         }
     }

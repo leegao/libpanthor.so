@@ -123,6 +123,16 @@ bool vulkend_mem_bda_register(struct vulkend_mem *mem,
                               uint64_t host_bda,
                               uint32_t perm_flags);
 
+/**
+ * Silently probes the per-AS BDA radix table for `guest_va` without invoking
+ * any fault callback on miss or permission mismatch.
+ */
+bool vulkend_mem_bda_probe(struct vulkend_mem *mem,
+                           uint32_t as_nr,
+                           uint64_t guest_va,
+                           vulkend_mem_access_t access,
+                           uint64_t *out_host_bda);
+
 bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
                                uint32_t as_nr,
                                uint64_t guest_va,

@@ -374,6 +374,22 @@ private:
     bool try_import_host_buffer(void *host_ptr, size_t size,
                                 VkBuffer *out_buf, VkDeviceMemory *out_mem,
                                 VkDeviceSize *out_offset) const;
+    /**
+     * Stages all unstaged 4KB guest pages overlapping [guest_va, guest_va + size_bytes)
+     * into the frame arena as read-only BDA pages. Already-registered pages in `bda_radix`
+     * are preserved so sub-page objects sharing a 4KB page never clobber one another.
+     */
+    bool stage_bda_pages_ro(uint32_t as_nr, uint64_t guest_va, size_t size_bytes,
+                            vulkend_stats_t *stats);
+    /**
+     * Stages all unstaged 4KB guest pages overlapping [guest_va, guest_va + size_bytes)
+     * into the frame arena as read-write BDA pages, reusing any already-registered
+     * arena or zero-copy pages without clobbering sibling objects on the same 4KB page.
+     * Appends exact [guest_va, guest_va + size_bytes) writeback slices for arena-backed pages.
+     */
+    bool stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va, size_t size_bytes,
+                            std::vector<BatchedSsbo> *out_writebacks,
+                            vulkend_stats_t *stats);
     VkRenderPass get_or_create_render_pass(const VkFormat *color_fmts,
                                            const VkAttachmentLoadOp *color_loads,
                                            const VkAttachmentStoreOp *color_stores,

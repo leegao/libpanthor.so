@@ -218,6 +218,29 @@ int main() {
         std::abort();
     }
 
+    /* Silent BDA probe: must return false without invoking fault_cb on unmapped VA, and true on mapped VA. */
+    const uint32_t faults_before_probe = rf.count;
+    uint64_t probed_bda = 0xDEADBEEFULL;
+    if (vulkend_mem_bda_probe(mem, 2, 0x00007F0099990000ULL, VULKEND_ACCESS_READ, &probed_bda)) {
+        std::fprintf(stderr, "FAIL: vulkend_mem_bda_probe unexpectedly succeeded on unmapped VA\n");
+        std::abort();
+    }
+    if (rf.count != faults_before_probe || probed_bda != 0ULL) {
+        std::fprintf(stderr, "FAIL: vulkend_mem_bda_probe triggered fault_cb (delta=%u) or non-zero out (0x%llx)\n",
+                     rf.count - faults_before_probe, static_cast<unsigned long long>(probed_bda));
+        std::abort();
+    }
+    if (!vulkend_mem_bda_probe(mem, 2, kStressVaBase, VULKEND_ACCESS_READ, &probed_bda) ||
+        probed_bda != kStressBdaBase) {
+        std::fprintf(stderr, "FAIL: vulkend_mem_bda_probe missed registered VA (got 0x%llx)\n",
+                     static_cast<unsigned long long>(probed_bda));
+        std::abort();
+    }
+    if (rf.count != faults_before_probe) {
+        std::fprintf(stderr, "FAIL: vulkend_mem_bda_probe hit altered fault count\n");
+        std::abort();
+    }
+
     vulkend_mem_destroy(mem);
     std::printf("PASS: test_vulkend_mem_faults (cross-page LPAE, RO/XN/BDA faults, 16K 48-bit BDA hash)\n");
     return 0;

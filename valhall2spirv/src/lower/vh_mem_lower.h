@@ -104,6 +104,7 @@ public:
      * function before `main` when `uses_bda` is true.
      */
     void emit_bda_translate_helper();
+    void emit_srt_dir_ea_helper();
 
     /** Clears intra-block static SRT/WLS/TLS address provenance on basic-block entry. */
     void begin_block() noexcept;
@@ -268,8 +269,11 @@ private:
     SpvId gl_workgroup_id_{0u};
     SpvId gl_local_invoc_idx_{0u};
 
-    // Reusable BDA helper function
+    // Reusable BDA and descriptor-directory helper functions
     SpvId fn_bda_translate_{0u};
+    SpvId fn_tex_dir_find_slot_{0u};
+    SpvId fn_samp_dir_lookup_{0u};
+    SpvId fn_srt_dir_ea_{0u};
 
     // Intra-block static address provenance (keyed by low register index of 64-bit pair)
     std::array<VhStaticAddrOrigin, 64> addr_origin_{};

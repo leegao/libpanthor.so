@@ -1031,13 +1031,19 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                                 srt_va, srt_count, mem);
     vulkend_mem_set_fault_cb(mem, csf_on_vulkend_fault, &mctx);
     const uint64_t max_threads = g_max_threads.load(std::memory_order_relaxed);
-    constexpr uint64_t kMaxVulkendComputeThreads = 1048576ULL;
+    static const uint64_t kMaxVulkendComputeThreads = []() -> uint64_t {
+        if (const char *env = std::getenv("PANTHOR_VULKEND_MAX_THREADS"); env && env[0] != '\0') {
+            return std::strtoull(env, nullptr, 10);
+        }
+        return 262144ULL;
+    }();
     uint64_t total_threads = static_cast<uint64_t>(wgx) * wgy * wgz * lsx * lsy * lsz;
     const bool prefer_v2s =
         (g_exec_backend_mode.load(std::memory_order_relaxed) ==
          static_cast<int>(ExecBackendMode::Valhall2Spirv));
     const bool over_nterp_cap = (max_threads > 0u && total_threads > max_threads);
-    if (over_nterp_cap && total_threads > kMaxVulkendComputeThreads) {
+    if (over_nterp_cap && kMaxVulkendComputeThreads > 0u &&
+        total_threads > kMaxVulkendComputeThreads) {
         if (g_debug_log.load(std::memory_order_relaxed) > 0) {
             std::fprintf(stderr, "[nterp_csf_bridge] BUDGET_SKIP shader=0x%llx threads=%llu cap=%llu\n",
                          static_cast<unsigned long long>(dec->shader_va),

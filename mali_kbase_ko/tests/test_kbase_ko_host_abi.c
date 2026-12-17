@@ -51,6 +51,14 @@ static uint64_t enc_sync_wait64_ge(uint8_t addr_reg, uint8_t val_reg)
 }
 
 
+static uint32_t g_mmu_tlb_flushes = 0;
+static void test_mmu_flush_tlb(void *ctx, void *as_handle)
+{
+	(void)ctx;
+	(void)as_handle;
+	g_mmu_tlb_flushes++;
+}
+
 static uint32_t g_domain4_compute_calls = 0;
 static uint64_t g_domain4_last_spd_va = 0;
 static void test_domain4_on_compute(void *ctx, const MaliCsfGpuRunInfo *info)
@@ -64,6 +72,7 @@ int main(void)
 {
 	struct kbase_ko_host_abi abi = kbase_ko_host_abi_default();
 	abi.exec.on_compute = test_domain4_on_compute;
+	abi.mmu.flush_tlb = test_mmu_flush_tlb;
 	/* M4.1 unmodified upstream mali_kbase_cache_policy.c */
 	CHECK((kbase_cache_enabled((u32)BASE_MEM_CACHED_CPU, 1) & (KBASE_REG_CPU_CACHED | KBASE_REG_GPU_CACHED)) == (KBASE_REG_CPU_CACHED | KBASE_REG_GPU_CACHED));
 	CHECK((kbase_cache_enabled((u32)BASE_MEM_UNCACHED_GPU, 1) & KBASE_REG_GPU_CACHED) == 0);
@@ -184,6 +193,7 @@ int main(void)
 	struct kbase_ko_stats st;
 	kbase_ko_device_get_stats(dev, &st);
 	CHECK(st.mem_allocs == 2);
+	CHECK(g_mmu_tlb_flushes >= 2);
 	CHECK(st.csf_kicks == 1);
 	CHECK(st.csf_sync_ops == 1);
 	CHECK(st.kcpu_cqs_ops == 1);
