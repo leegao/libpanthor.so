@@ -25,7 +25,7 @@
 namespace {
 
 constexpr uint32_t kCacheMagic = 0x56325343u;  // "V2SC"
-constexpr uint32_t kCacheVersion = 9u;
+constexpr uint32_t kCacheVersion = 10u;
 constexpr size_t kMaxCacheEntries = 2048u;
 
 struct Sha256Ctx {

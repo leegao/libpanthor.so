@@ -1035,7 +1035,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
         if (const char *env = std::getenv("PANTHOR_VULKEND_MAX_THREADS"); env && env[0] != '\0') {
             return std::strtoull(env, nullptr, 10);
         }
-        return 262144ULL;
+        return 1048576ULL;
     }();
     uint64_t total_threads = static_cast<uint64_t>(wgx) * wgy * wgz * lsx * lsy * lsz;
     const bool prefer_v2s =

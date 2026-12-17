@@ -949,6 +949,12 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 }
             }
 
+            if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 3) {
+                size_t nz = 0;
+                for (uint8_t b : linear_tex) if (b != 0) ++nz;
+                std::fprintf(stderr, "[vulkend_tex] slot=%u %ux%u mips=%u layers=%u bf=%u bytes=%zu nz=%zu\n",
+                             td.slot, td.width, td.height, mips, layers, (unsigned)td.block_format, linear_tex.size(), nz);
+            }
             ArenaAllocation stg{};
             if (!arena_alloc(linear_tex.size(), 64u, &stg, stats)) {
                 cleanup();
@@ -1740,6 +1746,39 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             : ((pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->fs_srdt_va)
                    ? fs_srt_tables
                    : (!vs_vary_srt_tables.empty() ? vs_vary_srt_tables : effective_vs_srt));
+    /* Stage direct 48-bit guest VA pointers carried in vertex/fragment FAU words (e.g. buffer-to-image blits). */
+    auto stage_fau_bda_ptrs = [&](const uint32_t *words, uint32_t word_count) {
+        if (!has_bda_ || !words || word_count < 2u) return;
+        for (uint32_t wi = 0; wi + 1u < word_count; ++wi) {
+            const uint64_t raw = (static_cast<uint64_t>(words[wi + 1u]) << 32) |
+                                 static_cast<uint64_t>(words[wi]);
+            const uint64_t va = raw & 0x0000FFFFFFFFFFFFULL;
+            if (va < 0x10000ULL || (raw >> 48) != 0ULL) continue;
+            const uint64_t base_page = va & ~0xFFFULL;
+            vulkend_page_info_t pi{};
+            if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page, &pi) ||
+                (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                continue;
+            }
+            size_t span = 0;
+            constexpr size_t kMaxFauSpan = 4u * 1024u * 1024u;
+            while (span < kMaxFauSpan) {
+                vulkend_page_info_t pchk{};
+                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page + span, &pchk) ||
+                    (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                    break;
+                }
+                span += 4096u;
+            }
+            if (span > 0u) {
+                (void)stage_bda_pages_ro(pass->as_nr, base_page, span, stats);
+            }
+        }
+    };
+    stage_fau_bda_ptrs(pass->fs_fau_words, fs_fau_n);
+    stage_fau_bda_ptrs(pass->vs_fau_words, vs_fau_n);
+    stage_fau_bda_ptrs(pass->vs_vary_fau_words, vs_vary_fau_n);
+
     auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr);
     vulkend_mem_bda_fill_hash_table(mem_, pass->as_nr, bda_slots, VULKEND_BDA_HASH_SLOTS);
     fill_srt_directory(bda_slots + VULKEND_SRT_DIR_OFFSET,

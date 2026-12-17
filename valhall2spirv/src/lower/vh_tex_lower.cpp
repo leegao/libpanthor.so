@@ -60,6 +60,13 @@ uint32_t grad_vec_width(VhTexDimKey key) noexcept {
     }
 }
 
+uint32_t var_tex_off_to_loc(uint32_t raw_off, bool is_var_buf) noexcept {
+    if (!is_var_buf) {
+        return raw_off & 0xFu;
+    }
+    return ((raw_off & 15u) != 0u) ? (8u + ((raw_off / 16u) & 7u)) : ((raw_off / 16u) & 7u);
+}
+
 }  // namespace
 
 VhTexScanResult vh_scan_tex_usage(const VhCfg &cfg) noexcept {
@@ -77,12 +84,17 @@ VhTexScanResult vh_scan_tex_usage(const VhCfg &cfg) noexcept {
             }
             const uint32_t iclass = static_cast<uint32_t>((insn.raw >> 52) & 0x1Fu);
             if (iclass == 0x13u) {
-                // Fused VAR_TEX*: conservatively mark Location 0 (or immediate slot if inline const).
-                uint32_t loc = 0u;
+                const bool is_var_buf = (((insn.raw >> 48) & 8u) == 0u);
                 if (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u) {
-                    loc = static_cast<uint32_t>(insn.src[2] - 0xC0u) & 0xFu;
+                    const uint32_t loc = var_tex_off_to_loc(
+                        static_cast<uint32_t>(insn.src[2] - 0xC0u), is_var_buf);
+                    res.var_tex_loc_mask |= (1u << loc);
+                } else if (insn.num_srcs >= 3u && insn.src[2] != 0xFFu) {
+                    // FAU/GPR varying offset: any location 0..15 may be referenced at runtime.
+                    res.var_tex_loc_mask |= 0xFFFFu;
+                } else {
+                    res.var_tex_loc_mask |= 1u;
                 }
-                res.var_tex_loc_mask |= (1u << loc);
             }
         } else if (rule.dispatch == VH_LDISP_MEM && rule.op == VH_LOP_LEA_TEX) {
             res.has_tex_ops = true;
@@ -363,11 +375,37 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
     // Gather float coordinates from either fused varying Input (VAR_TEX*) or staging regs sr_in..sr_in+3.
     std::array<SpvId, 4> cf;
     if (is_var_tex && varying_fetch_) {
-        uint32_t loc = 0u;
+        const bool is_var_buf = (((insn.raw >> 48) & 8u) == 0u);
+        SpvId v4{};
         if (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u) {
-            loc = static_cast<uint32_t>(insn.src[2] - 0xC0u) & 0xFu;
+            const uint32_t loc = var_tex_off_to_loc(
+                static_cast<uint32_t>(insn.src[2] - 0xC0u), is_var_buf);
+            v4 = varying_fetch_(loc, false);
+        } else if (insn.num_srcs >= 3u && insn.src[2] != 0xFFu) {
+            const SpvId raw_off = ctx.decode_src32(insn.src[2], insn.fau_page);
+            SpvId loc_id = mod_.emit_bitwise_and(t_u32, raw_off, mod_.const_u32(0xFu));
+            if (is_var_buf) {
+                const SpvTypeId t_bool = mod_.type_bool();
+                const SpvId has_sub = mod_.emit_i_not_equal(
+                    t_bool, mod_.emit_bitwise_and(t_u32, raw_off, mod_.const_u32(15u)),
+                    mod_.const_u32(0u));
+                const SpvId base_loc = mod_.emit_bitwise_and(
+                    t_u32,
+                    mod_.emit_shift_right_logical(t_u32, raw_off, mod_.const_u32(4u)),
+                    mod_.const_u32(7u));
+                const SpvId hi_loc = mod_.emit_i_add(t_u32, base_loc, mod_.const_u32(8u));
+                loc_id = mod_.emit_select(t_u32, has_sub, hi_loc, base_loc);
+            }
+            v4 = varying_fetch_(0u, false);
+            const SpvTypeId t_bool = mod_.type_bool();
+            for (uint32_t cand = 1u; cand < 16u; ++cand) {
+                const SpvId cand_v4 = varying_fetch_(cand, false);
+                const SpvId is_cand = mod_.emit_i_equal(t_bool, loc_id, mod_.const_u32(cand));
+                v4 = mod_.emit_select(t_v4f32, is_cand, cand_v4, v4);
+            }
+        } else {
+            v4 = varying_fetch_(0u, false);
         }
-        const SpvId v4 = varying_fetch_(loc, false);
         for (uint32_t i = 0u; i < 4u; ++i) {
             const uint32_t idx[1] = {i};
             cf[i] = mod_.emit_composite_extract(t_f32, v4, idx);
@@ -484,6 +522,13 @@ bool VhTexLower::lower_lea_tex(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm)
         ctx.regs().write_gpr32(sr_out + 2u, mod_.const_u32(0u));
     }
     return !mod_.oom();
+}
+
+uint32_t var_tex_off_to_loc(uint32_t raw_off, bool is_var_buf) noexcept {
+    if (!is_var_buf) {
+        return raw_off & 0xFu;
+    }
+    return ((raw_off & 15u) != 0u) ? (8u + ((raw_off / 16u) & 7u)) : ((raw_off / 16u) & 7u);
 }
 
 }  // namespace v2s
