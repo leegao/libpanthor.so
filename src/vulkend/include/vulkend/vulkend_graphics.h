@@ -252,6 +252,8 @@ typedef struct vulkend_graphics_pass {
     VkRect2D render_area;
     bool frag_use_bda_tex;             /* Route fragment TEX_SINGLE/TEX_FETCH through BDA tex_dir + samp_dir */
     bool vs_use_bda_attr;              /* Route vertex LD_ATTR/LEA_ATTR through BDA tex_dir attribute entries */
+    uint64_t vs_code_va;               /* Guest VA of position VS binary (for ADR PC-relative constant tables) */
+    uint64_t vs_vary_code_va;          /* Guest VA of varying VS binary (for ADR PC-relative constant tables) */
 } vulkend_graphics_pass_t;
 
 struct vulkend_device;

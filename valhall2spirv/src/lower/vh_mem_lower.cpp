@@ -1071,7 +1071,7 @@ bool VhMemLower::lower_load(VhLowerCtx &ctx, const VhInsn &insn,
 void VhMemLower::emit_srt_dir_ea_helper() {
     if (!bda_table_buf_.valid() || fn_srt_dir_ea_.valid()) return;
 
-    const SpvTypeId params[2] = {t_u32_, t_u32_};
+    const SpvTypeId params[3] = {t_u32_, t_u32_, t_u32_};
     const SpvTypeId t_fn = mod_.type_function(t_u64_, params);
     const SpvTypeId t_ptr_fn_u32 = mod_.type_pointer(spv::StorageClass::Function, t_u32_);
     const SpvTypeId t_ptr_fn_u64 = mod_.type_pointer(spv::StorageClass::Function, t_u64_);
@@ -1079,6 +1079,7 @@ void VhMemLower::emit_srt_dir_ea_helper() {
     fn_srt_dir_ea_ = mod_.emit_function(t_u64_, spv::FunctionControlMask::None, t_fn.as_id());
     const SpvId p_byte_off = mod_.emit_function_parameter(t_u32_);
     const SpvId p_pkt = mod_.emit_function_parameter(t_u32_);
+    const SpvId p_dir_off = mod_.emit_function_parameter(t_u32_);
     if (debug_symbols_) {
         mod_.debug_name(fn_srt_dir_ea_, "fn_srt_dir_ea");
     }
@@ -1127,7 +1128,7 @@ void VhMemLower::emit_srt_dir_ea_helper() {
     mod_.emit_label_id(lbl_body);
     const SpvId slot_off = mod_.emit_bitwise_and(
         t_u32_, mod_.emit_i_add(t_u32_, h0, probe), mod_.const_u32(kSrtDirMask));
-    const SpvId abs_slot = mod_.emit_i_add(t_u32_, mod_.const_u32(srt_dir_offset_), slot_off);
+    const SpvId abs_slot = mod_.emit_i_add(t_u32_, p_dir_off, slot_off);
     const SpvId idx_a[3] = {c0, abs_slot, c0};
     const SpvId ptr_a = mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx_a);
     const SpvId slot_a = mod_.emit_load(t_u64_, ptr_a);
@@ -1176,7 +1177,7 @@ SpvId VhMemLower::emit_srt_dir_ea(SpvId byte_off_u32, SpvId pkt_u32) {
     if (!bda_table_buf_.valid() || !fn_srt_dir_ea_.valid()) {
         return mod_.emit_u_convert(t_u64_, byte_off_u32);
     }
-    const SpvId args[2] = {byte_off_u32, pkt_u32};
+    const SpvId args[3] = {byte_off_u32, pkt_u32, mod_.const_u32(srt_dir_offset_)};
     return mod_.emit_function_call(t_u64_, fn_srt_dir_ea_, args);
 }
 

@@ -1075,7 +1075,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     uint32_t vs_vary_fau_n = std::min<uint32_t>(pass->vs_vary_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
     uint32_t fs_fau_n = std::min<uint32_t>(pass->fs_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
     const size_t vs_fau_total_words = pass->idvs_screen_space_pos
-                                          ? (2u * VULKEND_MAX_STAGE_FAU_WORDS + 4u)
+                                          ? (2u * VULKEND_MAX_STAGE_FAU_WORDS + 8u)
                                           : VULKEND_MAX_STAGE_FAU_WORDS;
     const size_t vs_fau_bytes = vs_fau_total_words * sizeof(uint32_t);
     if (!arena_alloc(vs_fau_bytes, 64u, &vs_fau_alloc, stats) ||
@@ -1099,6 +1099,10 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         float inv_h = (pass->height > 0u) ? (1.0f / static_cast<float>(pass->height)) : 0.0f;
         std::memcpy(vs_words + 2u * VULKEND_MAX_STAGE_FAU_WORDS + 0u, &inv_w, sizeof(float));
         std::memcpy(vs_words + 2u * VULKEND_MAX_STAGE_FAU_WORDS + 1u, &inv_h, sizeof(float));
+        vs_words[2u * VULKEND_MAX_STAGE_FAU_WORDS + 2u] = static_cast<uint32_t>(pass->vs_code_va & 0xFFFFFFFFULL);
+        vs_words[2u * VULKEND_MAX_STAGE_FAU_WORDS + 3u] = static_cast<uint32_t>(pass->vs_code_va >> 32);
+        vs_words[2u * VULKEND_MAX_STAGE_FAU_WORDS + 4u] = static_cast<uint32_t>(pass->vs_vary_code_va & 0xFFFFFFFFULL);
+        vs_words[2u * VULKEND_MAX_STAGE_FAU_WORDS + 5u] = static_cast<uint32_t>(pass->vs_vary_code_va >> 32);
     }
     std::memset(fs_fau_alloc.cpu_ptr, 0, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t));
     if (pass->fs_fau_words && fs_fau_n > 0) {
@@ -1581,6 +1585,28 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     };
     if (pass->idvs_screen_space_pos) {
+        auto stage_code_pages = [&](uint64_t code_va, size_t code_bytes) {
+            if (!has_bda_ || code_va == 0ULL) return;
+            const uint64_t base_page = code_va & ~0xFFFULL;
+            const size_t min_span = std::max<size_t>(((code_va - base_page) + code_bytes + 0xFFFULL) & ~0xFFFULL, 4096u);
+            const size_t max_span = std::min<size_t>(std::max<size_t>(min_span + 4096u, 65536u), 262144u);
+            size_t span = 0u;
+            while (span < max_span) {
+                vulkend_page_info_t cpi{};
+                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page + span, &cpi) ||
+                    (cpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                    break;
+                }
+                span += 4096u;
+            }
+            if (span > 0u) {
+                (void)stage_bda_pages_ro(pass->as_nr, base_page, span, stats);
+            }
+        };
+        stage_code_pages(pass->vs_code_va, pass->vs_code_bytes);
+        if (pass->vs_vary_code_va != 0ULL && (pass->vs_vary_code_va & ~0xFFFULL) != (pass->vs_code_va & ~0xFFFULL)) {
+            stage_code_pages(pass->vs_vary_code_va, pass->vs_secondary_bytes);
+        }
         stage_vs_fau_ptrs(pass->vs_fau_words, pass->vs_fau_word_count);
         if (pass->vs_vary_fau_words && pass->vs_vary_fau_words != pass->vs_fau_words) {
             stage_vs_fau_ptrs(pass->vs_vary_fau_words, pass->vs_vary_fau_word_count);

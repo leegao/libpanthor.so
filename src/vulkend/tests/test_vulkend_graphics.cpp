@@ -541,6 +541,70 @@ static void test_v97_gpu_idvs_bda_attr_directory(vulkend_device *dev, MockMmu &m
     std::printf("  [OK] v97 GPU IDVS BDA attribute directory staging + execution verified\n");
 }
 
+static void test_v98_vs_ld_pka_distinct_srt_and_adr(vulkend_device *dev, MockMmu &mmu) {
+    /* Live Lavapipe runtime test for v98 WS1 (distinct VS/FS SRDT staging)
+     * and WS2 (vs_code_va + vs_vary_code_va shader binary BDA page staging). */
+    const uint64_t kVsCodeVa     = 0x560000ULL;
+    const uint64_t kVsVaryCodeVa = 0x564000ULL;
+    const uint64_t kVsUboVa      = 0x570000ULL;
+    const uint64_t kVsTbl1Va     = 0x580000ULL;
+    const uint64_t kVsSrdtVa     = 0x590000ULL;
+    const uint64_t kFsSrdtVa     = 0x5A0000ULL;
+    const uint64_t kFsTbl0Va     = 0x5B0000ULL;
+    mmu.map(kVsCodeVa,     4096, VULKEND_ACCESS_READ);
+    mmu.map(kVsVaryCodeVa, 4096, VULKEND_ACCESS_READ);
+    mmu.map(kVsUboVa,      4096, VULKEND_ACCESS_READ);
+    mmu.map(kVsTbl1Va,     4096, VULKEND_ACCESS_READ);
+    mmu.map(kVsSrdtVa,     4096, VULKEND_ACCESS_READ);
+    mmu.map(kFsSrdtVa,     4096, VULKEND_ACCESS_READ);
+    mmu.map(kFsTbl0Va,     4096, VULKEND_ACCESS_READ);
+
+    uint8_t ubo_page[256] = {};
+    const float ubo_uv[4] = {0.5f, 0.5f, 0.0f, 1.0f};
+    std::memcpy(ubo_page + 0x30u, ubo_uv, sizeof(ubo_uv));
+    mmu.write(kVsUboVa, ubo_page, sizeof(ubo_page));
+
+    uint32_t buf_desc[4] = {8u, 256u, static_cast<uint32_t>(kVsUboVa & 0xFFFFFFFFu), static_cast<uint32_t>(kVsUboVa >> 32)};
+    mmu.write(kVsTbl1Va, buf_desc, sizeof(buf_desc));
+
+    const uint64_t kAttrDescVa = 0x540000ULL;
+    uint64_t vs_srdt[4] = {
+        (kAttrDescVa & ~0x3FULL) | 1ULL, 0ULL,
+        (kVsTbl1Va   & ~0x3FULL) | 1ULL, 0ULL,
+    };
+    uint64_t fs_srdt[2] = {
+        (kFsTbl0Va & ~0x3FULL) | 1ULL, 0ULL,
+    };
+    mmu.write(kVsSrdtVa, vs_srdt, sizeof(vs_srdt));
+    mmu.write(kFsSrdtVa, fs_srdt, sizeof(fs_srdt));
+
+    uint32_t vs_fau[16] = {};
+    vs_fau[4] = 0x01000000u;
+    vs_fau[6] = 0x00000030u;
+
+    PassBundle b = make_base_pass(32, 32, 0x100000ULL, 0x110000ULL, 0x200000ULL, 0x210000ULL, 0, 0);
+    b.pass.rt_count = 1;
+    b.pass.vs_fau_words = vs_fau;
+    b.pass.vs_fau_word_count = 16u;
+    b.pass.vs_use_bda_attr = true;
+    b.pass.idvs_screen_space_pos = true;
+    b.pass.vs_srdt_va = kVsSrdtVa;
+    b.pass.vs_srt_table_count = 2u;
+    b.pass.fs_srdt_va = kFsSrdtVa;
+    b.pass.fs_srt_table_count = 1u;
+    b.pass.vs_code_va = kVsCodeVa;
+    b.pass.vs_vary_code_va = kVsVaryCodeVa;
+    bind_bundle_ptrs(b);
+
+    mmu.last_fault = VULKEND_FAULT_NONE;
+    CHECK(vulkend_exec_graphics(dev, &b.pass) == 0);
+    CHECK(mmu.last_fault == VULKEND_FAULT_NONE);
+    uint8_t px[4] = {};
+    mmu.read(0x200000ULL + (16u * 32u + 16u) * 4u, px, 4u);
+    CHECK(px[3] == 0xFFu);
+    std::printf("  [OK] v98 distinct VS/FS SRDT + vs_code_va/vs_vary_code_va BDA staging verified\n");
+}
+
 int main() {
     MockMmu mmu;
     vulkend_config_t cfg{};
@@ -564,6 +628,7 @@ int main() {
     test_graphics_fault_traps(dev, mmu);
     test_v96_depth_readback_and_depth_clip_disable(dev, mmu);
     test_v97_gpu_idvs_bda_attr_directory(dev, mmu);
+    test_v98_vs_ld_pka_distinct_srt_and_adr(dev, mmu);
 
     vulkend_device_destroy(dev);
     std::printf("[PASS] test_vulkend_graphics\n");

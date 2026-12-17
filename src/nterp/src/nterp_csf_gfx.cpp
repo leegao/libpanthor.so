@@ -2730,7 +2730,24 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             (swizzle == 0x60au) &&
             (mali_fmt == 187u || mali_fmt == 67u || mali_fmt == 64u ||
              mali_fmt == 65u || mali_fmt == 186u || mali_fmt == 89u);
-        if (swizzle != 0u && swizzle != 0x688u && !bgra_swizzle_ok) {
+        /* 1-channel (R*) formats only store lane 0; 2-channel (RG*) formats only store lanes 0..1.
+         * PanVK clears D16_UNORM via RG8_UNORM (fmt=171) with swizzle=0x908 (R,G,0,0). */
+        const bool is_1ch_fmt =
+            (mali_fmt == 163u || mali_fmt == 164u || mali_fmt == 165u || mali_fmt == 167u ||
+             mali_fmt == 131u || mali_fmt == 132u || mali_fmt == 133u ||
+             mali_fmt == 99u  || mali_fmt == 100u || mali_fmt == 101u ||
+             mali_fmt == 195u || mali_fmt == 196u || mali_fmt == 197u ||
+             mali_fmt == 199u || mali_fmt == 231u);
+        const bool is_2ch_fmt =
+            (mali_fmt == 171u || mali_fmt == 172u || mali_fmt == 173u || mali_fmt == 175u ||
+             mali_fmt == 139u || mali_fmt == 140u || mali_fmt == 141u ||
+             mali_fmt == 107u || mali_fmt == 108u || mali_fmt == 109u ||
+             mali_fmt == 203u || mali_fmt == 204u || mali_fmt == 205u ||
+             mali_fmt == 207u || mali_fmt == 239u);
+        const bool narrow_ident_swizzle =
+            (is_1ch_fmt && (swizzle & 0x7u) == 0u) ||
+            (is_2ch_fmt && (swizzle & 0x3Fu) == 0x08u);
+        if (swizzle != 0u && swizzle != 0x688u && !bgra_swizzle_ok && !narrow_ident_swizzle) {
             return reject("rt_swizzle", mali_fmt, swizzle);
         }
 
@@ -3176,8 +3193,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                         if (native_gpu_idvs_ok) native_reject_why = "STORE_non_idvs";
                         native_gpu_idvs_ok = false;
                     }
-                } else if (std::strncmp(nm, "ADR", 3) == 0 ||
-                           std::strncmp(nm, "ATOM", 4) == 0 ||
+                } else if (std::strncmp(nm, "ATOM", 4) == 0 ||
                            std::strncmp(nm, "TEX", 3) == 0 ||
                            std::strncmp(nm, "LD_TILE", 7) == 0 ||
                            std::strncmp(nm, "BLEND", 5) == 0) {
@@ -3413,6 +3429,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 p.idvs_screen_space_pos = true;
                 p.idvs_frag_var_f16_mask = frag_var_f16_mask;
                 p.vs_use_bda_attr = vs_uses_attr;
+                p.vs_code_va = d.pos_shader_va;
+                p.vs_vary_code_va = d.vary_shader_va;
             }
             uint32_t idx_type = (d.prim_flags >> 8) & 3u;
             if (idx_type != 0u && d.index_array_va != 0u) {

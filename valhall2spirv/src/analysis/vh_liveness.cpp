@@ -442,6 +442,20 @@ SpvId VhHybridRegFile::read_special64(uint8_t fau_page, uint8_t spec_idx) {
             return mod_.emit_u_convert(mod_.type_int(64u, false), lid32);
         }
     }
+    if (fau_page == 3u && spec_idx == 15u) {
+        const SpvTypeId t_u64 = mod_.type_int(64u, false);
+        const SpvId next_pc_off = mod_.const_u64(static_cast<uint64_t>(cur_pc_bytes_) + 8ULL);
+        if (shader_base_va_word_ != 0u && in_buf_.valid()) {
+            const SpvId lo32 = load_in_buf_word(shader_base_va_word_);
+            const SpvId hi32 = load_in_buf_word(shader_base_va_word_ + 1u);
+            const SpvId lo64 = mod_.emit_u_convert(t_u64, lo32);
+            const SpvId hi64 = mod_.emit_shift_left_logical(
+                t_u64, mod_.emit_u_convert(t_u64, hi32), mod_.const_u64(32ULL));
+            const SpvId base_va = mod_.emit_bitwise_or(t_u64, lo64, hi64);
+            return mod_.emit_i_add(t_u64, base_va, next_pc_off);
+        }
+        return next_pc_off;
+    }
     return mod_.const_u64(0ULL);
 }
 

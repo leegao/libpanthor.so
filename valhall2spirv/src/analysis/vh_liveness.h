@@ -70,6 +70,12 @@ public:
     /** Binds the compute LocalInvocationIndex Input variable for architectural 16-lane warp lane_id (LocalInvocationIndex & 15). */
     void set_compute_local_idx(SpvId var_id) noexcept { gl_compute_local_idx_ = var_id; }
 
+    /** Sets the current instruction byte PC (pc_index * 8) for special FAU 0xFE/0xFF (program_counter). */
+    void set_cur_pc_bytes(uint32_t pc_bytes) noexcept { cur_pc_bytes_ = pc_bytes; }
+
+    /** Sets the word offset in `in_buf_` where the 64-bit guest shader base VA (lo32, hi32) is stored (0 = none). */
+    void set_shader_base_va_word(uint32_t word_off) noexcept { shader_base_va_word_ = word_off; }
+
     /** Resets intra-block local_val[64] and dirty_mask at the start of a basic block. */
     void begin_block(uint32_t bb_idx) noexcept;
 
@@ -103,6 +109,8 @@ private:
     uint64_t spd_preload_mask_ = 0ULL;
     uint32_t fau_base_word_ = 64u;
     uint32_t fau_word_mask_ = 63u;
+    uint32_t cur_pc_bytes_ = 0u;
+    uint32_t shader_base_va_word_ = 0u;
 
     SpvId var_id_[64];
     SpvId preload_val_[64];

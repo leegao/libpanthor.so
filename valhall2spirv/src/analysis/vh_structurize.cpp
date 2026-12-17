@@ -412,6 +412,7 @@ public:
         if (mem_lower_) mem_lower_->begin_block();
         const uint32_t body_end = bb.term_is_branch_insn ? (bb.end_pc - 1u) : bb.end_pc;
         for (uint32_t pc = bb.start_pc; pc < body_end; ++pc) {
+            regs_.set_cur_pc_bytes(pc * 8u);
             if (opts_.debug_symbols) {
                 mod_.debug_valhall_pc(pc);
             }
@@ -867,7 +868,8 @@ bool emit_cfg_function_body(SpvModule &mod,
                             VhTexLower *tex_lower,
                             VhGfxLower *gfx_lower,
                             VhCfgTranslateStats &stats,
-                            uint32_t fau_base_override = 0u) {
+                            uint32_t fau_base_override = 0u,
+                            uint32_t shader_base_va_word = 0u) {
     (void)mod.emit_label();
 
     SpvId state_var{0u};
@@ -891,6 +893,9 @@ bool emit_cfg_function_body(SpvModule &mod,
     }
     if (opts.stage == VhShaderStage::Compute && mem_lower && mem_lower->local_invoc_idx_var().valid()) {
         regs.set_compute_local_idx(mem_lower->local_invoc_idx_var());
+    }
+    if (shader_base_va_word != 0u) {
+        regs.set_shader_base_va_word(shader_base_va_word);
     }
     regs.emit_function_vars(opts.debug_symbols);
 
@@ -1214,7 +1219,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             is_vs ? PreloadMode::Vertex : PreloadMode::Fragment,
             is_vs ? EpilogueMode::VertexExit : EpilogueMode::FragmentPrepareBlend,
             primary_pre_mask, is_reconciled, in_buf, out_buf, t_u32, t_ptr_fn_u32, t_ptr_ssbo_u32,
-            opts, mem_lower.get(), subgroup_lower.get(), tex_lower.get(), gfx_lower.get(), stats);
+            opts, mem_lower.get(), subgroup_lower.get(), tex_lower.get(), gfx_lower.get(), stats,
+            0u, (is_vs && opts.idvs_meta_fau_offset_words != 0u) ? (opts.idvs_meta_fau_offset_words + 2u) : 0u);
         if (!ok1) {
             set_diag(out_diag, 0u, VH_OP_INVALID, "SPIR-V primary helper emission failed");
             return VhCfgStatus::ErrInternal;
@@ -1231,7 +1237,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             is_vs ? EpilogueMode::BareReturn : EpilogueMode::BlendExit,
             secondary_pre_mask, is_reconciled, in_buf, out_buf, t_u32, t_ptr_fn_u32, t_ptr_ssbo_u32,
             opts, mem_lower.get(), subgroup_lower.get(), tex_lower.get(), gfx_lower.get(), stats,
-            is_vs ? opts.idvs_vary_fau_offset_words : 0u);
+            is_vs ? opts.idvs_vary_fau_offset_words : 0u,
+            (is_vs && opts.idvs_meta_fau_offset_words != 0u) ? (opts.idvs_meta_fau_offset_words + 4u) : 0u);
         if (!ok2) {
             set_diag(out_diag, 0u, VH_OP_INVALID, "SPIR-V secondary helper emission failed");
             return VhCfgStatus::ErrInternal;
@@ -1269,11 +1276,15 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             pmode = PreloadMode::Fragment;
             emode = EpilogueMode::BlendExit;
         }
+        const uint32_t single_base_va_word =
+            (opts.stage == VhShaderStage::Vertex && opts.idvs_meta_fau_offset_words != 0u)
+                ? (opts.idvs_meta_fau_offset_words + (opts.is_varying_only ? 4u : 2u))
+                : 0u;
         const bool ok = emit_cfg_function_body(
             mod, primary_cfg, primary_dom, primary_live, primary_reducible, !is_compute,
             pmode, emode, primary_pre_mask, is_reconciled, in_buf, out_buf, t_u32, t_ptr_fn_u32,
             t_ptr_ssbo_u32, opts, mem_lower.get(), subgroup_lower.get(), tex_lower.get(),
-            gfx_lower.get(), stats);
+            gfx_lower.get(), stats, 0u, single_base_va_word);
         if (!ok) {
             set_diag(out_diag, 0u, VH_OP_INVALID, "SPIR-V CFG emission failed (OOM or lowering error)");
             return VhCfgStatus::ErrInternal;

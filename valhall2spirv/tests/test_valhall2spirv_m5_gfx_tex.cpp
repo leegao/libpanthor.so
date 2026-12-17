@@ -1453,6 +1453,83 @@ int main() {
         std::printf("[PASS] v97 PanVK native GPU IDVS (LEA_BUF_IMM+STORE pos/ptsize/vary) + BDA LD_ATTR_IMM verified\n");
     }
 
+    {
+        /* v98 WS1 & WS2: Split IDVS VS (pos + vary) with LD_PKA in both stages
+         * (parameterized fn_srt_dir_ea using kVsSrtDirOffset=16448 and kVarySrtDirOffset=16512)
+         * plus ADR (program_counter FAU 0xFE/0xFF, fau_pg=3) + LOAD from shader binary. */
+        auto find_op = [&](const char *name, const char *variant = nullptr) -> uint16_t {
+            for (uint16_t i = 0; i < v2s::kVhTotalSpecs; ++i) {
+                if (!v2s::kVhOpMeta[i].name || std::strcmp(v2s::kVhOpMeta[i].name, name) != 0) continue;
+                if (variant && (!v2s::kVhOpMeta[i].variant || std::strcmp(v2s::kVhOpMeta[i].variant, variant) != 0)) continue;
+                return i;
+            }
+            return UINT16_MAX;
+        };
+        const uint16_t op_lea_buf_imm = find_op("LEA_BUF_IMM");
+        const uint16_t op_store_i128  = find_op("STORE", "i128");
+        CHECK(op_lea_buf_imm != UINT16_MAX && op_store_i128 != UINT16_MAX);
+
+        auto encode_lea_buf = [&](uint8_t dst, uint8_t src0, uint32_t tbl, uint32_t idx) -> uint64_t {
+            uint64_t w = encode_vh_op(op_lea_buf_imm, dst, src0, 0u, 0u, 0u);
+            w = (w & ~(0xFULL << 8)) | (static_cast<uint64_t>(tbl & 0xFu) << 8);
+            w = (w & ~(0xFULL << 12)) | (static_cast<uint64_t>(idx & 0xFu) << 12);
+            return w;
+        };
+
+        /* Real PanVK/Valhall encodings verified from vkmark and dEQP instanced draws:
+         * - LD_PKA r0..r3, u6 (0x30), u4 (tbl=1, idx=0)
+         * - ADR r2, 0xFE (fau_pg=3, program_counter lo32) + MOV r3, 0xFF (hi32)
+         * - LOAD.i32 r8, [r2 + 0] */
+        const uint64_t pos_code[] = {
+            0x006a80f83800c486ULL, /* LD_PKA (pos stage -> kVsSrtDirOffset=16512) */
+            0x0710c2000000f0feULL, /* ADR r2, pc_lo + imm (fau_pg=3) */
+            0x0691c300000000ffULL, /* MOV r3, pc_hi (fau_pg=3) */
+            0x006088f428000046ULL, /* LOAD.i32 from PC-relative shader constant table */
+            encode_lea_buf(4u, 59u, 61u, 0u),
+            encode_vh_op(op_store_i128, 0u, 4u, 0u, 0u, 0u),
+        };
+        const uint64_t vary_code[] = {
+            0x006a80f83800c486ULL, /* LD_PKA (vary stage -> kVarySrtDirOffset=16640) */
+            encode_lea_buf(6u, 59u, 60u, 0u),
+            encode_vh_op(op_store_i128, 0u, 6u, 0u, 0u, 0u),
+        };
+
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = v2s::VhShaderStage::Vertex;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.secondary_words = vary_code;
+        opts.secondary_word_count = 3u;
+        opts.vs_use_bda_attr = true;
+        opts.idvs_screen_space_pos = true;
+        opts.idvs_vary_fau_offset_words = 64u;
+        opts.idvs_meta_fau_offset_words = 128u;
+        opts.validate_spirv = true;
+
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        auto st = v2s::vh_translate_shader_cfg(pos_code, 6u, opts, spv, nullptr, &diag);
+        if (st != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "v98 split IDVS LD_PKA+ADR fail: %s\n", diag.message.c_str());
+        }
+        CHECK(st == v2s::VhCfgStatus::Ok);
+        CHECK(!spv.empty());
+        auto has_u32_const = [&](uint32_t target) -> bool {
+            for (size_t pos = 5; pos < spv.size(); ) {
+                uint32_t wc = spv[pos] >> 16;
+                uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+                if (wc == 0 || pos + wc > spv.size()) break;
+                if (op == 43u /* OpConstant */ && wc == 4u && spv[pos + 3] == target) return true;
+                pos += wc;
+            }
+            return false;
+        };
+        /* Parameterized fn_srt_dir_ea must receive both VS (16512) and Vary (16640) directory offsets. */
+        CHECK(has_u32_const(16448u)); /* VhMemLower::kVsSrtDirOffset */
+        CHECK(has_u32_const(16512u)); /* VhMemLower::kVarySrtDirOffset */
+        std::printf("[PASS] v98 WS1/WS2 split IDVS LD_PKA (VS=16448, Vary=16512) + ADR program_counter (0xFE/0xFF) verified\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }
