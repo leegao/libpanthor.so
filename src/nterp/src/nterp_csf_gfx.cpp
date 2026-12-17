@@ -2566,15 +2566,6 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         return false;
     };
 
-    /* Pre/post-frame DCD shaders stay on software nterp path. */
-    const uint64_t frame_dcds_va = ((static_cast<uint64_t>(fbp[7]) << 32) | fbp[6]) & 0x0000FFFFFFFFFFFFULL;
-    const uint32_t pre0_mode = fbp[0] & 7u;
-    const uint32_t pre1_mode = (fbp[0] >> 3) & 7u;
-    const uint32_t post_mode = (fbp[0] >> 6) & 7u;
-    if (frame_dcds_va != 0 && (pre0_mode != 0u || pre1_mode != 0u || post_mode != 0u)) {
-        return reject("frame_dcds", pre0_mode | (pre1_mode << 4) | (post_mode << 8), frame_dcds_va);
-    }
-
     uint32_t width = (fbp[8] & 0xFFFFu) + 1u;
     uint32_t height = ((fbp[8] >> 16) & 0xFFFFu) + 1u;
     uint32_t min_x = fbp[9] & 0xFFFFu;
@@ -2586,6 +2577,61 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     if (width == 0 || height == 0 || width > 4096u || height > 4096u ||
         min_x > max_x || min_y > max_y) {
         return reject("dims", (width << 16) | height, (min_x << 16) | max_x);
+    }
+
+    /* Decode optional pre0/pre1/post frame DCDs (e.g. DDK preload/clear/resolve fullscreen shaders)
+     * into fullscreen QueuedGfxDraws so they execute inside the same vulkend graphics sequence. */
+    const uint64_t frame_dcds_va = ((static_cast<uint64_t>(fbp[7]) << 32) | fbp[6]) & 0x0000FFFFFFFFFFFFULL;
+    const uint32_t pre0_mode = fbp[0] & 7u;
+    const uint32_t pre1_mode = (fbp[0] >> 3) & 7u;
+    const uint32_t post_mode = (fbp[0] >> 6) & 7u;
+    if (frame_dcds_va != 0 && (pre0_mode != 0u || pre1_mode != 0u || post_mode != 0u)) {
+        auto decode_frame_dcd = [&](uint64_t dcd_va, QueuedGfxDraw *out_fd) -> bool {
+            uint32_t d[32] = {};
+            if (!vulkend_mem_read(mem, as_nr, dcd_va, d, sizeof(d), VULKEND_ACCESS_READ).ok) return false;
+            uint64_t spd_va = ((static_cast<uint64_t>(d[27]) << 32) | d[26]) & 0x0000FFFFFFFFFFFFULL;
+            if (spd_va == 0) return false;
+            QueuedGfxDraw fd{};
+            fd.is_fullscreen = true;
+            fd.frag_shader_va = read_spd_shader_va(mem, spd_va);
+            if (fd.frag_shader_va == 0) return false;
+            scan_gfx_shader(mem, fd.frag_shader_va, fd.frag_code);
+            if (fd.frag_code.empty()) return false;
+            uint64_t raw_fsrt = ((static_cast<uint64_t>(d[25]) << 32) | d[24]) & 0x0000FFFFFFFFFFFFULL;
+            fd.frag_srt_va = raw_fsrt & ~0x3FULL;
+            fd.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu);
+            uint64_t raw_fau = (static_cast<uint64_t>(d[31]) << 32) | d[30];
+            read_fau_words(mem, raw_fau, fd.frag_fau, &fd.frag_fau_cnt);
+            uint64_t tsd_va = ((static_cast<uint64_t>(d[29]) << 32) | d[28]) & 0x0000FFFFFFFFFFFFULL;
+            read_tsd_ptrs(mem, tsd_va, &fd.frag_tls, &fd.frag_wls);
+            fd.dcd_flags0 = d[0];
+            fd.dcd_flags1 = d[1];
+            fd.scissor_min_x = min_x;
+            fd.scissor_min_y = min_y;
+            fd.scissor_max_x = max_x;
+            fd.scissor_max_y = max_y;
+            uint64_t raw_blend = (static_cast<uint64_t>(d[13]) << 32) | d[12];
+            uint64_t ds_va = (static_cast<uint64_t>(d[11]) << 32) | d[10];
+            parse_blend_and_ds_raw(mem, as_nr, raw_blend, ds_va, fd);
+            *out_fd = std::move(fd);
+            return true;
+        };
+        std::vector<QueuedGfxDraw> pre_draws;
+        QueuedGfxDraw fd{};
+        if (pre0_mode != 0u && decode_frame_dcd(frame_dcds_va + 0ULL, &fd)) {
+            pre_draws.push_back(std::move(fd));
+        }
+        if (pre1_mode != 0u && decode_frame_dcd(frame_dcds_va + 128ULL, &fd)) {
+            pre_draws.push_back(std::move(fd));
+        }
+        if (!pre_draws.empty()) {
+            draws.insert(draws.begin(),
+                         std::make_move_iterator(pre_draws.begin()),
+                         std::make_move_iterator(pre_draws.end()));
+        }
+        if (post_mode != 0u && decode_frame_dcd(frame_dcds_va + 256ULL, &fd)) {
+            draws.push_back(std::move(fd));
+        }
     }
     VkRect2D base_render_area = {
         {static_cast<int32_t>(min_x), static_cast<int32_t>(min_y)},
@@ -2741,6 +2787,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     auto stage_srt_2d_texture = [&](uint64_t srt_va, uint32_t tbl, uint32_t idx,
                                     uint32_t smp_tbl, uint32_t smp_idx,
                                     uint32_t insn_dim, bool insn_array,
+                                    bool is_tex_fetch,
                                     vulkend_texture_desc_t *td,
                                     vulkend_sampler_desc_t *sd) -> bool {
         auto trej = [&](const char *w, uint64_t a=0, uint64_t b=0) -> bool {
@@ -2878,7 +2925,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t smp_rtd_idx = (smp_tbl == 62u) ? smp_idx : smp_tbl;
         uint64_t smp_rtd_va = (srt_va & ~0x3FULL) + static_cast<uint64_t>(smp_rtd_idx) * 16ULL;
         uint64_t smp_rtd = 0;
-        if (vulkend_mem_read(mem, as_nr, smp_rtd_va, &smp_rtd, 8u, VULKEND_ACCESS_READ).ok && smp_rtd != 0) {
+        if (!is_tex_fetch && vulkend_mem_read(mem, as_nr, smp_rtd_va, &smp_rtd, 8u, VULKEND_ACCESS_READ).ok && smp_rtd != 0) {
             uint64_t smp_tbl_va = smp_rtd & 0x0000FFFFFFFFFFFFULL;
             uint64_t smp_va = (smp_tbl == 62u) ? smp_tbl_va : (smp_tbl_va + static_cast<uint64_t>(smp_idx) * 32ULL);
             uint32_t smp[8] = {};
@@ -2939,6 +2986,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t frag_var_mask = 0u;
         uint32_t frag_var_f16_mask = 0u;
         bool frag_uses_tex = false;
+        bool frag_tex_is_fetch = false;
+        bool frag_use_bda_tex = false;
         uint32_t frag_tex_dim = 1u;
         bool frag_tex_arr = false;
         uint32_t tex_tbl = 0u, tex_idx = 0u, smp_tbl = 0u, smp_idx = 0u;
@@ -2961,7 +3010,6 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 std::strncmp(nm, "LD_TEX", 6) == 0 ||
                 std::strncmp(nm, "LEA_TEX", 7) == 0 ||
                 std::strncmp(nm, "ST_TEX", 6) == 0 ||
-                std::strncmp(nm, "TEX_FETCH", 9) == 0 ||
                 std::strncmp(nm, "TEX_GATHER", 10) == 0 ||
                 (std::strncmp(nm, "LOAD", 4) == 0 && !frag_has_bda)) {
                 return reject(nm, i, 2);
@@ -2981,10 +3029,19 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 uint32_t loc = static_cast<uint32_t>((raw >> 16) & 0xFu);
                 if (loc >= 8u) return reject("var_loc", loc);
                 frag_var_mask |= (1u << loc);
-            } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 || std::strncmp(nm, "VAR_TEX", 7) == 0) {
-                if (frag_uses_tex) return reject("multi_tex", i);
+            } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 || std::strncmp(nm, "VAR_TEX", 7) == 0 || std::strncmp(nm, "TEX_FETCH", 9) == 0) {
+                const bool is_var_tex = (std::strncmp(nm, "VAR_TEX", 7) == 0);
+                if (is_var_tex && frag_use_bda_tex) return reject("var_tex_bda_mix", i);
+                if (frag_uses_tex && !frag_use_bda_tex) {
+                    if (!is_var_tex && d.frag_srt_va != 0u) {
+                        frag_use_bda_tex = true;
+                    } else {
+                        return reject("multi_tex", i);
+                    }
+                }
                 frag_uses_tex = true;
-                if (std::strncmp(nm, "VAR_TEX", 7) == 0) {
+                frag_tex_is_fetch = (std::strncmp(nm, "TEX_FETCH", 9) == 0);
+                if (is_var_tex) {
                     uint32_t loc = (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u)
                                        ? static_cast<uint32_t>(insn.src[2] - 0xC0u) & 0xFu
                                        : 0u;
@@ -3009,7 +3066,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                             }
                         }
                     } else if (s0 < 0x80u) {
-                        return reject("tex_gpr_handle", s0);
+                        if (!is_var_tex && d.frag_srt_va != 0u) {
+                            frag_use_bda_tex = true;
+                        } else {
+                            return reject("tex_gpr_handle", s0);
+                        }
                     }
                 }
                 if (twide) {
@@ -3029,10 +3090,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
         }
 
-        if (frag_uses_tex) {
+        if (frag_uses_tex && !frag_use_bda_tex) {
             vulkend_texture_desc_t td{};
             vulkend_sampler_desc_t sd{};
-            if (!stage_srt_2d_texture(d.frag_srt_va, tex_tbl, tex_idx, smp_tbl, smp_idx, frag_tex_dim, frag_tex_arr, &td, &sd)) {
+            if (!stage_srt_2d_texture(d.frag_srt_va, tex_tbl, tex_idx, smp_tbl, smp_idx, frag_tex_dim, frag_tex_arr, frag_tex_is_fetch, &td, &sd)) {
                 return reject("tex_stage", tex_tbl, tex_idx);
             }
             out->tex_descs[i].push_back(td);
@@ -3146,6 +3207,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         }
 
         p.render_area = base_render_area;
+        p.frag_use_bda_tex = frag_use_bda_tex;
         uint32_t sx0 = std::max(std::min(d.scissor_min_x, width - 1u), min_x);
         uint32_t sy0 = std::max(std::min(d.scissor_min_y, height - 1u), min_y);
         uint32_t sx1 = std::min(std::min(d.scissor_max_x, width - 1u), max_x);

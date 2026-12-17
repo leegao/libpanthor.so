@@ -426,9 +426,10 @@ public:
                 invalidate_dest_regs(insn);
                 continue;
             }
-            if (mem_lower_ && mem_lower_->is_compute_stage() && mem_lower_->uses_bda() &&
-                ((rule.dispatch == VH_LDISP_TEX && (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
-                 (rule.dispatch == VH_LDISP_MEM &&
+            if (mem_lower_ && mem_lower_->uses_bda() &&
+                ((mem_lower_->allow_bda_tex() && rule.dispatch == VH_LDISP_TEX &&
+                  (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
+                 (mem_lower_->is_compute_stage() && rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
                    rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR ||
                    rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT)))) {
@@ -1103,11 +1104,14 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
                                               opts.stage == VhShaderStage::Blend)
                                                  ? 1u
                                                  : 0u);
+        if (!is_compute && opts.frag_use_bda_tex) {
+            mem_scan.uses_bda = true;
+        }
         mem_lower = std::make_unique<VhMemLower>(
             mod, opts.descriptor_layout, mem_scan, opts.srt_ssbo_count,
             is_compute ? opts.wls_size_bytes : 0u,
             is_compute ? opts.tls_size_bytes : 0u,
-            synth_short, opts.debug_symbols, is_compute, fau_override);
+            synth_short, opts.debug_symbols, is_compute, fau_override, opts.frag_use_bda_tex);
         mem_lower->declare_descriptors_and_builtins(iface);
         mem_lower->emit_bda_translate_helper();
         in_buf = mem_lower->fau_buf();
@@ -1155,8 +1159,10 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     }
 
     const bool bda_handles_compute_tex = is_compute && is_reconciled && mem_scan.uses_bda;
-    if ((tex_scan.uses_tex && (!bda_handles_compute_tex || tex_scan.uses_sampler)) ||
-        (!bda_handles_compute_tex && (tex_scan.has_tex_ops || tex_scan.uses_storage_img))) {
+    const bool bda_handles_frag_tex = !is_compute && is_reconciled && opts.frag_use_bda_tex;
+    if (!bda_handles_frag_tex &&
+        ((tex_scan.uses_tex && (!bda_handles_compute_tex || tex_scan.uses_sampler)) ||
+         (!bda_handles_compute_tex && (tex_scan.has_tex_ops || tex_scan.uses_storage_img)))) {
         const bool is_frag = (opts.stage == VhShaderStage::Fragment ||
                               opts.stage == VhShaderStage::Blend);
         tex_lower = std::make_unique<VhTexLower>(
@@ -1409,6 +1415,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.idvs_meta_fau_offset_words = req->idvs_meta_fau_offset_words;
     opts.idvs_frag_var_f16_mask = req->idvs_frag_var_f16_mask;
     opts.frag_rt_uint_mask = req->frag_rt_uint_mask;
+    opts.frag_use_bda_tex = req->frag_use_bda_tex;
     opts.diag_sink = req->diag_sink;
     if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {
         if (venv[0] == '1') opts.validate_spirv = true;

@@ -305,6 +305,73 @@ int main() {
         check_or_die(ws3_tables[1].textures[1].unsupported_tex, "non-uniform 2D-array rejected");
     }
 
+    /* v93 WS1B: 8192-slot open-addressed Fibonacci hash directories for sparse large descriptor arrays */
+    {
+        std::vector<vulkend::gpu::SrtTable> h_tables(1);
+        h_tables[0].table_idx = 1u;
+        for (uint32_t k = 0u; k < 2048u; ++k) {
+            vulkend::gpu::SrtTextureDesc td{};
+            td.table_idx = 1u;
+            td.entry_idx = k * 4u;
+            td.tex_dim = 2u;
+            td.width = 4u;
+            td.height = 4u;
+            td.bpp = 16u;
+            td.row_stride = 64u;
+            td.plane_va = 0x10000000ULL + static_cast<uint64_t>(k) * 0x1000ULL;
+            td.surface_bytes = 256u;
+            h_tables[0].textures.push_back(td);
+
+            vulkend::gpu::SrtSamplerDesc sd{};
+            sd.table_idx = 1u;
+            sd.entry_idx = k * 4u + 1u;
+            sd.wrap_s = (k & 1u) ? 8u : 11u;
+            sd.wrap_t = 12u;
+            sd.wrap_r = 13u;
+            sd.normalized = true;
+            sd.min_nearest = (k & 1u) != 0u;
+            sd.mag_nearest = (k & 1u) != 0u;
+            h_tables[0].samplers.push_back(sd);
+        }
+        std::vector<vulkend_bda_hash_slot_t> tex_slots(VULKEND_TEX_DIR_SLOTS);
+        std::vector<vulkend_bda_hash_slot_t> samp_slots(VULKEND_SAMP_DIR_SLOTS);
+        vulkend::gpu::fill_tex_directory(tex_slots.data(), h_tables);
+        vulkend::gpu::fill_samp_directory(samp_slots.data(), h_tables);
+
+        uint32_t tex_hits = 0u, samp_hits = 0u;
+        for (uint32_t k = 0u; k < 2048u; ++k) {
+            const uint32_t tkey = (1u << 24) | (k * 4u);
+            const uint64_t ttarget = (1ULL << 63) | static_cast<uint64_t>(tkey);
+            const uint32_t th0 = (tkey * VULKEND_DIR_FIB_HASH_MULT) >> VULKEND_TEX_DIR_HASH_SHIFT;
+            for (uint32_t p = 0u; p < VULKEND_TEX_DIR_PROBE_STEPS; ++p) {
+                const uint32_t b = (th0 + p) & VULKEND_TEX_DIR_HASH_MASK;
+                const auto &s0 = tex_slots[b * VULKEND_TEX_DIR_SLOTS_PER_ENTRY];
+                if ((s0.guest_vpn & 0x800000003FFFFFFFULL) == ttarget &&
+                    s0.host_bda == 0x10000000ULL + static_cast<uint64_t>(k) * 0x1000ULL) {
+                    ++tex_hits;
+                    break;
+                }
+            }
+            const uint32_t skey = (1u << 24) | (k * 4u + 1u);
+            const uint64_t starget = (1ULL << 63) | static_cast<uint64_t>(skey);
+            const uint32_t sh0 = (skey * VULKEND_DIR_FIB_HASH_MULT) >> VULKEND_SAMP_DIR_HASH_SHIFT;
+            for (uint32_t p = 0u; p < VULKEND_SAMP_DIR_PROBE_STEPS; ++p) {
+                const uint32_t b = (sh0 + p) & VULKEND_SAMP_DIR_HASH_MASK;
+                const uint64_t w0 = samp_slots[b].guest_vpn;
+                if ((w0 & 0x800000003FFFFFFFULL) == starget) {
+                    const uint32_t ws = static_cast<uint32_t>((w0 >> 30) & 0xFu);
+                    const uint32_t lin = static_cast<uint32_t>((w0 >> 43) & 1u);
+                    check_or_die(ws == ((k & 1u) ? 8u : 11u), "samp hash wrap_s matches");
+                    check_or_die(lin == ((k & 1u) ? 0u : 1u), "samp hash linear bit matches");
+                    ++samp_hits;
+                    break;
+                }
+            }
+        }
+        check_or_die(tex_hits == 2048u, "all 2048 sparse textures found in 8192-slot Fibonacci hash table");
+        check_or_die(samp_hits == 2048u, "all 2048 sparse samplers found in 8192-slot Fibonacci hash table");
+    }
+
     vulkend_mem_destroy(mem);
     std::printf("PASS: test_vulkend_csf_decode (v10..v14, >64-insn scan, 256-word FAU, 2D SRT, DDK Attr)\n");
     return 0;

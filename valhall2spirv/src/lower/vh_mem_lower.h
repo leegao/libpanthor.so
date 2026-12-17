@@ -90,7 +90,8 @@ public:
                bool synthetic_short_ssbo0,
                bool debug_symbols,
                bool is_compute_stage = true,
-               uint32_t fau_binding_override = 0xFFFFFFFFu);
+               uint32_t fau_binding_override = 0xFFFFFFFFu,
+               bool allow_bda_tex = false);
 
     /**
      * Emits all Set 0..3 storage buffer variables, Workgroup/Private arrays, and
@@ -125,6 +126,7 @@ public:
     bool uses_bda() const noexcept { return scan_.uses_bda; }
     bool uses_wls() const noexcept { return scan_.uses_wls; }
     bool is_compute_stage() const noexcept { return is_compute_stage_; }
+    bool allow_bda_tex() const noexcept { return allow_bda_tex_; }
     uint32_t used_ssbo_mask() const noexcept { return used_ssbo_mask_; }
 
 private:
@@ -134,7 +136,16 @@ private:
     static constexpr uint32_t kSrtDirSlots = 64u;
     static constexpr uint32_t kSrtDirMask = 63u;
     static constexpr uint32_t kTexDirOffset = 4160u;
-    static constexpr uint32_t kTexDirMaxEntries = 32u;
+    static constexpr uint32_t kTexDirMaxEntries = 8192u;
+    static constexpr uint32_t kTexDirHashMask = kTexDirMaxEntries - 1u;
+    static constexpr uint32_t kTexDirHashShift = 19u;
+    static constexpr uint32_t kTexDirProbeSteps = 16u;
+    static constexpr uint32_t kSampDirOffset = kTexDirOffset + kTexDirMaxEntries * 3u;
+    static constexpr uint32_t kSampDirMaxEntries = 8192u;
+    static constexpr uint32_t kSampDirHashMask = kSampDirMaxEntries - 1u;
+    static constexpr uint32_t kSampDirHashShift = 19u;
+    static constexpr uint32_t kSampDirProbeSteps = 16u;
+    static constexpr uint32_t kDirFibHashMult = 2654435769u;
     static constexpr uint64_t kBdaHashMult = 0x9E3779B97F4A7C15ULL;
     static constexpr uint64_t kGuestVaMask = 0x0000FFFFFFFFFFFFULL;
     static constexpr uint32_t kFaultTypeTranslation = 1u;
@@ -159,6 +170,33 @@ private:
         SpvId bpp{0u};
         SpvId flags{0u};
     };
+    struct TexDirEntry {
+        SpvId plane_va{0u};
+        SpvId valid_va{0u};
+        SpvId bpp{0u};
+        SpvId flags{0u};
+        SpvId tex_dim{0u};
+        SpvId width{0u};
+        SpvId height{0u};
+        SpvId row_stride{0u};
+        SpvId cvt_desc{0u};
+        SpvId slice_stride{0u};
+        SpvId max_z{0u};
+    };
+    struct SampDirEntry {
+        SpvId wrap_s{0u};
+        SpvId wrap_t{0u};
+        SpvId wrap_r{0u};
+        SpvId normalized{0u};
+        SpvId linear_filter{0u};
+    };
+    TexDirEntry emit_tex_dir_entry(SpvId tbl_u32, SpvId idx_u32);
+    SampDirEntry emit_samp_dir_lookup(SpvId smp_tbl_u32, SpvId smp_idx_u32);
+    SpvId emit_wrap_coord_s32(SpvId coord_s32, SpvId dim_u32, SpvId wrap_mode_u32);
+    SpvId emit_tex_addr_from_entry(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32, SpvId z_u32);
+    std::array<SpvId, 4> emit_sample_texel_bda(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32,
+                                               SpvId z_u32, uint32_t pc_index,
+                                               SpvLabelId *out_end_lbl);
     TexDirLookup emit_tex_dir_lookup(SpvId tbl_u32, SpvId idx_u32, SpvId xy_u32, SpvId zw_u32 = SpvId{0u}, bool is_attr = false, bool is_tex_single = false, SpvId u_bits = SpvId{0u}, SpvId v_bits = SpvId{0u}, bool z_is_direct = false, bool z_is_norm_f32 = false, bool z_is_array_f32 = false);
     bool lower_lea_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm, bool is_attr = false);
     bool lower_ld_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm, uint32_t pc_index, bool is_attr = false);
@@ -187,6 +225,7 @@ private:
     bool synthetic_short_ssbo0_ = false;
     bool debug_symbols_ = false;
     bool is_compute_stage_ = true;
+    bool allow_bda_tex_ = true;
     uint32_t fau_binding_ = 0u;
     uint32_t used_ssbo_mask_ = 0u;
 

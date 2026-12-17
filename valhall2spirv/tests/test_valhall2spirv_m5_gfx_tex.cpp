@@ -1235,6 +1235,62 @@ int main() {
         std::printf("[PASS] WS2 EarlyFragmentTests execution mode emission verified (on=1, off=0)\n");
     }
 
+    {
+        /* v93 WS1A/WS1B: fragment BDA TEX_SINGLE (wide=1 GPR handle) + Fibonacci hash lookup + OpSRem wrap + WMASK/CLPER helper fallback */
+        auto has_opcode = [](const uint32_t *words, size_t nwords, uint16_t target_op) -> bool {
+            size_t pos = 5;
+            while (pos < nwords) {
+                uint32_t wc = words[pos] >> 16;
+                uint16_t op = static_cast<uint16_t>(words[pos] & 0xFFFFu);
+                if (wc == 0 || pos + wc > nwords) break;
+                if (op == target_op) return true;
+                pos += wc;
+            }
+            return false;
+        };
+        auto has_u32_const = [](const uint32_t *words, size_t nwords, uint32_t target_val) -> bool {
+            size_t pos = 5;
+            while (pos < nwords) {
+                uint32_t wc = words[pos] >> 16;
+                uint16_t op = static_cast<uint16_t>(words[pos] & 0xFFFFu);
+                if (wc == 0 || pos + wc > nwords) break;
+                if (op == 43u /* OpConstant */ && wc == 4u && words[pos + 3] == target_val) return true;
+                pos += wc;
+            }
+            return false;
+        };
+        auto find_op = [&](const char *name) -> uint16_t {
+            for (uint16_t i = 0; i < v2s::kVhTotalSpecs; ++i) {
+                if (std::strcmp(v2s::kVhOpMeta[i].name, name) == 0) return i;
+            }
+            return 0xFFFFu;
+        };
+        const uint16_t op_wmask   = find_op("WMASK");
+        const uint16_t op_clper   = find_op("CLPER");
+        const uint16_t op_tex_sgl = find_op("TEX_SINGLE");
+        CHECK(op_wmask != 0xFFFFu && op_clper != 0xFFFFu && op_tex_sgl != 0xFFFFu);
+
+        const uint64_t fs_bda_tex[] = {
+            encode_vh_op(op_wmask,   4u, 0xC1u, 0u, 0u, 0u) | (3ULL << 36), /* WMASK.w16 */
+            encode_vh_op(op_clper,  10u, 2u, 4u, 0u, 0u) | (3ULL << 36),    /* CLPER.w16 */
+            encode_vh_op(op_tex_sgl, 0u, 10u, 0u, 0u, 0u),                  /* TEX_SINGLE */
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = v2s::VhShaderStage::Fragment;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.frag_use_bda_tex = true;
+        opts.validate_spirv = true;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_bda_tex, 3u, opts, spv, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        CHECK(!spv.empty());
+        CHECK(has_u32_const(spv.data(), spv.size(), 2654435769u)); /* 8192-slot Fibonacci hash multiplier */
+        CHECK(has_opcode(spv.data(), spv.size(), static_cast<uint16_t>(v2s::spv::Op::OpSRem)));           /* OpSRem for wrap modes */
+        CHECK(has_opcode(spv.data(), spv.size(), static_cast<uint16_t>(v2s::spv::Op::OpBitwiseOr)));           /* OpBitwiseOr (WMASK/CLPER helper fallback) */
+        std::printf("[PASS] v93 WS1A/WS1B fragment BDA TEX_SINGLE + Fibonacci hash + OpSRem + WMASK/CLPER verified\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

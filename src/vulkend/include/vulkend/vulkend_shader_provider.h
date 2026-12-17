@@ -113,6 +113,7 @@ typedef struct vulkend_shader_request {
     uint32_t idvs_meta_fau_offset_words;
     uint32_t idvs_frag_var_f16_mask;
     uint8_t frag_rt_uint_mask;
+    bool frag_use_bda_tex;
     vulkend_descriptor_layout_t descriptor_layout;
     const vulkend_diagnostics_sink_t *diag_sink;
 } vulkend_shader_request_t;

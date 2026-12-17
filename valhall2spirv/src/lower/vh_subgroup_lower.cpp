@@ -151,6 +151,16 @@ bool VhSubgroupLower::lower_wmask(VhLowerCtx &ctx, const VhInsn &insn) {
         const SpvId sg_base = mod_.emit_bitwise_and(t_u32, lid, mod_.const_u32(~(sg_size - 1u)));
         const SpvId shifted = mod_.emit_shift_right_logical(t_u32, ballot, sg_base);
         ballot = mod_.emit_bitwise_and(t_u32, shifted, mod_.const_u32((1u << sg_size) - 1u));
+        if (is_fragment_stage_) {
+            /* In SPIR-V, OpGroupNonUniformBallot excludes helper invocations, so a helper-only
+             * iteration in a fragment waterfall loop sees ballot == 0. On Valhall hardware,
+             * executing helper invocations still see their own bit in WMASK. */
+            const SpvId is_zero = mod_.emit_i_equal(t_bool, ballot, mod_.const_u32(0u));
+            const SpvId self_bit = mod_.emit_shift_left_logical(
+                t_u32, mod_.const_u32(1u), mod_.emit_bitwise_and(t_u32, lid, mod_.const_u32(sg_size - 1u)));
+            const SpvId fallback_bit = mod_.emit_select(t_u32, pred_b, self_bit, mod_.const_u32(0u));
+            ballot = mod_.emit_select(t_u32, is_zero, fallback_bit, ballot);
+        }
     }
 
     const uint8_t dst_reg = (insn.dst < 64u)
@@ -244,7 +254,12 @@ bool VhSubgroupLower::lower_clper(VhLowerCtx &ctx, const VhInsn &insn) {
     if (!(is_fragment_stage_ && sg_size == 4u)) {
         const SpvId active_v4 = mod_.emit_group_non_uniform_ballot(t_v4u32, scope_sg, mod_.const_bool(true));
         const uint32_t idx0[1] = {0u};
-        const SpvId active_mask = mod_.emit_composite_extract(t_u32, active_v4, idx0);
+        SpvId active_mask = mod_.emit_composite_extract(t_u32, active_v4, idx0);
+        if (is_fragment_stage_) {
+            const SpvId self_bit = mod_.emit_shift_left_logical(
+                t_u32, mod_.const_u32(1u), mod_.emit_bitwise_and(t_u32, lid, mod_.const_u32(31u)));
+            active_mask = mod_.emit_bitwise_or(t_u32, active_mask, self_bit);
+        }
         const SpvId lane_bit = mod_.emit_shift_left_logical(t_u32, mod_.const_u32(1u),
                                                             mod_.emit_bitwise_and(t_u32, src_lane, mod_.const_u32(31u)));
         const SpvId lane_active = mod_.emit_i_not_equal(t_bool,

@@ -222,7 +222,8 @@ VhMemLower::VhMemLower(SpvModule &mod,
                        bool synthetic_short_ssbo0,
                        bool debug_symbols,
                        bool is_compute_stage,
-                       uint32_t fau_binding_override)
+                       uint32_t fau_binding_override,
+                       bool allow_bda_tex)
     : mod_(mod),
       layout_(layout.layout_valid ? layout : vulkend_default_descriptor_layout()),
       scan_(scan),
@@ -232,6 +233,7 @@ VhMemLower::VhMemLower(SpvModule &mod,
       synthetic_short_ssbo0_(synthetic_short_ssbo0),
       debug_symbols_(debug_symbols),
       is_compute_stage_(is_compute_stage),
+      allow_bda_tex_(is_compute_stage || allow_bda_tex),
       fau_binding_(fau_binding_override == 0xFFFFFFFFu ? layout_.fau_binding : fau_binding_override),
       used_ssbo_mask_(scan.used_ssbo_mask) {
     srt_ssbos_.fill(SpvId{0u});
@@ -1488,56 +1490,15 @@ VhMemLower::TexDirLookup VhMemLower::emit_tex_dir_lookup(SpvId tbl_u32, SpvId id
         return out;
     }
 
-    const SpvId key30 = mod_.emit_bitwise_or(
-        t_u32_,
-        mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, tbl_u32, mod_.const_u32(0x3Fu)),
-                                     mod_.const_u32(24u)),
-        mod_.emit_bitwise_and(t_u32_, idx_u32, mod_.const_u32(0x00FFFFFFu)));
-    const SpvId target_key = mod_.emit_bitwise_or(
-        t_u64_, mod_.const_u64(1ULL << 63), mod_.emit_u_convert(t_u64_, key30));
-    const SpvId key_mask = mod_.const_u64(0x800000003FFFFFFFULL);
-
-    SpvId phi_w0 = c0_64;
-    SpvId phi_va = c0_64;
-    SpvId phi_wh = c0_64;
-    SpvId phi_cs = c0_64;
-    SpvId phi_zs = c0_64;
-    for (uint32_t k = 0u; k < 16u; ++k) {
-        const SpvId s0 = mod_.const_u32(kTexDirOffset + k * 3u);
-        const SpvId s1 = mod_.const_u32(kTexDirOffset + k * 3u + 1u);
-        const SpvId s2 = mod_.const_u32(kTexDirOffset + k * 3u + 2u);
-        const SpvId idx00[3] = {c0, s0, c0};
-        const SpvId idx01[3] = {c0, s0, c1};
-        const SpvId idx10[3] = {c0, s1, c0};
-        const SpvId idx11[3] = {c0, s1, c1};
-        const SpvId idx20[3] = {c0, s2, c0};
-        const SpvId cur_w0 = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx00));
-        const SpvId cur_va = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx01));
-        const SpvId cur_wh = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx10));
-        const SpvId cur_cs = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx11));
-        const SpvId cur_zs = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx20));
-        const SpvId masked = mod_.emit_bitwise_and(t_u64_, cur_w0, key_mask);
-        const SpvId is_match = mod_.emit_i_equal(t_bool_, masked, target_key);
-        phi_w0 = mod_.emit_select(t_u64_, is_match, cur_w0, phi_w0);
-        phi_va = mod_.emit_select(t_u64_, is_match, cur_va, phi_va);
-        phi_wh = mod_.emit_select(t_u64_, is_match, cur_wh, phi_wh);
-        phi_cs = mod_.emit_select(t_u64_, is_match, cur_cs, phi_cs);
-        phi_zs = mod_.emit_select(t_u64_, is_match, cur_zs, phi_zs);
-    }
-    const SpvId plane_va = phi_va;
-    const SpvId valid_va = mod_.emit_i_not_equal(t_bool_, plane_va, c0_64);
-    const SpvId bpp_u32 = mod_.emit_bitwise_and(
-        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(48ULL))),
-        mod_.const_u32(0xFFu));
-    const SpvId flags_u32 = mod_.emit_bitwise_and(
-        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(56ULL))),
-        mod_.const_u32(0x7Fu));
-    const SpvId width = mod_.emit_u_convert(t_u32_, phi_wh);
-    const SpvId height = mod_.emit_u_convert(
-        t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_wh, mod_.const_u64(32ULL)));
-    const SpvId row_stride = mod_.emit_u_convert(t_u32_, phi_cs);
-    const SpvId cvt_desc = mod_.emit_u_convert(
-        t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_cs, mod_.const_u64(32ULL)));
+    const TexDirEntry ent = emit_tex_dir_entry(tbl_u32, idx_u32);
+    const SpvId plane_va = ent.plane_va;
+    const SpvId valid_va = ent.valid_va;
+    const SpvId bpp_u32 = ent.bpp;
+    const SpvId flags_u32 = ent.flags;
+    const SpvId width = ent.width;
+    const SpvId height = ent.height;
+    const SpvId row_stride = ent.row_stride;
+    const SpvId cvt_desc = ent.cvt_desc;
 
     SpvId x = mod_.emit_bitwise_and(t_u32_, xy_u32, mod_.const_u32(0xFFFFu));
     SpvId y = mod_.emit_shift_right_logical(t_u32_, xy_u32, mod_.const_u32(16u));
@@ -1610,14 +1571,9 @@ VhMemLower::TexDirLookup VhMemLower::emit_tex_dir_lookup(SpvId tbl_u32, SpvId id
             mod_.emit_i_mul(t_u64_, mod_.emit_u_convert(t_u64_, tx), mod_.emit_u_convert(t_u64_, tile_bytes))),
         mod_.emit_i_mul(t_u64_, mod_.emit_u_convert(t_u64_, u_idx), mod_.emit_u_convert(t_u64_, bpp_u32)));
 
-    const SpvId tex_dim_u32 = mod_.emit_bitwise_and(
-        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(40ULL))),
-        mod_.const_u32(7u));
-    const SpvId slice_stride = mod_.emit_u_convert(t_u32_, phi_zs);
-    const SpvId raw_max_z = mod_.emit_u_convert(
-        t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_zs, mod_.const_u64(32ULL)));
-    const SpvId max_z = mod_.emit_select(
-        t_u32_, mod_.emit_i_not_equal(t_bool_, raw_max_z, c0), raw_max_z, c1);
+    const SpvId tex_dim_u32 = ent.tex_dim;
+    const SpvId slice_stride = ent.slice_stride;
+    const SpvId max_z = ent.max_z;
     SpvId z = c0;
     if (!is_attr && zw_u32.valid()) {
         if (z_is_norm_f32 || z_is_array_f32) {
@@ -2030,57 +1986,281 @@ bool VhMemLower::lower_ld_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t 
 }
 
 
-bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index, bool is_tex_single) {
-    const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-    const uint8_t sr_out = static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
-    const bool reg_w32 = ((insn.raw >> 46) & 1u) != 0u;
-    const uint32_t write_mask = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
-    const uint32_t dim = static_cast<uint32_t>((insn.raw >> 28) & 3u);
-    const bool wide = ((insn.raw >> 8) & 1u) != 0u;
-
-    const SpvId handle = read_base_va64(ctx, insn);
-    SpvId tbl_u32{0u};
-    SpvId idx_u32{0u};
-    if (wide) {
-        const SpvId hi = mod_.emit_u_convert(
-            t_u32_, mod_.emit_shift_right_logical(t_u64_, handle, mod_.const_u64(32ULL)));
-        tbl_u32 = mod_.emit_bitwise_and(
-            t_u32_, mod_.emit_shift_right_logical(t_u32_, hi, mod_.const_u32(24u)), mod_.const_u32(0x3Fu));
-        idx_u32 = mod_.emit_bitwise_and(t_u32_, hi, mod_.const_u32(0x00FFFFFFu));
-    } else {
-        const SpvId lo = mod_.emit_u_convert(t_u32_, handle);
-        tbl_u32 = mod_.emit_bitwise_and(
-            t_u32_, mod_.emit_shift_right_logical(t_u32_, lo, mod_.const_u32(27u)), mod_.const_u32(0x1Fu));
-        idx_u32 = mod_.emit_bitwise_and(
-            t_u32_, mod_.emit_shift_right_logical(t_u32_, lo, mod_.const_u32(16u)), mod_.const_u32(0x7FFu));
+VhMemLower::TexDirEntry VhMemLower::emit_tex_dir_entry(SpvId tbl_u32, SpvId idx_u32) {
+    TexDirEntry ent{};
+    const SpvId c0 = mod_.const_u32(0u);
+    const SpvId c1 = mod_.const_u32(1u);
+    const SpvId c0_64 = mod_.const_u64(0ULL);
+    if (!bda_table_buf_.valid()) {
+        ent.plane_va = c0_64;
+        ent.valid_va = mod_.const_bool(false);
+        ent.bpp = mod_.const_u32(4u);
+        ent.flags = c0;
+        ent.tex_dim = c0;
+        ent.width = c1;
+        ent.height = c1;
+        ent.row_stride = c0;
+        ent.cvt_desc = c0;
+        ent.slice_stride = c0;
+        ent.max_z = c1;
+        return ent;
     }
 
-    const SpvId x_val = (sr_in < 64u) ? ctx.regs().read_gpr32(sr_in) : mod_.const_u32(0u);
-    const SpvId y_val = (dim >= 1u && sr_in + 1u < 64u)
-                            ? ctx.regs().read_gpr32(static_cast<uint8_t>(sr_in + 1u))
-                            : mod_.const_u32(0u);
-    const SpvId xy = mod_.emit_bitwise_or(
+    const SpvId key30 = mod_.emit_bitwise_or(
         t_u32_,
-        mod_.emit_bitwise_and(t_u32_, x_val, mod_.const_u32(0xFFFFu)),
-        mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, y_val, mod_.const_u32(0xFFFFu)),
-                                     mod_.const_u32(16u)));
+        mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, tbl_u32, mod_.const_u32(0x3Fu)),
+                                     mod_.const_u32(24u)),
+        mod_.emit_bitwise_and(t_u32_, idx_u32, mod_.const_u32(0x00FFFFFFu)));
+    const SpvId target_key = mod_.emit_bitwise_or(
+        t_u64_, mod_.const_u64(1ULL << 63), mod_.emit_u_convert(t_u64_, key30));
+    const SpvId key_mask = mod_.const_u64(0x800000003FFFFFFFULL);
 
-    const bool array_en = ((insn.raw >> 10) & 1u) != 0u;
-    SpvId z_val = mod_.const_u32(0u);
-    bool z_direct = false;
-    bool z_norm = false;
-    bool z_array_f32 = false;
-    if (dim == 2u || array_en) {
-        const uint32_t z_reg = sr_in + ((dim == 0u) ? 1u : 2u);
-        if (z_reg < 64u) {
-            z_val = ctx.regs().read_gpr32(static_cast<uint8_t>(z_reg));
-            z_direct = true;
-            z_norm = is_tex_single && (dim == 2u);
-            z_array_f32 = is_tex_single && array_en && (dim != 2u);
-        }
+    const SpvId h0 = mod_.emit_shift_right_logical(
+        t_u32_, mod_.emit_i_mul(t_u32_, key30, mod_.const_u32(kDirFibHashMult)),
+        mod_.const_u32(kTexDirHashShift));
+    const SpvId c3 = mod_.const_u32(3u);
+    const SpvId c2 = mod_.const_u32(2u);
+    const SpvId base_off = mod_.const_u32(kTexDirOffset);
+    const SpvId hmask = mod_.const_u32(kTexDirHashMask);
+
+    SpvId phi_w0 = c0_64;
+    SpvId phi_va = c0_64;
+    SpvId phi_wh = c0_64;
+    SpvId phi_cs = c0_64;
+    SpvId phi_zs = c0_64;
+    for (uint32_t p = 0u; p < kTexDirProbeSteps; ++p) {
+        const SpvId bucket = mod_.emit_bitwise_and(
+            t_u32_, (p == 0u) ? h0 : mod_.emit_i_add(t_u32_, h0, mod_.const_u32(p)), hmask);
+        const SpvId s0 = mod_.emit_i_add(t_u32_, base_off, mod_.emit_i_mul(t_u32_, bucket, c3));
+        const SpvId s1 = mod_.emit_i_add(t_u32_, s0, c1);
+        const SpvId s2 = mod_.emit_i_add(t_u32_, s0, c2);
+        const SpvId idx00[3] = {c0, s0, c0};
+        const SpvId idx01[3] = {c0, s0, c1};
+        const SpvId idx10[3] = {c0, s1, c0};
+        const SpvId idx11[3] = {c0, s1, c1};
+        const SpvId idx20[3] = {c0, s2, c0};
+        const SpvId cur_w0 = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx00));
+        const SpvId cur_va = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx01));
+        const SpvId cur_wh = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx10));
+        const SpvId cur_cs = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx11));
+        const SpvId cur_zs = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx20));
+        const SpvId masked = mod_.emit_bitwise_and(t_u64_, cur_w0, key_mask);
+        const SpvId is_match = mod_.emit_i_equal(t_bool_, masked, target_key);
+        phi_w0 = mod_.emit_select(t_u64_, is_match, cur_w0, phi_w0);
+        phi_va = mod_.emit_select(t_u64_, is_match, cur_va, phi_va);
+        phi_wh = mod_.emit_select(t_u64_, is_match, cur_wh, phi_wh);
+        phi_cs = mod_.emit_select(t_u64_, is_match, cur_cs, phi_cs);
+        phi_zs = mod_.emit_select(t_u64_, is_match, cur_zs, phi_zs);
     }
-    const TexDirLookup lk = emit_tex_dir_lookup(tbl_u32, idx_u32, xy, z_val, false, is_tex_single, x_val, y_val, z_direct, z_norm, z_array_f32);
-    const SpvId host_va = call_bda_translate(lk.guest_va, pc_index * 8u, kFaultAccessRead);
+
+    ent.plane_va = phi_va;
+    ent.valid_va = mod_.emit_i_not_equal(t_bool_, phi_va, c0_64);
+    ent.bpp = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(48ULL))),
+        mod_.const_u32(0xFFu));
+    ent.flags = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(56ULL))),
+        mod_.const_u32(0x7Fu));
+    ent.tex_dim = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(40ULL))),
+        mod_.const_u32(7u));
+    ent.width = mod_.emit_u_convert(t_u32_, phi_wh);
+    ent.height = mod_.emit_u_convert(
+        t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_wh, mod_.const_u64(32ULL)));
+    ent.row_stride = mod_.emit_u_convert(t_u32_, phi_cs);
+    ent.cvt_desc = mod_.emit_u_convert(
+        t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_cs, mod_.const_u64(32ULL)));
+    ent.slice_stride = mod_.emit_u_convert(t_u32_, phi_zs);
+    const SpvId raw_max_z = mod_.emit_u_convert(
+        t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_zs, mod_.const_u64(32ULL)));
+    ent.max_z = mod_.emit_select(t_u32_, mod_.emit_i_not_equal(t_bool_, raw_max_z, c0), raw_max_z, c1);
+    return ent;
+}
+
+VhMemLower::SampDirEntry VhMemLower::emit_samp_dir_lookup(SpvId smp_tbl_u32, SpvId smp_idx_u32) {
+    SampDirEntry out{};
+    const SpvId c0 = mod_.const_u32(0u);
+    const SpvId c0_64 = mod_.const_u64(0ULL);
+    if (!bda_table_buf_.valid()) {
+        out.wrap_s = mod_.const_u32(9u);
+        out.wrap_t = mod_.const_u32(9u);
+        out.wrap_r = mod_.const_u32(9u);
+        out.normalized = mod_.const_bool(true);
+        out.linear_filter = mod_.const_bool(false);
+        return out;
+    }
+
+    const SpvId is_t62 = mod_.emit_i_equal(t_bool_, smp_tbl_u32, mod_.const_u32(62u));
+    const SpvId eff_tbl = mod_.emit_select(t_u32_, is_t62, smp_idx_u32, smp_tbl_u32);
+    const SpvId eff_idx = mod_.emit_select(t_u32_, is_t62, c0, smp_idx_u32);
+    const SpvId key30 = mod_.emit_bitwise_or(
+        t_u32_,
+        mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, eff_tbl, mod_.const_u32(0x3Fu)),
+                                     mod_.const_u32(24u)),
+        mod_.emit_bitwise_and(t_u32_, eff_idx, mod_.const_u32(0x00FFFFFFu)));
+    const SpvId target_key = mod_.emit_bitwise_or(
+        t_u64_, mod_.const_u64(1ULL << 63), mod_.emit_u_convert(t_u64_, key30));
+    const SpvId key_mask = mod_.const_u64(0x800000003FFFFFFFULL);
+
+    const SpvId h0 = mod_.emit_shift_right_logical(
+        t_u32_, mod_.emit_i_mul(t_u32_, key30, mod_.const_u32(kDirFibHashMult)),
+        mod_.const_u32(kSampDirHashShift));
+    const SpvId base_off = mod_.const_u32(kSampDirOffset);
+    const SpvId hmask = mod_.const_u32(kSampDirHashMask);
+
+    SpvId phi_w0 = c0_64;
+    for (uint32_t p = 0u; p < kSampDirProbeSteps; ++p) {
+        const SpvId bucket = mod_.emit_bitwise_and(
+            t_u32_, (p == 0u) ? h0 : mod_.emit_i_add(t_u32_, h0, mod_.const_u32(p)), hmask);
+        const SpvId s0 = mod_.emit_i_add(t_u32_, base_off, bucket);
+        const SpvId idx00[3] = {c0, s0, c0};
+        const SpvId cur_w0 = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx00));
+        const SpvId masked = mod_.emit_bitwise_and(t_u64_, cur_w0, key_mask);
+        const SpvId is_match = mod_.emit_i_equal(t_bool_, masked, target_key);
+        phi_w0 = mod_.emit_select(t_u64_, is_match, cur_w0, phi_w0);
+    }
+
+    const SpvId found = mod_.emit_i_not_equal(t_bool_, phi_w0, c0_64);
+    const SpvId raw_ws = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(30ULL))),
+        mod_.const_u32(0xFu));
+    const SpvId raw_wt = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(34ULL))),
+        mod_.const_u32(0xFu));
+    const SpvId raw_wr = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(38ULL))),
+        mod_.const_u32(0xFu));
+    const SpvId raw_norm = mod_.emit_i_not_equal(
+        t_bool_,
+        mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(42ULL))),
+            mod_.const_u32(1u)),
+        c0);
+    const SpvId raw_lin = mod_.emit_i_not_equal(
+        t_bool_,
+        mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(43ULL))),
+            mod_.const_u32(1u)),
+        c0);
+
+    const SpvId def_wrap = mod_.const_u32(9u);
+    out.wrap_s = mod_.emit_select(t_u32_, found, raw_ws, def_wrap);
+    out.wrap_t = mod_.emit_select(t_u32_, found, raw_wt, def_wrap);
+    out.wrap_r = mod_.emit_select(t_u32_, found, raw_wr, def_wrap);
+    out.normalized = mod_.emit_select(t_bool_, found, raw_norm, mod_.const_bool(true));
+    out.linear_filter = mod_.emit_select(t_bool_, found, raw_lin, mod_.const_bool(false));
+    return out;
+}
+
+SpvId VhMemLower::emit_wrap_coord_s32(SpvId coord_s32, SpvId dim_u32, SpvId wrap_mode_u32) {
+    const SpvTypeId t_s32 = mod_.type_int(32u, true);
+    const SpvId zero_s = mod_.const_i32(0);
+    const SpvId one_s = mod_.const_i32(1);
+    const SpvId dim_s = mod_.emit_bitcast(t_s32, dim_u32);
+    const SpvId n_max_ops[2] = {dim_s, one_s};
+    const SpvId n_s = mod_.emit_glsl_ext(t_s32, spv::GLSLstd450::SMax, n_max_ops);
+    const SpvId n_m1 = mod_.emit_i_sub(t_s32, n_s, one_s);
+
+    const SpvId clamp_ops[3] = {coord_s32, zero_s, n_m1};
+    const SpvId clamped = mod_.emit_glsl_ext(t_s32, spv::GLSLstd450::SClamp, clamp_ops);
+
+    /* Valhall wrap_mode 8 = Repeat: explicit non-negative remainder via OpSRem. */
+    const SpvId rep_rem = mod_.emit_s_rem(t_s32, coord_s32, n_s);
+    const SpvId rep = mod_.emit_select(
+        t_s32, mod_.emit_s_less_than(t_bool_, rep_rem, zero_s),
+        mod_.emit_i_add(t_s32, rep_rem, n_s), rep_rem);
+
+    /* Valhall wrap_mode 12 = Mirrored Repeat over period = 2 * n_s. */
+    const SpvId period = mod_.emit_i_add(t_s32, n_s, n_s);
+    const SpvId mir_rem = mod_.emit_s_rem(t_s32, coord_s32, period);
+    const SpvId m_mir = mod_.emit_select(
+        t_s32, mod_.emit_s_less_than(t_bool_, mir_rem, zero_s),
+        mod_.emit_i_add(t_s32, mir_rem, period), mir_rem);
+    const SpvId period_m1 = mod_.emit_i_sub(t_s32, period, one_s);
+    const SpvId mir_flip = mod_.emit_i_sub(t_s32, period_m1, m_mir);
+    const SpvId mir = mod_.emit_select(t_s32, mod_.emit_s_greater_than_equal(t_bool_, m_mir, n_s), mir_flip, m_mir);
+
+    /* Valhall wrap_mode 13 = Mirrored Clamp to Edge: mirror negatives, then clamp. */
+    const SpvId neg_flip = mod_.emit_i_sub(t_s32, mod_.const_i32(-1), coord_s32);
+    const SpvId mce_in = mod_.emit_select(t_s32, mod_.emit_s_less_than(t_bool_, coord_s32, zero_s), neg_flip, coord_s32);
+    const SpvId mce_ops[3] = {mce_in, zero_s, n_m1};
+    const SpvId mce = mod_.emit_glsl_ext(t_s32, spv::GLSLstd450::SClamp, mce_ops);
+
+    SpvId res = clamped;
+    res = mod_.emit_select(t_s32, mod_.emit_i_equal(t_bool_, wrap_mode_u32, mod_.const_u32(8u)), rep, res);
+    res = mod_.emit_select(t_s32, mod_.emit_i_equal(t_bool_, wrap_mode_u32, mod_.const_u32(12u)), mir, res);
+    res = mod_.emit_select(t_s32, mod_.emit_i_equal(t_bool_, wrap_mode_u32, mod_.const_u32(13u)), mce, res);
+    return mod_.emit_bitcast(t_u32_, res);
+}
+
+SpvId VhMemLower::emit_tex_addr_from_entry(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32, SpvId z_u32) {
+    const SpvId c0 = mod_.const_u32(0u);
+    const SpvId c1 = mod_.const_u32(1u);
+    const SpvId c0_64 = mod_.const_u64(0ULL);
+
+    const SpvId def_lin_stride = mod_.emit_i_mul(t_u32_, ent.width, ent.bpp);
+    const SpvId has_stride = mod_.emit_i_not_equal(t_bool_, ent.row_stride, c0);
+    const SpvId lin_stride = mod_.emit_select(t_u32_, has_stride, ent.row_stride, def_lin_stride);
+    const SpvId lin_off = mod_.emit_i_add(
+        t_u64_,
+        mod_.emit_i_mul(t_u64_, mod_.emit_u_convert(t_u64_, y_u32), mod_.emit_u_convert(t_u64_, lin_stride)),
+        mod_.emit_i_mul(t_u64_, mod_.emit_u_convert(t_u64_, x_u32), mod_.emit_u_convert(t_u64_, ent.bpp)));
+
+    const SpvId lx = mod_.emit_bitwise_and(t_u32_, x_u32, mod_.const_u32(15u));
+    const SpvId ly = mod_.emit_bitwise_and(t_u32_, y_u32, mod_.const_u32(15u));
+    const SpvId yx = mod_.emit_bitwise_xor(t_u32_, ly, lx);
+    const SpvId b0 = mod_.emit_bitwise_and(t_u32_, ly, c1);
+    const SpvId b1 = mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, yx, c1), c1);
+    const SpvId b2 = mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, ly, mod_.const_u32(2u)), c1);
+    const SpvId b3 = mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, yx, mod_.const_u32(2u)), mod_.const_u32(2u));
+    const SpvId b4 = mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, ly, mod_.const_u32(4u)), mod_.const_u32(2u));
+    const SpvId b5 = mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, yx, mod_.const_u32(4u)), mod_.const_u32(3u));
+    const SpvId b6 = mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, ly, mod_.const_u32(8u)), mod_.const_u32(3u));
+    const SpvId b7 = mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, yx, mod_.const_u32(8u)), mod_.const_u32(4u));
+    SpvId u_idx = mod_.emit_bitwise_or(t_u32_, b0, b1);
+    u_idx = mod_.emit_bitwise_or(t_u32_, u_idx, b2);
+    u_idx = mod_.emit_bitwise_or(t_u32_, u_idx, b3);
+    u_idx = mod_.emit_bitwise_or(t_u32_, u_idx, b4);
+    u_idx = mod_.emit_bitwise_or(t_u32_, u_idx, b5);
+    u_idx = mod_.emit_bitwise_or(t_u32_, u_idx, b6);
+    u_idx = mod_.emit_bitwise_or(t_u32_, u_idx, b7);
+
+    const SpvId tile_bytes = mod_.emit_i_mul(t_u32_, mod_.const_u32(256u), ent.bpp);
+    const SpvId tiles_w = mod_.emit_shift_right_logical(
+        t_u32_, mod_.emit_i_add(t_u32_, ent.width, mod_.const_u32(15u)), mod_.const_u32(4u));
+    const SpvId def_t_stride = mod_.emit_i_mul(t_u32_, tiles_w, tile_bytes);
+    const SpvId t_stride = mod_.emit_select(t_u32_, has_stride, ent.row_stride, def_t_stride);
+    const SpvId ty = mod_.emit_shift_right_logical(t_u32_, y_u32, mod_.const_u32(4u));
+    const SpvId tx = mod_.emit_shift_right_logical(t_u32_, x_u32, mod_.const_u32(4u));
+    const SpvId u_off = mod_.emit_i_add(
+        t_u64_,
+        mod_.emit_i_add(
+            t_u64_,
+            mod_.emit_i_mul(t_u64_, mod_.emit_u_convert(t_u64_, ty), mod_.emit_u_convert(t_u64_, t_stride)),
+            mod_.emit_i_mul(t_u64_, mod_.emit_u_convert(t_u64_, tx), mod_.emit_u_convert(t_u64_, tile_bytes))),
+        mod_.emit_i_mul(t_u64_, mod_.emit_u_convert(t_u64_, u_idx), mod_.emit_u_convert(t_u64_, ent.bpp)));
+
+    const SpvId slice_off = mod_.emit_i_mul(
+        t_u64_, mod_.emit_u_convert(t_u64_, z_u32), mod_.emit_u_convert(t_u64_, ent.slice_stride));
+    const SpvId is_u = mod_.emit_i_not_equal(t_bool_, mod_.emit_bitwise_and(t_u32_, ent.flags, c1), c0);
+    const SpvId tex_2d_off = mod_.emit_select(t_u64_, is_u, u_off, lin_off);
+    const SpvId tex_off = mod_.emit_i_add(t_u64_, slice_off, tex_2d_off);
+    const SpvId in_x = mod_.emit_u_less_than(t_bool_, x_u32, ent.width);
+    const SpvId in_y = mod_.emit_u_less_than(t_bool_, y_u32, ent.height);
+    const SpvId in_z = mod_.emit_u_less_than(t_bool_, z_u32, ent.max_z);
+    const SpvId in_xy = mod_.emit_logical_and(t_bool_, in_x, in_y);
+    const SpvId in_xyz = mod_.emit_logical_and(t_bool_, in_xy, in_z);
+    const SpvId in_bounds = mod_.emit_logical_and(t_bool_, ent.valid_va, in_xyz);
+    const SpvId raw_va = mod_.emit_i_add(t_u64_, ent.plane_va, tex_off);
+    return mod_.emit_select(t_u64_, in_bounds, raw_va, c0_64);
+}
+
+std::array<SpvId, 4> VhMemLower::emit_sample_texel_bda(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32,
+                                                       SpvId z_u32, uint32_t pc_index,
+                                                       SpvLabelId *out_end_lbl) {
+    const SpvId c0 = mod_.const_u32(0u);
+    const SpvId guest_va = emit_tex_addr_from_entry(ent, x_u32, y_u32, z_u32);
+    const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 
     const SpvLabelId lbl_mapped = mod_.alloc_label_id();
@@ -2090,7 +2270,6 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
     mod_.emit_branch_conditional(is_mapped, lbl_mapped.as_id(), lbl_unmapped.as_id());
 
     mod_.emit_label_id(lbl_mapped);
-    const SpvId c0 = mod_.const_u32(0u);
     SpvId words[4] = {c0, c0, c0, c0};
     const uint32_t align4[1] = {4u};
 
@@ -2103,62 +2282,84 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
         mod_.emit_load(t_u32_, mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, aligned_va0),
                        spv::MemoryAccessMask::Aligned, align4),
         sh0);
-    const SpvId is_b1 = mod_.emit_i_equal(t_bool_, lk.bpp, mod_.const_u32(1u));
-    const SpvId is_b2 = mod_.emit_i_equal(t_bool_, lk.bpp, mod_.const_u32(2u));
-    const SpvId is_b3 = mod_.emit_i_equal(t_bool_, lk.bpp, mod_.const_u32(3u));
-    SpvId w0 = mod_.emit_select(t_u32_, is_b1, mod_.emit_bitwise_and(t_u32_, raw_w0, mod_.const_u32(0xFFu)), raw_w0);
-    w0 = mod_.emit_select(t_u32_, is_b2, mod_.emit_bitwise_and(t_u32_, raw_w0, mod_.const_u32(0xFFFFu)), w0);
-    w0 = mod_.emit_select(t_u32_, is_b3, mod_.emit_bitwise_and(t_u32_, raw_w0, mod_.const_u32(0xFFFFFFu)), w0);
-    words[0] = w0;
+    const SpvId is_b1 = mod_.emit_i_equal(t_bool_, ent.bpp, mod_.const_u32(1u));
+    const SpvId is_b2 = mod_.emit_i_equal(t_bool_, ent.bpp, mod_.const_u32(2u));
+    const SpvId is_b3 = mod_.emit_i_equal(t_bool_, ent.bpp, mod_.const_u32(3u));
+    const SpvId mask_w0 = mod_.emit_select(
+        t_u32_, is_b1, mod_.emit_bitwise_and(t_u32_, raw_w0, mod_.const_u32(0xFFu)),
+        mod_.emit_select(t_u32_, is_b2, mod_.emit_bitwise_and(t_u32_, raw_w0, mod_.const_u32(0xFFFFu)),
+                         mod_.emit_select(t_u32_, is_b3, mod_.emit_bitwise_and(t_u32_, raw_w0, mod_.const_u32(0xFFFFFFu)),
+                                          raw_w0)));
+    words[0] = mask_w0;
 
-    SpvLabelId lbl_mapped_end = lbl_mapped;
-    for (uint32_t r = 1u; r < 4u; ++r) {
-        const SpvId need_r = mod_.emit_u_greater_than(t_bool_, lk.bpp, mod_.const_u32(r * 4u));
-        const SpvLabelId lr_do = mod_.alloc_label_id();
-        const SpvLabelId lr_skip = mod_.alloc_label_id();
-        const SpvLabelId lr_m = mod_.alloc_label_id();
-        mod_.emit_selection_merge(lr_m.as_id(), spv::SelectionControlMask::None);
-        mod_.emit_branch_conditional(need_r, lr_do.as_id(), lr_skip.as_id());
-        mod_.emit_label_id(lr_do);
-        const SpvId eva = mod_.emit_i_add(t_u64_, host_va, mod_.const_u64(r * 4ULL));
-        const SpvId rw = mod_.emit_load(t_u32_, mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, eva),
-                                        spv::MemoryAccessMask::Aligned, align4);
-        mod_.emit_branch(lr_m.as_id());
-        mod_.emit_label_id(lr_skip);
-        mod_.emit_branch(lr_m.as_id());
-        mod_.emit_label_id(lr_m);
-        const SpvPairIdId r_ops[2] = {{rw, lr_do.as_id()}, {c0, lr_skip.as_id()}};
-        words[r] = mod_.emit_phi(t_u32_, r_ops);
-        lbl_mapped_end = lr_m;
-    }
+    const SpvId need_w1 = mod_.emit_u_greater_than_equal(t_bool_, ent.bpp, mod_.const_u32(8u));
+    const SpvLabelId lbl_w1 = mod_.alloc_label_id();
+    const SpvLabelId lbl_w1_merge = mod_.alloc_label_id();
+    mod_.emit_selection_merge(lbl_w1_merge.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(need_w1, lbl_w1.as_id(), lbl_w1_merge.as_id());
+    mod_.emit_label_id(lbl_w1);
+    const SpvId w1_loaded = mod_.emit_load(
+        t_u32_,
+        mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, mod_.emit_i_add(t_u64_, host_va, mod_.const_u64(4ULL))),
+        spv::MemoryAccessMask::Aligned, align4);
+    mod_.emit_branch(lbl_w1_merge.as_id());
+    mod_.emit_label_id(lbl_w1_merge);
+    const SpvPairIdId w1_ops[2] = {{w1_loaded, lbl_w1.as_id()}, {c0, lbl_mapped.as_id()}};
+    words[1] = mod_.emit_phi(t_u32_, w1_ops);
 
-    // Unpack channels according to flags[4:2]: 0=raw words, 1=R8..RGBA8_UNORM, 2=R8..RGBA8_UINT, 3=R16..RGBA16_UINT
-    const SpvId umode = mod_.emit_bitwise_and(
-        t_u32_, mod_.emit_shift_right_logical(t_u32_, lk.flags, mod_.const_u32(2u)), mod_.const_u32(7u));
-    const SpvId is_m1 = mod_.emit_i_equal(t_bool_, umode, mod_.const_u32(1u));
-    const SpvId is_m2 = mod_.emit_i_equal(t_bool_, umode, mod_.const_u32(2u));
-    const SpvId is_m3 = mod_.emit_i_equal(t_bool_, umode, mod_.const_u32(3u));
+    const SpvId need_w23 = mod_.emit_u_greater_than_equal(t_bool_, ent.bpp, mod_.const_u32(12u));
+    const SpvLabelId lbl_w23 = mod_.alloc_label_id();
+    const SpvLabelId lbl_w23_merge = mod_.alloc_label_id();
+    mod_.emit_selection_merge(lbl_w23_merge.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(need_w23, lbl_w23.as_id(), lbl_w23_merge.as_id());
+    mod_.emit_label_id(lbl_w23);
+    const SpvId w2_loaded = mod_.emit_load(
+        t_u32_,
+        mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, mod_.emit_i_add(t_u64_, host_va, mod_.const_u64(8ULL))),
+        spv::MemoryAccessMask::Aligned, align4);
+    const SpvId need_w3 = mod_.emit_u_greater_than_equal(t_bool_, ent.bpp, mod_.const_u32(16u));
+    const SpvLabelId lbl_w3 = mod_.alloc_label_id();
+    const SpvLabelId lbl_w3_merge = mod_.alloc_label_id();
+    mod_.emit_selection_merge(lbl_w3_merge.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(need_w3, lbl_w3.as_id(), lbl_w3_merge.as_id());
+    mod_.emit_label_id(lbl_w3);
+    const SpvId w3_loaded = mod_.emit_load(
+        t_u32_,
+        mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, mod_.emit_i_add(t_u64_, host_va, mod_.const_u64(12ULL))),
+        spv::MemoryAccessMask::Aligned, align4);
+    mod_.emit_branch(lbl_w3_merge.as_id());
+    mod_.emit_label_id(lbl_w3_merge);
+    const SpvPairIdId w3_in_ops[2] = {{w3_loaded, lbl_w3.as_id()}, {c0, lbl_w23.as_id()}};
+    const SpvId w3_in = mod_.emit_phi(t_u32_, w3_in_ops);
+    mod_.emit_branch(lbl_w23_merge.as_id());
+    mod_.emit_label_id(lbl_w23_merge);
+    const SpvPairIdId w2_ops[2] = {{w2_loaded, lbl_w3_merge.as_id()}, {c0, lbl_w1_merge.as_id()}};
+    const SpvPairIdId w3_ops[2] = {{w3_in, lbl_w3_merge.as_id()}, {c0, lbl_w1_merge.as_id()}};
+    words[2] = mod_.emit_phi(t_u32_, w2_ops);
+    words[3] = mod_.emit_phi(t_u32_, w3_ops);
+
+    const SpvId unpack_mode = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_shift_right_logical(t_u32_, ent.flags, mod_.const_u32(2u)), mod_.const_u32(7u));
+    const SpvId is_unorm8 = mod_.emit_i_equal(t_bool_, unpack_mode, mod_.const_u32(1u));
+    const SpvId is_uint8 = mod_.emit_i_equal(t_bool_, unpack_mode, mod_.const_u32(2u));
+    const SpvId is_uint16 = mod_.emit_i_equal(t_bool_, unpack_mode, mod_.const_u32(3u));
     const SpvTypeId t_f32 = mod_.type_float(32u);
     const SpvId inv255 = mod_.const_f32(1.0f / 255.0f);
-
-    SpvId ch[4] = {c0, c0, c0, c0};
+    SpvId unpacked[4] = {words[0], words[1], words[2], words[3]};
     for (uint32_t c = 0u; c < 4u; ++c) {
-        const SpvId b_u32 = mod_.emit_bitwise_and(
-            t_u32_,
-            (c == 0u) ? words[0] : mod_.emit_shift_right_logical(t_u32_, words[0], mod_.const_u32(c * 8u)),
-            mod_.const_u32(0xFFu));
-        const SpvId b_f32 = mod_.emit_f_mul(t_f32, mod_.emit_convert_u_to_f(t_f32, b_u32), inv255);
-        const SpvId b_f32_bits = mod_.emit_bitcast(t_u32_, b_f32);
-        const SpvId h_u32 = mod_.emit_bitwise_and(
-            t_u32_,
-            ((c & 1u) == 0u) ? words[c / 2u]
-                             : mod_.emit_shift_right_logical(t_u32_, words[c / 2u], mod_.const_u32(16u)),
+        const SpvId byte_c = mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_shift_right_logical(t_u32_, words[0], mod_.const_u32(c * 8u)), mod_.const_u32(0xFFu));
+        const SpvId unorm_bits = mod_.emit_bitcast(
+            t_u32_, mod_.emit_f_mul(t_f32, mod_.emit_convert_u_to_f(t_f32, byte_c), inv255));
+        const SpvId src_w16 = (c < 2u) ? words[0] : words[1];
+        const SpvId u16_c = mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_shift_right_logical(t_u32_, src_w16, mod_.const_u32((c & 1u) * 16u)),
             mod_.const_u32(0xFFFFu));
         SpvId v = words[c];
-        v = mod_.emit_select(t_u32_, is_m1, b_f32_bits, v);
-        v = mod_.emit_select(t_u32_, is_m2, b_u32, v);
-        v = mod_.emit_select(t_u32_, is_m3, h_u32, v);
-        ch[c] = v;
+        v = mod_.emit_select(t_u32_, is_unorm8, unorm_bits, v);
+        v = mod_.emit_select(t_u32_, is_uint8, byte_c, v);
+        v = mod_.emit_select(t_u32_, is_uint16, u16_c, v);
+        unpacked[c] = v;
     }
     mod_.emit_branch(lbl_merge.as_id());
 
@@ -2166,10 +2367,174 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
     mod_.emit_branch(lbl_merge.as_id());
 
     mod_.emit_label_id(lbl_merge);
-    SpvId out_vals[4] = {c0, c0, c0, c0};
+    std::array<SpvId, 4> out_vals = {c0, c0, c0, c0};
     for (uint32_t c = 0u; c < 4u; ++c) {
-        const SpvPairIdId phi_ops[2] = {{ch[c], lbl_mapped_end.as_id()}, {c0, lbl_unmapped.as_id()}};
-        out_vals[c] = mod_.emit_phi(t_u32_, phi_ops);
+        const SpvPairIdId ops[2] = {{unpacked[c], lbl_w23_merge.as_id()}, {c0, lbl_unmapped.as_id()}};
+        out_vals[c] = mod_.emit_phi(t_u32_, ops);
+    }
+    if (out_end_lbl) *out_end_lbl = lbl_merge;
+    return out_vals;
+}
+
+bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index, bool is_tex_single) {
+    const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+    const uint8_t sr_out = static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
+    const bool reg_w32 = ((insn.raw >> 46) & 1u) != 0u;
+    const uint32_t write_mask = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
+    const uint32_t dim = static_cast<uint32_t>((insn.raw >> 28) & 3u);
+    const bool array_en = ((insn.raw >> 10) & 1u) != 0u;
+    const bool wide = ((insn.raw >> 8) & 1u) != 0u;
+    const SpvId c0 = mod_.const_u32(0u);
+
+    const SpvId handle = read_base_va64(ctx, insn);
+    SpvId tbl_u32{0u};
+    SpvId idx_u32{0u};
+    SpvId smp_tbl_u32{0u};
+    SpvId smp_idx_u32{0u};
+    if (wide) {
+        const SpvId hi = mod_.emit_u_convert(
+            t_u32_, mod_.emit_shift_right_logical(t_u64_, handle, mod_.const_u64(32ULL)));
+        const SpvId lo = mod_.emit_u_convert(t_u32_, handle);
+        tbl_u32 = mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_shift_right_logical(t_u32_, hi, mod_.const_u32(24u)), mod_.const_u32(0x3Fu));
+        idx_u32 = mod_.emit_bitwise_and(t_u32_, hi, mod_.const_u32(0x00FFFFFFu));
+        smp_tbl_u32 = mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_shift_right_logical(t_u32_, lo, mod_.const_u32(24u)), mod_.const_u32(0x3Fu));
+        smp_idx_u32 = mod_.emit_bitwise_and(t_u32_, lo, mod_.const_u32(0x00FFFFFFu));
+    } else {
+        const SpvId lo = mod_.emit_u_convert(t_u32_, handle);
+        tbl_u32 = mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_shift_right_logical(t_u32_, lo, mod_.const_u32(27u)), mod_.const_u32(0x1Fu));
+        idx_u32 = mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_shift_right_logical(t_u32_, lo, mod_.const_u32(16u)), mod_.const_u32(0x7FFu));
+        smp_tbl_u32 = mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_shift_right_logical(t_u32_, lo, mod_.const_u32(11u)), mod_.const_u32(0x1Fu));
+        smp_idx_u32 = mod_.emit_bitwise_and(t_u32_, lo, mod_.const_u32(0x7FFu));
+    }
+
+    const SpvId x_val = (sr_in < 64u) ? ctx.regs().read_gpr32(sr_in) : c0;
+    const SpvId y_val = (dim >= 1u && sr_in + 1u < 64u)
+                            ? ctx.regs().read_gpr32(static_cast<uint8_t>(sr_in + 1u))
+                            : c0;
+    SpvId z_val = c0;
+    if (dim == 2u || array_en) {
+        const uint32_t z_reg = sr_in + ((dim == 0u) ? 1u : 2u);
+        if (z_reg < 64u) {
+            z_val = ctx.regs().read_gpr32(static_cast<uint8_t>(z_reg));
+        }
+    }
+
+    const TexDirEntry ent = emit_tex_dir_entry(tbl_u32, idx_u32);
+    std::array<SpvId, 4> out_vals = {c0, c0, c0, c0};
+
+    if (!is_tex_single) {
+        out_vals = emit_sample_texel_bda(ent, x_val, y_val, z_val, pc_index, nullptr);
+    } else {
+        const SampDirEntry smp = emit_samp_dir_lookup(smp_tbl_u32, smp_idx_u32);
+        const SpvTypeId t_f32 = mod_.type_float(32u);
+        const SpvTypeId t_s32 = mod_.type_int(32u, true);
+        const SpvId uf = mod_.emit_bitcast(t_f32, x_val);
+        const SpvId vf = mod_.emit_bitcast(t_f32, y_val);
+        const SpvId wf = mod_.emit_convert_u_to_f(t_f32, ent.width);
+        const SpvId hf = mod_.emit_convert_u_to_f(t_f32, ent.height);
+        const SpvId su = mod_.emit_select(t_f32, smp.normalized, mod_.emit_f_mul(t_f32, uf, wf), uf);
+        const SpvId sv = (dim >= 1u)
+                             ? mod_.emit_select(t_f32, smp.normalized, mod_.emit_f_mul(t_f32, vf, hf), vf)
+                             : mod_.const_f32(0.0f);
+
+        SpvId iz = c0;
+        if (dim == 2u) {
+            const SpvId zf = mod_.emit_bitcast(t_f32, z_val);
+            const SpvId df = mod_.emit_convert_u_to_f(t_f32, ent.max_z);
+            const SpvId sz = mod_.emit_select(t_f32, smp.normalized, mod_.emit_f_mul(t_f32, zf, df), zf);
+            const SpvId sz_arg[1] = {sz};
+            const SpvId iz_s = mod_.emit_convert_f_to_s(t_s32, mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, sz_arg));
+            iz = emit_wrap_coord_s32(iz_s, ent.max_z, smp.wrap_r);
+        } else if (array_en) {
+            const SpvId zf = mod_.emit_bitcast(t_f32, z_val);
+            const SpvId z_arg[1] = {mod_.emit_f_add(t_f32, zf, mod_.const_f32(0.5f))};
+            const SpvId iz_s = mod_.emit_convert_f_to_s(t_s32, mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, z_arg));
+            iz = emit_wrap_coord_s32(iz_s, ent.max_z, mod_.const_u32(9u));
+        }
+
+        const SpvLabelId lbl_lin = mod_.alloc_label_id();
+        const SpvLabelId lbl_near = mod_.alloc_label_id();
+        const SpvLabelId lbl_fmerge = mod_.alloc_label_id();
+        mod_.emit_selection_merge(lbl_fmerge.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(smp.linear_filter, lbl_lin.as_id(), lbl_near.as_id());
+
+        mod_.emit_label_id(lbl_lin);
+        std::array<SpvId, 4> lin_vals = {c0, c0, c0, c0};
+        SpvLabelId end_lin = lbl_lin;
+        const SpvId half_f = mod_.const_f32(0.5f);
+        const SpvId one_f = mod_.const_f32(1.0f);
+        const SpvId one_s = mod_.const_i32(1);
+        const SpvId fx = mod_.emit_f_sub(t_f32, su, half_f);
+        const SpvId fx_arg[1] = {fx};
+        const SpvId fx_fl = mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, fx_arg);
+        const SpvId x0_s = mod_.emit_convert_f_to_s(t_s32, fx_fl);
+        const SpvId ax = mod_.emit_f_sub(t_f32, fx, fx_fl);
+        const SpvId inv_ax = mod_.emit_f_sub(t_f32, one_f, ax);
+        const SpvId wx0 = emit_wrap_coord_s32(x0_s, ent.width, smp.wrap_s);
+        const SpvId wx1 = emit_wrap_coord_s32(mod_.emit_i_add(t_s32, x0_s, one_s), ent.width, smp.wrap_s);
+        if (dim == 0u) {
+            const auto t0 = emit_sample_texel_bda(ent, wx0, c0, iz, pc_index, &end_lin);
+            const auto t1 = emit_sample_texel_bda(ent, wx1, c0, iz, pc_index, &end_lin);
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                const SpvId f0 = mod_.emit_bitcast(t_f32, t0[c]);
+                const SpvId f1 = mod_.emit_bitcast(t_f32, t1[c]);
+                const SpvId blended = mod_.emit_f_add(
+                    t_f32, mod_.emit_f_mul(t_f32, f0, inv_ax), mod_.emit_f_mul(t_f32, f1, ax));
+                lin_vals[c] = mod_.emit_bitcast(t_u32_, blended);
+            }
+        } else {
+            const SpvId fy = mod_.emit_f_sub(t_f32, sv, half_f);
+            const SpvId fy_arg[1] = {fy};
+            const SpvId fy_fl = mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, fy_arg);
+            const SpvId y0_s = mod_.emit_convert_f_to_s(t_s32, fy_fl);
+            const SpvId ay = mod_.emit_f_sub(t_f32, fy, fy_fl);
+            const SpvId inv_ay = mod_.emit_f_sub(t_f32, one_f, ay);
+            const SpvId wy0 = emit_wrap_coord_s32(y0_s, ent.height, smp.wrap_t);
+            const SpvId wy1 = emit_wrap_coord_s32(mod_.emit_i_add(t_s32, y0_s, one_s), ent.height, smp.wrap_t);
+            const auto t00 = emit_sample_texel_bda(ent, wx0, wy0, iz, pc_index, &end_lin);
+            const auto t10 = emit_sample_texel_bda(ent, wx1, wy0, iz, pc_index, &end_lin);
+            const auto t01 = emit_sample_texel_bda(ent, wx0, wy1, iz, pc_index, &end_lin);
+            const auto t11 = emit_sample_texel_bda(ent, wx1, wy1, iz, pc_index, &end_lin);
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                const SpvId row0 = mod_.emit_f_add(
+                    t_f32,
+                    mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, t00[c]), inv_ax),
+                    mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, t10[c]), ax));
+                const SpvId row1 = mod_.emit_f_add(
+                    t_f32,
+                    mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, t01[c]), inv_ax),
+                    mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, t11[c]), ax));
+                const SpvId blended = mod_.emit_f_add(
+                    t_f32, mod_.emit_f_mul(t_f32, row0, inv_ay), mod_.emit_f_mul(t_f32, row1, ay));
+                lin_vals[c] = mod_.emit_bitcast(t_u32_, blended);
+            }
+        }
+        mod_.emit_branch(lbl_fmerge.as_id());
+
+        mod_.emit_label_id(lbl_near);
+        SpvLabelId end_near = lbl_near;
+        const SpvId su_arg[1] = {su};
+        const SpvId sv_arg[1] = {sv};
+        const SpvId ix_s = mod_.emit_convert_f_to_s(t_s32, mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, su_arg));
+        const SpvId ix = emit_wrap_coord_s32(ix_s, ent.width, smp.wrap_s);
+        const SpvId iy = (dim >= 1u)
+                             ? emit_wrap_coord_s32(
+                                   mod_.emit_convert_f_to_s(t_s32, mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, sv_arg)),
+                                   ent.height, smp.wrap_t)
+                             : c0;
+        const auto near_vals = emit_sample_texel_bda(ent, ix, iy, iz, pc_index, &end_near);
+        mod_.emit_branch(lbl_fmerge.as_id());
+
+        mod_.emit_label_id(lbl_fmerge);
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const SpvPairIdId fops[2] = {{lin_vals[c], end_lin.as_id()}, {near_vals[c], end_near.as_id()}};
+            out_vals[c] = mod_.emit_phi(t_u32_, fops);
+        }
     }
 
     if (reg_w32) {
@@ -2224,7 +2589,7 @@ bool VhMemLower::lower_insn(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_ind
             if (rule.op == VH_LOP_MEM_NOOP) return true;
             return false;
         case VH_LDISP_TEX:
-            if (is_compute_stage_ && bda_table_buf_.valid() &&
+            if (allow_bda_tex_ && bda_table_buf_.valid() &&
                 (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) {
                 return lower_tex_fetch_bda(ctx, insn, pc_index, rule.op == VH_LOP_TEX_SINGLE);
             }

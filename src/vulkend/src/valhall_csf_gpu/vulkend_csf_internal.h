@@ -46,6 +46,18 @@ struct SrtTextureDesc {
     bool unsupported_tex = false;
 };
 
+struct SrtSamplerDesc {
+    uint32_t table_idx = 0;
+    uint32_t entry_idx = 0;
+    uint32_t wrap_s = 9u;
+    uint32_t wrap_t = 9u;
+    uint32_t wrap_r = 9u;
+    bool normalized = true;
+    bool min_nearest = true;
+    bool mag_nearest = true;
+    uint32_t border_rgba[4] = {0u, 0u, 0u, 0x3F800000u};
+};
+
 struct SrtTable {
     uint32_t table_idx = 0;
     uint64_t address = 0;
@@ -53,6 +65,7 @@ struct SrtTable {
     bool contains_descriptors = false;
     std::vector<SrtBufferDesc> buffers;
     std::vector<SrtTextureDesc> textures;
+    std::vector<SrtSamplerDesc> samplers;
 };
 
 struct FauBlock {
@@ -201,5 +214,11 @@ bool decode_fragment2_job(struct vulkend_mem *mem,
                           DecodedFragment2Job *out_job,
                           vulkend_fault_cb_t fault_cb,
                           void *fault_user);
+
+
+void fill_tex_directory(vulkend_bda_hash_slot_t *tex_slots,
+                        const std::vector<SrtTable> &tables);
+void fill_samp_directory(vulkend_bda_hash_slot_t *samp_slots,
+                         const std::vector<SrtTable> &tables);
 
 } // namespace vulkend::gpu

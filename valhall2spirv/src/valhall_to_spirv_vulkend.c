@@ -111,7 +111,8 @@ static int v2s_translate_to_spirv(void *ctx,
         (req->idvs_depth_clamp_enable ? 0xDC1A4902u : 0u) ^
         (req->idvs_vary_fau_offset_words * 0x01000193u) ^
         (req->idvs_frag_var_f16_mask * 0x9E3779B1u) ^
-        ((uint32_t)req->frag_rt_uint_mask * 0x85EBCA6Bu);
+        ((uint32_t)req->frag_rt_uint_mask * 0x85EBCA6Bu) ^
+        (req->frag_use_bda_tex ? 0x3C6EF372u : 0u);
     vh_shader_cache_key_t cache_key;
     vh_shader_cache_make_key(
         (uint32_t)req->stage, gpu_arch, req->code, req->code_bytes,
@@ -152,6 +153,19 @@ static int v2s_translate_to_spirv(void *ctx,
     int crc = vh_translate_vulkend_shader_c(req, &cpp_out);
     if (crc == 0 && cpp_out.words && cpp_out.word_count > 0) {
         vh_shader_cache_store(&cache_key, cpp_out.words, cpp_out.word_count);
+        const char *dump_dir = getenv("VALHALL2SPIRV_DUMP_DIR");
+        if (dump_dir && dump_dir[0] != '\0' && cpp_out.words && cpp_out.word_count > 0u) {
+            char spv_path[512];
+            snprintf(spv_path, sizeof(spv_path), "%s/vh_s%u_%02x%02x%02x%02x%02x%02x%02x%02x.spv",
+                     dump_dir, (unsigned)req->stage,
+                     cache_key.bytes[0], cache_key.bytes[1], cache_key.bytes[2], cache_key.bytes[3],
+                     cache_key.bytes[4], cache_key.bytes[5], cache_key.bytes[6], cache_key.bytes[7]);
+            FILE *fp = fopen(spv_path, "wb");
+            if (fp) {
+                fwrite(cpp_out.words, sizeof(uint32_t), cpp_out.word_count, fp);
+                fclose(fp);
+            }
+        }
         *out = cpp_out;
         if (vctx) vctx->translate_successes++;
         return 0;

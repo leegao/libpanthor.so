@@ -43,6 +43,7 @@ struct VhCfgTranslateOptions {
     uint32_t idvs_meta_fau_offset_words = 0u;
     uint32_t idvs_frag_var_f16_mask = 0u;
     uint8_t frag_rt_uint_mask = 0u;
+    bool frag_use_bda_tex = false;
     const vulkend_diagnostics_sink_t *diag_sink = nullptr;
 };
 

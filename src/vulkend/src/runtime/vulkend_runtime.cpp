@@ -188,72 +188,6 @@ void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,
     }
 }
 
-static void fill_tex_directory(vulkend_bda_hash_slot_t *tex_slots,
-                               const std::vector<vulkend::gpu::SrtTable> &tables) {
-    if (!tex_slots) return;
-    std::memset(tex_slots, 0, VULKEND_TEX_DIR_SLOTS * sizeof(vulkend_bda_hash_slot_t));
-    uint32_t out_k = 0u;
-    for (const auto &tbl : tables) {
-        for (const auto &td : tbl.textures) {
-            if (out_k >= VULKEND_TEX_DIR_MAX_ENTRIES) return;
-            if (td.plane_va == 0 || td.surface_bytes == 0) continue;
-            const uint32_t mali_fmt = (td.fmt22 >> 12) & 0xFFu;
-            const bool is_raw = (mali_fmt <= 4u) || (mali_fmt == 8u) || (mali_fmt == 9u) || (mali_fmt == 10u);
-            uint32_t unpack_mode = 0u; /* 0 = raw words / 32-bit channels */
-            if (!is_raw) {
-                vulkend_format_info_t fi{};
-                if (vulkend_lookup_mali_format(static_cast<uint16_t>(mali_fmt), false, &fi) == VULKEND_FAULT_NONE) {
-                    switch (fi.vk_format) {
-                        case VK_FORMAT_R8_UNORM:
-                        case VK_FORMAT_R8G8_UNORM:
-                        case VK_FORMAT_R8G8B8_UNORM:
-                        case VK_FORMAT_R8G8B8A8_UNORM:
-                            unpack_mode = 1u;
-                            break;
-                        case VK_FORMAT_R8_UINT:
-                        case VK_FORMAT_R8G8_UINT:
-                        case VK_FORMAT_R8G8B8_UINT:
-                        case VK_FORMAT_R8G8B8A8_UINT:
-                            unpack_mode = 2u;
-                            break;
-                        case VK_FORMAT_R16_UINT:
-                        case VK_FORMAT_R16G16_UINT:
-                        case VK_FORMAT_R16G16B16A16_UINT:
-                            unpack_mode = 3u;
-                            break;
-                        default:
-                            unpack_mode = 0u;
-                            break;
-                    }
-                }
-            }
-            const uint32_t flags = (td.is_u_interleaved ? 1u : 0u) |
-                                   (is_raw ? 2u : 0u) |
-                                   ((unpack_mode & 7u) << 2);
-            const uint32_t key30 = ((td.table_idx & 0x3Fu) << 24) | (td.entry_idx & 0xFFFFFFu);
-            const uint32_t base_slot = out_k * VULKEND_TEX_DIR_SLOTS_PER_ENTRY;
-            tex_slots[base_slot + 0u].guest_vpn =
-                (1ULL << 63) |
-                (static_cast<uint64_t>(flags & 0x7Fu) << 56) |
-                (static_cast<uint64_t>(td.bpp & 0xFFu) << 48) |
-                (static_cast<uint64_t>(td.tex_dim & 7u) << 40) |
-                static_cast<uint64_t>(key30);
-            tex_slots[base_slot + 0u].host_bda = td.plane_va;
-            tex_slots[base_slot + 1u].guest_vpn =
-                (static_cast<uint64_t>(td.height) << 32) | static_cast<uint64_t>(td.width);
-            const uint32_t cvt_with_mode =
-                ((unpack_mode & 7u) << 29) | ((td.bpp & 0x1Fu) << 24) | (td.cvt_desc & 0x00FFFFFFu);
-            tex_slots[base_slot + 1u].host_bda =
-                (static_cast<uint64_t>(cvt_with_mode) << 32) | static_cast<uint64_t>(td.row_stride);
-            const uint32_t max_z = std::max<uint32_t>(1u, std::max<uint32_t>(td.depth, td.array_size));
-            tex_slots[base_slot + 2u].guest_vpn =
-                (static_cast<uint64_t>(max_z) << 32) | static_cast<uint64_t>(td.slice_stride);
-            tex_slots[base_slot + 2u].host_bda = 0ULL;
-            ++out_k;
-        }
-    }
-}
-
 namespace {
 
 /**
@@ -1988,8 +1922,11 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     fill_srt_directory(
         static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr) + VULKEND_SRT_DIR_OFFSET,
         job.srt_tables);
-    fill_tex_directory(
+    vulkend::gpu::fill_tex_directory(
         static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr) + VULKEND_TEX_DIR_OFFSET,
+        job.srt_tables);
+    vulkend::gpu::fill_samp_directory(
+        static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr) + VULKEND_SAMP_DIR_OFFSET,
         job.srt_tables);
 
     VkDescriptorSetLayout layouts[3] = {set0_layout_, set1_layout_, set3_layout_};
