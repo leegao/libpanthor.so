@@ -1,0 +1,155 @@
+name: VK-CTS Dual-ICD & PanVK Discovery Sweep (Nightly / On-Demand)
+
+on:
+  schedule:
+    - cron: '0 8 * * *'
+  workflow_dispatch:
+    inputs:
+      run_all_waves:
+        description: 'Run 236-case dual-ICD --all-waves strict VK-CTS'
+        type: boolean
+        required: false
+        default: true
+      run_discovery:
+        description: 'Run stratified PanVK discovery sweep'
+        type: boolean
+        required: false
+        default: true
+      per_subsystem:
+        description: 'Cases sampled per PanVK subsystem (16 subsystems total; 140 = 2,240 cases)'
+        type: string
+        required: false
+        default: '140'
+      workers:
+        description: 'Parallel deqp-vk worker count for discovery sweep'
+        type: string
+        required: false
+        default: '4'
+      batch_timeout:
+        description: 'Per-20-case batch timeout in seconds'
+        type: string
+        required: false
+        default: '90'
+
+permissions:
+  contents: read
+
+jobs:
+  vk-cts-strict-and-discovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      VK_ICD_FILENAMES: '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json'
+      VULKEND_HOST_ICD: '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json'
+      PANTHOR_EXEC_BACKEND: 'valhall2spirv'
+      PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK: '0'
+      PANTHOR_STRICT_EMU: '1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build, Z3, and Lavapipe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build python3 python3-z3 mesa-vulkan-drivers \
+            libvulkan-dev vulkan-tools
+
+      - name: Provision prebuilt archives and upstream kernel sources
+        run: |
+          if [ -d predownloaded ]; then
+            python3 tools/setup_prebuilts.py
+          else
+            echo "predownloaded/ not present; running unit/audit gates only."
+          fi
+
+      - name: Configure and build libpanthor (Release)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j$(nproc)
+
+      - name: Run full CTest suite and static/formal audits
+        run: |
+          mkdir -p vk_cts_nightly_out
+          ctest --test-dir build --output-on-failure --timeout 180 -j$(nproc) \
+            | tee vk_cts_nightly_out/ctest.log
+          python3 -m tools.audit_upstream_kernel_sources \
+            | tee vk_cts_nightly_out/audits.log
+          python3 tools/gen_nterp_spec.py --check | tee -a vk_cts_nightly_out/audits.log
+          python3 tools/verify/gen_nterp_z3.py --check | tee -a vk_cts_nightly_out/audits.log
+          python3 tools/audit_valhall_isa_coverage.py | tee -a vk_cts_nightly_out/audits.log
+          python3 tools/gen_csf_descriptors.py --check | tee -a vk_cts_nightly_out/audits.log
+          python3 tools/audit_preload_parity.py | tee -a vk_cts_nightly_out/audits.log
+
+      - name: Run 236-case dual-ICD --all-waves strict VK-CTS
+        if: ${{ inputs.run_all_waves != false }}
+        run: |
+          if [ ! -f build/libpanthor_emu.so ] || \
+             [ ! -f third_party/prebuilts/vkcts/external/vulkancts/modules/vulkan/deqp-vk ]; then
+            echo "Prebuilt deqp-vk or guest ICDs not present; skipping VK-CTS."
+            exit 0
+          fi
+          mkdir -p vk_cts_nightly_out
+          python3 tools/run_vk_cts_headless.py \
+            --icd panvk --all-waves --timeout 90 \
+            --out-json vk_cts_nightly_out/vk_cts_all_waves_panvk.json \
+            | tee vk_cts_nightly_out/vk_cts_all_waves_panvk.log
+          if [ -f build/mali_kbase_ko/libmali_kbase_emu.so ] && \
+             [ -d third_party/prebuilts/mali_ddk_r54p3 ]; then
+            python3 tools/run_vk_cts_headless.py \
+              --icd ddk_r54p3 --all-waves --timeout 90 \
+              --out-json vk_cts_nightly_out/vk_cts_all_waves_ddk.json \
+              | tee vk_cts_nightly_out/vk_cts_all_waves_ddk.log
+          fi
+
+      - name: Run stratified PanVK discovery sweep
+        if: ${{ inputs.run_discovery != false }}
+        run: |
+          if [ ! -f build/libpanthor_emu.so ] || \
+             [ ! -f third_party/prebuilts/vkcts/external/vulkancts/modules/vulkan/deqp-vk ]; then
+            echo "Prebuilt deqp-vk or PanVK ICD not present; skipping discovery sweep."
+            exit 0
+          fi
+          mkdir -p vk_cts_nightly_out
+          PER_SUB="${{ inputs.per_subsystem || '140' }}"
+          WORKERS="${{ inputs.workers || '4' }}"
+          BATCH_TO="${{ inputs.batch_timeout || '90' }}"
+          python3 tools/run_vk_cts_discovery.py \
+            --per-subsystem "${PER_SUB}" \
+            --batch-size 20 \
+            --workers "${WORKERS}" \
+            --batch-timeout "${BATCH_TO}" \
+            --host-icd /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+            --out-json vk_cts_nightly_out/discovery_sweep.json \
+            --out-md vk_cts_nightly_out/discovery_sweep.md \
+            | tee vk_cts_nightly_out/discovery_sweep.log
+
+      - name: Publish summary to GitHub Step Summary
+        if: always()
+        run: |
+          {
+            echo "## VK-CTS Nightly / Discovery Run Summary"
+            if [ -f vk_cts_nightly_out/vk_cts_all_waves_panvk.log ]; then
+              echo "### Curated 236-Case PanVK Strict VK-CTS"
+              tail -n 10 vk_cts_nightly_out/vk_cts_all_waves_panvk.log
+            fi
+            if [ -f vk_cts_nightly_out/vk_cts_all_waves_ddk.log ]; then
+              echo "### Curated 236-Case ARM DDK r54p3 Strict VK-CTS"
+              tail -n 10 vk_cts_nightly_out/vk_cts_all_waves_ddk.log
+            fi
+            if [ -f vk_cts_nightly_out/discovery_sweep.md ]; then
+              echo ""
+              cat vk_cts_nightly_out/discovery_sweep.md
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload VK-CTS and discovery triage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: panthor-vk-cts-nightly
+          path: vk_cts_nightly_out/
+          retention-days: 30

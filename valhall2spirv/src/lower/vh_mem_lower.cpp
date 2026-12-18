@@ -3153,11 +3153,13 @@ bool VhMemLower::lower_insn(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_ind
                 if (rule.op == VH_LOP_LEA_ATTR) return lower_lea_tex_bda(ctx, insn, (rule.op_flags & 1u) != 0u, true);
                 if (rule.op == VH_LOP_LD_ATTR) return lower_ld_tex_bda(ctx, insn, (rule.op_flags & 1u) != 0u, pc_index, true);
             }
-            if (is_compute_stage_ && bda_table_buf_.valid()) {
+            if ((is_compute_stage_ || allow_bda_tex_) && bda_table_buf_.valid()) {
                 if (rule.op == VH_LOP_LEA_TEX) return lower_lea_tex_bda(ctx, insn, (rule.op_flags & 1u) != 0u, false);
                 if (rule.op == VH_LOP_LD_TEX) return lower_ld_tex_bda(ctx, insn, (rule.op_flags & 1u) != 0u, pc_index, false);
-                if (rule.op == VH_LOP_ST_CVT) return lower_st_cvt_bda(ctx, insn, pc_index);
-                if (rule.op == VH_LOP_LD_CVT) return lower_ld_cvt_bda(ctx, insn, pc_index);
+                if (is_compute_stage_) {
+                    if (rule.op == VH_LOP_ST_CVT) return lower_st_cvt_bda(ctx, insn, pc_index);
+                    if (rule.op == VH_LOP_LD_CVT) return lower_ld_cvt_bda(ctx, insn, pc_index);
+                }
             }
             if (rule.op == VH_LOP_LOAD) return lower_load(ctx, insn, rule, pc_index);
             if (rule.op == VH_LOP_STORE) return lower_store(ctx, insn, rule, pc_index);

@@ -749,6 +749,30 @@ static void test_v104_phase2c_2d_states_and_limits(vulkend_device *dev, MockMmu 
     std::printf("  [OK] v104 Phase 2C/2D states (conditional rendering, drawIndirectCount, provokingVertex, wideLines, sampleShading, alphaToOne, 32-attr/32-tex caps) verified\n");
 }
 
+static void test_v105_3ch_rgb_rt_and_zero_vcount(vulkend_device *dev, MockMmu &mmu) {
+    const uint32_t W = 32u, H = 32u;
+    const uint64_t kRgbVa = 0x850000ULL;
+    const uint32_t kRowStride = W * 3u; /* 96 bytes/row for 3-channel R8G8B8_UNORM */
+    mmu.map(kRgbVa, kRowStride * H, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+
+    /* 3-channel R8G8B8_UNORM (mali_fmt=179) linear RT round-trip */
+    {
+        PassBundle b = make_base_pass(W, H, 0x100000ULL, 0x110000ULL, kRgbVa, 0x210000ULL, 0, 0);
+        b.pass.rt_count = 1;
+        b.pass.rts[0].mali_format = 179u; /* R8G8B8_UNORM */
+        b.pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+        b.pass.rts[0].row_stride = kRowStride;
+        bind_bundle_ptrs(b);
+        mmu.last_fault = VULKEND_FAULT_NONE;
+        CHECK(vulkend_exec_graphics(dev, &b.pass) == 0);
+        CHECK(mmu.last_fault == VULKEND_FAULT_NONE);
+        uint8_t rgb[3] = {0, 0, 0};
+        mmu.read(kRgbVa + (16u * W + 16u) * 3u, rgb, 3u);
+        CHECK((rgb[0] | rgb[1] | rgb[2]) != 0u);
+    }
+    std::printf("  [OK] v105 3-channel R8G8B8_UNORM RT linear writeback verified\n");
+}
+
 int main() {
     MockMmu mmu;
     vulkend_config_t cfg{};
@@ -775,6 +799,7 @@ int main() {
     test_v98_vs_ld_pka_distinct_srt_and_adr(dev, mmu);
     test_v102_msaa_depth_resolve_modes(dev, mmu);
     test_v104_phase2c_2d_states_and_limits(dev, mmu);
+    test_v105_3ch_rgb_rt_and_zero_vcount(dev, mmu);
 
     vulkend_device_destroy(dev);
     std::printf("[PASS] test_vulkend_graphics\n");

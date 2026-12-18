@@ -436,6 +436,8 @@ bool VulkanRuntime::create_device() {
     bool ext_non_seamless_cube_map = false;
     bool ext_provoking_vertex = false;
     bool ext_stencil_export = false;
+    bool ext_shader_atomic_float = false;
+    bool ext_shader_clock = false;
     if (vk_.enum_dev_exts) {
         uint32_t ext_count = 0;
         if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -458,6 +460,10 @@ bool VulkanRuntime::create_device() {
                         ext_provoking_vertex = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) == 0) {
                         ext_stencil_export = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) == 0) {
+                        ext_shader_atomic_float = true;
+                    } else if (std::strcmp(e.extensionName, VK_KHR_SHADER_CLOCK_EXTENSION_NAME) == 0) {
+                        ext_shader_clock = true;
                     }
                 }
             }
@@ -493,6 +499,8 @@ bool VulkanRuntime::create_device() {
     if (ext_non_seamless_cube_map) enabled_exts.push_back(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME);
     if (ext_provoking_vertex) enabled_exts.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
     if (ext_stencil_export) enabled_exts.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+    if (ext_shader_atomic_float) enabled_exts.push_back(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+    if (ext_shader_clock) enabled_exts.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
 
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT u8_feat{};
     u8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
@@ -525,14 +533,31 @@ bool VulkanRuntime::create_device() {
 
     VkPhysicalDeviceShaderFloat16Int8Features avail_f16i8{};
     avail_f16i8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT avail_af{};
+    avail_af.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+    VkPhysicalDeviceShaderClockFeaturesKHR avail_clk{};
+    avail_clk.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR;
     bool queried_f16i8 = false;
     if (vk_.get_phys_feats2) {
         VkPhysicalDeviceFeatures2 feats2{};
         feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         feats2.pNext = &avail_f16i8;
+        void **q_tail = &avail_f16i8.pNext;
+        if (ext_shader_atomic_float) {
+            *q_tail = &avail_af;
+            q_tail = &avail_af.pNext;
+        }
+        if (ext_shader_clock) {
+            *q_tail = &avail_clk;
+            q_tail = &avail_clk.pNext;
+        }
         vk_.get_phys_feats2(phys_dev_, &feats2);
         queried_f16i8 = true;
     }
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af_feat = avail_af;
+    af_feat.pNext = nullptr;
+    VkPhysicalDeviceShaderClockFeaturesKHR clk_feat = avail_clk;
+    clk_feat.pNext = nullptr;
 
     VkPhysicalDeviceShaderFloat16Int8Features f16i8_feat{};
     f16i8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
@@ -566,6 +591,16 @@ bool VulkanRuntime::create_device() {
     if (ext_non_seamless_cube_map) {
         *tail_pnext = &nscm_feat;
         tail_pnext = &nscm_feat.pNext;
+    }
+    if (ext_shader_atomic_float && queried_f16i8) {
+        *tail_pnext = &af_feat;
+        tail_pnext = &af_feat.pNext;
+        has_shader_atomic_float_ = true;
+    }
+    if (ext_shader_clock && queried_f16i8) {
+        *tail_pnext = &clk_feat;
+        tail_pnext = &clk_feat.pNext;
+        has_shader_clock_ = true;
     }
     if (ext_provoking_vertex) {
         *tail_pnext = &pv_feat;

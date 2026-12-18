@@ -1658,6 +1658,42 @@ int main() {
         std::printf("[PASS] v98 WS1/WS2 split IDVS LD_PKA (VS=16448, Vary=16512) + ADR program_counter (0xFE/0xFF) verified\n");
     }
 
+    {
+        /* v105: Fragment stage LEA_TEX_IMM + LD_TEX_IMM lowered via BDA directory when frag_use_bda_tex=true. */
+        const uint64_t frag_code[] = {
+            0x0067842600143f41ULL, /* LEA_TEX_IMM r4..r6, tbl=4, idx=1 */
+            0x0866802836044743ULL, /* LD_TEX_IMM  r0..r3, tbl=4, idx=0 */
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = v2s::VhShaderStage::Fragment;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.frag_use_bda_tex = true;
+        opts.validate_spirv = true;
+
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        auto st = v2s::vh_translate_shader_cfg(frag_code, 2u, opts, spv, nullptr, &diag);
+        if (st != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "v105 fragment BDA LEA_TEX/LD_TEX fail: %s\n", diag.message.c_str());
+        }
+        CHECK(st == v2s::VhCfgStatus::Ok);
+        CHECK(!spv.empty());
+        bool has_u2ptr = false;
+        for (size_t pos = 5; pos < spv.size(); ) {
+            uint32_t wc = spv[pos] >> 16;
+            uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+            if (wc == 0 || pos + wc > spv.size()) break;
+            if (op == static_cast<uint16_t>(v2s::spv::Op::OpConvertUToPtr)) {
+                has_u2ptr = true;
+                break;
+            }
+            pos += wc;
+        }
+        CHECK(has_u2ptr);
+        std::printf("[PASS] v105 Fragment BDA LEA_TEX_IMM + LD_TEX_IMM lowering + spirv-val verified\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

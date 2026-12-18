@@ -2051,6 +2051,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         stage_vs_tex_tables(vs_srt_tables);
         if (pass->vs_vary_srdt_va != pass->vs_srdt_va) stage_vs_tex_tables(vs_vary_srt_tables);
     }
+    std::vector<BatchedSsbo> gfx_indirect_ssbos;
     if (has_bda_ && pass->frag_use_bda_tex && !fs_srt_tables.empty()) {
         if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 2) {
             size_t nt = 0, ns = 0, nu = 0;
@@ -2126,8 +2127,19 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                     }
                     continue;
                 }
-                (void)stage_bda_pages_ro(pass->as_nr, td.plane_va,
-                                         static_cast<size_t>(td.surface_bytes), stats);
+                vulkend_page_info_t tpi{};
+                const bool tex_writable =
+                    vulkend_mem_probe_page(mem_, pass->as_nr, td.plane_va & ~0xFFFULL, &tpi) &&
+                    ((tpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u) &&
+                    td.surface_bytes <= (4ULL << 20);
+                if (tex_writable) {
+                    (void)stage_bda_pages_rw(pass->as_nr, td.plane_va,
+                                             static_cast<size_t>(td.surface_bytes),
+                                             &gfx_indirect_ssbos, stats);
+                } else {
+                    (void)stage_bda_pages_ro(pass->as_nr, td.plane_va,
+                                             static_cast<size_t>(td.surface_bytes), stats);
+                }
             }
         }
     }
@@ -2173,7 +2185,6 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     stage_fau_bda_ptrs(pass->fs_fau_words, fs_fau_n);
     stage_fau_bda_ptrs(pass->vs_fau_words, vs_fau_n);
     stage_fau_bda_ptrs(pass->vs_vary_fau_words, vs_vary_fau_n);
-    std::vector<BatchedSsbo> gfx_indirect_ssbos;
     if (has_bda_) {
         std::vector<ArenaAllocation> gfx_roots;
         gfx_roots.reserve(staged_fs_bufs.size());

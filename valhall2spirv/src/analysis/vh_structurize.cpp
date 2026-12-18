@@ -444,8 +444,11 @@ public:
                 continue;
             }
             if (mem_lower_ && mem_lower_->uses_bda() &&
-                ((mem_lower_->allow_bda_tex() && rule.dispatch == VH_LDISP_TEX &&
-                  (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
+                ((mem_lower_->allow_bda_tex() &&
+                  ((rule.dispatch == VH_LDISP_TEX &&
+                    (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
+                   (rule.dispatch == VH_LDISP_MEM &&
+                    (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX)))) ||
                  (mem_lower_->allow_bda_attr() && rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR)) ||
                  (mem_lower_->is_compute_stage() && rule.dispatch == VH_LDISP_MEM &&
@@ -968,8 +971,11 @@ public:
                 return true;
             }
             if (mem_lower_ && mem_lower_->uses_bda() &&
-                ((mem_lower_->allow_bda_tex() && rule.dispatch == VH_LDISP_TEX &&
-                  (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
+                ((mem_lower_->allow_bda_tex() &&
+                  ((rule.dispatch == VH_LDISP_TEX &&
+                    (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
+                   (rule.dispatch == VH_LDISP_MEM &&
+                    (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX)))) ||
                  (mem_lower_->allow_bda_attr() && rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR)) ||
                  (mem_lower_->is_compute_stage() && rule.dispatch == VH_LDISP_MEM &&

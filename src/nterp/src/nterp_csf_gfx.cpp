@@ -2601,6 +2601,13 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             draws = it->second;
         }
     }
+    /* Vulkan permits vkCmdDraw(0, ...) / vkCmdDraw(..., 0, ...) as no-op draws; drop them cleanly. */
+    draws.erase(std::remove_if(draws.begin(), draws.end(),
+                               [](const QueuedGfxDraw &qd) {
+                                   return !qd.is_fullscreen &&
+                                          (qd.vertex_count == 0u || qd.instance_count == 0u);
+                               }),
+                draws.end());
     if (draws.empty()) {
         out->has_draws = false;
         return false;
@@ -2830,9 +2837,18 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
              mali_fmt == 107u || mali_fmt == 108u || mali_fmt == 109u ||
              mali_fmt == 203u || mali_fmt == 204u || mali_fmt == 205u ||
              mali_fmt == 207u || mali_fmt == 239u);
+        /* 3-channel (RGB*) formats discard lane 3 (Alpha) on writeback, so (R,G,B,*) is identity. */
+        const bool is_3ch_fmt =
+            (mali_fmt == 64u  || mali_fmt == 83u  || mali_fmt == 89u  || mali_fmt == 90u  ||
+             mali_fmt == 91u  || mali_fmt == 92u  || mali_fmt == 115u || mali_fmt == 116u ||
+             mali_fmt == 117u || mali_fmt == 147u || mali_fmt == 148u || mali_fmt == 149u ||
+             mali_fmt == 179u || mali_fmt == 180u || mali_fmt == 181u || mali_fmt == 183u ||
+             mali_fmt == 211u || mali_fmt == 212u || mali_fmt == 213u || mali_fmt == 215u ||
+             mali_fmt == 226u || mali_fmt == 227u || mali_fmt == 247u);
         const bool narrow_ident_swizzle =
             (is_1ch_fmt && (swizzle & 0x7u) == 0u) ||
-            (is_2ch_fmt && (swizzle & 0x3Fu) == 0x08u);
+            (is_2ch_fmt && (swizzle & 0x3Fu) == 0x08u) ||
+            (is_3ch_fmt && (swizzle & 0x1FFu) == 0x088u);
         if (swizzle != 0u && swizzle != 0x688u && !bgra_swizzle_ok && !narrow_ident_swizzle) {
             return reject("rt_swizzle", mali_fmt, swizzle);
         }
@@ -3176,12 +3192,15 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 std::strncmp(nm, "ST_PKA", 6) == 0 ||
                 std::strncmp(nm, "LD_ATTR", 7) == 0 ||
                 std::strncmp(nm, "LEA_ATTR", 8) == 0 ||
-                std::strncmp(nm, "LD_TEX", 6) == 0 ||
-                std::strncmp(nm, "LEA_TEX", 7) == 0 ||
+                ((std::strncmp(nm, "LD_TEX", 6) == 0 || std::strncmp(nm, "LEA_TEX", 7) == 0) &&
+                 d.frag_srt_va == 0u) ||
                 std::strncmp(nm, "ST_TEX", 6) == 0 ||
                 std::strncmp(nm, "TEX_GATHER", 10) == 0 ||
                 (std::strncmp(nm, "LOAD", 4) == 0 && !frag_has_bda)) {
                 return reject(nm, i, 2);
+            }
+            if (std::strncmp(nm, "LD_TEX", 6) == 0 || std::strncmp(nm, "LEA_TEX", 7) == 0) {
+                frag_use_bda_tex = true;
             }
             if (std::strncmp(nm, "LD_VAR_BUF_IMM", 14) == 0) {
                 uint32_t boff = static_cast<uint32_t>((raw >> 8) & 0x7FFu);

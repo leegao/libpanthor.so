@@ -457,6 +457,8 @@ private:
     bool has_sample_rate_shading_ = false;
     bool has_wide_lines_ = false;
     bool has_alpha_to_one_ = false;
+    bool has_shader_atomic_float_ = false;
+    bool has_shader_clock_ = false;
     bool has_provoking_vertex_ = false;
     bool has_multiview_ = false;
     float max_sampler_anisotropy_ = 1.0f;
