@@ -48,7 +48,7 @@ struct PreparedVulkendGfxPass {
     std::vector<std::vector<uint8_t>> vs_codes;
     std::vector<std::vector<uint8_t>> vary_codes;
     std::vector<std::vector<uint8_t>> fs_codes;
-    std::vector<std::vector<uint8_t>> blend_codes;
+    std::vector<std::array<std::vector<uint8_t>, 8>> blend_codes;
     std::vector<std::array<uint32_t, 256>> vs_faus;
     std::vector<std::array<uint32_t, 256>> vs_vary_faus;
     std::vector<std::array<uint32_t, 256>> fs_faus;

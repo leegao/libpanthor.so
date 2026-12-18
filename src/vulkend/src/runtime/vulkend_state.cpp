@@ -1565,13 +1565,17 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     rs_ci.depthBiasConstantFactor = pass->ds.depth_bias_constant;
     rs_ci.depthBiasSlopeFactor = pass->ds.depth_bias_slope;
     rs_ci.depthBiasClamp = pass->ds.depth_bias_clamp;
-    rs_ci.lineWidth = 1.0f;
+    rs_ci.lineWidth = (pass->line_width > 0.0f) ? pass->line_width : 1.0f;
 
     VkSampleMask effective_sample_mask = pass->sample_mask ? pass->sample_mask : 0xFFFFFFFFu;
     VkPipelineMultisampleStateCreateInfo ms_ci{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms_ci.rasterizationSamples = samples;
     ms_ci.pSampleMask = &effective_sample_mask;
     ms_ci.alphaToCoverageEnable = pass->alpha_to_coverage ? VK_TRUE : VK_FALSE;
+    ms_ci.sampleShadingEnable = pass->sample_shading_enable ? VK_TRUE : VK_FALSE;
+    ms_ci.minSampleShading = pass->sample_shading_enable
+                                 ? (pass->min_sample_shading > 0.0f ? pass->min_sample_shading : 1.0f)
+                                 : 0.0f;
 
     VkPipelineDepthStencilStateCreateInfo ds_ci{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds_ci.depthTestEnable = (pass->ds.enabled && pass->ds.depth_test_enable) ? VK_TRUE : VK_FALSE;
@@ -1607,6 +1611,8 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
     VkPipelineColorBlendStateCreateInfo cb_ci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb_ci.logicOpEnable = pass->logic_op_enable ? VK_TRUE : VK_FALSE;
+    cb_ci.logicOp = pass->logic_op;
     cb_ci.attachmentCount = pass->rt_count;
     cb_ci.pAttachments = cb_atts;
     std::memcpy(cb_ci.blendConstants, pass->blend_constants, sizeof(cb_ci.blendConstants));
@@ -1708,6 +1714,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     vs_req.idvs_meta_fau_offset_words = pass->idvs_screen_space_pos ? (2u * VULKEND_MAX_STAGE_FAU_WORDS) : 0u;
     vs_req.idvs_frag_var_f16_mask = pass->idvs_frag_var_f16_mask;
     vs_req.vs_use_bda_attr = pass->vs_use_bda_attr;
+    vs_req.frag_use_bda_tex = pass->vs_use_bda_tex;
     vs_req.descriptor_layout = vulkend_default_descriptor_layout();
     uint8_t frag_rt_uint_mask = 0u;
     for (uint32_t i = 0; i < pass->rt_count && i < 8u; ++i) {
@@ -1731,9 +1738,17 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         pass->idvs_screen_space_pos ? 1u : 0u,
         pass->ds.depth_clamp_enable ? 1u : 0u,
         pass->idvs_frag_var_f16_mask,
-        static_cast<uint32_t>(frag_rt_uint_mask) | (pass->frag_use_bda_tex ? 0x100u : 0u) | (pass->vs_use_bda_attr ? 0x200u : 0u),
+        static_cast<uint32_t>(frag_rt_uint_mask) | (pass->frag_use_bda_tex ? 0x100u : 0u) | (pass->vs_use_bda_attr ? 0x200u : 0u) | (pass->vs_use_bda_tex ? 0x400u : 0u),
     };
+    uint32_t ff2c_meta[4] = {
+        (pass->logic_op_enable ? 1u : 0u) | (static_cast<uint32_t>(pass->logic_op) << 1),
+        (pass->sample_shading_enable ? 1u : 0u) | (pass->provoking_vertex_last ? 2u : 0u),
+        0u, 0u,
+    };
+    std::memcpy(&ff2c_meta[2], &pass->line_width, sizeof(float));
+    std::memcpy(&ff2c_meta[3], &pass->min_sample_shading, sizeof(float));
     state_hash = fnv1a_mix(state_hash, idvs_hash_meta, sizeof(idvs_hash_meta));
+    state_hash = fnv1a_mix(state_hash, ff2c_meta, sizeof(ff2c_meta));
 
     vulkend_shader_request_t fs_req{};
     fs_req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
@@ -1768,7 +1783,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
     /* Allocate open-addressed BDA hash table + per-stage SRT dirs (and optional Tex/Samp dirs). */
     const size_t kGfxBdaTableBytes =
-        ((pass->frag_use_bda_tex || pass->vs_use_bda_attr) ? VULKEND_BDA_TOTAL_SLOTS : VULKEND_BDA_BASE_SLOTS) *
+        ((pass->frag_use_bda_tex || pass->vs_use_bda_attr || pass->vs_use_bda_tex) ? VULKEND_BDA_TOTAL_SLOTS : VULKEND_BDA_BASE_SLOTS) *
         sizeof(vulkend_bda_hash_slot_t);
     ArenaAllocation gfx_bda_radix{};
     if (!arena_alloc(kGfxBdaTableBytes, 64u, &gfx_bda_radix, stats)) {
@@ -1975,6 +1990,27 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             }
         }
     }
+    if (has_bda_ && pass->vs_use_bda_tex) {
+        auto stage_vs_tex_tables = [&](const auto &tbls) {
+            for (const auto &tbl : tbls) {
+                for (const auto &td : tbl.textures) {
+                    if (td.is_attr || td.plane_va == 0 || td.surface_bytes == 0) continue;
+                    ArenaAllocation talloc{};
+                    if (!arena_alloc(static_cast<size_t>(td.surface_bytes), 64u, &talloc, stats)) continue;
+                    if (!vulkend_mem_read(mem_, pass->as_nr, td.plane_va, talloc.cpu_ptr,
+                                          static_cast<size_t>(td.surface_bytes),
+                                          VULKEND_ACCESS_READ).ok) continue;
+                    if (talloc.bda != 0) {
+                        vulkend_mem_bda_register(mem_, pass->as_nr, td.plane_va,
+                                                 static_cast<size_t>(td.surface_bytes),
+                                                 talloc.bda, VULKEND_ACCESS_READ);
+                    }
+                }
+            }
+        };
+        stage_vs_tex_tables(vs_srt_tables);
+        if (pass->vs_vary_srdt_va != pass->vs_srdt_va) stage_vs_tex_tables(vs_vary_srt_tables);
+    }
     if (has_bda_ && pass->frag_use_bda_tex && !fs_srt_tables.empty()) {
         if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 2) {
             size_t nt = 0, ns = 0, nu = 0;
@@ -2099,8 +2135,9 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     stage_fau_bda_ptrs(pass->vs_vary_fau_words, vs_vary_fau_n);
 
     auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr);
+    if (fault_fb_alloc.cpu_ptr) static_cast<uint32_t *>(fault_fb_alloc.cpu_ptr)[6] = 1u;
     uint32_t gfx_bda_overflow = 0u;
-    vulkend_mem_bda_fill_hash_table_ex(mem_, pass->as_nr, bda_slots, VULKEND_BDA_HASH_SLOTS, &gfx_bda_overflow);
+    (void)fill_bda_radix_table(pass->as_nr, bda_slots, stats, &gfx_bda_overflow);
     if (gfx_bda_overflow > 0u) {
         vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
                                   VULKEND_FAULT_DATA_INVALID,
@@ -2114,12 +2151,22 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                        !fs_srt_tables.empty() ? fs_srt_tables : effective_vs_srt);
     fill_srt_directory(bda_slots + VULKEND_VS_SRT_DIR_OFFSET, effective_vs_srt);
     fill_srt_directory(bda_slots + VULKEND_VARY_SRT_DIR_OFFSET, effective_vary_srt);
-    if (pass->frag_use_bda_tex || pass->vs_use_bda_attr) {
+    if (pass->frag_use_bda_tex || pass->vs_use_bda_attr || pass->vs_use_bda_tex) {
         std::memset(bda_slots + VULKEND_TEX_DIR_OFFSET, 0,
                     (VULKEND_TEX_DIR_SLOTS + VULKEND_SAMP_DIR_SLOTS) * sizeof(vulkend_bda_hash_slot_t));
         if (pass->frag_use_bda_tex && !fs_srt_tables.empty()) {
             vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, fs_srt_tables, 0u, false, false);
             vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, fs_srt_tables);
+        }
+        if (pass->vs_use_bda_tex) {
+            if (!effective_vs_srt.empty()) {
+                vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, effective_vs_srt, 0u, false, false);
+                vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, effective_vs_srt);
+            }
+            if (!effective_vary_srt.empty() && pass->vs_vary_srdt_va != pass->vs_srdt_va) {
+                vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, effective_vary_srt, 0u, false, false);
+                vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, effective_vary_srt);
+            }
         }
         if (pass->vs_use_bda_attr) {
             if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 3) {

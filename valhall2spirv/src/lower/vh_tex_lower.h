@@ -55,8 +55,8 @@ bool vh_is_supported_tex(const VhInsn &insn) noexcept;
  */
 class VhTexLower {
 public:
-    static constexpr uint32_t kMaxTextures = 16u;
-    static constexpr uint32_t kMaxSamplers = 16u;
+    static constexpr uint32_t kMaxTextures = 32u;
+    static constexpr uint32_t kMaxSamplers = 32u;
     static constexpr uint32_t kMaxStorageImages = 8u;
 
     /** Optional callback supplied by VhGfxLower to fetch a varying `vec4` for fused VAR_TEX*. */

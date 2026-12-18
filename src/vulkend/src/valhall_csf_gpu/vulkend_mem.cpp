@@ -438,6 +438,116 @@ uint64_t vulkend_mem_bda_lookup_hash_table(const vulkend_bda_hash_slot_t *slots,
     return 0ULL;
 }
 
+uint32_t vulkend_mem_bda_fill_radix_l1(struct vulkend_mem *mem,
+                                       uint32_t as_nr,
+                                       vulkend_bda_hash_slot_t *l1_slots,
+                                       uint32_t l1_slot_count,
+                                       vulkend_bda_l2_alloc_fn_t alloc_l2_cb,
+                                       void *alloc_l2_user,
+                                       uint32_t *out_l2_tables,
+                                       uint32_t *out_overflowed) {
+    if (out_l2_tables) *out_l2_tables = 0u;
+    if (out_overflowed) *out_overflowed = 0u;
+    if (!l1_slots || l1_slot_count == 0u || (l1_slot_count & (l1_slot_count - 1u)) != 0u || !alloc_l2_cb) {
+        return 0u;
+    }
+    std::memset(l1_slots, 0, static_cast<size_t>(l1_slot_count) * sizeof(vulkend_bda_hash_slot_t));
+    if (!mem) return 0u;
+
+    auto as_it = mem->bda_radix.find(as_nr);
+    if (as_it == mem->bda_radix.end()) return 0u;
+
+    uint32_t total_pages = 0u;
+    uint32_t l2_tables = 0u;
+    uint32_t overflowed = 0u;
+    const uint32_t mask = l1_slot_count - 1u;
+
+    for (const auto &l1_kv : as_it->second.l1) {
+        /* Count valid leaves in this 4 MiB chunk before allocating an 8 KiB L2 table. */
+        uint32_t valid_in_chunk = 0u;
+        for (const auto &l2_kv : l1_kv.second.leaves) {
+            if (l2_kv.second.valid && l2_kv.second.host_bda != 0ULL) ++valid_in_chunk;
+        }
+        if (valid_in_chunk == 0u) continue;
+
+        void *l2_cpu = nullptr;
+        uint64_t l2_bda = 0ULL;
+        if (!alloc_l2_cb(alloc_l2_user, VULKEND_BDA_RADIX_L2_BYTES, &l2_cpu, &l2_bda) ||
+            !l2_cpu || l2_bda == 0ULL || (l2_bda & VULKEND_BDA_RADIX_L1_PTR_BIT) != 0ULL) {
+            overflowed += valid_in_chunk;
+            continue;
+        }
+        std::memset(l2_cpu, 0, VULKEND_BDA_RADIX_L2_BYTES);
+        auto *l2_arr = static_cast<uint64_t *>(l2_cpu);
+        for (const auto &l2_kv : l1_kv.second.leaves) {
+            const vulkend_bda_radix_entry_t &e = l2_kv.second;
+            if (!e.valid || e.host_bda == 0ULL) continue;
+            const uint32_t leaf_idx = static_cast<uint32_t>(e.guest_vpn & VULKEND_BDA_RADIX_L2_MASK);
+            l2_arr[leaf_idx] = e.host_bda;
+        }
+
+        const uint64_t l1_chunk = l1_kv.first & 0x0000000003FFFFFFULL;
+        const uint64_t l1_key = l1_chunk | VULKEND_BDA_RADIX_L1_TAG_BIT;
+        const uint32_t base = bda_hash_slot_index(l1_key, l1_slot_count);
+        bool placed = false;
+        for (uint32_t probe = 0u; probe < l1_slot_count; ++probe) {
+            vulkend_bda_hash_slot_t &dst = l1_slots[(base + probe) & mask];
+            if (dst.host_bda == 0ULL || dst.guest_vpn == l1_key) {
+                dst.guest_vpn = l1_key;
+                dst.host_bda = l2_bda | VULKEND_BDA_RADIX_L1_PTR_BIT;
+                placed = true;
+                break;
+            }
+        }
+        if (placed) {
+            total_pages += valid_in_chunk;
+            ++l2_tables;
+        } else {
+            overflowed += valid_in_chunk;
+        }
+    }
+
+    if (out_l2_tables) *out_l2_tables = l2_tables;
+    if (out_overflowed) *out_overflowed = overflowed;
+    if (overflowed > 0u) {
+        std::fprintf(stderr,
+                     "[EMU_FAIL_LOUD] [BDA_RADIX_OVERFLOW] as=%u dropped=%u l1_capacity=%u\n",
+                     as_nr, overflowed, l1_slot_count);
+    }
+    return total_pages;
+}
+
+uint64_t vulkend_mem_bda_lookup_radix_l1(const vulkend_bda_hash_slot_t *l1_slots,
+                                         uint32_t l1_slot_count,
+                                         vulkend_bda_l2_resolve_fn_t resolve_l2_cb,
+                                         void *resolve_l2_user,
+                                         uint64_t guest_va) {
+    if (!l1_slots || l1_slot_count == 0u || (l1_slot_count & (l1_slot_count - 1u)) != 0u) return 0ULL;
+    const uint64_t vpn = (guest_va & 0x0000FFFFFFFFFFFFULL) >> 12;
+    const uint64_t off = guest_va & 0xFFFULL;
+    const uint32_t mask = l1_slot_count - 1u;
+
+    /* 2-level radix L1 chunk lookup first. */
+    if (resolve_l2_cb) {
+        const uint64_t l1_key = (vpn >> VULKEND_BDA_RADIX_L2_BITS) | VULKEND_BDA_RADIX_L1_TAG_BIT;
+        const uint32_t base = bda_hash_slot_index(l1_key, l1_slot_count);
+        for (uint32_t probe = 0u; probe < l1_slot_count; ++probe) {
+            const vulkend_bda_hash_slot_t &s = l1_slots[(base + probe) & mask];
+            if (s.host_bda == 0ULL) break;
+            if (s.guest_vpn == l1_key && (s.host_bda & VULKEND_BDA_RADIX_L1_PTR_BIT) != 0ULL) {
+                const uint64_t l2_bda = s.host_bda & ~VULKEND_BDA_RADIX_L1_PTR_BIT;
+                const uint64_t *l2_arr = resolve_l2_cb(resolve_l2_user, l2_bda);
+                if (!l2_arr) return 0ULL;
+                const uint64_t leaf_bda = l2_arr[vpn & VULKEND_BDA_RADIX_L2_MASK];
+                return leaf_bda ? (leaf_bda + off) : 0ULL;
+            }
+        }
+    }
+
+    /* Backward-compatible 1-level direct VPN fallback. */
+    return vulkend_mem_bda_lookup_hash_table(l1_slots, l1_slot_count, guest_va);
+}
+
 
 bool vulkend_mem_try_contiguous_host_ptr(struct vulkend_mem *mem,
                                          uint32_t as_nr,

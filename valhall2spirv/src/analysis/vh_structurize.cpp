@@ -1565,6 +1565,7 @@ bool emit_cfg_function_body(SpvModule &mod,
         regs.set_builtin_preload(59u, mod.const_u32(0u));
         regs.set_builtin_preload(60u, vi);
         regs.set_builtin_preload(61u, ii);
+        regs.set_builtin_preload(62u, vi);
     } else if (preload_mode == PreloadMode::BlendChained && gfx_lower) {
         const auto rt0 = gfx_lower->load_rt0_u32x4();
         for (uint32_t c = 0u; c < 4u; ++c) {
@@ -1845,6 +1846,12 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             opts.idvs_depth_clamp_enable, opts.idvs_meta_fau_offset_words,
             opts.idvs_frag_var_f16_mask, in_buf, t_ptr_ssbo_u32, opts.frag_rt_uint_mask);
         gfx_lower->declare_stage_interface(iface);
+        if (mem_lower) {
+            VhGfxLower *gl_ptr = gfx_lower.get();
+            mem_lower->set_var_in_loader([gl_ptr](uint32_t loc) {
+                return gl_ptr->load_varying_vec4(loc);
+            });
+        }
         if (tex_lower && (opts.stage == VhShaderStage::Fragment ||
                           opts.stage == VhShaderStage::Blend)) {
             VhGfxLower *gfx_raw = gfx_lower.get();

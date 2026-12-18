@@ -173,6 +173,15 @@ void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr);
 #define VULKEND_BDA_TOTAL_SLOTS (VULKEND_BDA_BASE_SLOTS + VULKEND_TEX_DIR_SLOTS + VULKEND_SAMP_DIR_SLOTS)
 #define VULKEND_BDA_HASH_MULT  0x9E3779B97F4A7C15ULL
 
+/* 2-level GPU radix page table constants (L1 chunk directory -> 8 KiB L2 leaf pages).
+ * Each L2 leaf covers 1,024 x 4 KiB pages = 4 MiB, so 16,384 L1 slots span up to 64 GiB. */
+#define VULKEND_BDA_RADIX_L2_BITS     10U
+#define VULKEND_BDA_RADIX_L2_ENTRIES  (1U << VULKEND_BDA_RADIX_L2_BITS)
+#define VULKEND_BDA_RADIX_L2_MASK     (VULKEND_BDA_RADIX_L2_ENTRIES - 1U)
+#define VULKEND_BDA_RADIX_L2_BYTES    (VULKEND_BDA_RADIX_L2_ENTRIES * sizeof(uint64_t))
+#define VULKEND_BDA_RADIX_L1_TAG_BIT  (1ULL << 63)
+#define VULKEND_BDA_RADIX_L1_PTR_BIT  1ULL
+
 typedef struct vulkend_bda_hash_slot {
     uint64_t guest_vpn;  /* 36-bit VPN: (guest_va & 0x0000FFFFFFFFFFFFULL) >> 12 */
     uint64_t host_bda;   /* 4 KiB-aligned Host VkDeviceAddress (0 = empty) */
@@ -205,6 +214,39 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
 uint64_t vulkend_mem_bda_lookup_hash_table(const vulkend_bda_hash_slot_t *slots,
                                            uint32_t slot_count,
                                            uint64_t guest_va);
+
+/** Allocator callback for 8 KiB GPU-resident L2 radix leaf tables. */
+typedef bool (*vulkend_bda_l2_alloc_fn_t)(void *user,
+                                          size_t bytes,
+                                          void **out_cpu_ptr,
+                                          uint64_t *out_host_bda);
+
+/** Reader callback mapping an L2 leaf host_bda back to a host uint64_t[1024] pointer (for CPU verification). */
+typedef const uint64_t *(*vulkend_bda_l2_resolve_fn_t)(void *user, uint64_t l2_host_bda);
+
+/**
+ * Populates a 2-level GPU radix page table: L1 chunk entries `(vpn >> 10) | (1<<63)`
+ * in `l1_slots` pointing to 8 KiB L2 leaf arrays allocated via `alloc_l2_cb`.
+ * Supports up to `l1_slot_count * 4 MiB` (64 GiB for 16,384 slots) of scattered guest pages.
+ * Returns total 4 KiB pages inserted.
+ */
+uint32_t vulkend_mem_bda_fill_radix_l1(struct vulkend_mem *mem,
+                                       uint32_t as_nr,
+                                       vulkend_bda_hash_slot_t *l1_slots,
+                                       uint32_t l1_slot_count,
+                                       vulkend_bda_l2_alloc_fn_t alloc_l2_cb,
+                                       void *alloc_l2_user,
+                                       uint32_t *out_l2_tables,
+                                       uint32_t *out_overflowed);
+
+/**
+ * CPU reference lookup matching the GPU 2-level radix + 1-level fallback %fn_bda_translate.
+ */
+uint64_t vulkend_mem_bda_lookup_radix_l1(const vulkend_bda_hash_slot_t *l1_slots,
+                                         uint32_t l1_slot_count,
+                                         vulkend_bda_l2_resolve_fn_t resolve_l2_cb,
+                                         void *resolve_l2_user,
+                                         uint64_t guest_va);
 void vulkend_mem_invalidate_tlb(struct vulkend_mem *mem);
 
 /**

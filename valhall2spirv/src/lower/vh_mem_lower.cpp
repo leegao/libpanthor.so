@@ -403,7 +403,7 @@ void VhMemLower::emit_bda_translate_helper() {
     const SpvTypeId t_ptr_fn_u32 = mod_.type_pointer(spv::StorageClass::Function, t_u32_);
     const SpvTypeId t_ptr_fn_u64 = mod_.type_pointer(spv::StorageClass::Function, t_u64_);
 
-    fn_bda_translate_ = mod_.emit_function(t_u64_, spv::FunctionControlMask::None, t_fn.as_id());
+    fn_bda_translate_ = mod_.emit_function(t_u64_, spv::FunctionControlMask::DontInline, t_fn.as_id());
     const SpvId p_guest_va = mod_.emit_function_parameter(t_u64_);
     const SpvId p_fault_pc = mod_.emit_function_parameter(t_u32_);
     const SpvId p_fault_access = mod_.emit_function_parameter(t_u32_);
@@ -441,7 +441,18 @@ void VhMemLower::emit_bda_translate_helper() {
     const SpvId masked_va = mod_.emit_bitwise_and(t_u64_, p_guest_va, c_va_mask);
     const SpvId vpn = mod_.emit_shift_right_logical(t_u64_, masked_va, c_12_u64);
     const SpvId page_off = mod_.emit_bitwise_and(t_u64_, masked_va, c_off_mask);
-    const SpvId prod = mod_.emit_i_mul(t_u64_, vpn, c_mult);
+
+    // Word 6 of Fault Feedback SSBO selects 2-level GPU radix mode (1) vs legacy 1-level mode (0).
+    const SpvId c6_u32 = mod_.const_u32(6u);
+    const SpvId fb6_idxs[2] = {c0_u32, c6_u32};
+    const SpvId mode_word = mod_.emit_load(
+        t_u32_, mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb6_idxs));
+    const SpvId is_radix = mod_.emit_i_not_equal(t_bool_, mode_word, c0_u32);
+    const SpvId l1_chunk = mod_.emit_shift_right_logical(t_u64_, vpn, mod_.const_u64(10ULL));
+    const SpvId l1_key = mod_.emit_bitwise_or(t_u64_, l1_chunk, mod_.const_u64(1ULL << 63));
+    const SpvId lookup_key = mod_.emit_select(t_u64_, is_radix, l1_key, vpn);
+
+    const SpvId prod = mod_.emit_i_mul(t_u64_, lookup_key, c_mult);
     const SpvId hash_u64 = mod_.emit_shift_right_logical(t_u64_, prod, c_shift_u64);
     const SpvId start_slot = mod_.emit_bitwise_and(t_u32_, mod_.emit_u_convert(t_u32_, hash_u64), c_mask);
 
@@ -456,14 +467,13 @@ void VhMemLower::emit_bda_translate_helper() {
 
     mod_.emit_branch(lbl_hdr.as_id());
 
-    // Loop header
+    // Single linear-probe loop over bda_table_buf_[0..16383]
     mod_.emit_label_id(lbl_hdr);
     const SpvId probe = mod_.emit_load(t_u32_, probe_var);
     const SpvId in_range = mod_.emit_u_less_than(t_bool_, probe, c_slots);
     mod_.emit_loop_merge(lbl_merge.as_id(), lbl_cont.as_id(), spv::LoopControlMask::None);
     mod_.emit_branch_conditional(in_range, lbl_body.as_id(), lbl_merge.as_id());
 
-    // Loop body: probe slot = (start_slot + probe) & 4095
     mod_.emit_label_id(lbl_body);
     const SpvId slot_idx = mod_.emit_bitwise_and(t_u32_, mod_.emit_i_add(t_u32_, start_slot, probe), c_mask);
     const SpvId bda_idxs[3] = {c0_u32, slot_idx, c1_u32};
@@ -478,14 +488,13 @@ void VhMemLower::emit_bda_translate_helper() {
     const SpvId vpn_idxs[3] = {c0_u32, slot_idx, c0_u32};
     const SpvId vpn_ptr = mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, vpn_idxs);
     const SpvId slot_vpn = mod_.emit_load(t_u64_, vpn_ptr);
-    const SpvId is_match = mod_.emit_i_equal(t_bool_, slot_vpn, vpn);
+    const SpvId is_match = mod_.emit_i_equal(t_bool_, slot_vpn, lookup_key);
 
     mod_.emit_selection_merge(lbl_after_match.as_id(), spv::SelectionControlMask::None);
     mod_.emit_branch_conditional(is_match, lbl_found.as_id(), lbl_after_match.as_id());
 
     mod_.emit_label_id(lbl_found);
-    const SpvId translated = mod_.emit_i_add(t_u64_, host_bda, page_off);
-    mod_.emit_store(res_var, translated);
+    mod_.emit_store(res_var, host_bda);
     mod_.emit_branch(lbl_merge.as_id());
 
     mod_.emit_label_id(lbl_after_match);
@@ -494,14 +503,44 @@ void VhMemLower::emit_bda_translate_helper() {
     mod_.emit_label_id(lbl_after_empty);
     mod_.emit_branch(lbl_cont.as_id());
 
-    // Continue block
     mod_.emit_label_id(lbl_cont);
     const SpvId next_probe = mod_.emit_i_add(t_u32_, probe, c1_u32);
     mod_.emit_store(probe_var, next_probe);
     mod_.emit_branch(lbl_hdr.as_id());
 
-    // Loop merge: check if unmapped (res == 0) and log fault into Set 0 Binding 15
+    // Resolve either L2 leaf pointer (bit 0 == 1) or direct 4 KiB page BDA (bit 0 == 0).
     mod_.emit_label_id(lbl_merge);
+    const SpvId raw_hit = mod_.emit_load(t_u64_, res_var);
+    const SpvId hit_nonzero = mod_.emit_i_not_equal(t_bool_, raw_hit, c0_u64);
+    const SpvId hit_is_l1 = mod_.emit_i_not_equal(
+        t_bool_, mod_.emit_bitwise_and(t_u64_, raw_hit, mod_.const_u64(1ULL)), c0_u64);
+
+    const SpvLabelId lbl_l2 = mod_.alloc_label_id();
+    const SpvLabelId lbl_direct = mod_.alloc_label_id();
+    const SpvLabelId lbl_resolved = mod_.alloc_label_id();
+    mod_.emit_selection_merge(lbl_resolved.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(hit_is_l1, lbl_l2.as_id(), lbl_direct.as_id());
+
+    mod_.emit_label_id(lbl_l2);
+    const SpvId l2_base = mod_.emit_bitwise_and(t_u64_, raw_hit, mod_.const_u64(~1ULL));
+    const SpvId l2_idx = mod_.emit_bitwise_and(t_u64_, vpn, mod_.const_u64(0x3FFULL));
+    const SpvId l2_entry_va = mod_.emit_i_add(
+        t_u64_, l2_base, mod_.emit_shift_left_logical(t_u64_, l2_idx, mod_.const_u64(3ULL)));
+    const uint32_t align8[1] = {8u};
+    const SpvId leaf_bda = mod_.emit_load(
+        t_u64_, mod_.emit_convert_u_to_ptr(t_ptr_psb_u64_, l2_entry_va),
+        spv::MemoryAccessMask::Aligned, align8);
+    const SpvId leaf_ok = mod_.emit_i_not_equal(t_bool_, leaf_bda, c0_u64);
+    const SpvId l2_res = mod_.emit_select(t_u64_, leaf_ok, mod_.emit_i_add(t_u64_, leaf_bda, page_off), c0_u64);
+    mod_.emit_store(res_var, l2_res);
+    mod_.emit_branch(lbl_resolved.as_id());
+
+    mod_.emit_label_id(lbl_direct);
+    const SpvId dir_res = mod_.emit_select(t_u64_, hit_nonzero, mod_.emit_i_add(t_u64_, raw_hit, page_off), c0_u64);
+    mod_.emit_store(res_var, dir_res);
+    mod_.emit_branch(lbl_resolved.as_id());
+
+    mod_.emit_label_id(lbl_resolved);
     const SpvId res = mod_.emit_load(t_u64_, res_var);
     const SpvId is_unmapped = mod_.emit_i_equal(t_bool_, res, c0_u64);
 
@@ -2810,15 +2849,25 @@ std::array<SpvId, 4> VhMemLower::emit_sample_texel_bda(const TexDirEntry &ent, S
                                                        SpvId z_u32, SpvId pc_bytes_u32,
                                                        SpvLabelId *out_end_lbl) {
     const SpvId c0 = mod_.const_u32(0u);
+    const SpvLabelId lbl_valid_desc = mod_.alloc_label_id();
+    const SpvLabelId lbl_mapped = mod_.alloc_label_id();
+    const SpvLabelId lbl_inner_unmapped = mod_.alloc_label_id();
+    const SpvLabelId lbl_inner_merge = mod_.alloc_label_id();
+    const SpvLabelId lbl_unmapped = mod_.alloc_label_id();
+    const SpvLabelId lbl_merge = mod_.alloc_label_id();
+
+    // Unbound sparse descriptor slots (plane_va == 0) return {0,0,0,0} without recording a
+    // strict-mode BDA translation fault. Non-zero unmapped/OOB addresses still trap normally.
+    mod_.emit_selection_merge(lbl_merge.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(ent.valid_va, lbl_valid_desc.as_id(), lbl_unmapped.as_id());
+
+    mod_.emit_label_id(lbl_valid_desc);
     const SpvId guest_va = emit_tex_addr_from_entry(ent, x_u32, y_u32, z_u32);
     const SpvId host_va = call_bda_translate_dyn(guest_va, pc_bytes_u32, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 
-    const SpvLabelId lbl_mapped = mod_.alloc_label_id();
-    const SpvLabelId lbl_unmapped = mod_.alloc_label_id();
-    const SpvLabelId lbl_merge = mod_.alloc_label_id();
-    mod_.emit_selection_merge(lbl_merge.as_id(), spv::SelectionControlMask::None);
-    mod_.emit_branch_conditional(is_mapped, lbl_mapped.as_id(), lbl_unmapped.as_id());
+    mod_.emit_selection_merge(lbl_inner_merge.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(is_mapped, lbl_mapped.as_id(), lbl_inner_unmapped.as_id());
 
     mod_.emit_label_id(lbl_mapped);
     SpvId words[4] = {c0, c0, c0, c0};
@@ -2912,6 +2961,17 @@ std::array<SpvId, 4> VhMemLower::emit_sample_texel_bda(const TexDirEntry &ent, S
         v = mod_.emit_select(t_u32_, is_uint16, u16_c, v);
         unpacked[c] = v;
     }
+    mod_.emit_branch(lbl_inner_merge.as_id());
+
+    mod_.emit_label_id(lbl_inner_unmapped);
+    mod_.emit_branch(lbl_inner_merge.as_id());
+
+    mod_.emit_label_id(lbl_inner_merge);
+    SpvId inner_vals[4] = {c0, c0, c0, c0};
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        const SpvPairIdId iops[2] = {{unpacked[c], lbl_w23_merge.as_id()}, {c0, lbl_inner_unmapped.as_id()}};
+        inner_vals[c] = mod_.emit_phi(t_u32_, iops);
+    }
     mod_.emit_branch(lbl_merge.as_id());
 
     mod_.emit_label_id(lbl_unmapped);
@@ -2920,7 +2980,7 @@ std::array<SpvId, 4> VhMemLower::emit_sample_texel_bda(const TexDirEntry &ent, S
     mod_.emit_label_id(lbl_merge);
     std::array<SpvId, 4> out_vals = {c0, c0, c0, c0};
     for (uint32_t c = 0u; c < 4u; ++c) {
-        const SpvPairIdId ops[2] = {{unpacked[c], lbl_w23_merge.as_id()}, {c0, lbl_unmapped.as_id()}};
+        const SpvPairIdId ops[2] = {{inner_vals[c], lbl_inner_merge.as_id()}, {c0, lbl_unmapped.as_id()}};
         out_vals[c] = mod_.emit_phi(t_u32_, ops);
     }
     if (out_end_lbl) *out_end_lbl = lbl_merge;
@@ -2963,15 +3023,39 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
         smp_idx_u32 = mod_.emit_bitwise_and(t_u32_, lo, mod_.const_u32(0x7FFu));
     }
 
-    const SpvId x_val = (sr_in < 64u) ? ctx.regs().read_gpr32(sr_in) : c0;
-    const SpvId y_val = (dim >= 1u && sr_in + 1u < 64u)
-                            ? ctx.regs().read_gpr32(static_cast<uint8_t>(sr_in + 1u))
-                            : c0;
+    SpvId x_val = c0;
+    SpvId y_val = c0;
     SpvId z_val = c0;
-    if (dim == 2u || array_en) {
-        const uint32_t z_reg = sr_in + ((dim == 0u) ? 1u : 2u);
-        if (z_reg < 64u) {
-            z_val = ctx.regs().read_gpr32(static_cast<uint8_t>(z_reg));
+    const bool is_var_tex = is_tex_single && (((insn.raw >> 52) & 0x1Fu) == 0x13u);
+    if (is_var_tex && var_in_loader_) {
+        const bool is_var_buf = (((insn.raw >> 48) & 8u) == 0u);
+        uint32_t loc = 0u;
+        if (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u) {
+            const uint32_t raw_off = static_cast<uint32_t>(insn.src[2] - 0xC0u);
+            loc = is_var_buf ? (((raw_off & 15u) != 0u) ? (16u + ((raw_off / 16u) & 15u))
+                                                        : ((raw_off / 16u) & 15u))
+                             : (raw_off & 0xFu);
+        }
+        const SpvId var_v4 = var_in_loader_(loc);
+        const SpvTypeId t_f32 = mod_.type_float(32u);
+        const uint32_t c0i[1] = {0u}, c1i[1] = {1u}, c2i[1] = {2u};
+        x_val = mod_.emit_bitcast(t_u32_, mod_.emit_composite_extract(t_f32, var_v4, c0i));
+        if (dim >= 1u) {
+            y_val = mod_.emit_bitcast(t_u32_, mod_.emit_composite_extract(t_f32, var_v4, c1i));
+        }
+        if (dim == 2u || array_en) {
+            z_val = mod_.emit_bitcast(t_u32_, mod_.emit_composite_extract(t_f32, var_v4, c2i));
+        }
+    } else {
+        x_val = (sr_in < 64u) ? ctx.regs().read_gpr32(sr_in) : c0;
+        y_val = (dim >= 1u && sr_in + 1u < 64u)
+                    ? ctx.regs().read_gpr32(static_cast<uint8_t>(sr_in + 1u))
+                    : c0;
+        if (dim == 2u || array_en) {
+            const uint32_t z_reg = sr_in + ((dim == 0u) ? 1u : 2u);
+            if (z_reg < 64u) {
+                z_val = ctx.regs().read_gpr32(static_cast<uint8_t>(z_reg));
+            }
         }
     }
 

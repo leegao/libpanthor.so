@@ -1033,6 +1033,134 @@ void test_4b_all_12_atomics_lockstep(LavapipeM4Runner &vk) {
     std::printf("[PASS] Workstream 4B: All 12 Valhall atomic specs (14 cases, i32+i64, Scope::Device+AcqRel, 0 diffs)\n");
 }
 
+
+void test_2a_radix_3hop_linked_list(LavapipeM4Runner &vk) {
+    /* Live GPU 2-level radix (fault_fb[6] = 1) 3-level linked-list pointer chasing across
+     * 4 scattered 4 MiB L2 chunks separated by >48 MiB each (>144 MiB guest VA span).
+     * Node layout (16 bytes): { uint64_t next_va; uint32_t payload; uint32_t pad; }
+     * FAU[0..1] = head_va (node0), FAU[2..3] = out_va. */
+    std::vector<uint64_t> prog = {
+        /* r2:r3 = head_va from FAU[0..1], r4:r5 = out_va from FAU[2..3] */
+        encode_vh_op(nterp::NTERP_OP_MOV_i32, 2u, 0x80u | 0u, 0u, 0u, 0u),
+        encode_vh_op(nterp::NTERP_OP_MOV_i32, 3u, 0x80u | 1u, 0u, 0u, 0u),
+        encode_vh_op(nterp::NTERP_OP_MOV_i32, 4u, 0x80u | 2u, 0u, 0u, 0u),
+        encode_vh_op(nterp::NTERP_OP_MOV_i32, 5u, 0x80u | 3u, 0u, 0u, 0u),
+        /* Hop 0: load node0.payload (+8) -> r10, node0.next_va (+0) -> r6:r7 */
+        encode_vh_op(nterp::NTERP_OP_LOAD_i32, 10u, 2u, 0u, 8u, 0u),
+        encode_vh_op(nterp::NTERP_OP_LOAD_i64, 6u, 2u, 0u, 0u, 0u),
+        /* Hop 1: load node1.payload (+8) -> r11, sum -> r10, node1.next_va -> r6:r7 */
+        encode_vh_op(nterp::NTERP_OP_LOAD_i32, 11u, 6u, 0u, 8u, 0u),
+        encode_vh_op(nterp::NTERP_OP_IADD_u32, 10u, 10u, 11u, 0u, 0u),
+        encode_vh_op(nterp::NTERP_OP_LOAD_i64, 6u, 6u, 0u, 0u, 0u),
+        /* Hop 2: load node2.payload (+8) -> r11, sum -> r10, node2.next_va -> r6:r7 */
+        encode_vh_op(nterp::NTERP_OP_LOAD_i32, 11u, 6u, 0u, 8u, 0u),
+        encode_vh_op(nterp::NTERP_OP_IADD_u32, 10u, 10u, 11u, 0u, 0u),
+        encode_vh_op(nterp::NTERP_OP_LOAD_i64, 6u, 6u, 0u, 0u, 0u),
+        /* Hop 3: load node3.payload (+8) -> r11, sum -> r10 */
+        encode_vh_op(nterp::NTERP_OP_LOAD_i32, 11u, 6u, 0u, 8u, 0u),
+        encode_vh_op(nterp::NTERP_OP_IADD_u32, 10u, 10u, 11u, 0u, 0u),
+        /* Store total sum to out_va */
+        encode_vh_op(nterp::NTERP_OP_STORE_i32, 10u, 4u, 0u, 0u, 15u),
+    };
+
+    v2s::VhCfgTranslateOptions opts{};
+    opts.gpu_arch = 11u;
+    opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+    opts.workgroup_size[0] = 1u;
+    std::vector<uint32_t> spv;
+    v2s::VhCfgTranslateStats stats{};
+    CHECK(v2s::vh_translate_compute_cfg(prog.data(), prog.size(), opts, spv, &stats) ==
+          v2s::VhCfgStatus::Ok);
+    CHECK(stats.uses_bda);
+    validate_spv_or_die(spv, "2A_radix_3hop_linked_list");
+
+    auto fau = vk.create_bda_buf(256u);
+    auto bda_tbl = vk.create_bda_buf(VULKEND_BDA_HASH_SLOTS * sizeof(vulkend_bda_hash_slot_t));
+    auto fault_fb = vk.create_bda_buf(64u);
+    LavapipeM4Runner::Buf ssbos[4] = {
+        vk.create_bda_buf(64u), vk.create_bda_buf(64u),
+        vk.create_bda_buf(64u), vk.create_bda_buf(64u),
+    };
+    auto wls = vk.create_bda_buf(64u);
+    auto tls = vk.create_bda_buf(64u);
+
+    /* Allocate 4 scattered node buffers + 1 output buffer, each on its own 4 MiB L2 chunk. */
+    const uint64_t node_vas[4] = {
+        0x0000510000000000ULL,
+        0x0000510030000000ULL,
+        0x0000510070000000ULL,
+        0x00005100B0000000ULL,
+    };
+    const uint64_t out_va = 0x00005100F0000000ULL;
+    LavapipeM4Runner::Buf node_bufs[4] = {
+        vk.create_bda_buf(4096u), vk.create_bda_buf(4096u),
+        vk.create_bda_buf(4096u), vk.create_bda_buf(4096u),
+    };
+    auto out_buf = vk.create_bda_buf(4096u);
+
+    struct Node { uint64_t next; uint32_t val; uint32_t pad; };
+    const Node init_nodes[4] = {
+        {node_vas[1], 11u, 0u},
+        {node_vas[2], 22u, 0u},
+        {node_vas[3], 33u, 0u},
+        {0ULL, 44u, 0u},
+    };
+    vulkend_mem_ops_t dummy_ops{};
+    struct vulkend_mem *vmem = vulkend_mem_create(&dummy_ops, nullptr);
+    CHECK(vmem != nullptr);
+    for (int i = 0; i < 4; ++i) {
+        std::memcpy(node_bufs[i].ptr, &init_nodes[i], sizeof(Node));
+        CHECK(vulkend_mem_bda_register(vmem, 0u, node_vas[i], 4096u, node_bufs[i].bda,
+                                       VULKEND_ACCESS_READ));
+    }
+    CHECK(vulkend_mem_bda_register(vmem, 0u, out_va, 4096u, out_buf.bda,
+                                   VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE));
+
+    struct VkL2Pool {
+        LavapipeM4Runner *vk;
+        std::vector<LavapipeM4Runner::Buf> leaves;
+    } pool{&vk, {}};
+    auto alloc_vk_l2 = [](void *ctx, size_t bytes, void **out_cpu_ptr, uint64_t *out_host_bda) -> bool {
+        auto *p = static_cast<VkL2Pool *>(ctx);
+        auto b = p->vk->create_bda_buf(bytes);
+        std::memset(b.ptr, 0, bytes);
+        *out_cpu_ptr = b.ptr;
+        *out_host_bda = b.bda;
+        p->leaves.push_back(b);
+        return true;
+    };
+    uint32_t l2_tables = 0u;
+    uint32_t overflow = 0u;
+    const uint32_t pages = vulkend_mem_bda_fill_radix_l1(
+        vmem, 0u, static_cast<vulkend_bda_hash_slot_t *>(bda_tbl.ptr),
+        VULKEND_BDA_HASH_SLOTS, alloc_vk_l2, &pool, &l2_tables, &overflow);
+    CHECK(overflow == 0u && pages == 5u && l2_tables == 5u && pool.leaves.size() == 5u);
+
+    auto *fau_w = static_cast<uint32_t *>(fau.ptr);
+    fau_w[0] = static_cast<uint32_t>(node_vas[0]);
+    fau_w[1] = static_cast<uint32_t>(node_vas[0] >> 32);
+    fau_w[2] = static_cast<uint32_t>(out_va);
+    fau_w[3] = static_cast<uint32_t>(out_va >> 32);
+    /* Enable 2-level GPU radix mode via fault_fb[6] = 1. */
+    static_cast<uint32_t *>(fault_fb.ptr)[6] = 1u;
+
+    vk.dispatch(spv, fau, bda_tbl, fault_fb, ssbos, wls, tls, 1u, 1u, 1u);
+    CHECK(static_cast<const uint32_t *>(fault_fb.ptr)[0] == 0u);
+    CHECK(static_cast<const uint32_t *>(out_buf.ptr)[0] == 110u);
+
+    vulkend_mem_destroy(vmem);
+    for (auto &lb : pool.leaves) vk.destroy_bda_buf(lb);
+    for (auto &nb : node_bufs) vk.destroy_bda_buf(nb);
+    vk.destroy_bda_buf(out_buf);
+    vk.destroy_bda_buf(fau);
+    vk.destroy_bda_buf(bda_tbl);
+    vk.destroy_bda_buf(fault_fb);
+    for (auto &b : ssbos) vk.destroy_bda_buf(b);
+    vk.destroy_bda_buf(wls);
+    vk.destroy_bda_buf(tls);
+    std::printf("[PASS] Phase 2A.2: Live GPU 2-level radix 3-hop linked-list BDA pointer chasing (sum=110, 0 faults)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1043,6 +1171,7 @@ int main() {
     test_4b_sparse_48bit_bda_aliasing_lockstep(vk);
     test_4b_unmapped_page_fault_parity(vk);
     test_4b_all_12_atomics_lockstep(vk);
+    test_2a_radix_3hop_linked_list(vk);
     std::printf("ALL test_valhall2spirv_m4_mem CHECKS PASSED\n");
     return 0;
 }

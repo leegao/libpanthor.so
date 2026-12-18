@@ -13,10 +13,10 @@ extern "C" {
 #endif
 
 #define VULKEND_MAX_COLOR_RTS        8U
-#define VULKEND_MAX_GFX_TEXTURES    16U
-#define VULKEND_MAX_GFX_SAMPLERS    16U
-#define VULKEND_MAX_VERTEX_BINDINGS  8U
-#define VULKEND_MAX_VERTEX_ATTRS    16U
+#define VULKEND_MAX_GFX_TEXTURES    32U
+#define VULKEND_MAX_GFX_SAMPLERS    32U
+#define VULKEND_MAX_VERTEX_BINDINGS 32U
+#define VULKEND_MAX_VERTEX_ATTRS    32U
 #define VULKEND_MAX_STAGE_FAU_WORDS 256U
 
 /** Per-RT color attachment, fixed-function blend, and optional programmable blend shader. */
@@ -193,6 +193,12 @@ typedef struct vulkend_graphics_pass {
     VkFrontFace front_face;
     float blend_constants[4];
     bool early_fragment_tests;         /* Emit EarlyFragmentTests when DCD force-early ZS is set */
+    bool logic_op_enable;              /* VkPipelineColorBlendStateCreateInfo::logicOpEnable */
+    VkLogicOp logic_op;                /* VkPipelineColorBlendStateCreateInfo::logicOp */
+    bool sample_shading_enable;        /* VkPipelineMultisampleStateCreateInfo::sampleShadingEnable */
+    float min_sample_shading;          /* VkPipelineMultisampleStateCreateInfo::minSampleShading */
+    float line_width;                  /* 0.0f -> 1.0f; >1.0f uses wideLines */
+    bool provoking_vertex_last;        /* VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT */
 
     /* Shader hashes (resolved via vulkend_shader_provider / SPIR-V override) */
     uint64_t vs_code_hash;
@@ -264,7 +270,8 @@ typedef struct vulkend_graphics_pass {
     /* Optional sub-rectangle render area (extent == {0,0} defaults to full {width, height}) */
     VkRect2D render_area;
     bool frag_use_bda_tex;             /* Route fragment TEX_SINGLE/TEX_FETCH through BDA tex_dir + samp_dir */
-    bool vs_use_bda_attr;              /* Route vertex LD_ATTR/LEA_ATTR through BDA tex_dir attribute entries */
+    bool vs_use_bda_attr;
+    bool vs_use_bda_tex;              /* Route vertex LD_ATTR/LEA_ATTR through BDA tex_dir attribute entries */
     uint64_t vs_code_va;               /* Guest VA of position VS binary (for ADR PC-relative constant tables) */
     uint64_t vs_vary_code_va;          /* Guest VA of varying VS binary (for ADR PC-relative constant tables) */
 } vulkend_graphics_pass_t;

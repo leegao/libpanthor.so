@@ -17,7 +17,7 @@ uint32_t decode_ld_var_loc(const VhInsn &insn, const VhLowerRule &rule, uint8_t 
     } else if ((rule.op_flags & 4u) != 0u) {
         byte_off = static_cast<uint32_t>(((insn.raw >> 16) & 0xFu) * 16u);
     }
-    return ((byte_off & 15u) != 0u) ? (8u + ((byte_off / 16u) & 7u)) : ((byte_off / 16u) & 7u);
+    return ((byte_off & 15u) != 0u) ? (16u + ((byte_off / 16u) & 15u)) : ((byte_off / 16u) & 15u);
 }
 
 bool decode_ld_var_is_flat(const VhInsn &insn, const VhLowerRule &rule) noexcept {
@@ -73,11 +73,11 @@ void scan_cfg_gfx(const VhCfg &cfg,
                 } else if (s0 < 64u && ((idvs_vary_regs >> s0) & 1ULL) != 0ULL && imm_off >= 0) {
                     res.uses_idvs_vary_buf_store = true;
                     const uint32_t boff = static_cast<uint32_t>(imm_off);
-                    const uint32_t loc = ((boff & 15u) != 0u) ? (8u + ((boff / 16u) & 7u))
-                                                              : ((boff / 16u) & 7u);
+                    const uint32_t loc = ((boff & 15u) != 0u) ? (16u + ((boff / 16u) & 15u))
+                                                              : ((boff / 16u) & 15u);
                     res.var_out_loc_mask |= (1u << loc);
-                    if ((boff & 15u) == 0u && xfer > 8u && loc < 8u) {
-                        res.var_out_loc_mask |= (1u << (loc + 8u));
+                    if ((boff & 15u) == 0u && xfer > 8u && loc < 16u) {
+                        res.var_out_loc_mask |= (1u << (loc + 16u));
                     }
                 }
             } else if (rule.op == VH_LOP_ST_CVT) {
@@ -85,8 +85,8 @@ void scan_cfg_gfx(const VhCfg &cfg,
                 if (stage == VhShaderStage::Vertex) {
                     const uint32_t byte_off = static_cast<uint32_t>((insn.raw >> 8) & 0xFFu);
                     if (is_secondary) {
-                        const uint32_t loc = ((byte_off & 15u) != 0u) ? (8u + ((byte_off / 16u) & 7u))
-                                                                      : ((byte_off / 16u) & 7u);
+                        const uint32_t loc = ((byte_off & 15u) != 0u) ? (16u + ((byte_off / 16u) & 15u))
+                                                                      : ((byte_off / 16u) & 15u);
                         res.var_out_loc_mask |= (1u << loc);
                     } else if (byte_off == 16u || byte_off == 64u) {
                         res.writes_point_size = true;
@@ -464,7 +464,7 @@ void VhGfxLower::emit_vertex_builtin_preloads(SpvId &out_vertex_index_u32,
 SpvId VhGfxLower::load_varying_vec4(uint32_t loc) {
     const SpvTypeId t_f32 = mod_.type_float(32u);
     const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
-    const uint32_t idx = loc & 0xFu;
+    const uint32_t idx = loc & 0x1Fu;
     if (var_in_vars_[idx].valid()) {
         return mod_.emit_load(t_v4f32, var_in_vars_[idx]);
     }
@@ -580,7 +580,7 @@ bool VhGfxLower::lower_st_cvt(VhLowerCtx &ctx, const VhInsn &insn) {
         const SpvTypeId t_v2f32 = mod_.type_vector(t_f32, 2u);
         const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
         if (in_varying_pass_) {
-            const uint32_t loc = ((byte_off & 15u) != 0u) ? (8u + ((byte_off / 16u) & 7u)) : ((byte_off / 16u) & 7u);
+            const uint32_t loc = ((byte_off & 15u) != 0u) ? (16u + ((byte_off / 16u) & 15u)) : ((byte_off / 16u) & 15u);
             if (var_out_vars_[loc].valid()) {
                 SpvId out_v4 = v4;
                 if (((idvs_frag_var_f16_mask_ >> loc) & 1u) != 0u) {
@@ -685,7 +685,7 @@ void VhGfxLower::emit_idvs_buf_store(bool is_pos_buf, uint32_t byte_off, uint32_
     const uint32_t base_w = byte_off / 4u;
     for (uint32_t w = 0u; w < nwords; ++w) {
         const uint32_t idx = base_w + w;
-        if (idx < 32u && vary_priv_words_[idx].valid()) {
+        if (idx < 64u && vary_priv_words_[idx].valid()) {
             mod_.emit_store(vary_priv_words_[idx], words[w]);
         }
     }
@@ -699,11 +699,11 @@ void VhGfxLower::emit_vertex_vary_flush() {
     const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
     for (uint32_t loc = 0u; loc < kMaxLocations; ++loc) {
         if (!var_out_vars_[loc].valid()) continue;
-        const uint32_t base_w = (loc < 8u) ? (loc * 4u) : ((loc - 8u) * 4u + 2u);
+        const uint32_t base_w = (loc < 16u) ? (loc * 4u) : ((loc - 16u) * 4u + 2u);
         SpvId w[4] = {mod_.const_u32(0u), mod_.const_u32(0u), mod_.const_u32(0u), mod_.const_u32(0x3F800000u)};
-        const uint32_t cnt = (loc < 8u) ? 4u : 2u;
+        const uint32_t cnt = (loc < 16u) ? 4u : 2u;
         for (uint32_t c = 0u; c < cnt; ++c) {
-            if (base_w + c < 32u && vary_priv_words_[base_w + c].valid()) {
+            if (base_w + c < 64u && vary_priv_words_[base_w + c].valid()) {
                 w[c] = mod_.emit_load(t_u32, vary_priv_words_[base_w + c]);
             }
         }

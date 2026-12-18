@@ -55,7 +55,7 @@ bool vh_is_supported_gfx(const VhInsn &insn) noexcept;
  */
 class VhGfxLower {
 public:
-    static constexpr uint32_t kMaxLocations = 16u;
+    static constexpr uint32_t kMaxLocations = 32u;
     static constexpr uint32_t kMaxColorRts = 8u;
 
     VhGfxLower(SpvModule &mod,
@@ -177,7 +177,7 @@ private:
     std::array<SpvId, kMaxLocations> attr_in_vars_;
     std::array<SpvId, kMaxLocations> var_out_vars_;
     SpvId pos_written_var_{0u};
-    std::array<SpvId, 32> vary_priv_words_;
+    std::array<SpvId, 64> vary_priv_words_;
 
     // Fragment stage interface
     SpvId gl_frag_coord_in_{0u};

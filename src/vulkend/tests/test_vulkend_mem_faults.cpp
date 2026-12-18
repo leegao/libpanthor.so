@@ -241,6 +241,122 @@ int main() {
         std::abort();
     }
 
+    /* Phase 2A.2: >128 MiB (144 MiB = 36,864 pages across 36 scattered 4 MiB L2 chunks)
+     * 2-level GPU radix page table + 3-level 64-bit BDA linked-list pointer chasing. */
+    constexpr uint32_t kNumChunks = 36u;
+    constexpr uint32_t kPagesPerChunk = VULKEND_BDA_RADIX_L2_ENTRIES; /* 1024 pages = 4 MiB */
+    constexpr uint32_t kTotalPages = kNumChunks * kPagesPerChunk;      /* 36,864 pages = 144 MiB */
+    for (uint32_t c = 0u; c < kNumChunks; ++c) {
+        const uint64_t chunk_va = 0x0000300000000000ULL + static_cast<uint64_t>(c) * 0x0000000040000000ULL;
+        const uint64_t chunk_bda = 0x0000001000000000ULL + static_cast<uint64_t>(c) * 0x0000000001000000ULL;
+        if (!vulkend_mem_bda_register(mem, 3, chunk_va,
+                                      static_cast<size_t>(kPagesPerChunk) * 4096u,
+                                      chunk_bda,
+                                      VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) {
+            std::fprintf(stderr, "FAIL: 144 MiB scattered chunk %u BDA register failed\n", c);
+            std::abort();
+        }
+    }
+
+    struct L2Slab {
+        std::vector<std::vector<uint64_t>> leaves;
+    } l2_slab;
+    auto alloc_l2 = [](void *ctx, size_t bytes, void **out_cpu_ptr, uint64_t *out_host_bda) -> bool {
+        auto *slab = static_cast<L2Slab *>(ctx);
+        slab->leaves.emplace_back(bytes / sizeof(uint64_t), 0ULL);
+        uint64_t *ptr = slab->leaves.back().data();
+        *out_cpu_ptr = ptr;
+        *out_host_bda = reinterpret_cast<uintptr_t>(ptr);
+        return true;
+    };
+    auto bda_to_cpu = [](void *, uint64_t bda) -> const uint64_t * {
+        return reinterpret_cast<const uint64_t *>(static_cast<uintptr_t>(bda));
+    };
+
+    std::vector<vulkend_bda_hash_slot_t> radix_l1(VULKEND_BDA_HASH_SLOTS);
+    uint32_t radix_l2_tables = 0u;
+    uint32_t radix_overflow = 0u;
+    const uint32_t radix_pages = vulkend_mem_bda_fill_radix_l1(
+        mem, 3, radix_l1.data(), VULKEND_BDA_HASH_SLOTS, alloc_l2, &l2_slab,
+        &radix_l2_tables, &radix_overflow);
+    if (radix_overflow != 0u || radix_pages != kTotalPages || radix_l2_tables != kNumChunks ||
+        l2_slab.leaves.size() != kNumChunks) {
+        std::fprintf(stderr, "FAIL: 2-level radix build pages=%u l2=%u leaves=%zu overflow=%u\n",
+                     radix_pages, radix_l2_tables, l2_slab.leaves.size(), radix_overflow);
+        std::abort();
+    }
+    for (uint32_t c = 0u; c < kNumChunks; ++c) {
+        const uint64_t chunk_va = 0x0000300000000000ULL + static_cast<uint64_t>(c) * 0x0000000040000000ULL;
+        const uint64_t chunk_bda = 0x0000001000000000ULL + static_cast<uint64_t>(c) * 0x0000000001000000ULL;
+        for (uint32_t pg = 0u; pg < kPagesPerChunk; pg += 113u) {
+            const uint64_t off = static_cast<uint64_t>(pg) * 4096u + 0x380u;
+            check_u64(vulkend_mem_bda_lookup_radix_l1(radix_l1.data(), VULKEND_BDA_HASH_SLOTS,
+                                                      bda_to_cpu, nullptr, chunk_va + off),
+                      chunk_bda + off, "144 MiB 2-level radix lookup");
+        }
+    }
+    check_u64(vulkend_mem_bda_lookup_radix_l1(radix_l1.data(), VULKEND_BDA_HASH_SLOTS,
+                                              bda_to_cpu, nullptr, 0x0000300000400000ULL),
+              0ULL, "144 MiB 2-level radix unmapped gap returns 0");
+
+    /* 3-level linked-list pointer chasing across scattered 4 MiB L2 chunks (AS 4). */
+    struct ListNode {
+        uint64_t next_va;
+        uint32_t payload;
+        uint32_t pad;
+    };
+    ListNode nodes[4] = {};
+    const uint64_t node_vas[4] = {
+        0x0000410000000000ULL,
+        0x0000410018000000ULL,
+        0x0000410052000000ULL,
+        0x000041009C000000ULL,
+    };
+    nodes[0] = {node_vas[1], 11u, 0u};
+    nodes[1] = {node_vas[2], 22u, 0u};
+    nodes[2] = {node_vas[3], 33u, 0u};
+    nodes[3] = {0ULL, 44u, 0u};
+    for (int i = 0; i < 4; ++i) {
+        if (!vulkend_mem_bda_register(mem, 4, node_vas[i], 4096u,
+                                      reinterpret_cast<uintptr_t>(&nodes[i]),
+                                      VULKEND_ACCESS_READ)) {
+            std::fprintf(stderr, "FAIL: linked-list node %d BDA register failed\n", i);
+            std::abort();
+        }
+    }
+    L2Slab list_slab;
+    uint32_t list_l2_tables = 0u;
+    uint32_t list_overflow = 0u;
+    const uint32_t list_pages = vulkend_mem_bda_fill_radix_l1(
+        mem, 4, radix_l1.data(), VULKEND_BDA_HASH_SLOTS, alloc_l2, &list_slab,
+        &list_l2_tables, &list_overflow);
+    if (list_overflow != 0u || list_pages != 4u || list_l2_tables != 4u) {
+        std::fprintf(stderr, "FAIL: linked-list radix build pages=%u l2=%u overflow=%u\n",
+                     list_pages, list_l2_tables, list_overflow);
+        std::abort();
+    }
+    uint64_t cur_va = node_vas[0];
+    uint32_t sum = 0u;
+    int hops = 0;
+    while (cur_va != 0ULL && hops < 8) {
+        const uint64_t host_bda = vulkend_mem_bda_lookup_radix_l1(
+            radix_l1.data(), VULKEND_BDA_HASH_SLOTS, bda_to_cpu, nullptr, cur_va);
+        if (host_bda == 0ULL) {
+            std::fprintf(stderr, "FAIL: linked-list hop %d failed radix translation\n", hops);
+            std::abort();
+        }
+        const auto *n = reinterpret_cast<const ListNode *>(static_cast<uintptr_t>(host_bda));
+        sum += n->payload;
+        cur_va = n->next_va;
+        hops++;
+    }
+    if (hops != 4 || sum != 110u) {
+        std::fprintf(stderr, "FAIL: 3-level linked-list chase hops=%d sum=%u (expected 4, 110)\n",
+                     hops, sum);
+        std::abort();
+    }
+    (void)kTotalPages;
+
     vulkend_mem_destroy(mem);
     std::printf("PASS: test_vulkend_mem_faults (cross-page LPAE, RO/XN/BDA faults, 16K 48-bit BDA hash)\n");
     return 0;

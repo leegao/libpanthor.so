@@ -64,7 +64,7 @@ uint32_t var_tex_off_to_loc(uint32_t raw_off, bool is_var_buf) noexcept {
     if (!is_var_buf) {
         return raw_off & 0xFu;
     }
-    return ((raw_off & 15u) != 0u) ? (8u + ((raw_off / 16u) & 7u)) : ((raw_off / 16u) & 7u);
+    return ((raw_off & 15u) != 0u) ? (16u + ((raw_off / 16u) & 15u)) : ((raw_off / 16u) & 15u);
 }
 
 }  // namespace
@@ -630,7 +630,7 @@ uint32_t var_tex_off_to_loc(uint32_t raw_off, bool is_var_buf) noexcept {
     if (!is_var_buf) {
         return raw_off & 0xFu;
     }
-    return ((raw_off & 15u) != 0u) ? (8u + ((raw_off / 16u) & 7u)) : ((raw_off / 16u) & 7u);
+    return ((raw_off & 15u) != 0u) ? (16u + ((raw_off / 16u) & 15u)) : ((raw_off / 16u) & 15u);
 }
 
 }  // namespace v2s

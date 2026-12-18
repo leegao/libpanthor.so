@@ -3160,10 +3160,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
             if (std::strncmp(nm, "LD_VAR_BUF_IMM", 14) == 0) {
                 uint32_t boff = static_cast<uint32_t>((raw >> 8) & 0x7FFu);
-                if ((boff & 7u) != 0u || boff >= 128u) {
+                if ((boff & 7u) != 0u || boff >= 256u) {
                     return reject("var_boff", boff);
                 }
-                uint32_t loc = ((boff & 15u) != 0u) ? (8u + ((boff / 16u) & 7u)) : ((boff / 16u) & 7u);
+                uint32_t loc = ((boff & 15u) != 0u) ? (16u + ((boff / 16u) & 15u)) : ((boff / 16u) & 15u);
                 const uint32_t src_fmt = static_cast<uint32_t>((raw >> 24) & 3u);
                 if (src_fmt == 1u || src_fmt == 3u) {
                     frag_var_f16_mask |= (1u << loc);
@@ -3171,16 +3171,18 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 frag_var_mask |= (1u << loc);
             } else if (std::strncmp(nm, "LD_VAR_IMM", 10) == 0) {
                 uint32_t loc = static_cast<uint32_t>((raw >> 16) & 0xFu);
-                if (loc >= 8u) return reject("var_loc", loc);
                 frag_var_mask |= (1u << loc);
             } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 || std::strncmp(nm, "VAR_TEX", 7) == 0 || std::strncmp(nm, "TEX_FETCH", 9) == 0) {
                 const bool is_var_tex = (std::strncmp(nm, "VAR_TEX", 7) == 0);
-                if (is_var_tex && frag_use_bda_tex) return reject("var_tex_bda_mix", i);
                 if (is_var_tex) {
-                    uint32_t loc = (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u)
-                                       ? static_cast<uint32_t>(insn.src[2] - 0xC0u) & 0xFu
-                                       : 0u;
-                    if (loc >= 8u) return reject("vartex_loc", loc);
+                    const bool is_var_buf = (((raw >> 48) & 8u) == 0u);
+                    uint32_t loc = 0u;
+                    if (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u) {
+                        const uint32_t raw_off = static_cast<uint32_t>(insn.src[2] - 0xC0u);
+                        loc = is_var_buf ? (((raw_off & 15u) != 0u) ? (16u + ((raw_off / 16u) & 15u))
+                                                                    : ((raw_off / 16u) & 15u))
+                                         : (raw_off & 0xFu);
+                    }
                     frag_var_mask |= (1u << loc);
                 }
                 const uint32_t tdim = static_cast<uint32_t>((raw >> 28) & 3u);
@@ -3252,10 +3254,15 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             vulkend_texture_desc_t td{};
             vulkend_sampler_desc_t sd{};
             if (!stage_srt_2d_texture(d.frag_srt_va, tex_tbl, tex_idx, smp_tbl, smp_idx, frag_tex_dim, frag_tex_arr, frag_tex_is_fetch, &td, &sd)) {
-                return reject("tex_stage", tex_tbl, tex_idx);
+                if (d.frag_srt_va != 0u) {
+                    frag_use_bda_tex = true;
+                } else {
+                    return reject("tex_stage", tex_tbl, tex_idx);
+                }
+            } else {
+                out->tex_descs[i].push_back(td);
+                out->samp_descs[i].push_back(sd);
             }
-            out->tex_descs[i].push_back(td);
-            out->samp_descs[i].push_back(sd);
         }
 
         if (d.is_fullscreen && frag_var_mask != 0u) {
@@ -3276,6 +3283,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
         }
         bool vs_uses_lea_buf = false;
+        bool vs_use_bda_tex = false;
         auto scan_idvs_stage = [&](const std::vector<uint8_t> &code, bool is_pos) -> bool {
             uint64_t reg_written = 0ULL;
             uint64_t idvs_out_addr_regs = 0ULL;
@@ -3288,15 +3296,6 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 }
                 const char *nm = kNterpOpMeta[insn.opcode].name;
                 if (!nm) return false;
-                /* Check for live-in r62 reads (before any local write to r62 in this stage). */
-                for (uint8_t si = 0; si < insn.num_srcs && si < 4u; ++si) {
-                    if (insn.src[si] < 0x80u && (insn.src[si] & 0x3Fu) == 62u) {
-                        if ((reg_written & (1ULL << 62u)) == 0ULL) {
-                            if (native_gpu_idvs_ok) native_reject_why = is_pos ? "pos_r62" : "vary_r62";
-                            native_gpu_idvs_ok = false;
-                        }
-                    }
-                }
                 if (is_pos && std::strcmp(nm, "ST_CVT") == 0) pos_saw_st_cvt = true;
                 if (std::strncmp(nm, "LEA_BUF", 7) == 0) {
                     if (is_pos) pos_is_canonical = false;
@@ -3331,6 +3330,15 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                         if (is_pos) pos_saw_idvs_out = true;
                     } else {
                         if (native_gpu_idvs_ok) native_reject_why = "STORE_non_idvs";
+                        native_gpu_idvs_ok = false;
+                    }
+                } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 ||
+                           std::strncmp(nm, "TEX_FETCH", 9) == 0) {
+                    if (d.pos_srt_va != 0u || d.vary_srt_va != 0u) {
+                        vs_use_bda_tex = true;
+                        if (is_pos) pos_is_canonical = false;
+                    } else {
+                        if (native_gpu_idvs_ok) native_reject_why = nm;
                         native_gpu_idvs_ok = false;
                     }
                 } else if (std::strncmp(nm, "ATOM", 4) == 0 ||
@@ -3440,6 +3448,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
 
         p.render_area = base_render_area;
         p.frag_use_bda_tex = frag_use_bda_tex;
+        p.vs_use_bda_tex = vs_use_bda_tex;
         uint32_t sx0 = std::max(std::min(d.scissor_min_x, width - 1u), min_x);
         uint32_t sy0 = std::max(std::min(d.scissor_min_y, height - 1u), min_y);
         uint32_t sx1 = std::min(std::min(d.scissor_max_x, width - 1u), max_x);
@@ -3479,15 +3488,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 for (int k = 0; k < 4; ++k) p.blend_constants[k] = bd.constant;
             }
             if (bd.mode == 0u && bd.has_decoded_shader && !bd.shader_code.empty()) {
-                if (out->blend_codes[i].empty()) {
-                    out->blend_codes[i] = bd.shader_code;
-                    p.rts[rt].blend_shader_code = out->blend_codes[i].data();
-                    p.rts[rt].blend_shader_bytes = out->blend_codes[i].size();
-                    p.rts[rt].blend_shader_hash = fnv1a_bytes(out->blend_codes[i].data(),
-                                                              out->blend_codes[i].size());
-                } else {
-                    return reject("multi_blend_shader", rt);
-                }
+                out->blend_codes[i][rt] = bd.shader_code;
+                p.rts[rt].blend_shader_code = out->blend_codes[i][rt].data();
+                p.rts[rt].blend_shader_bytes = out->blend_codes[i][rt].size();
+                p.rts[rt].blend_shader_hash = fnv1a_bytes(out->blend_codes[i][rt].data(),
+                                                          out->blend_codes[i][rt].size());
             }
         }
 
@@ -3739,7 +3744,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
 
             std::vector<uint32_t> active_locs;
-            for (uint32_t loc = 0u; loc < 15u; ++loc) {
+            for (uint32_t loc = 0u; loc < 32u; ++loc) {
                 if ((frag_var_mask >> loc) & 1u) active_locs.push_back(loc);
             }
             const uint32_t num_vars = static_cast<uint32_t>(active_locs.size());
@@ -3774,7 +3779,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 dst[3] = w;
                 for (uint32_t k = 0u; k < num_vars; ++k) {
                     uint32_t loc = active_locs[k];
-                    uint32_t boff = (loc >= 8u) ? ((loc - 8u) * 16u + 8u) : (loc * 16u);
+                    uint32_t boff = (loc >= 16u) ? ((loc - 16u) * 16u + 8u) : (loc * 16u);
                     if (has_vary) {
                         const size_t base_off = static_cast<size_t>(vi) * kVaryStride + boff;
                         if (((frag_var_f16_mask >> loc) & 1u) != 0u) {
@@ -3909,8 +3914,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         p.fs_code = out->fs_codes[i].data();
         p.fs_code_bytes = out->fs_codes[i].size();
         p.fs_code_hash = fnv1a_bytes(p.fs_code, p.fs_code_bytes);
-        if (!out->blend_codes[i].empty()) {
-            p.fs_code_hash ^= fnv1a_bytes(out->blend_codes[i].data(), out->blend_codes[i].size()) * 1099511628211ULL;
+        for (uint32_t rt = 0u; rt < 8u; ++rt) {
+            if (!out->blend_codes[i][rt].empty()) {
+                p.fs_code_hash ^= fnv1a_bytes(out->blend_codes[i][rt].data(),
+                                              out->blend_codes[i][rt].size()) * (1099511628211ULL + rt);
+            }
         }
 
         std::memcpy(out->vs_faus[i].data(), d.pos_fau, sizeof(d.pos_fau));

@@ -1106,13 +1106,38 @@ void test_graphics_live_vulkend() {
             uint32_t op = hdr & 0xFFFFu;
             if (wc == 0u || pos + wc > spv.size()) break;
             if (op == 71u /* OpDecorate */ && wc >= 4u &&
-                spv[pos + 2u] == 30u /* Location */ && spv[pos + 3u] == 8u) {
+                spv[pos + 2u] == 30u /* Location */ && spv[pos + 3u] == 16u) {
                 found_loc8 = true;
             }
             pos += wc;
         }
         CHECK(found_loc8);
-        std::printf("[PASS] Secondary varying ST_CVT byte_off=8 declares Location 8\n");
+        std::printf("[PASS] Secondary varying ST_CVT byte_off=8 declares Location 16 (32-location layout)\n");
+
+        /* Phase 2B: Verify >8 full vec4 varying locations (byte_off=192 -> Location 12) + VS live-in r62. */
+        const uint64_t vs_var_off192[2] = {
+            encode_vh_op(nterp::NTERP_OP_MOV_i32, 0u, 62u, 0u, 0u, 0u), /* live-in r62 */
+            encode_vh_op(op_st_cvt, 0u, 0u, 0u, 0u, 15u, (192ULL << 8) | (1ULL << 24)),
+        };
+        vopts.secondary_words = vs_var_off192;
+        vopts.secondary_word_count = 2u;
+        std::vector<uint32_t> spv12;
+        CHECK(v2s::vh_translate_shader_cfg(vs_code, 2u, vopts, spv12, nullptr, &diag) ==
+              v2s::VhCfgStatus::Ok);
+        bool found_loc12 = false;
+        size_t pos12 = 5u;
+        while (pos12 < spv12.size()) {
+            uint32_t hdr = spv12[pos12];
+            uint32_t wc = hdr >> 16;
+            uint32_t op = hdr & 0xFFFFu;
+            if (wc == 0u || pos12 + wc > spv12.size()) break;
+            if (op == 71u && wc >= 4u && spv12[pos12 + 2u] == 30u && spv12[pos12 + 3u] == 12u) {
+                found_loc12 = true;
+            }
+            pos12 += wc;
+        }
+        CHECK(found_loc12);
+        std::printf("[PASS] Phase 2B: Secondary varying ST_CVT byte_off=192 declares Location 12 + VS live-in r62\n");
     }
 
     // Pass I: Fragment 2x2 quad CLPER (sg_size=4) must NOT emit OpGroupNonUniformBallot

@@ -392,6 +392,10 @@ private:
     bool stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va, size_t size_bytes,
                             std::vector<BatchedSsbo> *out_writebacks,
                             vulkend_stats_t *stats);
+    bool fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t *slots,
+                              vulkend_stats_t *stats, uint32_t *out_overflow);
+    void stage_indirect_bda_ptrs(uint32_t as_nr, std::vector<BatchedSsbo> *ssbos,
+                                 vulkend_stats_t *stats, uint32_t max_hops = 3u);
     VkRenderPass get_or_create_render_pass(const VkFormat *color_fmts,
                                            const VkAttachmentLoadOp *color_loads,
                                            const VkAttachmentStoreOp *color_stores,

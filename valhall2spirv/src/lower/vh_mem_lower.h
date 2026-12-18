@@ -150,6 +150,7 @@ public:
     bool is_compute_stage() const noexcept { return is_compute_stage_; }
     bool allow_bda_tex() const noexcept { return allow_bda_tex_; }
     bool allow_bda_attr() const noexcept { return allow_bda_attr_; }
+    void set_var_in_loader(std::function<SpvId(uint32_t)> fn) { var_in_loader_ = std::move(fn); }
     uint32_t used_ssbo_mask() const noexcept { return used_ssbo_mask_; }
 
 private:
@@ -248,6 +249,7 @@ private:
     bool is_compute_stage_ = true;
     bool allow_bda_tex_ = true;
     bool allow_bda_attr_ = false;
+    std::function<SpvId(uint32_t)> var_in_loader_;
     IdvsOutputWriter idvs_output_writer_;
     uint32_t fau_binding_ = 0u;
     uint32_t used_ssbo_mask_ = 0u;
