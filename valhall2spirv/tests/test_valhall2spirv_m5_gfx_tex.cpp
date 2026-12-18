@@ -1694,6 +1694,55 @@ int main() {
         std::printf("[PASS] v105 Fragment BDA LEA_TEX_IMM + LD_TEX_IMM lowering + spirv-val verified\n");
     }
 
+    {
+        /* v106: Multi-mip TEX_SINGLE (lod_mode=4 explicit float LOD) & TEX_FETCH (lod_mode=4 explicit int LOD)
+         * BDA directory lowering with branchless mip-level clamping + spirv-val verification. */
+        const uint16_t op_tex_single = find_op_by_name("TEX_SINGLE");
+        const uint16_t op_tex_fetch = find_op_by_name("TEX_FETCH");
+        CHECK(op_tex_single != UINT16_MAX && op_tex_fetch != UINT16_MAX);
+
+        auto encode_tex_lod = [&](uint16_t op_idx, uint8_t sr_out, uint8_t sr_in, uint32_t lod_mode) -> uint64_t {
+            uint64_t w = encode_vh_op(op_idx, sr_out, sr_in, 0u, 0u, 0u);
+            w = (w & ~(0x7ULL << 13)) | (static_cast<uint64_t>(lod_mode & 7u) << 13);
+            w = (w & ~(0x3ULL << 28)) | (1ULL << 28); /* dim = 2D */
+            return w;
+        };
+
+        const uint64_t frag_mip_code[] = {
+            encode_tex_lod(op_tex_single, 0u, 8u, 4u),
+            encode_tex_lod(op_tex_fetch, 4u, 12u, 0u),
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = v2s::VhShaderStage::Fragment;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.frag_use_bda_tex = true;
+        opts.validate_spirv = true;
+
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        auto st = v2s::vh_translate_shader_cfg(frag_mip_code, 2u, opts, spv, nullptr, &diag);
+        if (st != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "v106 multi-mip TEX_SINGLE/TEX_FETCH fail: %s\n", diag.message.c_str());
+        }
+        CHECK(st == v2s::VhCfgStatus::Ok);
+        CHECK(!spv.empty());
+        /* Verify mip-key shift constant (20) is present for multi-mip directory lookup. */
+        bool has_const_20 = false;
+        for (size_t pos = 5; pos < spv.size(); ) {
+            uint32_t wc = spv[pos] >> 16;
+            uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+            if (wc == 0 || pos + wc > spv.size()) break;
+            if (op == 43u /* OpConstant */ && wc == 4u && spv[pos + 3] == 20u) {
+                has_const_20 = true;
+                break;
+            }
+            pos += wc;
+        }
+        CHECK(has_const_20);
+        std::printf("[PASS] v106 Multi-mip TEX_SINGLE & TEX_FETCH explicit-LOD BDA lowering + spirv-val verified\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

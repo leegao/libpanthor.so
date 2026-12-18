@@ -172,51 +172,49 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                 const uint64_t layer_bytes = is_u
                     ? static_cast<uint64_t>((th + 15u) / 16u) * eff_stride
                     : static_cast<uint64_t>(th) * eff_stride;
-                bool uniform_slices_ok = true;
-                if (tarr > 1u && tlevels == 1u && !is_afbc) {
-                    /* Mali v10+ array textures store one 32-byte Plane descriptor per layer.
-                     * Verify layers are uniformly strided so base + (z * tsamples + sample) * eff_slice_stride is exact. */
-                    if (tarr > 256u || (tsamples > 1u && eff_slice_stride < layer_bytes)) {
-                        uniform_slices_ok = false;
-                    } else {
+                auto verify_array_stride = [&](uint32_t mip, uint64_t base_va, uint64_t mip_layer_bytes,
+                                               bool mip_afbc, uint32_t *io_slice_stride) -> bool {
+                    if (tarr > 1u && !mip_afbc) {
+                        if (tarr > 256u || (tsamples > 1u && *io_slice_stride < mip_layer_bytes)) {
+                            return false;
+                        }
                         uint64_t derived_stride = 0;
                         for (uint32_t l = 1u; l < tarr; ++l) {
                             uint32_t lp[8] = {};
-                            if (!vulkend_mem_read(mem, as_nr, surfaces_va + static_cast<uint64_t>(l) * 32ULL, lp, 32u, VULKEND_ACCESS_READ).ok) {
-                                uniform_slices_ok = false;
-                                break;
+                            const uint64_t lp_va = surfaces_va + (static_cast<uint64_t>(l) * tlevels + mip) * 32ULL;
+                            if (!vulkend_mem_read(mem, as_nr, lp_va, lp, 32u, VULKEND_ACCESS_READ).ok) {
+                                return false;
                             }
                             const uint64_t l_va = (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | static_cast<uint64_t>(lp[2]);
-                            if (l_va <= plane_va) {
-                                uniform_slices_ok = false;
-                                break;
-                            }
+                            if (l_va <= base_va) return false;
                             if (l == 1u) {
-                                derived_stride = l_va - plane_va;
+                                derived_stride = l_va - base_va;
                                 if (tsamples > 1u) {
-                                    if (derived_stride != static_cast<uint64_t>(tsamples) * eff_slice_stride) {
-                                        uniform_slices_ok = false;
-                                        break;
+                                    if (derived_stride != static_cast<uint64_t>(tsamples) * (*io_slice_stride)) {
+                                        return false;
                                     }
-                                } else if (derived_stride < layer_bytes || derived_stride > 0xFFFFFFFFULL) {
-                                    uniform_slices_ok = false;
-                                    break;
+                                } else if (derived_stride < mip_layer_bytes || derived_stride > 0xFFFFFFFFULL) {
+                                    return false;
                                 }
-                            } else if (l_va != plane_va + static_cast<uint64_t>(l) * derived_stride) {
-                                uniform_slices_ok = false;
-                                break;
+                            } else if (l_va != base_va + static_cast<uint64_t>(l) * derived_stride) {
+                                return false;
                             }
                         }
-                        if (uniform_slices_ok && tsamples == 1u && derived_stride > 0) {
-                            eff_slice_stride = static_cast<uint32_t>(derived_stride);
+                        if (tsamples == 1u && derived_stride > 0) {
+                            *io_slice_stride = static_cast<uint32_t>(derived_stride);
                         }
+                        return true;
                     }
-                } else if (tarr > 1u && tlevels == 1u && tsamples == 1u && is_afbc) {
-                    if (tarr > 256u) {
-                        uniform_slices_ok = false;
-                    } else {
-                        eff_slice_stride = static_cast<uint32_t>(layer_bytes);
+                    if (tarr > 1u && tsamples == 1u && mip_afbc) {
+                        if (tarr > 256u) return false;
+                        *io_slice_stride = static_cast<uint32_t>(mip_layer_bytes);
+                        return true;
                     }
+                    return true;
+                };
+                bool uniform_slices_ok = true;
+                if (tarr > 1u) {
+                    uniform_slices_ok = verify_array_stride(0u, plane_va, layer_bytes, is_afbc, &eff_slice_stride);
                 } else if (tdepth > 1u) {
                     uniform_slices_ok = !is_afbc && (eff_slice_stride >= layer_bytes);
                 }
@@ -249,10 +247,75 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     td.depth = tdepth;
                     td.array_size = tarr;
                     td.log2_samples = static_cast<uint8_t>(log2_samples);
+                    td.mip_levels = tlevels;
+
+                    bool mips_ok = (tlevels <= 16u);
+                    if (mips_ok && tlevels > 1u) {
+                        td.extra_mips.reserve(tlevels - 1u);
+                        for (uint32_t m = 1u; m < tlevels; ++m) {
+                            uint32_t mp[8] = {};
+                            const uint64_t mp_desc_va = surfaces_va + static_cast<uint64_t>(m) * 32ULL;
+                            if (!vulkend_mem_read(mem, as_nr, mp_desc_va, mp, 32u, VULKEND_ACCESS_READ).ok) {
+                                mips_ok = false;
+                                break;
+                            }
+                            const uint32_t m_plane_type = (mp[0] >> 4) & 0xFu;
+                            const uint32_t m_clump_ord = (mp[0] >> 8) & 0xFu;
+                            const uint64_t m_va = (static_cast<uint64_t>(mp[3] & 0xFFFFu) << 32) | mp[2];
+                            const uint32_t m_raw_stride = mp[4] & 0x07FFFFFFu;
+                            const bool m_is_afbc = (m_plane_type == 6u);
+                            const bool m_is_u = (!m_is_afbc && m_clump_ord == 1u);
+                            const uint32_t mw = std::max(1u, tw >> m);
+                            const uint32_t mh = (tex_dim == 1u) ? 1u : std::max(1u, th >> m);
+                            const uint32_t md = (tex_dim == 3u) ? std::max(1u, tdepth >> m) : 1u;
+                            const uint32_t m_stride = m_is_afbc
+                                ? (mw * bpp)
+                                : (m_is_u
+                                    ? (m_raw_stride ? m_raw_stride : ((mw + 15u) / 16u) * 256u * bpp)
+                                    : (m_raw_stride ? m_raw_stride : mw * bpp));
+                            uint32_t m_slice_stride = mp[6];
+                            const uint64_t m_layer_bytes = m_is_u
+                                ? static_cast<uint64_t>((mh + 15u) / 16u) * m_stride
+                                : static_cast<uint64_t>(mh) * m_stride;
+                            const uint32_t m_layers = std::max(tarr, md);
+                            bool m_uniform = true;
+                            if (tarr > 1u) {
+                                m_uniform = verify_array_stride(m, m_va, m_layer_bytes, m_is_afbc, &m_slice_stride);
+                            } else if (md > 1u) {
+                                m_uniform = !m_is_afbc && (m_slice_stride >= m_layer_bytes);
+                            }
+                            const uint64_t m_total_slices = static_cast<uint64_t>(m_layers) * tsamples;
+                            const uint64_t m_surf_bytes = (m_total_slices > 1u && m_slice_stride >= m_layer_bytes)
+                                ? (m_total_slices - 1u) * m_slice_stride + m_layer_bytes
+                                : m_layer_bytes * m_total_slices;
+                            if (!m_uniform || m_va == 0 || m_surf_bytes == 0 || m_surf_bytes > (64ULL << 20)) {
+                                mips_ok = false;
+                                break;
+                            }
+                            SrtTextureMip sm{};
+                            sm.plane_va = m_va;
+                            sm.surfaces_va = mp_desc_va;
+                            sm.surface_bytes = m_surf_bytes;
+                            sm.width = mw;
+                            sm.height = mh;
+                            sm.depth = md;
+                            sm.row_stride = m_stride;
+                            sm.slice_stride = m_slice_stride;
+                            sm.is_u_interleaved = m_is_u;
+                            sm.is_afbc = m_is_afbc;
+                            if (m_is_afbc) {
+                                sm.afbc_sb_size = static_cast<uint8_t>((mp[0] >> 8) & 7u);
+                                sm.afbc_ytr = ((mp[0] >> 16) & 1u) != 0;
+                                sm.afbc_tiled_hdr = ((mp[0] >> 19) & 1u) != 0;
+                            }
+                            td.extra_mips.push_back(sm);
+                        }
+                    }
+
                     const bool dim_ok = (tex_dim == 2u) || ((tex_dim == 1u || tex_dim == 3u) && !is_afbc);
                     const bool samples_ok = (tsamples == 1u) ||
                                             (!is_afbc && tex_dim == 2u && tsamples <= 16u && eff_slice_stride >= layer_bytes);
-                    td.unsupported_tex = (!dim_ok || !uniform_slices_ok || tlevels > 1u || !samples_ok);
+                    td.unsupported_tex = (!dim_ok || !uniform_slices_ok || !mips_ok || !samples_ok);
                     out_tbl->textures.push_back(td);
                     decoded_ok = true;
                 }
@@ -517,45 +580,64 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                     }
                 }
             }
-            const uint32_t flags = (td.is_u_interleaved ? 1u : 0u) |
-                                   (is_raw ? 2u : 0u) |
-                                   ((unpack_mode & 0xFu) << 2) |
-                                   (is_int_fmt ? 0x40u : 0u);
-            const uint32_t key32 = (key_ns_bits & 0xC0000000u) |
-                                   ((td.table_idx & 0x3Fu) << 24) |
-                                   (td.entry_idx & 0xFFFFFFu);
-            const uint64_t target_key = (1ULL << 63) | static_cast<uint64_t>(key32);
-            const uint32_t h0 = (key32 * VULKEND_DIR_FIB_HASH_MULT) >> VULKEND_TEX_DIR_HASH_SHIFT;
-            uint32_t target_bucket = VULKEND_TEX_DIR_MAX_ENTRIES;
-            for (uint32_t p = 0u; p < VULKEND_TEX_DIR_PROBE_STEPS; ++p) {
-                const uint32_t b = (h0 + p) & VULKEND_TEX_DIR_HASH_MASK;
-                const uint64_t cur = tex_slots[b * VULKEND_TEX_DIR_SLOTS_PER_ENTRY].guest_vpn;
-                if (cur == 0ULL || (cur & 0x80000000FFFFFFFFULL) == target_key) {
-                    target_bucket = b;
-                    break;
-                }
-            }
-            if (target_bucket >= VULKEND_TEX_DIR_MAX_ENTRIES) continue;
-            const uint32_t base_slot = target_bucket * VULKEND_TEX_DIR_SLOTS_PER_ENTRY;
-            tex_slots[base_slot + 0u].guest_vpn =
-                (1ULL << 63) |
-                (static_cast<uint64_t>(flags & 0x7Fu) << 56) |
-                (static_cast<uint64_t>(td.bpp & 0xFFu) << 48) |
-                (static_cast<uint64_t>(td.log2_samples & 7u) << 43) |
-                (static_cast<uint64_t>(td.tex_dim & 7u) << 40) |
-                static_cast<uint64_t>(key32);
-            tex_slots[base_slot + 0u].host_bda = td.plane_va;
-            tex_slots[base_slot + 1u].guest_vpn =
-                (static_cast<uint64_t>(td.height) << 32) | static_cast<uint64_t>(td.width);
             const uint32_t cvt_with_mode =
                 ((unpack_mode & 7u) << 29) | ((td.bpp & 0x1Fu) << 24) | (td.cvt_desc & 0x00FFFFFFu);
-            tex_slots[base_slot + 1u].host_bda =
-                (static_cast<uint64_t>(cvt_with_mode) << 32) | static_cast<uint64_t>(td.row_stride);
-            const uint32_t max_z = std::max<uint32_t>(1u, std::max<uint32_t>(td.depth, td.array_size))
-                                   << (td.log2_samples & 7u);
-            tex_slots[base_slot + 2u].guest_vpn =
-                (static_cast<uint64_t>(max_z) << 32) | static_cast<uint64_t>(td.slice_stride);
-            tex_slots[base_slot + 2u].host_bda = 0ULL;
+            auto emit_dir_entry = [&](uint32_t mip_idx, uint64_t p_va, uint32_t p_w, uint32_t p_h,
+                                      uint32_t p_depth, uint32_t p_row_stride, uint32_t p_slice_stride,
+                                      bool p_is_u, uint32_t p_mip_levels) {
+                const uint32_t flags = (p_is_u ? 1u : 0u) |
+                                       (is_raw ? 2u : 0u) |
+                                       ((unpack_mode & 0xFu) << 2) |
+                                       (is_int_fmt ? 0x40u : 0u);
+                const uint32_t key32 = (mip_idx == 0u)
+                    ? ((key_ns_bits & 0xC0000000u) |
+                       ((td.table_idx & 0x3Fu) << 24) |
+                       (td.entry_idx & 0xFFFFFFu))
+                    : ((key_ns_bits & 0xC0000000u) |
+                       ((td.table_idx & 0x3Fu) << 24) |
+                       ((mip_idx & 0xFu) << 20) |
+                       (td.entry_idx & 0xFFFFFu));
+                const uint64_t target_key = (1ULL << 63) | static_cast<uint64_t>(key32);
+                const uint32_t h0 = (key32 * VULKEND_DIR_FIB_HASH_MULT) >> VULKEND_TEX_DIR_HASH_SHIFT;
+                uint32_t target_bucket = VULKEND_TEX_DIR_MAX_ENTRIES;
+                for (uint32_t p = 0u; p < VULKEND_TEX_DIR_PROBE_STEPS; ++p) {
+                    const uint32_t b = (h0 + p) & VULKEND_TEX_DIR_HASH_MASK;
+                    const uint64_t cur = tex_slots[b * VULKEND_TEX_DIR_SLOTS_PER_ENTRY].guest_vpn;
+                    if (cur == 0ULL || (cur & 0x80000000FFFFFFFFULL) == target_key) {
+                        target_bucket = b;
+                        break;
+                    }
+                }
+                if (target_bucket >= VULKEND_TEX_DIR_MAX_ENTRIES) return;
+                const uint32_t base_slot = target_bucket * VULKEND_TEX_DIR_SLOTS_PER_ENTRY;
+                tex_slots[base_slot + 0u].guest_vpn =
+                    (1ULL << 63) |
+                    (static_cast<uint64_t>(flags & 0x7Fu) << 56) |
+                    (static_cast<uint64_t>(td.bpp & 0xFFu) << 48) |
+                    (static_cast<uint64_t>(td.log2_samples & 7u) << 43) |
+                    (static_cast<uint64_t>(td.tex_dim & 7u) << 40) |
+                    static_cast<uint64_t>(key32);
+                tex_slots[base_slot + 0u].host_bda = p_va;
+                tex_slots[base_slot + 1u].guest_vpn =
+                    (static_cast<uint64_t>(p_h) << 32) | static_cast<uint64_t>(p_w);
+                tex_slots[base_slot + 1u].host_bda =
+                    (static_cast<uint64_t>(cvt_with_mode) << 32) | static_cast<uint64_t>(p_row_stride);
+                const uint32_t max_z = std::max<uint32_t>(1u, std::max<uint32_t>(p_depth, td.array_size))
+                                       << (td.log2_samples & 7u);
+                tex_slots[base_slot + 2u].guest_vpn =
+                    (static_cast<uint64_t>(max_z) << 32) | static_cast<uint64_t>(p_slice_stride);
+                tex_slots[base_slot + 2u].host_bda = static_cast<uint64_t>(p_mip_levels & 0x1Fu);
+            };
+            emit_dir_entry(0u, td.plane_va, td.width, td.height, td.depth,
+                           td.row_stride, td.slice_stride, td.is_u_interleaved,
+                           std::max(1u, td.mip_levels));
+            for (size_t mi = 0; mi < td.extra_mips.size() && mi < 15u; ++mi) {
+                const auto &sm = td.extra_mips[mi];
+                if (sm.plane_va == 0 || sm.surface_bytes == 0) continue;
+                emit_dir_entry(static_cast<uint32_t>(mi + 1u), sm.plane_va, sm.width, sm.height,
+                               sm.depth, sm.row_stride, sm.slice_stride, sm.is_u_interleaved,
+                               std::max(1u, td.mip_levels));
+            }
         }
     }
 }

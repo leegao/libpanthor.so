@@ -22,6 +22,22 @@ struct SrtBufferDesc {
     uint32_t stride = 0;
 };
 
+struct SrtTextureMip {
+    uint64_t plane_va = 0;
+    uint64_t surfaces_va = 0;
+    uint64_t surface_bytes = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t depth = 1;
+    uint32_t row_stride = 0;
+    uint32_t slice_stride = 0;
+    bool is_u_interleaved = false;
+    bool is_afbc = false;
+    uint8_t afbc_sb_size = 0;
+    bool afbc_ytr = false;
+    bool afbc_tiled_hdr = false;
+};
+
 struct SrtTextureDesc {
     uint32_t table_idx = 0;
     uint32_t entry_idx = 0;
@@ -49,6 +65,8 @@ struct SrtTextureDesc {
     uint8_t attr_div_r = 0;
     uint8_t attr_div_e = 0;
     uint32_t attr_div_d = 0;
+    uint32_t mip_levels = 1;
+    std::vector<SrtTextureMip> extra_mips;
     bool unsupported_tex = false;
 };
 

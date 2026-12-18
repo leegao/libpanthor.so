@@ -2045,6 +2045,19 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                                  static_cast<size_t>(td.surface_bytes),
                                                  talloc.bda, VULKEND_ACCESS_READ);
                     }
+                    for (const auto &sm : td.extra_mips) {
+                        if (sm.plane_va == 0 || sm.surface_bytes == 0) continue;
+                        ArenaAllocation malloc_mip{};
+                        if (!arena_alloc(static_cast<size_t>(sm.surface_bytes), 64u, &malloc_mip, stats)) continue;
+                        if (!vulkend_mem_read(mem_, pass->as_nr, sm.plane_va, malloc_mip.cpu_ptr,
+                                              static_cast<size_t>(sm.surface_bytes),
+                                              VULKEND_ACCESS_READ).ok) continue;
+                        if (malloc_mip.bda != 0) {
+                            vulkend_mem_bda_register(mem_, pass->as_nr, sm.plane_va,
+                                                     static_cast<size_t>(sm.surface_bytes),
+                                                     malloc_mip.bda, VULKEND_ACCESS_READ);
+                        }
+                    }
                 }
             }
         };
@@ -2067,9 +2080,9 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             for (const auto &td : tbl.textures) {
                 if (td.unsupported_tex) {
                     std::fprintf(stderr,
-                                 "[EMU_FAIL_LOUD] [UNSUPPORTED_TEX] stage=graphics table=%u entry=%u dim=%u %ux%u arr=%u d=%u va=0x%llx fmt22=0x%x afbc=%d u_int=%d\n",
+                                 "[EMU_FAIL_LOUD] [UNSUPPORTED_TEX] stage=graphics table=%u entry=%u dim=%u %ux%u arr=%u d=%u mips=%u va=0x%llx fmt22=0x%x afbc=%d u_int=%d\n",
                                  td.table_idx, td.entry_idx, td.tex_dim, td.width, td.height,
-                                 td.array_size, td.depth, (unsigned long long)td.plane_va,
+                                 td.array_size, td.depth, td.mip_levels, (unsigned long long)td.plane_va,
                                  td.fmt22, td.is_afbc ? 1 : 0, td.is_u_interleaved ? 1 : 0);
                     if (vulkend_strict_emu_enabled()) {
                         cleanup();
@@ -2077,68 +2090,80 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                     }
                     continue;
                 }
-                if (td.plane_va == 0 || td.surface_bytes == 0) continue;
-                if (td.is_afbc) {
-                    vulkend_afbc_desc_t ad{};
-                    ad.width = td.width;
-                    ad.height = td.height;
-                    ad.bpp = td.bpp;
-                    ad.sb_size = static_cast<vulkend_afbc_sb_size_t>(td.afbc_sb_size);
-                    ad.ytr = td.afbc_ytr;
-                    ad.tiled_headers = td.afbc_tiled_hdr;
-                    size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
-                    if (vulkend_afbc_calc_layout(&ad, &hdr_bytes, &body_off, &total_bytes) != VULKEND_FAULT_NONE ||
-                        total_bytes == 0 || total_bytes > (64ULL << 20)) {
-                        continue;
-                    }
-                    std::vector<uint8_t> afbc_hdr(hdr_bytes, 0u);
-                    if (!vulkend_mem_read(mem_, pass->as_nr, td.plane_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
-                        continue;
-                    }
-                    size_t read_bytes = total_bytes;
-                    const size_t sb_payload_bytes = 256u * static_cast<size_t>(td.bpp);
-                    for (size_t hoff = 0; hoff + 4u <= hdr_bytes; hoff += 16u) {
-                        uint32_t poff = 0;
-                        std::memcpy(&poff, afbc_hdr.data() + hoff, 4u);
-                        if (poff != 0u && poff != 0xFFFFFFFFu) {
-                            size_t end_off = static_cast<size_t>(poff) + sb_payload_bytes;
-                            if (end_off > read_bytes && end_off <= (64ULL << 20)) read_bytes = end_off;
+                auto stage_fs_tex_plane = [&](uint64_t p_va, uint64_t p_bytes, uint32_t p_w, uint32_t p_h,
+                                              uint32_t p_row_stride, uint32_t p_bpp, bool p_is_afbc,
+                                              uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr) {
+                    if (p_va == 0 || p_bytes == 0) return;
+                    if (p_is_afbc) {
+                        vulkend_afbc_desc_t ad{};
+                        ad.width = p_w;
+                        ad.height = p_h;
+                        ad.bpp = p_bpp;
+                        ad.sb_size = static_cast<vulkend_afbc_sb_size_t>(p_sb_size);
+                        ad.ytr = p_ytr;
+                        ad.tiled_headers = p_tiled_hdr;
+                        size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
+                        if (vulkend_afbc_calc_layout(&ad, &hdr_bytes, &body_off, &total_bytes) != VULKEND_FAULT_NONE ||
+                            total_bytes == 0 || total_bytes > (64ULL << 20)) {
+                            return;
                         }
-                    }
-                    std::vector<uint8_t> afbc_raw(read_bytes, 0u);
-                    size_t read_ok = 0;
-                    for (size_t off = 0; off < read_bytes; off += 4096u) {
-                        size_t chunk = std::min<size_t>(4096u, read_bytes - off);
-                        if (!vulkend_mem_read(mem_, pass->as_nr, td.plane_va + off,
-                                              afbc_raw.data() + off, chunk, VULKEND_ACCESS_READ).ok) {
-                            break;
+                        std::vector<uint8_t> afbc_hdr(hdr_bytes, 0u);
+                        if (!vulkend_mem_read(mem_, pass->as_nr, p_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
+                            return;
                         }
-                        read_ok += chunk;
+                        size_t read_bytes = total_bytes;
+                        const size_t sb_payload_bytes = 256u * static_cast<size_t>(p_bpp);
+                        for (size_t hoff = 0; hoff + 4u <= hdr_bytes; hoff += 16u) {
+                            uint32_t poff = 0;
+                            std::memcpy(&poff, afbc_hdr.data() + hoff, 4u);
+                            if (poff != 0u && poff != 0xFFFFFFFFu) {
+                                size_t end_off = static_cast<size_t>(poff) + sb_payload_bytes;
+                                if (end_off > read_bytes && end_off <= (64ULL << 20)) read_bytes = end_off;
+                            }
+                        }
+                        std::vector<uint8_t> afbc_raw(read_bytes, 0u);
+                        size_t read_ok = 0;
+                        for (size_t off = 0; off < read_bytes; off += 4096u) {
+                            size_t chunk = std::min<size_t>(4096u, read_bytes - off);
+                            if (!vulkend_mem_read(mem_, pass->as_nr, p_va + off,
+                                                  afbc_raw.data() + off, chunk, VULKEND_ACCESS_READ).ok) {
+                                break;
+                            }
+                            read_ok += chunk;
+                        }
+                        ArenaAllocation talloc{};
+                        if (read_ok >= body_off &&
+                            arena_alloc(static_cast<size_t>(p_bytes), 64u, &talloc, stats) &&
+                            talloc.bda != 0 &&
+                            vulkend_afbc_decode(&ad, afbc_raw.data(), read_ok,
+                                                static_cast<uint8_t *>(talloc.cpu_ptr), p_row_stride) == VULKEND_FAULT_NONE) {
+                            vulkend_mem_bda_register(mem_, pass->as_nr, p_va,
+                                                     static_cast<size_t>(p_bytes),
+                                                     talloc.bda, VULKEND_ACCESS_READ);
+                        }
+                        return;
                     }
-                    ArenaAllocation talloc{};
-                    if (read_ok >= body_off &&
-                        arena_alloc(static_cast<size_t>(td.surface_bytes), 64u, &talloc, stats) &&
-                        talloc.bda != 0 &&
-                        vulkend_afbc_decode(&ad, afbc_raw.data(), read_ok,
-                                            static_cast<uint8_t *>(talloc.cpu_ptr), td.row_stride) == VULKEND_FAULT_NONE) {
-                        vulkend_mem_bda_register(mem_, pass->as_nr, td.plane_va,
-                                                 static_cast<size_t>(td.surface_bytes),
-                                                 talloc.bda, VULKEND_ACCESS_READ);
+                    vulkend_page_info_t tpi{};
+                    const bool tex_writable =
+                        vulkend_mem_probe_page(mem_, pass->as_nr, p_va & ~0xFFFULL, &tpi) &&
+                        ((tpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u) &&
+                        p_bytes <= (4ULL << 20);
+                    if (tex_writable) {
+                        (void)stage_bda_pages_rw(pass->as_nr, p_va,
+                                                 static_cast<size_t>(p_bytes),
+                                                 &gfx_indirect_ssbos, stats);
+                    } else {
+                        (void)stage_bda_pages_ro(pass->as_nr, p_va,
+                                                 static_cast<size_t>(p_bytes), stats);
                     }
-                    continue;
-                }
-                vulkend_page_info_t tpi{};
-                const bool tex_writable =
-                    vulkend_mem_probe_page(mem_, pass->as_nr, td.plane_va & ~0xFFFULL, &tpi) &&
-                    ((tpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u) &&
-                    td.surface_bytes <= (4ULL << 20);
-                if (tex_writable) {
-                    (void)stage_bda_pages_rw(pass->as_nr, td.plane_va,
-                                             static_cast<size_t>(td.surface_bytes),
-                                             &gfx_indirect_ssbos, stats);
-                } else {
-                    (void)stage_bda_pages_ro(pass->as_nr, td.plane_va,
-                                             static_cast<size_t>(td.surface_bytes), stats);
+                };
+                stage_fs_tex_plane(td.plane_va, td.surface_bytes, td.width, td.height,
+                                   td.row_stride, td.bpp, td.is_afbc,
+                                   td.afbc_sb_size, td.afbc_ytr, td.afbc_tiled_hdr);
+                for (const auto &sm : td.extra_mips) {
+                    stage_fs_tex_plane(sm.plane_va, sm.surface_bytes, sm.width, sm.height,
+                                       sm.row_stride, td.bpp, sm.is_afbc,
+                                       sm.afbc_sb_size, sm.afbc_ytr, sm.afbc_tiled_hdr);
                 }
             }
         }
@@ -2182,25 +2207,48 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             }
         }
     };
-    stage_fau_bda_ptrs(pass->fs_fau_words, fs_fau_n);
-    stage_fau_bda_ptrs(pass->vs_fau_words, vs_fau_n);
-    stage_fau_bda_ptrs(pass->vs_vary_fau_words, vs_vary_fau_n);
     if (has_bda_) {
         std::vector<ArenaAllocation> gfx_roots;
-        gfx_roots.reserve(staged_fs_bufs.size());
+        std::vector<std::vector<uint8_t>> srt_root_copies;
+        gfx_roots.reserve(staged_fs_bufs.size() + fs_srt_tables.size() * 2u);
         for (const auto &sb : staged_fs_bufs) {
             ArenaAllocation ra{};
             ra.cpu_ptr = const_cast<void *>(sb.cpu_ptr);
             ra.size = sb.size_bytes;
             gfx_roots.push_back(ra);
         }
-        stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 2u,
+        auto add_guest_root = [&](uint64_t va, uint64_t sz) {
+            if (va == 0 || sz < 8u) return;
+            const size_t cap = static_cast<size_t>(std::min<uint64_t>(sz, 16384u));
+            std::vector<uint8_t> tmp(cap, 0u);
+            if (vulkend_mem_read(mem_, pass->as_nr, va, tmp.data(), cap, VULKEND_ACCESS_READ).ok) {
+                srt_root_copies.push_back(std::move(tmp));
+                ArenaAllocation ra{};
+                ra.cpu_ptr = srt_root_copies.back().data();
+                ra.size = srt_root_copies.back().size();
+                gfx_roots.push_back(ra);
+            }
+        };
+        for (const auto &tbl : fs_srt_tables) {
+            add_guest_root(tbl.address, tbl.size_bytes);
+            for (const auto &buf : tbl.buffers) {
+                add_guest_root(buf.address, buf.size_bytes);
+            }
+        }
+        stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 3u,
                                 pass->fs_fau_words, fs_fau_n, &gfx_roots);
         if (vs_fau_n >= 2u) {
-            stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 2u,
+            stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 3u,
                                     pass->vs_fau_words, vs_fau_n, nullptr);
         }
+        if (vs_vary_fau_n >= 2u) {
+            stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 3u,
+                                    pass->vs_vary_fau_words, vs_vary_fau_n, nullptr);
+        }
     }
+    stage_fau_bda_ptrs(pass->fs_fau_words, fs_fau_n);
+    stage_fau_bda_ptrs(pass->vs_fau_words, vs_fau_n);
+    stage_fau_bda_ptrs(pass->vs_vary_fau_words, vs_vary_fau_n);
 
     auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr);
     uint32_t gfx_bda_overflow = 0u;
@@ -2819,10 +2867,13 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                      gfx_fault_pc, gfx_fault_acc);
     }
     if (gfx_fault_count > 0u) {
+        vulkend_page_info_t fpi{};
+        const bool f_mapped = vulkend_mem_probe_page(mem_, pass->as_nr, gfx_fault_va & ~0xFFFULL, &fpi);
         std::fprintf(stderr,
-                     "[EMU_FAIL_LOUD] [BDA_FAULT] stage=graphics as=%u count=%u first_va=0x%llx pc=0x%x access=%u type=%u\n",
+                     "[EMU_FAIL_LOUD] [BDA_FAULT] stage=graphics as=%u count=%u first_va=0x%llx pc=0x%x access=%u type=%u guest_mapped=%d perms=0x%x\n",
                      pass->as_nr, gfx_fault_count, (unsigned long long)gfx_fault_va,
-                     gfx_fault_pc, gfx_fault_acc, gfx_fault_type);
+                     gfx_fault_pc, gfx_fault_acc, gfx_fault_type,
+                     f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u);
         if (vulkend_strict_emu_enabled()) {
             const vulkend_fault_kind_t fkind = (gfx_fault_type == VULKEND_FAULT_MMU_PERMISSION)
                                                    ? VULKEND_FAULT_MMU_PERMISSION

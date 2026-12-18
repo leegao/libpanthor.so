@@ -339,6 +339,9 @@ public:
     bool has_sync2() const { return has_sync2_; }
     bool has_shader_float16() const { return has_shader_float16_; }
     bool has_precise_occlusion() const { return has_precise_occlusion_; }
+    bool has_shader_atomic_float() const { return has_shader_atomic_float_; }
+    bool has_shader_clock() const { return has_shader_clock_; }
+    bool has_conservative_rasterization() const { return has_conservative_rasterization_; }
     VkSampleCountFlags supported_color_samples() const { return supported_color_samples_; }
     VkSampleCountFlags supported_depth_samples() const { return supported_depth_samples_; }
 
@@ -459,6 +462,7 @@ private:
     bool has_alpha_to_one_ = false;
     bool has_shader_atomic_float_ = false;
     bool has_shader_clock_ = false;
+    bool has_conservative_rasterization_ = false;
     bool has_provoking_vertex_ = false;
     bool has_multiview_ = false;
     float max_sampler_anisotropy_ = 1.0f;

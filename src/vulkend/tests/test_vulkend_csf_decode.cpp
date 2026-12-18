@@ -372,6 +372,91 @@ int main() {
         check_or_die(samp_hits == 2048u, "all 2048 sparse samplers found in 8192-slot Fibonacci hash table");
     }
 
+    /* v106: Multi-mip BDA texture plane decoding, directory mip_levels encoding, and tlevels > 16 fail-loud. */
+    {
+        uint32_t planes_mip[24] = {};
+        const uint32_t mip_vas[3] = {0x00040000u, 0x00042000u, 0x00042800u};
+        const uint32_t mip_strides[3] = {256u, 128u, 64u};
+        for (uint32_t m = 0; m < 3u; ++m) {
+            planes_mip[m * 8u + 0u] = (1u << 4) | (0u << 8) | (2u << 24); /* Generic linear 4bpp */
+            planes_mip[m * 8u + 2u] = mip_vas[m];
+            planes_mip[m * 8u + 3u] = 0x00000050u;
+            planes_mip[m * 8u + 4u] = mip_strides[m];
+        }
+        const uint64_t kPlanesMipVa = 0x5000076000ULL;
+        mmu.map_rw(kPlanesMipVa, planes_mip, sizeof(planes_mip));
+
+        uint32_t tex_mip3[8] = {};
+        tex_mip3[0] = 2u | (2u << 4); /* type=2 (Texture), dim=2 (2D) */
+        tex_mip3[1] = 63u | (31u << 16); /* 64x32 */
+        tex_mip3[2] = (2u << 16); /* tlevels = 3 */
+        tex_mip3[4] = static_cast<uint32_t>(kPlanesMipVa);
+        tex_mip3[5] = static_cast<uint32_t>(kPlanesMipVa >> 32);
+
+        /* tlevels = 17 (> 16 cap) must set unsupported_tex */
+        uint32_t tex_mip17[8] = {};
+        tex_mip17[0] = 2u | (2u << 4);
+        tex_mip17[1] = 63u | (31u << 16);
+        tex_mip17[2] = (16u << 16); /* tlevels = 17 */
+        tex_mip17[4] = static_cast<uint32_t>(kPlanesMipVa);
+        tex_mip17[5] = static_cast<uint32_t>(kPlanesMipVa >> 32);
+
+        uint32_t tbl_mip[16] = {};
+        std::memcpy(tbl_mip, tex_mip3, sizeof(tex_mip3));
+        std::memcpy(tbl_mip + 8, tex_mip17, sizeof(tex_mip17));
+        const uint64_t kTblMipVa = 0x5000077000ULL;
+        mmu.map_rw(kTblMipVa, tbl_mip, sizeof(tbl_mip));
+
+        uint32_t mip_srdt[4] = {};
+        mip_srdt[0] = static_cast<uint32_t>(kTblMipVa);
+        mip_srdt[1] = (static_cast<uint32_t>(kTblMipVa >> 32) & 0xFFFFFFu) | (1u << 24);
+        mip_srdt[2] = 64u;
+        const uint64_t kMipSrdtVa = 0x5000078000ULL;
+        mmu.map_rw(kMipSrdtVa, mip_srdt, sizeof(mip_srdt));
+
+        std::vector<vulkend::gpu::SrtTable> mip_tables;
+        check_or_die(vulkend::gpu::decode_srt_tables(mem, 11, 0, kMipSrdtVa, 1u, &mip_tables, on_fault, &fl),
+                     "decode_srt_tables multi-mip");
+        check_or_die(mip_tables.size() == 1u && mip_tables[0].textures.size() == 2u, "2 multi-mip texs decoded");
+        const auto &td3 = mip_tables[0].textures[0];
+        check_or_die(!td3.unsupported_tex, "3-mip tex supported");
+        check_or_die(td3.mip_levels == 3u, "td3.mip_levels == 3");
+        check_or_die(td3.extra_mips.size() == 2u, "td3.extra_mips.size() == 2");
+        check_or_die(td3.extra_mips[0].width == 32u && td3.extra_mips[0].height == 16u &&
+                         td3.extra_mips[0].row_stride == 128u &&
+                         td3.extra_mips[0].plane_va == 0x5000042000ULL,
+                     "mip 1 geometry & VA match");
+        check_or_die(td3.extra_mips[1].width == 16u && td3.extra_mips[1].height == 8u &&
+                         td3.extra_mips[1].row_stride == 64u &&
+                         td3.extra_mips[1].plane_va == 0x5000042800ULL,
+                     "mip 2 geometry & VA match");
+        check_or_die(mip_tables[0].textures[1].unsupported_tex, "tlevels=17 rejected fail-loud");
+
+        /* Verify fill_tex_directory encodes mip_levels=3 in mip 0 slot+2.host_bda and emits mip 1 & mip 2 keys */
+        std::vector<vulkend_bda_hash_slot_t> tex_slots(VULKEND_TEX_DIR_SLOTS);
+        vulkend::gpu::fill_tex_directory(tex_slots.data(), mip_tables);
+        auto find_mip_slot = [&](uint32_t mip_idx, uint64_t *out_s0_bda, uint64_t *out_s2_bda) -> bool {
+            const uint32_t tkey = (0u << 24) | ((mip_idx & 0xFu) << 20) | 0u;
+            const uint64_t ttarget = (1ULL << 63) | static_cast<uint64_t>(tkey);
+            const uint32_t th0 = (tkey * VULKEND_DIR_FIB_HASH_MULT) >> VULKEND_TEX_DIR_HASH_SHIFT;
+            for (uint32_t p = 0u; p < VULKEND_TEX_DIR_PROBE_STEPS; ++p) {
+                const uint32_t b = (th0 + p) & VULKEND_TEX_DIR_HASH_MASK;
+                const uint32_t base = b * VULKEND_TEX_DIR_SLOTS_PER_ENTRY;
+                if ((tex_slots[base].guest_vpn & 0x800000003FFFFFFFULL) == ttarget) {
+                    *out_s0_bda = tex_slots[base].host_bda;
+                    *out_s2_bda = tex_slots[base + 2u].host_bda;
+                    return true;
+                }
+            }
+            return false;
+        };
+        uint64_t s0_bda = 0, s2_bda = 0;
+        check_or_die(find_mip_slot(0u, &s0_bda, &s2_bda), "mip 0 found in tex directory");
+        check_or_die(s0_bda == 0x5000040000ULL && (s2_bda & 0x1Fu) == 3u, "mip 0 VA & mip_levels=3 encoded");
+        check_or_die(find_mip_slot(1u, &s0_bda, &s2_bda) && s0_bda == 0x5000042000ULL, "mip 1 found in tex directory");
+        check_or_die(find_mip_slot(2u, &s0_bda, &s2_bda) && s0_bda == 0x5000042800ULL, "mip 2 found in tex directory");
+    }
+
     vulkend_mem_destroy(mem);
     std::printf("PASS: test_vulkend_csf_decode (v10..v14, >64-insn scan, 256-word FAU, 2D SRT, DDK Attr)\n");
     return 0;

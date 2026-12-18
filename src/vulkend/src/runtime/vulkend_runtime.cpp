@@ -438,6 +438,7 @@ bool VulkanRuntime::create_device() {
     bool ext_stencil_export = false;
     bool ext_shader_atomic_float = false;
     bool ext_shader_clock = false;
+    bool ext_conservative_rasterization = false;
     if (vk_.enum_dev_exts) {
         uint32_t ext_count = 0;
         if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -464,6 +465,8 @@ bool VulkanRuntime::create_device() {
                         ext_shader_atomic_float = true;
                     } else if (std::strcmp(e.extensionName, VK_KHR_SHADER_CLOCK_EXTENSION_NAME) == 0) {
                         ext_shader_clock = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME) == 0) {
+                        ext_conservative_rasterization = true;
                     }
                 }
             }
@@ -476,10 +479,21 @@ bool VulkanRuntime::create_device() {
     vk_.get_qf_props(phys_dev_, &qf_count, qprops.data());
 
     queue_family_ = 0;
+    const VkQueueFlags kGfxCompute = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    bool found_combined_qf = false;
     for (uint32_t i = 0; i < qf_count; ++i) {
-        if ((qprops[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) != 0) {
+        if ((qprops[i].queueFlags & kGfxCompute) == kGfxCompute) {
             queue_family_ = i;
+            found_combined_qf = true;
             break;
+        }
+    }
+    if (!found_combined_qf) {
+        for (uint32_t i = 0; i < qf_count; ++i) {
+            if ((qprops[i].queueFlags & kGfxCompute) != 0) {
+                queue_family_ = i;
+                break;
+            }
         }
     }
 
@@ -501,127 +515,152 @@ bool VulkanRuntime::create_device() {
     if (ext_stencil_export) enabled_exts.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
     if (ext_shader_atomic_float) enabled_exts.push_back(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
     if (ext_shader_clock) enabled_exts.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+    if (ext_conservative_rasterization) {
+        enabled_exts.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+    }
 
-    VkPhysicalDeviceIndexTypeUint8FeaturesEXT u8_feat{};
-    u8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
-    u8_feat.indexTypeUint8 = VK_TRUE;
-
-    VkPhysicalDeviceDepthClipEnableFeaturesEXT dce_feat{};
-    dce_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
-    dce_feat.depthClipEnable = VK_TRUE;
-
-    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT nscm_feat{};
-    nscm_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
-    nscm_feat.nonSeamlessCubeMap = VK_TRUE;
-
-    VkPhysicalDeviceProvokingVertexFeaturesEXT pv_feat{};
-    pv_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
-    pv_feat.provokingVertexLast = VK_TRUE;
-
-    VkPhysicalDeviceMultiviewFeatures mv_feat{};
-    mv_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
-    mv_feat.multiview = VK_TRUE;
-
-    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div_feat{};
-    div_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
-    div_feat.vertexAttributeInstanceRateDivisor = VK_TRUE;
-    div_feat.vertexAttributeInstanceRateZeroDivisor = VK_TRUE;
-
-    VkPhysicalDeviceShaderAtomicInt64Features atomic64_feat{};
-    atomic64_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
-    atomic64_feat.shaderBufferInt64Atomics = VK_TRUE;
-
+    /* Query all Vulkan 1.2/1.3 and extension feature structs before enabling so
+     * hardware ICDs (RADV, ANV, NVIDIA) never fail vkCreateDevice on an unsupported sub-feature. */
+    VkPhysicalDeviceBufferDeviceAddressFeatures avail_bda{};
+    avail_bda.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    VkPhysicalDeviceTimelineSemaphoreFeatures avail_ts{};
+    avail_ts.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    VkPhysicalDeviceDynamicRenderingFeatures avail_dr{};
+    avail_dr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+    VkPhysicalDeviceSynchronization2Features avail_sync2{};
+    avail_sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
     VkPhysicalDeviceShaderFloat16Int8Features avail_f16i8{};
     avail_f16i8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    VkPhysicalDeviceShaderAtomicInt64Features avail_atomic64{};
+    avail_atomic64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+    VkPhysicalDeviceMultiviewFeatures avail_mv{};
+    avail_mv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT avail_div{};
+    avail_div.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+    VkPhysicalDeviceIndexTypeUint8FeaturesEXT avail_u8{};
+    avail_u8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT avail_dce{};
+    avail_dce.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT avail_nscm{};
+    avail_nscm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+    VkPhysicalDeviceProvokingVertexFeaturesEXT avail_pv{};
+    avail_pv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT avail_af{};
     avail_af.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
     VkPhysicalDeviceShaderClockFeaturesKHR avail_clk{};
     avail_clk.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR;
-    bool queried_f16i8 = false;
+
+    bool queried_feats2 = false;
     if (vk_.get_phys_feats2) {
         VkPhysicalDeviceFeatures2 feats2{};
         feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        feats2.pNext = &avail_f16i8;
-        void **q_tail = &avail_f16i8.pNext;
-        if (ext_shader_atomic_float) {
-            *q_tail = &avail_af;
-            q_tail = &avail_af.pNext;
-        }
-        if (ext_shader_clock) {
-            *q_tail = &avail_clk;
-            q_tail = &avail_clk.pNext;
-        }
+        void **q_tail = &feats2.pNext;
+        auto push_q = [&](auto &st) {
+            st.pNext = nullptr;
+            *q_tail = &st;
+            q_tail = &st.pNext;
+        };
+        push_q(avail_bda);
+        push_q(avail_ts);
+        push_q(avail_dr);
+        push_q(avail_sync2);
+        push_q(avail_f16i8);
+        push_q(avail_atomic64);
+        push_q(avail_mv);
+        if (ext_vertex_divisor) push_q(avail_div);
+        if (ext_index_uint8) push_q(avail_u8);
+        if (ext_depth_clip_enable) push_q(avail_dce);
+        if (ext_non_seamless_cube_map) push_q(avail_nscm);
+        if (ext_provoking_vertex) push_q(avail_pv);
+        if (ext_shader_atomic_float) push_q(avail_af);
+        if (ext_shader_clock) push_q(avail_clk);
         vk_.get_phys_feats2(phys_dev_, &feats2);
-        queried_f16i8 = true;
+        queried_feats2 = true;
     }
+
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat{};
+    bda_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    bda_feat.bufferDeviceAddress = queried_feats2 ? avail_bda.bufferDeviceAddress : VK_TRUE;
+
+    VkPhysicalDeviceTimelineSemaphoreFeatures ts_feat{};
+    ts_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    ts_feat.timelineSemaphore = queried_feats2 ? avail_ts.timelineSemaphore : VK_TRUE;
+
+    VkPhysicalDeviceDynamicRenderingFeatures dr_feat{};
+    dr_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+    dr_feat.dynamicRendering = queried_feats2 ? avail_dr.dynamicRendering : VK_TRUE;
+
+    VkPhysicalDeviceSynchronization2Features sync2_feat{};
+    sync2_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+    sync2_feat.synchronization2 = queried_feats2 ? avail_sync2.synchronization2 : VK_TRUE;
+
+    VkPhysicalDeviceShaderFloat16Int8Features f16i8_feat{};
+    f16i8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    f16i8_feat.shaderFloat16 = queried_feats2 ? avail_f16i8.shaderFloat16 : VK_TRUE;
+    f16i8_feat.shaderInt8 = queried_feats2 ? avail_f16i8.shaderInt8 : VK_TRUE;
+
+    VkPhysicalDeviceShaderAtomicInt64Features atomic64_feat{};
+    atomic64_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+    atomic64_feat.shaderBufferInt64Atomics =
+        queried_feats2 ? avail_atomic64.shaderBufferInt64Atomics : VK_TRUE;
+
+    VkPhysicalDeviceMultiviewFeatures mv_feat{};
+    mv_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+    mv_feat.multiview = queried_feats2 ? avail_mv.multiview : VK_TRUE;
+
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div_feat{};
+    div_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+    div_feat.vertexAttributeInstanceRateDivisor =
+        queried_feats2 ? avail_div.vertexAttributeInstanceRateDivisor : VK_TRUE;
+    div_feat.vertexAttributeInstanceRateZeroDivisor =
+        queried_feats2 ? avail_div.vertexAttributeInstanceRateZeroDivisor : VK_FALSE;
+
+    VkPhysicalDeviceIndexTypeUint8FeaturesEXT u8_feat{};
+    u8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
+    u8_feat.indexTypeUint8 = queried_feats2 ? avail_u8.indexTypeUint8 : VK_TRUE;
+
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT dce_feat{};
+    dce_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+    dce_feat.depthClipEnable = queried_feats2 ? avail_dce.depthClipEnable : VK_TRUE;
+
+    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT nscm_feat{};
+    nscm_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
+    nscm_feat.nonSeamlessCubeMap = queried_feats2 ? avail_nscm.nonSeamlessCubeMap : VK_TRUE;
+
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pv_feat{};
+    pv_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
+    pv_feat.provokingVertexLast = queried_feats2 ? avail_pv.provokingVertexLast : VK_TRUE;
+
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af_feat = avail_af;
     af_feat.pNext = nullptr;
     VkPhysicalDeviceShaderClockFeaturesKHR clk_feat = avail_clk;
     clk_feat.pNext = nullptr;
 
-    VkPhysicalDeviceShaderFloat16Int8Features f16i8_feat{};
-    f16i8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
-    f16i8_feat.shaderFloat16 = queried_f16i8 ? avail_f16i8.shaderFloat16 : VK_TRUE;
-    f16i8_feat.shaderInt8 = queried_f16i8 ? avail_f16i8.shaderInt8 : VK_TRUE;
-    f16i8_feat.pNext = &atomic64_feat;
-
-    VkPhysicalDeviceSynchronization2Features sync2_feat{};
-    sync2_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
-    sync2_feat.synchronization2 = VK_TRUE;
-    sync2_feat.pNext = &f16i8_feat;
-
-    VkPhysicalDeviceDynamicRenderingFeatures dr_feat{};
-    dr_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
-    dr_feat.dynamicRendering = VK_TRUE;
-    dr_feat.pNext = &sync2_feat;
-
-    void **tail_pnext = &atomic64_feat.pNext;
-    if (ext_vertex_divisor) {
-        *tail_pnext = &div_feat;
-        tail_pnext = &div_feat.pNext;
-    }
-    if (ext_index_uint8) {
-        *tail_pnext = &u8_feat;
-        tail_pnext = &u8_feat.pNext;
-    }
-    if (ext_depth_clip_enable) {
-        *tail_pnext = &dce_feat;
-        tail_pnext = &dce_feat.pNext;
-    }
-    if (ext_non_seamless_cube_map) {
-        *tail_pnext = &nscm_feat;
-        tail_pnext = &nscm_feat.pNext;
-    }
-    if (ext_shader_atomic_float && queried_f16i8) {
-        *tail_pnext = &af_feat;
-        tail_pnext = &af_feat.pNext;
-        has_shader_atomic_float_ = true;
-    }
-    if (ext_shader_clock && queried_f16i8) {
-        *tail_pnext = &clk_feat;
-        tail_pnext = &clk_feat.pNext;
-        has_shader_clock_ = true;
-    }
-    if (ext_provoking_vertex) {
-        *tail_pnext = &pv_feat;
-        tail_pnext = &pv_feat.pNext;
-    }
-    *tail_pnext = &mv_feat;
-    tail_pnext = &mv_feat.pNext;
-
-    VkPhysicalDeviceTimelineSemaphoreFeatures ts_feat{};
-    ts_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
-    ts_feat.timelineSemaphore = VK_TRUE;
-    ts_feat.pNext = &dr_feat;
-
-    VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat{};
-    bda_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
-    bda_feat.bufferDeviceAddress = VK_TRUE;
-    bda_feat.pNext = &ts_feat;
-
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.pNext = &bda_feat;
+    void *pnext_head = nullptr;
+    void **tail_pnext = &pnext_head;
+    auto push_e = [&](auto &st) {
+        st.pNext = nullptr;
+        *tail_pnext = &st;
+        tail_pnext = &st.pNext;
+    };
+    if (bda_feat.bufferDeviceAddress) push_e(bda_feat);
+    if (ts_feat.timelineSemaphore) push_e(ts_feat);
+    if (dr_feat.dynamicRendering) push_e(dr_feat);
+    if (sync2_feat.synchronization2) push_e(sync2_feat);
+    if (f16i8_feat.shaderFloat16 || f16i8_feat.shaderInt8) push_e(f16i8_feat);
+    if (atomic64_feat.shaderBufferInt64Atomics) push_e(atomic64_feat);
+    if (mv_feat.multiview) push_e(mv_feat);
+    if (ext_vertex_divisor && div_feat.vertexAttributeInstanceRateDivisor) push_e(div_feat);
+    if (ext_index_uint8 && u8_feat.indexTypeUint8) push_e(u8_feat);
+    if (ext_depth_clip_enable && dce_feat.depthClipEnable) push_e(dce_feat);
+    if (ext_non_seamless_cube_map && nscm_feat.nonSeamlessCubeMap) push_e(nscm_feat);
+    if (ext_provoking_vertex && pv_feat.provokingVertexLast) push_e(pv_feat);
+    if (ext_shader_atomic_float && queried_feats2) push_e(af_feat);
+    if (ext_shader_clock && queried_feats2) push_e(clk_feat);
+    dci.pNext = pnext_head;
+
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
@@ -629,32 +668,44 @@ bool VulkanRuntime::create_device() {
     dci.pEnabledFeatures = &enabled_feats;
 
     if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) == VK_SUCCESS) {
-        has_bda_ = true;
-        has_timeline_sem_ = true;
-        has_dynamic_rendering_ = true;
-        has_sync2_ = true;
+        has_bda_ = (bda_feat.bufferDeviceAddress == VK_TRUE);
+        has_timeline_sem_ = (ts_feat.timelineSemaphore == VK_TRUE);
+        has_dynamic_rendering_ = (dr_feat.dynamicRendering == VK_TRUE);
+        has_sync2_ = (sync2_feat.synchronization2 == VK_TRUE);
         has_shader_float16_ = (f16i8_feat.shaderFloat16 == VK_TRUE);
-        has_vertex_divisor_ = ext_vertex_divisor;
-        has_index_type_uint8_ = ext_index_uint8;
+        has_vertex_divisor_ = ext_vertex_divisor && (div_feat.vertexAttributeInstanceRateDivisor == VK_TRUE);
+        has_index_type_uint8_ = ext_index_uint8 && (u8_feat.indexTypeUint8 == VK_TRUE);
         has_ext_mem_host_ = ext_mem_host;
-        has_depth_clip_enable_ = ext_depth_clip_enable;
-        has_non_seamless_cube_map_ = ext_non_seamless_cube_map;
-        has_provoking_vertex_ = ext_provoking_vertex;
-        has_multiview_ = true;
+        has_depth_clip_enable_ = ext_depth_clip_enable && (dce_feat.depthClipEnable == VK_TRUE);
+        has_non_seamless_cube_map_ = ext_non_seamless_cube_map && (nscm_feat.nonSeamlessCubeMap == VK_TRUE);
+        has_provoking_vertex_ = ext_provoking_vertex && (pv_feat.provokingVertexLast == VK_TRUE);
+        has_multiview_ = (mv_feat.multiview == VK_TRUE);
+        has_shader_atomic_float_ = ext_shader_atomic_float && queried_feats2;
+        has_shader_clock_ = ext_shader_clock && queried_feats2;
+        has_conservative_rasterization_ = ext_conservative_rasterization;
     } else {
         /* Fallback without optional extensions/sync2 */
-        dr_feat.pNext = nullptr;
+        pnext_head = nullptr;
+        tail_pnext = &pnext_head;
+        if (bda_feat.bufferDeviceAddress) push_e(bda_feat);
+        if (ts_feat.timelineSemaphore) push_e(ts_feat);
+        if (dr_feat.dynamicRendering) push_e(dr_feat);
+        dci.pNext = pnext_head;
         dci.enabledExtensionCount = 0;
         dci.ppEnabledExtensionNames = nullptr;
         if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) == VK_SUCCESS) {
-            has_bda_ = true;
-            has_timeline_sem_ = true;
-            has_dynamic_rendering_ = true;
+            has_bda_ = (bda_feat.bufferDeviceAddress == VK_TRUE);
+            has_timeline_sem_ = (ts_feat.timelineSemaphore == VK_TRUE);
+            has_dynamic_rendering_ = (dr_feat.dynamicRendering == VK_TRUE);
         } else {
-            ts_feat.pNext = nullptr;
+            pnext_head = nullptr;
+            tail_pnext = &pnext_head;
+            if (bda_feat.bufferDeviceAddress) push_e(bda_feat);
+            if (ts_feat.timelineSemaphore) push_e(ts_feat);
+            dci.pNext = pnext_head;
             if (vk_.create_device(phys_dev_, &dci, nullptr, &device_) == VK_SUCCESS) {
-                has_bda_ = true;
-                has_timeline_sem_ = true;
+                has_bda_ = (bda_feat.bufferDeviceAddress == VK_TRUE);
+                has_timeline_sem_ = (ts_feat.timelineSemaphore == VK_TRUE);
             } else {
                 dci.pNext = nullptr;
                 dci.pEnabledFeatures = nullptr;
@@ -667,6 +718,23 @@ bool VulkanRuntime::create_device() {
                 }
             }
         }
+    }
+
+    if (const char *dbg = std::getenv("VULKEND_DEBUG");
+        (dbg && dbg[0] == '1') ||
+        (std::getenv("PANTHOR_EXEC_DEBUG") && std::getenv("PANTHOR_EXEC_DEBUG")[0] == '1')) {
+        VkPhysicalDeviceProperties dp{};
+        if (vk_.get_phys_props) vk_.get_phys_props(phys_dev_, &dp);
+        std::fprintf(stderr,
+                     "[vulkend] device='%s' qf=%u bda=%d ts=%d dr=%d sync2=%d f16=%d div=%d "
+                     "u8idx=%d host_mem=%d af=%d clk=%d crast=%d\n",
+                     dp.deviceName, queue_family_,
+                     has_bda_ ? 1 : 0, has_timeline_sem_ ? 1 : 0,
+                     has_dynamic_rendering_ ? 1 : 0, has_sync2_ ? 1 : 0,
+                     has_shader_float16_ ? 1 : 0, has_vertex_divisor_ ? 1 : 0,
+                     has_index_type_uint8_ ? 1 : 0, has_ext_mem_host_ ? 1 : 0,
+                     has_shader_atomic_float_ ? 1 : 0, has_shader_clock_ ? 1 : 0,
+                     has_conservative_rasterization_ ? 1 : 0);
     }
 
 #define LOAD_DEV(field, name) \
@@ -1072,6 +1140,7 @@ bool VulkanRuntime::init(const vulkend_config_t *cfg, struct vulkend_mem *mem) {
 
 void VulkanRuntime::destroy() {
     std::lock_guard<std::mutex> lock(exec_mu_);
+    HostDrmPassthroughGuard drm_guard;
     if (batch_.cmd != VK_NULL_HANDLE) {
         flush_batch_locked(nullptr);
     }
@@ -1379,10 +1448,13 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
                                                  ? VULKEND_FAULT_ACCESS_READ
                                                  : VULKEND_FAULT_ACCESS_WRITE;
             if (std::getenv("VULKEND_DEBUG") || std::getenv("PANTHOR_STRICT_EMU")) {
+                vulkend_page_info_t fpi{};
+                const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
                 std::fprintf(stderr,
-                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=compute as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u\n",
+                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=compute as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x\n",
                              fc.as_nr, ff->fault_count, static_cast<unsigned long long>(fva),
-                             ff->fault_pc, static_cast<int>(faccess), ff->fault_type);
+                             ff->fault_pc, static_cast<int>(faccess), ff->fault_type,
+                             f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u);
             }
             vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
                                       faccess, fc.as_nr, 3, fva, 0, 0, fmsg);
@@ -2158,9 +2230,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             if (td.unsupported_tex || td.plane_va == 0 || td.surface_bytes == 0) {
                 if (std::getenv("PANTHOR_EXEC_DEBUG") || std::getenv("PANTHOR_STRICT_EMU")) {
                     std::fprintf(stderr,
-                                 "[EMU_FAIL_LOUD] [UNSUPPORTED_TEX] stage=compute table=%u entry=%u dim=%u %ux%u arr=%u d=%u va=0x%llx fmt22=0x%x afbc=%d u_int=%d\n",
+                                 "[EMU_FAIL_LOUD] [UNSUPPORTED_TEX] stage=compute table=%u entry=%u dim=%u %ux%u arr=%u d=%u mips=%u va=0x%llx fmt22=0x%x afbc=%d u_int=%d\n",
                                  td.table_idx, td.entry_idx, td.tex_dim, td.width, td.height,
-                                 td.array_size, td.depth, (unsigned long long)td.plane_va,
+                                 td.array_size, td.depth, td.mip_levels, (unsigned long long)td.plane_va,
                                  td.fmt22, td.is_afbc ? 1 : 0, td.is_u_interleaved ? 1 : 0);
                 }
                 destroy_imported();
@@ -2217,110 +2289,124 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         }
     }
 
-    /* Stage SRT texture surfaces (linear, 16x16 U-interleaved, and read-only AFBC decoded to linear) into the arena. */
+    /* Stage SRT texture surfaces (all mip levels: linear, 16x16 U-interleaved, and read-only AFBC decoded to linear). */
+    auto stage_compute_tex_plane = [&](uint64_t p_va, uint64_t p_surfaces_va, uint64_t p_bytes,
+                                       uint32_t p_w, uint32_t p_h, uint32_t p_row_stride,
+                                       uint32_t p_bpp, uint32_t p_arr, uint32_t p_levels,
+                                       bool p_is_afbc, uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr) -> bool {
+        if (p_va == 0 || p_bytes == 0) return true;
+        if (p_is_afbc) {
+            const uint32_t afbc_layers = std::max(1u, p_arr);
+            const uint32_t stride_levels = std::max(1u, p_levels);
+            const size_t layer_bytes = static_cast<size_t>(p_h) * p_row_stride;
+            ArenaAllocation talloc{};
+            if (!arena_alloc(static_cast<size_t>(p_bytes), 64u, &talloc, stats)) {
+                if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                    std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_ARENA_FAIL sz=%llu\n",
+                                 (unsigned long long)p_bytes);
+                return false;
+            }
+            for (uint32_t layer = 0u; layer < afbc_layers; ++layer) {
+                uint64_t l_va = p_va;
+                vulkend_afbc_desc_t ad{};
+                ad.width = p_w;
+                ad.height = p_h;
+                ad.bpp = p_bpp;
+                ad.sb_size = static_cast<vulkend_afbc_sb_size_t>(p_sb_size);
+                ad.ytr = p_ytr;
+                ad.tiled_headers = p_tiled_hdr;
+                if (layer > 0u && p_surfaces_va != 0u) {
+                    uint32_t lp[8] = {};
+                    if (!vulkend_mem_read(mem_, job.as_nr,
+                                          p_surfaces_va + static_cast<uint64_t>(layer) * stride_levels * 32ULL,
+                                          lp, 32u, VULKEND_ACCESS_READ).ok) {
+                        return false;
+                    }
+                    l_va = (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | lp[2];
+                    ad.sb_size = static_cast<vulkend_afbc_sb_size_t>((lp[0] >> 8) & 7u);
+                    ad.ytr = ((lp[0] >> 16) & 1u) != 0;
+                    ad.tiled_headers = ((lp[0] >> 19) & 1u) != 0;
+                }
+                size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
+                if (vulkend_afbc_calc_layout(&ad, &hdr_bytes, &body_off, &total_bytes) != VULKEND_FAULT_NONE ||
+                    total_bytes == 0 || total_bytes > (64ULL << 20)) {
+                    return false;
+                }
+                std::vector<uint8_t> afbc_hdr(hdr_bytes, 0u);
+                if (!vulkend_mem_read(mem_, job.as_nr, l_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
+                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                        std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_HDR_READ_FAIL va=0x%llx layer=%u hdr=%zu\n",
+                                     (unsigned long long)l_va, layer, hdr_bytes);
+                    return false;
+                }
+                size_t read_bytes = total_bytes;
+                const size_t sb_payload_bytes = 256u * static_cast<size_t>(p_bpp);
+                for (size_t hoff = 0; hoff + 4u <= hdr_bytes; hoff += 16u) {
+                    uint32_t poff = 0;
+                    std::memcpy(&poff, afbc_hdr.data() + hoff, 4u);
+                    if (poff != 0u && poff != 0xFFFFFFFFu) {
+                        size_t end_off = static_cast<size_t>(poff) + sb_payload_bytes;
+                        if (end_off > read_bytes && end_off <= (64ULL << 20)) {
+                            read_bytes = end_off;
+                        }
+                    }
+                }
+                std::vector<uint8_t> afbc_raw(read_bytes, 0u);
+                size_t read_ok = 0;
+                for (size_t off = 0; off < read_bytes; off += 4096u) {
+                    size_t chunk = std::min<size_t>(4096u, read_bytes - off);
+                    if (!vulkend_mem_read(mem_, job.as_nr, l_va + off,
+                                          afbc_raw.data() + off, chunk, VULKEND_ACCESS_READ).ok) {
+                        break;
+                    }
+                    read_ok += chunk;
+                }
+                if (read_ok < body_off) {
+                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                        std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_SHORT_READ va=0x%llx layer=%u read_ok=%zu body_off=%zu\n",
+                                     (unsigned long long)l_va, layer, read_ok, body_off);
+                    return false;
+                }
+                uint8_t *dst_layer = static_cast<uint8_t *>(talloc.cpu_ptr) + static_cast<size_t>(layer) * layer_bytes;
+                if (vulkend_afbc_decode(&ad, afbc_raw.data(), read_ok, dst_layer, p_row_stride) != VULKEND_FAULT_NONE) {
+                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                        std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_DECODE_FAIL va=0x%llx layer=%u %ux%u bpp=%u\n",
+                                     (unsigned long long)l_va, layer, p_w, p_h, p_bpp);
+                    return false;
+                }
+            }
+            if (has_bda_ && talloc.bda != 0) {
+                vulkend_mem_bda_register(mem_, job.as_nr, p_va,
+                                         static_cast<size_t>(p_bytes),
+                                         talloc.bda, VULKEND_ACCESS_READ);
+            }
+            return true;
+        }
+        if (!stage_bda_pages_rw(job.as_nr, p_va, static_cast<size_t>(p_bytes), &batch_.ssbos, stats)) {
+            if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                std::fprintf(stderr, "[vulkend] COMPUTE_TEX_STAGE_FAIL va=0x%llx sz=%zu\n",
+                             (unsigned long long)p_va, static_cast<size_t>(p_bytes));
+            return false;
+        }
+        return true;
+    };
     for (const auto &tbl : job.srt_tables) {
         for (const auto &td : tbl.textures) {
-            if (td.plane_va == 0 || td.surface_bytes == 0) continue;
-            if (td.is_afbc) {
-                const uint32_t afbc_layers = std::max(1u, td.array_size);
-                const size_t layer_bytes = static_cast<size_t>(td.height) * td.row_stride;
-                ArenaAllocation talloc{};
-                if (!arena_alloc(static_cast<size_t>(td.surface_bytes), 64u, &talloc, stats)) {
-                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
-                        std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_ARENA_FAIL sz=%llu\n",
-                                     (unsigned long long)td.surface_bytes);
+            if (!stage_compute_tex_plane(td.plane_va, td.surfaces_va, td.surface_bytes,
+                                         td.width, td.height, td.row_stride, td.bpp,
+                                         td.array_size, td.mip_levels, td.is_afbc,
+                                         td.afbc_sb_size, td.afbc_ytr, td.afbc_tiled_hdr)) {
+                destroy_imported();
+                return false;
+            }
+            for (const auto &sm : td.extra_mips) {
+                if (!stage_compute_tex_plane(sm.plane_va, sm.surfaces_va, sm.surface_bytes,
+                                             sm.width, sm.height, sm.row_stride, td.bpp,
+                                             td.array_size, td.mip_levels, sm.is_afbc,
+                                             sm.afbc_sb_size, sm.afbc_ytr, sm.afbc_tiled_hdr)) {
                     destroy_imported();
                     return false;
                 }
-                for (uint32_t layer = 0u; layer < afbc_layers; ++layer) {
-                    uint64_t l_va = td.plane_va;
-                    vulkend_afbc_desc_t ad{};
-                    ad.width = td.width;
-                    ad.height = td.height;
-                    ad.bpp = td.bpp;
-                    ad.sb_size = static_cast<vulkend_afbc_sb_size_t>(td.afbc_sb_size);
-                    ad.ytr = td.afbc_ytr;
-                    ad.tiled_headers = td.afbc_tiled_hdr;
-                    if (layer > 0u && td.surfaces_va != 0u) {
-                        uint32_t lp[8] = {};
-                        if (!vulkend_mem_read(mem_, job.as_nr,
-                                              td.surfaces_va + static_cast<uint64_t>(layer) * 32ULL,
-                                              lp, 32u, VULKEND_ACCESS_READ).ok) {
-                            destroy_imported();
-                            return false;
-                        }
-                        l_va = (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | lp[2];
-                        ad.sb_size = static_cast<vulkend_afbc_sb_size_t>((lp[0] >> 8) & 7u);
-                        ad.ytr = ((lp[0] >> 16) & 1u) != 0;
-                        ad.tiled_headers = ((lp[0] >> 19) & 1u) != 0;
-                    }
-                    size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
-                    if (vulkend_afbc_calc_layout(&ad, &hdr_bytes, &body_off, &total_bytes) != VULKEND_FAULT_NONE ||
-                        total_bytes == 0 || total_bytes > (64ULL << 20)) {
-                        destroy_imported();
-                        return false;
-                    }
-                    std::vector<uint8_t> afbc_hdr(hdr_bytes, 0u);
-                    if (!vulkend_mem_read(mem_, job.as_nr, l_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
-                        if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
-                            std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_HDR_READ_FAIL va=0x%llx layer=%u hdr=%zu\n",
-                                         (unsigned long long)l_va, layer, hdr_bytes);
-                        destroy_imported();
-                        return false;
-                    }
-                    size_t read_bytes = total_bytes;
-                    const size_t sb_payload_bytes = 256u * static_cast<size_t>(td.bpp);
-                    for (size_t hoff = 0; hoff + 4u <= hdr_bytes; hoff += 16u) {
-                        uint32_t poff = 0;
-                        std::memcpy(&poff, afbc_hdr.data() + hoff, 4u);
-                        if (poff != 0u && poff != 0xFFFFFFFFu) {
-                            size_t end_off = static_cast<size_t>(poff) + sb_payload_bytes;
-                            if (end_off > read_bytes && end_off <= (64ULL << 20)) {
-                                read_bytes = end_off;
-                            }
-                        }
-                    }
-                    std::vector<uint8_t> afbc_raw(read_bytes, 0u);
-                    size_t read_ok = 0;
-                    for (size_t off = 0; off < read_bytes; off += 4096u) {
-                        size_t chunk = std::min<size_t>(4096u, read_bytes - off);
-                        if (!vulkend_mem_read(mem_, job.as_nr, l_va + off,
-                                              afbc_raw.data() + off, chunk, VULKEND_ACCESS_READ).ok) {
-                            break;
-                        }
-                        read_ok += chunk;
-                    }
-                    if (read_ok < body_off) {
-                        if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
-                            std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_SHORT_READ va=0x%llx layer=%u read_ok=%zu body_off=%zu\n",
-                                         (unsigned long long)l_va, layer, read_ok, body_off);
-                        destroy_imported();
-                        return false;
-                    }
-                    uint8_t *dst_layer = static_cast<uint8_t *>(talloc.cpu_ptr) + static_cast<size_t>(layer) * layer_bytes;
-                    if (vulkend_afbc_decode(&ad, afbc_raw.data(), read_ok, dst_layer, td.row_stride) != VULKEND_FAULT_NONE) {
-                        if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
-                            std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_DECODE_FAIL va=0x%llx layer=%u %ux%u bpp=%u\n",
-                                         (unsigned long long)l_va, layer, td.width, td.height, td.bpp);
-                        destroy_imported();
-                        return false;
-                    }
-                }
-                if (has_bda_ && talloc.bda != 0) {
-                    vulkend_mem_bda_register(mem_, job.as_nr, td.plane_va,
-                                             static_cast<size_t>(td.surface_bytes),
-                                             talloc.bda, VULKEND_ACCESS_READ);
-                }
-                continue;
-            }
-            if (!stage_bda_pages_rw(job.as_nr, td.plane_va,
-                                    static_cast<size_t>(td.surface_bytes),
-                                    &batch_.ssbos, stats)) {
-                if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
-                    std::fprintf(stderr, "[vulkend] COMPUTE_TEX_STAGE_FAIL va=0x%llx sz=%zu\n",
-                                 (unsigned long long)td.plane_va, static_cast<size_t>(td.surface_bytes));
-                destroy_imported();
-                return false;
             }
         }
     }

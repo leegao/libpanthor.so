@@ -1021,7 +1021,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
 
     /* Route compute dispatches to valhall2spirv/libvulkend by default (PANTHOR_EXEC_BACKEND
      * unset or "valhall2spirv"), or on large dispatches (> PANTHOR_NTERP_MAX_THREADS) when
-     * rolled back via PANTHOR_EXEC_BACKEND=nterp; skip pathological >1M-thread stress shaders. */
+     * rolled back via PANTHOR_EXEC_BACKEND=nterp; skip pathological >16M-thread stress shaders. */
     nterp::nterp_fuzz_tap_dump_shader("compute", 11u, code.data(), code.size(),
                                       fau_words, fau_word_count);
     vulkend_mem_set_fault_cb(mem, nullptr, nullptr);
@@ -1035,7 +1035,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
         if (const char *env = std::getenv("PANTHOR_VULKEND_MAX_THREADS"); env && env[0] != '\0') {
             return std::strtoull(env, nullptr, 10);
         }
-        return 1048576ULL;
+        return 16777216ULL;
     }();
     uint64_t total_threads = static_cast<uint64_t>(wgx) * wgy * wgz * lsx * lsy * lsz;
     const bool prefer_v2s =
