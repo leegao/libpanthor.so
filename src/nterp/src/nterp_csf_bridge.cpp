@@ -833,7 +833,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                     return 0;
                                 }
                             }
-                            nterp::nterp_csf_gfx_consume_tiler_queue(prep.tiler_va);
+                            if (prep.consume_tiler) nterp::nterp_csf_gfx_consume_tiler_queue(prep.tiler_va);
                             vulkend_mem_destroy(gfx_mem);
                             g_graphics_vulkend_routed.fetch_add(1u, std::memory_order_relaxed);
                             g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
@@ -848,7 +848,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                          "[nterp_csf_bridge] VULKEND_GFX_FAIL_EARLY fbd=0x%llx draws=%zu prepared=%d rc=%d (set PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1 to opt into nterp fallback)\n",
                                          static_cast<unsigned long long>(fbd_va),
                                          prep.passes.size(), prepared ? 1 : 0, vk_rc);
-                            if (prep.tiler_va != 0u) {
+                            if (prep.tiler_va != 0u && prep.consume_tiler) {
                                 nterp::nterp_csf_gfx_consume_tiler_queue(prep.tiler_va);
                             }
                             vulkend_mem_destroy(gfx_mem);

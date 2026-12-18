@@ -58,18 +58,19 @@ public:
     /** Reads the workgroup-uniform min BB from wg_min_bb_ring_[slot] and advances `iter_slot_var`. */
     SpvId emit_lockstep_read_min_bb(SpvId iter_slot_var);
 
-    /** Pre-barrier half of lockstep WMASK: evaluates predicate and writes sg_shared_arr[ping&1]. */
-    bool emit_wmask_lockstep_pre(VhLowerCtx &ctx, const VhInsn &insn, SpvId is_active,
-                                 SpvId tmp_u32_var, uint32_t ping_slot);
+    /** Active-lane WMASK predicate eval (called inside `act_then`); stores 0/1 to `tmp_u32_var`. */
+    bool emit_wmask_lockstep_eval_active(VhLowerCtx &ctx, const VhInsn &insn, SpvId tmp_u32_var);
+
+    /** Active-lane CLPER eval (called inside `act_then`); stores s0/src_lane/oob to tmp vars. */
+    bool emit_clper_lockstep_eval_active(VhLowerCtx &ctx, const VhInsn &insn,
+                                         SpvId tmp_s0_var, SpvId tmp_src_var, SpvId tmp_oob_var);
+
+    /** Shared pre-barrier publish (emitted once in sm_sw_merge) for WMASK (pop 1/2) & CLPER (pop 3/4). */
+    void emit_lockstep_publish_shared(SpvId pop_val, SpvId is_active, SpvId tmp_val_var);
 
     /** Shared post-barrier WMASK gather (emitted once in sm_disp); stores ballot to `out_res_var`. */
     void emit_wmask_lockstep_gather_shared(SpvId use_arr1_bool, SpvId sg_size_val,
                                            SpvId out_res_var, SpvId loop_k_var);
-
-    /** Pre-barrier half of lockstep CLPER: computes src lane/oob and publishes val+active. */
-    bool emit_clper_lockstep_pre(VhLowerCtx &ctx, const VhInsn &insn, SpvId is_active,
-                                 SpvId tmp_s0_var, SpvId tmp_src_var, SpvId tmp_oob_var,
-                                 uint32_t ping_slot);
 
     /** Shared post-barrier CLPER read (emitted once in sm_disp); stores result to `out_res_var`. */
     void emit_clper_lockstep_read_shared(SpvId use_arr1_bool, SpvId tmp_src_var,

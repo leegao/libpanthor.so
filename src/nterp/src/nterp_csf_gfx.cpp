@@ -1819,14 +1819,27 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         return false;
     }
     uint64_t tiler_va = ((static_cast<uint64_t>(fbp[15]) << 32) | fbp[14]) & 0x0000FFFFFFFFFFFFULL;
+    const uint32_t fbd_layer_idx = (fbp[0] >> 24) & 0xFFu;
+    uint32_t tiler_layer_count = 1u;
+    if (tiler_va != 0u) {
+        uint32_t tw4 = 0u;
+        if (vulkend_mem_read(mem, as_nr, tiler_va + 16ULL, &tw4, 4u, VULKEND_ACCESS_READ).ok) {
+            tiler_layer_count = (tw4 & 0xFFu) + 1u;
+        }
+    }
+    const bool last_layer = (fbd_layer_idx + 1u >= tiler_layer_count);
 
     std::vector<QueuedGfxDraw> draws;
     {
         std::lock_guard<std::mutex> lk(g_gfx_queue_mu);
         auto it = g_gfx_queues.find(tiler_va);
         if (it != g_gfx_queues.end()) {
-            draws = std::move(it->second);
-            g_gfx_queues.erase(it);
+            if (last_layer) {
+                draws = std::move(it->second);
+                g_gfx_queues.erase(it);
+            } else {
+                draws = it->second;
+            }
         }
     }
 
@@ -2271,8 +2284,9 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
     /* Write back Depth/Stencil target when z_write_enable or s_write_enable is set. */
     if (has_zs_ext && (z_write_en || s_write_en) && zs_va != 0u && zs_bpp > 0u) {
         if (debug_log >= 2) {
-            std::fprintf(stderr, "[nterp_csf_gfx] ZS_WB fmt=%u blk=%u bpp=%u dst=0x%llx stride=%u body_off=%u\n",
-                         zs_fmt, zs_blk_fmt, zs_bpp, static_cast<unsigned long long>(zs_va), zs_row_stride, zs_afbc_body_off);
+            std::fprintf(stderr, "[nterp_csf_gfx] ZS_WB fmt=%u blk=%u bpp=%u dst=0x%llx stride=%u body_off=%u z_clr=%.4f z_pre=%d z_wr=%d box=(%u..%u,%u..%u)\n",
+                         zs_fmt, zs_blk_fmt, zs_bpp, static_cast<unsigned long long>(zs_va), zs_row_stride, zs_afbc_body_off,
+                         z_clear, z_preload_en ? 1 : 0, z_write_en ? 1 : 0, fb.min_x, fb.max_x, fb.min_y, fb.max_y);
         }
         if (zs_blk_fmt == 2u) { /* Linear */
             uint32_t rstride = zs_row_stride ? zs_row_stride : fb.width * zs_bpp;
@@ -2385,6 +2399,8 @@ static uint16_t map_wb_fmt_to_mali_format(uint32_t int_fmt, uint32_t wb_fmt) noe
         }
     }
     switch (wb_fmt) {
+        case 0u:  return 131u; /* RAW8  -> R8_UINT */
+        case 1u:  return 132u; /* RAW16 -> R16_UINT */
         case 3u:  return 133u; /* RAW32 -> R32_UINT */
         case 5u:  return 223u; /* RAW64 -> RGBA16F */
         case 7u:  return 191u; /* RAW128 -> RGBA32F */
@@ -2556,6 +2572,15 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     }
     uint64_t tiler_va = ((static_cast<uint64_t>(fbp[15]) << 32) | fbp[14]) & 0x0000FFFFFFFFFFFFULL;
     out->tiler_va = tiler_va;
+    const uint32_t fbd_layer_idx = (fbp[0] >> 24) & 0xFFu;
+    uint32_t tiler_layer_count = 1u;
+    if (tiler_va != 0u) {
+        uint32_t tw4 = 0u;
+        if (vulkend_mem_read(mem, as_nr, tiler_va + 16ULL, &tw4, 4u, VULKEND_ACCESS_READ).ok) {
+            tiler_layer_count = (tw4 & 0xFFu) + 1u;
+        }
+    }
+    out->consume_tiler = (fbd_layer_idx + 1u >= tiler_layer_count);
 
     std::vector<QueuedGfxDraw> draws;
     {
@@ -2673,7 +2698,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
 
     const bool is_msaa = (sample_count > 1u);
     if (is_msaa) {
-        if (sample_count > 16u || (sample_count & (sample_count - 1u)) != 0u || draws.size() != 1u) {
+        if (sample_count > 16u || (sample_count & (sample_count - 1u)) != 0u || draws.size() > 1u) {
             return reject("msaa", sample_count, draws.size());
         }
         if (has_zs_ext && (z_preload_en || s_preload_en || z_write_en || s_write_en)) {
@@ -2742,16 +2767,17 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t swizzle = (rtd[1] >> 16) & 0xFFFu;
         bool clean_write = ((rtd[1] >> 31) & 1u) != 0;
         uint32_t wb_msaa = (rtd[1] >> 12) & 3u;
-        bool is_raw = (int_fmt == 0u || int_fmt >= 32u || wb_fmt <= 7u);
-        const bool supported_raw_rt = is_raw && (wb_fmt == 3u || wb_fmt == 5u || wb_fmt == 7u);
+        const bool rt_no_write = (blk_fmt == 0u);
+        bool is_raw = !rt_no_write && (int_fmt == 0u || int_fmt >= 32u || wb_fmt <= 7u);
+        const bool supported_raw_rt = is_raw && (wb_fmt == 0u || wb_fmt == 1u || wb_fmt == 3u || wb_fmt == 5u || wb_fmt == 7u);
         if (is_raw && !supported_raw_rt) return reject("rt_raw", int_fmt, wb_fmt);
-        if (is_msaa && (!clean_write || wb_msaa == 3u)) {
+        const bool msaa_layered = (is_msaa && wb_msaa == 3u);
+        if (is_msaa && (!clean_write || (msaa_layered && rtd[11] == 0u))) {
             return reject("msaa_rt", clean_write ? 1u : 0u, wb_msaa);
         }
 
-        uint16_t mali_fmt = map_wb_fmt_to_mali_format(int_fmt, wb_fmt);
+        uint16_t mali_fmt = rt_no_write ? 187u : map_wb_fmt_to_mali_format(int_fmt, wb_fmt);
         vulkend_block_format_t vbf = VULKEND_BLOCK_LINEAR;
-        const bool rt_no_write = (blk_fmt == 0u);
         if (mali_fmt == 0u || (!rt_no_write && !map_blk_fmt_to_vulkend(blk_fmt, &vbf))) {
             return reject("rt_fmt", wb_fmt, blk_fmt);
         }
@@ -2793,6 +2819,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t bpp = color_format_bpp(wb_fmt);
         uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
         crt.row_stride = raw_rstride ? raw_rstride : (width * bpp);
+        crt.msaa_layered = msaa_layered;
+        crt.surface_stride = rtd[11];
         if (vbf == VULKEND_BLOCK_AFBC || vbf == VULKEND_BLOCK_AFBC_TILED) {
             crt.afbc_desc.width = width;
             crt.afbc_desc.height = height;
@@ -2807,7 +2835,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         crt.load_op = clean_write ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         crt.store_op = write_en ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         uint32_t clr[4] = {rtd[12], rtd[13], rtd[14], rtd[15]};
-        if (is_raw && wb_fmt == 3u) {
+        if (is_raw && (wb_fmt == 0u || wb_fmt == 1u || wb_fmt == 3u)) {
             std::memcpy(crt.clear_color, clr, sizeof(crt.clear_color));
         } else {
             NterpVec4 crgba = decode_rtd_clear_rgba(int_fmt, clr);
@@ -2887,7 +2915,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t sc = 1u << ((tex[3] >> 13) & 7u);
         uint32_t arr = (tex[6] & 0xFFFFu) + 1u;
         if (tex_dim == 0u) arr *= 6u; /* Cube stores cube count with 6 planes per cube. */
-        uint32_t tdepth = (tex_dim == 3u) ? (((tex[2] >> 0) & 0xFFFFu) + 1u) : 1u;
+        uint32_t tdepth = (tex_dim == 3u) ? (((tex[7] >> 0) & 0xFFFFu) + 1u) : 1u;
         if (tex_dim > 3u || levels == 0u || levels > 16u || sc != 1u ||
             arr > 256u || tdepth > 256u || tw > 4096u || th > 4096u) {
             return trej("geom", (tex_dim<<16)|(levels<<8)|sc, (tw<<16)|th);
@@ -3002,9 +3030,51 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 sd->address_w = map_wrap((smp[0] >> 8) & 0xFu);
                 sd->non_seamless_cube_map = ((smp[0] >> 23) & 1u) == 0u;
                 sd->mip_mode = (((smp[0] >> 30) & 3u) == 3u) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-                sd->min_lod = static_cast<float>(smp[1] & 0xFFFFu) / 256.0f;
-                sd->max_lod = static_cast<float>((smp[1] >> 16) & 0xFFFFu) / 256.0f;
+                sd->min_lod = static_cast<float>(smp[1] & 0x1FFFu) / 256.0f;
+                sd->max_lod = static_cast<float>((smp[1] >> 16) & 0x1FFFu) / 256.0f;
                 sd->lod_bias = static_cast<float>(static_cast<int16_t>(smp[2] & 0xFFFFu)) / 256.0f;
+                const uint32_t red_mode = (smp[0] >> 4) & 3u;
+                sd->reduction_mode = (red_mode == 2u) ? VK_SAMPLER_REDUCTION_MODE_MIN
+                                   : (red_mode == 3u) ? VK_SAMPLER_REDUCTION_MODE_MAX
+                                                      : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+                const uint32_t cmp_func = (smp[1] >> 13) & 7u;
+                /* PanVK writes 0 (Never) and ARM DDK writes 7 (Always) on non-shadow samplers. */
+                if (cmp_func != 0u && cmp_func != 7u) {
+                    sd->compare_enable = true;
+                    sd->compare_op = static_cast<VkCompareOp>(cmp_func);
+                }
+                const uint32_t max_aniso = ((smp[2] >> 16) & 0x1Fu) + 1u;
+                if (max_aniso > 1u) {
+                    sd->anisotropy_enable = true;
+                    sd->max_anisotropy = static_cast<float>(max_aniso);
+                }
+                const uint32_t br = smp[4], bg = smp[5], bb = smp[6], ba = smp[7];
+                if (br == 0u && bg == 0u && bb == 0u && ba == 0u) {
+                    sd->border_color = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+                } else if (br == 0u && bg == 0u && bb == 0u && ba == 0x3F800000u) {
+                    sd->border_color = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+                } else if (br == 0x3F800000u && bg == 0x3F800000u && bb == 0x3F800000u && ba == 0x3F800000u) {
+                    sd->border_color = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+                } else if (br == 0u && bg == 0u && bb == 0u && ba == 1u) {
+                    sd->border_color = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+                } else if (br == 1u && bg == 1u && bb == 1u && ba == 1u) {
+                    sd->border_color = VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+                } else {
+                    sd->border_color = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+                    sd->use_custom_border_color = true;
+                    sd->custom_border_rgba[0] = br;
+                    sd->custom_border_rgba[1] = bg;
+                    sd->custom_border_rgba[2] = bb;
+                    sd->custom_border_rgba[3] = ba;
+                }
+                if (debug_log >= 3) {
+                    std::fprintf(stderr, "[tex_stage] smp0=0x%08x smp1=0x%08x smp2=0x%08x wrap=(%u,%u,%u) min=%u mag=%u mip=%u lod=[%.2f,%.2f] nscm=%u aniso=%.0f cmp=%u red=%u\n",
+                                 smp[0], smp[1], smp[2],
+                                 (smp[0] >> 16) & 0xFu, (smp[0] >> 12) & 0xFu, (smp[0] >> 8) & 0xFu,
+                                 (unsigned)sd->min_filter, (unsigned)sd->mag_filter, (unsigned)sd->mip_mode,
+                                 sd->min_lod, sd->max_lod, (unsigned)sd->non_seamless_cube_map,
+                                 sd->max_anisotropy, cmp_func, red_mode);
+                }
             }
         }
         if (debug_log >= 2) {
@@ -3070,7 +3140,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             if (!nm) return reject("frag_unknown", off);
             /* BLEND sr_cnt==2 (packed 4xf16) is supported on all RT formats via VhGfxLower. */
             const bool frag_has_bda = (d.frag_srt_va != 0u || d.frag_fau_cnt >= 2u);
-            if (std::strncmp(nm, "STORE", 5) == 0 ||
+            if ((std::strncmp(nm, "STORE", 5) == 0 && !frag_has_bda) ||
                 (std::strncmp(nm, "ATOM", 4) == 0 && !frag_has_bda) ||
                 std::strncmp(nm, "ST_PKA", 6) == 0 ||
                 std::strncmp(nm, "LD_ATTR", 7) == 0 ||

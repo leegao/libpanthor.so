@@ -72,6 +72,7 @@ struct VkDispatch {
     PFN_vkCreateDescriptorPool create_desc_pool = nullptr;
     PFN_vkDestroyDescriptorPool destroy_desc_pool = nullptr;
     PFN_vkAllocateDescriptorSets alloc_desc_sets = nullptr;
+    PFN_vkFreeDescriptorSets free_desc_sets = nullptr;
     PFN_vkResetDescriptorPool reset_desc_pool = nullptr;
     PFN_vkUpdateDescriptorSets update_desc_sets = nullptr;
 
@@ -85,6 +86,7 @@ struct VkDispatch {
 
     PFN_vkCmdBindPipeline cmd_bind_pipeline = nullptr;
     PFN_vkCmdBindDescriptorSets cmd_bind_desc_sets = nullptr;
+    PFN_vkCmdPushConstants cmd_push_constants = nullptr;
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
     PFN_vkCmdPipelineBarrier cmd_pipeline_barrier = nullptr;
     PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2 = nullptr;
@@ -435,10 +437,24 @@ private:
     bool has_depth_clamp_ = false;
     bool has_depth_clip_enable_ = false;
     bool has_non_seamless_cube_map_ = false;
+    bool has_depth_bias_clamp_ = false;
+    bool has_sampler_anisotropy_ = false;
+    bool has_custom_border_color_ = false;
+    bool has_sampler_filter_minmax_ = false;
+    float max_sampler_anisotropy_ = 1.0f;
     bool has_ext_mem_host_ = false;
     VkDeviceSize min_imported_host_align_ = 4096u;
     mutable std::vector<PooledImageEntry> image_pool_;
+    bool ensure_msaa_extract_resources();
+    VkPipeline get_or_create_msaa_extract_pipeline(VkFormat vk_fmt, uint32_t fmt_kind);
+
     std::unordered_map<uint64_t, VkRenderPass> render_pass_cache_;
+    VkDescriptorSetLayout msaa_ext_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout msaa_ext_pipe_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool msaa_ext_desc_pool_ = VK_NULL_HANDLE;
+    VkShaderModule msaa_ext_vs_ = VK_NULL_HANDLE;
+    VkShaderModule msaa_ext_fs_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    std::unordered_map<uint64_t, VkPipeline> msaa_ext_pipes_;
     VkImage dummy_tex_image_ = VK_NULL_HANDLE;
     VkDeviceMemory dummy_tex_mem_ = VK_NULL_HANDLE;
     VkImageView dummy_tex_view_ = VK_NULL_HANDLE;

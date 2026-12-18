@@ -97,6 +97,7 @@ static void test_afbc_and_afrc() {
         {32, 32, 4, VULKEND_AFBC_SB_16X16, true,  false, true},
         {64, 16, 4, VULKEND_AFBC_SB_32X8,  true,  false, false},
         {37, 29, 4, VULKEND_AFBC_SB_16X16, true,  false, true},
+        {1,  1,  4, VULKEND_AFBC_SB_16X16, false, false, true},
     };
     for (const auto &cfg : configs) {
         uint32_t stride = cfg.width * cfg.bpp;
@@ -137,6 +138,21 @@ static void test_afbc_and_afrc() {
         std::memcpy(afbc.data(), &bad_off, 4);
         afbc[4] = 1;
         CHECK(vulkend_afbc_decode(&cfg, afbc.data(), afbc.size(), dst.data(), stride) == VULKEND_FAULT_DATA_INVALID);
+    }
+
+    // AFBC v1.2+ spec solid-color header (payload_off==0, hdr[4..7]==0, color in hdr[8..11], raw even when ytr=true)
+    for (bool ytr_flag : {false, true}) {
+        vulkend_afbc_desc_t scfg{16, 16, 4, VULKEND_AFBC_SB_16X16, ytr_flag, false, false};
+        size_t hdr_b = 0, body_off = 0, total_b = 0;
+        CHECK(vulkend_afbc_calc_layout(&scfg, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE);
+        std::vector<uint8_t> spec_afbc(body_off, 0u);
+        spec_afbc[8] = 0x12; spec_afbc[9] = 0x34; spec_afbc[10] = 0x56; spec_afbc[11] = 0xFF;
+        std::vector<uint8_t> out(16u * 16u * 4u, 0u);
+        CHECK(vulkend_afbc_decode(&scfg, spec_afbc.data(), spec_afbc.size(), out.data(), 16u * 4u) == VULKEND_FAULT_NONE);
+        for (size_t i = 0; i < 256u; ++i) {
+            CHECK(out[i * 4u + 0] == 0x12 && out[i * 4u + 1] == 0x34 &&
+                  out[i * 4u + 2] == 0x56 && out[i * 4u + 3] == 0xFF);
+        }
     }
 
     vulkend_afrc_desc_t afrc_desc{32, 32, 3 /*R8G8B8A8_SCAN*/, VULKEND_AFRC_BS_32};

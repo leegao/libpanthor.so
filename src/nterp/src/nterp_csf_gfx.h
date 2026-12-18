@@ -43,6 +43,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
 struct PreparedVulkendGfxPass {
     uint64_t tiler_va = 0;
     bool has_draws = false;
+    bool consume_tiler = true;
     std::vector<vulkend_graphics_pass_t> passes;
     std::vector<std::vector<uint8_t>> vs_codes;
     std::vector<std::vector<uint8_t>> vary_codes;

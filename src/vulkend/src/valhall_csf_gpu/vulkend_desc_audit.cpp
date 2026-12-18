@@ -54,11 +54,7 @@ bool vulkend_audit_fbd_words(const uint32_t *words,
                              vulkend_desc_audit_finding_t *out_finding) {
     if (!words || word_count < 12u) return false;
     // specs/csf/v10.xml :: Framebuffer Parameters
-    const uint32_t internal_layer_index = (words[0] >> 24) & 0xFFu;
-    if (internal_layer_index != 0u) {
-        set_finding(out_finding, "Framebuffer", "internal_layer_index", 0u, 24u, 8u, internal_layer_index);
-        return true;
-    }
+    // internal_layer_index (word 0[31:24]) is wired via Tiler Context Layer count.
     // Note: sample_locations (words 4..5) is always populated by PanVK/DDK with standard sample LUT VA.
     return false;
 }
@@ -137,30 +133,14 @@ bool vulkend_audit_sampler_words(const uint32_t *words,
                                  vulkend_desc_audit_finding_t *out_finding) {
     if (!words || word_count < 8u) return false;
     const auto s = vulkend::csf::v10::Sampler::unpack(words, word_count);
-    if (s.reduction_mode != 0u) {
+    // Reduction mode: 0=Average, 2=Min, 3=Max are wired; 1 is reserved in Mali CSF v10.
+    if (s.reduction_mode == 1u) {
         set_finding(out_finding, "Sampler", "reduction_mode", 0u, 4u, 2u, s.reduction_mode);
         return true;
     }
-    if (s.compare_function != 0u) {
-        set_finding(out_finding, "Sampler", "compare_function", 1u, 13u, 3u, s.compare_function);
-        return true;
-    }
-    if (s.lod_bias != 0u) {
-        set_finding(out_finding, "Sampler", "lod_bias", 2u, 0u, 16u, s.lod_bias);
-        return true;
-    }
-    // specs/csf/v10.xml: Maximum anisotropy has modifier minus(1), so raw 0 == 1x (disabled).
-    if (s.maximum_anisotropy > 0u) {
-        set_finding(out_finding, "Sampler", "maximum_anisotropy", 2u, 16u, 5u, s.maximum_anisotropy + 1u);
-        return true;
-    }
-    const bool uses_border =
-        (s.wrap_mode_s == 11u || s.wrap_mode_s == 15u ||
-         s.wrap_mode_t == 11u || s.wrap_mode_t == 15u ||
-         s.wrap_mode_r == 11u || s.wrap_mode_r == 15u);
-    if (uses_border && (s.border_color_r != 0u || s.border_color_g != 0u ||
-                        s.border_color_b != 0u || s.border_color_a != 0u)) {
-        set_finding(out_finding, "Sampler", "border_color", 4u, 0u, 32u, s.border_color_r);
+    // sRGB override bit (0:22) is not yet wired in host VkSampler.
+    if (s.srgb_override) {
+        set_finding(out_finding, "Sampler", "srgb_override", 0u, 22u, 1u, 1u);
         return true;
     }
     return false;
@@ -171,7 +151,7 @@ bool vulkend_audit_texture_words(const uint32_t *words,
                                  vulkend_desc_audit_finding_t *out_finding) {
     if (!words || word_count < 8u) return false;
     const auto t = vulkend::csf::v10::Texture::unpack(words, word_count);
-    if (t.sample_count > 0u) {
+    if (t.sample_count > 4u) {
         set_finding(out_finding, "Texture", "sample_count", 3u, 13u, 3u, t.sample_count);
         return true;
     }

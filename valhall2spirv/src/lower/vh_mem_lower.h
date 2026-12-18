@@ -192,6 +192,7 @@ private:
         SpvId bpp{0u};
         SpvId flags{0u};
         SpvId tex_dim{0u};
+        SpvId log2_samples{0u};
         SpvId width{0u};
         SpvId height{0u};
         SpvId row_stride{0u};

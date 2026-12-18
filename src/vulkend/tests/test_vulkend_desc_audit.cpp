@@ -34,10 +34,7 @@ static void test_fbd_audit() {
 
     // Internal layer index (word 0 bits 24..31)
     fbd[0] = (2u << 24);
-    CHECK(vulkend_audit_fbd_words(fbd, 16u, &f));
-    CHECK(std::strcmp(f.desc_name, "Framebuffer") == 0);
-    CHECK(std::strcmp(f.field_name, "internal_layer_index") == 0);
-    CHECK(f.word_index == 0u && f.bit_start == 24u && f.value == 2u);
+    CHECK(!vulkend_audit_fbd_words(fbd, 16u, &f));
 
     // Standard sample_locations LUT VA (words 4..5) is always set by PanVK/DDK and must not false-positive
     fbd[0] = 0u;
@@ -98,42 +95,44 @@ static void test_sampler_and_texture_audit() {
     vulkend_desc_audit_finding_t f{};
     CHECK(!vulkend_audit_sampler_words(samp, 8u, &f));
 
-    // Reduction mode = Minimum (2)
+    // Wired sampler fields (Min/Max reduction, compare_function, lod_bias, anisotropy, border_color) are accepted.
     samp[0] |= (2u << 4);
+    CHECK(!vulkend_audit_sampler_words(samp, 8u, &f));
+    samp[0] &= ~(3u << 4);
+
+    samp[1] = (1u << 13);
+    CHECK(!vulkend_audit_sampler_words(samp, 8u, &f));
+    samp[1] = 0u;
+
+    samp[2] = 0x0100u | (3u << 16);
+    CHECK(!vulkend_audit_sampler_words(samp, 8u, &f));
+    samp[2] = 0u;
+
+    samp[0] = 1u | (11u << 16);
+    samp[4] = 0x3F800000u;
+    CHECK(!vulkend_audit_sampler_words(samp, 8u, &f));
+    samp[0] = 1u | (9u << 8) | (9u << 12) | (9u << 16);
+    samp[4] = 0u;
+
+    // Reserved reduction_mode == 1 and unhandled srgb_override still trigger audit findings.
+    samp[0] |= (1u << 4);
     CHECK(vulkend_audit_sampler_words(samp, 8u, &f));
     CHECK(std::strcmp(f.field_name, "reduction_mode") == 0);
     samp[0] &= ~(3u << 4);
 
-    // Shadow compare_function = Less (1)
-    samp[1] = (1u << 13);
+    samp[0] |= (1u << 22);
     CHECK(vulkend_audit_sampler_words(samp, 8u, &f));
-    CHECK(std::strcmp(f.field_name, "compare_function") == 0);
-    samp[1] = 0u;
+    CHECK(std::strcmp(f.field_name, "srgb_override") == 0);
 
-    // LOD bias != 0
-    samp[2] = 0x0100u;
-    CHECK(vulkend_audit_sampler_words(samp, 8u, &f));
-    CHECK(std::strcmp(f.field_name, "lod_bias") == 0);
-    samp[2] = 0u;
-
-    // Maximum anisotropy = 4x (encoded as 3 via minus(1))
-    samp[2] = (3u << 16);
-    CHECK(vulkend_audit_sampler_words(samp, 8u, &f));
-    CHECK(std::strcmp(f.field_name, "maximum_anisotropy") == 0);
-    CHECK(f.value == 4u);
-    samp[2] = 0u;
-
-    // Border color with CLAMP_TO_BORDER (wrap_s = 11)
-    samp[0] = 1u | (11u << 16);
-    samp[4] = 0x3F800000u;
-    CHECK(vulkend_audit_sampler_words(samp, 8u, &f));
-    CHECK(std::strcmp(f.field_name, "border_color") == 0);
-
-    // Texture MSAA sample_count > 0
+    // Texture MSAA sample_count: 1x..16x (0..4) supported; >4 (32x+) rejected
     uint32_t tex[8] = {};
     tex[0] = 2u | (2u << 4); // Texture 2D
     CHECK(!vulkend_audit_texture_words(tex, 8u, &f));
-    tex[3] = (2u << 13); // 4x MSAA
+    tex[3] = (2u << 13); // 4x MSAA (wired)
+    CHECK(!vulkend_audit_texture_words(tex, 8u, &f));
+    tex[3] = (3u << 13); // 8x MSAA (wired)
+    CHECK(!vulkend_audit_texture_words(tex, 8u, &f));
+    tex[3] = (5u << 13); // 32x MSAA (unsupported)
     CHECK(vulkend_audit_texture_words(tex, 8u, &f));
     CHECK(std::strcmp(f.field_name, "sample_count") == 0);
 }

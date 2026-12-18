@@ -26,6 +26,7 @@ struct SrtTextureDesc {
     uint32_t table_idx = 0;
     uint32_t entry_idx = 0;
     uint64_t plane_va = 0;
+    uint64_t surfaces_va = 0;
     uint64_t surface_bytes = 0;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -42,6 +43,7 @@ struct SrtTextureDesc {
     uint32_t tex_dim = 2;
     uint32_t array_size = 1;
     uint32_t depth = 1;
+    uint8_t log2_samples = 0;
     bool is_attr = false;
     uint8_t attr_freq = 0;
     uint8_t attr_div_r = 0;

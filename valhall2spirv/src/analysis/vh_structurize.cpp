@@ -632,21 +632,189 @@ public:
             uint32_t next_state = kPhaseSelect;
         };
 
-        std::vector<MicroState> states(n);
+        std::vector<std::vector<std::pair<uint32_t, SyncKind>>> bb_syncs(n);
+        std::vector<uint32_t> bb_body_end(n, 0u);
+        std::vector<bool> has_sync(n, false);
         for (uint32_t b = 0u; b < n; ++b) {
             const auto &bb = cfg_.blocks[b];
             const uint32_t body_end = bb.term_is_branch_insn ? (bb.end_pc - 1u) : bb.end_pc;
-            std::vector<std::pair<uint32_t, SyncKind>> syncs;
+            bb_body_end[b] = body_end;
             for (uint32_t pc = bb.start_pc; pc < body_end; ++pc) {
                 const VhInsn &insn = cfg_.insns[pc];
                 const VhLowerRule &rule = kVhLowerRules[insn.opcode];
                 if (vh_is_supported_subgroup(insn)) {
-                    syncs.push_back({pc, (rule.op == VH_LOP_WMASK) ? SyncKind::Wmask : SyncKind::Clper});
+                    bb_syncs[b].push_back({pc, (rule.op == VH_LOP_WMASK) ? SyncKind::Wmask : SyncKind::Clper});
                 } else if (vh_is_supported_mem_atomic_sync(insn) && rule.op == VH_LOP_BARRIER) {
-                    syncs.push_back({pc, SyncKind::Barrier});
+                    bb_syncs[b].push_back({pc, SyncKind::Barrier});
                 }
             }
+            has_sync[b] = !bb_syncs[b].empty();
+        }
+
+        // Collapse empty unconditional trampoline BBs (e.g. waterfall loop edge BBs).
+        std::vector<uint32_t> canon_bb(n);
+        for (uint32_t b = 0u; b < n; ++b) {
+            uint32_t cur = b;
+            for (uint32_t steps = 0u; steps < n; ++steps) {
+                if (cur == 0u || has_sync[cur]) break;
+                const auto &cbb = cfg_.blocks[cur];
+                if (cbb.start_pc != bb_body_end[cur]) break;
+                if (cbb.term_kind != VhTermKind::Fallthrough &&
+                    cbb.term_kind != VhTermKind::UncondBranch) {
+                    break;
+                }
+                if (cbb.succ[0] >= n || cbb.succ[0] == cur) break;
+                cur = cbb.succ[0];
+            }
+            canon_bb[b] = cur;
+        }
+
+        std::vector<uint32_t> pred_count(n, 0u);
+        pred_count[0] = 1u;
+        for (uint32_t b = 0u; b < n; ++b) {
+            if (canon_bb[b] != b) continue;
+            const auto &bb = cfg_.blocks[b];
+            if (bb.term_kind == VhTermKind::Fallthrough ||
+                bb.term_kind == VhTermKind::UncondBranch) {
+                if (bb.succ[0] < n) ++pred_count[canon_bb[bb.succ[0]]];
+            } else if (bb.term_kind == VhTermKind::CondBranch) {
+                if (bb.succ[0] < n) ++pred_count[canon_bb[bb.succ[0]]];
+                if (bb.succ[1] < n) ++pred_count[canon_bb[bb.succ[1]]];
+            }
+        }
+
+        // Plan inline non-sync straight-line chains and SESE diamonds so pure non-subgroup
+        // regions (e.g. unrolled ballot-bit loops) do not inflate the lockstep OpSwitch.
+        enum class TailStepKind : uint8_t { InlineChain, InlineDiamond, ExitTerm };
+        struct TailStep {
+            TailStepKind kind = TailStepKind::ExitTerm;
+            uint32_t bb = 0u;
+            uint32_t then_bb = UINT32_MAX;
+            uint32_t else_bb = UINT32_MAX;
+            uint32_t join_bb = UINT32_MAX;
+            bool inline_join = false;
+        };
+        std::vector<bool> absorbed(n, false);
+        std::vector<std::vector<TailStep>> tail_plans(n);
+        for (uint32_t b = 0u; b < n; ++b) {
+            if (canon_bb[b] != b || absorbed[b]) continue;
+            uint32_t cur = b;
+            for (;;) {
+                const auto &bb = cfg_.blocks[cur];
+                if (bb.term_kind == VhTermKind::Fallthrough ||
+                    bb.term_kind == VhTermKind::UncondBranch) {
+                    const uint32_t nxt = (bb.succ[0] < n) ? canon_bb[bb.succ[0]] : UINT32_MAX;
+                    if (nxt < n && nxt > cur && !has_sync[nxt] &&
+                        pred_count[nxt] == 1u && !absorbed[nxt]) {
+                        absorbed[nxt] = true;
+                        TailStep st{};
+                        st.kind = TailStepKind::InlineChain;
+                        st.bb = nxt;
+                        tail_plans[b].push_back(st);
+                        cur = nxt;
+                        continue;
+                    }
+                    TailStep st{};
+                    st.kind = TailStepKind::ExitTerm;
+                    st.bb = cur;
+                    tail_plans[b].push_back(st);
+                    break;
+                }
+                if (bb.term_kind == VhTermKind::CondBranch && bb.succ[0] < n && bb.succ[1] < n) {
+                    const uint32_t t = canon_bb[bb.succ[0]];
+                    const uint32_t f = canon_bb[bb.succ[1]];
+                    auto is_uncond_to = [&](uint32_t u, uint32_t &out_j) -> bool {
+                        if (u >= n || u <= cur || has_sync[u] || pred_count[u] != 1u || absorbed[u]) {
+                            return false;
+                        }
+                        const auto &ubb = cfg_.blocks[u];
+                        if (ubb.term_kind != VhTermKind::Fallthrough &&
+                            ubb.term_kind != VhTermKind::UncondBranch) {
+                            return false;
+                        }
+                        if (ubb.succ[0] >= n) return false;
+                        out_j = canon_bb[ubb.succ[0]];
+                        return out_j != u;
+                    };
+                    uint32_t jt = UINT32_MAX, jf = UINT32_MAX;
+                    const bool t_ok = is_uncond_to(t, jt);
+                    const bool f_ok = is_uncond_to(f, jf);
+                    if (t != f && t_ok && f_ok && jt == jf) {
+                        absorbed[t] = true;
+                        absorbed[f] = true;
+                        const bool can_j = (jt < n && jt > t && jt > f && !has_sync[jt] &&
+                                            pred_count[jt] == 2u && !absorbed[jt]);
+                        if (can_j) absorbed[jt] = true;
+                        TailStep st{};
+                        st.kind = TailStepKind::InlineDiamond;
+                        st.bb = cur;
+                        st.then_bb = t;
+                        st.else_bb = f;
+                        st.join_bb = jt;
+                        st.inline_join = can_j;
+                        tail_plans[b].push_back(st);
+                        if (can_j) {
+                            cur = jt;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (t != f && t_ok && jt == f) {
+                        absorbed[t] = true;
+                        const bool can_j = (f < n && f > cur && f > t && !has_sync[f] &&
+                                            pred_count[f] == 2u && !absorbed[f]);
+                        if (can_j) absorbed[f] = true;
+                        TailStep st{};
+                        st.kind = TailStepKind::InlineDiamond;
+                        st.bb = cur;
+                        st.then_bb = t;
+                        st.else_bb = UINT32_MAX;
+                        st.join_bb = f;
+                        st.inline_join = can_j;
+                        tail_plans[b].push_back(st);
+                        if (can_j) {
+                            cur = f;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (t != f && f_ok && jf == t) {
+                        absorbed[f] = true;
+                        const bool can_j = (t < n && t > cur && t > f && !has_sync[t] &&
+                                            pred_count[t] == 2u && !absorbed[t]);
+                        if (can_j) absorbed[t] = true;
+                        TailStep st{};
+                        st.kind = TailStepKind::InlineDiamond;
+                        st.bb = cur;
+                        st.then_bb = UINT32_MAX;
+                        st.else_bb = f;
+                        st.join_bb = t;
+                        st.inline_join = can_j;
+                        tail_plans[b].push_back(st);
+                        if (can_j) {
+                            cur = t;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                TailStep st{};
+                st.kind = TailStepKind::ExitTerm;
+                st.bb = cur;
+                tail_plans[b].push_back(st);
+                break;
+            }
+        }
+
+        std::vector<MicroState> states(n);
+        std::vector<bool> state_active(n, false);
+        for (uint32_t b = 0u; b < n; ++b) {
+            if (canon_bb[b] != b || absorbed[b]) continue;
+            const auto &bb = cfg_.blocks[b];
+            const uint32_t body_end = bb_body_end[b];
+            const auto &syncs = bb_syncs[b];
             uint32_t cur_sid = b;
+            state_active[cur_sid] = true;
             states[cur_sid].bb = b;
             states[cur_sid].seg_start = bb.start_pc;
             states[cur_sid].pre_kind = SyncKind::None;
@@ -669,6 +837,7 @@ public:
                 cont.pre_kind = sk;
                 cont.pre_pc = spc;
                 states.push_back(cont);
+                state_active.push_back(true);
                 cur_sid = cont_sid;
             }
             states[cur_sid].seg_end = body_end;
@@ -696,10 +865,12 @@ public:
         const SpvLabelId sm_exit = mod_.alloc_label_id();
 
         std::vector<SpvLabelId> st_lbls(num_states);
-        std::vector<SpvPairLitId> sw_cases(num_states);
+        std::vector<SpvPairLitId> sw_cases;
+        sw_cases.reserve(num_states);
         for (uint32_t s = 0u; s < num_states; ++s) {
+            if (!state_active[s]) continue;
             st_lbls[s] = mod_.alloc_label_id();
-            sw_cases[s] = SpvPairLitId{s, st_lbls[s].as_id()};
+            sw_cases.push_back(SpvPairLitId{s, st_lbls[s].as_id()});
             if (opts_.debug_symbols) {
                 char nm[40];
                 std::snprintf(nm, sizeof(nm), "ls_st%u_bb%u", s, states[s].bb);
@@ -780,6 +951,9 @@ public:
         const SpvId cur_bb_val = mod_.emit_load(t_u32, cur_bb_var);
         const SpvId cur_st = mod_.emit_load(t_u32, state_var);
         const SpvId is_active = mod_.emit_i_equal(t_bool, cur_st, cur_bb_val);
+        mod_.emit_store(sg_tmp0, c0);
+        mod_.emit_store(sg_tmp1, c0);
+        mod_.emit_store(sg_tmp2, mod_.const_u32(1u));
 
         mod_.emit_selection_merge(sm_sw_merge.as_id(), spv::SelectionControlMask::None);
         mod_.emit_switch(disp_phase, sm_default.as_id(), sw_cases);
@@ -839,11 +1013,14 @@ public:
         };
 
         for (uint32_t s = 0u; s < num_states; ++s) {
+            if (!state_active[s]) continue;
             const MicroState &ms = states[s];
             mod_.emit_label_id(st_lbls[s]);
 
             const bool has_pre_wr = (ms.pre_kind == SyncKind::Wmask || ms.pre_kind == SyncKind::Clper);
-            const bool need_active_blk = has_pre_wr || (ms.seg_start < ms.seg_end) || (ms.post_kind == SyncKind::Term);
+            const bool has_post_eval = (ms.post_kind == SyncKind::Wmask || ms.post_kind == SyncKind::Clper);
+            const bool need_active_blk = has_pre_wr || has_post_eval ||
+                                         (ms.seg_start < ms.seg_end) || (ms.post_kind == SyncKind::Term);
             if (need_active_blk) {
                 const SpvLabelId act_then = mod_.alloc_label_id();
                 const SpvLabelId act_merge = mod_.alloc_label_id();
@@ -865,22 +1042,93 @@ public:
                     if (!lower_one_regular(pc)) return false;
                 }
                 if (ms.post_kind == SyncKind::Term) {
-                    const auto &bb = cfg_.blocks[ms.bb];
-                    if (bb.term_kind == VhTermKind::End) {
-                        regs_.flush_block(~0ULL);
-                        mod_.emit_store(state_var, mod_.const_u32(0xFFFFFFFFu));
-                    } else if (bb.term_kind == VhTermKind::Fallthrough ||
-                               bb.term_kind == VhTermKind::UncondBranch) {
-                        regs_.flush_block(~0ULL);
-                        mod_.emit_store(state_var, mod_.const_u32(bb.succ[0]));
-                    } else {
-                        const SpvId cond_b = emit_branch_cond_bool(ctx_, bb.cond);
-                        regs_.flush_block(~0ULL);
-                        const SpvId nxt = mod_.emit_select(
-                            t_u32, cond_b, mod_.const_u32(bb.succ[0]), mod_.const_u32(bb.succ[1]));
-                        mod_.emit_store(state_var, nxt);
+                    const auto &plan = tail_plans[ms.bb];
+                    for (const auto &step : plan) {
+                        if (step.kind == TailStepKind::InlineChain) {
+                            const auto &nbb = cfg_.blocks[step.bb];
+                            for (uint32_t pc = nbb.start_pc; pc < bb_body_end[step.bb]; ++pc) {
+                                if (!lower_one_regular(pc)) return false;
+                            }
+                        } else if (step.kind == TailStepKind::InlineDiamond) {
+                            const auto &cbb = cfg_.blocks[step.bb];
+                            const SpvId cond_b = emit_branch_cond_bool(ctx_, cbb.cond);
+                            regs_.flush_block(~0ULL);
+                            const SpvLabelId d_merge = mod_.alloc_label_id();
+                            const SpvLabelId d_then = (step.then_bb != UINT32_MAX)
+                                                          ? mod_.alloc_label_id()
+                                                          : d_merge;
+                            const SpvLabelId d_else = (step.else_bb != UINT32_MAX)
+                                                          ? mod_.alloc_label_id()
+                                                          : d_merge;
+                            mod_.emit_selection_merge(d_merge.as_id(), spv::SelectionControlMask::None);
+                            mod_.emit_branch_conditional(cond_b, d_then.as_id(), d_else.as_id());
+                            if (step.then_bb != UINT32_MAX) {
+                                mod_.emit_label_id(d_then);
+                                regs_.begin_block(UINT32_MAX);
+                                const auto &tbb = cfg_.blocks[step.then_bb];
+                                for (uint32_t pc = tbb.start_pc; pc < bb_body_end[step.then_bb]; ++pc) {
+                                    if (!lower_one_regular(pc)) return false;
+                                }
+                                regs_.flush_block(~0ULL);
+                                mod_.emit_branch(d_merge.as_id());
+                            }
+                            if (step.else_bb != UINT32_MAX) {
+                                mod_.emit_label_id(d_else);
+                                regs_.begin_block(UINT32_MAX);
+                                const auto &ebb = cfg_.blocks[step.else_bb];
+                                for (uint32_t pc = ebb.start_pc; pc < bb_body_end[step.else_bb]; ++pc) {
+                                    if (!lower_one_regular(pc)) return false;
+                                }
+                                regs_.flush_block(~0ULL);
+                                mod_.emit_branch(d_merge.as_id());
+                            }
+                            mod_.emit_label_id(d_merge);
+                            regs_.begin_block(UINT32_MAX);
+                            if (step.inline_join) {
+                                const auto &jbb = cfg_.blocks[step.join_bb];
+                                for (uint32_t pc = jbb.start_pc; pc < bb_body_end[step.join_bb]; ++pc) {
+                                    if (!lower_one_regular(pc)) return false;
+                                }
+                            } else {
+                                mod_.emit_store(state_var, mod_.const_u32(step.join_bb));
+                            }
+                        } else {
+                            const auto &bb = cfg_.blocks[step.bb];
+                            if (bb.term_kind == VhTermKind::End) {
+                                regs_.flush_block(~0ULL);
+                                mod_.emit_store(state_var, mod_.const_u32(0xFFFFFFFFu));
+                            } else if (bb.term_kind == VhTermKind::Fallthrough ||
+                                       bb.term_kind == VhTermKind::UncondBranch) {
+                                regs_.flush_block(~0ULL);
+                                const uint32_t nxt = (bb.succ[0] < n) ? canon_bb[bb.succ[0]] : 0xFFFFFFFFu;
+                                mod_.emit_store(state_var, mod_.const_u32(nxt));
+                            } else {
+                                const SpvId cond_b = emit_branch_cond_bool(ctx_, bb.cond);
+                                regs_.flush_block(~0ULL);
+                                const uint32_t t = (bb.succ[0] < n) ? canon_bb[bb.succ[0]] : 0xFFFFFFFFu;
+                                const uint32_t f = (bb.succ[1] < n) ? canon_bb[bb.succ[1]] : 0xFFFFFFFFu;
+                                const SpvId nxt = mod_.emit_select(
+                                    t_u32, cond_b, mod_.const_u32(t), mod_.const_u32(f));
+                                mod_.emit_store(state_var, nxt);
+                            }
+                        }
                     }
                 } else {
+                    if (has_post_eval) {
+                        const VhInsn &insn = cfg_.insns[ms.post_pc];
+                        regs_.set_cur_pc_bytes(ms.post_pc * 8u);
+                        if (opts_.debug_symbols) mod_.debug_valhall_pc(ms.post_pc);
+                        if (ms.post_kind == SyncKind::Wmask) {
+                            if (!subgroup_lower_->emit_wmask_lockstep_eval_active(ctx_, insn, sg_tmp0)) {
+                                return false;
+                            }
+                        } else if (ms.post_kind == SyncKind::Clper) {
+                            if (!subgroup_lower_->emit_clper_lockstep_eval_active(ctx_, insn,
+                                                                                  sg_tmp0, sg_tmp1, sg_tmp2)) {
+                                return false;
+                            }
+                        }
+                    }
                     regs_.flush_block(~0ULL);
                 }
                 mod_.emit_branch(act_merge.as_id());
@@ -891,22 +1139,11 @@ public:
                 mod_.emit_store(phase_var, mod_.const_u32(kPhaseSelect));
             } else {
                 const VhInsn &insn = cfg_.insns[ms.post_pc];
-                regs_.set_cur_pc_bytes(ms.post_pc * 8u);
-                if (opts_.debug_symbols) mod_.debug_valhall_pc(ms.post_pc);
                 if (ms.post_kind == SyncKind::Wmask) {
-                    if (!subgroup_lower_->emit_wmask_lockstep_pre(ctx_, insn, is_active,
-                                                                  sg_tmp0, ms.post_ping)) {
-                        return false;
-                    }
                     const uint32_t sg_size = 2u << (static_cast<uint8_t>((insn.raw >> 36) & 0xFu) & 3u);
                     mod_.emit_store(sg_param_var, mod_.const_u32(sg_size));
                     mod_.emit_store(sg_post_op_var, mod_.const_u32(1u + (ms.post_ping & 1u)));
                 } else if (ms.post_kind == SyncKind::Clper) {
-                    if (!subgroup_lower_->emit_clper_lockstep_pre(ctx_, insn, is_active,
-                                                                  sg_tmp0, sg_tmp1, sg_tmp2,
-                                                                  ms.post_ping)) {
-                        return false;
-                    }
                     mod_.emit_store(sg_param_var, mod_.const_u32(VhSubgroupLower::clper_inactive_const(insn)));
                     mod_.emit_store(sg_post_op_var, mod_.const_u32(3u + (ms.post_ping & 1u)));
                 }
@@ -919,19 +1156,36 @@ public:
         mod_.emit_label_id(sm_default);
         mod_.emit_branch(sm_exit.as_id());
 
-        // Shared BB-proposal (emitted once for the entire shader).
+        // Shared pre-barrier publish (WMASK/CLPER) & BB-proposal (emitted once for the entire shader).
         mod_.emit_label_id(sm_sw_merge);
         {
-            const SpvId p_out = mod_.emit_load(t_u32, phase_var);
-            const SpvId need_prop = mod_.emit_i_equal(t_bool, p_out, mod_.const_u32(kPhaseSelect));
-            const SpvLabelId prop_then = mod_.alloc_label_id();
-            const SpvLabelId prop_merge = mod_.alloc_label_id();
-            mod_.emit_selection_merge(prop_merge.as_id(), spv::SelectionControlMask::None);
-            mod_.emit_branch_conditional(need_prop, prop_then.as_id(), prop_merge.as_id());
-            mod_.emit_label_id(prop_then);
-            subgroup_lower_->emit_lockstep_propose_bb(mod_.emit_load(t_u32, state_var), iter_slot_var);
-            mod_.emit_branch(prop_merge.as_id());
-            mod_.emit_label_id(prop_merge);
+            const SpvId pop_out = mod_.emit_load(t_u32, sg_post_op_var);
+            const SpvId need_pub = mod_.emit_i_not_equal(t_bool, pop_out, c0);
+            const SpvLabelId pub_then = mod_.alloc_label_id();
+            const SpvLabelId pub_else = mod_.alloc_label_id();
+            const SpvLabelId pub_merge = mod_.alloc_label_id();
+            mod_.emit_selection_merge(pub_merge.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(need_pub, pub_then.as_id(), pub_else.as_id());
+
+            mod_.emit_label_id(pub_then);
+            subgroup_lower_->emit_lockstep_publish_shared(pop_out, is_active, sg_tmp0);
+            mod_.emit_branch(pub_merge.as_id());
+
+            mod_.emit_label_id(pub_else);
+            {
+                const SpvId p_out = mod_.emit_load(t_u32, phase_var);
+                const SpvId need_prop = mod_.emit_i_equal(t_bool, p_out, mod_.const_u32(kPhaseSelect));
+                const SpvLabelId prop_then = mod_.alloc_label_id();
+                const SpvLabelId prop_merge = mod_.alloc_label_id();
+                mod_.emit_selection_merge(prop_merge.as_id(), spv::SelectionControlMask::None);
+                mod_.emit_branch_conditional(need_prop, prop_then.as_id(), prop_merge.as_id());
+                mod_.emit_label_id(prop_then);
+                subgroup_lower_->emit_lockstep_propose_bb(mod_.emit_load(t_u32, state_var), iter_slot_var);
+                mod_.emit_branch(prop_merge.as_id());
+                mod_.emit_label_id(prop_merge);
+            }
+            mod_.emit_branch(pub_merge.as_id());
+            mod_.emit_label_id(pub_merge);
         }
         mod_.emit_branch(sm_cont.as_id());
 

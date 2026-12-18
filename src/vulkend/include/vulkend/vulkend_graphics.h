@@ -28,6 +28,8 @@ typedef struct vulkend_color_rt {
     vulkend_afbc_desc_t afbc_desc;     /* Used when block_format is AFBC / AFBC_TILED */
     uint64_t guest_va;                 /* Guest LPAE VA for load/store writeback */
     uint32_t row_stride;               /* Linear row stride in bytes (0 -> tight width * bpp) */
+    bool msaa_layered;                 /* Mali RTD wb_msaa == 3: write all sample planes */
+    uint32_t surface_stride;           /* Byte stride between MSAA sample planes (RTD word 11) */
 
     VkAttachmentLoadOp load_op;
     VkAttachmentStoreOp store_op;
@@ -127,6 +129,12 @@ typedef struct vulkend_sampler_desc {
     float max_lod;
     float lod_bias;
     bool non_seamless_cube_map;
+    bool anisotropy_enable;
+    float max_anisotropy;
+    VkBorderColor border_color;
+    bool use_custom_border_color;
+    uint32_t custom_border_rgba[4];
+    VkSamplerReductionMode reduction_mode;
 } vulkend_sampler_desc_t;
 
 /** Vertex buffer binding from guest memory, with optional instanced divisor. */

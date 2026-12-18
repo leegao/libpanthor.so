@@ -341,6 +341,7 @@ bool VulkanRuntime::create_device() {
         vk_.get_phys_props(phys_dev_, &props);
         supported_color_samples_ = props.limits.framebufferColorSampleCounts;
         supported_depth_samples_ = props.limits.framebufferDepthSampleCounts;
+        max_sampler_anisotropy_ = props.limits.maxSamplerAnisotropy > 1.0f ? props.limits.maxSamplerAnisotropy : 1.0f;
         is_llvmpipe_ = (std::strstr(props.deviceName, "llvmpipe") != nullptr);
         if (dbg) {
             std::fprintf(stderr, "[vulkend] create_device: physical device[0]=%s (llvmpipe=%d)\n",
@@ -374,6 +375,20 @@ bool VulkanRuntime::create_device() {
         }
         if (avail_feats.largePoints) {
             enabled_feats.largePoints = VK_TRUE;
+        }
+        if (avail_feats.depthBiasClamp) {
+            enabled_feats.depthBiasClamp = VK_TRUE;
+            has_depth_bias_clamp_ = true;
+        }
+        if (avail_feats.samplerAnisotropy) {
+            enabled_feats.samplerAnisotropy = VK_TRUE;
+            has_sampler_anisotropy_ = true;
+        }
+        if (avail_feats.shaderSampledImageArrayDynamicIndexing) {
+            enabled_feats.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+        }
+        if (avail_feats.imageCubeArray) {
+            enabled_feats.imageCubeArray = VK_TRUE;
         }
     }
 
@@ -598,6 +613,7 @@ bool VulkanRuntime::create_device() {
     LOAD_DEV(create_desc_pool, "vkCreateDescriptorPool");
     LOAD_DEV(destroy_desc_pool, "vkDestroyDescriptorPool");
     LOAD_DEV(alloc_desc_sets, "vkAllocateDescriptorSets");
+    LOAD_DEV(free_desc_sets, "vkFreeDescriptorSets");
     LOAD_DEV(reset_desc_pool, "vkResetDescriptorPool");
     LOAD_DEV(update_desc_sets, "vkUpdateDescriptorSets");
     LOAD_DEV(create_cmd_pool, "vkCreateCommandPool");
@@ -609,6 +625,7 @@ bool VulkanRuntime::create_device() {
     LOAD_DEV(reset_cmd_pool, "vkResetCommandPool");
     LOAD_DEV(cmd_bind_pipeline, "vkCmdBindPipeline");
     LOAD_DEV(cmd_bind_desc_sets, "vkCmdBindDescriptorSets");
+    LOAD_DEV(cmd_push_constants, "vkCmdPushConstants");
     LOAD_DEV(cmd_dispatch, "vkCmdDispatch");
     LOAD_DEV(cmd_pipeline_barrier, "vkCmdPipelineBarrier");
     LOAD_DEV(cmd_pipeline_barrier2, "vkCmdPipelineBarrier2");
@@ -1008,6 +1025,36 @@ void VulkanRuntime::destroy() {
             if (pe.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, pe.mem, nullptr);
         }
         image_pool_.clear();
+    }
+    if (device_ != VK_NULL_HANDLE) {
+        for (auto &kv : msaa_ext_pipes_) {
+            if (kv.second != VK_NULL_HANDLE && vk_.destroy_pipeline) {
+                vk_.destroy_pipeline(device_, kv.second, nullptr);
+            }
+        }
+        msaa_ext_pipes_.clear();
+        if (msaa_ext_vs_ != VK_NULL_HANDLE && vk_.destroy_shader_module) {
+            vk_.destroy_shader_module(device_, msaa_ext_vs_, nullptr);
+            msaa_ext_vs_ = VK_NULL_HANDLE;
+        }
+        for (int k = 0; k < 3; ++k) {
+            if (msaa_ext_fs_[k] != VK_NULL_HANDLE && vk_.destroy_shader_module) {
+                vk_.destroy_shader_module(device_, msaa_ext_fs_[k], nullptr);
+                msaa_ext_fs_[k] = VK_NULL_HANDLE;
+            }
+        }
+        if (msaa_ext_desc_pool_ != VK_NULL_HANDLE && vk_.destroy_desc_pool) {
+            vk_.destroy_desc_pool(device_, msaa_ext_desc_pool_, nullptr);
+            msaa_ext_desc_pool_ = VK_NULL_HANDLE;
+        }
+        if (msaa_ext_pipe_layout_ != VK_NULL_HANDLE && vk_.destroy_pipeline_layout) {
+            vk_.destroy_pipeline_layout(device_, msaa_ext_pipe_layout_, nullptr);
+            msaa_ext_pipe_layout_ = VK_NULL_HANDLE;
+        }
+        if (msaa_ext_set_layout_ != VK_NULL_HANDLE && vk_.destroy_desc_set_layout) {
+            vk_.destroy_desc_set_layout(device_, msaa_ext_set_layout_, nullptr);
+            msaa_ext_set_layout_ = VK_NULL_HANDLE;
+        }
     }
     if (vk_.destroy_render_pass && device_ != VK_NULL_HANDLE) {
         for (auto &kv : render_pass_cache_) {
@@ -1954,56 +2001,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         for (const auto &td : tbl.textures) {
             if (td.plane_va == 0 || td.surface_bytes == 0) continue;
             if (td.is_afbc) {
-                vulkend_afbc_desc_t ad{};
-                ad.width = td.width;
-                ad.height = td.height;
-                ad.bpp = td.bpp;
-                ad.sb_size = static_cast<vulkend_afbc_sb_size_t>(td.afbc_sb_size);
-                ad.ytr = td.afbc_ytr;
-                ad.tiled_headers = td.afbc_tiled_hdr;
-                size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
-                if (vulkend_afbc_calc_layout(&ad, &hdr_bytes, &body_off, &total_bytes) != VULKEND_FAULT_NONE ||
-                    total_bytes == 0 || total_bytes > (64ULL << 20)) {
-                    continue;
-                }
-                /* Read AFBC header first to detect padded body offsets (e.g., RTD body_off > calc_layout body_off). */
-                std::vector<uint8_t> afbc_hdr(hdr_bytes, 0u);
-                if (!vulkend_mem_read(mem_, job.as_nr, td.plane_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
-                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
-                        std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_HDR_READ_FAIL va=0x%llx hdr=%zu\n",
-                                     (unsigned long long)td.plane_va, hdr_bytes);
-                    destroy_imported();
-                    return false;
-                }
-                size_t read_bytes = total_bytes;
-                const size_t sb_payload_bytes = 256u * static_cast<size_t>(td.bpp);
-                for (size_t hoff = 0; hoff + 4u <= hdr_bytes; hoff += 16u) {
-                    uint32_t poff = 0;
-                    std::memcpy(&poff, afbc_hdr.data() + hoff, 4u);
-                    if (poff != 0u && poff != 0xFFFFFFFFu) {
-                        size_t end_off = static_cast<size_t>(poff) + sb_payload_bytes;
-                        if (end_off > read_bytes && end_off <= (64ULL << 20)) {
-                            read_bytes = end_off;
-                        }
-                    }
-                }
-                std::vector<uint8_t> afbc_raw(read_bytes, 0u);
-                size_t read_ok = 0;
-                for (size_t off = 0; off < read_bytes; off += 4096u) {
-                    size_t chunk = std::min<size_t>(4096u, read_bytes - off);
-                    if (!vulkend_mem_read(mem_, job.as_nr, td.plane_va + off,
-                                          afbc_raw.data() + off, chunk, VULKEND_ACCESS_READ).ok) {
-                        break;
-                    }
-                    read_ok += chunk;
-                }
-                if (read_ok < body_off) {
-                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
-                        std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_SHORT_READ va=0x%llx read_ok=%zu body_off=%zu\n",
-                                     (unsigned long long)td.plane_va, read_ok, body_off);
-                    destroy_imported();
-                    return false;
-                }
+                const uint32_t afbc_layers = std::max(1u, td.array_size);
+                const size_t layer_bytes = static_cast<size_t>(td.height) * td.row_stride;
                 ArenaAllocation talloc{};
                 if (!arena_alloc(static_cast<size_t>(td.surface_bytes), 64u, &talloc, stats)) {
                     if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
@@ -2012,13 +2011,79 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                     destroy_imported();
                     return false;
                 }
-                if (vulkend_afbc_decode(&ad, afbc_raw.data(), read_ok,
-                                        static_cast<uint8_t *>(talloc.cpu_ptr), td.row_stride) != VULKEND_FAULT_NONE) {
-                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
-                        std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_DECODE_FAIL va=0x%llx %ux%u bpp=%u\n",
-                                     (unsigned long long)td.plane_va, td.width, td.height, td.bpp);
-                    destroy_imported();
-                    return false;
+                for (uint32_t layer = 0u; layer < afbc_layers; ++layer) {
+                    uint64_t l_va = td.plane_va;
+                    vulkend_afbc_desc_t ad{};
+                    ad.width = td.width;
+                    ad.height = td.height;
+                    ad.bpp = td.bpp;
+                    ad.sb_size = static_cast<vulkend_afbc_sb_size_t>(td.afbc_sb_size);
+                    ad.ytr = td.afbc_ytr;
+                    ad.tiled_headers = td.afbc_tiled_hdr;
+                    if (layer > 0u && td.surfaces_va != 0u) {
+                        uint32_t lp[8] = {};
+                        if (!vulkend_mem_read(mem_, job.as_nr,
+                                              td.surfaces_va + static_cast<uint64_t>(layer) * 32ULL,
+                                              lp, 32u, VULKEND_ACCESS_READ).ok) {
+                            destroy_imported();
+                            return false;
+                        }
+                        l_va = (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | lp[2];
+                        ad.sb_size = static_cast<vulkend_afbc_sb_size_t>((lp[0] >> 8) & 7u);
+                        ad.ytr = ((lp[0] >> 16) & 1u) != 0;
+                        ad.tiled_headers = ((lp[0] >> 19) & 1u) != 0;
+                    }
+                    size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
+                    if (vulkend_afbc_calc_layout(&ad, &hdr_bytes, &body_off, &total_bytes) != VULKEND_FAULT_NONE ||
+                        total_bytes == 0 || total_bytes > (64ULL << 20)) {
+                        destroy_imported();
+                        return false;
+                    }
+                    std::vector<uint8_t> afbc_hdr(hdr_bytes, 0u);
+                    if (!vulkend_mem_read(mem_, job.as_nr, l_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
+                        if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                            std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_HDR_READ_FAIL va=0x%llx layer=%u hdr=%zu\n",
+                                         (unsigned long long)l_va, layer, hdr_bytes);
+                        destroy_imported();
+                        return false;
+                    }
+                    size_t read_bytes = total_bytes;
+                    const size_t sb_payload_bytes = 256u * static_cast<size_t>(td.bpp);
+                    for (size_t hoff = 0; hoff + 4u <= hdr_bytes; hoff += 16u) {
+                        uint32_t poff = 0;
+                        std::memcpy(&poff, afbc_hdr.data() + hoff, 4u);
+                        if (poff != 0u && poff != 0xFFFFFFFFu) {
+                            size_t end_off = static_cast<size_t>(poff) + sb_payload_bytes;
+                            if (end_off > read_bytes && end_off <= (64ULL << 20)) {
+                                read_bytes = end_off;
+                            }
+                        }
+                    }
+                    std::vector<uint8_t> afbc_raw(read_bytes, 0u);
+                    size_t read_ok = 0;
+                    for (size_t off = 0; off < read_bytes; off += 4096u) {
+                        size_t chunk = std::min<size_t>(4096u, read_bytes - off);
+                        if (!vulkend_mem_read(mem_, job.as_nr, l_va + off,
+                                              afbc_raw.data() + off, chunk, VULKEND_ACCESS_READ).ok) {
+                            break;
+                        }
+                        read_ok += chunk;
+                    }
+                    if (read_ok < body_off) {
+                        if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                            std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_SHORT_READ va=0x%llx layer=%u read_ok=%zu body_off=%zu\n",
+                                         (unsigned long long)l_va, layer, read_ok, body_off);
+                        destroy_imported();
+                        return false;
+                    }
+                    uint8_t *dst_layer = static_cast<uint8_t *>(talloc.cpu_ptr) + static_cast<size_t>(layer) * layer_bytes;
+                    if (vulkend_afbc_decode(&ad, afbc_raw.data(), read_ok, dst_layer, td.row_stride) != VULKEND_FAULT_NONE) {
+                        if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                            std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_DECODE_FAIL va=0x%llx layer=%u %ux%u bpp=%u\n",
+                                         (unsigned long long)l_va, layer, td.width, td.height, td.bpp);
+                        destroy_imported();
+                        return false;
+                    }
                 }
                 if (has_bda_ && talloc.bda != 0) {
                     vulkend_mem_bda_register(mem_, job.as_nr, td.plane_va,

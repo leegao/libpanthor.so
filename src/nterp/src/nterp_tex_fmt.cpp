@@ -1026,9 +1026,12 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
         };
         uint32_t payload_off = 0u;
         std::memcpy(&payload_off, hdr, 4u);
-        if (payload_off == 0xFFFFFFFFu) {
+        bool hdr_4_7_zero = (hdr[4] == 0u && hdr[5] == 0u && hdr[6] == 0u && hdr[7] == 0u);
+        if (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero)) {
             std::memcpy(buf, hdr + 8, bpp);
-            inv_ytr(buf);
+            if (payload_off == 0xFFFFFFFFu) {
+                inv_ytr(buf);
+            }
         } else if (payload_off != 0u) {
             const uint32_t sub_cols = sb_w / 4u;
             const uint32_t lx = ux % sb_w;

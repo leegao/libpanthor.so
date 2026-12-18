@@ -1840,7 +1840,13 @@ VhMemLower::TexDirLookup VhMemLower::emit_tex_dir_lookup(SpvId tbl_u32, SpvId id
             const SpvId is_3d = mod_.emit_i_equal(t_bool_, tex_dim_u32, mod_.const_u32(3u));
             const SpvId z_3d = mod_.emit_bitwise_and(t_u32_, zw_u32, mod_.const_u32(0xFFFFu));
             const SpvId z_arr = mod_.emit_shift_right_logical(t_u32_, zw_u32, mod_.const_u32(16u));
-            z = mod_.emit_select(t_u32_, is_3d, z_3d, z_arr);
+            const SpvId z_base = mod_.emit_select(t_u32_, is_3d, z_3d, z_arr);
+            const SpvId is_ms = mod_.emit_logical_and(
+                t_bool_, mod_.emit_logical_not(t_bool_, is_3d),
+                mod_.emit_i_not_equal(t_bool_, ent.log2_samples, c0));
+            const SpvId ms_slice = mod_.emit_i_add(
+                t_u32_, mod_.emit_shift_left_logical(t_u32_, z_arr, ent.log2_samples), z_3d);
+            z = mod_.emit_select(t_u32_, is_ms, ms_slice, z_base);
         }
     }
     const SpvId slice_off = mod_.emit_i_mul(
@@ -2446,6 +2452,9 @@ VhMemLower::TexDirEntry VhMemLower::emit_tex_dir_entry(SpvId tbl_u32, SpvId idx_
     ent.tex_dim = mod_.emit_bitwise_and(
         t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(40ULL))),
         mod_.const_u32(7u));
+    ent.log2_samples = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(43ULL))),
+        mod_.const_u32(7u));
     ent.width = mod_.emit_u_convert(t_u32_, phi_wh);
     ent.height = mod_.emit_u_convert(
         t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_wh, mod_.const_u64(32ULL)));
@@ -2791,7 +2800,28 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
     std::array<SpvId, 4> out_vals = {c0, c0, c0, c0};
 
     if (!is_tex_single) {
-        out_vals = emit_sample_texel_bda(ent, x_val, y_val, z_val, pc_index, nullptr);
+        SpvId sample_val = c0;
+        const bool texel_off = ((insn.raw >> 11) & 1u) != 0u;
+        if (texel_off) {
+            const uint32_t samp_reg = sr_in + ((dim == 0u) ? 1u : 2u) + (array_en ? 1u : 0u);
+            if (samp_reg < 64u) {
+                sample_val = mod_.emit_bitwise_and(
+                    t_u32_,
+                    mod_.emit_shift_right_logical(t_u32_, ctx.regs().read_gpr32(static_cast<uint8_t>(samp_reg)),
+                                                  mod_.const_u32(16u)),
+                    mod_.const_u32(0xFFu));
+            }
+        } else if (!wide) {
+            sample_val = mod_.emit_bitwise_and(
+                t_u32_,
+                mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, handle, mod_.const_u64(40ULL))),
+                mod_.const_u32(0xFFu));
+        }
+        const SpvId is_ms = mod_.emit_i_not_equal(t_bool_, ent.log2_samples, c0);
+        const SpvId ms_z = mod_.emit_i_add(
+            t_u32_, mod_.emit_shift_left_logical(t_u32_, z_val, ent.log2_samples), sample_val);
+        const SpvId eff_z = mod_.emit_select(t_u32_, is_ms, ms_z, z_val);
+        out_vals = emit_sample_texel_bda(ent, x_val, y_val, eff_z, pc_index, nullptr);
     } else {
         const SampDirEntry smp = emit_samp_dir_lookup(smp_tbl_u32, smp_idx_u32);
         const SpvTypeId t_f32 = mod_.type_float(32u);

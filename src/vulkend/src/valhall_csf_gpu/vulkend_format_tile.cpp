@@ -517,16 +517,14 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
             uint32_t base_x = sbx * sb_w;
             uint32_t base_y = sby * sb_h;
 
-            // Solid-color superblock (AFBC v1.2+ solid sentinel or zero-offset all-zero subblocks)
-            bool all_zero_sub = true;
-            for (uint32_t s = 0; s < 16u; ++s) {
-                if (afbc_get_subblock_size(hdr, s) != 0u) { all_zero_sub = false; break; }
-            }
-            if (payload_off == 0xFFFFFFFFu || (payload_off == 0u && all_zero_sub)) {
+            // Solid-color superblock: AFBC v1.2+ spec (payload_off==0, hdr[4..7]==0, color in hdr[8..11])
+            // or legacy solid sentinel (payload_off==0xFFFFFFFFu, color in hdr[8..11]).
+            bool hdr_4_7_zero = (hdr[4] == 0u && hdr[5] == 0u && hdr[6] == 0u && hdr[7] == 0u);
+            if (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero)) {
                 uint8_t px[4] = {};
-                if (payload_off == 0xFFFFFFFFu) {
-                    std::memcpy(px, hdr + 8, 4);
-                    if (desc->ytr) ytr_inverse(px, desc->bpp);
+                std::memcpy(px, hdr + 8, 4);
+                if (desc->ytr && payload_off == 0xFFFFFFFFu) {
+                    ytr_inverse(px, desc->bpp);
                 }
                 for (uint32_t ly = 0; ly < sb_h; ++ly) {
                     if (base_y + ly >= desc->height) break;

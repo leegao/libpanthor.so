@@ -50,6 +50,163 @@ static VkImageType image_type_for_view(VkImageViewType vt) {
     }
 }
 
+
+/* Verified SPIR-V 1.5 shaders (spirv-val --target-env vulkan1.2 clean) for extracting
+ * individual MSAA sample planes into a 1x RT when Mali RTD wb_msaa == 3 (Layered). */
+static const uint32_t kMsaaExtractVsSpv[] = {
+    0x07230203u, 0x00010500u, 0x00070000u, 0x0000001bu, 0x00000000u, 0x00020011u,
+    0x00000001u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0007000fu, 0x00000000u,
+    0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u, 0x00000003u, 0x00040047u,
+    0x00000002u, 0x0000000bu, 0x0000002au, 0x00040047u, 0x00000003u, 0x0000000bu,
+    0x00000000u, 0x00020013u, 0x00000004u, 0x00030021u, 0x00000005u, 0x00000004u,
+    0x00040015u, 0x00000006u, 0x00000020u, 0x00000001u, 0x00030016u, 0x00000007u,
+    0x00000020u, 0x00040017u, 0x00000008u, 0x00000007u, 0x00000004u, 0x00040020u,
+    0x00000009u, 0x00000001u, 0x00000006u, 0x00040020u, 0x0000000au, 0x00000003u,
+    0x00000008u, 0x0004003bu, 0x00000009u, 0x00000002u, 0x00000001u, 0x0004003bu,
+    0x0000000au, 0x00000003u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000000bu,
+    0x00000001u, 0x0004002bu, 0x00000006u, 0x0000000cu, 0x00000002u, 0x0004002bu,
+    0x00000006u, 0x0000000du, 0x00000004u, 0x0004002bu, 0x00000007u, 0x0000000eu,
+    0x00000000u, 0x0004002bu, 0x00000007u, 0x0000000fu, 0x3f800000u, 0x00050036u,
+    0x00000004u, 0x00000001u, 0x00000000u, 0x00000005u, 0x000200f8u, 0x00000010u,
+    0x0004003du, 0x00000006u, 0x00000011u, 0x00000002u, 0x000500c7u, 0x00000006u,
+    0x00000012u, 0x00000011u, 0x0000000bu, 0x00050084u, 0x00000006u, 0x00000013u,
+    0x00000012u, 0x0000000du, 0x00050082u, 0x00000006u, 0x00000014u, 0x00000013u,
+    0x0000000bu, 0x0004006fu, 0x00000007u, 0x00000015u, 0x00000014u, 0x000500c7u,
+    0x00000006u, 0x00000016u, 0x00000011u, 0x0000000cu, 0x00050084u, 0x00000006u,
+    0x00000017u, 0x00000016u, 0x0000000cu, 0x00050082u, 0x00000006u, 0x00000018u,
+    0x00000017u, 0x0000000bu, 0x0004006fu, 0x00000007u, 0x00000019u, 0x00000018u,
+    0x00070050u, 0x00000008u, 0x0000001au, 0x00000015u, 0x00000019u, 0x0000000eu,
+    0x0000000fu, 0x0003003eu, 0x00000003u, 0x0000001au, 0x000100fdu, 0x00010038u,
+};
+static const uint32_t kMsaaExtractFsFloatSpv[] = {
+    0x07230203u, 0x00010500u, 0x00070000u, 0x0000001fu, 0x00000000u, 0x00020011u,
+    0x00000001u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0009000fu, 0x00000004u,
+    0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u, 0x00000003u, 0x00000004u,
+    0x00000005u, 0x00030010u, 0x00000001u, 0x00000007u, 0x00040047u, 0x00000002u,
+    0x0000000bu, 0x0000000fu, 0x00040047u, 0x00000003u, 0x0000001eu, 0x00000000u,
+    0x00040047u, 0x00000004u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000004u,
+    0x00000021u, 0x00000000u, 0x00030047u, 0x00000006u, 0x00000002u, 0x00050048u,
+    0x00000006u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00020013u, 0x00000007u,
+    0x00030021u, 0x00000008u, 0x00000007u, 0x00030016u, 0x00000009u, 0x00000020u,
+    0x00040015u, 0x0000000au, 0x00000020u, 0x00000001u, 0x00040017u, 0x0000000bu,
+    0x00000009u, 0x00000004u, 0x00040017u, 0x0000000cu, 0x0000000au, 0x00000002u,
+    0x00090019u, 0x0000000du, 0x00000009u, 0x00000001u, 0x00000000u, 0x00000000u,
+    0x00000001u, 0x00000001u, 0x00000000u, 0x00040020u, 0x0000000eu, 0x00000000u,
+    0x0000000du, 0x00040020u, 0x0000000fu, 0x00000001u, 0x0000000bu, 0x00040020u,
+    0x00000010u, 0x00000003u, 0x0000000bu, 0x0003001eu, 0x00000006u, 0x0000000au,
+    0x00040020u, 0x00000011u, 0x00000009u, 0x00000006u, 0x00040020u, 0x00000012u,
+    0x00000009u, 0x0000000au, 0x0004003bu, 0x0000000fu, 0x00000002u, 0x00000001u,
+    0x0004003bu, 0x00000010u, 0x00000003u, 0x00000003u, 0x0004003bu, 0x0000000eu,
+    0x00000004u, 0x00000000u, 0x0004003bu, 0x00000011u, 0x00000005u, 0x00000009u,
+    0x0004002bu, 0x0000000au, 0x00000013u, 0x00000000u, 0x00050036u, 0x00000007u,
+    0x00000001u, 0x00000000u, 0x00000008u, 0x000200f8u, 0x00000014u, 0x0004003du,
+    0x0000000bu, 0x00000015u, 0x00000002u, 0x00050051u, 0x00000009u, 0x00000016u,
+    0x00000015u, 0x00000000u, 0x00050051u, 0x00000009u, 0x00000017u, 0x00000015u,
+    0x00000001u, 0x0004006eu, 0x0000000au, 0x00000018u, 0x00000016u, 0x0004006eu,
+    0x0000000au, 0x00000019u, 0x00000017u, 0x00050050u, 0x0000000cu, 0x0000001au,
+    0x00000018u, 0x00000019u, 0x0004003du, 0x0000000du, 0x0000001bu, 0x00000004u,
+    0x00050041u, 0x00000012u, 0x0000001cu, 0x00000005u, 0x00000013u, 0x0004003du,
+    0x0000000au, 0x0000001du, 0x0000001cu, 0x0007005fu, 0x0000000bu, 0x0000001eu,
+    0x0000001bu, 0x0000001au, 0x00000040u, 0x0000001du, 0x0003003eu, 0x00000003u,
+    0x0000001eu, 0x000100fdu, 0x00010038u,
+};
+static const uint32_t kMsaaExtractFsUintSpv[] = {
+    0x07230203u, 0x00010500u, 0x00070000u, 0x00000021u, 0x00000000u, 0x00020011u,
+    0x00000001u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0009000fu, 0x00000004u,
+    0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u, 0x00000003u, 0x00000004u,
+    0x00000005u, 0x00030010u, 0x00000001u, 0x00000007u, 0x00040047u, 0x00000002u,
+    0x0000000bu, 0x0000000fu, 0x00040047u, 0x00000003u, 0x0000001eu, 0x00000000u,
+    0x00040047u, 0x00000004u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000004u,
+    0x00000021u, 0x00000000u, 0x00030047u, 0x00000006u, 0x00000002u, 0x00050048u,
+    0x00000006u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00020013u, 0x00000007u,
+    0x00030021u, 0x00000008u, 0x00000007u, 0x00030016u, 0x00000009u, 0x00000020u,
+    0x00040015u, 0x0000000au, 0x00000020u, 0x00000001u, 0x00040015u, 0x0000000bu,
+    0x00000020u, 0x00000000u, 0x00040017u, 0x0000000cu, 0x00000009u, 0x00000004u,
+    0x00040017u, 0x0000000du, 0x0000000au, 0x00000002u, 0x00040017u, 0x0000000eu,
+    0x0000000bu, 0x00000004u, 0x00090019u, 0x0000000fu, 0x0000000bu, 0x00000001u,
+    0x00000000u, 0x00000000u, 0x00000001u, 0x00000001u, 0x00000000u, 0x00040020u,
+    0x00000010u, 0x00000000u, 0x0000000fu, 0x00040020u, 0x00000011u, 0x00000001u,
+    0x0000000cu, 0x00040020u, 0x00000012u, 0x00000003u, 0x0000000eu, 0x0003001eu,
+    0x00000006u, 0x0000000au, 0x00040020u, 0x00000013u, 0x00000009u, 0x00000006u,
+    0x00040020u, 0x00000014u, 0x00000009u, 0x0000000au, 0x0004003bu, 0x00000011u,
+    0x00000002u, 0x00000001u, 0x0004003bu, 0x00000012u, 0x00000003u, 0x00000003u,
+    0x0004003bu, 0x00000010u, 0x00000004u, 0x00000000u, 0x0004003bu, 0x00000013u,
+    0x00000005u, 0x00000009u, 0x0004002bu, 0x0000000au, 0x00000015u, 0x00000000u,
+    0x00050036u, 0x00000007u, 0x00000001u, 0x00000000u, 0x00000008u, 0x000200f8u,
+    0x00000016u, 0x0004003du, 0x0000000cu, 0x00000017u, 0x00000002u, 0x00050051u,
+    0x00000009u, 0x00000018u, 0x00000017u, 0x00000000u, 0x00050051u, 0x00000009u,
+    0x00000019u, 0x00000017u, 0x00000001u, 0x0004006eu, 0x0000000au, 0x0000001au,
+    0x00000018u, 0x0004006eu, 0x0000000au, 0x0000001bu, 0x00000019u, 0x00050050u,
+    0x0000000du, 0x0000001cu, 0x0000001au, 0x0000001bu, 0x0004003du, 0x0000000fu,
+    0x0000001du, 0x00000004u, 0x00050041u, 0x00000014u, 0x0000001eu, 0x00000005u,
+    0x00000015u, 0x0004003du, 0x0000000au, 0x0000001fu, 0x0000001eu, 0x0007005fu,
+    0x0000000eu, 0x00000020u, 0x0000001du, 0x0000001cu, 0x00000040u, 0x0000001fu,
+    0x0003003eu, 0x00000003u, 0x00000020u, 0x000100fdu, 0x00010038u,
+};
+static const uint32_t kMsaaExtractFsSintSpv[] = {
+    0x07230203u, 0x00010500u, 0x00070000u, 0x00000020u, 0x00000000u, 0x00020011u,
+    0x00000001u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0009000fu, 0x00000004u,
+    0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u, 0x00000003u, 0x00000004u,
+    0x00000005u, 0x00030010u, 0x00000001u, 0x00000007u, 0x00040047u, 0x00000002u,
+    0x0000000bu, 0x0000000fu, 0x00040047u, 0x00000003u, 0x0000001eu, 0x00000000u,
+    0x00040047u, 0x00000004u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000004u,
+    0x00000021u, 0x00000000u, 0x00030047u, 0x00000006u, 0x00000002u, 0x00050048u,
+    0x00000006u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00020013u, 0x00000007u,
+    0x00030021u, 0x00000008u, 0x00000007u, 0x00030016u, 0x00000009u, 0x00000020u,
+    0x00040015u, 0x0000000au, 0x00000020u, 0x00000001u, 0x00040017u, 0x0000000bu,
+    0x00000009u, 0x00000004u, 0x00040017u, 0x0000000cu, 0x0000000au, 0x00000002u,
+    0x00040017u, 0x0000000du, 0x0000000au, 0x00000004u, 0x00090019u, 0x0000000eu,
+    0x0000000au, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000001u,
+    0x00000000u, 0x00040020u, 0x0000000fu, 0x00000000u, 0x0000000eu, 0x00040020u,
+    0x00000010u, 0x00000001u, 0x0000000bu, 0x00040020u, 0x00000011u, 0x00000003u,
+    0x0000000du, 0x0003001eu, 0x00000006u, 0x0000000au, 0x00040020u, 0x00000012u,
+    0x00000009u, 0x00000006u, 0x00040020u, 0x00000013u, 0x00000009u, 0x0000000au,
+    0x0004003bu, 0x00000010u, 0x00000002u, 0x00000001u, 0x0004003bu, 0x00000011u,
+    0x00000003u, 0x00000003u, 0x0004003bu, 0x0000000fu, 0x00000004u, 0x00000000u,
+    0x0004003bu, 0x00000012u, 0x00000005u, 0x00000009u, 0x0004002bu, 0x0000000au,
+    0x00000014u, 0x00000000u, 0x00050036u, 0x00000007u, 0x00000001u, 0x00000000u,
+    0x00000008u, 0x000200f8u, 0x00000015u, 0x0004003du, 0x0000000bu, 0x00000016u,
+    0x00000002u, 0x00050051u, 0x00000009u, 0x00000017u, 0x00000016u, 0x00000000u,
+    0x00050051u, 0x00000009u, 0x00000018u, 0x00000016u, 0x00000001u, 0x0004006eu,
+    0x0000000au, 0x00000019u, 0x00000017u, 0x0004006eu, 0x0000000au, 0x0000001au,
+    0x00000018u, 0x00050050u, 0x0000000cu, 0x0000001bu, 0x00000019u, 0x0000001au,
+    0x0004003du, 0x0000000eu, 0x0000001cu, 0x00000004u, 0x00050041u, 0x00000013u,
+    0x0000001du, 0x00000005u, 0x00000014u, 0x0004003du, 0x0000000au, 0x0000001eu,
+    0x0000001du, 0x0007005fu, 0x0000000du, 0x0000001fu, 0x0000001cu, 0x0000001bu,
+    0x00000040u, 0x0000001eu, 0x0003003eu, 0x00000003u, 0x0000001fu, 0x000100fdu,
+    0x00010038u,
+};
+
+static uint32_t msaa_extract_fmt_kind(VkFormat fmt) {
+    switch (fmt) {
+        case VK_FORMAT_R8_UINT:
+        case VK_FORMAT_R8G8_UINT:
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_B8G8R8A8_UINT:
+        case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+            return 1u;
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_B8G8R8A8_SINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT:
+            return 2u;
+        default:
+            return 0u;
+    }
+}
+
 static bool map_sample_count(uint32_t n, VkSampleCountFlagBits *out) {
     switch (n) {
         case 0:
@@ -809,7 +966,8 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                     vk_rt_fmts[i], VK_IMAGE_ASPECT_COLOR_BIT,
                                     samples, pass->width, pass->height, 1, 1, 1,
                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                                        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                                        VK_IMAGE_USAGE_SAMPLED_BIT,
                                     nullptr, &msaa_rt_images[i])) {
                 cleanup();
                 return false;
@@ -978,15 +1136,21 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                     }
                 }
             } else if (total_slices <= 1u) {
+                const uint32_t eff_row_stride =
+                    (td.block_format == VULKEND_BLOCK_AFBC || td.block_format == VULKEND_BLOCK_AFBC_TILED)
+                        ? 0u : td.row_stride;
                 if (!read_guest_surface_to_linear(mem_, pass->as_nr, td.guest_va,
                                                   td.block_format, &td.afbc_desc,
                                                   td.width, td.height, tfmt.bytes_per_block,
-                                                  td.row_stride, &linear_tex,
+                                                  eff_row_stride, &linear_tex,
                                                   fault_cb, fault_user)) {
                     cleanup();
                     return false;
                 }
             } else {
+                const uint32_t eff_row_stride =
+                    (td.block_format == VULKEND_BLOCK_AFBC || td.block_format == VULKEND_BLOCK_AFBC_TILED)
+                        ? 0u : td.row_stride;
                 const uint64_t def_slice_bytes =
                     static_cast<uint64_t>(td.width) * td.height * tfmt.bytes_per_block;
                 const uint64_t slice_step = td.slice_stride ? static_cast<uint64_t>(td.slice_stride) : def_slice_bytes;
@@ -997,7 +1161,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                                       td.guest_va + static_cast<uint64_t>(sl) * slice_step,
                                                       td.block_format, &td.afbc_desc,
                                                       td.width, td.height, tfmt.bytes_per_block,
-                                                      td.row_stride, &slice_buf,
+                                                      eff_row_stride, &slice_buf,
                                                       fault_cb, fault_user)) {
                         cleanup();
                         return false;
@@ -1074,7 +1238,29 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             sci.compareEnable = sd.compare_enable ? VK_TRUE : VK_FALSE;
             sci.compareOp = sd.compare_op;
             sci.minLod = sd.min_lod;
-            sci.maxLod = sd.max_lod > sd.min_lod ? sd.max_lod : 0.0f;
+            sci.maxLod = sd.max_lod >= sd.min_lod ? sd.max_lod : sd.min_lod;
+            if (sd.anisotropy_enable && has_sampler_anisotropy_) {
+                sci.anisotropyEnable = VK_TRUE;
+                sci.maxAnisotropy = std::min(sd.max_anisotropy > 1.0f ? sd.max_anisotropy : 1.0f,
+                                             max_sampler_anisotropy_);
+            }
+            sci.borderColor = sd.use_custom_border_color
+                                  ? (has_custom_border_color_ ? VK_BORDER_COLOR_FLOAT_CUSTOM_EXT
+                                                              : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK)
+                                  : sd.border_color;
+            VkSamplerReductionModeCreateInfo red_ci{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
+            VkSamplerCustomBorderColorCreateInfoEXT cbc_ci{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
+            if (sd.reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+                red_ci.reductionMode = sd.reduction_mode;
+                red_ci.pNext = sci.pNext;
+                sci.pNext = &red_ci;
+            }
+            if (sd.use_custom_border_color && has_custom_border_color_) {
+                std::memcpy(cbc_ci.customBorderColor.uint32, sd.custom_border_rgba, sizeof(sd.custom_border_rgba));
+                cbc_ci.format = VK_FORMAT_UNDEFINED;
+                cbc_ci.pNext = sci.pNext;
+                sci.pNext = &cbc_ci;
+            }
             VkSampler samp = VK_NULL_HANDLE;
             if (vk_.create_sampler(device_, &sci, nullptr, &samp) != VK_SUCCESS) {
                 cleanup();
@@ -1082,6 +1268,13 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             }
             samplers_to_destroy.push_back(samp);
             bound_samplers[sd.slot] = samp;
+            if (pass->sampler_count == 1u) { for (uint32_t j = 0; j < VULKEND_MAX_GFX_SAMPLERS; ++j) bound_samplers[j] = samp; }
+            if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 3) {
+                std::fprintf(stderr, "[vulkend_smp] slot=%u addr=(%u,%u,%u) min=%u mag=%u mip=%u lod=[%.2f,%.2f] nscm=%u\n",
+                             sd.slot, (unsigned)sci.addressModeU, (unsigned)sci.addressModeV, (unsigned)sci.addressModeW,
+                             (unsigned)sci.minFilter, (unsigned)sci.magFilter, (unsigned)sci.mipmapMode,
+                             (double)sci.minLod, (double)sci.maxLod, (unsigned)sd.non_seamless_cube_map);
+            }
         }
     }
 
@@ -1432,6 +1625,10 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     state_hash = fnv1a_mix(state_hash, &pass->ds.depth_clip_disable, sizeof(pass->ds.depth_clip_disable));
     state_hash = fnv1a_mix(state_hash, &rs_ci.cullMode, sizeof(rs_ci.cullMode));
     state_hash = fnv1a_mix(state_hash, &rs_ci.frontFace, sizeof(rs_ci.frontFace));
+    state_hash = fnv1a_mix(state_hash, &rs_ci.depthBiasEnable, sizeof(rs_ci.depthBiasEnable));
+    state_hash = fnv1a_mix(state_hash, &rs_ci.depthBiasConstantFactor, sizeof(rs_ci.depthBiasConstantFactor));
+    state_hash = fnv1a_mix(state_hash, &rs_ci.depthBiasSlopeFactor, sizeof(rs_ci.depthBiasSlopeFactor));
+    state_hash = fnv1a_mix(state_hash, &rs_ci.depthBiasClamp, sizeof(rs_ci.depthBiasClamp));
     state_hash = fnv1a_mix(state_hash, &ds_ci.depthTestEnable, sizeof(ds_ci.depthTestEnable));
     state_hash = fnv1a_mix(state_hash, &ds_ci.depthWriteEnable, sizeof(ds_ci.depthWriteEnable));
     state_hash = fnv1a_mix(state_hash, &ds_ci.depthCompareOp, sizeof(ds_ci.depthCompareOp));
@@ -1983,10 +2180,12 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     vk_.update_desc_sets(device_, 7u + VULKEND_MAX_COLOR_RTS, writes, 0, nullptr);
 
     /* Allocate readback staging buffers for all stored color attachments. */
+    const uint32_t host_samples = static_cast<uint32_t>(samples);
     ArenaAllocation rt_readback[VULKEND_MAX_COLOR_RTS] = {};
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         if (pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE && pass->rts[i].guest_va != 0) {
-            size_t bytes = static_cast<size_t>(pass->width) * pass->height * rt_fmts[i].bytes_per_block;
+            const uint32_t plane_cnt = (is_msaa && pass->rts[i].msaa_layered) ? host_samples : 1u;
+            size_t bytes = static_cast<size_t>(pass->width) * pass->height * rt_fmts[i].bytes_per_block * plane_cnt;
             if (!arena_alloc(bytes, 64u, &rt_readback[i], stats)) {
                 cleanup();
                 return false;
@@ -2097,9 +2296,11 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         std::memcpy(color_atts[i].clearValue.color.float32, pass->rts[i].clear_color, 16u);
         if (is_msaa) {
             color_atts[i].imageView = msaa_rt_images[i].view;
-            color_atts[i].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-            color_atts[i].resolveImageView = rt_images[i].view;
-            color_atts[i].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            if (!pass->rts[i].msaa_layered) {
+                color_atts[i].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+                color_atts[i].resolveImageView = rt_images[i].view;
+                color_atts[i].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            }
         } else {
             color_atts[i].imageView = rt_images[i].view;
         }
@@ -2253,22 +2454,104 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         vk_.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool, 1);
     }
 
-    /* Copy stored MRT color attachments (1x or resolved) to staging buffers for guest writeback. */
+    /* Copy stored MRT color attachments (1x, MSAA-resolved, or MSAA-layered) to staging buffers. */
+    std::vector<VkDescriptorSet> msaa_ext_sets;
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         if (rt_readback[i].buffer != VK_NULL_HANDLE) {
-            emit_image_barrier(vk_, cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                               rt_att_layout,
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                               VK_ACCESS_TRANSFER_READ_BIT,
-                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT);
-            VkBufferImageCopy region{};
-            region.bufferOffset = rt_readback[i].offset;
-            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageExtent = {pass->width, pass->height, 1};
-            vk_.cmd_copy_img_to_buf(cmd, rt_images[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                    rt_readback[i].buffer, 1, &region);
+            if (is_msaa && pass->rts[i].msaa_layered) {
+                const uint32_t fmt_kind = msaa_extract_fmt_kind(vk_rt_fmts[i]);
+                VkPipeline ext_pipe = get_or_create_msaa_extract_pipeline(vk_rt_fmts[i], fmt_kind);
+                if (ext_pipe == VK_NULL_HANDLE) {
+                    cleanup();
+                    return false;
+                }
+                VkDescriptorSet ext_set = VK_NULL_HANDLE;
+                VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                ds_ai.descriptorPool = msaa_ext_desc_pool_;
+                ds_ai.descriptorSetCount = 1;
+                ds_ai.pSetLayouts = &msaa_ext_set_layout_;
+                if (vk_.alloc_desc_sets(device_, &ds_ai, &ext_set) != VK_SUCCESS) {
+                    cleanup();
+                    return false;
+                }
+                msaa_ext_sets.push_back(ext_set);
+                VkDescriptorImageInfo dii{};
+                dii.imageView = msaa_rt_images[i].view;
+                dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                wds.dstSet = ext_set;
+                wds.dstBinding = 0;
+                wds.descriptorCount = 1;
+                wds.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                wds.pImageInfo = &dii;
+                vk_.update_desc_sets(device_, 1, &wds, 0, nullptr);
+
+                emit_image_barrier(vk_, cmd, msaa_rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                   rt_att_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+                const size_t plane_bytes = static_cast<size_t>(pass->width) * pass->height * rt_fmts[i].bytes_per_block;
+                for (uint32_t s = 0; s < host_samples; ++s) {
+                    emit_image_barrier(vk_, cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                       (s == 0u) ? rt_att_layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                       (s == 0u) ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT,
+                                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                       (s == 0u) ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                    VkRenderingAttachmentInfo ext_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                    ext_att.imageView = rt_images[i].view;
+                    ext_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    ext_att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                    ext_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    VkRenderingInfo ext_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                    ext_ri.renderArea = {{0, 0}, {pass->width, pass->height}};
+                    ext_ri.layerCount = 1;
+                    ext_ri.colorAttachmentCount = 1;
+                    ext_ri.pColorAttachments = &ext_att;
+                    vk_.cmd_begin_rendering(cmd, &ext_ri);
+                    vk_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ext_pipe);
+                    vk_.cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, msaa_ext_pipe_layout_,
+                                           0, 1, &ext_set, 0, nullptr);
+                    VkViewport evp{0.0f, 0.0f, static_cast<float>(pass->width), static_cast<float>(pass->height), 0.0f, 1.0f};
+                    VkRect2D esc{{0, 0}, {pass->width, pass->height}};
+                    vk_.cmd_set_viewport(cmd, 0, 1, &evp);
+                    vk_.cmd_set_scissor(cmd, 0, 1, &esc);
+                    int32_t sid = static_cast<int32_t>(s);
+                    vk_.cmd_push_constants(cmd, msaa_ext_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &sid);
+                    vk_.cmd_draw(cmd, 3, 1, 0, 0);
+                    vk_.cmd_end_rendering(cmd);
+
+                    emit_image_barrier(vk_, cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    VkBufferImageCopy region{};
+                    region.bufferOffset = rt_readback[i].offset + static_cast<VkDeviceSize>(s) * plane_bytes;
+                    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    region.imageExtent = {pass->width, pass->height, 1};
+                    vk_.cmd_copy_img_to_buf(cmd, rt_images[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                            rt_readback[i].buffer, 1, &region);
+                }
+            } else {
+                emit_image_barrier(vk_, cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                   rt_att_layout,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                   VK_ACCESS_TRANSFER_READ_BIT,
+                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkBufferImageCopy region{};
+                region.bufferOffset = rt_readback[i].offset;
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageExtent = {pass->width, pass->height, 1};
+                vk_.cmd_copy_img_to_buf(cmd, rt_images[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        rt_readback[i].buffer, 1, &region);
+            }
         }
     }
 
@@ -2311,6 +2594,10 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
     uint64_t tval = 0;
     bool sub_ok = submit_and_wait_timeline(cmd, &tval, stats);
+    if (!msaa_ext_sets.empty() && vk_.free_desc_sets) {
+        vk_.free_desc_sets(device_, msaa_ext_desc_pool_,
+                           static_cast<uint32_t>(msaa_ext_sets.size()), msaa_ext_sets.data());
+    }
     if (!sub_ok) {
         cleanup();
         return false;
@@ -2399,7 +2686,25 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         if (rt_readback[i].buffer != VK_NULL_HANDLE) {
             const vulkend_color_rt_t &rt = pass->rts[i];
-            if (!write_linear_to_guest_surface(mem_, pass->as_nr, rt.guest_va,
+            if (is_msaa && rt.msaa_layered) {
+                const size_t plane_bytes = static_cast<size_t>(pass->width) * pass->height * rt_fmts[i].bytes_per_block;
+                const auto *base_ptr = static_cast<const uint8_t *>(rt_readback[i].cpu_ptr);
+                for (uint32_t gs = 0; gs < pass->sample_count; ++gs) {
+                    const uint32_t hs = gs % host_samples;
+                    if (!write_linear_to_guest_surface(mem_, pass->as_nr,
+                                                       rt.guest_va + static_cast<uint64_t>(gs) * rt.surface_stride,
+                                                       rt.block_format, &rt.afbc_desc,
+                                                       pass->width, pass->height,
+                                                       rt_fmts[i].bytes_per_block,
+                                                       rt.row_stride,
+                                                       base_ptr + static_cast<size_t>(hs) * plane_bytes,
+                                                       fault_cb, fault_user)) {
+                        wb_ok = false;
+                        break;
+                    }
+                }
+                if (!wb_ok) break;
+            } else if (!write_linear_to_guest_surface(mem_, pass->as_nr, rt.guest_va,
                                                rt.block_format, &rt.afbc_desc,
                                                pass->width, pass->height,
                                                rt_fmts[i].bytes_per_block,
@@ -2528,6 +2833,126 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     return wb_ok;
 }
 
+
+
+bool VulkanRuntime::ensure_msaa_extract_resources() {
+    if (msaa_ext_pipe_layout_ != VK_NULL_HANDLE) return true;
+    if (!vk_.cmd_begin_rendering || !vk_.cmd_end_rendering || !vk_.cmd_push_constants) return false;
+
+    VkDescriptorSetLayoutBinding b{};
+    b.binding = 0;
+    b.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    b.descriptorCount = 1;
+    b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo dsl_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dsl_ci.bindingCount = 1;
+    dsl_ci.pBindings = &b;
+    if (vk_.create_desc_set_layout(device_, &dsl_ci, nullptr, &msaa_ext_set_layout_) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pcr.offset = 0;
+    pcr.size = 4;
+    VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl_ci.setLayoutCount = 1;
+    pl_ci.pSetLayouts = &msaa_ext_set_layout_;
+    pl_ci.pushConstantRangeCount = 1;
+    pl_ci.pPushConstantRanges = &pcr;
+    if (vk_.create_pipeline_layout(device_, &pl_ci, nullptr, &msaa_ext_pipe_layout_) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16};
+    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dp_ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    dp_ci.maxSets = 16;
+    dp_ci.poolSizeCount = 1;
+    dp_ci.pPoolSizes = &ps;
+    if (vk_.create_desc_pool(device_, &dp_ci, nullptr, &msaa_ext_desc_pool_) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkShaderModuleCreateInfo vs_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    vs_ci.codeSize = sizeof(kMsaaExtractVsSpv);
+    vs_ci.pCode = kMsaaExtractVsSpv;
+    if (vk_.create_shader_module(device_, &vs_ci, nullptr, &msaa_ext_vs_) != VK_SUCCESS) return false;
+
+    const uint32_t *fs_codes[3] = {kMsaaExtractFsFloatSpv, kMsaaExtractFsUintSpv, kMsaaExtractFsSintSpv};
+    const size_t fs_sizes[3] = {sizeof(kMsaaExtractFsFloatSpv), sizeof(kMsaaExtractFsUintSpv), sizeof(kMsaaExtractFsSintSpv)};
+    for (int k = 0; k < 3; ++k) {
+        VkShaderModuleCreateInfo fs_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        fs_ci.codeSize = fs_sizes[k];
+        fs_ci.pCode = fs_codes[k];
+        if (vk_.create_shader_module(device_, &fs_ci, nullptr, &msaa_ext_fs_[k]) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
+VkPipeline VulkanRuntime::get_or_create_msaa_extract_pipeline(VkFormat vk_fmt, uint32_t fmt_kind) {
+    if (fmt_kind > 2u || !ensure_msaa_extract_resources()) return VK_NULL_HANDLE;
+    const uint64_t key = (static_cast<uint64_t>(vk_fmt) << 4) | fmt_kind;
+    auto it = msaa_ext_pipes_.find(key);
+    if (it != msaa_ext_pipes_.end()) return it->second;
+
+    VkPipelineShaderStageCreateInfo stages[2] = {};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = msaa_ext_vs_;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = msaa_ext_fs_[fmt_kind];
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dyn_states;
+    VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    rend.colorAttachmentCount = 1;
+    rend.pColorAttachmentFormats = &vk_fmt;
+
+    VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pci.pNext = &rend;
+    pci.stageCount = 2;
+    pci.pStages = stages;
+    pci.pVertexInputState = &vi;
+    pci.pInputAssemblyState = &ia;
+    pci.pViewportState = &vp;
+    pci.pRasterizationState = &rs;
+    pci.pMultisampleState = &ms;
+    pci.pColorBlendState = &cb;
+    pci.pDynamicState = &dyn;
+    pci.layout = msaa_ext_pipe_layout_;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (vk_.create_graphics_pipelines(device_, pipe_cache_, 1, &pci, nullptr, &pipe) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    msaa_ext_pipes_[key] = pipe;
+    return pipe;
+}
 
 VkRenderPass VulkanRuntime::get_or_create_render_pass(const VkFormat *color_fmts,
                                                       const VkAttachmentLoadOp *color_loads,

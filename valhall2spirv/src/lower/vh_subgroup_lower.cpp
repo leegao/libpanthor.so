@@ -183,7 +183,7 @@ void VhSubgroupLower::emit_lockstep_propose_bb(SpvId cur_state_val, SpvId iter_s
     const SpvId c_ptr = mod_.emit_access_chain(t_ptr_wg_u32_, wg_min_bb_ring_, c_idxs);
     (void)mod_.emit_atomic_u_min(t_u32, c_ptr,
                                  mod_.const_u32(kSpvScopeWorkgroup),
-                                 mod_.const_u32(0x0100u),
+                                 mod_.const_u32(kSpvMemSemAcqRelWorkgroup),
                                  cur_state_val);
 }
 
@@ -198,37 +198,69 @@ SpvId VhSubgroupLower::emit_lockstep_read_min_bb(SpvId iter_slot_var) {
     return mod_.emit_load(t_u32, c_ptr);
 }
 
-bool VhSubgroupLower::emit_wmask_lockstep_pre(VhLowerCtx &ctx, const VhInsn &insn,
-                                              SpvId is_active, SpvId tmp_u32_var,
-                                              uint32_t ping_slot) {
+bool VhSubgroupLower::emit_wmask_lockstep_eval_active(VhLowerCtx &ctx, const VhInsn &insn,
+                                                      SpvId tmp_u32_var) {
     const SpvTypeId t_u32 = mod_.type_int(32u, false);
     const SpvTypeId t_bool = mod_.type_bool();
     const bool is_const_true = (insn.num_srcs == 0u || insn.src[0] == 0xFFu || insn.src[0] == 0xC1u);
-    const SpvId arr = (ping_slot & 1u) ? sg_shared_arr1_ : sg_shared_arr_;
-
     if (is_const_true) {
-        mod_.emit_store(tmp_u32_var, mod_.emit_select(t_u32, is_active, mod_.const_u32(1u), mod_.const_u32(0u)));
+        mod_.emit_store(tmp_u32_var, mod_.const_u32(1u));
     } else {
-        mod_.emit_store(tmp_u32_var, mod_.const_u32(0u));
-        const SpvLabelId eval_then = mod_.alloc_label_id();
-        const SpvLabelId eval_merge = mod_.alloc_label_id();
-        mod_.emit_selection_merge(eval_merge.as_id(), spv::SelectionControlMask::None);
-        mod_.emit_branch_conditional(is_active, eval_then.as_id(), eval_merge.as_id());
-        mod_.emit_label_id(eval_then);
-        ctx.regs().begin_sub_block();
         const SpvId pred_u = ctx.decode_src32(insn.src[0], insn.fau_page);
         const SpvId pred_b = mod_.emit_i_not_equal(t_bool, pred_u, mod_.const_u32(0u));
         mod_.emit_store(tmp_u32_var, mod_.emit_select(t_u32, pred_b, mod_.const_u32(1u), mod_.const_u32(0u)));
-        ctx.regs().flush_all();
-        mod_.emit_branch(eval_merge.as_id());
-        mod_.emit_label_id(eval_merge);
     }
-
-    const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
-    const SpvId self_idxs[1] = {lidx};
-    const SpvId self_ptr = mod_.emit_access_chain(t_ptr_wg_u32_, arr, self_idxs);
-    mod_.emit_store(self_ptr, mod_.emit_load(t_u32, tmp_u32_var));
     return !mod_.oom();
+}
+
+void VhSubgroupLower::emit_lockstep_publish_shared(SpvId pop_val, SpvId is_active, SpvId tmp_val_var) {
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_bool = mod_.type_bool();
+    const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
+    const SpvId val = mod_.emit_load(t_u32, tmp_val_var);
+    const SpvId use1 = mod_.emit_logical_or(
+        t_bool,
+        mod_.emit_i_equal(t_bool, pop_val, mod_.const_u32(2u)),
+        mod_.emit_i_equal(t_bool, pop_val, mod_.const_u32(4u)));
+    const SpvId is_clper = mod_.emit_u_greater_than_equal(t_bool, pop_val, mod_.const_u32(3u));
+    const SpvId act_u = mod_.emit_select(t_u32, is_active, mod_.const_u32(1u), mod_.const_u32(0u));
+    const SpvId idxs[1] = {lidx};
+
+    const SpvLabelId arr1_lbl = mod_.alloc_label_id();
+    const SpvLabelId arr0_lbl = mod_.alloc_label_id();
+    const SpvLabelId merge_lbl = mod_.alloc_label_id();
+    mod_.emit_selection_merge(merge_lbl.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(use1, arr1_lbl.as_id(), arr0_lbl.as_id());
+
+    mod_.emit_label_id(arr1_lbl);
+    mod_.emit_store(mod_.emit_access_chain(t_ptr_wg_u32_, sg_shared_arr1_, idxs), val);
+    {
+        const SpvLabelId cl_then = mod_.alloc_label_id();
+        const SpvLabelId cl_merge = mod_.alloc_label_id();
+        mod_.emit_selection_merge(cl_merge.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(is_clper, cl_then.as_id(), cl_merge.as_id());
+        mod_.emit_label_id(cl_then);
+        mod_.emit_store(mod_.emit_access_chain(t_ptr_wg_u32_, sg_active_arr1_, idxs), act_u);
+        mod_.emit_branch(cl_merge.as_id());
+        mod_.emit_label_id(cl_merge);
+    }
+    mod_.emit_branch(merge_lbl.as_id());
+
+    mod_.emit_label_id(arr0_lbl);
+    mod_.emit_store(mod_.emit_access_chain(t_ptr_wg_u32_, sg_shared_arr_, idxs), val);
+    {
+        const SpvLabelId cl_then = mod_.alloc_label_id();
+        const SpvLabelId cl_merge = mod_.alloc_label_id();
+        mod_.emit_selection_merge(cl_merge.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(is_clper, cl_then.as_id(), cl_merge.as_id());
+        mod_.emit_label_id(cl_then);
+        mod_.emit_store(mod_.emit_access_chain(t_ptr_wg_u32_, sg_active_arr_, idxs), act_u);
+        mod_.emit_branch(cl_merge.as_id());
+        mod_.emit_label_id(cl_merge);
+    }
+    mod_.emit_branch(merge_lbl.as_id());
+
+    mod_.emit_label_id(merge_lbl);
 }
 
 void VhSubgroupLower::emit_wmask_lockstep_gather_shared(SpvId use_arr1_bool, SpvId sg_size_val,
@@ -265,14 +297,12 @@ void VhSubgroupLower::emit_wmask_lockstep_gather_shared(SpvId use_arr1_bool, Spv
     mod_.emit_store(out_res_var, ballot);
 }
 
-bool VhSubgroupLower::emit_clper_lockstep_pre(VhLowerCtx &ctx, const VhInsn &insn, SpvId is_active,
-                                              SpvId tmp_s0_var, SpvId tmp_src_var, SpvId tmp_oob_var,
-                                              uint32_t ping_slot) {
+bool VhSubgroupLower::emit_clper_lockstep_eval_active(VhLowerCtx &ctx, const VhInsn &insn,
+                                                      SpvId tmp_s0_var, SpvId tmp_src_var,
+                                                      SpvId tmp_oob_var) {
     const SpvTypeId t_u32 = mod_.type_int(32u, false);
     const SpvTypeId t_i32 = mod_.type_int(32u, true);
     const SpvTypeId t_bool = mod_.type_bool();
-    const SpvId val_arr = (ping_slot & 1u) ? sg_shared_arr1_ : sg_shared_arr_;
-    const SpvId act_arr = (ping_slot & 1u) ? sg_active_arr1_ : sg_active_arr_;
 
     const uint8_t lanes1 = static_cast<uint8_t>((insn.raw >> 26) & 0xFu);
     const uint8_t lane_op = static_cast<uint8_t>((insn.raw >> 32) & 0xFu);
@@ -281,80 +311,59 @@ bool VhSubgroupLower::emit_clper_lockstep_pre(VhLowerCtx &ctx, const VhInsn &ins
     const uint32_t sg_mask = sg_size - 1u;
 
     const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
-    mod_.emit_store(tmp_s0_var, mod_.const_u32(0u));
-    mod_.emit_store(tmp_src_var, lidx);
-    mod_.emit_store(tmp_oob_var, mod_.const_u32(1u));
-
-    const SpvLabelId eval_then = mod_.alloc_label_id();
-    const SpvLabelId eval_merge = mod_.alloc_label_id();
-    mod_.emit_selection_merge(eval_merge.as_id(), spv::SelectionControlMask::None);
-    mod_.emit_branch_conditional(is_active, eval_then.as_id(), eval_merge.as_id());
-    mod_.emit_label_id(eval_then);
-    ctx.regs().begin_sub_block();
-    {
-        const SpvId s0 = ctx.decode_src32(insn.src[0], insn.fau_page);
-        const SpvId raw_s1 = (insn.num_srcs >= 2u && insn.src[1] != 0xFFu)
-                                 ? ctx.decode_src32(insn.src[1], insn.fau_page)
-                                 : mod_.const_u32(0u);
-        const uint32_t byte_idx = (lanes1 >= 4u && lanes1 <= 7u) ? (lanes1 - 4u) : (lanes1 & 3u);
-        SpvId arg = raw_s1;
-        if (byte_idx > 0u) {
-            arg = mod_.emit_shift_right_logical(t_u32, arg, mod_.const_u32(byte_idx * 8u));
-        }
-        arg = mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(0xFFu));
-
-        const SpvId sg_base = mod_.emit_bitwise_and(t_u32, lidx, mod_.const_u32(~sg_mask));
-        const SpvId sg_off = mod_.emit_bitwise_and(t_u32, lidx, mod_.const_u32(sg_mask));
-
-        SpvId src_off_u = mod_.const_u32(0u);
-        SpvId oob = mod_.const_bool(false);
-        switch (lane_op) {
-            case 0u:
-                src_off_u = mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(sg_mask));
-                oob = mod_.emit_u_greater_than_equal(t_bool, arg, mod_.const_u32(sg_size));
-                break;
-            case 1u:
-                src_off_u = mod_.emit_bitwise_xor(t_u32, sg_off,
-                                                  mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(sg_mask)));
-                break;
-            case 2u: {
-                const SpvId sum = mod_.emit_i_add(t_u32, sg_off, arg);
-                oob = mod_.emit_u_greater_than_equal(t_bool, sum, mod_.const_u32(sg_size));
-                src_off_u = mod_.emit_select(t_u32, oob, sg_off, sum);
-                break;
-            }
-            case 3u: {
-                const SpvId diff_s = mod_.emit_i_sub(t_i32, mod_.emit_bitcast(t_i32, sg_off),
-                                                     mod_.emit_bitcast(t_i32, arg));
-                const SpvId neg = mod_.emit_s_less_than(t_bool, diff_s, mod_.const_i32(0));
-                const SpvId diff_u = mod_.emit_bitcast(t_u32, diff_s);
-                const SpvId ge = mod_.emit_u_greater_than_equal(t_bool, diff_u, mod_.const_u32(sg_size));
-                oob = mod_.emit_logical_or(t_bool, neg, ge);
-                src_off_u = mod_.emit_select(t_u32, oob, sg_off, diff_u);
-                break;
-            }
-            case 4u:
-                src_off_u = mod_.emit_bitwise_and(t_u32, mod_.emit_i_add(t_u32, sg_off, arg),
-                                                  mod_.const_u32(sg_mask));
-                break;
-            default:
-                src_off_u = mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(sg_mask));
-                break;
-        }
-        const SpvId src_lane = mod_.emit_i_add(t_u32, sg_base, src_off_u);
-        mod_.emit_store(tmp_s0_var, s0);
-        mod_.emit_store(tmp_src_var, src_lane);
-        mod_.emit_store(tmp_oob_var, mod_.emit_select(t_u32, oob, mod_.const_u32(1u), mod_.const_u32(0u)));
+    const SpvId s0 = ctx.decode_src32(insn.src[0], insn.fau_page);
+    const SpvId raw_s1 = (insn.num_srcs >= 2u && insn.src[1] != 0xFFu)
+                             ? ctx.decode_src32(insn.src[1], insn.fau_page)
+                             : mod_.const_u32(0u);
+    const uint32_t byte_idx = (lanes1 >= 4u && lanes1 <= 7u) ? (lanes1 - 4u) : (lanes1 & 3u);
+    SpvId arg = raw_s1;
+    if (byte_idx > 0u) {
+        arg = mod_.emit_shift_right_logical(t_u32, arg, mod_.const_u32(byte_idx * 8u));
     }
-    ctx.regs().flush_all();
-    mod_.emit_branch(eval_merge.as_id());
-    mod_.emit_label_id(eval_merge);
+    arg = mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(0xFFu));
 
-    const SpvId self_idxs[1] = {lidx};
-    const SpvId self_val_ptr = mod_.emit_access_chain(t_ptr_wg_u32_, val_arr, self_idxs);
-    const SpvId self_act_ptr = mod_.emit_access_chain(t_ptr_wg_u32_, act_arr, self_idxs);
-    mod_.emit_store(self_val_ptr, mod_.emit_load(t_u32, tmp_s0_var));
-    mod_.emit_store(self_act_ptr, mod_.emit_select(t_u32, is_active, mod_.const_u32(1u), mod_.const_u32(0u)));
+    const SpvId sg_base = mod_.emit_bitwise_and(t_u32, lidx, mod_.const_u32(~sg_mask));
+    const SpvId sg_off = mod_.emit_bitwise_and(t_u32, lidx, mod_.const_u32(sg_mask));
+
+    SpvId src_off_u = mod_.const_u32(0u);
+    SpvId oob = mod_.const_bool(false);
+    switch (lane_op) {
+        case 0u:
+            src_off_u = mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(sg_mask));
+            oob = mod_.emit_u_greater_than_equal(t_bool, arg, mod_.const_u32(sg_size));
+            break;
+        case 1u:
+            src_off_u = mod_.emit_bitwise_xor(t_u32, sg_off,
+                                              mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(sg_mask)));
+            break;
+        case 2u: {
+            const SpvId sum = mod_.emit_i_add(t_u32, sg_off, arg);
+            oob = mod_.emit_u_greater_than_equal(t_bool, sum, mod_.const_u32(sg_size));
+            src_off_u = mod_.emit_select(t_u32, oob, sg_off, sum);
+            break;
+        }
+        case 3u: {
+            const SpvId diff_s = mod_.emit_i_sub(t_i32, mod_.emit_bitcast(t_i32, sg_off),
+                                                 mod_.emit_bitcast(t_i32, arg));
+            const SpvId neg = mod_.emit_s_less_than(t_bool, diff_s, mod_.const_i32(0));
+            const SpvId diff_u = mod_.emit_bitcast(t_u32, diff_s);
+            const SpvId ge = mod_.emit_u_greater_than_equal(t_bool, diff_u, mod_.const_u32(sg_size));
+            oob = mod_.emit_logical_or(t_bool, neg, ge);
+            src_off_u = mod_.emit_select(t_u32, oob, sg_off, diff_u);
+            break;
+        }
+        case 4u:
+            src_off_u = mod_.emit_bitwise_and(t_u32, mod_.emit_i_add(t_u32, sg_off, arg),
+                                              mod_.const_u32(sg_mask));
+            break;
+        default:
+            src_off_u = mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(sg_mask));
+            break;
+    }
+    const SpvId src_lane = mod_.emit_i_add(t_u32, sg_base, src_off_u);
+    mod_.emit_store(tmp_s0_var, s0);
+    mod_.emit_store(tmp_src_var, src_lane);
+    mod_.emit_store(tmp_oob_var, mod_.emit_select(t_u32, oob, mod_.const_u32(1u), mod_.const_u32(0u)));
     return !mod_.oom();
 }
 

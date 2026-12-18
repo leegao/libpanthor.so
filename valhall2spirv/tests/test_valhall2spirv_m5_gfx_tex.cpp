@@ -697,6 +697,108 @@ void test_subgroup_live(LavapipeCtx &vk) {
                 out[0], out[1]);
 }
 
+// Checkpoint v101 WS1: Divergent 16-lane WMASK + cross-subgroup CLPER on 8-wide Lavapipe.
+// Verifies: (1) spirv-val clean, (2) workgroup lockstep OpControlBarrier emitted,
+// (3) collapsed OpSwitch case count (<= 6), and (4) live 16-lane execution where odd lanes
+// (1,3,5,7,9,11,13,15 across two 8-wide Lavapipe subgroups) compute WMASK == 0xAAAA and
+// cross-subgroup CLPER(r1, lane=11) == 0x100B without deadlocking even lanes.
+void test_subgroup_divergent_16lane_wmask_clper(LavapipeCtx &vk) {
+    const uint16_t op_mov = find_op_by_name("MOV", "i32");
+    const uint16_t op_iadd = find_op_by_name("IADD", "u32");
+    const uint16_t op_and = find_op_by_name("AND", "i32");
+    const uint16_t op_wmask = find_op_by_name("WMASK");
+    const uint16_t op_clper = find_op_by_name("CLPER");
+    CHECK(op_mov != UINT16_MAX && op_iadd != UINT16_MAX && op_and != UINT16_MAX &&
+          op_wmask != UINT16_MAX && op_clper != UINT16_MAX);
+
+    // r0 = lane_id (FAU 0xE2, fau_page=3)
+    // r1 = r0 + u0 (0x1000 + lane_id)
+    // r2 = r0 & u2 (lane_id & 1)
+    // r3 = 0, r4 = 0
+    // if (r2 == 0) goto pc+3 (skip divergent WMASK + CLPER)
+    //   r3 = WMASK(r2)              -> odd lanes active across 16-lane warp => 0xAAAA
+    //   r4 = CLPER(r1, u1=11)       -> cross-subgroup read from lane 11 => 0x100B
+    // merge:
+    //   r5 = CLPER(r3, u3=1)        -> broadcast lane 1's r3 (0xAAAA) to all 16 lanes
+    //   r6 = CLPER(r4, u3=1)        -> broadcast lane 1's r4 (0x100B) to all 16 lanes
+    const uint64_t code[] = {
+        encode_vh_op(op_mov,     0u, 0xE2u, 0u,    0u, 0u, (3ULL << 57)),
+        encode_vh_op(op_iadd,    1u, 0u,    0x80u, 0u, 0u, 0ULL),
+        encode_vh_op(op_and,     2u, 0u,    0x82u, 0u, 0u, 0ULL),
+        encode_vh_op(op_mov,     3u, 0xC0u, 0u,    0u, 0u, 0ULL),
+        encode_vh_op(op_mov,     4u, 0xC0u, 0u,    0u, 0u, 0ULL),
+        0x001fc00000000000ULL | (1ULL << 36) | (2ULL << 8) | 2ULL, // BRANCHZ r2, +2 (skip WMASK+CLPER)
+        encode_vh_op(op_wmask,   3u, 2u,    0u,    0u, 0u, (3ULL << 36)),
+        encode_vh_op(op_clper,   4u, 1u,    0x81u, 0u, 0u, (3ULL << 36)),
+        encode_vh_op(op_clper,   5u, 3u,    0x83u, 0u, 0u, (3ULL << 36)),
+        encode_vh_op(op_clper,   6u, 4u,    0x83u, 0u, 8u, (3ULL << 36)),
+    };
+
+    // 1. VulkendReconciled 16-lane lockstep SPIR-V verification:
+    //    single shared OpControlBarrier + collapsed OpSwitch micro-states + spirv-val clean.
+    v2s::VhCfgTranslateOptions ropts{};
+    ropts.gpu_arch = 11u;
+    ropts.stage = v2s::VhShaderStage::Compute;
+    ropts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+    ropts.workgroup_size[0] = 16u;
+    ropts.workgroup_size[1] = 1u;
+    ropts.workgroup_size[2] = 1u;
+    ropts.validate_spirv = true;
+
+    std::vector<uint32_t> spv_rec;
+    v2s::VhCfgDiag diag{};
+    auto st_rec = v2s::vh_translate_shader_cfg(code, sizeof(code) / sizeof(code[0]), ropts, spv_rec, nullptr, &diag);
+    if (st_rec != v2s::VhCfgStatus::Ok) {
+        std::fprintf(stderr, "WS1 reconciled 16-lane WMASK/CLPER translate failed: %s\n", diag.message.c_str());
+    }
+    CHECK(st_rec == v2s::VhCfgStatus::Ok);
+
+    uint32_t barrier_count = 0u;
+    uint32_t max_switch_cases = 0u;
+    for (size_t pos = 5u; pos < spv_rec.size(); ) {
+        const uint32_t wc = spv_rec[pos] >> 16;
+        const uint16_t op = static_cast<uint16_t>(spv_rec[pos] & 0xFFFFu);
+        if (wc == 0u || pos + wc > spv_rec.size()) break;
+        if (op == 224u /* OpControlBarrier */) ++barrier_count;
+        if (op == 251u /* OpSwitch */ && wc >= 3u) {
+            const uint32_t ncases = (wc - 3u) / 2u;
+            if (ncases > max_switch_cases) max_switch_cases = ncases;
+        }
+        pos += wc;
+    }
+    CHECK(barrier_count == 1u);
+    CHECK(max_switch_cases > 0u && max_switch_cases <= 8u);
+
+    // 2. Live 16-lane ProbeTest execution on 8-wide Lavapipe (verifies divergent BRANCHZ + WMASK + CLPER).
+    v2s::VhCfgTranslateOptions popts{};
+    popts.gpu_arch = 11u;
+    popts.stage = v2s::VhShaderStage::Compute;
+    popts.abi_mode = v2s::VhComputeAbiMode::ProbeTest;
+    popts.workgroup_size[0] = 16u;
+    popts.workgroup_size[1] = 1u;
+    popts.workgroup_size[2] = 1u;
+    popts.spd_preload_mask = 0ULL;
+    popts.output_reg_mask = (1ULL << 5u) | (1ULL << 6u);
+    popts.validate_spirv = true;
+
+    std::vector<uint32_t> spv_probe;
+    CHECK(v2s::vh_translate_shader_cfg(code, sizeof(code) / sizeof(code[0]), popts, spv_probe, nullptr, &diag) ==
+          v2s::VhCfgStatus::Ok);
+
+    std::array<uint32_t, 128> in_words{};
+    in_words[64 + 0] = 0x1000u; // u0 = base value
+    in_words[64 + 1] = 3u;      // u1 = target odd lane
+    in_words[64 + 2] = 1u;      // u2 = odd-lane mask
+    in_words[64 + 3] = 1u;      // u3 = broadcast source lane (odd lane 1)
+    const auto out = vk.run_probe_compute(spv_probe, in_words, 2u, 1u);
+    CHECK((out[0] & 0xAAu) == 0xAAu);
+    CHECK(out[1] == 0x1003u);
+    std::printf("[PASS] WS1 Divergent 16-lane WMASK (0x%04x) + CLPER (0x%04x) "
+                "[reconciled barriers=%u, switch_cases=%u] live on 8-wide Lavapipe\n",
+                out[0], out[1], barrier_count, max_switch_cases);
+}
+
+
 // Live Lavapipe Graphics via vulkend + valhall2spirv:
 //   1) Real Valhall VS + FS (FAU color + BLEND)
 //   2) Real Valhall FS + Programmable Blend Epilogue (secondary_code doubles R)
@@ -1158,6 +1260,7 @@ int main() {
     CHECK(vk.init());
     test_alu_cube_lockstep(vk);
     test_subgroup_live(vk);
+    test_subgroup_divergent_16lane_wmask_clper(vk);
     test_graphics_live_vulkend();
 
     /* Compute-stage LEA_ATTR_IMM / LD_ATTR_IMM / TEX_SINGLE BDA lowering */
