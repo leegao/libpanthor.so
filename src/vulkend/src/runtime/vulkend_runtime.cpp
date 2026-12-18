@@ -390,6 +390,30 @@ bool VulkanRuntime::create_device() {
         if (avail_feats.imageCubeArray) {
             enabled_feats.imageCubeArray = VK_TRUE;
         }
+        if (avail_feats.textureCompressionETC2) {
+            enabled_feats.textureCompressionETC2 = VK_TRUE;
+            has_etc2_ = true;
+        }
+        if (avail_feats.textureCompressionASTC_LDR) {
+            enabled_feats.textureCompressionASTC_LDR = VK_TRUE;
+            has_astc_ldr_ = true;
+        }
+        if (avail_feats.textureCompressionBC) {
+            enabled_feats.textureCompressionBC = VK_TRUE;
+            has_bc_ = true;
+        }
+        if (avail_feats.dualSrcBlend) {
+            enabled_feats.dualSrcBlend = VK_TRUE;
+            has_dual_src_blend_ = true;
+        }
+        if (avail_feats.logicOp) {
+            enabled_feats.logicOp = VK_TRUE;
+            has_logic_op_ = true;
+        }
+        if (avail_feats.independentBlend) {
+            enabled_feats.independentBlend = VK_TRUE;
+            has_independent_blend_ = true;
+        }
     }
 
     bool ext_vertex_divisor = false;

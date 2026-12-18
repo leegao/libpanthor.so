@@ -441,6 +441,12 @@ private:
     bool has_sampler_anisotropy_ = false;
     bool has_custom_border_color_ = false;
     bool has_sampler_filter_minmax_ = false;
+    bool has_etc2_ = false;
+    bool has_astc_ldr_ = false;
+    bool has_bc_ = false;
+    bool has_dual_src_blend_ = false;
+    bool has_logic_op_ = false;
+    bool has_independent_blend_ = false;
     float max_sampler_anisotropy_ = 1.0f;
     bool has_ext_mem_host_ = false;
     VkDeviceSize min_imported_host_align_ = 4096u;

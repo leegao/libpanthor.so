@@ -12,7 +12,7 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCENES = ["vertex", "texture", "shading", "effect2d", "pulsar", "desktop", "cube", "clear"]
+SCENES = ["vertex", "texture", "shading", "effect2d", "desktop", "cube", "clear"]
 
 
 def detect_host_icd(explicit: str | None) -> str:

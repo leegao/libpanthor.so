@@ -123,14 +123,13 @@ static void test_afbc_and_afrc() {
         CHECK(vulkend_afbc_decode(&cfg, afbc.data(), afbc.size(), dst.data(), stride) == VULKEND_FAULT_NONE);
         CHECK(src == dst);
 
-        // Delta-compressed AFBC subblock (sz_code > 1) -> must fail loud instead of broadcasting 1 pixel
+        // Corrupt delta-compressed AFBC subblock (sz_code=4 too small for 4-channel header+base=6B) -> must trap
         {
-            std::vector<uint8_t> delta_afbc = afbc;
-            // Ensure superblock 0 points to a valid body offset and set subblock 0 size code to 4 (delta-compressed)
+            std::vector<uint8_t> bad_delta = afbc;
             uint32_t valid_off = static_cast<uint32_t>(body_off);
-            std::memcpy(delta_afbc.data(), &valid_off, 4);
-            delta_afbc[4] = static_cast<uint8_t>((delta_afbc[4] & 0xC0u) | 4u);
-            CHECK(vulkend_afbc_decode(&cfg, delta_afbc.data(), delta_afbc.size(), dst.data(), stride) == VULKEND_FAULT_DATA_INVALID);
+            std::memcpy(bad_delta.data(), &valid_off, 4);
+            bad_delta[4] = static_cast<uint8_t>((bad_delta[4] & 0xC0u) | 4u);
+            CHECK(vulkend_afbc_decode(&cfg, bad_delta.data(), bad_delta.size(), dst.data(), stride) == VULKEND_FAULT_DATA_INVALID);
         }
 
         // Corrupt header test -> must trap with VULKEND_FAULT_DATA_INVALID
@@ -167,7 +166,35 @@ static void test_afbc_and_afrc() {
     CHECK(vulkend_afrc_decode(&afrc_desc, afrc_buf.data(), afrc_buf.size(), afrc_out.data(), 32 * 4) == VULKEND_FAULT_DATA_INVALID);
     CHECK(vulkend_afrc_decode(&afrc_desc, afrc_buf.data(), 16, afrc_out.data(), 32 * 4) == VULKEND_FAULT_DATA_INVALID);
 
-    std::printf("  [OK] AFBC v1.0-v1.3 (solid/uncomp/YTR/tiled/delta-fail-loud/corrupt-trap) & AFRC fail-loud verified\n");
+    // Delta-compressed AFBC round-trip across 16/32/64/128 bpp (2/4/8/16 Bpp) + split_block + YTR
+    for (uint32_t bpp : {2u, 4u, 8u, 16u}) {
+        vulkend_afbc_desc_t dcfg{32, 16, bpp, VULKEND_AFBC_SB_16X16, (bpp == 4u), true, true};
+        size_t hdr_b = 0, body_off = 0, total_b = 0;
+        CHECK(vulkend_afbc_calc_layout(&dcfg, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE);
+        uint32_t stride = dcfg.width * bpp;
+        std::vector<uint8_t> src(static_cast<size_t>(dcfg.height) * stride, 0u);
+        for (uint32_t y = 0; y < dcfg.height; ++y) {
+            for (uint32_t x = 0; x < dcfg.width; ++x) {
+                uint8_t *p = &src[y * stride + x * bpp];
+                for (uint32_t c = 0; c < bpp; ++c) {
+                    // Vary low channels with small delta range [0..3] so even 128-bit (16 Bpp) subblocks fit in <=63B
+                    uint32_t d = (c < 4u) ? ((x & 3u) ^ (y & 3u)) : 0u;
+                    p[c] = static_cast<uint8_t>(100u + c * 7u + d);
+                }
+            }
+        }
+        std::vector<uint8_t> enc(total_b, 0u);
+        std::vector<uint8_t> dec(src.size(), 0u);
+        CHECK(vulkend_afbc_encode(&dcfg, src.data(), stride, enc.data(), enc.size()) == VULKEND_FAULT_NONE);
+        // Verify at least one subblock used delta compression (sz_code >= 2)
+        uint32_t sz0 = 0u, off0 = 0u, bytes0 = 0u;
+        CHECK(vulkend_afbc_subblock_info(enc.data(), 0u, bpp, &sz0, &off0, &bytes0) == VULKEND_FAULT_NONE);
+        CHECK(sz0 >= 2u && sz0 <= 63u);
+        CHECK(vulkend_afbc_decode(&dcfg, enc.data(), enc.size(), dec.data(), stride) == VULKEND_FAULT_NONE);
+        CHECK(src == dec);
+    }
+
+    std::printf("  [OK] AFBC v1.0-v1.3 (solid/uncomp/delta-compressed 16-128bpp/YTR/split/tiled/corrupt-trap) & AFRC fail-loud verified\n");
 }
 
 static void test_lavapipe_image_roundtrip() {
@@ -352,10 +379,73 @@ static void test_ddk_vkcube_rt_capture() {
     std::printf("  [OK] DDK r54p3 vkcube_frame1/rt_color_after.bin (%ld B) Morton round-trip bit-exact\n", sz);
 }
 
+
+static void test_etc2_and_ycbcr_decoders() {
+    // 1. ETC2 RGB8 Differential mode: solid (R=16->132, G=8->66, B=24->198) with modifier table 0 (+2)
+    {
+        uint8_t blk[8] = {
+            static_cast<uint8_t>((16u << 3) | 0u), // r0=16, dr=0
+            static_cast<uint8_t>((8u << 3)  | 0u), // g0=8, dg=0
+            static_cast<uint8_t>((24u << 3) | 0u), // b0=24, db=0
+            0x02u,                                 // tbl0=0, tbl1=0, diff=1, flip=0
+            0x00u, 0x00u, 0x00u, 0x00u             // all pixel indices = 0 (+2 modifier)
+        };
+        uint8_t rgba[4 * 4 * 4] = {};
+        CHECK(vulkend_decode_etc2_rgba8(blk, sizeof(blk), 4, 4, false, rgba, 16) == VULKEND_FAULT_NONE);
+        for (uint32_t i = 0; i < 16u; ++i) {
+            CHECK(rgba[i * 4u + 0u] == 134u);
+            CHECK(rgba[i * 4u + 1u] == 68u);
+            CHECK(rgba[i * 4u + 2u] == 200u);
+            CHECK(rgba[i * 4u + 3u] == 255u);
+        }
+    }
+
+    // 2. ETC2 RGBA8 (EAC alpha + ETC2 RGB8): base_alpha=200, mult=0 -> all alpha=200
+    {
+        uint8_t blk[16] = {
+            200u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, // EAC alpha = 200
+            static_cast<uint8_t>((31u << 3) | 0u), 0x00u, 0x00u, 0x02u, // R=255, G=0, B=0
+            0x00u, 0x00u, 0x00u, 0x00u
+        };
+        uint8_t rgba[4 * 4 * 4] = {};
+        CHECK(vulkend_decode_etc2_rgba8(blk, sizeof(blk), 4, 4, true, rgba, 16) == VULKEND_FAULT_NONE);
+        for (uint32_t i = 0; i < 16u; ++i) {
+            CHECK(rgba[i * 4u + 0u] == 255u && rgba[i * 4u + 1u] == 2u &&
+                  rgba[i * 4u + 2u] == 2u && rgba[i * 4u + 3u] == 200u);
+        }
+        // Truncated buffer must fail loud
+        CHECK(vulkend_decode_etc2_rgba8(blk, 8, 4, 4, true, rgba, 16) == VULKEND_FAULT_DATA_INVALID);
+    }
+
+    // 3. YCbCr NV12 and I420 neutral gray (Y=128, U=128, V=128) full-range -> RGB=(128,128,128,255)
+    {
+        uint8_t y_plane[4 * 4];
+        std::memset(y_plane, 128, sizeof(y_plane));
+        uint8_t uv_nv12[2 * 4] = {128, 128, 128, 128, 128, 128, 128, 128};
+        uint8_t u_i420[4] = {128, 128, 128, 128};
+        uint8_t v_i420[4] = {128, 128, 128, 128};
+        uint8_t out_nv12[4 * 4 * 4] = {};
+        uint8_t out_i420[4 * 4 * 4] = {};
+        CHECK(vulkend_ycbcr_to_rgba8(VULKEND_YCBCR_NV12, 4, 4, y_plane, 4, uv_nv12, 4, nullptr, 0,
+                                     true, true, out_nv12, 16) == VULKEND_FAULT_NONE);
+        CHECK(vulkend_ycbcr_to_rgba8(VULKEND_YCBCR_I420, 4, 4, y_plane, 4, u_i420, 2, v_i420, 2,
+                                     false, true, out_i420, 16) == VULKEND_FAULT_NONE);
+        for (uint32_t i = 0; i < 16u; ++i) {
+            CHECK(out_nv12[i * 4u + 0u] == 128u && out_nv12[i * 4u + 1u] == 128u &&
+                  out_nv12[i * 4u + 2u] == 128u && out_nv12[i * 4u + 3u] == 255u);
+            CHECK(out_i420[i * 4u + 0u] == 128u && out_i420[i * 4u + 1u] == 128u &&
+                  out_i420[i * 4u + 2u] == 128u && out_i420[i * 4u + 3u] == 255u);
+        }
+    }
+
+    std::printf("  [OK] ETC2 RGB8/RGBA8+EAC & YCbCr (NV12/I420 BT.601/BT.709) decoders verified\n");
+}
+
 int main() {
     test_mali_format_table();
     test_morton_all_bpps_and_non_pot();
     test_afbc_and_afrc();
+    test_etc2_and_ycbcr_decoders();
     test_lavapipe_image_roundtrip();
     test_ddk_vkcube_rt_capture();
     std::printf("[PASS] test_vulkend_format_tile\n");

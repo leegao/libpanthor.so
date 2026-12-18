@@ -217,19 +217,134 @@ static inline void afbc_set_subblock_size(uint8_t hdr[16], uint32_t idx, uint32_
 // Forward: Y = G, U = (R - G) & 0xFF, V = (B - G) & 0xFF
 // Inverse: G = Y, R = (Y + U) & 0xFF, B = (Y + V) & 0xFF
 static inline void ytr_forward(uint8_t *px, uint32_t bpp) {
-    if (bpp < 3u) return;
+    if (bpp < 3u || bpp > 4u) return;
     uint8_t r = px[0], g = px[1], b = px[2];
     px[0] = g;
     px[1] = static_cast<uint8_t>(r - g);
     px[2] = static_cast<uint8_t>(b - g);
 }
 
+static inline bool afbc_valid_bpp(uint32_t bpp) {
+    return bpp == 1u || bpp == 2u || bpp == 3u || bpp == 4u || bpp == 8u || bpp == 16u;
+}
+
 static inline void ytr_inverse(uint8_t *px, uint32_t bpp) {
-    if (bpp < 3u) return;
+    if (bpp < 3u || bpp > 4u) return;
     uint8_t y = px[0], u = px[1], v = px[2];
     px[0] = static_cast<uint8_t>(y + u);
     px[1] = y;
     px[2] = static_cast<uint8_t>(y + v);
+}
+
+struct AfbcBitWriter {
+    uint8_t *buf;
+    size_t cap;
+    size_t bit_pos;
+
+    bool write_bits(uint32_t val, uint32_t nbits) {
+        if (nbits == 0u) return true;
+        if ((bit_pos + nbits + 7u) / 8u > cap) return false;
+        for (uint32_t i = 0u; i < nbits; ++i) {
+            if ((val >> i) & 1u) {
+                buf[bit_pos >> 3] |= static_cast<uint8_t>(1u << (bit_pos & 7u));
+            }
+            ++bit_pos;
+        }
+        return true;
+    }
+};
+
+struct AfbcBitReader {
+    const uint8_t *buf;
+    size_t len;
+    size_t bit_pos;
+
+    bool read_bits(uint32_t nbits, uint32_t *out) {
+        if (nbits == 0u) {
+            *out = 0u;
+            return true;
+        }
+        if ((bit_pos + nbits + 7u) / 8u > len) return false;
+        uint32_t v = 0u;
+        for (uint32_t i = 0u; i < nbits; ++i) {
+            uint32_t bit = (buf[bit_pos >> 3] >> (bit_pos & 7u)) & 1u;
+            v |= (bit << i);
+            ++bit_pos;
+        }
+        *out = v;
+        return true;
+    }
+};
+
+static inline uint32_t afbc_bits_for_range(uint32_t range) {
+    uint32_t bits = 0u;
+    while (range > 0u) {
+        ++bits;
+        range >>= 1;
+    }
+    return bits;
+}
+
+// Encodes a 4x4 subblock (16 * bpp bytes in post-YTR order) using lossless per-channel
+// base+delta compression when it fits in [2..63] bytes and beats uncompressed storage.
+// Returns the 6-bit sz_code (0=zero, 1=uncompressed, 2..63=compressed byte count).
+static uint32_t afbc_encode_subblock_4x4(const uint8_t *sub_px,
+                                         uint32_t bpp,
+                                         uint8_t *out_buf,
+                                         size_t out_cap,
+                                         size_t *out_written) {
+    const size_t uncomp_bytes = static_cast<size_t>(16u) * bpp;
+    bool all_zero = true;
+    for (size_t i = 0u; i < uncomp_bytes; ++i) {
+        if (sub_px[i] != 0u) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) {
+        *out_written = 0u;
+        return 0u;
+    }
+
+    uint8_t min_v[16] = {};
+    uint8_t bc[16] = {};
+    uint32_t total_delta_bits = 0u;
+    for (uint32_t c = 0u; c < bpp; ++c) {
+        uint8_t lo = 255u, hi = 0u;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            uint8_t v = sub_px[i * bpp + c];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        min_v[c] = lo;
+        bc[c] = static_cast<uint8_t>(afbc_bits_for_range(static_cast<uint32_t>(hi - lo)));
+        total_delta_bits += 16u * bc[c];
+    }
+
+    const size_t total_bits = static_cast<size_t>(bpp) * 12u + total_delta_bits;
+    const size_t comp_bytes = (total_bits + 7u) / 8u;
+    if (comp_bytes >= 2u && comp_bytes <= 63u && comp_bytes < uncomp_bytes && comp_bytes <= out_cap) {
+        std::memset(out_buf, 0, comp_bytes);
+        AfbcBitWriter bw{out_buf, comp_bytes, 0u};
+        bool ok = true;
+        for (uint32_t c = 0u; c < bpp && ok; ++c) ok = bw.write_bits(bc[c], 4u);
+        for (uint32_t c = 0u; c < bpp && ok; ++c) ok = bw.write_bits(min_v[c], 8u);
+        for (uint32_t c = 0u; c < bpp && ok; ++c) {
+            if (bc[c] == 0u) continue;
+            for (uint32_t i = 0u; i < 16u && ok; ++i) {
+                uint32_t delta = static_cast<uint32_t>(sub_px[i * bpp + c] - min_v[c]);
+                ok = bw.write_bits(delta, bc[c]);
+            }
+        }
+        if (ok) {
+            *out_written = comp_bytes;
+            return static_cast<uint32_t>(comp_bytes);
+        }
+    }
+
+    std::memcpy(out_buf, sub_px, uncomp_bytes);
+    *out_written = uncomp_bytes;
+    return 1u;
 }
 
 } // namespace
@@ -365,7 +480,7 @@ vulkend_fault_kind_t vulkend_afbc_calc_layout(const vulkend_afbc_desc_t *desc,
                                               size_t *out_header_bytes,
                                               size_t *out_body_offset,
                                               size_t *out_total_bytes) {
-    if (!desc || desc->width == 0 || desc->height == 0 || desc->bpp == 0 || desc->bpp > 4u) {
+    if (!desc || desc->width == 0 || desc->height == 0 || !afbc_valid_bpp(desc->bpp)) {
         return VULKEND_FAULT_DATA_INVALID;
     }
     uint32_t sb_w = 0, sb_h = 0;
@@ -418,13 +533,12 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
             uint8_t *hdr = afbc_dst + static_cast<size_t>(hidx) * 16u;
             std::memset(hdr, 0, 16u);
 
-            // Check if entire superblock is a single solid color
-            uint8_t first_px[4] = {};
+            uint8_t first_px[16] = {};
             uint32_t base_x = sbx * sb_w;
             uint32_t base_y = sby * sb_h;
             std::memcpy(first_px, linear_src + static_cast<size_t>(base_y) * linear_row_stride +
                         static_cast<size_t>(base_x) * desc->bpp, desc->bpp);
-            bool solid = true;
+            bool solid = (desc->bpp <= 4u);
             for (uint32_t ly = 0; ly < sb_h && solid; ++ly) {
                 uint32_t py = std::min(base_y + ly, desc->height - 1u);
                 const uint8_t *row = linear_src + static_cast<size_t>(py) * linear_row_stride;
@@ -438,18 +552,8 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
             }
 
             if (solid) {
-                // AFBC v1.2+ solid color header: offset=0, all subblock sizes=0,
-                // bytes 8..11 hold solid pixel (after optional YTR).
                 uint8_t enc_px[4] = {first_px[0], first_px[1], first_px[2], first_px[3]};
                 if (desc->ytr) ytr_forward(enc_px, desc->bpp);
-                // Store solid color in header[8..11] with marker bit in header[0..3]=0
-                // Note: subblock sizes 0..15 remain 0; solid marker = 0xFFFFFFFF in bytes 0..3
-                // wait: standard AFBC solid color has offset=0 and color in bytes 8..11 only if
-                // subblock sizes don't overlap. Since bytes 4..15 hold subblock sizes in AFBC v1.0,
-                // AFBC v1.2+ solid color stores offset=0, subblock[0..15]=0 (all zero) AND
-                // solid color at bytes 8..11 when offset==0 and bit 0 of byte 4..7 == 0.
-                // To remain cleanly non-overlapping with subblock sizes, we encode offset=0xFFFFFFFFu
-                // as our solid-color sentinel with color in bytes 8..11 (and also support offset==0 zero-block).
                 uint32_t solid_magic = 0xFFFFFFFFu;
                 std::memcpy(hdr + 0, &solid_magic, 4);
                 std::memcpy(hdr + 8, enc_px, 4);
@@ -458,26 +562,124 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
 
             uint32_t off32 = static_cast<uint32_t>(cursor);
             std::memcpy(hdr + 0, &off32, 4);
-            // Encode all 16 4x4 subblocks as uncompressed (size code = 1 sentinel)
-            for (uint32_t s = 0; s < 16u; ++s) {
-                afbc_set_subblock_size(hdr, s, 1u);
-            }
+            uint8_t sub_px[256] = {};
             for (uint32_t sub_y = 0; sub_y < sub_rows; ++sub_y) {
                 for (uint32_t sub_x = 0; sub_x < sub_cols; ++sub_x) {
+                    uint32_t sidx = sub_y * sub_cols + sub_x;
                     for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
                         uint32_t py = std::min(base_y + sub_y * 4u + py_l, desc->height - 1u);
                         const uint8_t *row = linear_src + static_cast<size_t>(py) * linear_row_stride;
                         for (uint32_t px_l = 0; px_l < 4u; ++px_l) {
                             uint32_t px = std::min(base_x + sub_x * 4u + px_l, desc->width - 1u);
-                            uint8_t tmp[4] = {};
-                            std::memcpy(tmp, row + static_cast<size_t>(px) * desc->bpp, desc->bpp);
-                            if (desc->ytr) ytr_forward(tmp, desc->bpp);
-                            std::memcpy(afbc_dst + cursor, tmp, desc->bpp);
-                            cursor += desc->bpp;
+                            uint8_t *dst_px = sub_px + (py_l * 4u + px_l) * desc->bpp;
+                            std::memcpy(dst_px, row + static_cast<size_t>(px) * desc->bpp, desc->bpp);
+                            if (desc->ytr) ytr_forward(dst_px, desc->bpp);
                         }
                     }
+                    size_t written = 0u;
+                    uint32_t sz_code = afbc_encode_subblock_4x4(
+                        sub_px, desc->bpp, afbc_dst + cursor, afbc_dst_size - cursor, &written);
+                    afbc_set_subblock_size(hdr, sidx, sz_code);
+                    cursor += written;
                 }
             }
+        }
+    }
+    return VULKEND_FAULT_NONE;
+}
+
+uint32_t vulkend_afbc_header_index(uint32_t sbx,
+                                   uint32_t sby,
+                                   uint32_t sb_cols,
+                                   bool tiled_headers) {
+    return afbc_header_index(sbx, sby, sb_cols, tiled_headers);
+}
+
+vulkend_fault_kind_t vulkend_afbc_subblock_info(const uint8_t hdr[16],
+                                                uint32_t sub_idx,
+                                                uint32_t bpp,
+                                                uint32_t *out_sz_code,
+                                                uint32_t *out_sub_offset,
+                                                uint32_t *out_sub_bytes) {
+    if (!hdr || sub_idx >= 16u || !afbc_valid_bpp(bpp)) {
+        return VULKEND_FAULT_DATA_INVALID;
+    }
+    uint32_t offset = 0u;
+    for (uint32_t s = 0u; s < sub_idx; ++s) {
+        uint32_t sz = afbc_get_subblock_size(hdr, s);
+        if (sz == 1u) offset += 16u * bpp;
+        else offset += sz;
+    }
+    uint32_t sz_code = afbc_get_subblock_size(hdr, sub_idx);
+    uint32_t sub_bytes = (sz_code == 1u) ? (16u * bpp) : sz_code;
+    if (out_sz_code) *out_sz_code = sz_code;
+    if (out_sub_offset) *out_sub_offset = offset;
+    if (out_sub_bytes) *out_sub_bytes = sub_bytes;
+    return VULKEND_FAULT_NONE;
+}
+
+vulkend_fault_kind_t vulkend_afbc_decode_subblock(uint32_t sz_code,
+                                                  const uint8_t *sub_data,
+                                                  size_t sub_size,
+                                                  uint32_t bpp,
+                                                  bool ytr,
+                                                  uint8_t *out_4x4) {
+    if (!out_4x4 || !afbc_valid_bpp(bpp)) {
+        return VULKEND_FAULT_DATA_INVALID;
+    }
+    const size_t uncomp_bytes = static_cast<size_t>(16u) * bpp;
+    if (sz_code == 0u) {
+        std::memset(out_4x4, 0, uncomp_bytes);
+        return VULKEND_FAULT_NONE;
+    }
+    if (!sub_data) return VULKEND_FAULT_DATA_INVALID;
+    if (sz_code == 1u) {
+        if (sub_size < uncomp_bytes) return VULKEND_FAULT_DATA_INVALID;
+        std::memcpy(out_4x4, sub_data, uncomp_bytes);
+        if (ytr && bpp >= 3u && bpp <= 4u) {
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                ytr_inverse(out_4x4 + i * bpp, bpp);
+            }
+        }
+        return VULKEND_FAULT_NONE;
+    }
+
+    // Delta-compressed 4x4 subblock (sz_code in [2..63] bytes):
+    // [C x 4-bit bit_count][C x 8-bit base_val][per-channel 16 x bit_count-bit deltas].
+    if (sub_size < sz_code) return VULKEND_FAULT_DATA_INVALID;
+    AfbcBitReader br{sub_data, sz_code, 0u};
+    uint32_t bc[16] = {};
+    uint32_t total_delta_bits = 0u;
+    for (uint32_t c = 0u; c < bpp; ++c) {
+        if (!br.read_bits(4u, &bc[c]) || bc[c] > 8u) {
+            return VULKEND_FAULT_DATA_INVALID;
+        }
+        total_delta_bits += 16u * bc[c];
+    }
+    const size_t req_bits = static_cast<size_t>(bpp) * 12u + total_delta_bits;
+    if ((req_bits + 7u) / 8u > sz_code) {
+        return VULKEND_FAULT_DATA_INVALID;
+    }
+    uint32_t base_v[16] = {};
+    for (uint32_t c = 0u; c < bpp; ++c) {
+        if (!br.read_bits(8u, &base_v[c])) return VULKEND_FAULT_DATA_INVALID;
+    }
+    for (uint32_t c = 0u; c < bpp; ++c) {
+        if (bc[c] == 0u) {
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                out_4x4[i * bpp + c] = static_cast<uint8_t>(base_v[c]);
+            }
+        } else {
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                uint32_t delta = 0u;
+                if (!br.read_bits(bc[c], &delta)) return VULKEND_FAULT_DATA_INVALID;
+                out_4x4[i * bpp + c] = static_cast<uint8_t>((base_v[c] + delta) & 0xFFu);
+            }
+        }
+    }
+    if (ytr && bpp >= 3u && bpp <= 4u) {
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            ytr_inverse(out_4x4 + i * bpp, bpp);
         }
     }
     return VULKEND_FAULT_NONE;
@@ -503,11 +705,11 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
     uint32_t sb_rows = (desc->height + sb_h - 1u) / sb_h;
     uint32_t sub_cols = sb_w / 4u;
     uint32_t sub_rows = sb_h / 4u;
-    const uint32_t uncomp_sub_bytes = 16u * desc->bpp;
 
+    uint8_t sub_out[256] = {};
     for (uint32_t sby = 0; sby < sb_rows; ++sby) {
         for (uint32_t sbx = 0; sbx < sb_cols; ++sbx) {
-            uint32_t hidx = afbc_header_index(sbx, sby, sb_cols, desc->tiled_headers);
+            uint32_t hidx = vulkend_afbc_header_index(sbx, sby, sb_cols, desc->tiled_headers);
             size_t hdr_off = static_cast<size_t>(hidx) * 16u;
             if (hdr_off + 16u > afbc_src_size) return VULKEND_FAULT_DATA_INVALID;
             const uint8_t *hdr = afbc_src + hdr_off;
@@ -520,7 +722,7 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
             // Solid-color superblock: AFBC v1.2+ spec (payload_off==0, hdr[4..7]==0, color in hdr[8..11])
             // or legacy solid sentinel (payload_off==0xFFFFFFFFu, color in hdr[8..11]).
             bool hdr_4_7_zero = (hdr[4] == 0u && hdr[5] == 0u && hdr[6] == 0u && hdr[7] == 0u);
-            if (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero)) {
+            if (desc->bpp <= 4u && (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero))) {
                 uint8_t px[4] = {};
                 std::memcpy(px, hdr + 8, 4);
                 if (desc->ytr && payload_off == 0xFFFFFFFFu) {
@@ -547,47 +749,31 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
                 for (uint32_t sub_x = 0; sub_x < sub_cols; ++sub_x) {
                     uint32_t sidx = sub_y * sub_cols + sub_x;
                     uint32_t sz_code = afbc_get_subblock_size(hdr, sidx);
-                    if (sz_code == 0u) {
-                        // Zero subblock
-                        uint8_t z[4] = {};
-                        for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
-                            uint32_t py = base_y + sub_y * 4u + py_l;
-                            if (py >= desc->height) break;
-                            uint8_t *row = linear_dst + static_cast<size_t>(py) * linear_row_stride;
-                            for (uint32_t px_l = 0; px_l < 4u; ++px_l) {
-                                uint32_t px = base_x + sub_x * 4u + px_l;
-                                if (px >= desc->width) break;
-                                std::memcpy(row + static_cast<size_t>(px) * desc->bpp, z, desc->bpp);
-                            }
-                        }
-                    } else if (sz_code == 1u) {
-                        // Uncompressed 4x4 subblock
-                        if (cursor + uncomp_sub_bytes > afbc_src_size) {
-                            return VULKEND_FAULT_DATA_INVALID;
-                        }
-                        for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
-                            uint32_t py = base_y + sub_y * 4u + py_l;
-                            for (uint32_t px_l = 0; px_l < 4u; ++px_l) {
-                                uint32_t px = base_x + sub_x * 4u + px_l;
-                                uint8_t tmp[4] = {};
-                                std::memcpy(tmp, afbc_src + cursor, desc->bpp);
-                                cursor += desc->bpp;
-                                if (py < desc->height && px < desc->width) {
-                                    if (desc->ytr) ytr_inverse(tmp, desc->bpp);
-                                    uint8_t *row = linear_dst + static_cast<size_t>(py) * linear_row_stride;
-                                    std::memcpy(row + static_cast<size_t>(px) * desc->bpp, tmp, desc->bpp);
-                                }
-                            }
-                        }
-                    } else {
-                        // Delta-compressed AFBC subblocks are not yet decoded; fail loud
-                        // rather than silently broadcasting a single pixel across the 4x4 block.
-                        std::fprintf(stderr,
-                                     "[EMU_FAIL_LOUD] [AFBC_UNSUPPORTED] delta-compressed subblock "
-                                     "sz_code=%u bpp=%u sb=(%u,%u) sub=(%u,%u) img=%ux%u ytr=%d\n",
-                                     sz_code, desc->bpp, sbx, sby, sub_x, sub_y,
-                                     desc->width, desc->height, desc->ytr ? 1 : 0);
+                    uint32_t sub_bytes = (sz_code == 1u) ? (16u * desc->bpp) : sz_code;
+                    if (cursor + sub_bytes > afbc_src_size) {
                         return VULKEND_FAULT_DATA_INVALID;
+                    }
+                    auto sub_st = vulkend_afbc_decode_subblock(
+                        sz_code,
+                        (sub_bytes > 0u) ? (afbc_src + cursor) : nullptr,
+                        sub_bytes,
+                        desc->bpp,
+                        desc->ytr,
+                        sub_out);
+                    if (sub_st != VULKEND_FAULT_NONE) {
+                        return sub_st;
+                    }
+                    cursor += sub_bytes;
+                    for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
+                        uint32_t py = base_y + sub_y * 4u + py_l;
+                        if (py >= desc->height) break;
+                        uint8_t *row = linear_dst + static_cast<size_t>(py) * linear_row_stride;
+                        for (uint32_t px_l = 0; px_l < 4u; ++px_l) {
+                            uint32_t px = base_x + sub_x * 4u + px_l;
+                            if (px >= desc->width) break;
+                            std::memcpy(row + static_cast<size_t>(px) * desc->bpp,
+                                        sub_out + (py_l * 4u + px_l) * desc->bpp, desc->bpp);
+                        }
                     }
                 }
             }
@@ -644,6 +830,291 @@ vulkend_fault_kind_t vulkend_afrc_decode(const vulkend_afrc_desc_t *desc,
                  static_cast<unsigned>(desc->block_size),
                  cu_bytes, desc->width, desc->height);
     return VULKEND_FAULT_DATA_INVALID;
+}
+
+
+static inline uint8_t clamp_u8_i32(int32_t v) {
+    if (v < 0) return 0u;
+    if (v > 255) return 255u;
+    return static_cast<uint8_t>(v);
+}
+
+static inline int32_t etc2_extend_4to8(uint32_t v) { return static_cast<int32_t>((v << 4) | v); }
+static inline int32_t etc2_extend_5to8(uint32_t v) { return static_cast<int32_t>((v << 3) | (v >> 2)); }
+static inline int32_t etc2_extend_6to8(uint32_t v) { return static_cast<int32_t>((v << 2) | (v >> 4)); }
+static inline int32_t etc2_extend_7to8(uint32_t v) { return static_cast<int32_t>((v << 1) | (v >> 6)); }
+
+static void decode_etc2_rgb_block(const uint8_t blk[8], uint8_t out_rgba[16 * 4]) {
+    static constexpr int32_t kModTable[8][4] = {
+        {  2,   8,  -2,   -8}, {  5,  17,  -5,  -17}, {  9,  29,  -9,  -29}, { 13,  42, -13,  -42},
+        { 18,  60, -18,  -60}, { 24,  80, -24,  -80}, { 33, 106, -33, -106}, { 47, 183, -47, -183},
+    };
+    static constexpr int32_t kDistTable[8] = {3, 6, 11, 16, 23, 32, 41, 64};
+
+    const uint32_t hi = (static_cast<uint32_t>(blk[0]) << 24) | (static_cast<uint32_t>(blk[1]) << 16) |
+                        (static_cast<uint32_t>(blk[2]) << 8)  |  static_cast<uint32_t>(blk[3]);
+    const uint32_t lo = (static_cast<uint32_t>(blk[4]) << 24) | (static_cast<uint32_t>(blk[5]) << 16) |
+                        (static_cast<uint32_t>(blk[6]) << 8)  |  static_cast<uint32_t>(blk[7]);
+    const bool diff = ((hi >> 1) & 1u) != 0u;
+    const bool flip = (hi & 1u) != 0u;
+
+    int32_t r0 = static_cast<int32_t>((hi >> 27) & 0x1Fu);
+    int32_t dr = static_cast<int32_t>((hi >> 24) & 0x07u); if (dr >= 4) dr -= 8;
+    int32_t g0 = static_cast<int32_t>((hi >> 19) & 0x1Fu);
+    int32_t dg = static_cast<int32_t>((hi >> 16) & 0x07u); if (dg >= 4) dg -= 8;
+    int32_t b0 = static_cast<int32_t>((hi >> 11) & 0x1Fu);
+    int32_t db = static_cast<int32_t>((hi >> 8)  & 0x07u); if (db >= 4) db -= 8;
+
+    auto get_pix_idx = [&](uint32_t x, uint32_t y) -> uint32_t {
+        const uint32_t bit = x * 4u + y;
+        return (((lo >> (bit + 16u)) & 1u) << 1) | ((lo >> bit) & 1u);
+    };
+
+    if (diff && (r0 + dr < 0 || r0 + dr > 31)) {
+        // ETC2 T-mode
+        const uint32_t r1a = (hi >> 27) & 0x3u;
+        const uint32_t r1b = (hi >> 24) & 0x3u;
+        const uint32_t r1 = (r1a << 2) | r1b;
+        const uint32_t g1 = (hi >> 20) & 0xFu;
+        const uint32_t b1 = (hi >> 16) & 0xFu;
+        const uint32_t r2 = (hi >> 12) & 0xFu;
+        const uint32_t g2 = (hi >> 8)  & 0xFu;
+        const uint32_t b2 = (hi >> 4)  & 0xFu;
+        const uint32_t da = (hi >> 2)  & 0x3u;
+        const uint32_t db_bit = hi & 0x1u;
+        const int32_t dist = kDistTable[(da << 1) | db_bit];
+        const int32_t c0[3] = {etc2_extend_4to8(r1), etc2_extend_4to8(g1), etc2_extend_4to8(b1)};
+        const int32_t c2[3] = {etc2_extend_4to8(r2), etc2_extend_4to8(g2), etc2_extend_4to8(b2)};
+        const int32_t pal[4][3] = {
+            {c0[0], c0[1], c0[2]},
+            {c2[0] + dist, c2[1] + dist, c2[2] + dist},
+            {c2[0], c2[1], c2[2]},
+            {c2[0] - dist, c2[1] - dist, c2[2] - dist},
+        };
+        for (uint32_t y = 0; y < 4u; ++y) {
+            for (uint32_t x = 0; x < 4u; ++x) {
+                const uint32_t pi = get_pix_idx(x, y);
+                uint8_t *dst = out_rgba + (y * 4u + x) * 4u;
+                dst[0] = clamp_u8_i32(pal[pi][0]);
+                dst[1] = clamp_u8_i32(pal[pi][1]);
+                dst[2] = clamp_u8_i32(pal[pi][2]);
+                dst[3] = 255u;
+            }
+        }
+        return;
+    }
+
+    if (diff && (g0 + dg < 0 || g0 + dg > 31)) {
+        // ETC2 H-mode
+        const uint32_t r1 = (hi >> 27) & 0xFu;
+        const uint32_t g1 = (((hi >> 24) & 0x7u) << 1) | ((hi >> 20) & 0x1u);
+        const uint32_t b1 = (((hi >> 19) & 0x1u) << 3) | ((hi >> 15) & 0x7u);
+        const uint32_t r2 = (hi >> 11) & 0xFu;
+        const uint32_t g2 = (hi >> 7)  & 0xFu;
+        const uint32_t b2 = (hi >> 3)  & 0xFu;
+        const uint32_t c1_val = (r1 << 8) | (g1 << 4) | b1;
+        const uint32_t c2_val = (r2 << 8) | (g2 << 4) | b2;
+        const uint32_t da = ((hi >> 2) & 0x1u);
+        const uint32_t db_bit = (hi & 0x1u);
+        const uint32_t d_idx = (da << 2) | (db_bit << 1) | (c1_val >= c2_val ? 1u : 0u);
+        const int32_t dist = kDistTable[d_idx];
+        const int32_t c1[3] = {etc2_extend_4to8(r1), etc2_extend_4to8(g1), etc2_extend_4to8(b1)};
+        const int32_t c2[3] = {etc2_extend_4to8(r2), etc2_extend_4to8(g2), etc2_extend_4to8(b2)};
+        const int32_t pal[4][3] = {
+            {c1[0] + dist, c1[1] + dist, c1[2] + dist},
+            {c1[0] - dist, c1[1] - dist, c1[2] - dist},
+            {c2[0] + dist, c2[1] + dist, c2[2] + dist},
+            {c2[0] - dist, c2[1] - dist, c2[2] - dist},
+        };
+        for (uint32_t y = 0; y < 4u; ++y) {
+            for (uint32_t x = 0; x < 4u; ++x) {
+                const uint32_t pi = get_pix_idx(x, y);
+                uint8_t *dst = out_rgba + (y * 4u + x) * 4u;
+                dst[0] = clamp_u8_i32(pal[pi][0]);
+                dst[1] = clamp_u8_i32(pal[pi][1]);
+                dst[2] = clamp_u8_i32(pal[pi][2]);
+                dst[3] = 255u;
+            }
+        }
+        return;
+    }
+
+    if (diff && (b0 + db < 0 || b0 + db > 31)) {
+        // ETC2 Planar mode
+        const int32_t ro = etc2_extend_6to8((hi >> 25) & 0x3Fu);
+        const int32_t go = etc2_extend_7to8((((hi >> 24) & 0x1u) << 6) | ((hi >> 17) & 0x3Fu));
+        const int32_t bo = etc2_extend_6to8((((hi >> 16) & 0x1u) << 5) | (((hi >> 11) & 0x3u) << 3) |
+                                            (((hi >> 7) & 0x7u)));
+        const int32_t rh = etc2_extend_6to8((((hi >> 2) & 0x1Fu) << 1) | (hi & 0x1u));
+        const int32_t gh = etc2_extend_7to8((lo >> 25) & 0x7Fu);
+        const int32_t bh = etc2_extend_6to8((lo >> 19) & 0x3Fu);
+        const int32_t rv = etc2_extend_6to8((lo >> 13) & 0x3Fu);
+        const int32_t gv = etc2_extend_7to8((lo >> 6)  & 0x7Fu);
+        const int32_t bv = etc2_extend_6to8(lo & 0x3Fu);
+        for (uint32_t y = 0; y < 4u; ++y) {
+            for (uint32_t x = 0; x < 4u; ++x) {
+                uint8_t *dst = out_rgba + (y * 4u + x) * 4u;
+                dst[0] = clamp_u8_i32((static_cast<int32_t>(x) * (rh - ro) + static_cast<int32_t>(y) * (rv - ro) + 4 * ro + 2) >> 2);
+                dst[1] = clamp_u8_i32((static_cast<int32_t>(x) * (gh - go) + static_cast<int32_t>(y) * (gv - go) + 4 * go + 2) >> 2);
+                dst[2] = clamp_u8_i32((static_cast<int32_t>(x) * (bh - bo) + static_cast<int32_t>(y) * (bv - bo) + 4 * bo + 2) >> 2);
+                dst[3] = 255u;
+            }
+        }
+        return;
+    }
+
+    // ETC1 Individual / Differential mode
+    int32_t base[2][3];
+    if (diff) {
+        base[0][0] = etc2_extend_5to8(static_cast<uint32_t>(r0));
+        base[0][1] = etc2_extend_5to8(static_cast<uint32_t>(g0));
+        base[0][2] = etc2_extend_5to8(static_cast<uint32_t>(b0));
+        base[1][0] = etc2_extend_5to8(static_cast<uint32_t>(r0 + dr));
+        base[1][1] = etc2_extend_5to8(static_cast<uint32_t>(g0 + dg));
+        base[1][2] = etc2_extend_5to8(static_cast<uint32_t>(b0 + db));
+    } else {
+        base[0][0] = etc2_extend_4to8((hi >> 28) & 0xFu);
+        base[1][0] = etc2_extend_4to8((hi >> 24) & 0xFu);
+        base[0][1] = etc2_extend_4to8((hi >> 20) & 0xFu);
+        base[1][1] = etc2_extend_4to8((hi >> 16) & 0xFu);
+        base[0][2] = etc2_extend_4to8((hi >> 12) & 0xFu);
+        base[1][2] = etc2_extend_4to8((hi >> 8)  & 0xFu);
+    }
+    const uint32_t tbl[2] = {(hi >> 5) & 7u, (hi >> 2) & 7u};
+    for (uint32_t y = 0; y < 4u; ++y) {
+        for (uint32_t x = 0; x < 4u; ++x) {
+            const uint32_t sub = flip ? (y >= 2u ? 1u : 0u) : (x >= 2u ? 1u : 0u);
+            const uint32_t pi = get_pix_idx(x, y);
+            const int32_t m = kModTable[tbl[sub]][pi];
+            uint8_t *dst = out_rgba + (y * 4u + x) * 4u;
+            dst[0] = clamp_u8_i32(base[sub][0] + m);
+            dst[1] = clamp_u8_i32(base[sub][1] + m);
+            dst[2] = clamp_u8_i32(base[sub][2] + m);
+            dst[3] = 255u;
+        }
+    }
+}
+
+static void decode_eac_alpha_block(const uint8_t blk[8], uint8_t out_rgba[16 * 4]) {
+    static constexpr int32_t kAlphaMod[16][8] = {
+        {-3,-6,-9,-15, 2, 5, 8,14}, {-3,-7,-10,-13, 2, 6, 9,12},
+        {-2,-5,-8,-13, 1, 4, 7,12}, {-2,-4, -6,-13, 1, 3, 5,12},
+        {-3,-6,-8,-12, 2, 5, 7,11}, {-3,-7, -9,-11, 2, 6, 8,10},
+        {-4,-7,-8,-11, 3, 6, 7,10}, {-3,-5, -8,-11, 2, 4, 7,10},
+        {-2,-6,-8,-10, 1, 5, 7, 9}, {-2,-5, -8,-10, 1, 4, 7, 9},
+        {-2,-4,-8,-10, 1, 3, 7, 9}, {-2,-5, -7,-10, 1, 4, 6, 9},
+        {-3,-4,-7,-10, 2, 3, 6, 9}, {-1,-2, -3,-10, 0, 1, 2, 9},
+        {-4,-6,-8, -9, 3, 5, 7, 8}, {-3,-5, -7, -9, 2, 4, 6, 8},
+    };
+    const int32_t base = static_cast<int32_t>(blk[0]);
+    const int32_t mult = static_cast<int32_t>((blk[1] >> 4) & 0xFu);
+    const uint32_t tbl = blk[1] & 0xFu;
+    uint64_t bits = 0ULL;
+    for (uint32_t i = 2u; i < 8u; ++i) bits = (bits << 8) | static_cast<uint64_t>(blk[i]);
+    for (uint32_t x = 0; x < 4u; ++x) {
+        for (uint32_t y = 0; y < 4u; ++y) {
+            const uint32_t linear = x * 4u + y;
+            const uint32_t idx = static_cast<uint32_t>((bits >> (45u - linear * 3u)) & 7u);
+            out_rgba[(y * 4u + x) * 4u + 3u] = clamp_u8_i32(base + kAlphaMod[tbl][idx] * mult);
+        }
+    }
+}
+
+vulkend_fault_kind_t vulkend_decode_etc2_rgba8(const uint8_t *etc2_src,
+                                               size_t etc2_size,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               bool has_alpha,
+                                               uint8_t *rgba_dst,
+                                               uint32_t dst_row_stride) {
+    if (!etc2_src || !rgba_dst || width == 0u || height == 0u) return VULKEND_FAULT_DATA_INVALID;
+    if (dst_row_stride < width * 4u) return VULKEND_FAULT_DATA_INVALID;
+    const uint32_t bx = (width + 3u) / 4u;
+    const uint32_t by = (height + 3u) / 4u;
+    const size_t blk_bytes = has_alpha ? 16u : 8u;
+    if (etc2_size < static_cast<size_t>(bx) * by * blk_bytes) return VULKEND_FAULT_DATA_INVALID;
+
+    uint8_t blk_px[16 * 4];
+    for (uint32_t y = 0u; y < by; ++y) {
+        for (uint32_t x = 0u; x < bx; ++x) {
+            const uint8_t *bptr = etc2_src + (static_cast<size_t>(y) * bx + x) * blk_bytes;
+            if (has_alpha) {
+                decode_etc2_rgb_block(bptr + 8u, blk_px);
+                decode_eac_alpha_block(bptr, blk_px);
+            } else {
+                decode_etc2_rgb_block(bptr, blk_px);
+            }
+            for (uint32_t ly = 0u; ly < 4u; ++ly) {
+                const uint32_t py = y * 4u + ly;
+                if (py >= height) break;
+                uint8_t *row = rgba_dst + static_cast<size_t>(py) * dst_row_stride;
+                for (uint32_t lx = 0u; lx < 4u; ++lx) {
+                    const uint32_t px = x * 4u + lx;
+                    if (px >= width) break;
+                    std::memcpy(row + static_cast<size_t>(px) * 4u, blk_px + (ly * 4u + lx) * 4u, 4u);
+                }
+            }
+        }
+    }
+    return VULKEND_FAULT_NONE;
+}
+
+vulkend_fault_kind_t vulkend_ycbcr_to_rgba8(vulkend_ycbcr_layout_t layout,
+                                            uint32_t width,
+                                            uint32_t height,
+                                            const uint8_t *y_plane,
+                                            uint32_t y_stride,
+                                            const uint8_t *u_or_uv_plane,
+                                            uint32_t uv_stride,
+                                            const uint8_t *v_plane,
+                                            uint32_t v_stride,
+                                            bool bt709,
+                                            bool full_range,
+                                            uint8_t *rgba_dst,
+                                            uint32_t dst_row_stride) {
+    if (!y_plane || !u_or_uv_plane || !rgba_dst || width == 0u || height == 0u) {
+        return VULKEND_FAULT_DATA_INVALID;
+    }
+    if (layout == VULKEND_YCBCR_I420 && !v_plane) return VULKEND_FAULT_DATA_INVALID;
+    if (dst_row_stride < width * 4u) return VULKEND_FAULT_DATA_INVALID;
+
+    const float kr = bt709 ? 0.2126f : 0.2990f;
+    const float kb = bt709 ? 0.0722f : 0.1140f;
+    const float kg = 1.0f - kr - kb;
+    const float cr_r = 2.0f * (1.0f - kr);
+    const float cb_b = 2.0f * (1.0f - kb);
+    const float cr_g = -2.0f * kr * (1.0f - kr) / kg;
+    const float cb_g = -2.0f * kb * (1.0f - kb) / kg;
+
+    for (uint32_t y = 0u; y < height; ++y) {
+        const uint8_t *yrow = y_plane + static_cast<size_t>(y) * y_stride;
+        const uint32_t cy = y >> 1;
+        uint8_t *drow = rgba_dst + static_cast<size_t>(y) * dst_row_stride;
+        for (uint32_t x = 0u; x < width; ++x) {
+            const uint32_t cx = x >> 1;
+            const float y_raw = static_cast<float>(yrow[x]);
+            float u_raw = 128.0f, v_raw = 128.0f;
+            if (layout == VULKEND_YCBCR_NV12) {
+                const uint8_t *uvrow = u_or_uv_plane + static_cast<size_t>(cy) * uv_stride;
+                u_raw = static_cast<float>(uvrow[cx * 2u + 0u]);
+                v_raw = static_cast<float>(uvrow[cx * 2u + 1u]);
+            } else {
+                u_raw = static_cast<float>(u_or_uv_plane[static_cast<size_t>(cy) * uv_stride + cx]);
+                v_raw = static_cast<float>(v_plane[static_cast<size_t>(cy) * v_stride + cx]);
+            }
+            const float yf = full_range ? (y_raw / 255.0f) : ((y_raw - 16.0f) / 219.0f);
+            const float cb = full_range ? ((u_raw - 128.0f) / 255.0f) : ((u_raw - 128.0f) / 224.0f);
+            const float cr = full_range ? ((v_raw - 128.0f) / 255.0f) : ((v_raw - 128.0f) / 224.0f);
+            const float rf = yf + cr_r * cr;
+            const float gf = yf + cb_g * cb + cr_g * cr;
+            const float bf = yf + cb_b * cb;
+            drow[x * 4u + 0u] = clamp_u8_i32(static_cast<int32_t>(rf * 255.0f + 0.5f));
+            drow[x * 4u + 1u] = clamp_u8_i32(static_cast<int32_t>(gf * 255.0f + 0.5f));
+            drow[x * 4u + 2u] = clamp_u8_i32(static_cast<int32_t>(bf * 255.0f + 0.5f));
+            drow[x * 4u + 3u] = 255u;
+        }
+    }
+    return VULKEND_FAULT_NONE;
 }
 
 } // extern "C"

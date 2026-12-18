@@ -92,6 +92,10 @@ typedef struct vulkend_depth_stencil {
     bool stencil_test_enable;
     vulkend_stencil_op_state_t front;
     vulkend_stencil_op_state_t back;
+
+    /* MSAA depth/stencil resolve modes (VK_KHR_depth_stencil_resolve: NONE, SAMPLE_ZERO, AVERAGE, MIN, MAX). */
+    VkResolveModeFlagBits depth_resolve_mode;
+    VkResolveModeFlagBits stencil_resolve_mode;
 } vulkend_depth_stencil_t;
 
 /** Sampled texture descriptor bound into Set 2, Binding 0 (sampled image array). */

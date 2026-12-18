@@ -978,21 +978,14 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
     }
     uint8_t buf[16] = {};
     uint32_t bpp = std::min<uint32_t>(si.bpp, 16u);
-    if (si.is_afbc && si.plane_ptr != 0 && bpp >= 1u && bpp <= 4u) {
+    if (si.is_afbc && si.plane_ptr != 0 &&
+        (bpp == 1u || bpp == 2u || bpp == 3u || bpp == 4u || bpp == 8u || bpp == 16u)) {
         const uint32_t sb_w = (si.afbc_sb_size == 1u) ? 32u : (si.afbc_sb_size == 2u ? 64u : 16u);
         const uint32_t sb_h = (si.afbc_sb_size == 1u) ? 8u  : (si.afbc_sb_size == 2u ? 4u  : 16u);
         const uint32_t sb_cols = (si.width + sb_w - 1u) / sb_w;
         const uint32_t ux = static_cast<uint32_t>(ix);
         const uint32_t uy = static_cast<uint32_t>(iy);
-        const uint32_t sbx = ux / sb_w;
-        const uint32_t sby = uy / sb_h;
-        uint32_t hidx = 0u;
-        if (si.afbc_tiled_hdr) {
-            uint32_t tile_cols = (sb_cols + 7u) / 8u;
-            hidx = ((sby / 8u) * tile_cols + (sbx / 8u)) * 64u + (sby % 8u) * 8u + (sbx % 8u);
-        } else {
-            hidx = sby * sb_cols + sbx;
-        }
+        const uint32_t hidx = vulkend_afbc_header_index(ux / sb_w, uy / sb_h, sb_cols, si.afbc_tiled_hdr);
         uint64_t afbc_plane_ptr = si.plane_ptr;
         if (iz > 0 && si.array_size > 1u && si.surfaces_va != 0) {
             uint64_t layer_plane_va = si.surfaces_va +
@@ -1010,45 +1003,33 @@ static bool sample_texel_rgba(const vulkend_dispatch_ctx_t *dispatch,
             out_rgba[0] = out_rgba[1] = out_rgba[2] = out_rgba[3] = 0u;
             return false;
         }
-        auto get_sub_sz = [&](uint32_t sidx) -> uint32_t {
-            uint32_t bit_off = 32u + sidx * 6u;
-            uint32_t bo = bit_off / 8u, bi = bit_off % 8u;
-            uint32_t v = static_cast<uint32_t>(hdr[bo]) |
-                         (bo + 1u < 16u ? (static_cast<uint32_t>(hdr[bo + 1u]) << 8) : 0u);
-            return (v >> bi) & 0x3Fu;
-        };
-        auto inv_ytr = [&](uint8_t px[4]) {
-            if (!si.afbc_ytr || bpp < 3u) return;
-            uint8_t y = px[0], u = px[1], v = px[2];
-            px[0] = static_cast<uint8_t>(y + u);
-            px[1] = y;
-            px[2] = static_cast<uint8_t>(y + v);
-        };
         uint32_t payload_off = 0u;
         std::memcpy(&payload_off, hdr, 4u);
         bool hdr_4_7_zero = (hdr[4] == 0u && hdr[5] == 0u && hdr[6] == 0u && hdr[7] == 0u);
-        if (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero)) {
+        if (bpp <= 4u && (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero))) {
             std::memcpy(buf, hdr + 8, bpp);
-            if (payload_off == 0xFFFFFFFFu) {
-                inv_ytr(buf);
+            if (payload_off == 0xFFFFFFFFu && si.afbc_ytr && bpp >= 3u) {
+                uint8_t y = buf[0], u = buf[1], v = buf[2];
+                buf[0] = static_cast<uint8_t>(y + u);
+                buf[1] = y;
+                buf[2] = static_cast<uint8_t>(y + v);
             }
         } else if (payload_off != 0u) {
             const uint32_t sub_cols = sb_w / 4u;
             const uint32_t lx = ux % sb_w;
             const uint32_t ly = uy % sb_h;
             const uint32_t target_sidx = (ly / 4u) * sub_cols + (lx / 4u);
-            uint64_t sub_off = 0ULL;
-            for (uint32_t s = 0; s < target_sidx; ++s) {
-                uint32_t sz = get_sub_sz(s);
-                if (sz == 1u) sub_off += 16ULL * bpp;
-                else sub_off += sz;
-            }
-            uint32_t tsz = get_sub_sz(target_sidx);
-            if (tsz == 1u) {
-                uint64_t px_va = afbc_plane_ptr + payload_off + sub_off +
-                                 static_cast<uint64_t>((ly % 4u) * 4u + (lx % 4u)) * bpp;
-                if (vulkend_mem_read(dispatch->mem, dispatch->as_nr, px_va, buf, bpp, VULKEND_ACCESS_READ).ok) {
-                    inv_ytr(buf);
+            uint32_t tsz = 0u, sub_off = 0u, sub_bytes = 0u;
+            if (vulkend_afbc_subblock_info(hdr, target_sidx, bpp, &tsz, &sub_off, &sub_bytes) == VULKEND_FAULT_NONE) {
+                uint8_t sub_raw[256] = {};
+                uint8_t sub_dec[256] = {};
+                bool read_ok = (sub_bytes == 0u) ||
+                    vulkend_mem_read(dispatch->mem, dispatch->as_nr,
+                                     afbc_plane_ptr + payload_off + sub_off,
+                                     sub_raw, sub_bytes, VULKEND_ACCESS_READ).ok;
+                if (read_ok &&
+                    vulkend_afbc_decode_subblock(tsz, sub_raw, sub_bytes, bpp, si.afbc_ytr, sub_dec) == VULKEND_FAULT_NONE) {
+                    std::memcpy(buf, sub_dec + ((ly % 4u) * 4u + (lx % 4u)) * bpp, bpp);
                 }
             }
         }

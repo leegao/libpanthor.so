@@ -97,7 +97,7 @@ vulkend_fault_kind_t vulkend_morton_retile(const uint8_t *linear_src,
 typedef struct vulkend_afbc_desc {
     uint32_t width;
     uint32_t height;
-    uint32_t bpp;                      /* 1, 2, 3, or 4 bytes per pixel */
+    uint32_t bpp;                      /* 1, 2, 3, 4, 8, or 16 bytes per pixel */
     vulkend_afbc_sb_size_t sb_size;    /* 16x16, 32x8, or 64x4 */
     bool ytr;                          /* YUV-like reversible color transform (Y=G, U=R-G, V=B-G) */
     bool split_block;                  /* Split-block mode */
@@ -131,6 +131,34 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
                                          uint8_t *linear_dst,
                                          uint32_t linear_row_stride);
 
+/** Returns the 16-byte superblock header slot index for (sbx, sby) with optional 8x8 tiled headers. */
+uint32_t vulkend_afbc_header_index(uint32_t sbx,
+                                   uint32_t sby,
+                                   uint32_t sb_cols,
+                                   bool tiled_headers);
+
+/**
+ * Queries a 4x4 subblock's size code, byte offset within the superblock body, and stored byte length
+ * from a 16-byte AFBC superblock header.
+ */
+vulkend_fault_kind_t vulkend_afbc_subblock_info(const uint8_t hdr[16],
+                                                uint32_t sub_idx,
+                                                uint32_t bpp,
+                                                uint32_t *out_sz_code,
+                                                uint32_t *out_sub_offset,
+                                                uint32_t *out_sub_bytes);
+
+/**
+ * Decodes a single AFBC 4x4 subblock (zero, uncompressed, or delta-compressed) into 16 row-major
+ * pixels in out_4x4 (must hold at least 16 * bpp bytes), applying inverse YTR when requested.
+ */
+vulkend_fault_kind_t vulkend_afbc_decode_subblock(uint32_t sz_code,
+                                                  const uint8_t *sub_data,
+                                                  size_t sub_size,
+                                                  uint32_t bpp,
+                                                  bool ytr,
+                                                  uint8_t *out_4x4);
+
 /** AFRC layout descriptor (specs/csf/v10.xml :: AFRC Format / AFRC Block Size). */
 typedef struct vulkend_afrc_desc {
     uint32_t width;
@@ -150,6 +178,43 @@ vulkend_fault_kind_t vulkend_afrc_decode(const vulkend_afrc_desc_t *desc,
                                          size_t afrc_src_size,
                                          uint8_t *linear_dst,
                                          uint32_t linear_row_stride);
+
+
+/** YCbCr multi-planar layout for vulkend_ycbcr_to_rgba8. */
+typedef enum vulkend_ycbcr_layout {
+    VULKEND_YCBCR_NV12 = 0, /* 2-plane 4:2:0: Y plane + interleaved UV plane */
+    VULKEND_YCBCR_I420 = 1, /* 3-plane 4:2:0: Y plane + U plane + V plane */
+} vulkend_ycbcr_layout_t;
+
+/**
+ * Decodes an ETC2 RGB8 (8 bytes/block) or ETC2 RGBA8 (16 bytes/block, EAC alpha + ETC2 RGB8)
+ * 4x4 block-compressed texture into linear RGBA8 pixels (width * 4 bytes per row).
+ */
+vulkend_fault_kind_t vulkend_decode_etc2_rgba8(const uint8_t *etc2_src,
+                                               size_t etc2_size,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               bool has_alpha,
+                                               uint8_t *rgba_dst,
+                                               uint32_t dst_row_stride);
+
+/**
+ * Converts a multi-planar 4:2:0 YCbCr surface (NV12 or I420) into linear RGBA8 pixels.
+ * bt709 selects BT.709 matrix (false = BT.601); full_range selects [0..255] vs [16..235/240].
+ */
+vulkend_fault_kind_t vulkend_ycbcr_to_rgba8(vulkend_ycbcr_layout_t layout,
+                                            uint32_t width,
+                                            uint32_t height,
+                                            const uint8_t *y_plane,
+                                            uint32_t y_stride,
+                                            const uint8_t *u_or_uv_plane,
+                                            uint32_t uv_stride,
+                                            const uint8_t *v_plane,
+                                            uint32_t v_stride,
+                                            bool bt709,
+                                            bool full_range,
+                                            uint8_t *rgba_dst,
+                                            uint32_t dst_row_stride);
 
 #ifdef __cplusplus
 }

@@ -605,6 +605,53 @@ static void test_v98_vs_ld_pka_distinct_srt_and_adr(vulkend_device *dev, MockMmu
     std::printf("  [OK] v98 distinct VS/FS SRDT + vs_code_va/vs_vary_code_va BDA staging verified\n");
 }
 
+
+static void test_v102_msaa_depth_resolve_modes(vulkend_device *dev, MockMmu &mmu) {
+    const uint32_t W = 32, H = 32;
+    const uint64_t kMsaaColorVa = 0x620000ULL;
+    const uint64_t kMsaaDepthVa = 0x630000ULL;
+    mmu.map(kMsaaColorVa, W * H * 4u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kMsaaDepthVa, W * H * 4u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+
+    const VkResolveModeFlagBits modes[4] = {
+        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+        VK_RESOLVE_MODE_AVERAGE_BIT,
+        VK_RESOLVE_MODE_MIN_BIT,
+        VK_RESOLVE_MODE_MAX_BIT,
+    };
+    for (VkResolveModeFlagBits mode : modes) {
+        std::vector<uint8_t> zeros(W * H * 4u, 0u);
+        mmu.write(kMsaaDepthVa, zeros.data(), zeros.size());
+
+        PassBundle b = make_base_pass(W, H, 0x100000ULL, 0x110000ULL, kMsaaColorVa, 0x210000ULL, 0, 0);
+        b.pass.rt_count = 1;
+        b.pass.sample_count = 4u;
+        b.pass.ds.enabled = true;
+        b.pass.ds.mali_format = 76u; // D32_SFLOAT
+        b.pass.ds.block_format = VULKEND_BLOCK_LINEAR;
+        b.pass.ds.guest_va = kMsaaDepthVa;
+        b.pass.ds.row_stride = W * 4u;
+        b.pass.ds.depth_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        b.pass.ds.depth_store_op = VK_ATTACHMENT_STORE_OP_STORE;
+        b.pass.ds.clear_depth = 1.0f;
+        b.pass.ds.depth_test_enable = true;
+        b.pass.ds.depth_write_enable = true;
+        b.pass.ds.depth_compare_op = VK_COMPARE_OP_LESS;
+        b.pass.ds.depth_resolve_mode = mode;
+        bind_bundle_ptrs(b);
+
+        mmu.last_fault = VULKEND_FAULT_NONE;
+        CHECK(vulkend_exec_graphics(dev, &b.pass) == 0);
+        CHECK(mmu.last_fault == VULKEND_FAULT_NONE);
+
+        float center_z = -1.0f;
+        mmu.read(kMsaaDepthVa + (16u * W + 16u) * 4u, &center_z, sizeof(center_z));
+        // Vertex buffer in make_base_pass writes z=0.25f at center (clear is 1.0f).
+        CHECK(center_z >= 0.24f && center_z <= 0.26f);
+    }
+    std::printf("  [OK] v102 MSAA 4x depth_stencil_resolve (SAMPLE_ZERO/AVERAGE/MIN/MAX) + readback verified\n");
+}
+
 int main() {
     MockMmu mmu;
     vulkend_config_t cfg{};
@@ -629,6 +676,7 @@ int main() {
     test_v96_depth_readback_and_depth_clip_disable(dev, mmu);
     test_v97_gpu_idvs_bda_attr_directory(dev, mmu);
     test_v98_vs_ld_pka_distinct_srt_and_adr(dev, mmu);
+    test_v102_msaa_depth_resolve_modes(dev, mmu);
 
     vulkend_device_destroy(dev);
     std::printf("[PASS] test_vulkend_graphics\n");

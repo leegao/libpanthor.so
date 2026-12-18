@@ -52,6 +52,7 @@ struct VhMemScanResult {
     bool uses_barrier = false;
     bool uses_atomics_i64 = false;
     bool uses_subword_bda_store = false;
+    bool uses_bda_tex = false;
     uint32_t used_ssbo_mask = 0u;
 };
 
@@ -171,6 +172,7 @@ private:
     SpvId load_gid_x();
     SpvId read_base_va64(VhLowerCtx &ctx, const VhInsn &insn);
     SpvId call_bda_translate(SpvId guest_va_u64, uint32_t pc_bytes, uint32_t fault_access);
+    SpvId call_bda_translate_dyn(SpvId guest_va_u64, SpvId pc_bytes_u32, uint32_t fault_access);
     SpvId emit_srt_dir_ea(SpvId byte_off_u32, SpvId pkt_u32);
     bool emit_bda_load_at_guest_va(VhLowerCtx &ctx, SpvId guest_va, uint8_t sr_reg,
                                    uint32_t xfer_bytes, bool sign_ext, uint32_t pc_index,
@@ -212,8 +214,10 @@ private:
     SpvId emit_wrap_coord_s32(SpvId coord_s32, SpvId dim_u32, SpvId wrap_mode_u32);
     SpvId emit_tex_addr_from_entry(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32, SpvId z_u32);
     std::array<SpvId, 4> emit_sample_texel_bda(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32,
-                                               SpvId z_u32, uint32_t pc_index,
+                                               SpvId z_u32, SpvId pc_bytes_u32,
                                                SpvLabelId *out_end_lbl);
+    std::array<SpvId, 4> call_sample_texel_bda(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32,
+                                               SpvId z_u32, SpvId pc_bytes_u32);
     TexDirLookup emit_tex_dir_lookup(SpvId tbl_u32, SpvId idx_u32, SpvId xy_u32, SpvId zw_u32 = SpvId{0u}, bool is_attr = false, bool is_tex_single = false, SpvId u_bits = SpvId{0u}, SpvId v_bits = SpvId{0u}, bool z_is_direct = false, bool z_is_norm_f32 = false, bool z_is_array_f32 = false);
     bool lower_lea_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm, bool is_attr = false);
     bool lower_ld_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm, uint32_t pc_index, bool is_attr = false);
@@ -285,6 +289,8 @@ private:
     SpvId fn_tex_dir_find_slot_{0u};
     SpvId fn_samp_dir_lookup_{0u};
     SpvId fn_srt_dir_ea_{0u};
+    SpvId fn_sample_texel_bda_{0u};
+    SpvId fn_tex_single_bda_{0u};
 
     // Intra-block static address provenance (keyed by low register index of 64-bit pair)
     std::array<VhStaticAddrOrigin, 64> addr_origin_{};

@@ -887,6 +887,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     std::vector<OwnedImage> rt_images(pass->rt_count);
     std::vector<OwnedImage> msaa_rt_images(is_msaa ? pass->rt_count : 0u);
     OwnedImage ds_image{};
+    OwnedImage ds_resolve_image{};
     std::vector<OwnedImage> tex_images;
     std::vector<VkSampler> samplers_to_destroy;
     VkQueryPool occ_pool = VK_NULL_HANDLE;
@@ -913,6 +914,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             if (s != VK_NULL_HANDLE) vk_.destroy_sampler(device_, s, nullptr);
         }
         for (auto &ti : tex_images) destroy_owned_image(*this, ti);
+        destroy_owned_image(*this, ds_resolve_image);
         destroy_owned_image(*this, ds_image);
         for (auto &mi : msaa_rt_images) destroy_owned_image(*this, mi);
         for (auto &ri : rt_images) destroy_owned_image(*this, ri);
@@ -975,8 +977,15 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
 
-    /* Create Depth/Stencil attachment image if enabled (matching MSAA sample count). */
+    /* Create Depth/Stencil attachment image if enabled (matching MSAA sample count),
+     * plus a 1x resolve target when MSAA depth/stencil store or resolve is requested. */
     VkImageAspectFlags ds_aspect = 0;
+    const bool ds_needs_msaa_resolve =
+        is_msaa && pass->ds.enabled &&
+        (pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+         pass->ds.stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+         pass->ds.depth_resolve_mode != VK_RESOLVE_MODE_NONE ||
+         pass->ds.stencil_resolve_mode != VK_RESOLVE_MODE_NONE);
     if (pass->ds.enabled) {
         if (ds_fmt.is_depth) ds_aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
         if (ds_fmt.is_stencil) ds_aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -989,6 +998,17 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                 nullptr, &ds_image)) {
             cleanup();
             return false;
+        }
+        if (ds_needs_msaa_resolve) {
+            if (!create_owned_image(*this, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D,
+                                    ds_fmt.vk_format, ds_aspect,
+                                    VK_SAMPLE_COUNT_1_BIT, pass->width, pass->height, 1, 1, 1,
+                                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                    nullptr, &ds_resolve_image)) {
+                cleanup();
+                return false;
+            }
         }
     }
 
@@ -1062,8 +1082,42 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             uint32_t layers = td.array_layers ? td.array_layers : 1u;
             VkImageViewType vt = td.view_type ? td.view_type : VK_IMAGE_VIEW_TYPE_2D;
 
+            const bool sw_decode_etc2 =
+                tfmt.is_compressed && !has_etc2_ &&
+                (tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK ||
+                 tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK ||
+                 tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK ||
+                 tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK);
+            const VkFormat upload_vk_fmt =
+                sw_decode_etc2 ? (tfmt.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM)
+                               : tfmt.vk_format;
+            const uint32_t tex_bw = (tfmt.is_compressed && tfmt.block_w > 1u) ? tfmt.block_w : 1u;
+            const uint32_t tex_bh = (tfmt.is_compressed && tfmt.block_h > 1u) ? tfmt.block_h : 1u;
+            auto read_tex_slice = [&](uint64_t va, vulkend_block_format_t bf, const vulkend_afbc_desc_t *afbc,
+                                      uint32_t sw, uint32_t sh, uint32_t rstride,
+                                      std::vector<uint8_t> *out_bytes) -> bool {
+                const uint32_t gw = (sw + tex_bw - 1u) / tex_bw;
+                const uint32_t gh = (sh + tex_bh - 1u) / tex_bh;
+                if (!sw_decode_etc2) {
+                    return read_guest_surface_to_linear(mem_, pass->as_nr, va, bf, afbc,
+                                                        gw, gh, tfmt.bytes_per_block,
+                                                        rstride, out_bytes, fault_cb, fault_user);
+                }
+                std::vector<uint8_t> raw_blocks;
+                if (!read_guest_surface_to_linear(mem_, pass->as_nr, va, bf, afbc,
+                                                  gw, gh, tfmt.bytes_per_block,
+                                                  rstride, &raw_blocks, fault_cb, fault_user)) {
+                    return false;
+                }
+                out_bytes->assign(static_cast<size_t>(sw) * sh * 4u, 0u);
+                const bool has_a = (tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK ||
+                                    tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK);
+                return vulkend_decode_etc2_rgba8(raw_blocks.data(), raw_blocks.size(), sw, sh,
+                                                 has_a, out_bytes->data(), sw * 4u) == VULKEND_FAULT_NONE;
+            };
+
             if (!create_owned_image(*this, image_type_for_view(vt), vt,
-                                    tfmt.vk_format, VK_IMAGE_ASPECT_COLOR_BIT,
+                                    upload_vk_fmt, VK_IMAGE_ASPECT_COLOR_BIT,
                                     VK_SAMPLE_COUNT_1_BIT,
                                     td.width, td.height, depth, mips, layers,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -1122,12 +1176,8 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                         const uint64_t zstep = psstep ? static_cast<uint64_t>(psstep) : def_zbytes;
                         for (uint32_t z = 0u; z < md; ++z) {
                             std::vector<uint8_t> slice_buf;
-                            if (!read_guest_surface_to_linear(mem_, pass->as_nr,
-                                                              pptr + static_cast<uint64_t>(z) * zstep,
-                                                              pbf, &pafbc,
-                                                              mw, mh, tfmt.bytes_per_block,
-                                                              pstride, &slice_buf,
-                                                              fault_cb, fault_user)) {
+                            if (!read_tex_slice(pptr + static_cast<uint64_t>(z) * zstep,
+                                                pbf, &pafbc, mw, mh, pstride, &slice_buf)) {
                                 cleanup();
                                 return false;
                             }
@@ -1139,11 +1189,8 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 const uint32_t eff_row_stride =
                     (td.block_format == VULKEND_BLOCK_AFBC || td.block_format == VULKEND_BLOCK_AFBC_TILED)
                         ? 0u : td.row_stride;
-                if (!read_guest_surface_to_linear(mem_, pass->as_nr, td.guest_va,
-                                                  td.block_format, &td.afbc_desc,
-                                                  td.width, td.height, tfmt.bytes_per_block,
-                                                  eff_row_stride, &linear_tex,
-                                                  fault_cb, fault_user)) {
+                if (!read_tex_slice(td.guest_va, td.block_format, &td.afbc_desc,
+                                    td.width, td.height, eff_row_stride, &linear_tex)) {
                     cleanup();
                     return false;
                 }
@@ -1157,12 +1204,9 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 linear_tex.reserve(static_cast<size_t>(def_slice_bytes) * total_slices);
                 for (uint32_t sl = 0u; sl < total_slices; ++sl) {
                     std::vector<uint8_t> slice_buf;
-                    if (!read_guest_surface_to_linear(mem_, pass->as_nr,
-                                                      td.guest_va + static_cast<uint64_t>(sl) * slice_step,
-                                                      td.block_format, &td.afbc_desc,
-                                                      td.width, td.height, tfmt.bytes_per_block,
-                                                      eff_row_stride, &slice_buf,
-                                                      fault_cb, fault_user)) {
+                    if (!read_tex_slice(td.guest_va + static_cast<uint64_t>(sl) * slice_step,
+                                        td.block_format, &td.afbc_desc,
+                                        td.width, td.height, eff_row_stride, &slice_buf)) {
                         cleanup();
                         return false;
                     }
@@ -2285,6 +2329,14 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
     }
+    if (ds_needs_msaa_resolve && ds_resolve_image.image != VK_NULL_HANDLE) {
+        emit_image_barrier(vk_, cmd, ds_resolve_image.image, ds_aspect, 1, 1,
+                           VK_IMAGE_LAYOUT_UNDEFINED,
+                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                           0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    }
 
     /* Begin VK_KHR_dynamic_rendering pass (with automatic MSAA average resolve to 1x guest RT). */
     VkRenderingAttachmentInfo color_atts[VULKEND_MAX_COLOR_RTS] = {};
@@ -2315,6 +2367,13 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         depth_att.storeOp = pass->ds.depth_store_op;
         depth_att.clearValue.depthStencil.depth = pass->ds.clear_depth;
         depth_att.clearValue.depthStencil.stencil = pass->ds.clear_stencil;
+        if (ds_needs_msaa_resolve && ds_fmt.is_depth) {
+            depth_att.resolveMode = (pass->ds.depth_resolve_mode != VK_RESOLVE_MODE_NONE)
+                                        ? pass->ds.depth_resolve_mode
+                                        : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            depth_att.resolveImageView = ds_resolve_image.view;
+            depth_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
 
         stencil_att.imageView = ds_image.view;
         stencil_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -2322,6 +2381,15 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         stencil_att.storeOp = pass->ds.stencil_store_op;
         stencil_att.clearValue.depthStencil.depth = pass->ds.clear_depth;
         stencil_att.clearValue.depthStencil.stencil = pass->ds.clear_stencil;
+        if (ds_needs_msaa_resolve && ds_fmt.is_stencil) {
+            VkResolveModeFlagBits sm = pass->ds.stencil_resolve_mode;
+            if (sm == VK_RESOLVE_MODE_NONE || sm == VK_RESOLVE_MODE_AVERAGE_BIT) {
+                sm = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            }
+            stencil_att.resolveMode = sm;
+            stencil_att.resolveImageView = ds_resolve_image.view;
+            stencil_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
     }
 
     VkRenderingInfo rinfo{VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -2558,19 +2626,20 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     ArenaAllocation ds_readback{};
     uint32_t ds_depth_bpp = 0u;
     if (pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
-        pass->ds.guest_va != 0 && ds_fmt.is_depth && !is_msaa) {
+        pass->ds.guest_va != 0 && ds_fmt.is_depth) {
+        VkImage ds_src_img = is_msaa ? ds_resolve_image.image : ds_image.image;
         if (ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT ||
             ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
             ds_depth_bpp = 4u;
         } else if (ds_fmt.vk_format == VK_FORMAT_D16_UNORM) {
             ds_depth_bpp = 2u;
         }
-        if (ds_depth_bpp > 0u) {
+        if (ds_depth_bpp > 0u && ds_src_img != VK_NULL_HANDLE) {
             const size_t ds_bytes = static_cast<size_t>(pass->width) * pass->height * ds_depth_bpp;
             if (arena_alloc(ds_bytes, 64u, &ds_readback, stats)) {
-                VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-                if (ds_fmt.is_stencil) ds_aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
-                emit_image_barrier(vk_, cmd, ds_image.image, ds_aspect, 1, 1,
+                VkImageAspectFlags rb_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+                if (ds_fmt.is_stencil) rb_aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                emit_image_barrier(vk_, cmd, ds_src_img, rb_aspect, 1, 1,
                                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -2581,7 +2650,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 region.bufferOffset = ds_readback.offset;
                 region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
                 region.imageExtent = {pass->width, pass->height, 1};
-                vk_.cmd_copy_img_to_buf(cmd, ds_image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                vk_.cmd_copy_img_to_buf(cmd, ds_src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                         ds_readback.buffer, 1, &region);
             }
         }

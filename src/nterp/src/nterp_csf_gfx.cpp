@@ -2698,11 +2698,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
 
     const bool is_msaa = (sample_count > 1u);
     if (is_msaa) {
-        if (sample_count > 16u || (sample_count & (sample_count - 1u)) != 0u || draws.size() > 1u) {
+        if (sample_count > 16u || (sample_count & (sample_count - 1u)) != 0u) {
             return reject("msaa", sample_count, draws.size());
         }
-        if (has_zs_ext && (z_preload_en || s_preload_en || z_write_en || s_write_en)) {
-            return reject("msaa_zs", sample_count);
+        if (has_zs_ext && (z_preload_en || s_preload_en)) {
+            return reject("msaa_zs_preload", sample_count);
         }
     }
 
@@ -2744,6 +2744,12 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         base_ds.stencil_store_op = s_write_en ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         base_ds.clear_depth = z_clear;
         base_ds.clear_stencil = s_clear;
+        if (is_msaa && (z_write_en || s_write_en)) {
+            uint32_t zs_msaa = (zse[0] >> 8) & 3u;
+            base_ds.depth_resolve_mode =
+                (zs_msaa == 1u) ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            base_ds.stencil_resolve_mode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+        }
     }
 
     vulkend_color_rt_t base_rts[VULKEND_MAX_COLOR_RTS] = {};
@@ -3170,15 +3176,6 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 || std::strncmp(nm, "VAR_TEX", 7) == 0 || std::strncmp(nm, "TEX_FETCH", 9) == 0) {
                 const bool is_var_tex = (std::strncmp(nm, "VAR_TEX", 7) == 0);
                 if (is_var_tex && frag_use_bda_tex) return reject("var_tex_bda_mix", i);
-                if (frag_uses_tex && !frag_use_bda_tex) {
-                    if (!is_var_tex && d.frag_srt_va != 0u) {
-                        frag_use_bda_tex = true;
-                    } else {
-                        return reject("multi_tex", i);
-                    }
-                }
-                frag_uses_tex = true;
-                frag_tex_is_fetch = (std::strncmp(nm, "TEX_FETCH", 9) == 0);
                 if (is_var_tex) {
                     uint32_t loc = (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u)
                                        ? static_cast<uint32_t>(insn.src[2] - 0xC0u) & 0xFu
@@ -3189,10 +3186,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 const uint32_t tdim = static_cast<uint32_t>((raw >> 28) & 3u);
                 const bool tarr = ((raw >> 10) & 1u) != 0;
                 const bool twide = ((raw >> 8) & 1u) != 0;
-                /* tdim==3 (Cube / CubeArray) is supported via stage_srt_2d_texture and BDA tex. */
-                frag_tex_dim = tdim;
-                frag_tex_arr = tarr;
                 uint64_t handle = 0ULL;
+                bool gpr_handle = false;
                 if (insn.num_srcs >= 1u) {
                     uint8_t s0 = insn.src[0];
                     if (s0 >= 0x80u && s0 < 0xC0u) {
@@ -3204,6 +3199,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                             }
                         }
                     } else if (s0 < 0x80u) {
+                        gpr_handle = true;
                         if (!is_var_tex && d.frag_srt_va != 0u) {
                             frag_use_bda_tex = true;
                         } else {
@@ -3211,19 +3207,43 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                         }
                     }
                 }
+                uint32_t cur_tex_tbl = 0u, cur_tex_idx = 0u, cur_smp_tbl = 0u, cur_smp_idx = 0u;
                 if (twide) {
                     uint32_t hi = static_cast<uint32_t>(handle >> 32);
                     uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
-                    tex_tbl = (hi >> 24) & 0x3Fu;
-                    tex_idx = hi & 0xFFFFFFu;
-                    smp_tbl = (lo >> 24) & 0x3Fu;
-                    smp_idx = lo & 0xFFFFFFu;
+                    cur_tex_tbl = (hi >> 24) & 0x3Fu;
+                    cur_tex_idx = hi & 0xFFFFFFu;
+                    cur_smp_tbl = (lo >> 24) & 0x3Fu;
+                    cur_smp_idx = lo & 0xFFFFFFu;
                 } else {
                     uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
-                    tex_tbl = (lo >> 27) & 0x1Fu;
-                    tex_idx = (lo >> 16) & 0x7FFu;
-                    smp_tbl = (lo >> 11) & 0x1Fu;
-                    smp_idx = lo & 0x7FFu;
+                    cur_tex_tbl = (lo >> 27) & 0x1Fu;
+                    cur_tex_idx = (lo >> 16) & 0x7FFu;
+                    cur_smp_tbl = (lo >> 11) & 0x1Fu;
+                    cur_smp_idx = lo & 0x7FFu;
+                }
+                if (!frag_uses_tex) {
+                    frag_uses_tex = true;
+                    frag_tex_is_fetch = (std::strncmp(nm, "TEX_FETCH", 9) == 0);
+                    frag_tex_dim = tdim;
+                    frag_tex_arr = tarr;
+                    tex_tbl = cur_tex_tbl;
+                    tex_idx = cur_tex_idx;
+                    smp_tbl = cur_smp_tbl;
+                    smp_idx = cur_smp_idx;
+                } else if (!frag_use_bda_tex) {
+                    const bool same_binding =
+                        !gpr_handle &&
+                        cur_tex_tbl == tex_tbl && cur_tex_idx == tex_idx &&
+                        cur_smp_tbl == smp_tbl && cur_smp_idx == smp_idx &&
+                        tdim == frag_tex_dim && tarr == frag_tex_arr;
+                    if (!same_binding) {
+                        if (!is_var_tex && d.frag_srt_va != 0u) {
+                            frag_use_bda_tex = true;
+                        } else {
+                            return reject("multi_tex", i);
+                        }
+                    }
                 }
             }
         }

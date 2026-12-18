@@ -357,6 +357,18 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
 
     const SpvId img = load_sampled_image(dk, tex_idx);
 
+    const uint32_t raw_dim = static_cast<uint32_t>((insn.raw >> 28) & 3u);
+    const bool array_en = ((insn.raw >> 10) & 1u) != 0u;
+    const bool texel_off_en = !is_var_tex && (((insn.raw >> 11) & 1u) != 0u);
+    const bool compare_en = !is_var_tex && (((insn.raw >> 12) & 1u) != 0u);
+    const uint32_t lod_mode = is_var_tex ? 1u : static_cast<uint32_t>((insn.raw >> 13) & 7u);
+    const uint32_t ncoords = (raw_dim == 0u) ? 1u : (raw_dim == 1u ? 2u : 3u);
+
+    auto extract_s4 = [&](SpvId word, uint32_t bit_shift) -> SpvId {
+        const SpvId shl_v = mod_.emit_shift_left_logical(t_u32, word, mod_.const_u32(28u - bit_shift));
+        return mod_.emit_shift_right_arithmetic(t_i32, mod_.emit_bitcast(t_i32, shl_v), mod_.const_u32(28u));
+    };
+
     if (lop == VH_LOP_TEX_FETCH) {
         std::array<SpvId, 4> ci;
         for (uint32_t i = 0u; i < 4u; ++i) {
@@ -364,8 +376,20 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
                                                : mod_.const_u32(0u);
             ci[i] = mod_.emit_bitcast(t_i32, ru);
         }
+        uint32_t sr_cur = static_cast<uint32_t>(sr_in) + ncoords + (array_en ? 1u : 0u);
+        if (texel_off_en && sr_cur < 64u) {
+            const SpvId off_w = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
+            ci[0] = mod_.emit_i_add(t_i32, ci[0], extract_s4(off_w, 0u));
+            if (ncoords >= 2u) ci[1] = mod_.emit_i_add(t_i32, ci[1], extract_s4(off_w, 8u));
+            if (ncoords >= 3u) ci[2] = mod_.emit_i_add(t_i32, ci[2], extract_s4(off_w, 16u));
+            ++sr_cur;
+        }
+        SpvId lod_i32 = mod_.const_i32(0);
+        if (lod_mode == 4u && sr_cur < 64u) {
+            lod_i32 = mod_.emit_bitcast(t_i32, ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur)));
+        }
         const SpvId coord = build_int_coords(dk, ci);
-        const uint32_t lod_w[1] = {mod_.const_i32(0).raw()};
+        const uint32_t lod_w[1] = {lod_i32.raw()};
         const SpvId texel = mod_.emit_image_fetch(t_v4f32, img, coord,
                                                   spv::ImageOperandsMask::Lod, lod_w);
         write_tex_result(ctx, sr_out, texel, write_mask, reg_w32);
@@ -424,15 +448,75 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
         }
     }
 
+    uint32_t sr_cur = static_cast<uint32_t>(sr_in) + ncoords + (array_en ? 1u : 0u);
+    SpvId dref_f32 = mod_.const_f32(0.0f);
+    if (compare_en && sr_cur < 64u) {
+        dref_f32 = mod_.emit_bitcast(t_f32, ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur)));
+        ++sr_cur;
+    }
+    if (texel_off_en && sr_cur < 64u &&
+        dk != VhTexDimKey::DimCube && dk != VhTexDimKey::DimCubeArray) {
+        const SpvId off_w = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
+        ++sr_cur;
+        // Apply signed 4-bit (-8..7) texel offsets in normalized UV space via OpImageQuerySizeLod.
+        mod_.require_capability(spv::Capability::ImageQuery);
+        const uint32_t qdim = (dk == VhTexDimKey::Dim1D) ? 1u
+                            : (dk == VhTexDimKey::Dim2D || dk == VhTexDimKey::Dim1DArray) ? 2u : 3u;
+        const SpvTypeId t_qres = (qdim == 1u) ? t_u32 : mod_.type_vector(t_u32, qdim);
+        const SpvId qsz = mod_.emit_image_query_size_lod(t_qres, img, mod_.const_i32(0));
+        const uint32_t spatial = (dk == VhTexDimKey::Dim1D || dk == VhTexDimKey::Dim1DArray) ? 1u
+                               : (dk == VhTexDimKey::Dim2D || dk == VhTexDimKey::Dim2DArray) ? 2u : 3u;
+        for (uint32_t axis = 0u; axis < spatial; ++axis) {
+            const uint32_t eidx[1] = {axis};
+            const SpvId dim_u = (qdim == 1u) ? qsz : mod_.emit_composite_extract(t_u32, qsz, eidx);
+            const SpvId dim_f = mod_.emit_convert_u_to_f(t_f32, dim_u);
+            const SpvId off_i = extract_s4(off_w, axis * 8u);
+            const SpvId off_f = mod_.emit_convert_s_to_f(t_f32, off_i);
+            const SpvId duv = mod_.emit_f_div(t_f32, off_f, dim_f);
+            cf[axis] = mod_.emit_f_add(t_f32, cf[axis], duv);
+        }
+    }
+    const bool has_lod_reg = !is_var_tex && (lod_mode == 4u || lod_mode == 5u || lod_mode == 7u);
+    SpvId lod_or_bias_f32 = mod_.const_f32(0.0f);
+    if (has_lod_reg && sr_cur < 64u) {
+        lod_or_bias_f32 = mod_.emit_bitcast(t_f32, ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur)));
+        ++sr_cur;
+    }
+
     const SpvId samp = load_sampler(samp_idx);
     const SpvTypeId t_simg = mod_.type_sampled_image(img_types_[static_cast<uint32_t>(dk)]);
     const SpvId sampled = mod_.emit_sampled_image(t_simg, img, samp);
     const SpvId coord = build_float_coords(dk, cf);
 
+    auto emit_dref_sample = [&](bool explicit_lod, spv::ImageOperandsMask mask, SpvId extra) -> SpvId {
+        const spv::Op op = explicit_lod ? spv::Op::OpImageSampleDrefExplicitLod
+                                        : spv::Op::OpImageSampleDrefImplicitLod;
+        mod_.require_op_caps(op);
+        constexpr SpvSection sec = SpvSection::Functions;
+        const SpvId res = mod_.alloc_id();
+        const uint32_t start = mod_.begin_insn(sec);
+        mod_.push_word(sec, t_f32.raw());
+        mod_.push_word(sec, res.raw());
+        mod_.push_word(sec, sampled.raw());
+        mod_.push_word(sec, coord.raw());
+        mod_.push_word(sec, dref_f32.raw());
+        if (mask != static_cast<spv::ImageOperandsMask>(0u)) {
+            mod_.push_word(sec, static_cast<uint32_t>(mask));
+            if (extra.valid()) mod_.push_word(sec, extra.raw());
+        }
+        mod_.end_insn(sec, start, op);
+        return mod_.emit_composite_construct(
+            t_v4f32, std::array<SpvId, 4>{res, res, res, mod_.const_f32(1.0f)});
+    };
+
     SpvId texel{0u};
     if (lop == VH_LOP_TEX_GATHER) {
-        const uint32_t comp = static_cast<uint32_t>((insn.raw >> 14) & 3u);
-        texel = mod_.emit_image_gather(t_v4f32, sampled, coord, mod_.const_u32(comp));
+        if (compare_en) {
+            texel = mod_.emit_image_dref_gather(t_v4f32, sampled, coord, dref_f32);
+        } else {
+            const uint32_t comp = static_cast<uint32_t>((insn.raw >> 14) & 3u);
+            texel = mod_.emit_image_gather(t_v4f32, sampled, coord, mod_.const_u32(comp));
+        }
     } else if (lop == VH_LOP_TEX_OTHER) {
         // Distinguish TEX_GRADIENT / VAR_TEX_*_GRADIENT vs TEX_DUAL / TEX_WEIGHTS via opcode metadata.
         const char *op_name = kVhOpMeta[insn.opcode].name;
@@ -468,14 +552,32 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
                                                             spv::ImageOperandsMask::Lod, lod_w);
             }
         }
+    } else if (compare_en) {
+        if (lod_mode == 4u) {
+            texel = emit_dref_sample(true, spv::ImageOperandsMask::Lod, lod_or_bias_f32);
+        } else if (lod_mode == 0u || !is_fragment_stage_) {
+            texel = emit_dref_sample(true, spv::ImageOperandsMask::Lod, mod_.const_f32(0.0f));
+        } else if (lod_mode == 5u || lod_mode == 7u) {
+            texel = emit_dref_sample(false, spv::ImageOperandsMask::Bias, lod_or_bias_f32);
+        } else {
+            texel = emit_dref_sample(false, static_cast<spv::ImageOperandsMask>(0u), SpvId{0u});
+        }
     } else {
         // TEX_SINGLE / VAR_TEX_*_SINGLE
-        if (is_fragment_stage_) {
-            texel = mod_.emit_image_sample_implicit_lod(t_v4f32, sampled, coord);
-        } else {
+        if (lod_mode == 4u) {
+            const uint32_t lod_w[1] = {lod_or_bias_f32.raw()};
+            texel = mod_.emit_image_sample_explicit_lod(t_v4f32, sampled, coord,
+                                                        spv::ImageOperandsMask::Lod, lod_w);
+        } else if (lod_mode == 0u || !is_fragment_stage_) {
             const uint32_t lod_w[1] = {mod_.const_f32(0.0f).raw()};
             texel = mod_.emit_image_sample_explicit_lod(t_v4f32, sampled, coord,
                                                         spv::ImageOperandsMask::Lod, lod_w);
+        } else if (lod_mode == 5u || lod_mode == 7u) {
+            const uint32_t bias_w[1] = {lod_or_bias_f32.raw()};
+            texel = mod_.emit_image_sample_implicit_lod(t_v4f32, sampled, coord,
+                                                        spv::ImageOperandsMask::Bias, bias_w);
+        } else {
+            texel = mod_.emit_image_sample_implicit_lod(t_v4f32, sampled, coord);
         }
     }
 
