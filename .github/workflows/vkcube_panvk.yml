@@ -16,12 +16,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build, Lavapipe, and Wayland/vkcube dependencies
+      - name: Install build, Lavapipe, and vkcube dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang cmake ninja-build python3 mesa-vulkan-drivers \
-            libvulkan-dev vulkan-tools sway grim ffmpeg \
+            libvulkan-dev vulkan-tools ffmpeg \
             libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0 \
             libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1 \
             libwayland-client0 libx11-xcb1
@@ -85,59 +85,31 @@ jobs:
             exit 1
           fi
 
-      - name: Configure and build panthor_emu
+      - name: Configure and build panthor_emu and VkLayer_wsi_noop
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPANTHOR_BUILD_KERNEL_EMUS=ON
-          cmake --build build -j"$(nproc)" --target panthor_emu
-          if [ ! -f build/libpanthor_emu.so ]; then
-            echo "ERROR: build/libpanthor_emu.so was not built" >&2
-            exit 1
-          fi
+          cmake --build build -j"$(nproc)" --target panthor_emu VkLayer_wsi_noop
+          for f in \
+            build/libpanthor_emu.so \
+            build/tools/wsi_noop_layer/libVkLayer_wsi_noop.so \
+            build/tools/wsi_noop_layer/VkLayer_wsi_noop.json; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: expected build output missing: $f" >&2
+              exit 1
+            fi
+          done
 
       - name: Run vkcube on PanVK -> panthor_emu (vulkend Lavapipe) and capture screenshot
         run: |
-          mkdir -p frames
-          export XDG_RUNTIME_DIR=/tmp/xdg_runtime
-          mkdir -p "$XDG_RUNTIME_DIR"
-          chmod 700 "$XDG_RUNTIME_DIR"
-
-          WLR_BACKENDS=headless \
-          WLR_LIBINPUT_NO_DEVICES=1 \
-          LIBGL_ALWAYS_SOFTWARE=1 \
-          sway -c /dev/null >/tmp/sway.log 2>&1 &
-          SWAY_PID=$!
-
-          WAYLAND_SOCK=""
-          for _ in $(seq 1 50); do
-            WAYLAND_SOCK="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'wayland-*' ! -name '*.lock' -print -quit 2>/dev/null || true)"
-            [ -n "$WAYLAND_SOCK" ] && break
-            sleep 0.1
-          done
-          if [ -z "$WAYLAND_SOCK" ]; then
-            echo "ERROR: headless sway did not create a Wayland socket" >&2
-            cat /tmp/sway.log >&2 || true
-            kill "$SWAY_PID" 2>/dev/null || true
-            exit 1
-          fi
-          export WAYLAND_DISPLAY="$(basename "$WAYLAND_SOCK")"
-          echo "Using WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
-
-          rm -f /tmp/vkcube_done
-          (
-            i=0
-            while [ ! -f /tmp/vkcube_done ]; do
-              i=$((i + 1))
-              grim -t ppm "frames/frame_$(printf '%04d' "$i").ppm" 2>/dev/null || true
-              sleep 0.05
-            done
-          ) &
-          GRIM_PID=$!
-
           set +e
+          VK_LAYER_PATH="$PWD/build/tools/wsi_noop_layer" \
+          VK_INSTANCE_LAYERS=VK_LAYER_PANTHOR_wsi_noop \
+          WSI_NOOP_DUMP_PATH="$PWD/vkcube_frame10.ppm" \
+          WSI_NOOP_DUMP_FRAME=10 \
           PANTHOR_EXEC_BACKEND=valhall2spirv \
           PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0 \
           VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
@@ -145,37 +117,15 @@ jobs:
           VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
           PANTHOR_EMU_FW_DIR="$PWD/firmware" \
           LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
-          timeout 60 vkcube --wsi wayland --width 500 --height 500 --c 10
+          timeout 60 vkcube --wsi display --c 10
           VKCUBE_RC=$?
           set -e
 
-          touch /tmp/vkcube_done
-          wait "$GRIM_PID" 2>/dev/null || true
-          kill "$SWAY_PID" 2>/dev/null || true
-          wait "$SWAY_PID" 2>/dev/null || true
-
-          LAST_PPM="$(python3 - <<'PY'
-          import pathlib
-          frames = sorted(pathlib.Path("frames").glob("frame_*.ppm"))
-          chosen = None
-          for p in reversed(frames):
-              data = p.read_bytes()
-              parts = data.split(b"\n", 3)
-              pixels = parts[3] if len(parts) == 4 else data
-              if any(pixels):
-                  chosen = p
-                  break
-          if chosen is None and frames:
-              chosen = frames[-1]
-          if chosen is not None:
-              print(chosen)
-          PY
-          )"
-          if [ -n "$LAST_PPM" ] && [ -f "$LAST_PPM" ]; then
-            ffmpeg -y -i "$LAST_PPM" vkcube_screenshot.png </dev/null >/dev/null 2>&1
-            echo "Saved screenshot from $LAST_PPM -> vkcube_screenshot.png"
+          if [ -f vkcube_frame10.ppm ]; then
+            ffmpeg -y -i vkcube_frame10.ppm vkcube_screenshot.png </dev/null >/dev/null 2>&1
+            echo "Saved screenshot -> vkcube_screenshot.png"
           else
-            echo "WARNING: no captured frames found in frames/" >&2
+            echo "WARNING: vkcube_frame10.ppm was not produced" >&2
           fi
 
           exit "$VKCUBE_RC"
