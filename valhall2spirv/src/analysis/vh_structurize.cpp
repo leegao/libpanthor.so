@@ -1546,6 +1546,9 @@ bool emit_cfg_function_body(SpvModule &mod,
     }
     regs.emit_function_vars(opts.debug_symbols);
 
+    if (mem_lower && (init_gfx_state_here || preload_mode == PreloadMode::Compute)) {
+        mem_lower->emit_bda_mode_init();
+    }
     if (init_gfx_state_here && gfx_lower) {
         gfx_lower->init_function_state();
     }
@@ -1909,6 +1912,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         main_fn = mod.emit_function(t_void, spv::FunctionControlMask::None, t_fn.as_id());
         if (opts.debug_symbols) mod.debug_name(main_fn, "main");
         (void)mod.emit_label();
+        if (mem_lower) mem_lower->emit_bda_mode_init();
         if (gfx_lower) gfx_lower->init_function_state();
         (void)mod.emit_function_call(t_void, fn_primary, {});
         (void)mod.emit_function_call(t_void, fn_secondary, {});

@@ -183,6 +183,7 @@ typedef struct vulkend_graphics_pass {
     uint32_t sample_count;             /* 0 or 1 -> 1x; 2, 4, 8, 16 -> MSAA + average resolve */
     uint32_t sample_mask;              /* 0 -> all samples enabled (0xFFFFFFFFu) */
     bool alpha_to_coverage;
+    bool alpha_to_one;
 
     /* Rasterizer, viewport, scissor & blend constants */
     VkViewport viewport;               /* width==0 -> default {0,0,width,height,0,1} */
@@ -199,6 +200,8 @@ typedef struct vulkend_graphics_pass {
     float min_sample_shading;          /* VkPipelineMultisampleStateCreateInfo::minSampleShading */
     float line_width;                  /* 0.0f -> 1.0f; >1.0f uses wideLines */
     bool provoking_vertex_last;        /* VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT */
+    uint32_t view_mask;                /* Non-zero -> VK_KHR_multiview viewMask (up to 8 views) */
+    uint32_t layer_count;              /* 0 or 1 -> single layer; >1 -> layered rendering */
 
     /* Shader hashes (resolved via vulkend_shader_provider / SPIR-V override) */
     uint64_t vs_code_hash;
@@ -246,6 +249,10 @@ typedef struct vulkend_graphics_pass {
     uint64_t indirect_buffer_va;
     uint32_t indirect_draw_count;
     uint32_t indirect_stride;          /* 0 -> tight sizeof(VkDraw[Indexed]IndirectCommand) */
+    uint64_t indirect_count_va;        /* Non-zero -> drawIndirectCount guest uint32_t VA */
+    bool conditional_rendering_enable; /* VK_EXT_conditional_rendering predicate check */
+    uint64_t conditional_buffer_va;    /* Guest uint32_t predicate VA */
+    bool conditional_inverted;         /* True -> draw when predicate == 0 */
 
     /* Occlusion & timestamp queries written back to guest memory via vulkend_mem_write */
     uint64_t occlusion_query_va;       /* Non-zero -> writes uint64_t passed-samples count */

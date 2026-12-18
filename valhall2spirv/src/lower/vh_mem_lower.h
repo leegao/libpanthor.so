@@ -109,6 +109,7 @@ public:
      * function before `main` when `uses_bda` is true.
      */
     void emit_bda_translate_helper();
+    void emit_bda_mode_init();
     void emit_srt_dir_ea_helper();
 
     /** Clears intra-block static SRT/WLS/TLS address provenance on basic-block entry. */
@@ -274,6 +275,7 @@ private:
     SpvId fau_buf_{0u};
     SpvId bda_table_buf_{0u};
     SpvId fault_fb_buf_{0u};
+    SpvId bda_is_radix_var_{0u};
     std::array<SpvId, 16> srt_ssbos_;
     SpvId wls_ssbo_{0u};
     SpvId tls_ssbo_{0u};

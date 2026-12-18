@@ -130,6 +130,9 @@ void scan_cfg_gfx(const VhCfg &cfg,
                 if (((insn.raw >> 24) & 1u) != 0u) {
                     res.uses_frag_depth = true;
                 }
+                if (((insn.raw >> 25) & 1u) != 0u) {
+                    res.uses_frag_stencil = true;
+                }
                 break;
             case VH_LOP_BLEND:
                 res.uses_blend_op = true;
@@ -361,6 +364,17 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
             if (debug_symbols_) mod_.debug_name(gl_frag_depth_out_, "gl_FragDepth");
             out_interface.push_back(gl_frag_depth_out_);
         }
+        if (scan_.uses_frag_stencil) {
+            mod_.require_extension("SPV_EXT_shader_stencil_export");
+            mod_.require_capability(spv::Capability::StencilExportEXT);
+            const SpvTypeId t_u32_out = mod_.type_int(32u, false);
+            const SpvTypeId t_ptr_out_u32 = mod_.type_pointer(spv::StorageClass::Output, t_u32_out);
+            gl_frag_stencil_out_ = mod_.emit_global_variable(t_ptr_out_u32, spv::StorageClass::Output);
+            mod_.decorate_u32(gl_frag_stencil_out_, spv::Decoration::BuiltIn,
+                              static_cast<uint32_t>(spv::BuiltIn::FragStencilRefEXT));
+            if (debug_symbols_) mod_.debug_name(gl_frag_stencil_out_, "gl_FragStencilRefEXT");
+            out_interface.push_back(gl_frag_stencil_out_);
+        }
         const SpvTypeId t_ptr_priv_bool = mod_.type_pointer(spv::StorageClass::Private, mod_.type_bool());
         const SpvTypeId t_ptr_priv_v4f = mod_.type_pointer(spv::StorageClass::Private, t_v4f32);
         for (uint32_t rt = 0u; rt < rt_count_; ++rt) {
@@ -387,7 +401,11 @@ void VhGfxLower::emit_execution_modes(SpvId main_fn) {
         mod_.emit_execution_mode(main_fn, spv::ExecutionMode::OriginUpperLeft);
         if (scan_.uses_frag_depth) {
             mod_.emit_execution_mode(main_fn, spv::ExecutionMode::DepthReplacing);
-        } else if (early_fragment_tests_) {
+        }
+        if (scan_.uses_frag_stencil) {
+            mod_.emit_execution_mode(main_fn, spv::ExecutionMode::StencilRefReplacingEXT);
+        }
+        if (!scan_.uses_frag_depth && !scan_.uses_frag_stencil && early_fragment_tests_) {
             mod_.emit_execution_mode(main_fn, spv::ExecutionMode::EarlyFragmentTests);
         }
     }
@@ -896,10 +914,17 @@ bool VhGfxLower::lower_atest(VhLowerCtx &ctx, const VhInsn &insn) {
 
 bool VhGfxLower::lower_zs_emit(VhLowerCtx &ctx, const VhInsn &insn) {
     const bool emit_z = ((insn.raw >> 24) & 1u) != 0u;
+    const bool emit_s = ((insn.raw >> 25) & 1u) != 0u;
     if (emit_z && gl_frag_depth_out_.valid() && insn.num_srcs >= 1u && insn.src[0] != 0xFFu) {
         const SpvTypeId t_f32 = mod_.type_float(32u);
         const SpvId z_u = ctx.decode_src32(insn.src[0], insn.fau_page);
         mod_.emit_store(gl_frag_depth_out_, mod_.emit_bitcast(t_f32, z_u));
+    }
+    if (emit_s && gl_frag_stencil_out_.valid() && insn.num_srcs >= 2u && insn.src[1] != 0xFFu) {
+        const SpvTypeId t_u32 = mod_.type_int(32u, false);
+        const SpvId s_u = mod_.emit_bitwise_and(
+            t_u32, ctx.decode_src32(insn.src[1], insn.fau_page), mod_.const_u32(0xFFu));
+        mod_.emit_store(gl_frag_stencil_out_, s_u);
     }
     return !mod_.oom();
 }

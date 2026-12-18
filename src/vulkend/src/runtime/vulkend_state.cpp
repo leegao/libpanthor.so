@@ -1479,11 +1479,33 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
 
-    /* Upload optional indirect draw buffer via LPAE. */
+    /* Evaluate optional VK_EXT_conditional_rendering predicate via LPAE. */
+    bool cond_skip_draw = false;
+    if (pass->conditional_rendering_enable && pass->conditional_buffer_va != 0) {
+        uint32_t cond_pred = 0u;
+        if (!vulkend_mem_read(mem_, pass->as_nr, pass->conditional_buffer_va,
+                              &cond_pred, sizeof(cond_pred), VULKEND_ACCESS_READ).ok) {
+            cleanup();
+            return false;
+        }
+        cond_skip_draw = ((cond_pred == 0u) != pass->conditional_inverted);
+    }
+
+    /* Upload optional indirect draw buffer (and drawIndirectCount) via LPAE. */
     ArenaAllocation ind_alloc{};
     uint32_t ind_stride = 0;
+    uint32_t effective_ind_count = pass->indirect_draw_count;
     if (pass->indirect_draw) {
-        if (pass->indirect_draw_count == 0 || pass->indirect_buffer_va == 0) {
+        if (pass->indirect_count_va != 0) {
+            uint32_t raw_cnt = 0u;
+            if (!vulkend_mem_read(mem_, pass->as_nr, pass->indirect_count_va,
+                                  &raw_cnt, sizeof(raw_cnt), VULKEND_ACCESS_READ).ok) {
+                cleanup();
+                return false;
+            }
+            if (raw_cnt < effective_ind_count) effective_ind_count = raw_cnt;
+        }
+        if (pass->indirect_buffer_va == 0 || (pass->indirect_draw_count == 0 && pass->indirect_count_va == 0)) {
             cleanup();
             return false;
         }
@@ -1494,15 +1516,17 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
             cleanup();
             return false;
         }
-        size_t ind_bytes = static_cast<size_t>(pass->indirect_draw_count) * ind_stride;
-        if (!arena_alloc(ind_bytes, 64u, &ind_alloc, stats)) {
-            cleanup();
-            return false;
-        }
-        if (!vulkend_mem_read(mem_, pass->as_nr, pass->indirect_buffer_va,
-                              ind_alloc.cpu_ptr, ind_bytes, VULKEND_ACCESS_READ).ok) {
-            cleanup();
-            return false;
+        size_t ind_bytes = static_cast<size_t>(effective_ind_count) * ind_stride;
+        if (ind_bytes > 0) {
+            if (!arena_alloc(ind_bytes, 64u, &ind_alloc, stats)) {
+                cleanup();
+                return false;
+            }
+            if (!vulkend_mem_read(mem_, pass->as_nr, pass->indirect_buffer_va,
+                                  ind_alloc.cpu_ptr, ind_bytes, VULKEND_ACCESS_READ).ok) {
+                cleanup();
+                return false;
+            }
         }
     }
 
@@ -1553,10 +1577,22 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     VkPipelineRasterizationDepthClipStateCreateInfoEXT dce_ci{
         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT};
     dce_ci.depthClipEnable = pass->ds.depth_clip_disable ? VK_FALSE : VK_TRUE;
+    VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv_ci{
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT};
+    pv_ci.provokingVertexMode = pass->provoking_vertex_last
+                                    ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                                    : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
     VkPipelineRasterizationStateCreateInfo rs_ci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    const void *rs_pnext = nullptr;
     if (has_depth_clip_enable_ && pass->ds.depth_clip_disable) {
-        rs_ci.pNext = &dce_ci;
+        dce_ci.pNext = rs_pnext;
+        rs_pnext = &dce_ci;
     }
+    if (has_provoking_vertex_ && pass->provoking_vertex_last) {
+        pv_ci.pNext = rs_pnext;
+        rs_pnext = &pv_ci;
+    }
+    rs_ci.pNext = rs_pnext;
     rs_ci.depthClampEnable = (pass->ds.depth_clamp_enable && has_depth_clamp_) ? VK_TRUE : VK_FALSE;
     rs_ci.polygonMode = VK_POLYGON_MODE_FILL;
     rs_ci.cullMode = pass->cull_mode;
@@ -1565,15 +1601,16 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     rs_ci.depthBiasConstantFactor = pass->ds.depth_bias_constant;
     rs_ci.depthBiasSlopeFactor = pass->ds.depth_bias_slope;
     rs_ci.depthBiasClamp = pass->ds.depth_bias_clamp;
-    rs_ci.lineWidth = (pass->line_width > 0.0f) ? pass->line_width : 1.0f;
+    rs_ci.lineWidth = (has_wide_lines_ && pass->line_width > 0.0f) ? pass->line_width : 1.0f;
 
     VkSampleMask effective_sample_mask = pass->sample_mask ? pass->sample_mask : 0xFFFFFFFFu;
     VkPipelineMultisampleStateCreateInfo ms_ci{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms_ci.rasterizationSamples = samples;
     ms_ci.pSampleMask = &effective_sample_mask;
     ms_ci.alphaToCoverageEnable = pass->alpha_to_coverage ? VK_TRUE : VK_FALSE;
-    ms_ci.sampleShadingEnable = pass->sample_shading_enable ? VK_TRUE : VK_FALSE;
-    ms_ci.minSampleShading = pass->sample_shading_enable
+    ms_ci.alphaToOneEnable = (has_alpha_to_one_ && pass->alpha_to_one) ? VK_TRUE : VK_FALSE;
+    ms_ci.sampleShadingEnable = (has_sample_rate_shading_ && pass->sample_shading_enable) ? VK_TRUE : VK_FALSE;
+    ms_ci.minSampleShading = (has_sample_rate_shading_ && pass->sample_shading_enable)
                                  ? (pass->min_sample_shading > 0.0f ? pass->min_sample_shading : 1.0f)
                                  : 0.0f;
 
@@ -1623,6 +1660,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     dyn_ci.pDynamicStates = dyn_states;
 
     VkPipelineRenderingCreateInfo rend_ci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    rend_ci.viewMask = has_multiview_ ? pass->view_mask : 0u;
     rend_ci.colorAttachmentCount = pass->rt_count;
     rend_ci.pColorAttachmentFormats = vk_rt_fmts;
     rend_ci.depthAttachmentFormat = (pass->ds.enabled && ds_fmt.is_depth) ? ds_fmt.vk_format : VK_FORMAT_UNDEFINED;
@@ -1740,10 +1778,12 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         pass->idvs_frag_var_f16_mask,
         static_cast<uint32_t>(frag_rt_uint_mask) | (pass->frag_use_bda_tex ? 0x100u : 0u) | (pass->vs_use_bda_attr ? 0x200u : 0u) | (pass->vs_use_bda_tex ? 0x400u : 0u),
     };
-    uint32_t ff2c_meta[4] = {
+    uint32_t ff2c_meta[5] = {
         (pass->logic_op_enable ? 1u : 0u) | (static_cast<uint32_t>(pass->logic_op) << 1),
-        (pass->sample_shading_enable ? 1u : 0u) | (pass->provoking_vertex_last ? 2u : 0u),
+        (pass->sample_shading_enable ? 1u : 0u) | (pass->provoking_vertex_last ? 2u : 0u) |
+            (pass->alpha_to_one ? 4u : 0u),
         0u, 0u,
+        has_multiview_ ? pass->view_mask : 0u,
     };
     std::memcpy(&ff2c_meta[2], &pass->line_width, sizeof(float));
     std::memcpy(&ff2c_meta[3], &pass->min_sample_shading, sizeof(float));
@@ -2133,11 +2173,29 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     stage_fau_bda_ptrs(pass->fs_fau_words, fs_fau_n);
     stage_fau_bda_ptrs(pass->vs_fau_words, vs_fau_n);
     stage_fau_bda_ptrs(pass->vs_vary_fau_words, vs_vary_fau_n);
+    std::vector<BatchedSsbo> gfx_indirect_ssbos;
+    if (has_bda_) {
+        std::vector<ArenaAllocation> gfx_roots;
+        gfx_roots.reserve(staged_fs_bufs.size());
+        for (const auto &sb : staged_fs_bufs) {
+            ArenaAllocation ra{};
+            ra.cpu_ptr = const_cast<void *>(sb.cpu_ptr);
+            ra.size = sb.size_bytes;
+            gfx_roots.push_back(ra);
+        }
+        stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 2u,
+                                pass->fs_fau_words, fs_fau_n, &gfx_roots);
+        if (vs_fau_n >= 2u) {
+            stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 2u,
+                                    pass->vs_fau_words, vs_fau_n, nullptr);
+        }
+    }
 
     auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr);
-    if (fault_fb_alloc.cpu_ptr) static_cast<uint32_t *>(fault_fb_alloc.cpu_ptr)[6] = 1u;
     uint32_t gfx_bda_overflow = 0u;
-    (void)fill_bda_radix_table(pass->as_nr, bda_slots, stats, &gfx_bda_overflow);
+    (void)fill_bda_radix_table(pass->as_nr, bda_slots,
+                               static_cast<uint32_t *>(fault_fb_alloc.cpu_ptr),
+                               stats, &gfx_bda_overflow);
     if (gfx_bda_overflow > 0u) {
         vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
                                   VULKEND_FAULT_DATA_INVALID,
@@ -2441,7 +2499,8 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
 
     VkRenderingInfo rinfo{VK_STRUCTURE_TYPE_RENDERING_INFO};
     rinfo.renderArea = render_area;
-    rinfo.layerCount = 1;
+    rinfo.viewMask = has_multiview_ ? pass->view_mask : 0u;
+    rinfo.layerCount = (rinfo.viewMask != 0u) ? 1u : (pass->layer_count > 1u ? pass->layer_count : 1u);
     rinfo.colorAttachmentCount = pass->rt_count;
     rinfo.pColorAttachments = color_atts;
     if (pass->ds.enabled && ds_fmt.is_depth) rinfo.pDepthAttachment = &depth_att;
@@ -2524,14 +2583,18 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     }
 
     uint32_t inst_count = pass->instance_count ? pass->instance_count : 1u;
-    if (pass->indexed && ib_alloc.buffer != VK_NULL_HANDLE) {
+    if (cond_skip_draw) {
+        /* VK_EXT_conditional_rendering predicate false: emit 0 primitives. */
+    } else if (pass->indexed && ib_alloc.buffer != VK_NULL_HANDLE) {
         vk_.cmd_bind_index_buffer(cmd, ib_alloc.buffer, ib_alloc.offset, bound_index_type);
         if (pass->indirect_draw && vk_.cmd_draw_indexed_indirect) {
-            if (is_llvmpipe_ && ib_alloc.offset != 0) {
+            if (effective_ind_count == 0u || ind_alloc.buffer == VK_NULL_HANDLE) {
+                /* drawIndirectCount == 0 */
+            } else if (is_llvmpipe_ && ib_alloc.offset != 0) {
                 /* Work around Mesa 22.3 Lavapipe bug where vkCmdDrawIndexedIndirect drops
                  * non-zero vkCmdBindIndexBuffer offsets; replay the LPAE-staged commands. */
                 const auto *base = static_cast<const uint8_t *>(ind_alloc.cpu_ptr);
-                for (uint32_t d = 0; d < pass->indirect_draw_count; ++d) {
+                for (uint32_t d = 0; d < effective_ind_count; ++d) {
                     VkDrawIndexedIndirectCommand ic{};
                     std::memcpy(&ic, base + static_cast<size_t>(d) * ind_stride, sizeof(ic));
                     if (ic.indexCount > 0 && ic.instanceCount > 0) {
@@ -2541,15 +2604,29 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                 }
             } else {
                 vk_.cmd_draw_indexed_indirect(cmd, ind_alloc.buffer, ind_alloc.offset,
-                                              pass->indirect_draw_count, ind_stride);
+                                              effective_ind_count, ind_stride);
             }
         } else {
             vk_.cmd_draw_indexed(cmd, pass->index_count, inst_count,
                                  pass->first_index, pass->vertex_offset, pass->first_instance);
         }
     } else if (pass->indirect_draw && vk_.cmd_draw_indirect) {
-        vk_.cmd_draw_indirect(cmd, ind_alloc.buffer, ind_alloc.offset,
-                              pass->indirect_draw_count, ind_stride);
+        if (effective_ind_count == 0u || ind_alloc.buffer == VK_NULL_HANDLE) {
+            /* drawIndirectCount == 0 */
+        } else if (is_llvmpipe_ && ind_alloc.offset != 0) {
+            const auto *base = static_cast<const uint8_t *>(ind_alloc.cpu_ptr);
+            for (uint32_t d = 0; d < effective_ind_count; ++d) {
+                VkDrawIndirectCommand dc{};
+                std::memcpy(&dc, base + static_cast<size_t>(d) * ind_stride, sizeof(dc));
+                if (dc.vertexCount > 0 && dc.instanceCount > 0) {
+                    vk_.cmd_draw(cmd, dc.vertexCount, dc.instanceCount,
+                                 dc.firstVertex, dc.firstInstance);
+                }
+            }
+        } else {
+            vk_.cmd_draw_indirect(cmd, ind_alloc.buffer, ind_alloc.offset,
+                                  effective_ind_count, ind_stride);
+        }
     } else {
         vk_.cmd_draw(cmd, pass->vertex_count, inst_count,
                      pass->first_vertex, pass->first_instance);
@@ -2799,7 +2876,23 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     }
     /* Write back all stored MRTs to guest memory (retiling Morton / encoding AFBC). */
     bool wb_ok = true;
-    for (uint32_t i = 0; i < pass->rt_count; ++i) {
+    /* Flush writable fragment SRT and indirect BDA buffers before RT/DS writeback
+     * so rendered color/depth surfaces are never clobbered by pre-draw FAU snapshots. */
+    for (const auto &sb : staged_fs_bufs) {
+        if (!vulkend_mem_write(mem_, pass->as_nr, sb.guest_va, sb.cpu_ptr, sb.size_bytes).ok) {
+            wb_ok = false;
+            break;
+        }
+    }
+    if (wb_ok) {
+        for (const auto &ib : gfx_indirect_ssbos) {
+            if (!vulkend_mem_write(mem_, pass->as_nr, ib.guest_va, ib.alloc.cpu_ptr, ib.size_bytes).ok) {
+                wb_ok = false;
+                break;
+            }
+        }
+    }
+    for (uint32_t i = 0; wb_ok && i < pass->rt_count; ++i) {
         if (rt_readback[i].buffer != VK_NULL_HANDLE) {
             const vulkend_color_rt_t &rt = pass->rts[i];
             if (is_msaa && rt.msaa_layered) {
@@ -2845,15 +2938,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
         }
     }
 
-    /* Flush writable fragment SRT buffers (e.g. ATOM1 counters) back to guest memory. */
-    if (wb_ok) {
-        for (const auto &sb : staged_fs_bufs) {
-            if (!vulkend_mem_write(mem_, pass->as_nr, sb.guest_va, sb.cpu_ptr, sb.size_bytes).ok) {
-                wb_ok = false;
-                break;
-            }
-        }
-    }
+
 
     /* Write back occlusion & timestamp query results via LPAE vulkend_mem_write. */
     if (wb_ok && occ_pool != VK_NULL_HANDLE) {

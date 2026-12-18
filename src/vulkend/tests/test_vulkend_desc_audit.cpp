@@ -72,21 +72,17 @@ static void test_zsd_bd_dcd_audit() {
     CHECK(!vulkend_audit_zsd_words(zsd, 8u, &f));
     zsd[4] = (1u << 28);  // depth_bias_enable (wired -> allowed)
     CHECK(!vulkend_audit_zsd_words(zsd, 8u, &f));
-    zsd[0] = (1u << 30);  // stencil_from_shader (unhandled)
-    CHECK(vulkend_audit_zsd_words(zsd, 8u, &f));
-    CHECK(std::strcmp(f.field_name, "stencil_from_shader") == 0);
+    zsd[0] = (1u << 30);  // stencil_from_shader (wired via ZS_EMIT + VK_EXT_shader_stencil_export)
+    CHECK(!vulkend_audit_zsd_words(zsd, 8u, &f));
 
     uint32_t bd[4] = {};
     CHECK(!vulkend_audit_bd_words(bd, 4u, &f));
-    bd[0] = (1u << 8);
-    CHECK(vulkend_audit_bd_words(bd, 4u, &f));
-    CHECK(std::strcmp(f.field_name, "alpha_to_one") == 0);
+    bd[0] = (1u << 8);  // alpha_to_one (wired to VkPipelineMultisampleStateCreateInfo)
+    CHECK(!vulkend_audit_bd_words(bd, 4u, &f));
 
     CHECK(!vulkend_audit_dcd_flags0(0u, &f));
-    CHECK(vulkend_audit_dcd_flags0(1u << 11, &f));
-    CHECK(std::strcmp(f.field_name, "evaluate_per_sample") == 0);
-    CHECK(vulkend_audit_dcd_flags0(1u << 22, &f));
-    CHECK(std::strcmp(f.field_name, "alpha_to_coverage") == 0);
+    CHECK(!vulkend_audit_dcd_flags0(1u << 11, &f));  // evaluate_per_sample (wired)
+    CHECK(!vulkend_audit_dcd_flags0(1u << 22, &f));  // alpha_to_coverage (wired)
 }
 
 static void test_sampler_and_texture_audit() {

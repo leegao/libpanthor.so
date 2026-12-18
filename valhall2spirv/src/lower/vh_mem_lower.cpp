@@ -302,6 +302,10 @@ void VhMemLower::declare_descriptors_and_builtins(std::vector<SpvId> &out_interf
         mod_.decorate_u32(fault_fb_buf_, spv::Decoration::Binding, layout_.fault_fb_binding);
         out_interface.push_back(fault_fb_buf_);
 
+        const SpvTypeId t_ptr_priv_bool = mod_.type_pointer(spv::StorageClass::Private, t_bool_);
+        bda_is_radix_var_ = mod_.emit_global_variable(t_ptr_priv_bool, spv::StorageClass::Private);
+        out_interface.push_back(bda_is_radix_var_);
+
         if (debug_symbols_) {
             mod_.debug_name(bda_table_buf_, "bda_hash_table");
             mod_.debug_name(fault_fb_buf_, "fault_feedback");
@@ -395,6 +399,15 @@ void VhMemLower::declare_descriptors_and_builtins(std::vector<SpvId> &out_interf
     }
 }
 
+void VhMemLower::emit_bda_mode_init() {
+    if (!scan_.uses_bda || !bda_is_radix_var_.valid() || !fault_fb_buf_.valid()) return;
+    const SpvId fb6_idxs[2] = {mod_.const_u32(0u), mod_.const_u32(6u)};
+    const SpvId mode_word = mod_.emit_load(
+        t_u32_, mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb6_idxs));
+    const SpvId is_radix = mod_.emit_i_not_equal(t_bool_, mode_word, mod_.const_u32(0u));
+    mod_.emit_store(bda_is_radix_var_, is_radix);
+}
+
 void VhMemLower::emit_bda_translate_helper() {
     if (!scan_.uses_bda || fn_bda_translate_.valid()) return;
 
@@ -442,12 +455,8 @@ void VhMemLower::emit_bda_translate_helper() {
     const SpvId vpn = mod_.emit_shift_right_logical(t_u64_, masked_va, c_12_u64);
     const SpvId page_off = mod_.emit_bitwise_and(t_u64_, masked_va, c_off_mask);
 
-    // Word 6 of Fault Feedback SSBO selects 2-level GPU radix mode (1) vs legacy 1-level mode (0).
-    const SpvId c6_u32 = mod_.const_u32(6u);
-    const SpvId fb6_idxs[2] = {c0_u32, c6_u32};
-    const SpvId mode_word = mod_.emit_load(
-        t_u32_, mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb6_idxs));
-    const SpvId is_radix = mod_.emit_i_not_equal(t_bool_, mode_word, c0_u32);
+    // Hoisted at main() entry from fault_fb[6] into a thread-private bool register.
+    const SpvId is_radix = mod_.emit_load(t_bool_, bda_is_radix_var_);
     const SpvId l1_chunk = mod_.emit_shift_right_logical(t_u64_, vpn, mod_.const_u64(10ULL));
     const SpvId l1_key = mod_.emit_bitwise_or(t_u64_, l1_chunk, mod_.const_u64(1ULL << 63));
     const SpvId lookup_key = mod_.emit_select(t_u64_, is_radix, l1_key, vpn);
@@ -512,8 +521,9 @@ void VhMemLower::emit_bda_translate_helper() {
     mod_.emit_label_id(lbl_merge);
     const SpvId raw_hit = mod_.emit_load(t_u64_, res_var);
     const SpvId hit_nonzero = mod_.emit_i_not_equal(t_bool_, raw_hit, c0_u64);
-    const SpvId hit_is_l1 = mod_.emit_i_not_equal(
+    const SpvId raw_l1_bit = mod_.emit_i_not_equal(
         t_bool_, mod_.emit_bitwise_and(t_u64_, raw_hit, mod_.const_u64(1ULL)), c0_u64);
+    const SpvId hit_is_l1 = mod_.emit_logical_and(t_bool_, is_radix, raw_l1_bit);
 
     const SpvLabelId lbl_l2 = mod_.alloc_label_id();
     const SpvLabelId lbl_direct = mod_.alloc_label_id();

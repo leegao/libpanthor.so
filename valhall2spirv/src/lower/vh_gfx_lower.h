@@ -25,6 +25,7 @@ struct VhGfxScanResult {
     bool uses_frag_coord = false;
     bool uses_front_facing = false;
     bool uses_frag_depth = false;
+    bool uses_frag_stencil = false;
     bool uses_discard = false;
     bool uses_atest = false;
     bool uses_blend_op = false;
@@ -132,6 +133,7 @@ public:
 
     bool uses_discard() const noexcept { return scan_.uses_discard || scan_.uses_atest; }
     bool writes_frag_depth() const noexcept { return scan_.uses_frag_depth; }
+    bool writes_frag_stencil() const noexcept { return scan_.uses_frag_stencil; }
 
 private:
     bool lower_ld_attr(VhLowerCtx &ctx, const VhInsn &insn, bool is_lea, bool is_imm);
@@ -183,6 +185,7 @@ private:
     SpvId gl_frag_coord_in_{0u};
     SpvId gl_front_facing_in_{0u};
     SpvId gl_frag_depth_out_{0u};
+    SpvId gl_frag_stencil_out_{0u};
     std::array<SpvId, kMaxLocations> var_in_vars_;
     std::array<SpvId, kMaxColorRts> color_out_vars_;
     SpvTypeId t_subpass_img_{0u};

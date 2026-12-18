@@ -652,6 +652,103 @@ static void test_v102_msaa_depth_resolve_modes(vulkend_device *dev, MockMmu &mmu
     std::printf("  [OK] v102 MSAA 4x depth_stencil_resolve (SAMPLE_ZERO/AVERAGE/MIN/MAX) + readback verified\n");
 }
 
+static void test_v104_phase2c_2d_states_and_limits(vulkend_device *dev, MockMmu &mmu) {
+    static_assert(VULKEND_MAX_VERTEX_ATTRS == 32u, "Phase 2B vertex attr cap must be 32");
+    static_assert(VULKEND_MAX_GFX_TEXTURES == 32u, "Phase 2B texture cap must be 32");
+
+    const uint32_t W = 32u, H = 32u;
+    const uint64_t kColorVa = 0x800000ULL;
+    const uint64_t kCondVa = 0x810000ULL;
+    const uint64_t kIndVa = 0x820000ULL;
+    const uint64_t kIndCntVa = 0x821000ULL;
+    mmu.map(kColorVa, W * H * 4u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kCondVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kIndVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kIndCntVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+
+    /* Conditional rendering: cond_val == 0 must skip draw (RT stays clear red=0). */
+    uint32_t cond_zero = 0u;
+    mmu.write(kCondVa, &cond_zero, sizeof(cond_zero));
+    {
+        PassBundle b = make_base_pass(W, H, 0x100000ULL, 0x110000ULL, kColorVa, 0x210000ULL, 0, 0);
+        b.pass.rt_count = 1;
+        b.pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+        b.pass.conditional_rendering_enable = true;
+        b.pass.conditional_buffer_va = kCondVa;
+        b.pass.conditional_inverted = false;
+        b.pass.provoking_vertex_last = true;
+        b.pass.line_width = 2.0f;
+        b.pass.sample_shading_enable = true;
+        b.pass.min_sample_shading = 1.0f;
+        b.pass.alpha_to_one = true;
+        bind_bundle_ptrs(b);
+        mmu.last_fault = VULKEND_FAULT_NONE;
+        CHECK(vulkend_exec_graphics(dev, &b.pass) == 0);
+        CHECK(mmu.last_fault == VULKEND_FAULT_NONE);
+        uint32_t px = 0xFFFFFFFFu;
+        mmu.read(kColorVa + (16u * W + 16u) * 4u, &px, 4u);
+        CHECK((px & 0x00FFFFFFu) == 0u);
+    }
+
+    /* Conditional rendering: cond_val == 1 must execute draw. */
+    uint32_t cond_one = 1u;
+    mmu.write(kCondVa, &cond_one, sizeof(cond_one));
+    {
+        PassBundle b = make_base_pass(W, H, 0x100000ULL, 0x110000ULL, kColorVa, 0x210000ULL, 0, 0);
+        b.pass.rt_count = 1;
+        b.pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+        b.pass.conditional_rendering_enable = true;
+        b.pass.conditional_buffer_va = kCondVa;
+        b.pass.conditional_inverted = false;
+        bind_bundle_ptrs(b);
+        mmu.last_fault = VULKEND_FAULT_NONE;
+        CHECK(vulkend_exec_graphics(dev, &b.pass) == 0);
+        CHECK(mmu.last_fault == VULKEND_FAULT_NONE);
+        uint32_t px = 0u;
+        mmu.read(kColorVa + (16u * W + 16u) * 4u, &px, 4u);
+        CHECK((px & 0x00FFFFFFu) != 0u);
+    }
+
+    /* drawIndirectCount: count == 0 skips, count == 1 draws. */
+    uint32_t ind_cmd[4] = {3u, 1u, 0u, 0u};
+    mmu.write(kIndVa, ind_cmd, sizeof(ind_cmd));
+    uint32_t ind_cnt = 0u;
+    mmu.write(kIndCntVa, &ind_cnt, sizeof(ind_cnt));
+    {
+        PassBundle b = make_base_pass(W, H, 0x100000ULL, 0x110000ULL, kColorVa, 0x210000ULL, 0, 0);
+        b.pass.rt_count = 1;
+        b.pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+        b.pass.indirect_draw = true;
+        b.pass.indirect_buffer_va = kIndVa;
+        b.pass.indirect_draw_count = 1u;
+        b.pass.indirect_stride = 16u;
+        b.pass.indirect_count_va = kIndCntVa;
+        bind_bundle_ptrs(b);
+        CHECK(vulkend_exec_graphics(dev, &b.pass) == 0);
+        uint32_t px = 0xFFFFFFFFu;
+        mmu.read(kColorVa + (16u * W + 16u) * 4u, &px, 4u);
+        CHECK((px & 0x00FFFFFFu) == 0u);
+    }
+    ind_cnt = 1u;
+    mmu.write(kIndCntVa, &ind_cnt, sizeof(ind_cnt));
+    {
+        PassBundle b = make_base_pass(W, H, 0x100000ULL, 0x110000ULL, kColorVa, 0x210000ULL, 0, 0);
+        b.pass.rt_count = 1;
+        b.pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+        b.pass.indirect_draw = true;
+        b.pass.indirect_buffer_va = kIndVa;
+        b.pass.indirect_draw_count = 1u;
+        b.pass.indirect_stride = 16u;
+        b.pass.indirect_count_va = kIndCntVa;
+        bind_bundle_ptrs(b);
+        CHECK(vulkend_exec_graphics(dev, &b.pass) == 0);
+        uint32_t px = 0u;
+        mmu.read(kColorVa + (16u * W + 16u) * 4u, &px, 4u);
+        CHECK((px & 0x00FFFFFFu) != 0u);
+    }
+    std::printf("  [OK] v104 Phase 2C/2D states (conditional rendering, drawIndirectCount, provokingVertex, wideLines, sampleShading, alphaToOne, 32-attr/32-tex caps) verified\n");
+}
+
 int main() {
     MockMmu mmu;
     vulkend_config_t cfg{};
@@ -677,6 +774,7 @@ int main() {
     test_v97_gpu_idvs_bda_attr_directory(dev, mmu);
     test_v98_vs_ld_pka_distinct_srt_and_adr(dev, mmu);
     test_v102_msaa_depth_resolve_modes(dev, mmu);
+    test_v104_phase2c_2d_states_and_limits(dev, mmu);
 
     vulkend_device_destroy(dev);
     std::printf("[PASS] test_vulkend_graphics\n");

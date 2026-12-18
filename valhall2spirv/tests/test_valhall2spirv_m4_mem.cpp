@@ -1129,12 +1129,19 @@ void test_2a_radix_3hop_linked_list(LavapipeM4Runner &vk) {
         p->leaves.push_back(b);
         return true;
     };
+    /* Register an additional 32,768 pages (128 MiB) spanning 32 L2 tables (4 MiB each) to verify the
+     * Phase 2 Exit Gate: 128 MiB+ working set with 0 overflow and live 3-hop pointer chasing. */
+    const uint64_t bulk_base_va = 0x200000000ULL; /* 8 GiB */
+    const size_t kBulkBytes = 128ULL * 1024ULL * 1024ULL; /* 128 MiB = 32,768 pages */
+    vulkend_mem_bda_register(vmem, 0u, bulk_base_va, kBulkBytes, node_bufs[0].bda,
+                             VULKEND_ACCESS_READ);
+
     uint32_t l2_tables = 0u;
     uint32_t overflow = 0u;
     const uint32_t pages = vulkend_mem_bda_fill_radix_l1(
         vmem, 0u, static_cast<vulkend_bda_hash_slot_t *>(bda_tbl.ptr),
         VULKEND_BDA_HASH_SLOTS, alloc_vk_l2, &pool, &l2_tables, &overflow);
-    CHECK(overflow == 0u && pages == 5u && l2_tables == 5u && pool.leaves.size() == 5u);
+    CHECK(overflow == 0u && pages == 32773u && l2_tables == 37u && pool.leaves.size() == 37u);
 
     auto *fau_w = static_cast<uint32_t *>(fau.ptr);
     fau_w[0] = static_cast<uint32_t>(node_vas[0]);
@@ -1158,7 +1165,7 @@ void test_2a_radix_3hop_linked_list(LavapipeM4Runner &vk) {
     for (auto &b : ssbos) vk.destroy_bda_buf(b);
     vk.destroy_bda_buf(wls);
     vk.destroy_bda_buf(tls);
-    std::printf("[PASS] Phase 2A.2: Live GPU 2-level radix 3-hop linked-list BDA pointer chasing (sum=110, 0 faults)\n");
+    std::printf("[PASS] Phase 2A.2: Live GPU 2-level radix 128 MiB+ (32,773 pages, 37 L2 tables) 3-hop linked-list BDA pointer chasing (sum=110, 0 faults)\n");
 }
 
 }  // namespace

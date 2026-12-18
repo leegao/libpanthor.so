@@ -88,12 +88,7 @@ bool vulkend_audit_zsd_words(const uint32_t *words,
                              uint32_t word_count,
                              vulkend_desc_audit_finding_t *out_finding) {
     if (!words || word_count < 8u) return false;
-    // specs/csf/v10.xml :: Depth/stencil (depth_bias_enable/units/factor/clamp are wired).
-    const bool stencil_from_shader = ((words[0] >> 30) & 1u) != 0u;
-    if (stencil_from_shader) {
-        set_finding(out_finding, "DepthStencil", "stencil_from_shader", 0u, 30u, 1u, 1u);
-        return true;
-    }
+    // specs/csf/v10.xml :: Depth/stencil (depth_bias and stencil_from_shader via ZS_EMIT are wired).
     return false;
 }
 
@@ -101,28 +96,15 @@ bool vulkend_audit_bd_words(const uint32_t *words,
                             uint32_t word_count,
                             vulkend_desc_audit_finding_t *out_finding) {
     if (!words || word_count < 4u) return false;
-    // specs/csf/v10.xml :: Blend
-    const bool alpha_to_one = ((words[0] >> 8) & 1u) != 0u;
-    if (alpha_to_one) {
-        set_finding(out_finding, "Blend", "alpha_to_one", 0u, 8u, 1u, 1u);
-        return true;
-    }
+    // specs/csf/v10.xml :: Blend (alpha_to_one is wired to VkPipelineMultisampleStateCreateInfo).
     return false;
 }
 
 bool vulkend_audit_dcd_flags0(uint32_t flags0,
                               vulkend_desc_audit_finding_t *out_finding) {
-    // specs/csf/v10.xml :: DCD Flags 0
-    if (((flags0 >> 11) & 1u) != 0u) {
-        set_finding(out_finding, "DCD", "evaluate_per_sample", 0u, 11u, 1u, 1u);
-        return true;
-    }
+    // specs/csf/v10.xml :: DCD Flags 0 (evaluate_per_sample and alpha_to_coverage are wired).
     if (((flags0 >> 21) & 1u) != 0u) {
         set_finding(out_finding, "DCD", "alpha_to_coverage_invert", 0u, 21u, 1u, 1u);
-        return true;
-    }
-    if (((flags0 >> 22) & 1u) != 0u) {
-        set_finding(out_finding, "DCD", "alpha_to_coverage", 0u, 22u, 1u, 1u);
         return true;
     }
     return false;

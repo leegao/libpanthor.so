@@ -328,6 +328,7 @@ struct QueuedGfxDraw {
     uint32_t prim_flags = 0;
     uint32_t dcd_flags0 = 0;
     uint32_t dcd_flags1 = 0x00FF0001u;
+    float prim_size = 1.0f;
 
     uint32_t blend_count = 0;
     MaliBlendDesc blends[8] = {};
@@ -1644,6 +1645,10 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
     draw.prim_flags = st->cshwif_regs[56];
     draw.dcd_flags0 = st->cshwif_regs[57];
     draw.dcd_flags1 = st->cshwif_regs[58];
+    if (((draw.prim_flags >> 11) & 3u) == 0u) {
+        float ps = u32_to_f32(st->cshwif_regs[38]);
+        if (std::isfinite(ps) && ps > 0.0f && ps <= 256.0f) draw.prim_size = ps;
+    }
 
     parse_blend_and_ds(mem, st, draw);
 
@@ -2422,6 +2427,7 @@ static uint16_t map_wb_fmt_to_mali_format(uint32_t int_fmt, uint32_t wb_fmt) noe
 static uint16_t map_zs_fmt_to_mali_format(uint32_t zs_fmt) noexcept {
     switch (zs_fmt) {
         case 1u:  return 75u;  /* D16 */
+        case 2u:  return 77u;  /* D24 -> D24X8 */
         case 4u:  return 77u;  /* D24X8 */
         case 5u:  return 78u;  /* D24S8 */
         case 14u: return 76u;  /* D32F */
@@ -2574,7 +2580,12 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     out->tiler_va = tiler_va;
     const uint32_t fbd_layer_idx = (fbp[0] >> 24) & 0xFFu;
     uint32_t tiler_layer_count = 1u;
+    bool first_provoking_vertex = true;
     if (tiler_va != 0u) {
+        uint32_t tw2 = 0u;
+        if (vulkend_mem_read(mem, as_nr, tiler_va + 8ULL, &tw2, 4u, VULKEND_ACCESS_READ).ok) {
+            first_provoking_vertex = ((tw2 >> 18) & 1u) != 0;
+        }
         uint32_t tw4 = 0u;
         if (vulkend_mem_read(mem, as_nr, tiler_va + 16ULL, &tw4, 4u, VULKEND_ACCESS_READ).ok) {
             tiler_layer_count = (tw4 & 0xFFu) + 1u;
@@ -2714,20 +2725,34 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         }
         uint32_t zs_fmt = zse[0] & 0xFu;
         uint32_t zs_blk_fmt = (zse[0] >> 4) & 0xFu;
+        uint32_t s_fmt = (zse[0] >> 16) & 0xFu;
+        uint32_t s_blk_fmt = (zse[0] >> 20) & 0xFu;
         uint16_t mali_zs = map_zs_fmt_to_mali_format(zs_fmt);
         vulkend_block_format_t vbf = VULKEND_BLOCK_LINEAR;
         bool zs_transient = (!z_write_en && !z_preload_en && !s_write_en && !s_preload_en);
+        bool stencil_only_target = (!z_write_en && !z_preload_en && (s_write_en || s_preload_en) &&
+                                    (mali_zs == 0u || zs_blk_fmt == 0u));
         if (zs_transient) {
             if (mali_zs == 0u) mali_zs = 76u; /* D32F transient tile depth */
             vbf = VULKEND_BLOCK_LINEAR;
+        } else if (stencil_only_target) {
+            mali_zs = 79u; /* S8_UINT separate stencil target */
+            if (s_blk_fmt == 0u) {
+                vbf = VULKEND_BLOCK_LINEAR;
+            } else if (!map_blk_fmt_to_vulkend(s_blk_fmt, &vbf)) {
+                return reject("zs_fmt", s_fmt, s_blk_fmt);
+            }
         } else if (mali_zs == 0u || !map_blk_fmt_to_vulkend(zs_blk_fmt, &vbf)) {
             return reject("zs_fmt", zs_fmt, zs_blk_fmt);
         }
         base_ds.enabled = true;
         base_ds.mali_format = mali_zs;
         base_ds.block_format = vbf;
-        base_ds.guest_va = zs_transient ? 0ULL : ((static_cast<uint64_t>(zse[9]) << 32) | zse[8]);
-        base_ds.row_stride = zse[10];
+        base_ds.guest_va = zs_transient ? 0ULL
+                         : (stencil_only_target
+                                ? ((static_cast<uint64_t>(zse[13]) << 32) | zse[12])
+                                : ((static_cast<uint64_t>(zse[9]) << 32) | zse[8]));
+        base_ds.row_stride = stencil_only_target ? zse[14] : zse[10];
         if (!zs_transient && (vbf == VULKEND_BLOCK_AFBC || vbf == VULKEND_BLOCK_AFBC_TILED)) {
             base_ds.afbc_desc.width = width;
             base_ds.afbc_desc.height = height;
@@ -2777,8 +2802,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         bool is_raw = !rt_no_write && (int_fmt == 0u || int_fmt >= 32u || wb_fmt <= 7u);
         const bool supported_raw_rt = is_raw && (wb_fmt == 0u || wb_fmt == 1u || wb_fmt == 3u || wb_fmt == 5u || wb_fmt == 7u);
         if (is_raw && !supported_raw_rt) return reject("rt_raw", int_fmt, wb_fmt);
-        const bool msaa_layered = (is_msaa && wb_msaa == 3u);
-        if (is_msaa && (!clean_write || (msaa_layered && rtd[11] == 0u))) {
+        const bool msaa_layered = (is_msaa && !rt_no_write && wb_msaa == 3u);
+        if (is_msaa && !rt_no_write && msaa_layered && rtd[11] == 0u) {
             return reject("msaa_rt", clean_write ? 1u : 0u, wb_msaa);
         }
 
@@ -3113,7 +3138,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
 
     for (size_t i = 0; i < n; ++i) {
         const QueuedGfxDraw &d = draws[i];
-        if (d.frag_code.empty() || (!d.is_fullscreen && d.pos_code.empty())) {
+        if ((d.is_fullscreen && d.frag_code.empty()) || (!d.is_fullscreen && d.pos_code.empty())) {
             return reject("draw_code", d.is_fullscreen ? 1 : 0, d.pos_code.size());
         }
         VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -3417,7 +3442,16 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         p.rt_count = rt_count;
         p.sample_count = sample_count;
         p.sample_mask = d.is_fullscreen ? 0xFFFFFFFFu : (d.dcd_flags1 & 0xFFFFu);
+        p.alpha_to_coverage = !d.is_fullscreen && (((d.dcd_flags0 >> 22) & 1u) != 0);
+        p.alpha_to_one = !d.is_fullscreen && (rt_count > 0u) && d.blends[0].alpha_to_one;
+        p.sample_shading_enable = !d.is_fullscreen && (sample_count > 1u) && (((d.dcd_flags0 >> 11) & 1u) != 0);
+        p.min_sample_shading = p.sample_shading_enable ? 1.0f : 0.0f;
         p.topology = topo;
+        p.line_width = (!d.is_fullscreen &&
+                        (topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+                         topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP))
+                           ? d.prim_size : 1.0f;
+        p.provoking_vertex_last = !d.is_fullscreen && !first_provoking_vertex;
         p.primitive_restart_enable = d.is_fullscreen ? false : (((d.prim_flags >> 19) & 1u) != 0);
 
         if (d.is_fullscreen) {
@@ -3902,7 +3936,13 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             p.first_instance = 0u;
         }
 
-        out->fs_codes[i] = d.frag_code;
+        if (d.frag_code.empty()) {
+            static const uint64_t kNopEndShader = 0x7891C00000000000ULL;
+            out->fs_codes[i].resize(sizeof(kNopEndShader));
+            std::memcpy(out->fs_codes[i].data(), &kNopEndShader, sizeof(kNopEndShader));
+        } else {
+            out->fs_codes[i] = d.frag_code;
+        }
         p.vs_code = out->vs_codes[i].data();
         p.vs_code_bytes = out->vs_codes[i].size();
         p.vs_code_hash = fnv1a_bytes(p.vs_code, p.vs_code_bytes);

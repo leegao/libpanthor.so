@@ -393,9 +393,12 @@ private:
                             std::vector<BatchedSsbo> *out_writebacks,
                             vulkend_stats_t *stats);
     bool fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t *slots,
-                              vulkend_stats_t *stats, uint32_t *out_overflow);
+                              uint32_t *fault_fb_words, vulkend_stats_t *stats,
+                              uint32_t *out_overflow);
     void stage_indirect_bda_ptrs(uint32_t as_nr, std::vector<BatchedSsbo> *ssbos,
-                                 vulkend_stats_t *stats, uint32_t max_hops = 3u);
+                                 vulkend_stats_t *stats, uint32_t max_hops = 3u,
+                                 const uint32_t *fau_words = nullptr, uint32_t fau_count = 0u,
+                                 const std::vector<ArenaAllocation> *extra_roots = nullptr);
     VkRenderPass get_or_create_render_pass(const VkFormat *color_fmts,
                                            const VkAttachmentLoadOp *color_loads,
                                            const VkAttachmentStoreOp *color_stores,
@@ -451,6 +454,11 @@ private:
     bool has_dual_src_blend_ = false;
     bool has_logic_op_ = false;
     bool has_independent_blend_ = false;
+    bool has_sample_rate_shading_ = false;
+    bool has_wide_lines_ = false;
+    bool has_alpha_to_one_ = false;
+    bool has_provoking_vertex_ = false;
+    bool has_multiview_ = false;
     float max_sampler_anisotropy_ = 1.0f;
     bool has_ext_mem_host_ = false;
     VkDeviceSize min_imported_host_align_ = 4096u;

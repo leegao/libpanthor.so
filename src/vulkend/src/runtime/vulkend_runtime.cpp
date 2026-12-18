@@ -414,6 +414,18 @@ bool VulkanRuntime::create_device() {
             enabled_feats.independentBlend = VK_TRUE;
             has_independent_blend_ = true;
         }
+        if (avail_feats.sampleRateShading) {
+            enabled_feats.sampleRateShading = VK_TRUE;
+            has_sample_rate_shading_ = true;
+        }
+        if (avail_feats.wideLines) {
+            enabled_feats.wideLines = VK_TRUE;
+            has_wide_lines_ = true;
+        }
+        if (avail_feats.alphaToOne) {
+            enabled_feats.alphaToOne = VK_TRUE;
+            has_alpha_to_one_ = true;
+        }
     }
 
     bool ext_vertex_divisor = false;
@@ -422,6 +434,8 @@ bool VulkanRuntime::create_device() {
     bool ext_depth_clip_enable = false;
     bool ext_depth_range_unrestricted = false;
     bool ext_non_seamless_cube_map = false;
+    bool ext_provoking_vertex = false;
+    bool ext_stencil_export = false;
     if (vk_.enum_dev_exts) {
         uint32_t ext_count = 0;
         if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -440,6 +454,10 @@ bool VulkanRuntime::create_device() {
                         ext_depth_range_unrestricted = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME) == 0) {
                         ext_non_seamless_cube_map = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME) == 0) {
+                        ext_provoking_vertex = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) == 0) {
+                        ext_stencil_export = true;
                     }
                 }
             }
@@ -473,6 +491,8 @@ bool VulkanRuntime::create_device() {
     if (ext_depth_clip_enable) enabled_exts.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
     if (ext_depth_range_unrestricted) enabled_exts.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
     if (ext_non_seamless_cube_map) enabled_exts.push_back(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME);
+    if (ext_provoking_vertex) enabled_exts.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    if (ext_stencil_export) enabled_exts.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
 
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT u8_feat{};
     u8_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
@@ -485,6 +505,14 @@ bool VulkanRuntime::create_device() {
     VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT nscm_feat{};
     nscm_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT;
     nscm_feat.nonSeamlessCubeMap = VK_TRUE;
+
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pv_feat{};
+    pv_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
+    pv_feat.provokingVertexLast = VK_TRUE;
+
+    VkPhysicalDeviceMultiviewFeatures mv_feat{};
+    mv_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+    mv_feat.multiview = VK_TRUE;
 
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div_feat{};
     div_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
@@ -539,6 +567,12 @@ bool VulkanRuntime::create_device() {
         *tail_pnext = &nscm_feat;
         tail_pnext = &nscm_feat.pNext;
     }
+    if (ext_provoking_vertex) {
+        *tail_pnext = &pv_feat;
+        tail_pnext = &pv_feat.pNext;
+    }
+    *tail_pnext = &mv_feat;
+    tail_pnext = &mv_feat.pNext;
 
     VkPhysicalDeviceTimelineSemaphoreFeatures ts_feat{};
     ts_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
@@ -570,6 +604,8 @@ bool VulkanRuntime::create_device() {
         has_ext_mem_host_ = ext_mem_host;
         has_depth_clip_enable_ = ext_depth_clip_enable;
         has_non_seamless_cube_map_ = ext_non_seamless_cube_map;
+        has_provoking_vertex_ = ext_provoking_vertex;
+        has_multiview_ = true;
     } else {
         /* Fallback without optional extensions/sync2 */
         dr_feat.pNext = nullptr;
@@ -1471,7 +1507,22 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
 }
 
 bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t *slots,
-                                         vulkend_stats_t *stats, uint32_t *out_overflow) {
+                                         uint32_t *fault_fb_words, vulkend_stats_t *stats,
+                                         uint32_t *out_overflow) {
+    /* Fast path: when <= 8,192 guest pages (<= 32 MiB, <= 50% load factor) are mapped,
+     * use the 1-level direct hash table (zero L2 arena allocations and zero L2 pointer chase). */
+    uint32_t overflow = 0u;
+    const uint32_t pages = vulkend_mem_bda_fill_hash_table_ex(
+        mem_, as_nr, slots, VULKEND_BDA_HASH_SLOTS, &overflow);
+    if (overflow == 0u && pages <= (VULKEND_BDA_HASH_SLOTS / 2u)) {
+        if (fault_fb_words) fault_fb_words[6] = 0u;
+        if (out_overflow) *out_overflow = 0u;
+        return true;
+    }
+
+    /* Large working set (> 32 MiB): switch to 2-level GPU radix page table (up to 64 GiB). */
+    std::memset(slots, 0, VULKEND_BDA_HASH_SLOTS * sizeof(vulkend_bda_hash_slot_t));
+    if (fault_fb_words) fault_fb_words[6] = 1u;
     struct L2AllocCtx {
         VulkanRuntime *rt;
         vulkend_stats_t *stats;
@@ -1486,7 +1537,7 @@ bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t
         *out_bda = a.bda;
         return true;
     };
-    uint32_t overflow = 0u;
+    overflow = 0u;
     (void)vulkend_mem_bda_fill_radix_l1(mem_, as_nr, slots, VULKEND_BDA_HASH_SLOTS,
                                         alloc_cb, &ctx, nullptr, &overflow);
     if (out_overflow) *out_overflow = overflow;
@@ -1494,39 +1545,86 @@ bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t
 }
 
 void VulkanRuntime::stage_indirect_bda_ptrs(uint32_t as_nr, std::vector<BatchedSsbo> *ssbos,
-                                            vulkend_stats_t *stats, uint32_t max_hops) {
-    if (!has_bda_ || !ssbos || ssbos->empty() || max_hops == 0u) return;
-    size_t scan_start = 0u;
+                                            vulkend_stats_t *stats, uint32_t max_hops,
+                                            const uint32_t *fau_words, uint32_t fau_count,
+                                            const std::vector<ArenaAllocation> *extra_roots) {
+    if (!has_bda_ || !ssbos || max_hops == 0u) return;
     constexpr size_t kMaxScanBytesPerBuf = 16384u;
-    constexpr uint32_t kMaxDiscoveredPages = 256u;
+    constexpr uint32_t kMaxDiscoveredPages = 4096u;
+    constexpr uint32_t kMaxContigRunPages = 256u; /* Up to 1 MiB per discovered physical_buffer */
     uint32_t discovered = 0u;
+
+    auto try_stage_cand = [&](uint64_t cand) {
+        if (discovered >= kMaxDiscoveredPages) return;
+        if (cand < 0x10000ULL || cand >= (1ULL << 48)) return;
+        const uint64_t page_va = cand & ~0xFFFULL;
+        uint64_t existing = 0ULL;
+        if (vulkend_mem_bda_probe(mem_, as_nr, page_va, VULKEND_ACCESS_READ, &existing) && existing != 0ULL) {
+            return;
+        }
+        vulkend_page_info_t pi{};
+        if (!vulkend_mem_probe_page(mem_, as_nr, page_va, &pi) ||
+            (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+            return;
+        }
+        const bool is_rw = (pi.perm_flags & VULKEND_ACCESS_WRITE) != 0u;
+        uint32_t run_pages = 1u;
+        while (run_pages < kMaxContigRunPages && discovered + run_pages < kMaxDiscoveredPages) {
+            const uint64_t next_va = page_va + static_cast<uint64_t>(run_pages) * 4096ULL;
+            uint64_t ex2 = 0ULL;
+            if (vulkend_mem_bda_probe(mem_, as_nr, next_va, VULKEND_ACCESS_READ, &ex2) && ex2 != 0ULL) break;
+            vulkend_page_info_t pi2{};
+            if (!vulkend_mem_probe_page(mem_, as_nr, next_va, &pi2)) break;
+            if ((pi2.perm_flags & VULKEND_ACCESS_READ) == 0u) break;
+            if (((pi2.perm_flags & VULKEND_ACCESS_WRITE) != 0u) != is_rw) break;
+            ++run_pages;
+        }
+        const size_t run_bytes = static_cast<size_t>(run_pages) * 4096u;
+        if (is_rw) {
+            (void)stage_bda_pages_rw(as_nr, page_va, run_bytes, ssbos, stats);
+        } else {
+            (void)stage_bda_pages_ro(as_nr, page_va, run_bytes, stats);
+        }
+        discovered += run_pages;
+    };
+
+    if (fau_words && fau_count >= 2u) {
+        for (uint32_t i = 0u; i + 1u < fau_count && discovered < kMaxDiscoveredPages; ++i) {
+            uint64_t cand = static_cast<uint64_t>(fau_words[i]) |
+                            (static_cast<uint64_t>(fau_words[i + 1u]) << 32);
+            try_stage_cand(cand);
+        }
+    }
+
+    if (extra_roots) {
+        for (const auto &root : *extra_roots) {
+            if (discovered >= kMaxDiscoveredPages) break;
+            const void *cpu = root.cpu_ptr;
+            const size_t sz = std::min<size_t>(static_cast<size_t>(root.size), kMaxScanBytesPerBuf);
+            if (!cpu || sz < 8u) continue;
+            const auto *w32 = static_cast<const uint32_t *>(cpu);
+            const size_t nw = sz / 4u;
+            for (size_t w = 0u; w + 1u < nw && discovered < kMaxDiscoveredPages; ++w) {
+                uint64_t cand = static_cast<uint64_t>(w32[w]) |
+                                (static_cast<uint64_t>(w32[w + 1u]) << 32);
+                try_stage_cand(cand);
+            }
+        }
+    }
+
+    size_t scan_start = 0u;
     for (uint32_t hop = 0u; hop < max_hops && scan_start < ssbos->size() && discovered < kMaxDiscoveredPages; ++hop) {
         const size_t scan_end = ssbos->size();
         for (size_t bi = scan_start; bi < scan_end && discovered < kMaxDiscoveredPages; ++bi) {
             const void *cpu = (*ssbos)[bi].alloc.cpu_ptr;
             const size_t sz = std::min<size_t>((*ssbos)[bi].size_bytes, kMaxScanBytesPerBuf);
             if (!cpu || sz < 8u) continue;
-            const auto *words = static_cast<const uint64_t *>(cpu);
-            const size_t nq = sz / 8u;
-            for (size_t q = 0u; q < nq && discovered < kMaxDiscoveredPages; ++q) {
-                const uint64_t cand = words[q];
-                if (cand < 0x10000ULL || cand >= (1ULL << 48)) continue;
-                const uint64_t page_va = cand & ~0xFFFULL;
-                uint64_t existing = 0ULL;
-                if (vulkend_mem_bda_probe(mem_, as_nr, page_va, VULKEND_ACCESS_READ, &existing) && existing != 0ULL) {
-                    continue;
-                }
-                vulkend_page_info_t pi{};
-                if (!vulkend_mem_probe_page(mem_, as_nr, page_va, &pi) ||
-                    (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
-                    continue;
-                }
-                if ((pi.perm_flags & VULKEND_ACCESS_WRITE) != 0u) {
-                    (void)stage_bda_pages_rw(as_nr, page_va, 4096u, ssbos, stats);
-                } else {
-                    (void)stage_bda_pages_ro(as_nr, page_va, 4096u, stats);
-                }
-                ++discovered;
+            const auto *w32 = static_cast<const uint32_t *>(cpu);
+            const size_t nw = sz / 4u;
+            for (size_t w = 0u; w + 1u < nw && discovered < kMaxDiscoveredPages; ++w) {
+                uint64_t cand = static_cast<uint64_t>(w32[w]) |
+                                (static_cast<uint64_t>(w32[w + 1u]) << 32);
+                try_stage_cand(cand);
             }
         }
         scan_start = scan_end;
@@ -1694,11 +1792,11 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                         }
                     }
 
-                    if (pfault.cpu_ptr) static_cast<uint32_t *>(pfault.cpu_ptr)[6] = 1u;
                     uint32_t pbda_overflow = 0u;
                     (void)fill_bda_radix_table(
                         job.as_nr,
                         static_cast<vulkend_bda_hash_slot_t *>(pbda_radix.cpu_ptr),
+                        static_cast<uint32_t *>(pfault.cpu_ptr),
                         stats, &pbda_overflow);
                     if (pbda_overflow > 0u) {
                         vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
@@ -2264,13 +2362,13 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     }
 
     /* Discover indirect BDA pointers stored inside staged SSBOs (up to 3 hops). */
-    stage_indirect_bda_ptrs(job.as_nr, &batch_.ssbos, stats, 3u);
+    stage_indirect_bda_ptrs(job.as_nr, &batch_.ssbos, stats, 3u, job.fau.words, job.fau.word_count, &kick_ssbos);
 
     /* Populate 2-level GPU radix BDA table + SRT dir (and optional Tex/Samp dirs) from per-AS bda_radix map. */
     auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr);
-    if (fault_alloc.cpu_ptr) static_cast<uint32_t *>(fault_alloc.cpu_ptr)[6] = 1u;
     uint32_t bda_overflow = 0u;
-    (void)fill_bda_radix_table(job.as_nr, bda_slots, stats, &bda_overflow);
+    (void)fill_bda_radix_table(job.as_nr, bda_slots, static_cast<uint32_t *>(fault_alloc.cpu_ptr),
+                               stats, &bda_overflow);
     if (bda_overflow > 0u) {
         vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
                                   VULKEND_FAULT_DATA_INVALID,
