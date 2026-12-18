@@ -56,6 +56,11 @@ typedef struct vulkend_stats {
     uint64_t coalesced_render_passes;
     uint64_t legacy_renderpass_draws;
     uint64_t pilot_shader_runs;
+    uint64_t resident_rt_hits;
+    uint64_t resident_tex_hits;
+    uint64_t static_buf_hits;
+    uint64_t d2h_readbacks_skipped;
+    uint64_t batched_graphics_passes;
 } vulkend_stats_t;
 
 /** Context passed to direct software shader providers (e.g. src/nterp) or compute runner. */
@@ -140,6 +145,9 @@ int vulkend_on_sync_wait(struct vulkend_device *dev, uint32_t as_nr,
 
 int vulkend_on_sync_add(struct vulkend_device *dev, uint32_t as_nr,
                         uint64_t sync_va, uint64_t delta, bool is_64bit);
+
+/** Flushes any pending async compute/graphics batch and writes dirty resident surfaces to guest RAM. */
+int vulkend_flush_pending(struct vulkend_device *dev);
 
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats);
 struct vulkend_mem *vulkend_device_mem(struct vulkend_device *dev);

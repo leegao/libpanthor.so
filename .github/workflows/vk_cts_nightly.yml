@@ -76,13 +76,17 @@ jobs:
           mkdir -p vk_cts_nightly_out
           ctest --test-dir build --output-on-failure --timeout 180 -j$(nproc) \
             | tee vk_cts_nightly_out/ctest.log
-          python3 -m tools.audit_upstream_kernel_sources \
-            | tee vk_cts_nightly_out/audits.log
+          if [ -d predownloaded ]; then
+            python3 -m tools.audit_upstream_kernel_sources \
+              | tee vk_cts_nightly_out/audits.log
+          fi
           python3 tools/gen_nterp_spec.py --check | tee -a vk_cts_nightly_out/audits.log
           python3 tools/verify/gen_nterp_z3.py --check | tee -a vk_cts_nightly_out/audits.log
           python3 tools/audit_valhall_isa_coverage.py | tee -a vk_cts_nightly_out/audits.log
           python3 tools/gen_csf_descriptors.py --check | tee -a vk_cts_nightly_out/audits.log
-          python3 tools/audit_preload_parity.py | tee -a vk_cts_nightly_out/audits.log
+          if [ -f build/libpanthor_emu.so ] && [ -f build/mali_kbase_ko/libmali_kbase_emu.so ]; then
+            python3 tools/audit_preload_parity.py | tee -a vk_cts_nightly_out/audits.log
+          fi
 
       - name: Run 236-case dual-ICD --all-waves strict VK-CTS
         if: ${{ inputs.run_all_waves != false }}
@@ -98,7 +102,7 @@ jobs:
             --out-json vk_cts_nightly_out/vk_cts_all_waves_panvk.json \
             | tee vk_cts_nightly_out/vk_cts_all_waves_panvk.log
           if [ -f build/mali_kbase_ko/libmali_kbase_emu.so ] && \
-             [ -d third_party/prebuilts/mali_ddk_r54p3 ]; then
+             [ -d third_party/prebuilts/ddk_r54p3_vulkan_icd ]; then
             python3 tools/run_vk_cts_headless.py \
               --icd ddk_r54p3 --all-waves --timeout 90 \
               --out-json vk_cts_nightly_out/vk_cts_all_waves_ddk.json \

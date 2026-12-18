@@ -3329,7 +3329,6 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         bool vs_uses_lea_buf = false;
         bool vs_use_bda_tex = false;
         auto scan_idvs_stage = [&](const std::vector<uint8_t> &code, bool is_pos) -> bool {
-            uint64_t reg_written = 0ULL;
             uint64_t idvs_out_addr_regs = 0ULL;
             for (size_t off = 0; off + 8u <= code.size(); off += 8u) {
                 uint64_t raw = 0;
@@ -3404,7 +3403,6 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                     const bool is_lea_buf = (std::strncmp(nm, "LEA_BUF", 7) == 0);
                     for (uint8_t r = 0u; r < nregs && static_cast<uint32_t>(insn.dst) + r < 64u; ++r) {
                         const uint8_t gr = static_cast<uint8_t>(insn.dst + r);
-                        reg_written |= (1ULL << gr);
                         if (!is_lea_buf) idvs_out_addr_regs &= ~(1ULL << gr);
                     }
                 }

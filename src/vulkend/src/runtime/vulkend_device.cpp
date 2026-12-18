@@ -432,7 +432,7 @@ int vulkend_on_sync_wait(struct vulkend_device *dev, uint32_t as_nr,
                          uint64_t sync_va, uint64_t ref_val,
                          uint32_t cond, bool is_64bit) {
     if (!dev || sync_va == 0) return -1;
-    dev->runtime.flush_cache2(0u, &dev->stats);
+    dev->runtime.flush_pending(&dev->stats);
     uint64_t cur = 0;
     size_t sz = is_64bit ? 8u : 4u;
     if (!vulkend_mem_read(dev->mem, as_nr, sync_va, &cur, sz, VULKEND_ACCESS_READ).ok) {
@@ -464,6 +464,11 @@ int vulkend_on_sync_add(struct vulkend_device *dev, uint32_t as_nr,
                         uint64_t sync_va, uint64_t delta, bool is_64bit) {
     if (!dev) return -1;
     return dev->runtime.sync_signal(as_nr, sync_va, delta, is_64bit, true, &dev->stats);
+}
+
+int vulkend_flush_pending(struct vulkend_device *dev) {
+    if (!dev) return -1;
+    return dev->runtime.flush_pending(&dev->stats);
 }
 
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats) {

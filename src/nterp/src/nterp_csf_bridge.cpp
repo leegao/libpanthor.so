@@ -615,7 +615,20 @@ struct LazyVulkendRouter {
         mctx.gen = g_csf_mmu_tlb_gen.load(std::memory_order_acquire);
         vulkend_mem_invalidate_tlb(vulkend_device_mem(gdev));
         int rc = 0;
-        for (const auto &p : prep.passes) {
+        if (prep.passes.size() > 1u) {
+            rc = vulkend_exec_graphics_batch(gdev, prep.passes.data(),
+                                             static_cast<uint32_t>(prep.passes.size()));
+            if (rc != 0) {
+                for (const auto &p : prep.passes) {
+                    uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
+                    if (key != 0) {
+                        if (untranslatable_gfx_hashes.size() > 4096u) untranslatable_gfx_hashes.clear();
+                        untranslatable_gfx_hashes.insert(key);
+                    }
+                }
+            }
+        } else {
+            const auto &p = prep.passes[0];
             rc = vulkend_exec_graphics(gdev, &p);
             if (rc != 0) {
                 uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
@@ -623,7 +636,6 @@ struct LazyVulkendRouter {
                     if (untranslatable_gfx_hashes.size() > 4096u) untranslatable_gfx_hashes.clear();
                     untranslatable_gfx_hashes.insert(key);
                 }
-                break;
             }
         }
         mctx.st = nullptr;

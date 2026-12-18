@@ -1148,6 +1148,26 @@ void VulkanRuntime::destroy() {
     if (vk_.device_wait_idle && device_ != VK_NULL_HANDLE) {
         vk_.device_wait_idle(device_);
     }
+    destroy_resident_surfaces_locked();
+    destroy_host_buffer_cache_locked();
+    if (const char *pe = std::getenv("VULKEND_PROFILE");
+        pe && pe[0] != '\0' && pe[0] != '0' &&
+        (prof_totals_.batches > 0 || prof_totals_.gfx_passes > 0)) {
+        std::fprintf(stderr,
+                     "[vulkend:prof:summary] batches=%llu compute=%llu gfx=%llu batched_gfx=%llu "
+                     "submit_wait=%.2fms readback=%.2fms resident_rt_hits=%llu "
+                     "resident_tex_hits=%llu static_buf_hits=%llu d2h_skipped=%llu\n",
+                     static_cast<unsigned long long>(prof_totals_.batches),
+                     static_cast<unsigned long long>(prof_totals_.compute_passes),
+                     static_cast<unsigned long long>(prof_totals_.gfx_passes),
+                     static_cast<unsigned long long>(prof_totals_.batched_gfx_passes),
+                     prof_totals_.submit_wait_ms,
+                     prof_totals_.readback_ms,
+                     static_cast<unsigned long long>(prof_totals_.resident_rt_hits),
+                     static_cast<unsigned long long>(prof_totals_.resident_tex_hits),
+                     static_cast<unsigned long long>(prof_totals_.static_buf_hits),
+                     static_cast<unsigned long long>(prof_totals_.d2h_readbacks_skipped));
+    }
     if (arena_.slab_mapped && vk_.unmap_mem && arena_.slab_mem != VK_NULL_HANDLE) {
         vk_.unmap_mem(device_, arena_.slab_mem);
         arena_.slab_mapped = nullptr;
@@ -1399,16 +1419,53 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
 
     VkCommandBuffer cmd = batch_.cmd;
     batch_.cmd = VK_NULL_HANDLE;
+    const uint32_t batch_kicks = batch_.kick_count;
+    const uint32_t batch_gfx = batch_.gfx_pass_count;
     batch_.kick_count = 0;
+    batch_.gfx_pass_count = 0;
 
     auto pending_ssbos = std::move(batch_.ssbos);
     auto pending_faults = std::move(batch_.fault_checks);
     auto pending_bda_as = std::move(batch_.bda_as_nrs);
+    auto deferred_imgs = std::move(batch_.deferred_images);
+    auto deferred_samps = std::move(batch_.deferred_samplers);
     batch_.ssbos.clear();
     batch_.fault_checks.clear();
     batch_.bda_as_nrs.clear();
+    batch_.deferred_images.clear();
+    batch_.deferred_samplers.clear();
+
+    auto release_deferred_objs = [&]() {
+        for (VkSampler s : deferred_samps) {
+            if (s != VK_NULL_HANDLE && vk_.destroy_sampler) {
+                vk_.destroy_sampler(device_, s, nullptr);
+            }
+        }
+        deferred_samps.clear();
+        for (auto &pe : deferred_imgs) {
+            if (image_pool_.size() < 64u && pe.image != VK_NULL_HANDLE &&
+                pe.view != VK_NULL_HANDLE && pe.mem != VK_NULL_HANDLE) {
+                image_pool_.push_back(pe);
+            } else {
+                if (pe.view != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, pe.view, nullptr);
+                if (pe.image != VK_NULL_HANDLE && vk_.destroy_image) vk_.destroy_image(device_, pe.image, nullptr);
+                if (pe.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, pe.mem, nullptr);
+            }
+        }
+        deferred_imgs.clear();
+        for (auto &kv : host_buf_cache_) {
+            kv.second.in_use_by_batch = false;
+        }
+    };
+
+    std::vector<PendingSurfaceWriteback> pending_surface_wbs;
+    if (!flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats)) {
+        release_deferred_objs();
+        return false;
+    }
 
     if (vk_.end_cmd_buf(cmd) != VK_SUCCESS) {
+        release_deferred_objs();
         return false;
     }
 
@@ -1428,6 +1485,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
         for (uint32_t as_nr : pending_bda_as) {
             vulkend_mem_bda_clear_as(mem_, as_nr);
         }
+        release_deferred_objs();
         return false;
     }
 
@@ -1451,7 +1509,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
                 vulkend_page_info_t fpi{};
                 const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
                 std::fprintf(stderr,
-                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=compute as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x\n",
+                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=batch as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x\n",
                              fc.as_nr, ff->fault_count, static_cast<unsigned long long>(fva),
                              ff->fault_pc, static_cast<int>(faccess), ff->fault_type,
                              f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u);
@@ -1473,12 +1531,39 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
             }
         }
     }
+    if (ok) {
+        for (const auto &swb : pending_surface_wbs) {
+            const size_t tight_bytes = static_cast<size_t>(swb.key.width) * swb.key.height * swb.bpp;
+            rb_bytes += tight_bytes;
+            const auto *src = static_cast<const uint8_t *>(swb.readback.cpu_ptr);
+            if (!write_linear_to_guest_surface(mem_, swb.key.as_nr, swb.key.guest_va,
+                                               static_cast<vulkend_block_format_t>(swb.key.block_format),
+                                               &swb.afbc_desc, swb.key.width, swb.key.height,
+                                               swb.bpp, swb.row_stride, src,
+                                               swb.fault_cb, swb.fault_user)) {
+                ok = false;
+                break;
+            }
+            auto it = resident_surfaces_.find(swb.key);
+            if (it != resident_surfaces_.end()) {
+                it->second.dirty_on_gpu = false;
+                it->second.last_guest_hash = fnv1a_bytes_64(src, tight_bytes);
+            }
+        }
+    }
+    prof_totals_.batches++;
+    prof_totals_.compute_passes += (batch_kicks >= batch_gfx) ? (batch_kicks - batch_gfx) : 0u;
     if (prof_enabled) {
         const auto t_rb1 = std::chrono::steady_clock::now();
         const double sub_ms = std::chrono::duration<double, std::milli>(t_sub1 - t_sub0).count();
         const double rb_ms = std::chrono::duration<double, std::milli>(t_rb1 - t_sub1).count();
-        std::fprintf(stderr, "[vulkend:prof] submit_wait=%.2fms readback=%.2fms rb_bytes=%zu ssbos=%zu\n",
-                     sub_ms, rb_ms, rb_bytes, pending_ssbos.size());
+        prof_totals_.submit_wait_ms += sub_ms;
+        prof_totals_.readback_ms += rb_ms;
+        const char *pe = std::getenv("VULKEND_PROFILE");
+        if (pe && pe[0] >= '2') {
+            std::fprintf(stderr, "[vulkend:prof] submit_wait=%.2fms readback=%.2fms rb_bytes=%zu ssbos=%zu surfs=%zu kicks=%u\n",
+                         sub_ms, rb_ms, rb_bytes, pending_ssbos.size(), pending_surface_wbs.size(), batch_kicks);
+        }
     }
 
     arena_commit_batch(done_val);
@@ -1486,6 +1571,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
     for (uint32_t as_nr : pending_bda_as) {
         vulkend_mem_bda_clear_as(mem_, as_nr);
     }
+    release_deferred_objs();
     return ok;
 }
 
@@ -2659,6 +2745,160 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             return false;
         }
     }
+    return true;
+}
+
+int VulkanRuntime::flush_pending(vulkend_stats_t *stats) {
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    return flush_batch_locked(stats) ? 0 : -1;
+}
+
+void VulkanRuntime::destroy_host_buffer_cache_locked() {
+    if (device_ == VK_NULL_HANDLE) {
+        host_buf_cache_.clear();
+        host_buf_cache_bytes_ = 0;
+        return;
+    }
+    for (auto &kv : host_buf_cache_) {
+        auto &e = kv.second;
+        if (e.mapped && vk_.unmap_mem && e.mem != VK_NULL_HANDLE) {
+            vk_.unmap_mem(device_, e.mem);
+            e.mapped = nullptr;
+        }
+        if (e.buffer != VK_NULL_HANDLE && vk_.destroy_buffer) {
+            vk_.destroy_buffer(device_, e.buffer, nullptr);
+        }
+        if (e.mem != VK_NULL_HANDLE && vk_.free_mem) {
+            vk_.free_mem(device_, e.mem, nullptr);
+        }
+    }
+    host_buf_cache_.clear();
+    host_buf_cache_bytes_ = 0;
+}
+
+bool VulkanRuntime::acquire_cached_host_buffer_locked(uint32_t as_nr,
+                                                      uint64_t guest_va,
+                                                      size_t size_bytes,
+                                                      VkBufferUsageFlags usage,
+                                                      VkBuffer *out_buf,
+                                                      VkDeviceSize *out_offset,
+                                                      vulkend_stats_t *stats) {
+    if (!out_buf || !out_offset || guest_va == 0 || size_bytes == 0 ||
+        size_bytes > (4u * 1024u * 1024u)) {
+        return false;
+    }
+    host_buf_scratch_.resize(size_bytes);
+    if (!vulkend_mem_read(mem_, as_nr, guest_va, host_buf_scratch_.data(),
+                          size_bytes, VULKEND_ACCESS_READ).ok) {
+        return false;
+    }
+    const uint64_t h = fnv1a_bytes_64(host_buf_scratch_.data(), size_bytes);
+    HostBufferCacheKey key{as_nr, guest_va, size_bytes, usage};
+    auto it = host_buf_cache_.find(key);
+    if (it != host_buf_cache_.end()) {
+        HostBufferCacheEntry &e = it->second;
+        if (e.content_hash == h) {
+            e.lru_tick = ++cache_lru_clock_;
+            if (batch_.cmd != VK_NULL_HANDLE) e.in_use_by_batch = true;
+            *out_buf = e.buffer;
+            *out_offset = 0;
+            if (stats) stats->static_buf_hits++;
+            prof_totals_.static_buf_hits++;
+            return true;
+        }
+        /* Guest modified a CPU-mmapped buffer: if referenced by an open batch,
+         * fall back to the frame ring arena to avoid overwriting in-flight data. */
+        if (e.in_use_by_batch) {
+            return false;
+        }
+        std::memcpy(e.mapped, host_buf_scratch_.data(), size_bytes);
+        e.content_hash = h;
+        e.lru_tick = ++cache_lru_clock_;
+        if (batch_.cmd != VK_NULL_HANDLE) e.in_use_by_batch = true;
+        *out_buf = e.buffer;
+        *out_offset = 0;
+        return true;
+    }
+
+    /* Evict least-recently-used idle entries if over entry or byte cap. */
+    while ((host_buf_cache_.size() >= kMaxHostBuffers ||
+            host_buf_cache_bytes_ + size_bytes > kMaxHostBufferBytes) &&
+           !host_buf_cache_.empty()) {
+        auto victim = host_buf_cache_.end();
+        for (auto vit = host_buf_cache_.begin(); vit != host_buf_cache_.end(); ++vit) {
+            if (vit->second.in_use_by_batch) continue;
+            if (victim == host_buf_cache_.end() || vit->second.lru_tick < victim->second.lru_tick) {
+                victim = vit;
+            }
+        }
+        if (victim == host_buf_cache_.end()) {
+            return false;
+        }
+        auto &ve = victim->second;
+        if (ve.mapped && vk_.unmap_mem && ve.mem != VK_NULL_HANDLE) vk_.unmap_mem(device_, ve.mem);
+        if (ve.buffer != VK_NULL_HANDLE && vk_.destroy_buffer) vk_.destroy_buffer(device_, ve.buffer, nullptr);
+        if (ve.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, ve.mem, nullptr);
+        host_buf_cache_bytes_ -= ve.key.size_bytes;
+        host_buf_cache_.erase(victim);
+    }
+
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size_bytes;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vk_.create_buffer(device_, &bci, nullptr, &buf) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements req{};
+    vk_.get_buf_mem_req(device_, buf, &req);
+    uint32_t mt = find_mem_type(req.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mt == UINT32_MAX) {
+        mt = find_mem_type(req.memoryTypeBits,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
+    if (mt == UINT32_MAX) {
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return false;
+    }
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = mt;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vk_.alloc_mem(device_, &mai, nullptr, &mem) != VK_SUCCESS) {
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return false;
+    }
+    if (vk_.bind_buf_mem(device_, buf, mem, 0) != VK_SUCCESS) {
+        vk_.free_mem(device_, mem, nullptr);
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return false;
+    }
+    void *mapped = nullptr;
+    if (vk_.map_mem(device_, mem, 0, size_bytes, 0, &mapped) != VK_SUCCESS || !mapped) {
+        vk_.free_mem(device_, mem, nullptr);
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return false;
+    }
+    std::memcpy(mapped, host_buf_scratch_.data(), size_bytes);
+
+    HostBufferCacheEntry entry{};
+    entry.key = key;
+    entry.buffer = buf;
+    entry.mem = mem;
+    entry.mapped = mapped;
+    entry.content_hash = h;
+    entry.lru_tick = ++cache_lru_clock_;
+    entry.in_use_by_batch = (batch_.cmd != VK_NULL_HANDLE);
+    host_buf_cache_[key] = entry;
+    host_buf_cache_bytes_ += size_bytes;
+
+    *out_buf = buf;
+    *out_offset = 0;
     return true;
 }
 

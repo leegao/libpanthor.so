@@ -561,12 +561,147 @@ static void test_ext_mem_host_and_pilot_and_v12_v14_decode() {
     vulkend_device_destroy(dev);
 }
 
+
+static void test_phase3a_async_gfx_resident_and_static_buf() {
+    MockMmu mmu;
+    const uint64_t kRtVa = 0x30000000ULL;
+    const uint64_t kRtBVa = 0x30004000ULL;
+    const uint64_t kVbLeftVa = 0x30010000ULL;
+    const uint64_t kVbRightVa = 0x30020000ULL;
+    const uint64_t kSyncVa = 0x30030000ULL;
+    const uint32_t kW = 16, kH = 16;
+
+    mmu.map(kRtVa, kW * kH * 4u);
+    mmu.map(kRtBVa, kW * kH * 4u);
+    mmu.map(kVbLeftVa, 4096u);
+    mmu.map(kVbRightVa, 4096u);
+    mmu.map(kSyncVa, 4096u);
+
+    const Vertex left_red[6] = {
+        {-1.0f, -1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+        { 0.0f, -1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+        { 0.0f,  1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+        {-1.0f, -1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+        { 0.0f,  1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+        {-1.0f,  1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+    };
+    const Vertex right_green[6] = {
+        { 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        { 1.0f, -1.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        { 1.0f,  1.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        { 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        { 1.0f,  1.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        { 0.0f,  1.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+    };
+    const Vertex full_blue[6] = {
+        {-1.0f, -1.0f, 0.0f, 0.0f, 1.0f, 1.0f},
+        { 1.0f, -1.0f, 0.0f, 0.0f, 1.0f, 1.0f},
+        { 1.0f,  1.0f, 0.0f, 0.0f, 1.0f, 1.0f},
+        {-1.0f, -1.0f, 0.0f, 0.0f, 1.0f, 1.0f},
+        { 1.0f,  1.0f, 0.0f, 0.0f, 1.0f, 1.0f},
+        {-1.0f,  1.0f, 0.0f, 0.0f, 1.0f, 1.0f},
+    };
+    mmu.write(kVbLeftVa, left_red, sizeof(left_red));
+    mmu.write(kVbRightVa, right_green, sizeof(right_green));
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 10;
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.enable_async_batching = true;
+    cfg.transient_arena_bytes = 8u * 1024u * 1024u;
+    cfg.mem_ops.lookup_page = &MockMmu::lookup;
+    cfg.mem_ctx = &mmu;
+
+    struct vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+    vulkend_shader_provider_ops_t prov{};
+    prov.name = "test_phase3a";
+    prov.translate_to_spirv = &provider_translate;
+    prov.free_spirv = &provider_free;
+    CHECK(vulkend_register_shader_provider(dev, &prov, nullptr, 0) == 0);
+
+    // 1. Two consecutive non-coalescing graphics passes (different fbd_va) batched into 1 VkCommandBuffer,
+    //    keeping kRtVa resident in host DEVICE_LOCAL VRAM with zero intermediate D2H/H2D round-trip.
+    vulkend_graphics_pass_t p0 = make_quad_pass(
+        0x30040000ULL, kRtVa, kVbLeftVa, kW, kH,
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+    vulkend_graphics_pass_t p1 = make_quad_pass(
+        0x30041000ULL, kRtVa, kVbRightVa, kW, kH,
+        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
+
+    CHECK(vulkend_exec_graphics(dev, &p0) == 0);
+    CHECK(vulkend_exec_graphics(dev, &p1) == 0);
+
+    // Also verify resident texture binding in-batch: pass 2 binds dirty resident kRtVa as Set-2 texture.
+    vulkend_graphics_pass_t p2 = make_quad_pass(
+        0x30042000ULL, kRtBVa, kVbLeftVa, kW, kH,
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+    vulkend_texture_desc_t tex0{};
+    tex0.slot = 0u;
+    tex0.guest_va = kRtVa;
+    tex0.width = kW;
+    tex0.height = kH;
+    tex0.mali_format = p0.rts[0].mali_format;
+    tex0.block_format = VULKEND_BLOCK_LINEAR;
+    tex0.view_type = VK_IMAGE_VIEW_TYPE_2D;
+    tex0.mip_levels = 1u;
+    tex0.array_layers = 1u;
+    p2.texture_count = 1u;
+    p2.textures = &tex0;
+    CHECK(vulkend_exec_graphics(dev, &p2) == 0);
+
+    vulkend_stats_t mid{};
+    vulkend_get_stats(dev, &mid);
+    CHECK(mid.cmd_batches_submitted == 0u);
+    CHECK(mid.batched_graphics_passes == 3u);
+    CHECK(mid.resident_rt_hits >= 1u);
+    CHECK(mid.resident_tex_hits >= 1u);
+    CHECK(mid.d2h_readbacks_skipped >= 3u);
+    CHECK(mid.static_buf_hits >= 1u);
+
+    // Flush once at CSF SYNC_SET64 boundary
+    CHECK(vulkend_on_sync_signal(dev, 0, kSyncVa, 0xCAFEBABEULL, true) == 0);
+    uint64_t sync_val = 0;
+    mmu.read(kSyncVa, &sync_val, sizeof(sync_val));
+    CHECK(sync_val == 0xCAFEBABEULL);
+
+    vulkend_stats_t after_sync{};
+    vulkend_get_stats(dev, &after_sync);
+    CHECK(after_sync.cmd_batches_submitted == 1u);
+
+    std::vector<uint8_t> pixels(kW * kH * 4u, 0);
+    mmu.read(kRtVa, pixels.data(), pixels.size());
+    const uint8_t *px_left = &pixels[(8u * kW + 4u) * 4u];
+    const uint8_t *px_right = &pixels[(8u * kW + 12u) * 4u];
+    CHECK(px_left[0] == 255 && px_left[1] == 0 && px_left[2] == 0 && px_left[3] == 255);
+    CHECK(px_right[0] == 0 && px_right[1] == 255 && px_right[2] == 0 && px_right[3] == 255);
+
+    // 2. Dynamic CPU-modified VB invalidation check (zero stale data!)
+    mmu.write(kVbLeftVa, full_blue, sizeof(full_blue));
+    CHECK(vulkend_exec_graphics(dev, &p0) == 0);
+    CHECK(vulkend_flush_pending(dev) == 0);
+    mmu.read(kRtVa, pixels.data(), pixels.size());
+    const uint8_t *px_center = &pixels[(8u * kW + 8u) * 4u];
+    CHECK(px_center[0] == 0 && px_center[1] == 0 && px_center[2] == 255 && px_center[3] == 255);
+
+    std::printf("  [PASS] Phase 3A async gfx batching + resident RT/Tex VRAM + static VB cache: "
+                "batches=%llu batched_gfx=%llu res_rt=%llu res_tex=%llu static_vb=%llu d2h_skip=%llu\n",
+                static_cast<unsigned long long>(after_sync.cmd_batches_submitted),
+                static_cast<unsigned long long>(after_sync.batched_graphics_passes),
+                static_cast<unsigned long long>(after_sync.resident_rt_hits),
+                static_cast<unsigned long long>(after_sync.resident_tex_hits),
+                static_cast<unsigned long long>(after_sync.static_buf_hits),
+                static_cast<unsigned long long>(after_sync.d2h_readbacks_skipped));
+    vulkend_device_destroy(dev);
+}
+
 } // namespace
 
 int main() {
     std::printf("=== test_vulkend_batching_leak ===\n");
     test_500_draws_and_coalescing_and_legacy_rp();
     test_ext_mem_host_and_pilot_and_v12_v14_decode();
+    test_phase3a_async_gfx_resident_and_static_buf();
     std::printf("=== ALL PASSED ===\n");
     return 0;
 }

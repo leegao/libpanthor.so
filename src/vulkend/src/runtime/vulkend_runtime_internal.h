@@ -294,12 +294,120 @@ struct BatchedFaultCheck {
     void *fault_user = nullptr;
 };
 
+/** Cache key for host DEVICE_LOCAL resident color surfaces (Workstream 3A.2). */
+struct ResidentSurfaceKey {
+    uint32_t as_nr = 0;
+    uint64_t guest_va = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkFormat vk_format = VK_FORMAT_UNDEFINED;
+    uint32_t block_format = 0;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+
+    bool operator==(const ResidentSurfaceKey &o) const {
+        return as_nr == o.as_nr && guest_va == o.guest_va &&
+               width == o.width && height == o.height &&
+               vk_format == o.vk_format && block_format == o.block_format &&
+               samples == o.samples;
+    }
+};
+
+struct ResidentSurfaceKeyHash {
+    size_t operator()(const ResidentSurfaceKey &k) const {
+        size_t h = static_cast<size_t>(k.guest_va);
+        h ^= static_cast<size_t>(k.as_nr) * 0x9e3779b97f4a7c15ULL;
+        h ^= (static_cast<size_t>(k.width) << 16) ^ static_cast<size_t>(k.height);
+        h ^= (static_cast<size_t>(k.vk_format) << 4) ^ static_cast<size_t>(k.block_format);
+        h ^= static_cast<size_t>(k.samples) << 28;
+        return h;
+    }
+};
+
+struct ResidentSurfaceEntry {
+    ResidentSurfaceKey key{};
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageUsageFlags usage = 0;
+    uint32_t bpp = 0;
+    uint32_t row_stride = 0;
+    vulkend_afbc_desc_t afbc_desc{};
+    bool dirty_on_gpu = false;
+    uint64_t last_guest_hash = 0;
+    size_t byte_size = 0;
+    uint64_t lru_tick = 0;
+};
+
+/** Deferred guest-RAM writeback scheduled when flushing dirty resident surfaces. */
+struct PendingSurfaceWriteback {
+    ResidentSurfaceKey key{};
+    ArenaAllocation readback{};
+    uint32_t bpp = 0;
+    uint32_t row_stride = 0;
+    vulkend_afbc_desc_t afbc_desc{};
+    vulkend_fault_cb_t fault_cb = nullptr;
+    void *fault_user = nullptr;
+};
+
+/** Cache key for host-cached static vertex/index buffers (Workstream 3A.3). */
+struct HostBufferCacheKey {
+    uint32_t as_nr = 0;
+    uint64_t guest_va = 0;
+    size_t size_bytes = 0;
+    VkBufferUsageFlags usage = 0;
+
+    bool operator==(const HostBufferCacheKey &o) const {
+        return as_nr == o.as_nr && guest_va == o.guest_va &&
+               size_bytes == o.size_bytes && usage == o.usage;
+    }
+};
+
+struct HostBufferCacheKeyHash {
+    size_t operator()(const HostBufferCacheKey &k) const {
+        size_t h = static_cast<size_t>(k.guest_va);
+        h ^= static_cast<size_t>(k.size_bytes) * 0x9e3779b97f4a7c15ULL;
+        h ^= static_cast<size_t>(k.as_nr) << 3;
+        h ^= static_cast<size_t>(k.usage) << 11;
+        return h;
+    }
+};
+
+struct HostBufferCacheEntry {
+    HostBufferCacheKey key{};
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *mapped = nullptr;
+    uint64_t content_hash = 0;
+    uint64_t lru_tick = 0;
+    bool in_use_by_batch = false;
+};
+
+/** Cumulative VULKEND_PROFILE=1 counters emitted on runtime teardown (Workstream 3B.3). */
+struct VulkendProfTotals {
+    uint64_t batches = 0;
+    uint64_t compute_passes = 0;
+    uint64_t gfx_passes = 0;
+    uint64_t batched_gfx_passes = 0;
+    uint64_t resident_rt_hits = 0;
+    uint64_t resident_tex_hits = 0;
+    uint64_t static_buf_hits = 0;
+    uint64_t d2h_readbacks_skipped = 0;
+    double submit_wait_ms = 0.0;
+    double readback_ms = 0.0;
+};
+
 struct AsyncBatchState {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     uint32_t kick_count = 0;
+    uint32_t gfx_pass_count = 0;
     std::vector<BatchedSsbo> ssbos;
     std::vector<BatchedFaultCheck> fault_checks;
     std::vector<uint32_t> bda_as_nrs;
+    std::vector<PooledImageEntry> deferred_images;
+    std::vector<VkSampler> deferred_samplers;
+    vulkend_fault_cb_t last_fault_cb = nullptr;
+    void *last_fault_user = nullptr;
 };
 
 class VulkanRuntime {
@@ -328,6 +436,7 @@ public:
                              void *fault_user);
 
     int flush_cache2(uint32_t flush_flags, vulkend_stats_t *stats);
+    int flush_pending(vulkend_stats_t *stats);
     int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value,
                     bool is_64bit, bool is_add, vulkend_stats_t *stats);
 
@@ -376,6 +485,31 @@ private:
     bool ensure_batch_open_locked();
     void emit_full_barrier_locked(VkCommandBuffer cmd);
     bool flush_batch_locked(vulkend_stats_t *stats);
+
+    ResidentSurfaceEntry *find_resident_surface_locked(const ResidentSurfaceKey &key);
+    ResidentSurfaceEntry *acquire_resident_surface_locked(const ResidentSurfaceKey &key,
+                                                          uint32_t bpp,
+                                                          uint32_t row_stride,
+                                                          const vulkend_afbc_desc_t &afbc_desc);
+    bool flush_dirty_resident_surfaces_locked(VkCommandBuffer cmd,
+                                              std::vector<PendingSurfaceWriteback> *out_wbs,
+                                              vulkend_stats_t *stats);
+    void destroy_resident_surfaces_locked();
+
+    bool acquire_cached_host_buffer_locked(uint32_t as_nr,
+                                           uint64_t guest_va,
+                                           size_t size_bytes,
+                                           VkBufferUsageFlags usage,
+                                           VkBuffer *out_buf,
+                                           VkDeviceSize *out_offset,
+                                           vulkend_stats_t *stats);
+    void destroy_host_buffer_cache_locked();
+
+    bool exec_graphics_locked(const vulkend_graphics_pass_t *pass,
+                              bool allow_async_batch,
+                              vulkend_stats_t *stats,
+                              vulkend_fault_cb_t fault_cb,
+                              void *fault_user);
     bool try_import_host_buffer(void *host_ptr, size_t size,
                                 VkBuffer *out_buf, VkDeviceMemory *out_mem,
                                 VkDeviceSize *out_offset) const;
@@ -487,6 +621,19 @@ private:
     bool is_llvmpipe_ = false;
     VkSampleCountFlags supported_color_samples_ = VK_SAMPLE_COUNT_1_BIT;
     VkSampleCountFlags supported_depth_samples_ = VK_SAMPLE_COUNT_1_BIT;
+    static constexpr size_t kMaxResidentSurfaces = 16u;
+    static constexpr size_t kMaxResidentSurfaceBytes = 64u * 1024u * 1024u;
+    static constexpr size_t kMaxHostBuffers = 64u;
+    static constexpr size_t kMaxHostBufferBytes = 32u * 1024u * 1024u;
+
+    std::unordered_map<ResidentSurfaceKey, ResidentSurfaceEntry, ResidentSurfaceKeyHash> resident_surfaces_;
+    size_t resident_surface_bytes_ = 0;
+    std::unordered_map<HostBufferCacheKey, HostBufferCacheEntry, HostBufferCacheKeyHash> host_buf_cache_;
+    size_t host_buf_cache_bytes_ = 0;
+    uint64_t cache_lru_clock_ = 1;
+    std::vector<uint8_t> host_buf_scratch_;
+    VulkendProfTotals prof_totals_{};
+
     FrameArena arena_{};
     AsyncBatchState batch_{};
     ShaderCache shader_cache_{};
@@ -495,5 +642,28 @@ private:
 
 void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,
                         const std::vector<vulkend::gpu::SrtTable> &tables);
+
+bool write_linear_to_guest_surface(struct vulkend_mem *mem,
+                                   uint32_t as_nr,
+                                   uint64_t guest_va,
+                                   vulkend_block_format_t bf,
+                                   const vulkend_afbc_desc_t *afbc,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint32_t bpp,
+                                   uint32_t linear_stride,
+                                   const uint8_t *linear_src,
+                                   vulkend_fault_cb_t fault_cb,
+                                   void *fault_user);
+
+inline uint64_t fnv1a_bytes_64(const void *data, size_t len) {
+    const auto *p = static_cast<const uint8_t *>(data);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
 
 } // namespace vulkend::rt

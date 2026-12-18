@@ -12,10 +12,6 @@ set(PANTHOR_UPSTREAM_DIR "${PANTHOR_KO_DIR}/upstream")
 set(CSF_EMU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/csf_emu")
 
 # Standalone valhall2spirv subproject (override VALHALL2SPIRV_DIR to drop in an external repo)
-set(VALHALL2SPIRV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/valhall2spirv" CACHE PATH
-    "Path to valhall2spirv subproject")
-add_subdirectory("${VALHALL2SPIRV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/valhall2spirv")
-
 option(PANTHOR_BUILD_KERNEL_EMUS "Build lifted panthor_ko and mali_kbase_ko userspace kernel emulators" ON)
 set(_PANTHOR_HAS_UPSTREAM_KERNELS OFF)
 if(EXISTS "${PANTHOR_UPSTREAM_DIR}/lib/rbtree.c" AND
@@ -30,6 +26,10 @@ if(PANTHOR_BUILD_KERNEL_EMUS AND _PANTHOR_HAS_UPSTREAM_KERNELS)
 else()
     message(STATUS "Upstream kernel sources absent or PANTHOR_BUILD_KERNEL_EMUS=OFF; skipping panthor_ko / mali_kbase_ko targets (run `python3 tools/setup_prebuilts.py` to provision upstream kernel sources).")
 endif()
+
+set(VALHALL2SPIRV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/valhall2spirv" CACHE PATH
+    "Path to valhall2spirv subproject")
+add_subdirectory("${VALHALL2SPIRV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/valhall2spirv")
 
 # Standalone headless WSI no-op Vulkan layer (decoupled from panthor_ko & mali_kbase_ko)
 add_subdirectory(tools/wsi_noop_layer)
