@@ -81,6 +81,8 @@ public:
 
     /** Flushes `(dirty_mask & live_out_mask & cross_mask)` via OpStore before block terminator. */
     void flush_block(uint64_t live_out_mask);
+    void begin_sub_block() noexcept override { begin_block(UINT32_MAX); }
+    void flush_all() override { flush_block(~0ULL); }
 
     // VhRegFile overrides
     SpvId read_gpr32(uint8_t reg) override;

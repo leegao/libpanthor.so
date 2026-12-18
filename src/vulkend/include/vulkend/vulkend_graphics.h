@@ -85,6 +85,7 @@ typedef struct vulkend_depth_stencil {
     bool depth_bias_enable;
     float depth_bias_constant;
     float depth_bias_slope;
+    float depth_bias_clamp;
 
     bool stencil_test_enable;
     vulkend_stencil_op_state_t front;

@@ -73,9 +73,11 @@ static void test_zsd_bd_dcd_audit() {
     uint32_t zsd[8] = {};
     vulkend_desc_audit_finding_t f{};
     CHECK(!vulkend_audit_zsd_words(zsd, 8u, &f));
-    zsd[4] = (1u << 28);
+    zsd[4] = (1u << 28);  // depth_bias_enable (wired -> allowed)
+    CHECK(!vulkend_audit_zsd_words(zsd, 8u, &f));
+    zsd[0] = (1u << 30);  // stencil_from_shader (unhandled)
     CHECK(vulkend_audit_zsd_words(zsd, 8u, &f));
-    CHECK(std::strcmp(f.field_name, "depth_bias_enable") == 0);
+    CHECK(std::strcmp(f.field_name, "stencil_from_shader") == 0);
 
     uint32_t bd[4] = {};
     CHECK(!vulkend_audit_bd_words(bd, 4u, &f));

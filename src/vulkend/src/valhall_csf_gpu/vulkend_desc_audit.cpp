@@ -92,10 +92,10 @@ bool vulkend_audit_zsd_words(const uint32_t *words,
                              uint32_t word_count,
                              vulkend_desc_audit_finding_t *out_finding) {
     if (!words || word_count < 8u) return false;
-    // specs/csf/v10.xml :: Depth/stencil
-    const bool depth_bias_enable = ((words[4] >> 28) & 1u) != 0u;
-    if (depth_bias_enable) {
-        set_finding(out_finding, "DepthStencil", "depth_bias_enable", 4u, 28u, 1u, 1u);
+    // specs/csf/v10.xml :: Depth/stencil (depth_bias_enable/units/factor/clamp are wired).
+    const bool stencil_from_shader = ((words[0] >> 30) & 1u) != 0u;
+    if (stencil_from_shader) {
+        set_finding(out_finding, "DepthStencil", "stencil_from_shader", 0u, 30u, 1u, 1u);
         return true;
     }
     return false;

@@ -240,6 +240,10 @@ struct DepthStencilDesc {
     bool depth_cull_enable = true;
     uint32_t depth_clamp_mode = 2u; /* 0=None, 1=[0,1], 2=Bounds, 3=Bounds+[0,1] */
     uint32_t depth_func = 7u; /* Always */
+    bool depth_bias_enable = false;
+    float depth_units = 0.0f;
+    float depth_factor = 0.0f;
+    float depth_bias_clamp = 0.0f;
     uint32_t front_cmp = 7u, front_sfail = 0u, front_dfail = 0u, front_dpass = 0u;
     uint32_t back_cmp = 7u, back_sfail = 0u, back_dfail = 0u, back_dpass = 0u;
     uint8_t front_wmask = 0xFFu, back_wmask = 0xFFu;
@@ -400,6 +404,10 @@ static void parse_blend_and_ds_raw(struct vulkend_mem *mem,
             draw.ds.depth_cull_enable = ((ds[4] >> 22) & 1u) != 0;
             draw.ds.depth_clamp_mode = (ds[4] >> 23) & 3u;
             draw.ds.depth_write = ((ds[4] >> 27) & 1u) != 0;
+            draw.ds.depth_bias_enable = ((ds[4] >> 28) & 1u) != 0;
+            std::memcpy(&draw.ds.depth_units, &ds[5], sizeof(float));
+            std::memcpy(&draw.ds.depth_factor, &ds[6], sizeof(float));
+            std::memcpy(&draw.ds.depth_bias_clamp, &ds[7], sizeof(float));
             draw.ds.depth_func = (ds[4] >> 29) & 7u;
             draw.ds.depth_test = (draw.ds.depth_func != 7u) || draw.ds.depth_write;
             draw.ds.has_raw = true;
@@ -3396,6 +3404,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         p.ds = base_ds;
         p.ds.depth_clamp_enable = !d.is_fullscreen && (d.ds.depth_clamp_mode != 0u);
         p.ds.depth_clip_disable = !d.is_fullscreen && !d.ds.depth_cull_enable;
+        p.ds.depth_bias_enable = !d.is_fullscreen && d.ds.depth_bias_enable;
+        p.ds.depth_bias_constant = d.ds.depth_units;
+        p.ds.depth_bias_slope = d.ds.depth_factor;
+        p.ds.depth_bias_clamp = d.ds.depth_bias_clamp;
         p.early_fragment_tests = (((d.dcd_flags0 >> 4) & 3u) == 0u);
         if (p.ds.enabled) {
             if (i > 0) {

@@ -606,6 +606,344 @@ public:
         return !mod_.oom();
     }
 
+    bool emit_subgroup_lockstep_state_machine(SpvId state_var, SpvId trip_var,
+                                              SpvId iter_slot_var,
+                                              SpvId cur_bb_var, SpvId phase_var,
+                                              SpvId sg_post_op_var, SpvId sg_param_var,
+                                              SpvId sg_res_var, SpvId sg_loop_k_var,
+                                              SpvId sg_tmp0, SpvId sg_tmp1, SpvId sg_tmp2) {
+        ++stats_.num_irreducible_fallbacks;
+        const uint32_t n = static_cast<uint32_t>(cfg_.blocks.size());
+        const SpvTypeId t_u32 = ctx_.t_u32();
+        const SpvTypeId t_bool = ctx_.t_bool();
+        const SpvId c0 = mod_.const_u32(0u);
+        constexpr uint32_t kPhaseSelect = 0xFFFFFFFEu;
+
+        enum class SyncKind : uint8_t { None, Wmask, Clper, Barrier, Term };
+        struct MicroState {
+            uint32_t bb = 0u;
+            uint32_t seg_start = 0u;
+            uint32_t seg_end = 0u;
+            SyncKind pre_kind = SyncKind::None;
+            uint32_t pre_pc = 0u;
+            SyncKind post_kind = SyncKind::Term;
+            uint32_t post_pc = 0u;
+            uint32_t post_ping = 0u;
+            uint32_t next_state = kPhaseSelect;
+        };
+
+        std::vector<MicroState> states(n);
+        for (uint32_t b = 0u; b < n; ++b) {
+            const auto &bb = cfg_.blocks[b];
+            const uint32_t body_end = bb.term_is_branch_insn ? (bb.end_pc - 1u) : bb.end_pc;
+            std::vector<std::pair<uint32_t, SyncKind>> syncs;
+            for (uint32_t pc = bb.start_pc; pc < body_end; ++pc) {
+                const VhInsn &insn = cfg_.insns[pc];
+                const VhLowerRule &rule = kVhLowerRules[insn.opcode];
+                if (vh_is_supported_subgroup(insn)) {
+                    syncs.push_back({pc, (rule.op == VH_LOP_WMASK) ? SyncKind::Wmask : SyncKind::Clper});
+                } else if (vh_is_supported_mem_atomic_sync(insn) && rule.op == VH_LOP_BARRIER) {
+                    syncs.push_back({pc, SyncKind::Barrier});
+                }
+            }
+            uint32_t cur_sid = b;
+            states[cur_sid].bb = b;
+            states[cur_sid].seg_start = bb.start_pc;
+            states[cur_sid].pre_kind = SyncKind::None;
+            uint32_t ping = 0u;
+            for (size_t i = 0u; i < syncs.size(); ++i) {
+                const uint32_t spc = syncs[i].first;
+                const SyncKind sk = syncs[i].second;
+                const uint32_t cont_sid = static_cast<uint32_t>(states.size());
+                const uint32_t my_ping = ping;
+                if (sk == SyncKind::Wmask || sk == SyncKind::Clper) ++ping;
+                states[cur_sid].seg_end = spc;
+                states[cur_sid].post_kind = sk;
+                states[cur_sid].post_pc = spc;
+                states[cur_sid].post_ping = my_ping;
+                states[cur_sid].next_state = cont_sid;
+
+                MicroState cont{};
+                cont.bb = b;
+                cont.seg_start = spc + 1u;
+                cont.pre_kind = sk;
+                cont.pre_pc = spc;
+                states.push_back(cont);
+                cur_sid = cont_sid;
+            }
+            states[cur_sid].seg_end = body_end;
+            states[cur_sid].post_kind = SyncKind::Term;
+            states[cur_sid].next_state = kPhaseSelect;
+        }
+
+        const uint32_t num_states = static_cast<uint32_t>(states.size());
+        mod_.emit_store(state_var, c0);
+        mod_.emit_store(cur_bb_var, c0);
+        mod_.emit_store(phase_var, c0);
+        mod_.emit_store(sg_post_op_var, c0);
+        mod_.emit_store(sg_param_var, c0);
+        mod_.emit_store(sg_res_var, c0);
+        if (trip_var.valid()) {
+            mod_.emit_store(trip_var, c0);
+        }
+        subgroup_lower_->emit_lockstep_init(iter_slot_var);
+
+        const SpvLabelId sm_hdr = mod_.alloc_label_id();
+        const SpvLabelId sm_disp = mod_.alloc_label_id();
+        const SpvLabelId sm_sw_merge = mod_.alloc_label_id();
+        const SpvLabelId sm_default = mod_.alloc_label_id();
+        const SpvLabelId sm_cont = mod_.alloc_label_id();
+        const SpvLabelId sm_exit = mod_.alloc_label_id();
+
+        std::vector<SpvLabelId> st_lbls(num_states);
+        std::vector<SpvPairLitId> sw_cases(num_states);
+        for (uint32_t s = 0u; s < num_states; ++s) {
+            st_lbls[s] = mod_.alloc_label_id();
+            sw_cases[s] = SpvPairLitId{s, st_lbls[s].as_id()};
+            if (opts_.debug_symbols) {
+                char nm[40];
+                std::snprintf(nm, sizeof(nm), "ls_st%u_bb%u", s, states[s].bb);
+                mod_.debug_name(st_lbls[s].as_id(), nm);
+            }
+        }
+
+        mod_.emit_branch(sm_hdr.as_id());
+
+        mod_.emit_label_id(sm_hdr);
+        mod_.emit_loop_merge(sm_exit.as_id(), sm_cont.as_id(), spv::LoopControlMask::None);
+        mod_.emit_branch(sm_disp.as_id());
+
+        mod_.emit_label_id(sm_disp);
+        subgroup_lower_->emit_wg_barrier();
+
+        if (trip_var.valid() && opts_.fuzzer_trip_guard > 0u) {
+            const SpvLabelId trip_ok_lbl = mod_.alloc_label_id();
+            const SpvId cur_t = mod_.emit_load(t_u32, trip_var);
+            const SpvId ok = mod_.emit_u_less_than(t_bool, cur_t, mod_.const_u32(opts_.fuzzer_trip_guard));
+            mod_.emit_store(trip_var, mod_.emit_i_add(t_u32, cur_t, mod_.const_u32(1u)));
+            mod_.emit_selection_merge(trip_ok_lbl.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(ok, trip_ok_lbl.as_id(), sm_exit.as_id());
+            mod_.emit_label_id(trip_ok_lbl);
+        }
+
+        // Shared BB-selection read (emitted once).
+        {
+            const SpvId p_in = mod_.emit_load(t_u32, phase_var);
+            const SpvId need_sel = mod_.emit_i_equal(t_bool, p_in, mod_.const_u32(kPhaseSelect));
+            const SpvLabelId sel_then = mod_.alloc_label_id();
+            const SpvLabelId sel_merge = mod_.alloc_label_id();
+            mod_.emit_selection_merge(sel_merge.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(need_sel, sel_then.as_id(), sel_merge.as_id());
+            mod_.emit_label_id(sel_then);
+            const SpvId step_bb = subgroup_lower_->emit_lockstep_read_min_bb(iter_slot_var);
+            mod_.emit_store(cur_bb_var, step_bb);
+            mod_.emit_store(phase_var, step_bb);
+            mod_.emit_branch(sel_merge.as_id());
+            mod_.emit_label_id(sel_merge);
+        }
+
+        // Shared post-barrier WMASK gather / CLPER read (each emitted once for the entire shader).
+        {
+            const SpvId pop = mod_.emit_load(t_u32, sg_post_op_var);
+            const SpvId has_pop = mod_.emit_i_not_equal(t_bool, pop, c0);
+            const SpvLabelId pop_then = mod_.alloc_label_id();
+            const SpvLabelId pop_merge = mod_.alloc_label_id();
+            mod_.emit_selection_merge(pop_merge.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(has_pop, pop_then.as_id(), pop_merge.as_id());
+            mod_.emit_label_id(pop_then);
+            mod_.emit_store(sg_post_op_var, c0);
+            const SpvId is_wmask = mod_.emit_u_less_than_equal(t_bool, pop, mod_.const_u32(2u));
+            const SpvId param_v = mod_.emit_load(t_u32, sg_param_var);
+            const SpvLabelId wm_lbl = mod_.alloc_label_id();
+            const SpvLabelId cl_lbl = mod_.alloc_label_id();
+            const SpvLabelId inner_merge = mod_.alloc_label_id();
+            mod_.emit_selection_merge(inner_merge.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(is_wmask, wm_lbl.as_id(), cl_lbl.as_id());
+            mod_.emit_label_id(wm_lbl);
+            {
+                const SpvId use1 = mod_.emit_i_equal(t_bool, pop, mod_.const_u32(2u));
+                subgroup_lower_->emit_wmask_lockstep_gather_shared(use1, param_v, sg_res_var, sg_loop_k_var);
+            }
+            mod_.emit_branch(inner_merge.as_id());
+            mod_.emit_label_id(cl_lbl);
+            {
+                const SpvId use1 = mod_.emit_i_equal(t_bool, pop, mod_.const_u32(4u));
+                subgroup_lower_->emit_clper_lockstep_read_shared(use1, sg_tmp1, sg_tmp2, param_v, sg_res_var);
+            }
+            mod_.emit_branch(inner_merge.as_id());
+            mod_.emit_label_id(inner_merge);
+            mod_.emit_branch(pop_merge.as_id());
+            mod_.emit_label_id(pop_merge);
+        }
+
+        const SpvId disp_phase = mod_.emit_load(t_u32, phase_var);
+        const SpvId cur_bb_val = mod_.emit_load(t_u32, cur_bb_var);
+        const SpvId cur_st = mod_.emit_load(t_u32, state_var);
+        const SpvId is_active = mod_.emit_i_equal(t_bool, cur_st, cur_bb_val);
+
+        mod_.emit_selection_merge(sm_sw_merge.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_switch(disp_phase, sm_default.as_id(), sw_cases);
+
+        auto lower_one_regular = [&](uint32_t pc) -> bool {
+            regs_.set_cur_pc_bytes(pc * 8u);
+            if (opts_.debug_symbols) mod_.debug_valhall_pc(pc);
+            const VhInsn &insn = cfg_.insns[pc];
+            const VhLowerRule &rule = kVhLowerRules[insn.opcode];
+            if (rule.op == VH_LOP_NOP || rule.op == VH_LOP_KABOOM ||
+                rule.op == VH_LOP_CF_NOOP || rule.op == VH_LOP_JUMP) {
+                return true;
+            }
+            if (mem_lower_ && mem_lower_->uses_bda() &&
+                ((mem_lower_->allow_bda_tex() && rule.dispatch == VH_LDISP_TEX &&
+                  (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
+                 (mem_lower_->allow_bda_attr() && rule.dispatch == VH_LDISP_MEM &&
+                  (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR)) ||
+                 (mem_lower_->is_compute_stage() && rule.dispatch == VH_LDISP_MEM &&
+                  (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
+                   rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR ||
+                   rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT)))) {
+                if (!mem_lower_->lower_insn(ctx_, insn, pc)) return false;
+                invalidate_staging_regs(insn);
+                return true;
+            }
+            if (vh_is_supported_tex(insn)) {
+                if (!tex_lower_ || !tex_lower_->lower_insn(ctx_, insn)) return false;
+                invalidate_staging_regs(insn);
+                return true;
+            }
+            if (vh_is_supported_gfx(insn)) {
+                if (gfx_lower_) {
+                    if (!gfx_lower_->lower_insn(ctx_, insn)) return false;
+                } else {
+                    const uint8_t sr = (insn.dst < 64u) ? insn.dst
+                                                        : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                    if (sr < 64u) regs_.write_gpr32(sr, mod_.const_u32(0u));
+                    if (sr + 1u < 64u) regs_.write_gpr32(static_cast<uint8_t>(sr + 1u), mod_.const_u32(0u));
+                }
+                invalidate_staging_regs(insn);
+                return true;
+            }
+            if (vh_is_supported_rt_geom(insn)) {
+                VhRtGeomLower rt_geom(mod_);
+                if (!rt_geom.lower_insn(ctx_, insn)) return false;
+                invalidate_staging_regs(insn);
+                return true;
+            }
+            if (vh_is_supported_mem_atomic_sync(insn)) {
+                if (!mem_lower_ || !mem_lower_->lower_insn(ctx_, insn, pc)) return false;
+                return true;
+            }
+            if (!vh_lower_alu_insn(ctx_, insn)) return false;
+            invalidate_dest_regs(insn);
+            return true;
+        };
+
+        for (uint32_t s = 0u; s < num_states; ++s) {
+            const MicroState &ms = states[s];
+            mod_.emit_label_id(st_lbls[s]);
+
+            const bool has_pre_wr = (ms.pre_kind == SyncKind::Wmask || ms.pre_kind == SyncKind::Clper);
+            const bool need_active_blk = has_pre_wr || (ms.seg_start < ms.seg_end) || (ms.post_kind == SyncKind::Term);
+            if (need_active_blk) {
+                const SpvLabelId act_then = mod_.alloc_label_id();
+                const SpvLabelId act_merge = mod_.alloc_label_id();
+                mod_.emit_selection_merge(act_merge.as_id(), spv::SelectionControlMask::None);
+                mod_.emit_branch_conditional(is_active, act_then.as_id(), act_merge.as_id());
+                mod_.emit_label_id(act_then);
+                regs_.begin_block(UINT32_MAX);
+                if (has_pre_wr) {
+                    const VhInsn &pre_insn = cfg_.insns[ms.pre_pc];
+                    const uint8_t dst_reg = (pre_insn.dst < 64u)
+                                                ? pre_insn.dst
+                                                : static_cast<uint8_t>((pre_insn.raw >> 40) & 0x3Fu);
+                    if (dst_reg < 64u) {
+                        regs_.write_gpr32(dst_reg, mod_.emit_load(t_u32, sg_res_var));
+                    }
+                    invalidate_dest_regs(pre_insn);
+                }
+                for (uint32_t pc = ms.seg_start; pc < ms.seg_end; ++pc) {
+                    if (!lower_one_regular(pc)) return false;
+                }
+                if (ms.post_kind == SyncKind::Term) {
+                    const auto &bb = cfg_.blocks[ms.bb];
+                    if (bb.term_kind == VhTermKind::End) {
+                        regs_.flush_block(~0ULL);
+                        mod_.emit_store(state_var, mod_.const_u32(0xFFFFFFFFu));
+                    } else if (bb.term_kind == VhTermKind::Fallthrough ||
+                               bb.term_kind == VhTermKind::UncondBranch) {
+                        regs_.flush_block(~0ULL);
+                        mod_.emit_store(state_var, mod_.const_u32(bb.succ[0]));
+                    } else {
+                        const SpvId cond_b = emit_branch_cond_bool(ctx_, bb.cond);
+                        regs_.flush_block(~0ULL);
+                        const SpvId nxt = mod_.emit_select(
+                            t_u32, cond_b, mod_.const_u32(bb.succ[0]), mod_.const_u32(bb.succ[1]));
+                        mod_.emit_store(state_var, nxt);
+                    }
+                } else {
+                    regs_.flush_block(~0ULL);
+                }
+                mod_.emit_branch(act_merge.as_id());
+                mod_.emit_label_id(act_merge);
+            }
+
+            if (ms.post_kind == SyncKind::Term) {
+                mod_.emit_store(phase_var, mod_.const_u32(kPhaseSelect));
+            } else {
+                const VhInsn &insn = cfg_.insns[ms.post_pc];
+                regs_.set_cur_pc_bytes(ms.post_pc * 8u);
+                if (opts_.debug_symbols) mod_.debug_valhall_pc(ms.post_pc);
+                if (ms.post_kind == SyncKind::Wmask) {
+                    if (!subgroup_lower_->emit_wmask_lockstep_pre(ctx_, insn, is_active,
+                                                                  sg_tmp0, ms.post_ping)) {
+                        return false;
+                    }
+                    const uint32_t sg_size = 2u << (static_cast<uint8_t>((insn.raw >> 36) & 0xFu) & 3u);
+                    mod_.emit_store(sg_param_var, mod_.const_u32(sg_size));
+                    mod_.emit_store(sg_post_op_var, mod_.const_u32(1u + (ms.post_ping & 1u)));
+                } else if (ms.post_kind == SyncKind::Clper) {
+                    if (!subgroup_lower_->emit_clper_lockstep_pre(ctx_, insn, is_active,
+                                                                  sg_tmp0, sg_tmp1, sg_tmp2,
+                                                                  ms.post_ping)) {
+                        return false;
+                    }
+                    mod_.emit_store(sg_param_var, mod_.const_u32(VhSubgroupLower::clper_inactive_const(insn)));
+                    mod_.emit_store(sg_post_op_var, mod_.const_u32(3u + (ms.post_ping & 1u)));
+                }
+                mod_.emit_store(phase_var, mod_.const_u32(ms.next_state));
+            }
+
+            mod_.emit_branch(sm_sw_merge.as_id());
+        }
+
+        mod_.emit_label_id(sm_default);
+        mod_.emit_branch(sm_exit.as_id());
+
+        // Shared BB-proposal (emitted once for the entire shader).
+        mod_.emit_label_id(sm_sw_merge);
+        {
+            const SpvId p_out = mod_.emit_load(t_u32, phase_var);
+            const SpvId need_prop = mod_.emit_i_equal(t_bool, p_out, mod_.const_u32(kPhaseSelect));
+            const SpvLabelId prop_then = mod_.alloc_label_id();
+            const SpvLabelId prop_merge = mod_.alloc_label_id();
+            mod_.emit_selection_merge(prop_merge.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(need_prop, prop_then.as_id(), prop_merge.as_id());
+            mod_.emit_label_id(prop_then);
+            subgroup_lower_->emit_lockstep_propose_bb(mod_.emit_load(t_u32, state_var), iter_slot_var);
+            mod_.emit_branch(prop_merge.as_id());
+            mod_.emit_label_id(prop_merge);
+        }
+        mod_.emit_branch(sm_cont.as_id());
+
+        mod_.emit_label_id(sm_cont);
+        mod_.emit_branch(sm_hdr.as_id());
+
+        mod_.emit_label_id(sm_exit);
+        regs_.begin_block(UINT32_MAX);
+        emit_epilogue_and_return(true);
+        return !mod_.oom();
+    }
+
 private:
     void invalidate_dest_regs(const VhInsn &insn) noexcept {
         if (!mem_lower_) return;
@@ -883,13 +1221,37 @@ bool emit_cfg_function_body(SpvModule &mod,
                             uint32_t shader_base_va_word = 0u) {
     (void)mod.emit_label();
 
+    bool use_subgroup_lockstep = false;
+    if (opts.stage == VhShaderStage::Compute &&
+        subgroup_lower && subgroup_lower->can_use_lockstep_wg_emul() &&
+        cfg.blocks.size() > 1u) {
+        use_subgroup_lockstep = true;
+    }
+
     SpvId state_var{0u};
-    if (!use_reducible) {
+    SpvId iter_slot_var{0u};
+    SpvId cur_bb_var{0u};
+    SpvId phase_var{0u};
+    SpvId sg_post_op_var{0u}, sg_param_var{0u}, sg_res_var{0u}, sg_loop_k_var{0u};
+    SpvId sg_tmp0{0u}, sg_tmp1{0u}, sg_tmp2{0u};
+    if (!use_reducible || use_subgroup_lockstep) {
         state_var = mod.emit_function_variable(t_ptr_fn_u32);
         if (opts.debug_symbols) mod.debug_name(state_var, "cfg_state");
     }
+    if (use_subgroup_lockstep) {
+        iter_slot_var = mod.emit_function_variable(t_ptr_fn_u32);
+        cur_bb_var = mod.emit_function_variable(t_ptr_fn_u32);
+        phase_var = mod.emit_function_variable(t_ptr_fn_u32);
+        sg_post_op_var = mod.emit_function_variable(t_ptr_fn_u32);
+        sg_param_var = mod.emit_function_variable(t_ptr_fn_u32);
+        sg_res_var = mod.emit_function_variable(t_ptr_fn_u32);
+        sg_loop_k_var = mod.emit_function_variable(t_ptr_fn_u32);
+        sg_tmp0 = mod.emit_function_variable(t_ptr_fn_u32);
+        sg_tmp1 = mod.emit_function_variable(t_ptr_fn_u32);
+        sg_tmp2 = mod.emit_function_variable(t_ptr_fn_u32);
+    }
     SpvId trip_var{0u};
-    if (opts.fuzzer_trip_guard > 0u && (!use_reducible || !dom.loops.empty())) {
+    if (opts.fuzzer_trip_guard > 0u && (!use_reducible || use_subgroup_lockstep || !dom.loops.empty())) {
         trip_var = mod.emit_function_variable(t_ptr_fn_u32);
         if (opts.debug_symbols) mod.debug_name(trip_var, "fuzzer_trip_cnt");
     }
@@ -897,7 +1259,27 @@ bool emit_cfg_function_body(SpvModule &mod,
     if (opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend) {
         pre_mask |= (1ULL << 60);
     }
-    VhHybridRegFile regs(mod, in_buf, t_u32, t_ptr_ssbo_u32, live.cross_mask, pre_mask,
+    uint64_t effective_cross_mask = live.cross_mask;
+    if (use_subgroup_lockstep) {
+        effective_cross_mask |= pre_mask;
+        for (const auto &insn : cfg.insns) {
+            if (insn.dst < 64u) {
+                effective_cross_mask |= (1ULL << insn.dst);
+                if (insn.dst + 1u < 64u) effective_cross_mask |= (1ULL << (insn.dst + 1u));
+            }
+            const uint8_t sr = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+            for (uint32_t k = 0u; k < 4u && (sr + k) < 64u; ++k) {
+                effective_cross_mask |= (1ULL << (sr + k));
+            }
+            for (uint32_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
+                if (insn.src[i] < 64u) {
+                    effective_cross_mask |= (1ULL << insn.src[i]);
+                    if (insn.src[i] + 1u < 64u) effective_cross_mask |= (1ULL << (insn.src[i] + 1u));
+                }
+            }
+        }
+    }
+    VhHybridRegFile regs(mod, in_buf, t_u32, t_ptr_ssbo_u32, effective_cross_mask, pre_mask,
                          is_reconciled ? fau_base_override : 64u, is_reconciled ? 255u : 63u);
     if (subgroup_lower && subgroup_lower->gl_subgroup_local_id().valid()) {
         regs.set_subgroup_local_id(subgroup_lower->gl_subgroup_local_id());
@@ -946,15 +1328,22 @@ bool emit_cfg_function_body(SpvModule &mod,
         }
     }
 
-    if (trip_var.valid() && use_reducible) {
+    if (trip_var.valid() && use_reducible && !use_subgroup_lockstep) {
         mod.emit_store(trip_var, mod.const_u32(0u));
     }
 
     CfgSpirvEmitter emitter(mod, cfg, dom, live, regs, opts, epilogue_mode, out_buf,
                             t_ptr_ssbo_u32, mem_lower, subgroup_lower, tex_lower, gfx_lower,
                             stats);
-    const bool ok = use_reducible ? emitter.emit_reducible(trip_var)
-                                  : emitter.emit_state_machine(state_var, trip_var);
+    const bool ok = use_subgroup_lockstep
+                        ? emitter.emit_subgroup_lockstep_state_machine(state_var, trip_var,
+                                                                       iter_slot_var,
+                                                                       cur_bb_var, phase_var,
+                                                                       sg_post_op_var, sg_param_var,
+                                                                       sg_res_var, sg_loop_k_var,
+                                                                       sg_tmp0, sg_tmp1, sg_tmp2)
+                        : (use_reducible ? emitter.emit_reducible(trip_var)
+                                         : emitter.emit_state_machine(state_var, trip_var));
     if (!ok) return false;
 
     stats.num_func_vars += regs.num_func_vars();

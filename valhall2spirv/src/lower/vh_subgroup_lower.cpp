@@ -108,9 +108,286 @@ void VhSubgroupLower::declare_builtins(std::vector<SpvId> &out_interface) {
         const SpvTypeId t_ptr_wg_arr = mod_.type_pointer(spv::StorageClass::Workgroup, t_wg_arr);
         t_ptr_wg_u32_ = mod_.type_pointer(spv::StorageClass::Workgroup, t_u32);
         sg_shared_arr_ = mod_.emit_global_variable(t_ptr_wg_arr, spv::StorageClass::Workgroup);
-        if (debug_symbols_) mod_.debug_name(sg_shared_arr_, "vh_sg16_shared");
+        if (debug_symbols_) mod_.debug_name(sg_shared_arr_, "vh_sg16_shared0");
         out_interface.push_back(sg_shared_arr_);
+
+        sg_shared_arr1_ = mod_.emit_global_variable(t_ptr_wg_arr, spv::StorageClass::Workgroup);
+        if (debug_symbols_) mod_.debug_name(sg_shared_arr1_, "vh_sg16_shared1");
+        out_interface.push_back(sg_shared_arr1_);
+
+        sg_active_arr_ = mod_.emit_global_variable(t_ptr_wg_arr, spv::StorageClass::Workgroup);
+        if (debug_symbols_) mod_.debug_name(sg_active_arr_, "vh_sg16_active0");
+        out_interface.push_back(sg_active_arr_);
+
+        sg_active_arr1_ = mod_.emit_global_variable(t_ptr_wg_arr, spv::StorageClass::Workgroup);
+        if (debug_symbols_) mod_.debug_name(sg_active_arr1_, "vh_sg16_active1");
+        out_interface.push_back(sg_active_arr1_);
+
+        const SpvTypeId t_ring4 = mod_.type_array(t_u32, mod_.const_u32(4u));
+        const SpvTypeId t_ptr_ring4 = mod_.type_pointer(spv::StorageClass::Workgroup, t_ring4);
+        wg_min_bb_ring_ = mod_.emit_global_variable(t_ptr_ring4, spv::StorageClass::Workgroup);
+        if (debug_symbols_) mod_.debug_name(wg_min_bb_ring_, "vh_wg_min_bb_ring");
+        out_interface.push_back(wg_min_bb_ring_);
     }
+}
+
+bool VhSubgroupLower::can_use_lockstep_wg_emul() const noexcept {
+    return !is_fragment_stage_ && sg_shared_arr_.valid() && sg_shared_arr1_.valid() &&
+           sg_active_arr_.valid() && sg_active_arr1_.valid() && wg_min_bb_ring_.valid() &&
+           gl_compute_local_idx_.valid() &&
+           total_wg_threads_ > 0u && total_wg_threads_ <= kMaxWgSubgroupThreads;
+}
+
+void VhSubgroupLower::emit_lockstep_init(SpvId iter_slot_var) {
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_bool = mod_.type_bool();
+    mod_.emit_store(iter_slot_var, mod_.const_u32(0u));
+    const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
+    const SpvId is_t0 = mod_.emit_i_equal(t_bool, lidx, mod_.const_u32(0u));
+    const SpvLabelId then_lbl = mod_.alloc_label_id();
+    const SpvLabelId merge_lbl = mod_.alloc_label_id();
+    mod_.emit_selection_merge(merge_lbl.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(is_t0, then_lbl.as_id(), merge_lbl.as_id());
+    mod_.emit_label_id(then_lbl);
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const SpvId idxs[1] = {mod_.const_u32(k)};
+        const SpvId ptr = mod_.emit_access_chain(t_ptr_wg_u32_, wg_min_bb_ring_, idxs);
+        mod_.emit_store(ptr, mod_.const_u32(0xFFFFFFFFu));
+    }
+    mod_.emit_branch(merge_lbl.as_id());
+    mod_.emit_label_id(merge_lbl);
+}
+
+void VhSubgroupLower::emit_lockstep_propose_bb(SpvId cur_state_val, SpvId iter_slot_var) {
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_bool = mod_.type_bool();
+    const SpvId cur_slot = mod_.emit_load(t_u32, iter_slot_var);
+    const SpvId reset_slot = mod_.emit_bitwise_xor(t_u32, cur_slot, mod_.const_u32(2u));
+
+    const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
+    const SpvId is_t0 = mod_.emit_i_equal(t_bool, lidx, mod_.const_u32(0u));
+    const SpvLabelId then_lbl = mod_.alloc_label_id();
+    const SpvLabelId merge_lbl = mod_.alloc_label_id();
+    mod_.emit_selection_merge(merge_lbl.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(is_t0, then_lbl.as_id(), merge_lbl.as_id());
+    mod_.emit_label_id(then_lbl);
+    {
+        const SpvId r_idxs[1] = {reset_slot};
+        const SpvId r_ptr = mod_.emit_access_chain(t_ptr_wg_u32_, wg_min_bb_ring_, r_idxs);
+        mod_.emit_store(r_ptr, mod_.const_u32(0xFFFFFFFFu));
+    }
+    mod_.emit_branch(merge_lbl.as_id());
+    mod_.emit_label_id(merge_lbl);
+
+    const SpvId c_idxs[1] = {cur_slot};
+    const SpvId c_ptr = mod_.emit_access_chain(t_ptr_wg_u32_, wg_min_bb_ring_, c_idxs);
+    (void)mod_.emit_atomic_u_min(t_u32, c_ptr,
+                                 mod_.const_u32(kSpvScopeWorkgroup),
+                                 mod_.const_u32(0x0100u),
+                                 cur_state_val);
+}
+
+SpvId VhSubgroupLower::emit_lockstep_read_min_bb(SpvId iter_slot_var) {
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvId cur_slot = mod_.emit_load(t_u32, iter_slot_var);
+    const SpvId nxt_slot = mod_.emit_bitwise_and(
+        t_u32, mod_.emit_i_add(t_u32, cur_slot, mod_.const_u32(1u)), mod_.const_u32(3u));
+    mod_.emit_store(iter_slot_var, nxt_slot);
+    const SpvId c_idxs[1] = {cur_slot};
+    const SpvId c_ptr = mod_.emit_access_chain(t_ptr_wg_u32_, wg_min_bb_ring_, c_idxs);
+    return mod_.emit_load(t_u32, c_ptr);
+}
+
+bool VhSubgroupLower::emit_wmask_lockstep_pre(VhLowerCtx &ctx, const VhInsn &insn,
+                                              SpvId is_active, SpvId tmp_u32_var,
+                                              uint32_t ping_slot) {
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_bool = mod_.type_bool();
+    const bool is_const_true = (insn.num_srcs == 0u || insn.src[0] == 0xFFu || insn.src[0] == 0xC1u);
+    const SpvId arr = (ping_slot & 1u) ? sg_shared_arr1_ : sg_shared_arr_;
+
+    if (is_const_true) {
+        mod_.emit_store(tmp_u32_var, mod_.emit_select(t_u32, is_active, mod_.const_u32(1u), mod_.const_u32(0u)));
+    } else {
+        mod_.emit_store(tmp_u32_var, mod_.const_u32(0u));
+        const SpvLabelId eval_then = mod_.alloc_label_id();
+        const SpvLabelId eval_merge = mod_.alloc_label_id();
+        mod_.emit_selection_merge(eval_merge.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(is_active, eval_then.as_id(), eval_merge.as_id());
+        mod_.emit_label_id(eval_then);
+        ctx.regs().begin_sub_block();
+        const SpvId pred_u = ctx.decode_src32(insn.src[0], insn.fau_page);
+        const SpvId pred_b = mod_.emit_i_not_equal(t_bool, pred_u, mod_.const_u32(0u));
+        mod_.emit_store(tmp_u32_var, mod_.emit_select(t_u32, pred_b, mod_.const_u32(1u), mod_.const_u32(0u)));
+        ctx.regs().flush_all();
+        mod_.emit_branch(eval_merge.as_id());
+        mod_.emit_label_id(eval_merge);
+    }
+
+    const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
+    const SpvId self_idxs[1] = {lidx};
+    const SpvId self_ptr = mod_.emit_access_chain(t_ptr_wg_u32_, arr, self_idxs);
+    mod_.emit_store(self_ptr, mod_.emit_load(t_u32, tmp_u32_var));
+    return !mod_.oom();
+}
+
+void VhSubgroupLower::emit_wmask_lockstep_gather_shared(SpvId use_arr1_bool, SpvId sg_size_val,
+                                                        SpvId out_res_var, SpvId /*loop_k_var*/) {
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_bool = mod_.type_bool();
+    const SpvId c0 = mod_.const_u32(0u);
+    const SpvId c1 = mod_.const_u32(1u);
+    const SpvId c_total = mod_.const_u32(total_wg_threads_);
+
+    const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
+    const SpvId sg_mask = mod_.emit_i_sub(t_u32, sg_size_val, c1);
+    const SpvId inv_mask = mod_.emit_not(t_u32, sg_mask);
+    const SpvId sg_base = mod_.emit_bitwise_and(t_u32, lidx, inv_mask);
+
+    SpvId ballot = c0;
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        const SpvId ck = mod_.const_u32(k);
+        const SpvId in_sg = mod_.emit_u_less_than(t_bool, ck, sg_size_val);
+        const SpvId peer_idx = (k == 0u) ? sg_base : mod_.emit_i_add(t_u32, sg_base, ck);
+        const SpvId in_wg = mod_.emit_u_less_than(t_bool, peer_idx, c_total);
+        const SpvId valid = mod_.emit_logical_and(t_bool, in_sg, in_wg);
+        const SpvId safe_idx = mod_.emit_select(t_u32, valid, peer_idx, lidx);
+        const SpvId idxs[1] = {safe_idx};
+        const SpvId p0 = mod_.emit_access_chain(t_ptr_wg_u32_, sg_shared_arr_, idxs);
+        const SpvId p1 = mod_.emit_access_chain(t_ptr_wg_u32_, sg_shared_arr1_, idxs);
+        const SpvId raw_bit = mod_.emit_select(t_u32, use_arr1_bool,
+                                               mod_.emit_load(t_u32, p1),
+                                               mod_.emit_load(t_u32, p0));
+        const SpvId peer_bit = mod_.emit_select(t_u32, valid, raw_bit, c0);
+        const SpvId shifted = (k == 0u) ? peer_bit : mod_.emit_shift_left_logical(t_u32, peer_bit, ck);
+        ballot = (k == 0u) ? shifted : mod_.emit_bitwise_or(t_u32, ballot, shifted);
+    }
+    mod_.emit_store(out_res_var, ballot);
+}
+
+bool VhSubgroupLower::emit_clper_lockstep_pre(VhLowerCtx &ctx, const VhInsn &insn, SpvId is_active,
+                                              SpvId tmp_s0_var, SpvId tmp_src_var, SpvId tmp_oob_var,
+                                              uint32_t ping_slot) {
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_i32 = mod_.type_int(32u, true);
+    const SpvTypeId t_bool = mod_.type_bool();
+    const SpvId val_arr = (ping_slot & 1u) ? sg_shared_arr1_ : sg_shared_arr_;
+    const SpvId act_arr = (ping_slot & 1u) ? sg_active_arr1_ : sg_active_arr_;
+
+    const uint8_t lanes1 = static_cast<uint8_t>((insn.raw >> 26) & 0xFu);
+    const uint8_t lane_op = static_cast<uint8_t>((insn.raw >> 32) & 0xFu);
+    const uint8_t sg_enc = static_cast<uint8_t>((insn.raw >> 36) & 0xFu);
+    const uint32_t sg_size = 2u << (sg_enc & 3u);
+    const uint32_t sg_mask = sg_size - 1u;
+
+    const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
+    mod_.emit_store(tmp_s0_var, mod_.const_u32(0u));
+    mod_.emit_store(tmp_src_var, lidx);
+    mod_.emit_store(tmp_oob_var, mod_.const_u32(1u));
+
+    const SpvLabelId eval_then = mod_.alloc_label_id();
+    const SpvLabelId eval_merge = mod_.alloc_label_id();
+    mod_.emit_selection_merge(eval_merge.as_id(), spv::SelectionControlMask::None);
+    mod_.emit_branch_conditional(is_active, eval_then.as_id(), eval_merge.as_id());
+    mod_.emit_label_id(eval_then);
+    ctx.regs().begin_sub_block();
+    {
+        const SpvId s0 = ctx.decode_src32(insn.src[0], insn.fau_page);
+        const SpvId raw_s1 = (insn.num_srcs >= 2u && insn.src[1] != 0xFFu)
+                                 ? ctx.decode_src32(insn.src[1], insn.fau_page)
+                                 : mod_.const_u32(0u);
+        const uint32_t byte_idx = (lanes1 >= 4u && lanes1 <= 7u) ? (lanes1 - 4u) : (lanes1 & 3u);
+        SpvId arg = raw_s1;
+        if (byte_idx > 0u) {
+            arg = mod_.emit_shift_right_logical(t_u32, arg, mod_.const_u32(byte_idx * 8u));
+        }
+        arg = mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(0xFFu));
+
+        const SpvId sg_base = mod_.emit_bitwise_and(t_u32, lidx, mod_.const_u32(~sg_mask));
+        const SpvId sg_off = mod_.emit_bitwise_and(t_u32, lidx, mod_.const_u32(sg_mask));
+
+        SpvId src_off_u = mod_.const_u32(0u);
+        SpvId oob = mod_.const_bool(false);
+        switch (lane_op) {
+            case 0u:
+                src_off_u = mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(sg_mask));
+                oob = mod_.emit_u_greater_than_equal(t_bool, arg, mod_.const_u32(sg_size));
+                break;
+            case 1u:
+                src_off_u = mod_.emit_bitwise_xor(t_u32, sg_off,
+                                                  mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(sg_mask)));
+                break;
+            case 2u: {
+                const SpvId sum = mod_.emit_i_add(t_u32, sg_off, arg);
+                oob = mod_.emit_u_greater_than_equal(t_bool, sum, mod_.const_u32(sg_size));
+                src_off_u = mod_.emit_select(t_u32, oob, sg_off, sum);
+                break;
+            }
+            case 3u: {
+                const SpvId diff_s = mod_.emit_i_sub(t_i32, mod_.emit_bitcast(t_i32, sg_off),
+                                                     mod_.emit_bitcast(t_i32, arg));
+                const SpvId neg = mod_.emit_s_less_than(t_bool, diff_s, mod_.const_i32(0));
+                const SpvId diff_u = mod_.emit_bitcast(t_u32, diff_s);
+                const SpvId ge = mod_.emit_u_greater_than_equal(t_bool, diff_u, mod_.const_u32(sg_size));
+                oob = mod_.emit_logical_or(t_bool, neg, ge);
+                src_off_u = mod_.emit_select(t_u32, oob, sg_off, diff_u);
+                break;
+            }
+            case 4u:
+                src_off_u = mod_.emit_bitwise_and(t_u32, mod_.emit_i_add(t_u32, sg_off, arg),
+                                                  mod_.const_u32(sg_mask));
+                break;
+            default:
+                src_off_u = mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(sg_mask));
+                break;
+        }
+        const SpvId src_lane = mod_.emit_i_add(t_u32, sg_base, src_off_u);
+        mod_.emit_store(tmp_s0_var, s0);
+        mod_.emit_store(tmp_src_var, src_lane);
+        mod_.emit_store(tmp_oob_var, mod_.emit_select(t_u32, oob, mod_.const_u32(1u), mod_.const_u32(0u)));
+    }
+    ctx.regs().flush_all();
+    mod_.emit_branch(eval_merge.as_id());
+    mod_.emit_label_id(eval_merge);
+
+    const SpvId self_idxs[1] = {lidx};
+    const SpvId self_val_ptr = mod_.emit_access_chain(t_ptr_wg_u32_, val_arr, self_idxs);
+    const SpvId self_act_ptr = mod_.emit_access_chain(t_ptr_wg_u32_, act_arr, self_idxs);
+    mod_.emit_store(self_val_ptr, mod_.emit_load(t_u32, tmp_s0_var));
+    mod_.emit_store(self_act_ptr, mod_.emit_select(t_u32, is_active, mod_.const_u32(1u), mod_.const_u32(0u)));
+    return !mod_.oom();
+}
+
+void VhSubgroupLower::emit_clper_lockstep_read_shared(SpvId use_arr1_bool, SpvId tmp_src_var,
+                                                      SpvId tmp_oob_var, SpvId inactive_val,
+                                                      SpvId out_res_var) {
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_bool = mod_.type_bool();
+    const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
+    const SpvId src_lane_v = mod_.emit_load(t_u32, tmp_src_var);
+    const SpvId in_wg = mod_.emit_u_less_than(t_bool, src_lane_v, mod_.const_u32(total_wg_threads_));
+    const SpvId safe_src = mod_.emit_select(t_u32, in_wg, src_lane_v, lidx);
+    const SpvId src_idxs[1] = {safe_src};
+    const SpvId vp0 = mod_.emit_access_chain(t_ptr_wg_u32_, sg_shared_arr_, src_idxs);
+    const SpvId vp1 = mod_.emit_access_chain(t_ptr_wg_u32_, sg_shared_arr1_, src_idxs);
+    const SpvId ap0 = mod_.emit_access_chain(t_ptr_wg_u32_, sg_active_arr_, src_idxs);
+    const SpvId ap1 = mod_.emit_access_chain(t_ptr_wg_u32_, sg_active_arr1_, src_idxs);
+    const SpvId shuffled = mod_.emit_select(t_u32, use_arr1_bool,
+                                            mod_.emit_load(t_u32, vp1),
+                                            mod_.emit_load(t_u32, vp0));
+    const SpvId peer_act = mod_.emit_select(t_u32, use_arr1_bool,
+                                            mod_.emit_load(t_u32, ap1),
+                                            mod_.emit_load(t_u32, ap0));
+    const SpvId oob_v = mod_.emit_i_not_equal(t_bool, mod_.emit_load(t_u32, tmp_oob_var), mod_.const_u32(0u));
+    const SpvId peer_ok = mod_.emit_i_not_equal(t_bool, peer_act, mod_.const_u32(0u));
+    const SpvId valid = mod_.emit_logical_and(
+        t_bool, mod_.emit_logical_and(t_bool, mod_.emit_logical_not(t_bool, oob_v), in_wg), peer_ok);
+    mod_.emit_store(out_res_var, mod_.emit_select(t_u32, valid, shuffled, inactive_val));
+}
+
+uint32_t VhSubgroupLower::clper_inactive_const(const VhInsn &insn) noexcept {
+    const uint8_t inactive_mode = static_cast<uint8_t>((insn.raw >> 22) & 0xFu);
+    return clper_inactive_val(inactive_mode);
 }
 
 bool VhSubgroupLower::can_use_wg_emul(bool block_is_uniform, uint32_t sg_size) const noexcept {

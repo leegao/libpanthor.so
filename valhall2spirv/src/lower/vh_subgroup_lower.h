@@ -43,9 +43,44 @@ public:
     /** Returns the declared `SubgroupLocalInvocationId` Input variable (or invalid if unused). */
     SpvId gl_subgroup_local_id() const noexcept { return gl_subgroup_local_id_; }
 
+    /** Returns true if lockstep workgroup-uniform 16-lane emulation is available for this compute shader. */
+    bool can_use_lockstep_wg_emul() const noexcept;
+
+    /** Initializes the 4-slot wg_min_bb ring buffer before entering the lockstep loop (no barrier). */
+    void emit_lockstep_init(SpvId iter_slot_var);
+
+    /** Emits a single workgroup control+memory barrier (shared by all lockstep micro-states). */
+    void emit_wg_barrier();
+
+    /** Proposes `cur_state_val` into wg_min_bb_ring_[slot] and resets slot^2 (no barrier). */
+    void emit_lockstep_propose_bb(SpvId cur_state_val, SpvId iter_slot_var);
+
+    /** Reads the workgroup-uniform min BB from wg_min_bb_ring_[slot] and advances `iter_slot_var`. */
+    SpvId emit_lockstep_read_min_bb(SpvId iter_slot_var);
+
+    /** Pre-barrier half of lockstep WMASK: evaluates predicate and writes sg_shared_arr[ping&1]. */
+    bool emit_wmask_lockstep_pre(VhLowerCtx &ctx, const VhInsn &insn, SpvId is_active,
+                                 SpvId tmp_u32_var, uint32_t ping_slot);
+
+    /** Shared post-barrier WMASK gather (emitted once in sm_disp); stores ballot to `out_res_var`. */
+    void emit_wmask_lockstep_gather_shared(SpvId use_arr1_bool, SpvId sg_size_val,
+                                           SpvId out_res_var, SpvId loop_k_var);
+
+    /** Pre-barrier half of lockstep CLPER: computes src lane/oob and publishes val+active. */
+    bool emit_clper_lockstep_pre(VhLowerCtx &ctx, const VhInsn &insn, SpvId is_active,
+                                 SpvId tmp_s0_var, SpvId tmp_src_var, SpvId tmp_oob_var,
+                                 uint32_t ping_slot);
+
+    /** Shared post-barrier CLPER read (emitted once in sm_disp); stores result to `out_res_var`. */
+    void emit_clper_lockstep_read_shared(SpvId use_arr1_bool, SpvId tmp_src_var,
+                                         SpvId tmp_oob_var, SpvId inactive_val,
+                                         SpvId out_res_var);
+
+    /** Returns the inactive-lane constant for a CLPER instruction's inactive_mode bits. */
+    static uint32_t clper_inactive_const(const VhInsn &insn) noexcept;
+
 private:
     bool can_use_wg_emul(bool block_is_uniform, uint32_t sg_size) const noexcept;
-    void emit_wg_barrier();
     bool lower_wmask(VhLowerCtx &ctx, const VhInsn &insn, bool block_is_uniform);
     bool lower_clper(VhLowerCtx &ctx, const VhInsn &insn, bool block_is_uniform);
     SpvId load_subgroup_local_id();
@@ -58,6 +93,10 @@ private:
     SpvId gl_compute_local_idx_{0u};
     uint32_t total_wg_threads_ = 0u;
     SpvId sg_shared_arr_{0u};
+    SpvId sg_shared_arr1_{0u};
+    SpvId sg_active_arr_{0u};
+    SpvId sg_active_arr1_{0u};
+    SpvId wg_min_bb_ring_{0u};
     SpvTypeId t_ptr_wg_u32_{0u};
 };
 

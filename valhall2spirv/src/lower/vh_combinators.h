@@ -19,6 +19,8 @@ public:
 
     virtual SpvId read_gpr32(uint8_t reg) = 0;
     virtual void write_gpr32(uint8_t reg, SpvId val_u32) = 0;
+    virtual void begin_sub_block() noexcept {}
+    virtual void flush_all() {}
     virtual SpvId read_fau32(uint8_t fau_page, uint8_t index) = 0;
     virtual SpvId read_special64(uint8_t fau_page, uint8_t spec_idx) = 0;
 };

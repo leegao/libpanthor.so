@@ -1327,6 +1327,7 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     rs_ci.depthBiasEnable = pass->ds.depth_bias_enable ? VK_TRUE : VK_FALSE;
     rs_ci.depthBiasConstantFactor = pass->ds.depth_bias_constant;
     rs_ci.depthBiasSlopeFactor = pass->ds.depth_bias_slope;
+    rs_ci.depthBiasClamp = pass->ds.depth_bias_clamp;
     rs_ci.lineWidth = 1.0f;
 
     VkSampleMask effective_sample_mask = pass->sample_mask ? pass->sample_mask : 0xFFFFFFFFu;
