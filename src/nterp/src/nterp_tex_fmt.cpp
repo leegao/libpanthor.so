@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 
 namespace nterp {
 
@@ -647,7 +649,7 @@ struct TexDescCacheEntry {
     bool ok = false;
     TexSurfaceInfo info{};
 };
-static thread_local TexDescCacheEntry g_tex_desc_cache[8192];
+static thread_local std::unique_ptr<TexDescCacheEntry[]> g_tex_desc_cache;
 
 static bool read_tex_surface_info_uncached(const vulkend_dispatch_ctx_t *dispatch,
                                            uint32_t tbl, uint32_t idx,
@@ -657,6 +659,11 @@ static bool read_tex_surface_info(const vulkend_dispatch_ctx_t *dispatch,
                                   uint32_t tbl, uint32_t idx,
                                   TexSurfaceInfo *out) noexcept {
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
+    if (!g_tex_desc_cache) {
+        g_tex_desc_cache.reset(new (std::nothrow) TexDescCacheEntry[8192]);
+        if (!g_tex_desc_cache)
+            return read_tex_surface_info_uncached(dispatch, tbl, idx, out);
+    }
     size_t slot = static_cast<size_t>((tbl * 131u + idx + (idx >> 1)) & 8191u);
     TexDescCacheEntry &e = g_tex_desc_cache[slot];
     if (e.epoch == g_desc_cache_epoch && e.mem == dispatch->mem &&
@@ -852,7 +859,7 @@ struct SamplerDescCacheEntry {
     bool ok = false;
     SamplerInfo info{};
 };
-static thread_local SamplerDescCacheEntry g_smp_desc_cache[8192];
+static thread_local std::unique_ptr<SamplerDescCacheEntry[]> g_smp_desc_cache;
 
 static bool read_sampler_info_uncached(const vulkend_dispatch_ctx_t *dispatch,
                                        uint64_t handle, bool wide_indices,
@@ -862,6 +869,11 @@ static bool read_sampler_info(const vulkend_dispatch_ctx_t *dispatch,
                               uint64_t handle, bool wide_indices,
                               SamplerInfo *out) noexcept {
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
+    if (!g_smp_desc_cache) {
+        g_smp_desc_cache.reset(new (std::nothrow) SamplerDescCacheEntry[8192]);
+        if (!g_smp_desc_cache)
+            return read_sampler_info_uncached(dispatch, handle, wide_indices, out);
+    }
     size_t slot = static_cast<size_t>(((handle >> 16) ^ handle ^ (handle >> 1)) & 8191u);
     SamplerDescCacheEntry &e = g_smp_desc_cache[slot];
     if (e.epoch == g_desc_cache_epoch && e.mem == dispatch->mem &&

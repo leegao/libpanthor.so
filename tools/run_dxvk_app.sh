@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run a Windows Direct3D executable through Wine + DXVK over headed PanVK,
+# libpanthor_emu, and vulkend+valhall2spirv backed by Lavapipe (lvp).
+#
+# Usage:
+#   tools/run_dxvk_app.sh [path/to/app.exe] [app args...]
+#
+# Defaults to: ~/Downloads/AIO-Graphics-Test-64bit.exe
+# All key environment variables can be overridden by setting them before calling.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+APP_EXE="${1:-$HOME/Downloads/AIO-Graphics-Test-64bit.exe}"
+if [[ $# -gt 0 ]]; then
+    shift
+fi
+if [[ "${1:-}" == "--" ]]; then
+    shift
+fi
+
+if [[ ! -f "$APP_EXE" ]]; then
+    echo "ERROR: executable not found: $APP_EXE" >&2
+    exit 1
+fi
+APP_EXE="$(realpath "$APP_EXE")"
+
+EMU_SO="${PANTHOR_EMU_SO:-$REPO_ROOT/build/libpanthor_emu.so}"
+if [[ ! -f "$EMU_SO" ]]; then
+    echo "ERROR: libpanthor_emu.so not found: $EMU_SO" >&2
+    exit 1
+fi
+
+ICD_JSON="${VK_ICD_FILENAMES:-$REPO_ROOT/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json}"
+if [[ ! -f "$ICD_JSON" ]]; then
+    echo "ERROR: PanVK ICD JSON not found: $ICD_JSON" >&2
+    exit 1
+fi
+ICD_JSON="$(realpath "$ICD_JSON")"
+
+WINE_BIN="${WINE_BIN:-wine}"
+if ! command -v "$WINE_BIN" >/dev/null 2>&1; then
+    echo "ERROR: wine binary not found: $WINE_BIN" >&2
+    exit 1
+fi
+
+export PANTHOR_EXEC_BACKEND="${PANTHOR_EXEC_BACKEND:-valhall2spirv}"
+export PANTHOR_EXEC_DEBUG="${PANTHOR_EXEC_DEBUG:-1}"
+export VULKEND_HOST_ICD="${VULKEND_HOST_ICD:-/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so}"
+export MALI_EMU_LOG_LEVEL="${MALI_EMU_LOG_LEVEL:-trace}"
+export MALI_EMU_UNWIND_ON_ERROR="${MALI_EMU_UNWIND_ON_ERROR:-1}"
+export PAN_I_WANT_A_BROKEN_VULKAN_DRIVER="${PAN_I_WANT_A_BROKEN_VULKAN_DRIVER:-1}"
+export VK_ICD_FILENAMES="$ICD_JSON"
+export PANTHOR_EMU_FW_DIR="${PANTHOR_EMU_FW_DIR:-$REPO_ROOT/firmware}"
+export LD_PRELOAD="$EMU_SO${LD_PRELOAD:+:$LD_PRELOAD}"
+
+# Wine + DXVK defaults
+export WINEPREFIX="${WINEPREFIX:-$HOME/.wine}"
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d11,d3d10core,d3d10,d3d10_1,d3d9,dxgi=n,b}"
+export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-info}"
+export DXVK_LOG_PATH="${DXVK_LOG_PATH:-$REPO_ROOT/build/dxvk_logs}"
+export DXVK_HUD="${DXVK_HUD:-devinfo,fps}"
+
+if [[ "$DXVK_LOG_PATH" != "none" ]]; then
+    mkdir -p "$DXVK_LOG_PATH"
+fi
+
+echo "[run_dxvk_app] EXE=$APP_EXE" >&2
+echo "[run_dxvk_app] WINE=$WINE_BIN WINEPREFIX=$WINEPREFIX" >&2
+echo "[run_dxvk_app] VK_ICD_FILENAMES=$VK_ICD_FILENAMES" >&2
+echo "[run_dxvk_app] VULKEND_HOST_ICD=$VULKEND_HOST_ICD" >&2
+echo "[run_dxvk_app] PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND" >&2
+echo "[run_dxvk_app] MALI_EMU_LOG_LEVEL=$MALI_EMU_LOG_LEVEL" >&2
+echo "[run_dxvk_app] LD_PRELOAD=$LD_PRELOAD" >&2
+echo "[run_dxvk_app] DXVK_LOG_PATH=$DXVK_LOG_PATH" >&2
+
+# Note: do not preload libpanthor_emu into wineserver if it already exists or if it is started fresh
+# unnecessarily, or let it inherit if needed; run the exe directly via wine.
+exec "$WINE_BIN" "$APP_EXE" "$@"
