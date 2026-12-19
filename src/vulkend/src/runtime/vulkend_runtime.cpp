@@ -1522,14 +1522,61 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
     }
 
     size_t rb_bytes = 0;
+    const size_t raw_ssbo_count = pending_ssbos.size();
+    size_t unique_ssbo_count = 0;
     if (ok) {
-        for (const auto &b : pending_ssbos) {
+        /* Sort & merge/deduplicate overlapping or duplicate RW SSBO writeback slices. */
+        std::vector<BatchedSsbo> dedup;
+        dedup.reserve(pending_ssbos.size());
+        if (pending_ssbos.size() > 1u) {
+            std::sort(pending_ssbos.begin(), pending_ssbos.end(),
+                      [](const BatchedSsbo &a, const BatchedSsbo &b) {
+                          if (a.as_nr != b.as_nr) return a.as_nr < b.as_nr;
+                          if (a.guest_va != b.guest_va) return a.guest_va < b.guest_va;
+                          return a.size_bytes > b.size_bytes;
+                      });
+            for (const auto &b : pending_ssbos) {
+                if (b.size_bytes == 0 || !b.alloc.cpu_ptr) continue;
+                if (!dedup.empty()) {
+                    auto &prev = dedup.back();
+                    const uint64_t prev_end = prev.guest_va + prev.size_bytes;
+                    const uint64_t cur_end = b.guest_va + b.size_bytes;
+                    if (prev.as_nr == b.as_nr && b.guest_va <= prev_end) {
+                        const uint8_t *prev_base = static_cast<const uint8_t *>(prev.alloc.cpu_ptr);
+                        const uint8_t *cur_base = static_cast<const uint8_t *>(b.alloc.cpu_ptr);
+                        if (cur_end <= prev_end) {
+                            /* Completely contained in previous slice. */
+                            continue;
+                        }
+                        if (cur_base == prev_base + (b.guest_va - prev.guest_va)) {
+                            /* Contiguous in both guest VA and host staging buffer -> extend! */
+                            prev.size_bytes = static_cast<size_t>(cur_end - prev.guest_va);
+                            continue;
+                        }
+                        /* Partial overlap with different host ptr -> trim front. */
+                        const size_t skip = static_cast<size_t>(prev_end - b.guest_va);
+                        BatchedSsbo tail = b;
+                        tail.guest_va = prev_end;
+                        tail.size_bytes = static_cast<size_t>(cur_end - prev_end);
+                        tail.alloc.cpu_ptr = const_cast<uint8_t *>(cur_base + skip);
+                        dedup.push_back(tail);
+                        continue;
+                    }
+                }
+                dedup.push_back(b);
+            }
+        } else {
+            dedup = std::move(pending_ssbos);
+        }
+        unique_ssbo_count = dedup.size();
+        for (const auto &b : dedup) {
             rb_bytes += b.size_bytes;
             if (!vulkend_mem_write(mem_, b.as_nr, b.guest_va, b.alloc.cpu_ptr, b.size_bytes).ok) {
                 ok = false;
                 break;
             }
         }
+        pending_ssbos = std::move(dedup);
     }
     if (ok) {
         for (const auto &swb : pending_surface_wbs) {
@@ -1561,8 +1608,8 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
         prof_totals_.readback_ms += rb_ms;
         const char *pe = std::getenv("VULKEND_PROFILE");
         if (pe && pe[0] >= '2') {
-            std::fprintf(stderr, "[vulkend:prof] submit_wait=%.2fms readback=%.2fms rb_bytes=%zu ssbos=%zu surfs=%zu kicks=%u\n",
-                         sub_ms, rb_ms, rb_bytes, pending_ssbos.size(), pending_surface_wbs.size(), batch_kicks);
+            std::fprintf(stderr, "[vulkend:prof] submit_wait=%.2fms readback=%.2fms rb_bytes=%zu ssbos=%zu(raw=%zu) surfs=%zu kicks=%u\n",
+                         sub_ms, rb_ms, rb_bytes, unique_ssbo_count, raw_ssbo_count, pending_surface_wbs.size(), batch_kicks);
         }
     }
 
@@ -1572,6 +1619,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
         vulkend_mem_bda_clear_as(mem_, as_nr);
     }
     release_deferred_objs();
+    ++batch_seq_;
     return ok;
 }
 
@@ -1740,7 +1788,8 @@ bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t
 void VulkanRuntime::stage_indirect_bda_ptrs(uint32_t as_nr, std::vector<BatchedSsbo> *ssbos,
                                             vulkend_stats_t *stats, uint32_t max_hops,
                                             const uint32_t *fau_words, uint32_t fau_count,
-                                            const std::vector<ArenaAllocation> *extra_roots) {
+                                            const std::vector<ArenaAllocation> *extra_roots,
+                                            bool allow_rw) {
     if (!has_bda_ || !ssbos || max_hops == 0u) return;
     constexpr size_t kMaxScanBytesPerBuf = 16384u;
     constexpr uint32_t kMaxDiscoveredPages = 4096u;
@@ -1760,7 +1809,7 @@ void VulkanRuntime::stage_indirect_bda_ptrs(uint32_t as_nr, std::vector<BatchedS
             (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
             return;
         }
-        const bool is_rw = (pi.perm_flags & VULKEND_ACCESS_WRITE) != 0u;
+        const bool is_rw = allow_rw && ((pi.perm_flags & VULKEND_ACCESS_WRITE) != 0u);
         uint32_t run_pages = 1u;
         while (run_pages < kMaxContigRunPages && discovered + run_pages < kMaxDiscoveredPages) {
             const uint64_t next_va = page_va + static_cast<uint64_t>(run_pages) * 4096ULL;
@@ -1769,7 +1818,7 @@ void VulkanRuntime::stage_indirect_bda_ptrs(uint32_t as_nr, std::vector<BatchedS
             vulkend_page_info_t pi2{};
             if (!vulkend_mem_probe_page(mem_, as_nr, next_va, &pi2)) break;
             if ((pi2.perm_flags & VULKEND_ACCESS_READ) == 0u) break;
-            if (((pi2.perm_flags & VULKEND_ACCESS_WRITE) != 0u) != is_rw) break;
+            if (allow_rw && (((pi2.perm_flags & VULKEND_ACCESS_WRITE) != 0u) != is_rw)) break;
             ++run_pages;
         }
         const size_t run_bytes = static_cast<size_t>(run_pages) * 4096u;

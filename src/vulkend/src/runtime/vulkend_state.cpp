@@ -1387,12 +1387,22 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     prof_totals_.resident_tex_hits++;
                     continue;
                 }
+                if (tre && !tre->dirty_on_gpu &&
+                    tre->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                    tre->last_guest_hash != 0u &&
+                    tre->last_verified_batch_seq == batch_seq_) {
+                    bound_tex_views[td.slot] = tre->view;
+                    if (stats) stats->resident_tex_hits++;
+                    prof_totals_.resident_tex_hits++;
+                    continue;
+                }
                 const auto eff_bf = static_cast<vulkend_block_format_t>(tkey.block_format);
                 const uint32_t eff_stride =
                     (eff_bf == VULKEND_BLOCK_AFBC || eff_bf == VULKEND_BLOCK_AFBC_TILED) ? 0u : td.row_stride;
                 const size_t raw_bytes = surface_guest_byte_size(
                     eff_bf, &td.afbc_desc, td.width, td.height, tfmt.bytes_per_block, eff_stride);
                 if (raw_bytes > 0u && raw_bytes <= kMaxResidentSurfaceBytes) {
+                    static thread_local std::vector<uint8_t> s_raw_hash_buf;
                     if (eff_bf == VULKEND_BLOCK_AFBC || eff_bf == VULKEND_BLOCK_AFBC_TILED) {
                         vulkend_afbc_desc_t d = td.afbc_desc;
                         if (d.width == 0) d.width = td.width;
@@ -1415,10 +1425,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                 }
                                 if (min_poff != SIZE_MAX && min_poff > body) src_body = min_poff;
                                 if (total > body) {
-                                    std::vector<uint8_t> pay_buf(total - body);
+                                    if (s_raw_hash_buf.size() < (total - body)) s_raw_hash_buf.resize(total - body);
                                     if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va + src_body,
-                                                         pay_buf.data(), total - body, VULKEND_ACCESS_READ).ok) {
-                                        h ^= fast_hash64(pay_buf.data(), pay_buf.size()) * 0x9e3779b97f4a7c15ULL;
+                                                         s_raw_hash_buf.data(), total - body, VULKEND_ACCESS_READ).ok) {
+                                        h ^= fast_hash64(s_raw_hash_buf.data(), total - body) * 0x9e3779b97f4a7c15ULL;
                                         tex_raw_hash = h ? h : 1ULL;
                                     }
                                 } else {
@@ -1427,16 +1437,17 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                             }
                         }
                     } else {
-                        std::vector<uint8_t> raw_buf(raw_bytes);
+                        if (s_raw_hash_buf.size() < raw_bytes) s_raw_hash_buf.resize(raw_bytes);
                         if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va,
-                                             raw_buf.data(), raw_bytes, VULKEND_ACCESS_READ).ok) {
-                            tex_raw_hash = fast_hash64(raw_buf.data(), raw_bytes);
+                                             s_raw_hash_buf.data(), raw_bytes, VULKEND_ACCESS_READ).ok) {
+                            tex_raw_hash = fast_hash64(s_raw_hash_buf.data(), raw_bytes);
                         }
                     }
                     if (tre && !tre->dirty_on_gpu &&
                         tre->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
                         tre->last_guest_hash != 0u &&
                         tre->last_guest_hash == tex_raw_hash) {
+                        tre->last_verified_batch_seq = batch_seq_;
                         bound_tex_views[td.slot] = tre->view;
                         if (stats) stats->resident_tex_hits++;
                         prof_totals_.resident_tex_hits++;
@@ -1596,6 +1607,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 cache_dst->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 cache_dst->dirty_on_gpu = false;
                 cache_dst->last_guest_hash = tex_raw_hash;
+                cache_dst->last_verified_batch_seq = batch_seq_;
                 bound_tex_views[td.slot] = cache_dst->view;
             } else {
                 bound_tex_views[td.slot] = tex_images[i].view;
@@ -2227,8 +2239,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             for (const auto &tbl : fs_srt_tables) {
                 for (const auto &buf : tbl.buffers) {
                     if (buf.address == 0 || buf.size_bytes == 0 || buf.size_bytes > (16ULL << 20)) continue;
+                    static const bool force_fs_rw = []() {
+                        const char *e = std::getenv("VULKEND_FORCE_FS_BUF_BDA_RW");
+                        return e != nullptr && e[0] == '1';
+                    }();
                     vulkend_page_info_t bpi{};
-                    const bool writable = vulkend_mem_probe_page(mem_, pass->as_nr, buf.address & ~0xFFFULL, &bpi) &&
+                    const bool writable = force_fs_rw &&
+                                          vulkend_mem_probe_page(mem_, pass->as_nr, buf.address & ~0xFFFULL, &bpi) &&
                                           ((bpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u);
                     if (!writable) {
                         (void)stage_bda_pages_ro(pass->as_nr, buf.address, static_cast<size_t>(buf.size_bytes), stats);
@@ -2526,15 +2543,26 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         }
                         return;
                     }
-                    vulkend_page_info_t tpi{};
-                    const bool tex_writable =
-                        vulkend_mem_probe_page(mem_, pass->as_nr, p_va & ~0xFFFULL, &tpi) &&
-                        ((tpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u) &&
-                        p_bytes <= (4ULL << 20);
-                    if (tex_writable) {
-                        (void)stage_bda_pages_rw(pass->as_nr, p_va,
-                                                 static_cast<size_t>(p_bytes),
-                                                 &gfx_indirect_ssbos, stats);
+                    /* Stage sampled texture planes read-only by default to avoid copying multi-MB
+                     * textures back to guest RAM every batch (storage writes trigger BDA perm fault). */
+                    static const bool force_tex_rw = []() {
+                        const char *e = std::getenv("VULKEND_FORCE_TEX_BDA_RW");
+                        return e != nullptr && e[0] == '1';
+                    }();
+                    if (force_tex_rw) {
+                        vulkend_page_info_t tpi{};
+                        const bool tex_writable =
+                            vulkend_mem_probe_page(mem_, pass->as_nr, p_va & ~0xFFFULL, &tpi) &&
+                            ((tpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u) &&
+                            p_bytes <= (4ULL << 20);
+                        if (tex_writable) {
+                            (void)stage_bda_pages_rw(pass->as_nr, p_va,
+                                                     static_cast<size_t>(p_bytes),
+                                                     &gfx_indirect_ssbos, stats);
+                        } else {
+                            (void)stage_bda_pages_ro(pass->as_nr, p_va,
+                                                     static_cast<size_t>(p_bytes), stats);
+                        }
                     } else {
                         (void)stage_bda_pages_ro(pass->as_nr, p_va,
                                                  static_cast<size_t>(p_bytes), stats);
@@ -2618,15 +2646,19 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 add_guest_root(buf.address, buf.size_bytes);
             }
         }
+        static const bool gfx_ind_rw = []() {
+            const char *e = std::getenv("VULKEND_FORCE_INDIRECT_BDA_RW");
+            return e != nullptr && e[0] == '1';
+        }();
         stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 3u,
-                                pass->fs_fau_words, fs_fau_n, &gfx_roots);
+                                pass->fs_fau_words, fs_fau_n, &gfx_roots, gfx_ind_rw);
         if (vs_fau_n >= 2u) {
             stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 3u,
-                                    pass->vs_fau_words, vs_fau_n, nullptr);
+                                    pass->vs_fau_words, vs_fau_n, nullptr, gfx_ind_rw);
         }
         if (vs_vary_fau_n >= 2u) {
             stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 3u,
-                                    pass->vs_vary_fau_words, vs_vary_fau_n, nullptr);
+                                    pass->vs_vary_fau_words, vs_vary_fau_n, nullptr, gfx_ind_rw);
         }
     }
     stage_fau_bda_ptrs(pass->fs_fau_words, fs_fau_n);

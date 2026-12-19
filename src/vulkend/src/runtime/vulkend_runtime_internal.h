@@ -335,6 +335,7 @@ struct ResidentSurfaceEntry {
     vulkend_afbc_desc_t afbc_desc{};
     bool dirty_on_gpu = false;
     uint64_t last_guest_hash = 0;
+    uint64_t last_verified_batch_seq = 0;
     size_t byte_size = 0;
     uint64_t lru_tick = 0;
 };
@@ -535,7 +536,8 @@ private:
     void stage_indirect_bda_ptrs(uint32_t as_nr, std::vector<BatchedSsbo> *ssbos,
                                  vulkend_stats_t *stats, uint32_t max_hops = 3u,
                                  const uint32_t *fau_words = nullptr, uint32_t fau_count = 0u,
-                                 const std::vector<ArenaAllocation> *extra_roots = nullptr);
+                                 const std::vector<ArenaAllocation> *extra_roots = nullptr,
+                                 bool allow_rw = true);
     VkRenderPass get_or_create_render_pass(const VkFormat *color_fmts,
                                            const VkAttachmentLoadOp *color_loads,
                                            const VkAttachmentStoreOp *color_stores,
@@ -631,6 +633,7 @@ private:
     std::unordered_map<HostBufferCacheKey, HostBufferCacheEntry, HostBufferCacheKeyHash> host_buf_cache_;
     size_t host_buf_cache_bytes_ = 0;
     uint64_t cache_lru_clock_ = 1;
+    uint64_t batch_seq_ = 1;
     std::vector<uint8_t> host_buf_scratch_;
     VulkendProfTotals prof_totals_{};
 
