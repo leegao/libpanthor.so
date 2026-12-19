@@ -285,6 +285,11 @@ struct BatchedSsbo {
     uint64_t guest_va = 0;
     size_t size_bytes = 0;
     ArenaAllocation alloc{};
+    /** Optional initial host snapshot (owned by AsyncBatchState::bda_snaps).
+     *  When non-null, flush_batch_locked() writes back only modified 8-byte
+     *  words / trailing bytes so concurrent CPU writes to untouched regions
+     *  are never clobbered. */
+    const uint8_t *snap_ptr = nullptr;
 };
 
 /** Pending fault-feedback header checked when an async batch completes. */
@@ -404,6 +409,7 @@ struct AsyncBatchState {
     uint32_t kick_count = 0;
     uint32_t gfx_pass_count = 0;
     std::vector<BatchedSsbo> ssbos;
+    std::vector<std::unique_ptr<std::vector<uint8_t>>> bda_snaps;
     std::vector<BatchedFaultCheck> fault_checks;
     std::vector<uint32_t> bda_as_nrs;
     std::vector<PooledImageEntry> deferred_images;
