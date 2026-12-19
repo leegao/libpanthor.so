@@ -1948,7 +1948,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             emode = EpilogueMode::BlendExit;
         }
         const uint32_t single_base_va_word =
-            (opts.stage == VhShaderStage::Vertex && opts.idvs_meta_fau_offset_words != 0u)
+            ((opts.stage == VhShaderStage::Vertex || opts.stage == VhShaderStage::Compute) &&
+             opts.idvs_meta_fau_offset_words != 0u)
                 ? (opts.idvs_meta_fau_offset_words + (opts.is_varying_only ? 4u : 2u))
                 : 0u;
         const bool ok = emit_cfg_function_body(

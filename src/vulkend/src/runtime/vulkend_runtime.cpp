@@ -2181,7 +2181,10 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     req.code_hash = job.spd.code_hash;
     req.spd_preload_mask = job.spd.preload_mask;
     std::memcpy(req.workgroup_size, job.wg_size, sizeof(req.workgroup_size));
+    const uint32_t compute_meta_off =
+        (job.spd.binary_va != 0ULL) ? std::max<uint32_t>(job.fau.word_count, 16u) : 0u;
     req.fau_word_count = job.fau.word_count;
+    req.idvs_meta_fau_offset_words = compute_meta_off;
     req.wls_size_bytes = job.tsd.wls_size_bytes;
     req.tls_size_bytes = job.tsd.tls_size_bytes;
     req.max_srt_tables = static_cast<uint32_t>(job.srt_tables.size());
@@ -2235,7 +2238,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     ArenaAllocation wls_alloc{};
     ArenaAllocation tls_alloc{};
     ArenaAllocation bda_radix_alloc{};
-    if (!arena_alloc(std::max<size_t>(job.fau.word_count * 4u, 64u), 64u, &fau_alloc, stats) ||
+    const size_t fau_words_alloc =
+        (compute_meta_off != 0u) ? static_cast<size_t>(compute_meta_off + 4u) : static_cast<size_t>(job.fau.word_count);
+    if (!arena_alloc(std::max<size_t>(fau_words_alloc * 4u, 64u), 64u, &fau_alloc, stats) ||
         !arena_alloc(sizeof(FaultFeedbackHeader), 64u, &fault_alloc, stats) ||
         !arena_alloc(std::max<size_t>(job.tsd.wls_size_bytes, 64u), 64u, &wls_alloc, stats) ||
         !arena_alloc(std::max<size_t>(job.tsd.tls_size_bytes, 64u), 64u, &tls_alloc, stats) ||
@@ -2247,6 +2252,13 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         std::memcpy(fau_alloc.cpu_ptr, job.fau.words, job.fau.word_count * sizeof(uint32_t));
     } else {
         std::memset(fau_alloc.cpu_ptr, 0, fau_alloc.size);
+    }
+    if (compute_meta_off != 0u) {
+        auto *fw = static_cast<uint32_t *>(fau_alloc.cpu_ptr);
+        fw[compute_meta_off + 0u] = 0u;
+        fw[compute_meta_off + 1u] = 0u;
+        fw[compute_meta_off + 2u] = static_cast<uint32_t>(job.spd.binary_va & 0xFFFFFFFFULL);
+        fw[compute_meta_off + 3u] = static_cast<uint32_t>(job.spd.binary_va >> 32);
     }
     std::memset(fault_alloc.cpu_ptr, 0, sizeof(FaultFeedbackHeader));
     std::memset(wls_alloc.cpu_ptr, 0, wls_alloc.size);
@@ -2551,6 +2563,26 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                     return false;
                 }
             }
+        }
+    }
+
+    /* Stage compute shader code + trailing rodata pages for PC-relative (FAU 0xFE/0xFF) constant reads. */
+    if (has_bda_ && job.spd.binary_va != 0ULL) {
+        const uint64_t base_page = job.spd.binary_va & ~0xFFFULL;
+        const size_t min_span = std::max<size_t>(
+            ((job.spd.binary_va - base_page) + job.spd.code.size() + 0xFFFULL) & ~0xFFFULL, 4096u);
+        const size_t max_span = std::min<size_t>(std::max<size_t>(min_span + 4096u, 65536u), 262144u);
+        size_t span = 0u;
+        while (span < max_span) {
+            vulkend_page_info_t cpi{};
+            if (!vulkend_mem_probe_page(mem_, job.as_nr, base_page + span, &cpi) ||
+                (cpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                break;
+            }
+            span += 4096u;
+        }
+        if (span > 0u) {
+            (void)stage_bda_pages_ro(job.as_nr, base_page, span, stats);
         }
     }
 
