@@ -1094,25 +1094,44 @@ struct panthor_vgpu *panthor_vgpu_create(enum panthor_hw_profile profile,
 	vgpu->profile = profile;
 	vgpu->equiv = equiv;
 	vgpu->latest_flush_id = 1;
-	for (uint32_t g = 0; g < 4; g++) for (uint32_t sc = 0; sc < 8; sc++) csffw_emu_state_init(&vgpu->cs_emu[g][sc]);
+	const uint8_t csf_max_regs =
+		(profile == PANTHOR_PROFILE_G720_V12 || profile == PANTHOR_PROFILE_G725_V13)
+			? CSFFW_MAX_REGS_MAX : CSFFW_MAX_REGS_DEFAULT;
+	for (uint32_t g = 0; g < 4; g++) {
+		for (uint32_t sc = 0; sc < 8; sc++) {
+			csffw_emu_state_init(&vgpu->cs_emu[g][sc]);
+			vgpu->cs_emu[g][sc].max_regs = csf_max_regs;
+		}
+	}
 	if (firmware_dir)
 		snprintf(vgpu->firmware_dir, sizeof(vgpu->firmware_dir), "%s", firmware_dir);
 
-	if (profile == PANTHOR_PROFILE_RK3588_G610) {
+	switch (profile) {
+	case PANTHOR_PROFILE_RK3588_G610:
 		/* Arch 10.8, prod_major=7 (Mali-G610 MC4) */
 		vgpu->gpu_id = (10U << 28) | (8U << 24) | (7U << 16);
 		vgpu->shader_present = 0x0FULL;
-		vgpu->l2_present = 0x1ULL;
-		vgpu->tiler_present = 0x1ULL;
-		vgpu->gpu_features = 0;
-	} else {
+		break;
+	case PANTHOR_PROFILE_G720_V12:
+		/* Arch 12.8, prod_major=0 (Mali-G720 MC7) */
+		vgpu->gpu_id = (12U << 28) | (8U << 24) | (0U << 16);
+		vgpu->shader_present = 0x7FULL;
+		break;
+	case PANTHOR_PROFILE_G725_V13:
+		/* Arch 13.8, prod_major=0 (Mali-G725 MC7) */
+		vgpu->gpu_id = (13U << 28) | (8U << 24) | (0U << 16);
+		vgpu->shader_present = 0x7FULL;
+		break;
+	case PANTHOR_PROFILE_HUSKY_G715:
+	default:
 		/* Arch 11.8, prod_major=2 (Mali-G715 MC7, Husky) */
 		vgpu->gpu_id = (11U << 28) | (8U << 24) | (2U << 16);
 		vgpu->shader_present = 0x7FULL;
-		vgpu->l2_present = 0x1ULL;
-		vgpu->tiler_present = 0x1ULL;
-		vgpu->gpu_features = 0;
+		break;
 	}
+	vgpu->l2_present = 0x1ULL;
+	vgpu->tiler_present = 0x1ULL;
+	vgpu->gpu_features = 0;
 
 	vgpu->l2_features = 0x07130206U;       /* 64B line, 4-way, 512KiB L2, 128-bit bus (Audit S-11) */
 	vgpu->tiler_features = 0x00000809U;    /* 512B hierarchy, 8 levels */

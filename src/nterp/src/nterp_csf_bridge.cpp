@@ -712,7 +712,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
         if (gfx_mem) {
             /* Speculative descriptor/shader scans in GFX must not inject spurious MMU faults. */
             int dbg_g = g_debug_log.load(std::memory_order_relaxed);
-            if (info->opcode == 0x06u) { /* RUN_IDVS */
+            if (info->opcode == 0x06u || info->opcode == 0x0Cu) { /* RUN_IDVS / RUN_IDVS2 */
                 bool ok = nterp::nterp_csf_gfx_queue_idvs(st, info, dec, gfx_mem, dbg_g);
                 vulkend_mem_destroy(gfx_mem);
                 if (ok) {
@@ -732,7 +732,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                 g_graphics_skipped.fetch_add(1u, std::memory_order_relaxed);
                 return 0;
             }
-            if (info->opcode == 0x07u) { /* RUN_FRAGMENT */
+            if (info->opcode == 0x07u || info->opcode == 0x0Eu) { /* RUN_FRAGMENT / RUN_FRAGMENT2 */
                 uint64_t fbd_va = info->fbd_va ? info->fbd_va
                                                : ((static_cast<uint64_t>(st->cshwif_regs[41]) << 32) | st->cshwif_regs[40]);
                 const bool prefer_v2s =

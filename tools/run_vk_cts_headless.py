@@ -493,6 +493,12 @@ def main() -> int:
     parser.add_argument("--all-waves", action="store_true", help="Run Wave-1..5 (160) + Wave-6 (16) + Wave-7 (24) + Wave-8 (12) + Wave-9 (12) + Wave-10 (12) = 236 cases.")
     parser.add_argument("--filter", default="", help="Optional substring filter on selected cases.")
     parser.add_argument("--out-json", type=Path, default=None, help="Write full JSON report here.")
+    parser.add_argument(
+        "--known-external",
+        type=str,
+        default=None,
+        help="Path to JSON manifest of known non-emulator/external exclusions (auto-loads tests/ddk_oracle_known_external.json for ddk_r54p3 if present; pass 'none' to disable).",
+    )
     args = parser.parse_args()
 
     repo_root = args.repo_root.resolve()
@@ -543,30 +549,65 @@ def main() -> int:
         for icd in icds
     }
 
+    known_external_by_icd: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    if args.known_external != "none":
+        manifest_path: Optional[Path] = None
+        if args.known_external:
+            manifest_path = Path(args.known_external).resolve()
+        elif "ddk_r54p3" in icds:
+            default_manifest = repo_root / "tests/ddk_oracle_known_external.json"
+            if default_manifest.is_file():
+                manifest_path = default_manifest
+        if manifest_path is not None:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_icd = manifest.get("icd", "ddk_r54p3")
+            known_external_by_icd[manifest_icd] = manifest.get("cases", {})
+
     results: List[Dict[str, Any]] = []
     counts: Dict[str, Dict[str, int]] = {icd: {} for icd in icds}
+    known_ext_counts: Dict[str, Dict[str, int]] = {
+        icd: {"known_external": 0, "emulator_attributed": 0} for icd in icds
+    }
 
     for idx, case_name in enumerate(cases, 1):
         row: Dict[str, Any] = {"case": case_name}
         parts = [f"[{idx:03d}/{len(cases):03d}] {case_name}"]
         for icd in icds:
             res = run_single_case(deqp_bin, case_name, envs[icd], args.timeout)
-            row[icd] = res
             st = res["status"]
+            ext_entry = known_external_by_icd.get(icd, {}).get(case_name)
+            tag = ""
+            if ext_entry and st != "PASS" and st == ext_entry.get("expected_status"):
+                res["known_external"] = True
+                res["known_external_category"] = ext_entry.get("category", "external")
+                known_ext_counts[icd]["known_external"] += 1
+                tag = "[known-external]"
+            elif st not in ("PASS", "NOT_SUPPORTED", "WARNING"):
+                known_ext_counts[icd]["emulator_attributed"] += 1
+            row[icd] = res
             counts[icd][st] = counts[icd].get(st, 0) + 1
-            parts.append(f"{icd}={st}({res['elapsed_s']:.2f}s)")
+            parts.append(f"{icd}={st}{tag}({res['elapsed_s']:.2f}s)")
         print(" | ".join(parts), flush=True)
         results.append(row)
 
     print("\n=== SUMMARY ===")
     for icd in icds:
         summary = ", ".join(f"{k}={v}" for k, v in sorted(counts[icd].items()))
+        if icd in known_external_by_icd:
+            ext_n = known_ext_counts[icd]["known_external"]
+            emu_n = known_ext_counts[icd]["emulator_attributed"]
+            summary += f" | known_external={ext_n}, emulator_attributed={emu_n}"
         print(f"  {icd:10s}: {summary}")
 
     if args.out_json:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        payload: Dict[str, Any] = {"counts": counts, "results": results}
+        if known_external_by_icd:
+            payload["known_external_summary"] = {
+                icd: known_ext_counts[icd] for icd in icds if icd in known_external_by_icd
+            }
         args.out_json.write_text(
-            json.dumps({"counts": counts, "results": results}, indent=2),
+            json.dumps(payload, indent=2),
             encoding="utf-8",
         )
         print(f"Wrote JSON report to {args.out_json}")

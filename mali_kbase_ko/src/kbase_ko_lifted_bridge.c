@@ -108,7 +108,7 @@ void kbase_ko_lifted_unregister_kbdev(struct kbase_device *kbdev)
 	pthread_mutex_unlock(&g_dev_reg_lock);
 }
 
-static struct kbase_ko_lifted_ctx *g_active_event_lctx = NULL;
+static __thread struct kbase_ko_lifted_ctx *g_active_event_lctx = NULL;
 
 static void lifted_kernel_doorbell_hook(void *model)
 {

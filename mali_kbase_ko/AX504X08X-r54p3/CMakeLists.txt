@@ -384,3 +384,11 @@ target_compile_options(test_v41_g6_g7_g8_async_fault_wq PRIVATE
 )
 target_link_libraries(test_v41_g6_g7_g8_async_fault_wq PRIVATE mali_kbase_ko pthread)
 add_test(NAME test_v41_g6_g7_g8_async_fault_wq COMMAND test_v41_g6_g7_g8_async_fault_wq)
+
+add_executable(test_v109_doorbell_hook_tls ${MALI_KBASE_SHARED_DIR}/tests/test_v109_doorbell_hook_tls.c)
+target_include_directories(test_v109_doorbell_hook_tls PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${MALI_KBASE_SHARED_DIR}/include
+)
+target_link_libraries(test_v109_doorbell_hook_tls PRIVATE mali_kbase_ko pthread)
+add_test(NAME test_v109_doorbell_hook_tls COMMAND test_v109_doorbell_hook_tls)

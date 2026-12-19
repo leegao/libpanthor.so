@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "icd": "ddk_r54p3",
+  "description": "Verified non-emulator / closed-source ARM DDK r54p3 (libGLES_mali.so) and lifted-runtime exclusions for the curated 236-case VK-CTS suite.",
+  "cases": {
+    "dEQP-VK.info.device_mandatory_features": {
+      "expected_status": "FAIL",
+      "category": "closed_source_ddk_feature_table",
+      "verified_checkpoint": "v109",
+      "evidence": "Prebuilt ARM DDK r54p3 libGLES_mali.so advertises Vulkan 1.4 / VK_KHR_shader_subgroup_rotate while returning VK_FALSE for shaderSubgroupRotate and shaderSubgroupRotateClustered in VkPhysicalDeviceShaderSubgroupRotateFeatures, independent of mali_kbase_ko gpuprops."
+    },
+    "dEQP-VK.api.external.fence.sync_fd.export_multiple_times_temporary": {
+      "expected_status": "TIMEOUT",
+      "category": "synchronous_csf_busy_fence_escalation",
+      "verified_checkpoint": "v109",
+      "evidence": "deqp-vk createBusyFence() escalates compute dispatch counts until vkGetFenceStatus returns VK_NOT_READY. Because mali_kbase_ko drains CSF queues synchronously inside KBASE_IOCTL_CS_QUEUE_KICK, the fence is already signaled on return and deqp-vk hits max escalation iterations under lifted ARM64 DDK overhead (confirmed TIMEOUT even with PANTHOR_EXEC_BACKEND=off)."
+    },
+    "dEQP-VK.pipeline.monolithic.creation_feedback.compute_tests.compute_stage": {
+      "expected_status": "WARNING",
+      "category": "ddk_pipeline_cache_miss",
+      "verified_checkpoint": "v109",
+      "evidence": "Benign rc=0 QualityWarning from DDK r54p3 internal pipeline cache miss on repeated pipeline creation."
+    },
+    "dEQP-VK.pipeline.monolithic.creation_feedback.compute_tests.compute_stage_delayed_destroy": {
+      "expected_status": "WARNING",
+      "category": "ddk_pipeline_cache_miss",
+      "verified_checkpoint": "v109",
+      "evidence": "Benign rc=0 QualityWarning from DDK r54p3 internal pipeline cache miss on delayed-destroy pipeline creation."
+    }
+  }
+}

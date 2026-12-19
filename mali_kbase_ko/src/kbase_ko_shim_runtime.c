@@ -601,7 +601,7 @@ int kbase_ko_sync_file_ioctl(int fd, unsigned long request, void *arg)
 /* kbase_mmu_hw_configure() is provided by lifted mmu/mali_kbase_mmu_hw_direct.c */
 
 /* kbase_csf_ring_doorbell() is provided by lifted csf/mali_kbase_csf_firmware_no_mali.c */
-static void (*g_kbase_doorbell_hook)(void *model);
+static __thread void (*g_kbase_doorbell_hook)(void *model) = NULL;
 static void (*g_kbase_user_doorbell_hook)(void *kbdev, int doorbell_nr);
 static uint64_t g_kbase_user_doorbell_mmio_count = 0;
 

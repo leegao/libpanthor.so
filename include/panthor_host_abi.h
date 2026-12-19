@@ -51,6 +51,10 @@ enum panthor_hw_profile {
 	PANTHOR_PROFILE_HUSKY_G715 = 0,
 	/* RK3588 Mali-G610 MC4 (Arch 10.8, VA=48, PA=40, 4 shader cores). */
 	PANTHOR_PROFILE_RK3588_G610 = 1,
+	/* Mali-G720 MC7 (Arch 12.8, VA=48, PA=40, 7 shader cores). */
+	PANTHOR_PROFILE_G720_V12 = 2,
+	/* Mali-G725 MC7 (Arch 13.8, VA=48, PA=40, 7 shader cores). */
+	PANTHOR_PROFILE_G725_V13 = 3,
 };
 
 /**

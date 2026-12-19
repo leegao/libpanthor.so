@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -121,9 +122,19 @@ static int emu_ensure_booted_locked(void)
 		g_emu.rec = mali_equiv_recorder_create(trace_path);
 
 	enum panthor_hw_profile prof = PANTHOR_PROFILE_HUSKY_G715;
-	const char *env_prof = getenv("PANTHOR_EMU_PROFILE");
-	if (env_prof && strcmp(env_prof, "g610") == 0)
-		prof = PANTHOR_PROFILE_RK3588_G610;
+	const char *env_arch = getenv("PANTHOR_GPU_ARCH");
+	if (!env_arch || !env_arch[0])
+		env_arch = getenv("PANTHOR_EMU_PROFILE");
+	if (env_arch && env_arch[0]) {
+		if (strcasecmp(env_arch, "g610") == 0 || strcasecmp(env_arch, "v10") == 0)
+			prof = PANTHOR_PROFILE_RK3588_G610;
+		else if (strcasecmp(env_arch, "g715") == 0 || strcasecmp(env_arch, "v11") == 0)
+			prof = PANTHOR_PROFILE_HUSKY_G715;
+		else if (strcasecmp(env_arch, "g720") == 0 || strcasecmp(env_arch, "v12") == 0)
+			prof = PANTHOR_PROFILE_G720_V12;
+		else if (strcasecmp(env_arch, "g725") == 0 || strcasecmp(env_arch, "v13") == 0)
+			prof = PANTHOR_PROFILE_G725_V13;
+	}
 
 	g_emu.vgpu = panthor_vgpu_create(prof, fw_dir,
 					 g_emu.rec ? mali_equiv_recorder_sink(g_emu.rec) : NULL);

@@ -8,6 +8,19 @@
 #include "kbase_stub_config.h"
 #include "generated/csffw_genxml_decode.h"
 
+#ifndef CS_OPCODE_RUN_IDVS2
+#define CS_OPCODE_RUN_IDVS2 12U
+#endif
+#ifndef CS_OPCODE_RUN_FRAGMENT2
+#define CS_OPCODE_RUN_FRAGMENT2 14U
+#endif
+
+static inline const char *csffw_opcode_name_ext(uint32_t opcode) {
+    if (opcode == CS_OPCODE_RUN_IDVS2) return "RUN_IDVS2";
+    if (opcode == CS_OPCODE_RUN_FRAGMENT2) return "RUN_FRAGMENT2";
+    return csffw_opcode_name(opcode);
+}
+
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -180,7 +193,7 @@ void default_valhall_gpu_run_stub(struct csffw_emu_state *st,
     if (csffw_strict_emu_enabled()) {
         fprintf(stderr,
                 "[EMU_FAIL_LOUD] [CSF_STUB_FALLBACK] default_valhall_gpu_run_stub invoked for op=%s(0x%02x) pc=0x%llx\n",
-                csffw_opcode_name(info->opcode), (unsigned)info->opcode,
+                csffw_opcode_name_ext(info->opcode), (unsigned)info->opcode,
                 (unsigned long long)st->cshwif_pc);
         st->fault_code = 73U; /* CS_INVALID_INSTRUCTION / CS_FATAL */
         st->fault_pc = st->cshwif_pc;
@@ -195,9 +208,11 @@ void default_valhall_gpu_run_stub(struct csffw_emu_state *st,
         break;
     case 0x05: /* RUN_TILING */
     case CS_OPCODE_RUN_IDVS:
+    case CS_OPCODE_RUN_IDVS2:
         st->stats.run_tiler_idvs_ops++;
         break;
     case CS_OPCODE_RUN_FRAGMENT:
+    case CS_OPCODE_RUN_FRAGMENT2:
         st->stats.run_fragment_ops++;
         break;
     case CS_OPCODE_RUN_FULLSCREEN:
@@ -214,7 +229,7 @@ void default_valhall_gpu_run_stub(struct csffw_emu_state *st,
         fprintf(stderr,
                 "[csffw_gpu_run_stub] op=%s(0x%02x) wg=(%u,%u,%u) r33=0x%08x "
                 "srdt=0x%llx spd=0x%llx fbd=0x%llx\n",
-                csffw_opcode_name(info->opcode), (unsigned)info->opcode,
+                csffw_opcode_name_ext(info->opcode), (unsigned)info->opcode,
                 info->wg_x, info->wg_y, info->wg_z, info->r33_task_axis_or_cfg,
                 (unsigned long long)info->srdt_va,
                 (unsigned long long)info->spd_va,
@@ -292,7 +307,7 @@ void csffw_emu_dump_state(const struct csffw_emu_state *st, const char *reason) 
         st->fault_code, (unsigned long long)st->fault_pc);
     char rbuf[512];
     int pos = 0;
-    for (uint32_t r = 0; r < st->max_regs && r < 96U; r++) {
+    for (uint32_t r = 0; r < st->max_regs && r < CSFFW_MAX_REGS_MAX; r++) {
         if (st->cshwif_regs[r] == 0) continue;
         int n = snprintf(rbuf + pos, sizeof(rbuf) - (size_t)pos, " r%u=0x%08x", r, st->cshwif_regs[r]);
         if (n <= 0 || (size_t)(pos + n) >= sizeof(rbuf) - 1U) {
@@ -349,20 +364,28 @@ static void csffw_invoke_gpu_run(struct csffw_emu_state *st, uint8_t opcode, uin
     info.wg_x = st->cshwif_regs[37];
     info.wg_y = st->cshwif_regs[38];
     info.wg_z = st->cshwif_regs[39];
-    info.fbd_va = csffw_read_reg64(st, 40U);
+    if (opcode == CS_OPCODE_RUN_FRAGMENT2) {
+        uint32_t base_reg = (uint32_t)((insn >> 48) & 0xFFU);
+        uint32_t fbd_reg = (base_reg + 40U < (uint32_t)(st->max_regs - 1U)) ? (base_reg + 40U) : 40U;
+        info.fbd_va = csffw_read_reg64(st, fbd_reg);
+    } else {
+        info.fbd_va = csffw_read_reg64(st, 40U);
+    }
 
     if (st->gpu_run_hook_fn && st->gpu_run_hook_fn != default_valhall_gpu_run_stub) {
         switch (opcode) {
         case CS_OPCODE_RUN_COMPUTE:          st->stats.run_compute_ops++; break;
         case CS_OPCODE_RUN_COMPUTE_INDIRECT: st->stats.run_compute_indirect_ops++; break;
         case 0x05:
-        case CS_OPCODE_RUN_IDVS:             st->stats.run_tiler_idvs_ops++; break;
-        case CS_OPCODE_RUN_FRAGMENT:         st->stats.run_fragment_ops++; break;
+        case CS_OPCODE_RUN_IDVS:
+        case CS_OPCODE_RUN_IDVS2:            st->stats.run_tiler_idvs_ops++; break;
+        case CS_OPCODE_RUN_FRAGMENT:
+        case CS_OPCODE_RUN_FRAGMENT2:        st->stats.run_fragment_ops++; break;
         case CS_OPCODE_RUN_FULLSCREEN:       st->stats.run_fullscreen_ops++; break;
         default: break;
         }
     }
-    csffw_dump_on_gpu_run(st, opcode, csffw_opcode_name(opcode), insn);
+    csffw_dump_on_gpu_run(st, opcode, csffw_opcode_name_ext(opcode), insn);
     MaliCsfGpuRunHookFn hook = st->gpu_run_hook_fn ? st->gpu_run_hook_fn : default_valhall_gpu_run_stub;
     hook(st, &info, st->gpu_run_hook_user);
 }
@@ -381,7 +404,7 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
         mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_CSF,
             "exec g=%u s=%u pc=0x%llx op=0x%02x (%s) raw=0x%016llx",
             st->dump_group_id, st->dump_slot_id, (unsigned long long)st->cshwif_pc,
-            opcode, csffw_opcode_name((uint8_t)opcode), (unsigned long long)insn);
+            opcode, csffw_opcode_name_ext((uint8_t)opcode), (unsigned long long)insn);
     }
     if (opcode > 128U) return csffw_raise_invalid_insn_fault(st);
 
@@ -524,12 +547,14 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
 
     case 0x05: /* RUN_TILING (v10) */
     case CS_OPCODE_RUN_IDVS:
+    case CS_OPCODE_RUN_IDVS2:
         st->iter_states[CSFFW_TL_ITER_TYPE_TILER] = CSFFW_ITER_ENABLED;
         st->csi_state = CSFFW_CSI_RUNNABLE;
         csffw_invoke_gpu_run(st, (uint8_t)opcode, insn);
         return CSFFW_OP_RET_COMPLETED;
 
     case CS_OPCODE_RUN_FRAGMENT:
+    case CS_OPCODE_RUN_FRAGMENT2:
         st->iter_states[CSFFW_TL_ITER_TYPE_FRAGMENT] = CSFFW_ITER_ENABLED;
         st->csi_state = CSFFW_CSI_RUNNABLE;
         csffw_invoke_gpu_run(st, (uint8_t)opcode, insn);
@@ -912,12 +937,12 @@ static void csffw_emu_run_loop(struct csffw_emu_state *st, size_t max_instructio
                     (unsigned long long)st->stats.nonzero_words,
                     (unsigned long long)st->cshwif_pc,
                     (unsigned long long)w,
-                    csffw_opcode_name(op), (unsigned)op);
+                    csffw_opcode_name_ext(op), (unsigned)op);
         }
 
         if (dump_sess) {
             uint8_t op = (uint8_t)(w >> 56);
-            csffw_dump_record_word(dump_sess, st->cshwif_pc, w, op, csffw_opcode_name(op));
+            csffw_dump_record_word(dump_sess, st->cshwif_pc, w, op, csffw_opcode_name_ext(op));
         }
         enum csffw_opcode_ret rc = lifted_csffw_dispatch_opcode(st, 0U, cmd_lo, cmd_hi);
         executed++;

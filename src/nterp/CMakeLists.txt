@@ -304,6 +304,21 @@ target_include_directories(test_nterp_v64_afbc_depth_clamp PRIVATE
 target_link_libraries(test_nterp_v64_afbc_depth_clamp PRIVATE nterp vulkend panthor_host_runtime pthread ${CMAKE_DL_LIBS})
 add_test(NAME test_nterp_v64_afbc_depth_clamp COMMAND test_nterp_v64_afbc_depth_clamp)
 
+add_executable(test_nterp_v109_oracle_and_v12
+    tests/test_nterp_v109_oracle_and_v12.cpp
+    $<TARGET_OBJECTS:nterp_csf_bridge_obj>
+)
+set_target_properties(test_nterp_v109_oracle_and_v12 PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_include_directories(test_nterp_v109_oracle_and_v12 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/generated"
+    "${CMAKE_SOURCE_DIR}/src/vulkend/include"
+    "${CMAKE_SOURCE_DIR}/src/csf_emu"
+)
+target_link_libraries(test_nterp_v109_oracle_and_v12 PRIVATE nterp vulkend panthor_host_runtime pthread ${CMAKE_DL_LIBS})
+add_test(NAME test_nterp_v109_oracle_and_v12 COMMAND test_nterp_v109_oracle_and_v12)
+
 # WS-5: 4-Oracle CI CTest Labels (Oracle A: soft-float, B: Lavapipe, C: Z3 miter, D: HW corpus + 639 C_exec)
 set_tests_properties(test_nterp_softfloat_alu PROPERTIES LABELS "oracle;oracle_a")
 set_tests_properties(test_vulkend_lockstep_diff PROPERTIES LABELS "oracle;oracle_b")

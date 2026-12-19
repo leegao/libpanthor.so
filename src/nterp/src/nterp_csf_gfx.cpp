@@ -295,6 +295,7 @@ static uint8_t apply_stencil_op(uint32_t op, uint8_t cur, uint8_t ref) noexcept 
 
 struct QueuedGfxDraw {
     bool is_fullscreen = false;
+    bool is_idvs2 = false;
     uint64_t tiler_va = 0;
 
     uint64_t pos_shader_va = 0;
@@ -1201,9 +1202,10 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
         }
     }
 
+    const uint8_t shader_arch = draw.is_idvs2 ? 12u : 11u;
     vulkend_dispatch_ctx_t frag_dctx{};
     frag_dctx.as_nr = as_nr;
-    frag_dctx.gpu_arch = 11u;
+    frag_dctx.gpu_arch = shader_arch;
     frag_dctx.code = draw.frag_code.data();
     frag_dctx.code_bytes = draw.frag_code.size();
     frag_dctx.fau_words = draw.frag_fau;
@@ -1271,18 +1273,18 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
     }
 
     NterpDecodedShader pos_shader{};
-    if (adapter.decode_shader(draw.pos_code.data(), draw.pos_code.size(), 11u, &pos_shader) != 0) {
+    if (adapter.decode_shader(draw.pos_code.data(), draw.pos_code.size(), shader_arch, &pos_shader) != 0) {
         return false;
     }
     NterpDecodedShader vary_shader{};
     bool has_vary = false;
     if (!draw.vary_code.empty()) {
-        has_vary = (adapter.decode_shader(draw.vary_code.data(), draw.vary_code.size(), 11u, &vary_shader) == 0);
+        has_vary = (adapter.decode_shader(draw.vary_code.data(), draw.vary_code.size(), shader_arch, &vary_shader) == 0);
     }
 
     vulkend_dispatch_ctx_t pos_dctx{};
     pos_dctx.as_nr = as_nr;
-    pos_dctx.gpu_arch = 11u;
+    pos_dctx.gpu_arch = shader_arch;
     pos_dctx.code = draw.pos_code.data();
     pos_dctx.code_bytes = draw.pos_code.size();
     pos_dctx.fau_words = draw.pos_fau;
@@ -1348,6 +1350,10 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
             pw.specials.shader_base_va = draw.pos_shader_va;
             pw.specials.thread_local_pointer = draw.pos_tls;
             pw.specials.workgroup_local_pointer = draw.pos_wls;
+            if (draw.is_idvs2) {
+                /* Valhall v12+ FAU_SHADER_OUTPUT bit 0 enables position output in combined VS. */
+                pw.specials.shader_output = 1ULL;
+            }
             if (pos_dctx.fau_words && pos_dctx.fau_word_count > 0) {
                 uint32_t n = std::min<uint32_t>(pos_dctx.fau_word_count, kNterpFauWords);
                 std::memcpy(pw.fau_uniforms, pos_dctx.fau_words, n * sizeof(uint32_t));
@@ -1588,15 +1594,26 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
     draw.is_fullscreen = false;
     draw.tiler_va = tiler_va;
 
-    const bool vary_srt_sel = ((info->insn >> 35) & 1u) != 0;
-    const bool vary_fau_sel = ((info->insn >> 36) & 1u) != 0;
-    const bool vary_tsd_sel = ((info->insn >> 37) & 1u) != 0;
-    const bool frag_srt_sel = ((info->insn >> 38) & 1u) != 0;
-    const bool frag_tsd_sel = ((info->insn >> 39) & 1u) != 0;
+    /* RUN_IDVS2 (0x0C, v12+ 5th-gen Mali) uses a 2-stage register layout:
+     *   Vertex (merged pos+vary): SRT=r0:1, FAU=r8:9,  SPD=r16:17, TSD=r24:25
+     *   Fragment:                 SRT=r2:3, FAU=r10:11, SPD=r18:19, TSD=r26:27
+     *   Depth/Stencil=r52:53, Blend=r54:55, min_z/max_z=r46/r47. */
+    const bool is_idvs2 = (info->opcode == 0x0Cu);
+    draw.is_idvs2 = is_idvs2;
+    const bool vary_srt_sel = !is_idvs2 && (((info->insn >> 35) & 1u) != 0);
+    const bool vary_fau_sel = !is_idvs2 && (((info->insn >> 36) & 1u) != 0);
+    const bool vary_tsd_sel = !is_idvs2 && (((info->insn >> 37) & 1u) != 0);
+    const bool frag_srt_sel = is_idvs2 ? (reg64(st, 2u) != 0ULL) : (((info->insn >> 38) & 1u) != 0);
+    const bool frag_tsd_sel = is_idvs2 ? (reg64(st, 26u) != 0ULL) : (((info->insn >> 39) & 1u) != 0);
 
     draw.pos_shader_va = (dec && dec->shader_va) ? dec->shader_va : read_spd_shader_va(mem, reg64(st, 16u));
-    draw.vary_shader_va = (dec && dec->vary_shader_va) ? dec->vary_shader_va : read_spd_shader_va(mem, reg64(st, 18u));
-    draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, reg64(st, 20u));
+    if (is_idvs2) {
+        draw.vary_shader_va = 0ULL;
+        draw.frag_shader_va = read_spd_shader_va(mem, reg64(st, 18u));
+    } else {
+        draw.vary_shader_va = (dec && dec->vary_shader_va) ? dec->vary_shader_va : read_spd_shader_va(mem, reg64(st, 18u));
+        draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, reg64(st, 20u));
+    }
 
     scan_gfx_shader(mem, draw.pos_shader_va, draw.pos_code);
     if (draw.vary_shader_va != 0) scan_gfx_shader(mem, draw.vary_shader_va, draw.vary_code);
@@ -1604,11 +1621,21 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
 
     { uint64_t raw_psrt = reg64(st, 0u); draw.pos_srt_va = raw_psrt & ~0x3FULL; draw.pos_srt_count = static_cast<uint32_t>(raw_psrt & 0x3Fu); }
     { uint64_t raw_vsrt = reg64(st, vary_srt_sel ? 2u : 0u); draw.vary_srt_va = raw_vsrt & ~0x3FULL; draw.vary_srt_count = static_cast<uint32_t>(raw_vsrt & 0x3Fu); }
-    { uint64_t raw_fsrt = reg64(st, frag_srt_sel ? 4u : 0u); draw.frag_srt_va = raw_fsrt & ~0x3FULL; draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
+    {
+        uint32_t fsrt_reg = is_idvs2 ? (frag_srt_sel ? 2u : 0u) : (frag_srt_sel ? 4u : 0u);
+        uint64_t raw_fsrt = reg64(st, fsrt_reg);
+        draw.frag_srt_va = raw_fsrt & ~0x3FULL;
+        draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu);
+    }
 
     read_fau_words(mem, reg64(st, 8u), draw.pos_fau, &draw.pos_fau_cnt);
-    read_fau_words(mem, reg64(st, vary_fau_sel ? 10u : 8u), draw.vary_fau, &draw.vary_fau_cnt);
-    read_fau_words(mem, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
+    if (is_idvs2) {
+        draw.vary_fau_cnt = 0u;
+        read_fau_words(mem, reg64(st, 10u), draw.frag_fau, &draw.frag_fau_cnt);
+    } else {
+        read_fau_words(mem, reg64(st, vary_fau_sel ? 10u : 8u), draw.vary_fau, &draw.vary_fau_cnt);
+        read_fau_words(mem, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
+    }
     if (!draw.pos_code.empty())
         nterp_fuzz_tap_dump_shader("vertex", 11u, draw.pos_code.data(), draw.pos_code.size(),
                                    draw.pos_fau, draw.pos_fau_cnt);
@@ -1624,7 +1651,7 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
 
     read_tsd_ptrs(mem, reg64(st, 24u), &draw.pos_tls, &draw.pos_wls);
     read_tsd_ptrs(mem, reg64(st, vary_tsd_sel ? 26u : 24u), &draw.vary_tls, &draw.vary_wls);
-    read_tsd_ptrs(mem, reg64(st, frag_tsd_sel ? 28u : 24u), &draw.frag_tls, &draw.frag_wls);
+    read_tsd_ptrs(mem, reg64(st, is_idvs2 ? (frag_tsd_sel ? 26u : 24u) : (frag_tsd_sel ? 28u : 24u)), &draw.frag_tls, &draw.frag_wls);
 
     draw.first_vertex = st->cshwif_regs[32];
     draw.vertex_count = st->cshwif_regs[33];
@@ -1639,9 +1666,15 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
     draw.scissor_min_y = (st->cshwif_regs[42] >> 16) & 0xFFFFu;
     draw.scissor_max_x = st->cshwif_regs[43] & 0xFFFFu;
     draw.scissor_max_y = (st->cshwif_regs[43] >> 16) & 0xFFFFu;
-    draw.min_z = u32_to_f32(st->cshwif_regs[44]);
-    draw.max_z = u32_to_f32(st->cshwif_regs[45]);
-    draw.occlusion_va = reg64(st, 46u) & 0x0000FFFFFFFFFFFFULL;
+    if (is_idvs2) {
+        draw.min_z = u32_to_f32(st->cshwif_regs[46]);
+        draw.max_z = u32_to_f32(st->cshwif_regs[47]);
+        draw.occlusion_va = reg64(st, 48u) & 0x0000FFFFFFFFFFFFULL;
+    } else {
+        draw.min_z = u32_to_f32(st->cshwif_regs[44]);
+        draw.max_z = u32_to_f32(st->cshwif_regs[45]);
+        draw.occlusion_va = reg64(st, 46u) & 0x0000FFFFFFFFFFFFULL;
+    }
     draw.prim_flags = st->cshwif_regs[56];
     draw.dcd_flags0 = st->cshwif_regs[57];
     draw.dcd_flags1 = st->cshwif_regs[58];
@@ -1650,7 +1683,11 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
         if (std::isfinite(ps) && ps > 0.0f && ps <= 256.0f) draw.prim_size = ps;
     }
 
-    parse_blend_and_ds(mem, st, draw);
+    if (is_idvs2) {
+        parse_blend_and_ds_raw(mem, 0u, reg64(st, 54u), reg64(st, 52u), draw);
+    } else {
+        parse_blend_and_ds(mem, st, draw);
+    }
 
     uint32_t flags_ovr = static_cast<uint32_t>(info->insn & 0xFFFFFFFFu);
     if (flags_ovr != 0u) draw.prim_flags |= flags_ovr;
@@ -3347,7 +3384,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         bool pos_saw_st_cvt = false;
         bool pos_saw_idvs_out = false;
         bool vs_uses_attr = false;
-        bool native_gpu_idvs_ok = !d.is_fullscreen;
+        bool native_gpu_idvs_ok = !d.is_fullscreen && !d.is_idvs2;
         const char *native_reject_why = "ok";
         if (const char *ngi = std::getenv("PANTHOR_NATIVE_GPU_IDVS")) {
             if (ngi[0] == '0') {
@@ -3697,17 +3734,18 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 return reject("idvs_limits", d.vertex_count, d.instance_count);
             }
             NterpVulkendAdapter adapter{};
+            const uint8_t prep_arch = d.is_idvs2 ? 12u : 11u;
             NterpDecodedShader pos_shader{};
-            if (adapter.decode_shader(d.pos_code.data(), d.pos_code.size(), 11u, &pos_shader) != 0) {
+            if (adapter.decode_shader(d.pos_code.data(), d.pos_code.size(), prep_arch, &pos_shader) != 0) {
                 return reject("idvs_pos_dec", i);
             }
             NterpDecodedShader vary_shader{};
             bool has_vary = (!d.vary_code.empty() &&
-                             adapter.decode_shader(d.vary_code.data(), d.vary_code.size(), 11u, &vary_shader) == 0);
+                             adapter.decode_shader(d.vary_code.data(), d.vary_code.size(), prep_arch, &vary_shader) == 0);
 
             vulkend_dispatch_ctx_t pos_dctx{};
             pos_dctx.as_nr = as_nr;
-            pos_dctx.gpu_arch = 11u;
+            pos_dctx.gpu_arch = prep_arch;
             pos_dctx.code = d.pos_code.data();
             pos_dctx.code_bytes = d.pos_code.size();
             pos_dctx.fau_words = d.pos_fau;
@@ -3775,6 +3813,9 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 pw.specials.shader_base_va = d.pos_shader_va;
                 pw.specials.thread_local_pointer = d.pos_tls;
                 pw.specials.workgroup_local_pointer = d.pos_wls;
+                if (d.is_idvs2) {
+                    pw.specials.shader_output = 1ULL;
+                }
                 if (pos_dctx.fau_words && pos_dctx.fau_word_count > 0) {
                     std::memcpy(pw.fau_uniforms, pos_dctx.fau_words,
                                 std::min<uint32_t>(pos_dctx.fau_word_count, kNterpFauWords) * sizeof(uint32_t));

@@ -37,6 +37,7 @@ extern "C" {
 #define CSFFW_CSHWIF_MMIO_BASE       0x40034000U
 #define CSFFW_CSHWIF_REGFILE_BASE    0x40038000U
 #define CSFFW_MAX_REGS_DEFAULT       96U
+#define CSFFW_MAX_REGS_MAX           128U
 #define CSFFW_MAX_SCOREBOARDS        16U
 #define CSFFW_MAX_CSG_SLOTS          8U
 #define CSFFW_STREAMS_PER_CSG        8U
@@ -221,7 +222,7 @@ struct csffw_emu_state {
     enum csffw_csg_state csg_state;
     enum csffw_cshwif_state cshwif_state;
     enum csffw_iter_state iter_states[4];
-    uint32_t cshwif_regs[CSFFW_MAX_REGS_DEFAULT];
+    uint32_t cshwif_regs[CSFFW_MAX_REGS_MAX];
     uint64_t cshwif_iter_state64;
     uint64_t cshwif_pc;
     uint64_t cshwif_end_pc;

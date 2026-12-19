@@ -86,6 +86,8 @@ int main(void)
 {
 	CHECK(test_profile(PANTHOR_PROFILE_HUSKY_G715, 11, 0x7FULL, "equiv_trace_g715.jsonl") == 0);
 	CHECK(test_profile(PANTHOR_PROFILE_RK3588_G610, 10, 0x0FULL, "equiv_trace_g610.jsonl") == 0);
+	CHECK(test_profile(PANTHOR_PROFILE_G720_V12, 12, 0x7FULL, "equiv_trace_g720.jsonl") == 0);
+	CHECK(test_profile(PANTHOR_PROFILE_G725_V13, 13, 0x7FULL, "equiv_trace_g725.jsonl") == 0);
 	printf("test_panthor_hw_boot: PASS\n");
 	return 0;
 }
