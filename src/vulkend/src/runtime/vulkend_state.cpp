@@ -247,6 +247,26 @@ static size_t surface_guest_byte_size(vulkend_block_format_t bf,
     return static_cast<size_t>(height) * stride;
 }
 
+static inline uint64_t fast_hash64(const void *data, size_t n) {
+    const auto *p = static_cast<const uint8_t *>(data);
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(n);
+    while (n >= 8u) {
+        uint64_t v;
+        std::memcpy(&v, p, 8u);
+        h ^= v;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        p += 8u;
+        n -= 8u;
+    }
+    while (n > 0u) {
+        h ^= *p++;
+        h *= 0x100000001b3ULL;
+        --n;
+    }
+    return h ? h : 1ULL;
+}
+
 static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
                                          uint32_t as_nr,
                                          uint64_t guest_va,
@@ -1221,13 +1241,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                           vk_.cmd_write_timestamp && vk_.get_query_pool_results);
     const bool dump_enabled = (std::getenv("PANTHOR_DUMP_PASSES") &&
                                std::getenv("PANTHOR_DUMP_PASSES")[0] != '\0');
+    const bool ds_needs_readback =
+        pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+        pass->ds.guest_va != 0 && ds_fmt.is_depth;
     const bool can_batch_gfx =
         allow_async_batch &&
         cfg_.mode == VULKEND_MODE_VULKAN_ONLY &&
         !dump_enabled && !use_legacy_rp && !is_msaa &&
         !want_occ && !want_ts &&
         !pass->indirect_draw &&
-        !pass->ds.enabled &&
+        !ds_needs_readback &&
         !has_input_attachments;
 
     /* Flush any open batch before non-batchable passes or when hitting batch kick cap. */
@@ -1334,12 +1357,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                                  has_a, out_bytes->data(), sw * 4u) == VULKEND_FAULT_NONE;
             };
 
-            /* Fast path (Workstream 3A.2): if this 2D texture is already resident & dirty on
-             * the host GPU from an earlier render pass in this batch, bind it directly with
-             * zero D2H readback / AFBC re-encode / H2D upload round-trip. */
-            if (vt == VK_IMAGE_VIEW_TYPE_2D && mips == 1u && layers == 1u && depth == 1u &&
-                !sw_decode_etc2 && is_identity_swizzle(td.swizzle)) {
-                ResidentSurfaceKey tkey{};
+            /* Fast path (Workstream 3A.2 + read-only texture cache): reuse 2D resident surfaces
+             * directly when dirty on GPU (zero readback/upload), or when clean and the raw guest
+             * bytes hash-match (zero AFBC/Morton CPU decode, staging, or upload). */
+            const bool can_cache_2d_tex =
+                (vt == VK_IMAGE_VIEW_TYPE_2D && mips == 1u && layers == 1u && depth == 1u &&
+                 !sw_decode_etc2 && is_identity_swizzle(td.swizzle) && td.guest_va != 0);
+            uint64_t tex_raw_hash = 0;
+            ResidentSurfaceKey tkey{};
+            ResidentSurfaceEntry *tre = nullptr;
+            if (can_cache_2d_tex) {
                 tkey.as_nr = pass->as_nr;
                 tkey.guest_va = td.guest_va;
                 tkey.width = td.width;
@@ -1347,7 +1374,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 tkey.vk_format = upload_vk_fmt;
                 tkey.block_format = (td.block_format == 0) ? static_cast<uint32_t>(VULKEND_BLOCK_LINEAR) : static_cast<uint32_t>(td.block_format);
                 tkey.samples = VK_SAMPLE_COUNT_1_BIT;
-                ResidentSurfaceEntry *tre = find_resident_surface_locked(tkey);
+                tre = find_resident_surface_locked(tkey);
                 if (tre && tre->dirty_on_gpu) {
                     bound_tex_views[td.slot] = tre->view;
                     if (pass->texture_count == 1u) {
@@ -1360,14 +1387,80 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     prof_totals_.resident_tex_hits++;
                     continue;
                 }
+                const auto eff_bf = static_cast<vulkend_block_format_t>(tkey.block_format);
+                const uint32_t eff_stride =
+                    (eff_bf == VULKEND_BLOCK_AFBC || eff_bf == VULKEND_BLOCK_AFBC_TILED) ? 0u : td.row_stride;
+                const size_t raw_bytes = surface_guest_byte_size(
+                    eff_bf, &td.afbc_desc, td.width, td.height, tfmt.bytes_per_block, eff_stride);
+                if (raw_bytes > 0u && raw_bytes <= kMaxResidentSurfaceBytes) {
+                    if (eff_bf == VULKEND_BLOCK_AFBC || eff_bf == VULKEND_BLOCK_AFBC_TILED) {
+                        vulkend_afbc_desc_t d = td.afbc_desc;
+                        if (d.width == 0) d.width = td.width;
+                        if (d.height == 0) d.height = td.height;
+                        if (d.bpp == 0) d.bpp = tfmt.bytes_per_block;
+                        if (eff_bf == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
+                        size_t hdr = 0, body = 0, total = 0;
+                        if (vulkend_afbc_calc_layout(&d, &hdr, &body, &total) == VULKEND_FAULT_NONE && total > 0u) {
+                            std::vector<uint8_t> hdr_buf(hdr);
+                            if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va, hdr_buf.data(), hdr, VULKEND_ACCESS_READ).ok) {
+                                uint64_t h = fast_hash64(hdr_buf.data(), hdr);
+                                size_t src_body = body;
+                                size_t min_poff = SIZE_MAX;
+                                for (size_t off = 0; off + 4u <= hdr; off += 16u) {
+                                    uint32_t poff = 0;
+                                    std::memcpy(&poff, hdr_buf.data() + off, 4u);
+                                    if (poff >= body && poff != 0xFFFFFFFFu && poff < (64u << 20)) {
+                                        if (poff < min_poff) min_poff = poff;
+                                    }
+                                }
+                                if (min_poff != SIZE_MAX && min_poff > body) src_body = min_poff;
+                                if (total > body) {
+                                    std::vector<uint8_t> pay_buf(total - body);
+                                    if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va + src_body,
+                                                         pay_buf.data(), total - body, VULKEND_ACCESS_READ).ok) {
+                                        h ^= fast_hash64(pay_buf.data(), pay_buf.size()) * 0x9e3779b97f4a7c15ULL;
+                                        tex_raw_hash = h ? h : 1ULL;
+                                    }
+                                } else {
+                                    tex_raw_hash = h;
+                                }
+                            }
+                        }
+                    } else {
+                        std::vector<uint8_t> raw_buf(raw_bytes);
+                        if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va,
+                                             raw_buf.data(), raw_bytes, VULKEND_ACCESS_READ).ok) {
+                            tex_raw_hash = fast_hash64(raw_buf.data(), raw_bytes);
+                        }
+                    }
+                    if (tre && !tre->dirty_on_gpu &&
+                        tre->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                        tre->last_guest_hash != 0u &&
+                        tre->last_guest_hash == tex_raw_hash) {
+                        bound_tex_views[td.slot] = tre->view;
+                        if (stats) stats->resident_tex_hits++;
+                        prof_totals_.resident_tex_hits++;
+                        continue;
+                    }
+                }
             }
 
-            if (!create_owned_image(*this, image_type_for_view(vt), vt,
-                                    upload_vk_fmt, VK_IMAGE_ASPECT_COLOR_BIT,
-                                    VK_SAMPLE_COUNT_1_BIT,
-                                    td.width, td.height, depth, mips, layers,
-                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                    &td.swizzle, &tex_images[i])) {
+            ResidentSurfaceEntry *cache_dst = nullptr;
+            if (can_cache_2d_tex && tex_raw_hash != 0u &&
+                (!tre || (batch_.cmd == VK_NULL_HANDLE && !tre->dirty_on_gpu))) {
+                const uint32_t eff_stride =
+                    (tkey.block_format == static_cast<uint32_t>(VULKEND_BLOCK_AFBC) ||
+                     tkey.block_format == static_cast<uint32_t>(VULKEND_BLOCK_AFBC_TILED))
+                        ? 0u : td.row_stride;
+                cache_dst = tre ? tre : acquire_resident_surface_locked(
+                                            tkey, tfmt.bytes_per_block, eff_stride, td.afbc_desc);
+            }
+            if (!cache_dst && !create_owned_image(*this, image_type_for_view(vt), vt,
+                                                  upload_vk_fmt, VK_IMAGE_ASPECT_COLOR_BIT,
+                                                  VK_SAMPLE_COUNT_1_BIT,
+                                                  td.width, td.height, depth, mips, layers,
+                                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                                  &td.swizzle, &tex_images[i])) {
                 cleanup();
                 return false;
             }
@@ -1485,7 +1578,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
 
             PendingImgUpload up{};
-            up.dst_image = tex_images[i].image;
+            up.dst_image = cache_dst ? cache_dst->image : tex_images[i].image;
             up.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
             up.final_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             up.final_access = VK_ACCESS_SHADER_READ_BIT;
@@ -1499,7 +1592,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             up.regions = std::move(mip_regions);
             uploads.push_back(std::move(up));
 
-            bound_tex_views[td.slot] = tex_images[i].view;
+            if (cache_dst) {
+                cache_dst->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                cache_dst->dirty_on_gpu = false;
+                cache_dst->last_guest_hash = tex_raw_hash;
+                bound_tex_views[td.slot] = cache_dst->view;
+            } else {
+                bound_tex_views[td.slot] = tex_images[i].view;
+            }
         }
     }
 
@@ -3223,6 +3323,25 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 batch_.deferred_images.push_back(pe);
                 ti = OwnedImage{};
             }
+        }
+        if (ds_image.image != VK_NULL_HANDLE) {
+            PooledImageEntry pe{};
+            pe.img_type = ds_image.img_type;
+            pe.view_type = ds_image.view_type;
+            pe.format = ds_image.format;
+            pe.aspect = ds_image.aspect;
+            pe.width = ds_image.width;
+            pe.height = ds_image.height;
+            pe.depth = ds_image.depth;
+            pe.mip_levels = ds_image.mip_levels;
+            pe.array_layers = ds_image.array_layers;
+            pe.samples = ds_image.samples;
+            pe.usage = ds_image.usage;
+            pe.image = ds_image.image;
+            pe.mem = ds_image.mem;
+            pe.view = ds_image.view;
+            batch_.deferred_images.push_back(pe);
+            ds_image = OwnedImage{};
         }
         for (VkSampler samp : samplers_to_destroy) {
             if (samp != VK_NULL_HANDLE) batch_.deferred_samplers.push_back(samp);
