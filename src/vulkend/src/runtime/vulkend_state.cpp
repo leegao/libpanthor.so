@@ -1758,6 +1758,47 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
 
+    /* Preload Depth attachment from guest memory when load_op == LOAD so drivers with
+     * HiZ metadata (e.g. RADV) never sample discarded/uninitialized depth after
+     * transitioning from VK_IMAGE_LAYOUT_UNDEFINED. */
+    bool ds_preloaded = false;
+    if (pass->ds.enabled && !is_msaa && ds_fmt.is_depth &&
+        pass->ds.depth_load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+        pass->ds.guest_va != 0) {
+        uint32_t ds_preload_bpp = 0u;
+        if (ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT ||
+            ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+            ds_preload_bpp = 4u;
+        } else if (ds_fmt.vk_format == VK_FORMAT_D16_UNORM) {
+            ds_preload_bpp = 2u;
+        }
+        if (ds_preload_bpp > 0u) {
+            std::vector<uint8_t> linear_ds;
+            if (read_guest_surface_to_linear(mem_, pass->as_nr, pass->ds.guest_va,
+                                             pass->ds.block_format, &pass->ds.afbc_desc,
+                                             pass->width, pass->height,
+                                             ds_preload_bpp, pass->ds.row_stride,
+                                             &linear_ds, fault_cb, fault_user)) {
+                ArenaAllocation stg{};
+                if (arena_alloc(linear_ds.size(), 64u, &stg, stats)) {
+                    std::memcpy(stg.cpu_ptr, linear_ds.data(), linear_ds.size());
+                    PendingImgUpload up{};
+                    up.dst_image = ds_image.image;
+                    up.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+                    up.final_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                    up.final_access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    up.final_stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+                    up.staging = stg;
+                    up.width = pass->width;
+                    up.height = pass->height;
+                    uploads.push_back(up);
+                    ds_preloaded = true;
+                }
+            }
+        }
+    }
+
     /* Upload independent Vertex & Fragment FAU (up to 256 words each, or 516 words for native IDVS) + Fault Feedback SSBO. */
     ArenaAllocation vs_fau_alloc{}, fs_fau_alloc{}, fault_fb_alloc{};
     uint32_t vs_fau_n = std::min<uint32_t>(pass->vs_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
@@ -2946,13 +2987,23 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
     if (pass->ds.enabled) {
-        emit_image_barrier(vk_, cmd, ds_image.image, ds_aspect, 1, 1,
-                           VK_IMAGE_LAYOUT_UNDEFINED,
-                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                           0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+        if (!ds_preloaded) {
+            emit_image_barrier(vk_, cmd, ds_image.image, ds_aspect, 1, 1,
+                               VK_IMAGE_LAYOUT_UNDEFINED,
+                               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                               0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+        } else if (ds_fmt.is_stencil) {
+            emit_image_barrier(vk_, cmd, ds_image.image, VK_IMAGE_ASPECT_STENCIL_BIT, 1, 1,
+                               VK_IMAGE_LAYOUT_UNDEFINED,
+                               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                               0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+        }
     }
     if (ds_needs_msaa_resolve && ds_resolve_image.image != VK_NULL_HANDLE) {
         emit_image_barrier(vk_, cmd, ds_resolve_image.image, ds_aspect, 1, 1,
@@ -2988,7 +3039,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     if (pass->ds.enabled) {
         depth_att.imageView = ds_image.view;
         depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        depth_att.loadOp = pass->ds.depth_load_op;
+        depth_att.loadOp = (pass->ds.depth_load_op == VK_ATTACHMENT_LOAD_OP_LOAD && !ds_preloaded)
+                               ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                               : pass->ds.depth_load_op;
         depth_att.storeOp = pass->ds.depth_store_op;
         depth_att.clearValue.depthStencil.depth = pass->ds.clear_depth;
         depth_att.clearValue.depthStencil.stencil = pass->ds.clear_stencil;
@@ -3002,7 +3055,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
         stencil_att.imageView = ds_image.view;
         stencil_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        stencil_att.loadOp = pass->ds.stencil_load_op;
+        stencil_att.loadOp = (pass->ds.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+                                 ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                 : pass->ds.stencil_load_op;
         stencil_att.storeOp = pass->ds.stencil_store_op;
         stencil_att.clearValue.depthStencil.depth = pass->ds.clear_depth;
         stencil_att.clearValue.depthStencil.stencil = pass->ds.clear_stencil;
