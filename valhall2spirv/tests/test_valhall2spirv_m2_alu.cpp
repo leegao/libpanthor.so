@@ -580,7 +580,7 @@ bool v2f16_bits_match(uint32_t a, uint32_t b) {
 // Test 1: All 8 Semantic Corner-Case Guards on Lavapipe
 // ---------------------------------------------------------------------------
 void test_eight_corner_case_guards(LavapipeComputeRunner &vk) {
-    // Guard 1: Shift count >= bit-width saturation (0 for logical, sign-fill for arithmetic)
+    // Guard 1: 32-bit Valhall SHIFT_BITWISE_I32 wraps shift amount modulo 32 (low 5 bits)
     {
         const uint64_t w_lsl = encode_spec("LSHIFT", "i32", 11u);
         const uint64_t w_lsr = encode_spec("RSHIFT", "i32", 11u);
@@ -590,17 +590,24 @@ void test_eight_corner_case_guards(LavapipeComputeRunner &vk) {
         CHECK(v2s::build_alu_probe_module(w_lsr, 11u, spv_lsr));
         CHECK(v2s::build_alu_probe_module(w_asr, 11u, spv_asr));
 
-        // r1=0x80000001, r2=32 (out of bounds for 32-bit shift)
+        // r1=0x80000001, r2=32 -> shift by 32 & 31 = 0
         std::vector<uint32_t> in(12u, 0u);
         in[1] = 0x80000001u;
         in[2] = 32u;
-        CHECK(vk.run_compute(spv_lsl, in, 2u)[0] == 0u);
-        CHECK(vk.run_compute(spv_lsr, in, 2u)[0] == 0u);
-        CHECK(vk.run_compute(spv_asr, in, 2u)[0] == 0xFFFFFFFFu);
+        CHECK(vk.run_compute(spv_lsl, in, 2u)[0] == 0x80000001u);
+        CHECK(vk.run_compute(spv_lsr, in, 2u)[0] == 0x80000001u);
+        CHECK(vk.run_compute(spv_asr, in, 2u)[0] == 0x80000001u);
 
+        // r1=0x7FFFFFFF, r2=63 -> arithmetic shift by 63 & 31 = 31
         in[1] = 0x7FFFFFFFu;
         in[2] = 63u;
         CHECK(vk.run_compute(spv_asr, in, 2u)[0] == 0x00000000u);
+        // r1=0x80000001, r2=33 -> shift by 33 & 31 = 1
+        in[1] = 0x80000001u;
+        in[2] = 33u;
+        CHECK(vk.run_compute(spv_lsl, in, 2u)[0] == 0x00000002u);
+        CHECK(vk.run_compute(spv_lsr, in, 2u)[0] == 0x40000000u);
+        CHECK(vk.run_compute(spv_asr, in, 2u)[0] == 0xC0000000u);
     }
 
     // Guard 2: Float-to-int NaN -> 0 & out-of-range saturation at exact float boundary 2147483520.0f / 4294967040.0f

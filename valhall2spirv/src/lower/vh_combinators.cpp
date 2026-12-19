@@ -495,33 +495,19 @@ SpvId VhLowerCtx::apply_v2f16_mod(SpvId raw_u32, uint8_t swz, bool do_abs, bool 
 }
 
 SpvId VhLowerCtx::emit_shift_sat_lsl32(SpvId val_u32, SpvId amt_u32) {
-    const SpvId c32 = mod_.const_u32(32u);
-    const SpvId c31 = mod_.const_u32(31u);
-    const SpvId c0 = mod_.const_u32(0u);
-    const SpvId oob = mod_.emit_u_greater_than_equal(t_bool_, amt_u32, c32);
-    const SpvId safe_amt = mod_.emit_bitwise_and(t_u32_, amt_u32, c31);
-    const SpvId shifted = mod_.emit_shift_left_logical(t_u32_, val_u32, safe_amt);
-    return mod_.emit_select(t_u32_, oob, c0, shifted);
+    /* On Mali Valhall, 32-bit SHIFT_BITWISE_I32 wraps the shift amount modulo 32 (low 5 bits). */
+    const SpvId safe_amt = mod_.emit_bitwise_and(t_u32_, amt_u32, mod_.const_u32(31u));
+    return mod_.emit_shift_left_logical(t_u32_, val_u32, safe_amt);
 }
 
 SpvId VhLowerCtx::emit_shift_sat_lsr32(SpvId val_u32, SpvId amt_u32) {
-    const SpvId c32 = mod_.const_u32(32u);
-    const SpvId c31 = mod_.const_u32(31u);
-    const SpvId c0 = mod_.const_u32(0u);
-    const SpvId oob = mod_.emit_u_greater_than_equal(t_bool_, amt_u32, c32);
-    const SpvId safe_amt = mod_.emit_bitwise_and(t_u32_, amt_u32, c31);
-    const SpvId shifted = mod_.emit_shift_right_logical(t_u32_, val_u32, safe_amt);
-    return mod_.emit_select(t_u32_, oob, c0, shifted);
+    const SpvId safe_amt = mod_.emit_bitwise_and(t_u32_, amt_u32, mod_.const_u32(31u));
+    return mod_.emit_shift_right_logical(t_u32_, val_u32, safe_amt);
 }
 
 SpvId VhLowerCtx::emit_shift_sat_asr32(SpvId val_u32, SpvId amt_u32) {
-    const SpvId c32 = mod_.const_u32(32u);
-    const SpvId c31 = mod_.const_u32(31u);
-    const SpvId oob = mod_.emit_u_greater_than_equal(t_bool_, amt_u32, c32);
-    const SpvId safe_amt = mod_.emit_bitwise_and(t_u32_, amt_u32, c31);
-    const SpvId shifted = mod_.emit_shift_right_arithmetic(t_u32_, val_u32, safe_amt);
-    const SpvId sign_fill = mod_.emit_shift_right_arithmetic(t_u32_, val_u32, c31);
-    return mod_.emit_select(t_u32_, oob, sign_fill, shifted);
+    const SpvId safe_amt = mod_.emit_bitwise_and(t_u32_, amt_u32, mod_.const_u32(31u));
+    return mod_.emit_shift_right_arithmetic(t_u32_, val_u32, safe_amt);
 }
 
 SpvId VhLowerCtx::emit_f32_to_s32_sat(SpvId f32_bits_u32) {

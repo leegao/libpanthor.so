@@ -779,7 +779,7 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         case NTERP_EOP_LSHIFT_AND:
         case NTERP_EOP_LSHIFT_XOR: {
             uint32_t shv = is_v4 ? alu_lshift_v4i8(s0, s1, false)
-                                 : (is_v2 ? alu_lshift_v2i16(s0, s1, false) : alu_lshift_i32(s0, s1 & 0xFFu, false));
+                                 : (is_v2 ? alu_lshift_v2i16(s0, s1, false) : alu_lshift_i32(s0, s1 & 0xFFu, true));
             if (rule.op == NTERP_EOP_LSHIFT_AND) res = shv & c2;
             else if (rule.op == NTERP_EOP_LSHIFT_XOR) res = shv ^ c2;
             else res = shv | c2;
@@ -792,8 +792,8 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         case NTERP_EOP_RSHIFT_XOR: {
             uint32_t shv = is_v4 ? alu_rshift_v4i8(s0, s1, false)
                                  : (is_v2 ? alu_rshift_v2i16(s0, s1, false)
-                                          : (is_signed ? alu_arshift_i32(s0, s1 & 0xFFu, false)
-                                                       : alu_rshift_i32(s0, s1 & 0xFFu, false)));
+                                          : (is_signed ? alu_arshift_i32(s0, s1 & 0xFFu, true)
+                                                       : alu_rshift_i32(s0, s1 & 0xFFu, true)));
             if (rule.op == NTERP_EOP_RSHIFT_AND) res = shv & c2;
             else if (rule.op == NTERP_EOP_RSHIFT_XOR) res = shv ^ c2;
             else if (rule.op == NTERP_EOP_RSHIFT_OR) res = shv | c2;
@@ -806,7 +806,7 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         case NTERP_EOP_ARSHIFT_AND:
         case NTERP_EOP_ARSHIFT_XOR: {
             uint32_t shv = is_v4 ? alu_arshift_v4i8(s0, s1, false)
-                                 : (is_v2 ? alu_arshift_v2i16(s0, s1, false) : alu_arshift_i32(s0, s1 & 0xFFu, false));
+                                 : (is_v2 ? alu_arshift_v2i16(s0, s1, false) : alu_arshift_i32(s0, s1 & 0xFFu, true));
             if (rule.op == NTERP_EOP_ARSHIFT_AND) res = shv & c2;
             else if (rule.op == NTERP_EOP_ARSHIFT_XOR) res = shv ^ c2;
             else if (rule.op == NTERP_EOP_ARSHIFT_OR) res = shv | c2;
