@@ -1938,14 +1938,82 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
     float z_clear = u32_to_f32(fbp[13]);
     uint64_t rt_base_va = base_va + 128ULL + (has_zs_ext ? 64ULL : 0ULL);
 
-    const size_t npix = static_cast<size_t>(fb.width) * fb.height;
-    fb.depth.assign(npix, z_clear);
-    fb.stencil.assign(npix, s_clear);
-
     bool z_write_en = ((fbp[12] >> 18) & 1u) != 0;
     bool z_preload_en = ((fbp[12] >> 19) & 1u) != 0;
     bool s_write_en = ((fbp[12] >> 8) & 1u) != 0;
     bool s_preload_en = ((fbp[12] >> 9) & 1u) != 0;
+
+    /* Fast path: clear-only / no-op fragment pass with no draws, no frame shaders,
+     * and no depth/stencil writes. Avoids allocating multi-MB HostFb arrays (and
+     * pixel-by-pixel preload/pack loops) for disabled RTs and uniform linear clears. */
+    const uint64_t fast_frame_dcds_va = ((static_cast<uint64_t>(fbp[7]) << 32) | fbp[6]) & 0x0000FFFFFFFFFFFFULL;
+    const uint32_t fast_pre0 = fbp[0] & 7u;
+    const uint32_t fast_pre1 = (fbp[0] >> 3) & 7u;
+    const uint32_t fast_post = (fbp[0] >> 6) & 7u;
+    const bool fast_no_shaders =
+        draws.empty() &&
+        (fast_frame_dcds_va == 0u || (fast_pre0 == 0u && fast_pre1 == 0u && fast_post == 0u));
+    if (fast_no_shaders && (!has_zs_ext || (!z_write_en && !s_write_en))) {
+        bool all_fast = true;
+        RtDescInfo fast_rts[8] = {};
+        for (uint32_t rt = 0; rt < fb.rt_count; ++rt) {
+            uint32_t rtd[16] = {};
+            if (!vulkend_mem_read(mem, as_nr, rt_base_va + rt * 64ULL, rtd, sizeof(rtd), VULKEND_ACCESS_READ).ok) {
+                continue;
+            }
+            RtDescInfo &ri = fast_rts[rt];
+            ri.valid = true;
+            ri.int_fmt = (rtd[0] >> 26) & 0x3Fu;
+            ri.write_en = (rtd[1] & 1u) != 0;
+            ri.wb_fmt = (rtd[1] >> 3) & 0x1Fu;
+            ri.blk_fmt = (rtd[1] >> 8) & 0xFu;
+            ri.wb_msaa = (rtd[1] >> 12) & 3u;
+            ri.srgb = ((rtd[1] >> 14) & 1u) != 0;
+            ri.swizzle = (rtd[1] >> 16) & 0xFFFu;
+            ri.clean_write = ((rtd[1] >> 31) & 1u) != 0;
+            ri.dst_va = (static_cast<uint64_t>(rtd[9]) << 32) | rtd[8];
+            ri.bpp = color_format_bpp(ri.wb_fmt);
+            const uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
+            ri.row_stride = raw_rstride ? raw_rstride : (fb.width * ri.bpp);
+            const bool int_is_float = (ri.int_fmt >= 16u && ri.int_fmt <= 20u);
+            ri.is_raw = !int_is_float && (ri.int_fmt == 0u || ri.int_fmt >= 32u || ri.wb_fmt <= 7u);
+            for (int k = 0; k < 4; ++k) ri.clr[k] = rtd[12 + k];
+            ri.clear_rgba = decode_rtd_clear_rgba(ri.int_fmt, ri.clr);
+
+            if (!ri.write_en || ri.dst_va == 0u) continue;
+            if (!ri.clean_write) continue; /* Load-only with no draws is a no-op. */
+            if (ri.blk_fmt != 2u || ri.bpp == 0u || ri.bpp > 16u) {
+                all_fast = false;
+                break;
+            }
+        }
+        if (all_fast) {
+            const uint32_t span_w = fb.max_x - fb.min_x + 1u;
+            std::vector<uint8_t> row_buf;
+            for (uint32_t rt = 0; rt < fb.rt_count; ++rt) {
+                const RtDescInfo &ri = fast_rts[rt];
+                if (!ri.valid || !ri.write_en || ri.dst_va == 0u || !ri.clean_write) continue;
+                uint8_t px[16] = {};
+                pack_rgba_to_wb(ri.clear_rgba, ri.clr, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
+                const size_t row_bytes = static_cast<size_t>(span_w) * ri.bpp;
+                row_buf.resize(row_bytes);
+                for (uint32_t x = 0; x < span_w; ++x) {
+                    std::memcpy(row_buf.data() + static_cast<size_t>(x) * ri.bpp, px, ri.bpp);
+                }
+                for (uint32_t y = fb.min_y; y <= fb.max_y; ++y) {
+                    uint64_t va = ri.dst_va + static_cast<uint64_t>(y) * ri.row_stride +
+                                  static_cast<uint64_t>(fb.min_x) * ri.bpp;
+                    vulkend_mem_write(mem, as_nr, va, row_buf.data(), row_bytes);
+                }
+            }
+            return true;
+        }
+    }
+
+    const size_t npix = static_cast<size_t>(fb.width) * fb.height;
+    fb.depth.assign(npix, z_clear);
+    fb.stencil.assign(npix, s_clear);
+
     uint32_t zs_fmt = 0u, zs_blk_fmt = 0u, zs_row_stride = 0u, zs_afbc_body_off = 0u;
     uint64_t zs_va = 0u;
     if (has_zs_ext) {
