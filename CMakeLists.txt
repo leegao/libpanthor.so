@@ -321,3 +321,8 @@ option(PANTHOR_BUILD_FUZZER "Build self-contained differential fuzzer under tool
 if(PANTHOR_BUILD_FUZZER)
     add_subdirectory(tools/fuzzer)
 endif()
+
+add_test(NAME test_panthor_run
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_panthor_run.py
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)

@@ -1,0 +1,95 @@
+name: PR Gate (Build, CTest, 7 Audits & Strict Dual-ICD VK-CTS)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pr-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      VK_ICD_FILENAMES: '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json'
+      VULKEND_HOST_ICD: '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json'
+      PANTHOR_EXEC_BACKEND: 'valhall2spirv'
+      PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK: '0'
+      PANTHOR_STRICT_EMU: '1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build, Z3, Lavapipe, and Vulkan validation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build python3 python3-z3 mesa-vulkan-drivers \
+            libvulkan-dev vulkan-tools vulkan-validationlayers
+
+      - name: Provision prebuilt archives if present
+        run: |
+          if [ -d predownloaded ]; then
+            python3 tools/setup_prebuilts.py
+          else
+            echo "predownloaded/ not present; running unit/audit gates only."
+          fi
+
+      - name: Configure and build libpanthor (Release)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j$(nproc)
+
+      - name: Run full CTest suite
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 180 -j$(nproc)
+
+      - name: Run all 7 static, formal, preload, kernel, and Gate-7 audits
+        run: |
+          if [ -d predownloaded ]; then
+            python3 -m tools.audit_upstream_kernel_sources
+          fi
+          python3 tools/gen_nterp_spec.py --check
+          python3 tools/verify/gen_nterp_z3.py --check
+          python3 tools/audit_valhall_isa_coverage.py
+          python3 tools/verify/run_nterp_z3_miter.py
+          python3 tools/gen_csf_descriptors.py --check
+          if [ -f build/libpanthor_emu.so ] && [ -f build/mali_kbase_ko/libmali_kbase_emu.so ]; then
+            python3 tools/audit_preload_parity.py
+          fi
+          # Gate 7: zero valhall2spirv deps or raw GPU-VA casts in src/vulkend/
+          ! grep -rnE "^[[:space:]]*(#include|target_link_libraries|add_subdirectory|find_package).*valhall2spirv" src/vulkend/CMakeLists.txt src/vulkend/src/ src/vulkend/include/
+          ! grep -rnE "reinterpret_cast<[^>]+>\s*\(\s*(gpu_va|va|guest_va)" src/vulkend/src/
+
+      - name: Run 236-case dual-ICD strict VK-CTS
+        run: |
+          if [ ! -f build/libpanthor_emu.so ] || \
+             [ ! -f third_party/prebuilts/vkcts/external/vulkancts/modules/vulkan/deqp-vk ]; then
+            echo "Prebuilt deqp-vk or guest ICDs not present; skipping VK-CTS."
+            exit 0
+          fi
+          mkdir -p pr_gate_out
+          python3 tools/run_vk_cts_headless.py \
+            --icd panvk --all-waves --timeout 60 \
+            --out-json pr_gate_out/vk_cts_panvk.json
+          if [ -f build/mali_kbase_ko/libmali_kbase_emu.so ] && \
+             [ -d third_party/prebuilts/ddk_r54p3_vulkan_icd ]; then
+            python3 tools/run_vk_cts_headless.py \
+              --icd ddk_r54p3 --all-waves --timeout 60 \
+              --out-json pr_gate_out/vk_cts_ddk.json
+          fi
+
+      - name: Upload PR gate artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: panthor-pr-gate-logs
+          path: pr_gate_out/
+          if-no-files-found: ignore
+          retention-days: 7

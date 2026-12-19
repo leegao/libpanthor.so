@@ -320,6 +320,15 @@ WAVE10_CASES: List[str] = [
 ]
 
 
+def _prepend_sanitizer_preload(existing_preload: str, emu_so: Path) -> str:
+    """Preserve any ASan runtime already in LD_PRELOAD ahead of the emulator shim."""
+    asan_entries = [
+        tok for tok in existing_preload.replace(":", " ").split()
+        if "asan" in Path(tok).name.lower()
+    ]
+    return ":".join([*asan_entries, str(emu_so)])
+
+
 def build_icd_env(
     icd: str,
     repo_root: Path,
@@ -339,7 +348,7 @@ def build_icd_env(
         env["VK_ICD_FILENAMES"] = str(panfrost_icd)
         env["PAN_I_WANT_A_BROKEN_VULKAN_DRIVER"] = "1"
         env["PANTHOR_EMU_FW_DIR"] = str(repo_root / "firmware")
-        env["LD_PRELOAD"] = str(build_dir / "libpanthor_emu.so")
+        env["LD_PRELOAD"] = _prepend_sanitizer_preload(env.get("LD_PRELOAD", ""), build_dir / "libpanthor_emu.so")
         env.pop("MALI_VULKAN_ICD_AUTO_BOOTSTRAP", None)
         env.pop("MALI_VULKAN_ICD_DDK_SO", None)
     elif icd == "ddk_r54p3":
@@ -357,7 +366,7 @@ def build_icd_env(
         if env.get("LD_LIBRARY_PATH"):
             ld_lib = f"{ld_lib}:{env['LD_LIBRARY_PATH']}"
         env["LD_LIBRARY_PATH"] = ld_lib
-        env["LD_PRELOAD"] = str(build_dir / "mali_kbase_ko/libmali_kbase_emu.so")
+        env["LD_PRELOAD"] = _prepend_sanitizer_preload(env.get("LD_PRELOAD", ""), build_dir / "mali_kbase_ko/libmali_kbase_emu.so")
     else:
         raise ValueError(f"Unknown ICD: {icd}")
     return env

@@ -1,4 +1,4 @@
-name: VK-CTS Dual-ICD & PanVK Discovery Sweep (Nightly / On-Demand)
+name: VK-CTS 10,000+ Nightly Conformance & Real-App Smoke Gate
 
 on:
   schedule:
@@ -11,15 +11,15 @@ on:
         required: false
         default: true
       run_discovery:
-        description: 'Run stratified PanVK discovery sweep'
+        description: 'Run stratified PanVK conformance sweep'
         type: boolean
         required: false
         default: true
       per_subsystem:
-        description: 'Cases sampled per PanVK subsystem (16 subsystems total; 140 = 2,240 cases)'
+        description: 'Cases sampled per PanVK subsystem (16 subsystems; 650 = 10,400 cases)'
         type: string
         required: false
-        default: '140'
+        default: '650'
       workers:
         description: 'Parallel deqp-vk worker count for discovery sweep'
         type: string
@@ -30,14 +30,24 @@ on:
         type: string
         required: false
         default: '90'
+      retry_flakes:
+        description: 'Individual retry count for non-passing cases'
+        type: string
+        required: false
+        default: '1'
+      max_triage:
+        description: 'Max deterministic failures to auto-triage with tools/triage_failure.py'
+        type: string
+        required: false
+        default: '10'
 
 permissions:
   contents: read
 
 jobs:
-  vk-cts-strict-and-discovery:
+  vk-cts-nightly-conformance:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 300
     env:
       # VK_ICD_FILENAMES and VULKEND_HOST_ICD are detected below (Mesa renamed lvp_icd.x86_64.json -> lvp_icd.json)
       PANTHOR_EXEC_BACKEND: 'valhall2spirv'
@@ -47,12 +57,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build, Z3, and Lavapipe dependencies
+      - name: Install build, Z3, Lavapipe, Validation Layers, and Zink smoke dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang cmake ninja-build python3 python3-z3 mesa-vulkan-drivers \
-            libvulkan-dev vulkan-tools
+            libvulkan-dev vulkan-tools vulkan-validationlayers \
+            libgl1-mesa-dri mesa-utils xvfb
 
       - name: Detect Lavapipe ICD path
         run: |
@@ -171,7 +182,7 @@ jobs:
               | tee vk_cts_nightly_out/vk_cts_all_waves_ddk.log
           fi
 
-      - name: Run stratified PanVK discovery sweep
+      - name: Run 10,000+ stratified PanVK conformance sweep with flake tracking & auto-triage
         if: ${{ inputs.run_discovery != false }}
         run: |
           if [ ! -f build/libpanthor_emu.so ] || \
@@ -180,24 +191,46 @@ jobs:
             exit 0
           fi
           mkdir -p vk_cts_nightly_out
-          PER_SUB="${{ inputs.per_subsystem || '140' }}"
+          PER_SUB="${{ inputs.per_subsystem || '650' }}"
           WORKERS="${{ inputs.workers || '4' }}"
           BATCH_TO="${{ inputs.batch_timeout || '90' }}"
+          RETRIES="${{ inputs.retry_flakes || '1' }}"
+          MAX_TRIAGE="${{ inputs.max_triage || '10' }}"
           python3 tools/run_vk_cts_discovery.py \
             --per-subsystem "${PER_SUB}" \
             --batch-size 20 \
             --workers "${WORKERS}" \
             --batch-timeout "${BATCH_TO}" \
+            --retry-flakes "${RETRIES}" \
+            --triage-on-fail vk_cts_nightly_out/triage \
+            --max-triage "${MAX_TRIAGE}" \
+            --max-crashes 0 \
             --host-icd "$VULKEND_HOST_ICD" \
             --out-json vk_cts_nightly_out/discovery_sweep.json \
             --out-md vk_cts_nightly_out/discovery_sweep.md \
             | tee vk_cts_nightly_out/discovery_sweep.log
 
+      - name: Run Real-App Smoke Gate (vkcube + VK_LAYER_KHRONOS_validation + Zink)
+        run: |
+          if [ ! -f build/libpanthor_emu.so ] || \
+             [ ! -f third_party/prebuilts/vulkan_panfrost/headless/panfrost_devenv_icd.x86_64.json ]; then
+            echo "Guest PanVK ICD not present; skipping real-app smoke gate."
+            exit 0
+          fi
+          mkdir -p vk_cts_nightly_out
+          VKCUBE_BIN="$(command -v vkcube || true)"
+          ARGS=(--host lvp --translation-workload auto --out-json vk_cts_nightly_out/real_app_smoke.json)
+          if [ -n "${VKCUBE_BIN}" ]; then
+            ARGS+=(--vkcube-bin "${VKCUBE_BIN}" --validation)
+          fi
+          python3 tools/run_real_app_smoke.py "${ARGS[@]}" \
+            | tee vk_cts_nightly_out/real_app_smoke.log
+
       - name: Publish summary to GitHub Step Summary
         if: always()
         run: |
           {
-            echo "## VK-CTS Nightly / Discovery Run Summary"
+            echo "## VK-CTS Nightly Conformance & Real-App Smoke Summary"
             if [ -f vk_cts_nightly_out/vk_cts_all_waves_panvk.log ]; then
               echo "### Curated 236-Case PanVK Strict VK-CTS"
               tail -n 10 vk_cts_nightly_out/vk_cts_all_waves_panvk.log
@@ -206,13 +239,17 @@ jobs:
               echo "### Curated 236-Case ARM DDK r54p3 Strict VK-CTS"
               tail -n 10 vk_cts_nightly_out/vk_cts_all_waves_ddk.log
             fi
+            if [ -f vk_cts_nightly_out/real_app_smoke.log ]; then
+              echo "### Real-App & Validation Layer Smoke"
+              cat vk_cts_nightly_out/real_app_smoke.log
+            fi
             if [ -f vk_cts_nightly_out/discovery_sweep.md ]; then
               echo ""
               cat vk_cts_nightly_out/discovery_sweep.md
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload VK-CTS and discovery triage artifacts
+      - name: Upload VK-CTS, triage bundles, and real-app smoke artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:

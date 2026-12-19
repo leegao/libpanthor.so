@@ -1,0 +1,95 @@
+name: Sanitizer Nightly Gate (ASan + UBSan)
+
+on:
+  schedule:
+    - cron: '0 11 * * *'
+  workflow_dispatch:
+    inputs:
+      run_cts:
+        description: 'Run 236-case PanVK VK-CTS under ASan + UBSan'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  asan-ubsan-nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      VK_ICD_FILENAMES: '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json'
+      VULKEND_HOST_ICD: '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json'
+      PANTHOR_EXEC_BACKEND: 'valhall2spirv'
+      PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK: '0'
+      PANTHOR_STRICT_EMU: '1'
+      ASAN_OPTIONS: 'detect_leaks=1:halt_on_error=1:abort_on_error=0:print_stacktrace=1'
+      UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build, Z3, and Lavapipe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build python3 python3-z3 mesa-vulkan-drivers \
+            libvulkan-dev vulkan-tools
+
+      - name: Provision prebuilt archives if present
+        run: |
+          if [ -d predownloaded ]; then
+            python3 tools/setup_prebuilts.py
+          else
+            echo "predownloaded/ not present; running CTest sanitizer gate only."
+          fi
+
+      - name: Configure and build libpanthor (ASan + UBSan)
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan -j$(nproc)
+
+      - name: Run full CTest suite under ASan + UBSan
+        run: |
+          mkdir -p sanitizer_nightly_out
+          ctest --test-dir build-asan --output-on-failure --timeout 240 -j$(nproc) \
+            | tee sanitizer_nightly_out/ctest_asan_ubsan.log
+
+      - name: Run 236-case PanVK VK-CTS under ASan + UBSan
+        if: ${{ inputs.run_cts != false }}
+        run: |
+          if [ ! -f build-asan/libpanthor_emu.so ] || \
+             [ ! -f third_party/prebuilts/vkcts/external/vulkancts/modules/vulkan/deqp-vk ]; then
+            echo "Prebuilt deqp-vk or PanVK ICD not present; skipping CTS under ASan."
+            exit 0
+          fi
+          mkdir -p sanitizer_nightly_out
+          ASAN_LIB="$(clang -print-file-name=libclang_rt.asan-x86_64.so 2>/dev/null || true)"
+          # Preload libasan ahead of libpanthor_emu.so when launching uninstrumented deqp-vk.
+          if [ -f "${ASAN_LIB}" ]; then
+            export LD_PRELOAD="${ASAN_LIB}:${PWD}/build-asan/libpanthor_emu.so"
+          fi
+          # Disable leak detection for third-party Mesa/deqp-vk process teardown noise while keeping
+          # strict ASan/UBSan memory-safety checks active on every emulator call.
+          ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=0:print_stacktrace=1" \
+          python3 tools/run_vk_cts_headless.py \
+            --icd panvk --all-waves --timeout 120 \
+            --build-dir build-asan \
+            --out-json sanitizer_nightly_out/vk_cts_panvk_asan.json \
+            | tee sanitizer_nightly_out/vk_cts_panvk_asan.log
+
+      - name: Upload sanitizer logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: panthor-sanitizer-nightly
+          path: sanitizer_nightly_out/
+          retention-days: 14
