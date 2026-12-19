@@ -443,16 +443,20 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
         if (addr_reg >= (uint32_t)(st->max_regs - 1U))
             return csffw_raise_invalid_insn_fault(st);
         uint64_t base_va = (uint64_t)((int64_t)csffw_read_reg64(st, addr_reg) + (int64_t)off);
+        /* CSF LOAD_MULTIPLE packs memory words consecutively for each set bit in mask
+         * (ARM LDM semantics), not sparsely at base_va + i * 4. */
+        uint32_t word_idx = 0U;
         for (uint32_t i = 0; i < 16U; i++) {
             if (!(mask & (1U << i))) continue;
             if (base_reg + i >= st->max_regs)
                 return csffw_raise_invalid_insn_fault(st);
-            const void *hp = csffw_translate_va(st, base_va + (uint64_t)i * 4ULL, 4U);
+            const void *hp = csffw_translate_va(st, base_va + (uint64_t)word_idx * 4ULL, 4U);
             if (!hp)
                 return csffw_raise_invalid_insn_fault(st);
             uint32_t val = 0;
             memcpy(&val, hp, sizeof(val));
             st->cshwif_regs[base_reg + i] = val;
+            word_idx++;
         }
         return CSFFW_OP_RET_COMPLETED;
     }
@@ -465,15 +469,18 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
         if (addr_reg >= (uint32_t)(st->max_regs - 1U))
             return csffw_raise_invalid_insn_fault(st);
         uint64_t base_va = (uint64_t)((int64_t)csffw_read_reg64(st, addr_reg) + (int64_t)off);
+        /* Symmetric with LOAD_MULTIPLE: store consecutive 32-bit words for each set bit. */
+        uint32_t word_idx = 0U;
         for (uint32_t i = 0; i < 16U; i++) {
             if (!(mask & (1U << i))) continue;
             if (base_reg + i >= st->max_regs)
                 return csffw_raise_invalid_insn_fault(st);
-            void *hp = csffw_translate_va(st, base_va + (uint64_t)i * 4ULL, 4U);
+            void *hp = csffw_translate_va(st, base_va + (uint64_t)word_idx * 4ULL, 4U);
             if (!hp)
                 return csffw_raise_invalid_insn_fault(st);
             uint32_t val = st->cshwif_regs[base_reg + i];
             memcpy(hp, &val, sizeof(val));
+            word_idx++;
         }
         return CSFFW_OP_RET_COMPLETED;
     }

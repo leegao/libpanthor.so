@@ -1703,21 +1703,50 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
     QueuedGfxDraw draw{};
     draw.is_fullscreen = true;
     draw.tiler_va = tiler_va;
-    draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, reg64(st, 20u));
-    scan_gfx_shader(mem, draw.frag_shader_va, draw.frag_code);
-    { uint64_t raw_fsrt = reg64(st, 4u); if ((raw_fsrt & ~0x3FULL) == 0) raw_fsrt = reg64(st, 0u); draw.frag_srt_va = raw_fsrt & ~0x3FULL; draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
-    read_fau_words(mem, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
-    read_tsd_ptrs(mem, reg64(st, 28u) ? reg64(st, 28u) : reg64(st, 24u), &draw.frag_tls, &draw.frag_wls);
+    const uint32_t as_nr = 0u;
+
+    /* CS RUN_FULLSCREEN (0x08) encodes the 64-bit DCD pointer register in bits [47:40].
+     * When that DCD is valid, extract fragment SPD, SRT, FAU, TSD, blend, and depth/stencil
+     * state directly from the 128-byte DCD (matching Valhall hardware and FBD pre/post DCDs). */
+    const uint32_t dcd_reg = static_cast<uint32_t>((info->insn >> 40) & 0xFFu);
+    const uint64_t dcd_va = (dcd_reg + 1u < st->max_regs)
+        ? (reg64(st, dcd_reg) & 0x0000FFFFFFFFFFFFULL) : 0ULL;
+    uint32_t dcd[32] = {};
+    const bool have_dcd = (dcd_va != 0ULL) &&
+        vulkend_mem_read(mem, as_nr, dcd_va, dcd, sizeof(dcd), VULKEND_ACCESS_READ).ok;
+
+    if (have_dcd) {
+        const uint64_t spd_va = ((static_cast<uint64_t>(dcd[27]) << 32) | dcd[26]) & 0x0000FFFFFFFFFFFFULL;
+        draw.frag_shader_va = (dec && dec->frag_shader_va)
+            ? dec->frag_shader_va
+            : (spd_va ? read_spd_shader_va(mem, spd_va) : read_spd_shader_va(mem, reg64(st, 20u)));
+        scan_gfx_shader(mem, draw.frag_shader_va, draw.frag_code);
+        const uint64_t raw_fsrt = ((static_cast<uint64_t>(dcd[25]) << 32) | dcd[24]) & 0x0000FFFFFFFFFFFFULL;
+        draw.frag_srt_va = raw_fsrt & ~0x3FULL;
+        draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu);
+        const uint64_t raw_fau = (static_cast<uint64_t>(dcd[31]) << 32) | dcd[30];
+        read_fau_words(mem, raw_fau, draw.frag_fau, &draw.frag_fau_cnt);
+        const uint64_t tsd_va = ((static_cast<uint64_t>(dcd[29]) << 32) | dcd[28]) & 0x0000FFFFFFFFFFFFULL;
+        read_tsd_ptrs(mem, tsd_va, &draw.frag_tls, &draw.frag_wls);
+        draw.dcd_flags0 = dcd[0];
+        draw.dcd_flags1 = dcd[1];
+        const uint64_t raw_blend = (static_cast<uint64_t>(dcd[13]) << 32) | dcd[12];
+        const uint64_t ds_va = (static_cast<uint64_t>(dcd[11]) << 32) | dcd[10];
+        parse_blend_and_ds_raw(mem, as_nr, raw_blend, ds_va, draw);
+    } else {
+        draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, reg64(st, 20u));
+        scan_gfx_shader(mem, draw.frag_shader_va, draw.frag_code);
+        { uint64_t raw_fsrt = reg64(st, 4u); if ((raw_fsrt & ~0x3FULL) == 0) raw_fsrt = reg64(st, 0u); draw.frag_srt_va = raw_fsrt & ~0x3FULL; draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
+        read_fau_words(mem, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
+        read_tsd_ptrs(mem, reg64(st, 28u) ? reg64(st, 28u) : reg64(st, 24u), &draw.frag_tls, &draw.frag_wls);
+        draw.dcd_flags0 = st->cshwif_regs[57];
+        draw.dcd_flags1 = st->cshwif_regs[58];
+    }
 
     draw.scissor_min_x = st->cshwif_regs[42] & 0xFFFFu;
     draw.scissor_min_y = (st->cshwif_regs[42] >> 16) & 0xFFFFu;
     draw.scissor_max_x = st->cshwif_regs[43] & 0xFFFFu;
     draw.scissor_max_y = (st->cshwif_regs[43] >> 16) & 0xFFFFu;
-    draw.dcd_flags0 = st->cshwif_regs[57];
-    draw.dcd_flags1 = st->cshwif_regs[58];
-    /* RUN_FULLSCREEN does not use r50:r51 (Blend) or r52:r53 (Depth/Stencil);
-       those registers may hold stale pointers from prior dispatches. Default to
-       opaque color write with depth/stencil disabled. */
 
     if (debug_log >= 2) {
         std::fprintf(stderr, "[nterp_csf_gfx] QUEUE_FULLSCREEN tiler=0x%llx frag=0x%llx(%zu) box=(%u..%u,%u..%u)\n",

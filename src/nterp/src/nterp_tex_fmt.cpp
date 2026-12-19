@@ -1215,6 +1215,15 @@ bool exec_tex_op(NterpWarpState &warp,
                             float inv_p = 1.0f / raw_c[ncoords - 1u];
                             for (uint32_t c = 0; c + 1u < ncoords; ++c) raw_c[c] *= inv_p;
                         }
+                    } else if (gfx_ctx && gfx_ctx->quad && (!gfx_ctx->vary_buf || gfx_ctx->vary_stride == 0u) && l < 4u) {
+                        /* RUN_FULLSCREEN (no varying buffer): hardware supplies pixel-center
+                         * fragment coordinates (px + 0.5, py + 0.5, depth, 1.0) to VAR_TEX_SINGLE. */
+                        const uint32_t px = gfx_ctx->quad->quad_x + (l & 1u);
+                        const uint32_t py = gfx_ctx->quad->quad_y + ((l >> 1) & 1u);
+                        raw_c[0] = static_cast<float>(px) + 0.5f;
+                        raw_c[1] = static_cast<float>(py) + 0.5f;
+                        raw_c[2] = gfx_ctx->quad->depth[l];
+                        raw_c[3] = 1.0f;
                     }
                 } else {
                     raw_c[0] = bits_to_f32(warp.gpr[l][sr_in]);

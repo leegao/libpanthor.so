@@ -22,6 +22,7 @@ void ukshim_phys_free_pages(void *va, size_t nr_pages);
 #include <signal.h>
 #include <ucontext.h>
 #include <execinfo.h>
+#include <sys/syscall.h>
 
 static uint64_t g_kbase_doorbell_count = 0;
 
@@ -1599,11 +1600,40 @@ static void kbase_ko_sigsegv_handler(int sig, siginfo_t *si, void *ucontext)
 		if (getenv("KBASE_EMU_DEBUG_FAULT")) {
 			struct vm_area_struct *fv = vma_lookup(current ? current->mm : NULL,
 							       (unsigned long)(uintptr_t)si->si_addr);
-			fprintf(stderr, "[kbase_fault] unhandled SIGSEGV addr=%p write=%d rc=%d vma=%p pgoff=0x%lx flags=0x%lx ops=%p fault=%p\n",
+			void *rip = NULL;
+#if defined(__x86_64__)
+			if (ucontext) {
+				const ucontext_t *uc = (const ucontext_t *)ucontext;
+#ifdef REG_RIP
+				rip = (void *)(uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+#else
+				rip = (void *)(uintptr_t)uc->uc_mcontext.gregs[16];
+#endif
+			}
+#endif
+			fprintf(stderr, "[kbase_fault] unhandled SIGSEGV tid=%ld rip=%p addr=%p write=%d rc=%d vma=%p pgoff=0x%lx flags=0x%lx ops=%p fault=%p\n",
+				(long)syscall(SYS_gettid), rip,
 				si->si_addr, is_write ? 1 : 0, rc, (void *)fv,
 				fv ? fv->vm_pgoff : 0UL, fv ? fv->vm_flags : 0UL,
 				fv ? (const void *)fv->vm_ops : NULL,
 				(fv && fv->vm_ops) ? (const void *)fv->vm_ops->fault : NULL);
+			if (rip)
+				backtrace_symbols_fd(&rip, 1, 2);
+#if defined(__x86_64__)
+			if (ucontext && (uintptr_t)rip < 0x10000UL) {
+				const ucontext_t *uc = (const ucontext_t *)ucontext;
+#ifdef REG_RSP
+				uintptr_t rsp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+#else
+				uintptr_t rsp = (uintptr_t)uc->uc_mcontext.gregs[15];
+#endif
+				void *stack_addrs[8];
+				for (int si_i = 0; si_i < 8; si_i++)
+					stack_addrs[si_i] = ((void **)rsp)[si_i];
+				fprintf(stderr, "[kbase_fault] rsp=%p top-of-stack symbols:\n", (void *)rsp);
+				backtrace_symbols_fd(stack_addrs, 8, 2);
+			}
+#endif
 			void *bt[16];
 			int nbt = backtrace(bt, 16);
 			backtrace_symbols_fd(bt, nbt, 2);
