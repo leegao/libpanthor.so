@@ -7,6 +7,7 @@
 #include "vulkend_csf_internal.h"
 
 #include <cstdint>
+#include <cstring>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -661,11 +662,40 @@ bool write_linear_to_guest_surface(struct vulkend_mem *mem,
 
 inline uint64_t fnv1a_bytes_64(const void *data, size_t len) {
     const auto *p = static_cast<const uint8_t *>(data);
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(len);
+    uint64_t h1 = 0xbf58476d1ce4e5b9ULL ^ (static_cast<uint64_t>(len) << 1);
+    uint64_t h2 = 0x94d049bb133111ebULL ^ (static_cast<uint64_t>(len) >> 1);
+    uint64_t h3 = 0xd6e8feb86659fd93ULL + static_cast<uint64_t>(len);
+    while (len >= 32u) {
+        uint64_t v0, v1, v2, v3;
+        std::memcpy(&v0, p + 0u, 8u);
+        std::memcpy(&v1, p + 8u, 8u);
+        std::memcpy(&v2, p + 16u, 8u);
+        std::memcpy(&v3, p + 24u, 8u);
+        h0 = (h0 ^ v0) * 0xbf58476d1ce4e5b9ULL;
+        h1 = (h1 ^ v1) * 0x94d049bb133111ebULL;
+        h2 = (h2 ^ v2) * 0xd6e8feb86659fd93ULL;
+        h3 = (h3 ^ v3) * 0x9e3779b97f4a7c15ULL;
+        p += 32u;
+        len -= 32u;
     }
+    uint64_t h = (h0 ^ (h1 >> 17)) + (h2 ^ (h3 << 13));
+    while (len >= 8u) {
+        uint64_t v;
+        std::memcpy(&v, p, 8u);
+        h = (h ^ v) * 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        p += 8u;
+        len -= 8u;
+    }
+    while (len > 0u) {
+        h ^= *p++;
+        h *= 1099511628211ULL;
+        --len;
+    }
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
     return h ? h : 1ULL;
 }
 

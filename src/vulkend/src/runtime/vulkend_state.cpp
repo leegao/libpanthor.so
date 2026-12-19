@@ -248,22 +248,61 @@ static size_t surface_guest_byte_size(vulkend_block_format_t bf,
 }
 
 static inline uint64_t fast_hash64(const void *data, size_t n) {
-    const auto *p = static_cast<const uint8_t *>(data);
-    uint64_t h = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(n);
-    while (n >= 8u) {
-        uint64_t v;
-        std::memcpy(&v, p, 8u);
-        h ^= v;
-        h *= 0xbf58476d1ce4e5b9ULL;
-        h ^= h >> 27;
-        p += 8u;
-        n -= 8u;
+    return fnv1a_bytes_64(data, n);
+}
+
+static inline uint64_t fast_hash64_guest(struct vulkend_mem *mem, uint32_t as_nr,
+                                         uint64_t guest_va, size_t len, bool *out_ok) {
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(len);
+    uint64_t h1 = 0xbf58476d1ce4e5b9ULL ^ (static_cast<uint64_t>(len) << 1);
+    uint64_t h2 = 0x94d049bb133111ebULL ^ (static_cast<uint64_t>(len) >> 1);
+    uint64_t h3 = 0xd6e8feb86659fd93ULL + static_cast<uint64_t>(len);
+    size_t remaining = len;
+    uint64_t va = guest_va;
+    while (remaining > 0u) {
+        const size_t page_off = static_cast<size_t>(va & 0xFFFULL);
+        const size_t chunk = std::min(remaining, 4096u - page_off);
+        vulkend_page_info_t pi{};
+        if (!vulkend_mem_probe_page(mem, as_nr, va & ~0xFFFULL, &pi) ||
+            !pi.host_ptr || (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+            if (out_ok) *out_ok = false;
+            return 0u;
+        }
+        const auto *p = static_cast<const uint8_t *>(pi.host_ptr) + page_off;
+        size_t n = chunk;
+        while (n >= 32u) {
+            uint64_t v0, v1, v2, v3;
+            std::memcpy(&v0, p + 0u, 8u);
+            std::memcpy(&v1, p + 8u, 8u);
+            std::memcpy(&v2, p + 16u, 8u);
+            std::memcpy(&v3, p + 24u, 8u);
+            h0 = (h0 ^ v0) * 0xbf58476d1ce4e5b9ULL;
+            h1 = (h1 ^ v1) * 0x94d049bb133111ebULL;
+            h2 = (h2 ^ v2) * 0xd6e8feb86659fd93ULL;
+            h3 = (h3 ^ v3) * 0x9e3779b97f4a7c15ULL;
+            p += 32u;
+            n -= 32u;
+        }
+        while (n >= 8u) {
+            uint64_t v;
+            std::memcpy(&v, p, 8u);
+            h0 = (h0 ^ v) * 0xbf58476d1ce4e5b9ULL;
+            p += 8u;
+            n -= 8u;
+        }
+        while (n > 0u) {
+            h0 ^= *p++;
+            h0 *= 1099511628211ULL;
+            --n;
+        }
+        va += chunk;
+        remaining -= chunk;
     }
-    while (n > 0u) {
-        h ^= *p++;
-        h *= 0x100000001b3ULL;
-        --n;
-    }
+    uint64_t h = (h0 ^ (h1 >> 17)) + (h2 ^ (h3 << 13));
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    if (out_ok) *out_ok = true;
     return h ? h : 1ULL;
 }
 
@@ -281,16 +320,26 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
                                          void *fault_user) {
     const uint32_t tight_stride = width * bpp;
     const size_t tight_bytes = static_cast<size_t>(height) * tight_stride;
-    out_linear->assign(tight_bytes, 0);
 
     size_t guest_bytes = surface_guest_byte_size(bf, afbc, width, height, bpp, linear_stride);
     if (guest_bytes == 0) {
+        out_linear->assign(tight_bytes, 0);
         vulkend::gpu::raise_fault(mem, fault_cb, fault_user,
                                   VULKEND_FAULT_DATA_INVALID, VULKEND_FAULT_ACCESS_READ,
                                   as_nr, 0, guest_va, 0, 0,
                                   "invalid guest surface layout");
         return false;
     }
+
+    if (bf == VULKEND_BLOCK_LINEAR) {
+        const uint32_t src_stride = linear_stride ? linear_stride : tight_stride;
+        if (src_stride == tight_stride && guest_bytes == tight_bytes) {
+            out_linear->resize(tight_bytes);
+            return vulkend_mem_read(mem, as_nr, guest_va, out_linear->data(),
+                                    tight_bytes, VULKEND_ACCESS_READ).ok;
+        }
+    }
+    out_linear->resize(tight_bytes);
 
     if (bf == VULKEND_BLOCK_AFBC || bf == VULKEND_BLOCK_AFBC_TILED) {
         vulkend_afbc_desc_t d = *afbc;
@@ -348,16 +397,17 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
         return true;
     }
 
-    std::vector<uint8_t> raw(guest_bytes, 0);
-    vulkend_mem_status_t st = vulkend_mem_read(mem, as_nr, guest_va, raw.data(),
-                                               raw.size(), VULKEND_ACCESS_READ);
+    static thread_local std::vector<uint8_t> s_raw;
+    if (s_raw.size() < guest_bytes) s_raw.resize(guest_bytes);
+    vulkend_mem_status_t st = vulkend_mem_read(mem, as_nr, guest_va, s_raw.data(),
+                                               guest_bytes, VULKEND_ACCESS_READ);
     if (!st.ok) {
         return false;
     }
 
     if (bf == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
         vulkend_fault_kind_t fk = vulkend_morton_detile(
-            raw.data(), raw.size(), out_linear->data(), out_linear->size(),
+            s_raw.data(), guest_bytes, out_linear->data(), out_linear->size(),
             width, height, bpp, tight_stride);
         if (fk != VULKEND_FAULT_NONE) {
             vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
@@ -371,11 +421,11 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
     /* Linear */
     uint32_t src_stride = linear_stride ? linear_stride : tight_stride;
     if (src_stride == tight_stride) {
-        std::memcpy(out_linear->data(), raw.data(), tight_bytes);
+        std::memcpy(out_linear->data(), s_raw.data(), tight_bytes);
     } else {
         for (uint32_t y = 0; y < height; ++y) {
             std::memcpy(out_linear->data() + static_cast<size_t>(y) * tight_stride,
-                        raw.data() + static_cast<size_t>(y) * src_stride,
+                        s_raw.data() + static_cast<size_t>(y) * src_stride,
                         tight_stride);
         }
     }
@@ -1437,10 +1487,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                             }
                         }
                     } else {
-                        if (s_raw_hash_buf.size() < raw_bytes) s_raw_hash_buf.resize(raw_bytes);
-                        if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va,
-                                             s_raw_hash_buf.data(), raw_bytes, VULKEND_ACCESS_READ).ok) {
-                            tex_raw_hash = fast_hash64(s_raw_hash_buf.data(), raw_bytes);
+                        bool hash_ok = false;
+                        const uint64_t h = fast_hash64_guest(mem_, pass->as_nr, td.guest_va, raw_bytes, &hash_ok);
+                        if (hash_ok) {
+                            tex_raw_hash = h;
                         }
                     }
                     if (tre && !tre->dirty_on_gpu &&
@@ -1710,7 +1760,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 prof_totals_.resident_rt_hits++;
                 continue;
             }
-            std::vector<uint8_t> linear_rt;
+            static thread_local std::vector<uint8_t> linear_rt;
             if (!read_guest_surface_to_linear(mem_, pass->as_nr, rt.guest_va,
                                               rt.block_format, &rt.afbc_desc,
                                               pass->width, pass->height,

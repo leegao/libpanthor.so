@@ -865,6 +865,18 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                             vulkend_mem_destroy(gfx_mem);
                             return -1;
                         }
+                    } else if (!is_allow_nterp_fallback_enabled()) {
+                        if (nterp::nterp_csf_gfx_try_fast_clear(gfx_mem, 0u, fbd_va)) {
+                            vulkend_mem_destroy(gfx_mem);
+                            g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
+                            return 0;
+                        }
+                        g_graphics_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+                        std::fprintf(stderr,
+                                     "[nterp_csf_bridge] VULKEND_GFX_FAIL_EARLY fbd=0x%llx draws=0 prepared=0 rc=-1 (set PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1 to opt into nterp fallback)\n",
+                                     static_cast<unsigned long long>(fbd_va));
+                        vulkend_mem_destroy(gfx_mem);
+                        return -1;
                     }
                 }
                 bool ok = nterp::nterp_csf_gfx_exec_fragment(gfx_mem, 0u, fbd_va, dbg_g);

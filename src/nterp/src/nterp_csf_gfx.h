@@ -40,6 +40,14 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                                  uint64_t fbd_va,
                                  int debug_log) noexcept;
 
+/**
+ * Fast path for zero-draw, shader-free linear clear / load-only no-op fragment passes.
+ * Returns true if the pass was completely handled without invoking software nterp.
+ */
+bool nterp_csf_gfx_try_fast_clear(struct vulkend_mem *mem,
+                                  uint32_t as_nr,
+                                  uint64_t fbd_va) noexcept;
+
 struct PreparedVulkendGfxPass {
     uint64_t tiler_va = 0;
     bool has_draws = false;
