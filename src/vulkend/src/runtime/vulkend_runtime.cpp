@@ -917,9 +917,17 @@ bool VulkanRuntime::init_arena(size_t bytes) {
 
     VkMemoryRequirements req{};
     vk_.get_buf_mem_req(device_, arena_.slab_buf, &req);
+    // Prefer HOST_CACHED so CPU readbacks and hashing from arena_.slab_mapped
+    // do not stall on uncached / write-combining (WC) memory on discrete/AMD GPUs.
     uint32_t mt = find_mem_type(
         req.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mt == UINT32_MAX) {
+        mt = find_mem_type(
+            req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
     if (mt == UINT32_MAX) return false;
 
     VkMemoryAllocateFlagsInfo afi{};
