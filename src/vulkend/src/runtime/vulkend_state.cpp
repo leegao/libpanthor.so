@@ -3335,6 +3335,28 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             batch_.bda_as_nrs.end()) {
             batch_.bda_as_nrs.push_back(pass->as_nr);
         }
+        for (size_t ri_idx = 0; ri_idx < rt_images.size(); ++ri_idx) {
+            if (resident_rts[ri_idx] == nullptr && rt_images[ri_idx].image != VK_NULL_HANDLE) {
+                auto &ri = rt_images[ri_idx];
+                PooledImageEntry pe{};
+                pe.img_type = ri.img_type;
+                pe.view_type = ri.view_type;
+                pe.format = ri.format;
+                pe.aspect = ri.aspect;
+                pe.width = ri.width;
+                pe.height = ri.height;
+                pe.depth = ri.depth;
+                pe.mip_levels = ri.mip_levels;
+                pe.array_layers = ri.array_layers;
+                pe.samples = ri.samples;
+                pe.usage = ri.usage;
+                pe.image = ri.image;
+                pe.mem = ri.mem;
+                pe.view = ri.view;
+                batch_.deferred_images.push_back(pe);
+                ri = OwnedImage{};
+            }
+        }
         for (auto &ti : tex_images) {
             if (ti.image != VK_NULL_HANDLE) {
                 PooledImageEntry pe{};
