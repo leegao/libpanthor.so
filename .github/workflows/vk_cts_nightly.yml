@@ -39,8 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      VK_ICD_FILENAMES: '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json'
-      VULKEND_HOST_ICD: '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json'
+      # VK_ICD_FILENAMES and VULKEND_HOST_ICD are detected below (Mesa renamed lvp_icd.x86_64.json -> lvp_icd.json)
       PANTHOR_EXEC_BACKEND: 'valhall2spirv'
       PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK: '0'
       PANTHOR_STRICT_EMU: '1'
@@ -55,13 +54,76 @@ jobs:
             clang cmake ninja-build python3 python3-z3 mesa-vulkan-drivers \
             libvulkan-dev vulkan-tools
 
+      - name: Detect Lavapipe ICD path
+        run: |
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.json ]; then
+            LVP_ICD="/usr/share/vulkan/icd.d/lvp_icd.json"
+          elif [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            LVP_ICD="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+          else
+            echo "ERROR: no Lavapipe ICD JSON found in /usr/share/vulkan/icd.d/" >&2
+            ls /usr/share/vulkan/icd.d/ >&2
+            exit 1
+          fi
+          echo "VK_ICD_FILENAMES=$LVP_ICD" >> "$GITHUB_ENV"
+          echo "VULKEND_HOST_ICD=$LVP_ICD" >> "$GITHUB_ENV"
+          echo "Using Lavapipe ICD: $LVP_ICD"
+
+      - name: Prepopulate predownloaded archives from release bundles
+        run: |
+          mkdir -p predownloaded
+          download() {
+            local url="$1" out="$2"
+            for i in 1 2 3; do
+              if curl -L -f --retry 3 --connect-timeout 30 -o "$out" "$url"; then
+                if [ -s "$out" ]; then
+                  echo "Downloaded $out"
+                  return 0
+                fi
+              fi
+              echo "Attempt $i failed for $url, retrying..."
+              sleep 5
+            done
+            echo "ERROR: failed to download $url" >&2
+            exit 1
+          }
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
+          download https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.63-vulkan-icd/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz predownloaded/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/spirv-tools-linux-x86_64.tar.xz predownloaded/spirv-tools-linux-x86_64.tar.xz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcts-bookworm-vulkan_headless-Release.zip predownloaded/vkcts-bookworm-vulkan_headless-Release.zip
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
+
       - name: Provision prebuilt archives and upstream kernel sources
         run: |
-          if [ -d predownloaded ]; then
-            python3 tools/setup_prebuilts.py
-          else
-            echo "predownloaded/ not present; running unit/audit gates only."
-          fi
+          python3 tools/setup_prebuilts.py --strict
+
+      - name: Verify prebuilts and upstream kernel sources
+        run: |
+          for d in spirv-tools vulkan_panfrost vkcts ddk_r54p3_vulkan_icd; do
+            if [ ! -d "third_party/prebuilts/$d" ]; then
+              echo "ERROR: third_party/prebuilts/$d missing after setup_prebuilts.py" >&2
+              exit 1
+            fi
+          done
+          for tool in spirv-as spirv-val spirv-dis; do
+            if [ ! -x "third_party/prebuilts/spirv-tools/$tool" ]; then
+              echo "ERROR: third_party/prebuilts/spirv-tools/$tool missing or not executable" >&2
+              exit 1
+            fi
+          done
+          for f in \
+            third_party/prebuilts/vkcts/external/vulkancts/modules/vulkan/deqp-vk \
+            panthor_ko/upstream/lib/rbtree.c \
+            panthor_ko/upstream/lib/xarray.c \
+            mali_kbase_ko/AX504X08X-r54p3/upstream/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: required file missing after setup_prebuilts.py: $f" >&2
+              exit 1
+            fi
+          done
+          echo "Prebuilts and upstream kernel sources verified"
 
       - name: Configure and build libpanthor (Release)
         run: |
@@ -126,7 +188,7 @@ jobs:
             --batch-size 20 \
             --workers "${WORKERS}" \
             --batch-timeout "${BATCH_TO}" \
-            --host-icd /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+            --host-icd "$VULKEND_HOST_ICD" \
             --out-json vk_cts_nightly_out/discovery_sweep.json \
             --out-md vk_cts_nightly_out/discovery_sweep.md \
             | tee vk_cts_nightly_out/discovery_sweep.log
