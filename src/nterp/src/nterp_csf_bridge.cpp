@@ -686,10 +686,9 @@ struct LazyVulkendRouter {
         vulkend_mem_invalidate_tlb(vulkend_device_mem(dev));
         int rc = vulkend_on_csf_gpu_run(dev, 0u, 0x04u, vregs, 50u);
         mctx.st = nullptr;
-        if (rc != 0 && shader_hash != 0) {
-            if (untranslatable_hashes.size() > 4096u) untranslatable_hashes.clear();
-            untranslatable_hashes.insert(shader_hash);
-        }
+        /* Do not cache rc != 0 in untranslatable_hashes here: vulkend_shader_cache
+         * already maintains neg_cache_ for true translation failures, whereas rc != 0
+         * may be a transient runtime BDA fault or staging error on a valid shader. */
         return rc;
     }
 };

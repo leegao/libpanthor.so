@@ -1800,8 +1800,8 @@ void VulkanRuntime::stage_indirect_bda_ptrs(uint32_t as_nr, std::vector<BatchedS
                                             bool allow_rw) {
     if (!has_bda_ || !ssbos || max_hops == 0u) return;
     constexpr size_t kMaxScanBytesPerBuf = 16384u;
-    constexpr uint32_t kMaxDiscoveredPages = 4096u;
-    constexpr uint32_t kMaxContigRunPages = 256u; /* Up to 1 MiB per discovered physical_buffer */
+    const uint32_t kMaxDiscoveredPages = allow_rw ? 8192u : 4096u;
+    const uint32_t kMaxContigRunPages = allow_rw ? 4096u : 256u; /* Up to 16 MiB (compute) / 1 MiB (gfx) per buffer */
     uint32_t discovered = 0u;
 
     auto try_stage_cand = [&](uint64_t cand) {
@@ -2589,10 +2589,10 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 return false;
             };
             if (page_already_staged(base_page)) continue;
-            /* Walk contiguous mapped, unstaged pages with matching permissions (up to 4 MiB) without triggering fault callbacks. */
+            /* Walk contiguous mapped, unstaged pages with matching permissions (up to 16 MiB) without triggering fault callbacks. */
             const uint32_t page_perms = pi.perm_flags & (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
             size_t span = 0;
-            constexpr size_t kMaxFauSpan = 4u * 1024u * 1024u;
+            constexpr size_t kMaxFauSpan = 16u * 1024u * 1024u;
             while (span < kMaxFauSpan) {
                 const uint64_t cur_pva = base_page + span;
                 if (page_already_staged(cur_pva)) break;
