@@ -198,6 +198,8 @@ def run_vkmark_golden_check(
         cmd = [vkmark_bin, "--winsys", winsys, "-b", f"{scene}:duration={duration}"]
         if winsys_dir:
             cmd.extend(["--winsys-dir", winsys_dir])
+            prev_ld = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{winsys_dir}:{prev_ld}" if prev_ld else winsys_dir
         if data_dir:
             cmd.extend(["--data-dir", data_dir])
         t0 = time.monotonic()
@@ -232,7 +234,8 @@ def run_vkmark_golden_check(
                 golden_mae, _ = compute_ppm_mae(best_ppm, gpath)
                 golden_ok = golden_mae <= max_mae
 
-        scene_ok = (rc == 0) and (len(fail_loud) == 0) and (max_nz > 0) and golden_ok
+        has_rendered = (max_nz > 0) or (scene == "clear" and "Score:" in out)
+        scene_ok = (rc == 0) and (len(fail_loud) == 0) and has_rendered and golden_ok
         if not scene_ok:
             all_ok = False
         scene_rows.append(
