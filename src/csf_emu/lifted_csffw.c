@@ -289,12 +289,40 @@ void csffw_emu_set_mmu_fault_injector(struct csffw_emu_state *st,
     st->inject_mmu_fault_user = user_data;
 }
 
+static MaliCsfFlushHookFn g_default_flush_hook_fn = NULL;
+static void *g_default_flush_hook_user = NULL;
+
+static inline void csffw_invoke_flush_hook(struct csffw_emu_state *st, uint64_t sync_va) {
+    if (st && st->flush_hook_fn) {
+        st->flush_hook_fn(st, sync_va, st->flush_hook_user);
+        return;
+    }
+    MaliCsfFlushHookFn fn = __atomic_load_n(&g_default_flush_hook_fn, __ATOMIC_ACQUIRE);
+    if (fn) {
+        void *u = __atomic_load_n(&g_default_flush_hook_user, __ATOMIC_ACQUIRE);
+        fn(st, sync_va, u);
+    }
+}
+
 void csffw_emu_set_gpu_run_hook(struct csffw_emu_state *st,
                                 MaliCsfGpuRunHookFn fn,
                                 void *user_data) {
     if (!st) return;
     st->gpu_run_hook_fn = fn ? fn : default_valhall_gpu_run_stub;
     st->gpu_run_hook_user = fn ? user_data : NULL;
+}
+
+void csffw_emu_set_flush_hook(struct csffw_emu_state *st,
+                              MaliCsfFlushHookFn fn,
+                              void *user_data) {
+    if (!st) return;
+    st->flush_hook_fn = fn;
+    st->flush_hook_user = user_data;
+}
+
+void csffw_set_default_flush_hook(MaliCsfFlushHookFn fn, void *user_data) {
+    __atomic_store_n(&g_default_flush_hook_user, user_data, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_default_flush_hook_fn, fn, __ATOMIC_RELEASE);
 }
 
 void csffw_emu_dump_state(const struct csffw_emu_state *st, const char *reason) {
@@ -685,6 +713,7 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
         void *host_p = csffw_translate_va(st, sync_va, is_64 ? 8U : 4U);
         if (!host_p)
             return csffw_raise_invalid_insn_fault(st);
+        csffw_invoke_flush_hook(st, sync_va);
         if (is_64) {
             uint64_t v = csffw_read_reg64(st, val_reg);
             uint64_t before = is_add
@@ -768,6 +797,19 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
                     satisfied ? "SATISFIED" : "BLOCKED",
                     (unsigned long long)st->cshwif_pc,
                     st->dump_group_id, st->dump_slot_id);
+        }
+        if (!satisfied) {
+            /* Flush any pending async GPU work that may write this sync word, then re-check. */
+            csffw_invoke_flush_hook(st, sync_va);
+            if (is_64) {
+                cur_val = __atomic_load_n((const uint64_t *)host_p, __ATOMIC_ACQUIRE);
+                satisfied = (cond == 0U) ? (cur_val <= ref_val) : (cond == 1U) ? (cur_val > ref_val) : (cur_val >= ref_val);
+            } else {
+                uint32_t cur = __atomic_load_n((const uint32_t *)host_p, __ATOMIC_ACQUIRE);
+                uint32_t ref = st->cshwif_regs[val_reg];
+                cur_val = (uint64_t)cur;
+                satisfied = (cond == 0U) ? (cur <= ref) : (cond == 1U) ? (cur > ref) : (cur >= ref);
+            }
         }
         if (!satisfied) {
             if (st->trace_enabled) {
@@ -977,6 +1019,7 @@ void csffw_emu_execute_ring(struct csffw_emu_state *st,
     st->csi_call_depth = 0;
     struct csffw_dump_session *ds = csffw_dump_begin_submission(st, ring_gpu_va, ring_bytes, false);
     csffw_emu_run_loop(st, max_instructions, ds);
+    csffw_invoke_flush_hook(st, 0ULL);
     csffw_dump_end_submission(ds, st);
 }
 
@@ -998,5 +1041,6 @@ void csffw_emu_resume_ring(struct csffw_emu_state *st,
     st->csi_state = CSFFW_CSI_RUNNABLE;
     struct csffw_dump_session *ds = csffw_dump_begin_submission(st, st->cshwif_pc, 0, true);
     csffw_emu_run_loop(st, max_instructions, ds);
+    csffw_invoke_flush_hook(st, 0ULL);
     csffw_dump_end_submission(ds, st);
 }

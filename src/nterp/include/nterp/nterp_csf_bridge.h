@@ -37,6 +37,7 @@ const char *nterp_csf_bridge_active_backend(void);
 void nterp_csf_bridge_get_stats(nterp_csf_bridge_stats_t *out);
 void nterp_csf_bridge_reset_stats(void);
 void nterp_csf_bridge_invalidate_tlb(void);
+void nterp_csf_bridge_flush_pending(void);
 void nterp_csf_bridge_set_allow_nterp_fallback(int allow);
 int nterp_csf_bridge_get_allow_nterp_fallback(void);
 

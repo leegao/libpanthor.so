@@ -695,6 +695,182 @@ static void test_phase3a_async_gfx_resident_and_static_buf() {
     vulkend_device_destroy(dev);
 }
 
+
+static void test_phase6b_resident_depth_coalesce_and_2d_array() {
+    MockMmu mmu;
+    constexpr uint32_t kW = 16u, kH = 16u;
+    constexpr uint64_t kRtVa   = 0x200000ULL;
+    constexpr uint64_t kDsVa   = 0x210000ULL;
+    constexpr uint64_t kTexVa  = 0x220000ULL;
+    constexpr uint64_t kVb0Va  = 0x240000ULL;
+    constexpr uint64_t kVb1Va  = 0x241000ULL;
+
+    struct Vtx { float x, y, r, g, b, a; };
+    const Vtx left_red[6] = {
+        {-1.f, -1.f, 1.f, 0.f, 0.f, 1.f}, { 0.f, -1.f, 1.f, 0.f, 0.f, 1.f}, { 0.f,  1.f, 1.f, 0.f, 0.f, 1.f},
+        {-1.f, -1.f, 1.f, 0.f, 0.f, 1.f}, { 0.f,  1.f, 1.f, 0.f, 0.f, 1.f}, {-1.f,  1.f, 1.f, 0.f, 0.f, 1.f},
+    };
+    const Vtx right_green[6] = {
+        { 0.f, -1.f, 0.f, 1.f, 0.f, 1.f}, { 1.f, -1.f, 0.f, 1.f, 0.f, 1.f}, { 1.f,  1.f, 0.f, 1.f, 0.f, 1.f},
+        { 0.f, -1.f, 0.f, 1.f, 0.f, 1.f}, { 1.f,  1.f, 0.f, 1.f, 0.f, 1.f}, { 0.f,  1.f, 0.f, 1.f, 0.f, 1.f},
+    };
+
+    std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+    std::vector<uint8_t> arr_tex(kW * kH * 4u * 2u, 0x55u);
+    mmu.write(kRtVa, zeros.data(), zeros.size());
+    mmu.write(kDsVa, zeros.data(), zeros.size());
+    mmu.write(kTexVa, arr_tex.data(), arr_tex.size());
+    mmu.write(kVb0Va, left_red, sizeof(left_red));
+    mmu.write(kVb1Va, right_green, sizeof(right_green));
+
+    vulkend_config_t cfg{};
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.gpu_arch = 11u;
+    cfg.enable_async_batching = true;
+    cfg.force_sync_per_kick = false;
+    cfg.mem_ops.lookup_page = MockMmu::lookup;
+    cfg.mem_ctx = &mmu;
+
+    struct vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+    vulkend_shader_provider_ops_t ops{};
+    ops.name = "test_phase6b";
+    ops.translate_to_spirv = &provider_translate;
+    ops.free_spirv = &provider_free;
+    CHECK(vulkend_register_shader_provider(dev, &ops, nullptr, 100) == 0);
+
+    // 1. 4 batched draws with Color + D32_SFLOAT STORE -> 1 submit, coalesced into 1 render pass, 8 D2H skips
+    vulkend_texture_desc_t arr_td{};
+    arr_td.slot = 0;
+    arr_td.guest_va = kTexVa;
+    arr_td.mali_format = 187u; // R8G8B8A8_UNORM
+    arr_td.width = kW;
+    arr_td.height = kH;
+    arr_td.depth = 1u;
+    arr_td.mip_levels = 1u;
+    arr_td.array_layers = 2u;
+    arr_td.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    arr_td.row_stride = kW * 4u;
+    arr_td.slice_stride = kW * kH * 4u;
+
+    for (int d = 0; d < 4; ++d) {
+        vulkend_graphics_pass_t p = make_quad_pass(
+            0x3000ULL + static_cast<uint64_t>(d) * 0x100ULL,
+            kRtVa, (d % 2 == 0) ? kVb0Va : kVb1Va, kW, kH,
+            (d == 0) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+            VK_ATTACHMENT_STORE_OP_STORE);
+        p.ds.enabled = true;
+        p.ds.guest_va = kDsVa;
+        p.ds.mali_format = 76u; // D32_SFLOAT
+        p.ds.row_stride = kW * 4u;
+        p.ds.depth_load_op = (d == 0) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        p.ds.depth_store_op = VK_ATTACHMENT_STORE_OP_STORE;
+        p.ds.clear_depth = 1.0f;
+        p.ds.depth_test_enable = true;
+        p.ds.depth_write_enable = true;
+        p.ds.depth_compare_op = VK_COMPARE_OP_LESS_OR_EQUAL;
+        p.textures = &arr_td;
+        p.texture_count = 1u;
+        CHECK(vulkend_exec_graphics(dev, &p) == 0);
+    }
+
+    vulkend_stats_t mid{};
+    vulkend_get_stats(dev, &mid);
+    CHECK(mid.cmd_batches_submitted == 0u);
+    CHECK(mid.batched_graphics_passes == 4u);
+    CHECK(mid.d2h_readbacks_skipped >= 8u); // 4 color + 4 depth skipped!
+    CHECK(mid.resident_tex_hits >= 3u);     // 2D_ARRAY cached on draw 0, hit on draws 1..3!
+
+    CHECK(vulkend_flush_pending(dev) == 0);
+    vulkend_stats_t after{};
+    vulkend_get_stats(dev, &after);
+    CHECK(after.cmd_batches_submitted == 1u);
+
+    std::vector<uint8_t> pixels(kW * kH * 4u, 0u);
+    mmu.read(kRtVa, pixels.data(), pixels.size());
+    const uint8_t *px_left = &pixels[(8u * kW + 4u) * 4u];
+    const uint8_t *px_right = &pixels[(8u * kW + 12u) * 4u];
+    CHECK(px_left[0] == 255 && px_left[1] == 0 && px_left[2] == 0 && px_left[3] == 255);
+    CHECK(px_right[0] == 0 && px_right[1] == 255 && px_right[2] == 0 && px_right[3] == 255);
+
+    std::vector<float> depth_vals(kW * kH, -1.0f);
+    mmu.read(kDsVa, depth_vals.data(), depth_vals.size() * sizeof(float));
+    CHECK(depth_vals[8u * kW + 4u] >= 0.0f && depth_vals[8u * kW + 4u] <= 1.0f);
+
+    std::printf("  [PASS] Phase 6B resident D32 + ActiveRenderPass coalescing + 2D_ARRAY residency: "
+                "batches=%llu batched_gfx=%llu res_tex=%llu d2h_skip=%llu\n",
+                static_cast<unsigned long long>(after.cmd_batches_submitted),
+                static_cast<unsigned long long>(after.batched_graphics_passes),
+                static_cast<unsigned long long>(after.resident_tex_hits),
+                static_cast<unsigned long long>(after.d2h_readbacks_skipped));
+    vulkend_device_destroy(dev);
+}
+
+static void test_phase6c_uma_zerocopy_and_tlb_invalidation() {
+    MockMmu mmu;
+    constexpr size_t kSlabBytes = 64u * 1024u;
+    void *slab_mem = nullptr;
+    CHECK(posix_memalign(&slab_mem, 4096u, kSlabBytes) == 0 && slab_mem != nullptr);
+    std::memset(slab_mem, 0, kSlabBytes);
+
+    // Map slab into MockMmu's aligned_in / aligned_out slots via custom lookup wrapper
+    struct SlabMmu {
+        MockMmu *base;
+        uint8_t *slab;
+        uint64_t slab_va;
+        size_t slab_bytes;
+        static bool lookup(void *ctx, uint32_t as_nr, uint64_t va, vulkend_page_info_t *out) {
+            auto *s = static_cast<SlabMmu *>(ctx);
+            if (va >= s->slab_va && va < s->slab_va + s->slab_bytes) {
+                const uint64_t off = (va - s->slab_va) & ~0xFFFULL;
+                out->valid = true;
+                out->host_ptr = s->slab + off;
+                out->phys_addr = 0x01000000ULL + off;
+                out->perm_flags = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE;
+                return true;
+            }
+            return MockMmu::lookup(s->base, as_nr, va, out);
+        }
+    };
+
+    constexpr uint64_t kSlabVa = 0x70000000ULL;
+    SlabMmu smmu{&mmu, static_cast<uint8_t *>(slab_mem), kSlabVa, kSlabBytes};
+
+    vulkend_config_t cfg{};
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.gpu_arch = 11u;
+    cfg.enable_async_batching = false;
+    cfg.force_sync_per_kick = true;
+    cfg.mem_ops.lookup_page = SlabMmu::lookup;
+    cfg.mem_ctx = &smmu;
+
+    struct vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+    int reg_rc = vulkend_register_phys_slab(dev, slab_mem, kSlabBytes, 0x01000000ULL);
+    CHECK(reg_rc == 0 || reg_rc == 1);
+
+    // Verify invalidation clears persistent UMA BDA mappings cleanly
+    struct vulkend_mem *vmem = vulkend_device_mem(dev);
+    CHECK(vmem != nullptr);
+    CHECK(vulkend_mem_bda_register(vmem, 0u, kSlabVa, 4096u, 0x12345000ULL,
+                                   VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE));
+    uint64_t probe_bda = 0;
+    CHECK(vulkend_mem_bda_probe(vmem, 0u, kSlabVa, VULKEND_ACCESS_WRITE, &probe_bda) &&
+          probe_bda == 0x12345000ULL);
+    // Clearing an unrelated range preserves the UMA entry
+    vulkend_mem_bda_clear_range(vmem, 0u, 0x90000000ULL, 0x91000000ULL);
+    CHECK(vulkend_mem_bda_probe(vmem, 0u, kSlabVa, VULKEND_ACCESS_WRITE, &probe_bda) &&
+          probe_bda == 0x12345000ULL);
+    // TLB invalidation clears the UMA entry immediately
+    vulkend_mem_invalidate_tlb(vmem);
+    CHECK(!vulkend_mem_bda_probe(vmem, 0u, kSlabVa, VULKEND_ACCESS_WRITE, &probe_bda));
+
+    std::printf("  [PASS] Phase 6C UMA zero-copy slab registration (reg_rc=%d) + range clear + TLB invalidation\n",
+                reg_rc);
+    vulkend_device_destroy(dev);
+    std::free(slab_mem);
+}
+
 } // namespace
 
 int main() {
@@ -702,6 +878,8 @@ int main() {
     test_500_draws_and_coalescing_and_legacy_rp();
     test_ext_mem_host_and_pilot_and_v12_v14_decode();
     test_phase3a_async_gfx_resident_and_static_buf();
+    test_phase6b_resident_depth_coalesce_and_2d_array();
+    test_phase6c_uma_zerocopy_and_tlb_invalidation();
     std::printf("=== ALL PASSED ===\n");
     return 0;
 }

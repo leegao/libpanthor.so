@@ -920,9 +920,17 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		int panthor_id = (int)(nr - DRM_COMMAND_BASE);
 		if (panthor_id >= 0 && panthor_id < ddev->driver->num_ioctls &&
 		    ddev->driver->ioctls[panthor_id].func) {
+			extern void nterp_csf_bridge_flush_pending(void) __attribute__((weak));
 			switch (panthor_id) {
 			case DRM_PANTHOR_VM_CREATE: g_emu.stats.vm_creates++; break;
-			case DRM_PANTHOR_VM_BIND: g_emu.stats.vm_binds++; ukshim_syncobj_mirror_push_all_local(); break;
+			case DRM_PANTHOR_VM_BIND:
+				if (nterp_csf_bridge_flush_pending) nterp_csf_bridge_flush_pending();
+				g_emu.stats.vm_binds++;
+				ukshim_syncobj_mirror_push_all_local();
+				break;
+			case DRM_PANTHOR_BO_SYNC:
+				if (nterp_csf_bridge_flush_pending) nterp_csf_bridge_flush_pending();
+				break;
 			case DRM_PANTHOR_BO_CREATE: g_emu.stats.bo_creates++; break;
 			case DRM_PANTHOR_TILER_HEAP_CREATE: g_emu.stats.tiler_heap_creates++; break;
 			case DRM_PANTHOR_GROUP_CREATE: g_emu.stats.group_creates++; break;

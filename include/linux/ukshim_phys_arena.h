@@ -47,6 +47,15 @@ void    *ukshim_phys_to_virt(uint64_t gpa);
 int ukshim_phys_arena_get_slab_fd(uint64_t gpa, off_t *out_offset);
 bool ukshim_phys_is_in_slab(const void *host_va);
 
+typedef struct ukshim_phys_slab_info {
+	void *host_base;
+	uint64_t phys_base;
+	size_t size_bytes;
+	int memfd;
+} ukshim_phys_slab_info_t;
+
+bool ukshim_phys_arena_get_slab(ukshim_phys_slab_info_t *out_info);
+
 #ifdef __cplusplus
 }
 #endif

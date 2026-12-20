@@ -42,6 +42,13 @@ struct vulkend_mem {
     void *fault_user = nullptr;
     uint64_t mem_id = 0;
     std::unordered_map<uint32_t, BdaAsRadix> bda_radix;
+    uint64_t bda_gen = 1;
+    uint32_t cached_hash_as = UINT32_MAX;
+    uint64_t cached_hash_gen = 0;
+    uint32_t cached_hash_slots_n = 0;
+    uint32_t cached_hash_overflow = 0;
+    uint32_t cached_hash_inserted = 0;
+    std::vector<vulkend_bda_hash_slot_t> cached_hash_table;
 };
 
 static vulkend_mem_status_t make_fault_status(struct vulkend_mem *mem,
@@ -80,7 +87,12 @@ struct vulkend_mem *vulkend_mem_create(const vulkend_mem_ops_t *ops, void *ops_c
 }
 
 void vulkend_mem_invalidate_tlb(struct vulkend_mem *mem) {
-    if (mem) mem->mem_id = g_vulkend_mem_next_id.fetch_add(1u, std::memory_order_relaxed);
+    if (!mem) return;
+    mem->mem_id = g_vulkend_mem_next_id.fetch_add(1u, std::memory_order_relaxed);
+    if (!mem->bda_radix.empty()) {
+        mem->bda_radix.clear();
+        mem->bda_gen++;
+    }
 }
 
 void vulkend_mem_destroy(struct vulkend_mem *mem) {
@@ -282,6 +294,7 @@ bool vulkend_mem_bda_register(struct vulkend_mem *mem,
         entry.valid = 1u;
         radix.l1[l1_idx].leaves[l2_idx] = entry;
     }
+    mem->bda_gen++;
     return true;
 }
 
@@ -355,7 +368,39 @@ bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
 
 void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr) {
     if (!mem) return;
-    mem->bda_radix.erase(as_nr);
+    if (mem->bda_radix.erase(as_nr) > 0u) {
+        mem->bda_gen++;
+    }
+}
+
+void vulkend_mem_bda_clear_range(struct vulkend_mem *mem, uint32_t as_nr,
+                                 uint64_t bda_lo, uint64_t bda_hi) {
+    if (!mem || bda_lo >= bda_hi) return;
+    auto it = mem->bda_radix.find(as_nr);
+    if (it == mem->bda_radix.end()) return;
+    bool erased_any = false;
+    for (auto l1_it = it->second.l1.begin(); l1_it != it->second.l1.end(); ) {
+        auto &leaves = l1_it->second.leaves;
+        for (auto l2_it = leaves.begin(); l2_it != leaves.end(); ) {
+            if (l2_it->second.host_bda >= bda_lo && l2_it->second.host_bda < bda_hi) {
+                l2_it = leaves.erase(l2_it);
+                erased_any = true;
+            } else {
+                ++l2_it;
+            }
+        }
+        if (leaves.empty()) {
+            l1_it = it->second.l1.erase(l1_it);
+        } else {
+            ++l1_it;
+        }
+    }
+    if (it->second.l1.empty()) {
+        mem->bda_radix.erase(it);
+    }
+    if (erased_any) {
+        mem->bda_gen++;
+    }
 }
 
 static inline uint32_t bda_hash_slot_index(uint64_t guest_vpn, uint32_t slot_count) {
@@ -372,6 +417,15 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
                                             uint32_t *out_overflowed) {
     if (out_overflowed) *out_overflowed = 0u;
     if (!slots || slot_count == 0u || (slot_count & (slot_count - 1u)) != 0u) return 0u;
+    if (mem && mem->cached_hash_as == as_nr &&
+        mem->cached_hash_gen == mem->bda_gen &&
+        mem->cached_hash_slots_n == slot_count &&
+        mem->cached_hash_table.size() == slot_count) {
+        std::memcpy(slots, mem->cached_hash_table.data(),
+                    static_cast<size_t>(slot_count) * sizeof(vulkend_bda_hash_slot_t));
+        if (out_overflowed) *out_overflowed = mem->cached_hash_overflow;
+        return mem->cached_hash_inserted;
+    }
     std::memset(slots, 0, static_cast<size_t>(slot_count) * sizeof(vulkend_bda_hash_slot_t));
     if (!mem) return 0u;
 
@@ -411,6 +465,14 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
         std::fprintf(stderr,
                      "[EMU_FAIL_LOUD] [BDA_HASH_OVERFLOW] as=%u dropped=%u capacity=%u\n",
                      as_nr, overflowed, slot_count);
+    }
+    if (slot_count <= VULKEND_BDA_HASH_SLOTS) {
+        mem->cached_hash_table.assign(slots, slots + slot_count);
+        mem->cached_hash_as = as_nr;
+        mem->cached_hash_gen = mem->bda_gen;
+        mem->cached_hash_slots_n = slot_count;
+        mem->cached_hash_overflow = overflowed;
+        mem->cached_hash_inserted = inserted;
     }
     return inserted;
 }

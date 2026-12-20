@@ -306,6 +306,11 @@ struct ResidentSurfaceKey {
     uint64_t guest_va = 0;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t depth = 1;
+    uint32_t mip_levels = 1;
+    uint32_t array_layers = 1;
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+    VkImageAspectFlags aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
     VkFormat vk_format = VK_FORMAT_UNDEFINED;
     uint32_t block_format = 0;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
@@ -313,6 +318,9 @@ struct ResidentSurfaceKey {
     bool operator==(const ResidentSurfaceKey &o) const {
         return as_nr == o.as_nr && guest_va == o.guest_va &&
                width == o.width && height == o.height &&
+               depth == o.depth && mip_levels == o.mip_levels &&
+               array_layers == o.array_layers && view_type == o.view_type &&
+               aspect_mask == o.aspect_mask &&
                vk_format == o.vk_format && block_format == o.block_format &&
                samples == o.samples;
     }
@@ -323,6 +331,9 @@ struct ResidentSurfaceKeyHash {
         size_t h = static_cast<size_t>(k.guest_va);
         h ^= static_cast<size_t>(k.as_nr) * 0x9e3779b97f4a7c15ULL;
         h ^= (static_cast<size_t>(k.width) << 16) ^ static_cast<size_t>(k.height);
+        h ^= (static_cast<size_t>(k.depth) << 24) ^ (static_cast<size_t>(k.mip_levels) << 8) ^
+             (static_cast<size_t>(k.array_layers) << 12);
+        h ^= (static_cast<size_t>(k.view_type) << 20) ^ (static_cast<size_t>(k.aspect_mask) << 26);
         h ^= (static_cast<size_t>(k.vk_format) << 4) ^ static_cast<size_t>(k.block_format);
         h ^= static_cast<size_t>(k.samples) << 28;
         return h;
@@ -397,19 +408,35 @@ struct VulkendProfTotals {
     uint64_t gfx_passes = 0;
     uint64_t batched_gfx_passes = 0;
     uint64_t resident_rt_hits = 0;
+    uint64_t resident_ds_hits = 0;
     uint64_t resident_tex_hits = 0;
+    uint64_t coalesced_draws = 0;
     uint64_t static_buf_hits = 0;
     uint64_t d2h_readbacks_skipped = 0;
+    uint64_t uma_zerocopy_pages = 0;
     double submit_wait_ms = 0.0;
     double readback_ms = 0.0;
+};
+
+struct ActiveRenderPassState {
+    bool open = false;
+    uint32_t rt_count = 0;
+    VkImageView color_views[VULKEND_MAX_COLOR_RTS] = {};
+    VkImageView ds_view = VK_NULL_HANDLE;
+    bool has_depth = false;
+    bool has_stencil = false;
+    VkRect2D render_area{};
+    uint32_t view_mask = 0;
+    uint32_t layer_count = 1;
 };
 
 struct AsyncBatchState {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     uint32_t kick_count = 0;
     uint32_t gfx_pass_count = 0;
+    ActiveRenderPassState active_rp{};
     std::vector<BatchedSsbo> ssbos;
-    std::vector<std::unique_ptr<std::vector<uint8_t>>> bda_snaps;
+    std::vector<std::pair<uint8_t *, size_t>> bda_snaps;
     std::vector<BatchedFaultCheck> fault_checks;
     std::vector<uint32_t> bda_as_nrs;
     std::vector<PooledImageEntry> deferred_images;
@@ -445,6 +472,7 @@ public:
 
     int flush_cache2(uint32_t flush_flags, vulkend_stats_t *stats);
     int flush_pending(vulkend_stats_t *stats);
+    int register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base);
     int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value,
                     bool is_64bit, bool is_add, vulkend_stats_t *stats);
 
@@ -491,8 +519,10 @@ private:
     uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags props) const;
 
     bool ensure_batch_open_locked();
+    void close_active_render_pass_locked(VkCommandBuffer cmd);
     void emit_full_barrier_locked(VkCommandBuffer cmd);
-    bool flush_batch_locked(vulkend_stats_t *stats);
+    bool flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces = true);
+    size_t resident_surface_budget_bytes() const;
 
     ResidentSurfaceEntry *find_resident_surface_locked(const ResidentSurfaceKey &key);
     ResidentSurfaceEntry *acquire_resident_surface_locked(const ResidentSurfaceKey &key,
@@ -521,6 +551,9 @@ private:
     bool try_import_host_buffer(void *host_ptr, size_t size,
                                 VkBuffer *out_buf, VkDeviceMemory *out_mem,
                                 VkDeviceSize *out_offset) const;
+    bool resolve_uma_bda(const void *host_ptr, uint64_t *out_bda) const;
+    uint8_t *acquire_bda_snap_locked(size_t size_bytes);
+    void release_bda_snaps_locked(std::vector<std::pair<uint8_t *, size_t>> &snaps);
     /**
      * Stages all unstaged 4KB guest pages overlapping [guest_va, guest_va + size_bytes)
      * into the frame arena as read-only BDA pages. Already-registered pages in `bda_radix`
@@ -630,8 +663,8 @@ private:
     bool is_llvmpipe_ = false;
     VkSampleCountFlags supported_color_samples_ = VK_SAMPLE_COUNT_1_BIT;
     VkSampleCountFlags supported_depth_samples_ = VK_SAMPLE_COUNT_1_BIT;
-    static constexpr size_t kMaxResidentSurfaces = 16u;
-    static constexpr size_t kMaxResidentSurfaceBytes = 64u * 1024u * 1024u;
+    static constexpr size_t kMaxResidentSurfaces = 64u;
+    static constexpr size_t kMaxResidentSurfaceBytes = 512u * 1024u * 1024u;
     static constexpr size_t kMaxHostBuffers = 64u;
     static constexpr size_t kMaxHostBufferBytes = 32u * 1024u * 1024u;
 
@@ -641,6 +674,16 @@ private:
     size_t host_buf_cache_bytes_ = 0;
     uint64_t cache_lru_clock_ = 1;
     uint64_t batch_seq_ = 1;
+    struct ImportedPhysSlab {
+        uintptr_t host_base = 0;
+        size_t size_bytes = 0;
+        uint64_t phys_base = 0;
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        uint64_t bda_base = 0;
+    };
+    std::vector<ImportedPhysSlab> imported_slabs_;
+    std::vector<std::pair<uint8_t *, size_t>> bda_snap_pool_;
     std::vector<uint8_t> host_buf_scratch_;
     VulkendProfTotals prof_totals_{};
 

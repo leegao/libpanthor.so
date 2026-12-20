@@ -141,6 +141,8 @@ bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
                                vulkend_mem_status_t *out_status);
 
 void vulkend_mem_bda_clear_as(struct vulkend_mem *mem, uint32_t as_nr);
+void vulkend_mem_bda_clear_range(struct vulkend_mem *mem, uint32_t as_nr,
+                                 uint64_t bda_lo, uint64_t bda_hi);
 
 /**
  * GPU-side open-addressed 48-bit Guest-VA -> Host-BDA hash table slot

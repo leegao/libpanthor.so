@@ -471,6 +471,14 @@ int vulkend_flush_pending(struct vulkend_device *dev) {
     return dev->runtime.flush_pending(&dev->stats);
 }
 
+int vulkend_register_phys_slab(struct vulkend_device *dev,
+                               void *host_base,
+                               size_t size_bytes,
+                               uint64_t phys_base) {
+    if (!dev || !host_base || size_bytes == 0) return -1;
+    return dev->runtime.register_phys_slab(host_base, size_bytes, phys_base);
+}
+
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats) {
     if (!dev || !out_stats) return;
     *out_stats = dev->stats;

@@ -149,6 +149,17 @@ int vulkend_on_sync_add(struct vulkend_device *dev, uint32_t as_nr,
 /** Flushes any pending async compute/graphics batch and writes dirty resident surfaces to guest RAM. */
 int vulkend_flush_pending(struct vulkend_device *dev);
 
+/**
+ * Registers a contiguous host-virtual physical memory slab (e.g. ukshim_phys_arena)
+ * for persistent UMA zero-copy BDA via VK_EXT_external_memory_host.
+ * Returns 0 if imported and active, 1 if unsupported or disabled by VULKEND_UMA_ZEROCOPY=0,
+ * or -1 on invalid arguments.
+ */
+int vulkend_register_phys_slab(struct vulkend_device *dev,
+                               void *host_base,
+                               size_t size_bytes,
+                               uint64_t phys_base);
+
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats);
 struct vulkend_mem *vulkend_device_mem(struct vulkend_device *dev);
 

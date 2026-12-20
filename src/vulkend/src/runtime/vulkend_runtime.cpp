@@ -1163,19 +1163,32 @@ void VulkanRuntime::destroy() {
         (prof_totals_.batches > 0 || prof_totals_.gfx_passes > 0)) {
         std::fprintf(stderr,
                      "[vulkend:prof:summary] batches=%llu compute=%llu gfx=%llu batched_gfx=%llu "
-                     "submit_wait=%.2fms readback=%.2fms resident_rt_hits=%llu "
-                     "resident_tex_hits=%llu static_buf_hits=%llu d2h_skipped=%llu\n",
+                     "coalesced_draws=%llu submit_wait=%.2fms readback=%.2fms resident_rt_hits=%llu "
+                     "resident_ds_hits=%llu resident_tex_hits=%llu static_buf_hits=%llu d2h_skipped=%llu "
+                     "uma_zc_pages=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
                      static_cast<unsigned long long>(prof_totals_.gfx_passes),
                      static_cast<unsigned long long>(prof_totals_.batched_gfx_passes),
+                     static_cast<unsigned long long>(prof_totals_.coalesced_draws),
                      prof_totals_.submit_wait_ms,
                      prof_totals_.readback_ms,
                      static_cast<unsigned long long>(prof_totals_.resident_rt_hits),
+                     static_cast<unsigned long long>(prof_totals_.resident_ds_hits),
                      static_cast<unsigned long long>(prof_totals_.resident_tex_hits),
                      static_cast<unsigned long long>(prof_totals_.static_buf_hits),
-                     static_cast<unsigned long long>(prof_totals_.d2h_readbacks_skipped));
+                     static_cast<unsigned long long>(prof_totals_.d2h_readbacks_skipped),
+                     static_cast<unsigned long long>(prof_totals_.uma_zerocopy_pages));
     }
+    for (auto &slab : imported_slabs_) {
+        if (slab.buf != VK_NULL_HANDLE && vk_.destroy_buffer) vk_.destroy_buffer(device_, slab.buf, nullptr);
+        if (slab.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, slab.mem, nullptr);
+    }
+    imported_slabs_.clear();
+    for (auto &sp : bda_snap_pool_) {
+        std::free(sp.first);
+    }
+    bda_snap_pool_.clear();
     if (arena_.slab_mapped && vk_.unmap_mem && arena_.slab_mem != VK_NULL_HANDLE) {
         vk_.unmap_mem(device_, arena_.slab_mem);
         arena_.slab_mapped = nullptr;
@@ -1422,10 +1435,18 @@ void VulkanRuntime::emit_full_barrier_locked(VkCommandBuffer cmd) {
     }
 }
 
-bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
+void VulkanRuntime::close_active_render_pass_locked(VkCommandBuffer cmd) {
+    if (batch_.active_rp.open && cmd != VK_NULL_HANDLE && vk_.cmd_end_rendering) {
+        vk_.cmd_end_rendering(cmd);
+    }
+    batch_.active_rp = ActiveRenderPassState{};
+}
+
+bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces) {
     if (batch_.cmd == VK_NULL_HANDLE) return true;
 
     VkCommandBuffer cmd = batch_.cmd;
+    close_active_render_pass_locked(cmd);
     batch_.cmd = VK_NULL_HANDLE;
     const uint32_t batch_kicks = batch_.kick_count;
     const uint32_t batch_gfx = batch_.gfx_pass_count;
@@ -1466,10 +1487,11 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
         for (auto &kv : host_buf_cache_) {
             kv.second.in_use_by_batch = false;
         }
+        release_bda_snaps_locked(pending_bda_snaps);
     };
 
     std::vector<PendingSurfaceWriteback> pending_surface_wbs;
-    if (!flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats)) {
+    if (flush_surfaces && !flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats)) {
         release_deferred_objs();
         return false;
     }
@@ -1493,7 +1515,11 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
         arena_commit_batch(done_val);
         arena_reclaim_completed(stats);
         for (uint32_t as_nr : pending_bda_as) {
-            vulkend_mem_bda_clear_as(mem_, as_nr);
+            if (imported_slabs_.empty()) {
+                vulkend_mem_bda_clear_as(mem_, as_nr);
+            } else if (arena_.slab_bda != 0) {
+                vulkend_mem_bda_clear_range(mem_, as_nr, arena_.slab_bda, arena_.slab_bda + arena_.capacity);
+            }
         }
         release_deferred_objs();
         return false;
@@ -1600,6 +1626,11 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
             const size_t sz = b.size_bytes;
             size_t off = 0;
             while (off < sz && ok) {
+                /* Skip unmodified 4 KiB pages via SIMD memcmp before fine-grained 8-byte scan. */
+                while (off + 4096u <= sz && std::memcmp(cur + off, snap + off, 4096u) == 0) {
+                    off += 4096u;
+                }
+                if (off >= sz) break;
                 size_t run_start = sz;
                 while (off + 8u <= sz) {
                     uint64_t a = 0, c = 0;
@@ -1683,11 +1714,97 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats) {
     arena_commit_batch(done_val);
     arena_reclaim_completed(stats);
     for (uint32_t as_nr : pending_bda_as) {
-        vulkend_mem_bda_clear_as(mem_, as_nr);
+        if (imported_slabs_.empty()) {
+            vulkend_mem_bda_clear_as(mem_, as_nr);
+        } else if (arena_.slab_bda != 0) {
+            vulkend_mem_bda_clear_range(mem_, as_nr, arena_.slab_bda, arena_.slab_bda + arena_.capacity);
+        }
     }
     release_deferred_objs();
     ++batch_seq_;
     return ok;
+}
+
+int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base) {
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    const char *env = std::getenv("VULKEND_UMA_ZEROCOPY");
+    if (env && env[0] == '0' && env[1] == '\0') {
+        return 1;
+    }
+    if (!has_ext_mem_host_ || !has_bda_ || !vk_.get_buf_bda || !host_base || size_bytes < 4096u) {
+        return 1;
+    }
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(host_base);
+    for (const auto &ex : imported_slabs_) {
+        if (ex.host_base == base_addr && ex.size_bytes == size_bytes) {
+            return 0;
+        }
+    }
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize sub_off = 0;
+    if (!try_import_host_buffer(host_base, size_bytes, &buf, &mem, &sub_off)) {
+        return 1;
+    }
+    VkBufferDeviceAddressInfo bdai{};
+    bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bdai.buffer = buf;
+    uint64_t bda = vk_.get_buf_bda(device_, &bdai);
+    if (bda == 0) {
+        vk_.destroy_buffer(device_, buf, nullptr);
+        vk_.free_mem(device_, mem, nullptr);
+        return 1;
+    }
+    ImportedPhysSlab slab{};
+    slab.host_base = base_addr;
+    slab.size_bytes = size_bytes;
+    slab.phys_base = phys_base;
+    slab.buf = buf;
+    slab.mem = mem;
+    slab.bda_base = bda + static_cast<uint64_t>(sub_off);
+    imported_slabs_.push_back(slab);
+    return 0;
+}
+
+bool VulkanRuntime::resolve_uma_bda(const void *host_ptr, uint64_t *out_bda) const {
+    if (imported_slabs_.empty() || !host_ptr || !out_bda) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(host_ptr);
+    for (const auto &slab : imported_slabs_) {
+        if (addr >= slab.host_base && (addr - slab.host_base) + 4096u <= slab.size_bytes) {
+            *out_bda = slab.bda_base + static_cast<uint64_t>(addr - slab.host_base);
+            return true;
+        }
+    }
+    return false;
+}
+
+uint8_t *VulkanRuntime::acquire_bda_snap_locked(size_t size_bytes) {
+    if (size_bytes == 0) return nullptr;
+    for (size_t i = 0; i < bda_snap_pool_.size(); ++i) {
+        if (bda_snap_pool_[i].second >= size_bytes) {
+            auto entry = bda_snap_pool_[i];
+            bda_snap_pool_[i] = bda_snap_pool_.back();
+            bda_snap_pool_.pop_back();
+            batch_.bda_snaps.push_back(entry);
+            return entry.first;
+        }
+    }
+    auto *ptr = static_cast<uint8_t *>(std::malloc(size_bytes));
+    if (!ptr) return nullptr;
+    batch_.bda_snaps.emplace_back(ptr, size_bytes);
+    return ptr;
+}
+
+void VulkanRuntime::release_bda_snaps_locked(std::vector<std::pair<uint8_t *, size_t>> &snaps) {
+    for (auto &entry : snaps) {
+        if (!entry.first) continue;
+        if (bda_snap_pool_.size() < 8u) {
+            bda_snap_pool_.push_back(entry);
+        } else {
+            std::free(entry.first);
+        }
+    }
+    snaps.clear();
 }
 
 bool VulkanRuntime::stage_bda_pages_ro(uint32_t as_nr, uint64_t guest_va,
@@ -1704,6 +1821,34 @@ bool VulkanRuntime::stage_bda_pages_ro(uint32_t as_nr, uint64_t guest_va,
             pva += 4096ULL;
             continue;
         }
+        vulkend_page_info_t pi0{};
+        if (!vulkend_mem_probe_page(mem_, as_nr, pva, &pi0) ||
+            (pi0.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+            return false;
+        }
+        uint64_t uma_bda0 = 0;
+        if (resolve_uma_bda(pi0.host_ptr, &uma_bda0)) {
+            const uint64_t zc_base = pva;
+            size_t zc_bytes = 4096u;
+            pva += 4096ULL;
+            while (pva < page_end) {
+                uint64_t chk_bda = 0;
+                if (vulkend_mem_bda_probe(mem_, as_nr, pva, VULKEND_ACCESS_READ, &chk_bda) && chk_bda != 0) break;
+                vulkend_page_info_t pi{};
+                uint64_t next_uma = 0;
+                if (!vulkend_mem_probe_page(mem_, as_nr, pva, &pi) ||
+                    (pi.perm_flags & VULKEND_ACCESS_READ) == 0u ||
+                    !resolve_uma_bda(pi.host_ptr, &next_uma) ||
+                    next_uma != uma_bda0 + zc_bytes) {
+                    break;
+                }
+                zc_bytes += 4096u;
+                pva += 4096ULL;
+            }
+            vulkend_mem_bda_register(mem_, as_nr, zc_base, zc_bytes, uma_bda0, VULKEND_ACCESS_READ);
+            prof_totals_.uma_zerocopy_pages += (zc_bytes >> 12);
+            continue;
+        }
         const uint64_t run_base = pva;
         size_t run_bytes = 0;
         while (pva < page_end) {
@@ -1716,6 +1861,8 @@ bool VulkanRuntime::stage_bda_pages_ro(uint32_t as_nr, uint64_t guest_va,
                 (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
                 break;
             }
+            uint64_t tmp_uma = 0;
+            if (resolve_uma_bda(pi.host_ptr, &tmp_uma)) break;
             run_bytes += 4096u;
             pva += 4096ULL;
         }
@@ -1780,6 +1927,35 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
             pva += 4096ULL;
             continue;
         }
+        vulkend_page_info_t pi0{};
+        if (!vulkend_mem_probe_page(mem_, as_nr, pva, &pi0) ||
+            (pi0.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+            return false;
+        }
+        uint64_t uma_bda0 = 0;
+        if (resolve_uma_bda(pi0.host_ptr, &uma_bda0)) {
+            const uint64_t zc_base = pva;
+            size_t zc_bytes = 4096u;
+            pva += 4096ULL;
+            while (pva < page_end) {
+                uint64_t chk_bda = 0;
+                if (vulkend_mem_bda_probe(mem_, as_nr, pva, VULKEND_ACCESS_WRITE, &chk_bda) && chk_bda != 0) break;
+                vulkend_page_info_t pi{};
+                uint64_t next_uma = 0;
+                if (!vulkend_mem_probe_page(mem_, as_nr, pva, &pi) ||
+                    (pi.perm_flags & VULKEND_ACCESS_READ) == 0u ||
+                    !resolve_uma_bda(pi.host_ptr, &next_uma) ||
+                    next_uma != uma_bda0 + zc_bytes) {
+                    break;
+                }
+                zc_bytes += 4096u;
+                pva += 4096ULL;
+            }
+            vulkend_mem_bda_register(mem_, as_nr, zc_base, zc_bytes,
+                                     uma_bda0, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+            prof_totals_.uma_zerocopy_pages += (zc_bytes >> 12);
+            continue;
+        }
         const uint64_t run_base = pva;
         size_t run_bytes = 0;
         while (pva < page_end) {
@@ -1792,6 +1968,8 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
                 (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
                 break;
             }
+            uint64_t tmp_uma = 0;
+            if (resolve_uma_bda(pi.host_ptr, &tmp_uma)) break;
             run_bytes += 4096u;
             pva += 4096ULL;
         }
@@ -1808,10 +1986,11 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
         }
         const uint8_t *snap_base = nullptr;
         if (out_writebacks) {
-            auto snap = std::make_unique<std::vector<uint8_t>>(run_bytes);
-            std::memcpy(snap->data(), alloc.cpu_ptr, run_bytes);
-            snap_base = snap->data();
-            batch_.bda_snaps.push_back(std::move(snap));
+            uint8_t *snap = acquire_bda_snap_locked(run_bytes);
+            if (snap) {
+                std::memcpy(snap, alloc.cpu_ptr, run_bytes);
+                snap_base = snap;
+            }
         }
         vulkend_mem_bda_register(mem_, as_nr, run_base, run_bytes,
                                  alloc.bda, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
@@ -2290,6 +2469,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     }
 
     if (!ensure_batch_open_locked()) return false;
+    close_active_render_pass_locked(batch_.cmd);
 
     /* Stage FAU, Fault Feedback SSBO, WLS/TLS, and BDA hash table (+ optional Tex/Samp dirs) into Arena */
     bool has_compute_tex_or_samp = false;
@@ -2692,8 +2872,41 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             if (page_already_staged(base_page)) continue;
             /* Walk contiguous mapped, unstaged pages with matching permissions (up to 16 MiB) without triggering fault callbacks. */
             const uint32_t page_perms = pi.perm_flags & (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
-            size_t span = 0;
             constexpr size_t kMaxFauSpan = 16u * 1024u * 1024u;
+            uint64_t uma_bda0 = 0;
+            if (resolve_uma_bda(pi.host_ptr, &uma_bda0)) {
+                size_t total_zc = 0;
+                while (total_zc < kMaxFauSpan) {
+                    const uint64_t run_va = base_page + total_zc;
+                    if (page_already_staged(run_va)) break;
+                    vulkend_page_info_t pr{};
+                    uint64_t run_bda = 0;
+                    if (!vulkend_mem_probe_page(mem_, job.as_nr, run_va, &pr) ||
+                        (pr.perm_flags & (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) != page_perms ||
+                        !resolve_uma_bda(pr.host_ptr, &run_bda)) {
+                        break;
+                    }
+                    size_t run_len = 4096u;
+                    while (total_zc + run_len < kMaxFauSpan) {
+                        const uint64_t next_va = run_va + run_len;
+                        if (page_already_staged(next_va)) break;
+                        vulkend_page_info_t pn{};
+                        uint64_t next_bda = 0;
+                        if (!vulkend_mem_probe_page(mem_, job.as_nr, next_va, &pn) ||
+                            (pn.perm_flags & (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) != page_perms ||
+                            !resolve_uma_bda(pn.host_ptr, &next_bda) ||
+                            next_bda != run_bda + run_len) {
+                            break;
+                        }
+                        run_len += 4096u;
+                    }
+                    vulkend_mem_bda_register(mem_, job.as_nr, run_va, run_len, run_bda, page_perms);
+                    prof_totals_.uma_zerocopy_pages += (run_len >> 12);
+                    total_zc += run_len;
+                }
+                continue;
+            }
+            size_t span = 0;
             while (span < kMaxFauSpan) {
                 const uint64_t cur_pva = base_page + span;
                 if (page_already_staged(cur_pva)) break;
@@ -2702,6 +2915,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                     (pchk.perm_flags & (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) != page_perms) {
                     break;
                 }
+                uint64_t tmp_uma = 0;
+                if (resolve_uma_bda(pchk.host_ptr, &tmp_uma)) break;
                 span += 4096u;
             }
             if (span == 0) continue;
@@ -2720,10 +2935,11 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 vulkend_mem_bda_register(mem_, job.as_nr, b.guest_va, b.size_bytes,
                                          b.alloc.bda, page_perms);
                 if ((page_perms & VULKEND_ACCESS_WRITE) != 0u) {
-                    auto snap = std::make_unique<std::vector<uint8_t>>(b.size_bytes);
-                    std::memcpy(snap->data(), b.alloc.cpu_ptr, b.size_bytes);
-                    b.snap_ptr = snap->data();
-                    batch_.bda_snaps.push_back(std::move(snap));
+                    uint8_t *snap = acquire_bda_snap_locked(b.size_bytes);
+                    if (snap) {
+                        std::memcpy(snap, b.alloc.cpu_ptr, b.size_bytes);
+                        b.snap_ptr = snap;
+                    }
                     batch_.ssbos.push_back(b);
                 }
             }

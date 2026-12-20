@@ -295,3 +295,21 @@ bool ukshim_phys_is_in_slab(const void *host_va)
 	pthread_mutex_unlock(&g_arena_lock);
 	return in_slab;
 }
+
+bool ukshim_phys_arena_get_slab(ukshim_phys_slab_info_t *out_info)
+{
+	if (!out_info)
+		return false;
+	pthread_mutex_lock(&g_arena_lock);
+	ensure_init_locked();
+	if (!g_slab_base) {
+		pthread_mutex_unlock(&g_arena_lock);
+		return false;
+	}
+	out_info->host_base = g_slab_base;
+	out_info->phys_base = UKSHIM_GPA_BASE;
+	out_info->size_bytes = SLAB_ARENA_BYTES;
+	out_info->memfd = g_slab_fd;
+	pthread_mutex_unlock(&g_arena_lock);
+	return true;
+}

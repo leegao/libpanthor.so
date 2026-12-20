@@ -155,6 +155,14 @@ typedef void (*MaliCsfGpuRunHookFn)(struct csffw_emu_state *st,
                                     const MaliCsfGpuRunInfo *info,
                                     void *user_data);
 
+/**
+ * Flush hook invoked before CSF sync/wait boundaries and at end of ring
+ * execution so async-batched GPU work becomes visible to guest memory.
+ */
+typedef void (*MaliCsfFlushHookFn)(struct csffw_emu_state *st,
+                                   uint64_t sync_va,
+                                   void *user_data);
+
 /** Per-ring execution telemetry counters populated by `csffw_emu_execute_ring`. */
 typedef struct MaliCsfExecStats {
     uint64_t nonzero_words;
@@ -242,6 +250,8 @@ struct csffw_emu_state {
     void *inject_mmu_fault_user;
     MaliCsfGpuRunHookFn gpu_run_hook_fn;
     void *gpu_run_hook_user;
+    MaliCsfFlushHookFn flush_hook_fn;
+    void *flush_hook_user;
     MaliCsfExecStats stats;
     bool trace_enabled;
     char dump_dir[512];
@@ -277,6 +287,14 @@ void csffw_emu_set_mmu_fault_injector(struct csffw_emu_state *st,
 void csffw_emu_set_gpu_run_hook(struct csffw_emu_state *st,
                                 MaliCsfGpuRunHookFn fn,
                                 void *user_data);
+
+/** Installs a per-state flush hook invoked at CSF sync and ring-end boundaries. */
+void csffw_emu_set_flush_hook(struct csffw_emu_state *st,
+                              MaliCsfFlushHookFn fn,
+                              void *user_data);
+
+/** Installs a process-wide fallback flush hook used when `st->flush_hook_fn` is NULL. */
+void csffw_set_default_flush_hook(MaliCsfFlushHookFn fn, void *user_data);
 
 /** Default GPU run stub: records endpoint job counts and traces wg/r33/srdt/spd/fbd. */
 void default_valhall_gpu_run_stub(struct csffw_emu_state *st,
