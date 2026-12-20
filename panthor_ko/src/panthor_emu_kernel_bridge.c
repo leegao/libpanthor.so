@@ -80,6 +80,16 @@ struct emu_state {
 };
 
 static pthread_mutex_t g_mmaps_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Phase 6D: Monotonic BO CPU-write generation counter bumped on BO_SYNC,
+ * VM_BIND, and GEM BO mmap so vulkend can validate NO_MMAP / sync-guarded
+ * resident surfaces in O(1) without hashing guest memory. */
+static _Atomic uint64_t g_panthor_bo_write_gen = 1;
+
+uint64_t panthor_emu_get_bo_write_gen(void)
+{
+	return __atomic_load_n(&g_panthor_bo_write_gen, __ATOMIC_ACQUIRE);
+}
 static struct emu_state g_emu = {
 	.lock = PTHREAD_MUTEX_INITIALIZER,
 	.next_client_id = 1,
@@ -925,11 +935,13 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			case DRM_PANTHOR_VM_CREATE: g_emu.stats.vm_creates++; break;
 			case DRM_PANTHOR_VM_BIND:
 				if (nterp_csf_bridge_flush_pending) nterp_csf_bridge_flush_pending();
+				__atomic_fetch_add(&g_panthor_bo_write_gen, 1, __ATOMIC_RELEASE);
 				g_emu.stats.vm_binds++;
 				ukshim_syncobj_mirror_push_all_local();
 				break;
 			case DRM_PANTHOR_BO_SYNC:
 				if (nterp_csf_bridge_flush_pending) nterp_csf_bridge_flush_pending();
+				__atomic_fetch_add(&g_panthor_bo_write_gen, 1, __ATOMIC_RELEASE);
 				break;
 			case DRM_PANTHOR_BO_CREATE: g_emu.stats.bo_creates++; break;
 			case DRM_PANTHOR_TILER_HEAP_CREATE: g_emu.stats.tiler_heap_creates++; break;
@@ -1038,6 +1050,7 @@ void *panthor_emu_mmap_drm(void *addr, size_t len, int prot, int flags, int fd, 
 						g_emu.mmaps[i].in_use = true;
 						g_emu.mmaps[i].addr = p;
 						g_emu.mmaps[i].len = len;
+					__atomic_fetch_add(&g_panthor_bo_write_gen, 1, __ATOMIC_RELEASE);
 						break;
 					}
 				}

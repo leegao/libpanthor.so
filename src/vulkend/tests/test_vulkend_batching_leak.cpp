@@ -2,6 +2,11 @@
 #include "vulkend/vulkend_graphics.h"
 #include "vulkend_csf_internal.h"
 #include "vulkend_csf_v10_v14_gen.h"
+#include "../src/runtime/vulkend_write_watch.h"
+#include <filesystem>
+#include <fstream>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <cmath>
 #include <cstdint>
@@ -871,6 +876,318 @@ static void test_phase6c_uma_zerocopy_and_tlb_invalidation() {
     std::free(slab_mem);
 }
 
+
+static void test_phase6d_write_watch_and_bo_gen() {
+    // Part A: Direct WriteWatchManager SIGSEGV write-fault & DYNAMIC auto-promotion test.
+    {
+        vulkend::rt::WriteWatchManager ww;
+        ww.set_enabled(true);
+
+        const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        const size_t buf_sz = page_sz * 2u;
+        void *mem = mmap(nullptr, buf_sz, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(mem != MAP_FAILED);
+        auto *bytes = static_cast<uint8_t *>(mem);
+        std::memset(bytes, 0x11, buf_sz);
+
+        uint64_t gen0 = 0;
+        CHECK(ww.arm_region(mem, buf_sz, 1u, &gen0));
+        CHECK(ww.self_test_passed());
+        CHECK(ww.is_clean(mem, buf_sz, gen0));
+
+        // CPU write must transparently trap, unprotect to PROT_WRITE, bump gen, and complete.
+        bytes[0] = 0x5Au;
+        bytes[page_sz + 7u] = 0xA5u;
+        CHECK(bytes[0] == 0x5Au);
+        CHECK(bytes[page_sz + 7u] == 0xA5u);
+        CHECK(!ww.is_clean(mem, buf_sz, gen0));
+
+        // Trigger > 2 faults within 4 frames to verify DYNAMIC auto-promotion.
+        bool promoted = false;
+        for (uint64_t f = 2u; f <= 5u; ++f) {
+            uint64_t g = 0;
+            if (!ww.arm_region(mem, buf_sz, f, &g)) {
+                promoted = true;
+                break;
+            }
+            bytes[f] = static_cast<uint8_t>(0x30u + f);
+        }
+        CHECK(promoted);
+        CHECK(ww.dynamic_promotions() >= 1u);
+
+        ww.unarm_all();
+        CHECK(munmap(mem, buf_sz) == 0);
+    }
+
+    // Part B: End-to-end BO-generation dirty tracking through vulkend graphics draws.
+    {
+        MockMmu mmu;
+        constexpr uint64_t kRtVa = 0x380000ULL;
+        constexpr uint64_t kVbVa = 0x381000ULL;
+        constexpr uint32_t kW = 16u, kH = 16u;
+
+        struct BoGenCtx {
+            MockMmu *base;
+            uint64_t vb_va;
+            uint64_t vb_gen;
+            static bool lookup(void *ctx, uint32_t as_nr, uint64_t va, vulkend_page_info_t *out) {
+                return MockMmu::lookup(static_cast<BoGenCtx *>(ctx)->base, as_nr, va, out);
+            }
+            static bool lookup_bo_gen(void *ctx, uint32_t /*as_nr*/, uint64_t va, size_t /*size*/,
+                                      uint64_t *out_gen, bool *out_no_mmap) {
+                auto *c = static_cast<BoGenCtx *>(ctx);
+                if (out_no_mmap) *out_no_mmap = false;
+                if (va >= c->vb_va && va < c->vb_va + 4096u) {
+                    if (out_gen) *out_gen = c->vb_gen;
+                    return true;
+                }
+                return false;
+            }
+        };
+        BoGenCtx bctx{&mmu, kVbVa, 1ULL};
+
+        struct Vtx { float x, y, r, g, b, a; };
+        const Vtx red_quad[6] = {
+            {-1.f, -1.f, 1.f, 0.f, 0.f, 1.f}, { 1.f, -1.f, 1.f, 0.f, 0.f, 1.f}, { 1.f,  1.f, 1.f, 0.f, 0.f, 1.f},
+            {-1.f, -1.f, 1.f, 0.f, 0.f, 1.f}, { 1.f,  1.f, 1.f, 0.f, 0.f, 1.f}, {-1.f,  1.f, 1.f, 0.f, 0.f, 1.f},
+        };
+        const Vtx blue_quad[6] = {
+            {-1.f, -1.f, 0.f, 0.f, 1.f, 1.f}, { 1.f, -1.f, 0.f, 0.f, 1.f, 1.f}, { 1.f,  1.f, 0.f, 0.f, 1.f, 1.f},
+            {-1.f, -1.f, 0.f, 0.f, 1.f, 1.f}, { 1.f,  1.f, 0.f, 0.f, 1.f, 1.f}, {-1.f,  1.f, 0.f, 0.f, 1.f, 1.f},
+        };
+        mmu.write(kVbVa, red_quad, sizeof(red_quad));
+        std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+        mmu.write(kRtVa, zeros.data(), zeros.size());
+
+        vulkend_config_t cfg{};
+        cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+        cfg.gpu_arch = 11u;
+        cfg.enable_async_batching = true;
+        cfg.force_sync_per_kick = false;
+        cfg.mem_ops.lookup_page = BoGenCtx::lookup;
+        cfg.mem_ops.lookup_bo_gen = BoGenCtx::lookup_bo_gen;
+        cfg.mem_ctx = &bctx;
+
+        struct vulkend_device *dev = vulkend_device_create(&cfg);
+        CHECK(dev != nullptr);
+        vulkend_shader_provider_ops_t ops{};
+        ops.name = "test_phase6d";
+        ops.translate_to_spirv = &provider_translate;
+        ops.free_spirv = &provider_free;
+        CHECK(vulkend_register_shader_provider(dev, &ops, nullptr, 100) == 0);
+
+        vulkend_graphics_pass_t pass = make_quad_pass(
+            0x6D00ULL, kRtVa, kVbVa, kW, kH,
+            VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+
+        // Draw 1 & 2 with bo_gen == 1 (red)
+        CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+        CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+        CHECK(vulkend_flush_pending(dev) == 0);
+        std::vector<uint8_t> px(kW * kH * 4u, 0u);
+        mmu.read(kRtVa, px.data(), px.size());
+        CHECK(px[(8u * kW + 8u) * 4u + 0u] == 255u && px[(8u * kW + 8u) * 4u + 2u] == 0u);
+
+        // Update VB to blue and bump bo_gen -> must re-upload and render blue!
+        mmu.write(kVbVa, blue_quad, sizeof(blue_quad));
+        bctx.vb_gen = 2ULL;
+        CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+        CHECK(vulkend_flush_pending(dev) == 0);
+        mmu.read(kRtVa, px.data(), px.size());
+        CHECK(px[(8u * kW + 8u) * 4u + 0u] == 0u && px[(8u * kW + 8u) * 4u + 2u] == 255u);
+
+        vulkend_device_destroy(dev);
+    }
+
+    std::printf("  [PASS] Phase 6D WriteWatchManager SIGSEGV + DYNAMIC auto-promotion + BO-gen tracking\n");
+}
+
+static void test_phase6e_sampler_cache_and_disk_pipeline_cache() {
+    namespace fs = std::filesystem;
+    const fs::path cache_dir = fs::current_path() / "test_phase6e_pipe_cache";
+    std::error_code ec;
+    fs::remove_all(cache_dir, ec);
+    fs::create_directories(cache_dir, ec);
+    setenv("VULKEND_PIPELINE_CACHE_DIR", cache_dir.c_str(), 1);
+    setenv("VULKEND_DISK_CACHE", "1", 1);
+
+    auto run_once = [&](bool expect_cache_file_present_before) {
+        if (expect_cache_file_present_before) {
+            bool found = false;
+            for (const auto &e : fs::directory_iterator(cache_dir)) {
+                if (e.path().extension() == ".bin" && fs::file_size(e.path()) > 0u) {
+                    found = true;
+                    break;
+                }
+            }
+            CHECK(found);
+        }
+
+        MockMmu mmu;
+        constexpr uint64_t kRtVa = 0x390000ULL;
+        constexpr uint64_t kVbVa = 0x391000ULL;
+        constexpr uint64_t kTexVa = 0x392000ULL;
+        constexpr uint32_t kW = 16u, kH = 16u;
+
+        struct Vtx { float x, y, r, g, b, a; };
+        const Vtx green_quad[6] = {
+            {-1.f, -1.f, 0.f, 1.f, 0.f, 1.f}, { 1.f, -1.f, 0.f, 1.f, 0.f, 1.f}, { 1.f,  1.f, 0.f, 1.f, 0.f, 1.f},
+            {-1.f, -1.f, 0.f, 1.f, 0.f, 1.f}, { 1.f,  1.f, 0.f, 1.f, 0.f, 1.f}, {-1.f,  1.f, 0.f, 1.f, 0.f, 1.f},
+        };
+        mmu.write(kVbVa, green_quad, sizeof(green_quad));
+        std::vector<uint8_t> tex(4u * 4u * 4u, 255u);
+        mmu.write(kTexVa, tex.data(), tex.size());
+        std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+        mmu.write(kRtVa, zeros.data(), zeros.size());
+
+        vulkend_config_t cfg{};
+        cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+        cfg.gpu_arch = 11u;
+        cfg.enable_async_batching = true;
+        cfg.force_sync_per_kick = false;
+        cfg.mem_ops.lookup_page = MockMmu::lookup;
+        cfg.mem_ctx = &mmu;
+
+        struct vulkend_device *dev = vulkend_device_create(&cfg);
+        CHECK(dev != nullptr);
+        vulkend_shader_provider_ops_t ops{};
+        ops.name = "test_phase6e";
+        ops.translate_to_spirv = &provider_translate;
+        ops.free_spirv = &provider_free;
+        CHECK(vulkend_register_shader_provider(dev, &ops, nullptr, 100) == 0);
+
+        vulkend_texture_desc_t td{};
+        td.slot = 0u;
+        td.guest_va = kTexVa;
+        td.mali_format = 187u; // R8G8B8A8_UNORM
+        td.width = 4u;
+        td.height = 4u;
+        td.depth = 1u;
+        td.mip_levels = 1u;
+        td.array_layers = 1u;
+        td.view_type = VK_IMAGE_VIEW_TYPE_2D;
+        td.row_stride = 16u;
+
+        vulkend_sampler_desc_t sd{};
+        sd.slot = 0u;
+        sd.mag_filter = VK_FILTER_LINEAR;
+        sd.min_filter = VK_FILTER_LINEAR;
+        sd.mip_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+
+        for (int i = 0; i < 6; ++i) {
+            vulkend_graphics_pass_t pass = make_quad_pass(
+                0x6E00ULL + static_cast<uint64_t>(i) * 0x100ULL, kRtVa, kVbVa, kW, kH,
+                (i == 0) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+                VK_ATTACHMENT_STORE_OP_STORE);
+            pass.textures = &td;
+            pass.texture_count = 1u;
+            pass.samplers = &sd;
+            pass.sampler_count = 1u;
+            CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+        }
+        CHECK(vulkend_flush_pending(dev) == 0);
+
+        std::vector<uint8_t> px(kW * kH * 4u, 0u);
+        mmu.read(kRtVa, px.data(), px.size());
+        CHECK(px[(8u * kW + 8u) * 4u + 1u] == 255u);
+        vulkend_device_destroy(dev);
+    };
+
+    run_once(false);
+    run_once(true);
+
+    unsetenv("VULKEND_PIPELINE_CACHE_DIR");
+    unsetenv("VULKEND_DISK_CACHE");
+    fs::remove_all(cache_dir, ec);
+    std::printf("  [PASS] Phase 6E SamplerCache reuse + disk VkPipelineCache atomic save & reload\n");
+}
+
+static void test_phase6f_frameslot_ring_and_dmabuf_and_trace() {
+    namespace fs = std::filesystem;
+    const fs::path trace_path = fs::current_path() / "test_phase6f_trace.json";
+    std::error_code ec;
+    fs::remove(trace_path, ec);
+    setenv("VULKEND_TRACE_JSON", trace_path.c_str(), 1);
+    setenv("VULKEND_MAX_INFLIGHT", "3", 1);
+
+    MockMmu mmu;
+    constexpr uint64_t kRtVa = 0x3A0000ULL;
+    constexpr uint64_t kVbVa = 0x3A1000ULL;
+    constexpr uint32_t kW = 16u, kH = 16u;
+
+    struct Vtx { float x, y, r, g, b, a; };
+    const Vtx yellow_quad[6] = {
+        {-1.f, -1.f, 1.f, 1.f, 0.f, 1.f}, { 1.f, -1.f, 1.f, 1.f, 0.f, 1.f}, { 1.f,  1.f, 1.f, 1.f, 0.f, 1.f},
+        {-1.f, -1.f, 1.f, 1.f, 0.f, 1.f}, { 1.f,  1.f, 1.f, 1.f, 0.f, 1.f}, {-1.f,  1.f, 1.f, 1.f, 0.f, 1.f},
+    };
+    mmu.write(kVbVa, yellow_quad, sizeof(yellow_quad));
+    std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+    mmu.write(kRtVa, zeros.data(), zeros.size());
+
+    vulkend_config_t cfg{};
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.gpu_arch = 11u;
+    cfg.enable_async_batching = true;
+    cfg.force_sync_per_kick = false;
+    cfg.mem_ops.lookup_page = MockMmu::lookup;
+    cfg.mem_ctx = &mmu;
+
+    struct vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+    vulkend_shader_provider_ops_t ops{};
+    ops.name = "test_phase6f";
+    ops.translate_to_spirv = &provider_translate;
+    ops.free_spirv = &provider_free;
+    CHECK(vulkend_register_shader_provider(dev, &ops, nullptr, 100) == 0);
+
+    // Issue 70 draws (> 64 batch cap) to trigger async FrameSlot ring submission before final flush.
+    for (int i = 0; i < 70; ++i) {
+        vulkend_graphics_pass_t pass = make_quad_pass(
+            0x6F00ULL + static_cast<uint64_t>(i) * 0x100ULL, kRtVa, kVbVa, kW, kH,
+            (i == 0) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+            VK_ATTACHMENT_STORE_OP_STORE);
+        CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+    }
+
+    // Exercise dma-buf export API cleanly (returns 0 + fd if ICD supports dma-buf, -1 on Lavapipe).
+    int dmabuf_fd = -1;
+    uint64_t mod = 0;
+    uint32_t stride = 0;
+    int exp_rc = vulkend_export_surface_dmabuf(dev, 0u, kRtVa, &dmabuf_fd, &mod, &stride);
+    CHECK(exp_rc == 0 || exp_rc == -1);
+    if (exp_rc == 0 && dmabuf_fd >= 0) {
+        close(dmabuf_fd);
+    }
+
+    CHECK(vulkend_flush_pending(dev) == 0);
+    vulkend_stats_t st{};
+    vulkend_get_stats(dev, &st);
+    CHECK(st.batched_graphics_passes == 70u);
+    CHECK(st.cmd_batches_submitted >= 2u);
+
+    std::vector<uint8_t> px(kW * kH * 4u, 0u);
+    mmu.read(kRtVa, px.data(), px.size());
+    CHECK(px[(8u * kW + 8u) * 4u + 0u] == 255u && px[(8u * kW + 8u) * 4u + 1u] == 255u &&
+          px[(8u * kW + 8u) * 4u + 2u] == 0u);
+
+    vulkend_device_destroy(dev);
+
+    // Verify Chrome/Perfetto trace JSON was emitted cleanly.
+    std::ifstream ifs(trace_path);
+    CHECK(ifs.good());
+    std::string json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    CHECK(json.find("{\"traceEvents\":[") == 0u);
+    CHECK(json.find("\"batch_async_submit\"") != std::string::npos);
+    CHECK(json.find("\"batch_sync_submit\"") != std::string::npos);
+
+    unsetenv("VULKEND_TRACE_JSON");
+    unsetenv("VULKEND_MAX_INFLIGHT");
+    fs::remove(trace_path, ec);
+    std::printf("  [PASS] Phase 6F N=3 FrameSlot async ring (70 draws, %llu batches) + dma-buf API (rc=%d) + Trace JSON\n",
+                static_cast<unsigned long long>(st.cmd_batches_submitted), exp_rc);
+}
+
 } // namespace
 
 int main() {
@@ -880,6 +1197,9 @@ int main() {
     test_phase3a_async_gfx_resident_and_static_buf();
     test_phase6b_resident_depth_coalesce_and_2d_array();
     test_phase6c_uma_zerocopy_and_tlb_invalidation();
+    test_phase6d_write_watch_and_bo_gen();
+    test_phase6e_sampler_cache_and_disk_pipeline_cache();
+    test_phase6f_frameslot_ring_and_dmabuf_and_trace();
     std::printf("=== ALL PASSED ===\n");
     return 0;
 }

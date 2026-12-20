@@ -267,13 +267,8 @@ bool exec_csf_fragment_clear(struct vulkend_mem *mem, uint32_t as_nr, uint64_t f
 extern "C" {
 
 uint64_t vulkend_hash_code(const void *data, size_t len) {
-    const auto *p = static_cast<const uint8_t *>(data);
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
+    if (!data || len == 0u) return 14695981039346656037ULL;
+    return vulkend::rt::fnv1a_bytes_64(data, len);
 }
 
 struct vulkend_device *vulkend_device_create(const vulkend_config_t *cfg) {
@@ -469,6 +464,16 @@ int vulkend_on_sync_add(struct vulkend_device *dev, uint32_t as_nr,
 int vulkend_flush_pending(struct vulkend_device *dev) {
     if (!dev) return -1;
     return dev->runtime.flush_pending(&dev->stats);
+}
+
+int vulkend_export_surface_dmabuf(struct vulkend_device *dev,
+                                  uint32_t as_nr,
+                                  uint64_t guest_va,
+                                  int *out_fd,
+                                  uint64_t *out_modifier,
+                                  uint32_t *out_stride) {
+    if (!dev || !out_fd) return -1;
+    return dev->runtime.export_surface_dmabuf(as_nr, guest_va, out_fd, out_modifier, out_stride);
 }
 
 int vulkend_register_phys_slab(struct vulkend_device *dev,

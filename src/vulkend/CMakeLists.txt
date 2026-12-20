@@ -23,6 +23,7 @@ add_library(vulkend STATIC
     src/runtime/vulkend_runtime.cpp
     src/runtime/vulkend_state.cpp
     src/runtime/vulkend_device.cpp
+    src/runtime/vulkend_write_watch.cpp
 )
 
 set_target_properties(vulkend PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

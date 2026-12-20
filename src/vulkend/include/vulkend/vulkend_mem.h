@@ -49,6 +49,14 @@ typedef struct vulkend_mem_ops {
                          size_t len,
                          void **out_host_ptr,
                          uint32_t *out_perm_flags);
+    /* Optional Phase 6D fast path: returns monotonic BO CPU-write generation
+     * and whether the backing BO was created with NO_MMAP (CPU-inaccessible). */
+    bool (*lookup_bo_gen)(void *ctx,
+                          uint32_t as_nr,
+                          uint64_t gpu_va,
+                          size_t len,
+                          uint64_t *out_gen,
+                          bool *out_no_mmap);
 } vulkend_mem_ops_t;
 
 typedef struct vulkend_mem_status {
@@ -102,6 +110,21 @@ bool vulkend_mem_probe_page(struct vulkend_mem *mem,
                             uint32_t as_nr,
                             uint64_t gpu_va,
                             vulkend_page_info_t *out_info);
+
+/** Phase 6D: O(1) BO generation lookup (returns false if mem_ops.lookup_bo_gen is unset). */
+bool vulkend_mem_lookup_bo_gen(struct vulkend_mem *mem,
+                               uint32_t as_nr,
+                               uint64_t gpu_va,
+                               size_t len,
+                               uint64_t *out_gen,
+                               bool *out_no_mmap);
+
+/** Phase 6D: Returns contiguous host CPU pointer for [gpu_va, gpu_va + len) if available. */
+bool vulkend_mem_lookup_host_range(struct vulkend_mem *mem,
+                                   uint32_t as_nr,
+                                   uint64_t gpu_va,
+                                   size_t len,
+                                   void **out_host_ptr);
 
 /**
  * Updates/populates a CPU-accessible 2-level Guest-VA-to-Host-BDA radix table

@@ -817,17 +817,7 @@ ResidentSurfaceEntry *VulkanRuntime::find_resident_surface_locked(const Resident
 }
 
 size_t VulkanRuntime::resident_surface_budget_bytes() const {
-    static const size_t budget = []() -> size_t {
-        const char *env = std::getenv("VULKEND_RESIDENT_BUDGET_MB");
-        if (env && env[0] != '\0') {
-            long mb = std::atol(env);
-            if (mb >= 16 && mb <= 4096) {
-                return static_cast<size_t>(mb) * 1024u * 1024u;
-            }
-        }
-        return kMaxResidentSurfaceBytes;
-    }();
-    return budget;
+    return env_.resident_budget_bytes ? env_.resident_budget_bytes : kMaxResidentSurfaceBytes;
 }
 
 ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
@@ -873,6 +863,7 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
             return nullptr;
         }
         auto &ve = victim->second;
+        if (ve.watch_host_ptr) write_watch_.unarm_region(ve.watch_host_ptr, ve.watch_len);
         if (ve.view != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, ve.view, nullptr);
         if (ve.image != VK_NULL_HANDLE && vk_.destroy_image) vk_.destroy_image(device_, ve.image, nullptr);
         if (ve.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, ve.mem, nullptr);
@@ -899,7 +890,71 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
     const VkImageViewType vt = key.view_type ? key.view_type : VK_IMAGE_VIEW_TYPE_2D;
     const VkImageAspectFlags aspect = key.aspect_mask ? key.aspect_mask : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
     OwnedImage img{};
-    if (!create_owned_image(*this, image_type_for_view(vt), vt,
+    bool dmabuf_ok = false;
+    uint32_t dmabuf_stride = row_stride;
+    if (env_.wsi_zerocopy && has_ext_mem_fd_ && has_ext_mem_dmabuf_ &&
+        is_simple_2d_color && key.samples == VK_SAMPLE_COUNT_1_BIT &&
+        vk_.create_image && vk_.alloc_mem && vk_.bind_img_mem && vk_.create_image_view) {
+        VkExternalMemoryImageCreateInfo emi{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+        emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.pNext = &emi;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = key.vk_format;
+        ici.extent = {key.width, key.height, 1u};
+        ici.mipLevels = 1u;
+        ici.arrayLayers = 1u;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_LINEAR;
+        ici.usage = usage;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage dimg = VK_NULL_HANDLE;
+        if (vk_.create_image(device_, &ici, nullptr, &dimg) == VK_SUCCESS) {
+            VkMemoryRequirements req{};
+            vk_.get_img_mem_req(device_, dimg, &req);
+            uint32_t mt = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mt == UINT32_MAX) mt = find_memory_type(req.memoryTypeBits, 0);
+            VkExportMemoryAllocateInfo emai{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+            emai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.pNext = &emai;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = mt;
+            VkDeviceMemory dmem = VK_NULL_HANDLE;
+            if (mt != UINT32_MAX && vk_.alloc_mem(device_, &mai, nullptr, &dmem) == VK_SUCCESS) {
+                if (vk_.bind_img_mem(device_, dimg, dmem, 0) == VK_SUCCESS) {
+                    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                    ivci.image = dimg;
+                    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                    ivci.format = key.vk_format;
+                    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                    VkImageView dview = VK_NULL_HANDLE;
+                    if (vk_.create_image_view(device_, &ivci, nullptr, &dview) == VK_SUCCESS) {
+                        img.image = dimg;
+                        img.mem = dmem;
+                        img.view = dview;
+                        dmabuf_ok = true;
+                        if (vk_.get_img_subresource_layout) {
+                            VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u};
+                            VkSubresourceLayout lay{};
+                            vk_.get_img_subresource_layout(device_, dimg, &sub, &lay);
+                            if (lay.rowPitch > 0) dmabuf_stride = static_cast<uint32_t>(lay.rowPitch);
+                        }
+                    } else {
+                        vk_.free_mem(device_, dmem, nullptr);
+                        vk_.destroy_image(device_, dimg, nullptr);
+                    }
+                } else {
+                    vk_.free_mem(device_, dmem, nullptr);
+                    vk_.destroy_image(device_, dimg, nullptr);
+                }
+            } else {
+                vk_.destroy_image(device_, dimg, nullptr);
+            }
+        }
+    }
+    if (!dmabuf_ok && !create_owned_image(*this, image_type_for_view(vt), vt,
                             key.vk_format, aspect,
                             key.samples, key.width, key.height, eff_depth, eff_mips, eff_layers,
                             usage, nullptr, &img)) {
@@ -930,6 +985,9 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
     entry.last_guest_hash = 0;
     entry.byte_size = surf_bytes;
     entry.lru_tick = ++cache_lru_clock_;
+    entry.dmabuf_exportable = dmabuf_ok;
+    entry.dmabuf_modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
+    entry.dmabuf_stride = dmabuf_stride;
 
     auto [ins_it, _] = resident_surfaces_.emplace(key, entry);
     resident_surface_bytes_ += surf_bytes;
@@ -1376,8 +1434,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const bool want_ts = ((pass->timestamp_begin_va != 0 || pass->timestamp_end_va != 0) &&
                           vk_.create_query_pool && vk_.cmd_reset_query_pool &&
                           vk_.cmd_write_timestamp && vk_.get_query_pool_results);
-    const bool dump_enabled = (std::getenv("PANTHOR_DUMP_PASSES") &&
-                               std::getenv("PANTHOR_DUMP_PASSES")[0] != '\0');
+    const bool dump_enabled = env_.dump_passes;
     const bool ds_needs_readback =
         pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
         pass->ds.guest_va != 0 && ds_fmt.is_depth;
@@ -1390,14 +1447,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         (!ds_needs_readback || resident_ds != nullptr) &&
         !has_input_attachments;
 
-    static const bool lazy_d2h_enabled = []() {
-        const char *e = std::getenv("VULKEND_LAZY_D2H");
-        return !(e && e[0] == '0' && e[1] == '\0');
-    }();
-    /* Flush any open batch before non-batchable passes or when hitting batch kick cap. */
+    const bool lazy_d2h_enabled = env_.lazy_d2h;
+    /* Flush any open batch before non-batchable passes or when hitting batch kick cap.
+     * Phase 6F: On capacity flush with lazy D2H, submit asynchronously into the N=3
+     * FrameSlot ring (wait_gpu=false) to overlap CPU recording with GPU execution. */
     if (batch_.cmd != VK_NULL_HANDLE && (!can_batch_gfx || batch_.kick_count >= 64u)) {
         const bool flush_surfaces = !can_batch_gfx || !lazy_d2h_enabled;
-        if (!flush_batch_locked(stats, flush_surfaces)) {
+        const bool wait_gpu = flush_surfaces;
+        if (!flush_batch_locked(stats, flush_surfaces, wait_gpu)) {
             cleanup();
             return false;
         }
@@ -1536,14 +1593,49 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     prof_totals_.resident_tex_hits++;
                     continue;
                 }
+                const size_t tex_watch_bytes =
+                    is_simple_2d_tex
+                        ? surface_guest_byte_size(static_cast<vulkend_block_format_t>(tkey.block_format),
+                                                  &td.afbc_desc, td.width, td.height, tfmt.bytes_per_block,
+                                                  (tkey.block_format == static_cast<uint32_t>(VULKEND_BLOCK_AFBC) ||
+                                                   tkey.block_format == static_cast<uint32_t>(VULKEND_BLOCK_AFBC_TILED))
+                                                      ? 0u : td.row_stride)
+                        : 0u;
+                uint64_t tex_bo_gen = 0u;
+                bool tex_no_mmap = false;
+                const bool tex_has_bo_gen =
+                    env_.bo_gen_tracking && tex_watch_bytes > 0u &&
+                    vulkend_mem_lookup_bo_gen(mem_, pass->as_nr, td.guest_va, tex_watch_bytes,
+                                              &tex_bo_gen, &tex_no_mmap);
                 if (tre && !tre->dirty_on_gpu &&
                     tre->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-                    tre->last_guest_hash != 0u &&
-                    tre->last_verified_batch_seq == batch_seq_) {
-                    bound_tex_views[td.slot] = tre->view;
-                    if (stats) stats->resident_tex_hits++;
-                    prof_totals_.resident_tex_hits++;
-                    continue;
+                    tre->last_guest_hash != 0u) {
+                    if (tre->last_verified_batch_seq == batch_seq_) {
+                        bound_tex_views[td.slot] = tre->view;
+                        if (stats) stats->resident_tex_hits++;
+                        prof_totals_.resident_tex_hits++;
+                        continue;
+                    }
+                    /* Phase 6D Tier 1: O(1) BO generation check for NO_MMAP textures. */
+                    if (tex_has_bo_gen && tex_bo_gen != 0u && tre->bo_gen == tex_bo_gen &&
+                        (tex_no_mmap || tre->bo_no_mmap)) {
+                        tre->last_verified_batch_seq = batch_seq_;
+                        bound_tex_views[td.slot] = tre->view;
+                        if (stats) stats->resident_tex_hits++;
+                        prof_totals_.resident_tex_hits++;
+                        prof_totals_.bo_gen_hits++;
+                        continue;
+                    }
+                    /* Phase 6D Tier 2: O(1) mprotect write-watch check (zero CPU hashing). */
+                    if (env_.write_watch && tre->watch_host_ptr != nullptr &&
+                        write_watch_.is_clean(tre->watch_host_ptr, tre->watch_len, tre->watch_gen)) {
+                        tre->last_verified_batch_seq = batch_seq_;
+                        bound_tex_views[td.slot] = tre->view;
+                        if (stats) stats->resident_tex_hits++;
+                        prof_totals_.resident_tex_hits++;
+                        prof_totals_.write_watch_hits++;
+                        continue;
+                    }
                 }
                 const auto eff_bf = static_cast<vulkend_block_format_t>(tkey.block_format);
                 const uint32_t eff_stride =
@@ -1657,6 +1749,18 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     tre->last_guest_hash != 0u &&
                     tre->last_guest_hash == tex_raw_hash) {
                     tre->last_verified_batch_seq = batch_seq_;
+                    if (tex_has_bo_gen) { tre->bo_gen = tex_bo_gen; tre->bo_no_mmap = tex_no_mmap; }
+                    if (env_.write_watch && is_simple_2d_tex && tex_watch_bytes >= 4096u) {
+                        void *hp = nullptr;
+                        if (vulkend_mem_lookup_host_range(mem_, pass->as_nr, td.guest_va, tex_watch_bytes, &hp)) {
+                            uint64_t wgen = 0u;
+                            if (write_watch_.arm_region(hp, tex_watch_bytes, batch_seq_, &wgen)) {
+                                tre->watch_host_ptr = hp;
+                                tre->watch_len = tex_watch_bytes;
+                                tre->watch_gen = wgen;
+                            }
+                        }
+                    }
                     bound_tex_views[td.slot] = tre->view;
                     if (stats) stats->resident_tex_hits++;
                     prof_totals_.resident_tex_hits++;
@@ -1772,13 +1876,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 }
             }
 
-            if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 3) {
+            if (env_.exec_debug >= 3) {
                 size_t nz = 0;
                 for (uint8_t b : linear_tex) if (b != 0) ++nz;
                 std::fprintf(stderr, "[vulkend_tex] slot=%u %ux%u mips=%u layers=%u bf=%u bytes=%zu nz=%zu\n",
                              td.slot, td.width, td.height, mips, layers, (unsigned)td.block_format, linear_tex.size(), nz);
             }
-            if (const char *dump_dir = std::getenv("PANTHOR_DUMP_PASSES"); dump_dir && dump_dir[0] != '\0') {
+            if (env_.dump_passes) { const char *dump_dir = env_.dump_passes_dir.c_str();
                 ::mkdir(dump_dir, 0755);
                 const uint64_t cur_seq = g_dump_pass_seq.load(std::memory_order_relaxed);
                 char tpath[512];
@@ -1816,6 +1920,29 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 cache_dst->dirty_on_gpu = false;
                 cache_dst->last_guest_hash = tex_raw_hash;
                 cache_dst->last_verified_batch_seq = batch_seq_;
+                if (env_.bo_gen_tracking && is_simple_2d_tex) {
+                    uint64_t bg = 0u; bool nm = false;
+                    size_t sb = surface_guest_byte_size(static_cast<vulkend_block_format_t>(tkey.block_format),
+                                                        &td.afbc_desc, td.width, td.height, tfmt.bytes_per_block,
+                                                        (tkey.block_format == static_cast<uint32_t>(VULKEND_BLOCK_AFBC) ||
+                                                         tkey.block_format == static_cast<uint32_t>(VULKEND_BLOCK_AFBC_TILED))
+                                                            ? 0u : td.row_stride);
+                    if (sb > 0u && vulkend_mem_lookup_bo_gen(mem_, pass->as_nr, td.guest_va, sb, &bg, &nm)) {
+                        cache_dst->bo_gen = bg;
+                        cache_dst->bo_no_mmap = nm;
+                    }
+                    if (env_.write_watch && sb >= 4096u) {
+                        void *hp = nullptr;
+                        if (vulkend_mem_lookup_host_range(mem_, pass->as_nr, td.guest_va, sb, &hp)) {
+                            uint64_t wgen = 0u;
+                            if (write_watch_.arm_region(hp, sb, batch_seq_, &wgen)) {
+                                cache_dst->watch_host_ptr = hp;
+                                cache_dst->watch_len = sb;
+                                cache_dst->watch_gen = wgen;
+                            }
+                        }
+                    }
+                }
                 bound_tex_views[td.slot] = cache_dst->view;
             } else {
                 bound_tex_views[td.slot] = tex_images[i].view;
@@ -1834,56 +1961,20 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 cleanup();
                 return false;
             }
-            VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-            if (has_non_seamless_cube_map_ && sd.non_seamless_cube_map) {
-                sci.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
-            }
-            sci.magFilter = sd.mag_filter;
-            sci.minFilter = sd.min_filter;
-            sci.mipmapMode = sd.mip_mode;
-            sci.addressModeU = sd.address_u;
-            sci.addressModeV = sd.address_v;
-            sci.addressModeW = sd.address_w;
-            sci.mipLodBias = sd.lod_bias;
-            sci.compareEnable = sd.compare_enable ? VK_TRUE : VK_FALSE;
-            sci.compareOp = sd.compare_op;
-            sci.minLod = sd.min_lod;
-            sci.maxLod = sd.max_lod >= sd.min_lod ? sd.max_lod : sd.min_lod;
-            if (sd.anisotropy_enable && has_sampler_anisotropy_) {
-                sci.anisotropyEnable = VK_TRUE;
-                sci.maxAnisotropy = std::min(sd.max_anisotropy > 1.0f ? sd.max_anisotropy : 1.0f,
-                                             max_sampler_anisotropy_);
-            }
-            sci.borderColor = sd.use_custom_border_color
-                                  ? (has_custom_border_color_ ? VK_BORDER_COLOR_FLOAT_CUSTOM_EXT
-                                                              : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK)
-                                  : sd.border_color;
-            VkSamplerReductionModeCreateInfo red_ci{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
-            VkSamplerCustomBorderColorCreateInfoEXT cbc_ci{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
-            if (sd.reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
-                red_ci.reductionMode = sd.reduction_mode;
-                red_ci.pNext = sci.pNext;
-                sci.pNext = &red_ci;
-            }
-            if (sd.use_custom_border_color && has_custom_border_color_) {
-                std::memcpy(cbc_ci.customBorderColor.uint32, sd.custom_border_rgba, sizeof(sd.custom_border_rgba));
-                cbc_ci.format = VK_FORMAT_UNDEFINED;
-                cbc_ci.pNext = sci.pNext;
-                sci.pNext = &cbc_ci;
-            }
-            VkSampler samp = VK_NULL_HANDLE;
-            if (vk_.create_sampler(device_, &sci, nullptr, &samp) != VK_SUCCESS) {
+            VkSampler samp = get_or_create_sampler_locked(sd);
+            if (samp == VK_NULL_HANDLE) {
                 cleanup();
                 return false;
             }
-            samplers_to_destroy.push_back(samp);
             bound_samplers[sd.slot] = samp;
-            if (pass->sampler_count == 1u) { for (uint32_t j = 0; j < VULKEND_MAX_GFX_SAMPLERS; ++j) bound_samplers[j] = samp; }
-            if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 3) {
+            if (pass->sampler_count == 1u) {
+                for (uint32_t j = 0; j < VULKEND_MAX_GFX_SAMPLERS; ++j) bound_samplers[j] = samp;
+            }
+            if (env_.exec_debug >= 3) {
                 std::fprintf(stderr, "[vulkend_smp] slot=%u addr=(%u,%u,%u) min=%u mag=%u mip=%u lod=[%.2f,%.2f] nscm=%u\n",
-                             sd.slot, (unsigned)sci.addressModeU, (unsigned)sci.addressModeV, (unsigned)sci.addressModeW,
-                             (unsigned)sci.minFilter, (unsigned)sci.magFilter, (unsigned)sci.mipmapMode,
-                             (double)sci.minLod, (double)sci.maxLod, (unsigned)sd.non_seamless_cube_map);
+                             sd.slot, (unsigned)sd.address_u, (unsigned)sd.address_v, (unsigned)sd.address_w,
+                             (unsigned)sd.min_filter, (unsigned)sd.mag_filter, (unsigned)sd.mip_mode,
+                             (double)sd.min_lod, (double)sd.max_lod, (unsigned)sd.non_seamless_cube_map);
             }
         }
     }
@@ -2498,10 +2589,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             for (const auto &tbl : fs_srt_tables) {
                 for (const auto &buf : tbl.buffers) {
                     if (buf.address == 0 || buf.size_bytes == 0 || buf.size_bytes > (16ULL << 20)) continue;
-                    static const bool force_fs_rw = []() {
-                        const char *e = std::getenv("VULKEND_FORCE_FS_BUF_BDA_RW");
-                        return e != nullptr && e[0] == '1';
-                    }();
+                    const bool force_fs_rw = env_.force_fs_buf_bda_rw;
                     vulkend_page_info_t bpi{};
                     const bool writable = force_fs_rw &&
                                           vulkend_mem_probe_page(mem_, pass->as_nr, buf.address & ~0xFFFULL, &bpi) &&
@@ -2725,7 +2813,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
     std::vector<BatchedSsbo> gfx_indirect_ssbos;
     if (has_bda_ && pass->frag_use_bda_tex && !fs_srt_tables.empty()) {
-        if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 2) {
+        if (env_.exec_debug >= 2) {
             size_t nt = 0, ns = 0, nu = 0;
             for (const auto &tbl : fs_srt_tables) {
                 nt += tbl.textures.size();
@@ -2804,10 +2892,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     }
                     /* Stage sampled texture planes read-only by default to avoid copying multi-MB
                      * textures back to guest RAM every batch (storage writes trigger BDA perm fault). */
-                    static const bool force_tex_rw = []() {
-                        const char *e = std::getenv("VULKEND_FORCE_TEX_BDA_RW");
-                        return e != nullptr && e[0] == '1';
-                    }();
+                    const bool force_tex_rw = env_.force_tex_bda_rw;
                     if (force_tex_rw) {
                         vulkend_page_info_t tpi{};
                         const bool tex_writable =
@@ -2905,10 +2990,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 add_guest_root(buf.address, buf.size_bytes);
             }
         }
-        static const bool gfx_ind_rw = []() {
-            const char *e = std::getenv("VULKEND_FORCE_INDIRECT_BDA_RW");
-            return e != nullptr && e[0] == '1';
-        }();
+        const bool gfx_ind_rw = env_.force_indirect_bda_rw;
         stage_indirect_bda_ptrs(pass->as_nr, &gfx_indirect_ssbos, stats, 3u,
                                 pass->fs_fau_words, fs_fau_n, &gfx_roots, gfx_ind_rw);
         if (vs_fau_n >= 2u) {
@@ -2960,7 +3042,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
         }
         if (pass->vs_use_bda_attr) {
-            if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 3) {
+            if (env_.exec_debug >= 3) {
                 const auto *vf = static_cast<const float *>(vs_fau_alloc.cpu_ptr);
                 std::fprintf(stderr, "[vulkend_attr] vs_fau[0..5]=(%.3f,%.3f,%.3f,%.3f,%.3f,%.3f) fau6=0x%x meta=(%.5f,%.5f)\n",
                              vf[0], vf[1], vf[2], vf[3], vf[4], vf[5],
@@ -2988,10 +3070,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
 
-    static const bool coalesce_draws_enabled = []() {
-        const char *e = std::getenv("VULKEND_COALESCE_DRAWS");
-        return !(e && e[0] == '0' && e[1] == '\0');
-    }();
+    const bool coalesce_draws_enabled = env_.coalesce_draws;
     const uint32_t eff_view_mask = has_multiview_ ? pass->view_mask : 0u;
     const uint32_t eff_layer_count = (eff_view_mask != 0u) ? 1u : (pass->layer_count > 1u ? pass->layer_count : 1u);
 
@@ -3802,10 +3881,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         return false;
     }
 
-    static const bool prof_gfx = []() {
-        const char *e = std::getenv("VULKEND_PROFILE");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
+    const bool prof_gfx = (env_.profile_level > 0);
     const auto t_gfx_sub0 = prof_gfx ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
     uint64_t tval = 0;
@@ -3827,7 +3903,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const uint32_t gfx_fault_pc = fb ? fb[4] : 0u;
     const uint32_t gfx_fault_acc = fb ? fb[5] : 0u;
     const uint32_t gfx_fault_type = fb ? fb[1] : 0u;
-    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) >= 3 && pass->vs_use_bda_attr) {
+    if (env_.exec_debug >= 3 && pass->vs_use_bda_attr) {
         std::fprintf(stderr, "[vulkend_attr_post] fault_fb=(%u,%u,va=0x%llx,pc=%u,acc=%u)\n",
                      gfx_fault_count, gfx_fault_type, (unsigned long long)gfx_fault_va,
                      gfx_fault_pc, gfx_fault_acc);
@@ -3857,7 +3933,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             return false;
         }
     }
-    if (const char *dump_dir = std::getenv("PANTHOR_DUMP_PASSES"); dump_dir && dump_dir[0] != '\0') {
+    if (env_.dump_passes) { const char *dump_dir = env_.dump_passes_dir.c_str();
         ::mkdir(dump_dir, 0755);
         const uint64_t seq = g_dump_pass_seq.fetch_add(1u, std::memory_order_relaxed);
         char meta_path[512];

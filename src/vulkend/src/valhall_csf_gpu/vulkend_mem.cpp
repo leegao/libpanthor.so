@@ -86,6 +86,50 @@ struct vulkend_mem *vulkend_mem_create(const vulkend_mem_ops_t *ops, void *ops_c
     return mem;
 }
 
+bool vulkend_mem_lookup_bo_gen(struct vulkend_mem *mem,
+                               uint32_t as_nr,
+                               uint64_t gpu_va,
+                               size_t len,
+                               uint64_t *out_gen,
+                               bool *out_no_mmap) {
+    if (!mem || !mem->ops.lookup_bo_gen || !out_gen || len == 0u) return false;
+    bool no_mmap = false;
+    uint64_t gen = 0u;
+    if (!mem->ops.lookup_bo_gen(mem->ops_ctx, as_nr, gpu_va, len, &gen, &no_mmap)) {
+        return false;
+    }
+    *out_gen = gen;
+    if (out_no_mmap) *out_no_mmap = no_mmap;
+    return true;
+}
+
+bool vulkend_mem_lookup_host_range(struct vulkend_mem *mem,
+                                   uint32_t as_nr,
+                                   uint64_t gpu_va,
+                                   size_t len,
+                                   void **out_host_ptr) {
+    if (!mem || !out_host_ptr || len == 0u) return false;
+    if (mem->ops.lookup_range) {
+        void *hp = nullptr;
+        uint32_t perms = 0u;
+        if (mem->ops.lookup_range(mem->ops_ctx, as_nr, gpu_va, len, &hp, &perms) && hp) {
+            *out_host_ptr = hp;
+            return true;
+        }
+    }
+    /* Single-page fallback via lookup_page */
+    const uint64_t start_vpn = gpu_va >> 12;
+    const uint64_t end_vpn = (gpu_va + len - 1u) >> 12;
+    if (start_vpn == end_vpn) {
+        vulkend_page_info_t pi{};
+        if (vulkend_mem_probe_page(mem, as_nr, gpu_va, &pi) && pi.valid && pi.host_ptr) {
+            *out_host_ptr = static_cast<uint8_t *>(pi.host_ptr) + (gpu_va & 0xFFFu);
+            return true;
+        }
+    }
+    return false;
+}
+
 void vulkend_mem_invalidate_tlb(struct vulkend_mem *mem) {
     if (!mem) return;
     mem->mem_id = g_vulkend_mem_next_id.fetch_add(1u, std::memory_order_relaxed);

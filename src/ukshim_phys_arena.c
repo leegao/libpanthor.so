@@ -30,23 +30,57 @@ struct ext_region {
 static pthread_mutex_t g_arena_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_slab_base = NULL;
 static int g_slab_fd = -1;
-static uint8_t g_slab_bitmap[SLAB_ARENA_PAGES / 8];
+#define SLAB_BITMAP_WORDS (SLAB_ARENA_PAGES / 64)
+static uint64_t g_slab_bitmap[SLAB_BITMAP_WORDS];
+static size_t g_next_free_word = 0;
 static uint64_t g_next_ext_gpa = UKSHIM_GPA_BASE + SLAB_ARENA_BYTES;
 static struct ext_region g_ext_regions[MAX_EXT_REGIONS];
 
-static bool bitmap_test(size_t bit)
+static inline bool bitmap_test(size_t bit)
 {
-	return (g_slab_bitmap[bit >> 3] & (1U << (bit & 7))) != 0;
+	return (g_slab_bitmap[bit >> 6] & (1ULL << (bit & 63))) != 0;
 }
 
-static void bitmap_set(size_t bit)
+static inline void bitmap_set(size_t bit)
 {
-	g_slab_bitmap[bit >> 3] |= (uint8_t)(1U << (bit & 7));
+	g_slab_bitmap[bit >> 6] |= (1ULL << (bit & 63));
 }
 
-static void bitmap_clear(size_t bit)
+static inline void bitmap_clear(size_t bit)
 {
-	g_slab_bitmap[bit >> 3] &= (uint8_t)~(1U << (bit & 7));
+	g_slab_bitmap[bit >> 6] &= ~(1ULL << (bit & 63));
+}
+
+static inline void bitmap_set_range(size_t start, size_t count)
+{
+	size_t i = start;
+	size_t end = start + count;
+	while (i < end && (i & 63) != 0) {
+		bitmap_set(i++);
+	}
+	while (i + 64 <= end) {
+		g_slab_bitmap[i >> 6] = ~0ULL;
+		i += 64;
+	}
+	while (i < end) {
+		bitmap_set(i++);
+	}
+}
+
+static inline void bitmap_clear_range(size_t start, size_t count)
+{
+	size_t i = start;
+	size_t end = start + count;
+	while (i < end && (i & 63) != 0) {
+		bitmap_clear(i++);
+	}
+	while (i + 64 <= end) {
+		g_slab_bitmap[i >> 6] = 0ULL;
+		i += 64;
+	}
+	while (i < end) {
+		bitmap_clear(i++);
+	}
 }
 
 static void ensure_init_locked(void)
@@ -91,6 +125,7 @@ void ukshim_phys_arena_reset(void)
 {
 	pthread_mutex_lock(&g_arena_lock);
 	memset(g_slab_bitmap, 0, sizeof(g_slab_bitmap));
+	g_next_free_word = 0;
 	memset(g_ext_regions, 0, sizeof(g_ext_regions));
 	g_next_ext_gpa = UKSHIM_GPA_BASE + SLAB_ARENA_BYTES;
 	pthread_mutex_unlock(&g_arena_lock);
@@ -115,34 +150,61 @@ void *ukshim_phys_alloc_pages(size_t nr_pages, uint64_t *out_gpa)
 
 	size_t found = SLAB_ARENA_PAGES;
 	if (nr_pages == 1) {
-		for (size_t byte_idx = 0; byte_idx < sizeof(g_slab_bitmap); byte_idx++) {
-			if (g_slab_bitmap[byte_idx] == 0xFFU)
+		size_t start_w = g_next_free_word < SLAB_BITMAP_WORDS ? g_next_free_word : 0;
+		for (size_t step = 0; step < SLAB_BITMAP_WORDS; step++) {
+			size_t w = start_w + step;
+			if (w >= SLAB_BITMAP_WORDS)
+				w -= SLAB_BITMAP_WORDS;
+			uint64_t inv = ~g_slab_bitmap[w];
+			if (inv == 0ULL)
 				continue;
-			for (size_t bit = 0; bit < 8; bit++) {
-				if ((g_slab_bitmap[byte_idx] & (1U << bit)) == 0) {
-					size_t idx = (byte_idx << 3) | bit;
-					bitmap_set(idx);
-					found = idx;
-					break;
-				}
-			}
-			if (found != SLAB_ARENA_PAGES)
-				break;
+			unsigned bit = (unsigned)__builtin_ctzll(inv);
+			g_slab_bitmap[w] |= (1ULL << bit);
+			g_next_free_word = (g_slab_bitmap[w] == ~0ULL) ? ((w + 1) % SLAB_BITMAP_WORDS) : w;
+			found = (w << 6) | bit;
+			break;
 		}
 	} else {
-		for (size_t i = 0; i + nr_pages <= SLAB_ARENA_PAGES; i += align) {
-			bool ok = true;
-			for (size_t j = 0; j < nr_pages; j++) {
-				if (bitmap_test(i + j)) {
-					ok = false;
+		size_t start_page = (g_next_free_word << 6);
+		if (align > 1)
+			start_page = (start_page + align - 1) & ~(align - 1);
+		for (int pass = 0; pass < 2 && found == SLAB_ARENA_PAGES; pass++) {
+			size_t lo = (pass == 0) ? start_page : 0;
+			size_t hi = (pass == 0) ? SLAB_ARENA_PAGES : start_page;
+			for (size_t i = lo; i + nr_pages <= hi; ) {
+				/* Fast word-skip when the current 64-page word is completely full. */
+				if (g_slab_bitmap[i >> 6] == ~0ULL) {
+					size_t next = ((i >> 6) + 1) << 6;
+					if (align > 1)
+						next = (next + align - 1) & ~(align - 1);
+					i = next;
+					continue;
+				}
+				bool ok = true;
+				size_t j = 0;
+				while (j < nr_pages) {
+					size_t cur = i + j;
+					if ((cur & 63) == 0 && (nr_pages - j) >= 64) {
+						if (g_slab_bitmap[cur >> 6] != 0ULL) {
+							ok = false;
+							break;
+						}
+						j += 64;
+					} else {
+						if (bitmap_test(cur)) {
+							ok = false;
+							break;
+						}
+						j++;
+					}
+				}
+				if (ok) {
+					bitmap_set_range(i, nr_pages);
+					g_next_free_word = ((i + nr_pages) >> 6) % SLAB_BITMAP_WORDS;
+					found = i;
 					break;
 				}
-			}
-			if (ok) {
-				for (size_t j = 0; j < nr_pages; j++)
-					bitmap_set(i + j);
-				found = i;
-				break;
+				i += align;
 			}
 		}
 	}
@@ -154,11 +216,13 @@ void *ukshim_phys_alloc_pages(size_t nr_pages, uint64_t *out_gpa)
 
 	uint64_t offset = (uint64_t)found << UKSHIM_PAGE_SHIFT;
 	uint8_t *va = g_slab_base + offset;
-	memset(va, 0, nr_pages << UKSHIM_PAGE_SHIFT);
 	if (out_gpa)
 		*out_gpa = UKSHIM_GPA_BASE + offset;
 
+	/* Phase 6E: Zero allocated pages outside g_arena_lock so multi-MiB BO
+	 * allocations never stall other threads waiting on the arena mutex. */
 	pthread_mutex_unlock(&g_arena_lock);
+	memset(va, 0, nr_pages << UKSHIM_PAGE_SHIFT);
 	return va;
 }
 
@@ -173,8 +237,12 @@ void ukshim_phys_free_pages(void *host_va, size_t nr_pages)
 		uintptr_t base = (uintptr_t)g_slab_base;
 		if (addr >= base && addr < base + SLAB_ARENA_BYTES) {
 			size_t first = (addr - base) >> UKSHIM_PAGE_SHIFT;
-			for (size_t j = 0; j < nr_pages && first + j < SLAB_ARENA_PAGES; j++)
-				bitmap_clear(first + j);
+			size_t cnt = nr_pages;
+			if (first + cnt > SLAB_ARENA_PAGES)
+				cnt = SLAB_ARENA_PAGES - first;
+			bitmap_clear_range(first, cnt);
+			if ((first >> 6) < g_next_free_word)
+				g_next_free_word = first >> 6;
 		}
 	}
 	pthread_mutex_unlock(&g_arena_lock);

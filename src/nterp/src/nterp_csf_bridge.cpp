@@ -446,6 +446,17 @@ static size_t scan_shader_bytes(struct vulkend_mem *mem, uint64_t shader_va,
     return out_code.size();
 }
 
+extern "C" uint64_t panthor_emu_get_bo_write_gen(void) __attribute__((weak));
+
+static bool csf_lookup_bo_gen(void * /*ctx*/, uint32_t /*as_nr*/, uint64_t /*gpu_va*/,
+                              size_t /*len*/, uint64_t *out_gen, bool *out_no_mmap) {
+    if (!out_gen || !panthor_emu_get_bo_write_gen) return false;
+    *out_gen = panthor_emu_get_bo_write_gen();
+    /* Conservative default until per-BO NO_MMAP flag is plumbed from panthor_gem_object. */
+    if (out_no_mmap) *out_no_mmap = false;
+    return (*out_gen != 0u);
+}
+
 static bool csf_lookup_range(void *ctx, uint32_t as_nr, uint64_t gpu_va,
                              size_t len, void **out_host_ptr,
                              uint32_t *out_perm_flags) {
@@ -620,6 +631,7 @@ struct LazyVulkendRouter {
         cfg.enable_async_batching = (!enable_lockstep && is_vulkend_async_batch_env());
         cfg.mem_ops.lookup_page = csf_lookup_page;
         cfg.mem_ops.lookup_range = csf_lookup_range;
+    cfg.mem_ops.lookup_bo_gen = csf_lookup_bo_gen;
         cfg.mem_ctx = &mctx;
         dev = vulkend_device_create(&cfg);
         if (!dev) {

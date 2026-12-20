@@ -5,6 +5,7 @@
 
 #include "vulkend/vulkend.h"
 #include "vulkend_csf_internal.h"
+#include "vulkend_write_watch.h"
 
 #include <cstdint>
 #include <cstring>
@@ -66,6 +67,7 @@ struct VkDispatch {
     PFN_vkDestroyPipelineLayout destroy_pipeline_layout = nullptr;
     PFN_vkCreatePipelineCache create_pipeline_cache = nullptr;
     PFN_vkDestroyPipelineCache destroy_pipeline_cache = nullptr;
+    PFN_vkGetPipelineCacheData get_pipeline_cache_data = nullptr;
     PFN_vkCreateComputePipelines create_compute_pipelines = nullptr;
     PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;
     PFN_vkDestroyPipeline destroy_pipeline = nullptr;
@@ -102,6 +104,8 @@ struct VkDispatch {
     PFN_vkCmdBeginRenderPass cmd_begin_render_pass = nullptr;
     PFN_vkCmdEndRenderPass cmd_end_render_pass = nullptr;
     PFN_vkGetMemoryHostPointerPropertiesEXT get_mem_host_ptr_props = nullptr;
+    PFN_vkGetMemoryFdKHR get_memory_fd = nullptr;
+    PFN_vkGetImageSubresourceLayout get_img_subresource_layout = nullptr;
     PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
     PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
     PFN_vkCmdBindVertexBuffers cmd_bind_vertex_buffers = nullptr;
@@ -182,7 +186,7 @@ struct CachedComputePso {
     uint32_t used_ssbo_mask = 0;
     bool uses_bda = false;
     bool uses_wls = false;
-    std::vector<uint32_t> spv_words;
+    std::shared_ptr<const std::vector<uint32_t>> spv_words;
 };
 
 struct CachedGraphicsPso {
@@ -221,7 +225,7 @@ public:
 
     void init(const VkDispatch *vk, VkDevice dev, VkPipelineCache pipe_cache,
               VkPipelineLayout compute_layout, VkPipelineLayout graphics_layout,
-              size_t max_entries = 256);
+              size_t max_entries = 4096);
     void destroy();
 
     void add_provider(const vulkend_shader_provider_ops_t *ops, void *ctx, int priority);
@@ -258,7 +262,7 @@ private:
     VkPipelineCache pipe_cache_ = VK_NULL_HANDLE;
     VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout graphics_layout_ = VK_NULL_HANDLE;
-    size_t max_entries_ = 256;
+    size_t max_entries_ = 4096;
 
     std::mutex mu_;
     std::vector<RegisteredProvider> providers_;
@@ -355,6 +359,16 @@ struct ResidentSurfaceEntry {
     uint64_t last_verified_batch_seq = 0;
     size_t byte_size = 0;
     uint64_t lru_tick = 0;
+    /* Phase 6D: O(1) BO-generation & mprotect write-watch dirty tracking */
+    uint64_t bo_gen = 0;
+    bool bo_no_mmap = false;
+    void *watch_host_ptr = nullptr;
+    size_t watch_len = 0;
+    uint64_t watch_gen = 0;
+    /* Phase 6F: Zero-copy dma-buf WSI export metadata */
+    bool dmabuf_exportable = false;
+    uint64_t dmabuf_modifier = 0;
+    uint32_t dmabuf_stride = 0;
 };
 
 /** Deferred guest-RAM writeback scheduled when flushing dirty resident surfaces. */
@@ -399,6 +413,11 @@ struct HostBufferCacheEntry {
     uint64_t content_hash = 0;
     uint64_t lru_tick = 0;
     bool in_use_by_batch = false;
+    uint64_t bo_gen = 0;
+    bool bo_no_mmap = false;
+    void *watch_host_ptr = nullptr;
+    size_t watch_len = 0;
+    uint64_t watch_gen = 0;
 };
 
 /** Cumulative VULKEND_PROFILE=1 counters emitted on runtime teardown (Workstream 3B.3). */
@@ -414,8 +433,103 @@ struct VulkendProfTotals {
     uint64_t static_buf_hits = 0;
     uint64_t d2h_readbacks_skipped = 0;
     uint64_t uma_zerocopy_pages = 0;
+    uint64_t sampler_cache_hits = 0;
+    uint64_t sampler_cache_misses = 0;
+    uint64_t bo_gen_hits = 0;
+    uint64_t write_watch_hits = 0;
+    uint64_t async_submits = 0;
+    uint64_t dmabuf_exports = 0;
     double submit_wait_ms = 0.0;
     double readback_ms = 0.0;
+    double cpu_hash_ms = 0.0;
+};
+
+/** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
+struct VulkendEnvConfig {
+    int exec_debug = 0;
+    bool vulkend_debug = false;
+    bool strict_emu = false;
+    int profile_level = 0;
+    bool dump_passes = false;
+    std::string dump_passes_dir;
+    bool coalesce_draws = true;
+    bool lazy_d2h = true;
+    bool uma_zerocopy = true;
+    bool bo_gen_tracking = true;
+    bool write_watch = false;
+    bool disk_cache = true;
+    std::string pipeline_cache_dir;
+    size_t resident_budget_bytes = 512u * 1024u * 1024u;
+    uint32_t max_inflight = 3u;
+    bool wsi_zerocopy = true;
+    std::string trace_json_path;
+    bool force_fs_buf_bda_rw = false;
+    bool force_tex_bda_rw = false;
+    bool force_indirect_bda_rw = false;
+    bool allow_nterp_fallback = false;
+};
+
+/** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
+struct SamplerCacheKey {
+    uint32_t flags = 0;
+    uint32_t mag_filter = 0;
+    uint32_t min_filter = 0;
+    uint32_t mip_mode = 0;
+    uint32_t addr_u = 0;
+    uint32_t addr_v = 0;
+    uint32_t addr_w = 0;
+    uint32_t lod_bias_bits = 0;
+    uint32_t aniso_enable = 0;
+    uint32_t max_aniso_bits = 0;
+    uint32_t compare_enable = 0;
+    uint32_t compare_op = 0;
+    uint32_t min_lod_bits = 0;
+    uint32_t max_lod_bits = 0;
+    uint32_t border_color = 0;
+    uint32_t reduction_mode = 0;
+    uint32_t use_custom_border = 0;
+    uint32_t custom_border_rgba[4] = {};
+
+    bool operator==(const SamplerCacheKey &o) const {
+        return std::memcmp(this, &o, sizeof(SamplerCacheKey)) == 0;
+    }
+};
+
+struct SamplerCacheKeyHash {
+    size_t operator()(const SamplerCacheKey &k) const {
+        const auto *w = reinterpret_cast<const uint32_t *>(&k);
+        constexpr size_t n = sizeof(SamplerCacheKey) / sizeof(uint32_t);
+        uint64_t h = 0x9e3779b97f4a7c15ULL;
+        for (size_t i = 0; i < n; ++i) {
+            h = (h ^ w[i]) * 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 27;
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+/** Phase 6F: Per-in-flight-frame command & descriptor ring slot (N = 3). */
+static constexpr uint32_t kMaxInFlightFrames = 3u;
+
+struct FrameSlot {
+    VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+    uint64_t timeline_value = 0;
+    bool in_flight = false;
+    std::vector<BatchedFaultCheck> fault_checks;
+    std::vector<PooledImageEntry> deferred_images;
+    std::vector<VkSampler> deferred_samplers;
+    std::vector<std::pair<uint8_t *, size_t>> bda_snaps;
+    std::vector<uint32_t> bda_as_nrs;
+};
+
+struct TraceEvent {
+    const char *name = "";
+    uint64_t ts_us = 0;
+    uint64_t dur_us = 0;
+    uint32_t slot = 0;
+    uint32_t kicks = 0;
 };
 
 struct ActiveRenderPassState {
@@ -473,6 +587,8 @@ public:
     int flush_cache2(uint32_t flush_flags, vulkend_stats_t *stats);
     int flush_pending(vulkend_stats_t *stats);
     int register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base);
+    int export_surface_dmabuf(uint32_t as_nr, uint64_t guest_va,
+                              int *out_fd, uint64_t *out_modifier, uint32_t *out_stride);
     int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value,
                     bool is_64bit, bool is_add, vulkend_stats_t *stats);
 
@@ -493,8 +609,12 @@ public:
     const VkDispatch &vk() const { return vk_; }
     VkDevice device() const { return device_; }
     VkQueue queue() const { return queue_; }
-    VkCommandPool cmd_pool() const { return cmd_pool_; }
-    VkDescriptorPool desc_pool() const { return desc_pool_; }
+    VkCommandPool cmd_pool() const {
+        return frame_slots_[active_slot_].cmd_pool != VK_NULL_HANDLE ? frame_slots_[active_slot_].cmd_pool : cmd_pool_;
+    }
+    VkDescriptorPool desc_pool() const {
+        return frame_slots_[active_slot_].desc_pool != VK_NULL_HANDLE ? frame_slots_[active_slot_].desc_pool : desc_pool_;
+    }
     VkDescriptorSetLayout gfx_set0_layout() const { return gfx_set0_layout_; }
     VkDescriptorSetLayout gfx_set2_layout() const { return gfx_set2_layout_; }
     VkDescriptorSetLayout gfx_set3_layout() const { return gfx_set3_layout_; }
@@ -518,10 +638,22 @@ private:
     bool init_graphics_descriptors();
     uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags props) const;
 
+    void init_env_config();
+    std::string pipeline_cache_file_path() const;
+    void save_pipeline_cache_to_disk() const;
+    void write_trace_json_if_enabled() const;
+    VkSampler get_or_create_sampler_locked(const vulkend_sampler_desc_t &sd);
+    void destroy_sampler_cache_locked();
+
+    bool submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val, vulkend_stats_t *stats = nullptr);
+    bool wait_timeline_value(uint64_t val);
+    bool reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats);
+    bool wait_all_slots_locked(vulkend_stats_t *stats);
+
     bool ensure_batch_open_locked();
     void close_active_render_pass_locked(VkCommandBuffer cmd);
     void emit_full_barrier_locked(VkCommandBuffer cmd);
-    bool flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces = true);
+    bool flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces = true, bool wait_gpu = true);
     size_t resident_surface_budget_bytes() const;
 
     ResidentSurfaceEntry *find_resident_surface_locked(const ResidentSurfaceKey &key);
@@ -643,7 +775,11 @@ private:
     bool has_multiview_ = false;
     float max_sampler_anisotropy_ = 1.0f;
     bool has_ext_mem_host_ = false;
+    bool has_ext_mem_fd_ = false;
+    bool has_ext_mem_dmabuf_ = false;
     VkDeviceSize min_imported_host_align_ = 4096u;
+    uint32_t phys_vendor_id_ = 0;
+    uint32_t phys_device_id_ = 0;
     mutable std::vector<PooledImageEntry> image_pool_;
     bool ensure_msaa_extract_resources();
     VkPipeline get_or_create_msaa_extract_pipeline(VkFormat vk_fmt, uint32_t fmt_kind);
@@ -685,6 +821,19 @@ private:
     std::vector<ImportedPhysSlab> imported_slabs_;
     std::vector<std::pair<uint8_t *, size_t>> bda_snap_pool_;
     std::vector<uint8_t> host_buf_scratch_;
+    static constexpr size_t kMaxCachedSamplers = 512u;
+    struct CachedSamplerEntry {
+        VkSampler sampler = VK_NULL_HANDLE;
+        uint64_t lru_tick = 0;
+    };
+    std::unordered_map<SamplerCacheKey, CachedSamplerEntry, SamplerCacheKeyHash> sampler_cache_;
+    WriteWatchManager write_watch_{};
+    VulkendEnvConfig env_{};
+    FrameSlot frame_slots_[kMaxInFlightFrames]{};
+    uint32_t active_slot_ = 0u;
+    uint32_t max_inflight_ = 1u;
+    std::vector<TraceEvent> trace_events_;
+    uint64_t trace_t0_us_ = 0;
     VulkendProfTotals prof_totals_{};
 
     FrameArena arena_{};

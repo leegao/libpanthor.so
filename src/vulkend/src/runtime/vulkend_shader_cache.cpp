@@ -16,7 +16,7 @@ void ShaderCache::init(const VkDispatch *vk, VkDevice dev, VkPipelineCache pipe_
     pipe_cache_ = pipe_cache;
     compute_layout_ = compute_layout;
     graphics_layout_ = graphics_layout;
-    max_entries_ = max_entries ? max_entries : 256u;
+    max_entries_ = max_entries ? max_entries : 4096u;
 }
 
 void ShaderCache::destroy() {
@@ -244,7 +244,7 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     }
 
     CachedComputePso pso{};
-    pso.spv_words = std::move(spv_words);
+    pso.spv_words = std::make_shared<const std::vector<uint32_t>>(std::move(spv_words));
     pso.used_fau_words = meta.used_fau_words;
     pso.used_ssbo_mask = meta.used_ssbo_mask;
     pso.uses_bda = meta.uses_bda;
@@ -265,7 +265,7 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     VkResult vr = vk_->create_compute_pipelines(dev_, pipe_cache_, 1, &pipe_ci, nullptr, &pipe);
     if (vr != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
         if (const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG"); dbg_e && std::atoi(dbg_e) > 0) {
-            std::fprintf(stderr, "[vulkend:cache] CREATE_COMPUTE_PIPELINE_FAIL vr=%d spv_words=%zu\n", (int)vr, pso.spv_words.size());
+            std::fprintf(stderr, "[vulkend:cache] CREATE_COMPUTE_PIPELINE_FAIL vr=%d spv_words=%zu\n", (int)vr, (pso.spv_words ? pso.spv_words->size() : 0u));
         }
         vk_->destroy_shader_module(dev_, mod, nullptr);
         return false;

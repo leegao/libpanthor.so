@@ -155,6 +155,20 @@ int vulkend_flush_pending(struct vulkend_device *dev);
  * Returns 0 if imported and active, 1 if unsupported or disabled by VULKEND_UMA_ZEROCOPY=0,
  * or -1 on invalid arguments.
  */
+/**
+ * Phase 6F (Workstream P5): Zero-copy dma-buf WSI export for a resident color
+ * surface. When the host ICD supports VK_KHR_external_memory_fd +
+ * VK_EXT_external_memory_dma_buf (and VULKEND_WSI_ZEROCOPY != 0), returns a
+ * freshly exported dma-buf FD (caller owns and closes) plus modifier/stride.
+ * Returns 0 on success, -1 if unavailable or surface is not dma-buf backed.
+ */
+int vulkend_export_surface_dmabuf(struct vulkend_device *dev,
+                                  uint32_t as_nr,
+                                  uint64_t guest_va,
+                                  int *out_fd,
+                                  uint64_t *out_modifier,
+                                  uint32_t *out_stride);
+
 int vulkend_register_phys_slab(struct vulkend_device *dev,
                                void *host_base,
                                size_t size_bytes,
