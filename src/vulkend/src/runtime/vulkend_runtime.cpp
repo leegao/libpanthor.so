@@ -308,6 +308,8 @@ bool VulkanRuntime::load_icd(const char *override_path) {
     LOAD_INST(enum_phys_devs, "vkEnumeratePhysicalDevices");
     LOAD_INST(get_phys_props, "vkGetPhysicalDeviceProperties");
     LOAD_INST(get_phys_props2, "vkGetPhysicalDeviceProperties2");
+    LOAD_INST(get_phys_fmt_props, "vkGetPhysicalDeviceFormatProperties");
+    LOAD_INST(get_phys_img_fmt_props2, "vkGetPhysicalDeviceImageFormatProperties2");
     LOAD_INST(get_phys_feats, "vkGetPhysicalDeviceFeatures");
     LOAD_INST(get_phys_feats2, "vkGetPhysicalDeviceFeatures2");
     LOAD_INST(get_mem_props, "vkGetPhysicalDeviceMemoryProperties");
@@ -1214,10 +1216,8 @@ void VulkanRuntime::init_env_config() {
     env_.lazy_d2h = env_bool("VULKEND_LAZY_D2H", true);
     env_.uma_zerocopy = env_bool("VULKEND_UMA_ZEROCOPY", true);
     env_.bo_gen_tracking = env_bool("VULKEND_BO_GEN_TRACKING", true);
-    const bool under_wine = (std::getenv("WINEPREFIX") != nullptr ||
-                             std::getenv("WINELOADER") != nullptr ||
-                             std::getenv("WINEFSYNC") != nullptr);
-    env_.write_watch = env_bool("VULKEND_WRITE_WATCH", !under_wine);
+    /* Default OFF until host-verified under Wine SEH, ARM DDK, and AMDGPU userptr. */
+    env_.write_watch = env_bool("VULKEND_WRITE_WATCH", false);
     env_.disk_cache = env_bool("VULKEND_DISK_CACHE", true);
     if (const char *pcd = std::getenv("VULKEND_PIPELINE_CACHE_DIR"); pcd && pcd[0] != '\0') {
         env_.pipeline_cache_dir = pcd;
@@ -1230,7 +1230,8 @@ void VulkanRuntime::init_env_config() {
     if (inflight < 1) inflight = 1;
     if (inflight > static_cast<int>(kMaxInFlightFrames)) inflight = static_cast<int>(kMaxInFlightFrames);
     env_.max_inflight = static_cast<uint32_t>(inflight);
-    env_.wsi_zerocopy = env_bool("VULKEND_WSI_ZEROCOPY", true);
+    /* Opt-in until host WSI present consumer imports exported dma-buf FDs. */
+    env_.wsi_zerocopy = env_bool("VULKEND_WSI_ZEROCOPY", false);
     if (const char *tj = std::getenv("VULKEND_TRACE_JSON"); tj && tj[0] != '\0') {
         env_.trace_json_path = tj;
         trace_t0_us_ = static_cast<uint64_t>(
@@ -1299,7 +1300,7 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         const auto &e = trace_events_[i];
         ofs << "  {\"name\":\"" << e.name << "\",\"cat\":\"vulkend\",\"ph\":\"X\",\"pid\":1,\"tid\":"
             << (e.slot + 1u) << ",\"ts\":" << e.ts_us << ",\"dur\":" << e.dur_us
-            << ",\"args\":{\"kicks\":" << e.kicks << "}}"
+            << ",\"args\":{\"kicks\":" << e.kicks << ",\"slot\":" << e.slot << "}}"
             << (i + 1u < trace_events_.size() ? ",\n" : "\n");
     }
     ofs << "]}\n";
@@ -1822,13 +1823,26 @@ bool VulkanRuntime::ensure_batch_open_locked() {
     vk_.reset_cmd_pool(device_, slot.cmd_pool, 0);
     vk_.reset_desc_pool(device_, slot.desc_pool, 0);
 
+    bool any_other_inflight = false;
+    for (uint32_t si = 0; si < max_inflight_; ++si) {
+        if (si != active_slot_ && frame_slots_[si].in_flight) {
+            any_other_inflight = true;
+            break;
+        }
+    }
     batch_.cmd = slot.cmd;
+    batch_.has_uma_bda_writes = false;
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vk_.begin_cmd_buf(batch_.cmd, &bi) != VK_SUCCESS) {
         batch_.cmd = VK_NULL_HANDLE;
         return false;
+    }
+    /* Synchronize against any prior async-submitted FrameSlot on the same queue so
+     * discrete GPUs (e.g. RADV) never overlap DCC/HTILE accesses across batches. */
+    if (any_other_inflight) {
+        emit_full_barrier_locked(batch_.cmd);
     }
     batch_.kick_count = 0;
     return true;
@@ -1858,6 +1872,30 @@ void VulkanRuntime::emit_full_barrier_locked(VkCommandBuffer cmd) {
     }
 }
 
+void VulkanRuntime::emit_host_read_barrier_locked(VkCommandBuffer cmd) {
+    if (cmd == VK_NULL_HANDLE) return;
+    if (has_sync2_ && vk_.cmd_pipeline_barrier2) {
+        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vk_.cmd_pipeline_barrier2(cmd, &dep);
+    } else if (vk_.cmd_pipeline_barrier) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vk_.cmd_pipeline_barrier(cmd,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+}
+
 void VulkanRuntime::close_active_render_pass_locked(VkCommandBuffer cmd) {
     if (batch_.active_rp.open && cmd != VK_NULL_HANDLE && vk_.cmd_end_rendering) {
         vk_.cmd_end_rendering(cmd);
@@ -1873,8 +1911,10 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     batch_.cmd = VK_NULL_HANDLE;
     const uint32_t batch_kicks = batch_.kick_count;
     const uint32_t batch_gfx = batch_.gfx_pass_count;
+    const bool batch_uma_writes = batch_.has_uma_bda_writes;
     batch_.kick_count = 0;
     batch_.gfx_pass_count = 0;
+    batch_.has_uma_bda_writes = false;
 
     auto pending_ssbos = std::move(batch_.ssbos);
     auto pending_bda_snaps = std::move(batch_.bda_snaps);
@@ -1919,6 +1959,12 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
         return false;
     }
 
+    /* Flush GPU caches (e.g. AMD GL2) to host-visible memory before CPU reads. */
+    if (flush_surfaces || !pending_ssbos.empty() || !pending_surface_wbs.empty() ||
+        batch_uma_writes || !imported_slabs_.empty()) {
+        emit_host_read_barrier_locked(cmd);
+    }
+
     if (vk_.end_cmd_buf(cmd) != VK_SUCCESS) {
         release_deferred_objs();
         return false;
@@ -1926,7 +1972,8 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
 
     const bool can_async_submit = (!wait_gpu && max_inflight_ > 1u &&
                                    has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
-                                   pending_ssbos.empty() && pending_surface_wbs.empty());
+                                   pending_ssbos.empty() && pending_surface_wbs.empty() &&
+                                   !batch_uma_writes);
     const bool record_time = (env_.profile_level > 0 || !env_.trace_json_path.empty());
     const auto t_sub0 = record_time ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
@@ -2206,7 +2253,7 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkDeviceSize sub_off = 0;
-    if (!try_import_host_buffer(host_base, size_bytes, &buf, &mem, &sub_off)) {
+    if (!try_import_host_buffer(host_base, size_bytes, &buf, &mem, &sub_off, /*require_coherent=*/true)) {
         return 1;
     }
     VkBufferDeviceAddressInfo bdai{};
@@ -2416,6 +2463,7 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
             }
             vulkend_mem_bda_register(mem_, as_nr, zc_base, zc_bytes,
                                      uma_bda0, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+            batch_.has_uma_bda_writes = true;
             prof_totals_.uma_zerocopy_pages += (zc_bytes >> 12);
             continue;
         }
@@ -2594,7 +2642,8 @@ void VulkanRuntime::stage_indirect_bda_ptrs(uint32_t as_nr, std::vector<BatchedS
 
 bool VulkanRuntime::try_import_host_buffer(void *host_ptr, size_t size,
                                            VkBuffer *out_buf, VkDeviceMemory *out_mem,
-                                           VkDeviceSize *out_offset) const {
+                                           VkDeviceSize *out_offset,
+                                           bool require_coherent) const {
     if (!has_ext_mem_host_ || !vk_.get_mem_host_ptr_props || !host_ptr || size == 0) {
         return false;
     }
@@ -2635,7 +2684,11 @@ bool VulkanRuntime::try_import_host_buffer(void *host_ptr, size_t size,
     }
 
     uint32_t type_bits = mem_req.memoryTypeBits & hp_props.memoryTypeBits;
-    uint32_t mem_type = find_mem_type(type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    uint32_t mem_type = find_mem_type(
+        type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mem_type == UINT32_MAX && !require_coherent) {
+        mem_type = find_mem_type(type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    }
     if (mem_type == UINT32_MAX) {
         vk_.destroy_buffer(device_, buf, nullptr);
         return false;
@@ -3364,6 +3417,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                         run_len += 4096u;
                     }
                     vulkend_mem_bda_register(mem_, job.as_nr, run_va, run_len, run_bda, page_perms);
+                    if ((page_perms & VULKEND_ACCESS_WRITE) != 0u) {
+                        batch_.has_uma_bda_writes = true;
+                    }
                     prof_totals_.uma_zerocopy_pages += (run_len >> 12);
                     total_zc += run_len;
                 }
@@ -3711,8 +3767,10 @@ bool VulkanRuntime::acquire_cached_host_buffer_locked(uint32_t as_nr,
     }
 
     void *host_range_ptr = nullptr;
+    uint64_t uma_chk = 0;
     const bool has_host_range = env_.write_watch &&
-                                vulkend_mem_lookup_host_range(mem_, as_nr, guest_va, size_bytes, &host_range_ptr);
+                                vulkend_mem_lookup_host_range(mem_, as_nr, guest_va, size_bytes, &host_range_ptr) &&
+                                !resolve_uma_bda(host_range_ptr, &uma_chk);
     if (it != host_buf_cache_.end()) {
         HostBufferCacheEntry &e = it->second;
         if (e.content_hash == h) {

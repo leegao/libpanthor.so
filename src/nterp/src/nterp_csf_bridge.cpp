@@ -332,6 +332,7 @@ static bool csf_lookup_page(void *ctx, uint32_t /*as_nr*/, uint64_t vpn,
     }
     struct CsfTlTlbEntry {
         const void *st = nullptr;
+        const void *user = nullptr;
         uint64_t gen = 0;
         uint64_t vpn = ~0ULL;
         void *host = nullptr;
@@ -339,8 +340,11 @@ static bool csf_lookup_page(void *ctx, uint32_t /*as_nr*/, uint64_t vpn,
         uint32_t perm = 0;
     };
     static thread_local CsfTlTlbEntry tl_tlb[1024];
+    const void *cur_user = mctx->st->lookup_page_user ? mctx->st->lookup_page_user
+                                                      : mctx->st->translate_va_user;
     size_t slot = static_cast<size_t>(vpn & 1023u);
-    if (tl_tlb[slot].st == mctx->st && tl_tlb[slot].gen == mctx->gen && tl_tlb[slot].vpn == vpn) {
+    if (tl_tlb[slot].st == mctx->st && tl_tlb[slot].user == cur_user &&
+        tl_tlb[slot].gen == mctx->gen && tl_tlb[slot].vpn == vpn) {
         out_info->host_ptr = tl_tlb[slot].host;
         out_info->phys_addr = tl_tlb[slot].phys;
         out_info->perm_flags = tl_tlb[slot].perm;
@@ -355,6 +359,7 @@ static bool csf_lookup_page(void *ctx, uint32_t /*as_nr*/, uint64_t vpn,
         }
         uint32_t perms = map_csf_perms_to_vulkend(pinfo.perm_flags);
         tl_tlb[slot].st = mctx->st;
+        tl_tlb[slot].user = cur_user;
         tl_tlb[slot].gen = mctx->gen;
         tl_tlb[slot].vpn = vpn;
         tl_tlb[slot].host = pinfo.host_ptr;
@@ -375,6 +380,7 @@ static bool csf_lookup_page(void *ctx, uint32_t /*as_nr*/, uint64_t vpn,
     }
     uint32_t fallback_perms = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC;
     tl_tlb[slot].st = mctx->st;
+    tl_tlb[slot].user = cur_user;
     tl_tlb[slot].gen = mctx->gen;
     tl_tlb[slot].vpn = vpn;
     tl_tlb[slot].host = hp;
@@ -616,7 +622,21 @@ struct LazyVulkendRouter {
     const struct csffw_emu_state *last_tlb_st = nullptr;
     const void *last_tlb_user = nullptr;
     CsfMemCtx mctx{nullptr};
+    struct csffw_emu_state saved_flush_st{};
+    bool has_saved_flush_st = false;
     nterp::NterpVulkendAdapter lockstep_adapter{};
+
+    void capture_flush_callbacks_locked(const struct csffw_emu_state *st) {
+        if (!st) return;
+        saved_flush_st = {};
+        saved_flush_st.lookup_page_fn = st->lookup_page_fn;
+        saved_flush_st.lookup_page_user = st->lookup_page_user;
+        saved_flush_st.translate_va_fn = st->translate_va_fn;
+        saved_flush_st.translate_va_user = st->translate_va_user;
+        saved_flush_st.inject_mmu_fault_fn = st->inject_mmu_fault_fn;
+        saved_flush_st.inject_mmu_fault_user = st->inject_mmu_fault_user;
+        has_saved_flush_st = true;
+    }
     std::unordered_set<uint64_t> untranslatable_hashes;
     std::unordered_set<uint64_t> untranslatable_gfx_hashes;
 
@@ -691,6 +711,7 @@ struct LazyVulkendRouter {
         }
         const uint64_t cur_gen = g_csf_mmu_tlb_gen.load(std::memory_order_acquire);
         const void *cur_user = st->lookup_page_user ? st->lookup_page_user : st->translate_va_user;
+        capture_flush_callbacks_locked(st);
         mctx.st = st;
         mctx.gen = cur_gen;
         if (cur_gen != synced_tlb_gen || last_tlb_st != st || last_tlb_user != cur_user) {
@@ -722,6 +743,9 @@ struct LazyVulkendRouter {
                     untranslatable_gfx_hashes.insert(key);
                 }
             }
+        }
+        if (rc == 0 && is_vulkend_lockstep_env()) {
+            (void)vulkend_flush_pending(gdev);
         }
         mctx.st = nullptr;
         return rc;
@@ -768,6 +792,7 @@ struct LazyVulkendRouter {
 
         const uint64_t cur_gen = g_csf_mmu_tlb_gen.load(std::memory_order_acquire);
         const void *cur_user = st->lookup_page_user ? st->lookup_page_user : st->translate_va_user;
+        capture_flush_callbacks_locked(st);
         mctx.st = st;
         mctx.gen = cur_gen;
         if (cur_gen != synced_tlb_gen || last_tlb_st != st || last_tlb_user != cur_user) {
@@ -791,6 +816,9 @@ struct LazyVulkendRouter {
         if (st) {
             mctx.st = st;
             mctx.gen = g_csf_mmu_tlb_gen.load(std::memory_order_acquire);
+        } else if (!mctx.st && has_saved_flush_st) {
+            mctx.st = &saved_flush_st;
+            mctx.gen = g_csf_mmu_tlb_gen.load(std::memory_order_acquire);
         }
         if (dev) {
             vulkend_flush_pending(dev);
@@ -799,6 +827,9 @@ struct LazyVulkendRouter {
             vulkend_flush_pending(gfx_only_dev);
         }
         mctx.st = prev_st;
+        if (!st) {
+            has_saved_flush_st = false;
+        }
     }
 };
 static LazyVulkendRouter g_vulkend_router;

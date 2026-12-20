@@ -892,9 +892,39 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
     OwnedImage img{};
     bool dmabuf_ok = false;
     uint32_t dmabuf_stride = row_stride;
+    bool linear_dmabuf_supported = false;
     if (env_.wsi_zerocopy && has_ext_mem_fd_ && has_ext_mem_dmabuf_ &&
         is_simple_2d_color && key.samples == VK_SAMPLE_COUNT_1_BIT &&
-        vk_.create_image && vk_.alloc_mem && vk_.bind_img_mem && vk_.create_image_view) {
+        vk_.get_phys_fmt_props && vk_.create_image && vk_.alloc_mem &&
+        vk_.bind_img_mem && vk_.create_image_view) {
+        VkFormatProperties fp{};
+        vk_.get_phys_fmt_props(phys_dev_, key.vk_format, &fp);
+        const VkFormatFeatureFlags req_feats =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((fp.linearTilingFeatures & req_feats) == req_feats) {
+            linear_dmabuf_supported = true;
+            if (vk_.get_phys_img_fmt_props2) {
+                VkPhysicalDeviceExternalImageFormatInfo eifi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};
+                eifi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                VkPhysicalDeviceImageFormatInfo2 ifi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
+                ifi.pNext = &eifi;
+                ifi.format = key.vk_format;
+                ifi.type = VK_IMAGE_TYPE_2D;
+                ifi.tiling = VK_IMAGE_TILING_LINEAR;
+                ifi.usage = usage;
+                VkExternalImageFormatProperties eifp{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+                VkImageFormatProperties2 ifp{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+                ifp.pNext = &eifp;
+                if (vk_.get_phys_img_fmt_props2(phys_dev_, &ifi, &ifp) != VK_SUCCESS ||
+                    (eifp.externalMemoryProperties.externalMemoryFeatures &
+                     VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0u) {
+                    linear_dmabuf_supported = false;
+                }
+            }
+        }
+    }
+    if (linear_dmabuf_supported) {
         VkExternalMemoryImageCreateInfo emi{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
         emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -915,7 +945,10 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
             vk_.get_img_mem_req(device_, dimg, &req);
             uint32_t mt = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (mt == UINT32_MAX) mt = find_memory_type(req.memoryTypeBits, 0);
+            VkMemoryDedicatedAllocateInfo mdai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+            mdai.image = dimg;
             VkExportMemoryAllocateInfo emai{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+            emai.pNext = &mdai;
             emai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
             VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             mai.pNext = &emai;
@@ -1754,7 +1787,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         void *hp = nullptr;
                         if (vulkend_mem_lookup_host_range(mem_, pass->as_nr, td.guest_va, tex_watch_bytes, &hp)) {
                             uint64_t wgen = 0u;
-                            if (write_watch_.arm_region(hp, tex_watch_bytes, batch_seq_, &wgen)) {
+                            uint64_t uma_chk_t1 = 0;
+                            if (!resolve_uma_bda(hp, &uma_chk_t1) &&
+                                write_watch_.arm_region(hp, tex_watch_bytes, batch_seq_, &wgen)) {
                                 tre->watch_host_ptr = hp;
                                 tre->watch_len = tex_watch_bytes;
                                 tre->watch_gen = wgen;
@@ -1935,7 +1970,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         void *hp = nullptr;
                         if (vulkend_mem_lookup_host_range(mem_, pass->as_nr, td.guest_va, sb, &hp)) {
                             uint64_t wgen = 0u;
-                            if (write_watch_.arm_region(hp, sb, batch_seq_, &wgen)) {
+                            uint64_t uma_chk_t2 = 0;
+                            if (!resolve_uma_bda(hp, &uma_chk_t2) &&
+                                write_watch_.arm_region(hp, sb, batch_seq_, &wgen)) {
                                 cache_dst->watch_host_ptr = hp;
                                 cache_dst->watch_len = sb;
                                 cache_dst->watch_gen = wgen;
@@ -3594,12 +3631,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     if (can_batch_gfx && coalesce_draws_enabled && !use_legacy_rp) {
         keep_rp_open = true;
         for (uint32_t i = 0; i < pass->rt_count; ++i) {
-            if (rt_readback[i].buffer != VK_NULL_HANDLE || resident_rts[i] == nullptr) {
+            if (rt_readback[i].buffer != VK_NULL_HANDLE || resident_rts[i] == nullptr ||
+                pass->rts[i].store_op != VK_ATTACHMENT_STORE_OP_STORE) {
                 keep_rp_open = false;
                 break;
             }
         }
-        if (keep_rp_open && pass->ds.enabled && resident_ds == nullptr) {
+        if (keep_rp_open && pass->ds.enabled &&
+            (resident_ds == nullptr ||
+             (ds_fmt.is_depth && pass->ds.depth_store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
+             (ds_fmt.is_stencil && pass->ds.stencil_store_op != VK_ATTACHMENT_STORE_OP_STORE))) {
             keep_rp_open = false;
         }
     }
@@ -3876,6 +3917,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         return true;
     }
 
+    emit_host_read_barrier_locked(cmd);
     if (vk_.end_cmd_buf(cmd) != VK_SUCCESS) {
         cleanup();
         return false;

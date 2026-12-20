@@ -85,6 +85,22 @@ jobs:
               --out-json pr_gate_out/vk_cts_ddk.json
           fi
 
+      - name: Run Phase 6G profiling suite regression check
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VULKEND_HOST_ICD: /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
+        run: |
+          mkdir -p pr_gate_out/prof
+          python3 tools/profile_suite.py bench \
+            --build-dir build \
+            --out-dir pr_gate_out/prof \
+            --frames 20 --draws 16 \
+            --presets full_default,single_slot
+          python3 tools/profile_suite.py compare \
+            pr_gate_out/prof/profile_report.json \
+            pr_gate_out/prof/profile_report.json \
+            --threshold-pct 15.0 --fail-on-regression
+
       - name: Upload PR gate artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4

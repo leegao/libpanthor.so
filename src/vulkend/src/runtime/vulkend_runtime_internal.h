@@ -26,6 +26,8 @@ struct VkDispatch {
     PFN_vkEnumeratePhysicalDevices enum_phys_devs = nullptr;
     PFN_vkGetPhysicalDeviceProperties get_phys_props = nullptr;
     PFN_vkGetPhysicalDeviceProperties2 get_phys_props2 = nullptr;
+    PFN_vkGetPhysicalDeviceFormatProperties get_phys_fmt_props = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 get_phys_img_fmt_props2 = nullptr;
     PFN_vkGetPhysicalDeviceFeatures get_phys_feats = nullptr;
     PFN_vkGetPhysicalDeviceFeatures2 get_phys_feats2 = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = nullptr;
@@ -548,6 +550,7 @@ struct AsyncBatchState {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     uint32_t kick_count = 0;
     uint32_t gfx_pass_count = 0;
+    bool has_uma_bda_writes = false;
     ActiveRenderPassState active_rp{};
     std::vector<BatchedSsbo> ssbos;
     std::vector<std::pair<uint8_t *, size_t>> bda_snaps;
@@ -653,6 +656,7 @@ private:
     bool ensure_batch_open_locked();
     void close_active_render_pass_locked(VkCommandBuffer cmd);
     void emit_full_barrier_locked(VkCommandBuffer cmd);
+    void emit_host_read_barrier_locked(VkCommandBuffer cmd);
     bool flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces = true, bool wait_gpu = true);
     size_t resident_surface_budget_bytes() const;
 
@@ -682,7 +686,8 @@ private:
                               void *fault_user);
     bool try_import_host_buffer(void *host_ptr, size_t size,
                                 VkBuffer *out_buf, VkDeviceMemory *out_mem,
-                                VkDeviceSize *out_offset) const;
+                                VkDeviceSize *out_offset,
+                                bool require_coherent = false) const;
     bool resolve_uma_bda(const void *host_ptr, uint64_t *out_bda) const;
     uint8_t *acquire_bda_snap_locked(size_t size_bytes);
     void release_bda_snaps_locked(std::vector<std::pair<uint8_t *, size_t>> &snaps);

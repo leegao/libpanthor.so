@@ -45,6 +45,7 @@ static size_t host_page_size() {
 static void write_watch_segv_handler(int sig, siginfo_t *si, void *ucontext) {
     if (si && si->si_code == SEGV_ACCERR && si->si_addr != nullptr) {
         const uintptr_t addr = reinterpret_cast<uintptr_t>(si->si_addr);
+        bool handled = false;
         for (size_t i = 0; i < kMaxWatchSlots; ++i) {
             if (g_slots[i].state.load(std::memory_order_acquire) != kSlotArmed) {
                 continue;
@@ -52,13 +53,14 @@ static void write_watch_segv_handler(int sig, siginfo_t *si, void *ucontext) {
             const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);
             const uintptr_t hi = g_slots[i].hi.load(std::memory_order_relaxed);
             if (addr >= lo && addr < hi) {
-                /* Async-signal-safe mprotect restore so the faulting store retries cleanly. */
+                /* Async-signal-safe mprotect restore; scan all slots sharing this host page. */
                 (void)mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE);
                 g_slots[i].gen.fetch_add(1u, std::memory_order_release);
                 g_slots[i].state.store(kSlotTripped, std::memory_order_release);
-                return;
+                handled = true;
             }
         }
+        if (handled) return;
     }
 
     /* Not one of our watched pages: chain to prior SIGSEGV handler (Wine SEH safe). */

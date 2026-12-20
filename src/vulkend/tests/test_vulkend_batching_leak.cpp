@@ -1180,6 +1180,7 @@ static void test_phase6f_frameslot_ring_and_dmabuf_and_trace() {
     CHECK(json.find("{\"traceEvents\":[") == 0u);
     CHECK(json.find("\"batch_async_submit\"") != std::string::npos);
     CHECK(json.find("\"batch_sync_submit\"") != std::string::npos);
+    CHECK(json.find("\"slot\":0") != std::string::npos);
 
     unsetenv("VULKEND_TRACE_JSON");
     unsetenv("VULKEND_MAX_INFLIGHT");
@@ -1200,6 +1201,79 @@ int main() {
     test_phase6d_write_watch_and_bo_gen();
     test_phase6e_sampler_cache_and_disk_pipeline_cache();
     test_phase6f_frameslot_ring_and_dmabuf_and_trace();
+
+    // Checkpoint v115 regression tests:
+    // (a) STORE_OP_DONT_CARE followed by STORE_OP_STORE must not stay open and discard Draw 2.
+    // (b) Overlapping WriteWatchManager sub-page regions sharing one 4 KiB page both trip.
+    {
+        MockMmu mmu;
+        constexpr uint64_t kRtVa = 0x3C0000ULL;
+        constexpr uint64_t kVbVa = 0x3C1000ULL;
+        constexpr uint32_t kW = 16u, kH = 16u;
+        struct Vtx { float x, y, r, g, b, a; };
+        const Vtx cyan_quad[6] = {
+            {-1.f, -1.f, 0.f, 1.f, 1.f, 1.f}, { 1.f, -1.f, 0.f, 1.f, 1.f, 1.f}, { 1.f,  1.f, 0.f, 1.f, 1.f, 1.f},
+            {-1.f, -1.f, 0.f, 1.f, 1.f, 1.f}, { 1.f,  1.f, 0.f, 1.f, 1.f, 1.f}, {-1.f,  1.f, 0.f, 1.f, 1.f, 1.f},
+        };
+        mmu.write(kVbVa, cyan_quad, sizeof(cyan_quad));
+        std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+        mmu.write(kRtVa, zeros.data(), zeros.size());
+
+        vulkend_config_t cfg{};
+        cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+        cfg.gpu_arch = 11u;
+        cfg.enable_async_batching = true;
+        cfg.force_sync_per_kick = false;
+        cfg.mem_ops.lookup_page = MockMmu::lookup;
+        cfg.mem_ctx = &mmu;
+
+        struct vulkend_device *dev = vulkend_device_create(&cfg);
+        CHECK(dev != nullptr);
+        vulkend_shader_provider_ops_t ops{};
+        ops.name = "test_v115_radv";
+        ops.translate_to_spirv = &provider_translate;
+        ops.free_spirv = &provider_free;
+        CHECK(vulkend_register_shader_provider(dev, &ops, nullptr, 100) == 0);
+
+        vulkend_graphics_pass_t p0 = make_quad_pass(
+            0x7100ULL, kRtVa, kVbVa, kW, kH,
+            VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+        vulkend_graphics_pass_t p1 = make_quad_pass(
+            0x7200ULL, kRtVa, kVbVa, kW, kH,
+            VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
+        CHECK(vulkend_exec_graphics(dev, &p0) == 0);
+        CHECK(vulkend_exec_graphics(dev, &p1) == 0);
+        // Default VULKEND_WSI_ZEROCOPY=0 must not export linear dma-bufs.
+        int fd = -1;
+        CHECK(vulkend_export_surface_dmabuf(dev, 0u, kRtVa, &fd, nullptr, nullptr) == -1);
+        CHECK(vulkend_flush_pending(dev) == 0);
+
+        std::vector<uint8_t> px(kW * kH * 4u, 0u);
+        mmu.read(kRtVa, px.data(), px.size());
+        CHECK(px[(8u * kW + 8u) * 4u + 0u] == 0u && px[(8u * kW + 8u) * 4u + 1u] == 255u &&
+              px[(8u * kW + 8u) * 4u + 2u] == 255u);
+        vulkend_device_destroy(dev);
+
+        // Sub-page regions must be rejected; adjacent page-aligned regions arm and trip independently.
+        vulkend::rt::WriteWatchManager ww;
+        ww.set_enabled(true);
+        const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        void *pg = mmap(nullptr, ps * 2u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(pg != MAP_FAILED);
+        auto *b = static_cast<uint8_t *>(pg);
+        uint64_t ga = 0, gb = 0;
+        CHECK(!ww.arm_region(b, 64u, 1u, &ga));
+        CHECK(ww.arm_region(b, ps, 1u, &ga));
+        CHECK(ww.arm_region(b + ps, ps, 1u, &gb));
+        CHECK(ww.is_clean(b, ps, ga));
+        CHECK(ww.is_clean(b + ps, ps, gb));
+        b[16] = 0x77u;
+        CHECK(!ww.is_clean(b, ps, ga));
+        CHECK(ww.is_clean(b + ps, ps, gb));
+        ww.unarm_all();
+        munmap(pg, ps * 2u);
+        std::printf("  [PASS] Checkpoint v115 RADV coherency, DONT_CARE coalesce guard & WriteWatch isolation\n");
+    }
     std::printf("=== ALL PASSED ===\n");
     return 0;
 }

@@ -492,6 +492,9 @@ static int test_live_csf_graphics_vulkend_routing_and_rollback() {
         frag_info.opcode = 0x07u;
         frag_info.fbd_va = kFbdVa | 3u;
         valhall_exec_on_gpu_run(&st, &frag_info, nullptr);
+        /* Direct valhall_exec_on_gpu_run() bypasses csffw_emu_ring_step() SYNC hooks;
+         * flush pending async graphics batches before inspecting guest framebuffer RAM. */
+        nterp_csf_bridge_flush_pending();
 
         nterp_csf_bridge_get_stats(out_stats);
         mem.read(kFbVa, out_px, 4u);
@@ -547,6 +550,7 @@ static int test_live_csf_graphics_vulkend_routing_and_rollback() {
         frag_info.opcode = 0x07u;
         frag_info.fbd_va = kFbdVa | 3u;
         valhall_exec_on_gpu_run(&st, &frag_info, nullptr);
+        nterp_csf_bridge_flush_pending();
 
         nterp_csf_bridge_stats_t st_fb{};
         nterp_csf_bridge_get_stats(&st_fb);
@@ -591,6 +595,7 @@ static int test_live_csf_graphics_vulkend_routing_and_rollback() {
         frag_info.opcode = 0x07u;
         frag_info.fbd_va = kFbdVa | 3u;
         valhall_exec_on_gpu_run(&st, &frag_info, nullptr);
+        nterp_csf_bridge_flush_pending();
 
         nterp_csf_bridge_stats_t st_pt{};
         nterp_csf_bridge_get_stats(&st_pt);
@@ -632,6 +637,7 @@ static int test_live_csf_graphics_vulkend_routing_and_rollback() {
         frag_info.opcode = 0x07u;
         frag_info.fbd_va = kFbdVa | 3u;
         valhall_exec_on_gpu_run(&st, &frag_info, nullptr);
+        nterp_csf_bridge_flush_pending();
 
         nterp_csf_bridge_stats_t st_fb{};
         nterp_csf_bridge_get_stats(&st_fb);
@@ -713,6 +719,7 @@ static int test_live_csf_graphics_vulkend_routing_and_rollback() {
         frag_info.opcode = 0x07u;
         frag_info.fbd_va = kFbdVa | 3u;
         valhall_exec_on_gpu_run(&st, &frag_info, nullptr);
+        nterp_csf_bridge_flush_pending();
         unsetenv("PANTHOR_VULKEND_LOCKSTEP");
 
         nterp_csf_bridge_stats_t st_dc{};
@@ -861,6 +868,7 @@ static int test_v85_rt_formats_swizzle_and_opt_in_fallback() {
         frag_info.opcode = 0x07u;
         frag_info.fbd_va = kFbdVa | 3u;
         valhall_exec_on_gpu_run(&st, &frag_info, nullptr);
+        nterp_csf_bridge_flush_pending();
 
         unsetenv("PANTHOR_VULKEND_LOCKSTEP");
         nterp_csf_bridge_get_stats(out_stats);
