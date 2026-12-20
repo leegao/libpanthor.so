@@ -392,3 +392,12 @@ target_include_directories(test_v109_doorbell_hook_tls PRIVATE
 )
 target_link_libraries(test_v109_doorbell_hook_tls PRIVATE mali_kbase_ko pthread)
 add_test(NAME test_v109_doorbell_hook_tls COMMAND test_v109_doorbell_hook_tls)
+
+add_executable(test_v116_munmap_deadlock ${MALI_KBASE_SHARED_DIR}/tests/test_v116_munmap_deadlock.c)
+target_include_directories(test_v116_munmap_deadlock PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${MALI_KBASE_SHARED_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/include/uapi
+)
+target_link_libraries(test_v116_munmap_deadlock PRIVATE mali_kbase_ko pthread)
+add_test(NAME test_v116_munmap_deadlock COMMAND test_v116_munmap_deadlock)

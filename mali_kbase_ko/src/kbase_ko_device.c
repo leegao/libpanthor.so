@@ -75,6 +75,119 @@ struct kbase_ko_context {
 
 extern void kbase_ko_register_user_doorbell_hook(void (*fn)(void *kbdev, int doorbell_nr));
 static pthread_mutex_t g_ko_dev_registry_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/**
+ * Leaf-locked registry of Mali `/dev/mali0` VMAs returned by `kbase_ko_mmap()`.
+ * `g_kbase_vma_lock` is strictly a leaf lock (never held across `kctx->lock`,
+ * CSF execution, `vulkend`, or any syscall/allocator call) so `LD_PRELOAD`
+ * `munmap()` can filter out non-Mali host unmaps in O(1) without touching
+ * `kctx->lock`.
+ */
+#define KBASE_KO_MAX_TRACKED_VMAS 8192U
+struct kbase_ko_tracked_vma {
+	const void *addr;
+	size_t len;
+	struct kbase_ko_context *kctx;
+};
+static pthread_mutex_t g_kbase_vma_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct kbase_ko_tracked_vma g_kbase_vmas[KBASE_KO_MAX_TRACKED_VMAS];
+static size_t g_kbase_vma_count = 0;
+static bool g_kbase_vma_overflow = false;
+
+static __thread struct kbase_ko_context *t_kbase_locked_kctx = NULL;
+
+static inline void kctx_lock(struct kbase_ko_context *kctx)
+{
+	pthread_mutex_lock(&kctx->lock);
+	t_kbase_locked_kctx = kctx;
+}
+
+static inline void kctx_unlock(struct kbase_ko_context *kctx)
+{
+	if (t_kbase_locked_kctx == kctx)
+		t_kbase_locked_kctx = NULL;
+	pthread_mutex_unlock(&kctx->lock);
+}
+
+static void kbase_ko_vma_register(const void *addr, size_t len, struct kbase_ko_context *kctx)
+{
+	if (!addr || addr == MAP_FAILED || !kctx)
+		return;
+	pthread_mutex_lock(&g_kbase_vma_lock);
+	for (size_t i = 0; i < g_kbase_vma_count; i++) {
+		if (g_kbase_vmas[i].addr == addr && g_kbase_vmas[i].kctx == kctx) {
+			if (len > g_kbase_vmas[i].len)
+				g_kbase_vmas[i].len = len;
+			pthread_mutex_unlock(&g_kbase_vma_lock);
+			return;
+		}
+	}
+	if (g_kbase_vma_count < KBASE_KO_MAX_TRACKED_VMAS) {
+		g_kbase_vmas[g_kbase_vma_count].addr = addr;
+		g_kbase_vmas[g_kbase_vma_count].len = len;
+		g_kbase_vmas[g_kbase_vma_count].kctx = kctx;
+		g_kbase_vma_count++;
+	} else {
+		g_kbase_vma_overflow = true;
+	}
+	pthread_mutex_unlock(&g_kbase_vma_lock);
+}
+
+static void kbase_ko_vma_unregister(const void *addr, struct kbase_ko_context *kctx)
+{
+	if (!addr)
+		return;
+	pthread_mutex_lock(&g_kbase_vma_lock);
+	for (size_t i = 0; i < g_kbase_vma_count; i++) {
+		if (g_kbase_vmas[i].addr == addr && (!kctx || g_kbase_vmas[i].kctx == kctx)) {
+			g_kbase_vma_count--;
+			g_kbase_vmas[i] = g_kbase_vmas[g_kbase_vma_count];
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_vma_lock);
+}
+
+static void kbase_ko_vma_purge_ctx(struct kbase_ko_context *kctx)
+{
+	if (!kctx)
+		return;
+	pthread_mutex_lock(&g_kbase_vma_lock);
+	size_t i = 0;
+	while (i < g_kbase_vma_count) {
+		if (g_kbase_vmas[i].kctx == kctx) {
+			g_kbase_vma_count--;
+			g_kbase_vmas[i] = g_kbase_vmas[g_kbase_vma_count];
+		} else {
+			i++;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_vma_lock);
+}
+
+bool kbase_ko_is_tracked_vma(const void *addr, struct kbase_ko_context **out_ctx)
+{
+	if (out_ctx)
+		*out_ctx = NULL;
+	if (!addr || addr == MAP_FAILED)
+		return false;
+	uintptr_t target = (uintptr_t)addr;
+	pthread_mutex_lock(&g_kbase_vma_lock);
+	for (size_t i = 0; i < g_kbase_vma_count; i++) {
+		uintptr_t base = (uintptr_t)g_kbase_vmas[i].addr;
+		if (target >= base && target < base + g_kbase_vmas[i].len) {
+			if (out_ctx)
+				*out_ctx = g_kbase_vmas[i].kctx;
+			pthread_mutex_unlock(&g_kbase_vma_lock);
+			return true;
+		}
+	}
+	bool overflow = g_kbase_vma_overflow;
+	pthread_mutex_unlock(&g_kbase_vma_lock);
+	/* If the fixed table ever overflowed, only fall back to scanning contexts
+	 * when the calling thread does not already hold a kctx->lock. */
+	return overflow && (t_kbase_locked_kctx == NULL);
+}
 static struct kbase_ko_device *g_ko_active_devs[16];
 
 static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx);
@@ -158,10 +271,10 @@ static void *kbase_ko_csf_worker_main(void *arg)
 			dev->abi.csf.ring_doorbell(dev->abi.ctx, 1U);
 		for (size_t i = 0; i < n_ctxs; i++) {
 			struct kbase_ko_context *kctx = ctxs[i];
-			pthread_mutex_lock(&kctx->lock);
+			kctx_lock(kctx);
 			if (!kctx->closing && kctx->lifted_ctx)
 				drain_runnable_cs_queues_unlocked(kctx);
-			pthread_mutex_unlock(&kctx->lock);
+			kctx_unlock(kctx);
 		}
 
 		pthread_mutex_lock(&dev->csf_worker_lock);
@@ -376,6 +489,7 @@ void kbase_ko_close(struct kbase_ko_context *kctx)
 			pthread_cond_wait(&dev->csf_worker_idle_cv, &dev->csf_worker_lock);
 		pthread_mutex_unlock(&dev->csf_worker_lock);
 	}
+	kbase_ko_vma_purge_ctx(kctx);
 	if (kctx->as_handle)
 		kbase_ko_default_as_bind_lifted(kctx->as_handle, NULL, NULL);
 	if (kctx->lifted_ctx) {
@@ -779,7 +893,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	dev->stats.ioctl_calls++;
 	pthread_mutex_unlock(&dev->lock);
 
-	pthread_mutex_lock(&kctx->lock);
+	kctx_lock(kctx);
 	int ret = 0;
 
 	switch (nr) {
@@ -1028,9 +1142,9 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_TERMINATE): {
 		if (!arg) { ret = -EINVAL; break; }
-		pthread_mutex_unlock(&kctx->lock);
+		kctx_unlock(kctx);
 		kbase_ko_csf_worker_flush(dev);
-		pthread_mutex_lock(&kctx->lock);
+		kctx_lock(kctx);
 		ret = kbase_ko_lifted_csf_queue_terminate(kctx->lifted_ctx, arg);
 		break;
 	}
@@ -1198,7 +1312,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 
-	pthread_mutex_unlock(&kctx->lock);
+	kctx_unlock(kctx);
 	return ret;
 }
 
@@ -1209,12 +1323,14 @@ void *kbase_ko_mmap(struct kbase_ko_context *kctx, void *addr, size_t length,
 		errno = EINVAL;
 		return MAP_FAILED;
 	}
-	pthread_mutex_lock(&kctx->lock);
+	kctx_lock(kctx);
 	uint64_t off = (uint64_t)offset;
 
 	if (off == BASEP_MEM_CSF_USER_REG_PAGE_HANDLE) {
 		void *p = kctx->user_reg_page;
-		pthread_mutex_unlock(&kctx->lock);
+		kctx_unlock(kctx);
+		if (p)
+			kbase_ko_vma_register(p, length, kctx);
 		return p ? p : MAP_FAILED;
 	}
 
@@ -1225,11 +1341,13 @@ void *kbase_ko_mmap(struct kbase_ko_context *kctx, void *addr, size_t length,
 							     csf_create_cs_state_cb,
 							     &csf_io);
 	if (bind_rc > 0) {
-		pthread_mutex_unlock(&kctx->lock);
+		kctx_unlock(kctx);
+		if (csf_io)
+			kbase_ko_vma_register(csf_io, length, kctx);
 		return csf_io ? csf_io : MAP_FAILED;
 	}
 	if (bind_rc < 0) {
-		pthread_mutex_unlock(&kctx->lock);
+		kctx_unlock(kctx);
 		errno = -bind_rc;
 		return MAP_FAILED;
 	}
@@ -1239,11 +1357,13 @@ void *kbase_ko_mmap(struct kbase_ko_context *kctx, void *addr, size_t length,
 	int mrc = kbase_ko_lifted_mmap(kctx->lifted_ctx, addr, length, prot, flags, offset, &mapped);
 	if (mrc == 0)
 		kbase_ko_flush_tlb(kctx);
-	pthread_mutex_unlock(&kctx->lock);
+	kctx_unlock(kctx);
 	if (mrc != 0) {
 		errno = -mrc;
 		return MAP_FAILED;
 	}
+	if (mapped)
+		kbase_ko_vma_register(mapped, length, kctx);
 	return mapped;
 }
 
@@ -1251,19 +1371,32 @@ int kbase_ko_munmap(struct kbase_ko_context *kctx, void *addr, size_t length)
 {
 	if (!kctx || !addr)
 		return -EINVAL;
-	pthread_mutex_lock(&kctx->lock);
+	const bool already_locked = (t_kbase_locked_kctx == kctx);
+	if (!already_locked) {
+		kctx_lock(kctx);
+	} else if (getenv("KBASE_EMU_DEBUG")) {
+		fprintf(stderr, "[mali_kbase_ko] re-entrant kbase_ko_munmap(%p, %zu) on kctx lock owner; avoiding self-deadlock\n",
+			addr, length);
+	}
 	if (addr == kctx->user_reg_page) {
-		pthread_mutex_unlock(&kctx->lock);
+		if (!already_locked)
+			kctx_unlock(kctx);
+		kbase_ko_vma_unregister(addr, kctx);
 		return 0;
 	}
 	if (kbase_ko_lifted_csf_owns_user_io(kctx->lifted_ctx, addr)) {
-		pthread_mutex_unlock(&kctx->lock);
+		if (!already_locked)
+			kctx_unlock(kctx);
+		kbase_ko_vma_unregister(addr, kctx);
 		return 0;
 	}
 	int rc = kbase_ko_lifted_munmap(kctx->lifted_ctx, addr, length);
 	if (rc == 0)
 		kbase_ko_flush_tlb(kctx);
-	pthread_mutex_unlock(&kctx->lock);
+	if (!already_locked)
+		kctx_unlock(kctx);
+	if (rc == 0)
+		kbase_ko_vma_unregister(addr, kctx);
 	return rc;
 }
 

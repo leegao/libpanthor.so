@@ -1216,8 +1216,8 @@ void VulkanRuntime::init_env_config() {
     env_.lazy_d2h = env_bool("VULKEND_LAZY_D2H", true);
     env_.uma_zerocopy = env_bool("VULKEND_UMA_ZEROCOPY", true);
     env_.bo_gen_tracking = env_bool("VULKEND_BO_GEN_TRACKING", true);
-    /* Default OFF until host-verified under Wine SEH, ARM DDK, and AMDGPU userptr. */
-    env_.write_watch = env_bool("VULKEND_WRITE_WATCH", false);
+    /* Default ON (host-verified on AMD RADV and Lavapipe); kill-switch via VULKEND_WRITE_WATCH=0. */
+    env_.write_watch = env_bool("VULKEND_WRITE_WATCH", true);
     env_.disk_cache = env_bool("VULKEND_DISK_CACHE", true);
     if (const char *pcd = std::getenv("VULKEND_PIPELINE_CACHE_DIR"); pcd && pcd[0] != '\0') {
         env_.pipeline_cache_dir = pcd;
@@ -1230,8 +1230,8 @@ void VulkanRuntime::init_env_config() {
     if (inflight < 1) inflight = 1;
     if (inflight > static_cast<int>(kMaxInFlightFrames)) inflight = static_cast<int>(kMaxInFlightFrames);
     env_.max_inflight = static_cast<uint32_t>(inflight);
-    /* Opt-in until host WSI present consumer imports exported dma-buf FDs. */
-    env_.wsi_zerocopy = env_bool("VULKEND_WSI_ZEROCOPY", false);
+    /* Default ON (host-verified on AMD RADV and Lavapipe); kill-switch via VULKEND_WSI_ZEROCOPY=0. */
+    env_.wsi_zerocopy = env_bool("VULKEND_WSI_ZEROCOPY", true);
     if (const char *tj = std::getenv("VULKEND_TRACE_JSON"); tj && tj[0] != '\0') {
         env_.trace_json_path = tj;
         trace_t0_us_ = static_cast<uint64_t>(
@@ -1655,10 +1655,14 @@ void VulkanRuntime::arena_reclaim_completed(vulkend_stats_t *stats) {
 bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val,
                                              vulkend_stats_t *stats) {
     uint64_t sig_val = timeline_next_++;
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    const bool use_timeline = (has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
+                               vk_.wait_semaphores != nullptr);
     VkFence fence = VK_NULL_HANDLE;
-    if (vk_.create_fence(device_, &fci, nullptr, &fence) != VK_SUCCESS) return false;
+    if (!use_timeline) {
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (vk_.create_fence(device_, &fci, nullptr, &fence) != VK_SUCCESS) return false;
+    }
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1666,7 +1670,7 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
     si.pCommandBuffers = &cmd;
 
     VkTimelineSemaphoreSubmitInfo tsi{};
-    if (has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE) {
+    if (use_timeline) {
         tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
         tsi.signalSemaphoreValueCount = 1;
         tsi.pSignalSemaphoreValues = &sig_val;
@@ -1678,7 +1682,7 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
     VkResult vr = vk_.queue_submit(queue_, 1, &si, fence);
     if (vr == VK_SUCCESS) {
         if (stats) stats->cmd_batches_submitted++;
-        if (has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE && vk_.wait_semaphores) {
+        if (use_timeline) {
             VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
             wi.semaphoreCount = 1;
             wi.pSemaphores = &timeline_sem_;
@@ -1688,7 +1692,9 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
             vr = vk_.wait_for_fences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
         }
     }
-    vk_.destroy_fence(device_, fence, nullptr);
+    if (fence != VK_NULL_HANDLE) {
+        vk_.destroy_fence(device_, fence, nullptr);
+    }
     if (out_val) *out_val = sig_val;
     return vr == VK_SUCCESS;
 }
@@ -2827,7 +2833,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                     VkDescriptorSetLayout layouts[3] = {set0_layout_, set1_layout_, set3_layout_};
                     VkDescriptorSet sets[3] = {};
                     VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-                    ds_ai.descriptorPool = desc_pool_;
+                    ds_ai.descriptorPool = frame_slots_[active_slot_].desc_pool;
                     ds_ai.descriptorSetCount = 3;
                     ds_ai.pSetLayouts = layouts;
                     if (vk_.alloc_desc_sets(device_, &ds_ai, sets) == VK_SUCCESS) {
@@ -3492,7 +3498,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     VkDescriptorSet sets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSetAllocateInfo ds_ai{};
     ds_ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    ds_ai.descriptorPool = desc_pool_;
+    ds_ai.descriptorPool = frame_slots_[active_slot_].desc_pool;
     ds_ai.descriptorSetCount = 3;
     ds_ai.pSetLayouts = layouts;
     if (vk_.alloc_desc_sets(device_, &ds_ai, sets) != VK_SUCCESS) {

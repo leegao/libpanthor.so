@@ -131,6 +131,13 @@ int kbase_ko_ioctl(struct kbase_ko_context *kctx, unsigned long req, void *arg);
 void *kbase_ko_mmap(struct kbase_ko_context *kctx, void *addr, size_t length,
 		    int prot, int flags, off_t offset);
 int kbase_ko_munmap(struct kbase_ko_context *kctx, void *addr, size_t length);
+/**
+ * Lock-free-of-kctx check whether `addr` is a Mali `/dev/mali0` VMA tracked by
+ * `kbase_ko_mmap()`. Used by the `LD_PRELOAD` `munmap()` hook so unrelated host
+ * unmaps (glibc `free()`, Lavapipe/RADV/LLVM worker threads, WSI) never acquire
+ * `kctx->lock` and cannot self-deadlock or AB-BA deadlock against CSF drains.
+ */
+bool kbase_ko_is_tracked_vma(const void *addr, struct kbase_ko_context **out_ctx);
 int kbase_ko_poll_events(struct kbase_ko_context *kctx, int timeout_ms);
 int kbase_ko_get_event_fd(struct kbase_ko_context *kctx);
 ssize_t kbase_ko_read_event(struct kbase_ko_context *kctx, void *buf, size_t count);

@@ -3183,7 +3183,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         gfx_set0_layout_, set1_layout_, gfx_set2_layout_, gfx_set3_layout_};
     VkDescriptorSet sets[4] = {};
     VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ds_ai.descriptorPool = desc_pool_;
+    ds_ai.descriptorPool = can_batch_gfx ? frame_slots_[active_slot_].desc_pool : desc_pool_;
     ds_ai.descriptorSetCount = 4;
     ds_ai.pSetLayouts = set_layouts;
     if (vk_.alloc_desc_sets(device_, &ds_ai, sets) != VK_SUCCESS) {

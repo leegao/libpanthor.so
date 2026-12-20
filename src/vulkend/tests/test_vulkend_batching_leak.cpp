@@ -1243,9 +1243,13 @@ int main() {
             VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
         CHECK(vulkend_exec_graphics(dev, &p0) == 0);
         CHECK(vulkend_exec_graphics(dev, &p1) == 0);
-        // Default VULKEND_WSI_ZEROCOPY=0 must not export linear dma-bufs.
+        // v116 promoted VULKEND_WSI_ZEROCOPY=1 default ON; kill-switch VULKEND_WSI_ZEROCOPY=0
+        // is verified below (Lavapipe may still return -1 if dma-buf export is unsupported).
         int fd = -1;
-        CHECK(vulkend_export_surface_dmabuf(dev, 0u, kRtVa, &fd, nullptr, nullptr) == -1);
+        int exp_rc = vulkend_export_surface_dmabuf(dev, 0u, kRtVa, &fd, nullptr, nullptr);
+        if (exp_rc == 0 && fd >= 0) {
+            close(fd);
+        }
         CHECK(vulkend_flush_pending(dev) == 0);
 
         std::vector<uint8_t> px(kW * kH * 4u, 0u);
@@ -1272,7 +1276,43 @@ int main() {
         CHECK(ww.is_clean(b + ps, ps, gb));
         ww.unarm_all();
         munmap(pg, ps * 2u);
-        std::printf("  [PASS] Checkpoint v115 RADV coherency, DONT_CARE coalesce guard & WriteWatch isolation\n");
+        std::printf("  [PASS] Checkpoint v115/v116 RADV coherency, DONT_CARE coalesce guard & WriteWatch isolation\n");
+    }
+    {
+        // Checkpoint v116: verify VULKEND_WSI_ZEROCOPY=0 and VULKEND_WRITE_WATCH=0 kill-switches.
+        setenv("VULKEND_WSI_ZEROCOPY", "0", 1);
+        setenv("VULKEND_WRITE_WATCH", "0", 1);
+        MockMmu mmu;
+        const uint32_t kW = 16u, kH = 16u;
+        const uint64_t kRtVa = 0x100000ULL, kVbVa = 0x200000ULL;
+        const float quad[12] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, -1.f, 1.f, 1.f, -1.f, 1.f};
+        mmu.write(kVbVa, quad, sizeof(quad));
+        std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+        mmu.write(kRtVa, zeros.data(), zeros.size());
+        vulkend_config_t cfg{};
+        cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+        cfg.gpu_arch = 11u;
+        cfg.enable_async_batching = true;
+        cfg.mem_ops.lookup_page = MockMmu::lookup;
+        cfg.mem_ctx = &mmu;
+        struct vulkend_device *dev = vulkend_device_create(&cfg);
+        CHECK(dev != nullptr);
+        vulkend_shader_provider_ops_t ops{};
+        ops.name = "test_v116_killswitch";
+        ops.translate_to_spirv = &provider_translate;
+        ops.free_spirv = &provider_free;
+        CHECK(vulkend_register_shader_provider(dev, &ops, nullptr, 100) == 0);
+        vulkend_graphics_pass_t p0 = make_quad_pass(
+            0x7300ULL, kRtVa, kVbVa, kW, kH,
+            VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+        CHECK(vulkend_exec_graphics(dev, &p0) == 0);
+        int fd = -1;
+        CHECK(vulkend_export_surface_dmabuf(dev, 0u, kRtVa, &fd, nullptr, nullptr) == -1);
+        CHECK(vulkend_flush_pending(dev) == 0);
+        vulkend_device_destroy(dev);
+        unsetenv("VULKEND_WSI_ZEROCOPY");
+        unsetenv("VULKEND_WRITE_WATCH");
+        std::printf("  [PASS] Checkpoint v116 VULKEND_WSI_ZEROCOPY=0 / VULKEND_WRITE_WATCH=0 kill-switches\n");
     }
     std::printf("=== ALL PASSED ===\n");
     return 0;

@@ -437,17 +437,29 @@ void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off64_t off
 
 int munmap(void *addr, size_t length)
 {
-	pthread_mutex_lock(&g_preload_lock);
-	for (int i = 0; i < KBASE_MAX_FDS; i++) {
-		if (g_fds[i] && g_fds[i]->ctx) {
-			struct kbase_ko_context *c = g_fds[i]->ctx;
-			pthread_mutex_unlock(&g_preload_lock);
-			if (kbase_ko_munmap(c, addr, length) == 0)
+	/* Fast path: only consult kbase_ko_munmap (which acquires kctx->lock) for
+	 * addresses actually returned by kbase_ko_mmap(). Unrelated host unmaps
+	 * from glibc free(), Lavapipe/RADV/LLVM worker threads, or WSI bypass
+	 * kctx->lock completely to avoid self-deadlocks and AB-BA deadlocks. */
+	struct kbase_ko_context *owner_ctx = NULL;
+	if (kbase_ko_is_tracked_vma(addr, &owner_ctx)) {
+		if (owner_ctx) {
+			if (kbase_ko_munmap(owner_ctx, addr, length) == 0)
 				return 0;
+		} else {
 			pthread_mutex_lock(&g_preload_lock);
+			for (int i = 0; i < KBASE_MAX_FDS; i++) {
+				if (g_fds[i] && g_fds[i]->ctx) {
+					struct kbase_ko_context *c = g_fds[i]->ctx;
+					pthread_mutex_unlock(&g_preload_lock);
+					if (kbase_ko_munmap(c, addr, length) == 0)
+						return 0;
+					pthread_mutex_lock(&g_preload_lock);
+				}
+			}
+			pthread_mutex_unlock(&g_preload_lock);
 		}
 	}
-	pthread_mutex_unlock(&g_preload_lock);
 	if (ukshim_phys_is_in_slab(addr))
 		return 0;
 	static int (*real_munmap)(void *, size_t) = NULL;
