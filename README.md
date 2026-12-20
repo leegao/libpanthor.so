@@ -19,10 +19,12 @@ vulkaninfo
 ```bash
 DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
 
+PANTHOR_EXEC_BACKEND=valhall2spirv \
+PANTHOR_EXEC_DEBUG=3 \
+VULKEND_HOST_ICD=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so \
 LD_LIBRARY_PATH="$DDK_DIR" \
 MALI_VULKAN_ICD_AUTO_BOOTSTRAP=1 \
 MALI_VULKAN_ICD_DDK_SO="$DDK_DIR/libGLES_mali.so" \
-VK_LOADER_DEBUG=all \
 MALI_SO_DEBUG_FLAGS=15 \
 MALI_KBASE_STUB_TRACE=1 \
 MALI_BIONIC_LOGCAT=1 \
