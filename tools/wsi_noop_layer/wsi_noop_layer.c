@@ -15,6 +15,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <dlfcn.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1261,6 +1263,32 @@ static VKAPI_ATTR VkResult VKAPI_CALL wsi_QueuePresentKHR(
 			free(stages);
 		if (res != VK_SUCCESS)
 			return res;
+	}
+
+	/* Phase 7D: Zero-copy WSI dma-buf present hook (skips final swapchain D2H when host ICD exports dma-buf). */
+	{
+		const char *dump_path_chk = getenv("WSI_NOOP_DUMP_PATH");
+		const char *zc_env = getenv("WSI_NOOP_ZEROCOPY_PRESENT");
+		const int zc_enabled = !(zc_env && zc_env[0] == '0');
+		if (zc_enabled && (!dump_path_chk || dump_path_chk[0] == '\0')) {
+			typedef int (*export_wsi_fn_t)(uint64_t, int *, int *, uint64_t *, uint32_t *);
+			static int s_export_looked_up = 0;
+			static export_wsi_fn_t s_export_fn = NULL;
+			if (!s_export_looked_up) {
+				s_export_fn = (export_wsi_fn_t)dlsym(RTLD_DEFAULT, "nterp_csf_bridge_export_wsi_dmabuf");
+				s_export_looked_up = 1;
+			}
+			if (s_export_fn) {
+				int dmabuf_fd = -1;
+				int sync_fd = -1;
+				uint64_t modifier = 0;
+				uint32_t stride = 0;
+				if (s_export_fn(0ULL, &dmabuf_fd, &sync_fd, &modifier, &stride) == 0 && dmabuf_fd >= 0) {
+					close(dmabuf_fd);
+					if (sync_fd >= 0) close(sync_fd);
+				}
+			}
+		}
 	}
 
 	if (wd && wd->inst && wd->inst->sync_present && wd->queue_wait_idle)

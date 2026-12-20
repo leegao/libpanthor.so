@@ -614,9 +614,7 @@ static bool restore_rt_snapshot_regions(struct vulkend_mem *mem,
 struct LazyVulkendRouter {
     std::mutex mu;
     struct vulkend_device *dev = nullptr;
-    struct vulkend_device *gfx_only_dev = nullptr;
     bool init_failed = false;
-    bool gfx_only_init_failed = false;
     bool dev_lockstep_mode = false;
     uint64_t synced_tlb_gen = 0;
     const struct csffw_emu_state *last_tlb_st = nullptr;
@@ -648,6 +646,7 @@ struct LazyVulkendRouter {
         vulkend_config_t cfg{};
         cfg.mode = enable_lockstep ? VULKEND_MODE_LOCKSTEP_DIFF : VULKEND_MODE_VULKAN_ONLY;
         cfg.gpu_arch = 11u;
+        cfg.disable_gfx_lockstep = enable_lockstep;
         cfg.enable_async_batching = (!enable_lockstep && is_vulkend_async_batch_env());
         cfg.mem_ops.lookup_page = csf_lookup_page;
         cfg.mem_ops.lookup_range = csf_lookup_range;
@@ -668,40 +667,11 @@ struct LazyVulkendRouter {
         return true;
     }
 
-    /**
-     * Returns a VULKEND_MODE_VULKAN_ONLY device for live CSF graphics passes.
-     * In normal mode this reuses `dev` with zero overhead; when
-     * PANTHOR_VULKEND_LOCKSTEP=1 is active, live graphics lockstep diffs
-     * against the full `nterp_csf_gfx_exec_fragment()` rasterizer instead of
-     * `NterpVulkendAdapter::execute_graphics_pass()`'s synthetic fullscreen stub.
-     */
-    struct vulkend_device *ensure_gfx_device_locked() {
-        if (!ensure_device_locked()) return nullptr;
-        if (!dev_lockstep_mode) return dev;
-        if (gfx_only_init_failed) return nullptr;
-        if (gfx_only_dev) return gfx_only_dev;
-        vulkend_config_t cfg{};
-        cfg.mode = VULKEND_MODE_VULKAN_ONLY;
-        cfg.gpu_arch = 11u;
-        cfg.enable_async_batching = false;
-        cfg.mem_ops.lookup_page = csf_lookup_page;
-        cfg.mem_ops.lookup_range = csf_lookup_range;
-        cfg.mem_ctx = &mctx;
-        gfx_only_dev = vulkend_device_create(&cfg);
-        if (!gfx_only_dev) {
-            gfx_only_init_failed = true;
-            return nullptr;
-        }
-        try_register_phys_slab_on_dev(gfx_only_dev);
-        vulkend_shader_provider_ops_t spv_ops = valhall_to_spirv_make_vulkend_provider_ops();
-        vulkend_register_shader_provider(gfx_only_dev, &spv_ops, nullptr, 100);
-        return gfx_only_dev;
-    }
-
     int try_run_graphics(const struct csffw_emu_state *st,
                          const nterp::PreparedVulkendGfxPass &prep) {
         std::lock_guard<std::mutex> lk(mu);
-        struct vulkend_device *gdev = ensure_gfx_device_locked();
+        if (!ensure_device_locked()) return -1;
+        struct vulkend_device *gdev = dev;
         if (prep.passes.empty() || !gdev) return -1;
         for (const auto &p : prep.passes) {
             uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
@@ -809,9 +779,10 @@ struct LazyVulkendRouter {
         return rc;
     }
 
-    void flush_pending(const struct csffw_emu_state *st) {
+    void flush_pending(const struct csffw_emu_state *st,
+                       vulkend_flush_mode_t mode = VULKEND_FLUSH_FULL_D2H) {
         std::lock_guard<std::mutex> lk(mu);
-        if (!dev && !gfx_only_dev) return;
+        if (!dev) return;
         const struct csffw_emu_state *prev_st = mctx.st;
         if (st) {
             mctx.st = st;
@@ -820,16 +791,19 @@ struct LazyVulkendRouter {
             mctx.st = &saved_flush_st;
             mctx.gen = g_csf_mmu_tlb_gen.load(std::memory_order_acquire);
         }
-        if (dev) {
-            vulkend_flush_pending(dev);
-        }
-        if (gfx_only_dev) {
-            vulkend_flush_pending(gfx_only_dev);
-        }
+        vulkend_flush_pending_ex(dev, mode);
         mctx.st = prev_st;
         if (!st) {
             has_saved_flush_st = false;
         }
+    }
+
+    int export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd, int *out_sync_fd,
+                          uint64_t *out_modifier, uint32_t *out_stride) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev) return -1;
+        return vulkend_export_surface_dmabuf_sync(dev, 0u, guest_va, out_dmabuf_fd,
+                                                  out_sync_fd, out_modifier, out_stride);
     }
 };
 static LazyVulkendRouter g_vulkend_router;
@@ -837,7 +811,15 @@ static LazyVulkendRouter g_vulkend_router;
 static void csf_vulkend_flush_hook_cb(struct csffw_emu_state *st,
                                       uint64_t /*sync_va*/,
                                       void * /*user*/) {
-    g_vulkend_router.flush_pending(st);
+    static const bool use_async_sync = []() {
+        const char *dd = std::getenv("VULKEND_DEMAND_D2H");
+        const char *as = std::getenv("VULKEND_ASYNC_SYNC");
+        const bool demand_on = (dd && dd[0] == '1');
+        const bool async_on = !(as && as[0] == '0');
+        return demand_on && async_on;
+    }();
+    g_vulkend_router.flush_pending(
+        st, use_async_sync ? VULKEND_FLUSH_SUBMIT_ASYNC : VULKEND_FLUSH_FULL_D2H);
 }
 
 struct PersistentGfxMem {
@@ -1511,6 +1493,14 @@ void nterp_csf_bridge_invalidate_tlb(void) {
 
 void nterp_csf_bridge_flush_pending(void) {
     g_vulkend_router.flush_pending(nullptr);
+}
+
+__attribute__((visibility("default")))
+int nterp_csf_bridge_export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd,
+                                       int *out_sync_fd, uint64_t *out_modifier,
+                                       uint32_t *out_stride) {
+    return g_vulkend_router.export_wsi_dmabuf(guest_va, out_dmabuf_fd, out_sync_fd,
+                                              out_modifier, out_stride);
 }
 
 void nterp_csf_bridge_set_allow_nterp_fallback(int allow) {

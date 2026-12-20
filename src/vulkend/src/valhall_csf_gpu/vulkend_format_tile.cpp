@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace {
 
@@ -349,6 +352,95 @@ static uint32_t afbc_encode_subblock_4x4(const uint8_t *sub_px,
 
 } // namespace
 
+namespace {
+
+struct MortonLut16x16 {
+    uint8_t idx[16][16];
+    int32_t idx32[16][16];
+
+    constexpr MortonLut16x16() : idx{}, idx32{} {
+        for (uint32_t ly = 0; ly < 16u; ++ly) {
+            for (uint32_t lx = 0; lx < 16u; ++lx) {
+                uint32_t yx = ly ^ lx;
+                uint32_t m = ((ly & 1u) << 0) | ((yx & 1u) << 1) |
+                             ((ly & 2u) << 1) | ((yx & 2u) << 2) |
+                             ((ly & 4u) << 2) | ((yx & 4u) << 3) |
+                             ((ly & 8u) << 3) | ((yx & 8u) << 4);
+                idx[ly][lx] = static_cast<uint8_t>(m);
+                idx32[ly][lx] = static_cast<int32_t>(m);
+            }
+        }
+    }
+};
+
+constexpr MortonLut16x16 kMortonLut{};
+
+struct Px16 { uint64_t lo, hi; };
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static void detile_full_16x16_bpp4_avx2(const uint8_t *tile_ptr,
+                                        uint8_t *dst_base,
+                                        uint32_t linear_row_stride) {
+    const auto *src32 = reinterpret_cast<const int *>(tile_ptr);
+    for (uint32_t ly = 0; ly < 16u; ++ly) {
+        const __m256i idx_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(&kMortonLut.idx32[ly][0]));
+        const __m256i idx_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(&kMortonLut.idx32[ly][8]));
+        const __m256i v_lo = _mm256_i32gather_epi32(src32, idx_lo, 4);
+        const __m256i v_hi = _mm256_i32gather_epi32(src32, idx_hi, 4);
+        uint8_t *dst_row = dst_base + static_cast<size_t>(ly) * linear_row_stride;
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_row), v_lo);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_row + 32u), v_hi);
+    }
+}
+
+static bool host_has_avx2() {
+    static const bool avail = (__builtin_cpu_supports("avx2") != 0);
+    return avail;
+}
+#endif
+
+template <typename T>
+static inline void detile_tile_typed(const uint8_t *tile_ptr,
+                                     uint8_t *linear_dst,
+                                     uint32_t linear_row_stride,
+                                     uint32_t x0, uint32_t x_end,
+                                     uint32_t y0, uint32_t y_end) {
+    const auto *t_src = reinterpret_cast<const T *>(tile_ptr);
+    for (uint32_t y = y0; y < y_end; ++y) {
+        uint8_t *dst_row = linear_dst + static_cast<size_t>(y) * linear_row_stride + static_cast<size_t>(x0) * sizeof(T);
+        const uint8_t *lut_row = kMortonLut.idx[y & 15u];
+        const uint32_t n = x_end - x0;
+        for (uint32_t lx = 0; lx < n; ++lx) {
+            T val;
+            std::memcpy(&val, t_src + lut_row[lx], sizeof(T));
+            std::memcpy(dst_row + static_cast<size_t>(lx) * sizeof(T), &val, sizeof(T));
+        }
+    }
+}
+
+template <typename T>
+static inline void retile_tile_typed(const uint8_t *linear_src,
+                                     uint8_t *tile_ptr,
+                                     uint32_t linear_row_stride,
+                                     uint32_t x0, uint32_t x_end,
+                                     uint32_t y0, uint32_t y_end) {
+    auto *t_dst = reinterpret_cast<T *>(tile_ptr);
+    for (uint32_t y = y0; y < y_end; ++y) {
+        const uint8_t *src_row = linear_src + static_cast<size_t>(y) * linear_row_stride + static_cast<size_t>(x0) * sizeof(T);
+        const uint8_t *lut_row = kMortonLut.idx[y & 15u];
+        const uint32_t n = x_end - x0;
+        for (uint32_t lx = 0; lx < n; ++lx) {
+            T val;
+            std::memcpy(&val, src_row + static_cast<size_t>(lx) * sizeof(T), sizeof(T));
+            std::memcpy(t_dst + lut_row[lx], &val, sizeof(T));
+        }
+    }
+}
+
+} // namespace
+
+
 extern "C" {
 
 size_t vulkend_supported_format_count(void) {
@@ -383,13 +475,7 @@ vulkend_fault_kind_t vulkend_lookup_mali_format(uint16_t mali_format,
 }
 
 uint32_t vulkend_morton_16x16_index(uint32_t lx, uint32_t ly) {
-    lx &= 15u;
-    ly &= 15u;
-    uint32_t yx = ly ^ lx;
-    return ((ly & 1u) << 0) | ((yx & 1u) << 1) |
-           ((ly & 2u) << 1) | ((yx & 2u) << 2) |
-           ((ly & 4u) << 2) | ((yx & 4u) << 3) |
-           ((ly & 8u) << 3) | ((yx & 8u) << 4);
+    return kMortonLut.idx[ly & 15u][lx & 15u];
 }
 
 vulkend_fault_kind_t vulkend_morton_detile(const uint8_t *tiled_src,
@@ -413,21 +499,34 @@ vulkend_fault_kind_t vulkend_morton_detile(const uint8_t *tiled_src,
     }
 
     const size_t tile_bytes = static_cast<size_t>(256u) * bpp;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_avx2 = (bpp == 4u) && host_has_avx2();
+#endif
     for (uint32_t ty = 0; ty < tiles_y; ++ty) {
         uint32_t y0 = ty * 16u;
         uint32_t y_end = std::min(y0 + 16u, height);
+        const bool full_y = (y_end - y0) == 16u;
         for (uint32_t tx = 0; tx < tiles_x; ++tx) {
             uint32_t x0 = tx * 16u;
             uint32_t x_end = std::min(x0 + 16u, width);
             const uint8_t *tile_ptr = tiled_src + (static_cast<size_t>(ty) * tiles_x + tx) * tile_bytes;
-            for (uint32_t y = y0; y < y_end; ++y) {
-                uint8_t *dst_row = linear_dst + static_cast<size_t>(y) * linear_row_stride;
-                uint32_t ly = y & 15u;
-                for (uint32_t x = x0; x < x_end; ++x) {
-                    uint32_t idx = vulkend_morton_16x16_index(x & 15u, ly);
-                    std::memcpy(dst_row + static_cast<size_t>(x) * bpp,
-                                tile_ptr + static_cast<size_t>(idx) * bpp, bpp);
-                }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (use_avx2 && full_y && (x_end - x0) == 16u) {
+                uint8_t *dst_base = linear_dst + static_cast<size_t>(y0) * linear_row_stride +
+                                    static_cast<size_t>(x0) * 4u;
+                detile_full_16x16_bpp4_avx2(tile_ptr, dst_base, linear_row_stride);
+                continue;
+            }
+#else
+            (void)full_y;
+#endif
+            switch (bpp) {
+                case 1u:  detile_tile_typed<uint8_t>(tile_ptr, linear_dst, linear_row_stride, x0, x_end, y0, y_end); break;
+                case 2u:  detile_tile_typed<uint16_t>(tile_ptr, linear_dst, linear_row_stride, x0, x_end, y0, y_end); break;
+                case 4u:  detile_tile_typed<uint32_t>(tile_ptr, linear_dst, linear_row_stride, x0, x_end, y0, y_end); break;
+                case 8u:  detile_tile_typed<uint64_t>(tile_ptr, linear_dst, linear_row_stride, x0, x_end, y0, y_end); break;
+                case 16u: detile_tile_typed<Px16>(tile_ptr, linear_dst, linear_row_stride, x0, x_end, y0, y_end); break;
+                default: break;
             }
         }
     }
@@ -462,14 +561,13 @@ vulkend_fault_kind_t vulkend_morton_retile(const uint8_t *linear_src,
             uint32_t x0 = tx * 16u;
             uint32_t x_end = std::min(x0 + 16u, width);
             uint8_t *tile_ptr = tiled_dst + (static_cast<size_t>(ty) * tiles_x + tx) * tile_bytes;
-            for (uint32_t y = y0; y < y_end; ++y) {
-                const uint8_t *src_row = linear_src + static_cast<size_t>(y) * linear_row_stride;
-                uint32_t ly = y & 15u;
-                for (uint32_t x = x0; x < x_end; ++x) {
-                    uint32_t idx = vulkend_morton_16x16_index(x & 15u, ly);
-                    std::memcpy(tile_ptr + static_cast<size_t>(idx) * bpp,
-                                src_row + static_cast<size_t>(x) * bpp, bpp);
-                }
+            switch (bpp) {
+                case 1u:  retile_tile_typed<uint8_t>(linear_src, tile_ptr, linear_row_stride, x0, x_end, y0, y_end); break;
+                case 2u:  retile_tile_typed<uint16_t>(linear_src, tile_ptr, linear_row_stride, x0, x_end, y0, y_end); break;
+                case 4u:  retile_tile_typed<uint32_t>(linear_src, tile_ptr, linear_row_stride, x0, x_end, y0, y_end); break;
+                case 8u:  retile_tile_typed<uint64_t>(linear_src, tile_ptr, linear_row_stride, x0, x_end, y0, y_end); break;
+                case 16u: retile_tile_typed<Px16>(linear_src, tile_ptr, linear_row_stride, x0, x_end, y0, y_end); break;
+                default: break;
             }
         }
     }

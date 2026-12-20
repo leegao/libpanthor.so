@@ -461,6 +461,11 @@ int vulkend_on_sync_add(struct vulkend_device *dev, uint32_t as_nr,
     return dev->runtime.sync_signal(as_nr, sync_va, delta, is_64bit, true, &dev->stats);
 }
 
+int vulkend_flush_pending_ex(struct vulkend_device *dev, vulkend_flush_mode_t mode) {
+    if (!dev) return -1;
+    return dev->runtime.flush_pending_ex(mode, &dev->stats);
+}
+
 int vulkend_flush_pending(struct vulkend_device *dev) {
     if (!dev) return -1;
     return dev->runtime.flush_pending(&dev->stats);
@@ -474,6 +479,18 @@ int vulkend_export_surface_dmabuf(struct vulkend_device *dev,
                                   uint32_t *out_stride) {
     if (!dev || !out_fd) return -1;
     return dev->runtime.export_surface_dmabuf(as_nr, guest_va, out_fd, out_modifier, out_stride);
+}
+
+int vulkend_export_surface_dmabuf_sync(struct vulkend_device *dev,
+                                       uint32_t as_nr,
+                                       uint64_t guest_va,
+                                       int *out_dmabuf_fd,
+                                       int *out_sync_fd,
+                                       uint64_t *out_modifier,
+                                       uint32_t *out_stride) {
+    if (!dev || !out_dmabuf_fd) return -1;
+    return dev->runtime.export_surface_dmabuf_sync(as_nr, guest_va, out_dmabuf_fd, out_sync_fd,
+                                                   out_modifier, out_stride);
 }
 
 int vulkend_register_phys_slab(struct vulkend_device *dev,

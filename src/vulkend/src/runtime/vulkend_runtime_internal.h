@@ -6,6 +6,7 @@
 #include "vulkend/vulkend.h"
 #include "vulkend_csf_internal.h"
 #include "vulkend_write_watch.h"
+#include "vulkend_demand_d2h.h"
 
 #include <cstdint>
 #include <cstring>
@@ -134,6 +135,7 @@ struct VkDispatch {
     PFN_vkDestroySemaphore destroy_semaphore = nullptr;
     PFN_vkGetSemaphoreCounterValue get_sem_counter = nullptr;
     PFN_vkWaitSemaphores wait_semaphores = nullptr;
+    PFN_vkGetSemaphoreFdKHR get_semaphore_fd = nullptr;
 };
 
 struct ArenaAllocation {
@@ -377,6 +379,10 @@ struct ResidentSurfaceEntry {
 struct PendingSurfaceWriteback {
     ResidentSurfaceKey key{};
     ArenaAllocation readback{};
+    ArenaAllocation tiled_readback{};
+    size_t tiled_bytes = 0;
+    bool already_tiled = false;
+    bool already_in_uma = false;
     uint32_t bpp = 0;
     uint32_t row_stride = 0;
     vulkend_afbc_desc_t afbc_desc{};
@@ -444,6 +450,21 @@ struct VulkendProfTotals {
     double submit_wait_ms = 0.0;
     double readback_ms = 0.0;
     double cpu_hash_ms = 0.0;
+    double desc_parse_ms = 0.0;
+    double shader_lift_ms = 0.0;
+    double pso_lookup_ms = 0.0;
+    double h2d_upload_ms = 0.0;
+    double cmd_record_ms = 0.0;
+    double vk_submit_ms = 0.0;
+    double fence_wait_ms = 0.0;
+    double d2h_readback_ms = 0.0;
+    double gpu_time_ms = 0.0;
+    uint64_t gpu_batches = 0;
+    uint64_t gpu_tile_dispatches = 0;
+    uint64_t demand_d2h_faults = 0;
+    uint64_t sync_async_submits = 0;
+    uint64_t uma_vb_ib_hits = 0;
+    uint64_t wait_all_slots_calls = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -464,6 +485,11 @@ struct VulkendEnvConfig {
     size_t resident_budget_bytes = 512u * 1024u * 1024u;
     uint32_t max_inflight = 3u;
     bool wsi_zerocopy = true;
+    uint32_t trace_flush_every_n = 16u;
+    bool demand_d2h = false;
+    bool async_sync = true;
+    bool gpu_detile = true;
+    bool spv_disk_cache = true;
     std::string trace_json_path;
     bool force_fs_buf_bda_rw = false;
     bool force_tex_bda_rw = false;
@@ -517,6 +543,8 @@ struct FrameSlot {
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+    VkQueryPool ts_query_pool = VK_NULL_HANDLE;
+    bool ts_query_active = false;
     uint64_t timeline_value = 0;
     bool in_flight = false;
     std::vector<BatchedFaultCheck> fault_checks;
@@ -551,6 +579,7 @@ struct AsyncBatchState {
     uint32_t kick_count = 0;
     uint32_t gfx_pass_count = 0;
     bool has_uma_bda_writes = false;
+    bool has_pending_compute_writes = false;
     ActiveRenderPassState active_rp{};
     std::vector<BatchedSsbo> ssbos;
     std::vector<std::pair<uint8_t *, size_t>> bda_snaps;
@@ -589,9 +618,14 @@ public:
 
     int flush_cache2(uint32_t flush_flags, vulkend_stats_t *stats);
     int flush_pending(vulkend_stats_t *stats);
+    int flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *stats);
     int register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base);
     int export_surface_dmabuf(uint32_t as_nr, uint64_t guest_va,
                               int *out_fd, uint64_t *out_modifier, uint32_t *out_stride);
+    int export_surface_dmabuf_sync(uint32_t as_nr, uint64_t guest_va,
+                                   int *out_dmabuf_fd, int *out_sync_fd,
+                                   uint64_t *out_modifier, uint32_t *out_stride);
+    void flush_trace_and_profile_on_exit();
     int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value,
                     bool is_64bit, bool is_add, vulkend_stats_t *stats);
 
@@ -645,6 +679,8 @@ private:
     std::string pipeline_cache_file_path() const;
     void save_pipeline_cache_to_disk() const;
     void write_trace_json_if_enabled() const;
+    void emit_prof_summary_locked();
+    void sample_slot_gpu_timestamp_locked(FrameSlot &slot, uint32_t slot_idx);
     VkSampler get_or_create_sampler_locked(const vulkend_sampler_desc_t &sd);
     void destroy_sampler_cache_locked();
 
@@ -669,6 +705,11 @@ private:
                                               std::vector<PendingSurfaceWriteback> *out_wbs,
                                               vulkend_stats_t *stats);
     void destroy_resident_surfaces_locked();
+    static bool demand_flush_surface_cb(void *user, uint32_t as_nr, uint64_t guest_va,
+                                        void *host_ptr, size_t size_bytes);
+    bool flush_single_surface_to_host_locked(uint32_t as_nr, uint64_t guest_va,
+                                             void *host_ptr, size_t size_bytes);
+    bool arm_dirty_surfaces_for_demand_d2h_locked(vulkend_stats_t *stats);
 
     bool acquire_cached_host_buffer_locked(uint32_t as_nr,
                                            uint64_t guest_va,
@@ -689,6 +730,9 @@ private:
                                 VkDeviceSize *out_offset,
                                 bool require_coherent = false) const;
     bool resolve_uma_bda(const void *host_ptr, uint64_t *out_bda) const;
+    bool resolve_uma_buffer(const void *host_ptr, size_t size_bytes,
+                            VkBuffer *out_buf, VkDeviceSize *out_offset,
+                            bool for_ssbo = false) const;
     uint8_t *acquire_bda_snap_locked(size_t size_bytes);
     void release_bda_snaps_locked(std::vector<std::pair<uint8_t *, size_t>> &snaps);
     /**
@@ -782,12 +826,26 @@ private:
     bool has_ext_mem_host_ = false;
     bool has_ext_mem_fd_ = false;
     bool has_ext_mem_dmabuf_ = false;
+    bool has_ext_sem_fd_ = false;
+    float timestamp_period_ns_ = 0.0f;
+    uint32_t timestamp_valid_bits_ = 0u;
     VkDeviceSize min_imported_host_align_ = 4096u;
+    uint32_t max_storage_buffer_range_ = 128u * 1024u * 1024u;
+    VkDeviceSize min_ssbo_offset_align_ = 64u;
     uint32_t phys_vendor_id_ = 0;
     uint32_t phys_device_id_ = 0;
     mutable std::vector<PooledImageEntry> image_pool_;
     bool ensure_msaa_extract_resources();
     VkPipeline get_or_create_msaa_extract_pipeline(VkFormat vk_fmt, uint32_t fmt_kind);
+    bool ensure_tile_compute_resources_locked();
+    void destroy_tile_compute_resources_locked();
+    bool dispatch_gpu_tile_op_locked(VkCommandBuffer cmd,
+                                     bool is_retile,
+                                     VkBuffer src_buf, VkDeviceSize src_off, VkDeviceSize src_size,
+                                     VkBuffer dst_buf, VkDeviceSize dst_off, VkDeviceSize dst_size,
+                                     uint32_t width, uint32_t height, uint32_t bpp,
+                                     uint32_t linear_row_stride,
+                                     vulkend_stats_t *stats);
 
     std::unordered_map<uint64_t, VkRenderPass> render_pass_cache_;
     VkDescriptorSetLayout msaa_ext_set_layout_ = VK_NULL_HANDLE;
@@ -796,6 +854,12 @@ private:
     VkShaderModule msaa_ext_vs_ = VK_NULL_HANDLE;
     VkShaderModule msaa_ext_fs_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::unordered_map<uint64_t, VkPipeline> msaa_ext_pipes_;
+    VkDescriptorSetLayout tile_desc_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout tile_pipe_layout_ = VK_NULL_HANDLE;
+    VkShaderModule tile_detile_mod_ = VK_NULL_HANDLE;
+    VkShaderModule tile_retile_mod_ = VK_NULL_HANDLE;
+    VkPipeline tile_detile_pipe_ = VK_NULL_HANDLE;
+    VkPipeline tile_retile_pipe_ = VK_NULL_HANDLE;
     VkImage dummy_tex_image_ = VK_NULL_HANDLE;
     VkDeviceMemory dummy_tex_mem_ = VK_NULL_HANDLE;
     VkImageView dummy_tex_view_ = VK_NULL_HANDLE;
@@ -821,6 +885,7 @@ private:
         uint64_t phys_base = 0;
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkDeviceSize buf_offset_base = 0;
         uint64_t bda_base = 0;
     };
     std::vector<ImportedPhysSlab> imported_slabs_;
@@ -833,12 +898,17 @@ private:
     };
     std::unordered_map<SamplerCacheKey, CachedSamplerEntry, SamplerCacheKeyHash> sampler_cache_;
     WriteWatchManager write_watch_{};
+    DemandD2HManager demand_d2h_{};
     VulkendEnvConfig env_{};
     FrameSlot frame_slots_[kMaxInFlightFrames]{};
     uint32_t active_slot_ = 0u;
     uint32_t max_inflight_ = 1u;
     std::vector<TraceEvent> trace_events_;
     uint64_t trace_t0_us_ = 0;
+    uint32_t trace_batches_since_flush_ = 0;
+    bool summary_emitted_ = false;
+    bool has_last_rendered_rt_ = false;
+    ResidentSurfaceKey last_rendered_rt_key_{};
     VulkendProfTotals prof_totals_{};
 
     FrameArena arena_{};

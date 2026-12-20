@@ -62,3 +62,24 @@ python3 tools/fuzzer/py/run_local_fuzzer.py --lane=replay --bucket=triage_local/
 # Shrink a saved failure
 python3 tools/fuzzer/py/shrink_failure.py --mode=valhall --bin=triage_local/lane_a/bucket_<hash>/guest_shader.bin --state=triage_local/lane_a/bucket_<hash>/initial_state.bin --out-dir=shrunk_lane_a
 ```
+
+---
+
+```bash
+VULKEND_HOST_ICD=/usr/share/vulkan/icd.d/radeon_icd.json \
+VULKEND_PROFILE=2 \
+VULKEND_TRACE_JSON=/tmp/v117_radv_panvk_trace.json \
+VULKEND_DEMAND_D2H=1 \
+VULKEND_SPV_DISK_CACHE=1 \
+WSI_NOOP_EXPORT_DMABUF=1 \
+python3 tools/panthor_run.py --icd panvk --host radv --wsi noop -- \
+  vkcube --wsi display --c 1000
+python3 tools/analyze_vulkend_trace.py --trace /tmp/v117_radv_panvk_trace.json
+
+# 2. Verify 8A warm-cache speedup (re-run same command and compare shader_lift_ms)
+# Expected: cold shader_lift_ms drops to ~0.0 ms on second run.
+
+# 3. Compare local RADV bench against pinned Lavapipe baseline
+python3 tools/profile_suite.py bench --build-dir build --out-dir /tmp/prof_radv_v117 --frames 10 --draws 32
+python3 tools/profile_suite.py compare docs/lavapipe_baseline_v117.json /tmp/prof_radv_v117/profile_report.json
+```

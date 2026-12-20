@@ -38,6 +38,9 @@ void nterp_csf_bridge_get_stats(nterp_csf_bridge_stats_t *out);
 void nterp_csf_bridge_reset_stats(void);
 void nterp_csf_bridge_invalidate_tlb(void);
 void nterp_csf_bridge_flush_pending(void);
+int nterp_csf_bridge_export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd,
+                                       int *out_sync_fd, uint64_t *out_modifier,
+                                       uint32_t *out_stride);
 void nterp_csf_bridge_set_allow_nterp_fallback(int allow);
 int nterp_csf_bridge_get_allow_nterp_fallback(void);
 

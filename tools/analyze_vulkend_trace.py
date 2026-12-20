@@ -162,15 +162,30 @@ def render_markdown(report: dict[str, Any]) -> str:
                 )
     if report.get("prof_summaries"):
         lines.append("")
-        lines.append("| # | batches | async | gfx | coalesced | submit_wait (ms) | readback (ms) | cpu_hash (ms) | smp hit/miss | d2h_skip | uma_zc_pages |")
-        lines.append("| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        lines.append("| # | batches | async | gfx | coalesced | submit_wait (ms) | readback (ms) | gpu (ms) | cpu_hash (ms) | smp hit/miss | d2h_skip | uma_zc_pages |")
+        lines.append("| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for idx, s in enumerate(report["prof_summaries"]):
             lines.append(
                 f"| {idx} | {int(s.get('batches', 0))} | {int(s.get('async_submits', 0))} | {int(s.get('gfx', 0))} | "
                 f"{int(s.get('coalesced_draws', 0))} | {s.get('submit_wait', 0.0):.2f} | {s.get('readback', 0.0):.2f} | "
-                f"{s.get('cpu_hash', 0.0):.2f} | {int(s.get('sampler_hits', 0))}/{int(s.get('sampler_misses', 0))} | "
+                f"{s.get('gpu_ms', 0.0):.2f} | {s.get('cpu_hash', 0.0):.2f} | {int(s.get('sampler_hits', 0))}/{int(s.get('sampler_misses', 0))} | "
                 f"{int(s.get('d2h_skipped', 0))} | {int(s.get('uma_zc_pages', 0))} |"
             )
+        has_stages = any(
+            any(k in s for k in ("desc_parse", "shader_lift", "pso_lookup", "h2d_upload", "cmd_record", "vk_submit", "fence_wait", "d2h_readback"))
+            for s in report["prof_summaries"]
+        )
+        if has_stages:
+            lines.append("")
+            lines.append("| # | desc_parse | shader_lift | pso_lookup | h2d_upload | cmd_record | vk_submit | fence_wait | d2h_readback | gpu_tile_ops | demand_d2h |")
+            lines.append("| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+            for idx, s in enumerate(report["prof_summaries"]):
+                lines.append(
+                    f"| {idx} | {s.get('desc_parse', 0.0):.2f} | {s.get('shader_lift', 0.0):.2f} | {s.get('pso_lookup', 0.0):.2f} | "
+                    f"{s.get('h2d_upload', 0.0):.2f} | {s.get('cmd_record', 0.0):.2f} | {s.get('vk_submit', 0.0):.2f} | "
+                    f"{s.get('fence_wait', 0.0):.2f} | {s.get('d2h_readback', 0.0):.2f} | "
+                    f"{int(s.get('gpu_tile_ops', 0))} | {int(s.get('demand_d2h_faults', 0))} |"
+                )
     if report.get("diagnostics"):
         lines.append("")
         lines.append("**Diagnostics:**")

@@ -29,6 +29,7 @@ typedef struct vulkend_config {
     bool force_sync_per_kick;
     bool enable_async_batching;
     bool force_legacy_renderpass;   /* Force cached VkRenderPass fallback even if dynamicRendering exists */
+    bool disable_gfx_lockstep;      /* Keep compute lockstep on unified device while routing gfx lockstep externally */
     size_t transient_arena_bytes;   /* 0 -> default 16 MiB */
     vulkend_mem_ops_t mem_ops;
     void *mem_ctx;
@@ -61,6 +62,10 @@ typedef struct vulkend_stats {
     uint64_t static_buf_hits;
     uint64_t d2h_readbacks_skipped;
     uint64_t batched_graphics_passes;
+    uint64_t gpu_tile_dispatches;
+    uint64_t demand_d2h_faults;
+    uint64_t sync_async_submits;
+    uint64_t uma_vb_ib_hits;
 } vulkend_stats_t;
 
 /** Context passed to direct software shader providers (e.g. src/nterp) or compute runner. */
@@ -146,6 +151,16 @@ int vulkend_on_sync_wait(struct vulkend_device *dev, uint32_t as_nr,
 int vulkend_on_sync_add(struct vulkend_device *dev, uint32_t as_nr,
                         uint64_t sync_va, uint64_t delta, bool is_64bit);
 
+/** Phase 7B: Explicit flush granularity for async SYNC_ADD and demand-paged D2H. */
+typedef enum vulkend_flush_mode {
+    VULKEND_FLUSH_SUBMIT_ASYNC = 0, /* Submit pending cmd buffer asynchronously (no wait, no D2H) */
+    VULKEND_FLUSH_WAIT_ONLY    = 1, /* Submit and wait for GPU completion, skip dirty surface D2H */
+    VULKEND_FLUSH_FULL_D2H     = 2, /* Submit, wait, and write all dirty resident surfaces to guest RAM */
+} vulkend_flush_mode_t;
+
+/** Flushes any pending async compute/graphics batch using the requested flush mode. */
+int vulkend_flush_pending_ex(struct vulkend_device *dev, vulkend_flush_mode_t mode);
+
 /** Flushes any pending async compute/graphics batch and writes dirty resident surfaces to guest RAM. */
 int vulkend_flush_pending(struct vulkend_device *dev);
 
@@ -168,6 +183,20 @@ int vulkend_export_surface_dmabuf(struct vulkend_device *dev,
                                   int *out_fd,
                                   uint64_t *out_modifier,
                                   uint32_t *out_stride);
+
+/**
+ * Phase 7D: Zero-copy WSI present export returning both a dma-buf FD and an
+ * optional host sync_file FD (via VK_KHR_external_semaphore_fd). When guest_va
+ * is 0, exports the most recently rendered color surface. Marks the exported
+ * surface clean so final swapchain D2H readback is skipped (rb_bytes = 0).
+ */
+int vulkend_export_surface_dmabuf_sync(struct vulkend_device *dev,
+                                       uint32_t as_nr,
+                                       uint64_t guest_va,
+                                       int *out_dmabuf_fd,
+                                       int *out_sync_fd,
+                                       uint64_t *out_modifier,
+                                       uint32_t *out_stride);
 
 int vulkend_register_phys_slab(struct vulkend_device *dev,
                                void *host_base,

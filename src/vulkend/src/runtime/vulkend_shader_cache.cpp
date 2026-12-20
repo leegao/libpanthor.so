@@ -5,6 +5,217 @@
 #include <algorithm>
 #include <cstring>
 
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+
+namespace {
+
+constexpr uint32_t kSpvDiskMagic = 0x53505643u; /* "SPVC" */
+constexpr uint32_t kSpvDiskAbiVersion = 1u;
+
+struct DiskSpvHeader {
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t stage;
+    uint32_t word_count;
+    uint64_t req_key_hash;
+    uint64_t code_hash;
+    uint64_t sec_hash;
+    uint32_t used_fau_words;
+    uint32_t used_ssbo_mask;
+    uint32_t used_texture_mask;
+    uint32_t used_sampler_mask;
+    uint32_t used_storage_img_mask;
+    uint32_t flags; /* bit0:bda bit1:wls bit2:discard bit3:frag_depth */
+    uint64_t spv_fnv1a;
+};
+
+static inline uint64_t fnv1a_update(uint64_t h, const void *data, size_t len) {
+    const auto *b = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_t sec_hash, const char *provider_name) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](const auto &v) { h = fnv1a_update(h, &v, sizeof(v)); };
+    mix(kSpvDiskAbiVersion);
+    mix(req->abi_version);
+    mix(req->gpu_arch);
+    uint32_t stg = static_cast<uint32_t>(req->stage);
+    mix(stg);
+    mix(req->code_hash);
+    mix(sec_hash);
+    mix(req->spd_preload_mask);
+    mix(req->workgroup_size[0]);
+    mix(req->workgroup_size[1]);
+    mix(req->workgroup_size[2]);
+    mix(req->fau_word_count);
+    mix(req->wls_size_bytes);
+    mix(req->tls_size_bytes);
+    mix(req->rt_count);
+    if (req->rt_vk_formats && req->rt_count > 0 && req->rt_count <= 8u) {
+        h = fnv1a_update(h, req->rt_vk_formats, req->rt_count * sizeof(uint32_t));
+    }
+    mix(req->max_srt_tables);
+    uint32_t bools = (req->enable_bda_xlate_hook ? 1u : 0u) |
+                     (req->early_fragment_tests ? 2u : 0u) |
+                     (req->idvs_screen_space_pos ? 4u : 0u) |
+                     (req->idvs_depth_clamp_enable ? 8u : 0u) |
+                     (req->frag_use_bda_tex ? 16u : 0u) |
+                     (req->vs_use_bda_attr ? 32u : 0u) |
+                     (static_cast<uint32_t>(req->frag_rt_uint_mask) << 8);
+    mix(bools);
+    mix(req->idvs_vary_fau_offset_words);
+    mix(req->idvs_meta_fau_offset_words);
+    mix(req->idvs_frag_var_f16_mask);
+    mix(req->descriptor_layout.fau_set);
+    mix(req->descriptor_layout.fau_binding);
+    mix(req->descriptor_layout.srt_ssbo_set);
+    mix(req->descriptor_layout.srt_ssbo_base_binding);
+    mix(req->descriptor_layout.srt_ssbo_count);
+    mix(req->descriptor_layout.tex_set);
+    mix(req->descriptor_layout.storage_img_set);
+    if (provider_name && provider_name[0]) {
+        h = fnv1a_update(h, provider_name, std::strlen(provider_name));
+    }
+    return h;
+}
+
+static bool spv_disk_cache_enabled() {
+    const char *e = std::getenv("VULKEND_SPV_DISK_CACHE");
+    if (e && e[0] != '\0') {
+        return (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T');
+    }
+    const char *dir = std::getenv("VULKEND_SPV_CACHE_DIR");
+    return (dir && dir[0] != '\0');
+}
+
+static std::string spv_disk_cache_dir() {
+    if (const char *custom = std::getenv("VULKEND_SPV_CACHE_DIR"); custom && custom[0]) {
+        return std::string(custom);
+    }
+    if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0]) {
+        return std::string(xdg) + "/libpanthor/spv_cache_v1";
+    }
+    if (const char *home = std::getenv("HOME"); home && home[0]) {
+        return std::string(home) + "/.cache/libpanthor/spv_cache_v1";
+    }
+    return {};
+}
+
+static std::string spv_disk_cache_path(const std::string &dir, uint32_t stage, uint64_t req_key_hash) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "/s%u_%016llx.spvc",
+                  stage, static_cast<unsigned long long>(req_key_hash));
+    return dir + buf;
+}
+
+static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t sec_hash,
+                                   uint64_t req_key_hash, std::vector<uint32_t> *out_words,
+                                   vulkend_spirv_output_t *out_meta) {
+    if (!spv_disk_cache_enabled() || !req || req->code_hash == 0u || !out_words || !out_meta) {
+        return false;
+    }
+    const std::string dir = spv_disk_cache_dir();
+    if (dir.empty()) return false;
+    const std::string path = spv_disk_cache_path(dir, static_cast<uint32_t>(req->stage), req_key_hash);
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+
+    DiskSpvHeader hdr{};
+    ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+    if (!ifs.good() || hdr.magic != kSpvDiskMagic || hdr.abi_version != kSpvDiskAbiVersion ||
+        hdr.stage != static_cast<uint32_t>(req->stage) || hdr.req_key_hash != req_key_hash ||
+        hdr.code_hash != req->code_hash || hdr.sec_hash != sec_hash ||
+        hdr.word_count == 0u || hdr.word_count > (16u * 1024u * 1024u)) {
+        return false;
+    }
+    out_words->resize(hdr.word_count);
+    ifs.read(reinterpret_cast<char *>(out_words->data()),
+             static_cast<std::streamsize>(hdr.word_count) * sizeof(uint32_t));
+    if (!ifs.good()) {
+        out_words->clear();
+        return false;
+    }
+    const uint64_t csum = fnv1a_update(14695981039346656037ULL, out_words->data(),
+                                       out_words->size() * sizeof(uint32_t));
+    if (csum != hdr.spv_fnv1a) {
+        out_words->clear();
+        return false;
+    }
+    std::memset(out_meta, 0, sizeof(*out_meta));
+    out_meta->words = out_words->data();
+    out_meta->word_count = out_words->size();
+    out_meta->status = VULKEND_TRANSLATE_OK;
+    out_meta->used_fau_words = hdr.used_fau_words;
+    out_meta->used_ssbo_mask = hdr.used_ssbo_mask;
+    out_meta->used_texture_mask = hdr.used_texture_mask;
+    out_meta->used_sampler_mask = hdr.used_sampler_mask;
+    out_meta->used_storage_img_mask = hdr.used_storage_img_mask;
+    out_meta->uses_bda = (hdr.flags & 1u) != 0u;
+    out_meta->uses_wls = (hdr.flags & 2u) != 0u;
+    out_meta->uses_discard = (hdr.flags & 4u) != 0u;
+    out_meta->writes_frag_depth = (hdr.flags & 8u) != 0u;
+    return true;
+}
+
+static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_hash,
+                             uint64_t req_key_hash, const vulkend_spirv_output_t &spv) {
+    if (!spv_disk_cache_enabled() || !req || req->code_hash == 0u || !spv.words || spv.word_count == 0u) {
+        return;
+    }
+    const std::string dir = spv_disk_cache_dir();
+    if (dir.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return;
+
+    const std::string path = spv_disk_cache_path(dir, static_cast<uint32_t>(req->stage), req_key_hash);
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+
+    DiskSpvHeader hdr{};
+    hdr.magic = kSpvDiskMagic;
+    hdr.abi_version = kSpvDiskAbiVersion;
+    hdr.stage = static_cast<uint32_t>(req->stage);
+    hdr.word_count = static_cast<uint32_t>(spv.word_count);
+    hdr.req_key_hash = req_key_hash;
+    hdr.code_hash = req->code_hash;
+    hdr.sec_hash = sec_hash;
+    hdr.used_fau_words = spv.used_fau_words;
+    hdr.used_ssbo_mask = spv.used_ssbo_mask;
+    hdr.used_texture_mask = spv.used_texture_mask;
+    hdr.used_sampler_mask = spv.used_sampler_mask;
+    hdr.used_storage_img_mask = spv.used_storage_img_mask;
+    hdr.flags = (spv.uses_bda ? 1u : 0u) |
+                (spv.uses_wls ? 2u : 0u) |
+                (spv.uses_discard ? 4u : 0u) |
+                (spv.writes_frag_depth ? 8u : 0u);
+    hdr.spv_fnv1a = fnv1a_update(14695981039346656037ULL, spv.words,
+                                 spv.word_count * sizeof(uint32_t));
+
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return;
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char *>(spv.words),
+              static_cast<std::streamsize>(spv.word_count) * sizeof(uint32_t));
+    ofs.close();
+    if (!ofs.good()) {
+        std::filesystem::remove(tmp, ec);
+        return;
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+    }
+}
+
+} // namespace
+
 namespace vulkend::rt {
 
 void ShaderCache::init(const VkDispatch *vk, VkDevice dev, VkPipelineCache pipe_cache,
@@ -123,7 +334,11 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
             if (out_illegal_encoding) *out_illegal_encoding = neg_it->second;
             return false;
         }
-        for (const auto &prov : providers_) {
+        const char *prov_name = (!providers_.empty() && providers_[0].ops.name) ? providers_[0].ops.name : "";
+        const uint64_t disk_req_hash = hash_shader_request(req, sec_hash, prov_name);
+        const bool disk_hit = try_load_spv_from_disk(req, sec_hash, disk_req_hash,
+                                                     &local_spirv, &spirv_out);
+        if (!disk_hit) for (const auto &prov : providers_) {
             if (!prov.ops.translate_to_spirv) continue;
             vulkend_spirv_output_t tmp{};
             int rc = prov.ops.translate_to_spirv(prov.ctx, req, &tmp);
@@ -146,6 +361,7 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
             if (rc == 0 && tmp.status == VULKEND_TRANSLATE_OK && tmp.words && tmp.word_count > 0) {
                 spirv_out = tmp;
                 used_provider = &prov;
+                save_spv_to_disk(req, sec_hash, disk_req_hash, spirv_out);
                 break;
             }
             if (const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG"); dbg_e && std::atoi(dbg_e) > 0) {
@@ -331,19 +547,30 @@ bool ShaderCache::probe_fs_input_attachments(const vulkend_shader_request_t *fs_
     }
 
     bool has_ia = false;
-    for (const auto &p : providers_) {
-        if (!p.ops.translate_to_spirv) continue;
-        vulkend_spirv_output_t spirv_out{};
-        int rc = p.ops.translate_to_spirv(p.ctx, fs_req, &spirv_out);
-        if (rc == 0 && spirv_out.words && spirv_out.word_count > 0) {
-            has_ia = spirv_has_input_attachment_cap(spirv_out.words, spirv_out.word_count);
-            if (p.ops.free_spirv) {
+    const char *prov_name = (!providers_.empty() && providers_[0].ops.name) ? providers_[0].ops.name : "";
+    const uint64_t disk_req_hash = hash_shader_request(fs_req, sec_hash, prov_name);
+    std::vector<uint32_t> disk_words;
+    vulkend_spirv_output_t disk_meta{};
+    if (try_load_spv_from_disk(fs_req, sec_hash, disk_req_hash, &disk_words, &disk_meta)) {
+        has_ia = spirv_has_input_attachment_cap(disk_words.data(), disk_words.size());
+    } else {
+        for (const auto &p : providers_) {
+            if (!p.ops.translate_to_spirv) continue;
+            vulkend_spirv_output_t spirv_out{};
+            int rc = p.ops.translate_to_spirv(p.ctx, fs_req, &spirv_out);
+            if (rc == 0 && spirv_out.words && spirv_out.word_count > 0) {
+                has_ia = spirv_has_input_attachment_cap(spirv_out.words, spirv_out.word_count);
+                if (spirv_out.status == VULKEND_TRANSLATE_OK) {
+                    save_spv_to_disk(fs_req, sec_hash, disk_req_hash, spirv_out);
+                }
+                if (p.ops.free_spirv) {
+                    p.ops.free_spirv(p.ctx, &spirv_out);
+                }
+                break;
+            }
+            if (spirv_out.words && p.ops.free_spirv) {
                 p.ops.free_spirv(p.ctx, &spirv_out);
             }
-            break;
-        }
-        if (spirv_out.words && p.ops.free_spirv) {
-            p.ops.free_spirv(p.ctx, &spirv_out);
         }
     }
     if (input_att_cache_.size() >= 2048u) input_att_cache_.clear();
