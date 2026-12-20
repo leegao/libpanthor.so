@@ -151,17 +151,9 @@ bool vulkend_mem_lookup_host_range(struct vulkend_mem *mem,
             return true;
         }
     }
-    /* Single-page fallback via lookup_page */
-    const uint64_t start_vpn = gpu_va >> 12;
-    const uint64_t end_vpn = (gpu_va + len - 1u) >> 12;
-    if (start_vpn == end_vpn) {
-        vulkend_page_info_t pi{};
-        if (vulkend_mem_probe_page(mem, as_nr, gpu_va, &pi) && pi.valid && pi.host_ptr) {
-            *out_host_ptr = static_cast<uint8_t *>(pi.host_ptr) + (gpu_va & 0xFFFu);
-            return true;
-        }
-    }
-    return false;
+    /* Multi-page contiguous host-pointer fallback via page table walk */
+    return vulkend_mem_try_contiguous_host_ptr(mem, as_nr, gpu_va, len,
+                                               VULKEND_ACCESS_READ, out_host_ptr);
 }
 
 void vulkend_mem_invalidate_tlb(struct vulkend_mem *mem) {

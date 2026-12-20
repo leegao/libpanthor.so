@@ -163,6 +163,13 @@ static bool run_spirv_opt_o(const uint32_t *in_words, size_t in_count,
             in_path.c_str(), "-o", out_path.c_str(), nullptr
         };
         ::execvp(bin, const_cast<char *const *>(argv));
+        if (!std::getenv("VULKEND_SPIRV_OPT_BIN")) {
+            const char *fallbacks[] = {"/usr/bin/spirv-opt", "/usr/local/bin/spirv-opt", nullptr};
+            for (int fi = 0; fallbacks[fi]; ++fi) {
+                argv[0] = fallbacks[fi];
+                ::execv(fallbacks[fi], const_cast<char *const *>(argv));
+            }
+        }
         ::_exit(127);
     }
     int status = 0;
@@ -403,6 +410,7 @@ void ShaderCache::prelift_worker_loop() {
         vulkend_spirv_output_t disk_meta{};
         if (try_load_spv_from_disk(&job.req, job.sec_hash, job.disk_req_hash,
                                    &disk_words, &disk_meta)) {
+            spv_disk_hits_.fetch_add(1u, std::memory_order_relaxed);
             std::lock_guard<std::mutex> plk(prelift_mu_);
             if (prelifted_spirv_.size() < 512u) {
                 PreliftedSpirv entry{};
@@ -606,8 +614,10 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
                 async_prelift_hits_.fetch_add(1u, std::memory_order_relaxed);
             }
         }
-        const bool disk_hit = prelift_hit || try_load_spv_from_disk(req, sec_hash, disk_req_hash,
-                                                                    &local_spirv, &spirv_out);
+        const bool loaded_from_disk = !prelift_hit && try_load_spv_from_disk(req, sec_hash, disk_req_hash,
+                                                                             &local_spirv, &spirv_out);
+        if (loaded_from_disk) spv_disk_hits_.fetch_add(1u, std::memory_order_relaxed);
+        const bool disk_hit = prelift_hit || loaded_from_disk;
         if (!disk_hit) for (const auto &prov : providers_) {
             if (!prov.ops.translate_to_spirv) continue;
             vulkend_spirv_output_t tmp{};
@@ -834,6 +844,7 @@ bool ShaderCache::probe_fs_input_attachments(const vulkend_shader_request_t *fs_
     std::vector<uint32_t> disk_words;
     vulkend_spirv_output_t disk_meta{};
     if (try_load_spv_from_disk(fs_req, sec_hash, disk_req_hash, &disk_words, &disk_meta)) {
+        spv_disk_hits_.fetch_add(1u, std::memory_order_relaxed);
         has_ia = spirv_has_input_attachment_cap(disk_words.data(), disk_words.size());
     } else {
         for (const auto &p : providers_) {

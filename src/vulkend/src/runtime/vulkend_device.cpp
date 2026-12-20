@@ -477,6 +477,12 @@ int vulkend_flush_pending(struct vulkend_device *dev) {
     return dev->runtime.flush_pending(&dev->stats);
 }
 
+int vulkend_flush_va_range(struct vulkend_device *dev, uint32_t as_nr,
+                           uint64_t guest_va, size_t size_bytes) {
+    if (!dev) return -1;
+    return dev->runtime.flush_va_range(as_nr, guest_va, size_bytes, &dev->stats);
+}
+
 int vulkend_export_surface_dmabuf(struct vulkend_device *dev,
                                   uint32_t as_nr,
                                   uint64_t guest_va,

@@ -340,10 +340,12 @@ private:
     std::atomic<uint64_t> spirv_opt_passes_{0};
     std::atomic<uint64_t> spirv_opt_words_before_{0};
     std::atomic<uint64_t> spirv_opt_words_after_{0};
+    std::atomic<uint64_t> spv_disk_hits_{0};
 public:
     uint64_t spirv_opt_passes() const { return spirv_opt_passes_.load(std::memory_order_relaxed); }
     uint64_t spirv_opt_words_before() const { return spirv_opt_words_before_.load(std::memory_order_relaxed); }
     uint64_t spirv_opt_words_after() const { return spirv_opt_words_after_.load(std::memory_order_relaxed); }
+    uint64_t spv_disk_hits() const { return spv_disk_hits_.load(std::memory_order_relaxed); }
 };
 
 /** Pending SSBO slice staged inside an open async command buffer batch. */
@@ -512,6 +514,9 @@ struct VulkendProfTotals {
     double readback_ms = 0.0;
     double cpu_hash_ms = 0.0;
     double desc_parse_ms = 0.0;
+    double rt_setup_ms = 0.0;
+    double tex_upload_ms = 0.0;
+    double vb_ib_ms = 0.0;
     double shader_lift_ms = 0.0;
     double pso_lookup_ms = 0.0;
     double h2d_upload_ms = 0.0;
@@ -697,6 +702,7 @@ public:
     int flush_cache2(uint32_t flush_flags, vulkend_stats_t *stats);
     int flush_pending(vulkend_stats_t *stats);
     int flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *stats);
+    int flush_va_range(uint32_t as_nr, uint64_t guest_va, size_t size_bytes, vulkend_stats_t *stats);
     int register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base);
     int export_surface_dmabuf(uint32_t as_nr, uint64_t guest_va,
                               int *out_fd, uint64_t *out_modifier, uint32_t *out_stride);
@@ -1023,7 +1029,9 @@ private:
     std::vector<SecondaryCmdWorker> mt_sec_workers_;
     bool ensure_mt_sec_workers_locked(uint32_t count);
     void destroy_mt_sec_workers_locked();
+    static size_t calc_resident_surface_bytes(const ResidentSurfaceEntry &e);
     bool has_dirty_resident_surfaces_locked() const;
+    bool has_dirty_resident_surface_overlapping_locked(uint32_t as_nr, uint64_t va, size_t size_bytes) const;
     VulkendProfTotals prof_totals_{};
 
     FrameArena arena_{};

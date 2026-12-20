@@ -473,6 +473,82 @@ static void test_phase9d_spirv_opt_and_disk_cache() {
                 static_cast<unsigned long long>(st1.spirv_opt_words_after));
 }
 
+static void test_v120_targeted_va_range_flush() {
+    setenv("VULKEND_DEMAND_D2H", "1", 1);
+    SlabMem slab(4u * 1024u * 1024u);
+    struct vulkend_device *dev = make_dev(slab);
+    CHECK(vulkend_register_spirv_override(dev, 0x1201ULL, kVertSpv, sizeof(kVertSpv) / 4u) == 0);
+    CHECK(vulkend_register_spirv_override(dev, 0x1202ULL, kFragSpv, sizeof(kFragSpv) / 4u) == 0);
+
+    const uint32_t w = 64u, h = 64u;
+    const uint64_t vb1_va = slab.va_base + 0x10000ULL;
+    const uint64_t vb2_va = slab.va_base + 0x11000ULL;
+    const uint64_t rt_va = slab.va_base + 0x20000ULL;
+    const uint64_t unrelated_va = slab.va_base + 0x200000ULL;
+
+    const Vertex tri_magenta[3] = {
+        {-1.0f, -1.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+        { 3.0f, -1.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+        {-1.0f,  3.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+    };
+    const Vertex tri_cyan[3] = {
+        {-1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+        { 3.0f, -1.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+        {-1.0f,  3.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+    };
+    std::memcpy(slab.ptr(vb1_va), tri_magenta, sizeof(tri_magenta));
+    std::memcpy(slab.ptr(vb2_va), tri_cyan, sizeof(tri_cyan));
+    std::memset(slab.ptr(rt_va), 0, w * h * 4u);
+
+    vulkend_vertex_binding_t vb1{};
+    vb1.binding = 0; vb1.stride = sizeof(Vertex);
+    vb1.input_rate = VK_VERTEX_INPUT_RATE_VERTEX;
+    vb1.guest_va = vb1_va; vb1.size_bytes = sizeof(tri_magenta);
+
+    vulkend_vertex_binding_t vb2 = vb1;
+    vb2.guest_va = vb2_va; vb2.size_bytes = sizeof(tri_cyan);
+
+    /* Frame 1: render magenta and submit asynchronously (surface stays dirty_on_gpu). */
+    vulkend_graphics_pass_t p1 = make_simple_pass(&vb1, rt_va, w, h, 0x1201ULL, 0x1202ULL, 0xFBD1201ULL);
+    CHECK(vulkend_exec_graphics(dev, &p1) == 0);
+    CHECK(vulkend_flush_pending_ex(dev, VULKEND_FLUSH_SUBMIT_ASYNC) == 0);
+
+    const uint64_t tl_before = vulkend_get_timeline_value(dev);
+
+    /* Non-overlapping VA range must NOT trigger a D2H flush or GPU submission. */
+    CHECK(vulkend_flush_va_range(dev, UINT32_MAX, unrelated_va, 65536u) == 0);
+    const uint64_t tl_after_non_overlap = vulkend_get_timeline_value(dev);
+    CHECK(tl_after_non_overlap == tl_before);
+
+    /* Overlapping VA range MUST flush the dirty RT to guest RAM. */
+    CHECK(vulkend_flush_va_range(dev, UINT32_MAX, rt_va, 4096u) == 0);
+    const uint8_t *px = slab.ptr(rt_va) + (32u * w + 32u) * 4u;
+    CHECK(px[0] > 240 && px[1] < 15 && px[2] > 240 && px[3] > 240);
+
+    const uint64_t tl_after_overlap = vulkend_get_timeline_value(dev);
+    CHECK(tl_after_overlap > tl_after_non_overlap);
+
+    /* Second overlapping call on now-clean surface must be a 0-cost no-op. */
+    CHECK(vulkend_flush_va_range(dev, UINT32_MAX, rt_va, 4096u) == 0);
+    const uint64_t tl_after_second = vulkend_get_timeline_value(dev);
+    CHECK(tl_after_second == tl_after_overlap);
+
+    /* Frame 2: advance to cyan and verify targeted flush updates guest RAM. */
+    vulkend_graphics_pass_t p2 = make_simple_pass(&vb2, rt_va, w, h, 0x1201ULL, 0x1202ULL, 0xFBD1202ULL);
+    CHECK(vulkend_exec_graphics(dev, &p2) == 0);
+    CHECK(vulkend_flush_pending_ex(dev, VULKEND_FLUSH_SUBMIT_ASYNC) == 0);
+    CHECK(vulkend_flush_va_range(dev, UINT32_MAX, rt_va, w * h * 4u) == 0);
+    CHECK(px[0] < 15 && px[1] > 240 && px[2] > 240 && px[3] > 240);
+
+    vulkend_device_destroy(dev);
+    unsetenv("VULKEND_DEMAND_D2H");
+    std::printf("[PASS] test_v120_targeted_va_range_flush (tl=%llu->%llu->%llu->%llu)\n",
+                static_cast<unsigned long long>(tl_before),
+                static_cast<unsigned long long>(tl_after_non_overlap),
+                static_cast<unsigned long long>(tl_after_overlap),
+                static_cast<unsigned long long>(tl_after_second));
+}
+
 } // namespace
 
 int main() {
@@ -480,6 +556,7 @@ int main() {
     test_phase9a_mt_secondary_recording();
     test_phase9b_uma_indirect_and_timeline_sync();
     test_phase9d_spirv_opt_and_disk_cache();
-    std::printf("ALL Phase 9 tests PASSED.\n");
+    test_v120_targeted_va_range_flush();
+    std::printf("ALL Phase 9 + v120 tests PASSED.\n");
     return 0;
 }

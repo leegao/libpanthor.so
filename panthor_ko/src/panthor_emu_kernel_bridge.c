@@ -94,9 +94,128 @@ struct panthor_bo_gen_entry {
 	uint64_t va_end;
 	uint64_t write_gen;
 	bool no_mmap;
+	bool is_prime_exported;
 };
 static pthread_mutex_t g_bo_gen_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct panthor_bo_gen_entry g_bo_gen_slots[PANTHOR_BO_GEN_SLOTS];
+static _Atomic uint32_t g_prime_exported_count = 0;
+
+extern void nterp_csf_bridge_flush_pending(void) __attribute__((weak));
+extern void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes) __attribute__((weak));
+
+static void panthor_bo_gen_mark_prime_exported(uint32_t handle)
+{
+	if (handle == 0)
+		return;
+	pthread_mutex_lock(&g_bo_gen_lock);
+	int free_idx = -1;
+	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+		if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == handle) {
+			if (!g_bo_gen_slots[i].is_prime_exported) {
+				g_bo_gen_slots[i].is_prime_exported = true;
+				__atomic_fetch_add(&g_prime_exported_count, 1, __ATOMIC_RELEASE);
+			}
+			pthread_mutex_unlock(&g_bo_gen_lock);
+			return;
+		}
+		if (!g_bo_gen_slots[i].in_use && free_idx < 0)
+			free_idx = i;
+	}
+	if (free_idx >= 0) {
+		g_bo_gen_slots[free_idx].in_use = true;
+		g_bo_gen_slots[free_idx].handle = handle;
+		g_bo_gen_slots[free_idx].va_start = 0;
+		g_bo_gen_slots[free_idx].va_end = 0;
+		g_bo_gen_slots[free_idx].write_gen = 1;
+		g_bo_gen_slots[free_idx].no_mmap = false;
+		g_bo_gen_slots[free_idx].is_prime_exported = true;
+		__atomic_fetch_add(&g_prime_exported_count, 1, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&g_bo_gen_lock);
+}
+
+static void panthor_bo_gen_flush_vm_bind_unmaps(const struct drm_panthor_vm_bind *vb)
+{
+	if (!vb || vb->ops.count == 0 || !vb->ops.array)
+		return;
+	if (!nterp_csf_bridge_flush_va_range)
+		return;
+	size_t stride = vb->ops.stride ? (size_t)vb->ops.stride : sizeof(struct drm_panthor_vm_bind_op);
+	const uint8_t *base = (const uint8_t *)(uintptr_t)vb->ops.array;
+	for (uint32_t k = 0; k < vb->ops.count; k++) {
+		const struct drm_panthor_vm_bind_op *op =
+			(const struct drm_panthor_vm_bind_op *)(base + (size_t)k * stride);
+		if (op->bo_handle == 0 && op->size > 0) {
+			nterp_csf_bridge_flush_va_range(op->va, (size_t)op->size);
+		}
+	}
+}
+
+static void panthor_bo_gen_flush_bo_sync(const struct drm_panthor_bo_sync *bs)
+{
+	if (!bs || bs->ops.count == 0 || !bs->ops.array) {
+		if (nterp_csf_bridge_flush_pending) nterp_csf_bridge_flush_pending();
+		return;
+	}
+	if (!nterp_csf_bridge_flush_va_range) {
+		if (nterp_csf_bridge_flush_pending) nterp_csf_bridge_flush_pending();
+		return;
+	}
+	size_t stride = bs->ops.stride ? (size_t)bs->ops.stride : sizeof(struct drm_panthor_bo_sync_op);
+	const uint8_t *base = (const uint8_t *)(uintptr_t)bs->ops.array;
+	for (uint32_t k = 0; k < bs->ops.count; k++) {
+		const struct drm_panthor_bo_sync_op *op =
+			(const struct drm_panthor_bo_sync_op *)(base + (size_t)k * stride);
+		uint64_t va0 = 0, va1 = 0;
+		bool found = false;
+		pthread_mutex_lock(&g_bo_gen_lock);
+		for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+			if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == op->handle) {
+				va0 = g_bo_gen_slots[i].va_start;
+				va1 = g_bo_gen_slots[i].va_end;
+				found = (va1 > va0);
+				break;
+			}
+		}
+		pthread_mutex_unlock(&g_bo_gen_lock);
+		if (found) {
+			uint64_t flush_va = va0 + op->offset;
+			size_t flush_sz = (op->size > 0) ? (size_t)op->size : (size_t)(va1 - va0);
+			nterp_csf_bridge_flush_va_range(flush_va, flush_sz);
+		} else if (nterp_csf_bridge_flush_pending) {
+			nterp_csf_bridge_flush_pending();
+		}
+	}
+}
+
+static void panthor_bo_gen_flush_prime_exported(void)
+{
+	if (!nterp_csf_bridge_flush_va_range)
+		return;
+	if (__atomic_load_n(&g_prime_exported_count, __ATOMIC_ACQUIRE) == 0)
+		return;
+	{
+		const char *wn = getenv("WSI_NOOP_EXPORT_DMABUF");
+		if (wn && wn[0] == '1')
+			return;
+	}
+	uint64_t vas[64];
+	size_t sizes[64];
+	int n = 0;
+	pthread_mutex_lock(&g_bo_gen_lock);
+	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS && n < 64; i++) {
+		if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].is_prime_exported &&
+		    g_bo_gen_slots[i].va_end > g_bo_gen_slots[i].va_start) {
+			vas[n] = g_bo_gen_slots[i].va_start;
+			sizes[n] = (size_t)(g_bo_gen_slots[i].va_end - g_bo_gen_slots[i].va_start);
+			n++;
+		}
+	}
+	pthread_mutex_unlock(&g_bo_gen_lock);
+	for (int i = 0; i < n; i++) {
+		nterp_csf_bridge_flush_va_range(vas[i], sizes[i]);
+	}
+}
 
 static void panthor_bo_gen_register_create(uint32_t handle, bool no_mmap)
 {
@@ -121,6 +240,7 @@ static void panthor_bo_gen_register_create(uint32_t handle, bool no_mmap)
 		g_bo_gen_slots[free_idx].va_end = 0;
 		g_bo_gen_slots[free_idx].write_gen = 1;
 		g_bo_gen_slots[free_idx].no_mmap = no_mmap;
+		g_bo_gen_slots[free_idx].is_prime_exported = false;
 	}
 	pthread_mutex_unlock(&g_bo_gen_lock);
 }
@@ -168,6 +288,10 @@ static void panthor_bo_gen_on_vm_bind(const struct drm_panthor_vm_bind *vb)
 					g_bo_gen_slots[i].write_gen++;
 					g_bo_gen_slots[i].va_start = 0;
 					g_bo_gen_slots[i].va_end = 0;
+					if (g_bo_gen_slots[i].is_prime_exported) {
+						g_bo_gen_slots[i].is_prime_exported = false;
+						__atomic_fetch_sub(&g_prime_exported_count, 1, __ATOMIC_RELEASE);
+					}
 				}
 			}
 		}
@@ -880,6 +1004,7 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 					  sw->count_handles, sw->timeout_nsec, sw->flags,
 					  &sw->first_signaled);
 		if (ret < 0) { errno = -ret; return -1; }
+		panthor_bo_gen_flush_prime_exported();
 		return 0;
 	}
 	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT)) {
@@ -891,6 +1016,7 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 					  sw->count_handles, sw->timeout_nsec, sw->flags,
 					  &sw->first_signaled);
 		if (ret < 0) { errno = -ret; return -1; }
+		panthor_bo_gen_flush_prime_exported();
 		return 0;
 	}
 	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_RESET)) {
@@ -1009,8 +1135,10 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 				}
 			}
 		}
-		if (ph->fd >= 0)
+		if (ph->fd >= 0) {
 			panthor_dmabuf_resv_register(ph->fd, obj);
+			panthor_bo_gen_mark_prime_exported(ph->handle);
+		}
 		drm_gem_object_put(obj);
 		pthread_mutex_unlock(&g_emu.lock);
 		return ph->fd >= 0 ? 0 : -1;
@@ -1068,17 +1196,16 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		int panthor_id = (int)(nr - DRM_COMMAND_BASE);
 		if (panthor_id >= 0 && panthor_id < ddev->driver->num_ioctls &&
 		    ddev->driver->ioctls[panthor_id].func) {
-			extern void nterp_csf_bridge_flush_pending(void) __attribute__((weak));
 			switch (panthor_id) {
 			case DRM_PANTHOR_VM_CREATE: g_emu.stats.vm_creates++; break;
 			case DRM_PANTHOR_VM_BIND:
-				if (nterp_csf_bridge_flush_pending) nterp_csf_bridge_flush_pending();
+				panthor_bo_gen_flush_vm_bind_unmaps((const struct drm_panthor_vm_bind *)arg);
 				panthor_bo_gen_on_vm_bind((const struct drm_panthor_vm_bind *)arg);
 				g_emu.stats.vm_binds++;
 				ukshim_syncobj_mirror_push_all_local();
 				break;
 			case DRM_PANTHOR_BO_SYNC:
-				if (nterp_csf_bridge_flush_pending) nterp_csf_bridge_flush_pending();
+				panthor_bo_gen_flush_bo_sync((const struct drm_panthor_bo_sync *)arg);
 				panthor_bo_gen_on_bo_sync((const struct drm_panthor_bo_sync *)arg);
 				break;
 			case DRM_PANTHOR_BO_CREATE: g_emu.stats.bo_creates++; break;

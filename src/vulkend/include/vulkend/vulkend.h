@@ -179,6 +179,14 @@ int vulkend_flush_pending_ex(struct vulkend_device *dev, vulkend_flush_mode_t mo
 int vulkend_flush_pending(struct vulkend_device *dev);
 
 /**
+ * Targeted VA-range flush: flushes pending GPU work and dirty resident surfaces
+ * ONLY if at least one dirty_on_gpu resident surface overlaps [guest_va, guest_va + size_bytes).
+ * Pass as_nr == UINT32_MAX to match across all address spaces; size_bytes == 0 matches any dirty surface.
+ */
+int vulkend_flush_va_range(struct vulkend_device *dev, uint32_t as_nr,
+                           uint64_t guest_va, size_t size_bytes);
+
+/**
  * Registers a contiguous host-virtual physical memory slab (e.g. ukshim_phys_arena)
  * for persistent UMA zero-copy BDA via VK_EXT_external_memory_host.
  * Returns 0 if imported and active, 1 if unsupported or disabled by VULKEND_UMA_ZEROCOPY=0,

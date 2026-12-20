@@ -1728,6 +1728,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
 
     /* Upload textures from guest memory (detiling Morton/AFBC via vulkend_format_tile). */
+    const auto t_gfx_tex0 = prof_fine ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+    if (prof_fine) {
+        prof_totals_.rt_setup_ms += std::chrono::duration<double, std::milli>(t_gfx_tex0 - t_gfx_entry).count();
+    }
     VkImageView bound_tex_views[VULKEND_MAX_GFX_TEXTURES];
     for (uint32_t i = 0; i < VULKEND_MAX_GFX_TEXTURES; ++i) bound_tex_views[i] = dummy_tex_view_;
 
@@ -2566,6 +2571,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
 
     /* Build Graphics Pipeline state and compute deterministic state hash for PSO LRU cache. */
+    const auto t_gfx_state0 = prof_fine ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
+    if (prof_fine) {
+        prof_totals_.tex_upload_ms += std::chrono::duration<double, std::milli>(t_gfx_state0 - t_gfx_tex0).count();
+    }
     std::vector<VkVertexInputBindingDescription> vk_vbinds(pass->vertex_binding_count);
     std::vector<VkVertexInputBindingDivisorDescriptionEXT> vk_divisors;
     for (uint32_t i = 0; i < pass->vertex_binding_count; ++i) {
@@ -2898,6 +2908,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const auto t_gfx_pso0 = prof_fine ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
     if (prof_fine) {
+        prof_totals_.vb_ib_ms += std::chrono::duration<double, std::milli>(t_gfx_pso0 - t_gfx_state0).count();
         prof_totals_.desc_parse_ms += std::chrono::duration<double, std::milli>(t_gfx_pso0 - t_gfx_entry).count();
     }
     const uint64_t sh_misses_before = stats ? stats->shader_module_misses : 0u;
@@ -3048,13 +3059,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 span += 4096u;
             }
             if (span == 0) continue;
-            ArenaAllocation palloc{};
-            if (arena_alloc(span, 64u, &palloc, stats) && palloc.bda != 0) {
-                if (vulkend_mem_read(mem_, pass->as_nr, base_page, palloc.cpu_ptr, span, VULKEND_ACCESS_READ).ok) {
-                    vulkend_mem_bda_register(mem_, pass->as_nr, base_page, span,
-                                             palloc.bda, VULKEND_ACCESS_READ);
-                    staged_vs_ranges.emplace_back(base_page, base_page + span);
-                }
+            if (stage_bda_pages_ro(pass->as_nr, base_page, span, stats)) {
+                staged_vs_ranges.emplace_back(base_page, base_page + span);
             }
         }
     };
@@ -3123,15 +3129,34 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
             if (already_staged) continue;
             const bool f_writable = (fpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u;
-            const uint32_t f_perms = f_writable ? (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE) : VULKEND_ACCESS_READ;
+            if (!f_writable) {
+                (void)stage_bda_pages_ro(pass->as_nr, base_page, span, stats);
+                continue;
+            }
+            uint64_t existing_fs_bda = 0;
+            if (vulkend_mem_bda_probe(mem_, pass->as_nr, base_page,
+                                      static_cast<vulkend_mem_access_t>(VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE),
+                                      &existing_fs_bda) &&
+                existing_fs_bda != 0) {
+                continue;
+            }
+            const uint32_t f_perms = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE;
+            void *uma_hptr = nullptr;
+            uint64_t uma_fs_bda = 0;
+            if (env_.uma_zerocopy && !imported_slabs_.empty() &&
+                vulkend_mem_try_contiguous_host_ptr(mem_, pass->as_nr, base_page, span, f_perms, &uma_hptr) &&
+                resolve_uma_bda(uma_hptr, &uma_fs_bda) && uma_fs_bda != 0) {
+                vulkend_mem_bda_register(mem_, pass->as_nr, base_page, span, uma_fs_bda, f_perms);
+                batch_.has_uma_bda_writes = true;
+                prof_totals_.uma_zerocopy_pages += (span >> 12);
+                continue;
+            }
             ArenaAllocation palloc{};
             if (arena_alloc(span, 64u, &palloc, stats) && palloc.bda != 0) {
                 if (vulkend_mem_read(mem_, pass->as_nr, base_page, palloc.cpu_ptr, span, VULKEND_ACCESS_READ).ok) {
                     vulkend_mem_bda_register(mem_, pass->as_nr, base_page, span,
                                              palloc.bda, f_perms);
-                    if (f_writable) {
-                        staged_fs_bufs.push_back({base_page, span, palloc.cpu_ptr});
-                    }
+                    staged_fs_bufs.push_back({base_page, span, palloc.cpu_ptr});
                 }
             }
         }
@@ -3141,28 +3166,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             for (const auto &tbl : tbls) {
                 for (const auto &td : tbl.textures) {
                     if (td.is_attr || td.plane_va == 0 || td.surface_bytes == 0) continue;
-                    ArenaAllocation talloc{};
-                    if (!arena_alloc(static_cast<size_t>(td.surface_bytes), 64u, &talloc, stats)) continue;
-                    if (!vulkend_mem_read(mem_, pass->as_nr, td.plane_va, talloc.cpu_ptr,
-                                          static_cast<size_t>(td.surface_bytes),
-                                          VULKEND_ACCESS_READ).ok) continue;
-                    if (talloc.bda != 0) {
-                        vulkend_mem_bda_register(mem_, pass->as_nr, td.plane_va,
-                                                 static_cast<size_t>(td.surface_bytes),
-                                                 talloc.bda, VULKEND_ACCESS_READ);
-                    }
+                    (void)stage_bda_pages_ro(pass->as_nr, td.plane_va, static_cast<size_t>(td.surface_bytes), stats);
                     for (const auto &sm : td.extra_mips) {
                         if (sm.plane_va == 0 || sm.surface_bytes == 0) continue;
-                        ArenaAllocation malloc_mip{};
-                        if (!arena_alloc(static_cast<size_t>(sm.surface_bytes), 64u, &malloc_mip, stats)) continue;
-                        if (!vulkend_mem_read(mem_, pass->as_nr, sm.plane_va, malloc_mip.cpu_ptr,
-                                              static_cast<size_t>(sm.surface_bytes),
-                                              VULKEND_ACCESS_READ).ok) continue;
-                        if (malloc_mip.bda != 0) {
-                            vulkend_mem_bda_register(mem_, pass->as_nr, sm.plane_va,
-                                                     static_cast<size_t>(sm.surface_bytes),
-                                                     malloc_mip.bda, VULKEND_ACCESS_READ);
-                        }
+                        (void)stage_bda_pages_ro(pass->as_nr, sm.plane_va, static_cast<size_t>(sm.surface_bytes), stats);
                     }
                 }
             }

@@ -1,6 +1,7 @@
 #ifndef NTERP_CSF_BRIDGE_H
 #define NTERP_CSF_BRIDGE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -38,6 +39,7 @@ void nterp_csf_bridge_get_stats(nterp_csf_bridge_stats_t *out);
 void nterp_csf_bridge_reset_stats(void);
 void nterp_csf_bridge_invalidate_tlb(void);
 void nterp_csf_bridge_flush_pending(void);
+void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes);
 int nterp_csf_bridge_export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd,
                                        int *out_sync_fd, uint64_t *out_modifier,
                                        uint32_t *out_stride);

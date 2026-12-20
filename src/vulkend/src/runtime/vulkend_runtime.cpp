@@ -1719,7 +1719,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "resident_rt_hits=%llu resident_ds_hits=%llu resident_tex_hits=%llu "
                      "static_buf_hits=%llu uma_vb_ib_hits=%llu bo_gen_hits=%llu ww_hits=%llu "
                      "sampler_hits=%llu sampler_misses=%llu d2h_skipped=%llu uma_zc_pages=%llu "
-                     "dmabuf_exports=%llu gpu_tile_ops=%llu demand_d2h_faults=%llu sync_async=%llu wait_all_slots=%llu desc_allocs=%llu push_desc=%llu bindless_tex=%llu mt_sec_passes=%llu mt_sec_draws=%llu uma_ind=%llu spv_opt=%llu\n",
+                     "dmabuf_exports=%llu gpu_tile_ops=%llu demand_d2h_faults=%llu sync_async=%llu wait_all_slots=%llu desc_allocs=%llu push_desc=%llu bindless_tex=%llu mt_sec_passes=%llu mt_sec_draws=%llu uma_ind=%llu spv_opt=%llu spv_disk_hits=%llu uma_slabs=%zu rt_setup=%.2fms tex_upload=%.2fms vb_ib=%.2fms\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -1761,7 +1761,12 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.mt_secondary_passes),
                      static_cast<unsigned long long>(prof_totals_.mt_secondary_draws),
                      static_cast<unsigned long long>(prof_totals_.uma_indirect_draws),
-                     static_cast<unsigned long long>(shader_cache_.spirv_opt_passes()));
+                     static_cast<unsigned long long>(shader_cache_.spirv_opt_passes()),
+                     static_cast<unsigned long long>(shader_cache_.spv_disk_hits()),
+                     imported_slabs_.size(),
+                     prof_totals_.rt_setup_ms,
+                     prof_totals_.tex_upload_ms,
+                     prof_totals_.vb_ib_ms);
         std::fflush(stderr);
     }
 }
@@ -2428,9 +2433,57 @@ void VulkanRuntime::close_active_render_pass_locked(VkCommandBuffer cmd) {
     batch_.active_rp = ActiveRenderPassState{};
 }
 
+size_t VulkanRuntime::calc_resident_surface_bytes(const ResidentSurfaceEntry &e) {
+    const auto bf = static_cast<vulkend_block_format_t>(e.key.block_format);
+    const uint32_t bpp = e.bpp ? e.bpp : 4u;
+    if (bf == VULKEND_BLOCK_AFBC || bf == VULKEND_BLOCK_AFBC_TILED) {
+        vulkend_afbc_desc_t d = e.afbc_desc;
+        d.width = e.key.width;
+        d.height = e.key.height;
+        d.bpp = bpp;
+        if (bf == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
+        size_t total = 0;
+        if (vulkend_afbc_calc_layout(&d, nullptr, nullptr, &total) == VULKEND_FAULT_NONE && total > 0) {
+            return total;
+        }
+        return static_cast<size_t>(e.key.width) * e.key.height * bpp * 2u;
+    }
+    if (bf == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
+        const uint32_t tx = (e.key.width + 15u) / 16u;
+        const uint32_t ty = (e.key.height + 15u) / 16u;
+        return static_cast<size_t>(tx) * ty * 256u * bpp;
+    }
+    const uint32_t rstride = e.row_stride ? e.row_stride : (e.key.width * bpp);
+    return static_cast<size_t>(e.key.height) * rstride;
+}
+
 bool VulkanRuntime::has_dirty_resident_surfaces_locked() const {
     for (const auto &kv : resident_surfaces_) {
         if (kv.second.dirty_on_gpu) return true;
+    }
+    return false;
+}
+
+bool VulkanRuntime::has_dirty_resident_surface_overlapping_locked(
+    uint32_t as_nr, uint64_t va, size_t size_bytes) const {
+    if (size_bytes == 0) {
+        return has_dirty_resident_surfaces_locked();
+    }
+    const uint64_t end = (va <= UINT64_MAX - static_cast<uint64_t>(size_bytes))
+                             ? (va + static_cast<uint64_t>(size_bytes))
+                             : UINT64_MAX;
+    for (const auto &kv : resident_surfaces_) {
+        const ResidentSurfaceEntry &e = kv.second;
+        if (!e.dirty_on_gpu) continue;
+        if (as_nr != UINT32_MAX && e.key.as_nr != as_nr) continue;
+        const uint64_t s0 = e.key.guest_va;
+        const size_t sb = calc_resident_surface_bytes(e);
+        const uint64_t s1 = (s0 <= UINT64_MAX - static_cast<uint64_t>(sb))
+                                ? (s0 + static_cast<uint64_t>(sb))
+                                : UINT64_MAX;
+        if (va < s1 && end > s0) {
+            return true;
+        }
     }
     return false;
 }
@@ -3538,11 +3591,11 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             }
         }
     }
+    /* Coherency guard: compute shaders (e.g. PanVK/DDK vkCmdCopyImageToBuffer, WSI blits,
+     * and bindless texture-table reads) can chase indirect descriptor pointers in FAU/SRT to
+     * read a dirty_on_gpu resident RT. Flush dirty surfaces before staging compute inputs. */
     demand_d2h_.disarm_all();
     std::lock_guard<std::mutex> lock(exec_mu_);
-    /* Coherency guard: after disarming demand_d2h_, any dirty_on_gpu resident render target
-     * must be flushed to guest RAM before compute stages SSBOs or FAU-referenced BDA buffers
-     * (fixes PanVK WSI compute blit reading stale Frame 1 when VULKEND_DEMAND_D2H=1). */
     if (has_dirty_resident_surfaces_locked()) {
         if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true)) {
             return false;
@@ -4489,9 +4542,13 @@ bool VulkanRuntime::arm_dirty_surfaces_for_demand_d2h_locked(vulkend_stats_t *st
             all_armed = false;
         }
     }
-    if (!all_armed) {
-        return flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true);
-    }
+    /* Do NOT force an eager synchronous FULL_D2H + wait_all_slots on VULKEND_FLUSH_SUBMIT_ASYNC
+     * when a surface cannot be PROT_NONE-armed (e.g. AFBC, dmabuf-exportable swapchain, or
+     * non-contiguous multi-page BO). Leave dirty_on_gpu=true so zero-copy dmabuf export,
+     * GPU-to-GPU resident reuse, targeted flush_va_range (BO_SYNC/UNMAP/PRIME), or overlapping
+     * exec_compute handles coherency without stalling every SYNC_ADD. */
+    (void)all_armed;
+    (void)stats;
     return true;
 }
 
@@ -4531,6 +4588,28 @@ int VulkanRuntime::flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *
 
 int VulkanRuntime::flush_pending(vulkend_stats_t *stats) {
     return flush_pending_ex(VULKEND_FLUSH_FULL_D2H, stats);
+}
+
+int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
+                                  size_t size_bytes, vulkend_stats_t *stats) {
+    {
+        std::lock_guard<std::mutex> probe_lock(exec_mu_);
+        if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes)) {
+            return 0;
+        }
+    }
+    demand_d2h_.disarm_all();
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes)) {
+        return 0;
+    }
+    HostDrmPassthroughGuard drm_guard;
+    bool ok = flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true);
+    if (max_inflight_ > 1u) {
+        if (!wait_all_slots_locked(stats)) ok = false;
+    }
+    if (stats) stats->demand_d2h_faults = prof_totals_.demand_d2h_faults;
+    return ok ? 0 : -1;
 }
 
 uint64_t VulkanRuntime::get_timeline_value() const {

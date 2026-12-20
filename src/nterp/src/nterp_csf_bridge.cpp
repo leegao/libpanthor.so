@@ -744,6 +744,7 @@ struct LazyVulkendRouter {
     }
 
     void submit_worker_loop() {
+        try {
         for (;;) {
             uint32_t head = ring_head_.load(std::memory_order_relaxed);
             uint32_t tail = ring_tail_.load(std::memory_order_acquire);
@@ -772,6 +773,10 @@ struct LazyVulkendRouter {
             ring_not_full_cv_.notify_one();
             (void)exec_graphics_sync(&item.st_copy, item.prep);
             async_submits_completed_.fetch_add(1u, std::memory_order_release);
+        }
+        } catch (...) {
+            worker_exited_.store(true, std::memory_order_release);
+            ring_idle_cv_.notify_all();
         }
     }
 
@@ -1017,6 +1022,20 @@ struct LazyVulkendRouter {
         }
     }
 
+    void flush_va_range(uint64_t guest_va, size_t size_bytes) {
+        if (!dev) return;
+        drain_submit_worker();
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev) return;
+        const struct csffw_emu_state *prev_st = mctx.st;
+        if (!mctx.st && has_saved_flush_st) {
+            mctx.st = &saved_flush_st;
+            mctx.gen = g_csf_mmu_tlb_gen.load(std::memory_order_acquire);
+        }
+        vulkend_flush_va_range(dev, UINT32_MAX, guest_va, size_bytes);
+        mctx.st = prev_st;
+    }
+
     int export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd, int *out_sync_fd,
                           uint64_t *out_modifier, uint32_t *out_stride) {
         drain_submit_worker();
@@ -1026,7 +1045,13 @@ struct LazyVulkendRouter {
                                                   out_sync_fd, out_modifier, out_stride);
     }
 };
-static LazyVulkendRouter g_vulkend_router;
+/* Immortal heap singleton so Wine ExitProcess / libc static teardown never destroys
+ * submit_worker_, ring mutexes, or VulkanRuntime prelift threads out from under dying threads. */
+static LazyVulkendRouter &vulkend_router_singleton() {
+    static LazyVulkendRouter *inst = new LazyVulkendRouter();
+    return *inst;
+}
+#define g_vulkend_router (vulkend_router_singleton())
 
 static void csf_vulkend_flush_hook_cb(struct csffw_emu_state *st,
                                       uint64_t /*sync_va*/,
@@ -1714,6 +1739,10 @@ void nterp_csf_bridge_invalidate_tlb(void) {
 
 void nterp_csf_bridge_flush_pending(void) {
     g_vulkend_router.flush_pending(nullptr);
+}
+
+void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes) {
+    g_vulkend_router.flush_va_range(guest_va, size_bytes);
 }
 
 __attribute__((visibility("default")))
