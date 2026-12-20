@@ -273,6 +273,7 @@ uint64_t vulkend_mem_bda_lookup_radix_l1(const vulkend_bda_hash_slot_t *l1_slots
                                          void *resolve_l2_user,
                                          uint64_t guest_va);
 void vulkend_mem_invalidate_tlb(struct vulkend_mem *mem);
+void vulkend_mem_invalidate_bo_gen_tlb(struct vulkend_mem *mem);
 
 /**
  * Checks whether `[gpu_va, gpu_va + size)` is LPAE-mapped with `required_perms`

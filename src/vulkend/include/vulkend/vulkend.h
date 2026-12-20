@@ -66,6 +66,12 @@ typedef struct vulkend_stats {
     uint64_t demand_d2h_faults;
     uint64_t sync_async_submits;
     uint64_t uma_vb_ib_hits;
+    /* Phase 8: EDS, async pre-lifting, push descriptors, bindless sets */
+    uint64_t desc_set_allocs;
+    uint64_t push_desc_hits;
+    uint64_t bindless_tex_hits;
+    uint64_t eds_pso_reuses;
+    uint64_t async_prelift_hits;
 } vulkend_stats_t;
 
 /** Context passed to direct software shader providers (e.g. src/nterp) or compute runner. */
@@ -205,6 +211,14 @@ int vulkend_register_phys_slab(struct vulkend_device *dev,
 
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats);
 struct vulkend_mem *vulkend_device_mem(struct vulkend_device *dev);
+
+/**
+ * Phase 8B: Enqueues a Valhall shader request onto the background async
+ * pre-lifting pool so Valhall->SPIR-V translation completes off the draw
+ * critical path (and populates the on-disk SPIR-V cache when enabled).
+ */
+int vulkend_prelift_shader_async(struct vulkend_device *dev,
+                                 const vulkend_shader_request_t *req);
 
 /** Computes 64-bit FNV-1a hash of a Valhall shader binary. */
 uint64_t vulkend_hash_code(const void *data, size_t len);

@@ -90,6 +90,94 @@ struct kbase_ko_tracked_vma {
 	struct kbase_ko_context *kctx;
 };
 static pthread_mutex_t g_kbase_vma_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Phase 8D: Per-BO CPU-write generation tracking for Mali DDK (kbase). */
+#define KBASE_BO_GEN_SLOTS 1024
+struct kbase_bo_gen_entry {
+	bool in_use;
+	uint64_t va_start;
+	uint64_t va_end;
+	uint64_t write_gen;
+	bool no_mmap;
+};
+static pthread_mutex_t g_kbase_bo_gen_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct kbase_bo_gen_entry g_kbase_bo_gen_slots[KBASE_BO_GEN_SLOTS];
+static _Atomic uint64_t g_kbase_bo_write_gen = 1;
+
+static void kbase_bo_gen_register(uint64_t va_start, uint64_t size_bytes, bool no_mmap)
+{
+	if (va_start == 0 || size_bytes == 0)
+		return;
+	uint64_t va_end = va_start + size_bytes;
+	pthread_mutex_lock(&g_kbase_bo_gen_lock);
+	int free_idx = -1;
+	for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
+		if (g_kbase_bo_gen_slots[i].in_use && g_kbase_bo_gen_slots[i].va_start == va_start) {
+			g_kbase_bo_gen_slots[i].va_end = va_end;
+			g_kbase_bo_gen_slots[i].no_mmap = no_mmap;
+			g_kbase_bo_gen_slots[i].write_gen++;
+			pthread_mutex_unlock(&g_kbase_bo_gen_lock);
+			return;
+		}
+		if (!g_kbase_bo_gen_slots[i].in_use && free_idx < 0)
+			free_idx = i;
+	}
+	if (free_idx >= 0) {
+		g_kbase_bo_gen_slots[free_idx].in_use = true;
+		g_kbase_bo_gen_slots[free_idx].va_start = va_start;
+		g_kbase_bo_gen_slots[free_idx].va_end = va_end;
+		g_kbase_bo_gen_slots[free_idx].write_gen = 1;
+		g_kbase_bo_gen_slots[free_idx].no_mmap = no_mmap;
+	}
+	pthread_mutex_unlock(&g_kbase_bo_gen_lock);
+}
+
+static void kbase_bo_gen_bump_va(uint64_t gpu_va, bool remove_entry)
+{
+	if (gpu_va == 0) {
+		__atomic_fetch_add(&g_kbase_bo_write_gen, 1, __ATOMIC_RELEASE);
+		return;
+	}
+	pthread_mutex_lock(&g_kbase_bo_gen_lock);
+	for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
+		if (!g_kbase_bo_gen_slots[i].in_use)
+			continue;
+		if (gpu_va >= g_kbase_bo_gen_slots[i].va_start && gpu_va < g_kbase_bo_gen_slots[i].va_end) {
+			g_kbase_bo_gen_slots[i].write_gen++;
+			if (remove_entry)
+				g_kbase_bo_gen_slots[i].in_use = false;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_bo_gen_lock);
+}
+
+bool kbase_emu_lookup_bo_gen(uint64_t gpu_va, size_t len, uint64_t *out_gen, bool *out_no_mmap)
+{
+	if (!out_gen || len == 0)
+		return false;
+	uint64_t va_end = gpu_va + (uint64_t)len;
+	pthread_mutex_lock(&g_kbase_bo_gen_lock);
+	for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
+		if (!g_kbase_bo_gen_slots[i].in_use)
+			continue;
+		if (gpu_va >= g_kbase_bo_gen_slots[i].va_start && va_end <= g_kbase_bo_gen_slots[i].va_end) {
+			uint64_t g = g_kbase_bo_gen_slots[i].write_gen;
+			bool nm = g_kbase_bo_gen_slots[i].no_mmap;
+			pthread_mutex_unlock(&g_kbase_bo_gen_lock);
+			if (!nm)
+				g ^= (__atomic_load_n(&g_kbase_bo_write_gen, __ATOMIC_ACQUIRE) << 32);
+			*out_gen = g ? g : 1ULL;
+			if (out_no_mmap) *out_no_mmap = nm;
+			return true;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_bo_gen_lock);
+	uint64_t fallback = __atomic_load_n(&g_kbase_bo_write_gen, __ATOMIC_ACQUIRE);
+	*out_gen = fallback;
+	if (out_no_mmap) *out_no_mmap = false;
+	return (fallback != 0);
+}
 static struct kbase_ko_tracked_vma g_kbase_vmas[KBASE_KO_MAX_TRACKED_VMAS];
 static size_t g_kbase_vma_count = 0;
 static bool g_kbase_vma_overflow = false;
@@ -959,11 +1047,15 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_MEM_ALLOC): {
-		if (!arg) { ret = -EINVAL; break; }
+		union kbase_ioctl_mem_alloc *ma = (union kbase_ioctl_mem_alloc *)arg;
+		if (!ma) { ret = -EINVAL; break; }
+		uint64_t req_vp = ma->in.va_pages;
+		uint64_t req_fl = ma->in.flags;
 		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
 		if (ret == 0)
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_MEM_ALLOC, arg);
 		if (ret == 0) {
+			kbase_bo_gen_register(ma->out.gpu_va, req_vp * 4096ULL, (req_fl & (1ULL << 1)) == 0);
 			kbase_ko_flush_tlb(kctx);
 			pthread_mutex_lock(&dev->lock);
 			dev->stats.mem_allocs++;
@@ -987,6 +1079,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 			(unsigned long long)req_fl, (unsigned long long)req_fa,
 			(unsigned long long)(ret == 0 ? ma->out.gpu_va : 0ULL), ret);
 		if (ret == 0) {
+			kbase_bo_gen_register(ma->out.gpu_va, req_vp * 4096ULL, (req_fl & (1ULL << 1)) == 0);
 			kbase_ko_flush_tlb(kctx);
 			pthread_mutex_lock(&dev->lock);
 			dev->stats.mem_allocs++;
@@ -995,11 +1088,13 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_MEM_FREE): {
-		if (!arg) { ret = -EINVAL; break; }
+		const struct kbase_ioctl_mem_free *mf = (const struct kbase_ioctl_mem_free *)arg;
+		if (!mf) { ret = -EINVAL; break; }
 		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
 		if (ret == 0)
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_MEM_FREE, arg);
 		if (ret == 0) {
+			kbase_bo_gen_bump_va(mf->gpu_addr, true);
 			kbase_ko_flush_tlb(kctx);
 			pthread_mutex_lock(&dev->lock);
 			dev->stats.mem_frees++;
@@ -1015,6 +1110,10 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
 		if (ret == 0)
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, (unsigned int)req, arg);
+		if (ret == 0 && nr == _IOC_NR(KBASE_IOCTL_MEM_SYNC)) {
+			const struct kbase_ioctl_mem_sync *ms = (const struct kbase_ioctl_mem_sync *)arg;
+			kbase_bo_gen_bump_va(ms->gpu_va, false);
+		}
 		if (ret == 0 && (nr == _IOC_NR(KBASE_IOCTL_MEM_COMMIT) ||
 		                 nr == _IOC_NR(KBASE_IOCTL_MEM_FLAGS_CHANGE)))
 			kbase_ko_flush_tlb(kctx);
@@ -1137,7 +1236,12 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_CSF,
 			"csf_kick kicker=kbase_ko_lifted ctx=%u buf_va=0x%llx",
 			kctx->id, (unsigned long long)qk->buffer_gpu_addr);
-		ret = kbase_ko_lifted_csf_queue_kick(kctx->lifted_ctx, qk);
+		/* Phase 8C: Release kctx->lock across doorbell kick (< 2 us lock hold)
+		 * so concurrent MEM_ALLOC/MEM_SYNC/mmap threads never stall on CSF kick. */
+		void *lifted_ctx = kctx->lifted_ctx;
+		kctx_unlock(kctx);
+		ret = kbase_ko_lifted_csf_queue_kick(lifted_ctx, qk);
+		kctx_lock(kctx);
 		break;
 	}
 	case _IOC_NR(KBASE_IOCTL_CS_QUEUE_TERMINATE): {
@@ -1355,8 +1459,10 @@ void *kbase_ko_mmap(struct kbase_ko_context *kctx, void *addr, size_t length,
 	/* Delegate tracking page, SAME_VA cookies, direct GPU VAs, UMM & alias maps to lifted kbase_mmap. */
 	void *mapped = NULL;
 	int mrc = kbase_ko_lifted_mmap(kctx->lifted_ctx, addr, length, prot, flags, offset, &mapped);
-	if (mrc == 0)
+	if (mrc == 0) {
+		__atomic_fetch_add(&g_kbase_bo_write_gen, 1, __ATOMIC_RELEASE);
 		kbase_ko_flush_tlb(kctx);
+	}
 	kctx_unlock(kctx);
 	if (mrc != 0) {
 		errno = -mrc;

@@ -8,9 +8,13 @@
 #include "vulkend_write_watch.h"
 #include "vulkend_demand_d2h.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <list>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -111,6 +115,28 @@ struct VkDispatch {
     PFN_vkGetImageSubresourceLayout get_img_subresource_layout = nullptr;
     PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
     PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
+    PFN_vkCmdSetBlendConstants cmd_set_blend_constants = nullptr;
+    PFN_vkCmdSetStencilCompareMask cmd_set_stencil_compare_mask = nullptr;
+    PFN_vkCmdSetStencilWriteMask cmd_set_stencil_write_mask = nullptr;
+    PFN_vkCmdSetStencilReference cmd_set_stencil_reference = nullptr;
+    /* Phase 8B: Extended Dynamic State 1/2/3 */
+    PFN_vkCmdSetCullModeEXT cmd_set_cull_mode = nullptr;
+    PFN_vkCmdSetFrontFaceEXT cmd_set_front_face = nullptr;
+    PFN_vkCmdSetPrimitiveTopologyEXT cmd_set_primitive_topology = nullptr;
+    PFN_vkCmdSetDepthTestEnableEXT cmd_set_depth_test_enable = nullptr;
+    PFN_vkCmdSetDepthWriteEnableEXT cmd_set_depth_write_enable = nullptr;
+    PFN_vkCmdSetDepthCompareOpEXT cmd_set_depth_compare_op = nullptr;
+    PFN_vkCmdSetDepthBoundsTestEnableEXT cmd_set_depth_bounds_test_enable = nullptr;
+    PFN_vkCmdSetStencilTestEnableEXT cmd_set_stencil_test_enable = nullptr;
+    PFN_vkCmdSetStencilOpEXT cmd_set_stencil_op = nullptr;
+    PFN_vkCmdSetRasterizerDiscardEnableEXT cmd_set_rasterizer_discard_enable = nullptr;
+    PFN_vkCmdSetDepthBiasEnableEXT cmd_set_depth_bias_enable = nullptr;
+    PFN_vkCmdSetPrimitiveRestartEnableEXT cmd_set_primitive_restart_enable = nullptr;
+    PFN_vkCmdSetColorBlendEnableEXT cmd_set_color_blend_enable = nullptr;
+    PFN_vkCmdSetColorBlendEquationEXT cmd_set_color_blend_equation = nullptr;
+    PFN_vkCmdSetColorWriteMaskEXT cmd_set_color_write_mask = nullptr;
+    /* Phase 8E: VK_KHR_push_descriptor */
+    PFN_vkCmdPushDescriptorSetKHR cmd_push_desc_set = nullptr;
     PFN_vkCmdBindVertexBuffers cmd_bind_vertex_buffers = nullptr;
     PFN_vkCmdBindIndexBuffer cmd_bind_index_buffer = nullptr;
     PFN_vkCmdDraw cmd_draw = nullptr;
@@ -250,6 +276,8 @@ public:
                                 bool *out_illegal_encoding);
 
     bool probe_fs_input_attachments(const vulkend_shader_request_t *fs_req);
+    bool prelift_async(const vulkend_shader_request_t *req);
+    uint64_t async_prelift_hits() const { return async_prelift_hits_.load(std::memory_order_relaxed); }
 
     const std::vector<RegisteredProvider> &providers() const { return providers_; }
     bool find_spirv_override(uint64_t code_hash, std::vector<uint32_t> *out_words) const;
@@ -285,6 +313,29 @@ private:
     std::unordered_map<ShaderCacheKey, bool, ShaderCacheKeyHash> neg_cache_;
     /* Cached OpCapability InputAttachment scan per (stage, code_hash, sec_hash). */
     std::unordered_map<ShaderCacheKey, bool, ShaderCacheKeyHash> input_att_cache_;
+    /* Phase 8B: 2-thread background async shader pre-lifting pool */
+    struct PreliftJob {
+        vulkend_shader_request_t req{};
+        std::vector<uint8_t> code_copy;
+        std::vector<uint8_t> sec_copy;
+        uint64_t sec_hash = 0;
+        uint64_t disk_req_hash = 0;
+    };
+    struct PreliftedSpirv {
+        std::vector<uint32_t> words;
+        vulkend_spirv_output_t meta{};
+    };
+    void prelift_worker_loop();
+    void start_prelift_workers_locked();
+    void stop_prelift_workers();
+    std::mutex prelift_mu_;
+    std::condition_variable prelift_cv_;
+    std::deque<PreliftJob> prelift_q_;
+    std::vector<std::thread> prelift_threads_;
+    bool prelift_stop_ = false;
+    bool prelift_started_ = false;
+    std::unordered_map<uint64_t, PreliftedSpirv> prelifted_spirv_;
+    std::atomic<uint64_t> async_prelift_hits_{0};
 };
 
 /** Pending SSBO slice staged inside an open async command buffer batch. */
@@ -360,6 +411,8 @@ struct ResidentSurfaceEntry {
     vulkend_afbc_desc_t afbc_desc{};
     bool dirty_on_gpu = false;
     uint64_t last_guest_hash = 0;
+    /* Raw strided guest-memory hash (fast_hash64_guest) matching texture cache lookup */
+    uint64_t last_raw_guest_hash = 0;
     uint64_t last_verified_batch_seq = 0;
     size_t byte_size = 0;
     uint64_t lru_tick = 0;
@@ -465,6 +518,11 @@ struct VulkendProfTotals {
     uint64_t sync_async_submits = 0;
     uint64_t uma_vb_ib_hits = 0;
     uint64_t wait_all_slots_calls = 0;
+    uint64_t desc_set_allocs = 0;
+    uint64_t push_desc_hits = 0;
+    uint64_t bindless_tex_hits = 0;
+    uint64_t eds_pso_reuses = 0;
+    uint64_t async_prelift_hits = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -495,6 +553,10 @@ struct VulkendEnvConfig {
     bool force_tex_bda_rw = false;
     bool force_indirect_bda_rw = false;
     bool allow_nterp_fallback = false;
+    bool eds_enabled = true;
+    bool push_desc_enabled = true;
+    bool bindless_enabled = true;
+    bool async_prelift = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -640,6 +702,11 @@ public:
     bool has_shader_atomic_float() const { return has_shader_atomic_float_; }
     bool has_shader_clock() const { return has_shader_clock_; }
     bool has_conservative_rasterization() const { return has_conservative_rasterization_; }
+    bool has_eds1() const { return has_eds1_; }
+    bool has_eds2() const { return has_eds2_; }
+    bool has_eds3() const { return has_eds3_; }
+    bool has_push_desc() const { return has_push_desc_; }
+    bool has_bindless() const { return has_bindless_; }
     VkSampleCountFlags supported_color_samples() const { return supported_color_samples_; }
     VkSampleCountFlags supported_depth_samples() const { return supported_depth_samples_; }
 
@@ -909,6 +976,25 @@ private:
     bool summary_emitted_ = false;
     bool has_last_rendered_rt_ = false;
     ResidentSurfaceKey last_rendered_rt_key_{};
+    /* Phase 8B/8E capabilities & persistent descriptor caches */
+    bool has_eds1_ = false;
+    bool has_eds2_ = false;
+    bool has_eds3_ = false;
+    bool has_eds3_blend_enable_ = false;
+    bool has_eds3_blend_eq_ = false;
+    bool has_eds3_write_mask_ = false;
+    bool has_push_desc_ = false;
+    bool has_bindless_ = false;
+    VkDescriptorPool persistent_desc_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet persistent_set1_ = VK_NULL_HANDLE;
+    std::unordered_map<uint64_t, VkDescriptorSet> cached_gfx_set2_;
+    std::unordered_map<uint64_t, VkDescriptorSet> cached_gfx_set3_;
+    void reset_persistent_desc_caches_locked();
+    VkDescriptorSet acquire_persistent_gfx_set2_locked(const VkImageView views[VULKEND_MAX_GFX_TEXTURES],
+                                                       const VkSampler samplers[VULKEND_MAX_GFX_SAMPLERS],
+                                                       vulkend_stats_t *stats);
+    VkDescriptorSet acquire_persistent_gfx_set3_locked(const VkDescriptorImageInfo inputs[VULKEND_MAX_COLOR_RTS],
+                                                       vulkend_stats_t *stats);
     VulkendProfTotals prof_totals_{};
 
     FrameArena arena_{};

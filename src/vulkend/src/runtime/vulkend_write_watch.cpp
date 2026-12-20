@@ -203,13 +203,13 @@ bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
             return true;
         }
         if (st == kSlotTripped) {
-            /* Track fault rate: if > 2 faults occur within 4 frames, promote to DYNAMIC. */
-            if (s.fault_count_window == 0u || frame_seq >= s.window_start_frame + 4u) {
+            /* Phase 8D: DXVK ring-buffer fast-promotion: >= 2 faults within <= 4 frames -> DYNAMIC. */
+            if (s.fault_count_window == 0u || frame_seq > s.window_start_frame + 4u) {
                 s.window_start_frame = frame_seq;
                 s.fault_count_window = 1u;
             } else {
                 s.fault_count_window++;
-                if (s.fault_count_window > 2u) {
+                if (s.fault_count_window >= 2u) {
                     s.is_dynamic = true;
                     dynamic_promotions_++;
                     return false;

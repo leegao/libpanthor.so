@@ -41,6 +41,18 @@ struct vulkend_mem {
     vulkend_fault_cb_t fault_cb = nullptr;
     void *fault_user = nullptr;
     uint64_t mem_id = 0;
+    /* Phase 8D: 64-entry direct-mapped per-BO write_gen TLB cache */
+    struct BoGenTlbEntry {
+        uint64_t epoch = 0;
+        uint32_t as_nr = ~0u;
+        uint64_t vpn = ~0ULL;
+        size_t len = 0;
+        uint64_t gen = 0;
+        bool no_mmap = false;
+    };
+    static constexpr size_t kBoGenTlbSize = 64u;
+    uint64_t bo_gen_tlb_epoch = 1u;
+    BoGenTlbEntry bo_gen_tlb[kBoGenTlbSize];
     std::unordered_map<uint32_t, BdaAsRadix> bda_radix;
     uint64_t bda_gen = 1;
     uint32_t cached_hash_as = UINT32_MAX;
@@ -86,6 +98,12 @@ struct vulkend_mem *vulkend_mem_create(const vulkend_mem_ops_t *ops, void *ops_c
     return mem;
 }
 
+void vulkend_mem_invalidate_bo_gen_tlb(struct vulkend_mem *mem) {
+    if (!mem) return;
+    mem->bo_gen_tlb_epoch++;
+    if (mem->bo_gen_tlb_epoch == 0u) mem->bo_gen_tlb_epoch = 1u;
+}
+
 bool vulkend_mem_lookup_bo_gen(struct vulkend_mem *mem,
                                uint32_t as_nr,
                                uint64_t gpu_va,
@@ -93,11 +111,27 @@ bool vulkend_mem_lookup_bo_gen(struct vulkend_mem *mem,
                                uint64_t *out_gen,
                                bool *out_no_mmap) {
     if (!mem || !mem->ops.lookup_bo_gen || !out_gen || len == 0u) return false;
+    const uint64_t vpn = gpu_va >> 12;
+    const size_t slot = static_cast<size_t>((vpn ^ (static_cast<uint64_t>(as_nr) * 1315423911ULL)) &
+                                            (vulkend_mem::kBoGenTlbSize - 1u));
+    auto &ent = mem->bo_gen_tlb[slot];
+    if (ent.epoch == mem->bo_gen_tlb_epoch && ent.as_nr == as_nr &&
+        ent.vpn == vpn && ent.len == len) {
+        *out_gen = ent.gen;
+        if (out_no_mmap) *out_no_mmap = ent.no_mmap;
+        return true;
+    }
     bool no_mmap = false;
     uint64_t gen = 0u;
     if (!mem->ops.lookup_bo_gen(mem->ops_ctx, as_nr, gpu_va, len, &gen, &no_mmap)) {
         return false;
     }
+    ent.epoch = mem->bo_gen_tlb_epoch;
+    ent.as_nr = as_nr;
+    ent.vpn = vpn;
+    ent.len = len;
+    ent.gen = gen;
+    ent.no_mmap = no_mmap;
     *out_gen = gen;
     if (out_no_mmap) *out_no_mmap = no_mmap;
     return true;
@@ -133,6 +167,7 @@ bool vulkend_mem_lookup_host_range(struct vulkend_mem *mem,
 void vulkend_mem_invalidate_tlb(struct vulkend_mem *mem) {
     if (!mem) return;
     mem->mem_id = g_vulkend_mem_next_id.fetch_add(1u, std::memory_order_relaxed);
+    vulkend_mem_invalidate_bo_gen_tlb(mem);
     if (!mem->bda_radix.empty()) {
         mem->bda_radix.clear();
         mem->bda_gen++;

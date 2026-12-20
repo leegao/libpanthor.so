@@ -495,6 +495,11 @@ bool VulkanRuntime::create_device() {
     bool ext_shader_clock = false;
     bool ext_conservative_rasterization = false;
     bool ext_sem_fd = false;
+    bool ext_eds1 = false;
+    bool ext_eds2 = false;
+    bool ext_eds3 = false;
+    bool ext_push_desc = false;
+    bool ext_desc_indexing = false;
     if (vk_.enum_dev_exts) {
         uint32_t ext_count = 0;
         if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -529,6 +534,16 @@ bool VulkanRuntime::create_device() {
                         ext_shader_clock = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME) == 0) {
                         ext_conservative_rasterization = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) == 0) {
+                        ext_eds1 = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) == 0) {
+                        ext_eds2 = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) == 0) {
+                        ext_eds3 = true;
+                    } else if (std::strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) {
+                        ext_push_desc = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME) == 0) {
+                        ext_desc_indexing = true;
                     }
                 }
             }
@@ -592,6 +607,21 @@ bool VulkanRuntime::create_device() {
     if (ext_conservative_rasterization) {
         enabled_exts.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
     }
+    if (ext_eds1 && env_.eds_enabled) {
+        enabled_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    }
+    if (ext_eds2 && env_.eds_enabled) {
+        enabled_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+    }
+    if (ext_eds3 && env_.eds_enabled) {
+        enabled_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+    }
+    if (ext_push_desc && env_.push_desc_enabled) {
+        enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    }
+    if (ext_desc_indexing && env_.bindless_enabled) {
+        enabled_exts.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+    }
 
     /* Query all Vulkan 1.2/1.3 and extension feature structs before enabling so
      * hardware ICDs (RADV, ANV, NVIDIA) never fail vkCreateDevice on an unsupported sub-feature. */
@@ -623,6 +653,14 @@ bool VulkanRuntime::create_device() {
     avail_af.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
     VkPhysicalDeviceShaderClockFeaturesKHR avail_clk{};
     avail_clk.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR;
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT avail_eds1{};
+    avail_eds1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT avail_eds2{};
+    avail_eds2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT avail_eds3{};
+    avail_eds3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+    VkPhysicalDeviceDescriptorIndexingFeatures avail_di{};
+    avail_di.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
 
     bool queried_feats2 = false;
     if (vk_.get_phys_feats2) {
@@ -648,6 +686,10 @@ bool VulkanRuntime::create_device() {
         if (ext_provoking_vertex) push_q(avail_pv);
         if (ext_shader_atomic_float) push_q(avail_af);
         if (ext_shader_clock) push_q(avail_clk);
+        if (ext_eds1 && env_.eds_enabled) push_q(avail_eds1);
+        if (ext_eds2 && env_.eds_enabled) push_q(avail_eds2);
+        if (ext_eds3 && env_.eds_enabled) push_q(avail_eds3);
+        if (ext_desc_indexing && env_.bindless_enabled) push_q(avail_di);
         vk_.get_phys_feats2(phys_dev_, &feats2);
         queried_feats2 = true;
     }
@@ -709,6 +751,20 @@ bool VulkanRuntime::create_device() {
     af_feat.pNext = nullptr;
     VkPhysicalDeviceShaderClockFeaturesKHR clk_feat = avail_clk;
     clk_feat.pNext = nullptr;
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1_feat = avail_eds1;
+    eds1_feat.pNext = nullptr;
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_feat = avail_eds2;
+    eds2_feat.pNext = nullptr;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_feat{};
+    eds3_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+    eds3_feat.extendedDynamicState3ColorBlendEnable = avail_eds3.extendedDynamicState3ColorBlendEnable;
+    eds3_feat.extendedDynamicState3ColorBlendEquation = avail_eds3.extendedDynamicState3ColorBlendEquation;
+    eds3_feat.extendedDynamicState3ColorWriteMask = avail_eds3.extendedDynamicState3ColorWriteMask;
+    VkPhysicalDeviceDescriptorIndexingFeatures di_feat{};
+    di_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+    di_feat.descriptorBindingSampledImageUpdateAfterBind = avail_di.descriptorBindingSampledImageUpdateAfterBind;
+    di_feat.descriptorBindingPartiallyBound = avail_di.descriptorBindingPartiallyBound;
+    di_feat.runtimeDescriptorArray = avail_di.runtimeDescriptorArray;
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -733,6 +789,18 @@ bool VulkanRuntime::create_device() {
     if (ext_provoking_vertex && pv_feat.provokingVertexLast) push_e(pv_feat);
     if (ext_shader_atomic_float && queried_feats2) push_e(af_feat);
     if (ext_shader_clock && queried_feats2) push_e(clk_feat);
+    if (ext_eds1 && env_.eds_enabled && eds1_feat.extendedDynamicState) push_e(eds1_feat);
+    if (ext_eds2 && env_.eds_enabled && eds2_feat.extendedDynamicState2) push_e(eds2_feat);
+    if (ext_eds3 && env_.eds_enabled &&
+        (eds3_feat.extendedDynamicState3ColorBlendEnable ||
+         eds3_feat.extendedDynamicState3ColorBlendEquation ||
+         eds3_feat.extendedDynamicState3ColorWriteMask)) {
+        push_e(eds3_feat);
+    }
+    if (ext_desc_indexing && env_.bindless_enabled &&
+        di_feat.descriptorBindingSampledImageUpdateAfterBind) {
+        push_e(di_feat);
+    }
     dci.pNext = pnext_head;
 
     dci.queueCreateInfoCount = 1;
@@ -760,6 +828,14 @@ bool VulkanRuntime::create_device() {
         has_shader_atomic_float_ = ext_shader_atomic_float && queried_feats2;
         has_shader_clock_ = ext_shader_clock && queried_feats2;
         has_conservative_rasterization_ = ext_conservative_rasterization;
+        has_eds1_ = ext_eds1 && env_.eds_enabled && (eds1_feat.extendedDynamicState == VK_TRUE);
+        has_eds2_ = ext_eds2 && env_.eds_enabled && (eds2_feat.extendedDynamicState2 == VK_TRUE);
+        has_eds3_blend_enable_ = ext_eds3 && env_.eds_enabled && (eds3_feat.extendedDynamicState3ColorBlendEnable == VK_TRUE);
+        has_eds3_blend_eq_ = ext_eds3 && env_.eds_enabled && (eds3_feat.extendedDynamicState3ColorBlendEquation == VK_TRUE);
+        has_eds3_write_mask_ = ext_eds3 && env_.eds_enabled && (eds3_feat.extendedDynamicState3ColorWriteMask == VK_TRUE);
+        has_eds3_ = has_eds3_blend_enable_ && has_eds3_blend_eq_ && has_eds3_write_mask_;
+        has_push_desc_ = ext_push_desc && env_.push_desc_enabled;
+        has_bindless_ = ext_desc_indexing && env_.bindless_enabled && (di_feat.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE);
     } else {
         /* Fallback without optional extensions/sync2 */
         pnext_head = nullptr;
@@ -894,6 +970,49 @@ bool VulkanRuntime::create_device() {
     }
     LOAD_DEV(cmd_set_viewport, "vkCmdSetViewport");
     LOAD_DEV(cmd_set_scissor, "vkCmdSetScissor");
+    LOAD_DEV(cmd_set_blend_constants, "vkCmdSetBlendConstants");
+    LOAD_DEV(cmd_set_stencil_compare_mask, "vkCmdSetStencilCompareMask");
+    LOAD_DEV(cmd_set_stencil_write_mask, "vkCmdSetStencilWriteMask");
+    LOAD_DEV(cmd_set_stencil_reference, "vkCmdSetStencilReference");
+    if (has_eds1_) {
+        LOAD_DEV(cmd_set_cull_mode, "vkCmdSetCullModeEXT");
+        LOAD_DEV(cmd_set_front_face, "vkCmdSetFrontFaceEXT");
+        LOAD_DEV(cmd_set_primitive_topology, "vkCmdSetPrimitiveTopologyEXT");
+        LOAD_DEV(cmd_set_depth_test_enable, "vkCmdSetDepthTestEnableEXT");
+        LOAD_DEV(cmd_set_depth_write_enable, "vkCmdSetDepthWriteEnableEXT");
+        LOAD_DEV(cmd_set_depth_compare_op, "vkCmdSetDepthCompareOpEXT");
+        LOAD_DEV(cmd_set_depth_bounds_test_enable, "vkCmdSetDepthBoundsTestEnableEXT");
+        LOAD_DEV(cmd_set_stencil_test_enable, "vkCmdSetStencilTestEnableEXT");
+        LOAD_DEV(cmd_set_stencil_op, "vkCmdSetStencilOpEXT");
+        if (!vk_.cmd_set_cull_mode || !vk_.cmd_set_front_face || !vk_.cmd_set_primitive_topology ||
+            !vk_.cmd_set_depth_test_enable || !vk_.cmd_set_depth_write_enable ||
+            !vk_.cmd_set_depth_compare_op || !vk_.cmd_set_depth_bounds_test_enable ||
+            !vk_.cmd_set_stencil_test_enable || !vk_.cmd_set_stencil_op) {
+            has_eds1_ = false;
+        }
+    }
+    if (has_eds2_) {
+        LOAD_DEV(cmd_set_rasterizer_discard_enable, "vkCmdSetRasterizerDiscardEnableEXT");
+        LOAD_DEV(cmd_set_depth_bias_enable, "vkCmdSetDepthBiasEnableEXT");
+        LOAD_DEV(cmd_set_primitive_restart_enable, "vkCmdSetPrimitiveRestartEnableEXT");
+        if (!vk_.cmd_set_rasterizer_discard_enable || !vk_.cmd_set_depth_bias_enable ||
+            !vk_.cmd_set_primitive_restart_enable) {
+            has_eds2_ = false;
+        }
+    }
+    if (has_eds3_) {
+        LOAD_DEV(cmd_set_color_blend_enable, "vkCmdSetColorBlendEnableEXT");
+        LOAD_DEV(cmd_set_color_blend_equation, "vkCmdSetColorBlendEquationEXT");
+        LOAD_DEV(cmd_set_color_write_mask, "vkCmdSetColorWriteMaskEXT");
+        if (!vk_.cmd_set_color_blend_enable || !vk_.cmd_set_color_blend_equation ||
+            !vk_.cmd_set_color_write_mask) {
+            has_eds3_ = false;
+        }
+    }
+    if (has_push_desc_) {
+        LOAD_DEV(cmd_push_desc_set, "vkCmdPushDescriptorSetKHR");
+        if (!vk_.cmd_push_desc_set) has_push_desc_ = false;
+    }
     LOAD_DEV(cmd_bind_vertex_buffers, "vkCmdBindVertexBuffers");
     LOAD_DEV(cmd_bind_index_buffer, "vkCmdBindIndexBuffer");
     LOAD_DEV(cmd_draw, "vkCmdDraw");
@@ -1184,20 +1303,21 @@ bool VulkanRuntime::init_compute_descriptors() {
 
     VkDescriptorPoolSize pool_sizes[5] = {};
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_sizes[0].descriptorCount = 128u * (7u + kMaxSrtSsboBindings);
+    pool_sizes[0].descriptorCount = 1024u * (7u + kMaxSrtSsboBindings);
     pool_sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    pool_sizes[1].descriptorCount = 128u * VULKEND_MAX_GFX_TEXTURES;
+    pool_sizes[1].descriptorCount = 1024u * VULKEND_MAX_GFX_TEXTURES;
     pool_sizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLER;
-    pool_sizes[2].descriptorCount = 128u * VULKEND_MAX_GFX_SAMPLERS;
+    pool_sizes[2].descriptorCount = 1024u * VULKEND_MAX_GFX_SAMPLERS;
     pool_sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    pool_sizes[3].descriptorCount = 128u * 8u;
+    pool_sizes[3].descriptorCount = 1024u * 8u;
     pool_sizes[4].type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-    pool_sizes[4].descriptorCount = 128u * VULKEND_MAX_COLOR_RTS;
+    pool_sizes[4].descriptorCount = 1024u * VULKEND_MAX_COLOR_RTS;
 
     VkDescriptorPoolCreateInfo dp_ci{};
     dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dp_ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dp_ci.maxSets = 512u;
+    dp_ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT |
+                  (has_bindless_ ? static_cast<VkDescriptorPoolCreateFlags>(VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT) : 0u);
+    dp_ci.maxSets = 4096u;
     dp_ci.poolSizeCount = 5;
     dp_ci.pPoolSizes = pool_sizes;
     for (uint32_t si = 0; si < max_inflight_; ++si) {
@@ -1220,10 +1340,21 @@ bool VulkanRuntime::init_graphics_descriptors() {
         s0[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     }
     VkDescriptorSetLayoutCreateInfo s0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    if (has_push_desc_) {
+        s0_ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    }
     s0_ci.bindingCount = 5u;
     s0_ci.pBindings = s0;
     if (vk_.create_desc_set_layout(device_, &s0_ci, nullptr, &gfx_set0_layout_) != VK_SUCCESS) {
-        return false;
+        if (has_push_desc_) {
+            has_push_desc_ = false;
+            s0_ci.flags = 0;
+            if (vk_.create_desc_set_layout(device_, &s0_ci, nullptr, &gfx_set0_layout_) != VK_SUCCESS) {
+                return false;
+            }
+        } else {
+            return false;
+        }
     }
 
     VkDescriptorSetLayoutBinding s2[2] = {};
@@ -1237,11 +1368,31 @@ bool VulkanRuntime::init_graphics_descriptors() {
     s2[1].descriptorCount = VULKEND_MAX_GFX_SAMPLERS;
     s2[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
+    VkDescriptorBindingFlags s2_bflags[2] = {
+        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+    };
+    VkDescriptorSetLayoutBindingFlagsCreateInfo s2_bfci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+    s2_bfci.bindingCount = 2;
+    s2_bfci.pBindingFlags = s2_bflags;
     VkDescriptorSetLayoutCreateInfo s2_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    if (has_bindless_) {
+        s2_ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        s2_ci.pNext = &s2_bfci;
+    }
     s2_ci.bindingCount = 2;
     s2_ci.pBindings = s2;
     if (vk_.create_desc_set_layout(device_, &s2_ci, nullptr, &gfx_set2_layout_) != VK_SUCCESS) {
-        return false;
+        if (has_bindless_) {
+            has_bindless_ = false;
+            s2_ci.flags = 0;
+            s2_ci.pNext = nullptr;
+            if (vk_.create_desc_set_layout(device_, &s2_ci, nullptr, &gfx_set2_layout_) != VK_SUCCESS) {
+                return false;
+            }
+        } else {
+            return false;
+        }
     }
 
     VkDescriptorSetLayoutBinding s3[VULKEND_MAX_COLOR_RTS] = {};
@@ -1266,7 +1417,129 @@ bool VulkanRuntime::init_graphics_descriptors() {
     if (vk_.create_pipeline_layout(device_, &pl_ci, nullptr, &graphics_layout_) != VK_SUCCESS) {
         return false;
     }
+
+    /* Phase 8E: Persistent descriptor pool for zero-allocation steady-state Set 1/2/3 binding */
+    VkDescriptorPoolSize psizes[4] = {};
+    psizes[0] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16u * kMaxSrtSsboBindings};
+    psizes[1] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512u * VULKEND_MAX_GFX_TEXTURES};
+    psizes[2] = {VK_DESCRIPTOR_TYPE_SAMPLER, 512u * VULKEND_MAX_GFX_SAMPLERS};
+    psizes[3] = {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 512u * VULKEND_MAX_COLOR_RTS};
+    VkDescriptorPoolCreateInfo p_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    p_ci.flags = has_bindless_ ? static_cast<VkDescriptorPoolCreateFlags>(VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT) : 0u;
+    p_ci.maxSets = 1024u;
+    p_ci.poolSizeCount = 4u;
+    p_ci.pPoolSizes = psizes;
+    if (vk_.create_desc_pool(device_, &p_ci, nullptr, &persistent_desc_pool_) == VK_SUCCESS) {
+        VkDescriptorSetAllocateInfo s1_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        s1_ai.descriptorPool = persistent_desc_pool_;
+        s1_ai.descriptorSetCount = 1u;
+        s1_ai.pSetLayouts = &set1_layout_;
+        (void)vk_.alloc_desc_sets(device_, &s1_ai, &persistent_set1_);
+    }
     return true;
+}
+
+void VulkanRuntime::reset_persistent_desc_caches_locked() {
+    cached_gfx_set2_.clear();
+    cached_gfx_set3_.clear();
+    persistent_set1_ = VK_NULL_HANDLE;
+    if (persistent_desc_pool_ != VK_NULL_HANDLE && vk_.reset_desc_pool) {
+        vk_.reset_desc_pool(device_, persistent_desc_pool_, 0);
+        VkDescriptorSetAllocateInfo s1_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        s1_ai.descriptorPool = persistent_desc_pool_;
+        s1_ai.descriptorSetCount = 1u;
+        s1_ai.pSetLayouts = &set1_layout_;
+        (void)vk_.alloc_desc_sets(device_, &s1_ai, &persistent_set1_);
+    }
+}
+
+VkDescriptorSet VulkanRuntime::acquire_persistent_gfx_set2_locked(
+    const VkImageView views[VULKEND_MAX_GFX_TEXTURES],
+    const VkSampler samplers[VULKEND_MAX_GFX_SAMPLERS],
+    vulkend_stats_t *stats) {
+    if (persistent_desc_pool_ == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    uint64_t h = fnv1a_bytes_64(views, sizeof(VkImageView) * VULKEND_MAX_GFX_TEXTURES);
+    h ^= fnv1a_bytes_64(samplers, sizeof(VkSampler) * VULKEND_MAX_GFX_SAMPLERS) * 0x9e3779b97f4a7c15ULL;
+    auto it = cached_gfx_set2_.find(h);
+    if (it != cached_gfx_set2_.end()) {
+        if (stats) stats->bindless_tex_hits++;
+        prof_totals_.bindless_tex_hits++;
+        return it->second;
+    }
+    if (cached_gfx_set2_.size() >= 480u) {
+        return VK_NULL_HANDLE;
+    }
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = persistent_desc_pool_;
+    ai.descriptorSetCount = 1u;
+    ai.pSetLayouts = &gfx_set2_layout_;
+    if (vk_.alloc_desc_sets(device_, &ai, &ds) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    if (stats) stats->desc_set_allocs++;
+    prof_totals_.desc_set_allocs++;
+    VkDescriptorImageInfo s2_imgs[VULKEND_MAX_GFX_TEXTURES] = {};
+    for (uint32_t i = 0; i < VULKEND_MAX_GFX_TEXTURES; ++i) {
+        s2_imgs[i].imageView = views[i];
+        s2_imgs[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    VkDescriptorImageInfo s2_samps[VULKEND_MAX_GFX_SAMPLERS] = {};
+    for (uint32_t i = 0; i < VULKEND_MAX_GFX_SAMPLERS; ++i) {
+        s2_samps[i].sampler = samplers[i];
+    }
+    VkWriteDescriptorSet w[2] = {};
+    w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].dstSet = ds;
+    w[0].dstBinding = 0;
+    w[0].descriptorCount = VULKEND_MAX_GFX_TEXTURES;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    w[0].pImageInfo = s2_imgs;
+    w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[1].dstSet = ds;
+    w[1].dstBinding = 1;
+    w[1].descriptorCount = VULKEND_MAX_GFX_SAMPLERS;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    w[1].pImageInfo = s2_samps;
+    vk_.update_desc_sets(device_, 2, w, 0, nullptr);
+    cached_gfx_set2_[h] = ds;
+    return ds;
+}
+
+VkDescriptorSet VulkanRuntime::acquire_persistent_gfx_set3_locked(
+    const VkDescriptorImageInfo inputs[VULKEND_MAX_COLOR_RTS],
+    vulkend_stats_t *stats) {
+    if (persistent_desc_pool_ == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    uint64_t h = fnv1a_bytes_64(inputs, sizeof(VkDescriptorImageInfo) * VULKEND_MAX_COLOR_RTS);
+    auto it = cached_gfx_set3_.find(h);
+    if (it != cached_gfx_set3_.end()) {
+        return it->second;
+    }
+    if (cached_gfx_set3_.size() >= 480u) {
+        return VK_NULL_HANDLE;
+    }
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = persistent_desc_pool_;
+    ai.descriptorSetCount = 1u;
+    ai.pSetLayouts = &gfx_set3_layout_;
+    if (vk_.alloc_desc_sets(device_, &ai, &ds) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    if (stats) stats->desc_set_allocs++;
+    prof_totals_.desc_set_allocs++;
+    VkWriteDescriptorSet w[VULKEND_MAX_COLOR_RTS] = {};
+    for (uint32_t i = 0; i < VULKEND_MAX_COLOR_RTS; ++i) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = ds;
+        w[i].dstBinding = 10u + i;
+        w[i].descriptorCount = 1;
+        w[i].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        w[i].pImageInfo = &inputs[i];
+    }
+    vk_.update_desc_sets(device_, VULKEND_MAX_COLOR_RTS, w, 0, nullptr);
+    cached_gfx_set3_[h] = ds;
+    return ds;
 }
 
 void VulkanRuntime::init_env_config() {
@@ -1325,6 +1598,10 @@ void VulkanRuntime::init_env_config() {
     env_.force_tex_bda_rw = env_bool("VULKEND_FORCE_TEX_BDA_RW", false);
     env_.force_indirect_bda_rw = env_bool("VULKEND_FORCE_INDIRECT_BDA_RW", false);
     env_.allow_nterp_fallback = env_bool("PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK", false);
+    env_.eds_enabled = env_bool("VULKEND_EDS", true);
+    env_.push_desc_enabled = env_bool("VULKEND_PUSH_DESC", true);
+    env_.bindless_enabled = env_bool("VULKEND_BINDLESS", true);
+    env_.async_prelift = env_bool("VULKEND_ASYNC_PRELIFT", true);
 }
 
 std::string VulkanRuntime::pipeline_cache_file_path() const {
@@ -1429,7 +1706,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "resident_rt_hits=%llu resident_ds_hits=%llu resident_tex_hits=%llu "
                      "static_buf_hits=%llu uma_vb_ib_hits=%llu bo_gen_hits=%llu ww_hits=%llu "
                      "sampler_hits=%llu sampler_misses=%llu d2h_skipped=%llu uma_zc_pages=%llu "
-                     "dmabuf_exports=%llu gpu_tile_ops=%llu demand_d2h_faults=%llu sync_async=%llu wait_all_slots=%llu\n",
+                     "dmabuf_exports=%llu gpu_tile_ops=%llu demand_d2h_faults=%llu sync_async=%llu wait_all_slots=%llu desc_allocs=%llu push_desc=%llu bindless_tex=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -1464,7 +1741,10 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.gpu_tile_dispatches),
                      static_cast<unsigned long long>(prof_totals_.demand_d2h_faults),
                      static_cast<unsigned long long>(prof_totals_.sync_async_submits),
-                     static_cast<unsigned long long>(prof_totals_.wait_all_slots_calls));
+                     static_cast<unsigned long long>(prof_totals_.wait_all_slots_calls),
+                     static_cast<unsigned long long>(prof_totals_.desc_set_allocs),
+                     static_cast<unsigned long long>(prof_totals_.push_desc_hits),
+                     static_cast<unsigned long long>(prof_totals_.bindless_tex_hits));
         std::fflush(stderr);
     }
 }
@@ -1681,6 +1961,13 @@ void VulkanRuntime::destroy() {
         }
     }
     desc_pool_ = VK_NULL_HANDLE;
+    cached_gfx_set2_.clear();
+    cached_gfx_set3_.clear();
+    persistent_set1_ = VK_NULL_HANDLE;
+    if (persistent_desc_pool_ != VK_NULL_HANDLE && vk_.destroy_desc_pool) {
+        vk_.destroy_desc_pool(device_, persistent_desc_pool_, nullptr);
+        persistent_desc_pool_ = VK_NULL_HANDLE;
+    }
     if (graphics_layout_ != VK_NULL_HANDLE) vk_.destroy_pipeline_layout(device_, graphics_layout_, nullptr);
     if (gfx_set3_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, gfx_set3_layout_, nullptr);
     if (gfx_set2_layout_ != VK_NULL_HANDLE) vk_.destroy_desc_set_layout(device_, gfx_set2_layout_, nullptr);
@@ -2124,6 +2411,7 @@ void VulkanRuntime::close_active_render_pass_locked(VkCommandBuffer cmd) {
 }
 
 bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces, bool wait_gpu) {
+    if (mem_) vulkend_mem_invalidate_bo_gen_tlb(mem_);
     if (batch_.cmd == VK_NULL_HANDLE) return true;
 
     VkCommandBuffer cmd = batch_.cmd;
@@ -2453,6 +2741,22 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                 it->second.dirty_on_gpu = false;
                 if (src) {
                     it->second.last_guest_hash = fnv1a_bytes_64(src, tight_bytes);
+                }
+                /* Keep raw strided guest hash in sync so RT->Texture hits ResidentSurfaceCache
+                 * even after a full D2H flush (fixes 0% hit rate on AIO/DXVK multi-pass RTs). */
+                const auto sbf = static_cast<vulkend_block_format_t>(swb.key.block_format);
+                if (sbf != VULKEND_BLOCK_AFBC && sbf != VULKEND_BLOCK_AFBC_TILED) {
+                    const size_t raw_bytes =
+                        (sbf == VULKEND_BLOCK_TILED_U_INTERLEAVED)
+                            ? (static_cast<size_t>((swb.key.width + 15u) / 16u) *
+                               ((swb.key.height + 15u) / 16u) * 256u * swb.bpp)
+                            : (static_cast<size_t>(swb.row_stride ? swb.row_stride : (swb.key.width * swb.bpp)) *
+                               swb.key.height);
+                    void *hp = nullptr;
+                    if (raw_bytes > 0u &&
+                        vulkend_mem_lookup_host_range(mem_, swb.key.as_nr, swb.key.guest_va, raw_bytes, &hp) && hp) {
+                        it->second.last_raw_guest_hash = fnv1a_bytes_64(hp, raw_bytes);
+                    }
                 }
             }
         }

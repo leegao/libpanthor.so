@@ -7,7 +7,9 @@
 #include "vulkend/vulkend_mem.h"
 #include "vulkend/vulkend_format_tile.h"
 #include "valhall_to_spirv_vulkend.h"
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include "valhall_exec.h"
 
 #include <atomic>
@@ -453,12 +455,24 @@ static size_t scan_shader_bytes(struct vulkend_mem *mem, uint64_t shader_va,
 }
 
 extern "C" uint64_t panthor_emu_get_bo_write_gen(void) __attribute__((weak));
+extern "C" bool panthor_emu_lookup_bo_gen(uint64_t gpu_va, size_t len,
+                                          uint64_t *out_gen, bool *out_no_mmap) __attribute__((weak));
+extern "C" bool kbase_emu_lookup_bo_gen(uint64_t gpu_va, size_t len,
+                                        uint64_t *out_gen, bool *out_no_mmap) __attribute__((weak));
 
-static bool csf_lookup_bo_gen(void * /*ctx*/, uint32_t /*as_nr*/, uint64_t /*gpu_va*/,
-                              size_t /*len*/, uint64_t *out_gen, bool *out_no_mmap) {
-    if (!out_gen || !panthor_emu_get_bo_write_gen) return false;
+static bool csf_lookup_bo_gen(void * /*ctx*/, uint32_t /*as_nr*/, uint64_t gpu_va,
+                              size_t len, uint64_t *out_gen, bool *out_no_mmap) {
+    if (!out_gen || len == 0u) return false;
+    if (panthor_emu_lookup_bo_gen &&
+        panthor_emu_lookup_bo_gen(gpu_va, len, out_gen, out_no_mmap)) {
+        return (*out_gen != 0u);
+    }
+    if (kbase_emu_lookup_bo_gen &&
+        kbase_emu_lookup_bo_gen(gpu_va, len, out_gen, out_no_mmap)) {
+        return (*out_gen != 0u);
+    }
+    if (!panthor_emu_get_bo_write_gen) return false;
     *out_gen = panthor_emu_get_bo_write_gen();
-    /* Conservative default until per-BO NO_MMAP flag is plumbed from panthor_gem_object. */
     if (out_no_mmap) *out_no_mmap = false;
     return (*out_gen != 0u);
 }
@@ -611,9 +625,140 @@ static bool restore_rt_snapshot_regions(struct vulkend_mem *mem,
     return true;
 }
 
+static bool is_vulkend_async_submit_thread_env() {
+    const char *env = std::getenv("VULKEND_ASYNC_SUBMIT_THREAD");
+    if (env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+        return false;
+    }
+    return is_vulkend_async_batch_env() && !is_vulkend_lockstep_env();
+}
+
 struct LazyVulkendRouter {
     std::mutex mu;
     struct vulkend_device *dev = nullptr;
+    /* Phase 8C: Decoupled 2-thread SPSC CSF-decode -> vulkend-submit pipeline */
+    static constexpr uint32_t kSubmitRingCap = 64u;
+    struct SubmitWorkItem {
+        struct csffw_emu_state st_copy{};
+        nterp::PreparedVulkendGfxPass prep{};
+    };
+    SubmitWorkItem submit_ring_[kSubmitRingCap];
+    std::atomic<uint32_t> ring_head_{0u};
+    std::atomic<uint32_t> ring_tail_{0u};
+    std::atomic<bool> worker_active_{false};
+    std::atomic<bool> worker_stop_{false};
+    std::atomic<bool> worker_busy_{false};
+    std::atomic<bool> dev_ready_{false};
+    std::atomic<uint64_t> async_submits_enqueued_{0u};
+    std::atomic<uint64_t> async_submits_completed_{0u};
+    std::mutex ring_cv_mu_;
+    std::condition_variable ring_not_empty_cv_;
+    std::condition_variable ring_not_full_cv_;
+    std::condition_variable ring_idle_cv_;
+    std::thread submit_worker_;
+    std::mutex hash_mu_;
+    std::unordered_set<uint64_t> verified_translatable_gfx_hashes_;
+
+    ~LazyVulkendRouter() {
+        stop_submit_worker();
+    }
+
+    static struct csffw_emu_state snapshot_st(const struct csffw_emu_state *st) {
+        struct csffw_emu_state out{};
+        if (!st) return out;
+        out.lookup_page_fn = st->lookup_page_fn;
+        out.lookup_page_user = st->lookup_page_user;
+        out.translate_va_fn = st->translate_va_fn;
+        out.translate_va_user = st->translate_va_user;
+        out.inject_mmu_fault_fn = st->inject_mmu_fault_fn;
+        out.inject_mmu_fault_user = st->inject_mmu_fault_user;
+        return out;
+    }
+
+    void ensure_submit_worker_started() {
+        if (worker_active_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(ring_cv_mu_);
+        if (worker_active_.load(std::memory_order_relaxed)) return;
+        worker_stop_.store(false, std::memory_order_release);
+        submit_worker_ = std::thread([this]() { submit_worker_loop(); });
+        worker_active_.store(true, std::memory_order_release);
+    }
+
+    void stop_submit_worker() {
+        if (!worker_active_.load(std::memory_order_acquire)) return;
+        drain_submit_worker();
+        {
+            std::lock_guard<std::mutex> lk(ring_cv_mu_);
+            worker_stop_.store(true, std::memory_order_release);
+        }
+        ring_not_empty_cv_.notify_one();
+        if (submit_worker_.joinable()) {
+            submit_worker_.join();
+        }
+        worker_active_.store(false, std::memory_order_release);
+    }
+
+    void drain_submit_worker() {
+        if (!worker_active_.load(std::memory_order_acquire)) return;
+        std::unique_lock<std::mutex> lk(ring_cv_mu_);
+        ring_idle_cv_.wait(lk, [this]() {
+            return ring_head_.load(std::memory_order_acquire) ==
+                       ring_tail_.load(std::memory_order_acquire) &&
+                   !worker_busy_.load(std::memory_order_acquire);
+        });
+    }
+
+    void submit_worker_loop() {
+        for (;;) {
+            uint32_t head = ring_head_.load(std::memory_order_relaxed);
+            uint32_t tail = ring_tail_.load(std::memory_order_acquire);
+            if (head == tail) {
+                std::unique_lock<std::mutex> lk(ring_cv_mu_);
+                worker_busy_.store(false, std::memory_order_release);
+                ring_idle_cv_.notify_all();
+                ring_not_empty_cv_.wait(lk, [this]() {
+                    return worker_stop_.load(std::memory_order_acquire) ||
+                           ring_head_.load(std::memory_order_relaxed) !=
+                               ring_tail_.load(std::memory_order_acquire);
+                });
+                if (worker_stop_.load(std::memory_order_acquire) &&
+                    ring_head_.load(std::memory_order_relaxed) ==
+                        ring_tail_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                worker_busy_.store(true, std::memory_order_release);
+                continue;
+            }
+            worker_busy_.store(true, std::memory_order_release);
+            SubmitWorkItem item = std::move(submit_ring_[head % kSubmitRingCap]);
+            ring_head_.store(head + 1u, std::memory_order_release);
+            ring_not_full_cv_.notify_one();
+            (void)exec_graphics_sync(&item.st_copy, item.prep);
+            async_submits_completed_.fetch_add(1u, std::memory_order_release);
+        }
+    }
+
+    bool enqueue_graphics_async(const struct csffw_emu_state *st,
+                                nterp::PreparedVulkendGfxPass &prep) {
+        ensure_submit_worker_started();
+        uint32_t tail = ring_tail_.load(std::memory_order_relaxed);
+        uint32_t head = ring_head_.load(std::memory_order_acquire);
+        if (tail - head >= kSubmitRingCap) {
+            std::unique_lock<std::mutex> lk(ring_cv_mu_);
+            ring_not_full_cv_.wait(lk, [this, tail]() {
+                return (tail - ring_head_.load(std::memory_order_acquire)) < kSubmitRingCap;
+            });
+        }
+        submit_ring_[tail % kSubmitRingCap].st_copy = snapshot_st(st);
+        submit_ring_[tail % kSubmitRingCap].prep = std::move(prep);
+        ring_tail_.store(tail + 1u, std::memory_order_release);
+        async_submits_enqueued_.fetch_add(1u, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(ring_cv_mu_);
+            ring_not_empty_cv_.notify_one();
+        }
+        return true;
+    }
     bool init_failed = false;
     bool dev_lockstep_mode = false;
     uint64_t synced_tlb_gen = 0;
@@ -664,11 +809,12 @@ struct LazyVulkendRouter {
             vulkend_shader_provider_ops_t nterp_ops = nterp::nterp_make_vulkend_provider_ops();
             vulkend_register_shader_provider(dev, &nterp_ops, &lockstep_adapter, 50);
         }
+        dev_ready_.store(true, std::memory_order_release);
         return true;
     }
 
-    int try_run_graphics(const struct csffw_emu_state *st,
-                         const nterp::PreparedVulkendGfxPass &prep) {
+    int exec_graphics_sync(const struct csffw_emu_state *st,
+                           const nterp::PreparedVulkendGfxPass &prep) {
         std::lock_guard<std::mutex> lk(mu);
         if (!ensure_device_locked()) return -1;
         struct vulkend_device *gdev = dev;
@@ -714,11 +860,45 @@ struct LazyVulkendRouter {
                 }
             }
         }
+        if (rc == 0) {
+            std::lock_guard<std::mutex> hlk(hash_mu_);
+            if (verified_translatable_gfx_hashes_.size() > 4096u) {
+                verified_translatable_gfx_hashes_.clear();
+            }
+            for (const auto &p : prep.passes) {
+                uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
+                if (key != 0) verified_translatable_gfx_hashes_.insert(key);
+            }
+        }
         if (rc == 0 && is_vulkend_lockstep_env()) {
             (void)vulkend_flush_pending(gdev);
         }
         mctx.st = nullptr;
         return rc;
+    }
+
+    int try_run_graphics(const struct csffw_emu_state *st,
+                         nterp::PreparedVulkendGfxPass &prep) {
+        if (prep.passes.empty()) return -1;
+        if (dev_ready_.load(std::memory_order_acquire) && is_vulkend_async_submit_thread_env()) {
+            bool all_verified = true;
+            {
+                std::lock_guard<std::mutex> hlk(hash_mu_);
+                for (const auto &p : prep.passes) {
+                    uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
+                    if (key == 0 || !verified_translatable_gfx_hashes_.count(key)) {
+                        all_verified = false;
+                        break;
+                    }
+                }
+            }
+            if (all_verified) {
+                enqueue_graphics_async(st, prep);
+                return 0;
+            }
+        }
+        drain_submit_worker();
+        return exec_graphics_sync(st, prep);
     }
 
     int try_run_compute(const struct csffw_emu_state *st,
@@ -728,6 +908,7 @@ struct LazyVulkendRouter {
                         uint64_t spd_va, uint64_t tsd_va,
                         uint64_t fau_va, uint32_t fau_words,
                         uint64_t srt_va, uint32_t srt_count) {
+        drain_submit_worker();
         std::lock_guard<std::mutex> lk(mu);
         const int dbg = g_debug_log.load(std::memory_order_relaxed);
         if (spd_va == 0) {
@@ -781,6 +962,7 @@ struct LazyVulkendRouter {
 
     void flush_pending(const struct csffw_emu_state *st,
                        vulkend_flush_mode_t mode = VULKEND_FLUSH_FULL_D2H) {
+        drain_submit_worker();
         std::lock_guard<std::mutex> lk(mu);
         if (!dev) return;
         const struct csffw_emu_state *prev_st = mctx.st;
@@ -800,6 +982,7 @@ struct LazyVulkendRouter {
 
     int export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd, int *out_sync_fd,
                           uint64_t *out_modifier, uint32_t *out_stride) {
+        drain_submit_worker();
         std::lock_guard<std::mutex> lk(mu);
         if (!dev) return -1;
         return vulkend_export_surface_dmabuf_sync(dev, 0u, guest_va, out_dmabuf_fd,
@@ -915,11 +1098,12 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                         if (prepared && gfx_lockstep) {
                             snapped = collect_rt_snapshot_regions(gfx_mem, prep, &initial_snaps);
                         }
+                        const size_t n_prep_passes = prep.passes.size();
                         int vk_rc = prepared ? g_vulkend_router.try_run_graphics(st, prep) : -1;
                         if (dbg_g > 0) {
                             std::fprintf(stderr, "[nterp_csf_bridge] VULKEND_GFX_ROUTE fbd=0x%llx draws=%zu prepared=%d rc=%d\n",
                                          static_cast<unsigned long long>(fbd_va),
-                                         prep.passes.size(), prepared ? 1 : 0, vk_rc);
+                                         n_prep_passes, prepared ? 1 : 0, vk_rc);
                         }
                         if (vk_rc == 0) {
                             if (gfx_lockstep && snapped && !initial_snaps.empty()) {

@@ -230,7 +230,129 @@ void ShaderCache::init(const VkDispatch *vk, VkDevice dev, VkPipelineCache pipe_
     max_entries_ = max_entries ? max_entries : 4096u;
 }
 
+void ShaderCache::start_prelift_workers_locked() {
+    if (prelift_started_ || prelift_stop_) return;
+    const char *e = std::getenv("VULKEND_ASYNC_PRELIFT");
+    if (e && e[0] == '0') return;
+    prelift_started_ = true;
+    constexpr size_t kNumWorkers = 2u;
+    prelift_threads_.reserve(kNumWorkers);
+    for (size_t i = 0; i < kNumWorkers; ++i) {
+        prelift_threads_.emplace_back(&ShaderCache::prelift_worker_loop, this);
+    }
+}
+
+void ShaderCache::stop_prelift_workers() {
+    {
+        std::lock_guard<std::mutex> plk(prelift_mu_);
+        prelift_stop_ = true;
+        prelift_q_.clear();
+    }
+    prelift_cv_.notify_all();
+    for (auto &t : prelift_threads_) {
+        if (t.joinable()) t.join();
+    }
+    prelift_threads_.clear();
+    {
+        std::lock_guard<std::mutex> plk(prelift_mu_);
+        prelifted_spirv_.clear();
+        prelift_started_ = false;
+        prelift_stop_ = false;
+    }
+}
+
+void ShaderCache::prelift_worker_loop() {
+    for (;;) {
+        PreliftJob job{};
+        {
+            std::unique_lock<std::mutex> plk(prelift_mu_);
+            prelift_cv_.wait(plk, [this]() { return prelift_stop_ || !prelift_q_.empty(); });
+            if (prelift_stop_ && prelift_q_.empty()) return;
+            job = std::move(prelift_q_.front());
+            prelift_q_.pop_front();
+        }
+        job.req.code = job.code_copy.empty() ? nullptr : job.code_copy.data();
+        job.req.code_bytes = job.code_copy.size();
+        job.req.secondary_code = job.sec_copy.empty() ? nullptr : job.sec_copy.data();
+        job.req.secondary_bytes = job.sec_copy.size();
+
+        std::vector<uint32_t> disk_words;
+        vulkend_spirv_output_t disk_meta{};
+        if (try_load_spv_from_disk(&job.req, job.sec_hash, job.disk_req_hash,
+                                   &disk_words, &disk_meta)) {
+            std::lock_guard<std::mutex> plk(prelift_mu_);
+            if (prelifted_spirv_.size() < 512u) {
+                PreliftedSpirv entry{};
+                entry.words = std::move(disk_words);
+                entry.meta = disk_meta;
+                entry.meta.words = nullptr;
+                prelifted_spirv_[job.disk_req_hash] = std::move(entry);
+            }
+            continue;
+        }
+
+        std::vector<RegisteredProvider> prov_snap;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            prov_snap = providers_;
+        }
+        for (const auto &prov : prov_snap) {
+            if (!prov.ops.translate_to_spirv) continue;
+            vulkend_spirv_output_t tmp{};
+            int rc = prov.ops.translate_to_spirv(prov.ctx, &job.req, &tmp);
+            if (rc == 0 && tmp.status == VULKEND_TRANSLATE_OK && tmp.words && tmp.word_count > 0) {
+                save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, tmp);
+                PreliftedSpirv entry{};
+                entry.words.assign(tmp.words, tmp.words + tmp.word_count);
+                entry.meta = tmp;
+                entry.meta.words = nullptr;
+                if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
+                std::lock_guard<std::mutex> plk(prelift_mu_);
+                if (prelifted_spirv_.size() >= 512u) prelifted_spirv_.clear();
+                prelifted_spirv_[job.disk_req_hash] = std::move(entry);
+                break;
+            }
+            if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
+        }
+    }
+}
+
+bool ShaderCache::prelift_async(const vulkend_shader_request_t *req) {
+    if (!req || !req->code || req->code_bytes == 0u || req->code_hash == 0u) return false;
+    std::string prov_name;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (providers_.empty()) return false;
+        if (providers_[0].ops.name) prov_name = providers_[0].ops.name;
+    }
+    const bool has_sec = (req->secondary_code != nullptr && req->secondary_bytes > 0u);
+    const uint64_t sec_hash = has_sec ? vulkend_hash_code(req->secondary_code, req->secondary_bytes) : 0u;
+    const uint64_t disk_req_hash = hash_shader_request(req, sec_hash, prov_name.c_str());
+
+    std::lock_guard<std::mutex> plk(prelift_mu_);
+    if (prelift_stop_) return false;
+    if (prelifted_spirv_.count(disk_req_hash)) return true;
+    if (prelift_q_.size() >= 128u) return false;
+    start_prelift_workers_locked();
+    if (!prelift_started_) return false;
+
+    PreliftJob job{};
+    job.req = *req;
+    job.code_copy.assign(req->code, req->code + req->code_bytes);
+    if (has_sec) {
+        job.sec_copy.assign(req->secondary_code, req->secondary_code + req->secondary_bytes);
+    }
+    job.req.code = nullptr;
+    job.req.secondary_code = nullptr;
+    job.sec_hash = sec_hash;
+    job.disk_req_hash = disk_req_hash;
+    prelift_q_.push_back(std::move(job));
+    prelift_cv_.notify_one();
+    return true;
+}
+
 void ShaderCache::destroy() {
+    stop_prelift_workers();
     std::lock_guard<std::mutex> lock(mu_);
     if (vk_ && dev_ != VK_NULL_HANDLE) {
         for (auto &kv : psos_) {
@@ -336,8 +458,21 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
         }
         const char *prov_name = (!providers_.empty() && providers_[0].ops.name) ? providers_[0].ops.name : "";
         const uint64_t disk_req_hash = hash_shader_request(req, sec_hash, prov_name);
-        const bool disk_hit = try_load_spv_from_disk(req, sec_hash, disk_req_hash,
-                                                     &local_spirv, &spirv_out);
+        bool prelift_hit = false;
+        {
+            std::lock_guard<std::mutex> plk(prelift_mu_);
+            auto pit = prelifted_spirv_.find(disk_req_hash);
+            if (pit != prelifted_spirv_.end() && !pit->second.words.empty()) {
+                local_spirv = pit->second.words;
+                spirv_out = pit->second.meta;
+                spirv_out.words = local_spirv.data();
+                spirv_out.word_count = local_spirv.size();
+                prelift_hit = true;
+                async_prelift_hits_.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        const bool disk_hit = prelift_hit || try_load_spv_from_disk(req, sec_hash, disk_req_hash,
+                                                                    &local_spirv, &spirv_out);
         if (!disk_hit) for (const auto &prov : providers_) {
             if (!prov.ops.translate_to_spirv) continue;
             vulkend_spirv_output_t tmp{};

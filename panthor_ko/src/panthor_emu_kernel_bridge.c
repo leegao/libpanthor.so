@@ -81,14 +81,152 @@ struct emu_state {
 
 static pthread_mutex_t g_mmaps_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Phase 6D: Monotonic BO CPU-write generation counter bumped on BO_SYNC,
- * VM_BIND, and GEM BO mmap so vulkend can validate NO_MMAP / sync-guarded
- * resident surfaces in O(1) without hashing guest memory. */
+/* Phase 6D + 8D: Per-BO CPU-write generation tracking (with global fallback)
+ * bumped on BO_SYNC, VM_BIND, and GEM BO mmap so vulkend validates NO_MMAP /
+ * sync-guarded resident surfaces in O(1) without cross-BO false invalidation. */
 static _Atomic uint64_t g_panthor_bo_write_gen = 1;
+
+#define PANTHOR_BO_GEN_SLOTS 1024
+struct panthor_bo_gen_entry {
+	bool in_use;
+	uint32_t handle;
+	uint64_t va_start;
+	uint64_t va_end;
+	uint64_t write_gen;
+	bool no_mmap;
+};
+static pthread_mutex_t g_bo_gen_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct panthor_bo_gen_entry g_bo_gen_slots[PANTHOR_BO_GEN_SLOTS];
+
+static void panthor_bo_gen_register_create(uint32_t handle, bool no_mmap)
+{
+	if (handle == 0)
+		return;
+	pthread_mutex_lock(&g_bo_gen_lock);
+	int free_idx = -1;
+	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+		if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == handle) {
+			g_bo_gen_slots[i].no_mmap = no_mmap;
+			g_bo_gen_slots[i].write_gen++;
+			pthread_mutex_unlock(&g_bo_gen_lock);
+			return;
+		}
+		if (!g_bo_gen_slots[i].in_use && free_idx < 0)
+			free_idx = i;
+	}
+	if (free_idx >= 0) {
+		g_bo_gen_slots[free_idx].in_use = true;
+		g_bo_gen_slots[free_idx].handle = handle;
+		g_bo_gen_slots[free_idx].va_start = 0;
+		g_bo_gen_slots[free_idx].va_end = 0;
+		g_bo_gen_slots[free_idx].write_gen = 1;
+		g_bo_gen_slots[free_idx].no_mmap = no_mmap;
+	}
+	pthread_mutex_unlock(&g_bo_gen_lock);
+}
+
+static void panthor_bo_gen_on_vm_bind(const struct drm_panthor_vm_bind *vb)
+{
+	if (!vb || vb->ops.count == 0 || !vb->ops.array) {
+		__atomic_fetch_add(&g_panthor_bo_write_gen, 1, __ATOMIC_RELEASE);
+		return;
+	}
+	size_t stride = vb->ops.stride ? (size_t)vb->ops.stride : sizeof(struct drm_panthor_vm_bind_op);
+	const uint8_t *base = (const uint8_t *)(uintptr_t)vb->ops.array;
+	pthread_mutex_lock(&g_bo_gen_lock);
+	for (uint32_t k = 0; k < vb->ops.count; k++) {
+		const struct drm_panthor_vm_bind_op *op =
+			(const struct drm_panthor_vm_bind_op *)(base + (size_t)k * stride);
+		if (op->size == 0)
+			continue;
+		uint64_t va0 = op->va;
+		uint64_t va1 = op->va + op->size;
+		if (op->bo_handle != 0) {
+			int found = -1, free_idx = -1;
+			for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+				if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == op->bo_handle) {
+					found = i;
+					break;
+				}
+				if (!g_bo_gen_slots[i].in_use && free_idx < 0)
+					free_idx = i;
+			}
+			int idx = (found >= 0) ? found : free_idx;
+			if (idx >= 0) {
+				g_bo_gen_slots[idx].in_use = true;
+				g_bo_gen_slots[idx].handle = op->bo_handle;
+				g_bo_gen_slots[idx].va_start = va0;
+				g_bo_gen_slots[idx].va_end = va1;
+				g_bo_gen_slots[idx].write_gen++;
+			}
+		} else {
+			/* UNMAP: bump & clear overlapping entries */
+			for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+				if (!g_bo_gen_slots[i].in_use || g_bo_gen_slots[i].va_end == 0)
+					continue;
+				if (va0 < g_bo_gen_slots[i].va_end && va1 > g_bo_gen_slots[i].va_start) {
+					g_bo_gen_slots[i].write_gen++;
+					g_bo_gen_slots[i].va_start = 0;
+					g_bo_gen_slots[i].va_end = 0;
+				}
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_bo_gen_lock);
+}
+
+static void panthor_bo_gen_on_bo_sync(const struct drm_panthor_bo_sync *bs)
+{
+	if (!bs || bs->ops.count == 0 || !bs->ops.array) {
+		__atomic_fetch_add(&g_panthor_bo_write_gen, 1, __ATOMIC_RELEASE);
+		return;
+	}
+	size_t stride = bs->ops.stride ? (size_t)bs->ops.stride : sizeof(struct drm_panthor_bo_sync_op);
+	const uint8_t *base = (const uint8_t *)(uintptr_t)bs->ops.array;
+	pthread_mutex_lock(&g_bo_gen_lock);
+	for (uint32_t k = 0; k < bs->ops.count; k++) {
+		const struct drm_panthor_bo_sync_op *op =
+			(const struct drm_panthor_bo_sync_op *)(base + (size_t)k * stride);
+		for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+			if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == op->handle) {
+				g_bo_gen_slots[i].write_gen++;
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_bo_gen_lock);
+}
 
 uint64_t panthor_emu_get_bo_write_gen(void)
 {
 	return __atomic_load_n(&g_panthor_bo_write_gen, __ATOMIC_ACQUIRE);
+}
+
+bool panthor_emu_lookup_bo_gen(uint64_t gpu_va, size_t len, uint64_t *out_gen, bool *out_no_mmap)
+{
+	if (!out_gen || len == 0)
+		return false;
+	uint64_t va_end = gpu_va + (uint64_t)len;
+	pthread_mutex_lock(&g_bo_gen_lock);
+	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+		if (!g_bo_gen_slots[i].in_use || g_bo_gen_slots[i].va_end == 0)
+			continue;
+		if (gpu_va >= g_bo_gen_slots[i].va_start && va_end <= g_bo_gen_slots[i].va_end) {
+			uint64_t g = g_bo_gen_slots[i].write_gen;
+			bool nm = g_bo_gen_slots[i].no_mmap;
+			pthread_mutex_unlock(&g_bo_gen_lock);
+			if (!nm)
+				g ^= (__atomic_load_n(&g_panthor_bo_write_gen, __ATOMIC_ACQUIRE) << 32);
+			*out_gen = g ? g : 1ULL;
+			if (out_no_mmap) *out_no_mmap = nm;
+			return true;
+		}
+	}
+	pthread_mutex_unlock(&g_bo_gen_lock);
+	uint64_t fallback = __atomic_load_n(&g_panthor_bo_write_gen, __ATOMIC_ACQUIRE);
+	*out_gen = fallback;
+	if (out_no_mmap) *out_no_mmap = false;
+	return (fallback != 0);
 }
 static struct emu_state g_emu = {
 	.lock = PTHREAD_MUTEX_INITIALIZER,
@@ -935,13 +1073,13 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			case DRM_PANTHOR_VM_CREATE: g_emu.stats.vm_creates++; break;
 			case DRM_PANTHOR_VM_BIND:
 				if (nterp_csf_bridge_flush_pending) nterp_csf_bridge_flush_pending();
-				__atomic_fetch_add(&g_panthor_bo_write_gen, 1, __ATOMIC_RELEASE);
+				panthor_bo_gen_on_vm_bind((const struct drm_panthor_vm_bind *)arg);
 				g_emu.stats.vm_binds++;
 				ukshim_syncobj_mirror_push_all_local();
 				break;
 			case DRM_PANTHOR_BO_SYNC:
 				if (nterp_csf_bridge_flush_pending) nterp_csf_bridge_flush_pending();
-				__atomic_fetch_add(&g_panthor_bo_write_gen, 1, __ATOMIC_RELEASE);
+				panthor_bo_gen_on_bo_sync((const struct drm_panthor_bo_sync *)arg);
 				break;
 			case DRM_PANTHOR_BO_CREATE: g_emu.stats.bo_creates++; break;
 			case DRM_PANTHOR_TILER_HEAP_CREATE: g_emu.stats.tiler_heap_creates++; break;
@@ -953,6 +1091,12 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			drm_ioctl_t *fn = ddev->driver->ioctls[panthor_id].func;
 			pthread_mutex_unlock(&g_emu.lock);
 			ret = fn(ddev, arg, filp);
+			if (ret == 0 && panthor_id == DRM_PANTHOR_BO_CREATE && arg) {
+				const struct drm_panthor_bo_create *bc =
+					(const struct drm_panthor_bo_create *)arg;
+				panthor_bo_gen_register_create(bc->handle,
+					(bc->flags & DRM_PANTHOR_BO_NO_MMAP) != 0);
+			}
 			if (ret == 0 && panthor_id == DRM_PANTHOR_SET_USER_MMIO_OFFSET && arg) {
 				struct drm_panthor_set_user_mmio_offset *su =
 					(struct drm_panthor_set_user_mmio_offset *)arg;

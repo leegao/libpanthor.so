@@ -870,6 +870,7 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
         if (ve.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, ve.mem, nullptr);
         resident_surface_bytes_ -= ve.byte_size;
         resident_surfaces_.erase(victim);
+        reset_persistent_desc_caches_locked();
     }
 
     const bool is_ds = (key.aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u;
@@ -1301,6 +1302,7 @@ void VulkanRuntime::destroy_resident_surfaces_locked() {
     }
     resident_surfaces_.clear();
     resident_surface_bytes_ = 0;
+    reset_persistent_desc_caches_locked();
 }
 
 bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
@@ -1850,11 +1852,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     env_.bo_gen_tracking && tex_watch_bytes > 0u &&
                     vulkend_mem_lookup_bo_gen(mem_, pass->as_nr, td.guest_va, tex_watch_bytes,
                                               &tex_bo_gen, &tex_no_mmap);
+                const uint64_t tre_raw_h = tre ? (tre->last_raw_guest_hash ? tre->last_raw_guest_hash : tre->last_guest_hash) : 0u;
                 if (tre && !tre->dirty_on_gpu &&
-                    tre->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-                    tre->last_guest_hash != 0u) {
+                    tre->current_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                    tre_raw_h != 0u) {
                     if (tre->last_verified_batch_seq == batch_seq_) {
                         bound_tex_views[td.slot] = tre->view;
+                        if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                            resident_tex_barriers.push_back(tre);
+                        }
                         if (stats) stats->resident_tex_hits++;
                         prof_totals_.resident_tex_hits++;
                         continue;
@@ -1864,6 +1870,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         (tex_no_mmap || tre->bo_no_mmap)) {
                         tre->last_verified_batch_seq = batch_seq_;
                         bound_tex_views[td.slot] = tre->view;
+                        if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                            resident_tex_barriers.push_back(tre);
+                        }
                         if (stats) stats->resident_tex_hits++;
                         prof_totals_.resident_tex_hits++;
                         prof_totals_.bo_gen_hits++;
@@ -1874,6 +1883,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         write_watch_.is_clean(tre->watch_host_ptr, tre->watch_len, tre->watch_gen)) {
                         tre->last_verified_batch_seq = batch_seq_;
                         bound_tex_views[td.slot] = tre->view;
+                        if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                            resident_tex_barriers.push_back(tre);
+                        }
                         if (stats) stats->resident_tex_hits++;
                         prof_totals_.resident_tex_hits++;
                         prof_totals_.write_watch_hits++;
@@ -1988,9 +2000,12 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     }
                 }
                 if (tex_raw_hash != 0u && tre && !tre->dirty_on_gpu &&
-                    tre->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-                    tre->last_guest_hash != 0u &&
-                    tre->last_guest_hash == tex_raw_hash) {
+                    tre->current_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                    tre_raw_h != 0u &&
+                    tre_raw_h == tex_raw_hash) {
+                    if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                        resident_tex_barriers.push_back(tre);
+                    }
                     tre->last_verified_batch_seq = batch_seq_;
                     if (tex_has_bo_gen) { tre->bo_gen = tex_bo_gen; tre->bo_no_mmap = tex_no_mmap; }
                     if (env_.write_watch && is_simple_2d_tex && tex_watch_bytes >= 4096u) {
@@ -2164,6 +2179,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 cache_dst->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 cache_dst->dirty_on_gpu = false;
                 cache_dst->last_guest_hash = tex_raw_hash;
+                cache_dst->last_raw_guest_hash = tex_raw_hash;
                 cache_dst->last_verified_batch_seq = batch_seq_;
                 if (env_.bo_gen_tracking && is_simple_2d_tex) {
                     uint64_t bg = 0u; bool nm = false;
@@ -2649,9 +2665,41 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     cb_ci.pAttachments = cb_atts;
     std::memcpy(cb_ci.blendConstants, pass->blend_constants, sizeof(cb_ci.blendConstants));
 
-    VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    /* Phase 8B: Enable standard + EDS1/2/3 dynamic states to eliminate PSO permutation churn */
+    const bool use_eds1 = has_eds1_ && env_.eds_enabled;
+    const bool use_eds2 = has_eds2_ && env_.eds_enabled;
+    const bool use_eds3 = has_eds3_ && env_.eds_enabled && !has_input_attachments && (pass->rt_count > 0u);
+    VkDynamicState dyn_states[24] = {};
+    uint32_t dyn_count = 0;
+    dyn_states[dyn_count++] = VK_DYNAMIC_STATE_VIEWPORT;
+    dyn_states[dyn_count++] = VK_DYNAMIC_STATE_SCISSOR;
+    if (vk_.cmd_set_blend_constants) dyn_states[dyn_count++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+    if (vk_.cmd_set_stencil_compare_mask) dyn_states[dyn_count++] = VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK;
+    if (vk_.cmd_set_stencil_write_mask) dyn_states[dyn_count++] = VK_DYNAMIC_STATE_STENCIL_WRITE_MASK;
+    if (vk_.cmd_set_stencil_reference) dyn_states[dyn_count++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
+    if (use_eds1) {
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_CULL_MODE_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_FRONT_FACE_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_STENCIL_OP_EXT;
+    }
+    if (use_eds2) {
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT;
+    }
+    if (use_eds3) {
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
+        dyn_states[dyn_count++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
+    }
     VkPipelineDynamicStateCreateInfo dyn_ci{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dyn_ci.dynamicStateCount = 2;
+    dyn_ci.dynamicStateCount = dyn_count;
     dyn_ci.pDynamicStates = dyn_states;
 
     VkPipelineRenderingCreateInfo rend_ci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
@@ -2699,26 +2747,47 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     state_hash = fnv1a_mix(state_hash, vk_rt_fmts, pass->rt_count * sizeof(VkFormat));
     state_hash = fnv1a_mix(state_hash, &rend_ci.depthAttachmentFormat, sizeof(VkFormat));
     state_hash = fnv1a_mix(state_hash, &rend_ci.stencilAttachmentFormat, sizeof(VkFormat));
-    state_hash = fnv1a_mix(state_hash, &ia_ci.topology, sizeof(ia_ci.topology));
-    state_hash = fnv1a_mix(state_hash, &ia_ci.primitiveRestartEnable, sizeof(ia_ci.primitiveRestartEnable));
+    /* Phase 8B: Strip dynamic states from PSO key (keeping topology class per VUID-03420). */
+    if (use_eds1) {
+        uint32_t topo_class = 2u; /* TRIANGLE */
+        if (ia_ci.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) topo_class = 0u;
+        else if (ia_ci.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+                 ia_ci.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+                 ia_ci.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+                 ia_ci.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY) topo_class = 1u;
+        state_hash = fnv1a_mix(state_hash, &topo_class, sizeof(topo_class));
+    } else {
+        state_hash = fnv1a_mix(state_hash, &ia_ci.topology, sizeof(ia_ci.topology));
+    }
+    if (!use_eds2) {
+        state_hash = fnv1a_mix(state_hash, &ia_ci.primitiveRestartEnable, sizeof(ia_ci.primitiveRestartEnable));
+    }
     state_hash = fnv1a_mix(state_hash, &samples, sizeof(samples));
     state_hash = fnv1a_mix(state_hash, &effective_sample_mask, sizeof(effective_sample_mask));
     state_hash = fnv1a_mix(state_hash, &ms_ci.alphaToCoverageEnable, sizeof(ms_ci.alphaToCoverageEnable));
     state_hash = fnv1a_mix(state_hash, &rs_ci.depthClampEnable, sizeof(rs_ci.depthClampEnable));
     state_hash = fnv1a_mix(state_hash, &pass->ds.depth_clip_disable, sizeof(pass->ds.depth_clip_disable));
-    state_hash = fnv1a_mix(state_hash, &rs_ci.cullMode, sizeof(rs_ci.cullMode));
-    state_hash = fnv1a_mix(state_hash, &rs_ci.frontFace, sizeof(rs_ci.frontFace));
-    state_hash = fnv1a_mix(state_hash, &rs_ci.depthBiasEnable, sizeof(rs_ci.depthBiasEnable));
+    if (!use_eds1) {
+        state_hash = fnv1a_mix(state_hash, &rs_ci.cullMode, sizeof(rs_ci.cullMode));
+        state_hash = fnv1a_mix(state_hash, &rs_ci.frontFace, sizeof(rs_ci.frontFace));
+    }
+    if (!use_eds2) {
+        state_hash = fnv1a_mix(state_hash, &rs_ci.depthBiasEnable, sizeof(rs_ci.depthBiasEnable));
+    }
     state_hash = fnv1a_mix(state_hash, &rs_ci.depthBiasConstantFactor, sizeof(rs_ci.depthBiasConstantFactor));
     state_hash = fnv1a_mix(state_hash, &rs_ci.depthBiasSlopeFactor, sizeof(rs_ci.depthBiasSlopeFactor));
     state_hash = fnv1a_mix(state_hash, &rs_ci.depthBiasClamp, sizeof(rs_ci.depthBiasClamp));
-    state_hash = fnv1a_mix(state_hash, &ds_ci.depthTestEnable, sizeof(ds_ci.depthTestEnable));
-    state_hash = fnv1a_mix(state_hash, &ds_ci.depthWriteEnable, sizeof(ds_ci.depthWriteEnable));
-    state_hash = fnv1a_mix(state_hash, &ds_ci.depthCompareOp, sizeof(ds_ci.depthCompareOp));
-    state_hash = fnv1a_mix(state_hash, &ds_ci.stencilTestEnable, sizeof(ds_ci.stencilTestEnable));
-    state_hash = fnv1a_mix(state_hash, &ds_ci.front, sizeof(ds_ci.front));
-    state_hash = fnv1a_mix(state_hash, &ds_ci.back, sizeof(ds_ci.back));
-    state_hash = fnv1a_mix(state_hash, cb_atts, pass->rt_count * sizeof(VkPipelineColorBlendAttachmentState));
+    if (!use_eds1) {
+        state_hash = fnv1a_mix(state_hash, &ds_ci.depthTestEnable, sizeof(ds_ci.depthTestEnable));
+        state_hash = fnv1a_mix(state_hash, &ds_ci.depthWriteEnable, sizeof(ds_ci.depthWriteEnable));
+        state_hash = fnv1a_mix(state_hash, &ds_ci.depthCompareOp, sizeof(ds_ci.depthCompareOp));
+        state_hash = fnv1a_mix(state_hash, &ds_ci.stencilTestEnable, sizeof(ds_ci.stencilTestEnable));
+        state_hash = fnv1a_mix(state_hash, &ds_ci.front, sizeof(ds_ci.front));
+        state_hash = fnv1a_mix(state_hash, &ds_ci.back, sizeof(ds_ci.back));
+    }
+    if (!use_eds3) {
+        state_hash = fnv1a_mix(state_hash, cb_atts, pass->rt_count * sizeof(VkPipelineColorBlendAttachmentState));
+    }
     state_hash = fnv1a_mix(state_hash, blend_hashes, pass->rt_count * sizeof(uint64_t));
     if (!vk_vbinds.empty()) {
         state_hash = fnv1a_mix(state_hash, vk_vbinds.data(), vk_vbinds.size() * sizeof(VkVertexInputBindingDescription));
@@ -3416,19 +3485,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     } else {
         vk_.reset_desc_pool(device_, desc_pool_, 0);
     }
-    /* Allocate and update Set 0 (VS/FS FAU + Fault FB + BDA Radix), Set 2 (Textures + Samplers), and Set 3 (SubpassData Input Attachments). */
-    VkDescriptorSetLayout set_layouts[4] = {
-        gfx_set0_layout_, set1_layout_, gfx_set2_layout_, gfx_set3_layout_};
-    VkDescriptorSet sets[4] = {};
-    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ds_ai.descriptorPool = can_batch_gfx ? frame_slots_[active_slot_].desc_pool : desc_pool_;
-    ds_ai.descriptorSetCount = 4;
-    ds_ai.pSetLayouts = set_layouts;
-    if (vk_.alloc_desc_sets(device_, &ds_ai, sets) != VK_SUCCESS) {
-        cleanup();
-        return false;
-    }
-
+    /* Phase 8E: Zero-allocation steady-state descriptors via VK_KHR_push_descriptor (Set 0)
+     * + persistent Set 1/2/3 caches (0 vkAllocateDescriptorSets per steady-state draw). */
     const uint32_t s0_bindings[5] = {0u, 1u, 2u, 14u, 15u};
     VkDescriptorBufferInfo s0_bufs[5] = {
         {vs_fau_alloc.buffer, vs_fau_alloc.offset, vs_fau_bytes},
@@ -3437,14 +3495,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         {gfx_bda_radix.buffer, gfx_bda_radix.offset, kGfxBdaTableBytes},
         {fault_fb_alloc.buffer, fault_fb_alloc.offset, 64u},
     };
-    VkDescriptorImageInfo s2_imgs[VULKEND_MAX_GFX_TEXTURES] = {};
-    for (uint32_t i = 0; i < VULKEND_MAX_GFX_TEXTURES; ++i) {
-        s2_imgs[i].imageView = bound_tex_views[i];
-        s2_imgs[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    }
-    VkDescriptorImageInfo s2_samps[VULKEND_MAX_GFX_SAMPLERS] = {};
-    for (uint32_t i = 0; i < VULKEND_MAX_GFX_SAMPLERS; ++i) {
-        s2_samps[i].sampler = bound_samplers[i];
+    VkWriteDescriptorSet s0_writes[5] = {};
+    for (uint32_t i = 0; i < 5u; ++i) {
+        s0_writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        s0_writes[i].dstBinding = s0_bindings[i];
+        s0_writes[i].descriptorCount = 1;
+        s0_writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        s0_writes[i].pBufferInfo = &s0_bufs[i];
     }
 
     VkDescriptorImageInfo s3_inputs[VULKEND_MAX_COLOR_RTS] = {};
@@ -3454,39 +3511,102 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         s3_inputs[i].imageLayout = rt_att_layout;
     }
 
+    bool all_tex_persistent = true;
+    for (const auto &ti : tex_images) {
+        if (ti.view != VK_NULL_HANDLE) { all_tex_persistent = false; break; }
+    }
+    if (!samplers_to_destroy.empty()) all_tex_persistent = false;
+    bool all_rt_persistent = !is_msaa;
+    for (uint32_t i = 0; i < pass->rt_count && all_rt_persistent; ++i) {
+        if (!resident_rts[i]) all_rt_persistent = false;
+    }
+
+    VkDescriptorSet sets[4] = {};
+    VkDescriptorPool active_dp = can_batch_gfx ? frame_slots_[active_slot_].desc_pool : desc_pool_;
+    const bool use_push_set0 = has_push_desc_ && vk_.cmd_push_desc_set != nullptr;
+    if (persistent_set1_ != VK_NULL_HANDLE) sets[1] = persistent_set1_;
+    if (all_tex_persistent) {
+        sets[2] = acquire_persistent_gfx_set2_locked(bound_tex_views, bound_samplers, stats);
+    }
+    if (all_rt_persistent) {
+        sets[3] = acquire_persistent_gfx_set3_locked(s3_inputs, stats);
+    }
+
+    VkDescriptorSetLayout need_layouts[4] = {};
+    uint32_t need_idx[4] = {};
+    uint32_t need_cnt = 0;
+    if (!use_push_set0) { need_layouts[need_cnt] = gfx_set0_layout_; need_idx[need_cnt++] = 0u; }
+    if (sets[1] == VK_NULL_HANDLE) { need_layouts[need_cnt] = set1_layout_; need_idx[need_cnt++] = 1u; }
+    if (sets[2] == VK_NULL_HANDLE) { need_layouts[need_cnt] = gfx_set2_layout_; need_idx[need_cnt++] = 2u; }
+    if (sets[3] == VK_NULL_HANDLE) { need_layouts[need_cnt] = gfx_set3_layout_; need_idx[need_cnt++] = 3u; }
+    if (need_cnt > 0u) {
+        VkDescriptorSet tmp_sets[4] = {};
+        VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ds_ai.descriptorPool = active_dp;
+        ds_ai.descriptorSetCount = need_cnt;
+        ds_ai.pSetLayouts = need_layouts;
+        if (vk_.alloc_desc_sets(device_, &ds_ai, tmp_sets) != VK_SUCCESS) {
+            cleanup();
+            return false;
+        }
+        if (stats) stats->desc_set_allocs += need_cnt;
+        prof_totals_.desc_set_allocs += need_cnt;
+        for (uint32_t k = 0; k < need_cnt; ++k) sets[need_idx[k]] = tmp_sets[k];
+    }
+
+    VkDescriptorImageInfo s2_imgs[VULKEND_MAX_GFX_TEXTURES] = {};
+    VkDescriptorImageInfo s2_samps[VULKEND_MAX_GFX_SAMPLERS] = {};
     VkWriteDescriptorSet writes[7u + VULKEND_MAX_COLOR_RTS] = {};
-    for (uint32_t i = 0; i < 5u; ++i) {
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = sets[0];
-        writes[i].dstBinding = s0_bindings[i];
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[i].pBufferInfo = &s0_bufs[i];
+    uint32_t wcnt = 0;
+    if (!use_push_set0) {
+        for (uint32_t i = 0; i < 5u; ++i) {
+            writes[wcnt] = s0_writes[i];
+            writes[wcnt].dstSet = sets[0];
+            wcnt++;
+        }
     }
-    writes[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[5].dstSet = sets[2];
-    writes[5].dstBinding = 0;
-    writes[5].descriptorCount = VULKEND_MAX_GFX_TEXTURES;
-    writes[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    writes[5].pImageInfo = s2_imgs;
-
-    writes[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[6].dstSet = sets[2];
-    writes[6].dstBinding = 1;
-    writes[6].descriptorCount = VULKEND_MAX_GFX_SAMPLERS;
-    writes[6].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-    writes[6].pImageInfo = s2_samps;
-
-    for (uint32_t i = 0; i < VULKEND_MAX_COLOR_RTS; ++i) {
-        writes[7u + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[7u + i].dstSet = sets[3];
-        writes[7u + i].dstBinding = 10u + i;
-        writes[7u + i].descriptorCount = 1;
-        writes[7u + i].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-        writes[7u + i].pImageInfo = &s3_inputs[i];
+    bool need_w2 = false, need_w3 = false;
+    for (uint32_t k = 0; k < need_cnt; ++k) {
+        if (need_idx[k] == 2u) need_w2 = true;
+        if (need_idx[k] == 3u) need_w3 = true;
     }
-
-    vk_.update_desc_sets(device_, 7u + VULKEND_MAX_COLOR_RTS, writes, 0, nullptr);
+    if (need_w2) {
+        for (uint32_t i = 0; i < VULKEND_MAX_GFX_TEXTURES; ++i) {
+            s2_imgs[i].imageView = bound_tex_views[i];
+            s2_imgs[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+        for (uint32_t i = 0; i < VULKEND_MAX_GFX_SAMPLERS; ++i) {
+            s2_samps[i].sampler = bound_samplers[i];
+        }
+        writes[wcnt].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[wcnt].dstSet = sets[2];
+        writes[wcnt].dstBinding = 0;
+        writes[wcnt].descriptorCount = VULKEND_MAX_GFX_TEXTURES;
+        writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[wcnt].pImageInfo = s2_imgs;
+        wcnt++;
+        writes[wcnt].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[wcnt].dstSet = sets[2];
+        writes[wcnt].dstBinding = 1;
+        writes[wcnt].descriptorCount = VULKEND_MAX_GFX_SAMPLERS;
+        writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        writes[wcnt].pImageInfo = s2_samps;
+        wcnt++;
+    }
+    if (need_w3) {
+        for (uint32_t i = 0; i < VULKEND_MAX_COLOR_RTS; ++i) {
+            writes[wcnt].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[wcnt].dstSet = sets[3];
+            writes[wcnt].dstBinding = 10u + i;
+            writes[wcnt].descriptorCount = 1;
+            writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            writes[wcnt].pImageInfo = &s3_inputs[i];
+            wcnt++;
+        }
+    }
+    if (wcnt > 0u) {
+        vk_.update_desc_sets(device_, wcnt, writes, 0, nullptr);
+    }
 
     /* Allocate readback staging buffers for stored color attachments (skipped for batched resident RTs). */
     const uint32_t host_samples = static_cast<uint32_t>(samples);
@@ -3782,8 +3902,71 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
 
     vk_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pso.pipeline);
-    vk_.cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_layout_,
-                           0, 4, sets, 0, nullptr);
+    if (use_push_set0) {
+        vk_.cmd_push_desc_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_layout_,
+                              0, 5, s0_writes);
+        vk_.cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_layout_,
+                               1, 3, &sets[1], 0, nullptr);
+        if (stats) stats->push_desc_hits++;
+        prof_totals_.push_desc_hits++;
+    } else {
+        vk_.cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_layout_,
+                               0, 4, sets, 0, nullptr);
+    }
+    if (vk_.cmd_set_blend_constants) {
+        vk_.cmd_set_blend_constants(cmd, cb_ci.blendConstants);
+    }
+    if (vk_.cmd_set_stencil_compare_mask) {
+        vk_.cmd_set_stencil_compare_mask(cmd, VK_STENCIL_FACE_FRONT_BIT, ds_ci.front.compareMask);
+        vk_.cmd_set_stencil_compare_mask(cmd, VK_STENCIL_FACE_BACK_BIT, ds_ci.back.compareMask);
+    }
+    if (vk_.cmd_set_stencil_write_mask) {
+        vk_.cmd_set_stencil_write_mask(cmd, VK_STENCIL_FACE_FRONT_BIT, ds_ci.front.writeMask);
+        vk_.cmd_set_stencil_write_mask(cmd, VK_STENCIL_FACE_BACK_BIT, ds_ci.back.writeMask);
+    }
+    if (vk_.cmd_set_stencil_reference) {
+        vk_.cmd_set_stencil_reference(cmd, VK_STENCIL_FACE_FRONT_BIT, ds_ci.front.reference);
+        vk_.cmd_set_stencil_reference(cmd, VK_STENCIL_FACE_BACK_BIT, ds_ci.back.reference);
+    }
+    if (use_eds1) {
+        vk_.cmd_set_cull_mode(cmd, rs_ci.cullMode);
+        vk_.cmd_set_front_face(cmd, rs_ci.frontFace);
+        vk_.cmd_set_primitive_topology(cmd, ia_ci.topology);
+        vk_.cmd_set_depth_test_enable(cmd, ds_ci.depthTestEnable);
+        vk_.cmd_set_depth_write_enable(cmd, ds_ci.depthWriteEnable);
+        vk_.cmd_set_depth_compare_op(cmd, ds_ci.depthCompareOp);
+        vk_.cmd_set_depth_bounds_test_enable(cmd, ds_ci.depthBoundsTestEnable);
+        vk_.cmd_set_stencil_test_enable(cmd, ds_ci.stencilTestEnable);
+        vk_.cmd_set_stencil_op(cmd, VK_STENCIL_FACE_FRONT_BIT,
+                               ds_ci.front.failOp, ds_ci.front.passOp,
+                               ds_ci.front.depthFailOp, ds_ci.front.compareOp);
+        vk_.cmd_set_stencil_op(cmd, VK_STENCIL_FACE_BACK_BIT,
+                               ds_ci.back.failOp, ds_ci.back.passOp,
+                               ds_ci.back.depthFailOp, ds_ci.back.compareOp);
+    }
+    if (use_eds2) {
+        vk_.cmd_set_rasterizer_discard_enable(cmd, rs_ci.rasterizerDiscardEnable);
+        vk_.cmd_set_depth_bias_enable(cmd, rs_ci.depthBiasEnable);
+        vk_.cmd_set_primitive_restart_enable(cmd, ia_ci.primitiveRestartEnable);
+    }
+    if (use_eds3) {
+        VkBool32 b_en[VULKEND_MAX_COLOR_RTS] = {};
+        VkColorBlendEquationEXT b_eq[VULKEND_MAX_COLOR_RTS] = {};
+        VkColorComponentFlags b_wm[VULKEND_MAX_COLOR_RTS] = {};
+        for (uint32_t i = 0; i < pass->rt_count; ++i) {
+            b_en[i] = cb_atts[i].blendEnable;
+            b_eq[i].srcColorBlendFactor = cb_atts[i].srcColorBlendFactor;
+            b_eq[i].dstColorBlendFactor = cb_atts[i].dstColorBlendFactor;
+            b_eq[i].colorBlendOp = cb_atts[i].colorBlendOp;
+            b_eq[i].srcAlphaBlendFactor = cb_atts[i].srcAlphaBlendFactor;
+            b_eq[i].dstAlphaBlendFactor = cb_atts[i].dstAlphaBlendFactor;
+            b_eq[i].alphaBlendOp = cb_atts[i].alphaBlendOp;
+            b_wm[i] = cb_atts[i].colorWriteMask;
+        }
+        vk_.cmd_set_color_blend_enable(cmd, 0u, pass->rt_count, b_en);
+        vk_.cmd_set_color_blend_equation(cmd, 0u, pass->rt_count, b_eq);
+        vk_.cmd_set_color_write_mask(cmd, 0u, pass->rt_count, b_wm);
+    }
 
     VkViewport vp = pass->viewport;
     if (vp.width == 0.0f && vp.height == 0.0f) {

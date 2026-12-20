@@ -306,6 +306,12 @@ int vulkend_register_shader_provider(struct vulkend_device *dev,
     return 0;
 }
 
+int vulkend_prelift_shader_async(struct vulkend_device *dev,
+                                 const vulkend_shader_request_t *req) {
+    if (!dev || !req) return -1;
+    return dev->runtime.shader_cache().prelift_async(req) ? 0 : -1;
+}
+
 int vulkend_register_spirv_override(struct vulkend_device *dev,
                                     uint64_t code_hash,
                                     const uint32_t *spirv_words,
