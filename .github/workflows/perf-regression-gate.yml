@@ -1,0 +1,52 @@
+name: Perf Regression Gate
+
+on:
+  workflow_dispatch:
+
+jobs:
+  lavapipe-perf-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & Lavapipe runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ python3 libvulkan-dev mesa-vulkan-drivers \
+            spirv-tools glslang-tools
+
+      - name: Configure and build libpanthor + vulkend
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j2
+
+      - name: Run vulkend benchmark suite (Lavapipe)
+        env:
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VULKEND_HOST_ICD: /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
+        run: |
+          python3 tools/profile_suite.py bench \
+            --build-dir build \
+            --out-dir build/perf_gate_out \
+            --frames 10 \
+            --draws 32
+
+      - name: Compare against pinned Lavapipe baseline (>15% regression fails PR)
+        run: |
+          python3 tools/profile_suite.py compare \
+            docs/lavapipe_baseline_v117.json \
+            build/perf_gate_out/profile_report.json \
+            --preset full_default \
+            --threshold-pct 15 \
+            --fail-on-regression
+
+      - name: Upload benchmark report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-gate-report
+          path: build/perf_gate_out/profile_report.json

@@ -3,6 +3,7 @@
 #include "vulkend/vulkend_desc_audit.h"
 
 #include <algorithm>
+#include <thread>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -1683,12 +1684,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const bool ds_needs_readback =
         pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
         pass->ds.guest_va != 0 && ds_fmt.is_depth;
+    const bool indirect_uma_eligible =
+        pass->indirect_draw && pass->indirect_count_va == 0 &&
+        env_.uma_zerocopy && !imported_slabs_.empty();
     const bool can_batch_gfx =
         allow_async_batch &&
         cfg_.mode == VULKEND_MODE_VULKAN_ONLY &&
         !dump_enabled && !use_legacy_rp && !is_msaa &&
         !want_occ && !want_ts &&
-        !pass->indirect_draw &&
+        (!pass->indirect_draw || indirect_uma_eligible) &&
         (!ds_needs_readback || resident_ds != nullptr) &&
         !has_input_attachments;
 
@@ -2529,14 +2533,34 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
         size_t ind_bytes = static_cast<size_t>(effective_ind_count) * ind_stride;
         if (ind_bytes > 0) {
-            if (!arena_alloc(ind_bytes, 64u, &ind_alloc, stats)) {
-                cleanup();
-                return false;
+            bool ind_uma_bound = false;
+            if (env_.uma_zerocopy && !imported_slabs_.empty()) {
+                void *hptr = nullptr;
+                VkBuffer uma_buf = VK_NULL_HANDLE;
+                VkDeviceSize uma_off = 0;
+                if (vulkend_mem_try_contiguous_host_ptr(
+                        mem_, pass->as_nr, pass->indirect_buffer_va, ind_bytes,
+                        VULKEND_ACCESS_READ, &hptr) &&
+                    resolve_uma_buffer(hptr, ind_bytes, &uma_buf, &uma_off, /*for_ssbo=*/false)) {
+                    ind_alloc.buffer = uma_buf;
+                    ind_alloc.offset = uma_off;
+                    ind_alloc.size = static_cast<VkDeviceSize>(ind_bytes);
+                    ind_alloc.cpu_ptr = hptr;
+                    ind_uma_bound = true;
+                    if (stats) stats->uma_indirect_draws++;
+                    prof_totals_.uma_indirect_draws++;
+                }
             }
-            if (!vulkend_mem_read(mem_, pass->as_nr, pass->indirect_buffer_va,
-                                  ind_alloc.cpu_ptr, ind_bytes, VULKEND_ACCESS_READ).ok) {
-                cleanup();
-                return false;
+            if (!ind_uma_bound) {
+                if (!arena_alloc(ind_bytes, 64u, &ind_alloc, stats)) {
+                    cleanup();
+                    return false;
+                }
+                if (!vulkend_mem_read(mem_, pass->as_nr, pass->indirect_buffer_va,
+                                      ind_alloc.cpu_ptr, ind_bytes, VULKEND_ACCESS_READ).ok) {
+                    cleanup();
+                    return false;
+                }
             }
         }
     }
@@ -5184,31 +5208,107 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
         rinfo.colorAttachmentCount = first.rt_count;
         rinfo.pColorAttachments = color_atts;
 
-        vk_.cmd_begin_rendering(cmd, &rinfo);
-        for (uint32_t d = 0; d < run_len; ++d) {
-            const vulkend_graphics_pass_t &p = passes[idx + d];
-            vk_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, psos[d].pipeline);
-            VkViewport vp = p.viewport;
-            if (vp.width == 0.0f && vp.height == 0.0f) {
-                vp = {0.0f, 0.0f, static_cast<float>(p.width), static_cast<float>(p.height), 0.0f, 1.0f};
+        auto record_draw_slice = [&](VkCommandBuffer target_cmd, uint32_t d_begin, uint32_t d_end) {
+            VkPipeline last_pipe = VK_NULL_HANDLE;
+            for (uint32_t d = d_begin; d < d_end; ++d) {
+                const vulkend_graphics_pass_t &p = passes[idx + d];
+                if (psos[d].pipeline != last_pipe) {
+                    vk_.cmd_bind_pipeline(target_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, psos[d].pipeline);
+                    last_pipe = psos[d].pipeline;
+                }
+                VkViewport vp = p.viewport;
+                if (vp.width == 0.0f && vp.height == 0.0f) {
+                    vp = {0.0f, 0.0f, static_cast<float>(p.width), static_cast<float>(p.height), 0.0f, 1.0f};
+                }
+                VkRect2D sc = p.scissor;
+                if (sc.extent.width == 0 && sc.extent.height == 0) {
+                    sc = {{0, 0}, {p.width, p.height}};
+                }
+                vk_.cmd_set_viewport(target_cmd, 0, 1, &vp);
+                vk_.cmd_set_scissor(target_cmd, 0, 1, &sc);
+                for (uint32_t v = 0; v < p.vertex_binding_count; ++v) {
+                    if (draw_vbs[d][v].buffer != VK_NULL_HANDLE) {
+                        VkBuffer b = draw_vbs[d][v].buffer;
+                        VkDeviceSize off = draw_vbs[d][v].offset;
+                        vk_.cmd_bind_vertex_buffers(target_cmd, p.vertex_bindings[v].binding, 1, &b, &off);
+                    }
+                }
+                uint32_t inst = p.instance_count ? p.instance_count : 1u;
+                vk_.cmd_draw(target_cmd, p.vertex_count, inst, p.first_vertex, p.first_instance);
             }
-            VkRect2D sc = p.scissor;
-            if (sc.extent.width == 0 && sc.extent.height == 0) {
-                sc = {{0, 0}, {p.width, p.height}};
+        };
+
+        const uint32_t num_mt_workers =
+            (env_.mt_record && run_len > env_.mt_record_threshold &&
+             vk_.cmd_execute_commands && vk_.reset_cmd_pool)
+                ? std::min<uint32_t>(env_.mt_record_threads, run_len)
+                : 0u;
+        bool used_mt_secondary = false;
+        if (num_mt_workers >= 2u && ensure_mt_sec_workers_locked(num_mt_workers)) {
+            std::vector<VkCommandBuffer> sec_cmds(num_mt_workers, VK_NULL_HANDLE);
+            std::vector<uint8_t> worker_ok(num_mt_workers, 0u);
+            auto record_worker = [&](uint32_t w) {
+                const uint32_t slice_start = (run_len * w) / num_mt_workers;
+                const uint32_t slice_end = (run_len * (w + 1u)) / num_mt_workers;
+                SecondaryCmdWorker &sw = mt_sec_workers_[w];
+                if (vk_.reset_cmd_pool(device_, sw.pool, 0u) != VK_SUCCESS) return;
+                VkCommandBufferInheritanceRenderingInfo inh_ren{
+                    VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO};
+                inh_ren.colorAttachmentCount = first.rt_count;
+                inh_ren.pColorAttachmentFormats = vk_rt_fmts;
+                inh_ren.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+                inh_ren.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+                inh_ren.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+                VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+                inh.pNext = &inh_ren;
+
+                VkCommandBufferBeginInfo sbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                sbi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
+                            VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                sbi.pInheritanceInfo = &inh;
+                if (vk_.begin_cmd_buf(sw.cmd, &sbi) != VK_SUCCESS) return;
+                record_draw_slice(sw.cmd, slice_start, slice_end);
+                if (vk_.end_cmd_buf(sw.cmd) != VK_SUCCESS) return;
+                sec_cmds[w] = sw.cmd;
+                worker_ok[w] = 1u;
+            };
+
+            std::vector<std::thread> threads;
+            threads.reserve(num_mt_workers - 1u);
+            for (uint32_t w = 1u; w < num_mt_workers; ++w) {
+                threads.emplace_back(record_worker, w);
             }
-            vk_.cmd_set_viewport(cmd, 0, 1, &vp);
-            vk_.cmd_set_scissor(cmd, 0, 1, &sc);
-            for (uint32_t v = 0; v < p.vertex_binding_count; ++v) {
-                if (draw_vbs[d][v].buffer != VK_NULL_HANDLE) {
-                    VkBuffer b = draw_vbs[d][v].buffer;
-                    VkDeviceSize off = draw_vbs[d][v].offset;
-                    vk_.cmd_bind_vertex_buffers(cmd, p.vertex_bindings[v].binding, 1, &b, &off);
+            record_worker(0u);
+            for (auto &t : threads) {
+                if (t.joinable()) t.join();
+            }
+            bool all_ok = true;
+            for (uint32_t w = 0u; w < num_mt_workers; ++w) {
+                if (!worker_ok[w] || sec_cmds[w] == VK_NULL_HANDLE) {
+                    all_ok = false;
+                    break;
                 }
             }
-            uint32_t inst = p.instance_count ? p.instance_count : 1u;
-            vk_.cmd_draw(cmd, p.vertex_count, inst, p.first_vertex, p.first_instance);
+            if (all_ok) {
+                rinfo.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+                vk_.cmd_begin_rendering(cmd, &rinfo);
+                vk_.cmd_execute_commands(cmd, num_mt_workers, sec_cmds.data());
+                vk_.cmd_end_rendering(cmd);
+                used_mt_secondary = true;
+                prof_totals_.mt_secondary_passes++;
+                prof_totals_.mt_secondary_draws += run_len;
+                if (stats) {
+                    stats->mt_secondary_passes++;
+                    stats->mt_secondary_draws += run_len;
+                }
+            }
         }
-        vk_.cmd_end_rendering(cmd);
+        if (!used_mt_secondary) {
+            vk_.cmd_begin_rendering(cmd, &rinfo);
+            record_draw_slice(cmd, 0u, run_len);
+            vk_.cmd_end_rendering(cmd);
+        }
 
         for (uint32_t i = 0; i < first.rt_count; ++i) {
             if (last.rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE && last.rts[i].guest_va != 0) {

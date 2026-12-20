@@ -648,6 +648,7 @@ struct LazyVulkendRouter {
     std::atomic<bool> worker_active_{false};
     std::atomic<bool> worker_stop_{false};
     std::atomic<bool> worker_busy_{false};
+    std::atomic<bool> worker_exited_{true};
     std::atomic<bool> dev_ready_{false};
     std::atomic<uint64_t> async_submits_enqueued_{0u};
     std::atomic<uint64_t> async_submits_completed_{0u};
@@ -660,7 +661,7 @@ struct LazyVulkendRouter {
     std::unordered_set<uint64_t> verified_translatable_gfx_hashes_;
 
     ~LazyVulkendRouter() {
-        stop_submit_worker();
+        stop_submit_worker(/*during_exit=*/true);
     }
 
     static struct csffw_emu_state snapshot_st(const struct csffw_emu_state *st) {
@@ -680,20 +681,54 @@ struct LazyVulkendRouter {
         std::lock_guard<std::mutex> lk(ring_cv_mu_);
         if (worker_active_.load(std::memory_order_relaxed)) return;
         worker_stop_.store(false, std::memory_order_release);
+        worker_exited_.store(false, std::memory_order_release);
         submit_worker_ = std::thread([this]() { submit_worker_loop(); });
         worker_active_.store(true, std::memory_order_release);
     }
 
-    void stop_submit_worker() {
-        if (!worker_active_.load(std::memory_order_acquire)) return;
-        drain_submit_worker();
-        {
-            std::lock_guard<std::mutex> lk(ring_cv_mu_);
-            worker_stop_.store(true, std::memory_order_release);
+    void stop_submit_worker(bool during_exit = false) {
+        if (!worker_active_.load(std::memory_order_acquire)) {
+            if (submit_worker_.joinable()) {
+                try {
+                    submit_worker_.detach();
+                } catch (...) {}
+            }
+            return;
         }
-        ring_not_empty_cv_.notify_one();
-        if (submit_worker_.joinable()) {
-            submit_worker_.join();
+        try {
+            if (!during_exit) {
+                drain_submit_worker();
+            }
+            {
+                std::lock_guard<std::mutex> lk(ring_cv_mu_);
+                worker_stop_.store(true, std::memory_order_release);
+            }
+            ring_not_empty_cv_.notify_all();
+            if (submit_worker_.joinable()) {
+                if (std::this_thread::get_id() == submit_worker_.get_id()) {
+                    submit_worker_.detach();
+                } else if (during_exit) {
+                    /* During Wine ExitProcess / libc exit(), other threads may already be
+                     * terminated by the OS; wait briefly for clean exit, else detach so
+                     * ~std::thread() never calls std::terminate(). */
+                    std::unique_lock<std::mutex> lk(ring_cv_mu_);
+                    const bool exited = ring_idle_cv_.wait_for(
+                        lk, std::chrono::milliseconds(200),
+                        [this]() { return worker_exited_.load(std::memory_order_acquire); });
+                    lk.unlock();
+                    if (exited) {
+                        submit_worker_.join();
+                    } else {
+                        submit_worker_.detach();
+                    }
+                } else {
+                    submit_worker_.join();
+                }
+            }
+        } catch (...) {
+            if (submit_worker_.joinable()) {
+                try { submit_worker_.detach(); } catch (...) {}
+            }
         }
         worker_active_.store(false, std::memory_order_release);
     }
@@ -724,6 +759,8 @@ struct LazyVulkendRouter {
                 if (worker_stop_.load(std::memory_order_acquire) &&
                     ring_head_.load(std::memory_order_relaxed) ==
                         ring_tail_.load(std::memory_order_acquire)) {
+                    worker_exited_.store(true, std::memory_order_release);
+                    ring_idle_cv_.notify_all();
                     return;
                 }
                 worker_busy_.store(true, std::memory_order_release);

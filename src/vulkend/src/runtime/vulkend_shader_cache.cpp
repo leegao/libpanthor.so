@@ -8,6 +8,9 @@
 #include <filesystem>
 #include <fstream>
 #include <unistd.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/wait.h>
 
 namespace {
 
@@ -83,6 +86,9 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
     if (provider_name && provider_name[0]) {
         h = fnv1a_update(h, provider_name, std::strlen(provider_name));
     }
+    const char *opt_e = std::getenv("VULKEND_SPIRV_OPT");
+    const uint8_t opt_flag = (opt_e && (opt_e[0] == '1' || opt_e[0] == 'y' || opt_e[0] == 'Y' || opt_e[0] == 't' || opt_e[0] == 'T')) ? 1u : 0u;
+    mix(opt_flag);
     return h;
 }
 
@@ -93,6 +99,98 @@ static bool spv_disk_cache_enabled() {
     }
     const char *dir = std::getenv("VULKEND_SPV_CACHE_DIR");
     return (dir && dir[0] != '\0');
+}
+
+/* Phase 9D: Optional spirv-opt -O pass on lifted SPIR-V (cached on disk in spv_cache_v1).
+ * Enabled via VULKEND_SPIRV_OPT=1; falls back cleanly to unoptimized SPIR-V if absent. */
+static bool spirv_opt_enabled() {
+    const char *e = std::getenv("VULKEND_SPIRV_OPT");
+    if (!e) return false;
+    return e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T';
+}
+
+static std::string spv_disk_cache_dir();
+
+static bool run_spirv_opt_o(const uint32_t *in_words, size_t in_count,
+                            std::vector<uint32_t> *out_words) {
+    if (!in_words || in_count < 5u || !out_words) return false;
+    static std::atomic<uint64_t> seq{0u};
+    const uint64_t id = seq.fetch_add(1u, std::memory_order_relaxed);
+    std::string tmp_dir = spv_disk_cache_dir();
+    if (tmp_dir.empty()) {
+        const char *home = std::getenv("HOME");
+        if (home && home[0] != '\0') {
+            tmp_dir.assign(home);
+            tmp_dir.append("/.cache/libpanthor/spv_opt_tmp");
+        } else {
+            tmp_dir.assign(".");
+        }
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+    const std::string base = tmp_dir + "/opt_" +
+                             std::to_string(static_cast<unsigned long>(::getpid())) + "_" +
+                             std::to_string(static_cast<unsigned long long>(id));
+    const std::string in_path = base + ".in.spv";
+    const std::string out_path = base + ".out.spv";
+    {
+        std::ofstream ofs(in_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) return false;
+        ofs.write(reinterpret_cast<const char *>(in_words),
+                  static_cast<std::streamsize>(in_count * sizeof(uint32_t)));
+        ofs.close();
+        if (!ofs.good()) {
+            std::remove(in_path.c_str());
+            return false;
+        }
+    }
+    const char *bin = std::getenv("VULKEND_SPIRV_OPT_BIN");
+    if (!bin || bin[0] == '\0') bin = "spirv-opt";
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        std::remove(in_path.c_str());
+        return false;
+    }
+    if (pid == 0) {
+        int devnull = ::open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            (void)::dup2(devnull, STDOUT_FILENO);
+            (void)::dup2(devnull, STDERR_FILENO);
+            ::close(devnull);
+        }
+        const char *argv[] = {
+            bin, "-O", "--target-env=vulkan1.3",
+            in_path.c_str(), "-o", out_path.c_str(), nullptr
+        };
+        ::execvp(bin, const_cast<char *const *>(argv));
+        ::_exit(127);
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            status = -1;
+            break;
+        }
+    }
+    std::remove(in_path.c_str());
+    bool ok = false;
+    if (status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        std::ifstream ifs(out_path, std::ios::binary | std::ios::ate);
+        if (ifs.is_open()) {
+            const auto sz = ifs.tellg();
+            if (sz >= 20 && (static_cast<size_t>(sz) % 4u) == 0u) {
+                ifs.seekg(0, std::ios::beg);
+                std::vector<uint32_t> tmp(static_cast<size_t>(sz) / 4u);
+                ifs.read(reinterpret_cast<char *>(tmp.data()), sz);
+                if (ifs.good() && tmp[0] == 0x07230203u) {
+                    *out_words = std::move(tmp);
+                    ok = true;
+                }
+            }
+        }
+    }
+    std::remove(out_path.c_str());
+    return ok;
 }
 
 static std::string spv_disk_cache_dir() {
@@ -242,22 +340,47 @@ void ShaderCache::start_prelift_workers_locked() {
     }
 }
 
+ShaderCache::~ShaderCache() {
+    stop_prelift_workers();
+}
+
 void ShaderCache::stop_prelift_workers() {
-    {
-        std::lock_guard<std::mutex> plk(prelift_mu_);
-        prelift_stop_ = true;
-        prelift_q_.clear();
-    }
-    prelift_cv_.notify_all();
-    for (auto &t : prelift_threads_) {
-        if (t.joinable()) t.join();
-    }
-    prelift_threads_.clear();
-    {
-        std::lock_guard<std::mutex> plk(prelift_mu_);
-        prelifted_spirv_.clear();
-        prelift_started_ = false;
-        prelift_stop_ = false;
+    try {
+        {
+            std::lock_guard<std::mutex> plk(prelift_mu_);
+            prelift_stop_ = true;
+            prelift_q_.clear();
+        }
+        prelift_cv_.notify_all();
+        for (auto &t : prelift_threads_) {
+            if (t.joinable()) {
+                try {
+                    if (std::this_thread::get_id() == t.get_id()) {
+                        t.detach();
+                    } else {
+                        t.join();
+                    }
+                } catch (...) {
+                    if (t.joinable()) {
+                        try { t.detach(); } catch (...) {}
+                    }
+                }
+            }
+        }
+        prelift_threads_.clear();
+        {
+            std::lock_guard<std::mutex> plk(prelift_mu_);
+            prelifted_spirv_.clear();
+            prelift_started_ = false;
+            prelift_stop_ = false;
+        }
+    } catch (...) {
+        for (auto &t : prelift_threads_) {
+            if (t.joinable()) {
+                try { t.detach(); } catch (...) {}
+            }
+        }
+        prelift_threads_.clear();
     }
 }
 
@@ -301,9 +424,21 @@ void ShaderCache::prelift_worker_loop() {
             vulkend_spirv_output_t tmp{};
             int rc = prov.ops.translate_to_spirv(prov.ctx, &job.req, &tmp);
             if (rc == 0 && tmp.status == VULKEND_TRANSLATE_OK && tmp.words && tmp.word_count > 0) {
-                save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, tmp);
                 PreliftedSpirv entry{};
-                entry.words.assign(tmp.words, tmp.words + tmp.word_count);
+                std::vector<uint32_t> opt_words;
+                if (spirv_opt_enabled() && run_spirv_opt_o(tmp.words, tmp.word_count, &opt_words)) {
+                    spirv_opt_passes_.fetch_add(1u, std::memory_order_relaxed);
+                    spirv_opt_words_before_.fetch_add(tmp.word_count, std::memory_order_relaxed);
+                    spirv_opt_words_after_.fetch_add(opt_words.size(), std::memory_order_relaxed);
+                    vulkend_spirv_output_t opt_out = tmp;
+                    opt_out.words = opt_words.data();
+                    opt_out.word_count = opt_words.size();
+                    save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, opt_out);
+                    entry.words = std::move(opt_words);
+                } else {
+                    save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, tmp);
+                    entry.words.assign(tmp.words, tmp.words + tmp.word_count);
+                }
                 entry.meta = tmp;
                 entry.meta.words = nullptr;
                 if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
@@ -494,9 +629,21 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
                 return false;
             }
             if (rc == 0 && tmp.status == VULKEND_TRANSLATE_OK && tmp.words && tmp.word_count > 0) {
-                spirv_out = tmp;
-                used_provider = &prov;
-                save_spv_to_disk(req, sec_hash, disk_req_hash, spirv_out);
+                if (spirv_opt_enabled() && run_spirv_opt_o(tmp.words, tmp.word_count, &local_spirv)) {
+                    spirv_opt_passes_.fetch_add(1u, std::memory_order_relaxed);
+                    spirv_opt_words_before_.fetch_add(tmp.word_count, std::memory_order_relaxed);
+                    spirv_opt_words_after_.fetch_add(local_spirv.size(), std::memory_order_relaxed);
+                    spirv_out = tmp;
+                    spirv_out.words = local_spirv.data();
+                    spirv_out.word_count = local_spirv.size();
+                    if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
+                    used_provider = nullptr;
+                    save_spv_to_disk(req, sec_hash, disk_req_hash, spirv_out);
+                } else {
+                    spirv_out = tmp;
+                    used_provider = &prov;
+                    save_spv_to_disk(req, sec_hash, disk_req_hash, spirv_out);
+                }
                 break;
             }
             if (const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG"); dbg_e && std::atoi(dbg_e) > 0) {

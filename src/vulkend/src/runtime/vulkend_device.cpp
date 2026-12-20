@@ -507,9 +507,27 @@ int vulkend_register_phys_slab(struct vulkend_device *dev,
     return dev->runtime.register_phys_slab(host_base, size_bytes, phys_base);
 }
 
+uint64_t vulkend_get_timeline_value(const struct vulkend_device *dev) {
+    if (!dev) return 0u;
+    return dev->runtime.get_timeline_value();
+}
+
+int vulkend_wait_timeline_value(struct vulkend_device *dev, uint64_t value, uint64_t timeout_ns) {
+    if (!dev) return -1;
+    return dev->runtime.wait_timeline_value(value, timeout_ns);
+}
+
+int vulkend_submit_async_timeline_fence(struct vulkend_device *dev, uint64_t *out_value) {
+    if (!dev || !out_value) return -1;
+    return dev->runtime.submit_async_timeline_fence(out_value);
+}
+
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats) {
     if (!dev || !out_stats) return;
     *out_stats = dev->stats;
+    out_stats->spirv_opt_passes = dev->runtime.shader_cache().spirv_opt_passes();
+    out_stats->spirv_opt_words_before = dev->runtime.shader_cache().spirv_opt_words_before();
+    out_stats->spirv_opt_words_after = dev->runtime.shader_cache().spirv_opt_words_after();
 }
 
 struct vulkend_mem *vulkend_device_mem(struct vulkend_device *dev) {

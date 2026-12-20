@@ -72,6 +72,14 @@ typedef struct vulkend_stats {
     uint64_t bindless_tex_hits;
     uint64_t eds_pso_reuses;
     uint64_t async_prelift_hits;
+    /* Phase 9: MT secondary recording, UMA indirect passthrough, timeline sync, spirv-opt */
+    uint64_t mt_secondary_passes;
+    uint64_t mt_secondary_draws;
+    uint64_t uma_indirect_draws;
+    uint64_t timeline_sync_waits;
+    uint64_t spirv_opt_passes;
+    uint64_t spirv_opt_words_before;
+    uint64_t spirv_opt_words_after;
 } vulkend_stats_t;
 
 /** Context passed to direct software shader providers (e.g. src/nterp) or compute runner. */
@@ -219,6 +227,17 @@ struct vulkend_mem *vulkend_device_mem(struct vulkend_device *dev);
  */
 int vulkend_prelift_shader_async(struct vulkend_device *dev,
                                  const vulkend_shader_request_t *req);
+
+/**
+ * Phase 9B: Cross-queue VK_KHR_timeline_semaphore sync bridge (for guest drm_syncobj).
+ * - vulkend_get_timeline_value: non-blocking query of the host GPU's completed timeline counter.
+ * - vulkend_wait_timeline_value: waits directly on host VkSemaphore until value is reached.
+ * - vulkend_submit_async_timeline_fence: submits any open batch asynchronously and returns
+ *   its host timeline semaphore signal value in *out_value.
+ */
+uint64_t vulkend_get_timeline_value(const struct vulkend_device *dev);
+int vulkend_wait_timeline_value(struct vulkend_device *dev, uint64_t value, uint64_t timeout_ns);
+int vulkend_submit_async_timeline_fence(struct vulkend_device *dev, uint64_t *out_value);
 
 /** Computes 64-bit FNV-1a hash of a Valhall shader binary. */
 uint64_t vulkend_hash_code(const void *data, size_t len);

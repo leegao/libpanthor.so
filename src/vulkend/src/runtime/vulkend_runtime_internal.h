@@ -143,6 +143,7 @@ struct VkDispatch {
     PFN_vkCmdDrawIndexed cmd_draw_indexed = nullptr;
     PFN_vkCmdDrawIndirect cmd_draw_indirect = nullptr;
     PFN_vkCmdDrawIndexedIndirect cmd_draw_indexed_indirect = nullptr;
+    PFN_vkCmdExecuteCommands cmd_execute_commands = nullptr;
 
     PFN_vkCreateQueryPool create_query_pool = nullptr;
     PFN_vkDestroyQueryPool destroy_query_pool = nullptr;
@@ -251,7 +252,7 @@ struct RegisteredProvider {
 class ShaderCache {
 public:
     ShaderCache() = default;
-    ~ShaderCache() = default;
+    ~ShaderCache();
 
     void init(const VkDispatch *vk, VkDevice dev, VkPipelineCache pipe_cache,
               VkPipelineLayout compute_layout, VkPipelineLayout graphics_layout,
@@ -336,6 +337,13 @@ private:
     bool prelift_started_ = false;
     std::unordered_map<uint64_t, PreliftedSpirv> prelifted_spirv_;
     std::atomic<uint64_t> async_prelift_hits_{0};
+    std::atomic<uint64_t> spirv_opt_passes_{0};
+    std::atomic<uint64_t> spirv_opt_words_before_{0};
+    std::atomic<uint64_t> spirv_opt_words_after_{0};
+public:
+    uint64_t spirv_opt_passes() const { return spirv_opt_passes_.load(std::memory_order_relaxed); }
+    uint64_t spirv_opt_words_before() const { return spirv_opt_words_before_.load(std::memory_order_relaxed); }
+    uint64_t spirv_opt_words_after() const { return spirv_opt_words_after_.load(std::memory_order_relaxed); }
 };
 
 /** Pending SSBO slice staged inside an open async command buffer batch. */
@@ -523,6 +531,10 @@ struct VulkendProfTotals {
     uint64_t bindless_tex_hits = 0;
     uint64_t eds_pso_reuses = 0;
     uint64_t async_prelift_hits = 0;
+    uint64_t mt_secondary_passes = 0;
+    uint64_t mt_secondary_draws = 0;
+    uint64_t uma_indirect_draws = 0;
+    uint64_t timeline_sync_waits = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -557,6 +569,10 @@ struct VulkendEnvConfig {
     bool push_desc_enabled = true;
     bool bindless_enabled = true;
     bool async_prelift = true;
+    /* Phase 9A: Multi-threaded secondary command buffer recording */
+    bool mt_record = true;
+    uint32_t mt_record_threshold = 256u;
+    uint32_t mt_record_threads = 4u;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -687,11 +703,15 @@ public:
     int export_surface_dmabuf_sync(uint32_t as_nr, uint64_t guest_va,
                                    int *out_dmabuf_fd, int *out_sync_fd,
                                    uint64_t *out_modifier, uint32_t *out_stride);
+    uint64_t get_timeline_value() const;
+    int wait_timeline_value(uint64_t value, uint64_t timeout_ns);
+    int submit_async_timeline_fence(uint64_t *out_value);
     void flush_trace_and_profile_on_exit();
     int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value,
                     bool is_64bit, bool is_add, vulkend_stats_t *stats);
 
     ShaderCache &shader_cache() { return shader_cache_; }
+    const ShaderCache &shader_cache() const { return shader_cache_; }
     bool has_bda() const { return has_bda_; }
     bool has_dynamic_rendering() const { return has_dynamic_rendering_; }
     bool has_vertex_divisor() const { return has_vertex_divisor_; }
@@ -995,6 +1015,15 @@ private:
                                                        vulkend_stats_t *stats);
     VkDescriptorSet acquire_persistent_gfx_set3_locked(const VkDescriptorImageInfo inputs[VULKEND_MAX_COLOR_RTS],
                                                        vulkend_stats_t *stats);
+    /* Phase 9A: Per-worker secondary command pools for MT recording (>256 draws/pass) */
+    struct SecondaryCmdWorker {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+    };
+    std::vector<SecondaryCmdWorker> mt_sec_workers_;
+    bool ensure_mt_sec_workers_locked(uint32_t count);
+    void destroy_mt_sec_workers_locked();
+    bool has_dirty_resident_surfaces_locked() const;
     VulkendProfTotals prof_totals_{};
 
     FrameArena arena_{};
