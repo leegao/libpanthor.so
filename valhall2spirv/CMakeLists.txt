@@ -162,6 +162,25 @@ if(V2S_TEST_VULKAN_INCLUDE_DIR)
     target_compile_options(test_valhall2spirv_m6_cutover PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME test_valhall2spirv_m6_cutover COMMAND test_valhall2spirv_m6_cutover)
 
+    add_executable(test_valhall2spirv_v128_gpu_desc_walk
+        tests/test_valhall2spirv_v128_gpu_desc_walk.cpp
+    )
+    set_target_properties(test_valhall2spirv_v128_gpu_desc_walk PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+    target_include_directories(test_valhall2spirv_v128_gpu_desc_walk PRIVATE
+        ${V2S_TEST_VULKAN_INCLUDE_DIR}
+    )
+    target_link_libraries(test_valhall2spirv_v128_gpu_desc_walk PRIVATE
+        valhall2spirv
+        nterp
+        vulkend
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_options(test_valhall2spirv_v128_gpu_desc_walk PRIVATE -Wall -Wextra -Wno-unused-parameter -UNDEBUG)
+    add_test(NAME test_valhall2spirv_v128_gpu_desc_walk COMMAND test_valhall2spirv_v128_gpu_desc_walk)
+
     if(PANTHOR_KERNEL_EMUS_ENABLED)
         add_executable(test_valhall2spirv_v71_audit
             tests/test_valhall2spirv_v71_audit.cpp

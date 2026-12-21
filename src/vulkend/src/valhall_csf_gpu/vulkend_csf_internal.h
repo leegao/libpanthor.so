@@ -131,6 +131,7 @@ struct DecodedComputeJob {
     DecodedShaderProgram pilot_spd;
     DecodedThreadStorage tsd;
     FauBlock fau;
+    uint64_t srdt_va = 0;
     std::vector<SrtTable> srt_tables;
 };
 

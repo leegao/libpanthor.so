@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
 #include <vector>
 
 
@@ -844,6 +845,14 @@ struct LazyVulkendRouter {
     }
     std::unordered_set<uint64_t> untranslatable_hashes;
     std::unordered_set<uint64_t> untranslatable_gfx_hashes;
+    struct PendingVaMap {
+        uint32_t as_nr = 0;
+        uint64_t guest_va = 0;
+        void *host_ptr = nullptr;
+        size_t size_bytes = 0;
+        uint32_t perm_flags = 0;
+    };
+    std::vector<PendingVaMap> pending_va_maps;
 
     bool ensure_device_locked() {
         if (init_failed) return false;
@@ -865,6 +874,13 @@ struct LazyVulkendRouter {
             return false;
         }
         try_register_phys_slab_on_dev(dev);
+        if (!pending_va_maps.empty()) {
+            for (const auto &pm : pending_va_maps) {
+                (void)vulkend_notify_va_map(dev, pm.as_nr, pm.guest_va,
+                                            pm.host_ptr, pm.size_bytes, pm.perm_flags);
+            }
+            pending_va_maps.clear();
+        }
         vulkend_shader_provider_ops_t spv_ops = valhall_to_spirv_make_vulkend_provider_ops();
         vulkend_register_shader_provider(dev, &spv_ops, nullptr, 100);
         if (enable_lockstep) {
@@ -1058,17 +1074,31 @@ struct LazyVulkendRouter {
 
     void notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
                        size_t size_bytes, uint32_t perm_flags) {
-        if (!dev) return;
         std::lock_guard<std::mutex> lk(mu);
-        if (!dev) return;
+        if (!dev) {
+            pending_va_maps.push_back({as_nr, guest_va, host_ptr, size_bytes, perm_flags});
+            return;
+        }
         (void)vulkend_notify_va_map(dev, as_nr, guest_va, host_ptr, size_bytes, perm_flags);
     }
 
     void notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes) {
-        if (!dev) return;
-        drain_submit_worker();
+        if (dev_ready_.load(std::memory_order_acquire)) {
+            drain_submit_worker();
+        }
         std::lock_guard<std::mutex> lk(mu);
-        if (!dev) return;
+        if (!dev) {
+            const uint64_t unmap_end = guest_va + size_bytes;
+            pending_va_maps.erase(
+                std::remove_if(pending_va_maps.begin(), pending_va_maps.end(),
+                               [&](const PendingVaMap &m) {
+                                   return m.as_nr == as_nr &&
+                                          m.guest_va < unmap_end &&
+                                          (m.guest_va + m.size_bytes) > guest_va;
+                               }),
+                pending_va_maps.end());
+            return;
+        }
         (void)vulkend_notify_va_unmap(dev, as_nr, guest_va, size_bytes);
     }
 

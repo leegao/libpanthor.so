@@ -170,6 +170,7 @@ bool decode_compute_job(struct vulkend_mem *mem,
     uint64_t tsd_va = reg_u64(regs, reg_count, 42);
     uint64_t fau_va = reg_u64(regs, reg_count, 44);
     uint64_t srdt_va = reg_u64(regs, reg_count, 46);
+    out_job->srdt_va = srdt_va;
     uint32_t fau_words = (reg_count > 48 && regs[48] > 0) ? regs[48] : 64u;
     uint32_t srt_table_count = (reg_count > 49 && regs[49] > 0) ? regs[49] : 1u;
 

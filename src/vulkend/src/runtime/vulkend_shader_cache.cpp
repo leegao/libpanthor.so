@@ -71,6 +71,7 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
                      (req->idvs_depth_clamp_enable ? 8u : 0u) |
                      (req->frag_use_bda_tex ? 16u : 0u) |
                      (req->vs_use_bda_attr ? 32u : 0u) |
+                     (req->enable_gpu_desc_walk ? 64u : 0u) |
                      (static_cast<uint32_t>(req->frag_rt_uint_mask) << 8);
     mix(bools);
     mix(req->idvs_vary_fau_offset_words);

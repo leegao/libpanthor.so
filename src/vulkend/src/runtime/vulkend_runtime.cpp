@@ -99,13 +99,25 @@ inline size_t align_up(size_t v, size_t a) {
 }
 
 struct FaultFeedbackHeader {
-    uint32_t fault_count;
-    uint32_t fault_type;
-    uint32_t fault_va_lo;
-    uint32_t fault_va_hi;
-    uint32_t fault_pc;
-    uint32_t fault_access; /* 1=VULKEND_FAULT_ACCESS_READ, 2=WRITE, 0=legacy WRITE */
-    uint32_t reserved[10];
+    uint32_t fault_count;      /* [0] atomic fault count */
+    uint32_t fault_type;       /* [1] vulkend_fault_kind_t */
+    uint32_t fault_va_lo;      /* [2] faulting guest VA low 32 */
+    uint32_t fault_va_hi;      /* [3] faulting guest VA high 32 */
+    uint32_t fault_pc;         /* [4] faulting PC byte offset */
+    uint32_t fault_access;     /* [5] 1=READ, 2=WRITE, 0=legacy WRITE */
+    uint32_t bda_mode;         /* [6] 0=flat hash, 1=arena radix, 2=persistent GPU PT */
+    uint32_t pt_l1_mask;       /* [7] persistent GPU PT L1 slot mask */
+    uint32_t pt_l1_bda_lo;     /* [8] persistent GPU PT L1 BDA low 32 */
+    uint32_t pt_l1_bda_hi;     /* [9] persistent GPU PT L1 BDA high 32 */
+    uint32_t scratch_bda_lo;   /* [10] scratch_page_bda low 32 */
+    uint32_t scratch_bda_hi;   /* [11] scratch_page_bda high 32 */
+    uint32_t srdt_va_lo;       /* [12] CS or FS guest SRDT VA low 32 */
+    uint32_t srdt_va_hi;       /* [13] CS or FS guest SRDT VA high 32 */
+    uint32_t vs_srdt_va_lo;    /* [14] VS guest SRDT VA low 32 */
+    uint32_t vs_srdt_va_hi;    /* [15] VS guest SRDT VA high 32 */
+    uint32_t vary_srdt_va_lo;  /* [16] IDVS varying guest SRDT VA low 32 */
+    uint32_t vary_srdt_va_hi;  /* [17] IDVS varying guest SRDT VA high 32 */
+    uint32_t reserved[2];      /* [18..19] */
 };
 
 static void write_lockstep_repro_bundle(
@@ -1821,7 +1833,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "rt_misses=%llu rt_temps=%llu transient_rt_hits=%llu rt_preload_zc=%llu fau_skip=%llu root_skip=%llu "
                      "gpl_links=%llu gpl_lib_hits=%llu gpl_lib_misses=%llu so_binds=%llu "
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu tex_mip_ww=%llu "
-                     "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu\n",
+                     "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
+                     "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -1908,7 +1921,10 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.gpu_pt_unmaps),
                      static_cast<unsigned long long>(prof_totals_.gpu_pt_l2_allocs),
                      static_cast<unsigned long long>(prof_totals_.gpu_pt_ssbo_hits),
-                     static_cast<unsigned long long>(prof_totals_.gpu_pt_unmap_waits));
+                     static_cast<unsigned long long>(prof_totals_.gpu_pt_unmap_waits),
+                     static_cast<unsigned long long>(prof_totals_.rt_preload_uma_g2g),
+                     static_cast<unsigned long long>(prof_totals_.uma_cpu_sync_waits),
+                     static_cast<unsigned long long>(prof_totals_.gpu_desc_walk_dispatches));
         std::fflush(stderr);
     }
 }
@@ -2660,13 +2676,63 @@ bool VulkanRuntime::has_dirty_resident_surfaces_locked() const {
 }
 
 bool VulkanRuntime::has_pending_uma_writes_locked() const {
-    if (batch_.has_uma_bda_writes) return true;
+    if (batch_.has_uma_bda_writes || !batch_.ssbos.empty()) return true;
     for (uint32_t si = 0; si < max_inflight_; ++si) {
         if (frame_slots_[si].in_flight && frame_slots_[si].has_uma_bda_writes) {
             return true;
         }
     }
     return false;
+}
+
+bool VulkanRuntime::ensure_uma_writes_visible_to_cpu_locked(vulkend_stats_t *stats) {
+    if (!has_pending_uma_writes_locked()) return true;
+    prof_totals_.uma_cpu_sync_waits++;
+    if (batch_.has_uma_bda_writes || !batch_.ssbos.empty()) {
+        if (!flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true)) {
+            return false;
+        }
+    }
+    if (max_inflight_ > 1u) {
+        for (uint32_t si = 0; si < max_inflight_; ++si) {
+            if (frame_slots_[si].in_flight && frame_slots_[si].has_uma_bda_writes) {
+                (void)reclaim_slot_locked(frame_slots_[si], stats);
+            }
+        }
+    }
+    return true;
+}
+
+bool VulkanRuntime::populate_gpu_pt_fault_fb_locked(uint32_t as_nr, uint32_t *fb_words,
+                                                    uint64_t cs_or_fs_srdt_va,
+                                                    uint64_t vs_srdt_va,
+                                                    uint64_t vary_srdt_va) const {
+    if (!fb_words || !env_.persistent_gpu_pt || !has_bda_ || !gpu_pt_scratch_.valid()) {
+        return false;
+    }
+    if (as_nr >= kMaxGpuPtAs || !gpu_pts_[as_nr] || !gpu_pts_[as_nr]->initialized()) {
+        return false;
+    }
+    const auto &pt = *gpu_pts_[as_nr];
+    const uint64_t l1_bda = pt.l1_bda();
+    const uint32_t l1_slots = pt.l1_slots();
+    const uint64_t scratch_bda = gpu_pt_scratch_.bda();
+    if (l1_bda == 0ULL || l1_slots == 0u || (l1_slots & (l1_slots - 1u)) != 0u || scratch_bda == 0ULL) {
+        return false;
+    }
+    fb_words[6] = 2u;
+    fb_words[7] = l1_slots - 1u;
+    fb_words[8] = static_cast<uint32_t>(l1_bda & 0xFFFFFFFFULL);
+    fb_words[9] = static_cast<uint32_t>(l1_bda >> 32);
+    fb_words[10] = static_cast<uint32_t>(scratch_bda & 0xFFFFFFFFULL);
+    fb_words[11] = static_cast<uint32_t>(scratch_bda >> 32);
+    fb_words[12] = static_cast<uint32_t>(cs_or_fs_srdt_va & 0xFFFFFFFFULL);
+    fb_words[13] = static_cast<uint32_t>(cs_or_fs_srdt_va >> 32);
+    fb_words[14] = static_cast<uint32_t>(vs_srdt_va & 0xFFFFFFFFULL);
+    fb_words[15] = static_cast<uint32_t>(vs_srdt_va >> 32);
+    fb_words[16] = static_cast<uint32_t>(vary_srdt_va & 0xFFFFFFFFULL);
+    fb_words[17] = static_cast<uint32_t>(vary_srdt_va >> 32);
+    return true;
 }
 
 bool VulkanRuntime::has_dirty_resident_surface_overlapping_locked(
@@ -4586,13 +4652,36 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     req.wls_size_bytes = job.tsd.wls_size_bytes;
     req.tls_size_bytes = job.tsd.tls_size_bytes;
     req.max_srt_tables = static_cast<uint32_t>(job.srt_tables.size());
+    bool has_compute_tex_or_samp = false;
+    for (const auto &tbl : job.srt_tables) {
+        if (!tbl.textures.empty() || !tbl.samplers.empty()) {
+            has_compute_tex_or_samp = true;
+            break;
+        }
+    }
+    const char *fb_env_cs = std::getenv("PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK");
+    const bool allow_fb_cs = fb_env_cs && (fb_env_cs[0] == '1' || fb_env_cs[0] == 'y' || fb_env_cs[0] == 'Y' || fb_env_cs[0] == 't' || fb_env_cs[0] == 'T');
+    bool use_gpu_desc_walk = false;
+    if (env_.fast_uma_desc && env_.persistent_gpu_pt && has_bda_ &&
+        !do_lockstep && !allow_fb_cs && !has_compute_tex_or_samp &&
+        job.srdt_va != 0ULL && gpu_pt_scratch_.valid() &&
+        job.as_nr < kMaxGpuPtAs && gpu_pts_[job.as_nr] && gpu_pts_[job.as_nr]->initialized()) {
+        uint64_t srdt_pt_bda = 0ULL;
+        size_t srdt_pt_bytes = 0u;
+        const uint64_t srdt_pg = job.srdt_va & ~0xFFFULL;
+        if (gpu_pts_[job.as_nr]->lookup_contig_run(srdt_pg, srdt_pg + 4096ULL, VULKEND_ACCESS_READ, &srdt_pt_bda, &srdt_pt_bytes) && srdt_pt_bytes >= 4096u) {
+            use_gpu_desc_walk = true;
+        }
+    }
     req.enable_bda_xlate_hook = has_bda_;
+    req.enable_gpu_desc_walk = use_gpu_desc_walk;
     req.descriptor_layout = vulkend_default_descriptor_layout();
 
     CachedComputePso pso{};
     bool illegal_enc = false;
     uint64_t state_hash = static_cast<uint64_t>(job.gpu_arch) ^
                           (static_cast<uint64_t>(job.fau.word_count) << 16) ^
+                          (use_gpu_desc_walk ? 0x517CC1B727220A95ULL : 0ULL) ^
                           (static_cast<uint64_t>(job.wg_size[0]) * 0x9E3779B97F4A7C15ULL) ^
                           (static_cast<uint64_t>(job.wg_size[1]) * 0xBF58476D1CE4E5B9ULL) ^
                           (static_cast<uint64_t>(job.wg_size[2]) * 0x94D049BB133111EBULL);
@@ -4622,16 +4711,11 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     close_active_render_pass_locked(batch_.cmd);
 
     /* Stage FAU, Fault Feedback SSBO, WLS/TLS, and BDA hash table (+ optional Tex/Samp dirs) into Arena */
-    bool has_compute_tex_or_samp = false;
-    for (const auto &tbl : job.srt_tables) {
-        if (!tbl.textures.empty() || !tbl.samplers.empty()) {
-            has_compute_tex_or_samp = true;
-            break;
-        }
-    }
     const size_t kBdaHashTableBytes =
-        (has_compute_tex_or_samp ? VULKEND_BDA_TOTAL_SLOTS : VULKEND_BDA_BASE_SLOTS) *
-        sizeof(vulkend_bda_hash_slot_t);
+        use_gpu_desc_walk
+            ? 64u
+            : ((has_compute_tex_or_samp ? VULKEND_BDA_TOTAL_SLOTS : VULKEND_BDA_BASE_SLOTS) *
+               sizeof(vulkend_bda_hash_slot_t));
     ArenaAllocation fau_alloc{};
     ArenaAllocation fault_alloc{};
     ArenaAllocation wls_alloc{};
@@ -4685,6 +4769,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     };
 
     std::vector<ArenaAllocation> kick_ssbos;
+    if (!use_gpu_desc_walk) {
     for (const auto &tbl : job.srt_tables) {
         for (const auto &buf : tbl.buffers) {
             if (kick_ssbos.size() >= kMaxSrtSsboBindings) break;
@@ -5180,6 +5265,13 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     if (has_compute_tex_or_samp) {
         vulkend::gpu::fill_tex_directory(bda_slots + VULKEND_TEX_DIR_OFFSET, job.srt_tables);
         vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, job.srt_tables);
+    }
+    } else {
+        std::memset(bda_radix_alloc.cpu_ptr, 0, bda_radix_alloc.size);
+        (void)populate_gpu_pt_fault_fb_locked(
+            job.as_nr, static_cast<uint32_t *>(fault_alloc.cpu_ptr), job.srdt_va);
+        batch_.has_uma_bda_writes = true;
+        prof_totals_.gpu_desc_walk_dispatches++;
     }
 
     VkDescriptorSetLayout layouts[3] = {set0_layout_, set1_layout_, set3_layout_};

@@ -672,6 +672,9 @@ struct VulkendProfTotals {
     uint64_t gpu_pt_l2_allocs = 0;
     uint64_t gpu_pt_ssbo_hits = 0;
     uint64_t gpu_pt_unmap_waits = 0;
+    uint64_t rt_preload_uma_g2g = 0;
+    uint64_t uma_cpu_sync_waits = 0;
+    uint64_t gpu_desc_walk_dispatches = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -1322,6 +1325,11 @@ private:
     bool has_dirty_resident_surfaces_locked() const;
     bool has_dirty_resident_surface_overlapping_locked(uint32_t as_nr, uint64_t va, size_t size_bytes) const;
     bool has_pending_uma_writes_locked() const;
+    bool ensure_uma_writes_visible_to_cpu_locked(vulkend_stats_t *stats);
+    bool populate_gpu_pt_fault_fb_locked(uint32_t as_nr, uint32_t *fb_words,
+                                         uint64_t cs_or_fs_srdt_va,
+                                         uint64_t vs_srdt_va = 0ULL,
+                                         uint64_t vary_srdt_va = 0ULL) const;
     bool try_g2g_sync_overlapping_surfaces_locked(const std::vector<ResidentSurfaceKey> &keys,
                                                   std::vector<ResidentSurfaceKey> *remaining_keys,
                                                   vulkend_stats_t *stats);

@@ -5,6 +5,11 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern void nterp_csf_bridge_notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
+					   size_t size_bytes, uint32_t perm_flags) __attribute__((weak));
+extern void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va,
+					     size_t size_bytes) __attribute__((weak));
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -154,10 +159,22 @@ void kbase_ko_lifted_bind_event_fd(void *lctx_opaque, int event_fd)
 }
 
 
+static inline uint32_t kbase_flags_to_vulkend_perm(uint64_t flags)
+{
+	uint32_t perm = 0u;
+	if (flags & KBASE_REG_GPU_RD)
+		perm |= 1u;
+	if (flags & KBASE_REG_GPU_WR)
+		perm |= 2u;
+	if ((flags & KBASE_REG_GPU_NX) == 0ULL)
+		perm |= 4u;
+	return perm ? perm : 3u;
+}
+
 static void lctx_map_region_runs(struct kbase_ko_lifted_ctx *lctx,
 				 const struct kbase_va_region *reg)
 {
-	if (!lctx->mmu_map_cb || !reg || !reg->gpu_alloc)
+	if ((!lctx->mmu_map_cb && !nterp_csf_bridge_notify_va_map) || !reg || !reg->gpu_alloc)
 		return;
 	if (reg->gpu_alloc->type == KBASE_MEM_TYPE_IMPORTED_UMM &&
 	    reg->gpu_alloc->imported.umm.dma_buf &&
@@ -167,8 +184,13 @@ static void lctx_map_region_runs(struct kbase_ko_lifted_ctx *lctx,
 		uint64_t phys = (reg->gpu_alloc->pages && reg->gpu_alloc->nents > 0)
 				? (uint64_t)as_phys_addr_t(reg->gpu_alloc->pages[0])
 				: gpu_va;
-		(void)lctx->mmu_map_cb(lctx->owner_ctx, gpu_va, phys, db->virt_base,
-				       reg->nr_pages, (uint64_t)reg->flags);
+		if (lctx->mmu_map_cb)
+			(void)lctx->mmu_map_cb(lctx->owner_ctx, gpu_va, phys, db->virt_base,
+					       reg->nr_pages, (uint64_t)reg->flags);
+		if (nterp_csf_bridge_notify_va_map)
+			nterp_csf_bridge_notify_va_map(0u, gpu_va, db->virt_base,
+						       reg->nr_pages << PAGE_SHIFT,
+						       kbase_flags_to_vulkend_perm((uint64_t)reg->flags));
 		return;
 	}
 	if (!reg->gpu_alloc->pages)
@@ -199,8 +221,13 @@ static void lctx_map_region_runs(struct kbase_ko_lifted_ctx *lctx,
 			run_len++;
 		}
 		uint64_t gpu_va = (uint64_t)(reg->start_pfn + run_start) << PAGE_SHIFT;
-		(void)lctx->mmu_map_cb(lctx->owner_ctx, gpu_va, run_phys, run_va, run_len,
-				       (uint64_t)reg->flags);
+		if (lctx->mmu_map_cb)
+			(void)lctx->mmu_map_cb(lctx->owner_ctx, gpu_va, run_phys, run_va, run_len,
+					       (uint64_t)reg->flags);
+		if (nterp_csf_bridge_notify_va_map)
+			nterp_csf_bridge_notify_va_map(0u, gpu_va, run_va,
+						       run_len << PAGE_SHIFT,
+						       kbase_flags_to_vulkend_perm((uint64_t)reg->flags));
 		i += run_len;
 	}
 }
@@ -314,7 +341,11 @@ static void lctx_sync_host_mmu(struct kbase_ko_lifted_ctx *lctx)
 				if (lctx->mmu_unmap_cb)
 					lctx->mmu_unmap_cb(lctx->owner_ctx,
 							   sr->start_pfn << PAGE_SHIFT, sr->va_pages);
-				if (lctx->mmu_map_cb)
+				if (nterp_csf_bridge_notify_va_unmap)
+					nterp_csf_bridge_notify_va_unmap(UINT32_MAX,
+									 sr->start_pfn << PAGE_SHIFT,
+									 sr->va_pages << PAGE_SHIFT);
+				if (lctx->mmu_map_cb || nterp_csf_bridge_notify_va_map)
 					lctx_map_region_runs(lctx, reg);
 				if (nents > old_nents)
 					lctx_refault_grown_vmas(lctx, reg, old_nents, nents);
@@ -350,6 +381,10 @@ static void lctx_sync_host_mmu(struct kbase_ko_lifted_ctx *lctx)
 				lctx->mmu_unmap_cb(lctx->owner_ctx,
 						   dead_pfn << PAGE_SHIFT,
 						   lctx->synced_regs[i].va_pages);
+			if (nterp_csf_bridge_notify_va_unmap)
+				nterp_csf_bridge_notify_va_unmap(UINT32_MAX,
+								 dead_pfn << PAGE_SHIFT,
+								 lctx->synced_regs[i].va_pages << PAGE_SHIFT);
 			uint32_t dead_b = 0;
 			if (lctx_hash_find(lctx, dead_pfn, &dead_b) >= 0) {
 				lctx->synced_hash[dead_b] = -2;
@@ -472,6 +507,11 @@ void kbase_ko_lifted_close(void *lctx_opaque)
 			lctx->mmu_unmap_cb(lctx->owner_ctx,
 					   lctx->synced_regs[i].start_pfn << PAGE_SHIFT,
 					   lctx->synced_regs[i].va_pages);
+		}
+		if (nterp_csf_bridge_notify_va_unmap) {
+			nterp_csf_bridge_notify_va_unmap(UINT32_MAX,
+							 lctx->synced_regs[i].start_pfn << PAGE_SHIFT,
+							 lctx->synced_regs[i].va_pages << PAGE_SHIFT);
 		}
 	}
 	lctx->synced_count = 0;

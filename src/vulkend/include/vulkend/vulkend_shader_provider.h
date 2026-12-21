@@ -115,6 +115,7 @@ typedef struct vulkend_shader_request {
     uint8_t frag_rt_uint_mask;
     bool frag_use_bda_tex;
     bool vs_use_bda_attr;
+    bool enable_gpu_desc_walk;      /* Phase 2 (v128): persistent GPU PT + GPU-side SRDT SSBO walk */
     vulkend_descriptor_layout_t descriptor_layout;
     const vulkend_diagnostics_sink_t *diag_sink;
 } vulkend_shader_request_t;

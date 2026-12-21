@@ -96,7 +96,8 @@ public:
                bool is_compute_stage = true,
                uint32_t fau_binding_override = 0xFFFFFFFFu,
                bool allow_bda_tex = false,
-               bool allow_bda_attr = false);
+               bool allow_bda_attr = false,
+               bool enable_gpu_desc_walk = false);
 
     /**
      * Emits all Set 0..3 storage buffer variables, Workgroup/Private arrays, and
@@ -168,6 +169,7 @@ private:
     static constexpr uint64_t kBdaHashMult = 0x9E3779B97F4A7C15ULL;
     static constexpr uint64_t kGuestVaMask = 0x0000FFFFFFFFFFFFULL;
     static constexpr uint32_t kFaultTypeTranslation = 1u;
+    static constexpr uint32_t kFaultTypePermission = 2u;
     static constexpr uint32_t kFaultAccessRead = 1u;
     static constexpr uint32_t kFaultAccessWrite = 2u;
 
@@ -250,6 +252,7 @@ private:
     bool is_compute_stage_ = true;
     bool allow_bda_tex_ = true;
     bool allow_bda_attr_ = false;
+    bool enable_gpu_desc_walk_ = false;
     std::function<SpvId(uint32_t)> var_in_loader_;
     IdvsOutputWriter idvs_output_writer_;
     uint32_t fau_binding_ = 0u;
@@ -276,6 +279,10 @@ private:
     SpvId bda_table_buf_{0u};
     SpvId fault_fb_buf_{0u};
     SpvId bda_is_radix_var_{0u};
+    SpvId bda_mode_var_{0u};
+    SpvId pt_l1_mask_var_{0u};
+    SpvId pt_l1_bda_var_{0u};
+    SpvId scratch_bda_var_{0u};
     std::array<SpvId, 16> srt_ssbos_;
     SpvId wls_ssbo_{0u};
     SpvId tls_ssbo_{0u};
