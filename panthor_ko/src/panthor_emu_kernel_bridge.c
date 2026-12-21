@@ -104,6 +104,9 @@ static _Atomic uint32_t g_prime_exported_count = 0;
 
 extern void nterp_csf_bridge_flush_pending(void) __attribute__((weak));
 extern void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes) __attribute__((weak));
+extern void nterp_csf_bridge_notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
+                                           size_t size_bytes, uint32_t perm_flags) __attribute__((weak));
+extern void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes) __attribute__((weak));
 extern int nterp_csf_bridge_export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd,
                                               int *out_sync_fd, uint64_t *out_modifier,
                                               uint32_t *out_stride) __attribute__((weak));
@@ -209,7 +212,7 @@ static void panthor_bo_gen_flush_vm_bind_unmaps(const struct drm_panthor_vm_bind
 {
 	if (!vb || vb->ops.count == 0 || !vb->ops.array)
 		return;
-	if (!nterp_csf_bridge_flush_va_range)
+	if (!nterp_csf_bridge_flush_va_range && !nterp_csf_bridge_notify_va_unmap)
 		return;
 	size_t stride = vb->ops.stride ? (size_t)vb->ops.stride : sizeof(struct drm_panthor_vm_bind_op);
 	const uint8_t *base = (const uint8_t *)(uintptr_t)vb->ops.array;
@@ -217,7 +220,10 @@ static void panthor_bo_gen_flush_vm_bind_unmaps(const struct drm_panthor_vm_bind
 		const struct drm_panthor_vm_bind_op *op =
 			(const struct drm_panthor_vm_bind_op *)(base + (size_t)k * stride);
 		if (op->bo_handle == 0 && op->size > 0) {
-			nterp_csf_bridge_flush_va_range(op->va, (size_t)op->size);
+			if (nterp_csf_bridge_flush_va_range)
+				nterp_csf_bridge_flush_va_range(op->va, (size_t)op->size);
+			if (nterp_csf_bridge_notify_va_unmap)
+				nterp_csf_bridge_notify_va_unmap(UINT32_MAX, op->va, (size_t)op->size);
 		}
 	}
 }
@@ -444,6 +450,42 @@ static struct emu_state g_emu = {
 	.lock = PTHREAD_MUTEX_INITIALIZER,
 	.next_client_id = 1,
 };
+
+static void panthor_gpu_pt_sync_vm_bind_maps(struct drm_file *filp,
+                                             const struct drm_panthor_vm_bind *vb)
+{
+	if (!filp || !vb || vb->ops.count == 0 || !vb->ops.array || !nterp_csf_bridge_notify_va_map)
+		return;
+	size_t stride = vb->ops.stride ? (size_t)vb->ops.stride : sizeof(struct drm_panthor_vm_bind_op);
+	const uint8_t *base = (const uint8_t *)(uintptr_t)vb->ops.array;
+	for (uint32_t k = 0; k < vb->ops.count; k++) {
+		const struct drm_panthor_vm_bind_op *op =
+			(const struct drm_panthor_vm_bind_op *)(base + (size_t)k * stride);
+		if (op->bo_handle == 0 || op->size == 0)
+			continue;
+		void *host_va = NULL;
+		size_t bo_sz = 0;
+		int got_backing = -1;
+		pthread_mutex_lock(&g_emu.lock);
+		struct drm_gem_object *obj = drm_gem_object_lookup(filp, op->bo_handle);
+		if (obj) {
+			got_backing = ukshim_drm_gem_get_backing(obj, NULL, &host_va, NULL, &bo_sz);
+			drm_gem_object_put(obj);
+		}
+		pthread_mutex_unlock(&g_emu.lock);
+		if (got_backing == 0 && host_va && op->bo_offset <= bo_sz &&
+		    op->size <= (uint64_t)(bo_sz - (size_t)op->bo_offset)) {
+			uint32_t perm = 1u; /* VULKEND_ACCESS_READ */
+			if ((op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_READONLY) == 0u)
+				perm |= 2u; /* VULKEND_ACCESS_WRITE */
+			if ((op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC) == 0u)
+				perm |= 4u; /* VULKEND_ACCESS_EXEC */
+			nterp_csf_bridge_notify_va_map(0u, op->va,
+			                               (uint8_t *)host_va + (size_t)op->bo_offset,
+			                               (size_t)op->size, perm);
+		}
+	}
+}
 
 static void emu_shader_exec_cb(const struct valhall_shader_desc *spd)
 {
@@ -1357,6 +1399,9 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			drm_ioctl_t *fn = ddev->driver->ioctls[panthor_id].func;
 			pthread_mutex_unlock(&g_emu.lock);
 			ret = fn(ddev, arg, filp);
+			if (ret == 0 && panthor_id == DRM_PANTHOR_VM_BIND && arg) {
+				panthor_gpu_pt_sync_vm_bind_maps(filp, (const struct drm_panthor_vm_bind *)arg);
+			}
 			if (ret == 0 && panthor_id == DRM_PANTHOR_BO_CREATE && arg) {
 				const struct drm_panthor_bo_create *bc =
 					(const struct drm_panthor_bo_create *)arg;

@@ -1056,6 +1056,22 @@ struct LazyVulkendRouter {
         mctx.st = prev_st;
     }
 
+    void notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
+                       size_t size_bytes, uint32_t perm_flags) {
+        if (!dev) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev) return;
+        (void)vulkend_notify_va_map(dev, as_nr, guest_va, host_ptr, size_bytes, perm_flags);
+    }
+
+    void notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes) {
+        if (!dev) return;
+        drain_submit_worker();
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev) return;
+        (void)vulkend_notify_va_unmap(dev, as_nr, guest_va, size_bytes);
+    }
+
     int export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd, int *out_sync_fd,
                           uint64_t *out_modifier, uint32_t *out_stride) {
         drain_submit_worker();
@@ -1776,6 +1792,17 @@ void nterp_csf_bridge_flush_pending(void) {
 
 void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes) {
     g_vulkend_router.flush_va_range(guest_va, size_bytes);
+}
+
+__attribute__((visibility("default")))
+void nterp_csf_bridge_notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
+                                    size_t size_bytes, uint32_t perm_flags) {
+    g_vulkend_router.notify_va_map(as_nr, guest_va, host_ptr, size_bytes, perm_flags);
+}
+
+__attribute__((visibility("default")))
+void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes) {
+    g_vulkend_router.notify_va_unmap(as_nr, guest_va, size_bytes);
 }
 
 __attribute__((visibility("default")))

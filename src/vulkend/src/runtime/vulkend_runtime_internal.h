@@ -7,7 +7,9 @@
 #include "vulkend_csf_internal.h"
 #include "vulkend_write_watch.h"
 #include "vulkend_demand_d2h.h"
+#include "vulkend_gpu_pt.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -665,6 +667,11 @@ struct VulkendProfTotals {
     uint64_t srdt_cache_hits = 0;
     uint64_t srdt_cache_misses = 0;
     uint64_t tex_mip_ww_hits = 0;
+    uint64_t gpu_pt_maps = 0;
+    uint64_t gpu_pt_unmaps = 0;
+    uint64_t gpu_pt_l2_allocs = 0;
+    uint64_t gpu_pt_ssbo_hits = 0;
+    uint64_t gpu_pt_unmap_waits = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -713,6 +720,8 @@ struct VulkendEnvConfig {
     bool write_watch_uma = true;
     WriteWatchMode write_watch_mode = WriteWatchMode::kMprotect;
     bool srdt_cache = true;
+    bool fast_uma_desc = false;
+    bool persistent_gpu_pt = false;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -902,6 +911,12 @@ public:
     int flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *stats);
     int flush_va_range(uint32_t as_nr, uint64_t guest_va, size_t size_bytes, vulkend_stats_t *stats);
     int register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base, int memfd = -1);
+    int notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
+                      size_t size_bytes, uint32_t perm_flags);
+    int notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes);
+    int get_gpu_pt_info(uint32_t as_nr, vulkend_gpu_pt_info_t *out_info) const;
+    uint64_t translate_gpu_pt(uint32_t as_nr, uint64_t guest_va,
+                              uint32_t required_perm, int *out_faulted) const;
     int export_surface_dmabuf(uint32_t as_nr, uint64_t guest_va,
                               int *out_fd, uint64_t *out_modifier, uint32_t *out_stride);
     int export_surface_dmabuf_sync(uint32_t as_nr, uint64_t guest_va,
@@ -1038,6 +1053,9 @@ private:
     bool resolve_uma_buffer(const void *host_ptr, size_t size_bytes,
                             VkBuffer *out_buf, VkDeviceSize *out_offset,
                             bool for_ssbo = false) const;
+    bool resolve_uma_bda_to_buffer(uint64_t uma_bda, size_t size_bytes,
+                                   VkBuffer *out_buf, VkDeviceSize *out_offset,
+                                   void **out_host_ptr, bool for_ssbo = false) const;
     bool is_hostptr_uma_slab(const void *host_ptr) const;
     bool can_write_watch_host_ptr(const void *host_ptr) const;
     bool arm_surface_write_watch_locked(ResidentSurfaceEntry *e, size_t raw_bytes);
@@ -1307,12 +1325,18 @@ private:
     bool try_g2g_sync_overlapping_surfaces_locked(const std::vector<ResidentSurfaceKey> &keys,
                                                   std::vector<ResidentSurfaceKey> *remaining_keys,
                                                   vulkend_stats_t *stats);
+    vulkend::runtime::GpuPtBufferOps make_gpu_pt_ops() const;
+    void destroy_gpu_pts_locked();
+    static constexpr uint32_t kMaxGpuPtAs = 8u;
+    vulkend::runtime::PersistentGpuScratchPage gpu_pt_scratch_{};
+    std::array<std::unique_ptr<vulkend::runtime::PersistentGpuPageTable>, kMaxGpuPtAs> gpu_pts_{};
+
     VulkendProfTotals prof_totals_{};
 
     FrameArena arena_{};
     AsyncBatchState batch_{};
     ShaderCache shader_cache_{};
-    std::mutex exec_mu_;
+    mutable std::mutex exec_mu_;
 };
 
 void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,

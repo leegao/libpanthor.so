@@ -1703,6 +1703,12 @@ void VulkanRuntime::init_env_config() {
     env_.shader_object_enabled = env_bool("VULKEND_SHADER_OBJECT", false);
     env_.comp_g2g_bda = env_bool("VULKEND_COMP_G2G_BDA", true);
     env_.async_uma_writes = env_bool("VULKEND_ASYNC_UMA_WRITES", true);
+    env_.fast_uma_desc = env_bool("VULKEND_FAST_UMA_DESC", false);
+    env_.persistent_gpu_pt = env_bool("VULKEND_PERSISTENT_GPU_PT", env_.fast_uma_desc);
+    if (env_.strict_emu || cfg_.mode != VULKEND_MODE_VULKAN_ONLY) {
+        env_.fast_uma_desc = false;
+        env_.persistent_gpu_pt = false;
+    }
 }
 
 std::string VulkanRuntime::pipeline_cache_file_path() const {
@@ -1814,7 +1820,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_ovlp_ssbo=%llu comp_ovlp_tex=%llu comp_ovlp_fau=%llu comp_ovlp_unres=%llu comp_ovlp_surfs=%llu "
                      "rt_misses=%llu rt_temps=%llu transient_rt_hits=%llu rt_preload_zc=%llu fau_skip=%llu root_skip=%llu "
                      "gpl_links=%llu gpl_lib_hits=%llu gpl_lib_misses=%llu so_binds=%llu "
-                     "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu tex_mip_ww=%llu\n",
+                     "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu tex_mip_ww=%llu "
+                     "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -1896,7 +1903,12 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.rt_preload_ww_hits),
                      static_cast<unsigned long long>(prof_totals_.srdt_cache_hits),
                      static_cast<unsigned long long>(prof_totals_.srdt_cache_misses),
-                     static_cast<unsigned long long>(prof_totals_.tex_mip_ww_hits));
+                     static_cast<unsigned long long>(prof_totals_.tex_mip_ww_hits),
+                     static_cast<unsigned long long>(prof_totals_.gpu_pt_maps),
+                     static_cast<unsigned long long>(prof_totals_.gpu_pt_unmaps),
+                     static_cast<unsigned long long>(prof_totals_.gpu_pt_l2_allocs),
+                     static_cast<unsigned long long>(prof_totals_.gpu_pt_ssbo_hits),
+                     static_cast<unsigned long long>(prof_totals_.gpu_pt_unmap_waits));
         std::fflush(stderr);
     }
 }
@@ -2075,6 +2087,16 @@ bool VulkanRuntime::init(const vulkend_config_t *cfg, struct vulkend_mem *mem) {
     if (!init_compute_descriptors()) return false;
     if (!init_graphics_descriptors()) return false;
 
+    if (has_bda_ && env_.persistent_gpu_pt) {
+        auto ops = make_gpu_pt_ops();
+        if (!gpu_pt_scratch_.init(ops)) {
+            if (env_.vulkend_debug || env_.exec_debug >= 1) {
+                std::fprintf(stderr, "[vulkend:gpu_pt] scratch page init failed; disabling persistent GPU PT\n");
+            }
+            env_.persistent_gpu_pt = false;
+        }
+    }
+
     shader_cache_.init(&vk_, device_, pipe_cache_, compute_layout_, graphics_layout_, 4096u);
     shader_cache_.set_gpl_enabled(has_gpl_, env_.gpl_fast_link);
     {
@@ -2120,6 +2142,7 @@ void VulkanRuntime::destroy() {
     destroy_resident_surfaces_locked();
     destroy_transient_attachments_locked();
     destroy_host_buffer_cache_locked();
+    destroy_gpu_pts_locked();
     emit_prof_summary_locked();
     for (auto &slab : imported_slabs_) {
         if (slab.buf != VK_NULL_HANDLE && vk_.destroy_buffer) vk_.destroy_buffer(device_, slab.buf, nullptr);
@@ -3384,6 +3407,264 @@ bool VulkanRuntime::resolve_uma_buffer(const void *host_ptr, size_t size_bytes,
     return false;
 }
 
+bool VulkanRuntime::resolve_uma_bda_to_buffer(uint64_t uma_bda, size_t size_bytes,
+                                              VkBuffer *out_buf, VkDeviceSize *out_offset,
+                                              void **out_host_ptr, bool for_ssbo) const {
+    if (imported_slabs_.empty() || uma_bda == 0ULL || size_bytes == 0u || !out_buf || !out_offset) {
+        return false;
+    }
+    for (const auto &slab : imported_slabs_) {
+        if (slab.buf == VK_NULL_HANDLE || slab.bda_base == 0ULL) continue;
+        if (uma_bda >= slab.bda_base && (uma_bda - slab.bda_base) < slab.size_bytes &&
+            size_bytes <= slab.size_bytes - static_cast<size_t>(uma_bda - slab.bda_base)) {
+            const uint64_t rel = uma_bda - slab.bda_base;
+            const VkDeviceSize off = slab.buf_offset_base + static_cast<VkDeviceSize>(rel);
+            if (for_ssbo) {
+                if (slab.size_bytes > static_cast<size_t>(max_storage_buffer_range_) ||
+                    size_bytes > static_cast<size_t>(max_storage_buffer_range_) ||
+                    (min_ssbo_offset_align_ > 1u && (off % min_ssbo_offset_align_) != 0u)) {
+                    continue;
+                }
+            }
+            *out_buf = slab.buf;
+            *out_offset = off;
+            if (out_host_ptr) {
+                *out_host_ptr = reinterpret_cast<void *>(slab.host_base + static_cast<uintptr_t>(rel));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+vulkend::runtime::GpuPtBufferOps VulkanRuntime::make_gpu_pt_ops() const {
+    vulkend::runtime::GpuPtBufferOps ops{};
+    ops.alloc_coherent_bda = [this](size_t bytes, vulkend::runtime::GpuPtBuffer *out) -> bool {
+        if (!out || bytes == 0u || !has_bda_ || device_ == VK_NULL_HANDLE || !vk_.get_buf_bda) {
+            return false;
+        }
+        *out = vulkend::runtime::GpuPtBuffer{};
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = static_cast<VkDeviceSize>(bytes);
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vk_.create_buffer(device_, &bci, nullptr, &out->buf) != VK_SUCCESS) {
+            return false;
+        }
+        VkMemoryRequirements mr{};
+        vk_.get_buf_mem_req(device_, out->buf, &mr);
+        const uint32_t mem_type = find_mem_type(
+            mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mem_type == UINT32_MAX) {
+            vk_.destroy_buffer(device_, out->buf, nullptr);
+            out->buf = VK_NULL_HANDLE;
+            return false;
+        }
+        VkMemoryAllocateFlagsInfo afi{};
+        afi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.pNext = &afi;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = mem_type;
+        if (vk_.alloc_mem(device_, &mai, nullptr, &out->mem) != VK_SUCCESS) {
+            vk_.destroy_buffer(device_, out->buf, nullptr);
+            out->buf = VK_NULL_HANDLE;
+            return false;
+        }
+        if (vk_.bind_buf_mem(device_, out->buf, out->mem, 0) != VK_SUCCESS) {
+            vk_.free_mem(device_, out->mem, nullptr);
+            vk_.destroy_buffer(device_, out->buf, nullptr);
+            *out = vulkend::runtime::GpuPtBuffer{};
+            return false;
+        }
+        if (vk_.map_mem(device_, out->mem, 0, mr.size, 0, &out->mapped) != VK_SUCCESS || !out->mapped) {
+            vk_.free_mem(device_, out->mem, nullptr);
+            vk_.destroy_buffer(device_, out->buf, nullptr);
+            *out = vulkend::runtime::GpuPtBuffer{};
+            return false;
+        }
+        VkBufferDeviceAddressInfo bda_i{};
+        bda_i.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        bda_i.buffer = out->buf;
+        out->bda = static_cast<uint64_t>(vk_.get_buf_bda(device_, &bda_i));
+        out->size = bytes;
+        if (out->bda == 0ULL) {
+            vk_.unmap_mem(device_, out->mem);
+            vk_.free_mem(device_, out->mem, nullptr);
+            vk_.destroy_buffer(device_, out->buf, nullptr);
+            *out = vulkend::runtime::GpuPtBuffer{};
+            return false;
+        }
+        return true;
+    };
+    ops.free_buffer = [this](vulkend::runtime::GpuPtBuffer *b) {
+        if (!b || device_ == VK_NULL_HANDLE) return;
+        if (b->mapped && b->mem != VK_NULL_HANDLE && vk_.unmap_mem) {
+            vk_.unmap_mem(device_, b->mem);
+            b->mapped = nullptr;
+        }
+        if (b->buf != VK_NULL_HANDLE && vk_.destroy_buffer) {
+            vk_.destroy_buffer(device_, b->buf, nullptr);
+            b->buf = VK_NULL_HANDLE;
+        }
+        if (b->mem != VK_NULL_HANDLE && vk_.free_mem) {
+            vk_.free_mem(device_, b->mem, nullptr);
+            b->mem = VK_NULL_HANDLE;
+        }
+        b->bda = 0ULL;
+        b->size = 0u;
+    };
+    return ops;
+}
+
+void VulkanRuntime::destroy_gpu_pts_locked() {
+    auto ops = make_gpu_pt_ops();
+    for (auto &pt : gpu_pts_) {
+        if (pt) {
+            pt->destroy(ops);
+            pt.reset();
+        }
+    }
+    gpu_pt_scratch_.destroy(ops);
+}
+
+int VulkanRuntime::notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
+                                 size_t size_bytes, uint32_t perm_flags) {
+    if (!env_.persistent_gpu_pt || !has_bda_ || !gpu_pt_scratch_.valid()) return 0;
+    if (as_nr >= kMaxGpuPtAs || !host_ptr || size_bytes == 0u) return 0;
+
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    uint64_t uma_bda = 0ULL;
+    if (!resolve_uma_bda(host_ptr, &uma_bda) || uma_bda == 0ULL) {
+        return 0;
+    }
+    const uint64_t aligned_va = guest_va & ~0xFFFULL;
+    const uint64_t aligned_bda = uma_bda & ~0xFFFULL;
+    const size_t aligned_sz = static_cast<size_t>(
+        ((guest_va - aligned_va) + static_cast<uint64_t>(size_bytes) + 0xFFFULL) & ~0xFFFULL);
+    if (aligned_sz == 0u) return 0;
+
+    auto ops = make_gpu_pt_ops();
+    if (!gpu_pts_[as_nr]) {
+        auto pt = std::make_unique<vulkend::runtime::PersistentGpuPageTable>();
+        if (!pt->init(ops, gpu_pt_scratch_.bda())) {
+            return -1;
+        }
+        gpu_pts_[as_nr] = std::move(pt);
+    }
+
+    uint32_t new_leaves = 0u;
+    if (!gpu_pts_[as_nr]->map_range(ops, aligned_va, aligned_bda, aligned_sz,
+                                    perm_flags, &new_leaves)) {
+        return -1;
+    }
+    prof_totals_.gpu_pt_maps++;
+    prof_totals_.gpu_pt_l2_allocs += new_leaves;
+    if (env_.vulkend_debug || env_.exec_debug >= 2) {
+        std::fprintf(stderr,
+                     "[vulkend:gpu_pt] MAP as=%u va=0x%llx sz=0x%zx -> bda=0x%llx perm=0x%x new_l2=%u\n",
+                     as_nr, (unsigned long long)aligned_va, aligned_sz,
+                     (unsigned long long)aligned_bda, perm_flags, new_leaves);
+    }
+    return 0;
+}
+
+int VulkanRuntime::notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes) {
+    if (!env_.persistent_gpu_pt || !has_bda_) return 0;
+    if (size_bytes == 0u) return 0;
+
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    bool any_pt = false;
+    if (as_nr == UINT32_MAX) {
+        for (const auto &pt : gpu_pts_) {
+            if (pt && pt->initialized()) { any_pt = true; break; }
+        }
+    } else if (as_nr < kMaxGpuPtAs && gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized()) {
+        any_pt = true;
+    }
+    if (!any_pt) return 0;
+
+    /* Wait for any in-flight GPU FrameSlots before clearing PTEs so active
+     * shaders cannot observe freed memory or use-after-free. */
+    bool any_inflight = (batch_.cmd != VK_NULL_HANDLE);
+    if (!any_inflight) {
+        for (uint32_t si = 0; si < max_inflight_; ++si) {
+            if (frame_slots_[si].in_flight) {
+                any_inflight = true;
+                break;
+            }
+        }
+    }
+    if (any_inflight) {
+        HostDrmPassthroughGuard drm_guard;
+        if (batch_.cmd != VK_NULL_HANDLE) {
+            flush_batch_locked(nullptr, /*flush_surfaces=*/false, /*wait_gpu=*/true);
+        }
+        wait_all_slots_locked(nullptr);
+        prof_totals_.gpu_pt_unmap_waits++;
+    }
+
+    uint64_t total_cleared = 0u;
+    if (as_nr == UINT32_MAX) {
+        for (auto &pt : gpu_pts_) {
+            if (pt && pt->initialized()) {
+                total_cleared += pt->unmap_range(guest_va, size_bytes);
+            }
+        }
+    } else {
+        total_cleared = gpu_pts_[as_nr]->unmap_range(guest_va, size_bytes);
+    }
+    prof_totals_.gpu_pt_unmaps++;
+    if (env_.vulkend_debug || env_.exec_debug >= 2) {
+        std::fprintf(stderr,
+                     "[vulkend:gpu_pt] UNMAP as=%u va=0x%llx sz=0x%zx cleared_pages=%llu\n",
+                     as_nr, (unsigned long long)guest_va, size_bytes,
+                     (unsigned long long)total_cleared);
+    }
+    return 0;
+}
+
+int VulkanRuntime::get_gpu_pt_info(uint32_t as_nr, vulkend_gpu_pt_info_t *out_info) const {
+    if (!out_info) return -1;
+    std::memset(out_info, 0, sizeof(*out_info));
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    out_info->enabled = (env_.persistent_gpu_pt && has_bda_ && gpu_pt_scratch_.valid()) ? 1u : 0u;
+    out_info->scratch_page_bda = gpu_pt_scratch_.bda();
+    out_info->ssbo_hits = prof_totals_.gpu_pt_ssbo_hits;
+    if (as_nr < kMaxGpuPtAs && gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized()) {
+        const auto &pt = *gpu_pts_[as_nr];
+        const auto st = pt.stats();
+        out_info->l1_bda = pt.l1_bda();
+        out_info->l1_slots = pt.l1_slots();
+        out_info->mapped_pages = st.mapped_pages;
+        out_info->l2_leaves_allocated = st.l2_leaves_allocated;
+        out_info->generation = st.generation;
+    }
+    return 0;
+}
+
+uint64_t VulkanRuntime::translate_gpu_pt(uint32_t as_nr, uint64_t guest_va,
+                                         uint32_t required_perm, int *out_faulted) const {
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    if (!env_.persistent_gpu_pt || !gpu_pt_scratch_.valid()) {
+        if (out_faulted) *out_faulted = 1;
+        return 0ULL;
+    }
+    if (as_nr >= kMaxGpuPtAs || !gpu_pts_[as_nr] || !gpu_pts_[as_nr]->initialized()) {
+        if (out_faulted) *out_faulted = 1;
+        return gpu_pt_scratch_.bda() + (guest_va & 0xFFFULL);
+    }
+    bool faulted = false;
+    const uint64_t bda = gpu_pts_[as_nr]->translate_cpu(guest_va, required_perm, &faulted);
+    if (out_faulted) *out_faulted = faulted ? 1 : 0;
+    return bda;
+}
+
 uint8_t *VulkanRuntime::acquire_bda_snap_locked(size_t size_bytes) {
     if (size_bytes == 0) return nullptr;
     for (size_t i = 0; i < bda_snap_pool_.size(); ++i) {
@@ -3420,12 +3701,28 @@ bool VulkanRuntime::stage_bda_pages_ro(uint32_t as_nr, uint64_t guest_va,
     const uint64_t page_end = (guest_va + static_cast<uint64_t>(size_bytes) + 0xFFFULL) & ~0xFFFULL;
     if (page_end <= page_base) return false;
 
+    const vulkend::runtime::PersistentGpuPageTable *gpu_pt =
+        (env_.persistent_gpu_pt && as_nr < kMaxGpuPtAs && gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized())
+            ? gpu_pts_[as_nr].get()
+            : nullptr;
+
     uint64_t pva = page_base;
     while (pva < page_end) {
         uint64_t existing_bda = 0;
         if (vulkend_mem_bda_probe(mem_, as_nr, pva, VULKEND_ACCESS_READ, &existing_bda) && existing_bda != 0) {
             pva += 4096ULL;
             continue;
+        }
+        if (gpu_pt) {
+            uint64_t pt_bda = 0ULL;
+            size_t pt_bytes = 0u;
+            if (gpu_pt->lookup_contig_run(pva, page_end, VULKEND_ACCESS_READ, &pt_bda, &pt_bytes)) {
+                vulkend_mem_bda_register(mem_, as_nr, pva, pt_bytes, pt_bda, VULKEND_ACCESS_READ);
+                prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
+                prof_totals_.gpu_pt_ssbo_hits++;
+                pva += static_cast<uint64_t>(pt_bytes);
+                continue;
+            }
         }
         vulkend_page_info_t pi0{};
         if (!vulkend_mem_probe_page(mem_, as_nr, pva, &pi0) ||
@@ -3517,6 +3814,11 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
         out_writebacks->push_back(b);
     };
 
+    const vulkend::runtime::PersistentGpuPageTable *gpu_pt =
+        (env_.persistent_gpu_pt && as_nr < kMaxGpuPtAs && gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized())
+            ? gpu_pts_[as_nr].get()
+            : nullptr;
+
     uint64_t pva = page_base;
     while (pva < page_end) {
         uint64_t existing_bda = 0;
@@ -3532,6 +3834,21 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
             }
             pva += 4096ULL;
             continue;
+        }
+        if (gpu_pt) {
+            uint64_t pt_bda = 0ULL;
+            size_t pt_bytes = 0u;
+            if (gpu_pt->lookup_contig_run(pva, page_end,
+                                          VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE,
+                                          &pt_bda, &pt_bytes)) {
+                vulkend_mem_bda_register(mem_, as_nr, pva, pt_bytes, pt_bda,
+                                         VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+                batch_.has_uma_bda_writes = true;
+                prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
+                prof_totals_.gpu_pt_ssbo_hits++;
+                pva += static_cast<uint64_t>(pt_bytes);
+                continue;
+            }
         }
         vulkend_page_info_t pi0{};
         if (!vulkend_mem_probe_page(mem_, as_nr, pva, &pi0) ||
@@ -4387,6 +4704,40 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
 
             const char *fb_env = std::getenv("PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK");
             const bool allow_fb = fb_env && (fb_env[0] == '1' || fb_env[0] == 'y' || fb_env[0] == 'Y' || fb_env[0] == 't' || fb_env[0] == 'T');
+            /* Phase 1 (v127): Persistent GPU PT fast-path for UMA SSBOs (zero guest MMU walk). */
+            if (!aliased && env_.persistent_gpu_pt && env_.uma_zerocopy &&
+                !imported_slabs_.empty() && !do_lockstep && !allow_fb &&
+                job.as_nr < kMaxGpuPtAs && gpu_pts_[job.as_nr] && gpu_pts_[job.as_nr]->initialized()) {
+                const uint64_t p_lo = buf.address & ~0xFFFULL;
+                const uint64_t p_hi = (buf.address + static_cast<uint64_t>(buf.size_bytes) + 0xFFFULL) & ~0xFFFULL;
+                uint64_t pt_bda = 0ULL;
+                size_t pt_bytes = 0u;
+                if (p_hi > p_lo &&
+                    gpu_pts_[job.as_nr]->lookup_contig_run(
+                        p_lo, p_hi, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE, &pt_bda, &pt_bytes) &&
+                    pt_bytes >= static_cast<size_t>(p_hi - p_lo)) {
+                    const uint64_t exact_bda = pt_bda + (buf.address & 0xFFFULL);
+                    VkBuffer uma_buf = VK_NULL_HANDLE;
+                    VkDeviceSize uma_off = 0;
+                    void *hptr = nullptr;
+                    if (resolve_uma_bda_to_buffer(exact_bda, static_cast<size_t>(buf.size_bytes),
+                                                  &uma_buf, &uma_off, &hptr, /*for_ssbo=*/true)) {
+                        found.buffer = uma_buf;
+                        found.offset = uma_off;
+                        found.size = static_cast<VkDeviceSize>(buf.size_bytes);
+                        found.cpu_ptr = hptr;
+                        found.bda = exact_bda;
+                        vulkend_mem_bda_register(mem_, job.as_nr, buf.address,
+                                                 static_cast<size_t>(buf.size_bytes),
+                                                 found.bda,
+                                                 VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+                        batch_.has_uma_bda_writes = true;
+                        prof_totals_.gpu_pt_ssbo_hits++;
+                        aliased = true;
+                        if (stats) stats->ext_mem_host_imports++;
+                    }
+                }
+            }
             /* Phase 7E: Direct UMA slab SSBO binding (works in async batches for compute->gfx zero-copy). */
             if (!aliased && env_.uma_zerocopy && !imported_slabs_.empty() && !do_lockstep && !allow_fb) {
                 void *hptr = nullptr;

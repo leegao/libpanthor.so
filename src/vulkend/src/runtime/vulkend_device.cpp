@@ -522,6 +522,43 @@ int vulkend_register_phys_slab_fd(struct vulkend_device *dev,
     return dev->runtime.register_phys_slab(host_base, size_bytes, phys_base, memfd);
 }
 
+int vulkend_notify_va_map(struct vulkend_device *dev,
+                          uint32_t as_nr,
+                          uint64_t guest_va,
+                          void *host_ptr,
+                          size_t size_bytes,
+                          uint32_t perm_flags) {
+    if (!dev) return -1;
+    return dev->runtime.notify_va_map(as_nr, guest_va, host_ptr, size_bytes, perm_flags);
+}
+
+int vulkend_notify_va_unmap(struct vulkend_device *dev,
+                            uint32_t as_nr,
+                            uint64_t guest_va,
+                            size_t size_bytes) {
+    if (!dev) return -1;
+    return dev->runtime.notify_va_unmap(as_nr, guest_va, size_bytes);
+}
+
+int vulkend_get_gpu_pt_info(const struct vulkend_device *dev,
+                            uint32_t as_nr,
+                            vulkend_gpu_pt_info_t *out_info) {
+    if (!dev || !out_info) return -1;
+    return dev->runtime.get_gpu_pt_info(as_nr, out_info);
+}
+
+uint64_t vulkend_translate_gpu_pt(const struct vulkend_device *dev,
+                                  uint32_t as_nr,
+                                  uint64_t guest_va,
+                                  uint32_t required_perm,
+                                  int *out_faulted) {
+    if (!dev) {
+        if (out_faulted) *out_faulted = 1;
+        return 0ULL;
+    }
+    return dev->runtime.translate_gpu_pt(as_nr, guest_va, required_perm, out_faulted);
+}
+
 uint64_t vulkend_get_timeline_value(const struct vulkend_device *dev) {
     if (!dev) return 0u;
     return dev->runtime.get_timeline_value();

@@ -25,6 +25,7 @@ add_library(vulkend STATIC
     src/runtime/vulkend_device.cpp
     src/runtime/vulkend_write_watch.cpp
     src/runtime/vulkend_demand_d2h.cpp
+    src/runtime/vulkend_gpu_pt.cpp
 )
 
 set_target_properties(vulkend PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
@@ -73,6 +74,7 @@ foreach(t IN ITEMS
     test_vulkend_v124
     test_vulkend_v125
     test_vulkend_v126
+    test_vulkend_v127
 )
     add_executable(${t} "tests/${t}.cpp")
     set_target_properties(${t} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

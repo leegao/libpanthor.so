@@ -231,6 +231,57 @@ int vulkend_register_phys_slab_fd(struct vulkend_device *dev,
                                   uint64_t phys_base,
                                   int memfd);
 
+/** Snapshot of persistent VM_BIND-synchronized GPU radix page table state. */
+typedef struct vulkend_gpu_pt_info {
+    uint64_t l1_bda;
+    uint64_t scratch_page_bda;
+    uint32_t l1_slots;
+    uint32_t enabled;
+    uint64_t mapped_pages;
+    uint64_t l2_leaves_allocated;
+    uint64_t generation;
+    uint64_t ssbo_hits;
+} vulkend_gpu_pt_info_t;
+
+/**
+ * Synchronizes a guest VA mapping into the persistent 2-level GPU radix page table
+ * (when VULKEND_PERSISTENT_GPU_PT=1 or VULKEND_FAST_UMA_DESC=1). Resolves host_ptr
+ * to its persistent UMA BDA; no-op when disabled or host_ptr is outside UMA slabs.
+ * Returns 0 on success (or no-op), -1 on error.
+ */
+int vulkend_notify_va_map(struct vulkend_device *dev,
+                          uint32_t as_nr,
+                          uint64_t guest_va,
+                          void *host_ptr,
+                          size_t size_bytes,
+                          uint32_t perm_flags);
+
+/**
+ * Synchronizes a guest VA unmap into the persistent 2-level GPU radix page table.
+ * Waits for any in-flight async FrameSlots before clearing PTEs so active GPU shaders
+ * cannot experience use-after-free. Returns 0 on success (or no-op), -1 on error.
+ */
+int vulkend_notify_va_unmap(struct vulkend_device *dev,
+                            uint32_t as_nr,
+                            uint64_t guest_va,
+                            size_t size_bytes);
+
+/** Queries persistent GPU page table BDA and telemetry for as_nr. */
+int vulkend_get_gpu_pt_info(const struct vulkend_device *dev,
+                            uint32_t as_nr,
+                            vulkend_gpu_pt_info_t *out_info);
+
+/**
+ * Translates guest_va through the persistent GPU page table for as_nr.
+ * Returns scratch_page_bda + page_offset (never 0 when enabled) and sets
+ * *out_faulted = 1 if unmapped or lacking required_perm.
+ */
+uint64_t vulkend_translate_gpu_pt(const struct vulkend_device *dev,
+                                  uint32_t as_nr,
+                                  uint64_t guest_va,
+                                  uint32_t required_perm,
+                                  int *out_faulted);
+
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats);
 struct vulkend_mem *vulkend_device_mem(struct vulkend_device *dev);
 
