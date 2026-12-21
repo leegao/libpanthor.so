@@ -1025,6 +1025,7 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
     entry.afbc_desc = afbc_desc;
     entry.dirty_on_gpu = false;
     entry.last_guest_hash = 0;
+    entry.last_raw_guest_hash = 0;
     entry.byte_size = surf_bytes;
     entry.lru_tick = ++cache_lru_clock_;
     entry.dmabuf_exportable = dmabuf_ok;
@@ -2619,13 +2620,23 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     prof_totals_.rt_preload_zero_copy_hits++;
                     continue;
                 }
+                const bool non_afbc =
+                    (eff_rt_bf != VULKEND_BLOCK_AFBC && eff_rt_bf != VULKEND_BLOCK_AFBC_TILED);
                 const size_t packed_row = static_cast<size_t>(pass->width) * rt_fmts[i].bytes_per_block;
-                if (eff_rt_bf == VULKEND_BLOCK_LINEAR &&
-                    (rt.row_stride == 0u || rt.row_stride == packed_row) &&
-                    rt_raw_bytes > 0u && resident_rts[i]->last_guest_hash != 0u) {
+                const bool is_tight_linear =
+                    (eff_rt_bf == VULKEND_BLOCK_LINEAR &&
+                     (rt.row_stride == 0u || rt.row_stride == packed_row));
+                const uint64_t expected_raw_hash =
+                    (resident_rts[i]->last_raw_guest_hash != 0u)
+                        ? resident_rts[i]->last_raw_guest_hash
+                        : (is_tight_linear ? resident_rts[i]->last_guest_hash : 0u);
+                if (non_afbc && rt_raw_bytes > 0u && expected_raw_hash != 0u) {
                     bool zc_ok = false;
                     const uint64_t zc_hash = fast_hash64_guest(mem_, pass->as_nr, rt.guest_va, rt_raw_bytes, &zc_ok);
-                    if (zc_ok && zc_hash == resident_rts[i]->last_guest_hash) {
+                    if (zc_ok && zc_hash == expected_raw_hash) {
+                        if (resident_rts[i]->last_raw_guest_hash == 0u) {
+                            resident_rts[i]->last_raw_guest_hash = zc_hash;
+                        }
                         if (rt_has_bo_gen) {
                             resident_rts[i]->bo_gen = rt_bo_gen;
                             resident_rts[i]->bo_no_mmap = rt_no_mmap;
@@ -2650,10 +2661,26 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 return false;
             }
             const uint64_t ghash = fnv1a_bytes_64(linear_rt.data(), linear_rt.size());
+            auto update_rt_raw_hash = [&]() {
+                if (!resident_rts[i] || rt_raw_bytes == 0u ||
+                    eff_rt_bf == VULKEND_BLOCK_AFBC || eff_rt_bf == VULKEND_BLOCK_AFBC_TILED) {
+                    return;
+                }
+                const size_t packed_row = static_cast<size_t>(pass->width) * rt_fmts[i].bytes_per_block;
+                if (eff_rt_bf == VULKEND_BLOCK_LINEAR &&
+                    (rt.row_stride == 0u || rt.row_stride == packed_row)) {
+                    resident_rts[i]->last_raw_guest_hash = ghash;
+                } else {
+                    bool rh_ok = false;
+                    const uint64_t rh = fast_hash64_guest(mem_, pass->as_nr, rt.guest_va, rt_raw_bytes, &rh_ok);
+                    if (rh_ok) resident_rts[i]->last_raw_guest_hash = rh;
+                }
+            };
             if (resident_rts[i] &&
                 resident_rts[i]->current_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
                 resident_rts[i]->last_guest_hash == ghash) {
                 /* Resident VRAM surface still matches guest memory hash -> skip H2D upload. */
+                update_rt_raw_hash();
                 if (rt_has_bo_gen) {
                     resident_rts[i]->bo_gen = rt_bo_gen;
                     resident_rts[i]->bo_no_mmap = rt_no_mmap;
@@ -2672,6 +2699,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             std::memcpy(stg.cpu_ptr, linear_rt.data(), linear_rt.size());
             if (resident_rts[i]) {
                 resident_rts[i]->last_guest_hash = ghash;
+                update_rt_raw_hash();
                 if (rt_has_bo_gen) {
                     resident_rts[i]->bo_gen = rt_bo_gen;
                     resident_rts[i]->bo_no_mmap = rt_no_mmap;
@@ -2727,13 +2755,23 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     ds_zc_preserved = true;
                     prof_totals_.bo_gen_hits++;
                 } else {
+                    const bool non_afbc_ds =
+                        (eff_ds_bf != VULKEND_BLOCK_AFBC && eff_ds_bf != VULKEND_BLOCK_AFBC_TILED);
                     const size_t packed_row = static_cast<size_t>(pass->width) * ds_res_bpp;
-                    if (eff_ds_bf == VULKEND_BLOCK_LINEAR &&
-                        (pass->ds.row_stride == 0u || pass->ds.row_stride == packed_row) &&
-                        ds_raw_bytes > 0u && resident_ds->last_guest_hash != 0u) {
+                    const bool is_tight_linear_ds =
+                        (eff_ds_bf == VULKEND_BLOCK_LINEAR &&
+                         (pass->ds.row_stride == 0u || pass->ds.row_stride == packed_row));
+                    const uint64_t expected_ds_raw_hash =
+                        (resident_ds->last_raw_guest_hash != 0u)
+                            ? resident_ds->last_raw_guest_hash
+                            : (is_tight_linear_ds ? resident_ds->last_guest_hash : 0u);
+                    if (non_afbc_ds && ds_raw_bytes > 0u && expected_ds_raw_hash != 0u) {
                         bool zc_ok = false;
                         const uint64_t zc_hash = fast_hash64_guest(mem_, pass->as_nr, pass->ds.guest_va, ds_raw_bytes, &zc_ok);
-                        if (zc_ok && zc_hash == resident_ds->last_guest_hash) {
+                        if (zc_ok && zc_hash == expected_ds_raw_hash) {
+                            if (resident_ds->last_raw_guest_hash == 0u) {
+                                resident_ds->last_raw_guest_hash = zc_hash;
+                            }
                             if (ds_has_bo_gen) {
                                 resident_ds->bo_gen = ds_bo_gen;
                                 resident_ds->bo_no_mmap = ds_no_mmap;
@@ -2757,9 +2795,25 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                              ds_res_bpp, pass->ds.row_stride,
                                              &linear_ds, fault_cb, fault_user)) {
                 const uint64_t ghash = fnv1a_bytes_64(linear_ds.data(), linear_ds.size());
+                auto update_ds_raw_hash = [&]() {
+                    if (!resident_ds || ds_raw_bytes == 0u ||
+                        eff_ds_bf == VULKEND_BLOCK_AFBC || eff_ds_bf == VULKEND_BLOCK_AFBC_TILED) {
+                        return;
+                    }
+                    const size_t packed_row = static_cast<size_t>(pass->width) * ds_res_bpp;
+                    if (eff_ds_bf == VULKEND_BLOCK_LINEAR &&
+                        (pass->ds.row_stride == 0u || pass->ds.row_stride == packed_row)) {
+                        resident_ds->last_raw_guest_hash = ghash;
+                    } else {
+                        bool rh_ok = false;
+                        const uint64_t rh = fast_hash64_guest(mem_, pass->as_nr, pass->ds.guest_va, ds_raw_bytes, &rh_ok);
+                        if (rh_ok) resident_ds->last_raw_guest_hash = rh;
+                    }
+                };
                 if (resident_ds &&
                     resident_ds->current_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
                     resident_ds->last_guest_hash == ghash) {
+                    update_ds_raw_hash();
                     if (ds_has_bo_gen) {
                         resident_ds->bo_gen = ds_bo_gen;
                         resident_ds->bo_no_mmap = ds_no_mmap;
@@ -2774,6 +2828,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         std::memcpy(stg.cpu_ptr, linear_ds.data(), linear_ds.size());
                         if (resident_ds) {
                             resident_ds->last_guest_hash = ghash;
+                            update_ds_raw_hash();
                             if (ds_has_bo_gen) {
                                 resident_ds->bo_gen = ds_bo_gen;
                                 resident_ds->bo_no_mmap = ds_no_mmap;
@@ -5088,6 +5143,22 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     resident_rts[i]->dirty_on_gpu = false;
                     resident_rts[i]->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                     resident_rts[i]->last_guest_hash = fnv1a_bytes_64(rb_src, tight_bytes);
+                    resident_rts[i]->last_raw_guest_hash = 0;
+                    if (rt.block_format != VULKEND_BLOCK_AFBC &&
+                        rt.block_format != VULKEND_BLOCK_AFBC_TILED) {
+                        const size_t raw_bytes =
+                            (rt.block_format == VULKEND_BLOCK_TILED_U_INTERLEAVED)
+                                ? (static_cast<size_t>((pass->width + 15u) / 16u) *
+                                   ((pass->height + 15u) / 16u) * 256u * rt_fmts[i].bytes_per_block)
+                                : (static_cast<size_t>(rt.row_stride ? rt.row_stride
+                                                                     : (pass->width * rt_fmts[i].bytes_per_block)) *
+                                   pass->height);
+                        if (raw_bytes > 0u) {
+                            bool rh_ok = false;
+                            const uint64_t rh = fast_hash64_guest(mem_, pass->as_nr, rt.guest_va, raw_bytes, &rh_ok);
+                            if (rh_ok) resident_rts[i]->last_raw_guest_hash = rh;
+                        }
+                    }
                 }
             }
         }
@@ -5111,6 +5182,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                            static_cast<const uint8_t *>(ds_readback.cpu_ptr),
                                            fault_cb, fault_user)) {
             wb_ok = false;
+        } else if (resident_ds != nullptr) {
+            resident_ds->dirty_on_gpu = false;
+            resident_ds->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            resident_ds->last_guest_hash = 0;
+            resident_ds->last_raw_guest_hash = 0;
         }
     }
 

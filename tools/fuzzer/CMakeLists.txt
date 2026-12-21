@@ -85,9 +85,13 @@ target_compile_definitions(test_fuzzer_worker_isolation PRIVATE
 )
 target_link_libraries(test_fuzzer_worker_isolation PRIVATE panthor_fuzzer_core)
 add_dependencies(test_fuzzer_worker_isolation panthor_fuzzer)
+set(_PANTHOR_LVP_ICD "/usr/share/vulkan/icd.d/lvp_icd.json")
+if(NOT EXISTS "${_PANTHOR_LVP_ICD}" AND EXISTS "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")
+    set(_PANTHOR_LVP_ICD "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")
+endif()
 add_test(NAME test_fuzzer_worker_isolation COMMAND test_fuzzer_worker_isolation)
 set_tests_properties(test_fuzzer_worker_isolation PROPERTIES
-    ENVIRONMENT "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json"
+    ENVIRONMENT "VK_ICD_FILENAMES=${_PANTHOR_LVP_ICD}"
 )
 
 add_executable(test_fuzzer_lane_c_e2e tests/test_fuzzer_lane_c_e2e.cpp)
@@ -122,7 +126,7 @@ add_dependencies(test_panthor_fuzzer_smoke
 )
 add_test(NAME test_panthor_fuzzer_smoke COMMAND test_panthor_fuzzer_smoke)
 set_tests_properties(test_panthor_fuzzer_smoke PROPERTIES
-    ENVIRONMENT "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json"
+    ENVIRONMENT "VK_ICD_FILENAMES=${_PANTHOR_LVP_ICD}"
 )
 
 if(PANTHOR_FUZZER_ASAN)

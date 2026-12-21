@@ -527,7 +527,7 @@ static void try_register_phys_slab_on_dev(struct vulkend_device *dev) {
     if (!dev || !ukshim_phys_arena_get_slab) return;
     ukshim_phys_slab_info_bridge_t slab_info{};
     if (ukshim_phys_arena_get_slab(&slab_info) && slab_info.host_base && slab_info.size_bytes > 0) {
-        (void)vulkend_register_phys_slab(dev, slab_info.host_base, slab_info.size_bytes, slab_info.phys_base);
+        (void)vulkend_register_phys_slab_fd(dev, slab_info.host_base, slab_info.size_bytes, slab_info.phys_base, slab_info.memfd);
     }
 }
 

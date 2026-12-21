@@ -76,6 +76,17 @@ static void *dispatch_key(const void *obj) {
     return *(void *const *)obj;
 }
 
+static void wsi_layer_atexit_stats(void) {
+    pthread_mutex_lock(&g_mu);
+    for (DeviceState *d = g_devices; d; d = d->next) {
+        fprintf(stderr,
+                "[wsi_host_present] atexit: presents=%llu bridge=%d\n",
+                (unsigned long long)d->total_presents,
+                d->has_dmabuf_bridge ? 1 : 0);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
 static bool stats_enabled(void) {
     const char *e = getenv("VULKEND_WSI_LAYER_STATS");
     return e && e[0] != '\0' && strcmp(e, "0") != 0;
@@ -230,10 +241,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL hp_CreateDevice(
     ds->queue_present =
         (PFN_vkQueuePresentKHR)next_gdpa(*pDevice, "vkQueuePresentKHR");
 
+    static bool g_atexit_registered = false;
     pthread_mutex_lock(&g_mu);
     ds->has_dmabuf_bridge = (get_dmabuf_bridge_locked() != NULL);
     ds->next = g_devices;
     g_devices = ds;
+    if (stats_enabled()) {
+        fprintf(stderr, "[wsi_host_present] active: bridge=%d\n",
+                ds->has_dmabuf_bridge ? 1 : 0);
+        if (!g_atexit_registered) {
+            g_atexit_registered = true;
+            atexit(wsi_layer_atexit_stats);
+        }
+    }
     pthread_mutex_unlock(&g_mu);
     return VK_SUCCESS;
 }

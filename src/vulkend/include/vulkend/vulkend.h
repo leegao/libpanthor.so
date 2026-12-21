@@ -225,6 +225,12 @@ int vulkend_register_phys_slab(struct vulkend_device *dev,
                                size_t size_bytes,
                                uint64_t phys_base);
 
+int vulkend_register_phys_slab_fd(struct vulkend_device *dev,
+                                  void *host_base,
+                                  size_t size_bytes,
+                                  uint64_t phys_base,
+                                  int memfd);
+
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats);
 struct vulkend_mem *vulkend_device_mem(struct vulkend_device *dev);
 

@@ -4,7 +4,13 @@
 #include <thread>
 #include <cstdlib>
 #include <sys/mman.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/udmabuf.h>
+#endif
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
@@ -1001,6 +1007,7 @@ bool VulkanRuntime::create_device() {
     LOAD_DEV(cmd_end_render_pass, "vkCmdEndRenderPass");
     LOAD_DEV(get_mem_host_ptr_props, "vkGetMemoryHostPointerPropertiesEXT");
     LOAD_DEV(get_memory_fd, "vkGetMemoryFdKHR");
+    LOAD_DEV(get_memory_fd_props, "vkGetMemoryFdPropertiesKHR");
     LOAD_DEV(get_img_subresource_layout, "vkGetImageSubresourceLayout");
     if (!vk_.cmd_end_rendering) {
         LOAD_DEV(cmd_end_rendering, "vkCmdEndRenderingKHR");
@@ -3007,8 +3014,10 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                 if (src) {
                     it->second.last_guest_hash = fnv1a_bytes_64(src, tight_bytes);
                 }
-                /* Keep raw strided guest hash in sync so RT->Texture hits ResidentSurfaceCache
-                 * even after a full D2H flush (fixes 0% hit rate on AIO/DXVK multi-pass RTs). */
+                /* Keep raw strided guest hash in sync so RT->Texture and LOAD_OP_LOAD
+                 * hit ResidentSurfaceCache even after a full D2H flush. Always clear first
+                 * so a discontiguous or AFBC surface never retains a stale raw hash. */
+                it->second.last_raw_guest_hash = 0;
                 const auto sbf = static_cast<vulkend_block_format_t>(swb.key.block_format);
                 if (sbf != VULKEND_BLOCK_AFBC && sbf != VULKEND_BLOCK_AFBC_TILED) {
                     const size_t raw_bytes =
@@ -3058,7 +3067,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     return ok;
 }
 
-int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base) {
+int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base, int memfd) {
     HostDrmPassthroughGuard drm_guard;
     std::lock_guard<std::mutex> lock(exec_mu_);
     if (!env_.uma_zerocopy) return 1;
@@ -3148,6 +3157,106 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
             }
         }
     }
+#if defined(__linux__)
+    /* RADV AMDGPU_GEM_USERPTR_ANONONLY rejects file-backed memfd VMAs with VK_ERROR_UNKNOWN (-13).
+     * When a backing memfd is provided and VK_EXT_external_memory_dma_buf is available, fall back
+     * to /dev/udmabuf (UDMABUF_CREATE) + VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT. */
+    if (memfd >= 0 && has_ext_mem_fd_ && has_ext_mem_dmabuf_) {
+        const int ufd = ::open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+        if (ufd < 0) {
+            std::fprintf(stderr,
+                         "[vulkend:uma] register_phys_slab host_ptr failed (step=%s rc=%d); "
+                         "udmabuf fallback open(/dev/udmabuf) failed errno=%d (%s) "
+                         "(tip: sudo chmod 666 /dev/udmabuf to unlock RADV UMA zero-copy)\n",
+                         last_step ? last_step : "?", static_cast<int>(last_rc),
+                         errno, std::strerror(errno));
+            return 1;
+        }
+        std::vector<size_t> udmabuf_chunks;
+        if (env_.uma_max_chunk_bytes > 0u && env_.uma_max_chunk_bytes < size_bytes) {
+            udmabuf_chunks.push_back(env_.uma_max_chunk_bytes);
+        } else {
+            /* Default Linux udmabuf.size_limit_mb is 64 MiB; try 64 MiB then 32 MiB. */
+            if (size_bytes >= (64u * 1024u * 1024u)) udmabuf_chunks.push_back(64u * 1024u * 1024u);
+            if (size_bytes >= (32u * 1024u * 1024u)) udmabuf_chunks.push_back(32u * 1024u * 1024u);
+            if (udmabuf_chunks.empty()) udmabuf_chunks.push_back(size_bytes);
+        }
+        const char *dma_step = "unknown";
+        VkResult dma_rc = VK_SUCCESS;
+        int dma_errno = 0;
+        for (bool req_coh : {true, false}) {
+            for (size_t csz : udmabuf_chunks) {
+                const size_t eff_chunk = (csz >= size_bytes) ? size_bytes : (csz & ~static_cast<size_t>(4095u));
+                if (eff_chunk < 4096u) continue;
+                std::vector<ImportedPhysSlab> staged;
+                bool chunk_ok = true;
+                for (size_t off = 0; off < size_bytes; off += eff_chunk) {
+                    const size_t cur_sz = std::min(eff_chunk, size_bytes - off);
+                    struct udmabuf_create uc{};
+                    uc.memfd = static_cast<uint32_t>(memfd);
+                    uc.flags = UDMABUF_FLAGS_CLOEXEC;
+                    uc.offset = static_cast<uint64_t>(off);
+                    uc.size = static_cast<uint64_t>(cur_sz);
+                    const int dmabuf_fd = ::ioctl(ufd, UDMABUF_CREATE, &uc);
+                    if (dmabuf_fd < 0) {
+                        dma_step = "UDMABUF_CREATE";
+                        dma_errno = errno;
+                        chunk_ok = false;
+                        break;
+                    }
+                    VkBuffer buf = VK_NULL_HANDLE;
+                    VkDeviceMemory mem = VK_NULL_HANDLE;
+                    if (!try_import_dmabuf_buffer(dmabuf_fd, cur_sz, &buf, &mem,
+                                                  req_coh, &dma_step, &dma_rc)) {
+                        chunk_ok = false;
+                        break;
+                    }
+                    VkBufferDeviceAddressInfo bdai{};
+                    bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                    bdai.buffer = buf;
+                    const uint64_t bda = vk_.get_buf_bda(device_, &bdai);
+                    if (bda == 0) {
+                        dma_step = "vkGetBufferDeviceAddress";
+                        dma_rc = VK_ERROR_UNKNOWN;
+                        vk_.destroy_buffer(device_, buf, nullptr);
+                        vk_.free_mem(device_, mem, nullptr);
+                        chunk_ok = false;
+                        break;
+                    }
+                    ImportedPhysSlab slab{};
+                    slab.host_base = base_addr + off;
+                    slab.size_bytes = cur_sz;
+                    slab.phys_base = phys_base + off;
+                    slab.buf = buf;
+                    slab.mem = mem;
+                    slab.buf_offset_base = 0u;
+                    slab.bda_base = bda;
+                    staged.push_back(slab);
+                }
+                if (chunk_ok) {
+                    ::close(ufd);
+                    for (const auto &st : staged) imported_slabs_.push_back(st);
+                    if (env_.profile_level > 0 || env_.vulkend_debug) {
+                        std::fprintf(stderr,
+                                     "[vulkend:uma] registered slab via udmabuf base=%p size=%zu chunk=%zu coherent=%d total_slabs=%zu\n",
+                                     host_base, size_bytes, eff_chunk, req_coh ? 1 : 0, imported_slabs_.size());
+                    }
+                    return 0;
+                }
+                for (const auto &st : staged) {
+                    vk_.destroy_buffer(device_, st.buf, nullptr);
+                    vk_.free_mem(device_, st.mem, nullptr);
+                }
+            }
+        }
+        ::close(ufd);
+        std::fprintf(stderr,
+                     "[vulkend:uma] register_phys_slab failed host_ptr(step=%s rc=%d) udmabuf(step=%s rc=%d errno=%d)\n",
+                     last_step ? last_step : "?", static_cast<int>(last_rc),
+                     dma_step ? dma_step : "?", static_cast<int>(dma_rc), dma_errno);
+        return 1;
+    }
+#endif
     std::fprintf(stderr, "[vulkend:uma] register_phys_slab failed base=%p size=%zu step=%s rc=%d\n",
                  host_base, size_bytes, last_step ? last_step : "?", static_cast<int>(last_rc));
     return 1;
@@ -3642,6 +3751,111 @@ bool VulkanRuntime::try_import_host_buffer(void *host_ptr, size_t size,
     *out_buf = buf;
     *out_mem = mem;
     *out_offset = sub_off;
+    return true;
+}
+
+bool VulkanRuntime::try_import_dmabuf_buffer(int dmabuf_fd, size_t size,
+                                             VkBuffer *out_buf, VkDeviceMemory *out_mem,
+                                             bool require_coherent,
+                                             const char **out_fail_step,
+                                             VkResult *out_fail_rc) const {
+    auto fail = [&](const char *step, VkResult rc, bool close_fd) {
+        if (close_fd && dmabuf_fd >= 0) ::close(dmabuf_fd);
+        if (out_fail_step) *out_fail_step = step;
+        if (out_fail_rc) *out_fail_rc = rc;
+        return false;
+    };
+    if (!has_ext_mem_fd_ || !has_ext_mem_dmabuf_ || dmabuf_fd < 0 || size == 0u) {
+        return fail("dmabuf_precondition", VK_ERROR_FEATURE_NOT_PRESENT, true);
+    }
+
+    VkExternalMemoryBufferCreateInfo ext_bci{};
+    ext_bci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ext_bci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.pNext = &ext_bci;
+    bci.size = static_cast<VkDeviceSize>(size);
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                (has_bda_ ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) : 0u);
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkResult vr = vk_.create_buffer(device_, &bci, nullptr, &buf);
+    if (vr != VK_SUCCESS) {
+        return fail("dmabuf_vkCreateBuffer", vr, true);
+    }
+
+    VkMemoryRequirements mem_req{};
+    vk_.get_buf_mem_req(device_, buf, &mem_req);
+
+    uint32_t type_bits = mem_req.memoryTypeBits;
+    if (vk_.get_memory_fd_props) {
+        VkMemoryFdPropertiesKHR fd_props{};
+        fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+        vr = vk_.get_memory_fd_props(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                                     dmabuf_fd, &fd_props);
+        if (vr != VK_SUCCESS) {
+            vk_.destroy_buffer(device_, buf, nullptr);
+            return fail("vkGetMemoryFdPropertiesKHR", vr, true);
+        }
+        type_bits &= fd_props.memoryTypeBits;
+    }
+
+    uint32_t mem_type = find_mem_type(
+        type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mem_type == UINT32_MAX && !require_coherent) {
+        mem_type = find_mem_type(type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    }
+    if (mem_type == UINT32_MAX && !require_coherent) {
+        mem_type = find_mem_type(type_bits, 0u);
+    }
+    if (mem_type == UINT32_MAX) {
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return fail("dmabuf_find_mem_type", VK_ERROR_FEATURE_NOT_PRESENT, true);
+    }
+
+    VkMemoryDedicatedAllocateInfo ded{};
+    ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    ded.buffer = buf;
+
+    VkMemoryAllocateFlagsInfo maf{};
+    maf.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    maf.pNext = &ded;
+    maf.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+    VkImportMemoryFdInfoKHR imp{};
+    imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+    imp.pNext = has_bda_ ? static_cast<const void *>(&maf) : static_cast<const void *>(&ded);
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    imp.fd = dmabuf_fd;
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &imp;
+    mai.allocationSize = std::max<VkDeviceSize>(static_cast<VkDeviceSize>(size), mem_req.size);
+    mai.memoryTypeIndex = mem_type;
+
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    vr = vk_.alloc_mem(device_, &mai, nullptr, &mem);
+    if (vr != VK_SUCCESS) {
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return fail("dmabuf_vkAllocateMemory", vr, true);
+    }
+    /* Per Vulkan spec, vkAllocateMemory takes ownership of dmabuf_fd on success. */
+    vr = vk_.bind_buf_mem(device_, buf, mem, 0);
+    if (vr != VK_SUCCESS) {
+        vk_.free_mem(device_, mem, nullptr);
+        vk_.destroy_buffer(device_, buf, nullptr);
+        return fail("dmabuf_vkBindBufferMemory", vr, false);
+    }
+
+    *out_buf = buf;
+    *out_mem = mem;
     return true;
 }
 

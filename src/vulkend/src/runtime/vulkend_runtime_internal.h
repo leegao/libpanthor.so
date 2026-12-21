@@ -160,6 +160,7 @@ struct VkDispatch {
     PFN_vkCmdEndRenderPass cmd_end_render_pass = nullptr;
     PFN_vkGetMemoryHostPointerPropertiesEXT get_mem_host_ptr_props = nullptr;
     PFN_vkGetMemoryFdKHR get_memory_fd = nullptr;
+    PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_props = nullptr;
     PFN_vkGetImageSubresourceLayout get_img_subresource_layout = nullptr;
     PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
     PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
@@ -882,7 +883,7 @@ public:
     int flush_pending(vulkend_stats_t *stats);
     int flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *stats);
     int flush_va_range(uint32_t as_nr, uint64_t guest_va, size_t size_bytes, vulkend_stats_t *stats);
-    int register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base);
+    int register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base, int memfd = -1);
     int export_surface_dmabuf(uint32_t as_nr, uint64_t guest_va,
                               int *out_fd, uint64_t *out_modifier, uint32_t *out_stride);
     int export_surface_dmabuf_sync(uint32_t as_nr, uint64_t guest_va,
@@ -1010,6 +1011,11 @@ private:
                                 bool require_coherent = false,
                                 const char **out_fail_step = nullptr,
                                 VkResult *out_fail_rc = nullptr) const;
+    bool try_import_dmabuf_buffer(int dmabuf_fd, size_t size,
+                                  VkBuffer *out_buf, VkDeviceMemory *out_mem,
+                                  bool require_coherent = false,
+                                  const char **out_fail_step = nullptr,
+                                  VkResult *out_fail_rc = nullptr) const;
     bool resolve_uma_bda(const void *host_ptr, uint64_t *out_bda) const;
     bool resolve_uma_buffer(const void *host_ptr, size_t size_bytes,
                             VkBuffer *out_buf, VkDeviceSize *out_offset,

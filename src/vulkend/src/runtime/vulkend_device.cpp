@@ -510,7 +510,16 @@ int vulkend_register_phys_slab(struct vulkend_device *dev,
                                size_t size_bytes,
                                uint64_t phys_base) {
     if (!dev || !host_base || size_bytes == 0) return -1;
-    return dev->runtime.register_phys_slab(host_base, size_bytes, phys_base);
+    return dev->runtime.register_phys_slab(host_base, size_bytes, phys_base, -1);
+}
+
+int vulkend_register_phys_slab_fd(struct vulkend_device *dev,
+                                  void *host_base,
+                                  size_t size_bytes,
+                                  uint64_t phys_base,
+                                  int memfd) {
+    if (!dev || !host_base || size_bytes == 0) return -1;
+    return dev->runtime.register_phys_slab(host_base, size_bytes, phys_base, memfd);
 }
 
 uint64_t vulkend_get_timeline_value(const struct vulkend_device *dev) {
