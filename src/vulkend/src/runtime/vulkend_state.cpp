@@ -1031,7 +1031,8 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
 }
 
 bool VulkanRuntime::ensure_tile_compute_resources_locked() {
-    if (tile_detile_pipe_ != VK_NULL_HANDLE && tile_retile_pipe_ != VK_NULL_HANDLE) {
+    if (tile_detile_pipe_ != VK_NULL_HANDLE && tile_retile_pipe_ != VK_NULL_HANDLE &&
+        afbc_decode_pipe_ != VK_NULL_HANDLE && afbc_encode_pipe_ != VK_NULL_HANDLE) {
         return true;
     }
     if (device_ == VK_NULL_HANDLE || !vk_.create_desc_set_layout || !vk_.create_pipeline_layout ||
@@ -1094,6 +1095,12 @@ bool VulkanRuntime::ensure_tile_compute_resources_locked() {
     if (!build_pipe(kSpvLinearToUInterleaved, sizeof(kSpvLinearToUInterleaved), &tile_retile_mod_, &tile_retile_pipe_)) {
         return false;
     }
+    if (!build_pipe(kSpvAfbc16x16Decode, sizeof(kSpvAfbc16x16Decode), &afbc_decode_mod_, &afbc_decode_pipe_)) {
+        return false;
+    }
+    if (!build_pipe(kSpvAfbc16x16Encode, sizeof(kSpvAfbc16x16Encode), &afbc_encode_mod_, &afbc_encode_pipe_)) {
+        return false;
+    }
     return true;
 }
 
@@ -1114,6 +1121,22 @@ void VulkanRuntime::destroy_tile_compute_resources_locked() {
     if (tile_retile_mod_ != VK_NULL_HANDLE && vk_.destroy_shader_module) {
         vk_.destroy_shader_module(device_, tile_retile_mod_, nullptr);
         tile_retile_mod_ = VK_NULL_HANDLE;
+    }
+    if (afbc_decode_pipe_ != VK_NULL_HANDLE && vk_.destroy_pipeline) {
+        vk_.destroy_pipeline(device_, afbc_decode_pipe_, nullptr);
+        afbc_decode_pipe_ = VK_NULL_HANDLE;
+    }
+    if (afbc_encode_pipe_ != VK_NULL_HANDLE && vk_.destroy_pipeline) {
+        vk_.destroy_pipeline(device_, afbc_encode_pipe_, nullptr);
+        afbc_encode_pipe_ = VK_NULL_HANDLE;
+    }
+    if (afbc_decode_mod_ != VK_NULL_HANDLE && vk_.destroy_shader_module) {
+        vk_.destroy_shader_module(device_, afbc_decode_mod_, nullptr);
+        afbc_decode_mod_ = VK_NULL_HANDLE;
+    }
+    if (afbc_encode_mod_ != VK_NULL_HANDLE && vk_.destroy_shader_module) {
+        vk_.destroy_shader_module(device_, afbc_encode_mod_, nullptr);
+        afbc_encode_mod_ = VK_NULL_HANDLE;
     }
     if (tile_pipe_layout_ != VK_NULL_HANDLE && vk_.destroy_pipeline_layout) {
         vk_.destroy_pipeline_layout(device_, tile_pipe_layout_, nullptr);
@@ -1180,6 +1203,65 @@ bool VulkanRuntime::dispatch_gpu_tile_op_locked(VkCommandBuffer cmd,
     vk_.cmd_push_constants(cmd, tile_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
     vk_.cmd_dispatch(cmd, tiles_x, tiles_y, 1u);
 
+    if (stats) stats->gpu_tile_dispatches++;
+    prof_totals_.gpu_tile_dispatches++;
+    return true;
+}
+
+bool VulkanRuntime::dispatch_gpu_afbc_op_locked(VkCommandBuffer cmd,
+                                                bool is_encode,
+                                                VkBuffer src_buf, VkDeviceSize src_off, VkDeviceSize src_size,
+                                                VkBuffer dst_buf, VkDeviceSize dst_off, VkDeviceSize dst_size,
+                                                uint32_t width, uint32_t height, uint32_t bpp,
+                                                uint32_t linear_row_stride,
+                                                uint32_t body_off_bytes,
+                                                vulkend_stats_t *stats) {
+    if (cmd == VK_NULL_HANDLE || (bpp != 4u && bpp != 8u && bpp != 16u) ||
+        (linear_row_stride & 3u) != 0u || (body_off_bytes & 3u) != 0u ||
+        !ensure_tile_compute_resources_locked()) {
+        return false;
+    }
+    VkDescriptorPool pool = desc_pool();
+    if (pool == VK_NULL_HANDLE || !vk_.alloc_desc_sets || !vk_.update_desc_sets ||
+        !vk_.cmd_bind_pipeline || !vk_.cmd_bind_desc_sets || !vk_.cmd_push_constants || !vk_.cmd_dispatch) {
+        return false;
+    }
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ds_ai.descriptorPool = pool;
+    ds_ai.descriptorSetCount = 1u;
+    ds_ai.pSetLayouts = &tile_desc_set_layout_;
+    if (vk_.alloc_desc_sets(device_, &ds_ai, &ds) != VK_SUCCESS) {
+        return false;
+    }
+    VkDescriptorBufferInfo buf_infos[2]{};
+    buf_infos[0] = {src_buf, src_off, src_size};
+    buf_infos[1] = {dst_buf, dst_off, dst_size};
+    VkWriteDescriptorSet writes[2]{};
+    for (uint32_t i = 0; i < 2u; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = ds;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1u;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &buf_infos[i];
+    }
+    vk_.update_desc_sets(device_, 2u, writes, 0u, nullptr);
+    emit_full_barrier_locked(cmd);
+    VkPipeline pipe = is_encode ? afbc_encode_pipe_ : afbc_decode_pipe_;
+    vk_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vk_.cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tile_pipe_layout_, 0u, 1u, &ds, 0u, nullptr);
+    const uint32_t tiles_x = (width + 15u) / 16u;
+    const uint32_t tiles_y = (height + 15u) / 16u;
+    TileComputePushConstants pc{};
+    pc.width = width;
+    pc.height = height;
+    pc.words_per_px = bpp / 4u;
+    pc.tiles_x = tiles_x;
+    pc.linear_row_words = linear_row_stride / 4u;
+    pc.body_off_words = body_off_bytes / 4u;
+    vk_.cmd_push_constants(cmd, tile_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+    vk_.cmd_dispatch(cmd, tiles_x, tiles_y, 1u);
     if (stats) stats->gpu_tile_dispatches++;
     prof_totals_.gpu_tile_dispatches++;
     return true;
@@ -1279,6 +1361,32 @@ bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
                             e.key.width, e.key.height, e.bpp, e.key.width * e.bpp, stats)) {
                         swb.tiled_readback = tiled_rb;
                         swb.tiled_bytes = tiled_bytes;
+                        swb.already_tiled = true;
+                    }
+                }
+            }
+        } else if (env_.gpu_detile &&
+                   static_cast<vulkend_block_format_t>(e.key.block_format) == VULKEND_BLOCK_AFBC &&
+                   e.afbc_desc.sb_size == VULKEND_AFBC_SB_16X16 &&
+                   !e.afbc_desc.ytr && !e.afbc_desc.tiled_headers && !e.afbc_desc.split_block &&
+                   (e.bpp == 4u || e.bpp == 8u || e.bpp == 16u)) {
+            vulkend_afbc_desc_t ad = e.afbc_desc;
+            ad.width = e.key.width;
+            ad.height = e.key.height;
+            ad.bpp = e.bpp;
+            size_t hdr_b = 0, body_off = 0, total_b = 0;
+            if (vulkend_afbc_calc_layout(&ad, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE &&
+                total_b > 0u && (body_off & 3u) == 0u) {
+                ArenaAllocation afbc_rb{};
+                if (arena_alloc(total_b, 64u, &afbc_rb, stats)) {
+                    if (dispatch_gpu_afbc_op_locked(
+                            cmd, /*is_encode=*/true,
+                            rb.buffer, rb.offset, tight_bytes,
+                            afbc_rb.buffer, afbc_rb.offset, total_b,
+                            e.key.width, e.key.height, e.bpp, e.key.width * e.bpp,
+                            static_cast<uint32_t>(body_off), stats)) {
+                        swb.tiled_readback = afbc_rb;
+                        swb.tiled_bytes = total_b;
                         swb.already_tiled = true;
                     }
                 }
@@ -1538,7 +1646,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (!create_owned_image(*this, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D,
                                 VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
                                 VK_SAMPLE_COUNT_1_BIT, 1, 1, 1, 1, 1,
-                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                 nullptr, &dt)) {
             cleanup();
             return false;
@@ -1564,7 +1673,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
     /* Create or reuse 1x MRT color attachment images (Workstream 3A.2 resident VRAM cache). */
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
-        if (!is_msaa && !has_input_attachments && pass->rts[i].guest_va != 0 &&
+        if (!is_msaa && pass->rts[i].guest_va != 0 &&
             rt_fmts[i].bytes_per_block > 0u) {
             ResidentSurfaceKey rkey{};
             rkey.as_nr = pass->as_nr;
@@ -1624,7 +1733,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (ds_fmt.is_depth) ds_aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
         if (ds_fmt.is_stencil) ds_aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
         if (ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT ||
-            ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+            ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+            ds_fmt.vk_format == VK_FORMAT_D24_UNORM_S8_UINT ||
+            ds_fmt.vk_format == VK_FORMAT_X8_D24_UNORM_PACK32) {
             ds_res_bpp = 4u;
         } else if (ds_fmt.vk_format == VK_FORMAT_D16_UNORM) {
             ds_res_bpp = 2u;
@@ -1687,14 +1798,23 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const bool indirect_uma_eligible =
         pass->indirect_draw && pass->indirect_count_va == 0 &&
         env_.uma_zerocopy && !imported_slabs_.empty();
+    const bool legacy_rp_batchable = (!use_legacy_rp || has_input_attachments);
     const bool can_batch_gfx =
         allow_async_batch &&
         cfg_.mode == VULKEND_MODE_VULKAN_ONLY &&
-        !dump_enabled && !use_legacy_rp && !is_msaa &&
+        !dump_enabled && legacy_rp_batchable && !is_msaa &&
         !want_occ && !want_ts &&
         (!pass->indirect_draw || indirect_uma_eligible) &&
-        (!ds_needs_readback || resident_ds != nullptr) &&
-        !has_input_attachments;
+        (!ds_needs_readback || resident_ds != nullptr);
+    if (!can_batch_gfx && allow_async_batch && cfg_.mode == VULKEND_MODE_VULKAN_ONLY && !dump_enabled) {
+        if (!legacy_rp_batchable) prof_totals_.nb_legacy_rp++;
+        if (is_msaa) prof_totals_.nb_msaa++;
+        if (want_occ) prof_totals_.nb_occ++;
+        if (want_ts) prof_totals_.nb_ts++;
+        if (pass->indirect_draw && !indirect_uma_eligible) prof_totals_.nb_indirect++;
+        if (ds_needs_readback && resident_ds == nullptr) prof_totals_.nb_ds_rb++;
+        if (has_input_attachments && !legacy_rp_batchable) prof_totals_.nb_input_att++;
+    }
 
     const bool lazy_d2h_enabled = env_.lazy_d2h;
     /* Flush any open batch before non-batchable passes or when hitting batch kick cap.
@@ -1749,6 +1869,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         uint32_t mip_levels = 1;
         uint32_t array_layers = 1;
         std::vector<VkBufferImageCopy> regions;
+        bool gpu_afbc_decode = false;
+        ArenaAllocation afbc_src{};
+        size_t afbc_src_bytes = 0;
+        uint32_t afbc_bpp = 0;
+        uint32_t afbc_body_off = 0;
     };
     std::vector<PendingImgUpload> uploads;
 
@@ -2037,9 +2162,18 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 }
             }
 
+            if (!can_cache_tex) {
+                if (!is_identity_swizzle(td.swizzle)) prof_totals_.tex_miss_swizzle++;
+                else prof_totals_.tex_miss_uncacheable++;
+            } else if (!tre) {
+                prof_totals_.tex_miss_cold++;
+            } else {
+                prof_totals_.tex_miss_hash++;
+            }
             ResidentSurfaceEntry *cache_dst = nullptr;
             if (can_cache_tex && tex_raw_hash != 0u &&
-                (!tre || (batch_.cmd == VK_NULL_HANDLE && !tre->dirty_on_gpu))) {
+                (!tre || (!tre->dirty_on_gpu &&
+                          (batch_.cmd == VK_NULL_HANDLE || tre->last_verified_batch_seq != batch_seq_)))) {
                 const uint32_t eff_stride =
                     (tkey.block_format == static_cast<uint32_t>(VULKEND_BLOCK_AFBC) ||
                      tkey.block_format == static_cast<uint32_t>(VULKEND_BLOCK_AFBC_TILED))
@@ -2060,7 +2194,48 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             const uint32_t total_slices = layers * depth;
             std::vector<uint8_t> linear_tex;
             std::vector<VkBufferImageCopy> mip_regions;
-            if (td.surfaces_va != 0u && (mips > 1u || layers > 1u)) {
+            bool use_gpu_afbc_dec = false;
+            ArenaAllocation afbc_src_alloc{};
+            size_t afbc_src_bytes = 0;
+            uint32_t afbc_body_off = 0;
+            if (env_.gpu_detile && !env_.dump_passes && !sw_decode_etc2 &&
+                td.block_format == VULKEND_BLOCK_AFBC && total_slices == 1u && mips == 1u &&
+                td.afbc_desc.sb_size == VULKEND_AFBC_SB_16X16 &&
+                !td.afbc_desc.ytr && !td.afbc_desc.tiled_headers && !td.afbc_desc.split_block &&
+                (tfmt.bytes_per_block == 4u || tfmt.bytes_per_block == 8u || tfmt.bytes_per_block == 16u)) {
+                vulkend_afbc_desc_t ad = td.afbc_desc;
+                ad.width = td.width; ad.height = td.height; ad.bpp = tfmt.bytes_per_block;
+                size_t hdr_b = 0, body_off = 0, total_b = 0;
+                if (vulkend_afbc_calc_layout(&ad, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE &&
+                    total_b > 0u && (body_off & 3u) == 0u) {
+                    std::vector<uint8_t> raw_afbc(total_b);
+                    if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va, raw_afbc.data(), total_b, VULKEND_ACCESS_READ).ok) {
+                        const uint32_t sb_cols = (td.width + 15u) / 16u;
+                        const uint32_t sb_rows = (td.height + 15u) / 16u;
+                        const uint32_t num_sb = sb_cols * sb_rows;
+                        bool all_gpu_ok = true;
+                        for (uint32_t si = 0; si < num_sb; ++si) {
+                            uint32_t hw[4] = {};
+                            std::memcpy(hw, raw_afbc.data() + static_cast<size_t>(si) * 16u, 16u);
+                            const bool is_solid = (tfmt.bytes_per_block == 4u) &&
+                                                  (hw[0] == 0xFFFFFFFFu || (hw[0] == 0u && hw[1] == 0u));
+                            const bool is_raw = (hw[1] == 0x41041041u && hw[2] == 0x10410410u && hw[3] == 0x04104104u &&
+                                                 (hw[0] & 3u) == 0u &&
+                                                 static_cast<size_t>(hw[0]) + 256u * tfmt.bytes_per_block <= total_b);
+                            if (!is_solid && !is_raw) { all_gpu_ok = false; break; }
+                        }
+                        if (all_gpu_ok && arena_alloc(total_b, 64u, &afbc_src_alloc, stats)) {
+                            std::memcpy(afbc_src_alloc.cpu_ptr, raw_afbc.data(), total_b);
+                            afbc_src_bytes = total_b;
+                            afbc_body_off = static_cast<uint32_t>(body_off);
+                            use_gpu_afbc_dec = true;
+                        }
+                    }
+                }
+            }
+            if (use_gpu_afbc_dec) {
+                /* Decoded directly on host GPU via kSpvAfbc16x16Decode into staging buffer. */
+            } else if (td.surfaces_va != 0u && (mips > 1u || layers > 1u)) {
                 for (uint32_t m = 0u; m < mips; ++m) {
                     const uint32_t mw = std::max(1u, td.width >> m);
                     const uint32_t mh = std::max(1u, td.height >> m);
@@ -2159,12 +2334,17 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                               dump_dir, static_cast<unsigned long long>(cur_seq), td.slot);
                 dump_surface_ppm(tpath, linear_tex.data(), td.width, td.height, tfmt.bytes_per_block);
             }
+            const size_t stg_bytes = use_gpu_afbc_dec
+                                         ? (static_cast<size_t>(td.width) * td.height * tfmt.bytes_per_block)
+                                         : linear_tex.size();
             ArenaAllocation stg{};
-            if (!arena_alloc(linear_tex.size(), 64u, &stg, stats)) {
+            if (!arena_alloc(stg_bytes, 64u, &stg, stats)) {
                 cleanup();
                 return false;
             }
-            std::memcpy(stg.cpu_ptr, linear_tex.data(), linear_tex.size());
+            if (!use_gpu_afbc_dec) {
+                std::memcpy(stg.cpu_ptr, linear_tex.data(), linear_tex.size());
+            }
             for (auto &reg : mip_regions) {
                 reg.bufferOffset += stg.offset;
             }
@@ -2182,6 +2362,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             up.mip_levels = mips;
             up.array_layers = layers;
             up.regions = std::move(mip_regions);
+            if (use_gpu_afbc_dec) {
+                up.gpu_afbc_decode = true;
+                up.afbc_src = afbc_src_alloc;
+                up.afbc_src_bytes = afbc_src_bytes;
+                up.afbc_bpp = tfmt.bytes_per_block;
+                up.afbc_body_off = afbc_body_off;
+            }
             uploads.push_back(std::move(up));
 
             if (cache_dst) {
@@ -2914,7 +3101,21 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const uint64_t sh_misses_before = stats ? stats->shader_module_misses : 0u;
     CachedGraphicsPso pso{};
     bool illegal_enc = false;
-    if (!shader_cache_.get_or_create_graphics(&vs_req, &fs_req, state_hash, &pipe_ci,
+    bool use_shader_obj = false;
+    VkShaderEXT vs_shader_ext = VK_NULL_HANDLE;
+    VkShaderEXT fs_shader_ext = VK_NULL_HANDLE;
+    if (has_shader_object_ && env_.shader_object_enabled && !use_legacy_rp &&
+        has_eds1_ && has_eds2_ && has_eds3_ && vk_.cmd_bind_shaders_ext) {
+        if (shader_cache_.get_or_create_shader_object(&vs_req, VK_SHADER_STAGE_VERTEX_BIT,
+                                                      VK_SHADER_STAGE_FRAGMENT_BIT,
+                                                      &vs_shader_ext, &illegal_enc) &&
+            shader_cache_.get_or_create_shader_object(&fs_req, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                                      0u, &fs_shader_ext, &illegal_enc)) {
+            use_shader_obj = true;
+        }
+    }
+    if (!use_shader_obj &&
+        !shader_cache_.get_or_create_graphics(&vs_req, &fs_req, state_hash, &pipe_ci,
                                               &pso, stats, &illegal_enc)) {
         if (illegal_enc) {
             vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
@@ -3441,7 +3642,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const uint32_t eff_layer_count = (eff_view_mask != 0u) ? 1u : (pass->layer_count > 1u ? pass->layer_count : 1u);
 
     bool coalesce_into_open_rp = false;
-    if (can_batch_gfx && coalesce_draws_enabled && batch_.cmd != VK_NULL_HANDLE &&
+    if (can_batch_gfx && coalesce_draws_enabled && !use_legacy_rp && batch_.cmd != VK_NULL_HANDLE &&
         batch_.active_rp.open && dummy_tex_ready_ &&
         uploads.empty() && resident_tex_barriers.empty() &&
         batch_.active_rp.rt_count == pass->rt_count &&
@@ -3537,9 +3738,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
     VkDescriptorImageInfo s3_inputs[VULKEND_MAX_COLOR_RTS] = {};
     for (uint32_t i = 0; i < VULKEND_MAX_COLOR_RTS; ++i) {
-        uint32_t src_rt = (i < pass->rt_count) ? i : 0u;
-        s3_inputs[i].imageView = is_msaa ? msaa_rt_images[src_rt].view : rt_images[src_rt].view;
-        s3_inputs[i].imageLayout = rt_att_layout;
+        if (!has_input_attachments && dummy_tex_view_ != VK_NULL_HANDLE) {
+            s3_inputs[i].imageView = dummy_tex_view_;
+            s3_inputs[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        } else {
+            uint32_t src_rt = (i < pass->rt_count) ? i : 0u;
+            s3_inputs[i].imageView = is_msaa ? msaa_rt_images[src_rt].view : rt_images[src_rt].view;
+            s3_inputs[i].imageLayout = rt_att_layout;
+        }
     }
 
     bool all_tex_persistent = true;
@@ -3547,9 +3753,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (ti.view != VK_NULL_HANDLE) { all_tex_persistent = false; break; }
     }
     if (!samplers_to_destroy.empty()) all_tex_persistent = false;
-    bool all_rt_persistent = !is_msaa;
-    for (uint32_t i = 0; i < pass->rt_count && all_rt_persistent; ++i) {
-        if (!resident_rts[i]) all_rt_persistent = false;
+    bool all_rt_persistent = !has_input_attachments ? (dummy_tex_view_ != VK_NULL_HANDLE) : !is_msaa;
+    if (has_input_attachments) {
+        for (uint32_t i = 0; i < pass->rt_count && all_rt_persistent; ++i) {
+            if (!resident_rts[i]) all_rt_persistent = false;
+        }
     }
 
     VkDescriptorSet sets[4] = {};
@@ -3696,6 +3904,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
         /* Upload staged textures and pre-loaded LOAD_OP_LOAD RTs. */
         for (const auto &up : uploads) {
+            if (up.gpu_afbc_decode) {
+                dispatch_gpu_afbc_op_locked(
+                    cmd, /*is_encode=*/false,
+                    up.afbc_src.buffer, up.afbc_src.offset, up.afbc_src_bytes,
+                    up.staging.buffer, up.staging.offset, up.staging.size,
+                    up.width, up.height, up.afbc_bpp, up.width * up.afbc_bpp,
+                    up.afbc_body_off, stats);
+                emit_full_barrier_locked(cmd);
+            }
             emit_image_barrier(vk_, cmd, up.dst_image, up.aspect, up.mip_levels, up.array_layers,
                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                0, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -3932,7 +4149,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         prof_totals_.coalesced_draws++;
     }
 
-    vk_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pso.pipeline);
+    if (use_shader_obj) {
+        const VkShaderStageFlagBits so_stages[2] = {
+            VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT
+        };
+        const VkShaderEXT so_handles[2] = { vs_shader_ext, fs_shader_ext };
+        vk_.cmd_bind_shaders_ext(cmd, 2u, so_stages, so_handles);
+        prof_totals_.shader_obj_binds++;
+    } else {
+        vk_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pso.pipeline);
+    }
     if (use_push_set0) {
         vk_.cmd_push_desc_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_layout_,
                               0, 5, s0_writes);
@@ -4364,6 +4590,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             pe.view = ds_image.view;
             batch_.deferred_images.push_back(pe);
             ds_image = OwnedImage{};
+        }
+        if (legacy_fb_handle != VK_NULL_HANDLE) {
+            batch_.deferred_framebuffers.push_back(legacy_fb_handle);
+            legacy_fb_handle = VK_NULL_HANDLE;
         }
         for (VkSampler samp : samplers_to_destroy) {
             if (samp != VK_NULL_HANDLE) batch_.deferred_samplers.push_back(samp);

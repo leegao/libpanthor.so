@@ -197,6 +197,14 @@ static bool run_spirv_opt_o(const uint32_t *in_words, size_t in_count,
         }
     }
     std::remove(out_path.c_str());
+    if (!ok) {
+        static std::atomic<bool> s_warned{false};
+        if (!s_warned.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "[vulkend:spv_opt] WARNING: spirv-opt failed (bin='%s' wait_status=%d); "
+                                 "skipping disk cache write under opt key.\n",
+                         bin ? bin : "?", status);
+        }
+    }
     return ok;
 }
 
@@ -234,10 +242,14 @@ static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t
 
     DiskSpvHeader hdr{};
     ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+    static constexpr uint32_t kSpvDiskFlagOptimized = 16u;
     if (!ifs.good() || hdr.magic != kSpvDiskMagic || hdr.abi_version != kSpvDiskAbiVersion ||
         hdr.stage != static_cast<uint32_t>(req->stage) || hdr.req_key_hash != req_key_hash ||
         hdr.code_hash != req->code_hash || hdr.sec_hash != sec_hash ||
         hdr.word_count == 0u || hdr.word_count > (16u * 1024u * 1024u)) {
+        return false;
+    }
+    if (spirv_opt_enabled() && (hdr.flags & kSpvDiskFlagOptimized) == 0u) {
         return false;
     }
     out_words->resize(hdr.word_count);
@@ -270,7 +282,8 @@ static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t
 }
 
 static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_hash,
-                             uint64_t req_key_hash, const vulkend_spirv_output_t &spv) {
+                             uint64_t req_key_hash, const vulkend_spirv_output_t &spv,
+                             bool was_optimized = false) {
     if (!spv_disk_cache_enabled() || !req || req->code_hash == 0u || !spv.words || spv.word_count == 0u) {
         return;
     }
@@ -296,10 +309,12 @@ static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_h
     hdr.used_texture_mask = spv.used_texture_mask;
     hdr.used_sampler_mask = spv.used_sampler_mask;
     hdr.used_storage_img_mask = spv.used_storage_img_mask;
+    static constexpr uint32_t kSpvDiskFlagOptimized = 16u;
     hdr.flags = (spv.uses_bda ? 1u : 0u) |
                 (spv.uses_wls ? 2u : 0u) |
                 (spv.uses_discard ? 4u : 0u) |
-                (spv.writes_frag_depth ? 8u : 0u);
+                (spv.writes_frag_depth ? 8u : 0u) |
+                (was_optimized ? kSpvDiskFlagOptimized : 0u);
     hdr.spv_fnv1a = fnv1a_update(14695981039346656037ULL, spv.words,
                                  spv.word_count * sizeof(uint32_t));
 
@@ -351,7 +366,7 @@ ShaderCache::~ShaderCache() {
     stop_prelift_workers();
 }
 
-void ShaderCache::stop_prelift_workers() {
+void ShaderCache::stop_prelift_workers(bool during_exit) {
     try {
         {
             std::lock_guard<std::mutex> plk(prelift_mu_);
@@ -362,7 +377,7 @@ void ShaderCache::stop_prelift_workers() {
         for (auto &t : prelift_threads_) {
             if (t.joinable()) {
                 try {
-                    if (std::this_thread::get_id() == t.get_id()) {
+                    if (during_exit || std::this_thread::get_id() == t.get_id()) {
                         t.detach();
                     } else {
                         t.join();
@@ -392,6 +407,7 @@ void ShaderCache::stop_prelift_workers() {
 }
 
 void ShaderCache::prelift_worker_loop() {
+  try {
     for (;;) {
         PreliftJob job{};
         {
@@ -441,10 +457,12 @@ void ShaderCache::prelift_worker_loop() {
                     vulkend_spirv_output_t opt_out = tmp;
                     opt_out.words = opt_words.data();
                     opt_out.word_count = opt_words.size();
-                    save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, opt_out);
+                    save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, opt_out, /*was_optimized=*/true);
                     entry.words = std::move(opt_words);
                 } else {
-                    save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, tmp);
+                    if (!spirv_opt_enabled()) {
+                        save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, tmp, /*was_optimized=*/false);
+                    }
                     entry.words.assign(tmp.words, tmp.words + tmp.word_count);
                 }
                 entry.meta = tmp;
@@ -458,6 +476,9 @@ void ShaderCache::prelift_worker_loop() {
             if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
         }
     }
+  } catch (...) {
+    /* Swallow exceptions during process teardown so std::terminate() is never invoked. */
+  }
 }
 
 bool ShaderCache::prelift_async(const vulkend_shader_request_t *req) {
@@ -517,6 +538,26 @@ void ShaderCache::destroy() {
                 vk_->destroy_shader_module(dev_, kv.second.first.fs_module, nullptr);
             }
         }
+        auto destroy_lib_map = [&](std::unordered_map<uint64_t, VkPipeline> &m) {
+            for (auto &kv : m) {
+                if (kv.second != VK_NULL_HANDLE) {
+                    vk_->destroy_pipeline(dev_, kv.second, nullptr);
+                }
+            }
+            m.clear();
+        };
+        destroy_lib_map(gpl_vi_libs_);
+        destroy_lib_map(gpl_prerast_libs_);
+        destroy_lib_map(gpl_fs_libs_);
+        destroy_lib_map(gpl_foi_libs_);
+        if (vk_->destroy_shader_ext) {
+            for (auto &kv : shader_objs_) {
+                if (kv.second != VK_NULL_HANDLE) {
+                    vk_->destroy_shader_ext(dev_, kv.second, nullptr);
+                }
+            }
+        }
+        shader_objs_.clear();
     }
     psos_.clear();
     lru_.clear();
@@ -648,11 +689,13 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
                     spirv_out.word_count = local_spirv.size();
                     if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
                     used_provider = nullptr;
-                    save_spv_to_disk(req, sec_hash, disk_req_hash, spirv_out);
+                    save_spv_to_disk(req, sec_hash, disk_req_hash, spirv_out, /*was_optimized=*/true);
                 } else {
                     spirv_out = tmp;
                     used_provider = &prov;
-                    save_spv_to_disk(req, sec_hash, disk_req_hash, spirv_out);
+                    if (!spirv_opt_enabled()) {
+                        save_spv_to_disk(req, sec_hash, disk_req_hash, spirv_out, /*was_optimized=*/false);
+                    }
                 }
                 break;
             }
@@ -854,7 +897,20 @@ bool ShaderCache::probe_fs_input_attachments(const vulkend_shader_request_t *fs_
             if (rc == 0 && spirv_out.words && spirv_out.word_count > 0) {
                 has_ia = spirv_has_input_attachment_cap(spirv_out.words, spirv_out.word_count);
                 if (spirv_out.status == VULKEND_TRANSLATE_OK) {
-                    save_spv_to_disk(fs_req, sec_hash, disk_req_hash, spirv_out);
+                    if (spirv_opt_enabled()) {
+                        std::vector<uint32_t> opt_words;
+                        if (run_spirv_opt_o(spirv_out.words, spirv_out.word_count, &opt_words)) {
+                            spirv_opt_passes_.fetch_add(1u, std::memory_order_relaxed);
+                            spirv_opt_words_before_.fetch_add(spirv_out.word_count, std::memory_order_relaxed);
+                            spirv_opt_words_after_.fetch_add(opt_words.size(), std::memory_order_relaxed);
+                            vulkend_spirv_output_t opt_out = spirv_out;
+                            opt_out.words = opt_words.data();
+                            opt_out.word_count = opt_words.size();
+                            save_spv_to_disk(fs_req, sec_hash, disk_req_hash, opt_out, /*was_optimized=*/true);
+                        }
+                    } else {
+                        save_spv_to_disk(fs_req, sec_hash, disk_req_hash, spirv_out, /*was_optimized=*/false);
+                    }
                 }
                 if (p.ops.free_spirv) {
                     p.ops.free_spirv(p.ctx, &spirv_out);
@@ -939,7 +995,13 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     pipe_ci.layout = graphics_layout_;
 
     VkPipeline pipe = VK_NULL_HANDLE;
-    VkResult vr = vk_->create_graphics_pipelines(dev_, pipe_cache_, 1, &pipe_ci, nullptr, &pipe);
+    VkResult vr = VK_ERROR_UNKNOWN;
+    if (gpl_enabled_ && pipe_ci_template->renderPass == VK_NULL_HANDLE &&
+        try_create_graphics_gpl_locked(vs_req, fs_req, vs_mod, fs_mod, pipe_ci_template, &pipe)) {
+        vr = VK_SUCCESS;
+    } else {
+        vr = vk_->create_graphics_pipelines(dev_, pipe_cache_, 1, &pipe_ci, nullptr, &pipe);
+    }
     if (vr != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
         vk_->destroy_shader_module(dev_, vs_mod, nullptr);
         vk_->destroy_shader_module(dev_, fs_mod, nullptr);
@@ -969,6 +1031,284 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     gfx_lru_.push_front(key);
     gfx_psos_[key] = {pso, gfx_lru_.begin()};
     *out_pso = pso;
+    return true;
+}
+
+
+static uint64_t gpl_hash_bytes(uint64_t h, const void *data, size_t n) {
+    const auto *p = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t gpl_hash_dynamic_state(uint64_t h, const VkPipelineDynamicStateCreateInfo *dyn) {
+    if (!dyn) return h;
+    h = gpl_hash_bytes(h, &dyn->dynamicStateCount, sizeof(dyn->dynamicStateCount));
+    if (dyn->pDynamicStates && dyn->dynamicStateCount > 0) {
+        h = gpl_hash_bytes(h, dyn->pDynamicStates,
+                           dyn->dynamicStateCount * sizeof(VkDynamicState));
+    }
+    return h;
+}
+
+bool ShaderCache::try_create_graphics_gpl_locked(
+    const vulkend_shader_request_t *vs_req,
+    const vulkend_shader_request_t *fs_req,
+    VkShaderModule vs_mod,
+    VkShaderModule fs_mod,
+    const VkGraphicsPipelineCreateInfo *pipe_ci_template,
+    VkPipeline *out_pipe) {
+    if (!gpl_enabled_ || !vk_ || !vk_->create_graphics_pipelines ||
+        !pipe_ci_template || pipe_ci_template->renderPass != VK_NULL_HANDLE || !out_pipe) {
+        return false;
+    }
+    const auto *rend_ci =
+        static_cast<const VkPipelineRenderingCreateInfo *>(pipe_ci_template->pNext);
+    if (!rend_ci || rend_ci->sType != VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+        return false;
+    }
+
+    auto get_or_build_lib = [&](std::unordered_map<uint64_t, VkPipeline> &cache,
+                                uint64_t key,
+                                const VkGraphicsPipelineCreateInfo &lib_ci) -> VkPipeline {
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            gpl_lib_hits_.fetch_add(1, std::memory_order_relaxed);
+            return it->second;
+        }
+        gpl_lib_misses_.fetch_add(1, std::memory_order_relaxed);
+        VkPipeline lib = VK_NULL_HANDLE;
+        if (vk_->create_graphics_pipelines(dev_, pipe_cache_, 1, &lib_ci, nullptr, &lib) != VK_SUCCESS ||
+            lib == VK_NULL_HANDLE) {
+            return VK_NULL_HANDLE;
+        }
+        cache[key] = lib;
+        return lib;
+    };
+
+    /* Part 1: Vertex Input Interface */
+    uint64_t vi_key = 14695981039346656037ULL;
+    if (pipe_ci_template->pVertexInputState) {
+        const auto *vi = pipe_ci_template->pVertexInputState;
+        vi_key = gpl_hash_bytes(vi_key, &vi->vertexBindingDescriptionCount, sizeof(uint32_t));
+        if (vi->pVertexBindingDescriptions && vi->vertexBindingDescriptionCount > 0) {
+            vi_key = gpl_hash_bytes(vi_key, vi->pVertexBindingDescriptions,
+                                    vi->vertexBindingDescriptionCount * sizeof(VkVertexInputBindingDescription));
+        }
+        vi_key = gpl_hash_bytes(vi_key, &vi->vertexAttributeDescriptionCount, sizeof(uint32_t));
+        if (vi->pVertexAttributeDescriptions && vi->vertexAttributeDescriptionCount > 0) {
+            vi_key = gpl_hash_bytes(vi_key, vi->pVertexAttributeDescriptions,
+                                    vi->vertexAttributeDescriptionCount * sizeof(VkVertexInputAttributeDescription));
+        }
+    }
+    if (pipe_ci_template->pInputAssemblyState) {
+        vi_key = gpl_hash_bytes(vi_key, &pipe_ci_template->pInputAssemblyState->topology, sizeof(VkPrimitiveTopology));
+        vi_key = gpl_hash_bytes(vi_key, &pipe_ci_template->pInputAssemblyState->primitiveRestartEnable, sizeof(VkBool32));
+    }
+    vi_key = gpl_hash_dynamic_state(vi_key, pipe_ci_template->pDynamicState);
+
+    VkGraphicsPipelineLibraryCreateInfoEXT vi_gpl{
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+    vi_gpl.flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT;
+    VkGraphicsPipelineCreateInfo vi_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    vi_ci.pNext = &vi_gpl;
+    vi_ci.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    vi_ci.pVertexInputState = pipe_ci_template->pVertexInputState;
+    vi_ci.pInputAssemblyState = pipe_ci_template->pInputAssemblyState;
+    vi_ci.pDynamicState = pipe_ci_template->pDynamicState;
+    VkPipeline vi_lib = get_or_build_lib(gpl_vi_libs_, vi_key, vi_ci);
+    if (vi_lib == VK_NULL_HANDLE) return false;
+
+    /* Part 2: Pre-Rasterization Shaders */
+    uint64_t pr_key = vs_req->code_hash ^ 0x517cc1b727220a95ULL;
+    if (vs_req->secondary_code && vs_req->secondary_bytes > 0) {
+        pr_key ^= vulkend_hash_code(vs_req->secondary_code, vs_req->secondary_bytes) * 0x94d049bb133111ebULL;
+    }
+    if (pipe_ci_template->pRasterizationState) {
+        const auto *rs = pipe_ci_template->pRasterizationState;
+        pr_key = gpl_hash_bytes(pr_key, &rs->depthClampEnable, sizeof(VkBool32));
+        pr_key = gpl_hash_bytes(pr_key, &rs->rasterizerDiscardEnable, sizeof(VkBool32));
+        pr_key = gpl_hash_bytes(pr_key, &rs->polygonMode, sizeof(VkPolygonMode));
+        pr_key = gpl_hash_bytes(pr_key, &rs->cullMode, sizeof(VkCullModeFlags));
+        pr_key = gpl_hash_bytes(pr_key, &rs->frontFace, sizeof(VkFrontFace));
+        pr_key = gpl_hash_bytes(pr_key, &rs->depthBiasEnable, sizeof(VkBool32));
+        pr_key = gpl_hash_bytes(pr_key, &rs->lineWidth, sizeof(float));
+    }
+    pr_key = gpl_hash_dynamic_state(pr_key, pipe_ci_template->pDynamicState);
+
+    VkPipelineShaderStageCreateInfo vs_stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    vs_stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+    vs_stage.module = vs_mod;
+    vs_stage.pName = "main";
+
+    VkGraphicsPipelineLibraryCreateInfoEXT pr_gpl{
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+    pr_gpl.flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+    VkGraphicsPipelineCreateInfo pr_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pr_ci.pNext = &pr_gpl;
+    pr_ci.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    pr_ci.stageCount = 1;
+    pr_ci.pStages = &vs_stage;
+    pr_ci.pViewportState = pipe_ci_template->pViewportState;
+    pr_ci.pRasterizationState = pipe_ci_template->pRasterizationState;
+    pr_ci.pDynamicState = pipe_ci_template->pDynamicState;
+    pr_ci.layout = graphics_layout_;
+    VkPipeline pr_lib = get_or_build_lib(gpl_prerast_libs_, pr_key, pr_ci);
+    if (pr_lib == VK_NULL_HANDLE) return false;
+
+    /* Part 3: Fragment Shader */
+    uint64_t fs_key = fs_req->code_hash ^ 0xbf58476d1ce4e5b9ULL;
+    if (fs_req->secondary_code && fs_req->secondary_bytes > 0) {
+        fs_key ^= vulkend_hash_code(fs_req->secondary_code, fs_req->secondary_bytes) * 0x9e3779b97f4a7c15ULL;
+    }
+    if (pipe_ci_template->pDepthStencilState) {
+        const auto *ds = pipe_ci_template->pDepthStencilState;
+        fs_key = gpl_hash_bytes(fs_key, &ds->depthTestEnable, sizeof(VkBool32));
+        fs_key = gpl_hash_bytes(fs_key, &ds->depthWriteEnable, sizeof(VkBool32));
+        fs_key = gpl_hash_bytes(fs_key, &ds->depthCompareOp, sizeof(VkCompareOp));
+        fs_key = gpl_hash_bytes(fs_key, &ds->stencilTestEnable, sizeof(VkBool32));
+    }
+    if (pipe_ci_template->pMultisampleState) {
+        fs_key = gpl_hash_bytes(fs_key, &pipe_ci_template->pMultisampleState->rasterizationSamples,
+                                sizeof(VkSampleCountFlagBits));
+    }
+    fs_key = gpl_hash_dynamic_state(fs_key, pipe_ci_template->pDynamicState);
+
+    VkPipelineShaderStageCreateInfo fs_stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    fs_stage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    fs_stage.module = fs_mod;
+    fs_stage.pName = "main";
+
+    VkGraphicsPipelineLibraryCreateInfoEXT fs_gpl{
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+    fs_gpl.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+    VkGraphicsPipelineCreateInfo fs_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    fs_ci.pNext = &fs_gpl;
+    fs_ci.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    fs_ci.stageCount = 1;
+    fs_ci.pStages = &fs_stage;
+    fs_ci.pDepthStencilState = pipe_ci_template->pDepthStencilState;
+    fs_ci.pMultisampleState = pipe_ci_template->pMultisampleState;
+    fs_ci.pDynamicState = pipe_ci_template->pDynamicState;
+    fs_ci.layout = graphics_layout_;
+    VkPipeline fs_lib = get_or_build_lib(gpl_fs_libs_, fs_key, fs_ci);
+    if (fs_lib == VK_NULL_HANDLE) return false;
+
+    /* Part 4: Fragment Output Interface */
+    uint64_t foi_key = 0x243f6a8885a308d3ULL;
+    foi_key = gpl_hash_bytes(foi_key, &rend_ci->viewMask, sizeof(uint32_t));
+    foi_key = gpl_hash_bytes(foi_key, &rend_ci->colorAttachmentCount, sizeof(uint32_t));
+    if (rend_ci->pColorAttachmentFormats && rend_ci->colorAttachmentCount > 0) {
+        foi_key = gpl_hash_bytes(foi_key, rend_ci->pColorAttachmentFormats,
+                                 rend_ci->colorAttachmentCount * sizeof(VkFormat));
+    }
+    foi_key = gpl_hash_bytes(foi_key, &rend_ci->depthAttachmentFormat, sizeof(VkFormat));
+    foi_key = gpl_hash_bytes(foi_key, &rend_ci->stencilAttachmentFormat, sizeof(VkFormat));
+    if (pipe_ci_template->pColorBlendState) {
+        const auto *cb = pipe_ci_template->pColorBlendState;
+        foi_key = gpl_hash_bytes(foi_key, &cb->logicOpEnable, sizeof(VkBool32));
+        foi_key = gpl_hash_bytes(foi_key, &cb->logicOp, sizeof(VkLogicOp));
+        foi_key = gpl_hash_bytes(foi_key, &cb->attachmentCount, sizeof(uint32_t));
+        if (cb->pAttachments && cb->attachmentCount > 0) {
+            foi_key = gpl_hash_bytes(foi_key, cb->pAttachments,
+                                     cb->attachmentCount * sizeof(VkPipelineColorBlendAttachmentState));
+        }
+    }
+    if (pipe_ci_template->pMultisampleState) {
+        foi_key = gpl_hash_bytes(foi_key, &pipe_ci_template->pMultisampleState->rasterizationSamples,
+                                 sizeof(VkSampleCountFlagBits));
+    }
+    foi_key = gpl_hash_dynamic_state(foi_key, pipe_ci_template->pDynamicState);
+
+    VkPipelineRenderingCreateInfo foi_rend = *rend_ci;
+    foi_rend.pNext = nullptr;
+    VkGraphicsPipelineLibraryCreateInfoEXT foi_gpl{
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+    foi_gpl.pNext = &foi_rend;
+    foi_gpl.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+    VkGraphicsPipelineCreateInfo foi_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    foi_ci.pNext = &foi_gpl;
+    foi_ci.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    foi_ci.pColorBlendState = pipe_ci_template->pColorBlendState;
+    foi_ci.pMultisampleState = pipe_ci_template->pMultisampleState;
+    foi_ci.pDynamicState = pipe_ci_template->pDynamicState;
+    VkPipeline foi_lib = get_or_build_lib(gpl_foi_libs_, foi_key, foi_ci);
+    if (foi_lib == VK_NULL_HANDLE) return false;
+
+    /* Link the 4 libraries into the executable pipeline */
+    VkPipeline libs[4] = { vi_lib, pr_lib, fs_lib, foi_lib };
+    VkPipelineLibraryCreateInfoKHR link_info{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
+    link_info.libraryCount = 4;
+    link_info.pLibraries = libs;
+
+    VkGraphicsPipelineCreateInfo exec_ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    exec_ci.pNext = &link_info;
+    exec_ci.flags = gpl_fast_link_ ? VkPipelineCreateFlags{0} : static_cast<VkPipelineCreateFlags>(VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT);
+    exec_ci.layout = graphics_layout_;
+
+    VkPipeline linked = VK_NULL_HANDLE;
+    if (vk_->create_graphics_pipelines(dev_, pipe_cache_, 1, &exec_ci, nullptr, &linked) != VK_SUCCESS ||
+        linked == VK_NULL_HANDLE) {
+        return false;
+    }
+    gpl_links_.fetch_add(1, std::memory_order_relaxed);
+    *out_pipe = linked;
+    return true;
+}
+
+bool ShaderCache::get_or_create_shader_object(const vulkend_shader_request_t *req,
+                                              VkShaderStageFlagBits stage,
+                                              VkShaderStageFlags next_stage,
+                                              VkShaderEXT *out_shader,
+                                              bool *out_illegal_encoding) {
+    if (!req || !out_shader || !vk_ || !vk_->create_shaders_ext || dev_ == VK_NULL_HANDLE) {
+        return false;
+    }
+    uint64_t key = req->code_hash ^ (static_cast<uint64_t>(stage) << 56) ^
+                   (static_cast<uint64_t>(next_stage) << 48);
+    if (req->secondary_code && req->secondary_bytes > 0) {
+        key ^= vulkend_hash_code(req->secondary_code, req->secondary_bytes) * 0x9e3779b97f4a7c15ULL;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = shader_objs_.find(key);
+    if (it != shader_objs_.end()) {
+        shader_obj_hits_.fetch_add(1, std::memory_order_relaxed);
+        *out_shader = it->second;
+        return true;
+    }
+
+    VkShaderModule tmp_mod = VK_NULL_HANDLE;
+    std::vector<uint32_t> spv_words;
+    if (!resolve_shader_module(req, &tmp_mod, nullptr, out_illegal_encoding, &spv_words)) {
+        return false;
+    }
+    if (tmp_mod != VK_NULL_HANDLE && vk_->destroy_shader_module) {
+        vk_->destroy_shader_module(dev_, tmp_mod, nullptr);
+    }
+    if (spv_words.empty()) return false;
+
+    VkShaderCreateInfoEXT sci{};
+    sci.sType = kVkStructShaderCreateInfoEXT;
+    sci.stage = stage;
+    sci.nextStage = next_stage;
+    sci.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+    sci.codeSize = spv_words.size() * sizeof(uint32_t);
+    sci.pCode = spv_words.data();
+    sci.pName = "main";
+    sci.setLayoutCount = static_cast<uint32_t>(gfx_set_layouts_.size());
+    sci.pSetLayouts = gfx_set_layouts_.empty() ? nullptr : gfx_set_layouts_.data();
+
+    VkShaderEXT shader = VK_NULL_HANDLE;
+    if (vk_->create_shaders_ext(dev_, 1, &sci, nullptr, &shader) != VK_SUCCESS ||
+        shader == VK_NULL_HANDLE) {
+        return false;
+    }
+    shader_obj_misses_.fetch_add(1, std::memory_order_relaxed);
+    shader_objs_[key] = shader;
+    *out_shader = shader;
     return true;
 }
 

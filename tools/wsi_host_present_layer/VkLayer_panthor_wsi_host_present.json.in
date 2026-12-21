@@ -1,0 +1,22 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_PANTHOR_wsi_host_present",
+        "type": "GLOBAL",
+        "library_path": "@WSI_HOST_PRESENT_LAYER_LIB_PATH@",
+        "api_version": "1.3.0",
+        "implementation_version": "1",
+        "description": "Zero-copy headed WSI host-present bridge layer for PanVK / Mali DDK on vulkend",
+        "functions": {
+            "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "vkGetDeviceProcAddr",
+            "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+        },
+        "enable_environment": {
+            "VULKEND_WSI_HOST_PRESENT": "1"
+        },
+        "disable_environment": {
+            "VULKEND_WSI_HOST_PRESENT_DISABLE": "1"
+        }
+    }
+}

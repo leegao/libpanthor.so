@@ -21,6 +21,53 @@
 #include <unordered_map>
 #include <vector>
 
+
+#ifndef VK_EXT_SHADER_OBJECT_EXTENSION_NAME
+#define VK_EXT_SHADER_OBJECT_EXTENSION_NAME "VK_EXT_shader_object"
+VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkShaderEXT)
+typedef uint32_t VkShaderCreateFlagsEXT;
+typedef enum VkShaderCodeTypeEXT {
+    VK_SHADER_CODE_TYPE_BINARY_EXT = 0,
+    VK_SHADER_CODE_TYPE_SPIRV_EXT = 1,
+} VkShaderCodeTypeEXT;
+typedef struct VkPhysicalDeviceShaderObjectFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderObject;
+} VkPhysicalDeviceShaderObjectFeaturesEXT;
+typedef struct VkShaderCreateInfoEXT {
+    VkStructureType sType;
+    const void *pNext;
+    VkShaderCreateFlagsEXT flags;
+    VkShaderStageFlagBits stage;
+    VkShaderStageFlags nextStage;
+    VkShaderCodeTypeEXT codeType;
+    size_t codeSize;
+    const void *pCode;
+    const char *pName;
+    uint32_t setLayoutCount;
+    const VkDescriptorSetLayout *pSetLayouts;
+    uint32_t pushConstantRangeCount;
+    const VkPushConstantRange *pPushConstantRanges;
+    const VkSpecializationInfo *pSpecializationInfo;
+} VkShaderCreateInfoEXT;
+static constexpr VkStructureType kVkStructPhysDevShaderObjectFeaturesEXT =
+    static_cast<VkStructureType>(1000482000);
+static constexpr VkStructureType kVkStructShaderCreateInfoEXT =
+    static_cast<VkStructureType>(1000482002);
+typedef VkResult(VKAPI_PTR *PFN_vkCreateShadersEXT)(
+    VkDevice, uint32_t, const VkShaderCreateInfoEXT *, const VkAllocationCallbacks *, VkShaderEXT *);
+typedef void(VKAPI_PTR *PFN_vkDestroyShaderEXT)(
+    VkDevice, VkShaderEXT, const VkAllocationCallbacks *);
+typedef void(VKAPI_PTR *PFN_vkCmdBindShadersEXT)(
+    VkCommandBuffer, uint32_t, const VkShaderStageFlagBits *, const VkShaderEXT *);
+#else
+static constexpr VkStructureType kVkStructPhysDevShaderObjectFeaturesEXT =
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT;
+static constexpr VkStructureType kVkStructShaderCreateInfoEXT =
+    VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT;
+#endif
+
 namespace vulkend::rt {
 
 struct VkDispatch {
@@ -137,6 +184,10 @@ struct VkDispatch {
     PFN_vkCmdSetColorWriteMaskEXT cmd_set_color_write_mask = nullptr;
     /* Phase 8E: VK_KHR_push_descriptor */
     PFN_vkCmdPushDescriptorSetKHR cmd_push_desc_set = nullptr;
+    /* Phase 8B: VK_EXT_shader_object */
+    PFN_vkCreateShadersEXT create_shaders_ext = nullptr;
+    PFN_vkDestroyShaderEXT destroy_shader_ext = nullptr;
+    PFN_vkCmdBindShadersEXT cmd_bind_shaders_ext = nullptr;
     PFN_vkCmdBindVertexBuffers cmd_bind_vertex_buffers = nullptr;
     PFN_vkCmdBindIndexBuffer cmd_bind_index_buffer = nullptr;
     PFN_vkCmdDraw cmd_draw = nullptr;
@@ -328,7 +379,10 @@ private:
     };
     void prelift_worker_loop();
     void start_prelift_workers_locked();
-    void stop_prelift_workers();
+    void stop_prelift_workers(bool during_exit = false);
+public:
+    void detach_prelift_workers_on_exit() { stop_prelift_workers(true); }
+private:
     std::mutex prelift_mu_;
     std::condition_variable prelift_cv_;
     std::deque<PreliftJob> prelift_q_;
@@ -342,10 +396,47 @@ private:
     std::atomic<uint64_t> spirv_opt_words_after_{0};
     std::atomic<uint64_t> spv_disk_hits_{0};
 public:
+    void set_gpl_enabled(bool enabled, bool fast_link = true) {
+        gpl_enabled_ = enabled;
+        gpl_fast_link_ = fast_link;
+    }
+    void set_graphics_set_layouts(const VkDescriptorSetLayout *layouts, uint32_t count) {
+        gfx_set_layouts_.assign(layouts, layouts + count);
+    }
+    bool get_or_create_shader_object(const vulkend_shader_request_t *req,
+                                     VkShaderStageFlagBits stage,
+                                     VkShaderStageFlags next_stage,
+                                     VkShaderEXT *out_shader,
+                                     bool *out_illegal_encoding);
     uint64_t spirv_opt_passes() const { return spirv_opt_passes_.load(std::memory_order_relaxed); }
     uint64_t spirv_opt_words_before() const { return spirv_opt_words_before_.load(std::memory_order_relaxed); }
     uint64_t spirv_opt_words_after() const { return spirv_opt_words_after_.load(std::memory_order_relaxed); }
     uint64_t spv_disk_hits() const { return spv_disk_hits_.load(std::memory_order_relaxed); }
+    uint64_t gpl_links() const { return gpl_links_.load(std::memory_order_relaxed); }
+    uint64_t gpl_lib_hits() const { return gpl_lib_hits_.load(std::memory_order_relaxed); }
+    uint64_t gpl_lib_misses() const { return gpl_lib_misses_.load(std::memory_order_relaxed); }
+    uint64_t shader_obj_hits() const { return shader_obj_hits_.load(std::memory_order_relaxed); }
+    uint64_t shader_obj_misses() const { return shader_obj_misses_.load(std::memory_order_relaxed); }
+private:
+    bool try_create_graphics_gpl_locked(const vulkend_shader_request_t *vs_req,
+                                        const vulkend_shader_request_t *fs_req,
+                                        VkShaderModule vs_mod,
+                                        VkShaderModule fs_mod,
+                                        const VkGraphicsPipelineCreateInfo *pipe_ci_template,
+                                        VkPipeline *out_pipe);
+    bool gpl_enabled_ = false;
+    bool gpl_fast_link_ = true;
+    std::vector<VkDescriptorSetLayout> gfx_set_layouts_;
+    std::unordered_map<uint64_t, VkPipeline> gpl_vi_libs_;
+    std::unordered_map<uint64_t, VkPipeline> gpl_prerast_libs_;
+    std::unordered_map<uint64_t, VkPipeline> gpl_fs_libs_;
+    std::unordered_map<uint64_t, VkPipeline> gpl_foi_libs_;
+    std::unordered_map<uint64_t, VkShaderEXT> shader_objs_;
+    std::atomic<uint64_t> gpl_links_{0};
+    std::atomic<uint64_t> gpl_lib_hits_{0};
+    std::atomic<uint64_t> gpl_lib_misses_{0};
+    std::atomic<uint64_t> shader_obj_hits_{0};
+    std::atomic<uint64_t> shader_obj_misses_{0};
 };
 
 /** Pending SSBO slice staged inside an open async command buffer batch. */
@@ -540,6 +631,20 @@ struct VulkendProfTotals {
     uint64_t mt_secondary_draws = 0;
     uint64_t uma_indirect_draws = 0;
     uint64_t timeline_sync_waits = 0;
+    uint64_t nb_legacy_rp = 0;
+    uint64_t nb_msaa = 0;
+    uint64_t nb_occ = 0;
+    uint64_t nb_ts = 0;
+    uint64_t nb_indirect = 0;
+    uint64_t nb_ds_rb = 0;
+    uint64_t nb_input_att = 0;
+    uint64_t tex_miss_swizzle = 0;
+    uint64_t tex_miss_hash = 0;
+    uint64_t tex_miss_uncacheable = 0;
+    uint64_t tex_miss_cold = 0;
+    uint64_t compute_flush_skipped = 0;
+    uint64_t compute_flush_overlap = 0;
+    uint64_t shader_obj_binds = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -578,6 +683,11 @@ struct VulkendEnvConfig {
     bool mt_record = true;
     uint32_t mt_record_threshold = 256u;
     uint32_t mt_record_threads = 4u;
+    size_t uma_max_chunk_bytes = 0u;
+    bool exit_diag = false;
+    bool gpl_enabled = false;
+    bool gpl_fast_link = true;
+    bool shader_object_enabled = false;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -633,6 +743,7 @@ struct FrameSlot {
     std::vector<BatchedFaultCheck> fault_checks;
     std::vector<PooledImageEntry> deferred_images;
     std::vector<VkSampler> deferred_samplers;
+    std::vector<VkFramebuffer> deferred_framebuffers;
     std::vector<std::pair<uint8_t *, size_t>> bda_snaps;
     std::vector<uint32_t> bda_as_nrs;
 };
@@ -670,6 +781,7 @@ struct AsyncBatchState {
     std::vector<uint32_t> bda_as_nrs;
     std::vector<PooledImageEntry> deferred_images;
     std::vector<VkSampler> deferred_samplers;
+    std::vector<VkFramebuffer> deferred_framebuffers;
     vulkend_fault_cb_t last_fault_cb = nullptr;
     void *last_fault_user = nullptr;
 };
@@ -797,6 +909,7 @@ private:
     bool flush_dirty_resident_surfaces_locked(VkCommandBuffer cmd,
                                               std::vector<PendingSurfaceWriteback> *out_wbs,
                                               vulkend_stats_t *stats);
+    bool compute_overlaps_dirty_surface_locked(const vulkend::gpu::DecodedComputeJob &job) const;
     void destroy_resident_surfaces_locked();
     static bool demand_flush_surface_cb(void *user, uint32_t as_nr, uint64_t guest_va,
                                         void *host_ptr, size_t size_bytes);
@@ -821,7 +934,9 @@ private:
     bool try_import_host_buffer(void *host_ptr, size_t size,
                                 VkBuffer *out_buf, VkDeviceMemory *out_mem,
                                 VkDeviceSize *out_offset,
-                                bool require_coherent = false) const;
+                                bool require_coherent = false,
+                                const char **out_fail_step = nullptr,
+                                VkResult *out_fail_rc = nullptr) const;
     bool resolve_uma_bda(const void *host_ptr, uint64_t *out_bda) const;
     bool resolve_uma_buffer(const void *host_ptr, size_t size_bytes,
                             VkBuffer *out_buf, VkDeviceSize *out_offset,
@@ -920,6 +1035,8 @@ private:
     bool has_ext_mem_fd_ = false;
     bool has_ext_mem_dmabuf_ = false;
     bool has_ext_sem_fd_ = false;
+    bool has_gpl_ = false;
+    bool has_shader_object_ = false;
     float timestamp_period_ns_ = 0.0f;
     uint32_t timestamp_valid_bits_ = 0u;
     VkDeviceSize min_imported_host_align_ = 4096u;
@@ -939,6 +1056,14 @@ private:
                                      uint32_t width, uint32_t height, uint32_t bpp,
                                      uint32_t linear_row_stride,
                                      vulkend_stats_t *stats);
+    bool dispatch_gpu_afbc_op_locked(VkCommandBuffer cmd,
+                                     bool is_encode,
+                                     VkBuffer src_buf, VkDeviceSize src_off, VkDeviceSize src_size,
+                                     VkBuffer dst_buf, VkDeviceSize dst_off, VkDeviceSize dst_size,
+                                     uint32_t width, uint32_t height, uint32_t bpp,
+                                     uint32_t linear_row_stride,
+                                     uint32_t body_off_bytes,
+                                     vulkend_stats_t *stats);
 
     std::unordered_map<uint64_t, VkRenderPass> render_pass_cache_;
     VkDescriptorSetLayout msaa_ext_set_layout_ = VK_NULL_HANDLE;
@@ -951,8 +1076,12 @@ private:
     VkPipelineLayout tile_pipe_layout_ = VK_NULL_HANDLE;
     VkShaderModule tile_detile_mod_ = VK_NULL_HANDLE;
     VkShaderModule tile_retile_mod_ = VK_NULL_HANDLE;
+    VkShaderModule afbc_decode_mod_ = VK_NULL_HANDLE;
+    VkShaderModule afbc_encode_mod_ = VK_NULL_HANDLE;
     VkPipeline tile_detile_pipe_ = VK_NULL_HANDLE;
     VkPipeline tile_retile_pipe_ = VK_NULL_HANDLE;
+    VkPipeline afbc_decode_pipe_ = VK_NULL_HANDLE;
+    VkPipeline afbc_encode_pipe_ = VK_NULL_HANDLE;
     VkImage dummy_tex_image_ = VK_NULL_HANDLE;
     VkDeviceMemory dummy_tex_mem_ = VK_NULL_HANDLE;
     VkImageView dummy_tex_view_ = VK_NULL_HANDLE;

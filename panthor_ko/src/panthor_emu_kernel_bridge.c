@@ -34,6 +34,7 @@
 
 #include "drm/ukshim_drm_base.h"
 #include "drm/drm_syncobj.h"
+#include <linux/dma-fence-unwrap.h>
 #include <uapi/drm/drm.h>
 #include <uapi/drm/panthor_drm.h>
 #include "panthor_device.h"
@@ -94,6 +95,7 @@ struct panthor_bo_gen_entry {
 	uint64_t va_end;
 	uint64_t write_gen;
 	bool no_mmap;
+	bool ever_mmapped;
 	bool is_prime_exported;
 };
 static pthread_mutex_t g_bo_gen_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -102,6 +104,74 @@ static _Atomic uint32_t g_prime_exported_count = 0;
 
 extern void nterp_csf_bridge_flush_pending(void) __attribute__((weak));
 extern void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes) __attribute__((weak));
+extern int nterp_csf_bridge_export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd,
+                                              int *out_sync_fd, uint64_t *out_modifier,
+                                              uint32_t *out_stride) __attribute__((weak));
+extern uint64_t nterp_csf_bridge_get_timeline_value(void) __attribute__((weak));
+extern int nterp_csf_bridge_wait_timeline_value(uint64_t val, uint64_t timeout_ns) __attribute__((weak));
+extern int nterp_csf_bridge_submit_async_timeline_fence(uint64_t *out_val) __attribute__((weak));
+
+/* Phase 9B: Map guest drm_syncobj timeline points to host VkSemaphore timeline values. */
+#define PANTHOR_SYNCOBJ_TL_SLOTS 256
+struct panthor_syncobj_tl_entry {
+	uint32_t handle;
+	uint64_t guest_point;
+	uint64_t host_tl_val;
+};
+static pthread_mutex_t g_syncobj_tl_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct panthor_syncobj_tl_entry g_syncobj_tl[PANTHOR_SYNCOBJ_TL_SLOTS];
+static uint32_t g_syncobj_tl_cursor = 0;
+
+static void panthor_syncobj_tl_record(uint32_t handle, uint64_t guest_point, uint64_t host_val)
+{
+	if (handle == 0 || host_val == 0)
+		return;
+	pthread_mutex_lock(&g_syncobj_tl_lock);
+	for (int i = 0; i < PANTHOR_SYNCOBJ_TL_SLOTS; i++) {
+		if (g_syncobj_tl[i].handle == handle && g_syncobj_tl[i].guest_point == guest_point) {
+			if (host_val > g_syncobj_tl[i].host_tl_val)
+				g_syncobj_tl[i].host_tl_val = host_val;
+			pthread_mutex_unlock(&g_syncobj_tl_lock);
+			return;
+		}
+	}
+	uint32_t idx = g_syncobj_tl_cursor++ % PANTHOR_SYNCOBJ_TL_SLOTS;
+	g_syncobj_tl[idx].handle = handle;
+	g_syncobj_tl[idx].guest_point = guest_point;
+	g_syncobj_tl[idx].host_tl_val = host_val;
+	pthread_mutex_unlock(&g_syncobj_tl_lock);
+}
+
+static uint64_t panthor_syncobj_tl_lookup(uint32_t handle, uint64_t guest_point)
+{
+	if (handle == 0)
+		return 0;
+	uint64_t best = 0;
+	pthread_mutex_lock(&g_syncobj_tl_lock);
+	for (int i = 0; i < PANTHOR_SYNCOBJ_TL_SLOTS; i++) {
+		if (g_syncobj_tl[i].handle == handle &&
+		    (guest_point == 0 || g_syncobj_tl[i].guest_point <= guest_point) &&
+		    g_syncobj_tl[i].host_tl_val > best) {
+			best = g_syncobj_tl[i].host_tl_val;
+		}
+	}
+	pthread_mutex_unlock(&g_syncobj_tl_lock);
+	return best;
+}
+
+static uint64_t panthor_bo_gen_lookup_va_by_handle(uint32_t handle)
+{
+	uint64_t va = 0;
+	pthread_mutex_lock(&g_bo_gen_lock);
+	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+		if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == handle && g_bo_gen_slots[i].va_start != 0) {
+			va = g_bo_gen_slots[i].va_start;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_bo_gen_lock);
+	return va;
+}
 
 static void panthor_bo_gen_mark_prime_exported(uint32_t handle)
 {
@@ -128,6 +198,7 @@ static void panthor_bo_gen_mark_prime_exported(uint32_t handle)
 		g_bo_gen_slots[free_idx].va_end = 0;
 		g_bo_gen_slots[free_idx].write_gen = 1;
 		g_bo_gen_slots[free_idx].no_mmap = false;
+		g_bo_gen_slots[free_idx].ever_mmapped = true;
 		g_bo_gen_slots[free_idx].is_prime_exported = true;
 		__atomic_fetch_add(&g_prime_exported_count, 1, __ATOMIC_RELEASE);
 	}
@@ -226,6 +297,7 @@ static void panthor_bo_gen_register_create(uint32_t handle, bool no_mmap)
 	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
 		if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == handle) {
 			g_bo_gen_slots[i].no_mmap = no_mmap;
+			g_bo_gen_slots[i].ever_mmapped = false;
 			g_bo_gen_slots[i].write_gen++;
 			pthread_mutex_unlock(&g_bo_gen_lock);
 			return;
@@ -240,7 +312,23 @@ static void panthor_bo_gen_register_create(uint32_t handle, bool no_mmap)
 		g_bo_gen_slots[free_idx].va_end = 0;
 		g_bo_gen_slots[free_idx].write_gen = 1;
 		g_bo_gen_slots[free_idx].no_mmap = no_mmap;
+		g_bo_gen_slots[free_idx].ever_mmapped = false;
 		g_bo_gen_slots[free_idx].is_prime_exported = false;
+	}
+	pthread_mutex_unlock(&g_bo_gen_lock);
+}
+
+static void panthor_bo_gen_mark_mmapped(uint32_t handle)
+{
+	if (handle == 0)
+		return;
+	pthread_mutex_lock(&g_bo_gen_lock);
+	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+		if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == handle) {
+			g_bo_gen_slots[i].ever_mmapped = true;
+			g_bo_gen_slots[i].write_gen++;
+			break;
+		}
 	}
 	pthread_mutex_unlock(&g_bo_gen_lock);
 }
@@ -337,7 +425,7 @@ bool panthor_emu_lookup_bo_gen(uint64_t gpu_va, size_t len, uint64_t *out_gen, b
 			continue;
 		if (gpu_va >= g_bo_gen_slots[i].va_start && va_end <= g_bo_gen_slots[i].va_end) {
 			uint64_t g = g_bo_gen_slots[i].write_gen;
-			bool nm = g_bo_gen_slots[i].no_mmap;
+			bool nm = g_bo_gen_slots[i].no_mmap || !g_bo_gen_slots[i].ever_mmapped;
 			pthread_mutex_unlock(&g_bo_gen_lock);
 			if (!nm)
 				g ^= (__atomic_load_n(&g_panthor_bo_write_gen, __ATOMIC_ACQUIRE) << 32);
@@ -907,11 +995,24 @@ int panthor_emu_dmabuf_import_sync_file(int dmabuf_fd, uint32_t flags, int sync_
 	struct dma_fence *fence = ukshim_syncfd_get_fence(sync_fd);
 	if (!fence)
 		fence = dma_fence_get_stub();
+	enum dma_resv_usage usage = (flags & 2U) ? DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ;
+	unsigned int num_fences = 0;
+	struct dma_fence_unwrap iter;
+	struct dma_fence *f;
+	dma_fence_unwrap_for_each(f, &iter, fence)
+		num_fences++;
+	if (num_fences == 0)
+		num_fences = 1;
 	dma_resv_lock(obj->resv, NULL);
-	int rc = dma_resv_reserve_fences(obj->resv, 1);
+	int rc = dma_resv_reserve_fences(obj->resv, num_fences);
 	if (rc == 0) {
-		enum dma_resv_usage usage = (flags & 2U) ? DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ;
-		dma_resv_add_fence(obj->resv, fence, usage);
+		unsigned int added = 0;
+		dma_fence_unwrap_for_each(f, &iter, fence) {
+			dma_resv_add_fence(obj->resv, f, usage);
+			added++;
+		}
+		if (added == 0)
+			dma_resv_add_fence(obj->resv, dma_fence_get_stub(), usage);
 	}
 	dma_resv_unlock(obj->resv);
 	dma_fence_put(fence);
@@ -1016,6 +1117,18 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 					  sw->count_handles, sw->timeout_nsec, sw->flags,
 					  &sw->first_signaled);
 		if (ret < 0) { errno = -ret; return -1; }
+		if (nterp_csf_bridge_wait_timeline_value && sw->handles && sw->count_handles > 0) {
+			const u32 *hs = (const u32 *)(uintptr_t)sw->handles;
+			const u64 *pts = (const u64 *)(uintptr_t)sw->points;
+			uint64_t max_host_val = 0;
+			for (u32 i = 0; i < sw->count_handles; i++) {
+				uint64_t hv = panthor_syncobj_tl_lookup(hs[i], pts ? pts[i] : 0);
+				if (hv > max_host_val) max_host_val = hv;
+			}
+			if (max_host_val > 0) {
+				(void)nterp_csf_bridge_wait_timeline_value(max_host_val, UINT64_MAX);
+			}
+		}
 		panthor_bo_gen_flush_prime_exported();
 		return 0;
 	}
@@ -1041,6 +1154,16 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 					    (const u64 *)(uintptr_t)ta->points, ta->count_handles);
 		pthread_mutex_unlock(&g_emu.lock);
 		if (ret < 0) { errno = -ret; return -1; }
+		if (nterp_csf_bridge_submit_async_timeline_fence && ta->handles && ta->count_handles > 0) {
+			uint64_t host_val = 0;
+			if (nterp_csf_bridge_submit_async_timeline_fence(&host_val) == 0 && host_val > 0) {
+				const u32 *hs = (const u32 *)(uintptr_t)ta->handles;
+				const u64 *pts = (const u64 *)(uintptr_t)ta->points;
+				for (u32 i = 0; i < ta->count_handles; i++) {
+					panthor_syncobj_tl_record(hs[i], pts ? pts[i] : 0, host_val);
+				}
+			}
+		}
 		return 0;
 	}
 	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_QUERY)) {
@@ -1098,7 +1221,23 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		size_t bo_sz = 0;
 		ret = ukshim_drm_gem_get_backing(obj, &memfd, NULL, &bo_gpa, &bo_sz);
 		ph->fd = -1;
-		if (ret == 0) {
+		if (ret == 0 && nterp_csf_bridge_export_wsi_dmabuf) {
+			const char *zc_env = getenv("VULKEND_WSI_ZEROCOPY");
+			if (!zc_env || zc_env[0] != '0') {
+				uint64_t bo_va = panthor_bo_gen_lookup_va_by_handle(ph->handle);
+				if (bo_va != 0) {
+					int exp_fd = -1, sync_fd = -1;
+					uint64_t mod = 0;
+					uint32_t stride = 0;
+					if (nterp_csf_bridge_export_wsi_dmabuf(bo_va, &exp_fd, &sync_fd, &mod, &stride) == 0 &&
+					    exp_fd >= 0) {
+						ph->fd = exp_fd;
+						if (sync_fd >= 0) close(sync_fd);
+					}
+				}
+			}
+		}
+		if (ret == 0 && ph->fd < 0) {
 			int src_fd = memfd;
 			off_t src_off = 0;
 			if (src_fd < 0 && bo_gpa)
@@ -1223,6 +1362,11 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 					(const struct drm_panthor_bo_create *)arg;
 				panthor_bo_gen_register_create(bc->handle,
 					(bc->flags & DRM_PANTHOR_BO_NO_MMAP) != 0);
+			}
+			if (ret == 0 && panthor_id == DRM_PANTHOR_BO_MMAP_OFFSET && arg) {
+				const struct drm_panthor_bo_mmap_offset *mo =
+					(const struct drm_panthor_bo_mmap_offset *)arg;
+				panthor_bo_gen_mark_mmapped(mo->handle);
 			}
 			if (ret == 0 && panthor_id == DRM_PANTHOR_SET_USER_MMIO_OFFSET && arg) {
 				struct drm_panthor_set_user_mmio_offset *su =
