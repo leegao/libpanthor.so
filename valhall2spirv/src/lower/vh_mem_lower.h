@@ -150,7 +150,7 @@ public:
     SpvId workgroup_id_var() const noexcept { return gl_workgroup_id_; }
     SpvId local_invoc_idx_var() const noexcept { return gl_local_invoc_idx_; }
     bool uses_bda() const noexcept { return scan_.uses_bda; }
-    bool uses_bda_store() const noexcept { return scan_.uses_bda_store; }
+    bool uses_bda_store() const noexcept { return emitted_bda_store_; }
     bool uses_wls() const noexcept { return scan_.uses_wls; }
     bool is_compute_stage() const noexcept { return is_compute_stage_; }
     bool allow_bda_tex() const noexcept { return allow_bda_tex_; }
@@ -261,6 +261,7 @@ private:
     IdvsOutputWriter idvs_output_writer_;
     uint32_t fau_binding_ = 0u;
     uint32_t used_ssbo_mask_ = 0u;
+    bool emitted_bda_store_ = false;
     uint32_t srt_dir_offset_ = kSrtDirOffset;
 
     // Common SPIR-V types

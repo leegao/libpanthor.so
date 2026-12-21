@@ -15,7 +15,7 @@
 namespace {
 
 constexpr uint32_t kSpvDiskMagic = 0x53505643u; /* "SPVC" */
-constexpr uint32_t kSpvDiskAbiVersion = 2u;
+constexpr uint32_t kSpvDiskAbiVersion = 3u;
 
 struct DiskSpvHeader {
     uint32_t magic;
@@ -1015,6 +1015,20 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     }
 
     CachedGraphicsPso pso{vs_mod, fs_mod, pipe, vs_meta.uses_bda_store || fs_meta.uses_bda_store};
+    if (pso.uses_bda_store) {
+        static const int prof_lvl = []() {
+            const char *e = std::getenv("VULKEND_PROFILE");
+            return (e && e[0]) ? std::atoi(e) : 0;
+        }();
+        if (prof_lvl >= 2) {
+            std::fprintf(stderr,
+                         "[vulkend:prof] gfx_pso_bda_store vs=0x%016llx(%d) fs=0x%016llx(%d)\n",
+                         static_cast<unsigned long long>(vs_req ? vs_req->code_hash : 0ULL),
+                         vs_meta.uses_bda_store ? 1 : 0,
+                         static_cast<unsigned long long>(fs_req ? fs_req->code_hash : 0ULL),
+                         fs_meta.uses_bda_store ? 1 : 0);
+        }
+    }
 
     if (gfx_psos_.size() >= max_entries_ && !gfx_lru_.empty()) {
         ShaderCacheKey victim = gfx_lru_.back();

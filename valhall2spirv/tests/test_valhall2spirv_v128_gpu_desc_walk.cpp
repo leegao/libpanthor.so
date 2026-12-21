@@ -512,10 +512,100 @@ void test_v131_uses_bda_store_metadata() {
 
 } // namespace
 
+void test_v133_vertex_st_cvt_and_idvs_out_not_bda_store() {
+    valhall_to_spirv_vulkend_ctx_t ctx{};
+    ctx.default_num_buffers = 2u;
+    vulkend_shader_provider_ops_t ops = valhall_to_spirv_make_vulkend_provider_ops();
+
+    /* 1. Vertex shader with ST_CVT (gl_Position output via VhGfxLower::lower_st_cvt) -> uses_bda_store MUST be false */
+    const uint64_t vs_st_cvt_prog[] = {
+        encode_vh_op(nterp::NTERP_OP_IADD_IMM_i32, 0u, 0xC0u, 0u, 0x3F800000u, 0u),
+        0x5071404836460044ULL | (8ULL << 59), /* Real DDK r54p3 ST_CVT with FLOW_END */
+    };
+    {
+        vulkend_shader_request_t req{};
+        req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+        req.stage = VULKEND_STAGE_VERTEX;
+        req.gpu_arch = 11u;
+        req.enable_gpu_desc_walk = true;
+        req.code = reinterpret_cast<const uint8_t *>(vs_st_cvt_prog);
+        req.code_bytes = sizeof(vs_st_cvt_prog);
+        vulkend_spirv_output_t out{};
+        CHECK(ops.translate_to_spirv(&ctx, &req, &out) == 0);
+        CHECK(out.words != nullptr && out.word_count > 0u);
+        CHECK(!out.uses_bda_store);
+        ops.free_spirv(&ctx, &out);
+    }
+
+    /* 2. Vertex shader with LEA_BUF_IMM(tbl=61, idx=0 -> IdvsPosOut) + STORE.i32 -> uses_bda_store MUST be false */
+    const uint64_t vs_idvs_pos_prog[] = {
+        encode_vh_op(nterp::NTERP_OP_IADD_IMM_i32, 0u, 0xC0u, 0u, 0x3F800000u, 0u),
+        encode_lea_buf_imm(4u, 0xC0u, 61u, 0u, 0u),
+        encode_vh_op(nterp::NTERP_OP_STORE_i32, 0u, 4u, 0u, 0u, 8u),
+    };
+    {
+        vulkend_shader_request_t req{};
+        req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+        req.stage = VULKEND_STAGE_VERTEX;
+        req.gpu_arch = 11u;
+        req.enable_gpu_desc_walk = true;
+        req.code = reinterpret_cast<const uint8_t *>(vs_idvs_pos_prog);
+        req.code_bytes = sizeof(vs_idvs_pos_prog);
+        vulkend_spirv_output_t out{};
+        CHECK(ops.translate_to_spirv(&ctx, &req, &out) == 0);
+        CHECK(out.words != nullptr && out.word_count > 0u);
+        CHECK(!out.uses_bda_store);
+        ops.free_spirv(&ctx, &out);
+    }
+
+    /* 3. Vertex shader with real SSBO STORE (tbl=0, idx=0) -> uses_bda_store MUST be true */
+    const uint64_t vs_ssbo_store_prog[] = {
+        encode_vh_op(nterp::NTERP_OP_IADD_IMM_i32, 0u, 0xC0u, 0u, 0x12345678u, 0u),
+        encode_lea_buf_imm(4u, 0xC0u, 0u, 0u, 0u),
+        encode_vh_op(nterp::NTERP_OP_STORE_i32, 0u, 4u, 0u, 0u, 8u),
+    };
+    {
+        vulkend_shader_request_t req{};
+        req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+        req.stage = VULKEND_STAGE_VERTEX;
+        req.gpu_arch = 11u;
+        req.enable_gpu_desc_walk = true;
+        req.code = reinterpret_cast<const uint8_t *>(vs_ssbo_store_prog);
+        req.code_bytes = sizeof(vs_ssbo_store_prog);
+        vulkend_spirv_output_t out{};
+        CHECK(ops.translate_to_spirv(&ctx, &req, &out) == 0);
+        CHECK(out.words != nullptr && out.word_count > 0u);
+        CHECK(out.uses_bda_store);
+        ops.free_spirv(&ctx, &out);
+    }
+
+    /* 4. Compute shader with ST_CVT (lower_st_cvt_bda) -> uses_bda_store MUST be true */
+    {
+        vulkend_shader_request_t req{};
+        req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+        req.stage = VULKEND_STAGE_COMPUTE;
+        req.gpu_arch = 11u;
+        req.workgroup_size[0] = 1u;
+        req.workgroup_size[1] = 1u;
+        req.workgroup_size[2] = 1u;
+        req.enable_gpu_desc_walk = true;
+        req.code = reinterpret_cast<const uint8_t *>(vs_st_cvt_prog);
+        req.code_bytes = sizeof(vs_st_cvt_prog);
+        vulkend_spirv_output_t out{};
+        CHECK(ops.translate_to_spirv(&ctx, &req, &out) == 0);
+        CHECK(out.words != nullptr && out.word_count > 0u);
+        CHECK(out.uses_bda_store);
+        ops.free_spirv(&ctx, &out);
+    }
+
+    std::printf("[PASS] test_v133_vertex_st_cvt_and_idvs_out_not_bda_store\n");
+}
+
 int main() {
     test_v128_gpu_desc_walk_ssbo_parity();
     test_v128_gpu_desc_walk_fault_safety_scratch_page();
     test_v131_uses_bda_store_metadata();
+    test_v133_vertex_st_cvt_and_idvs_out_not_bda_store();
     std::printf("ALL v128 GPU DESC WALK TESTS PASSED\n");
     return 0;
 }

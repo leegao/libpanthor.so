@@ -1238,6 +1238,7 @@ SpvId VhMemLower::emit_ssbo_load_bytes(SpvId ssbo_var, SpvId byte_off_u32,
 
 void VhMemLower::emit_ssbo_store_bytes(SpvId ssbo_var, SpvId byte_off_u32,
                                        uint32_t xfer_bytes, const SpvId *words, uint32_t nregs) {
+    emitted_bda_store_ = true;
     const SpvId base_w = mod_.emit_shift_right_logical(t_u32_, byte_off_u32, mod_.const_u32(2u));
     if (xfer_bytes < 4u) {
         const SpvId idxs[2] = {mod_.const_u32(0u), base_w};
@@ -1756,6 +1757,7 @@ bool VhMemLower::emit_bda_load_at_guest_va(VhLowerCtx &ctx, SpvId guest_va, uint
                                            SpvId *out_merged_words,
                                            SpvLabelId *out_merge_lbl) {
     const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
+    emitted_bda_store_ = true;
     const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 
@@ -1964,6 +1966,7 @@ bool VhMemLower::lower_store(VhLowerCtx &ctx, const VhInsn &insn,
         mod_.emit_label_id(lbl_bda);
     }
 
+    emitted_bda_store_ = true;
     const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessWrite);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 
@@ -2689,6 +2692,7 @@ bool VhMemLower::lower_ld_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_i
 }
 
 bool VhMemLower::lower_st_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index) {
+    emitted_bda_store_ = true;
     const uint8_t sr = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
     const uint32_t byte_off = static_cast<uint32_t>((insn.raw >> 8) & 0xFFu);
     const uint32_t reg_fmt = static_cast<uint32_t>((insn.raw >> 24) & 7u);
