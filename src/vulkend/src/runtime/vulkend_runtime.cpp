@@ -1771,12 +1771,12 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "resident_rt_hits=%llu resident_ds_hits=%llu resident_tex_hits=%llu "
                      "static_buf_hits=%llu uma_vb_ib_hits=%llu bo_gen_hits=%llu ww_hits=%llu "
                      "sampler_hits=%llu sampler_misses=%llu d2h_skipped=%llu uma_zc_pages=%llu "
-                     "dmabuf_exports=%llu gpu_tile_ops=%llu demand_d2h_faults=%llu sync_async=%llu wait_all_slots=%llu desc_allocs=%llu push_desc=%llu bindless_tex=%llu mt_sec_passes=%llu mt_sec_draws=%llu uma_ind=%llu spv_opt=%llu spv_disk_hits=%llu uma_slabs=%zu rt_setup=%.2fms tex_upload=%.2fms vb_ib=%.2fms "
+                     "dmabuf_exports=%llu gpu_tile_ops=%llu demand_d2h_faults=%llu sync_async=%llu wait_all_slots=%llu desc_allocs=%llu push_desc=%llu bindless_tex=%llu mt_sec_passes=%llu mt_sec_draws=%llu uma_ind=%llu spv_opt=%llu spv_disk_hits=%llu uma_slabs=%zu rt_setup=%.2fms tex_upload=%.2fms rt_preload=%.2fms vb_ib=%.2fms "
                      "nb_legacy=%llu nb_msaa=%llu nb_occ=%llu nb_ts=%llu nb_ind=%llu nb_ds=%llu nb_inatt=%llu "
                      "tex_miss_swz=%llu tex_miss_hash=%llu tex_miss_unc=%llu tex_miss_cold=%llu "
                      "comp_flush_skip=%llu comp_flush_ovlp=%llu "
                      "comp_ovlp_ssbo=%llu comp_ovlp_tex=%llu comp_ovlp_fau=%llu comp_ovlp_unres=%llu comp_ovlp_surfs=%llu "
-                     "rt_misses=%llu rt_temps=%llu fau_skip=%llu root_skip=%llu "
+                     "rt_misses=%llu rt_temps=%llu transient_rt_hits=%llu rt_preload_zc=%llu fau_skip=%llu root_skip=%llu "
                      "gpl_links=%llu gpl_lib_hits=%llu gpl_lib_misses=%llu so_binds=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
@@ -1824,6 +1824,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      imported_slabs_.size(),
                      prof_totals_.rt_setup_ms,
                      prof_totals_.tex_upload_ms,
+                     prof_totals_.rt_preload_ms,
                      prof_totals_.vb_ib_ms,
                      static_cast<unsigned long long>(prof_totals_.nb_legacy_rp),
                      static_cast<unsigned long long>(prof_totals_.nb_msaa),
@@ -1845,6 +1846,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.comp_ovlp_surfs),
                      static_cast<unsigned long long>(prof_totals_.rt_acquire_misses),
                      static_cast<unsigned long long>(prof_totals_.rt_temp_creates),
+                     static_cast<unsigned long long>(prof_totals_.transient_rt_hits),
+                     static_cast<unsigned long long>(prof_totals_.rt_preload_zero_copy_hits),
                      static_cast<unsigned long long>(prof_totals_.fau_bda_skip_hits),
                      static_cast<unsigned long long>(prof_totals_.indirect_root_skip_hits),
                      static_cast<unsigned long long>(shader_cache_.gpl_links()),
@@ -2071,6 +2074,7 @@ void VulkanRuntime::destroy() {
     destroy_tile_compute_resources_locked();
     destroy_sampler_cache_locked();
     destroy_resident_surfaces_locked();
+    destroy_transient_attachments_locked();
     destroy_host_buffer_cache_locked();
     emit_prof_summary_locked();
     for (auto &slab : imported_slabs_) {

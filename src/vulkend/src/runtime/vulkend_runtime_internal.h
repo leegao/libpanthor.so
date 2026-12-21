@@ -608,6 +608,7 @@ struct VulkendProfTotals {
     double desc_parse_ms = 0.0;
     double rt_setup_ms = 0.0;
     double tex_upload_ms = 0.0;
+    double rt_preload_ms = 0.0;
     double vb_ib_ms = 0.0;
     double shader_lift_ms = 0.0;
     double pso_lookup_ms = 0.0;
@@ -652,6 +653,8 @@ struct VulkendProfTotals {
     uint64_t comp_ovlp_surfs = 0;
     uint64_t rt_acquire_misses = 0;
     uint64_t rt_temp_creates = 0;
+    uint64_t transient_rt_hits = 0;
+    uint64_t rt_preload_zero_copy_hits = 0;
     uint64_t fau_bda_skip_hits = 0;
     uint64_t indirect_root_skip_hits = 0;
     uint64_t shader_obj_binds = 0;
@@ -797,6 +800,49 @@ struct AsyncBatchState {
     void *last_fault_user = nullptr;
 };
 
+/** Key for reusable transient (guest_va == 0) RT/DS attachments. */
+struct TransientAttachmentKey {
+    uint32_t slot_index = 0; /* 0..7 color RT slot, 8 depth/stencil */
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkFormat vk_format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkImageUsageFlags usage = 0;
+
+    bool operator==(const TransientAttachmentKey &o) const {
+        return slot_index == o.slot_index && width == o.width && height == o.height &&
+               vk_format == o.vk_format && aspect_mask == o.aspect_mask &&
+               samples == o.samples && usage == o.usage;
+    }
+};
+
+struct TransientAttachmentKeyHash {
+    size_t operator()(const TransientAttachmentKey &k) const {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&h](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix(k.slot_index);
+        mix(k.width);
+        mix(k.height);
+        mix(static_cast<uint64_t>(k.vk_format));
+        mix(static_cast<uint64_t>(k.aspect_mask));
+        mix(static_cast<uint64_t>(k.samples));
+        mix(static_cast<uint64_t>(k.usage));
+        return static_cast<size_t>(h);
+    }
+};
+
+struct TransientAttachmentEntry {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint64_t lru_tick = 0;
+};
+
 /** Exact overlap classification between a compute job and dirty resident surfaces. */
 struct ComputeOverlapInfo {
     bool overlap_all = false;
@@ -935,6 +981,9 @@ private:
     bool collect_compute_overlapping_surfaces_locked(const vulkend::gpu::DecodedComputeJob &job,
                                                      ComputeOverlapInfo *out) const;
     void destroy_resident_surfaces_locked();
+    TransientAttachmentEntry *acquire_transient_attachment_locked(const TransientAttachmentKey &key,
+                                                                  bool *out_hit = nullptr);
+    void destroy_transient_attachments_locked();
     static bool demand_flush_surface_cb(void *user, uint32_t as_nr, uint64_t guest_va,
                                         void *host_ptr, size_t size_bytes);
     bool flush_single_surface_to_host_locked(uint32_t as_nr, uint64_t guest_va,
@@ -1119,8 +1168,10 @@ private:
     static constexpr size_t kMaxHostBuffers = 64u;
     static constexpr size_t kMaxHostBufferBytes = 32u * 1024u * 1024u;
 
+    static constexpr size_t kMaxTransientAttachments = 64u;
     std::unordered_map<ResidentSurfaceKey, ResidentSurfaceEntry, ResidentSurfaceKeyHash> resident_surfaces_;
     size_t resident_surface_bytes_ = 0;
+    std::unordered_map<TransientAttachmentKey, TransientAttachmentEntry, TransientAttachmentKeyHash> transient_attachments_;
     std::unordered_map<HostBufferCacheKey, HostBufferCacheEntry, HostBufferCacheKeyHash> host_buf_cache_;
     size_t host_buf_cache_bytes_ = 0;
     uint64_t cache_lru_clock_ = 1;
