@@ -48,7 +48,52 @@ fi
 
 export PANTHOR_EXEC_BACKEND="${PANTHOR_EXEC_BACKEND:-valhall2spirv}"
 export PANTHOR_EXEC_DEBUG="${PANTHOR_EXEC_DEBUG:-0}"
-export VULKEND_HOST_ICD="${VULKEND_HOST_ICD:-/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so}"
+
+# Auto-detect a hardware Vulkan host ICD when VULKEND_HOST_ICD is unset and a
+# DRM render node exists; fall back to Lavapipe only when no hardware ICD is found.
+if [[ -z "${VULKEND_HOST_ICD:-}" ]]; then
+    _detected_icd=""
+    if ls /dev/dri/renderD* >/dev/null 2>&1; then
+        for _cand in \
+            /usr/lib/x86_64-linux-gnu/libvulkan_radeon.so \
+            /usr/lib64/libvulkan_radeon.so \
+            /usr/lib/libvulkan_radeon.so \
+            /usr/lib/x86_64-linux-gnu/libvulkan_intel.so \
+            /usr/lib64/libvulkan_intel.so \
+            /usr/lib/libvulkan_intel.so \
+            /usr/lib/x86_64-linux-gnu/libvulkan_intel_hasvk.so \
+            /usr/lib/x86_64-linux-gnu/libvulkan_nouveau.so \
+            /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0 \
+            /usr/lib64/libGLX_nvidia.so.0; do
+            if [[ -f "$_cand" ]]; then
+                _detected_icd="$_cand"
+                break
+            fi
+        done
+    fi
+    if [[ -n "$_detected_icd" ]]; then
+        export VULKEND_HOST_ICD="$_detected_icd"
+    else
+        export VULKEND_HOST_ICD="/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so"
+        echo "[run_dxvk_app] WARNING: no hardware host Vulkan ICD found (or no /dev/dri/renderD*); falling back to Lavapipe CPU rasterizer ($VULKEND_HOST_ICD). Set VULKEND_HOST_ICD=<path> to override." >&2
+    fi
+else
+    export VULKEND_HOST_ICD
+fi
+
+# Implicit layer discovery: Khronos loader reads VK_ADD_IMPLICIT_LAYER_PATH /
+# VK_IMPLICIT_LAYER_PATH for implicit layers (VK_LAYER_PATH only applies to explicit layers).
+if [[ "${VULKEND_WSI_HOST_PRESENT:-0}" == "1" ]]; then
+    _wsi_layer_dir="$REPO_ROOT/build/tools/wsi_host_present_layer"
+    if [[ -d "$_wsi_layer_dir" ]]; then
+        export VK_ADD_IMPLICIT_LAYER_PATH="${_wsi_layer_dir}${VK_ADD_IMPLICIT_LAYER_PATH:+:$VK_ADD_IMPLICIT_LAYER_PATH}"
+        if [[ -z "${VK_IMPLICIT_LAYER_PATH:-}" ]]; then
+            export VK_IMPLICIT_LAYER_PATH="${_wsi_layer_dir}:/usr/share/vulkan/implicit_layer.d:/etc/vulkan/implicit_layer.d"
+        elif [[ ":$VK_IMPLICIT_LAYER_PATH:" != *":$_wsi_layer_dir:"* ]]; then
+            export VK_IMPLICIT_LAYER_PATH="${_wsi_layer_dir}:$VK_IMPLICIT_LAYER_PATH"
+        fi
+    fi
+fi
 export MALI_EMU_LOG_LEVEL="${MALI_EMU_LOG_LEVEL:-warn}"
 export MALI_EMU_UNWIND_ON_ERROR="${MALI_EMU_UNWIND_ON_ERROR:-1}"
 export PAN_I_WANT_A_BROKEN_VULKAN_DRIVER="${PAN_I_WANT_A_BROKEN_VULKAN_DRIVER:-1}"
@@ -77,6 +122,9 @@ echo "[run_dxvk_app] EXE=$APP_EXE" >&2
 echo "[run_dxvk_app] WINE=$WINE_BIN WINEPREFIX=$WINEPREFIX" >&2
 echo "[run_dxvk_app] VK_ICD_FILENAMES=$VK_ICD_FILENAMES" >&2
 echo "[run_dxvk_app] VULKEND_HOST_ICD=$VULKEND_HOST_ICD" >&2
+if [[ "${VULKEND_WSI_HOST_PRESENT:-0}" == "1" ]]; then
+    echo "[run_dxvk_app] VK_ADD_IMPLICIT_LAYER_PATH=${VK_ADD_IMPLICIT_LAYER_PATH:-}" >&2
+fi
 echo "[run_dxvk_app] PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND PANTHOR_EXEC_DEBUG=$PANTHOR_EXEC_DEBUG" >&2
 echo "[run_dxvk_app] PANVK_DEBUG=$PANVK_DEBUG" >&2
 echo "[run_dxvk_app] ENABLE_DXVK_MALI_COMPAT_LAYER=$ENABLE_DXVK_MALI_COMPAT_LAYER ENABLE_BCN_COMPUTE=$ENABLE_BCN_COMPUTE" >&2

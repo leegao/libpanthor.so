@@ -684,6 +684,26 @@ struct LazyVulkendRouter {
         worker_exited_.store(false, std::memory_order_release);
         submit_worker_ = std::thread([this]() { submit_worker_loop(); });
         worker_active_.store(true, std::memory_order_release);
+        static std::atomic<LazyVulkendRouter *> s_exit_router{nullptr};
+        s_exit_router.store(this, std::memory_order_release);
+        static std::once_flag s_exit_hook_once;
+        std::call_once(s_exit_hook_once, []() {
+            std::atexit([]() {
+                LazyVulkendRouter *r = s_exit_router.load(std::memory_order_acquire);
+                if (!r) return;
+                const char *diag = std::getenv("VULKEND_EXIT_DIAG");
+                const bool do_diag = (diag && diag[0] == '1');
+                if (do_diag) {
+                    std::fprintf(stderr, "[vulkend:exit] submit_worker stop enter\n");
+                    std::fflush(stderr);
+                }
+                r->stop_submit_worker(/*during_exit=*/true);
+                if (do_diag) {
+                    std::fprintf(stderr, "[vulkend:exit] submit_worker stop done\n");
+                    std::fflush(stderr);
+                }
+            });
+        });
     }
 
     void stop_submit_worker(bool during_exit = false) {

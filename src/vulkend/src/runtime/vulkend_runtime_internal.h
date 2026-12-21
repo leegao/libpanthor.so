@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 
@@ -644,6 +645,15 @@ struct VulkendProfTotals {
     uint64_t tex_miss_cold = 0;
     uint64_t compute_flush_skipped = 0;
     uint64_t compute_flush_overlap = 0;
+    uint64_t comp_ovlp_ssbo = 0;
+    uint64_t comp_ovlp_tex = 0;
+    uint64_t comp_ovlp_fau = 0;
+    uint64_t comp_ovlp_unres = 0;
+    uint64_t comp_ovlp_surfs = 0;
+    uint64_t rt_acquire_misses = 0;
+    uint64_t rt_temp_creates = 0;
+    uint64_t fau_bda_skip_hits = 0;
+    uint64_t indirect_root_skip_hits = 0;
     uint64_t shader_obj_binds = 0;
 };
 
@@ -782,8 +792,19 @@ struct AsyncBatchState {
     std::vector<PooledImageEntry> deferred_images;
     std::vector<VkSampler> deferred_samplers;
     std::vector<VkFramebuffer> deferred_framebuffers;
+    std::unordered_set<uint64_t> scanned_indirect_roots;
     vulkend_fault_cb_t last_fault_cb = nullptr;
     void *last_fault_user = nullptr;
+};
+
+/** Exact overlap classification between a compute job and dirty resident surfaces. */
+struct ComputeOverlapInfo {
+    bool overlap_all = false;
+    bool hit_ssbo = false;
+    bool hit_tex = false;
+    bool hit_fau = false;
+    bool hit_unres = false;
+    std::vector<ResidentSurfaceKey> keys;
 };
 
 class VulkanRuntime {
@@ -898,7 +919,8 @@ private:
     void close_active_render_pass_locked(VkCommandBuffer cmd);
     void emit_full_barrier_locked(VkCommandBuffer cmd);
     void emit_host_read_barrier_locked(VkCommandBuffer cmd);
-    bool flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces = true, bool wait_gpu = true);
+    bool flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces = true, bool wait_gpu = true,
+                            const std::vector<ResidentSurfaceKey> *only_surface_keys = nullptr);
     size_t resident_surface_budget_bytes() const;
 
     ResidentSurfaceEntry *find_resident_surface_locked(const ResidentSurfaceKey &key);
@@ -908,8 +930,10 @@ private:
                                                           const vulkend_afbc_desc_t &afbc_desc);
     bool flush_dirty_resident_surfaces_locked(VkCommandBuffer cmd,
                                               std::vector<PendingSurfaceWriteback> *out_wbs,
-                                              vulkend_stats_t *stats);
-    bool compute_overlaps_dirty_surface_locked(const vulkend::gpu::DecodedComputeJob &job) const;
+                                              vulkend_stats_t *stats,
+                                              const std::vector<ResidentSurfaceKey> *only_keys = nullptr);
+    bool collect_compute_overlapping_surfaces_locked(const vulkend::gpu::DecodedComputeJob &job,
+                                                     ComputeOverlapInfo *out) const;
     void destroy_resident_surfaces_locked();
     static bool demand_flush_surface_cb(void *user, uint32_t as_nr, uint64_t guest_va,
                                         void *host_ptr, size_t size_bytes);

@@ -1775,6 +1775,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "nb_legacy=%llu nb_msaa=%llu nb_occ=%llu nb_ts=%llu nb_ind=%llu nb_ds=%llu nb_inatt=%llu "
                      "tex_miss_swz=%llu tex_miss_hash=%llu tex_miss_unc=%llu tex_miss_cold=%llu "
                      "comp_flush_skip=%llu comp_flush_ovlp=%llu "
+                     "comp_ovlp_ssbo=%llu comp_ovlp_tex=%llu comp_ovlp_fau=%llu comp_ovlp_unres=%llu comp_ovlp_surfs=%llu "
+                     "rt_misses=%llu rt_temps=%llu fau_skip=%llu root_skip=%llu "
                      "gpl_links=%llu gpl_lib_hits=%llu gpl_lib_misses=%llu so_binds=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
@@ -1836,6 +1838,15 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.tex_miss_cold),
                      static_cast<unsigned long long>(prof_totals_.compute_flush_skipped),
                      static_cast<unsigned long long>(prof_totals_.compute_flush_overlap),
+                     static_cast<unsigned long long>(prof_totals_.comp_ovlp_ssbo),
+                     static_cast<unsigned long long>(prof_totals_.comp_ovlp_tex),
+                     static_cast<unsigned long long>(prof_totals_.comp_ovlp_fau),
+                     static_cast<unsigned long long>(prof_totals_.comp_ovlp_unres),
+                     static_cast<unsigned long long>(prof_totals_.comp_ovlp_surfs),
+                     static_cast<unsigned long long>(prof_totals_.rt_acquire_misses),
+                     static_cast<unsigned long long>(prof_totals_.rt_temp_creates),
+                     static_cast<unsigned long long>(prof_totals_.fau_bda_skip_hits),
+                     static_cast<unsigned long long>(prof_totals_.indirect_root_skip_hits),
                      static_cast<unsigned long long>(shader_cache_.gpl_links()),
                      static_cast<unsigned long long>(shader_cache_.gpl_lib_hits()),
                      static_cast<unsigned long long>(shader_cache_.gpl_lib_misses()),
@@ -1847,6 +1858,11 @@ void VulkanRuntime::emit_prof_summary_locked() {
 void VulkanRuntime::flush_trace_and_profile_on_exit() {
     if (env_.exit_diag) {
         std::fprintf(stderr, "[vulkend:exit] atexit flush enter\n");
+        std::fflush(stderr);
+    }
+    demand_d2h_.disarm_all();
+    if (env_.exit_diag) {
+        std::fprintf(stderr, "[vulkend:exit] demand_d2h disarmed\n");
         std::fflush(stderr);
     }
     shader_cache_.detach_prelift_workers_on_exit();
@@ -2631,13 +2647,17 @@ void VulkanRuntime::destroy_mt_sec_workers_locked() {
     mt_sec_workers_.clear();
 }
 
-bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces, bool wait_gpu) {
+bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces, bool wait_gpu,
+                                       const std::vector<ResidentSurfaceKey> *only_surface_keys) {
     if (mem_) vulkend_mem_invalidate_bo_gen_tlb(mem_);
     if (batch_.cmd == VK_NULL_HANDLE) {
         /* If an earlier VULKEND_FLUSH_SUBMIT_ASYNC submitted the batch with flush_surfaces=false,
          * resident surfaces may still be dirty_on_gpu. Open a lightweight readback batch when
          * flush_surfaces=true so guest RAM receives the latest rendered frame. */
         if (!flush_surfaces || !has_dirty_resident_surfaces_locked()) {
+            return true;
+        }
+        if (only_surface_keys && only_surface_keys->empty()) {
             return true;
         }
         if (!ensure_batch_open_locked()) {
@@ -2669,6 +2689,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     batch_.deferred_images.clear();
     batch_.deferred_samplers.clear();
     batch_.deferred_framebuffers.clear();
+    batch_.scanned_indirect_roots.clear();
 
     auto release_deferred_objs = [&]() {
         for (VkFramebuffer fb : deferred_fbs) {
@@ -2701,7 +2722,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     };
 
     std::vector<PendingSurfaceWriteback> pending_surface_wbs;
-    if (flush_surfaces && !flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats)) {
+    if (flush_surfaces && !flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats, only_surface_keys)) {
         release_deferred_objs();
         return false;
     }
@@ -3620,9 +3641,18 @@ bool VulkanRuntime::try_import_host_buffer(void *host_ptr, size_t size,
     return true;
 }
 
-bool VulkanRuntime::compute_overlaps_dirty_surface_locked(const vulkend::gpu::DecodedComputeJob &job) const {
-    auto range_overlaps_dirty = [&](uint64_t va, uint64_t sz) -> bool {
-        if (va == 0u || sz == 0u) return false;
+bool VulkanRuntime::collect_compute_overlapping_surfaces_locked(
+    const vulkend::gpu::DecodedComputeJob &job,
+    ComputeOverlapInfo *out) const {
+    if (!out) return false;
+    *out = ComputeOverlapInfo{};
+    auto add_unique_key = [&](const ResidentSurfaceKey &k) {
+        if (std::find(out->keys.begin(), out->keys.end(), k) == out->keys.end()) {
+            out->keys.push_back(k);
+        }
+    };
+    auto record_range_overlaps = [&](uint64_t va, uint64_t sz, bool *hit_flag) {
+        if (va == 0u || sz == 0u) return;
         const uint64_t end = (UINT64_MAX - va < sz) ? UINT64_MAX : (va + sz);
         for (const auto &kv : resident_surfaces_) {
             const auto &e = kv.second;
@@ -3630,28 +3660,38 @@ bool VulkanRuntime::compute_overlaps_dirty_surface_locked(const vulkend::gpu::De
             const uint64_t s_lo = e.key.guest_va;
             const uint64_t s_sz = e.byte_size ? static_cast<uint64_t>(e.byte_size) : 4096ULL;
             const uint64_t s_hi = (UINT64_MAX - s_lo < s_sz) ? UINT64_MAX : (s_lo + s_sz);
-            if (va < s_hi && end > s_lo) return true;
+            if (va < s_hi && end > s_lo) {
+                add_unique_key(e.key);
+                if (hit_flag) *hit_flag = true;
+            }
         }
-        return false;
     };
     for (const auto &tbl : job.srt_tables) {
         for (const auto &buf : tbl.buffers) {
-            if (range_overlaps_dirty(buf.address, buf.size_bytes)) return true;
+            record_range_overlaps(buf.address, buf.size_bytes, &out->hit_ssbo);
         }
         for (const auto &td : tbl.textures) {
-            if (td.plane_va == 0u) return true;
+            if (td.plane_va == 0u) {
+                out->overlap_all = true;
+                out->hit_unres = true;
+                continue;
+            }
             const uint64_t tsz = td.row_stride
                                      ? (static_cast<uint64_t>(td.row_stride) * std::max(1u, td.height))
                                      : (static_cast<uint64_t>(std::max(1u, td.width)) *
                                         std::max(1u, td.height) * std::max(1u, td.bpp));
-            if (range_overlaps_dirty(td.plane_va, tsz ? tsz : 4096ULL)) return true;
+            record_range_overlaps(td.plane_va, tsz ? tsz : 4096ULL, &out->hit_tex);
             for (const auto &em : td.extra_mips) {
-                if (em.plane_va == 0u) return true;
+                if (em.plane_va == 0u) {
+                    out->overlap_all = true;
+                    out->hit_unres = true;
+                    continue;
+                }
                 const uint64_t esz = em.row_stride
                                          ? (static_cast<uint64_t>(em.row_stride) * std::max(1u, em.height))
                                          : (static_cast<uint64_t>(std::max(1u, em.width)) *
                                             std::max(1u, em.height) * std::max(1u, td.bpp));
-                if (range_overlaps_dirty(em.plane_va, esz ? esz : 4096ULL)) return true;
+                record_range_overlaps(em.plane_va, esz ? esz : 4096ULL, &out->hit_tex);
             }
         }
     }
@@ -3659,10 +3699,10 @@ bool VulkanRuntime::compute_overlaps_dirty_surface_locked(const vulkend::gpu::De
         const uint64_t cand = static_cast<uint64_t>(job.fau.words[w]) |
                               (static_cast<uint64_t>(job.fau.words[w + 1u]) << 32);
         if (cand >= 0x10000ULL && cand < (1ULL << 48)) {
-            if (range_overlaps_dirty(cand, 64ULL)) return true;
+            record_range_overlaps(cand, 64ULL, &out->hit_fau);
         }
     }
-    return false;
+    return out->overlap_all || !out->keys.empty();
 }
 
 bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
@@ -3825,9 +3865,22 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     demand_d2h_.disarm_all();
     std::lock_guard<std::mutex> lock(exec_mu_);
     if (has_dirty_resident_surfaces_locked()) {
-        if (compute_overlaps_dirty_surface_locked(job)) {
+        ComputeOverlapInfo ovlp{};
+        if (collect_compute_overlapping_surfaces_locked(job, &ovlp)) {
             prof_totals_.compute_flush_overlap++;
-            if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true)) {
+            if (ovlp.hit_ssbo) prof_totals_.comp_ovlp_ssbo++;
+            if (ovlp.hit_tex) prof_totals_.comp_ovlp_tex++;
+            if (ovlp.hit_fau) prof_totals_.comp_ovlp_fau++;
+            if (ovlp.hit_unres) prof_totals_.comp_ovlp_unres++;
+            const std::vector<ResidentSurfaceKey> *sel_keys = ovlp.overlap_all ? nullptr : &ovlp.keys;
+            if (ovlp.overlap_all) {
+                for (const auto &kv : resident_surfaces_) {
+                    if (kv.second.dirty_on_gpu) prof_totals_.comp_ovlp_surfs++;
+                }
+            } else {
+                prof_totals_.comp_ovlp_surfs += ovlp.keys.size();
+            }
+            if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true, sel_keys)) {
                 return false;
             }
         } else {
