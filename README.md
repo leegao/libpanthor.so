@@ -83,3 +83,16 @@ python3 tools/analyze_vulkend_trace.py --trace /tmp/v117_radv_panvk_trace.json
 python3 tools/profile_suite.py bench --build-dir build --out-dir /tmp/prof_radv_v117 --frames 10 --draws 32
 python3 tools/profile_suite.py compare docs/lavapipe_baseline_v117.json /tmp/prof_radv_v117/profile_report.json
 ```
+
+---
+
+```bash
+cmake --build build -j$(nproc)
+
+VULKEND_HOST_ICD=/usr/lib/x86_64-linux-gnu/libvulkan_radeon.so \
+  python3 -B tools/profile_suite.py bench --out /tmp/radv_v121
+cp /tmp/radv_v121/profile_report.json docs/radv_baseline_v121.json
+
+python3 -B tools/profile_suite.py compare docs/radv_baseline_v121.json /tmp/radv_next/profile_report.json \
+  --threshold-pct 15 --fail-on-regression
+```
