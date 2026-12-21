@@ -5,20 +5,29 @@
 
 namespace vulkend::rt {
 
+enum class WriteWatchMode {
+    kMprotect = 0,
+    kUffd = 1,
+    kAuto = 2,
+};
+
 /**
- * Phase 6D (Workstream P3): Async-signal-safe mprotect(PROT_READ) write-watch
- * dirty tracker for CPU-mmapped guest BOs.
+ * Dirty-page write-watch tracker for CPU-mmapped guest BOs and resident RTs/textures.
+ *
+ * Supports two backends:
+ *  - kMprotect (default): async-signal-safe mprotect(PROT_READ) + SA_SIGINFO
+ *    SIGSEGV handler that chains to any prior handler (Wine SEH safe).
+ *  - kUffd (opt-in / auto): Linux userfaultfd UFFDIO_WRITEPROTECT handled on a
+ *    dedicated background thread (zero SIGSEGV delivery to Wine SEH), falling
+ *    back cleanly to kMprotect if userfaultfd WP is unavailable in the kernel.
  *
  * Design invariants:
- *  - Only page-aligned regions (length >= 4096, aligned to page size) are
- *    ever write-protected so unrelated CPU data sharing a 4 KiB page is never
- *    affected.
- *  - SIGSEGV handler is installed lazily with SA_SIGINFO and chains directly
- *    to any previously installed handler (Wine SEH safe) when si_addr is not
- *    in an armed slot.
- *  - Regions that fault > 2 times within 4 frames are automatically promoted
- *    to DYNAMIC and skipped for future mprotect calls to prevent fault storms.
- *  - Kill-switch: VULKEND_WRITE_WATCH=0 disables all mprotect calls.
+ *  - Only page-aligned regions (length >= page_size, aligned to page_size) are
+ *    ever write-protected so unrelated CPU data sharing a page is never touched.
+ *  - Regions that fault >= 2 times within 4 frames are promoted to DYNAMIC and
+ *    skipped for future arming to prevent fault storms.
+ *  - Callers doing internal CPU writebacks (e.g. D2H memcpy) must call
+ *    unarm_region() first so internal writes do not trigger false DYNAMIC promotion.
  */
 class WriteWatchManager {
 public:
@@ -27,10 +36,12 @@ public:
 
     void set_enabled(bool enabled) { enabled_ = enabled; }
     bool enabled() const { return enabled_; }
+    void set_mode(WriteWatchMode mode) { requested_mode_ = mode; }
+    WriteWatchMode active_mode() const { return active_mode_; }
     bool self_test_passed() const { return self_test_ok_; }
 
     /**
-     * Attempts to arm mprotect(PROT_READ) on [host_ptr, host_ptr + size_bytes).
+     * Attempts to arm write-protection on [host_ptr, host_ptr + size_bytes).
      * Returns true and writes *out_gen on success. Returns false if disabled,
      * unaligned, too small, table full, self-test failed, or promoted DYNAMIC.
      */
@@ -42,21 +53,24 @@ public:
      */
     bool is_clean(const void *host_ptr, size_t size_bytes, uint64_t expected_gen) const;
 
-    /** Restores PROT_READ | PROT_WRITE on a specific region (if armed) and clears its slot. */
+    /** Restores read-write access on a specific region (if armed) and clears its slot. */
     void unarm_region(void *host_ptr, size_t size_bytes);
 
-    /** Restores PROT_READ | PROT_WRITE on all armed regions owned by this manager. */
+    /** Restores read-write access on all armed regions owned by this manager. */
     void unarm_all();
 
-    /** Diagnostic counters for tests & VULKEND_PROFILE. */
+    /** Diagnostic helpers for tests & VULKEND_PROFILE. */
     uint64_t dynamic_promotions() const { return dynamic_promotions_; }
+    bool is_dynamic(const void *host_ptr, size_t size_bytes) const;
 
 private:
-    bool ensure_handler_installed();
+    bool ensure_backend_ready();
 
     bool enabled_ = false;
     bool init_attempted_ = false;
     bool self_test_ok_ = false;
+    WriteWatchMode requested_mode_ = WriteWatchMode::kMprotect;
+    WriteWatchMode active_mode_ = WriteWatchMode::kMprotect;
     uint64_t dynamic_promotions_ = 0;
 };
 

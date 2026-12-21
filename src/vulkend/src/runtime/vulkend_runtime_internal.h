@@ -661,6 +661,10 @@ struct VulkendProfTotals {
     uint64_t shader_obj_binds = 0;
     uint64_t comp_g2g_bda_copies = 0;
     uint64_t bda_table_reuse_hits = 0;
+    uint64_t rt_preload_ww_hits = 0;
+    uint64_t srdt_cache_hits = 0;
+    uint64_t srdt_cache_misses = 0;
+    uint64_t tex_mip_ww_hits = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -706,6 +710,9 @@ struct VulkendEnvConfig {
     bool shader_object_enabled = false;
     bool comp_g2g_bda = true;
     bool async_uma_writes = true;
+    bool write_watch_uma = true;
+    WriteWatchMode write_watch_mode = WriteWatchMode::kMprotect;
+    bool srdt_cache = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -1031,6 +1038,14 @@ private:
     bool resolve_uma_buffer(const void *host_ptr, size_t size_bytes,
                             VkBuffer *out_buf, VkDeviceSize *out_offset,
                             bool for_ssbo = false) const;
+    bool is_hostptr_uma_slab(const void *host_ptr) const;
+    bool can_write_watch_host_ptr(const void *host_ptr) const;
+    bool arm_surface_write_watch_locked(ResidentSurfaceEntry *e, size_t raw_bytes);
+    void unarm_surface_write_watch_locked(ResidentSurfaceEntry *e);
+    void register_resident_image_range_locked(const ResidentSurfaceEntry *e, size_t raw_bytes);
+    void unregister_resident_image_range_locked(const ResidentSurfaceKey &key);
+    bool decode_srt_tables_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
+                                         const std::vector<vulkend::gpu::SrtTable> **out_tables);
     uint8_t *acquire_bda_snap_locked(size_t size_bytes);
     void release_bda_snaps_locked(std::vector<std::pair<uint8_t *, size_t>> &snaps);
     /**
@@ -1201,7 +1216,42 @@ private:
         VkDeviceMemory mem = VK_NULL_HANDLE;
         VkDeviceSize buf_offset_base = 0;
         uint64_t bda_base = 0;
+        bool via_udmabuf = false;
     };
+    struct SrdtCacheKey {
+        uint32_t as_nr = 0;
+        uint64_t srdt_va = 0;
+        uint32_t table_count = 0;
+        bool operator==(const SrdtCacheKey &o) const {
+            return as_nr == o.as_nr && srdt_va == o.srdt_va && table_count == o.table_count;
+        }
+    };
+    struct SrdtCacheKeyHash {
+        size_t operator()(const SrdtCacheKey &k) const {
+            uint64_t h = k.srdt_va ^ (static_cast<uint64_t>(k.as_nr) * 0x9e3779b97f4a7c15ULL) ^
+                         (static_cast<uint64_t>(k.table_count) << 40);
+            h ^= h >> 30;
+            h *= 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 27;
+            return static_cast<size_t>(h);
+        }
+    };
+    struct CachedSrdtEntry {
+        uint64_t dir_hash = 0;
+        uint64_t tables_hash = 0;
+        uint64_t lru_tick = 0;
+        std::vector<vulkend::gpu::SrtTable> tables;
+    };
+    static constexpr size_t kMaxSrdtCacheEntries = 256u;
+    std::unordered_map<SrdtCacheKey, CachedSrdtEntry, SrdtCacheKeyHash> srdt_cache_;
+    uint64_t srdt_cache_lru_ = 0;
+    struct ResidentImageRange {
+        uint32_t as_nr = 0;
+        uint64_t guest_va = 0;
+        uint64_t guest_end = 0;
+        ResidentSurfaceKey key{};
+    };
+    std::vector<ResidentImageRange> resident_image_ranges_;
     std::vector<ImportedPhysSlab> imported_slabs_;
     std::vector<std::pair<uint8_t *, size_t>> bda_snap_pool_;
     std::vector<uint8_t> host_buf_scratch_;

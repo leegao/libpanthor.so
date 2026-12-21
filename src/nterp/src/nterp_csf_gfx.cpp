@@ -3126,6 +3126,59 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint64_t tex_va = (tbl == 62u) ? table_va : (table_va + static_cast<uint64_t>(idx) * 32ULL);
         uint32_t tex[8] = {};
         if (!vulkend_mem_read(mem, as_nr, tex_va, tex, 32u, VULKEND_ACCESS_READ).ok) return trej("tex_rd", tex_va);
+        struct CachedTexStageEntry {
+            const void *mem_ptr = nullptr;
+            uint32_t as_nr = 0;
+            uint64_t srt_va = 0;
+            uint32_t tbl = 0, idx = 0, smp_tbl = 0, smp_idx = 0, insn_dim = 0;
+            bool insn_array = false, is_tex_fetch = false, has_smp = false;
+            uint64_t rtd = 0, smp_rtd = 0;
+            uint32_t tex[8] = {};
+            uint32_t plane[8] = {};
+            uint32_t smp[8] = {};
+            vulkend_texture_desc_t td{};
+            vulkend_sampler_desc_t sd{};
+            bool valid = false;
+        };
+        static thread_local CachedTexStageEntry s_tex_stage_cache[64];
+        const size_t cache_slot = static_cast<size_t>(
+            ((srt_va >> 4) ^ (static_cast<uint64_t>(tbl) << 3) ^ idx ^ (smp_idx << 5) ^ as_nr) & 63u);
+        CachedTexStageEntry &ce = s_tex_stage_cache[cache_slot];
+        if (ce.valid && ce.mem_ptr == mem && ce.as_nr == as_nr && ce.srt_va == srt_va &&
+            ce.tbl == tbl && ce.idx == idx && ce.smp_tbl == smp_tbl && ce.smp_idx == smp_idx &&
+            ce.insn_dim == insn_dim && ce.insn_array == insn_array &&
+            ce.is_tex_fetch == is_tex_fetch && ce.rtd == rtd &&
+            std::memcmp(ce.tex, tex, sizeof(tex)) == 0) {
+            const uint64_t cached_surf_va = (static_cast<uint64_t>(tex[5]) << 32) | static_cast<uint64_t>(tex[4]);
+            uint32_t cur_plane[8] = {};
+            if (cached_surf_va != 0u &&
+                vulkend_mem_read(mem, as_nr, cached_surf_va, cur_plane, 32u, VULKEND_ACCESS_READ).ok &&
+                std::memcmp(ce.plane, cur_plane, sizeof(cur_plane)) == 0) {
+                bool smp_match = true;
+                if (!is_tex_fetch) {
+                    const uint32_t sr_idx = (smp_tbl == 62u) ? smp_idx : smp_tbl;
+                    const uint64_t sr_va = (srt_va & ~0x3FULL) + static_cast<uint64_t>(sr_idx) * 16ULL;
+                    uint64_t cur_srtd = 0;
+                    const bool cur_has = vulkend_mem_read(mem, as_nr, sr_va, &cur_srtd, 8u, VULKEND_ACCESS_READ).ok && cur_srtd != 0;
+                    if (cur_has != ce.has_smp || cur_srtd != ce.smp_rtd) {
+                        smp_match = false;
+                    } else if (cur_has) {
+                        const uint64_t st_va = cur_srtd & 0x0000FFFFFFFFFFFFULL;
+                        const uint64_t sv = (smp_tbl == 62u) ? st_va : (st_va + static_cast<uint64_t>(smp_idx) * 32ULL);
+                        uint32_t cur_smp[8] = {};
+                        if (!vulkend_mem_read(mem, as_nr, sv, cur_smp, 32u, VULKEND_ACCESS_READ).ok ||
+                            std::memcmp(ce.smp, cur_smp, sizeof(cur_smp)) != 0) {
+                            smp_match = false;
+                        }
+                    }
+                }
+                if (smp_match) {
+                    *td = ce.td;
+                    *sd = ce.sd;
+                    return true;
+                }
+            }
+        }
         uint32_t tex_dim = (tex[0] >> 4) & 7u; /* 0=Cube, 1=1D, 2=2D, 3=3D */
         uint32_t tw = (tex[1] & 0xFFFFu) + 1u;
         uint32_t th = ((tex[1] >> 16) & 0xFFFFu) + 1u;
@@ -3234,11 +3287,13 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t smp_rtd_idx = (smp_tbl == 62u) ? smp_idx : smp_tbl;
         uint64_t smp_rtd_va = (srt_va & ~0x3FULL) + static_cast<uint64_t>(smp_rtd_idx) * 16ULL;
         uint64_t smp_rtd = 0;
+        bool has_smp_read = false;
+        uint32_t smp[8] = {};
         if (!is_tex_fetch && vulkend_mem_read(mem, as_nr, smp_rtd_va, &smp_rtd, 8u, VULKEND_ACCESS_READ).ok && smp_rtd != 0) {
             uint64_t smp_tbl_va = smp_rtd & 0x0000FFFFFFFFFFFFULL;
             uint64_t smp_va = (smp_tbl == 62u) ? smp_tbl_va : (smp_tbl_va + static_cast<uint64_t>(smp_idx) * 32ULL);
-            uint32_t smp[8] = {};
             if (vulkend_mem_read(mem, as_nr, smp_va, smp, 32u, VULKEND_ACCESS_READ).ok) {
+                has_smp_read = true;
                 bool normalized = ((smp[0] >> 25) & 1u) != 0;
                 if (!normalized) return trej("unnorm");
                 sd->min_filter = (((smp[0] >> 27) & 1u) != 0) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
@@ -3305,6 +3360,25 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                          td->row_stride, static_cast<unsigned long long>(td->guest_va),
                          sample4[0], sample4[1], sample4[2], sample4[3]);
         }
+        ce.mem_ptr = mem;
+        ce.as_nr = as_nr;
+        ce.srt_va = srt_va;
+        ce.tbl = tbl;
+        ce.idx = idx;
+        ce.smp_tbl = smp_tbl;
+        ce.smp_idx = smp_idx;
+        ce.insn_dim = insn_dim;
+        ce.insn_array = insn_array;
+        ce.is_tex_fetch = is_tex_fetch;
+        ce.has_smp = has_smp_read;
+        ce.rtd = rtd;
+        ce.smp_rtd = smp_rtd;
+        std::memcpy(ce.tex, tex, sizeof(tex));
+        std::memcpy(ce.plane, plane, sizeof(plane));
+        std::memcpy(ce.smp, smp, sizeof(smp));
+        ce.td = *td;
+        ce.sd = *sd;
+        ce.valid = true;
         return true;
     };
 

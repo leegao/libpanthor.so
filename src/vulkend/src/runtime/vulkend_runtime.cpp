@@ -1637,6 +1637,13 @@ void VulkanRuntime::init_env_config() {
     env_.bo_gen_tracking = env_bool("VULKEND_BO_GEN_TRACKING", true);
     /* Default ON (host-verified on AMD RADV and Lavapipe); kill-switch via VULKEND_WRITE_WATCH=0. */
     env_.write_watch = env_bool("VULKEND_WRITE_WATCH", true);
+    env_.write_watch_uma = env_bool("VULKEND_WRITE_WATCH_UMA", true);
+    env_.write_watch_mode = WriteWatchMode::kMprotect;
+    if (const char *wwm = std::getenv("VULKEND_WRITE_WATCH_MODE"); wwm && wwm[0] != '\0') {
+        if (std::strcmp(wwm, "uffd") == 0) env_.write_watch_mode = WriteWatchMode::kUffd;
+        else if (std::strcmp(wwm, "auto") == 0) env_.write_watch_mode = WriteWatchMode::kAuto;
+    }
+    env_.srdt_cache = env_bool("VULKEND_SRDT_CACHE", true);
     env_.disk_cache = env_bool("VULKEND_DISK_CACHE", true);
     if (const char *pcd = std::getenv("VULKEND_PIPELINE_CACHE_DIR"); pcd && pcd[0] != '\0') {
         env_.pipeline_cache_dir = pcd;
@@ -1807,7 +1814,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_ovlp_ssbo=%llu comp_ovlp_tex=%llu comp_ovlp_fau=%llu comp_ovlp_unres=%llu comp_ovlp_surfs=%llu "
                      "rt_misses=%llu rt_temps=%llu transient_rt_hits=%llu rt_preload_zc=%llu fau_skip=%llu root_skip=%llu "
                      "gpl_links=%llu gpl_lib_hits=%llu gpl_lib_misses=%llu so_binds=%llu "
-                     "comp_g2g_bda=%llu bda_tbl_reuse=%llu\n",
+                     "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu tex_mip_ww=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -1885,7 +1892,11 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(shader_cache_.gpl_lib_misses()),
                      static_cast<unsigned long long>(prof_totals_.shader_obj_binds),
                      static_cast<unsigned long long>(prof_totals_.comp_g2g_bda_copies),
-                     static_cast<unsigned long long>(prof_totals_.bda_table_reuse_hits));
+                     static_cast<unsigned long long>(prof_totals_.bda_table_reuse_hits),
+                     static_cast<unsigned long long>(prof_totals_.rt_preload_ww_hits),
+                     static_cast<unsigned long long>(prof_totals_.srdt_cache_hits),
+                     static_cast<unsigned long long>(prof_totals_.srdt_cache_misses),
+                     static_cast<unsigned long long>(prof_totals_.tex_mip_ww_hits));
         std::fflush(stderr);
     }
 }
@@ -2053,6 +2064,7 @@ bool VulkanRuntime::init(const vulkend_config_t *cfg, struct vulkend_mem *mem) {
     cfg_ = *cfg;
     mem_ = mem;
     init_env_config();
+    write_watch_.set_mode(env_.write_watch_mode);
     write_watch_.set_enabled(env_.write_watch);
     demand_d2h_.set_enabled(env_.demand_d2h);
     demand_d2h_.set_callback(&VulkanRuntime::demand_flush_surface_cb, this);
@@ -3026,6 +3038,14 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
         for (const auto &swb : pending_surface_wbs) {
             const size_t tight_bytes = static_cast<size_t>(swb.key.width) * swb.key.height * swb.bpp;
             const auto *src = static_cast<const uint8_t *>(swb.readback.cpu_ptr);
+            if (!swb.already_in_uma) {
+                /* Unarm write-watch before internal CPU D2H writeback so our own memcpy
+                 * never trips a false SIGSEGV fault or promotes the RT to DYNAMIC. */
+                auto wit = resident_surfaces_.find(swb.key);
+                if (wit != resident_surfaces_.end()) {
+                    unarm_surface_write_watch_locked(&wit->second);
+                }
+            }
             if (swb.already_in_uma) {
                 /* Phase 7C: GPU compute shader retiled directly into guest UMA slab (0 CPU bytes copied). */
             } else if (swb.already_tiled && swb.tiled_readback.cpu_ptr != nullptr && swb.tiled_bytes > 0u) {
@@ -3068,6 +3088,9 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                     if (raw_bytes > 0u &&
                         vulkend_mem_lookup_host_range(mem_, swb.key.as_nr, swb.key.guest_va, raw_bytes, &hp) && hp) {
                         it->second.last_raw_guest_hash = fnv1a_bytes_64(hp, raw_bytes);
+                    }
+                    if (raw_bytes >= 4096u) {
+                        arm_surface_write_watch_locked(&it->second, raw_bytes);
                     }
                 }
             }
@@ -3269,6 +3292,7 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
                     slab.mem = mem;
                     slab.buf_offset_base = 0u;
                     slab.bda_base = bda;
+                    slab.via_udmabuf = true;
                     staged.push_back(slab);
                 }
                 if (chunk_ok) {
@@ -3310,6 +3334,27 @@ bool VulkanRuntime::resolve_uma_bda(const void *host_ptr, uint64_t *out_bda) con
         }
     }
     return false;
+}
+
+bool VulkanRuntime::is_hostptr_uma_slab(const void *host_ptr) const {
+    if (imported_slabs_.empty() || !host_ptr) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(host_ptr);
+    for (const auto &slab : imported_slabs_) {
+        if (addr >= slab.host_base && (addr - slab.host_base) < slab.size_bytes) {
+            return !slab.via_udmabuf;
+        }
+    }
+    return false;
+}
+
+bool VulkanRuntime::can_write_watch_host_ptr(const void *host_ptr) const {
+    if (!env_.write_watch || !host_ptr) return false;
+    if (is_hostptr_uma_slab(host_ptr)) return false;
+    if (!env_.write_watch_uma) {
+        uint64_t uma_bda = 0;
+        if (resolve_uma_bda(host_ptr, &uma_bda)) return false;
+    }
+    return true;
 }
 
 bool VulkanRuntime::resolve_uma_buffer(const void *host_ptr, size_t size_bytes,
@@ -5417,10 +5462,9 @@ bool VulkanRuntime::acquire_cached_host_buffer_locked(uint32_t as_nr,
     }
 
     void *host_range_ptr = nullptr;
-    uint64_t uma_chk = 0;
     const bool has_host_range = env_.write_watch &&
                                 vulkend_mem_lookup_host_range(mem_, as_nr, guest_va, size_bytes, &host_range_ptr) &&
-                                !resolve_uma_bda(host_range_ptr, &uma_chk);
+                                can_write_watch_host_ptr(host_range_ptr);
     if (it != host_buf_cache_.end()) {
         HostBufferCacheEntry &e = it->second;
         if (e.content_hash == h) {

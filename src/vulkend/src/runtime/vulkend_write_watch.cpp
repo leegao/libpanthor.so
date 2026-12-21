@@ -3,15 +3,21 @@
 #include <atomic>
 #include <csignal>
 #include <cstring>
+#include <fcntl.h>
+#include <linux/userfaultfd.h>
 #include <mutex>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <thread>
 #include <unistd.h>
 
 namespace vulkend::rt {
 
 namespace {
 
-static constexpr size_t kMaxWatchSlots = 256u;
+static constexpr size_t kMaxWatchSlots = 1024u;
 static constexpr uint32_t kSlotFree = 0u;
 static constexpr uint32_t kSlotArmed = 1u;
 static constexpr uint32_t kSlotTripped = 2u;
@@ -26,13 +32,23 @@ struct WatchSlot {
     uint32_t fault_count_window = 0;
     uint64_t window_start_frame = 0;
     bool is_dynamic = false;
+    bool uses_uffd = false;
 };
 
 static WatchSlot g_slots[kMaxWatchSlots];
 static std::mutex g_ww_mu;
+
+/* mprotect + SIGSEGV backend state */
 static std::atomic<bool> g_handler_installed{false};
 static bool g_handler_verified = false;
 static struct sigaction g_old_sa{};
+
+/* userfaultfd UFFDIO_WRITEPROTECT backend state */
+static std::atomic<bool> g_uffd_attempted{false};
+static bool g_uffd_verified = false;
+static int g_uffd_fd = -1;
+static std::atomic<bool> g_uffd_thread_running{false};
+static std::thread g_uffd_thread;
 
 static size_t host_page_size() {
     static const size_t ps = []() {
@@ -40,6 +56,167 @@ static size_t host_page_size() {
         return (v > 0) ? static_cast<size_t>(v) : 4096u;
     }();
     return ps;
+}
+
+static bool uffd_set_wp(uintptr_t lo, size_t len, bool enable_wp) {
+    if (g_uffd_fd < 0 || len == 0u) return false;
+    struct uffdio_writeprotect wp{};
+    wp.range.start = static_cast<__u64>(lo);
+    wp.range.len = static_cast<__u64>(len);
+    wp.mode = enable_wp ? UFFDIO_WRITEPROTECT_MODE_WP : 0u;
+    return ioctl(g_uffd_fd, UFFDIO_WRITEPROTECT, &wp) == 0;
+}
+
+static bool uffd_register_range(uintptr_t lo, size_t len) {
+    if (g_uffd_fd < 0 || len == 0u) return false;
+    struct uffdio_register reg{};
+    reg.range.start = static_cast<__u64>(lo);
+    reg.range.len = static_cast<__u64>(len);
+    reg.mode = UFFDIO_REGISTER_MODE_WP;
+    if (ioctl(g_uffd_fd, UFFDIO_REGISTER, &reg) != 0) {
+        return false;
+    }
+    return (reg.ioctls & (1ULL << _UFFDIO_WRITEPROTECT)) != 0ULL;
+}
+
+static void uffd_unregister_range(uintptr_t lo, size_t len) {
+    if (g_uffd_fd < 0 || len == 0u) return;
+    struct uffdio_range r{};
+    r.start = static_cast<__u64>(lo);
+    r.len = static_cast<__u64>(len);
+    (void)ioctl(g_uffd_fd, UFFDIO_UNREGISTER, &r);
+}
+
+static void uffd_handler_loop() {
+    const size_t ps = host_page_size();
+    struct pollfd pfd{};
+    pfd.fd = g_uffd_fd;
+    pfd.events = POLLIN;
+    while (g_uffd_thread_running.load(std::memory_order_acquire)) {
+        int prc = poll(&pfd, 1, 50);
+        if (prc <= 0) continue;
+        struct uffd_msg msg{};
+        ssize_t n = read(g_uffd_fd, &msg, sizeof(msg));
+        if (n != static_cast<ssize_t>(sizeof(msg))) continue;
+        if (msg.event != UFFD_EVENT_PAGEFAULT) continue;
+        const uintptr_t addr = static_cast<uintptr_t>(msg.arg.pagefault.address);
+        bool matched = false;
+        for (size_t i = 0; i < kMaxWatchSlots; ++i) {
+            if (g_slots[i].state.load(std::memory_order_acquire) != kSlotArmed) {
+                continue;
+            }
+            if (!g_slots[i].uses_uffd) continue;
+            const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);
+            const uintptr_t hi = g_slots[i].hi.load(std::memory_order_relaxed);
+            if (addr >= lo && addr < hi) {
+                (void)uffd_set_wp(lo, hi - lo, false);
+                g_slots[i].gen.fetch_add(1u, std::memory_order_release);
+                g_slots[i].state.store(kSlotTripped, std::memory_order_release);
+                matched = true;
+            }
+        }
+        if (!matched) {
+            /* Always unprotect the faulting page so no thread ever deadlocks. */
+            const uintptr_t page = addr & ~(ps - 1u);
+            (void)uffd_set_wp(page, ps, false);
+        }
+    }
+}
+
+static bool init_and_self_test_uffd_global() {
+    std::lock_guard<std::mutex> lock(g_ww_mu);
+    if (g_uffd_attempted.load(std::memory_order_acquire)) {
+        return g_uffd_verified;
+    }
+    g_uffd_attempted.store(true, std::memory_order_release);
+
+    int fd = static_cast<int>(syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
+    if (fd < 0) {
+        fd = static_cast<int>(syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK));
+    }
+    if (fd < 0) {
+        g_uffd_verified = false;
+        return false;
+    }
+
+    struct uffdio_api api{};
+    api.api = UFFD_API;
+    api.features = UFFD_FEATURE_PAGEFAULT_FLAG_WP;
+    if (ioctl(fd, UFFDIO_API, &api) != 0 ||
+        (api.features & UFFD_FEATURE_PAGEFAULT_FLAG_WP) == 0u) {
+        close(fd);
+        g_uffd_verified = false;
+        return false;
+    }
+
+    const size_t ps = host_page_size();
+    void *test_page = mmap(nullptr, ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (test_page == MAP_FAILED) {
+        close(fd);
+        g_uffd_verified = false;
+        return false;
+    }
+    /* Fault the anonymous page in before WP registration. */
+    std::memset(test_page, 0, ps);
+
+    size_t test_idx = kMaxWatchSlots;
+    for (size_t i = 0; i < kMaxWatchSlots; ++i) {
+        if (g_slots[i].state.load(std::memory_order_relaxed) == kSlotFree) {
+            test_idx = i;
+            break;
+        }
+    }
+    if (test_idx == kMaxWatchSlots) {
+        munmap(test_page, ps);
+        close(fd);
+        g_uffd_verified = false;
+        return false;
+    }
+
+    g_uffd_fd = fd;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(test_page);
+    if (!uffd_register_range(lo, ps)) {
+        g_uffd_fd = -1;
+        munmap(test_page, ps);
+        close(fd);
+        g_uffd_verified = false;
+        return false;
+    }
+
+    g_slots[test_idx].state.store(kSlotBusy, std::memory_order_relaxed);
+    g_slots[test_idx].lo.store(lo, std::memory_order_relaxed);
+    g_slots[test_idx].hi.store(lo + ps, std::memory_order_relaxed);
+    g_slots[test_idx].uses_uffd = true;
+    const uint64_t before_gen = g_slots[test_idx].gen.load(std::memory_order_relaxed);
+    g_slots[test_idx].state.store(kSlotArmed, std::memory_order_release);
+
+    g_uffd_thread_running.store(true, std::memory_order_release);
+    g_uffd_thread = std::thread(uffd_handler_loop);
+    g_uffd_thread.detach();
+
+    bool ok = false;
+    if (uffd_set_wp(lo, ps, true)) {
+        auto *vp = static_cast<volatile uint32_t *>(test_page);
+        *vp = 0x5A5A5A5Au;
+        const uint32_t st = g_slots[test_idx].state.load(std::memory_order_acquire);
+        const uint64_t after_gen = g_slots[test_idx].gen.load(std::memory_order_acquire);
+        ok = (st == kSlotTripped && after_gen == before_gen + 1u && *vp == 0x5A5A5A5Au);
+    }
+
+    uffd_unregister_range(lo, ps);
+    g_slots[test_idx].state.store(kSlotFree, std::memory_order_release);
+    g_slots[test_idx].lo.store(0, std::memory_order_relaxed);
+    g_slots[test_idx].hi.store(0, std::memory_order_relaxed);
+    g_slots[test_idx].uses_uffd = false;
+    munmap(test_page, ps);
+
+    if (!ok) {
+        g_uffd_thread_running.store(false, std::memory_order_release);
+        close(g_uffd_fd);
+        g_uffd_fd = -1;
+    }
+    g_uffd_verified = ok;
+    return ok;
 }
 
 static void write_watch_segv_handler(int sig, siginfo_t *si, void *ucontext) {
@@ -50,6 +227,7 @@ static void write_watch_segv_handler(int sig, siginfo_t *si, void *ucontext) {
             if (g_slots[i].state.load(std::memory_order_acquire) != kSlotArmed) {
                 continue;
             }
+            if (g_slots[i].uses_uffd) continue;
             const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);
             const uintptr_t hi = g_slots[i].hi.load(std::memory_order_relaxed);
             if (addr >= lo && addr < hi) {
@@ -79,8 +257,7 @@ static void write_watch_segv_handler(int sig, siginfo_t *si, void *ucontext) {
     raise(sig);
 }
 
-static bool install_and_self_test_global() {
-    std::lock_guard<std::mutex> lock(g_ww_mu);
+static bool install_and_self_test_mprotect_locked() {
     if (g_handler_installed.load(std::memory_order_acquire)) {
         return g_handler_verified;
     }
@@ -104,7 +281,6 @@ static bool install_and_self_test_global() {
         return false;
     }
 
-    /* Use slot 0 temporarily (still under g_ww_mu before any user armed a slot). */
     size_t test_idx = kMaxWatchSlots;
     for (size_t i = 0; i < kMaxWatchSlots; ++i) {
         if (g_slots[i].state.load(std::memory_order_relaxed) == kSlotFree) {
@@ -122,6 +298,7 @@ static bool install_and_self_test_global() {
     g_slots[test_idx].state.store(kSlotBusy, std::memory_order_relaxed);
     g_slots[test_idx].lo.store(lo, std::memory_order_relaxed);
     g_slots[test_idx].hi.store(lo + ps, std::memory_order_relaxed);
+    g_slots[test_idx].uses_uffd = false;
     const uint64_t before_gen = g_slots[test_idx].gen.load(std::memory_order_relaxed);
     g_slots[test_idx].state.store(kSlotArmed, std::memory_order_release);
 
@@ -143,17 +320,34 @@ static bool install_and_self_test_global() {
     return ok;
 }
 
+static bool install_and_self_test_mprotect_global() {
+    std::lock_guard<std::mutex> lock(g_ww_mu);
+    return install_and_self_test_mprotect_locked();
+}
+
 } // namespace
 
 WriteWatchManager::~WriteWatchManager() {
     unarm_all();
 }
 
-bool WriteWatchManager::ensure_handler_installed() {
+bool WriteWatchManager::ensure_backend_ready() {
     if (init_attempted_) return self_test_ok_;
     init_attempted_ = true;
-    self_test_ok_ = install_and_self_test_global();
-    return self_test_ok_;
+    if (requested_mode_ == WriteWatchMode::kUffd || requested_mode_ == WriteWatchMode::kAuto) {
+        if (init_and_self_test_uffd_global()) {
+            active_mode_ = WriteWatchMode::kUffd;
+            self_test_ok_ = true;
+            return true;
+        }
+    }
+    if (install_and_self_test_mprotect_global()) {
+        active_mode_ = WriteWatchMode::kMprotect;
+        self_test_ok_ = true;
+        return true;
+    }
+    self_test_ok_ = false;
+    return false;
 }
 
 bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
@@ -162,16 +356,15 @@ bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
     const size_t ps = host_page_size();
     const uintptr_t lo = reinterpret_cast<uintptr_t>(host_ptr);
     if (size_bytes < ps || (lo & (ps - 1u)) != 0u || (size_bytes & (ps - 1u)) != 0u) {
-        /* Never mprotect sub-page or unaligned regions that might share a page
+        /* Never write-protect sub-page or unaligned regions that might share a page
          * with unrelated CPU data structures. */
         return false;
     }
-    if (!ensure_handler_installed()) return false;
+    if (!ensure_backend_ready()) return false;
 
     const uintptr_t hi = lo + size_bytes;
     std::lock_guard<std::mutex> lock(g_ww_mu);
 
-    /* Find existing slot for this exact region, or an empty slot. */
     size_t idx = kMaxWatchSlots;
     size_t free_idx = kMaxWatchSlots;
     for (size_t i = 0; i < kMaxWatchSlots; ++i) {
@@ -186,7 +379,7 @@ bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
             idx = i;
             break;
         }
-        /* Reject overlapping watched ranges to avoid conflicting mprotect states. */
+        /* Reject overlapping watched ranges to avoid conflicting protection states. */
         if (lo < shi && hi > slo) {
             return false;
         }
@@ -203,7 +396,7 @@ bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
             return true;
         }
         if (st == kSlotTripped) {
-            /* Phase 8D: DXVK ring-buffer fast-promotion: >= 2 faults within <= 4 frames -> DYNAMIC. */
+            /* DXVK ring-buffer fast-promotion: >= 2 faults within <= 4 frames -> DYNAMIC. */
             if (s.fault_count_window == 0u || frame_seq > s.window_start_frame + 4u) {
                 s.window_start_frame = frame_seq;
                 s.fault_count_window = 1u;
@@ -224,20 +417,41 @@ bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
         s.fault_count_window = 0u;
         s.window_start_frame = frame_seq;
         s.is_dynamic = false;
+        s.uses_uffd = false;
     }
 
     WatchSlot &s = g_slots[idx];
+    const bool try_uffd = (active_mode_ == WriteWatchMode::kUffd && g_uffd_fd >= 0);
     s.state.store(kSlotBusy, std::memory_order_relaxed);
     s.lo.store(lo, std::memory_order_relaxed);
     s.hi.store(hi, std::memory_order_relaxed);
+    s.uses_uffd = try_uffd;
     const uint64_t new_gen = s.gen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     s.state.store(kSlotArmed, std::memory_order_release);
 
-    if (mprotect(host_ptr, size_bytes, PROT_READ) != 0) {
+    bool armed_ok = false;
+    if (try_uffd) {
+        if (uffd_register_range(lo, size_bytes) && uffd_set_wp(lo, size_bytes, true)) {
+            armed_ok = true;
+        } else {
+            /* Some VMAs (e.g. older-kernel shmem) reject UFFDIO_REGISTER_MODE_WP;
+             * fall back seamlessly to mprotect on this slot if SIGSEGV handler is ready. */
+            uffd_unregister_range(lo, size_bytes);
+            if (g_handler_verified || install_and_self_test_mprotect_locked()) {
+                s.uses_uffd = false;
+                armed_ok = (mprotect(host_ptr, size_bytes, PROT_READ) == 0);
+            }
+        }
+    } else {
+        armed_ok = (mprotect(host_ptr, size_bytes, PROT_READ) == 0);
+    }
+
+    if (!armed_ok) {
         s.state.store(kSlotFree, std::memory_order_release);
         s.lo.store(0, std::memory_order_relaxed);
         s.hi.store(0, std::memory_order_relaxed);
         s.owner = nullptr;
+        s.uses_uffd = false;
         return false;
     }
 
@@ -262,6 +476,22 @@ bool WriteWatchManager::is_clean(const void *host_ptr, size_t size_bytes, uint64
     return false;
 }
 
+bool WriteWatchManager::is_dynamic(const void *host_ptr, size_t size_bytes) const {
+    if (!host_ptr || size_bytes == 0u) return false;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(host_ptr);
+    const uintptr_t hi = lo + size_bytes;
+    std::lock_guard<std::mutex> lock(g_ww_mu);
+    for (size_t i = 0; i < kMaxWatchSlots; ++i) {
+        if (g_slots[i].state.load(std::memory_order_acquire) == kSlotFree) continue;
+        if (g_slots[i].owner == this &&
+            g_slots[i].lo.load(std::memory_order_relaxed) == lo &&
+            g_slots[i].hi.load(std::memory_order_relaxed) == hi) {
+            return g_slots[i].is_dynamic;
+        }
+    }
+    return false;
+}
+
 void WriteWatchManager::unarm_region(void *host_ptr, size_t size_bytes) {
     if (!host_ptr || size_bytes == 0u) return;
     const uintptr_t lo = reinterpret_cast<uintptr_t>(host_ptr);
@@ -273,7 +503,12 @@ void WriteWatchManager::unarm_region(void *host_ptr, size_t size_bytes) {
         if (g_slots[i].owner == this &&
             g_slots[i].lo.load(std::memory_order_relaxed) == lo &&
             g_slots[i].hi.load(std::memory_order_relaxed) == hi) {
-            if (st == kSlotArmed) {
+            if (g_slots[i].uses_uffd) {
+                if (st == kSlotArmed) {
+                    (void)uffd_set_wp(lo, hi - lo, false);
+                }
+                uffd_unregister_range(lo, hi - lo);
+            } else if (st == kSlotArmed) {
                 (void)mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE);
             }
             g_slots[i].state.store(kSlotFree, std::memory_order_release);
@@ -281,6 +516,7 @@ void WriteWatchManager::unarm_region(void *host_ptr, size_t size_bytes) {
             g_slots[i].hi.store(0, std::memory_order_relaxed);
             g_slots[i].owner = nullptr;
             g_slots[i].is_dynamic = false;
+            g_slots[i].uses_uffd = false;
             return;
         }
     }
@@ -291,10 +527,15 @@ void WriteWatchManager::unarm_all() {
     for (size_t i = 0; i < kMaxWatchSlots; ++i) {
         const uint32_t st = g_slots[i].state.load(std::memory_order_acquire);
         if (st == kSlotFree || g_slots[i].owner != this) continue;
-        if (st == kSlotArmed) {
-            const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);
-            const uintptr_t hi = g_slots[i].hi.load(std::memory_order_relaxed);
-            if (lo != 0u && hi > lo) {
+        const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);
+        const uintptr_t hi = g_slots[i].hi.load(std::memory_order_relaxed);
+        if (lo != 0u && hi > lo) {
+            if (g_slots[i].uses_uffd) {
+                if (st == kSlotArmed) {
+                    (void)uffd_set_wp(lo, hi - lo, false);
+                }
+                uffd_unregister_range(lo, hi - lo);
+            } else if (st == kSlotArmed) {
                 (void)mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE);
             }
         }
@@ -303,6 +544,7 @@ void WriteWatchManager::unarm_all() {
         g_slots[i].hi.store(0, std::memory_order_relaxed);
         g_slots[i].owner = nullptr;
         g_slots[i].is_dynamic = false;
+        g_slots[i].uses_uffd = false;
     }
 }
 
