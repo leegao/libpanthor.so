@@ -675,6 +675,8 @@ struct VulkendProfTotals {
     uint64_t rt_preload_uma_g2g = 0;
     uint64_t uma_cpu_sync_waits = 0;
     uint64_t gpu_desc_walk_dispatches = 0;
+    uint64_t reused_img_barriers = 0;
+    uint64_t same_layout_att_barriers = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -696,6 +698,7 @@ struct VulkendEnvConfig {
     uint32_t max_inflight = 3u;
     bool wsi_zerocopy = true;
     uint32_t trace_flush_every_n = 16u;
+    uint32_t trace_max_events = 200000u;
     bool demand_d2h = false;
     bool async_sync = true;
     bool gpu_detile = true;
@@ -786,12 +789,25 @@ struct FrameSlot {
     std::vector<uint32_t> bda_as_nrs;
 };
 
+/** Track IDs used in Perfetto Chrome-JSON traces emitted via VULKEND_TRACE_JSON. */
+static constexpr uint32_t kTraceTidCpu = 1u;
+static constexpr uint32_t kTraceTidSync = 2u;
+static constexpr uint32_t kTraceTidGpuSlotBase = 10u;
+static constexpr uint32_t kTraceTidCounters = 20u;
+
 struct TraceEvent {
     const char *name = "";
+    const char *cat = "vulkend";
+    char ph = 'X';
+    uint32_t tid = kTraceTidCpu;
     uint64_t ts_us = 0;
     uint64_t dur_us = 0;
     uint32_t slot = 0;
     uint32_t kicks = 0;
+    bool has_slot_args = true;
+    uint8_t extra_count = 0;
+    const char *extra_keys[4] = {};
+    uint64_t extra_vals[4] = {};
 };
 
 struct ActiveRenderPassState {
@@ -1291,6 +1307,19 @@ private:
     std::vector<TraceEvent> trace_events_;
     uint64_t trace_t0_us_ = 0;
     uint32_t trace_batches_since_flush_ = 0;
+    bool tracing_enabled() const { return !env_.trace_json_path.empty(); }
+    uint64_t trace_now_us() const;
+    void record_trace_slice_locked(const char *name, const char *cat, uint32_t tid,
+                                   uint64_t ts_us, uint64_t dur_us,
+                                   uint32_t slot, uint32_t kicks, bool has_slot_args = true,
+                                   const char *k0 = nullptr, uint64_t v0 = 0,
+                                   const char *k1 = nullptr, uint64_t v1 = 0,
+                                   const char *k2 = nullptr, uint64_t v2 = 0,
+                                   const char *k3 = nullptr, uint64_t v3 = 0);
+    void record_trace_counter_locked(const char *name, uint64_t ts_us,
+                                     const char *key, uint64_t val);
+    uint32_t count_inflight_slots_locked() const;
+    uint32_t count_dirty_surfaces_locked() const;
     bool summary_emitted_ = false;
     bool has_last_rendered_rt_ = false;
     ResidentSurfaceKey last_rendered_rt_key_{};
