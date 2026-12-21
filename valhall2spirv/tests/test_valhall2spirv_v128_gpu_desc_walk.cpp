@@ -469,11 +469,53 @@ static void test_v128_gpu_desc_walk_fault_safety_scratch_page() {
     std::printf("[PASS] test_v128_gpu_desc_walk_fault_safety_scratch_page\n");
 }
 
+void test_v131_uses_bda_store_metadata() {
+    uint64_t rw_prog[7] = {};
+    build_add42_program(rw_prog);
+    /* Read-only variant: keep LEA_BUF_IMM + LOAD.i32 + IADD_IMM, replace STORE.i32 with NOP.end. */
+    uint64_t ro_prog[7] = {};
+    std::memcpy(ro_prog, rw_prog, sizeof(rw_prog));
+    ro_prog[5] = encode_vh_op(nterp::NTERP_OP_NOP, 0u, 0u, 0u, 0u, 8u);
+    ro_prog[6] = encode_vh_op(nterp::NTERP_OP_NOP, 0u, 0u, 0u, 0u, 8u);
+
+    valhall_to_spirv_vulkend_ctx_t ctx{};
+    ctx.default_num_buffers = 2u;
+    vulkend_shader_provider_ops_t ops = valhall_to_spirv_make_vulkend_provider_ops();
+
+    vulkend_shader_request_t req{};
+    req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+    req.stage = VULKEND_STAGE_COMPUTE;
+    req.gpu_arch = 11u;
+    req.workgroup_size[0] = 16u;
+    req.workgroup_size[1] = 1u;
+    req.workgroup_size[2] = 1u;
+    req.enable_gpu_desc_walk = true;
+
+    vulkend_spirv_output_t out_ro{};
+    req.code = reinterpret_cast<const uint8_t *>(ro_prog);
+    req.code_bytes = sizeof(ro_prog);
+    CHECK(ops.translate_to_spirv(&ctx, &req, &out_ro) == 0);
+    CHECK(out_ro.words != nullptr && out_ro.word_count > 0u);
+    CHECK(!out_ro.uses_bda_store);
+    ops.free_spirv(&ctx, &out_ro);
+
+    vulkend_spirv_output_t out_rw{};
+    req.code = reinterpret_cast<const uint8_t *>(rw_prog);
+    req.code_bytes = sizeof(rw_prog);
+    CHECK(ops.translate_to_spirv(&ctx, &req, &out_rw) == 0);
+    CHECK(out_rw.words != nullptr && out_rw.word_count > 0u);
+    CHECK(out_rw.uses_bda_store);
+    ops.free_spirv(&ctx, &out_rw);
+
+    std::printf("[PASS] test_v131_uses_bda_store_metadata\n");
+}
+
 } // namespace
 
 int main() {
     test_v128_gpu_desc_walk_ssbo_parity();
     test_v128_gpu_desc_walk_fault_safety_scratch_page();
+    test_v131_uses_bda_store_metadata();
     std::printf("ALL v128 GPU DESC WALK TESTS PASSED\n");
     return 0;
 }

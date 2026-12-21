@@ -158,6 +158,7 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhShaderStage stage, bool s
 
 void merge_mem_scan(VhMemScanResult &dst, const VhMemScanResult &src) noexcept {
     dst.uses_bda = dst.uses_bda || src.uses_bda;
+    dst.uses_bda_store = dst.uses_bda_store || src.uses_bda_store;
     dst.uses_wls = dst.uses_wls || src.uses_wls;
     dst.uses_tls = dst.uses_tls || src.uses_tls;
     dst.uses_barrier = dst.uses_barrier || src.uses_barrier;
@@ -1995,6 +1996,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
 
     if (mem_lower) {
         stats.uses_bda = mem_lower->uses_bda();
+        stats.uses_bda_store = mem_lower->uses_bda_store();
         stats.uses_wls = mem_lower->uses_wls();
         stats.used_ssbo_mask = mem_lower->used_ssbo_mask();
     }
@@ -2199,6 +2201,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     out->used_sampler_mask = stats.used_sampler_mask;
     out->used_storage_img_mask = stats.used_storage_img_mask;
     out->uses_bda = stats.uses_bda;
+    out->uses_bda_store = stats.uses_bda_store;
     out->uses_wls = stats.uses_wls;
     out->uses_discard = stats.uses_discard;
     out->writes_frag_depth = stats.writes_frag_depth;

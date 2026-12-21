@@ -136,6 +136,7 @@ VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
                 res.uses_bda = true;
                 if (rule.op == VH_LOP_ST_CVT) {
                     res.uses_subword_bda_store = true;
+                    res.uses_bda_store = true;
                 }
                 const uint8_t dst = (insn.dst < 64u) ? insn.dst
                                                      : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -175,18 +176,25 @@ VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
                 if (has_src0 && s0 < 64u && reg_space[s0] != VhAddrSpace::GenericBda) {
                     if (reg_space[s0] == VhAddrSpace::SrtSsbo) {
                         res.used_ssbo_mask |= (1u << reg_bind[s0]);
+                        if (rule.op == VH_LOP_STORE) {
+                            res.uses_bda_store = true;
+                        }
                     }
                     continue;
                 }
                 res.uses_bda = true;
-                if (rule.op == VH_LOP_STORE && rule.mem_bytes > 0u && rule.mem_bytes < 4u) {
-                    res.uses_subword_bda_store = true;
+                if (rule.op == VH_LOP_STORE) {
+                    res.uses_bda_store = true;
+                    if (rule.mem_bytes > 0u && rule.mem_bytes < 4u) {
+                        res.uses_subword_bda_store = true;
+                    }
                 }
                 continue;
             }
 
             if (rule.dispatch == VH_LDISP_ATOMIC) {
                 res.uses_bda = true;
+                res.uses_bda_store = true;
                 if (rule.mem_bytes >= 8u) {
                     res.uses_atomics_i64 = true;
                 }
@@ -783,7 +791,13 @@ void VhMemLower::emit_bda_translate_helper() {
             mod_.const_u32(kTexDirHashShift));
         const SpvId c_steps = mod_.const_u32(kTexDirProbeSteps);
         const SpvId c_hmask = mod_.const_u32(kTexDirHashMask);
-        const SpvId c_base = mod_.const_u32(kTexDirOffset);
+        SpvId c_base = mod_.const_u32(kTexDirOffset);
+        if (enable_gpu_desc_walk_ && bda_mode_var_.valid()) {
+            const SpvId is_pt = mod_.emit_i_equal(
+                t_bool_, mod_.emit_load(t_u32_, bda_mode_var_), mod_.const_u32(2u));
+            c_base = mod_.emit_select(
+                t_u32_, is_pt, mod_.const_u32(kCompactTexDirOffset), c_base);
+        }
 
         const SpvLabelId l_hdr = mod_.alloc_label_id();
         const SpvLabelId l_body = mod_.alloc_label_id();
@@ -860,7 +874,13 @@ void VhMemLower::emit_bda_translate_helper() {
             mod_.const_u32(kSampDirHashShift));
         const SpvId c_steps = mod_.const_u32(kSampDirProbeSteps);
         const SpvId c_hmask = mod_.const_u32(kSampDirHashMask);
-        const SpvId c_base = mod_.const_u32(kSampDirOffset);
+        SpvId c_base = mod_.const_u32(kSampDirOffset);
+        if (enable_gpu_desc_walk_ && bda_mode_var_.valid()) {
+            const SpvId is_pt = mod_.emit_i_equal(
+                t_bool_, mod_.emit_load(t_u32_, bda_mode_var_), mod_.const_u32(2u));
+            c_base = mod_.emit_select(
+                t_u32_, is_pt, mod_.const_u32(kCompactSampDirOffset), c_base);
+        }
 
         const SpvLabelId l_hdr = mod_.alloc_label_id();
         const SpvLabelId l_body = mod_.alloc_label_id();

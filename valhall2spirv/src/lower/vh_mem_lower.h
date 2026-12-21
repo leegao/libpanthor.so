@@ -47,6 +47,7 @@ struct VhStaticAddrOrigin {
  */
 struct VhMemScanResult {
     bool uses_bda = false;
+    bool uses_bda_store = false;
     bool uses_wls = false;
     bool uses_tls = false;
     bool uses_barrier = false;
@@ -134,6 +135,7 @@ public:
     static constexpr uint32_t kVsSrtDirOffset = kSrtDirOffset + kSrtDirSlots;
     static constexpr uint32_t kVarySrtDirOffset = kVsSrtDirOffset + kSrtDirSlots;
     static constexpr uint32_t kTexDirOffset = kVarySrtDirOffset + kSrtDirSlots;
+    static constexpr uint32_t kCompactTexDirOffset = 1u;
 
     /** Selects which 64-slot SRT directory in Set 0 Binding 14 LEA_BUF/LEA_PKA reads from. */
     void set_srt_dir_offset(uint32_t offset) noexcept { srt_dir_offset_ = offset; }
@@ -148,6 +150,7 @@ public:
     SpvId workgroup_id_var() const noexcept { return gl_workgroup_id_; }
     SpvId local_invoc_idx_var() const noexcept { return gl_local_invoc_idx_; }
     bool uses_bda() const noexcept { return scan_.uses_bda; }
+    bool uses_bda_store() const noexcept { return scan_.uses_bda_store; }
     bool uses_wls() const noexcept { return scan_.uses_wls; }
     bool is_compute_stage() const noexcept { return is_compute_stage_; }
     bool allow_bda_tex() const noexcept { return allow_bda_tex_; }
@@ -161,6 +164,7 @@ private:
     static constexpr uint32_t kTexDirHashShift = 19u;
     static constexpr uint32_t kTexDirProbeSteps = 16u;
     static constexpr uint32_t kSampDirOffset = kTexDirOffset + kTexDirMaxEntries * 3u;
+    static constexpr uint32_t kCompactSampDirOffset = kCompactTexDirOffset + kTexDirMaxEntries * 3u;
     static constexpr uint32_t kSampDirMaxEntries = 8192u;
     static constexpr uint32_t kSampDirHashMask = kSampDirMaxEntries - 1u;
     static constexpr uint32_t kSampDirHashShift = 19u;

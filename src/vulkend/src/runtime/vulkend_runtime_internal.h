@@ -279,6 +279,7 @@ struct CachedGraphicsPso {
     VkShaderModule vs_module = VK_NULL_HANDLE;
     VkShaderModule fs_module = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    bool uses_bda_store = false;
 };
 
 struct PooledImageEntry {
@@ -667,6 +668,7 @@ struct VulkendProfTotals {
     uint64_t bda_table_reuse_hits = 0;
     uint64_t rt_preload_ww_hits = 0;
     uint64_t srdt_cache_hits = 0;
+    uint64_t srdt_bo_gen_hits = 0;
     uint64_t srdt_cache_misses = 0;
     uint64_t tex_mip_ww_hits = 0;
     uint64_t gpu_pt_maps = 0;
@@ -798,6 +800,7 @@ struct FrameSlot {
 /** Track IDs used in Perfetto Chrome-JSON traces emitted via VULKEND_TRACE_JSON. */
 static constexpr uint32_t kTraceTidCpu = 1u;
 static constexpr uint32_t kTraceTidSync = 2u;
+static constexpr uint32_t kTraceTidKernel = 3u;
 static constexpr uint32_t kTraceTidGpuSlotBase = 10u;
 static constexpr uint32_t kTraceTidCounters = 20u;
 
@@ -851,6 +854,7 @@ struct AsyncBatchState {
         uint64_t srt_hash = 0;
         bool has_tex_dir = false;
         bool radix_mode = false;
+        bool compact_gpu_walk = false;
         ArenaAllocation alloc{};
     };
     static constexpr size_t kMaxCachedGfxBdaTables = 8u;
@@ -952,6 +956,11 @@ public:
                                    int *out_dmabuf_fd, int *out_sync_fd,
                                    uint64_t *out_modifier, uint32_t *out_stride);
     uint64_t get_timeline_value() const;
+    uint64_t external_trace_now_us() const;
+    void record_external_trace_slice(const char *name, const char *cat, uint32_t tid,
+                                     uint64_t ts_us, uint64_t dur_us,
+                                     const char *k0, uint64_t v0,
+                                     const char *k1, uint64_t v1);
     int wait_timeline_value(uint64_t value, uint64_t timeout_ns);
     int submit_async_timeline_fence(uint64_t *out_value);
     void flush_trace_and_profile_on_exit();
@@ -1287,6 +1296,11 @@ private:
     struct CachedSrdtEntry {
         uint64_t dir_hash = 0;
         uint64_t tables_hash = 0;
+        uint64_t dir_bo_gen = 0;
+        bool dir_bo_no_mmap = false;
+        uint64_t uma_write_epoch = 0;
+        std::vector<uint64_t> table_bo_gens;
+        std::vector<uint8_t> table_bo_no_mmap;
         uint64_t lru_tick = 0;
         std::vector<vulkend::gpu::SrtTable> tables;
     };
@@ -1317,6 +1331,8 @@ private:
     uint32_t max_inflight_ = 1u;
     std::vector<TraceEvent> trace_events_;
     uint64_t trace_t0_us_ = 0;
+    uint64_t g2g_sync_fidx_ = 0;
+    std::unordered_set<uint64_t> logged_bda_fault_keys_;
     uint32_t trace_batches_since_flush_ = 0;
     bool tracing_enabled() const { return !env_.trace_json_path.empty(); }
     uint64_t trace_now_us() const;

@@ -1123,6 +1123,17 @@ struct LazyVulkendRouter {
         std::lock_guard<std::mutex> lk(mu);
         return dev ? vulkend_submit_async_timeline_fence(dev, out_val) : -1;
     }
+    uint64_t trace_now_us() const {
+        if (!dev_ready_.load(std::memory_order_acquire) || !dev) return 0u;
+        return vulkend_trace_now_us(dev);
+    }
+    void trace_slice(const char *name, const char *cat, uint32_t tid,
+                     uint64_t ts_us, uint64_t dur_us,
+                     const char *k0, uint64_t v0,
+                     const char *k1, uint64_t v1) {
+        if (!dev_ready_.load(std::memory_order_acquire) || !dev) return;
+        vulkend_record_external_trace_slice(dev, name, cat, tid, ts_us, dur_us, k0, v0, k1, v1);
+    }
 };
 /* Immortal heap singleton so Wine ExitProcess / libc static teardown never destroys
  * submit_worker_, ring mutexes, or VulkanRuntime prelift threads out from under dying threads. */
@@ -1856,6 +1867,19 @@ int nterp_csf_bridge_wait_timeline_value(uint64_t val, uint64_t timeout_ns) {
 __attribute__((visibility("default")))
 int nterp_csf_bridge_submit_async_timeline_fence(uint64_t *out_val) {
     return g_vulkend_router.submit_async_timeline_fence(out_val);
+}
+
+__attribute__((visibility("default")))
+uint64_t nterp_csf_bridge_trace_now_us(void) {
+    return g_vulkend_router.trace_now_us();
+}
+
+__attribute__((visibility("default")))
+void nterp_csf_bridge_trace_slice(const char *name, const char *cat, uint32_t tid,
+                                  uint64_t ts_us, uint64_t dur_us,
+                                  const char *k0, uint64_t v0,
+                                  const char *k1, uint64_t v1) {
+    g_vulkend_router.trace_slice(name, cat, tid, ts_us, dur_us, k0, v0, k1, v1);
 }
 
 void nterp_csf_bridge_set_allow_nterp_fallback(int allow) {

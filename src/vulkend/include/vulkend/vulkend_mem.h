@@ -196,6 +196,12 @@ void vulkend_mem_bda_clear_range(struct vulkend_mem *mem, uint32_t as_nr,
 #define VULKEND_SAMP_DIR_SLOTS VULKEND_SAMP_DIR_MAX_ENTRIES
 #define VULKEND_DIR_FIB_HASH_MULT 2654435769u
 #define VULKEND_BDA_TOTAL_SLOTS (VULKEND_BDA_BASE_SLOTS + VULKEND_TEX_DIR_SLOTS + VULKEND_SAMP_DIR_SLOTS)
+/* Compact Tex/Samp directory layout used when persistent GPU PT (bda_mode == 2) is active:
+ * slot 0 is reserved as the NOT-FOUND sentinel for fn_tex_dir_lookup, followed immediately
+ * by the Texture and Sampler directories (skipping the unused 259 KiB legacy BDA+SRT prefix). */
+#define VULKEND_COMPACT_TEX_DIR_OFFSET 1u
+#define VULKEND_COMPACT_SAMP_DIR_OFFSET (VULKEND_COMPACT_TEX_DIR_OFFSET + VULKEND_TEX_DIR_SLOTS)
+#define VULKEND_COMPACT_TEX_SAMP_SLOTS (VULKEND_COMPACT_SAMP_DIR_OFFSET + VULKEND_SAMP_DIR_SLOTS)
 #define VULKEND_BDA_HASH_MULT  0x9E3779B97F4A7C15ULL
 
 /* 2-level GPU radix page table constants (L1 chunk directory -> 8 KiB L2 leaf pages).

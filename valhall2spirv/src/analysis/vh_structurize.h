@@ -63,6 +63,7 @@ struct VhCfgTranslateStats {
     uint64_t cross_mask = 0ULL;
     bool is_irreducible = false;
     bool uses_bda = false;
+    bool uses_bda_store = false;
     bool uses_wls = false;
     uint32_t used_ssbo_mask = 0u;
     uint32_t used_texture_mask = 0u;

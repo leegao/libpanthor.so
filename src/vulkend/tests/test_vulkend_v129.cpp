@@ -220,7 +220,8 @@ static std::string read_file_text(const std::string &path) {
  */
 static void test_v129_radv_barriers_and_perfetto_trace() {
     const std::string trace_path =
-        "/working_dir/c_ad20a33856e3ebb1/artifacts/test_v129_perfetto_trace.json";
+        (std::filesystem::temp_directory_path() /
+         ("test_v129_perfetto_trace_" + std::to_string(getpid()) + ".json")).string();
     std::error_code ec;
     std::filesystem::remove(trace_path, ec);
 

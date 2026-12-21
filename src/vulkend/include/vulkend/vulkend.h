@@ -304,6 +304,25 @@ uint64_t vulkend_get_timeline_value(const struct vulkend_device *dev);
 int vulkend_wait_timeline_value(struct vulkend_device *dev, uint64_t value, uint64_t timeout_ns);
 int vulkend_submit_async_timeline_fence(struct vulkend_device *dev, uint64_t *out_value);
 
+/**
+ * Perfetto external trace instrumentation (gated on VULKEND_TRACE_JSON).
+ * - vulkend_trace_now_us: returns current trace-relative timestamp in microseconds,
+ *   or 0 when tracing is disabled (zero overhead in non-traced runs).
+ * - vulkend_record_external_trace_slice: appends a duration ('X') slice on the given
+ *   track (e.g. tid=3 for kernel ioctls) when tracing is enabled.
+ */
+uint64_t vulkend_trace_now_us(const struct vulkend_device *dev);
+void vulkend_record_external_trace_slice(struct vulkend_device *dev,
+                                         const char *name,
+                                         const char *cat,
+                                         uint32_t tid,
+                                         uint64_t ts_us,
+                                         uint64_t dur_us,
+                                         const char *k0,
+                                         uint64_t v0,
+                                         const char *k1,
+                                         uint64_t v1);
+
 /** Computes 64-bit FNV-1a hash of a Valhall shader binary. */
 uint64_t vulkend_hash_code(const void *data, size_t len);
 

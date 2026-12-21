@@ -266,6 +266,25 @@ bool exec_csf_fragment_clear(struct vulkend_mem *mem, uint32_t as_nr, uint64_t f
 
 extern "C" {
 
+uint64_t vulkend_trace_now_us(const struct vulkend_device *dev) {
+    if (!dev) return 0ULL;
+    return dev->runtime.external_trace_now_us();
+}
+
+void vulkend_record_external_trace_slice(struct vulkend_device *dev,
+                                         const char *name,
+                                         const char *cat,
+                                         uint32_t tid,
+                                         uint64_t ts_us,
+                                         uint64_t dur_us,
+                                         const char *k0,
+                                         uint64_t v0,
+                                         const char *k1,
+                                         uint64_t v1) {
+    if (!dev) return;
+    dev->runtime.record_external_trace_slice(name, cat, tid, ts_us, dur_us, k0, v0, k1, v1);
+}
+
 uint64_t vulkend_hash_code(const void *data, size_t len) {
     if (!data || len == 0u) return 14695981039346656037ULL;
     return vulkend::rt::fnv1a_bytes_64(data, len);

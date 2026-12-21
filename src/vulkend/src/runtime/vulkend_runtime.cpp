@@ -1782,6 +1782,22 @@ uint64_t VulkanRuntime::trace_now_us() const {
     return now_us >= trace_t0_us_ ? (now_us - trace_t0_us_) : 0ULL;
 }
 
+uint64_t VulkanRuntime::external_trace_now_us() const {
+    if (!tracing_enabled()) return 0ULL;
+    const uint64_t t = trace_now_us();
+    return t ? t : 1ULL;
+}
+
+void VulkanRuntime::record_external_trace_slice(
+    const char *name, const char *cat, uint32_t tid,
+    uint64_t ts_us, uint64_t dur_us,
+    const char *k0, uint64_t v0,
+    const char *k1, uint64_t v1) {
+    if (!tracing_enabled()) return;
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    record_trace_slice_locked(name, cat, tid, ts_us, dur_us, 0u, 0u, false, k0, v0, k1, v1);
+}
+
 uint32_t VulkanRuntime::count_inflight_slots_locked() const {
     uint32_t n = 0u;
     for (uint32_t si = 0; si < max_inflight_; ++si) {
@@ -1868,6 +1884,10 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"args\":{\"name\":\"D2H Readback & Sync\"}},\n";
     ofs << "  {\"name\":\"thread_sort_index\",\"ph\":\"M\",\"pid\":1,\"tid\":" << kTraceTidSync
         << ",\"args\":{\"sort_index\":1}},\n";
+    ofs << "  {\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":" << kTraceTidKernel
+        << ",\"args\":{\"name\":\"Kernel Ioctls\"}},\n";
+    ofs << "  {\"name\":\"thread_sort_index\",\"ph\":\"M\",\"pid\":1,\"tid\":" << kTraceTidKernel
+        << ",\"args\":{\"sort_index\":2}},\n";
     for (uint32_t si = 0; si < max_inflight_; ++si) {
         const uint32_t tid = kTraceTidGpuSlotBase + si;
         ofs << "  {\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":" << tid
@@ -1935,6 +1955,9 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"gpu_desc_walk\":" << prof_totals_.gpu_desc_walk_dispatches
         << ",\"reused_img_barriers\":" << prof_totals_.reused_img_barriers
         << ",\"same_layout_att_barriers\":" << prof_totals_.same_layout_att_barriers
+        << ",\"bo_gen_hits\":" << prof_totals_.bo_gen_hits
+        << ",\"bda_tbl_reuse\":" << prof_totals_.bda_table_reuse_hits
+        << ",\"srdt_bo_gen_hits\":" << prof_totals_.srdt_bo_gen_hits
         << ",\"bda_faults\":" << prof_totals_.bda_faults
         << "}}\n";
     ofs << "]}\n";
@@ -1968,7 +1991,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_ovlp_ssbo=%llu comp_ovlp_tex=%llu comp_ovlp_fau=%llu comp_ovlp_unres=%llu comp_ovlp_surfs=%llu "
                      "rt_misses=%llu rt_temps=%llu transient_rt_hits=%llu rt_preload_zc=%llu fau_skip=%llu root_skip=%llu "
                      "gpl_links=%llu gpl_lib_hits=%llu gpl_lib_misses=%llu so_binds=%llu "
-                     "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu tex_mip_ww=%llu "
+                     "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu srdt_bg_hits=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
                      "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu\n",
@@ -2053,6 +2076,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.rt_preload_ww_hits),
                      static_cast<unsigned long long>(prof_totals_.srdt_cache_hits),
                      static_cast<unsigned long long>(prof_totals_.srdt_cache_misses),
+                     static_cast<unsigned long long>(prof_totals_.srdt_bo_gen_hits),
                      static_cast<unsigned long long>(prof_totals_.tex_mip_ww_hits),
                      static_cast<unsigned long long>(prof_totals_.gpu_pt_maps),
                      static_cast<unsigned long long>(prof_totals_.gpu_pt_unmaps),
@@ -2621,7 +2645,6 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
     for (const auto &fc : slot.fault_checks) {
         const auto *ff = static_cast<const FaultFeedbackHeader *>(fc.fault_alloc.cpu_ptr);
         if (ff && ff->fault_count > 0u) {
-            const bool first_bda_fault = (prof_totals_.bda_faults == 0u);
             prof_totals_.bda_faults += ff->fault_count;
             const uint64_t fva = static_cast<uint64_t>(ff->fault_va_lo) |
                                  (static_cast<uint64_t>(ff->fault_va_hi) << 32);
@@ -2637,7 +2660,16 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
             std::snprintf(fmsg, sizeof(fmsg),
                           "Shader indirect BDA fault via Fault Feedback SSBO (pc=0x%x count=%u)",
                           ff->fault_pc, ff->fault_count);
-            if (env_.vulkend_debug || env_.strict_emu || (env_.profile_level >= 2 && first_bda_fault)) {
+            const uint64_t fkey =
+                ((fva >> 12) & 0xFFFFFFFFFULL) ^
+                (static_cast<uint64_t>(ff->fault_pc & 0xFFFFFu) << 36) ^
+                (static_cast<uint64_t>(ff->fault_type & 0xFu) << 56) ^
+                (static_cast<uint64_t>(faccess & 0xFu) << 60);
+            const bool log_distinct_fault =
+                env_.profile_level >= 2 &&
+                logged_bda_fault_keys_.size() < 16u &&
+                logged_bda_fault_keys_.insert(fkey).second;
+            if (env_.vulkend_debug || env_.strict_emu || log_distinct_fault) {
                 vulkend_page_info_t fpi{};
                 const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
                 std::fprintf(stderr,
@@ -3172,7 +3204,6 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     for (const auto &fc : pending_faults) {
         const auto *ff = static_cast<const FaultFeedbackHeader *>(fc.fault_alloc.cpu_ptr);
         if (ff->fault_count > 0) {
-            const bool first_bda_fault = (prof_totals_.bda_faults == 0u);
             prof_totals_.bda_faults += ff->fault_count;
             uint64_t fva = static_cast<uint64_t>(ff->fault_va_lo) |
                            (static_cast<uint64_t>(ff->fault_va_hi) << 32);
@@ -3186,7 +3217,16 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             vulkend_fault_access_t faccess = (ff->fault_access == VULKEND_FAULT_ACCESS_READ)
                                                  ? VULKEND_FAULT_ACCESS_READ
                                                  : VULKEND_FAULT_ACCESS_WRITE;
-            if (env_.vulkend_debug || env_.strict_emu || (env_.profile_level >= 2 && first_bda_fault)) {
+            const uint64_t fkey =
+                ((fva >> 12) & 0xFFFFFFFFFULL) ^
+                (static_cast<uint64_t>(ff->fault_pc & 0xFFFFFu) << 36) ^
+                (static_cast<uint64_t>(ff->fault_type & 0xFu) << 56) ^
+                (static_cast<uint64_t>(faccess & 0xFu) << 60);
+            const bool log_distinct_fault =
+                env_.profile_level >= 2 &&
+                logged_bda_fault_keys_.size() < 16u &&
+                logged_bda_fault_keys_.insert(fkey).second;
+            if (env_.vulkend_debug || env_.strict_emu || log_distinct_fault) {
                 vulkend_page_info_t fpi{};
                 const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
                 std::fprintf(stderr,

@@ -15,7 +15,7 @@
 namespace {
 
 constexpr uint32_t kSpvDiskMagic = 0x53505643u; /* "SPVC" */
-constexpr uint32_t kSpvDiskAbiVersion = 1u;
+constexpr uint32_t kSpvDiskAbiVersion = 2u;
 
 struct DiskSpvHeader {
     uint32_t magic;
@@ -279,6 +279,7 @@ static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t
     out_meta->uses_wls = (hdr.flags & 2u) != 0u;
     out_meta->uses_discard = (hdr.flags & 4u) != 0u;
     out_meta->writes_frag_depth = (hdr.flags & 8u) != 0u;
+    out_meta->uses_bda_store = (hdr.flags & 32u) != 0u;
     return true;
 }
 
@@ -311,11 +312,13 @@ static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_h
     hdr.used_sampler_mask = spv.used_sampler_mask;
     hdr.used_storage_img_mask = spv.used_storage_img_mask;
     static constexpr uint32_t kSpvDiskFlagOptimized = 16u;
+    static constexpr uint32_t kSpvDiskFlagBdaStore = 32u;
     hdr.flags = (spv.uses_bda ? 1u : 0u) |
                 (spv.uses_wls ? 2u : 0u) |
                 (spv.uses_discard ? 4u : 0u) |
                 (spv.writes_frag_depth ? 8u : 0u) |
-                (was_optimized ? kSpvDiskFlagOptimized : 0u);
+                (was_optimized ? kSpvDiskFlagOptimized : 0u) |
+                (spv.uses_bda_store ? kSpvDiskFlagBdaStore : 0u);
     hdr.spv_fnv1a = fnv1a_update(14695981039346656037ULL, spv.words,
                                  spv.word_count * sizeof(uint32_t));
 
@@ -971,10 +974,12 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
 
     VkShaderModule vs_mod = VK_NULL_HANDLE;
     VkShaderModule fs_mod = VK_NULL_HANDLE;
-    if (!resolve_shader_module(vs_req, &vs_mod, nullptr, out_illegal_encoding)) {
+    vulkend_spirv_output_t vs_meta{};
+    vulkend_spirv_output_t fs_meta{};
+    if (!resolve_shader_module(vs_req, &vs_mod, &vs_meta, out_illegal_encoding)) {
         return false;
     }
-    if (!resolve_shader_module(fs_req, &fs_mod, nullptr, out_illegal_encoding)) {
+    if (!resolve_shader_module(fs_req, &fs_mod, &fs_meta, out_illegal_encoding)) {
         vk_->destroy_shader_module(dev_, vs_mod, nullptr);
         return false;
     }
@@ -1009,7 +1014,7 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
         return false;
     }
 
-    CachedGraphicsPso pso{vs_mod, fs_mod, pipe};
+    CachedGraphicsPso pso{vs_mod, fs_mod, pipe, vs_meta.uses_bda_store || fs_meta.uses_bda_store};
 
     if (gfx_psos_.size() >= max_entries_ && !gfx_lru_.empty()) {
         ShaderCacheKey victim = gfx_lru_.back();
