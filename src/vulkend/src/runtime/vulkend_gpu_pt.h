@@ -117,6 +117,12 @@ public:
     uint64_t unmap_range(uint64_t guest_va, size_t size_bytes);
 
     /**
+     * Clears every valid PTE in this address space (used when an AS slot is
+     * unmapped or re-bound to a different VM on AS_COMMAND_UPDATE).
+     */
+    uint64_t clear_all();
+
+    /**
      * Translates guest_va using the CPU shadow tables with the exact 2-level
      * radix walk formula used by shaders. Returns scratch_page_bda + offset
      * (never 0) and sets *out_faulted = true if unmapped or lacking permissions.

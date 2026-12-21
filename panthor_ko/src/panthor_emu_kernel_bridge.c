@@ -334,12 +334,29 @@ static void panthor_bo_gen_mark_prime_exported(uint32_t handle)
 	pthread_mutex_unlock(&g_bo_gen_lock);
 }
 
-static void panthor_bo_gen_flush_vm_bind_unmaps(const struct drm_panthor_vm_bind *vb)
+static int panthor_resolve_vm_as_locked(struct drm_file *filp, uint32_t vm_id)
+{
+	if (!filp || !filp->driver_priv || vm_id == 0)
+		return -1;
+	struct panthor_file *pfile = (struct panthor_file *)filp->driver_priv;
+	if (!pfile->vms)
+		return -1;
+	struct panthor_vm *vm = panthor_vm_pool_get_vm(pfile->vms, vm_id);
+	if (!vm)
+		return -1;
+	int as_nr = panthor_vm_as(vm);
+	panthor_vm_put(vm);
+	return as_nr;
+}
+
+static void panthor_bo_gen_flush_vm_bind_unmaps(struct drm_file *filp,
+						const struct drm_panthor_vm_bind *vb)
 {
 	if (!vb || vb->ops.count == 0 || !vb->ops.array)
 		return;
 	if (!nterp_csf_bridge_flush_va_range && !nterp_csf_bridge_notify_va_unmap)
 		return;
+	const int as_nr = panthor_resolve_vm_as_locked(filp, vb->vm_id);
 	size_t stride = vb->ops.stride ? (size_t)vb->ops.stride : sizeof(struct drm_panthor_vm_bind_op);
 	const uint8_t *base = (const uint8_t *)(uintptr_t)vb->ops.array;
 	for (uint32_t k = 0; k < vb->ops.count; k++) {
@@ -348,8 +365,8 @@ static void panthor_bo_gen_flush_vm_bind_unmaps(const struct drm_panthor_vm_bind
 		if (op->bo_handle == 0 && op->size > 0) {
 			if (nterp_csf_bridge_flush_va_range)
 				nterp_csf_bridge_flush_va_range(op->va, (size_t)op->size);
-			if (nterp_csf_bridge_notify_va_unmap)
-				nterp_csf_bridge_notify_va_unmap(UINT32_MAX, op->va, (size_t)op->size);
+			if (nterp_csf_bridge_notify_va_unmap && as_nr >= 0)
+				nterp_csf_bridge_notify_va_unmap((uint32_t)as_nr, op->va, (size_t)op->size);
 		}
 	}
 }
@@ -582,6 +599,14 @@ static void panthor_gpu_pt_sync_vm_bind_maps(struct drm_file *filp,
 {
 	if (!filp || !vb || vb->ops.count == 0 || !vb->ops.array || !nterp_csf_bridge_notify_va_map)
 		return;
+	pthread_mutex_lock(&g_emu.lock);
+	const int as_nr = panthor_resolve_vm_as_locked(filp, vb->vm_id);
+	pthread_mutex_unlock(&g_emu.lock);
+	/* Pre-GROUP_CREATE VM_BIND (vm->as.id == -1): skip direct gpu_pts_ map here;
+	 * panthor_vgpu replays the VM's LPAE page tables into gpu_pts_[as_nr] on
+	 * AS_COMMAND_UPDATE when panthor_vm_active() binds this VM to an AS slot. */
+	if (as_nr < 0)
+		return;
 	size_t stride = vb->ops.stride ? (size_t)vb->ops.stride : sizeof(struct drm_panthor_vm_bind_op);
 	const uint8_t *base = (const uint8_t *)(uintptr_t)vb->ops.array;
 	for (uint32_t k = 0; k < vb->ops.count; k++) {
@@ -606,7 +631,7 @@ static void panthor_gpu_pt_sync_vm_bind_maps(struct drm_file *filp,
 				perm |= 2u; /* VULKEND_ACCESS_WRITE */
 			if ((op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC) == 0u)
 				perm |= 4u; /* VULKEND_ACCESS_EXEC */
-			nterp_csf_bridge_notify_va_map(0u, op->va,
+			nterp_csf_bridge_notify_va_map((uint32_t)as_nr, op->va,
 			                               (uint8_t *)host_va + (size_t)op->bo_offset,
 			                               (size_t)op->size, perm);
 		}
@@ -1532,7 +1557,7 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			switch (panthor_id) {
 			case DRM_PANTHOR_VM_CREATE: g_emu.stats.vm_creates++; break;
 			case DRM_PANTHOR_VM_BIND:
-				panthor_bo_gen_flush_vm_bind_unmaps((const struct drm_panthor_vm_bind *)arg);
+				panthor_bo_gen_flush_vm_bind_unmaps(filp, (const struct drm_panthor_vm_bind *)arg);
 				panthor_bo_gen_on_vm_bind((const struct drm_panthor_vm_bind *)arg);
 				g_emu.stats.vm_binds++;
 				ukshim_syncobj_mirror_push_all_local();

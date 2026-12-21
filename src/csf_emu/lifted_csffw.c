@@ -369,6 +369,7 @@ static void csffw_invoke_gpu_run(struct csffw_emu_state *st, uint8_t opcode, uin
     MaliCsfGpuRunInfo info;
     memset(&info, 0, sizeof(info));
     info.opcode = opcode;
+    info.as_nr = st->as_nr;
     info.insn = insn;
     /* Valhall CSF register conventions:
      *   r6..r7   : SRDT (Shader Resource Descriptor Table)

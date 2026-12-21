@@ -929,6 +929,78 @@ static int test_v85_rt_formats_swizzle_and_opt_in_fallback() {
     return 0;
 }
 
+int test_v132_multi_as_propagation() {
+    using namespace nterp;
+    /* Two independent address spaces (AS 1 and AS 2) sharing the EXACT same guest VAs. */
+    FakeGuestMem mem_as1;
+    FakeGuestMem mem_as2;
+
+    const uint64_t kShaderVa = 0x100000ULL;
+    const uint64_t kSpdVa    = 0x104000ULL;
+    const uint64_t kFauVa    = 0x108000ULL;
+    const uint64_t kBufVa    = 0x200000ULL;
+
+    /* Simple Valhall compute shader: r0 = 0x11110000 (AS1) / 0x22220000 (AS2) from FAU u2;
+     * store u32 r0 at address [u0:u1] (= kBufVa). */
+    const uint64_t code[] = {
+        /* STORE.i32 [u0:u1], u2  (using MOV r0 = u2, STORE [u0], r0) */
+        encode_op(NTERP_OP_IADD_IMM_i32, 0, 0x82u /* u2 */, 0, 0u, 0),
+        encode_op(NTERP_OP_STORE_i32, 0, 0x80u /* u0:u1 */, 0, 0u, 8),
+    };
+
+    auto init_as = [&](FakeGuestMem &m, uint32_t marker) {
+        m.write(kShaderVa, code, sizeof(code));
+        write_spd(m, kSpdVa, kShaderVa);
+        uint32_t fau[4] = {
+            static_cast<uint32_t>(kBufVa & 0xFFFFFFFFu),
+            static_cast<uint32_t>(kBufVa >> 32),
+            marker,
+            0u,
+        };
+        m.write(kFauVa, fau, sizeof(fau));
+        uint32_t zero = 0u;
+        m.write(kBufVa, &zero, sizeof(zero));
+    };
+    init_as(mem_as1, 0xA1A11111u);
+    init_as(mem_as2, 0xB2B22222u);
+
+    nterp_csf_bridge_install("nterp");
+
+    auto run_for_as = [&](uint32_t as_nr, FakeGuestMem &m) {
+        struct csffw_emu_state st{};
+        st.as_nr = as_nr;
+        st.translate_va_fn = FakeGuestMem::translate_cb;
+        st.translate_va_user = &m;
+        uint64_t raw_fau = kFauVa | (2ULL << 56);
+        st.cshwif_regs[8] = static_cast<uint32_t>(raw_fau & 0xFFFFFFFFu);
+        st.cshwif_regs[9] = static_cast<uint32_t>(raw_fau >> 32);
+        st.cshwif_regs[33] = 0u; /* ls=(1,1,1) */
+        st.cshwif_regs[36] = 1u;
+        st.cshwif_regs[37] = 1u;
+        st.cshwif_regs[38] = 1u;
+
+        MaliCsfGpuRunInfo info{};
+        info.opcode = 0x04u; /* RUN_COMPUTE */
+        info.spd_va = kSpdVa;
+        info.wg_x = 1u;
+        info.wg_y = 1u;
+        info.wg_z = 1u;
+        info.as_nr = as_nr;
+        valhall_exec_on_gpu_run(&st, &info, nullptr);
+    };
+
+    /* Interleave AS 1 and AS 2 back-to-back on the same thread to stress TLB as_nr tagging! */
+    run_for_as(1u, mem_as1);
+    run_for_as(2u, mem_as2);
+
+    uint32_t out1 = 0, out2 = 0;
+    mem_as1.read(kBufVa, &out1, sizeof(out1));
+    mem_as2.read(kBufVa, &out2, sizeof(out2));
+    CHECK(out1 == 0xA1A11111u);
+    CHECK(out2 == 0xB2B22222u);
+    return 0;
+}
+
 int main() {
     if (test_decoder_dst_and_swizzle_fields() != 0) return 1;
     if (test_live_csf_compute_fau_and_iadd64() != 0) return 1;
@@ -937,6 +1009,7 @@ int main() {
     if (test_csf_tlb_remap_aba_invalidation() != 0) return 1;
     if (test_live_csf_graphics_vulkend_routing_and_rollback() != 0) return 1;
     if (test_v85_rt_formats_swizzle_and_opt_in_fallback() != 0) return 1;
-    std::printf("test_nterp_csf_live_bridge: PASS (7/7)\n");
+    if (test_v132_multi_as_propagation() != 0) return 1;
+    std::printf("test_nterp_csf_live_bridge: PASS (8/8)\n");
     return 0;
 }

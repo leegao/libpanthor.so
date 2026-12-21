@@ -16,6 +16,40 @@
 
 extern void *ukshim_get_mmio_base(void);
 
+struct replay_map_rec {
+	uint32_t as_nr;
+	uint64_t guest_va;
+	void *host_ptr;
+	size_t size_bytes;
+	uint32_t perm_flags;
+};
+
+static struct replay_map_rec g_replay_maps[64];
+static size_t g_replay_map_cnt = 0;
+static size_t g_replay_unmap_all_cnt = 0;
+static uint32_t g_replay_last_unmap_as = 0;
+
+void nterp_csf_bridge_notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
+				    size_t size_bytes, uint32_t perm_flags)
+{
+	if (g_replay_map_cnt < 64) {
+		g_replay_maps[g_replay_map_cnt].as_nr = as_nr;
+		g_replay_maps[g_replay_map_cnt].guest_va = guest_va;
+		g_replay_maps[g_replay_map_cnt].host_ptr = host_ptr;
+		g_replay_maps[g_replay_map_cnt].size_bytes = size_bytes;
+		g_replay_maps[g_replay_map_cnt].perm_flags = perm_flags;
+		g_replay_map_cnt++;
+	}
+}
+
+void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes)
+{
+	if (guest_va == 0ULL && size_bytes == SIZE_MAX) {
+		g_replay_unmap_all_cnt++;
+		g_replay_last_unmap_as = as_nr;
+	}
+}
+
 #define CHECK(cond) do { \
 	if (!(cond)) { \
 		fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
@@ -137,6 +171,41 @@ int main(void)
 	CHECK(st.doorbells_rung >= 1);
 	CHECK(st.as_updates >= 2);
 	CHECK(mali_equiv_recorder_count(rec) >= 4);
+
+	/* 6. Checkpoint v132: Pre-active VM_BIND replay on AS_COMMAND_UPDATE (multi-AS) */
+	g_replay_map_cnt = 0;
+	struct panthor_vm *user_vm2 = panthor_vm_create(ptdev, false, 0x10000000ULL, 0x10000000ULL, 0x10000000ULL, 0x08000000ULL);
+	CHECK(!IS_ERR_OR_NULL(user_vm2));
+	/* Map 8 KiB BO BEFORE panthor_vm_active() (simulating pre-GROUP_CREATE VM_BIND) */
+	struct panthor_kernel_bo *kbo2 = panthor_kernel_bo_create(
+		ptdev, user_vm2, 8192, 0,
+		DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC, 0x10000000ULL, "test_pre_active_bo");
+	CHECK(!IS_ERR_OR_NULL(kbo2));
+	CHECK(panthor_kernel_bo_vmap(kbo2) == 0);
+	/* No AS active yet -> zero replay notifications before panthor_vm_active() */
+	CHECK(g_replay_map_cnt == 0);
+
+	CHECK(panthor_vm_active(user_vm2) == 0);
+	int as_nr2 = panthor_vm_as(user_vm2);
+	CHECK(as_nr2 >= 1 && as_nr2 < PANTHOR_VGPU_MAX_AS && as_nr2 != as_nr);
+
+	/* AS_COMMAND_UPDATE must have replayed the pre-bound 8 KiB range to as_nr2! */
+	int found_replayed = 0;
+	for (size_t i = 0; i < g_replay_map_cnt; i++) {
+		if (g_replay_maps[i].as_nr == (uint32_t)as_nr2 &&
+		    g_replay_maps[i].guest_va == 0x10000000ULL &&
+		    g_replay_maps[i].size_bytes == 8192U &&
+		    g_replay_maps[i].host_ptr == kbo2->kmap &&
+		    (g_replay_maps[i].perm_flags & 3U) == 3U &&
+		    (g_replay_maps[i].perm_flags & 4U) == 0U) {
+			found_replayed = 1;
+		}
+	}
+	CHECK(found_replayed == 1);
+
+	panthor_kernel_bo_destroy(kbo2);
+	panthor_vm_idle(user_vm2);
+	panthor_vm_put(user_vm2);
 
 	/* Clean teardown */
 	panthor_heap_pool_destroy(pool);

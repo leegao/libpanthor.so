@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 extern void nterp_csf_bridge_invalidate_tlb(void) __attribute__((weak));
+extern void nterp_csf_bridge_notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
+					   size_t size_bytes, uint32_t perm_flags) __attribute__((weak));
+extern void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va,
+					     size_t size_bytes) __attribute__((weak));
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -91,6 +95,8 @@ struct vgpu_as_state {
 	uint32_t status;
 	uint32_t faultstatus;
 	uint64_t faultaddress;
+	uint64_t synced_transtab;
+	bool synced_mapped;
 };
 
 struct vgpu_cs_ring {
@@ -391,6 +397,7 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 						      getenv("PANTHOR_EMU_CSF_TRACE") != NULL);
 				emu->dump_group_id = g;
 				emu->dump_slot_id = s;
+				emu->as_nr = as_nr;
 				mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_CSF,
 					"csf_kick kicker=panthor_vgpu g=%u s=%u as=%u rb=0x%llx size=%u extract=%llu insert=%llu",
 					g, s, as_nr, (unsigned long long)rb_base, rb_size,
@@ -509,6 +516,7 @@ static void *vgpu_mcu_thread_fn(void *arg)
 			struct vgpu_csf_ctx ctx = { .vgpu = vgpu, .as_nr = ring.as_nr, .db_id = db };
 			struct csffw_emu_state emu;
 			csffw_emu_state_init(&emu);
+			emu.as_nr = ring.as_nr;
 			csffw_emu_set_va_translator(&emu, vgpu_csf_translate_va_cb, &ctx);
 			csffw_emu_set_gpu_run_hook(&emu, vgpu_csf_gpu_run_hook, &ctx);
 			csffw_emu_execute_ring(&emu, ring.ring_gpu_va, ring.ring_bytes, 262144U);
@@ -676,6 +684,94 @@ static void vgpu_mem_bo_free(void *ctx, int memfd, void *host_va, size_t size)
 		munmap(host_va, aligned);
 	}
 	close(memfd);
+}
+
+struct vgpu_lpae_replay_run {
+	uint32_t as_nr;
+	uint64_t va;
+	uint8_t *host_ptr;
+	size_t size;
+	uint32_t perms;
+};
+
+static void vgpu_lpae_replay_flush(struct vgpu_lpae_replay_run *run)
+{
+	if (run->size == 0 || !run->host_ptr)
+		return;
+	if (nterp_csf_bridge_notify_va_map) {
+		nterp_csf_bridge_notify_va_map(run->as_nr, run->va, run->host_ptr,
+					       run->size, run->perms);
+	}
+	run->size = 0;
+	run->host_ptr = NULL;
+}
+
+static void vgpu_lpae_replay_emit_leaf(struct vgpu_lpae_replay_run *run,
+				       uint64_t iova, uint64_t oa,
+				       size_t leaf_size, uint64_t pte)
+{
+	uint8_t *host_va = (uint8_t *)ukshim_phys_to_virt(oa);
+	if (!host_va)
+		return;
+	uint32_t perms = 1U; /* VULKEND_ACCESS_READ */
+	if ((pte & (1ULL << 7)) == 0)
+		perms |= 2U; /* VULKEND_ACCESS_WRITE */
+	if ((pte & (1ULL << 54)) == 0)
+		perms |= 4U; /* VULKEND_ACCESS_EXEC */
+
+	if (run->size > 0 &&
+	    iova == run->va + (uint64_t)run->size &&
+	    host_va == run->host_ptr + run->size &&
+	    perms == run->perms) {
+		run->size += leaf_size;
+		return;
+	}
+	vgpu_lpae_replay_flush(run);
+	run->va = iova;
+	run->host_ptr = host_va;
+	run->size = leaf_size;
+	run->perms = perms;
+}
+
+static void vgpu_lpae_replay_walk_level(struct vgpu_lpae_replay_run *run,
+					uint64_t table_gpa, int level,
+					uint64_t base_iova)
+{
+	uint64_t *table = (uint64_t *)ukshim_phys_to_virt(table_gpa);
+	if (!table)
+		return;
+	const int shift = 39 - (level * 9);
+	const uint64_t stride = 1ULL << shift;
+	for (uint64_t idx = 0; idx < 512ULL; idx++) {
+		uint64_t pte = table[idx];
+		if ((pte & 0x1ULL) == 0)
+			continue;
+		uint64_t type = pte & 0x3ULL;
+		uint64_t iova = base_iova | (idx << shift);
+		if (level < 3 && type == 0x3ULL) {
+			uint64_t next_gpa = pte & 0x0000FFFFFFFFF000ULL;
+			if (next_gpa)
+				vgpu_lpae_replay_walk_level(run, next_gpa, level + 1, iova);
+		} else if (level < 3 && type == 0x1ULL) {
+			uint64_t block_mask = ~(stride - 1ULL);
+			uint64_t oa = pte & 0x0000FFFFFFFFF000ULL & block_mask;
+			vgpu_lpae_replay_emit_leaf(run, iova, oa, (size_t)stride, pte);
+		} else if (level == 3 && type == 0x3ULL) {
+			uint64_t oa = pte & 0x0000FFFFFFFFF000ULL;
+			vgpu_lpae_replay_emit_leaf(run, iova, oa, 4096U, pte);
+		}
+	}
+}
+
+static void vgpu_replay_lpae_to_gpu_pt(uint32_t as_nr, uint64_t pgd_gpa)
+{
+	if (!nterp_csf_bridge_notify_va_map || pgd_gpa == 0ULL)
+		return;
+	struct vgpu_lpae_replay_run run;
+	memset(&run, 0, sizeof(run));
+	run.as_nr = as_nr;
+	vgpu_lpae_replay_walk_level(&run, pgd_gpa & 0x0000FFFFFFFFF000ULL, 0, 0ULL);
+	vgpu_lpae_replay_flush(&run);
 }
 
 static void vgpu_mmu_as_notify(void *ctx, uint32_t as_nr,
@@ -950,8 +1046,24 @@ static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 			case 0x34:
 				vgpu->as[as].transcfg = (vgpu->as[as].transcfg & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
 				break;
-			case 0x18: /* AS_COMMAND */
+			case 0x18: /* AS_COMMAND */ {
 				vgpu->as[as].status = 0; /* Synchronous completion */
+				bool need_unmap_all = false;
+				bool need_replay = false;
+				uint64_t replay_pgd = 0ULL;
+				if (val == PANTHOR_MMU_AS_UPDATE && as > 0U) {
+					const uint64_t pgd = vgpu->as[as].transtab & 0x0000FFFFFFFFF000ULL;
+					const bool now_mapped =
+						((vgpu->as[as].transcfg & 0xFULL) != 1ULL) && (pgd != 0ULL);
+					if (now_mapped != vgpu->as[as].synced_mapped ||
+					    (now_mapped && pgd != vgpu->as[as].synced_transtab)) {
+						need_unmap_all = vgpu->as[as].synced_mapped;
+						need_replay = now_mapped;
+						replay_pgd = pgd;
+						vgpu->as[as].synced_mapped = now_mapped;
+						vgpu->as[as].synced_transtab = now_mapped ? pgd : 0ULL;
+					}
+				}
 				if (vgpu->abi.mmu_as_notify && val >= 1 && val <= 5) {
 					vgpu->abi.mmu_as_notify(vgpu, as,
 								(enum panthor_mmu_as_op)val,
@@ -960,7 +1072,15 @@ static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 								vgpu->as[as].memattr,
 								vgpu->as[as].lockaddr);
 				}
-				break;
+				pthread_mutex_unlock(&vgpu->lock);
+				/* Replay outside vgpu->lock to preserve lock order
+				 * (vulkend/bridge mutex -> vgpu->lock on fault injection). */
+				if (need_unmap_all && nterp_csf_bridge_notify_va_unmap)
+					nterp_csf_bridge_notify_va_unmap(as, 0ULL, SIZE_MAX);
+				if (need_replay && nterp_csf_bridge_notify_va_map)
+					vgpu_replay_lpae_to_gpu_pt(as, replay_pgd);
+				return;
+			}
 			default:
 				break;
 			}

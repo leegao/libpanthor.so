@@ -73,7 +73,7 @@ static uint32_t color_format_bpp(uint32_t color_fmt) noexcept {
     }
 }
 
-static size_t scan_gfx_shader(struct vulkend_mem *mem, uint64_t shader_va,
+static size_t scan_gfx_shader(struct vulkend_mem *mem, uint32_t as_nr, uint64_t shader_va,
                               std::vector<uint8_t> &out_code) {
     out_code.clear();
     if (!mem || shader_va == 0 || (shader_va & 7ULL) != 0) return 0;
@@ -81,7 +81,7 @@ static size_t scan_gfx_shader(struct vulkend_mem *mem, uint64_t shader_va,
     size_t max_reachable = 1u;
     for (size_t i = 0; i < kMaxInsns; ++i) {
         uint64_t raw = 0;
-        if (!vulkend_mem_read(mem, 0u, shader_va + i * 8ULL, &raw, 8u, VULKEND_ACCESS_READ).ok ||
+        if (!vulkend_mem_read(mem, as_nr, shader_va + i * 8ULL, &raw, 8u, VULKEND_ACCESS_READ).ok ||
             (raw == 0ULL && i >= max_reachable)) {
             break;
         }
@@ -108,17 +108,17 @@ static size_t scan_gfx_shader(struct vulkend_mem *mem, uint64_t shader_va,
     return out_code.size();
 }
 
-static uint64_t read_spd_shader_va(struct vulkend_mem *mem, uint64_t spd_va) noexcept {
+static uint64_t read_spd_shader_va(struct vulkend_mem *mem, uint32_t as_nr, uint64_t spd_va) noexcept {
     spd_va &= 0x0000FFFFFFFFFFFFULL;
     if (!mem || spd_va == 0) return 0;
     uint32_t spd[4] = {};
-    if (!vulkend_mem_read(mem, 0u, spd_va, spd, sizeof(spd), VULKEND_ACCESS_READ).ok) {
+    if (!vulkend_mem_read(mem, as_nr, spd_va, spd, sizeof(spd), VULKEND_ACCESS_READ).ok) {
         return 0;
     }
     return ((static_cast<uint64_t>(spd[3]) << 32) | spd[2]) & 0x0000FFFFFFFFFFFFULL;
 }
 
-static void read_fau_words(struct vulkend_mem *mem, uint64_t raw_fau,
+static void read_fau_words(struct vulkend_mem *mem, uint32_t as_nr, uint64_t raw_fau,
                            uint32_t out_words[256], uint32_t *out_count) noexcept {
     *out_count = 0;
     uint64_t va = raw_fau & 0x0000FFFFFFFFFFFFULL;
@@ -130,26 +130,26 @@ static void read_fau_words(struct vulkend_mem *mem, uint64_t raw_fau,
         uint32_t n = 0;
         for (uint32_t i = 0; i < 64u; ++i) {
             uint32_t w = 0;
-            if (!vulkend_mem_read(mem, 0u, va + i * 4ULL, &w, 4u, VULKEND_ACCESS_READ).ok) break;
+            if (!vulkend_mem_read(mem, as_nr, va + i * 4ULL, &w, 4u, VULKEND_ACCESS_READ).ok) break;
             out_words[n++] = w;
         }
         *out_count = n;
         return;
     }
     uint32_t n = std::min<uint32_t>(slots64 * 2u, 256u);
-    if (vulkend_mem_read(mem, 0u, va, out_words, n * sizeof(uint32_t), VULKEND_ACCESS_READ).ok) {
+    if (vulkend_mem_read(mem, as_nr, va, out_words, n * sizeof(uint32_t), VULKEND_ACCESS_READ).ok) {
         *out_count = n;
     }
 }
 
-static void read_tsd_ptrs(struct vulkend_mem *mem, uint64_t raw_tsd,
+static void read_tsd_ptrs(struct vulkend_mem *mem, uint32_t as_nr, uint64_t raw_tsd,
                           uint64_t *out_tls, uint64_t *out_wls) noexcept {
     *out_tls = 0;
     *out_wls = 0;
     uint64_t va = raw_tsd & 0x0000FFFFFFFFFFFFULL;
     if (!mem || va == 0) return;
     uint32_t tsd[8] = {};
-    if (vulkend_mem_read(mem, 0u, va, tsd, sizeof(tsd), VULKEND_ACCESS_READ).ok) {
+    if (vulkend_mem_read(mem, as_nr, va, tsd, sizeof(tsd), VULKEND_ACCESS_READ).ok) {
         *out_tls = (static_cast<uint64_t>(tsd[3] & 0xFFFFu) << 32) | tsd[2];
         *out_wls = (static_cast<uint64_t>(tsd[5]) << 32) | tsd[4];
     }
@@ -370,7 +370,7 @@ static void parse_blend_and_ds_raw(struct vulkend_mem *mem,
                                      static_cast<uint64_t>(b[3] & 0xFFFFFFF0u);
                     draw.blends[i].shader_pc = bs_va;
                     if (bs_va != 0) {
-                        scan_gfx_shader(mem, bs_va, draw.blends[i].shader_code);
+                        scan_gfx_shader(mem, as_nr, bs_va, draw.blends[i].shader_code);
                         if (!draw.blends[i].shader_code.empty()) {
                             NterpVulkendAdapter dec_adapter{};
                             draw.blends[i].has_decoded_shader = (dec_adapter.decode_shader(
@@ -419,9 +419,10 @@ static void parse_blend_and_ds_raw(struct vulkend_mem *mem,
 }
 
 static void parse_blend_and_ds(struct vulkend_mem *mem,
+                               uint32_t as_nr,
                                const struct csffw_emu_state *st,
                                QueuedGfxDraw &draw) noexcept {
-    parse_blend_and_ds_raw(mem, 0u, reg64(st, 50u), reg64(st, 52u), draw);
+    parse_blend_and_ds_raw(mem, as_nr, reg64(st, 50u), reg64(st, 52u), draw);
 }
 
 /* Converts a float RGBA color to Mali writeback format bytes with swizzle & optional sRGB. */
@@ -1598,6 +1599,7 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
      *   Vertex (merged pos+vary): SRT=r0:1, FAU=r8:9,  SPD=r16:17, TSD=r24:25
      *   Fragment:                 SRT=r2:3, FAU=r10:11, SPD=r18:19, TSD=r26:27
      *   Depth/Stencil=r52:53, Blend=r54:55, min_z/max_z=r46/r47. */
+    const uint32_t as_nr = info->as_nr ? info->as_nr : st->as_nr;
     const bool is_idvs2 = (info->opcode == 0x0Cu);
     draw.is_idvs2 = is_idvs2;
     const bool vary_srt_sel = !is_idvs2 && (((info->insn >> 35) & 1u) != 0);
@@ -1606,18 +1608,18 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
     const bool frag_srt_sel = is_idvs2 ? (reg64(st, 2u) != 0ULL) : (((info->insn >> 38) & 1u) != 0);
     const bool frag_tsd_sel = is_idvs2 ? (reg64(st, 26u) != 0ULL) : (((info->insn >> 39) & 1u) != 0);
 
-    draw.pos_shader_va = (dec && dec->shader_va) ? dec->shader_va : read_spd_shader_va(mem, reg64(st, 16u));
+    draw.pos_shader_va = (dec && dec->shader_va) ? dec->shader_va : read_spd_shader_va(mem, as_nr, reg64(st, 16u));
     if (is_idvs2) {
         draw.vary_shader_va = 0ULL;
-        draw.frag_shader_va = read_spd_shader_va(mem, reg64(st, 18u));
+        draw.frag_shader_va = read_spd_shader_va(mem, as_nr, reg64(st, 18u));
     } else {
-        draw.vary_shader_va = (dec && dec->vary_shader_va) ? dec->vary_shader_va : read_spd_shader_va(mem, reg64(st, 18u));
-        draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, reg64(st, 20u));
+        draw.vary_shader_va = (dec && dec->vary_shader_va) ? dec->vary_shader_va : read_spd_shader_va(mem, as_nr, reg64(st, 18u));
+        draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, as_nr, reg64(st, 20u));
     }
 
-    scan_gfx_shader(mem, draw.pos_shader_va, draw.pos_code);
-    if (draw.vary_shader_va != 0) scan_gfx_shader(mem, draw.vary_shader_va, draw.vary_code);
-    scan_gfx_shader(mem, draw.frag_shader_va, draw.frag_code);
+    scan_gfx_shader(mem, as_nr, draw.pos_shader_va, draw.pos_code);
+    if (draw.vary_shader_va != 0) scan_gfx_shader(mem, as_nr, draw.vary_shader_va, draw.vary_code);
+    scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code);
 
     { uint64_t raw_psrt = reg64(st, 0u); draw.pos_srt_va = raw_psrt & ~0x3FULL; draw.pos_srt_count = static_cast<uint32_t>(raw_psrt & 0x3Fu); }
     { uint64_t raw_vsrt = reg64(st, vary_srt_sel ? 2u : 0u); draw.vary_srt_va = raw_vsrt & ~0x3FULL; draw.vary_srt_count = static_cast<uint32_t>(raw_vsrt & 0x3Fu); }
@@ -1628,13 +1630,13 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
         draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu);
     }
 
-    read_fau_words(mem, reg64(st, 8u), draw.pos_fau, &draw.pos_fau_cnt);
+    read_fau_words(mem, as_nr, reg64(st, 8u), draw.pos_fau, &draw.pos_fau_cnt);
     if (is_idvs2) {
         draw.vary_fau_cnt = 0u;
-        read_fau_words(mem, reg64(st, 10u), draw.frag_fau, &draw.frag_fau_cnt);
+        read_fau_words(mem, as_nr, reg64(st, 10u), draw.frag_fau, &draw.frag_fau_cnt);
     } else {
-        read_fau_words(mem, reg64(st, vary_fau_sel ? 10u : 8u), draw.vary_fau, &draw.vary_fau_cnt);
-        read_fau_words(mem, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
+        read_fau_words(mem, as_nr, reg64(st, vary_fau_sel ? 10u : 8u), draw.vary_fau, &draw.vary_fau_cnt);
+        read_fau_words(mem, as_nr, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
     }
     if (!draw.pos_code.empty())
         nterp_fuzz_tap_dump_shader("vertex", 11u, draw.pos_code.data(), draw.pos_code.size(),
@@ -1649,9 +1651,9 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
         nterp_fuzz_tap_dump_graphics_pair(11u, draw.pos_code.data(), draw.pos_code.size(),
                                           draw.frag_code.data(), draw.frag_code.size());
 
-    read_tsd_ptrs(mem, reg64(st, 24u), &draw.pos_tls, &draw.pos_wls);
-    read_tsd_ptrs(mem, reg64(st, vary_tsd_sel ? 26u : 24u), &draw.vary_tls, &draw.vary_wls);
-    read_tsd_ptrs(mem, reg64(st, is_idvs2 ? (frag_tsd_sel ? 26u : 24u) : (frag_tsd_sel ? 28u : 24u)), &draw.frag_tls, &draw.frag_wls);
+    read_tsd_ptrs(mem, as_nr, reg64(st, 24u), &draw.pos_tls, &draw.pos_wls);
+    read_tsd_ptrs(mem, as_nr, reg64(st, vary_tsd_sel ? 26u : 24u), &draw.vary_tls, &draw.vary_wls);
+    read_tsd_ptrs(mem, as_nr, reg64(st, is_idvs2 ? (frag_tsd_sel ? 26u : 24u) : (frag_tsd_sel ? 28u : 24u)), &draw.frag_tls, &draw.frag_wls);
 
     draw.first_vertex = st->cshwif_regs[32];
     draw.vertex_count = st->cshwif_regs[33];
@@ -1684,9 +1686,9 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
     }
 
     if (is_idvs2) {
-        parse_blend_and_ds_raw(mem, 0u, reg64(st, 54u), reg64(st, 52u), draw);
+        parse_blend_and_ds_raw(mem, as_nr, reg64(st, 54u), reg64(st, 52u), draw);
     } else {
-        parse_blend_and_ds(mem, st, draw);
+        parse_blend_and_ds(mem, as_nr, st, draw);
     }
 
     uint32_t flags_ovr = static_cast<uint32_t>(info->insn & 0xFFFFFFFFu);
@@ -1740,7 +1742,7 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
     QueuedGfxDraw draw{};
     draw.is_fullscreen = true;
     draw.tiler_va = tiler_va;
-    const uint32_t as_nr = 0u;
+    const uint32_t as_nr = info->as_nr ? info->as_nr : st->as_nr;
 
     /* CS RUN_FULLSCREEN (0x08) encodes the 64-bit DCD pointer register in bits [47:40].
      * When that DCD is valid, extract fragment SPD, SRT, FAU, TSD, blend, and depth/stencil
@@ -1756,26 +1758,26 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
         const uint64_t spd_va = ((static_cast<uint64_t>(dcd[27]) << 32) | dcd[26]) & 0x0000FFFFFFFFFFFFULL;
         draw.frag_shader_va = (dec && dec->frag_shader_va)
             ? dec->frag_shader_va
-            : (spd_va ? read_spd_shader_va(mem, spd_va) : read_spd_shader_va(mem, reg64(st, 20u)));
-        scan_gfx_shader(mem, draw.frag_shader_va, draw.frag_code);
+            : (spd_va ? read_spd_shader_va(mem, as_nr, spd_va) : read_spd_shader_va(mem, as_nr, reg64(st, 20u)));
+        scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code);
         const uint64_t raw_fsrt = ((static_cast<uint64_t>(dcd[25]) << 32) | dcd[24]) & 0x0000FFFFFFFFFFFFULL;
         draw.frag_srt_va = raw_fsrt & ~0x3FULL;
         draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu);
         const uint64_t raw_fau = (static_cast<uint64_t>(dcd[31]) << 32) | dcd[30];
-        read_fau_words(mem, raw_fau, draw.frag_fau, &draw.frag_fau_cnt);
+        read_fau_words(mem, as_nr, raw_fau, draw.frag_fau, &draw.frag_fau_cnt);
         const uint64_t tsd_va = ((static_cast<uint64_t>(dcd[29]) << 32) | dcd[28]) & 0x0000FFFFFFFFFFFFULL;
-        read_tsd_ptrs(mem, tsd_va, &draw.frag_tls, &draw.frag_wls);
+        read_tsd_ptrs(mem, as_nr, tsd_va, &draw.frag_tls, &draw.frag_wls);
         draw.dcd_flags0 = dcd[0];
         draw.dcd_flags1 = dcd[1];
         const uint64_t raw_blend = (static_cast<uint64_t>(dcd[13]) << 32) | dcd[12];
         const uint64_t ds_va = (static_cast<uint64_t>(dcd[11]) << 32) | dcd[10];
         parse_blend_and_ds_raw(mem, as_nr, raw_blend, ds_va, draw);
     } else {
-        draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, reg64(st, 20u));
-        scan_gfx_shader(mem, draw.frag_shader_va, draw.frag_code);
+        draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, as_nr, reg64(st, 20u));
+        scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code);
         { uint64_t raw_fsrt = reg64(st, 4u); if ((raw_fsrt & ~0x3FULL) == 0) raw_fsrt = reg64(st, 0u); draw.frag_srt_va = raw_fsrt & ~0x3FULL; draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
-        read_fau_words(mem, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
-        read_tsd_ptrs(mem, reg64(st, 28u) ? reg64(st, 28u) : reg64(st, 24u), &draw.frag_tls, &draw.frag_wls);
+        read_fau_words(mem, as_nr, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
+        read_tsd_ptrs(mem, as_nr, reg64(st, 28u) ? reg64(st, 28u) : reg64(st, 24u), &draw.frag_tls, &draw.frag_wls);
         draw.dcd_flags0 = st->cshwif_regs[57];
         draw.dcd_flags1 = st->cshwif_regs[58];
     }
@@ -2252,15 +2254,15 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         if (spd_va == 0) return;
         QueuedGfxDraw fd{};
         fd.is_fullscreen = true;
-        fd.frag_shader_va = read_spd_shader_va(mem, spd_va);
+        fd.frag_shader_va = read_spd_shader_va(mem, as_nr, spd_va);
         if (fd.frag_shader_va == 0) return;
-        scan_gfx_shader(mem, fd.frag_shader_va, fd.frag_code);
+        scan_gfx_shader(mem, as_nr, fd.frag_shader_va, fd.frag_code);
         if (fd.frag_code.empty()) return;
         { uint64_t raw_fsrt = ((static_cast<uint64_t>(d[25]) << 32) | d[24]) & 0x0000FFFFFFFFFFFFULL; fd.frag_srt_va = raw_fsrt & ~0x3FULL; fd.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
         uint64_t raw_fau = (static_cast<uint64_t>(d[31]) << 32) | d[30];
-        read_fau_words(mem, raw_fau, fd.frag_fau, &fd.frag_fau_cnt);
+        read_fau_words(mem, as_nr, raw_fau, fd.frag_fau, &fd.frag_fau_cnt);
         uint64_t tsd_va = ((static_cast<uint64_t>(d[29]) << 32) | d[28]) & 0x0000FFFFFFFFFFFFULL;
-        read_tsd_ptrs(mem, tsd_va, &fd.frag_tls, &fd.frag_wls);
+        read_tsd_ptrs(mem, as_nr, tsd_va, &fd.frag_tls, &fd.frag_wls);
         fd.dcd_flags0 = d[0];
         fd.dcd_flags1 = d[1];
         fd.scissor_min_x = fb.min_x;
@@ -2829,17 +2831,17 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             if (spd_va == 0) return false;
             QueuedGfxDraw fd{};
             fd.is_fullscreen = true;
-            fd.frag_shader_va = read_spd_shader_va(mem, spd_va);
+            fd.frag_shader_va = read_spd_shader_va(mem, as_nr, spd_va);
             if (fd.frag_shader_va == 0) return false;
-            scan_gfx_shader(mem, fd.frag_shader_va, fd.frag_code);
+            scan_gfx_shader(mem, as_nr, fd.frag_shader_va, fd.frag_code);
             if (fd.frag_code.empty()) return false;
             uint64_t raw_fsrt = ((static_cast<uint64_t>(d[25]) << 32) | d[24]) & 0x0000FFFFFFFFFFFFULL;
             fd.frag_srt_va = raw_fsrt & ~0x3FULL;
             fd.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu);
             uint64_t raw_fau = (static_cast<uint64_t>(d[31]) << 32) | d[30];
-            read_fau_words(mem, raw_fau, fd.frag_fau, &fd.frag_fau_cnt);
+            read_fau_words(mem, as_nr, raw_fau, fd.frag_fau, &fd.frag_fau_cnt);
             uint64_t tsd_va = ((static_cast<uint64_t>(d[29]) << 32) | d[28]) & 0x0000FFFFFFFFFFFFULL;
-            read_tsd_ptrs(mem, tsd_va, &fd.frag_tls, &fd.frag_wls);
+            read_tsd_ptrs(mem, as_nr, tsd_va, &fd.frag_tls, &fd.frag_wls);
             fd.dcd_flags0 = d[0];
             fd.dcd_flags1 = d[1];
             fd.scissor_min_x = min_x;

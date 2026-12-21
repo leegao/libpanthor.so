@@ -3931,15 +3931,17 @@ int VulkanRuntime::notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t siz
         prof_totals_.gpu_pt_unmap_waits++;
     }
 
+    const bool is_clear_all = (guest_va == 0ULL && size_bytes == SIZE_MAX);
     uint64_t total_cleared = 0u;
     if (as_nr == UINT32_MAX) {
         for (auto &pt : gpu_pts_) {
             if (pt && pt->initialized()) {
-                total_cleared += pt->unmap_range(guest_va, size_bytes);
+                total_cleared += is_clear_all ? pt->clear_all() : pt->unmap_range(guest_va, size_bytes);
             }
         }
     } else {
-        total_cleared = gpu_pts_[as_nr]->unmap_range(guest_va, size_bytes);
+        total_cleared = is_clear_all ? gpu_pts_[as_nr]->clear_all()
+                                     : gpu_pts_[as_nr]->unmap_range(guest_va, size_bytes);
     }
     prof_totals_.gpu_pt_unmaps++;
     if (env_.vulkend_debug || env_.exec_debug >= 2) {
@@ -6044,7 +6046,7 @@ int VulkanRuntime::export_surface_dmabuf_sync(uint32_t as_nr, uint64_t guest_va,
     } else {
         for (auto &kv : resident_surfaces_) {
             ResidentSurfaceEntry &e = kv.second;
-            if (e.key.as_nr == as_nr && e.key.guest_va == guest_va &&
+            if ((as_nr == UINT32_MAX || e.key.as_nr == as_nr) && e.key.guest_va == guest_va &&
                 e.dmabuf_exportable && e.mem != VK_NULL_HANDLE) {
                 target = &e;
                 break;

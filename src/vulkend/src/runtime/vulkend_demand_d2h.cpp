@@ -284,7 +284,7 @@ void DemandD2HManager::disarm_by_va(uint32_t as_nr, uint64_t guest_va) {
     std::lock_guard<std::mutex> lock(g_dd_mu);
     for (size_t i = 0; i < kMaxDemandSlots; ++i) {
         if (g_slots[i].owner != this) continue;
-        if (g_slots[i].as_nr != as_nr || g_slots[i].guest_va != guest_va) continue;
+        if ((as_nr != UINT32_MAX && g_slots[i].as_nr != as_nr) || g_slots[i].guest_va != guest_va) continue;
         uint32_t expected = kSlotArmed;
         if (g_slots[i].state.compare_exchange_strong(expected, kSlotBusy, std::memory_order_acq_rel)) {
             const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);

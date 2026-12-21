@@ -290,6 +290,30 @@ uint64_t PersistentGpuPageTable::unmap_range(uint64_t guest_va, size_t size_byte
     return cleared;
 }
 
+uint64_t PersistentGpuPageTable::clear_all() {
+    if (!initialized_) return 0u;
+    uint64_t cleared = 0u;
+    for (auto &kv : leaves_) {
+        L2LeafRecord &leaf = kv.second;
+        if (leaf.valid_count == 0u) continue;
+        for (uint32_t i = 0u; i < kGpuPtL2Entries; ++i) {
+            if ((leaf.cpu_ptes[i] & kGpuPtPteValid) != 0ULL) {
+                leaf.cpu_ptes[i] = 0ULL;
+                leaf.gpu_ptes[i] = 0ULL;
+                cleared++;
+            }
+        }
+        leaf.valid_count = 0u;
+    }
+    stats_.mapped_pages = 0u;
+    if (cleared > 0u) {
+        std::atomic_thread_fence(std::memory_order_release);
+        stats_.generation++;
+    }
+    stats_.unmap_calls++;
+    return cleared;
+}
+
 uint64_t PersistentGpuPageTable::translate_cpu(uint64_t guest_va,
                                                uint32_t required_perm,
                                                bool *out_faulted) const {

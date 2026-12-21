@@ -136,6 +136,7 @@ typedef void (*MaliCsfInjectMmuFaultFn)(uint64_t fault_va, uint32_t access_flags
 /** Decoded metadata passed to `MaliCsfGpuRunHookFn` on every GPU endpoint dispatch. */
 typedef struct MaliCsfGpuRunInfo {
     uint8_t opcode;
+    uint32_t as_nr;
     uint64_t insn;
     uint32_t wg_x;
     uint32_t wg_y;
@@ -258,6 +259,7 @@ struct csffw_emu_state {
     uint32_t dump_flags;
     uint32_t dump_group_id;
     uint32_t dump_slot_id;
+    uint32_t as_nr;
 };
 
 bool csffw_parse_binary_file(const char *path, struct csffw_parsed_image *out_img);
