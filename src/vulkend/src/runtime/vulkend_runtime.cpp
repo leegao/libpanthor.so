@@ -13,8 +13,12 @@
 #endif
 #include <cstring>
 #include <dlfcn.h>
+#include <exception>
 #include <fstream>
 #include <sys/stat.h>
+#if defined(__GLIBC__)
+#include <execinfo.h>
+#endif
 
 namespace vulkend::rt {
 
@@ -39,6 +43,32 @@ void vulkend_atexit_flush_handler() {
     for (VulkanRuntime *rt : snapshot) {
         if (rt) rt->flush_trace_and_profile_on_exit();
     }
+}
+
+std::terminate_handler g_prev_terminate_handler = nullptr;
+
+void vulkend_exit_diag_terminate_handler() {
+    std::fprintf(stderr, "[vulkend:exit] std::terminate() invoked (active_exception=%d)\n",
+                 std::current_exception() ? 1 : 0);
+#if defined(__GLIBC__)
+    void *frames[48];
+    int n = backtrace(frames, 48);
+    if (n > 0) {
+        backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    }
+#endif
+    std::fflush(stderr);
+    if (g_prev_terminate_handler && g_prev_terminate_handler != vulkend_exit_diag_terminate_handler) {
+        g_prev_terminate_handler();
+    }
+    std::abort();
+}
+
+void install_exit_diag_terminate_handler() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        g_prev_terminate_handler = std::set_terminate(vulkend_exit_diag_terminate_handler);
+    });
 }
 
 void register_runtime_for_atexit(VulkanRuntime *rt) {
@@ -189,7 +219,8 @@ static void write_lockstep_repro_bundle(
 void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,
                                const std::vector<vulkend::gpu::SrtTable> &tables) {
     if (!srt_slots) return;
-    std::memset(srt_slots, 0, VULKEND_SRT_DIR_SLOTS * sizeof(vulkend_bda_hash_slot_t));
+    /* Stage in cached stack memory to avoid reading back from WC device memory. */
+    vulkend_bda_hash_slot_t tmp[VULKEND_SRT_DIR_SLOTS]{};
     constexpr uint32_t kMask = VULKEND_SRT_DIR_SLOTS - 1u;
     auto insert_slot = [&](uint32_t t, uint32_t idx, uint32_t eff_stride, uint64_t addr) {
         const uint32_t key30 = ((t & 0x3Fu) << 24) | (idx & 0xFFFFFFu);
@@ -200,11 +231,11 @@ void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,
         uint32_t slot = (((t & 0x3Fu) * 31u) ^ (idx & 0xFFFFFFu)) & kMask;
         for (uint32_t probe = 0u; probe < VULKEND_SRT_DIR_SLOTS; ++probe) {
             uint32_t cur = (slot + probe) & kMask;
-            uint64_t existing = srt_slots[cur].guest_vpn;
+            uint64_t existing = tmp[cur].guest_vpn;
             if ((existing & (1ULL << 63)) == 0ULL ||
                 (existing & 0x3FFFFFFFULL) == static_cast<uint64_t>(key30)) {
-                srt_slots[cur].guest_vpn = packed_key;
-                srt_slots[cur].host_bda = addr;
+                tmp[cur].guest_vpn = packed_key;
+                tmp[cur].host_bda = addr;
                 break;
             }
         }
@@ -217,25 +248,11 @@ void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,
             if (buf.address == 0 || buf.size_bytes == 0) continue;
             const uint32_t t = buf.table_idx & 0x3Fu;
             const uint32_t idx = buf.entry_idx & 0xFFFFFFu;
-            const uint32_t key30 = (t << 24) | idx;
             const uint32_t eff_stride = (buf.stride != 0u) ? buf.stride : 1u;
-            const uint64_t packed_key =
-                (1ULL << 63) |
-                (static_cast<uint64_t>(eff_stride & 0x7FFFFFFFu) << 32) |
-                static_cast<uint64_t>(key30);
-            uint32_t slot = ((t * 31u) ^ idx) & kMask;
-            for (uint32_t probe = 0u; probe < VULKEND_SRT_DIR_SLOTS; ++probe) {
-                uint32_t cur = (slot + probe) & kMask;
-                uint64_t existing = srt_slots[cur].guest_vpn;
-                if ((existing & (1ULL << 63)) == 0ULL ||
-                    (existing & 0x3FFFFFFFULL) == static_cast<uint64_t>(key30)) {
-                    srt_slots[cur].guest_vpn = packed_key;
-                    srt_slots[cur].host_bda = buf.address;
-                    break;
-                }
-            }
+            insert_slot(t, idx, eff_stride, buf.address);
         }
     }
+    std::memcpy(srt_slots, tmp, sizeof(tmp));
 }
 
 namespace {
@@ -1671,9 +1688,14 @@ void VulkanRuntime::init_env_config() {
         if (v >= 4096ULL) env_.uma_max_chunk_bytes = static_cast<size_t>(v);
     }
     env_.exit_diag = env_bool("VULKEND_EXIT_DIAG", false);
+    if (env_.exit_diag) {
+        install_exit_diag_terminate_handler();
+    }
     env_.gpl_enabled = env_bool("VULKEND_GPL", false);
     env_.gpl_fast_link = env_bool("VULKEND_GPL_FAST_LINK", true);
     env_.shader_object_enabled = env_bool("VULKEND_SHADER_OBJECT", false);
+    env_.comp_g2g_bda = env_bool("VULKEND_COMP_G2G_BDA", true);
+    env_.async_uma_writes = env_bool("VULKEND_ASYNC_UMA_WRITES", true);
 }
 
 std::string VulkanRuntime::pipeline_cache_file_path() const {
@@ -1784,7 +1806,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_flush_skip=%llu comp_flush_ovlp=%llu "
                      "comp_ovlp_ssbo=%llu comp_ovlp_tex=%llu comp_ovlp_fau=%llu comp_ovlp_unres=%llu comp_ovlp_surfs=%llu "
                      "rt_misses=%llu rt_temps=%llu transient_rt_hits=%llu rt_preload_zc=%llu fau_skip=%llu root_skip=%llu "
-                     "gpl_links=%llu gpl_lib_hits=%llu gpl_lib_misses=%llu so_binds=%llu\n",
+                     "gpl_links=%llu gpl_lib_hits=%llu gpl_lib_misses=%llu so_binds=%llu "
+                     "comp_g2g_bda=%llu bda_tbl_reuse=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -1860,7 +1883,9 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(shader_cache_.gpl_links()),
                      static_cast<unsigned long long>(shader_cache_.gpl_lib_hits()),
                      static_cast<unsigned long long>(shader_cache_.gpl_lib_misses()),
-                     static_cast<unsigned long long>(prof_totals_.shader_obj_binds));
+                     static_cast<unsigned long long>(prof_totals_.shader_obj_binds),
+                     static_cast<unsigned long long>(prof_totals_.comp_g2g_bda_copies),
+                     static_cast<unsigned long long>(prof_totals_.bda_table_reuse_hits));
         std::fflush(stderr);
     }
 }
@@ -2386,6 +2411,7 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
         }
     }
     slot.in_flight = false;
+    slot.has_uma_bda_writes = false;
     uint32_t slot_idx = static_cast<uint32_t>(&slot - &frame_slots_[0]);
     sample_slot_gpu_timestamp_locked(slot, slot_idx);
 
@@ -2598,6 +2624,16 @@ bool VulkanRuntime::has_dirty_resident_surfaces_locked() const {
     return false;
 }
 
+bool VulkanRuntime::has_pending_uma_writes_locked() const {
+    if (batch_.has_uma_bda_writes) return true;
+    for (uint32_t si = 0; si < max_inflight_; ++si) {
+        if (frame_slots_[si].in_flight && frame_slots_[si].has_uma_bda_writes) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool VulkanRuntime::has_dirty_resident_surface_overlapping_locked(
     uint32_t as_nr, uint64_t va, size_t size_bytes) const {
     if (size_bytes == 0) {
@@ -2685,6 +2721,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     batch_.kick_count = 0;
     batch_.gfx_pass_count = 0;
     batch_.has_uma_bda_writes = false;
+    batch_.cached_gfx_bda_valid = false;
 
     auto pending_ssbos = std::move(batch_.ssbos);
     auto pending_bda_snaps = std::move(batch_.bda_snaps);
@@ -2757,7 +2794,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     const bool can_async_submit = (!wait_gpu && max_inflight_ > 1u &&
                                    has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
                                    pending_ssbos.empty() && pending_surface_wbs.empty() &&
-                                   !batch_uma_writes);
+                                   (!batch_uma_writes || env_.async_uma_writes));
     const bool record_time = (env_.profile_level > 0 || !env_.trace_json_path.empty());
     const auto t_sub0 = record_time ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
@@ -2772,6 +2809,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             FrameSlot &slot = frame_slots_[active_slot_];
             slot.timeline_value = done_val;
             slot.in_flight = true;
+            slot.has_uma_bda_writes = batch_uma_writes;
             slot.fault_checks = std::move(pending_faults);
             slot.deferred_images = std::move(deferred_imgs);
             slot.deferred_samplers = std::move(deferred_samps);
@@ -4090,16 +4128,27 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             if (ovlp.hit_tex) prof_totals_.comp_ovlp_tex++;
             if (ovlp.hit_fau) prof_totals_.comp_ovlp_fau++;
             if (ovlp.hit_unres) prof_totals_.comp_ovlp_unres++;
-            const std::vector<ResidentSurfaceKey> *sel_keys = ovlp.overlap_all ? nullptr : &ovlp.keys;
+            std::vector<ResidentSurfaceKey> cand_keys;
             if (ovlp.overlap_all) {
                 for (const auto &kv : resident_surfaces_) {
-                    if (kv.second.dirty_on_gpu) prof_totals_.comp_ovlp_surfs++;
+                    if (kv.second.dirty_on_gpu) {
+                        cand_keys.push_back(kv.first);
+                        prof_totals_.comp_ovlp_surfs++;
+                    }
                 }
             } else {
+                cand_keys = ovlp.keys;
                 prof_totals_.comp_ovlp_surfs += ovlp.keys.size();
             }
-            if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true, sel_keys)) {
-                return false;
+            std::vector<ResidentSurfaceKey> remaining_keys;
+            const bool did_g2g = try_g2g_sync_overlapping_surfaces_locked(
+                cand_keys, &remaining_keys, stats);
+            if (!did_g2g || !remaining_keys.empty()) {
+                const std::vector<ResidentSurfaceKey> *sel_keys =
+                    (!did_g2g && ovlp.overlap_all) ? nullptr : &remaining_keys;
+                if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true, sel_keys)) {
+                    return false;
+                }
             }
         } else {
             prof_totals_.compute_flush_skipped++;
@@ -4314,6 +4363,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                                  found.bda,
                                                  VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
                     }
+                    batch_.has_uma_bda_writes = true;
                     aliased = true;
                     if (stats) stats->ext_mem_host_imports++;
                 }
@@ -5115,13 +5165,15 @@ int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
                                   size_t size_bytes, vulkend_stats_t *stats) {
     {
         std::lock_guard<std::mutex> probe_lock(exec_mu_);
-        if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes)) {
+        if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes) &&
+            !has_pending_uma_writes_locked()) {
             return 0;
         }
     }
     demand_d2h_.disarm_all();
     std::lock_guard<std::mutex> lock(exec_mu_);
-    if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes)) {
+    if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes) &&
+        !has_pending_uma_writes_locked()) {
         return 0;
     }
     HostDrmPassthroughGuard drm_guard;

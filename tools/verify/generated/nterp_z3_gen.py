@@ -1393,15 +1393,15 @@ def _z3_apply_v2i16_swz(v: Any, swz: int, is_signed: bool) -> Any:
 
 
 def _z3_sat_lsl32(v: Any, amt8: Any) -> Any:
-    return z3.If(z3.UGE(amt8, z3.BitVecVal(32, 32)), z3.BitVecVal(0, 32), v << amt8)
+    return v << (amt8 & z3.BitVecVal(31, 32))
 
 
 def _z3_sat_lsr32(v: Any, amt8: Any) -> Any:
-    return z3.If(z3.UGE(amt8, z3.BitVecVal(32, 32)), z3.BitVecVal(0, 32), z3.LShR(v, amt8))
+    return z3.LShR(v, amt8 & z3.BitVecVal(31, 32))
 
 
 def _z3_sat_asr32(v: Any, amt8: Any) -> Any:
-    return z3.If(z3.UGE(amt8, z3.BitVecVal(32, 32)), v >> z3.BitVecVal(31, 32), v >> amt8)
+    return v >> (amt8 & z3.BitVecVal(31, 32))
 
 
 def _z3_rotl32(v: Any, s: Any) -> Any:

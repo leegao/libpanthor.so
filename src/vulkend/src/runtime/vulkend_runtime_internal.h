@@ -659,6 +659,8 @@ struct VulkendProfTotals {
     uint64_t fau_bda_skip_hits = 0;
     uint64_t indirect_root_skip_hits = 0;
     uint64_t shader_obj_binds = 0;
+    uint64_t comp_g2g_bda_copies = 0;
+    uint64_t bda_table_reuse_hits = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -702,6 +704,8 @@ struct VulkendEnvConfig {
     bool gpl_enabled = false;
     bool gpl_fast_link = true;
     bool shader_object_enabled = false;
+    bool comp_g2g_bda = true;
+    bool async_uma_writes = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -754,6 +758,7 @@ struct FrameSlot {
     bool ts_query_active = false;
     uint64_t timeline_value = 0;
     bool in_flight = false;
+    bool has_uma_bda_writes = false;
     std::vector<BatchedFaultCheck> fault_checks;
     std::vector<PooledImageEntry> deferred_images;
     std::vector<VkSampler> deferred_samplers;
@@ -799,6 +804,12 @@ struct AsyncBatchState {
     std::unordered_set<uint64_t> scanned_indirect_roots;
     vulkend_fault_cb_t last_fault_cb = nullptr;
     void *last_fault_user = nullptr;
+    bool cached_gfx_bda_valid = false;
+    uint32_t cached_gfx_bda_as = 0;
+    uint64_t cached_gfx_bda_gen = 0;
+    uint64_t cached_gfx_bda_srt_hash = 0;
+    bool cached_gfx_bda_radix_mode = false;
+    ArenaAllocation cached_gfx_bda_alloc{};
 };
 
 /** Key for reusable transient (guest_va == 0) RT/DS attachments. */
@@ -1242,6 +1253,10 @@ private:
     static size_t calc_resident_surface_bytes(const ResidentSurfaceEntry &e);
     bool has_dirty_resident_surfaces_locked() const;
     bool has_dirty_resident_surface_overlapping_locked(uint32_t as_nr, uint64_t va, size_t size_bytes) const;
+    bool has_pending_uma_writes_locked() const;
+    bool try_g2g_sync_overlapping_surfaces_locked(const std::vector<ResidentSurfaceKey> &keys,
+                                                  std::vector<ResidentSurfaceKey> *remaining_keys,
+                                                  vulkend_stats_t *stats);
     VulkendProfTotals prof_totals_{};
 
     FrameArena arena_{};

@@ -497,11 +497,29 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
         if (out_overflowed) *out_overflowed = mem->cached_hash_overflow;
         return mem->cached_hash_inserted;
     }
-    std::memset(slots, 0, static_cast<size_t>(slot_count) * sizeof(vulkend_bda_hash_slot_t));
-    if (!mem) return 0u;
+    const size_t table_bytes = static_cast<size_t>(slot_count) * sizeof(vulkend_bda_hash_slot_t);
+    if (!mem) {
+        std::memset(slots, 0, table_bytes);
+        return 0u;
+    }
 
     auto as_it = mem->bda_radix.find(as_nr);
-    if (as_it == mem->bda_radix.end()) return 0u;
+    if (as_it == mem->bda_radix.end()) {
+        std::memset(slots, 0, table_bytes);
+        return 0u;
+    }
+
+    /* Build in cached host RAM rather than probing/reading back from WC device memory. */
+    const bool use_cache_buf = (slot_count <= VULKEND_BDA_HASH_SLOTS);
+    std::vector<vulkend_bda_hash_slot_t> scratch;
+    vulkend_bda_hash_slot_t *build_slots = nullptr;
+    if (use_cache_buf) {
+        mem->cached_hash_table.assign(slot_count, vulkend_bda_hash_slot_t{});
+        build_slots = mem->cached_hash_table.data();
+    } else {
+        scratch.assign(slot_count, vulkend_bda_hash_slot_t{});
+        build_slots = scratch.data();
+    }
 
     uint32_t inserted = 0u;
     uint32_t overflowed = 0u;
@@ -514,7 +532,7 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
             uint32_t idx = bda_hash_slot_index(vpn, slot_count);
             bool placed = false;
             for (uint32_t probe = 0u; probe < slot_count; ++probe) {
-                vulkend_bda_hash_slot_t &dst = slots[(idx + probe) & mask];
+                vulkend_bda_hash_slot_t &dst = build_slots[(idx + probe) & mask];
                 if (dst.host_bda == 0ULL) {
                     dst.guest_vpn = vpn;
                     dst.host_bda = e.host_bda;
@@ -537,8 +555,8 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
                      "[EMU_FAIL_LOUD] [BDA_HASH_OVERFLOW] as=%u dropped=%u capacity=%u\n",
                      as_nr, overflowed, slot_count);
     }
-    if (slot_count <= VULKEND_BDA_HASH_SLOTS) {
-        mem->cached_hash_table.assign(slots, slots + slot_count);
+    std::memcpy(slots, build_slots, table_bytes);
+    if (use_cache_buf) {
         mem->cached_hash_as = as_nr;
         mem->cached_hash_gen = mem->bda_gen;
         mem->cached_hash_slots_n = slot_count;
@@ -546,6 +564,10 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
         mem->cached_hash_inserted = inserted;
     }
     return inserted;
+}
+
+uint64_t vulkend_mem_bda_get_gen(const struct vulkend_mem *mem) {
+    return mem ? mem->bda_gen : 0ULL;
 }
 
 uint32_t vulkend_mem_bda_fill_hash_table(struct vulkend_mem *mem,

@@ -232,6 +232,12 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
                                             uint32_t *out_overflowed);
 
 /**
+ * Returns the monotonically increasing generation counter incremented whenever
+ * any BDA page mapping is registered, updated, or cleared.
+ */
+uint64_t vulkend_mem_bda_get_gen(const struct vulkend_mem *mem);
+
+/**
  * CPU reference lookup matching the GPU %fn_bda_translate linear-probe hash
  * algorithm. Returns the translated host BDA (page_base + page_off), or 0 if
  * the 48-bit guest VA is unmapped.
