@@ -2416,7 +2416,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 if (tre && !tre->dirty_on_gpu &&
                     tre->current_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
                     tre_raw_h != 0u &&
-                    !has_pending_uma_writes_locked()) {
+                    !has_pending_uma_writes_locked() &&
+                    tre->uma_write_epoch == uma_write_epoch_) {
                     if (tre->last_verified_batch_seq == batch_seq_) {
                         bound_tex_views[td.slot] = tre->view;
                         if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -2572,6 +2573,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         resident_tex_barriers.push_back(tre);
                     }
                     tre->last_verified_batch_seq = batch_seq_;
+                    tre->uma_write_epoch = uma_write_epoch_;
                     if (tex_has_bo_gen) { tre->bo_gen = tex_bo_gen; tre->bo_no_mmap = tex_no_mmap; }
                     if (is_simple_2d_tex && tex_watch_bytes >= 4096u) {
                         (void)arm_surface_write_watch_locked(tre, tex_watch_bytes);
@@ -2810,6 +2812,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 cache_dst->last_guest_hash = tex_raw_hash;
                 cache_dst->last_raw_guest_hash = tex_raw_hash;
                 cache_dst->last_verified_batch_seq = batch_seq_;
+                cache_dst->uma_write_epoch = uma_write_epoch_;
                 if (env_.bo_gen_tracking && is_simple_2d_tex) {
                     uint64_t bg = 0u; bool nm = false;
                     size_t sb = surface_guest_byte_size(static_cast<vulkend_block_format_t>(tkey.block_format),
@@ -2910,7 +2913,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (resident_rts[i] &&
                 resident_rts[i]->current_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
                 !has_pending_uma_writes_locked()) {
-                if (rt_has_bo_gen && rt_bo_gen != 0u &&
+                if (resident_rts[i]->uma_write_epoch == uma_write_epoch_ &&
+                    rt_has_bo_gen && rt_bo_gen != 0u &&
                     resident_rts[i]->bo_gen == rt_bo_gen &&
                     (rt_no_mmap || resident_rts[i]->bo_no_mmap)) {
                     rt_preloaded[i] = true;
@@ -2921,7 +2925,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     prof_totals_.rt_preload_zero_copy_hits++;
                     continue;
                 }
-                if (env_.write_watch && resident_rts[i]->watch_host_ptr != nullptr &&
+                if (resident_rts[i]->uma_write_epoch == uma_write_epoch_ &&
+                    env_.write_watch && resident_rts[i]->watch_host_ptr != nullptr &&
                     write_watch_.is_clean(resident_rts[i]->watch_host_ptr,
                                           resident_rts[i]->watch_len,
                                           resident_rts[i]->watch_gen)) {
@@ -2951,6 +2956,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         if (resident_rts[i]->last_raw_guest_hash == 0u) {
                             resident_rts[i]->last_raw_guest_hash = zc_hash;
                         }
+                        resident_rts[i]->uma_write_epoch = uma_write_epoch_;
                         if (rt_has_bo_gen) {
                             resident_rts[i]->bo_gen = rt_bo_gen;
                             resident_rts[i]->bo_no_mmap = rt_no_mmap;
@@ -3050,6 +3056,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 resident_rts[i]->last_guest_hash == ghash) {
                 /* Resident VRAM surface still matches guest memory hash -> skip H2D upload. */
                 update_rt_raw_hash();
+                resident_rts[i]->uma_write_epoch = uma_write_epoch_;
                 if (rt_has_bo_gen) {
                     resident_rts[i]->bo_gen = rt_bo_gen;
                     resident_rts[i]->bo_no_mmap = rt_no_mmap;
@@ -3073,6 +3080,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (resident_rts[i]) {
                 resident_rts[i]->last_guest_hash = ghash;
                 update_rt_raw_hash();
+                resident_rts[i]->uma_write_epoch = uma_write_epoch_;
                 if (rt_has_bo_gen) {
                     resident_rts[i]->bo_gen = rt_bo_gen;
                     resident_rts[i]->bo_no_mmap = rt_no_mmap;
@@ -3130,12 +3138,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             bool ds_zc_preserved = false;
             if (resident_ds && resident_ds->current_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
                 if (!has_pending_uma_writes_locked() &&
+                    resident_ds->uma_write_epoch == uma_write_epoch_ &&
                     ds_has_bo_gen && ds_bo_gen != 0u &&
                     resident_ds->bo_gen == ds_bo_gen &&
                     (ds_no_mmap || resident_ds->bo_no_mmap)) {
                     ds_zc_preserved = true;
                     prof_totals_.bo_gen_hits++;
                 } else if (!has_pending_uma_writes_locked() &&
+                           resident_ds->uma_write_epoch == uma_write_epoch_ &&
                            env_.write_watch && resident_ds->watch_host_ptr != nullptr &&
                            write_watch_.is_clean(resident_ds->watch_host_ptr,
                                                  resident_ds->watch_len,
@@ -3165,6 +3175,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                             if (resident_ds->last_raw_guest_hash == 0u) {
                                 resident_ds->last_raw_guest_hash = zc_hash;
                             }
+                            resident_ds->uma_write_epoch = uma_write_epoch_;
                             if (ds_has_bo_gen) {
                                 resident_ds->bo_gen = ds_bo_gen;
                                 resident_ds->bo_no_mmap = ds_no_mmap;
@@ -3214,6 +3225,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     resident_ds->current_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
                     resident_ds->last_guest_hash == ghash) {
                     update_ds_raw_hash();
+                    resident_ds->uma_write_epoch = uma_write_epoch_;
                     if (ds_has_bo_gen) {
                         resident_ds->bo_gen = ds_bo_gen;
                         resident_ds->bo_no_mmap = ds_no_mmap;
@@ -3233,6 +3245,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         if (resident_ds) {
                             resident_ds->last_guest_hash = ghash;
                             update_ds_raw_hash();
+                            resident_ds->uma_write_epoch = uma_write_epoch_;
                             if (ds_has_bo_gen) {
                                 resident_ds->bo_gen = ds_bo_gen;
                                 resident_ds->bo_no_mmap = ds_no_mmap;
@@ -3271,7 +3284,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const size_t vs_fau_bytes = vs_fau_total_words * sizeof(uint32_t);
     if (!arena_alloc(vs_fau_bytes, 64u, &vs_fau_alloc, stats) ||
         !arena_alloc(VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t), 64u, &fs_fau_alloc, stats) ||
-        !arena_alloc(64u, 64u, &fault_fb_alloc, stats)) {
+        !arena_alloc(kFaultFeedbackHeaderBytes, 64u, &fault_fb_alloc, stats)) {
         cleanup();
         return false;
     }
@@ -3299,7 +3312,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     if (pass->fs_fau_words && fs_fau_n > 0) {
         std::memcpy(fs_fau_alloc.cpu_ptr, pass->fs_fau_words, fs_fau_n * sizeof(uint32_t));
     }
-    std::memset(fault_fb_alloc.cpu_ptr, 0, 64u);
+    std::memset(fault_fb_alloc.cpu_ptr, 0, kFaultFeedbackHeaderBytes);
 
     /* Upload vertex buffers via host static buffer cache (Workstream 3A.3) or ring arena. */
     std::vector<ArenaAllocation> vb_allocs(pass->vertex_binding_count);
@@ -3864,6 +3877,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     std::vector<StagedFsBdaBuf> staged_fs_bufs;
     static const std::vector<vulkend::gpu::SrtTable> kEmptySrtVec;
     const std::vector<vulkend::gpu::SrtTable> *fs_srt_tables_ptr = &kEmptySrtVec;
+    const std::vector<vulkend::gpu::SrtTable> *vs_srt_tables_ptr = &kEmptySrtVec;
+    const std::vector<vulkend::gpu::SrtTable> *vs_vary_srt_tables_ptr = &kEmptySrtVec;
+    std::vector<BatchedSsbo> gfx_indirect_ssbos;
+    if (!use_gfx_gpu_desc_walk) {
     if (pass->fs_srdt_va != 0 && pass->fs_srt_table_count > 0 && has_bda_) {
         if (decode_srt_tables_cached_locked(pass->as_nr, pass->fs_srdt_va,
                                             pass->fs_srt_table_count, &fs_srt_tables_ptr)) {
@@ -3901,8 +3918,6 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
     /* Stage optional vertex/varying SRDT tables & buffers into the same graphics BDA hash table. */
-    const std::vector<vulkend::gpu::SrtTable> *vs_srt_tables_ptr = &kEmptySrtVec;
-    const std::vector<vulkend::gpu::SrtTable> *vs_vary_srt_tables_ptr = &kEmptySrtVec;
     auto stage_srt_va = [&](uint64_t srdt_va, uint32_t cnt,
                             const std::vector<vulkend::gpu::SrtTable> **out_tbls) {
         if (srdt_va == 0 || cnt == 0 || !has_bda_) return;
@@ -4105,7 +4120,6 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         stage_vs_tex_tables(vs_srt_tables);
         if (pass->vs_vary_srdt_va != pass->vs_srdt_va) stage_vs_tex_tables(vs_vary_srt_tables);
     }
-    std::vector<BatchedSsbo> gfx_indirect_ssbos;
     if (has_bda_ && pass->frag_use_bda_tex && !fs_srt_tables.empty()) {
         if (env_.exec_debug >= 2) {
             size_t nt = 0, ns = 0, nu = 0;
@@ -4217,16 +4231,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
         }
     }
-    const std::vector<vulkend::gpu::SrtTable> &effective_vs_srt =
-        (pass->vs_srdt_va != 0 && pass->vs_srdt_va == pass->fs_srdt_va)
-            ? fs_srt_tables
-            : (!vs_srt_tables.empty() ? vs_srt_tables : fs_srt_tables);
-    const std::vector<vulkend::gpu::SrtTable> &effective_vary_srt =
-        (pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->vs_srdt_va)
-            ? effective_vs_srt
-            : ((pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->fs_srdt_va)
-                   ? fs_srt_tables
-                   : (!vs_vary_srt_tables.empty() ? vs_vary_srt_tables : effective_vs_srt));
+
     /* Stage direct 48-bit guest VA pointers carried in vertex/fragment FAU words (e.g. buffer-to-image blits). */
     auto stage_fau_bda_ptrs = [&](const uint32_t *words, uint32_t word_count) {
         if (!has_bda_ || !words || word_count < 2u) return;
@@ -4329,20 +4334,34 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         stage_fau_bda_ptrs(pass->vs_fau_words, vs_fau_n);
         stage_fau_bda_ptrs(pass->vs_vary_fau_words, vs_vary_fau_n);
     }
+    } /* !use_gfx_gpu_desc_walk */
 
     const bool uses_bda_tex_or_attr =
         (pass->frag_use_bda_tex || pass->vs_use_bda_attr || pass->vs_use_bda_tex);
+    const std::vector<vulkend::gpu::SrtTable> &fs_srt_tables_ref = *fs_srt_tables_ptr;
+    const std::vector<vulkend::gpu::SrtTable> &vs_srt_tables_ref = *vs_srt_tables_ptr;
+    const std::vector<vulkend::gpu::SrtTable> &vs_vary_srt_tables_ref = *vs_vary_srt_tables_ptr;
+    const std::vector<vulkend::gpu::SrtTable> &effective_vs_srt_ref =
+        (pass->vs_srdt_va != 0 && pass->vs_srdt_va == pass->fs_srdt_va)
+            ? fs_srt_tables_ref
+            : (!vs_srt_tables_ref.empty() ? vs_srt_tables_ref : fs_srt_tables_ref);
+    const std::vector<vulkend::gpu::SrtTable> &effective_vary_srt_ref =
+        (pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->vs_srdt_va)
+            ? effective_vs_srt_ref
+            : ((pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->fs_srdt_va)
+                   ? fs_srt_tables_ref
+                   : (!vs_vary_srt_tables_ref.empty() ? vs_vary_srt_tables_ref : effective_vs_srt_ref));
     const std::vector<vulkend::gpu::SrtTable> &effective_fs_srt =
-        !fs_srt_tables.empty() ? fs_srt_tables : effective_vs_srt;
-    auto hash_srt_dirs = [](const std::vector<vulkend::gpu::SrtTable> &a,
-                            const std::vector<vulkend::gpu::SrtTable> &b,
-                            const std::vector<vulkend::gpu::SrtTable> &c) -> uint64_t {
+        !fs_srt_tables_ref.empty() ? fs_srt_tables_ref : effective_vs_srt_ref;
+    auto hash_srt_dirs = [&](const std::vector<vulkend::gpu::SrtTable> &a,
+                             const std::vector<vulkend::gpu::SrtTable> &b,
+                             const std::vector<vulkend::gpu::SrtTable> &c) -> uint64_t {
         uint64_t h = 14695981039346656037ULL;
         auto mix = [&h](uint64_t v) {
             h ^= v;
             h *= 1099511628211ULL;
         };
-        auto hash_one = [&](const std::vector<vulkend::gpu::SrtTable> &tables) {
+        auto hash_one = [&](const std::vector<vulkend::gpu::SrtTable> &tables, bool include_tex_samp) {
             mix(0x53525431ULL ^ tables.size());
             for (const auto &tbl : tables) {
                 if (tbl.address != 0 && tbl.size_bytes != 0) {
@@ -4357,18 +4376,65 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     mix(buf.stride);
                     mix(buf.address);
                 }
+                if (include_tex_samp) {
+                    mix(0x54455831ULL ^ tbl.textures.size());
+                    for (const auto &td : tbl.textures) {
+                        if (td.plane_va == 0 || td.surface_bytes == 0) continue;
+                        mix((static_cast<uint64_t>(td.table_idx & 0x3Fu) << 40) |
+                            (static_cast<uint64_t>(td.entry_idx & 0xFFFFFFu) << 16) |
+                            (static_cast<uint64_t>(td.bpp & 0xFFu) << 8) |
+                            (static_cast<uint64_t>(td.log2_samples & 7u) << 5) |
+                            (static_cast<uint64_t>(td.tex_dim & 7u) << 2) |
+                            (td.is_attr ? 2ULL : 0ULL) |
+                            (td.is_u_interleaved ? 1ULL : 0ULL));
+                        mix(td.plane_va);
+                        mix((static_cast<uint64_t>(td.height) << 32) | td.width);
+                        mix((static_cast<uint64_t>(td.depth) << 32) | td.array_size);
+                        mix((static_cast<uint64_t>(td.row_stride) << 32) | td.slice_stride);
+                        mix((static_cast<uint64_t>(td.fmt22) << 32) | td.cvt_desc);
+                        mix((static_cast<uint64_t>(td.mip_levels) << 16) | td.extra_mips.size());
+                        for (size_t mi = 0; mi < td.extra_mips.size() && mi < 15u; ++mi) {
+                            const auto &sm = td.extra_mips[mi];
+                            if (sm.plane_va == 0 || sm.surface_bytes == 0) continue;
+                            mix(sm.plane_va ^ (static_cast<uint64_t>(mi + 1u) << 56));
+                            mix((static_cast<uint64_t>(sm.height) << 32) | sm.width);
+                            mix((static_cast<uint64_t>(sm.row_stride) << 32) | sm.slice_stride);
+                            mix((static_cast<uint64_t>(sm.depth) << 1) | (sm.is_u_interleaved ? 1ULL : 0ULL));
+                        }
+                    }
+                    mix(0x534D5031ULL ^ tbl.samplers.size());
+                    for (const auto &sd : tbl.samplers) {
+                        mix((static_cast<uint64_t>(sd.table_idx & 0x3Fu) << 40) |
+                            (static_cast<uint64_t>(sd.entry_idx & 0xFFFFFFu) << 16) |
+                            (static_cast<uint64_t>(sd.wrap_r & 0xFu) << 12) |
+                            (static_cast<uint64_t>(sd.wrap_t & 0xFu) << 8) |
+                            (static_cast<uint64_t>(sd.wrap_s & 0xFu) << 4) |
+                            (sd.min_nearest ? 4ULL : 0ULL) |
+                            (sd.mag_nearest ? 2ULL : 0ULL) |
+                            (sd.normalized ? 1ULL : 0ULL));
+                    }
+                }
             }
         };
-        hash_one(a);
-        hash_one(b);
-        hash_one(c);
+        if (uses_bda_tex_or_attr) {
+            mix((pass->frag_use_bda_tex ? 1ULL : 0ULL) |
+                (pass->vs_use_bda_tex ? 2ULL : 0ULL) |
+                (pass->vs_use_bda_attr ? 4ULL : 0ULL) |
+                ((pass->vs_vary_srdt_va != pass->vs_srdt_va) ? 8ULL : 0ULL));
+            if (pass->frag_use_bda_tex) {
+                hash_one(fs_srt_tables_ref, true);
+            }
+        }
+        hash_one(a, false);
+        hash_one(b, uses_bda_tex_or_attr);
+        hash_one(c, uses_bda_tex_or_attr);
         return h;
     };
 
     const uint64_t cur_bda_gen = vulkend_mem_bda_get_gen(mem_);
     const uint64_t cur_srt_hash =
-        (can_batch_gfx && !uses_bda_tex_or_attr)
-            ? hash_srt_dirs(effective_fs_srt, effective_vs_srt, effective_vary_srt)
+        (can_batch_gfx && !use_gfx_gpu_desc_walk)
+            ? hash_srt_dirs(effective_fs_srt, effective_vs_srt_ref, effective_vary_srt_ref)
             : 0ULL;
     bool reused_gfx_bda = false;
     if (use_gfx_gpu_desc_walk) {
@@ -4383,17 +4449,20 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         batch_.has_uma_bda_writes = true;
         prof_totals_.gpu_desc_walk_dispatches++;
         reused_gfx_bda = true;
-    } else if (can_batch_gfx && !uses_bda_tex_or_attr &&
-        batch_.cached_gfx_bda_valid &&
-        batch_.cached_gfx_bda_as == pass->as_nr &&
-        batch_.cached_gfx_bda_gen == cur_bda_gen &&
-        batch_.cached_gfx_bda_srt_hash == cur_srt_hash &&
-        batch_.cached_gfx_bda_alloc.buffer != VK_NULL_HANDLE) {
-        gfx_bda_radix = batch_.cached_gfx_bda_alloc;
-        static_cast<uint32_t *>(fault_fb_alloc.cpu_ptr)[6] =
-            batch_.cached_gfx_bda_radix_mode ? 1u : 0u;
-        prof_totals_.bda_table_reuse_hits++;
-        reused_gfx_bda = true;
+    } else if (can_batch_gfx) {
+        for (const auto &ce : batch_.cached_gfx_bdas) {
+            if (ce.as_nr == pass->as_nr &&
+                ce.bda_gen == cur_bda_gen &&
+                ce.srt_hash == cur_srt_hash &&
+                ce.has_tex_dir == uses_bda_tex_or_attr &&
+                ce.alloc.buffer != VK_NULL_HANDLE) {
+                gfx_bda_radix = ce.alloc;
+                static_cast<uint32_t *>(fault_fb_alloc.cpu_ptr)[6] = ce.radix_mode ? 1u : 0u;
+                prof_totals_.bda_table_reuse_hits++;
+                reused_gfx_bda = true;
+                break;
+            }
+        }
     }
     if (!reused_gfx_bda) {
         if (!arena_alloc(kGfxBdaTableBytes, 64u, &gfx_bda_radix, stats)) {
@@ -4415,62 +4484,65 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             return false;
         }
         fill_srt_directory(bda_slots + VULKEND_SRT_DIR_OFFSET, effective_fs_srt);
-        fill_srt_directory(bda_slots + VULKEND_VS_SRT_DIR_OFFSET, effective_vs_srt);
-        fill_srt_directory(bda_slots + VULKEND_VARY_SRT_DIR_OFFSET, effective_vary_srt);
-        if (can_batch_gfx && !uses_bda_tex_or_attr) {
-            batch_.cached_gfx_bda_valid = true;
-            batch_.cached_gfx_bda_as = pass->as_nr;
-            batch_.cached_gfx_bda_gen = cur_bda_gen;
-            batch_.cached_gfx_bda_srt_hash = cur_srt_hash;
-            batch_.cached_gfx_bda_radix_mode =
-                (static_cast<uint32_t *>(fault_fb_alloc.cpu_ptr)[6] != 0u);
-            batch_.cached_gfx_bda_alloc = gfx_bda_radix;
-        }
-    }
-    auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr);
-    if (uses_bda_tex_or_attr) {
-        std::memset(bda_slots + VULKEND_TEX_DIR_OFFSET, 0,
-                    (VULKEND_TEX_DIR_SLOTS + VULKEND_SAMP_DIR_SLOTS) * sizeof(vulkend_bda_hash_slot_t));
-        if (pass->frag_use_bda_tex && !fs_srt_tables.empty()) {
-            vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, fs_srt_tables, 0u, false, false);
-            vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, fs_srt_tables);
-        }
-        if (pass->vs_use_bda_tex) {
-            if (!effective_vs_srt.empty()) {
-                vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, effective_vs_srt, 0u, false, false);
-                vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, effective_vs_srt);
+        fill_srt_directory(bda_slots + VULKEND_VS_SRT_DIR_OFFSET, effective_vs_srt_ref);
+        fill_srt_directory(bda_slots + VULKEND_VARY_SRT_DIR_OFFSET, effective_vary_srt_ref);
+        if (uses_bda_tex_or_attr) {
+            std::memset(bda_slots + VULKEND_TEX_DIR_OFFSET, 0,
+                        (VULKEND_TEX_DIR_SLOTS + VULKEND_SAMP_DIR_SLOTS) * sizeof(vulkend_bda_hash_slot_t));
+            if (pass->frag_use_bda_tex && !fs_srt_tables_ref.empty()) {
+                vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, fs_srt_tables_ref, 0u, false, false);
+                vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, fs_srt_tables_ref);
             }
-            if (!effective_vary_srt.empty() && pass->vs_vary_srdt_va != pass->vs_srdt_va) {
-                vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, effective_vary_srt, 0u, false, false);
-                vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, effective_vary_srt);
+            if (pass->vs_use_bda_tex) {
+                if (!effective_vs_srt_ref.empty()) {
+                    vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, effective_vs_srt_ref, 0u, false, false);
+                    vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, effective_vs_srt_ref);
+                }
+                if (!effective_vary_srt_ref.empty() && pass->vs_vary_srdt_va != pass->vs_srdt_va) {
+                    vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, effective_vary_srt_ref, 0u, false, false);
+                    vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, effective_vary_srt_ref);
+                }
             }
-        }
-        if (pass->vs_use_bda_attr) {
-            if (env_.exec_debug >= 3) {
-                const auto *vf = static_cast<const float *>(vs_fau_alloc.cpu_ptr);
-                std::fprintf(stderr, "[vulkend_attr] vs_fau[0..5]=(%.3f,%.3f,%.3f,%.3f,%.3f,%.3f) fau6=0x%x meta=(%.5f,%.5f)\n",
-                             vf[0], vf[1], vf[2], vf[3], vf[4], vf[5],
-                             static_cast<const uint32_t *>(vs_fau_alloc.cpu_ptr)[6],
-                             vf[2u * VULKEND_MAX_STAGE_FAU_WORDS + 0u], vf[2u * VULKEND_MAX_STAGE_FAU_WORDS + 1u]);
-                for (const auto &t : effective_vs_srt) {
-                    for (const auto &td : t.textures) {
-                        if (td.is_attr) {
-                            float v0[4] = {};
-                            (void)vulkend_mem_read(mem_, pass->as_nr, td.plane_va, v0, 16u, VULKEND_ACCESS_READ);
-                            std::fprintf(stderr, "[vulkend_attr] tbl=%u idx=%u va=0x%llx bytes=%llu stride=%u bpp=%u fmt22=0x%x v0=(%.3f,%.3f,%.3f,%.3f)\n",
-                                         td.table_idx, td.entry_idx, (unsigned long long)td.plane_va,
-                                         (unsigned long long)td.surface_bytes, td.row_stride, td.bpp, td.fmt22,
-                                         v0[0], v0[1], v0[2], v0[3]);
+            if (pass->vs_use_bda_attr) {
+                if (env_.exec_debug >= 3) {
+                    const auto *vf = static_cast<const float *>(vs_fau_alloc.cpu_ptr);
+                    std::fprintf(stderr, "[vulkend_attr] vs_fau[0..5]=(%.3f,%.3f,%.3f,%.3f,%.3f,%.3f) fau6=0x%x meta=(%.5f,%.5f)\n",
+                                 vf[0], vf[1], vf[2], vf[3], vf[4], vf[5],
+                                 static_cast<const uint32_t *>(vs_fau_alloc.cpu_ptr)[6],
+                                 vf[2u * VULKEND_MAX_STAGE_FAU_WORDS + 0u], vf[2u * VULKEND_MAX_STAGE_FAU_WORDS + 1u]);
+                    for (const auto &t : effective_vs_srt_ref) {
+                        for (const auto &td : t.textures) {
+                            if (td.is_attr) {
+                                float v0[4] = {};
+                                (void)vulkend_mem_read(mem_, pass->as_nr, td.plane_va, v0, 16u, VULKEND_ACCESS_READ);
+                                std::fprintf(stderr, "[vulkend_attr] tbl=%u idx=%u va=0x%llx bytes=%llu stride=%u bpp=%u fmt22=0x%x v0=(%.3f,%.3f,%.3f,%.3f)\n",
+                                             td.table_idx, td.entry_idx, (unsigned long long)td.plane_va,
+                                             (unsigned long long)td.surface_bytes, td.row_stride, td.bpp, td.fmt22,
+                                             v0[0], v0[1], v0[2], v0[3]);
+                            }
                         }
                     }
                 }
+                if (!effective_vs_srt_ref.empty()) {
+                    vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, effective_vs_srt_ref, 0x40000000u, false, true);
+                }
+                if (!effective_vary_srt_ref.empty()) {
+                    vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, effective_vary_srt_ref, 0x80000000u, false, true);
+                }
             }
-            if (!effective_vs_srt.empty()) {
-                vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, effective_vs_srt, 0x40000000u, false, true);
+        }
+        if (can_batch_gfx) {
+            if (batch_.cached_gfx_bdas.size() >= AsyncBatchState::kMaxCachedGfxBdaTables) {
+                batch_.cached_gfx_bdas.erase(batch_.cached_gfx_bdas.begin());
             }
-            if (!effective_vary_srt.empty()) {
-                vulkend::gpu::fill_tex_directory_ns(bda_slots + VULKEND_TEX_DIR_OFFSET, effective_vary_srt, 0x80000000u, false, true);
-            }
+            AsyncBatchState::CachedGfxBdaTable ce{};
+            ce.as_nr = pass->as_nr;
+            ce.bda_gen = cur_bda_gen;
+            ce.srt_hash = cur_srt_hash;
+            ce.has_tex_dir = uses_bda_tex_or_attr;
+            ce.radix_mode = (static_cast<uint32_t *>(fault_fb_alloc.cpu_ptr)[6] != 0u);
+            ce.alloc = gfx_bda_radix;
+            batch_.cached_gfx_bdas.push_back(ce);
         }
     }
 
@@ -4573,9 +4645,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     VkDescriptorBufferInfo s0_bufs[5] = {
         {vs_fau_alloc.buffer, vs_fau_alloc.offset, vs_fau_bytes},
         {fs_fau_alloc.buffer, fs_fau_alloc.offset, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t)},
-        {fault_fb_alloc.buffer, fault_fb_alloc.offset, 64u},
-        {gfx_bda_radix.buffer, gfx_bda_radix.offset, kGfxBdaTableBytes},
-        {fault_fb_alloc.buffer, fault_fb_alloc.offset, 64u},
+        {fault_fb_alloc.buffer, fault_fb_alloc.offset, kFaultFeedbackHeaderBytes},
+        {gfx_bda_radix.buffer, gfx_bda_radix.offset, use_gfx_gpu_desc_walk ? 64u : kGfxBdaTableBytes},
+        {fault_fb_alloc.buffer, fault_fb_alloc.offset, kFaultFeedbackHeaderBytes},
     };
     VkWriteDescriptorSet s0_writes[5] = {};
     for (uint32_t i = 0; i < 5u; ++i) {

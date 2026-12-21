@@ -524,6 +524,7 @@ struct ResidentSurfaceEntry {
     /* Phase 6D: O(1) BO-generation & mprotect write-watch dirty tracking */
     uint64_t bo_gen = 0;
     bool bo_no_mmap = false;
+    uint64_t uma_write_epoch = 0;
     void *watch_host_ptr = nullptr;
     size_t watch_len = 0;
     uint64_t watch_gen = 0;
@@ -581,6 +582,7 @@ struct HostBufferCacheEntry {
     bool in_use_by_batch = false;
     uint64_t bo_gen = 0;
     bool bo_no_mmap = false;
+    uint64_t uma_write_epoch = 0;
     void *watch_host_ptr = nullptr;
     size_t watch_len = 0;
     uint64_t watch_gen = 0;
@@ -677,6 +679,7 @@ struct VulkendProfTotals {
     uint64_t gpu_desc_walk_dispatches = 0;
     uint64_t reused_img_barriers = 0;
     uint64_t same_layout_att_barriers = 0;
+    uint64_t bda_faults = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -769,6 +772,9 @@ struct SamplerCacheKeyHash {
     }
 };
 
+/** Size in bytes of FaultFeedbackHeader (20 uint32_t words including vary_srdt_va). */
+static constexpr size_t kFaultFeedbackHeaderBytes = 80u;
+
 /** Phase 6F: Per-in-flight-frame command & descriptor ring slot (N = 3). */
 static constexpr uint32_t kMaxInFlightFrames = 3u;
 
@@ -839,12 +845,16 @@ struct AsyncBatchState {
     std::unordered_set<uint64_t> scanned_indirect_roots;
     vulkend_fault_cb_t last_fault_cb = nullptr;
     void *last_fault_user = nullptr;
-    bool cached_gfx_bda_valid = false;
-    uint32_t cached_gfx_bda_as = 0;
-    uint64_t cached_gfx_bda_gen = 0;
-    uint64_t cached_gfx_bda_srt_hash = 0;
-    bool cached_gfx_bda_radix_mode = false;
-    ArenaAllocation cached_gfx_bda_alloc{};
+    struct CachedGfxBdaTable {
+        uint32_t as_nr = 0;
+        uint64_t bda_gen = 0;
+        uint64_t srt_hash = 0;
+        bool has_tex_dir = false;
+        bool radix_mode = false;
+        ArenaAllocation alloc{};
+    };
+    static constexpr size_t kMaxCachedGfxBdaTables = 8u;
+    std::vector<CachedGfxBdaTable> cached_gfx_bdas;
 };
 
 /** Key for reusable transient (guest_va == 0) RT/DS attachments. */
@@ -1245,6 +1255,7 @@ private:
     size_t host_buf_cache_bytes_ = 0;
     uint64_t cache_lru_clock_ = 1;
     uint64_t batch_seq_ = 1;
+    uint64_t uma_write_epoch_ = 1;
     struct ImportedPhysSlab {
         uintptr_t host_base = 0;
         size_t size_bytes = 0;

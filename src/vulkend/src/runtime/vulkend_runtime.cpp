@@ -119,6 +119,8 @@ struct FaultFeedbackHeader {
     uint32_t vary_srdt_va_hi;  /* [17] IDVS varying guest SRDT VA high 32 */
     uint32_t reserved[2];      /* [18..19] */
 };
+static_assert(sizeof(FaultFeedbackHeader) == vulkend::rt::kFaultFeedbackHeaderBytes,
+              "FaultFeedbackHeader size must match kFaultFeedbackHeaderBytes");
 
 static void write_lockstep_repro_bundle(
     uint64_t code_hash,
@@ -1933,6 +1935,7 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"gpu_desc_walk\":" << prof_totals_.gpu_desc_walk_dispatches
         << ",\"reused_img_barriers\":" << prof_totals_.reused_img_barriers
         << ",\"same_layout_att_barriers\":" << prof_totals_.same_layout_att_barriers
+        << ",\"bda_faults\":" << prof_totals_.bda_faults
         << "}}\n";
     ofs << "]}\n";
     ofs.close();
@@ -1968,7 +1971,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
-                     "reused_img_bar=%llu same_layout_bar=%llu\n",
+                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2060,7 +2063,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.uma_cpu_sync_waits),
                      static_cast<unsigned long long>(prof_totals_.gpu_desc_walk_dispatches),
                      static_cast<unsigned long long>(prof_totals_.reused_img_barriers),
-                     static_cast<unsigned long long>(prof_totals_.same_layout_att_barriers));
+                     static_cast<unsigned long long>(prof_totals_.same_layout_att_barriers),
+                     static_cast<unsigned long long>(prof_totals_.bda_faults));
         std::fflush(stderr);
     }
 }
@@ -2617,6 +2621,8 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
     for (const auto &fc : slot.fault_checks) {
         const auto *ff = static_cast<const FaultFeedbackHeader *>(fc.fault_alloc.cpu_ptr);
         if (ff && ff->fault_count > 0u) {
+            const bool first_bda_fault = (prof_totals_.bda_faults == 0u);
+            prof_totals_.bda_faults += ff->fault_count;
             const uint64_t fva = static_cast<uint64_t>(ff->fault_va_lo) |
                                  (static_cast<uint64_t>(ff->fault_va_hi) << 32);
             const vulkend_fault_kind_t fkind =
@@ -2631,6 +2637,15 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
             std::snprintf(fmsg, sizeof(fmsg),
                           "Shader indirect BDA fault via Fault Feedback SSBO (pc=0x%x count=%u)",
                           ff->fault_pc, ff->fault_count);
+            if (env_.vulkend_debug || env_.strict_emu || (env_.profile_level >= 2 && first_bda_fault)) {
+                vulkend_page_info_t fpi{};
+                const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
+                std::fprintf(stderr,
+                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=async_slot as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x\n",
+                             fc.as_nr, ff->fault_count, static_cast<unsigned long long>(fva),
+                             ff->fault_pc, static_cast<int>(faccess), ff->fault_type,
+                             f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u);
+            }
             vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
                                       faccess, fc.as_nr, 3, fva, 0, 0, fmsg);
             ok = false;
@@ -2723,7 +2738,6 @@ bool VulkanRuntime::ensure_batch_open_locked() {
         }
     }
     batch_.cmd = slot.cmd;
-    batch_.has_uma_bda_writes = false;
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2988,7 +3002,10 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     batch_.kick_count = 0;
     batch_.gfx_pass_count = 0;
     batch_.has_uma_bda_writes = false;
-    batch_.cached_gfx_bda_valid = false;
+    batch_.cached_gfx_bdas.clear();
+    if (batch_uma_writes || !batch_.ssbos.empty()) {
+        ++uma_write_epoch_;
+    }
 
     auto pending_ssbos = std::move(batch_.ssbos);
     auto pending_bda_snaps = std::move(batch_.bda_snaps);
@@ -3155,6 +3172,8 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     for (const auto &fc : pending_faults) {
         const auto *ff = static_cast<const FaultFeedbackHeader *>(fc.fault_alloc.cpu_ptr);
         if (ff->fault_count > 0) {
+            const bool first_bda_fault = (prof_totals_.bda_faults == 0u);
+            prof_totals_.bda_faults += ff->fault_count;
             uint64_t fva = static_cast<uint64_t>(ff->fault_va_lo) |
                            (static_cast<uint64_t>(ff->fault_va_hi) << 32);
             vulkend_fault_kind_t fkind = (ff->fault_type == VULKEND_FAULT_MMU_PERMISSION)
@@ -3167,7 +3186,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             vulkend_fault_access_t faccess = (ff->fault_access == VULKEND_FAULT_ACCESS_READ)
                                                  ? VULKEND_FAULT_ACCESS_READ
                                                  : VULKEND_FAULT_ACCESS_WRITE;
-            if (env_.vulkend_debug || env_.strict_emu) {
+            if (env_.vulkend_debug || env_.strict_emu || (env_.profile_level >= 2 && first_bda_fault)) {
                 vulkend_page_info_t fpi{};
                 const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
                 std::fprintf(stderr,
@@ -5873,7 +5892,30 @@ int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
     }
     HostDrmPassthroughGuard drm_guard;
     const uint64_t ts_fva0 = tracing_enabled() ? trace_now_us() : 0ULL;
-    bool ok = flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true);
+    std::vector<ResidentSurfaceKey> overlap_keys;
+    if (size_bytes > 0) {
+        const uint64_t end = (guest_va <= UINT64_MAX - static_cast<uint64_t>(size_bytes))
+                                 ? (guest_va + static_cast<uint64_t>(size_bytes))
+                                 : UINT64_MAX;
+        for (const auto &kv : resident_surfaces_) {
+            const ResidentSurfaceEntry &e = kv.second;
+            if (!e.dirty_on_gpu) continue;
+            if (as_nr != UINT32_MAX && e.key.as_nr != as_nr) continue;
+            const uint64_t s0 = e.key.guest_va;
+            const size_t sb = calc_resident_surface_bytes(e);
+            const uint64_t s1 = (s0 <= UINT64_MAX - static_cast<uint64_t>(sb))
+                                    ? (s0 + static_cast<uint64_t>(sb))
+                                    : UINT64_MAX;
+            if (guest_va < s1 && end > s0) {
+                overlap_keys.push_back(kv.first);
+            }
+        }
+    }
+    const bool need_surface_flush = (size_bytes == 0) || !overlap_keys.empty();
+    bool ok = flush_batch_locked(stats,
+                                 /*flush_surfaces=*/need_surface_flush,
+                                 /*wait_gpu=*/true,
+                                 (size_bytes > 0 && need_surface_flush) ? &overlap_keys : nullptr);
     if (max_inflight_ > 1u) {
         if (!wait_all_slots_locked(stats)) ok = false;
     }
@@ -6082,9 +6124,10 @@ bool VulkanRuntime::acquire_cached_host_buffer_locked(uint32_t as_nr,
     bool cur_no_mmap = false;
     const bool has_bo_gen = env_.bo_gen_tracking &&
                             vulkend_mem_lookup_bo_gen(mem_, as_nr, guest_va, size_bytes, &cur_bo_gen, &cur_no_mmap);
-    if (it != host_buf_cache_.end()) {
+    if (it != host_buf_cache_.end() && !has_pending_uma_writes_locked()) {
         HostBufferCacheEntry &e = it->second;
-        if (has_bo_gen && cur_bo_gen != 0u && e.bo_gen == cur_bo_gen && (cur_no_mmap || e.bo_no_mmap)) {
+        if (e.uma_write_epoch == uma_write_epoch_ &&
+            has_bo_gen && cur_bo_gen != 0u && e.bo_gen == cur_bo_gen && (cur_no_mmap || e.bo_no_mmap)) {
             e.lru_tick = ++cache_lru_clock_;
             if (batch_.cmd != VK_NULL_HANDLE) e.in_use_by_batch = true;
             *out_buf = e.buffer;
@@ -6094,7 +6137,8 @@ bool VulkanRuntime::acquire_cached_host_buffer_locked(uint32_t as_nr,
             prof_totals_.bo_gen_hits++;
             return true;
         }
-        if (env_.write_watch && e.watch_host_ptr != nullptr &&
+        if (e.uma_write_epoch == uma_write_epoch_ &&
+            env_.write_watch && e.watch_host_ptr != nullptr &&
             write_watch_.is_clean(e.watch_host_ptr, e.watch_len, e.watch_gen)) {
             e.lru_tick = ++cache_lru_clock_;
             if (batch_.cmd != VK_NULL_HANDLE) e.in_use_by_batch = true;
@@ -6128,6 +6172,7 @@ bool VulkanRuntime::acquire_cached_host_buffer_locked(uint32_t as_nr,
         HostBufferCacheEntry &e = it->second;
         if (e.content_hash == h) {
             e.lru_tick = ++cache_lru_clock_;
+            e.uma_write_epoch = uma_write_epoch_;
             if (has_bo_gen) { e.bo_gen = cur_bo_gen; e.bo_no_mmap = cur_no_mmap; }
             if (has_host_range) {
                 uint64_t wgen = 0u;
@@ -6149,6 +6194,7 @@ bool VulkanRuntime::acquire_cached_host_buffer_locked(uint32_t as_nr,
         }
         std::memcpy(e.mapped, host_buf_scratch_.data(), size_bytes);
         e.content_hash = h;
+        e.uma_write_epoch = uma_write_epoch_;
         if (has_bo_gen) { e.bo_gen = cur_bo_gen; e.bo_no_mmap = cur_no_mmap; }
         if (has_host_range) {
             uint64_t wgen = 0u;
@@ -6238,6 +6284,7 @@ bool VulkanRuntime::acquire_cached_host_buffer_locked(uint32_t as_nr,
     entry.mem = mem;
     entry.mapped = mapped;
     entry.content_hash = h;
+    entry.uma_write_epoch = uma_write_epoch_;
     if (has_bo_gen) { entry.bo_gen = cur_bo_gen; entry.bo_no_mmap = cur_no_mmap; }
     if (has_host_range) {
         uint64_t wgen = 0u;
