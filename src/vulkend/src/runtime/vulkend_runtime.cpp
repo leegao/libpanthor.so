@@ -1705,8 +1705,10 @@ void VulkanRuntime::init_env_config() {
     env_.max_inflight = static_cast<uint32_t>(inflight);
     /* Default ON (host-verified on AMD RADV and Lavapipe); kill-switch via VULKEND_WSI_ZEROCOPY=0. */
     env_.wsi_zerocopy = env_bool("VULKEND_WSI_ZEROCOPY", true);
-    int flush_n = env_int("VULKEND_TRACE_FLUSH_EVERY_N", 16);
-    if (flush_n < 1) flush_n = 1;
+    /* Default 0 flushes once on shutdown/summary to avoid O(N^2) mid-run JSON rewrites;
+     * set VULKEND_TRACE_FLUSH_EVERY_N > 0 explicitly for crash-resilient periodic flushes. */
+    int flush_n = env_int("VULKEND_TRACE_FLUSH_EVERY_N", 0);
+    if (flush_n < 0) flush_n = 0;
     env_.trace_flush_every_n = static_cast<uint32_t>(flush_n);
     int max_ev = env_int("VULKEND_TRACE_MAX_EVENTS", 200000);
     if (max_ev < 1024) max_ev = 1024;
@@ -1906,8 +1908,12 @@ void VulkanRuntime::record_trace_counter_locked(
 
 void VulkanRuntime::write_trace_json_if_enabled() const {
     if (env_.trace_json_path.empty()) return;
-    std::lock_guard<std::mutex> tlk(trace_mu_);
-    if (trace_events_.empty()) return;
+    std::vector<TraceEvent> snapshot;
+    {
+        std::lock_guard<std::mutex> tlk(trace_mu_);
+        if (trace_events_.empty()) return;
+        snapshot = trace_events_;
+    }
     const std::string tmp_path = env_.trace_json_path + ".tmp";
     std::ofstream ofs(tmp_path, std::ios::trunc);
     if (!ofs.is_open()) return;
@@ -1937,8 +1943,8 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"args\":{\"name\":\"Counters\"}},\n";
     ofs << "  {\"name\":\"thread_sort_index\",\"ph\":\"M\",\"pid\":1,\"tid\":" << kTraceTidCounters
         << ",\"args\":{\"sort_index\":20}},\n";
-    for (size_t i = 0; i < trace_events_.size(); ++i) {
-        const auto &e = trace_events_[i];
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+        const auto &e = snapshot[i];
         ofs << "  {\"name\":\"" << e.name << "\",\"cat\":\"" << e.cat
             << "\",\"ph\":\"" << e.ph << "\",\"pid\":1,\"tid\":" << e.tid
             << ",\"ts\":" << e.ts_us;
@@ -1961,7 +1967,7 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
     }
     ofs << "  {\"name\":\"vulkend_summary\",\"cat\":\"vulkend\",\"ph\":\"i\",\"pid\":1,\"tid\":"
         << kTraceTidCpu << ",\"ts\":"
-        << (trace_events_.empty() ? 0ULL : trace_events_.back().ts_us)
+        << (snapshot.empty() ? 0ULL : snapshot.back().ts_us)
         << ",\"args\":{"
         << "\"batches\":" << prof_totals_.batches
         << ",\"async_submits\":" << prof_totals_.async_submits
@@ -3643,7 +3649,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                 record_trace_counter_locked("dirty_surfaces", rel_ts + dur, "count",
                                             count_dirty_surfaces_locked());
             }
-            if (!env_.trace_json_path.empty() &&
+            if (!env_.trace_json_path.empty() && env_.trace_flush_every_n > 0u &&
                 ++trace_batches_since_flush_ >= env_.trace_flush_every_n) {
                 trace_batches_since_flush_ = 0;
                 write_trace_json_if_enabled();
@@ -3674,7 +3680,8 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                                   "gfx_passes", batch_gfx,
                                   "surfs", static_cast<uint64_t>(pending_surface_wbs.size()),
                                   "uma_writes", batch_uma_writes ? 1ULL : 0ULL);
-        if (++trace_batches_since_flush_ >= env_.trace_flush_every_n) {
+        if (env_.trace_flush_every_n > 0u &&
+            ++trace_batches_since_flush_ >= env_.trace_flush_every_n) {
             trace_batches_since_flush_ = 0;
             write_trace_json_if_enabled();
         }

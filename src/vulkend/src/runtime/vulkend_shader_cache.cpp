@@ -15,7 +15,7 @@
 namespace {
 
 constexpr uint32_t kSpvDiskMagic = 0x53505643u; /* "SPVC" */
-constexpr uint32_t kSpvDiskAbiVersion = 3u;
+constexpr uint32_t kSpvDiskAbiVersion = 4u;
 
 struct DiskSpvHeader {
     uint32_t magic;

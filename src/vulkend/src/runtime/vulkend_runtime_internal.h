@@ -727,7 +727,7 @@ struct VulkendEnvConfig {
     size_t resident_budget_bytes = 512u * 1024u * 1024u;
     uint32_t max_inflight = 6u;
     bool wsi_zerocopy = true;
-    uint32_t trace_flush_every_n = 16u;
+    uint32_t trace_flush_every_n = 0u;
     uint32_t trace_max_events = 200000u;
     bool demand_d2h = false;
     bool async_sync = true;
