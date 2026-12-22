@@ -384,7 +384,18 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 			const char *e = getenv("VULKEND_COALESCE_CSG_FLUSH");
 			s_coalesce_csg_flush = (e && e[0] == '0') ? 0 : 1;
 		}
+		static int s_defer_csg_flush = -1;
+		if (s_defer_csg_flush < 0) {
+			const char *dd = getenv("VULKEND_DEMAND_D2H");
+			const char *as = getenv("VULKEND_ASYNC_SYNC");
+			const char *df = getenv("PANTHOR_DEFER_CSG_FLUSH");
+			const bool demand_on = (dd && dd[0] == '1');
+			const bool async_on = !(as && as[0] == '0');
+			const bool defer_on = !(df && df[0] == '0');
+			s_defer_csg_flush = (demand_on && async_on && defer_on) ? 1 : 0;
+		}
 		const bool coalesce_csg_flush = (s_coalesce_csg_flush != 0);
+		const bool defer_csg_flush = (s_defer_csg_flush != 0);
 		bool csg_had_work = false;
 		bool csg_had_gpu_ops = false;
 		uint32_t last_gpu_slot = 0;
@@ -544,7 +555,7 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				break;
 		}
 
-		if (coalesce_csg_flush && csg_had_gpu_ops) {
+		if (coalesce_csg_flush && csg_had_gpu_ops && !defer_csg_flush) {
 			/* Flush all coalesced CS slots in this CSG pass as a single host VkCommandBuffer
 			 * before raising CSG_SYNC_UPDATE IRQ to panthor_sched. */
 			struct csffw_emu_state *flush_emu = &vgpu->cs_emu[g][last_gpu_slot];

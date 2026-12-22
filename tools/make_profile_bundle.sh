@@ -145,16 +145,42 @@ fi
 
 if [[ "$DO_PERF" -eq 1 ]]; then
     if command -v perf >/dev/null 2>&1; then
-        for mode in vk dx11; do
-            echo "[bundle] Running perf record -g on panvk --cube $mode (${BENCH_SEC}s, no trace)..."
-            PERF_DATA="$BUNDLE_DIR/panvk_${mode}.perf.data"
-            env "${COMMON_ENV[@]}" timeout --kill-after=3 "$PROF_TIMEOUT"                 perf record -F 999 -g --call-graph dwarf -o "$PERF_DATA" --                 ./tools/run_dxvk_app.sh "$APP_EXE" --cube "$mode" --bench "$BENCH_SEC" --autoclose 1                 > "$BUNDLE_DIR/panvk_${mode}_perf.log" 2>&1 || true
-            if [[ -f "$PERF_DATA" ]]; then
-                perf report -i "$PERF_DATA" --stdio --no-children --percent-limit 0.5 --sort overhead,dso,symbol                     > "$BUNDLE_DIR/panvk_${mode}_perf_top.txt" 2>&1 || true
-                perf report -i "$PERF_DATA" --stdio --percent-limit 1.0 --sort overhead,dso,symbol                     | head -n 120 > "$BUNDLE_DIR/panvk_${mode}_perf_children.txt" 2>&1 || true
+        PARANOID="$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 0)"
+        if [[ "$(id -u)" -ne 0 && "$PARANOID" -gt 2 ]]; then
+            MSG="[bundle] Warning: /proc/sys/kernel/perf_event_paranoid=$PARANOID blocks unprivileged perf_event_open (Debian default=4). Run 'sudo sysctl -w kernel.perf_event_paranoid=1' once and re-run with --perf."
+            echo "$MSG" >&2
+            for mode in vk dx11; do
+                printf '%s\n' "$MSG" > "$BUNDLE_DIR/panvk_${mode}_perf_top.txt"
+                printf '%s\n' "$MSG" > "$BUNDLE_DIR/panvk_${mode}_perf_children.txt"
+            done
+        else
+            for mode in vk dx11; do
+                echo "[bundle] Running perf record -g on panvk --cube $mode (${BENCH_SEC}s, no trace)..."
+                PERF_DATA="$BUNDLE_DIR/panvk_${mode}.perf.data"
+                env "${COMMON_ENV[@]}" timeout --kill-after=3 "$PROF_TIMEOUT" \
+                    perf record --no-buildid-mmap -F 999 -g --call-graph dwarf -o "$PERF_DATA" -- \
+                    ./tools/run_dxvk_app.sh "$APP_EXE" --cube "$mode" --bench "$BENCH_SEC" --autoclose 1 \
+                    > "$BUNDLE_DIR/panvk_${mode}_perf.log" 2>&1 || true
+                if [[ ! -s "$PERF_DATA" ]]; then
+                    echo "[bundle] Hardware PMU produced empty perf.data; retrying with -e task-clock:u..." >&2
+                    rm -f "$PERF_DATA"
+                    env "${COMMON_ENV[@]}" timeout --kill-after=3 "$PROF_TIMEOUT" \
+                        perf record --no-buildid-mmap -e task-clock:u -F 999 -g --call-graph dwarf -o "$PERF_DATA" -- \
+                        ./tools/run_dxvk_app.sh "$APP_EXE" --cube "$mode" --bench "$BENCH_SEC" --autoclose 1 \
+                        >> "$BUNDLE_DIR/panvk_${mode}_perf.log" 2>&1 || true
+                fi
+                if [[ -s "$PERF_DATA" ]]; then
+                    perf report -i "$PERF_DATA" --stdio --no-children --percent-limit 0.5 --sort overhead,dso,symbol \
+                        > "$BUNDLE_DIR/panvk_${mode}_perf_top.txt" 2>&1 || true
+                    perf report -i "$PERF_DATA" --stdio --percent-limit 1.0 --sort overhead,dso,symbol \
+                        | head -n 120 > "$BUNDLE_DIR/panvk_${mode}_perf_children.txt" 2>&1 || true
+                else
+                    echo "[bundle] Warning: perf.data is empty for --cube $mode (see panvk_${mode}_perf.log)." >&2
+                    cp "$BUNDLE_DIR/panvk_${mode}_perf.log" "$BUNDLE_DIR/panvk_${mode}_perf_top.txt" 2>/dev/null || true
+                fi
                 rm -f "$PERF_DATA"
-            fi
-        done
+            done
+        fi
     else
         echo "[bundle] Warning: --perf requested but 'perf' not found in PATH." >&2
     fi

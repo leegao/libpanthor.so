@@ -173,6 +173,22 @@ static void panthor_syncobj_tl_record(uint32_t handle, uint64_t guest_point, uin
 	pthread_mutex_unlock(&g_syncobj_tl_lock);
 }
 
+/** Replaces any unresolved UINT64_MAX sentinel for (handle, guest_point) with resolved_val. */
+static void panthor_syncobj_tl_resolve(uint32_t handle, uint64_t guest_point, uint64_t resolved_val)
+{
+	if (handle == 0 || resolved_val == 0 || resolved_val == UINT64_MAX)
+		return;
+	pthread_mutex_lock(&g_syncobj_tl_lock);
+	for (int i = 0; i < PANTHOR_SYNCOBJ_TL_SLOTS; i++) {
+		if (g_syncobj_tl[i].handle == handle &&
+		    (guest_point == 0 || g_syncobj_tl[i].guest_point <= guest_point) &&
+		    g_syncobj_tl[i].host_tl_val == UINT64_MAX) {
+			g_syncobj_tl[i].host_tl_val = resolved_val;
+		}
+	}
+	pthread_mutex_unlock(&g_syncobj_tl_lock);
+}
+
 static void panthor_syncobj_tl_clear(uint32_t handle)
 {
 	if (handle == 0)
@@ -274,8 +290,21 @@ static int panthor_syncobj_wait_host_timeline(const u32 *handles, const u64 *poi
 		}
 		target_host_val = (min_hv == UINT64_MAX) ? 0ULL : min_hv;
 	}
-	if (target_host_val == UINT64_MAX && nterp_csf_bridge_get_submitted_timeline_value) {
-		target_host_val = nterp_csf_bridge_get_submitted_timeline_value();
+	if (target_host_val == UINT64_MAX) {
+		uint64_t resolved_val = 0;
+		if (nterp_csf_bridge_submit_async_timeline_fence &&
+		    nterp_csf_bridge_submit_async_timeline_fence(&resolved_val) == 0) {
+			target_host_val = resolved_val;
+		} else if (nterp_csf_bridge_get_submitted_timeline_value) {
+			target_host_val = nterp_csf_bridge_get_submitted_timeline_value();
+		} else {
+			target_host_val = 0;
+		}
+		if (target_host_val > 0 && target_host_val != UINT64_MAX) {
+			for (u32 i = 0; i < count; i++) {
+				panthor_syncobj_tl_resolve(handles[i], points ? points[i] : 0ULL, target_host_val);
+			}
+		}
 	}
 	if (out_target_tl) *out_target_tl = target_host_val;
 	if (target_host_val == 0)
@@ -1475,6 +1504,13 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		ret = ukshim_syncobj_handle_to_fd(filp, sh->handle, sh->flags, &sh->fd);
 		pthread_mutex_unlock(&g_emu.lock);
 		if (ret < 0) { errno = -ret; return -1; }
+		if (panthor_syncobj_tl_lookup(sh->handle, 0ULL) == UINT64_MAX &&
+		    nterp_csf_bridge_submit_async_timeline_fence) {
+			uint64_t flushed_val = 0;
+			if (nterp_csf_bridge_submit_async_timeline_fence(&flushed_val) == 0 && flushed_val > 0) {
+				panthor_syncobj_tl_resolve(sh->handle, 0ULL, flushed_val);
+			}
+		}
 		return 0;
 	}
 	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)) {

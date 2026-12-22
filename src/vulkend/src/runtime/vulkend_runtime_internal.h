@@ -552,6 +552,11 @@ struct ResidentSurfaceEntry {
     bool dmabuf_exportable = false;
     uint64_t dmabuf_modifier = 0;
     uint32_t dmabuf_stride = 0;
+    /* v143 P3.2: Direct linear VkImage aliasing guest UMA slab memory (mem is non-owning VK_NULL_HANDLE). */
+    bool uma_aliased = false;
+    /* v143 P4.1: Exact last-producer stage/access masks for tightened attachment barriers. */
+    VkPipelineStageFlags last_stage_mask = 0;
+    VkAccessFlags last_access_mask = 0;
 };
 
 /** Deferred guest-RAM writeback scheduled when flushing dirty resident surfaces. */
@@ -715,6 +720,10 @@ struct VulkendProfTotals {
     uint64_t flush_present = 0;
     uint64_t flush_arena_full = 0;
     uint64_t flush_external = 0;
+    /* v143 P3.2 & P4.1 counters */
+    uint64_t comp_g2g_uma_alias_hits = 0;
+    uint64_t linear_uma_rt_creates = 0;
+    uint64_t tightened_att_barriers = 0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
     double gpu_pass_ms[4] = {};
     uint64_t gpu_pass_count[4] = {};
@@ -788,6 +797,7 @@ struct VulkendEnvConfig {
     bool gpl_fast_link = true;
     bool shader_object_enabled = false;
     bool comp_g2g_bda = true;
+    bool linear_uma_rt = true;
     bool async_uma_writes = true;
     bool write_watch_uma = true;
     WriteWatchMode write_watch_mode = WriteWatchMode::kMprotect;
@@ -1218,12 +1228,22 @@ private:
                                 VkDeviceSize *out_offset,
                                 bool require_coherent = false,
                                 const char **out_fail_step = nullptr,
-                                VkResult *out_fail_rc = nullptr) const;
+                                VkResult *out_fail_rc = nullptr,
+                                uint32_t *out_mem_type = nullptr,
+                                VkDeviceSize *out_mem_size = nullptr) const;
     bool try_import_dmabuf_buffer(int dmabuf_fd, size_t size,
                                   VkBuffer *out_buf, VkDeviceMemory *out_mem,
                                   bool require_coherent = false,
                                   const char **out_fail_step = nullptr,
-                                  VkResult *out_fail_rc = nullptr) const;
+                                  VkResult *out_fail_rc = nullptr,
+                                  uint32_t *out_mem_type = nullptr,
+                                  VkDeviceSize *out_mem_size = nullptr,
+                                  bool *out_dedicated = nullptr) const;
+    /** Resolves a host pointer range to its backing non-dedicated ImportedPhysSlab VkDeviceMemory. */
+    bool resolve_uma_slab_memory(const void *host_ptr, size_t size_bytes,
+                                 VkDeviceMemory *out_mem, VkDeviceSize *out_mem_offset,
+                                 VkDeviceSize *out_mem_size, uint32_t *out_mem_type,
+                                 bool *out_via_udmabuf) const;
     bool resolve_uma_bda(const void *host_ptr, uint64_t *out_bda) const;
     bool resolve_uma_buffer(const void *host_ptr, size_t size_bytes,
                             VkBuffer *out_buf, VkDeviceSize *out_offset,
@@ -1332,6 +1352,7 @@ private:
     bool has_ext_mem_host_ = false;
     bool has_ext_mem_fd_ = false;
     bool has_ext_mem_dmabuf_ = false;
+    bool has_ext_img_drm_mod_ = false;
     bool has_ext_sem_fd_ = false;
     bool has_gpl_ = false;
     bool has_shader_object_ = false;
@@ -1420,6 +1441,9 @@ private:
         uint64_t bda_base = 0;
         bool via_udmabuf = false;
         bool coherent = true;
+        uint32_t mem_type_index = UINT32_MAX;
+        VkDeviceSize mem_size_bytes = 0;
+        bool dedicated_buffer = false;
     };
     struct SrdtCacheKey {
         uint32_t as_nr = 0;

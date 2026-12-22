@@ -525,6 +525,7 @@ bool VulkanRuntime::create_device() {
     bool ext_mem_host = false;
     bool ext_mem_fd = false;
     bool ext_mem_dmabuf = false;
+    bool ext_img_drm_mod = false;
     bool ext_depth_clip_enable = false;
     bool ext_depth_range_unrestricted = false;
     bool ext_non_seamless_cube_map = false;
@@ -559,6 +560,8 @@ bool VulkanRuntime::create_device() {
                         ext_mem_fd = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) {
                         ext_mem_dmabuf = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) {
+                        ext_img_drm_mod = true;
                     } else if (std::strcmp(e.extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0) {
                         ext_sem_fd = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME) == 0) {
@@ -647,6 +650,7 @@ bool VulkanRuntime::create_device() {
     if (ext_mem_host) enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (ext_mem_fd) enabled_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     if (ext_mem_dmabuf) enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    if (ext_img_drm_mod) enabled_exts.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
     if (ext_sem_fd) enabled_exts.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
     if (ext_depth_clip_enable) enabled_exts.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
     if (ext_depth_range_unrestricted) enabled_exts.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
@@ -899,6 +903,7 @@ bool VulkanRuntime::create_device() {
         has_ext_mem_host_ = ext_mem_host;
     has_ext_mem_fd_ = ext_mem_fd;
     has_ext_mem_dmabuf_ = ext_mem_dmabuf;
+    has_ext_img_drm_mod_ = ext_img_drm_mod;
     has_ext_sem_fd_ = ext_sem_fd;
         has_depth_clip_enable_ = ext_depth_clip_enable && (dce_feat.depthClipEnable == VK_TRUE);
         has_non_seamless_cube_map_ = ext_non_seamless_cube_map && (nscm_feat.nonSeamlessCubeMap == VK_TRUE);
@@ -1763,6 +1768,7 @@ void VulkanRuntime::init_env_config() {
     env_.gpl_fast_link = env_bool("VULKEND_GPL_FAST_LINK", true);
     env_.shader_object_enabled = env_bool("VULKEND_SHADER_OBJECT", false);
     env_.comp_g2g_bda = env_bool("VULKEND_COMP_G2G_BDA", true);
+    env_.linear_uma_rt = env_bool("VULKEND_LINEAR_UMA_RT", true);
     env_.async_uma_writes = env_bool("VULKEND_ASYNC_UMA_WRITES", true);
     env_.fast_uma_desc = env_bool("VULKEND_FAST_UMA_DESC", false);
     env_.persistent_gpu_pt = env_bool("VULKEND_PERSISTENT_GPU_PT", env_.fast_uma_desc);
@@ -2025,6 +2031,9 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"srdt_miss_cold\":" << prof_totals_.srdt_miss_cold
         << ",\"srdt_miss_pay\":" << prof_totals_.srdt_miss_pay
         << ",\"srdt_evicts\":" << prof_totals_.srdt_evicts
+        << ",\"comp_g2g_uma_alias_hits\":" << prof_totals_.comp_g2g_uma_alias_hits
+        << ",\"linear_uma_rt_creates\":" << prof_totals_.linear_uma_rt_creates
+        << ",\"tightened_att_barriers\":" << prof_totals_.tightened_att_barriers
         << "}}\n";
     ofs << "]}\n";
     ofs.close();
@@ -2061,7 +2070,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
                      "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu "
-                     "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu\n",
+                     "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu "
+                     "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2169,7 +2179,10 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.flush_compute),
                      static_cast<unsigned long long>(prof_totals_.flush_present),
                      static_cast<unsigned long long>(prof_totals_.flush_arena_full),
-                     static_cast<unsigned long long>(prof_totals_.flush_external));
+                     static_cast<unsigned long long>(prof_totals_.flush_external),
+                     static_cast<unsigned long long>(prof_totals_.comp_g2g_uma_alias_hits),
+                     static_cast<unsigned long long>(prof_totals_.linear_uma_rt_creates),
+                     static_cast<unsigned long long>(prof_totals_.tightened_att_barriers));
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
             const double gfx_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kGfxPass)];
             const uint64_t gfx_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kGfxPass)];
@@ -4177,8 +4190,11 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
             VkBuffer buf = VK_NULL_HANDLE;
             VkDeviceMemory mem = VK_NULL_HANDLE;
             VkDeviceSize sub_off = 0;
+            uint32_t mem_type_idx = UINT32_MAX;
+            VkDeviceSize mem_sz = 0;
             if (!try_import_host_buffer(cur_ptr, cur_sz, &buf, &mem, &sub_off,
-                                        require_coherent, fail_step, fail_rc)) {
+                                        require_coherent, fail_step, fail_rc,
+                                        &mem_type_idx, &mem_sz)) {
                 for (const auto &s : staged) {
                     vk_.destroy_buffer(device_, s.buf, nullptr);
                     vk_.free_mem(device_, s.mem, nullptr);
@@ -4209,6 +4225,9 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
             slab.buf_offset_base = sub_off;
             slab.bda_base = bda + static_cast<uint64_t>(sub_off);
             slab.coherent = require_coherent;
+            slab.mem_type_index = mem_type_idx;
+            slab.mem_size_bytes = mem_sz;
+            slab.dedicated_buffer = false;
             staged.push_back(slab);
         }
         for (const auto &s : staged) imported_slabs_.push_back(s);
@@ -4286,8 +4305,12 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
                     }
                     VkBuffer buf = VK_NULL_HANDLE;
                     VkDeviceMemory mem = VK_NULL_HANDLE;
+                    uint32_t mem_type_idx = UINT32_MAX;
+                    VkDeviceSize mem_sz = 0;
+                    bool ded_buf = false;
                     if (!try_import_dmabuf_buffer(dmabuf_fd, cur_sz, &buf, &mem,
-                                                  req_coh, &dma_step, &dma_rc)) {
+                                                  req_coh, &dma_step, &dma_rc,
+                                                  &mem_type_idx, &mem_sz, &ded_buf)) {
                         chunk_ok = false;
                         break;
                     }
@@ -4313,6 +4336,9 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
                     slab.bda_base = bda;
                     slab.via_udmabuf = true;
                     slab.coherent = req_coh;
+                    slab.mem_type_index = mem_type_idx;
+                    slab.mem_size_bytes = mem_sz;
+                    slab.dedicated_buffer = ded_buf;
                     staged.push_back(slab);
                 }
                 if (chunk_ok) {
@@ -4376,6 +4402,37 @@ bool VulkanRuntime::can_write_watch_host_ptr(const void *host_ptr) const {
         if (resolve_uma_bda(host_ptr, &uma_bda)) return false;
     }
     return true;
+}
+
+bool VulkanRuntime::resolve_uma_slab_memory(const void *host_ptr, size_t size_bytes,
+                                            VkDeviceMemory *out_mem, VkDeviceSize *out_mem_offset,
+                                            VkDeviceSize *out_mem_size, uint32_t *out_mem_type,
+                                            bool *out_via_udmabuf) const {
+    if (imported_slabs_.empty() || !host_ptr || size_bytes == 0u ||
+        !out_mem || !out_mem_offset || !out_mem_size || !out_mem_type || !out_via_udmabuf) {
+        return false;
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(host_ptr);
+    for (const auto &slab : imported_slabs_) {
+        if (slab.dedicated_buffer || slab.mem == VK_NULL_HANDLE || slab.mem_type_index == UINT32_MAX) {
+            continue;
+        }
+        if (addr >= slab.host_base &&
+            (addr - slab.host_base) <= slab.size_bytes &&
+            size_bytes <= slab.size_bytes - (addr - slab.host_base)) {
+            const VkDeviceSize off = slab.buf_offset_base + static_cast<VkDeviceSize>(addr - slab.host_base);
+            if (slab.mem_size_bytes < off || (slab.mem_size_bytes - off) < static_cast<VkDeviceSize>(size_bytes)) {
+                continue;
+            }
+            *out_mem = slab.mem;
+            *out_mem_offset = off;
+            *out_mem_size = slab.mem_size_bytes;
+            *out_mem_type = slab.mem_type_index;
+            *out_via_udmabuf = slab.via_udmabuf;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool VulkanRuntime::resolve_uma_buffer(const void *host_ptr, size_t size_bytes,
@@ -5183,7 +5240,9 @@ bool VulkanRuntime::try_import_host_buffer(void *host_ptr, size_t size,
                                            VkDeviceSize *out_offset,
                                            bool require_coherent,
                                            const char **out_fail_step,
-                                           VkResult *out_fail_rc) const {
+                                           VkResult *out_fail_rc,
+                                           uint32_t *out_mem_type,
+                                           VkDeviceSize *out_mem_size) const {
     auto fail = [&](const char *step, VkResult rc) {
         if (out_fail_step) *out_fail_step = step;
         if (out_fail_rc) *out_fail_rc = rc;
@@ -5275,6 +5334,8 @@ bool VulkanRuntime::try_import_host_buffer(void *host_ptr, size_t size,
     *out_buf = buf;
     *out_mem = mem;
     *out_offset = sub_off;
+    if (out_mem_type) *out_mem_type = mem_type;
+    if (out_mem_size) *out_mem_size = mai.allocationSize;
     return true;
 }
 
@@ -5282,7 +5343,10 @@ bool VulkanRuntime::try_import_dmabuf_buffer(int dmabuf_fd, size_t size,
                                              VkBuffer *out_buf, VkDeviceMemory *out_mem,
                                              bool require_coherent,
                                              const char **out_fail_step,
-                                             VkResult *out_fail_rc) const {
+                                             VkResult *out_fail_rc,
+                                             uint32_t *out_mem_type,
+                                             VkDeviceSize *out_mem_size,
+                                             bool *out_dedicated) const {
     auto fail = [&](const char *step, VkResult rc, bool close_fd) {
         if (close_fd && dmabuf_fd >= 0) ::close(dmabuf_fd);
         if (out_fail_step) *out_fail_step = step;
@@ -5343,18 +5407,14 @@ bool VulkanRuntime::try_import_dmabuf_buffer(int dmabuf_fd, size_t size,
         return fail("dmabuf_find_mem_type", VK_ERROR_FEATURE_NOT_PRESENT, true);
     }
 
-    VkMemoryDedicatedAllocateInfo ded{};
-    ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
-    ded.buffer = buf;
-
     VkMemoryAllocateFlagsInfo maf{};
     maf.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
-    maf.pNext = &ded;
+    maf.pNext = nullptr;
     maf.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
 
     VkImportMemoryFdInfoKHR imp{};
     imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
-    imp.pNext = has_bda_ ? static_cast<const void *>(&maf) : static_cast<const void *>(&ded);
+    imp.pNext = has_bda_ ? static_cast<const void *>(&maf) : nullptr;
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     imp.fd = dmabuf_fd;
 
@@ -5364,11 +5424,23 @@ bool VulkanRuntime::try_import_dmabuf_buffer(int dmabuf_fd, size_t size,
     mai.allocationSize = std::max<VkDeviceSize>(static_cast<VkDeviceSize>(size), mem_req.size);
     mai.memoryTypeIndex = mem_type;
 
+    /* Try non-dedicated import first so linear resident VkImages can alias this slab (v143 P3.2).
+     * Per Vulkan spec, vkAllocateMemory only consumes dmabuf_fd on VK_SUCCESS. */
+    bool used_dedicated = false;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     vr = vk_.alloc_mem(device_, &mai, nullptr, &mem);
     if (vr != VK_SUCCESS) {
-        vk_.destroy_buffer(device_, buf, nullptr);
-        return fail("dmabuf_vkAllocateMemory", vr, true);
+        VkMemoryDedicatedAllocateInfo ded{};
+        ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        ded.buffer = buf;
+        maf.pNext = &ded;
+        imp.pNext = has_bda_ ? static_cast<const void *>(&maf) : static_cast<const void *>(&ded);
+        vr = vk_.alloc_mem(device_, &mai, nullptr, &mem);
+        if (vr != VK_SUCCESS) {
+            vk_.destroy_buffer(device_, buf, nullptr);
+            return fail("dmabuf_vkAllocateMemory", vr, true);
+        }
+        used_dedicated = true;
     }
     /* Per Vulkan spec, vkAllocateMemory takes ownership of dmabuf_fd on success. */
     vr = vk_.bind_buf_mem(device_, buf, mem, 0);
@@ -5380,6 +5452,9 @@ bool VulkanRuntime::try_import_dmabuf_buffer(int dmabuf_fd, size_t size,
 
     *out_buf = buf;
     *out_mem = mem;
+    if (out_mem_type) *out_mem_type = mem_type;
+    if (out_mem_size) *out_mem_size = mai.allocationSize;
+    if (out_dedicated) *out_dedicated = used_dedicated;
     return true;
 }
 
@@ -7117,7 +7192,7 @@ int VulkanRuntime::export_surface_dmabuf_sync(uint32_t as_nr, uint64_t guest_va,
     int exported_sync_fd = -1;
     if (out_sync_fd && has_ext_sem_fd_ && vk_.get_semaphore_fd && vk_.create_semaphore) {
         if (batch_.cmd != VK_NULL_HANDLE) {
-            flush_batch_locked(nullptr, /*flush_surfaces=*/false, /*wait_gpu=*/false);
+            flush_batch_locked(nullptr, /*flush_surfaces=*/false, /*wait_gpu=*/false, nullptr, FlushReason::kPresent);
         }
         VkExportSemaphoreCreateInfo esci{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
         esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
@@ -7142,7 +7217,7 @@ int VulkanRuntime::export_surface_dmabuf_sync(uint32_t as_nr, uint64_t guest_va,
             wait_all_slots_locked(nullptr);
         }
     } else if (batch_.cmd != VK_NULL_HANDLE) {
-        flush_batch_locked(nullptr, /*flush_surfaces=*/false, /*wait_gpu=*/true);
+        flush_batch_locked(nullptr, /*flush_surfaces=*/false, /*wait_gpu=*/true, nullptr, FlushReason::kPresent);
     }
 
     VkMemoryGetFdInfoKHR gfi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};

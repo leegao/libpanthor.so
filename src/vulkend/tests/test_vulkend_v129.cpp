@@ -232,6 +232,7 @@ static void test_v129_radv_barriers_and_perfetto_trace() {
     setenv("VULKEND_COMP_G2G_BDA", "1", 1);
     setenv("VULKEND_ASYNC_UMA_WRITES", "1", 1);
     setenv("VULKEND_UMA_ZEROCOPY", "1", 1);
+    setenv("VULKEND_LINEAR_UMA_RT", "0", 1);
 
     SlabMem mem(2u * 1024u * 1024u);
     struct vulkend_device *dev = create_test_dev(&mem);
