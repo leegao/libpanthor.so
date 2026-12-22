@@ -82,3 +82,5 @@ third_party/prebuilts/spirv-tools/
 *_repro_test_out/
 vulkend_repro_test_out/
 triage_lane_a/
+aio_test_*.txt
+vulkend_trace_*.json
