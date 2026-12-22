@@ -1126,6 +1126,10 @@ struct LazyVulkendRouter {
         if (!dev_ready_.load(std::memory_order_acquire) || !dev) return 0u;
         return vulkend_get_timeline_value(dev);
     }
+    uint64_t get_submitted_timeline_value() {
+        if (!dev_ready_.load(std::memory_order_acquire) || !dev) return 0u;
+        return vulkend_get_submitted_timeline_value(dev);
+    }
     int wait_timeline_value(uint64_t val, uint64_t timeout_ns) {
         if (!dev_ready_.load(std::memory_order_acquire) || !dev) return 0;
         return vulkend_wait_timeline_value(dev, val, timeout_ns);
@@ -1875,6 +1879,11 @@ int nterp_csf_bridge_export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd,
 __attribute__((visibility("default")))
 uint64_t nterp_csf_bridge_get_timeline_value(void) {
     return g_vulkend_router.get_timeline_value();
+}
+
+__attribute__((visibility("default")))
+uint64_t nterp_csf_bridge_get_submitted_timeline_value(void) {
+    return g_vulkend_router.get_submitted_timeline_value();
 }
 
 __attribute__((visibility("default")))

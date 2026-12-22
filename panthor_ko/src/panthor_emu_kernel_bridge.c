@@ -117,6 +117,7 @@ extern int nterp_csf_bridge_export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf
 extern uint64_t nterp_csf_bridge_get_timeline_value(void) __attribute__((weak));
 extern int nterp_csf_bridge_wait_timeline_value(uint64_t val, uint64_t timeout_ns) __attribute__((weak));
 extern int nterp_csf_bridge_submit_async_timeline_fence(uint64_t *out_val) __attribute__((weak));
+extern uint64_t nterp_csf_bridge_get_submitted_timeline_value(void) __attribute__((weak));
 extern uint64_t nterp_csf_bridge_trace_now_us(void) __attribute__((weak));
 extern void nterp_csf_bridge_trace_slice(const char *name, const char *cat, uint32_t tid,
                                          uint64_t ts_us, uint64_t dur_us,
@@ -206,15 +207,15 @@ static uint64_t panthor_syncobj_tl_lookup(uint32_t handle, uint64_t guest_point)
 
 static void panthor_syncobj_tl_record_group_submit(const struct drm_panthor_group_submit *gs)
 {
-	if (!gs || !nterp_csf_bridge_submit_async_timeline_fence ||
+	if (!gs || (!nterp_csf_bridge_get_submitted_timeline_value && !nterp_csf_bridge_submit_async_timeline_fence) ||
 	    gs->queue_submits.count == 0 || !gs->queue_submits.array)
 		return;
 	size_t q_stride = gs->queue_submits.stride
 		? (size_t)gs->queue_submits.stride
 		: sizeof(struct drm_panthor_queue_submit);
 	const uint8_t *q_base = (const uint8_t *)(uintptr_t)gs->queue_submits.array;
-	uint64_t host_val = 0;
-	bool queried = false;
+	uint64_t host_val = nterp_csf_bridge_get_submitted_timeline_value ? UINT64_MAX : 0ULL;
+	bool queried = (host_val != 0ULL);
 	for (uint32_t qi = 0; qi < gs->queue_submits.count; qi++) {
 		const struct drm_panthor_queue_submit *qs =
 			(const struct drm_panthor_queue_submit *)(q_base + (size_t)qi * q_stride);
@@ -272,6 +273,9 @@ static int panthor_syncobj_wait_host_timeline(const u32 *handles, const u64 *poi
 				min_hv = hv;
 		}
 		target_host_val = (min_hv == UINT64_MAX) ? 0ULL : min_hv;
+	}
+	if (target_host_val == UINT64_MAX && nterp_csf_bridge_get_submitted_timeline_value) {
+		target_host_val = nterp_csf_bridge_get_submitted_timeline_value();
 	}
 	if (out_target_tl) *out_target_tl = target_host_val;
 	if (target_host_val == 0)

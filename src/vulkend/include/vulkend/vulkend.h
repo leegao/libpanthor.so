@@ -320,6 +320,7 @@ int vulkend_prelift_shader_async(struct vulkend_device *dev,
  *   its host timeline semaphore signal value in *out_value.
  */
 uint64_t vulkend_get_timeline_value(const struct vulkend_device *dev);
+uint64_t vulkend_get_submitted_timeline_value(const struct vulkend_device *dev);
 int vulkend_wait_timeline_value(struct vulkend_device *dev, uint64_t value, uint64_t timeout_ns);
 int vulkend_submit_async_timeline_fence(struct vulkend_device *dev, uint64_t *out_value);
 

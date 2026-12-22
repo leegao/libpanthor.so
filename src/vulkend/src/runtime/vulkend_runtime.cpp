@@ -2776,6 +2776,7 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
         prof_totals_.vk_submit_ms += std::chrono::duration<double, std::milli>(t_q1 - t_q0).count();
     }
     if (vr == VK_SUCCESS) {
+        last_submitted_tl_.store(sig_val, std::memory_order_release);
         if (stats) stats->cmd_batches_submitted++;
         if (use_timeline) {
             VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
@@ -2824,8 +2825,11 @@ bool VulkanRuntime::submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val
         const auto t_q1 = std::chrono::steady_clock::now();
         prof_totals_.vk_submit_ms += std::chrono::duration<double, std::milli>(t_q1 - t_q0).count();
     }
-    if (vr == VK_SUCCESS && stats) {
-        stats->cmd_batches_submitted++;
+    if (vr == VK_SUCCESS) {
+        last_submitted_tl_.store(sig_val, std::memory_order_release);
+        if (stats) {
+            stats->cmd_batches_submitted++;
+        }
     }
     if (out_val) *out_val = sig_val;
     return vr == VK_SUCCESS;
@@ -4616,6 +4620,22 @@ bool VulkanRuntime::stage_bda_pages_ro(uint32_t as_nr, uint64_t guest_va,
             ? gpu_pts_[as_nr].get()
             : nullptr;
 
+    /* Fast O(1) path: if the whole range is contiguous in the persistent GPU PT, register in one shot. */
+    if (gpu_pt) {
+        uint64_t pt_bda = 0ULL;
+        size_t pt_bytes = 0u;
+        if (gpu_pt->lookup_contig_run(page_base, page_end,
+                                      VULKEND_ACCESS_READ,
+                                      &pt_bda, &pt_bytes) &&
+            pt_bytes >= static_cast<size_t>(page_end - page_base)) {
+            vulkend_mem_bda_register(mem_, as_nr, page_base, pt_bytes, pt_bda,
+                                     VULKEND_ACCESS_READ);
+            prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
+            prof_totals_.gpu_pt_ssbo_hits++;
+            return true;
+        }
+    }
+
     uint64_t pva = page_base;
     while (pva < page_end) {
         uint64_t existing_bda = 0;
@@ -4728,6 +4748,23 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
         (env_.persistent_gpu_pt && as_nr < kMaxGpuPtAs && gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized())
             ? gpu_pts_[as_nr].get()
             : nullptr;
+
+    /* Fast O(1) path: if the whole range is contiguous in the persistent GPU PT, register in one shot. */
+    if (gpu_pt) {
+        uint64_t pt_bda = 0ULL;
+        size_t pt_bytes = 0u;
+        if (gpu_pt->lookup_contig_run(page_base, page_end,
+                                      VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE,
+                                      &pt_bda, &pt_bytes) &&
+            pt_bytes >= static_cast<size_t>(page_end - page_base)) {
+            vulkend_mem_bda_register(mem_, as_nr, page_base, pt_bytes, pt_bda,
+                                     VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+            record_uma_write_range_locked(as_nr, page_base, pt_bytes);
+            prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
+            prof_totals_.gpu_pt_ssbo_hits++;
+            return true;
+        }
+    }
 
     uint64_t pva = page_base;
     while (pva < page_end) {
@@ -6012,6 +6049,22 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             /* Walk contiguous mapped, unstaged pages with matching permissions (up to 16 MiB) without triggering fault callbacks. */
             const uint32_t page_perms = pi.perm_flags & (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
             constexpr size_t kMaxFauSpan = 16u * 1024u * 1024u;
+            /* Fast O(1) persistent GPU PT path before falling back to 4KB page-by-page walk. */
+            if (env_.persistent_gpu_pt && env_.uma_zerocopy &&
+                job.as_nr < kMaxGpuPtAs && gpu_pts_[job.as_nr] && gpu_pts_[job.as_nr]->initialized()) {
+                uint64_t pt_bda = 0ULL;
+                size_t pt_bytes = 0u;
+                if (gpu_pts_[job.as_nr]->lookup_contig_run(
+                        base_page, base_page + kMaxFauSpan, page_perms, &pt_bda, &pt_bytes) &&
+                    pt_bytes >= 4096u) {
+                    vulkend_mem_bda_register(mem_, job.as_nr, base_page, pt_bytes, pt_bda, page_perms);
+                    if ((page_perms & VULKEND_ACCESS_WRITE) != 0u) {
+                        record_uma_write_range_locked(job.as_nr, base_page, pt_bytes);
+                    }
+                    prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
+                    continue;
+                }
+            }
             uint64_t uma_bda0 = 0;
             if (resolve_uma_bda(pi.host_ptr, &uma_bda0)) {
                 size_t total_zc = 0;
@@ -6425,9 +6478,11 @@ bool VulkanRuntime::arm_dirty_surfaces_for_demand_d2h_locked(vulkend_stats_t *st
     for (auto &kv : resident_surfaces_) {
         ResidentSurfaceEntry &e = kv.second;
         if (!e.dirty_on_gpu) continue;
+        if (e.demand_d2h_unarmable) continue;
         if (demand_d2h_.is_armed(e.key.as_nr, e.key.guest_va)) continue;
         const auto bf = static_cast<vulkend_block_format_t>(e.key.block_format);
         if (bf == VULKEND_BLOCK_AFBC) {
+            e.demand_d2h_unarmable = true;
             all_armed = false;
             continue;
         }
@@ -6444,6 +6499,7 @@ bool VulkanRuntime::arm_dirty_surfaces_for_demand_d2h_locked(vulkend_stats_t *st
         if (surf_bytes == 0u || !mem_ ||
             !vulkend_mem_lookup_host_range(mem_, e.key.as_nr, e.key.guest_va, surf_bytes, &host_ptr) ||
             !host_ptr) {
+            e.demand_d2h_unarmable = true;
             all_armed = false;
             continue;
         }
@@ -6454,6 +6510,7 @@ bool VulkanRuntime::arm_dirty_surfaces_for_demand_d2h_locked(vulkend_stats_t *st
             e.watch_gen = 0;
         }
         if (!demand_d2h_.arm_region(e.key.as_nr, e.key.guest_va, host_ptr, surf_bytes)) {
+            e.demand_d2h_unarmable = true;
             all_armed = false;
         }
     }
@@ -6475,6 +6532,7 @@ int VulkanRuntime::flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *
     std::lock_guard<std::mutex> lock(exec_mu_);
     if (mode != VULKEND_FLUSH_SUBMIT_ASYNC) {
         demand_d2h_needs_arm_ = true;
+        for (auto &kv : resident_surfaces_) kv.second.demand_d2h_unarmable = false;
     }
     HostDrmPassthroughGuard drm_guard;
     if (mode == VULKEND_FLUSH_SUBMIT_ASYNC) {
@@ -6753,6 +6811,10 @@ uint64_t VulkanRuntime::get_timeline_value() const {
     }
     note_completed_tl(val);
     return val;
+}
+
+uint64_t VulkanRuntime::get_submitted_timeline_value() const {
+    return last_submitted_tl_.load(std::memory_order_acquire);
 }
 
 int VulkanRuntime::wait_timeline_value(uint64_t value, uint64_t timeout_ns) {

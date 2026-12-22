@@ -531,6 +531,7 @@ struct ResidentSurfaceEntry {
     uint32_t row_stride = 0;
     vulkend_afbc_desc_t afbc_desc{};
     bool dirty_on_gpu = false;
+    bool demand_d2h_unarmable = false;
     uint64_t last_guest_hash = 0;
     /* Raw strided guest-memory hash (fast_hash64_guest) matching texture cache lookup */
     uint64_t last_raw_guest_hash = 0;
@@ -1039,6 +1040,7 @@ public:
                                    int *out_dmabuf_fd, int *out_sync_fd,
                                    uint64_t *out_modifier, uint32_t *out_stride);
     uint64_t get_timeline_value() const;
+    uint64_t get_submitted_timeline_value() const;
     uint64_t external_trace_now_us() const;
     void record_external_trace_slice(const char *name, const char *cat, uint32_t tid,
                                      uint64_t ts_us, uint64_t dur_us,
@@ -1549,6 +1551,7 @@ private:
     std::atomic<uint64_t> flush_snap_seq_{0u};
     FlushRangeSnapshot flush_snap_{};
     mutable std::atomic<uint64_t> last_completed_tl_{0u};
+    std::atomic<uint64_t> last_submitted_tl_{0u};
     void note_completed_tl(uint64_t tl) const {
         uint64_t cur = last_completed_tl_.load(std::memory_order_relaxed);
         while (tl > cur && !last_completed_tl_.compare_exchange_weak(

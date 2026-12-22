@@ -597,6 +597,11 @@ uint64_t vulkend_get_timeline_value(const struct vulkend_device *dev) {
     return dev->runtime.get_timeline_value();
 }
 
+uint64_t vulkend_get_submitted_timeline_value(const struct vulkend_device *dev) {
+    if (!dev) return 0u;
+    return dev->runtime.get_submitted_timeline_value();
+}
+
 int vulkend_wait_timeline_value(struct vulkend_device *dev, uint64_t value, uint64_t timeout_ns) {
     if (!dev) return -1;
     return dev->runtime.wait_timeline_value(value, timeout_ns);

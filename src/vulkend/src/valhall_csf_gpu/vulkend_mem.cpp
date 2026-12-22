@@ -354,18 +354,40 @@ bool vulkend_mem_bda_register(struct vulkend_mem *mem,
     uint64_t page_offset = guest_va & kPageMask;
     uint64_t host_base_page = host_bda - page_offset;
 
+    bool changed = false;
+    uint64_t cur_l1 = UINT64_MAX;
+    std::unordered_map<uint64_t, vulkend_bda_radix_entry_t> *leaves_ptr = nullptr;
     for (uint64_t vpn = start_vpn; vpn <= end_vpn; ++vpn) {
         uint64_t l1_idx = (vpn >> kL1Bits);
         uint64_t l2_idx = (vpn & kL1Mask);
+        if (l1_idx != cur_l1) {
+            cur_l1 = l1_idx;
+            leaves_ptr = &radix.l1[l1_idx].leaves;
+        }
         uint64_t delta_bytes = (vpn - start_vpn) * kPageSize;
+        const uint64_t h_bda = host_base_page + delta_bytes;
+        auto it = leaves_ptr->find(l2_idx);
+        if (it != leaves_ptr->end() && it->second.valid &&
+            it->second.guest_vpn == vpn &&
+            it->second.host_bda == h_bda &&
+            it->second.perm_flags == perm_flags) {
+            continue;
+        }
         vulkend_bda_radix_entry_t entry{};
         entry.guest_vpn = vpn;
-        entry.host_bda = host_base_page + delta_bytes;
+        entry.host_bda = h_bda;
         entry.perm_flags = perm_flags;
         entry.valid = 1u;
-        radix.l1[l1_idx].leaves[l2_idx] = entry;
+        if (it != leaves_ptr->end()) {
+            it->second = entry;
+        } else {
+            leaves_ptr->emplace(l2_idx, entry);
+        }
+        changed = true;
     }
-    mem->bda_gen++;
+    if (changed) {
+        mem->bda_gen++;
+    }
     return true;
 }
 

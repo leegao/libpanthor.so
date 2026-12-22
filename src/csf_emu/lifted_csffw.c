@@ -1047,6 +1047,14 @@ static void csffw_emu_run_loop(struct csffw_emu_state *st, size_t max_instructio
 }
 
 
+static inline uint64_t csffw_gpu_op_total(const struct csffw_emu_state *st) {
+    return st->stats.run_compute_ops +
+           st->stats.run_tiler_idvs_ops +
+           st->stats.run_fragment_ops +
+           st->stats.run_fullscreen_ops +
+           st->stats.run_compute_indirect_ops;
+}
+
 void csffw_emu_execute_ring(struct csffw_emu_state *st,
                             uint64_t ring_gpu_va,
                             size_t ring_bytes,
@@ -1057,8 +1065,11 @@ void csffw_emu_execute_ring(struct csffw_emu_state *st,
     st->cshwif_end_pc = ring_gpu_va + (ring_bytes & ~7ULL);
     st->csi_call_depth = 0;
     struct csffw_dump_session *ds = csffw_dump_begin_submission(st, ring_gpu_va, ring_bytes, false);
+    const uint64_t prev_gpu_ops = csffw_gpu_op_total(st);
     csffw_emu_run_loop(st, max_instructions, ds);
-    csffw_invoke_flush_hook(st, 0ULL);
+    if (csffw_gpu_op_total(st) != prev_gpu_ops) {
+        csffw_invoke_flush_hook(st, 0ULL);
+    }
     csffw_dump_end_submission(ds, st);
 }
 
@@ -1079,7 +1090,10 @@ void csffw_emu_resume_ring(struct csffw_emu_state *st,
     }
     st->csi_state = CSFFW_CSI_RUNNABLE;
     struct csffw_dump_session *ds = csffw_dump_begin_submission(st, st->cshwif_pc, 0, true);
+    const uint64_t prev_gpu_ops = csffw_gpu_op_total(st);
     csffw_emu_run_loop(st, max_instructions, ds);
-    csffw_invoke_flush_hook(st, 0ULL);
+    if (csffw_gpu_op_total(st) != prev_gpu_ops) {
+        csffw_invoke_flush_hook(st, 0ULL);
+    }
     csffw_dump_end_submission(ds, st);
 }
