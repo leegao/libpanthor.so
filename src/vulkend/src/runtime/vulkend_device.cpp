@@ -513,7 +513,7 @@ int vulkend_try_flush_va_range_lockfree(struct vulkend_device *dev, uint32_t as_
                                         uint64_t guest_va, size_t size_bytes,
                                         uint64_t max_tl_cap) {
     if (!dev) return 1;
-    return dev->runtime.try_flush_va_range_lockfree(as_nr, guest_va, size_bytes, max_tl_cap);
+    return dev->runtime.try_flush_va_range_lockfree(as_nr, guest_va, size_bytes, max_tl_cap) ? 0 : 1;
 }
 
 int vulkend_export_surface_dmabuf(struct vulkend_device *dev,

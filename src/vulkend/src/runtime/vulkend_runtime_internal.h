@@ -700,6 +700,8 @@ struct VulkendProfTotals {
     uint64_t uma_async_va_flushes = 0;
     uint64_t arena_wraps = 0;
     uint64_t arena_slot_reclaims = 0;
+    uint64_t compact_bda_persist_hits = 0;
+    uint64_t cmd_state_skips = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -863,6 +865,55 @@ struct AsyncBatchState {
     std::vector<UmaWriteRange> uma_written_ranges;
     bool has_pending_compute_writes = false;
     ActiveRenderPassState active_rp{};
+    struct ActiveCmdState {
+        bool valid = false;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkDescriptorSet desc_sets[4] = {};
+        bool blend_const_valid = false;
+        float blend_constants[4] = {};
+        bool stencil_cmp_valid = false;
+        uint32_t stencil_cmp_front = 0;
+        uint32_t stencil_cmp_back = 0;
+        bool stencil_wm_valid = false;
+        uint32_t stencil_wm_front = 0;
+        uint32_t stencil_wm_back = 0;
+        bool stencil_ref_valid = false;
+        uint32_t stencil_ref_front = 0;
+        uint32_t stencil_ref_back = 0;
+        bool eds1_valid = false;
+        VkCullModeFlags cull_mode = 0;
+        VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkBool32 depth_test = VK_FALSE;
+        VkBool32 depth_write = VK_FALSE;
+        VkCompareOp depth_compare_op = VK_COMPARE_OP_NEVER;
+        VkBool32 depth_bounds_test = VK_FALSE;
+        VkBool32 stencil_test = VK_FALSE;
+        VkStencilOpState stencil_front{};
+        VkStencilOpState stencil_back{};
+        bool eds2_valid = false;
+        VkBool32 rasterizer_discard = VK_FALSE;
+        VkBool32 depth_bias_enable = VK_FALSE;
+        VkBool32 primitive_restart = VK_FALSE;
+        bool eds3_valid = false;
+        uint32_t eds3_rt_count = 0;
+        VkBool32 eds3_blend_en[VULKEND_MAX_COLOR_RTS] = {};
+        VkColorBlendEquationEXT eds3_blend_eq[VULKEND_MAX_COLOR_RTS] = {};
+        VkColorComponentFlags eds3_write_mask[VULKEND_MAX_COLOR_RTS] = {};
+        bool viewport_valid = false;
+        VkViewport viewport{};
+        bool scissor_valid = false;
+        VkRect2D scissor{};
+        struct BoundVb {
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VkDeviceSize offset = 0;
+        };
+        BoundVb vbs[VULKEND_MAX_VERTEX_BINDINGS]{};
+        VkBuffer ib_buffer = VK_NULL_HANDLE;
+        VkDeviceSize ib_offset = 0;
+        VkIndexType ib_type = VK_INDEX_TYPE_UINT16;
+    };
+    ActiveCmdState cmd_state{};
     std::vector<BatchedSsbo> ssbos;
     std::vector<std::pair<uint8_t *, size_t>> bda_snaps;
     std::vector<BatchedFaultCheck> fault_checks;
@@ -882,7 +933,7 @@ struct AsyncBatchState {
         bool compact_gpu_walk = false;
         ArenaAllocation alloc{};
     };
-    static constexpr size_t kMaxCachedGfxBdaTables = 8u;
+    static constexpr size_t kMaxCachedGfxBdaTables = 32u;
     std::vector<CachedGfxBdaTable> cached_gfx_bdas;
 };
 
@@ -1348,7 +1399,40 @@ private:
     };
     static constexpr size_t kMaxSrdtCacheEntries = 1024u;
     std::unordered_map<SrdtCacheKey, CachedSrdtEntry, SrdtCacheKeyHash> srdt_cache_;
+    struct SrdtDirHashKey {
+        uint32_t as_nr = 0;
+        uint32_t table_count = 0;
+        uint64_t dir_hash = 0;
+        bool operator==(const SrdtDirHashKey &o) const {
+            return as_nr == o.as_nr && table_count == o.table_count && dir_hash == o.dir_hash;
+        }
+    };
+    struct SrdtDirHashKeyHash {
+        size_t operator()(const SrdtDirHashKey &k) const {
+            uint64_t h = k.dir_hash ^ (static_cast<uint64_t>(k.as_nr) << 48) ^
+                         (static_cast<uint64_t>(k.table_count) << 32);
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<SrdtDirHashKey, SrdtCacheKey, SrdtDirHashKeyHash> srdt_by_dir_hash_;
     uint64_t srdt_cache_lru_ = 0;
+
+    struct CompactTexSampEntry {
+        uint32_t as_nr = 0;
+        uint64_t srt_hash = 0;
+        uint64_t last_used_tl = 0;
+        uint64_t lru_tick = 0;
+        vulkend::runtime::GpuPtBuffer buf{};
+    };
+    static constexpr size_t kMaxCompactTexSampBuffers = 32u;
+    std::vector<CompactTexSampEntry> compact_tex_samp_cache_;
+    uint64_t compact_tex_samp_lru_ = 0;
+    bool acquire_compact_tex_samp_buf_locked(uint32_t as_nr, uint64_t srt_hash, size_t bytes,
+                                             ArenaAllocation *out_alloc, bool *out_hit);
+    void destroy_compact_tex_samp_cache_locked();
     struct ResidentImageRange {
         uint32_t as_nr = 0;
         uint64_t guest_va = 0;
@@ -1459,6 +1543,13 @@ private:
     };
     std::atomic<uint64_t> flush_snap_seq_{0u};
     FlushRangeSnapshot flush_snap_{};
+    mutable std::atomic<uint64_t> last_completed_tl_{0u};
+    void note_completed_tl(uint64_t tl) const {
+        uint64_t cur = last_completed_tl_.load(std::memory_order_relaxed);
+        while (tl > cur && !last_completed_tl_.compare_exchange_weak(
+                               cur, tl, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+    }
     std::atomic<uint64_t> prof_lockfree_va_flush_skips_{0u};
     std::atomic<uint64_t> prof_timeline_sync_waits_{0u};
     bool srdt_planes_mapped_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,

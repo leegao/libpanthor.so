@@ -290,11 +290,11 @@ static void test_lockfree_va_flush_and_dirty_safety() {
                                                   clear_red, false, 3u);
     CHECK(vulkend_exec_graphics(dev, &p1) == 0);
 
-    /* RT0 is dirty on GPU -> lock-free check MUST return 0 (cannot skip). */
-    CHECK(vulkend_try_flush_va_range_lockfree(dev, 0u, mem.va(rt0_off), W * H * 4u, 0u) == 0);
+    /* RT0 is dirty on GPU -> lock-free check MUST return 1 (fallback required). */
+    CHECK(vulkend_try_flush_va_range_lockfree(dev, 0u, mem.va(rt0_off), W * H * 4u, 0u) == 1);
 
-    /* Unrelated clean VA range -> lock-free check MUST return 1 (skips without exec_mu_). */
-    CHECK(vulkend_try_flush_va_range_lockfree(dev, 0u, mem.va(clean_off), 4096u, 0u) == 1);
+    /* Unrelated clean VA range -> lock-free check MUST return 0 (skips without exec_mu_). */
+    CHECK(vulkend_try_flush_va_range_lockfree(dev, 0u, mem.va(clean_off), 4096u, 0u) == 0);
 
     /* Targeted VA flush on RT0 must flush the dirty surface to host memory. */
     uint64_t tl = 0u;
@@ -304,8 +304,8 @@ static void test_lockfree_va_flush_and_dirty_safety() {
     const uint8_t *px = mem.ptr(rt0_off);
     CHECK(px[0] == 0u && px[1] == 255u && px[2] == 0u && px[3] == 255u);
 
-    /* Now RT0 is clean -> lock-free check MUST return 1. */
-    CHECK(vulkend_try_flush_va_range_lockfree(dev, 0u, mem.va(rt0_off), W * H * 4u, tl) == 1);
+    /* Now RT0 is clean -> lock-free check MUST return 0 (skips without exec_mu_). */
+    CHECK(vulkend_try_flush_va_range_lockfree(dev, 0u, mem.va(rt0_off), W * H * 4u, tl) == 0);
 
     vulkend_device_destroy(dev);
     mem.destroy();

@@ -1989,12 +1989,16 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"same_layout_att_barriers\":" << prof_totals_.same_layout_att_barriers
         << ",\"bo_gen_hits\":" << prof_totals_.bo_gen_hits
         << ",\"bda_tbl_reuse\":" << prof_totals_.bda_table_reuse_hits
+        << ",\"srdt_hits\":" << prof_totals_.srdt_cache_hits
+        << ",\"srdt_misses\":" << prof_totals_.srdt_cache_misses
         << ",\"srdt_bo_gen_hits\":" << prof_totals_.srdt_bo_gen_hits
         << ",\"bda_faults\":" << prof_totals_.bda_faults
         << ",\"uma_async_va_flushes\":" << prof_totals_.uma_async_va_flushes
         << ",\"uma_va_flush_lf_skips\":" << prof_lockfree_va_flush_skips_.load(std::memory_order_relaxed)
         << ",\"arena_wraps\":" << prof_totals_.arena_wraps
         << ",\"arena_slot_reclaims\":" << prof_totals_.arena_slot_reclaims
+        << ",\"compact_bda_persist_hits\":" << prof_totals_.compact_bda_persist_hits
+        << ",\"cmd_state_skips\":" << prof_totals_.cmd_state_skips
         << "}}\n";
     ofs << "]}\n";
     ofs.close();
@@ -2030,7 +2034,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu srdt_bg_hits=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
-                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu\n",
+                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2128,7 +2132,9 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.uma_async_va_flushes),
                      static_cast<unsigned long long>(prof_lockfree_va_flush_skips_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_totals_.arena_wraps),
-                     static_cast<unsigned long long>(prof_totals_.arena_slot_reclaims));
+                     static_cast<unsigned long long>(prof_totals_.arena_slot_reclaims),
+                     static_cast<unsigned long long>(prof_totals_.compact_bda_persist_hits),
+                     static_cast<unsigned long long>(prof_totals_.cmd_state_skips));
         std::fflush(stderr);
     }
 }
@@ -2436,6 +2442,7 @@ void VulkanRuntime::destroy() {
     destroy_resident_surfaces_locked();
     destroy_transient_attachments_locked();
     destroy_host_buffer_cache_locked();
+    destroy_compact_tex_samp_cache_locked();
     destroy_gpu_pts_locked();
     emit_prof_summary_locked();
     for (auto &slab : imported_slabs_) {
@@ -3040,11 +3047,13 @@ bool VulkanRuntime::ensure_batch_open_locked() {
         }
     }
     batch_.cmd = slot.cmd;
+    batch_.cmd_state = AsyncBatchState::ActiveCmdState{};
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vk_.begin_cmd_buf(batch_.cmd, &bi) != VK_SUCCESS) {
         batch_.cmd = VK_NULL_HANDLE;
+    batch_.cmd_state = AsyncBatchState::ActiveCmdState{};
         return false;
     }
     /* Synchronize against any prior async-submitted FrameSlot on the same queue so
@@ -4316,6 +4325,97 @@ vulkend::runtime::GpuPtBufferOps VulkanRuntime::make_gpu_pt_ops() const {
         b->size = 0u;
     };
     return ops;
+}
+
+bool VulkanRuntime::acquire_compact_tex_samp_buf_locked(uint32_t as_nr, uint64_t srt_hash,
+                                                        size_t bytes, ArenaAllocation *out_alloc,
+                                                        bool *out_hit) {
+    if (!out_alloc || !out_hit || bytes == 0u || !has_bda_ || device_ == VK_NULL_HANDLE) {
+        return false;
+    }
+    *out_hit = false;
+    const uint64_t next_tl = timeline_next_;
+    for (auto &e : compact_tex_samp_cache_) {
+        if (e.as_nr == as_nr && e.srt_hash == srt_hash &&
+            e.buf.buf != VK_NULL_HANDLE && e.buf.size >= bytes) {
+            e.lru_tick = ++compact_tex_samp_lru_;
+            e.last_used_tl = next_tl;
+            out_alloc->buffer = e.buf.buf;
+            out_alloc->offset = 0u;
+            out_alloc->size = static_cast<VkDeviceSize>(bytes);
+            out_alloc->cpu_ptr = e.buf.mapped;
+            out_alloc->bda = e.buf.bda;
+            *out_hit = true;
+            prof_totals_.compact_bda_persist_hits++;
+            prof_totals_.bda_table_reuse_hits++;
+            return true;
+        }
+    }
+    if (compact_tex_samp_cache_.size() < kMaxCompactTexSampBuffers) {
+        vulkend::runtime::GpuPtBuffer gbuf{};
+        auto ops = make_gpu_pt_ops();
+        if (ops.alloc_coherent_bda && ops.alloc_coherent_bda(bytes, &gbuf)) {
+            CompactTexSampEntry e{};
+            e.as_nr = as_nr;
+            e.srt_hash = srt_hash;
+            e.last_used_tl = next_tl;
+            e.lru_tick = ++compact_tex_samp_lru_;
+            e.buf = gbuf;
+            compact_tex_samp_cache_.push_back(e);
+            out_alloc->buffer = gbuf.buf;
+            out_alloc->offset = 0u;
+            out_alloc->size = static_cast<VkDeviceSize>(bytes);
+            out_alloc->cpu_ptr = gbuf.mapped;
+            out_alloc->bda = gbuf.bda;
+            return true;
+        }
+        return false;
+    }
+    /* Evict the oldest entry whose last_used_tl has already completed on the GPU. */
+    uint64_t completed_tl = last_completed_tl_.load(std::memory_order_acquire);
+    size_t victim_idx = SIZE_MAX;
+    uint64_t best_lru = UINT64_MAX;
+    for (size_t i = 0; i < compact_tex_samp_cache_.size(); ++i) {
+        const auto &e = compact_tex_samp_cache_[i];
+        if (e.buf.size >= bytes && e.last_used_tl <= completed_tl && e.lru_tick < best_lru) {
+            best_lru = e.lru_tick;
+            victim_idx = i;
+        }
+    }
+    if (victim_idx == SIZE_MAX && has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE) {
+        completed_tl = get_timeline_value();
+        for (size_t i = 0; i < compact_tex_samp_cache_.size(); ++i) {
+            const auto &e = compact_tex_samp_cache_[i];
+            if (e.buf.size >= bytes && e.last_used_tl <= completed_tl && e.lru_tick < best_lru) {
+                best_lru = e.lru_tick;
+                victim_idx = i;
+            }
+        }
+    }
+    if (victim_idx == SIZE_MAX) {
+        return false;
+    }
+    auto &v = compact_tex_samp_cache_[victim_idx];
+    v.as_nr = as_nr;
+    v.srt_hash = srt_hash;
+    v.last_used_tl = next_tl;
+    v.lru_tick = ++compact_tex_samp_lru_;
+    out_alloc->buffer = v.buf.buf;
+    out_alloc->offset = 0u;
+    out_alloc->size = static_cast<VkDeviceSize>(bytes);
+    out_alloc->cpu_ptr = v.buf.mapped;
+    out_alloc->bda = v.buf.bda;
+    return true;
+}
+
+void VulkanRuntime::destroy_compact_tex_samp_cache_locked() {
+    auto ops = make_gpu_pt_ops();
+    for (auto &e : compact_tex_samp_cache_) {
+        if (ops.free_buffer) {
+            ops.free_buffer(&e.buf);
+        }
+    }
+    compact_tex_samp_cache_.clear();
 }
 
 void VulkanRuntime::destroy_gpu_pts_locked() {
@@ -6476,7 +6576,8 @@ bool VulkanRuntime::try_flush_va_range_lockfree(uint32_t as_nr, uint64_t guest_v
         if (tl > max_relevant_tl) max_relevant_tl = tl;
     }
     if (max_relevant_tl > 0u) {
-        if (get_timeline_value() < max_relevant_tl) {
+        if (last_completed_tl_.load(std::memory_order_acquire) < max_relevant_tl &&
+            get_timeline_value() < max_relevant_tl) {
             return false;
         }
     }
@@ -6632,11 +6733,15 @@ uint64_t VulkanRuntime::get_timeline_value() const {
     if (vk_.get_sem_counter(device_, timeline_sem_, &val) != VK_SUCCESS) {
         return 0u;
     }
+    note_completed_tl(val);
     return val;
 }
 
 int VulkanRuntime::wait_timeline_value(uint64_t value, uint64_t timeout_ns) {
     if (value == 0u) return 0;
+    if (last_completed_tl_.load(std::memory_order_acquire) >= value) {
+        return 0;
+    }
     if (!has_timeline_sem_ || timeline_sem_ == VK_NULL_HANDLE || !vk_.wait_semaphores) {
         return 0;
     }
@@ -6647,6 +6752,7 @@ int VulkanRuntime::wait_timeline_value(uint64_t value, uint64_t timeout_ns) {
     wi.pValues = &value;
     VkResult res = vk_.wait_semaphores(device_, &wi, timeout_ns);
     if (res == VK_SUCCESS) {
+        note_completed_tl(value);
         prof_timeline_sync_waits_.fetch_add(1u, std::memory_order_relaxed);
         return 0;
     }
