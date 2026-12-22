@@ -5544,7 +5544,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     const bool allow_fb_cs = fb_env_cs && (fb_env_cs[0] == '1' || fb_env_cs[0] == 'y' || fb_env_cs[0] == 'Y' || fb_env_cs[0] == 't' || fb_env_cs[0] == 'T');
     bool use_gpu_desc_walk = false;
     if (env_.fast_uma_desc && env_.persistent_gpu_pt && has_bda_ &&
-        !do_lockstep && !allow_fb_cs && !has_compute_tex_or_samp &&
+        !do_lockstep && !allow_fb_cs &&
         job.srdt_va != 0ULL && gpu_pt_scratch_.valid() &&
         job.as_nr < kMaxGpuPtAs && gpu_pts_[job.as_nr] && gpu_pts_[job.as_nr]->initialized()) {
         uint64_t srdt_pt_bda = 0ULL;
@@ -5594,7 +5594,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     /* Stage FAU, Fault Feedback SSBO, WLS/TLS, and BDA hash table (+ optional Tex/Samp dirs) into Arena */
     const size_t kBdaHashTableBytes =
         use_gpu_desc_walk
-            ? 64u
+            ? (has_compute_tex_or_samp
+                   ? (static_cast<size_t>(VULKEND_COMPACT_TEX_SAMP_SLOTS) * sizeof(vulkend_bda_hash_slot_t))
+                   : 64u)
             : ((has_compute_tex_or_samp ? VULKEND_BDA_TOTAL_SLOTS : VULKEND_BDA_BASE_SLOTS) *
                sizeof(vulkend_bda_hash_slot_t));
     ArenaAllocation fau_alloc{};
@@ -6164,7 +6166,12 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, job.srt_tables);
     }
     } else {
-        std::memset(bda_radix_alloc.cpu_ptr, 0, bda_radix_alloc.size);
+        auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr);
+        std::memset(bda_slots, 0, bda_radix_alloc.size);
+        if (has_compute_tex_or_samp) {
+            vulkend::gpu::fill_tex_directory(bda_slots + VULKEND_COMPACT_TEX_DIR_OFFSET, job.srt_tables);
+            vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_COMPACT_SAMP_DIR_OFFSET, job.srt_tables);
+        }
         (void)populate_gpu_pt_fault_fb_locked(
             job.as_nr, static_cast<uint32_t *>(fault_alloc.cpu_ptr), job.srdt_va);
         mark_uma_write_unbounded_locked();
