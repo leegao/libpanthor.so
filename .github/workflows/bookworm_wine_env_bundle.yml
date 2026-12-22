@@ -1,0 +1,377 @@
+name: Bookworm Wine + DXVK Runtime Bundle
+
+# Packages a self-contained, airgapped Debian 12 (bookworm, GLIBC 2.36) runtime
+# bundle containing Wine 11.21 (amd64-wow64), DXVK 1.10.3, Xvfb (+ xkbcomp /
+# xkb-data / fonts), and Mesa EGL/GL/GLX/DRI software libraries so Windows D3D11
+# test apps (e.g. AIO-Graphics-Test-64bit.exe) can run headlessly through
+# libpanthor_emu + vulkend + Lavapipe inside an offline Bookworm sandbox.
+#
+# Included components:
+#   * wine/         : Full Wine 11.21 (amd64-wow64) runtime (no man/docs bloat)
+#   * dxvk/         : DXVK 1.10.3 (x64 + x32 DLLs)
+#   * xvfb/         : Xvfb + xkbcomp + minimal XKB data + base fonts + wrapper
+#   * libs/         : Bookworm runtime shared libs missing from minimal sandboxes
+#                     (libEGL.so.1, libGL.so.1, libGLX.so.0, libGLdispatch.so.0,
+#                      libgbm.so.1, libEGL_mesa.so.0, swrast_dri.so, libXdmcp,
+#                      libXfont2, libfontenc, libfreetype, libpixman, libunwind,
+#                      plus any unresolved ldd deps of Xvfb / xkbcomp / Wine)
+#   * wineprefix/   : (optional, default true) Pre-initialized offline WINEPREFIX
+#                     with DXVK 1.10.3 DLLs already installed
+#   * env.sh        : Sourceable environment setup script (sets PATH, WINE_BIN,
+#                     WINEPREFIX, LD_LIBRARY_PATH, XKB/DRI/EGL paths, xvfb helper)
+#   * run_xvfb.sh   : Self-contained headless Xvfb launcher for offline sandboxes
+#   * README.md     : Extraction (`tar -m` TTL-safe) and usage instructions
+
+on:
+  push:
+    branches:
+      - wine-bookworm-package
+  workflow_dispatch:
+    inputs:
+      wine_version:
+        description: 'Kron4ek Wine-Builds version'
+        required: false
+        default: '11.21'
+        type: string
+      wine_variant:
+        description: 'Wine archive variant (amd64-wow64 matches this repo)'
+        required: false
+        default: 'amd64-wow64'
+        type: string
+      dxvk_version:
+        description: 'DXVK release version'
+        required: false
+        default: '1.10.3'
+        type: string
+      include_wineprefix:
+        description: 'Pre-initialize an offline WINEPREFIX with DXVK DLLs installed'
+        required: false
+        default: true
+        type: boolean
+      prune_wine_docs:
+        description: 'Remove Wine manpages/headers to shrink bundle size'
+        required: false
+        default: true
+        type: boolean
+      split_chunk_mb:
+        description: 'Optional split size in MiB (0 = single .tar.xz, e.g. 44 for upload limits)'
+        required: false
+        default: '44'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package-wine-bookworm-env:
+    name: Package Wine + DXVK + Xvfb Bookworm Bundle (-9 .tar.xz)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+
+    steps:
+      - name: Install Bookworm runtime & Xvfb/EGL packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl xz-utils tar gzip coreutils findutils binutils file \
+            xvfb x11-xkb-utils xkb-data xfonts-base \
+            libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri libglx0 libglx-mesa0 \
+            libgles2 libgbm1 libglvnd0 libvulkan1 mesa-vulkan-drivers \
+            libx11-6 libx11-xcb1 libxext6 libxrender1 libxrandr2 libxcursor1 \
+            libxi6 libxfixes3 libxinerama1 libxkbcommon0 libxkbfile1 \
+            libfreetype6 libfontconfig1 libdbus-1-3 libgnutls30 libpcap0.8 \
+            libpulse0 libasound2 libudev1 libzstd1 zlib1g \
+            libxfont2 libfontenc1 libxdmcp6 libxau6 libpixman-1-0 libunwind8
+          cat /etc/os-release | head -n 4
+          ldd --version | head -n 1
+          Xvfb -version 2>&1 | head -n 3 || true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Wine (amd64-wow64) & DXVK
+        shell: bash
+        run: |
+          set -euo pipefail
+          WINE_VER="${{ inputs.wine_version || '11.21' }}"
+          WINE_VAR="${{ inputs.wine_variant || 'amd64-wow64' }}"
+          DXVK_VER="${{ inputs.dxvk_version || '1.10.3' }}"
+
+          WINE_DIR="wine-${WINE_VER}-${WINE_VAR}"
+          WINE_URL="https://github.com/Kron4ek/Wine-Builds/releases/download/${WINE_VER}/${WINE_DIR}.tar.xz"
+          DXVK_DIR="dxvk-${DXVK_VER}"
+          DXVK_URL="https://github.com/doitsujin/dxvk/releases/download/v${DXVK_VER}/${DXVK_DIR}.tar.gz"
+
+          mkdir -p /opt/dl /opt/wine /opt/dxvk
+          echo "Downloading $WINE_URL"
+          curl -fSL -o "/opt/dl/${WINE_DIR}.tar.xz" "$WINE_URL"
+          echo "Downloading $DXVK_URL"
+          curl -fSL -o "/opt/dl/${DXVK_DIR}.tar.gz" "$DXVK_URL"
+
+          xz -dc -T0 "/opt/dl/${WINE_DIR}.tar.xz" | tar -m -xf - -C /opt/wine
+          tar -m -xzf "/opt/dl/${DXVK_DIR}.tar.gz" -C /opt/dxvk
+
+          if [[ "${{ github.event_name == 'push' || inputs.prune_wine_docs }}" == "true" ]]; then
+            rm -rf "/opt/wine/${WINE_DIR}/share/man" "/opt/wine/${WINE_DIR}/include"
+          fi
+
+          ls -lh "/opt/wine/${WINE_DIR}/bin/wine" "/opt/dxvk/${DXVK_DIR}/x64/d3d11.dll"
+
+      - name: Stage self-contained Bookworm runtime bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          WINE_VER="${{ inputs.wine_version || '11.21' }}"
+          WINE_VAR="${{ inputs.wine_variant || 'amd64-wow64' }}"
+          DXVK_VER="${{ inputs.dxvk_version || '1.10.3' }}"
+          WINE_NAME="wine-${WINE_VER}-${WINE_VAR}"
+          DXVK_NAME="dxvk-${DXVK_VER}"
+
+          rm -rf stage
+          mkdir -p \
+            stage/wine \
+            stage/dxvk \
+            stage/xvfb/bin \
+            stage/xvfb/share/X11/xkb \
+            stage/xvfb/share/fonts/X11 \
+            stage/libs/x86_64-linux-gnu \
+            stage/libs/x86_64-linux-gnu/dri \
+            stage/libs/egl_vendor.d \
+            stage/libs/vulkan_icd.d
+
+          # 1. Stage Wine & DXVK
+          cp -a "/opt/wine/${WINE_NAME}" "stage/wine/${WINE_NAME}"
+          cp -a "/opt/dxvk/${DXVK_NAME}" "stage/dxvk/${DXVK_NAME}"
+
+          # 2. Stage Xvfb, xkbcomp, XKB data, and minimal fonts
+          cp -aL /usr/bin/Xvfb stage/xvfb/bin/Xvfb
+          cp -aL /usr/bin/xkbcomp stage/xvfb/bin/xkbcomp
+          chmod +x stage/xvfb/bin/Xvfb stage/xvfb/bin/xkbcomp
+          cp -a /usr/share/X11/xkb/. stage/xvfb/share/X11/xkb/
+          if [[ -d /usr/share/fonts/X11/misc ]]; then
+            mkdir -p stage/xvfb/share/fonts/X11/misc
+            cp -a /usr/share/fonts/X11/misc/. stage/xvfb/share/fonts/X11/misc/
+          fi
+
+          # 3. Stage EGL / GL / GLX / GBM / DRI software stack (missing in minimal sandboxes)
+          for pat in \
+            'libEGL.so*' 'libEGL_mesa.so*' 'libGL.so*' 'libGLX.so*' 'libGLX_mesa.so*' \
+            'libGLESv2.so*' 'libGLdispatch.so*' 'libgbm.so*' 'libglapi.so*' \
+            'libdrm.so*' 'libdrm_amdgpu.so*' 'libdrm_radeon.so*' 'libdrm_nouveau.so*' \
+            'libXfont2.so*' 'libfontenc.so*' 'libXdmcp.so*' 'libXau.so*' \
+            'libpixman-1.so*' 'libunwind.so*' 'libunwind-x86_64.so*' \
+            'libxshmfence.so*' 'libxcb-dri3.so*' 'libxcb-dri2.so*' 'libxcb-glx.so*' \
+            'libxcb-present.so*' 'libxcb-sync.so*' 'libxcb-xfixes.so*' 'libxcb-randr.so*' \
+            'libwayland-server.so*' 'libwayland-client.so*' 'libwayland-egl.so*' \
+            'libLLVM-15.so*' 'libelf.so*' 'libsensors.so*' 'libedit.so*'; do
+            find /usr/lib/x86_64-linux-gnu -maxdepth 1 \( -type f -o -type l \) -name "$pat" \
+              -exec cp -a {} stage/libs/x86_64-linux-gnu/ \;
+          done
+
+          # Mesa software rasterizer DRI driver (needed by libEGL_mesa / libGLX_mesa)
+          for dri in swrast_dri.so kms_swrast_dri.so; do
+            if [[ -e "/usr/lib/x86_64-linux-gnu/dri/${dri}" ]]; then
+              cp -aL "/usr/lib/x86_64-linux-gnu/dri/${dri}" stage/libs/x86_64-linux-gnu/dri/
+            fi
+          done
+
+          if [[ -f /usr/share/glvnd/egl_vendor.d/50_mesa.json ]]; then
+            cp -a /usr/share/glvnd/egl_vendor.d/50_mesa.json stage/libs/egl_vendor.d/
+          fi
+          if [[ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]]; then
+            cp -a /usr/share/vulkan/icd.d/lvp_icd.x86_64.json stage/libs/vulkan_icd.d/
+          fi
+
+          # Collect any remaining non-glibc shared libraries referenced by Xvfb, xkbcomp, or Wine
+          copy_ldd_deps() {
+            local bin="$1"
+            ldd "$bin" 2>/dev/null | awk '/=> \// {print $3}' | while read -r lib; do
+              local base
+              base="$(basename "$lib")"
+              case "$base" in
+                libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libgcc_s.so.*|ld-linux*.so.*|libstdc++.so.*)
+                  continue
+                  ;;
+              esac
+              if [[ ! -e "stage/libs/x86_64-linux-gnu/${base}" ]]; then
+                cp -aL "$lib" "stage/libs/x86_64-linux-gnu/${base}" || true
+              fi
+            done
+          }
+
+          copy_ldd_deps stage/xvfb/bin/Xvfb
+          copy_ldd_deps stage/xvfb/bin/xkbcomp
+          copy_ldd_deps "stage/wine/${WINE_NAME}/bin/wine"
+          copy_ldd_deps "stage/wine/${WINE_NAME}/bin/wineserver"
+          if [[ -f "stage/wine/${WINE_NAME}/lib/wine/x86_64-unix/winex11.so" ]]; then
+            copy_ldd_deps "stage/wine/${WINE_NAME}/lib/wine/x86_64-unix/winex11.so"
+          fi
+          if [[ -f "stage/wine/${WINE_NAME}/lib/wine/x86_64-unix/winevulkan.so" ]]; then
+            copy_ldd_deps "stage/wine/${WINE_NAME}/lib/wine/x86_64-unix/winevulkan.so"
+          fi
+
+          # 4. Optionally pre-initialize an offline WINEPREFIX with DXVK DLLs installed
+          if [[ "${{ github.event_name == 'push' || inputs.include_wineprefix }}" == "true" ]]; then
+            export WINEPREFIX="$(pwd)/stage/wineprefix"
+            export PATH="$(pwd)/stage/wine/${WINE_NAME}/bin:${PATH}"
+            export WINEDLLOVERRIDES="mscoree,mshtml="
+            export WINEDEBUG="-all"
+            mkdir -p "$WINEPREFIX"
+            wineboot --init
+            wineserver -w || true
+            cp -f "stage/dxvk/${DXVK_NAME}"/x64/*.dll "$WINEPREFIX/drive_c/windows/system32/"
+            if [[ -d "$WINEPREFIX/drive_c/windows/syswow64" ]]; then
+              cp -f "stage/dxvk/${DXVK_NAME}"/x32/*.dll "$WINEPREFIX/drive_c/windows/syswow64/"
+            fi
+          fi
+
+          # 5. Generate helper launcher for headless Xvfb inside offline sandboxes
+          cat > stage/run_xvfb.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          # Launch a command under the bundled headless Xvfb server.
+          # Usage: ./run_xvfb.sh [--display :99] [--geom 1280x720x24] -- <cmd> [args...]
+          _BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          source "${_BUNDLE_DIR}/env.sh"
+
+          DISP=":99"
+          GEOM="1280x720x24"
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --display) DISP="$2"; shift 2 ;;
+              --geom) GEOM="$2"; shift 2 ;;
+              --) shift; break ;;
+              *) break ;;
+            esac
+          done
+          if [[ $# -eq 0 ]]; then
+            echo "Usage: $(basename "$0") [--display :99] [--geom 1280x720x24] -- <cmd> [args...]" >&2
+            exit 2
+          fi
+
+          _XVFB_LOG="${_BUNDLE_DIR}/xvfb_${DISP#:}.log"
+          "${_BUNDLE_DIR}/xvfb/bin/Xvfb" "$DISP" \
+            -screen 0 "$GEOM" \
+            -nolisten tcp \
+            -noreset \
+            -xkbdir "${_BUNDLE_DIR}/xvfb/share/X11/xkb" \
+            -fp "${_BUNDLE_DIR}/xvfb/share/fonts/X11/misc,built-ins" \
+            >"$_XVFB_LOG" 2>&1 &
+          _XVFB_PID=$!
+          cleanup() {
+            kill "$_XVFB_PID" 2>/dev/null || true
+            wait "$_XVFB_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for _ in $(seq 1 50); do
+            if [[ -S "/tmp/.X11-unix/X${DISP#:}" ]]; then
+              break
+            fi
+            sleep 0.1
+          done
+
+          export DISPLAY="$DISP"
+          "$@"
+          EOF
+          chmod +x stage/run_xvfb.sh
+
+          # 6. Generate sourceable env.sh
+          cat > stage/env.sh <<EOF
+          #!/usr/bin/env bash
+          # Source inside an airgapped Debian Bookworm sandbox after extracting with \`tar -m\`:
+          #   source /path/to/wine_env/env.sh
+          _BUNDLE_DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+
+          export WINE_DIR="\${_BUNDLE_DIR}/wine/${WINE_NAME}"
+          export WINE_BIN="\${WINE_DIR}/bin/wine"
+          export DXVK_DIR="\${_BUNDLE_DIR}/dxvk/${DXVK_NAME}"
+          export WINEPREFIX="\${WINEPREFIX:-\${_BUNDLE_DIR}/wineprefix}"
+
+          export PATH="\${WINE_DIR}/bin:\${_BUNDLE_DIR}/xvfb/bin:\${PATH}"
+          export LD_LIBRARY_PATH="\${_BUNDLE_DIR}/libs/x86_64-linux-gnu\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
+          export LIBGL_DRIVERS_PATH="\${_BUNDLE_DIR}/libs/x86_64-linux-gnu/dri"
+          export __EGL_VENDOR_LIBRARY_DIRS="\${_BUNDLE_DIR}/libs/egl_vendor.d"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export WINEDLLOVERRIDES="\${WINEDLLOVERRIDES:-d3d11,d3d10core,d3d10,d3d10_1,d3d9,dxgi=n,b;mscoree,mshtml=}"
+          export XKB_CONFIG_ROOT="\${_BUNDLE_DIR}/xvfb/share/X11/xkb"
+          EOF
+          chmod +x stage/env.sh
+
+          cat > stage/README.md <<EOF
+          # panthor_lifted Debian Bookworm Wine + DXVK + Xvfb Bundle
+
+          ## 1. Extract (pass \`-m\` for \`vmaas_tiered_fs\` TTL safety)
+          \`\`\`bash
+          mkdir -p artifacts/wine_env
+          cat wine-dxvk-xvfb-bookworm-env.tar.xz* | xz -dc -T0 | tar -m -xf - -C artifacts/wine_env
+          \`\`\`
+
+          ## 2. Run AIO-Graphics-Test Headlessly on Lavapipe
+          \`\`\`bash
+          source artifacts/wine_env/env.sh
+          VULKEND_UNCAPPED=1 VULKEND_EXIT_DIAG=1 \\
+          VULKEND_HOST_ICD=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so \\
+          VULKEND_PROFILE=2 VULKEND_FAST_UMA_DESC=1 VULKEND_ASYNC_UMA_WRITES=1 \\
+          VULKEND_TRACE_JSON=vulkend_trace_v140_uncapped_lvp.json \\
+          artifacts/wine_env/run_xvfb.sh -- \\
+            ./repo/tools/run_dxvk_app.sh path/to/AIO-Graphics-Test-64bit.exe \\
+            2>&1 | tee aio_test_v140_uncapped_lvp_log.txt
+          \`\`\`
+          EOF
+
+          du -sh stage/*
+
+      - name: Verify extracted bundle headlessly on Bookworm
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -c '
+            set -euo pipefail
+            source stage/env.sh
+            for bin in \
+              stage/xvfb/bin/Xvfb \
+              stage/xvfb/bin/xkbcomp \
+              "$WINE_BIN" \
+              "$WINE_DIR/bin/wineserver"; do
+              if ldd "$bin" 2>/dev/null | grep -q "not found"; then
+                echo "ERROR: unresolved shared library in $bin" >&2
+                ldd "$bin" >&2
+                exit 1
+              fi
+            done
+            stage/run_xvfb.sh --display :98 -- "$WINE_BIN" --version
+            stage/run_xvfb.sh --display :98 -- "$WINE_BIN" cmd /c "echo Xvfb+Wine OK"
+            wineserver -w || true
+          '
+
+      - name: Package -9 .tar.xz bundle (and optional split chunks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          find stage -exec touch {} +
+          OUT="wine-dxvk-xvfb-bookworm-env.tar.xz"
+          tar -cf - -C stage . | xz -9 -T0 -c > "$OUT"
+          sha256sum "$OUT" > "${OUT}.sha256"
+          ls -lh "$OUT"
+          cat "${OUT}.sha256"
+
+          SPLIT_MB="${{ inputs.split_chunk_mb || '44' }}"
+          if [[ "$SPLIT_MB" =~ ^[1-9][0-9]*$ ]]; then
+            split -b "${SPLIT_MB}M" -a 2 "$OUT" "${OUT}_"
+            sha256sum "${OUT}_"* > "${OUT}.parts.sha256"
+            ls -lh "${OUT}_"*
+          fi
+
+      - name: Upload Bookworm Wine + DXVK + Xvfb bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-dxvk-xvfb-bookworm-env
+          path: |
+            wine-dxvk-xvfb-bookworm-env.tar.xz*
+          retention-days: 14
+          if-no-files-found: error
