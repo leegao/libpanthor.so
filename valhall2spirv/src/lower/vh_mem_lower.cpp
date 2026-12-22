@@ -1757,7 +1757,6 @@ bool VhMemLower::emit_bda_load_at_guest_va(VhLowerCtx &ctx, SpvId guest_va, uint
                                            SpvId *out_merged_words,
                                            SpvLabelId *out_merge_lbl) {
     const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
-    emitted_bda_store_ = true;
     const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 

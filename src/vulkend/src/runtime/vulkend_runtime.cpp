@@ -6174,7 +6174,43 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         }
         (void)populate_gpu_pt_fault_fb_locked(
             job.as_nr, static_cast<uint32_t *>(fault_alloc.cpu_ptr), job.srdt_va);
-        mark_uma_write_unbounded_locked();
+        {
+            bool has_srt_bufs = false;
+            for (const auto &tbl : job.srt_tables) {
+                if (!tbl.buffers.empty()) {
+                    has_srt_bufs = true;
+                    break;
+                }
+            }
+            bool bounded_ok = false;
+            if (!has_srt_bufs && job.fau.word_count >= 2u &&
+                job.as_nr < kMaxGpuPtAs && gpu_pts_[job.as_nr] && gpu_pts_[job.as_nr]->initialized()) {
+                bounded_ok = true;
+                for (uint32_t wi = 0; wi + 1u < job.fau.word_count; ++wi) {
+                    const uint64_t raw = (static_cast<uint64_t>(job.fau.words[wi + 1u]) << 32) |
+                                         static_cast<uint64_t>(job.fau.words[wi]);
+                    const uint64_t va = raw & 0x0000FFFFFFFFFFFFULL;
+                    if (va < 0x10000ULL || (raw >> 48) != 0ULL) continue;
+                    const uint64_t pg = va & ~0xFFFULL;
+                    uint64_t bda_out = 0ULL;
+                    size_t run_bytes = 0u;
+                    if (!gpu_pts_[job.as_nr]->lookup_contig_run(pg, pg + (16ULL << 20),
+                                                                VULKEND_ACCESS_WRITE,
+                                                                &bda_out, &run_bytes) ||
+                        run_bytes == 0u) {
+                        continue;
+                    }
+                    if (run_bytes >= (16ULL << 20)) {
+                        bounded_ok = false;
+                        break;
+                    }
+                    record_uma_write_range_locked(job.as_nr, pg, run_bytes);
+                }
+            }
+            if (!bounded_ok) {
+                mark_uma_write_unbounded_locked();
+            }
+        }
         prof_totals_.gpu_desc_walk_dispatches++;
     }
 

@@ -96,3 +96,32 @@ cp /tmp/radv_v121/profile_report.json docs/radv_baseline_v121.json
 python3 -B tools/profile_suite.py compare docs/radv_baseline_v121.json /tmp/radv_next/profile_report.json \
   --threshold-pct 15 --fail-on-regression
 ```
+
+---
+
+### AIO-Graphics-Test Benchmarks (RADV)
+
+Build in `Release` mode first (default CMake build type is unoptimized `-O0`):
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target panthor_emu -j$(nproc)
+```
+
+Run `--cube vk` / `--cube dx11` (omit `VULKEND_TRACE_JSON` when measuring FPS; `VULKEND_PROFILE=2` only prints end-of-run summary counters):
+
+```bash
+# Vulkan cube (5 s benchmark)
+VULKEND_UNCAPPED=1 VULKEND_HOST_ICD=auto VULKEND_PROFILE=2 \
+VULKEND_FAST_UMA_DESC=1 VULKEND_ASYNC_UMA_WRITES=1 \
+./tools/run_dxvk_app.sh ~/Downloads/AIO-Graphics-Test-64bit-2.4.0.exe \
+  --cube vk --bench 5 --autoclose 1
+
+# D3D11 cube (5 s benchmark)
+VULKEND_UNCAPPED=1 VULKEND_HOST_ICD=auto VULKEND_PROFILE=2 \
+VULKEND_FAST_UMA_DESC=1 VULKEND_ASYNC_UMA_WRITES=1 \
+./tools/run_dxvk_app.sh ~/Downloads/AIO-Graphics-Test-64bit-2.4.0.exe \
+  --cube dx11 --bench 5 --autoclose 1
+```
+
+Results are written to `AIO Results/Benchmark/AIO-Graphics-Test_bench_Vulkan.txt`, `AIO Results/Benchmark/AIO-Graphics-Test_bench_D3D11 Cube.txt`, and `AIO Results/Benchmark/AIO-Graphics-Test_bench.csv`.
