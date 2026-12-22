@@ -5270,16 +5270,23 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 /* Always emit an execution+memory barrier when starting a new render pass on a
                  * preserved resident RT, even if current_layout == rt_att_layout, so prior
                  * COLOR_ATTACHMENT_OUTPUT writes from an earlier pass or async slot are visible. */
-                if (resident_rts[i]->current_layout == rt_att_layout) {
+                const bool rt_same_layout = (resident_rts[i]->current_layout == rt_att_layout);
+                if (rt_same_layout) {
                     prof_totals_.same_layout_att_barriers++;
                 }
+                const VkPipelineStageFlags rt_src_stage =
+                    rt_same_layout
+                        ? (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                           VK_PIPELINE_STAGE_TRANSFER_BIT)
+                        : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
                 push_pass_barrier(rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT,
                                   resident_rts[i]->current_layout, rt_att_layout,
                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
                                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                                       (has_input_attachments ? static_cast<VkAccessFlags>(VK_ACCESS_INPUT_ATTACHMENT_READ_BIT) : 0u),
-                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                  rt_src_stage,
                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                                       (has_input_attachments ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u));
                 resident_rts[i]->current_layout = rt_att_layout;
@@ -5328,9 +5335,18 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
         if (pass->ds.enabled) {
             if (ds_resident_preserved && resident_ds) {
-                if (resident_ds->current_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+                const bool ds_same_layout =
+                    (resident_ds->current_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+                if (ds_same_layout) {
                     prof_totals_.same_layout_att_barriers++;
                 }
+                const VkPipelineStageFlags ds_src_stage =
+                    ds_same_layout
+                        ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                           VK_PIPELINE_STAGE_TRANSFER_BIT)
+                        : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
                 push_pass_barrier(ds_image.image, ds_aspect,
                                   resident_ds->current_layout,
                                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -5338,7 +5354,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                  ds_src_stage,
                                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
                 resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             } else if (transient_ds != nullptr) {

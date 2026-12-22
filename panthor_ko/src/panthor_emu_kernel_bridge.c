@@ -101,6 +101,9 @@ struct panthor_bo_gen_entry {
 static pthread_mutex_t g_bo_gen_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct panthor_bo_gen_entry g_bo_gen_slots[PANTHOR_BO_GEN_SLOTS];
 static _Atomic uint32_t g_prime_exported_count = 0;
+static uint64_t g_prime_export_gen = 0;
+static uint64_t g_last_prime_flushed_tl = 0;
+static uint64_t g_last_prime_flushed_export_gen = 0;
 
 extern void nterp_csf_bridge_flush_pending(void) __attribute__((weak));
 extern void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes) __attribute__((weak));
@@ -318,6 +321,7 @@ static void panthor_bo_gen_mark_prime_exported(uint32_t handle)
 		if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == handle) {
 			if (!g_bo_gen_slots[i].is_prime_exported) {
 				g_bo_gen_slots[i].is_prime_exported = true;
+				__atomic_fetch_add(&g_prime_export_gen, 1, __ATOMIC_RELEASE);
 				__atomic_fetch_add(&g_prime_exported_count, 1, __ATOMIC_RELEASE);
 			}
 			pthread_mutex_unlock(&g_bo_gen_lock);
@@ -335,7 +339,8 @@ static void panthor_bo_gen_mark_prime_exported(uint32_t handle)
 		g_bo_gen_slots[free_idx].no_mmap = false;
 		g_bo_gen_slots[free_idx].ever_mmapped = true;
 		g_bo_gen_slots[free_idx].is_prime_exported = true;
-		__atomic_fetch_add(&g_prime_exported_count, 1, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&g_prime_export_gen, 1, __ATOMIC_RELEASE);
+				__atomic_fetch_add(&g_prime_exported_count, 1, __ATOMIC_RELEASE);
 	}
 	pthread_mutex_unlock(&g_bo_gen_lock);
 }
@@ -425,6 +430,12 @@ static int panthor_bo_gen_flush_prime_exported(uint64_t waited_tl)
 		if (wn && wn[0] == '1')
 			return 0;
 	}
+	const uint64_t cur_export_gen = __atomic_load_n(&g_prime_export_gen, __ATOMIC_ACQUIRE);
+	if (waited_tl > 0 &&
+	    cur_export_gen == __atomic_load_n(&g_last_prime_flushed_export_gen, __ATOMIC_ACQUIRE) &&
+	    waited_tl <= __atomic_load_n(&g_last_prime_flushed_tl, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
 	uint64_t vas[64];
 	size_t sizes[64];
 	int n = 0;
@@ -443,6 +454,14 @@ static int panthor_bo_gen_flush_prime_exported(uint64_t waited_tl)
 			nterp_csf_bridge_flush_va_range_up_to_tl(vas[i], sizes[i], waited_tl);
 		else if (nterp_csf_bridge_flush_va_range)
 			nterp_csf_bridge_flush_va_range(vas[i], sizes[i]);
+	}
+	if (waited_tl > 0 && n > 0) {
+		uint64_t prev_tl = __atomic_load_n(&g_last_prime_flushed_tl, __ATOMIC_RELAXED);
+		while (waited_tl > prev_tl &&
+		       !__atomic_compare_exchange_n(&g_last_prime_flushed_tl, &prev_tl, waited_tl,
+						    true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+		}
+		__atomic_store_n(&g_last_prime_flushed_export_gen, cur_export_gen, __ATOMIC_RELEASE);
 	}
 	return n;
 }
@@ -1328,9 +1347,9 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		const int prime_n = skip_prime_flush ? 0 : panthor_bo_gen_flush_prime_exported(waited_tl);
 		const uint64_t t3 = panthor_trace_begin();
 		if (prime_n > 0 && t2 && t3 >= t2) {
-			panthor_trace_end(t2, "present_boundary",
+			panthor_trace_end(t2, "syncobj_prime_flush",
 					  "prime_bos", (uint64_t)prime_n,
-					  "prime_us", t3 - t2);
+					  "waited_tl", waited_tl);
 		}
 		panthor_trace_end(t0, "ioctl_syncobj_wait",
 				  "uk_us", (t0 && t1 >= t0) ? (t1 - t0) : 0ULL,
@@ -1366,9 +1385,9 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		const int prime_n = skip_prime_flush ? 0 : panthor_bo_gen_flush_prime_exported(waited_tl);
 		const uint64_t t3 = panthor_trace_begin();
 		if (prime_n > 0 && t2 && t3 >= t2) {
-			panthor_trace_end(t2, "present_boundary",
+			panthor_trace_end(t2, "syncobj_prime_flush",
 					  "prime_bos", (uint64_t)prime_n,
-					  "prime_us", t3 - t2);
+					  "waited_tl", waited_tl);
 		}
 		panthor_trace_end(t0, "ioctl_syncobj_timeline_wait",
 				  "uk_us", (t0 && t1 >= t0) ? (t1 - t0) : 0ULL,
