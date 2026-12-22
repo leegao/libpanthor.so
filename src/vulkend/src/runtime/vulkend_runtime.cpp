@@ -1827,7 +1827,6 @@ void VulkanRuntime::record_external_trace_slice(
     const char *k0, uint64_t v0,
     const char *k1, uint64_t v1) {
     if (!tracing_enabled()) return;
-    std::lock_guard<std::mutex> lock(exec_mu_);
     record_trace_slice_locked(name, cat, tid, ts_us, dur_us, 0u, 0u, false, k0, v0, k1, v1);
 }
 
@@ -1855,7 +1854,9 @@ void VulkanRuntime::record_trace_slice_locked(
     const char *k1, uint64_t v1,
     const char *k2, uint64_t v2,
     const char *k3, uint64_t v3) {
-    if (!tracing_enabled() || trace_events_.size() >= env_.trace_max_events) return;
+    if (!tracing_enabled()) return;
+    std::lock_guard<std::mutex> tlk(trace_mu_);
+    if (trace_events_.size() >= env_.trace_max_events) return;
     TraceEvent ev{};
     ev.name = name ? name : "";
     ev.cat = cat ? cat : "vulkend";
@@ -1884,7 +1885,9 @@ void VulkanRuntime::record_trace_slice_locked(
 
 void VulkanRuntime::record_trace_counter_locked(
     const char *name, uint64_t ts_us, const char *key, uint64_t val) {
-    if (!tracing_enabled() || trace_events_.size() >= env_.trace_max_events) return;
+    if (!tracing_enabled()) return;
+    std::lock_guard<std::mutex> tlk(trace_mu_);
+    if (trace_events_.size() >= env_.trace_max_events) return;
     TraceEvent ev{};
     ev.name = name ? name : "";
     ev.cat = "vulkend.counter";
@@ -1902,7 +1905,9 @@ void VulkanRuntime::record_trace_counter_locked(
 }
 
 void VulkanRuntime::write_trace_json_if_enabled() const {
-    if (env_.trace_json_path.empty() || trace_events_.empty()) return;
+    if (env_.trace_json_path.empty()) return;
+    std::lock_guard<std::mutex> tlk(trace_mu_);
+    if (trace_events_.empty()) return;
     const std::string tmp_path = env_.trace_json_path + ".tmp";
     std::ofstream ofs(tmp_path, std::ios::trunc);
     if (!ofs.is_open()) return;

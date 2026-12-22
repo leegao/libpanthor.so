@@ -1459,6 +1459,7 @@ private:
     FrameSlot frame_slots_[kMaxInFlightFrames]{};
     uint32_t active_slot_ = 0u;
     uint32_t max_inflight_ = 1u;
+    mutable std::mutex trace_mu_;
     std::vector<TraceEvent> trace_events_;
     uint64_t trace_t0_us_ = 0;
     uint64_t g2g_sync_fidx_ = 0;

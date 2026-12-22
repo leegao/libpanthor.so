@@ -714,7 +714,14 @@ enum csffw_opcode_ret lifted_csffw_dispatch_opcode(
         void *host_p = csffw_translate_va(st, sync_va, is_64 ? 8U : 4U);
         if (!host_p)
             return csffw_raise_invalid_insn_fault(st);
-        csffw_invoke_flush_hook(st, sync_va);
+        static int s_sync_add_flush = -1;
+        if (s_sync_add_flush < 0) {
+            const char *e = getenv("PANTHOR_SYNC_ADD_FLUSH");
+            s_sync_add_flush = (e && e[0] == '1') ? 1 : 0;
+        }
+        if (s_sync_add_flush) {
+            csffw_invoke_flush_hook(st, sync_va);
+        }
         if (is_64) {
             uint64_t v = csffw_read_reg64(st, val_reg);
             uint64_t before = is_add
