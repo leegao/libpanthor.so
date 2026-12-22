@@ -690,6 +690,7 @@ struct VulkendProfTotals {
     uint64_t reused_img_barriers = 0;
     uint64_t same_layout_att_barriers = 0;
     uint64_t bda_faults = 0;
+    uint64_t uma_async_va_flushes = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -708,7 +709,7 @@ struct VulkendEnvConfig {
     bool disk_cache = true;
     std::string pipeline_cache_dir;
     size_t resident_budget_bytes = 512u * 1024u * 1024u;
-    uint32_t max_inflight = 3u;
+    uint32_t max_inflight = 6u;
     bool wsi_zerocopy = true;
     uint32_t trace_flush_every_n = 16u;
     uint32_t trace_max_events = 200000u;
@@ -785,8 +786,8 @@ struct SamplerCacheKeyHash {
 /** Size in bytes of FaultFeedbackHeader (20 uint32_t words including vary_srdt_va). */
 static constexpr size_t kFaultFeedbackHeaderBytes = 80u;
 
-/** Phase 6F: Per-in-flight-frame command & descriptor ring slot (N = 3). */
-static constexpr uint32_t kMaxInFlightFrames = 3u;
+/** Phase 6F / v135: Per-in-flight-frame command & descriptor ring slot (N = 6). */
+static constexpr uint32_t kMaxInFlightFrames = 6u;
 
 struct FrameSlot {
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
@@ -797,6 +798,7 @@ struct FrameSlot {
     uint64_t timeline_value = 0;
     uint64_t submit_start_us = 0;
     uint64_t submit_end_us = 0;
+    uint32_t gfx_passes = 0;
     bool in_flight = false;
     bool has_uma_bda_writes = false;
     bool uma_write_unbounded = false;
@@ -1291,6 +1293,7 @@ private:
         VkDeviceSize buf_offset_base = 0;
         uint64_t bda_base = 0;
         bool via_udmabuf = false;
+        bool coherent = true;
     };
     struct SrdtCacheKey {
         uint32_t as_nr = 0;
@@ -1319,9 +1322,11 @@ private:
         std::vector<uint64_t> table_bo_gens;
         std::vector<uint8_t> table_bo_no_mmap;
         uint64_t lru_tick = 0;
+        uint64_t pt_gen_tex_mapped = 0;
+        uint64_t pt_gen_attr_mapped = 0;
         std::vector<vulkend::gpu::SrtTable> tables;
     };
-    static constexpr size_t kMaxSrdtCacheEntries = 256u;
+    static constexpr size_t kMaxSrdtCacheEntries = 1024u;
     std::unordered_map<SrdtCacheKey, CachedSrdtEntry, SrdtCacheKeyHash> srdt_cache_;
     uint64_t srdt_cache_lru_ = 0;
     struct ResidentImageRange {
@@ -1409,6 +1414,12 @@ private:
     void invalidate_uma_overlapping_caches_locked(const std::vector<UmaWriteRange> &ranges);
     bool wait_slots_for_va_range_locked(uint32_t as_nr, uint64_t va, size_t len,
                                         vulkend_stats_t *stats);
+    bool uma_all_slabs_coherent_locked() const;
+    uint64_t max_inflight_uma_timeline_for_range_locked(uint32_t as_nr, uint64_t guest_va,
+                                                        size_t size_bytes) const;
+    bool srdt_planes_mapped_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
+                                          const std::vector<vulkend::gpu::SrtTable> &tbls,
+                                          bool check_tex, bool check_attr);
     bool ensure_uma_writes_visible_to_cpu_locked(vulkend_stats_t *stats);
     bool ensure_uma_writes_visible_to_cpu_range_locked(uint32_t as_nr, uint64_t va, size_t len,
                                                        vulkend_stats_t *stats);

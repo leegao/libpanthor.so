@@ -145,11 +145,13 @@ struct panthor_syncobj_tl_entry {
 static pthread_mutex_t g_syncobj_tl_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct panthor_syncobj_tl_entry g_syncobj_tl[PANTHOR_SYNCOBJ_TL_SLOTS];
 static uint32_t g_syncobj_tl_cursor = 0;
+static _Atomic bool g_syncobj_tl_active = false;
 
 static void panthor_syncobj_tl_record(uint32_t handle, uint64_t guest_point, uint64_t host_val)
 {
 	if (handle == 0 || host_val == 0)
 		return;
+	__atomic_store_n(&g_syncobj_tl_active, true, __ATOMIC_RELEASE);
 	pthread_mutex_lock(&g_syncobj_tl_lock);
 	for (int i = 0; i < PANTHOR_SYNCOBJ_TL_SLOTS; i++) {
 		if (g_syncobj_tl[i].handle == handle && g_syncobj_tl[i].guest_point == guest_point) {
@@ -240,8 +242,10 @@ static void panthor_syncobj_tl_record_group_submit(const struct drm_panthor_grou
 }
 
 static int panthor_syncobj_wait_host_timeline(const u32 *handles, const u64 *points,
-					      u32 count, s64 timeout_nsec, u32 flags)
+					      u32 count, s64 timeout_nsec, u32 flags,
+					      uint64_t *out_target_tl)
 {
+	if (out_target_tl) *out_target_tl = 0;
 	if (!nterp_csf_bridge_wait_timeline_value || !handles || count == 0)
 		return 0;
 	const bool wait_all = (count == 1u) || ((flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0u);
@@ -265,6 +269,7 @@ static int panthor_syncobj_wait_host_timeline(const u32 *handles, const u64 *poi
 		}
 		target_host_val = (min_hv == UINT64_MAX) ? 0ULL : min_hv;
 	}
+	if (out_target_tl) *out_target_tl = target_host_val;
 	if (target_host_val == 0)
 		return 0;
 
@@ -1306,15 +1311,17 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			return -1;
 		}
 		const uint64_t t1 = panthor_trace_begin();
+		uint64_t waited_tl = 0;
 		ret = panthor_syncobj_wait_host_timeline((const u32 *)(uintptr_t)sw->handles, NULL,
-							 sw->count_handles, sw->timeout_nsec, sw->flags);
+							 sw->count_handles, sw->timeout_nsec, sw->flags, &waited_tl);
 		if (ret < 0) {
 			panthor_trace_end(t0, "ioctl_syncobj_wait", "handles", sw->count_handles, "rc", (uint64_t)(int64_t)ret);
 			errno = -ret;
 			return -1;
 		}
 		const uint64_t t2 = panthor_trace_begin();
-		const int prime_n = panthor_bo_gen_flush_prime_exported();
+		const bool skip_prime_flush = (waited_tl == 0 && __atomic_load_n(&g_syncobj_tl_active, __ATOMIC_ACQUIRE));
+		const int prime_n = skip_prime_flush ? 0 : panthor_bo_gen_flush_prime_exported();
 		const uint64_t t3 = panthor_trace_begin();
 		if (prime_n > 0 && t2 && t3 >= t2) {
 			panthor_trace_end(t2, "present_boundary",
@@ -1341,16 +1348,18 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			return -1;
 		}
 		const uint64_t t1 = panthor_trace_begin();
+		uint64_t waited_tl = 0;
 		ret = panthor_syncobj_wait_host_timeline((const u32 *)(uintptr_t)sw->handles,
 							 (const u64 *)(uintptr_t)sw->points,
-							 sw->count_handles, sw->timeout_nsec, sw->flags);
+							 sw->count_handles, sw->timeout_nsec, sw->flags, &waited_tl);
 		if (ret < 0) {
 			panthor_trace_end(t0, "ioctl_syncobj_timeline_wait", "handles", sw->count_handles, "rc", (uint64_t)(int64_t)ret);
 			errno = -ret;
 			return -1;
 		}
 		const uint64_t t2 = panthor_trace_begin();
-		const int prime_n = panthor_bo_gen_flush_prime_exported();
+		const bool skip_prime_flush = (waited_tl == 0 && __atomic_load_n(&g_syncobj_tl_active, __ATOMIC_ACQUIRE));
+		const int prime_n = skip_prime_flush ? 0 : panthor_bo_gen_flush_prime_exported();
 		const uint64_t t3 = panthor_trace_begin();
 		if (prime_n > 0 && t2 && t3 >= t2) {
 			panthor_trace_end(t2, "present_boundary",

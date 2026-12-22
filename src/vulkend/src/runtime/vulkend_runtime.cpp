@@ -1959,6 +1959,7 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"bda_tbl_reuse\":" << prof_totals_.bda_table_reuse_hits
         << ",\"srdt_bo_gen_hits\":" << prof_totals_.srdt_bo_gen_hits
         << ",\"bda_faults\":" << prof_totals_.bda_faults
+        << ",\"uma_async_va_flushes\":" << prof_totals_.uma_async_va_flushes
         << "}}\n";
     ofs << "]}\n";
     ofs.close();
@@ -1994,7 +1995,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu srdt_bg_hits=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
-                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu\n",
+                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2088,7 +2089,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.gpu_desc_walk_dispatches),
                      static_cast<unsigned long long>(prof_totals_.reused_img_barriers),
                      static_cast<unsigned long long>(prof_totals_.same_layout_att_barriers),
-                     static_cast<unsigned long long>(prof_totals_.bda_faults));
+                     static_cast<unsigned long long>(prof_totals_.bda_faults),
+                     static_cast<unsigned long long>(prof_totals_.uma_async_va_flushes));
         std::fflush(stderr);
     }
 }
@@ -2170,7 +2172,8 @@ void VulkanRuntime::sample_slot_gpu_timestamp_locked(FrameSlot &slot, uint32_t s
             const uint64_t launch_us = (ref_end > 0ULL && start_us >= ref_end) ? (start_us - ref_end) : 0ULL;
             record_trace_slice_locked("gpu_batch", "vulkend.gpu", kTraceTidGpuSlotBase + slot_idx,
                                       start_us, dur_us, slot_idx, 1u, true,
-                                      "launch_us", launch_us);
+                                      "launch_us", launch_us,
+                                      "gfx_passes", static_cast<uint64_t>(slot.gfx_passes));
         }
     }
 }
@@ -3333,6 +3336,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             slot.timeline_value = done_val;
             slot.submit_start_us = sub_start_us;
             slot.submit_end_us = sub_end_us;
+            slot.gfx_passes = batch_gfx;
             slot.in_flight = true;
             slot.has_uma_bda_writes = batch_uma_writes;
             slot.uma_write_unbounded = batch_uma_unbounded;
@@ -3375,6 +3379,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     }
 
     frame_slots_[active_slot_].submit_start_us = sub_start_us;
+    frame_slots_[active_slot_].gfx_passes = batch_gfx;
     sub_ok = submit_and_wait_timeline(cmd, &done_val, stats);
     const auto t_sub1 = record_time ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
@@ -3750,6 +3755,7 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
             slab.mem = mem;
             slab.buf_offset_base = sub_off;
             slab.bda_base = bda + static_cast<uint64_t>(sub_off);
+            slab.coherent = require_coherent;
             staged.push_back(slab);
         }
         for (const auto &s : staged) imported_slabs_.push_back(s);
@@ -3852,6 +3858,7 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
                     slab.buf_offset_base = 0u;
                     slab.bda_base = bda;
                     slab.via_udmabuf = true;
+                    slab.coherent = req_coh;
                     staged.push_back(slab);
                 }
                 if (chunk_ok) {
@@ -6131,6 +6138,26 @@ int VulkanRuntime::flush_pending(vulkend_stats_t *stats) {
     return flush_pending_ex(VULKEND_FLUSH_FULL_D2H, stats);
 }
 
+bool VulkanRuntime::uma_all_slabs_coherent_locked() const {
+    for (const auto &s : imported_slabs_) {
+        if (!s.coherent) return false;
+    }
+    return true;
+}
+
+uint64_t VulkanRuntime::max_inflight_uma_timeline_for_range_locked(uint32_t as_nr, uint64_t guest_va,
+                                                                   size_t size_bytes) const {
+    uint64_t max_tl = 0u;
+    for (uint32_t si = 0; si < max_inflight_; ++si) {
+        const FrameSlot &slot = frame_slots_[si];
+        if (!slot.in_flight || !slot.has_uma_bda_writes) continue;
+        if (slot_has_uma_writes_overlapping_locked(slot, as_nr, guest_va, size_bytes)) {
+            if (slot.timeline_value > max_tl) max_tl = slot.timeline_value;
+        }
+    }
+    return max_tl;
+}
+
 int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
                                   size_t size_bytes, vulkend_stats_t *stats) {
     {
@@ -6141,7 +6168,7 @@ int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
         }
     }
     demand_d2h_.disarm_all();
-    std::lock_guard<std::mutex> lock(exec_mu_);
+    std::unique_lock<std::mutex> lock(exec_mu_);
     if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes) &&
         !has_pending_uma_writes_overlapping_locked(as_nr, guest_va, size_bytes)) {
         return 0;
@@ -6170,7 +6197,37 @@ int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
     const bool need_surface_flush = (size_bytes == 0) || !overlap_keys.empty();
     const bool need_batch_flush =
         need_surface_flush || batch_has_uma_writes_overlapping_locked(as_nr, guest_va, size_bytes);
+    const bool can_async_uma_tl =
+        (!need_surface_flush && max_inflight_ > 1u && has_timeline_sem_ &&
+         timeline_sem_ != VK_NULL_HANDLE && vk_.wait_semaphores && env_.async_uma_writes &&
+         uma_all_slabs_coherent_locked());
     bool ok = true;
+    if (can_async_uma_tl) {
+        if (need_batch_flush) {
+            ok = flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/false);
+        }
+        const uint64_t target_tl =
+            max_inflight_uma_timeline_for_range_locked(as_nr, guest_va, size_bytes);
+        prof_totals_.uma_async_va_flushes++;
+        if (stats) stats->demand_d2h_faults = prof_totals_.demand_d2h_faults;
+        const uint32_t tr_slot = active_slot_;
+        lock.unlock();
+        if (ok && target_tl > 0u && get_timeline_value() < target_tl) {
+            if (wait_timeline_value(target_tl, UINT64_MAX) < 0) ok = false;
+        }
+        if (tracing_enabled()) {
+            const uint64_t ts_fva1 = trace_now_us();
+            std::lock_guard<std::mutex> tlock(exec_mu_);
+            record_trace_slice_locked("flush_va_range", "vulkend.sync", kTraceTidSync,
+                                      ts_fva0, ts_fva1 >= ts_fva0 ? ts_fva1 - ts_fva0 : 0ULL,
+                                      tr_slot, 0u, false,
+                                      "as_nr", as_nr,
+                                      "size_bytes", static_cast<uint64_t>(size_bytes),
+                                      "async_tl", 1ULL,
+                                      "tl_val", target_tl);
+        }
+        return ok ? 0 : -1;
+    }
     if (need_batch_flush) {
         ok = flush_batch_locked(stats,
                                 /*flush_surfaces=*/need_surface_flush,
@@ -6190,7 +6247,8 @@ int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
                                   ts_fva0, ts_fva1 >= ts_fva0 ? ts_fva1 - ts_fva0 : 0ULL,
                                   active_slot_, 0u, false,
                                   "as_nr", as_nr,
-                                  "size_bytes", static_cast<uint64_t>(size_bytes));
+                                  "size_bytes", static_cast<uint64_t>(size_bytes),
+                                  "async_tl", 0ULL);
     }
     if (stats) stats->demand_d2h_faults = prof_totals_.demand_d2h_faults;
     return ok ? 0 : -1;

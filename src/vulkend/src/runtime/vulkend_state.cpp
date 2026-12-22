@@ -1029,6 +1029,8 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     entry.dir_bo_gen = has_dir_bo_gen ? cur_dir_bo_gen : 0u;
     entry.dir_bo_no_mmap = has_dir_bo_gen ? cur_dir_no_mmap : false;
     entry.uma_write_epoch = uma_write_epoch_;
+    entry.pt_gen_tex_mapped = 0u;
+    entry.pt_gen_attr_mapped = 0u;
     entry.table_bo_gens.assign(decoded.size(), 0u);
     entry.table_bo_no_mmap.assign(decoded.size(), 0u);
     if (env_.bo_gen_tracking) {
@@ -1046,6 +1048,52 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     entry.lru_tick = ++srdt_cache_lru_;
     entry.tables = std::move(decoded);
     *out_tables = &entry.tables;
+    return true;
+}
+
+bool VulkanRuntime::srdt_planes_mapped_cached_locked(
+    uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
+    const std::vector<vulkend::gpu::SrtTable> &tbls,
+    bool check_tex, bool check_attr) {
+    if (tbls.empty() || (!check_tex && !check_attr)) return true;
+    if (as_nr >= kMaxGpuPtAs || !gpu_pts_[as_nr] || !gpu_pts_[as_nr]->initialized()) return false;
+    const uint64_t pt_gen = prof_totals_.gpu_pt_maps + prof_totals_.gpu_pt_unmaps + 1ULL;
+    CachedSrdtEntry *cached_entry = nullptr;
+    if (env_.srdt_cache && srdt_va != 0u && table_count > 0u) {
+        const uint32_t clamped = std::min<uint32_t>(table_count, 64u);
+        auto it = srdt_cache_.find(SrdtCacheKey{as_nr, srdt_va, clamped});
+        if (it != srdt_cache_.end() && &it->second.tables == &tbls) {
+            cached_entry = &it->second;
+            const bool tex_ok = !check_tex || (cached_entry->pt_gen_tex_mapped == pt_gen);
+            const bool attr_ok = !check_attr || (cached_entry->pt_gen_attr_mapped == pt_gen);
+            if (tex_ok && attr_ok) return true;
+        }
+    }
+    auto pt_page_mapped = [&](uint64_t va) -> bool {
+        if (va == 0ULL) return true;
+        uint64_t dummy = 0ULL;
+        size_t dbytes = 0u;
+        const uint64_t pg = va & ~0xFFFULL;
+        return gpu_pts_[as_nr]->lookup_contig_run(pg, pg + 4096ULL, VULKEND_ACCESS_READ, &dummy, &dbytes) &&
+               dbytes >= 4096u;
+    };
+    for (const auto &tbl : tbls) {
+        for (const auto &td : tbl.textures) {
+            if (td.plane_va == 0 || td.surface_bytes == 0) continue;
+            if (td.is_attr && !check_attr) continue;
+            if (!td.is_attr && !check_tex) continue;
+            if (!pt_page_mapped(td.plane_va)) return false;
+            for (const auto &sm : td.extra_mips) {
+                if (sm.plane_va != 0 && sm.surface_bytes != 0 && !pt_page_mapped(sm.plane_va)) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (cached_entry) {
+        if (check_tex) cached_entry->pt_gen_tex_mapped = pt_gen;
+        if (check_attr) cached_entry->pt_gen_attr_mapped = pt_gen;
+    }
     return true;
 }
 
@@ -3552,21 +3600,24 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     if (prof_fine) {
         prof_totals_.rt_preload_ms += std::chrono::duration<double, std::milli>(t_gfx_state0 - t_gfx_rt_preload0).count();
     }
-    std::vector<VkVertexInputBindingDescription> vk_vbinds(pass->vertex_binding_count);
-    std::vector<VkVertexInputBindingDivisorDescriptionEXT> vk_divisors;
-    for (uint32_t i = 0; i < pass->vertex_binding_count; ++i) {
+    const uint32_t vbind_count = std::min<uint32_t>(pass->vertex_binding_count, VULKEND_MAX_VERTEX_BINDINGS);
+    const uint32_t vattr_count = std::min<uint32_t>(pass->vertex_attr_count, VULKEND_MAX_VERTEX_ATTRS);
+    VkVertexInputBindingDescription vk_vbinds[VULKEND_MAX_VERTEX_BINDINGS];
+    VkVertexInputBindingDivisorDescriptionEXT vk_divisors[VULKEND_MAX_VERTEX_BINDINGS];
+    uint32_t vk_divisor_count = 0u;
+    for (uint32_t i = 0; i < vbind_count; ++i) {
         vk_vbinds[i].binding = pass->vertex_bindings[i].binding;
         vk_vbinds[i].stride = pass->vertex_bindings[i].stride;
         vk_vbinds[i].inputRate = pass->vertex_bindings[i].input_rate;
         if (pass->vertex_bindings[i].divisor_zero || pass->vertex_bindings[i].divisor > 1u) {
-            VkVertexInputBindingDivisorDescriptionEXT dd{};
-            dd.binding = pass->vertex_bindings[i].binding;
-            dd.divisor = pass->vertex_bindings[i].divisor_zero ? 0u : pass->vertex_bindings[i].divisor;
-            vk_divisors.push_back(dd);
+            vk_divisors[vk_divisor_count].binding = pass->vertex_bindings[i].binding;
+            vk_divisors[vk_divisor_count].divisor =
+                pass->vertex_bindings[i].divisor_zero ? 0u : pass->vertex_bindings[i].divisor;
+            ++vk_divisor_count;
         }
     }
-    std::vector<VkVertexInputAttributeDescription> vk_vattrs(pass->vertex_attr_count);
-    for (uint32_t i = 0; i < pass->vertex_attr_count; ++i) {
+    VkVertexInputAttributeDescription vk_vattrs[VULKEND_MAX_VERTEX_ATTRS];
+    for (uint32_t i = 0; i < vattr_count; ++i) {
         vk_vattrs[i].location = pass->vertex_attrs[i].location;
         vk_vattrs[i].binding = pass->vertex_attrs[i].binding;
         vk_vattrs[i].format = pass->vertex_attrs[i].format;
@@ -3575,17 +3626,17 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
     VkPipelineVertexInputDivisorStateCreateInfoEXT div_ci{
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT};
-    div_ci.vertexBindingDivisorCount = static_cast<uint32_t>(vk_divisors.size());
-    div_ci.pVertexBindingDivisors = vk_divisors.empty() ? nullptr : vk_divisors.data();
+    div_ci.vertexBindingDivisorCount = vk_divisor_count;
+    div_ci.pVertexBindingDivisors = vk_divisor_count ? vk_divisors : nullptr;
 
     VkPipelineVertexInputStateCreateInfo vi_ci{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    if (!vk_divisors.empty() && has_vertex_divisor_) {
+    if (vk_divisor_count > 0u && has_vertex_divisor_) {
         vi_ci.pNext = &div_ci;
     }
-    vi_ci.vertexBindingDescriptionCount = static_cast<uint32_t>(vk_vbinds.size());
-    vi_ci.pVertexBindingDescriptions = vk_vbinds.empty() ? nullptr : vk_vbinds.data();
-    vi_ci.vertexAttributeDescriptionCount = static_cast<uint32_t>(vk_vattrs.size());
-    vi_ci.pVertexAttributeDescriptions = vk_vattrs.empty() ? nullptr : vk_vattrs.data();
+    vi_ci.vertexBindingDescriptionCount = vbind_count;
+    vi_ci.pVertexBindingDescriptions = vbind_count ? vk_vbinds : nullptr;
+    vi_ci.vertexAttributeDescriptionCount = vattr_count;
+    vi_ci.pVertexAttributeDescriptions = vattr_count ? vk_vattrs : nullptr;
 
     VkPipelineInputAssemblyStateCreateInfo ia_ci{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia_ci.topology = pass->topology;
@@ -3799,14 +3850,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         state_hash = fnv1a_mix(state_hash, cb_atts, pass->rt_count * sizeof(VkPipelineColorBlendAttachmentState));
     }
     state_hash = fnv1a_mix(state_hash, blend_hashes, pass->rt_count * sizeof(uint64_t));
-    if (!vk_vbinds.empty()) {
-        state_hash = fnv1a_mix(state_hash, vk_vbinds.data(), vk_vbinds.size() * sizeof(VkVertexInputBindingDescription));
+    if (vbind_count > 0u) {
+        state_hash = fnv1a_mix(state_hash, vk_vbinds, vbind_count * sizeof(VkVertexInputBindingDescription));
     }
-    if (!vk_divisors.empty()) {
-        state_hash = fnv1a_mix(state_hash, vk_divisors.data(), vk_divisors.size() * sizeof(VkVertexInputBindingDivisorDescriptionEXT));
+    if (vk_divisor_count > 0u) {
+        state_hash = fnv1a_mix(state_hash, vk_divisors, vk_divisor_count * sizeof(VkVertexInputBindingDivisorDescriptionEXT));
     }
-    if (!vk_vattrs.empty()) {
-        state_hash = fnv1a_mix(state_hash, vk_vattrs.data(), vk_vattrs.size() * sizeof(VkVertexInputAttributeDescription));
+    if (vattr_count > 0u) {
+        state_hash = fnv1a_mix(state_hash, vk_vattrs, vattr_count * sizeof(VkVertexInputAttributeDescription));
     }
 
     vulkend_shader_request_t vs_req{};
@@ -3858,34 +3909,29 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                                           pass->vs_vary_srt_table_count, &vs_vary_srt_tables_ptr);
                 }
                 predecoded_srdts = true;
-                auto planes_mapped = [&](const std::vector<vulkend::gpu::SrtTable> &tbls, bool check_tex, bool check_attr) -> bool {
-                    for (const auto &tbl : tbls) {
-                        for (const auto &td : tbl.textures) {
-                            if (td.plane_va == 0 || td.surface_bytes == 0) continue;
-                            if (td.is_attr && !check_attr) continue;
-                            if (!td.is_attr && !check_tex) continue;
-                            if (!pt_page_mapped(td.plane_va)) return false;
-                            for (const auto &sm : td.extra_mips) {
-                                if (sm.plane_va != 0 && sm.surface_bytes != 0 && !pt_page_mapped(sm.plane_va)) {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    return true;
-                };
-                const auto &eff_vs = (pass->vs_srdt_va != 0 && pass->vs_srdt_va == pass->fs_srdt_va)
-                                         ? *fs_srt_tables_ptr
-                                         : (!vs_srt_tables_ptr->empty() ? *vs_srt_tables_ptr : *fs_srt_tables_ptr);
-                const auto &eff_vary = (pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->vs_srdt_va)
-                                           ? eff_vs
-                                           : ((pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->fs_srdt_va)
-                                                  ? *fs_srt_tables_ptr
-                                                  : (!vs_vary_srt_tables_ptr->empty() ? *vs_vary_srt_tables_ptr : eff_vs));
-                if ((pass->frag_use_bda_tex && !planes_mapped(*fs_srt_tables_ptr, true, false)) ||
+                const bool vs_uses_fs = (pass->vs_srdt_va != 0 && pass->vs_srdt_va == pass->fs_srdt_va) ||
+                                        vs_srt_tables_ptr->empty();
+                const auto &eff_vs = vs_uses_fs ? *fs_srt_tables_ptr : *vs_srt_tables_ptr;
+                const uint64_t eff_vs_va = vs_uses_fs ? pass->fs_srdt_va : pass->vs_srdt_va;
+                const uint32_t eff_vs_cnt = vs_uses_fs ? pass->fs_srt_table_count : pass->vs_srt_table_count;
+                const bool vary_uses_vs = (pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->vs_srdt_va);
+                const bool vary_uses_fs = !vary_uses_vs && (pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va == pass->fs_srdt_va);
+                const bool vary_fallback_vs = !vary_uses_vs && !vary_uses_fs && vs_vary_srt_tables_ptr->empty();
+                const auto &eff_vary = vary_uses_vs ? eff_vs
+                                     : (vary_uses_fs ? *fs_srt_tables_ptr
+                                     : (vary_fallback_vs ? eff_vs : *vs_vary_srt_tables_ptr));
+                const uint64_t eff_vary_va = (vary_uses_vs || vary_fallback_vs) ? eff_vs_va
+                                           : (vary_uses_fs ? pass->fs_srdt_va : pass->vs_vary_srdt_va);
+                const uint32_t eff_vary_cnt = (vary_uses_vs || vary_fallback_vs) ? eff_vs_cnt
+                                            : (vary_uses_fs ? pass->fs_srt_table_count : pass->vs_vary_srt_table_count);
+                if ((pass->frag_use_bda_tex &&
+                     !srdt_planes_mapped_cached_locked(pass->as_nr, pass->fs_srdt_va, pass->fs_srt_table_count,
+                                                       *fs_srt_tables_ptr, true, false)) ||
                     ((pass->vs_use_bda_tex || pass->vs_use_bda_attr) &&
-                     (!planes_mapped(eff_vs, pass->vs_use_bda_tex, pass->vs_use_bda_attr) ||
-                      !planes_mapped(eff_vary, pass->vs_use_bda_tex, pass->vs_use_bda_attr)))) {
+                     (!srdt_planes_mapped_cached_locked(pass->as_nr, eff_vs_va, eff_vs_cnt,
+                                                        eff_vs, pass->vs_use_bda_tex, pass->vs_use_bda_attr) ||
+                      !srdt_planes_mapped_cached_locked(pass->as_nr, eff_vary_va, eff_vary_cnt,
+                                                        eff_vary, pass->vs_use_bda_tex, pass->vs_use_bda_attr)))) {
                     use_gfx_gpu_desc_walk = false;
                 }
             }
