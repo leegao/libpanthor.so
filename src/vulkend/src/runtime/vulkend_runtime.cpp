@@ -1298,6 +1298,9 @@ bool VulkanRuntime::init_arena(size_t bytes) {
     arena_.capacity = cap;
     arena_.head = 0;
     arena_.tail = 0;
+    arena_.batch_start_offset = 0;
+    arena_.batch_has_allocs = false;
+    arena_.wrapped = false;
     arena_.current_batch_id = 1;
     return true;
 }
@@ -1960,6 +1963,8 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"srdt_bo_gen_hits\":" << prof_totals_.srdt_bo_gen_hits
         << ",\"bda_faults\":" << prof_totals_.bda_faults
         << ",\"uma_async_va_flushes\":" << prof_totals_.uma_async_va_flushes
+        << ",\"arena_wraps\":" << prof_totals_.arena_wraps
+        << ",\"arena_slot_reclaims\":" << prof_totals_.arena_slot_reclaims
         << "}}\n";
     ofs << "]}\n";
     ofs.close();
@@ -1995,7 +2000,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu srdt_bg_hits=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
-                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu\n",
+                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu arena_wraps=%llu arena_slot_reclaims=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2090,7 +2095,9 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.reused_img_barriers),
                      static_cast<unsigned long long>(prof_totals_.same_layout_att_barriers),
                      static_cast<unsigned long long>(prof_totals_.bda_faults),
-                     static_cast<unsigned long long>(prof_totals_.uma_async_va_flushes));
+                     static_cast<unsigned long long>(prof_totals_.uma_async_va_flushes),
+                     static_cast<unsigned long long>(prof_totals_.arena_wraps),
+                     static_cast<unsigned long long>(prof_totals_.arena_slot_reclaims));
         std::fflush(stderr);
     }
 }
@@ -2486,22 +2493,79 @@ void VulkanRuntime::destroy() {
 bool VulkanRuntime::arena_alloc(size_t size, size_t align,
                                 ArenaAllocation *out_alloc, vulkend_stats_t *stats) {
     if (!out_alloc || arena_.slab_buf == VK_NULL_HANDLE) return false;
-    size_t a = std::max<size_t>(align, 64u);
-    size_t sz = std::max<size_t>(size, 64u);
+    const size_t a = std::max<size_t>(align, 64u);
+    const size_t sz = std::max<size_t>(size, 64u);
+    const size_t cap = static_cast<size_t>(arena_.capacity);
+    if (sz > cap) return false;
 
-    size_t aligned_head = align_up(static_cast<size_t>(arena_.head), a);
-    if (aligned_head + sz > static_cast<size_t>(arena_.capacity)) {
-        arena_reclaim_completed(stats);
-        aligned_head = align_up(static_cast<size_t>(arena_.head), a);
-        if (aligned_head + sz > static_cast<size_t>(arena_.capacity)) {
-            if (sz <= static_cast<size_t>(arena_.tail) || arena_.pending.empty()) {
-                aligned_head = 0;
-            } else {
-                return false;
+    auto compute_live_start = [&]() -> std::pair<bool, size_t> {
+        for (const auto &pb : arena_.pending) {
+            if (pb.has_allocs) {
+                return {true, static_cast<size_t>(pb.start_offset)};
             }
         }
-    }
+        if (arena_.batch_has_allocs) {
+            return {true, static_cast<size_t>(arena_.batch_start_offset)};
+        }
+        return {false, 0u};
+    };
 
+    size_t aligned_head = 0u;
+    bool placed = false;
+    for (int attempt = 0; attempt <= static_cast<int>(kMaxInFlightFrames) + 1; ++attempt) {
+        auto [has_live, live_start] = compute_live_start();
+        if (!has_live) {
+            arena_.head = 0;
+            arena_.tail = 0;
+            arena_.batch_start_offset = 0;
+            arena_.wrapped = false;
+            aligned_head = 0u;
+            if (sz <= cap) {
+                placed = true;
+                break;
+            }
+            return false;
+        }
+
+        if (!arena_.wrapped) {
+            const size_t cand = align_up(static_cast<size_t>(arena_.head), a);
+            if (cand + sz <= cap) {
+                aligned_head = cand;
+                placed = true;
+                break;
+            }
+            if (sz < live_start) {
+                aligned_head = 0u;
+                arena_.wrapped = true;
+                prof_totals_.arena_wraps++;
+                placed = true;
+                break;
+            }
+        } else {
+            const size_t cand = align_up(static_cast<size_t>(arena_.head), a);
+            if (cand + sz < live_start) {
+                aligned_head = cand;
+                placed = true;
+                break;
+            }
+        }
+
+        if (attempt == 0) {
+            (void)reclaim_completed_slots_locked(stats);
+            arena_reclaim_completed(stats);
+        } else {
+            if (!reclaim_oldest_inflight_slot_locked(stats)) {
+                break;
+            }
+            prof_totals_.arena_slot_reclaims++;
+        }
+    }
+    if (!placed) return false;
+
+    if (!arena_.batch_has_allocs) {
+        arena_.batch_start_offset = aligned_head;
+        arena_.batch_has_allocs = true;
+    }
     arena_.head = aligned_head + sz;
     out_alloc->buffer = arena_.slab_buf;
     out_alloc->offset = aligned_head;
@@ -2517,13 +2581,22 @@ void VulkanRuntime::arena_commit_batch(uint64_t timeline_value) {
     FrameArena::PendingBatch b{};
     b.batch_id = arena_.current_batch_id++;
     b.timeline_value = timeline_value;
+    b.start_offset = arena_.batch_has_allocs ? arena_.batch_start_offset : arena_.head;
     b.end_offset = arena_.head;
+    b.has_allocs = arena_.batch_has_allocs;
     arena_.pending.push_back(b);
+    arena_.batch_start_offset = arena_.head;
+    arena_.batch_has_allocs = false;
 }
 
 void VulkanRuntime::arena_reclaim_completed(vulkend_stats_t *stats) {
     if (arena_.pending.empty()) {
-        arena_.tail = arena_.head;
+        if (!arena_.batch_has_allocs) {
+            arena_.head = 0;
+            arena_.tail = 0;
+            arena_.batch_start_offset = 0;
+            arena_.wrapped = false;
+        }
         return;
     }
     uint64_t completed = 0;
@@ -2535,14 +2608,45 @@ void VulkanRuntime::arena_reclaim_completed(vulkend_stats_t *stats) {
         completed = UINT64_MAX;
     }
 
-    while (!arena_.pending.empty() && arena_.pending.front().timeline_value <= completed) {
+    /* Do not free arena memory for batches whose FrameSlot has not yet been
+     * reclaimed (reclaim_slot_locked still reads slot.fault_checks from it). */
+    uint64_t min_inflight_slot_tl = UINT64_MAX;
+    for (uint32_t si = 0; si < max_inflight_; ++si) {
+        if (frame_slots_[si].in_flight && frame_slots_[si].timeline_value > 0u &&
+            frame_slots_[si].timeline_value < min_inflight_slot_tl) {
+            min_inflight_slot_tl = frame_slots_[si].timeline_value;
+        }
+    }
+
+    while (!arena_.pending.empty() &&
+           arena_.pending.front().timeline_value <= completed &&
+           arena_.pending.front().timeline_value < min_inflight_slot_tl) {
         arena_.tail = arena_.pending.front().end_offset;
         arena_.pending.pop_front();
         if (stats) stats->arena_reclaimed_batches++;
     }
-    if (arena_.pending.empty()) {
+
+    bool has_live = false;
+    VkDeviceSize live_start = 0;
+    for (const auto &pb : arena_.pending) {
+        if (pb.has_allocs) {
+            has_live = true;
+            live_start = pb.start_offset;
+            break;
+        }
+    }
+    if (!has_live && arena_.batch_has_allocs) {
+        has_live = true;
+        live_start = arena_.batch_start_offset;
+    }
+    if (!has_live) {
         arena_.head = 0;
         arena_.tail = 0;
+        arena_.batch_start_offset = 0;
+        arena_.wrapped = false;
+    } else {
+        arena_.tail = live_start;
+        arena_.wrapped = (arena_.head < live_start);
     }
 }
 
@@ -2750,15 +2854,69 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
     slot.deferred_images.clear();
     release_bda_snaps_locked(slot.bda_snaps);
     for (uint32_t as_nr : slot.bda_as_nrs) {
-        if (imported_slabs_.empty()) {
-            vulkend_mem_bda_clear_as(mem_, as_nr);
-        } else if (arena_.slab_bda != 0) {
-            vulkend_mem_bda_clear_range(mem_, as_nr, arena_.slab_bda, arena_.slab_bda + arena_.capacity);
+        bool still_referenced = false;
+        for (uint32_t si = 0; si < max_inflight_; ++si) {
+            if (!frame_slots_[si].in_flight) continue;
+            for (uint32_t other_as : frame_slots_[si].bda_as_nrs) {
+                if (other_as == as_nr) {
+                    still_referenced = true;
+                    break;
+                }
+            }
+            if (still_referenced) break;
+        }
+        if (!still_referenced && batch_.cmd != VK_NULL_HANDLE) {
+            for (uint32_t cur_as : batch_.bda_as_nrs) {
+                if (cur_as == as_nr) {
+                    still_referenced = true;
+                    break;
+                }
+            }
+        }
+        if (!still_referenced) {
+            if (imported_slabs_.empty()) {
+                vulkend_mem_bda_clear_as(mem_, as_nr);
+            } else if (arena_.slab_bda != 0) {
+                vulkend_mem_bda_clear_range(mem_, as_nr, arena_.slab_bda, arena_.slab_bda + arena_.capacity);
+            }
         }
     }
     slot.bda_as_nrs.clear();
     arena_reclaim_completed(stats);
     return ok;
+}
+
+bool VulkanRuntime::reclaim_completed_slots_locked(vulkend_stats_t *stats) {
+    if (!has_timeline_sem_ || timeline_sem_ == VK_NULL_HANDLE || !vk_.get_sem_counter) {
+        return true;
+    }
+    uint64_t completed = 0;
+    if (vk_.get_sem_counter(device_, timeline_sem_, &completed) != VK_SUCCESS) {
+        return true;
+    }
+    bool all_ok = true;
+    for (uint32_t si = 0; si < max_inflight_; ++si) {
+        if (frame_slots_[si].in_flight && frame_slots_[si].timeline_value <= completed) {
+            if (!reclaim_slot_locked(frame_slots_[si], stats)) {
+                all_ok = false;
+            }
+        }
+    }
+    return all_ok;
+}
+
+bool VulkanRuntime::reclaim_oldest_inflight_slot_locked(vulkend_stats_t *stats) {
+    int best_idx = -1;
+    uint64_t best_tl = UINT64_MAX;
+    for (uint32_t si = 0; si < max_inflight_; ++si) {
+        if (frame_slots_[si].in_flight && frame_slots_[si].timeline_value < best_tl) {
+            best_tl = frame_slots_[si].timeline_value;
+            best_idx = static_cast<int>(si);
+        }
+    }
+    if (best_idx < 0) return false;
+    (void)reclaim_slot_locked(frame_slots_[static_cast<uint32_t>(best_idx)], stats);
+    return true;
 }
 
 bool VulkanRuntime::wait_all_slots_locked(vulkend_stats_t *stats) {
@@ -3005,10 +3163,15 @@ bool VulkanRuntime::has_pending_uma_writes_locked() const {
 }
 
 bool VulkanRuntime::has_pending_uma_writes_overlapping_locked(uint32_t as_nr, uint64_t va,
-                                                              size_t len) const {
+                                                              size_t len,
+                                                              uint64_t completed_tl) const {
     if (batch_has_uma_writes_overlapping_locked(as_nr, va, len)) return true;
     for (uint32_t si = 0; si < max_inflight_; ++si) {
-        if (slot_has_uma_writes_overlapping_locked(frame_slots_[si], as_nr, va, len)) {
+        const FrameSlot &slot = frame_slots_[si];
+        if (completed_tl > 0u && slot.timeline_value > 0u && slot.timeline_value <= completed_tl) {
+            continue;
+        }
+        if (slot_has_uma_writes_overlapping_locked(slot, as_nr, va, len)) {
             return true;
         }
     }
@@ -6146,11 +6309,15 @@ bool VulkanRuntime::uma_all_slabs_coherent_locked() const {
 }
 
 uint64_t VulkanRuntime::max_inflight_uma_timeline_for_range_locked(uint32_t as_nr, uint64_t guest_va,
-                                                                   size_t size_bytes) const {
+                                                                   size_t size_bytes,
+                                                                   uint64_t completed_tl) const {
     uint64_t max_tl = 0u;
     for (uint32_t si = 0; si < max_inflight_; ++si) {
         const FrameSlot &slot = frame_slots_[si];
         if (!slot.in_flight || !slot.has_uma_bda_writes) continue;
+        if (completed_tl > 0u && slot.timeline_value > 0u && slot.timeline_value <= completed_tl) {
+            continue;
+        }
         if (slot_has_uma_writes_overlapping_locked(slot, as_nr, guest_va, size_bytes)) {
             if (slot.timeline_value > max_tl) max_tl = slot.timeline_value;
         }
@@ -6162,15 +6329,25 @@ int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
                                   size_t size_bytes, vulkend_stats_t *stats) {
     {
         std::lock_guard<std::mutex> probe_lock(exec_mu_);
+        const uint64_t completed_tl =
+            (env_.async_uma_writes && has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
+             uma_all_slabs_coherent_locked())
+                ? get_timeline_value()
+                : 0u;
         if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes) &&
-            !has_pending_uma_writes_overlapping_locked(as_nr, guest_va, size_bytes)) {
+            !has_pending_uma_writes_overlapping_locked(as_nr, guest_va, size_bytes, completed_tl)) {
             return 0;
         }
     }
     demand_d2h_.disarm_all();
     std::unique_lock<std::mutex> lock(exec_mu_);
+    const uint64_t completed_tl =
+        (env_.async_uma_writes && has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
+         uma_all_slabs_coherent_locked())
+            ? get_timeline_value()
+            : 0u;
     if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes) &&
-        !has_pending_uma_writes_overlapping_locked(as_nr, guest_va, size_bytes)) {
+        !has_pending_uma_writes_overlapping_locked(as_nr, guest_va, size_bytes, completed_tl)) {
         return 0;
     }
     HostDrmPassthroughGuard drm_guard;
@@ -6207,7 +6384,7 @@ int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
             ok = flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/false);
         }
         const uint64_t target_tl =
-            max_inflight_uma_timeline_for_range_locked(as_nr, guest_va, size_bytes);
+            max_inflight_uma_timeline_for_range_locked(as_nr, guest_va, size_bytes, completed_tl);
         prof_totals_.uma_async_va_flushes++;
         if (stats) stats->demand_d2h_faults = prof_totals_.demand_d2h_faults;
         const uint32_t tr_slot = active_slot_;

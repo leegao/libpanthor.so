@@ -237,12 +237,17 @@ struct FrameArena {
     VkDeviceSize capacity = 0;
     VkDeviceSize head = 0;
     VkDeviceSize tail = 0;
+    VkDeviceSize batch_start_offset = 0;
+    bool batch_has_allocs = false;
+    bool wrapped = false;
     uint64_t current_batch_id = 1;
 
     struct PendingBatch {
         uint64_t batch_id = 0;
         uint64_t timeline_value = 0;
+        VkDeviceSize start_offset = 0;
         VkDeviceSize end_offset = 0;
+        bool has_allocs = false;
     };
     std::list<PendingBatch> pending;
 };
@@ -691,6 +696,8 @@ struct VulkendProfTotals {
     uint64_t same_layout_att_barriers = 0;
     uint64_t bda_faults = 0;
     uint64_t uma_async_va_flushes = 0;
+    uint64_t arena_wraps = 0;
+    uint64_t arena_slot_reclaims = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -1047,6 +1054,8 @@ private:
     bool submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val, vulkend_stats_t *stats = nullptr);
     bool wait_timeline_value(uint64_t val);
     bool reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats);
+    bool reclaim_completed_slots_locked(vulkend_stats_t *stats);
+    bool reclaim_oldest_inflight_slot_locked(vulkend_stats_t *stats);
     bool wait_all_slots_locked(vulkend_stats_t *stats);
 
     bool ensure_batch_open_locked();
@@ -1410,13 +1419,15 @@ private:
     bool slot_has_uma_writes_overlapping_locked(const FrameSlot &slot, uint32_t as_nr,
                                                 uint64_t va, size_t len) const;
     bool has_pending_uma_writes_locked() const;
-    bool has_pending_uma_writes_overlapping_locked(uint32_t as_nr, uint64_t va, size_t len) const;
+    bool has_pending_uma_writes_overlapping_locked(uint32_t as_nr, uint64_t va, size_t len,
+                                                   uint64_t completed_tl = 0u) const;
     void invalidate_uma_overlapping_caches_locked(const std::vector<UmaWriteRange> &ranges);
     bool wait_slots_for_va_range_locked(uint32_t as_nr, uint64_t va, size_t len,
                                         vulkend_stats_t *stats);
     bool uma_all_slabs_coherent_locked() const;
     uint64_t max_inflight_uma_timeline_for_range_locked(uint32_t as_nr, uint64_t guest_va,
-                                                        size_t size_bytes) const;
+                                                        size_t size_bytes,
+                                                        uint64_t completed_tl = 0u) const;
     bool srdt_planes_mapped_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
                                           const std::vector<vulkend::gpu::SrtTable> &tbls,
                                           bool check_tex, bool check_attr);
