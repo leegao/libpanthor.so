@@ -702,6 +702,9 @@ struct VulkendProfTotals {
     uint64_t arena_slot_reclaims = 0;
     uint64_t compact_bda_persist_hits = 0;
     uint64_t cmd_state_skips = 0;
+    uint64_t srdt_miss_cold = 0;
+    uint64_t srdt_miss_pay = 0;
+    uint64_t srdt_evicts = 0;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -1397,7 +1400,7 @@ private:
         uint64_t pt_gen_attr_mapped = 0;
         std::vector<vulkend::gpu::SrtTable> tables;
     };
-    static constexpr size_t kMaxSrdtCacheEntries = 1024u;
+    static constexpr size_t kMaxSrdtCacheEntries = 2048u;
     std::unordered_map<SrdtCacheKey, CachedSrdtEntry, SrdtCacheKeyHash> srdt_cache_;
     struct SrdtDirHashKey {
         uint32_t as_nr = 0;

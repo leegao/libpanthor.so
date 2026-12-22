@@ -1999,6 +1999,9 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"arena_slot_reclaims\":" << prof_totals_.arena_slot_reclaims
         << ",\"compact_bda_persist_hits\":" << prof_totals_.compact_bda_persist_hits
         << ",\"cmd_state_skips\":" << prof_totals_.cmd_state_skips
+        << ",\"srdt_miss_cold\":" << prof_totals_.srdt_miss_cold
+        << ",\"srdt_miss_pay\":" << prof_totals_.srdt_miss_pay
+        << ",\"srdt_evicts\":" << prof_totals_.srdt_evicts
         << "}}\n";
     ofs << "]}\n";
     ofs.close();
@@ -2034,7 +2037,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu srdt_bg_hits=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
-                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu\n",
+                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2134,7 +2137,10 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.arena_wraps),
                      static_cast<unsigned long long>(prof_totals_.arena_slot_reclaims),
                      static_cast<unsigned long long>(prof_totals_.compact_bda_persist_hits),
-                     static_cast<unsigned long long>(prof_totals_.cmd_state_skips));
+                     static_cast<unsigned long long>(prof_totals_.cmd_state_skips),
+                     static_cast<unsigned long long>(prof_totals_.srdt_miss_cold),
+                     static_cast<unsigned long long>(prof_totals_.srdt_miss_pay),
+                     static_cast<unsigned long long>(prof_totals_.srdt_evicts));
         std::fflush(stderr);
     }
 }

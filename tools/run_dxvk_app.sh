@@ -122,6 +122,19 @@ if [[ "$DXVK_LOG_PATH" != "none" ]]; then
     mkdir -p "$DXVK_LOG_PATH"
 fi
 
+# Guaranteed DXVK 1.10.3 uncapped VSync override (DXVK_CONFIG env var alone
+# can be missed on swapchain recreation; DXVK_CONFIG_FILE is always honored).
+if [[ "${VULKEND_UNCAPPED:-0}" == "1" || "${DXVK_UNCAPPED:-0}" == "1" ]]; then
+    if [[ -z "${DXVK_CONFIG_FILE:-}" ]]; then
+        _uncap_dir="$REPO_ROOT/build"
+        mkdir -p "$_uncap_dir"
+        export DXVK_CONFIG_FILE="$_uncap_dir/dxvk_uncapped.conf"
+        printf "dxgi.syncInterval = 0\nd3d9.presentInterval = 0\n" > "$DXVK_CONFIG_FILE"
+    fi
+    export DXVK_CONFIG="${DXVK_CONFIG:-dxgi.syncInterval = 0}"
+    echo "[run_dxvk_app] UNCAPPED=1 DXVK_CONFIG_FILE=$DXVK_CONFIG_FILE" >&2
+fi
+
 echo "[run_dxvk_app] EXE=$APP_EXE" >&2
 echo "[run_dxvk_app] WINE=$WINE_BIN WINEPREFIX=$WINEPREFIX" >&2
 echo "[run_dxvk_app] VK_ICD_FILENAMES=$VK_ICD_FILENAMES" >&2

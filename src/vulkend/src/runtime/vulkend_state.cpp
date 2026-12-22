@@ -1006,12 +1006,18 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         }
     }
 
+    const bool had_dir_match = (match_it != srdt_cache_.end());
     std::vector<vulkend::gpu::SrtTable> decoded;
     if (!vulkend::gpu::decode_srt_tables(mem_, cfg_.gpu_arch, as_nr, srdt_va, clamped,
                                          &decoded, nullptr, nullptr)) {
         return false;
     }
     prof_totals_.srdt_cache_misses++;
+    if (had_dir_match) {
+        prof_totals_.srdt_miss_pay++;
+    } else {
+        prof_totals_.srdt_miss_cold++;
+    }
 
     if (!dir_ok) {
         static thread_local std::vector<vulkend::gpu::SrtTable> s_fallback;
@@ -1041,6 +1047,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
                 srdt_by_dir_hash_.erase(vdit);
             }
             srdt_cache_.erase(victim);
+            prof_totals_.srdt_evicts++;
         }
     }
 
