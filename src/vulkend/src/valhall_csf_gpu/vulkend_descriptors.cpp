@@ -39,6 +39,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                           uint32_t as_nr,
                           uint32_t table_idx,
                           const uint32_t *res_words,
+                          bool strict_emu,
                           SrtTable *out_tbl,
                           std::vector<PendingSrtAttr> *out_attrs) {
     ResourceT res = ResourceT::unpack(res_words);
@@ -55,22 +56,35 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
         return true;
     }
     uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(res.size / desc_bytes, 16384u));
-    std::vector<uint32_t> table_words(static_cast<size_t>(count) * (desc_bytes / 4u), 0u);
-    if (count > 0u) {
-        if (!vulkend_mem_read(mem, as_nr, res.address, table_words.data(),
-                              static_cast<size_t>(count) * desc_bytes, VULKEND_ACCESS_READ).ok) {
+    const size_t total_bytes = static_cast<size_t>(count) * desc_bytes;
+    const uint32_t *table_ptr = nullptr;
+    void *direct_ptr = nullptr;
+    const bool direct_ok = (count > 0u && vulkend_mem_lookup_host_range(mem, as_nr, res.address, total_bytes, &direct_ptr) && direct_ptr);
+    if (!direct_ok && count > 0u) {
+        static thread_local std::vector<uint32_t> s_table_words;
+        const size_t n_words = static_cast<size_t>(count) * (desc_bytes / 4u);
+        if (s_table_words.size() < n_words) {
+            s_table_words.resize(n_words);
+        }
+        if (!vulkend_mem_read(mem, as_nr, res.address, s_table_words.data(),
+                              total_bytes, VULKEND_ACCESS_READ).ok) {
             return false;
         }
+        table_ptr = s_table_words.data();
+    } else if (direct_ok) {
+        table_ptr = static_cast<const uint32_t *>(direct_ptr);
     }
+    const bool audit_descs = strict_emu && !maybe_ddk_table && desc_bytes >= 32u;
+    const size_t stride_words = desc_bytes / 4u;
     for (uint32_t entry_idx = 0; entry_idx < count; ++entry_idx) {
-        const uint32_t *buf_words = &table_words[static_cast<size_t>(entry_idx) * (desc_bytes / 4u)];
+        const uint32_t *buf_words = &table_ptr[static_cast<size_t>(entry_idx) * stride_words];
         const uint32_t desc_type = buf_words[0] & 0xFu;
         /* Mali Descriptor Type 1 = Sampler, 2 = Texture, 5 = Attribute, 9 = Buffer, 0 = Null */
         if (desc_type == 0u) {
             continue;
         }
         if (desc_type == 1u) {
-            if (!maybe_ddk_table && desc_bytes >= 32u && vulkend_strict_emu_enabled()) {
+            if (audit_descs) {
                 vulkend_desc_audit_finding_t finding{};
                 if (vulkend_audit_sampler_words(buf_words, 8u, &finding)) {
                     vulkend_desc_audit_log(&finding, "srt_sampler");
@@ -113,7 +127,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
             continue;
         }
         if (desc_type == 2u) {
-            if (!maybe_ddk_table && desc_bytes >= 32u && vulkend_strict_emu_enabled()) {
+            if (audit_descs) {
                 vulkend_desc_audit_finding_t finding{};
                 if (vulkend_audit_texture_words(buf_words, 8u, &finding)) {
                     vulkend_desc_audit_log(&finding, "srt_texture");
@@ -372,38 +386,48 @@ bool decode_srt_tables(struct vulkend_mem *mem,
         return false;
     }
 
-    std::vector<PendingSrtAttr> pending_attrs;
+    static thread_local std::vector<PendingSrtAttr> pending_attrs;
+    pending_attrs.clear();
     uint32_t clamped_tables = std::min(table_count, kMaxSrtTables);
+    out_tables->reserve(clamped_tables);
+    uint32_t dir_words_stack[64u * 4u];
+    static thread_local std::vector<uint32_t> s_dir_words_dyn;
+    uint32_t *dir_words = dir_words_stack;
+    if (clamped_tables > 64u) {
+        s_dir_words_dyn.resize(static_cast<size_t>(clamped_tables) * 4u);
+        dir_words = s_dir_words_dyn.data();
+    }
+    const bool strict_emu = vulkend_strict_emu_enabled();
+    const size_t dir_bytes = static_cast<size_t>(clamped_tables) * 16u;
+    if (!vulkend_mem_read(mem, as_nr, srdt_va, dir_words, dir_bytes, VULKEND_ACCESS_READ).ok) {
+        return false;
+    }
     for (uint32_t t = 0; t < clamped_tables; ++t) {
-        uint32_t res_words[4] = {};
-        uint64_t entry_va = srdt_va + static_cast<uint64_t>(t) * 16ULL;
-        if (!vulkend_mem_read(mem, as_nr, entry_va, res_words, sizeof(res_words), VULKEND_ACCESS_READ).ok) {
-            return false;
-        }
+        const uint32_t *res_words = &dir_words[static_cast<size_t>(t) * 4u];
 
         SrtTable tbl{};
         bool ok = false;
         switch (gpu_arch) {
         case 10:
             ok = unpack_one_srt_table<vulkend::csf::v10::Resource, vulkend::csf::v10::Buffer, vulkend::csf::v10::Attribute>(
-                mem, as_nr, t, res_words, &tbl, &pending_attrs);
+                mem, as_nr, t, res_words, strict_emu, &tbl, &pending_attrs);
             break;
         case 12:
             ok = unpack_one_srt_table<vulkend::csf::v12::Resource, vulkend::csf::v12::Buffer, vulkend::csf::v12::Attribute>(
-                mem, as_nr, t, res_words, &tbl, &pending_attrs);
+                mem, as_nr, t, res_words, strict_emu, &tbl, &pending_attrs);
             break;
         case 13:
             ok = unpack_one_srt_table<vulkend::csf::v13::Resource, vulkend::csf::v13::Buffer, vulkend::csf::v13::Attribute>(
-                mem, as_nr, t, res_words, &tbl, &pending_attrs);
+                mem, as_nr, t, res_words, strict_emu, &tbl, &pending_attrs);
             break;
         case 14:
             ok = unpack_one_srt_table<vulkend::csf::v14::Resource, vulkend::csf::v14::Buffer, vulkend::csf::v14::Attribute>(
-                mem, as_nr, t, res_words, &tbl, &pending_attrs);
+                mem, as_nr, t, res_words, strict_emu, &tbl, &pending_attrs);
             break;
         case 11:
         default:
             ok = unpack_one_srt_table<vulkend::csf::v11::Resource, vulkend::csf::v11::Buffer, vulkend::csf::v11::Attribute>(
-                mem, as_nr, t, res_words, &tbl, &pending_attrs);
+                mem, as_nr, t, res_words, strict_emu, &tbl, &pending_attrs);
             break;
         }
         if (!ok) return false;

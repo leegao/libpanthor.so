@@ -451,23 +451,45 @@ vulkend_fault_kind_t vulkend_lookup_mali_format(uint16_t mali_format,
                                                 bool srgb,
                                                 vulkend_format_info_t *out) {
     if (!out) return VULKEND_FAULT_DATA_INVALID;
+    struct MaliFmtLut { int16_t idx[256]; };
+    static const MaliFmtLut kLut = []() {
+        MaliFmtLut lut{};
+        for (int i = 0; i < 256; ++i) lut.idx[i] = -1;
+        const size_t n = sizeof(kMaliFormatTable) / sizeof(kMaliFormatTable[0]);
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t f = kMaliFormatTable[i].mali_fmt;
+            if (f < 256u && lut.idx[f] == -1) {
+                lut.idx[f] = static_cast<int16_t>(i);
+            }
+        }
+        return lut;
+    }();
+    auto fill_out = [&](const auto &e) -> vulkend_fault_kind_t {
+        VkFormat vk = (srgb && e.vk_srgb != VK_FORMAT_UNDEFINED) ? e.vk_srgb : e.vk_lin;
+        if (srgb && e.vk_srgb == VK_FORMAT_UNDEFINED) {
+            return VULKEND_FAULT_DATA_INVALID;
+        }
+        out->mali_format = e.mali_fmt;
+        out->vk_format = vk;
+        out->bytes_per_block = e.bpb;
+        out->block_w = e.bw;
+        out->block_h = e.bh;
+        out->is_compressed = e.compressed;
+        out->is_depth = e.depth;
+        out->is_stencil = e.stencil;
+        out->is_srgb = srgb;
+        out->name = e.name;
+        return VULKEND_FAULT_NONE;
+    };
+    if (mali_format < 256u) {
+        const int16_t i = kLut.idx[mali_format];
+        if (i >= 0) return fill_out(kMaliFormatTable[i]);
+        std::memset(out, 0, sizeof(*out));
+        return VULKEND_FAULT_DATA_INVALID;
+    }
     for (const auto &e : kMaliFormatTable) {
         if (e.mali_fmt == mali_format) {
-            VkFormat vk = (srgb && e.vk_srgb != VK_FORMAT_UNDEFINED) ? e.vk_srgb : e.vk_lin;
-            if (srgb && e.vk_srgb == VK_FORMAT_UNDEFINED) {
-                return VULKEND_FAULT_DATA_INVALID;
-            }
-            out->mali_format = e.mali_fmt;
-            out->vk_format = vk;
-            out->bytes_per_block = e.bpb;
-            out->block_w = e.bw;
-            out->block_h = e.bh;
-            out->is_compressed = e.compressed;
-            out->is_depth = e.depth;
-            out->is_stencil = e.stencil;
-            out->is_srgb = srgb;
-            out->name = e.name;
-            return VULKEND_FAULT_NONE;
+            return fill_out(e);
         }
     }
     std::memset(out, 0, sizeof(*out));

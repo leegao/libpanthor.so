@@ -143,6 +143,17 @@ bool vulkend_mem_lookup_host_range(struct vulkend_mem *mem,
                                    size_t len,
                                    void **out_host_ptr) {
     if (!mem || !out_host_ptr || len == 0u) return false;
+    const size_t page_off = static_cast<size_t>(gpu_va & kPageMask);
+    if (page_off + len <= static_cast<size_t>(kPageSize)) {
+        const uint64_t vpn = gpu_va >> 12;
+        const VulkendTlbEntry &te = g_vulkend_tlb[vpn & kTlbMask];
+        if (te.mem_id == mem->mem_id && te.vpn == vpn && te.as_nr == as_nr &&
+            te.page.valid && te.page.host_ptr &&
+            (te.page.perm_flags & VULKEND_ACCESS_READ) == VULKEND_ACCESS_READ) {
+            *out_host_ptr = static_cast<uint8_t *>(te.page.host_ptr) + page_off;
+            return true;
+        }
+    }
     if (mem->ops.lookup_range) {
         void *hp = nullptr;
         uint32_t perms = 0u;
@@ -265,6 +276,17 @@ vulkend_mem_status_t vulkend_mem_read(struct vulkend_mem *mem,
                                  "NULL host destination buffer");
     }
 
+    if (mem && ((gpu_va & kPageMask) + len) <= static_cast<size_t>(kPageSize)) {
+        const uint64_t vpn = gpu_va >> 12;
+        const VulkendTlbEntry &te = g_vulkend_tlb[vpn & kTlbMask];
+        if (te.mem_id == mem->mem_id && te.vpn == vpn && te.as_nr == as_nr &&
+            te.page.valid && te.page.host_ptr &&
+            (te.page.perm_flags & static_cast<uint32_t>(access)) == static_cast<uint32_t>(access)) {
+            std::memcpy(dst, static_cast<const uint8_t *>(te.page.host_ptr) + (gpu_va & kPageMask), len);
+            return ok_st;
+        }
+    }
+
     if (mem && mem->ops.lookup_range) {
         void *host_ptr = nullptr;
         uint32_t perms = 0;
@@ -307,6 +329,17 @@ vulkend_mem_status_t vulkend_mem_write(struct vulkend_mem *mem,
         return make_fault_status(mem, VULKEND_FAULT_DATA_INVALID,
                                  VULKEND_FAULT_ACCESS_WRITE, as_nr, 3, gpu_va,
                                  "NULL host source buffer");
+    }
+
+    if (mem && ((gpu_va & kPageMask) + len) <= static_cast<size_t>(kPageSize)) {
+        const uint64_t vpn = gpu_va >> 12;
+        const VulkendTlbEntry &te = g_vulkend_tlb[vpn & kTlbMask];
+        if (te.mem_id == mem->mem_id && te.vpn == vpn && te.as_nr == as_nr &&
+            te.page.valid && te.page.host_ptr &&
+            (te.page.perm_flags & VULKEND_ACCESS_WRITE) == VULKEND_ACCESS_WRITE) {
+            std::memcpy(static_cast<uint8_t *>(te.page.host_ptr) + (gpu_va & kPageMask), src, len);
+            return ok_st;
+        }
     }
 
     if (mem && mem->ops.lookup_range) {
