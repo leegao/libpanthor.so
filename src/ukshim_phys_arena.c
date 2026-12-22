@@ -320,12 +320,11 @@ void *ukshim_phys_to_virt(uint64_t gpa)
 	if (gpa < UKSHIM_GPA_BASE)
 		return NULL;
 
+	uint8_t *slab = __atomic_load_n(&g_slab_base, __ATOMIC_ACQUIRE);
+	if (slab && gpa < UKSHIM_GPA_BASE + SLAB_ARENA_BYTES)
+		return slab + (gpa - UKSHIM_GPA_BASE);
+
 	pthread_mutex_lock(&g_arena_lock);
-	if (g_slab_base && gpa < UKSHIM_GPA_BASE + SLAB_ARENA_BYTES) {
-		void *va = g_slab_base + (gpa - UKSHIM_GPA_BASE);
-		pthread_mutex_unlock(&g_arena_lock);
-		return va;
-	}
 	for (size_t i = 0; i < MAX_EXT_REGIONS; i++) {
 		if (!g_ext_regions[i].in_use)
 			continue;

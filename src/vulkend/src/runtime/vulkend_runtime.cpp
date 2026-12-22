@@ -280,11 +280,12 @@ namespace {
 class HostDrmPassthroughGuard {
 public:
     HostDrmPassthroughGuard() {
-        auto push_fn = reinterpret_cast<void (*)()>(
+        static void (*const push_fn)() = reinterpret_cast<void (*)()>(
             dlsym(RTLD_DEFAULT, "panthor_emu_push_host_drm_passthrough"));
-        pop_fn_ = reinterpret_cast<void (*)()>(
+        static void (*const pop_fn)() = reinterpret_cast<void (*)()>(
             dlsym(RTLD_DEFAULT, "panthor_emu_pop_host_drm_passthrough"));
-        if (push_fn && pop_fn_) {
+        pop_fn_ = pop_fn;
+        if (push_fn && pop_fn) {
             push_fn();
             active_ = true;
         }
@@ -6419,6 +6420,7 @@ bool VulkanRuntime::arm_dirty_surfaces_for_demand_d2h_locked(vulkend_stats_t *st
     for (auto &kv : resident_surfaces_) {
         ResidentSurfaceEntry &e = kv.second;
         if (!e.dirty_on_gpu) continue;
+        if (demand_d2h_.is_armed(e.key.as_nr, e.key.guest_va)) continue;
         const auto bf = static_cast<vulkend_block_format_t>(e.key.block_format);
         if (bf == VULKEND_BLOCK_AFBC) {
             all_armed = false;
@@ -6457,6 +6459,7 @@ bool VulkanRuntime::arm_dirty_surfaces_for_demand_d2h_locked(vulkend_stats_t *st
      * exec_compute handles coherency without stalling every SYNC_ADD. */
     (void)all_armed;
     (void)stats;
+    demand_d2h_needs_arm_ = false;
     return true;
 }
 
@@ -6465,10 +6468,14 @@ int VulkanRuntime::flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *
         demand_d2h_.disarm_all();
     }
     std::lock_guard<std::mutex> lock(exec_mu_);
+    if (mode != VULKEND_FLUSH_SUBMIT_ASYNC) {
+        demand_d2h_needs_arm_ = true;
+    }
     HostDrmPassthroughGuard drm_guard;
     if (mode == VULKEND_FLUSH_SUBMIT_ASYNC) {
+        const bool had_open_cmd = (batch_.cmd != VK_NULL_HANDLE);
         bool ok = flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/false);
-        if (ok && env_.demand_d2h) {
+        if (ok && env_.demand_d2h && (had_open_cmd || demand_d2h_needs_arm_)) {
             ok = arm_dirty_surfaces_for_demand_d2h_locked(stats);
         }
         if (ok && stats) {

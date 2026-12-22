@@ -17,6 +17,11 @@ extern void nterp_csf_bridge_notify_va_map(uint32_t as_nr, uint64_t guest_va, vo
 					   size_t size_bytes, uint32_t perm_flags) __attribute__((weak));
 extern void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va,
 					     size_t size_bytes) __attribute__((weak));
+extern uint64_t nterp_csf_bridge_trace_now_us(void) __attribute__((weak));
+extern void nterp_csf_bridge_trace_slice(const char *name, const char *cat, uint32_t tid,
+					   uint64_t ts_us, uint64_t dur_us,
+					   const char *k0, uint64_t v0,
+					   const char *k1, uint64_t v1) __attribute__((weak));
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -228,16 +233,38 @@ static void raise_irq_unlocked(struct panthor_vgpu *vgpu,
 }
 
 
+#define VGPU_CSF_TLB_ENTRIES 64U
+struct vgpu_csf_tlb_entry {
+	uint64_t page_va;
+	uint8_t *host_page;
+	uint64_t valid;
+};
+
 struct vgpu_csf_ctx {
 	struct panthor_vgpu *vgpu;
 	uint32_t as_nr;
 	uint32_t db_id;
+	struct vgpu_csf_tlb_entry tlb[VGPU_CSF_TLB_ENTRIES];
 };
 
 static void *vgpu_csf_translate_va_cb(uint64_t gpu_va, size_t len, void *user_data)
 {
-	(void)len;
 	struct vgpu_csf_ctx *c = (struct vgpu_csf_ctx *)user_data;
+	const uint64_t page_va = gpu_va & ~0xFFFULL;
+	const uint64_t page_off = gpu_va & 0xFFFULL;
+	if (len <= 4096U && page_off + len <= 4096U) {
+		const uint32_t slot = (uint32_t)((page_va >> 12) & (VGPU_CSF_TLB_ENTRIES - 1U));
+		struct vgpu_csf_tlb_entry *e = &c->tlb[slot];
+		if (e->valid && e->page_va == page_va)
+			return e->host_page + page_off;
+		struct panthor_lpae_walk_result w;
+		if (!panthor_vgpu_translate_as(c->vgpu, c->as_nr, page_va, &w))
+			return NULL;
+		e->page_va = page_va;
+		e->host_page = (uint8_t *)w.host_va;
+		e->valid = 1U;
+		return e->host_page + page_off;
+	}
 	struct panthor_lpae_walk_result w;
 	if (!panthor_vgpu_translate_as(c->vgpu, c->as_nr, gpu_va, &w))
 		return NULL;
@@ -297,9 +324,20 @@ static void vgpu_csf_gpu_run_hook(struct csffw_emu_state *st,
 	spd.workgroup_z = info->wg_z;
 	spd.flags = info->opcode;
 
+	const uint64_t t_hook0 = nterp_csf_bridge_trace_now_us ? nterp_csf_bridge_trace_now_us() : 0ULL;
 	(void)valhall_exec_on_gpu_run(st, info, NULL);
+	const uint64_t t_hook1 = t_hook0 ? nterp_csf_bridge_trace_now_us() : 0ULL;
 	if (vgpu->abi.isa2spirv_execute_shader)
 		vgpu->abi.isa2spirv_execute_shader(&spd);
+	const uint64_t t_hook2 = t_hook0 ? nterp_csf_bridge_trace_now_us() : 0ULL;
+	if (t_hook0 && nterp_csf_bridge_trace_slice) {
+		if (t_hook2 >= t_hook0 && (t_hook2 - t_hook0) >= 20ULL) {
+			nterp_csf_bridge_trace_slice("vgpu_gpu_run", "vgpu.csf", 3u,
+						     t_hook0, t_hook2 - t_hook0,
+						     "valhall_us", t_hook1 - t_hook0,
+						     "opcode", info->opcode);
+		}
+	}
 
 	pthread_mutex_lock(&vgpu->lock);
 	vgpu->stats.shaders_executed++;
@@ -405,6 +443,7 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				mali_emu_log_backtrace(MALI_EMU_CAT_CSF, "panthor_vgpu_csf_kick", false);
 				mali_emu_log_push_depth();
 
+				const uint64_t t_csf0 = nterp_csf_bridge_trace_now_us ? nterp_csf_bridge_trace_now_us() : 0ULL;
 				if (was_blocked) {
 					csffw_emu_resume_ring(emu, 0, 262144U);
 					if (emu->csi_state == CSFFW_CSI_BLOCKED_SYNC_WAIT) {
@@ -428,6 +467,13 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 						}
 						*p_extract = cur;
 					}
+				}
+				const uint64_t t_csf1 = t_csf0 ? nterp_csf_bridge_trace_now_us() : 0ULL;
+				if (t_csf0 && nterp_csf_bridge_trace_slice && t_csf1 >= t_csf0 && (t_csf1 - t_csf0) >= 20ULL) {
+					nterp_csf_bridge_trace_slice("vgpu_csf_exec", "vgpu.csf", 3u,
+								     t_csf0, t_csf1 - t_csf0,
+								     "slot", (uint64_t)s,
+								     "blocked", (uint64_t)(still_blocked ? 1 : 0));
 				}
 
 				total_syncs = emu->stats.sync_ops - prev_syncs;

@@ -1454,6 +1454,7 @@ private:
     std::unordered_map<SamplerCacheKey, CachedSamplerEntry, SamplerCacheKeyHash> sampler_cache_;
     WriteWatchManager write_watch_{};
     DemandD2HManager demand_d2h_{};
+    bool demand_d2h_needs_arm_ = true;
     VulkendEnvConfig env_{};
     FrameSlot frame_slots_[kMaxInFlightFrames]{};
     uint32_t active_slot_ = 0u;

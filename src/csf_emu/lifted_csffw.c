@@ -942,6 +942,8 @@ static void csffw_emu_run_loop(struct csffw_emu_state *st, size_t max_instructio
     if (max_instructions == 0) max_instructions = 262144U;
 
     size_t executed = 0;
+    uint64_t cached_page_va = ~0ULL;
+    const uint8_t *cached_host_page = NULL;
     while (executed < max_instructions) {
         if (st->cshwif_pc >= st->cshwif_end_pc) {
             if (st->csi_call_depth > 0) {
@@ -953,7 +955,36 @@ static void csffw_emu_run_loop(struct csffw_emu_state *st, size_t max_instructio
             break;
         }
 
-        const uint64_t *word_ptr = (const uint64_t *)csffw_translate_va(st, st->cshwif_pc, 8U);
+        const uint64_t pc_page = st->cshwif_pc & ~0xFFFULL;
+        const uint64_t pc_off = st->cshwif_pc & 0xFFFULL;
+        if (pc_page != cached_page_va || pc_off > 4088ULL) {
+            const uint8_t *p = (const uint8_t *)csffw_translate_va(st, pc_page, 4096U);
+            if (!p) {
+                p = (const uint8_t *)csffw_translate_va(st, st->cshwif_pc, 8U);
+                if (!p) {
+                    if (st->csi_call_depth > 0) {
+                        st->csi_call_depth--;
+                        st->cshwif_pc = st->call_stack_pc[st->csi_call_depth];
+                        st->cshwif_end_pc = st->call_stack_end[st->csi_call_depth];
+                        continue;
+                    }
+                    break;
+                }
+                cached_page_va = ~0ULL;
+                cached_host_page = NULL;
+                uint64_t w_fallback = *(const uint64_t *)p;
+                if (w_fallback == 0ULL) {
+                    st->cshwif_pc += 8ULL;
+                    continue;
+                }
+            } else {
+                cached_page_va = pc_page;
+                cached_host_page = p;
+            }
+        }
+        const uint64_t *word_ptr = cached_host_page
+            ? (const uint64_t *)(cached_host_page + pc_off)
+            : (const uint64_t *)csffw_translate_va(st, st->cshwif_pc, 8U);
         if (!word_ptr) {
             if (st->csi_call_depth > 0) {
                 st->csi_call_depth--;
@@ -983,7 +1014,7 @@ static void csffw_emu_run_loop(struct csffw_emu_state *st, size_t max_instructio
                     csffw_opcode_name_ext(op), (unsigned)op);
         }
 
-        if (dump_sess) {
+    if (dump_sess) {
             uint8_t op = (uint8_t)(w >> 56);
             csffw_dump_record_word(dump_sess, st->cshwif_pc, w, op, csffw_opcode_name_ext(op));
         }
