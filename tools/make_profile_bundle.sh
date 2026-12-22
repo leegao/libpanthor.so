@@ -170,9 +170,9 @@ if [[ "$DO_PERF" -eq 1 ]]; then
                         >> "$BUNDLE_DIR/panvk_${mode}_perf.log" 2>&1 || true
                 fi
                 if [[ -s "$PERF_DATA" ]]; then
-                    perf report -i "$PERF_DATA" --stdio --no-children --percent-limit 0.5 --sort overhead,dso,symbol \
+                    DEBUGINFOD_URLS="" perf report -i "$PERF_DATA" --stdio --no-children --no-inline --percent-limit 0.5 --sort overhead,dso,symbol \
                         > "$BUNDLE_DIR/panvk_${mode}_perf_top.txt" 2>&1 || true
-                    perf report -i "$PERF_DATA" --stdio --percent-limit 1.0 --sort overhead,dso,symbol \
+                    DEBUGINFOD_URLS="" perf report -i "$PERF_DATA" --stdio --no-inline --percent-limit 1.0 --sort overhead,dso,symbol \
                         | head -n 120 > "$BUNDLE_DIR/panvk_${mode}_perf_children.txt" 2>&1 || true
                 else
                     echo "[bundle] Warning: perf.data is empty for --cube $mode (see panvk_${mode}_perf.log)." >&2
