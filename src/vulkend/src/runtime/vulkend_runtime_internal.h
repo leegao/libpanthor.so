@@ -531,6 +531,7 @@ struct ResidentSurfaceEntry {
     uint32_t row_stride = 0;
     vulkend_afbc_desc_t afbc_desc{};
     bool dirty_on_gpu = false;
+    bool g2g_synced_clean = false;
     bool demand_d2h_unarmable = false;
     uint64_t last_guest_hash = 0;
     /* Raw strided guest-memory hash (fast_hash64_guest) matching texture cache lookup */

@@ -3517,6 +3517,9 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     batch_.cached_gfx_bdas.clear();
     if (batch_uma_unbounded || !batch_.ssbos.empty()) {
         ++uma_write_epoch_;
+        for (auto &kv : resident_surfaces_) {
+            kv.second.g2g_synced_clean = false;
+        }
     } else if (batch_uma_writes) {
         invalidate_uma_overlapping_caches_locked(batch_uma_ranges);
     }

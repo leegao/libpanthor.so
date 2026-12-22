@@ -1671,13 +1671,19 @@ bool VulkanRuntime::try_g2g_sync_overlapping_surfaces_locked(
                                 c.uma_buf, 1, &region);
         e.current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         e.dirty_on_gpu = false;
+        e.g2g_synced_clean = true;
+        e.uma_write_epoch = uma_write_epoch_;
         update_flush_snapshot_locked();
         unarm_surface_write_watch_locked(&e);
         e.last_guest_hash = 0;
         e.last_raw_guest_hash = 0;
         e.last_verified_batch_seq = 0;
         const uint32_t g2g_rs = e.row_stride ? e.row_stride : (e.key.width * e.bpp);
-        record_uma_write_range_locked(e.key.as_nr, e.key.guest_va, static_cast<size_t>(e.key.height) * g2g_rs);
+        const size_t g2g_bytes = static_cast<size_t>(e.key.height) * g2g_rs;
+        if (env_.write_watch && g2g_bytes >= 4096u) {
+            (void)arm_surface_write_watch_locked(&e, g2g_bytes);
+        }
+        record_uma_write_range_locked(e.key.as_nr, e.key.guest_va, g2g_bytes);
         prof_totals_.comp_g2g_bda_copies++;
     }
 
@@ -3061,6 +3067,24 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 rt_resident_preserved[i] = true;
                 if (stats) stats->resident_rt_hits++;
                 prof_totals_.resident_rt_hits++;
+                continue;
+            }
+            if (resident_rts[i] && resident_rts[i]->g2g_synced_clean &&
+                resident_rts[i]->current_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                resident_rts[i]->uma_write_epoch == uma_write_epoch_ &&
+                !batch_.uma_write_unbounded && batch_.ssbos.empty() &&
+                env_.write_watch && resident_rts[i]->watch_host_ptr != nullptr &&
+                write_watch_.is_clean(resident_rts[i]->watch_host_ptr,
+                                      resident_rts[i]->watch_len,
+                                      resident_rts[i]->watch_gen)) {
+                /* Image was only copied out via comp_g2g_bda (never overwritten) and CPU RAM is clean. */
+                rt_preloaded[i] = true;
+                rt_resident_preserved[i] = true;
+                if (stats) stats->resident_rt_hits++;
+                prof_totals_.resident_rt_hits++;
+                prof_totals_.write_watch_hits++;
+                prof_totals_.rt_preload_zero_copy_hits++;
+                prof_totals_.rt_preload_ww_hits++;
                 continue;
             }
             const auto eff_rt_bf = (rt.block_format == 0) ? VULKEND_BLOCK_LINEAR : rt.block_format;
@@ -6051,6 +6075,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE &&
                 pass->rts[i].guest_va != 0) {
                 resident_rts[i]->dirty_on_gpu = true;
+                resident_rts[i]->g2g_synced_clean = false;
                 update_flush_snapshot_locked();
                 resident_rts[i]->current_layout = rt_att_layout;
                 if (i == 0u) {
@@ -6063,6 +6088,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
         if (resident_ds != nullptr && ds_needs_readback) {
             resident_ds->dirty_on_gpu = true;
+            resident_ds->g2g_synced_clean = false;
             update_flush_snapshot_locked();
             resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             if (stats) stats->d2h_readbacks_skipped++;
