@@ -132,6 +132,10 @@ add_executable(test_m11_csf_logic_kbase_replay tests/test_m11_csf_logic_kbase_re
 target_link_libraries(test_m11_csf_logic_kbase_replay PRIVATE mali_kbase_ko panthor_host_runtime)
 add_test(NAME test_m11_csf_logic_kbase_replay COMMAND test_m11_csf_logic_kbase_replay)
 
+add_executable(test_v142_csg_coalesce tests/test_v142_csg_coalesce.c)
+target_link_libraries(test_v142_csg_coalesce PRIVATE panthor_host_runtime)
+add_test(NAME test_v142_csg_coalesce COMMAND test_v142_csg_coalesce)
+
 # E2E UAPI Coverage Tests (tests/uapi_coverage/test_uapi_*.cpp)
 foreach(t IN ITEMS
     test_uapi_panthor_core_bo_vm

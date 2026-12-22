@@ -1203,7 +1203,7 @@ bool VulkanRuntime::create_device() {
         if (vk_.alloc_cmd_bufs(device_, &cb_ai, &frame_slots_[si].cmd) != VK_SUCCESS) {
             return false;
         }
-        if ((env_.profile_level >= 2 || !env_.trace_json_path.empty()) &&
+        if ((env_.profile_level >= 2 || !env_.trace_json_path.empty() || env_.gpu_pass_timing) &&
             timestamp_period_ns_ > 0.0f && timestamp_valid_bits_ > 0u &&
             vk_.create_query_pool && vk_.cmd_reset_query_pool &&
             vk_.cmd_write_timestamp && vk_.get_query_pool_results) {
@@ -1213,6 +1213,15 @@ bool VulkanRuntime::create_device() {
             qpci.queryCount = 2u;
             if (vk_.create_query_pool(device_, &qpci, nullptr, &frame_slots_[si].ts_query_pool) != VK_SUCCESS) {
                 frame_slots_[si].ts_query_pool = VK_NULL_HANDLE;
+            }
+            if (env_.gpu_pass_timing) {
+                VkQueryPoolCreateInfo pqpci{};
+                pqpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                pqpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                pqpci.queryCount = FrameSlot::kMaxPassTsQueries;
+                if (vk_.create_query_pool(device_, &pqpci, nullptr, &frame_slots_[si].pass_ts_pool) != VK_SUCCESS) {
+                    frame_slots_[si].pass_ts_pool = VK_NULL_HANDLE;
+                }
             }
         }
     }
@@ -1757,6 +1766,8 @@ void VulkanRuntime::init_env_config() {
     env_.async_uma_writes = env_bool("VULKEND_ASYNC_UMA_WRITES", true);
     env_.fast_uma_desc = env_bool("VULKEND_FAST_UMA_DESC", false);
     env_.persistent_gpu_pt = env_bool("VULKEND_PERSISTENT_GPU_PT", env_.fast_uma_desc);
+    env_.gpu_pass_timing = env_bool("VULKEND_GPU_PASS_TIMING", false);
+    env_.diag_g2g_ww = env_bool("VULKEND_DIAG_G2G_WW", false);
     if (env_.strict_emu || cfg_.mode != VULKEND_MODE_VULKAN_ONLY) {
         env_.fast_uma_desc = false;
         env_.persistent_gpu_pt = false;
@@ -2049,7 +2060,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu srdt_bg_hits=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
-                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu\n",
+                     "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu "
+                     "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2152,7 +2164,38 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.cmd_state_skips),
                      static_cast<unsigned long long>(prof_totals_.srdt_miss_cold),
                      static_cast<unsigned long long>(prof_totals_.srdt_miss_pay),
-                     static_cast<unsigned long long>(prof_totals_.srdt_evicts));
+                     static_cast<unsigned long long>(prof_totals_.srdt_evicts),
+                     static_cast<unsigned long long>(prof_totals_.flush_sync_wait),
+                     static_cast<unsigned long long>(prof_totals_.flush_compute),
+                     static_cast<unsigned long long>(prof_totals_.flush_present),
+                     static_cast<unsigned long long>(prof_totals_.flush_arena_full),
+                     static_cast<unsigned long long>(prof_totals_.flush_external));
+        if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
+            const double gfx_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kGfxPass)];
+            const uint64_t gfx_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kGfxPass)];
+            const double g2g_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kCompG2gBda)];
+            const uint64_t g2g_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kCompG2gBda)];
+            const double rtp_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kRtPreloadUmaG2g)];
+            const uint64_t rtp_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kRtPreloadUmaG2g)];
+            const double cmp_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kComputeDispatch)];
+            const uint64_t cmp_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kComputeDispatch)];
+            const double accounted_ms = gfx_ms + g2g_ms + rtp_ms + cmp_ms;
+            const double pct = (prof_totals_.gpu_time_ms > 0.0)
+                                   ? (100.0 * accounted_ms / prof_totals_.gpu_time_ms)
+                                   : 0.0;
+            auto avg_us = [](double ms, uint64_t n) -> double {
+                return n > 0u ? (ms * 1000.0 / static_cast<double>(n)) : 0.0;
+            };
+            std::fprintf(stderr,
+                         "[vulkend:prof:gpu_passes] total_gpu_ms=%.2f accounted_ms=%.2f (%.1f%%) "
+                         "gfx_pass=%.2fms(n=%llu,avg=%.1fus) comp_g2g_bda=%.2fms(n=%llu,avg=%.1fus) "
+                         "rt_preload_uma_g2g=%.2fms(n=%llu,avg=%.1fus) compute=%.2fms(n=%llu,avg=%.1fus)\n",
+                         prof_totals_.gpu_time_ms, accounted_ms, pct,
+                         gfx_ms, static_cast<unsigned long long>(gfx_n), avg_us(gfx_ms, gfx_n),
+                         g2g_ms, static_cast<unsigned long long>(g2g_n), avg_us(g2g_ms, g2g_n),
+                         rtp_ms, static_cast<unsigned long long>(rtp_n), avg_us(rtp_ms, rtp_n),
+                         cmp_ms, static_cast<unsigned long long>(cmp_n), avg_us(cmp_ms, cmp_n));
+        }
         std::fflush(stderr);
     }
 }
@@ -2178,6 +2221,34 @@ void VulkanRuntime::flush_trace_and_profile_on_exit() {
 }
 
 void VulkanRuntime::sample_slot_gpu_timestamp_locked(FrameSlot &slot, uint32_t slot_idx) {
+    if (env_.gpu_pass_timing && slot.pass_ts_pool != VK_NULL_HANDLE &&
+        slot.pass_ts_used >= 2u && !slot.pass_ts_spans.empty() &&
+        vk_.get_query_pool_results && timestamp_period_ns_ > 0.0f) {
+        uint64_t pts[FrameSlot::kMaxPassTsQueries] = {};
+        const uint32_t qcount = std::min<uint32_t>(slot.pass_ts_used, FrameSlot::kMaxPassTsQueries);
+        VkResult pqr = vk_.get_query_pool_results(
+            device_, slot.pass_ts_pool, 0u, qcount,
+            static_cast<size_t>(qcount) * sizeof(uint64_t), pts, sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        if (pqr == VK_SUCCESS) {
+            const uint64_t mask = (timestamp_valid_bits_ > 0u && timestamp_valid_bits_ < 64u)
+                                      ? ((1ULL << timestamp_valid_bits_) - 1ULL)
+                                      : ~0ULL;
+            for (const auto &sp : slot.pass_ts_spans) {
+                if (!sp.closed || sp.begin_q >= qcount || sp.end_q >= qcount) continue;
+                uint64_t dt = (pts[sp.end_q] - pts[sp.begin_q]) & mask;
+                const double span_ms =
+                    (static_cast<double>(dt) * static_cast<double>(timestamp_period_ns_)) / 1e6;
+                const size_t k = static_cast<size_t>(sp.kind);
+                if (k < static_cast<size_t>(GpuPassKind::kCount)) {
+                    prof_totals_.gpu_pass_ms[k] += span_ms;
+                    prof_totals_.gpu_pass_count[k]++;
+                }
+            }
+        }
+    }
+    slot.pass_ts_spans.clear();
+    slot.pass_ts_used = 0u;
     if (!slot.ts_query_active || slot.ts_query_pool == VK_NULL_HANDLE ||
         !vk_.get_query_pool_results || timestamp_period_ns_ <= 0.0f) {
         slot.ts_query_active = false;
@@ -2484,6 +2555,12 @@ void VulkanRuntime::destroy() {
             vk_.destroy_query_pool(device_, frame_slots_[si].ts_query_pool, nullptr);
             frame_slots_[si].ts_query_pool = VK_NULL_HANDLE;
             frame_slots_[si].ts_query_active = false;
+        }
+        if (frame_slots_[si].pass_ts_pool != VK_NULL_HANDLE && vk_.destroy_query_pool) {
+            vk_.destroy_query_pool(device_, frame_slots_[si].pass_ts_pool, nullptr);
+            frame_slots_[si].pass_ts_pool = VK_NULL_HANDLE;
+            frame_slots_[si].pass_ts_used = 0u;
+            frame_slots_[si].pass_ts_spans.clear();
         }
         if (frame_slots_[si].desc_pool != VK_NULL_HANDLE && vk_.destroy_desc_pool) {
             vk_.destroy_desc_pool(device_, frame_slots_[si].desc_pool, nullptr);
@@ -3085,6 +3162,11 @@ bool VulkanRuntime::ensure_batch_open_locked() {
         vk_.cmd_write_timestamp(batch_.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot.ts_query_pool, 0u);
         slot.ts_query_active = true;
     }
+    slot.pass_ts_used = 0u;
+    slot.pass_ts_spans.clear();
+    if (env_.gpu_pass_timing && slot.pass_ts_pool != VK_NULL_HANDLE && vk_.cmd_reset_query_pool) {
+        vk_.cmd_reset_query_pool(batch_.cmd, slot.pass_ts_pool, 0u, FrameSlot::kMaxPassTsQueries);
+    }
     if (any_other_inflight) {
         emit_full_barrier_locked(batch_.cmd);
     }
@@ -3143,9 +3225,45 @@ void VulkanRuntime::emit_host_read_barrier_locked(VkCommandBuffer cmd) {
     }
 }
 
+int VulkanRuntime::begin_gpu_pass_ts_locked(VkCommandBuffer cmd, GpuPassKind kind) {
+    if (!env_.gpu_pass_timing || cmd == VK_NULL_HANDLE || cmd != batch_.cmd || !vk_.cmd_write_timestamp) {
+        return -1;
+    }
+    FrameSlot &slot = frame_slots_[active_slot_];
+    if (slot.pass_ts_pool == VK_NULL_HANDLE || slot.pass_ts_used + 2u > FrameSlot::kMaxPassTsQueries) {
+        return -1;
+    }
+    const uint32_t q0 = slot.pass_ts_used++;
+    vk_.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot.pass_ts_pool, q0);
+    const int idx = static_cast<int>(slot.pass_ts_spans.size());
+    slot.pass_ts_spans.push_back(GpuPassSpan{q0, 0u, kind, false});
+    return idx;
+}
+
+void VulkanRuntime::end_gpu_pass_ts_locked(VkCommandBuffer cmd, int span_idx) {
+    if (span_idx < 0 || !env_.gpu_pass_timing || cmd == VK_NULL_HANDLE ||
+        cmd != batch_.cmd || !vk_.cmd_write_timestamp) {
+        return;
+    }
+    FrameSlot &slot = frame_slots_[active_slot_];
+    const size_t idx = static_cast<size_t>(span_idx);
+    if (slot.pass_ts_pool == VK_NULL_HANDLE || idx >= slot.pass_ts_spans.size() ||
+        slot.pass_ts_spans[idx].closed || slot.pass_ts_used >= FrameSlot::kMaxPassTsQueries) {
+        return;
+    }
+    const uint32_t q1 = slot.pass_ts_used++;
+    vk_.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.pass_ts_pool, q1);
+    slot.pass_ts_spans[idx].end_q = q1;
+    slot.pass_ts_spans[idx].closed = true;
+}
+
 void VulkanRuntime::close_active_render_pass_locked(VkCommandBuffer cmd) {
+    const int span_idx = batch_.active_rp.gpu_pass_span_idx;
     if (batch_.active_rp.open && cmd != VK_NULL_HANDLE && vk_.cmd_end_rendering) {
         vk_.cmd_end_rendering(cmd);
+    }
+    if (span_idx >= 0) {
+        end_gpu_pass_ts_locked(cmd, span_idx);
     }
     batch_.active_rp = ActiveRenderPassState{};
 }
@@ -3181,7 +3299,8 @@ bool VulkanRuntime::has_dirty_resident_surfaces_locked() const {
     return false;
 }
 
-void VulkanRuntime::record_uma_write_range_locked(uint32_t as_nr, uint64_t va, size_t len) {
+void VulkanRuntime::record_uma_write_range_locked(uint32_t as_nr, uint64_t va, size_t len,
+                                                  const ResidentSurfaceKey *origin_surface) {
     const bool was_dirty = batch_.has_uma_bda_writes;
     batch_.has_uma_bda_writes = true;
     if (!was_dirty) update_flush_snapshot_locked();
@@ -3198,6 +3317,9 @@ void VulkanRuntime::record_uma_write_range_locked(uint32_t as_nr, uint64_t va, s
         if (r.as_nr == as_nr && va <= r.va_end && va_end >= r.va_start) {
             if (va < r.va_start) r.va_start = va;
             if (va_end > r.va_end) r.va_end = va_end;
+            if (!origin_surface || !r.has_origin_surface || !(r.origin_surface == *origin_surface)) {
+                r.has_origin_surface = false;
+            }
             return;
         }
     }
@@ -3206,7 +3328,15 @@ void VulkanRuntime::record_uma_write_range_locked(uint32_t as_nr, uint64_t va, s
         batch_.uma_written_ranges.clear();
         return;
     }
-    batch_.uma_written_ranges.push_back(UmaWriteRange{as_nr, va, va_end});
+    UmaWriteRange nr{};
+    nr.as_nr = as_nr;
+    nr.va_start = va;
+    nr.va_end = va_end;
+    if (origin_surface) {
+        nr.has_origin_surface = true;
+        nr.origin_surface = *origin_surface;
+    }
+    batch_.uma_written_ranges.push_back(nr);
 }
 
 void VulkanRuntime::mark_uma_write_unbounded_locked() {
@@ -3301,9 +3431,31 @@ void VulkanRuntime::invalidate_uma_overlapping_caches_locked(
         ResidentSurfaceEntry &e = kv.second;
         if (e.dirty_on_gpu) continue;
         const size_t sb = calc_resident_surface_bytes(e);
-        if (overlaps(e.key.as_nr, e.key.guest_va, sb)) {
+        bool self_only_g2g = false;
+        if (e.g2g_synced_clean && sb > 0u &&
+            !vulkend_mem_bda_has_writable_overlap(mem_, e.key.as_nr, e.key.guest_va, sb)) {
+            bool any_overlap = false;
+            bool any_other = false;
+            const uint64_t lo = e.key.guest_va;
+            const uint64_t hi = (lo <= UINT64_MAX - static_cast<uint64_t>(sb))
+                                    ? (lo + static_cast<uint64_t>(sb))
+                                    : UINT64_MAX;
+            for (const auto &r : ranges) {
+                if (r.as_nr != UINT32_MAX && r.as_nr != e.key.as_nr) continue;
+                if (lo < r.va_end && hi > r.va_start) {
+                    any_overlap = true;
+                    if (!r.has_origin_surface || !(r.origin_surface == e.key)) {
+                        any_other = true;
+                        break;
+                    }
+                }
+            }
+            self_only_g2g = (any_overlap && !any_other);
+        }
+        if (!self_only_g2g && overlaps(e.key.as_nr, e.key.guest_va, sb)) {
             e.uma_write_epoch = 0u;
             e.last_verified_batch_seq = 0u;
+            e.g2g_synced_clean = false;
         }
     }
     for (auto &kv : srdt_cache_) {
@@ -3355,7 +3507,7 @@ bool VulkanRuntime::ensure_uma_writes_visible_to_cpu_range_locked(uint32_t as_nr
     const uint64_t ts_u0 = tracing_enabled() ? trace_now_us() : 0ULL;
     prof_totals_.uma_cpu_sync_waits++;
     if (batch_has_uma_writes_overlapping_locked(as_nr, va, len)) {
-        if (!flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true)) {
+        if (!flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true, nullptr, FlushReason::kSyncWait)) {
             return false;
         }
     }
@@ -3376,7 +3528,7 @@ bool VulkanRuntime::ensure_uma_writes_visible_to_cpu_locked(vulkend_stats_t *sta
     const uint64_t ts_u0 = tracing_enabled() ? trace_now_us() : 0ULL;
     prof_totals_.uma_cpu_sync_waits++;
     if (batch_.has_uma_bda_writes || !batch_.ssbos.empty()) {
-        if (!flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true)) {
+        if (!flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true, nullptr, FlushReason::kSyncWait)) {
             return false;
         }
     }
@@ -3489,7 +3641,18 @@ void VulkanRuntime::destroy_mt_sec_workers_locked() {
 }
 
 bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces, bool wait_gpu,
-                                       const std::vector<ResidentSurfaceKey> *only_surface_keys) {
+                                       const std::vector<ResidentSurfaceKey> *only_surface_keys,
+                                       FlushReason reason) {
+    auto note_flush_reason = [&]() {
+        switch (reason) {
+            case FlushReason::kSyncWait:  prof_totals_.flush_sync_wait++; break;
+            case FlushReason::kCompute:   prof_totals_.flush_compute++; break;
+            case FlushReason::kPresent:   prof_totals_.flush_present++; break;
+            case FlushReason::kArenaFull: prof_totals_.flush_arena_full++; break;
+            case FlushReason::kExternal:
+            default:                      prof_totals_.flush_external++; break;
+        }
+    };
     if (mem_) vulkend_mem_invalidate_bo_gen_tlb(mem_);
     if (batch_.cmd == VK_NULL_HANDLE) {
         /* If an earlier VULKEND_FLUSH_SUBMIT_ASYNC submitted the batch with flush_surfaces=false,
@@ -3633,6 +3796,8 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             slot.bda_as_nrs = std::move(pending_bda_as);
             prof_totals_.batches++;
             prof_totals_.async_submits++;
+            prof_totals_.compute_passes += (batch_kicks >= batch_gfx) ? (batch_kicks - batch_gfx) : 0u;
+            note_flush_reason();
             if (tracing_enabled()) {
                 const uint64_t ts = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(t_sub0.time_since_epoch()).count());
@@ -3921,6 +4086,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                         vulkend_mem_lookup_host_range(mem_, swb.key.as_nr, swb.key.guest_va, raw_bytes, &hp) && hp) {
                         it->second.last_raw_guest_hash = fnv1a_bytes_64(hp, raw_bytes);
                     }
+                    it->second.uma_write_epoch = uma_write_epoch_;
                     if (raw_bytes >= 4096u) {
                         arm_surface_write_watch_locked(&it->second, raw_bytes);
                     }
@@ -3930,6 +4096,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     }
     prof_totals_.batches++;
     prof_totals_.compute_passes += (batch_kicks >= batch_gfx) ? (batch_kicks - batch_gfx) : 0u;
+    note_flush_reason();
     if (env_.profile_level > 0 || tracing_enabled()) {
         const auto t_rb1 = std::chrono::steady_clock::now();
         const double sub_ms = std::chrono::duration<double, std::milli>(t_sub1 - t_sub0).count();
@@ -5465,7 +5632,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             if (!did_g2g || !remaining_keys.empty()) {
                 const std::vector<ResidentSurfaceKey> *sel_keys =
                     (!did_g2g && ovlp.overlap_all) ? nullptr : &remaining_keys;
-                if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true, sel_keys)) {
+                if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true, sel_keys, FlushReason::kCompute)) {
                     return false;
                 }
             }
@@ -5595,7 +5762,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     /* Flush if batch descriptor budget is nearly full. */
     const bool use_async = (cfg_.enable_async_batching && !cfg_.force_sync_per_kick);
     if (use_async && batch_.kick_count >= 64u) {
-        if (!flush_batch_locked(stats)) return false;
+        if (!flush_batch_locked(stats, true, true, nullptr, FlushReason::kArenaFull)) return false;
     }
 
     if (!ensure_batch_open_locked()) return false;
@@ -6271,6 +6438,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     push_write(sets[2], 9, tls_alloc);
     vk_.update_desc_sets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 
+    const int comp_ts_span = begin_gpu_pass_ts_locked(batch_.cmd, GpuPassKind::kComputeDispatch);
     vk_.cmd_bind_pipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pso.pipeline);
     vk_.cmd_bind_desc_sets(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_layout_,
                            0, 2, sets, 0, nullptr);
@@ -6295,6 +6463,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                  0, 1, &mb, 0, nullptr, 0, nullptr);
         batch_.has_pending_compute_writes = true;
     }
+    end_gpu_pass_ts_locked(batch_.cmd, comp_ts_span);
     if (tracing_enabled()) {
         const uint64_t ts_c = trace_now_us();
         record_trace_slice_locked("exec_compute", "vulkend.compute", kTraceTidCpu,
@@ -6309,7 +6478,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     batch_.kick_count++;
 
     if (!use_async || do_lockstep) {
-        bool flushed = flush_batch_locked(stats);
+        bool flushed = flush_batch_locked(stats, true, true, nullptr, FlushReason::kCompute);
         destroy_imported();
         if (!flushed) {
             if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0) {
@@ -6590,7 +6759,7 @@ int VulkanRuntime::flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *
     HostDrmPassthroughGuard drm_guard;
     if (mode == VULKEND_FLUSH_SUBMIT_ASYNC) {
         const bool had_open_cmd = (batch_.cmd != VK_NULL_HANDLE);
-        bool ok = flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/false);
+        bool ok = flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/false, nullptr, FlushReason::kSyncWait);
         if (ok && env_.demand_d2h && (had_open_cmd || demand_d2h_needs_arm_)) {
             ok = arm_dirty_surfaces_for_demand_d2h_locked(stats);
         }
@@ -6602,7 +6771,7 @@ int VulkanRuntime::flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *
         return ok ? 0 : -1;
     }
     if (mode == VULKEND_FLUSH_WAIT_ONLY) {
-        bool ok = flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true);
+        bool ok = flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true, nullptr, FlushReason::kSyncWait);
         if (max_inflight_ > 1u) {
             if (!wait_all_slots_locked(stats)) ok = false;
         }
@@ -6897,7 +7066,7 @@ int VulkanRuntime::submit_async_timeline_fence(uint64_t *out_value) {
     std::lock_guard<std::mutex> lock(exec_mu_);
     HostDrmPassthroughGuard drm_guard;
     if (batch_.cmd != VK_NULL_HANDLE) {
-        if (!flush_batch_locked(nullptr, /*flush_surfaces=*/false, /*wait_gpu=*/false)) {
+        if (!flush_batch_locked(nullptr, /*flush_surfaces=*/false, /*wait_gpu=*/false, nullptr, FlushReason::kSyncWait)) {
             return -1;
         }
     }

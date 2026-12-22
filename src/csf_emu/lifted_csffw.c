@@ -1067,7 +1067,7 @@ void csffw_emu_execute_ring(struct csffw_emu_state *st,
     struct csffw_dump_session *ds = csffw_dump_begin_submission(st, ring_gpu_va, ring_bytes, false);
     const uint64_t prev_gpu_ops = csffw_gpu_op_total(st);
     csffw_emu_run_loop(st, max_instructions, ds);
-    if (csffw_gpu_op_total(st) != prev_gpu_ops) {
+    if (!st->defer_ring_end_flush && csffw_gpu_op_total(st) != prev_gpu_ops) {
         csffw_invoke_flush_hook(st, 0ULL);
     }
     csffw_dump_end_submission(ds, st);
@@ -1092,8 +1092,13 @@ void csffw_emu_resume_ring(struct csffw_emu_state *st,
     struct csffw_dump_session *ds = csffw_dump_begin_submission(st, st->cshwif_pc, 0, true);
     const uint64_t prev_gpu_ops = csffw_gpu_op_total(st);
     csffw_emu_run_loop(st, max_instructions, ds);
-    if (csffw_gpu_op_total(st) != prev_gpu_ops) {
+    if (!st->defer_ring_end_flush && csffw_gpu_op_total(st) != prev_gpu_ops) {
         csffw_invoke_flush_hook(st, 0ULL);
     }
     csffw_dump_end_submission(ds, st);
+}
+
+void csffw_emu_flush_deferred(struct csffw_emu_state *st) {
+    if (!st) return;
+    csffw_invoke_flush_hook(st, 0ULL);
 }

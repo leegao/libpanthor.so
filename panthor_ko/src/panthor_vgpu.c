@@ -379,7 +379,15 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 		if (as_nr >= PANTHOR_VGPU_MAX_AS)
 			continue;
 
+		static int s_coalesce_csg_flush = -1;
+		if (s_coalesce_csg_flush < 0) {
+			const char *e = getenv("VULKEND_COALESCE_CSG_FLUSH");
+			s_coalesce_csg_flush = (e && e[0] == '0') ? 0 : 1;
+		}
+		const bool coalesce_csg_flush = (s_coalesce_csg_flush != 0);
 		bool csg_had_work = false;
+		bool csg_had_gpu_ops = false;
+		uint32_t last_gpu_slot = 0;
 		for (int pass = 0; pass < 16; pass++) {
 			bool pass_progress = false;
 			for (uint32_t s = 0; s < 8U; s++) {
@@ -427,6 +435,12 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				struct csffw_emu_state *emu = &vgpu->cs_emu[g][s];
 				uint64_t prev_syncs = emu->stats.sync_ops;
 				uint64_t prev_faults = emu->stats.fault_ops;
+				uint64_t prev_gpu_ops = emu->stats.run_compute_ops +
+							emu->stats.run_fragment_ops +
+							emu->stats.run_tiler_idvs_ops +
+							emu->stats.run_fullscreen_ops +
+							emu->stats.run_compute_indirect_ops;
+				emu->defer_ring_end_flush = coalesce_csg_flush;
 				csffw_emu_set_va_translator(emu, vgpu_csf_translate_va_cb, &ctx);
 				csffw_emu_set_page_lookup(emu, vgpu_csf_lookup_page_cb, &ctx);
 				csffw_emu_set_mmu_fault_injector(emu, vgpu_csf_inject_mmu_fault_cb, &ctx);
@@ -476,6 +490,16 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 								     "blocked", (uint64_t)(still_blocked ? 1 : 0));
 				}
 
+				emu->defer_ring_end_flush = false;
+				uint64_t cur_gpu_ops = emu->stats.run_compute_ops +
+						       emu->stats.run_fragment_ops +
+						       emu->stats.run_tiler_idvs_ops +
+						       emu->stats.run_fullscreen_ops +
+						       emu->stats.run_compute_indirect_ops;
+				if (cur_gpu_ops != prev_gpu_ops) {
+					csg_had_gpu_ops = true;
+					last_gpu_slot = s;
+				}
 				total_syncs = emu->stats.sync_ops - prev_syncs;
 				uint64_t delta_faults = emu->stats.fault_ops - prev_faults;
 				if (mali_emu_log_get_level() >= MALI_EMU_LOG_TRACE) {
@@ -518,6 +542,18 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 			}
 			if (!pass_progress)
 				break;
+		}
+
+		if (coalesce_csg_flush && csg_had_gpu_ops) {
+			/* Flush all coalesced CS slots in this CSG pass as a single host VkCommandBuffer
+			 * before raising CSG_SYNC_UPDATE IRQ to panthor_sched. */
+			struct csffw_emu_state *flush_emu = &vgpu->cs_emu[g][last_gpu_slot];
+			pthread_mutex_unlock(&vgpu->lock);
+			struct vgpu_csf_ctx flush_ctx = { .vgpu = vgpu, .as_nr = as_nr, .db_id = 0 };
+			csffw_emu_set_va_translator(flush_emu, vgpu_csf_translate_va_cb, &flush_ctx);
+			csffw_emu_set_page_lookup(flush_emu, vgpu_csf_lookup_page_cb, &flush_ctx);
+			csffw_emu_flush_deferred(flush_emu);
+			pthread_mutex_lock(&vgpu->lock);
 		}
 
 		if (csg_had_work) {

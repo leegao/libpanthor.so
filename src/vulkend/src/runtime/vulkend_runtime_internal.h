@@ -473,13 +473,6 @@ struct BatchedFaultCheck {
     uint64_t shader_hash = 0;
 };
 
-/** Bounded guest VA range written by a UMA zero-copy compute/G2G/BDA kick. */
-struct UmaWriteRange {
-    uint32_t as_nr = 0;
-    uint64_t va_start = 0;
-    uint64_t va_end = 0;
-};
-
 /** Cache key for host DEVICE_LOCAL resident color surfaces (Workstream 3A.2). */
 struct ResidentSurfaceKey {
     uint32_t as_nr = 0;
@@ -504,6 +497,15 @@ struct ResidentSurfaceKey {
                vk_format == o.vk_format && block_format == o.block_format &&
                samples == o.samples;
     }
+};
+
+/** Bounded guest VA range written by a UMA zero-copy compute/G2G/BDA kick. */
+struct UmaWriteRange {
+    uint32_t as_nr = 0;
+    uint64_t va_start = 0;
+    uint64_t va_end = 0;
+    bool has_origin_surface = false;
+    ResidentSurfaceKey origin_surface{};
 };
 
 struct ResidentSurfaceKeyHash {
@@ -707,6 +709,40 @@ struct VulkendProfTotals {
     uint64_t srdt_miss_cold = 0;
     uint64_t srdt_miss_pay = 0;
     uint64_t srdt_evicts = 0;
+    /* v142 P2.1: Flush trigger reason breakdown (sum == batches). */
+    uint64_t flush_sync_wait = 0;
+    uint64_t flush_compute = 0;
+    uint64_t flush_present = 0;
+    uint64_t flush_arena_full = 0;
+    uint64_t flush_external = 0;
+    /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
+    double gpu_pass_ms[4] = {};
+    uint64_t gpu_pass_count[4] = {};
+};
+
+/** Reason why flush_batch_locked() submitted a VkCommandBuffer. */
+enum class FlushReason : uint8_t {
+    kSyncWait = 0,
+    kCompute = 1,
+    kPresent = 2,
+    kArenaFull = 3,
+    kExternal = 4,
+};
+
+/** Per-pass GPU timestamp category for VULKEND_GPU_PASS_TIMING=1. */
+enum class GpuPassKind : uint8_t {
+    kGfxPass = 0,
+    kCompG2gBda = 1,
+    kRtPreloadUmaG2g = 2,
+    kComputeDispatch = 3,
+    kCount = 4,
+};
+
+struct GpuPassSpan {
+    uint32_t begin_q = 0;
+    uint32_t end_q = 0;
+    GpuPassKind kind = GpuPassKind::kGfxPass;
+    bool closed = false;
 };
 
 /** Phase 6E: Init-time parsed environment flags (zero std::getenv() on hot paths). */
@@ -758,6 +794,8 @@ struct VulkendEnvConfig {
     bool srdt_cache = true;
     bool fast_uma_desc = false;
     bool persistent_gpu_pt = false;
+    bool gpu_pass_timing = false;
+    bool diag_g2g_ww = false;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -811,6 +849,10 @@ struct FrameSlot {
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkQueryPool ts_query_pool = VK_NULL_HANDLE;
     bool ts_query_active = false;
+    static constexpr uint32_t kMaxPassTsQueries = 128u;
+    VkQueryPool pass_ts_pool = VK_NULL_HANDLE;
+    uint32_t pass_ts_used = 0u;
+    std::vector<GpuPassSpan> pass_ts_spans;
     uint64_t timeline_value = 0;
     uint64_t submit_start_us = 0;
     uint64_t submit_end_us = 0;
@@ -859,6 +901,7 @@ struct ActiveRenderPassState {
     VkRect2D render_area{};
     uint32_t view_mask = 0;
     uint32_t layer_count = 1;
+    int gpu_pass_span_idx = -1;
 };
 
 struct AsyncBatchState {
@@ -995,7 +1038,10 @@ struct ComputeOverlapInfo {
     std::vector<ResidentSurfaceKey> keys;
 };
 
+struct VulkendV142TestAccess;
+
 class VulkanRuntime {
+    friend struct VulkendV142TestAccess;
 public:
     bool init(const vulkend_config_t *cfg, struct vulkend_mem *mem);
     void destroy();
@@ -1126,7 +1172,10 @@ private:
     void emit_full_barrier_locked(VkCommandBuffer cmd);
     void emit_host_read_barrier_locked(VkCommandBuffer cmd);
     bool flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces = true, bool wait_gpu = true,
-                            const std::vector<ResidentSurfaceKey> *only_surface_keys = nullptr);
+                            const std::vector<ResidentSurfaceKey> *only_surface_keys = nullptr,
+                            FlushReason reason = FlushReason::kExternal);
+    int begin_gpu_pass_ts_locked(VkCommandBuffer cmd, GpuPassKind kind);
+    void end_gpu_pass_ts_locked(VkCommandBuffer cmd, int span_idx);
     size_t resident_surface_budget_bytes() const;
 
     ResidentSurfaceEntry *find_resident_surface_locked(const ResidentSurfaceKey &key);
@@ -1514,7 +1563,9 @@ private:
     static size_t calc_resident_surface_bytes(const ResidentSurfaceEntry &e);
     bool has_dirty_resident_surfaces_locked() const;
     bool has_dirty_resident_surface_overlapping_locked(uint32_t as_nr, uint64_t va, size_t size_bytes) const;
-    void record_uma_write_range_locked(uint32_t as_nr, uint64_t va, size_t len);
+    void record_uma_write_range_locked(uint32_t as_nr, uint64_t va, size_t len,
+                                       const ResidentSurfaceKey *origin_surface = nullptr);
+    uint32_t diag_g2g_ww_logs_ = 0u;
     void mark_uma_write_unbounded_locked();
     static bool uma_ranges_overlap(const std::vector<UmaWriteRange> &ranges,
                                    uint32_t as_nr, uint64_t va, size_t len);

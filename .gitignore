@@ -84,3 +84,4 @@ vulkend_repro_test_out/
 triage_lane_a/
 aio_test_*.txt
 vulkend_trace_*.json
+AIO Results/

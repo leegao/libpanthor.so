@@ -260,6 +260,7 @@ struct csffw_emu_state {
     uint32_t dump_group_id;
     uint32_t dump_slot_id;
     uint32_t as_nr;
+    bool defer_ring_end_flush;
 };
 
 bool csffw_parse_binary_file(const char *path, struct csffw_parsed_image *out_img);
@@ -297,6 +298,9 @@ void csffw_emu_set_flush_hook(struct csffw_emu_state *st,
 
 /** Installs a process-wide fallback flush hook used when `st->flush_hook_fn` is NULL. */
 void csffw_set_default_flush_hook(MaliCsfFlushHookFn fn, void *user_data);
+
+/** Invokes the active flush hook once after a group of ring executions with `defer_ring_end_flush=true`. */
+void csffw_emu_flush_deferred(struct csffw_emu_state *st);
 
 /** Default GPU run stub: records endpoint job counts and traces wg/r33/srdt/spd/fbd. */
 void default_valhall_gpu_run_stub(struct csffw_emu_state *st,

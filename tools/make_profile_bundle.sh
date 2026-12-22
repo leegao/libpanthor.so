@@ -10,6 +10,9 @@ TRACE_SEC=2
 DO_BUILD=0
 SKIP_RAW=0
 SKIP_TRACE=0
+DO_PERF=0
+GPU_PASS_TIMING=0
+DIAG_WW=0
 OUT_ZIP=""
 RADV_ICD="${RADV_ICD:-/usr/share/vulkan/icd.d/radeon_icd.json}"
 
@@ -29,6 +32,9 @@ Options:
   --build              Rebuild panthor_emu target before profiling
   --skip-raw           Skip raw host RADV baseline runs
   --skip-trace         Skip VULKEND_TRACE_JSON runs
+  --perf               Capture Linux perf record -g top symbols (no VULKEND_TRACE_JSON)
+  --gpu-pass-timing    Enable VULKEND_GPU_PASS_TIMING=1 on profile runs
+  --diag-ww            Enable VULKEND_DIAG_G2G_WW=1 on profile runs
   --out <path.zip>     Override output zip path
   -h, --help           Show this help
 EOF
@@ -42,6 +48,9 @@ while [[ $# -gt 0 ]]; do
         --build)     DO_BUILD=1; shift ;;
         --skip-raw)  SKIP_RAW=1; shift ;;
         --skip-trace) SKIP_TRACE=1; shift ;;
+        --perf)      DO_PERF=1; shift ;;
+        --gpu-pass-timing) GPU_PASS_TIMING=1; shift ;;
+        --diag-ww)   DIAG_WW=1; shift ;;
         --out)       OUT_ZIP="$2"; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
         *)           echo "Unknown option: $1" >&2; usage; exit 1 ;;
@@ -86,6 +95,12 @@ COMMON_ENV=(
     "VULKEND_ASYNC_UMA_WRITES=1"
     "VULKEND_SPV_DISK_CACHE=${VULKEND_SPV_DISK_CACHE:-0}"
 )
+if [[ "$GPU_PASS_TIMING" -eq 1 || "${VULKEND_GPU_PASS_TIMING:-0}" == "1" ]]; then
+    COMMON_ENV+=("VULKEND_GPU_PASS_TIMING=1")
+fi
+if [[ "$DIAG_WW" -eq 1 || "${VULKEND_DIAG_G2G_WW:-0}" == "1" ]]; then
+    COMMON_ENV+=("VULKEND_DIAG_G2G_WW=1")
+fi
 
 echo "[bundle] Output: $OUT_ZIP"
 echo "[bundle] HEAD: $(git rev-parse --short HEAD) ($(git log -1 --format=%s))"
@@ -125,6 +140,23 @@ if [[ "$SKIP_TRACE" -eq 0 ]]; then
     if [[ -f "$BUNDLE_DIR/panvk_dx11_trace.json" && -f "tools/analyze_vulkend_trace.py" ]]; then
         python3 tools/analyze_vulkend_trace.py --trace "$BUNDLE_DIR/panvk_dx11_trace.json" \
             > "$BUNDLE_DIR/panvk_dx11_trace_analysis.md" 2>&1 || true
+    fi
+fi
+
+if [[ "$DO_PERF" -eq 1 ]]; then
+    if command -v perf >/dev/null 2>&1; then
+        for mode in vk dx11; do
+            echo "[bundle] Running perf record -g on panvk --cube $mode (${BENCH_SEC}s, no trace)..."
+            PERF_DATA="$BUNDLE_DIR/panvk_${mode}.perf.data"
+            env "${COMMON_ENV[@]}" timeout --kill-after=3 "$PROF_TIMEOUT"                 perf record -F 999 -g --call-graph dwarf -o "$PERF_DATA" --                 ./tools/run_dxvk_app.sh "$APP_EXE" --cube "$mode" --bench "$BENCH_SEC" --autoclose 1                 > "$BUNDLE_DIR/panvk_${mode}_perf.log" 2>&1 || true
+            if [[ -f "$PERF_DATA" ]]; then
+                perf report -i "$PERF_DATA" --stdio --no-children --percent-limit 0.5 --sort overhead,dso,symbol                     > "$BUNDLE_DIR/panvk_${mode}_perf_top.txt" 2>&1 || true
+                perf report -i "$PERF_DATA" --stdio --percent-limit 1.0 --sort overhead,dso,symbol                     | head -n 120 > "$BUNDLE_DIR/panvk_${mode}_perf_children.txt" 2>&1 || true
+                rm -f "$PERF_DATA"
+            fi
+        done
+    else
+        echo "[bundle] Warning: --perf requested but 'perf' not found in PATH." >&2
     fi
 fi
 

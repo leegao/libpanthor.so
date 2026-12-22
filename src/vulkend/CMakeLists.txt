@@ -85,6 +85,7 @@ foreach(t IN ITEMS
     test_vulkend_v136
     test_vulkend_v137
     test_vulkend_v138
+    test_vulkend_v142
 )
     add_executable(${t} "tests/${t}.cpp")
     set_target_properties(${t} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

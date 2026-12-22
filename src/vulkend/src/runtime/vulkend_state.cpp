@@ -831,26 +831,69 @@ bool VulkanRuntime::arm_surface_write_watch_locked(ResidentSurfaceEntry *e, size
     if (!e || raw_bytes < 4096u) return false;
     register_resident_image_range_locked(e, raw_bytes);
     if (!env_.write_watch) return false;
+    constexpr uint64_t kPgMask = 4095ULL;
+    const uint64_t page_va = e->key.guest_va & ~kPgMask;
+    const uint64_t end_va = (e->key.guest_va + static_cast<uint64_t>(raw_bytes) + kPgMask) & ~kPgMask;
+    const size_t watch_bytes = (end_va > page_va) ? static_cast<size_t>(end_va - page_va) : 0u;
+    if (watch_bytes < 4096u) return false;
     void *hp = nullptr;
-    if (!vulkend_mem_lookup_host_range(mem_, e->key.as_nr, e->key.guest_va, raw_bytes, &hp) || !hp) {
+    if (!vulkend_mem_lookup_host_range(mem_, e->key.as_nr, page_va, watch_bytes, &hp) || !hp) {
+        if (env_.diag_g2g_ww && diag_g2g_ww_logs_ < 32u) {
+            diag_g2g_ww_logs_++;
+            std::fprintf(stderr,
+                         "[vulkend:diag:ww] arm FAIL reason=lookup_host_range as=%u va=0x%llx raw=%zu watch=%zu\n",
+                         e->key.as_nr, static_cast<unsigned long long>(e->key.guest_va),
+                         raw_bytes, watch_bytes);
+        }
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(hp) & 4095u) != 0u) {
+        if (env_.diag_g2g_ww && diag_g2g_ww_logs_ < 32u) {
+            diag_g2g_ww_logs_++;
+            std::fprintf(stderr,
+                         "[vulkend:diag:ww] arm FAIL reason=host_unaligned as=%u va=0x%llx hp=%p raw=%zu watch=%zu\n",
+                         e->key.as_nr, static_cast<unsigned long long>(e->key.guest_va),
+                         hp, raw_bytes, watch_bytes);
+        }
         return false;
     }
     if (!can_write_watch_host_ptr(hp)) {
+        if (env_.diag_g2g_ww && diag_g2g_ww_logs_ < 32u) {
+            diag_g2g_ww_logs_++;
+            std::fprintf(stderr,
+                         "[vulkend:diag:ww] arm FAIL reason=can_write_watch_false as=%u va=0x%llx hp=%p is_non_udmabuf_uma=%d ww_uma=%d\n",
+                         e->key.as_nr, static_cast<unsigned long long>(e->key.guest_va),
+                         hp, is_hostptr_uma_slab(hp) ? 1 : 0, env_.write_watch_uma ? 1 : 0);
+        }
         return false;
     }
     if (e->watch_host_ptr != nullptr &&
-        (e->watch_host_ptr != hp || e->watch_len != raw_bytes)) {
+        (e->watch_host_ptr != hp || e->watch_len != watch_bytes)) {
         write_watch_.unarm_region(e->watch_host_ptr, e->watch_len);
         e->watch_host_ptr = nullptr;
         e->watch_len = 0;
         e->watch_gen = 0;
     }
     uint64_t wgen = 0u;
-    if (write_watch_.arm_region(hp, raw_bytes, batch_seq_, &wgen)) {
+    if (write_watch_.arm_region(hp, watch_bytes, batch_seq_, &wgen)) {
         e->watch_host_ptr = hp;
-        e->watch_len = raw_bytes;
+        e->watch_len = watch_bytes;
         e->watch_gen = wgen;
+        if (env_.diag_g2g_ww && diag_g2g_ww_logs_ < 16u) {
+            diag_g2g_ww_logs_++;
+            std::fprintf(stderr,
+                         "[vulkend:diag:ww] arm OK as=%u va=0x%llx hp=%p raw=%zu watch=%zu wgen=%llu\n",
+                         e->key.as_nr, static_cast<unsigned long long>(e->key.guest_va),
+                         hp, raw_bytes, watch_bytes, static_cast<unsigned long long>(wgen));
+        }
         return true;
+    }
+    if (env_.diag_g2g_ww && diag_g2g_ww_logs_ < 32u) {
+        diag_g2g_ww_logs_++;
+        std::fprintf(stderr,
+                     "[vulkend:diag:ww] arm FAIL reason=arm_region as=%u va=0x%llx hp=%p raw=%zu watch=%zu is_dynamic=%d\n",
+                     e->key.as_nr, static_cast<unsigned long long>(e->key.guest_va),
+                     hp, raw_bytes, watch_bytes, write_watch_.is_dynamic(hp, watch_bytes) ? 1 : 0);
     }
     return false;
 }
@@ -1650,6 +1693,7 @@ bool VulkanRuntime::try_g2g_sync_overlapping_surfaces_locked(
         return false;
     }
     close_active_render_pass_locked(batch_.cmd);
+    const int g2g_ts_span = begin_gpu_pass_ts_locked(batch_.cmd, GpuPassKind::kCompG2gBda);
 
     for (const auto &c : copies) {
         ResidentSurfaceEntry &e = *c.entry;
@@ -1683,7 +1727,7 @@ bool VulkanRuntime::try_g2g_sync_overlapping_surfaces_locked(
         if (env_.write_watch && g2g_bytes >= 4096u) {
             (void)arm_surface_write_watch_locked(&e, g2g_bytes);
         }
-        record_uma_write_range_locked(e.key.as_nr, e.key.guest_va, g2g_bytes);
+        record_uma_write_range_locked(e.key.as_nr, e.key.guest_va, g2g_bytes, &e.key);
         prof_totals_.comp_g2g_bda_copies++;
     }
 
@@ -1712,6 +1756,7 @@ bool VulkanRuntime::try_g2g_sync_overlapping_surfaces_locked(
                                      VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 1, &mb, 0, nullptr, 0, nullptr);
     }
+    end_gpu_pass_ts_locked(batch_.cmd, g2g_ts_span);
     if (tracing_enabled()) {
         const uint64_t t_g2g1 = trace_now_us();
         const uint64_t fidx = ++g2g_sync_fidx_;
@@ -2450,6 +2495,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         std::vector<VkBufferImageCopy> regions;
         bool src_is_uma = false;
         bool dst_is_reused = false;
+        bool is_rt_preload_uma = false;
         bool gpu_afbc_decode = false;
         ArenaAllocation afbc_src{};
         size_t afbc_src_bytes = 0;
@@ -3087,6 +3133,24 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 prof_totals_.rt_preload_ww_hits++;
                 continue;
             }
+            if (env_.diag_g2g_ww && diag_g2g_ww_logs_ < 32u &&
+                resident_rts[i] && resident_rts[i]->g2g_synced_clean) {
+                diag_g2g_ww_logs_++;
+                std::fprintf(stderr,
+                             "[vulkend:diag:ww] rt_preload MISS g2g_clean=1 va=0x%llx epoch=%llu cur_epoch=%llu "
+                             "unbounded=%d ssbos=%zu ww_ptr=%p ww_len=%zu ww_clean=%d\n",
+                             static_cast<unsigned long long>(rt.guest_va),
+                             static_cast<unsigned long long>(resident_rts[i]->uma_write_epoch),
+                             static_cast<unsigned long long>(uma_write_epoch_),
+                             batch_.uma_write_unbounded ? 1 : 0,
+                             batch_.ssbos.size(),
+                             resident_rts[i]->watch_host_ptr,
+                             resident_rts[i]->watch_len,
+                             (resident_rts[i]->watch_host_ptr &&
+                              write_watch_.is_clean(resident_rts[i]->watch_host_ptr,
+                                                    resident_rts[i]->watch_len,
+                                                    resident_rts[i]->watch_gen)) ? 1 : 0);
+            }
             const auto eff_rt_bf = (rt.block_format == 0) ? VULKEND_BLOCK_LINEAR : rt.block_format;
             const size_t rt_raw_bytes = surface_guest_byte_size(
                 eff_rt_bf, &rt.afbc_desc, pass->width, pass->height,
@@ -3202,6 +3266,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     region.bufferRowLength = (rstride == pass->width * bpp) ? 0u : (rstride / bpp);
                     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                     region.imageExtent = {pass->width, pass->height, 1};
+                    up.is_rt_preload_uma = true;
                     up.regions.push_back(region);
                     uploads.push_back(std::move(up));
                     rt_preloaded[i] = true;
@@ -5168,6 +5233,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
         /* Upload staged textures and pre-loaded LOAD_OP_LOAD RTs. */
         for (const auto &up : uploads) {
+            const int rtp_ts_span = up.is_rt_preload_uma
+                                        ? begin_gpu_pass_ts_locked(cmd, GpuPassKind::kRtPreloadUmaG2g)
+                                        : -1;
             if (up.src_is_uma) {
                 if (has_sync2_ && vk_.cmd_pipeline_barrier2) {
                     VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -5240,6 +5308,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, up.final_layout,
                                VK_ACCESS_TRANSFER_WRITE_BIT, up.final_access,
                                VK_PIPELINE_STAGE_TRANSFER_BIT, up.final_stage);
+            if (rtp_ts_span >= 0) {
+                end_gpu_pass_ts_locked(cmd, rtp_ts_span);
+            }
         }
 
         /* Batch all per-pass image layout and execution barriers (resident textures,
@@ -5550,6 +5621,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             vk_.cmd_begin_render_pass(cmd, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
             if (stats) stats->legacy_renderpass_draws++;
         } else {
+            if (can_batch_gfx) {
+                batch_.active_rp.gpu_pass_span_idx = begin_gpu_pass_ts_locked(cmd, GpuPassKind::kGfxPass);
+            }
             vk_.cmd_begin_rendering(cmd, &rinfo);
         }
     } else {
@@ -5920,7 +5994,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         batch_.active_rp.view_mask = eff_view_mask;
         batch_.active_rp.layer_count = eff_layer_count;
     } else {
+        const int gfx_span = batch_.active_rp.gpu_pass_span_idx;
         vk_.cmd_end_rendering(cmd);
+        if (gfx_span >= 0) {
+            end_gpu_pass_ts_locked(cmd, gfx_span);
+        }
         batch_.active_rp = ActiveRenderPassState{};
     }
 
