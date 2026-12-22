@@ -125,3 +125,16 @@ VULKEND_FAST_UMA_DESC=1 VULKEND_ASYNC_UMA_WRITES=1 \
 ```
 
 Results are written to `AIO Results/Benchmark/AIO-Graphics-Test_bench_Vulkan.txt`, `AIO Results/Benchmark/AIO-Graphics-Test_bench_D3D11 Cube.txt`, and `AIO Results/Benchmark/AIO-Graphics-Test_bench.csv`.
+
+---
+
+```bash
+# After committing (rebuild + fresh profiles, traces, raw RADV, and zip)
+./tools/make_profile_bundle.sh --build
+
+# Reuse current build/libpanthor_emu.so
+./tools/make_profile_bundle.sh
+
+# Faster run skipping raw RADV re-benchmarks
+./tools/make_profile_bundle.sh --build --skip-raw
+```
