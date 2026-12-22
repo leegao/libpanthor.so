@@ -156,6 +156,13 @@ bool vulkend_mem_bda_probe(struct vulkend_mem *mem,
                            vulkend_mem_access_t access,
                            uint64_t *out_host_bda);
 
+/** Returns true if any page in [guest_va, guest_va + len) is registered with
+ *  VULKEND_ACCESS_WRITE in mem's BDA radix map for as_nr (or any AS if UINT32_MAX). */
+bool vulkend_mem_bda_has_writable_overlap(struct vulkend_mem *mem,
+                                          uint32_t as_nr,
+                                          uint64_t guest_va,
+                                          size_t len);
+
 bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
                                uint32_t as_nr,
                                uint64_t guest_va,

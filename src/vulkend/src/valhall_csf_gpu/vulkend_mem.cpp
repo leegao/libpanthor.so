@@ -393,6 +393,54 @@ bool vulkend_mem_bda_probe(struct vulkend_mem *mem,
     return true;
 }
 
+bool vulkend_mem_bda_has_writable_overlap(struct vulkend_mem *mem,
+                                          uint32_t as_nr,
+                                          uint64_t guest_va,
+                                          size_t len) {
+    if (!mem || len == 0u) return false;
+    const uint64_t start_vpn = guest_va >> 12;
+    const uint64_t end_vpn = (guest_va <= UINT64_MAX - static_cast<uint64_t>(len) + 1ULL)
+                                 ? ((guest_va + static_cast<uint64_t>(len) - 1ULL) >> 12)
+                                 : (UINT64_MAX >> 12);
+    const uint64_t start_l1 = start_vpn >> kL1Bits;
+    const uint64_t end_l1 = end_vpn >> kL1Bits;
+    auto check_radix = [&](const BdaAsRadix &radix) -> bool {
+        if (radix.l1.empty()) return false;
+        if (end_l1 - start_l1 <= 64ULL) {
+            for (uint64_t l1_idx = start_l1; l1_idx <= end_l1; ++l1_idx) {
+                auto l1_it = radix.l1.find(l1_idx);
+                if (l1_it == radix.l1.end()) continue;
+                for (const auto &leaf_kv : l1_it->second.leaves) {
+                    const auto &e = leaf_kv.second;
+                    if (!e.valid) continue;
+                    if ((e.perm_flags & VULKEND_ACCESS_WRITE) == 0u) continue;
+                    if (e.guest_vpn >= start_vpn && e.guest_vpn <= end_vpn) return true;
+                }
+            }
+            return false;
+        }
+        for (const auto &l1_kv : radix.l1) {
+            if (l1_kv.first < start_l1 || l1_kv.first > end_l1) continue;
+            for (const auto &leaf_kv : l1_kv.second.leaves) {
+                const auto &e = leaf_kv.second;
+                if (!e.valid) continue;
+                if ((e.perm_flags & VULKEND_ACCESS_WRITE) == 0u) continue;
+                if (e.guest_vpn >= start_vpn && e.guest_vpn <= end_vpn) return true;
+            }
+        }
+        return false;
+    };
+    if (as_nr == UINT32_MAX) {
+        for (const auto &as_kv : mem->bda_radix) {
+            if (check_radix(as_kv.second)) return true;
+        }
+        return false;
+    }
+    auto as_it = mem->bda_radix.find(as_nr);
+    if (as_it == mem->bda_radix.end()) return false;
+    return check_radix(as_it->second);
+}
+
 bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
                                uint32_t as_nr,
                                uint64_t guest_va,

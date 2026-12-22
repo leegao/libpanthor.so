@@ -463,6 +463,14 @@ struct BatchedFaultCheck {
     ArenaAllocation fault_alloc{};
     vulkend_fault_cb_t fault_cb = nullptr;
     void *fault_user = nullptr;
+    uint64_t shader_hash = 0;
+};
+
+/** Bounded guest VA range written by a UMA zero-copy compute/G2G/BDA kick. */
+struct UmaWriteRange {
+    uint32_t as_nr = 0;
+    uint64_t va_start = 0;
+    uint64_t va_end = 0;
 };
 
 /** Cache key for host DEVICE_LOCAL resident color surfaces (Workstream 3A.2). */
@@ -787,8 +795,12 @@ struct FrameSlot {
     VkQueryPool ts_query_pool = VK_NULL_HANDLE;
     bool ts_query_active = false;
     uint64_t timeline_value = 0;
+    uint64_t submit_start_us = 0;
+    uint64_t submit_end_us = 0;
     bool in_flight = false;
     bool has_uma_bda_writes = false;
+    bool uma_write_unbounded = false;
+    std::vector<UmaWriteRange> uma_written_ranges;
     std::vector<BatchedFaultCheck> fault_checks;
     std::vector<PooledImageEntry> deferred_images;
     std::vector<VkSampler> deferred_samplers;
@@ -836,6 +848,8 @@ struct AsyncBatchState {
     uint32_t kick_count = 0;
     uint32_t gfx_pass_count = 0;
     bool has_uma_bda_writes = false;
+    bool uma_write_unbounded = false;
+    std::vector<UmaWriteRange> uma_written_ranges;
     bool has_pending_compute_writes = false;
     ActiveRenderPassState active_rp{};
     std::vector<BatchedSsbo> ssbos;
@@ -1265,6 +1279,9 @@ private:
     uint64_t cache_lru_clock_ = 1;
     uint64_t batch_seq_ = 1;
     uint64_t uma_write_epoch_ = 1;
+    bool gpu_ts_cal_valid_ = false;
+    double gpu_ts_offset_min_us_ = 0.0;
+    double gpu_ts_offset_max_us_ = 0.0;
     struct ImportedPhysSlab {
         uintptr_t host_base = 0;
         size_t size_bytes = 0;
@@ -1380,8 +1397,21 @@ private:
     static size_t calc_resident_surface_bytes(const ResidentSurfaceEntry &e);
     bool has_dirty_resident_surfaces_locked() const;
     bool has_dirty_resident_surface_overlapping_locked(uint32_t as_nr, uint64_t va, size_t size_bytes) const;
+    void record_uma_write_range_locked(uint32_t as_nr, uint64_t va, size_t len);
+    void mark_uma_write_unbounded_locked();
+    static bool uma_ranges_overlap(const std::vector<UmaWriteRange> &ranges,
+                                   uint32_t as_nr, uint64_t va, size_t len);
+    bool batch_has_uma_writes_overlapping_locked(uint32_t as_nr, uint64_t va, size_t len) const;
+    bool slot_has_uma_writes_overlapping_locked(const FrameSlot &slot, uint32_t as_nr,
+                                                uint64_t va, size_t len) const;
     bool has_pending_uma_writes_locked() const;
+    bool has_pending_uma_writes_overlapping_locked(uint32_t as_nr, uint64_t va, size_t len) const;
+    void invalidate_uma_overlapping_caches_locked(const std::vector<UmaWriteRange> &ranges);
+    bool wait_slots_for_va_range_locked(uint32_t as_nr, uint64_t va, size_t len,
+                                        vulkend_stats_t *stats);
     bool ensure_uma_writes_visible_to_cpu_locked(vulkend_stats_t *stats);
+    bool ensure_uma_writes_visible_to_cpu_range_locked(uint32_t as_nr, uint64_t va, size_t len,
+                                                       vulkend_stats_t *stats);
     bool populate_gpu_pt_fault_fb_locked(uint32_t as_nr, uint32_t *fb_words,
                                          uint64_t cs_or_fs_srdt_va,
                                          uint64_t vs_srdt_va = 0ULL,

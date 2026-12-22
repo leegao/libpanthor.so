@@ -408,16 +408,16 @@ static void panthor_bo_gen_flush_bo_sync(const struct drm_panthor_bo_sync *bs)
 	}
 }
 
-static void panthor_bo_gen_flush_prime_exported(void)
+static int panthor_bo_gen_flush_prime_exported(void)
 {
 	if (!nterp_csf_bridge_flush_va_range)
-		return;
+		return 0;
 	if (__atomic_load_n(&g_prime_exported_count, __ATOMIC_ACQUIRE) == 0)
-		return;
+		return 0;
 	{
 		const char *wn = getenv("WSI_NOOP_EXPORT_DMABUF");
 		if (wn && wn[0] == '1')
-			return;
+			return 0;
 	}
 	uint64_t vas[64];
 	size_t sizes[64];
@@ -435,6 +435,7 @@ static void panthor_bo_gen_flush_prime_exported(void)
 	for (int i = 0; i < n; i++) {
 		nterp_csf_bridge_flush_va_range(vas[i], sizes[i]);
 	}
+	return n;
 }
 
 static void panthor_bo_gen_register_create(uint32_t handle, bool no_mmap)
@@ -1313,7 +1314,13 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			return -1;
 		}
 		const uint64_t t2 = panthor_trace_begin();
-		panthor_bo_gen_flush_prime_exported();
+		const int prime_n = panthor_bo_gen_flush_prime_exported();
+		const uint64_t t3 = panthor_trace_begin();
+		if (prime_n > 0 && t2 && t3 >= t2) {
+			panthor_trace_end(t2, "present_boundary",
+					  "prime_bos", (uint64_t)prime_n,
+					  "prime_us", t3 - t2);
+		}
 		panthor_trace_end(t0, "ioctl_syncobj_wait",
 				  "uk_us", (t0 && t1 >= t0) ? (t1 - t0) : 0ULL,
 				  "tl_us", (t1 && t2 >= t1) ? (t2 - t1) : 0ULL);
@@ -1343,7 +1350,13 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			return -1;
 		}
 		const uint64_t t2 = panthor_trace_begin();
-		panthor_bo_gen_flush_prime_exported();
+		const int prime_n = panthor_bo_gen_flush_prime_exported();
+		const uint64_t t3 = panthor_trace_begin();
+		if (prime_n > 0 && t2 && t3 >= t2) {
+			panthor_trace_end(t2, "present_boundary",
+					  "prime_bos", (uint64_t)prime_n,
+					  "prime_us", t3 - t2);
+		}
 		panthor_trace_end(t0, "ioctl_syncobj_timeline_wait",
 				  "uk_us", (t0 && t1 >= t0) ? (t1 - t0) : 0ULL,
 				  "tl_us", (t1 && t2 >= t1) ? (t2 - t1) : 0ULL);

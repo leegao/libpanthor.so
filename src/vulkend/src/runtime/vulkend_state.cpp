@@ -935,7 +935,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         vulkend_mem_lookup_bo_gen(mem_, as_nr, srdt_va, dir_bytes, &cur_dir_bo_gen, &cur_dir_no_mmap) &&
         cur_dir_bo_gen != 0u;
     if (existing_it != srdt_cache_.end() && has_dir_bo_gen &&
-        !has_pending_uma_writes_locked() &&
+        !has_pending_uma_writes_overlapping_locked(as_nr, srdt_va, dir_bytes) &&
         existing_it->second.uma_write_epoch == uma_write_epoch_ &&
         existing_it->second.dir_bo_gen == cur_dir_bo_gen &&
         (cur_dir_no_mmap || existing_it->second.dir_bo_no_mmap) &&
@@ -1596,7 +1596,8 @@ bool VulkanRuntime::try_g2g_sync_overlapping_surfaces_locked(
         e.last_guest_hash = 0;
         e.last_raw_guest_hash = 0;
         e.last_verified_batch_seq = 0;
-        batch_.has_uma_bda_writes = true;
+        const uint32_t g2g_rs = e.row_stride ? e.row_stride : (e.key.width * e.bpp);
+        record_uma_write_range_locked(e.key.as_nr, e.key.guest_va, static_cast<size_t>(e.key.height) * g2g_rs);
         prof_totals_.comp_g2g_bda_copies++;
     }
 
@@ -2493,7 +2494,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 if (tre && !tre->dirty_on_gpu &&
                     tre->current_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
                     tre_raw_h != 0u &&
-                    !has_pending_uma_writes_locked() &&
+                    !has_pending_uma_writes_overlapping_locked(pass->as_nr, td.guest_va, tex_watch_bytes) &&
                     tre->uma_write_epoch == uma_write_epoch_) {
                     if (tre->last_verified_batch_seq == batch_seq_) {
                         bound_tex_views[td.slot] = tre->view;
@@ -2537,7 +2538,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 const size_t slice_raw_bytes = surface_guest_byte_size(
                     eff_bf, &td.afbc_desc, td.width, td.height, tfmt.bytes_per_block, eff_stride);
                 const size_t budget_bytes = resident_surface_budget_bytes();
-                if (has_pending_uma_writes_locked() && !ensure_uma_writes_visible_to_cpu_locked(stats)) {
+                if (has_pending_uma_writes_overlapping_locked(pass->as_nr, td.guest_va, slice_raw_bytes) &&
+                    !ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, td.guest_va, slice_raw_bytes, stats)) {
                     cleanup();
                     return false;
                 }
@@ -4010,7 +4012,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     };
     const bool gfx_has_bda_store = use_shader_obj ? true : pso.uses_bda_store;
     if (!use_shader_obj && pso.uses_bda_store) {
-        batch_.has_uma_bda_writes = true;
+        mark_uma_write_unbounded_locked();
     }
     std::vector<StagedFsBdaBuf> staged_fs_bufs;
     std::vector<BatchedSsbo> gfx_indirect_ssbos;
@@ -4226,7 +4228,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 resolve_uma_bda(uma_hptr, &uma_fs_bda) && uma_fs_bda != 0) {
                 vulkend_mem_bda_register(mem_, pass->as_nr, base_page, span, uma_fs_bda, f_perms);
                 if (gfx_has_bda_store) {
-                    batch_.has_uma_bda_writes = true;
+                    record_uma_write_range_locked(pass->as_nr, base_page, span);
                 }
                 prof_totals_.uma_zerocopy_pages += (span >> 12);
                 continue;
@@ -4648,7 +4650,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             pass->as_nr, static_cast<uint32_t *>(fault_fb_alloc.cpu_ptr),
             pass->fs_srdt_va, pass->vs_srdt_va, pass->vs_vary_srdt_va);
         if (gfx_has_bda_store) {
-            batch_.has_uma_bda_writes = true;
+            mark_uma_write_unbounded_locked();
         }
         prof_totals_.gpu_desc_walk_dispatches++;
         reused_gfx_bda = true;
@@ -5919,10 +5921,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         vulkend_page_info_t fpi{};
         const bool f_mapped = vulkend_mem_probe_page(mem_, pass->as_nr, gfx_fault_va & ~0xFFFULL, &fpi);
         std::fprintf(stderr,
-                     "[EMU_FAIL_LOUD] [BDA_FAULT] stage=graphics as=%u count=%u first_va=0x%llx pc=0x%x access=%u type=%u guest_mapped=%d perms=0x%x\n",
+                     "[EMU_FAIL_LOUD] [BDA_FAULT] stage=graphics as=%u count=%u first_va=0x%llx pc=0x%x access=%u type=%u guest_mapped=%d perms=0x%x shader_hash=0x%llx\n",
                      pass->as_nr, gfx_fault_count, (unsigned long long)gfx_fault_va,
                      gfx_fault_pc, gfx_fault_acc, gfx_fault_type,
-                     f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u);
+                     f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u,
+                     static_cast<unsigned long long>(pass->vs_code_hash ^ pass->fs_code_hash));
         if (vulkend_strict_emu_enabled()) {
             const vulkend_fault_kind_t fkind = (gfx_fault_type == VULKEND_FAULT_MMU_PERMISSION)
                                                    ? VULKEND_FAULT_MMU_PERMISSION

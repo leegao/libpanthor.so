@@ -2133,11 +2133,44 @@ void VulkanRuntime::sample_slot_gpu_timestamp_locked(FrameSlot &slot, uint32_t s
         prof_totals_.gpu_time_ms += gpu_ms;
         prof_totals_.gpu_batches++;
         if (tracing_enabled()) {
-            const uint64_t end_us = trace_now_us();
+            const uint64_t reclaim_us = trace_now_us();
             const uint64_t dur_us = static_cast<uint64_t>(gpu_ms * 1000.0);
-            const uint64_t start_us = (end_us >= dur_us) ? (end_us - dur_us) : 0ULL;
+            const double period_us = static_cast<double>(timestamp_period_ns_) / 1000.0;
+            const double ts0_us = static_cast<double>(ts[0]) * period_us;
+            const double ts1_us = static_cast<double>(ts[1]) * period_us;
+            uint64_t start_us = (reclaim_us >= dur_us) ? (reclaim_us - dur_us) : 0ULL;
+            if (slot.submit_start_us > 0ULL && reclaim_us >= slot.submit_start_us) {
+                const double lo = static_cast<double>(slot.submit_start_us) - ts0_us;
+                const double hi = static_cast<double>(reclaim_us) - ts1_us;
+                if (hi >= lo) {
+                    if (!gpu_ts_cal_valid_) {
+                        gpu_ts_cal_valid_ = true;
+                        gpu_ts_offset_min_us_ = lo;
+                        gpu_ts_offset_max_us_ = hi;
+                    } else if (lo <= gpu_ts_offset_max_us_ && hi >= gpu_ts_offset_min_us_) {
+                        if (lo > gpu_ts_offset_min_us_) gpu_ts_offset_min_us_ = lo;
+                        if (hi < gpu_ts_offset_max_us_) gpu_ts_offset_max_us_ = hi;
+                    } else {
+                        /* Clock drift or counter wrap: recenter to the fresh bracket. */
+                        gpu_ts_offset_min_us_ = lo;
+                        gpu_ts_offset_max_us_ = hi;
+                    }
+                    const double offset_us = 0.5 * (gpu_ts_offset_min_us_ + gpu_ts_offset_max_us_);
+                    double est_start = ts0_us + offset_us;
+                    const double min_start = static_cast<double>(slot.submit_start_us);
+                    const double max_start = (reclaim_us >= dur_us)
+                                                 ? static_cast<double>(reclaim_us - dur_us)
+                                                 : min_start;
+                    if (est_start < min_start) est_start = min_start;
+                    if (est_start > max_start) est_start = max_start;
+                    start_us = est_start > 0.0 ? static_cast<uint64_t>(est_start) : 0ULL;
+                }
+            }
+            const uint64_t ref_end = (slot.submit_end_us > 0ULL) ? slot.submit_end_us : slot.submit_start_us;
+            const uint64_t launch_us = (ref_end > 0ULL && start_us >= ref_end) ? (start_us - ref_end) : 0ULL;
             record_trace_slice_locked("gpu_batch", "vulkend.gpu", kTraceTidGpuSlotBase + slot_idx,
-                                      start_us, dur_us, slot_idx, 1u, true);
+                                      start_us, dur_us, slot_idx, 1u, true,
+                                      "launch_us", launch_us);
         }
     }
 }
@@ -2630,6 +2663,8 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
     }
     slot.in_flight = false;
     slot.has_uma_bda_writes = false;
+    slot.uma_write_unbounded = false;
+    slot.uma_written_ranges.clear();
     uint32_t slot_idx = static_cast<uint32_t>(&slot - &frame_slots_[0]);
     if (tracing_enabled()) {
         const uint64_t ts_rec1 = trace_now_us();
@@ -2673,10 +2708,11 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
                 vulkend_page_info_t fpi{};
                 const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
                 std::fprintf(stderr,
-                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=async_slot as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x\n",
+                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=async_slot as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x shader_hash=0x%llx\n",
                              fc.as_nr, ff->fault_count, static_cast<unsigned long long>(fva),
                              ff->fault_pc, static_cast<int>(faccess), ff->fault_type,
-                             f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u);
+                             f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u,
+                             static_cast<unsigned long long>(fc.shader_hash));
             }
             vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
                                       faccess, fc.as_nr, 3, fva, 0, 0, fmsg);
@@ -2880,6 +2916,81 @@ bool VulkanRuntime::has_dirty_resident_surfaces_locked() const {
     return false;
 }
 
+void VulkanRuntime::record_uma_write_range_locked(uint32_t as_nr, uint64_t va, size_t len) {
+    batch_.has_uma_bda_writes = true;
+    if (batch_.uma_write_unbounded) return;
+    if (len == 0u) {
+        batch_.uma_write_unbounded = true;
+        batch_.uma_written_ranges.clear();
+        return;
+    }
+    const uint64_t va_end = (va <= UINT64_MAX - static_cast<uint64_t>(len))
+                                ? (va + static_cast<uint64_t>(len))
+                                : UINT64_MAX;
+    for (auto &r : batch_.uma_written_ranges) {
+        if (r.as_nr == as_nr && va <= r.va_end && va_end >= r.va_start) {
+            if (va < r.va_start) r.va_start = va;
+            if (va_end > r.va_end) r.va_end = va_end;
+            return;
+        }
+    }
+    if (batch_.uma_written_ranges.size() >= 64u) {
+        batch_.uma_write_unbounded = true;
+        batch_.uma_written_ranges.clear();
+        return;
+    }
+    batch_.uma_written_ranges.push_back(UmaWriteRange{as_nr, va, va_end});
+}
+
+void VulkanRuntime::mark_uma_write_unbounded_locked() {
+    batch_.has_uma_bda_writes = true;
+    batch_.uma_write_unbounded = true;
+    batch_.uma_written_ranges.clear();
+}
+
+bool VulkanRuntime::uma_ranges_overlap(const std::vector<UmaWriteRange> &ranges,
+                                       uint32_t as_nr, uint64_t va, size_t len) {
+    if (ranges.empty()) return false;
+    if (len == 0u) return true;
+    const uint64_t end = (va <= UINT64_MAX - static_cast<uint64_t>(len))
+                             ? (va + static_cast<uint64_t>(len))
+                             : UINT64_MAX;
+    for (const auto &r : ranges) {
+        if (as_nr != UINT32_MAX && r.as_nr != UINT32_MAX && r.as_nr != as_nr) continue;
+        if (va < r.va_end && end > r.va_start) return true;
+    }
+    return false;
+}
+
+bool VulkanRuntime::batch_has_uma_writes_overlapping_locked(uint32_t as_nr, uint64_t va,
+                                                            size_t len) const {
+    if (!batch_.ssbos.empty()) {
+        if (len == 0u) return true;
+        const uint64_t end = (va <= UINT64_MAX - static_cast<uint64_t>(len))
+                                 ? (va + static_cast<uint64_t>(len))
+                                 : UINT64_MAX;
+        for (const auto &sb : batch_.ssbos) {
+            if (as_nr != UINT32_MAX && sb.as_nr != as_nr) continue;
+            const uint64_t sb_end = (sb.guest_va <= UINT64_MAX - static_cast<uint64_t>(sb.size_bytes))
+                                        ? (sb.guest_va + static_cast<uint64_t>(sb.size_bytes))
+                                        : UINT64_MAX;
+            if (va < sb_end && end > sb.guest_va) return true;
+        }
+    }
+    if (!batch_.has_uma_bda_writes) return false;
+    if (batch_.uma_write_unbounded || len == 0u) return true;
+    if (uma_ranges_overlap(batch_.uma_written_ranges, as_nr, va, len)) return true;
+    return vulkend_mem_bda_has_writable_overlap(mem_, as_nr, va, len);
+}
+
+bool VulkanRuntime::slot_has_uma_writes_overlapping_locked(const FrameSlot &slot, uint32_t as_nr,
+                                                           uint64_t va, size_t len) const {
+    if (!slot.in_flight || !slot.has_uma_bda_writes) return false;
+    if (slot.uma_write_unbounded || len == 0u) return true;
+    if (uma_ranges_overlap(slot.uma_written_ranges, as_nr, va, len)) return true;
+    return vulkend_mem_bda_has_writable_overlap(mem_, as_nr, va, len);
+}
+
 bool VulkanRuntime::has_pending_uma_writes_locked() const {
     if (batch_.has_uma_bda_writes || !batch_.ssbos.empty()) return true;
     for (uint32_t si = 0; si < max_inflight_; ++si) {
@@ -2888,6 +2999,94 @@ bool VulkanRuntime::has_pending_uma_writes_locked() const {
         }
     }
     return false;
+}
+
+bool VulkanRuntime::has_pending_uma_writes_overlapping_locked(uint32_t as_nr, uint64_t va,
+                                                              size_t len) const {
+    if (batch_has_uma_writes_overlapping_locked(as_nr, va, len)) return true;
+    for (uint32_t si = 0; si < max_inflight_; ++si) {
+        if (slot_has_uma_writes_overlapping_locked(frame_slots_[si], as_nr, va, len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void VulkanRuntime::invalidate_uma_overlapping_caches_locked(
+    const std::vector<UmaWriteRange> &ranges) {
+    auto overlaps = [&](uint32_t as_nr, uint64_t va, size_t len) -> bool {
+        if (len == 0u) return true;
+        if (uma_ranges_overlap(ranges, as_nr, va, len)) return true;
+        return vulkend_mem_bda_has_writable_overlap(mem_, as_nr, va, len);
+    };
+    for (auto &kv : resident_surfaces_) {
+        ResidentSurfaceEntry &e = kv.second;
+        if (e.dirty_on_gpu) continue;
+        const size_t sb = calc_resident_surface_bytes(e);
+        if (overlaps(e.key.as_nr, e.key.guest_va, sb)) {
+            e.uma_write_epoch = 0u;
+            e.last_verified_batch_seq = 0u;
+        }
+    }
+    for (auto &kv : srdt_cache_) {
+        auto &se = kv.second;
+        const size_t dir_bytes = static_cast<size_t>(kv.first.table_count) * 16u;
+        bool hit = overlaps(kv.first.as_nr, kv.first.srdt_va, dir_bytes);
+        if (!hit) {
+            for (const auto &tbl : se.tables) {
+                if (tbl.address == 0 || tbl.size_bytes == 0 || tbl.size_bytes > 65536u) continue;
+                if (overlaps(kv.first.as_nr, tbl.address, static_cast<size_t>(tbl.size_bytes))) {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (hit) {
+            se.uma_write_epoch = 0u;
+        }
+    }
+    for (auto &kv : host_buf_cache_) {
+        if (overlaps(kv.first.as_nr, kv.first.guest_va, static_cast<size_t>(kv.first.size_bytes))) {
+            kv.second.uma_write_epoch = 0u;
+        }
+    }
+}
+
+bool VulkanRuntime::wait_slots_for_va_range_locked(uint32_t as_nr, uint64_t va, size_t len,
+                                                   vulkend_stats_t *stats) {
+    if (len == 0u) return wait_all_slots_locked(stats);
+    bool all_ok = true;
+    for (uint32_t si = 0; si < max_inflight_; ++si) {
+        if (slot_has_uma_writes_overlapping_locked(frame_slots_[si], as_nr, va, len)) {
+            if (!reclaim_slot_locked(frame_slots_[si], stats)) {
+                all_ok = false;
+            }
+        }
+    }
+    return all_ok;
+}
+
+bool VulkanRuntime::ensure_uma_writes_visible_to_cpu_range_locked(uint32_t as_nr, uint64_t va,
+                                                                  size_t len,
+                                                                  vulkend_stats_t *stats) {
+    if (!has_pending_uma_writes_overlapping_locked(as_nr, va, len)) return true;
+    const uint64_t ts_u0 = tracing_enabled() ? trace_now_us() : 0ULL;
+    prof_totals_.uma_cpu_sync_waits++;
+    if (batch_has_uma_writes_overlapping_locked(as_nr, va, len)) {
+        if (!flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true)) {
+            return false;
+        }
+    }
+    if (max_inflight_ > 1u) {
+        (void)wait_slots_for_va_range_locked(as_nr, va, len, stats);
+    }
+    if (tracing_enabled()) {
+        const uint64_t ts_u1 = trace_now_us();
+        record_trace_slice_locked("uma_cpu_sync", "vulkend.sync", kTraceTidSync,
+                                  ts_u0, ts_u1 >= ts_u0 ? ts_u1 - ts_u0 : 0ULL,
+                                  active_slot_, 0u, false);
+    }
+    return true;
 }
 
 bool VulkanRuntime::ensure_uma_writes_visible_to_cpu_locked(vulkend_stats_t *stats) {
@@ -3031,12 +3230,18 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     const uint32_t batch_kicks = batch_.kick_count;
     const uint32_t batch_gfx = batch_.gfx_pass_count;
     const bool batch_uma_writes = batch_.has_uma_bda_writes;
+    const bool batch_uma_unbounded = batch_.uma_write_unbounded;
+    auto batch_uma_ranges = std::move(batch_.uma_written_ranges);
     batch_.kick_count = 0;
     batch_.gfx_pass_count = 0;
     batch_.has_uma_bda_writes = false;
+    batch_.uma_write_unbounded = false;
+    batch_.uma_written_ranges.clear();
     batch_.cached_gfx_bdas.clear();
-    if (batch_uma_writes || !batch_.ssbos.empty()) {
+    if (batch_uma_unbounded || !batch_.ssbos.empty()) {
         ++uma_write_epoch_;
+    } else if (batch_uma_writes) {
+        invalidate_uma_overlapping_caches_locked(batch_uma_ranges);
     }
 
     auto pending_ssbos = std::move(batch_.ssbos);
@@ -3116,16 +3321,22 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                                     : std::chrono::steady_clock::time_point{};
     uint64_t done_val = 0;
     bool sub_ok = false;
+    const uint64_t sub_start_us = tracing_enabled() ? trace_now_us() : 0ULL;
     if (can_async_submit) {
         sub_ok = submit_async_timeline(cmd, &done_val, stats);
         const auto t_sub1 = record_time ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
+        const uint64_t sub_end_us = tracing_enabled() ? trace_now_us() : 0ULL;
         if (sub_ok) {
             arena_commit_batch(done_val);
             FrameSlot &slot = frame_slots_[active_slot_];
             slot.timeline_value = done_val;
+            slot.submit_start_us = sub_start_us;
+            slot.submit_end_us = sub_end_us;
             slot.in_flight = true;
             slot.has_uma_bda_writes = batch_uma_writes;
+            slot.uma_write_unbounded = batch_uma_unbounded;
+            slot.uma_written_ranges = std::move(batch_uma_ranges);
             slot.fault_checks = std::move(pending_faults);
             slot.deferred_images = std::move(deferred_imgs);
             slot.deferred_samplers = std::move(deferred_samps);
@@ -3163,9 +3374,11 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
         return false;
     }
 
+    frame_slots_[active_slot_].submit_start_us = sub_start_us;
     sub_ok = submit_and_wait_timeline(cmd, &done_val, stats);
     const auto t_sub1 = record_time ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
+    frame_slots_[active_slot_].submit_end_us = sub_start_us;
     if (tracing_enabled() && sub_ok) {
         const uint64_t ts = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(t_sub0.time_since_epoch()).count());
@@ -3230,10 +3443,11 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                 vulkend_page_info_t fpi{};
                 const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
                 std::fprintf(stderr,
-                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=batch as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x\n",
+                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=batch as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x shader_hash=0x%llx\n",
                              fc.as_nr, ff->fault_count, static_cast<unsigned long long>(fva),
                              ff->fault_pc, static_cast<int>(faccess), ff->fault_type,
-                             f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u);
+                             f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u,
+                             static_cast<unsigned long long>(fc.shader_hash));
             }
             vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
                                       faccess, fc.as_nr, 3, fva, 0, 0, fmsg);
@@ -4167,7 +4381,7 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
                                           &pt_bda, &pt_bytes)) {
                 vulkend_mem_bda_register(mem_, as_nr, pva, pt_bytes, pt_bda,
                                          VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
-                batch_.has_uma_bda_writes = true;
+                record_uma_write_range_locked(as_nr, pva, pt_bytes);
                 prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
                 prof_totals_.gpu_pt_ssbo_hits++;
                 pva += static_cast<uint64_t>(pt_bytes);
@@ -4200,7 +4414,7 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
             }
             vulkend_mem_bda_register(mem_, as_nr, zc_base, zc_bytes,
                                      uma_bda0, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
-            batch_.has_uma_bda_writes = true;
+            record_uma_write_range_locked(as_nr, zc_base, zc_bytes);
         batch_.has_pending_compute_writes = true;
             prof_totals_.uma_zerocopy_pages += (zc_bytes >> 12);
             continue;
@@ -5074,7 +5288,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                                  static_cast<size_t>(buf.size_bytes),
                                                  found.bda,
                                                  VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
-                        batch_.has_uma_bda_writes = true;
+                        record_uma_write_range_locked(job.as_nr, buf.address, static_cast<size_t>(buf.size_bytes));
                         prof_totals_.gpu_pt_ssbo_hits++;
                         aliased = true;
                         if (stats) stats->ext_mem_host_imports++;
@@ -5102,7 +5316,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                                  found.bda,
                                                  VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
                     }
-                    batch_.has_uma_bda_writes = true;
+                    record_uma_write_range_locked(job.as_nr, buf.address, static_cast<size_t>(buf.size_bytes));
                     aliased = true;
                     if (stats) stats->ext_mem_host_imports++;
                 }
@@ -5455,7 +5669,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                     }
                     vulkend_mem_bda_register(mem_, job.as_nr, run_va, run_len, run_bda, page_perms);
                     if ((page_perms & VULKEND_ACCESS_WRITE) != 0u) {
-                        batch_.has_uma_bda_writes = true;
+                        record_uma_write_range_locked(job.as_nr, run_va, run_len);
                     }
                     prof_totals_.uma_zerocopy_pages += (run_len >> 12);
                     total_zc += run_len;
@@ -5528,7 +5742,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         std::memset(bda_radix_alloc.cpu_ptr, 0, bda_radix_alloc.size);
         (void)populate_gpu_pt_fault_fb_locked(
             job.as_nr, static_cast<uint32_t *>(fault_alloc.cpu_ptr), job.srdt_va);
-        batch_.has_uma_bda_writes = true;
+        mark_uma_write_unbounded_locked();
         prof_totals_.gpu_desc_walk_dispatches++;
     }
 
@@ -5613,7 +5827,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                   "gpu_desc_walk", use_gpu_desc_walk ? 1ULL : 0ULL);
     }
 
-    batch_.fault_checks.push_back(BatchedFaultCheck{job.as_nr, fault_alloc, fault_cb, fault_user});
+    batch_.fault_checks.push_back(BatchedFaultCheck{job.as_nr, fault_alloc, fault_cb, fault_user, job.spd.code_hash});
     batch_.kick_count++;
 
     if (!use_async || do_lockstep) {
@@ -5922,14 +6136,14 @@ int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
     {
         std::lock_guard<std::mutex> probe_lock(exec_mu_);
         if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes) &&
-            !has_pending_uma_writes_locked()) {
+            !has_pending_uma_writes_overlapping_locked(as_nr, guest_va, size_bytes)) {
             return 0;
         }
     }
     demand_d2h_.disarm_all();
     std::lock_guard<std::mutex> lock(exec_mu_);
     if (!has_dirty_resident_surface_overlapping_locked(as_nr, guest_va, size_bytes) &&
-        !has_pending_uma_writes_locked()) {
+        !has_pending_uma_writes_overlapping_locked(as_nr, guest_va, size_bytes)) {
         return 0;
     }
     HostDrmPassthroughGuard drm_guard;
@@ -5954,12 +6168,21 @@ int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,
         }
     }
     const bool need_surface_flush = (size_bytes == 0) || !overlap_keys.empty();
-    bool ok = flush_batch_locked(stats,
-                                 /*flush_surfaces=*/need_surface_flush,
-                                 /*wait_gpu=*/true,
-                                 (size_bytes > 0 && need_surface_flush) ? &overlap_keys : nullptr);
+    const bool need_batch_flush =
+        need_surface_flush || batch_has_uma_writes_overlapping_locked(as_nr, guest_va, size_bytes);
+    bool ok = true;
+    if (need_batch_flush) {
+        ok = flush_batch_locked(stats,
+                                /*flush_surfaces=*/need_surface_flush,
+                                /*wait_gpu=*/true,
+                                (size_bytes > 0 && need_surface_flush) ? &overlap_keys : nullptr);
+    }
     if (max_inflight_ > 1u) {
-        if (!wait_all_slots_locked(stats)) ok = false;
+        if (need_surface_flush) {
+            if (!wait_all_slots_locked(stats)) ok = false;
+        } else {
+            if (!wait_slots_for_va_range_locked(as_nr, guest_va, size_bytes, stats)) ok = false;
+        }
     }
     if (tracing_enabled()) {
         const uint64_t ts_fva1 = trace_now_us();
