@@ -1640,6 +1640,7 @@ bool VulkanRuntime::try_g2g_sync_overlapping_surfaces_locked(
                                 c.uma_buf, 1, &region);
         e.current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         e.dirty_on_gpu = false;
+        update_flush_snapshot_locked();
         unarm_surface_write_watch_locked(&e);
         e.last_guest_hash = 0;
         e.last_raw_guest_hash = 0;
@@ -2940,6 +2941,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (cache_dst) {
                 cache_dst->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 cache_dst->dirty_on_gpu = false;
+                update_flush_snapshot_locked();
                 cache_dst->last_guest_hash = tex_raw_hash;
                 cache_dst->last_raw_guest_hash = tex_raw_hash;
                 cache_dst->last_verified_batch_seq = batch_seq_;
@@ -5153,17 +5155,55 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                VK_PIPELINE_STAGE_TRANSFER_BIT, up.final_stage);
         }
 
+        /* Batch all per-pass image layout and execution barriers (resident textures,
+         * color/MSAA RTs, and depth/stencil) into a single vkCmdPipelineBarrier call. */
+        constexpr uint32_t kMaxPassBarriers = VULKEND_MAX_GFX_TEXTURES + (VULKEND_MAX_COLOR_RTS * 2u) + 4u;
+        VkImageMemoryBarrier pass_barriers[kMaxPassBarriers];
+        uint32_t pass_barrier_count = 0u;
+        VkPipelineStageFlags pass_src_stage = 0u;
+        VkPipelineStageFlags pass_dst_stage = 0u;
+        auto flush_pass_barriers = [&]() {
+            if (pass_barrier_count > 0u) {
+                vk_.cmd_pipeline_barrier(cmd, pass_src_stage, pass_dst_stage, 0,
+                                         0, nullptr, 0, nullptr,
+                                         pass_barrier_count, pass_barriers);
+                pass_barrier_count = 0u;
+                pass_src_stage = 0u;
+                pass_dst_stage = 0u;
+            }
+        };
+        auto push_pass_barrier = [&](VkImage image, VkImageAspectFlags aspect,
+                                     VkImageLayout old_layout, VkImageLayout new_layout,
+                                     VkAccessFlags src_access, VkAccessFlags dst_access,
+                                     VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+            if (pass_barrier_count >= kMaxPassBarriers) {
+                flush_pass_barriers();
+            }
+            VkImageMemoryBarrier &b = pass_barriers[pass_barrier_count++];
+            b = VkImageMemoryBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.srcAccessMask = src_access;
+            b.dstAccessMask = dst_access;
+            b.oldLayout = old_layout;
+            b.newLayout = new_layout;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = image;
+            b.subresourceRange = {aspect, 0, 1, 0, 1};
+            pass_src_stage |= src_stage;
+            pass_dst_stage |= dst_stage;
+        };
+
         /* Transition resident Set-2 textures from their previous GPU layout to SHADER_READ_ONLY_OPTIMAL. */
         for (ResidentSurfaceEntry *tre : resident_tex_barriers) {
             if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                emit_image_barrier(vk_, cmd, tre->image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                                   tre->current_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                                   VK_ACCESS_SHADER_READ_BIT,
-                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                push_pass_barrier(tre->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  tre->current_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  VK_ACCESS_SHADER_READ_BIT,
+                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
                 tre->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             }
         }
@@ -5177,29 +5217,29 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 if (resident_rts[i]->current_layout == rt_att_layout) {
                     prof_totals_.same_layout_att_barriers++;
                 }
-                emit_image_barrier(vk_, cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                                   resident_rts[i]->current_layout, rt_att_layout,
-                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
-                                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                       (has_input_attachments ? static_cast<VkAccessFlags>(VK_ACCESS_INPUT_ATTACHMENT_READ_BIT) : 0u),
-                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                       (has_input_attachments ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u));
+                push_pass_barrier(rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  resident_rts[i]->current_layout, rt_att_layout,
+                                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      (has_input_attachments ? static_cast<VkAccessFlags>(VK_ACCESS_INPUT_ATTACHMENT_READ_BIT) : 0u),
+                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                      (has_input_attachments ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u));
                 resident_rts[i]->current_layout = rt_att_layout;
             } else if (transient_rts[i] != nullptr) {
                 const VkImageLayout old_l = transient_rts[i]->current_layout;
                 if (old_l == rt_att_layout) {
                     prof_totals_.same_layout_att_barriers++;
                 }
-                emit_image_barrier(vk_, cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                                   old_l, rt_att_layout,
-                                   old_l == VK_IMAGE_LAYOUT_UNDEFINED ? static_cast<VkAccessFlags>(0u) : static_cast<VkAccessFlags>(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
-                                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                       (has_input_attachments ? static_cast<VkAccessFlags>(VK_ACCESS_INPUT_ATTACHMENT_READ_BIT) : 0u),
-                                   old_l == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                       (has_input_attachments ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u));
+                push_pass_barrier(rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  old_l, rt_att_layout,
+                                  old_l == VK_IMAGE_LAYOUT_UNDEFINED ? static_cast<VkAccessFlags>(0u) : static_cast<VkAccessFlags>(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
+                                  VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      (has_input_attachments ? static_cast<VkAccessFlags>(VK_ACCESS_INPUT_ATTACHMENT_READ_BIT) : 0u),
+                                  old_l == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                      (has_input_attachments ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u));
                 transient_rts[i]->current_layout = rt_att_layout;
             } else if (!rt_preloaded[i]) {
                 const bool rt_reused =
@@ -5207,27 +5247,27 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 if (rt_reused) {
                     prof_totals_.reused_img_barriers++;
                 }
-                emit_image_barrier(vk_, cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                                   VK_IMAGE_LAYOUT_UNDEFINED, rt_att_layout,
-                                   rt_reused ? static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : static_cast<VkAccessFlags>(0u),
-                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                       (has_input_attachments ? static_cast<VkAccessFlags>(VK_ACCESS_INPUT_ATTACHMENT_READ_BIT) : 0u),
-                                   rt_reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                       (has_input_attachments ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u));
+                push_pass_barrier(rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  VK_IMAGE_LAYOUT_UNDEFINED, rt_att_layout,
+                                  rt_reused ? static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : static_cast<VkAccessFlags>(0u),
+                                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      (has_input_attachments ? static_cast<VkAccessFlags>(VK_ACCESS_INPUT_ATTACHMENT_READ_BIT) : 0u),
+                                  rt_reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                      (has_input_attachments ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u));
                 if (resident_rts[i]) resident_rts[i]->current_layout = rt_att_layout;
             } else if (resident_rts[i]) {
                 resident_rts[i]->current_layout = rt_att_layout;
             }
             if (is_msaa) {
-                emit_image_barrier(vk_, cmd, msaa_rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                                   VK_IMAGE_LAYOUT_UNDEFINED, rt_att_layout,
-                                   0,
-                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                       (has_input_attachments ? static_cast<VkAccessFlags>(VK_ACCESS_INPUT_ATTACHMENT_READ_BIT) : 0u),
-                                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                       (has_input_attachments ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u));
+                push_pass_barrier(msaa_rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  VK_IMAGE_LAYOUT_UNDEFINED, rt_att_layout,
+                                  0,
+                                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      (has_input_attachments ? static_cast<VkAccessFlags>(VK_ACCESS_INPUT_ATTACHMENT_READ_BIT) : 0u),
+                                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                      (has_input_attachments ? static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0u));
             }
         }
         if (pass->ds.enabled) {
@@ -5235,29 +5275,29 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 if (resident_ds->current_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
                     prof_totals_.same_layout_att_barriers++;
                 }
-                emit_image_barrier(vk_, cmd, ds_image.image, ds_aspect, 1, 1,
-                                   resident_ds->current_layout,
-                                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
-                                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+                push_pass_barrier(ds_image.image, ds_aspect,
+                                  resident_ds->current_layout,
+                                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                  VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
                 resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             } else if (transient_ds != nullptr) {
                 const VkImageLayout old_l = transient_ds->current_layout;
                 if (old_l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
                     prof_totals_.same_layout_att_barriers++;
                 }
-                emit_image_barrier(vk_, cmd, ds_image.image, ds_aspect, 1, 1,
-                                   old_l,
-                                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                   old_l == VK_IMAGE_LAYOUT_UNDEFINED ? static_cast<VkAccessFlags>(0u) : static_cast<VkAccessFlags>(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
-                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                                   old_l == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+                push_pass_barrier(ds_image.image, ds_aspect,
+                                  old_l,
+                                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                  old_l == VK_IMAGE_LAYOUT_UNDEFINED ? static_cast<VkAccessFlags>(0u) : static_cast<VkAccessFlags>(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
+                                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                  old_l == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                  VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
                 transient_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             } else if (!ds_preloaded) {
                 const bool ds_reused =
@@ -5265,36 +5305,37 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 if (ds_reused) {
                     prof_totals_.reused_img_barriers++;
                 }
-                emit_image_barrier(vk_, cmd, ds_image.image, ds_aspect, 1, 1,
-                                   VK_IMAGE_LAYOUT_UNDEFINED,
-                                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                   ds_reused ? static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : static_cast<VkAccessFlags>(0u),
-                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                                   ds_reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+                push_pass_barrier(ds_image.image, ds_aspect,
+                                  VK_IMAGE_LAYOUT_UNDEFINED,
+                                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                  ds_reused ? static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : static_cast<VkAccessFlags>(0u),
+                                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                  ds_reused ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                  VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
                 if (resident_ds) resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             } else {
                 if (ds_fmt.is_stencil) {
-                    emit_image_barrier(vk_, cmd, ds_image.image, VK_IMAGE_ASPECT_STENCIL_BIT, 1, 1,
-                                       VK_IMAGE_LAYOUT_UNDEFINED,
-                                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                       0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+                    push_pass_barrier(ds_image.image, VK_IMAGE_ASPECT_STENCIL_BIT,
+                                      VK_IMAGE_LAYOUT_UNDEFINED,
+                                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                      0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
                 }
                 if (resident_ds) resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             }
         }
         if (ds_needs_msaa_resolve && ds_resolve_image.image != VK_NULL_HANDLE) {
-            emit_image_barrier(vk_, cmd, ds_resolve_image.image, ds_aspect, 1, 1,
-                               VK_IMAGE_LAYOUT_UNDEFINED,
-                               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                               0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+            push_pass_barrier(ds_resolve_image.image, ds_aspect,
+                              VK_IMAGE_LAYOUT_UNDEFINED,
+                              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                              0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
         }
+        flush_pass_barriers();
 
         /* Begin VK_KHR_dynamic_rendering pass (with automatic MSAA average resolve to 1x guest RT). */
         VkRenderingAttachmentInfo color_atts[VULKEND_MAX_COLOR_RTS] = {};
@@ -5761,6 +5802,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE &&
                 pass->rts[i].guest_va != 0) {
                 resident_rts[i]->dirty_on_gpu = true;
+                update_flush_snapshot_locked();
                 resident_rts[i]->current_layout = rt_att_layout;
                 if (i == 0u) {
                     last_rendered_rt_key_ = resident_rts[i]->key;
@@ -5772,6 +5814,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
         if (resident_ds != nullptr && ds_needs_readback) {
             resident_ds->dirty_on_gpu = true;
+            update_flush_snapshot_locked();
             resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             if (stats) stats->d2h_readbacks_skipped++;
             prof_totals_.d2h_readbacks_skipped++;
@@ -5792,6 +5835,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         fc.fault_alloc = fault_fb_alloc;
         fc.fault_cb = fault_cb;
         fc.fault_user = fault_user;
+        fc.shader_hash = pass->vs_code_hash ^ pass->fs_code_hash;
         batch_.fault_checks.push_back(fc);
         batch_.last_fault_cb = fault_cb;
         batch_.last_fault_user = fault_user;
@@ -6092,6 +6136,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     const size_t tight_bytes =
                         static_cast<size_t>(pass->width) * pass->height * rt_fmts[i].bytes_per_block;
                     resident_rts[i]->dirty_on_gpu = false;
+                    update_flush_snapshot_locked();
                     resident_rts[i]->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                     resident_rts[i]->last_guest_hash = fnv1a_bytes_64(rb_src, tight_bytes);
                     resident_rts[i]->last_raw_guest_hash = 0;
@@ -6141,6 +6186,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             wb_ok = false;
         } else if (resident_ds != nullptr) {
             resident_ds->dirty_on_gpu = false;
+            update_flush_snapshot_locked();
             resident_ds->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             resident_ds->last_guest_hash = 0;
             resident_ds->last_raw_guest_hash = 0;

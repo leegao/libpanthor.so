@@ -4,6 +4,16 @@
 #include <string.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+#include "nterp/nterp_csf_bridge.h"
+
+/* Compile-time guard: keeps the layer's dlsym() typedef in lockstep with nterp_csf_bridge.h. */
+typedef int (*expected_export_wsi_dmabuf_t)(uint64_t guest_va, int *out_dmabuf_fd,
+                                            int *out_sync_fd, uint64_t *out_modifier,
+                                            uint32_t *out_stride);
+_Static_assert(
+    __builtin_types_compatible_p(typeof(&nterp_csf_bridge_export_wsi_dmabuf),
+                                 expected_export_wsi_dmabuf_t),
+    "nterp_csf_bridge_export_wsi_dmabuf signature drifted from wsi_host_present_layer.c");
 
 #define CHECK(cond, msg)                                                      \
     do {                                                                      \

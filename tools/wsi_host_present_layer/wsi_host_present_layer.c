@@ -30,9 +30,10 @@
  *     libpanthor_emu.so or on headless/Lavapipe setups.
  */
 
-typedef int (*pfn_export_wsi_dmabuf_t)(uint64_t gpu_va, uint32_t width, uint32_t height,
-                                       uint32_t vk_format, uint32_t *out_stride,
-                                       uint64_t *out_modifier);
+/* Must match nterp_csf_bridge_export_wsi_dmabuf() in src/nterp/include/nterp/nterp_csf_bridge.h. */
+typedef int (*pfn_export_wsi_dmabuf_t)(uint64_t guest_va, int *out_dmabuf_fd,
+                                       int *out_sync_fd, uint64_t *out_modifier,
+                                       uint32_t *out_stride);
 
 typedef struct InstanceState {
     VkInstance instance;

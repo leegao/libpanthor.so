@@ -1064,8 +1064,12 @@ struct LazyVulkendRouter {
         }
     }
 
-    void flush_va_range(uint64_t guest_va, size_t size_bytes) {
-        if (!dev) return;
+    void flush_va_range(uint64_t guest_va, size_t size_bytes, uint64_t max_tl_cap = 0u) {
+        if (!dev_ready_.load(std::memory_order_acquire) || !dev) return;
+        if (max_tl_cap > 0u &&
+            vulkend_try_flush_va_range_lockfree(dev, UINT32_MAX, guest_va, size_bytes, max_tl_cap) == 0) {
+            return;
+        }
         drain_submit_worker();
         std::lock_guard<std::mutex> lk(mu);
         if (!dev) return;
@@ -1074,7 +1078,7 @@ struct LazyVulkendRouter {
             mctx.st = &saved_flush_st;
             mctx.gen = g_csf_mmu_tlb_gen.load(std::memory_order_acquire);
         }
-        vulkend_flush_va_range(dev, UINT32_MAX, guest_va, size_bytes);
+        vulkend_flush_va_range_up_to_tl(dev, UINT32_MAX, guest_va, size_bytes, max_tl_cap);
         mctx.st = prev_st;
     }
 
@@ -1119,12 +1123,12 @@ struct LazyVulkendRouter {
                                                   out_sync_fd, out_modifier, out_stride);
     }
     uint64_t get_timeline_value() {
-        std::lock_guard<std::mutex> lk(mu);
-        return dev ? vulkend_get_timeline_value(dev) : 0u;
+        if (!dev_ready_.load(std::memory_order_acquire) || !dev) return 0u;
+        return vulkend_get_timeline_value(dev);
     }
     int wait_timeline_value(uint64_t val, uint64_t timeout_ns) {
-        std::lock_guard<std::mutex> lk(mu);
-        return dev ? vulkend_wait_timeline_value(dev, val, timeout_ns) : 0;
+        if (!dev_ready_.load(std::memory_order_acquire) || !dev) return 0;
+        return vulkend_wait_timeline_value(dev, val, timeout_ns);
     }
     int submit_async_timeline_fence(uint64_t *out_val) {
         drain_submit_worker();
@@ -1841,7 +1845,12 @@ void nterp_csf_bridge_flush_pending(void) {
 }
 
 void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes) {
-    g_vulkend_router.flush_va_range(guest_va, size_bytes);
+    g_vulkend_router.flush_va_range(guest_va, size_bytes, 0u);
+}
+
+void nterp_csf_bridge_flush_va_range_up_to_tl(uint64_t guest_va, size_t size_bytes,
+                                              uint64_t max_tl_cap) {
+    g_vulkend_router.flush_va_range(guest_va, size_bytes, max_tl_cap);
 }
 
 __attribute__((visibility("default")))

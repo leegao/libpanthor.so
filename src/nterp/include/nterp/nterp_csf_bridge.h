@@ -40,6 +40,8 @@ void nterp_csf_bridge_reset_stats(void);
 void nterp_csf_bridge_invalidate_tlb(void);
 void nterp_csf_bridge_flush_pending(void);
 void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes);
+void nterp_csf_bridge_flush_va_range_up_to_tl(uint64_t guest_va, size_t size_bytes,
+                                              uint64_t max_tl_cap);
 int nterp_csf_bridge_export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd,
                                        int *out_sync_fd, uint64_t *out_modifier,
                                        uint32_t *out_stride);

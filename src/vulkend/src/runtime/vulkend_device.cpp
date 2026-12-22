@@ -499,7 +499,21 @@ int vulkend_flush_pending(struct vulkend_device *dev) {
 int vulkend_flush_va_range(struct vulkend_device *dev, uint32_t as_nr,
                            uint64_t guest_va, size_t size_bytes) {
     if (!dev) return -1;
-    return dev->runtime.flush_va_range(as_nr, guest_va, size_bytes, &dev->stats);
+    return dev->runtime.flush_va_range_up_to_tl(as_nr, guest_va, size_bytes, 0u, &dev->stats);
+}
+
+int vulkend_flush_va_range_up_to_tl(struct vulkend_device *dev, uint32_t as_nr,
+                                    uint64_t guest_va, size_t size_bytes,
+                                    uint64_t max_tl_cap) {
+    if (!dev) return -1;
+    return dev->runtime.flush_va_range_up_to_tl(as_nr, guest_va, size_bytes, max_tl_cap, &dev->stats);
+}
+
+int vulkend_try_flush_va_range_lockfree(struct vulkend_device *dev, uint32_t as_nr,
+                                        uint64_t guest_va, size_t size_bytes,
+                                        uint64_t max_tl_cap) {
+    if (!dev) return 1;
+    return dev->runtime.try_flush_va_range_lockfree(as_nr, guest_va, size_bytes, max_tl_cap);
 }
 
 int vulkend_export_surface_dmabuf(struct vulkend_device *dev,

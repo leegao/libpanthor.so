@@ -104,6 +104,7 @@ static _Atomic uint32_t g_prime_exported_count = 0;
 
 extern void nterp_csf_bridge_flush_pending(void) __attribute__((weak));
 extern void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes) __attribute__((weak));
+extern void nterp_csf_bridge_flush_va_range_up_to_tl(uint64_t guest_va, size_t size_bytes, uint64_t max_tl_cap) __attribute__((weak));
 extern void nterp_csf_bridge_notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
                                            size_t size_bytes, uint32_t perm_flags) __attribute__((weak));
 extern void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes) __attribute__((weak));
@@ -413,9 +414,9 @@ static void panthor_bo_gen_flush_bo_sync(const struct drm_panthor_bo_sync *bs)
 	}
 }
 
-static int panthor_bo_gen_flush_prime_exported(void)
+static int panthor_bo_gen_flush_prime_exported(uint64_t waited_tl)
 {
-	if (!nterp_csf_bridge_flush_va_range)
+	if (!nterp_csf_bridge_flush_va_range && !nterp_csf_bridge_flush_va_range_up_to_tl)
 		return 0;
 	if (__atomic_load_n(&g_prime_exported_count, __ATOMIC_ACQUIRE) == 0)
 		return 0;
@@ -438,7 +439,10 @@ static int panthor_bo_gen_flush_prime_exported(void)
 	}
 	pthread_mutex_unlock(&g_bo_gen_lock);
 	for (int i = 0; i < n; i++) {
-		nterp_csf_bridge_flush_va_range(vas[i], sizes[i]);
+		if (waited_tl > 0 && nterp_csf_bridge_flush_va_range_up_to_tl)
+			nterp_csf_bridge_flush_va_range_up_to_tl(vas[i], sizes[i], waited_tl);
+		else if (nterp_csf_bridge_flush_va_range)
+			nterp_csf_bridge_flush_va_range(vas[i], sizes[i]);
 	}
 	return n;
 }
@@ -1321,7 +1325,7 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		}
 		const uint64_t t2 = panthor_trace_begin();
 		const bool skip_prime_flush = (waited_tl == 0 && __atomic_load_n(&g_syncobj_tl_active, __ATOMIC_ACQUIRE));
-		const int prime_n = skip_prime_flush ? 0 : panthor_bo_gen_flush_prime_exported();
+		const int prime_n = skip_prime_flush ? 0 : panthor_bo_gen_flush_prime_exported(waited_tl);
 		const uint64_t t3 = panthor_trace_begin();
 		if (prime_n > 0 && t2 && t3 >= t2) {
 			panthor_trace_end(t2, "present_boundary",
@@ -1359,7 +1363,7 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		}
 		const uint64_t t2 = panthor_trace_begin();
 		const bool skip_prime_flush = (waited_tl == 0 && __atomic_load_n(&g_syncobj_tl_active, __ATOMIC_ACQUIRE));
-		const int prime_n = skip_prime_flush ? 0 : panthor_bo_gen_flush_prime_exported();
+		const int prime_n = skip_prime_flush ? 0 : panthor_bo_gen_flush_prime_exported(waited_tl);
 		const uint64_t t3 = panthor_trace_begin();
 		if (prime_n > 0 && t2 && t3 >= t2) {
 			panthor_trace_end(t2, "present_boundary",

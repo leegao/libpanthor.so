@@ -187,6 +187,25 @@ int vulkend_flush_va_range(struct vulkend_device *dev, uint32_t as_nr,
                            uint64_t guest_va, size_t size_bytes);
 
 /**
+ * Targeted VA-range flush capped to host timeline <= max_tl_cap (0 = uncapped).
+ * When max_tl_cap > 0, in-flight UMA slots with timeline_value > max_tl_cap and
+ * uncommitted open batches are skipped because they belong to later submissions.
+ */
+int vulkend_flush_va_range_up_to_tl(struct vulkend_device *dev, uint32_t as_nr,
+                                    uint64_t guest_va, size_t size_bytes,
+                                    uint64_t max_tl_cap);
+
+/**
+ * Lock-free probe for flush_va_range_up_to_tl(). Returns 0 if no dirty resident
+ * surface overlaps [guest_va, guest_va + size_bytes) and all overlapping UMA
+ * writes (up to max_tl_cap) have already completed on the host timeline; returns
+ * 1 if the caller must fall back to the locked vulkend_flush_va_range_up_to_tl().
+ */
+int vulkend_try_flush_va_range_lockfree(struct vulkend_device *dev, uint32_t as_nr,
+                                        uint64_t guest_va, size_t size_bytes,
+                                        uint64_t max_tl_cap);
+
+/**
  * Registers a contiguous host-virtual physical memory slab (e.g. ukshim_phys_arena)
  * for persistent UMA zero-copy BDA via VK_EXT_external_memory_host.
  * Returns 0 if imported and active, 1 if unsupported or disabled by VULKEND_UMA_ZEROCOPY=0,

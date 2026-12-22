@@ -207,6 +207,8 @@ struct VkDispatch {
     PFN_vkCmdEndQuery cmd_end_query = nullptr;
     PFN_vkCmdWriteTimestamp cmd_write_timestamp = nullptr;
     PFN_vkGetQueryPoolResults get_query_pool_results = nullptr;
+    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT get_phys_cal_time_domains = nullptr;
+    PFN_vkGetCalibratedTimestampsEXT get_calibrated_timestamps = nullptr;
 
     PFN_vkCreateFence create_fence = nullptr;
     PFN_vkDestroyFence destroy_fence = nullptr;
@@ -966,6 +968,10 @@ public:
     int flush_pending(vulkend_stats_t *stats);
     int flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *stats);
     int flush_va_range(uint32_t as_nr, uint64_t guest_va, size_t size_bytes, vulkend_stats_t *stats);
+    int flush_va_range_up_to_tl(uint32_t as_nr, uint64_t guest_va, size_t size_bytes,
+                                uint64_t max_tl_cap, vulkend_stats_t *stats);
+    bool try_flush_va_range_lockfree(uint32_t as_nr, uint64_t guest_va,
+                                     size_t size_bytes, uint64_t max_tl_cap);
     int register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base, int memfd = -1);
     int notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
                       size_t size_bytes, uint32_t perm_flags);
@@ -1223,6 +1229,8 @@ private:
     bool has_ext_sem_fd_ = false;
     bool has_gpl_ = false;
     bool has_shader_object_ = false;
+    bool has_calibrated_timestamps_ = false;
+    bool has_cal_clock_monotonic_ = false;
     float timestamp_period_ns_ = 0.0f;
     uint32_t timestamp_valid_bits_ = 0u;
     VkDeviceSize min_imported_host_align_ = 4096u;
@@ -1293,6 +1301,9 @@ private:
     bool gpu_ts_cal_valid_ = false;
     double gpu_ts_offset_min_us_ = 0.0;
     double gpu_ts_offset_max_us_ = 0.0;
+    double gpu_ts_cal_offset_us_ = 0.0;
+    uint64_t gpu_ts_cal_batches_ = 0u;
+    bool refresh_calibrated_gpu_offset_locked();
     struct ImportedPhysSlab {
         uintptr_t host_base = 0;
         size_t size_bytes = 0;
@@ -1420,14 +1431,36 @@ private:
                                                 uint64_t va, size_t len) const;
     bool has_pending_uma_writes_locked() const;
     bool has_pending_uma_writes_overlapping_locked(uint32_t as_nr, uint64_t va, size_t len,
-                                                   uint64_t completed_tl = 0u) const;
+                                                   uint64_t completed_tl = 0u,
+                                                   uint64_t max_tl_cap = 0u) const;
     void invalidate_uma_overlapping_caches_locked(const std::vector<UmaWriteRange> &ranges);
     bool wait_slots_for_va_range_locked(uint32_t as_nr, uint64_t va, size_t len,
-                                        vulkend_stats_t *stats);
+                                        vulkend_stats_t *stats,
+                                        uint64_t max_tl_cap = 0u);
     bool uma_all_slabs_coherent_locked() const;
     uint64_t max_inflight_uma_timeline_for_range_locked(uint32_t as_nr, uint64_t guest_va,
                                                         size_t size_bytes,
-                                                        uint64_t completed_tl = 0u) const;
+                                                        uint64_t completed_tl = 0u,
+                                                        uint64_t max_tl_cap = 0u) const;
+    void update_flush_snapshot_locked();
+    struct DirtySurfaceRange {
+        uint32_t as_nr = 0;
+        uint64_t va_start = 0;
+        uint64_t va_end = 0;
+    };
+    struct FlushRangeSnapshot {
+        static constexpr size_t kMaxDirtySurfaces = 64u;
+        uint32_t dirty_count = 0;
+        bool dirty_overflow = false;
+        DirtySurfaceRange dirty[kMaxDirtySurfaces]{};
+        bool open_batch_has_uma = false;
+        bool all_slabs_coherent = true;
+        uint64_t slot_uma_tl[kMaxInFlightFrames]{};
+    };
+    std::atomic<uint64_t> flush_snap_seq_{0u};
+    FlushRangeSnapshot flush_snap_{};
+    std::atomic<uint64_t> prof_lockfree_va_flush_skips_{0u};
+    std::atomic<uint64_t> prof_timeline_sync_waits_{0u};
     bool srdt_planes_mapped_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
                                           const std::vector<vulkend::gpu::SrtTable> &tbls,
                                           bool check_tex, bool check_attr);

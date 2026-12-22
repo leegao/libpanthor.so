@@ -32,6 +32,7 @@ if(WSI_HOST_PRESENT_VULKAN_INCLUDE_DIR)
     )
     target_include_directories(test_v121_wsi_host_present_layer PRIVATE
         ${WSI_HOST_PRESENT_VULKAN_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/src/nterp/include
     )
     target_compile_definitions(test_v121_wsi_host_present_layer PRIVATE
         WSI_HOST_PRESENT_LAYER_DIR="${CMAKE_CURRENT_BINARY_DIR}"
