@@ -1,0 +1,557 @@
+name: AIO-Graphics-Test Profile (PanVK -> panthor_emu + Lavapipe lvp)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bench_sec:
+        description: 'Steady-state duration per mode in seconds (minimum recommended: 30)'
+        required: false
+        default: '30'
+        type: string
+      wine_version:
+        description: 'Kron4ek Wine-Builds version (amd64-wow64)'
+        required: false
+        default: '11.21'
+        type: string
+      dxvk_version:
+        description: 'DXVK release version'
+        required: false
+        default: '1.10.3'
+        type: string
+      aio_version:
+        description: 'AIO-Graphics-Test release version'
+        required: false
+        default: '2.4.0'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  WINE_VARIANT: amd64-wow64
+  XVFB_DISPLAY: ':99'
+  XVFB_GEOM: '1280x720x24'
+  XVFB_SIZE: '1280x720'
+
+jobs:
+  build:
+    name: Build panthor_emu & fetch prebuilts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build python3 curl xz-utils unzip \
+            mesa-vulkan-drivers libvulkan-dev vulkan-tools \
+            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0 \
+            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1 \
+            libwayland-client0 libx11-xcb1
+
+      - name: Download predownloaded archives from release bundles
+        run: |
+          mkdir -p predownloaded
+          download() {
+            local url="$1" out="$2"
+            for i in 1 2 3; do
+              if curl -L -f --retry 3 --connect-timeout 30 -o "$out" "$url"; then
+                if [ -s "$out" ]; then
+                  echo "Downloaded $out"
+                  return 0
+                fi
+              fi
+              echo "Attempt $i failed for $url, retrying..."
+              sleep 5
+            done
+            echo "ERROR: failed to download $url" >&2
+            exit 1
+          }
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
+
+      - name: Provision PanVK prebuilt and upstream kernel sources
+        run: |
+          python3 tools/setup_prebuilts.py --only upstream --strict
+          python3 tools/setup_prebuilts.py --only vulkan_panfrost --strict
+
+      - name: Verify prebuilts and upstream kernel sources
+        run: |
+          for f in \
+            third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json \
+            third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so \
+            panthor_ko/upstream/lib/rbtree.c \
+            panthor_ko/upstream/lib/xarray.c \
+            mali_kbase_ko/AX504X08X-r54p3/upstream/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: required file missing after setup_prebuilts.py: $f" >&2
+              exit 1
+            fi
+          done
+          if ldd third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so | grep -q "not found"; then
+            ldd third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so >&2
+            exit 1
+          fi
+
+      - name: Configure and build panthor_emu (RelWithDebInfo)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPANTHOR_BUILD_KERNEL_EMUS=ON
+          cmake --build build -j"$(nproc)" --target panthor_emu
+          test -f build/libpanthor_emu.so
+
+      - name: Download AIO-Graphics-Test
+        run: |
+          AIO_VER="${{ inputs.aio_version || '2.4.0' }}"
+          curl -L -f --retry 3 --connect-timeout 30 \
+            -o AIO-Graphics-Test-64bit.exe \
+            "https://github.com/The412Banner/AIO-Graphics-Test/releases/download/${AIO_VER}/AIO-Graphics-Test-64bit.exe"
+          ls -lh AIO-Graphics-Test-64bit.exe
+
+      - name: Upload build and prebuilt bundle for profile jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: aio-profile-build
+          path: |
+            build/libpanthor_emu.so
+            build/CMakeCache.txt
+            third_party/prebuilts/vulkan_panfrost/headed/
+            AIO-Graphics-Test-64bit.exe
+          retention-days: 1
+
+  profile:
+    name: Profile ${{ matrix.id }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: cube-vk
+            args: --cube vk
+            bench_file: AIO-Graphics-Test_bench_Vulkan.txt
+            description: Native Vulkan spinning cube
+          - id: cube-dx11
+            args: --cube dx11
+            bench_file: AIO-Graphics-Test_bench_D3D11 Cube.txt
+            description: D3D11 spinning cube via DXVK 1.10.3
+          - id: cube-dx10
+            args: --cube dx10
+            bench_file: AIO-Graphics-Test_bench_D3D10 Cube.txt
+            description: D3D10 spinning cube via DXVK 1.10.3
+          - id: cube-dx9
+            args: --cube dx9
+            bench_file: AIO-Graphics-Test_bench_D3D9 Cube.txt
+            description: D3D9 spinning cube via DXVK 1.10.3
+          - id: dx11-instanced
+            args: --cube dx11 --scene instanced
+            bench_file: ''
+            description: D3D11 instanced cube stress test via DXVK 1.10.3
+          - id: dx11-drawstress
+            args: --cube dx11 --scene drawstress --draws 128
+            bench_file: ''
+            description: D3D11 draw-call overhead stress test (128 draws)
+          - id: dx11-compute
+            args: --cube dx11 --scene compute
+            bench_file: ''
+            description: D3D11 compute shader scene via DXVK 1.10.3
+          - id: dx11-planet
+            args: --cube dx11 --scene planet
+            bench_file: ''
+            description: D3D11 procedural planet shader scene via DXVK 1.10.3
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build and prebuilt bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: aio-profile-build
+          path: .
+
+      - name: Install runtime, Xvfb, Lavapipe, screenshot, and perf dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 curl xz-utils tar zip \
+            mesa-vulkan-drivers libvulkan1 vulkan-tools \
+            xvfb x11-xkb-utils xkb-data xfonts-base ffmpeg \
+            libx11-6 libx11-xcb1 libxext6 libxrender1 libxrandr2 libxcursor1 \
+            libxi6 libxfixes3 libxinerama1 libxkbcommon0 libxkbfile1 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0 \
+            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1 \
+            libwayland-client0 libegl1 libgl1 libgl1-mesa-dri \
+            libfreetype6 libfontconfig1 libdbus-1-3 libgnutls30 libpulse0 \
+            libasound2t64 || \
+          sudo apt-get install -y --no-install-recommends libasound2
+          sudo apt-get install -y --no-install-recommends \
+            linux-tools-common linux-tools-generic "linux-tools-$(uname -r)" || true
+
+      - name: Detect Lavapipe host ICD library
+        run: |
+          if [ -f /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so ]; then
+            echo "VULKEND_HOST_ICD=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so" >> "$GITHUB_ENV"
+          else
+            LVP_SO="$(dpkg -L mesa-vulkan-drivers | grep -E '/libvulkan_lvp\.so$' | head -n 1 || true)"
+            if [ -z "$LVP_SO" ] || [ ! -f "$LVP_SO" ]; then
+              echo "ERROR: libvulkan_lvp.so not found in mesa-vulkan-drivers" >&2
+              exit 1
+            fi
+            echo "VULKEND_HOST_ICD=$LVP_SO" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download and set up wine-x86-64 and DXVK 1.10.3
+        run: |
+          set -euo pipefail
+          WINE_VER="${{ inputs.wine_version || '11.21' }}"
+          DXVK_VER="${{ inputs.dxvk_version || '1.10.3' }}"
+          WINE_DIR="wine-${WINE_VER}-${WINE_VARIANT}"
+          DXVK_DIR="dxvk-${DXVK_VER}"
+
+          mkdir -p "$PWD/opt/wine" "$PWD/opt/dxvk"
+          curl -fSL --retry 3 --connect-timeout 30 \
+            -o "/tmp/${WINE_DIR}.tar.xz" \
+            "https://github.com/Kron4ek/Wine-Builds/releases/download/${WINE_VER}/${WINE_DIR}.tar.xz"
+          curl -fSL --retry 3 --connect-timeout 30 \
+            -o "/tmp/${DXVK_DIR}.tar.gz" \
+            "https://github.com/doitsujin/dxvk/releases/download/v${DXVK_VER}/${DXVK_DIR}.tar.gz"
+
+          xz -dc -T0 "/tmp/${WINE_DIR}.tar.xz" | tar -m -xf - -C "$PWD/opt/wine"
+          tar -m -xzf "/tmp/${DXVK_DIR}.tar.gz" -C "$PWD/opt/dxvk"
+          rm -f "/tmp/${WINE_DIR}.tar.xz" "/tmp/${DXVK_DIR}.tar.gz"
+
+          WINE_ROOT="$PWD/opt/wine/${WINE_DIR}"
+          DXVK_ROOT="$PWD/opt/dxvk/${DXVK_DIR}"
+          WINEPREFIX="$PWD/.wineprefix"
+
+          export PATH="${WINE_ROOT}/bin:${PATH}"
+          export WINEPREFIX
+          export WINEDLLOVERRIDES="mscoree,mshtml="
+          export WINEDEBUG="-all"
+
+          mkdir -p "$WINEPREFIX"
+          wineboot --init
+          wineserver -w || true
+
+          cp -f "${DXVK_ROOT}/x64/"*.dll "${WINEPREFIX}/drive_c/windows/system32/"
+          if [ -d "${WINEPREFIX}/drive_c/windows/syswow64" ] && [ -d "${DXVK_ROOT}/x32" ]; then
+            cp -f "${DXVK_ROOT}/x32/"*.dll "${WINEPREFIX}/drive_c/windows/syswow64/"
+          fi
+
+          echo "WINE_BIN=${WINE_ROOT}/bin/wine" >> "$GITHUB_ENV"
+          echo "WINESERVER_BIN=${WINE_ROOT}/bin/wineserver" >> "$GITHUB_ENV"
+          echo "WINEPREFIX=${WINEPREFIX}" >> "$GITHUB_ENV"
+          ls -lh "${WINE_ROOT}/bin/wine" "${WINEPREFIX}/drive_c/windows/system32/d3d11.dll"
+
+      - name: Run GPU pass timing and perf profiles with 10s screenshots (lvp)
+        run: |
+          set -euo pipefail
+
+          MODE_ID="${{ matrix.id }}"
+          MODE_DESC="${{ matrix.description }}"
+          MODE_ARGS_STR="${{ matrix.args }}"
+          BENCH_SEC="${{ inputs.bench_sec || '30' }}"
+          if ! [[ "$BENCH_SEC" =~ ^[0-9]+$ ]] || [ "$BENCH_SEC" -lt 1 ]; then
+            echo "ERROR: invalid bench_sec='$BENCH_SEC'" >&2
+            exit 1
+          fi
+          RUN_TIMEOUT=$((BENCH_SEC + 30))
+          APP_EXE="$PWD/AIO-Graphics-Test-64bit.exe"
+          OUT_DIR="$PWD/profile_out/${MODE_ID}"
+          mkdir -p "$OUT_DIR/screenshots/gpu_pass_timing" "$OUT_DIR/screenshots/perf"
+
+          # Start headless Xvfb for Wine windowing and x11grab screenshots.
+          Xvfb "$XVFB_DISPLAY" -screen 0 "$XVFB_GEOM" -nolisten tcp >/tmp/xvfb.log 2>&1 &
+          XVFB_PID=$!
+          cleanup() {
+            "$WINESERVER_BIN" -k >/dev/null 2>&1 || true
+            kill "$XVFB_PID" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 50); do
+            [ -S "/tmp/.X11-unix/X${XVFB_DISPLAY#:}" ] && break
+            sleep 0.1
+          done
+          export DISPLAY="$XVFB_DISPLAY"
+
+          COMMON_ENV=(
+            "DISPLAY=$XVFB_DISPLAY"
+            "WINE_BIN=$WINE_BIN"
+            "WINEPREFIX=$WINEPREFIX"
+            "VULKEND_UNCAPPED=1"
+            "VULKEND_HOST_ICD=$VULKEND_HOST_ICD"
+            "VULKEND_PROFILE=2"
+            "VULKEND_FAST_UMA_DESC=1"
+            "VULKEND_ASYNC_UMA_WRITES=1"
+            "VULKEND_SPV_DISK_CACHE=0"
+            "PANTHOR_EXEC_BACKEND=valhall2spirv"
+            "PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0"
+          )
+
+          # read -r -a safely splits the fixed matrix argument string
+          read -r -a MODE_ARGS <<< "$MODE_ARGS_STR"
+
+          capture_screenshots() {
+            local target_pid="$1"
+            local shot_dir="$2"
+            local elapsed=0
+            while kill -0 "$target_pid" >/dev/null 2>&1; do
+              sleep 10 &
+              local sleep_pid=$!
+              wait "$sleep_pid" || true
+              kill -0 "$target_pid" >/dev/null 2>&1 || break
+              elapsed=$((elapsed + 10))
+              local out_png
+              out_png="$(printf "%s/t%03ds.png" "$shot_dir" "$elapsed")"
+              ffmpeg -y -loglevel error -f x11grab -video_size "$XVFB_SIZE" \
+                -i "$XVFB_DISPLAY" -frames:v 1 "$out_png" </dev/null >/dev/null 2>&1 || true
+              echo "[screenshot] saved $out_png"
+            done
+          }
+
+          save_bench_file() {
+            local dest="$1"
+            if [ -d "AIO Results/Benchmark" ]; then
+              local found=""
+              found="$(find "AIO Results/Benchmark" -maxdepth 1 -name '*.txt' -type f | head -n 1 || true)"
+              if [ -n "$found" ] && [ -f "$found" ]; then
+                cp -f "$found" "$dest"
+                echo "[bench] copied $found -> $dest"
+              fi
+              rm -f "AIO Results/Benchmark/"*.txt "AIO Results/Benchmark/"*.csv
+            fi
+          }
+
+          # ------------------------------------------------------------------
+          # Pass 1: Equivalent of ./tools/make_profile_bundle.sh --gpu-pass-timing
+          #         (with VULKEND_HOST_ICD forced to lvp, no raw RADV baseline)
+          # ------------------------------------------------------------------
+          echo "=== Pass 1: --gpu-pass-timing (${MODE_ID}: ${MODE_ARGS_STR}, ${BENCH_SEC}s) ==="
+          rm -rf "AIO Results/Benchmark"
+          set +e
+          env "${COMMON_ENV[@]}" "VULKEND_GPU_PASS_TIMING=1" \
+            timeout --kill-after=5 "$RUN_TIMEOUT" \
+            ./tools/run_dxvk_app.sh "$APP_EXE" "${MODE_ARGS[@]}" --bench "$BENCH_SEC" --autoclose 1 \
+            > "$OUT_DIR/gpu_pass_timing.log" 2>&1 &
+          PASS1_PID=$!
+          capture_screenshots "$PASS1_PID" "$OUT_DIR/screenshots/gpu_pass_timing" &
+          SHOT1_PID=$!
+          wait "$PASS1_PID"
+          PASS1_RC=$?
+          kill "$SHOT1_PID" >/dev/null 2>&1 || true
+          wait "$SHOT1_PID" >/dev/null 2>&1 || true
+          set -e
+          echo "[pass1] exit code: $PASS1_RC"
+          save_bench_file "$OUT_DIR/bench_gpu_pass_timing.txt"
+          "$WINESERVER_BIN" -k >/dev/null 2>&1 || true
+          sleep 1
+
+          # ------------------------------------------------------------------
+          # Pass 2: Equivalent of ./tools/make_profile_bundle.sh --perf --skip-trace --skip-raw
+          #         (with VULKEND_HOST_ICD forced to lvp)
+          # ------------------------------------------------------------------
+          echo "=== Pass 2: --perf --skip-trace --skip-raw (${MODE_ID}: ${MODE_ARGS_STR}, ${BENCH_SEC}s) ==="
+          PERF_STATUS="unavailable"
+          PERF_DATA="$OUT_DIR/${MODE_ID}.perf.data"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 >/dev/null 2>&1 || true
+
+          if command -v perf >/dev/null 2>&1; then
+            PARANOID="$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 4)"
+            if [ "$(id -u)" -ne 0 ] && [ "$PARANOID" -gt 2 ]; then
+              PERF_STATUS="blocked (perf_event_paranoid=$PARANOID)"
+              echo "[perf] Warning: /proc/sys/kernel/perf_event_paranoid=$PARANOID blocks unprivileged perf_event_open." | tee "$OUT_DIR/perf_top.txt" "$OUT_DIR/perf_children.txt"
+            else
+              set +e
+              env "${COMMON_ENV[@]}" \
+                timeout --kill-after=5 "$RUN_TIMEOUT" \
+                perf record --no-buildid-mmap -F 999 -g --call-graph dwarf -o "$PERF_DATA" -- \
+                ./tools/run_dxvk_app.sh "$APP_EXE" "${MODE_ARGS[@]}" --bench "$BENCH_SEC" --autoclose 1 \
+                > "$OUT_DIR/perf.log" 2>&1 &
+              PASS2_PID=$!
+              capture_screenshots "$PASS2_PID" "$OUT_DIR/screenshots/perf" &
+              SHOT2_PID=$!
+              wait "$PASS2_PID"
+              PASS2_RC=$?
+              kill "$SHOT2_PID" >/dev/null 2>&1 || true
+              wait "$SHOT2_PID" >/dev/null 2>&1 || true
+              set -e
+              echo "[pass2] perf record exit code: $PASS2_RC"
+
+              if [ ! -s "$PERF_DATA" ]; then
+                echo "[perf] Hardware PMU produced empty perf.data; retrying with -e task-clock:u..." >&2
+                rm -f "$PERF_DATA"
+                "$WINESERVER_BIN" -k >/dev/null 2>&1 || true
+                sleep 1
+                set +e
+                env "${COMMON_ENV[@]}" \
+                  timeout --kill-after=5 "$RUN_TIMEOUT" \
+                  perf record --no-buildid-mmap -e task-clock:u -F 999 -g --call-graph dwarf -o "$PERF_DATA" -- \
+                  ./tools/run_dxvk_app.sh "$APP_EXE" "${MODE_ARGS[@]}" --bench "$BENCH_SEC" --autoclose 1 \
+                  >> "$OUT_DIR/perf.log" 2>&1 &
+                PASS2_PID=$!
+                capture_screenshots "$PASS2_PID" "$OUT_DIR/screenshots/perf" &
+                SHOT2_PID=$!
+                wait "$PASS2_PID"
+                PASS2_RC=$?
+                kill "$SHOT2_PID" >/dev/null 2>&1 || true
+                wait "$SHOT2_PID" >/dev/null 2>&1 || true
+                set -e
+                echo "[pass2] perf task-clock:u exit code: $PASS2_RC"
+              fi
+
+              if [ -s "$PERF_DATA" ]; then
+                PERF_STATUS="ok"
+                DEBUGINFOD_URLS="" perf report -i "$PERF_DATA" --stdio --no-children --no-inline \
+                  --percent-limit 0.5 --sort overhead,dso,symbol \
+                  > "$OUT_DIR/perf_top.txt" 2>&1 || true
+                DEBUGINFOD_URLS="" perf report -i "$PERF_DATA" --stdio --no-inline \
+                  --percent-limit 1.0 --sort overhead,dso,symbol \
+                  | head -n 120 > "$OUT_DIR/perf_children.txt" 2>&1 || true
+              else
+                PERF_STATUS="empty perf.data"
+                cp -f "$OUT_DIR/perf.log" "$OUT_DIR/perf_top.txt" 2>/dev/null || true
+              fi
+              rm -f "$PERF_DATA"
+            fi
+          else
+            echo "[perf] Warning: 'perf' not found in PATH." | tee "$OUT_DIR/perf_top.txt" "$OUT_DIR/perf_children.txt"
+          fi
+          save_bench_file "$OUT_DIR/bench_perf.txt"
+
+          # If perf was unavailable/blocked, still run pass 2 without perf so we get clean steady-state + screenshots.
+          if [ "$PERF_STATUS" = "unavailable" ] || [[ "$PERF_STATUS" == blocked* ]]; then
+            "$WINESERVER_BIN" -k >/dev/null 2>&1 || true
+            sleep 1
+            set +e
+            env "${COMMON_ENV[@]}" \
+              timeout --kill-after=5 "$RUN_TIMEOUT" \
+              ./tools/run_dxvk_app.sh "$APP_EXE" "${MODE_ARGS[@]}" --bench "$BENCH_SEC" --autoclose 1 \
+              > "$OUT_DIR/perf.log" 2>&1 &
+            PASS2_PID=$!
+            capture_screenshots "$PASS2_PID" "$OUT_DIR/screenshots/perf" &
+            SHOT2_PID=$!
+            wait "$PASS2_PID"
+            PASS2_RC=$?
+            kill "$SHOT2_PID" >/dev/null 2>&1 || true
+            wait "$SHOT2_PID" >/dev/null 2>&1 || true
+            set -e
+            save_bench_file "$OUT_DIR/bench_perf.txt"
+          fi
+
+          # Collect metadata and summary
+          git log -n 10 --oneline > "$OUT_DIR/git_log.txt"
+          {
+            grep -E "CMAKE_BUILD_TYPE|CMAKE_CXX_FLAGS=" build/CMakeCache.txt || true
+            echo "---"
+            lscpu | grep -E "Model name|CPU\(s\):" | head -n 5 || true
+            echo "---"
+            echo "VULKEND_HOST_ICD=$VULKEND_HOST_ICD"
+            echo "WINE_BIN=$WINE_BIN"
+            echo "DXVK_VERSION=${{ inputs.dxvk_version || '1.10.3' }}"
+            echo "AIO_VERSION=${{ inputs.aio_version || '2.4.0' }}"
+            echo "---"
+            vulkaninfo --summary 2>/dev/null | head -n 25 || true
+          } > "$OUT_DIR/system_info.txt"
+
+          read_bench() {
+            if [ -f "$1" ]; then
+              tr -d '\r\n' < "$1"
+            else
+              echo "N/A"
+            fi
+          }
+          fmt_summary_line() {
+            if [ -f "$1" ]; then
+              grep "vulkend:prof:summary" "$1" | tail -n 1 || echo "(no vulkend:prof:summary found)"
+            else
+              echo "(log missing)"
+            fi
+          }
+
+          BENCH_GPU="$(read_bench "$OUT_DIR/bench_gpu_pass_timing.txt")"
+          BENCH_PERF="$(read_bench "$OUT_DIR/bench_perf.txt")"
+          SHOT_COUNT_1="$(find "$OUT_DIR/screenshots/gpu_pass_timing" -name '*.png' | wc -l)"
+          SHOT_COUNT_2="$(find "$OUT_DIR/screenshots/perf" -name '*.png' | wc -l)"
+          PROF_LINE_1="$(fmt_summary_line "$OUT_DIR/gpu_pass_timing.log")"
+          PROF_LINE_2="$(fmt_summary_line "$OUT_DIR/perf.log")"
+
+          cat > "$OUT_DIR/SUMMARY.md" <<EOF
+          # AIO-Graphics-Test Profile — \`${MODE_ID}\` (lvp)
+
+          - **Description:** ${MODE_DESC}
+          - **Args:** \`${MODE_ARGS_STR} --bench ${BENCH_SEC} --autoclose 1\`
+          - **Host ICD:** \`${VULKEND_HOST_ICD}\`
+          - **Perf status:** \`${PERF_STATUS}\`
+          - **Pass 1 (\`--gpu-pass-timing\`) exit / bench / screenshots:** \`${PASS1_RC}\` / \`${BENCH_GPU}\` / \`${SHOT_COUNT_1}\`
+          - **Pass 2 (\`--perf --skip-trace --skip-raw\`) bench / screenshots:** \`${BENCH_PERF}\` / \`${SHOT_COUNT_2}\`
+
+          ## \`vulkend:prof:summary\` — Pass 1 (\`--gpu-pass-timing\`)
+          \`\`\`text
+          ${PROF_LINE_1}
+          \`\`\`
+
+          ## \`vulkend:prof:summary\` — Pass 2 (\`--perf --skip-trace --skip-raw\`)
+          \`\`\`text
+          ${PROF_LINE_2}
+          \`\`\`
+          EOF
+
+          cat "$OUT_DIR/SUMMARY.md" >> "$GITHUB_STEP_SUMMARY"
+
+          # Also create a compact zip bundle matching make_profile_bundle.sh naming
+          (cd "$PWD/profile_out" && zip -r -9 -q "../aio_profile_lvp_${MODE_ID}.zip" "${MODE_ID}")
+
+      - name: Upload profile bundle and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aio-profile-lvp-${{ matrix.id }}
+          path: |
+            profile_out/${{ matrix.id }}/
+            aio_profile_lvp_${{ matrix.id }}.zip
+          if-no-files-found: warn
+          retention-days: 14
+
+  summary:
+    name: Combined Profile Summary
+    needs: profile
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all profile artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: aio-profile-lvp-*
+          path: all_profiles
+
+      - name: Publish combined summary
+        run: |
+          {
+            echo "# AIO-Graphics-Test Lavapipe (lvp) Profile Summary"
+            echo ""
+            echo "| Mode | GPU Pass Timing Bench | Perf Pass Bench | Perf Status |"
+            echo "| :--- | :---: | :---: | :---: |"
+            for f in $(find all_profiles -name SUMMARY.md | sort); do
+              mode="$(basename "$(dirname "$f")")"
+              p1="$(grep -F '**Pass 1' "$f" | awk -F'\`' '{print $6}' | head -n 1 || echo 'N/A')"
+              p2="$(grep -F '**Pass 2' "$f" | awk -F'\`' '{print $4}' | head -n 1 || echo 'N/A')"
+              ps="$(grep -F '**Perf status:' "$f" | awk -F'\`' '{print $2}' | head -n 1 || echo 'unknown')"
+              echo "| \`${mode}\` | \`${p1}\` | \`${p2}\` | \`${ps}\` |"
+            done
+            echo ""
+            for f in $(find all_profiles -name SUMMARY.md | sort); do
+              echo "---"
+              cat "$f"
+              echo ""
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
