@@ -279,6 +279,7 @@ struct CachedComputePso {
     uint32_t used_ssbo_mask = 0;
     bool uses_bda = false;
     bool uses_wls = false;
+    bool uses_tls = false;
     std::shared_ptr<const std::vector<uint32_t>> spv_words;
 };
 
@@ -548,6 +549,7 @@ struct ResidentSurfaceEntry {
     void *watch_host_ptr = nullptr;
     size_t watch_len = 0;
     uint64_t watch_gen = 0;
+    int32_t watch_slot_idx = -1;
     /* Phase 6F: Zero-copy dma-buf WSI export metadata */
     bool dmabuf_exportable = false;
     uint64_t dmabuf_modifier = 0;
@@ -611,6 +613,7 @@ struct HostBufferCacheEntry {
     void *watch_host_ptr = nullptr;
     size_t watch_len = 0;
     uint64_t watch_gen = 0;
+    int32_t watch_slot_idx = -1;
 };
 
 /** Cumulative VULKEND_PROFILE=1 counters emitted on runtime teardown (Workstream 3B.3). */
@@ -812,6 +815,9 @@ struct VulkendEnvConfig {
     bool persistent_gpu_pt = false;
     bool gpu_pass_timing = false;
     bool diag_g2g_ww = false;
+    uint32_t timeline_spin_us = 150u;
+    bool timeline_spin_us_set = false;
+    bool lazy_udmabuf = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -1383,6 +1389,7 @@ private:
     VkDeviceSize min_ssbo_offset_align_ = 64u;
     uint32_t phys_vendor_id_ = 0;
     uint32_t phys_device_id_ = 0;
+    bool is_cpu_host_device_ = false;
     mutable std::vector<PooledImageEntry> image_pool_;
     bool ensure_msaa_extract_resources();
     VkPipeline get_or_create_msaa_extract_pipeline(VkFormat vk_fmt, uint32_t fmt_kind);
@@ -1462,6 +1469,17 @@ private:
         uint32_t mem_type_index = UINT32_MAX;
         VkDeviceSize mem_size_bytes = 0;
         bool dedicated_buffer = false;
+    };
+    struct LazyUdmabufArena {
+        uintptr_t host_base = 0;
+        size_t size_bytes = 0;
+        uint64_t phys_base = 0;
+        size_t chunk_size = 0;
+        int memfd_dup = -1;
+        int udmabuf_fd = -1;
+        bool coherent = true;
+        uint32_t num_chunks = 0;
+        std::vector<uint8_t> chunk_imported;
     };
     struct SrdtCacheKey {
         uint32_t as_nr = 0;
@@ -1573,7 +1591,14 @@ private:
         ResidentSurfaceKey key{};
     };
     std::vector<ResidentImageRange> resident_image_ranges_;
-    std::vector<ImportedPhysSlab> imported_slabs_;
+    mutable std::vector<ImportedPhysSlab> imported_slabs_;
+    mutable std::vector<LazyUdmabufArena> lazy_udmabuf_arenas_;
+    mutable std::mutex lazy_uma_mu_;
+    std::atomic<bool> has_lazy_uma_arenas_{false};
+    bool ensure_lazy_uma_chunk_for_ptr(const void *host_ptr, size_t size_bytes) const;
+    VkBuffer dummy_scratch_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory dummy_scratch_mem_ = VK_NULL_HANDLE;
+    uint64_t dummy_scratch_bda_ = 0;
     std::vector<std::pair<uint8_t *, size_t>> bda_snap_pool_;
     std::vector<uint8_t> host_buf_scratch_;
     static constexpr size_t kMaxCachedSamplers = 512u;
@@ -1690,6 +1715,9 @@ private:
     }
     std::atomic<uint64_t> prof_lockfree_va_flush_skips_{0u};
     std::atomic<uint64_t> prof_timeline_sync_waits_{0u};
+    mutable std::atomic<uint64_t> prof_timeline_spin_hits_{0u};
+    mutable std::atomic<uint64_t> prof_timeline_spin_fallbacks_{0u};
+    mutable std::atomic<uint64_t> prof_uma_lazy_imports_{0u};
     bool srdt_planes_mapped_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
                                           const std::vector<vulkend::gpu::SrtTable> &tbls,
                                           bool check_tex, bool check_attr);

@@ -36,7 +36,17 @@ struct WatchSlot {
 };
 
 static WatchSlot g_slots[kMaxWatchSlots];
+static constexpr size_t kArmedBitmapWords = kMaxWatchSlots / 64u;
+static std::atomic<uint64_t> g_armed_bitmap[kArmedBitmapWords];
 static std::mutex g_ww_mu;
+
+static inline void armed_bitmap_set(size_t idx) {
+    g_armed_bitmap[idx >> 6].fetch_or(1ULL << (idx & 63u), std::memory_order_release);
+}
+
+static inline void armed_bitmap_clear(size_t idx) {
+    g_armed_bitmap[idx >> 6].fetch_and(~(1ULL << (idx & 63u)), std::memory_order_release);
+}
 
 /* mprotect + SIGSEGV backend state */
 static std::atomic<bool> g_handler_installed{false};
@@ -112,6 +122,7 @@ static void uffd_handler_loop() {
                 (void)uffd_set_wp(lo, hi - lo, false);
                 g_slots[i].gen.fetch_add(1u, std::memory_order_release);
                 g_slots[i].state.store(kSlotTripped, std::memory_order_release);
+                armed_bitmap_clear(i);
                 matched = true;
             }
         }
@@ -235,6 +246,7 @@ static void write_watch_segv_handler(int sig, siginfo_t *si, void *ucontext) {
                 (void)mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE);
                 g_slots[i].gen.fetch_add(1u, std::memory_order_release);
                 g_slots[i].state.store(kSlotTripped, std::memory_order_release);
+                armed_bitmap_clear(i);
                 handled = true;
             }
         }
@@ -351,7 +363,8 @@ bool WriteWatchManager::ensure_backend_ready() {
 }
 
 bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
-                                   uint64_t frame_seq, uint64_t *out_gen) {
+                                   uint64_t frame_seq, uint64_t *out_gen,
+                                   int32_t *out_slot_idx) {
     if (!enabled_ || !host_ptr || !out_gen) return false;
     const size_t ps = host_page_size();
     const uintptr_t lo = reinterpret_cast<uintptr_t>(host_ptr);
@@ -393,6 +406,7 @@ bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
         const uint32_t st = s.state.load(std::memory_order_acquire);
         if (st == kSlotArmed) {
             *out_gen = s.gen.load(std::memory_order_acquire);
+            if (out_slot_idx) *out_slot_idx = static_cast<int32_t>(idx);
             return true;
         }
         if (st == kSlotTripped) {
@@ -428,6 +442,7 @@ bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
     s.uses_uffd = try_uffd;
     const uint64_t new_gen = s.gen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     s.state.store(kSlotArmed, std::memory_order_release);
+    armed_bitmap_set(idx);
 
     bool armed_ok = false;
     if (try_uffd) {
@@ -447,6 +462,7 @@ bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
     }
 
     if (!armed_ok) {
+        armed_bitmap_clear(idx);
         s.state.store(kSlotFree, std::memory_order_release);
         s.lo.store(0, std::memory_order_relaxed);
         s.hi.store(0, std::memory_order_relaxed);
@@ -456,21 +472,46 @@ bool WriteWatchManager::arm_region(void *host_ptr, size_t size_bytes,
     }
 
     *out_gen = new_gen;
+    if (out_slot_idx) *out_slot_idx = static_cast<int32_t>(idx);
     return true;
+}
+
+bool WriteWatchManager::is_clean_slot(int32_t slot_idx, const void *host_ptr, size_t size_bytes,
+                                      uint64_t expected_gen) const {
+    if (!enabled_ || !host_ptr || expected_gen == 0u) return false;
+    if (slot_idx >= 0 && static_cast<size_t>(slot_idx) < kMaxWatchSlots) {
+        const WatchSlot &s = g_slots[static_cast<size_t>(slot_idx)];
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(host_ptr);
+        const uintptr_t hi = lo + size_bytes;
+        if (s.state.load(std::memory_order_acquire) == kSlotArmed &&
+            s.lo.load(std::memory_order_relaxed) == lo &&
+            s.hi.load(std::memory_order_relaxed) == hi &&
+            s.gen.load(std::memory_order_acquire) == expected_gen) {
+            return true;
+        }
+        return false;
+    }
+    return is_clean(host_ptr, size_bytes, expected_gen);
 }
 
 bool WriteWatchManager::is_clean(const void *host_ptr, size_t size_bytes, uint64_t expected_gen) const {
     if (!enabled_ || !host_ptr || expected_gen == 0u) return false;
     const uintptr_t lo = reinterpret_cast<uintptr_t>(host_ptr);
     const uintptr_t hi = lo + size_bytes;
-    for (size_t i = 0; i < kMaxWatchSlots; ++i) {
-        if (g_slots[i].state.load(std::memory_order_acquire) != kSlotArmed) {
-            continue;
-        }
-        if (g_slots[i].lo.load(std::memory_order_relaxed) == lo &&
-            g_slots[i].hi.load(std::memory_order_relaxed) == hi &&
-            g_slots[i].gen.load(std::memory_order_acquire) == expected_gen) {
-            return true;
+    for (size_t w = 0; w < kArmedBitmapWords; ++w) {
+        uint64_t mask = g_armed_bitmap[w].load(std::memory_order_acquire);
+        while (mask != 0ULL) {
+            const unsigned bit = static_cast<unsigned>(__builtin_ctzll(mask));
+            mask &= (mask - 1ULL);
+            const size_t i = (w << 6) + bit;
+            if (g_slots[i].state.load(std::memory_order_acquire) != kSlotArmed) {
+                continue;
+            }
+            if (g_slots[i].lo.load(std::memory_order_relaxed) == lo &&
+                g_slots[i].hi.load(std::memory_order_relaxed) == hi &&
+                g_slots[i].gen.load(std::memory_order_acquire) == expected_gen) {
+                return true;
+            }
         }
     }
     return false;
@@ -511,6 +552,7 @@ void WriteWatchManager::unarm_region(void *host_ptr, size_t size_bytes) {
             } else if (st == kSlotArmed) {
                 (void)mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE);
             }
+            armed_bitmap_clear(i);
             g_slots[i].state.store(kSlotFree, std::memory_order_release);
             g_slots[i].lo.store(0, std::memory_order_relaxed);
             g_slots[i].hi.store(0, std::memory_order_relaxed);
@@ -539,6 +581,7 @@ void WriteWatchManager::unarm_all() {
                 (void)mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE);
             }
         }
+        armed_bitmap_clear(i);
         g_slots[i].state.store(kSlotFree, std::memory_order_release);
         g_slots[i].lo.store(0, std::memory_order_relaxed);
         g_slots[i].hi.store(0, std::memory_order_relaxed);

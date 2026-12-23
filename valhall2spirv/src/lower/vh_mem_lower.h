@@ -152,6 +152,7 @@ public:
     bool uses_bda() const noexcept { return scan_.uses_bda; }
     bool uses_bda_store() const noexcept { return emitted_bda_store_; }
     bool uses_wls() const noexcept { return scan_.uses_wls; }
+    bool uses_tls() const noexcept { return scan_.uses_tls; }
     bool is_compute_stage() const noexcept { return is_compute_stage_; }
     bool allow_bda_tex() const noexcept { return allow_bda_tex_; }
     bool allow_bda_attr() const noexcept { return allow_bda_attr_; }

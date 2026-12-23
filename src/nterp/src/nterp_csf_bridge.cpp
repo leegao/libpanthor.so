@@ -515,11 +515,19 @@ static bool csf_lookup_range(void *ctx, uint32_t as_nr, uint64_t gpu_va,
     return true;
 }
 
+static std::atomic<int> g_lockstep_env_cache{-1};
+
 static bool is_vulkend_lockstep_env() {
+    int c = g_lockstep_env_cache.load(std::memory_order_relaxed);
+    if (c >= 0) return c != 0;
     const char *ls_env = std::getenv("PANTHOR_VULKEND_LOCKSTEP");
-    if (ls_env && std::strcmp(ls_env, "1") == 0) return true;
-    const char *ls2 = std::getenv("PANTHOR_LOCKSTEP");
-    return (ls2 && std::strcmp(ls2, "1") == 0);
+    bool v = (ls_env && std::strcmp(ls_env, "1") == 0);
+    if (!v) {
+        const char *ls2 = std::getenv("PANTHOR_LOCKSTEP");
+        v = (ls2 && std::strcmp(ls2, "1") == 0);
+    }
+    g_lockstep_env_cache.store(v ? 1 : 0, std::memory_order_relaxed);
+    return v;
 }
 
 typedef struct ukshim_phys_slab_info_bridge {
@@ -1927,6 +1935,7 @@ int nterp_csf_bridge_get_allow_nterp_fallback(void) {
 }
 
 void nterp_csf_bridge_reset_stats(void) {
+    g_lockstep_env_cache.store(-1, std::memory_order_relaxed);
     g_compute_dispatches.store(0u, std::memory_order_relaxed);
     g_compute_ok.store(0u, std::memory_order_relaxed);
     g_compute_fallbacks.store(0u, std::memory_order_relaxed);

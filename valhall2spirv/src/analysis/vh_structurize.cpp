@@ -1998,6 +1998,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         stats.uses_bda = mem_lower->uses_bda();
         stats.uses_bda_store = mem_lower->uses_bda_store();
         stats.uses_wls = mem_lower->uses_wls();
+        stats.uses_tls = mem_lower->uses_tls();
         stats.used_ssbo_mask = mem_lower->used_ssbo_mask();
     }
     if (tex_lower) {
@@ -2203,6 +2204,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     out->uses_bda = stats.uses_bda;
     out->uses_bda_store = stats.uses_bda_store;
     out->uses_wls = stats.uses_wls;
+    out->uses_tls = stats.uses_tls;
     out->uses_discard = stats.uses_discard;
     out->writes_frag_depth = stats.writes_frag_depth;
     return 0;

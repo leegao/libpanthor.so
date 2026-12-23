@@ -132,6 +132,7 @@ static int v2s_translate_to_spirv(void *ctx,
         out->used_fau_words = req->fau_word_count;
         out->uses_bda = req->enable_bda_xlate_hook;
         out->uses_wls = (req->wls_size_bytes > 0u);
+        out->uses_tls = (req->tls_size_bytes > 0u);
         if (vctx) {
             vctx->cache_hits++;
             vctx->translate_successes++;

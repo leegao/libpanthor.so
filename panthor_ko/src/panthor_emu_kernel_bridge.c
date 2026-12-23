@@ -140,17 +140,26 @@ static inline void panthor_trace_end(uint64_t t0, const char *name,
 	                             t0, (t1 >= t0) ? (t1 - t0) : 0ULL, k0, v0, k1, v1);
 }
 
-/* Phase 9B / v130: Map guest drm_syncobj handles (binary + timeline) to host VkSemaphore timeline values. */
-#define PANTHOR_SYNCOBJ_TL_SLOTS 1024
+/* Phase 9B / v130 + v148 P2.4: Per-handle bucketed ring mapping guest drm_syncobj handles to host VkSemaphore timeline values. */
+#define PANTHOR_SYNCOBJ_TL_BUCKETS 128u
+#define PANTHOR_SYNCOBJ_TL_PER_BUCKET 8u
 struct panthor_syncobj_tl_entry {
 	uint32_t handle;
 	uint64_t guest_point;
 	uint64_t host_tl_val;
 };
+struct panthor_syncobj_tl_bucket {
+	struct panthor_syncobj_tl_entry entries[PANTHOR_SYNCOBJ_TL_PER_BUCKET];
+	uint32_t cursor;
+};
 static pthread_mutex_t g_syncobj_tl_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct panthor_syncobj_tl_entry g_syncobj_tl[PANTHOR_SYNCOBJ_TL_SLOTS];
-static uint32_t g_syncobj_tl_cursor = 0;
+static struct panthor_syncobj_tl_bucket g_syncobj_tl_buckets[PANTHOR_SYNCOBJ_TL_BUCKETS];
 static _Atomic bool g_syncobj_tl_active = false;
+
+static inline uint32_t panthor_syncobj_tl_bucket_idx(uint32_t handle)
+{
+	return (handle * 2654435761u) & (PANTHOR_SYNCOBJ_TL_BUCKETS - 1u);
+}
 
 static void panthor_syncobj_tl_record(uint32_t handle, uint64_t guest_point, uint64_t host_val)
 {
@@ -158,18 +167,19 @@ static void panthor_syncobj_tl_record(uint32_t handle, uint64_t guest_point, uin
 		return;
 	__atomic_store_n(&g_syncobj_tl_active, true, __ATOMIC_RELEASE);
 	pthread_mutex_lock(&g_syncobj_tl_lock);
-	for (int i = 0; i < PANTHOR_SYNCOBJ_TL_SLOTS; i++) {
-		if (g_syncobj_tl[i].handle == handle && g_syncobj_tl[i].guest_point == guest_point) {
-			if (host_val > g_syncobj_tl[i].host_tl_val)
-				g_syncobj_tl[i].host_tl_val = host_val;
+	struct panthor_syncobj_tl_bucket *b = &g_syncobj_tl_buckets[panthor_syncobj_tl_bucket_idx(handle)];
+	for (uint32_t i = 0; i < PANTHOR_SYNCOBJ_TL_PER_BUCKET; i++) {
+		if (b->entries[i].handle == handle && b->entries[i].guest_point == guest_point) {
+			if (host_val > b->entries[i].host_tl_val)
+				b->entries[i].host_tl_val = host_val;
 			pthread_mutex_unlock(&g_syncobj_tl_lock);
 			return;
 		}
 	}
-	uint32_t idx = g_syncobj_tl_cursor++ % PANTHOR_SYNCOBJ_TL_SLOTS;
-	g_syncobj_tl[idx].handle = handle;
-	g_syncobj_tl[idx].guest_point = guest_point;
-	g_syncobj_tl[idx].host_tl_val = host_val;
+	uint32_t idx = b->cursor++ & (PANTHOR_SYNCOBJ_TL_PER_BUCKET - 1u);
+	b->entries[idx].handle = handle;
+	b->entries[idx].guest_point = guest_point;
+	b->entries[idx].host_tl_val = host_val;
 	pthread_mutex_unlock(&g_syncobj_tl_lock);
 }
 
@@ -179,11 +189,12 @@ static void panthor_syncobj_tl_resolve(uint32_t handle, uint64_t guest_point, ui
 	if (handle == 0 || resolved_val == 0 || resolved_val == UINT64_MAX)
 		return;
 	pthread_mutex_lock(&g_syncobj_tl_lock);
-	for (int i = 0; i < PANTHOR_SYNCOBJ_TL_SLOTS; i++) {
-		if (g_syncobj_tl[i].handle == handle &&
-		    (guest_point == 0 || g_syncobj_tl[i].guest_point <= guest_point) &&
-		    g_syncobj_tl[i].host_tl_val == UINT64_MAX) {
-			g_syncobj_tl[i].host_tl_val = resolved_val;
+	struct panthor_syncobj_tl_bucket *b = &g_syncobj_tl_buckets[panthor_syncobj_tl_bucket_idx(handle)];
+	for (uint32_t i = 0; i < PANTHOR_SYNCOBJ_TL_PER_BUCKET; i++) {
+		if (b->entries[i].handle == handle &&
+		    (guest_point == 0 || b->entries[i].guest_point <= guest_point) &&
+		    b->entries[i].host_tl_val == UINT64_MAX) {
+			b->entries[i].host_tl_val = resolved_val;
 		}
 	}
 	pthread_mutex_unlock(&g_syncobj_tl_lock);
@@ -194,11 +205,12 @@ static void panthor_syncobj_tl_clear(uint32_t handle)
 	if (handle == 0)
 		return;
 	pthread_mutex_lock(&g_syncobj_tl_lock);
-	for (int i = 0; i < PANTHOR_SYNCOBJ_TL_SLOTS; i++) {
-		if (g_syncobj_tl[i].handle == handle) {
-			g_syncobj_tl[i].handle = 0;
-			g_syncobj_tl[i].guest_point = 0;
-			g_syncobj_tl[i].host_tl_val = 0;
+	struct panthor_syncobj_tl_bucket *b = &g_syncobj_tl_buckets[panthor_syncobj_tl_bucket_idx(handle)];
+	for (uint32_t i = 0; i < PANTHOR_SYNCOBJ_TL_PER_BUCKET; i++) {
+		if (b->entries[i].handle == handle) {
+			b->entries[i].handle = 0;
+			b->entries[i].guest_point = 0;
+			b->entries[i].host_tl_val = 0;
 		}
 	}
 	pthread_mutex_unlock(&g_syncobj_tl_lock);
@@ -210,11 +222,12 @@ static uint64_t panthor_syncobj_tl_lookup(uint32_t handle, uint64_t guest_point)
 		return 0;
 	uint64_t best = 0;
 	pthread_mutex_lock(&g_syncobj_tl_lock);
-	for (int i = 0; i < PANTHOR_SYNCOBJ_TL_SLOTS; i++) {
-		if (g_syncobj_tl[i].handle == handle &&
-		    (guest_point == 0 || g_syncobj_tl[i].guest_point <= guest_point) &&
-		    g_syncobj_tl[i].host_tl_val > best) {
-			best = g_syncobj_tl[i].host_tl_val;
+	struct panthor_syncobj_tl_bucket *b = &g_syncobj_tl_buckets[panthor_syncobj_tl_bucket_idx(handle)];
+	for (uint32_t i = 0; i < PANTHOR_SYNCOBJ_TL_PER_BUCKET; i++) {
+		if (b->entries[i].handle == handle &&
+		    (guest_point == 0 || b->entries[i].guest_point <= guest_point) &&
+		    b->entries[i].host_tl_val > best) {
+			best = b->entries[i].host_tl_val;
 		}
 	}
 	pthread_mutex_unlock(&g_syncobj_tl_lock);
@@ -269,6 +282,10 @@ static int panthor_syncobj_wait_host_timeline(const u32 *handles, const u64 *poi
 	if (out_target_tl) *out_target_tl = 0;
 	if (!nterp_csf_bridge_wait_timeline_value || !handles || count == 0)
 		return 0;
+#ifdef DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE
+	if ((flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0u)
+		return 0;
+#endif
 	const bool wait_all = (count == 1u) || ((flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0u);
 	uint64_t target_host_val = 0;
 	if (wait_all) {

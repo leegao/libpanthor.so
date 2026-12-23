@@ -868,7 +868,7 @@ bool VulkanRuntime::arm_surface_write_watch_locked(ResidentSurfaceEntry *e, size
         return false;
     }
     if (e->watch_host_ptr == hp && e->watch_len == watch_bytes && e->watch_gen != 0u &&
-        write_watch_.is_clean(hp, watch_bytes, e->watch_gen)) {
+        write_watch_.is_clean_slot(e->watch_slot_idx, hp, watch_bytes, e->watch_gen)) {
         /* v146 P4.7: Region is already PROT_READ armed and untouched by CPU; skip mutex + mprotect. */
         prof_totals_.ww_arm_reuse_hits++;
         return true;
@@ -881,10 +881,12 @@ bool VulkanRuntime::arm_surface_write_watch_locked(ResidentSurfaceEntry *e, size
         e->watch_gen = 0;
     }
     uint64_t wgen = 0u;
-    if (write_watch_.arm_region(hp, watch_bytes, batch_seq_, &wgen)) {
+    int32_t wslot = -1;
+    if (write_watch_.arm_region(hp, watch_bytes, batch_seq_, &wgen, &wslot)) {
         e->watch_host_ptr = hp;
         e->watch_len = watch_bytes;
         e->watch_gen = wgen;
+        e->watch_slot_idx = wslot;
         if (env_.diag_g2g_ww && diag_g2g_ww_logs_ < 16u) {
             diag_g2g_ww_logs_++;
             std::fprintf(stderr,
@@ -910,6 +912,7 @@ void VulkanRuntime::unarm_surface_write_watch_locked(ResidentSurfaceEntry *e) {
     e->watch_host_ptr = nullptr;
     e->watch_len = 0;
     e->watch_gen = 0;
+    e->watch_slot_idx = -1;
 }
 
 void VulkanRuntime::register_resident_image_range_locked(const ResidentSurfaceEntry *e, size_t raw_bytes) {

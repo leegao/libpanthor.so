@@ -132,6 +132,7 @@ typedef struct vulkend_spirv_output {
     uint32_t used_storage_img_mask;
     bool uses_bda;
     bool uses_wls;
+    bool uses_tls;
     bool uses_bda_store;
     bool uses_discard;
     bool writes_frag_depth;

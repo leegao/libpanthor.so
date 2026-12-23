@@ -15,7 +15,7 @@
 namespace {
 
 constexpr uint32_t kSpvDiskMagic = 0x53505643u; /* "SPVC" */
-constexpr uint32_t kSpvDiskAbiVersion = 4u;
+constexpr uint32_t kSpvDiskAbiVersion = 5u;
 
 struct DiskSpvHeader {
     uint32_t magic;
@@ -280,6 +280,7 @@ static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t
     out_meta->uses_discard = (hdr.flags & 4u) != 0u;
     out_meta->writes_frag_depth = (hdr.flags & 8u) != 0u;
     out_meta->uses_bda_store = (hdr.flags & 32u) != 0u;
+    out_meta->uses_tls = (hdr.flags & 64u) != 0u;
     return true;
 }
 
@@ -313,12 +314,14 @@ static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_h
     hdr.used_storage_img_mask = spv.used_storage_img_mask;
     static constexpr uint32_t kSpvDiskFlagOptimized = 16u;
     static constexpr uint32_t kSpvDiskFlagBdaStore = 32u;
+    static constexpr uint32_t kSpvDiskFlagTls = 64u;
     hdr.flags = (spv.uses_bda ? 1u : 0u) |
                 (spv.uses_wls ? 2u : 0u) |
                 (spv.uses_discard ? 4u : 0u) |
                 (spv.writes_frag_depth ? 8u : 0u) |
                 (was_optimized ? kSpvDiskFlagOptimized : 0u) |
-                (spv.uses_bda_store ? kSpvDiskFlagBdaStore : 0u);
+                (spv.uses_bda_store ? kSpvDiskFlagBdaStore : 0u) |
+                (spv.uses_tls ? kSpvDiskFlagTls : 0u);
     hdr.spv_fnv1a = fnv1a_update(14695981039346656037ULL, spv.words,
                                  spv.word_count * sizeof(uint32_t));
 
@@ -804,6 +807,7 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     pso.used_ssbo_mask = meta.used_ssbo_mask;
     pso.uses_bda = meta.uses_bda;
     pso.uses_wls = meta.uses_wls;
+    pso.uses_tls = meta.uses_tls;
 
     VkPipelineShaderStageCreateInfo stage_ci{};
     stage_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;

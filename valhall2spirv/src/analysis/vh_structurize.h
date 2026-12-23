@@ -65,6 +65,7 @@ struct VhCfgTranslateStats {
     bool uses_bda = false;
     bool uses_bda_store = false;
     bool uses_wls = false;
+    bool uses_tls = false;
     uint32_t used_ssbo_mask = 0u;
     uint32_t used_texture_mask = 0u;
     uint32_t used_sampler_mask = 0u;

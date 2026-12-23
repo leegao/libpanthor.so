@@ -45,13 +45,21 @@ public:
      * Returns true and writes *out_gen on success. Returns false if disabled,
      * unaligned, too small, table full, self-test failed, or promoted DYNAMIC.
      */
-    bool arm_region(void *host_ptr, size_t size_bytes, uint64_t frame_seq, uint64_t *out_gen);
+    bool arm_region(void *host_ptr, size_t size_bytes, uint64_t frame_seq, uint64_t *out_gen,
+                    int32_t *out_slot_idx = nullptr);
 
     /**
-     * O(1) lock-free dirty check: returns true iff [host_ptr, host_ptr + size_bytes)
+     * Lock-free dirty check using armed-slot bitmap: returns true iff [host_ptr, host_ptr + size_bytes)
      * is still ARMED with generation == expected_gen (zero guest bytes read).
      */
     bool is_clean(const void *host_ptr, size_t size_bytes, uint64_t expected_gen) const;
+
+    /**
+     * Direct O(1) lock-free dirty check using cached slot index from arm_region().
+     * Falls back to is_clean() if slot_idx is out of range.
+     */
+    bool is_clean_slot(int32_t slot_idx, const void *host_ptr, size_t size_bytes,
+                       uint64_t expected_gen) const;
 
     /** Restores read-write access on a specific region (if armed) and clears its slot. */
     void unarm_region(void *host_ptr, size_t size_bytes);
