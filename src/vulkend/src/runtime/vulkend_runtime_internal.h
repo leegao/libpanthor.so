@@ -815,9 +815,10 @@ struct VulkendEnvConfig {
     bool persistent_gpu_pt = false;
     bool gpu_pass_timing = false;
     bool diag_g2g_ww = false;
-    uint32_t timeline_spin_us = 150u;
+    uint32_t timeline_spin_us = 300u;
     bool timeline_spin_us_set = false;
     bool lazy_udmabuf = true;
+    bool bda_tlb = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -1136,6 +1137,8 @@ public:
     ShaderCache &shader_cache() { return shader_cache_; }
     const ShaderCache &shader_cache() const { return shader_cache_; }
     bool has_bda() const { return has_bda_; }
+    bool bda_tlb_enabled() const { return has_bda_ && env_.bda_tlb; }
+    bool bda_tlb_subgroup_enabled() const { return has_bda_ && env_.bda_tlb && host_bda_tlb_subgroup_ok_; }
     bool has_dynamic_rendering() const { return has_dynamic_rendering_; }
     bool has_vertex_divisor() const { return has_vertex_divisor_; }
     bool has_index_type_uint8() const { return has_index_type_uint8_; }
@@ -1390,6 +1393,7 @@ private:
     uint32_t phys_vendor_id_ = 0;
     uint32_t phys_device_id_ = 0;
     bool is_cpu_host_device_ = false;
+    bool host_bda_tlb_subgroup_ok_ = false;
     mutable std::vector<PooledImageEntry> image_pool_;
     bool ensure_msaa_extract_resources();
     VkPipeline get_or_create_msaa_extract_pipeline(VkFormat vk_fmt, uint32_t fmt_kind);

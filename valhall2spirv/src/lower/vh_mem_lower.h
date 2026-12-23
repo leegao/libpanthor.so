@@ -98,7 +98,9 @@ public:
                uint32_t fau_binding_override = 0xFFFFFFFFu,
                bool allow_bda_tex = false,
                bool allow_bda_attr = false,
-               bool enable_gpu_desc_walk = false);
+               bool enable_gpu_desc_walk = false,
+               bool enable_bda_tlb = false,
+               bool enable_bda_tlb_subgroup = false);
 
     /**
      * Emits all Set 0..3 storage buffer variables, Workgroup/Private arrays, and
@@ -110,6 +112,7 @@ public:
      * Emits the reusable `%fn_bda_translate(u64 guest_va, u32 fault_pc) -> u64` helper
      * function before `main` when `uses_bda` is true.
      */
+    void emit_bda_walk_page_helper();
     void emit_bda_translate_helper();
     void emit_bda_mode_init();
     void emit_srt_dir_ea_helper();
@@ -258,6 +261,8 @@ private:
     bool allow_bda_tex_ = true;
     bool allow_bda_attr_ = false;
     bool enable_gpu_desc_walk_ = false;
+    bool enable_bda_tlb_ = false;
+    bool enable_bda_tlb_subgroup_ = false;
     std::function<SpvId(uint32_t)> var_in_loader_;
     IdvsOutputWriter idvs_output_writer_;
     uint32_t fau_binding_ = 0u;
@@ -289,6 +294,10 @@ private:
     SpvId pt_l1_mask_var_{0u};
     SpvId pt_l1_bda_var_{0u};
     SpvId scratch_bda_var_{0u};
+    SpvId tlb_tag0_var_{0u};
+    SpvId tlb_base0_var_{0u};
+    SpvId tlb_tag1_var_{0u};
+    SpvId tlb_base1_var_{0u};
     std::array<SpvId, 16> srt_ssbos_;
     SpvId wls_ssbo_{0u};
     SpvId tls_ssbo_{0u};
@@ -302,6 +311,7 @@ private:
     SpvId gl_local_invoc_idx_{0u};
 
     // Reusable BDA and descriptor-directory helper functions
+    SpvId fn_bda_walk_page_{0u};
     SpvId fn_bda_translate_{0u};
     SpvId fn_tex_dir_find_slot_{0u};
     SpvId fn_samp_dir_lookup_{0u};

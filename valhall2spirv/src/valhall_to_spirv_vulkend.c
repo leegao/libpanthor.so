@@ -115,6 +115,8 @@ static int v2s_translate_to_spirv(void *ctx,
         (req->frag_use_bda_tex ? 0x3C6EF372u : 0u) ^
         (req->vs_use_bda_attr ? 0x517CC1B7u : 0u) ^
         (req->enable_gpu_desc_walk ? 0x6A09E667u : 0u) ^
+        (req->enable_bda_tlb ? 0xBB67AE85u : 0u) ^
+        (req->enable_bda_tlb_subgroup ? 0x3C6EF373u : 0u) ^
         (req->workgroup_size[0] * 0x27D4EB2Du) ^
         (req->workgroup_size[1] * 0x165667B1u) ^
         (req->workgroup_size[2] * 0xD3A2646Cu);

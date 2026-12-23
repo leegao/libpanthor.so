@@ -46,6 +46,8 @@ struct VhCfgTranslateOptions {
     bool frag_use_bda_tex = false;
     bool vs_use_bda_attr = false;
     bool enable_gpu_desc_walk = false;
+    bool enable_bda_tlb = false;
+    bool enable_bda_tlb_subgroup = false;
     const vulkend_diagnostics_sink_t *diag_sink = nullptr;
 };
 

@@ -202,6 +202,28 @@ if(V2S_TEST_VULKAN_INCLUDE_DIR)
         )
         target_compile_options(test_valhall2spirv_v71_audit PRIVATE -Wall -Wextra -Wno-unused-parameter)
         add_test(NAME test_valhall2spirv_v71_audit COMMAND test_valhall2spirv_v71_audit)
+
+        add_executable(test_valhall2spirv_bda_tlb
+            tests/test_valhall2spirv_bda_tlb.cpp
+        )
+        target_include_directories(test_valhall2spirv_bda_tlb PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/generated
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/vulkend/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/nterp/include
+            ${V2S_TEST_VULKAN_INCLUDE_DIR}
+        )
+        target_link_libraries(test_valhall2spirv_bda_tlb PRIVATE
+            valhall2spirv
+            nterp
+            vulkend
+            panthor_host_runtime
+            ${CMAKE_DL_LIBS}
+        )
+        target_compile_features(test_valhall2spirv_bda_tlb PRIVATE cxx_std_20)
+        target_compile_options(test_valhall2spirv_bda_tlb PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        add_test(NAME test_valhall2spirv_bda_tlb COMMAND test_valhall2spirv_bda_tlb)
     endif()
 endif()
 

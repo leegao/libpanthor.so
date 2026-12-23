@@ -1794,7 +1794,9 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             is_compute ? opts.tls_size_bytes : 0u,
             synth_short, opts.debug_symbols, is_compute, fau_override,
             opts.frag_use_bda_tex, opts.vs_use_bda_attr,
-            opts.enable_gpu_desc_walk && opts.enable_bda_xlate_hook);
+            opts.enable_gpu_desc_walk && opts.enable_bda_xlate_hook,
+            opts.enable_bda_tlb && opts.enable_bda_xlate_hook,
+            opts.enable_bda_tlb_subgroup && opts.enable_bda_xlate_hook);
         mem_lower->declare_descriptors_and_builtins(iface);
         mem_lower->emit_bda_translate_helper();
         in_buf = mem_lower->fau_buf();
@@ -2142,6 +2144,8 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.frag_use_bda_tex = req->frag_use_bda_tex;
     opts.vs_use_bda_attr = req->vs_use_bda_attr;
     opts.enable_gpu_desc_walk = req->enable_gpu_desc_walk;
+    opts.enable_bda_tlb = req->enable_bda_tlb;
+    opts.enable_bda_tlb_subgroup = req->enable_bda_tlb_subgroup;
     opts.diag_sink = req->diag_sink;
     if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {
         if (venv[0] == '1') opts.validate_spirv = true;

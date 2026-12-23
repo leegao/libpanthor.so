@@ -328,7 +328,17 @@ int vulkend_register_shader_provider(struct vulkend_device *dev,
 int vulkend_prelift_shader_async(struct vulkend_device *dev,
                                  const vulkend_shader_request_t *req) {
     if (!dev || !req) return -1;
-    return dev->runtime.shader_cache().prelift_async(req) ? 0 : -1;
+    vulkend_shader_request_t eff = *req;
+    if (eff.enable_bda_xlate_hook) {
+        if (!eff.enable_bda_tlb && dev->runtime.bda_tlb_enabled()) {
+            eff.enable_bda_tlb = true;
+        }
+        if (eff.stage == VULKEND_STAGE_COMPUTE &&
+            !eff.enable_bda_tlb_subgroup && dev->runtime.bda_tlb_subgroup_enabled()) {
+            eff.enable_bda_tlb_subgroup = true;
+        }
+    }
+    return dev->runtime.shader_cache().prelift_async(&eff) ? 0 : -1;
 }
 
 int vulkend_register_spirv_override(struct vulkend_device *dev,

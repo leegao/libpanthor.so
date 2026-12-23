@@ -119,10 +119,12 @@ static void uffd_handler_loop() {
             const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);
             const uintptr_t hi = g_slots[i].hi.load(std::memory_order_relaxed);
             if (addr >= lo && addr < hi) {
-                (void)uffd_set_wp(lo, hi - lo, false);
+                /* Update slot state/gen/bitmap BEFORE unprotecting so the woken
+                 * faulting thread never observes stale kSlotArmed/old gen. */
                 g_slots[i].gen.fetch_add(1u, std::memory_order_release);
                 g_slots[i].state.store(kSlotTripped, std::memory_order_release);
                 armed_bitmap_clear(i);
+                (void)uffd_set_wp(lo, hi - lo, false);
                 matched = true;
             }
         }

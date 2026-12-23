@@ -4420,6 +4420,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
     vs_req.enable_bda_xlate_hook = has_bda_;
     vs_req.enable_gpu_desc_walk = use_gfx_gpu_desc_walk;
+    vs_req.enable_bda_tlb = has_bda_ && env_.bda_tlb;
+    vs_req.enable_bda_tlb_subgroup = false;
     vs_req.idvs_screen_space_pos = pass->idvs_screen_space_pos;
     vs_req.idvs_depth_clamp_enable = pass->ds.depth_clamp_enable;
     vs_req.idvs_vary_fau_offset_words = pass->idvs_screen_space_pos ? VULKEND_MAX_STAGE_FAU_WORDS : 0u;
@@ -4478,6 +4480,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     fs_req.rt_count = pass->rt_count;
     fs_req.enable_bda_xlate_hook = has_bda_;
     fs_req.enable_gpu_desc_walk = use_gfx_gpu_desc_walk;
+    fs_req.enable_bda_tlb = has_bda_ && env_.bda_tlb;
+    fs_req.enable_bda_tlb_subgroup = false;
     fs_req.frag_rt_uint_mask = frag_rt_uint_mask;
     fs_req.frag_use_bda_tex = pass->frag_use_bda_tex;
     fs_req.descriptor_layout = vulkend_default_descriptor_layout();

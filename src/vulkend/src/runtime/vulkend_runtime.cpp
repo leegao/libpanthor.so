@@ -437,9 +437,25 @@ bool VulkanRuntime::create_device() {
             min_ssbo_offset_align_ = props.limits.minStorageBufferOffsetAlignment;
         }
         is_llvmpipe_ = (std::strstr(props.deviceName, "llvmpipe") != nullptr);
+        if (vk_.get_phys_props2 && props.apiVersion >= VK_API_VERSION_1_1) {
+            VkPhysicalDeviceSubgroupProperties sg_props{};
+            sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+            VkPhysicalDeviceProperties2 props2{};
+            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext = &sg_props;
+            vk_.get_phys_props2(phys_dev_, &props2);
+            const VkSubgroupFeatureFlags need_sg =
+                VK_SUBGROUP_FEATURE_BASIC_BIT |
+                VK_SUBGROUP_FEATURE_VOTE_BIT |
+                VK_SUBGROUP_FEATURE_BALLOT_BIT;
+            host_bda_tlb_subgroup_ok_ =
+                (sg_props.subgroupSize > 1u) &&
+                ((sg_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+                ((sg_props.supportedOperations & need_sg) == need_sg);
+        }
         if (dbg) {
-            std::fprintf(stderr, "[vulkend] create_device: physical device[0]=%s (llvmpipe=%d)\n",
-                         props.deviceName, is_llvmpipe_ ? 1 : 0);
+            std::fprintf(stderr, "[vulkend] create_device: physical device[0]=%s (llvmpipe=%d bda_tlb_sg=%d)\n",
+                         props.deviceName, is_llvmpipe_ ? 1 : 0, host_bda_tlb_subgroup_ok_ ? 1 : 0);
         }
     }
 
@@ -1777,12 +1793,13 @@ void VulkanRuntime::init_env_config() {
     env_.gpu_pass_timing = env_bool("VULKEND_GPU_PASS_TIMING", false);
     env_.diag_g2g_ww = env_bool("VULKEND_DIAG_G2G_WW", false);
     env_.lazy_udmabuf = env_bool("VULKEND_LAZY_UDMABUF", true);
+    env_.bda_tlb = env_bool("VULKEND_BDA_TLB", true);
     if (const char *spin_e = std::getenv("VULKEND_TIMELINE_SPIN_US"); spin_e && spin_e[0] != '\0') {
         const int v = std::atoi(spin_e);
         env_.timeline_spin_us = (v > 0) ? static_cast<uint32_t>(std::min(v, 5000)) : 0u;
         env_.timeline_spin_us_set = true;
     } else {
-        env_.timeline_spin_us = 150u;
+        env_.timeline_spin_us = 300u;
         env_.timeline_spin_us_set = false;
     }
     if (env_.strict_emu || cfg_.mode != VULKEND_MODE_VULKAN_ONLY) {
@@ -5981,6 +5998,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     }
     req.enable_bda_xlate_hook = has_bda_;
     req.enable_gpu_desc_walk = use_gpu_desc_walk;
+    req.enable_bda_tlb = has_bda_ && env_.bda_tlb;
+    req.enable_bda_tlb_subgroup = has_bda_ && env_.bda_tlb && host_bda_tlb_subgroup_ok_;
     req.descriptor_layout = vulkend_default_descriptor_layout();
 
     CachedComputePso pso{};
