@@ -1768,7 +1768,7 @@ void VulkanRuntime::init_env_config() {
     env_.gpl_fast_link = env_bool("VULKEND_GPL_FAST_LINK", true);
     env_.shader_object_enabled = env_bool("VULKEND_SHADER_OBJECT", false);
     env_.comp_g2g_bda = env_bool("VULKEND_COMP_G2G_BDA", true);
-    env_.linear_uma_rt = env_bool("VULKEND_LINEAR_UMA_RT", true);
+    env_.linear_uma_rt = env_bool("VULKEND_LINEAR_UMA_RT", false);
     env_.async_uma_writes = env_bool("VULKEND_ASYNC_UMA_WRITES", true);
     env_.fast_uma_desc = env_bool("VULKEND_FAST_UMA_DESC", false);
     env_.persistent_gpu_pt = env_bool("VULKEND_PERSISTENT_GPU_PT", env_.fast_uma_desc);
@@ -2034,6 +2034,8 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"comp_g2g_uma_alias_hits\":" << prof_totals_.comp_g2g_uma_alias_hits
         << ",\"linear_uma_rt_creates\":" << prof_totals_.linear_uma_rt_creates
         << ",\"tightened_att_barriers\":" << prof_totals_.tightened_att_barriers
+        << ",\"push_desc_skips\":" << prof_totals_.push_desc_skips
+        << ",\"srdt_table_cache_hits\":" << prof_totals_.srdt_table_cache_hits
         << "}}\n";
     ofs << "]}\n";
     ofs.close();
@@ -2071,7 +2073,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
                      "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu "
                      "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu "
-                     "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu\n",
+                     "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2182,7 +2184,9 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.flush_external),
                      static_cast<unsigned long long>(prof_totals_.comp_g2g_uma_alias_hits),
                      static_cast<unsigned long long>(prof_totals_.linear_uma_rt_creates),
-                     static_cast<unsigned long long>(prof_totals_.tightened_att_barriers));
+                     static_cast<unsigned long long>(prof_totals_.tightened_att_barriers),
+                     static_cast<unsigned long long>(prof_totals_.push_desc_skips),
+                     static_cast<unsigned long long>(prof_totals_.srdt_table_cache_hits));
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
             const double gfx_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kGfxPass)];
             const uint64_t gfx_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kGfxPass)];
@@ -3697,6 +3701,9 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     batch_.uma_written_ranges.clear();
     update_flush_snapshot_locked();
     batch_.cached_gfx_bdas.clear();
+    batch_.last_vs_fau_valid = false;
+    batch_.last_fs_fau_valid = false;
+    batch_.last_fault_fb_valid = false;
     if (batch_uma_unbounded || !batch_.ssbos.empty()) {
         ++uma_write_epoch_;
         for (auto &kv : resident_surfaces_) {
@@ -5792,8 +5799,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             break;
         }
     }
-    const char *fb_env_cs = std::getenv("PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK");
-    const bool allow_fb_cs = fb_env_cs && (fb_env_cs[0] == '1' || fb_env_cs[0] == 'y' || fb_env_cs[0] == 'Y' || fb_env_cs[0] == 't' || fb_env_cs[0] == 'T');
+    const bool allow_fb_cs = env_.allow_nterp_fallback;
     bool use_gpu_desc_walk = false;
     if (env_.fast_uma_desc && env_.persistent_gpu_pt && has_bda_ &&
         !do_lockstep && !allow_fb_cs &&
@@ -5819,8 +5825,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                           (static_cast<uint64_t>(job.wg_size[1]) * 0xBF58476D1CE4E5B9ULL) ^
                           (static_cast<uint64_t>(job.wg_size[2]) * 0x94D049BB133111EBULL);
     if (!shader_cache_.get_or_create_compute(&req, state_hash, &pso, stats, &illegal_enc)) {
-        const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG");
-        if (dbg_e && std::atoi(dbg_e) > 0) {
+        if (env_.exec_debug > 0) {
             std::fprintf(stderr, "[vulkend] COMPUTE_PSO_FAIL shader=0x%llx insns=%zu illegal_enc=%d\n",
                          (unsigned long long)job.spd.binary_va, job.spd.code.size() / 8u, (int)illegal_enc);
         }
@@ -6024,14 +6029,14 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 const size_t sub_off = static_cast<size_t>(buf.address - page_base);
                 ArenaAllocation page_alloc{};
                 if (!arena_alloc(page_len, 64u, &page_alloc, stats)) {
-                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                    if (env_.exec_debug > 0)
                         std::fprintf(stderr, "[vulkend] COMPUTE_SSBO_ARENA_FAIL va=0x%llx sz=%zu\n", (unsigned long long)buf.address, static_cast<size_t>(buf.size_bytes));
                     destroy_imported();
                     return false;
                 }
                 if (!vulkend_mem_read(mem_, job.as_nr, page_base, page_alloc.cpu_ptr,
                                       page_len, VULKEND_ACCESS_READ).ok) {
-                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                    if (env_.exec_debug > 0)
                         std::fprintf(stderr, "[vulkend] COMPUTE_SSBO_READ_FAIL va=0x%llx sz=%zu\n",
                                      (unsigned long long)buf.address, static_cast<size_t>(buf.size_bytes));
                     destroy_imported();
@@ -6062,7 +6067,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     for (const auto &tbl : job.srt_tables) {
         for (const auto &td : tbl.textures) {
             if (td.unsupported_tex || td.plane_va == 0 || td.surface_bytes == 0) {
-                if (std::getenv("PANTHOR_EXEC_DEBUG") || std::getenv("PANTHOR_STRICT_EMU")) {
+                if (env_.exec_debug > 0 || env_.strict_emu) {
                     std::fprintf(stderr,
                                  "[EMU_FAIL_LOUD] [UNSUPPORTED_TEX] stage=compute table=%u entry=%u dim=%u %ux%u arr=%u d=%u mips=%u va=0x%llx fmt22=0x%x afbc=%d u_int=%d\n",
                                  td.table_idx, td.entry_idx, td.tex_dim, td.width, td.height,
@@ -6112,7 +6117,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                     }
                 }
                 if (!fmt_ok) {
-                    if (std::getenv("PANTHOR_EXEC_DEBUG")) {
+                    if (env_.exec_debug > 0) {
                         std::fprintf(stderr, "[vulkend] TEX_FMT_UNSUP mali_fmt=0x%x vk_fmt=%d fmt22=0x%x\n",
                                      mali_fmt, static_cast<int>(fi.vk_format), td.fmt22);
                     }
@@ -6135,7 +6140,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             const size_t layer_bytes = static_cast<size_t>(p_h) * p_row_stride;
             ArenaAllocation talloc{};
             if (!arena_alloc(static_cast<size_t>(p_bytes), 64u, &talloc, stats)) {
-                if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                if (env_.exec_debug > 0)
                     std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_ARENA_FAIL sz=%llu\n",
                                  (unsigned long long)p_bytes);
                 return false;
@@ -6168,7 +6173,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 }
                 std::vector<uint8_t> afbc_hdr(hdr_bytes, 0u);
                 if (!vulkend_mem_read(mem_, job.as_nr, l_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
-                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                    if (env_.exec_debug > 0)
                         std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_HDR_READ_FAIL va=0x%llx layer=%u hdr=%zu\n",
                                      (unsigned long long)l_va, layer, hdr_bytes);
                     return false;
@@ -6196,14 +6201,14 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                     read_ok += chunk;
                 }
                 if (read_ok < body_off) {
-                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                    if (env_.exec_debug > 0)
                         std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_SHORT_READ va=0x%llx layer=%u read_ok=%zu body_off=%zu\n",
                                      (unsigned long long)l_va, layer, read_ok, body_off);
                     return false;
                 }
                 uint8_t *dst_layer = static_cast<uint8_t *>(talloc.cpu_ptr) + static_cast<size_t>(layer) * layer_bytes;
                 if (vulkend_afbc_decode(&ad, afbc_raw.data(), read_ok, dst_layer, p_row_stride) != VULKEND_FAULT_NONE) {
-                    if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+                    if (env_.exec_debug > 0)
                         std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_DECODE_FAIL va=0x%llx layer=%u %ux%u bpp=%u\n",
                                      (unsigned long long)l_va, layer, p_w, p_h, p_bpp);
                     return false;
@@ -6217,7 +6222,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             return true;
         }
         if (!stage_bda_pages_rw(job.as_nr, p_va, static_cast<size_t>(p_bytes), &batch_.ssbos, stats)) {
-            if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0)
+            if (env_.exec_debug > 0)
                 std::fprintf(stderr, "[vulkend] COMPUTE_TEX_STAGE_FAIL va=0x%llx sz=%zu\n",
                              (unsigned long long)p_va, static_cast<size_t>(p_bytes));
             return false;
@@ -6556,7 +6561,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         bool flushed = flush_batch_locked(stats, true, true, nullptr, FlushReason::kCompute);
         destroy_imported();
         if (!flushed) {
-            if (const char *de = std::getenv("PANTHOR_EXEC_DEBUG"); de && std::atoi(de) > 0) {
+            if (env_.exec_debug > 0) {
                 std::fprintf(stderr, "[vulkend] COMPUTE_FLUSH_FAIL srt_tables=%zu kick_ssbos=%zu\n", job.srt_tables.size(), kick_ssbos.size());
             for (const auto &t : job.srt_tables) {
                 std::fprintf(stderr, "  tbl[%u] addr=0x%llx sz=%llu has_desc=%d bufs=%zu texs=%zu\n",
@@ -6577,7 +6582,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             std::fprintf(stderr, "  fault_hdr: count=%u kind=%u access=%u va=0x%llx pc=0x%x\n",
                          fh->fault_count, fh->fault_type, fh->fault_access,
                          (unsigned long long)(((uint64_t)fh->fault_va_hi << 32) | fh->fault_va_lo), fh->fault_pc);
-            if (std::atoi(de) >= 3) {
+            if (env_.exec_debug >= 3) {
                 const size_t n_insns = job.spd.code.size() / 8u;
                 const uint64_t *raw = reinterpret_cast<const uint64_t *>(job.spd.code.data());
                 for (size_t i = 0; i < n_insns && i < 32u; ++i) {

@@ -147,6 +147,10 @@ add_executable(test_lpae_pgtable tests/test_lpae_pgtable.c)
 target_link_libraries(test_lpae_pgtable PRIVATE panthor_lifted)
 add_test(NAME test_lpae_pgtable COMMAND test_lpae_pgtable)
 
+add_executable(test_lpae_tlb_and_arena tests/test_lpae_tlb_and_arena.c)
+target_link_libraries(test_lpae_tlb_and_arena PRIVATE panthor_lifted)
+add_test(NAME test_lpae_tlb_and_arena COMMAND test_lpae_tlb_and_arena)
+
 add_executable(test_panthor_hw_boot tests/test_panthor_hw_boot.c)
 target_link_libraries(test_panthor_hw_boot PRIVATE panthor_lifted)
 add_test(NAME test_panthor_hw_boot COMMAND test_panthor_hw_boot)

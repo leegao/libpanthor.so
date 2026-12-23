@@ -189,6 +189,31 @@ bool decode_compute_job(struct vulkend_mem *mem,
                         void *fault_user);
 
 /**
+ * Optional per-table decode cache callbacks passed into `decode_srt_tables_ex`.
+ * Allows callers to reuse already-decoded static SRT tables (e.g. texture/sampler
+ * tables) when another table in the same SRDT directory rotates per frame.
+ */
+struct SrtTableCacheLookup {
+    bool (*try_reuse)(void *user,
+                      uint32_t as_nr,
+                      uint32_t table_idx,
+                      const uint32_t res_words[4],
+                      uint64_t tbl_addr,
+                      size_t tbl_bytes,
+                      const uint32_t *table_ptr,
+                      SrtTable *out_tbl) = nullptr;
+    void (*store)(void *user,
+                  uint32_t as_nr,
+                  uint32_t table_idx,
+                  const uint32_t res_words[4],
+                  uint64_t tbl_addr,
+                  size_t tbl_bytes,
+                  const uint32_t *table_ptr,
+                  const SrtTable &tbl) = nullptr;
+    void *user = nullptr;
+};
+
+/**
  * Unpacks 2D SRT resource tables starting at `srdt_va` (`table_count` entries)
  * while preserving `(table_idx, entry_idx)` rather than flattening tables.
  */
@@ -200,6 +225,21 @@ bool decode_srt_tables(struct vulkend_mem *mem,
                        std::vector<SrtTable> *out_tables,
                        vulkend_fault_cb_t fault_cb,
                        void *fault_user);
+
+/**
+ * Extended SRDT unpacker accepting an explicit `strict_emu` flag (avoiding hot-path
+ * getenv() calls) and an optional per-table cache (`table_cache`).
+ */
+bool decode_srt_tables_ex(struct vulkend_mem *mem,
+                          uint32_t gpu_arch,
+                          uint32_t as_nr,
+                          uint64_t srdt_va,
+                          uint32_t table_count,
+                          bool strict_emu,
+                          const SrtTableCacheLookup *table_cache,
+                          std::vector<SrtTable> *out_tables,
+                          vulkend_fault_cb_t fault_cb,
+                          void *fault_user);
 
 /** Reads up to 256 32-bit FAU words (Pages 0..3) from `fau_va`. */
 bool decode_fau_block(struct vulkend_mem *mem,

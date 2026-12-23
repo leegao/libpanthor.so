@@ -1632,7 +1632,9 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 					}
 				}
 				drm_gem_object_put(obj);
-				if (arc != 0 && getenv("PANTHOR_EMU_DEBUG"))
+				static int s_emu_dbg_ioctl = -1;
+				if (s_emu_dbg_ioctl < 0) s_emu_dbg_ioctl = (getenv("PANTHOR_EMU_DEBUG") != NULL) ? 1 : 0;
+				if (arc != 0 && s_emu_dbg_ioctl)
 					fprintf(stderr, "[panthor_emu] prime_fd_to_handle attach fallback rc=%d\n", arc);
 			}
 			ph->handle = handle;
@@ -1719,7 +1721,9 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 				slot->user_mmio_offset = su->offset;
 				pthread_mutex_unlock(&g_emu.lock);
 			}
-			if (getenv("PANTHOR_EMU_DEBUG")) {
+			static int s_emu_dbg_panthor = -1;
+			if (s_emu_dbg_panthor < 0) s_emu_dbg_panthor = (getenv("PANTHOR_EMU_DEBUG") != NULL) ? 1 : 0;
+			if (s_emu_dbg_panthor) {
 				fprintf(stderr, "[panthor_emu] panthor_ioctl nr=%d (%s) -> %d", panthor_id, ddev->driver->ioctls[panthor_id].name ? ddev->driver->ioctls[panthor_id].name : "?", ret);
 				if (panthor_id == 0 && arg) {
 					struct drm_panthor_dev_query *dq = (struct drm_panthor_dev_query *)arg;
@@ -1760,7 +1764,9 @@ void *panthor_emu_mmap_drm(void *addr, size_t len, int prot, int flags, int fd, 
 		return MAP_FAILED;
 	}
 	g_emu.stats.mmap_calls++;
-	if (getenv("PANTHOR_EMU_DEBUG")) fprintf(stderr, "[panthor_emu] mmap fd=%d len=%zu off=0x%llx (user_mmio=0x%llx)\n", fd, len, (unsigned long long)off, (unsigned long long)slot->user_mmio_offset);
+	static int s_emu_dbg_mmap = -1;
+	if (s_emu_dbg_mmap < 0) s_emu_dbg_mmap = (getenv("PANTHOR_EMU_DEBUG") != NULL) ? 1 : 0;
+	if (s_emu_dbg_mmap) fprintf(stderr, "[panthor_emu] mmap fd=%d len=%zu off=0x%llx (user_mmio=0x%llx)\n", fd, len, (unsigned long long)off, (unsigned long long)slot->user_mmio_offset);
 
 	uint64_t uoff = (uint64_t)off;
 	/* 1. User MMIO flush_id page (offset == user_mmio_offset + 0 or DRM_PANTHOR_USER_FLUSH_ID_MMIO_OFFSET) */

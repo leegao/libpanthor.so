@@ -304,10 +304,8 @@ void *kmem_cache_alloc(struct kmem_cache *s, gfp_t gfp)
 	if (s->size >= PAGE_SIZE) {
 		size_t nr = (s->size + PAGE_SIZE - 1) >> PAGE_SHIFT;
 		uint64_t gpa = 0;
-		void *va = ukshim_phys_alloc_pages(nr, &gpa);
-		if (va && (gfp & __GFP_ZERO))
-			memset(va, 0, nr << PAGE_SHIFT);
-		return va;
+		(void)gfp;
+		return ukshim_phys_alloc_pages(nr, &gpa);
 	}
 	return ukshim_kmalloc(s->size, gfp);
 }

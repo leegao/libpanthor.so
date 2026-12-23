@@ -724,6 +724,9 @@ struct VulkendProfTotals {
     uint64_t comp_g2g_uma_alias_hits = 0;
     uint64_t linear_uma_rt_creates = 0;
     uint64_t tightened_att_barriers = 0;
+    /* v144 P4.2 & P4.3 counters */
+    uint64_t push_desc_skips = 0;
+    uint64_t srdt_table_cache_hits = 0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
     double gpu_pass_ms[4] = {};
     uint64_t gpu_pass_count[4] = {};
@@ -797,7 +800,7 @@ struct VulkendEnvConfig {
     bool gpl_fast_link = true;
     bool shader_object_enabled = false;
     bool comp_g2g_bda = true;
-    bool linear_uma_rt = true;
+    bool linear_uma_rt = false;
     bool async_uma_writes = true;
     bool write_watch_uma = true;
     WriteWatchMode write_watch_mode = WriteWatchMode::kMprotect;
@@ -927,6 +930,8 @@ struct AsyncBatchState {
         bool valid = false;
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkDescriptorSet desc_sets[4] = {};
+        bool push_set0_valid = false;
+        VkDescriptorBufferInfo push_set0_bufs[5] = {};
         bool blend_const_valid = false;
         float blend_constants[4] = {};
         bool stencil_cmp_valid = false;
@@ -972,6 +977,16 @@ struct AsyncBatchState {
         VkIndexType ib_type = VK_INDEX_TYPE_UINT16;
     };
     ActiveCmdState cmd_state{};
+    /* v144 P4.2: Batch-lifetime FAU & fault_fb arena deduplication (survives render-pass switches). */
+    bool last_vs_fau_valid = false;
+    size_t last_vs_fau_bytes = 0;
+    uint64_t last_vs_fau_hash = 0;
+    ArenaAllocation last_vs_fau_alloc{};
+    bool last_fs_fau_valid = false;
+    uint64_t last_fs_fau_hash = 0;
+    ArenaAllocation last_fs_fau_alloc{};
+    bool last_fault_fb_valid = false;
+    ArenaAllocation last_fault_fb_alloc{};
     std::vector<BatchedSsbo> ssbos;
     std::vector<std::pair<uint8_t *, size_t>> bda_snaps;
     std::vector<BatchedFaultCheck> fault_checks;
@@ -1498,6 +1513,41 @@ private:
     };
     std::unordered_map<SrdtDirHashKey, SrdtCacheKey, SrdtDirHashKeyHash> srdt_by_dir_hash_;
     uint64_t srdt_cache_lru_ = 0;
+
+    /* v144 P4.3: Per-table SRDT decode cache so static texture/sampler tables are
+     * reused when another table (e.g. rotating per-frame UBO) mutates in the same SRDT. */
+    struct SrtTableCacheKey {
+        uint32_t as_nr = 0;
+        uint32_t table_idx = 0;
+        uint32_t res_words[4] = {};
+        bool operator==(const SrtTableCacheKey &o) const {
+            return as_nr == o.as_nr && table_idx == o.table_idx &&
+                   res_words[0] == o.res_words[0] && res_words[1] == o.res_words[1] &&
+                   res_words[2] == o.res_words[2] && res_words[3] == o.res_words[3];
+        }
+    };
+    struct SrtTableCacheKeyHash {
+        size_t operator()(const SrtTableCacheKey &k) const {
+            uint64_t h = (static_cast<uint64_t>(k.res_words[0]) |
+                          (static_cast<uint64_t>(k.res_words[1]) << 32)) ^
+                         ((static_cast<uint64_t>(k.res_words[2]) |
+                           (static_cast<uint64_t>(k.res_words[3]) << 32)) * 0x9e3779b97f4a7c15ULL);
+            h ^= (static_cast<uint64_t>(k.as_nr) << 40) ^ (static_cast<uint64_t>(k.table_idx) << 16);
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            return static_cast<size_t>(h);
+        }
+    };
+    struct CachedSrtTableEntry {
+        uint64_t payload_hash = 0;
+        uint64_t surfaces_hash = 0;
+        uint64_t lru_tick = 0;
+        vulkend::gpu::SrtTable table{};
+    };
+    static constexpr size_t kMaxSrtTableCacheEntries = 512u;
+    std::unordered_map<SrtTableCacheKey, CachedSrtTableEntry, SrtTableCacheKeyHash> srt_table_cache_;
+    uint64_t srt_table_cache_lru_ = 0;
 
     struct CompactTexSampEntry {
         uint32_t as_nr = 0;

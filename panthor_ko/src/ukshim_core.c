@@ -62,15 +62,18 @@ struct page *ukshim_alloc_pages(gfp_t gfp, unsigned int order)
 	uint64_t gpa = 0;
 	void *va = NULL;
 
-	if (g_active_abi && g_active_abi->os_alloc_phys_pages)
+	bool custom_alloc = false;
+	if (g_active_abi && g_active_abi->os_alloc_phys_pages) {
 		va = g_active_abi->os_alloc_phys_pages(g_active_abi->backend_ctx,
 						       nr_pages, &gpa);
-	else
+		custom_alloc = true;
+	} else {
 		va = ukshim_phys_alloc_pages(nr_pages, &gpa);
+	}
 
 	if (!va)
 		return NULL;
-	if (gfp & __GFP_ZERO)
+	if (custom_alloc && (gfp & __GFP_ZERO))
 		memset(va, 0, nr_pages << PAGE_SHIFT);
 
 	struct page *pg = (struct page *)calloc(1, sizeof(*pg));
@@ -226,9 +229,8 @@ void *iommu_alloc_pages_node_sz(int nid, gfp_t gfp, size_t size)
 	if (nr == 0)
 		nr = 1;
 	uint64_t gpa = 0;
+	(void)gfp;
 	void *va = ukshim_phys_alloc_pages(nr, &gpa);
-	if (va && (gfp & __GFP_ZERO))
-		memset(va, 0, nr << PAGE_SHIFT);
 	if (va && nr > 1) {
 		pthread_mutex_lock(&g_iommu_multi_lock);
 		for (size_t i = 0; i < UKSHIM_IOMMU_MULTI_MAX; i++) {

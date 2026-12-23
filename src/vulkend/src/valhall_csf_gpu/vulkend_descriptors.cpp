@@ -40,6 +40,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                           uint32_t table_idx,
                           const uint32_t *res_words,
                           bool strict_emu,
+                          const SrtTableCacheLookup *table_cache,
                           SrtTable *out_tbl,
                           std::vector<PendingSrtAttr> *out_attrs) {
     ResourceT res = ResourceT::unpack(res_words);
@@ -74,6 +75,13 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
     } else if (direct_ok) {
         table_ptr = static_cast<const uint32_t *>(direct_ptr);
     }
+    if (table_cache && table_cache->try_reuse && table_ptr && total_bytes > 0u) {
+        if (table_cache->try_reuse(table_cache->user, as_nr, table_idx, res_words,
+                                   res.address, total_bytes, table_ptr, out_tbl)) {
+            return true;
+        }
+    }
+    const size_t attrs_before = out_attrs ? out_attrs->size() : 0u;
     const bool audit_descs = strict_emu && !maybe_ddk_table && desc_bytes >= 32u;
     const size_t stride_words = desc_bytes / 4u;
     for (uint32_t entry_idx = 0; entry_idx < count; ++entry_idx) {
@@ -360,6 +368,11 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
         desc.stride = b.stride;
         out_tbl->buffers.push_back(desc);
     }
+    const bool added_pending_attrs = out_attrs && (out_attrs->size() != attrs_before);
+    if (table_cache && table_cache->store && table_ptr && total_bytes > 0u && !added_pending_attrs) {
+        table_cache->store(table_cache->user, as_nr, table_idx, res_words,
+                           res.address, total_bytes, table_ptr, *out_tbl);
+    }
     return true;
 }
 
@@ -373,6 +386,21 @@ bool decode_srt_tables(struct vulkend_mem *mem,
                        std::vector<SrtTable> *out_tables,
                        vulkend_fault_cb_t fault_cb,
                        void *fault_user) {
+    return decode_srt_tables_ex(mem, gpu_arch, as_nr, srdt_va, table_count,
+                                vulkend_strict_emu_enabled(), nullptr,
+                                out_tables, fault_cb, fault_user);
+}
+
+bool decode_srt_tables_ex(struct vulkend_mem *mem,
+                          uint32_t gpu_arch,
+                          uint32_t as_nr,
+                          uint64_t srdt_va,
+                          uint32_t table_count,
+                          bool strict_emu,
+                          const SrtTableCacheLookup *table_cache,
+                          std::vector<SrtTable> *out_tables,
+                          vulkend_fault_cb_t fault_cb,
+                          void *fault_user) {
     if (!mem || !out_tables) return false;
     out_tables->clear();
 
@@ -397,7 +425,6 @@ bool decode_srt_tables(struct vulkend_mem *mem,
         s_dir_words_dyn.resize(static_cast<size_t>(clamped_tables) * 4u);
         dir_words = s_dir_words_dyn.data();
     }
-    const bool strict_emu = vulkend_strict_emu_enabled();
     const size_t dir_bytes = static_cast<size_t>(clamped_tables) * 16u;
     if (!vulkend_mem_read(mem, as_nr, srdt_va, dir_words, dir_bytes, VULKEND_ACCESS_READ).ok) {
         return false;
@@ -410,24 +437,24 @@ bool decode_srt_tables(struct vulkend_mem *mem,
         switch (gpu_arch) {
         case 10:
             ok = unpack_one_srt_table<vulkend::csf::v10::Resource, vulkend::csf::v10::Buffer, vulkend::csf::v10::Attribute>(
-                mem, as_nr, t, res_words, strict_emu, &tbl, &pending_attrs);
+                mem, as_nr, t, res_words, strict_emu, table_cache, &tbl, &pending_attrs);
             break;
         case 12:
             ok = unpack_one_srt_table<vulkend::csf::v12::Resource, vulkend::csf::v12::Buffer, vulkend::csf::v12::Attribute>(
-                mem, as_nr, t, res_words, strict_emu, &tbl, &pending_attrs);
+                mem, as_nr, t, res_words, strict_emu, table_cache, &tbl, &pending_attrs);
             break;
         case 13:
             ok = unpack_one_srt_table<vulkend::csf::v13::Resource, vulkend::csf::v13::Buffer, vulkend::csf::v13::Attribute>(
-                mem, as_nr, t, res_words, strict_emu, &tbl, &pending_attrs);
+                mem, as_nr, t, res_words, strict_emu, table_cache, &tbl, &pending_attrs);
             break;
         case 14:
             ok = unpack_one_srt_table<vulkend::csf::v14::Resource, vulkend::csf::v14::Buffer, vulkend::csf::v14::Attribute>(
-                mem, as_nr, t, res_words, strict_emu, &tbl, &pending_attrs);
+                mem, as_nr, t, res_words, strict_emu, table_cache, &tbl, &pending_attrs);
             break;
         case 11:
         default:
             ok = unpack_one_srt_table<vulkend::csf::v11::Resource, vulkend::csf::v11::Buffer, vulkend::csf::v11::Attribute>(
-                mem, as_nr, t, res_words, strict_emu, &tbl, &pending_attrs);
+                mem, as_nr, t, res_words, strict_emu, table_cache, &tbl, &pending_attrs);
             break;
         }
         if (!ok) return false;

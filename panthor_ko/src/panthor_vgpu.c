@@ -102,6 +102,7 @@ struct vgpu_as_state {
 	uint64_t faultaddress;
 	uint64_t synced_transtab;
 	bool synced_mapped;
+	uint64_t tlb_gen;
 };
 
 struct vgpu_cs_ring {
@@ -233,38 +234,16 @@ static void raise_irq_unlocked(struct panthor_vgpu *vgpu,
 }
 
 
-#define VGPU_CSF_TLB_ENTRIES 64U
-struct vgpu_csf_tlb_entry {
-	uint64_t page_va;
-	uint8_t *host_page;
-	uint64_t valid;
-};
-
 struct vgpu_csf_ctx {
 	struct panthor_vgpu *vgpu;
 	uint32_t as_nr;
 	uint32_t db_id;
-	struct vgpu_csf_tlb_entry tlb[VGPU_CSF_TLB_ENTRIES];
 };
 
 static void *vgpu_csf_translate_va_cb(uint64_t gpu_va, size_t len, void *user_data)
 {
+	(void)len;
 	struct vgpu_csf_ctx *c = (struct vgpu_csf_ctx *)user_data;
-	const uint64_t page_va = gpu_va & ~0xFFFULL;
-	const uint64_t page_off = gpu_va & 0xFFFULL;
-	if (len <= 4096U && page_off + len <= 4096U) {
-		const uint32_t slot = (uint32_t)((page_va >> 12) & (VGPU_CSF_TLB_ENTRIES - 1U));
-		struct vgpu_csf_tlb_entry *e = &c->tlb[slot];
-		if (e->valid && e->page_va == page_va)
-			return e->host_page + page_off;
-		struct panthor_lpae_walk_result w;
-		if (!panthor_vgpu_translate_as(c->vgpu, c->as_nr, page_va, &w))
-			return NULL;
-		e->page_va = page_va;
-		e->host_page = (uint8_t *)w.host_va;
-		e->valid = 1U;
-		return e->host_page + page_off;
-	}
 	struct panthor_lpae_walk_result w;
 	if (!panthor_vgpu_translate_as(c->vgpu, c->as_nr, gpu_va, &w))
 		return NULL;
@@ -352,7 +331,7 @@ static bool vgpu_as0_read32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va,
 static bool vgpu_as0_read64_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint64_t *out)
 {
 	struct panthor_lpae_walk_result w;
-	if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[0].transtab, (uint64_t)mcu_va, &w))
+	if (!panthor_vgpu_translate_as(vgpu, 0, (uint64_t)mcu_va, &w))
 		return false;
 	*out = *(volatile uint64_t *)w.host_va;
 	return true;
@@ -367,8 +346,8 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 		uint32_t csg_in  = base + 0x2000U + g * 0x200U;
 		uint32_t csg_out = csg_in + 0x100U;
 		struct panthor_lpae_walk_result w_in, w_out;
-		if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[0].transtab, csg_in, &w_in) ||
-		    !panthor_vgpu_walk_lpae_48bit(vgpu->as[0].transtab, csg_out, &w_out))
+		if (!panthor_vgpu_translate_as(vgpu, 0, csg_in, &w_in) ||
+		    !panthor_vgpu_translate_as(vgpu, 0, csg_out, &w_out))
 			continue;
 		volatile uint32_t *csg_in_p  = (volatile uint32_t *)w_in.host_va;
 		volatile uint32_t *csg_out_p = (volatile uint32_t *)w_out.host_va;
@@ -391,7 +370,9 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 			const char *df = getenv("PANTHOR_DEFER_CSG_FLUSH");
 			const bool demand_on = (dd && dd[0] == '1');
 			const bool async_on = !(as && as[0] == '0');
-			const bool defer_on = !(df && df[0] == '0');
+			/* v145: Default OFF — deferring CSG flush until syncobj_wait destroys CPU-GPU
+			 * pipelining on RADV Renoir (+300 us/fr VK, +200 us/fr DX11). Opt-in via =1. */
+			const bool defer_on = (df && df[0] == '1');
 			s_defer_csg_flush = (demand_on && async_on && defer_on) ? 1 : 0;
 		}
 		const bool coalesce_csg_flush = (s_coalesce_csg_flush != 0);
@@ -404,7 +385,7 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 			for (uint32_t s = 0; s < 8U; s++) {
 				uint32_t cs_in = base + 0x3000U + (g * 8U + s) * 0x200U;
 				struct panthor_lpae_walk_result w_cs;
-				if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[0].transtab, cs_in, &w_cs))
+				if (!panthor_vgpu_translate_as(vgpu, 0, cs_in, &w_cs))
 					continue;
 				volatile uint32_t *cs_in_p = (volatile uint32_t *)w_cs.host_va;
 				uint32_t cs_req = cs_in_p[0];
@@ -456,8 +437,11 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				csffw_emu_set_page_lookup(emu, vgpu_csf_lookup_page_cb, &ctx);
 				csffw_emu_set_mmu_fault_injector(emu, vgpu_csf_inject_mmu_fault_cb, &ctx);
 				csffw_emu_set_gpu_run_hook(emu, vgpu_csf_gpu_run_hook, &ctx);
+				static int s_csf_trace_env = -1;
+				if (s_csf_trace_env < 0)
+					s_csf_trace_env = (getenv("PANTHOR_EMU_CSF_TRACE") != NULL) ? 1 : 0;
 				emu->trace_enabled = (mali_emu_log_get_level() >= MALI_EMU_LOG_VERBOSE ||
-						      getenv("PANTHOR_EMU_CSF_TRACE") != NULL);
+						      s_csf_trace_env != 0);
 				emu->dump_group_id = g;
 				emu->dump_slot_id = s;
 				emu->as_nr = as_nr;
@@ -986,7 +970,7 @@ static uint32_t vgpu_mmio_read32(void *ctx, uint32_t reg)
 static bool vgpu_as0_write32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint32_t val)
 {
 	struct panthor_lpae_walk_result w;
-	if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[0].transtab, (uint64_t)mcu_va, &w))
+	if (!panthor_vgpu_translate_as(vgpu, 0, (uint64_t)mcu_va, &w))
 		return false;
 	*(volatile uint32_t *)w.host_va = val;
 	return true;
@@ -995,7 +979,7 @@ static bool vgpu_as0_write32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va
 static bool vgpu_as0_read32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint32_t *out)
 {
 	struct panthor_lpae_walk_result w;
-	if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[0].transtab, (uint64_t)mcu_va, &w))
+	if (!panthor_vgpu_translate_as(vgpu, 0, (uint64_t)mcu_va, &w))
 		return false;
 	*out = *(volatile uint32_t *)w.host_va;
 	return true;
@@ -1117,9 +1101,11 @@ static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 			switch (off) {
 			case 0x00:
 				vgpu->as[as].transtab = (vgpu->as[as].transtab & 0xFFFFFFFF00000000ULL) | val;
+				__atomic_fetch_add(&vgpu->as[as].tlb_gen, 1ULL, __ATOMIC_RELEASE);
 				break;
 			case 0x04:
 				vgpu->as[as].transtab = (vgpu->as[as].transtab & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
+				__atomic_fetch_add(&vgpu->as[as].tlb_gen, 1ULL, __ATOMIC_RELEASE);
 				break;
 			case 0x08:
 				vgpu->as[as].memattr = (vgpu->as[as].memattr & 0xFFFFFFFF00000000ULL) | val;
@@ -1135,12 +1121,15 @@ static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 				break;
 			case 0x30:
 				vgpu->as[as].transcfg = (vgpu->as[as].transcfg & 0xFFFFFFFF00000000ULL) | val;
+				__atomic_fetch_add(&vgpu->as[as].tlb_gen, 1ULL, __ATOMIC_RELEASE);
 				break;
 			case 0x34:
 				vgpu->as[as].transcfg = (vgpu->as[as].transcfg & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
+				__atomic_fetch_add(&vgpu->as[as].tlb_gen, 1ULL, __ATOMIC_RELEASE);
 				break;
 			case 0x18: /* AS_COMMAND */ {
 				vgpu->as[as].status = 0; /* Synchronous completion */
+				__atomic_fetch_add(&vgpu->as[as].tlb_gen, 1ULL, __ATOMIC_RELEASE);
 				bool need_unmap_all = false;
 				bool need_replay = false;
 				uint64_t replay_pgd = 0ULL;
@@ -1244,6 +1233,8 @@ static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 		break;
 	case REG_GPU_CMD:
 		if (val == GPU_CMD_SOFT_RESET || val == GPU_CMD_HARD_RESET) {
+			for (uint32_t _a = 0; _a < PANTHOR_VGPU_MAX_AS; _a++)
+				__atomic_fetch_add(&vgpu->as[_a].tlb_gen, 1ULL, __ATOMIC_RELEASE);
 			vgpu->stats.soft_resets++;
 			vgpu->latest_flush_id++;
 			emit_equiv(vgpu, MALI_EQ_HW_RESET, 0, val, 0, 0, 0);
@@ -1307,6 +1298,8 @@ struct panthor_vgpu *panthor_vgpu_create(enum panthor_hw_profile profile,
 	vgpu->profile = profile;
 	vgpu->equiv = equiv;
 	vgpu->latest_flush_id = 1;
+	for (uint32_t _a = 0; _a < PANTHOR_VGPU_MAX_AS; _a++)
+		vgpu->as[_a].tlb_gen = 1ULL;
 	const uint8_t csf_max_regs =
 		(profile == PANTHOR_PROFILE_G720_V12 || profile == PANTHOR_PROFILE_G725_V13)
 			? CSFFW_MAX_REGS_MAX : CSFFW_MAX_REGS_DEFAULT;
@@ -1483,16 +1476,64 @@ bool panthor_vgpu_walk_lpae_48bit(uint64_t pgd_gpa, uint64_t iova,
 	return false;
 }
 
+/* v145 P4.5a: Lock-free persistent per-thread software TLB for panthor_vgpu_translate_as().
+ * Keyed by (vgpu, as_nr, tlb_gen, page_va); invalidated in O(1) whenever AS_COMMAND,
+ * AS_TRANSTAB, AS_TRANSCFG, or GPU soft/hard reset bumps vgpu->as[as_nr].tlb_gen.
+ * Only positive (valid) translations are cached, so new mappings never suffer stale misses. */
+#define PANTHOR_SW_TLB_ENTRIES 256U
+struct panthor_sw_tlb_entry {
+	const struct panthor_vgpu *vgpu;
+	uint64_t tlb_gen;
+	uint64_t page_va;
+	uint64_t gpa_page;
+	uint8_t *host_page;
+	uint64_t raw_pte;
+	uint32_t as_nr;
+	uint32_t page_size;
+	int level;
+};
+static _Thread_local struct panthor_sw_tlb_entry g_sw_tlb[PANTHOR_SW_TLB_ENTRIES];
+
 bool panthor_vgpu_translate_as(const struct panthor_vgpu *vgpu, uint32_t as_nr,
 			       uint64_t gpu_va,
 			       struct panthor_lpae_walk_result *out)
 {
-	if (!vgpu || as_nr >= PANTHOR_VGPU_MAX_AS)
+	if (!vgpu || as_nr >= PANTHOR_VGPU_MAX_AS || !out)
 		return false;
 	/* Reject unmapped address space (AS_TRANSCFG_ADRMODE_UNMAPPED == 1, Audit S-16). */
 	if ((vgpu->as[as_nr].transcfg & 0xFULL) == 1ULL)
 		return false;
-	return panthor_vgpu_walk_lpae_48bit(vgpu->as[as_nr].transtab, gpu_va, out);
+	const uint64_t gen = __atomic_load_n(&vgpu->as[as_nr].tlb_gen, __ATOMIC_ACQUIRE);
+	const uint64_t page_va = gpu_va & ~0xFFFULL;
+	const uint64_t page_off = gpu_va & 0xFFFULL;
+	const uint32_t slot = (uint32_t)(((page_va >> 12) ^ ((uint64_t)as_nr * 37ULL)) & (PANTHOR_SW_TLB_ENTRIES - 1U));
+	struct panthor_sw_tlb_entry *e = &g_sw_tlb[slot];
+	if (e->tlb_gen == gen && gen != 0ULL && e->vgpu == vgpu &&
+	    e->as_nr == as_nr && e->page_va == page_va) {
+		out->valid = true;
+		out->level = e->level;
+		out->gpa = e->gpa_page + page_off;
+		out->host_va = e->host_page + page_off;
+		out->raw_pte = e->raw_pte;
+		out->page_size = e->page_size;
+		__atomic_fetch_add(&((struct panthor_vgpu *)vgpu)->stats.tlb_hits, 1ULL, __ATOMIC_RELAXED);
+		return true;
+	}
+	__atomic_fetch_add(&((struct panthor_vgpu *)vgpu)->stats.tlb_misses, 1ULL, __ATOMIC_RELAXED);
+	if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[as_nr].transtab, gpu_va, out))
+		return false;
+	if (gen != 0ULL && out->valid && out->host_va != NULL) {
+		e->vgpu = vgpu;
+		e->tlb_gen = gen;
+		e->page_va = page_va;
+		e->gpa_page = out->gpa - page_off;
+		e->host_page = (uint8_t *)out->host_va - page_off;
+		e->raw_pte = out->raw_pte;
+		e->as_nr = as_nr;
+		e->page_size = out->page_size;
+		e->level = out->level;
+	}
+	return true;
 }
 
 /* Canonical JSONL equivalence recorder */

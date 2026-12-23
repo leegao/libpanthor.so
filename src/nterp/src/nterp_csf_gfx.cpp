@@ -3414,128 +3414,218 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
         }
 
-        /* Scan fragment shader to verify every resource it uses can be staged cleanly. */
-        uint32_t frag_var_mask = 0u;
-        uint32_t frag_var_f16_mask = 0u;
+        /* v144 P4.4a: Memoized Valhall shader instruction scanner (eliminates per-draw
+         * nterp_decode() + strncmp() loops on unchanged compiled shaders). */
+        auto hash_shader_bytes = [](const std::vector<uint8_t> &code) -> uint64_t {
+            uint64_t h = 14695981039346656037ULL ^ code.size();
+            const size_t n8 = code.size() / 8u;
+            for (size_t k = 0; k < n8; ++k) {
+                uint64_t w = 0;
+                std::memcpy(&w, code.data() + k * 8u, 8u);
+                h ^= w;
+                h *= 1099511628211ULL;
+            }
+            for (size_t k = n8 * 8u; k < code.size(); ++k) {
+                h ^= code[k];
+                h *= 1099511628211ULL;
+            }
+            return h;
+        };
+        struct FragTexSite {
+            bool is_var_tex = false;
+            bool is_fetch = false;
+            uint32_t tdim = 0u;
+            bool tarr = false;
+            bool twide = false;
+            bool has_s0 = false;
+            uint8_t s0 = 0u;
+            uint8_t fau_page = 0u;
+        };
+        struct CachedFragScan {
+            std::vector<uint8_t> code;
+            const char *reject_why = nullptr;
+            uint64_t reject_a = 0;
+            uint64_t reject_b = 0;
+            bool reject_uses_draw_idx = false;
+            bool needs_frag_bda = false;
+            const char *needs_frag_bda_nm = nullptr;
+            bool needs_frag_srt = false;
+            const char *needs_frag_srt_nm = nullptr;
+            bool sets_bda_tex = false;
+            uint32_t var_mask = 0u;
+            uint32_t var_f16_mask = 0u;
+            std::vector<FragTexSite> tex_sites;
+        };
+        static thread_local std::unordered_map<uint64_t, CachedFragScan> s_frag_scan_cache;
+        const uint64_t frag_code_hash = hash_shader_bytes(d.frag_code);
+        const CachedFragScan *fscan = nullptr;
+        if (auto it = s_frag_scan_cache.find(frag_code_hash);
+            it != s_frag_scan_cache.end() && it->second.code == d.frag_code) {
+            fscan = &it->second;
+        } else {
+            if (s_frag_scan_cache.size() >= 512u) s_frag_scan_cache.clear();
+            CachedFragScan cs{};
+            cs.code = d.frag_code;
+            for (size_t off = 0; off + 8u <= d.frag_code.size(); off += 8u) {
+                uint64_t raw = 0;
+                std::memcpy(&raw, d.frag_code.data() + off, 8u);
+                NterpInsn insn{};
+                if (nterp_decode(raw, 11u, &insn) != NTERP_FAULT_NONE) {
+                    cs.reject_why = "frag_decode";
+                    cs.reject_a = off;
+                    break;
+                }
+                const char *nm = kNterpOpMeta[insn.opcode].name;
+                if (!nm) {
+                    cs.reject_why = "frag_unknown";
+                    cs.reject_a = off;
+                    break;
+                }
+                if (std::strncmp(nm, "ST_PKA", 6) == 0 ||
+                    std::strncmp(nm, "LD_ATTR", 7) == 0 ||
+                    std::strncmp(nm, "LEA_ATTR", 8) == 0 ||
+                    std::strncmp(nm, "ST_TEX", 6) == 0 ||
+                    std::strncmp(nm, "TEX_GATHER", 10) == 0) {
+                    cs.reject_why = nm;
+                    cs.reject_uses_draw_idx = true;
+                    cs.reject_b = 2;
+                    break;
+                }
+                if (std::strncmp(nm, "STORE", 5) == 0 ||
+                    std::strncmp(nm, "ATOM", 4) == 0 ||
+                    std::strncmp(nm, "LOAD", 4) == 0) {
+                    if (!cs.needs_frag_bda) {
+                        cs.needs_frag_bda = true;
+                        cs.needs_frag_bda_nm = nm;
+                    }
+                }
+                if (std::strncmp(nm, "LD_TEX", 6) == 0 || std::strncmp(nm, "LEA_TEX", 7) == 0) {
+                    if (!cs.needs_frag_srt) {
+                        cs.needs_frag_srt = true;
+                        cs.needs_frag_srt_nm = nm;
+                    }
+                    cs.sets_bda_tex = true;
+                }
+                if (std::strncmp(nm, "LD_VAR_BUF_IMM", 14) == 0) {
+                    uint32_t boff = static_cast<uint32_t>((raw >> 8) & 0x7FFu);
+                    if ((boff & 7u) != 0u || boff >= 256u) {
+                        cs.reject_why = "var_boff";
+                        cs.reject_a = boff;
+                        break;
+                    }
+                    uint32_t loc = ((boff & 15u) != 0u) ? (16u + ((boff / 16u) & 15u)) : ((boff / 16u) & 15u);
+                    const uint32_t src_fmt = static_cast<uint32_t>((raw >> 24) & 3u);
+                    if (src_fmt == 1u || src_fmt == 3u) {
+                        cs.var_f16_mask |= (1u << loc);
+                    }
+                    cs.var_mask |= (1u << loc);
+                } else if (std::strncmp(nm, "LD_VAR_IMM", 10) == 0) {
+                    uint32_t loc = static_cast<uint32_t>((raw >> 16) & 0xFu);
+                    cs.var_mask |= (1u << loc);
+                } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 ||
+                           std::strncmp(nm, "VAR_TEX", 7) == 0 ||
+                           std::strncmp(nm, "TEX_FETCH", 9) == 0) {
+                    const bool is_var_tex = (std::strncmp(nm, "VAR_TEX", 7) == 0);
+                    if (is_var_tex) {
+                        const bool is_var_buf = (((raw >> 48) & 8u) == 0u);
+                        uint32_t loc = 0u;
+                        if (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u) {
+                            const uint32_t raw_off = static_cast<uint32_t>(insn.src[2] - 0xC0u);
+                            loc = is_var_buf ? (((raw_off & 15u) != 0u) ? (16u + ((raw_off / 16u) & 15u))
+                                                                        : ((raw_off / 16u) & 15u))
+                                             : (raw_off & 0xFu);
+                        }
+                        cs.var_mask |= (1u << loc);
+                    }
+                    FragTexSite ts{};
+                    ts.is_var_tex = is_var_tex;
+                    ts.is_fetch = (std::strncmp(nm, "TEX_FETCH", 9) == 0);
+                    ts.tdim = static_cast<uint32_t>((raw >> 28) & 3u);
+                    ts.tarr = ((raw >> 10) & 1u) != 0;
+                    ts.twide = ((raw >> 8) & 1u) != 0;
+                    ts.has_s0 = (insn.num_srcs >= 1u);
+                    ts.s0 = ts.has_s0 ? insn.src[0] : 0u;
+                    ts.fau_page = insn.fau_page;
+                    cs.tex_sites.push_back(ts);
+                }
+            }
+            auto [ins_it, _] = s_frag_scan_cache.insert_or_assign(frag_code_hash, std::move(cs));
+            fscan = &ins_it->second;
+        }
+        if (fscan->reject_why) {
+            return reject(fscan->reject_why, fscan->reject_uses_draw_idx ? i : fscan->reject_a, fscan->reject_b);
+        }
+        const bool frag_has_bda = (d.frag_srt_va != 0u || d.frag_fau_cnt >= 2u);
+        if (fscan->needs_frag_bda && !frag_has_bda) {
+            return reject(fscan->needs_frag_bda_nm, i, 2);
+        }
+        if (fscan->needs_frag_srt && d.frag_srt_va == 0u) {
+            return reject(fscan->needs_frag_srt_nm, i, 2);
+        }
+        uint32_t frag_var_mask = fscan->var_mask;
+        uint32_t frag_var_f16_mask = fscan->var_f16_mask;
         bool frag_uses_tex = false;
         bool frag_tex_is_fetch = false;
-        bool frag_use_bda_tex = false;
+        bool frag_use_bda_tex = fscan->sets_bda_tex;
         uint32_t frag_tex_dim = 1u;
         bool frag_tex_arr = false;
         uint32_t tex_tbl = 0u, tex_idx = 0u, smp_tbl = 0u, smp_idx = 0u;
-        for (size_t off = 0; off + 8u <= d.frag_code.size(); off += 8u) {
-            uint64_t raw = 0;
-            std::memcpy(&raw, d.frag_code.data() + off, 8u);
-            NterpInsn insn{};
-            if (nterp_decode(raw, 11u, &insn) != NTERP_FAULT_NONE) {
-                return reject("frag_decode", off);
-            }
-            const char *nm = kNterpOpMeta[insn.opcode].name;
-            if (!nm) return reject("frag_unknown", off);
-            /* BLEND sr_cnt==2 (packed 4xf16) is supported on all RT formats via VhGfxLower. */
-            const bool frag_has_bda = (d.frag_srt_va != 0u || d.frag_fau_cnt >= 2u);
-            if ((std::strncmp(nm, "STORE", 5) == 0 && !frag_has_bda) ||
-                (std::strncmp(nm, "ATOM", 4) == 0 && !frag_has_bda) ||
-                std::strncmp(nm, "ST_PKA", 6) == 0 ||
-                std::strncmp(nm, "LD_ATTR", 7) == 0 ||
-                std::strncmp(nm, "LEA_ATTR", 8) == 0 ||
-                ((std::strncmp(nm, "LD_TEX", 6) == 0 || std::strncmp(nm, "LEA_TEX", 7) == 0) &&
-                 d.frag_srt_va == 0u) ||
-                std::strncmp(nm, "ST_TEX", 6) == 0 ||
-                std::strncmp(nm, "TEX_GATHER", 10) == 0 ||
-                (std::strncmp(nm, "LOAD", 4) == 0 && !frag_has_bda)) {
-                return reject(nm, i, 2);
-            }
-            if (std::strncmp(nm, "LD_TEX", 6) == 0 || std::strncmp(nm, "LEA_TEX", 7) == 0) {
-                frag_use_bda_tex = true;
-            }
-            if (std::strncmp(nm, "LD_VAR_BUF_IMM", 14) == 0) {
-                uint32_t boff = static_cast<uint32_t>((raw >> 8) & 0x7FFu);
-                if ((boff & 7u) != 0u || boff >= 256u) {
-                    return reject("var_boff", boff);
-                }
-                uint32_t loc = ((boff & 15u) != 0u) ? (16u + ((boff / 16u) & 15u)) : ((boff / 16u) & 15u);
-                const uint32_t src_fmt = static_cast<uint32_t>((raw >> 24) & 3u);
-                if (src_fmt == 1u || src_fmt == 3u) {
-                    frag_var_f16_mask |= (1u << loc);
-                }
-                frag_var_mask |= (1u << loc);
-            } else if (std::strncmp(nm, "LD_VAR_IMM", 10) == 0) {
-                uint32_t loc = static_cast<uint32_t>((raw >> 16) & 0xFu);
-                frag_var_mask |= (1u << loc);
-            } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 || std::strncmp(nm, "VAR_TEX", 7) == 0 || std::strncmp(nm, "TEX_FETCH", 9) == 0) {
-                const bool is_var_tex = (std::strncmp(nm, "VAR_TEX", 7) == 0);
-                if (is_var_tex) {
-                    const bool is_var_buf = (((raw >> 48) & 8u) == 0u);
-                    uint32_t loc = 0u;
-                    if (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u) {
-                        const uint32_t raw_off = static_cast<uint32_t>(insn.src[2] - 0xC0u);
-                        loc = is_var_buf ? (((raw_off & 15u) != 0u) ? (16u + ((raw_off / 16u) & 15u))
-                                                                    : ((raw_off / 16u) & 15u))
-                                         : (raw_off & 0xFu);
-                    }
-                    frag_var_mask |= (1u << loc);
-                }
-                const uint32_t tdim = static_cast<uint32_t>((raw >> 28) & 3u);
-                const bool tarr = ((raw >> 10) & 1u) != 0;
-                const bool twide = ((raw >> 8) & 1u) != 0;
-                uint64_t handle = 0ULL;
-                bool gpr_handle = false;
-                if (insn.num_srcs >= 1u) {
-                    uint8_t s0 = insn.src[0];
-                    if (s0 >= 0x80u && s0 < 0xC0u) {
-                        uint32_t widx = static_cast<uint32_t>(insn.fau_page) * 64u + static_cast<uint32_t>(s0 - 0x80u);
-                        if (widx < 256u) {
-                            handle = d.frag_fau[widx];
-                            if (twide && (widx + 1u) < 256u) {
-                                handle |= (static_cast<uint64_t>(d.frag_fau[widx + 1u]) << 32);
-                            }
-                        }
-                    } else if (s0 < 0x80u) {
-                        gpr_handle = true;
-                        if (!is_var_tex && d.frag_srt_va != 0u) {
-                            frag_use_bda_tex = true;
-                        } else {
-                            return reject("tex_gpr_handle", s0);
+        for (const auto &ts : fscan->tex_sites) {
+            uint64_t handle = 0ULL;
+            bool gpr_handle = false;
+            if (ts.has_s0) {
+                if (ts.s0 >= 0x80u && ts.s0 < 0xC0u) {
+                    uint32_t widx = static_cast<uint32_t>(ts.fau_page) * 64u + static_cast<uint32_t>(ts.s0 - 0x80u);
+                    if (widx < 256u) {
+                        handle = d.frag_fau[widx];
+                        if (ts.twide && (widx + 1u) < 256u) {
+                            handle |= (static_cast<uint64_t>(d.frag_fau[widx + 1u]) << 32);
                         }
                     }
+                } else if (ts.s0 < 0x80u) {
+                    gpr_handle = true;
+                    if (!ts.is_var_tex && d.frag_srt_va != 0u) {
+                        frag_use_bda_tex = true;
+                    } else {
+                        return reject("tex_gpr_handle", ts.s0);
+                    }
                 }
-                uint32_t cur_tex_tbl = 0u, cur_tex_idx = 0u, cur_smp_tbl = 0u, cur_smp_idx = 0u;
-                if (twide) {
-                    uint32_t hi = static_cast<uint32_t>(handle >> 32);
-                    uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
-                    cur_tex_tbl = (hi >> 24) & 0x3Fu;
-                    cur_tex_idx = hi & 0xFFFFFFu;
-                    cur_smp_tbl = (lo >> 24) & 0x3Fu;
-                    cur_smp_idx = lo & 0xFFFFFFu;
-                } else {
-                    uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
-                    cur_tex_tbl = (lo >> 27) & 0x1Fu;
-                    cur_tex_idx = (lo >> 16) & 0x7FFu;
-                    cur_smp_tbl = (lo >> 11) & 0x1Fu;
-                    cur_smp_idx = lo & 0x7FFu;
-                }
-                if (!frag_uses_tex) {
-                    frag_uses_tex = true;
-                    frag_tex_is_fetch = (std::strncmp(nm, "TEX_FETCH", 9) == 0);
-                    frag_tex_dim = tdim;
-                    frag_tex_arr = tarr;
-                    tex_tbl = cur_tex_tbl;
-                    tex_idx = cur_tex_idx;
-                    smp_tbl = cur_smp_tbl;
-                    smp_idx = cur_smp_idx;
-                } else if (!frag_use_bda_tex) {
-                    const bool same_binding =
-                        !gpr_handle &&
-                        cur_tex_tbl == tex_tbl && cur_tex_idx == tex_idx &&
-                        cur_smp_tbl == smp_tbl && cur_smp_idx == smp_idx &&
-                        tdim == frag_tex_dim && tarr == frag_tex_arr;
-                    if (!same_binding) {
-                        if (!is_var_tex && d.frag_srt_va != 0u) {
-                            frag_use_bda_tex = true;
-                        } else {
-                            return reject("multi_tex", i);
-                        }
+            }
+            uint32_t cur_tex_tbl = 0u, cur_tex_idx = 0u, cur_smp_tbl = 0u, cur_smp_idx = 0u;
+            if (ts.twide) {
+                uint32_t hi = static_cast<uint32_t>(handle >> 32);
+                uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
+                cur_tex_tbl = (hi >> 24) & 0x3Fu;
+                cur_tex_idx = hi & 0xFFFFFFu;
+                cur_smp_tbl = (lo >> 24) & 0x3Fu;
+                cur_smp_idx = lo & 0xFFFFFFu;
+            } else {
+                uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
+                cur_tex_tbl = (lo >> 27) & 0x1Fu;
+                cur_tex_idx = (lo >> 16) & 0x7FFu;
+                cur_smp_tbl = (lo >> 11) & 0x1Fu;
+                cur_smp_idx = lo & 0x7FFu;
+            }
+            if (!frag_uses_tex) {
+                frag_uses_tex = true;
+                frag_tex_is_fetch = ts.is_fetch;
+                frag_tex_dim = ts.tdim;
+                frag_tex_arr = ts.tarr;
+                tex_tbl = cur_tex_tbl;
+                tex_idx = cur_tex_idx;
+                smp_tbl = cur_smp_tbl;
+                smp_idx = cur_smp_idx;
+            } else if (!frag_use_bda_tex) {
+                const bool same_binding =
+                    !gpr_handle &&
+                    cur_tex_tbl == tex_tbl && cur_tex_idx == tex_idx &&
+                    cur_smp_tbl == smp_tbl && cur_smp_idx == smp_idx &&
+                    ts.tdim == frag_tex_dim && ts.tarr == frag_tex_arr;
+                if (!same_binding) {
+                    if (!ts.is_var_tex && d.frag_srt_va != 0u) {
+                        frag_use_bda_tex = true;
+                    } else {
+                        return reject("multi_tex", i);
                     }
                 }
             }
@@ -3565,93 +3655,146 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         bool pos_saw_st_cvt = false;
         bool pos_saw_idvs_out = false;
         bool vs_uses_attr = false;
+        static const bool s_native_gpu_idvs_env_disabled = []() {
+            const char *ngi = std::getenv("PANTHOR_NATIVE_GPU_IDVS");
+            return ngi != nullptr && ngi[0] == '0';
+        }();
         bool native_gpu_idvs_ok = !d.is_fullscreen && !d.is_idvs2;
         const char *native_reject_why = "ok";
-        if (const char *ngi = std::getenv("PANTHOR_NATIVE_GPU_IDVS")) {
-            if (ngi[0] == '0') {
-                native_gpu_idvs_ok = false;
-                native_reject_why = "env_disabled";
-            }
+        if (s_native_gpu_idvs_env_disabled) {
+            native_gpu_idvs_ok = false;
+            native_reject_why = "env_disabled";
         }
         bool vs_uses_lea_buf = false;
         bool vs_use_bda_tex = false;
+        struct CachedIdvsScan {
+            std::vector<uint8_t> code;
+            bool is_pos = false;
+            bool decode_ok = false;
+            bool saw_st_cvt = false;
+            bool saw_idvs_out = false;
+            bool uses_lea_buf = false;
+            bool uses_attr = false;
+            bool breaks_canonical = false;
+            bool has_tex_single_or_fetch = false;
+            const char *tex_single_or_fetch_nm = nullptr;
+            bool hard_native_reject = false;
+            const char *hard_reject_why = nullptr;
+        };
+        static thread_local std::unordered_map<uint64_t, CachedIdvsScan> s_idvs_scan_cache;
         auto scan_idvs_stage = [&](const std::vector<uint8_t> &code, bool is_pos) -> bool {
-            uint64_t idvs_out_addr_regs = 0ULL;
-            for (size_t off = 0; off + 8u <= code.size(); off += 8u) {
-                uint64_t raw = 0;
-                std::memcpy(&raw, code.data() + off, 8u);
-                NterpInsn insn{};
-                if (nterp_decode(raw, 11u, &insn) != NTERP_FAULT_NONE) {
-                    return false;
-                }
-                const char *nm = kNterpOpMeta[insn.opcode].name;
-                if (!nm) return false;
-                if (is_pos && std::strcmp(nm, "ST_CVT") == 0) pos_saw_st_cvt = true;
-                if (std::strncmp(nm, "LEA_BUF", 7) == 0) {
-                    if (is_pos) pos_is_canonical = false;
-                    vs_uses_lea_buf = true;
-                    uint32_t tbl = static_cast<uint32_t>((raw >> 8) & 0xFu);
-                    if ((tbl & 12u) == 12u) tbl |= 60u;
-                    const uint32_t idx = static_cast<uint32_t>((raw >> 12) & 0xFu);
-                    const uint8_t dst = (insn.dst < 64u) ? insn.dst
-                                                         : static_cast<uint8_t>((raw >> 40) & 0x3Fu);
-                    if (dst < 64u) {
-                        if ((tbl == 61u && idx <= 1u) || tbl == 60u) {
-                            idvs_out_addr_regs |= (1ULL << dst);
+            const uint64_t ckey = hash_shader_bytes(code) ^ (is_pos ? 0x504F5331ULL : 0x56415231ULL);
+            const CachedIdvsScan *iscan = nullptr;
+            if (auto it = s_idvs_scan_cache.find(ckey);
+                it != s_idvs_scan_cache.end() && it->second.is_pos == is_pos && it->second.code == code) {
+                iscan = &it->second;
+            } else {
+                if (s_idvs_scan_cache.size() >= 512u) s_idvs_scan_cache.clear();
+                CachedIdvsScan cs{};
+                cs.code = code;
+                cs.is_pos = is_pos;
+                cs.decode_ok = true;
+                uint64_t idvs_out_addr_regs = 0ULL;
+                for (size_t off = 0; off + 8u <= code.size(); off += 8u) {
+                    uint64_t raw = 0;
+                    std::memcpy(&raw, code.data() + off, 8u);
+                    NterpInsn insn{};
+                    if (nterp_decode(raw, 11u, &insn) != NTERP_FAULT_NONE) {
+                        cs.decode_ok = false;
+                        break;
+                    }
+                    const char *nm = kNterpOpMeta[insn.opcode].name;
+                    if (!nm) {
+                        cs.decode_ok = false;
+                        break;
+                    }
+                    if (is_pos && std::strcmp(nm, "ST_CVT") == 0) cs.saw_st_cvt = true;
+                    if (std::strncmp(nm, "LEA_BUF", 7) == 0) {
+                        if (is_pos) cs.breaks_canonical = true;
+                        cs.uses_lea_buf = true;
+                        uint32_t tbl = static_cast<uint32_t>((raw >> 8) & 0xFu);
+                        if ((tbl & 12u) == 12u) tbl |= 60u;
+                        const uint32_t idx = static_cast<uint32_t>((raw >> 12) & 0xFu);
+                        const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                             : static_cast<uint8_t>((raw >> 40) & 0x3Fu);
+                        if (dst < 64u) {
+                            if ((tbl == 61u && idx <= 1u) || tbl == 60u) {
+                                idvs_out_addr_regs |= (1ULL << dst);
+                            } else {
+                                idvs_out_addr_regs &= ~(1ULL << dst);
+                            }
+                        }
+                    }
+                    if (std::strncmp(nm, "LD_ATTR", 7) == 0 ||
+                        std::strncmp(nm, "LEA_ATTR", 8) == 0) {
+                        if (is_pos) cs.breaks_canonical = true;
+                        cs.uses_attr = true;
+                    }
+                    if (is_pos && (std::strncmp(nm, "LOAD", 4) == 0 ||
+                                   std::strncmp(nm, "STORE", 5) == 0 ||
+                                   std::strncmp(nm, "ATOM", 4) == 0)) {
+                        cs.breaks_canonical = true;
+                    }
+                    if (std::strncmp(nm, "STORE", 5) == 0) {
+                        const bool has_s0 = (insn.num_srcs >= 1u && insn.src[0] < 0x80u);
+                        const uint8_t addr_r = has_s0 ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0xFFu;
+                        if (addr_r < 64u && ((idvs_out_addr_regs >> addr_r) & 1ULL) != 0ULL) {
+                            if (is_pos) cs.saw_idvs_out = true;
                         } else {
-                            idvs_out_addr_regs &= ~(1ULL << dst);
+                            if (!cs.hard_native_reject) {
+                                cs.hard_native_reject = true;
+                                cs.hard_reject_why = "STORE_non_idvs";
+                            }
+                        }
+                    } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 ||
+                               std::strncmp(nm, "TEX_FETCH", 9) == 0) {
+                        if (!cs.has_tex_single_or_fetch) {
+                            cs.has_tex_single_or_fetch = true;
+                            cs.tex_single_or_fetch_nm = nm;
+                        }
+                    } else if (std::strncmp(nm, "ATOM", 4) == 0 ||
+                               std::strncmp(nm, "TEX", 3) == 0 ||
+                               std::strncmp(nm, "LD_TILE", 7) == 0 ||
+                               std::strncmp(nm, "BLEND", 5) == 0) {
+                        if (!cs.hard_native_reject) {
+                            cs.hard_native_reject = true;
+                            cs.hard_reject_why = nm;
+                        }
+                    }
+                    if (insn.dst < 64u) {
+                        uint8_t nregs = 1u;
+                        if (std::strncmp(nm, "LD_", 3) == 0 || std::strncmp(nm, "LOAD", 4) == 0) {
+                            nregs = 4u;
+                        } else if (std::strncmp(nm, "LEA_", 4) == 0) {
+                            nregs = 2u;
+                        }
+                        const bool is_lea_buf = (std::strncmp(nm, "LEA_BUF", 7) == 0);
+                        for (uint8_t r = 0u; r < nregs && static_cast<uint32_t>(insn.dst) + r < 64u; ++r) {
+                            const uint8_t gr = static_cast<uint8_t>(insn.dst + r);
+                            if (!is_lea_buf) idvs_out_addr_regs &= ~(1ULL << gr);
                         }
                     }
                 }
-                if (std::strncmp(nm, "LD_ATTR", 7) == 0 ||
-                    std::strncmp(nm, "LEA_ATTR", 8) == 0) {
+                auto [ins_it, _] = s_idvs_scan_cache.insert_or_assign(ckey, std::move(cs));
+                iscan = &ins_it->second;
+            }
+            if (!iscan->decode_ok) return false;
+            if (iscan->saw_st_cvt) pos_saw_st_cvt = true;
+            if (iscan->saw_idvs_out) pos_saw_idvs_out = true;
+            if (iscan->uses_lea_buf) vs_uses_lea_buf = true;
+            if (iscan->uses_attr) vs_uses_attr = true;
+            if (iscan->breaks_canonical) pos_is_canonical = false;
+            if (iscan->hard_native_reject) {
+                if (native_gpu_idvs_ok) native_reject_why = iscan->hard_reject_why;
+                native_gpu_idvs_ok = false;
+            }
+            if (iscan->has_tex_single_or_fetch) {
+                if (d.pos_srt_va != 0u || d.vary_srt_va != 0u) {
+                    vs_use_bda_tex = true;
                     if (is_pos) pos_is_canonical = false;
-                    vs_uses_attr = true;
-                }
-                if (is_pos && (std::strncmp(nm, "LOAD", 4) == 0 ||
-                               std::strncmp(nm, "STORE", 5) == 0 ||
-                               std::strncmp(nm, "ATOM", 4) == 0)) {
-                    pos_is_canonical = false;
-                }
-                if (std::strncmp(nm, "STORE", 5) == 0) {
-                    const bool has_s0 = (insn.num_srcs >= 1u && insn.src[0] < 0x80u);
-                    const uint8_t addr_r = has_s0 ? static_cast<uint8_t>(insn.src[0] & 0x3Fu) : 0xFFu;
-                    if (addr_r < 64u && ((idvs_out_addr_regs >> addr_r) & 1ULL) != 0ULL) {
-                        if (is_pos) pos_saw_idvs_out = true;
-                    } else {
-                        if (native_gpu_idvs_ok) native_reject_why = "STORE_non_idvs";
-                        native_gpu_idvs_ok = false;
-                    }
-                } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 ||
-                           std::strncmp(nm, "TEX_FETCH", 9) == 0) {
-                    if (d.pos_srt_va != 0u || d.vary_srt_va != 0u) {
-                        vs_use_bda_tex = true;
-                        if (is_pos) pos_is_canonical = false;
-                    } else {
-                        if (native_gpu_idvs_ok) native_reject_why = nm;
-                        native_gpu_idvs_ok = false;
-                    }
-                } else if (std::strncmp(nm, "ATOM", 4) == 0 ||
-                           std::strncmp(nm, "TEX", 3) == 0 ||
-                           std::strncmp(nm, "LD_TILE", 7) == 0 ||
-                           std::strncmp(nm, "BLEND", 5) == 0) {
-                    if (native_gpu_idvs_ok) native_reject_why = nm;
+                } else {
+                    if (native_gpu_idvs_ok) native_reject_why = iscan->tex_single_or_fetch_nm;
                     native_gpu_idvs_ok = false;
-                }
-                /* Track registers written by this instruction for live-in r62 detection
-                 * and clear stale idvs_out_addr_regs bits on overwrite. */
-                if (insn.dst < 64u) {
-                    uint8_t nregs = 1u;
-                    if (std::strncmp(nm, "LD_", 3) == 0 || std::strncmp(nm, "LOAD", 4) == 0) {
-                        nregs = 4u;
-                    } else if (std::strncmp(nm, "LEA_", 4) == 0) {
-                        nregs = 2u;
-                    }
-                    const bool is_lea_buf = (std::strncmp(nm, "LEA_BUF", 7) == 0);
-                    for (uint8_t r = 0u; r < nregs && static_cast<uint32_t>(insn.dst) + r < 64u; ++r) {
-                        const uint8_t gr = static_cast<uint8_t>(insn.dst + r);
-                        if (!is_lea_buf) idvs_out_addr_regs &= ~(1ULL << gr);
-                    }
                 }
             }
             return true;
@@ -3670,8 +3813,12 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             if (native_gpu_idvs_ok) native_reject_why = "no_pos_out";
             native_gpu_idvs_ok = false;
         }
-        if (const char *dbg = std::getenv("PANTHOR_EXEC_DEBUG"); dbg && std::atoi(dbg) >= 2 && !d.is_fullscreen) {
-            const int dbg_lvl = std::atoi(dbg);
+        static const int s_exec_debug_lvl = []() {
+            const char *dbg = std::getenv("PANTHOR_EXEC_DEBUG");
+            return dbg ? std::atoi(dbg) : 0;
+        }();
+        if (s_exec_debug_lvl >= 2 && !d.is_fullscreen) {
+            const int dbg_lvl = s_exec_debug_lvl;
             std::fprintf(stderr,
                          "[nterp_gfx] IDVS_ROUTE draw=%zu mode=%s canonical=%d native_ok=%d why=%s "
                          "verts=%u pos_srt=0x%llx(%u) vary_srt=0x%llx(%u) frag_srt=0x%llx(%u)\n",

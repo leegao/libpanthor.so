@@ -304,9 +304,12 @@ static bool is_allow_nterp_fallback_enabled() noexcept {
     if (explicit_val >= 0) {
         return explicit_val != 0;
     }
-    const char *env = std::getenv("PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK");
-    if (!env || !env[0]) return false;
-    return env[0] == '1' || env[0] == 'y' || env[0] == 'Y' || env[0] == 't' || env[0] == 'T';
+    static const bool s_env_fallback = []() {
+        const char *env = std::getenv("PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK");
+        if (!env || !env[0]) return false;
+        return env[0] == '1' || env[0] == 'y' || env[0] == 'Y' || env[0] == 't' || env[0] == 'T';
+    }();
+    return s_env_fallback;
 }
 
 std::atomic<uint64_t> g_csf_mmu_tlb_gen{1u};
@@ -537,11 +540,14 @@ static void try_register_phys_slab_on_dev(struct vulkend_device *dev) {
 }
 
 static bool is_vulkend_async_batch_env() {
-    const char *env = std::getenv("VULKEND_ASYNC_BATCH");
-    if (env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
-        return false;
-    }
-    return true;
+    static const bool enabled = []() {
+        const char *env = std::getenv("VULKEND_ASYNC_BATCH");
+        if (env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
 }
 
 struct RtSnapshotRegion {
@@ -631,8 +637,11 @@ static bool restore_rt_snapshot_regions(struct vulkend_mem *mem,
 }
 
 static bool is_vulkend_async_submit_thread_env() {
-    const char *env = std::getenv("VULKEND_ASYNC_SUBMIT_THREAD");
-    if (env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+    static const bool s_submit_thread_enabled = []() {
+        const char *env = std::getenv("VULKEND_ASYNC_SUBMIT_THREAD");
+        return !(env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0));
+    }();
+    if (!s_submit_thread_enabled) {
         return false;
     }
     return is_vulkend_async_batch_env() && !is_vulkend_lockstep_env();

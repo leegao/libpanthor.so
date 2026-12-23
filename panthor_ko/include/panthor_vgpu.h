@@ -50,6 +50,8 @@ struct panthor_vgpu_stats {
 	uint64_t csf_rings_executed;
 	uint64_t csf_sync_ops;
 	uint64_t shaders_executed;
+	uint64_t tlb_hits;
+	uint64_t tlb_misses;
 };
 
 struct panthor_vgpu *panthor_vgpu_create(enum panthor_hw_profile profile,

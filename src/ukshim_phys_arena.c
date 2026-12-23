@@ -32,6 +32,9 @@ static uint8_t *g_slab_base = NULL;
 static int g_slab_fd = -1;
 #define SLAB_BITMAP_WORDS (SLAB_ARENA_PAGES / 64)
 static uint64_t g_slab_bitmap[SLAB_BITMAP_WORDS];
+/* v145 P4.5b: Tracks pages ever allocated since arena creation; virgin pages
+ * from Linux memfd_create/MAP_ANONYMOUS are guaranteed zero and skip memset. */
+static uint64_t g_slab_ever_used[SLAB_BITMAP_WORDS];
 static size_t g_next_free_word = 0;
 static uint64_t g_next_ext_gpa = UKSHIM_GPA_BASE + SLAB_ARENA_BYTES;
 static struct ext_region g_ext_regions[MAX_EXT_REGIONS];
@@ -219,10 +222,41 @@ void *ukshim_phys_alloc_pages(size_t nr_pages, uint64_t *out_gpa)
 	if (out_gpa)
 		*out_gpa = UKSHIM_GPA_BASE + offset;
 
-	/* Phase 6E: Zero allocated pages outside g_arena_lock so multi-MiB BO
+	/* v145 P4.5b: Check whether any page in [found, found + nr_pages) was ever
+	 * allocated before and mark them all used. Virgin pages in a fresh memfd/mmap
+	 * are guaranteed zero by the OS kernel, so skipping memset avoids both the
+	 * userspace zero pass and eager minor page faults on untouched BO pages. */
+	bool needs_zero = false;
+	{
+		size_t i = found;
+		size_t end = found + nr_pages;
+		while (i < end && (i & 63) != 0) {
+			uint64_t mask = 1ULL << (i & 63);
+			if (g_slab_ever_used[i >> 6] & mask)
+				needs_zero = true;
+			g_slab_ever_used[i >> 6] |= mask;
+			i++;
+		}
+		while (i + 64 <= end) {
+			if (g_slab_ever_used[i >> 6] != 0ULL)
+				needs_zero = true;
+			g_slab_ever_used[i >> 6] = ~0ULL;
+			i += 64;
+		}
+		while (i < end) {
+			uint64_t mask = 1ULL << (i & 63);
+			if (g_slab_ever_used[i >> 6] & mask)
+				needs_zero = true;
+			g_slab_ever_used[i >> 6] |= mask;
+			i++;
+		}
+	}
+
+	/* Phase 6E: Zero recycled pages outside g_arena_lock so multi-MiB BO
 	 * allocations never stall other threads waiting on the arena mutex. */
 	pthread_mutex_unlock(&g_arena_lock);
-	memset(va, 0, nr_pages << UKSHIM_PAGE_SHIFT);
+	if (needs_zero)
+		memset(va, 0, nr_pages << UKSHIM_PAGE_SHIFT);
 	return va;
 }
 

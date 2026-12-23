@@ -1,0 +1,178 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Checkpoint v145 unit test:
+ *  1. Persistent per-AS software TLB hit/miss accounting in panthor_vgpu_translate_as()
+ *     for both 4 KiB L3 pages and 2 MiB L2 blocks at arbitrary in-page offsets.
+ *  2. Exact TLB invalidation on AS_COMMAND_FLUSH_PT (unmap + remap) and AS_COMMAND_UPDATE.
+ *  3. Virgin-page zero-skip and recycled-page zeroing in ukshim_phys_alloc_pages().
+ */
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "CHECK FAILED %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "linux/io-pgtable.h"
+#include "linux/ukshim_base.h"
+#include "panthor_vgpu.h"
+
+#define MMU_AS_BASE          0x2400U
+#define AS_TRANSTAB_LO(as)   (MMU_AS_BASE + ((as) << 6) + 0x00U)
+#define AS_TRANSTAB_HI(as)   (MMU_AS_BASE + ((as) << 6) + 0x04U)
+#define AS_COMMAND(as)       (MMU_AS_BASE + ((as) << 6) + 0x18U)
+#define AS_TRANSCFG_LO(as)   (MMU_AS_BASE + ((as) << 6) + 0x30U)
+#define AS_COMMAND_UPDATE    1U
+#define AS_COMMAND_FLUSH_PT  4U
+
+static void dummy_tlb_flush_all(void *cookie) { (void)cookie; }
+static void dummy_tlb_flush_walk(unsigned long iova, size_t size,
+				 size_t granule, void *cookie)
+{
+	(void)iova; (void)size; (void)granule; (void)cookie;
+}
+static void dummy_tlb_add_page(struct iommu_iotlb_gather *gather,
+			       unsigned long iova, size_t granule,
+			       void *cookie)
+{
+	(void)gather; (void)iova; (void)granule; (void)cookie;
+}
+
+static const struct iommu_flush_ops g_tlb_ops = {
+	.tlb_flush_all = dummy_tlb_flush_all,
+	.tlb_flush_walk = dummy_tlb_flush_walk,
+	.tlb_add_page = dummy_tlb_add_page,
+};
+
+static int test_virgin_and_recycled_arena_zeroing(void)
+{
+	ukshim_phys_arena_reset();
+
+	/* 1. Virgin allocation must be zeroed without requiring explicit memset. */
+	uint64_t gpa1 = 0;
+	uint8_t *p1 = (uint8_t *)ukshim_phys_alloc_pages(4, &gpa1);
+	CHECK(p1 != NULL && gpa1 != 0);
+	for (size_t i = 0; i < 4 * 4096; i += 64) {
+		CHECK(p1[i] == 0);
+	}
+
+	/* 2. Dirty every page, free, reset free pointer, and reallocate -> must be zeroed! */
+	memset(p1, 0xA5, 4 * 4096);
+	ukshim_phys_free_pages(p1, 4);
+	ukshim_phys_arena_reset();
+
+	uint64_t gpa2 = 0;
+	uint8_t *p2 = (uint8_t *)ukshim_phys_alloc_pages(4, &gpa2);
+	CHECK(p2 != NULL && gpa2 == gpa1);
+	for (size_t i = 0; i < 4 * 4096; i++) {
+		CHECK(p2[i] == 0);
+	}
+
+	ukshim_phys_free_pages(p2, 4);
+	return 0;
+}
+
+static int test_lpae_sw_tlb(void)
+{
+	ukshim_phys_arena_reset();
+	struct panthor_vgpu *vgpu =
+		panthor_vgpu_create(PANTHOR_PROFILE_HUSKY_G715, NULL, NULL);
+	CHECK(vgpu != NULL);
+	const struct panthor_host_abi *abi = panthor_vgpu_get_abi(vgpu);
+	panthor_host_abi_set(abi);
+
+	struct device dev = { .name = "panthor-tlb-test", .numa_node = NUMA_NO_NODE };
+	struct io_pgtable_cfg cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.pgsize_bitmap = SZ_4K | SZ_2M;
+	cfg.ias = 48;
+	cfg.oas = 40;
+	cfg.coherent_walk = true;
+	cfg.tlb = &g_tlb_ops;
+	cfg.iommu_dev = &dev;
+
+	struct io_pgtable_ops *ops =
+		alloc_io_pgtable_ops(ARM_64_LPAE_S1, &cfg, NULL);
+	CHECK(ops != NULL);
+	const uint64_t ttbr = cfg.arm_lpae_s1_cfg.ttbr;
+	CHECK(ttbr != 0);
+
+	/* Program AS 1 TRANSTAB and issue AS_COMMAND_UPDATE. */
+	abi->hw_mmio_write32(abi->backend_ctx, AS_TRANSTAB_LO(1), (uint32_t)(ttbr & 0xFFFFFFFFULL));
+	abi->hw_mmio_write32(abi->backend_ctx, AS_TRANSTAB_HI(1), (uint32_t)(ttbr >> 32));
+	abi->hw_mmio_write32(abi->backend_ctx, AS_TRANSCFG_LO(1), 0x4U /* ADRMODE_AARCH64_4K */);
+	abi->hw_mmio_write32(abi->backend_ctx, AS_COMMAND(1), AS_COMMAND_UPDATE);
+
+	uint64_t gpa_a = 0, gpa_b = 0, gpa_2m = 0;
+	uint64_t *va_a = (uint64_t *)ukshim_phys_alloc_pages(1, &gpa_a);
+	uint64_t *va_b = (uint64_t *)ukshim_phys_alloc_pages(1, &gpa_b);
+	uint64_t *va_2m = (uint64_t *)ukshim_phys_alloc_pages(512, &gpa_2m);
+	CHECK(va_a && va_b && va_2m);
+	va_a[0] = 0x1111111111111111ULL;
+	va_a[7] = 0xAAAAAAAAAAAAAAAAULL;
+	va_b[0] = 0x2222222222222222ULL;
+	va_2m[1024 + 5] = 0x3333333333333333ULL;
+
+	const uint64_t iova_4k = 0x0000001000000000ULL;
+	const uint64_t iova_2m = 0x0000002000200000ULL;
+	size_t mapped = 0;
+	CHECK(ops->map_pages(ops, iova_4k, gpa_a, SZ_4K, 1,
+			     IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, GFP_KERNEL, &mapped) == 0);
+	mapped = 0;
+	CHECK(ops->map_pages(ops, iova_2m, gpa_2m, SZ_2M, 1,
+			     IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, GFP_KERNEL, &mapped) == 0);
+
+	/* Cold miss on 4K + 2M, then repeated hits at different in-page offsets. */
+	struct panthor_lpae_walk_result w;
+	CHECK(panthor_vgpu_translate_as(vgpu, 1, iova_4k + 0, &w));
+	CHECK(w.gpa == gpa_a && *(uint64_t *)w.host_va == 0x1111111111111111ULL);
+
+	for (int i = 0; i < 4; i++) {
+		CHECK(panthor_vgpu_translate_as(vgpu, 1, iova_4k + 56, &w));
+		CHECK(w.gpa == gpa_a + 56 && *(uint64_t *)w.host_va == 0xAAAAAAAAAAAAAAAAULL);
+	}
+
+	CHECK(panthor_vgpu_translate_as(vgpu, 1, iova_2m + 8192 + 40, &w));
+	CHECK(w.level == 2 && w.page_size == SZ_2M && w.gpa == gpa_2m + 8192 + 40);
+	CHECK(*(uint64_t *)w.host_va == 0x3333333333333333ULL);
+	CHECK(panthor_vgpu_translate_as(vgpu, 1, iova_2m + 8192 + 40, &w));
+	CHECK(*(uint64_t *)w.host_va == 0x3333333333333333ULL);
+
+	struct panthor_vgpu_stats st;
+	panthor_vgpu_get_stats(vgpu, &st);
+	CHECK(st.tlb_misses == 2ULL);
+	CHECK(st.tlb_hits == 5ULL);
+
+	/* Unmap iova_4k + AS_COMMAND_FLUSH_PT -> must invalidate TLB immediately! */
+	CHECK(ops->unmap_pages(ops, iova_4k, SZ_4K, 1, NULL) == SZ_4K);
+	abi->hw_mmio_write32(abi->backend_ctx, AS_COMMAND(1), AS_COMMAND_FLUSH_PT);
+	CHECK(!panthor_vgpu_translate_as(vgpu, 1, iova_4k, &w));
+
+	/* Remap iova_4k -> gpa_b + AS_COMMAND_FLUSH_PT -> must resolve to gpa_b, not stale gpa_a! */
+	mapped = 0;
+	CHECK(ops->map_pages(ops, iova_4k, gpa_b, SZ_4K, 1,
+			     IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, GFP_KERNEL, &mapped) == 0);
+	abi->hw_mmio_write32(abi->backend_ctx, AS_COMMAND(1), AS_COMMAND_FLUSH_PT);
+	CHECK(panthor_vgpu_translate_as(vgpu, 1, iova_4k, &w));
+	CHECK(w.gpa == gpa_b && *(uint64_t *)w.host_va == 0x2222222222222222ULL);
+
+	panthor_vgpu_get_stats(vgpu, &st);
+	printf("[test_lpae_tlb_and_arena] tlb_hits=%llu tlb_misses=%llu\n",
+	       (unsigned long long)st.tlb_hits, (unsigned long long)st.tlb_misses);
+
+	free_io_pgtable_ops(ops);
+	ukshim_phys_free_pages(va_a, 1);
+	ukshim_phys_free_pages(va_b, 1);
+	ukshim_phys_free_pages(va_2m, 512);
+	panthor_vgpu_destroy(vgpu);
+	return 0;
+}
+
+int main(void)
+{
+	if (test_virgin_and_recycled_arena_zeroing() != 0)
+		return 1;
+	if (test_lpae_sw_tlb() != 0)
+		return 1;
+	printf("[test_lpae_tlb_and_arena] PASS\n");
+	return 0;
+}
