@@ -562,6 +562,7 @@ bool VulkanRuntime::create_device() {
     bool ext_gpl = false;
     bool ext_shader_obj = false;
     bool ext_calibrated_timestamps = false;
+    bool ext_amd_buffer_marker = false;
     if (vk_.enum_dev_exts) {
         uint32_t ext_count = 0;
         if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -616,6 +617,8 @@ bool VulkanRuntime::create_device() {
                         ext_shader_obj = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0) {
                         ext_calibrated_timestamps = true;
+                    } else if (std::strcmp(e.extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0) {
+                        ext_amd_buffer_marker = true;
                     }
                 }
             }
@@ -729,6 +732,9 @@ bool VulkanRuntime::create_device() {
     }
     if (ext_calibrated_timestamps) {
         enabled_exts.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    }
+    if (ext_amd_buffer_marker) {
+        enabled_exts.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
     }
 
     /* Query all Vulkan 1.2/1.3 and extension feature structs before enabling so
@@ -1080,6 +1086,11 @@ bool VulkanRuntime::create_device() {
     }
     LOAD_DEV(cmd_copy_buf_to_img, "vkCmdCopyBufferToImage");
     LOAD_DEV(cmd_copy_img_to_buf, "vkCmdCopyImageToBuffer");
+    LOAD_DEV(cmd_fill_buffer, "vkCmdFillBuffer");
+    if (ext_amd_buffer_marker) {
+        LOAD_DEV(cmd_write_buffer_marker_amd, "vkCmdWriteBufferMarkerAMD");
+        has_amd_buffer_marker_ = (vk_.cmd_write_buffer_marker_amd != nullptr);
+    }
     LOAD_DEV(cmd_begin_rendering, "vkCmdBeginRendering");
     if (!vk_.cmd_begin_rendering) {
         LOAD_DEV(cmd_begin_rendering, "vkCmdBeginRenderingKHR");
@@ -1230,6 +1241,46 @@ bool VulkanRuntime::create_device() {
         if (vk_.create_semaphore(device_, &s_ci, nullptr, &timeline_sem_) != VK_SUCCESS) {
             has_timeline_sem_ = false;
             timeline_sem_ = VK_NULL_HANDLE;
+        }
+    }
+
+    /* v154 P6.3: Coherent host-visible GPU-marker timeline mailbox (64 bytes). */
+    if (has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE && env_.timeline_marker_poll) {
+        VkBufferCreateInfo mb_bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        mb_bci.size = 64u;
+        mb_bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        mb_bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vk_.create_buffer(device_, &mb_bci, nullptr, &tl_mailbox_buf_) == VK_SUCCESS) {
+            VkMemoryRequirements mr{};
+            vk_.get_buf_mem_req(device_, tl_mailbox_buf_, &mr);
+            uint32_t mtype = find_mem_type(
+                mr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (mtype != UINT32_MAX) {
+                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                mai.allocationSize = mr.size;
+                mai.memoryTypeIndex = mtype;
+                if (vk_.alloc_mem(device_, &mai, nullptr, &tl_mailbox_mem_) == VK_SUCCESS &&
+                    vk_.bind_buf_mem(device_, tl_mailbox_buf_, tl_mailbox_mem_, 0u) == VK_SUCCESS) {
+                    void *mapped = nullptr;
+                    if (vk_.map_mem(device_, tl_mailbox_mem_, 0u, 64u, 0u, &mapped) == VK_SUCCESS &&
+                        mapped != nullptr) {
+                        std::memset(mapped, 0, 64u);
+                        tl_mailbox_ptr_ = reinterpret_cast<std::atomic<uint32_t> *>(mapped);
+                        tl_mailbox_ptr_->store(0u, std::memory_order_release);
+                    }
+                }
+            }
+            if (!tl_mailbox_ptr_) {
+                if (tl_mailbox_buf_ != VK_NULL_HANDLE) {
+                    vk_.destroy_buffer(device_, tl_mailbox_buf_, nullptr);
+                    tl_mailbox_buf_ = VK_NULL_HANDLE;
+                }
+                if (tl_mailbox_mem_ != VK_NULL_HANDLE) {
+                    vk_.free_mem(device_, tl_mailbox_mem_, nullptr);
+                    tl_mailbox_mem_ = VK_NULL_HANDLE;
+                }
+            }
         }
     }
 
@@ -1847,6 +1898,7 @@ void VulkanRuntime::init_env_config() {
     env_.async_xfer_queue = env_bool("VULKEND_ASYNC_XFER_QUEUE", false);
     env_.exec_lock_split = env_bool("VULKEND_EXEC_LOCK_SPLIT", true);
     env_.timeline_spin_backoff = env_bool("VULKEND_TIMELINE_SPIN_BACKOFF", false);
+    env_.timeline_marker_poll = env_bool("VULKEND_TIMELINE_MARKER_POLL", true);
     if (const char *spin_e = std::getenv("VULKEND_TIMELINE_SPIN_US"); spin_e && spin_e[0] != '\0') {
         const int v = std::atoi(spin_e);
         env_.timeline_spin_us = (v > 0) ? static_cast<uint32_t>(std::min(v, 5000)) : 0u;
@@ -2125,6 +2177,10 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"exec_lock_splits\":" << prof_totals_.exec_lock_splits
         << ",\"srdt_parse_ms\":" << prof_totals_.srdt_parse_ms
         << ",\"timeline_spin_polls\":" << prof_timeline_spin_polls_.load(std::memory_order_relaxed)
+        << ",\"timeline_marker_hits\":" << prof_timeline_marker_hits_.load(std::memory_order_relaxed)
+        << ",\"wakeup_lag_us_p50\":" << compute_wakeup_lag_p50_us()
+        << ",\"wsi_host_present_hits\":" << prof_wsi_host_present_hits_.load(std::memory_order_relaxed)
+        << ",\"wsi_host_present_copies\":" << prof_wsi_host_present_copies_.load(std::memory_order_relaxed)
         << ",\"bda_tlb\":" << (env_.bda_tlb ? 1u : 0u)
         << "}}\n";
     ofs << "]}\n";
@@ -2165,7 +2221,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu "
                      "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu "
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
-                     "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu bda_tlb=%u\n",
+                     "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
+                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu bda_tlb=%u\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2290,6 +2347,10 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.exec_lock_splits),
                      prof_totals_.srdt_parse_ms,
                      static_cast<unsigned long long>(prof_timeline_spin_polls_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(prof_timeline_marker_hits_.load(std::memory_order_relaxed)),
+                     compute_wakeup_lag_p50_us(),
+                     static_cast<unsigned long long>(prof_wsi_host_present_hits_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(prof_wsi_host_present_copies_.load(std::memory_order_relaxed)),
                      env_.bda_tlb ? 1u : 0u);
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
             const double gfx_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kGfxPass)];
@@ -2300,7 +2361,10 @@ void VulkanRuntime::emit_prof_summary_locked() {
             const uint64_t rtp_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kRtPreloadUmaG2g)];
             const double cmp_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kComputeDispatch)];
             const uint64_t cmp_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kComputeDispatch)];
-            const double accounted_ms = gfx_ms + g2g_ms + rtp_ms + cmp_ms;
+            const double bar_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kBarrier)];
+            const uint64_t bar_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kBarrier)];
+            const double accounted_ms = gfx_ms + g2g_ms + rtp_ms + cmp_ms + bar_ms;
+            const double cmd_overhead_ms = std::max(0.0, prof_totals_.gpu_time_ms - accounted_ms);
             const double pct = (prof_totals_.gpu_time_ms > 0.0)
                                    ? (100.0 * accounted_ms / prof_totals_.gpu_time_ms)
                                    : 0.0;
@@ -2310,12 +2374,15 @@ void VulkanRuntime::emit_prof_summary_locked() {
             std::fprintf(stderr,
                          "[vulkend:prof:gpu_passes] total_gpu_ms=%.2f accounted_ms=%.2f (%.1f%%) "
                          "gfx_pass=%.2fms(n=%llu,avg=%.1fus) comp_g2g_bda=%.2fms(n=%llu,avg=%.1fus) "
-                         "rt_preload_uma_g2g=%.2fms(n=%llu,avg=%.1fus) compute=%.2fms(n=%llu,avg=%.1fus)\n",
+                         "rt_preload_uma_g2g=%.2fms(n=%llu,avg=%.1fus) compute=%.2fms(n=%llu,avg=%.1fus) "
+                         "barriers=%.2fms(n=%llu,avg=%.1fus) cmd_overhead=%.2fms(avg=%.1fus)\n",
                          prof_totals_.gpu_time_ms, accounted_ms, pct,
                          gfx_ms, static_cast<unsigned long long>(gfx_n), avg_us(gfx_ms, gfx_n),
                          g2g_ms, static_cast<unsigned long long>(g2g_n), avg_us(g2g_ms, g2g_n),
                          rtp_ms, static_cast<unsigned long long>(rtp_n), avg_us(rtp_ms, rtp_n),
-                         cmp_ms, static_cast<unsigned long long>(cmp_n), avg_us(cmp_ms, cmp_n));
+                         cmp_ms, static_cast<unsigned long long>(cmp_n), avg_us(cmp_ms, cmp_n),
+                         bar_ms, static_cast<unsigned long long>(bar_n), avg_us(bar_ms, bar_n),
+                         cmd_overhead_ms, avg_us(cmd_overhead_ms, prof_totals_.gpu_batches));
         }
         std::fflush(stderr);
     }
@@ -2388,7 +2455,9 @@ void VulkanRuntime::sample_slot_gpu_timestamp_locked(FrameSlot &slot, uint32_t s
         double gpu_ms = (static_cast<double>(delta_ticks) * static_cast<double>(timestamp_period_ns_)) / 1e6;
         prof_totals_.gpu_time_ms += gpu_ms;
         prof_totals_.gpu_batches++;
-        if (tracing_enabled()) {
+        const bool want_cal_wake = (env_.profile_level >= 1 && has_calibrated_timestamps_ &&
+                                    has_cal_clock_monotonic_ && slot.timeline_value > 0u);
+        if (tracing_enabled() || want_cal_wake) {
             const uint64_t reclaim_us = trace_now_us();
             const uint64_t dur_us = static_cast<uint64_t>(gpu_ms * 1000.0);
             const double period_us = static_cast<double>(timestamp_period_ns_) / 1000.0;
@@ -2442,12 +2511,25 @@ void VulkanRuntime::sample_slot_gpu_timestamp_locked(FrameSlot &slot, uint32_t s
                     }
                 }
             }
-            const uint64_t ref_end = (slot.submit_end_us > 0ULL) ? slot.submit_end_us : slot.submit_start_us;
-            const uint64_t launch_us = (ref_end > 0ULL && start_us >= ref_end) ? (start_us - ref_end) : 0ULL;
-            record_trace_slice_locked("gpu_batch", "vulkend.gpu", kTraceTidGpuSlotBase + slot_idx,
-                                      start_us, dur_us, slot_idx, 1u, true,
-                                      "launch_us", launch_us,
-                                      "gfx_passes", static_cast<uint64_t>(slot.gfx_passes));
+            if (slot.timeline_value > 0u) {
+                const uint32_t ridx = static_cast<uint32_t>(slot.timeline_value & (kTlWakeRingSize - 1u));
+                if (tl_wake_vals_[ridx].load(std::memory_order_acquire) == slot.timeline_value) {
+                    const uint64_t wake_us = tl_wake_us_[ridx].load(std::memory_order_relaxed);
+                    const uint64_t gpu_end_us = start_us + dur_us;
+                    if (wake_us >= gpu_end_us && (wake_us - gpu_end_us) < 1000000ULL &&
+                        prof_wakeup_lags_us_.size() < 4096u) {
+                        prof_wakeup_lags_us_.push_back(static_cast<uint32_t>(wake_us - gpu_end_us));
+                    }
+                }
+            }
+            if (tracing_enabled()) {
+                const uint64_t ref_end = (slot.submit_end_us > 0ULL) ? slot.submit_end_us : slot.submit_start_us;
+                const uint64_t launch_us = (ref_end > 0ULL && start_us >= ref_end) ? (start_us - ref_end) : 0ULL;
+                record_trace_slice_locked("gpu_batch", "vulkend.gpu", kTraceTidGpuSlotBase + slot_idx,
+                                          start_us, dur_us, slot_idx, 1u, true,
+                                          "launch_us", launch_us,
+                                          "gfx_passes", static_cast<uint64_t>(slot.gfx_passes));
+            }
         }
     }
 }
@@ -2687,6 +2769,18 @@ void VulkanRuntime::destroy() {
     }
     if (arena_.slab_buf != VK_NULL_HANDLE) vk_.destroy_buffer(device_, arena_.slab_buf, nullptr);
     if (arena_.slab_mem != VK_NULL_HANDLE) vk_.free_mem(device_, arena_.slab_mem, nullptr);
+    if (tl_mailbox_ptr_ && vk_.unmap_mem && tl_mailbox_mem_ != VK_NULL_HANDLE) {
+        vk_.unmap_mem(device_, tl_mailbox_mem_);
+        tl_mailbox_ptr_ = nullptr;
+    }
+    if (tl_mailbox_buf_ != VK_NULL_HANDLE) {
+        vk_.destroy_buffer(device_, tl_mailbox_buf_, nullptr);
+        tl_mailbox_buf_ = VK_NULL_HANDLE;
+    }
+    if (tl_mailbox_mem_ != VK_NULL_HANDLE) {
+        vk_.free_mem(device_, tl_mailbox_mem_, nullptr);
+        tl_mailbox_mem_ = VK_NULL_HANDLE;
+    }
     if (timeline_sem_ != VK_NULL_HANDLE) vk_.destroy_semaphore(device_, timeline_sem_, nullptr);
     for (uint32_t si = 0; si < kMaxInFlightFrames; ++si) {
         if (frame_slots_[si].ts_query_pool != VK_NULL_HANDLE && vk_.destroy_query_pool) {
@@ -2975,8 +3069,9 @@ void VulkanRuntime::arena_reclaim_completed(vulkend_stats_t *stats) {
 }
 
 bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val,
-                                             vulkend_stats_t *stats) {
-    uint64_t sig_val = timeline_next_++;
+                                             vulkend_stats_t *stats,
+                                             uint64_t pre_sig_val) {
+    uint64_t sig_val = (pre_sig_val != 0u) ? pre_sig_val : (timeline_next_++);
     const bool use_timeline = (has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
                                vk_.wait_semaphores != nullptr);
     VkFence fence = VK_NULL_HANDLE;
@@ -3056,11 +3151,12 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
 }
 
 bool VulkanRuntime::submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val,
-                                          vulkend_stats_t *stats) {
+                                          vulkend_stats_t *stats,
+                                          uint64_t pre_sig_val) {
     if (!has_timeline_sem_ || timeline_sem_ == VK_NULL_HANDLE) {
-        return submit_and_wait_timeline(cmd, out_val, stats);
+        return submit_and_wait_timeline(cmd, out_val, stats, pre_sig_val);
     }
-    uint64_t sig_val = timeline_next_++;
+    uint64_t sig_val = (pre_sig_val != 0u) ? pre_sig_val : (timeline_next_++);
     const uint64_t xfer_wait_val = pending_xfer_wait_tl_;
     const VkPipelineStageFlags xfer_wait_stage =
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
@@ -3112,15 +3208,70 @@ bool VulkanRuntime::submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val
     return vr == VK_SUCCESS;
 }
 
+void VulkanRuntime::emit_timeline_marker_locked(VkCommandBuffer cmd, uint64_t sig_val) {
+    if (!tl_mailbox_active() || cmd == VK_NULL_HANDLE || sig_val == 0u) return;
+    const uint32_t val32 = static_cast<uint32_t>(sig_val);
+    if (has_amd_buffer_marker_ && vk_.cmd_write_buffer_marker_amd) {
+        vk_.cmd_write_buffer_marker_amd(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                        tl_mailbox_buf_, 0u, val32);
+        return;
+    }
+    if (vk_.cmd_fill_buffer && vk_.cmd_pipeline_barrier) {
+        VkMemoryBarrier pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vk_.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0u,
+                                 1u, &pre, 0u, nullptr, 0u, nullptr);
+        vk_.cmd_fill_buffer(cmd, tl_mailbox_buf_, 0u, 4u, val32);
+        VkMemoryBarrier post{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vk_.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_HOST_BIT, 0u,
+                                 1u, &post, 0u, nullptr, 0u, nullptr);
+    }
+}
+
+void VulkanRuntime::record_tl_wake_us(uint64_t tl_val) const {
+    if (tl_val == 0u || (env_.profile_level < 1 && !tracing_enabled())) return;
+    const uint32_t ridx = static_cast<uint32_t>(tl_val & (kTlWakeRingSize - 1u));
+    tl_wake_us_[ridx].store(trace_now_us(), std::memory_order_relaxed);
+    tl_wake_vals_[ridx].store(tl_val, std::memory_order_release);
+}
+
+double VulkanRuntime::compute_wakeup_lag_p50_us() const {
+    if (prof_wakeup_lags_us_.empty()) return 0.0;
+    std::vector<uint32_t> tmp = prof_wakeup_lags_us_;
+    const size_t mid = tmp.size() / 2u;
+    std::nth_element(tmp.begin(), tmp.begin() + mid, tmp.end());
+    return static_cast<double>(tmp[mid]);
+}
+
 bool VulkanRuntime::wait_timeline_value(uint64_t val) {
     if (val == 0u || !has_timeline_sem_ || timeline_sem_ == VK_NULL_HANDLE || !vk_.wait_semaphores) {
         return true;
+    }
+    if (last_completed_tl_.load(std::memory_order_acquire) >= val) {
+        return true;
+    }
+    if (tl_mailbox_active()) {
+        const uint64_t sub = last_submitted_tl_.load(std::memory_order_acquire);
+        if (val <= sub && (sub - val) < 0x40000000ULL) {
+            const uint32_t cur32 = tl_mailbox_ptr_->load(std::memory_order_acquire);
+            if (timeline_marker_reached(cur32, static_cast<uint32_t>(val))) {
+                note_completed_tl(val);
+                return true;
+            }
+        }
     }
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wi.semaphoreCount = 1;
     wi.pSemaphores = &timeline_sem_;
     wi.pValues = &val;
-    return vk_.wait_semaphores(device_, &wi, UINT64_MAX) == VK_SUCCESS;
+    bool ok = (vk_.wait_semaphores(device_, &wi, UINT64_MAX) == VK_SUCCESS);
+    if (ok) note_completed_tl(val);
+    return ok;
 }
 
 bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats) {
@@ -3425,6 +3576,9 @@ void VulkanRuntime::emit_full_barrier_locked(VkCommandBuffer cmd) {
 
 void VulkanRuntime::emit_host_read_barrier_locked(VkCommandBuffer cmd) {
     if (cmd == VK_NULL_HANDLE) return;
+    const int bar_ts = env_.gpu_pass_timing
+                           ? begin_gpu_pass_ts_locked(cmd, GpuPassKind::kBarrier)
+                           : -1;
     if (has_sync2_ && vk_.cmd_pipeline_barrier2) {
         VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -3447,6 +3601,7 @@ void VulkanRuntime::emit_host_read_barrier_locked(VkCommandBuffer cmd) {
                                  VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  0, 1, &mb, 0, nullptr, 0, nullptr);
     }
+    if (bar_ts >= 0) end_gpu_pass_ts_locked(cmd, bar_ts);
 }
 
 int VulkanRuntime::begin_gpu_pass_ts_locked(VkCommandBuffer cmd, GpuPassKind kind) {
@@ -3980,6 +4135,10 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
         emit_host_read_barrier_locked(cmd);
     }
 
+    const uint64_t pre_sig_val = has_timeline_sem_ ? (timeline_next_++) : 0u;
+    if (pre_sig_val != 0u) {
+        emit_timeline_marker_locked(cmd, pre_sig_val);
+    }
     if (frame_slots_[active_slot_].ts_query_active &&
         frame_slots_[active_slot_].ts_query_pool != VK_NULL_HANDLE && vk_.cmd_write_timestamp) {
         vk_.cmd_write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -4005,7 +4164,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             /* v151 P4.11: Commit slot/arena state under exec_mu_, release exec_mu_ around
              * vkQueueSubmit(), and serialize host VkQueue access via queue_mu_ in strict FIFO
              * qseq order so concurrent threads overlap desc_parse/cmd_record for batch N+1. */
-            const uint64_t sig_val = timeline_next_++;
+            const uint64_t sig_val = (pre_sig_val != 0u) ? pre_sig_val : (timeline_next_++);
             const uint64_t qseq = queue_submit_seq_next_++;
             const uint64_t xfer_wait_val = pending_xfer_wait_tl_;
             pending_xfer_wait_tl_ = 0u;
@@ -4127,7 +4286,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             }
             return false;
         }
-        sub_ok = submit_async_timeline(cmd, &done_val, stats);
+        sub_ok = submit_async_timeline(cmd, &done_val, stats, pre_sig_val);
         if (out_done_val) *out_done_val = done_val;
         const auto t_sub1 = record_time ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
@@ -4185,7 +4344,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
 
     frame_slots_[active_slot_].submit_start_us = sub_start_us;
     frame_slots_[active_slot_].gfx_passes = batch_gfx;
-    sub_ok = submit_and_wait_timeline(cmd, &done_val, stats);
+    sub_ok = submit_and_wait_timeline(cmd, &done_val, stats, pre_sig_val);
     const auto t_sub1 = record_time ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
     frame_slots_[active_slot_].submit_end_us = sub_start_us;
@@ -7740,16 +7899,47 @@ int VulkanRuntime::wait_timeline_value(uint64_t value, uint64_t timeout_ns) {
         return 0;
     }
     HostDrmPassthroughGuard drm_guard;
-    if (timeout_ns == 0u && vk_.get_sem_counter) {
-        uint64_t cur = 0u;
-        if (vk_.get_sem_counter(device_, timeline_sem_, &cur) == VK_SUCCESS) {
-            note_completed_tl(cur);
-            return (cur >= value) ? 0 : 1;
+    const uint64_t submitted_tl = last_submitted_tl_.load(std::memory_order_acquire);
+    const bool use_marker_poll =
+        tl_mailbox_active() && value <= submitted_tl && (submitted_tl - value) < 0x40000000ULL;
+    const uint32_t target32 = static_cast<uint32_t>(value);
+
+    if (timeout_ns == 0u) {
+        if (use_marker_poll) {
+            const uint32_t cur32 = tl_mailbox_ptr_->load(std::memory_order_acquire);
+            if (timeline_marker_reached(cur32, target32)) {
+                note_completed_tl(value);
+                prof_timeline_marker_hits_.fetch_add(1u, std::memory_order_relaxed);
+                record_tl_wake_us(value);
+                return 0;
+            }
+            return 1;
+        }
+        if (vk_.get_sem_counter) {
+            uint64_t cur = 0u;
+            if (vk_.get_sem_counter(device_, timeline_sem_, &cur) == VK_SUCCESS) {
+                note_completed_tl(cur);
+                if (cur >= value) {
+                    record_tl_wake_us(value);
+                    return 0;
+                }
+                return 1;
+            }
         }
     }
-    const uint32_t eff_spin_us =
-        (!env_.timeline_spin_us_set && is_cpu_host_device_) ? 0u : env_.timeline_spin_us;
-    if (eff_spin_us > 0u && timeout_ns > 0u && vk_.get_sem_counter) {
+
+    uint32_t eff_spin_us = env_.timeline_spin_us;
+    if (!env_.timeline_spin_us_set) {
+        if (is_cpu_host_device_) {
+            eff_spin_us = 0u;
+        } else if (use_marker_poll) {
+            /* v154 P6.3: Zero-syscall coherent mailbox poll has negligible CPU/kernel cost,
+             * so extend default spin window to 400 us to eliminate kernel wakeup fallbacks. */
+            eff_spin_us = 400u;
+        }
+    }
+
+    if (eff_spin_us > 0u && timeout_ns > 0u && (use_marker_poll || vk_.get_sem_counter)) {
         const uint64_t spin_budget_ns =
             std::min<uint64_t>(timeout_ns, static_cast<uint64_t>(eff_spin_us) * 1000ULL);
         const auto t_spin0 = std::chrono::steady_clock::now();
@@ -7758,16 +7948,25 @@ int VulkanRuntime::wait_timeline_value(uint64_t value, uint64_t timeout_ns) {
         const bool use_backoff = env_.timeline_spin_backoff;
         for (uint32_t iter = 0u; ; ++iter) {
             ++local_polls;
-            if (vk_.get_sem_counter(device_, timeline_sem_, &cur) == VK_SUCCESS && cur >= value) {
+            if (use_marker_poll) {
+                const uint32_t cur32 = tl_mailbox_ptr_->load(std::memory_order_acquire);
+                if (timeline_marker_reached(cur32, target32)) {
+                    note_completed_tl(value);
+                    prof_timeline_spin_polls_.fetch_add(local_polls, std::memory_order_relaxed);
+                    prof_timeline_spin_hits_.fetch_add(1u, std::memory_order_relaxed);
+                    prof_timeline_marker_hits_.fetch_add(1u, std::memory_order_relaxed);
+                    record_tl_wake_us(value);
+                    return 0;
+                }
+            } else if (vk_.get_sem_counter(device_, timeline_sem_, &cur) == VK_SUCCESS && cur >= value) {
                 note_completed_tl(cur);
                 prof_timeline_spin_polls_.fetch_add(local_polls, std::memory_order_relaxed);
                 prof_timeline_spin_hits_.fetch_add(1u, std::memory_order_relaxed);
+                record_tl_wake_us(value);
                 return 0;
             }
-            /* v152 P4.13: Progressive pause backoff cuts DRM_IOCTL_SYNCOBJ_QUERY syscall spam
-             * by ~5x-6x while keeping worst-case wakeup latency <= 15 us. */
-            int pauses = 128;
-            if (use_backoff) {
+            int pauses = use_marker_poll ? 32 : 128;
+            if (!use_marker_poll && use_backoff) {
                 if (iter >= 24u) {
                     pauses = 1024;
                 } else if (iter >= 12u) {
@@ -7781,11 +7980,11 @@ int VulkanRuntime::wait_timeline_value(uint64_t value, uint64_t timeout_ns) {
                 __builtin_ia32_pause();
 #endif
             }
-            const uint32_t yield_mask = (use_backoff && iter >= 12u) ? 15u : 63u;
+            const uint32_t yield_mask = use_marker_poll ? 255u : ((use_backoff && iter >= 12u) ? 15u : 63u);
             if ((iter & yield_mask) == yield_mask) {
                 ::sched_yield();
             }
-            const uint32_t time_mask = (use_backoff && iter >= 12u) ? 3u : 7u;
+            const uint32_t time_mask = use_marker_poll ? 31u : ((use_backoff && iter >= 12u) ? 3u : 7u);
             if ((iter & time_mask) == time_mask) {
                 const uint64_t elapsed_ns = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -7809,6 +8008,7 @@ int VulkanRuntime::wait_timeline_value(uint64_t value, uint64_t timeout_ns) {
     if (res == VK_SUCCESS) {
         note_completed_tl(value);
         prof_timeline_sync_waits_.fetch_add(1u, std::memory_order_relaxed);
+        record_tl_wake_us(value);
         return 0;
     }
     return (res == VK_TIMEOUT) ? 1 : -1;
@@ -7824,7 +8024,7 @@ int VulkanRuntime::submit_async_timeline_fence(uint64_t *out_value) {
             return -1;
         }
     }
-    *out_value = (done_val != 0u) ? done_val : ((timeline_next_ > 1u) ? (timeline_next_ - 1u) : 0u);
+    *out_value = (done_val != 0u) ? done_val : last_submitted_tl_.load(std::memory_order_acquire);
     return 0;
 }
 

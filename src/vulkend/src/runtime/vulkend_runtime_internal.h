@@ -153,6 +153,8 @@ struct VkDispatch {
     PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2 = nullptr;
     PFN_vkCmdCopyBufferToImage cmd_copy_buf_to_img = nullptr;
     PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf = nullptr;
+    PFN_vkCmdFillBuffer cmd_fill_buffer = nullptr;
+    PFN_vkCmdWriteBufferMarkerAMD cmd_write_buffer_marker_amd = nullptr;
     PFN_vkCmdBeginRendering cmd_begin_rendering = nullptr;
     PFN_vkCmdEndRendering cmd_end_rendering = nullptr;
     PFN_vkCreateRenderPass create_render_pass = nullptr;
@@ -743,8 +745,8 @@ struct VulkendProfTotals {
     /* v152 P4.12 SRDT parse timing attribution (split out of vb_ib_ms) */
     double srdt_parse_ms = 0.0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
-    double gpu_pass_ms[4] = {};
-    uint64_t gpu_pass_count[4] = {};
+    double gpu_pass_ms[5] = {};
+    uint64_t gpu_pass_count[5] = {};
 };
 
 /** Reason why flush_batch_locked() submitted a VkCommandBuffer. */
@@ -762,7 +764,8 @@ enum class GpuPassKind : uint8_t {
     kCompG2gBda = 1,
     kRtPreloadUmaG2g = 2,
     kComputeDispatch = 3,
-    kCount = 4,
+    kBarrier = 4,
+    kCount = 5,
 };
 
 struct GpuPassSpan {
@@ -827,6 +830,7 @@ struct VulkendEnvConfig {
     uint32_t timeline_spin_us = 300u;
     bool timeline_spin_us_set = false;
     bool timeline_spin_backoff = false;
+    bool timeline_marker_poll = true;
     bool lazy_udmabuf = true;
     bool bda_tlb = true;
     bool async_xfer_queue = false;
@@ -1190,7 +1194,8 @@ public:
         return find_mem_type(type_bits, props);
     }
     bool submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val,
-                                  vulkend_stats_t *stats = nullptr);
+                                  vulkend_stats_t *stats = nullptr,
+                                  uint64_t pre_sig_val = 0u);
 
 private:
     bool load_icd(const char *override_path);
@@ -1209,8 +1214,20 @@ private:
     VkSampler get_or_create_sampler_locked(const vulkend_sampler_desc_t &sd);
     void destroy_sampler_cache_locked();
 
-    bool submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val, vulkend_stats_t *stats = nullptr);
+    bool submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val,
+                               vulkend_stats_t *stats = nullptr,
+                               uint64_t pre_sig_val = 0u);
     bool wait_timeline_value(uint64_t val);
+    bool tl_mailbox_active() const {
+        return env_.timeline_marker_poll && tl_mailbox_ptr_ != nullptr &&
+               tl_mailbox_buf_ != VK_NULL_HANDLE;
+    }
+    static inline bool timeline_marker_reached(uint32_t cur32, uint32_t target32) {
+        return static_cast<int32_t>(cur32 - target32) >= 0;
+    }
+    void emit_timeline_marker_locked(VkCommandBuffer cmd, uint64_t sig_val);
+    void record_tl_wake_us(uint64_t tl_val) const;
+    double compute_wakeup_lag_p50_us() const;
     bool reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats);
     bool reclaim_completed_slots_locked(vulkend_stats_t *stats);
     bool reclaim_oldest_inflight_slot_locked(vulkend_stats_t *stats);
@@ -1360,6 +1377,10 @@ private:
     VkPipelineCache pipe_cache_ = VK_NULL_HANDLE;
     VkSemaphore timeline_sem_ = VK_NULL_HANDLE;
     uint64_t timeline_next_ = 1;
+    bool has_amd_buffer_marker_ = false;
+    VkBuffer tl_mailbox_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory tl_mailbox_mem_ = VK_NULL_HANDLE;
+    std::atomic<uint32_t> *tl_mailbox_ptr_ = nullptr;
     bool has_bda_ = false;
     bool has_timeline_sem_ = false;
     bool has_dynamic_rendering_ = false;
@@ -1755,6 +1776,13 @@ private:
     mutable std::atomic<uint64_t> prof_timeline_spin_hits_{0u};
     mutable std::atomic<uint64_t> prof_timeline_spin_fallbacks_{0u};
     mutable std::atomic<uint64_t> prof_timeline_spin_polls_{0u};
+    mutable std::atomic<uint64_t> prof_timeline_marker_hits_{0u};
+    mutable std::atomic<uint64_t> prof_wsi_host_present_hits_{0u};
+    mutable std::atomic<uint64_t> prof_wsi_host_present_copies_{0u};
+    static constexpr uint32_t kTlWakeRingSize = 16u;
+    mutable std::atomic<uint64_t> tl_wake_vals_[kTlWakeRingSize]{};
+    mutable std::atomic<uint64_t> tl_wake_us_[kTlWakeRingSize]{};
+    std::vector<uint32_t> prof_wakeup_lags_us_;
     mutable std::atomic<uint64_t> prof_uma_lazy_imports_{0u};
     bool srdt_planes_mapped_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
                                           const std::vector<vulkend::gpu::SrtTable> &tbls,

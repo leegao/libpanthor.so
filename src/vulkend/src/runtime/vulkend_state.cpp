@@ -5945,9 +5945,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         VkPipelineStageFlags pass_dst_stage = 0u;
         auto flush_pass_barriers = [&]() {
             if (pass_barrier_count > 0u) {
+                const int bar_ts = env_.gpu_pass_timing
+                                       ? begin_gpu_pass_ts_locked(cmd, GpuPassKind::kBarrier)
+                                       : -1;
                 vk_.cmd_pipeline_barrier(cmd, pass_src_stage, pass_dst_stage, 0,
                                          0, nullptr, 0, nullptr,
                                          pass_barrier_count, pass_barriers);
+                if (bar_ts >= 0) end_gpu_pass_ts_locked(cmd, bar_ts);
                 pass_barrier_count = 0u;
                 pass_src_stage = 0u;
                 pass_dst_stage = 0u;

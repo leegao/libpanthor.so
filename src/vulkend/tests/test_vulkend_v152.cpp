@@ -355,6 +355,7 @@ static void run_p410b_and_p412_tests() {
 
 static uint64_t run_spin_backoff_case(int backoff_mode) {
     setenv("VULKEND_PROFILE", "2", 1);
+    setenv("VULKEND_TIMELINE_MARKER_POLL", "0", 1);
     setenv("VULKEND_TIMELINE_SPIN_US", "400", 1);
     if (backoff_mode < 0) {
         unsetenv("VULKEND_TIMELINE_SPIN_BACKOFF");
