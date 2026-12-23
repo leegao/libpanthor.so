@@ -174,7 +174,8 @@ static void write_srt_buffer_entry(uint32_t *dst_words, uint64_t buf_va, uint32_
 }
 
 static void run_v144_scenario() {
-    unsetenv("VULKEND_LINEAR_UMA_RT");
+    /* v151 flipped default VULKEND_LINEAR_UMA_RT to 1; pin =0 here to exercise optimal-RT tight_bar. */
+    setenv("VULKEND_LINEAR_UMA_RT", "0", 1);
     setenv("VULKEND_UMA_ZEROCOPY", "1", 1);
     setenv("VULKEND_PROFILE", "2", 1);
 
@@ -349,7 +350,7 @@ int main() {
                 (unsigned long long)fau_skip,
                 (unsigned long long)bda_reuse);
 
-    /* 1. Default VULKEND_LINEAR_UMA_RT must be OFF (0) to avoid RADV GTT linear RT regression. */
+    /* 1. Explicit VULKEND_LINEAR_UMA_RT=0 must create 0 linear UMA RTs (optimal-RT path). */
     CHECK(linear_creates == 0u);
     /* 2. P4.1 tightened attachment barriers must fire on preserved optimal RTs. */
     CHECK(tight_bar >= 3u);

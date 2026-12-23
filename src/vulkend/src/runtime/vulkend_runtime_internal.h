@@ -18,6 +18,7 @@
 #include <list>
 #include <thread>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -735,6 +736,10 @@ struct VulkendProfTotals {
     uint64_t srdt_batch_hits = 0;
     /* v150 P3.3b counters */
     uint64_t async_xfer_submits = 0;
+    /* v151 P4.10 & P4.11 counters */
+    uint64_t pruned_rt_barriers = 0;
+    uint64_t vb_ib_bind_skips = 0;
+    uint64_t exec_lock_splits = 0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
     double gpu_pass_ms[4] = {};
     uint64_t gpu_pass_count[4] = {};
@@ -808,7 +813,7 @@ struct VulkendEnvConfig {
     bool gpl_fast_link = true;
     bool shader_object_enabled = false;
     bool comp_g2g_bda = true;
-    bool linear_uma_rt = false;
+    bool linear_uma_rt = true;
     bool async_uma_writes = true;
     bool write_watch_uma = true;
     WriteWatchMode write_watch_mode = WriteWatchMode::kMprotect;
@@ -821,7 +826,8 @@ struct VulkendEnvConfig {
     bool timeline_spin_us_set = false;
     bool lazy_udmabuf = true;
     bool bda_tlb = true;
-    bool async_xfer_queue = true;
+    bool async_xfer_queue = false;
+    bool exec_lock_split = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -1213,7 +1219,9 @@ private:
     void emit_host_read_barrier_locked(VkCommandBuffer cmd);
     bool flush_batch_locked(vulkend_stats_t *stats, bool flush_surfaces = true, bool wait_gpu = true,
                             const std::vector<ResidentSurfaceKey> *only_surface_keys = nullptr,
-                            FlushReason reason = FlushReason::kExternal);
+                            FlushReason reason = FlushReason::kExternal,
+                            bool allow_unlock_exec = false,
+                            uint64_t *out_done_val = nullptr);
     int begin_gpu_pass_ts_locked(VkCommandBuffer cmd, GpuPassKind kind);
     void end_gpu_pass_ts_locked(VkCommandBuffer cmd, int span_idx);
     size_t resident_surface_budget_bytes() const;
@@ -1759,6 +1767,11 @@ private:
     AsyncBatchState batch_{};
     ShaderCache shader_cache_{};
     mutable std::mutex exec_mu_;
+    /* v151 P4.11: Dedicated VkQueue mutex + strict FIFO sequence for exec_mu_ lock split. */
+    mutable std::mutex queue_mu_;
+    std::condition_variable queue_cv_;
+    uint64_t queue_submit_seq_next_ = 1u;
+    uint64_t queue_submit_seq_done_ = 0u;
 };
 
 void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,

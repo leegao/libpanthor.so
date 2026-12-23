@@ -2734,8 +2734,22 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
 
+    /* v151 P4.10: Identify inactive/discarded RT slots (e.g. DX11 rts=8 with only RT0 bound).
+     * Under VK_KHR_dynamic_rendering (!use_legacy_rp), these slots use imageView=VK_NULL_HANDLE,
+     * skipping transient image lookups, layout barriers, and RADV CB/CMASK/DCC work. */
+    bool rt_inactive[VULKEND_MAX_COLOR_RTS] = {};
+    for (uint32_t i = 0; i < pass->rt_count; ++i) {
+        rt_inactive[i] = (!is_msaa && !has_input_attachments &&
+                          pass->rts[i].guest_va == 0ULL &&
+                          pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
+                          pass->rts[i].write_disable);
+    }
+
     /* Create or reuse 1x MRT color attachment images (Workstream 3A.2 resident VRAM cache). */
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
+        if (rt_inactive[i] && !use_legacy_rp) {
+            continue;
+        }
         if (!is_msaa && pass->rts[i].guest_va != 0 &&
             rt_fmts[i].bytes_per_block > 0u) {
             ResidentSurfaceKey rkey{};
@@ -5521,6 +5535,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         coalesce_into_open_rp = true;
         for (uint32_t i = 0; i < pass->rt_count; ++i) {
             const bool slot_coalesceable =
+                (rt_inactive[i] && batch_.active_rp.color_views[i] == VK_NULL_HANDLE) ||
                 (resident_rts[i] != nullptr &&
                  pass->rts[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
                  rt_resident_preserved[i] &&
@@ -5644,7 +5659,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     bool all_rt_persistent = !has_input_attachments ? (dummy_tex_view_ != VK_NULL_HANDLE) : !is_msaa;
     if (has_input_attachments) {
         for (uint32_t i = 0; i < pass->rt_count && all_rt_persistent; ++i) {
-            if (!resident_rts[i] && !transient_rts[i]) all_rt_persistent = false;
+            if (!resident_rts[i] && !transient_rts[i] && !rt_inactive[i]) all_rt_persistent = false;
         }
     }
 
@@ -5929,6 +5944,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
         /* Transition color RTs (and MSAA attachments) and D/S attachment to attachment layouts. */
         for (uint32_t i = 0; i < pass->rt_count; ++i) {
+            if (rt_inactive[i] && !use_legacy_rp) {
+                prof_totals_.pruned_rt_barriers++;
+                continue;
+            }
             if (rt_resident_preserved[i] && resident_rts[i]) {
                 /* Always emit an execution+memory barrier when starting a new render pass on a
                  * preserved resident RT, even if current_layout == rt_att_layout, so prior
@@ -5973,6 +5992,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 resident_rts[i]->last_access_mask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             } else if (transient_rts[i] != nullptr) {
                 const VkImageLayout old_l = transient_rts[i]->current_layout;
+                if (rt_inactive[i] && old_l == rt_att_layout) {
+                    prof_totals_.pruned_rt_barriers++;
+                    continue;
+                }
                 if (old_l == rt_att_layout) {
                     prof_totals_.same_layout_att_barriers++;
                 }
@@ -6121,6 +6144,12 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         for (uint32_t i = 0; i < pass->rt_count; ++i) {
             color_atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
             color_atts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            if (rt_inactive[i] && !use_legacy_rp) {
+                color_atts[i].imageView = VK_NULL_HANDLE;
+                color_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                color_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                continue;
+            }
             color_atts[i].loadOp = pass->rts[i].load_op;
             color_atts[i].storeOp = pass->rts[i].store_op;
             std::memcpy(color_atts[i].clearValue.color.float32, pass->rts[i].clear_color, 16u);
@@ -6500,6 +6529,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (track_cmd_state && bind < VULKEND_MAX_VERTEX_BINDINGS &&
                 cs.vbs[bind].buffer == b && cs.vbs[bind].offset == off) {
                 prof_totals_.cmd_state_skips++;
+                prof_totals_.vb_ib_bind_skips++;
             } else {
                 vk_.cmd_bind_vertex_buffers(cmd, bind, 1, &b, &off);
                 if (track_cmd_state && bind < VULKEND_MAX_VERTEX_BINDINGS) {
@@ -6525,6 +6555,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (track_cmd_state && cs.ib_buffer == ib_alloc.buffer &&
             cs.ib_offset == ib_alloc.offset && cs.ib_type == bound_index_type) {
             prof_totals_.cmd_state_skips++;
+            prof_totals_.vb_ib_bind_skips++;
         } else {
             vk_.cmd_bind_index_buffer(cmd, ib_alloc.buffer, ib_alloc.offset, bound_index_type);
             if (track_cmd_state) {
@@ -6587,6 +6618,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         keep_rp_open = true;
         for (uint32_t i = 0; i < pass->rt_count; ++i) {
             const bool slot_keepable =
+                rt_inactive[i] ||
                 (resident_rts[i] != nullptr &&
                  pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE) ||
                 (transient_rts[i] != nullptr);
