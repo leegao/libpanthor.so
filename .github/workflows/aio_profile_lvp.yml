@@ -98,15 +98,23 @@ jobs:
             exit 1
           fi
 
-      - name: Configure and build panthor_emu (RelWithDebInfo)
+      - name: Configure and build panthor_emu and VkLayer_wsi_noop (RelWithDebInfo)
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPANTHOR_BUILD_KERNEL_EMUS=ON
-          cmake --build build -j"$(nproc)" --target panthor_emu
-          test -f build/libpanthor_emu.so
+          cmake --build build -j"$(nproc)" --target panthor_emu VkLayer_wsi_noop
+          for f in \
+            build/libpanthor_emu.so \
+            build/tools/wsi_noop_layer/libVkLayer_wsi_noop.so \
+            build/tools/wsi_noop_layer/VkLayer_wsi_noop.json; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: expected build output missing: $f" >&2
+              exit 1
+            fi
+          done
 
       - name: Download AIO-Graphics-Test
         run: |
@@ -123,6 +131,7 @@ jobs:
           path: |
             build/libpanthor_emu.so
             build/CMakeCache.txt
+            build/tools/wsi_noop_layer/
             third_party/prebuilts/vulkan_panfrost/headed/
             AIO-Graphics-Test-64bit.exe
           retention-days: 1
@@ -265,12 +274,13 @@ jobs:
             echo "ERROR: invalid bench_sec='$BENCH_SEC'" >&2
             exit 1
           fi
-          RUN_TIMEOUT=$((BENCH_SEC + 30))
+          RUN_TIMEOUT=$((BENCH_SEC + 60))
           APP_EXE="$PWD/AIO-Graphics-Test-64bit.exe"
           OUT_DIR="$PWD/profile_out/${MODE_ID}"
           mkdir -p "$OUT_DIR/screenshots/gpu_pass_timing" "$OUT_DIR/screenshots/perf"
 
-          # Start headless Xvfb for Wine windowing and x11grab screenshots.
+          # Start headless Xvfb for Wine windowing (PanVK WSI itself is handled
+          # by VK_LAYER_PANTHOR_wsi_noop since Xvfb has no DRI3 device).
           Xvfb "$XVFB_DISPLAY" -screen 0 "$XVFB_GEOM" -nolisten tcp >/tmp/xvfb.log 2>&1 &
           XVFB_PID=$!
           cleanup() {
@@ -288,6 +298,10 @@ jobs:
             "DISPLAY=$XVFB_DISPLAY"
             "WINE_BIN=$WINE_BIN"
             "WINEPREFIX=$WINEPREFIX"
+            "VK_LAYER_PATH=$PWD/build/tools/wsi_noop_layer"
+            "VK_INSTANCE_LAYERS=VK_LAYER_PANTHOR_wsi_noop"
+            "WSI_NOOP_DUMP_INTERVAL_SEC=10"
+            "WSI_NOOP_ZEROCOPY_PRESENT=0"
             "VULKEND_UNCAPPED=1"
             "VULKEND_HOST_ICD=$VULKEND_HOST_ICD"
             "VULKEND_PROFILE=2"
@@ -301,22 +315,17 @@ jobs:
           # read -r -a safely splits the fixed matrix argument string
           read -r -a MODE_ARGS <<< "$MODE_ARGS_STR"
 
-          capture_screenshots() {
-            local target_pid="$1"
-            local shot_dir="$2"
-            local elapsed=0
-            while kill -0 "$target_pid" >/dev/null 2>&1; do
-              sleep 10 &
-              local sleep_pid=$!
-              wait "$sleep_pid" || true
-              kill -0 "$target_pid" >/dev/null 2>&1 || break
-              elapsed=$((elapsed + 10))
-              local out_png
-              out_png="$(printf "%s/t%03ds.png" "$shot_dir" "$elapsed")"
-              ffmpeg -y -loglevel error -f x11grab -video_size "$XVFB_SIZE" \
-                -i "$XVFB_DISPLAY" -frames:v 1 "$out_png" </dev/null >/dev/null 2>&1 || true
-              echo "[screenshot] saved $out_png"
+          convert_ppms_to_png() {
+            local shot_dir="$1"
+            local ppm png
+            shopt -s nullglob
+            for ppm in "$shot_dir"/*.ppm; do
+              png="${ppm%.ppm}.png"
+              ffmpeg -y -loglevel error -i "$ppm" "$png" </dev/null >/dev/null 2>&1 || true
+              rm -f "$ppm"
+              echo "[screenshot] saved $png"
             done
+            shopt -u nullglob
           }
 
           save_bench_file() {
@@ -339,19 +348,17 @@ jobs:
           echo "=== Pass 1: --gpu-pass-timing (${MODE_ID}: ${MODE_ARGS_STR}, ${BENCH_SEC}s) ==="
           rm -rf "AIO Results/Benchmark"
           set +e
-          env "${COMMON_ENV[@]}" "VULKEND_GPU_PASS_TIMING=1" \
-            timeout --kill-after=5 "$RUN_TIMEOUT" \
+          env "${COMMON_ENV[@]}" \
+            "VULKEND_GPU_PASS_TIMING=1" \
+            "WSI_NOOP_DUMP_PATH=$OUT_DIR/screenshots/gpu_pass_timing/frame" \
+            timeout --signal=INT --kill-after=10 "$RUN_TIMEOUT" \
             ./tools/run_dxvk_app.sh "$APP_EXE" "${MODE_ARGS[@]}" --bench "$BENCH_SEC" --autoclose 1 \
-            > "$OUT_DIR/gpu_pass_timing.log" 2>&1 &
-          PASS1_PID=$!
-          capture_screenshots "$PASS1_PID" "$OUT_DIR/screenshots/gpu_pass_timing" &
-          SHOT1_PID=$!
-          wait "$PASS1_PID"
+            > "$OUT_DIR/gpu_pass_timing.log" 2>&1
           PASS1_RC=$?
-          kill "$SHOT1_PID" >/dev/null 2>&1 || true
-          wait "$SHOT1_PID" >/dev/null 2>&1 || true
           set -e
           echo "[pass1] exit code: $PASS1_RC"
+          tail -n 30 "$OUT_DIR/gpu_pass_timing.log" || true
+          convert_ppms_to_png "$OUT_DIR/screenshots/gpu_pass_timing"
           save_bench_file "$OUT_DIR/bench_gpu_pass_timing.txt"
           "$WINESERVER_BIN" -k >/dev/null 2>&1 || true
           sleep 1
@@ -364,6 +371,7 @@ jobs:
           PERF_STATUS="unavailable"
           PERF_DATA="$OUT_DIR/${MODE_ID}.perf.data"
           sudo sysctl -w kernel.perf_event_paranoid=-1 >/dev/null 2>&1 || true
+          sudo sysctl -w kernel.kptr_restrict=0 >/dev/null 2>&1 || true
 
           if command -v perf >/dev/null 2>&1; then
             PARANOID="$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 4)"
@@ -373,17 +381,12 @@ jobs:
             else
               set +e
               env "${COMMON_ENV[@]}" \
-                timeout --kill-after=5 "$RUN_TIMEOUT" \
+                "WSI_NOOP_DUMP_PATH=$OUT_DIR/screenshots/perf/frame" \
+                timeout --signal=INT --kill-after=15 "$RUN_TIMEOUT" \
                 perf record --no-buildid-mmap -F 999 -g --call-graph dwarf -o "$PERF_DATA" -- \
                 ./tools/run_dxvk_app.sh "$APP_EXE" "${MODE_ARGS[@]}" --bench "$BENCH_SEC" --autoclose 1 \
-                > "$OUT_DIR/perf.log" 2>&1 &
-              PASS2_PID=$!
-              capture_screenshots "$PASS2_PID" "$OUT_DIR/screenshots/perf" &
-              SHOT2_PID=$!
-              wait "$PASS2_PID"
+                > "$OUT_DIR/perf.log" 2>&1
               PASS2_RC=$?
-              kill "$SHOT2_PID" >/dev/null 2>&1 || true
-              wait "$SHOT2_PID" >/dev/null 2>&1 || true
               set -e
               echo "[pass2] perf record exit code: $PASS2_RC"
 
@@ -394,17 +397,12 @@ jobs:
                 sleep 1
                 set +e
                 env "${COMMON_ENV[@]}" \
-                  timeout --kill-after=5 "$RUN_TIMEOUT" \
+                  "WSI_NOOP_DUMP_PATH=$OUT_DIR/screenshots/perf/frame" \
+                  timeout --signal=INT --kill-after=15 "$RUN_TIMEOUT" \
                   perf record --no-buildid-mmap -e task-clock:u -F 999 -g --call-graph dwarf -o "$PERF_DATA" -- \
                   ./tools/run_dxvk_app.sh "$APP_EXE" "${MODE_ARGS[@]}" --bench "$BENCH_SEC" --autoclose 1 \
-                  >> "$OUT_DIR/perf.log" 2>&1 &
-                PASS2_PID=$!
-                capture_screenshots "$PASS2_PID" "$OUT_DIR/screenshots/perf" &
-                SHOT2_PID=$!
-                wait "$PASS2_PID"
+                  >> "$OUT_DIR/perf.log" 2>&1
                 PASS2_RC=$?
-                kill "$SHOT2_PID" >/dev/null 2>&1 || true
-                wait "$SHOT2_PID" >/dev/null 2>&1 || true
                 set -e
                 echo "[pass2] perf task-clock:u exit code: $PASS2_RC"
               fi
@@ -417,6 +415,7 @@ jobs:
                 DEBUGINFOD_URLS="" perf report -i "$PERF_DATA" --stdio --no-inline \
                   --percent-limit 1.0 --sort overhead,dso,symbol \
                   | head -n 120 > "$OUT_DIR/perf_children.txt" 2>&1 || true
+                head -n 30 "$OUT_DIR/perf_top.txt" || true
               else
                 PERF_STATUS="empty perf.data"
                 cp -f "$OUT_DIR/perf.log" "$OUT_DIR/perf_top.txt" 2>/dev/null || true
@@ -426,6 +425,8 @@ jobs:
           else
             echo "[perf] Warning: 'perf' not found in PATH." | tee "$OUT_DIR/perf_top.txt" "$OUT_DIR/perf_children.txt"
           fi
+          tail -n 30 "$OUT_DIR/perf.log" || true
+          convert_ppms_to_png "$OUT_DIR/screenshots/perf"
           save_bench_file "$OUT_DIR/bench_perf.txt"
 
           # If perf was unavailable/blocked, still run pass 2 without perf so we get clean steady-state + screenshots.
@@ -434,17 +435,13 @@ jobs:
             sleep 1
             set +e
             env "${COMMON_ENV[@]}" \
-              timeout --kill-after=5 "$RUN_TIMEOUT" \
+              "WSI_NOOP_DUMP_PATH=$OUT_DIR/screenshots/perf/frame" \
+              timeout --signal=INT --kill-after=10 "$RUN_TIMEOUT" \
               ./tools/run_dxvk_app.sh "$APP_EXE" "${MODE_ARGS[@]}" --bench "$BENCH_SEC" --autoclose 1 \
-              > "$OUT_DIR/perf.log" 2>&1 &
-            PASS2_PID=$!
-            capture_screenshots "$PASS2_PID" "$OUT_DIR/screenshots/perf" &
-            SHOT2_PID=$!
-            wait "$PASS2_PID"
+              > "$OUT_DIR/perf.log" 2>&1
             PASS2_RC=$?
-            kill "$SHOT2_PID" >/dev/null 2>&1 || true
-            wait "$SHOT2_PID" >/dev/null 2>&1 || true
             set -e
+            convert_ppms_to_png "$OUT_DIR/screenshots/perf"
             save_bench_file "$OUT_DIR/bench_perf.txt"
           fi
 

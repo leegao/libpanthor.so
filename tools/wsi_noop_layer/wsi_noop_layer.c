@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
@@ -103,6 +104,8 @@ struct wsi_swapchain {
 	VkDeviceMemory memories[WSI_NOOP_MAX_IMAGES];
 	uint32_t next_index;
 	uint64_t presented_frames;
+	uint64_t last_dump_sec;
+	uint64_t start_sec;
 };
 
 #define WSI_SURFACE_MAGIC   0x57534953U /* 'WSIS' */
@@ -1301,10 +1304,33 @@ static VKAPI_ATTR VkResult VKAPI_CALL wsi_QueuePresentKHR(
 			sc->presented_frames++;
 			const char *dump_path = getenv("WSI_NOOP_DUMP_PATH");
 			if (dump_path && dump_path[0] != '\0' && pPresentInfo->pImageIndices) {
-				const char *df_env = getenv("WSI_NOOP_DUMP_FRAME");
-				uint64_t target_frame = (df_env && df_env[0]) ? (uint64_t)strtoull(df_env, NULL, 10) : 1ULL;
-				if (sc->presented_frames == target_frame) {
-					wsi_dump_swapchain_image_ppm(wd, queue, sc, pPresentInfo->pImageIndices[i], dump_path);
+				const char *interval_env = getenv("WSI_NOOP_DUMP_INTERVAL_SEC");
+				uint64_t interval_sec = (interval_env && interval_env[0]) ?
+					(uint64_t)strtoull(interval_env, NULL, 10) : 0ULL;
+				if (interval_sec > 0ULL) {
+					struct timespec ts;
+					if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+						uint64_t now_sec = (uint64_t)ts.tv_sec;
+						if (sc->start_sec == 0ULL) {
+							sc->start_sec = now_sec;
+							sc->last_dump_sec = now_sec;
+						}
+						if (now_sec - sc->last_dump_sec >= interval_sec) {
+							char out_path[1024];
+							uint64_t elapsed = now_sec - sc->start_sec;
+							sc->last_dump_sec = now_sec;
+							snprintf(out_path, sizeof(out_path), "%s_t%03llus.ppm",
+								 dump_path, (unsigned long long)elapsed);
+							wsi_dump_swapchain_image_ppm(wd, queue, sc,
+								pPresentInfo->pImageIndices[i], out_path);
+						}
+					}
+				} else {
+					const char *df_env = getenv("WSI_NOOP_DUMP_FRAME");
+					uint64_t target_frame = (df_env && df_env[0]) ? (uint64_t)strtoull(df_env, NULL, 10) : 1ULL;
+					if (sc->presented_frames == target_frame) {
+						wsi_dump_swapchain_image_ppm(wd, queue, sc, pPresentInfo->pImageIndices[i], dump_path);
+					}
 				}
 			}
 		}
