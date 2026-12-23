@@ -88,3 +88,4 @@ AIO Results/
 profile_bundle_*.zip
 *.dxvk-cache
 VP_VULKANINFO_*.json
+profile_bundle*

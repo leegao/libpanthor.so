@@ -1109,22 +1109,31 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     struct SrtTableCacheCtx {
         VulkanRuntime *rt;
         decltype(hash_table_surfaces) *hash_surfs;
+        uint64_t table_hashes[64] = {};
+        uint8_t table_hash_valid[64] = {};
     } tbl_ctx{this, &hash_table_surfaces};
     vulkend::gpu::SrtTableCacheLookup tbl_cache_lookup{};
     tbl_cache_lookup.user = &tbl_ctx;
     tbl_cache_lookup.try_reuse = [](void *user, uint32_t tbl_as, uint32_t table_idx,
-                                    const uint32_t res_words[4], uint64_t /*tbl_addr*/,
+                                    const uint32_t res_words[4], uint64_t tbl_addr,
                                     size_t tbl_bytes, const uint32_t *table_ptr,
                                     vulkend::gpu::SrtTable *out_tbl) -> bool {
         auto *ctx = static_cast<SrtTableCacheCtx *>(user);
+        const uint64_t ph = fast_hash64(table_ptr, tbl_bytes);
+        if (table_idx < 64u) {
+            ctx->table_hashes[table_idx] = ph;
+            ctx->table_hash_valid[table_idx] = 1u;
+        }
         SrtTableCacheKey tkey{};
         tkey.as_nr = tbl_as;
         tkey.table_idx = table_idx;
-        std::memcpy(tkey.res_words, res_words, sizeof(tkey.res_words));
+        tkey.res_flags = res_words[1] >> 24;
+        tkey.res_word2 = res_words[2];
+        tkey.res_word3 = res_words[3];
+        tkey.tbl_bytes = static_cast<uint32_t>(tbl_bytes);
+        tkey.payload_hash = ph;
         auto it = ctx->rt->srt_table_cache_.find(tkey);
         if (it == ctx->rt->srt_table_cache_.end()) return false;
-        const uint64_t ph = fast_hash64(table_ptr, tbl_bytes);
-        if (ph != it->second.payload_hash) return false;
         if (!it->second.table.textures.empty()) {
             bool sok = false;
             const uint64_t sh = (*ctx->hash_surfs)(tbl_as, it->second.table, &sok);
@@ -1133,6 +1142,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         it->second.lru_tick = ++ctx->rt->srt_table_cache_lru_;
         ctx->rt->prof_totals_.srdt_table_cache_hits++;
         *out_tbl = it->second.table;
+        out_tbl->address = tbl_addr;
         return true;
     };
     tbl_cache_lookup.store = [](void *user, uint32_t tbl_as, uint32_t table_idx,
@@ -1143,10 +1153,21 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         bool sok = true;
         const uint64_t sh = tbl.textures.empty() ? 0ULL : (*ctx->hash_surfs)(tbl_as, tbl, &sok);
         if (!sok) return;
+        const uint64_t ph = (table_idx < 64u && ctx->table_hash_valid[table_idx])
+                                ? ctx->table_hashes[table_idx]
+                                : fast_hash64(table_ptr, tbl_bytes);
+        if (table_idx < 64u) {
+            ctx->table_hashes[table_idx] = ph;
+            ctx->table_hash_valid[table_idx] = 1u;
+        }
         SrtTableCacheKey tkey{};
         tkey.as_nr = tbl_as;
         tkey.table_idx = table_idx;
-        std::memcpy(tkey.res_words, res_words, sizeof(tkey.res_words));
+        tkey.res_flags = res_words[1] >> 24;
+        tkey.res_word2 = res_words[2];
+        tkey.res_word3 = res_words[3];
+        tkey.tbl_bytes = static_cast<uint32_t>(tbl_bytes);
+        tkey.payload_hash = ph;
         if (ctx->rt->srt_table_cache_.size() >= kMaxSrtTableCacheEntries &&
             ctx->rt->srt_table_cache_.find(tkey) == ctx->rt->srt_table_cache_.end()) {
             auto victim = ctx->rt->srt_table_cache_.begin();
@@ -1158,7 +1179,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
             }
         }
         auto &ent = ctx->rt->srt_table_cache_[tkey];
-        ent.payload_hash = fast_hash64(table_ptr, tbl_bytes);
+        ent.payload_hash = ph;
         ent.surfaces_hash = sh;
         ent.lru_tick = ++ctx->rt->srt_table_cache_lru_;
         ent.table = tbl;
@@ -1184,8 +1205,25 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         return true;
     }
 
-    bool pay_ok = false;
-    const uint64_t pay_hash = hash_tables_payload(decoded, &pay_ok);
+    /* v152 P4.12: Fold already-computed per-table payload hashes without re-reading guest memory. */
+    bool pay_ok = true;
+    uint64_t pay_hash = 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(decoded.size()) << 32);
+    for (const auto &tbl : decoded) {
+        if (tbl.address == 0 || tbl.size_bytes == 0 || tbl.size_bytes > 65536u) continue;
+        uint64_t th = 0ULL;
+        if (tbl.table_idx < 64u && tbl_ctx.table_hash_valid[tbl.table_idx]) {
+            th = tbl_ctx.table_hashes[tbl.table_idx];
+        } else {
+            bool tok = false;
+            th = fast_hash64_guest(mem_, as_nr, tbl.address, static_cast<size_t>(tbl.size_bytes), &tok);
+            if (!tok) {
+                pay_ok = false;
+                break;
+            }
+        }
+        pay_hash = (pay_hash ^ th ^ (tbl.address * 0xbf58476d1ce4e5b9ULL)) * 0x94d049bb133111ebULL;
+    }
+    if (pay_hash == 0ULL) pay_hash = 1ULL;
     if (!pay_ok) {
         static thread_local std::vector<vulkend::gpu::SrtTable> s_fallback2;
         s_fallback2 = std::move(decoded);
@@ -2734,15 +2772,17 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
 
-    /* v151 P4.10: Identify inactive/discarded RT slots (e.g. DX11 rts=8 with only RT0 bound).
-     * Under VK_KHR_dynamic_rendering (!use_legacy_rp), these slots use imageView=VK_NULL_HANDLE,
-     * skipping transient image lookups, layout barriers, and RADV CB/CMASK/DCC work. */
+    /* v151 P4.10 + v152 P4.10b: Identify inactive/discarded RT slots (e.g. DX11 rts=8 with only RT0 bound).
+     * When !is_msaa && !has_input_attachments && guest_va == 0 && store_op == DONT_CARE, the slot has no
+     * guest backing, no MSAA resolve, and no input-attachment reader — writes are 100% unobservable even
+     * if PanVK/DXVK leaves write_disable=false. Under VK_KHR_dynamic_rendering (!use_legacy_rp), binding
+     * imageView=VK_NULL_HANDLE cleanly discards writes per VUID-vkCmdDraw-colorAttachmentCount-06179 while
+     * skipping transient image lookups, layout barriers, and RADV CB/CMASK/DCC programming. */
     bool rt_inactive[VULKEND_MAX_COLOR_RTS] = {};
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         rt_inactive[i] = (!is_msaa && !has_input_attachments &&
                           pass->rts[i].guest_va == 0ULL &&
-                          pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
-                          pass->rts[i].write_disable);
+                          pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE);
     }
 
     /* Create or reuse 1x MRT color attachment images (Workstream 3A.2 resident VRAM cache). */
@@ -4580,6 +4620,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const bool gfx_uses_bda_tex_or_attr =
         (pass->frag_use_bda_tex || pass->vs_use_bda_attr || pass->vs_use_bda_tex);
     bool use_gfx_gpu_desc_walk = false;
+    double srdt_parse_this_ms = 0.0;
     if (env_.fast_uma_desc && env_.persistent_gpu_pt && has_bda_ &&
         gpu_pt_scratch_.valid() &&
         pass->as_nr < kMaxGpuPtAs && gpu_pts_[pass->as_nr] && gpu_pts_[pass->as_nr]->initialized() &&
@@ -4595,6 +4636,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             pt_page_mapped(pass->vs_vary_srdt_va)) {
             use_gfx_gpu_desc_walk = true;
             if (gfx_uses_bda_tex_or_attr) {
+                const auto t_gfx_srdt0 = prof_fine ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
                 /* Decode SRDTs via O(1) bo_gen-cached decoder and confirm all referenced
                  * texture/attribute plane VAs are present in the persistent GPU PT. */
                 if (pass->fs_srdt_va != 0 && pass->fs_srt_table_count > 0) {
@@ -4635,6 +4678,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                       !srdt_planes_mapped_cached_locked(pass->as_nr, eff_vary_va, eff_vary_cnt,
                                                         eff_vary, pass->vs_use_bda_tex, pass->vs_use_bda_attr)))) {
                     use_gfx_gpu_desc_walk = false;
+                }
+                if (prof_fine) {
+                    const auto t_gfx_srdt1 = std::chrono::steady_clock::now();
+                    srdt_parse_this_ms = std::chrono::duration<double, std::milli>(t_gfx_srdt1 - t_gfx_srdt0).count();
+                    prof_totals_.srdt_parse_ms += srdt_parse_this_ms;
                 }
             }
         }
@@ -4710,7 +4758,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const auto t_gfx_pso0 = prof_fine ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
     if (prof_fine) {
-        prof_totals_.vb_ib_ms += std::chrono::duration<double, std::milli>(t_gfx_pso0 - t_gfx_state0).count();
+        const double state_total_ms = std::chrono::duration<double, std::milli>(t_gfx_pso0 - t_gfx_state0).count();
+        prof_totals_.vb_ib_ms += std::max(0.0, state_total_ms - srdt_parse_this_ms);
         prof_totals_.desc_parse_ms += std::chrono::duration<double, std::milli>(t_gfx_pso0 - t_gfx_entry).count();
     }
     const uint64_t sh_misses_before = stats ? stats->shader_module_misses : 0u;

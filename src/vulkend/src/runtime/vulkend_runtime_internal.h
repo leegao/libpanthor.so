@@ -740,6 +740,8 @@ struct VulkendProfTotals {
     uint64_t pruned_rt_barriers = 0;
     uint64_t vb_ib_bind_skips = 0;
     uint64_t exec_lock_splits = 0;
+    /* v152 P4.12 SRDT parse timing attribution (split out of vb_ib_ms) */
+    double srdt_parse_ms = 0.0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
     double gpu_pass_ms[4] = {};
     uint64_t gpu_pass_count[4] = {};
@@ -824,6 +826,7 @@ struct VulkendEnvConfig {
     bool diag_g2g_ww = false;
     uint32_t timeline_spin_us = 300u;
     bool timeline_spin_us_set = false;
+    bool timeline_spin_backoff = true;
     bool lazy_udmabuf = true;
     bool bda_tlb = true;
     bool async_xfer_queue = false;
@@ -1551,25 +1554,35 @@ private:
     std::unordered_map<SrdtDirHashKey, SrdtCacheKey, SrdtDirHashKeyHash> srdt_by_dir_hash_;
     uint64_t srdt_cache_lru_ = 0;
 
-    /* v144 P4.3: Per-table SRDT decode cache so static texture/sampler tables are
-     * reused when another table (e.g. rotating per-frame UBO) mutates in the same SRDT. */
+    /* v144 P4.3 + v152 P4.12: Content-addressed per-table SRDT decode cache.
+     * In Valhall Resource descriptors, res_words[0] is addr_lo and res_words[1][23:0] is
+     * addr_hi, while res_words[1][31:24] holds flags (contains_descriptors) and res_words[2..3]
+     * hold size/metadata. Keying on (as_nr, table_idx, res_flags, res_word2, res_word3,
+     * tbl_bytes, payload_hash) is 100% invariant to rotating ring-buffer VAs. */
     struct SrtTableCacheKey {
         uint32_t as_nr = 0;
         uint32_t table_idx = 0;
-        uint32_t res_words[4] = {};
+        uint32_t res_flags = 0;
+        uint32_t res_word2 = 0;
+        uint32_t res_word3 = 0;
+        uint32_t tbl_bytes = 0;
+        uint64_t payload_hash = 0;
         bool operator==(const SrtTableCacheKey &o) const {
             return as_nr == o.as_nr && table_idx == o.table_idx &&
-                   res_words[0] == o.res_words[0] && res_words[1] == o.res_words[1] &&
-                   res_words[2] == o.res_words[2] && res_words[3] == o.res_words[3];
+                   res_flags == o.res_flags && res_word2 == o.res_word2 &&
+                   res_word3 == o.res_word3 && tbl_bytes == o.tbl_bytes &&
+                   payload_hash == o.payload_hash;
         }
     };
     struct SrtTableCacheKeyHash {
         size_t operator()(const SrtTableCacheKey &k) const {
-            uint64_t h = (static_cast<uint64_t>(k.res_words[0]) |
-                          (static_cast<uint64_t>(k.res_words[1]) << 32)) ^
-                         ((static_cast<uint64_t>(k.res_words[2]) |
-                           (static_cast<uint64_t>(k.res_words[3]) << 32)) * 0x9e3779b97f4a7c15ULL);
-            h ^= (static_cast<uint64_t>(k.as_nr) << 40) ^ (static_cast<uint64_t>(k.table_idx) << 16);
+            uint64_t h = k.payload_hash ^
+                         ((static_cast<uint64_t>(k.res_word2) |
+                           (static_cast<uint64_t>(k.res_word3) << 32)) * 0x9e3779b97f4a7c15ULL);
+            h ^= (static_cast<uint64_t>(k.as_nr) << 44) ^
+                 (static_cast<uint64_t>(k.table_idx) << 28) ^
+                 (static_cast<uint64_t>(k.res_flags) << 20) ^
+                 static_cast<uint64_t>(k.tbl_bytes);
             h ^= h >> 33;
             h *= 0xff51afd7ed558ccdULL;
             h ^= h >> 33;
@@ -1741,6 +1754,7 @@ private:
     std::atomic<uint64_t> prof_timeline_sync_waits_{0u};
     mutable std::atomic<uint64_t> prof_timeline_spin_hits_{0u};
     mutable std::atomic<uint64_t> prof_timeline_spin_fallbacks_{0u};
+    mutable std::atomic<uint64_t> prof_timeline_spin_polls_{0u};
     mutable std::atomic<uint64_t> prof_uma_lazy_imports_{0u};
     bool srdt_planes_mapped_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
                                           const std::vector<vulkend::gpu::SrtTable> &tbls,

@@ -13,6 +13,7 @@ SKIP_TRACE=0
 DO_PERF=0
 GPU_PASS_TIMING=0
 DIAG_WW=0
+WSI_HOST_PRESENT=0
 OUT_ZIP=""
 RADV_ICD="${RADV_ICD:-/usr/share/vulkan/icd.d/radeon_icd.json}"
 
@@ -35,6 +36,7 @@ Options:
   --perf               Capture Linux perf record -g top symbols (no VULKEND_TRACE_JSON)
   --gpu-pass-timing    Enable VULKEND_GPU_PASS_TIMING=1 on profile runs
   --diag-ww            Enable VULKEND_DIAG_G2G_WW=1 on profile runs
+  --wsi-host-present   Enable VULKEND_WSI_HOST_PRESENT=1 (Path B zero-copy WSI present)
   --out <path.zip>     Override output zip path
   -h, --help           Show this help
 EOF
@@ -51,6 +53,7 @@ while [[ $# -gt 0 ]]; do
         --perf)      DO_PERF=1; shift ;;
         --gpu-pass-timing) GPU_PASS_TIMING=1; shift ;;
         --diag-ww)   DIAG_WW=1; shift ;;
+        --wsi-host-present) WSI_HOST_PRESENT=1; shift ;;
         --out)       OUT_ZIP="$2"; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
         *)           echo "Unknown option: $1" >&2; usage; exit 1 ;;
@@ -100,6 +103,9 @@ if [[ "$GPU_PASS_TIMING" -eq 1 || "${VULKEND_GPU_PASS_TIMING:-0}" == "1" ]]; the
 fi
 if [[ "$DIAG_WW" -eq 1 || "${VULKEND_DIAG_G2G_WW:-0}" == "1" ]]; then
     COMMON_ENV+=("VULKEND_DIAG_G2G_WW=1")
+fi
+if [[ "$WSI_HOST_PRESENT" -eq 1 || "${VULKEND_WSI_HOST_PRESENT:-0}" == "1" ]]; then
+    COMMON_ENV+=("VULKEND_WSI_HOST_PRESENT=1")
 fi
 
 echo "[bundle] Output: $OUT_ZIP"
