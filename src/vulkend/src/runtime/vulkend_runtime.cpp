@@ -2036,6 +2036,8 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"tightened_att_barriers\":" << prof_totals_.tightened_att_barriers
         << ",\"push_desc_skips\":" << prof_totals_.push_desc_skips
         << ",\"srdt_table_cache_hits\":" << prof_totals_.srdt_table_cache_hits
+        << ",\"ww_arm_reuse_hits\":" << prof_totals_.ww_arm_reuse_hits
+        << ",\"srdt_batch_hits\":" << prof_totals_.srdt_batch_hits
         << "}}\n";
     ofs << "]}\n";
     ofs.close();
@@ -2073,7 +2075,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
                      "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu "
                      "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu "
-                     "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu\n",
+                     "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2186,7 +2188,9 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.linear_uma_rt_creates),
                      static_cast<unsigned long long>(prof_totals_.tightened_att_barriers),
                      static_cast<unsigned long long>(prof_totals_.push_desc_skips),
-                     static_cast<unsigned long long>(prof_totals_.srdt_table_cache_hits));
+                     static_cast<unsigned long long>(prof_totals_.srdt_table_cache_hits),
+                     static_cast<unsigned long long>(prof_totals_.ww_arm_reuse_hits),
+                     static_cast<unsigned long long>(prof_totals_.srdt_batch_hits));
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
             const double gfx_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kGfxPass)];
             const uint64_t gfx_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kGfxPass)];
@@ -5431,11 +5435,16 @@ bool VulkanRuntime::try_import_dmabuf_buffer(int dmabuf_fd, size_t size,
     mai.allocationSize = std::max<VkDeviceSize>(static_cast<VkDeviceSize>(size), mem_req.size);
     mai.memoryTypeIndex = mem_type;
 
-    /* Try non-dedicated import first so linear resident VkImages can alias this slab (v143 P3.2).
+    /* v146 P3.2 hygiene: Only attempt non-dedicated import when VULKEND_LINEAR_UMA_RT=1
+     * needs linear resident VkImages to alias this slab; otherwise preserve dedicated
+     * dma-buf import directly (matching v142 RADV/amdgpu behavior).
      * Per Vulkan spec, vkAllocateMemory only consumes dmabuf_fd on VK_SUCCESS. */
     bool used_dedicated = false;
     VkDeviceMemory mem = VK_NULL_HANDLE;
-    vr = vk_.alloc_mem(device_, &mai, nullptr, &mem);
+    vr = VK_ERROR_UNKNOWN;
+    if (env_.linear_uma_rt) {
+        vr = vk_.alloc_mem(device_, &mai, nullptr, &mem);
+    }
     if (vr != VK_SUCCESS) {
         VkMemoryDedicatedAllocateInfo ded{};
         ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;

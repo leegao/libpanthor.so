@@ -867,6 +867,12 @@ bool VulkanRuntime::arm_surface_write_watch_locked(ResidentSurfaceEntry *e, size
         }
         return false;
     }
+    if (e->watch_host_ptr == hp && e->watch_len == watch_bytes && e->watch_gen != 0u &&
+        write_watch_.is_clean(hp, watch_bytes, e->watch_gen)) {
+        /* v146 P4.7: Region is already PROT_READ armed and untouched by CPU; skip mutex + mprotect. */
+        prof_totals_.ww_arm_reuse_hits++;
+        return true;
+    }
     if (e->watch_host_ptr != nullptr &&
         (e->watch_host_ptr != hp || e->watch_len != watch_bytes)) {
         write_watch_.unarm_region(e->watch_host_ptr, e->watch_len);
@@ -971,6 +977,33 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     const size_t dir_bytes = static_cast<size_t>(clamped) * 16u;
     const SrdtCacheKey key{as_nr, srdt_va, clamped};
     auto existing_it = srdt_cache_.find(key);
+    /* v146 P4.6: Intra-batch O(1) fast-hit — within a single open batched VkCommandBuffer
+     * (batch_seq_), guest descriptor memory is immutable unless a GPU UMA/compute write
+     * overlapped it. Skip bo_gen lookup and guest-memory re-hashing on repeated draws. */
+    if (existing_it != srdt_cache_.end() &&
+        batch_.cmd != VK_NULL_HANDLE &&
+        existing_it->second.verified_batch_seq == batch_seq_ &&
+        existing_it->second.uma_write_epoch == uma_write_epoch_ &&
+        !has_pending_uma_writes_overlapping_locked(as_nr, srdt_va, dir_bytes)) {
+        bool tables_clean = true;
+        if (!batch_.uma_written_ranges.empty()) {
+            for (const auto &tbl : existing_it->second.tables) {
+                if (tbl.address == 0 || tbl.size_bytes == 0 || tbl.size_bytes > 65536u) continue;
+                if (has_pending_uma_writes_overlapping_locked(as_nr, tbl.address,
+                                                              static_cast<size_t>(tbl.size_bytes))) {
+                    tables_clean = false;
+                    break;
+                }
+            }
+        }
+        if (tables_clean) {
+            existing_it->second.lru_tick = ++srdt_cache_lru_;
+            prof_totals_.srdt_cache_hits++;
+            prof_totals_.srdt_batch_hits++;
+            *out_tables = &existing_it->second.tables;
+            return true;
+        }
+    }
     uint64_t cur_dir_bo_gen = 0u;
     bool cur_dir_no_mmap = false;
     const bool has_dir_bo_gen =
@@ -998,6 +1031,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         }
         if (all_bo_clean) {
             existing_it->second.lru_tick = ++srdt_cache_lru_;
+            existing_it->second.verified_batch_seq = batch_seq_;
             prof_totals_.srdt_cache_hits++;
             prof_totals_.srdt_bo_gen_hits++;
             *out_tables = &existing_it->second.tables;
@@ -1027,6 +1061,9 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         if (pay_ok && pay_hash == match_it->second.tables_hash) {
             match_it->second.lru_tick = ++srdt_cache_lru_;
             match_it->second.uma_write_epoch = uma_write_epoch_;
+            if (match_it == existing_it) {
+                match_it->second.verified_batch_seq = batch_seq_;
+            }
             if (match_it == existing_it && has_dir_bo_gen && cur_dir_no_mmap) {
                 match_it->second.dir_bo_gen = cur_dir_bo_gen;
                 match_it->second.dir_bo_no_mmap = true;
@@ -1175,6 +1212,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     entry.dir_bo_gen = has_dir_bo_gen ? cur_dir_bo_gen : 0u;
     entry.dir_bo_no_mmap = has_dir_bo_gen ? cur_dir_no_mmap : false;
     entry.uma_write_epoch = uma_write_epoch_;
+    entry.verified_batch_seq = batch_seq_;
     entry.pt_gen_tex_mapped = 0u;
     entry.pt_gen_attr_mapped = 0u;
     entry.table_bo_gens.clear();
@@ -1939,12 +1977,17 @@ bool VulkanRuntime::try_g2g_sync_overlapping_surfaces_locked(
         e.g2g_synced_clean = true;
         e.uma_write_epoch = uma_write_epoch_;
         update_flush_snapshot_locked();
-        unarm_surface_write_watch_locked(&e);
         e.last_guest_hash = 0;
         e.last_raw_guest_hash = 0;
         e.last_verified_batch_seq = 0;
+        /* v146 P4.7: vkCmdCopyImageToBuffer writes via GPU DMA (udmabuf), not CPU stores,
+         * so an already-armed PROT_READ watch stays valid and clean without unarm+rearm mprotect(). */
         if (env_.write_watch && g2g_bytes >= 4096u) {
-            (void)arm_surface_write_watch_locked(&e, g2g_bytes);
+            if (!arm_surface_write_watch_locked(&e, g2g_bytes)) {
+                unarm_surface_write_watch_locked(&e);
+            }
+        } else {
+            unarm_surface_write_watch_locked(&e);
         }
         record_uma_write_range_locked(e.key.as_nr, e.key.guest_va, g2g_bytes, &e.key);
         prof_totals_.comp_g2g_bda_copies++;

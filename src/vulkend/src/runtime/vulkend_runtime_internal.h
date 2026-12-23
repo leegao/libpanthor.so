@@ -727,6 +727,9 @@ struct VulkendProfTotals {
     /* v144 P4.2 & P4.3 counters */
     uint64_t push_desc_skips = 0;
     uint64_t srdt_table_cache_hits = 0;
+    /* v146 P4.6 & P4.7 counters */
+    uint64_t ww_arm_reuse_hits = 0;
+    uint64_t srdt_batch_hits = 0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
     double gpu_pass_ms[4] = {};
     uint64_t gpu_pass_count[4] = {};
@@ -1484,6 +1487,7 @@ private:
         uint64_t dir_bo_gen = 0;
         bool dir_bo_no_mmap = false;
         uint64_t uma_write_epoch = 0;
+        uint64_t verified_batch_seq = 0;
         std::vector<uint64_t> table_bo_gens;
         std::vector<uint8_t> table_bo_no_mmap;
         uint64_t lru_tick = 0;

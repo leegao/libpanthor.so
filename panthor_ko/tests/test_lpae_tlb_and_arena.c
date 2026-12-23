@@ -167,9 +167,33 @@ static int test_lpae_sw_tlb(void)
 	return 0;
 }
 
+static int test_mixed_virgin_and_recycled_subruns(void)
+{
+	ukshim_phys_arena_reset();
+	/* Allocate 2 pages, dirty them, and free them so pages [0..1] are recycled
+	 * while pages [2..15] remain virgin in g_slab_ever_used. */
+	uint64_t gpa_small = 0;
+	uint8_t *small = (uint8_t *)ukshim_phys_alloc_pages(2, &gpa_small);
+	CHECK(small != NULL);
+	memset(small, 0xA5, 2 * SZ_4K);
+	ukshim_phys_free_pages(small, 2);
+
+	/* Allocate a 16-page block overlapping the 2 recycled pages + 14 virgin pages. */
+	uint64_t gpa_big = 0;
+	uint8_t *big = (uint8_t *)ukshim_phys_alloc_pages(16, &gpa_big);
+	CHECK(big != NULL);
+	for (size_t i = 0; i < 16 * SZ_4K; i++) {
+		CHECK(big[i] == 0);
+	}
+	ukshim_phys_free_pages(big, 16);
+	return 0;
+}
+
 int main(void)
 {
 	if (test_virgin_and_recycled_arena_zeroing() != 0)
+		return 1;
+	if (test_mixed_virgin_and_recycled_subruns() != 0)
 		return 1;
 	if (test_lpae_sw_tlb() != 0)
 		return 1;

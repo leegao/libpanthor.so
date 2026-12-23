@@ -222,41 +222,128 @@ void *ukshim_phys_alloc_pages(size_t nr_pages, uint64_t *out_gpa)
 	if (out_gpa)
 		*out_gpa = UKSHIM_GPA_BASE + offset;
 
-	/* v145 P4.5b: Check whether any page in [found, found + nr_pages) was ever
-	 * allocated before and mark them all used. Virgin pages in a fresh memfd/mmap
-	 * are guaranteed zero by the OS kernel, so skipping memset avoids both the
-	 * userspace zero pass and eager minor page faults on untouched BO pages. */
-	bool needs_zero = false;
+	/* v146 P4.8: Collect only the specific contiguous dirty sub-runs where
+	 * g_slab_ever_used was non-zero, while marking [found, found + nr_pages) used.
+	 * Virgin pages in a fresh memfd/mmap are guaranteed zero by the OS kernel;
+	 * zeroing only previously-used sub-runs avoids faulting untouched virgin pages
+	 * when a multi-MiB BO overlaps even a single recycled page. */
+	struct dirty_run {
+		size_t rel_page;
+		size_t count;
+	};
+	struct dirty_run runs[64];
+	size_t nruns = 0;
+	bool overflow = false;
+	size_t min_dirty = nr_pages;
+	size_t max_dirty = 0;
 	{
 		size_t i = found;
 		size_t end = found + nr_pages;
-		while (i < end && (i & 63) != 0) {
-			uint64_t mask = 1ULL << (i & 63);
-			if (g_slab_ever_used[i >> 6] & mask)
-				needs_zero = true;
-			g_slab_ever_used[i >> 6] |= mask;
-			i++;
-		}
-		while (i + 64 <= end) {
-			if (g_slab_ever_used[i >> 6] != 0ULL)
-				needs_zero = true;
-			g_slab_ever_used[i >> 6] = ~0ULL;
-			i += 64;
-		}
+		size_t run_start = 0;
+		bool in_run = false;
 		while (i < end) {
-			uint64_t mask = 1ULL << (i & 63);
-			if (g_slab_ever_used[i >> 6] & mask)
-				needs_zero = true;
-			g_slab_ever_used[i >> 6] |= mask;
-			i++;
+			if ((i & 63) == 0 && i + 64 <= end) {
+				uint64_t prev = g_slab_ever_used[i >> 6];
+				g_slab_ever_used[i >> 6] = ~0ULL;
+				if (prev == 0ULL) {
+					if (in_run) {
+						size_t rel = run_start - found;
+						size_t cnt = i - run_start;
+						if (rel < min_dirty) min_dirty = rel;
+						if (rel + cnt > max_dirty) max_dirty = rel + cnt;
+						if (nruns < 64) {
+							runs[nruns].rel_page = rel;
+							runs[nruns].count = cnt;
+							nruns++;
+						} else {
+							overflow = true;
+						}
+						in_run = false;
+					}
+					i += 64;
+					continue;
+				}
+				if (prev == ~0ULL) {
+					if (!in_run) {
+						run_start = i;
+						in_run = true;
+					}
+					i += 64;
+					continue;
+				}
+				/* Mixed 64-page word: scan bit-by-bit so untouched pages stay unfaulted. */
+				for (size_t b = 0; b < 64; b++) {
+					bool dirty = (prev & (1ULL << b)) != 0ULL;
+					if (dirty && !in_run) {
+						run_start = i + b;
+						in_run = true;
+					} else if (!dirty && in_run) {
+						size_t rel = run_start - found;
+						size_t cnt = (i + b) - run_start;
+						if (rel < min_dirty) min_dirty = rel;
+						if (rel + cnt > max_dirty) max_dirty = rel + cnt;
+						if (nruns < 64) {
+							runs[nruns].rel_page = rel;
+							runs[nruns].count = cnt;
+							nruns++;
+						} else {
+							overflow = true;
+						}
+						in_run = false;
+					}
+				}
+				i += 64;
+			} else {
+				uint64_t mask = 1ULL << (i & 63);
+				bool dirty = (g_slab_ever_used[i >> 6] & mask) != 0ULL;
+				g_slab_ever_used[i >> 6] |= mask;
+				if (dirty && !in_run) {
+					run_start = i;
+					in_run = true;
+				} else if (!dirty && in_run) {
+					size_t rel = run_start - found;
+					size_t cnt = i - run_start;
+					if (rel < min_dirty) min_dirty = rel;
+					if (rel + cnt > max_dirty) max_dirty = rel + cnt;
+					if (nruns < 64) {
+						runs[nruns].rel_page = rel;
+						runs[nruns].count = cnt;
+						nruns++;
+					} else {
+						overflow = true;
+					}
+					in_run = false;
+				}
+				i++;
+			}
+		}
+		if (in_run) {
+			size_t rel = run_start - found;
+			size_t cnt = end - run_start;
+			if (rel < min_dirty) min_dirty = rel;
+			if (rel + cnt > max_dirty) max_dirty = rel + cnt;
+			if (nruns < 64) {
+				runs[nruns].rel_page = rel;
+				runs[nruns].count = cnt;
+				nruns++;
+			} else {
+				overflow = true;
+			}
 		}
 	}
 
 	/* Phase 6E: Zero recycled pages outside g_arena_lock so multi-MiB BO
 	 * allocations never stall other threads waiting on the arena mutex. */
 	pthread_mutex_unlock(&g_arena_lock);
-	if (needs_zero)
-		memset(va, 0, nr_pages << UKSHIM_PAGE_SHIFT);
+	if (overflow) {
+		memset(va + (min_dirty << UKSHIM_PAGE_SHIFT), 0,
+		       (max_dirty - min_dirty) << UKSHIM_PAGE_SHIFT);
+	} else {
+		for (size_t r = 0; r < nruns; r++) {
+			memset(va + (runs[r].rel_page << UKSHIM_PAGE_SHIFT), 0,
+			       runs[r].count << UKSHIM_PAGE_SHIFT);
+		}
+	}
 	return va;
 }
 
