@@ -300,8 +300,11 @@ jobs:
             "WINEPREFIX=$WINEPREFIX"
             "VK_LAYER_PATH=$PWD/build/tools/wsi_noop_layer"
             "VK_INSTANCE_LAYERS=VK_LAYER_PANTHOR_wsi_noop"
+            "WSI_NOOP_LOG=1"
             "WSI_NOOP_DUMP_INTERVAL_SEC=10"
             "WSI_NOOP_ZEROCOPY_PRESENT=0"
+            "VK_LOADER_DEBUG=error,warn"
+            "WINEDEBUG=err+vulkan,warn+vulkan"
             "VULKEND_UNCAPPED=1"
             "VULKEND_HOST_ICD=$VULKEND_HOST_ICD"
             "VULKEND_PROFILE=2"
@@ -357,7 +360,9 @@ jobs:
           PASS1_RC=$?
           set -e
           echo "[pass1] exit code: $PASS1_RC"
-          tail -n 30 "$OUT_DIR/gpu_pass_timing.log" || true
+          tail -n 60 "$OUT_DIR/gpu_pass_timing.log" || true
+          echo "--- AIO-Graphics-Test_startup.log (if any) ---"
+          find "$PWD" "$WINEPREFIX" /tmp -maxdepth 4 -name 'AIO-Graphics-Test_startup.log' -exec head -n 50 {} + 2>/dev/null || true
           convert_ppms_to_png "$OUT_DIR/screenshots/gpu_pass_timing"
           save_bench_file "$OUT_DIR/bench_gpu_pass_timing.txt"
           "$WINESERVER_BIN" -k >/dev/null 2>&1 || true

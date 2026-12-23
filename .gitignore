@@ -89,3 +89,7 @@ profile_bundle_*.zip
 *.dxvk-cache
 VP_VULKANINFO_*.json
 profile_bundle*
+*_vulkaninfo.txt
+vkcube_*.txt
+vkmark_*.txt
+log.txt
