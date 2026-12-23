@@ -296,6 +296,7 @@ jobs:
 
           COMMON_ENV=(
             "DISPLAY=$XVFB_DISPLAY"
+            "LIBGL_ALWAYS_SOFTWARE=1"
             "WINE_BIN=$WINE_BIN"
             "WINEPREFIX=$WINEPREFIX"
             "VK_LAYER_PATH=$PWD/build/tools/wsi_noop_layer"

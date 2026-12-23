@@ -46,6 +46,14 @@ typedef struct wsi_xcb_create_info {
 	uint32_t window;
 } wsi_xcb_create_info_t;
 
+typedef struct wsi_xlib_create_info {
+	VkStructureType sType;
+	const void *pNext;
+	VkFlags flags;
+	void *dpy;
+	unsigned long window;
+} wsi_xlib_create_info_t;
+
 typedef struct wsi_wayland_create_info {
 	VkStructureType sType;
 	const void *pNext;
@@ -124,6 +132,7 @@ static const VkExtensionProperties g_inst_exts[] = {
 	{ VK_KHR_DISPLAY_EXTENSION_NAME, VK_KHR_DISPLAY_SPEC_VERSION },
 	{ VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_SPEC_VERSION },
 	{ "VK_KHR_xcb_surface", 6 },
+	{ "VK_KHR_xlib_surface", 6 },
 	{ "VK_KHR_wayland_surface", 6 },
 	{ VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, VK_KHR_GET_SURFACE_CAPABILITIES_2_SPEC_VERSION },
 };
@@ -609,6 +618,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateXcbSurfaceKHR(
 	return create_stub_surface(instance, 0, 0, pSurface);
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateXlibSurfaceKHR(
+	VkInstance instance,
+	const wsi_xlib_create_info_t *pCreateInfo,
+	const VkAllocationCallbacks *pAllocator,
+	VkSurfaceKHR *pSurface)
+{
+	(void)pCreateInfo;
+	(void)pAllocator;
+	return create_stub_surface(instance, 0, 0, pSurface);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL wsi_CreateWaylandSurfaceKHR(
 	VkInstance instance,
 	const wsi_wayland_create_info_t *pCreateInfo,
@@ -644,6 +664,19 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceXcbPresentationSuppor
 	(void)queueFamilyIndex;
 	(void)connection;
 	(void)visual_id;
+	return VK_TRUE;
+}
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL wsi_GetPhysicalDeviceXlibPresentationSupportKHR(
+	VkPhysicalDevice physicalDevice,
+	uint32_t queueFamilyIndex,
+	void *dpy,
+	unsigned long visualID)
+{
+	(void)physicalDevice;
+	(void)queueFamilyIndex;
+	(void)dpy;
+	(void)visualID;
 	return VK_TRUE;
 }
 
@@ -1399,12 +1432,16 @@ WSI_NOOP_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(
 		return (PFN_vkVoidFunction)wsi_CreateDisplayPlaneSurfaceKHR;
 	if (strcmp(pName, "vkCreateXcbSurfaceKHR") == 0)
 		return (PFN_vkVoidFunction)wsi_CreateXcbSurfaceKHR;
+	if (strcmp(pName, "vkCreateXlibSurfaceKHR") == 0)
+		return (PFN_vkVoidFunction)wsi_CreateXlibSurfaceKHR;
 	if (strcmp(pName, "vkCreateWaylandSurfaceKHR") == 0)
 		return (PFN_vkVoidFunction)wsi_CreateWaylandSurfaceKHR;
 	if (strcmp(pName, "vkDestroySurfaceKHR") == 0)
 		return (PFN_vkVoidFunction)wsi_DestroySurfaceKHR;
 	if (strcmp(pName, "vkGetPhysicalDeviceXcbPresentationSupportKHR") == 0)
 		return (PFN_vkVoidFunction)wsi_GetPhysicalDeviceXcbPresentationSupportKHR;
+	if (strcmp(pName, "vkGetPhysicalDeviceXlibPresentationSupportKHR") == 0)
+		return (PFN_vkVoidFunction)wsi_GetPhysicalDeviceXlibPresentationSupportKHR;
 	if (strcmp(pName, "vkGetPhysicalDeviceWaylandPresentationSupportKHR") == 0)
 		return (PFN_vkVoidFunction)wsi_GetPhysicalDeviceWaylandPresentationSupportKHR;
 	if (strcmp(pName, "vkGetPhysicalDeviceDisplayPropertiesKHR") == 0)
