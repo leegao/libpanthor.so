@@ -733,6 +733,8 @@ struct VulkendProfTotals {
     /* v146 P4.6 & P4.7 counters */
     uint64_t ww_arm_reuse_hits = 0;
     uint64_t srdt_batch_hits = 0;
+    /* v150 P3.3b counters */
+    uint64_t async_xfer_submits = 0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
     double gpu_pass_ms[4] = {};
     uint64_t gpu_pass_count[4] = {};
@@ -819,6 +821,7 @@ struct VulkendEnvConfig {
     bool timeline_spin_us_set = false;
     bool lazy_udmabuf = true;
     bool bda_tlb = true;
+    bool async_xfer_queue = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -1618,6 +1621,15 @@ private:
     FrameSlot frame_slots_[kMaxInFlightFrames]{};
     uint32_t active_slot_ = 0u;
     uint32_t max_inflight_ = 1u;
+    /* v150 P3.3b: Secondary queue family (TRANSFER | COMPUTE) for async G2G copies */
+    uint32_t xfer_queue_family_ = UINT32_MAX;
+    VkQueue xfer_queue_ = VK_NULL_HANDLE;
+    VkCommandPool xfer_cmd_pool_ = VK_NULL_HANDLE;
+    VkCommandBuffer xfer_cmds_[kMaxInFlightFrames]{};
+    uint64_t xfer_cmd_tl_[kMaxInFlightFrames]{};
+    uint32_t xfer_cmd_cursor_ = 0u;
+    uint64_t pending_xfer_wait_tl_ = 0u;
+    std::vector<ResidentSurfaceKey> pending_xfer_acquire_keys_;
     mutable std::mutex trace_mu_;
     std::vector<TraceEvent> trace_events_;
     uint64_t trace_t0_us_ = 0;

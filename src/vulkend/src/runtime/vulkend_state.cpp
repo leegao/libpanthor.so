@@ -1333,6 +1333,9 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
         auto &ve = victim->second;
         unarm_surface_write_watch_locked(&ve);
         unregister_resident_image_range_locked(victim->first);
+        pending_xfer_acquire_keys_.erase(
+            std::remove(pending_xfer_acquire_keys_.begin(), pending_xfer_acquire_keys_.end(), victim->first),
+            pending_xfer_acquire_keys_.end());
         if (ve.view != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, ve.view, nullptr);
         if (ve.image != VK_NULL_HANDLE && vk_.destroy_image) vk_.destroy_image(device_, ve.image, nullptr);
         if (ve.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, ve.mem, nullptr);
@@ -1458,7 +1461,8 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
         }
     }
     bool uma_aliased_ok = false;
-    if (!dmabuf_ok && env_.linear_uma_rt && env_.uma_zerocopy && !imported_slabs_.empty() &&
+    if (!dmabuf_ok && env_.linear_uma_rt && env_.uma_zerocopy &&
+        (!imported_slabs_.empty() || !lazy_udmabuf_arenas_.empty()) &&
         cfg_.mode == VULKEND_MODE_VULKAN_ONLY &&
         is_simple_2d_color && key.samples == VK_SAMPLE_COUNT_1_BIT &&
         static_cast<vulkend_block_format_t>(key.block_format) == VULKEND_BLOCK_LINEAR &&
@@ -1921,6 +1925,208 @@ bool VulkanRuntime::try_g2g_sync_overlapping_surfaces_locked(
         return false;
     }
     close_active_render_pass_locked(batch_.cmd);
+    bool has_non_aliased = false;
+    for (const auto &c : copies) {
+        if (!c.entry->uma_aliased) {
+            has_non_aliased = true;
+            break;
+        }
+    }
+    const bool use_async_xfer =
+        has_non_aliased && env_.async_xfer_queue && xfer_queue_ != VK_NULL_HANDLE &&
+        xfer_cmd_pool_ != VK_NULL_HANDLE && xfer_queue_family_ != UINT32_MAX &&
+        xfer_queue_family_ != queue_family_ && has_timeline_sem_ &&
+        timeline_sem_ != VK_NULL_HANDLE && vk_.cmd_pipeline_barrier &&
+        vk_.begin_cmd_buf && vk_.end_cmd_buf;
+    if (use_async_xfer) {
+        /* First handle any zero-copy UMA-aliased surfaces inline on queue_ */
+        decltype(copies) xfer_jobs;
+        std::vector<VkImageLayout> xfer_old_layouts;
+        std::vector<VkImageMemoryBarrier> rel_bars;
+        for (const auto &c : copies) {
+            ResidentSurfaceEntry &e = *c.entry;
+            const uint32_t g2g_rs = e.row_stride ? e.row_stride : (e.key.width * e.bpp);
+            const size_t g2g_bytes = static_cast<size_t>(e.key.height) * g2g_rs;
+            if (e.uma_aliased) {
+                emit_image_barrier(vk_, batch_.cmd, e.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                   e.current_layout, VK_IMAGE_LAYOUT_GENERAL,
+                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                       VK_PIPELINE_STAGE_HOST_BIT);
+                e.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+                e.last_stage_mask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+                e.last_access_mask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+                e.dirty_on_gpu = false;
+                e.g2g_synced_clean = true;
+                e.uma_write_epoch = uma_write_epoch_;
+                update_flush_snapshot_locked();
+                e.last_guest_hash = 0;
+                e.last_raw_guest_hash = 0;
+                e.last_verified_batch_seq = 0;
+                record_uma_write_range_locked(e.key.as_nr, e.key.guest_va, g2g_bytes, &e.key);
+                prof_totals_.comp_g2g_uma_alias_hits++;
+                continue;
+            }
+            VkImageMemoryBarrier rb{};
+            rb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            rb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                               VK_ACCESS_TRANSFER_WRITE_BIT;
+            rb.dstAccessMask = 0u;
+            rb.oldLayout = e.current_layout;
+            rb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            rb.srcQueueFamilyIndex = queue_family_;
+            rb.dstQueueFamilyIndex = xfer_queue_family_;
+            rb.image = e.image;
+            rb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            rel_bars.push_back(rb);
+            xfer_jobs.push_back(c);
+            xfer_old_layouts.push_back(e.current_layout);
+        }
+        if (!rel_bars.empty()) {
+            vk_.cmd_pipeline_barrier(
+                batch_.cmd,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0u, 0u, nullptr, 0u, nullptr,
+                static_cast<uint32_t>(rel_bars.size()), rel_bars.data());
+            if (flush_batch_locked(nullptr, /*flush_surfaces=*/false, /*wait_gpu=*/false,
+                                   nullptr, FlushReason::kCompute)) {
+                const uint64_t gfx_sig_tl = last_submitted_tl_.load(std::memory_order_acquire);
+                const uint32_t xslot = xfer_cmd_cursor_ % max_inflight_;
+                xfer_cmd_cursor_++;
+                if (xfer_cmd_tl_[xslot] != 0u) {
+                    (void)wait_timeline_value(xfer_cmd_tl_[xslot]);
+                    xfer_cmd_tl_[xslot] = 0u;
+                }
+                VkCommandBuffer xcmd = xfer_cmds_[xslot];
+                VkCommandBufferBeginInfo xbi{};
+                xbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                xbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                if (vk_.begin_cmd_buf(xcmd, &xbi) == VK_SUCCESS) {
+                    std::vector<VkImageMemoryBarrier> acq_bars;
+                    std::vector<VkImageMemoryBarrier> ret_bars;
+                    acq_bars.reserve(xfer_jobs.size());
+                    ret_bars.reserve(xfer_jobs.size());
+                    for (size_t ji = 0; ji < xfer_jobs.size(); ++ji) {
+                        VkImageMemoryBarrier ab{};
+                        ab.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                        ab.srcAccessMask = 0u;
+                        ab.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                        ab.oldLayout = xfer_old_layouts[ji];
+                        ab.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        ab.srcQueueFamilyIndex = queue_family_;
+                        ab.dstQueueFamilyIndex = xfer_queue_family_;
+                        ab.image = xfer_jobs[ji].entry->image;
+                        ab.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                        acq_bars.push_back(ab);
+                    }
+                    vk_.cmd_pipeline_barrier(xcmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             0u, 0u, nullptr, 0u, nullptr,
+                                             static_cast<uint32_t>(acq_bars.size()), acq_bars.data());
+                    for (size_t ji = 0; ji < xfer_jobs.size(); ++ji) {
+                        const auto &c = xfer_jobs[ji];
+                        ResidentSurfaceEntry &e = *c.entry;
+                        VkBufferImageCopy region{};
+                        region.bufferOffset = c.uma_off;
+                        region.bufferRowLength = (c.row_stride == e.key.width * e.bpp) ? 0u : (c.row_stride / e.bpp);
+                        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        region.imageExtent = {e.key.width, e.key.height, 1};
+                        vk_.cmd_copy_img_to_buf(xcmd, e.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                c.uma_buf, 1, &region);
+                        VkImageMemoryBarrier rb2{};
+                        rb2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                        rb2.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                        rb2.dstAccessMask = 0u;
+                        rb2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        rb2.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        rb2.srcQueueFamilyIndex = xfer_queue_family_;
+                        rb2.dstQueueFamilyIndex = queue_family_;
+                        rb2.image = e.image;
+                        rb2.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                        ret_bars.push_back(rb2);
+                    }
+                    vk_.cmd_pipeline_barrier(xcmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                             0u, 0u, nullptr, 0u, nullptr,
+                                             static_cast<uint32_t>(ret_bars.size()), ret_bars.data());
+                    if (vk_.end_cmd_buf(xcmd) == VK_SUCCESS) {
+                        const uint64_t xfer_sig_tl = timeline_next_++;
+                        const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                        VkTimelineSemaphoreSubmitInfo xtsi{};
+                        xtsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                        xtsi.waitSemaphoreValueCount = (gfx_sig_tl != 0u) ? 1u : 0u;
+                        xtsi.pWaitSemaphoreValues = (gfx_sig_tl != 0u) ? &gfx_sig_tl : nullptr;
+                        xtsi.signalSemaphoreValueCount = 1u;
+                        xtsi.pSignalSemaphoreValues = &xfer_sig_tl;
+                        VkSubmitInfo xsi{};
+                        xsi.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                        xsi.pNext = &xtsi;
+                        xsi.waitSemaphoreCount = (gfx_sig_tl != 0u) ? 1u : 0u;
+                        xsi.pWaitSemaphores = (gfx_sig_tl != 0u) ? &timeline_sem_ : nullptr;
+                        xsi.pWaitDstStageMask = (gfx_sig_tl != 0u) ? &wait_stage : nullptr;
+                        xsi.commandBufferCount = 1u;
+                        xsi.pCommandBuffers = &xcmd;
+                        xsi.signalSemaphoreCount = 1u;
+                        xsi.pSignalSemaphores = &timeline_sem_;
+                        if (vk_.queue_submit(xfer_queue_, 1u, &xsi, VK_NULL_HANDLE) == VK_SUCCESS) {
+                            xfer_cmd_tl_[xslot] = xfer_sig_tl;
+                            pending_xfer_wait_tl_ = xfer_sig_tl;
+                            last_submitted_tl_.store(xfer_sig_tl, std::memory_order_release);
+                            prof_totals_.async_xfer_submits++;
+                            for (const auto &c : xfer_jobs) {
+                                ResidentSurfaceEntry &e = *c.entry;
+                                const uint32_t g2g_rs = e.row_stride ? e.row_stride : (e.key.width * e.bpp);
+                                const size_t g2g_bytes = static_cast<size_t>(e.key.height) * g2g_rs;
+                                e.current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                                e.last_stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                                e.last_access_mask = VK_ACCESS_TRANSFER_READ_BIT;
+                                e.dirty_on_gpu = false;
+                                e.g2g_synced_clean = true;
+                                e.uma_write_epoch = uma_write_epoch_;
+                                update_flush_snapshot_locked();
+                                e.last_guest_hash = 0;
+                                e.last_raw_guest_hash = 0;
+                                e.last_verified_batch_seq = 0;
+                                if (env_.write_watch && g2g_bytes >= 4096u) {
+                                    if (!arm_surface_write_watch_locked(&e, g2g_bytes)) {
+                                        unarm_surface_write_watch_locked(&e);
+                                    }
+                                } else {
+                                    unarm_surface_write_watch_locked(&e);
+                                }
+                                record_uma_write_range_locked(e.key.as_nr, e.key.guest_va, g2g_bytes, &e.key);
+                                pending_xfer_acquire_keys_.push_back(e.key);
+                                prof_totals_.comp_g2g_bda_copies++;
+                            }
+                            if (tracing_enabled()) {
+                                const uint64_t t_g2g1 = trace_now_us();
+                                record_trace_slice_locked("g2g_overlap_sync", "vulkend", 1u,
+                                                          t_g2g0, (t_g2g1 > t_g2g0) ? (t_g2g1 - t_g2g0) : 1ULL,
+                                                          active_slot_, batch_.kick_count, true,
+                                                          "copies", static_cast<uint64_t>(xfer_jobs.size()),
+                                                          "async_xfer", 1ULL);
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        /* Fallback if async submit failed: return remaining keys for caller to handle */
+        for (const auto &c : xfer_jobs) {
+            remaining_keys->push_back(c.entry->key);
+        }
+        return !copies.empty() && xfer_jobs.size() < copies.size();
+    }
+
     const int g2g_ts_span = begin_gpu_pass_ts_locked(batch_.cmd, GpuPassKind::kCompG2gBda);
 
     bool any_transfer_copy = false;
@@ -2252,6 +2458,7 @@ void VulkanRuntime::destroy_transient_attachments_locked() {
 }
 
 void VulkanRuntime::destroy_resident_surfaces_locked() {
+    pending_xfer_acquire_keys_.clear();
     if (device_ == VK_NULL_HANDLE) {
         resident_surfaces_.clear();
         resident_surface_bytes_ = 0;

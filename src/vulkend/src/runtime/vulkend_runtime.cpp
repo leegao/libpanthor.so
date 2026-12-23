@@ -655,12 +655,37 @@ bool VulkanRuntime::create_device() {
         timestamp_period_ns_ = ts_dp.limits.timestampPeriod;
     }
 
+    /* v150 P3.3b: Discover secondary transfer/compute queue family (e.g. RADV QF1) */
+    xfer_queue_family_ = UINT32_MAX;
+    if (env_.async_xfer_queue) {
+        uint32_t best_pure_xfer = UINT32_MAX;
+        uint32_t best_comp_xfer = UINT32_MAX;
+        for (uint32_t i = 0; i < qf_count; ++i) {
+            if (i == queue_family_ || qprops[i].queueCount == 0u) continue;
+            const VkQueueFlags f = qprops[i].queueFlags;
+            if ((f & VK_QUEUE_TRANSFER_BIT) == 0u) continue;
+            if ((f & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0u) {
+                if (best_pure_xfer == UINT32_MAX) best_pure_xfer = i;
+            } else if ((f & VK_QUEUE_GRAPHICS_BIT) == 0u) {
+                if (best_comp_xfer == UINT32_MAX) best_comp_xfer = i;
+            }
+        }
+        xfer_queue_family_ = (best_pure_xfer != UINT32_MAX) ? best_pure_xfer : best_comp_xfer;
+    }
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci{};
-    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    qci.queueFamilyIndex = queue_family_;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &prio;
+    VkDeviceQueueCreateInfo qcis[2]{};
+    uint32_t qci_count = 1u;
+    qcis[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qcis[0].queueFamilyIndex = queue_family_;
+    qcis[0].queueCount = 1;
+    qcis[0].pQueuePriorities = &prio;
+    if (xfer_queue_family_ != UINT32_MAX) {
+        qcis[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qcis[1].queueFamilyIndex = xfer_queue_family_;
+        qcis[1].queueCount = 1;
+        qcis[1].pQueuePriorities = &prio;
+        qci_count = 2u;
+    }
 
     std::vector<const char *> enabled_exts;
     if (ext_vertex_divisor) enabled_exts.push_back(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
@@ -904,8 +929,8 @@ bool VulkanRuntime::create_device() {
     }
     dci.pNext = pnext_head;
 
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = qci_count;
+    dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
     dci.ppEnabledExtensionNames = enabled_exts.empty() ? nullptr : enabled_exts.data();
     dci.pEnabledFeatures = &enabled_feats;
@@ -1175,6 +1200,9 @@ bool VulkanRuntime::create_device() {
 #undef LOAD_DEV
 
     vk_.get_queue(device_, queue_family_, 0, &queue_);
+    if (xfer_queue_family_ != UINT32_MAX) {
+        vk_.get_queue(device_, xfer_queue_family_, 0, &xfer_queue_);
+    }
     if (has_ext_mem_host_ && vk_.get_phys_props2) {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props{};
         host_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
@@ -1249,6 +1277,28 @@ bool VulkanRuntime::create_device() {
         }
     }
     cmd_pool_ = frame_slots_[0].cmd_pool;
+    if (xfer_queue_ != VK_NULL_HANDLE && xfer_queue_family_ != UINT32_MAX &&
+        has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo xcp_ci{};
+        xcp_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        xcp_ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        xcp_ci.queueFamilyIndex = xfer_queue_family_;
+        if (vk_.create_cmd_pool(device_, &xcp_ci, nullptr, &xfer_cmd_pool_) == VK_SUCCESS) {
+            VkCommandBufferAllocateInfo xcb_ai{};
+            xcb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            xcb_ai.commandPool = xfer_cmd_pool_;
+            xcb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            xcb_ai.commandBufferCount = max_inflight_;
+            if (vk_.alloc_cmd_bufs(device_, &xcb_ai, xfer_cmds_) != VK_SUCCESS) {
+                vk_.destroy_cmd_pool(device_, xfer_cmd_pool_, nullptr);
+                xfer_cmd_pool_ = VK_NULL_HANDLE;
+                for (uint32_t xi = 0; xi < kMaxInFlightFrames; ++xi) {
+                    xfer_cmds_[xi] = VK_NULL_HANDLE;
+                    xfer_cmd_tl_[xi] = 0u;
+                }
+            }
+        }
+    }
 
     std::vector<uint8_t> init_cache_bytes;
     if (env_.disk_cache) {
@@ -1794,6 +1844,7 @@ void VulkanRuntime::init_env_config() {
     env_.diag_g2g_ww = env_bool("VULKEND_DIAG_G2G_WW", false);
     env_.lazy_udmabuf = env_bool("VULKEND_LAZY_UDMABUF", true);
     env_.bda_tlb = env_bool("VULKEND_BDA_TLB", true);
+    env_.async_xfer_queue = env_bool("VULKEND_ASYNC_XFER_QUEUE", true);
     if (const char *spin_e = std::getenv("VULKEND_TIMELINE_SPIN_US"); spin_e && spin_e[0] != '\0') {
         const int v = std::atoi(spin_e);
         env_.timeline_spin_us = (v > 0) ? static_cast<uint32_t>(std::min(v, 5000)) : 0u;
@@ -2066,6 +2117,7 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"srdt_table_cache_hits\":" << prof_totals_.srdt_table_cache_hits
         << ",\"ww_arm_reuse_hits\":" << prof_totals_.ww_arm_reuse_hits
         << ",\"srdt_batch_hits\":" << prof_totals_.srdt_batch_hits
+        << ",\"async_xfer_submits\":" << prof_totals_.async_xfer_submits
         << "}}\n";
     ofs << "]}\n";
     ofs.close();
@@ -2104,7 +2156,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu "
                      "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu "
                      "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu "
-                     "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu\n",
+                     "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2222,7 +2274,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.srdt_batch_hits),
                      static_cast<unsigned long long>(prof_timeline_spin_hits_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_timeline_spin_fallbacks_.load(std::memory_order_relaxed)),
-                     static_cast<unsigned long long>(prof_uma_lazy_imports_.load(std::memory_order_relaxed)));
+                     static_cast<unsigned long long>(prof_uma_lazy_imports_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(prof_totals_.async_xfer_submits));
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
             const double gfx_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kGfxPass)];
             const uint64_t gfx_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kGfxPass)];
@@ -2726,6 +2779,18 @@ void VulkanRuntime::destroy() {
         }
     }
     cmd_pool_ = VK_NULL_HANDLE;
+    if (xfer_cmd_pool_ != VK_NULL_HANDLE && vk_.destroy_cmd_pool) {
+        vk_.destroy_cmd_pool(device_, xfer_cmd_pool_, nullptr);
+        xfer_cmd_pool_ = VK_NULL_HANDLE;
+    }
+    for (uint32_t xi = 0; xi < kMaxInFlightFrames; ++xi) {
+        xfer_cmds_[xi] = VK_NULL_HANDLE;
+        xfer_cmd_tl_[xi] = 0u;
+    }
+    xfer_queue_ = VK_NULL_HANDLE;
+    xfer_queue_family_ = UINT32_MAX;
+    pending_xfer_wait_tl_ = 0u;
+    pending_xfer_acquire_keys_.clear();
     if (device_ != VK_NULL_HANDLE) vk_.destroy_device(device_, nullptr);
     if (instance_ != VK_NULL_HANDLE) vk_.destroy_instance(instance_, nullptr);
     if (vk_.icd_dl) {
@@ -2912,10 +2977,21 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
     si.pCommandBuffers = &cmd;
 
     VkTimelineSemaphoreSubmitInfo tsi{};
+    const uint64_t xfer_wait_val = pending_xfer_wait_tl_;
+    const VkPipelineStageFlags xfer_wait_stage =
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
+        VK_PIPELINE_STAGE_TRANSFER_BIT;
     if (use_timeline) {
         tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
         tsi.signalSemaphoreValueCount = 1;
         tsi.pSignalSemaphoreValues = &sig_val;
+        if (xfer_wait_val != 0u) {
+            tsi.waitSemaphoreValueCount = 1;
+            tsi.pWaitSemaphoreValues = &xfer_wait_val;
+            si.waitSemaphoreCount = 1;
+            si.pWaitSemaphores = &timeline_sem_;
+            si.pWaitDstStageMask = &xfer_wait_stage;
+        }
         si.pNext = &tsi;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &timeline_sem_;
@@ -2929,6 +3005,7 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
         prof_totals_.vk_submit_ms += std::chrono::duration<double, std::milli>(t_q1 - t_q0).count();
     }
     if (vr == VK_SUCCESS) {
+        if (xfer_wait_val != 0u) pending_xfer_wait_tl_ = 0u;
         last_submitted_tl_.store(sig_val, std::memory_order_release);
         if (stats) stats->cmd_batches_submitted++;
         if (use_timeline) {
@@ -2958,6 +3035,10 @@ bool VulkanRuntime::submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val
         return submit_and_wait_timeline(cmd, out_val, stats);
     }
     uint64_t sig_val = timeline_next_++;
+    const uint64_t xfer_wait_val = pending_xfer_wait_tl_;
+    const VkPipelineStageFlags xfer_wait_stage =
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
+        VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkTimelineSemaphoreSubmitInfo tsi{};
     tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
     tsi.signalSemaphoreValueCount = 1;
@@ -2968,6 +3049,13 @@ bool VulkanRuntime::submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val
     si.pNext = &tsi;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
+    if (xfer_wait_val != 0u) {
+        tsi.waitSemaphoreValueCount = 1;
+        tsi.pWaitSemaphoreValues = &xfer_wait_val;
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &timeline_sem_;
+        si.pWaitDstStageMask = &xfer_wait_stage;
+    }
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &timeline_sem_;
 
@@ -2979,6 +3067,7 @@ bool VulkanRuntime::submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val
         prof_totals_.vk_submit_ms += std::chrono::duration<double, std::milli>(t_q1 - t_q0).count();
     }
     if (vr == VK_SUCCESS) {
+        if (xfer_wait_val != 0u) pending_xfer_wait_tl_ = 0u;
         last_submitted_tl_.store(sig_val, std::memory_order_release);
         if (stats) {
             stats->cmd_batches_submitted++;
@@ -3236,6 +3325,36 @@ bool VulkanRuntime::ensure_batch_open_locked() {
     slot.pass_ts_spans.clear();
     if (env_.gpu_pass_timing && slot.pass_ts_pool != VK_NULL_HANDLE && vk_.cmd_reset_query_pool) {
         vk_.cmd_reset_query_pool(batch_.cmd, slot.pass_ts_pool, 0u, FrameSlot::kMaxPassTsQueries);
+    }
+    if (!pending_xfer_acquire_keys_.empty() && xfer_queue_family_ != UINT32_MAX &&
+        vk_.cmd_pipeline_barrier) {
+        std::vector<VkImageMemoryBarrier> acq_bars;
+        acq_bars.reserve(pending_xfer_acquire_keys_.size());
+        for (const auto &ak : pending_xfer_acquire_keys_) {
+            auto sit = resident_surfaces_.find(ak);
+            if (sit == resident_surfaces_.end() || sit->second.image == VK_NULL_HANDLE) continue;
+            VkImageMemoryBarrier imb{};
+            imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            imb.srcAccessMask = 0u;
+            imb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                                VK_ACCESS_TRANSFER_WRITE_BIT;
+            imb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            imb.srcQueueFamilyIndex = xfer_queue_family_;
+            imb.dstQueueFamilyIndex = queue_family_;
+            imb.image = sit->second.image;
+            imb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            acq_bars.push_back(imb);
+        }
+        pending_xfer_acquire_keys_.clear();
+        if (!acq_bars.empty()) {
+            vk_.cmd_pipeline_barrier(batch_.cmd,
+                                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     0u, 0u, nullptr, 0u, nullptr,
+                                     static_cast<uint32_t>(acq_bars.size()), acq_bars.data());
+        }
     }
     if (any_other_inflight) {
         emit_full_barrier_locked(batch_.cmd);
@@ -5447,6 +5566,7 @@ bool VulkanRuntime::try_import_host_buffer(void *host_ptr, size_t size,
     ext_bci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
     ext_bci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
 
+    uint32_t slab_qfs[2] = {queue_family_, xfer_queue_family_};
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.pNext = &ext_bci;
@@ -5456,7 +5576,14 @@ bool VulkanRuntime::try_import_host_buffer(void *host_ptr, size_t size,
                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                 (has_bda_ ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) : 0u);
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (xfer_queue_ != VK_NULL_HANDLE && xfer_queue_family_ != UINT32_MAX &&
+        xfer_queue_family_ != queue_family_) {
+        bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = 2u;
+        bci.pQueueFamilyIndices = slab_qfs;
+    } else {
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
 
     VkBuffer buf = VK_NULL_HANDLE;
     VkResult vr = vk_.create_buffer(device_, &bci, nullptr, &buf);
@@ -5547,6 +5674,7 @@ bool VulkanRuntime::try_import_dmabuf_buffer(int dmabuf_fd, size_t size,
     ext_bci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
     ext_bci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 
+    uint32_t slab_qfs[2] = {queue_family_, xfer_queue_family_};
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.pNext = &ext_bci;
@@ -5556,7 +5684,14 @@ bool VulkanRuntime::try_import_dmabuf_buffer(int dmabuf_fd, size_t size,
                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                 (has_bda_ ? static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) : 0u);
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (xfer_queue_ != VK_NULL_HANDLE && xfer_queue_family_ != UINT32_MAX &&
+        xfer_queue_family_ != queue_family_) {
+        bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = 2u;
+        bci.pQueueFamilyIndices = slab_qfs;
+    } else {
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
 
     VkBuffer buf = VK_NULL_HANDLE;
     VkResult vr = vk_.create_buffer(device_, &bci, nullptr, &buf);
@@ -6054,8 +6189,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     if (!arena_alloc(std::max<size_t>(fau_words_alloc * 4u, 64u), 64u, &fau_alloc, stats) ||
         !arena_alloc(sizeof(FaultFeedbackHeader), 64u, &fault_alloc, stats) ||
         (need_wls && !arena_alloc(std::max<size_t>(job.tsd.wls_size_bytes, 64u), 64u, &wls_alloc, stats)) ||
-        (need_tls && !arena_alloc(std::max<size_t>(job.tsd.tls_size_bytes, 64u), 64u, &tls_alloc, stats)) ||
-        !arena_alloc(kBdaHashTableBytes, 64u, &bda_radix_alloc, stats)) {
+        (need_tls && !arena_alloc(std::max<size_t>(job.tsd.tls_size_bytes, 64u), 64u, &tls_alloc, stats))) {
         return false;
     }
     if ((!need_wls || !need_tls) && dummy_scratch_buf_ == VK_NULL_HANDLE) {
@@ -6650,6 +6784,10 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     stage_indirect_bda_ptrs(job.as_nr, &batch_.ssbos, stats, 3u, job.fau.words, job.fau.word_count, &kick_ssbos);
 
     /* Populate 2-level GPU radix BDA table + SRT dir (and optional Tex/Samp dirs) from per-AS bda_radix map. */
+    if (!arena_alloc(kBdaHashTableBytes, 64u, &bda_radix_alloc, stats)) {
+        destroy_imported();
+        return false;
+    }
     auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr);
     uint32_t bda_overflow = 0u;
     (void)fill_bda_radix_table(job.as_nr, bda_slots, static_cast<uint32_t *>(fault_alloc.cpu_ptr),
@@ -6669,14 +6807,75 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_SAMP_DIR_OFFSET, job.srt_tables);
     }
     } else {
-        auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr);
         if (has_compute_tex_or_samp) {
-            /* Zero slot 0 sentinel only; fill_tex_directory and fill_samp_directory clear their own ranges. */
-            std::memset(bda_slots, 0, sizeof(vulkend_bda_hash_slot_t));
-            vulkend::gpu::fill_tex_directory(bda_slots + VULKEND_COMPACT_TEX_DIR_OFFSET, job.srt_tables);
-            vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_COMPACT_SAMP_DIR_OFFSET, job.srt_tables);
+            /* v150 P4.9d: Hash compute texture/sampler descriptors and reuse persistent
+             * compact-dir buffer to eliminate 512 KiB per-dispatch FrameArena allocation
+             * and memset (arena_wraps -> 0). */
+            uint64_t comp_srt_hash = 14695981039346656037ULL ^ 0xC04707E1ULL;
+            auto mix_c = [&comp_srt_hash](uint64_t v) {
+                comp_srt_hash ^= v;
+                comp_srt_hash *= 1099511628211ULL;
+            };
+            mix_c(0x434D5054ULL ^ job.srt_tables.size());
+            for (const auto &tbl : job.srt_tables) {
+                mix_c(0x54455831ULL ^ tbl.textures.size());
+                for (const auto &td : tbl.textures) {
+                    if (td.plane_va == 0 || td.surface_bytes == 0) continue;
+                    mix_c((static_cast<uint64_t>(td.table_idx & 0x3Fu) << 40) |
+                          (static_cast<uint64_t>(td.entry_idx & 0xFFFFFFu) << 16) |
+                          (static_cast<uint64_t>(td.bpp & 0xFFu) << 8) |
+                          (static_cast<uint64_t>(td.log2_samples & 7u) << 5) |
+                          (static_cast<uint64_t>(td.tex_dim & 7u) << 2) |
+                          (td.is_attr ? 2ULL : 0ULL) |
+                          (td.is_u_interleaved ? 1ULL : 0ULL));
+                    mix_c(td.plane_va);
+                    mix_c((static_cast<uint64_t>(td.height) << 32) | td.width);
+                    mix_c((static_cast<uint64_t>(td.depth) << 32) | td.array_size);
+                    mix_c((static_cast<uint64_t>(td.row_stride) << 32) | td.slice_stride);
+                    mix_c((static_cast<uint64_t>(td.fmt22) << 32) | td.cvt_desc);
+                    mix_c((static_cast<uint64_t>(td.mip_levels) << 16) | td.extra_mips.size());
+                    for (size_t mi = 0; mi < td.extra_mips.size() && mi < 15u; ++mi) {
+                        const auto &sm = td.extra_mips[mi];
+                        if (sm.plane_va == 0 || sm.surface_bytes == 0) continue;
+                        mix_c(sm.plane_va ^ (static_cast<uint64_t>(mi + 1u) << 56));
+                        mix_c((static_cast<uint64_t>(sm.height) << 32) | sm.width);
+                        mix_c((static_cast<uint64_t>(sm.row_stride) << 32) | sm.slice_stride);
+                        mix_c((static_cast<uint64_t>(sm.depth) << 1) | (sm.is_u_interleaved ? 1ULL : 0ULL));
+                    }
+                }
+                mix_c(0x534D5031ULL ^ tbl.samplers.size());
+                for (const auto &sd : tbl.samplers) {
+                    mix_c((static_cast<uint64_t>(sd.table_idx & 0x3Fu) << 40) |
+                          (static_cast<uint64_t>(sd.entry_idx & 0xFFFFFFu) << 16) |
+                          (static_cast<uint64_t>(sd.wrap_r & 0xFu) << 12) |
+                          (static_cast<uint64_t>(sd.wrap_t & 0xFu) << 8) |
+                          (static_cast<uint64_t>(sd.wrap_s & 0xFu) << 4) |
+                          (sd.min_nearest ? 4ULL : 0ULL) |
+                          (sd.mag_nearest ? 2ULL : 0ULL) |
+                          (sd.normalized ? 1ULL : 0ULL));
+                }
+            }
+            bool hit_compact = false;
+            bool used_persistent_compact = acquire_compact_tex_samp_buf_locked(
+                job.as_nr, comp_srt_hash, kBdaHashTableBytes, &bda_radix_alloc, &hit_compact);
+            if (!used_persistent_compact &&
+                !arena_alloc(kBdaHashTableBytes, 64u, &bda_radix_alloc, stats)) {
+                destroy_imported();
+                return false;
+            }
+            if (!hit_compact) {
+                auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(bda_radix_alloc.cpu_ptr);
+                /* Zero slot 0 sentinel only; fill_tex_directory and fill_samp_directory clear their own ranges. */
+                std::memset(bda_slots, 0, sizeof(vulkend_bda_hash_slot_t));
+                vulkend::gpu::fill_tex_directory(bda_slots + VULKEND_COMPACT_TEX_DIR_OFFSET, job.srt_tables);
+                vulkend::gpu::fill_samp_directory(bda_slots + VULKEND_COMPACT_SAMP_DIR_OFFSET, job.srt_tables);
+            }
         } else {
-            std::memset(bda_slots, 0, bda_radix_alloc.size);
+            if (!arena_alloc(kBdaHashTableBytes, 64u, &bda_radix_alloc, stats)) {
+                destroy_imported();
+                return false;
+            }
+            std::memset(bda_radix_alloc.cpu_ptr, 0, bda_radix_alloc.size);
         }
         (void)populate_gpu_pt_fault_fb_locked(
             job.as_nr, static_cast<uint32_t *>(fault_alloc.cpu_ptr), job.srdt_va);
@@ -7397,7 +7596,7 @@ int VulkanRuntime::wait_timeline_value(uint64_t value, uint64_t timeout_ns) {
                 prof_timeline_spin_hits_.fetch_add(1u, std::memory_order_relaxed);
                 return 0;
             }
-            for (int p = 0; p < 32; ++p) {
+            for (int p = 0; p < 128; ++p) {
 #if defined(__x86_64__) || defined(__i386__)
                 __builtin_ia32_pause();
 #endif
