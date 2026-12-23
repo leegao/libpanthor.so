@@ -1846,7 +1846,7 @@ void VulkanRuntime::init_env_config() {
     env_.bda_tlb = env_bool("VULKEND_BDA_TLB", true);
     env_.async_xfer_queue = env_bool("VULKEND_ASYNC_XFER_QUEUE", false);
     env_.exec_lock_split = env_bool("VULKEND_EXEC_LOCK_SPLIT", true);
-    env_.timeline_spin_backoff = env_bool("VULKEND_TIMELINE_SPIN_BACKOFF", true);
+    env_.timeline_spin_backoff = env_bool("VULKEND_TIMELINE_SPIN_BACKOFF", false);
     if (const char *spin_e = std::getenv("VULKEND_TIMELINE_SPIN_US"); spin_e && spin_e[0] != '\0') {
         const int v = std::atoi(spin_e);
         env_.timeline_spin_us = (v > 0) ? static_cast<uint32_t>(std::min(v, 5000)) : 0u;

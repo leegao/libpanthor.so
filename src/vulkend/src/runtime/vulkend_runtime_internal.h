@@ -826,7 +826,7 @@ struct VulkendEnvConfig {
     bool diag_g2g_ww = false;
     uint32_t timeline_spin_us = 300u;
     bool timeline_spin_us_set = false;
-    bool timeline_spin_backoff = true;
+    bool timeline_spin_backoff = false;
     bool lazy_udmabuf = true;
     bool bda_tlb = true;
     bool async_xfer_queue = false;

@@ -380,9 +380,7 @@ int valhall_exec_lavapipe_graphics_render(const uint32_t *vert_spv,
 int valhall_exec_on_gpu_run(const struct csffw_emu_state *st,
                             const MaliCsfGpuRunInfo *info,
                             struct valhall_decoded_dispatch *out_decoded) {
-    struct valhall_decoded_dispatch dec{};
-    int rc = valhall_decode_dispatch(st, info, &dec);
-    if (rc != 0) return rc;
+    if (!st || !info) return -EINVAL;
 
     valhall_exec_vulkend_fn vk_fn = nullptr;
     void *vk_user = nullptr;
@@ -391,6 +389,50 @@ int valhall_exec_on_gpu_run(const struct csffw_emu_state *st,
         vk_fn = g_hook_fn;
         vk_user = g_hook_user;
     }
+
+    struct valhall_decoded_dispatch dec{};
+    const bool is_gfx_op = (info->opcode == 0x06u || info->opcode == 0x0Cu ||
+                            info->opcode == 0x07u || info->opcode == 0x0Eu ||
+                            info->opcode == 0x08u);
+    if (vk_fn && !out_decoded && is_gfx_op) {
+        /* Graphics opcodes routed to nterp_csf_bridge only inspect register-level
+         * descriptor VAs (and optional SPD->shader_va), never valhall_analyze_binary()
+         * profiles or SRT buffer arrays. Skip the redundant 4 KiB binary scan + SRT walk. */
+        dec.opcode = info->opcode;
+        dec.spd_va = info->spd_va;
+        dec.srt_va = info->srdt_va;
+        uint64_t raw_fau = (static_cast<uint64_t>(st->cshwif_regs[9]) << 32) | st->cshwif_regs[8];
+        dec.fau_va = raw_fau & 0x0000FFFFFFFFFFFFULL;
+        dec.fau_count = static_cast<uint32_t>(raw_fau >> 48);
+        dec.wg_x = info->wg_x;
+        dec.wg_y = info->wg_y;
+        dec.wg_z = info->wg_z;
+        dec.fbd_va = info->fbd_va;
+        dec.vary_spd_va = (static_cast<uint64_t>(st->cshwif_regs[19]) << 32) | st->cshwif_regs[18];
+        dec.frag_spd_va = (static_cast<uint64_t>(st->cshwif_regs[21]) << 32) | st->cshwif_regs[20];
+        if (st->translate_va_fn && (info->opcode == 0x06u || info->opcode == 0x08u)) {
+            auto read_spd_sva = [&](uint64_t spd_va) -> uint64_t {
+                if (spd_va == 0u) return 0u;
+                const auto *spd = static_cast<const uint32_t *>(
+                    st->translate_va_fn(spd_va, 32u, st->translate_va_user));
+                return spd ? ((static_cast<uint64_t>(spd[3]) << 32) | spd[2]) : 0u;
+            };
+            dec.shader_va = read_spd_sva(dec.spd_va);
+            dec.vary_shader_va = read_spd_sva(dec.vary_spd_va);
+            dec.frag_shader_va = read_spd_sva(dec.frag_spd_va);
+        }
+        int vrc = vk_fn(vk_user, st, info, &dec);
+        {
+            std::lock_guard<std::mutex> lk(g_lock);
+            g_stats.dispatches_decoded++;
+            if (vrc == 0) g_stats.vulkend_runs++;
+        }
+        return vrc;
+    }
+
+    int rc = valhall_decode_dispatch(st, info, &dec);
+    if (rc != 0) return rc;
+
     if (vk_fn) {
         int vrc = vk_fn(vk_user, st, info, &dec);
         {

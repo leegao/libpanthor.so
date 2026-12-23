@@ -1001,6 +1001,74 @@ int test_v132_multi_as_propagation() {
     return 0;
 }
 
+static int test_v153_gfx_dispatch_fastpath() {
+    struct FastpathProbe {
+        int translate_calls = 0;
+        int hook_calls = 0;
+        uint32_t last_opcode = 0;
+        uint64_t last_fbd_va = 0;
+        uint64_t last_shader_va = 0;
+        uint64_t last_shader_hash = 0;
+        uint32_t spd[8] = {};
+    } probe;
+    probe.spd[2] = 0x12340000u;
+    probe.spd[3] = 0x00000001u;
+
+    struct csffw_emu_state st{};
+    st.as_nr = 1u;
+    st.translate_va_user = &probe;
+    st.translate_va_fn = [](uint64_t va, size_t len, void *user) -> void * {
+        auto *p = static_cast<FastpathProbe *>(user);
+        p->translate_calls++;
+        if (va == 0x20000000ULL && len == 32u) return p->spd;
+        return nullptr;
+    };
+
+    auto hook_cb = [](void *user, const struct csffw_emu_state *,
+                      const MaliCsfGpuRunInfo *info,
+                      const struct valhall_decoded_dispatch *dec) -> int {
+        auto *p = static_cast<FastpathProbe *>(user);
+        p->hook_calls++;
+        p->last_opcode = dec->opcode;
+        p->last_fbd_va = dec->fbd_va;
+        p->last_shader_va = dec->shader_va;
+        p->last_shader_hash = dec->shader_hash;
+        (void)info;
+        return 0;
+    };
+
+    valhall_exec_set_vulkend_hook(hook_cb, &probe);
+
+    /* RUN_FRAGMENT (0x07): must skip translate_va_fn completely (0 translations). */
+    MaliCsfGpuRunInfo frag_info{};
+    frag_info.opcode = 0x07u;
+    frag_info.fbd_va = 0x55550000ULL;
+    frag_info.spd_va = 0x20000000ULL;
+    frag_info.srdt_va = 0x30000000ULL;
+    CHECK(valhall_exec_on_gpu_run(&st, &frag_info, nullptr) == 0);
+    CHECK(probe.hook_calls == 1);
+    CHECK(probe.translate_calls == 0);
+    CHECK(probe.last_opcode == 0x07u);
+    CHECK(probe.last_fbd_va == 0x55550000ULL);
+    CHECK(probe.last_shader_hash == 0u);
+
+    /* RUN_IDVS (0x06): reads 32B SPD for shader_va, skips 4 KiB code scan & SRT walk. */
+    MaliCsfGpuRunInfo idvs_info{};
+    idvs_info.opcode = 0x06u;
+    idvs_info.spd_va = 0x20000000ULL;
+    idvs_info.srdt_va = 0x30000000ULL;
+    CHECK(valhall_exec_on_gpu_run(&st, &idvs_info, nullptr) == 0);
+    CHECK(probe.hook_calls == 2);
+    CHECK(probe.translate_calls == 1);
+    CHECK(probe.last_shader_va == 0x0000000112340000ULL);
+    CHECK(probe.last_shader_hash == 0u);
+
+    /* Restore default nterp hook cleanly. */
+    valhall_exec_set_vulkend_hook(nullptr, nullptr);
+    nterp_csf_bridge_install(nullptr);
+    return 0;
+}
+
 int main() {
     if (test_decoder_dst_and_swizzle_fields() != 0) return 1;
     if (test_live_csf_compute_fau_and_iadd64() != 0) return 1;
@@ -1010,6 +1078,7 @@ int main() {
     if (test_live_csf_graphics_vulkend_routing_and_rollback() != 0) return 1;
     if (test_v85_rt_formats_swizzle_and_opt_in_fallback() != 0) return 1;
     if (test_v132_multi_as_propagation() != 0) return 1;
-    std::printf("test_nterp_csf_live_bridge: PASS (8/8)\n");
+    if (test_v153_gfx_dispatch_fastpath() != 0) return 1;
+    std::printf("test_nterp_csf_live_bridge: PASS (9/9)\n");
     return 0;
 }

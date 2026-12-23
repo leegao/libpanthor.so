@@ -353,10 +353,14 @@ static void run_p410b_and_p412_tests() {
     CHECK(has_metric(prof_log, "timeline_spin_polls"));
 }
 
-static uint64_t run_spin_backoff_case(bool enable_backoff) {
+static uint64_t run_spin_backoff_case(int backoff_mode) {
     setenv("VULKEND_PROFILE", "2", 1);
     setenv("VULKEND_TIMELINE_SPIN_US", "400", 1);
-    setenv("VULKEND_TIMELINE_SPIN_BACKOFF", enable_backoff ? "1" : "0", 1);
+    if (backoff_mode < 0) {
+        unsetenv("VULKEND_TIMELINE_SPIN_BACKOFF");
+    } else {
+        setenv("VULKEND_TIMELINE_SPIN_BACKOFF", backoff_mode ? "1" : "0", 1);
+    }
 
     SlabMem slab;
     CHECK(slab.init(64u << 10));
@@ -422,7 +426,7 @@ static uint64_t run_spin_backoff_case(bool enable_backoff) {
     const uint64_t polls = parse_metric(prof_log, "timeline_spin_polls");
     const uint64_t fallbacks = parse_metric(prof_log, "timeline_spin_fallbacks");
     std::printf("[test_v152] P4.13 backoff=%d: timeline_spin_polls=%llu fallbacks=%llu\n",
-                enable_backoff ? 1 : 0,
+                backoff_mode,
                 static_cast<unsigned long long>(polls),
                 static_cast<unsigned long long>(fallbacks));
     CHECK(fallbacks >= 6u);
@@ -434,12 +438,16 @@ static uint64_t run_spin_backoff_case(bool enable_backoff) {
 
 int main() {
     run_p410b_and_p412_tests();
-    const uint64_t polls_fixed = run_spin_backoff_case(false);
-    const uint64_t polls_backoff = run_spin_backoff_case(true);
-    std::printf("[test_v152] P4.13 poll reduction: fixed=%llu -> backoff=%llu\n",
+    const uint64_t polls_default = run_spin_backoff_case(-1);
+    const uint64_t polls_fixed = run_spin_backoff_case(0);
+    const uint64_t polls_backoff = run_spin_backoff_case(1);
+    std::printf("[test_v152] P4.13/P5.0a polls: default=%llu fixed=%llu backoff=%llu\n",
+                static_cast<unsigned long long>(polls_default),
                 static_cast<unsigned long long>(polls_fixed),
                 static_cast<unsigned long long>(polls_backoff));
     CHECK(polls_backoff < polls_fixed);
+    /* v153 P5.0a: default is fixed cadence (backoff=0) after RADV A/B showed +64/+85 FPS. */
+    CHECK(polls_backoff < polls_default);
     std::printf("ALL TESTS PASSED (test_vulkend_v152)\n");
     return 0;
 }
