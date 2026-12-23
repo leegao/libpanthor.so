@@ -85,3 +85,6 @@ triage_lane_a/
 aio_test_*.txt
 vulkend_trace_*.json
 AIO Results/
+profile_bundle_*.zip
+*.dxvk-cache
+VP_VULKANINFO_*.json
