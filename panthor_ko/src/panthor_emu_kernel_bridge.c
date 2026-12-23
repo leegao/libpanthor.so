@@ -101,6 +101,7 @@ struct panthor_bo_gen_entry {
 static pthread_mutex_t g_bo_gen_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct panthor_bo_gen_entry g_bo_gen_slots[PANTHOR_BO_GEN_SLOTS];
 static uint32_t g_prime_exported_count = 0;
+static uint64_t g_last_vm_bind_va = 0;
 static uint64_t g_prime_export_gen = 0;
 static uint64_t g_last_prime_flushed_tl = 0;
 static uint64_t g_last_prime_flushed_export_gen = 0;
@@ -244,12 +245,14 @@ static void panthor_syncobj_tl_record_group_submit(const struct drm_panthor_grou
 		? (size_t)gs->queue_submits.stride
 		: sizeof(struct drm_panthor_queue_submit);
 	const uint8_t *q_base = (const uint8_t *)(uintptr_t)gs->queue_submits.array;
-	uint64_t host_val = 0ULL;
-	bool queried = false;
-	if (!nterp_csf_bridge_reserve_pending_timeline && nterp_csf_bridge_get_submitted_timeline_value) {
-		host_val = UINT64_MAX;
-		queried = true;
-	}
+	/* v156 P0 fix (d3d11 flicker): Always record UINT64_MAX at GROUP_SUBMIT ioctl time
+	 * so timeline resolution is deferred to panthor_syncobj_wait_host_timeline() AFTER
+	 * ukshim_syncobj_wait() confirms async drm_sched/csf_emu finished executing this job.
+	 * Eagerly calling reserve_pending_timeline() here raced with async csf_emu, returning
+	 * Frame N-1's already-signaled timeline value (causing premature present & flickering).
+	 * Deferring to UINT64_MAX also preserves P8.3 VULKEND_LAZY_FLUSH batch coalescing. */
+	uint64_t host_val = UINT64_MAX;
+	bool queried = true;
 	for (uint32_t qi = 0; qi < gs->queue_submits.count; qi++) {
 		const struct drm_panthor_queue_submit *qs =
 			(const struct drm_panthor_queue_submit *)(q_base + (size_t)qi * q_stride);
@@ -264,15 +267,7 @@ static void panthor_syncobj_tl_record_group_submit(const struct drm_panthor_grou
 				(const struct drm_panthor_sync_op *)(s_base + (size_t)si * s_stride);
 			if ((op->flags & (uint32_t)DRM_PANTHOR_SYNC_OP_SIGNAL) == 0 || op->handle == 0)
 				continue;
-			if (!queried) {
-				queried = true;
-				if (nterp_csf_bridge_reserve_pending_timeline) {
-					host_val = nterp_csf_bridge_reserve_pending_timeline();
-				} else if (nterp_csf_bridge_submit_async_timeline_fence) {
-					if (nterp_csf_bridge_submit_async_timeline_fence(&host_val) != 0)
-						host_val = 0;
-				}
-			}
+			(void)queried;
 			if (host_val == 0)
 				return;
 			uint64_t pt = ((op->flags & DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_MASK) ==
@@ -305,16 +300,21 @@ static int panthor_syncobj_wait_host_timeline(const u32 *handles, const u64 *poi
 		}
 	} else {
 		uint64_t min_hv = UINT64_MAX;
+		bool any_unresolved = false;
 		for (u32 i = 0; i < count; i++) {
 			uint64_t hv = panthor_syncobj_tl_lookup(handles[i], points ? points[i] : 0ULL);
 			if (hv == 0) {
 				min_hv = 0;
+				any_unresolved = false;
 				break;
 			}
-			if (hv < min_hv)
+			if (hv == UINT64_MAX) {
+				any_unresolved = true;
+			} else if (hv < min_hv) {
 				min_hv = hv;
+			}
 		}
-		target_host_val = (min_hv == UINT64_MAX) ? 0ULL : min_hv;
+		target_host_val = (min_hv == UINT64_MAX) ? (any_unresolved ? UINT64_MAX : 0ULL) : min_hv;
 	}
 	if (target_host_val == UINT64_MAX) {
 		uint64_t resolved_val = 0;
@@ -604,6 +604,7 @@ static void panthor_bo_gen_on_vm_bind(const struct drm_panthor_vm_bind *vb)
 				g_bo_gen_slots[idx].va_end = va1;
 				g_bo_gen_slots[idx].write_gen++;
 			}
+			__atomic_store_n(&g_last_vm_bind_va, va0, __ATOMIC_RELEASE);
 		} else {
 			/* UNMAP: bump & clear overlapping entries */
 			for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
@@ -622,6 +623,30 @@ static void panthor_bo_gen_on_vm_bind(const struct drm_panthor_vm_bind *vb)
 		}
 	}
 	pthread_mutex_unlock(&g_bo_gen_lock);
+}
+
+__attribute__((visibility("default")))
+uint64_t panthor_emu_get_last_vm_bind_va(void)
+{
+	return __atomic_load_n(&g_last_vm_bind_va, __ATOMIC_ACQUIRE);
+}
+
+__attribute__((visibility("default")))
+int panthor_emu_va_is_prime_exported(uint64_t guest_va)
+{
+	if (guest_va == 0 || __atomic_load_n(&g_prime_exported_count, __ATOMIC_ACQUIRE) == 0)
+		return 0;
+	int found = 0;
+	pthread_mutex_lock(&g_bo_gen_lock);
+	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+		if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].is_prime_exported &&
+		    guest_va >= g_bo_gen_slots[i].va_start && guest_va < g_bo_gen_slots[i].va_end) {
+			found = 1;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_bo_gen_lock);
+	return found;
 }
 
 static void panthor_bo_gen_on_bo_sync(const struct drm_panthor_bo_sync *bs)

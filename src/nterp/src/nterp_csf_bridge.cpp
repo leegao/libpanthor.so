@@ -1139,6 +1139,49 @@ struct LazyVulkendRouter {
         return vulkend_export_surface_dmabuf_sync(dev, UINT32_MAX, guest_va, out_dmabuf_fd,
                                                   out_sync_fd, out_modifier, out_stride);
     }
+    uint64_t host_present_create(uint32_t kind, uint32_t width, uint32_t height,
+                                 uint32_t vk_format, uint32_t present_mode,
+                                 uint32_t min_image_count,
+                                 void *native_display, uint64_t native_window,
+                                 uint32_t *out_image_count) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!ensure_device_locked()) return 0u;
+        vulkend_host_surface_desc_t desc{};
+        desc.kind = kind;
+        desc.width = width;
+        desc.height = height;
+        desc.vk_format = vk_format;
+        desc.present_mode = present_mode;
+        desc.min_image_count = min_image_count;
+        desc.native_display = native_display;
+        desc.native_window = native_window;
+        return vulkend_host_present_create(dev, &desc, out_image_count);
+    }
+    int host_present_register_image(uint64_t swapchain_handle, uint32_t img_idx,
+                                    uint64_t guest_va, uint32_t width, uint32_t height,
+                                    uint32_t vk_format) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev) return -1;
+        return vulkend_host_present_register_image(dev, swapchain_handle, img_idx, guest_va,
+                                                   width, height, vk_format);
+    }
+    int host_present_acquire(uint64_t swapchain_handle, uint64_t timeout_ns,
+                             uint32_t *out_host_idx) {
+        if (!dev_ready_.load(std::memory_order_acquire) || !dev) return -1;
+        return vulkend_host_present_acquire(dev, swapchain_handle, timeout_ns, out_host_idx);
+    }
+    int host_present_submit(uint64_t swapchain_handle, uint32_t guest_img_idx) {
+        drain_submit_worker();
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev) return -1;
+        return vulkend_host_present_submit(dev, swapchain_handle, guest_img_idx);
+    }
+    void host_present_destroy(uint64_t swapchain_handle) {
+        drain_submit_worker();
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev) return;
+        vulkend_host_present_destroy(dev, swapchain_handle);
+    }
     uint64_t get_timeline_value() {
         if (!dev_ready_.load(std::memory_order_acquire) || !dev) return 0u;
         return vulkend_get_timeline_value(dev);
@@ -1896,6 +1939,41 @@ int nterp_csf_bridge_export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd,
                                        uint32_t *out_stride) {
     return g_vulkend_router.export_wsi_dmabuf(guest_va, out_dmabuf_fd, out_sync_fd,
                                               out_modifier, out_stride);
+}
+
+__attribute__((visibility("default")))
+uint64_t nterp_csf_bridge_host_present_create(uint32_t kind, uint32_t width, uint32_t height,
+                                              uint32_t vk_format, uint32_t present_mode,
+                                              uint32_t min_image_count,
+                                              void *native_display, uint64_t native_window,
+                                              uint32_t *out_image_count) {
+    return g_vulkend_router.host_present_create(kind, width, height, vk_format, present_mode,
+                                                min_image_count, native_display, native_window,
+                                                out_image_count);
+}
+
+__attribute__((visibility("default")))
+int nterp_csf_bridge_host_present_register_image(uint64_t swapchain_handle, uint32_t img_idx,
+                                                 uint64_t guest_va, uint32_t width,
+                                                 uint32_t height, uint32_t vk_format) {
+    return g_vulkend_router.host_present_register_image(swapchain_handle, img_idx, guest_va,
+                                                        width, height, vk_format);
+}
+
+__attribute__((visibility("default")))
+int nterp_csf_bridge_host_present_acquire(uint64_t swapchain_handle, uint64_t timeout_ns,
+                                          uint32_t *out_host_idx) {
+    return g_vulkend_router.host_present_acquire(swapchain_handle, timeout_ns, out_host_idx);
+}
+
+__attribute__((visibility("default")))
+int nterp_csf_bridge_host_present_submit(uint64_t swapchain_handle, uint32_t guest_img_idx) {
+    return g_vulkend_router.host_present_submit(swapchain_handle, guest_img_idx);
+}
+
+__attribute__((visibility("default")))
+void nterp_csf_bridge_host_present_destroy(uint64_t swapchain_handle) {
+    g_vulkend_router.host_present_destroy(swapchain_handle);
 }
 
 __attribute__((visibility("default")))

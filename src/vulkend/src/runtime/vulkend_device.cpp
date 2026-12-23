@@ -627,6 +627,46 @@ uint64_t vulkend_reserve_pending_timeline(struct vulkend_device *dev) {
     return dev->runtime.reserve_pending_timeline();
 }
 
+uint64_t vulkend_host_present_create(struct vulkend_device *dev,
+                                     const vulkend_host_surface_desc_t *desc,
+                                     uint32_t *out_image_count) {
+    if (!dev || !desc) return 0u;
+    return dev->runtime.host_present_create(desc, out_image_count);
+}
+
+int vulkend_host_present_register_image(struct vulkend_device *dev,
+                                        uint64_t swapchain_handle,
+                                        uint32_t img_idx,
+                                        uint64_t guest_va,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        uint32_t vk_format) {
+    if (!dev) return -1;
+    return dev->runtime.host_present_register_image(swapchain_handle, img_idx, guest_va,
+                                                    width, height, vk_format);
+}
+
+int vulkend_host_present_acquire(struct vulkend_device *dev,
+                                 uint64_t swapchain_handle,
+                                 uint64_t timeout_ns,
+                                 uint32_t *out_host_idx) {
+    if (!dev) return -1;
+    return dev->runtime.host_present_acquire(swapchain_handle, timeout_ns, out_host_idx);
+}
+
+int vulkend_host_present_submit(struct vulkend_device *dev,
+                                uint64_t swapchain_handle,
+                                uint32_t guest_img_idx) {
+    if (!dev) return -1;
+    return dev->runtime.host_present_submit(swapchain_handle, guest_img_idx);
+}
+
+void vulkend_host_present_destroy(struct vulkend_device *dev,
+                                  uint64_t swapchain_handle) {
+    if (!dev) return;
+    dev->runtime.host_present_destroy(swapchain_handle);
+}
+
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats) {
     if (!dev || !out_stats) return;
     *out_stats = dev->stats;

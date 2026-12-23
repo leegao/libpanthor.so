@@ -45,6 +45,18 @@ void nterp_csf_bridge_flush_va_range_up_to_tl(uint64_t guest_va, size_t size_byt
 int nterp_csf_bridge_export_wsi_dmabuf(uint64_t guest_va, int *out_dmabuf_fd,
                                        int *out_sync_fd, uint64_t *out_modifier,
                                        uint32_t *out_stride);
+uint64_t nterp_csf_bridge_host_present_create(uint32_t kind, uint32_t width, uint32_t height,
+                                              uint32_t vk_format, uint32_t present_mode,
+                                              uint32_t min_image_count,
+                                              void *native_display, uint64_t native_window,
+                                              uint32_t *out_image_count);
+int nterp_csf_bridge_host_present_register_image(uint64_t swapchain_handle, uint32_t img_idx,
+                                                 uint64_t guest_va, uint32_t width,
+                                                 uint32_t height, uint32_t vk_format);
+int nterp_csf_bridge_host_present_acquire(uint64_t swapchain_handle, uint64_t timeout_ns,
+                                          uint32_t *out_host_idx);
+int nterp_csf_bridge_host_present_submit(uint64_t swapchain_handle, uint32_t guest_img_idx);
+void nterp_csf_bridge_host_present_destroy(uint64_t swapchain_handle);
 void nterp_csf_bridge_set_allow_nterp_fallback(int allow);
 int nterp_csf_bridge_get_allow_nterp_fallback(void);
 

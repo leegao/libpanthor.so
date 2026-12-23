@@ -370,9 +370,41 @@ bool VulkanRuntime::load_icd(const char *override_path) {
     app.pApplicationName = "libpanthor-vulkend";
     app.apiVersion = VK_API_VERSION_1_3;
 
+    /* v156 P6.1: Probe & enable host WSI instance extensions when advertised (headless Lavapipe safe). */
+    std::vector<const char *> inst_exts;
+    vk_.enum_inst_exts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        vk_.get_inst_proc(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+    if (vk_.enum_inst_exts) {
+        uint32_t ie_cnt = 0;
+        if (vk_.enum_inst_exts(nullptr, &ie_cnt, nullptr) == VK_SUCCESS && ie_cnt > 0u) {
+            std::vector<VkExtensionProperties> iexts(ie_cnt);
+            if (vk_.enum_inst_exts(nullptr, &ie_cnt, iexts.data()) == VK_SUCCESS) {
+                for (const auto &e : iexts) {
+                    if (std::strcmp(e.extensionName, "VK_KHR_surface") == 0) {
+                        has_ext_surface_ = true;
+                    } else if (std::strcmp(e.extensionName, "VK_KHR_xcb_surface") == 0) {
+                        has_ext_xcb_surface_ = true;
+                    } else if (std::strcmp(e.extensionName, "VK_KHR_xlib_surface") == 0) {
+                        has_ext_xlib_surface_ = true;
+                    } else if (std::strcmp(e.extensionName, "VK_KHR_wayland_surface") == 0) {
+                        has_ext_wayland_surface_ = true;
+                    }
+                }
+            }
+        }
+    }
+    if (has_ext_surface_) {
+        inst_exts.push_back("VK_KHR_surface");
+        if (has_ext_xcb_surface_) inst_exts.push_back("VK_KHR_xcb_surface");
+        if (has_ext_xlib_surface_) inst_exts.push_back("VK_KHR_xlib_surface");
+        if (has_ext_wayland_surface_) inst_exts.push_back("VK_KHR_wayland_surface");
+    }
+
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
+    ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
 
     VkResult inst_res = vk_.create_instance(&ici, nullptr, &instance_);
     if (inst_res != VK_SUCCESS || instance_ == VK_NULL_HANDLE) {
@@ -400,6 +432,16 @@ bool VulkanRuntime::load_icd(const char *override_path) {
     LOAD_INST(enum_dev_exts, "vkEnumerateDeviceExtensionProperties");
     LOAD_INST(create_device, "vkCreateDevice");
     LOAD_INST(get_dev_proc, "vkGetDeviceProcAddr");
+    if (has_ext_surface_) {
+        LOAD_INST(destroy_surface_khr, "vkDestroySurfaceKHR");
+        LOAD_INST(get_phys_surface_support_khr, "vkGetPhysicalDeviceSurfaceSupportKHR");
+        LOAD_INST(get_phys_surface_caps_khr, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        LOAD_INST(get_phys_surface_formats_khr, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+        LOAD_INST(get_phys_surface_present_modes_khr, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+        if (has_ext_xcb_surface_) LOAD_INST(create_xcb_surface_khr, "vkCreateXcbSurfaceKHR");
+        if (has_ext_xlib_surface_) LOAD_INST(create_xlib_surface_khr, "vkCreateXlibSurfaceKHR");
+        if (has_ext_wayland_surface_) LOAD_INST(create_wayland_surface_khr, "vkCreateWaylandSurfaceKHR");
+    }
 #undef LOAD_INST
 
     return vk_.destroy_instance && vk_.enum_phys_devs && vk_.create_device && vk_.get_dev_proc;
@@ -563,6 +605,7 @@ bool VulkanRuntime::create_device() {
     bool ext_shader_obj = false;
     bool ext_calibrated_timestamps = false;
     bool ext_amd_buffer_marker = false;
+    bool ext_swapchain = false;
     if (vk_.enum_dev_exts) {
         uint32_t ext_count = 0;
         if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -619,6 +662,8 @@ bool VulkanRuntime::create_device() {
                         ext_calibrated_timestamps = true;
                     } else if (std::strcmp(e.extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0) {
                         ext_amd_buffer_marker = true;
+                    } else if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+                        ext_swapchain = true;
                     }
                 }
             }
@@ -735,6 +780,10 @@ bool VulkanRuntime::create_device() {
     }
     if (ext_amd_buffer_marker) {
         enabled_exts.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    }
+    if (ext_swapchain && has_ext_surface_) {
+        enabled_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        has_ext_swapchain_ = true;
     }
 
     /* Query all Vulkan 1.2/1.3 and extension feature structs before enabling so
@@ -1086,6 +1135,15 @@ bool VulkanRuntime::create_device() {
     }
     LOAD_DEV(cmd_copy_buf_to_img, "vkCmdCopyBufferToImage");
     LOAD_DEV(cmd_copy_img_to_buf, "vkCmdCopyImageToBuffer");
+    LOAD_DEV(cmd_copy_image, "vkCmdCopyImage");
+    LOAD_DEV(cmd_blit_image, "vkCmdBlitImage");
+    if (has_ext_swapchain_) {
+        LOAD_DEV(create_swapchain_khr, "vkCreateSwapchainKHR");
+        LOAD_DEV(destroy_swapchain_khr, "vkDestroySwapchainKHR");
+        LOAD_DEV(get_swapchain_images_khr, "vkGetSwapchainImagesKHR");
+        LOAD_DEV(acquire_next_image_khr, "vkAcquireNextImageKHR");
+        LOAD_DEV(queue_present_khr, "vkQueuePresentKHR");
+    }
     LOAD_DEV(cmd_fill_buffer, "vkCmdFillBuffer");
     if (ext_amd_buffer_marker) {
         LOAD_DEV(cmd_write_buffer_marker_amd, "vkCmdWriteBufferMarkerAMD");
@@ -1888,6 +1946,7 @@ void VulkanRuntime::init_env_config() {
     env_.shader_object_enabled = env_bool("VULKEND_SHADER_OBJECT", false);
     env_.comp_g2g_bda = env_bool("VULKEND_COMP_G2G_BDA", true);
     env_.linear_uma_rt = env_bool("VULKEND_LINEAR_UMA_RT", true);
+    env_.selective_optimal_rt = env_bool("VULKEND_SELECTIVE_OPTIMAL_RT", false);
     env_.async_uma_writes = env_bool("VULKEND_ASYNC_UMA_WRITES", true);
     env_.fast_uma_desc = env_bool("VULKEND_FAST_UMA_DESC", false);
     env_.persistent_gpu_pt = env_bool("VULKEND_PERSISTENT_GPU_PT", env_.fast_uma_desc);
@@ -2734,6 +2793,7 @@ void VulkanRuntime::destroy() {
     destroy_mt_sec_workers_locked();
     destroy_tile_compute_resources_locked();
     destroy_sampler_cache_locked();
+    destroy_host_swapchains_locked();
     destroy_resident_surfaces_locked();
     destroy_transient_attachments_locked();
     destroy_host_buffer_cache_locked();
@@ -3094,20 +3154,58 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
     const VkPipelineStageFlags xfer_wait_stage =
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
         VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSemaphore wait_sems[2]{};
+    VkPipelineStageFlags wait_stages[2]{};
+    uint64_t wait_vals[2]{};
+    uint32_t wait_cnt = 0u;
+    VkSemaphore sig_sems[2]{};
+    uint64_t sig_vals[2]{};
+    uint32_t sig_cnt = 0u;
     if (use_timeline) {
-        tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-        tsi.signalSemaphoreValueCount = 1;
-        tsi.pSignalSemaphoreValues = &sig_val;
         if (xfer_wait_val != 0u) {
-            tsi.waitSemaphoreValueCount = 1;
-            tsi.pWaitSemaphoreValues = &xfer_wait_val;
-            si.waitSemaphoreCount = 1;
-            si.pWaitSemaphores = &timeline_sem_;
-            si.pWaitDstStageMask = &xfer_wait_stage;
+            wait_sems[wait_cnt] = timeline_sem_;
+            wait_stages[wait_cnt] = xfer_wait_stage;
+            wait_vals[wait_cnt] = xfer_wait_val;
+            wait_cnt++;
         }
+        if (pending_present_wait_sem_ != VK_NULL_HANDLE) {
+            wait_sems[wait_cnt] = pending_present_wait_sem_;
+            wait_stages[wait_cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            wait_vals[wait_cnt] = 0u;
+            wait_cnt++;
+        }
+        sig_sems[sig_cnt] = timeline_sem_;
+        sig_vals[sig_cnt] = sig_val;
+        sig_cnt++;
+        if (pending_present_signal_sem_ != VK_NULL_HANDLE) {
+            sig_sems[sig_cnt] = pending_present_signal_sem_;
+            sig_vals[sig_cnt] = 0u;
+            sig_cnt++;
+        }
+        tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        tsi.waitSemaphoreValueCount = wait_cnt;
+        tsi.pWaitSemaphoreValues = wait_cnt ? wait_vals : nullptr;
+        tsi.signalSemaphoreValueCount = sig_cnt;
+        tsi.pSignalSemaphoreValues = sig_vals;
         si.pNext = &tsi;
-        si.signalSemaphoreCount = 1;
-        si.pSignalSemaphores = &timeline_sem_;
+        si.waitSemaphoreCount = wait_cnt;
+        si.pWaitSemaphores = wait_cnt ? wait_sems : nullptr;
+        si.pWaitDstStageMask = wait_cnt ? wait_stages : nullptr;
+        si.signalSemaphoreCount = sig_cnt;
+        si.pSignalSemaphores = sig_sems;
+    } else {
+        if (pending_present_wait_sem_ != VK_NULL_HANDLE) {
+            wait_sems[0] = pending_present_wait_sem_;
+            wait_stages[0] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            si.waitSemaphoreCount = 1u;
+            si.pWaitSemaphores = wait_sems;
+            si.pWaitDstStageMask = wait_stages;
+        }
+        if (pending_present_signal_sem_ != VK_NULL_HANDLE) {
+            sig_sems[0] = pending_present_signal_sem_;
+            si.signalSemaphoreCount = 1u;
+            si.pSignalSemaphores = sig_sems;
+        }
     }
 
     const bool prof_fine = (env_.profile_level >= 2 || !env_.trace_json_path.empty());
@@ -3164,25 +3262,51 @@ bool VulkanRuntime::submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val
     const VkPipelineStageFlags xfer_wait_stage =
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
         VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSemaphore wait_sems[2]{};
+    VkPipelineStageFlags wait_stages[2]{};
+    uint64_t wait_vals[2]{};
+    uint32_t wait_cnt = 0u;
+    if (xfer_wait_val != 0u) {
+        wait_sems[wait_cnt] = timeline_sem_;
+        wait_stages[wait_cnt] = xfer_wait_stage;
+        wait_vals[wait_cnt] = xfer_wait_val;
+        wait_cnt++;
+    }
+    if (pending_present_wait_sem_ != VK_NULL_HANDLE) {
+        wait_sems[wait_cnt] = pending_present_wait_sem_;
+        wait_stages[wait_cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        wait_vals[wait_cnt] = 0u;
+        wait_cnt++;
+    }
+    VkSemaphore sig_sems[2]{};
+    uint64_t sig_vals[2]{};
+    uint32_t sig_cnt = 0u;
+    sig_sems[sig_cnt] = timeline_sem_;
+    sig_vals[sig_cnt] = sig_val;
+    sig_cnt++;
+    if (pending_present_signal_sem_ != VK_NULL_HANDLE) {
+        sig_sems[sig_cnt] = pending_present_signal_sem_;
+        sig_vals[sig_cnt] = 0u;
+        sig_cnt++;
+    }
+
     VkTimelineSemaphoreSubmitInfo tsi{};
     tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-    tsi.signalSemaphoreValueCount = 1;
-    tsi.pSignalSemaphoreValues = &sig_val;
+    tsi.waitSemaphoreValueCount = wait_cnt;
+    tsi.pWaitSemaphoreValues = wait_cnt ? wait_vals : nullptr;
+    tsi.signalSemaphoreValueCount = sig_cnt;
+    tsi.pSignalSemaphoreValues = sig_vals;
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.pNext = &tsi;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    if (xfer_wait_val != 0u) {
-        tsi.waitSemaphoreValueCount = 1;
-        tsi.pWaitSemaphoreValues = &xfer_wait_val;
-        si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &timeline_sem_;
-        si.pWaitDstStageMask = &xfer_wait_stage;
-    }
-    si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &timeline_sem_;
+    si.waitSemaphoreCount = wait_cnt;
+    si.pWaitSemaphores = wait_cnt ? wait_sems : nullptr;
+    si.pWaitDstStageMask = wait_cnt ? wait_stages : nullptr;
+    si.signalSemaphoreCount = sig_cnt;
+    si.pSignalSemaphores = sig_sems;
 
     const bool prof_fine = (env_.profile_level >= 2 || !env_.trace_json_path.empty());
     const uint64_t qseq = queue_submit_seq_next_++;

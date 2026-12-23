@@ -326,6 +326,51 @@ int vulkend_submit_async_timeline_fence(struct vulkend_device *dev, uint64_t *ou
 uint64_t vulkend_reserve_pending_timeline(struct vulkend_device *dev);
 
 /**
+ * v156 P6.1: Direct host-swapchain present API (for VK_LAYER_PANTHOR_wsi_host_present).
+ * Allows vulkend's existing host VkDevice + VkQueue to create a real host VkSwapchainKHR
+ * bound to the app's native window and present directly from resident color RTs via
+ * vkCmdCopyImage/vkCmdBlitImage inside the active GFX command buffer (zero PRIME DMA-BUF,
+ * zero comp_g2g_bda, and full OPTIMAL/DCC render target tiling via P7.1).
+ */
+typedef enum vulkend_host_surface_kind {
+    VULKEND_HOST_SURFACE_NONE = 0,
+    VULKEND_HOST_SURFACE_XCB = 1,
+    VULKEND_HOST_SURFACE_XLIB = 2,
+    VULKEND_HOST_SURFACE_WAYLAND = 3,
+} vulkend_host_surface_kind_t;
+
+typedef struct vulkend_host_surface_desc {
+    uint32_t kind;          /* vulkend_host_surface_kind_t */
+    uint32_t width;
+    uint32_t height;
+    uint32_t vk_format;     /* guest VkFormat */
+    uint32_t present_mode;  /* guest VkPresentModeKHR */
+    uint32_t min_image_count;
+    void *native_display;   /* xcb_connection_t*, Display*, or wl_display* */
+    uint64_t native_window; /* xcb_window_t, Window, or (uintptr_t)wl_surface* */
+} vulkend_host_surface_desc_t;
+
+uint64_t vulkend_host_present_create(struct vulkend_device *dev,
+                                     const vulkend_host_surface_desc_t *desc,
+                                     uint32_t *out_image_count);
+int vulkend_host_present_register_image(struct vulkend_device *dev,
+                                        uint64_t swapchain_handle,
+                                        uint32_t img_idx,
+                                        uint64_t guest_va,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        uint32_t vk_format);
+int vulkend_host_present_acquire(struct vulkend_device *dev,
+                                 uint64_t swapchain_handle,
+                                 uint64_t timeout_ns,
+                                 uint32_t *out_host_idx);
+int vulkend_host_present_submit(struct vulkend_device *dev,
+                                uint64_t swapchain_handle,
+                                uint32_t guest_img_idx);
+void vulkend_host_present_destroy(struct vulkend_device *dev,
+                                  uint64_t swapchain_handle);
+
+/**
  * Perfetto external trace instrumentation (gated on VULKEND_TRACE_JSON).
  * - vulkend_trace_now_us: returns current trace-relative timestamp in microseconds,
  *   or 0 when tracing is disabled (zero overhead in non-traced runs).

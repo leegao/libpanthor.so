@@ -74,6 +74,35 @@ static constexpr VkStructureType kVkStructShaderCreateInfoEXT =
 
 namespace vulkend::rt {
 
+/* v156 P6.1: Headerless ABI-compatible WSI surface create infos (match Vulkan 1.3 spec). */
+struct VulkendXcbSurfaceCreateInfoKHR {
+    VkStructureType sType;
+    const void *pNext;
+    VkFlags flags;
+    void *connection;
+    uint32_t window;
+};
+struct VulkendXlibSurfaceCreateInfoKHR {
+    VkStructureType sType;
+    const void *pNext;
+    VkFlags flags;
+    void *dpy;
+    unsigned long window;
+};
+struct VulkendWaylandSurfaceCreateInfoKHR {
+    VkStructureType sType;
+    const void *pNext;
+    VkFlags flags;
+    void *display;
+    void *surface;
+};
+typedef VkResult(VKAPI_PTR *PFN_vulkendCreateXcbSurfaceKHR)(
+    VkInstance, const VulkendXcbSurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *);
+typedef VkResult(VKAPI_PTR *PFN_vulkendCreateXlibSurfaceKHR)(
+    VkInstance, const VulkendXlibSurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *);
+typedef VkResult(VKAPI_PTR *PFN_vulkendCreateWaylandSurfaceKHR)(
+    VkInstance, const VulkendWaylandSurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *);
+
 struct VkDispatch {
     void *icd_dl = nullptr;
     PFN_vkGetInstanceProcAddr get_inst_proc = nullptr;
@@ -223,6 +252,24 @@ struct VkDispatch {
     PFN_vkGetSemaphoreCounterValue get_sem_counter = nullptr;
     PFN_vkWaitSemaphores wait_semaphores = nullptr;
     PFN_vkGetSemaphoreFdKHR get_semaphore_fd = nullptr;
+
+    /* v156 P6.1: Host WSI + direct image copy/blit */
+    PFN_vkEnumerateInstanceExtensionProperties enum_inst_exts = nullptr;
+    PFN_vkDestroySurfaceKHR destroy_surface_khr = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR get_phys_surface_support_khr = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR get_phys_surface_caps_khr = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR get_phys_surface_formats_khr = nullptr;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR get_phys_surface_present_modes_khr = nullptr;
+    PFN_vulkendCreateXcbSurfaceKHR create_xcb_surface_khr = nullptr;
+    PFN_vulkendCreateXlibSurfaceKHR create_xlib_surface_khr = nullptr;
+    PFN_vulkendCreateWaylandSurfaceKHR create_wayland_surface_khr = nullptr;
+    PFN_vkCreateSwapchainKHR create_swapchain_khr = nullptr;
+    PFN_vkDestroySwapchainKHR destroy_swapchain_khr = nullptr;
+    PFN_vkGetSwapchainImagesKHR get_swapchain_images_khr = nullptr;
+    PFN_vkAcquireNextImageKHR acquire_next_image_khr = nullptr;
+    PFN_vkQueuePresentKHR queue_present_khr = nullptr;
+    PFN_vkCmdCopyImage cmd_copy_image = nullptr;
+    PFN_vkCmdBlitImage cmd_blit_image = nullptr;
 };
 
 struct ArenaAllocation {
@@ -837,6 +884,7 @@ struct VulkendEnvConfig {
     bool async_xfer_queue = false;
     bool exec_lock_split = true;
     bool lazy_flush = true;
+    bool selective_optimal_rt = false;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -1149,6 +1197,12 @@ public:
     int wait_timeline_value(uint64_t value, uint64_t timeout_ns);
     int submit_async_timeline_fence(uint64_t *out_value);
     uint64_t reserve_pending_timeline();
+    uint64_t host_present_create(const vulkend_host_surface_desc_t *desc, uint32_t *out_image_count);
+    int host_present_register_image(uint64_t swapchain_handle, uint32_t img_idx, uint64_t guest_va,
+                                    uint32_t width, uint32_t height, uint32_t vk_format);
+    int host_present_acquire(uint64_t swapchain_handle, uint64_t timeout_ns, uint32_t *out_host_idx);
+    int host_present_submit(uint64_t swapchain_handle, uint32_t guest_img_idx);
+    void host_present_destroy(uint64_t swapchain_handle);
     void flush_trace_and_profile_on_exit();
     int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value,
                     bool is_64bit, bool is_add, vulkend_stats_t *stats);
@@ -1828,6 +1882,41 @@ private:
     std::condition_variable queue_cv_;
     uint64_t queue_submit_seq_next_ = 1u;
     uint64_t queue_submit_seq_done_ = 0u;
+
+    /* v156 P6.1 & P7.1: Host WSI swapchain management + selective OPTIMAL RT tracking */
+    struct HostSwapchain {
+        static constexpr uint32_t kSyncRing = 4u;
+        uint64_t handle = 0;
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkExtent2D extent{0, 0};
+        std::vector<VkImage> host_images;
+        std::array<VkSemaphore, kSyncRing> acquire_sems{};
+        std::array<VkSemaphore, kSyncRing> present_sems{};
+        uint32_t sync_cursor = 0;
+        uint32_t acquired_host_idx = UINT32_MAX;
+        uint32_t acquired_sync_slot = 0;
+        struct GuestImageInfo {
+            uint64_t guest_va = 0;
+            uint32_t width = 0;
+            uint32_t height = 0;
+            uint32_t vk_format = 0;
+        };
+        std::vector<GuestImageInfo> guest_images;
+    };
+    void destroy_host_swapchains_locked();
+    bool has_ext_surface_ = false;
+    bool has_ext_xcb_surface_ = false;
+    bool has_ext_xlib_surface_ = false;
+    bool has_ext_wayland_surface_ = false;
+    bool has_ext_swapchain_ = false;
+    uint64_t next_host_swapchain_handle_ = 1u;
+    std::unordered_map<uint64_t, std::unique_ptr<HostSwapchain>> host_swapchains_;
+    std::unordered_set<uint64_t> host_present_rt_vas_;
+    uint64_t last_rendered_color_rt_va_ = 0u;
+    VkSemaphore pending_present_wait_sem_ = VK_NULL_HANDLE;
+    VkSemaphore pending_present_signal_sem_ = VK_NULL_HANDLE;
 };
 
 void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,

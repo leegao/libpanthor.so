@@ -14,6 +14,22 @@ _Static_assert(
     __builtin_types_compatible_p(typeof(&nterp_csf_bridge_export_wsi_dmabuf),
                                  expected_export_wsi_dmabuf_t),
     "nterp_csf_bridge_export_wsi_dmabuf signature drifted from wsi_host_present_layer.c");
+typedef uint64_t (*expected_hp_create_t)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                         uint32_t, void *, uint64_t, uint32_t *);
+typedef int (*expected_hp_reg_t)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t);
+typedef int (*expected_hp_acq_t)(uint64_t, uint64_t, uint32_t *);
+typedef int (*expected_hp_sub_t)(uint64_t, uint32_t);
+typedef void (*expected_hp_des_t)(uint64_t);
+_Static_assert(__builtin_types_compatible_p(typeof(&nterp_csf_bridge_host_present_create), expected_hp_create_t),
+               "nterp_csf_bridge_host_present_create signature drifted");
+_Static_assert(__builtin_types_compatible_p(typeof(&nterp_csf_bridge_host_present_register_image), expected_hp_reg_t),
+               "nterp_csf_bridge_host_present_register_image signature drifted");
+_Static_assert(__builtin_types_compatible_p(typeof(&nterp_csf_bridge_host_present_acquire), expected_hp_acq_t),
+               "nterp_csf_bridge_host_present_acquire signature drifted");
+_Static_assert(__builtin_types_compatible_p(typeof(&nterp_csf_bridge_host_present_submit), expected_hp_sub_t),
+               "nterp_csf_bridge_host_present_submit signature drifted");
+_Static_assert(__builtin_types_compatible_p(typeof(&nterp_csf_bridge_host_present_destroy), expected_hp_des_t),
+               "nterp_csf_bridge_host_present_destroy signature drifted");
 
 #define CHECK(cond, msg)                                                      \
     do {                                                                      \

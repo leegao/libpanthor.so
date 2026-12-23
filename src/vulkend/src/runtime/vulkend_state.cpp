@@ -1,4 +1,6 @@
 #include "vulkend_runtime_internal.h"
+
+extern "C" __attribute__((weak)) int panthor_emu_va_is_prime_exported(uint64_t guest_va);
 #include "vulkend_tile_shaders.h"
 #include "vulkend/vulkend_desc_audit.h"
 
@@ -1381,6 +1383,9 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
         it->second.bpp = bpp;
         it->second.row_stride = row_stride;
         it->second.afbc_desc = afbc_desc;
+        if ((it->second.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) {
+            last_rendered_color_rt_va_ = key.guest_va;
+        }
         return &it->second;
     }
 
@@ -1445,8 +1450,21 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
     OwnedImage img{};
     bool dmabuf_ok = false;
     uint32_t dmabuf_stride = row_stride;
+    if (is_simple_2d_color && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u && key.guest_va != 0u) {
+        last_rendered_color_rt_va_ = key.guest_va;
+    }
+    /* v156 P7.1: Host-present swapchain RTs (Path B) bypass both linear DMA-BUF export
+     * and linear_uma_rt to get full VK_IMAGE_TILING_OPTIMAL + RADV DCC. Under Path A with
+     * VULKEND_SELECTIVE_OPTIMAL_RT=1, non-PRIME offscreen RTs also bypass linear tiling. */
+    const bool is_host_present_rt =
+        !host_present_rt_vas_.empty() && host_present_rt_vas_.count(key.guest_va) != 0u;
+    const bool selective_skip_linear =
+        env_.selective_optimal_rt &&
+        (!panthor_emu_va_is_prime_exported || panthor_emu_va_is_prime_exported(key.guest_va) == 0);
+    const bool allow_linear_rt = !is_host_present_rt && !selective_skip_linear;
+
     bool linear_dmabuf_supported = false;
-    if (env_.wsi_zerocopy && has_ext_mem_fd_ && has_ext_mem_dmabuf_ &&
+    if (allow_linear_rt && env_.wsi_zerocopy && has_ext_mem_fd_ && has_ext_mem_dmabuf_ &&
         is_simple_2d_color && key.samples == VK_SAMPLE_COUNT_1_BIT &&
         vk_.get_phys_fmt_props && vk_.create_image && vk_.alloc_mem &&
         vk_.bind_img_mem && vk_.create_image_view) {
@@ -1541,7 +1559,7 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
         }
     }
     bool uma_aliased_ok = false;
-    if (!dmabuf_ok && env_.linear_uma_rt && env_.uma_zerocopy &&
+    if (!dmabuf_ok && allow_linear_rt && env_.linear_uma_rt && env_.uma_zerocopy &&
         (!imported_slabs_.empty() || !lazy_udmabuf_arenas_.empty()) &&
         cfg_.mode == VULKEND_MODE_VULKAN_ONLY &&
         is_simple_2d_color && key.samples == VK_SAMPLE_COUNT_1_BIT &&
