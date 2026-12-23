@@ -85,7 +85,7 @@ static pthread_mutex_t g_mmaps_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Phase 6D + 8D: Per-BO CPU-write generation tracking (with global fallback)
  * bumped on BO_SYNC, VM_BIND, and GEM BO mmap so vulkend validates NO_MMAP /
  * sync-guarded resident surfaces in O(1) without cross-BO false invalidation. */
-static _Atomic uint64_t g_panthor_bo_write_gen = 1;
+static uint64_t g_panthor_bo_write_gen = 1;
 
 #define PANTHOR_BO_GEN_SLOTS 1024
 struct panthor_bo_gen_entry {
@@ -100,7 +100,7 @@ struct panthor_bo_gen_entry {
 };
 static pthread_mutex_t g_bo_gen_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct panthor_bo_gen_entry g_bo_gen_slots[PANTHOR_BO_GEN_SLOTS];
-static _Atomic uint32_t g_prime_exported_count = 0;
+static uint32_t g_prime_exported_count = 0;
 static uint64_t g_prime_export_gen = 0;
 static uint64_t g_last_prime_flushed_tl = 0;
 static uint64_t g_last_prime_flushed_export_gen = 0;
@@ -154,7 +154,7 @@ struct panthor_syncobj_tl_bucket {
 };
 static pthread_mutex_t g_syncobj_tl_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct panthor_syncobj_tl_bucket g_syncobj_tl_buckets[PANTHOR_SYNCOBJ_TL_BUCKETS];
-static _Atomic bool g_syncobj_tl_active = false;
+static bool g_syncobj_tl_active = false;
 
 static inline uint32_t panthor_syncobj_tl_bucket_idx(uint32_t handle)
 {
