@@ -276,6 +276,16 @@ jobs:
             fi
             echo "VULKEND_HOST_ICD=$LVP_SO" >> "$GITHUB_ENV"
           fi
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            echo "LVP_ICD_JSON=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json" >> "$GITHUB_ENV"
+          else
+            LVP_JSON="$(dpkg -L mesa-vulkan-drivers | grep -E '/lvp_icd.*\.json$' | head -n 1 || true)"
+            if [ -z "$LVP_JSON" ] || [ ! -f "$LVP_JSON" ]; then
+              echo "ERROR: lvp_icd json not found in mesa-vulkan-drivers" >&2
+              exit 1
+            fi
+            echo "LVP_ICD_JSON=$LVP_JSON" >> "$GITHUB_ENV"
+          fi
 
       - name: Download and set up wine-x86-64 and DXVK 1.10.3
         run: |
@@ -510,6 +520,40 @@ jobs:
             save_bench_file "$OUT_DIR/bench_perf.txt"
           fi
 
+          # ------------------------------------------------------------------
+          # Pass 3: Raw direct Lavapipe (lvp) baseline (no panvk / libpanthor_emu)
+          # ------------------------------------------------------------------
+          echo "=== Pass 3: raw direct lvp baseline (${MODE_ID}: ${MODE_ARGS_STR}, ${BENCH_SEC}s) ==="
+          "$WINESERVER_BIN" -k >/dev/null 2>&1 || true
+          sleep 1
+          mkdir -p "$PWD/build"
+          if [ ! -f "$PWD/build/dxvk_uncapped.conf" ]; then
+            printf "dxgi.syncInterval = 0\nd3d9.presentInterval = 0\n" > "$PWD/build/dxvk_uncapped.conf"
+          fi
+          set +e
+          env -u LD_PRELOAD \
+            "DISPLAY=$XVFB_DISPLAY" \
+            "LIBGL_ALWAYS_SOFTWARE=1" \
+            "WINEPREFIX=$WINEPREFIX" \
+            "VK_ICD_FILENAMES=$LVP_ICD_JSON" \
+            "VK_LAYER_PATH=$PWD/build/tools/wsi_noop_layer" \
+            "VK_INSTANCE_LAYERS=VK_LAYER_PANTHOR_wsi_noop" \
+            "WSI_NOOP_ZEROCOPY_PRESENT=0" \
+            "WINEDLLOVERRIDES=d3d11,d3d10core,d3d10,d3d10_1,d3d9,dxgi=n,b" \
+            "DXVK_CONFIG_FILE=$PWD/build/dxvk_uncapped.conf" \
+            "DXVK_CONFIG=dxgi.syncInterval = 0" \
+            "DXVK_HUD=none" \
+            "ENABLE_DXVK_MALI_COMPAT_LAYER=0" \
+            "ENABLE_BCN_COMPUTE=0" \
+            timeout --signal=INT --kill-after=10 "$RUN_TIMEOUT" \
+            "$WINE_BIN" "$APP_EXE" "${MODE_ARGS[@]}" --bench "$BENCH_SEC" --autoclose 1 \
+            > "$OUT_DIR/raw_lvp.log" 2>&1
+          PASS3_RC=$?
+          set -e
+          echo "[pass3] raw direct lvp exit code: $PASS3_RC"
+          tail -n 20 "$OUT_DIR/raw_lvp.log" || true
+          save_bench_file "$OUT_DIR/bench_raw_lvp.txt"
+
           # Collect metadata and summary
           git log -n 10 --oneline > "$OUT_DIR/git_log.txt"
           {
@@ -542,6 +586,7 @@ jobs:
 
           BENCH_GPU="$(read_bench "$OUT_DIR/bench_gpu_pass_timing.txt")"
           BENCH_PERF="$(read_bench "$OUT_DIR/bench_perf.txt")"
+          BENCH_RAW_LVP="$(read_bench "$OUT_DIR/bench_raw_lvp.txt")"
           SHOT_COUNT_1="$(find "$OUT_DIR/screenshots/gpu_pass_timing" -name '*.png' | wc -l)"
           SHOT_COUNT_2="$(find "$OUT_DIR/screenshots/perf" -name '*.png' | wc -l)"
           PROF_LINE_1="$(fmt_summary_line "$OUT_DIR/gpu_pass_timing.log")"
@@ -552,10 +597,11 @@ jobs:
 
           - **Description:** ${MODE_DESC}
           - **Args:** \`${MODE_ARGS_STR} --bench ${BENCH_SEC} --autoclose 1\`
-          - **Host ICD:** \`${VULKEND_HOST_ICD}\`
+          - **Host ICD:** \`${VULKEND_HOST_ICD}\` (raw baseline: \`${LVP_ICD_JSON}\`)
           - **Perf status:** \`${PERF_STATUS}\`
           - **Pass 1 (\`--gpu-pass-timing\`) exit / bench / screenshots:** \`${PASS1_RC}\` / \`${BENCH_GPU}\` / \`${SHOT_COUNT_1}\`
           - **Pass 2 (\`--perf --skip-trace --skip-raw\`) bench / screenshots:** \`${BENCH_PERF}\` / \`${SHOT_COUNT_2}\`
+          - **Pass 3 (raw direct \`lvp\`) exit / bench:** \`${PASS3_RC}\` / \`${BENCH_RAW_LVP}\`
 
           ## \`vulkend:prof:summary\` — Pass 1 (\`--gpu-pass-timing\`)
           \`\`\`text
@@ -601,14 +647,15 @@ jobs:
           {
             echo "# AIO-Graphics-Test Lavapipe (lvp) Profile Summary"
             echo ""
-            echo "| Mode | GPU Pass Timing Bench | Perf Pass Bench | Perf Status |"
-            echo "| :--- | :---: | :---: | :---: |"
+            echo "| Mode | GPU Pass Timing Bench | Perf Pass Bench | Raw Direct lvp | Perf Status |"
+            echo "| :--- | :---: | :---: | :---: | :---: |"
             for f in $(find all_profiles -name SUMMARY.md | sort); do
               mode="$(basename "$(dirname "$f")")"
               p1="$(grep -F '**Pass 1' "$f" | awk -F'\`' '{print $6}' | head -n 1 || echo 'N/A')"
               p2="$(grep -F '**Pass 2' "$f" | awk -F'\`' '{print $4}' | head -n 1 || echo 'N/A')"
+              p3="$(grep -F '**Pass 3' "$f" | awk -F'\`' '{print $6}' | head -n 1 || echo 'N/A')"
               ps="$(grep -F '**Perf status:' "$f" | awk -F'\`' '{print $2}' | head -n 1 || echo 'unknown')"
-              echo "| \`${mode}\` | \`${p1}\` | \`${p2}\` | \`${ps}\` |"
+              echo "| \`${mode}\` | \`${p1}\` | \`${p2}\` | \`${p3}\` | \`${ps}\` |"
             done
             echo ""
             for f in $(find all_profiles -name SUMMARY.md | sort); do
