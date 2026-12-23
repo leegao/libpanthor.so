@@ -74,6 +74,9 @@ jobs:
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
+          mkdir -p third_party/prebuilts/vulkan_implicit_layers
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/libdxvk_mali_compat_layer.so third_party/prebuilts/vulkan_implicit_layers/libdxvk_mali_compat_layer.so
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/libbcn_layer.so third_party/prebuilts/vulkan_implicit_layers/libbcn_layer.so
 
       - name: Provision PanVK prebuilt and upstream kernel sources
         run: |
@@ -133,6 +136,7 @@ jobs:
             build/CMakeCache.txt
             build/tools/wsi_noop_layer/
             third_party/prebuilts/vulkan_panfrost/headed/
+            third_party/prebuilts/vulkan_implicit_layers/
             AIO-Graphics-Test-64bit.exe
           retention-days: 1
 
@@ -205,6 +209,60 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2
           sudo apt-get install -y --no-install-recommends \
             linux-tools-common linux-tools-generic "linux-tools-$(uname -r)" || true
+
+      - name: Install DXVK Mali compat & BCn implicit Vulkan layers
+        run: |
+          LAYER_DIR="$HOME/.local/share/vulkan/implicit_layer.d"
+          mkdir -p "$LAYER_DIR"
+          cp -f third_party/prebuilts/vulkan_implicit_layers/libdxvk_mali_compat_layer.so "$LAYER_DIR/"
+          cp -f third_party/prebuilts/vulkan_implicit_layers/libbcn_layer.so "$LAYER_DIR/"
+          cat > "$LAYER_DIR/libdxvk_mali_compat_layer.json" <<'EOF'
+          {
+            "file_format_version" : "1.0.0",
+            "layer" : {
+              "name": "VK_LAYER_COMPAT_DxvkMaliCompatLayer",
+              "type": "GLOBAL",
+              "library_path": "./libdxvk_mali_compat_layer.so",
+              "api_version": "1.0.0",
+              "implementation_version": "1",
+              "description": "DXVK Mali Compat Layer",
+              "functions": {
+                "vkGetInstanceProcAddr": "DxvkMaliCompatLayer_GetInstanceProcAddr",
+                "vkGetDeviceProcAddr": "DxvkMaliCompatLayer_GetDeviceProcAddr"
+              },
+              "enable_environment": {
+                "ENABLE_DXVK_MALI_COMPAT_LAYER": "1"
+              },
+              "disable_environment": {
+                "DISABLE_DXVK_MALI_COMPAT_LAYER": "1"
+              }
+            }
+          }
+          EOF
+          cat > "$LAYER_DIR/libbcn_layer.json" <<'EOF'
+          {
+            "file_format_version" : "1.0.0",
+            "layer" : {
+              "name": "VK_LAYER_BCN_BCnLayer",
+              "type": "GLOBAL",
+              "library_path": "./libbcn_layer.so",
+              "api_version": "1.0.0",
+              "implementation_version": "1",
+              "description": "BCn Decompression Layer",
+              "functions": {
+                "vkGetInstanceProcAddr": "BCnLayer_GetInstanceProcAddr",
+                "vkGetDeviceProcAddr": "BCnLayer_GetDeviceProcAddr"
+              },
+              "enable_environment": {
+                "ENABLE_BCN_COMPUTE": "1"
+              },
+              "disable_environment": {
+                "DISABLE_BCN_COMPUTE": "1"
+              }
+            }
+          }
+          EOF
+          ls -lh "$LAYER_DIR"
 
       - name: Detect Lavapipe host ICD library
         run: |
