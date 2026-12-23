@@ -354,6 +354,9 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
             }
             continue;
         }
+        if (table_cache && table_cache->tex_samp_only) {
+            continue;
+        }
         if (maybe_ddk_table && desc_type != 9u) {
             continue;
         }

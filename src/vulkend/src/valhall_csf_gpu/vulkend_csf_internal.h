@@ -211,6 +211,7 @@ struct SrtTableCacheLookup {
                   const uint32_t *table_ptr,
                   const SrtTable &tbl) = nullptr;
     void *user = nullptr;
+    bool tex_samp_only = false;
 };
 
 /**

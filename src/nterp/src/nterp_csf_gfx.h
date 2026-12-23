@@ -84,6 +84,12 @@ void nterp_csf_gfx_consume_tiler_queue(uint64_t tiler_va) noexcept;
 /** Discards any pending queued draws (used by unit tests between isolated runs). */
 void nterp_csf_gfx_clear_queues() noexcept;
 
+/** P8.1: Guest shader byte cache diagnostics and test helpers. */
+void nterp_gfx_shader_cache_stats(uint64_t *out_hits, uint64_t *out_misses) noexcept;
+void nterp_gfx_shader_cache_reset() noexcept;
+size_t nterp_scan_gfx_shader_cached(struct vulkend_mem *mem, uint32_t as_nr, uint64_t shader_va,
+                                    std::vector<uint8_t> &out_code, uint64_t *out_hash = nullptr) noexcept;
+
 
 /** Opt-in shader tap when PANTHOR_FUZZ_TAP_DIR is set (zero-overhead no-op otherwise). */
 void nterp_fuzz_tap_dump_shader(const char *stage,

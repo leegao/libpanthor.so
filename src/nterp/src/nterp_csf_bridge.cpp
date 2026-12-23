@@ -1156,6 +1156,11 @@ struct LazyVulkendRouter {
         std::lock_guard<std::mutex> lk(mu);
         return dev ? vulkend_submit_async_timeline_fence(dev, out_val) : -1;
     }
+    uint64_t reserve_pending_timeline() {
+        drain_submit_worker();
+        if (!dev_ready_.load(std::memory_order_acquire) || !dev) return 0u;
+        return vulkend_reserve_pending_timeline(dev);
+    }
     uint64_t trace_now_us() const {
         if (!dev_ready_.load(std::memory_order_acquire) || !dev) return 0u;
         return vulkend_trace_now_us(dev);
@@ -1911,6 +1916,10 @@ int nterp_csf_bridge_wait_timeline_value(uint64_t val, uint64_t timeout_ns) {
 __attribute__((visibility("default")))
 int nterp_csf_bridge_submit_async_timeline_fence(uint64_t *out_val) {
     return g_vulkend_router.submit_async_timeline_fence(out_val);
+}
+
+uint64_t nterp_csf_bridge_reserve_pending_timeline(void) {
+    return g_vulkend_router.reserve_pending_timeline();
 }
 
 __attribute__((visibility("default")))

@@ -742,6 +742,7 @@ struct VulkendProfTotals {
     uint64_t pruned_rt_barriers = 0;
     uint64_t vb_ib_bind_skips = 0;
     uint64_t exec_lock_splits = 0;
+    uint64_t coalesced_submits = 0;
     /* v152 P4.12 SRDT parse timing attribution (split out of vb_ib_ms) */
     double srdt_parse_ms = 0.0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
@@ -835,6 +836,7 @@ struct VulkendEnvConfig {
     bool bda_tlb = true;
     bool async_xfer_queue = false;
     bool exec_lock_split = true;
+    bool lazy_flush = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -1146,6 +1148,7 @@ public:
                                      const char *k1, uint64_t v1);
     int wait_timeline_value(uint64_t value, uint64_t timeout_ns);
     int submit_async_timeline_fence(uint64_t *out_value);
+    uint64_t reserve_pending_timeline();
     void flush_trace_and_profile_on_exit();
     int sync_signal(uint32_t as_nr, uint64_t sync_va, uint64_t value,
                     bool is_64bit, bool is_add, vulkend_stats_t *stats);
@@ -1226,6 +1229,7 @@ private:
         return static_cast<int32_t>(cur32 - target32) >= 0;
     }
     void emit_timeline_marker_locked(VkCommandBuffer cmd, uint64_t sig_val);
+    uint64_t reserve_pending_timeline_locked();
     void record_tl_wake_us(uint64_t tl_val) const;
     double compute_wakeup_lag_p50_us() const;
     bool reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats);
@@ -1316,7 +1320,8 @@ private:
     void register_resident_image_range_locked(const ResidentSurfaceEntry *e, size_t raw_bytes);
     void unregister_resident_image_range_locked(const ResidentSurfaceKey &key);
     bool decode_srt_tables_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
-                                         const std::vector<vulkend::gpu::SrtTable> **out_tables);
+                                         const std::vector<vulkend::gpu::SrtTable> **out_tables,
+                                         bool tex_samp_only = false);
     uint8_t *acquire_bda_snap_locked(size_t size_bytes);
     void release_bda_snaps_locked(std::vector<std::pair<uint8_t *, size_t>> &snaps);
     /**
@@ -1377,6 +1382,8 @@ private:
     VkPipelineCache pipe_cache_ = VK_NULL_HANDLE;
     VkSemaphore timeline_sem_ = VK_NULL_HANDLE;
     uint64_t timeline_next_ = 1;
+    std::atomic<uint64_t> pending_open_tl_{0};
+    bool batch_had_lazy_sync_ = false;
     bool has_amd_buffer_marker_ = false;
     VkBuffer tl_mailbox_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory tl_mailbox_mem_ = VK_NULL_HANDLE;
@@ -1524,14 +1531,16 @@ private:
         uint32_t as_nr = 0;
         uint64_t srdt_va = 0;
         uint32_t table_count = 0;
+        bool tex_samp_only = false;
         bool operator==(const SrdtCacheKey &o) const {
-            return as_nr == o.as_nr && srdt_va == o.srdt_va && table_count == o.table_count;
+            return as_nr == o.as_nr && srdt_va == o.srdt_va && table_count == o.table_count && tex_samp_only == o.tex_samp_only;
         }
     };
     struct SrdtCacheKeyHash {
         size_t operator()(const SrdtCacheKey &k) const {
             uint64_t h = k.srdt_va ^ (static_cast<uint64_t>(k.as_nr) * 0x9e3779b97f4a7c15ULL) ^
-                         (static_cast<uint64_t>(k.table_count) << 40);
+                         (static_cast<uint64_t>(k.table_count) << 40) ^
+                         (k.tex_samp_only ? 0x517cc1b727220a95ULL : 0ULL);
             h ^= h >> 30;
             h *= 0xbf58476d1ce4e5b9ULL;
             h ^= h >> 27;
@@ -1558,14 +1567,16 @@ private:
         uint32_t as_nr = 0;
         uint32_t table_count = 0;
         uint64_t dir_hash = 0;
+        bool tex_samp_only = false;
         bool operator==(const SrdtDirHashKey &o) const {
-            return as_nr == o.as_nr && table_count == o.table_count && dir_hash == o.dir_hash;
+            return as_nr == o.as_nr && table_count == o.table_count && dir_hash == o.dir_hash && tex_samp_only == o.tex_samp_only;
         }
     };
     struct SrdtDirHashKeyHash {
         size_t operator()(const SrdtDirHashKey &k) const {
             uint64_t h = k.dir_hash ^ (static_cast<uint64_t>(k.as_nr) << 48) ^
-                         (static_cast<uint64_t>(k.table_count) << 32);
+                         (static_cast<uint64_t>(k.table_count) << 32) ^
+                         (k.tex_samp_only ? 0x517cc1b727220a95ULL : 0ULL);
             h ^= h >> 33;
             h *= 0xff51afd7ed558ccdULL;
             h ^= h >> 33;
@@ -1802,6 +1813,9 @@ private:
     static constexpr uint32_t kMaxGpuPtAs = 8u;
     vulkend::runtime::PersistentGpuScratchPage gpu_pt_scratch_{};
     std::array<std::unique_ptr<vulkend::runtime::PersistentGpuPageTable>, kMaxGpuPtAs> gpu_pts_{};
+    std::array<uint32_t, kMaxGpuPtAs> uma_va_mappings_{};
+    std::array<uint32_t, kMaxGpuPtAs> non_uma_va_mappings_{};
+    std::array<std::unordered_set<uint64_t>, kMaxGpuPtAs> non_uma_mapped_vas_;
 
     VulkendProfTotals prof_totals_{};
 

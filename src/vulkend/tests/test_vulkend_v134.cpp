@@ -222,6 +222,7 @@ static void test_targeted_flush_and_calibrated_gpu_ts() {
     setenv("VULKEND_BO_GEN", "1", 1);
     setenv("VULKEND_DISK_CACHE", "0", 1);
     setenv("VULKEND_TRACE_JSON", trace_path, 1);
+    setenv("VULKEND_LAZY_FLUSH", "0", 1);
 
     SlabMem mem(4u * 1024u * 1024u);
     const uint64_t kRtVa = mem.va_base + 0x010000ULL;
@@ -345,6 +346,7 @@ static void test_targeted_flush_and_calibrated_gpu_ts() {
     const std::string json = read_file_to_string(trace_path);
     std::remove(trace_path);
     unsetenv("VULKEND_TRACE_JSON");
+    unsetenv("VULKEND_LAZY_FLUSH");
 
     const uint64_t bo_gen_hits = parse_json_u64(json, "bo_gen_hits");
     CHECK(bo_gen_hits >= 2u);

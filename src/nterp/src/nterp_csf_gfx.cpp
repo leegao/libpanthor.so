@@ -73,17 +73,85 @@ static uint32_t color_format_bpp(uint32_t color_fmt) noexcept {
     }
 }
 
+struct GfxShaderCacheEntry {
+    uint32_t as_nr = 0;
+    uint64_t shader_va = 0;
+    uint64_t bo_gen = 0;
+    uint64_t first_word = 0;
+    uint64_t code_hash = 0;
+    uint64_t lru_tick = 0;
+    std::vector<uint8_t> code;
+};
+
+struct GfxShaderLruCache {
+    static constexpr size_t kCapacity = 64u;
+    GfxShaderCacheEntry entries[kCapacity];
+    uint64_t tick = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+};
+
+static thread_local GfxShaderLruCache tl_gfx_shader_cache;
+
+static uint64_t hash_shader_bytes(const uint8_t *data, size_t n) noexcept {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 0x100000001b3ULL;
+    }
+    return h ? h : 1ULL;
+}
+
 static size_t scan_gfx_shader(struct vulkend_mem *mem, uint32_t as_nr, uint64_t shader_va,
-                              std::vector<uint8_t> &out_code) {
+                              std::vector<uint8_t> &out_code, uint64_t *out_hash = nullptr) {
     out_code.clear();
+    if (out_hash) *out_hash = 0ULL;
     if (!mem || shader_va == 0 || (shader_va & 7ULL) != 0) return 0;
+
+    uint64_t bo_gen = 0ULL;
+    bool no_mmap = false;
+    const bool has_gen = vulkend_mem_lookup_bo_gen(mem, as_nr, shader_va, 8u, &bo_gen, &no_mmap) && bo_gen != 0ULL;
+    uint64_t first_word = 0ULL;
+    if (!vulkend_mem_read(mem, as_nr, shader_va, &first_word, 8u, VULKEND_ACCESS_READ).ok) {
+        return 0;
+    }
+    if (has_gen) {
+        for (size_t idx = 0; idx < GfxShaderLruCache::kCapacity; ++idx) {
+            auto &e = tl_gfx_shader_cache.entries[idx];
+            if (e.bo_gen == bo_gen && e.shader_va == shader_va && e.as_nr == as_nr &&
+                e.first_word == first_word && !e.code.empty()) {
+                bool tail_ok = true;
+                if (!no_mmap && e.code.size() >= 16u) {
+                    uint64_t cur_last = 0ULL;
+                    uint64_t cached_last = 0ULL;
+                    std::memcpy(&cached_last, e.code.data() + (e.code.size() - 8u), 8u);
+                    if (!vulkend_mem_read(mem, as_nr, shader_va + (e.code.size() - 8u),
+                                          &cur_last, 8u, VULKEND_ACCESS_READ).ok ||
+                        cur_last != cached_last) {
+                        tail_ok = false;
+                    }
+                }
+                if (tail_ok) {
+                    e.lru_tick = ++tl_gfx_shader_cache.tick;
+                    tl_gfx_shader_cache.hits++;
+                    out_code = e.code;
+                    if (out_hash) *out_hash = e.code_hash;
+                    return out_code.size();
+                }
+            }
+        }
+        tl_gfx_shader_cache.misses++;
+    }
+
     constexpr size_t kMaxInsns = 2048u;
     size_t max_reachable = 1u;
     for (size_t i = 0; i < kMaxInsns; ++i) {
-        uint64_t raw = 0;
-        if (!vulkend_mem_read(mem, as_nr, shader_va + i * 8ULL, &raw, 8u, VULKEND_ACCESS_READ).ok ||
-            (raw == 0ULL && i >= max_reachable)) {
-            break;
+        uint64_t raw = first_word;
+        if (i > 0u) {
+            if (!vulkend_mem_read(mem, as_nr, shader_va + i * 8ULL, &raw, 8u, VULKEND_ACCESS_READ).ok ||
+                (raw == 0ULL && i >= max_reachable)) {
+                break;
+            }
         }
         uint8_t bytes[8];
         std::memcpy(bytes, &raw, 8u);
@@ -104,6 +172,24 @@ static size_t scan_gfx_shader(struct vulkend_mem *mem, uint32_t as_nr, uint64_t 
         if (flow == 15u && (i + 1u) >= max_reachable) {
             break;
         }
+    }
+    const uint64_t ch = out_code.empty() ? 0ULL : hash_shader_bytes(out_code.data(), out_code.size());
+    if (out_hash) *out_hash = ch;
+    if (has_gen && !out_code.empty()) {
+        size_t victim = 0u;
+        for (size_t idx = 1u; idx < GfxShaderLruCache::kCapacity; ++idx) {
+            if (tl_gfx_shader_cache.entries[idx].lru_tick < tl_gfx_shader_cache.entries[victim].lru_tick) {
+                victim = idx;
+            }
+        }
+        auto &e = tl_gfx_shader_cache.entries[victim];
+        e.as_nr = as_nr;
+        e.shader_va = shader_va;
+        e.bo_gen = bo_gen;
+        e.first_word = first_word;
+        e.code_hash = ch;
+        e.lru_tick = ++tl_gfx_shader_cache.tick;
+        e.code = out_code;
     }
     return out_code.size();
 }
@@ -4447,6 +4533,26 @@ void nterp_csf_gfx_consume_tiler_queue(uint64_t tiler_va) noexcept {
 void nterp_csf_gfx_clear_queues() noexcept {
     std::lock_guard<std::mutex> lk(g_gfx_queue_mu);
     g_gfx_queues.clear();
+}
+
+
+void nterp_gfx_shader_cache_stats(uint64_t *out_hits, uint64_t *out_misses) noexcept {
+    if (out_hits) *out_hits = tl_gfx_shader_cache.hits;
+    if (out_misses) *out_misses = tl_gfx_shader_cache.misses;
+}
+
+void nterp_gfx_shader_cache_reset() noexcept {
+    for (auto &e : tl_gfx_shader_cache.entries) {
+        e = GfxShaderCacheEntry{};
+    }
+    tl_gfx_shader_cache.tick = 0;
+    tl_gfx_shader_cache.hits = 0;
+    tl_gfx_shader_cache.misses = 0;
+}
+
+size_t nterp_scan_gfx_shader_cached(struct vulkend_mem *mem, uint32_t as_nr, uint64_t shader_va,
+                                    std::vector<uint8_t> &out_code, uint64_t *out_hash) noexcept {
+    return scan_gfx_shader(mem, as_nr, shader_va, out_code, out_hash);
 }
 
 } // namespace nterp

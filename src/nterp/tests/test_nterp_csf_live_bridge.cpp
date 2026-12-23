@@ -1,4 +1,5 @@
 #include "nterp/nterp_csf_bridge.h"
+#include "../src/nterp_csf_gfx.h"
 #include "nterp_decode_gen.h"
 #include "nterp_isa_tables_gen.h"
 #include "valhall_exec.h"
@@ -1069,6 +1070,71 @@ static int test_v153_gfx_dispatch_fastpath() {
     return 0;
 }
 
+static int test_v155_scan_gfx_shader_cache() {
+    struct ShaderMemCtx {
+        uint8_t page[4096] = {};
+        uint64_t bo_gen = 1;
+        uint64_t read_calls = 0;
+    } ctx{};
+
+    /* 2-instruction shader: NOP + END (flow=15). */
+    uint64_t insns[2] = {0x1122334455667788ULL, (15ULL << 59) | 0xAABBCCDDULL};
+    std::memcpy(ctx.page, insns, sizeof(insns));
+
+    vulkend_mem_ops_t mops{};
+    mops.lookup_page = [](void *u, uint32_t /*as_nr*/, uint64_t vpn,
+                          vulkend_page_info_t *out) -> bool {
+        auto *c = static_cast<ShaderMemCtx *>(u);
+        if ((vpn << 12) != 0x50000000ULL) return false;
+        c->read_calls++;
+        out->valid = true;
+        out->host_ptr = c->page;
+        out->phys_addr = 0x50000000ULL;
+        out->perm_flags = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC;
+        out->fault_level = 0;
+        return true;
+    };
+    mops.lookup_bo_gen = [](void *u, uint32_t /*as_nr*/, uint64_t /*va*/, size_t /*sz*/,
+                            uint64_t *out_gen, bool *out_no_mmap) -> bool {
+        auto *c = static_cast<ShaderMemCtx *>(u);
+        if (out_gen) *out_gen = c->bo_gen;
+        if (out_no_mmap) *out_no_mmap = true;
+        return true;
+    };
+    struct vulkend_mem *mem = vulkend_mem_create(&mops, &ctx);
+    CHECK(mem != nullptr);
+
+    nterp::nterp_gfx_shader_cache_reset();
+    std::vector<uint8_t> code1, code2, code3;
+    uint64_t h1 = 0, h2 = 0, h3 = 0;
+    uint64_t hits = 0, misses = 0;
+
+    /* 1. Cold miss on bo_gen=1. */
+    CHECK(nterp::nterp_scan_gfx_shader_cached(mem, 0, 0x50000000ULL, code1, &h1) == 16u);
+    CHECK(h1 != 0u);
+    nterp::nterp_gfx_shader_cache_stats(&hits, &misses);
+    CHECK(hits == 0u && misses == 1u);
+
+    /* 2. Warm hit on unchanged bo_gen=1. */
+    CHECK(nterp::nterp_scan_gfx_shader_cached(mem, 0, 0x50000000ULL, code2, &h2) == 16u);
+    CHECK(code2 == code1 && h2 == h1);
+    nterp::nterp_gfx_shader_cache_stats(&hits, &misses);
+    CHECK(hits == 1u && misses == 1u);
+
+    /* 3. Bump bo_gen=2 and modify instruction 1 -> cache invalidates and re-scans. */
+    ctx.bo_gen = 2;
+    vulkend_mem_invalidate_bo_gen_tlb(mem);
+    insns[1] = (15ULL << 59) | 0xDEADBEEFULL;
+    std::memcpy(ctx.page, insns, sizeof(insns));
+    CHECK(nterp::nterp_scan_gfx_shader_cached(mem, 0, 0x50000000ULL, code3, &h3) == 16u);
+    CHECK(code3 != code1 && h3 != h1);
+    nterp::nterp_gfx_shader_cache_stats(&hits, &misses);
+    CHECK(hits == 1u && misses == 2u);
+
+    vulkend_mem_destroy(mem);
+    return 0;
+}
+
 int main() {
     if (test_decoder_dst_and_swizzle_fields() != 0) return 1;
     if (test_live_csf_compute_fau_and_iadd64() != 0) return 1;
@@ -1079,6 +1145,7 @@ int main() {
     if (test_v85_rt_formats_swizzle_and_opt_in_fallback() != 0) return 1;
     if (test_v132_multi_as_propagation() != 0) return 1;
     if (test_v153_gfx_dispatch_fastpath() != 0) return 1;
-    std::printf("test_nterp_csf_live_bridge: PASS (9/9)\n");
+    if (test_v155_scan_gfx_shader_cache() != 0) return 1;
+    std::printf("test_nterp_csf_live_bridge: PASS (10/10)\n");
     return 0;
 }

@@ -622,6 +622,11 @@ int vulkend_submit_async_timeline_fence(struct vulkend_device *dev, uint64_t *ou
     return dev->runtime.submit_async_timeline_fence(out_value);
 }
 
+uint64_t vulkend_reserve_pending_timeline(struct vulkend_device *dev) {
+    if (!dev) return 0u;
+    return dev->runtime.reserve_pending_timeline();
+}
+
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats) {
     if (!dev || !out_stats) return;
     *out_stats = dev->stats;
