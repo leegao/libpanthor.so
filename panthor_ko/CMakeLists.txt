@@ -191,6 +191,16 @@ target_compile_definitions(test_panthor_group_submit PRIVATE
 target_link_libraries(test_panthor_group_submit PRIVATE panthor_emu_core)
 add_test(NAME test_panthor_group_submit COMMAND test_panthor_group_submit)
 
+add_executable(test_v162_drain_csf_cpu tests/test_v162_drain_csf_cpu.c)
+target_include_directories(test_v162_drain_csf_cpu PRIVATE
+    ${PANTHOR_UPSTREAM_DIR}/include/uapi
+)
+target_compile_definitions(test_v162_drain_csf_cpu PRIVATE
+    PANTHOR_TEST_FW_DIR="${CMAKE_SOURCE_DIR}/firmware"
+)
+target_link_libraries(test_v162_drain_csf_cpu PRIVATE panthor_emu_core pthread)
+add_test(NAME test_v162_drain_csf_cpu COMMAND test_v162_drain_csf_cpu)
+
 add_executable(test_semantic_audit_regressions tests/test_semantic_audit_regressions.c)
 target_link_libraries(test_semantic_audit_regressions PRIVATE panthor_lifted pthread)
 add_test(NAME test_semantic_audit_regressions COMMAND test_semantic_audit_regressions)
@@ -224,6 +234,7 @@ set_tests_properties(
     test_csf_emu_async_lpae
     test_panthor_mmu_fw_boot
     test_panthor_group_submit
+    test_v162_drain_csf_cpu
     test_semantic_audit_regressions
     test_wsi_prime_syncobj_dump
     test_uapi_panthor_v18_vkmark_host_mirror

@@ -114,7 +114,10 @@ static size_t scan_gfx_shader(struct vulkend_mem *mem, uint32_t as_nr, uint64_t 
     bool no_mmap = false;
     const bool has_gen = vulkend_mem_lookup_bo_gen(mem, as_nr, shader_va, 8u, &bo_gen, &no_mmap) && bo_gen != 0ULL;
     uint64_t first_word = 0ULL;
-    if (!vulkend_mem_read(mem, as_nr, shader_va, &first_word, 8u, VULKEND_ACCESS_READ).ok) {
+    void *fast_ptr = nullptr;
+    if (vulkend_mem_lookup_host_range(mem, as_nr, shader_va, 8u, &fast_ptr) && fast_ptr) {
+        std::memcpy(&first_word, fast_ptr, 8u);
+    } else if (!vulkend_mem_read(mem, as_nr, shader_va, &first_word, 8u, VULKEND_ACCESS_READ).ok) {
         return 0;
     }
     const size_t set_base =
@@ -130,9 +133,13 @@ static size_t scan_gfx_shader(struct vulkend_mem *mem, uint32_t as_nr, uint64_t 
                     uint64_t cur_last = 0ULL;
                     uint64_t cached_last = 0ULL;
                     std::memcpy(&cached_last, e.code.data() + (e.code.size() - 8u), 8u);
-                    if (!vulkend_mem_read(mem, as_nr, shader_va + (e.code.size() - 8u),
-                                          &cur_last, 8u, VULKEND_ACCESS_READ).ok ||
-                        cur_last != cached_last) {
+                    void *span_ptr = nullptr;
+                    if (vulkend_mem_lookup_host_range(mem, as_nr, shader_va, e.code.size(), &span_ptr) && span_ptr) {
+                        std::memcpy(&cur_last, static_cast<const uint8_t *>(span_ptr) + (e.code.size() - 8u), 8u);
+                        if (cur_last != cached_last) tail_ok = false;
+                    } else if (!vulkend_mem_read(mem, as_nr, shader_va + (e.code.size() - 8u),
+                                                 &cur_last, 8u, VULKEND_ACCESS_READ).ok ||
+                               cur_last != cached_last) {
                         tail_ok = false;
                     }
                 }

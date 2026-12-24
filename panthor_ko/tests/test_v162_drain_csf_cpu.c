@@ -1,0 +1,298 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Checkpoint v162 regression test for P9.1c: panthor_emu_drain_csf_cpu().
+ *
+ * Verifies:
+ *   - Empty pending drain set returns 0 immediately.
+ *   - Relative-to-absolute CLOCK_MONOTONIC deadline conversion: submitting a
+ *      blocked CSF job and calling panthor_emu_drain_csf_cpu(30ms) genuinely
+ *      waits >= 20ms and returns -ETIME (instead of v161's instant ~5us timeout).
+ *   - Multi-subqueue drain set: submitting queue 0 (slow, gated) and queue 1
+ *      (fast, completes immediately) in a single GROUP_SUBMIT makes
+ *      panthor_emu_drain_csf_cpu() wait for BOTH signal syncobjs, not just the
+ *      last-recorded queue 1 syncobj.
+ *   - DRM_IOCTL_SYNCOBJ_DESTROY prunes destroyed handles cleanly so subsequent
+ *      drains never fail with -ENOENT.
+ */
+#define _GNU_SOURCE
+#include "panthor_emu.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef __user
+#define __user
+#endif
+#include <linux/types.h>
+#include <drm/drm.h>
+#include <drm/panthor_drm.h>
+
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            fprintf(stderr, "FAIL %s:%d: %s (errno=%d)\n",                       \
+                    __FILE__, __LINE__, #cond, errno);                           \
+            exit(1);                                                             \
+        }                                                                        \
+    } while (0)
+
+static uint64_t now_mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint32_t create_syncobj(int fd, uint32_t flags)
+{
+    struct drm_syncobj_create sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.flags = flags;
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_SYNCOBJ_CREATE, &sc) == 0);
+    CHECK(sc.handle > 0);
+    return sc.handle;
+}
+
+static void destroy_syncobj(int fd, uint32_t handle)
+{
+    struct drm_syncobj_destroy sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.handle = handle;
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &sd) == 0);
+}
+
+#define SLOW_SHADER_VA 0x00010000ULL
+#define FAST_SHADER_VA 0x00020000ULL
+
+static pthread_mutex_t g_gate_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_gate_cv = PTHREAD_COND_INITIALIZER;
+static int g_gate_open = 1;
+static int g_slow_hits = 0;
+static int g_fast_hits = 0;
+
+static void on_shader_exec(const struct panthor_emu_shader_event *ev, void *ud)
+{
+    (void)ev;
+    (void)ud;
+    pthread_mutex_lock(&g_gate_mu);
+    g_slow_hits++;
+    while (!g_gate_open) {
+        pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+    }
+    pthread_mutex_unlock(&g_gate_mu);
+}
+
+static void set_gate(int open)
+{
+    pthread_mutex_lock(&g_gate_mu);
+    g_gate_open = open;
+    if (open) {
+        pthread_cond_broadcast(&g_gate_cv);
+    }
+    pthread_mutex_unlock(&g_gate_mu);
+}
+
+static void *delayed_open_gate_thread(void *arg)
+{
+    uint32_t delay_ms = (uint32_t)(uintptr_t)arg;
+    usleep(delay_ms * 1000u);
+    set_gate(1);
+    return NULL;
+}
+
+static void emit_compute_stream(uint64_t *insns, uint64_t shader_va)
+{
+    insns[0] = (0x01ULL << 56) | (40ULL << 48) | shader_va;
+    insns[1] = (0x02ULL << 56) | (44ULL << 48) | 1ULL;
+    insns[2] = (0x02ULL << 56) | (45ULL << 48) | 1ULL;
+    insns[3] = (0x02ULL << 56) | (46ULL << 48) | 1ULL;
+    insns[4] = (0x07ULL << 56) | (0ULL << 48);
+}
+
+int main(void)
+{
+    panthor_emu_set_firmware_dir(PANTHOR_TEST_FW_DIR);
+    panthor_emu_set_shader_hook(on_shader_exec, NULL);
+
+    int fd = panthor_emu_open_drm("/dev/dri/renderD128", O_RDWR, 0);
+    CHECK(fd >= 0);
+
+    /* Empty pending drain set returns 0 immediately. */
+    uint64_t t0 = now_mono_ns();
+    CHECK(panthor_emu_drain_csf_cpu(50000000ULL) == 0);
+    CHECK((now_mono_ns() - t0) < 20000000ULL);
+
+    /* Create VM + BO with two 40B CSF streams + 2-queue group. */
+    struct drm_panthor_vm_create vc;
+    memset(&vc, 0, sizeof(vc));
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_VM_CREATE, &vc) == 0);
+
+    struct drm_panthor_bo_create bc;
+    memset(&bc, 0, sizeof(bc));
+    bc.size = 4096u;
+    bc.flags = 0u;
+    bc.exclusive_vm_id = vc.id;
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_BO_CREATE, &bc) == 0);
+
+    struct drm_panthor_bo_mmap_offset bmo;
+    memset(&bmo, 0, sizeof(bmo));
+    bmo.handle = bc.handle;
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_BO_MMAP_OFFSET, &bmo) == 0);
+
+    void *cs_cpu = panthor_emu_mmap_drm(NULL, 4096u, PROT_READ | PROT_WRITE,
+                                        MAP_SHARED, fd, (int64_t)bmo.offset);
+    CHECK(cs_cpu != MAP_FAILED);
+    emit_compute_stream((uint64_t *)cs_cpu, SLOW_SHADER_VA);
+    memset((uint8_t *)cs_cpu + 64u, 0, 5u * sizeof(uint64_t)); /* NOP stream */
+
+    const uint64_t slow_cs_va = 0x10000000ULL;
+    const uint64_t fast_cs_va = 0x10000040ULL;
+
+    struct drm_panthor_vm_bind_op vop;
+    memset(&vop, 0, sizeof(vop));
+    vop.flags = DRM_PANTHOR_VM_BIND_OP_TYPE_MAP;
+    vop.bo_handle = bc.handle;
+    vop.va = slow_cs_va;
+    vop.size = 4096u;
+    struct drm_panthor_vm_bind vb;
+    memset(&vb, 0, sizeof(vb));
+    vb.vm_id = vc.id;
+    vb.flags = 0u;
+    vb.ops.array = (uintptr_t)&vop;
+    vb.ops.count = 1u;
+    vb.ops.stride = sizeof(vop);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_VM_BIND, &vb) == 0);
+
+    struct drm_panthor_queue_create qc[2];
+    memset(qc, 0, sizeof(qc));
+    for (int i = 0; i < 2; ++i) {
+        qc[i].priority = 1u;
+        qc[i].ringbuf_size = 4096u;
+    }
+    struct drm_panthor_group_create gc;
+    memset(&gc, 0, sizeof(gc));
+    gc.vm_id = vc.id;
+    gc.queues.array = (uintptr_t)qc;
+    gc.queues.count = 2u;
+    gc.queues.stride = sizeof(qc[0]);
+    gc.max_compute_cores = 1u;
+    gc.max_fragment_cores = 1u;
+    gc.max_tiler_cores = 1u;
+    gc.priority = PANTHOR_GROUP_PRIORITY_MEDIUM;
+    gc.compute_core_mask = 1ULL;
+    gc.fragment_core_mask = 1ULL;
+    gc.tiler_core_mask = 1ULL;
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_CREATE, &gc) == 0);
+
+    /* Relative-to-absolute deadline check:
+     *    Close gate -> submit slow CSF job -> drain(30ms) MUST genuinely wait
+     *    >= 20ms and return -ETIME. Then open gate -> drain(2s) returns 0. */
+    set_gate(0);
+    uint32_t sig_slow = create_syncobj(fd, 0u);
+    struct drm_panthor_sync_op op_slow;
+    memset(&op_slow, 0, sizeof(op_slow));
+    op_slow.flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    op_slow.handle = sig_slow;
+
+    struct drm_panthor_queue_submit qs1;
+    memset(&qs1, 0, sizeof(qs1));
+    qs1.queue_index = 0u;
+    qs1.stream_size = 5u * sizeof(uint64_t);
+    qs1.stream_addr = slow_cs_va;
+    qs1.latest_flush = 1u;
+    qs1.syncs.array = (uintptr_t)&op_slow;
+    qs1.syncs.count = 1u;
+    qs1.syncs.stride = sizeof(op_slow);
+
+    struct drm_panthor_group_submit gs1;
+    memset(&gs1, 0, sizeof(gs1));
+    gs1.group_handle = gc.group_handle;
+    gs1.queue_submits.array = (uintptr_t)&qs1;
+    gs1.queue_submits.count = 1u;
+    gs1.queue_submits.stride = sizeof(qs1);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gs1) == 0);
+
+    t0 = now_mono_ns();
+    int rc_timeout = panthor_emu_drain_csf_cpu(30000000ULL);
+    uint64_t elapsed_ms = (now_mono_ns() - t0) / 1000000ULL;
+    CHECK(rc_timeout == -ETIME);
+    CHECK(elapsed_ms >= 20ULL);
+
+    set_gate(1);
+    CHECK(panthor_emu_drain_csf_cpu(2000000000ULL) == 0);
+
+    /* Multi-subqueue drain check:
+     *    Close gate -> submit queue 0 (slow, signals sig_q0) AND queue 1 (fast,
+     *    signals sig_q1 timeline point 7). Even though sig_q1 is recorded LAST
+     *    and completes immediately, drain MUST wait for sig_q0 as well. */
+    set_gate(0);
+    uint32_t sig_q0 = create_syncobj(fd, 0u);
+    uint32_t sig_q1 = create_syncobj(fd, 0u);
+
+    struct drm_panthor_sync_op q0_op;
+    memset(&q0_op, 0, sizeof(q0_op));
+    q0_op.flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    q0_op.handle = sig_q0;
+
+    struct drm_panthor_sync_op q1_op;
+    memset(&q1_op, 0, sizeof(q1_op));
+    q1_op.flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ;
+    q1_op.handle = sig_q1;
+    q1_op.timeline_value = 7ULL;
+
+    struct drm_panthor_queue_submit qs2[2];
+    memset(qs2, 0, sizeof(qs2));
+    qs2[0].queue_index = 0u;
+    qs2[0].stream_size = 5u * sizeof(uint64_t);
+    qs2[0].stream_addr = slow_cs_va;
+    qs2[0].latest_flush = 1u;
+    qs2[0].syncs.array = (uintptr_t)&q0_op;
+    qs2[0].syncs.count = 1u;
+    qs2[0].syncs.stride = sizeof(q0_op);
+    qs2[1].queue_index = 1u;
+    qs2[1].stream_size = 5u * sizeof(uint64_t);
+    qs2[1].stream_addr = fast_cs_va;
+    qs2[1].latest_flush = 1u;
+    qs2[1].syncs.array = (uintptr_t)&q1_op;
+    qs2[1].syncs.count = 1u;
+    qs2[1].syncs.stride = sizeof(q1_op);
+
+    struct drm_panthor_group_submit gs2;
+    memset(&gs2, 0, sizeof(gs2));
+    gs2.group_handle = gc.group_handle;
+    gs2.queue_submits.array = (uintptr_t)qs2;
+    gs2.queue_submits.count = 2u;
+    gs2.queue_submits.stride = sizeof(qs2[0]);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gs2) == 0);
+
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, delayed_open_gate_thread, (void *)(uintptr_t)30u) == 0);
+
+    t0 = now_mono_ns();
+    int rc_multi = panthor_emu_drain_csf_cpu(2000000000ULL);
+    uint64_t multi_ms = (now_mono_ns() - t0) / 1000000ULL;
+    pthread_join(th, NULL);
+    CHECK(rc_multi == 0);
+    CHECK(multi_ms >= 20ULL);
+
+    /* Syncobj destroy pruning: destroying recorded handles must not cause -ENOENT. */
+    destroy_syncobj(fd, sig_slow);
+    destroy_syncobj(fd, sig_q0);
+    destroy_syncobj(fd, sig_q1);
+    CHECK(panthor_emu_drain_csf_cpu(50000000ULL) == 0);
+
+    panthor_emu_close_drm(fd);
+    printf("PASS: test_v162_drain_csf_cpu (timeout_ms=%llu multi_ms=%llu slow_hits=%d fast_hits=%d)\n",
+           (unsigned long long)elapsed_ms,
+           (unsigned long long)multi_ms,
+           g_slow_hits, g_fast_hits);
+    return 0;
+}

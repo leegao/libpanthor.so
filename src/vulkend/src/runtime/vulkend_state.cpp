@@ -972,6 +972,14 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         if (!skip_bufs && !keep_attr_entries) return fast_hash64(words, tbl_bytes);
         uint64_t acc = 0x54455853414d5031ULL ^ static_cast<uint64_t>(tbl_bytes);
         const size_t n_entries = tbl_bytes / 32u;
+        size_t attr_cur = 0u;
+        const size_t attr_end = keep_attr_entries ? keep_attr_entries->size() : 0u;
+        const uint32_t tbl_prefix = (tbl_idx << 16);
+        if (keep_attr_entries && attr_end > 0u) {
+            attr_cur = static_cast<size_t>(
+                std::lower_bound(keep_attr_entries->begin(), keep_attr_entries->end(), tbl_prefix) -
+                keep_attr_entries->begin());
+        }
         for (size_t ei = 0u; ei < n_entries; ++ei) {
             const uint32_t *e = words + ei * 8u;
             const uint32_t dt = e[0] & 0xFu;
@@ -979,13 +987,24 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
             if (dt == 8u || dt == 9u) {
                 if (skip_bufs) continue;
                 if (keep_attr_entries) {
-                    const uint32_t needle = (tbl_idx << 16) | static_cast<uint32_t>(ei & 0xFFFFu);
-                    if (!std::binary_search(keep_attr_entries->begin(), keep_attr_entries->end(), needle)) {
+                    const uint32_t needle = tbl_prefix | static_cast<uint32_t>(ei & 0xFFFFu);
+                    while (attr_cur < attr_end && (*keep_attr_entries)[attr_cur] < needle) {
+                        ++attr_cur;
+                    }
+                    if (attr_cur >= attr_end || (*keep_attr_entries)[attr_cur] != needle) {
                         continue;
                     }
                 }
             }
-            const uint64_t eh = fast_hash64(e, 32u);
+            uint64_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+            std::memcpy(&w0, e, 8u);
+            std::memcpy(&w1, e + 2, 8u);
+            std::memcpy(&w2, e + 4, 8u);
+            std::memcpy(&w3, e + 6, 8u);
+            uint64_t eh = (w0 ^ 0x9e3779b97f4a7c15ULL) * 0xbf58476d1ce4e5b9ULL;
+            eh = (eh ^ w1) * 0x94d049bb133111ebULL;
+            eh = (eh ^ w2) * 0xbf58476d1ce4e5b9ULL;
+            eh = (eh ^ w3) * 0x94d049bb133111ebULL;
             acc = (acc ^ eh ^ (static_cast<uint64_t>(ei) * 0xbf58476d1ce4e5b9ULL)) * 0x94d049bb133111ebULL;
         }
         return acc ? acc : 1ULL;
@@ -1014,12 +1033,20 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
                                        static_cast<size_t>(tbl.size_bytes), &tok);
             } else {
                 const size_t sz = static_cast<size_t>(tbl.size_bytes);
-                s_tbl_tmp.resize((sz + 3u) / 4u);
-                tok = vulkend_mem_read(mem_, as_nr, tbl.address, s_tbl_tmp.data(), sz, VULKEND_ACCESS_READ).ok;
-                if (tok) {
-                    th = hash_srt_table_words(s_tbl_tmp.data(), sz, skip_all_bufs,
+                void *contig_ptr = nullptr;
+                if (vulkend_mem_lookup_host_range(mem_, as_nr, tbl.address, sz, &contig_ptr) && contig_ptr) {
+                    tok = true;
+                    th = hash_srt_table_words(static_cast<const uint32_t *>(contig_ptr), sz, skip_all_bufs,
                                               tbl.table_idx,
                                               selective_attr_bufs ? attr_buf_entries : nullptr);
+                } else {
+                    s_tbl_tmp.resize((sz + 3u) / 4u);
+                    tok = vulkend_mem_read(mem_, as_nr, tbl.address, s_tbl_tmp.data(), sz, VULKEND_ACCESS_READ).ok;
+                    if (tok) {
+                        th = hash_srt_table_words(s_tbl_tmp.data(), sz, skip_all_bufs,
+                                                  tbl.table_idx,
+                                                  selective_attr_bufs ? attr_buf_entries : nullptr);
+                    }
                 }
             }
             if (!tok) {
@@ -1369,9 +1396,12 @@ bool VulkanRuntime::srdt_planes_mapped_cached_locked(
     CachedSrdtEntry *cached_entry = nullptr;
     if (env_.srdt_cache && srdt_va != 0u && table_count > 0u) {
         const uint32_t clamped = std::min<uint32_t>(table_count, 64u);
-        auto it = srdt_cache_.find(SrdtCacheKey{as_nr, srdt_va, clamped, true});
+        auto it = srdt_cache_.find(SrdtCacheKey{as_nr, srdt_va, clamped, true, false});
         if (it == srdt_cache_.end() || &it->second.tables != &tbls) {
-            it = srdt_cache_.find(SrdtCacheKey{as_nr, srdt_va, clamped, false});
+            it = srdt_cache_.find(SrdtCacheKey{as_nr, srdt_va, clamped, false, true});
+        }
+        if (it == srdt_cache_.end() || &it->second.tables != &tbls) {
+            it = srdt_cache_.find(SrdtCacheKey{as_nr, srdt_va, clamped, false, false});
         }
         if (it != srdt_cache_.end() && &it->second.tables == &tbls) {
             cached_entry = &it->second;
