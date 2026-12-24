@@ -290,6 +290,7 @@ struct MaliBlendDesc {
     uint32_t raw[4] = {};
     uint64_t shader_pc = 0u;
     std::vector<uint8_t> shader_code;
+    uint64_t shader_code_hash = 0ULL;
     NterpDecodedShader decoded_shader{};
     bool has_decoded_shader = false;
 };
@@ -427,6 +428,9 @@ struct QueuedGfxDraw {
     std::vector<uint8_t> pos_code;
     std::vector<uint8_t> vary_code;
     std::vector<uint8_t> frag_code;
+    uint64_t pos_code_hash = 0ULL;
+    uint64_t vary_code_hash = 0ULL;
+    uint64_t frag_code_hash = 0ULL;
 
     uint64_t pos_srt_va = 0, vary_srt_va = 0, frag_srt_va = 0;
     uint32_t pos_srt_count = 0, vary_srt_count = 0, frag_srt_count = 0;
@@ -493,7 +497,7 @@ static void parse_blend_and_ds_raw(struct vulkend_mem *mem,
                                      static_cast<uint64_t>(b[3] & 0xFFFFFFF0u);
                     draw.blends[i].shader_pc = bs_va;
                     if (bs_va != 0) {
-                        scan_gfx_shader(mem, as_nr, bs_va, draw.blends[i].shader_code);
+                        scan_gfx_shader(mem, as_nr, bs_va, draw.blends[i].shader_code, &draw.blends[i].shader_code_hash);
                         if (!draw.blends[i].shader_code.empty()) {
                             NterpVulkendAdapter dec_adapter{};
                             draw.blends[i].has_decoded_shader = (dec_adapter.decode_shader(
@@ -1740,9 +1744,9 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
         draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, as_nr, reg64(st, 20u));
     }
 
-    scan_gfx_shader(mem, as_nr, draw.pos_shader_va, draw.pos_code);
-    if (draw.vary_shader_va != 0) scan_gfx_shader(mem, as_nr, draw.vary_shader_va, draw.vary_code);
-    scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code);
+    scan_gfx_shader(mem, as_nr, draw.pos_shader_va, draw.pos_code, &draw.pos_code_hash);
+    if (draw.vary_shader_va != 0) scan_gfx_shader(mem, as_nr, draw.vary_shader_va, draw.vary_code, &draw.vary_code_hash);
+    scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code, &draw.frag_code_hash);
 
     { uint64_t raw_psrt = reg64(st, 0u); draw.pos_srt_va = raw_psrt & ~0x3FULL; draw.pos_srt_count = static_cast<uint32_t>(raw_psrt & 0x3Fu); }
     { uint64_t raw_vsrt = reg64(st, vary_srt_sel ? 2u : 0u); draw.vary_srt_va = raw_vsrt & ~0x3FULL; draw.vary_srt_count = static_cast<uint32_t>(raw_vsrt & 0x3Fu); }
@@ -1882,7 +1886,7 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
         draw.frag_shader_va = (dec && dec->frag_shader_va)
             ? dec->frag_shader_va
             : (spd_va ? read_spd_shader_va(mem, as_nr, spd_va) : read_spd_shader_va(mem, as_nr, reg64(st, 20u)));
-        scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code);
+        scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code, &draw.frag_code_hash);
         const uint64_t raw_fsrt = ((static_cast<uint64_t>(dcd[25]) << 32) | dcd[24]) & 0x0000FFFFFFFFFFFFULL;
         draw.frag_srt_va = raw_fsrt & ~0x3FULL;
         draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu);
@@ -1897,7 +1901,7 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
         parse_blend_and_ds_raw(mem, as_nr, raw_blend, ds_va, draw);
     } else {
         draw.frag_shader_va = (dec && dec->frag_shader_va) ? dec->frag_shader_va : read_spd_shader_va(mem, as_nr, reg64(st, 20u));
-        scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code);
+        scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code, &draw.frag_code_hash);
         { uint64_t raw_fsrt = reg64(st, 4u); if ((raw_fsrt & ~0x3FULL) == 0) raw_fsrt = reg64(st, 0u); draw.frag_srt_va = raw_fsrt & ~0x3FULL; draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
         read_fau_words(mem, as_nr, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
         read_tsd_ptrs(mem, as_nr, reg64(st, 28u) ? reg64(st, 28u) : reg64(st, 24u), &draw.frag_tls, &draw.frag_wls);
@@ -2379,7 +2383,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         fd.is_fullscreen = true;
         fd.frag_shader_va = read_spd_shader_va(mem, as_nr, spd_va);
         if (fd.frag_shader_va == 0) return;
-        scan_gfx_shader(mem, as_nr, fd.frag_shader_va, fd.frag_code);
+        scan_gfx_shader(mem, as_nr, fd.frag_shader_va, fd.frag_code, &fd.frag_code_hash);
         if (fd.frag_code.empty()) return;
         { uint64_t raw_fsrt = ((static_cast<uint64_t>(d[25]) << 32) | d[24]) & 0x0000FFFFFFFFFFFFULL; fd.frag_srt_va = raw_fsrt & ~0x3FULL; fd.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
         uint64_t raw_fau = (static_cast<uint64_t>(d[31]) << 32) | d[30];
@@ -2966,7 +2970,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             fd.is_fullscreen = true;
             fd.frag_shader_va = read_spd_shader_va(mem, as_nr, spd_va);
             if (fd.frag_shader_va == 0) return false;
-            scan_gfx_shader(mem, as_nr, fd.frag_shader_va, fd.frag_code);
+            scan_gfx_shader(mem, as_nr, fd.frag_shader_va, fd.frag_code, &fd.frag_code_hash);
             if (fd.frag_code.empty()) return false;
             uint64_t raw_fsrt = ((static_cast<uint64_t>(d[25]) << 32) | d[24]) & 0x0000FFFFFFFFFFFFULL;
             fd.frag_srt_va = raw_fsrt & ~0x3FULL;
@@ -3600,7 +3604,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             std::vector<FragTexSite> tex_sites;
         };
         static thread_local std::unordered_map<uint64_t, CachedFragScan> s_frag_scan_cache;
-        const uint64_t frag_code_hash = hash_shader_bytes(d.frag_code);
+        const uint64_t frag_code_hash = d.frag_code_hash ? d.frag_code_hash : hash_shader_bytes(d.frag_code);
         const CachedFragScan *fscan = nullptr;
         if (auto it = s_frag_scan_cache.find(frag_code_hash);
             it != s_frag_scan_cache.end() && it->second.code == d.frag_code) {
@@ -3825,8 +3829,9 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             const char *hard_reject_why = nullptr;
         };
         static thread_local std::unordered_map<uint64_t, CachedIdvsScan> s_idvs_scan_cache;
-        auto scan_idvs_stage = [&](const std::vector<uint8_t> &code, bool is_pos) -> bool {
-            const uint64_t ckey = hash_shader_bytes(code) ^ (is_pos ? 0x504F5331ULL : 0x56415231ULL);
+        auto scan_idvs_stage = [&](const std::vector<uint8_t> &code, uint64_t cached_hash, bool is_pos) -> bool {
+            const uint64_t h = cached_hash ? cached_hash : hash_shader_bytes(code);
+            const uint64_t ckey = h ^ (is_pos ? 0x504F5331ULL : 0x56415231ULL);
             const CachedIdvsScan *iscan = nullptr;
             if (auto it = s_idvs_scan_cache.find(ckey);
                 it != s_idvs_scan_cache.end() && it->second.is_pos == is_pos && it->second.code == code) {
@@ -3943,10 +3948,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             return true;
         };
         if (!d.is_fullscreen) {
-            if (!scan_idvs_stage(d.pos_code, true)) {
+            if (!scan_idvs_stage(d.pos_code, d.pos_code_hash, true)) {
                 return reject("pos_decode", i);
             }
-            if (!d.vary_code.empty() && !scan_idvs_stage(d.vary_code, false)) {
+            if (!d.vary_code.empty() && !scan_idvs_stage(d.vary_code, d.vary_code_hash, false)) {
                 if (native_gpu_idvs_ok) native_reject_why = "vary_decode";
                 native_gpu_idvs_ok = false;
             }
@@ -4079,8 +4084,9 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 out->blend_codes[i][rt] = bd.shader_code;
                 p.rts[rt].blend_shader_code = out->blend_codes[i][rt].data();
                 p.rts[rt].blend_shader_bytes = out->blend_codes[i][rt].size();
-                p.rts[rt].blend_shader_hash = fnv1a_bytes(out->blend_codes[i][rt].data(),
-                                                          out->blend_codes[i][rt].size());
+                p.rts[rt].blend_shader_hash = bd.shader_code_hash
+                    ? bd.shader_code_hash
+                    : fnv1a_bytes(out->blend_codes[i][rt].data(), out->blend_codes[i][rt].size());
             }
         }
 
@@ -4155,6 +4161,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         } else if (pos_is_canonical || native_gpu_idvs_ok) {
             out->vs_codes[i] = d.pos_code;
             out->vary_codes[i] = d.vary_code;
+            p.vs_code_hash = d.pos_code_hash;
             if (!pos_is_canonical) {
                 std::memcpy(out->vs_vary_faus[i].data(), d.vary_fau, sizeof(d.vary_fau));
                 p.vs_vary_fau_words = out->vs_vary_faus[i].data();
@@ -4503,19 +4510,28 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         }
         p.vs_code = out->vs_codes[i].data();
         p.vs_code_bytes = out->vs_codes[i].size();
-        p.vs_code_hash = fnv1a_bytes(p.vs_code, p.vs_code_bytes);
+        if (p.vs_code_hash == 0ULL) {
+            p.vs_code_hash = fnv1a_bytes(p.vs_code, p.vs_code_bytes);
+        }
         if (!out->vary_codes[i].empty()) {
             p.vs_secondary_code = out->vary_codes[i].data();
             p.vs_secondary_bytes = out->vary_codes[i].size();
-            p.vs_code_hash ^= fnv1a_bytes(p.vs_secondary_code, p.vs_secondary_bytes) * 1099511628211ULL;
+            const uint64_t vary_h = ((pos_is_canonical || native_gpu_idvs_ok) && d.vary_code_hash != 0ULL)
+                ? d.vary_code_hash
+                : fnv1a_bytes(p.vs_secondary_code, p.vs_secondary_bytes);
+            p.vs_code_hash ^= vary_h * 1099511628211ULL;
         }
         p.fs_code = out->fs_codes[i].data();
         p.fs_code_bytes = out->fs_codes[i].size();
-        p.fs_code_hash = fnv1a_bytes(p.fs_code, p.fs_code_bytes);
+        p.fs_code_hash = (!d.frag_code.empty() && d.frag_code_hash != 0ULL)
+            ? d.frag_code_hash
+            : fnv1a_bytes(p.fs_code, p.fs_code_bytes);
         for (uint32_t rt = 0u; rt < 8u; ++rt) {
             if (!out->blend_codes[i][rt].empty()) {
-                p.fs_code_hash ^= fnv1a_bytes(out->blend_codes[i][rt].data(),
-                                              out->blend_codes[i][rt].size()) * (1099511628211ULL + rt);
+                const uint64_t bh = p.rts[rt].blend_shader_hash
+                    ? p.rts[rt].blend_shader_hash
+                    : fnv1a_bytes(out->blend_codes[i][rt].data(), out->blend_codes[i][rt].size());
+                p.fs_code_hash ^= bh * (1099511628211ULL + rt);
             }
         }
 

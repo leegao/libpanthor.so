@@ -236,7 +236,50 @@ static uint64_t panthor_syncobj_tl_lookup(uint32_t handle, uint64_t guest_point)
 	return best;
 }
 
-static void panthor_syncobj_tl_record_group_submit(const struct drm_panthor_group_submit *gs)
+struct panthor_last_submit_sync {
+	struct drm_file *filp;
+	u32 handle;
+	u64 point;
+	bool is_timeline;
+};
+static struct panthor_last_submit_sync g_last_submit_sync = {0};
+
+static void panthor_last_submit_sync_clear_filp(struct drm_file *filp)
+{
+	pthread_mutex_lock(&g_syncobj_tl_lock);
+	if (g_last_submit_sync.filp == filp) {
+		g_last_submit_sync.filp = NULL;
+		g_last_submit_sync.handle = 0;
+		g_last_submit_sync.point = 0;
+		g_last_submit_sync.is_timeline = false;
+	}
+	pthread_mutex_unlock(&g_syncobj_tl_lock);
+}
+
+/*
+ * Drains CPU-side CSF execution for the most recent DRM_PANTHOR_GROUP_SUBMIT
+ * by waiting on its drm_syncobj fence via ukshim_syncobj_wait() WITHOUT waiting
+ * on the host Vulkan GPU timeline. Used by Path B WSI host present so Frame N's
+ * graphics pass is enqueued into vulkend before host_present_submit() runs.
+ */
+__attribute__((visibility("default")))
+int panthor_emu_drain_csf_cpu(uint64_t timeout_ns)
+{
+	struct panthor_last_submit_sync snap;
+	pthread_mutex_lock(&g_syncobj_tl_lock);
+	snap = g_last_submit_sync;
+	pthread_mutex_unlock(&g_syncobj_tl_lock);
+	if (!snap.filp || snap.handle == 0)
+		return 0;
+	u64 pt = snap.point;
+	return ukshim_syncobj_wait(snap.filp, &snap.handle,
+				   snap.is_timeline ? &pt : NULL,
+				   1u, (s64)timeout_ns,
+				   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+}
+
+static void panthor_syncobj_tl_record_group_submit(struct drm_file *filp,
+						   const struct drm_panthor_group_submit *gs)
 {
 	if (!gs || (!nterp_csf_bridge_reserve_pending_timeline && !nterp_csf_bridge_get_submitted_timeline_value && !nterp_csf_bridge_submit_async_timeline_fence) ||
 	    gs->queue_submits.count == 0 || !gs->queue_submits.array)
@@ -270,11 +313,18 @@ static void panthor_syncobj_tl_record_group_submit(const struct drm_panthor_grou
 			(void)queried;
 			if (host_val == 0)
 				return;
-			uint64_t pt = ((op->flags & DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_MASK) ==
-				       DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ)
-				? op->timeline_value
-				: 0ULL;
+			const bool is_tl = ((op->flags & DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_MASK) ==
+					    DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ);
+			uint64_t pt = is_tl ? op->timeline_value : 0ULL;
 			panthor_syncobj_tl_record(op->handle, pt, host_val);
+			if (filp) {
+				pthread_mutex_lock(&g_syncobj_tl_lock);
+				g_last_submit_sync.filp = filp;
+				g_last_submit_sync.handle = op->handle;
+				g_last_submit_sync.point = pt;
+				g_last_submit_sync.is_timeline = is_tl;
+				pthread_mutex_unlock(&g_syncobj_tl_lock);
+			}
 		}
 	}
 }
@@ -968,6 +1018,7 @@ int panthor_emu_close_drm(int fd)
 	g_emu.stats.close_calls++;
 	slot->refcount--;
 	if (slot->refcount <= 0) {
+		panthor_last_submit_sync_clear_filp(&slot->drm_file);
 		if (g_emu.ptdev && g_emu.ptdev->base.driver && g_emu.ptdev->base.driver->postclose)
 			g_emu.ptdev->base.driver->postclose(&g_emu.ptdev->base, &slot->drm_file);
 		ukshim_drm_file_fini(&slot->drm_file);
@@ -1732,7 +1783,7 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			pthread_mutex_unlock(&g_emu.lock);
 			ret = fn(ddev, arg, filp);
 			if (ret == 0 && panthor_id == DRM_PANTHOR_GROUP_SUBMIT && arg) {
-				panthor_syncobj_tl_record_group_submit((const struct drm_panthor_group_submit *)arg);
+				panthor_syncobj_tl_record_group_submit(filp, (const struct drm_panthor_group_submit *)arg);
 			}
 			if (ret == 0 && panthor_id == DRM_PANTHOR_VM_BIND && arg) {
 				panthor_gpu_pt_sync_vm_bind_maps(filp, (const struct drm_panthor_vm_bind *)arg);

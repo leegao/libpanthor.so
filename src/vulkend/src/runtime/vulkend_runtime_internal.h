@@ -1148,6 +1148,7 @@ struct VulkendV160TestAccess;
 class VulkanRuntime {
     friend struct VulkendV142TestAccess;
     friend struct VulkendV160TestAccess;
+    friend struct VulkendV161TestAccess;
 public:
     bool init(const vulkend_config_t *cfg, struct vulkend_mem *mem);
     void destroy();
@@ -1616,6 +1617,7 @@ private:
         uint64_t dir_hash = 0;
         uint64_t tables_hash = 0;
         uint64_t attr_buf_tables_mask = 0;
+        std::vector<uint32_t> attr_buf_entries;
         uint64_t dir_bo_gen = 0;
         bool dir_bo_no_mmap = false;
         uint64_t uma_write_epoch = 0;
@@ -1860,6 +1862,11 @@ private:
     mutable std::atomic<uint64_t> prof_wsi_host_present_hits_{0u};
     mutable std::atomic<uint64_t> prof_wsi_host_present_copies_{0u};
     mutable std::atomic<uint64_t> prof_wsi_host_present_direct_hits_{0u};
+    mutable std::atomic<uint64_t> prof_hp_direct_miss_fmt_{0u};
+    mutable std::atomic<uint64_t> prof_hp_direct_miss_extent_{0u};
+    mutable std::atomic<uint64_t> prof_hp_direct_miss_not_acq_{0u};
+    mutable std::atomic<uint64_t> prof_hp_direct_miss_load_{0u};
+    mutable std::atomic<uint64_t> prof_hp_direct_miss_sem_{0u};
     static constexpr uint32_t kTlWakeRingSize = 16u;
     mutable std::atomic<uint64_t> tl_wake_vals_[kTlWakeRingSize]{};
     mutable std::atomic<uint64_t> tl_wake_us_[kTlWakeRingSize]{};
@@ -1906,10 +1913,12 @@ private:
         VkSurfaceKHR surface = VK_NULL_HANDLE;
         VkSwapchainKHR swapchain = VK_NULL_HANDLE;
         VkFormat format = VK_FORMAT_UNDEFINED;
+        VkFormat alt_format = VK_FORMAT_UNDEFINED;
         VkExtent2D extent{0, 0};
         bool direct_capable = false;
         std::vector<VkImage> host_images;
         std::vector<VkImageView> host_views;
+        std::vector<VkImageView> host_alt_views;
         std::array<VkSemaphore, kSyncRing> acquire_sems{};
         std::array<VkSemaphore, kSyncRing> present_sems{};
         uint32_t sync_cursor = 0;
@@ -1943,6 +1952,7 @@ private:
     bool has_ext_xlib_surface_ = false;
     bool has_ext_wayland_surface_ = false;
     bool has_ext_swapchain_ = false;
+    bool has_ext_swapchain_mutable_format_ = false;
     uint64_t next_host_swapchain_handle_ = 1u;
     std::unordered_map<uint64_t, std::unique_ptr<HostSwapchain>> host_swapchains_;
     std::unordered_set<uint64_t> host_present_rt_vas_;

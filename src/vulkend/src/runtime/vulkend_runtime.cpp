@@ -611,6 +611,7 @@ bool VulkanRuntime::create_device() {
     bool ext_calibrated_timestamps = false;
     bool ext_amd_buffer_marker = false;
     bool ext_swapchain = false;
+    bool ext_swapchain_mutable_format = false;
     if (vk_.enum_dev_exts) {
         uint32_t ext_count = 0;
         if (vk_.enum_dev_exts(phys_dev_, nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count > 0) {
@@ -669,6 +670,8 @@ bool VulkanRuntime::create_device() {
                         ext_amd_buffer_marker = true;
                     } else if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
                         ext_swapchain = true;
+                    } else if (std::strcmp(e.extensionName, "VK_KHR_swapchain_mutable_format") == 0) {
+                        ext_swapchain_mutable_format = true;
                     }
                 }
             }
@@ -789,6 +792,10 @@ bool VulkanRuntime::create_device() {
     if (ext_swapchain && has_ext_surface_) {
         enabled_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         has_ext_swapchain_ = true;
+        if (ext_swapchain_mutable_format) {
+            enabled_exts.push_back("VK_KHR_swapchain_mutable_format");
+            has_ext_swapchain_mutable_format_ = true;
+        }
     }
 
     /* Query all Vulkan 1.2/1.3 and extension feature structs before enabling so
@@ -2297,7 +2304,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu "
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
-                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu coalesced_submits=%llu bda_tlb=%u\n",
+                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2427,6 +2434,11 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_wsi_host_present_hits_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_wsi_host_present_copies_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_wsi_host_present_direct_hits_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(prof_hp_direct_miss_fmt_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(prof_hp_direct_miss_extent_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(prof_hp_direct_miss_not_acq_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(prof_hp_direct_miss_load_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(prof_hp_direct_miss_sem_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_totals_.coalesced_submits),
                      env_.bda_tlb ? 1u : 0u);
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {

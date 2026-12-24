@@ -213,6 +213,8 @@ struct SrtTableCacheLookup {
     void *user = nullptr;
     bool tex_samp_only = false;
     uint64_t *out_attr_buf_tables_mask = nullptr;
+    /* Sorted unique (buf_table << 16) | buf_index keys referenced by Attribute descriptors. */
+    std::vector<uint32_t> *out_attr_buf_entries = nullptr;
 };
 
 /**

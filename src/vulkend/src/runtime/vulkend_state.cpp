@@ -966,14 +966,25 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         return true;
     }
 
-    auto hash_srt_table_words = [](const uint32_t *words, size_t tbl_bytes, bool skip_bufs) -> uint64_t {
-        if (!skip_bufs) return fast_hash64(words, tbl_bytes);
+    auto hash_srt_table_words = [](const uint32_t *words, size_t tbl_bytes, bool skip_bufs,
+                                   uint32_t tbl_idx = UINT32_MAX,
+                                   const std::vector<uint32_t> *keep_attr_entries = nullptr) -> uint64_t {
+        if (!skip_bufs && !keep_attr_entries) return fast_hash64(words, tbl_bytes);
         uint64_t acc = 0x54455853414d5031ULL ^ static_cast<uint64_t>(tbl_bytes);
         const size_t n_entries = tbl_bytes / 32u;
         for (size_t ei = 0u; ei < n_entries; ++ei) {
             const uint32_t *e = words + ei * 8u;
             const uint32_t dt = e[0] & 0xFu;
-            if (dt == 0u || dt == 8u || dt == 9u) continue;
+            if (dt == 0u) continue;
+            if (dt == 8u || dt == 9u) {
+                if (skip_bufs) continue;
+                if (keep_attr_entries) {
+                    const uint32_t needle = (tbl_idx << 16) | static_cast<uint32_t>(ei & 0xFFFFu);
+                    if (!std::binary_search(keep_attr_entries->begin(), keep_attr_entries->end(), needle)) {
+                        continue;
+                    }
+                }
+            }
             const uint64_t eh = fast_hash64(e, 32u);
             acc = (acc ^ eh ^ (static_cast<uint64_t>(ei) * 0xbf58476d1ce4e5b9ULL)) * 0x94d049bb133111ebULL;
         }
@@ -981,26 +992,35 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     };
 
     auto hash_tables_payload = [&](const std::vector<vulkend::gpu::SrtTable> &tbls,
-                                   uint64_t attr_buf_mask, bool *ok_out) -> uint64_t {
+                                   uint64_t attr_buf_mask,
+                                   const std::vector<uint32_t> *attr_buf_entries,
+                                   bool *ok_out) -> uint64_t {
         uint64_t acc = 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(tbls.size()) << 32);
         bool all_ok = true;
         static thread_local std::vector<uint32_t> s_tbl_tmp;
         for (const auto &tbl : tbls) {
             if (tbl.address == 0 || tbl.size_bytes == 0 || tbl.size_bytes > 65536u) continue;
-            const bool skip_bufs =
-                tex_samp_only ||
-                (ignore_non_attr_bufs &&
-                 (tbl.table_idx >= 64u || ((attr_buf_mask & (1ULL << tbl.table_idx)) == 0ULL)));
+            const bool has_attr_in_tbl =
+                (tbl.table_idx < 64u) && ((attr_buf_mask & (1ULL << tbl.table_idx)) != 0ULL);
+            const bool skip_all_bufs =
+                tex_samp_only || (ignore_non_attr_bufs && !has_attr_in_tbl);
+            const bool selective_attr_bufs =
+                !tex_samp_only && ignore_non_attr_bufs && has_attr_in_tbl &&
+                attr_buf_entries != nullptr && !attr_buf_entries->empty();
             bool tok = false;
             uint64_t th = 0ULL;
-            if (!skip_bufs) {
+            if (!skip_all_bufs && !selective_attr_bufs) {
                 th = fast_hash64_guest(mem_, as_nr, tbl.address,
                                        static_cast<size_t>(tbl.size_bytes), &tok);
             } else {
                 const size_t sz = static_cast<size_t>(tbl.size_bytes);
                 s_tbl_tmp.resize((sz + 3u) / 4u);
                 tok = vulkend_mem_read(mem_, as_nr, tbl.address, s_tbl_tmp.data(), sz, VULKEND_ACCESS_READ).ok;
-                if (tok) th = hash_srt_table_words(s_tbl_tmp.data(), sz, true);
+                if (tok) {
+                    th = hash_srt_table_words(s_tbl_tmp.data(), sz, skip_all_bufs,
+                                              tbl.table_idx,
+                                              selective_attr_bufs ? attr_buf_entries : nullptr);
+                }
             }
             if (!tok) {
                 all_ok = false;
@@ -1095,7 +1115,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     }
     if (match_it != srdt_cache_.end()) {
         bool pay_ok = false;
-        const uint64_t pay_hash = hash_tables_payload(match_it->second.tables, match_it->second.attr_buf_tables_mask, &pay_ok);
+        const uint64_t pay_hash = hash_tables_payload(match_it->second.tables, match_it->second.attr_buf_tables_mask, &match_it->second.attr_buf_entries, &pay_ok);
         if (pay_ok && pay_hash == match_it->second.tables_hash) {
             match_it->second.lru_tick = ++srdt_cache_lru_;
             match_it->second.uma_write_epoch = uma_write_epoch_;
@@ -1151,10 +1171,12 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         uint8_t table_hash_valid[64] = {};
     } tbl_ctx{this, &hash_table_surfaces, &hash_srt_table_words, tex_samp_only, false};
     uint64_t decoded_attr_buf_mask = 0ULL;
+    std::vector<uint32_t> decoded_attr_buf_entries;
     vulkend::gpu::SrtTableCacheLookup tbl_cache_lookup{};
     tbl_cache_lookup.user = &tbl_ctx;
     tbl_cache_lookup.tex_samp_only = tex_samp_only;
     tbl_cache_lookup.out_attr_buf_tables_mask = &decoded_attr_buf_mask;
+    tbl_cache_lookup.out_attr_buf_entries = &decoded_attr_buf_entries;
     tbl_cache_lookup.try_reuse = [](void *user, uint32_t tbl_as, uint32_t table_idx,
                                     const uint32_t res_words[4], uint64_t tbl_addr,
                                     size_t tbl_bytes, const uint32_t *table_ptr,
@@ -1257,7 +1279,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     bool pay_ok = true;
     uint64_t pay_hash = 0ULL;
     if (ignore_non_attr_bufs && !tex_samp_only) {
-        pay_hash = hash_tables_payload(decoded, decoded_attr_buf_mask, &pay_ok);
+        pay_hash = hash_tables_payload(decoded, decoded_attr_buf_mask, &decoded_attr_buf_entries, &pay_ok);
     } else {
         pay_hash = 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(decoded.size()) << 32);
         for (const auto &tbl : decoded) {
@@ -1304,6 +1326,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     entry.dir_hash = dir_hash;
     entry.tables_hash = pay_hash;
     entry.attr_buf_tables_mask = decoded_attr_buf_mask;
+    entry.attr_buf_entries = std::move(decoded_attr_buf_entries);
     entry.dir_bo_gen = has_dir_bo_gen ? cur_dir_bo_gen : 0u;
     entry.dir_bo_no_mmap = has_dir_bo_gen ? cur_dir_no_mmap : false;
     entry.uma_write_epoch = uma_write_epoch_;

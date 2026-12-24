@@ -467,9 +467,17 @@ bool decode_srt_tables_ex(struct vulkend_mem *mem,
     if (table_cache && table_cache->out_attr_buf_tables_mask) {
         *table_cache->out_attr_buf_tables_mask = 0ULL;
     }
+    if (table_cache && table_cache->out_attr_buf_entries) {
+        table_cache->out_attr_buf_entries->clear();
+    }
     for (const auto &pa : pending_attrs) {
         if (table_cache && table_cache->out_attr_buf_tables_mask && pa.buf_table < 64u) {
             *table_cache->out_attr_buf_tables_mask |= (1ULL << pa.buf_table);
+        }
+        if (table_cache && table_cache->out_attr_buf_entries &&
+            pa.buf_table < 64u && pa.buf_index < 0xFFFFu) {
+            table_cache->out_attr_buf_entries->push_back(
+                (static_cast<uint32_t>(pa.buf_table) << 16) | static_cast<uint32_t>(pa.buf_index));
         }
         uint64_t buf_va = 0;
         uint64_t buf_bytes = 0;
@@ -510,6 +518,12 @@ bool decode_srt_tables_ex(struct vulkend_mem *mem,
         td.attr_div_e = pa.div_e;
         td.attr_div_d = pa.div_d;
         (*out_tables)[pa.table_idx].textures.push_back(td);
+    }
+    if (table_cache && table_cache->out_attr_buf_entries &&
+        table_cache->out_attr_buf_entries->size() > 1u) {
+        auto &v = *table_cache->out_attr_buf_entries;
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
     }
     return true;
 }
