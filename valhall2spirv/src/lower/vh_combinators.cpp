@@ -332,7 +332,21 @@ SpvId VhLowerCtx::apply_v2i16_swz(SpvId raw_u32, uint8_t swz, bool is_signed) {
     return raw_u32;
 }
 
+static bool strict_fp_enabled() {
+    static const bool enabled = []() {
+        const char *e = std::getenv("VALHALL2SPIRV_STRICT_FP");
+        return e && e[0] == '1';
+    }();
+    return enabled;
+}
+
 SpvId VhLowerCtx::emit_f16_bits_to_f32_bits(SpvId f16_in_low16_u32) {
+    if (!strict_fp_enabled()) {
+        const SpvId packed_args[1] = {f16_in_low16_u32};
+        const SpvId v2f = mod_.emit_glsl_ext(t_v2f32(), spv::GLSLstd450::UnpackHalf2x16, packed_args);
+        const uint32_t idx0[1] = {0u};
+        return mod_.emit_bitcast(t_u32_, mod_.emit_composite_extract(t_f32_, v2f, idx0));
+    }
     // Pure-integer IEEE-754 binary16 -> binary32 conversion so host backends that
     // flush fp16 subnormals to zero during OpFConvert (e.g. Mesa 22.3.6 Lavapipe)
     // still preserve subnormals and match nterp_f16_to_f32 bit-for-bit.
@@ -382,6 +396,13 @@ SpvId VhLowerCtx::emit_f16_bits_to_f32_bits(SpvId f16_in_low16_u32) {
 }
 
 SpvId VhLowerCtx::emit_f32_bits_to_f16_bits(SpvId f32_bits_u32, bool preserve_nan_sign) {
+    if (!strict_fp_enabled()) {
+        const SpvId f0 = mod_.emit_bitcast(t_f32_, f32_bits_u32);
+        const SpvId v2f = mod_.emit_composite_construct(t_v2f32(), std::array<SpvId, 2>{f0, mod_.const_f32(0.0f)});
+        const SpvId packed_args[1] = {v2f};
+        const SpvId packed = mod_.emit_glsl_ext(t_u32_, spv::GLSLstd450::PackHalf2x16, packed_args);
+        return mod_.emit_bitwise_and(t_u32_, packed, mod_.const_u32(0xFFFFu));
+    }
     // Pure-integer IEEE-754 binary32 -> binary16 RNE conversion preserving subnormals
     // and canonicalizing all NaNs to 0x7E00 (immune to Lavapipe OpFConvert FTZ).
     const SpvId c0 = mod_.const_u32(0u);
@@ -431,12 +452,14 @@ SpvId VhLowerCtx::emit_f32_bits_to_f16_bits(SpvId f32_bits_u32, bool preserve_na
 }
 
 SpvId VhLowerCtx::emit_canon_nan_f32_bits(SpvId f32_bits_u32) {
+    if (!strict_fp_enabled()) return f32_bits_u32;
     const SpvId abs_b = mod_.emit_bitwise_and(t_u32_, f32_bits_u32, mod_.const_u32(0x7FFFFFFFu));
     const SpvId is_nan = mod_.emit_u_greater_than(t_bool_, abs_b, mod_.const_u32(0x7F800000u));
     return mod_.emit_select(t_u32_, is_nan, mod_.const_u32(0x7FC00000u), f32_bits_u32);
 }
 
 SpvId VhLowerCtx::emit_canon_nan_v2f16_bits(SpvId v2f16_bits_u32) {
+    if (!strict_fp_enabled()) return v2f16_bits_u32;
     const SpvId mask_lo = mod_.const_u32(0xFFFFu);
     const SpvId mask_abs = mod_.const_u32(0x7FFFu);
     const SpvId c_inf = mod_.const_u32(0x7C00u);
@@ -454,6 +477,7 @@ SpvId VhLowerCtx::emit_canon_nan_v2f16_bits(SpvId v2f16_bits_u32) {
 }
 
 SpvId VhLowerCtx::emit_ftz_f32_bits(SpvId f32_bits_u32) {
+    if (!strict_fp_enabled()) return f32_bits_u32;
     const SpvId exp_mask = mod_.const_u32(0x7F800000u);
     const SpvId sign_mask = mod_.const_u32(0x80000000u);
     const SpvId exp_bits = mod_.emit_bitwise_and(t_u32_, f32_bits_u32, exp_mask);

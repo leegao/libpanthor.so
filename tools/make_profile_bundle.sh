@@ -11,6 +11,7 @@ DO_BUILD=0
 SKIP_RAW=0
 SKIP_TRACE=0
 DO_PERF=0
+DO_SHADERSTATS=0
 GPU_PASS_TIMING=0
 DIAG_WW=0
 WSI_HOST_PRESENT=0
@@ -34,6 +35,7 @@ Options:
   --skip-raw           Skip raw host RADV baseline runs
   --skip-trace         Skip VULKEND_TRACE_JSON runs
   --perf               Capture Linux perf record -g top symbols (no VULKEND_TRACE_JSON)
+  --shaderstats        Capture MESA_SHADER_CACHE_DISABLE=1 RADV_DEBUG=shaderstats summary
   --gpu-pass-timing    Enable VULKEND_GPU_PASS_TIMING=1 on profile runs
   --diag-ww            Enable VULKEND_DIAG_G2G_WW=1 on profile runs
   --wsi-host-present   Enable VULKEND_WSI_HOST_PRESENT=1 (Path B zero-copy WSI present)
@@ -51,6 +53,7 @@ while [[ $# -gt 0 ]]; do
         --skip-raw)  SKIP_RAW=1; shift ;;
         --skip-trace) SKIP_TRACE=1; shift ;;
         --perf)      DO_PERF=1; shift ;;
+        --shaderstats) DO_SHADERSTATS=1; shift ;;
         --gpu-pass-timing) GPU_PASS_TIMING=1; shift ;;
         --diag-ww)   DIAG_WW=1; shift ;;
         --wsi-host-present) WSI_HOST_PRESENT=1; shift ;;
@@ -190,6 +193,20 @@ if [[ "$DO_PERF" -eq 1 ]]; then
     else
         echo "[bundle] Warning: --perf requested but 'perf' not found in PATH." >&2
     fi
+fi
+
+if [[ "$DO_SHADERSTATS" -eq 1 ]]; then
+    for mode in vk dx11; do
+        echo "[bundle] Running RADV_DEBUG=shaderstats on panvk --cube $mode (${TRACE_SEC}s)..."
+        env "${COMMON_ENV[@]}" "MESA_SHADER_CACHE_DISABLE=1" "RADV_DEBUG=shaderstats" \
+            timeout --kill-after=3 "$TRACE_TIMEOUT" \
+            ./tools/run_dxvk_app.sh "$APP_EXE" --cube "$mode" --bench "$TRACE_SEC" --autoclose 1 \
+            > "$BUNDLE_DIR/panvk_${mode}_shaderstats.log" 2>&1 || true
+        if [[ -f "tools/summarize_shaderstats.py" ]]; then
+            python3 tools/summarize_shaderstats.py --log "$BUNDLE_DIR/panvk_${mode}_shaderstats.log" \
+                > "$BUNDLE_DIR/panvk_${mode}_shaderstats.txt" 2>&1 || true
+        fi
+    done
 fi
 
 if [[ "$SKIP_RAW" -eq 0 ]]; then

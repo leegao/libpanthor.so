@@ -95,6 +95,9 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
     const char *opt_e = std::getenv("VULKEND_SPIRV_OPT");
     const uint8_t opt_flag = (opt_e && (opt_e[0] == '1' || opt_e[0] == 'y' || opt_e[0] == 'Y' || opt_e[0] == 't' || opt_e[0] == 'T')) ? 1u : 0u;
     mix(opt_flag);
+    const char *sfp_e = std::getenv("VALHALL2SPIRV_STRICT_FP");
+    const uint8_t sfp_flag = (sfp_e && sfp_e[0] == '1') ? 1u : 0u;
+    mix(sfp_flag);
     return h;
 }
 

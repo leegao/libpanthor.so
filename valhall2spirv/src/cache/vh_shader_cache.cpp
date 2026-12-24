@@ -421,8 +421,11 @@ void vh_shader_cache_make_key(uint32_t stage,
     if (!out_key) return;
     Sha256Ctx ctx{};
     sha256_init(ctx);
-    const char domain[] = "V2SC_KEY_V5";
+    const char domain[] = "V2SC_KEY_V7";
     sha256_update(ctx, domain, sizeof(domain) - 1u);
+    const char *sfp_e = std::getenv("VALHALL2SPIRV_STRICT_FP");
+    const uint8_t sfp_flag = (sfp_e && sfp_e[0] == '1') ? 1u : 0u;
+    sha256_update(ctx, &sfp_flag, sizeof(sfp_flag));
     sha256_update(ctx, &stage, sizeof(stage));
     sha256_update(ctx, &gpu_arch, sizeof(gpu_arch));
     sha256_update(ctx, &layout_hash, sizeof(layout_hash));

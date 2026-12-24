@@ -184,8 +184,62 @@ void merge_tex_scan(VhTexScanResult &dst, const VhTexScanResult &src) noexcept {
 }
 
 /**
+ * If all exit blocks of `loop` are single-target Fallthrough/UncondBranch stubs
+ * converging to the same post-loop block, returns that common target block.
+ * Otherwise returns UINT32_MAX.
+ */
+static uint32_t find_common_multi_exit_target(const VhCfg &cfg, const VhNaturalLoop &loop) {
+    if (loop.exits.size() <= 1u) return UINT32_MAX;
+    uint32_t common = UINT32_MAX;
+    for (uint32_t eb : loop.exits) {
+        if (eb >= cfg.blocks.size()) return UINT32_MAX;
+        const auto &ebb = cfg.blocks[eb];
+        if (ebb.term_kind != VhTermKind::Fallthrough &&
+            ebb.term_kind != VhTermKind::UncondBranch) {
+            return UINT32_MAX;
+        }
+        if (ebb.num_succs < 1u) return UINT32_MAX;
+        const uint32_t tgt = ebb.succ[0];
+        if (tgt == eb) return UINT32_MAX;
+        if (common == UINT32_MAX) {
+            common = tgt;
+        } else if (common != tgt) {
+            return UINT32_MAX;
+        }
+    }
+    return common;
+}
+
+static bool is_tiny_loop_tail(const VhCfg &cfg,
+                              const VhDomInfo &dom,
+                              uint32_t curr,
+                              int32_t active_loop) {
+    if (active_loop < 0 || curr >= cfg.blocks.size()) return false;
+    const uint32_t l_idx = static_cast<uint32_t>(active_loop);
+    if (!dom.in_loop(curr, l_idx)) return false;
+    const auto &L = dom.loops[l_idx];
+    if (curr == L.header) return false;
+    const auto &bb = cfg.blocks[curr];
+    if (bb.end_pc <= bb.start_pc || (bb.end_pc - bb.start_pc) > 8u) return false;
+    for (uint8_t s = 0u; s < bb.num_succs; ++s) {
+        const uint32_t sb = bb.succ[s];
+        if (sb == L.header || !dom.in_loop(sb, l_idx)) continue;
+        const auto &sbb = cfg.blocks[sb];
+        if ((sbb.term_kind != VhTermKind::Fallthrough &&
+             sbb.term_kind != VhTermKind::UncondBranch) ||
+            (sbb.end_pc - sbb.start_pc) > 4u || sbb.num_succs < 1u) {
+            return false;
+        }
+        const uint32_t s2 = sbb.succ[0];
+        if (s2 != L.header && dom.in_loop(s2, l_idx)) return false;
+    }
+    return true;
+}
+
+/**
  * Dry-run structural checker verifying that the reducible fast path can emit
- * `cfg` with 0 block duplication, single-exit natural loops, single-level
+ * `cfg` with 0 block duplication, single-exit natural loops (or multi-exit
+ * loops whose exit stubs converge to a single common block), single-level
  * break/continue, and strictly nested OpSelectionMerge/OpLoopMerge regions.
  */
 class ReducibleDryRun {
@@ -204,7 +258,9 @@ public:
     bool check() {
         if (dom_.is_irreducible || shared_header_) return false;
         for (const auto &loop : dom_.loops) {
-            if (loop.latches.size() != 1u || loop.exits.size() > 1u) {
+            if (loop.latches.size() != 1u) return false;
+            if (loop.exits.size() > 1u &&
+                find_common_multi_exit_target(cfg_, loop) == UINT32_MAX) {
                 return false;
             }
         }
@@ -226,22 +282,37 @@ private:
                     return true;
                 }
                 if (!dom_.in_loop(curr, static_cast<uint32_t>(active_loop))) {
-                    return (!L.exits.empty() && curr == L.exits[0]);
+                    for (uint32_t eb : L.exits) {
+                        if (curr == eb) return true;
+                    }
+                    return false;
                 }
             }
 
             const int32_t new_loop = loop_for_header(curr);
             if (new_loop >= 0 && new_loop != active_loop) {
                 const auto &L = dom_.loops[static_cast<uint32_t>(new_loop)];
-                const uint32_t exit_blk = L.exits.empty() ? UINT32_MAX : L.exits[0];
+                const bool is_multi_exit = (L.exits.size() > 1u);
+                const uint32_t exit_blk = is_multi_exit
+                                              ? find_common_multi_exit_target(cfg_, L)
+                                              : (L.exits.empty() ? UINT32_MAX : L.exits[0]);
                 if (!walk_loop_header(curr, exit_blk, new_loop, depth + 1u)) {
                     return false;
+                }
+                if (is_multi_exit) {
+                    for (uint32_t eb : L.exits) {
+                        if (visited_[eb]) return false;
+                        visited_[eb] = 1u;
+                    }
                 }
                 curr = exit_blk;
                 continue;
             }
 
             if (visited_[curr]) {
+                if (is_tiny_loop_tail(cfg_, dom_, curr, active_loop)) {
+                    return true;
+                }
                 return false;
             }
             visited_[curr] = 1u;
@@ -512,10 +583,13 @@ public:
         SpvLabelId cont_lbl{0u};
         SpvLabelId merge_lbl{0u};
         bool *exit_reachable = nullptr;
+        SpvId exit_id_var{0u};
+        const std::vector<uint32_t> *exits = nullptr;
     };
 
-    bool emit_reducible(SpvId trip_var) {
+    bool emit_reducible(SpvId trip_var, SpvId loop_exit_var = SpvId{0u}) {
         trip_var_ = trip_var;
+        loop_exit_var_ = loop_exit_var;
         bool dummy_reach = false;
         const LoopScope no_loop{};
         return emit_region(0u, UINT32_MAX, SpvLabelId{0u}, dummy_reach, no_loop, true);
@@ -1248,6 +1322,14 @@ private:
                     return true;
                 }
                 if (!dom_.in_loop(curr, static_cast<uint32_t>(loop.loop_idx))) {
+                    if (loop.exit_id_var.valid() && loop.exits) {
+                        for (uint32_t k = 0u; k < loop.exits->size(); ++k) {
+                            if ((*loop.exits)[k] == curr) {
+                                mod_.emit_store(loop.exit_id_var, mod_.const_u32(k));
+                                break;
+                            }
+                        }
+                    }
                     mod_.emit_branch(loop.merge_lbl.as_id());
                     if (loop.exit_reachable) *loop.exit_reachable = true;
                     return true;
@@ -1259,7 +1341,10 @@ private:
                 static_cast<int32_t>(it->second) != loop.loop_idx) {
                 const uint32_t l_idx = it->second;
                 const auto &L = dom_.loops[l_idx];
-                const uint32_t exit_blk = L.exits.empty() ? UINT32_MAX : L.exits[0];
+                const bool is_multi_exit = (L.exits.size() > 1u);
+                const uint32_t exit_blk = is_multi_exit
+                                              ? find_common_multi_exit_target(cfg_, L)
+                                              : (L.exits.empty() ? UINT32_MAX : L.exits[0]);
                 ++stats_.num_reducible_loops;
 
                 const SpvLabelId hdr_lbl = mod_.alloc_label_id();
@@ -1298,6 +1383,10 @@ private:
                 inner.cont_lbl = cont_lbl;
                 inner.merge_lbl = merge_lbl;
                 inner.exit_reachable = &exit_reached;
+                if (is_multi_exit) {
+                    inner.exit_id_var = loop_exit_var_;
+                    inner.exits = &L.exits;
+                }
 
                 if (!emit_block_and_continue(curr, exit_blk, merge_lbl, exit_reached, inner)) {
                     return false;
@@ -1315,6 +1404,30 @@ private:
                         mod_.emit_unreachable();
                     }
                     return true;
+                }
+
+                if (is_multi_exit) {
+                    const SpvLabelId after_exits_lbl = mod_.alloc_label_id();
+                    const SpvLabelId default_exit_lbl = mod_.alloc_label_id();
+                    const SpvId exit_id = mod_.emit_load(ctx_.t_u32(), loop_exit_var_);
+                    std::vector<SpvLabelId> stub_lbls(L.exits.size());
+                    std::vector<SpvPairLitId> sw_cases(L.exits.size());
+                    for (uint32_t k = 0u; k < L.exits.size(); ++k) {
+                        stub_lbls[k] = mod_.alloc_label_id();
+                        sw_cases[k] = SpvPairLitId{k, stub_lbls[k].as_id()};
+                    }
+                    mod_.emit_selection_merge(after_exits_lbl.as_id(), spv::SelectionControlMask::None);
+                    mod_.emit_switch(exit_id, default_exit_lbl.as_id(), sw_cases);
+                    for (uint32_t k = 0u; k < L.exits.size(); ++k) {
+                        mod_.emit_label_id(stub_lbls[k]);
+                        const uint32_t eb = L.exits[k];
+                        if (!lower_block_body(eb)) return false;
+                        regs_.flush_block(live_.live_out[eb]);
+                        mod_.emit_branch(after_exits_lbl.as_id());
+                    }
+                    mod_.emit_label_id(default_exit_lbl);
+                    mod_.emit_branch(after_exits_lbl.as_id());
+                    mod_.emit_label_id(after_exits_lbl);
                 }
 
                 curr = exit_blk;
@@ -1385,6 +1498,9 @@ private:
                     return true;
                 }
                 if (!dom_.in_loop(tgt, static_cast<uint32_t>(loop.loop_idx))) {
+                    if (loop.exit_id_var.valid()) {
+                        return false;
+                    }
                     direct_lbl = loop.merge_lbl;
                     if (loop.exit_reachable) *loop.exit_reachable = true;
                     return true;
@@ -1450,6 +1566,7 @@ private:
     VhGfxLower *gfx_lower_ = nullptr;
     VhCfgTranslateStats &stats_;
     SpvId trip_var_{0u};
+    SpvId loop_exit_var_{0u};
     std::unordered_map<uint32_t, uint32_t> header_to_loop_;
 };
 
@@ -1515,6 +1632,16 @@ bool emit_cfg_function_body(SpvModule &mod,
     if (opts.fuzzer_trip_guard > 0u && (!use_reducible || use_subgroup_lockstep || !dom.loops.empty())) {
         trip_var = mod.emit_function_variable(t_ptr_fn_u32);
         if (opts.debug_symbols) mod.debug_name(trip_var, "fuzzer_trip_cnt");
+    }
+    SpvId loop_exit_var{0u};
+    if (use_reducible && !use_subgroup_lockstep) {
+        for (const auto &loop : dom.loops) {
+            if (loop.exits.size() > 1u) {
+                loop_exit_var = mod.emit_function_variable(t_ptr_fn_u32);
+                if (opts.debug_symbols) mod.debug_name(loop_exit_var, "loop_exit_id");
+                break;
+            }
+        }
     }
 
     if (opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend) {
@@ -1607,7 +1734,7 @@ bool emit_cfg_function_body(SpvModule &mod,
                                                                        sg_post_op_var, sg_param_var,
                                                                        sg_res_var, sg_loop_k_var,
                                                                        sg_tmp0, sg_tmp1, sg_tmp2)
-                        : (use_reducible ? emitter.emit_reducible(trip_var)
+                        : (use_reducible ? emitter.emit_reducible(trip_var, loop_exit_var)
                                          : emitter.emit_state_machine(state_var, trip_var));
     if (!ok) return false;
 
