@@ -364,6 +364,9 @@ int vulkend_host_present_acquire(struct vulkend_device *dev,
                                  uint64_t swapchain_handle,
                                  uint64_t timeout_ns,
                                  uint32_t *out_host_idx);
+void vulkend_host_present_arm(struct vulkend_device *dev,
+                              uint64_t swapchain_handle,
+                              uint32_t guest_img_idx);
 int vulkend_host_present_submit(struct vulkend_device *dev,
                                 uint64_t swapchain_handle,
                                 uint32_t guest_img_idx);

@@ -440,7 +440,8 @@ bool VulkanRuntime::try_acquire_direct_host_rt_locked(
             }
             auto &aslot = sc->acquired_by_guest[gi];
             const auto &views = use_alt ? sc->host_alt_views : sc->host_views;
-            if (aslot.host_idx == UINT32_MAX || aslot.host_idx >= sc->host_images.size() ||
+            if (aslot.host_idx == UINT32_MAX || aslot.present_prepared ||
+                aslot.host_idx >= sc->host_images.size() ||
                 aslot.host_idx >= views.size() || views[aslot.host_idx] == VK_NULL_HANDLE) {
                 prof_hp_direct_miss_not_acq_.fetch_add(1u, std::memory_order_relaxed);
                 return false;
@@ -464,6 +465,102 @@ bool VulkanRuntime::try_acquire_direct_host_rt_locked(
         }
     }
     return false;
+}
+
+extern "C" uint32_t panthor_emu_pending_csf_submit_count(void) __attribute__((weak));
+
+void VulkanRuntime::host_present_arm(uint64_t swapchain_handle, uint32_t guest_img_idx) {
+    std::lock_guard<std::mutex> lk(exec_mu_);
+    auto it = host_swapchains_.find(swapchain_handle);
+    if (it == host_swapchains_.end() || !it->second) return;
+    HostSwapchain *sc = it->second.get();
+    if (guest_img_idx < sc->acquired_by_guest.size() &&
+        sc->acquired_by_guest[guest_img_idx].host_idx != UINT32_MAX) {
+        sc->acquired_by_guest[guest_img_idx].present_armed = true;
+        if (sc->last_acquired.host_idx == sc->acquired_by_guest[guest_img_idx].host_idx) {
+            sc->last_acquired.present_armed = true;
+        }
+    } else if (sc->last_acquired.host_idx != UINT32_MAX) {
+        sc->last_acquired.present_armed = true;
+    }
+}
+
+bool VulkanRuntime::try_piggyback_host_present_locked(VkCommandBuffer cmd,
+                                                      HostSwapchain **out_sc,
+                                                      uint32_t *out_guest_idx) {
+    if (out_sc) *out_sc = nullptr;
+    if (out_guest_idx) *out_guest_idx = UINT32_MAX;
+    if (!env_.host_present_direct || pending_present_signal_sem_ != VK_NULL_HANDLE ||
+        host_swapchains_.empty() || !vk_.cmd_pipeline_barrier) {
+        return false;
+    }
+    if (panthor_emu_pending_csf_submit_count && panthor_emu_pending_csf_submit_count() > 1u) {
+        return false;
+    }
+    for (auto &kv : host_swapchains_) {
+        HostSwapchain *sc = kv.second.get();
+        if (!sc || !sc->direct_capable) continue;
+        for (uint32_t gi = 0u; gi < static_cast<uint32_t>(sc->acquired_by_guest.size()); ++gi) {
+            auto &aslot = sc->acquired_by_guest[gi];
+            if (aslot.host_idx == UINT32_MAX || !aslot.direct_rendered ||
+                !aslot.present_armed || aslot.present_prepared ||
+                aslot.host_idx >= sc->host_images.size()) {
+                continue;
+            }
+            const VkImage dst_img = sc->host_images[aslot.host_idx];
+            const VkSemaphore pres_sem = sc->present_sems[aslot.sync_slot];
+            if (dst_img == VK_NULL_HANDLE || pres_sem == VK_NULL_HANDLE) continue;
+            VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            VkImageMemoryBarrier to_present{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            to_present.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            to_present.dstAccessMask = 0u;
+            to_present.oldLayout = aslot.layout;
+            to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_present.image = dst_img;
+            to_present.subresourceRange = color_range;
+            vk_.cmd_pipeline_barrier(
+                cmd,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0u, 0u, nullptr, 0u, nullptr, 1u, &to_present);
+            if (aslot.acq_sem_pending && pending_present_wait_sem_ == VK_NULL_HANDLE) {
+                pending_present_wait_sem_ = sc->acquire_sems[aslot.sync_slot];
+                aslot.acq_sem_pending = false;
+            }
+            pending_present_signal_sem_ = pres_sem;
+            aslot.layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            aslot.present_prepared = true;
+            if (sc->last_acquired.host_idx == aslot.host_idx) {
+                sc->last_acquired.acq_sem_pending = aslot.acq_sem_pending;
+                sc->last_acquired.layout = aslot.layout;
+                sc->last_acquired.present_prepared = true;
+            }
+            sc->in_flight_presents++;
+            prof_wsi_host_present_direct_hits_.fetch_add(1u, std::memory_order_relaxed);
+            prof_wsi_host_present_piggyback_hits_.fetch_add(1u, std::memory_order_relaxed);
+            if (out_sc) *out_sc = sc;
+            if (out_guest_idx) *out_guest_idx = gi;
+            return true;
+        }
+    }
+    return false;
+}
+
+void VulkanRuntime::rollback_piggyback_host_present_locked(HostSwapchain *sc, uint32_t guest_idx) {
+    if (!sc) return;
+    if (guest_idx < sc->acquired_by_guest.size()) {
+        auto &aslot = sc->acquired_by_guest[guest_idx];
+        aslot.present_prepared = false;
+        if (sc->last_acquired.host_idx == aslot.host_idx) {
+            sc->last_acquired.present_prepared = false;
+        }
+    }
+    if (sc->in_flight_presents > 0u) {
+        sc->in_flight_presents--;
+        host_present_cv_.notify_all();
+    }
 }
 
 int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest_img_idx) {
@@ -519,7 +616,9 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
     const VkImage dst_img = sc->host_images[host_idx];
     const VkSemaphore acq_sem = aslot.acq_sem_pending ? sc->acquire_sems[slot] : VK_NULL_HANDLE;
     const VkSemaphore pres_sem = sc->present_sems[slot];
+    const VkSwapchainKHR sc_vk = sc->swapchain;
 
+    if (!aslot.present_prepared) {
     /* Locate source guest resident color RT by registered VA (or fallback to last rendered RT VA). */
     auto find_resident_by_va = [&](uint64_t va) -> ResidentSurfaceEntry * {
         if (va == 0u) return nullptr;
@@ -672,7 +771,6 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
     }
     pending_present_signal_sem_ = pres_sem;
     sc->in_flight_presents++;
-    const VkSwapchainKHR sc_vk = sc->swapchain;
     const bool flush_ok = flush_batch_locked(nullptr, /*flush_surfaces=*/false,
                                              /*wait_gpu=*/false, nullptr,
                                              FlushReason::kPresent,
@@ -693,6 +791,7 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
         }
         return -1;
     }
+    } /* !aslot.present_prepared */
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1u;

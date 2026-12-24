@@ -1180,6 +1180,10 @@ struct LazyVulkendRouter {
         if (!dev_ready_.load(std::memory_order_acquire) || !dev) return -1;
         return vulkend_host_present_acquire(dev, swapchain_handle, timeout_ns, out_host_idx);
     }
+    void host_present_arm(uint64_t swapchain_handle, uint32_t guest_img_idx) {
+        if (!dev_ready_.load(std::memory_order_acquire) || !dev) return;
+        vulkend_host_present_arm(dev, swapchain_handle, guest_img_idx);
+    }
     int host_present_submit(uint64_t swapchain_handle, uint32_t guest_img_idx) {
         drain_submit_worker();
         std::lock_guard<std::mutex> lk(mu);
@@ -1995,6 +1999,7 @@ int nterp_csf_bridge_host_present_submit(uint64_t swapchain_handle, uint32_t gue
      * image before host_present_submit() consumes the slot. Living inside
      * libpanthor_emu.so guarantees the drain runs even if the WSI layer .so is not rebuilt. */
     if (panthor_emu_drain_csf_cpu && host_present_drain_csf_enabled()) {
+        g_vulkend_router.host_present_arm(swapchain_handle, guest_img_idx);
         (void)panthor_emu_drain_csf_cpu(2000000000ULL);
     }
     return g_vulkend_router.host_present_submit(swapchain_handle, guest_img_idx);

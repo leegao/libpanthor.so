@@ -2262,6 +2262,7 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"wsi_host_present_hits\":" << prof_wsi_host_present_hits_.load(std::memory_order_relaxed)
         << ",\"wsi_host_present_copies\":" << prof_wsi_host_present_copies_.load(std::memory_order_relaxed)
         << ",\"wsi_host_present_direct_hits\":" << prof_wsi_host_present_direct_hits_.load(std::memory_order_relaxed)
+        << ",\"wsi_host_present_piggyback_hits\":" << prof_wsi_host_present_piggyback_hits_.load(std::memory_order_relaxed)
         << ",\"coalesced_submits\":" << prof_totals_.coalesced_submits
         << ",\"bda_tlb\":" << (env_.bda_tlb ? 1u : 0u)
         << "}}\n";
@@ -2304,7 +2305,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu "
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
-                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u\n",
+                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2434,6 +2435,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_wsi_host_present_hits_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_wsi_host_present_copies_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_wsi_host_present_direct_hits_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(prof_wsi_host_present_piggyback_hits_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_hp_direct_miss_fmt_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_hp_direct_miss_extent_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_hp_direct_miss_not_acq_.load(std::memory_order_relaxed)),
@@ -4301,6 +4303,15 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
         emit_host_read_barrier_locked(cmd);
     }
 
+    /* P9.1g-2: If host_present_submit() is already armed and waiting for this final
+     * direct-rendered CS batch, fold the PRESENT_SRC_KHR transition and present_sem
+     * signal directly into this vkQueueSubmit to eliminate the redundant 2nd batch. */
+    HostSwapchain *piggyback_sc = nullptr;
+    uint32_t piggyback_gidx = UINT32_MAX;
+    if (reason != FlushReason::kPresent) {
+        (void)try_piggyback_host_present_locked(cmd, &piggyback_sc, &piggyback_gidx);
+    }
+
     const uint64_t reserved_tl = pending_open_tl_.exchange(0u, std::memory_order_acq_rel);
     batch_had_lazy_sync_ = false;
     const uint64_t pre_sig_val = (reserved_tl != 0u) ? reserved_tl : (has_timeline_sem_ ? (timeline_next_++) : 0u);
@@ -4313,6 +4324,10 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                                 frame_slots_[active_slot_].ts_query_pool, 1u);
     }
     if (vk_.end_cmd_buf(cmd) != VK_SUCCESS) {
+        if (piggyback_sc) {
+            pending_present_signal_sem_ = VK_NULL_HANDLE;
+            rollback_piggyback_host_present_locked(piggyback_sc, piggyback_gidx);
+        }
         release_deferred_objs();
         return false;
     }

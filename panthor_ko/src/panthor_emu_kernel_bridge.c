@@ -241,12 +241,15 @@ static uint64_t panthor_syncobj_tl_lookup(uint32_t handle, uint64_t guest_point)
 struct panthor_pending_drain_fence {
 	struct drm_file *filp;
 	struct dma_fence *fence;
+	u64 submit_gen;
 };
 static struct panthor_pending_drain_fence g_pending_drain_fences[PANTHOR_MAX_PENDING_DRAIN_FENCES];
 static u32 g_pending_drain_fence_count = 0u;
+static u64 g_pending_drain_submit_gen_next = 1u;
 
 /* Takes ownership of caller's dma_fence reference. */
-static void panthor_pending_drain_fence_record(struct drm_file *filp, struct dma_fence *fence)
+static void panthor_pending_drain_fence_record(struct drm_file *filp, struct dma_fence *fence,
+					       u64 submit_gen)
 {
 	if (!fence)
 		return;
@@ -283,6 +286,7 @@ static void panthor_pending_drain_fence_record(struct drm_file *filp, struct dma
 		}
 		g_pending_drain_fences[g_pending_drain_fence_count].filp = filp;
 		g_pending_drain_fences[g_pending_drain_fence_count].fence = fence;
+		g_pending_drain_fences[g_pending_drain_fence_count].submit_gen = submit_gen;
 		g_pending_drain_fence_count++;
 	}
 	pthread_mutex_unlock(&g_syncobj_tl_lock);
@@ -322,19 +326,74 @@ static void panthor_pending_drain_fence_clear_filp(struct drm_file *filp)
  * timeline syncobj transfer + immediate DRM_IOCTL_SYNCOBJ_RESET pattern and to
  * binary semaphore resets during WSI present.
  */
+static void panthor_pending_drain_compact_locked(struct dma_fence **to_put, u32 *n_put)
+{
+	u32 out = 0u;
+	for (u32 i = 0; i < g_pending_drain_fence_count; ++i) {
+		struct dma_fence *cur = g_pending_drain_fences[i].fence;
+		if (!cur || dma_fence_is_signaled(cur)) {
+			if (cur && to_put && n_put)
+				to_put[(*n_put)++] = cur;
+			continue;
+		}
+		g_pending_drain_fences[out++] = g_pending_drain_fences[i];
+	}
+	g_pending_drain_fence_count = out;
+}
+
+/*
+ * Returns the number of distinct unsignaled CS-bearing DRM_PANTHOR_GROUP_SUBMIT
+ * generations currently in flight. Used by vulkend's P9.1g single-submit present
+ * piggyback to guarantee no subsequent CS submit in the same frame will render
+ * into the swapchain image after PRESENT_SRC_KHR + present_sem are emitted.
+ */
+__attribute__((visibility("default")))
+uint32_t panthor_emu_pending_csf_submit_count(void)
+{
+	struct dma_fence *to_put[PANTHOR_MAX_PENDING_DRAIN_FENCES];
+	u32 n_put = 0u;
+	u64 gens[PANTHOR_MAX_PENDING_DRAIN_FENCES];
+	u32 n_gens = 0u;
+	pthread_mutex_lock(&g_syncobj_tl_lock);
+	panthor_pending_drain_compact_locked(to_put, &n_put);
+	for (u32 i = 0; i < g_pending_drain_fence_count; ++i) {
+		const u64 g = g_pending_drain_fences[i].submit_gen;
+		bool seen = false;
+		for (u32 j = 0; j < n_gens; ++j) {
+			if (gens[j] == g) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen && n_gens < PANTHOR_MAX_PENDING_DRAIN_FENCES)
+			gens[n_gens++] = g;
+	}
+	pthread_mutex_unlock(&g_syncobj_tl_lock);
+	for (u32 i = 0; i < n_put; ++i)
+		dma_fence_put(to_put[i]);
+	return (uint32_t)n_gens;
+}
+
 __attribute__((visibility("default")))
 int panthor_emu_drain_csf_cpu(uint64_t timeout_ns)
 {
 	const uint64_t t_trace0 = nterp_csf_bridge_trace_now_us ? nterp_csf_bridge_trace_now_us() : 0ULL;
-	struct panthor_pending_drain_fence snap[PANTHOR_MAX_PENDING_DRAIN_FENCES];
+	struct dma_fence *snap[PANTHOR_MAX_PENDING_DRAIN_FENCES];
+	struct dma_fence *to_put[PANTHOR_MAX_PENDING_DRAIN_FENCES];
 	u32 n = 0u;
+	u32 n_put = 0u;
 	pthread_mutex_lock(&g_syncobj_tl_lock);
-	n = g_pending_drain_fence_count;
-	if (n > 0u) {
-		memcpy(snap, g_pending_drain_fences, n * sizeof(snap[0]));
-		g_pending_drain_fence_count = 0u;
+	panthor_pending_drain_compact_locked(to_put, &n_put);
+	for (u32 i = 0; i < g_pending_drain_fence_count; ++i) {
+		struct dma_fence *f = g_pending_drain_fences[i].fence;
+		if (f) {
+			dma_fence_get(f);
+			snap[n++] = f;
+		}
 	}
 	pthread_mutex_unlock(&g_syncobj_tl_lock);
+	for (u32 i = 0; i < n_put; ++i)
+		dma_fence_put(to_put[i]);
 
 	int overall_rc = 0;
 	if (n > 0u) {
@@ -344,7 +403,7 @@ int panthor_emu_drain_csf_cpu(uint64_t timeout_ns)
 		const u64 ns_per_jiffy = 1000000000ULL / (u64)HZ;
 
 		for (u32 i = 0; i < n; ++i) {
-			struct dma_fence *f = snap[i].fence;
+			struct dma_fence *f = snap[i];
 			if (!f || dma_fence_is_signaled(f))
 				continue;
 			const u64 cur_ns = ukshim_ktime_get_ns();
@@ -366,16 +425,15 @@ int panthor_emu_drain_csf_cpu(uint64_t timeout_ns)
 				overall_rc = (int)wrc;
 		}
 
-		for (u32 i = 0; i < n; ++i) {
-			struct dma_fence *f = snap[i].fence;
-			if (!f)
-				continue;
-			if (overall_rc == -ETIME && !dma_fence_is_signaled(f)) {
-				panthor_pending_drain_fence_record(snap[i].filp, f);
-			} else {
-				dma_fence_put(f);
-			}
-		}
+		for (u32 i = 0; i < n; ++i)
+			dma_fence_put(snap[i]);
+
+		n_put = 0u;
+		pthread_mutex_lock(&g_syncobj_tl_lock);
+		panthor_pending_drain_compact_locked(to_put, &n_put);
+		pthread_mutex_unlock(&g_syncobj_tl_lock);
+		for (u32 i = 0; i < n_put; ++i)
+			dma_fence_put(to_put[i]);
 	}
 
 	if (t_trace0 && nterp_csf_bridge_trace_slice) {
@@ -439,6 +497,12 @@ static void panthor_syncobj_tl_record_group_submit(struct drm_file *filp,
 
 	uint64_t host_val = UINT64_MAX;
 	bool queried = true;
+	u64 submit_gen = 0u;
+	if (filp && has_cs_work) {
+		pthread_mutex_lock(&g_syncobj_tl_lock);
+		submit_gen = g_pending_drain_submit_gen_next++;
+		pthread_mutex_unlock(&g_syncobj_tl_lock);
+	}
 	for (uint32_t qi = 0; qi < gs->queue_submits.count; qi++) {
 		const struct drm_panthor_queue_submit *qs =
 			(const struct drm_panthor_queue_submit *)(q_base + (size_t)qi * q_stride);
@@ -462,10 +526,14 @@ static void panthor_syncobj_tl_record_group_submit(struct drm_file *filp,
 			if (has_tl_bridge) {
 				panthor_syncobj_tl_record(op->handle, pt, host_val);
 			}
-			if (filp) {
+			/* P9.1g-3: Only CS-bearing GROUP_SUBMITs (has_cs_work) can execute
+			 * graphics/compute passes in vulkend; skip !has_cs_work wait-only
+			 * submits (e.g. WSI present render_sem barrier submits) so drain_csf_cpu
+			 * never stalls waiting for an extra empty vgpu scheduler round-trip. */
+			if (filp && has_cs_work) {
 				struct dma_fence *drain_f = NULL;
 				if (drm_syncobj_find_fence(filp, op->handle, pt, 0u, &drain_f) == 0 && drain_f) {
-					panthor_pending_drain_fence_record(filp, drain_f);
+					panthor_pending_drain_fence_record(filp, drain_f, submit_gen);
 				}
 			}
 		}

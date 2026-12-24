@@ -76,6 +76,7 @@ void panthor_emu_reset_all(void);
 int panthor_emu_dmabuf_export_sync_file(int dmabuf_fd, uint32_t flags, int *out_sync_fd);
 int panthor_emu_dmabuf_import_sync_file(int dmabuf_fd, uint32_t flags, int sync_fd);
 int panthor_emu_drain_csf_cpu(uint64_t timeout_ns);
+uint32_t panthor_emu_pending_csf_submit_count(void);
 
 int panthor_emu_sync_file_ioctl(int fd, unsigned long request, void *arg);
 

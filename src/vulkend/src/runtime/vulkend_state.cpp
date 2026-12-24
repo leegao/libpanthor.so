@@ -5873,6 +5873,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                  pass->rts[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
                  rt_resident_preserved[i] &&
                  resident_rts[i]->current_layout == rt_att_layout) ||
+                (direct_hp_sc[i] != nullptr &&
+                 pass->rts[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                 rt_resident_preserved[i] &&
+                 direct_hp_gidx[i] < direct_hp_sc[i]->acquired_by_guest.size() &&
+                 direct_hp_sc[i]->acquired_by_guest[direct_hp_gidx[i]].layout == rt_att_layout) ||
                 (transient_rts[i] != nullptr &&
                  transient_rts[i]->current_layout == rt_att_layout &&
                  (pass->rts[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||

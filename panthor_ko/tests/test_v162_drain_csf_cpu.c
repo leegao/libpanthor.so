@@ -506,6 +506,109 @@ int main(void)
     destroy_syncobj(fd, sig_staging_tl);
     destroy_syncobj(fd, sig_render_sem);
 
+    /* P9.1g-3 regression (v166): panthor_emu_pending_csf_submit_count() tracks
+     * distinct unsignaled CS-bearing GROUP_SUBMIT generations and ignores
+     * !has_cs_work wait-only submits (e.g. WSI present render_sem barrier). */
+    CHECK(panthor_emu_pending_csf_submit_count() == 0u);
+    set_gate(0);
+    uint32_t sig_g1_q0 = create_syncobj(fd, 0u);
+    uint32_t sig_g1_q1 = create_syncobj(fd, 0u);
+    uint32_t sig_g2 = create_syncobj(fd, 0u);
+    uint32_t sig_wsi_only = create_syncobj(fd, 0u);
+
+    struct drm_panthor_sync_op g1_ops[2];
+    memset(g1_ops, 0, sizeof(g1_ops));
+    g1_ops[0].flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    g1_ops[0].handle = sig_g1_q0;
+    g1_ops[1].flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    g1_ops[1].handle = sig_g1_q1;
+
+    struct drm_panthor_queue_submit qs_g1[2];
+    memset(qs_g1, 0, sizeof(qs_g1));
+    qs_g1[0].queue_index = 0u;
+    qs_g1[0].stream_size = 5u * sizeof(uint64_t);
+    qs_g1[0].stream_addr = slow_cs_va;
+    qs_g1[0].latest_flush = 1u;
+    qs_g1[0].syncs.array = (uintptr_t)&g1_ops[0];
+    qs_g1[0].syncs.count = 1u;
+    qs_g1[0].syncs.stride = sizeof(g1_ops[0]);
+    qs_g1[1].queue_index = 1u;
+    qs_g1[1].stream_size = 5u * sizeof(uint64_t);
+    qs_g1[1].stream_addr = slow_cs_va;
+    qs_g1[1].latest_flush = 1u;
+    qs_g1[1].syncs.array = (uintptr_t)&g1_ops[1];
+    qs_g1[1].syncs.count = 1u;
+    qs_g1[1].syncs.stride = sizeof(g1_ops[1]);
+
+    struct drm_panthor_group_submit gs_g1;
+    memset(&gs_g1, 0, sizeof(gs_g1));
+    gs_g1.group_handle = gc.group_handle;
+    gs_g1.queue_submits.array = (uintptr_t)qs_g1;
+    gs_g1.queue_submits.count = 2u;
+    gs_g1.queue_submits.stride = sizeof(qs_g1[0]);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gs_g1) == 0);
+    /* 2 queues in 1 GROUP_SUBMIT => 1 distinct CS submit generation. */
+    CHECK(panthor_emu_pending_csf_submit_count() == 1u);
+
+    /* Wait-only !has_cs_work submit (WSI render_sem barrier) must NOT add a CS generation. */
+    struct drm_panthor_sync_op wsi_ops[2];
+    memset(wsi_ops, 0, sizeof(wsi_ops));
+    wsi_ops[0].flags = DRM_PANTHOR_SYNC_OP_WAIT | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    wsi_ops[0].handle = sig_g1_q0;
+    wsi_ops[1].flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    wsi_ops[1].handle = sig_wsi_only;
+
+    struct drm_panthor_queue_submit qs_wsi;
+    memset(&qs_wsi, 0, sizeof(qs_wsi));
+    qs_wsi.queue_index = 0u;
+    qs_wsi.stream_size = 0u;
+    qs_wsi.stream_addr = 0u;
+    qs_wsi.latest_flush = 1u;
+    qs_wsi.syncs.array = (uintptr_t)wsi_ops;
+    qs_wsi.syncs.count = 2u;
+    qs_wsi.syncs.stride = sizeof(wsi_ops[0]);
+
+    struct drm_panthor_group_submit gs_wsi;
+    memset(&gs_wsi, 0, sizeof(gs_wsi));
+    gs_wsi.group_handle = gc.group_handle;
+    gs_wsi.queue_submits.array = (uintptr_t)&qs_wsi;
+    gs_wsi.queue_submits.count = 1u;
+    gs_wsi.queue_submits.stride = sizeof(qs_wsi);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gs_wsi) == 0);
+    CHECK(panthor_emu_pending_csf_submit_count() == 1u);
+
+    /* 2nd CS-bearing GROUP_SUBMIT increments distinct pending CS count to 2. */
+    struct drm_panthor_sync_op g2_op;
+    memset(&g2_op, 0, sizeof(g2_op));
+    g2_op.flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    g2_op.handle = sig_g2;
+    struct drm_panthor_queue_submit qs_g2;
+    memset(&qs_g2, 0, sizeof(qs_g2));
+    qs_g2.queue_index = 0u;
+    qs_g2.stream_size = 5u * sizeof(uint64_t);
+    qs_g2.stream_addr = slow_cs_va;
+    qs_g2.latest_flush = 1u;
+    qs_g2.syncs.array = (uintptr_t)&g2_op;
+    qs_g2.syncs.count = 1u;
+    qs_g2.syncs.stride = sizeof(g2_op);
+    struct drm_panthor_group_submit gs_g2;
+    memset(&gs_g2, 0, sizeof(gs_g2));
+    gs_g2.group_handle = gc.group_handle;
+    gs_g2.queue_submits.array = (uintptr_t)&qs_g2;
+    gs_g2.queue_submits.count = 1u;
+    gs_g2.queue_submits.stride = sizeof(qs_g2);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gs_g2) == 0);
+    CHECK(panthor_emu_pending_csf_submit_count() == 2u);
+
+    set_gate(1);
+    CHECK(panthor_emu_drain_csf_cpu(2000000000ULL) == 0);
+    CHECK(panthor_emu_pending_csf_submit_count() == 0u);
+
+    destroy_syncobj(fd, sig_g1_q0);
+    destroy_syncobj(fd, sig_g1_q1);
+    destroy_syncobj(fd, sig_g2);
+    destroy_syncobj(fd, sig_wsi_only);
+
     /* Syncobj destroy pruning: destroying recorded handles must not cause -ENOENT. */
     destroy_syncobj(fd, sig_slow);
     destroy_syncobj(fd, sig_q0);

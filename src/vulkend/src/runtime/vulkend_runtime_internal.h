@@ -1150,6 +1150,7 @@ class VulkanRuntime {
     friend struct VulkendV160TestAccess;
     friend struct VulkendV161TestAccess;
     friend struct VulkendV164TestAccess;
+    friend struct VulkendV166TestAccess;
 public:
     bool init(const vulkend_config_t *cfg, struct vulkend_mem *mem);
     void destroy();
@@ -1208,6 +1209,7 @@ public:
     int host_present_register_image(uint64_t swapchain_handle, uint32_t img_idx, uint64_t guest_va,
                                     uint32_t width, uint32_t height, uint32_t vk_format);
     int host_present_acquire(uint64_t swapchain_handle, uint64_t timeout_ns, uint32_t *out_host_idx);
+    void host_present_arm(uint64_t swapchain_handle, uint32_t guest_img_idx);
     int host_present_submit(uint64_t swapchain_handle, uint32_t guest_img_idx);
     void host_present_destroy(uint64_t swapchain_handle);
     void flush_trace_and_profile_on_exit();
@@ -1872,6 +1874,7 @@ private:
     mutable std::atomic<uint64_t> prof_wsi_host_present_hits_{0u};
     mutable std::atomic<uint64_t> prof_wsi_host_present_copies_{0u};
     mutable std::atomic<uint64_t> prof_wsi_host_present_direct_hits_{0u};
+    mutable std::atomic<uint64_t> prof_wsi_host_present_piggyback_hits_{0u};
     mutable std::atomic<uint64_t> prof_hp_direct_miss_fmt_{0u};
     mutable std::atomic<uint64_t> prof_hp_direct_miss_extent_{0u};
     mutable std::atomic<uint64_t> prof_hp_direct_miss_not_acq_{0u};
@@ -1937,6 +1940,8 @@ private:
             uint32_t sync_slot = 0;
             bool acq_sem_pending = false;
             bool direct_rendered = false;
+            bool present_armed = false;
+            bool present_prepared = false;
             VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         };
         AcquiredSlot last_acquired{};
@@ -1955,6 +1960,10 @@ private:
                                            VkAttachmentLoadOp load_op,
                                            VkImage *out_img, VkImageView *out_view,
                                            HostSwapchain **out_sc, uint32_t *out_guest_idx);
+    bool try_piggyback_host_present_locked(VkCommandBuffer cmd,
+                                           HostSwapchain **out_sc,
+                                           uint32_t *out_guest_idx);
+    void rollback_piggyback_host_present_locked(HostSwapchain *sc, uint32_t guest_idx);
     void destroy_host_swapchains_locked();
     std::condition_variable host_present_cv_;
     bool has_ext_surface_ = false;
