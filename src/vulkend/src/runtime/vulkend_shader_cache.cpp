@@ -673,20 +673,49 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
         const bool disk_hit = prelift_hit || loaded_from_disk;
         if (!disk_hit) for (const auto &prov : providers_) {
             if (!prov.ops.translate_to_spirv) continue;
+            struct DefaultDiagCtx {
+                const char *prov_name;
+                uint32_t stage;
+                uint64_t code_hash;
+            };
+            DefaultDiagCtx diag_ctx{
+                prov.ops.name ? prov.ops.name : "?",
+                static_cast<unsigned>(req->stage),
+                req->code_hash,
+            };
+            auto default_diag_emit = [](void *ud, vulkend_diag_severity_t sev,
+                                        uint32_t pc_offset_bytes, const char *message) {
+                if (!message || !message[0]) return;
+                if (sev == VULKEND_DIAG_INFO) {
+                    const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG");
+                    if (!dbg_e || std::atoi(dbg_e) <= 0) return;
+                }
+                const char *sev_str = (sev == VULKEND_DIAG_ERROR) ? "ERROR"
+                                    : (sev == VULKEND_DIAG_WARNING) ? "WARN"
+                                    : "INFO";
+                const auto *ctx = static_cast<const DefaultDiagCtx *>(ud);
+                std::fprintf(stderr, "[vulkend:shader:%s] prov=%s stage=%u hash=0x%016llx pc=0x%x: %s\n",
+                             sev_str, ctx->prov_name, ctx->stage,
+                             static_cast<unsigned long long>(ctx->code_hash),
+                             pc_offset_bytes, message);
+            };
+            const vulkend_diagnostics_sink_t default_sink{default_diag_emit, &diag_ctx};
+            vulkend_shader_request_t eff_req = *req;
+            if (!eff_req.diag_sink) {
+                eff_req.diag_sink = &default_sink;
+            }
             vulkend_spirv_output_t tmp{};
-            int rc = prov.ops.translate_to_spirv(prov.ctx, req, &tmp);
+            int rc = prov.ops.translate_to_spirv(prov.ctx, &eff_req, &tmp);
             if (tmp.illegal_encoding || tmp.status == VULKEND_TRANSLATE_ERR_ILLEGAL_ENC) {
                 if (out_illegal_encoding) *out_illegal_encoding = true;
-                if (const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG")) {
-                if (std::atoi(dbg_e) > 0) {
-                    std::fprintf(stderr, "[vulkend:cache] TRANSLATE_FAIL prov=%s stage=%u rc=%d status=%d unsupported_op=0x%x fault_pc=0x%x\n",
-                                 prov.ops.name ? prov.ops.name : "?",
-                                 static_cast<unsigned>(req->stage), rc,
-                                 static_cast<int>(tmp.status),
-                                 tmp.unsupported_opcode, tmp.fault_pc_offset);
-                }
-            }
-            if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
+                std::fprintf(stderr, "[vulkend:cache] TRANSLATE_FAIL prov=%s stage=%u hash=0x%016llx rc=%d status=%d unsupported_op=0x%x fault_pc=0x%x\n",
+                             prov.ops.name ? prov.ops.name : "?",
+                             static_cast<unsigned>(req->stage),
+                             static_cast<unsigned long long>(req->code_hash),
+                             rc,
+                             static_cast<int>(tmp.status),
+                             tmp.unsupported_opcode, tmp.fault_pc_offset);
+                if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
                 if (neg_cache_.size() >= 2048u) neg_cache_.clear();
                 neg_cache_[neg_key] = true;
                 return false;
@@ -711,13 +740,13 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
                 }
                 break;
             }
-            if (const char *dbg_e = std::getenv("PANTHOR_EXEC_DEBUG"); dbg_e && std::atoi(dbg_e) > 0) {
-                std::fprintf(stderr, "[vulkend:cache] TRANSLATE_FAIL prov=%s stage=%u rc=%d status=%d unsupported_op=0x%x fault_pc=0x%x\n",
-                             prov.ops.name ? prov.ops.name : "?",
-                             static_cast<unsigned>(req->stage), rc,
-                             static_cast<int>(tmp.status),
-                             tmp.unsupported_opcode, tmp.fault_pc_offset);
-            }
+            std::fprintf(stderr, "[vulkend:cache] TRANSLATE_FAIL prov=%s stage=%u hash=0x%016llx rc=%d status=%d unsupported_op=0x%x fault_pc=0x%x\n",
+                         prov.ops.name ? prov.ops.name : "?",
+                         static_cast<unsigned>(req->stage),
+                         static_cast<unsigned long long>(req->code_hash),
+                         rc,
+                         static_cast<int>(tmp.status),
+                         tmp.unsupported_opcode, tmp.fault_pc_offset);
             if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
         }
         /* Fallback to base code_hash override if no provider handled secondary_code */

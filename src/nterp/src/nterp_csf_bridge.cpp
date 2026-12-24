@@ -429,9 +429,8 @@ static size_t scan_shader_bytes(struct vulkend_mem *mem, uint32_t as_nr, uint64_
     if (!mem || shader_va == 0 || (shader_va & 7ULL) != 0) {
         return 0;
     }
-    constexpr size_t kMaxInsns = 2048u;
     size_t max_reachable = 1u;
-    for (size_t i = 0; i < kMaxInsns; ++i) {
+    for (size_t i = 0; ; ++i) {
         uint64_t raw = 0;
         vulkend_mem_status_t st = vulkend_mem_read(mem, as_nr, shader_va + i * 8ULL,
                                                    &raw, 8u, VULKEND_ACCESS_READ);
@@ -449,8 +448,8 @@ static size_t scan_shader_bytes(struct vulkend_mem *mem, uint32_t as_nr, uint64_
             int32_t off = static_cast<int32_t>((raw >> 8) & 0x07FFFFFFu);
             if (off & 0x04000000) off |= ~0x07FFFFFF;
             int64_t target = static_cast<int64_t>(i) + 1LL + static_cast<int64_t>(off);
-            if (target >= 0 && (target + 1LL) > static_cast<int64_t>(max_reachable) && (target + 1LL) <= static_cast<int64_t>(kMaxInsns)) {
-                max_reachable = static_cast<size_t>(target + 1LL);
+            if (target >= 0 && static_cast<size_t>(target) + 1u > max_reachable) {
+                max_reachable = static_cast<size_t>(target) + 1u;
             }
         }
 

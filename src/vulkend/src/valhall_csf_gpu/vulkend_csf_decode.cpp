@@ -64,12 +64,12 @@ bool scan_valhall_shader_binary(struct vulkend_mem *mem,
         return false;
     }
 
-    size_t cap = max_scan_bytes ? max_scan_bytes : (64u * 1024u);
-    size_t max_insns = cap / 8u;
+    /* max_scan_bytes == 0 means unlimited: scan until unmapped memory or FLOW_END past all forward branches. */
+    const size_t max_insns = max_scan_bytes ? (max_scan_bytes / 8u) : 0u;
     size_t max_target_idx = 0;
     bool seen_end = false;
 
-    for (size_t idx = 0; idx < max_insns; ++idx) {
+    for (size_t idx = 0; !max_insns || idx < max_insns; ++idx) {
         uint64_t insn = 0;
         uint64_t pc = binary_va + idx * 8ULL;
         vulkend_mem_status_t st =
@@ -96,7 +96,7 @@ bool scan_valhall_shader_binary(struct vulkend_mem *mem,
             }
             if (rel_words > 0) {
                 size_t target = idx + static_cast<size_t>(rel_words) + 1u;
-                if (target < max_insns && target > max_target_idx) {
+                if ((!max_insns || target < max_insns) && target > max_target_idx) {
                     max_target_idx = target;
                 }
             } else if (rel_words < 0 && (insn & 0xFFu) == 0xC0u) {
@@ -110,7 +110,13 @@ bool scan_valhall_shader_binary(struct vulkend_mem *mem,
         }
     }
 
-    /* Reached cap cleanly; caller still gets valid LPAE-checked code bytes. */
+    if (max_insns) {
+        std::fprintf(stderr,
+                     "[vulkend:csf_decode] WARN: shader at 0x%llx truncated at %zu bytes (max_target_pc=0x%zx)\n",
+                     static_cast<unsigned long long>(binary_va),
+                     out_code->size(),
+                     max_target_idx * 8u);
+    }
     return !out_code->empty();
 }
 
@@ -213,7 +219,7 @@ bool decode_compute_job(struct vulkend_mem *mem,
     }
 
     if (!scan_valhall_shader_binary(mem, gpu_arch, as_nr, out_job->spd.binary_va,
-                                    64u * 1024u, &out_job->spd.code, fault_cb, fault_user)) {
+                                    0u, &out_job->spd.code, fault_cb, fault_user)) {
         return dbg_fail("scan_binary", out_job->spd.binary_va);
     }
     out_job->spd.code_hash = vulkend_hash_code(out_job->spd.code.data(), out_job->spd.code.size());
@@ -296,7 +302,7 @@ bool decode_compute_job(struct vulkend_mem *mem,
                 break;
             }
             if (!scan_valhall_shader_binary(mem, gpu_arch, as_nr, out_job->pilot_spd.binary_va,
-                                            16u * 1024u, &out_job->pilot_spd.code, fault_cb, fault_user)) {
+                                            0u, &out_job->pilot_spd.code, fault_cb, fault_user)) {
                 return false;
             }
             out_job->pilot_spd.code_hash =
@@ -335,7 +341,7 @@ static bool decode_stage_spd(struct vulkend_mem *mem,
     default: fill_spd_fields(vulkend::csf::v12::ShaderProgram::unpack(words), spd_va, out_spd); break;
     }
     if (!scan_valhall_shader_binary(mem, gpu_arch, as_nr, out_spd->binary_va,
-                                    64u * 1024u, &out_spd->code, fault_cb, fault_user)) {
+                                    0u, &out_spd->code, fault_cb, fault_user)) {
         return false;
     }
     out_spd->code_hash = vulkend_hash_code(out_spd->code.data(), out_spd->code.size());

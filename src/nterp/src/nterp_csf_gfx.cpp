@@ -157,21 +157,19 @@ static size_t scan_gfx_shader(struct vulkend_mem *mem, uint32_t as_nr, uint64_t 
 
     /* P9.3 (v159): Chunked 64-byte (8-instruction) reads on cache miss with 8-byte
      * fallback at page/BO boundaries to cut vulkend_mem_read + csf_lookup_page calls up to 8x. */
-    constexpr size_t kMaxInsns = 2048u;
     constexpr size_t kChunkInsns = 8u;
     uint64_t chunk[kChunkInsns] = {};
     size_t chunk_valid = 0u;
     size_t max_reachable = 1u;
-    for (size_t i = 0; i < kMaxInsns; ++i) {
+    for (size_t i = 0; ; ++i) {
         uint64_t raw = first_word;
         if (i > 0u) {
             const size_t in_chunk = i & (kChunkInsns - 1u);
             if (in_chunk == 0u || in_chunk >= chunk_valid) {
-                const size_t rem = std::min(kChunkInsns, kMaxInsns - i);
-                if (in_chunk == 0u && rem > 1u &&
-                    vulkend_mem_read(mem, as_nr, shader_va + i * 8ULL, chunk, rem * 8u,
+                if (in_chunk == 0u &&
+                    vulkend_mem_read(mem, as_nr, shader_va + i * 8ULL, chunk, kChunkInsns * 8u,
                                      VULKEND_ACCESS_READ).ok) {
-                    chunk_valid = rem;
+                    chunk_valid = kChunkInsns;
                     raw = chunk[0];
                 } else {
                     chunk_valid = 0u;
@@ -206,9 +204,8 @@ static size_t scan_gfx_shader(struct vulkend_mem *mem, uint32_t as_nr, uint64_t 
             int32_t off = static_cast<int32_t>((raw >> 8) & 0x07FFFFFFu);
             if (off & 0x04000000) off |= ~0x07FFFFFF;
             int64_t target = static_cast<int64_t>(i) + 1LL + static_cast<int64_t>(off);
-            if (target >= 0 && (target + 1LL) > static_cast<int64_t>(max_reachable) &&
-                (target + 1LL) <= static_cast<int64_t>(kMaxInsns)) {
-                max_reachable = static_cast<size_t>(target + 1LL);
+            if (target >= 0 && static_cast<size_t>(target) + 1u > max_reachable) {
+                max_reachable = static_cast<size_t>(target) + 1u;
             }
         }
         uint32_t flow = static_cast<uint32_t>((raw >> 59) & 0x0Fu);
