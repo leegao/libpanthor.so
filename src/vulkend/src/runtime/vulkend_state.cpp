@@ -5275,9 +5275,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
             size_t span = 0;
             constexpr size_t kMaxFragFauSpan = 64u * 1024u;
+            constexpr uint64_t kUserVaHi = 0x800000000000ULL;
             while (span < kMaxFragFauSpan) {
+                const uint64_t cur_va = base_page + span;
+                if (base_page < kUserVaHi && cur_va >= kUserVaHi) {
+                    break;
+                }
                 vulkend_page_info_t pchk{};
-                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page + span, &pchk) ||
+                if (!vulkend_mem_probe_page(mem_, pass->as_nr, cur_va, &pchk) ||
                     (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
                     break;
                 }
@@ -5293,7 +5298,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 }
             }
             if (already_staged) continue;
-            const bool f_writable = (fpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u;
+            const bool f_writable = gfx_has_bda_store && ((fpi.perm_flags & VULKEND_ACCESS_WRITE) != 0u);
             if (!f_writable) {
                 (void)stage_bda_pages_ro(pass->as_nr, base_page, span, stats);
                 continue;
