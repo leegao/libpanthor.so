@@ -2993,10 +2993,20 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             VkImageView hp_view = VK_NULL_HANDLE;
             HostSwapchain *hp_sc = nullptr;
             uint32_t hp_gidx = 0u;
+            /* On Valhall CSF, VK_ATTACHMENT_LOAD_OP_DONT_CARE sets clean_write=0 with no
+             * Pre Frame preload shader (has_pre_frame_shader=false). For a freshly acquired
+             * host swapchain image (full area), map that to LOAD_OP_DONT_CARE so DXVK's
+             * fullscreen swapchain blit can direct-render instead of hitting hp_miss_load. */
+            const VkAttachmentLoadOp direct_hp_load_op =
+                !direct_hp_full_area
+                    ? VK_ATTACHMENT_LOAD_OP_LOAD
+                    : ((pass->rts[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                        !pass->has_pre_frame_shader)
+                           ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                           : pass->rts[i].load_op);
             if (try_acquire_direct_host_rt_locked(
                     pass->rts[i].guest_va, vk_rt_fmts[i], pass->width, pass->height,
-                    direct_hp_full_area ? pass->rts[i].load_op : VK_ATTACHMENT_LOAD_OP_LOAD,
-                    &hp_img, &hp_view, &hp_sc, &hp_gidx)) {
+                    direct_hp_load_op, &hp_img, &hp_view, &hp_sc, &hp_gidx)) {
                 direct_hp_sc[i] = hp_sc;
                 direct_hp_gidx[i] = hp_gidx;
                 rt_images[i].image = hp_img;
@@ -6515,7 +6525,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 color_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
                 continue;
             }
-            color_atts[i].loadOp = pass->rts[i].load_op;
+            color_atts[i].loadOp =
+                (direct_hp_sc[i] != nullptr && !rt_resident_preserved[i] &&
+                 pass->rts[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+                    ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                    : pass->rts[i].load_op;
             color_atts[i].storeOp = pass->rts[i].store_op;
             std::memcpy(color_atts[i].clearValue.color.float32, pass->rts[i].clear_color, 16u);
             if (is_msaa) {

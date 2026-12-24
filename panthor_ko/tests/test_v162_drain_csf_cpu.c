@@ -342,6 +342,106 @@ int main(void)
     CHECK(rc_rst == 0);
     CHECK(rst_ms >= 20ULL);
 
+    /* P9.4b regression (v164): Pure signal-only GROUP_SUBMIT (stream_size == 0 and
+     * zero wait syncops, e.g., WSI acquire semaphore signaling) must NOT pollute
+     * g_pending_drain_syncs[] or block behind an unrelated slow queue; meanwhile a
+     * stream_size == 0 submit that DOES wait on a slow job's signal syncobj MUST
+     * still be tracked by drain_csf_cpu. */
+    set_gate(0);
+    uint32_t sig_pure = create_syncobj(fd, 0u);
+    uint32_t sig_slow2 = create_syncobj(fd, 0u);
+    uint32_t sig_dep = create_syncobj(fd, 0u);
+
+    struct drm_panthor_sync_op pure_op;
+    memset(&pure_op, 0, sizeof(pure_op));
+    pure_op.flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    pure_op.handle = sig_pure;
+
+    struct drm_panthor_queue_submit qs_pure;
+    memset(&qs_pure, 0, sizeof(qs_pure));
+    qs_pure.queue_index = 1u;
+    qs_pure.stream_size = 0u;
+    qs_pure.stream_addr = 0ULL;
+    qs_pure.latest_flush = 1u;
+    qs_pure.syncs.array = (uintptr_t)&pure_op;
+    qs_pure.syncs.count = 1u;
+    qs_pure.syncs.stride = sizeof(pure_op);
+
+    struct drm_panthor_group_submit gs_pure;
+    memset(&gs_pure, 0, sizeof(gs_pure));
+    gs_pure.group_handle = gc.group_handle;
+    gs_pure.queue_submits.array = (uintptr_t)&qs_pure;
+    gs_pure.queue_submits.count = 1u;
+    gs_pure.queue_submits.stride = sizeof(qs_pure);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gs_pure) == 0);
+
+    /* Pure signal-only submit must not add to pending drain set. */
+    t0 = now_mono_ns();
+    CHECK(panthor_emu_drain_csf_cpu(50000000ULL) == 0);
+    CHECK((now_mono_ns() - t0) < 20000000ULL);
+
+    /* Now submit a slow job on queue 0 + a wait+signal sync-only submit on queue 1. */
+    struct drm_panthor_sync_op s2_op;
+    memset(&s2_op, 0, sizeof(s2_op));
+    s2_op.flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    s2_op.handle = sig_slow2;
+
+    struct drm_panthor_queue_submit qs_s2;
+    memset(&qs_s2, 0, sizeof(qs_s2));
+    qs_s2.queue_index = 0u;
+    qs_s2.stream_size = 5u * sizeof(uint64_t);
+    qs_s2.stream_addr = slow_cs_va;
+    qs_s2.latest_flush = 1u;
+    qs_s2.syncs.array = (uintptr_t)&s2_op;
+    qs_s2.syncs.count = 1u;
+    qs_s2.syncs.stride = sizeof(s2_op);
+
+    struct drm_panthor_group_submit gs_s2;
+    memset(&gs_s2, 0, sizeof(gs_s2));
+    gs_s2.group_handle = gc.group_handle;
+    gs_s2.queue_submits.array = (uintptr_t)&qs_s2;
+    gs_s2.queue_submits.count = 1u;
+    gs_s2.queue_submits.stride = sizeof(qs_s2);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gs_s2) == 0);
+
+    struct drm_panthor_sync_op dep_ops[2];
+    memset(dep_ops, 0, sizeof(dep_ops));
+    dep_ops[0].flags = DRM_PANTHOR_SYNC_OP_WAIT | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    dep_ops[0].handle = sig_slow2;
+    dep_ops[1].flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    dep_ops[1].handle = sig_dep;
+
+    struct drm_panthor_queue_submit qs_dep;
+    memset(&qs_dep, 0, sizeof(qs_dep));
+    qs_dep.queue_index = 1u;
+    qs_dep.stream_size = 0u;
+    qs_dep.stream_addr = 0ULL;
+    qs_dep.latest_flush = 1u;
+    qs_dep.syncs.array = (uintptr_t)dep_ops;
+    qs_dep.syncs.count = 2u;
+    qs_dep.syncs.stride = sizeof(dep_ops[0]);
+
+    struct drm_panthor_group_submit gs_dep;
+    memset(&gs_dep, 0, sizeof(gs_dep));
+    gs_dep.group_handle = gc.group_handle;
+    gs_dep.queue_submits.array = (uintptr_t)&qs_dep;
+    gs_dep.queue_submits.count = 1u;
+    gs_dep.queue_submits.stride = sizeof(qs_dep);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gs_dep) == 0);
+
+    pthread_t th_dep;
+    CHECK(pthread_create(&th_dep, NULL, delayed_open_gate_thread, (void *)(uintptr_t)30u) == 0);
+    t0 = now_mono_ns();
+    int rc_dep = panthor_emu_drain_csf_cpu(2000000000ULL);
+    uint64_t dep_ms = (now_mono_ns() - t0) / 1000000ULL;
+    pthread_join(th_dep, NULL);
+    CHECK(rc_dep == 0);
+    CHECK(dep_ms >= 20ULL);
+
+    destroy_syncobj(fd, sig_pure);
+    destroy_syncobj(fd, sig_slow2);
+    destroy_syncobj(fd, sig_dep);
+
     /* Syncobj destroy pruning: destroying recorded handles must not cause -ENOENT. */
     destroy_syncobj(fd, sig_slow);
     destroy_syncobj(fd, sig_q0);

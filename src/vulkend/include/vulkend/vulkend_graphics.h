@@ -281,6 +281,7 @@ typedef struct vulkend_graphics_pass {
     bool vs_use_bda_tex;              /* Route vertex LD_ATTR/LEA_ATTR through BDA tex_dir attribute entries */
     uint64_t vs_code_va;               /* Guest VA of position VS binary (for ADR PC-relative constant tables) */
     uint64_t vs_vary_code_va;          /* Guest VA of varying VS binary (for ADR PC-relative constant tables) */
+    bool has_pre_frame_shader;         /* True when FBD Pre Frame 0/1 preload DCD is active (real LOAD_OP_LOAD) */
 } vulkend_graphics_pass_t;
 
 struct vulkend_device;

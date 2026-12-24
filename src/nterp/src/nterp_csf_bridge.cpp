@@ -1978,8 +1978,25 @@ int nterp_csf_bridge_host_present_acquire(uint64_t swapchain_handle, uint64_t ti
     return g_vulkend_router.host_present_acquire(swapchain_handle, timeout_ns, out_host_idx);
 }
 
+extern "C" int panthor_emu_drain_csf_cpu(uint64_t timeout_ns) __attribute__((weak));
+
+static bool host_present_drain_csf_enabled(void) {
+    static const bool enabled = []() {
+        const char *e = std::getenv("VULKEND_HOST_PRESENT_DRAIN_CSF");
+        return !e || e[0] == '\0' || std::strcmp(e, "0") != 0;
+    }();
+    return enabled;
+}
+
 __attribute__((visibility("default")))
 int nterp_csf_bridge_host_present_submit(uint64_t swapchain_handle, uint32_t guest_img_idx) {
+    /* Drain CPU-side CSF execution for preceding render submits (without waiting on
+     * the host GPU timeline) so Frame N's graphics pass binds the acquired swapchain
+     * image before host_present_submit() consumes the slot. Living inside
+     * libpanthor_emu.so guarantees the drain runs even if the WSI layer .so is not rebuilt. */
+    if (panthor_emu_drain_csf_cpu && host_present_drain_csf_enabled()) {
+        (void)panthor_emu_drain_csf_cpu(2000000000ULL);
+    }
     return g_vulkend_router.host_present_submit(swapchain_handle, guest_img_idx);
 }
 

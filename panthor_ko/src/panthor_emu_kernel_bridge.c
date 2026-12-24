@@ -441,6 +441,35 @@ static void panthor_syncobj_tl_record_group_submit(struct drm_file *filp,
 	 * Eagerly calling reserve_pending_timeline() here raced with async csf_emu, returning
 	 * Frame N-1's already-signaled timeline value (causing premature present & flickering).
 	 * Deferring to UINT64_MAX also preserves P8.3 VULKEND_LAZY_FLUSH batch coalescing. */
+	/* Skip timeline and pending-drain tracking on pure signal-only synchronization
+	 * submits (zero CSF instructions across all queues and zero wait syncops, e.g.,
+	 * WSI acquire semaphore/fence signaling) so waiting on them never triggers a
+	 * spurious vulkend batch flush or pollutes g_pending_drain_syncs[]. */
+	bool has_cs_work = false;
+	bool has_wait_sync = false;
+	for (uint32_t qi = 0; qi < gs->queue_submits.count && (!has_cs_work || !has_wait_sync); qi++) {
+		const struct drm_panthor_queue_submit *qs =
+			(const struct drm_panthor_queue_submit *)(q_base + (size_t)qi * q_stride);
+		if (qs->stream_size > 0u)
+			has_cs_work = true;
+		if (qs->syncs.count == 0 || !qs->syncs.array || has_wait_sync)
+			continue;
+		size_t s_stride = qs->syncs.stride
+			? (size_t)qs->syncs.stride
+			: sizeof(struct drm_panthor_sync_op);
+		const uint8_t *s_base = (const uint8_t *)(uintptr_t)qs->syncs.array;
+		for (uint32_t si = 0; si < qs->syncs.count; si++) {
+			const struct drm_panthor_sync_op *op =
+				(const struct drm_panthor_sync_op *)(s_base + (size_t)si * s_stride);
+			if ((op->flags & (uint32_t)DRM_PANTHOR_SYNC_OP_SIGNAL) == 0 && op->handle != 0) {
+				has_wait_sync = true;
+				break;
+			}
+		}
+	}
+	if (!has_cs_work && !has_wait_sync)
+		return;
+
 	uint64_t host_val = UINT64_MAX;
 	bool queried = true;
 	for (uint32_t qi = 0; qi < gs->queue_submits.count; qi++) {

@@ -4002,6 +4002,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
 
         vulkend_graphics_pass_t &p = out->passes[i];
         p.as_nr = as_nr;
+        p.has_pre_frame_shader = (frame_dcds_va != 0 && (pre0_mode != 0u || pre1_mode != 0u));
         p.fbd_va = base_va;
         p.width = width;
         p.height = height;

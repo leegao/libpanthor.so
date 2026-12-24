@@ -85,7 +85,6 @@ typedef int (*pfn_hp_acquire_t)(uint64_t swapchain_handle, uint64_t timeout_ns,
 typedef int (*pfn_hp_submit_t)(uint64_t swapchain_handle, uint32_t guest_img_idx);
 typedef void (*pfn_hp_destroy_t)(uint64_t swapchain_handle);
 typedef uint64_t (*pfn_get_last_vm_bind_va_t)(void);
-typedef int (*pfn_drain_csf_cpu_t)(uint64_t timeout_ns);
 
 #define HP_SURFACE_NONE    0u
 #define HP_SURFACE_XCB     1u
@@ -172,7 +171,6 @@ static pfn_hp_acquire_t g_hp_acquire_fn = NULL;
 static pfn_hp_submit_t g_hp_submit_fn = NULL;
 static pfn_hp_destroy_t g_hp_destroy_fn = NULL;
 static pfn_get_last_vm_bind_va_t g_get_last_vm_bind_va_fn = NULL;
-static pfn_drain_csf_cpu_t g_drain_csf_cpu_fn = NULL;
 
 static void *dispatch_key(const void *obj) {
     return *(void *const *)obj;
@@ -181,11 +179,6 @@ static void *dispatch_key(const void *obj) {
 static bool host_present_env_enabled(void) {
     const char *e = getenv("VULKEND_WSI_HOST_PRESENT");
     return e && e[0] != '\0' && strcmp(e, "0") != 0;
-}
-
-static bool host_present_drain_csf_enabled(void) {
-    const char *e = getenv("VULKEND_HOST_PRESENT_DRAIN_CSF");
-    return !e || e[0] == '\0' || strcmp(e, "0") != 0;
 }
 
 static bool stats_enabled(void) {
@@ -222,8 +215,6 @@ static void probe_bridge_symbols_locked(void) {
         RTLD_DEFAULT, "nterp_csf_bridge_host_present_destroy");
     g_get_last_vm_bind_va_fn = (pfn_get_last_vm_bind_va_t)dlsym(
         RTLD_DEFAULT, "panthor_emu_get_last_vm_bind_va");
-    g_drain_csf_cpu_fn = (pfn_drain_csf_cpu_t)dlsym(
-        RTLD_DEFAULT, "panthor_emu_drain_csf_cpu");
 }
 
 static bool has_host_present_bridge_locked(void) {
@@ -992,12 +983,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL hp_QueuePresentKHR(
             si.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
             si.pWaitDstStageMask = stages;
             (void)qsub(queue, 1u, &si, VK_NULL_HANDLE);
-        }
-        /* Drain CPU-side CSF execution for the preceding render submit (without waiting
-         * on the host GPU timeline) so Frame N's graphics pass is recorded directly into
-         * the acquired host swapchain image before host_present_submit() consumes the slot. */
-        if (g_drain_csf_cpu_fn && host_present_drain_csf_enabled()) {
-            (void)g_drain_csf_cpu_fn(2000000000ULL);
         }
         VkResult overall = VK_SUCCESS;
         for (uint32_t i = 0; i < sc_cnt; ++i) {

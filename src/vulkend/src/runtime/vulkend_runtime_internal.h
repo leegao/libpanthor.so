@@ -1149,6 +1149,7 @@ class VulkanRuntime {
     friend struct VulkendV142TestAccess;
     friend struct VulkendV160TestAccess;
     friend struct VulkendV161TestAccess;
+    friend struct VulkendV164TestAccess;
 public:
     bool init(const vulkend_config_t *cfg, struct vulkend_mem *mem);
     void destroy();
