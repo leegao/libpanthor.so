@@ -1620,6 +1620,7 @@ private:
         std::vector<uint32_t> attr_buf_entries;
         uint64_t dir_bo_gen = 0;
         bool dir_bo_no_mmap = false;
+        bool dir_bo_known_mmapped = false;
         uint64_t uma_write_epoch = 0;
         uint64_t verified_batch_seq = 0;
         std::vector<uint64_t> table_bo_gens;
@@ -1631,6 +1632,14 @@ private:
     };
     static constexpr size_t kMaxSrdtCacheEntries = 2048u;
     std::unordered_map<SrdtCacheKey, CachedSrdtEntry, SrdtCacheKeyHash> srdt_cache_;
+    struct SrdtBatchAlias {
+        SrdtCacheKey alias_key;
+        SrdtCacheKey target_key;
+    };
+    static constexpr size_t kMaxSrdtBatchAliases = 64u;
+    uint64_t srdt_batch_alias_seq_ = 0u;
+    uint64_t srdt_batch_alias_uma_epoch_ = 0u;
+    std::vector<SrdtBatchAlias> srdt_batch_aliases_;
     struct SrdtDirHashKey {
         uint32_t as_nr = 0;
         uint32_t table_count = 0;

@@ -67,7 +67,7 @@ fi
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
     echo "[bundle] Building panthor_emu..."
-    cmake --build build --target panthor_emu -j"$(nproc)"
+    cmake --build build --target panthor_emu VkLayer_panthor_wsi_host_present -j"$(nproc)"
 fi
 
 if [[ ! -f "$REPO_ROOT/build/libpanthor_emu.so" ]]; then

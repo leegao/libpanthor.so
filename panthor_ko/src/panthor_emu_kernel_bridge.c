@@ -335,6 +335,7 @@ int panthor_emu_drain_csf_cpu(uint64_t timeout_ns)
 	if (n == 0u)
 		return 0;
 
+	const uint64_t t_trace0 = nterp_csf_bridge_trace_now_us ? nterp_csf_bridge_trace_now_us() : 0ULL;
 	const u64 now_ns = ukshim_ktime_get_ns();
 	const s64 abs_deadline =
 		(timeout_ns >= (uint64_t)(INT64_MAX - (s64)now_ns))
@@ -370,15 +371,15 @@ int panthor_emu_drain_csf_cpu(uint64_t timeout_ns)
 		if (n_tl > 0u) {
 			int r = ukshim_syncobj_wait(cur_filp, tl_handles, tl_points, n_tl,
 						    abs_deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-			if (r == -ENOENT && n_tl > 1u) {
+			if ((r == -ENOENT || r == -EINVAL) && n_tl > 1u) {
 				r = 0;
 				for (u32 k = 0; k < n_tl; ++k) {
 					int r1 = ukshim_syncobj_wait(cur_filp, &tl_handles[k], &tl_points[k], 1u,
 								     abs_deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-					if (r1 != 0 && r1 != -ENOENT && r == 0)
+					if (r1 != 0 && r1 != -ENOENT && r1 != -EINVAL && r == 0)
 						r = r1;
 				}
-			} else if (r == -ENOENT) {
+			} else if (r == -ENOENT || r == -EINVAL) {
 				r = 0;
 			}
 			if (r != 0 && overall_rc == 0)
@@ -387,15 +388,15 @@ int panthor_emu_drain_csf_cpu(uint64_t timeout_ns)
 		if (n_bin > 0u) {
 			int r = ukshim_syncobj_wait(cur_filp, bin_handles, NULL, n_bin,
 						    abs_deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-			if (r == -ENOENT && n_bin > 1u) {
+			if ((r == -ENOENT || r == -EINVAL) && n_bin > 1u) {
 				r = 0;
 				for (u32 k = 0; k < n_bin; ++k) {
 					int r1 = ukshim_syncobj_wait(cur_filp, &bin_handles[k], NULL, 1u,
 								     abs_deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-					if (r1 != 0 && r1 != -ENOENT && r == 0)
+					if (r1 != 0 && r1 != -ENOENT && r1 != -EINVAL && r == 0)
 						r = r1;
 				}
-			} else if (r == -ENOENT) {
+			} else if (r == -ENOENT || r == -EINVAL) {
 				r = 0;
 			}
 			if (r != 0 && overall_rc == 0)
@@ -408,6 +409,15 @@ int panthor_emu_drain_csf_cpu(uint64_t timeout_ns)
 				panthor_pending_drain_sync_record(snap[i].filp, snap[i].handle,
 								  snap[i].point, snap[i].is_timeline);
 			}
+		}
+	}
+	if (t_trace0 && nterp_csf_bridge_trace_slice) {
+		const uint64_t t_trace1 = nterp_csf_bridge_trace_now_us();
+		if (t_trace1 >= t_trace0) {
+			nterp_csf_bridge_trace_slice("drain_csf_cpu", "vgpu.csf", 3u,
+						     t_trace0, t_trace1 - t_trace0,
+						     "handles", (uint64_t)n,
+						     "rc", (uint64_t)(int64_t)overall_rc);
 		}
 	}
 	return overall_rc;
@@ -1671,8 +1681,10 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		if (ret < 0) { errno = -ret; return -1; }
 		if (sa->handles && sa->count_handles > 0) {
 			const u32 *hs = (const u32 *)(uintptr_t)sa->handles;
-			for (u32 i = 0; i < sa->count_handles; i++)
+			for (u32 i = 0; i < sa->count_handles; i++) {
 				panthor_syncobj_tl_clear(hs[i]);
+				panthor_pending_drain_sync_remove(filp, hs[i]);
+			}
 		}
 		return 0;
 	}

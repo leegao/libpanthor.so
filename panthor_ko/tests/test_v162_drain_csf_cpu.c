@@ -283,16 +283,78 @@ int main(void)
     CHECK(rc_multi == 0);
     CHECK(multi_ms >= 20ULL);
 
+    /* P9.1d regression (v163): Resetting a consumed binary semaphore (e.g., PanVK
+     * acq_sem / render_sem via DRM_IOCTL_SYNCOBJ_RESET) while another queue's signal
+     * syncobj is still in-flight must NOT cause panthor_emu_drain_csf_cpu() to abort
+     * early with -EINVAL; it must still block until the active syncobj completes. */
+    set_gate(0);
+    uint32_t sig_reset_bin = create_syncobj(fd, 0u);
+    uint32_t sig_active_bin = create_syncobj(fd, 0u);
+
+    struct drm_panthor_sync_op r_op;
+    memset(&r_op, 0, sizeof(r_op));
+    r_op.flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    r_op.handle = sig_reset_bin;
+
+    struct drm_panthor_sync_op a_op;
+    memset(&a_op, 0, sizeof(a_op));
+    a_op.flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ;
+    a_op.handle = sig_active_bin;
+
+    struct drm_panthor_queue_submit qs_rst[2];
+    memset(qs_rst, 0, sizeof(qs_rst));
+    qs_rst[0].queue_index = 1u;
+    qs_rst[0].stream_size = 5u * sizeof(uint64_t);
+    qs_rst[0].stream_addr = fast_cs_va;
+    qs_rst[0].latest_flush = 1u;
+    qs_rst[0].syncs.array = (uintptr_t)&r_op;
+    qs_rst[0].syncs.count = 1u;
+    qs_rst[0].syncs.stride = sizeof(r_op);
+    qs_rst[1].queue_index = 0u;
+    qs_rst[1].stream_size = 5u * sizeof(uint64_t);
+    qs_rst[1].stream_addr = slow_cs_va;
+    qs_rst[1].latest_flush = 1u;
+    qs_rst[1].syncs.array = (uintptr_t)&a_op;
+    qs_rst[1].syncs.count = 1u;
+    qs_rst[1].syncs.stride = sizeof(a_op);
+
+    struct drm_panthor_group_submit gs_rst;
+    memset(&gs_rst, 0, sizeof(gs_rst));
+    gs_rst.group_handle = gc.group_handle;
+    gs_rst.queue_submits.array = (uintptr_t)qs_rst;
+    gs_rst.queue_submits.count = 2u;
+    gs_rst.queue_submits.stride = sizeof(qs_rst[0]);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gs_rst) == 0);
+
+    /* Consume/reset the fast binary semaphore before calling drain, matching PanVK WSI. */
+    struct drm_syncobj_array reset_arr;
+    memset(&reset_arr, 0, sizeof(reset_arr));
+    reset_arr.handles = (uintptr_t)&sig_reset_bin;
+    reset_arr.count_handles = 1u;
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_SYNCOBJ_RESET, &reset_arr) == 0);
+
+    pthread_t th_rst;
+    CHECK(pthread_create(&th_rst, NULL, delayed_open_gate_thread, (void *)(uintptr_t)30u) == 0);
+    t0 = now_mono_ns();
+    int rc_rst = panthor_emu_drain_csf_cpu(2000000000ULL);
+    uint64_t rst_ms = (now_mono_ns() - t0) / 1000000ULL;
+    pthread_join(th_rst, NULL);
+    CHECK(rc_rst == 0);
+    CHECK(rst_ms >= 20ULL);
+
     /* Syncobj destroy pruning: destroying recorded handles must not cause -ENOENT. */
     destroy_syncobj(fd, sig_slow);
     destroy_syncobj(fd, sig_q0);
     destroy_syncobj(fd, sig_q1);
+    destroy_syncobj(fd, sig_reset_bin);
+    destroy_syncobj(fd, sig_active_bin);
     CHECK(panthor_emu_drain_csf_cpu(50000000ULL) == 0);
 
     panthor_emu_close_drm(fd);
-    printf("PASS: test_v162_drain_csf_cpu (timeout_ms=%llu multi_ms=%llu slow_hits=%d fast_hits=%d)\n",
+    printf("PASS: test_v162_drain_csf_cpu (timeout_ms=%llu multi_ms=%llu reset_ms=%llu slow_hits=%d fast_hits=%d)\n",
            (unsigned long long)elapsed_ms,
            (unsigned long long)multi_ms,
+           (unsigned long long)rst_ms,
            g_slow_hits, g_fast_hits);
     return 0;
 }

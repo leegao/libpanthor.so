@@ -1061,40 +1061,69 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
 
     const size_t dir_bytes = static_cast<size_t>(clamped) * 16u;
     const SrdtCacheKey key{as_nr, srdt_va, clamped, tex_samp_only, ignore_non_attr_bufs};
+    if (srdt_batch_alias_seq_ != batch_seq_ || srdt_batch_alias_uma_epoch_ != uma_write_epoch_) {
+        srdt_batch_aliases_.clear();
+        srdt_batch_alias_seq_ = batch_seq_;
+        srdt_batch_alias_uma_epoch_ = uma_write_epoch_;
+    }
     auto existing_it = srdt_cache_.find(key);
-    /* v146 P4.6: Intra-batch O(1) fast-hit — within a single open batched VkCommandBuffer
+    /* Intra-batch O(1) fast-hit — within a single open batched VkCommandBuffer
      * (batch_seq_), guest descriptor memory is immutable unless a GPU UMA/compute write
-     * overlapped it. Skip bo_gen lookup and guest-memory re-hashing on repeated draws. */
-    if (existing_it != srdt_cache_.end() &&
-        batch_.cmd != VK_NULL_HANDLE &&
-        existing_it->second.verified_batch_seq == batch_seq_ &&
-        existing_it->second.uma_write_epoch == uma_write_epoch_ &&
-        !has_pending_uma_writes_overlapping_locked(as_nr, srdt_va, dir_bytes)) {
-        bool tables_clean = true;
-        if (!batch_.uma_written_ranges.empty()) {
-            for (const auto &tbl : existing_it->second.tables) {
-                if (tbl.address == 0 || tbl.size_bytes == 0 || tbl.size_bytes > 65536u) continue;
-                if (has_pending_uma_writes_overlapping_locked(as_nr, tbl.address,
-                                                              static_cast<size_t>(tbl.size_bytes))) {
-                    tables_clean = false;
+     * overlapped it. Skip bo_gen lookup and guest-memory re-hashing on repeated draws,
+     * including pooled srdt_va aliases that previously matched via srdt_by_dir_hash_. */
+    if (batch_.cmd != VK_NULL_HANDLE) {
+        auto batch_it = srdt_cache_.end();
+        if (existing_it != srdt_cache_.end() &&
+            existing_it->second.verified_batch_seq == batch_seq_ &&
+            existing_it->second.uma_write_epoch == uma_write_epoch_) {
+            batch_it = existing_it;
+        } else if (existing_it == srdt_cache_.end() && !srdt_batch_aliases_.empty()) {
+            for (const auto &al : srdt_batch_aliases_) {
+                if (al.alias_key == key) {
+                    auto cand = srdt_cache_.find(al.target_key);
+                    if (cand != srdt_cache_.end() &&
+                        cand->second.uma_write_epoch == uma_write_epoch_) {
+                        batch_it = cand;
+                    }
                     break;
                 }
             }
         }
-        if (tables_clean) {
-            existing_it->second.lru_tick = ++srdt_cache_lru_;
-            prof_totals_.srdt_cache_hits++;
-            prof_totals_.srdt_batch_hits++;
-            *out_tables = &existing_it->second.tables;
-            return true;
+        if (batch_it != srdt_cache_.end() &&
+            !has_pending_uma_writes_overlapping_locked(as_nr, srdt_va, dir_bytes)) {
+            bool tables_clean = true;
+            if (!batch_.uma_written_ranges.empty()) {
+                for (const auto &tbl : batch_it->second.tables) {
+                    if (tbl.address == 0 || tbl.size_bytes == 0 || tbl.size_bytes > 65536u) continue;
+                    if (has_pending_uma_writes_overlapping_locked(as_nr, tbl.address,
+                                                                  static_cast<size_t>(tbl.size_bytes))) {
+                        tables_clean = false;
+                        break;
+                    }
+                }
+            }
+            if (tables_clean) {
+                batch_it->second.lru_tick = ++srdt_cache_lru_;
+                prof_totals_.srdt_cache_hits++;
+                prof_totals_.srdt_batch_hits++;
+                *out_tables = &batch_it->second.tables;
+                return true;
+            }
         }
     }
     uint64_t cur_dir_bo_gen = 0u;
     bool cur_dir_no_mmap = false;
-    const bool has_dir_bo_gen =
-        env_.bo_gen_tracking &&
-        vulkend_mem_lookup_bo_gen(mem_, as_nr, srdt_va, dir_bytes, &cur_dir_bo_gen, &cur_dir_no_mmap) &&
-        cur_dir_bo_gen != 0u;
+    bool has_dir_bo_gen = false;
+    if (env_.bo_gen_tracking && existing_it != srdt_cache_.end() &&
+        !existing_it->second.dir_bo_known_mmapped) {
+        if (vulkend_mem_lookup_bo_gen(mem_, as_nr, srdt_va, dir_bytes, &cur_dir_bo_gen, &cur_dir_no_mmap) &&
+            cur_dir_bo_gen != 0u) {
+            has_dir_bo_gen = true;
+            if (!cur_dir_no_mmap) {
+                existing_it->second.dir_bo_known_mmapped = true;
+            }
+        }
+    }
     if (existing_it != srdt_cache_.end() && has_dir_bo_gen &&
         !has_pending_uma_writes_overlapping_locked(as_nr, srdt_va, dir_bytes) &&
         existing_it->second.uma_write_epoch == uma_write_epoch_ &&
@@ -1148,6 +1177,18 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
             match_it->second.uma_write_epoch = uma_write_epoch_;
             if (match_it == existing_it) {
                 match_it->second.verified_batch_seq = batch_seq_;
+            } else if (batch_.cmd != VK_NULL_HANDLE) {
+                bool updated_alias = false;
+                for (auto &al : srdt_batch_aliases_) {
+                    if (al.alias_key == key) {
+                        al.target_key = match_it->first;
+                        updated_alias = true;
+                        break;
+                    }
+                }
+                if (!updated_alias && srdt_batch_aliases_.size() < kMaxSrdtBatchAliases) {
+                    srdt_batch_aliases_.push_back(SrdtBatchAlias{key, match_it->first});
+                }
             }
             if (match_it == existing_it && has_dir_bo_gen && cur_dir_no_mmap) {
                 match_it->second.dir_bo_gen = cur_dir_bo_gen;
@@ -1345,6 +1386,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
                 srdt_by_dir_hash_.erase(vdit);
             }
             srdt_cache_.erase(victim);
+            srdt_batch_aliases_.clear();
             prof_totals_.srdt_evicts++;
         }
     }
@@ -1354,8 +1396,15 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     entry.tables_hash = pay_hash;
     entry.attr_buf_tables_mask = decoded_attr_buf_mask;
     entry.attr_buf_entries = std::move(decoded_attr_buf_entries);
+    if (!has_dir_bo_gen && env_.bo_gen_tracking) {
+        if (vulkend_mem_lookup_bo_gen(mem_, as_nr, srdt_va, dir_bytes, &cur_dir_bo_gen, &cur_dir_no_mmap) &&
+            cur_dir_bo_gen != 0u) {
+            has_dir_bo_gen = true;
+        }
+    }
     entry.dir_bo_gen = has_dir_bo_gen ? cur_dir_bo_gen : 0u;
     entry.dir_bo_no_mmap = has_dir_bo_gen ? cur_dir_no_mmap : false;
+    entry.dir_bo_known_mmapped = (has_dir_bo_gen && !cur_dir_no_mmap);
     entry.uma_write_epoch = uma_write_epoch_;
     entry.verified_batch_seq = batch_seq_;
     entry.pt_gen_tex_mapped = 0u;

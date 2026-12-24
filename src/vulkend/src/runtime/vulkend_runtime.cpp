@@ -4016,6 +4016,8 @@ void VulkanRuntime::invalidate_uma_overlapping_caches_locked(
         }
         if (hit) {
             se.uma_write_epoch = 0u;
+            se.dir_bo_known_mmapped = false;
+            srdt_batch_aliases_.clear();
         }
     }
     for (auto &kv : host_buf_cache_) {
@@ -5619,6 +5621,12 @@ int VulkanRuntime::notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t siz
         clear_non_uma_range(as_nr);
         total_cleared = is_clear_all ? gpu_pts_[as_nr]->clear_all()
                                      : gpu_pts_[as_nr]->unmap_range(guest_va, size_bytes);
+    }
+    srdt_batch_aliases_.clear();
+    for (auto &kv : srdt_cache_) {
+        if (as_nr == UINT32_MAX || kv.first.as_nr == as_nr) {
+            kv.second.dir_bo_known_mmapped = false;
+        }
     }
     prof_totals_.gpu_pt_unmaps++;
     if (env_.vulkend_debug || env_.exec_debug >= 2) {
