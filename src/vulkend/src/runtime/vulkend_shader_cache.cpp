@@ -48,6 +48,9 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
     auto mix = [&](const auto &v) { h = fnv1a_update(h, &v, sizeof(v)); };
     mix(kSpvDiskAbiVersion);
     mix(req->abi_version);
+    /* v157 P7.2a: bump codegen epoch so stale DontInline fn_bda_translate disk cache entries refresh. */
+    const uint32_t spv_codegen_epoch = 157u;
+    mix(spv_codegen_epoch);
     mix(req->gpu_arch);
     uint32_t stg = static_cast<uint32_t>(req->stage);
     mix(stg);

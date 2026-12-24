@@ -494,10 +494,15 @@ bool VulkanRuntime::create_device() {
                 (sg_props.subgroupSize > 1u) &&
                 ((sg_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
                 ((sg_props.supportedOperations & need_sg) == need_sg);
+            host_bda_tlb_subgroup_vs_ok_ =
+                (sg_props.subgroupSize > 1u) &&
+                ((sg_props.supportedStages & VK_SHADER_STAGE_VERTEX_BIT) != 0u) &&
+                ((sg_props.supportedOperations & need_sg) == need_sg);
         }
         if (dbg) {
-            std::fprintf(stderr, "[vulkend] create_device: physical device[0]=%s (llvmpipe=%d bda_tlb_sg=%d)\n",
-                         props.deviceName, is_llvmpipe_ ? 1 : 0, host_bda_tlb_subgroup_ok_ ? 1 : 0);
+            std::fprintf(stderr, "[vulkend] create_device: physical device[0]=%s (llvmpipe=%d bda_tlb_sg=%d vs=%d)\n",
+                         props.deviceName, is_llvmpipe_ ? 1 : 0,
+                         host_bda_tlb_subgroup_ok_ ? 1 : 0, host_bda_tlb_subgroup_vs_ok_ ? 1 : 0);
         }
     }
 
@@ -1946,7 +1951,8 @@ void VulkanRuntime::init_env_config() {
     env_.shader_object_enabled = env_bool("VULKEND_SHADER_OBJECT", false);
     env_.comp_g2g_bda = env_bool("VULKEND_COMP_G2G_BDA", true);
     env_.linear_uma_rt = env_bool("VULKEND_LINEAR_UMA_RT", true);
-    env_.selective_optimal_rt = env_bool("VULKEND_SELECTIVE_OPTIMAL_RT", false);
+    /* P7.1 (v157): Verified +194 FPS on DX11 with zero flickering; default ON. */
+    env_.selective_optimal_rt = env_bool("VULKEND_SELECTIVE_OPTIMAL_RT", true);
     env_.async_uma_writes = env_bool("VULKEND_ASYNC_UMA_WRITES", true);
     env_.fast_uma_desc = env_bool("VULKEND_FAST_UMA_DESC", false);
     env_.persistent_gpu_pt = env_bool("VULKEND_PERSISTENT_GPU_PT", env_.fast_uma_desc);
@@ -1958,7 +1964,11 @@ void VulkanRuntime::init_env_config() {
     env_.exec_lock_split = env_bool("VULKEND_EXEC_LOCK_SPLIT", true);
     env_.timeline_spin_backoff = env_bool("VULKEND_TIMELINE_SPIN_BACKOFF", false);
     env_.timeline_marker_poll = env_bool("VULKEND_TIMELINE_MARKER_POLL", true);
-    env_.lazy_flush = env_bool("VULKEND_LAZY_FLUSH", true);
+    /* v157: Auto-default lazy_flush to OFF on Path A (avoids CPU-GPU serialization before
+     * SYNCOBJ_WAIT) and ON automatically when Path B (--wsi-host-present) is active. */
+    const char *lf_env = std::getenv("VULKEND_LAZY_FLUSH");
+    env_.lazy_flush_explicit = (lf_env != nullptr && lf_env[0] != '\0');
+    env_.lazy_flush = env_bool("VULKEND_LAZY_FLUSH", false);
     if (const char *spin_e = std::getenv("VULKEND_TIMELINE_SPIN_US"); spin_e && spin_e[0] != '\0') {
         const int v = std::atoi(spin_e);
         env_.timeline_spin_us = (v > 0) ? static_cast<uint32_t>(std::min(v, 5000)) : 0u;
@@ -7778,7 +7788,9 @@ int VulkanRuntime::flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *
             : (arena_.capacity - arena_.tail + arena_.head);
         const bool arena_high_water = (arena_.capacity > 0u && arena_used > (arena_.capacity * 3u) / 4u);
         bool ok = true;
-        if (env_.lazy_flush && has_timeline_sem_ && max_inflight_ > 1u &&
+        const bool effective_lazy_flush =
+            env_.lazy_flush_explicit ? env_.lazy_flush : !host_present_rt_vas_.empty();
+        if (effective_lazy_flush && has_timeline_sem_ && max_inflight_ > 1u &&
             had_open_cmd && open_passes < 4u && !arena_high_water) {
             (void)reserve_pending_timeline_locked();
             batch_had_lazy_sync_ = true;

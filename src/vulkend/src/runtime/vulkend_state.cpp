@@ -3098,6 +3098,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         std::vector<VkBufferImageCopy> regions;
         bool src_is_uma = false;
         bool dst_is_reused = false;
+        VkPipelineStageFlags dst_last_stage_mask = 0u;
+        VkAccessFlags dst_last_access_mask = 0u;
         bool is_rt_preload_uma = false;
         bool gpu_afbc_decode = false;
         ArenaAllocation afbc_src{};
@@ -3622,10 +3624,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
             up.dst_is_reused =
                 (cache_dst == nullptr) || (cache_dst->current_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+            if (cache_dst) {
+                up.dst_last_stage_mask = cache_dst->last_stage_mask;
+                up.dst_last_access_mask = cache_dst->last_access_mask;
+            }
             uploads.push_back(std::move(up));
 
             if (cache_dst) {
                 cache_dst->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                cache_dst->last_stage_mask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                cache_dst->last_access_mask = VK_ACCESS_SHADER_READ_BIT;
                 cache_dst->dirty_on_gpu = false;
                 update_flush_snapshot_locked();
                 cache_dst->last_guest_hash = tex_raw_hash;
@@ -3704,11 +3712,27 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     if (prof_fine) {
         prof_totals_.tex_upload_ms += std::chrono::duration<double, std::milli>(t_gfx_rt_preload0 - t_gfx_tex0).count();
     }
+    /* P7.3b (v157): Fast-path when an active dynamic render pass is already open in the
+     * current batch with matching attachments: skip redundant rt_preload checks on draws
+     * coalescing into the open render pass. */
+    const bool open_rp_fast = (can_batch_gfx && env_.coalesce_draws && !use_legacy_rp &&
+                               batch_.cmd != VK_NULL_HANDLE && batch_.active_rp.open &&
+                               !is_msaa && !batch_.has_pending_compute_writes);
     /* Pre-load existing guest RT data when load_op == LOAD_OP_LOAD or rendering a partial sub-rectangle (1x mode). */
     bool rt_preloaded[VULKEND_MAX_COLOR_RTS] = {};
     bool rt_resident_preserved[VULKEND_MAX_COLOR_RTS] = {};
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         const vulkend_color_rt_t &rt = pass->rts[i];
+        if (open_rp_fast && i < batch_.active_rp.rt_count &&
+            rt.load_op == VK_ATTACHMENT_LOAD_OP_LOAD && resident_rts[i] != nullptr &&
+            rt_images[i].view == batch_.active_rp.color_views[i]) {
+            rt_preloaded[i] = true;
+            rt_resident_preserved[i] = true;
+            if (stats) stats->resident_rt_hits++;
+            prof_totals_.resident_rt_hits++;
+            prof_totals_.rt_preload_zero_copy_hits++;
+            continue;
+        }
         if (!is_msaa && (rt.load_op == VK_ATTACHMENT_LOAD_OP_LOAD || is_partial_area) && rt.guest_va != 0) {
             if (resident_rts[i] && resident_rts[i]->uma_aliased) {
                 /* Direct UMA-aliased linear image: guest RAM contents are already live in backing slab. */
@@ -3873,6 +3897,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     up.dst_is_reused =
                         (resident_rts[i] == nullptr) ||
                         (resident_rts[i]->current_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+                    if (resident_rts[i]) {
+                        up.dst_last_stage_mask = resident_rts[i]->last_stage_mask;
+                        up.dst_last_access_mask = resident_rts[i]->last_access_mask;
+                    }
                     VkBufferImageCopy region{};
                     region.bufferOffset = uma_off;
                     region.bufferRowLength = (rstride == pass->width * bpp) ? 0u : (rstride / bpp);
@@ -3971,6 +3999,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             up.dst_is_reused =
                 (resident_rts[i] == nullptr) ||
                 (resident_rts[i]->current_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+            if (resident_rts[i]) {
+                up.dst_last_stage_mask = resident_rts[i]->last_stage_mask;
+                up.dst_last_access_mask = resident_rts[i]->last_access_mask;
+            }
             uploads.push_back(up);
             rt_preloaded[i] = true;
         }
@@ -3981,7 +4013,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
      * transitioning from VK_IMAGE_LAYOUT_UNDEFINED. */
     bool ds_preloaded = false;
     bool ds_resident_preserved = false;
-    if (pass->ds.enabled && !is_msaa && ds_fmt.is_depth &&
+    if (open_rp_fast && pass->ds.enabled && ds_fmt.is_depth &&
+        pass->ds.depth_load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+        resident_ds != nullptr && ds_image.view == batch_.active_rp.ds_view) {
+        ds_preloaded = true;
+        ds_resident_preserved = true;
+        if (stats) stats->resident_rt_hits++;
+        prof_totals_.resident_ds_hits++;
+        prof_totals_.rt_preload_zero_copy_hits++;
+    } else if (pass->ds.enabled && !is_msaa && ds_fmt.is_depth &&
         pass->ds.depth_load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
         pass->ds.guest_va != 0) {
         if (resident_ds && resident_ds->dirty_on_gpu) {
@@ -4129,6 +4169,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         up.dst_is_reused =
                             (resident_ds == nullptr) ||
                             (resident_ds->current_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+                        if (resident_ds) {
+                            up.dst_last_stage_mask = resident_ds->last_stage_mask;
+                            up.dst_last_access_mask = resident_ds->last_access_mask;
+                        }
                         uploads.push_back(up);
                         ds_preloaded = true;
                     }
@@ -4752,7 +4796,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     vs_req.enable_bda_xlate_hook = has_bda_;
     vs_req.enable_gpu_desc_walk = use_gfx_gpu_desc_walk;
     vs_req.enable_bda_tlb = has_bda_ && env_.bda_tlb;
-    vs_req.enable_bda_tlb_subgroup = false;
+    /* P7.2a (v157): Vertex shaders have no helper invocations — enable subgroup BDA broadcast. */
+    vs_req.enable_bda_tlb_subgroup = has_bda_ && env_.bda_tlb && host_bda_tlb_subgroup_vs_ok_;
     vs_req.idvs_screen_space_pos = pass->idvs_screen_space_pos;
     vs_req.idvs_depth_clamp_enable = pass->ds.depth_clamp_enable;
     vs_req.idvs_vary_fau_offset_words = pass->idvs_screen_space_pos ? VULKEND_MAX_STAGE_FAU_WORDS : 0u;
@@ -5968,11 +6013,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             /* Synchronize against prior reads/writes on reused resident or pooled images
              * (even with oldLayout=UNDEFINED) to prevent WAR/WAW races across async slots on RADV. */
             if (up.dst_is_reused) {
+                const bool tight_reused = (up.dst_last_stage_mask != 0u);
+                if (tight_reused) prof_totals_.tightened_att_barriers++;
                 emit_image_barrier(vk_, cmd, up.dst_image, up.aspect, up.mip_levels, up.array_layers,
                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                   VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                   tight_reused ? up.dst_last_access_mask
+                                                : static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
                                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                                   tight_reused ? up.dst_last_stage_mask
+                                                : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT);
                 prof_totals_.reused_img_barriers++;
             } else {
                 emit_image_barrier(vk_, cmd, up.dst_image, up.aspect, up.mip_levels, up.array_layers,

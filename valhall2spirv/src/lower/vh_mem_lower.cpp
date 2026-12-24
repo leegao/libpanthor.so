@@ -342,7 +342,7 @@ void VhMemLower::declare_descriptors_and_builtins(std::vector<SpvId> &out_interf
             out_interface.push_back(tlb_base0_var_);
             out_interface.push_back(tlb_tag1_var_);
             out_interface.push_back(tlb_base1_var_);
-            if (enable_bda_tlb_subgroup_ && is_compute_stage_) {
+            if (enable_bda_tlb_subgroup_) {
                 mod_.require_capability(spv::Capability::GroupNonUniform);
                 mod_.require_capability(spv::Capability::GroupNonUniformVote);
                 mod_.require_capability(spv::Capability::GroupNonUniformBallot);
@@ -728,7 +728,7 @@ void VhMemLower::emit_bda_walk_page_helper() {
 void VhMemLower::emit_bda_translate_helper() {
     if (!scan_.uses_bda || fn_bda_translate_.valid()) return;
     const bool use_bda_tlb = enable_bda_tlb_ && tlb_tag0_var_.valid();
-    const bool use_sg_bcast = use_bda_tlb && enable_bda_tlb_subgroup_ && is_compute_stage_;
+    const bool use_sg_bcast = use_bda_tlb && enable_bda_tlb_subgroup_;
     if (use_bda_tlb) {
         emit_bda_walk_page_helper();
     }
@@ -738,7 +738,12 @@ void VhMemLower::emit_bda_translate_helper() {
     const SpvTypeId t_ptr_fn_u32 = mod_.type_pointer(spv::StorageClass::Function, t_u32_);
     const SpvTypeId t_ptr_fn_u64 = mod_.type_pointer(spv::StorageClass::Function, t_u64_);
 
-    fn_bda_translate_ = mod_.emit_function(t_u64_, spv::FunctionControlMask::DontInline, t_fn.as_id());
+    /* P7.2a (v157): When the 2-entry register TLB is enabled, the heavy page walk is already
+     * outlined into fn_bda_walk_page_ (DontInline). Mark fn_bda_translate_ Inline so RADV ACO
+     * inlines the TLB fast-path and hoists wavefront-uniform BDA addresses into SGPRs. */
+    const spv::FunctionControlMask xlate_fc =
+        use_bda_tlb ? spv::FunctionControlMask::Inline : spv::FunctionControlMask::DontInline;
+    fn_bda_translate_ = mod_.emit_function(t_u64_, xlate_fc, t_fn.as_id());
     const SpvId p_guest_va = mod_.emit_function_parameter(t_u64_);
     const SpvId p_fault_pc = mod_.emit_function_parameter(t_u32_);
     const SpvId p_fault_access = mod_.emit_function_parameter(t_u32_);

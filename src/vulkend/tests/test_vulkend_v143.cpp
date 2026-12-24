@@ -151,6 +151,7 @@ static void test_free_spirv(void *, vulkend_spirv_output_t *out) {
 }
 
 static bool run_linear_uma_rt_case(bool enable_linear_uma_rt) {
+    setenv("VULKEND_SELECTIVE_OPTIMAL_RT", "0", 1);
     setenv("VULKEND_LINEAR_UMA_RT", enable_linear_uma_rt ? "1" : "0", 1);
     setenv("VULKEND_UMA_ZEROCOPY", "1", 1);
     setenv("VULKEND_PROFILE", "2", 1);

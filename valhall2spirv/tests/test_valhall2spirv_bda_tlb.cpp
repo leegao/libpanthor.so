@@ -193,16 +193,65 @@ static void test_spirv_structure_and_validation() {
         CHECK(count_spv_opcode(spv, kOpGroupNonUniformElect) == 0u);
     }
 
-    // Mode C: 2-slot TLB + subgroup broadcast fast-path
+    auto count_fn_ctrl = [](const std::vector<uint32_t> &spv, uint32_t ctrl_bit) -> uint32_t {
+        uint32_t hits = 0u;
+        for (size_t i = 5u; i < spv.size();) {
+            const uint32_t wc = spv[i] >> 16;
+            const uint16_t op = static_cast<uint16_t>(spv[i] & 0xFFFFu);
+            if (wc == 0u || i + wc > spv.size()) break;
+            if (op == 54u /* OpFunction */ && wc >= 4u && (spv[i + 3u] & ctrl_bit) != 0u) {
+                ++hits;
+            }
+            i += wc;
+        }
+        return hits;
+    };
+
+    // Mode C: 2-slot TLB + subgroup broadcast fast-path + P7.2a Inline fn_bda_translate
     {
         std::vector<uint32_t> spv;
         translate_and_validate(true, true, spv);
         CHECK(count_spv_opcode(spv, kOpGroupNonUniformBroadcastFirst) >= 3u);
         CHECK(count_spv_opcode(spv, kOpGroupNonUniformAll) >= 1u);
         CHECK(count_spv_opcode(spv, kOpGroupNonUniformElect) >= 1u);
+        CHECK(count_fn_ctrl(spv, 1u /* Inline */) >= 1u);
+        CHECK(count_fn_ctrl(spv, 2u /* DontInline (fn_bda_walk_page) */) >= 1u);
     }
 
-    std::printf("[PASS] test_spirv_structure_and_validation (TLB off / TLB only / TLB+subgroup)\n");
+    // Mode D (P7.2a): Vertex stage enables subgroup BDA broadcast + Inline fn_bda_translate;
+    // Fragment stage must NOT emit subgroup BDA broadcast (helper invocations).
+    for (v2s::VhShaderStage stg : {v2s::VhShaderStage::Vertex, v2s::VhShaderStage::Fragment}) {
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = stg;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.srt_ssbo_count = 2u;
+        opts.enable_bda_xlate_hook = true;
+        opts.enable_gpu_desc_walk = true;
+        opts.enable_bda_tlb = true;
+        opts.enable_bda_tlb_subgroup = true;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgTranslateStats stats{};
+        v2s::VhCfgDiag diag{};
+        auto st = v2s::vh_translate_shader_cfg(prog, 9u, opts, spv, &stats, &diag);
+        CHECK(st == v2s::VhCfgStatus::Ok);
+        CHECK(stats.uses_bda);
+        v2s::SpvValidateReport vr = v2s::validate_spirv_out_of_process(spv.data(), spv.size());
+        CHECK(vr.status != v2s::SpvValidateStatus::InvalidSpirv &&
+              vr.status != v2s::SpvValidateStatus::SpawnError);
+        CHECK(count_fn_ctrl(spv, 1u /* Inline */) >= 1u);
+        if (stg == v2s::VhShaderStage::Vertex) {
+            CHECK(count_spv_opcode(spv, kOpGroupNonUniformBroadcastFirst) >= 3u);
+            CHECK(count_spv_opcode(spv, kOpGroupNonUniformAll) >= 1u);
+            CHECK(count_spv_opcode(spv, kOpGroupNonUniformElect) >= 1u);
+        } else {
+            CHECK(count_spv_opcode(spv, kOpGroupNonUniformBroadcastFirst) == 0u);
+            CHECK(count_spv_opcode(spv, kOpGroupNonUniformAll) == 0u);
+            CHECK(count_spv_opcode(spv, kOpGroupNonUniformElect) == 0u);
+        }
+    }
+
+    std::printf("[PASS] test_spirv_structure_and_validation (TLB off / TLB only / TLB+subgroup / P7.2a VS+FS+Inline)\n");
 }
 
 static void run_live_gpu_suite(bool enable_bda_tlb) {

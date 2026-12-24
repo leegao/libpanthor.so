@@ -1796,7 +1796,9 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             opts.frag_use_bda_tex, opts.vs_use_bda_attr,
             opts.enable_gpu_desc_walk && opts.enable_bda_xlate_hook,
             opts.enable_bda_tlb && opts.enable_bda_xlate_hook,
-            opts.enable_bda_tlb_subgroup && opts.enable_bda_xlate_hook);
+            /* P7.2a (v157): allow subgroup BDA broadcast in Compute and Vertex stages (no helper invocations). */
+            opts.enable_bda_tlb_subgroup && opts.enable_bda_xlate_hook &&
+                (is_compute || opts.stage == VhShaderStage::Vertex));
         mem_lower->declare_descriptors_and_builtins(iface);
         mem_lower->emit_bda_translate_helper();
         in_buf = mem_lower->fau_buf();
