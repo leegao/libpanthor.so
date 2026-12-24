@@ -1135,6 +1135,88 @@ static int test_v155_scan_gfx_shader_cache() {
     return 0;
 }
 
+static int test_v159_shader_cache_4way_and_chunked_reads() {
+    /* Verify P9.3:
+     *   1. 256-entry 4-way set-associative shader cache holds 128 distinct shaders with 0 evictions.
+     *   2. 64-byte chunked miss read handles multi-chunk shaders (>16 insns) and
+     *      page-boundary shaders (falling back cleanly to 8-byte reads at end of page). */
+    struct MultiPageCtx {
+        uint8_t pages[2][4096]{};
+        uint64_t bo_gen = 1;
+    } ctx;
+
+    /* Put 128 distinct 2-instruction shaders at offsets 0, 16, 32, ... across page 0 & 1 (2048B total). */
+    for (size_t i = 0; i < 128u; ++i) {
+        uint64_t insns[2] = {
+            0x0000000010000000ULL | i,
+            (15ULL << 59) | (0x12340000ULL + i)
+        };
+        std::memcpy(ctx.pages[0] + i * 16u, insns, sizeof(insns));
+    }
+    /* Put a 20-instruction shader (160 bytes = 2.5 x 64B chunks) at page 1 offset 0x000. */
+    for (size_t k = 0; k < 20u; ++k) {
+        uint64_t w = (k == 19u) ? ((15ULL << 59) | 0xCAFE0013ULL) : (0x0000000020000000ULL + k);
+        std::memcpy(ctx.pages[1] + k * 8u, &w, 8u);
+    }
+    /* Put a 2-instruction shader right at the end of page 1 (offset 0xFF0, 16B before unmapped page 2). */
+    uint64_t tail_insns[2] = {0x0000000030000001ULL, (15ULL << 59) | 0xBEEF0002ULL};
+    std::memcpy(ctx.pages[1] + 0xFF0u, tail_insns, sizeof(tail_insns));
+
+    vulkend_mem_ops_t mops{};
+    mops.lookup_page = [](void *u, uint32_t /*as_nr*/, uint64_t vpn, vulkend_page_info_t *out) -> bool {
+        auto *c = static_cast<MultiPageCtx *>(u);
+        const uint64_t page_va = vpn << 12;
+        if (page_va >= 0x60000000ULL && page_va < 0x60002000ULL) {
+            size_t p = static_cast<size_t>((page_va - 0x60000000ULL) >> 12);
+            out->host_ptr = c->pages[p];
+            out->phys_addr = 0x60000000ULL + p * 4096ULL;
+            out->perm_flags = VULKEND_ACCESS_READ | VULKEND_ACCESS_EXEC;
+            out->valid = true;
+            return true;
+        }
+        return false;
+    };
+    mops.lookup_bo_gen = [](void *u, uint32_t /*as_nr*/, uint64_t /*va*/, size_t /*sz*/,
+                            uint64_t *out_gen, bool *out_no_mmap) -> bool {
+        auto *c = static_cast<MultiPageCtx *>(u);
+        if (out_gen) *out_gen = c->bo_gen;
+        if (out_no_mmap) *out_no_mmap = true;
+        return true;
+    };
+    struct vulkend_mem *mem = vulkend_mem_create(&mops, &ctx);
+    CHECK(mem != nullptr);
+
+    nterp::nterp_gfx_shader_cache_reset();
+    std::vector<uint8_t> code;
+    uint64_t h = 0;
+
+    /* 1. Populate 128 distinct shaders -> 128 misses, 0 hits. */
+    for (size_t i = 0; i < 128u; ++i) {
+        CHECK(nterp::nterp_scan_gfx_shader_cached(mem, 0, 0x60000000ULL + i * 16ULL, code, &h) == 16u);
+    }
+    uint64_t hits = 0, misses = 0;
+    nterp::nterp_gfx_shader_cache_stats(&hits, &misses);
+    CHECK(hits == 0u && misses == 128u);
+
+    /* 2. Re-scan all 128 shaders -> 128/128 hits (0 evictions in 256-entry 4-way cache!). */
+    for (size_t i = 0; i < 128u; ++i) {
+        CHECK(nterp::nterp_scan_gfx_shader_cached(mem, 0, 0x60000000ULL + i * 16ULL, code, &h) == 16u);
+    }
+    nterp::nterp_gfx_shader_cache_stats(&hits, &misses);
+    CHECK(hits == 128u && misses == 128u);
+
+    /* 3. Multi-chunk 20-instruction shader (160B). */
+    CHECK(nterp::nterp_scan_gfx_shader_cached(mem, 0, 0x60001000ULL, code, &h) == 160u);
+    CHECK(std::memcmp(code.data(), ctx.pages[1], 160u) == 0);
+
+    /* 4. Page-boundary shader at 0x60001FF0 (16B before unmapped page -> 8B fallback). */
+    CHECK(nterp::nterp_scan_gfx_shader_cached(mem, 0, 0x60001FF0ULL, code, &h) == 16u);
+    CHECK(std::memcmp(code.data(), tail_insns, 16u) == 0);
+
+    vulkend_mem_destroy(mem);
+    return 0;
+}
+
 int main() {
     if (test_decoder_dst_and_swizzle_fields() != 0) return 1;
     if (test_live_csf_compute_fau_and_iadd64() != 0) return 1;
@@ -1146,6 +1228,7 @@ int main() {
     if (test_v132_multi_as_propagation() != 0) return 1;
     if (test_v153_gfx_dispatch_fastpath() != 0) return 1;
     if (test_v155_scan_gfx_shader_cache() != 0) return 1;
-    std::printf("test_nterp_csf_live_bridge: PASS (10/10)\n");
+    if (test_v159_shader_cache_4way_and_chunked_reads() != 0) return 1;
+    std::printf("test_nterp_csf_live_bridge: PASS (11/11)\n");
     return 0;
 }

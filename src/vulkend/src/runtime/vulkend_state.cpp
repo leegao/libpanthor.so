@@ -2771,6 +2771,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     std::vector<OwnedImage> rt_images(pass->rt_count);
     std::vector<ResidentSurfaceEntry *> resident_rts(pass->rt_count, nullptr);
     std::vector<TransientAttachmentEntry *> transient_rts(pass->rt_count, nullptr);
+    std::vector<HostSwapchain *> direct_hp_sc(pass->rt_count, nullptr);
+    std::vector<uint32_t> direct_hp_gidx(pass->rt_count, 0u);
     std::vector<ResidentSurfaceEntry *> resident_tex_barriers;
     std::vector<OwnedImage> msaa_rt_images(is_msaa ? pass->rt_count : 0u);
     OwnedImage ds_image{};
@@ -2811,7 +2813,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
         for (auto &mi : msaa_rt_images) destroy_owned_image(*this, mi);
         for (size_t ri_idx = 0; ri_idx < rt_images.size(); ++ri_idx) {
-            if (resident_rts[ri_idx] == nullptr && transient_rts[ri_idx] == nullptr) {
+            if (resident_rts[ri_idx] == nullptr && transient_rts[ri_idx] == nullptr &&
+                direct_hp_sc[ri_idx] == nullptr) {
                 destroy_owned_image(*this, rt_images[ri_idx]);
             }
         }
@@ -2861,10 +2864,44 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                           pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE);
     }
 
+    /* P9.1 (v159): Direct-to-swapchain rendering eligibility for Path B (--wsi-host-present). */
+    const bool direct_hp_indirect_ok =
+        !pass->indirect_draw ||
+        (pass->indirect_count_va == 0u && env_.uma_zerocopy && !imported_slabs_.empty());
+    const bool direct_hp_full_area =
+        (pass->render_area.extent.width == 0u || pass->render_area.extent.height == 0u) ||
+        (pass->render_area.offset.x == 0 && pass->render_area.offset.y == 0 &&
+         pass->render_area.extent.width >= pass->width &&
+         pass->render_area.extent.height >= pass->height);
+    const bool direct_hp_eligible =
+        allow_async_batch && cfg_.mode == VULKEND_MODE_VULKAN_ONLY &&
+        !env_.dump_passes && !use_legacy_rp && !is_msaa && !has_input_attachments &&
+        pass->occlusion_query_va == 0u && pass->timestamp_begin_va == 0u && pass->timestamp_end_va == 0u &&
+        direct_hp_indirect_ok && env_.host_present_direct && !host_swapchains_.empty();
+
     /* Create or reuse 1x MRT color attachment images (Workstream 3A.2 resident VRAM cache). */
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         if (rt_inactive[i] && !use_legacy_rp) {
             continue;
+        }
+        if (direct_hp_eligible && pass->rts[i].guest_va != 0u &&
+            pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+            rt_fmts[i].bytes_per_block > 0u) {
+            VkImage hp_img = VK_NULL_HANDLE;
+            VkImageView hp_view = VK_NULL_HANDLE;
+            HostSwapchain *hp_sc = nullptr;
+            uint32_t hp_gidx = 0u;
+            if (try_acquire_direct_host_rt_locked(
+                    pass->rts[i].guest_va, vk_rt_fmts[i], pass->width, pass->height,
+                    direct_hp_full_area ? pass->rts[i].load_op : VK_ATTACHMENT_LOAD_OP_LOAD,
+                    &hp_img, &hp_view, &hp_sc, &hp_gidx)) {
+                direct_hp_sc[i] = hp_sc;
+                direct_hp_gidx[i] = hp_gidx;
+                rt_images[i].image = hp_img;
+                rt_images[i].view = hp_view;
+                rt_images[i].poolable = false;
+                continue;
+            }
         }
         if (!is_msaa && pass->rts[i].guest_va != 0 &&
             rt_fmts[i].bytes_per_block > 0u) {
@@ -3740,13 +3777,22 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         const vulkend_color_rt_t &rt = pass->rts[i];
         if (open_rp_fast && i < batch_.active_rp.rt_count &&
-            rt.load_op == VK_ATTACHMENT_LOAD_OP_LOAD && resident_rts[i] != nullptr &&
+            rt.load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+            (resident_rts[i] != nullptr || direct_hp_sc[i] != nullptr) &&
             rt_images[i].view == batch_.active_rp.color_views[i]) {
             rt_preloaded[i] = true;
             rt_resident_preserved[i] = true;
             if (stats) stats->resident_rt_hits++;
             prof_totals_.resident_rt_hits++;
             prof_totals_.rt_preload_zero_copy_hits++;
+            continue;
+        }
+        if (direct_hp_sc[i] != nullptr) {
+            if (direct_hp_gidx[i] < direct_hp_sc[i]->acquired_by_guest.size() &&
+                direct_hp_sc[i]->acquired_by_guest[direct_hp_gidx[i]].direct_rendered) {
+                rt_preloaded[i] = true;
+                rt_resident_preserved[i] = true;
+            }
             continue;
         }
         if (!is_msaa && (rt.load_op == VK_ATTACHMENT_LOAD_OP_LOAD || is_partial_area) && rt.guest_va != 0) {
@@ -5934,7 +5980,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     ArenaAllocation rt_readback[VULKEND_MAX_COLOR_RTS] = {};
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         if (pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE && pass->rts[i].guest_va != 0) {
-            if (can_batch_gfx && resident_rts[i] != nullptr) {
+            if (can_batch_gfx && (resident_rts[i] != nullptr || direct_hp_sc[i] != nullptr)) {
                 continue;
             }
             const uint32_t plane_cnt = (is_msaa && pass->rts[i].msaa_layered) ? host_samples : 1u;
@@ -6134,6 +6180,35 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         for (uint32_t i = 0; i < pass->rt_count; ++i) {
             if (rt_inactive[i] && !use_legacy_rp) {
                 prof_totals_.pruned_rt_barriers++;
+                continue;
+            }
+            if (direct_hp_sc[i] != nullptr) {
+                HostSwapchain *sc = direct_hp_sc[i];
+                const uint32_t gi = direct_hp_gidx[i];
+                if (gi < sc->acquired_by_guest.size()) {
+                    auto &aslot = sc->acquired_by_guest[gi];
+                    if (aslot.acq_sem_pending && pending_present_wait_sem_ == VK_NULL_HANDLE) {
+                        pending_present_wait_sem_ = sc->acquire_sems[aslot.sync_slot];
+                        aslot.acq_sem_pending = false;
+                    }
+                    const bool preserve = rt_resident_preserved[i] && aslot.direct_rendered &&
+                                          aslot.layout != VK_IMAGE_LAYOUT_UNDEFINED;
+                    push_pass_barrier(
+                        rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT,
+                        preserve ? aslot.layout : VK_IMAGE_LAYOUT_UNDEFINED, rt_att_layout,
+                        preserve ? static_cast<VkAccessFlags>(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+                                 : static_cast<VkAccessFlags>(0u),
+                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                    aslot.layout = rt_att_layout;
+                    aslot.direct_rendered = true;
+                    if (sc->last_acquired.host_idx == aslot.host_idx) {
+                        sc->last_acquired.acq_sem_pending = aslot.acq_sem_pending;
+                        sc->last_acquired.layout = aslot.layout;
+                        sc->last_acquired.direct_rendered = true;
+                    }
+                }
                 continue;
             }
             if (rt_resident_preserved[i] && resident_rts[i]) {
@@ -6807,7 +6882,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         for (uint32_t i = 0; i < pass->rt_count; ++i) {
             const bool slot_keepable =
                 rt_inactive[i] ||
-                (resident_rts[i] != nullptr &&
+                ((resident_rts[i] != nullptr || direct_hp_sc[i] != nullptr) &&
                  pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE) ||
                 (transient_rts[i] != nullptr);
             if (rt_readback[i].buffer != VK_NULL_HANDLE || !slot_keepable) {
@@ -7009,6 +7084,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 }
                 if (stats) stats->d2h_readbacks_skipped++;
                 prof_totals_.d2h_readbacks_skipped++;
+            } else if (direct_hp_sc[i] != nullptr &&
+                       pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+                       pass->rts[i].guest_va != 0) {
+                if (stats) stats->d2h_readbacks_skipped++;
+                prof_totals_.d2h_readbacks_skipped++;
             }
         }
         if (resident_ds != nullptr && ds_needs_readback) {
@@ -7045,6 +7125,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
         for (size_t ri_idx = 0; ri_idx < rt_images.size(); ++ri_idx) {
             if (resident_rts[ri_idx] == nullptr && transient_rts[ri_idx] == nullptr &&
+                direct_hp_sc[ri_idx] == nullptr &&
                 rt_images[ri_idx].image != VK_NULL_HANDLE) {
                 auto &ri = rt_images[ri_idx];
                 PooledImageEntry pe{};

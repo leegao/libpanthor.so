@@ -1953,6 +1953,8 @@ void VulkanRuntime::init_env_config() {
     env_.linear_uma_rt = env_bool("VULKEND_LINEAR_UMA_RT", true);
     /* P7.1 (v157): Verified +194 FPS on DX11 with zero flickering; default ON. */
     env_.selective_optimal_rt = env_bool("VULKEND_SELECTIVE_OPTIMAL_RT", true);
+    /* P9.1 (v159): Direct-to-swapchain rendering on Path B (zero vkCmdCopyImage); default ON. */
+    env_.host_present_direct = env_bool("VULKEND_HOST_PRESENT_DIRECT", true);
     env_.async_uma_writes = env_bool("VULKEND_ASYNC_UMA_WRITES", true);
     env_.fast_uma_desc = env_bool("VULKEND_FAST_UMA_DESC", false);
     env_.persistent_gpu_pt = env_bool("VULKEND_PERSISTENT_GPU_PT", env_.fast_uma_desc);
@@ -2252,6 +2254,7 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"wakeup_lag_us_p50\":" << compute_wakeup_lag_p50_us()
         << ",\"wsi_host_present_hits\":" << prof_wsi_host_present_hits_.load(std::memory_order_relaxed)
         << ",\"wsi_host_present_copies\":" << prof_wsi_host_present_copies_.load(std::memory_order_relaxed)
+        << ",\"wsi_host_present_direct_hits\":" << prof_wsi_host_present_direct_hits_.load(std::memory_order_relaxed)
         << ",\"coalesced_submits\":" << prof_totals_.coalesced_submits
         << ",\"bda_tlb\":" << (env_.bda_tlb ? 1u : 0u)
         << "}}\n";
@@ -2294,7 +2297,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu "
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
-                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu coalesced_submits=%llu bda_tlb=%u\n",
+                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu coalesced_submits=%llu bda_tlb=%u\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2423,6 +2426,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      compute_wakeup_lag_p50_us(),
                      static_cast<unsigned long long>(prof_wsi_host_present_hits_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_wsi_host_present_copies_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(prof_wsi_host_present_direct_hits_.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(prof_totals_.coalesced_submits),
                      env_.bda_tlb ? 1u : 0u);
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
@@ -3185,9 +3189,10 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
         }
         if (pending_present_wait_sem_ != VK_NULL_HANDLE) {
             wait_sems[wait_cnt] = pending_present_wait_sem_;
-            wait_stages[wait_cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            wait_stages[wait_cnt] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
             wait_vals[wait_cnt] = 0u;
             wait_cnt++;
+            pending_present_wait_sem_ = VK_NULL_HANDLE;
         }
         sig_sems[sig_cnt] = timeline_sem_;
         sig_vals[sig_cnt] = sig_val;
@@ -3196,6 +3201,7 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
             sig_sems[sig_cnt] = pending_present_signal_sem_;
             sig_vals[sig_cnt] = 0u;
             sig_cnt++;
+            pending_present_signal_sem_ = VK_NULL_HANDLE;
         }
         tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
         tsi.waitSemaphoreValueCount = wait_cnt;
@@ -3211,15 +3217,17 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
     } else {
         if (pending_present_wait_sem_ != VK_NULL_HANDLE) {
             wait_sems[0] = pending_present_wait_sem_;
-            wait_stages[0] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            wait_stages[0] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
             si.waitSemaphoreCount = 1u;
             si.pWaitSemaphores = wait_sems;
             si.pWaitDstStageMask = wait_stages;
+            pending_present_wait_sem_ = VK_NULL_HANDLE;
         }
         if (pending_present_signal_sem_ != VK_NULL_HANDLE) {
             sig_sems[0] = pending_present_signal_sem_;
             si.signalSemaphoreCount = 1u;
             si.pSignalSemaphores = sig_sems;
+            pending_present_signal_sem_ = VK_NULL_HANDLE;
         }
     }
 
@@ -3289,9 +3297,10 @@ bool VulkanRuntime::submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val
     }
     if (pending_present_wait_sem_ != VK_NULL_HANDLE) {
         wait_sems[wait_cnt] = pending_present_wait_sem_;
-        wait_stages[wait_cnt] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        wait_stages[wait_cnt] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
         wait_vals[wait_cnt] = 0u;
         wait_cnt++;
+        pending_present_wait_sem_ = VK_NULL_HANDLE;
     }
     VkSemaphore sig_sems[2]{};
     uint64_t sig_vals[2]{};
@@ -3303,6 +3312,7 @@ bool VulkanRuntime::submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val
         sig_sems[sig_cnt] = pending_present_signal_sem_;
         sig_vals[sig_cnt] = 0u;
         sig_cnt++;
+        pending_present_signal_sem_ = VK_NULL_HANDLE;
     }
 
     VkTimelineSemaphoreSubmitInfo tsi{};

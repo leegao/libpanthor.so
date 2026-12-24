@@ -233,6 +233,32 @@ uint64_t VulkanRuntime::host_present_create(const vulkend_host_surface_desc_t *d
         vk_.destroy_surface_khr(instance_, surface, nullptr);
         return 0u;
     }
+    sc->acquired_by_guest.resize(actual_imgs);
+    if ((sc_ci.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u &&
+        vk_.create_image_view && vk_.destroy_image_view) {
+        sc->host_views.resize(actual_imgs, VK_NULL_HANDLE);
+        bool views_ok = true;
+        for (uint32_t i = 0; i < actual_imgs; ++i) {
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vci.image = sc->host_images[i];
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = chosen_fmt.format;
+            vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            if (vk_.create_image_view(device_, &vci, nullptr, &sc->host_views[i]) != VK_SUCCESS ||
+                sc->host_views[i] == VK_NULL_HANDLE) {
+                views_ok = false;
+                break;
+            }
+        }
+        if (views_ok) {
+            sc->direct_capable = true;
+        } else {
+            for (VkImageView v : sc->host_views) {
+                if (v != VK_NULL_HANDLE) vk_.destroy_image_view(device_, v, nullptr);
+            }
+            sc->host_views.clear();
+        }
+    }
 
     VkSemaphoreCreateInfo sem_ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     bool sems_ok = true;
@@ -247,6 +273,9 @@ uint64_t VulkanRuntime::host_present_create(const vulkend_host_surface_desc_t *d
         for (uint32_t i = 0; i < HostSwapchain::kSyncRing; ++i) {
             if (sc->acquire_sems[i] != VK_NULL_HANDLE) vk_.destroy_semaphore(device_, sc->acquire_sems[i], nullptr);
             if (sc->present_sems[i] != VK_NULL_HANDLE) vk_.destroy_semaphore(device_, sc->present_sems[i], nullptr);
+        }
+        for (VkImageView v : sc->host_views) {
+            if (v != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, v, nullptr);
         }
         vk_.destroy_swapchain_khr(device_, swapchain, nullptr);
         vk_.destroy_surface_khr(instance_, surface, nullptr);
@@ -277,6 +306,9 @@ int VulkanRuntime::host_present_register_image(uint64_t swapchain_handle, uint32
     HostSwapchain *sc = it->second.get();
     if (img_idx >= sc->guest_images.size()) {
         sc->guest_images.resize(img_idx + 1u);
+    }
+    if (img_idx >= sc->acquired_by_guest.size()) {
+        sc->acquired_by_guest.resize(img_idx + 1u);
     }
     const uint64_t old_va = sc->guest_images[img_idx].guest_va;
     if (old_va != 0u && old_va != guest_va) {
@@ -313,12 +345,62 @@ int VulkanRuntime::host_present_acquire(uint64_t swapchain_handle, uint64_t time
         std::lock_guard<std::mutex> lk(exec_mu_);
         auto it = host_swapchains_.find(swapchain_handle);
         if (it != host_swapchains_.end() && it->second) {
-            it->second->acquired_host_idx = host_idx;
-            it->second->acquired_sync_slot = slot;
+            HostSwapchain *sc = it->second.get();
+            HostSwapchain::AcquiredSlot aslot{};
+            aslot.host_idx = host_idx;
+            aslot.sync_slot = slot;
+            aslot.acq_sem_pending = true;
+            aslot.direct_rendered = false;
+            aslot.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            sc->last_acquired = aslot;
+            if (host_idx >= sc->acquired_by_guest.size()) {
+                sc->acquired_by_guest.resize(host_idx + 1u);
+            }
+            sc->acquired_by_guest[host_idx] = aslot;
         }
         if (out_host_idx) *out_host_idx = host_idx;
     }
     return map_wsi_result(r);
+}
+
+bool VulkanRuntime::try_acquire_direct_host_rt_locked(
+    uint64_t guest_va, VkFormat fmt, uint32_t width, uint32_t height,
+    VkAttachmentLoadOp load_op, VkImage *out_img, VkImageView *out_view,
+    HostSwapchain **out_sc, uint32_t *out_guest_idx) {
+    if (!env_.host_present_direct || guest_va == 0u || host_swapchains_.empty()) return false;
+    if (host_present_rt_vas_.count(guest_va) == 0u) return false;
+    for (auto &kv : host_swapchains_) {
+        HostSwapchain *sc = kv.second.get();
+        if (!sc || !sc->direct_capable || sc->format != fmt ||
+            sc->extent.width != width || sc->extent.height != height) {
+            continue;
+        }
+        for (uint32_t gi = 0u; gi < static_cast<uint32_t>(sc->guest_images.size()); ++gi) {
+            if (sc->guest_images[gi].guest_va != guest_va) continue;
+            if (gi >= sc->acquired_by_guest.size()) continue;
+            auto &aslot = sc->acquired_by_guest[gi];
+            if (aslot.host_idx == UINT32_MAX || aslot.host_idx >= sc->host_images.size() ||
+                aslot.host_idx >= sc->host_views.size() ||
+                sc->host_views[aslot.host_idx] == VK_NULL_HANDLE) {
+                continue;
+            }
+            /* Only direct-render on LOAD if we already direct-rendered this acquired image
+             * in an earlier pass of the same frame (otherwise guest RAM preload is required). */
+            if (load_op == VK_ATTACHMENT_LOAD_OP_LOAD && !aslot.direct_rendered) {
+                return false;
+            }
+            if (aslot.acq_sem_pending && pending_present_wait_sem_ != VK_NULL_HANDLE &&
+                pending_present_wait_sem_ != sc->acquire_sems[aslot.sync_slot]) {
+                return false;
+            }
+            if (out_img) *out_img = sc->host_images[aslot.host_idx];
+            if (out_view) *out_view = sc->host_views[aslot.host_idx];
+            if (out_sc) *out_sc = sc;
+            if (out_guest_idx) *out_guest_idx = gi;
+            return true;
+        }
+    }
+    return false;
 }
 
 int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest_img_idx) {
@@ -327,7 +409,24 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
     if (it == host_swapchains_.end() || !it->second) return -1;
     HostSwapchain *sc = it->second.get();
 
-    if (sc->acquired_host_idx == UINT32_MAX) {
+    HostSwapchain::AcquiredSlot aslot{};
+    if (guest_img_idx < sc->acquired_by_guest.size() &&
+        sc->acquired_by_guest[guest_img_idx].host_idx != UINT32_MAX) {
+        aslot = sc->acquired_by_guest[guest_img_idx];
+        sc->acquired_by_guest[guest_img_idx] = HostSwapchain::AcquiredSlot{};
+        if (sc->last_acquired.host_idx == aslot.host_idx) {
+            sc->last_acquired = HostSwapchain::AcquiredSlot{};
+        }
+    } else if (sc->last_acquired.host_idx != UINT32_MAX) {
+        aslot = sc->last_acquired;
+        sc->last_acquired = HostSwapchain::AcquiredSlot{};
+        if (aslot.host_idx < sc->acquired_by_guest.size() &&
+            sc->acquired_by_guest[aslot.host_idx].host_idx == aslot.host_idx) {
+            sc->acquired_by_guest[aslot.host_idx] = HostSwapchain::AcquiredSlot{};
+        }
+    }
+
+    if (aslot.host_idx == UINT32_MAX) {
         const VkSwapchainKHR sc_vk = sc->swapchain;
         const uint32_t slot = sc->sync_cursor;
         sc->sync_cursor = (sc->sync_cursor + 1u) % HostSwapchain::kSyncRing;
@@ -343,17 +442,19 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
         if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
             return map_wsi_result(ar);
         }
-        sc->acquired_host_idx = host_idx;
-        sc->acquired_sync_slot = slot;
+        aslot.host_idx = host_idx;
+        aslot.sync_slot = slot;
+        aslot.acq_sem_pending = true;
+        aslot.direct_rendered = false;
+        aslot.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
 
-    const uint32_t host_idx = sc->acquired_host_idx;
-    const uint32_t slot = sc->acquired_sync_slot;
-    sc->acquired_host_idx = UINT32_MAX;
+    const uint32_t host_idx = aslot.host_idx;
+    const uint32_t slot = aslot.sync_slot;
     if (host_idx >= sc->host_images.size()) return -1;
 
     const VkImage dst_img = sc->host_images[host_idx];
-    const VkSemaphore acq_sem = sc->acquire_sems[slot];
+    const VkSemaphore acq_sem = aslot.acq_sem_pending ? sc->acquire_sems[slot] : VK_NULL_HANDLE;
     const VkSemaphore pres_sem = sc->present_sems[slot];
 
     /* Locate source guest resident color RT by registered VA (or fallback to last rendered RT VA). */
@@ -388,7 +489,25 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
     VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
     const int hp_ts_span = begin_gpu_pass_ts_locked(cmd, GpuPassKind::kHostPresentCopy);
 
-    if (src && src->image != VK_NULL_HANDLE && vk_.cmd_pipeline_barrier) {
+    if (aslot.direct_rendered && vk_.cmd_pipeline_barrier) {
+        /* P9.1 (v159): Direct-to-swapchain fast-path — image was rendered directly into
+         * sc->host_images[host_idx]; skip vkCmdCopyImage/vkCmdBlitImage and transition only. */
+        VkImageMemoryBarrier to_present{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        to_present.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        to_present.dstAccessMask = 0u;
+        to_present.oldLayout = aslot.layout;
+        to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_present.image = dst_img;
+        to_present.subresourceRange = color_range;
+        vk_.cmd_pipeline_barrier(
+            cmd,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0u, 0u, nullptr, 0u, nullptr, 1u, &to_present);
+        prof_wsi_host_present_direct_hits_.fetch_add(1u, std::memory_order_relaxed);
+    } else if (src && src->image != VK_NULL_HANDLE && vk_.cmd_pipeline_barrier) {
         VkImageMemoryBarrier bars[2]{};
         bars[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         bars[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
@@ -485,15 +604,24 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
     }
     end_gpu_pass_ts_locked(cmd, hp_ts_span);
 
-    pending_present_wait_sem_ = acq_sem;
+    if (acq_sem != VK_NULL_HANDLE && pending_present_wait_sem_ == VK_NULL_HANDLE) {
+        pending_present_wait_sem_ = acq_sem;
+    }
     pending_present_signal_sem_ = pres_sem;
+    sc->in_flight_presents++;
+    const VkSwapchainKHR sc_vk = sc->swapchain;
     const bool flush_ok = flush_batch_locked(nullptr, /*flush_surfaces=*/false,
                                              /*wait_gpu=*/false, nullptr,
                                              FlushReason::kPresent,
-                                             /*allow_unlock_exec=*/false);
+                                             /*allow_unlock_exec=*/true);
     pending_present_wait_sem_ = VK_NULL_HANDLE;
     pending_present_signal_sem_ = VK_NULL_HANDLE;
     if (!flush_ok) {
+        auto it2 = host_swapchains_.find(swapchain_handle);
+        if (it2 != host_swapchains_.end() && it2->second && it2->second->in_flight_presents > 0u) {
+            it2->second->in_flight_presents--;
+            host_present_cv_.notify_all();
+        }
         return -1;
     }
 
@@ -501,10 +629,11 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
     pi.waitSemaphoreCount = 1u;
     pi.pWaitSemaphores = &pres_sem;
     pi.swapchainCount = 1u;
-    pi.pSwapchains = &sc->swapchain;
+    pi.pSwapchains = &sc_vk;
     pi.pImageIndices = &host_idx;
 
     const uint64_t qseq = queue_submit_seq_next_++;
+    lk.unlock();
     VkResult pr = VK_ERROR_UNKNOWN;
     {
         std::unique_lock<std::mutex> qlk(queue_mu_);
@@ -514,6 +643,12 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
         qlk.unlock();
         queue_cv_.notify_all();
     }
+    lk.lock();
+    auto it2 = host_swapchains_.find(swapchain_handle);
+    if (it2 != host_swapchains_.end() && it2->second && it2->second->in_flight_presents > 0u) {
+        it2->second->in_flight_presents--;
+        host_present_cv_.notify_all();
+    }
     if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
         prof_wsi_host_present_hits_.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -521,9 +656,20 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
 }
 
 void VulkanRuntime::host_present_destroy(uint64_t swapchain_handle) {
-    std::lock_guard<std::mutex> lk(exec_mu_);
+    std::unique_lock<std::mutex> lk(exec_mu_);
     auto it = host_swapchains_.find(swapchain_handle);
     if (it == host_swapchains_.end() || !it->second) return;
+    host_present_cv_.wait(lk, [&]() {
+        auto cur = host_swapchains_.find(swapchain_handle);
+        return cur == host_swapchains_.end() || !cur->second || cur->second->in_flight_presents == 0u;
+    });
+    it = host_swapchains_.find(swapchain_handle);
+    if (it == host_swapchains_.end() || !it->second) return;
+    if (batch_.cmd != VK_NULL_HANDLE) {
+        (void)flush_batch_locked(nullptr, /*flush_surfaces=*/false,
+                                 /*wait_gpu=*/false, nullptr,
+                                 FlushReason::kExternal, /*allow_unlock_exec=*/false);
+    }
     if (vk_.queue_wait_idle && queue_ != VK_NULL_HANDLE) {
         std::lock_guard<std::mutex> qlk(queue_mu_);
         vk_.queue_wait_idle(queue_);
@@ -531,6 +677,11 @@ void VulkanRuntime::host_present_destroy(uint64_t swapchain_handle) {
     HostSwapchain *sc = it->second.get();
     for (const auto &gi : sc->guest_images) {
         if (gi.guest_va != 0u) host_present_rt_vas_.erase(gi.guest_va);
+    }
+    for (VkImageView v : sc->host_views) {
+        if (v != VK_NULL_HANDLE && vk_.destroy_image_view) {
+            vk_.destroy_image_view(device_, v, nullptr);
+        }
     }
     for (uint32_t i = 0; i < HostSwapchain::kSyncRing; ++i) {
         if (sc->acquire_sems[i] != VK_NULL_HANDLE && vk_.destroy_semaphore) {
@@ -558,6 +709,11 @@ void VulkanRuntime::destroy_host_swapchains_locked() {
     for (auto &kv : host_swapchains_) {
         HostSwapchain *sc = kv.second.get();
         if (!sc) continue;
+        for (VkImageView v : sc->host_views) {
+            if (v != VK_NULL_HANDLE && vk_.destroy_image_view) {
+                vk_.destroy_image_view(device_, v, nullptr);
+            }
+        }
         for (uint32_t i = 0; i < HostSwapchain::kSyncRing; ++i) {
             if (sc->acquire_sems[i] != VK_NULL_HANDLE && vk_.destroy_semaphore) {
                 vk_.destroy_semaphore(device_, sc->acquire_sems[i], nullptr);

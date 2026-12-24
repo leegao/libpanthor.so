@@ -84,7 +84,9 @@ struct GfxShaderCacheEntry {
 };
 
 struct GfxShaderLruCache {
-    static constexpr size_t kCapacity = 64u;
+    static constexpr size_t kSets = 64u;
+    static constexpr size_t kWays = 4u;
+    static constexpr size_t kCapacity = kSets * kWays; /* 256-entry 4-way set-associative (v159 P9.3) */
     GfxShaderCacheEntry entries[kCapacity];
     uint64_t tick = 0;
     uint64_t hits = 0;
@@ -115,9 +117,12 @@ static size_t scan_gfx_shader(struct vulkend_mem *mem, uint32_t as_nr, uint64_t 
     if (!vulkend_mem_read(mem, as_nr, shader_va, &first_word, 8u, VULKEND_ACCESS_READ).ok) {
         return 0;
     }
+    const size_t set_base =
+        static_cast<size_t>(((shader_va >> 4) ^ (shader_va >> 10)) & (GfxShaderLruCache::kSets - 1u)) *
+        GfxShaderLruCache::kWays;
     if (has_gen) {
-        for (size_t idx = 0; idx < GfxShaderLruCache::kCapacity; ++idx) {
-            auto &e = tl_gfx_shader_cache.entries[idx];
+        for (size_t w = 0; w < GfxShaderLruCache::kWays; ++w) {
+            auto &e = tl_gfx_shader_cache.entries[set_base + w];
             if (e.bo_gen == bo_gen && e.shader_va == shader_va && e.as_nr == as_nr &&
                 e.first_word == first_word && !e.code.empty()) {
                 bool tail_ok = true;
@@ -143,19 +148,50 @@ static size_t scan_gfx_shader(struct vulkend_mem *mem, uint32_t as_nr, uint64_t 
         tl_gfx_shader_cache.misses++;
     }
 
+    /* P9.3 (v159): Chunked 64-byte (8-instruction) reads on cache miss with 8-byte
+     * fallback at page/BO boundaries to cut vulkend_mem_read + csf_lookup_page calls up to 8x. */
     constexpr size_t kMaxInsns = 2048u;
+    constexpr size_t kChunkInsns = 8u;
+    uint64_t chunk[kChunkInsns] = {};
+    size_t chunk_valid = 0u;
     size_t max_reachable = 1u;
     for (size_t i = 0; i < kMaxInsns; ++i) {
         uint64_t raw = first_word;
         if (i > 0u) {
-            if (!vulkend_mem_read(mem, as_nr, shader_va + i * 8ULL, &raw, 8u, VULKEND_ACCESS_READ).ok ||
-                (raw == 0ULL && i >= max_reachable)) {
+            const size_t in_chunk = i & (kChunkInsns - 1u);
+            if (in_chunk == 0u || in_chunk >= chunk_valid) {
+                const size_t rem = std::min(kChunkInsns, kMaxInsns - i);
+                if (in_chunk == 0u && rem > 1u &&
+                    vulkend_mem_read(mem, as_nr, shader_va + i * 8ULL, chunk, rem * 8u,
+                                     VULKEND_ACCESS_READ).ok) {
+                    chunk_valid = rem;
+                    raw = chunk[0];
+                } else {
+                    chunk_valid = 0u;
+                    if (!vulkend_mem_read(mem, as_nr, shader_va + i * 8ULL, &raw, 8u,
+                                          VULKEND_ACCESS_READ).ok) {
+                        break;
+                    }
+                }
+            } else {
+                raw = chunk[in_chunk];
+            }
+            if (raw == 0ULL && i >= max_reachable) {
                 break;
             }
+        } else {
+            /* Prefetch instructions 1..7 in one 56-byte read when possible. */
+            if (vulkend_mem_read(mem, as_nr, shader_va + 8ULL, &chunk[1],
+                                 (kChunkInsns - 1u) * 8u, VULKEND_ACCESS_READ).ok) {
+                chunk[0] = first_word;
+                chunk_valid = kChunkInsns;
+            } else {
+                chunk_valid = 0u;
+            }
         }
-        uint8_t bytes[8];
-        std::memcpy(bytes, &raw, 8u);
-        out_code.insert(out_code.end(), bytes, bytes + 8u);
+        const size_t old_sz = out_code.size();
+        out_code.resize(old_sz + 8u);
+        std::memcpy(out_code.data() + old_sz, &raw, 8u);
 
         uint32_t iclass = static_cast<uint32_t>((raw >> 52) & 0x1Fu);
         uint32_t op1 = static_cast<uint32_t>((raw >> 48) & 0x0Fu);
@@ -176,10 +212,11 @@ static size_t scan_gfx_shader(struct vulkend_mem *mem, uint32_t as_nr, uint64_t 
     const uint64_t ch = out_code.empty() ? 0ULL : hash_shader_bytes(out_code.data(), out_code.size());
     if (out_hash) *out_hash = ch;
     if (has_gen && !out_code.empty()) {
-        size_t victim = 0u;
-        for (size_t idx = 1u; idx < GfxShaderLruCache::kCapacity; ++idx) {
-            if (tl_gfx_shader_cache.entries[idx].lru_tick < tl_gfx_shader_cache.entries[victim].lru_tick) {
-                victim = idx;
+        size_t victim = set_base;
+        for (size_t w = 1u; w < GfxShaderLruCache::kWays; ++w) {
+            if (tl_gfx_shader_cache.entries[set_base + w].lru_tick <
+                tl_gfx_shader_cache.entries[victim].lru_tick) {
+                victim = set_base + w;
             }
         }
         auto &e = tl_gfx_shader_cache.entries[victim];
@@ -2826,7 +2863,16 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                                    PreparedVulkendGfxPass *out,
                                    int debug_log) noexcept {
     if (!mem || !out) return false;
-    *out = PreparedVulkendGfxPass{};
+    /* P9.3 (v159): Preserve vector capacities across frames instead of destroying
+     * and re-allocating PreparedVulkendGfxPass buffers on every RUN_FRAGMENT. */
+    out->tiler_va = 0u;
+    out->has_draws = false;
+    out->consume_tiler = true;
+    out->passes.clear();
+    out->vs_faus.clear();
+    out->vs_vary_faus.clear();
+    out->fs_faus.clear();
+    out->vbinds.clear();
 
     uint64_t base_va = fbd_va & ~0x3FULL;
     if (base_va == 0) return false;
@@ -2852,7 +2898,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     }
     out->consume_tiler = (fbd_layer_idx + 1u >= tiler_layer_count);
 
-    std::vector<QueuedGfxDraw> draws;
+    static thread_local std::vector<QueuedGfxDraw> draws;
+    draws.clear();
     {
         std::lock_guard<std::mutex> lk(g_gfx_queue_mu);
         auto it = g_gfx_queues.find(tiler_va);
@@ -3484,6 +3531,16 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     out->vattrs.resize(n);
     out->tex_descs.resize(n);
     out->samp_descs.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        out->vs_codes[i].clear();
+        out->vary_codes[i].clear();
+        out->fs_codes[i].clear();
+        for (auto &bc : out->blend_codes[i]) bc.clear();
+        out->host_vbs[i].clear();
+        out->vattrs[i].clear();
+        out->tex_descs[i].clear();
+        out->samp_descs[i].clear();
+    }
 
     for (size_t i = 0; i < n; ++i) {
         const QueuedGfxDraw &d = draws[i];

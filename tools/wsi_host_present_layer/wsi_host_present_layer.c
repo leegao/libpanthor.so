@@ -885,7 +885,7 @@ static VkResult hp_acquire_common(DeviceState *ds, SwapchainRecord *rec,
     int rc = g_hp_acquire_fn(host_handle, timeout, &host_idx);
     VkResult vr = map_bridge_rc(rc);
     if (vr == VK_SUCCESS || vr == VK_SUBOPTIMAL_KHR) {
-        if (pImageIndex) *pImageIndex = guest_idx;
+        if (pImageIndex) *pImageIndex = (host_idx < img_count) ? host_idx : guest_idx;
         if ((semaphore != VK_NULL_HANDLE || fence != VK_NULL_HANDLE) &&
             q != VK_NULL_HANDLE && qsub) {
             VkSubmitInfo si;

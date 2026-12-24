@@ -787,6 +787,7 @@ struct LazyVulkendRouter {
 
     void submit_worker_loop() {
         try {
+        SubmitWorkItem worker_item{};
         for (;;) {
             uint32_t head = ring_head_.load(std::memory_order_relaxed);
             uint32_t tail = ring_tail_.load(std::memory_order_acquire);
@@ -810,10 +811,10 @@ struct LazyVulkendRouter {
                 continue;
             }
             worker_busy_.store(true, std::memory_order_release);
-            SubmitWorkItem item = std::move(submit_ring_[head % kSubmitRingCap]);
+            std::swap(worker_item, submit_ring_[head % kSubmitRingCap]);
             ring_head_.store(head + 1u, std::memory_order_release);
             ring_not_full_cv_.notify_one();
-            (void)exec_graphics_sync(&item.st_copy, item.prep);
+            (void)exec_graphics_sync(&worker_item.st_copy, worker_item.prep);
             async_submits_completed_.fetch_add(1u, std::memory_order_release);
         }
         } catch (...) {
@@ -834,7 +835,7 @@ struct LazyVulkendRouter {
             });
         }
         submit_ring_[tail % kSubmitRingCap].st_copy = snapshot_st(st);
-        submit_ring_[tail % kSubmitRingCap].prep = std::move(prep);
+        std::swap(submit_ring_[tail % kSubmitRingCap].prep, prep);
         ring_tail_.store(tail + 1u, std::memory_order_release);
         async_submits_enqueued_.fetch_add(1u, std::memory_order_relaxed);
         {
@@ -1323,7 +1324,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                     (g_exec_backend_mode.load(std::memory_order_relaxed) ==
                      static_cast<int>(ExecBackendMode::Valhall2Spirv));
                 if (prefer_v2s) {
-                    nterp::PreparedVulkendGfxPass prep{};
+                    static thread_local nterp::PreparedVulkendGfxPass prep{};
                     bool prepared = nterp::nterp_csf_gfx_prepare_vulkend(gfx_mem, as_nr, fbd_va, &prep, dbg_g);
                     if (prep.has_draws) {
                         const bool gfx_lockstep = is_vulkend_lockstep_env();

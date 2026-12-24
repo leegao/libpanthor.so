@@ -887,6 +887,7 @@ struct VulkendEnvConfig {
     bool lazy_flush = false;
     bool lazy_flush_explicit = false;
     bool selective_optimal_rt = true;
+    bool host_present_direct = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -1856,6 +1857,7 @@ private:
     mutable std::atomic<uint64_t> prof_timeline_marker_hits_{0u};
     mutable std::atomic<uint64_t> prof_wsi_host_present_hits_{0u};
     mutable std::atomic<uint64_t> prof_wsi_host_present_copies_{0u};
+    mutable std::atomic<uint64_t> prof_wsi_host_present_direct_hits_{0u};
     static constexpr uint32_t kTlWakeRingSize = 16u;
     mutable std::atomic<uint64_t> tl_wake_vals_[kTlWakeRingSize]{};
     mutable std::atomic<uint64_t> tl_wake_us_[kTlWakeRingSize]{};
@@ -1895,7 +1897,7 @@ private:
     uint64_t queue_submit_seq_next_ = 1u;
     uint64_t queue_submit_seq_done_ = 0u;
 
-    /* v156 P6.1 & P7.1: Host WSI swapchain management + selective OPTIMAL RT tracking */
+    /* v156 P6.1, P7.1 & v159 P9.1: Host WSI swapchain management + direct-to-swapchain RT */
     struct HostSwapchain {
         static constexpr uint32_t kSyncRing = 4u;
         uint64_t handle = 0;
@@ -1903,12 +1905,22 @@ private:
         VkSwapchainKHR swapchain = VK_NULL_HANDLE;
         VkFormat format = VK_FORMAT_UNDEFINED;
         VkExtent2D extent{0, 0};
+        bool direct_capable = false;
         std::vector<VkImage> host_images;
+        std::vector<VkImageView> host_views;
         std::array<VkSemaphore, kSyncRing> acquire_sems{};
         std::array<VkSemaphore, kSyncRing> present_sems{};
         uint32_t sync_cursor = 0;
-        uint32_t acquired_host_idx = UINT32_MAX;
-        uint32_t acquired_sync_slot = 0;
+        struct AcquiredSlot {
+            uint32_t host_idx = UINT32_MAX;
+            uint32_t sync_slot = 0;
+            bool acq_sem_pending = false;
+            bool direct_rendered = false;
+            VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        };
+        AcquiredSlot last_acquired{};
+        std::vector<AcquiredSlot> acquired_by_guest;
+        uint32_t in_flight_presents = 0;
         struct GuestImageInfo {
             uint64_t guest_va = 0;
             uint32_t width = 0;
@@ -1917,7 +1929,13 @@ private:
         };
         std::vector<GuestImageInfo> guest_images;
     };
+    bool try_acquire_direct_host_rt_locked(uint64_t guest_va, VkFormat fmt,
+                                           uint32_t width, uint32_t height,
+                                           VkAttachmentLoadOp load_op,
+                                           VkImage *out_img, VkImageView *out_view,
+                                           HostSwapchain **out_sc, uint32_t *out_guest_idx);
     void destroy_host_swapchains_locked();
+    std::condition_variable host_present_cv_;
     bool has_ext_surface_ = false;
     bool has_ext_xcb_surface_ = false;
     bool has_ext_xlib_surface_ = false;
