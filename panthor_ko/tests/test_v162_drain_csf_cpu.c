@@ -442,6 +442,70 @@ int main(void)
     destroy_syncobj(fd, sig_slow2);
     destroy_syncobj(fd, sig_dep);
 
+    /* P9.1f regression (v165): Exact PanVK staging timeline syncobj pattern.
+     * PanVK signals a single reusable internal timeline syncobj (points 1..N),
+     * transfers it to the output semaphore/fence via DRM_IOCTL_SYNCOBJ_TRANSFER,
+     * and IMMEDIATELY calls DRM_IOCTL_SYNCOBJ_RESET on the staging handle (and
+     * WSI present later resets the binary render_sem). Because drain_csf_cpu
+     * tracks refcounted dma_fence* objects directly, resetting BOTH the staging
+     * timeline syncobj and the transferred binary semaphore must NOT prevent
+     * panthor_emu_drain_csf_cpu() from blocking until the slow CSF job completes. */
+    set_gate(0);
+    uint32_t sig_staging_tl = create_syncobj(fd, 0u);
+    uint32_t sig_render_sem = create_syncobj(fd, 0u);
+
+    struct drm_panthor_sync_op stg_op;
+    memset(&stg_op, 0, sizeof(stg_op));
+    stg_op.flags = DRM_PANTHOR_SYNC_OP_SIGNAL | DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ;
+    stg_op.handle = sig_staging_tl;
+    stg_op.timeline_value = 3u;
+
+    struct drm_panthor_queue_submit qs_stg;
+    memset(&qs_stg, 0, sizeof(qs_stg));
+    qs_stg.queue_index = 0u;
+    qs_stg.stream_size = 5u * sizeof(uint64_t);
+    qs_stg.stream_addr = slow_cs_va;
+    qs_stg.latest_flush = 1u;
+    qs_stg.syncs.array = (uintptr_t)&stg_op;
+    qs_stg.syncs.count = 1u;
+    qs_stg.syncs.stride = sizeof(stg_op);
+
+    struct drm_panthor_group_submit gs_stg;
+    memset(&gs_stg, 0, sizeof(gs_stg));
+    gs_stg.group_handle = gc.group_handle;
+    gs_stg.queue_submits.array = (uintptr_t)&qs_stg;
+    gs_stg.queue_submits.count = 1u;
+    gs_stg.queue_submits.stride = sizeof(qs_stg);
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT, &gs_stg) == 0);
+
+    struct drm_syncobj_transfer xfer;
+    memset(&xfer, 0, sizeof(xfer));
+    xfer.src_handle = sig_staging_tl;
+    xfer.src_point = 3u;
+    xfer.dst_handle = sig_render_sem;
+    xfer.dst_point = 0u;
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_SYNCOBJ_TRANSFER, &xfer) == 0);
+
+    /* Immediately reset BOTH the staging timeline handle and the transferred binary handle. */
+    uint32_t both_reset[2] = { sig_staging_tl, sig_render_sem };
+    struct drm_syncobj_array reset_both;
+    memset(&reset_both, 0, sizeof(reset_both));
+    reset_both.handles = (uintptr_t)both_reset;
+    reset_both.count_handles = 2u;
+    CHECK(panthor_emu_ioctl_drm(fd, DRM_IOCTL_SYNCOBJ_RESET, &reset_both) == 0);
+
+    pthread_t th_stg;
+    CHECK(pthread_create(&th_stg, NULL, delayed_open_gate_thread, (void *)(uintptr_t)30u) == 0);
+    t0 = now_mono_ns();
+    int rc_stg = panthor_emu_drain_csf_cpu(2000000000ULL);
+    uint64_t stg_ms = (now_mono_ns() - t0) / 1000000ULL;
+    pthread_join(th_stg, NULL);
+    CHECK(rc_stg == 0);
+    CHECK(stg_ms >= 20ULL);
+
+    destroy_syncobj(fd, sig_staging_tl);
+    destroy_syncobj(fd, sig_render_sem);
+
     /* Syncobj destroy pruning: destroying recorded handles must not cause -ENOENT. */
     destroy_syncobj(fd, sig_slow);
     destroy_syncobj(fd, sig_q0);
@@ -451,10 +515,11 @@ int main(void)
     CHECK(panthor_emu_drain_csf_cpu(50000000ULL) == 0);
 
     panthor_emu_close_drm(fd);
-    printf("PASS: test_v162_drain_csf_cpu (timeout_ms=%llu multi_ms=%llu reset_ms=%llu slow_hits=%d fast_hits=%d)\n",
+    printf("PASS: test_v162_drain_csf_cpu (timeout_ms=%llu multi_ms=%llu reset_ms=%llu staging_ms=%llu slow_hits=%d fast_hits=%d)\n",
            (unsigned long long)elapsed_ms,
            (unsigned long long)multi_ms,
            (unsigned long long)rst_ms,
+           (unsigned long long)stg_ms,
            g_slow_hits, g_fast_hits);
     return 0;
 }

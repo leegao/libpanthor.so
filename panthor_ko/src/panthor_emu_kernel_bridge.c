@@ -236,181 +236,148 @@ static uint64_t panthor_syncobj_tl_lookup(uint32_t handle, uint64_t guest_point)
 	return best;
 }
 
-#define PANTHOR_MAX_PENDING_DRAIN_SYNCS 32u
+#define PANTHOR_MAX_PENDING_DRAIN_FENCES 32u
 
-struct panthor_pending_drain_sync {
+struct panthor_pending_drain_fence {
 	struct drm_file *filp;
-	u32 handle;
-	u64 point;
-	bool is_timeline;
+	struct dma_fence *fence;
 };
-static struct panthor_pending_drain_sync g_pending_drain_syncs[PANTHOR_MAX_PENDING_DRAIN_SYNCS];
-static u32 g_pending_drain_sync_count = 0u;
+static struct panthor_pending_drain_fence g_pending_drain_fences[PANTHOR_MAX_PENDING_DRAIN_FENCES];
+static u32 g_pending_drain_fence_count = 0u;
 
-static void panthor_pending_drain_sync_record(struct drm_file *filp, u32 handle,
-					      u64 point, bool is_timeline)
+/* Takes ownership of caller's dma_fence reference. */
+static void panthor_pending_drain_fence_record(struct drm_file *filp, struct dma_fence *fence)
 {
-	if (!filp || handle == 0)
+	if (!fence)
 		return;
+	if (!filp || dma_fence_is_signaled(fence)) {
+		dma_fence_put(fence);
+		return;
+	}
+	struct dma_fence *to_put[PANTHOR_MAX_PENDING_DRAIN_FENCES + 1u];
+	u32 n_put = 0u;
 	pthread_mutex_lock(&g_syncobj_tl_lock);
-	for (u32 i = 0; i < g_pending_drain_sync_count; ++i) {
-		if (g_pending_drain_syncs[i].filp == filp &&
-		    g_pending_drain_syncs[i].handle == handle) {
-			g_pending_drain_syncs[i].is_timeline = is_timeline;
-			if (is_timeline) {
-				if (point > g_pending_drain_syncs[i].point)
-					g_pending_drain_syncs[i].point = point;
-			} else {
-				g_pending_drain_syncs[i].point = 0;
-			}
-			pthread_mutex_unlock(&g_syncobj_tl_lock);
-			return;
+	/* Compact out already-signaled fences and deduplicate identical fence pointers. */
+	u32 out = 0u;
+	bool dup = false;
+	for (u32 i = 0; i < g_pending_drain_fence_count; ++i) {
+		struct dma_fence *cur = g_pending_drain_fences[i].fence;
+		if (!cur || dma_fence_is_signaled(cur)) {
+			if (cur)
+				to_put[n_put++] = cur;
+			continue;
 		}
+		if (cur == fence)
+			dup = true;
+		g_pending_drain_fences[out++] = g_pending_drain_fences[i];
 	}
-	if (g_pending_drain_sync_count >= PANTHOR_MAX_PENDING_DRAIN_SYNCS) {
-		memmove(&g_pending_drain_syncs[0], &g_pending_drain_syncs[1],
-			(PANTHOR_MAX_PENDING_DRAIN_SYNCS - 1u) * sizeof(g_pending_drain_syncs[0]));
-		g_pending_drain_sync_count = PANTHOR_MAX_PENDING_DRAIN_SYNCS - 1u;
+	g_pending_drain_fence_count = out;
+	if (dup) {
+		to_put[n_put++] = fence;
+	} else {
+		if (g_pending_drain_fence_count >= PANTHOR_MAX_PENDING_DRAIN_FENCES) {
+			to_put[n_put++] = g_pending_drain_fences[0].fence;
+			memmove(&g_pending_drain_fences[0], &g_pending_drain_fences[1],
+				(PANTHOR_MAX_PENDING_DRAIN_FENCES - 1u) * sizeof(g_pending_drain_fences[0]));
+			g_pending_drain_fence_count = PANTHOR_MAX_PENDING_DRAIN_FENCES - 1u;
+		}
+		g_pending_drain_fences[g_pending_drain_fence_count].filp = filp;
+		g_pending_drain_fences[g_pending_drain_fence_count].fence = fence;
+		g_pending_drain_fence_count++;
 	}
-	struct panthor_pending_drain_sync *dst = &g_pending_drain_syncs[g_pending_drain_sync_count++];
-	dst->filp = filp;
-	dst->handle = handle;
-	dst->point = is_timeline ? point : 0ULL;
-	dst->is_timeline = is_timeline;
 	pthread_mutex_unlock(&g_syncobj_tl_lock);
+	for (u32 i = 0; i < n_put; ++i) {
+		dma_fence_put(to_put[i]);
+	}
 }
 
-static void panthor_pending_drain_sync_clear_filp(struct drm_file *filp)
+static void panthor_pending_drain_fence_clear_filp(struct drm_file *filp)
 {
 	if (!filp)
 		return;
+	struct dma_fence *to_put[PANTHOR_MAX_PENDING_DRAIN_FENCES];
+	u32 n_put = 0u;
 	pthread_mutex_lock(&g_syncobj_tl_lock);
 	u32 out = 0u;
-	for (u32 i = 0; i < g_pending_drain_sync_count; ++i) {
-		if (g_pending_drain_syncs[i].filp != filp)
-			g_pending_drain_syncs[out++] = g_pending_drain_syncs[i];
-	}
-	g_pending_drain_sync_count = out;
-	pthread_mutex_unlock(&g_syncobj_tl_lock);
-}
-
-static void panthor_pending_drain_sync_remove(struct drm_file *filp, u32 handle)
-{
-	if (!filp || handle == 0)
-		return;
-	pthread_mutex_lock(&g_syncobj_tl_lock);
-	u32 out = 0u;
-	for (u32 i = 0; i < g_pending_drain_sync_count; ++i) {
-		if (!(g_pending_drain_syncs[i].filp == filp &&
-		      g_pending_drain_syncs[i].handle == handle)) {
-			g_pending_drain_syncs[out++] = g_pending_drain_syncs[i];
+	for (u32 i = 0; i < g_pending_drain_fence_count; ++i) {
+		if (g_pending_drain_fences[i].filp == filp) {
+			if (g_pending_drain_fences[i].fence)
+				to_put[n_put++] = g_pending_drain_fences[i].fence;
+		} else {
+			g_pending_drain_fences[out++] = g_pending_drain_fences[i];
 		}
 	}
-	g_pending_drain_sync_count = out;
+	g_pending_drain_fence_count = out;
 	pthread_mutex_unlock(&g_syncobj_tl_lock);
+	for (u32 i = 0; i < n_put; ++i) {
+		dma_fence_put(to_put[i]);
+	}
 }
 
 /*
- * Drains CPU-side CSF execution for all pending DRM_PANTHOR_GROUP_SUBMIT signal
- * syncobjs by waiting on their drm_syncobj fences via ukshim_syncobj_wait()
- * WITHOUT waiting on the host Vulkan GPU timeline. Used by Path B WSI host
- * present so Frame N's graphics passes are enqueued into vulkend before
- * host_present_submit() consumes the acquired host swapchain slot.
- *
- * Note: timeout_ns is a relative duration in nanoseconds; ukshim_syncobj_wait()
- * expects an absolute CLOCK_MONOTONIC deadline (ukshim_ktime_get_ns() + delta).
+ * Drains CPU-side CSF execution for all pending DRM_PANTHOR_GROUP_SUBMIT jobs
+ * by waiting directly on their refcounted dma_fence objects WITHOUT waiting on
+ * the host Vulkan GPU timeline. Holding dma_fence references directly (instead
+ * of drm_syncobj handles) makes the drain immune to PanVK's per-submit staging
+ * timeline syncobj transfer + immediate DRM_IOCTL_SYNCOBJ_RESET pattern and to
+ * binary semaphore resets during WSI present.
  */
 __attribute__((visibility("default")))
 int panthor_emu_drain_csf_cpu(uint64_t timeout_ns)
 {
-	struct panthor_pending_drain_sync snap[PANTHOR_MAX_PENDING_DRAIN_SYNCS];
+	const uint64_t t_trace0 = nterp_csf_bridge_trace_now_us ? nterp_csf_bridge_trace_now_us() : 0ULL;
+	struct panthor_pending_drain_fence snap[PANTHOR_MAX_PENDING_DRAIN_FENCES];
 	u32 n = 0u;
 	pthread_mutex_lock(&g_syncobj_tl_lock);
-	n = g_pending_drain_sync_count;
+	n = g_pending_drain_fence_count;
 	if (n > 0u) {
-		memcpy(snap, g_pending_drain_syncs, n * sizeof(snap[0]));
-		g_pending_drain_sync_count = 0u;
+		memcpy(snap, g_pending_drain_fences, n * sizeof(snap[0]));
+		g_pending_drain_fence_count = 0u;
 	}
 	pthread_mutex_unlock(&g_syncobj_tl_lock);
-	if (n == 0u)
-		return 0;
 
-	const uint64_t t_trace0 = nterp_csf_bridge_trace_now_us ? nterp_csf_bridge_trace_now_us() : 0ULL;
-	const u64 now_ns = ukshim_ktime_get_ns();
-	const s64 abs_deadline =
-		(timeout_ns >= (uint64_t)(INT64_MAX - (s64)now_ns))
-			? INT64_MAX
-			: ((s64)now_ns + (s64)timeout_ns);
-
-	bool visited[PANTHOR_MAX_PENDING_DRAIN_SYNCS];
-	memset(visited, 0, sizeof(visited));
 	int overall_rc = 0;
-	for (u32 i = 0; i < n; ++i) {
-		if (visited[i] || !snap[i].filp)
-			continue;
-		struct drm_file *cur_filp = snap[i].filp;
-		u32 tl_handles[PANTHOR_MAX_PENDING_DRAIN_SYNCS];
-		u64 tl_points[PANTHOR_MAX_PENDING_DRAIN_SYNCS];
-		u32 n_tl = 0u;
-		u32 bin_handles[PANTHOR_MAX_PENDING_DRAIN_SYNCS];
-		u32 n_bin = 0u;
-		for (u32 j = i; j < n; ++j) {
-			if (visited[j] || snap[j].filp != cur_filp)
-				continue;
-			visited[j] = true;
-			if (snap[j].handle == 0)
-				continue;
-			if (snap[j].is_timeline) {
-				tl_handles[n_tl] = snap[j].handle;
-				tl_points[n_tl] = snap[j].point;
-				n_tl++;
-			} else {
-				bin_handles[n_bin++] = snap[j].handle;
-			}
-		}
-		if (n_tl > 0u) {
-			int r = ukshim_syncobj_wait(cur_filp, tl_handles, tl_points, n_tl,
-						    abs_deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-			if ((r == -ENOENT || r == -EINVAL) && n_tl > 1u) {
-				r = 0;
-				for (u32 k = 0; k < n_tl; ++k) {
-					int r1 = ukshim_syncobj_wait(cur_filp, &tl_handles[k], &tl_points[k], 1u,
-								     abs_deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-					if (r1 != 0 && r1 != -ENOENT && r1 != -EINVAL && r == 0)
-						r = r1;
-				}
-			} else if (r == -ENOENT || r == -EINVAL) {
-				r = 0;
-			}
-			if (r != 0 && overall_rc == 0)
-				overall_rc = r;
-		}
-		if (n_bin > 0u) {
-			int r = ukshim_syncobj_wait(cur_filp, bin_handles, NULL, n_bin,
-						    abs_deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-			if ((r == -ENOENT || r == -EINVAL) && n_bin > 1u) {
-				r = 0;
-				for (u32 k = 0; k < n_bin; ++k) {
-					int r1 = ukshim_syncobj_wait(cur_filp, &bin_handles[k], NULL, 1u,
-								     abs_deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-					if (r1 != 0 && r1 != -ENOENT && r1 != -EINVAL && r == 0)
-						r = r1;
-				}
-			} else if (r == -ENOENT || r == -EINVAL) {
-				r = 0;
-			}
-			if (r != 0 && overall_rc == 0)
-				overall_rc = r;
-		}
-	}
-	if (overall_rc == -ETIME) {
+	if (n > 0u) {
+		const u64 now_ns = ukshim_ktime_get_ns();
+		const u64 deadline_ns =
+			(timeout_ns >= (UINT64_MAX - now_ns)) ? UINT64_MAX : (now_ns + timeout_ns);
+		const u64 ns_per_jiffy = 1000000000ULL / (u64)HZ;
+
 		for (u32 i = 0; i < n; ++i) {
-			if (snap[i].filp && snap[i].handle != 0) {
-				panthor_pending_drain_sync_record(snap[i].filp, snap[i].handle,
-								  snap[i].point, snap[i].is_timeline);
+			struct dma_fence *f = snap[i].fence;
+			if (!f || dma_fence_is_signaled(f))
+				continue;
+			const u64 cur_ns = ukshim_ktime_get_ns();
+			if (cur_ns >= deadline_ns) {
+				overall_rc = -ETIME;
+				break;
+			}
+			const u64 rem_ns = deadline_ns - cur_ns;
+			u64 jiff_u = (rem_ns + ns_per_jiffy - 1ULL) / ns_per_jiffy;
+			signed long jiff = (jiff_u >= (u64)MAX_SCHEDULE_TIMEOUT)
+						   ? (MAX_SCHEDULE_TIMEOUT - 1L)
+						   : (signed long)(jiff_u ? jiff_u : 1ULL);
+			signed long wrc = dma_fence_wait_timeout(f, false, jiff);
+			if (wrc == 0 && !dma_fence_is_signaled(f)) {
+				overall_rc = -ETIME;
+				break;
+			}
+			if (wrc < 0 && overall_rc == 0)
+				overall_rc = (int)wrc;
+		}
+
+		for (u32 i = 0; i < n; ++i) {
+			struct dma_fence *f = snap[i].fence;
+			if (!f)
+				continue;
+			if (overall_rc == -ETIME && !dma_fence_is_signaled(f)) {
+				panthor_pending_drain_fence_record(snap[i].filp, f);
+			} else {
+				dma_fence_put(f);
 			}
 		}
 	}
+
 	if (t_trace0 && nterp_csf_bridge_trace_slice) {
 		const uint64_t t_trace1 = nterp_csf_bridge_trace_now_us();
 		if (t_trace1 >= t_trace0) {
@@ -496,7 +463,10 @@ static void panthor_syncobj_tl_record_group_submit(struct drm_file *filp,
 				panthor_syncobj_tl_record(op->handle, pt, host_val);
 			}
 			if (filp) {
-				panthor_pending_drain_sync_record(filp, op->handle, pt, is_tl);
+				struct dma_fence *drain_f = NULL;
+				if (drm_syncobj_find_fence(filp, op->handle, pt, 0u, &drain_f) == 0 && drain_f) {
+					panthor_pending_drain_fence_record(filp, drain_f);
+				}
 			}
 		}
 	}
@@ -1191,7 +1161,7 @@ int panthor_emu_close_drm(int fd)
 	g_emu.stats.close_calls++;
 	slot->refcount--;
 	if (slot->refcount <= 0) {
-		panthor_pending_drain_sync_clear_filp(&slot->drm_file);
+		panthor_pending_drain_fence_clear_filp(&slot->drm_file);
 		if (g_emu.ptdev && g_emu.ptdev->base.driver && g_emu.ptdev->base.driver->postclose)
 			g_emu.ptdev->base.driver->postclose(&g_emu.ptdev->base, &slot->drm_file);
 		ukshim_drm_file_fini(&slot->drm_file);
@@ -1626,7 +1596,6 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 		pthread_mutex_unlock(&g_emu.lock);
 		if (ret < 0) { errno = -ret; return -1; }
 		panthor_syncobj_tl_clear(sd->handle);
-		panthor_pending_drain_sync_remove(filp, sd->handle);
 		return 0;
 	}
 	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)) {
@@ -1712,7 +1681,6 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 			const u32 *hs = (const u32 *)(uintptr_t)sa->handles;
 			for (u32 i = 0; i < sa->count_handles; i++) {
 				panthor_syncobj_tl_clear(hs[i]);
-				panthor_pending_drain_sync_remove(filp, hs[i]);
 			}
 		}
 		return 0;
