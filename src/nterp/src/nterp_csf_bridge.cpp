@@ -835,7 +835,16 @@ struct LazyVulkendRouter {
             });
         }
         submit_ring_[tail % kSubmitRingCap].st_copy = snapshot_st(st);
+        const uint64_t saved_tiler_va = prep.tiler_va;
+        const bool saved_consume_tiler = prep.consume_tiler;
+        const bool saved_has_draws = prep.has_draws;
         std::swap(submit_ring_[tail % kSubmitRingCap].prep, prep);
+        /* v160: Preserve scalar metadata on the caller's recycled scratch buffer
+         * (matching pre-v159 std::move semantics) so post-submit tiler queue
+         * consumption always sees the current pass's tiler_va/consume_tiler. */
+        prep.tiler_va = saved_tiler_va;
+        prep.consume_tiler = saved_consume_tiler;
+        prep.has_draws = saved_has_draws;
         ring_tail_.store(tail + 1u, std::memory_order_release);
         async_submits_enqueued_.fetch_add(1u, std::memory_order_relaxed);
         {
@@ -1333,6 +1342,8 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                         if (prepared && gfx_lockstep) {
                             snapped = collect_rt_snapshot_regions(gfx_mem, prep, &initial_snaps);
                         }
+                        const uint64_t prep_tiler_va = prep.tiler_va;
+                        const bool prep_consume_tiler = prep.consume_tiler;
                         const size_t n_prep_passes = prep.passes.size();
                         int vk_rc = prepared ? g_vulkend_router.try_run_graphics(st, prep) : -1;
                         if (dbg_g > 0) {
@@ -1431,7 +1442,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                     return 0;
                                 }
                             }
-                            if (prep.consume_tiler) nterp::nterp_csf_gfx_consume_tiler_queue(prep.tiler_va);
+                            if (prep_consume_tiler) nterp::nterp_csf_gfx_consume_tiler_queue(prep_tiler_va);
                             (void)gfx_mem;
                             g_graphics_vulkend_routed.fetch_add(1u, std::memory_order_relaxed);
                             g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
@@ -1446,8 +1457,8 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                          "[nterp_csf_bridge] VULKEND_GFX_FAIL_EARLY fbd=0x%llx draws=%zu prepared=%d rc=%d (set PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1 to opt into nterp fallback)\n",
                                          static_cast<unsigned long long>(fbd_va),
                                          prep.passes.size(), prepared ? 1 : 0, vk_rc);
-                            if (prep.tiler_va != 0u && prep.consume_tiler) {
-                                nterp::nterp_csf_gfx_consume_tiler_queue(prep.tiler_va);
+                            if (prep_tiler_va != 0u && prep_consume_tiler) {
+                                nterp::nterp_csf_gfx_consume_tiler_queue(prep_tiler_va);
                             }
                             (void)gfx_mem;
                             return -1;

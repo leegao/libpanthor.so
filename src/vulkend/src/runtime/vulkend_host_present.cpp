@@ -614,8 +614,14 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
                                              /*wait_gpu=*/false, nullptr,
                                              FlushReason::kPresent,
                                              /*allow_unlock_exec=*/true);
-    pending_present_wait_sem_ = VK_NULL_HANDLE;
-    pending_present_signal_sem_ = VK_NULL_HANDLE;
+    /* v160: Only clear if flush_batch_locked returned early before consuming our semaphores;
+     * never clobber a concurrent thread's next-frame pending_present_wait_sem_! */
+    if (acq_sem != VK_NULL_HANDLE && pending_present_wait_sem_ == acq_sem) {
+        pending_present_wait_sem_ = VK_NULL_HANDLE;
+    }
+    if (pending_present_signal_sem_ == pres_sem) {
+        pending_present_signal_sem_ = VK_NULL_HANDLE;
+    }
     if (!flush_ok) {
         auto it2 = host_swapchains_.find(swapchain_handle);
         if (it2 != host_swapchains_.end() && it2->second && it2->second->in_flight_presents > 0u) {

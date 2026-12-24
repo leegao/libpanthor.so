@@ -1143,9 +1143,11 @@ struct ComputeOverlapInfo {
 };
 
 struct VulkendV142TestAccess;
+struct VulkendV160TestAccess;
 
 class VulkanRuntime {
     friend struct VulkendV142TestAccess;
+    friend struct VulkendV160TestAccess;
 public:
     bool init(const vulkend_config_t *cfg, struct vulkend_mem *mem);
     void destroy();

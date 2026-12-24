@@ -4323,6 +4323,10 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             const uint64_t qseq = queue_submit_seq_next_++;
             const uint64_t xfer_wait_val = pending_xfer_wait_tl_;
             pending_xfer_wait_tl_ = 0u;
+            const VkSemaphore pres_wait_sem = pending_present_wait_sem_;
+            const VkSemaphore pres_sig_sem = pending_present_signal_sem_;
+            pending_present_wait_sem_ = VK_NULL_HANDLE;
+            pending_present_signal_sem_ = VK_NULL_HANDLE;
             const uint32_t sub_slot_idx = active_slot_;
             arena_commit_batch(sig_val);
             FrameSlot &slot = frame_slots_[sub_slot_idx];
@@ -4347,24 +4351,50 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             const VkPipelineStageFlags xfer_wait_stage =
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
                 VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkSemaphore wait_sems[2]{};
+            VkPipelineStageFlags wait_stages[2]{};
+            uint64_t wait_vals[2]{};
+            uint32_t wait_cnt = 0u;
+            if (xfer_wait_val != 0u) {
+                wait_sems[wait_cnt] = timeline_sem_;
+                wait_stages[wait_cnt] = xfer_wait_stage;
+                wait_vals[wait_cnt] = xfer_wait_val;
+                wait_cnt++;
+            }
+            if (pres_wait_sem != VK_NULL_HANDLE) {
+                wait_sems[wait_cnt] = pres_wait_sem;
+                wait_stages[wait_cnt] =
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+                wait_vals[wait_cnt] = 0u;
+                wait_cnt++;
+            }
+            VkSemaphore sig_sems[2]{};
+            uint64_t sig_vals[2]{};
+            uint32_t sig_cnt = 0u;
+            sig_sems[sig_cnt] = timeline_sem_;
+            sig_vals[sig_cnt] = sig_val;
+            sig_cnt++;
+            if (pres_sig_sem != VK_NULL_HANDLE) {
+                sig_sems[sig_cnt] = pres_sig_sem;
+                sig_vals[sig_cnt] = 0u;
+                sig_cnt++;
+            }
             VkTimelineSemaphoreSubmitInfo tsi{};
             tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-            tsi.signalSemaphoreValueCount = 1;
-            tsi.pSignalSemaphoreValues = &sig_val;
+            tsi.waitSemaphoreValueCount = wait_cnt;
+            tsi.pWaitSemaphoreValues = wait_cnt ? wait_vals : nullptr;
+            tsi.signalSemaphoreValueCount = sig_cnt;
+            tsi.pSignalSemaphoreValues = sig_vals;
             VkSubmitInfo si{};
             si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             si.pNext = &tsi;
             si.commandBufferCount = 1;
             si.pCommandBuffers = &cmd;
-            if (xfer_wait_val != 0u) {
-                tsi.waitSemaphoreValueCount = 1;
-                tsi.pWaitSemaphoreValues = &xfer_wait_val;
-                si.waitSemaphoreCount = 1;
-                si.pWaitSemaphores = &timeline_sem_;
-                si.pWaitDstStageMask = &xfer_wait_stage;
-            }
-            si.signalSemaphoreCount = 1;
-            si.pSignalSemaphores = &timeline_sem_;
+            si.waitSemaphoreCount = wait_cnt;
+            si.pWaitSemaphores = wait_cnt ? wait_sems : nullptr;
+            si.pWaitDstStageMask = wait_cnt ? wait_stages : nullptr;
+            si.signalSemaphoreCount = sig_cnt;
+            si.pSignalSemaphores = sig_sems;
 
             const bool prof_fine = (env_.profile_level >= 2 || !env_.trace_json_path.empty());
             VkResult vr = VK_ERROR_UNKNOWN;

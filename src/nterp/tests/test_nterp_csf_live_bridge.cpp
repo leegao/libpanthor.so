@@ -1217,6 +1217,181 @@ static int test_v159_shader_cache_4way_and_chunked_reads() {
     return 0;
 }
 
+
+static int test_v160_async_swap_consumes_multi_tiler_queues() {
+    /* v160 P9.3 regression test:
+     * Verify that enqueue_graphics_async()'s zero-alloc std::swap preserves
+     * prep.tiler_va and prep.consume_tiler so csf_vulkend_hook_cb() ALWAYS consumes
+     * the submitted tiler queue across alternating multi-tiler passes (DX11 pattern).
+     * On v159, std::swap clobbered prep.tiler_va with 0 (or an older ring slot's tiler_va),
+     * leaking unconsumed draws into subsequent frames and causing [BDA_FAULT]s. */
+    using namespace nterp;
+    FakeGuestMem mem;
+    const uint64_t kTilerVa1  = 0x80000ULL;
+    const uint64_t kTilerVa2  = 0x80800ULL;
+    const uint64_t kFbdVa1    = 0x81000ULL;
+    const uint64_t kFbdVa2    = 0x81400ULL;
+    const uint64_t kPosSpdVa  = 0x82000ULL;
+    const uint64_t kFragSpdVa = 0x82100ULL;
+    const uint64_t kPosVa     = 0x83000ULL;
+    const uint64_t kFragVa    = 0x83100ULL;
+    const uint64_t kPosFauVa  = 0x83200ULL;
+    const uint64_t kVbVa      = 0x83400ULL;
+    const uint64_t kFbVa1     = 0x84000ULL;
+    const uint64_t kFbVa2     = 0x85000ULL;
+    const uint32_t kW = 8u, kH = 8u;
+
+    const float verts[12] = {
+        -1.0f, -1.0f, 0.0f, 1.0f,
+         3.0f, -1.0f, 0.0f, 1.0f,
+        -1.0f,  3.0f, 0.0f, 1.0f,
+    };
+    mem.write(kVbVa, verts, sizeof(verts));
+
+    const uint32_t pos_fau[4] = {
+        static_cast<uint32_t>(kVbVa & 0xFFFFFFFFu),
+        static_cast<uint32_t>(kVbVa >> 32),
+        static_cast<uint32_t>(0x00FF000000000000ULL & 0xFFFFFFFFu),
+        static_cast<uint32_t>(0x00FF000000000000ULL >> 32),
+    };
+    mem.write(kPosFauVa, pos_fau, sizeof(pos_fau));
+
+    const uint64_t pos_insns[] = {
+        0x00a0440000003c3cULL,
+        0x00a0440000000404ULL,
+        0x00a0440000000404ULL,
+        0x00a0440000000404ULL,
+        0x01a3c60000008004ULL,
+        0x0060800218000006ULL,
+        0x0060810218000406ULL,
+        0x0060820218000806ULL,
+        0x0060830218000c06ULL,
+        0x0091ca000000003bULL,
+        0x01a3c8000000820aULL,
+        0x0061400218000008ULL,
+        0x0061410218000408ULL,
+        0x0061420218000808ULL,
+        0x4061430218000c08ULL,
+    };
+    mem.write(kPosVa, pos_insns, sizeof(pos_insns));
+
+    const uint64_t frag_insns[] = {
+        0x0091c000000000d0ULL,
+        0x0091c100000000c0ULL,
+        0x0091c200000000d0ULL,
+        0x4891c300000000d0ULL,
+        0x787f4008327c0084ULL,
+    };
+    mem.write(kFragVa, frag_insns, sizeof(frag_insns));
+
+    uint32_t pos_spd[4] = {};
+    pos_spd[2] = static_cast<uint32_t>(kPosVa & 0xFFFFFFFFu);
+    pos_spd[3] = static_cast<uint32_t>(kPosVa >> 32);
+    mem.write(kPosSpdVa, pos_spd, sizeof(pos_spd));
+
+    uint32_t frag_spd[4] = {};
+    frag_spd[2] = static_cast<uint32_t>(kFragVa & 0xFFFFFFFFu);
+    frag_spd[3] = static_cast<uint32_t>(kFragVa >> 32);
+    mem.write(kFragSpdVa, frag_spd, sizeof(frag_spd));
+
+    auto write_fbd = [&](uint64_t fbd_va, uint64_t tiler_va, uint64_t fb_va) {
+        uint32_t fbd_and_rtd[48] = {};
+        fbd_and_rtd[8]  = (kW - 1u) | ((kH - 1u) << 16);
+        fbd_and_rtd[10] = (kW - 1u) | ((kH - 1u) << 16);
+        fbd_and_rtd[14] = static_cast<uint32_t>(tiler_va & 0xFFFFFFFFu);
+        fbd_and_rtd[15] = static_cast<uint32_t>(tiler_va >> 32);
+        uint32_t *rtd = &fbd_and_rtd[32];
+        rtd[0]  = (1u << 26);
+        rtd[1]  = (1u << 0) | (19u << 3) | (2u << 8) | (0x688u << 16) | (1u << 31);
+        rtd[8]  = static_cast<uint32_t>(fb_va & 0xFFFFFFFFu);
+        rtd[9]  = static_cast<uint32_t>(fb_va >> 32);
+        rtd[10] = kW * 4u;
+        mem.write(fbd_va, fbd_and_rtd, sizeof(fbd_and_rtd));
+    };
+    std::vector<uint8_t> zeros(kW * kH * 4u, 0u);
+    mem.write(kFbVa1, zeros.data(), zeros.size());
+    mem.write(kFbVa2, zeros.data(), zeros.size());
+    write_fbd(kFbdVa1, kTilerVa1, kFbVa1);
+    write_fbd(kFbdVa2, kTilerVa2, kFbVa2);
+
+    vulkend_mem_ops_t mops{};
+    mops.lookup_page = [](void *u, uint32_t, uint64_t vpn, vulkend_page_info_t *out) -> bool {
+        auto *m = static_cast<FakeGuestMem *>(u);
+        void *p = FakeGuestMem::translate_cb(vpn << 12, 4096u, m);
+        if (!p) return false;
+        out->host_ptr = p;
+        out->phys_addr = vpn << 12;
+        out->perm_flags = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC;
+        out->valid = true;
+        return true;
+    };
+    struct vulkend_mem *vmem = vulkend_mem_create(&mops, &mem);
+    CHECK(vmem != nullptr);
+
+    nterp_csf_gfx_clear_queues();
+    nterp_csf_bridge_reset_stats();
+    nterp_csf_bridge_install("valhall2spirv");
+
+    const uint64_t tilers[2] = {kTilerVa1, kTilerVa2};
+    const uint64_t fbds[2]   = {kFbdVa1,   kFbdVa2};
+
+    for (int step = 0; step < 6; ++step) {
+        const uint64_t tiler_va = tilers[step & 1];
+        const uint64_t fbd_va   = fbds[step & 1];
+
+        struct csffw_emu_state st{};
+        st.translate_va_fn = FakeGuestMem::translate_cb;
+        st.translate_va_user = &mem;
+        const uint64_t pos_fau_desc = kPosFauVa | (2ULL << 56);
+        st.cshwif_regs[8]  = static_cast<uint32_t>(pos_fau_desc & 0xFFFFFFFFu);
+        st.cshwif_regs[9]  = static_cast<uint32_t>(pos_fau_desc >> 32);
+        st.cshwif_regs[16] = static_cast<uint32_t>(kPosSpdVa & 0xFFFFFFFFu);
+        st.cshwif_regs[17] = static_cast<uint32_t>(kPosSpdVa >> 32);
+        st.cshwif_regs[20] = static_cast<uint32_t>(kFragSpdVa & 0xFFFFFFFFu);
+        st.cshwif_regs[21] = static_cast<uint32_t>(kFragSpdVa >> 32);
+        st.cshwif_regs[32] = 0u;
+        st.cshwif_regs[33] = 3u;
+        st.cshwif_regs[34] = 1u;
+        st.cshwif_regs[40] = static_cast<uint32_t>(tiler_va & 0xFFFFFFFFu);
+        st.cshwif_regs[41] = static_cast<uint32_t>(tiler_va >> 32);
+        st.cshwif_regs[42] = 0u;
+        st.cshwif_regs[43] = (kW - 1u) | ((kH - 1u) << 16);
+        st.cshwif_regs[44] = 0x00000000u;
+        st.cshwif_regs[45] = 0x3f800000u;
+        st.cshwif_regs[56] = 8u;
+
+        MaliCsfGpuRunInfo idvs_info{};
+        idvs_info.opcode = 0x06u;
+        CHECK(valhall_exec_on_gpu_run(&st, &idvs_info, nullptr) == 0);
+
+        MaliCsfGpuRunInfo frag_info{};
+        frag_info.opcode = 0x07u;
+        frag_info.fbd_va = fbd_va | 3u;
+        CHECK(valhall_exec_on_gpu_run(&st, &frag_info, nullptr) == 0);
+
+        /* Immediately after RUN_FRAGMENT returns, tiler_va's draw queue MUST be empty! */
+        PreparedVulkendGfxPass check_prep{};
+        (void)nterp_csf_gfx_prepare_vulkend(vmem, 0u, fbd_va | 3u, &check_prep, 0);
+        CHECK(!check_prep.has_draws);
+        CHECK(check_prep.passes.empty());
+    }
+
+    nterp_csf_bridge_flush_pending();
+    nterp_csf_bridge_stats_t stats{};
+    nterp_csf_bridge_get_stats(&stats);
+    CHECK(stats.graphics_vulkend_routed == 6u);
+    CHECK(stats.graphics_fallbacks == 0u);
+
+    uint8_t px1[4] = {}, px2[4] = {};
+    mem.read(kFbVa1, px1, 4u);
+    mem.read(kFbVa2, px2, 4u);
+    CHECK(px1[0] == 255u && px1[1] == 0u && px1[2] == 255u && px1[3] == 255u);
+    CHECK(px2[0] == 255u && px2[1] == 0u && px2[2] == 255u && px2[3] == 255u);
+
+    vulkend_mem_destroy(vmem);
+    return 0;
+}
+
 int main() {
     if (test_decoder_dst_and_swizzle_fields() != 0) return 1;
     if (test_live_csf_compute_fau_and_iadd64() != 0) return 1;
@@ -1229,6 +1404,7 @@ int main() {
     if (test_v153_gfx_dispatch_fastpath() != 0) return 1;
     if (test_v155_scan_gfx_shader_cache() != 0) return 1;
     if (test_v159_shader_cache_4way_and_chunked_reads() != 0) return 1;
-    std::printf("test_nterp_csf_live_bridge: PASS (11/11)\n");
+    if (test_v160_async_swap_consumes_multi_tiler_queues() != 0) return 1;
+    std::printf("test_nterp_csf_live_bridge: PASS (12/12)\n");
     return 0;
 }
