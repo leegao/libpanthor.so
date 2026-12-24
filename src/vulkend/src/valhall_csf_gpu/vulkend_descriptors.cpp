@@ -163,11 +163,13 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                 const uint32_t raw_stride = plane[4] & 0x07FFFFFFu;
                 const bool is_afbc = (plane_type == 6u);
                 uint32_t bpp = 4u;
+                const uint32_t mali_code = (fmt22 >> 12) & 0xFFu;
+                vulkend_format_info_t fi{};
+                const bool have_fi =
+                    (vulkend_lookup_mali_format(static_cast<uint16_t>(mali_code), false, &fi) == VULKEND_FAULT_NONE &&
+                     fi.bytes_per_block > 0u);
                 if (is_afbc) {
-                    const uint32_t mali_code = (fmt22 >> 12) & 0xFFu;
-                    vulkend_format_info_t fi{};
-                    if (vulkend_lookup_mali_format(static_cast<uint16_t>(mali_code), false, &fi) == VULKEND_FAULT_NONE &&
-                        fi.bytes_per_block > 0u) {
+                    if (have_fi) {
                         bpp = fi.bytes_per_block;
                     }
                 } else {
@@ -180,7 +182,13 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                         case 8u: bpp = 3u; break;
                         case 9u: bpp = 6u; break;
                         case 10u: bpp = 12u; break;
-                        default: bpp = 4u; break;
+                        default:
+                            if (have_fi && !fi.is_compressed) {
+                                bpp = fi.bytes_per_block;
+                            } else {
+                                bpp = 4u;
+                            }
+                            break;
                     }
                 }
                 const bool is_u = (!is_afbc && clump_ord == 1u);
