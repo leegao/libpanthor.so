@@ -793,8 +793,8 @@ struct VulkendProfTotals {
     /* v152 P4.12 SRDT parse timing attribution (split out of vb_ib_ms) */
     double srdt_parse_ms = 0.0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
-    double gpu_pass_ms[5] = {};
-    uint64_t gpu_pass_count[5] = {};
+    double gpu_pass_ms[6] = {};
+    uint64_t gpu_pass_count[6] = {};
 };
 
 /** Reason why flush_batch_locked() submitted a VkCommandBuffer. */
@@ -813,7 +813,8 @@ enum class GpuPassKind : uint8_t {
     kRtPreloadUmaG2g = 2,
     kComputeDispatch = 3,
     kBarrier = 4,
-    kCount = 5,
+    kHostPresentCopy = 5,
+    kCount = 6,
 };
 
 struct GpuPassSpan {
@@ -1377,7 +1378,8 @@ private:
     void unregister_resident_image_range_locked(const ResidentSurfaceKey &key);
     bool decode_srt_tables_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
                                          const std::vector<vulkend::gpu::SrtTable> **out_tables,
-                                         bool tex_samp_only = false);
+                                         bool tex_samp_only = false,
+                                         bool ignore_non_attr_bufs = false);
     uint8_t *acquire_bda_snap_locked(size_t size_bytes);
     void release_bda_snaps_locked(std::vector<std::pair<uint8_t *, size_t>> &snaps);
     /**
@@ -1589,15 +1591,18 @@ private:
         uint64_t srdt_va = 0;
         uint32_t table_count = 0;
         bool tex_samp_only = false;
+        bool ignore_non_attr_bufs = false;
         bool operator==(const SrdtCacheKey &o) const {
-            return as_nr == o.as_nr && srdt_va == o.srdt_va && table_count == o.table_count && tex_samp_only == o.tex_samp_only;
+            return as_nr == o.as_nr && srdt_va == o.srdt_va && table_count == o.table_count &&
+                   tex_samp_only == o.tex_samp_only && ignore_non_attr_bufs == o.ignore_non_attr_bufs;
         }
     };
     struct SrdtCacheKeyHash {
         size_t operator()(const SrdtCacheKey &k) const {
             uint64_t h = k.srdt_va ^ (static_cast<uint64_t>(k.as_nr) * 0x9e3779b97f4a7c15ULL) ^
                          (static_cast<uint64_t>(k.table_count) << 40) ^
-                         (k.tex_samp_only ? 0x517cc1b727220a95ULL : 0ULL);
+                         (k.tex_samp_only ? 0x517cc1b727220a95ULL : 0ULL) ^
+                         (k.ignore_non_attr_bufs ? 0x2545f4914f6cdd1dULL : 0ULL);
             h ^= h >> 30;
             h *= 0xbf58476d1ce4e5b9ULL;
             h ^= h >> 27;
@@ -1607,6 +1612,7 @@ private:
     struct CachedSrdtEntry {
         uint64_t dir_hash = 0;
         uint64_t tables_hash = 0;
+        uint64_t attr_buf_tables_mask = 0;
         uint64_t dir_bo_gen = 0;
         bool dir_bo_no_mmap = false;
         uint64_t uma_write_epoch = 0;
@@ -1625,15 +1631,18 @@ private:
         uint32_t table_count = 0;
         uint64_t dir_hash = 0;
         bool tex_samp_only = false;
+        bool ignore_non_attr_bufs = false;
         bool operator==(const SrdtDirHashKey &o) const {
-            return as_nr == o.as_nr && table_count == o.table_count && dir_hash == o.dir_hash && tex_samp_only == o.tex_samp_only;
+            return as_nr == o.as_nr && table_count == o.table_count && dir_hash == o.dir_hash &&
+                   tex_samp_only == o.tex_samp_only && ignore_non_attr_bufs == o.ignore_non_attr_bufs;
         }
     };
     struct SrdtDirHashKeyHash {
         size_t operator()(const SrdtDirHashKey &k) const {
             uint64_t h = k.dir_hash ^ (static_cast<uint64_t>(k.as_nr) << 48) ^
                          (static_cast<uint64_t>(k.table_count) << 32) ^
-                         (k.tex_samp_only ? 0x517cc1b727220a95ULL : 0ULL);
+                         (k.tex_samp_only ? 0x517cc1b727220a95ULL : 0ULL) ^
+                         (k.ignore_non_attr_bufs ? 0x2545f4914f6cdd1dULL : 0ULL);
             h ^= h >> 33;
             h *= 0xff51afd7ed558ccdULL;
             h ^= h >> 33;

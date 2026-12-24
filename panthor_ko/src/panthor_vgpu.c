@@ -164,6 +164,17 @@ struct panthor_vgpu {
 
 	struct vgpu_as_state as[PANTHOR_VGPU_MAX_AS];
 	struct vgpu_irq_slot irqs[PANTHOR_IRQ_COUNT];
+
+	/* v158 P8.4a: Cached AS0 MCU shared-interface & CS ring host pointers,
+	 * invalidated in O(1) whenever vgpu->as[0].tlb_gen changes. */
+	uint64_t as0_cache_gen;
+	volatile uint32_t *as0_csg_in[4];
+	volatile uint32_t *as0_csg_out[4];
+	volatile uint32_t *as0_cs_in[4][8];
+	uint64_t as0_rb_in_va[4][8];
+	uint64_t as0_rb_out_va[4][8];
+	volatile uint64_t *as0_p_insert[4][8];
+	volatile uint64_t *as0_p_extract[4][8];
 };
 
 static uint64_t now_ns(void)
@@ -328,29 +339,39 @@ static void vgpu_csf_gpu_run_hook(struct csffw_emu_state *st,
 
 static bool vgpu_as0_write32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint32_t val);
 static bool vgpu_as0_read32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint32_t *out);
-static bool vgpu_as0_read64_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint64_t *out)
-{
-	struct panthor_lpae_walk_result w;
-	if (!panthor_vgpu_translate_as(vgpu, 0, (uint64_t)mcu_va, &w))
-		return false;
-	*out = *(volatile uint64_t *)w.host_va;
-	return true;
-}
-
 static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uint32_t filter_db)
 {
 	if (!vgpu->as[0].transtab)
 		return;
+	const uint64_t as0_gen = __atomic_load_n(&vgpu->as[0].tlb_gen, __ATOMIC_ACQUIRE);
+	if (as0_gen == 0ULL || vgpu->as0_cache_gen != as0_gen) {
+		memset(vgpu->as0_csg_in, 0, sizeof(vgpu->as0_csg_in));
+		memset(vgpu->as0_csg_out, 0, sizeof(vgpu->as0_csg_out));
+		memset(vgpu->as0_cs_in, 0, sizeof(vgpu->as0_cs_in));
+		memset(vgpu->as0_rb_in_va, 0, sizeof(vgpu->as0_rb_in_va));
+		memset(vgpu->as0_rb_out_va, 0, sizeof(vgpu->as0_rb_out_va));
+		memset(vgpu->as0_p_insert, 0, sizeof(vgpu->as0_p_insert));
+		memset(vgpu->as0_p_extract, 0, sizeof(vgpu->as0_p_extract));
+		vgpu->as0_cache_gen = as0_gen;
+	}
 	uint32_t base = 0x04000000U;
 	for (uint32_t g = 0; g < 4U; g++) {
-		uint32_t csg_in  = base + 0x2000U + g * 0x200U;
-		uint32_t csg_out = csg_in + 0x100U;
-		struct panthor_lpae_walk_result w_in, w_out;
-		if (!panthor_vgpu_translate_as(vgpu, 0, csg_in, &w_in) ||
-		    !panthor_vgpu_translate_as(vgpu, 0, csg_out, &w_out))
-			continue;
-		volatile uint32_t *csg_in_p  = (volatile uint32_t *)w_in.host_va;
-		volatile uint32_t *csg_out_p = (volatile uint32_t *)w_out.host_va;
+		volatile uint32_t *csg_in_p  = vgpu->as0_csg_in[g];
+		volatile uint32_t *csg_out_p = vgpu->as0_csg_out[g];
+		if (!csg_in_p || !csg_out_p) {
+			uint32_t csg_in  = base + 0x2000U + g * 0x200U;
+			uint32_t csg_out = csg_in + 0x100U;
+			struct panthor_lpae_walk_result w_in, w_out;
+			if (!panthor_vgpu_translate_as(vgpu, 0, csg_in, &w_in) ||
+			    !panthor_vgpu_translate_as(vgpu, 0, csg_out, &w_out))
+				continue;
+			csg_in_p  = (volatile uint32_t *)w_in.host_va;
+			csg_out_p = (volatile uint32_t *)w_out.host_va;
+			if (as0_gen != 0ULL) {
+				vgpu->as0_csg_in[g] = csg_in_p;
+				vgpu->as0_csg_out[g] = csg_out_p;
+			}
+		}
 		uint32_t csg_req = csg_in_p[0];
 		if ((csg_req & 7U) != 1U /* CSG_STATE_START */)
 			continue;
@@ -384,10 +405,15 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 			bool pass_progress = false;
 			for (uint32_t s = 0; s < 8U; s++) {
 				uint32_t cs_in = base + 0x3000U + (g * 8U + s) * 0x200U;
-				struct panthor_lpae_walk_result w_cs;
-				if (!panthor_vgpu_translate_as(vgpu, 0, cs_in, &w_cs))
-					continue;
-				volatile uint32_t *cs_in_p = (volatile uint32_t *)w_cs.host_va;
+				volatile uint32_t *cs_in_p = vgpu->as0_cs_in[g][s];
+				if (!cs_in_p) {
+					struct panthor_lpae_walk_result w_cs;
+					if (!panthor_vgpu_translate_as(vgpu, 0, cs_in, &w_cs))
+						continue;
+					cs_in_p = (volatile uint32_t *)w_cs.host_va;
+					if (as0_gen != 0ULL)
+						vgpu->as0_cs_in[g][s] = cs_in_p;
+				}
 				uint32_t cs_req = cs_in_p[0];
 				if ((cs_req & 7U) != 1U /* CS_STATE_START */)
 					continue;
@@ -396,22 +422,31 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 				    filter_db != 0 && cs_db != 0 && cs_db != filter_db)
 					continue;
 
-				uint64_t rb_base = 0, rb_in_va = 0, rb_out_va = 0;
+				/* cs_in is 0x200-aligned inside a single 4 KiB page; read 64-bit ring fields directly. */
 				uint32_t rb_size = cs_in_p[0x18 / 4];
-				vgpu_as0_read64_unlocked(vgpu, cs_in + 0x10U, &rb_base);
-				vgpu_as0_read64_unlocked(vgpu, cs_in + 0x30U, &rb_in_va);
-				vgpu_as0_read64_unlocked(vgpu, cs_in + 0x38U, &rb_out_va);
+				uint64_t rb_base   = *(const volatile uint64_t *)((const volatile uint8_t *)cs_in_p + 0x10U);
+				uint64_t rb_in_va  = *(const volatile uint64_t *)((const volatile uint8_t *)cs_in_p + 0x30U);
+				uint64_t rb_out_va = *(const volatile uint64_t *)((const volatile uint8_t *)cs_in_p + 0x38U);
 				if (!rb_base || !rb_size || !rb_in_va || !rb_out_va)
 					continue;
 
 				/* ringbuf_input & ringbuf_output live in MCU FW VM (AS 0); ringbuf_base lives in user VM (AS as_nr). */
-				struct panthor_lpae_walk_result w_rbin, w_rbout;
-				if (!panthor_vgpu_translate_as(vgpu, 0, rb_in_va, &w_rbin) ||
-				    !panthor_vgpu_translate_as(vgpu, 0, rb_out_va, &w_rbout))
-					continue;
-
-				volatile uint64_t *p_insert  = (volatile uint64_t *)w_rbin.host_va;
-				volatile uint64_t *p_extract = (volatile uint64_t *)w_rbout.host_va;
+				volatile uint64_t *p_insert  = (vgpu->as0_rb_in_va[g][s] == rb_in_va) ? vgpu->as0_p_insert[g][s] : NULL;
+				volatile uint64_t *p_extract = (vgpu->as0_rb_out_va[g][s] == rb_out_va) ? vgpu->as0_p_extract[g][s] : NULL;
+				if (!p_insert || !p_extract) {
+					struct panthor_lpae_walk_result w_rbin, w_rbout;
+					if (!panthor_vgpu_translate_as(vgpu, 0, rb_in_va, &w_rbin) ||
+					    !panthor_vgpu_translate_as(vgpu, 0, rb_out_va, &w_rbout))
+						continue;
+					p_insert  = (volatile uint64_t *)w_rbin.host_va;
+					p_extract = (volatile uint64_t *)w_rbout.host_va;
+					if (as0_gen != 0ULL) {
+						vgpu->as0_rb_in_va[g][s] = rb_in_va;
+						vgpu->as0_rb_out_va[g][s] = rb_out_va;
+						vgpu->as0_p_insert[g][s] = p_insert;
+						vgpu->as0_p_extract[g][s] = p_extract;
+					}
+				}
 				uint64_t insert_val = *p_insert;
 				uint64_t extract_val = *p_extract;
 				bool was_blocked = vgpu->cs_blocked[g][s];
@@ -1480,7 +1515,7 @@ bool panthor_vgpu_walk_lpae_48bit(uint64_t pgd_gpa, uint64_t iova,
  * Keyed by (vgpu, as_nr, tlb_gen, page_va); invalidated in O(1) whenever AS_COMMAND,
  * AS_TRANSTAB, AS_TRANSCFG, or GPU soft/hard reset bumps vgpu->as[as_nr].tlb_gen.
  * Only positive (valid) translations are cached, so new mappings never suffer stale misses. */
-#define PANTHOR_SW_TLB_ENTRIES 256U
+#define PANTHOR_SW_TLB_ENTRIES 1024U
 struct panthor_sw_tlb_entry {
 	const struct panthor_vgpu *vgpu;
 	uint64_t tlb_gen;

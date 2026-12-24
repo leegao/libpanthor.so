@@ -464,7 +464,13 @@ bool decode_srt_tables_ex(struct vulkend_mem *mem,
         out_tables->push_back(std::move(tbl));
     }
 
+    if (table_cache && table_cache->out_attr_buf_tables_mask) {
+        *table_cache->out_attr_buf_tables_mask = 0ULL;
+    }
     for (const auto &pa : pending_attrs) {
+        if (table_cache && table_cache->out_attr_buf_tables_mask && pa.buf_table < 64u) {
+            *table_cache->out_attr_buf_tables_mask |= (1ULL << pa.buf_table);
+        }
         uint64_t buf_va = 0;
         uint64_t buf_bytes = 0;
         if (pa.buf_table < out_tables->size()) {

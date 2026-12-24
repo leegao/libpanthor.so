@@ -1964,8 +1964,9 @@ void VulkanRuntime::init_env_config() {
     env_.exec_lock_split = env_bool("VULKEND_EXEC_LOCK_SPLIT", true);
     env_.timeline_spin_backoff = env_bool("VULKEND_TIMELINE_SPIN_BACKOFF", false);
     env_.timeline_marker_poll = env_bool("VULKEND_TIMELINE_MARKER_POLL", true);
-    /* v157: Auto-default lazy_flush to OFF on Path A (avoids CPU-GPU serialization before
-     * SYNCOBJ_WAIT) and ON automatically when Path B (--wsi-host-present) is active. */
+    /* v158: Default lazy_flush OFF on both Path A and Path B (v157 0837 vs 0835 proved
+     * VULKEND_LAZY_FLUSH=0 adds +445 FPS on Path B VK with zero DX11 regression).
+     * Explicit VULKEND_LAZY_FLUSH=1 remains available as an opt-in switch. */
     const char *lf_env = std::getenv("VULKEND_LAZY_FLUSH");
     env_.lazy_flush_explicit = (lf_env != nullptr && lf_env[0] != '\0');
     env_.lazy_flush = env_bool("VULKEND_LAZY_FLUSH", false);
@@ -2435,7 +2436,9 @@ void VulkanRuntime::emit_prof_summary_locked() {
             const uint64_t cmp_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kComputeDispatch)];
             const double bar_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kBarrier)];
             const uint64_t bar_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kBarrier)];
-            const double accounted_ms = gfx_ms + g2g_ms + rtp_ms + cmp_ms + bar_ms;
+            const double hp_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kHostPresentCopy)];
+            const uint64_t hp_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kHostPresentCopy)];
+            const double accounted_ms = gfx_ms + g2g_ms + rtp_ms + cmp_ms + bar_ms + hp_ms;
             const double cmd_overhead_ms = std::max(0.0, prof_totals_.gpu_time_ms - accounted_ms);
             const double pct = (prof_totals_.gpu_time_ms > 0.0)
                                    ? (100.0 * accounted_ms / prof_totals_.gpu_time_ms)
@@ -2447,13 +2450,15 @@ void VulkanRuntime::emit_prof_summary_locked() {
                          "[vulkend:prof:gpu_passes] total_gpu_ms=%.2f accounted_ms=%.2f (%.1f%%) "
                          "gfx_pass=%.2fms(n=%llu,avg=%.1fus) comp_g2g_bda=%.2fms(n=%llu,avg=%.1fus) "
                          "rt_preload_uma_g2g=%.2fms(n=%llu,avg=%.1fus) compute=%.2fms(n=%llu,avg=%.1fus) "
-                         "barriers=%.2fms(n=%llu,avg=%.1fus) cmd_overhead=%.2fms(avg=%.1fus)\n",
+                         "barriers=%.2fms(n=%llu,avg=%.1fus) host_present_copy=%.2fms(n=%llu,avg=%.1fus) "
+                         "cmd_overhead=%.2fms(avg=%.1fus)\n",
                          prof_totals_.gpu_time_ms, accounted_ms, pct,
                          gfx_ms, static_cast<unsigned long long>(gfx_n), avg_us(gfx_ms, gfx_n),
                          g2g_ms, static_cast<unsigned long long>(g2g_n), avg_us(g2g_ms, g2g_n),
                          rtp_ms, static_cast<unsigned long long>(rtp_n), avg_us(rtp_ms, rtp_n),
                          cmp_ms, static_cast<unsigned long long>(cmp_n), avg_us(cmp_ms, cmp_n),
                          bar_ms, static_cast<unsigned long long>(bar_n), avg_us(bar_ms, bar_n),
+                         hp_ms, static_cast<unsigned long long>(hp_n), avg_us(hp_ms, hp_n),
                          cmd_overhead_ms, avg_us(cmd_overhead_ms, prof_totals_.gpu_batches));
         }
         std::fflush(stderr);
@@ -7788,9 +7793,7 @@ int VulkanRuntime::flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *
             : (arena_.capacity - arena_.tail + arena_.head);
         const bool arena_high_water = (arena_.capacity > 0u && arena_used > (arena_.capacity * 3u) / 4u);
         bool ok = true;
-        const bool effective_lazy_flush =
-            env_.lazy_flush_explicit ? env_.lazy_flush : !host_present_rt_vas_.empty();
-        if (effective_lazy_flush && has_timeline_sem_ && max_inflight_ > 1u &&
+        if (env_.lazy_flush && has_timeline_sem_ && max_inflight_ > 1u &&
             had_open_cmd && open_passes < 4u && !arena_high_water) {
             (void)reserve_pending_timeline_locked();
             batch_had_lazy_sync_ = true;

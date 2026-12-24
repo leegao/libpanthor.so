@@ -384,7 +384,9 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
         return -1;
     }
     VkCommandBuffer cmd = batch_.cmd;
+    close_active_render_pass_locked(cmd);
     VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    const int hp_ts_span = begin_gpu_pass_ts_locked(cmd, GpuPassKind::kHostPresentCopy);
 
     if (src && src->image != VK_NULL_HANDLE && vk_.cmd_pipeline_barrier) {
         VkImageMemoryBarrier bars[2]{};
@@ -481,6 +483,7 @@ int VulkanRuntime::host_present_submit(uint64_t swapchain_handle, uint32_t guest
             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
             0u, 0u, nullptr, 0u, nullptr, 1u, &to_present);
     }
+    end_gpu_pass_ts_locked(cmd, hp_ts_span);
 
     pending_present_wait_sem_ = acq_sem;
     pending_present_signal_sem_ = pres_sem;

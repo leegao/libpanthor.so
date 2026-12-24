@@ -212,6 +212,7 @@ struct SrtTableCacheLookup {
                   const SrtTable &tbl) = nullptr;
     void *user = nullptr;
     bool tex_samp_only = false;
+    uint64_t *out_attr_buf_tables_mask = nullptr;
 };
 
 /**
