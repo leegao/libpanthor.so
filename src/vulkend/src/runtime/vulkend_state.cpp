@@ -1059,6 +1059,50 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         return acc ? acc : 1ULL;
     };
 
+    auto hash_table_surfaces = [&](uint32_t tbl_as, const vulkend::gpu::SrtTable &tbl, bool *ok_out) -> uint64_t {
+        uint64_t acc = 0x5355524631ULL;
+        bool all_ok = true;
+        for (const auto &td : tbl.textures) {
+            if (td.is_attr || td.surfaces_va == 0u) continue;
+            bool pok = false;
+            const uint64_t ph = fast_hash64_guest(mem_, tbl_as, td.surfaces_va, 32u, &pok);
+            if (!pok) {
+                all_ok = false;
+                break;
+            }
+            acc = (acc ^ ph ^ (td.surfaces_va * 0xbf58476d1ce4e5b9ULL)) * 0x94d049bb133111ebULL;
+        }
+        if (ok_out) *ok_out = all_ok;
+        return acc ? acc : 1ULL;
+    };
+
+    auto hash_all_surfaces = [&](uint32_t tbl_as, const std::vector<vulkend::gpu::SrtTable> &tbls, bool *ok_out) -> uint64_t {
+        uint64_t acc = 0ULL;
+        bool all_ok = true;
+        for (const auto &tbl : tbls) {
+            bool has_surf = false;
+            for (const auto &td : tbl.textures) {
+                if (!td.is_attr && td.surfaces_va != 0u) {
+                    has_surf = true;
+                    break;
+                }
+            }
+            if (!has_surf) continue;
+            bool tok = false;
+            const uint64_t sh = hash_table_surfaces(tbl_as, tbl, &tok);
+            if (!tok) {
+                all_ok = false;
+                break;
+            }
+            acc = ((acc ? acc : 0x5355524632ULL) ^ sh ^
+                   (static_cast<uint64_t>(tbl.table_idx) * 0xbf58476d1ce4e5b9ULL)) *
+                  0x94d049bb133111ebULL;
+            if (acc == 0ULL) acc = 1ULL;
+        }
+        if (ok_out) *ok_out = all_ok;
+        return acc;
+    };
+
     const size_t dir_bytes = static_cast<size_t>(clamped) * 16u;
     const SrdtCacheKey key{as_nr, srdt_va, clamped, tex_samp_only, ignore_non_attr_bufs};
     if (srdt_batch_alias_seq_ != batch_seq_ || srdt_batch_alias_uma_epoch_ != uma_write_epoch_) {
@@ -1100,6 +1144,14 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
                         tables_clean = false;
                         break;
                     }
+                    for (const auto &td : tbl.textures) {
+                        if (td.is_attr || td.surfaces_va == 0u) continue;
+                        if (has_pending_uma_writes_overlapping_locked(as_nr, td.surfaces_va, 32u)) {
+                            tables_clean = false;
+                            break;
+                        }
+                    }
+                    if (!tables_clean) break;
                 }
             }
             if (tables_clean) {
@@ -1172,7 +1224,13 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     if (match_it != srdt_cache_.end()) {
         bool pay_ok = false;
         const uint64_t pay_hash = hash_tables_payload(match_it->second.tables, match_it->second.attr_buf_tables_mask, &match_it->second.attr_buf_entries, &pay_ok);
-        if (pay_ok && pay_hash == match_it->second.tables_hash) {
+        bool surf_ok = true;
+        const uint64_t surf_hash =
+            (pay_ok && pay_hash == match_it->second.tables_hash)
+                ? hash_all_surfaces(as_nr, match_it->second.tables, &surf_ok)
+                : 0ULL;
+        if (pay_ok && pay_hash == match_it->second.tables_hash &&
+            surf_ok && surf_hash == match_it->second.surfaces_hash) {
             match_it->second.lru_tick = ++srdt_cache_lru_;
             match_it->second.uma_write_epoch = uma_write_epoch_;
             if (match_it == existing_it) {
@@ -1213,22 +1271,6 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     }
 
     const bool had_dir_match = (match_it != srdt_cache_.end());
-    auto hash_table_surfaces = [&](uint32_t tbl_as, const vulkend::gpu::SrtTable &tbl, bool *ok_out) -> uint64_t {
-        uint64_t acc = 0x5355524631ULL;
-        bool all_ok = true;
-        for (const auto &td : tbl.textures) {
-            if (td.is_attr || td.surfaces_va == 0u) continue;
-            bool pok = false;
-            const uint64_t ph = fast_hash64_guest(mem_, tbl_as, td.surfaces_va, 32u, &pok);
-            if (!pok) {
-                all_ok = false;
-                break;
-            }
-            acc = (acc ^ ph ^ (td.surfaces_va * 0xbf58476d1ce4e5b9ULL)) * 0x94d049bb133111ebULL;
-        }
-        if (ok_out) *ok_out = all_ok;
-        return acc ? acc : 1ULL;
-    };
     struct SrtTableCacheCtx {
         VulkanRuntime *rt;
         decltype(hash_table_surfaces) *hash_surfs;
@@ -1374,6 +1416,15 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         return true;
     }
 
+    bool surf_ok = true;
+    const uint64_t surf_hash = hash_all_surfaces(as_nr, decoded, &surf_ok);
+    if (!surf_ok) {
+        static thread_local std::vector<vulkend::gpu::SrtTable> s_fallback3;
+        s_fallback3 = std::move(decoded);
+        *out_tables = &s_fallback3;
+        return true;
+    }
+
     if (srdt_cache_.size() >= kMaxSrdtCacheEntries && srdt_cache_.find(key) == srdt_cache_.end()) {
         auto victim = srdt_cache_.begin();
         for (auto it = srdt_cache_.begin(); it != srdt_cache_.end(); ++it) {
@@ -1394,6 +1445,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     auto &entry = srdt_cache_[key];
     entry.dir_hash = dir_hash;
     entry.tables_hash = pay_hash;
+    entry.surfaces_hash = surf_hash;
     entry.attr_buf_tables_mask = decoded_attr_buf_mask;
     entry.attr_buf_entries = std::move(decoded_attr_buf_entries);
     if (!has_dir_bo_gen && env_.bo_gen_tracking) {

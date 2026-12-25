@@ -1623,6 +1623,7 @@ private:
     struct CachedSrdtEntry {
         uint64_t dir_hash = 0;
         uint64_t tables_hash = 0;
+        uint64_t surfaces_hash = 0;
         uint64_t attr_buf_tables_mask = 0;
         std::vector<uint32_t> attr_buf_entries;
         uint64_t dir_bo_gen = 0;
