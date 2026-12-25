@@ -5527,44 +5527,100 @@ int VulkanRuntime::notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_p
     if (as_nr >= kMaxGpuPtAs || !host_ptr || size_bytes == 0u) return 0;
 
     std::lock_guard<std::mutex> lock(exec_mu_);
-    uint64_t uma_bda = 0ULL;
     const uint64_t aligned_va = guest_va & ~0xFFFULL;
-    if (!resolve_uma_bda(host_ptr, &uma_bda) || uma_bda == 0ULL) {
-        if (non_uma_mapped_vas_[as_nr].insert(aligned_va).second) {
-            non_uma_va_mappings_[as_nr]++;
-        }
-        return 0;
-    }
-    if (non_uma_mapped_vas_[as_nr].erase(aligned_va) > 0u && non_uma_va_mappings_[as_nr] > 0u) {
-        non_uma_va_mappings_[as_nr]--;
-    }
-    uma_va_mappings_[as_nr]++;
-    const uint64_t aligned_bda = uma_bda & ~0xFFFULL;
+    const size_t head_off = static_cast<size_t>(guest_va - aligned_va);
     const size_t aligned_sz = static_cast<size_t>(
-        ((guest_va - aligned_va) + static_cast<uint64_t>(size_bytes) + 0xFFFULL) & ~0xFFFULL);
+        (static_cast<uint64_t>(head_off) + static_cast<uint64_t>(size_bytes) + 0xFFFULL) & ~0xFFFULL);
     if (aligned_sz == 0u) return 0;
+    const uint8_t *aligned_host = static_cast<const uint8_t *>(host_ptr) - head_off;
+
+    auto resolve_uma_bda_span = [&](const void *ptr, size_t max_bytes,
+                                    uint64_t *out_bda, size_t *out_run_bytes) -> bool {
+        if (imported_slabs_.empty() || !ptr || max_bytes == 0u || !out_bda || !out_run_bytes) {
+            return false;
+        }
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto &slab : imported_slabs_) {
+                if (addr >= slab.host_base && (addr - slab.host_base) + 4096u <= slab.size_bytes) {
+                    const size_t rel = static_cast<size_t>(addr - slab.host_base);
+                    const size_t avail = (slab.size_bytes - rel) & ~0xFFFULL;
+                    const size_t run = std::min(avail, max_bytes);
+                    if (run >= 4096u) {
+                        *out_bda = slab.bda_base + static_cast<uint64_t>(rel);
+                        *out_run_bytes = run;
+                        return true;
+                    }
+                }
+            }
+            if (pass == 0 && has_lazy_uma_arenas_.load(std::memory_order_acquire) &&
+                ensure_lazy_uma_chunk_for_ptr(ptr, 4096u)) {
+                continue;
+            }
+            break;
+        }
+        return false;
+    };
 
     auto ops = make_gpu_pt_ops();
-    if (!gpu_pts_[as_nr]) {
-        auto pt = std::make_unique<vulkend::runtime::PersistentGpuPageTable>();
-        if (!pt->init(ops, gpu_pt_scratch_.bda())) {
+    bool pt_ready = (gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized());
+    uint32_t total_new_leaves = 0u;
+    size_t mapped_runs = 0u;
+    uint64_t first_bda = 0ULL;
+
+    size_t cur_off = 0u;
+    while (cur_off < aligned_sz) {
+        const uint64_t cur_va = aligned_va + static_cast<uint64_t>(cur_off);
+        const uint8_t *cur_host = aligned_host + cur_off;
+        const size_t rem = aligned_sz - cur_off;
+
+        uint64_t cur_bda = 0ULL;
+        size_t run_bytes = 0u;
+        if (!resolve_uma_bda_span(cur_host, rem, &cur_bda, &run_bytes) || cur_bda == 0ULL) {
+            if (non_uma_mapped_vas_[as_nr].insert(cur_va).second) {
+                non_uma_va_mappings_[as_nr]++;
+            }
+            cur_off += 4096u;
+            continue;
+        }
+
+        if (!pt_ready) {
+            auto pt = std::make_unique<vulkend::runtime::PersistentGpuPageTable>();
+            if (!pt->init(ops, gpu_pt_scratch_.bda())) {
+                return -1;
+            }
+            gpu_pts_[as_nr] = std::move(pt);
+            pt_ready = true;
+        }
+
+        if (!non_uma_mapped_vas_[as_nr].empty()) {
+            for (size_t eoff = 0u; eoff < run_bytes; eoff += 4096u) {
+                if (non_uma_mapped_vas_[as_nr].erase(cur_va + static_cast<uint64_t>(eoff)) > 0u &&
+                    non_uma_va_mappings_[as_nr] > 0u) {
+                    non_uma_va_mappings_[as_nr]--;
+                }
+            }
+        }
+        uma_va_mappings_[as_nr]++;
+
+        uint32_t new_leaves = 0u;
+        if (!gpu_pts_[as_nr]->map_range(ops, cur_va, cur_bda & ~0xFFFULL, run_bytes,
+                                        perm_flags, &new_leaves)) {
             return -1;
         }
-        gpu_pts_[as_nr] = std::move(pt);
+        if (mapped_runs == 0u) first_bda = cur_bda & ~0xFFFULL;
+        mapped_runs++;
+        total_new_leaves += new_leaves;
+        prof_totals_.gpu_pt_maps++;
+        prof_totals_.gpu_pt_l2_allocs += new_leaves;
+        cur_off += run_bytes;
     }
 
-    uint32_t new_leaves = 0u;
-    if (!gpu_pts_[as_nr]->map_range(ops, aligned_va, aligned_bda, aligned_sz,
-                                    perm_flags, &new_leaves)) {
-        return -1;
-    }
-    prof_totals_.gpu_pt_maps++;
-    prof_totals_.gpu_pt_l2_allocs += new_leaves;
-    if (env_.vulkend_debug || env_.exec_debug >= 2) {
+    if (mapped_runs > 0u && (env_.vulkend_debug || env_.exec_debug >= 2)) {
         std::fprintf(stderr,
-                     "[vulkend:gpu_pt] MAP as=%u va=0x%llx sz=0x%zx -> bda=0x%llx perm=0x%x new_l2=%u\n",
+                     "[vulkend:gpu_pt] MAP as=%u va=0x%llx sz=0x%zx -> bda=0x%llx runs=%zu perm=0x%x new_l2=%u\n",
                      as_nr, (unsigned long long)aligned_va, aligned_sz,
-                     (unsigned long long)aligned_bda, perm_flags, new_leaves);
+                     (unsigned long long)first_bda, mapped_runs, perm_flags, total_new_leaves);
     }
     return 0;
 }
@@ -7268,8 +7324,17 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 job.as_nr < kMaxGpuPtAs && gpu_pts_[job.as_nr] && gpu_pts_[job.as_nr]->initialized()) {
                 uint64_t pt_bda = 0ULL;
                 size_t pt_bytes = 0u;
+                uint64_t max_fau_end = base_page + kMaxFauSpan;
+                for (const auto &existing : batch_.ssbos) {
+                    if (existing.as_nr == job.as_nr) {
+                        const uint64_t ex_lo = existing.guest_va & ~0xFFFULL;
+                        if (ex_lo > base_page && ex_lo < max_fau_end) {
+                            max_fau_end = ex_lo;
+                        }
+                    }
+                }
                 if (gpu_pts_[job.as_nr]->lookup_contig_run(
-                        base_page, base_page + kMaxFauSpan, page_perms, &pt_bda, &pt_bytes) &&
+                        base_page, max_fau_end, page_perms, &pt_bda, &pt_bytes) &&
                     pt_bytes >= 4096u) {
                     vulkend_mem_bda_register(mem_, job.as_nr, base_page, pt_bytes, pt_bda, page_perms);
                     if ((page_perms & VULKEND_ACCESS_WRITE) != 0u) {
