@@ -165,8 +165,12 @@ static DiskCacheState &get_state() {
 }
 
 static bool cache_disabled() {
-    const char *env = std::getenv("VALHALL2SPIRV_CACHE_DISABLE");
-    return (env && env[0] == '1');
+    /* TODO: Re-enable by default once shader lifting stabilizes (see README.md). */
+    const char *en = std::getenv("VALHALL2SPIRV_CACHE_ENABLE");
+    if (en && en[0] == '1') return false;
+    const char *dis = std::getenv("VALHALL2SPIRV_CACHE_DISABLE");
+    if (dis && dis[0] == '0') return false;
+    return true;
 }
 
 static std::string cache_path() {

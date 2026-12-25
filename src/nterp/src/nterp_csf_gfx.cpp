@@ -3825,7 +3825,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
         }
 
-        if (d.is_fullscreen && frag_var_mask != 0u) {
+        if (d.is_fullscreen && (frag_var_mask & ~1u) != 0u) {
             return reject("fs_vary", frag_var_mask);
         }
 
@@ -3947,7 +3947,9 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                     }
                     if (insn.dst < 64u) {
                         uint8_t nregs = 1u;
-                        if (std::strncmp(nm, "LD_", 3) == 0 || std::strncmp(nm, "LOAD", 4) == 0) {
+                        if (std::strncmp(nm, "LD_CVT", 6) == 0) {
+                            nregs = static_cast<uint8_t>(((raw >> 28) & 3u) + 1u);
+                        } else if (std::strncmp(nm, "LD_", 3) == 0 || std::strncmp(nm, "LOAD", 4) == 0) {
                             nregs = 4u;
                         } else if (std::strncmp(nm, "LEA_", 4) == 0) {
                             nregs = 2u;
@@ -4162,34 +4164,55 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
 
         if (d.is_fullscreen) {
             /* RUN_FULLSCREEN (0x08): synthesize a clip-space fullscreen triangle paired
-             * with a canonical pass-through Valhall VS so Lavapipe rasterizes every pixel
+             * with a canonical pass-through Valhall VS so the host rasterizes every pixel
              * inside the scissor rectangle using the guest Valhall fragment shader. */
             /* Counter-clockwise in Vulkan screen space (+Y down) so gl_FrontFacing is true. */
-            out->host_vbs[i] = {
-                -1.0f, -1.0f, 0.0f, 1.0f,
-                -1.0f,  3.0f, 0.0f, 1.0f,
-                 3.0f, -1.0f, 0.0f, 1.0f,
-            };
+            const bool emit_v0 = ((frag_var_mask & 1u) != 0u);
+            if (emit_v0) {
+                const float fw = static_cast<float>(width);
+                const float fh = static_cast<float>(height);
+                out->host_vbs[i] = {
+                    -1.0f, -1.0f, 0.0f, 1.0f,   0.0f,      0.0f,      0.0f, 1.0f,
+                    -1.0f,  3.0f, 0.0f, 1.0f,   0.0f,      2.0f * fh, 0.0f, 1.0f,
+                     3.0f, -1.0f, 0.0f, 1.0f,   2.0f * fw, 0.0f,      0.0f, 1.0f,
+                };
+            } else {
+                out->host_vbs[i] = {
+                    -1.0f, -1.0f, 0.0f, 1.0f,
+                    -1.0f,  3.0f, 0.0f, 1.0f,
+                     3.0f, -1.0f, 0.0f, 1.0f,
+                };
+            }
             out->vbinds[i] = vulkend_vertex_binding_t{};
             out->vbinds[i].binding = 0u;
             out->vbinds[i].host_data = out->host_vbs[i].data();
             out->vbinds[i].size_bytes = static_cast<uint32_t>(out->host_vbs[i].size() * sizeof(float));
-            out->vbinds[i].stride = 16u;
+            out->vbinds[i].stride = emit_v0 ? 32u : 16u;
             out->vbinds[i].input_rate = VK_VERTEX_INPUT_RATE_VERTEX;
 
-            out->vattrs[i].resize(1u);
+            out->vattrs[i].resize(emit_v0 ? 2u : 1u);
             out->vattrs[i][0].location = 0u;
             out->vattrs[i][0].binding = 0u;
             out->vattrs[i][0].format = VK_FORMAT_R32G32B32A32_SFLOAT;
             out->vattrs[i][0].offset = 0u;
+            if (emit_v0) {
+                out->vattrs[i][1].location = 1u;
+                out->vattrs[i][1].binding = 0u;
+                out->vattrs[i][1].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+                out->vattrs[i][1].offset = 16u;
+            }
 
             p.vertex_bindings = &out->vbinds[i];
             p.vertex_binding_count = 1u;
             p.vertex_attrs = out->vattrs[i].data();
-            p.vertex_attr_count = 1u;
+            p.vertex_attr_count = static_cast<uint32_t>(out->vattrs[i].size());
 
             append_u64(out->vs_codes[i], enc_v11_ld_attr_imm_v4(0u, 0u, 0u));
             append_u64(out->vs_codes[i], enc_v11_st_cvt_v4(0u, 0u, 15u));
+            if (emit_v0) {
+                append_u64(out->vary_codes[i], enc_v11_ld_attr_imm_v4(0u, 1u, 0u));
+                append_u64(out->vary_codes[i], enc_v11_st_cvt_v4(0u, 0u, 15u));
+            }
             p.indexed = false;
             p.vertex_count = 3u;
             p.first_vertex = 0u;

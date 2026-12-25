@@ -102,12 +102,12 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
 }
 
 static bool spv_disk_cache_enabled() {
+    /* TODO: Re-enable by default once shader lifting stabilizes (see README.md). */
     const char *e = std::getenv("VULKEND_SPV_DISK_CACHE");
     if (e && e[0] != '\0') {
         return (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T');
     }
-    const char *dir = std::getenv("VULKEND_SPV_CACHE_DIR");
-    return (dir && dir[0] != '\0');
+    return false;
 }
 
 /* Phase 9D: Optional spirv-opt -O pass on lifted SPIR-V (cached on disk in spv_cache_v1).

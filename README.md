@@ -1,6 +1,8 @@
 # libpanthor.so
 Usespace (lifted) emulated panthor.ko  "kernel" module for testing/compatibility testing
 
+> **TODO**: Re-enable the on-disk shader caches by default once `valhall2spirv` and `vulkend` shader lifting stabilize. Currently both `~/.cache/libpanthor/shadercache.bin` (`VALHALL2SPIRV_CACHE_ENABLE=1` / `VALHALL2SPIRV_CACHE_DISABLE=0`) and `vulkend`'s `.spvc` disk cache (`VULKEND_SPV_DISK_CACHE=1`) default to **off** so stale lifted SPIR-V cannot mask lowering fixes.
+
 ```bash
 PANTHOR_EXEC_BACKEND=valhall2spirv \
 PANTHOR_EXEC_DEBUG=1 \
