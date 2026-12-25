@@ -665,6 +665,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL hp_CreateSwapchainKHR(
     pthread_mutex_unlock(&g_mu);
 
     if (try_hp) {
+        if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
+            uint64_t old_host_handle = 0;
+            pthread_mutex_lock(&g_mu);
+            SwapchainRecord *old_rec = find_swapchain_locked(ds, pCreateInfo->oldSwapchain);
+            if (old_rec && old_rec->is_host_present && old_rec->host_handle != 0) {
+                old_host_handle = old_rec->host_handle;
+                old_rec->host_handle = 0;
+            }
+            pthread_mutex_unlock(&g_mu);
+            if (old_host_handle != 0 && g_hp_destroy_fn) {
+                g_hp_destroy_fn(old_host_handle);
+            }
+        }
         uint32_t host_img_count = 0;
         uint64_t host_handle = g_hp_create_fn(
             surf_kind,

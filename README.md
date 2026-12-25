@@ -37,6 +37,19 @@ LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
 vulkaninfo
 ```
 
+```bash
+VK_ADD_IMPLICIT_LAYER_PATH="$PWD/build/tools/wsi_host_present_layer" \
+VULKEND_WSI_HOST_PRESENT=1 \
+PANTHOR_EXEC_BACKEND=valhall2spirv \
+VULKEND_HOST_ICD=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so \
+LD_LIBRARY_PATH="$DDK_DIR" \
+MALI_VULKAN_ICD_AUTO_BOOTSTRAP=1 \
+MALI_VULKAN_ICD_DDK_SO="$DDK_DIR/libGLES_mali.so" \
+VK_ICD_FILENAMES="$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json" \
+LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
+vkcube
+```
+
 ---
 
 ```bash
