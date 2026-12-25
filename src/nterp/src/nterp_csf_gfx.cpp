@@ -3402,7 +3402,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 default: return VK_COMPONENT_SWIZZLE_IDENTITY;
             }
         };
-        uint32_t swz = fmt22 & 0xFFFu;
+        uint32_t swz = tex[2] & 0xFFFu;
         if (swz == 0u) {
             td->swizzle = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
                            VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};

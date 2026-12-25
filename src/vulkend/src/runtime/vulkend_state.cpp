@@ -4371,8 +4371,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                   ? (pass->vs_vary_fau_words ? vs_vary_fau_n : vs_fau_n)
                                   : 0u;
     uint64_t vs_fau_hash = (copied_vs > 0u) ? fast_hash64(pass->vs_fau_words, copied_vs * sizeof(uint32_t)) : 0x56534630ULL;
-    vs_fau_hash ^= (static_cast<uint64_t>(copied_vs) << 40) ^ (pass->idvs_screen_space_pos ? 1ULL : 0ULL);
+    /* Multiply before XORing vary_src hash: when vary_src == vs_fau_words (same content),
+     * bare XOR cancels H ^ H == 0 and aliases distinct draws to the same constant hash. */
+    vs_fau_hash = (vs_fau_hash ^ (static_cast<uint64_t>(copied_vs) << 40) ^ (pass->idvs_screen_space_pos ? 1ULL : 0ULL)) * 1099511628211ULL;
     if (pass->idvs_screen_space_pos) {
+        vs_fau_hash = (vs_fau_hash ^ (static_cast<uint64_t>(vary_cnt) << 40)) * 1099511628211ULL;
         if (vary_cnt > 0u) {
             vs_fau_hash = (vs_fau_hash ^ fast_hash64(vary_src, vary_cnt * sizeof(uint32_t))) * 1099511628211ULL;
         }
