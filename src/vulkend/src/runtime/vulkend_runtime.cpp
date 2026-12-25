@@ -311,6 +311,18 @@ static bool vulkend_init_debug_enabled() {
 
 } // namespace
 
+bool VulkanRuntime::check_vk_device_lost(const char *op, VkResult vr) {
+    if (vr != VK_ERROR_DEVICE_LOST) return false;
+    if (!device_lost_.exchange(true, std::memory_order_acq_rel)) {
+        std::fprintf(stderr,
+                     "[EMU_FAIL_LOUD] [DEVICE_LOST] op=%s vr=%d (VK_ERROR_DEVICE_LOST); "
+                     "latching device_lost_ (set MESA_VK_ABORT_ON_DEVICE_LOSS=1 to abort immediately on RADV)\n",
+                     op ? op : "unknown", static_cast<int>(vr));
+        std::fflush(stderr);
+    }
+    return true;
+}
+
 bool VulkanRuntime::load_icd(const char *override_path) {
     HostDrmPassthroughGuard drm_guard;
     const bool dbg = vulkend_init_debug_enabled();
@@ -3272,6 +3284,7 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
         qlk.unlock();
         queue_cv_.notify_all();
     }
+    (void)check_vk_device_lost("submit_and_wait_timeline:vkQueueSubmit", vr);
     if (prof_fine) {
         prof_totals_.vk_submit_ms += std::chrono::duration<double, std::milli>(t_q1 - t_q0).count();
     }
@@ -3285,8 +3298,10 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
             wi.pSemaphores = &timeline_sem_;
             wi.pValues = &sig_val;
             vr = vk_.wait_semaphores(device_, &wi, UINT64_MAX);
+            (void)check_vk_device_lost("submit_and_wait_timeline:vkWaitSemaphores", vr);
         } else {
             vr = vk_.wait_for_fences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+            (void)check_vk_device_lost("submit_and_wait_timeline:vkWaitForFences", vr);
         }
         if (prof_fine) {
             const auto t_q2 = std::chrono::steady_clock::now();
@@ -3375,6 +3390,7 @@ bool VulkanRuntime::submit_async_timeline(VkCommandBuffer cmd, uint64_t *out_val
         qlk.unlock();
         queue_cv_.notify_all();
     }
+    (void)check_vk_device_lost("submit_async_timeline:vkQueueSubmit", vr);
     if (vr == VK_SUCCESS) {
         if (xfer_wait_val != 0u) pending_xfer_wait_tl_ = 0u;
         last_submitted_tl_.store(sig_val, std::memory_order_release);
@@ -3447,7 +3463,9 @@ bool VulkanRuntime::wait_timeline_value(uint64_t val) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = &timeline_sem_;
     wi.pValues = &val;
-    bool ok = (vk_.wait_semaphores(device_, &wi, UINT64_MAX) == VK_SUCCESS);
+    VkResult wvr = vk_.wait_semaphores(device_, &wi, UINT64_MAX);
+    (void)check_vk_device_lost("wait_timeline_value:vkWaitSemaphores", wvr);
+    bool ok = (wvr == VK_SUCCESS);
     if (ok) note_completed_tl(val);
     return ok;
 }
@@ -4521,6 +4539,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             }
 
             /* exec_mu_ is re-acquired here. */
+            (void)check_vk_device_lost("flush_batch_split:vkQueueSubmit", vr);
             if (prof_fine) prof_totals_.vk_submit_ms += qsub_ms;
             if (out_done_val) *out_done_val = sig_val;
             const auto t_sub1 = record_time ? std::chrono::steady_clock::now()
@@ -6685,6 +6704,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                  vulkend_stats_t *stats,
                                  vulkend_fault_cb_t fault_cb,
                                  void *fault_user) {
+    if (device_lost_.load(std::memory_order_acquire)) {
+        return false;
+    }
     vulkend::gpu::DecodedComputeJob job = job_in;
     /* Pre-execute optional VULKEND_STAGE_PILOT (SRT -> FAU) shader before main compute stage. */
     if (job.has_pilot) {
@@ -8548,6 +8570,7 @@ int VulkanRuntime::wait_timeline_value(uint64_t value, uint64_t timeout_ns) {
     wi.pSemaphores = &timeline_sem_;
     wi.pValues = &value;
     VkResult res = vk_.wait_semaphores(device_, &wi, timeout_ns);
+    (void)check_vk_device_lost("wait_timeline:vkWaitSemaphores", res);
     if (res == VK_SUCCESS) {
         note_completed_tl(value);
         prof_timeline_sync_waits_.fetch_add(1u, std::memory_order_relaxed);
@@ -8656,6 +8679,7 @@ int VulkanRuntime::export_surface_dmabuf_sync(uint32_t as_nr, uint64_t guest_va,
                 qlk.unlock();
                 queue_cv_.notify_all();
             }
+            (void)check_vk_device_lost("export_sync_fd:vkQueueSubmit", sync_vr);
             if (sync_vr == VK_SUCCESS) {
                 VkSemaphoreGetFdInfoKHR sfi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
                 sfi.semaphore = sync_sem;

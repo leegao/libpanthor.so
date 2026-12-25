@@ -2922,11 +2922,17 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                                           (qd.vertex_count == 0u || qd.instance_count == 0u);
                                }),
                 draws.end());
-    if (draws.empty()) {
+    const uint64_t frame_dcds_va = ((static_cast<uint64_t>(fbp[7]) << 32) | fbp[6]) & 0x0000FFFFFFFFFFFFULL;
+    const uint32_t pre0_mode = fbp[0] & 7u;
+    const uint32_t pre1_mode = (fbp[0] >> 3) & 7u;
+    const uint32_t post_mode = (fbp[0] >> 6) & 7u;
+    const bool has_frame_dcds =
+        (frame_dcds_va != 0u && (pre0_mode != 0u || pre1_mode != 0u || post_mode != 0u));
+    if (draws.empty() && !has_frame_dcds) {
         out->has_draws = false;
         return false;
     }
-    out->has_draws = true;
+    out->has_draws = !draws.empty();
 
     auto reject = [&](const char *why, uint64_t v0 = 0, uint64_t v1 = 0) -> bool {
         if (debug_log >= 1) {
@@ -2960,11 +2966,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
 
     /* Decode optional pre0/pre1/post frame DCDs (e.g. DDK preload/clear/resolve fullscreen shaders)
      * into fullscreen QueuedGfxDraws so they execute inside the same vulkend graphics sequence. */
-    const uint64_t frame_dcds_va = ((static_cast<uint64_t>(fbp[7]) << 32) | fbp[6]) & 0x0000FFFFFFFFFFFFULL;
-    const uint32_t pre0_mode = fbp[0] & 7u;
-    const uint32_t pre1_mode = (fbp[0] >> 3) & 7u;
-    const uint32_t post_mode = (fbp[0] >> 6) & 7u;
-    if (frame_dcds_va != 0 && (pre0_mode != 0u || pre1_mode != 0u || post_mode != 0u)) {
+    if (has_frame_dcds) {
         auto decode_frame_dcd = [&](uint64_t dcd_va, QueuedGfxDraw *out_fd) -> bool {
             uint32_t d[32] = {};
             if (!vulkend_mem_read(mem, as_nr, dcd_va, d, sizeof(d), VULKEND_ACCESS_READ).ok) return false;
@@ -3012,6 +3014,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             draws.push_back(std::move(fd));
         }
     }
+    if (draws.empty()) {
+        out->has_draws = false;
+        return false;
+    }
+    out->has_draws = true;
     VkRect2D base_render_area = {
         {static_cast<int32_t>(min_x), static_cast<int32_t>(min_y)},
         {max_x - min_x + 1u, max_y - min_y + 1u},

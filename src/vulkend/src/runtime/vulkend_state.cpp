@@ -1571,9 +1571,8 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
         return nullptr;
     }
 
-    /* Evict least-recently-used clean resident surfaces if over entry or byte cap. */
-    while ((resident_surfaces_.size() >= kMaxResidentSurfaces ||
-            resident_surface_bytes_ + surf_bytes > budget_bytes) &&
+    /* Evict least-recently-used clean resident surfaces if over byte budget. */
+    while (resident_surface_bytes_ + surf_bytes > budget_bytes &&
            !resident_surfaces_.empty()) {
         auto victim = resident_surfaces_.end();
         for (auto vit = resident_surfaces_.begin(); vit != resident_surfaces_.end(); ++vit) {
@@ -2775,6 +2774,9 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
                                   vulkend_stats_t *stats,
                                   vulkend_fault_cb_t fault_cb,
                                   void *fault_user) {
+    if (device_lost_.load(std::memory_order_acquire)) {
+        return false;
+    }
     demand_d2h_.disarm_all();
     std::lock_guard<std::mutex> lock(exec_mu_);
     const bool allow_async = cfg_.enable_async_batching && !cfg_.force_sync_per_kick;
