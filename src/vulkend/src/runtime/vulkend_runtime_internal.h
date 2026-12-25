@@ -831,6 +831,9 @@ struct VulkendEnvConfig {
     bool strict_emu = false;
     int profile_level = 0;
     bool dump_passes = false;
+    bool dump_on_signal = false;
+    int dump_signal = 0;
+    uint32_t dump_passes_count = 0u;
     std::string dump_passes_dir;
     bool coalesce_draws = true;
     bool lazy_d2h = true;
@@ -1811,6 +1814,7 @@ private:
     bool check_vk_device_lost(const char *op, VkResult vr);
     bool persistent_desc_reset_pending_ = false;
     void reset_persistent_desc_caches_locked();
+    static void install_dump_passes_signal(int sig, uint32_t count);
     VkDescriptorSet acquire_persistent_gfx_set2_locked(const VkImageView views[VULKEND_MAX_GFX_TEXTURES],
                                                        const VkSampler samplers[VULKEND_MAX_GFX_SAMPLERS],
                                                        vulkend_stats_t *stats);

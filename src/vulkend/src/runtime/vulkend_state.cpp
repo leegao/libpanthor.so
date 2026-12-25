@@ -5,6 +5,7 @@ extern "C" __attribute__((weak)) int panthor_emu_va_is_prime_exported(uint64_t g
 #include "vulkend/vulkend_desc_audit.h"
 
 #include <algorithm>
+#include <csignal>
 #include <thread>
 #include <atomic>
 #include <chrono>
@@ -742,6 +743,36 @@ static VkStencilOpState to_vk_stencil(const vulkend_stencil_op_state_t &s) {
 namespace {
 
 std::atomic<uint64_t> g_dump_pass_seq{0};
+std::atomic<int> g_dump_remaining{0};
+std::atomic<int> g_dump_count_cfg{16};
+std::atomic<bool> g_dump_sig_installed{false};
+
+void dump_passes_signal_handler(int /*sig*/) {
+    g_dump_remaining.store(g_dump_count_cfg.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+bool dump_passes_active_now(bool dump_passes, bool dump_on_signal, int /*dump_sig*/, uint32_t /*dump_count*/) {
+    if (!dump_passes) return false;
+    if (!dump_on_signal) return true;
+    return g_dump_remaining.load(std::memory_order_relaxed) > 0;
+}
+
+} // namespace
+
+void VulkanRuntime::install_dump_passes_signal(int sig, uint32_t count) {
+    g_dump_count_cfg.store(count > 0u ? static_cast<int>(count) : 16, std::memory_order_relaxed);
+    bool expected = false;
+    if (!g_dump_sig_installed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    struct sigaction sa{};
+    sa.sa_handler = dump_passes_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    (void)::sigaction(sig > 0 ? sig : SIGUSR2, &sa, nullptr);
+}
+
+namespace {
 
 void dump_surface_ppm(const char *path,
                       const uint8_t *pixels,
@@ -3059,7 +3090,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
          pass->render_area.extent.height >= pass->height);
     const bool direct_hp_eligible =
         allow_async_batch && cfg_.mode == VULKEND_MODE_VULKAN_ONLY &&
-        !env_.dump_passes && !use_legacy_rp && !is_msaa && !has_input_attachments &&
+        !dump_passes_active_now(env_.dump_passes, env_.dump_on_signal, env_.dump_signal, env_.dump_passes_count) && !use_legacy_rp && !is_msaa && !has_input_attachments &&
         pass->occlusion_query_va == 0u && pass->timestamp_begin_va == 0u && pass->timestamp_end_va == 0u &&
         direct_hp_indirect_ok && env_.host_present_direct && !host_swapchains_.empty();
 
@@ -3263,7 +3294,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const bool want_ts = ((pass->timestamp_begin_va != 0 || pass->timestamp_end_va != 0) &&
                           vk_.create_query_pool && vk_.cmd_reset_query_pool &&
                           vk_.cmd_write_timestamp && vk_.get_query_pool_results);
-    const bool dump_enabled = env_.dump_passes;
+    const bool dump_enabled = dump_passes_active_now(
+        env_.dump_passes, env_.dump_on_signal, env_.dump_signal, env_.dump_passes_count);
     const bool ds_needs_readback =
         pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
         pass->ds.guest_va != 0 && ds_fmt.is_depth;
@@ -3598,7 +3630,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     /* Fast path: when a mipmapped linear 2D texture lives entirely in a single UMA slab
                      * VkBuffer, copy all mip levels directly on the GPU via vkCmdCopyBufferToImage instead
                      * of CPU-hashing, reading back into std::vector, and memcpying to a staging buffer. */
-                    if (env_.uma_zerocopy && !imported_slabs_.empty() && !env_.dump_passes &&
+                    if (env_.uma_zerocopy && !imported_slabs_.empty() && !dump_enabled &&
                         env_.exec_debug < 3 && !sw_decode_etc2 && layers == 1u && depth == 1u &&
                         !tfmt.is_compressed && tfmt.bytes_per_block > 0u) {
                         const uint32_t bpp = tfmt.bytes_per_block;
@@ -3806,7 +3838,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             ArenaAllocation afbc_src_alloc{};
             size_t afbc_src_bytes = 0;
             uint32_t afbc_body_off = 0;
-            if (env_.gpu_detile && !env_.dump_passes && !sw_decode_etc2 &&
+            if (env_.gpu_detile && !dump_enabled && !sw_decode_etc2 &&
                 td.block_format == VULKEND_BLOCK_AFBC && total_slices == 1u && mips == 1u &&
                 td.afbc_desc.sb_size == VULKEND_AFBC_SB_16X16 &&
                 !td.afbc_desc.ytr && !td.afbc_desc.tiled_headers && !td.afbc_desc.split_block &&
@@ -3934,7 +3966,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 std::fprintf(stderr, "[vulkend_tex] slot=%u %ux%u mips=%u layers=%u bf=%u bytes=%zu nz=%zu\n",
                              td.slot, td.width, td.height, mips, layers, (unsigned)td.block_format, linear_tex.size(), nz);
             }
-            if (env_.dump_passes) { const char *dump_dir = env_.dump_passes_dir.c_str();
+            if (dump_enabled) { const char *dump_dir = env_.dump_passes_dir.c_str();
                 ::mkdir(dump_dir, 0755);
                 const uint64_t cur_seq = g_dump_pass_seq.load(std::memory_order_relaxed);
                 char tpath[512];
@@ -5543,6 +5575,24 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (pass->vs_vary_srdt_va != pass->vs_srdt_va) stage_vs_tex_tables(vs_vary_srt_tables);
     }
     if (has_bda_ && pass->frag_use_bda_tex && !fs_srt_tables.empty()) {
+        if (dump_enabled) {
+            std::fprintf(stderr, "[dump_bda_tex] fs=0x%016llx tables=%zu\n",
+                         (unsigned long long)pass->fs_code_hash, fs_srt_tables.size());
+            for (const auto &tbl : fs_srt_tables) {
+                for (const auto &td : tbl.textures) {
+                    std::fprintf(stderr, "  tex t=%u e=%u dim=%u %ux%u arr=%u d=%u m=%u va=0x%llx fmt22=0x%x bpp=%u afbc=%d u=%d unsup=%d\n",
+                                 td.table_idx, td.entry_idx, td.tex_dim, td.width, td.height,
+                                 td.array_size, td.depth, td.mip_levels, (unsigned long long)td.plane_va,
+                                 td.fmt22, td.bpp, td.is_afbc ? 1 : 0, td.is_u_interleaved ? 1 : 0,
+                                 td.unsupported_tex ? 1 : 0);
+                }
+                for (const auto &sd : tbl.samplers) {
+                    std::fprintf(stderr, "  samp t=%u e=%u min_n=%d mag_n=%d norm=%d wrap=%u,%u,%u\n",
+                                 sd.table_idx, sd.entry_idx, sd.min_nearest ? 1 : 0, sd.mag_nearest ? 1 : 0,
+                                 sd.normalized ? 1 : 0, sd.wrap_s, sd.wrap_t, sd.wrap_r);
+                }
+            }
+        }
         if (env_.exec_debug >= 2) {
             size_t nt = 0, ns = 0, nu = 0;
             for (const auto &tbl : fs_srt_tables) {
@@ -7633,9 +7683,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             return false;
         }
     }
-    if (env_.dump_passes) { const char *dump_dir = env_.dump_passes_dir.c_str();
+    if (dump_enabled) { const char *dump_dir = env_.dump_passes_dir.c_str();
         ::mkdir(dump_dir, 0755);
         const uint64_t seq = g_dump_pass_seq.fetch_add(1u, std::memory_order_relaxed);
+        if (env_.dump_on_signal) {
+            int rem = g_dump_remaining.fetch_sub(1, std::memory_order_relaxed);
+            if (rem <= 1) {
+                g_dump_remaining.store(0, std::memory_order_relaxed);
+            }
+        }
         char meta_path[512];
         std::snprintf(meta_path, sizeof(meta_path), "%s/pass_%04llu_meta.json",
                       dump_dir, static_cast<unsigned long long>(seq));
@@ -7648,6 +7704,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             std::fprintf(mf, "  \"height\": %u,\n", pass->height);
             std::fprintf(mf, "  \"vs_hash\": \"0x%016llx\",\n", static_cast<unsigned long long>(pass->vs_code_hash));
             std::fprintf(mf, "  \"fs_hash\": \"0x%016llx\",\n", static_cast<unsigned long long>(pass->fs_code_hash));
+            std::fprintf(mf, "  \"viewport\": [%.1f, %.1f, %.1f, %.1f],\n",
+                         pass->viewport.x, pass->viewport.y, pass->viewport.width, pass->viewport.height);
+            std::fprintf(mf, "  \"scissor\": [%d, %d, %u, %u],\n",
+                         pass->scissor.offset.x, pass->scissor.offset.y,
+                         pass->scissor.extent.width, pass->scissor.extent.height);
+            std::fprintf(mf, "  \"texture_count\": %u,\n", pass->texture_count);
+            std::fprintf(mf, "  \"depth_test\": %s, \"stencil_test\": %s,\n",
+                         (pass->ds.enabled && pass->ds.depth_test_enable) ? "true" : "false",
+                         (pass->ds.enabled && pass->ds.stencil_test_enable) ? "true" : "false");
             std::fprintf(mf, "  \"vs_use_bda_attr\": %s,\n", pass->vs_use_bda_attr ? "true" : "false");
             std::fprintf(mf, "  \"frag_use_bda_tex\": %s,\n", pass->frag_use_bda_tex ? "true" : "false");
             std::fprintf(mf, "  \"fault_count\": %u,\n", gfx_fault_count);
@@ -7667,11 +7732,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     dump_surface_ppm(ppm_path, px, pass->width, pass->height, rt_fmts[i].bytes_per_block);
                 }
                 std::fprintf(mf,
-                             "    {\"index\": %u, \"guest_va\": \"0x%llx\", \"blk\": %u, \"bpp\": %u, \"vk_format\": %u, \"nonzero_pixels\": %zu, \"ppm\": \"%s\"}%s\n",
+                             "    {\"index\": %u, \"guest_va\": \"0x%llx\", \"blk\": %u, \"bpp\": %u, \"vk_format\": %u, \"blend\": %s, \"wmask\": %u, \"nonzero_pixels\": %zu, \"ppm\": \"%s\"}%s\n",
                              i, static_cast<unsigned long long>(pass->rts[i].guest_va),
                              static_cast<unsigned>(pass->rts[i].block_format),
                              rt_fmts[i].bytes_per_block,
                              static_cast<unsigned>(rt_fmts[i].vk_format),
+                             pass->rts[i].blend_enable ? "true" : "false",
+                             static_cast<unsigned>(pass->rts[i].write_mask),
                              nz, ppm_name, (i + 1u < pass->rt_count) ? "," : "");
             }
             std::fprintf(mf, "  ]\n}\n");

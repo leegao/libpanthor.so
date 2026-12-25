@@ -1,6 +1,7 @@
 #include "vulkend_runtime_internal.h"
 
 #include <algorithm>
+#include <csignal>
 #include <thread>
 #include <cstdlib>
 #include <sys/mman.h>
@@ -1903,6 +1904,15 @@ void VulkanRuntime::init_env_config() {
     if (const char *dp = std::getenv("PANTHOR_DUMP_PASSES"); dp && dp[0] != '\0') {
         env_.dump_passes = true;
         env_.dump_passes_dir = dp;
+        env_.dump_on_signal = env_bool("PANTHOR_DUMP_ON_SIGNAL", false);
+        env_.dump_signal = env_int("PANTHOR_DUMP_SIGNAL", SIGUSR2);
+        const int cnt = env_int("PANTHOR_DUMP_PASSES_COUNT", env_.dump_on_signal ? 16 : 0);
+        env_.dump_passes_count = (cnt > 0) ? static_cast<uint32_t>(cnt) : 0u;
+        if (env_.dump_on_signal) {
+            install_dump_passes_signal(env_.dump_signal, env_.dump_passes_count);
+            std::fprintf(stderr, "[vulkend:dump] armed sig=%d count=%u dir=%s\n",
+                         env_.dump_signal, env_.dump_passes_count, env_.dump_passes_dir.c_str());
+        }
     }
     env_.coalesce_draws = env_bool("VULKEND_COALESCE_DRAWS", true);
     env_.lazy_d2h = env_bool("VULKEND_LAZY_D2H", true);

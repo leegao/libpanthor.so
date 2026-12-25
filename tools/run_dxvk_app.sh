@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run a Windows Direct3D executable through Wine + DXVK over headed PanVK,
-# libpanthor_emu, and vulkend+valhall2spirv backed by Lavapipe (lvp).
+# Run a Windows Direct3D executable through Wine + DXVK over headed PanVK
+# (libpanthor_emu) or ARM DDK r54p3 (libmali_kbase_emu), and vulkend+valhall2spirv.
 #
 # Usage:
 #   tools/run_dxvk_app.sh [path/to/app.exe] [app args...]
+#
+# Driver selection:
+#   PANTHOR_DRIVER=panvk         (default) headed PanVK + libpanthor_emu.so
+#   PANTHOR_DRIVER=ddk_r54p3     ARM DDK r54p3 + libmali_kbase_emu.so
+#                                (aliases: ddk, mali_kbase, ddk+mali_kbase)
+#                                defaults VULKEND_WSI_HOST_PRESENT=1 for live present.
 #
 # Defaults to: ~/Downloads/AIO-Graphics-Test-64bit.exe
 # All key environment variables can be overridden by setting them before calling.
@@ -27,17 +33,44 @@ if [[ ! -f "$APP_EXE" ]]; then
 fi
 APP_EXE="$(realpath "$APP_EXE")"
 
-EMU_SO="${PANTHOR_EMU_SO:-$REPO_ROOT/build/libpanthor_emu.so}"
-if [[ ! -f "$EMU_SO" ]]; then
-    echo "ERROR: libpanthor_emu.so not found: $EMU_SO" >&2
-    exit 1
-fi
-
-ICD_JSON="${VK_ICD_FILENAMES:-$REPO_ROOT/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json}"
-if [[ ! -f "$ICD_JSON" ]]; then
-    echo "ERROR: PanVK ICD JSON not found: $ICD_JSON" >&2
-    exit 1
-fi
+PANTHOR_DRIVER="${PANTHOR_DRIVER:-panvk}"
+case "$PANTHOR_DRIVER" in
+    panvk)
+        EMU_SO="${PANTHOR_EMU_SO:-$REPO_ROOT/build/libpanthor_emu.so}"
+        if [[ ! -f "$EMU_SO" ]]; then
+            echo "ERROR: libpanthor_emu.so not found: $EMU_SO" >&2
+            exit 1
+        fi
+        ICD_JSON="${VK_ICD_FILENAMES:-$REPO_ROOT/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json}"
+        if [[ ! -f "$ICD_JSON" ]]; then
+            echo "ERROR: PanVK ICD JSON not found: $ICD_JSON" >&2
+            exit 1
+        fi
+        ;;
+    ddk|ddk_r54p3|mali_kbase|ddk+mali_kbase)
+        PANTHOR_DRIVER="ddk_r54p3"
+        DDK_DIR="${MALI_DDK_DIR:-$REPO_ROOT/third_party/prebuilts/ddk_r54p3_vulkan_icd}"
+        EMU_SO="${PANTHOR_EMU_SO:-$REPO_ROOT/build/mali_kbase_ko/libmali_kbase_emu.so}"
+        if [[ ! -f "$EMU_SO" ]]; then
+            echo "ERROR: libmali_kbase_emu.so not found: $EMU_SO" >&2
+            exit 1
+        fi
+        ICD_JSON="${VK_ICD_FILENAMES:-$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json}"
+        if [[ ! -f "$ICD_JSON" ]]; then
+            echo "ERROR: DDK r54p3 ICD JSON not found: $ICD_JSON" >&2
+            exit 1
+        fi
+        export MALI_VULKAN_ICD_AUTO_BOOTSTRAP="${MALI_VULKAN_ICD_AUTO_BOOTSTRAP:-1}"
+        export MALI_VULKAN_ICD_DDK_SO="${MALI_VULKAN_ICD_DDK_SO:-$DDK_DIR/libGLES_mali.so}"
+        export LD_LIBRARY_PATH="$DDK_DIR:$REPO_ROOT/build/mali_kbase_ko${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        # External DDK r54p3 ICD's vkQueuePresentKHR is a no-op stub; enable host present by default.
+        export VULKEND_WSI_HOST_PRESENT="${VULKEND_WSI_HOST_PRESENT:-1}"
+        ;;
+    *)
+        echo "ERROR: unknown PANTHOR_DRIVER='$PANTHOR_DRIVER' (expected panvk or ddk_r54p3)" >&2
+        exit 1
+        ;;
+esac
 ICD_JSON="$(realpath "$ICD_JSON")"
 
 WINE_BIN="${WINE_BIN:-wine}"
@@ -136,8 +169,13 @@ if [[ "${VULKEND_UNCAPPED:-0}" == "1" || "${DXVK_UNCAPPED:-0}" == "1" ]]; then
 fi
 
 echo "[run_dxvk_app] EXE=$APP_EXE" >&2
+echo "[run_dxvk_app] PANTHOR_DRIVER=$PANTHOR_DRIVER" >&2
 echo "[run_dxvk_app] WINE=$WINE_BIN WINEPREFIX=$WINEPREFIX" >&2
 echo "[run_dxvk_app] VK_ICD_FILENAMES=$VK_ICD_FILENAMES" >&2
+if [[ "$PANTHOR_DRIVER" == "ddk_r54p3" ]]; then
+    echo "[run_dxvk_app] MALI_VULKAN_ICD_DDK_SO=$MALI_VULKAN_ICD_DDK_SO" >&2
+    echo "[run_dxvk_app] LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >&2
+fi
 echo "[run_dxvk_app] VULKEND_HOST_ICD=$VULKEND_HOST_ICD (source=$_icd_source)" >&2
 if [[ "${VULKEND_WSI_HOST_PRESENT:-0}" == "1" ]]; then
     echo "[run_dxvk_app] VK_ADD_IMPLICIT_LAYER_PATH=${VK_ADD_IMPLICIT_LAYER_PATH:-}" >&2
