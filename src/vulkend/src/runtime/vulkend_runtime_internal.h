@@ -1904,6 +1904,19 @@ private:
                                                   vulkend_stats_t *stats);
     vulkend::runtime::GpuPtBufferOps make_gpu_pt_ops() const;
     void destroy_gpu_pts_locked();
+    void destroy_persist_radix_locked();
+
+    struct PersistentRadixSnapshot {
+        uint32_t as_nr = UINT32_MAX;
+        uint64_t bda_gen = 0u;
+        std::vector<vulkend_bda_hash_slot_t> l1;
+        std::vector<vulkend::runtime::GpuPtBuffer> l2_slabs;
+        size_t l2_slab_off = 0u;
+        uint64_t last_use_batch_seq = 0u;
+    };
+    PersistentRadixSnapshot persist_radix_;
+    std::vector<PersistentRadixSnapshot> retired_radix_snapshots_;
+    std::vector<vulkend::runtime::GpuPtBuffer> free_radix_l2_slabs_;
     static constexpr uint32_t kMaxGpuPtAs = 8u;
     vulkend::runtime::PersistentGpuScratchPage gpu_pt_scratch_{};
     std::array<std::unique_ptr<vulkend::runtime::PersistentGpuPageTable>, kMaxGpuPtAs> gpu_pts_{};
