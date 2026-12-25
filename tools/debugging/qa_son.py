@@ -58,14 +58,14 @@ def capture(wid: str, out_path: Path) -> tuple[bool, float, float, float, str]:
     return True, mean_luma, white_frac, green_frac, sha
 
 
-def send_key(wid: str, key: str, hold_ms: int = 120) -> None:
-    rc = subprocess.call([sys.executable, str(X11_INPUT), "key", wid, key, "--hold-ms", str(hold_ms)])
+def send_key(wid: str, key: str, hold_ms: int = 120, mode: str = "sendevent") -> None:
+    rc = subprocess.call([sys.executable, str(X11_INPUT), "key", wid, key, "--hold-ms", str(hold_ms), "--mode", mode])
     if rc != 0:
         print(f"[qa_son] WARN: send_key({key}) rc={rc}", flush=True)
 
 
-def send_click(wid: str, x: int, y: int, hold_ms: int = 120) -> None:
-    rc = subprocess.call([sys.executable, str(X11_INPUT), "click", wid, str(x), str(y), "--hold-ms", str(hold_ms)])
+def send_click(wid: str, x: int, y: int, hold_ms: int = 120, mode: str = "sendevent") -> None:
+    rc = subprocess.call([sys.executable, str(X11_INPUT), "click", wid, str(x), str(y), "--hold-ms", str(hold_ms), "--mode", mode])
     if rc != 0:
         print(f"[qa_son] WARN: send_click({x},{y}) rc={rc}", flush=True)
 
@@ -88,6 +88,12 @@ def main() -> int:
     ap.add_argument("--host-icd", default="auto")
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--perf-sec", type=int, default=12)
+    ap.add_argument("--profile", type=int, default=2, help="VULKEND_PROFILE level")
+    ap.add_argument("--exec-debug", action="store_true", help="Enable PANTHOR_EXEC_DEBUG=1")
+    ap.add_argument("--input-mode", choices=("sendevent", "xtest"), default="sendevent",
+                    help="X11 input mode: sendevent avoids stealing focus/pointer")
+    ap.add_argument("--spam-space-sec", type=int, default=0,
+                    help="After reaching gameplay, press space once per second for N seconds before perf")
     ap.add_argument("--trace", action="store_true")
     args = ap.parse_args()
 
@@ -103,8 +109,10 @@ def main() -> int:
         "VULKEND_UNCAPPED": "1",
         "VULKEND_EXIT_DIAG": "1",
         "VULKEND_HOST_ICD": args.host_icd,
-        "VULKEND_PROFILE": "2",
+        "VULKEND_PROFILE": str(args.profile),
     })
+    if args.exec_debug:
+        env["PANTHOR_EXEC_DEBUG"] = "1"
     if args.trace:
         env.update({
             "VULKEND_TRACE_JSON": str(trace_path),
@@ -159,12 +167,13 @@ def main() -> int:
                 elif green_frac > 0.20:
                     state = "main_menu"
                 else:
-                    if not hasattr(main, "_focused_once"):
-                        send_click(wid, 960, 540, hold_ms=80)
-                        time.sleep(0.3)
-                        main._focused_once = True  # type: ignore[attr-defined]
+                    tries = getattr(main, "_title_tries", 0)
+                    main._title_tries = tries + 1  # type: ignore[attr-defined]
+                    if tries % 3 == 0:
+                        send_click(wid, 960, 540, hold_ms=80, mode=args.input_mode)
+                        time.sleep(0.2)
                     print(f"[qa_son] t={elapsed:.1f}s luma={luma:.1f} white={white_frac:.2f} (title/splash) -> send space", flush=True)
-                    send_key(wid, "space", hold_ms=100)
+                    send_key(wid, "space", hold_ms=100, mode=args.input_mode)
                     time.sleep(1.0)
                     continue
 
@@ -177,9 +186,9 @@ def main() -> int:
                     continue
                 else:
                     print(f"[qa_son] t={elapsed:.1f}s Save Select (white={white_frac:.2f}) -> Return + click Select (1410,875)", flush=True)
-                    send_key(wid, "Return", hold_ms=100)
+                    send_key(wid, "Return", hold_ms=100, mode=args.input_mode)
                     time.sleep(0.15)
-                    send_click(wid, 1410, 875, hold_ms=100)
+                    send_click(wid, 1410, 875, hold_ms=100, mode=args.input_mode)
                     time.sleep(1.0)
                     continue
 
@@ -195,9 +204,9 @@ def main() -> int:
                     time.sleep(2.0)
                     continue
                 print(f"[qa_son] t={elapsed:.1f}s Main Menu (green={green_frac:.2f}) -> click NEW GAME (360,505) + Return", flush=True)
-                send_click(wid, 360, 505, hold_ms=80)
+                send_click(wid, 360, 505, hold_ms=80, mode=args.input_mode)
                 time.sleep(0.15)
-                send_key(wid, "Return", hold_ms=100)
+                send_key(wid, "Return", hold_ms=100, mode=args.input_mode)
                 time.sleep(1.0)
                 continue
 
@@ -207,6 +216,19 @@ def main() -> int:
                     dst.write_bytes(probe_png.read_bytes())
                     gameplay_snapped = True
                     print(f"[qa_son] t={elapsed:.1f}s CAPTURED gameplay (luma={luma:.1f}, sha={sha[:12]}) -> {dst}", flush=True)
+                if args.spam_space_sec > 0:
+                    print(f"[qa_son] spamming space once/sec for {args.spam_space_sec}s to advance past cutscene...", flush=True)
+                    for i in range(args.spam_space_sec):
+                        wid = find_wid(args.title) or wid
+                        send_key(wid, "space", hold_ms=100, mode=args.input_mode)
+                        if (i + 1) % 10 == 0:
+                            snap = args.out_dir / f"{args.prefix}_spam_{i+1:02d}s.png"
+                            capture(wid, snap)
+                            print(f"[qa_son] t={time.monotonic()-t0:.1f}s spam {i+1}/{args.spam_space_sec}s -> {snap}", flush=True)
+                        time.sleep(1.0)
+                    dst_after = args.out_dir / f"{args.prefix}_03b_after_spam.png"
+                    capture(wid, dst_after)
+                    print(f"[qa_son] t={time.monotonic()-t0:.1f}s CAPTURED after spam -> {dst_after}", flush=True)
                 if args.perf_sec > 0:
                     gpid = find_game_pid("son.exe") or str(proc.pid)
                     print(f"[qa_son] recording perf on pid={gpid} for {args.perf_sec}s -> {perf_path}", flush=True)
@@ -230,7 +252,7 @@ def main() -> int:
 
     print(f"=== LOG ERROR COUNTS ({log_path}) ===")
     log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
-    for pat in ("BDA_HASH_OVERFLOW", "BDA_RADIX_OVERFLOW", "FAIL_EARLY", "EMU_FAIL_LOUD"):
+    for pat in ("BDA_HASH_OVERFLOW", "BDA_RADIX_OVERFLOW", "VULKEND_COMPUTE_FAIL_EARLY", "FAIL_EARLY", "EMU_FAIL_LOUD"):
         print(f"  {pat}: {log_text.count(pat)}")
 
     if perf_path.exists():

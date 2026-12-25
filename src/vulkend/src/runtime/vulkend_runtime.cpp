@@ -3968,37 +3968,76 @@ bool VulkanRuntime::has_pending_uma_writes_overlapping_locked(uint32_t as_nr, ui
 
 void VulkanRuntime::invalidate_uma_overlapping_caches_locked(
     const std::vector<UmaWriteRange> &ranges) {
+    uint64_t range_min_lo = UINT64_MAX;
+    uint64_t range_max_hi = 0ULL;
+    uint32_t single_as = UINT32_MAX;
+    bool has_wildcard_as = false;
+    for (const auto &r : ranges) {
+        if (r.va_start < range_min_lo) range_min_lo = r.va_start;
+        if (r.va_end > range_max_hi) range_max_hi = r.va_end;
+        if (r.as_nr == UINT32_MAX) {
+            has_wildcard_as = true;
+        } else if (single_as == UINT32_MAX) {
+            single_as = r.as_nr;
+        } else if (single_as != r.as_nr) {
+            has_wildcard_as = true;
+        }
+    }
+    const bool ranges_empty = ranges.empty();
+    auto ranges_hit = [&](uint32_t as_nr, uint64_t va, size_t len) -> bool {
+        if (ranges_empty) return false;
+        if (len == 0u) return true;
+        if (!has_wildcard_as && as_nr != UINT32_MAX && as_nr != single_as) return false;
+        const uint64_t end = (va <= UINT64_MAX - static_cast<uint64_t>(len))
+                                 ? (va + static_cast<uint64_t>(len))
+                                 : UINT64_MAX;
+        if (end <= range_min_lo || va >= range_max_hi) return false;
+        return uma_ranges_overlap(ranges, as_nr, va, len);
+    };
     auto overlaps = [&](uint32_t as_nr, uint64_t va, size_t len) -> bool {
         if (len == 0u) return true;
-        if (uma_ranges_overlap(ranges, as_nr, va, len)) return true;
+        if (ranges_hit(as_nr, va, len)) return true;
         return vulkend_mem_bda_has_writable_overlap(mem_, as_nr, va, len);
     };
     for (auto &kv : resident_surfaces_) {
         ResidentSurfaceEntry &e = kv.second;
         if (e.dirty_on_gpu) continue;
+        if (e.uma_write_epoch == 0u && e.last_verified_batch_seq == 0u && !e.g2g_synced_clean) {
+            continue;
+        }
         const size_t sb = calc_resident_surface_bytes(e);
-        bool self_only_g2g = false;
-        if (e.g2g_synced_clean && sb > 0u &&
-            !vulkend_mem_bda_has_writable_overlap(mem_, e.key.as_nr, e.key.guest_va, sb)) {
-            bool any_overlap = false;
-            bool any_other = false;
+        if (sb == 0u) {
+            e.uma_write_epoch = 0u;
+            e.last_verified_batch_seq = 0u;
+            e.g2g_synced_clean = false;
+            continue;
+        }
+        if (vulkend_mem_bda_has_writable_overlap(mem_, e.key.as_nr, e.key.guest_va, sb)) {
+            e.uma_write_epoch = 0u;
+            e.last_verified_batch_seq = 0u;
+            e.g2g_synced_clean = false;
+            continue;
+        }
+        bool should_invalidate = false;
+        if (!ranges_empty && (has_wildcard_as || e.key.as_nr == UINT32_MAX || e.key.as_nr == single_as)) {
             const uint64_t lo = e.key.guest_va;
             const uint64_t hi = (lo <= UINT64_MAX - static_cast<uint64_t>(sb))
                                     ? (lo + static_cast<uint64_t>(sb))
                                     : UINT64_MAX;
-            for (const auto &r : ranges) {
-                if (r.as_nr != UINT32_MAX && r.as_nr != e.key.as_nr) continue;
-                if (lo < r.va_end && hi > r.va_start) {
-                    any_overlap = true;
-                    if (!r.has_origin_surface || !(r.origin_surface == e.key)) {
-                        any_other = true;
-                        break;
+            if (hi > range_min_lo && lo < range_max_hi) {
+                for (const auto &r : ranges) {
+                    if (r.as_nr != UINT32_MAX && r.as_nr != e.key.as_nr) continue;
+                    if (lo < r.va_end && hi > r.va_start) {
+                        if (!e.g2g_synced_clean || !r.has_origin_surface ||
+                            !(r.origin_surface == e.key)) {
+                            should_invalidate = true;
+                            break;
+                        }
                     }
                 }
             }
-            self_only_g2g = (any_overlap && !any_other);
         }
-        if (!self_only_g2g && overlaps(e.key.as_nr, e.key.guest_va, sb)) {
+        if (should_invalidate) {
             e.uma_write_epoch = 0u;
             e.last_verified_batch_seq = 0u;
             e.g2g_synced_clean = false;
@@ -4006,6 +4045,9 @@ void VulkanRuntime::invalidate_uma_overlapping_caches_locked(
     }
     for (auto &kv : srdt_cache_) {
         auto &se = kv.second;
+        if (se.uma_write_epoch == 0u && !se.dir_bo_known_mmapped && srdt_batch_aliases_.empty()) {
+            continue;
+        }
         const size_t dir_bytes = static_cast<size_t>(kv.first.table_count) * 16u;
         bool hit = overlaps(kv.first.as_nr, kv.first.srdt_va, dir_bytes);
         if (!hit) {
@@ -4024,6 +4066,7 @@ void VulkanRuntime::invalidate_uma_overlapping_caches_locked(
         }
     }
     for (auto &kv : host_buf_cache_) {
+        if (kv.second.uma_write_epoch == 0u) continue;
         if (overlaps(kv.first.as_nr, kv.first.guest_va, static_cast<size_t>(kv.first.size_bytes))) {
             kv.second.uma_write_epoch = 0u;
         }

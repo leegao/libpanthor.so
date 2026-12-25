@@ -10,6 +10,7 @@ Reusable scripts for triaging rendering regressions in real apps:
 - [`x11_input.py`](x11_input.py) — zero-dependency X11 key/mouse injector (`libX11.so.6` + `libXtst.so.6` via `ctypes`), no `xdotool` required.
 - [`qa_son.py`](qa_son.py) — visual state-machine auto-QA harness for *Slot or Not* (`son.exe`) that navigates `splash → title → Save Select → Save 1 gameplay`, captures milestone screenshots, counts error patterns, and optionally records `perf` + `VULKEND_TRACE_JSON`.
 - [`qa_son.sh`](qa_son.sh) — fixed-step shell driver for `son.exe` supporting `key:WAIT` and `click:X:Y:WAIT` sequences.
+- [`BRINGUP.md`](BRINGUP.md) — playbook and gotchas for bringing up a new game with an automated QA harness and profiling.
 
 ## Examples
 

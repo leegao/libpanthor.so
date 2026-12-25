@@ -14,11 +14,49 @@ constexpr uint64_t kL1Bits = 10ULL;
 constexpr uint64_t kL1Mask = (1ULL << kL1Bits) - 1ULL;
 
 struct BdaL2Table {
+    static constexpr size_t kWritableWords = (1u << kL1Bits) / 64u;
     std::unordered_map<uint64_t, vulkend_bda_radix_entry_t> leaves;
+    uint64_t writable_bits[kWritableWords] = {};
+    uint32_t writable_count = 0u;
+
+    int32_t set_writable(uint64_t l2_idx, bool writable) {
+        const uint64_t word = l2_idx >> 6;
+        const uint64_t bit = 1ULL << (l2_idx & 63u);
+        const bool was = (writable_bits[word] & bit) != 0ULL;
+        if (writable && !was) {
+            writable_bits[word] |= bit;
+            ++writable_count;
+            return 1;
+        }
+        if (!writable && was) {
+            writable_bits[word] &= ~bit;
+            --writable_count;
+            return -1;
+        }
+        return 0;
+    }
+
+    bool has_writable_in_range(uint64_t lo_idx, uint64_t hi_idx) const {
+        if (writable_count == 0u || lo_idx > hi_idx) return false;
+        const uint64_t lo_word = lo_idx >> 6;
+        const uint64_t hi_word = hi_idx >> 6;
+        const uint64_t lo_mask = ~0ULL << (lo_idx & 63u);
+        const uint64_t hi_bit = hi_idx & 63u;
+        const uint64_t hi_mask = (hi_bit == 63u) ? ~0ULL : ((1ULL << (hi_bit + 1u)) - 1ULL);
+        if (lo_word == hi_word) {
+            return (writable_bits[lo_word] & lo_mask & hi_mask) != 0ULL;
+        }
+        if ((writable_bits[lo_word] & lo_mask) != 0ULL) return true;
+        for (uint64_t w = lo_word + 1u; w < hi_word; ++w) {
+            if (writable_bits[w] != 0ULL) return true;
+        }
+        return (writable_bits[hi_word] & hi_mask) != 0ULL;
+    }
 };
 
 struct BdaAsRadix {
     std::unordered_map<uint64_t, BdaL2Table> l1;
+    uint32_t total_writable_pages = 0u;
 };
 
 } // namespace
@@ -389,18 +427,20 @@ bool vulkend_mem_bda_register(struct vulkend_mem *mem,
 
     bool changed = false;
     uint64_t cur_l1 = UINT64_MAX;
-    std::unordered_map<uint64_t, vulkend_bda_radix_entry_t> *leaves_ptr = nullptr;
+    BdaL2Table *l2_ptr = nullptr;
+    const bool is_writable = (perm_flags & VULKEND_ACCESS_WRITE) != 0u;
     for (uint64_t vpn = start_vpn; vpn <= end_vpn; ++vpn) {
         uint64_t l1_idx = (vpn >> kL1Bits);
         uint64_t l2_idx = (vpn & kL1Mask);
         if (l1_idx != cur_l1) {
             cur_l1 = l1_idx;
-            leaves_ptr = &radix.l1[l1_idx].leaves;
+            l2_ptr = &radix.l1[l1_idx];
         }
+        auto &leaves = l2_ptr->leaves;
         uint64_t delta_bytes = (vpn - start_vpn) * kPageSize;
         const uint64_t h_bda = host_base_page + delta_bytes;
-        auto it = leaves_ptr->find(l2_idx);
-        if (it != leaves_ptr->end() && it->second.valid &&
+        auto it = leaves.find(l2_idx);
+        if (it != leaves.end() && it->second.valid &&
             it->second.guest_vpn == vpn &&
             it->second.host_bda == h_bda &&
             it->second.perm_flags == perm_flags) {
@@ -411,11 +451,14 @@ bool vulkend_mem_bda_register(struct vulkend_mem *mem,
         entry.host_bda = h_bda;
         entry.perm_flags = perm_flags;
         entry.valid = 1u;
-        if (it != leaves_ptr->end()) {
+        if (it != leaves.end()) {
             it->second = entry;
         } else {
-            leaves_ptr->emplace(l2_idx, entry);
+            leaves.emplace(l2_idx, entry);
         }
+        const int32_t wdelta = l2_ptr->set_writable(l2_idx, is_writable);
+        if (wdelta > 0) radix.total_writable_pages++;
+        else if (wdelta < 0) radix.total_writable_pages--;
         changed = true;
     }
     if (changed) {
@@ -460,28 +503,23 @@ bool vulkend_mem_bda_has_writable_overlap(struct vulkend_mem *mem,
     const uint64_t start_l1 = start_vpn >> kL1Bits;
     const uint64_t end_l1 = end_vpn >> kL1Bits;
     auto check_radix = [&](const BdaAsRadix &radix) -> bool {
-        if (radix.l1.empty()) return false;
+        if (radix.total_writable_pages == 0u || radix.l1.empty()) return false;
         if (end_l1 - start_l1 <= 64ULL) {
             for (uint64_t l1_idx = start_l1; l1_idx <= end_l1; ++l1_idx) {
                 auto l1_it = radix.l1.find(l1_idx);
-                if (l1_it == radix.l1.end()) continue;
-                for (const auto &leaf_kv : l1_it->second.leaves) {
-                    const auto &e = leaf_kv.second;
-                    if (!e.valid) continue;
-                    if ((e.perm_flags & VULKEND_ACCESS_WRITE) == 0u) continue;
-                    if (e.guest_vpn >= start_vpn && e.guest_vpn <= end_vpn) return true;
-                }
+                if (l1_it == radix.l1.end() || l1_it->second.writable_count == 0u) continue;
+                const uint64_t lo_idx = (l1_idx == start_l1) ? (start_vpn & kL1Mask) : 0ULL;
+                const uint64_t hi_idx = (l1_idx == end_l1) ? (end_vpn & kL1Mask) : kL1Mask;
+                if (l1_it->second.has_writable_in_range(lo_idx, hi_idx)) return true;
             }
             return false;
         }
         for (const auto &l1_kv : radix.l1) {
             if (l1_kv.first < start_l1 || l1_kv.first > end_l1) continue;
-            for (const auto &leaf_kv : l1_kv.second.leaves) {
-                const auto &e = leaf_kv.second;
-                if (!e.valid) continue;
-                if ((e.perm_flags & VULKEND_ACCESS_WRITE) == 0u) continue;
-                if (e.guest_vpn >= start_vpn && e.guest_vpn <= end_vpn) return true;
-            }
+            if (l1_kv.second.writable_count == 0u) continue;
+            const uint64_t lo_idx = (l1_kv.first == start_l1) ? (start_vpn & kL1Mask) : 0ULL;
+            const uint64_t hi_idx = (l1_kv.first == end_l1) ? (end_vpn & kL1Mask) : kL1Mask;
+            if (l1_kv.second.has_writable_in_range(lo_idx, hi_idx)) return true;
         }
         return false;
     };
@@ -553,10 +591,15 @@ void vulkend_mem_bda_clear_range(struct vulkend_mem *mem, uint32_t as_nr,
     auto it = mem->bda_radix.find(as_nr);
     if (it == mem->bda_radix.end()) return;
     bool erased_any = false;
-    for (auto l1_it = it->second.l1.begin(); l1_it != it->second.l1.end(); ) {
-        auto &leaves = l1_it->second.leaves;
+    auto &radix = it->second;
+    for (auto l1_it = radix.l1.begin(); l1_it != radix.l1.end(); ) {
+        auto &l2 = l1_it->second;
+        auto &leaves = l2.leaves;
         for (auto l2_it = leaves.begin(); l2_it != leaves.end(); ) {
             if (l2_it->second.host_bda >= bda_lo && l2_it->second.host_bda < bda_hi) {
+                if (l2.set_writable(l2_it->first, false) < 0) {
+                    radix.total_writable_pages--;
+                }
                 l2_it = leaves.erase(l2_it);
                 erased_any = true;
             } else {
@@ -564,12 +607,12 @@ void vulkend_mem_bda_clear_range(struct vulkend_mem *mem, uint32_t as_nr,
             }
         }
         if (leaves.empty()) {
-            l1_it = it->second.l1.erase(l1_it);
+            l1_it = radix.l1.erase(l1_it);
         } else {
             ++l1_it;
         }
     }
-    if (it->second.l1.empty()) {
+    if (radix.l1.empty()) {
         mem->bda_radix.erase(it);
     }
     if (erased_any) {
