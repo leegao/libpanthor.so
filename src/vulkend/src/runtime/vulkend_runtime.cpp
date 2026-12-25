@@ -1762,6 +1762,17 @@ bool VulkanRuntime::init_graphics_descriptors() {
 void VulkanRuntime::reset_persistent_desc_caches_locked() {
     cached_gfx_set2_.clear();
     cached_gfx_set3_.clear();
+    if (batch_.cmd != VK_NULL_HANDLE) {
+        persistent_desc_reset_pending_ = true;
+        return;
+    }
+    for (uint32_t si = 0; si < max_inflight_; ++si) {
+        if (frame_slots_[si].in_flight) {
+            persistent_desc_reset_pending_ = true;
+            return;
+        }
+    }
+    persistent_desc_reset_pending_ = false;
     persistent_set1_ = VK_NULL_HANDLE;
     if (persistent_desc_pool_ != VK_NULL_HANDLE && vk_.reset_desc_pool) {
         vk_.reset_desc_pool(device_, persistent_desc_pool_, 0);
@@ -3533,8 +3544,8 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
     }
     slot.deferred_samplers.clear();
     for (auto &pe : slot.deferred_images) {
-        if (image_pool_.size() < 64u && pe.image != VK_NULL_HANDLE &&
-            pe.view != VK_NULL_HANDLE && pe.mem != VK_NULL_HANDLE) {
+        if (pe.format != VK_FORMAT_UNDEFINED && image_pool_.size() < 64u &&
+            pe.image != VK_NULL_HANDLE && pe.view != VK_NULL_HANDLE && pe.mem != VK_NULL_HANDLE) {
             image_pool_.push_back(pe);
         } else {
             if (pe.view != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, pe.view, nullptr);
@@ -3543,6 +3554,18 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
         }
     }
     slot.deferred_images.clear();
+    if (persistent_desc_reset_pending_ && batch_.cmd == VK_NULL_HANDLE) {
+        bool any_inflight = false;
+        for (uint32_t si = 0; si < max_inflight_; ++si) {
+            if (frame_slots_[si].in_flight) {
+                any_inflight = true;
+                break;
+            }
+        }
+        if (!any_inflight) {
+            reset_persistent_desc_caches_locked();
+        }
+    }
     release_bda_snaps_locked(slot.bda_snaps);
     for (uint32_t as_nr : slot.bda_as_nrs) {
         bool still_referenced = false;

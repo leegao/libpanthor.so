@@ -1591,9 +1591,37 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
         pending_xfer_acquire_keys_.erase(
             std::remove(pending_xfer_acquire_keys_.begin(), pending_xfer_acquire_keys_.end(), victim->first),
             pending_xfer_acquire_keys_.end());
-        if (ve.view != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, ve.view, nullptr);
-        if (ve.image != VK_NULL_HANDLE && vk_.destroy_image) vk_.destroy_image(device_, ve.image, nullptr);
-        if (ve.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, ve.mem, nullptr);
+        bool any_inflight = false;
+        for (uint32_t si = 0; si < max_inflight_; ++si) {
+            if (frame_slots_[si].in_flight) {
+                any_inflight = true;
+                break;
+            }
+        }
+        if (batch_.cmd != VK_NULL_HANDLE || any_inflight) {
+            PooledImageEntry pe{};
+            pe.format = VK_FORMAT_UNDEFINED; /* Never recycle into image_pool_; destroy after GPU completes. */
+            pe.image = ve.image;
+            pe.mem = ve.mem;
+            pe.view = ve.view;
+            if (batch_.cmd != VK_NULL_HANDLE) {
+                batch_.deferred_images.push_back(pe);
+            } else {
+                uint32_t latest_si = 0u;
+                uint64_t latest_tl = 0u;
+                for (uint32_t si = 0; si < max_inflight_; ++si) {
+                    if (frame_slots_[si].in_flight && frame_slots_[si].timeline_value >= latest_tl) {
+                        latest_tl = frame_slots_[si].timeline_value;
+                        latest_si = si;
+                    }
+                }
+                frame_slots_[latest_si].deferred_images.push_back(pe);
+            }
+        } else {
+            if (ve.view != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, ve.view, nullptr);
+            if (ve.image != VK_NULL_HANDLE && vk_.destroy_image) vk_.destroy_image(device_, ve.image, nullptr);
+            if (ve.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, ve.mem, nullptr);
+        }
         resident_surface_bytes_ -= ve.byte_size;
         resident_surfaces_.erase(victim);
         reset_persistent_desc_caches_locked();

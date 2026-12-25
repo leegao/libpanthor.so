@@ -1552,7 +1552,7 @@ private:
     bool is_llvmpipe_ = false;
     VkSampleCountFlags supported_color_samples_ = VK_SAMPLE_COUNT_1_BIT;
     VkSampleCountFlags supported_depth_samples_ = VK_SAMPLE_COUNT_1_BIT;
-    static constexpr size_t kMaxResidentSurfaces = 64u;
+    static constexpr size_t kMaxResidentSurfaces = 512u;
     static constexpr size_t kMaxResidentSurfaceBytes = 512u * 1024u * 1024u;
     static constexpr size_t kMaxHostBuffers = 64u;
     static constexpr size_t kMaxHostBufferBytes = 32u * 1024u * 1024u;
@@ -1806,6 +1806,7 @@ private:
     VkDescriptorSet persistent_set1_ = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, VkDescriptorSet> cached_gfx_set2_;
     std::unordered_map<uint64_t, VkDescriptorSet> cached_gfx_set3_;
+    bool persistent_desc_reset_pending_ = false;
     void reset_persistent_desc_caches_locked();
     VkDescriptorSet acquire_persistent_gfx_set2_locked(const VkImageView views[VULKEND_MAX_GFX_TEXTURES],
                                                        const VkSampler samplers[VULKEND_MAX_GFX_SAMPLERS],

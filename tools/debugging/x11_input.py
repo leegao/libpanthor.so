@@ -54,10 +54,12 @@ KEY_PRESS = 2
 KEY_RELEASE = 3
 BUTTON_PRESS = 4
 BUTTON_RELEASE = 5
+MOTION_NOTIFY = 6
 KEY_PRESS_MASK = 1 << 0
 KEY_RELEASE_MASK = 1 << 1
 BUTTON_PRESS_MASK = 1 << 2
 BUTTON_RELEASE_MASK = 1 << 3
+POINTER_MOTION_MASK = 1 << 6
 
 
 class XKeyEvent(ctypes.Structure):
@@ -100,11 +102,32 @@ class XButtonEvent(ctypes.Structure):
     ]
 
 
+class XMotionEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("is_hint", ctypes.c_char),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
 class XEvent(ctypes.Union):
     _fields_ = [
         ("type", ctypes.c_int),
         ("xkey", XKeyEvent),
         ("xbutton", XButtonEvent),
+        ("xmotion", XMotionEvent),
         ("pad", ctypes.c_long * 24),
     ]
 
@@ -152,6 +175,35 @@ def send_key(dpy: int, wid: int, keysym_name: str, hold_ms: int = 80, mode: str 
     time.sleep(max(0.02, hold_ms / 1000.0))
     ev.xkey.type = KEY_RELEASE
     libX11.XSendEvent(dpy, wid, 1, KEY_RELEASE_MASK, ctypes.byref(ev))
+    libX11.XSync(dpy, 0)
+
+
+def send_move(dpy: int, wid: int, x: int, y: int, mode: str = "sendevent") -> None:
+    root = libX11.XDefaultRootWindow(dpy)
+    rx = ctypes.c_int(0)
+    ry = ctypes.c_int(0)
+    child = ctypes.c_ulong(0)
+    libX11.XTranslateCoordinates(dpy, wid, root, x, y, ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(child))
+    if mode == "xtest":
+        focus_window(dpy, wid)
+        libXtst.XTestFakeMotionEvent(dpy, -1, rx.value, ry.value, CURRENT_TIME)
+        libX11.XSync(dpy, 0)
+        return
+
+    ev = XEvent()
+    ev.xmotion.type = MOTION_NOTIFY
+    ev.xmotion.send_event = 1
+    ev.xmotion.display = dpy
+    ev.xmotion.window = wid
+    ev.xmotion.root = root
+    ev.xmotion.subwindow = 0
+    ev.xmotion.time = CURRENT_TIME
+    ev.xmotion.x = x
+    ev.xmotion.y = y
+    ev.xmotion.x_root = rx.value
+    ev.xmotion.y_root = ry.value
+    ev.xmotion.same_screen = 1
+    libX11.XSendEvent(dpy, wid, 1, POINTER_MOTION_MASK, ctypes.byref(ev))
     libX11.XSync(dpy, 0)
 
 
@@ -210,6 +262,12 @@ def main() -> int:
     p_key.add_argument("--hold-ms", type=int, default=80)
     p_key.add_argument("--mode", choices=("sendevent", "xtest"), default="sendevent")
 
+    p_move = sub.add_parser("move")
+    p_move.add_argument("wid", type=parse_wid)
+    p_move.add_argument("x", type=int)
+    p_move.add_argument("y", type=int)
+    p_move.add_argument("--mode", choices=("sendevent", "xtest"), default="sendevent")
+
     p_click = sub.add_parser("click")
     p_click.add_argument("wid", type=parse_wid)
     p_click.add_argument("x", type=int)
@@ -227,6 +285,8 @@ def main() -> int:
             focus_window(dpy, args.wid)
         elif args.cmd == "key":
             send_key(dpy, args.wid, args.keysym, args.hold_ms, args.mode)
+        elif args.cmd == "move":
+            send_move(dpy, args.wid, args.x, args.y, args.mode)
         elif args.cmd == "click":
             send_click(dpy, args.wid, args.x, args.y, args.button, args.hold_ms, args.mode)
     finally:
