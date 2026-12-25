@@ -3445,7 +3445,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             if (vulkend_mem_read(mem, as_nr, smp_va, smp, 32u, VULKEND_ACCESS_READ).ok) {
                 has_smp_read = true;
                 bool normalized = ((smp[0] >> 25) & 1u) != 0;
-                if (!normalized) return trej("unnorm");
+                if (!normalized) return trej("unnorm", smp[0], (static_cast<uint64_t>(smp_tbl) << 32) | smp_idx);
                 sd->min_filter = (((smp[0] >> 27) & 1u) != 0) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
                 sd->mag_filter = (((smp[0] >> 28) & 1u) != 0) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
                 sd->address_u = map_wrap((smp[0] >> 16) & 0xFu);

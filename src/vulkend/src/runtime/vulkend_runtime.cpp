@@ -6870,8 +6870,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     /* Workstream B: Selective compute coherency guard. Only flush dirty resident surfaces
      * when the compute job's SRDT buffers, SRDT textures, or FAU 48-bit VA pointers
      * overlap a dirty surface (or reference an unresolved/indirect texture plane). */
-    demand_d2h_.disarm_all();
-    std::lock_guard<std::mutex> lock(exec_mu_);
+    std::unique_lock<std::mutex> lock(exec_mu_, std::defer_lock);
+    lock_exec_disarmed(lock);
     if (has_dirty_resident_surfaces_locked()) {
         ComputeOverlapInfo ovlp{};
         if (collect_compute_overlapping_surfaces_locked(job, &ovlp)) {
@@ -8162,10 +8162,12 @@ bool VulkanRuntime::arm_dirty_surfaces_for_demand_d2h_locked(vulkend_stats_t *st
 }
 
 int VulkanRuntime::flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *stats) {
+    std::unique_lock<std::mutex> lock(exec_mu_, std::defer_lock);
     if (mode != VULKEND_FLUSH_SUBMIT_ASYNC) {
-        demand_d2h_.disarm_all();
+        lock_exec_disarmed(lock);
+    } else {
+        lock.lock();
     }
-    std::lock_guard<std::mutex> lock(exec_mu_);
     if (mode != VULKEND_FLUSH_SUBMIT_ASYNC) {
         demand_d2h_needs_arm_ = true;
         for (auto &kv : resident_surfaces_) kv.second.demand_d2h_unarmable = false;
@@ -8354,8 +8356,8 @@ int VulkanRuntime::flush_va_range_up_to_tl(uint32_t as_nr, uint64_t guest_va,
             return 0;
         }
     }
-    demand_d2h_.disarm_all();
-    std::unique_lock<std::mutex> lock(exec_mu_);
+    std::unique_lock<std::mutex> lock(exec_mu_, std::defer_lock);
+    lock_exec_disarmed(lock);
     const uint64_t completed_tl =
         (env_.async_uma_writes && has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
          uma_all_slabs_coherent_locked())
@@ -8647,9 +8649,8 @@ int VulkanRuntime::export_surface_dmabuf_sync(uint32_t as_nr, uint64_t guest_va,
     if (!env_.wsi_zerocopy || !has_ext_mem_fd_ || !has_ext_mem_dmabuf_ || !vk_.get_memory_fd) {
         return -1;
     }
-    if (guest_va == 0) demand_d2h_.disarm_all();
-    else demand_d2h_.disarm_by_va(as_nr, guest_va);
-    std::lock_guard<std::mutex> lock(exec_mu_);
+    std::unique_lock<std::mutex> lock(exec_mu_, std::defer_lock);
+    lock_exec_disarmed(lock);
     HostDrmPassthroughGuard drm_guard;
 
     /* Locate target resident color surface (guest_va == 0 selects most recently rendered RT). */

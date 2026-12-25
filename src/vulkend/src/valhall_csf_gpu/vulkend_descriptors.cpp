@@ -266,6 +266,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     td.bpp = bpp;
                     td.fmt22 = fmt22;
                     td.cvt_desc = fmt22 | ((bpp & 0xFFu) << 24);
+                    td.swizzle = static_cast<uint16_t>(buf_words[2] & 0xFFFu);
                     td.is_u_interleaved = is_u;
                     td.is_afbc = is_afbc;
                     if (is_afbc) {
@@ -708,7 +709,9 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                                        << (td.log2_samples & 7u);
                 tex_slots[base_slot + 2u].guest_vpn =
                     (static_cast<uint64_t>(max_z) << 32) | static_cast<uint64_t>(p_slice_stride);
-                tex_slots[base_slot + 2u].host_bda = static_cast<uint64_t>(p_mip_levels & 0x1Fu);
+                tex_slots[base_slot + 2u].host_bda =
+                    static_cast<uint64_t>(p_mip_levels & 0x1Fu) |
+                    (static_cast<uint64_t>(td.swizzle & 0xFFFu) << 8);
             };
             emit_dir_entry(0u, td.plane_va, td.width, td.height, td.depth,
                            td.row_stride, td.slice_stride, td.is_u_interleaved,

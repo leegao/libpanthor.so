@@ -3442,25 +3442,33 @@ VhMemLower::TexDirEntry VhMemLower::emit_tex_dir_entry(SpvId tbl_u32, SpvId idx_
     const SpvId idx10[3] = {c0, s1, c0};
     const SpvId idx11[3] = {c0, s1, c1};
     const SpvId idx20[3] = {c0, s2, c0};
+    const SpvId idx21[3] = {c0, s2, c1};
     const SpvId raw_w0 = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx00));
     const SpvId raw_va = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx01));
     const SpvId raw_wh = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx10));
     const SpvId raw_cs = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx11));
     const SpvId raw_zs = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx20));
+    const SpvId raw_ms = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx21));
     const SpvId phi_w0 = mod_.emit_select(t_u64_, found, raw_w0, c0_64);
     const SpvId phi_va = mod_.emit_select(t_u64_, found, raw_va, c0_64);
     const SpvId phi_wh = mod_.emit_select(t_u64_, found, raw_wh, c0_64);
     const SpvId phi_cs = mod_.emit_select(t_u64_, found, raw_cs, c0_64);
     const SpvId phi_zs = mod_.emit_select(t_u64_, found, raw_zs, c0_64);
+    const SpvId phi_ms = mod_.emit_select(t_u64_, found, raw_ms, c0_64);
 
     ent.plane_va = phi_va;
     ent.valid_va = mod_.emit_i_not_equal(t_bool_, phi_va, c0_64);
     ent.bpp = mod_.emit_bitwise_and(
         t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(48ULL))),
         mod_.const_u32(0xFFu));
-    ent.flags = mod_.emit_bitwise_and(
+    const SpvId base_flags = mod_.emit_bitwise_and(
         t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(56ULL))),
         mod_.const_u32(0x7Fu));
+    const SpvId swz12 = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_ms, mod_.const_u64(8ULL))),
+        mod_.const_u32(0xFFFu));
+    ent.flags = mod_.emit_bitwise_or(
+        t_u32_, base_flags, mod_.emit_shift_left_logical(t_u32_, swz12, mod_.const_u32(8u)));
     ent.tex_dim = mod_.emit_bitwise_and(
         t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(40ULL))),
         mod_.const_u32(7u));
@@ -3774,6 +3782,29 @@ std::array<SpvId, 4> VhMemLower::emit_sample_texel_bda(const TexDirEntry &ent, S
         v = mod_.emit_select(t_u32_, is_uint16, u16_c, v);
         unpacked[c] = v;
     }
+    const SpvId def_a_u1 = mod_.emit_logical_and(t_bool_, is_unorm8, is_b1);
+    unpacked[3] = mod_.emit_select(t_u32_, def_a_u1, mod_.const_u32(0x3F800000u), unpacked[3]);
+    const SpvId swz_all = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_shift_right_logical(t_u32_, ent.flags, mod_.const_u32(8u)), mod_.const_u32(0xFFFu));
+    const SpvId has_swz = mod_.emit_i_not_equal(t_bool_, swz_all, c0);
+    const SpvId is_int_fmt = mod_.emit_i_not_equal(
+        t_bool_, mod_.emit_bitwise_and(t_u32_, ent.flags, mod_.const_u32(0x40u)), c0);
+    const SpvId one_bits = mod_.emit_select(
+        t_u32_, is_int_fmt, mod_.const_u32(1u), mod_.const_u32(0x3F800000u));
+    SpvId swz_out[4] = {unpacked[0], unpacked[1], unpacked[2], unpacked[3]};
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        const SpvId sel = mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_shift_right_logical(t_u32_, swz_all, mod_.const_u32(c * 3u)), mod_.const_u32(7u));
+        SpvId sv = unpacked[c];
+        sv = mod_.emit_select(t_u32_, mod_.emit_i_equal(t_bool_, sel, mod_.const_u32(0u)), unpacked[0], sv);
+        sv = mod_.emit_select(t_u32_, mod_.emit_i_equal(t_bool_, sel, mod_.const_u32(1u)), unpacked[1], sv);
+        sv = mod_.emit_select(t_u32_, mod_.emit_i_equal(t_bool_, sel, mod_.const_u32(2u)), unpacked[2], sv);
+        sv = mod_.emit_select(t_u32_, mod_.emit_i_equal(t_bool_, sel, mod_.const_u32(3u)), unpacked[3], sv);
+        sv = mod_.emit_select(t_u32_, mod_.emit_i_equal(t_bool_, sel, mod_.const_u32(4u)), c0, sv);
+        sv = mod_.emit_select(t_u32_, mod_.emit_i_equal(t_bool_, sel, mod_.const_u32(5u)), one_bits, sv);
+        swz_out[c] = mod_.emit_select(t_u32_, has_swz, sv, unpacked[c]);
+    }
+    for (uint32_t c = 0u; c < 4u; ++c) unpacked[c] = swz_out[c];
     mod_.emit_branch(lbl_inner_merge.as_id());
 
     mod_.emit_label_id(lbl_inner_unmapped);

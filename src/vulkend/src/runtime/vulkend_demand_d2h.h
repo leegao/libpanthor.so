@@ -67,6 +67,9 @@ public:
     /** Returns true if (as_nr, guest_va) is currently armed in this manager. */
     bool is_armed(uint32_t as_nr, uint64_t guest_va) const;
 
+    /** Returns true if any slot owned by this manager is currently armed or faulting. */
+    bool has_armed() const { return armed_count_.load(std::memory_order_acquire) != 0u; }
+
     uint64_t fault_count() const { return fault_count_.load(std::memory_order_relaxed); }
 
 private:

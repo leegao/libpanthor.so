@@ -1762,6 +1762,14 @@ private:
     WriteWatchManager write_watch_{};
     DemandD2HManager demand_d2h_{};
     bool demand_d2h_needs_arm_ = true;
+    void lock_exec_disarmed(std::unique_lock<std::mutex> &lock) {
+        for (;;) {
+            demand_d2h_.disarm_all();
+            lock.lock();
+            if (!demand_d2h_.has_armed()) break;
+            lock.unlock();
+        }
+    }
     VulkendEnvConfig env_{};
     FrameSlot frame_slots_[kMaxInFlightFrames]{};
     uint32_t active_slot_ = 0u;

@@ -2808,8 +2808,8 @@ bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
     if (device_lost_.load(std::memory_order_acquire)) {
         return false;
     }
-    demand_d2h_.disarm_all();
-    std::lock_guard<std::mutex> lock(exec_mu_);
+    std::unique_lock<std::mutex> lock(exec_mu_, std::defer_lock);
+    lock_exec_disarmed(lock);
     const bool allow_async = cfg_.enable_async_batching && !cfg_.force_sync_per_kick;
     return exec_graphics_locked(pass, allow_async, stats, fault_cb, fault_user);
 }
