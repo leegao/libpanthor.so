@@ -1011,12 +1011,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL hp_QueuePresentKHR(
     return next_fn(queue, pPresentInfo);
 }
 
-LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(
+LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL panthor_wsi_hp_GetDeviceProcAddr(
     VkDevice device,
     const char *pName) {
     if (!pName) return NULL;
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0)
-        return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+        return (PFN_vkVoidFunction)panthor_wsi_hp_GetDeviceProcAddr;
     if (strcmp(pName, "vkDestroyDevice") == 0)
         return (PFN_vkVoidFunction)hp_DestroyDevice;
     if (strcmp(pName, "vkGetDeviceQueue") == 0)
@@ -1044,14 +1044,14 @@ LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(
     return next_gdpa ? next_gdpa(device, pName) : NULL;
 }
 
-LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(
+LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL panthor_wsi_hp_GetInstanceProcAddr(
     VkInstance instance,
     const char *pName) {
     if (!pName) return NULL;
     if (strcmp(pName, "vkGetInstanceProcAddr") == 0)
-        return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
+        return (PFN_vkVoidFunction)panthor_wsi_hp_GetInstanceProcAddr;
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0)
-        return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+        return (PFN_vkVoidFunction)panthor_wsi_hp_GetDeviceProcAddr;
     if (strcmp(pName, "vkCreateInstance") == 0)
         return (PFN_vkVoidFunction)hp_CreateInstance;
     if (strcmp(pName, "vkDestroyInstance") == 0)
@@ -1083,8 +1083,8 @@ LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersi
     if (pVersionStruct->loaderLayerInterfaceVersion > 2) {
         pVersionStruct->loaderLayerInterfaceVersion = 2;
     }
-    pVersionStruct->pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
-    pVersionStruct->pfnGetDeviceProcAddr = vkGetDeviceProcAddr;
+    pVersionStruct->pfnGetInstanceProcAddr = panthor_wsi_hp_GetInstanceProcAddr;
+    pVersionStruct->pfnGetDeviceProcAddr = panthor_wsi_hp_GetDeviceProcAddr;
     pVersionStruct->pfnGetPhysicalDeviceProcAddr = NULL;
     return VK_SUCCESS;
 }

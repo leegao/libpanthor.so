@@ -38,6 +38,8 @@ vulkaninfo
 ```
 
 ```bash
+DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
+
 VK_ADD_IMPLICIT_LAYER_PATH="$PWD/build/tools/wsi_host_present_layer" \
 VULKEND_WSI_HOST_PRESENT=1 \
 PANTHOR_EXEC_BACKEND=valhall2spirv \

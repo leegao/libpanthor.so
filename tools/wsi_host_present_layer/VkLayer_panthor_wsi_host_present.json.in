@@ -8,8 +8,8 @@
         "implementation_version": "1",
         "description": "Zero-copy headed WSI host-present bridge layer for PanVK / Mali DDK on vulkend",
         "functions": {
-            "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
-            "vkGetDeviceProcAddr": "vkGetDeviceProcAddr",
+            "vkGetInstanceProcAddr": "panthor_wsi_hp_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "panthor_wsi_hp_GetDeviceProcAddr",
             "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
         },
         "enable_environment": {
