@@ -2865,6 +2865,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         !vk_.create_graphics_pipelines) {
         return false;
     }
+    if (allow_async_batch && arena_.batch_has_allocs && !arena_.wrapped && arena_.capacity > 0u) {
+        const size_t min_headroom =
+            std::min<size_t>(32u * 1024u * 1024u, static_cast<size_t>(arena_.capacity) / 4u);
+        if (static_cast<size_t>(arena_.capacity) <= static_cast<size_t>(arena_.head) ||
+            static_cast<size_t>(arena_.capacity - arena_.head) < min_headroom) {
+            if (!flush_batch_locked(stats, true, true, nullptr, FlushReason::kArenaFull)) {
+                return false;
+            }
+        }
+    }
     if (use_legacy_rp && (!vk_.create_render_pass || !vk_.create_framebuffer ||
                           !vk_.cmd_begin_render_pass || !vk_.cmd_end_render_pass)) {
         return false;
@@ -3979,6 +3989,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                          : linear_tex.size();
             ArenaAllocation stg{};
             if (!arena_alloc(stg_bytes, 64u, &stg, stats)) {
+                std::fprintf(stderr, "[vulkend] TEX_STG_ARENA_FAIL sz=%zu (%ux%u) head=%llu cap=%llu batch_start=%llu batch_has=%d wrapped=%d\n",
+                             stg_bytes, td.width, td.height,
+                             (unsigned long long)arena_.head, (unsigned long long)arena_.capacity,
+                             (unsigned long long)arena_.batch_start_offset, (int)arena_.batch_has_allocs,
+                             (int)arena_.wrapped);
                 cleanup();
                 return false;
             }

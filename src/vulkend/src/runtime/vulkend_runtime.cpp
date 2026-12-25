@@ -93,7 +93,7 @@ void unregister_runtime_for_atexit(VulkanRuntime *rt) {
 
 namespace {
 
-constexpr size_t kDefaultArenaBytes = 64u * 1024u * 1024u;
+constexpr size_t kDefaultArenaBytes = 256u * 1024u * 1024u;
 constexpr uint32_t kMaxSrtSsboBindings = 16u;
 
 inline size_t align_up(size_t v, size_t a) {
@@ -7025,9 +7025,14 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         return false;
     }
 
-    /* Flush if batch descriptor budget is nearly full. */
+    /* Flush if batch descriptor budget is nearly full or transient arena headroom is low. */
     const bool use_async = (cfg_.enable_async_batching && !cfg_.force_sync_per_kick);
-    if (use_async && batch_.kick_count >= 64u) {
+    const size_t min_headroom = std::min<size_t>(32u * 1024u * 1024u, static_cast<size_t>(arena_.capacity) / 4u);
+    const bool arena_low = arena_.batch_has_allocs &&
+                           !arena_.wrapped &&
+                           (static_cast<size_t>(arena_.capacity) <= static_cast<size_t>(arena_.head) ||
+                            static_cast<size_t>(arena_.capacity - arena_.head) < min_headroom);
+    if (use_async && (batch_.kick_count >= 64u || arena_low)) {
         if (!flush_batch_locked(stats, true, true, nullptr, FlushReason::kArenaFull)) return false;
     }
 
@@ -7278,8 +7283,11 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 const size_t sub_off = static_cast<size_t>(buf.address - page_base);
                 ArenaAllocation page_alloc{};
                 if (!arena_alloc(page_len, 64u, &page_alloc, stats)) {
-                    if (env_.exec_debug > 0)
-                        std::fprintf(stderr, "[vulkend] COMPUTE_SSBO_ARENA_FAIL va=0x%llx sz=%zu\n", (unsigned long long)buf.address, static_cast<size_t>(buf.size_bytes));
+                    std::fprintf(stderr, "[vulkend] COMPUTE_SSBO_ARENA_FAIL va=0x%llx sz=%zu page_len=%zu head=%llu cap=%llu batch_start=%llu batch_has=%d wrapped=%d\n",
+                                 (unsigned long long)buf.address, static_cast<size_t>(buf.size_bytes), page_len,
+                                 (unsigned long long)arena_.head, (unsigned long long)arena_.capacity,
+                                 (unsigned long long)arena_.batch_start_offset, (int)arena_.batch_has_allocs,
+                                 (int)arena_.wrapped);
                     destroy_imported();
                     return false;
                 }
