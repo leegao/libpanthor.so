@@ -950,7 +950,12 @@ struct LazyVulkendRouter {
             rc = vulkend_exec_graphics_batch(gdev, prep.passes.data(),
                                              static_cast<uint32_t>(prep.passes.size()));
             if (rc != 0) {
-                for (const auto &p : prep.passes) {
+                for (size_t pi = 0; pi < prep.passes.size(); ++pi) {
+                    const auto &p = prep.passes[pi];
+                    std::fprintf(stderr, "[bridge_gfx_fail] batch %zu/%zu vs=0x%llx fs=0x%llx rc=%d\n",
+                                 pi, prep.passes.size(),
+                                 (unsigned long long)p.vs_code_hash,
+                                 (unsigned long long)p.fs_code_hash, rc);
                     uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
                     if (key != 0) {
                         if (untranslatable_gfx_hashes.size() > 4096u) untranslatable_gfx_hashes.clear();
@@ -962,6 +967,9 @@ struct LazyVulkendRouter {
             const auto &p = prep.passes[0];
             rc = vulkend_exec_graphics(gdev, &p);
             if (rc != 0) {
+                std::fprintf(stderr, "[bridge_gfx_fail] single vs=0x%llx fs=0x%llx rc=%d\n",
+                             (unsigned long long)p.vs_code_hash,
+                             (unsigned long long)p.fs_code_hash, rc);
                 uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
                 if (key != 0) {
                     if (untranslatable_gfx_hashes.size() > 4096u) untranslatable_gfx_hashes.clear();

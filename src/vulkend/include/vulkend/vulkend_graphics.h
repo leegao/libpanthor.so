@@ -139,6 +139,7 @@ typedef struct vulkend_sampler_desc {
     bool use_custom_border_color;
     uint32_t custom_border_rgba[4];
     VkSamplerReductionMode reduction_mode;
+    bool unnormalized_coordinates;
 } vulkend_sampler_desc_t;
 
 /** Vertex buffer binding from guest memory, with optional instanced divisor. */

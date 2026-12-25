@@ -2712,6 +2712,26 @@ VkSampler VulkanRuntime::get_or_create_sampler_locked(const vulkend_sampler_desc
     key.border_color = static_cast<uint32_t>(eff_bc);
     key.reduction_mode = static_cast<uint32_t>(sd.reduction_mode);
     key.use_custom_border = (sd.use_custom_border_color && has_custom_border_color_) ? 1u : 0u;
+    key.unnormalized_coordinates = sd.unnormalized_coordinates ? 1u : 0u;
+    if (key.unnormalized_coordinates) {
+        /* Enforce Vulkan VUID-VkSamplerCreateInfo-unnormalizedCoordinates-01072..01077. */
+        key.min_filter = key.mag_filter;
+        key.mip_mode = static_cast<uint32_t>(VK_SAMPLER_MIPMAP_MODE_NEAREST);
+        key.aniso_enable = 0u;
+        const float one = 1.0f;
+        std::memcpy(&key.max_aniso_bits, &one, sizeof(uint32_t));
+        key.compare_enable = 0u;
+        key.min_lod_bits = 0u;
+        key.max_lod_bits = 0u;
+        if (key.addr_u != static_cast<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) &&
+            key.addr_u != static_cast<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)) {
+            key.addr_u = static_cast<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        }
+        if (key.addr_v != static_cast<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) &&
+            key.addr_v != static_cast<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)) {
+            key.addr_v = static_cast<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        }
+    }
     if (key.use_custom_border) {
         std::memcpy(key.custom_border_rgba, sd.custom_border_rgba, sizeof(key.custom_border_rgba));
     }
@@ -2743,17 +2763,18 @@ VkSampler VulkanRuntime::get_or_create_sampler_locked(const vulkend_sampler_desc
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.flags = key.flags;
-    sci.magFilter = sd.mag_filter;
-    sci.minFilter = sd.min_filter;
-    sci.mipmapMode = sd.mip_mode;
-    sci.addressModeU = sd.address_u;
-    sci.addressModeV = sd.address_v;
-    sci.addressModeW = sd.address_w;
+    sci.magFilter = static_cast<VkFilter>(key.mag_filter);
+    sci.minFilter = static_cast<VkFilter>(key.min_filter);
+    sci.mipmapMode = static_cast<VkSamplerMipmapMode>(key.mip_mode);
+    sci.addressModeU = static_cast<VkSamplerAddressMode>(key.addr_u);
+    sci.addressModeV = static_cast<VkSamplerAddressMode>(key.addr_v);
+    sci.addressModeW = static_cast<VkSamplerAddressMode>(key.addr_w);
     sci.mipLodBias = sd.lod_bias;
-    sci.compareEnable = sd.compare_enable ? VK_TRUE : VK_FALSE;
+    sci.compareEnable = key.compare_enable ? VK_TRUE : VK_FALSE;
     sci.compareOp = sd.compare_op;
-    sci.minLod = sd.min_lod;
-    sci.maxLod = eff_max_lod;
+    std::memcpy(&sci.minLod, &key.min_lod_bits, sizeof(float));
+    std::memcpy(&sci.maxLod, &key.max_lod_bits, sizeof(float));
+    sci.unnormalizedCoordinates = key.unnormalized_coordinates ? VK_TRUE : VK_FALSE;
     if (key.aniso_enable) {
         sci.anisotropyEnable = VK_TRUE;
         sci.maxAnisotropy = eff_aniso;
@@ -7768,7 +7789,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         {
             bool has_srt_bufs = false;
             for (const auto &tbl : job.srt_tables) {
-                if (!tbl.buffers.empty()) {
+                if (!tbl.buffers.empty() || !tbl.textures.empty()) {
                     has_srt_bufs = true;
                     break;
                 }

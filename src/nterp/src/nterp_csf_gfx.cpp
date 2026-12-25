@@ -3445,7 +3445,6 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             if (vulkend_mem_read(mem, as_nr, smp_va, smp, 32u, VULKEND_ACCESS_READ).ok) {
                 has_smp_read = true;
                 bool normalized = ((smp[0] >> 25) & 1u) != 0;
-                if (!normalized) return trej("unnorm", smp[0], (static_cast<uint64_t>(smp_tbl) << 32) | smp_idx);
                 sd->min_filter = (((smp[0] >> 27) & 1u) != 0) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
                 sd->mag_filter = (((smp[0] >> 28) & 1u) != 0) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
                 sd->address_u = map_wrap((smp[0] >> 16) & 0xFu);
@@ -3470,6 +3469,24 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 if (max_aniso > 1u) {
                     sd->anisotropy_enable = true;
                     sd->max_anisotropy = static_cast<float>(max_aniso);
+                }
+                if (!normalized) {
+                    const bool view_ok = (td->view_type == VK_IMAGE_VIEW_TYPE_1D ||
+                                          td->view_type == VK_IMAGE_VIEW_TYPE_2D);
+                    const bool wrap_ok =
+                        (sd->address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+                         sd->address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) &&
+                        (sd->address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+                         sd->address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+                    if (!view_ok || !wrap_ok || sd->min_filter != sd->mag_filter ||
+                        sd->compare_enable || sd->anisotropy_enable) {
+                        return trej("unnorm", smp[0], (static_cast<uint64_t>(smp_tbl) << 32) | smp_idx);
+                    }
+                    sd->unnormalized_coordinates = true;
+                    sd->mip_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                    sd->min_lod = 0.0f;
+                    sd->max_lod = 0.0f;
+                    sd->lod_bias = 0.0f;
                 }
                 const uint32_t br = smp[4], bg = smp[5], bb = smp[6], ba = smp[7];
                 if (br == 0u && bg == 0u && bb == 0u && ba == 0u) {
@@ -3681,6 +3698,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                     uint32_t loc = static_cast<uint32_t>((raw >> 16) & 0xFu);
                     cs.var_mask |= (1u << loc);
                 } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 ||
+                           std::strncmp(nm, "TEX_DUAL", 8) == 0 ||
+                           std::strncmp(nm, "TEX_GRADIENT", 12) == 0 ||
+                           std::strncmp(nm, "TEX_WEIGHTS", 11) == 0 ||
+                           std::strncmp(nm, "TEX_GATHER", 10) == 0 ||
                            std::strncmp(nm, "VAR_TEX", 7) == 0 ||
                            std::strncmp(nm, "TEX_FETCH", 9) == 0) {
                     const bool is_var_tex = (std::strncmp(nm, "VAR_TEX", 7) == 0);
@@ -3906,6 +3927,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                             }
                         }
                     } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 ||
+                               std::strncmp(nm, "TEX_DUAL", 8) == 0 ||
+                               std::strncmp(nm, "TEX_GRADIENT", 12) == 0 ||
+                               std::strncmp(nm, "TEX_WEIGHTS", 11) == 0 ||
+                               std::strncmp(nm, "TEX_GATHER", 10) == 0 ||
                                std::strncmp(nm, "TEX_FETCH", 9) == 0) {
                         if (!cs.has_tex_single_or_fetch) {
                             cs.has_tex_single_or_fetch = true;

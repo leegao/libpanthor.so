@@ -114,7 +114,8 @@ VhCfgStatus validate_supported_ops(const VhCfg &cfg, VhShaderStage stage, bool s
             }
             const bool is_compute_bda_tex_cvt =
                 allow_mem_ops &&
-                ((rule.dispatch == VH_LDISP_TEX && (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
+                ((rule.dispatch == VH_LDISP_TEX &&
+                  (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE || rule.op == VH_LOP_TEX_OTHER)) ||
                  (rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
                    rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR ||
@@ -510,6 +511,8 @@ public:
                     dom_.post_dominates(bb_idx, 0u) &&
                     (bb_idx < dom_.block_loop.size() && dom_.block_loop[bb_idx] < 0);
                 if (!subgroup_lower_ || !subgroup_lower_->lower_insn(ctx_, insn, block_is_uniform)) {
+                    std::fprintf(stderr, "[vh_cfg] fail=subgroup pc=0x%x op=0x%x raw=0x%016llx\n",
+                                 pc, (unsigned)rule.op, (unsigned long long)insn.raw);
                     return false;
                 }
                 invalidate_dest_regs(insn);
@@ -518,16 +521,19 @@ public:
             if (mem_lower_ && mem_lower_->uses_bda() &&
                 ((mem_lower_->allow_bda_tex() &&
                   ((rule.dispatch == VH_LDISP_TEX &&
-                    (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
+                    (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE || rule.op == VH_LOP_TEX_OTHER)) ||
                    (rule.dispatch == VH_LDISP_MEM &&
                     (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX)))) ||
                  (mem_lower_->allow_bda_attr() && rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR)) ||
+                 (rule.dispatch == VH_LDISP_MEM && rule.op == VH_LOP_LD_CVT) ||
                  (mem_lower_->is_compute_stage() && rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
                    rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR ||
-                   rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT)))) {
+                   rule.op == VH_LOP_ST_CVT)))) {
                 if (!mem_lower_->lower_insn(ctx_, insn, pc)) {
+                    std::fprintf(stderr, "[vh_cfg] fail=mem_bda pc=0x%x op=0x%x raw=0x%016llx\n",
+                                 pc, (unsigned)rule.op, (unsigned long long)insn.raw);
                     return false;
                 }
                 invalidate_staging_regs(insn);
@@ -535,21 +541,19 @@ public:
             }
             if (vh_is_supported_tex(insn)) {
                 if (!tex_lower_ || !tex_lower_->lower_insn(ctx_, insn)) {
+                    std::fprintf(stderr, "[vh_cfg] fail=tex pc=0x%x op=0x%x raw=0x%016llx\n",
+                                 pc, (unsigned)rule.op, (unsigned long long)insn.raw);
                     return false;
                 }
                 invalidate_staging_regs(insn);
                 continue;
             }
             if (vh_is_supported_gfx(insn)) {
-                if (gfx_lower_) {
-                    if (!gfx_lower_->lower_insn(ctx_, insn)) {
-                        return false;
-                    }
-                } else {
-                    const uint8_t sr = (insn.dst < 64u) ? insn.dst
-                                                        : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-                    if (sr < 64u) regs_.write_gpr32(sr, mod_.const_u32(0u));
-                    if (sr + 1u < 64u) regs_.write_gpr32(static_cast<uint8_t>(sr + 1u), mod_.const_u32(0u));
+                if (!gfx_lower_ || !gfx_lower_->lower_insn(ctx_, insn)) {
+                    std::fprintf(stderr, "[vh_cfg] fail=%s pc=0x%x op=0x%x raw=0x%016llx\n",
+                                 gfx_lower_ ? "gfx" : "gfx_no_lowerer",
+                                 pc, (unsigned)rule.op, (unsigned long long)insn.raw);
+                    return false;
                 }
                 invalidate_staging_regs(insn);
                 continue;
@@ -557,6 +561,8 @@ public:
             if (vh_is_supported_rt_geom(insn)) {
                 VhRtGeomLower rt_geom(mod_);
                 if (!rt_geom.lower_insn(ctx_, insn)) {
+                    std::fprintf(stderr, "[vh_cfg] fail=rt_geom pc=0x%x op=0x%x raw=0x%016llx\n",
+                                 pc, (unsigned)rule.op, (unsigned long long)insn.raw);
                     return false;
                 }
                 invalidate_staging_regs(insn);
@@ -564,11 +570,15 @@ public:
             }
             if (vh_is_supported_mem_atomic_sync(insn)) {
                 if (!mem_lower_ || !mem_lower_->lower_insn(ctx_, insn, pc)) {
+                    std::fprintf(stderr, "[vh_cfg] fail=mem pc=0x%x op=0x%x raw=0x%016llx\n",
+                                 pc, (unsigned)rule.op, (unsigned long long)insn.raw);
                     return false;
                 }
                 continue;
             }
             if (!vh_lower_alu_insn(ctx_, insn)) {
+                std::fprintf(stderr, "[vh_cfg] fail=alu pc=0x%x op=0x%x raw=0x%016llx\n",
+                             pc, (unsigned)rule.op, (unsigned long long)insn.raw);
                 return false;
             }
             invalidate_dest_regs(insn);
@@ -1048,15 +1058,16 @@ public:
             if (mem_lower_ && mem_lower_->uses_bda() &&
                 ((mem_lower_->allow_bda_tex() &&
                   ((rule.dispatch == VH_LDISP_TEX &&
-                    (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE)) ||
+                    (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE || rule.op == VH_LOP_TEX_OTHER)) ||
                    (rule.dispatch == VH_LDISP_MEM &&
                     (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX)))) ||
                  (mem_lower_->allow_bda_attr() && rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR)) ||
+                 (rule.dispatch == VH_LDISP_MEM && rule.op == VH_LOP_LD_CVT) ||
                  (mem_lower_->is_compute_stage() && rule.dispatch == VH_LDISP_MEM &&
                   (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
                    rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR ||
-                   rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT)))) {
+                   rule.op == VH_LOP_ST_CVT)))) {
                 if (!mem_lower_->lower_insn(ctx_, insn, pc)) return false;
                 invalidate_staging_regs(insn);
                 return true;
@@ -1067,13 +1078,11 @@ public:
                 return true;
             }
             if (vh_is_supported_gfx(insn)) {
-                if (gfx_lower_) {
-                    if (!gfx_lower_->lower_insn(ctx_, insn)) return false;
-                } else {
-                    const uint8_t sr = (insn.dst < 64u) ? insn.dst
-                                                        : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-                    if (sr < 64u) regs_.write_gpr32(sr, mod_.const_u32(0u));
-                    if (sr + 1u < 64u) regs_.write_gpr32(static_cast<uint8_t>(sr + 1u), mod_.const_u32(0u));
+                if (!gfx_lower_ || !gfx_lower_->lower_insn(ctx_, insn)) {
+                    std::fprintf(stderr, "[vh_cfg] fail=%s pc=0x%x op=0x%x raw=0x%016llx\n",
+                                 gfx_lower_ ? "gfx_irr" : "gfx_irr_no_lowerer",
+                                 pc, (unsigned)rule.op, (unsigned long long)insn.raw);
+                    return false;
                 }
                 invalidate_staging_regs(insn);
                 return true;

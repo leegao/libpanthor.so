@@ -745,6 +745,8 @@ void VhGfxLower::emit_vertex_vary_flush() {
 }
 
 bool VhGfxLower::lower_ld_cvt(VhLowerCtx &ctx, const VhInsn &insn) {
+    std::fprintf(stderr, "[vh_gfx] WARN: SILENT ZERO STUB lower_ld_cvt raw=0x%016llx opcode=%u\n",
+                 static_cast<unsigned long long>(insn.raw), static_cast<unsigned>(insn.opcode));
     const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
     const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
     for (uint32_t c = 0u; c < vecsize && sr_reg + c < 64u; ++c) {

@@ -268,41 +268,51 @@ bool DemandD2HManager::arm_region(uint32_t as_nr, uint64_t guest_va,
     s.owner = this;
     s.state.store(kSlotArmed, std::memory_order_release);
 
+    armed_count_.fetch_add(1u, std::memory_order_acq_rel);
     if (mprotect(host_ptr, size_bytes, PROT_NONE) != 0) {
+        armed_count_.fetch_sub(1u, std::memory_order_acq_rel);
         s.state.store(kSlotFree, std::memory_order_release);
         s.lo.store(0, std::memory_order_relaxed);
         s.hi.store(0, std::memory_order_relaxed);
         s.owner = nullptr;
         return false;
     }
-    armed_count_.fetch_add(1u, std::memory_order_acq_rel);
     return true;
 }
 
 void DemandD2HManager::disarm_by_va(uint32_t as_nr, uint64_t guest_va) {
     if (!init_attempted_ || armed_count_.load(std::memory_order_acquire) == 0u) return;
-    std::lock_guard<std::mutex> lock(g_dd_mu);
-    for (size_t i = 0; i < kMaxDemandSlots; ++i) {
-        if (g_slots[i].owner != this) continue;
-        if ((as_nr != UINT32_MAX && g_slots[i].as_nr != as_nr) || g_slots[i].guest_va != guest_va) continue;
-        uint32_t expected = kSlotArmed;
-        if (g_slots[i].state.compare_exchange_strong(expected, kSlotBusy, std::memory_order_acq_rel)) {
-            const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);
-            const uintptr_t hi = g_slots[i].hi.load(std::memory_order_relaxed);
-            if (lo && hi > lo) {
-                (void)mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE);
+    uint8_t faulting[kMaxDemandSlots];
+    size_t n_faulting = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_dd_mu);
+        for (size_t i = 0; i < kMaxDemandSlots; ++i) {
+            if (g_slots[i].owner != this) continue;
+            if ((as_nr != UINT32_MAX && g_slots[i].as_nr != as_nr) || g_slots[i].guest_va != guest_va) continue;
+            uint32_t expected = kSlotArmed;
+            if (g_slots[i].state.compare_exchange_strong(expected, kSlotBusy, std::memory_order_acq_rel)) {
+                const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);
+                const uintptr_t hi = g_slots[i].hi.load(std::memory_order_relaxed);
+                if (lo && hi > lo) {
+                    (void)mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE);
+                }
+                g_slots[i].lo.store(0, std::memory_order_relaxed);
+                g_slots[i].hi.store(0, std::memory_order_relaxed);
+                g_slots[i].owner = nullptr;
+                g_slots[i].state.store(kSlotFree, std::memory_order_release);
+                armed_count_.fetch_sub(1u, std::memory_order_acq_rel);
+            } else if (expected == kSlotFaulting) {
+                faulting[n_faulting++] = static_cast<uint8_t>(i);
             }
-            g_slots[i].lo.store(0, std::memory_order_relaxed);
-            g_slots[i].hi.store(0, std::memory_order_relaxed);
-            g_slots[i].owner = nullptr;
-            g_slots[i].state.store(kSlotFree, std::memory_order_release);
-            armed_count_.fetch_sub(1u, std::memory_order_acq_rel);
-        } else {
-            /* In-flight fault on broker thread: wait briefly for broker to complete. */
-            while (g_slots[i].state.load(std::memory_order_acquire) == kSlotFaulting) {
-                struct timespec ts{0, 50000};
-                (void)::nanosleep(&ts, nullptr);
-            }
+        }
+    }
+    /* Wait outside g_dd_mu so arm_region() under exec_mu_ cannot form a 3-way deadlock
+     * with the broker thread (broker waits for exec_mu_, arm_region waits for g_dd_mu). */
+    for (size_t k = 0; k < n_faulting; ++k) {
+        DemandSlot &s = g_slots[faulting[k]];
+        while (s.state.load(std::memory_order_acquire) == kSlotFaulting) {
+            struct timespec ts{0, 50000};
+            (void)::nanosleep(&ts, nullptr);
         }
     }
 }
@@ -311,53 +321,69 @@ void DemandD2HManager::disarm_region(void *host_ptr, size_t size_bytes) {
     if (!init_attempted_ || !host_ptr || size_bytes == 0u || armed_count_.load(std::memory_order_acquire) == 0u) return;
     const uintptr_t lo = reinterpret_cast<uintptr_t>(host_ptr);
     const uintptr_t hi = lo + size_bytes;
-    std::lock_guard<std::mutex> lock(g_dd_mu);
-    for (size_t i = 0; i < kMaxDemandSlots; ++i) {
-        if (g_slots[i].owner != this) continue;
-        const uintptr_t slo = g_slots[i].lo.load(std::memory_order_relaxed);
-        const uintptr_t shi = g_slots[i].hi.load(std::memory_order_relaxed);
-        if (lo >= shi || hi <= slo) continue;
-        uint32_t expected = kSlotArmed;
-        if (g_slots[i].state.compare_exchange_strong(expected, kSlotBusy, std::memory_order_acq_rel)) {
-            if (slo && shi > slo) {
-                (void)mprotect(reinterpret_cast<void *>(slo), shi - slo, PROT_READ | PROT_WRITE);
+    uint8_t faulting[kMaxDemandSlots];
+    size_t n_faulting = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_dd_mu);
+        for (size_t i = 0; i < kMaxDemandSlots; ++i) {
+            if (g_slots[i].owner != this) continue;
+            const uintptr_t slo = g_slots[i].lo.load(std::memory_order_relaxed);
+            const uintptr_t shi = g_slots[i].hi.load(std::memory_order_relaxed);
+            if (lo >= shi || hi <= slo) continue;
+            uint32_t expected = kSlotArmed;
+            if (g_slots[i].state.compare_exchange_strong(expected, kSlotBusy, std::memory_order_acq_rel)) {
+                if (slo && shi > slo) {
+                    (void)mprotect(reinterpret_cast<void *>(slo), shi - slo, PROT_READ | PROT_WRITE);
+                }
+                g_slots[i].lo.store(0, std::memory_order_relaxed);
+                g_slots[i].hi.store(0, std::memory_order_relaxed);
+                g_slots[i].owner = nullptr;
+                g_slots[i].state.store(kSlotFree, std::memory_order_release);
+                armed_count_.fetch_sub(1u, std::memory_order_acq_rel);
+            } else if (expected == kSlotFaulting) {
+                faulting[n_faulting++] = static_cast<uint8_t>(i);
             }
-            g_slots[i].lo.store(0, std::memory_order_relaxed);
-            g_slots[i].hi.store(0, std::memory_order_relaxed);
-            g_slots[i].owner = nullptr;
-            g_slots[i].state.store(kSlotFree, std::memory_order_release);
-            armed_count_.fetch_sub(1u, std::memory_order_acq_rel);
-        } else {
-            while (g_slots[i].state.load(std::memory_order_acquire) == kSlotFaulting) {
-                struct timespec ts{0, 50000};
-                (void)::nanosleep(&ts, nullptr);
-            }
+        }
+    }
+    for (size_t k = 0; k < n_faulting; ++k) {
+        DemandSlot &s = g_slots[faulting[k]];
+        while (s.state.load(std::memory_order_acquire) == kSlotFaulting) {
+            struct timespec ts{0, 50000};
+            (void)::nanosleep(&ts, nullptr);
         }
     }
 }
 
 void DemandD2HManager::disarm_all() {
     if (!init_attempted_ || armed_count_.load(std::memory_order_acquire) == 0u) return;
-    std::lock_guard<std::mutex> lock(g_dd_mu);
-    for (size_t i = 0; i < kMaxDemandSlots; ++i) {
-        if (g_slots[i].owner != this) continue;
-        uint32_t expected = kSlotArmed;
-        if (g_slots[i].state.compare_exchange_strong(expected, kSlotBusy, std::memory_order_acq_rel)) {
-            const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);
-            const uintptr_t hi = g_slots[i].hi.load(std::memory_order_relaxed);
-            if (lo && hi > lo) {
-                (void)mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE);
+    uint8_t faulting[kMaxDemandSlots];
+    size_t n_faulting = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_dd_mu);
+        for (size_t i = 0; i < kMaxDemandSlots; ++i) {
+            if (g_slots[i].owner != this) continue;
+            uint32_t expected = kSlotArmed;
+            if (g_slots[i].state.compare_exchange_strong(expected, kSlotBusy, std::memory_order_acq_rel)) {
+                const uintptr_t lo = g_slots[i].lo.load(std::memory_order_relaxed);
+                const uintptr_t hi = g_slots[i].hi.load(std::memory_order_relaxed);
+                if (lo && hi > lo) {
+                    (void)mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE);
+                }
+                g_slots[i].lo.store(0, std::memory_order_relaxed);
+                g_slots[i].hi.store(0, std::memory_order_relaxed);
+                g_slots[i].owner = nullptr;
+                g_slots[i].state.store(kSlotFree, std::memory_order_release);
+                armed_count_.fetch_sub(1u, std::memory_order_acq_rel);
+            } else if (expected == kSlotFaulting) {
+                faulting[n_faulting++] = static_cast<uint8_t>(i);
             }
-            g_slots[i].lo.store(0, std::memory_order_relaxed);
-            g_slots[i].hi.store(0, std::memory_order_relaxed);
-            g_slots[i].owner = nullptr;
-            g_slots[i].state.store(kSlotFree, std::memory_order_release);
-            armed_count_.fetch_sub(1u, std::memory_order_acq_rel);
-        } else {
-            while (g_slots[i].state.load(std::memory_order_acquire) == kSlotFaulting) {
-                struct timespec ts{0, 50000};
-                (void)::nanosleep(&ts, nullptr);
-            }
+        }
+    }
+    for (size_t k = 0; k < n_faulting; ++k) {
+        DemandSlot &s = g_slots[faulting[k]];
+        while (s.state.load(std::memory_order_acquire) == kSlotFaulting) {
+            struct timespec ts{0, 50000};
+            (void)::nanosleep(&ts, nullptr);
         }
     }
 }

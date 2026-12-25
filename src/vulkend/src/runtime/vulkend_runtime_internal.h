@@ -912,6 +912,7 @@ struct SamplerCacheKey {
     uint32_t border_color = 0;
     uint32_t reduction_mode = 0;
     uint32_t use_custom_border = 0;
+    uint32_t unnormalized_coordinates = 0;
     uint32_t custom_border_rgba[4] = {};
 
     bool operator==(const SamplerCacheKey &o) const {

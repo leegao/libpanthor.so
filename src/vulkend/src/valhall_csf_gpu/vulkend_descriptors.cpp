@@ -3,6 +3,7 @@
 #include "vulkend_csf_v10_v14_gen.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace vulkend::gpu {
 
@@ -593,6 +594,7 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                         case VK_FORMAT_R8G8_UINT:
                         case VK_FORMAT_R8G8B8_UINT:
                         case VK_FORMAT_R8G8B8A8_UINT:
+                        case VK_FORMAT_S8_UINT:
                             unpack_mode = 2u;
                             break;
                         case VK_FORMAT_R16_UINT:
@@ -636,9 +638,39 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                         case VK_FORMAT_R16G16B16A16_SINT:
                             unpack_mode = 9u;
                             break;
-                        default:
+                        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+                            unpack_mode = 10u;
+                            break;
+                        case VK_FORMAT_R32_SFLOAT:
+                        case VK_FORMAT_R32G32_SFLOAT:
+                        case VK_FORMAT_R32G32B32_SFLOAT:
+                        case VK_FORMAT_R32G32B32A32_SFLOAT:
+                        case VK_FORMAT_D32_SFLOAT:
+                        case VK_FORMAT_R32_UINT:
+                        case VK_FORMAT_R32G32_UINT:
+                        case VK_FORMAT_R32G32B32_UINT:
+                        case VK_FORMAT_R32G32B32A32_UINT:
+                        case VK_FORMAT_R32_SINT:
+                        case VK_FORMAT_R32G32_SINT:
+                        case VK_FORMAT_R32G32B32_SINT:
+                        case VK_FORMAT_R32G32B32A32_SINT:
                             unpack_mode = 0u;
                             break;
+                        default: {
+                            static uint64_t s_warned_fmts[8] = {};
+                            const uint32_t fmt_u = static_cast<uint32_t>(fi.vk_format);
+                            if (fmt_u < 512u) {
+                                const uint64_t bit = 1ULL << (fmt_u & 63u);
+                                if ((s_warned_fmts[fmt_u >> 6] & bit) == 0u) {
+                                    s_warned_fmts[fmt_u >> 6] |= bit;
+                                    std::fprintf(stderr,
+                                                 "[vulkend_desc] WARN: unhandled BDA tex unpack vk_format=%u mali_fmt=0x%x (using raw mode 0)\n",
+                                                 fmt_u, static_cast<unsigned>(mali_fmt));
+                                }
+                            }
+                            unpack_mode = 0u;
+                            break;
+                        }
                     }
                 }
             }

@@ -4072,11 +4072,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         for (uint32_t i = 0; i < pass->sampler_count; ++i) {
             const vulkend_sampler_desc_t &sd = pass->samplers[i];
             if (sd.slot >= VULKEND_MAX_GFX_SAMPLERS) {
+                std::fprintf(stderr, "[vulkend_gfx] FAIL sampler slot=%u\n", sd.slot);
                 cleanup();
                 return false;
             }
             VkSampler samp = get_or_create_sampler_locked(sd);
             if (samp == VK_NULL_HANDLE) {
+                std::fprintf(stderr, "[vulkend_gfx] FAIL create_sampler slot=%u\n", sd.slot);
                 cleanup();
                 return false;
             }
@@ -5311,6 +5313,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                       pass->as_nr, 0, 0, 0, 0,
                                       "graphics shader illegal encoding");
         }
+        std::fprintf(stderr, "[vulkend_gfx] FAIL get_or_create_graphics vs=0x%llx fs=0x%llx illegal=%d\n",
+                     (unsigned long long)pass->vs_code_hash, (unsigned long long)pass->fs_code_hash,
+                     illegal_enc ? 1 : 0);
         cleanup();
         return false;
     }
@@ -6045,6 +6050,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                       VULKEND_FAULT_ACCESS_READ,
                                       pass->as_nr, 3, 0, 0, 0,
                                       "BDA hash table overflow in graphics pass");
+            std::fprintf(stderr, "[vulkend_gfx] FAIL bda_overflow vs=0x%llx fs=0x%llx\n",
+                         (unsigned long long)pass->vs_code_hash, (unsigned long long)pass->fs_code_hash);
             cleanup();
             return false;
         }
@@ -7641,6 +7648,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
     emit_host_read_barrier_locked(cmd);
     if (vk_.end_cmd_buf(cmd) != VK_SUCCESS) {
+        std::fprintf(stderr, "[vulkend_gfx] FAIL end_cmd_buf vs=0x%llx fs=0x%llx\n",
+                     (unsigned long long)pass->vs_code_hash, (unsigned long long)pass->fs_code_hash);
         cleanup();
         return false;
     }
@@ -7657,6 +7666,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                            static_cast<uint32_t>(msaa_ext_sets.size()), msaa_ext_sets.data());
     }
     if (!sub_ok) {
+        std::fprintf(stderr, "[vulkend_gfx] FAIL submit_and_wait vs=0x%llx fs=0x%llx\n",
+                     (unsigned long long)pass->vs_code_hash, (unsigned long long)pass->fs_code_hash);
         cleanup();
         return false;
     }
@@ -8259,6 +8270,10 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             const bool allow_batch = (pass_count > 1u) ||
                                      (cfg_.enable_async_batching && !cfg_.force_sync_per_kick);
             if (!exec_graphics_locked(&passes[idx], allow_batch, stats, fault_cb, fault_user)) {
+                std::fprintf(stderr, "[vulkend_gfx_batch] FAIL idx=%u/%u vs=0x%llx fs=0x%llx\n",
+                             idx, pass_count,
+                             (unsigned long long)passes[idx].vs_code_hash,
+                             (unsigned long long)passes[idx].fs_code_hash);
                 return false;
             }
             idx = run_end;
@@ -8273,6 +8288,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
         VkFormat vk_rt_fmts[VULKEND_MAX_COLOR_RTS] = {};
         for (uint32_t i = 0; i < first.rt_count; ++i) {
             if (vulkend_lookup_mali_format(first.rts[i].mali_format, first.rts[i].srgb, &rt_fmts[i]) != VULKEND_FAULT_NONE) {
+                std::fprintf(stderr, "[vulkend_gfx_batch] FAIL fmt i=%u mali=%u\n", i, first.rts[i].mali_format);
                 return false;
             }
             vk_rt_fmts[i] = rt_fmts[i].vk_format;
@@ -8301,7 +8317,10 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
 
         std::lock_guard<std::mutex> lock(exec_mu_);
         if (batch_.cmd != VK_NULL_HANDLE) {
-            if (!flush_batch_locked(stats)) return false;
+            if (!flush_batch_locked(stats)) {
+                std::fprintf(stderr, "[vulkend_gfx_batch] FAIL end flush_batch_locked pass_count=%u\n", pass_count);
+                return false;
+            }
         }
 
         OwnedImage rt_images[VULKEND_MAX_COLOR_RTS] = {};
@@ -8346,6 +8365,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
                 } else if (!arena_alloc(vb.size_bytes, 64u, &draw_vbs[d][v], stats) ||
                            !vulkend_mem_read(mem_, p.as_nr, vb.guest_va, draw_vbs[d][v].cpu_ptr,
                                              vb.size_bytes, VULKEND_ACCESS_READ).ok) {
+                    std::fprintf(stderr, "[vulkend_gfx_batch] FAIL vb_read d=%u va=0x%llx\n", d, (unsigned long long)vb.guest_va);
                     cleanup_run();
                     return false;
                 }
@@ -8482,6 +8502,9 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             bool illegal = false;
             if (!shader_cache_.get_or_create_graphics(&vs_req, &fs_req, sh, &pipe_ci,
                                                       &psos[d], stats, &illegal)) {
+                std::fprintf(stderr, "[vulkend_gfx_batch] FAIL pso d=%u vs=0x%llx fs=0x%llx illegal=%d\n",
+                             d, (unsigned long long)p.vs_code_hash,
+                             (unsigned long long)p.fs_code_hash, illegal ? 1 : 0);
                 cleanup_run();
                 return false;
             }
@@ -8653,11 +8676,13 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
         }
 
         if (vk_.end_cmd_buf(cmd) != VK_SUCCESS) {
+            std::fprintf(stderr, "[vulkend_gfx_batch] FAIL end_cmd_buf\n");
             cleanup_run();
             return false;
         }
         uint64_t done_val = 0;
         if (!submit_and_wait_timeline(cmd, &done_val, stats)) {
+            std::fprintf(stderr, "[vulkend_gfx_batch] FAIL submit_and_wait run_len=%u\n", run_len);
             cleanup_run();
             return false;
         }
@@ -8682,7 +8707,10 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
     if (!cfg_.enable_async_batching || cfg_.force_sync_per_kick) {
         std::lock_guard<std::mutex> lock(exec_mu_);
         if (batch_.cmd != VK_NULL_HANDLE) {
-            if (!flush_batch_locked(stats)) return false;
+            if (!flush_batch_locked(stats)) {
+                std::fprintf(stderr, "[vulkend_gfx_batch] FAIL end flush_batch_locked pass_count=%u\n", pass_count);
+                return false;
+            }
         }
     }
     return true;
