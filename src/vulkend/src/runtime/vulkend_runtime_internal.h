@@ -1087,6 +1087,10 @@ struct AsyncBatchState {
     };
     static constexpr size_t kMaxCachedGfxBdaTables = 32u;
     std::vector<CachedGfxBdaTable> cached_gfx_bdas;
+    uint32_t cached_radix_as = UINT32_MAX;
+    uint64_t cached_radix_gen = 0u;
+    uint64_t cached_radix_arena_wraps = 0u;
+    std::vector<vulkend_bda_hash_slot_t> cached_radix_l1;
 };
 
 /** Key for reusable transient (guest_va == 0) RT/DS attachments. */

@@ -632,6 +632,11 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
             const vulkend_bda_radix_entry_t &e = l2_kv.second;
             if (!e.valid || e.host_bda == 0ULL) continue;
             const uint64_t vpn = e.guest_vpn & 0x0000000FFFFFFFFFULL;
+            if (inserted >= slot_count) {
+                /* Table is full; avoid O(N) full-table linear probing per overflowing page. */
+                ++overflowed;
+                continue;
+            }
             uint32_t idx = bda_hash_slot_index(vpn, slot_count);
             bool placed = false;
             for (uint32_t probe = 0u; probe < slot_count; ++probe) {
@@ -673,6 +678,23 @@ uint64_t vulkend_mem_bda_get_gen(const struct vulkend_mem *mem) {
     return mem ? mem->bda_gen : 0ULL;
 }
 
+uint32_t vulkend_mem_bda_count_pages(const struct vulkend_mem *mem,
+                                     uint32_t as_nr,
+                                     uint32_t stop_after) {
+    if (!mem) return 0u;
+    auto as_it = mem->bda_radix.find(as_nr);
+    if (as_it == mem->bda_radix.end()) return 0u;
+    uint32_t total = 0u;
+    for (const auto &l1_kv : as_it->second.l1) {
+        const size_t n = l1_kv.second.leaves.size();
+        if (stop_after > 0u && (n >= stop_after || total >= stop_after - static_cast<uint32_t>(n))) {
+            return stop_after;
+        }
+        total += static_cast<uint32_t>(n);
+    }
+    return total;
+}
+
 uint32_t vulkend_mem_bda_fill_hash_table(struct vulkend_mem *mem,
                                          uint32_t as_nr,
                                          vulkend_bda_hash_slot_t *slots,
@@ -709,11 +731,22 @@ uint32_t vulkend_mem_bda_fill_radix_l1(struct vulkend_mem *mem,
     if (!l1_slots || l1_slot_count == 0u || (l1_slot_count & (l1_slot_count - 1u)) != 0u || !alloc_l2_cb) {
         return 0u;
     }
-    std::memset(l1_slots, 0, static_cast<size_t>(l1_slot_count) * sizeof(vulkend_bda_hash_slot_t));
-    if (!mem) return 0u;
+    const size_t l1_bytes = static_cast<size_t>(l1_slot_count) * sizeof(vulkend_bda_hash_slot_t);
+    if (!mem) {
+        std::memset(l1_slots, 0, l1_bytes);
+        return 0u;
+    }
 
     auto as_it = mem->bda_radix.find(as_nr);
-    if (as_it == mem->bda_radix.end()) return 0u;
+    if (as_it == mem->bda_radix.end()) {
+        std::memset(l1_slots, 0, l1_bytes);
+        return 0u;
+    }
+
+    /* Stage L1 table in cached host RAM rather than probing/reading back from WC device memory. */
+    static thread_local std::vector<vulkend_bda_hash_slot_t> s_l1_staging;
+    s_l1_staging.assign(l1_slot_count, vulkend_bda_hash_slot_t{});
+    vulkend_bda_hash_slot_t *build_l1 = s_l1_staging.data();
 
     uint32_t total_pages = 0u;
     uint32_t l2_tables = 0u;
@@ -749,7 +782,7 @@ uint32_t vulkend_mem_bda_fill_radix_l1(struct vulkend_mem *mem,
         const uint32_t base = bda_hash_slot_index(l1_key, l1_slot_count);
         bool placed = false;
         for (uint32_t probe = 0u; probe < l1_slot_count; ++probe) {
-            vulkend_bda_hash_slot_t &dst = l1_slots[(base + probe) & mask];
+            vulkend_bda_hash_slot_t &dst = build_l1[(base + probe) & mask];
             if (dst.host_bda == 0ULL || dst.guest_vpn == l1_key) {
                 dst.guest_vpn = l1_key;
                 dst.host_bda = l2_bda | VULKEND_BDA_RADIX_L1_PTR_BIT;
@@ -764,6 +797,8 @@ uint32_t vulkend_mem_bda_fill_radix_l1(struct vulkend_mem *mem,
             overflowed += valid_in_chunk;
         }
     }
+
+    std::memcpy(l1_slots, build_l1, l1_bytes);
 
     if (out_l2_tables) *out_l2_tables = l2_tables;
     if (out_overflowed) *out_overflowed = overflowed;

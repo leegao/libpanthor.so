@@ -4233,6 +4233,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     batch_.uma_written_ranges.clear();
     update_flush_snapshot_locked();
     batch_.cached_gfx_bdas.clear();
+    batch_.cached_radix_gen = 0u;
     batch_.last_vs_fau_valid = false;
     batch_.last_fs_fau_valid = false;
     batch_.last_fault_fb_valid = false;
@@ -6045,18 +6046,36 @@ bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t
                                          uint32_t *fault_fb_words, vulkend_stats_t *stats,
                                          uint32_t *out_overflow) {
     /* Fast path: when <= 8,192 guest pages (<= 32 MiB, <= 50% load factor) are mapped,
-     * use the 1-level direct hash table (zero L2 arena allocations and zero L2 pointer chase). */
+     * use the 1-level direct hash table (zero L2 arena allocations and zero L2 pointer chase).
+     * Check page count before building the flat table so large working sets skip directly to
+     * the 2-level radix table instead of doing O(N^2) probing and spamming BDA_HASH_OVERFLOW. */
+    constexpr uint32_t kFlatFastThreshold = VULKEND_BDA_HASH_SLOTS / 2u;
     uint32_t overflow = 0u;
-    const uint32_t pages = vulkend_mem_bda_fill_hash_table_ex(
-        mem_, as_nr, slots, VULKEND_BDA_HASH_SLOTS, &overflow);
-    if (overflow == 0u && pages <= (VULKEND_BDA_HASH_SLOTS / 2u)) {
-        if (fault_fb_words) fault_fb_words[6] = 0u;
+    if (vulkend_mem_bda_count_pages(mem_, as_nr, kFlatFastThreshold + 1u) <= kFlatFastThreshold) {
+        const uint32_t pages = vulkend_mem_bda_fill_hash_table_ex(
+            mem_, as_nr, slots, VULKEND_BDA_HASH_SLOTS, &overflow);
+        if (overflow == 0u && pages <= kFlatFastThreshold) {
+            if (fault_fb_words) fault_fb_words[6] = 0u;
+            if (out_overflow) *out_overflow = 0u;
+            return true;
+        }
+    }
+
+    /* Large working set (> 32 MiB): switch directly to 2-level GPU radix page table (up to 64 GiB).
+     * Reuse the per-batch L1 snapshot when (as_nr, bda_gen, arena_wraps) are unchanged so repeated
+     * compute/graphics kicks in the same batch skip rebuilding L1 and re-allocating all L2 tables. */
+    const uint64_t cur_gen = vulkend_mem_bda_get_gen(mem_);
+    const size_t l1_bytes = VULKEND_BDA_HASH_SLOTS * sizeof(vulkend_bda_hash_slot_t);
+    if (batch_.cached_radix_gen == cur_gen && cur_gen != 0u &&
+        batch_.cached_radix_as == as_nr &&
+        batch_.cached_radix_arena_wraps == prof_totals_.arena_wraps &&
+        batch_.cached_radix_l1.size() == VULKEND_BDA_HASH_SLOTS) {
+        std::memcpy(slots, batch_.cached_radix_l1.data(), l1_bytes);
+        if (fault_fb_words) fault_fb_words[6] = 1u;
         if (out_overflow) *out_overflow = 0u;
         return true;
     }
 
-    /* Large working set (> 32 MiB): switch to 2-level GPU radix page table (up to 64 GiB). */
-    std::memset(slots, 0, VULKEND_BDA_HASH_SLOTS * sizeof(vulkend_bda_hash_slot_t));
     if (fault_fb_words) fault_fb_words[6] = 1u;
     struct L2AllocCtx {
         VulkanRuntime *rt;
@@ -6073,8 +6092,18 @@ bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t
         return true;
     };
     overflow = 0u;
-    (void)vulkend_mem_bda_fill_radix_l1(mem_, as_nr, slots, VULKEND_BDA_HASH_SLOTS,
+    const uint64_t wraps_before = prof_totals_.arena_wraps;
+    batch_.cached_radix_l1.resize(VULKEND_BDA_HASH_SLOTS);
+    (void)vulkend_mem_bda_fill_radix_l1(mem_, as_nr, batch_.cached_radix_l1.data(), VULKEND_BDA_HASH_SLOTS,
                                         alloc_cb, &ctx, nullptr, &overflow);
+    std::memcpy(slots, batch_.cached_radix_l1.data(), l1_bytes);
+    if (overflow == 0u && cur_gen != 0u && prof_totals_.arena_wraps == wraps_before) {
+        batch_.cached_radix_as = as_nr;
+        batch_.cached_radix_gen = cur_gen;
+        batch_.cached_radix_arena_wraps = wraps_before;
+    } else {
+        batch_.cached_radix_gen = 0u;
+    }
     if (out_overflow) *out_overflow = overflow;
     return overflow == 0u;
 }

@@ -251,6 +251,14 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
 uint64_t vulkend_mem_bda_get_gen(const struct vulkend_mem *mem);
 
 /**
+ * Counts valid mapped 4 KiB pages registered for `as_nr`, stopping early once
+ * `total >= stop_after` (when `stop_after > 0`).
+ */
+uint32_t vulkend_mem_bda_count_pages(const struct vulkend_mem *mem,
+                                     uint32_t as_nr,
+                                     uint32_t stop_after);
+
+/**
  * CPU reference lookup matching the GPU %fn_bda_translate linear-probe hash
  * algorithm. Returns the translated host BDA (page_base + page_off), or 0 if
  * the 48-bit guest VA is unmapped.
