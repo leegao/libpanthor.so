@@ -3301,11 +3301,16 @@ bool VhMemLower::lower_ld_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t 
                           : mod_.const_u32(0u);
     const SpvId raw_bpp = mod_.emit_bitwise_and(
         t_u32_, mod_.emit_shift_right_logical(t_u32_, cvt, mod_.const_u32(24u)), mod_.const_u32(0x1Fu));
+    const SpvId mali_fmt = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_shift_right_logical(t_u32_, cvt, mod_.const_u32(12u)), mod_.const_u32(0xFFu));
+    const SpvId is_raw_fmt = mod_.emit_u_less_than_equal(t_bool_, mali_fmt, mod_.const_u32(4u));
+    const SpvId raw_fmt_bpp = mod_.emit_shift_left_logical(t_u32_, mod_.const_u32(1u), mali_fmt);
+    const SpvId fallback_bpp = mod_.emit_select(t_u32_, is_raw_fmt, raw_fmt_bpp, mod_.const_u32(def_bpp));
     const SpvId bpp_bad = mod_.emit_logical_or(
         t_bool_,
         mod_.emit_i_equal(t_bool_, raw_bpp, mod_.const_u32(0u)),
         mod_.emit_u_greater_than(t_bool_, raw_bpp, mod_.const_u32(16u)));
-    const SpvId bpp = mod_.emit_select(t_u32_, bpp_bad, mod_.const_u32(def_bpp), raw_bpp);
+    const SpvId bpp = mod_.emit_select(t_u32_, bpp_bad, fallback_bpp, raw_bpp);
 
     const SpvId host_va = call_bda_translate(lane_va, pc_index * 8u, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
@@ -3325,11 +3330,40 @@ bool VhMemLower::lower_ld_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t 
     const SpvId sub_byte0 = mod_.emit_u_convert(
         t_u32_, mod_.emit_bitwise_and(t_u64_, host_va, mod_.const_u64(3ULL)));
     const SpvId sh0 = mod_.emit_shift_left_logical(t_u32_, sub_byte0, mod_.const_u32(3u));
-    const SpvId raw_w0 = mod_.emit_shift_right_logical(
-        t_u32_,
-        mod_.emit_load(t_u32_, mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, aligned_va0),
-                       spv::MemoryAccessMask::Aligned, align4),
-        sh0);
+    const SpvId is_unaligned = mod_.emit_i_not_equal(t_bool_, sub_byte0, c0);
+    const SpvId rsh_inv = mod_.emit_i_sub(t_u32_, mod_.const_u32(32u), sh0);
+
+    auto load_unaligned_u32 = [&](SpvId base_aligned, uint32_t word_idx, SpvId bytes_needed_before) -> SpvId {
+        const SpvId eva = (word_idx == 0u)
+                              ? base_aligned
+                              : mod_.emit_i_add(t_u64_, base_aligned, mod_.const_u64(word_idx * 4ULL));
+        const SpvId w_lo = mod_.emit_load(t_u32_, mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, eva),
+                                          spv::MemoryAccessMask::Aligned, align4);
+        const SpvId shifted_lo = mod_.emit_shift_right_logical(t_u32_, w_lo, sh0);
+        const SpvId avail_in_lo = mod_.emit_i_sub(t_u32_, mod_.const_u32(4u), sub_byte0);
+        const SpvId rem_bytes = mod_.emit_i_sub(t_u32_, bpp, bytes_needed_before);
+        const SpvId need_hi = mod_.emit_logical_and(
+            t_bool_, is_unaligned, mod_.emit_u_greater_than(t_bool_, rem_bytes, avail_in_lo));
+        const SpvLabelId lh_do = mod_.alloc_label_id();
+        const SpvLabelId lh_skip = mod_.alloc_label_id();
+        const SpvLabelId lh_m = mod_.alloc_label_id();
+        mod_.emit_selection_merge(lh_m.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(need_hi, lh_do.as_id(), lh_skip.as_id());
+        mod_.emit_label_id(lh_do);
+        const SpvId eva_hi = mod_.emit_i_add(t_u64_, base_aligned, mod_.const_u64((word_idx + 1u) * 4ULL));
+        const SpvId w_hi = mod_.emit_load(t_u32_, mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, eva_hi),
+                                          spv::MemoryAccessMask::Aligned, align4);
+        const SpvId combined = mod_.emit_bitwise_or(
+            t_u32_, shifted_lo, mod_.emit_shift_left_logical(t_u32_, w_hi, rsh_inv));
+        mod_.emit_branch(lh_m.as_id());
+        mod_.emit_label_id(lh_skip);
+        mod_.emit_branch(lh_m.as_id());
+        mod_.emit_label_id(lh_m);
+        const SpvPairIdId h_ops[2] = {{combined, lh_do.as_id()}, {shifted_lo, lh_skip.as_id()}};
+        return mod_.emit_phi(t_u32_, h_ops);
+    };
+
+    const SpvId raw_w0 = load_unaligned_u32(aligned_va0, 0u, c0);
     const SpvId is_b1 = mod_.emit_i_equal(t_bool_, bpp, mod_.const_u32(1u));
     const SpvId is_b2 = mod_.emit_i_equal(t_bool_, bpp, mod_.const_u32(2u));
     const SpvId is_b3 = mod_.emit_i_equal(t_bool_, bpp, mod_.const_u32(3u));
@@ -3338,7 +3372,9 @@ bool VhMemLower::lower_ld_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t 
     w0 = mod_.emit_select(t_u32_, is_b3, mod_.emit_bitwise_and(t_u32_, raw_w0, mod_.const_u32(0xFFFFFFu)), w0);
     words[0] = w0;
 
-    SpvLabelId lbl_mapped_end = lbl_mapped;
+    SpvLabelId lbl_mapped_end = mod_.alloc_label_id();
+    mod_.emit_branch(lbl_mapped_end.as_id());
+    mod_.emit_label_id(lbl_mapped_end);
     for (uint32_t r = 1u; r < max_regs; ++r) {
         const SpvId need_r = mod_.emit_u_greater_than(t_bool_, bpp, mod_.const_u32(r * 4u));
         const SpvLabelId lr_do = mod_.alloc_label_id();
@@ -3348,9 +3384,7 @@ bool VhMemLower::lower_ld_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t 
         mod_.emit_branch_conditional(need_r, lr_do.as_id(), lr_skip.as_id());
 
         mod_.emit_label_id(lr_do);
-        const SpvId eva = mod_.emit_i_add(t_u64_, aligned_va0, mod_.const_u64(r * 4ULL));
-        const SpvId rw = mod_.emit_load(t_u32_, mod_.emit_convert_u_to_ptr(t_ptr_psb_u32_, eva),
-                                        spv::MemoryAccessMask::Aligned, align4);
+        const SpvId rw = load_unaligned_u32(aligned_va0, r, mod_.const_u32(r * 4u));
         mod_.emit_branch(lr_m.as_id());
 
         mod_.emit_label_id(lr_skip);

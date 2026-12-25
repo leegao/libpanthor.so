@@ -751,9 +751,11 @@ void dump_passes_signal_handler(int /*sig*/) {
     g_dump_remaining.store(g_dump_count_cfg.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
-bool dump_passes_active_now(bool dump_passes, bool dump_on_signal, int /*dump_sig*/, uint32_t /*dump_count*/) {
+bool dump_passes_active_now(bool dump_passes, bool dump_on_signal, int /*dump_sig*/, uint32_t dump_count) {
     if (!dump_passes) return false;
-    if (!dump_on_signal) return true;
+    if (!dump_on_signal) {
+        return dump_count == 0u || g_dump_pass_seq.load(std::memory_order_relaxed) < dump_count;
+    }
     return g_dump_remaining.load(std::memory_order_relaxed) > 0;
 }
 
