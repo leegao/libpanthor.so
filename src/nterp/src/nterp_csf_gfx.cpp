@@ -3989,7 +3989,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             if (!scan_idvs_stage(d.pos_code, d.pos_code_hash, true)) {
                 return reject("pos_decode", i);
             }
-            if (!d.vary_code.empty() && !scan_idvs_stage(d.vary_code, d.vary_code_hash, false)) {
+            if (!d.vary_code.empty() && frag_var_mask != 0u && !scan_idvs_stage(d.vary_code, d.vary_code_hash, false)) {
                 if (native_gpu_idvs_ok) native_reject_why = "vary_decode";
                 native_gpu_idvs_ok = false;
             }
@@ -4220,7 +4220,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             p.first_instance = 0u;
         } else if (pos_is_canonical || native_gpu_idvs_ok) {
             out->vs_codes[i] = d.pos_code;
-            out->vary_codes[i] = d.vary_code;
+            out->vary_codes[i] = (frag_var_mask != 0u) ? d.vary_code : std::vector<uint8_t>{};
             p.vs_code_hash = d.pos_code_hash;
             if (!pos_is_canonical) {
                 std::memcpy(out->vs_vary_faus[i].data(), d.vary_fau, sizeof(d.vary_fau));

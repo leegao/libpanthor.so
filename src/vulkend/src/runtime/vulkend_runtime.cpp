@@ -6725,7 +6725,7 @@ bool VulkanRuntime::collect_compute_overlapping_surfaces_locked(
         const uint64_t cand = static_cast<uint64_t>(job.fau.words[w]) |
                               (static_cast<uint64_t>(job.fau.words[w + 1u]) << 32);
         if (cand >= 0x10000ULL && cand < (1ULL << 48)) {
-            record_range_overlaps(cand, 64ULL, &out->hit_fau);
+            record_range_overlaps(cand, 65536ULL, &out->hit_fau);
         }
     }
     return out->overlap_all || !out->keys.empty();
@@ -7912,7 +7912,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     batch_.fault_checks.push_back(BatchedFaultCheck{job.as_nr, fault_alloc, fault_cb, fault_user, job.spd.code_hash});
     batch_.kick_count++;
 
-    if (!use_async || do_lockstep) {
+    if (!use_async || do_lockstep || (pso.uses_bda && has_dirty_resident_surfaces_locked())) {
         bool flushed = flush_batch_locked(stats, true, true, nullptr, FlushReason::kCompute);
         destroy_imported();
         if (!flushed) {
