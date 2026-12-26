@@ -20,13 +20,196 @@ on:
         required: false
         default: ''
         type: string
+      exec_mode:
+        description: 'Execution backend mode (workflow_dispatch only; default valhall2spirv)'
+        required: false
+        default: 'valhall2spirv'
+        type: choice
+        options:
+          - valhall2spirv
+          - nterp
+          - lockstep
 
 permissions:
   contents: write
 
 jobs:
+  control:
+    name: ${{ matrix.sample_label }} — Vanilla LVP Control
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        sample:
+          - vkcube
+          - aio_dx11_cube
+        include:
+          - sample: vkcube
+            sample_label: 'vkcube'
+            sample_file: vkcube_radv_frames1-5.gfxr
+            sample_frames: '1-5'
+          - sample: aio_dx11_cube
+            sample_label: 'AIO D3D11 Cube'
+            sample_file: aio_dx11_cube_radv_frames1-10.gfxr
+            sample_frames: '1-10'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Lavapipe and GFXReconstruct runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 mesa-vulkan-drivers vulkan-tools \
+            liblz4-1 libzstd1 zlib1g \
+            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0 \
+            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1 \
+            libwayland-client0 libx11-xcb1 libxkbcommon0 libxrandr2
+
+      - name: Download GFXReconstruct and sample .gfxr trace
+        env:
+          SAMPLES_RELEASE_TAG: ${{ inputs.samples_release_tag || 'gfxreconstruct-samples' }}
+          SAMPLE_FILE: ${{ matrix.sample_file }}
+          TRACE_URL_OVERRIDE: ${{ inputs.trace_url || '' }}
+        run: |
+          mkdir -p predownloaded traces
+          download() {
+            local url="$1" out="$2"
+            for i in 1 2 3; do
+              if curl -L -f --retry 3 --connect-timeout 30 -o "$out" "$url"; then
+                if [ -s "$out" ]; then
+                  echo "Downloaded $out"
+                  return 0
+                fi
+              fi
+              echo "Attempt $i failed for $url, retrying..."
+              sleep 5
+            done
+            echo "ERROR: failed to download $url" >&2
+            exit 1
+          }
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
+          if [ -n "$TRACE_URL_OVERRIDE" ]; then
+            TRACE_URL="$TRACE_URL_OVERRIDE"
+          else
+            TRACE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${SAMPLES_RELEASE_TAG}/${SAMPLE_FILE}"
+          fi
+          download "$TRACE_URL" traces/sample.gfxr
+          python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
+
+      - name: Replay sample .gfxr on vanilla Lavapipe (control)
+        id: replay
+        env:
+          SAMPLE_ID: ${{ matrix.sample }}
+          SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || matrix.sample_frames }}
+        run: |
+          set +e
+          set -o pipefail
+          mkdir -p "$PWD/control_screenshots"
+          LOG_FILE="$PWD/gfxrecon_replay_${SAMPLE_ID}_lvp_control.log"
+          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+          start_ts=$(date +%s)
+          LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          VK_LOADER_LAYERS_DISABLE='~implicit~' \
+          VK_ICD_FILENAMES="$LVP_ICD" \
+          timeout 120 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+            -m rebind \
+            --remove-unsupported \
+            --swapchain offscreen \
+            --screenshots "$SCREENSHOT_FRAMES" \
+            --screenshot-dir "$PWD/control_screenshots" \
+            --screenshot-format png \
+            --screenshot-prefix "${SAMPLE_ID}_lvp_control" \
+            "$PWD/traces/sample.gfxr" 2>&1 | tee "$LOG_FILE"
+          REPLAY_RC=${PIPESTATUS[0]}
+          set -e
+          end_ts=$(date +%s)
+          echo "elapsed_seconds=$((end_ts - start_ts))" >> "$GITHUB_OUTPUT"
+          echo "exit_code=$REPLAY_RC" >> "$GITHUB_OUTPUT"
+          ls -lh "$PWD/control_screenshots" || true
+          exit "$REPLAY_RC"
+
+      - name: Upload control screenshots and log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfxrecon-${{ matrix.sample }}-lvp-control
+          path: |
+            control_screenshots/*.png
+            gfxrecon_replay_${{ matrix.sample }}_lvp_control.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish control screenshot to screenshots branch
+        id: screenshot
+        if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        continue-on-error: true
+        env:
+          SAMPLE_ID: ${{ matrix.sample }}
+          SAMPLE_LABEL: ${{ matrix.sample_label }}
+        run: |
+          set -euo pipefail
+          latest="$(ls control_screenshots/${SAMPLE_ID}_lvp_control_*.png 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$latest" ]]; then
+            echo "No PNG screenshot to publish."
+            exit 0
+          fi
+          branch="gfxrecon-screenshots"
+          dest_file="${GITHUB_RUN_ID}-${SAMPLE_ID}-lvp-control/$(basename "$latest")"
+          url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_file}"
+          git config user.name "github-actions[bot]"
+          git config user.email "4189824+github-actions[bot]@users.noreply.github.com"
+          worktree="$(mktemp -d)/shots"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            git fetch origin "$branch"
+            git worktree add "$worktree" "origin/$branch"
+          else
+            git worktree add --orphan -b "$branch" "$worktree"
+          fi
+          mkdir -p "$worktree/$(dirname "$dest_file")"
+          cp "$latest" "$worktree/$dest_file"
+          git -C "$worktree" add "$dest_file"
+          if ! git -C "$worktree" diff --cached --quiet; then
+            git -C "$worktree" commit -m "GFXReconstruct $SAMPLE_LABEL (vanilla LVP control) screenshot from run $GITHUB_RUN_ID"
+            for attempt in 1 2 3; do
+              if git -C "$worktree" push origin "HEAD:$branch"; then
+                break
+              fi
+              git -C "$worktree" fetch origin "$branch"
+              git -C "$worktree" rebase "origin/$branch"
+            done
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Add control summary
+        if: always()
+        env:
+          IMAGE_URL: ${{ steps.screenshot.outputs.url }}
+          SAMPLE_ID: ${{ matrix.sample }}
+          SAMPLE_LABEL: ${{ matrix.sample_label }}
+          ELAPSED_SECONDS: ${{ steps.replay.outputs.elapsed_seconds }}
+          EXIT_CODE: ${{ steps.replay.outputs.exit_code }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## GFXReconstruct — $SAMPLE_LABEL (Vanilla LVP Control)"
+            echo ""
+            echo "- **Sample:** \`${SAMPLE_ID}\`"
+            echo "- **Exit code:** \`${EXIT_CODE:-unknown}\`"
+            echo "- **Elapsed:** \`${ELAPSED_SECONDS:-unknown}s\`"
+            echo ""
+            if [[ -n "$IMAGE_URL" ]]; then
+              echo "![$SAMPLE_LABEL LVP control screenshot]($IMAGE_URL)"
+            else
+              echo "No screenshot available to embed."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   gfxrecon-replay:
-    name: ${{ matrix.sample_label }} — ${{ matrix.display_name }}
+    name: ${{ matrix.sample_label }} — ${{ matrix.display_name }} (${{ inputs.exec_mode || 'valhall2spirv' }})
+    needs: [control]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     continue-on-error: ${{ matrix.allow_failure }}
@@ -67,8 +250,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang cmake ninja-build python3 mesa-vulkan-drivers \
-            libvulkan-dev vulkan-tools \
+            clang cmake ninja-build python3 python3-numpy python3-pil \
+            mesa-vulkan-drivers libvulkan-dev vulkan-tools \
             liblz4-1 libzstd1 zlib1g \
             libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0 \
             libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1 \
@@ -86,6 +269,13 @@ jobs:
             fi
             echo "VULKEND_HOST_ICD=$LVP_SO" >> "$GITHUB_ENV"
           fi
+
+      - name: Download vanilla LVP control screenshots
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: gfxrecon-${{ matrix.sample }}-lvp-control
+          path: control_artifact
 
       - name: Download predownloaded archives and sample .gfxr trace
         env:
@@ -196,11 +386,12 @@ jobs:
             exit 1
           fi
 
-      - name: Replay sample .gfxr (vulkend Lavapipe + valhall2spirv)
+      - name: Replay sample .gfxr
         id: replay
         env:
           SAMPLE_ID: ${{ matrix.sample }}
           DRIVER: ${{ matrix.driver }}
+          EXEC_MODE: ${{ github.event_name == 'workflow_dispatch' && (inputs.exec_mode || 'valhall2spirv') || 'valhall2spirv' }}
           SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || matrix.sample_frames }}
         run: |
           set +e
@@ -208,13 +399,33 @@ jobs:
           mkdir -p "$PWD/gfxrecon_screenshots"
           LOG_FILE="$PWD/gfxrecon_replay_${SAMPLE_ID}_${DRIVER}.log"
           SCREENSHOT_PREFIX="${SAMPLE_ID}_${DRIVER}"
+
+          case "$EXEC_MODE" in
+            nterp)
+              export PANTHOR_EXEC_BACKEND=nterp
+              export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1
+              export PANTHOR_VULKEND_LOCKSTEP=0
+              export PANTHOR_EXEC_DEBUG=0
+              ;;
+            lockstep)
+              export PANTHOR_EXEC_BACKEND=valhall2spirv
+              export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1
+              export PANTHOR_VULKEND_LOCKSTEP=1
+              export PANTHOR_EXEC_DEBUG=2
+              ;;
+            *)
+              export PANTHOR_EXEC_BACKEND=valhall2spirv
+              export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0
+              export PANTHOR_VULKEND_LOCKSTEP=0
+              export PANTHOR_EXEC_DEBUG=0
+              ;;
+          esac
+          echo "EXEC_MODE=$EXEC_MODE PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP"
           start_ts=$(date +%s)
 
           if [ "$DRIVER" = "panvk" ]; then
             LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             VK_LOADER_LAYERS_DISABLE='~implicit~' \
-            PANTHOR_EXEC_BACKEND=valhall2spirv \
-            PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0 \
             VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
             PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
             VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
@@ -236,8 +447,6 @@ jobs:
             VK_LOADER_LAYERS_DISABLE='~implicit~' \
             MALI_VULKAN_ICD_AUTO_BOOTSTRAP=1 \
             MALI_VULKAN_ICD_DDK_SO="$DDK_DIR/libGLES_mali.so" \
-            PANTHOR_EXEC_BACKEND=valhall2spirv \
-            PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0 \
             VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
             VK_ICD_FILENAMES="$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json" \
             LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
@@ -255,12 +464,42 @@ jobs:
 
           set -e
           end_ts=$(date +%s)
+          echo "exec_mode=$EXEC_MODE" >> "$GITHUB_OUTPUT"
           echo "elapsed_seconds=$((end_ts - start_ts))" >> "$GITHUB_OUTPUT"
           echo "exit_code=$REPLAY_RC" >> "$GITHUB_OUTPUT"
           ls -lh "$PWD/gfxrecon_screenshots" || true
           exit "$REPLAY_RC"
 
-      - name: Upload replayed screenshots and log
+      - name: Analyze divergence (lockstep and vs vanilla LVP control)
+        if: always()
+        env:
+          SAMPLE_ID: ${{ matrix.sample }}
+          DRIVER: ${{ matrix.driver }}
+          EXEC_MODE: ${{ steps.replay.outputs.exec_mode || 'valhall2spirv' }}
+        run: |
+          set -euo pipefail
+          LOG_FILE="$PWD/gfxrecon_replay_${SAMPLE_ID}_${DRIVER}.log"
+          REPORT_FILE="$PWD/gfxrecon_diff_report_${SAMPLE_ID}_${DRIVER}.md"
+          DIFF_PNG="$PWD/gfxrecon_screenshots/${SAMPLE_ID}_${DRIVER}_first_diff.png"
+          rm -f "$REPORT_FILE" "$DIFF_PNG"
+
+          {
+            if [[ "$EXEC_MODE" == "lockstep" ]]; then
+              python3 tools/debugging/gfxrecon_diff.py first-divergence --log "$LOG_FILE"
+              echo ""
+            fi
+            CTRL_DIR="$PWD/control_artifact/control_screenshots"
+            if [[ ! -d "$CTRL_DIR" ]]; then
+              CTRL_DIR="$PWD/control_artifact"
+            fi
+            python3 tools/debugging/gfxrecon_diff.py compare-frames \
+              --control-dir "$CTRL_DIR" \
+              --test-dir "$PWD/gfxrecon_screenshots" \
+              --diff-out "$DIFF_PNG"
+          } > "$REPORT_FILE"
+          cat "$REPORT_FILE"
+
+      - name: Upload replayed screenshots, diff report, and log
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -268,10 +507,11 @@ jobs:
           path: |
             gfxrecon_screenshots/*.png
             gfxrecon_replay_${{ matrix.sample }}_${{ matrix.driver }}.log
+            gfxrecon_diff_report_${{ matrix.sample }}_${{ matrix.driver }}.md
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Publish final screenshot to screenshots branch
+      - name: Publish final and diff screenshots to screenshots branch
         id: screenshot
         if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         continue-on-error: true
@@ -283,15 +523,14 @@ jobs:
         run: |
           set -euo pipefail
           SCREENSHOT_PREFIX="${SAMPLE_ID}_${DRIVER}"
-          latest="$(ls gfxrecon_screenshots/${SCREENSHOT_PREFIX}_*.png 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -z "$latest" ]]; then
+          latest="$(ls gfxrecon_screenshots/${SCREENSHOT_PREFIX}_frame_*.png 2>/dev/null | sort -V | tail -n 1 || true)"
+          diff_png="gfxrecon_screenshots/${SCREENSHOT_PREFIX}_first_diff.png"
+          if [[ -z "$latest" && ! -f "$diff_png" ]]; then
             echo "No PNG screenshot to publish."
             exit 0
           fi
           branch="gfxrecon-screenshots"
-          dest_file="${GITHUB_RUN_ID}-${SAMPLE_ID}-${DRIVER}/$(basename "$latest")"
-          url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_file}"
-          echo "Publishing $latest to $url"
+          dest_dir="${GITHUB_RUN_ID}-${SAMPLE_ID}-${DRIVER}"
 
           git config user.name "github-actions[bot]"
           git config user.email "4189824+github-actions[bot]@users.noreply.github.com"
@@ -302,9 +541,17 @@ jobs:
           else
             git worktree add --orphan -b "$branch" "$worktree"
           fi
-          mkdir -p "$worktree/$(dirname "$dest_file")"
-          cp "$latest" "$worktree/$dest_file"
-          git -C "$worktree" add "$dest_file"
+          mkdir -p "$worktree/$dest_dir"
+          if [[ -n "$latest" ]]; then
+            cp "$latest" "$worktree/$dest_dir/$(basename "$latest")"
+            git -C "$worktree" add "$dest_dir/$(basename "$latest")"
+            echo "url=https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_dir}/$(basename "$latest")" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -f "$diff_png" ]]; then
+            cp "$diff_png" "$worktree/$dest_dir/$(basename "$diff_png")"
+            git -C "$worktree" add "$dest_dir/$(basename "$diff_png")"
+            echo "diff_url=https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_dir}/$(basename "$diff_png")" >> "$GITHUB_OUTPUT"
+          fi
           if git -C "$worktree" diff --cached --quiet; then
             echo "Screenshot unchanged (re-run); already published."
           else
@@ -318,28 +565,31 @@ jobs:
               git -C "$worktree" rebase "origin/$branch"
             done
           fi
-          echo "url=$url" >> "$GITHUB_OUTPUT"
 
-      - name: Add final screenshot and replay log to run summary
+      - name: Add final screenshot, divergence report, and replay log to run summary
         if: always()
         env:
           IMAGE_URL: ${{ steps.screenshot.outputs.url }}
+          DIFF_URL: ${{ steps.screenshot.outputs.diff_url }}
           SAMPLE_ID: ${{ matrix.sample }}
           SAMPLE_LABEL: ${{ matrix.sample_label }}
           DISPLAY_NAME: ${{ matrix.display_name }}
           DRIVER: ${{ matrix.driver }}
+          EXEC_MODE: ${{ steps.replay.outputs.exec_mode || 'valhall2spirv' }}
           ELAPSED_SECONDS: ${{ steps.replay.outputs.elapsed_seconds }}
           EXIT_CODE: ${{ steps.replay.outputs.exit_code }}
           ALLOW_FAILURE: ${{ matrix.allow_failure }}
         run: |
           set -euo pipefail
           LOG_FILE="gfxrecon_replay_${SAMPLE_ID}_${DRIVER}.log"
+          REPORT_FILE="gfxrecon_diff_report_${SAMPLE_ID}_${DRIVER}.md"
           ARTIFACT_NAME="gfxrecon-${SAMPLE_ID}-${DRIVER}-screenshots"
           {
-            echo "## GFXReconstruct — $SAMPLE_LABEL ($DISPLAY_NAME)"
+            echo "## GFXReconstruct — $SAMPLE_LABEL ($DISPLAY_NAME, mode=\`${EXEC_MODE}\`)"
             echo ""
             echo "- **Sample:** \`${SAMPLE_ID}\`"
             echo "- **Driver:** \`${DRIVER}\`"
+            echo "- **Mode:** \`${EXEC_MODE}\`"
             echo "- **Exit code:** \`${EXIT_CODE:-unknown}\`${ALLOW_FAILURE:+ (allow_failure=${ALLOW_FAILURE})}"
             echo "- **Elapsed:** \`${ELAPSED_SECONDS:-unknown}s\`"
             echo ""
@@ -351,6 +601,16 @@ jobs:
               echo "No screenshot available to embed. See the \`${ARTIFACT_NAME}\` artifact and \`${LOG_FILE}\`."
             fi
             echo ""
+            if [[ -s "$REPORT_FILE" ]]; then
+              cat "$REPORT_FILE"
+              echo ""
+            fi
+            if [[ -n "$DIFF_URL" ]]; then
+              echo "First divergent frame (4x amplified diff vs LVP control):"
+              echo ""
+              echo "![$SAMPLE_LABEL $DISPLAY_NAME diff vs LVP control]($DIFF_URL)"
+              echo ""
+            fi
             echo "### Replay log"
             echo ""
             if [[ -s "$LOG_FILE" ]]; then
