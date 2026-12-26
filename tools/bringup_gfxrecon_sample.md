@@ -200,12 +200,16 @@ Execution modes (same env vars supported by CI `workflow_dispatch`):
 
 DDK r54p3 strictly rejects SPIR-V modules that emit `OpConstantComposite` (opcode 44) with specialization-constant operands (an upstream DXVK bug). Enable the explicit `VK_LAYER_PANTHOR_spv_legalize` layer (built by target `VkLayer_panthor_spv_legalize`) when replaying on DDK r54p3 only (both CI and `tools/run_dxvk_app.sh` wire this automatically for `ddk_r54p3`). Set `PANTHOR_SPV_LEGALIZE_LOG=1` to log rewritten modules.
 
+DDK r54p3 also lacks native BCn texture support (returning `size=0` from `vkGetImageMemoryRequirements` on BCn images, which causes `gfxrecon-replay -m rebind` to fail before calling `vkAllocateMemory`), so re-enable `VK_LAYER_BCN_BCnLayer` alongside `VK_LOADER_LAYERS_DISABLE='~implicit~'`.
+
 ```bash
 DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
 SPV_LEGALIZE_DIR="$PWD/build/tools/spv_legalize_layer"
 mkdir -p /tmp/gfx_ddk
 LD_LIBRARY_PATH="$DDK_DIR:$PWD/build/mali_kbase_ko:$GFX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 VK_LOADER_LAYERS_DISABLE='~implicit~' \
+VK_LOADER_LAYERS_ENABLE='VK_LAYER_BCN_BCnLayer' \
+ENABLE_BCN_COMPUTE=1 \
 VK_ADD_LAYER_PATH="$SPV_LEGALIZE_DIR${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}" \
 VK_INSTANCE_LAYERS="VK_LAYER_PANTHOR_spv_legalize${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}" \
 MALI_VULKAN_ICD_AUTO_BOOTSTRAP=1 \

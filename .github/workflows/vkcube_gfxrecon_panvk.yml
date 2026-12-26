@@ -501,6 +501,8 @@ jobs:
             SPV_LEGALIZE_DIR="$PWD/build/tools/spv_legalize_layer"
             LD_LIBRARY_PATH="$DDK_DIR:$PWD/build/mali_kbase_ko:$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             VK_LOADER_LAYERS_DISABLE='~implicit~' \
+            VK_LOADER_LAYERS_ENABLE='VK_LAYER_BCN_BCnLayer' \
+            ENABLE_BCN_COMPUTE=1 \
             VK_ADD_LAYER_PATH="$SPV_LEGALIZE_DIR${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}" \
             VK_INSTANCE_LAYERS="VK_LAYER_PANTHOR_spv_legalize${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}" \
             MALI_VULKAN_ICD_AUTO_BOOTSTRAP=1 \
