@@ -72,12 +72,12 @@ env \
   timeout 25 wine /path/to/AIO-Graphics-Test-64bit-2.4.0.exe --cube dx11 --scene <scene>
 ```
 
-Pick the largest `.gfxr` file (the app, not `explorer.exe`), copy it to `predownloaded/<sample_id>_lvp_frames1-10.gfxr`, and verify it:
+Pick the largest `.gfxr` file (the app, not `explorer.exe`), copy it to `gfxr/<sample_id>_lvp_frames1-10.gfxr`, and verify it:
 
 ```bash
 ls -lhS "$CAP_DIR"/capture*.gfxr
 LD_LIBRARY_PATH="$GFX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  "$GFX_DIR/bin/gfxrecon-info" predownloaded/<sample_id>_lvp_frames1-10.gfxr
+  "$GFX_DIR/bin/gfxrecon-info" gfxr/<sample_id>_lvp_frames1-10.gfxr
 ```
 
 > **Capture ICD note:** `gfxrecon-replay` v1.0.4 can segfault with `--remove-unsupported` when replaying RADV captures on Lavapipe (fixed upstream; `.github/workflows/build_gfxreconstruct_bookworm.yml` tracks `vulkan-sdk-1.4.370.0`). Until the `predownloaded-bundle` tarball is updated, prefer capturing on `lvp_icd.json`.
@@ -180,7 +180,7 @@ python3 tools/debugging/gfxrecon_diff.py first-divergence --log /tmp/gfx_panvk.l
 
 1. **Upload the `.gfxr` file** to the `gfxreconstruct-samples` GitHub release:
    ```bash
-   gh release upload gfxreconstruct-samples predownloaded/<sample_file>.gfxr --clobber
+   gh release upload gfxreconstruct-samples gfxr/<sample_file>.gfxr --clobber
    ```
 2. **Edit [`.github/workflows/vkcube_gfxrecon_panvk.yml`](../.github/workflows/vkcube_gfxrecon_panvk.yml)** in **both** jobs (`control` and `gfxrecon-replay`):
    - Add the scalar `<sample_id>` under `strategy.matrix.sample`.
