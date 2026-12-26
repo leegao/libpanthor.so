@@ -354,7 +354,9 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
         }
         const SpvTypeId t_v4u32 = mod_.type_vector(mod_.type_int(32u, false), 4u);
         const SpvTypeId t_ptr_out_v4u = mod_.type_pointer(spv::StorageClass::Output, t_v4u32);
-        for (uint32_t rt = 0u; rt < rt_count_; ++rt) {
+        const bool skip_color_outs =
+            (scan_.uses_frag_depth || scan_.uses_frag_stencil) && !scan_.uses_blend_op;
+        for (uint32_t rt = 0u; !skip_color_outs && rt < rt_count_; ++rt) {
             const bool is_uint_rt = ((frag_rt_uint_mask_ >> rt) & 1u) != 0u;
             color_out_vars_[rt] = mod_.emit_global_variable(
                 is_uint_rt ? t_ptr_out_v4u : t_ptr_out_v4f, spv::StorageClass::Output);
@@ -1165,6 +1167,7 @@ void VhGfxLower::emit_fragment_exit(SpvId r0, SpvId r1, SpvId r2, SpvId r3, bool
 
     const SpvId fallback_v4 = pack_u32x4_to_v4f32(r0, r1, r2, r3);
     for (uint32_t rt = 0u; rt < rt_count_; ++rt) {
+        if (!color_out_vars_[rt].valid()) continue;
         const SpvId stored = mod_.emit_load(t_v4f32, rt_color_vars_[rt]);
         const SpvId written = mod_.emit_load(t_bool, rt_written_vars_[rt]);
         SpvId final_c = stored;
