@@ -1,4 +1,4 @@
-name: vkcube GFXReconstruct replay (PanVK -> panthor_emu + Lavapipe vulkend)
+name: vkcube GFXReconstruct replay (PanVK & DDK r54p3)
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
       trace_url:
         description: 'URL to the .gfxr capture archive to replay'
         required: false
-        default: 'https://github.com/leegao/libpanthor.so/releases/download/gfxreconstruct-samples/vkcube_radv_frames1-5.gfxr'
+        default: 'https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcube_radv_frames1-5.gfxr'
         type: string
       screenshot_frames:
         description: 'Frame range to screenshot during replay (e.g. 1-5)'
@@ -17,12 +17,31 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  vkcube-gfxrecon-panvk:
+  vkcube-gfxrecon-replay:
+    name: ${{ matrix.display_name }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    continue-on-error: ${{ matrix.allow_failure }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - driver: panvk
+            display_name: 'PanVK (libpanthor_emu)'
+            cmake_target: panthor_emu
+            prebuilt_target: vulkan_panfrost
+            screenshot_prefix: vkcube_panvk
+            allow_failure: false
+          - driver: ddk_r54p3
+            display_name: 'DDK r54p3 (libmali_kbase_emu)'
+            cmake_target: mali_kbase_emu
+            prebuilt_target: ddk_r54p3
+            screenshot_prefix: vkcube_ddk_r54p3
+            allow_failure: true
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,7 +72,8 @@ jobs:
 
       - name: Download predownloaded archives and vkcube .gfxr trace
         env:
-          TRACE_URL: ${{ inputs.trace_url || 'https://github.com/leegao/libpanthor.so/releases/download/gfxreconstruct-samples/vkcube_radv_frames1-5.gfxr' }}
+          TRACE_URL: ${{ inputs.trace_url || 'https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcube_radv_frames1-5.gfxr' }}
+          DRIVER: ${{ matrix.driver }}
         run: |
           mkdir -p predownloaded traces
           download() {
@@ -74,21 +94,27 @@ jobs:
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
-          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
+          if [ "$DRIVER" = "panvk" ]; then
+            download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
+          else
+            download https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.63-vulkan-icd/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz predownloaded/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz
+          fi
           download "$TRACE_URL" traces/vkcube.gfxr
 
-      - name: Provision PanVK, GFXReconstruct, and upstream kernel sources
+      - name: Provision driver ICD, GFXReconstruct, and upstream kernel sources
+        env:
+          PREBUILT_TARGET: ${{ matrix.prebuilt_target }}
         run: |
           python3 tools/setup_prebuilts.py --only upstream --strict
-          python3 tools/setup_prebuilts.py --only vulkan_panfrost --strict
+          python3 tools/setup_prebuilts.py --only "$PREBUILT_TARGET" --strict
           python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
 
       - name: Verify prebuilts and upstream kernel sources
+        env:
+          DRIVER: ${{ matrix.driver }}
         run: |
           for f in \
-            third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json \
-            third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so \
             third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay \
             third_party/prebuilts/gfxreconstruct/bin/gfxrecon-info \
             third_party/prebuilts/gfxreconstruct/lib/libVkLayer_gfxreconstruct.so \
@@ -100,8 +126,21 @@ jobs:
               exit 1
             fi
           done
+          if [ "$DRIVER" = "panvk" ]; then
+            ICD_SO="third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so"
+            ICD_JSON="third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json"
+          else
+            ICD_SO="third_party/prebuilts/ddk_r54p3_vulkan_icd/libGLES_mali.so"
+            ICD_JSON="third_party/prebuilts/ddk_r54p3_vulkan_icd/mali_google_r54p3_icd_kbase_direct.x86_64.json"
+          fi
+          for f in "$ICD_SO" "$ICD_JSON"; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: required driver file missing: $f" >&2
+              exit 1
+            fi
+          done
           for bin in \
-            third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so \
+            "$ICD_SO" \
             third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay \
             third_party/prebuilts/gfxreconstruct/lib/libVkLayer_gfxreconstruct.so; do
             if ldd "$bin" | grep -q "not found"; then
@@ -112,47 +151,181 @@ jobs:
           done
           third_party/prebuilts/gfxreconstruct/bin/gfxrecon-info traces/vkcube.gfxr
 
-      - name: Configure and build panthor_emu
+      - name: Configure and build kernel emulator
+        env:
+          CMAKE_TARGET: ${{ matrix.cmake_target }}
+          DRIVER: ${{ matrix.driver }}
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPANTHOR_BUILD_KERNEL_EMUS=ON
-          cmake --build build -j"$(nproc)" --target panthor_emu
-          if [ ! -f build/libpanthor_emu.so ]; then
-            echo "ERROR: expected build output missing: build/libpanthor_emu.so" >&2
+          cmake --build build -j"$(nproc)" --target "$CMAKE_TARGET"
+          if [ "$DRIVER" = "panvk" ]; then
+            EMU_SO="build/libpanthor_emu.so"
+          else
+            EMU_SO="build/mali_kbase_ko/libmali_kbase_emu.so"
+          fi
+          if [ ! -f "$EMU_SO" ]; then
+            echo "ERROR: expected build output missing: $EMU_SO" >&2
             exit 1
           fi
 
-      - name: Replay vkcube .gfxr on PanVK -> panthor_emu (vulkend Lavapipe + valhall2spirv)
+      - name: Replay vkcube .gfxr (vulkend Lavapipe + valhall2spirv)
+        id: replay
         env:
+          DRIVER: ${{ matrix.driver }}
           SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || '1-5' }}
+          SCREENSHOT_PREFIX: ${{ matrix.screenshot_prefix }}
         run: |
+          set +e
+          set -o pipefail
           mkdir -p "$PWD/gfxrecon_screenshots"
-          LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-          VK_LOADER_LAYERS_DISABLE='~implicit~' \
-          PANTHOR_EXEC_BACKEND=valhall2spirv \
-          PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0 \
-          VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
-          PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
-          VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
-          PANTHOR_EMU_FW_DIR="$PWD/firmware" \
-          LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
-          timeout 120 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
-            --swapchain offscreen \
-            --screenshots "$SCREENSHOT_FRAMES" \
-            --screenshot-dir "$PWD/gfxrecon_screenshots" \
-            --screenshot-format png \
-            --screenshot-prefix vkcube_panvk \
-            "$PWD/traces/vkcube.gfxr"
-          ls -lh "$PWD/gfxrecon_screenshots"
+          LOG_FILE="$PWD/gfxrecon_replay_${DRIVER}.log"
+          start_ts=$(date +%s)
 
-      - name: Upload replayed screenshots
+          if [ "$DRIVER" = "panvk" ]; then
+            LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            VK_LOADER_LAYERS_DISABLE='~implicit~' \
+            PANTHOR_EXEC_BACKEND=valhall2spirv \
+            PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0 \
+            VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
+            PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
+            VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
+            PANTHOR_EMU_FW_DIR="$PWD/firmware" \
+            LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
+            timeout 120 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+              --swapchain offscreen \
+              --screenshots "$SCREENSHOT_FRAMES" \
+              --screenshot-dir "$PWD/gfxrecon_screenshots" \
+              --screenshot-format png \
+              --screenshot-prefix "$SCREENSHOT_PREFIX" \
+              "$PWD/traces/vkcube.gfxr" 2>&1 | tee "$LOG_FILE"
+            REPLAY_RC=${PIPESTATUS[0]}
+          else
+            DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
+            LD_LIBRARY_PATH="$DDK_DIR:$PWD/build/mali_kbase_ko:$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            VK_LOADER_LAYERS_DISABLE='~implicit~' \
+            MALI_VULKAN_ICD_AUTO_BOOTSTRAP=1 \
+            MALI_VULKAN_ICD_DDK_SO="$DDK_DIR/libGLES_mali.so" \
+            PANTHOR_EXEC_BACKEND=valhall2spirv \
+            PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0 \
+            VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
+            VK_ICD_FILENAMES="$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json" \
+            LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
+            timeout 120 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+              --swapchain offscreen \
+              --screenshots "$SCREENSHOT_FRAMES" \
+              --screenshot-dir "$PWD/gfxrecon_screenshots" \
+              --screenshot-format png \
+              --screenshot-prefix "$SCREENSHOT_PREFIX" \
+              "$PWD/traces/vkcube.gfxr" 2>&1 | tee "$LOG_FILE"
+            REPLAY_RC=${PIPESTATUS[0]}
+          fi
+
+          set -e
+          end_ts=$(date +%s)
+          echo "elapsed_seconds=$((end_ts - start_ts))" >> "$GITHUB_OUTPUT"
+          echo "exit_code=$REPLAY_RC" >> "$GITHUB_OUTPUT"
+          ls -lh "$PWD/gfxrecon_screenshots" || true
+          exit "$REPLAY_RC"
+
+      - name: Upload replayed screenshots and log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vkcube-gfxrecon-panvk-screenshots
-          path: gfxrecon_screenshots/*.png
+          name: vkcube-gfxrecon-${{ matrix.driver }}-screenshots
+          path: |
+            gfxrecon_screenshots/*.png
+            gfxrecon_replay_${{ matrix.driver }}.log
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Publish final screenshot to screenshots branch
+        id: screenshot
+        if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        continue-on-error: true
+        env:
+          DISPLAY_NAME: ${{ matrix.display_name }}
+          DRIVER: ${{ matrix.driver }}
+          SCREENSHOT_PREFIX: ${{ matrix.screenshot_prefix }}
+        run: |
+          set -euo pipefail
+          latest="$(ls gfxrecon_screenshots/${SCREENSHOT_PREFIX}_*.png 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$latest" ]]; then
+            echo "No PNG screenshot to publish."
+            exit 0
+          fi
+          branch="gfxrecon-screenshots"
+          dest_file="${GITHUB_RUN_ID}-${DRIVER}/$(basename "$latest")"
+          url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_file}"
+          echo "Publishing $latest to $url"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "4189824+github-actions[bot]@users.noreply.github.com"
+          worktree="$(mktemp -d)/shots"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            git fetch origin "$branch"
+            git worktree add "$worktree" "origin/$branch"
+          else
+            git worktree add --orphan -b "$branch" "$worktree"
+          fi
+          mkdir -p "$worktree/$(dirname "$dest_file")"
+          cp "$latest" "$worktree/$dest_file"
+          git -C "$worktree" add "$dest_file"
+          if git -C "$worktree" diff --cached --quiet; then
+            echo "Screenshot unchanged (re-run); already published."
+          else
+            git -C "$worktree" commit -m "vkcube GFXReconstruct ($DISPLAY_NAME) screenshot from run $GITHUB_RUN_ID"
+            for attempt in 1 2 3; do
+              if git -C "$worktree" push origin "HEAD:$branch"; then
+                break
+              fi
+              echo "Push rejected (attempt $attempt/3); rebasing onto latest $branch..."
+              git -C "$worktree" fetch origin "$branch"
+              git -C "$worktree" rebase "origin/$branch"
+            done
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Add final screenshot and replay log to run summary
+        if: always()
+        env:
+          IMAGE_URL: ${{ steps.screenshot.outputs.url }}
+          DISPLAY_NAME: ${{ matrix.display_name }}
+          DRIVER: ${{ matrix.driver }}
+          ELAPSED_SECONDS: ${{ steps.replay.outputs.elapsed_seconds }}
+          EXIT_CODE: ${{ steps.replay.outputs.exit_code }}
+          ALLOW_FAILURE: ${{ matrix.allow_failure }}
+        run: |
+          set -euo pipefail
+          LOG_FILE="gfxrecon_replay_${DRIVER}.log"
+          ARTIFACT_NAME="vkcube-gfxrecon-${DRIVER}-screenshots"
+          {
+            echo "## vkcube GFXReconstruct — $DISPLAY_NAME"
+            echo ""
+            echo "- **Driver:** \`${DRIVER}\`"
+            echo "- **Exit code:** \`${EXIT_CODE:-unknown}\`${ALLOW_FAILURE:+ (allow_failure=${ALLOW_FAILURE})}"
+            echo "- **Elapsed:** \`${ELAPSED_SECONDS:-unknown}s\`"
+            echo ""
+            if [[ -n "$IMAGE_URL" ]]; then
+              echo "Final screenshot (full set in the \`${ARTIFACT_NAME}\` artifact):"
+              echo ""
+              echo "![$DISPLAY_NAME final screenshot]($IMAGE_URL)"
+            else
+              echo "No screenshot available to embed. See the \`${ARTIFACT_NAME}\` artifact and \`${LOG_FILE}\`."
+            fi
+            echo ""
+            echo "### Replay log"
+            echo ""
+            if [[ -s "$LOG_FILE" ]]; then
+              echo "Last 200 lines of \`${LOG_FILE}\` (full log in the artifact):"
+              echo ""
+              echo '```log'
+              tail -n 200 "$LOG_FILE" | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g' || true
+              echo '```'
+            else
+              echo "No replay log captured (\`${LOG_FILE}\` missing or empty)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
