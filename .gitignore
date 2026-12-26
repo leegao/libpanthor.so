@@ -97,3 +97,5 @@ log.txt
 LocalPrefs/
 Prefs/
 third_party/prebuilts/gfxreconstruct/
+gfxr/
+gfxrecon_ci_*.tar.gz

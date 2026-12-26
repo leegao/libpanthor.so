@@ -100,7 +100,7 @@ cmake --build build -j"$(nproc)" --target panthor_emu mali_kbase_emu
 
 ```bash
 GFX_DIR="$PWD/third_party/prebuilts/gfxreconstruct"
-TRACE="$PWD/predownloaded/<sample_file>.gfxr"
+TRACE="$PWD/gfxr/aio_dx11_dolphin_lvp_frames1-10.gfxr"
 mkdir -p /tmp/gfx_ctrl
 
 LD_LIBRARY_PATH="$GFX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
