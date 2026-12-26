@@ -354,8 +354,7 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
         }
         const SpvTypeId t_v4u32 = mod_.type_vector(mod_.type_int(32u, false), 4u);
         const SpvTypeId t_ptr_out_v4u = mod_.type_pointer(spv::StorageClass::Output, t_v4u32);
-        const bool skip_color_outs =
-            (scan_.uses_frag_depth || scan_.uses_frag_stencil) && !scan_.uses_blend_op;
+        const bool skip_color_outs = skips_color_outputs();
         for (uint32_t rt = 0u; !skip_color_outs && rt < rt_count_; ++rt) {
             const bool is_uint_rt = ((frag_rt_uint_mask_ >> rt) & 1u) != 0u;
             color_out_vars_[rt] = mod_.emit_global_variable(

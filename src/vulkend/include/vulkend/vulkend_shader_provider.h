@@ -138,6 +138,7 @@ typedef struct vulkend_spirv_output {
     bool uses_bda_store;
     bool uses_discard;
     bool writes_frag_depth;
+    bool skips_color_outputs;
     bool illegal_encoding;
     uint32_t fault_pc_offset;
 } vulkend_spirv_output_t;

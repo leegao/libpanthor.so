@@ -133,6 +133,9 @@ public:
 
     bool uses_discard() const noexcept { return scan_.uses_discard || scan_.uses_atest; }
     bool writes_frag_depth() const noexcept { return scan_.uses_frag_depth; }
+    bool skips_color_outputs() const noexcept {
+        return (scan_.uses_frag_depth || scan_.uses_frag_stencil) && !scan_.uses_blend_op;
+    }
     bool writes_frag_stencil() const noexcept { return scan_.uses_frag_stencil; }
 
 private:

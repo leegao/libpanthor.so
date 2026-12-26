@@ -2153,6 +2153,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     if (gfx_lower) {
         stats.uses_discard = gfx_lower->uses_discard();
         stats.writes_frag_depth = gfx_lower->writes_frag_depth();
+        stats.skips_color_outputs = gfx_lower->skips_color_outputs();
     }
     if (out_stats) *out_stats = stats;
 
@@ -2353,6 +2354,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     out->uses_tls = stats.uses_tls;
     out->uses_discard = stats.uses_discard;
     out->writes_frag_depth = stats.writes_frag_depth;
+    out->skips_color_outputs = stats.skips_color_outputs;
     return 0;
 }
 

@@ -3064,7 +3064,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             if (mali_zs == 0u) mali_zs = 76u; /* D32F transient tile depth */
             vbf = VULKEND_BLOCK_LINEAR;
         } else if (stencil_only_target) {
-            mali_zs = 79u; /* S8_UINT separate stencil target */
+            mali_zs = 93u; /* S8_UINT separate stencil target (vulkend_format_tile.cpp) */
             if (s_blk_fmt == 0u) {
                 vbf = VULKEND_BLOCK_LINEAR;
             } else if (!map_blk_fmt_to_vulkend(s_blk_fmt, &vbf)) {
@@ -4859,7 +4859,7 @@ bool nterp_csf_gfx_prepare_vulkend_clear_only(struct vulkend_mem *mem,
         const bool stencil_only = (!z_write_en && !z_preload_en && (s_write_en || s_preload_en) &&
                                    (mali_zs == 0u || zs_blk_fmt == 0u));
         if (stencil_only) {
-            mali_zs = 79u;
+            mali_zs = 93u; /* S8_UINT separate stencil target */
             if (s_blk_fmt != 0u && !map_blk_fmt_to_vulkend(s_blk_fmt, &vbf)) {
                 return reject("zs_fmt", s_fmt, s_blk_fmt);
             }

@@ -338,6 +338,7 @@ struct CachedGraphicsPso {
     VkShaderModule fs_module = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool uses_bda_store = false;
+    bool skips_color_outputs = false;
 };
 
 struct PooledImageEntry {
@@ -470,7 +471,8 @@ public:
                                      VkShaderStageFlagBits stage,
                                      VkShaderStageFlags next_stage,
                                      VkShaderEXT *out_shader,
-                                     bool *out_illegal_encoding);
+                                     bool *out_illegal_encoding,
+                                     bool *out_skips_color_outputs = nullptr);
     uint64_t spirv_opt_passes() const { return spirv_opt_passes_.load(std::memory_order_relaxed); }
     uint64_t spirv_opt_words_before() const { return spirv_opt_words_before_.load(std::memory_order_relaxed); }
     uint64_t spirv_opt_words_after() const { return spirv_opt_words_after_.load(std::memory_order_relaxed); }
@@ -494,7 +496,11 @@ private:
     std::unordered_map<uint64_t, VkPipeline> gpl_prerast_libs_;
     std::unordered_map<uint64_t, VkPipeline> gpl_fs_libs_;
     std::unordered_map<uint64_t, VkPipeline> gpl_foi_libs_;
-    std::unordered_map<uint64_t, VkShaderEXT> shader_objs_;
+    struct CachedShaderObject {
+        VkShaderEXT shader = VK_NULL_HANDLE;
+        bool skips_color_outputs = false;
+    };
+    std::unordered_map<uint64_t, CachedShaderObject> shader_objs_;
     std::atomic<uint64_t> gpl_links_{0};
     std::atomic<uint64_t> gpl_lib_hits_{0};
     std::atomic<uint64_t> gpl_lib_misses_{0};

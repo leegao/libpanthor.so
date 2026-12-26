@@ -5732,6 +5732,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     CachedGraphicsPso pso{};
     bool illegal_enc = false;
     bool use_shader_obj = false;
+    bool fs_obj_skips_color_outputs = false;
     VkShaderEXT vs_shader_ext = VK_NULL_HANDLE;
     VkShaderEXT fs_shader_ext = VK_NULL_HANDLE;
     if (has_shader_object_ && env_.shader_object_enabled && !use_legacy_rp &&
@@ -5740,7 +5741,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                                       VK_SHADER_STAGE_FRAGMENT_BIT,
                                                       &vs_shader_ext, &illegal_enc) &&
             shader_cache_.get_or_create_shader_object(&fs_req, VK_SHADER_STAGE_FRAGMENT_BIT,
-                                                      0u, &fs_shader_ext, &illegal_enc)) {
+                                                      0u, &fs_shader_ext, &illegal_enc,
+                                                      &fs_obj_skips_color_outputs)) {
             use_shader_obj = true;
         }
     }
@@ -7526,7 +7528,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             b_eq[i].srcAlphaBlendFactor = cb_atts[i].srcAlphaBlendFactor;
             b_eq[i].dstAlphaBlendFactor = cb_atts[i].dstAlphaBlendFactor;
             b_eq[i].alphaBlendOp = cb_atts[i].alphaBlendOp;
-            b_wm[i] = cb_atts[i].colorWriteMask;
+            const bool fs_skips_color = use_shader_obj ? fs_obj_skips_color_outputs : pso.skips_color_outputs;
+            b_wm[i] = fs_skips_color ? 0u : cb_atts[i].colorWriteMask;
         }
         const bool same_rt_cnt = track_cmd_state && cs.eds3_valid && cs.eds3_rt_count == pass->rt_count;
         if (same_rt_cnt && std::memcmp(cs.eds3_blend_en, b_en, pass->rt_count * sizeof(VkBool32)) == 0) {

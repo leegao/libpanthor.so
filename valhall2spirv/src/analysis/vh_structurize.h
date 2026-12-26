@@ -74,6 +74,7 @@ struct VhCfgTranslateStats {
     uint32_t used_storage_img_mask = 0u;
     bool uses_discard = false;
     bool writes_frag_depth = false;
+    bool skips_color_outputs = false;
 };
 
 /**

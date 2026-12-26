@@ -289,6 +289,7 @@ static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t
     out_meta->writes_frag_depth = (hdr.flags & 8u) != 0u;
     out_meta->uses_bda_store = (hdr.flags & 32u) != 0u;
     out_meta->uses_tls = (hdr.flags & 64u) != 0u;
+    out_meta->skips_color_outputs = (hdr.flags & 128u) != 0u;
     return true;
 }
 
@@ -323,13 +324,15 @@ static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_h
     static constexpr uint32_t kSpvDiskFlagOptimized = 16u;
     static constexpr uint32_t kSpvDiskFlagBdaStore = 32u;
     static constexpr uint32_t kSpvDiskFlagTls = 64u;
+    static constexpr uint32_t kSpvDiskFlagSkipsColorOutputs = 128u;
     hdr.flags = (spv.uses_bda ? 1u : 0u) |
                 (spv.uses_wls ? 2u : 0u) |
                 (spv.uses_discard ? 4u : 0u) |
                 (spv.writes_frag_depth ? 8u : 0u) |
                 (was_optimized ? kSpvDiskFlagOptimized : 0u) |
                 (spv.uses_bda_store ? kSpvDiskFlagBdaStore : 0u) |
-                (spv.uses_tls ? kSpvDiskFlagTls : 0u);
+                (spv.uses_tls ? kSpvDiskFlagTls : 0u) |
+                (spv.skips_color_outputs ? kSpvDiskFlagSkipsColorOutputs : 0u);
     hdr.spv_fnv1a = fnv1a_update(14695981039346656037ULL, spv.words,
                                  spv.word_count * sizeof(uint32_t));
 
@@ -567,8 +570,8 @@ void ShaderCache::destroy() {
         destroy_lib_map(gpl_foi_libs_);
         if (vk_->destroy_shader_ext) {
             for (auto &kv : shader_objs_) {
-                if (kv.second != VK_NULL_HANDLE) {
-                    vk_->destroy_shader_ext(dev_, kv.second, nullptr);
+                if (kv.second.shader != VK_NULL_HANDLE) {
+                    vk_->destroy_shader_ext(dev_, kv.second.shader, nullptr);
                 }
             }
         }
@@ -1040,11 +1043,29 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     pipe_ci.stageCount = 2;
     pipe_ci.pStages = stages;
     pipe_ci.layout = graphics_layout_;
+    VkPipelineColorBlendStateCreateInfo zero_cb_ci{};
+    VkPipelineColorBlendAttachmentState zero_cb_atts[VULKEND_MAX_COLOR_RTS] = {};
+    if (fs_meta.skips_color_outputs && pipe_ci.pColorBlendState &&
+        pipe_ci.pColorBlendState->attachmentCount > 0u &&
+        pipe_ci.pColorBlendState->attachmentCount <= VULKEND_MAX_COLOR_RTS &&
+        pipe_ci.pColorBlendState->pAttachments) {
+        // Vulkan leaves color attachment writes undefined when a fragment shader
+        // omits Location N outputs (e.g. ZS-only preload/clear shaders without BLEND)
+        // while colorWriteMask is non-zero. Mask all color writes off to preserve
+        // the attachment contents (such as LOAD_OP_CLEAR background colors).
+        zero_cb_ci = *pipe_ci.pColorBlendState;
+        for (uint32_t i = 0; i < zero_cb_ci.attachmentCount; ++i) {
+            zero_cb_atts[i] = zero_cb_ci.pAttachments[i];
+            zero_cb_atts[i].colorWriteMask = 0u;
+        }
+        zero_cb_ci.pAttachments = zero_cb_atts;
+        pipe_ci.pColorBlendState = &zero_cb_ci;
+    }
 
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult vr = VK_ERROR_UNKNOWN;
-    if (gpl_enabled_ && pipe_ci_template->renderPass == VK_NULL_HANDLE &&
-        try_create_graphics_gpl_locked(vs_req, fs_req, vs_mod, fs_mod, pipe_ci_template, &pipe)) {
+    if (gpl_enabled_ && pipe_ci.renderPass == VK_NULL_HANDLE &&
+        try_create_graphics_gpl_locked(vs_req, fs_req, vs_mod, fs_mod, &pipe_ci, &pipe)) {
         vr = VK_SUCCESS;
     } else {
         vr = vk_->create_graphics_pipelines(dev_, pipe_cache_, 1, &pipe_ci, nullptr, &pipe);
@@ -1055,7 +1076,7 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
         return false;
     }
 
-    CachedGraphicsPso pso{vs_mod, fs_mod, pipe, vs_meta.uses_bda_store || fs_meta.uses_bda_store};
+    CachedGraphicsPso pso{vs_mod, fs_mod, pipe, vs_meta.uses_bda_store || fs_meta.uses_bda_store, fs_meta.skips_color_outputs};
     if (pso.uses_bda_store) {
         static const int prof_lvl = []() {
             const char *e = std::getenv("VULKEND_PROFILE");
@@ -1324,7 +1345,8 @@ bool ShaderCache::get_or_create_shader_object(const vulkend_shader_request_t *re
                                               VkShaderStageFlagBits stage,
                                               VkShaderStageFlags next_stage,
                                               VkShaderEXT *out_shader,
-                                              bool *out_illegal_encoding) {
+                                              bool *out_illegal_encoding,
+                                              bool *out_skips_color_outputs) {
     if (!req || !out_shader || !vk_ || !vk_->create_shaders_ext || dev_ == VK_NULL_HANDLE) {
         return false;
     }
@@ -1337,13 +1359,15 @@ bool ShaderCache::get_or_create_shader_object(const vulkend_shader_request_t *re
     auto it = shader_objs_.find(key);
     if (it != shader_objs_.end()) {
         shader_obj_hits_.fetch_add(1, std::memory_order_relaxed);
-        *out_shader = it->second;
+        *out_shader = it->second.shader;
+        if (out_skips_color_outputs) *out_skips_color_outputs = it->second.skips_color_outputs;
         return true;
     }
 
     VkShaderModule tmp_mod = VK_NULL_HANDLE;
+    vulkend_spirv_output_t spv_meta{};
     std::vector<uint32_t> spv_words;
-    if (!resolve_shader_module(req, &tmp_mod, nullptr, out_illegal_encoding, &spv_words)) {
+    if (!resolve_shader_module(req, &tmp_mod, &spv_meta, out_illegal_encoding, &spv_words)) {
         return false;
     }
     if (tmp_mod != VK_NULL_HANDLE && vk_->destroy_shader_module) {
@@ -1368,8 +1392,9 @@ bool ShaderCache::get_or_create_shader_object(const vulkend_shader_request_t *re
         return false;
     }
     shader_obj_misses_.fetch_add(1, std::memory_order_relaxed);
-    shader_objs_[key] = shader;
+    shader_objs_[key] = CachedShaderObject{shader, spv_meta.skips_color_outputs};
     *out_shader = shader;
+    if (out_skips_color_outputs) *out_skips_color_outputs = spv_meta.skips_color_outputs;
     return true;
 }
 
