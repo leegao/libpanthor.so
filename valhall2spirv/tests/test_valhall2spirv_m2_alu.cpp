@@ -1306,6 +1306,7 @@ void test_v86_fp_nan_canonicalization(LavapipeComputeRunner &vk) {
 }  // namespace
 
 int main() {
+    setenv("VALHALL2SPIRV_STRICT_FP", "1", 0);
     LavapipeComputeRunner vk;
     CHECK(vk.init());
     test_eight_corner_case_guards(vk);

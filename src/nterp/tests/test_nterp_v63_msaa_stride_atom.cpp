@@ -127,8 +127,41 @@ void test_structured_buffer_stride() {
     CHECK(base == buf_va);
     CHECK(stride == 16u);
 
+    /* v169 Cluster E2: Verify 16-byte aligned (non-64B-aligned) SRDT VA and 8-bit buffer_index >= 16. */
+    const uint64_t srt_va_16b = 0x10010ULL; /* 16-byte aligned, NOT 64-byte aligned */
+    const uint64_t tbl1_va = 0x14000ULL;
+    const uint64_t buf17_va = 0x30000ULL;
+    tm.write64(srt_va_16b + 16u, tbl1_va);            /* RTD[1] at srt_va_16b + 1*16 */
+    tm.write32(tbl1_va + 17u * 32u + 0u, 9u | (1u << 4)); /* Buffer descriptor type=9, Simple */
+    tm.write32(tbl1_va + 17u * 32u + 4u, 256u);
+    tm.write64(tbl1_va + 17u * 32u + 8u, buf17_va);
+
+    dctx.srt_va = srt_va_16b;
+    SrtCache cache2{};
+    uint32_t stride2 = 0u;
+    CHECK(resolve_srt_buffer_va(&dctx, &cache2, 1u, 17u, &stride2) == buf17_va);
+
+    /* Encode LEA_BUF_IMM r4, r60, index=17 (0x11 << 12), table=1 (1 << 8) + NOP.end */
+    const uint64_t lea_code[2] = {
+        0x005e84040001113cULL,
+        0x7800c00000000000ULL,
+    };
+    NterpVulkendAdapter adapter{};
+    NterpDecodedShader lea_shader{};
+    CHECK(adapter.decode_shader(reinterpret_cast<const uint8_t *>(lea_code), sizeof(lea_code), 11u, &lea_shader) == 0);
+    dctx.code = reinterpret_cast<const uint8_t *>(lea_code);
+    dctx.code_bytes = sizeof(lea_code);
+    NterpWarpState warp{};
+    warp.gpu_arch = 11u;
+    warp.num_lanes = 1u;
+    warp.active_mask = 1u;
+    warp.gpr[0][60] = 32u;
+    CHECK(adapter.execute_graphics_warp(&dctx, lea_shader, warp, nullptr) == 0);
+    const uint64_t ea = (static_cast<uint64_t>(warp.gpr[0][5]) << 32) | warp.gpr[0][4];
+    CHECK(ea == buf17_va + 32u);
+
     vulkend_mem_destroy(mem);
-    std::fprintf(stderr, "  [PASS] test_structured_buffer_stride\n");
+    std::fprintf(stderr, "  [PASS] test_structured_buffer_stride + 16B SRDT + LEA_BUF_IMM 8-bit idx=17\n");
 }
 
 void test_v2i16_swiz_int_m_b33() {

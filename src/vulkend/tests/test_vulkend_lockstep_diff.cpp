@@ -427,6 +427,77 @@ OpFunctionEnd
                     (unsigned long long)srt_va);
     }
 
+    // Case 4 (v169 Cluster E2): 16B-aligned (non-64B) SRDT + 8-bit LEA_BUF_IMM index=17
+    // + desc_type 8/9 + 56-bit Resource.address preservation.
+    {
+        MockGuestMem mem_e2;
+        const uint64_t srt_va = 0x30010ULL;        // 16B-aligned, intentionally not 64B-aligned
+        const uint64_t res_tbl_va = 0x32000ULL;
+        const uint64_t buf17_va = 0x0001000000040000ULL; // >48-bit (56-bit) VA
+        const uint64_t buf18_va = 0x0002000000080000ULL;
+        mem_e2.map(srt_va & ~0xFFFULL, 4096u);
+        mem_e2.map(res_tbl_va, 4096u);
+
+        vulkend_mem_ops_t mops{};
+        mops.lookup_page = MockGuestMem::lookup_page;
+        vulkend_mem *vmem = vulkend_mem_create(&mops, &mem_e2);
+        CHECK(vmem != nullptr);
+
+        // Valhall CSF RTD[1] at srt_va + 16: word0 = table_va (56-bit), word1 = size/flags
+        const uint64_t rtd1[2] = {res_tbl_va, 32ULL};
+        CHECK(vulkend_mem_write(vmem, 0, srt_va + 16u, rtd1, sizeof(rtd1)).ok);
+
+        // 32-byte Buffer descriptor[17] (desc_type=8, buf_type=3 structured, stride=16) at res_tbl_va + 17*32
+        const uint32_t res17[8] = {
+            (3u << 4) | 8u,
+            4096u,
+            static_cast<uint32_t>(buf17_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((buf17_va >> 32) & 0x00FFFFFFu),
+            16u, 0u, 0u, 0u
+        };
+        CHECK(vulkend_mem_write(vmem, 0, res_tbl_va + 17u * 32u, res17, sizeof(res17)).ok);
+
+        // 32-byte Buffer descriptor[18] (desc_type=9, buf_type=3 structured, stride=32) at res_tbl_va + 18*32
+        const uint32_t res18[8] = {
+            (3u << 4) | 9u,
+            4096u,
+            static_cast<uint32_t>(buf18_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((buf18_va >> 32) & 0x00FFFFFFu),
+            32u, 0u, 0u, 0u
+        };
+        CHECK(vulkend_mem_write(vmem, 0, res_tbl_va + 18u * 32u, res18, sizeof(res18)).ok);
+
+        // LEA_BUF_IMM r4, r60, table=1 (1<<8), index=17 (0x11<<12) + NOP.end
+        const uint64_t prog17[2] = {0x005e84040001113cULL, 0x7800c00000000000ULL};
+        // LEA_BUF_IMM r4, r60, table=1 (1<<8), index=18 (0x12<<12) + NOP.end
+        const uint64_t prog18[2] = {0x005e84040001213cULL, 0x7800c00000000000ULL};
+
+        nterp::NterpVulkendAdapter adapter{};
+        auto run_lea = [&](const uint64_t (&prog)[2], uint32_t off) -> uint64_t {
+            nterp::NterpDecodedShader sh{};
+            CHECK(adapter.decode_shader(reinterpret_cast<const uint8_t *>(prog), sizeof(prog), 11u, &sh) == 0);
+            vulkend_dispatch_ctx_t dctx{};
+            dctx.as_nr = 0u;
+            dctx.gpu_arch = 11u;
+            dctx.mem = vmem;
+            dctx.srt_va = srt_va;
+            dctx.code = reinterpret_cast<const uint8_t *>(prog);
+            dctx.code_bytes = sizeof(prog);
+            nterp::NterpWarpState warp{};
+            warp.gpu_arch = 11u;
+            warp.num_lanes = 1u;
+            warp.active_mask = 1u;
+            warp.gpr[0][60] = off;
+            CHECK(adapter.execute_graphics_warp(&dctx, sh, warp, nullptr) == 0);
+            return (static_cast<uint64_t>(warp.gpr[0][5]) << 32) | warp.gpr[0][4];
+        };
+
+        CHECK(run_lea(prog17, 2u) == buf17_va + 2u * 16u);
+        CHECK(run_lea(prog18, 3u) == buf18_va + 3u * 32u);
+        vulkend_mem_destroy(vmem);
+        std::printf("[PASS] Case 4 (v169 Cluster E2): 16B-aligned SRDT + 8-bit LEA_BUF_IMM idx=17/18 + desc_type 8/9 + 56-bit VA.\n");
+    }
+
     std::printf("ALL test_vulkend_lockstep_diff PASSED\n");
     return 0;
 }

@@ -1201,6 +1201,8 @@ public:
                              vulkend_fault_cb_t fault_cb,
                              void *fault_user);
 
+    const char *last_gfx_reject_reason() const noexcept { return last_gfx_reject_reason_; }
+
     int flush_cache2(uint32_t flush_flags, vulkend_stats_t *stats);
     int flush_pending(vulkend_stats_t *stats);
     int flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *stats);
@@ -1375,6 +1377,7 @@ private:
                               vulkend_stats_t *stats,
                               vulkend_fault_cb_t fault_cb,
                               void *fault_user);
+    const char *last_gfx_reject_reason_ = nullptr;
     bool try_import_host_buffer(void *host_ptr, size_t size,
                                 VkBuffer *out_buf, VkDeviceMemory *out_mem,
                                 VkDeviceSize *out_offset,

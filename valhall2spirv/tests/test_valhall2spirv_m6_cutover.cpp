@@ -525,6 +525,7 @@ void test_disk_shader_cache_and_invalidation() {
     const std::string path = "test_m6_shadercache.bin";
     (void)std::remove(path.c_str());
     setenv("VALHALL2SPIRV_CACHE_PATH", path.c_str(), 1);
+    setenv("VALHALL2SPIRV_CACHE_ENABLE", "1", 1);
     unsetenv("VALHALL2SPIRV_CACHE_DISABLE");
     vh_shader_cache_reset_memory();
 
@@ -581,6 +582,7 @@ void test_disk_shader_cache_and_invalidation() {
     ops.free_spirv(&ctx, &out3);
 
     unsetenv("VALHALL2SPIRV_CACHE_PATH");
+    unsetenv("VALHALL2SPIRV_CACHE_ENABLE");
     vh_shader_cache_reset_memory();
     (void)std::remove(path.c_str());
     std::printf("[PASS] spec_sha256-keyed shadercache.bin disk hit/reload/invalidation verified\n");

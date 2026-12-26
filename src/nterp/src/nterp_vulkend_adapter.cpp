@@ -883,7 +883,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         } else {
                             tbl = static_cast<uint32_t>((insn.raw >> 8) & 0xFu);
                             if ((tbl & 12u) == 12u) tbl |= 60u;
-                            idx = static_cast<uint32_t>((insn.raw >> 12) & 0xFu);
+                            idx = static_cast<uint32_t>((insn.raw >> 12) & 0xFFu);
                         }
                         uint64_t base_va = 0;
                         uint32_t stride = 1u;

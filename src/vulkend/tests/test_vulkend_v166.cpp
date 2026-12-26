@@ -579,10 +579,49 @@ struct VulkendV166TestAccess {
         CHECK(d24 >= 0x7FFFF0u && d24 <= 0x800010u);
         CHECK(s8 == 0x5Au);
 
+        /* v169 Cluster E3: Stencil-only S8_UINT (Mali 93) clear_only readback + reject_reason check. */
+        const uint64_t kStencilVa = kColorVa + 0x30000u;
+        std::memset(slab.base + 0x30000u, 0x00, kW * kH);
+        vulkend_graphics_pass_t sp{};
+        sp.as_nr = 0u;
+        sp.width = kW;
+        sp.height = kH;
+        sp.rt_count = 0u;
+        sp.clear_only = true;
+        sp.ds.enabled = true;
+        sp.ds.guest_va = kStencilVa;
+        sp.ds.mali_format = 93u; /* S8_UINT */
+        sp.ds.block_format = VULKEND_BLOCK_LINEAR;
+        sp.ds.row_stride = kW;
+        sp.ds.depth_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        sp.ds.depth_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        sp.ds.stencil_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        sp.ds.stencil_store_op = VK_ATTACHMENT_STORE_OP_STORE;
+        sp.ds.clear_stencil = 0xA5u;
+        {
+            std::lock_guard<std::mutex> lk(rt.exec_mu_);
+            CHECK(rt.exec_graphics_locked(&sp, false, &stats, nullptr, nullptr));
+            CHECK(rt.last_gfx_reject_reason() == nullptr);
+        }
+        CHECK(slab.base[0x30000u] == 0xA5u);
+        CHECK(slab.base[0x30000u + kW * kH - 1u] == 0xA5u);
+
+        /* Verify structured reject_reason is populated when exec_graphics_locked rejects a pass. */
+        vulkend_graphics_pass_t bad_pass{};
+        bad_pass.width = 0u;
+        bad_pass.height = 0u;
+        bad_pass.clear_only = true;
+        {
+            std::lock_guard<std::mutex> lk(rt.exec_mu_);
+            CHECK(!rt.exec_graphics_locked(&bad_pass, false, &stats, nullptr, nullptr));
+            CHECK(rt.last_gfx_reject_reason() != nullptr);
+            CHECK(std::strcmp(rt.last_gfx_reject_reason(), "invalid_pass_dims_or_attachments") == 0);
+        }
+
         rt.destroy();
         rt_ptr.reset();
         vulkend_mem_destroy(mem);
-        std::printf("PASS: test_vulkend_v166 clear_only U-interleaved color + resident coherence + D32F + D24S8 clear\n");
+        std::printf("PASS: test_vulkend_v166 clear_only U-interleaved color + resident coherence + D32F + D24S8 + S8 + reject_reason\n");
     }
 
     static void run_fau_prefix_overlap_staging_test() {

@@ -91,14 +91,14 @@ uint64_t resolve_srt_buffer_va(const vulkend_dispatch_ctx_t *dispatch,
          * Table 62 (0x3E) is a 1-level direct RTD lookup; tables 0..59 are 2-level. */
         uint64_t rtd = 0;
         uint32_t rtd_idx = (table_idx == 62u) ? entry_idx : table_idx;
-        uint64_t rtd_va = (dispatch->srt_va & ~0x3FULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
+        uint64_t rtd_va = (dispatch->srt_va & ~0xFULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
         vulkend_mem_status_t st = vulkend_mem_read(dispatch->mem, dispatch->as_nr, rtd_va, &rtd, 8u, VULKEND_ACCESS_READ);
         if (!st.ok || rtd == 0) {
             if (entry_idx < dispatch->ssbo_count) res = dispatch->ssbo_vas[entry_idx];
         } else if (table_idx == 62u) {
-            res = rtd & 0x0000FFFFFFFFFFFFULL;
+            res = rtd & 0x00FFFFFFFFFFFFFFULL;
         } else {
-            uint64_t table_va = rtd & 0x0000FFFFFFFFFFFFULL;
+            uint64_t table_va = rtd & 0x00FFFFFFFFFFFFFFULL;
             uint32_t desc[5] = {};
             uint64_t entry_va = table_va + static_cast<uint64_t>(entry_idx) * 32ULL;
             st = vulkend_mem_read(dispatch->mem, dispatch->as_nr, entry_va, desc, sizeof(desc), VULKEND_ACCESS_READ);
@@ -106,7 +106,7 @@ uint64_t resolve_srt_buffer_va(const vulkend_dispatch_ctx_t *dispatch,
                 res = (static_cast<uint64_t>(desc[3]) << 32) | static_cast<uint64_t>(desc[2]);
                 uint32_t desc_type = desc[0] & 0xFu;
                 uint32_t buf_type = (desc[0] >> 4) & 0xFu;
-                if (desc_type == 9u && buf_type == 3u && desc[4] != 0u) {
+                if ((desc_type == 8u || desc_type == 9u) && buf_type == 3u && desc[4] != 0u) {
                     stride = desc[4];
                 }
             }
@@ -688,11 +688,11 @@ static bool read_tex_surface_info_uncached(const vulkend_dispatch_ctx_t *dispatc
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0 || !out) return false;
     uint64_t rtd = 0;
     uint32_t rtd_idx = (tbl == 62u) ? idx : tbl;
-    uint64_t rtd_va = (dispatch->srt_va & ~0x3FULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
+    uint64_t rtd_va = (dispatch->srt_va & ~0xFULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
     if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr, rtd_va, &rtd, 8u, VULKEND_ACCESS_READ).ok || rtd == 0) {
         return false;
     }
-    uint64_t table_va = rtd & 0x0000FFFFFFFFFFFFULL;
+    uint64_t table_va = rtd & 0x00FFFFFFFFFFFFFFULL;
     uint64_t tex_va = (tbl == 62u) ? table_va : (table_va + static_cast<uint64_t>(idx) * 32ULL);
     uint32_t tex[8] = {};
     if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr, tex_va, tex, 32u, VULKEND_ACCESS_READ).ok) {
@@ -907,13 +907,13 @@ static bool read_sampler_info_uncached(const vulkend_dispatch_ctx_t *dispatch,
         idx = lo & 0x7FFu;
     }
     uint32_t rtd_idx = (tbl == 62u) ? idx : tbl;
-    uint64_t rtd_va = (dispatch->srt_va & ~0x3FULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
+    uint64_t rtd_va = (dispatch->srt_va & ~0xFULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
     uint64_t rtd_entry[2] = {};
     if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr, rtd_va,
                           rtd_entry, sizeof(rtd_entry), VULKEND_ACCESS_READ).ok) {
         return false;
     }
-    uint64_t table_va = rtd_entry[0] & 0x0000FFFFFFFFFFFFULL;
+    uint64_t table_va = rtd_entry[0] & 0x00FFFFFFFFFFFFFFULL;
     if (table_va == 0) return false;
     uint64_t smp_va = (tbl == 62u) ? table_va : (table_va + static_cast<uint64_t>(idx) * 32ULL);
     uint32_t smp[8] = {};
@@ -1581,11 +1581,11 @@ bool resolve_attr_addr(const vulkend_dispatch_ctx_t *dispatch,
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0) return false;
     uint64_t rtd = 0;
     uint32_t rtd_idx = (attr_tbl == 62u) ? attr_idx : attr_tbl;
-    uint64_t rtd_va = (dispatch->srt_va & ~0x3FULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
+    uint64_t rtd_va = (dispatch->srt_va & ~0xFULL) + static_cast<uint64_t>(rtd_idx) * 16ULL;
     if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr, rtd_va, &rtd, 8u, VULKEND_ACCESS_READ).ok || rtd == 0) {
         return false;
     }
-    uint64_t table_va = rtd & 0x0000FFFFFFFFFFFFULL;
+    uint64_t table_va = rtd & 0x00FFFFFFFFFFFFFFULL;
     uint64_t attr_va = (attr_tbl == 62u) ? table_va : (table_va + static_cast<uint64_t>(attr_idx) * 32ULL);
     uint32_t attr[8] = {};
     if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr, attr_va, attr, 32u, VULKEND_ACCESS_READ).ok) {

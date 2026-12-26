@@ -409,6 +409,10 @@ int vulkend_exec_graphics_batch(struct vulkend_device *dev,
     return ok ? 0 : -1;
 }
 
+const char *vulkend_last_gfx_reject_reason(const struct vulkend_device *dev) {
+    return dev ? dev->runtime.last_gfx_reject_reason() : "null_device";
+}
+
 bool vulkend_exec_csf_fragment_pass(struct vulkend_mem *mem, uint32_t as_nr, uint64_t fbd_va) {
     return exec_csf_fragment_clear(mem, as_nr, fbd_va);
 }

@@ -31,7 +31,7 @@ uint32_t decode_lea_buf_table(uint64_t raw) noexcept {
 }
 
 uint32_t decode_lea_buf_index(uint64_t raw) noexcept {
-    return static_cast<uint32_t>((raw >> 12) & 0xFu);
+    return static_cast<uint32_t>((raw >> 12) & 0xFFu);
 }
 
 }  // namespace

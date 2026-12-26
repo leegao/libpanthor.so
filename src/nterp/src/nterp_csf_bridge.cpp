@@ -922,15 +922,27 @@ struct LazyVulkendRouter {
         return true;
     }
 
+    const char *last_gfx_reject_reason() const noexcept {
+        return last_gfx_reject_reason_ ? last_gfx_reject_reason_ : "unknown";
+    }
+
     int exec_graphics_sync(const struct csffw_emu_state *st,
                            const nterp::PreparedVulkendGfxPass &prep) {
         std::lock_guard<std::mutex> lk(mu);
-        if (!ensure_device_locked()) return -1;
+        last_gfx_reject_reason_ = nullptr;
+        if (!ensure_device_locked()) {
+            last_gfx_reject_reason_ = "device_init_failed";
+            return -1;
+        }
         struct vulkend_device *gdev = dev;
-        if (prep.passes.empty() || !gdev) return -1;
+        if (prep.passes.empty() || !gdev) {
+            last_gfx_reject_reason_ = "empty_passes_or_null_device";
+            return -1;
+        }
         for (const auto &p : prep.passes) {
             uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
             if (key != 0 && untranslatable_gfx_hashes.count(key)) {
+                last_gfx_reject_reason_ = "cached_untranslatable_gfx";
                 return -1;
             }
         }
@@ -950,12 +962,16 @@ struct LazyVulkendRouter {
             rc = vulkend_exec_graphics_batch(gdev, prep.passes.data(),
                                              static_cast<uint32_t>(prep.passes.size()));
             if (rc != 0) {
+                const char *why = vulkend_last_gfx_reject_reason(gdev);
+                last_gfx_reject_reason_ = why ? why : "exec_graphics_batch_failed";
                 for (size_t pi = 0; pi < prep.passes.size(); ++pi) {
                     const auto &p = prep.passes[pi];
-                    std::fprintf(stderr, "[bridge_gfx_fail] batch %zu/%zu vs=0x%llx fs=0x%llx rc=%d\n",
+                    std::fprintf(stderr, "[bridge_gfx_fail] batch %zu/%zu vs=0x%llx fs=0x%llx rc=%d why=%s w=%u h=%u rts=%u ds=%d\n",
                                  pi, prep.passes.size(),
                                  (unsigned long long)p.vs_code_hash,
-                                 (unsigned long long)p.fs_code_hash, rc);
+                                 (unsigned long long)p.fs_code_hash, rc,
+                                 last_gfx_reject_reason_, p.width, p.height, p.rt_count,
+                                 p.ds.enabled ? 1 : 0);
                     uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
                     if (key != 0) {
                         if (untranslatable_gfx_hashes.size() > 4096u) untranslatable_gfx_hashes.clear();
@@ -967,9 +983,17 @@ struct LazyVulkendRouter {
             const auto &p = prep.passes[0];
             rc = vulkend_exec_graphics(gdev, &p);
             if (rc != 0) {
-                std::fprintf(stderr, "[bridge_gfx_fail] single vs=0x%llx fs=0x%llx rc=%d\n",
+                const char *why = vulkend_last_gfx_reject_reason(gdev);
+                last_gfx_reject_reason_ = why ? why : "exec_graphics_failed";
+                std::fprintf(stderr, "[bridge_gfx_fail] single vs=0x%llx fs=0x%llx rc=%d why=%s clear_only=%d w=%u h=%u rts=%u ds=%d rt0_fmt=%u rt0_blk=%u ds_fmt=%u ds_blk=%u\n",
                              (unsigned long long)p.vs_code_hash,
-                             (unsigned long long)p.fs_code_hash, rc);
+                             (unsigned long long)p.fs_code_hash, rc,
+                             last_gfx_reject_reason_, p.clear_only ? 1 : 0,
+                             p.width, p.height, p.rt_count, p.ds.enabled ? 1 : 0,
+                             p.rt_count ? p.rts[0].mali_format : 0u,
+                             p.rt_count ? static_cast<unsigned>(p.rts[0].block_format) : 0u,
+                             p.ds.enabled ? p.ds.mali_format : 0u,
+                             p.ds.enabled ? static_cast<unsigned>(p.ds.block_format) : 0u);
                 uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
                 if (key != 0) {
                     if (untranslatable_gfx_hashes.size() > 4096u) untranslatable_gfx_hashes.clear();
@@ -994,9 +1018,14 @@ struct LazyVulkendRouter {
         return rc;
     }
 
+    const char *last_gfx_reject_reason_ = nullptr;
+
     int try_run_graphics(const struct csffw_emu_state *st,
                          nterp::PreparedVulkendGfxPass &prep) {
-        if (prep.passes.empty()) return -1;
+        if (prep.passes.empty()) {
+            last_gfx_reject_reason_ = "empty_passes";
+            return -1;
+        }
         if (dev_ready_.load(std::memory_order_acquire) && is_vulkend_async_submit_thread_env()) {
             bool all_verified = true;
             {
@@ -1465,9 +1494,10 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                         g_graphics_fallbacks.fetch_add(1u, std::memory_order_relaxed);
                         if (!is_allow_nterp_fallback_enabled()) {
                             std::fprintf(stderr,
-                                         "[nterp_csf_bridge] VULKEND_GFX_FAIL_EARLY fbd=0x%llx draws=%zu prepared=%d rc=%d (set PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1 to opt into nterp fallback)\n",
+                                         "[nterp_csf_bridge] VULKEND_GFX_FAIL_EARLY fbd=0x%llx draws=%zu prepared=%d rc=%d why=%s (set PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1 to opt into nterp fallback)\n",
                                          static_cast<unsigned long long>(fbd_va),
-                                         prep.passes.size(), prepared ? 1 : 0, vk_rc);
+                                         prep.passes.size(), prepared ? 1 : 0, vk_rc,
+                                         prepared ? g_vulkend_router.last_gfx_reject_reason() : "prepare_failed");
                             if (prep_tiler_va != 0u && prep_consume_tiler) {
                                 nterp::nterp_csf_gfx_consume_tiler_queue(prep_tiler_va);
                             }
@@ -1494,8 +1524,9 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                             }
                             g_graphics_fallbacks.fetch_add(1u, std::memory_order_relaxed);
                             std::fprintf(stderr,
-                                         "[nterp_csf_bridge] VULKEND_GFX_FAIL_EARLY fbd=0x%llx draws=0 clear_only=1 rc=%d (set PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1 to opt into nterp fallback)\n",
-                                         static_cast<unsigned long long>(fbd_va), crc);
+                                         "[nterp_csf_bridge] VULKEND_GFX_FAIL_EARLY fbd=0x%llx draws=0 clear_only=1 rc=%d why=%s (set PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1 to opt into nterp fallback)\n",
+                                         static_cast<unsigned long long>(fbd_va), crc,
+                                         g_vulkend_router.last_gfx_reject_reason());
                             (void)gfx_mem;
                             return -1;
                         }

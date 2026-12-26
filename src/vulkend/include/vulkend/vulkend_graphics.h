@@ -305,6 +305,13 @@ int vulkend_exec_graphics_batch(struct vulkend_device *dev,
                                 const vulkend_graphics_pass_t *passes,
                                 uint32_t pass_count);
 
+/**
+ * Returns a static diagnostic string describing why the most recent
+ * `vulkend_exec_graphics` / `vulkend_exec_graphics_batch` call failed on `dev`,
+ * or NULL if the most recent call succeeded.
+ */
+const char *vulkend_last_gfx_reject_reason(const struct vulkend_device *dev);
+
 #ifdef __cplusplus
 }
 #endif
