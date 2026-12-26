@@ -15,7 +15,7 @@ on:
       gfxreconstruct_ref:
         description: 'LunarG/gfxreconstruct git tag, branch, or commit'
         required: false
-        default: 'v1.0.5'
+        default: 'v1.0.4'
         type: string
       build_type:
         description: 'CMake build type'
@@ -58,7 +58,7 @@ jobs:
       - name: Clone LunarG/gfxreconstruct
         shell: bash
         env:
-          GFXRECON_REF: ${{ inputs.gfxreconstruct_ref || 'v1.0.5' }}
+          GFXRECON_REF: ${{ inputs.gfxreconstruct_ref || 'v1.0.4' }}
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$GFXRECON_REF" \
@@ -84,7 +84,7 @@ jobs:
       - name: Package portable Bookworm bundle
         shell: bash
         env:
-          GFXRECON_REF: ${{ inputs.gfxreconstruct_ref || 'v1.0.5' }}
+          GFXRECON_REF: ${{ inputs.gfxreconstruct_ref || 'v1.0.4' }}
           SPLIT_CHUNK_MB: ${{ inputs.split_chunk_mb || '0' }}
         run: |
           set -euo pipefail
