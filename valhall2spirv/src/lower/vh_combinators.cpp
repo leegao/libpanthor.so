@@ -1673,7 +1673,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             const uint32_t sp = static_cast<uint32_t>((insn.raw >> 48) & 3u);
             if (sp == 2u) {
                 // FMUL_RSCALE.left: 0 * Inf or Inf * 0 returns src0 (fa).
-                const SpvId tb = ctx.t_bool();
+                const SpvTypeId tb = ctx.t_bool();
                 const SpvId am = m.emit_bitwise_and(t32, fa_u, m.const_u32(0x7FFFFFFFu));
                 const SpvId bm = m.emit_bitwise_and(t32, fb_u, m.const_u32(0x7FFFFFFFu));
                 const SpvId z_inf = m.emit_logical_or(
@@ -1701,7 +1701,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             const uint32_t sp = static_cast<uint32_t>((insn.raw >> 48) & 3u);
             if (sp == 1u || sp == 3u) {
                 // FMA_RSCALE.n: 0 * anything (including Inf/NaN) -> +/-0.0 + fc.
-                const SpvId tb = ctx.t_bool();
+                const SpvTypeId tb = ctx.t_bool();
                 const SpvId am = m.emit_bitwise_and(t32, fa_u, m.const_u32(0x7FFFFFFFu));
                 const SpvId bm = m.emit_bitwise_and(t32, fb_u, m.const_u32(0x7FFFFFFFu));
                 const SpvId any_z = m.emit_logical_or(tb, m.emit_i_equal(tb, am, m.const_u32(0u)),
@@ -1736,7 +1736,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
                 // Valhall FRSQ_APPROX.f32 computes 1.0 / sqrt(FREXPM.sqrt(x)) (mantissa-only
                 // reciprocal square root paired with FREXPM.sqrt + FREXPE.sqrt + FMUL/FMA_RSCALE).
                 const SpvId x = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
-                const SpvId tb = ctx.t_bool();
+                const SpvTypeId tb = ctx.t_bool();
                 const SpvId sgn = m.emit_bitwise_and(t32, x, m.const_u32(0x80000000u));
                 const SpvId mag = m.emit_bitwise_and(t32, x, m.const_u32(0x7FFFFFFFu));
                 const SpvId is_zero = m.emit_i_equal(tb, mag, m.const_u32(0u));
@@ -1747,11 +1747,14 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
                 const SpvId is_sub = m.emit_logical_and(tb, m.emit_i_equal(tb, exp_u, m.const_u32(0u)),
                                                         m.emit_logical_not(tb, is_zero));
                 const SpvId f_x = m.emit_bitcast(tf32, mag);
-                const SpvTypeId t_frexp = m.type_struct({tf32, t32});
+                const SpvTypeId frexp_members[2] = {tf32, t32};
+                const SpvTypeId t_frexp = m.type_struct(frexp_members);
                 const SpvId fx_args[1] = {f_x};
                 const SpvId fr = m.emit_glsl_ext(t_frexp, spv::GLSLstd450::FrexpStruct, fx_args);
-                const SpvId fr_m_u = m.emit_bitcast(t32, m.emit_composite_extract(tf32, fr, 0u));
-                const SpvId fr_e_u = m.emit_composite_extract(t32, fr, 1u);
+                const uint32_t idx0[1] = {0u};
+                const uint32_t idx1[1] = {1u};
+                const SpvId fr_m_u = m.emit_bitcast(t32, m.emit_composite_extract(tf32, fr, idx0));
+                const SpvId fr_e_u = m.emit_composite_extract(t32, fr, idx1);
                 const SpvId sub_mant = m.emit_bitwise_and(t32, mag, m.const_u32(0x007FFFFFu));
                 const SpvId msb_in = m.emit_select(t32, is_sub, sub_mant, m.const_u32(1u));
                 const SpvId msb_args[1] = {msb_in};
