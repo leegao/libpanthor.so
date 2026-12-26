@@ -82,6 +82,64 @@ LD_LIBRARY_PATH="$GFX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 
 > **Capture ICD note:** `gfxrecon-replay` v1.0.4 can segfault with `--remove-unsupported` when replaying RADV captures on Lavapipe (fixed upstream; `.github/workflows/build_gfxreconstruct_bookworm.yml` tracks `vulkan-sdk-1.4.370.0`). Until the `predownloaded-bundle` tarball is updated, prefer capturing on `lvp_icd.json`.
 
+### Capturing a 10-Frame Mid-Game / Main Menu Sequence
+
+To skip splash screens and loading transitions and capture a 10-frame sequence inside a game's Main Menu, prefer deterministic `GFXRECON_CAPTURE_FRAMES=<start>-<end>` (avoids X11 window focus / recreated-`WID` hotkey issues under Wine/Unity):
+
+1. **Always set `GFXRECON_CAPTURE_FILE_TIMESTAMP=true`** for Wine/DXVK so `explorer.exe` does not overwrite the game's `.gfxr` file.
+2. For Unity games, pass `-screen-fullscreen 0 -screen-width 1280 -screen-height 720` for a consistent windowed resolution.
+3. Wait until `Finished recording graphics API capture` appears in the log, then terminate Wine cleanly and pick the largest `.gfxr` in `$CAP_DIR`.
+4. Verify the captured frame range by replaying on vanilla Lavapipe (`lvp_icd.json`) and inspecting `*_frame_1.png` and `*_frame_10.png`. If it lands on a loading spinner or mid-fade, bump `GFXRECON_CAPTURE_FRAMES` forward (e.g. `300-309` → `1000-1009`).
+
+> **Xwayland / Lavapipe stability note:** Some games (such as *Spiritfall*) can trigger an `Xwayland` `SIGABRT` ~12s into a run under `lvp_icd.json`. If that happens, capture on `radeon_icd.json` with `DXVK_FRAME_RATE=60` (for deterministic frame pacing) and verify cross-ICD replay on `lvp_icd.json` using GFXReconstruct `v1.0.5+` (`third_party/prebuilts/gfxreconstruct`).
+
+Example (*Spiritfall* Main Menu, frames `1000-1009`):
+
+```bash
+pkill -9 -x Spiritfall.exe 2>/dev/null || true
+pkill -9 -x UnityCrashHandler64.exe 2>/dev/null || true
+GFX_DIR="$PWD/third_party/prebuilts/gfxreconstruct"
+CAP_DIR="$(mktemp -d /tmp/spiritfall_gfxr_mainmenu.XXXXXX)"
+
+timeout 120 env \
+  WINEDLLOVERRIDES='d3d11,d3d10core,d3d10,d3d10_1,d3d9,dxgi=n,b' \
+  VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
+  VK_LOADER_LAYERS_DISABLE='~implicit~' \
+  VK_ADD_LAYER_PATH="$GFX_DIR/share/vulkan/explicit_layer.d" \
+  LD_LIBRARY_PATH="$GFX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  VK_INSTANCE_LAYERS=VK_LAYER_LUNARG_gfxreconstruct \
+  GFXRECON_CAPTURE_FILE="$CAP_DIR/spiritfall_mainmenu.gfxr" \
+  GFXRECON_CAPTURE_FILE_TIMESTAMP=true \
+  GFXRECON_CAPTURE_COMPRESSION_TYPE=LZ4 \
+  GFXRECON_CAPTURE_FRAMES=1000-1009 \
+  GFXRECON_LOG_LEVEL=info \
+  DXVK_FRAME_RATE=60 \
+  DXVK_LOG_LEVEL=none \
+  wine ~/Games/Spiritfall/Spiritfall.exe -screen-fullscreen 0 -screen-width 1280 -screen-height 720 \
+  >"$CAP_DIR/capture.log" 2>&1 &
+WINE_PID=$!
+
+for i in $(seq 1 110); do
+  grep -q "Finished recording graphics API capture" "$CAP_DIR/capture.log" 2>/dev/null && break
+  kill -0 "$WINE_PID" 2>/dev/null || break
+  sleep 1
+done
+
+kill -9 "$WINE_PID" 2>/dev/null || true
+pkill -9 -x Spiritfall.exe 2>/dev/null || true
+pkill -9 -x UnityCrashHandler64.exe 2>/dev/null || true
+ls -lhS "$CAP_DIR"/*.gfxr
+```
+
+For manual interactive captures where you want to press a key once you visually reach a scene, replace `GFXRECON_CAPTURE_FRAMES=...` with:
+
+```bash
+GFXRECON_CAPTURE_TRIGGER=F12 \
+GFXRECON_CAPTURE_TRIGGER_FRAMES=10
+```
+
+> **Note on repository size:** Full-game captures can be large (e.g. `spiritfall_mainmenu_radv_frames1000-1009.gfxr` is ~46 MB compressed with LZ4); keep them local or host externally rather than committing large binaries directly to git history unless intended.
+
 ---
 
 ## 3. Local Replay & Parity Verification
