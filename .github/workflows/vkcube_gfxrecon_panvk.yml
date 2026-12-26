@@ -1,0 +1,158 @@
+name: vkcube GFXReconstruct replay (PanVK -> panthor_emu + Lavapipe vulkend)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      trace_url:
+        description: 'URL to the .gfxr capture archive to replay'
+        required: false
+        default: 'https://github.com/leegao/libpanthor.so/releases/download/gfxreconstruct-samples/vkcube_radv_frames1-5.gfxr'
+        type: string
+      screenshot_frames:
+        description: 'Frame range to screenshot during replay (e.g. 1-5)'
+        required: false
+        default: '1-5'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  vkcube-gfxrecon-panvk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build, Lavapipe, and GFXReconstruct runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build python3 mesa-vulkan-drivers \
+            libvulkan-dev vulkan-tools \
+            liblz4-1 libzstd1 zlib1g \
+            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0 \
+            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1 \
+            libwayland-client0 libx11-xcb1 libxkbcommon0 libxrandr2
+
+      - name: Detect Lavapipe host ICD library
+        run: |
+          if [ -f /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so ]; then
+            echo "VULKEND_HOST_ICD=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so" >> "$GITHUB_ENV"
+          else
+            LVP_SO="$(dpkg -L mesa-vulkan-drivers | grep -E '/libvulkan_lvp\.so$' | head -n 1 || true)"
+            if [ -z "$LVP_SO" ] || [ ! -f "$LVP_SO" ]; then
+              echo "ERROR: libvulkan_lvp.so not found in mesa-vulkan-drivers" >&2
+              exit 1
+            fi
+            echo "VULKEND_HOST_ICD=$LVP_SO" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download predownloaded archives and vkcube .gfxr trace
+        env:
+          TRACE_URL: ${{ inputs.trace_url || 'https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcube_radv_frames1-5.gfxr' }}
+        run: |
+          mkdir -p predownloaded traces
+          download() {
+            local url="$1" out="$2"
+            for i in 1 2 3; do
+              if curl -L -f --retry 3 --connect-timeout 30 -o "$out" "$url"; then
+                if [ -s "$out" ]; then
+                  echo "Downloaded $out"
+                  return 0
+                fi
+              fi
+              echo "Attempt $i failed for $url, retrying..."
+              sleep 5
+            done
+            echo "ERROR: failed to download $url" >&2
+            exit 1
+          }
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
+          download "$TRACE_URL" traces/vkcube.gfxr
+
+      - name: Provision PanVK, GFXReconstruct, and upstream kernel sources
+        run: |
+          python3 tools/setup_prebuilts.py --only upstream --strict
+          python3 tools/setup_prebuilts.py --only vulkan_panfrost --strict
+          python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
+
+      - name: Verify prebuilts and upstream kernel sources
+        run: |
+          for f in \
+            third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json \
+            third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so \
+            third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay \
+            third_party/prebuilts/gfxreconstruct/bin/gfxrecon-info \
+            third_party/prebuilts/gfxreconstruct/lib/libVkLayer_gfxreconstruct.so \
+            panthor_ko/upstream/lib/rbtree.c \
+            panthor_ko/upstream/lib/xarray.c \
+            mali_kbase_ko/AX504X08X-r54p3/upstream/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: required file missing after setup_prebuilts.py: $f" >&2
+              exit 1
+            fi
+          done
+          for bin in \
+            third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so \
+            third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay \
+            third_party/prebuilts/gfxreconstruct/lib/libVkLayer_gfxreconstruct.so; do
+            if ldd "$bin" | grep -q "not found"; then
+              echo "ERROR: missing shared library dependencies for $bin:" >&2
+              ldd "$bin" >&2
+              exit 1
+            fi
+          done
+          third_party/prebuilts/gfxreconstruct/bin/gfxrecon-info traces/vkcube.gfxr
+
+      - name: Configure and build panthor_emu
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPANTHOR_BUILD_KERNEL_EMUS=ON
+          cmake --build build -j"$(nproc)" --target panthor_emu
+          if [ ! -f build/libpanthor_emu.so ]; then
+            echo "ERROR: expected build output missing: build/libpanthor_emu.so" >&2
+            exit 1
+          fi
+
+      - name: Replay vkcube .gfxr on PanVK -> panthor_emu (vulkend Lavapipe + valhall2spirv)
+        env:
+          SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || '1-5' }}
+        run: |
+          mkdir -p "$PWD/gfxrecon_screenshots"
+          LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          VK_LOADER_LAYERS_DISABLE='~implicit~' \
+          PANTHOR_EXEC_BACKEND=valhall2spirv \
+          PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0 \
+          VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
+          PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
+          VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
+          PANTHOR_EMU_FW_DIR="$PWD/firmware" \
+          LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
+          timeout 120 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+            --swapchain offscreen \
+            --screenshots "$SCREENSHOT_FRAMES" \
+            --screenshot-dir "$PWD/gfxrecon_screenshots" \
+            --screenshot-format png \
+            --screenshot-prefix vkcube_panvk \
+            "$PWD/traces/vkcube.gfxr"
+          ls -lh "$PWD/gfxrecon_screenshots"
+
+      - name: Upload replayed screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vkcube-gfxrecon-panvk-screenshots
+          path: gfxrecon_screenshots/*.png
+          if-no-files-found: warn
+          retention-days: 14

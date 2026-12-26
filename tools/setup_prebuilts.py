@@ -11,6 +11,8 @@ Targets (relative to repo root):
   - third_party/prebuilts/spirv-tools/
       from predownloaded/spirv-tools-linux-x86_64.tar.xz
       (binaries installed flat into spirv-tools/, matching the tarball layout)
+  - third_party/prebuilts/gfxreconstruct/
+      from predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
   - panthor_ko/upstream/
       manifest-driven from panthor_ko/upstream_files.txt + predownloaded/panthor_ko_src.zip
   - mali_kbase_ko/AX504X08X-r54p3/upstream/
@@ -296,6 +298,43 @@ def setup_spirv_tools(
     return True
 
 
+def setup_gfxreconstruct(
+    repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
+) -> bool:
+    candidates = [
+        predownloaded / "gfxreconstruct-bookworm-amd64.tar.xz",
+        predownloaded / "gfxreconstruct.tar.xz",
+    ]
+    archive = next((p for p in candidates if p.is_file()), None)
+    if not archive:
+        print(f"[skip] gfxreconstruct: archive not found in {predownloaded}")
+        return False
+
+    dst = prebuilts / "gfxreconstruct"
+    with tempfile.TemporaryDirectory(prefix="setup_gfxrecon_") as tmp:
+        staging = Path(tmp)
+        extract_tar_xz(archive, staging)
+        payload = find_payload_root(
+            staging,
+            [
+                "bin/gfxrecon-replay",
+                "lib/libVkLayer_gfxreconstruct.so",
+                "share/vulkan/explicit_layer.d/VkLayer_gfxreconstruct.json",
+            ],
+        )
+        install_dir(payload, dst, clean=clean)
+    bin_dir = dst / "bin"
+    if bin_dir.is_dir():
+        for tool in bin_dir.iterdir():
+            if tool.is_file() and not tool.is_symlink():
+                tool.chmod(tool.stat().st_mode | 0o111)
+    env_sh = dst / "env.sh"
+    if env_sh.is_file():
+        env_sh.chmod(env_sh.stat().st_mode | 0o111)
+    print(f"[ok]   gfxreconstruct -> {dst} (from {archive.name})")
+    return True
+
+
 def setup_panthor_upstream(
     repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
 ) -> bool:
@@ -381,6 +420,7 @@ def main() -> int:
             "vkcts",
             "spirv_tools",
             "spirv-tools",
+            "gfxreconstruct",
         ],
         default="all",
         help="Extract only a specific bundle or group (default: all).",
@@ -402,6 +442,7 @@ def main() -> int:
         "vulkan_panfrost": setup_vulkan_panfrost,
         "vkcts": setup_vkcts,
         "spirv_tools": setup_spirv_tools,
+        "gfxreconstruct": setup_gfxreconstruct,
         "panthor_upstream": setup_panthor_upstream,
         "kbase_upstream": setup_kbase_upstream,
     }

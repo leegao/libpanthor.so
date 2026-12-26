@@ -96,3 +96,4 @@ vkmark_*.txt
 log.txt
 LocalPrefs/
 Prefs/
+third_party/prebuilts/gfxreconstruct/

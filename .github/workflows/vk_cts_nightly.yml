@@ -105,6 +105,7 @@ jobs:
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/spirv-tools-linux-x86_64.tar.xz predownloaded/spirv-tools-linux-x86_64.tar.xz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcts-bookworm-vulkan_headless-Release.zip predownloaded/vkcts-bookworm-vulkan_headless-Release.zip
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
 
       - name: Provision prebuilt archives and upstream kernel sources
         run: |
