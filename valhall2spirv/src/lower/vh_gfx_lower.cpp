@@ -751,7 +751,11 @@ void VhGfxLower::emit_vertex_vary_flush() {
         if (!var_out_vars_[loc].valid()) continue;
         const uint32_t base_w = (loc < 16u) ? (loc * 4u) : ((loc - 16u) * 4u + 2u);
         SpvId w[4] = {mod_.const_u32(0u), mod_.const_u32(0u), mod_.const_u32(0u), mod_.const_u32(0x3F800000u)};
-        const uint32_t cnt = (loc < 16u) ? 4u : 2u;
+        // Half-slot varyings (loc >= 16, starting at byte_off = 8, 24, ...) can carry
+        // vec3/vec4 values that cross a 16-byte boundary (e.g., DDK vkcube STORE.i96
+        // imm_off=8 -> words 2, 3, 4). Always load up to 4 words clamped to the 64-word
+        // varying shadow array so components past byte_off + 8 are never zero-truncated.
+        const uint32_t cnt = 4u;
         for (uint32_t c = 0u; c < cnt; ++c) {
             if (base_w + c < 64u && vary_priv_words_[base_w + c].valid()) {
                 w[c] = mod_.emit_load(t_u32, vary_priv_words_[base_w + c]);

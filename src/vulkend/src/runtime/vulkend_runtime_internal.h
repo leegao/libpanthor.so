@@ -1162,6 +1162,23 @@ class VulkanRuntime {
 public:
     ~VulkanRuntime() { destroy(); }
     bool init(const vulkend_config_t *cfg, struct vulkend_mem *mem);
+
+    bool stage_afbc_texture_plane(uint32_t as_nr, uint64_t p_va, uint64_t p_surfaces_va,
+                                  uint64_t p_bytes, uint32_t p_w, uint32_t p_h,
+                                  uint32_t p_row_stride, uint32_t p_bpp,
+                                  uint32_t p_arr, uint32_t p_levels,
+                                  uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr,
+                                  vulkend_stats_t *stats) {
+        std::lock_guard<std::mutex> lk(exec_mu_);
+        return stage_afbc_texture_plane_locked(as_nr, p_va, p_surfaces_va, p_bytes,
+                                               p_w, p_h, p_row_stride, p_bpp,
+                                               p_arr, p_levels, p_sb_size, p_ytr,
+                                               p_tiled_hdr, stats);
+    }
+    uint64_t afbc_decoded_cache_hits() const { return afbc_decoded_cache_hits_; }
+    uint64_t afbc_decoded_cache_misses() const { return afbc_decoded_cache_misses_; }
+    const void *arena_slab_mapped() const { return arena_.slab_mapped; }
+    uint64_t arena_slab_bda() const { return static_cast<uint64_t>(arena_.slab_bda); }
     void destroy();
 
     bool arena_alloc(size_t size, size_t align, ArenaAllocation *out_alloc, vulkend_stats_t *stats);
@@ -1414,6 +1431,17 @@ private:
     bool stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va, size_t size_bytes,
                             std::vector<BatchedSsbo> *out_writebacks,
                             vulkend_stats_t *stats);
+    /**
+     * Decodes a single- or multi-layer AFBC texture plane into linear staging arena
+     * memory (with content-hashed decoded-layer caching) and registers a read-only BDA
+     * mapping at `p_va`. Shared by both compute and graphics fragment texture staging.
+     */
+    bool stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_va, uint64_t p_surfaces_va,
+                                         uint64_t p_bytes, uint32_t p_w, uint32_t p_h,
+                                         uint32_t p_row_stride, uint32_t p_bpp,
+                                         uint32_t p_arr, uint32_t p_levels,
+                                         uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr,
+                                         vulkend_stats_t *stats);
     bool fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t *slots,
                               uint32_t *fault_fb_words, vulkend_stats_t *stats,
                               uint32_t *out_overflow);
@@ -1550,6 +1578,33 @@ private:
     VkPipeline tile_retile_pipe_ = VK_NULL_HANDLE;
     VkPipeline afbc_decode_pipe_ = VK_NULL_HANDLE;
     VkPipeline afbc_encode_pipe_ = VK_NULL_HANDLE;
+
+    struct AfbcDecodedLayerKey {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t row_stride = 0;
+        uint32_t bpp = 0;
+        uint8_t sb_size = 0;
+        bool ytr = false;
+        bool tiled_hdr = false;
+        size_t raw_size = 0;
+        uint64_t raw_hash = 0;
+        bool operator==(const AfbcDecodedLayerKey &o) const {
+            return width == o.width && height == o.height && row_stride == o.row_stride &&
+                   bpp == o.bpp && sb_size == o.sb_size && ytr == o.ytr &&
+                   tiled_hdr == o.tiled_hdr && raw_size == o.raw_size && raw_hash == o.raw_hash;
+        }
+    };
+    struct AfbcDecodedLayerEntry {
+        AfbcDecodedLayerKey key{};
+        std::vector<uint8_t> linear_pixels;
+    };
+    static constexpr size_t kMaxAfbcDecodedCacheEntries = 256u;
+    static constexpr size_t kMaxAfbcDecodedCacheBytes = 64ULL << 20;
+    std::vector<AfbcDecodedLayerEntry> afbc_decoded_cache_;
+    size_t afbc_decoded_cache_bytes_ = 0u;
+    uint64_t afbc_decoded_cache_hits_ = 0u;
+    uint64_t afbc_decoded_cache_misses_ = 0u;
     VkImage dummy_tex_image_ = VK_NULL_HANDLE;
     VkDeviceMemory dummy_tex_mem_ = VK_NULL_HANDLE;
     VkImageView dummy_tex_view_ = VK_NULL_HANDLE;

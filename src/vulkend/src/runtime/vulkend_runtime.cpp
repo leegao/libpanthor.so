@@ -7088,6 +7088,10 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         dctx.fau_word_count = job.fau.word_count;
         dctx.wls_size_bytes = job.tsd.wls_size_bytes;
         dctx.tls_size_bytes = job.tsd.tls_size_bytes;
+        dctx.srt_va = job.srdt_va;
+        dctx.srt_count = (job.srdt_va != 0ULL && job.srt_tables.empty())
+                             ? 1u
+                             : static_cast<uint32_t>(job.srt_tables.size());
         dctx.mem = mem_;
         for (const auto &tbl : job.srt_tables) {
             for (const auto &buf : tbl.buffers) {
@@ -7114,6 +7118,12 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     const bool do_lockstep = (cfg_.mode == VULKEND_MODE_LOCKSTEP_DIFF);
     vulkend_dispatch_ctx_t lockstep_ctx{};
     std::vector<std::vector<uint8_t>> lockstep_initial;
+    struct LockstepBdaRange {
+        uint64_t guest_va = 0;
+        size_t size_bytes = 0;
+        std::vector<uint8_t> initial;
+    };
+    std::vector<LockstepBdaRange> lockstep_bda_ranges;
     if (do_lockstep) {
         if (!flush_batch_locked(stats)) return false;
         lockstep_ctx = build_dispatch_ctx();
@@ -7560,91 +7570,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                        bool p_is_afbc, uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr) -> bool {
         if (p_va == 0 || p_bytes == 0) return true;
         if (p_is_afbc) {
-            const uint32_t afbc_layers = std::max(1u, p_arr);
-            const uint32_t stride_levels = std::max(1u, p_levels);
-            const size_t layer_bytes = static_cast<size_t>(p_h) * p_row_stride;
-            ArenaAllocation talloc{};
-            if (!arena_alloc(static_cast<size_t>(p_bytes), 64u, &talloc, stats)) {
-                if (env_.exec_debug > 0)
-                    std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_ARENA_FAIL sz=%llu\n",
-                                 (unsigned long long)p_bytes);
-                return false;
-            }
-            for (uint32_t layer = 0u; layer < afbc_layers; ++layer) {
-                uint64_t l_va = p_va;
-                vulkend_afbc_desc_t ad{};
-                ad.width = p_w;
-                ad.height = p_h;
-                ad.bpp = p_bpp;
-                ad.sb_size = static_cast<vulkend_afbc_sb_size_t>(p_sb_size);
-                ad.ytr = p_ytr;
-                ad.tiled_headers = p_tiled_hdr;
-                if (layer > 0u && p_surfaces_va != 0u) {
-                    uint32_t lp[8] = {};
-                    if (!vulkend_mem_read(mem_, job.as_nr,
-                                          p_surfaces_va + static_cast<uint64_t>(layer) * stride_levels * 32ULL,
-                                          lp, 32u, VULKEND_ACCESS_READ).ok) {
-                        return false;
-                    }
-                    l_va = (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | lp[2];
-                    ad.sb_size = static_cast<vulkend_afbc_sb_size_t>((lp[0] >> 8) & 7u);
-                    ad.ytr = ((lp[0] >> 16) & 1u) != 0;
-                    ad.tiled_headers = ((lp[0] >> 19) & 1u) != 0;
-                }
-                size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
-                if (vulkend_afbc_calc_layout(&ad, &hdr_bytes, &body_off, &total_bytes) != VULKEND_FAULT_NONE ||
-                    total_bytes == 0 || total_bytes > (64ULL << 20)) {
-                    return false;
-                }
-                std::vector<uint8_t> afbc_hdr(hdr_bytes, 0u);
-                if (!vulkend_mem_read(mem_, job.as_nr, l_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
-                    if (env_.exec_debug > 0)
-                        std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_HDR_READ_FAIL va=0x%llx layer=%u hdr=%zu\n",
-                                     (unsigned long long)l_va, layer, hdr_bytes);
-                    return false;
-                }
-                size_t read_bytes = total_bytes;
-                const size_t sb_payload_bytes = 256u * static_cast<size_t>(p_bpp);
-                for (size_t hoff = 0; hoff + 4u <= hdr_bytes; hoff += 16u) {
-                    uint32_t poff = 0;
-                    std::memcpy(&poff, afbc_hdr.data() + hoff, 4u);
-                    if (poff != 0u && poff != 0xFFFFFFFFu) {
-                        size_t end_off = static_cast<size_t>(poff) + sb_payload_bytes;
-                        if (end_off > read_bytes && end_off <= (64ULL << 20)) {
-                            read_bytes = end_off;
-                        }
-                    }
-                }
-                std::vector<uint8_t> afbc_raw(read_bytes, 0u);
-                size_t read_ok = 0;
-                for (size_t off = 0; off < read_bytes; off += 4096u) {
-                    size_t chunk = std::min<size_t>(4096u, read_bytes - off);
-                    if (!vulkend_mem_read(mem_, job.as_nr, l_va + off,
-                                          afbc_raw.data() + off, chunk, VULKEND_ACCESS_READ).ok) {
-                        break;
-                    }
-                    read_ok += chunk;
-                }
-                if (read_ok < body_off) {
-                    if (env_.exec_debug > 0)
-                        std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_SHORT_READ va=0x%llx layer=%u read_ok=%zu body_off=%zu\n",
-                                     (unsigned long long)l_va, layer, read_ok, body_off);
-                    return false;
-                }
-                uint8_t *dst_layer = static_cast<uint8_t *>(talloc.cpu_ptr) + static_cast<size_t>(layer) * layer_bytes;
-                if (vulkend_afbc_decode(&ad, afbc_raw.data(), read_ok, dst_layer, p_row_stride) != VULKEND_FAULT_NONE) {
-                    if (env_.exec_debug > 0)
-                        std::fprintf(stderr, "[vulkend] COMPUTE_AFBC_DECODE_FAIL va=0x%llx layer=%u %ux%u bpp=%u\n",
-                                     (unsigned long long)l_va, layer, p_w, p_h, p_bpp);
-                    return false;
-                }
-            }
-            if (has_bda_ && talloc.bda != 0) {
-                vulkend_mem_bda_register(mem_, job.as_nr, p_va,
-                                         static_cast<size_t>(p_bytes),
-                                         talloc.bda, VULKEND_ACCESS_READ);
-            }
-            return true;
+            return stage_afbc_texture_plane_locked(job.as_nr, p_va, p_surfaces_va, p_bytes,
+                                                   p_w, p_h, p_row_stride, p_bpp, p_arr, p_levels,
+                                                   p_sb_size, p_ytr, p_tiled_hdr, stats);
         }
         if (!stage_bda_pages_rw(job.as_nr, p_va, static_cast<size_t>(p_bytes), &batch_.ssbos, stats)) {
             if (env_.exec_debug > 0)
@@ -7900,6 +7828,38 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
 
     /* Discover indirect BDA pointers stored inside staged SSBOs (up to 3 hops). */
     stage_indirect_bda_ptrs(job.as_nr, &batch_.ssbos, stats, 3u, job.fau.words, job.fau.word_count, &kick_ssbos);
+    if (do_lockstep) {
+        for (const auto &b : batch_.ssbos) {
+            if (b.as_nr != job.as_nr || b.guest_va == 0 || b.size_bytes == 0 ||
+                b.size_bytes > (16ULL << 20)) {
+                continue;
+            }
+            bool covered = false;
+            for (uint32_t i = 0; i < lockstep_ctx.ssbo_count; ++i) {
+                if (b.guest_va >= lockstep_ctx.ssbo_vas[i] &&
+                    b.guest_va + b.size_bytes <= lockstep_ctx.ssbo_vas[i] + lockstep_ctx.ssbo_sizes[i]) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (covered) continue;
+            for (const auto &r : lockstep_bda_ranges) {
+                if (r.guest_va == b.guest_va && r.size_bytes == b.size_bytes) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (covered) continue;
+            LockstepBdaRange rng{};
+            rng.guest_va = b.guest_va;
+            rng.size_bytes = b.size_bytes;
+            rng.initial.resize(b.size_bytes);
+            if (vulkend_mem_read(mem_, job.as_nr, b.guest_va, rng.initial.data(),
+                                 b.size_bytes, VULKEND_ACCESS_READ).ok) {
+                lockstep_bda_ranges.push_back(std::move(rng));
+            }
+        }
+    }
 
     /* Populate 2-level GPU radix BDA table + SRT dir (and optional Tex/Samp dirs) from per-AS bda_radix map. */
     if (!arena_alloc(kBdaHashTableBytes, 64u, &bda_radix_alloc, stats)) {
@@ -8178,7 +8138,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     }
 
     if (do_lockstep) {
-        /* Capture Vulkan outputs, restore initial guest SSBOs, run execute_direct (nterp), and compare. */
+        /* Capture Vulkan outputs, restore initial guest SSBOs & RW BDA ranges, run execute_direct (nterp), and compare. */
         std::vector<std::vector<uint8_t>> vk_out(lockstep_ctx.ssbo_count);
         for (uint32_t i = 0; i < lockstep_ctx.ssbo_count; ++i) {
             vk_out[i].resize(lockstep_ctx.ssbo_sizes[i]);
@@ -8189,6 +8149,20 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             }
             if (!vulkend_mem_write(mem_, job.as_nr, lockstep_ctx.ssbo_vas[i],
                                    lockstep_initial[i].data(), lockstep_ctx.ssbo_sizes[i]).ok) {
+                return false;
+            }
+        }
+        std::vector<std::vector<uint8_t>> vk_bda_out(lockstep_bda_ranges.size());
+        for (size_t i = 0; i < lockstep_bda_ranges.size(); ++i) {
+            vk_bda_out[i].resize(lockstep_bda_ranges[i].size_bytes);
+            if (!vulkend_mem_read(mem_, job.as_nr, lockstep_bda_ranges[i].guest_va,
+                                  vk_bda_out[i].data(), lockstep_bda_ranges[i].size_bytes,
+                                  VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
+            if (!vulkend_mem_write(mem_, job.as_nr, lockstep_bda_ranges[i].guest_va,
+                                   lockstep_bda_ranges[i].initial.data(),
+                                   lockstep_bda_ranges[i].size_bytes).ok) {
                 return false;
             }
         }
@@ -8218,9 +8192,29 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             for (size_t off = 0; off < nterp_all[i].size(); ++off) {
                 if (nterp_all[i][off] != vk_out[i][off]) {
                     std::fprintf(stderr,
-                                 "[vulkend:lockstep] DIFF ssbo=%u va=0x%llx off=%zu nterp=0x%02x vulkan=0x%02x\n",
+                                 "[vulkend:lockstep] DIFF ssbo=%u va=0x%llx off=%zu nterp=0x%02x vulkan=0x%02x srt_va=0x%llx\n",
                                  i, static_cast<unsigned long long>(lockstep_ctx.ssbo_vas[i]),
-                                 off, nterp_all[i][off], vk_out[i][off]);
+                                 off, nterp_all[i][off], vk_out[i][off],
+                                 static_cast<unsigned long long>(lockstep_ctx.srt_va));
+                    all_match = false;
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0; i < lockstep_bda_ranges.size(); ++i) {
+            std::vector<uint8_t> nterp_bda(lockstep_bda_ranges[i].size_bytes);
+            if (!vulkend_mem_read(mem_, job.as_nr, lockstep_bda_ranges[i].guest_va,
+                                  nterp_bda.data(), lockstep_bda_ranges[i].size_bytes,
+                                  VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
+            for (size_t off = 0; off < nterp_bda.size(); ++off) {
+                if (nterp_bda[off] != vk_bda_out[i][off]) {
+                    std::fprintf(stderr,
+                                 "[vulkend:lockstep] DIFF bda=%zu va=0x%llx off=%zu nterp=0x%02x vulkan=0x%02x srt_va=0x%llx\n",
+                                 i, static_cast<unsigned long long>(lockstep_bda_ranges[i].guest_va),
+                                 off, nterp_bda[off], vk_bda_out[i][off],
+                                 static_cast<unsigned long long>(lockstep_ctx.srt_va));
                     all_match = false;
                     break;
                 }
@@ -8235,6 +8229,151 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             if (stats) stats->lockstep_diffs++;
             return false;
         }
+    }
+    return true;
+}
+
+bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_va, uint64_t p_surfaces_va,
+                                                    uint64_t p_bytes, uint32_t p_w, uint32_t p_h,
+                                                    uint32_t p_row_stride, uint32_t p_bpp,
+                                                    uint32_t p_arr, uint32_t p_levels,
+                                                    uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr,
+                                                    vulkend_stats_t *stats) {
+    if (p_va == 0 || p_bytes == 0 || p_w == 0 || p_h == 0 || p_row_stride == 0) return true;
+    const uint32_t afbc_layers = std::max(1u, p_arr);
+    const uint32_t stride_levels = std::max(1u, p_levels);
+    const size_t layer_bytes = static_cast<size_t>(p_h) * p_row_stride;
+    const size_t alloc_bytes = std::max<size_t>(static_cast<size_t>(p_bytes),
+                                                static_cast<size_t>(afbc_layers) * layer_bytes);
+    ArenaAllocation talloc{};
+    if (!arena_alloc(alloc_bytes, 64u, &talloc, stats)) {
+        if (env_.exec_debug > 0) {
+            std::fprintf(stderr, "[vulkend] AFBC_TEX_ARENA_FAIL sz=%zu layers=%u\n",
+                         alloc_bytes, afbc_layers);
+        }
+        return false;
+    }
+
+    auto fnv1a64 = [](const uint8_t *data, size_t len) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= static_cast<uint64_t>(data[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+
+    for (uint32_t layer = 0u; layer < afbc_layers; ++layer) {
+        uint64_t l_va = p_va;
+        vulkend_afbc_desc_t ad{};
+        ad.width = p_w;
+        ad.height = p_h;
+        ad.bpp = p_bpp;
+        ad.sb_size = static_cast<vulkend_afbc_sb_size_t>(p_sb_size);
+        ad.ytr = p_ytr;
+        ad.tiled_headers = p_tiled_hdr;
+        if (layer > 0u && p_surfaces_va != 0u) {
+            uint32_t lp[8] = {};
+            if (!vulkend_mem_read(mem_, as_nr,
+                                  p_surfaces_va + static_cast<uint64_t>(layer) * stride_levels * 32ULL,
+                                  lp, 32u, VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
+            l_va = (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | lp[2];
+            ad.sb_size = static_cast<vulkend_afbc_sb_size_t>((lp[0] >> 8) & 7u);
+            ad.ytr = ((lp[0] >> 16) & 1u) != 0;
+            ad.tiled_headers = ((lp[0] >> 19) & 1u) != 0;
+        }
+        size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
+        if (vulkend_afbc_calc_layout(&ad, &hdr_bytes, &body_off, &total_bytes) != VULKEND_FAULT_NONE ||
+            total_bytes == 0 || total_bytes > (64ULL << 20)) {
+            return false;
+        }
+        std::vector<uint8_t> afbc_hdr(hdr_bytes, 0u);
+        if (!vulkend_mem_read(mem_, as_nr, l_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
+            if (env_.exec_debug > 0) {
+                std::fprintf(stderr, "[vulkend] AFBC_TEX_HDR_READ_FAIL va=0x%llx layer=%u hdr=%zu\n",
+                             (unsigned long long)l_va, layer, hdr_bytes);
+            }
+            return false;
+        }
+        size_t read_bytes = total_bytes;
+        const size_t sb_payload_bytes = 256u * static_cast<size_t>(p_bpp);
+        for (size_t hoff = 0; hoff + 4u <= hdr_bytes; hoff += 16u) {
+            uint32_t poff = 0;
+            std::memcpy(&poff, afbc_hdr.data() + hoff, 4u);
+            if (poff != 0u && poff != 0xFFFFFFFFu) {
+                size_t end_off = static_cast<size_t>(poff) + sb_payload_bytes;
+                if (end_off > read_bytes && end_off <= (64ULL << 20)) {
+                    read_bytes = end_off;
+                }
+            }
+        }
+        std::vector<uint8_t> afbc_raw(read_bytes, 0u);
+        size_t read_ok = 0;
+        for (size_t off = 0; off < read_bytes; off += 4096u) {
+            size_t chunk = std::min<size_t>(4096u, read_bytes - off);
+            if (!vulkend_mem_read(mem_, as_nr, l_va + off,
+                                  afbc_raw.data() + off, chunk, VULKEND_ACCESS_READ).ok) {
+                break;
+            }
+            read_ok += chunk;
+        }
+        if (read_ok < body_off) {
+            if (env_.exec_debug > 0) {
+                std::fprintf(stderr, "[vulkend] AFBC_TEX_SHORT_READ va=0x%llx layer=%u read_ok=%zu body_off=%zu\n",
+                             (unsigned long long)l_va, layer, read_ok, body_off);
+            }
+            return false;
+        }
+
+        uint8_t *dst_layer = static_cast<uint8_t *>(talloc.cpu_ptr) + static_cast<size_t>(layer) * layer_bytes;
+        AfbcDecodedLayerKey key{};
+        key.width = p_w;
+        key.height = p_h;
+        key.row_stride = p_row_stride;
+        key.bpp = p_bpp;
+        key.sb_size = static_cast<uint8_t>(ad.sb_size);
+        key.ytr = ad.ytr;
+        key.tiled_hdr = ad.tiled_headers;
+        key.raw_size = read_ok;
+        key.raw_hash = fnv1a64(afbc_raw.data(), read_ok);
+
+        bool cache_hit = false;
+        for (const auto &ce : afbc_decoded_cache_) {
+            if (ce.key == key && ce.linear_pixels.size() == layer_bytes) {
+                std::memcpy(dst_layer, ce.linear_pixels.data(), layer_bytes);
+                afbc_decoded_cache_hits_++;
+                cache_hit = true;
+                break;
+            }
+        }
+        if (!cache_hit) {
+            if (vulkend_afbc_decode(&ad, afbc_raw.data(), read_ok, dst_layer, p_row_stride) != VULKEND_FAULT_NONE) {
+                if (env_.exec_debug > 0) {
+                    std::fprintf(stderr, "[vulkend] AFBC_TEX_DECODE_FAIL va=0x%llx layer=%u %ux%u bpp=%u\n",
+                                 (unsigned long long)l_va, layer, p_w, p_h, p_bpp);
+                }
+                return false;
+            }
+            afbc_decoded_cache_misses_++;
+            if (layer_bytes <= (4ULL << 20)) {
+                while (!afbc_decoded_cache_.empty() &&
+                       (afbc_decoded_cache_.size() >= kMaxAfbcDecodedCacheEntries ||
+                        afbc_decoded_cache_bytes_ + layer_bytes > kMaxAfbcDecodedCacheBytes)) {
+                    afbc_decoded_cache_bytes_ -= afbc_decoded_cache_.front().linear_pixels.size();
+                    afbc_decoded_cache_.erase(afbc_decoded_cache_.begin());
+                }
+                AfbcDecodedLayerEntry ne{};
+                ne.key = key;
+                ne.linear_pixels.assign(dst_layer, dst_layer + layer_bytes);
+                afbc_decoded_cache_bytes_ += layer_bytes;
+                afbc_decoded_cache_.push_back(std::move(ne));
+            }
+        }
+    }
+    if (has_bda_ && talloc.bda != 0) {
+        vulkend_mem_bda_register(mem_, as_nr, p_va, alloc_bytes, talloc.bda, VULKEND_ACCESS_READ);
     }
     return true;
 }

@@ -316,6 +316,117 @@ int main() {
     std::printf("[PASS] Case 2: VULKEND_MODE_LOCKSTEP_DIFF detected mismatch + emitted reproducer bundle.\n");
 
     vulkend_device_destroy(dev);
+
+    /* Case 3 (v168 Cluster D + E1): Verify build_dispatch_ctx populates dctx->srt_va & srt_count,
+     * AND verify RW BDA lockstep diff catches mismatches even when ssbo_count == 0 (PanVK blit shape). */
+    {
+        struct SrtCaptureCtx {
+            nterp::NterpVulkendAdapter *real_adapter = nullptr;
+            vulkend_shader_provider_ops_t real_ops{};
+            uint64_t seen_srt_va = 0;
+            uint32_t seen_srt_count = 0;
+            uint64_t bda_va = 0;
+            uint32_t write_val = 0;
+            bool override_write = false;
+        };
+        SrtCaptureCtx cap{};
+        cap.real_adapter = &adapter;
+        cap.real_ops = nterp_ops;
+        cap.bda_va = 0x50000ULL;
+        gmem.map(cap.bda_va, 4096u);
+
+        vulkend_shader_provider_ops_t wrap_ops = nterp_ops;
+        wrap_ops.execute_direct = [](void *u, const vulkend_dispatch_ctx_t *dctx) -> int {
+            auto *c = static_cast<SrtCaptureCtx *>(u);
+            c->seen_srt_va = dctx->srt_va;
+            c->seen_srt_count = dctx->srt_count;
+            if (c->override_write) {
+                uint32_t v = c->write_val;
+                if (!vulkend_mem_write(dctx->mem, dctx->as_nr, c->bda_va, &v, sizeof(v)).ok) return -1;
+                return 0;
+            }
+            return c->real_ops.execute_direct(c->real_adapter, dctx);
+        };
+
+        // 3a: Verify dctx->srt_va == srt_va && dctx->srt_count >= 1 on standard SRDT dispatch.
+        dev = vulkend_device_create(&cfg);
+        CHECK(dev != nullptr);
+        CHECK(vulkend_register_shader_provider(dev, &wrap_ops, &cap, 50) == 0);
+        CHECK(vulkend_register_spirv_override(dev, code_hash, spv_match.data(), spv_match.size()) == 0);
+        vmem = vulkend_device_mem(dev);
+        CHECK(vulkend_mem_write(vmem, 0, ssbo_va, init_vals, sizeof(init_vals)).ok);
+        write_csf_compute_descriptors(vmem, spd_va, code_va, srt_va, ssbo_va,
+                                      sizeof(init_vals), prog, sizeof(prog), regs);
+        CHECK(vulkend_exec_cs_compute(dev, 0, 0x04, regs, 96) == 0);
+        CHECK(cap.seen_srt_va == srt_va);
+        CHECK(cap.seen_srt_count >= 1u);
+        vulkend_device_destroy(dev);
+
+        // 3b: BDA-only RW write with ssbo_count == 0 (PanVK vkCmdCopyImageToBuffer shape):
+        // Put bda_va in FAU[0..1] so stage_indirect_bda_ptrs stages it RW into batch_.ssbos,
+        // while SRDT table has 0 SSBOs. Vulkan leaves bda_va=0x11223344 (from initial), while
+        // nterp writes 0x00000000 -> lockstep MUST detect the BDA diff instead of silently passing!
+        const uint64_t empty_srt_va = 0x34000ULL;
+        const uint64_t bda_fau_va = 0x35000ULL;
+        gmem.map(empty_srt_va, 4096u);
+        gmem.map(bda_fau_va, 4096u);
+        // Trivial SPIR-V compute shader that touches nothing (leaves bda_va at initial 0x11223344)
+        const std::string noop_spvasm = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+        auto spv_noop = assemble_spirv(noop_spvasm, "noop_bda");
+        uint64_t noop_prog[1] = { encode_valhall_op(nterp::NTERP_OP_NOP, 0, 0, 0, 0, 15) };
+        uint64_t noop_hash = vulkend_hash_code(noop_prog, sizeof(noop_prog));
+
+        dev = vulkend_device_create(&cfg);
+        CHECK(dev != nullptr);
+        cap.override_write = true;
+        cap.write_val = 0x00000000u; // simulates broken nterp overwriting BDA buffer with zeros
+        cap.seen_srt_va = 0;
+        CHECK(vulkend_register_shader_provider(dev, &wrap_ops, &cap, 50) == 0);
+        CHECK(vulkend_register_spirv_override(dev, noop_hash, spv_noop.data(), spv_noop.size()) == 0);
+        vmem = vulkend_device_mem(dev);
+
+        uint32_t init_bda = 0x11223344u;
+        CHECK(vulkend_mem_write(vmem, 0, cap.bda_va, &init_bda, sizeof(init_bda)).ok);
+        uint32_t bda_fau[16] = {};
+        bda_fau[0] = static_cast<uint32_t>(cap.bda_va & 0xFFFFFFFFu);
+        bda_fau[1] = static_cast<uint32_t>(cap.bda_va >> 32);
+        CHECK(vulkend_mem_write(vmem, 0, bda_fau_va, bda_fau, sizeof(bda_fau)).ok);
+
+        write_csf_compute_descriptors(vmem, spd_va, code_va, empty_srt_va, 0ULL,
+                                      0u, noop_prog, sizeof(noop_prog), regs);
+        // Zero out SRDT table so ssbo_count == 0, point FAU to bda_fau_va, keep srt_va non-zero.
+        uint64_t zero_rtd[2] = {0ULL, 0ULL};
+        CHECK(vulkend_mem_write(vmem, 0, empty_srt_va, zero_rtd, sizeof(zero_rtd)).ok);
+        regs[44] = static_cast<uint32_t>(bda_fau_va & 0xFFFFFFFFu);
+        regs[45] = static_cast<uint32_t>(bda_fau_va >> 32);
+        regs[46] = static_cast<uint32_t>(empty_srt_va & 0xFFFFFFFFu);
+        regs[47] = static_cast<uint32_t>(empty_srt_va >> 32);
+        regs[48] = 16u;
+        regs[49] = 1u;
+
+        // Must fail lockstep and report lockstep_diffs == 1 despite ssbo_count == 0!
+        CHECK(vulkend_exec_cs_compute(dev, 0, 0x04, regs, 96) != 0);
+        CHECK(cap.seen_srt_va == empty_srt_va);
+        vulkend_get_stats(dev, &st);
+        CHECK(st.lockstep_checks == 1u);
+        CHECK(st.lockstep_diffs == 1u);
+        vulkend_device_destroy(dev);
+
+        std::printf("[PASS] Case 3 (v168 Cluster D+E1): srt_va=0x%llx propagated + RW BDA lockstep diff caught ssbo_count==0 mismatch.\n",
+                    (unsigned long long)srt_va);
+    }
+
     std::printf("ALL test_vulkend_lockstep_diff PASSED\n");
     return 0;
 }

@@ -1972,6 +1972,130 @@ int main() {
         std::printf("[PASS] VAR_TEX_BUF_SINGLE small-const (0xC0->loc0, 0xCC->loc1) + split IDVS boff=0x80 (loc8) + spirv-val verified\n");
     }
 
+    // Checkpoint v168 Cluster A: DDK vkcube cross-16B IDVS varying (STORE.i96 imm_off=8
+    // -> loc=16 words 2,3,4) + fragment LD_VAR_BUF_IMM.f32.v3 byte_off=8 + CLPER quad
+    // derivative. Before v168, emit_vertex_vary_flush() truncated loc>=16 to cnt=2 words,
+    // dropping word 4 (pos.z) to 0.0f and flattening quad cross-product normals to (0,0,+-1).
+    {
+        const uint16_t op_lea_buf_imm = find_op_by_name("LEA_BUF_IMM");
+        const uint16_t op_store_i128  = find_op_by_name("STORE", "i128");
+        const uint16_t op_store_i96   = find_op_by_name("STORE", "i96");
+        const uint16_t op_store_i64   = find_op_by_name("STORE", "i64");
+        const uint16_t op_mov_i32     = find_op_by_name("MOV", "i32");
+        const uint16_t op_ld_var_imm  = find_op_by_name("LD_VAR_BUF_IMM", "f32");
+        const uint16_t op_clper       = find_op_by_name("CLPER");
+        CHECK(op_lea_buf_imm != UINT16_MAX && op_store_i128 != UINT16_MAX &&
+              op_store_i96 != UINT16_MAX && op_store_i64 != UINT16_MAX &&
+              op_mov_i32 != UINT16_MAX && op_ld_var_imm != UINT16_MAX &&
+              op_clper != UINT16_MAX);
+
+        auto encode_lea_buf = [&](uint8_t dst, uint8_t src0, uint32_t tbl, uint32_t idx) -> uint64_t {
+            uint64_t w = encode_vh_op(op_lea_buf_imm, dst, src0, 0u, 0u, 0u);
+            w = (w & ~(0xFULL << 8)) | (static_cast<uint64_t>(tbl & 0xFu) << 8);
+            w = (w & ~(0xFULL << 12)) | (static_cast<uint64_t>(idx & 0xFu) << 12);
+            return w;
+        };
+
+        // Primary position shader writes gl_Position via LEA_BUF_IMM(tbl=61, idx=0) + STORE.i128.
+        const uint64_t vs_pos[] = {
+            encode_lea_buf(4u, 59u, 61u, 0u),
+            encode_vh_op(op_store_i128, 0u, 4u, 0u, 0u, 0u),
+        };
+        // Secondary varying shader (DDK vkcube shape):
+        //   r0 = 0x3F800000 (1.0f), r1 = 0x40000000 (2.0f), r2 = 0x40400000 (3.0f)
+        //   r60 = LEA_BUF_IMM(tbl=61, idx=0) -> secondary varying buffer
+        //   STORE.i64 [r60 + 0] = (r0, r1)
+        //   STORE.i96 [r60 + 8] = (r0, r1, r2)  // writes words 2, 3, 4 (pos.z = 3.0f at word 4)
+        const uint64_t vs_vary[] = {
+            encode_vh_op(op_mov_i32, 0u, 0u, 0u, 0x3F800000u, 0u),
+            encode_vh_op(op_mov_i32, 1u, 0u, 0u, 0x40000000u, 0u),
+            encode_vh_op(op_mov_i32, 2u, 0u, 0u, 0x40400000u, 0u),
+            encode_lea_buf(60u, 59u, 61u, 0u),
+            encode_vh_op(op_store_i64, 0u, 60u, 0u, 0u, 0u),
+            encode_vh_op(op_store_i96, 0u, 60u, 0u, 8u, 15u),
+        };
+
+        v2s::VhCfgTranslateOptions vopts{};
+        vopts.gpu_arch = 11u;
+        vopts.stage = v2s::VhShaderStage::Vertex;
+        vopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        vopts.vs_use_bda_attr = true;
+        vopts.idvs_screen_space_pos = false;
+        vopts.secondary_words = vs_vary;
+        vopts.secondary_word_count = sizeof(vs_vary) / sizeof(vs_vary[0]);
+        vopts.validate_spirv = true;
+
+        std::vector<uint32_t> spv_vs;
+        v2s::VhCfgDiag diag{};
+        auto has_loc = [](const std::vector<uint32_t> &spv, uint32_t target_loc) -> bool {
+            for (size_t i = 5u; i < spv.size();) {
+                const uint32_t op = spv[i] & 0xFFFFu;
+                const uint32_t wc = spv[i] >> 16;
+                if (wc == 0u || i + wc > spv.size()) break;
+                if (op == 71u /* OpDecorate */ && wc >= 4u && spv[i + 2u] == 30u /* Location */ && spv[i + 3u] == target_loc) {
+                    return true;
+                }
+                i += wc;
+            }
+            return false;
+        };
+        CHECK(v2s::vh_translate_shader_cfg(vs_pos, 2u, vopts, spv_vs, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        CHECK(has_loc(spv_vs, 16u));
+
+        // Verify on the emitted SPIR-V SSA graph (no debug names required) that the
+        // OpStore to Location 16 constructs its vec4 with a dynamically loaded component 2
+        // (pos.z from vary_priv_words_[4]), NOT constant 0.0f.
+        uint32_t loc16_var_id = 0u;
+        uint32_t loc16_stored_val = 0u;
+        std::unordered_map<uint32_t, std::vector<uint32_t>> def_operands;
+        std::unordered_map<uint32_t, uint32_t> def_opcode;
+        for (size_t i = 5u; i < spv_vs.size();) {
+            const uint32_t op = spv_vs[i] & 0xFFFFu;
+            const uint32_t wc = spv_vs[i] >> 16;
+            if (wc == 0u || i + wc > spv_vs.size()) break;
+            if (op == 71u /* OpDecorate */ && wc >= 4u && spv_vs[i + 2u] == 30u /* Location */ && spv_vs[i + 3u] == 16u) {
+                loc16_var_id = spv_vs[i + 1u];
+            } else if (op == 62u /* OpStore */ && wc >= 3u && loc16_var_id != 0u && spv_vs[i + 1u] == loc16_var_id) {
+                loc16_stored_val = spv_vs[i + 2u];
+            } else if ((op == 80u /* OpCompositeConstruct */ || op == 124u /* OpBitcast */ || op == 61u /* OpLoad */) && wc >= 3u) {
+                const uint32_t res_id = spv_vs[i + 2u];
+                def_opcode[res_id] = op;
+                def_operands[res_id].assign(spv_vs.begin() + static_cast<ptrdiff_t>(i + 3u),
+                                            spv_vs.begin() + static_cast<ptrdiff_t>(i + wc));
+            }
+            i += wc;
+        }
+        CHECK(loc16_var_id != 0u && loc16_stored_val != 0u);
+        CHECK(def_opcode[loc16_stored_val] == 80u /* OpCompositeConstruct */);
+        CHECK(def_operands[loc16_stored_val].size() == 4u);
+        const uint32_t comp2_f32 = def_operands[loc16_stored_val][2u];
+        CHECK(def_opcode[comp2_f32] == 124u /* OpBitcast */);
+        const uint32_t comp2_u32 = def_operands[comp2_f32][0u];
+        CHECK(def_opcode[comp2_u32] == 61u /* OpLoad from vary_priv_words_[4] */);
+
+        // Fragment shader: LD_VAR_BUF_IMM.f32.v3 byte_off=8 (loc=16 -> r4,r5,r6) + CLPER sg=4 op=0 on r6.
+        uint64_t ld_var_boff8 = encode_vh_op(op_ld_var_imm, 4u, 192u, 0u, 0u, 0u);
+        ld_var_boff8 = (ld_var_boff8 & ~(0x7FFULL << 8)) | (8ULL << 8);      // byte_off = 8 (v11+)
+        ld_var_boff8 = (ld_var_boff8 & ~(0x3ULL << 28)) | (2ULL << 28);      // vecsize = 3 (v3)
+        uint64_t clper_r6 = encode_vh_op(op_clper, 7u, 6u, 200u, 0u, 15u);
+        clper_r6 = (clper_r6 & ~(0xFULL << 32)) | (0ULL << 32);              // lane_op = 0 (idx)
+        clper_r6 = (clper_r6 & ~(0xFULL << 36)) | (1ULL << 36);              // sg_size = 4 (2 << 1)
+
+        const uint64_t fs_vkcube[] = { ld_var_boff8, clper_r6 };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.frag_use_bda_tex = false;
+        fopts.validate_spirv = true;
+
+        std::vector<uint32_t> spv_fs;
+        CHECK(v2s::vh_translate_shader_cfg(fs_vkcube, 2u, fopts, spv_fs, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        CHECK(has_loc(spv_fs, 16u));
+        std::printf("[PASS] v168 Cluster A: DDK vkcube IDVS STORE.i96 imm_off=8 (loc16 w2..w4) + LD_VAR_BUF_IMM.v3 + CLPER verified (loc16_var=%u comp2_load=%u)\n",
+                    loc16_var_id, comp2_u32);
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }
