@@ -186,4 +186,32 @@ inline uint64_t nterp_tls_lane_va(const NterpWarpState& warp,
            static_cast<uint64_t>(lane) * tls_stride_bytes + offset;
 }
 
+/**
+ * Decodes a Mali Valhall (v10+) Local Storage (TSD) descriptor (8 x u32).
+ *
+ * Word 0 [4:0]   : TLS Size (0 => disabled, N > 0 => 16 << N bytes per thread).
+ * Word 2..3 [47:0]: TLS Base Pointer; shifted left by 8 when TLS Address Mode
+ *                   (Word 3 [31:28]) is Packed (1), raw when Flat (0), and 0
+ *                   when Out of bounds (8).
+ * Word 4..5      : 64-bit WLS Base Pointer.
+ */
+inline void nterp_decode_tsd_local_storage(const uint32_t tsd[8],
+                                           uint64_t* out_tls_base,
+                                           uint32_t* out_tls_stride,
+                                           uint64_t* out_wls_base) noexcept {
+    const uint32_t tls_size = tsd[0] & 0x1Fu;
+    const uint32_t tls_mode = (tsd[3] >> 28) & 0xFu;
+    const uint64_t raw_tls = (static_cast<uint64_t>(tsd[3] & 0xFFFFu) << 32) | tsd[2];
+    uint64_t tls_va = 0;
+    if (tls_mode == 1u) {
+        tls_va = raw_tls << 8;
+    } else if (tls_mode == 0u) {
+        tls_va = raw_tls;
+    }
+    const uint32_t tls_stride = (tls_size > 0u && tls_size < 27u) ? (16u << tls_size) : 0u;
+    if (out_tls_base) *out_tls_base = tls_va;
+    if (out_tls_stride) *out_tls_stride = tls_stride;
+    if (out_wls_base) *out_wls_base = (static_cast<uint64_t>(tsd[5]) << 32) | tsd[4];
+}
+
 } // namespace nterp

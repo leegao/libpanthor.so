@@ -1662,23 +1662,54 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             const uint8_t src3_enc = (insn.src[3] != 0xFFu)
                                          ? insn.src[3]
                                          : static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
-            const SpvId fa = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));
-            const SpvId fb = m.emit_bitcast(tf32, prep_f32(raw_s1, insn.swz[1], 37u, 36u));
+            const SpvId fa_u = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            const SpvId fb_u = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
+            const SpvId fa = m.emit_bitcast(tf32, fa_u);
+            const SpvId fb = m.emit_bitcast(tf32, fb_u);
             const SpvId exp_i32 = m.emit_bitcast(ctx.t_i32(), ctx.decode_src32(src3_enc, insn.fau_page));
             const SpvId prod = m.emit_f_mul(tf32, fa, fb);
             const SpvId ld_args[2] = {prod, exp_i32};
             res = ctx.emit_canon_nan_f32_bits(m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Ldexp, ld_args)));
+            const uint32_t sp = static_cast<uint32_t>((insn.raw >> 48) & 3u);
+            if (sp == 2u) {
+                // FMUL_RSCALE.left: 0 * Inf or Inf * 0 returns src0 (fa).
+                const SpvId tb = ctx.t_bool();
+                const SpvId am = m.emit_bitwise_and(t32, fa_u, m.const_u32(0x7FFFFFFFu));
+                const SpvId bm = m.emit_bitwise_and(t32, fb_u, m.const_u32(0x7FFFFFFFu));
+                const SpvId z_inf = m.emit_logical_or(
+                    tb,
+                    m.emit_logical_and(tb, m.emit_i_equal(tb, am, m.const_u32(0u)),
+                                       m.emit_i_equal(tb, bm, m.const_u32(0x7F800000u))),
+                    m.emit_logical_and(tb, m.emit_i_equal(tb, am, m.const_u32(0x7F800000u)),
+                                       m.emit_i_equal(tb, bm, m.const_u32(0u))));
+                res = m.emit_select(t32, z_inf, fa_u, res);
+            }
             if (cl != 0u) res = ctx.emit_fclamp_f32_bits(res, cl);
             break;
         }
         case VH_LOP_FMA_RSCALE: {
             const uint8_t src3_enc = static_cast<uint8_t>((insn.raw >> 24) & 0xFFu);
             const SpvId scale_i32 = m.emit_bitcast(ctx.t_i32(), ctx.decode_src32(src3_enc, insn.fau_page));
-            const SpvId fa = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));
-            const SpvId fb = m.emit_bitcast(tf32, prep_f32(raw_s1, insn.swz[1], 37u, 36u));
-            const SpvId fc = m.emit_bitcast(tf32, prep_f32(raw_s2, insn.swz[2], 35u, 34u));
+            const SpvId fa_u = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            const SpvId fb_u = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
+            const SpvId fc_u = prep_f32(raw_s2, insn.swz[2], 35u, 34u);
+            const SpvId fa = m.emit_bitcast(tf32, fa_u);
+            const SpvId fb = m.emit_bitcast(tf32, fb_u);
+            const SpvId fc = m.emit_bitcast(tf32, fc_u);
             const SpvId fma_args[3] = {fa, fb, fc};
-            const SpvId fma_v = m.emit_glsl_ext(tf32, spv::GLSLstd450::Fma, fma_args);
+            SpvId fma_v = m.emit_glsl_ext(tf32, spv::GLSLstd450::Fma, fma_args);
+            const uint32_t sp = static_cast<uint32_t>((insn.raw >> 48) & 3u);
+            if (sp == 1u || sp == 3u) {
+                // FMA_RSCALE.n: 0 * anything (including Inf/NaN) -> +/-0.0 + fc.
+                const SpvId tb = ctx.t_bool();
+                const SpvId am = m.emit_bitwise_and(t32, fa_u, m.const_u32(0x7FFFFFFFu));
+                const SpvId bm = m.emit_bitwise_and(t32, fb_u, m.const_u32(0x7FFFFFFFu));
+                const SpvId any_z = m.emit_logical_or(tb, m.emit_i_equal(tb, am, m.const_u32(0u)),
+                                                      m.emit_i_equal(tb, bm, m.const_u32(0u)));
+                const SpvId sz = m.emit_bitcast(tf32, m.emit_bitwise_and(t32, m.emit_bitwise_xor(t32, fa_u, fb_u),
+                                                                         m.const_u32(0x80000000u)));
+                fma_v = m.emit_select(tf32, any_z, m.emit_f_add(tf32, sz, fc), fma_v);
+            }
             const SpvId ld_args[2] = {fma_v, scale_i32};
             res = ctx.emit_canon_nan_f32_bits(m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Ldexp, ld_args)));
             if (cl != 0u) res = ctx.emit_fclamp_f32_bits(res, cl);
@@ -1701,6 +1732,52 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_FRSQ: {
+            if (insn.opcode == VH_OP_FRSQ_APPROX_f32) {
+                // Valhall FRSQ_APPROX.f32 computes 1.0 / sqrt(FREXPM.sqrt(x)) (mantissa-only
+                // reciprocal square root paired with FREXPM.sqrt + FREXPE.sqrt + FMUL/FMA_RSCALE).
+                const SpvId x = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+                const SpvId tb = ctx.t_bool();
+                const SpvId sgn = m.emit_bitwise_and(t32, x, m.const_u32(0x80000000u));
+                const SpvId mag = m.emit_bitwise_and(t32, x, m.const_u32(0x7FFFFFFFu));
+                const SpvId is_zero = m.emit_i_equal(tb, mag, m.const_u32(0u));
+                const SpvId is_inf = m.emit_i_equal(tb, mag, m.const_u32(0x7F800000u));
+                const SpvId is_nan = m.emit_u_greater_than(tb, mag, m.const_u32(0x7F800000u));
+                const SpvId is_neg = m.emit_i_not_equal(tb, sgn, m.const_u32(0u));
+                const SpvId exp_u = m.emit_shift_right_logical(t32, mag, m.const_u32(23u));
+                const SpvId is_sub = m.emit_logical_and(tb, m.emit_i_equal(tb, exp_u, m.const_u32(0u)),
+                                                        m.emit_logical_not(tb, is_zero));
+                const SpvId f_x = m.emit_bitcast(tf32, mag);
+                const SpvTypeId t_frexp = m.type_struct({tf32, t32});
+                const SpvId fx_args[1] = {f_x};
+                const SpvId fr = m.emit_glsl_ext(t_frexp, spv::GLSLstd450::FrexpStruct, fx_args);
+                const SpvId fr_m_u = m.emit_bitcast(t32, m.emit_composite_extract(tf32, fr, 0u));
+                const SpvId fr_e_u = m.emit_composite_extract(t32, fr, 1u);
+                const SpvId sub_mant = m.emit_bitwise_and(t32, mag, m.const_u32(0x007FFFFFu));
+                const SpvId msb_in = m.emit_select(t32, is_sub, sub_mant, m.const_u32(1u));
+                const SpvId msb_args[1] = {msb_in};
+                const SpvId msb = m.emit_glsl_ext(t32, spv::GLSLstd450::FindUMsb, msb_args);
+                const SpvId sh = m.emit_i_sub(t32, m.const_u32(23u), msb);
+                const SpvId norm_m = m.emit_bitwise_and(t32, m.emit_shift_left_logical(t32, sub_mant, sh),
+                                                        m.const_u32(0x007FFFFFu));
+                const SpvId sub_m_u = m.emit_bitwise_or(t32, m.const_u32(0x3F000000u), norm_m);
+                const SpvId sub_e_u = m.emit_i_sub(t32, msb, m.const_u32(148u));
+                const SpvId m_u = m.emit_select(t32, is_sub, sub_m_u, fr_m_u);
+                const SpvId e_u = m.emit_select(t32, is_sub, sub_e_u, fr_e_u);
+                const SpvId odd_e = m.emit_i_not_equal(tb, m.emit_bitwise_and(t32, e_u, m.const_u32(1u)), m.const_u32(0u));
+                const SpvId sqrt_exp = m.emit_select(t32, odd_e, m.const_u32(0x3E800000u), m.const_u32(0x3F000000u));
+                const SpvId m_sqrt_u = m.emit_bitwise_or(t32, m.emit_bitwise_and(t32, m_u, m.const_u32(0x007FFFFFu)), sqrt_exp);
+                const SpvId m_sqrt_f = m.emit_bitcast(tf32, m_sqrt_u);
+                const SpvId sq_args[1] = {m_sqrt_f};
+                const SpvId rsq_u = m.emit_bitcast(t32, m.emit_f_div(tf32, m.const_f32(1.0f),
+                                                                     m.emit_glsl_ext(tf32, spv::GLSLstd450::Sqrt, sq_args)));
+                const SpvId signed_inf = m.emit_bitwise_or(t32, sgn, m.const_u32(0x7F800000u));
+                const SpvId bad_neg = m.emit_logical_and(tb, is_neg, m.emit_logical_not(tb, is_zero));
+                SpvId out = m.emit_select(t32, is_inf, m.const_u32(0u), rsq_u);
+                out = m.emit_select(t32, is_zero, signed_inf, out);
+                out = m.emit_select(t32, m.emit_logical_or(tb, is_nan, bad_neg), m.const_u32(0x7FC00000u), out);
+                res = out;
+                break;
+            }
             // Valhall FRSQ flushes subnormals on input and output (matches sf32_frsq).
             // Emit 1.0f / sqrt(fa) instead of GLSLstd450::InverseSqrt to avoid low-precision
             // ~11-bit rsqrtss approximations on software Vulkan drivers.

@@ -1,6 +1,7 @@
 #include "nterp_csf_gfx.h"
 #include "nterp/nterp_gfx.h"
 #include "nterp/nterp_vulkend_adapter.h"
+#include "nterp/nterp_mem.h"
 #include "vulkend/vulkend.h"
 #include "vulkend/vulkend_desc_audit.h"
 
@@ -270,15 +271,22 @@ static void read_fau_words(struct vulkend_mem *mem, uint32_t as_nr, uint64_t raw
 }
 
 static void read_tsd_ptrs(struct vulkend_mem *mem, uint32_t as_nr, uint64_t raw_tsd,
-                          uint64_t *out_tls, uint64_t *out_wls) noexcept {
+                          uint64_t *out_tls, uint32_t *out_tls_stride, uint64_t *out_wls,
+                          int debug_log = 0) noexcept {
     *out_tls = 0;
+    if (out_tls_stride) *out_tls_stride = 0;
     *out_wls = 0;
     uint64_t va = raw_tsd & 0x0000FFFFFFFFFFFFULL;
     if (!mem || va == 0) return;
     uint32_t tsd[8] = {};
     if (vulkend_mem_read(mem, as_nr, va, tsd, sizeof(tsd), VULKEND_ACCESS_READ).ok) {
-        *out_tls = (static_cast<uint64_t>(tsd[3] & 0xFFFFu) << 32) | tsd[2];
-        *out_wls = (static_cast<uint64_t>(tsd[5]) << 32) | tsd[4];
+        nterp_decode_tsd_local_storage(tsd, out_tls, out_tls_stride, out_wls);
+        if (debug_log >= 3) {
+            std::fprintf(stderr, "  [tsd] va=0x%llx mode=%u tls_sz=%u tls=0x%llx stride=%u wls=0x%llx\n",
+                         (unsigned long long)va, (tsd[3] >> 28) & 0xFu, tsd[0] & 0x1Fu,
+                         (unsigned long long)*out_tls, out_tls_stride ? *out_tls_stride : 0u,
+                         (unsigned long long)*out_wls);
+        }
     }
 }
 
@@ -441,8 +449,11 @@ struct QueuedGfxDraw {
     uint32_t pos_fau[256] = {}, vary_fau[256] = {}, frag_fau[256] = {};
     uint32_t pos_fau_cnt = 0, vary_fau_cnt = 0, frag_fau_cnt = 0;
     uint64_t pos_tls = 0, pos_wls = 0;
+    uint32_t pos_tls_stride = 0;
     uint64_t vary_tls = 0, vary_wls = 0;
+    uint32_t vary_tls_stride = 0;
     uint64_t frag_tls = 0, frag_wls = 0;
+    uint32_t frag_tls_stride = 0;
 
     uint32_t first_vertex = 0;
     uint32_t vertex_count = 0;
@@ -963,6 +974,7 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
     warp.specials.resource_table_pointer = frag_dctx.srt_va;
     warp.specials.shader_base_va = draw.frag_shader_va;
     warp.specials.thread_local_pointer = draw.frag_tls;
+    warp.specials.tls_stride_bytes = draw.frag_tls_stride;
     warp.specials.workgroup_local_pointer = draw.frag_wls;
     for (uint32_t rt = 0; rt < 8u; ++rt) {
         warp.specials.blend_descriptor[rt] =
@@ -1481,6 +1493,7 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
             pw.specials.resource_table_pointer = pos_dctx.srt_va;
             pw.specials.shader_base_va = draw.pos_shader_va;
             pw.specials.thread_local_pointer = draw.pos_tls;
+            pw.specials.tls_stride_bytes = draw.pos_tls_stride;
             pw.specials.workgroup_local_pointer = draw.pos_wls;
             if (draw.is_idvs2) {
                 /* Valhall v12+ FAU_SHADER_OUTPUT bit 0 enables position output in combined VS. */
@@ -1531,6 +1544,7 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
                 vw.specials.resource_table_pointer = vary_dctx.srt_va;
                 vw.specials.shader_base_va = draw.vary_shader_va;
                 vw.specials.thread_local_pointer = draw.vary_tls;
+                vw.specials.tls_stride_bytes = draw.vary_tls_stride;
                 vw.specials.workgroup_local_pointer = draw.vary_wls;
                 if (vary_dctx.fau_words && vary_dctx.fau_word_count > 0) {
                     uint32_t n = std::min<uint32_t>(vary_dctx.fau_word_count, kNterpFauWords);
@@ -1782,9 +1796,9 @@ bool nterp_csf_gfx_queue_idvs(const struct csffw_emu_state *st,
         nterp_fuzz_tap_dump_graphics_pair(11u, draw.pos_code.data(), draw.pos_code.size(),
                                           draw.frag_code.data(), draw.frag_code.size());
 
-    read_tsd_ptrs(mem, as_nr, reg64(st, 24u), &draw.pos_tls, &draw.pos_wls);
-    read_tsd_ptrs(mem, as_nr, reg64(st, vary_tsd_sel ? 26u : 24u), &draw.vary_tls, &draw.vary_wls);
-    read_tsd_ptrs(mem, as_nr, reg64(st, is_idvs2 ? (frag_tsd_sel ? 26u : 24u) : (frag_tsd_sel ? 28u : 24u)), &draw.frag_tls, &draw.frag_wls);
+    read_tsd_ptrs(mem, as_nr, reg64(st, 24u), &draw.pos_tls, &draw.pos_tls_stride, &draw.pos_wls, debug_log);
+    read_tsd_ptrs(mem, as_nr, reg64(st, vary_tsd_sel ? 26u : 24u), &draw.vary_tls, &draw.vary_tls_stride, &draw.vary_wls, debug_log);
+    read_tsd_ptrs(mem, as_nr, reg64(st, is_idvs2 ? (frag_tsd_sel ? 26u : 24u) : (frag_tsd_sel ? 28u : 24u)), &draw.frag_tls, &draw.frag_tls_stride, &draw.frag_wls, debug_log);
 
     draw.first_vertex = st->cshwif_regs[32];
     draw.vertex_count = st->cshwif_regs[33];
@@ -1897,7 +1911,7 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
         const uint64_t raw_fau = (static_cast<uint64_t>(dcd[31]) << 32) | dcd[30];
         read_fau_words(mem, as_nr, raw_fau, draw.frag_fau, &draw.frag_fau_cnt);
         const uint64_t tsd_va = ((static_cast<uint64_t>(dcd[29]) << 32) | dcd[28]) & 0x0000FFFFFFFFFFFFULL;
-        read_tsd_ptrs(mem, as_nr, tsd_va, &draw.frag_tls, &draw.frag_wls);
+        read_tsd_ptrs(mem, as_nr, tsd_va, &draw.frag_tls, &draw.frag_tls_stride, &draw.frag_wls, debug_log);
         draw.dcd_flags0 = dcd[0];
         draw.dcd_flags1 = dcd[1];
         const uint64_t raw_blend = (static_cast<uint64_t>(dcd[13]) << 32) | dcd[12];
@@ -1908,7 +1922,7 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
         scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code, &draw.frag_code_hash);
         { uint64_t raw_fsrt = reg64(st, 4u); if ((raw_fsrt & ~0x3FULL) == 0) raw_fsrt = reg64(st, 0u); draw.frag_srt_va = raw_fsrt & ~0x3FULL; draw.frag_srt_count = static_cast<uint32_t>(raw_fsrt & 0x3Fu); }
         read_fau_words(mem, as_nr, reg64(st, 12u), draw.frag_fau, &draw.frag_fau_cnt);
-        read_tsd_ptrs(mem, as_nr, reg64(st, 28u) ? reg64(st, 28u) : reg64(st, 24u), &draw.frag_tls, &draw.frag_wls);
+        read_tsd_ptrs(mem, as_nr, reg64(st, 28u) ? reg64(st, 28u) : reg64(st, 24u), &draw.frag_tls, &draw.frag_tls_stride, &draw.frag_wls, debug_log);
         draw.dcd_flags0 = st->cshwif_regs[57];
         draw.dcd_flags1 = st->cshwif_regs[58];
     }
@@ -2393,7 +2407,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         uint64_t raw_fau = (static_cast<uint64_t>(d[31]) << 32) | d[30];
         read_fau_words(mem, as_nr, raw_fau, fd.frag_fau, &fd.frag_fau_cnt);
         uint64_t tsd_va = ((static_cast<uint64_t>(d[29]) << 32) | d[28]) & 0x0000FFFFFFFFFFFFULL;
-        read_tsd_ptrs(mem, as_nr, tsd_va, &fd.frag_tls, &fd.frag_wls);
+        read_tsd_ptrs(mem, as_nr, tsd_va, &fd.frag_tls, &fd.frag_tls_stride, &fd.frag_wls);
         fd.dcd_flags0 = d[0];
         fd.dcd_flags1 = d[1];
         fd.scissor_min_x = fb.min_x;
@@ -2984,7 +2998,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             uint64_t raw_fau = (static_cast<uint64_t>(d[31]) << 32) | d[30];
             read_fau_words(mem, as_nr, raw_fau, fd.frag_fau, &fd.frag_fau_cnt);
             uint64_t tsd_va = ((static_cast<uint64_t>(d[29]) << 32) | d[28]) & 0x0000FFFFFFFFFFFFULL;
-            read_tsd_ptrs(mem, as_nr, tsd_va, &fd.frag_tls, &fd.frag_wls);
+            read_tsd_ptrs(mem, as_nr, tsd_va, &fd.frag_tls, &fd.frag_tls_stride, &fd.frag_wls);
             fd.dcd_flags0 = d[0];
             fd.dcd_flags1 = d[1];
             fd.scissor_min_x = min_x;
@@ -4466,6 +4480,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 pw.specials.resource_table_pointer = pos_dctx.srt_va;
                 pw.specials.shader_base_va = d.pos_shader_va;
                 pw.specials.thread_local_pointer = d.pos_tls;
+                pw.specials.tls_stride_bytes = d.pos_tls_stride;
                 pw.specials.workgroup_local_pointer = d.pos_wls;
                 if (d.is_idvs2) {
                     pw.specials.shader_output = 1ULL;
@@ -4498,6 +4513,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                     vw.specials.resource_table_pointer = vary_dctx.srt_va;
                     vw.specials.shader_base_va = d.vary_shader_va;
                     vw.specials.thread_local_pointer = d.vary_tls;
+                    vw.specials.tls_stride_bytes = d.vary_tls_stride;
                     vw.specials.workgroup_local_pointer = d.vary_wls;
                     if (vary_dctx.fau_words && vary_dctx.fau_word_count > 0) {
                         std::memcpy(vw.fau_uniforms, vary_dctx.fau_words,

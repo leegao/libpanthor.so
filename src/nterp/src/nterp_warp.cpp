@@ -89,7 +89,8 @@ static uint64_t read_fau_special64(const NterpWarpState& warp, uint8_t lane,
         }
     } else if (fau_page == 1) {
         switch (spec_idx) {
-            case 1: return warp.specials.thread_local_pointer;
+            case 1: return warp.specials.thread_local_pointer +
+                           static_cast<uint64_t>(lane) * warp.specials.tls_stride_bytes;
             case 3: return warp.specials.workgroup_local_pointer;
             case 7: return warp.specials.resource_table_pointer;
             default: break;

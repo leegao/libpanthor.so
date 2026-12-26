@@ -17,6 +17,8 @@ struct NterpFauSpecials {
     uint64_t blend_descriptor[8] = {};
     // Page 1
     uint64_t thread_local_pointer = 0;
+    // Per-lane byte stride for thread_local_pointer (16 << tls_size from Local Storage TSD).
+    uint32_t tls_stride_bytes = 0;
     uint64_t workgroup_local_pointer = 0;
     uint64_t resource_table_pointer = 0;
     // Page 3

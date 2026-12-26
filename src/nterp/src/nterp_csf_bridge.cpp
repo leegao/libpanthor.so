@@ -1,6 +1,7 @@
 #include "nterp/nterp_csf_bridge.h"
 #include "nterp_csf_gfx.h"
 #include "nterp/nterp_vulkend_adapter.h"
+#include "nterp/nterp_mem.h"
 #include "nterp_decode_gen.h"
 #include "nterp_isa_tables_gen.h"
 #include "vulkend/vulkend.h"
@@ -1843,8 +1844,9 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     if (tsd_va != 0) {
         uint32_t tsd[8] = {};
         if (vulkend_mem_read(mem, as_nr, tsd_va, tsd, sizeof(tsd), VULKEND_ACCESS_READ).ok) {
-            adapter.tls_base_va = (static_cast<uint64_t>(tsd[3] & 0xFFFFu) << 32) | tsd[2];
-            adapter.wls_base_va = (static_cast<uint64_t>(tsd[5]) << 32) | tsd[4];
+            nterp::nterp_decode_tsd_local_storage(tsd, &adapter.tls_base_va,
+                                                  &adapter.tls_stride_bytes,
+                                                  &adapter.wls_base_va);
         }
     }
     int rc = adapter.execute_dispatch(&dctx);

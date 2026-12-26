@@ -76,6 +76,7 @@ struct NterpVulkendAdapter {
     uint64_t last_fault_va = 0;
     uint64_t wls_base_va = 0;
     uint64_t tls_base_va = 0;
+    uint32_t tls_stride_bytes = 0;
     uint64_t scoreboard_fuzz_seed = 0;
     uint64_t scoreboard_retirements = 0;
 
