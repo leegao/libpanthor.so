@@ -1,0 +1,144 @@
+name: Bookworm GFXReconstruct Bundle
+
+# Builds a portable Debian 12 (bookworm, GLIBC 2.36) GFXReconstruct bundle
+# containing the Vulkan capture layer (libVkLayer_gfxreconstruct.so + JSON),
+# gfxrecon-replay, gfxrecon-info, gfxrecon-convert, and gfxrecon-capture.py
+# so .gfxr frame captures can be recorded and replayed on any ICD (panvk +
+# libpanthor_emu, RADV, Lavapipe) inside offline Bookworm sandboxes.
+
+on:
+  push:
+    branches:
+      - gfxreconstruct-bookworm-package
+  workflow_dispatch:
+    inputs:
+      gfxreconstruct_ref:
+        description: 'LunarG/gfxreconstruct git tag, branch, or commit'
+        required: false
+        default: 'v1.0.5'
+        type: string
+      build_type:
+        description: 'CMake build type'
+        required: false
+        default: 'Release'
+        type: choice
+        options:
+          - Release
+          - RelWithDebInfo
+      split_chunk_mb:
+        description: 'Optional split size in MiB (0 = single .tar.xz)'
+        required: false
+        default: '0'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-gfxreconstruct-bookworm:
+    name: Build GFXReconstruct (Debian Bookworm amd64)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+
+    steps:
+      - name: Install Bookworm build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git cmake ninja-build g++ gcc pkg-config python3 \
+            xz-utils tar coreutils binutils file \
+            libvulkan-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-keysyms1-dev libxrandr-dev liblz4-dev libzstd-dev zlib1g-dev \
+            libxkbcommon-dev
+
+      - name: Clone LunarG/gfxreconstruct
+        shell: bash
+        env:
+          GFXRECON_REF: ${{ inputs.gfxreconstruct_ref || 'v1.0.5' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$GFXRECON_REF" \
+            --recurse-submodules --shallow-submodules \
+            https://github.com/LunarG/gfxreconstruct.git /tmp/gfxreconstruct
+          git -C /tmp/gfxreconstruct log -1 --oneline
+
+      - name: Configure and build GFXReconstruct
+        shell: bash
+        env:
+          BUILD_TYPE: ${{ inputs.build_type || 'Release' }}
+        run: |
+          set -euo pipefail
+          cmake -S /tmp/gfxreconstruct -B /tmp/gfxreconstruct-build -G Ninja \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DCMAKE_INSTALL_PREFIX=/tmp/gfxreconstruct-install \
+            -DBUILD_WERROR=OFF \
+            -DGFXRECON_ENABLE_OPENXR=OFF \
+            -DGFXRECON_INCLUDE_TEST_APPS=OFF
+          cmake --build /tmp/gfxreconstruct-build -j"$(nproc)"
+          cmake --install /tmp/gfxreconstruct-build
+
+      - name: Package portable Bookworm bundle
+        shell: bash
+        env:
+          GFXRECON_REF: ${{ inputs.gfxreconstruct_ref || 'v1.0.5' }}
+          SPLIT_CHUNK_MB: ${{ inputs.split_chunk_mb || '0' }}
+        run: |
+          set -euo pipefail
+          OUT=/tmp/gfxrecon-pkg
+          rm -rf "$OUT"
+          mkdir -p "$OUT/bin" "$OUT/lib" "$OUT/share/vulkan/explicit_layer.d"
+
+          cp -a /tmp/gfxreconstruct-install/bin/. "$OUT/bin/" || true
+          cp -a /tmp/gfxreconstruct-install/lib/. "$OUT/lib/" || true
+          if [ -d /tmp/gfxreconstruct-install/share/vulkan/explicit_layer.d ]; then
+            cp -a /tmp/gfxreconstruct-install/share/vulkan/explicit_layer.d/. \
+              "$OUT/share/vulkan/explicit_layer.d/"
+          fi
+          find "$OUT/bin" -type f -exec chmod +x {} + || true
+
+          # Normalize explicit layer JSON library_path to relative libVkLayer_gfxreconstruct.so
+          # or let env.sh rewrite it on extraction.
+          cat > "$OUT/env.sh" <<'EOF'
+          #!/usr/bin/env bash
+          GFXRECON_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          export GFXRECON_ROOT
+          export PATH="$GFXRECON_ROOT/bin:${PATH:-}"
+          export LD_LIBRARY_PATH="$GFXRECON_ROOT/lib:${LD_LIBRARY_PATH:-}"
+          LAYER_DIR="$GFXRECON_ROOT/share/vulkan/explicit_layer.d"
+          export VK_ADD_LAYER_PATH="$LAYER_DIR${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+          EOF
+          chmod +x "$OUT/env.sh"
+
+          cat > "$OUT/VERSION.txt" <<EOF
+          gfxreconstruct_ref=${GFXRECON_REF}
+          distro=debian:bookworm
+          arch=$(uname -m)
+          commit=$(git -C /tmp/gfxreconstruct rev-parse HEAD)
+          EOF
+
+          # Keep runtime tarball compact (strip unstripped debug symbols when Release)
+          find "$OUT/bin" "$OUT/lib" -type f -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null || true
+          find "$OUT/bin" -type f -exec sh -c 'file "$1" | grep -q ELF && strip --strip-unneeded "$1" || true' _ {} \;
+
+          mkdir -p /tmp/artifacts
+          ARCHIVE="/tmp/artifacts/gfxreconstruct-bookworm-amd64.tar.xz"
+          tar -C "$OUT" -cJf "$ARCHIVE" .
+          ls -lh "$ARCHIVE"
+
+          if [ "$SPLIT_CHUNK_MB" != "0" ]; then
+            split -b "${SPLIT_CHUNK_MB}m" -d -a 2 "$ARCHIVE" "${ARCHIVE}.part"
+            rm -f "$ARCHIVE"
+            ls -lh /tmp/artifacts/
+          fi
+
+      - name: Upload GFXReconstruct Bookworm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfxreconstruct-bookworm-amd64
+          path: /tmp/artifacts/*
+          if-no-files-found: error
+          retention-days: 30
