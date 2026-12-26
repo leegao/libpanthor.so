@@ -396,11 +396,20 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPANTHOR_BUILD_KERNEL_EMUS=ON
-          cmake --build build -j"$(nproc)" --target "$CMAKE_TARGET"
           if [ "$DRIVER" = "panvk" ]; then
+            cmake --build build -j"$(nproc)" --target "$CMAKE_TARGET"
             EMU_SO="build/libpanthor_emu.so"
           else
+            cmake --build build -j"$(nproc)" --target "$CMAKE_TARGET" VkLayer_panthor_spv_legalize
             EMU_SO="build/mali_kbase_ko/libmali_kbase_emu.so"
+            for f in \
+              build/tools/spv_legalize_layer/libVkLayer_panthor_spv_legalize.so \
+              build/tools/spv_legalize_layer/VkLayer_panthor_spv_legalize.json; do
+              if [ ! -f "$f" ]; then
+                echo "ERROR: expected build output missing: $f" >&2
+                exit 1
+              fi
+            done
           fi
           if [ ! -f "$EMU_SO" ]; then
             echo "ERROR: expected build output missing: $EMU_SO" >&2
@@ -469,8 +478,11 @@ jobs:
             REPLAY_RC=${PIPESTATUS[0]}
           else
             DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
+            SPV_LEGALIZE_DIR="$PWD/build/tools/spv_legalize_layer"
             LD_LIBRARY_PATH="$DDK_DIR:$PWD/build/mali_kbase_ko:$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             VK_LOADER_LAYERS_DISABLE='~implicit~' \
+            VK_ADD_LAYER_PATH="$SPV_LEGALIZE_DIR${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}" \
+            VK_INSTANCE_LAYERS="VK_LAYER_PANTHOR_spv_legalize${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}" \
             MALI_VULKAN_ICD_AUTO_BOOTSTRAP=1 \
             MALI_VULKAN_ICD_DDK_SO="$DDK_DIR/libGLES_mali.so" \
             VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \

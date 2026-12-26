@@ -65,6 +65,18 @@ case "$PANTHOR_DRIVER" in
         export LD_LIBRARY_PATH="$DDK_DIR:$REPO_ROOT/build/mali_kbase_ko${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         # External DDK r54p3 ICD's vkQueuePresentKHR is a no-op stub; enable host present by default.
         export VULKEND_WSI_HOST_PRESENT="${VULKEND_WSI_HOST_PRESENT:-1}"
+        # Legalize DXVK OpConstantComposite with spec-constant operands (rejected by strict DDK r54p3).
+        _spv_legalize_dir="$REPO_ROOT/build/tools/spv_legalize_layer"
+        if [[ -f "$_spv_legalize_dir/libVkLayer_panthor_spv_legalize.so" && -f "$_spv_legalize_dir/VkLayer_panthor_spv_legalize.json" ]]; then
+            if [[ ":${VK_ADD_LAYER_PATH:-}:" != *":$_spv_legalize_dir:"* ]]; then
+                export VK_ADD_LAYER_PATH="${_spv_legalize_dir}${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+            fi
+            if [[ ":${VK_INSTANCE_LAYERS:-}:" != *":VK_LAYER_PANTHOR_spv_legalize:"* ]]; then
+                export VK_INSTANCE_LAYERS="VK_LAYER_PANTHOR_spv_legalize${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
+            fi
+        else
+            echo "[run_dxvk_app] WARNING: VK_LAYER_PANTHOR_spv_legalize not found in $_spv_legalize_dir (build with: cmake --build build --target VkLayer_panthor_spv_legalize)." >&2
+        fi
         ;;
     *)
         echo "ERROR: unknown PANTHOR_DRIVER='$PANTHOR_DRIVER' (expected panvk or ddk_r54p3)" >&2
@@ -175,6 +187,8 @@ echo "[run_dxvk_app] VK_ICD_FILENAMES=$VK_ICD_FILENAMES" >&2
 if [[ "$PANTHOR_DRIVER" == "ddk_r54p3" ]]; then
     echo "[run_dxvk_app] MALI_VULKAN_ICD_DDK_SO=$MALI_VULKAN_ICD_DDK_SO" >&2
     echo "[run_dxvk_app] LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >&2
+    echo "[run_dxvk_app] VK_ADD_LAYER_PATH=${VK_ADD_LAYER_PATH:-}" >&2
+    echo "[run_dxvk_app] VK_INSTANCE_LAYERS=${VK_INSTANCE_LAYERS:-}" >&2
 fi
 echo "[run_dxvk_app] VULKEND_HOST_ICD=$VULKEND_HOST_ICD (source=$_icd_source)" >&2
 if [[ "${VULKEND_WSI_HOST_PRESENT:-0}" == "1" ]]; then
