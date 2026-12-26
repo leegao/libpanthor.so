@@ -67,6 +67,7 @@ vcpkg_installed/
 Testing/
 .cache/
 docs/*.md
+docs/checkpoints/
 mkarchive.sh
 predownloaded/
 third_party/prebuilts/vulkan_panfrost/
@@ -93,3 +94,5 @@ profile_bundle*
 vkcube_*.txt
 vkmark_*.txt
 log.txt
+LocalPrefs/
+Prefs/

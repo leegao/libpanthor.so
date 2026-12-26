@@ -1,0 +1,22 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_PANTHOR_frame_capture",
+        "type": "GLOBAL",
+        "library_path": "@VKFC_LAYER_LIB_PATH@",
+        "api_version": "1.3.0",
+        "implementation_version": "1",
+        "description": "Portable Vulkan-layer frame capture for cross-ICD replay via vk_frame_replay",
+        "functions": {
+            "vkGetInstanceProcAddr": "panthor_vkfc_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "panthor_vkfc_GetDeviceProcAddr",
+            "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+        },
+        "enable_environment": {
+            "VULKEND_VK_CAPTURE": "1"
+        },
+        "disable_environment": {
+            "VULKEND_VK_CAPTURE_DISABLE": "1"
+        }
+    }
+}

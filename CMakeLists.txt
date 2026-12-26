@@ -34,6 +34,7 @@ add_subdirectory("${VALHALL2SPIRV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/valhall2spi
 # Standalone headless WSI no-op Vulkan layer (decoupled from panthor_ko & mali_kbase_ko)
 add_subdirectory(tools/wsi_noop_layer)
 add_subdirectory(tools/wsi_host_present_layer)
+add_subdirectory(tools/vk_frame_capture)
 
 # Host Vulkan execution backend (decoupled from valhall2spirv; Phases V0-V3+)
 add_subdirectory(src/vulkend)
