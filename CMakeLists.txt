@@ -35,6 +35,7 @@ add_subdirectory("${VALHALL2SPIRV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/valhall2spi
 add_subdirectory(tools/wsi_noop_layer)
 add_subdirectory(tools/wsi_host_present_layer)
 add_subdirectory(tools/vk_frame_capture)
+add_subdirectory(tools/spv_legalize_layer)
 
 # Host Vulkan execution backend (decoupled from valhall2spirv; Phases V0-V3+)
 add_subdirectory(src/vulkend)
