@@ -1654,7 +1654,11 @@ bool emit_cfg_function_body(SpvModule &mod,
     }
 
     if (opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend) {
-        pre_mask |= (1ULL << 60);
+        pre_mask |= (1ULL << 59) | (1ULL << 60) | (1ULL << 61);
+    } else if (preload_mode == PreloadMode::Vertex) {
+        pre_mask |= (1ULL << 59) | (1ULL << 60) | (1ULL << 61) | (1ULL << 62);
+    } else if (preload_mode == PreloadMode::Compute) {
+        pre_mask |= (0xFFULL << 55);
     }
     uint64_t effective_cross_mask = live.cross_mask;
     if (use_subgroup_lockstep) {

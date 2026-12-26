@@ -3,6 +3,7 @@
 #include "valhall_spirv_lower_gen.h"
 
 #include <cstdio>
+#include <cstring>
 
 namespace v2s {
 
@@ -63,12 +64,36 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
             rule.op == VH_LOP_LD_CVT || rule.op == VH_LOP_ST_CVT ||
             rule.op == VH_LOP_LD_PKA || rule.op == VH_LOP_LEA_PKA) {
             for (uint8_t i = 0u; i < insn.num_srcs && i < 4u; ++i) {
-                if (is_gpr_src(insn.src[i])) reads |= (1ULL << gpr_src_idx(insn.src[i]));
+                if (is_gpr_src(insn.src[i])) {
+                    const uint8_t r0 = gpr_src_idx(insn.src[i]);
+                    reads |= (1ULL << r0);
+                    const bool is_va64_src0 =
+                        (i == 0u) &&
+                        (rule.op == VH_LOP_LD_CVT || rule.op == VH_LOP_ST_CVT ||
+                         rule.op == VH_LOP_LD_PKA || rule.op == VH_LOP_LEA_PKA);
+                    if (is_va64_src0 && r0 + 1u < 64u) {
+                        reads |= (1ULL << (r0 + 1u));
+                    }
+                }
             }
             const uint8_t sr = (insn.dst < 64u) ? insn.dst
                                                 : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-            const uint32_t cnt = (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LEA_TEX) ? 3u
-                               : (rule.op == VH_LOP_LEA_PKA ? 2u : 4u);
+            uint32_t cnt = 1u;
+            if (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LEA_TEX) {
+                cnt = 3u;
+            } else if (rule.op == VH_LOP_LEA_PKA) {
+                cnt = 2u;
+            } else if (rule.op == VH_LOP_LD_PKA) {
+                const uint32_t xfer = rule.mem_bytes ? static_cast<uint32_t>(rule.mem_bytes) : 0u;
+                cnt = xfer ? ((xfer + 3u) / 4u)
+                           : static_cast<uint32_t>(((insn.raw >> 33) & 7u) + 1u);
+                if (cnt > 4u) cnt = 4u;
+            } else {
+                const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+                const uint32_t reg_fmt = static_cast<uint32_t>((insn.raw >> 24) & 7u);
+                const bool is_16 = (reg_fmt == 3u || reg_fmt == 5u || reg_fmt == 7u);
+                cnt = std::min<uint32_t>(is_16 ? ((vecsize + 1u) / 2u) : vecsize, 4u);
+            }
             for (uint32_t r = 0u; r < cnt && sr + r < 64u; ++r) {
                 if (rule.op == VH_LOP_ST_CVT) reads |= (1ULL << (sr + r));
                 else writes |= (1ULL << (sr + r));
@@ -86,7 +111,9 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
             }
         }
         const uint32_t iclass = static_cast<uint32_t>((insn.raw >> 52) & 0x1Fu);
-        const bool is_var_tex = (iclass == 0x16u || iclass == 0x17u);
+        const bool is_var_tex = (iclass == 0x13u);
+        const char *op_nm = (insn.opcode < kVhTotalSpecs) ? kVhOpMeta[insn.opcode].name : nullptr;
+        const bool is_dual = (op_nm != nullptr && std::strstr(op_nm, "DUAL") != nullptr);
         const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
         const uint8_t sr_out = is_var_tex ? sr_in : static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
         if (!is_var_tex) {
@@ -94,7 +121,16 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
                 reads |= (1ULL << (sr_in + r));
             }
         }
-        for (uint32_t r = 0u; r < 4u && sr_out + r < 64u; ++r) {
+        uint32_t write_cnt = 0u;
+        if (is_dual || is_var_tex) {
+            write_cnt = static_cast<uint32_t>(((insn.raw >> 36) & 7u) + 1u);
+        } else {
+            const uint32_t wmask = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
+            const bool w32 = ((insn.raw >> 46) & 1u) != 0u;
+            const uint32_t ncomp = static_cast<uint32_t>(__builtin_popcount(wmask));
+            write_cnt = (ncomp == 0u) ? 0u : (w32 ? ncomp : ((ncomp + 1u) / 2u));
+        }
+        for (uint32_t r = 0u; r < write_cnt && sr_out + r < 64u; ++r) {
             writes |= (1ULL << (sr_out + r));
         }
         return;
@@ -109,8 +145,20 @@ void collect_insn_rw(const VhInsn &insn, uint64_t &reads, uint64_t &writes) noex
         if (rule.op == VH_LOP_BLEND || rule.op == VH_LOP_ST_TILE) {
             for (uint32_t r = 0u; r < 4u && sr + r < 64u; ++r) reads |= (1ULL << (sr + r));
             if (rule.op == VH_LOP_BLEND) reads |= (1ULL << 60u);
-        } else if (rule.op == VH_LOP_LD_VAR || rule.op == VH_LOP_LD_VAR_SPECIAL || rule.op == VH_LOP_LD_TILE) {
-            for (uint32_t r = 0u; r < 4u && sr + r < 64u; ++r) writes |= (1ULL << (sr + r));
+        } else if (rule.op == VH_LOP_LD_VAR) {
+            const bool is_f16 = (rule.op_flags & 8u) != 0u;
+            const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+            const uint32_t cnt = is_f16 ? ((vecsize + 1u) / 2u) : vecsize;
+            for (uint32_t r = 0u; r < cnt && sr + r < 64u; ++r) writes |= (1ULL << (sr + r));
+        } else if (rule.op == VH_LOP_LD_VAR_SPECIAL) {
+            const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+            for (uint32_t r = 0u; r < vecsize && sr + r < 64u; ++r) writes |= (1ULL << (sr + r));
+        } else if (rule.op == VH_LOP_LD_TILE) {
+            const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+            const uint32_t sr_cnt = static_cast<uint32_t>((insn.raw >> 33) & 7u);
+            const uint32_t regfmt = static_cast<uint32_t>((insn.raw >> 24) & 7u);
+            const uint32_t cnt = (sr_cnt == 2u || regfmt == 3u) ? 2u : vecsize;
+            for (uint32_t r = 0u; r < cnt && sr + r < 64u; ++r) writes |= (1ULL << (sr + r));
         } else if (rule.op == VH_LOP_ATEST) {
             if (sr < 64u) writes |= (1ULL << sr);
         }
@@ -406,6 +454,12 @@ SpvId VhHybridRegFile::read_gpr32(uint8_t reg) {
     if (cur_bb_ == 0u && preload_val_[r].valid()) {
         local_val_[r] = preload_val_[r];
         return preload_val_[r];
+    }
+    if (cur_bb_ != 0u && preload_val_[r].valid()) {
+        std::fprintf(stderr,
+                     "[EMU_FAIL_LOUD] [vh_liveness] preloaded r%u read in bb=%u without cross_mask_ bit (0x%016llx)\n",
+                     static_cast<unsigned>(r), static_cast<unsigned>(cur_bb_),
+                     static_cast<unsigned long long>(cross_mask_));
     }
     return mod_.const_u32(0u);
 }

@@ -12,6 +12,7 @@ struct VhSubgroupScanResult {
     bool uses_subgroup = false;
     bool uses_ballot = false;
     bool uses_shuffle = false;
+    bool uses_quad = false;
 };
 
 /** Scans `cfg` to determine required GroupNonUniform capabilities and built-ins. */

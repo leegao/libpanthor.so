@@ -1475,10 +1475,29 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                             return -1;
                         }
                     } else if (!is_allow_nterp_fallback_enabled()) {
-                        if (nterp::nterp_csf_gfx_try_fast_clear(gfx_mem, as_nr, fbd_va)) {
+                        static thread_local nterp::PreparedVulkendGfxPass clear_prep{};
+                        bool is_noop = false;
+                        const bool clear_ok = nterp::nterp_csf_gfx_prepare_vulkend_clear_only(
+                            gfx_mem, as_nr, fbd_va, &clear_prep, &is_noop, dbg_g);
+                        if (clear_ok && is_noop) {
                             (void)gfx_mem;
                             g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
                             return 0;
+                        }
+                        if (clear_ok && !clear_prep.passes.empty()) {
+                            const int crc = g_vulkend_router.try_run_graphics(st, clear_prep);
+                            if (crc == 0) {
+                                (void)gfx_mem;
+                                g_graphics_vulkend_routed.fetch_add(1u, std::memory_order_relaxed);
+                                g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
+                                return 0;
+                            }
+                            g_graphics_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+                            std::fprintf(stderr,
+                                         "[nterp_csf_bridge] VULKEND_GFX_FAIL_EARLY fbd=0x%llx draws=0 clear_only=1 rc=%d (set PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=1 to opt into nterp fallback)\n",
+                                         static_cast<unsigned long long>(fbd_va), crc);
+                            (void)gfx_mem;
+                            return -1;
                         }
                         g_graphics_fallbacks.fetch_add(1u, std::memory_order_relaxed);
                         std::fprintf(stderr,

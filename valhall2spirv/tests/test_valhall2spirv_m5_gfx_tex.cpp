@@ -1140,40 +1140,63 @@ void test_graphics_live_vulkend() {
         std::printf("[PASS] Phase 2B: Secondary varying ST_CVT byte_off=192 declares Location 12 + VS live-in r62\n");
     }
 
-    // Pass I: Fragment 2x2 quad CLPER (sg_size=4) must NOT emit OpGroupNonUniformBallot
-    // (which excludes helper invocations and breaks edge dFdx/dFdy).
+    // Pass I: Fragment 2x2 quad CLPER (sg_size=4) uses QuadSwap (lane_op=1) / QuadBroadcast
+    // (lane_op=0) with GroupNonUniformQuad so helper invocations participate without Shuffle/Ballot.
     {
         const uint16_t op_clper = find_op_by_name("CLPER");
-        const uint64_t fs_clper[2] = {
-            encode_vh_op(op_clper, 0u, 1u, 2u, 0u, 0u, (1ULL << 36) /* sg_enc=1 -> sg_size=4 */),
-            encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, (4ULL << 33)),
-        };
-        v2s::VhCfgTranslateOptions fopts{};
-        fopts.gpu_arch = 11u;
-        fopts.stage = v2s::VhShaderStage::Fragment;
-        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
-        fopts.validate_spirv = true;
-        std::vector<uint32_t> spv;
-        v2s::VhCfgDiag diag{};
-        const auto st_clper = v2s::vh_translate_shader_cfg(fs_clper, 2u, fopts, spv, nullptr, &diag);
-        if (st_clper != v2s::VhCfgStatus::Ok) {
-            std::fprintf(stderr, "Pass I CLPER diag: %s\n", diag.message.c_str());
-        }
-        CHECK(st_clper == v2s::VhCfgStatus::Ok);
-        bool found_ballot = false;
-        size_t pos = 5u;
-        while (pos < spv.size()) {
-            uint32_t hdr = spv[pos];
-            uint32_t wc = hdr >> 16;
-            uint32_t op = hdr & 0xFFFFu;
-            if (wc == 0u || pos + wc > spv.size()) break;
-            if (op == 339u /* OpGroupNonUniformBallot */) {
-                found_ballot = true;
+        for (uint32_t lane_op = 0u; lane_op <= 1u; ++lane_op) {
+            const uint64_t fs_clper[2] = {
+                encode_vh_op(op_clper, 0u, 1u, 2u, 0u, 0u,
+                             (1ULL << 36) /* sg_enc=1 -> sg_size=4 */ |
+                             (static_cast<uint64_t>(lane_op) << 32)),
+                encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, (4ULL << 33)),
+            };
+            v2s::VhCfgTranslateOptions fopts{};
+            fopts.gpu_arch = 11u;
+            fopts.stage = v2s::VhShaderStage::Fragment;
+            fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+            fopts.validate_spirv = true;
+            std::vector<uint32_t> spv;
+            v2s::VhCfgDiag diag{};
+            const auto st_clper = v2s::vh_translate_shader_cfg(fs_clper, 2u, fopts, spv, nullptr, &diag);
+            if (st_clper != v2s::VhCfgStatus::Ok) {
+                std::fprintf(stderr, "Pass I CLPER lane_op=%u diag: %s\n", lane_op, diag.message.c_str());
             }
-            pos += wc;
+            CHECK(st_clper == v2s::VhCfgStatus::Ok);
+            bool found_ballot = false;
+            bool found_shuffle = false;
+            bool found_quad_cap = false;
+            bool found_quad_swap = false;
+            bool found_quad_bcast = false;
+            size_t pos = 5u;
+            while (pos < spv.size()) {
+                uint32_t hdr = spv[pos];
+                uint32_t wc = hdr >> 16;
+                uint32_t op = hdr & 0xFFFFu;
+                if (wc == 0u || pos + wc > spv.size()) break;
+                if (op == 17u /* OpCapability */ && wc >= 2u && spv[pos + 1u] == 68u /* GroupNonUniformQuad */) {
+                    found_quad_cap = true;
+                } else if (op == 339u /* OpGroupNonUniformBallot */) {
+                    found_ballot = true;
+                } else if (op == 345u /* OpGroupNonUniformShuffle */) {
+                    found_shuffle = true;
+                } else if (op == 365u /* OpGroupNonUniformQuadBroadcast */) {
+                    found_quad_bcast = true;
+                } else if (op == 366u /* OpGroupNonUniformQuadSwap */) {
+                    found_quad_swap = true;
+                }
+                pos += wc;
+            }
+            CHECK(found_quad_cap);
+            CHECK(!found_ballot);
+            CHECK(!found_shuffle);
+            if (lane_op == 1u) {
+                CHECK(found_quad_swap);
+            } else {
+                CHECK(found_quad_bcast);
+            }
         }
-        CHECK(!found_ballot);
-        std::printf("[PASS] Fragment 2x2 quad CLPER preserves helper invocations (no Ballot mask)\n");
+        std::printf("[PASS] Fragment 2x2 quad CLPER uses QuadSwap/QuadBroadcast (GroupNonUniformQuad, no Ballot/Shuffle)\n");
     }
 
     // Pass J: Special FAU 0xE2 (fau_page=3 -> lane_id) in Fragment shader must declare
@@ -1741,6 +1764,212 @@ int main() {
         }
         CHECK(has_const_20);
         std::printf("[PASS] v106 Multi-mip TEX_SINGLE & TEX_FETCH explicit-LOD BDA lowering + spirv-val verified\n");
+    }
+
+    {
+        /* Regression test: liveness must NOT over-kill r60 on 1-word LD_PKA.i32 r58 or
+         * VAR_TEX_BUF_SINGLE (iclass=0x13), so ATEST r60 in a later block keeps r60 live. */
+        const uint64_t liveness_frag_code[] = {
+            0x006a800018000000ULL | (58ULL << 40) | (1ULL << 33) | (0x82ULL << 8) | 0x80ULL, /* LD_PKA.i32 r58, u0, u2 */
+            0x001fc00000000000ULL | (1ULL << 36) | (1ULL << 8) | 0x80ULL,                    /* BRANCHZ u0, +2 (raw_off=1 -> pc=3) */
+            0x0930883021c02086ULL,                                                           /* VAR_TEX_BUF_SINGLE r8..r11 */
+            0x087dbc0200ead07cULL,                                                           /* ATEST r60, r60, ... */
+        };
+        v2s::VhCfg cfg{};
+        v2s::VhCfgDiag cfg_diag{};
+        const auto cfg_st = v2s::vh_build_cfg(liveness_frag_code, 4u, 11u, cfg, &cfg_diag);
+        if (cfg_st != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "r60 vh_build_cfg fail: %s\n", cfg_diag.message.c_str());
+        }
+        CHECK(cfg_st == v2s::VhCfgStatus::Ok);
+        v2s::VhLivenessInfo live{};
+        v2s::vh_compute_liveness(cfg, 0xFULL, (1ULL << 59) | (1ULL << 60) | (1ULL << 61), live);
+        CHECK((live.cross_mask & (1ULL << 60)) != 0ULL);
+
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = v2s::VhShaderStage::Fragment;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.frag_use_bda_tex = true;
+        opts.validate_spirv = true;
+
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        auto st = v2s::vh_translate_shader_cfg(liveness_frag_code, 4u, opts, spv, nullptr, &diag);
+        if (st != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "r60 liveness/VAR_TEX_BUF_SINGLE fail: %s\n", diag.message.c_str());
+        }
+        CHECK(st == v2s::VhCfgStatus::Ok);
+        /* Verify no OpSelect picks %uint_0 on both arms (ATEST killed-r60 signature). */
+        uint32_t zero_const_id = 0u;
+        uint32_t t_u32_id = 0u;
+        for (size_t pos = 5; pos < spv.size(); ) {
+            const uint32_t wc = spv[pos] >> 16;
+            const uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+            if (wc == 0 || pos + wc > spv.size()) break;
+            if (op == 21u /* OpTypeInt */ && wc == 4u && spv[pos + 2] == 32u && spv[pos + 3] == 0u) {
+                t_u32_id = spv[pos + 1];
+            } else if (op == 43u /* OpConstant */ && wc == 4u && spv[pos + 1] == t_u32_id && spv[pos + 3] == 0u) {
+                zero_const_id = spv[pos + 2];
+            } else if (op == 169u /* OpSelect */ && wc == 6u && zero_const_id != 0u) {
+                CHECK(!(spv[pos + 4] == zero_const_id && spv[pos + 5] == zero_const_id));
+            }
+            pos += wc;
+        }
+        std::printf("[PASS] r60 liveness (LD_PKA.i32 + VAR_TEX_BUF_SINGLE + ATEST) + spirv-val verified\n");
+    }
+
+    {
+        /* Regression test: real Spiritfall TEX_DUAL (0x092fc26613c8a096) emits TWO texture samples
+         * in both BDA (frag_use_bda_tex=true) and VhTexLower (frag_use_bda_tex=false) modes. */
+        const uint64_t dual_code[] = {
+            0x092fc26613c8a096ULL, /* TEX_DUAL.2d.f32.rgba.f32.rgb r8..r14, r2.., u6 */
+        };
+        for (int mode = 0; mode < 2; ++mode) {
+            v2s::VhCfgTranslateOptions opts{};
+            opts.gpu_arch = 11u;
+            opts.stage = v2s::VhShaderStage::Fragment;
+            opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+            opts.frag_use_bda_tex = (mode == 0);
+            opts.validate_spirv = true;
+            std::vector<uint32_t> spv;
+            v2s::VhCfgDiag diag{};
+            auto st = v2s::vh_translate_shader_cfg(dual_code, 1u, opts, spv, nullptr, &diag);
+            if (st != v2s::VhCfgStatus::Ok) {
+                std::fprintf(stderr, "TEX_DUAL mode=%d fail: %s\n", mode, diag.message.c_str());
+            }
+            CHECK(st == v2s::VhCfgStatus::Ok);
+            uint32_t sample_calls = 0u;
+            uint32_t fn_calls_v4u = 0u;
+            for (size_t pos = 5; pos < spv.size(); ) {
+                const uint32_t wc = spv[pos] >> 16;
+                const uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+                if (wc == 0 || pos + wc > spv.size()) break;
+                if (op == 87u /* OpImageSampleImplicitLod */ || op == 88u /* OpImageSampleExplicitLod */) {
+                    ++sample_calls;
+                } else if (op == 57u /* OpFunctionCall */ && wc >= 15u) {
+                    /* fn_tex_single_bda takes 11 args (wc = 4 + 11 = 15). */
+                    ++fn_calls_v4u;
+                }
+                pos += wc;
+            }
+            if (mode == 0) {
+                CHECK(fn_calls_v4u >= 2u);
+            } else {
+                CHECK(sample_calls >= 2u);
+            }
+        }
+        std::printf("[PASS] TEX_DUAL (0x092fc26613c8a096) dual-sample lowering (BDA + VhTexLower) verified\n");
+    }
+
+    {
+        /* Regression test: LD_CVT & ST_CVT full Mali Internal Conversion decoding + spirv-val. */
+        const uint64_t cvt_code[] = {
+            0x0070800000000000ULL | (0ULL << 40) | (4ULL << 33) | (3ULL << 28) | (2ULL << 24) | (0x82ULL << 16) | 0x80ULL, /* LD_CVT.f32.v4 r0, u0, u2 */
+            0x0071400000000000ULL | (0ULL << 40) | (2ULL << 33) | (3ULL << 28) | (3ULL << 24) | (0x82ULL << 16) | 0x80ULL, /* ST_CVT.f16.v4 r0, u0, u2 */
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.stage = v2s::VhShaderStage::Compute;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.validate_spirv = true;
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        auto st = v2s::vh_translate_shader_cfg(cvt_code, 2u, opts, spv, nullptr, &diag);
+        if (st != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "LD_CVT/ST_CVT Mali format decode fail: %s\n", diag.message.c_str());
+        }
+        CHECK(st == v2s::VhCfgStatus::Ok);
+        /* Verify Constant=95 short-circuit and Mali RGB Component Order constants (0000=231, 0001=230, RGB1=16). */
+        bool has_const_95 = false;
+        bool has_const_231 = false;
+        bool has_const_230 = false;
+        bool has_const_16 = false;
+        for (size_t pos = 5; pos < spv.size(); ) {
+            const uint32_t wc = spv[pos] >> 16;
+            const uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+            if (wc == 0 || pos + wc > spv.size()) break;
+            if (op == 43u && wc == 4u) {
+                if (spv[pos + 3] == 95u) has_const_95 = true;
+                else if (spv[pos + 3] == 231u) has_const_231 = true;
+                else if (spv[pos + 3] == 230u) has_const_230 = true;
+                else if (spv[pos + 3] == 16u) has_const_16 = true;
+            }
+            pos += wc;
+        }
+        CHECK(has_const_95 && has_const_231 && has_const_230 && has_const_16);
+        std::printf("[PASS] LD_CVT/ST_CVT full Mali Internal Conversion + Constant=95 + RGB order (231/230/16) + spirv-val verified\n");
+    }
+
+    {
+        /* Regression test: VAR_TEX_BUF_SINGLE small-constant offsets (0xC0->loc 0, 0xCC->0x13121110->loc 1)
+         * and split IDVS vary_code writing boff=0x80 (Location 8 -> vary_priv_words_[32..35]). */
+        auto has_input_loc = [](const std::vector<uint32_t> &spv, uint32_t loc) -> bool {
+            for (size_t pos = 5; pos < spv.size(); ) {
+                const uint32_t wc = spv[pos] >> 16;
+                const uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+                if (wc == 0 || pos + wc > spv.size()) break;
+                if (op == 71u /* OpDecorate */ && wc >= 4u &&
+                    spv[pos + 2] == 30u /* Location */ && spv[pos + 3] == loc) {
+                    return true;
+                }
+                pos += wc;
+            }
+            return false;
+        };
+
+        const uint64_t fs_var_tex_c0[] = {
+            0x0930883021c02086ULL, /* VAR_TEX_BUF_SINGLE src[2]=0xC0 -> loc 0 */
+        };
+        const uint64_t fs_var_tex_cc[] = {
+            (0x0930883021c02086ULL & ~(0xFFULL << 16)) | (0xCCULL << 16), /* src[2]=0xCC -> 0x13121110 -> loc 1 */
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.frag_use_bda_tex = false;
+        fopts.validate_spirv = true;
+
+        std::vector<uint32_t> spv_c0, spv_cc;
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_var_tex_c0, 1u, fopts, spv_c0, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        CHECK(has_input_loc(spv_c0, 0u));
+        CHECK(!has_input_loc(spv_c0, 1u));
+
+        CHECK(v2s::vh_translate_shader_cfg(fs_var_tex_cc, 1u, fopts, spv_cc, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        CHECK(has_input_loc(spv_cc, 1u));
+
+        const uint16_t op_lea_buf_imm = find_op_by_name("LEA_BUF_IMM");
+        const uint16_t op_store_i128  = find_op_by_name("STORE", "i128");
+        const uint16_t op_st_cvt      = find_op_by_name("ST_CVT");
+        CHECK(op_lea_buf_imm != UINT16_MAX && op_store_i128 != UINT16_MAX && op_st_cvt != UINT16_MAX);
+        auto encode_lea_buf = [&](uint8_t dst, uint8_t src0, uint32_t tbl, uint32_t idx) -> uint64_t {
+            uint64_t w = encode_vh_op(op_lea_buf_imm, dst, src0, 0u, 0u, 0u);
+            w = (w & ~(0xFULL << 8)) | (static_cast<uint64_t>(tbl & 0xFu) << 8);
+            w = (w & ~(0xFULL << 12)) | (static_cast<uint64_t>(idx & 0xFu) << 12);
+            return w;
+        };
+        const uint64_t vs_pos[] = {
+            encode_lea_buf(4u, 59u, 61u, 0u),
+            encode_vh_op(op_store_i128, 0u, 4u, 0u, 0u, 0u),
+        };
+        const uint64_t vs_vary_loc8[] = {
+            encode_vh_op(op_st_cvt, 0u, 0u, 0u, 0u, 15u, (0x80ULL << 8) | (1ULL << 24)),
+        };
+        v2s::VhCfgTranslateOptions vopts{};
+        vopts.gpu_arch = 11u;
+        vopts.stage = v2s::VhShaderStage::Vertex;
+        vopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        vopts.vs_use_bda_attr = true;
+        vopts.idvs_screen_space_pos = true;
+        vopts.secondary_words = vs_vary_loc8;
+        vopts.secondary_word_count = 1u;
+        vopts.validate_spirv = true;
+        std::vector<uint32_t> spv_vs;
+        CHECK(v2s::vh_translate_shader_cfg(vs_pos, 2u, vopts, spv_vs, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        CHECK(has_input_loc(spv_vs, 8u));
+        std::printf("[PASS] VAR_TEX_BUF_SINGLE small-const (0xC0->loc0, 0xCC->loc1) + split IDVS boff=0x80 (loc8) + spirv-val verified\n");
     }
 
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");

@@ -86,8 +86,8 @@ VhTexScanResult vh_scan_tex_usage(const VhCfg &cfg) noexcept {
             if (iclass == 0x13u) {
                 const bool is_var_buf = (((insn.raw >> 48) & 8u) == 0u);
                 if (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u) {
-                    const uint32_t loc = var_tex_off_to_loc(
-                        static_cast<uint32_t>(insn.src[2] - 0xC0u), is_var_buf);
+                    const uint32_t raw_off = VhLowerCtx::small_constant_bits(insn.src[2] & 0x1Fu, 11u);
+                    const uint32_t loc = var_tex_off_to_loc(raw_off, is_var_buf);
                     res.var_tex_loc_mask |= (1u << loc);
                 } else if (insn.num_srcs >= 3u && insn.src[2] != 0xFFu) {
                     // FAU/GPR varying offset: any location 0..15 may be referenced at runtime.
@@ -318,12 +318,31 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
 
     const uint32_t iclass = static_cast<uint32_t>((insn.raw >> 52) & 0x1Fu);
     const bool is_var_tex = (iclass == 0x13u);
+    const char *op_name = (insn.opcode < kVhTotalSpecs) ? kVhOpMeta[insn.opcode].name : nullptr;
+    const bool is_dual = (op_name != nullptr && std::strstr(op_name, "DUAL") != nullptr);
     const uint8_t sr_in = static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
     const uint8_t sr_out = is_var_tex ? sr_in : static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
     const bool reg_w32 = is_var_tex ? (((insn.raw >> 24) & 1u) != 0u)
                                     : (((insn.raw >> 46) & 1u) != 0u);
+    const bool sec_w32 = is_var_tex ? (((insn.raw >> 25) & 1u) != 0u)
+                                    : (((insn.raw >> 47) & 1u) != 0u);
     uint32_t write_mask = static_cast<uint32_t>((insn.raw >> 22) & 0xFu);
-    if (is_var_tex) {
+    uint32_t pri_regs = 0u;
+    uint32_t sec_write_mask = 0u;
+    if (is_dual) {
+        const uint32_t total_regs = static_cast<uint32_t>(((insn.raw >> 36) & 7u) + 1u);
+        if (is_var_tex) {
+            write_mask = 0xFu;
+            pri_regs = reg_w32 ? 4u : 2u;
+        } else {
+            if (write_mask == 0u) write_mask = 0xFu;
+            const uint32_t pri_pop = static_cast<uint32_t>(__builtin_popcount(write_mask));
+            pri_regs = pri_pop ? (((pri_pop - 1u) >> (reg_w32 ? 0u : 1u)) + 1u) : 0u;
+        }
+        const uint32_t sec_regs = (total_regs > pri_regs) ? (total_regs - pri_regs) : 0u;
+        const uint32_t sec_chans = std::min<uint32_t>(4u, sec_regs << (sec_w32 ? 0u : 1u));
+        sec_write_mask = sec_chans ? ((1u << sec_chans) - 1u) : 0u;
+    } else if (is_var_tex) {
         const uint32_t nregs = static_cast<uint32_t>(((insn.raw >> 36) & 7u) + 1u);
         const uint32_t ncomps = std::min<uint32_t>(4u, nregs << (reg_w32 ? 0u : 1u));
         write_mask = (1u << ncomps) - 1u;
@@ -335,16 +354,31 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
     // Extract texture & sampler indices from compact/wide Valhall handle in src[0].
     // Compact (wide=0): bits [26:16] = tex_idx, bits [10:0] = samp_idx.
     // Wide    (wide=1): hi32 [23:0]  = tex_idx, lo32 [23:0] = samp_idx.
+    // TEX_DUAL / VAR_TEX_*_DUAL always pack two compact 32-bit handles: lo32=primary, hi32=secondary.
     SpvId tex_idx = mod_.const_u32(0u);
     SpvId samp_idx = mod_.const_u32(0u);
-    const bool is_wide = ((insn.raw >> 8) & 1u) != 0u;
+    SpvId sec_tex_idx = mod_.const_u32(0u);
+    SpvId sec_samp_idx = mod_.const_u32(0u);
+    const bool is_wide = !is_dual && (((insn.raw >> 8) & 1u) != 0u);
     if (insn.num_srcs >= 1u && insn.src[0] != 0xFFu) {
         const SpvId h_lo = ctx.decode_src32(insn.src[0], insn.fau_page);
-        if (is_wide) {
-            samp_idx = mod_.emit_bitwise_and(t_u32, h_lo, mod_.const_u32(0xFFFFFFu));
+        if (is_wide || is_dual) {
             const uint8_t s0 = insn.src[0];
+            SpvId h_hi = mod_.const_u32(0u);
             if (s0 < 63u || (s0 >= 0x80u && s0 < 0xBFu)) {
-                const SpvId h_hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+                h_hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+            }
+            if (is_dual) {
+                tex_idx = mod_.emit_bitwise_and(t_u32,
+                                                mod_.emit_shift_right_logical(t_u32, h_lo, mod_.const_u32(16u)),
+                                                mod_.const_u32(0x7FFu));
+                samp_idx = mod_.emit_bitwise_and(t_u32, h_lo, mod_.const_u32(0x7FFu));
+                sec_tex_idx = mod_.emit_bitwise_and(t_u32,
+                                                    mod_.emit_shift_right_logical(t_u32, h_hi, mod_.const_u32(16u)),
+                                                    mod_.const_u32(0x7FFu));
+                sec_samp_idx = mod_.emit_bitwise_and(t_u32, h_hi, mod_.const_u32(0x7FFu));
+            } else {
+                samp_idx = mod_.emit_bitwise_and(t_u32, h_lo, mod_.const_u32(0xFFFFFFu));
                 tex_idx = mod_.emit_bitwise_and(t_u32, h_hi, mod_.const_u32(0xFFFFFFu));
             }
         } else {
@@ -402,8 +436,9 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
         const bool is_var_buf = (((insn.raw >> 48) & 8u) == 0u);
         SpvId v4{};
         if (insn.num_srcs >= 3u && insn.src[2] >= 0xC0u && insn.src[2] < 0xE0u) {
-            const uint32_t loc = var_tex_off_to_loc(
-                static_cast<uint32_t>(insn.src[2] - 0xC0u), is_var_buf);
+            const uint32_t raw_off = VhLowerCtx::small_constant_bits(
+                insn.src[2] & 0x1Fu, ctx.gpu_arch());
+            const uint32_t loc = var_tex_off_to_loc(raw_off, is_var_buf);
             v4 = varying_fetch_(loc, false);
         } else if (insn.num_srcs >= 3u && insn.src[2] != 0xFFu) {
             const SpvId raw_off = ctx.decode_src32(insn.src[2], insn.fau_page);
@@ -416,13 +451,13 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
                 const SpvId base_loc = mod_.emit_bitwise_and(
                     t_u32,
                     mod_.emit_shift_right_logical(t_u32, raw_off, mod_.const_u32(4u)),
-                    mod_.const_u32(7u));
-                const SpvId hi_loc = mod_.emit_i_add(t_u32, base_loc, mod_.const_u32(8u));
+                    mod_.const_u32(15u));
+                const SpvId hi_loc = mod_.emit_i_add(t_u32, base_loc, mod_.const_u32(16u));
                 loc_id = mod_.emit_select(t_u32, has_sub, hi_loc, base_loc);
             }
             v4 = varying_fetch_(0u, false);
             const SpvTypeId t_bool = mod_.type_bool();
-            for (uint32_t cand = 1u; cand < 16u; ++cand) {
+            for (uint32_t cand = 1u; cand < 32u; ++cand) {
                 const SpvId cand_v4 = varying_fetch_(cand, false);
                 const SpvId is_cand = mod_.emit_i_equal(t_bool, loc_id, mod_.const_u32(cand));
                 v4 = mod_.emit_select(t_v4f32, is_cand, cand_v4, v4);
@@ -510,6 +545,7 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
     };
 
     SpvId texel{0u};
+    SpvId sec_texel{0u};
     if (lop == VH_LOP_TEX_GATHER) {
         if (compare_en) {
             texel = mod_.emit_image_dref_gather(t_v4f32, sampled, coord, dref_f32);
@@ -519,7 +555,6 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
         }
     } else if (lop == VH_LOP_TEX_OTHER) {
         // Distinguish TEX_GRADIENT / VAR_TEX_*_GRADIENT vs TEX_DUAL / TEX_WEIGHTS via opcode metadata.
-        const char *op_name = kVhOpMeta[insn.opcode].name;
         const bool is_grad = (op_name && std::strstr(op_name, "GRADIENT") != nullptr);
         if (is_grad) {
             const uint32_t gw = grad_vec_width(dk);
@@ -543,13 +578,30 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
             texel = mod_.emit_image_sample_explicit_lod(t_v4f32, sampled, coord,
                                                         spv::ImageOperandsMask::Grad, grad_w);
         } else {
-            // TEX_DUAL / VAR_TEX_*_DUAL / TEX_WEIGHTS
-            if (is_fragment_stage_) {
-                texel = mod_.emit_image_sample_implicit_lod(t_v4f32, sampled, coord);
-            } else {
-                const uint32_t lod_w[1] = {mod_.const_f32(0.0f).raw()};
-                texel = mod_.emit_image_sample_explicit_lod(t_v4f32, sampled, coord,
-                                                            spv::ImageOperandsMask::Lod, lod_w);
+            auto sample_with_lod = [&](SpvId s_img) -> SpvId {
+                if (lod_mode == 4u) {
+                    const uint32_t lod_w[1] = {lod_or_bias_f32.raw()};
+                    return mod_.emit_image_sample_explicit_lod(t_v4f32, s_img, coord,
+                                                               spv::ImageOperandsMask::Lod, lod_w);
+                }
+                if (lod_mode == 0u || !is_fragment_stage_) {
+                    const uint32_t lod_w[1] = {mod_.const_f32(0.0f).raw()};
+                    return mod_.emit_image_sample_explicit_lod(t_v4f32, s_img, coord,
+                                                               spv::ImageOperandsMask::Lod, lod_w);
+                }
+                if (lod_mode == 5u || lod_mode == 7u) {
+                    const uint32_t bias_w[1] = {lod_or_bias_f32.raw()};
+                    return mod_.emit_image_sample_implicit_lod(t_v4f32, s_img, coord,
+                                                               spv::ImageOperandsMask::Bias, bias_w);
+                }
+                return mod_.emit_image_sample_implicit_lod(t_v4f32, s_img, coord);
+            };
+            texel = sample_with_lod(sampled);
+            if (is_dual && sec_write_mask != 0u) {
+                const SpvId sec_img = load_sampled_image(dk, sec_tex_idx);
+                const SpvId sec_samp = load_sampler(sec_samp_idx);
+                const SpvId sec_sampled = mod_.emit_sampled_image(t_simg, sec_img, sec_samp);
+                sec_texel = sample_with_lod(sec_sampled);
             }
         }
     } else if (compare_en) {
@@ -582,6 +634,9 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
     }
 
     write_tex_result(ctx, sr_out, texel, write_mask, reg_w32);
+    if (is_dual && sec_write_mask != 0u && sec_texel.valid() && sr_out + pri_regs < 64u) {
+        write_tex_result(ctx, static_cast<uint8_t>(sr_out + pri_regs), sec_texel, sec_write_mask, sec_w32);
+    }
     return !mod_.oom();
 }
 
@@ -624,13 +679,6 @@ bool VhTexLower::lower_lea_tex(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm)
         ctx.regs().write_gpr32(sr_out + 2u, mod_.const_u32(0u));
     }
     return !mod_.oom();
-}
-
-uint32_t var_tex_off_to_loc(uint32_t raw_off, bool is_var_buf) noexcept {
-    if (!is_var_buf) {
-        return raw_off & 0xFu;
-    }
-    return ((raw_off & 15u) != 0u) ? (16u + ((raw_off / 16u) & 15u)) : ((raw_off / 16u) & 15u);
 }
 
 }  // namespace v2s

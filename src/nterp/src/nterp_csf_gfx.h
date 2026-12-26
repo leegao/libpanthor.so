@@ -78,6 +78,17 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                                    PreparedVulkendGfxPass *out,
                                    int debug_log) noexcept;
 
+/**
+ * Prepares a zero-draw FBD clear pass (color and/or depth/stencil, linear/U-interleaved/AFBC)
+ * as a `clear_only` vulkend_graphics_pass_t. Sets `*out_is_noop = true` if no attachment clears.
+ */
+bool nterp_csf_gfx_prepare_vulkend_clear_only(struct vulkend_mem *mem,
+                                              uint32_t as_nr,
+                                              uint64_t fbd_va,
+                                              PreparedVulkendGfxPass *out,
+                                              bool *out_is_noop,
+                                              int debug_log) noexcept;
+
 /** Consumes queued draws for tiler_va after vulkend_exec_graphics() succeeds. */
 void nterp_csf_gfx_consume_tiler_queue(uint64_t tiler_va) noexcept;
 

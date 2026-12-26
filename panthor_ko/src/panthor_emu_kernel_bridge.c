@@ -696,8 +696,9 @@ static void panthor_bo_gen_flush_vm_bind_unmaps(struct drm_file *filp,
 		if (op->bo_handle == 0 && op->size > 0) {
 			if (nterp_csf_bridge_flush_va_range)
 				nterp_csf_bridge_flush_va_range(op->va, (size_t)op->size);
-			if (nterp_csf_bridge_notify_va_unmap && as_nr >= 0)
-				nterp_csf_bridge_notify_va_unmap((uint32_t)as_nr, op->va, (size_t)op->size);
+			if (nterp_csf_bridge_notify_va_unmap)
+				nterp_csf_bridge_notify_va_unmap((as_nr >= 0) ? (uint32_t)as_nr : UINT32_MAX,
+								 op->va, (size_t)op->size);
 		}
 	}
 }
@@ -884,6 +885,36 @@ static void panthor_bo_gen_on_vm_bind(const struct drm_panthor_vm_bind *vb)
 		}
 	}
 	pthread_mutex_unlock(&g_bo_gen_lock);
+}
+
+static void panthor_bo_gen_on_gem_close(uint32_t handle)
+{
+	if (handle == 0)
+		return;
+	uint64_t va0 = 0, va1 = 0;
+	pthread_mutex_lock(&g_bo_gen_lock);
+	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
+		if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == handle) {
+			if (g_bo_gen_slots[i].va_end > g_bo_gen_slots[i].va_start) {
+				va0 = g_bo_gen_slots[i].va_start;
+				va1 = g_bo_gen_slots[i].va_end;
+			}
+			if (g_bo_gen_slots[i].is_prime_exported) {
+				g_bo_gen_slots[i].is_prime_exported = false;
+				__atomic_fetch_sub(&g_prime_exported_count, 1, __ATOMIC_RELEASE);
+			}
+			g_bo_gen_slots[i].in_use = false;
+			g_bo_gen_slots[i].handle = 0;
+			g_bo_gen_slots[i].va_start = 0;
+			g_bo_gen_slots[i].va_end = 0;
+			g_bo_gen_slots[i].write_gen++;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_bo_gen_lock);
+	if (va1 > va0 && nterp_csf_bridge_notify_va_unmap) {
+		nterp_csf_bridge_notify_va_unmap(UINT32_MAX, va0, (size_t)(va1 - va0));
+	}
 }
 
 __attribute__((visibility("default")))
@@ -1641,8 +1672,10 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 	}
 	if (nr == _IOC_NR(DRM_IOCTL_GEM_CLOSE)) {
 		struct drm_gem_close *gc = (struct drm_gem_close *)arg;
+		uint32_t close_handle = gc->handle;
 		pthread_mutex_unlock(&g_emu.lock);
-		ret = drm_gem_handle_delete(filp, gc->handle);
+		panthor_bo_gen_on_gem_close(close_handle);
+		ret = drm_gem_handle_delete(filp, close_handle);
 		if (ret < 0) { errno = -ret; return -1; }
 		return 0;
 	}

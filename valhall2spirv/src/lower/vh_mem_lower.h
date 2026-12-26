@@ -235,7 +235,23 @@ private:
     bool lower_ld_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm, uint32_t pc_index, bool is_attr = false);
     bool lower_st_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index);
     bool lower_ld_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index);
-    bool lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index, bool is_tex_single = false);
+    struct MaliCvtInfo {
+        SpvId bpp{0u};
+        SpvId unpack_mode{0u};
+        SpvId is_int{0u};
+        SpvId is_raw{0u};
+        SpvId is_const{0u};
+        SpvId is_srgb{0u};
+    };
+    MaliCvtInfo emit_decode_mali_cvt(SpvId cvt_u32, uint32_t def_bpp);
+    SpvId emit_mali_rgb_order_to_swz12(SpvId order_u32);
+    SpvId emit_srgb_to_linear_u32(SpvId bits_u32);
+    std::array<SpvId, 4> emit_unpack_channels_bda(const SpvId words[4], SpvId bpp,
+                                                  SpvId unpack_mode, SpvId is_int_fmt,
+                                                  SpvId is_raw_fmt, SpvId is_srgb,
+                                                  SpvId swz12, SpvId apply_swz);
+    bool lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index,
+                             bool is_tex_single = false, bool is_gather = false);
     bool lower_load(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
     bool lower_store(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);
     bool lower_atomic(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);

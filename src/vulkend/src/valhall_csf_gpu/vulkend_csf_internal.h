@@ -51,7 +51,7 @@ struct SrtTextureDesc {
     uint32_t bpp = 4;
     uint32_t fmt22 = 0;
     uint32_t cvt_desc = 0;
-    uint16_t swizzle = 0;
+    uint16_t swizzle = 0x688u;
     bool is_u_interleaved = false;
     bool is_afbc = false;
     uint8_t afbc_sb_size = 0;

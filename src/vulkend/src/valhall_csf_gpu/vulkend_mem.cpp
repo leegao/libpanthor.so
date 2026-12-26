@@ -620,6 +620,102 @@ void vulkend_mem_bda_clear_range(struct vulkend_mem *mem, uint32_t as_nr,
     }
 }
 
+void vulkend_mem_bda_clear_va_range(struct vulkend_mem *mem, uint32_t as_nr,
+                                    uint64_t guest_va, size_t size_bytes) {
+    if (!mem || size_bytes == 0u) return;
+    const bool is_clear_all = (guest_va == 0ULL && size_bytes == SIZE_MAX);
+    if (is_clear_all) {
+        if (as_nr == UINT32_MAX) {
+            if (!mem->bda_radix.empty()) {
+                mem->bda_radix.clear();
+                mem->bda_gen++;
+            }
+        } else {
+            vulkend_mem_bda_clear_as(mem, as_nr);
+        }
+        return;
+    }
+
+    const uint64_t last_byte = (static_cast<uint64_t>(size_bytes - 1u) >= UINT64_MAX - guest_va)
+                                   ? UINT64_MAX
+                                   : (guest_va + static_cast<uint64_t>(size_bytes - 1u));
+    const uint64_t start_vpn = guest_va >> 12;
+    const uint64_t end_vpn = last_byte >> 12;
+    const uint64_t start_l1 = start_vpn >> kL1Bits;
+    const uint64_t end_l1 = end_vpn >> kL1Bits;
+
+    bool erased_any = false;
+    auto clear_l2 = [&](BdaAsRadix &radix, BdaL2Table &l2, uint64_t l1_idx) {
+        const uint64_t l2_lo = (l1_idx == start_l1) ? (start_vpn & kL1Mask) : 0ULL;
+        const uint64_t l2_hi = (l1_idx == end_l1) ? (end_vpn & kL1Mask) : kL1Mask;
+        auto &leaves = l2.leaves;
+        if ((l2_hi - l2_lo) < leaves.size()) {
+            for (uint64_t l2_idx = l2_lo; l2_idx <= l2_hi; ++l2_idx) {
+                auto lit = leaves.find(l2_idx);
+                if (lit == leaves.end()) continue;
+                if (l2.set_writable(l2_idx, false) < 0) radix.total_writable_pages--;
+                leaves.erase(lit);
+                erased_any = true;
+            }
+        } else {
+            for (auto lit = leaves.begin(); lit != leaves.end(); ) {
+                if (lit->second.guest_vpn >= start_vpn && lit->second.guest_vpn <= end_vpn) {
+                    if (l2.set_writable(lit->first, false) < 0) radix.total_writable_pages--;
+                    lit = leaves.erase(lit);
+                    erased_any = true;
+                } else {
+                    ++lit;
+                }
+            }
+        }
+    };
+    auto clear_radix = [&](BdaAsRadix &radix) {
+        if (end_l1 - start_l1 <= 64ULL) {
+            for (uint64_t l1_idx = start_l1; l1_idx <= end_l1; ++l1_idx) {
+                auto l1_it = radix.l1.find(l1_idx);
+                if (l1_it == radix.l1.end()) continue;
+                clear_l2(radix, l1_it->second, l1_idx);
+                if (l1_it->second.leaves.empty()) {
+                    radix.l1.erase(l1_it);
+                }
+            }
+        } else {
+            for (auto l1_it = radix.l1.begin(); l1_it != radix.l1.end(); ) {
+                if (l1_it->first >= start_l1 && l1_it->first <= end_l1) {
+                    clear_l2(radix, l1_it->second, l1_it->first);
+                    if (l1_it->second.leaves.empty()) {
+                        l1_it = radix.l1.erase(l1_it);
+                        continue;
+                    }
+                }
+                ++l1_it;
+            }
+        }
+    };
+
+    if (as_nr == UINT32_MAX) {
+        for (auto it = mem->bda_radix.begin(); it != mem->bda_radix.end(); ) {
+            clear_radix(it->second);
+            if (it->second.l1.empty()) {
+                it = mem->bda_radix.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    } else {
+        auto it = mem->bda_radix.find(as_nr);
+        if (it != mem->bda_radix.end()) {
+            clear_radix(it->second);
+            if (it->second.l1.empty()) {
+                mem->bda_radix.erase(it);
+            }
+        }
+    }
+    if (erased_any) {
+        mem->bda_gen++;
+    }
+}
+
 static inline uint32_t bda_hash_slot_index(uint64_t guest_vpn, uint32_t slot_count) {
     /* Power-of-two Fibonacci hash matching SPIR-V %fn_bda_translate (shift = 64 - log2(slot_count)). */
     const uint32_t shift = 64u - static_cast<uint32_t>(__builtin_ctz(slot_count));

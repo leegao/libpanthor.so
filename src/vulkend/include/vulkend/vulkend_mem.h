@@ -175,6 +175,14 @@ void vulkend_mem_bda_clear_range(struct vulkend_mem *mem, uint32_t as_nr,
                                  uint64_t bda_lo, uint64_t bda_hi);
 
 /**
+ * Erases guest VA mappings in [guest_va, guest_va + size_bytes) from `mem->bda_radix`
+ * for `as_nr` (or all address spaces when `as_nr == UINT32_MAX`). Passing
+ * `guest_va == 0 && size_bytes == SIZE_MAX` clears the entire address space map.
+ */
+void vulkend_mem_bda_clear_va_range(struct vulkend_mem *mem, uint32_t as_nr,
+                                    uint64_t guest_va, size_t size_bytes);
+
+/**
  * GPU-side open-addressed 48-bit Guest-VA -> Host-BDA hash table slot
  * bound at Set 0 Binding 14 (16,384 slots x 16 bytes = 256 KiB, 64 MiB VA span),
  * followed by three 64-slot per-stage SRT directories (Fragment/Compute, Vertex

@@ -1160,6 +1160,7 @@ class VulkanRuntime {
     friend struct VulkendV164TestAccess;
     friend struct VulkendV166TestAccess;
 public:
+    ~VulkanRuntime() { destroy(); }
     bool init(const vulkend_config_t *cfg, struct vulkend_mem *mem);
     void destroy();
 
@@ -1438,6 +1439,7 @@ private:
     VkDispatch vk_{};
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_dev_ = VK_NULL_HANDLE;
+    bool initialized_ = false;
     VkDevice device_ = VK_NULL_HANDLE;
     uint32_t queue_family_ = 0;
     VkQueue queue_ = VK_NULL_HANDLE;

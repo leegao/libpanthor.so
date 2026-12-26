@@ -1097,8 +1097,10 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         bool all_ok = true;
         for (const auto &td : tbl.textures) {
             if (td.is_attr || td.surfaces_va == 0u) continue;
+            const size_t sbytes = static_cast<size_t>(std::max(1u, td.mip_levels)) *
+                                  static_cast<size_t>(std::max(1u, td.array_size)) * 32u;
             bool pok = false;
-            const uint64_t ph = fast_hash64_guest(mem_, tbl_as, td.surfaces_va, 32u, &pok);
+            const uint64_t ph = fast_hash64_guest(mem_, tbl_as, td.surfaces_va, sbytes, &pok);
             if (!pok) {
                 all_ok = false;
                 break;
@@ -1169,7 +1171,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         if (batch_it != srdt_cache_.end() &&
             !has_pending_uma_writes_overlapping_locked(as_nr, srdt_va, dir_bytes)) {
             bool tables_clean = true;
-            if (!batch_.uma_written_ranges.empty()) {
+            if (has_pending_uma_writes_locked()) {
                 for (const auto &tbl : batch_it->second.tables) {
                     if (tbl.address == 0 || tbl.size_bytes == 0 || tbl.size_bytes > 65536u) continue;
                     if (has_pending_uma_writes_overlapping_locked(as_nr, tbl.address,
@@ -1179,7 +1181,9 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
                     }
                     for (const auto &td : tbl.textures) {
                         if (td.is_attr || td.surfaces_va == 0u) continue;
-                        if (has_pending_uma_writes_overlapping_locked(as_nr, td.surfaces_va, 32u)) {
+                        const size_t sbytes = static_cast<size_t>(std::max(1u, td.mip_levels)) *
+                                              static_cast<size_t>(std::max(1u, td.array_size)) * 32u;
+                        if (has_pending_uma_writes_overlapping_locked(as_nr, td.surfaces_va, sbytes)) {
                             tables_clean = false;
                             break;
                         }
@@ -1227,6 +1231,13 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
                 all_bo_clean = false;
                 break;
             }
+            for (const auto &td : tbl.textures) {
+                if (!td.is_attr && td.surfaces_va != 0u) {
+                    all_bo_clean = false;
+                    break;
+                }
+            }
+            if (!all_bo_clean) break;
         }
         if (all_bo_clean) {
             existing_it->second.lru_tick = ++srdt_cache_lru_;
@@ -2823,7 +2834,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                          void *fault_user) {
 
     if (!pass || pass->width == 0 || pass->height == 0 ||
-        pass->rt_count == 0 || pass->rt_count > VULKEND_MAX_COLOR_RTS) {
+        pass->rt_count > VULKEND_MAX_COLOR_RTS ||
+        (pass->rt_count == 0 && !(pass->clear_only && pass->ds.enabled))) {
         return false;
     }
 
@@ -2835,28 +2847,31 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
         return false;
     }
-    const uint8_t *probe_blend_code = nullptr;
-    size_t probe_blend_bytes = 0;
-    for (uint32_t i = 0; i < pass->rt_count; ++i) {
-        if (!probe_blend_code && pass->rts[i].blend_shader_code && pass->rts[i].blend_shader_bytes > 0) {
-            probe_blend_code = pass->rts[i].blend_shader_code;
-            probe_blend_bytes = pass->rts[i].blend_shader_bytes;
+    bool has_input_attachments = false;
+    if (!pass->clear_only) {
+        const uint8_t *probe_blend_code = nullptr;
+        size_t probe_blend_bytes = 0;
+        for (uint32_t i = 0; i < pass->rt_count; ++i) {
+            if (!probe_blend_code && pass->rts[i].blend_shader_code && pass->rts[i].blend_shader_bytes > 0) {
+                probe_blend_code = pass->rts[i].blend_shader_code;
+                probe_blend_bytes = pass->rts[i].blend_shader_bytes;
+            }
         }
+        vulkend_shader_request_t probe_fs_req{};
+        probe_fs_req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+        probe_fs_req.gpu_arch = cfg_.gpu_arch;
+        probe_fs_req.stage = VULKEND_STAGE_FRAGMENT;
+        probe_fs_req.code = pass->fs_code;
+        probe_fs_req.code_bytes = pass->fs_code_bytes;
+        probe_fs_req.code_hash = pass->fs_code_hash;
+        probe_fs_req.secondary_code = probe_blend_code;
+        probe_fs_req.secondary_bytes = probe_blend_bytes;
+        probe_fs_req.fau_word_count = std::min<uint32_t>(pass->fs_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
+        probe_fs_req.rt_count = pass->rt_count;
+        probe_fs_req.early_fragment_tests = pass->early_fragment_tests;
+        probe_fs_req.descriptor_layout = vulkend_default_descriptor_layout();
+        has_input_attachments = shader_cache_.probe_fs_input_attachments(&probe_fs_req);
     }
-    vulkend_shader_request_t probe_fs_req{};
-    probe_fs_req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
-    probe_fs_req.gpu_arch = cfg_.gpu_arch;
-    probe_fs_req.stage = VULKEND_STAGE_FRAGMENT;
-    probe_fs_req.code = pass->fs_code;
-    probe_fs_req.code_bytes = pass->fs_code_bytes;
-    probe_fs_req.code_hash = pass->fs_code_hash;
-    probe_fs_req.secondary_code = probe_blend_code;
-    probe_fs_req.secondary_bytes = probe_blend_bytes;
-    probe_fs_req.fau_word_count = std::min<uint32_t>(pass->fs_fau_word_count, VULKEND_MAX_STAGE_FAU_WORDS);
-    probe_fs_req.rt_count = pass->rt_count;
-    probe_fs_req.early_fragment_tests = pass->early_fragment_tests;
-    probe_fs_req.descriptor_layout = vulkend_default_descriptor_layout();
-    const bool has_input_attachments = shader_cache_.probe_fs_input_attachments(&probe_fs_req);
     const bool use_legacy_rp = (!has_dynamic_rendering_ || !vk_.cmd_begin_rendering ||
                                 !vk_.cmd_end_rendering || cfg_.force_legacy_renderpass ||
                                 has_input_attachments);
@@ -3101,6 +3116,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
          pass->render_area.extent.width >= pass->width &&
          pass->render_area.extent.height >= pass->height);
     const bool direct_hp_eligible =
+        !pass->clear_only &&
         allow_async_batch && cfg_.mode == VULKEND_MODE_VULKAN_ONLY &&
         !dump_passes_active_now(env_.dump_passes, env_.dump_on_signal, env_.dump_signal, env_.dump_passes_count) && !use_legacy_rp && !is_msaa && !has_input_attachments &&
         pass->occlusion_query_va == 0u && pass->timestamp_begin_va == 0u && pass->timestamp_end_va == 0u &&
@@ -3566,6 +3582,12 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 const size_t slice_raw_bytes = surface_guest_byte_size(
                     eff_bf, &td.afbc_desc, td.width, td.height, tfmt.bytes_per_block, eff_stride);
                 const size_t budget_bytes = resident_surface_budget_bytes();
+                if (batch_.has_pending_compute_writes &&
+                    !flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true,
+                                        nullptr, FlushReason::kSyncWait)) {
+                    cleanup();
+                    return false;
+                }
                 if (has_pending_uma_writes_overlapping_locked(pass->as_nr, td.guest_va, slice_raw_bytes) &&
                     !ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, td.guest_va, slice_raw_bytes, stats)) {
                     cleanup();
@@ -4595,6 +4617,376 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
             }
         }
+    }
+
+    if (pass->clear_only) {
+        const uint32_t eff_view_mask = has_multiview_ ? pass->view_mask : 0u;
+        const uint32_t eff_layer_count = (eff_view_mask != 0u) ? 1u : (pass->layer_count > 1u ? pass->layer_count : 1u);
+        VkRenderPass clr_legacy_rp = VK_NULL_HANDLE;
+        VkFramebuffer clr_legacy_fb = VK_NULL_HANDLE;
+        VkCommandBuffer clr_cmd = VK_NULL_HANDLE;
+        if (use_legacy_rp) {
+            VkAttachmentLoadOp loads[VULKEND_MAX_COLOR_RTS] = {};
+            VkAttachmentStoreOp stores[VULKEND_MAX_COLOR_RTS] = {};
+            for (uint32_t i = 0; i < pass->rt_count; ++i) {
+                loads[i] = pass->rts[i].load_op;
+                stores[i] = pass->rts[i].store_op;
+            }
+            clr_legacy_rp = get_or_create_render_pass(
+                vk_rt_fmts, loads, stores, pass->rt_count, samples, is_msaa,
+                pass->ds.enabled, pass->ds.enabled ? ds_fmt.vk_format : VK_FORMAT_UNDEFINED,
+                pass->ds.depth_load_op, pass->ds.depth_store_op, false);
+            if (clr_legacy_rp == VK_NULL_HANDLE) {
+                cleanup();
+                return false;
+            }
+        }
+        if (can_batch_gfx) {
+            if (!ensure_batch_open_locked()) {
+                cleanup();
+                return false;
+            }
+            clr_cmd = batch_.cmd;
+            close_active_render_pass_locked(clr_cmd);
+            if (batch_.kick_count > 0 || batch_.has_pending_compute_writes) {
+                emit_full_barrier_locked(clr_cmd);
+                batch_.has_pending_compute_writes = false;
+            }
+        } else {
+            VkCommandBufferAllocateInfo cb_ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            cb_ai.commandPool = cmd_pool_;
+            cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cb_ai.commandBufferCount = 1;
+            if (vk_.alloc_cmd_bufs(device_, &cb_ai, &clr_cmd) != VK_SUCCESS) {
+                cleanup();
+                return false;
+            }
+            VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (vk_.begin_cmd_buf(clr_cmd, &cbi) != VK_SUCCESS) {
+                vk_.free_cmd_bufs(device_, cmd_pool_, 1, &clr_cmd);
+                cleanup();
+                return false;
+            }
+        }
+        for (const auto &up : uploads) {
+            emit_image_barrier(vk_, clr_cmd, up.dst_image, up.aspect, 1, 1,
+                               up.dst_is_reused ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               up.dst_last_access_mask, VK_ACCESS_TRANSFER_WRITE_BIT,
+                               up.dst_last_stage_mask ? up.dst_last_stage_mask : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
+                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy region{};
+            region.bufferOffset = up.staging.offset;
+            region.imageSubresource = {up.aspect, 0, 0, 1};
+            region.imageExtent = {up.width, up.height, 1};
+            vk_.cmd_copy_buf_to_img(clr_cmd, up.staging.buffer, up.dst_image,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            emit_image_barrier(vk_, clr_cmd, up.dst_image, up.aspect, 1, 1,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, up.final_layout,
+                               VK_ACCESS_TRANSFER_WRITE_BIT, up.final_access,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, up.final_stage);
+        }
+        for (uint32_t i = 0; i < pass->rt_count; ++i) {
+            if (rt_inactive[i] && !use_legacy_rp) continue;
+            VkImage target = is_msaa ? msaa_rt_images[i].image : rt_images[i].image;
+            if (target == VK_NULL_HANDLE) continue;
+            const bool uploaded = !is_msaa && !rt_resident_preserved[i] &&
+                                  pass->rts[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                                  !uploads.empty();
+            if (!uploaded) {
+                const VkImageLayout old_l = (rt_resident_preserved[i] && resident_rts[i])
+                                                ? resident_rts[i]->current_layout
+                                                : VK_IMAGE_LAYOUT_UNDEFINED;
+                const VkPipelineStageFlags src_st = (rt_resident_preserved[i] && resident_rts[i] && resident_rts[i]->last_stage_mask)
+                                                        ? resident_rts[i]->last_stage_mask
+                                                        : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                const VkAccessFlags src_ac = (rt_resident_preserved[i] && resident_rts[i])
+                                                 ? resident_rts[i]->last_access_mask
+                                                 : 0u;
+                emit_image_barrier(vk_, clr_cmd, target, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                   old_l, rt_att_layout, src_ac,
+                                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                   src_st, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            }
+        }
+        if (pass->ds.enabled && ds_image.image != VK_NULL_HANDLE && !ds_preloaded) {
+            VkImageAspectFlags ds_asp = 0u;
+            if (ds_fmt.is_depth) ds_asp |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (ds_fmt.is_stencil) ds_asp |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            const VkImageLayout old_l = (ds_resident_preserved && resident_ds)
+                                            ? resident_ds->current_layout
+                                            : VK_IMAGE_LAYOUT_UNDEFINED;
+            const VkPipelineStageFlags src_st = (ds_resident_preserved && resident_ds && resident_ds->last_stage_mask)
+                                                    ? resident_ds->last_stage_mask
+                                                    : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            const VkAccessFlags src_ac = (ds_resident_preserved && resident_ds)
+                                             ? resident_ds->last_access_mask
+                                             : 0u;
+            emit_image_barrier(vk_, clr_cmd, ds_image.image, ds_asp, 1, 1,
+                               old_l, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, src_ac,
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                               src_st,
+                               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
+        }
+        VkRenderingAttachmentInfo color_atts[VULKEND_MAX_COLOR_RTS] = {};
+        for (uint32_t i = 0; i < pass->rt_count; ++i) {
+            color_atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            color_atts[i].imageLayout = rt_att_layout;
+            if (rt_inactive[i] && !use_legacy_rp) {
+                color_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                color_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                continue;
+            }
+            color_atts[i].imageView = is_msaa ? msaa_rt_images[i].view : rt_images[i].view;
+            color_atts[i].loadOp = pass->rts[i].load_op;
+            color_atts[i].storeOp = pass->rts[i].store_op;
+            std::memcpy(color_atts[i].clearValue.color.float32, pass->rts[i].clear_color, 16u);
+        }
+        VkRenderingAttachmentInfo depth_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        VkRenderingAttachmentInfo stencil_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        if (pass->ds.enabled) {
+            depth_att.imageView = ds_image.view;
+            depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            depth_att.loadOp = (pass->ds.depth_load_op == VK_ATTACHMENT_LOAD_OP_LOAD && !ds_preloaded && !ds_resident_preserved)
+                                   ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                   : pass->ds.depth_load_op;
+            depth_att.storeOp = pass->ds.depth_store_op;
+            depth_att.clearValue.depthStencil.depth = pass->ds.clear_depth;
+            depth_att.clearValue.depthStencil.stencil = pass->ds.clear_stencil;
+            stencil_att.imageView = ds_image.view;
+            stencil_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            stencil_att.loadOp = (pass->ds.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD && !ds_resident_preserved)
+                                     ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                     : pass->ds.stencil_load_op;
+            stencil_att.storeOp = pass->ds.stencil_store_op;
+            stencil_att.clearValue.depthStencil.depth = pass->ds.clear_depth;
+            stencil_att.clearValue.depthStencil.stencil = pass->ds.clear_stencil;
+        }
+        if (use_legacy_rp) {
+            std::vector<VkImageView> fb_views;
+            std::vector<VkClearValue> fb_clears;
+            for (uint32_t i = 0; i < pass->rt_count; ++i) {
+                fb_views.push_back(is_msaa ? msaa_rt_images[i].view : rt_images[i].view);
+                VkClearValue cv{};
+                std::memcpy(cv.color.float32, pass->rts[i].clear_color, 16u);
+                fb_clears.push_back(cv);
+            }
+            if (pass->ds.enabled) {
+                fb_views.push_back(ds_image.view);
+                VkClearValue dcv{};
+                dcv.depthStencil.depth = pass->ds.clear_depth;
+                dcv.depthStencil.stencil = pass->ds.clear_stencil;
+                fb_clears.push_back(dcv);
+            }
+            VkFramebufferCreateInfo fb_ci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            fb_ci.renderPass = clr_legacy_rp;
+            fb_ci.attachmentCount = static_cast<uint32_t>(fb_views.size());
+            fb_ci.pAttachments = fb_views.data();
+            fb_ci.width = pass->width;
+            fb_ci.height = pass->height;
+            fb_ci.layers = 1;
+            if (vk_.create_framebuffer(device_, &fb_ci, nullptr, &clr_legacy_fb) != VK_SUCCESS) {
+                if (!can_batch_gfx) vk_.free_cmd_bufs(device_, cmd_pool_, 1, &clr_cmd);
+                cleanup();
+                return false;
+            }
+            VkRenderPassBeginInfo rp_bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            rp_bi.renderPass = clr_legacy_rp;
+            rp_bi.framebuffer = clr_legacy_fb;
+            rp_bi.renderArea = render_area;
+            rp_bi.clearValueCount = static_cast<uint32_t>(fb_clears.size());
+            rp_bi.pClearValues = fb_clears.data();
+            vk_.cmd_begin_render_pass(clr_cmd, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
+            vk_.cmd_end_render_pass(clr_cmd);
+        } else {
+            VkRenderingInfo rinfo{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            rinfo.renderArea = render_area;
+            rinfo.viewMask = eff_view_mask;
+            rinfo.layerCount = eff_layer_count;
+            rinfo.colorAttachmentCount = pass->rt_count;
+            rinfo.pColorAttachments = pass->rt_count ? color_atts : nullptr;
+            if (pass->ds.enabled && ds_fmt.is_depth) rinfo.pDepthAttachment = &depth_att;
+            if (pass->ds.enabled && ds_fmt.is_stencil) rinfo.pStencilAttachment = &stencil_att;
+            vk_.cmd_begin_rendering(clr_cmd, &rinfo);
+            vk_.cmd_end_rendering(clr_cmd);
+        }
+        if (can_batch_gfx) {
+            for (uint32_t i = 0; i < pass->rt_count; ++i) {
+                if (resident_rts[i] != nullptr &&
+                    pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+                    pass->rts[i].guest_va != 0) {
+                    resident_rts[i]->dirty_on_gpu = true;
+                    resident_rts[i]->g2g_synced_clean = false;
+                    resident_rts[i]->current_layout = rt_att_layout;
+                    resident_rts[i]->last_stage_mask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    resident_rts[i]->last_access_mask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                    update_flush_snapshot_locked();
+                    if (stats) stats->d2h_readbacks_skipped++;
+                    prof_totals_.d2h_readbacks_skipped++;
+                }
+            }
+            if (resident_ds != nullptr && ds_needs_readback) {
+                resident_ds->dirty_on_gpu = true;
+                resident_ds->g2g_synced_clean = false;
+                resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                resident_ds->last_stage_mask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+                resident_ds->last_access_mask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                update_flush_snapshot_locked();
+                if (stats) stats->d2h_readbacks_skipped++;
+                prof_totals_.d2h_readbacks_skipped++;
+            }
+            auto defer_img = [&](OwnedImage &oi) {
+                if (oi.image == VK_NULL_HANDLE) return;
+                PooledImageEntry pe{};
+                pe.img_type = oi.img_type;
+                pe.view_type = oi.view_type;
+                pe.format = oi.format;
+                pe.aspect = oi.aspect;
+                pe.width = oi.width;
+                pe.height = oi.height;
+                pe.depth = oi.depth;
+                pe.mip_levels = oi.mip_levels;
+                pe.array_layers = oi.array_layers;
+                pe.samples = oi.samples;
+                pe.usage = oi.usage;
+                pe.image = oi.image;
+                pe.mem = oi.mem;
+                pe.view = oi.view;
+                batch_.deferred_images.push_back(pe);
+                oi = OwnedImage{};
+            };
+            for (size_t ri_idx = 0; ri_idx < rt_images.size(); ++ri_idx) {
+                if (resident_rts[ri_idx] == nullptr && transient_rts[ri_idx] == nullptr && direct_hp_sc[ri_idx] == nullptr) {
+                    defer_img(rt_images[ri_idx]);
+                }
+            }
+            if (resident_ds == nullptr && transient_ds == nullptr) {
+                defer_img(ds_image);
+            }
+            if (clr_legacy_fb != VK_NULL_HANDLE) batch_.deferred_framebuffers.push_back(clr_legacy_fb);
+            batch_.kick_count++;
+            prof_totals_.gfx_passes++;
+            return true;
+        }
+        ArenaAllocation clr_rt_rb[VULKEND_MAX_COLOR_RTS] = {};
+        for (uint32_t i = 0; i < pass->rt_count; ++i) {
+            if (rt_inactive[i] || pass->rts[i].store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+                pass->rts[i].guest_va == 0 || rt_fmts[i].bytes_per_block == 0u) continue;
+            const size_t rb_bytes = static_cast<size_t>(pass->width) * pass->height * rt_fmts[i].bytes_per_block;
+            if (!arena_alloc(rb_bytes, 64u, &clr_rt_rb[i], stats)) continue;
+            emit_image_barrier(vk_, clr_cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                               rt_att_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy region{};
+            region.bufferOffset = clr_rt_rb[i].offset;
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {pass->width, pass->height, 1};
+            vk_.cmd_copy_img_to_buf(clr_cmd, rt_images[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    clr_rt_rb[i].buffer, 1, &region);
+        }
+        ArenaAllocation clr_ds_rb{};
+        ArenaAllocation clr_s_rb{};
+        uint32_t clr_ds_bpp = 0u;
+        if (pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+            pass->ds.guest_va != 0 && ds_fmt.is_depth) {
+            if (ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT ||
+                ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+                ds_fmt.vk_format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                ds_fmt.vk_format == VK_FORMAT_X8_D24_UNORM_PACK32) {
+                clr_ds_bpp = 4u;
+            } else if (ds_fmt.vk_format == VK_FORMAT_D16_UNORM) {
+                clr_ds_bpp = 2u;
+            }
+            if (clr_ds_bpp > 0u && ds_image.image != VK_NULL_HANDLE) {
+                const size_t ds_bytes = static_cast<size_t>(pass->width) * pass->height * clr_ds_bpp;
+                if (arena_alloc(ds_bytes, 64u, &clr_ds_rb, stats)) {
+                    VkImageAspectFlags rb_asp = VK_IMAGE_ASPECT_DEPTH_BIT |
+                                                (ds_fmt.is_stencil ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT) : 0u);
+                    emit_image_barrier(vk_, clr_cmd, ds_image.image, rb_asp, 1, 1,
+                                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    VkBufferImageCopy region{};
+                    region.bufferOffset = clr_ds_rb.offset;
+                    region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+                    region.imageExtent = {pass->width, pass->height, 1};
+                    vk_.cmd_copy_img_to_buf(clr_cmd, ds_image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                            clr_ds_rb.buffer, 1, &region);
+                    if (ds_fmt.vk_format == VK_FORMAT_D24_UNORM_S8_UINT &&
+                        pass->ds.stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE) {
+                        const size_t s_bytes = static_cast<size_t>(pass->width) * pass->height;
+                        if (arena_alloc(s_bytes, 64u, &clr_s_rb, stats)) {
+                            VkBufferImageCopy sregion{};
+                            sregion.bufferOffset = clr_s_rb.offset;
+                            sregion.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
+                            sregion.imageExtent = {pass->width, pass->height, 1};
+                            vk_.cmd_copy_img_to_buf(clr_cmd, ds_image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                    clr_s_rb.buffer, 1, &sregion);
+                        }
+                    }
+                }
+            }
+        }
+        bool wb_ok = (vk_.end_cmd_buf(clr_cmd) == VK_SUCCESS);
+        uint64_t tval = 0u;
+        if (wb_ok) wb_ok = submit_and_wait_timeline(clr_cmd, &tval, stats);
+        vk_.free_cmd_bufs(device_, cmd_pool_, 1, &clr_cmd);
+        for (uint32_t i = 0; i < pass->rt_count && wb_ok; ++i) {
+            if (clr_rt_rb[i].buffer == VK_NULL_HANDLE) continue;
+            if (resident_rts[i]) unarm_surface_write_watch_locked(resident_rts[i]);
+            if (!write_linear_to_guest_surface(mem_, pass->as_nr, pass->rts[i].guest_va,
+                                               pass->rts[i].block_format, &pass->rts[i].afbc_desc,
+                                               pass->width, pass->height,
+                                               rt_fmts[i].bytes_per_block,
+                                               pass->rts[i].row_stride,
+                                               static_cast<const uint8_t *>(clr_rt_rb[i].cpu_ptr),
+                                               fault_cb, fault_user)) {
+                wb_ok = false;
+            } else if (resident_rts[i]) {
+                resident_rts[i]->dirty_on_gpu = false;
+                resident_rts[i]->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                resident_rts[i]->last_guest_hash = 0;
+                resident_rts[i]->last_raw_guest_hash = 0;
+                update_flush_snapshot_locked();
+            }
+        }
+        if (wb_ok && clr_ds_rb.buffer != VK_NULL_HANDLE && clr_ds_bpp > 0u) {
+            if (clr_s_rb.buffer != VK_NULL_HANDLE && clr_ds_bpp == 4u) {
+                auto *dwords = static_cast<uint32_t *>(clr_ds_rb.cpu_ptr);
+                const auto *s8 = static_cast<const uint8_t *>(clr_s_rb.cpu_ptr);
+                const size_t px_count = static_cast<size_t>(pass->width) * pass->height;
+                for (size_t p = 0; p < px_count; ++p) {
+                    dwords[p] = (dwords[p] & 0x00FFFFFFu) | (static_cast<uint32_t>(s8[p]) << 24);
+                }
+            }
+            if (resident_ds) unarm_surface_write_watch_locked(resident_ds);
+            if (!write_linear_to_guest_surface(mem_, pass->as_nr, pass->ds.guest_va,
+                                               pass->ds.block_format, &pass->ds.afbc_desc,
+                                               pass->width, pass->height,
+                                               clr_ds_bpp, pass->ds.row_stride,
+                                               static_cast<const uint8_t *>(clr_ds_rb.cpu_ptr),
+                                               fault_cb, fault_user)) {
+                wb_ok = false;
+            } else if (resident_ds) {
+                resident_ds->dirty_on_gpu = false;
+                resident_ds->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                resident_ds->last_guest_hash = 0;
+                resident_ds->last_raw_guest_hash = 0;
+                update_flush_snapshot_locked();
+            }
+        }
+        if (clr_legacy_fb != VK_NULL_HANDLE && vk_.destroy_framebuffer) {
+            vk_.destroy_framebuffer(device_, clr_legacy_fb, nullptr);
+        }
+        arena_commit_batch(tval);
+        arena_reclaim_completed(stats);
+        cleanup();
+        prof_totals_.batches++;
+        prof_totals_.gfx_passes++;
+        return wb_ok;
     }
 
     /* Upload independent Vertex & Fragment FAU (up to 256 words each, or 516 words for native IDVS) + Fault Feedback SSBO. */
@@ -5889,7 +6281,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         mix((static_cast<uint64_t>(td.depth) << 32) | td.array_size);
                         mix((static_cast<uint64_t>(td.row_stride) << 32) | td.slice_stride);
                         mix((static_cast<uint64_t>(td.fmt22) << 32) | td.cvt_desc);
-                        mix((static_cast<uint64_t>(td.mip_levels) << 16) | td.extra_mips.size());
+                        mix((static_cast<uint64_t>(td.swizzle) << 32) |
+                            (static_cast<uint64_t>(td.mip_levels) << 16) | td.extra_mips.size());
                         for (size_t mi = 0; mi < td.extra_mips.size() && mi < 15u; ++mi) {
                             const auto &sm = td.extra_mips[mi];
                             if (sm.plane_va == 0 || sm.surface_bytes == 0) continue;
@@ -7424,13 +7817,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
 
     ArenaAllocation ds_readback{};
+    ArenaAllocation ds_s_readback{};
     uint32_t ds_depth_bpp = 0u;
     if (pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
         pass->ds.guest_va != 0 && ds_fmt.is_depth &&
         !(can_batch_gfx && resident_ds != nullptr)) {
         VkImage ds_src_img = is_msaa ? ds_resolve_image.image : ds_image.image;
         if (ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT ||
-            ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+            ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+            ds_fmt.vk_format == VK_FORMAT_D24_UNORM_S8_UINT ||
+            ds_fmt.vk_format == VK_FORMAT_X8_D24_UNORM_PACK32) {
             ds_depth_bpp = 4u;
         } else if (ds_fmt.vk_format == VK_FORMAT_D16_UNORM) {
             ds_depth_bpp = 2u;
@@ -7453,6 +7849,18 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 region.imageExtent = {pass->width, pass->height, 1};
                 vk_.cmd_copy_img_to_buf(cmd, ds_src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                         ds_readback.buffer, 1, &region);
+                if (ds_fmt.vk_format == VK_FORMAT_D24_UNORM_S8_UINT &&
+                    pass->ds.stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE) {
+                    const size_t s_bytes = static_cast<size_t>(pass->width) * pass->height;
+                    if (arena_alloc(s_bytes, 64u, &ds_s_readback, stats)) {
+                        VkBufferImageCopy sregion{};
+                        sregion.bufferOffset = ds_s_readback.offset;
+                        sregion.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
+                        sregion.imageExtent = {pass->width, pass->height, 1};
+                        vk_.cmd_copy_img_to_buf(cmd, ds_src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                ds_s_readback.buffer, 1, &sregion);
+                    }
+                }
             }
         }
     }
@@ -7868,6 +8276,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
 
     if (wb_ok && ds_readback.buffer != VK_NULL_HANDLE && ds_depth_bpp > 0u) {
+        if (ds_s_readback.buffer != VK_NULL_HANDLE && ds_depth_bpp == 4u) {
+            auto *dwords = static_cast<uint32_t *>(ds_readback.cpu_ptr);
+            const auto *s8 = static_cast<const uint8_t *>(ds_s_readback.cpu_ptr);
+            const size_t px_count = static_cast<size_t>(pass->width) * pass->height;
+            for (size_t p = 0; p < px_count; ++p) {
+                dwords[p] = (dwords[p] & 0x00FFFFFFu) | (static_cast<uint32_t>(s8[p]) << 24);
+            }
+        }
         if (resident_ds != nullptr) {
             unarm_surface_write_watch_locked(resident_ds);
         }
@@ -8234,6 +8650,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
     if (!passes || pass_count == 0) return false;
 
     auto can_coalesce = [](const vulkend_graphics_pass_t &a, const vulkend_graphics_pass_t &b) -> bool {
+        if (a.clear_only || b.clear_only) return false;
         if (a.fbd_va == 0 || a.fbd_va != b.fbd_va) return false;
         if (a.as_nr != b.as_nr || a.width != b.width || a.height != b.height) return false;
         if (a.rt_count != b.rt_count || a.rt_count == 0) return false;

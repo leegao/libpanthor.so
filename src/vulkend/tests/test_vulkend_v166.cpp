@@ -29,7 +29,7 @@
     do {                                                                         \
         if (!(cond)) {                                                           \
             std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            std::exit(1);                                                        \
+            std::_Exit(1);                                                       \
         }                                                                        \
     } while (0)
 
@@ -106,11 +106,12 @@ struct SlabMem {
     }
 };
 
-static bool slab_lookup_page(void *ctx, uint32_t as_nr, uint64_t gpu_va,
+static bool slab_lookup_page(void *ctx, uint32_t as_nr, uint64_t vpn,
                              vulkend_page_info_t *out) {
     (void)as_nr;
     auto *m = static_cast<SlabMem *>(ctx);
     if (!m || !out) return false;
+    const uint64_t gpu_va = vpn << 12;
     if (gpu_va < m->gpu_va || gpu_va >= m->gpu_va + m->size) return false;
     uint64_t page_off = (gpu_va - m->gpu_va) & ~0xFFFULL;
     out->host_ptr = m->base + page_off;
@@ -131,13 +132,49 @@ static bool slab_lookup_range(void *ctx, uint32_t as_nr, uint64_t gpu_va,
     return true;
 }
 
+static const uint32_t kComputeNoopSpv[] = {
+    0x07230203, 0x00010600, 0x00070000, 0x00000005, 0x00000000, 0x00020011, 0x00000001,
+    0x0003000e, 0x00000000, 0x00000001, 0x0005000f, 0x00000005, 0x00000001, 0x6e69616d,
+    0x00000000, 0x00060010, 0x00000001, 0x00000011, 0x00000001, 0x00000001, 0x00000001,
+    0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00050036, 0x00000002,
+    0x00000001, 0x00000000, 0x00000003, 0x000200f8, 0x00000004, 0x000100fd, 0x00010038
+};
+
+static const uint32_t kSpvCopyS0ToS1[] = {
+    0x07230203u, 0x00010600u, 0x00070000u, 0x00000010u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
+    0x00000000u, 0x00000001u, 0x0007000fu, 0x00000005u, 0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u,
+    0x00000003u, 0x00060010u, 0x00000001u, 0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00040047u,
+    0x00000004u, 0x00000006u, 0x00000004u, 0x00030047u, 0x00000005u, 0x00000002u, 0x00050048u, 0x00000005u,
+    0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x00000002u, 0x00000022u, 0x00000001u, 0x00040047u,
+    0x00000002u, 0x00000021u, 0x00000000u, 0x00040047u, 0x00000003u, 0x00000022u, 0x00000001u, 0x00040047u,
+    0x00000003u, 0x00000021u, 0x00000001u, 0x00020013u, 0x00000006u, 0x00030021u, 0x00000007u, 0x00000006u,
+    0x00040015u, 0x00000008u, 0x00000020u, 0x00000000u, 0x0003001du, 0x00000004u, 0x00000008u, 0x0003001eu,
+    0x00000005u, 0x00000004u, 0x00040020u, 0x00000009u, 0x0000000cu, 0x00000005u, 0x00040020u, 0x0000000au,
+    0x0000000cu, 0x00000008u, 0x0004003bu, 0x00000009u, 0x00000002u, 0x0000000cu, 0x0004003bu, 0x00000009u,
+    0x00000003u, 0x0000000cu, 0x0004002bu, 0x00000008u, 0x0000000bu, 0x00000000u, 0x00050036u, 0x00000006u,
+    0x00000001u, 0x00000000u, 0x00000007u, 0x000200f8u, 0x0000000cu, 0x00060041u, 0x0000000au, 0x0000000du,
+    0x00000002u, 0x0000000bu, 0x0000000bu, 0x0004003du, 0x00000008u, 0x0000000eu, 0x0000000du, 0x00060041u,
+    0x0000000au, 0x0000000fu, 0x00000003u, 0x0000000bu, 0x0000000bu, 0x0003003eu, 0x0000000fu, 0x0000000eu,
+    0x000100fdu, 0x00010038u,
+};
+
 static int stub_translate(void *ctx, const vulkend_shader_request_t *req,
                           vulkend_spirv_output_t *out) {
     (void)ctx;
-    const uint32_t *src = (req->stage == VULKEND_STAGE_VERTEX) ? kVertSpv : kFragSpv;
-    const size_t nwords = (req->stage == VULKEND_STAGE_VERTEX)
-                              ? (sizeof(kVertSpv) / sizeof(uint32_t))
-                              : (sizeof(kFragSpv) / sizeof(uint32_t));
+    const uint32_t *src = kFragSpv;
+    size_t nwords = sizeof(kFragSpv) / sizeof(uint32_t);
+    if (req->stage == VULKEND_STAGE_VERTEX) {
+        src = kVertSpv;
+        nwords = sizeof(kVertSpv) / sizeof(uint32_t);
+    } else if (req->stage == VULKEND_STAGE_COMPUTE) {
+        if (req->code_hash == 0x16600004ULL) {
+            src = kSpvCopyS0ToS1;
+            nwords = sizeof(kSpvCopyS0ToS1) / sizeof(uint32_t);
+        } else {
+            src = kComputeNoopSpv;
+            nwords = sizeof(kComputeNoopSpv) / sizeof(uint32_t);
+        }
+    }
     auto *copy = static_cast<uint32_t *>(std::malloc(nwords * sizeof(uint32_t)));
     if (!copy) return -1;
     std::memcpy(copy, src, nwords * sizeof(uint32_t));
@@ -338,9 +375,387 @@ struct VulkendV166TestAccess {
         rt.vk_.destroy_image_view(rt.device_, view, nullptr);
         rt.vk_.destroy_image(rt.device_, img, nullptr);
         rt.vk_.free_mem(rt.device_, dev_mem, nullptr);
+        rt.destroy();
+        rt_ptr.reset();
         vulkend_mem_destroy(mem);
         unsetenv("VULKEND_HOST_PRESENT_DIRECT");
         std::printf("PASS: test_vulkend_v166 P9.1g direct-RT coalescing (coalesced=2) & single-submit piggybacked present\n");
+    }
+
+    static void run_tex_dir_encoding_test() {
+        std::vector<vulkend::gpu::SrtTable> tables(1);
+        auto &t = tables[0];
+        auto add_tex = [&](uint32_t idx, uint32_t mali_code, bool srgb, uint32_t fmt_swz, uint32_t view_swz, uint32_t bpp) {
+            vulkend::gpu::SrtTextureDesc td{};
+            td.table_idx = 1u;
+            td.entry_idx = idx;
+            td.plane_va = 0x100000ULL + idx * 0x1000ULL;
+            td.surface_bytes = 4096u;
+            td.width = 4u;
+            td.height = 4u;
+            td.depth = 1u;
+            td.array_size = 1u;
+            td.bpp = bpp;
+            td.fmt22 = (mali_code << 12) | (srgb ? (1u << 20) : 0u) | (fmt_swz & 0xFFFu);
+            td.swizzle = static_cast<uint16_t>(view_swz & 0xFFFu);
+            td.tex_dim = 2u;
+            td.mip_levels = 1u;
+            t.textures.push_back(td);
+        };
+        add_tex(0u, 89u, false, 0x688u, 0x688u, 4u);  /* B10G11R11_UFLOAT -> unpack_mode=10 */
+        add_tex(1u, 187u, true, 0x688u, 0x000u, 4u);  /* RGBA8_SRGB with explicit RRRR view swizzle */
+        add_tex(2u, 187u, false, 4u, 0x688u, 4u);     /* BGRA8_UNORM from Mali RGB order 4 (BGRA) */
+        add_tex(3u, 180u, false, 16u, 0x688u, 1u);    /* R8_UNORM with Mali RGB order 16 (RGB1 -> 0xA88) */
+        add_tex(4u, 89u, false, 16u, 0x688u, 4u);     /* B10G11R11 with Mali RGB order 16 (RGB1 -> 0xA88) */
+        add_tex(5u, 187u, false, 0u, 0xA88u, 4u);     /* RGBA8_UNORM with view_swz=0xA88 (RGB1) */
+        add_tex(6u, 187u, false, 0u, 0x000u, 4u);     /* RGBA8_UNORM with view_swz=0x000 (RRRR) */
+
+        std::vector<vulkend_bda_hash_slot_t> slots(VULKEND_TEX_DIR_SLOTS);
+        vulkend::gpu::fill_tex_directory_ns(slots.data(), tables, 0u, true, false);
+        auto find_entry = [&](uint32_t entry_idx) -> const vulkend_bda_hash_slot_t * {
+            const uint32_t key32 = (1u << 24) | entry_idx;
+            const uint64_t target = (1ULL << 63) | key32;
+            const uint32_t h0 = (key32 * VULKEND_DIR_FIB_HASH_MULT) >> VULKEND_TEX_DIR_HASH_SHIFT;
+            for (uint32_t p = 0u; p < VULKEND_TEX_DIR_PROBE_STEPS; ++p) {
+                const uint32_t b = (h0 + p) & VULKEND_TEX_DIR_HASH_MASK;
+                const uint32_t bs = b * VULKEND_TEX_DIR_SLOTS_PER_ENTRY;
+                if ((slots[bs].guest_vpn & 0x80000000FFFFFFFFULL) == target) return &slots[bs];
+            }
+            return nullptr;
+        };
+
+        const auto *e0 = find_entry(0u);
+        CHECK(e0 != nullptr);
+        CHECK(((e0[0].guest_vpn >> 63) & 1u) == 1u);   /* valid bit */
+        CHECK(((e0[2].host_bda >> 5) & 1u) == 0u);     /* non-sRGB bit 5 must stay 0 */
+        const uint32_t cvt0 = static_cast<uint32_t>(e0[1].host_bda >> 32);
+        CHECK(((cvt0 >> 23) & 1u) == 1u);   /* synthetic flag */
+        CHECK(((cvt0 >> 24) & 0xFu) == 3u); /* bpp - 1 = 3 */
+        CHECK(((cvt0 >> 28) & 0xFu) == 10u);/* B10G11R11_UFLOAT mode 10 (not truncated to 2!) */
+
+        const auto *e1 = find_entry(1u);
+        CHECK(e1 != nullptr);
+        CHECK(((e1[0].guest_vpn >> 63) & 1u) == 1u);    /* valid bit */
+        CHECK(((e1[2].host_bda >> 5) & 1u) == 1u);      /* sRGB bit 5 */
+        CHECK(((e1[2].host_bda >> 6) & 1u) == 1u);      /* swz_valid bit 6 */
+        CHECK(((e1[2].host_bda >> 8) & 0xFFFu) == 0u);  /* explicit RRRR swizzle preserved */
+
+        const auto *e2 = find_entry(2u);
+        CHECK(e2 != nullptr);
+        CHECK(((e2[2].host_bda >> 5) & 1u) == 0u);      /* non-sRGB bit 5 must stay 0 */
+        CHECK(((e2[2].host_bda >> 6) & 1u) == 1u);
+        CHECK(((e2[2].host_bda >> 8) & 0xFFFu) == 0x60au); /* BGRA composed from fmt22 order=4 */
+
+        const auto *e3 = find_entry(3u);
+        CHECK(e3 != nullptr);
+        CHECK(((e3[2].host_bda >> 6) & 1u) == 1u);
+        CHECK(((e3[2].host_bda >> 8) & 0xFFFu) == 0xA88u); /* R8_UNORM RGB1 */
+
+        const auto *e4 = find_entry(4u);
+        CHECK(e4 != nullptr);
+        CHECK(((e4[2].host_bda >> 6) & 1u) == 1u);
+        CHECK(((e4[2].host_bda >> 8) & 0xFFFu) == 0xA88u); /* B10G11R11 RGB1 */
+
+        const auto *e5 = find_entry(5u);
+        CHECK(e5 != nullptr);
+        CHECK(((e5[2].host_bda >> 6) & 1u) == 1u);
+        CHECK(((e5[2].host_bda >> 8) & 0xFFFu) == 0xA88u); /* view_swz=0xA88 */
+
+        const auto *e6 = find_entry(6u);
+        CHECK(e6 != nullptr);
+        CHECK(((e6[2].host_bda >> 6) & 1u) == 1u);
+        CHECK(((e6[2].host_bda >> 8) & 0xFFFu) == 0x000u); /* view_swz=0x000 (RRRR) */
+        std::printf("PASS: test_vulkend_v166 tex_dir B10G11R11 + sRGB + RGB order + view_swz\n");
+    }
+
+    static void run_clear_only_pass_test() {
+        constexpr uint32_t kW = 16u;
+        constexpr uint32_t kH = 16u;
+        SlabMem slab;
+        CHECK(slab.init(0x40000u));
+        const uint64_t kColorVa = slab.gpu_va;
+        const uint64_t kDepthVa = slab.gpu_va + 0x10000ULL;
+        const uint64_t kDs24Va = slab.gpu_va + 0x20000ULL;
+
+        vulkend_mem_ops_t ops{};
+        ops.lookup_page = slab_lookup_page;
+        ops.lookup_range = slab_lookup_range;
+        struct vulkend_mem *mem = vulkend_mem_create(&ops, &slab);
+        CHECK(mem != nullptr);
+
+        vulkend_config_t cfg{};
+        cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+        cfg.gpu_arch = 11u;
+        cfg.force_sync_per_kick = true;
+        auto rt_ptr = std::make_unique<VulkanRuntime>();
+        CHECK(rt_ptr->init(&cfg, mem));
+        VulkanRuntime &rt = *rt_ptr;
+
+        vulkend_stats_t stats{};
+        /* U-interleaved RGBA8_UNORM color clear via clear_only=true. */
+        vulkend_graphics_pass_t cp{};
+        cp.as_nr = 0u;
+        cp.width = kW;
+        cp.height = kH;
+        cp.rt_count = 1u;
+        cp.clear_only = true;
+        cp.rts[0].guest_va = kColorVa;
+        cp.rts[0].mali_format = 187u; /* RGBA8_UNORM */
+        cp.rts[0].block_format = VULKEND_BLOCK_TILED_U_INTERLEAVED;
+        cp.rts[0].row_stride = 256u * 4u;
+        cp.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        cp.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+        cp.rts[0].clear_color[0] = 1.0f;
+        cp.rts[0].clear_color[1] = 0.0f;
+        cp.rts[0].clear_color[2] = 0.5f;
+        cp.rts[0].clear_color[3] = 1.0f;
+        {
+            std::lock_guard<std::mutex> lk(rt.exec_mu_);
+            CHECK(rt.exec_graphics_locked(&cp, false, &stats, nullptr, nullptr));
+        }
+        const uint8_t *cb = slab.base;
+        CHECK(cb[0] == 255u && cb[1] == 0u && (cb[2] == 127u || cb[2] == 128u) && cb[3] == 255u);
+
+        /* Second clear-only pass targeting the same guest VA exercises resident-surface coherence. */
+        cp.rts[0].clear_color[0] = 0.0f;
+        cp.rts[0].clear_color[1] = 1.0f;
+        cp.rts[0].clear_color[2] = 0.25f;
+        cp.rts[0].clear_color[3] = 1.0f;
+        {
+            std::lock_guard<std::mutex> lk(rt.exec_mu_);
+            CHECK(rt.exec_graphics_locked(&cp, false, &stats, nullptr, nullptr));
+        }
+        CHECK(cb[0] == 0u && cb[1] == 255u && (cb[2] == 63u || cb[2] == 64u) && cb[3] == 255u);
+
+        /* Depth-only D32F clear (rt_count == 0, ds.enabled == true, clear_only == true). */
+        vulkend_graphics_pass_t dp{};
+        dp.as_nr = 0u;
+        dp.width = kW;
+        dp.height = kH;
+        dp.rt_count = 0u;
+        dp.clear_only = true;
+        dp.ds.enabled = true;
+        dp.ds.guest_va = kDepthVa;
+        dp.ds.mali_format = 76u; /* D32_SFLOAT */
+        dp.ds.block_format = VULKEND_BLOCK_LINEAR;
+        dp.ds.row_stride = kW * 4u;
+        dp.ds.depth_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        dp.ds.depth_store_op = VK_ATTACHMENT_STORE_OP_STORE;
+        dp.ds.clear_depth = 0.25f;
+        {
+            std::lock_guard<std::mutex> lk(rt.exec_mu_);
+            CHECK(rt.exec_graphics_locked(&dp, false, &stats, nullptr, nullptr));
+        }
+        float dval = 0.0f;
+        std::memcpy(&dval, slab.base + 0x10000u, 4u);
+        CHECK(dval > 0.24f && dval < 0.26f);
+
+        /* Combined D24_UNORM_S8_UINT (Mali X8Z24 = 78) depth+stencil clear. */
+        vulkend_graphics_pass_t dsp{};
+        dsp.as_nr = 0u;
+        dsp.width = kW;
+        dsp.height = kH;
+        dsp.rt_count = 0u;
+        dsp.clear_only = true;
+        dsp.ds.enabled = true;
+        dsp.ds.guest_va = kDs24Va;
+        dsp.ds.mali_format = 78u; /* D24_UNORM_S8_UINT (X8Z24) */
+        dsp.ds.block_format = VULKEND_BLOCK_LINEAR;
+        dsp.ds.row_stride = kW * 4u;
+        dsp.ds.depth_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        dsp.ds.depth_store_op = VK_ATTACHMENT_STORE_OP_STORE;
+        dsp.ds.stencil_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        dsp.ds.stencil_store_op = VK_ATTACHMENT_STORE_OP_STORE;
+        dsp.ds.clear_depth = 0.5f;
+        dsp.ds.clear_stencil = 0x5Au;
+        {
+            std::lock_guard<std::mutex> lk(rt.exec_mu_);
+            CHECK(rt.exec_graphics_locked(&dsp, false, &stats, nullptr, nullptr));
+        }
+        uint32_t ds_word = 0u;
+        std::memcpy(&ds_word, slab.base + 0x20000u, 4u);
+        const uint32_t d24 = ds_word & 0x00FFFFFFu;
+        const uint32_t s8 = (ds_word >> 24) & 0xFFu;
+        CHECK(d24 >= 0x7FFFF0u && d24 <= 0x800010u);
+        CHECK(s8 == 0x5Au);
+
+        rt.destroy();
+        rt_ptr.reset();
+        vulkend_mem_destroy(mem);
+        std::printf("PASS: test_vulkend_v166 clear_only U-interleaved color + resident coherence + D32F + D24S8 clear\n");
+    }
+
+    static void run_fau_prefix_overlap_staging_test() {
+        SlabMem slab;
+        CHECK(slab.init(0x10000u)); /* 64 KiB at 0x20000000..0x20010000 */
+        std::memset(slab.base + 0x6000u, 0xAB, 4096u);
+
+        vulkend_mem_ops_t ops{};
+        ops.lookup_page = slab_lookup_page;
+        ops.lookup_range = slab_lookup_range;
+        struct vulkend_mem *mem = vulkend_mem_create(&ops, &slab);
+        CHECK(mem != nullptr);
+
+        vulkend_config_t cfg{};
+        cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+        cfg.gpu_arch = 11u;
+        cfg.gpu_id = 0xB8A20000u;
+        cfg.enable_async_batching = true;
+        auto rt_ptr = std::make_unique<VulkanRuntime>();
+        CHECK(rt_ptr->init(&cfg, mem));
+        VulkanRuntime &rt = *rt_ptr;
+        if (!rt.has_bda_) {
+            rt.destroy();
+            rt_ptr.reset();
+            vulkend_mem_destroy(mem);
+            std::printf("SKIP: test_vulkend_v166 FAU prefix-overlap staging (no BDA support)\n");
+            return;
+        }
+
+        vulkend_shader_provider_ops_t prov{};
+        prov.name = "test_v166_fau";
+        prov.translate_to_spirv = stub_translate;
+        prov.free_spirv = stub_free;
+        rt.shader_cache().add_provider(&prov, nullptr, 100);
+
+        vulkend_stats_t stats{};
+        /* Pre-stage ONLY the 8 KiB prefix [0x20000000, 0x20002000). */
+        {
+            std::lock_guard<std::mutex> lk(rt.exec_mu_);
+            CHECK(rt.ensure_batch_open_locked());
+            CHECK(rt.stage_bda_pages_rw(0u, slab.gpu_va, 0x2000u, &rt.batch_.ssbos, &stats));
+        }
+
+        uint64_t tail_bda = 0ULL;
+        CHECK(!vulkend_mem_bda_probe(mem, 0u, slab.gpu_va + 0x6000ULL, VULKEND_ACCESS_READ, &tail_bda));
+
+        static const uint64_t kCsCode[1] = {0x1660000300000003ULL};
+        vulkend::gpu::DecodedComputeJob job{};
+        job.gpu_arch = 11u;
+        job.as_nr = 0u;
+        job.wg_count[0] = 1u;
+        job.wg_count[1] = 1u;
+        job.wg_count[2] = 1u;
+        job.wg_size[0] = 1u;
+        job.wg_size[1] = 1u;
+        job.wg_size[2] = 1u;
+        job.spd.code.resize(sizeof(kCsCode));
+        std::memcpy(job.spd.code.data(), kCsCode, sizeof(kCsCode));
+        job.spd.code_hash = 0x16600003ULL;
+        job.fau.word_count = 2u;
+        job.fau.words[0] = static_cast<uint32_t>(slab.gpu_va & 0xFFFFFFFFULL);
+        job.fau.words[1] = static_cast<uint32_t>(slab.gpu_va >> 32);
+        CHECK(rt.exec_compute(job, &stats, nullptr, nullptr));
+
+        tail_bda = 0ULL;
+        const bool tail_staged = vulkend_mem_bda_probe(
+            mem, 0u, slab.gpu_va + 0x6000ULL, VULKEND_ACCESS_READ, &tail_bda);
+        CHECK(tail_staged && tail_bda != 0ULL);
+
+        {
+            std::lock_guard<std::mutex> lk(rt.exec_mu_);
+            (void)rt.flush_batch_locked(&stats, false, true, nullptr, FlushReason::kSyncWait, false);
+        }
+        rt.destroy();
+        rt_ptr.reset();
+        vulkend_mem_destroy(mem);
+        std::printf("PASS: test_vulkend_v166 compute FAU staging continues past pre-staged prefix\n");
+    }
+
+    static void run_notify_va_unmap_async_compute_test() {
+        setenv("VULKEND_PERSISTENT_GPU_PT", "0", 1);
+        setenv("VULKEND_ASYNC_BATCH", "1", 1);
+
+        SlabMem slab;
+        CHECK(slab.init(0x10000u)); /* 64 KiB at 0x20000000..0x20010000 */
+        const uint64_t kSrcVa = slab.gpu_va;
+        const uint64_t kDstVa = slab.gpu_va + 0x1000ULL;
+        const uint32_t kSentinel = 0xDEADBEEFu;
+        std::memcpy(slab.base, &kSentinel, 4u);
+        std::memset(slab.base + 0x1000u, 0, 4u);
+
+        vulkend_mem_ops_t ops{};
+        ops.lookup_page = slab_lookup_page;
+        ops.lookup_range = slab_lookup_range;
+        struct vulkend_mem *mem = vulkend_mem_create(&ops, &slab);
+        CHECK(mem != nullptr);
+
+        vulkend_config_t cfg{};
+        cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+        cfg.gpu_arch = 11u;
+        cfg.gpu_id = 0xB8A20000u;
+        cfg.enable_async_batching = true;
+        auto rt_ptr = std::make_unique<VulkanRuntime>();
+        CHECK(rt_ptr->init(&cfg, mem));
+        VulkanRuntime &rt = *rt_ptr;
+        CHECK(!rt.env_.persistent_gpu_pt);
+
+        const int slab_rc = rt.register_phys_slab(slab.base, slab.size, 0x90000000ULL, -1);
+
+        vulkend_shader_provider_ops_t prov{};
+        prov.name = "test_v166_unmap";
+        prov.translate_to_spirv = stub_translate;
+        prov.free_spirv = stub_free;
+        rt.shader_cache().add_provider(&prov, nullptr, 100);
+
+        static const uint64_t kCsCode[1] = {0x1660000400000004ULL};
+        vulkend::gpu::DecodedComputeJob job{};
+        job.gpu_arch = 11u;
+        job.as_nr = 0u;
+        job.wg_count[0] = 1u;
+        job.wg_count[1] = 1u;
+        job.wg_count[2] = 1u;
+        job.wg_size[0] = 1u;
+        job.wg_size[1] = 1u;
+        job.wg_size[2] = 1u;
+        job.spd.code.resize(sizeof(kCsCode));
+        std::memcpy(job.spd.code.data(), kCsCode, sizeof(kCsCode));
+        job.spd.code_hash = 0x16600004ULL;
+        vulkend::gpu::SrtTable tbl{};
+        vulkend::gpu::SrtBufferDesc s_desc{};
+        s_desc.table_idx = 0u;
+        s_desc.entry_idx = 0u;
+        s_desc.address = kSrcVa;
+        s_desc.size_bytes = 4096u;
+        vulkend::gpu::SrtBufferDesc t_desc{};
+        t_desc.table_idx = 0u;
+        t_desc.entry_idx = 1u;
+        t_desc.address = kDstVa;
+        t_desc.size_bytes = 4096u;
+        tbl.buffers.push_back(s_desc);
+        tbl.buffers.push_back(t_desc);
+        job.srt_tables.push_back(tbl);
+
+        vulkend_stats_t stats{};
+        CHECK(rt.exec_compute(job, &stats, nullptr, nullptr));
+        if (slab_rc == 0 && rt.has_bda_) {
+            uint64_t bda_before = 0ULL;
+            CHECK(vulkend_mem_bda_probe(mem, 0u, kSrcVa, VULKEND_ACCESS_READ, &bda_before));
+            CHECK(bda_before != 0ULL);
+        }
+
+        CHECK(rt.notify_va_unmap(0u, kSrcVa, 4096u) == 0);
+        std::memset(slab.base, 0, 4096u);
+
+        uint64_t bda_after = 0ULL;
+        CHECK(!vulkend_mem_bda_probe(mem, 0u, kSrcVa, VULKEND_ACCESS_READ, &bda_after));
+
+        {
+            std::lock_guard<std::mutex> lk(rt.exec_mu_);
+            CHECK(rt.flush_batch_locked(&stats, true, true, nullptr, FlushReason::kSyncWait, false));
+        }
+
+        uint32_t dst_word = 0u;
+        std::memcpy(&dst_word, slab.base + 0x1000u, 4u);
+        CHECK(dst_word == kSentinel);
+
+        rt.destroy();
+        rt_ptr.reset();
+        vulkend_mem_destroy(mem);
+        unsetenv("VULKEND_PERSISTENT_GPU_PT");
+        unsetenv("VULKEND_ASYNC_BATCH");
+        std::printf("PASS: test_vulkend_v166 notify_va_unmap drains async compute & clears bda_radix (uma_rc=%d)\n",
+                    slab_rc);
     }
 };
 
@@ -348,6 +763,10 @@ struct VulkendV166TestAccess {
 
 int main() {
     vulkend::rt::VulkendV166TestAccess::run_p9_1g_coalesce_and_piggyback_test();
+    vulkend::rt::VulkendV166TestAccess::run_tex_dir_encoding_test();
+    vulkend::rt::VulkendV166TestAccess::run_clear_only_pass_test();
+    vulkend::rt::VulkendV166TestAccess::run_fau_prefix_overlap_staging_test();
+    vulkend::rt::VulkendV166TestAccess::run_notify_va_unmap_async_compute_test();
     std::printf("ALL v166 VULKEND TESTS PASSED\n");
     return 0;
 }

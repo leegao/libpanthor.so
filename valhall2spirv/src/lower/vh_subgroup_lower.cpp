@@ -58,6 +58,10 @@ VhSubgroupScanResult vh_scan_subgroup_usage(const VhCfg &cfg) noexcept {
         } else if (rule.op == VH_LOP_CLPER) {
             res.uses_shuffle = true;
             res.uses_ballot = true;
+            const uint32_t sg_size = 2u << (static_cast<uint32_t>((insn.raw >> 36) & 3u));
+            if (sg_size == 4u) {
+                res.uses_quad = true;
+            }
         }
     }
     return res;
@@ -89,6 +93,9 @@ void VhSubgroupLower::declare_builtins(std::vector<SpvId> &out_interface) {
     }
     if (scan_.uses_shuffle) {
         mod_.require_capability(spv::Capability::GroupNonUniformShuffle);
+    }
+    if (is_fragment_stage_ && scan_.uses_quad) {
+        mod_.require_capability(spv::Capability::GroupNonUniformQuad);
     }
     const SpvTypeId t_u32 = mod_.type_int(32u, false);
     const SpvTypeId t_ptr_in_u32 = mod_.type_pointer(spv::StorageClass::Input, t_u32);
@@ -616,29 +623,52 @@ bool VhSubgroupLower::lower_clper(VhLowerCtx &ctx, const VhInsn &insn, bool bloc
         emit_wg_barrier();
 
         out_v = mod_.emit_select(t_u32, valid, shuffled, inactive_c);
+    } else if (is_fragment_stage_ && sg_size == 4u) {
+        // Use QuadSwap / QuadBroadcast for 2x2 fragment quads so helper invocations
+        // participate in quad-scope derivatives (dFdx/dFdy) without returning 0.
+        SpvId shuffled{0u};
+        if (lane_op == 1u) {
+            const SpvId masked = mod_.emit_bitwise_and(t_u32, arg, mod_.const_u32(sg_mask));
+            const SpvId q_h = mod_.emit_group_non_uniform_quad_swap(
+                t_u32, scope_sg, s0, mod_.const_u32(0u));
+            const SpvId q_v = mod_.emit_group_non_uniform_quad_swap(
+                t_u32, scope_sg, s0, mod_.const_u32(1u));
+            const SpvId q_d = mod_.emit_group_non_uniform_quad_swap(
+                t_u32, scope_sg, s0, mod_.const_u32(2u));
+            shuffled = mod_.emit_select(t_u32, mod_.emit_i_equal(t_bool, masked, mod_.const_u32(1u)), q_h, s0);
+            shuffled = mod_.emit_select(t_u32, mod_.emit_i_equal(t_bool, masked, mod_.const_u32(2u)), q_v, shuffled);
+            shuffled = mod_.emit_select(t_u32, mod_.emit_i_equal(t_bool, masked, mod_.const_u32(3u)), q_d, shuffled);
+        } else {
+            SpvId qb[4];
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                qb[k] = mod_.emit_group_non_uniform_quad_broadcast(
+                    t_u32, scope_sg, s0, mod_.const_u32(k));
+            }
+            shuffled = qb[0];
+            for (uint32_t k = 1u; k < 4u; ++k) {
+                shuffled = mod_.emit_select(
+                    t_u32, mod_.emit_i_equal(t_bool, src_off_u, mod_.const_u32(k)), qb[k], shuffled);
+            }
+        }
+        out_v = mod_.emit_select(t_u32, mod_.emit_logical_not(t_bool, oob), shuffled, inactive_c);
     } else {
         const SpvId shuffled = mod_.emit_group_non_uniform_shuffle(t_u32, scope_sg, s0, src_lane);
 
-        // In Fragment stage, 2x2 quad CLPER (sg_size == 4) is used for screen-space derivatives
-        // (dFdx/dFdy) where helper invocations must remain readable. OpGroupNonUniformBallot excludes
-        // helper invocations in SPIR-V, so only mask by ballot outside Fragment 2x2 quad shuffles.
         SpvId valid = mod_.emit_logical_not(t_bool, oob);
-        if (!(is_fragment_stage_ && sg_size == 4u)) {
-            const SpvId active_v4 = mod_.emit_group_non_uniform_ballot(t_v4u32, scope_sg, mod_.const_bool(true));
-            const uint32_t idx0[1] = {0u};
-            SpvId active_mask = mod_.emit_composite_extract(t_u32, active_v4, idx0);
-            if (is_fragment_stage_) {
-                const SpvId self_bit = mod_.emit_shift_left_logical(
-                    t_u32, mod_.const_u32(1u), mod_.emit_bitwise_and(t_u32, lid, mod_.const_u32(31u)));
-                active_mask = mod_.emit_bitwise_or(t_u32, active_mask, self_bit);
-            }
-            const SpvId lane_bit = mod_.emit_shift_left_logical(t_u32, mod_.const_u32(1u),
-                                                                mod_.emit_bitwise_and(t_u32, src_lane, mod_.const_u32(31u)));
-            const SpvId lane_active = mod_.emit_i_not_equal(t_bool,
-                                                            mod_.emit_bitwise_and(t_u32, active_mask, lane_bit),
-                                                            mod_.const_u32(0u));
-            valid = mod_.emit_logical_and(t_bool, valid, lane_active);
+        const SpvId active_v4 = mod_.emit_group_non_uniform_ballot(t_v4u32, scope_sg, mod_.const_bool(true));
+        const uint32_t idx0[1] = {0u};
+        SpvId active_mask = mod_.emit_composite_extract(t_u32, active_v4, idx0);
+        if (is_fragment_stage_) {
+            const SpvId self_bit = mod_.emit_shift_left_logical(
+                t_u32, mod_.const_u32(1u), mod_.emit_bitwise_and(t_u32, lid, mod_.const_u32(31u)));
+            active_mask = mod_.emit_bitwise_or(t_u32, active_mask, self_bit);
         }
+        const SpvId lane_bit = mod_.emit_shift_left_logical(t_u32, mod_.const_u32(1u),
+                                                            mod_.emit_bitwise_and(t_u32, src_lane, mod_.const_u32(31u)));
+        const SpvId lane_active = mod_.emit_i_not_equal(t_bool,
+                                                        mod_.emit_bitwise_and(t_u32, active_mask, lane_bit),
+                                                        mod_.const_u32(0u));
+        valid = mod_.emit_logical_and(t_bool, valid, lane_active);
         out_v = mod_.emit_select(t_u32, valid, shuffled, inactive_c);
     }
 

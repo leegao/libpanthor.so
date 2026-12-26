@@ -92,6 +92,36 @@ void scan_cfg_gfx(const VhCfg &cfg,
                         res.writes_point_size = true;
                     }
                 }
+            } else if (stage == VhShaderStage::Vertex && rule.op != VH_LOP_STORE) {
+                const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                     : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                if (dst < 64u) {
+                    uint32_t nregs = 1u;
+                    if (rule.op == VH_LOP_LD_PKA || rule.op == VH_LOP_LOAD) {
+                        const uint32_t sr_cnt = static_cast<uint32_t>((insn.raw >> 33) & 7u);
+                        if (sr_cnt >= 1u && sr_cnt <= 4u) {
+                            nregs = sr_cnt;
+                        } else if (rule.mem_bytes > 0u) {
+                            nregs = std::min<uint32_t>((static_cast<uint32_t>(rule.mem_bytes) + 3u) / 4u, 4u);
+                        } else {
+                            nregs = 4u;
+                        }
+                    } else if (rule.op == VH_LOP_LD_ATTR || rule.op == VH_LOP_LD_CVT ||
+                               rule.op == VH_LOP_LD_TEX) {
+                        const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+                        const uint32_t reg_fmt = static_cast<uint32_t>((insn.raw >> 24) & 7u);
+                        const bool is_16 = (reg_fmt == 3u || reg_fmt == 5u || reg_fmt == 7u);
+                        nregs = std::min<uint32_t>(is_16 ? ((vecsize + 1u) / 2u) : vecsize, 4u);
+                    } else if (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LEA_TEX) {
+                        nregs = 3u;
+                    } else if (rule.op == VH_LOP_LEA_PKA) {
+                        nregs = 2u;
+                    }
+                    for (uint32_t r = 0u; r < nregs && static_cast<uint32_t>(dst) + r < 64u; ++r) {
+                        idvs_pos_regs &= ~(1ULL << (dst + r));
+                        idvs_vary_regs &= ~(1ULL << (dst + r));
+                    }
+                }
             }
             continue;
         }
@@ -284,7 +314,7 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
         if (scan_.uses_idvs_vary_buf_store) {
             const SpvTypeId t_u32 = mod_.type_int(32u, false);
             const SpvTypeId t_ptr_priv_u32 = mod_.type_pointer(spv::StorageClass::Private, t_u32);
-            for (uint32_t wi = 0u; wi < 32u; ++wi) {
+            for (uint32_t wi = 0u; wi < 64u; ++wi) {
                 vary_priv_words_[wi] = mod_.emit_global_variable(t_ptr_priv_u32, spv::StorageClass::Private);
                 out_interface.push_back(vary_priv_words_[wi]);
             }
@@ -420,7 +450,7 @@ void VhGfxLower::init_function_state() {
     if (scan_.uses_idvs_vary_buf_store) {
         const SpvId c0 = mod_.const_u32(0u);
         const SpvId c1f = mod_.const_u32(0x3F800000u);
-        for (uint32_t wi = 0u; wi < 32u; ++wi) {
+        for (uint32_t wi = 0u; wi < 64u; ++wi) {
             if (vary_priv_words_[wi].valid()) {
                 mod_.emit_store(vary_priv_words_[wi], ((wi & 3u) == 3u) ? c1f : c0);
             }

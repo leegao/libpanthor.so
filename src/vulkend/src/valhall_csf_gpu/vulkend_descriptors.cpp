@@ -578,16 +578,22 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
             if (attrs_only && !td.is_attr) continue;
             if (td.plane_va == 0 || td.surface_bytes == 0) continue;
             const uint32_t mali_fmt = (td.fmt22 >> 12) & 0xFFu;
+            const bool is_srgb = ((td.fmt22 >> 20) & 1u) != 0u;
             const bool is_raw = (mali_fmt <= 4u) || (mali_fmt == 8u) || (mali_fmt == 9u) || (mali_fmt == 10u);
             uint32_t unpack_mode = 0u;
+            bool is_int_fmt = false;
             if (!is_raw) {
                 vulkend_format_info_t fi{};
-                if (vulkend_lookup_mali_format(static_cast<uint16_t>(mali_fmt), false, &fi) == VULKEND_FAULT_NONE) {
+                if (vulkend_lookup_mali_format(static_cast<uint16_t>(mali_fmt), is_srgb, &fi) == VULKEND_FAULT_NONE) {
                     switch (fi.vk_format) {
                         case VK_FORMAT_R8_UNORM:
                         case VK_FORMAT_R8G8_UNORM:
                         case VK_FORMAT_R8G8B8_UNORM:
                         case VK_FORMAT_R8G8B8A8_UNORM:
+                        case VK_FORMAT_R8_SRGB:
+                        case VK_FORMAT_R8G8_SRGB:
+                        case VK_FORMAT_R8G8B8_SRGB:
+                        case VK_FORMAT_R8G8B8A8_SRGB:
                             unpack_mode = 1u;
                             break;
                         case VK_FORMAT_R8_UINT:
@@ -596,11 +602,14 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                         case VK_FORMAT_R8G8B8A8_UINT:
                         case VK_FORMAT_S8_UINT:
                             unpack_mode = 2u;
+                            is_int_fmt = true;
                             break;
                         case VK_FORMAT_R16_UINT:
                         case VK_FORMAT_R16G16_UINT:
+                        case VK_FORMAT_R16G16B16_UINT:
                         case VK_FORMAT_R16G16B16A16_UINT:
                             unpack_mode = 3u;
+                            is_int_fmt = true;
                             break;
                         case VK_FORMAT_R16_SFLOAT:
                         case VK_FORMAT_R16G16_SFLOAT:
@@ -631,21 +640,38 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                         case VK_FORMAT_R8G8B8_SINT:
                         case VK_FORMAT_R8G8B8A8_SINT:
                             unpack_mode = 8u;
+                            is_int_fmt = true;
                             break;
                         case VK_FORMAT_R16_SINT:
                         case VK_FORMAT_R16G16_SINT:
                         case VK_FORMAT_R16G16B16_SINT:
                         case VK_FORMAT_R16G16B16A16_SINT:
                             unpack_mode = 9u;
+                            is_int_fmt = true;
                             break;
                         case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
                             unpack_mode = 10u;
                             break;
-                        case VK_FORMAT_R32_SFLOAT:
-                        case VK_FORMAT_R32G32_SFLOAT:
-                        case VK_FORMAT_R32G32B32_SFLOAT:
-                        case VK_FORMAT_R32G32B32A32_SFLOAT:
-                        case VK_FORMAT_D32_SFLOAT:
+                        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+                        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+                            unpack_mode = 11u;
+                            break;
+                        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+                        case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+                            unpack_mode = 12u;
+                            is_int_fmt = true;
+                            break;
+                        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+                            unpack_mode = 13u;
+                            break;
+                        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+                        case VK_FORMAT_B5G6R5_UNORM_PACK16:
+                            unpack_mode = 14u;
+                            break;
+                        case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
+                        case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+                            unpack_mode = 15u;
+                            break;
                         case VK_FORMAT_R32_UINT:
                         case VK_FORMAT_R32G32_UINT:
                         case VK_FORMAT_R32G32B32_UINT:
@@ -654,6 +680,14 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                         case VK_FORMAT_R32G32_SINT:
                         case VK_FORMAT_R32G32B32_SINT:
                         case VK_FORMAT_R32G32B32A32_SINT:
+                            unpack_mode = 0u;
+                            is_int_fmt = true;
+                            break;
+                        case VK_FORMAT_R32_SFLOAT:
+                        case VK_FORMAT_R32G32_SFLOAT:
+                        case VK_FORMAT_R32G32B32_SFLOAT:
+                        case VK_FORMAT_R32G32B32A32_SFLOAT:
+                        case VK_FORMAT_D32_SFLOAT:
                             unpack_mode = 0u;
                             break;
                         default: {
@@ -674,29 +708,58 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                     }
                 }
             }
-            bool is_int_fmt = (unpack_mode == 2u || unpack_mode == 3u ||
-                               unpack_mode == 8u || unpack_mode == 9u);
-            if (!is_raw && !is_int_fmt) {
-                vulkend_format_info_t fi_chk{};
-                if (vulkend_lookup_mali_format(static_cast<uint16_t>(mali_fmt), false, &fi_chk) == VULKEND_FAULT_NONE) {
-                    switch (fi_chk.vk_format) {
-                        case VK_FORMAT_R32_UINT:
-                        case VK_FORMAT_R32G32_UINT:
-                        case VK_FORMAT_R32G32B32_UINT:
-                        case VK_FORMAT_R32G32B32A32_UINT:
-                        case VK_FORMAT_R32_SINT:
-                        case VK_FORMAT_R32G32_SINT:
-                        case VK_FORMAT_R32G32B32_SINT:
-                        case VK_FORMAT_R32G32B32A32_SINT:
-                            is_int_fmt = true;
-                            break;
-                        default:
-                            break;
-                    }
-                }
-            }
+            /* Synthetic cvt_desc layout (bit 23 = 1 distinguishes from guest Internal Conversion):
+             * [31:28] unpack_mode (0..15), [27:24] bpp - 1 (0..15), [23] synthetic=1,
+             * [22] is_raw, [21:0] original Mali fmt22. */
             const uint32_t cvt_with_mode =
-                ((unpack_mode & 7u) << 29) | ((td.bpp & 0x1Fu) << 24) | (td.cvt_desc & 0x00FFFFFFu);
+                ((unpack_mode & 0xFu) << 28) |
+                (((td.bpp > 0u ? (td.bpp - 1u) : 0u) & 0xFu) << 24) |
+                (1u << 23) |
+                (is_raw ? (1u << 22) : 0u) |
+                (td.fmt22 & 0x003FFFFFu);
+            auto swz4 = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) -> uint32_t {
+                return r | (g << 3u) | (b << 6u) | (a << 9u);
+            };
+            auto mali_rgb_order_to_swz12 = [&](uint32_t order) -> uint32_t {
+                /* Maps Mali Pixel Format RGB Component Order (specs/csf/v11.xml) to 12-bit swizzle. */
+                switch (order & 0xFFu) {
+                    case 0u:   return swz4(0u, 1u, 2u, 3u); // RGBA
+                    case 2u:   return swz4(1u, 0u, 2u, 3u); // GRBA
+                    case 4u:   return swz4(2u, 1u, 0u, 3u); // BGRA
+                    case 8u:   return swz4(3u, 0u, 1u, 2u); // ARGB
+                    case 10u:  return swz4(3u, 1u, 0u, 2u); // AGRB
+                    case 12u:  return swz4(3u, 2u, 1u, 0u); // ABGR
+                    case 16u:  return swz4(0u, 1u, 2u, 5u); // RGB1
+                    case 18u:  return swz4(1u, 0u, 2u, 5u); // GRB1
+                    case 20u:  return swz4(2u, 1u, 0u, 5u); // BGR1
+                    case 24u:  return swz4(5u, 0u, 1u, 2u); // 1RGB
+                    case 26u:  return swz4(5u, 1u, 0u, 2u); // 1GRB
+                    case 28u:  return swz4(5u, 2u, 1u, 0u); // 1BGR
+                    case 226u: return swz4(0u, 0u, 0u, 0u); // RRRR
+                    case 227u: return swz4(0u, 0u, 0u, 5u); // RRR1
+                    case 228u: return swz4(0u, 0u, 0u, 3u); // RRRA
+                    case 229u: return swz4(4u, 4u, 4u, 3u); // 000A
+                    case 230u: return swz4(4u, 4u, 4u, 5u); // 0001
+                    case 231u: return swz4(4u, 4u, 4u, 4u); // 0000
+                    case 240u: return swz4(0u, 4u, 4u, 4u); // R000
+                    case 242u: return swz4(0u, 2u, 1u, 3u); // RBGA
+                    default:   return swz4(0u, 1u, 2u, 3u); // RGBA fallback
+                }
+            };
+            const uint32_t base_fmt_swz = mali_rgb_order_to_swz12(td.fmt22 & 0xFFu);
+            const uint32_t view_swz = td.swizzle & 0xFFFu;
+            uint32_t eff_swz = 0x688u;
+            bool swz_valid = false;
+            if (!td.is_attr && !is_raw) {
+                uint32_t composed = 0u;
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    const uint32_t vs = (view_swz >> (c * 3u)) & 7u;
+                    const uint32_t mapped = (vs <= 3u) ? ((base_fmt_swz >> (vs * 3u)) & 7u) : vs;
+                    composed |= (mapped << (c * 3u));
+                }
+                eff_swz = composed;
+                swz_valid = (eff_swz != 0x688u);
+            }
             auto emit_dir_entry = [&](uint32_t mip_idx, uint64_t p_va, uint32_t p_w, uint32_t p_h,
                                       uint32_t p_depth, uint32_t p_row_stride, uint32_t p_slice_stride,
                                       bool p_is_u, uint32_t p_mip_levels) {
@@ -743,7 +806,9 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                     (static_cast<uint64_t>(max_z) << 32) | static_cast<uint64_t>(p_slice_stride);
                 tex_slots[base_slot + 2u].host_bda =
                     static_cast<uint64_t>(p_mip_levels & 0x1Fu) |
-                    (static_cast<uint64_t>(td.swizzle & 0xFFFu) << 8);
+                    (is_srgb ? (1ULL << 5) : 0ULL) |
+                    (swz_valid ? (1ULL << 6) : 0ULL) |
+                    (static_cast<uint64_t>(eff_swz & 0xFFFu) << 8);
             };
             emit_dir_entry(0u, td.plane_va, td.width, td.height, td.depth,
                            td.row_stride, td.slice_stride, td.is_u_interleaved,
