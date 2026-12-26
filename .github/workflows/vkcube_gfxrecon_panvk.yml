@@ -221,6 +221,7 @@ jobs:
             PANTHOR_EMU_FW_DIR="$PWD/firmware" \
             LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
             timeout 120 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+              -m rebind \
               --remove-unsupported \
               --swapchain offscreen \
               --screenshots "$SCREENSHOT_FRAMES" \
@@ -241,6 +242,7 @@ jobs:
             VK_ICD_FILENAMES="$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json" \
             LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
             timeout 120 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+              -m rebind \
               --remove-unsupported \
               --swapchain offscreen \
               --screenshots "$SCREENSHOT_FRAMES" \
