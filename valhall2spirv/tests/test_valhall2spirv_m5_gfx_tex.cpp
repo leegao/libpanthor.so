@@ -2125,6 +2125,64 @@ int main() {
                     (int)st_zs.skips_color_outputs, (int)st_bl.skips_color_outputs);
     }
 
+    // v173 Target A regression (ddk_aio_dx11_dolphin): IDVS varying STORE.i128 at
+    // half-slot imm_off=8 ([8, 24)) straddles half-slot Location 16 ([8, 24)) and
+    // full-slot Location 1 ([16, 32)). scan_cfg_gfx() must mark BOTH Location 16
+    // and Location 1 so fragment LD_VAR_BUF_IMM at byte_off=16 receives the vertex output.
+    {
+        const uint16_t op_lea_buf_v173 = find_op_by_name("LEA_BUF_IMM");
+        const uint16_t op_mov_v173 = find_op_by_name("MOV", "i32");
+        const uint16_t op_store_i128 = find_op_by_name("STORE", "i128");
+        auto encode_lea_buf_v173 = [&](uint32_t dst_reg, uint32_t idx_reg, uint32_t tbl, uint32_t idx) -> uint64_t {
+            uint64_t w = encode_vh_op(op_lea_buf_v173, dst_reg, idx_reg, 0u, 0u, 0u);
+            w = (w & ~(0xFULL << 8)) | (static_cast<uint64_t>(tbl & 0xFu) << 8);
+            w = (w & ~(0xFULL << 12)) | (static_cast<uint64_t>(idx & 0xFu) << 12);
+            return w;
+        };
+        const uint64_t vs_pos_v173[2] = {
+            encode_lea_buf_v173(4u, 59u, 61u, 0u),
+            encode_vh_op(op_store_i128, 0u, 4u, 0u, 0u, 0u),
+        };
+        const uint64_t vs_vary_v173[6] = {
+            encode_vh_op(op_mov_v173, 0u, 0u, 0u, 0x3F800000u, 0u),
+            encode_vh_op(op_mov_v173, 1u, 0u, 0u, 0x40000000u, 0u),
+            encode_vh_op(op_mov_v173, 2u, 0u, 0u, 0x40400000u, 0u),
+            encode_vh_op(op_mov_v173, 3u, 0u, 0u, 0x40800000u, 0u),
+            encode_lea_buf_v173(60u, 59u, 61u, 0u),
+            encode_vh_op(op_store_i128, 0u, 60u, 0u, 8u, 15u), // [8, 24) straddles loc 16 and loc 1
+        };
+        v2s::VhCfgTranslateOptions vopts{};
+        vopts.gpu_arch = 11u;
+        vopts.stage = v2s::VhShaderStage::Vertex;
+        vopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        vopts.vs_use_bda_attr = true;
+        vopts.idvs_screen_space_pos = false;
+        vopts.validate_spirv = true;
+        vopts.secondary_words = vs_vary_v173;
+        vopts.secondary_word_count = 6u;
+
+        std::vector<uint32_t> spv_v173;
+        v2s::VhCfgDiag diag{};
+        auto st_v173 = v2s::vh_translate_shader_cfg(vs_pos_v173, 2u, vopts, spv_v173, nullptr, &diag);
+        if (st_v173 != v2s::VhCfgStatus::Ok) std::fprintf(stderr, "v173 diag: %s\n", diag.message.c_str());
+        CHECK(st_v173 == v2s::VhCfgStatus::Ok);
+        bool has_loc16 = false;
+        bool has_loc1 = false;
+        for (size_t i = 5u; i < spv_v173.size();) {
+            const uint32_t op = spv_v173[i] & 0xFFFFu;
+            const uint32_t wc = spv_v173[i] >> 16;
+            if (wc == 0u || i + wc > spv_v173.size()) break;
+            if (op == 71u /* OpDecorate */ && wc >= 4u && spv_v173[i + 2u] == 30u /* Location */) {
+                if (spv_v173[i + 3u] == 16u) has_loc16 = true;
+                if (spv_v173[i + 3u] == 1u) has_loc1 = true;
+            }
+            i += wc;
+        }
+        CHECK(has_loc16);
+        CHECK(has_loc1);
+        std::printf("[PASS] v173 Target A: IDVS STORE.i128 imm_off=8 declares both Location 16 and Location 1\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

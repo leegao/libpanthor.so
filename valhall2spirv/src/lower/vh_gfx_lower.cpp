@@ -73,11 +73,21 @@ void scan_cfg_gfx(const VhCfg &cfg,
                 } else if (s0 < 64u && ((idvs_vary_regs >> s0) & 1ULL) != 0ULL && imm_off >= 0) {
                     res.uses_idvs_vary_buf_store = true;
                     const uint32_t boff = static_cast<uint32_t>(imm_off);
-                    const uint32_t loc = ((boff & 15u) != 0u) ? (16u + ((boff / 16u) & 15u))
-                                                              : ((boff / 16u) & 15u);
-                    res.var_out_loc_mask |= (1u << loc);
-                    if ((boff & 15u) == 0u && xfer > 8u && loc < 16u) {
-                        res.var_out_loc_mask |= (1u << (loc + 16u));
+                    const uint32_t end_off = boff + xfer;
+                    // Mark every full-slot (0..15, [s*16, s*16+16)) and half-slot
+                    // (16..31, [s*16+8, s*16+24)) output Location whose byte interval
+                    // overlaps [boff, boff + xfer). A half-slot store crossing a 16-byte
+                    // boundary (e.g. STORE.i128 at imm_off=8 covering [8, 24)) feeds both
+                    // half-slot Location 16 and full-slot Location 1.
+                    for (uint32_t s = 0u; s < 16u; ++s) {
+                        const uint32_t full_lo = s * 16u;
+                        if (boff < full_lo + 16u && end_off > full_lo) {
+                            res.var_out_loc_mask |= (1u << s);
+                        }
+                        const uint32_t half_lo = full_lo + 8u;
+                        if (boff < half_lo + 16u && end_off > half_lo) {
+                            res.var_out_loc_mask |= (1u << (16u + s));
+                        }
                     }
                 }
             } else if (rule.op == VH_LOP_ST_CVT) {

@@ -339,6 +339,56 @@ static void vgpu_csf_gpu_run_hook(struct csffw_emu_state *st,
 
 static bool vgpu_as0_write32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint32_t val);
 static bool vgpu_as0_read32_unlocked(struct panthor_vgpu *vgpu, uint32_t mcu_va, uint32_t *out);
+/*
+ * Return the byte length of the next single ring job packet in [cur, insert_val)
+ * without crossing ring wrap-around.  panthor_sched terminates every kernel job
+ * packet with ERROR_BARRIER (opcode 0x2f) followed by optional zero-word padding.
+ * Stepping one packet per CS slot per pass keeps concurrent queues (e.g. PanVK
+ * VERTEX_TILER, FRAGMENT, and COMPUTE) progressing fairly in lockstep instead of
+ * letting slot 0 drain multiple queued submits ahead of slot 2.
+ */
+static uint64_t vgpu_csf_next_job_chunk_len(struct panthor_vgpu *vgpu,
+					    uint32_t as_nr,
+					    uint64_t rb_base,
+					    uint32_t rb_size,
+					    uint64_t cur,
+					    uint64_t insert_val)
+{
+	uint64_t ring_off = cur % rb_size;
+	uint64_t rem = insert_val - cur;
+	uint64_t to_wrap = rb_size - ring_off;
+	uint64_t max_chunk = rem < to_wrap ? rem : to_wrap;
+	if (max_chunk <= 8ULL)
+		return max_chunk;
+
+	uint64_t scan_off = 0;
+	bool saw_barrier = false;
+	while (scan_off + 8ULL <= max_chunk) {
+		struct panthor_lpae_walk_result w;
+		if (!panthor_vgpu_translate_as(vgpu, as_nr, rb_base + ring_off + scan_off, &w))
+			return max_chunk;
+		uint64_t page_rem = w.page_size - (uint64_t)((rb_base + ring_off + scan_off) & (w.page_size - 1ULL));
+		uint64_t slice = max_chunk - scan_off;
+		if (slice > page_rem)
+			slice = page_rem;
+		uint64_t words = slice / 8ULL;
+		if (words == 0)
+			return max_chunk;
+		const uint64_t *p = (const uint64_t *)w.host_va;
+		for (uint64_t i = 0; i < words; i++) {
+			uint64_t insn = p[i];
+			if (!saw_barrier) {
+				if ((insn >> 56) == 0x2fULL /* CS_OPCODE_ERROR_BARRIER */)
+					saw_barrier = true;
+			} else if (insn != 0ULL) {
+				return scan_off + i * 8ULL;
+			}
+		}
+		scan_off += words * 8ULL;
+	}
+	return max_chunk;
+}
+
 static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uint32_t filter_db)
 {
 	if (!vgpu->as[0].transtab)
@@ -401,7 +451,7 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 		bool csg_had_work = false;
 		bool csg_had_gpu_ops = false;
 		uint32_t last_gpu_slot = 0;
-		for (int pass = 0; pass < 16; pass++) {
+		for (int pass = 0; pass < 256; pass++) {
 			bool pass_progress = false;
 			for (uint32_t s = 0; s < 8U; s++) {
 				uint32_t cs_in = base + 0x3000U + (g * 8U + s) * 0x200U;
@@ -497,18 +547,16 @@ static void vgpu_mcu_execute_active_csgs_unlocked(struct panthor_vgpu *vgpu, uin
 					}
 				}
 
-				if (!still_blocked) {
-					while (cur < insert_val) {
-						uint64_t ring_off = cur % rb_size;
-						uint64_t rem = insert_val - cur;
-						uint64_t to_wrap = rb_size - ring_off;
-						uint64_t chunk = rem < to_wrap ? rem : to_wrap;
-						csffw_emu_execute_ring(emu, rb_base + ring_off, (size_t)chunk, 262144U);
-						cur += chunk;
-						if (emu->csi_state == CSFFW_CSI_BLOCKED_SYNC_WAIT) {
-							still_blocked = true;
-							break;
-						}
+				if (!was_blocked && !still_blocked && cur < insert_val) {
+					uint64_t ring_off = cur % rb_size;
+					pthread_mutex_lock(&vgpu->lock);
+					uint64_t chunk = vgpu_csf_next_job_chunk_len(vgpu, as_nr, rb_base, rb_size, cur, insert_val);
+					pthread_mutex_unlock(&vgpu->lock);
+					csffw_emu_execute_ring(emu, rb_base + ring_off, (size_t)chunk, 262144U);
+					cur += chunk;
+					if (emu->csi_state == CSFFW_CSI_BLOCKED_SYNC_WAIT) {
+						still_blocked = true;
+					} else {
 						*p_extract = cur;
 					}
 				}

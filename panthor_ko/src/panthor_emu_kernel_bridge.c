@@ -1423,6 +1423,36 @@ static void format_drm_ioctl_params(unsigned int nr, const void *arg, char *buf,
 	case PANTHOR_IOCTL_NR_GROUP_SUBMIT: {
 		const struct drm_panthor_group_submit *gs = (const struct drm_panthor_group_submit *)arg;
 		snprintf(buf, cap, "group=%u queues=%u", gs->group_handle, gs->queue_submits.count);
+		if (mali_emu_log_get_level() >= MALI_EMU_LOG_VERBOSE && gs->queue_submits.array) {
+			size_t q_stride = gs->queue_submits.stride ? (size_t)gs->queue_submits.stride
+			                                           : sizeof(struct drm_panthor_queue_submit);
+			const uint8_t *q_base = (const uint8_t *)(uintptr_t)gs->queue_submits.array;
+			for (u32 qi = 0; qi < gs->queue_submits.count; qi++) {
+				const struct drm_panthor_queue_submit *qs =
+					(const struct drm_panthor_queue_submit *)(q_base + (size_t)qi * q_stride);
+				char sbuf[256];
+				size_t spos = 0;
+				sbuf[0] = '\0';
+				if (qs->syncs.array && qs->syncs.count > 0) {
+					size_t s_stride = qs->syncs.stride ? (size_t)qs->syncs.stride
+					                                   : sizeof(struct drm_panthor_sync_op);
+					const uint8_t *s_base = (const uint8_t *)(uintptr_t)qs->syncs.array;
+					for (u32 si = 0; si < qs->syncs.count && spos + 32 < sizeof(sbuf); si++) {
+						const struct drm_panthor_sync_op *op =
+							(const struct drm_panthor_sync_op *)(s_base + (size_t)si * s_stride);
+						int n = snprintf(sbuf + spos, sizeof(sbuf) - spos, "%s%c(h=%u,pt=%llu,f=0x%x)",
+						                 si ? "," : "",
+						                 (op->flags & DRM_PANTHOR_SYNC_OP_SIGNAL) ? 'S' : 'W',
+						                 op->handle, (unsigned long long)op->timeline_value, op->flags);
+						if (n > 0) spos += (size_t)n;
+					}
+				}
+				mali_emu_log_printf(MALI_EMU_LOG_VERBOSE, MALI_EMU_CAT_PANTHOR,
+				                    "  qs[%u]: q=%u sz=%u va=0x%llx syncs=[%s]",
+				                    qi, qs->queue_index, qs->stream_size,
+				                    (unsigned long long)qs->stream_addr, sbuf);
+			}
+		}
 		break;
 	}
 	case PANTHOR_IOCTL_NR_SET_USER_MMIO_OFFSET: {
