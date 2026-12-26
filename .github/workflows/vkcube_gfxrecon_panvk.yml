@@ -45,6 +45,8 @@ jobs:
         sample:
           - vkcube
           - aio_dx11_cube
+          - aio_dx11_textured
+          - aio_dx11_dolphin
         include:
           - sample: vkcube
             sample_label: 'vkcube'
@@ -53,6 +55,14 @@ jobs:
           - sample: aio_dx11_cube
             sample_label: 'AIO D3D11 Cube'
             sample_file: aio_dx11_cube_lvp_frames1-10.gfxr
+            sample_frames: '1-10'
+          - sample: aio_dx11_textured
+            sample_label: 'AIO D3D11 Textured'
+            sample_file: aio_dx11_textured_lvp_frames1-10.gfxr
+            sample_frames: '1-10'
+          - sample: aio_dx11_dolphin
+            sample_label: 'AIO D3D11 Dolphin'
+            sample_file: aio_dx11_dolphin_lvp_frames1-10.gfxr
             sample_frames: '1-10'
 
     steps:
@@ -220,6 +230,8 @@ jobs:
         sample:
           - vkcube
           - aio_dx11_cube
+          - aio_dx11_textured
+          - aio_dx11_dolphin
         driver:
           - panvk
           - ddk_r54p3
@@ -231,6 +243,14 @@ jobs:
           - sample: aio_dx11_cube
             sample_label: 'AIO D3D11 Cube'
             sample_file: aio_dx11_cube_lvp_frames1-10.gfxr
+            sample_frames: '1-10'
+          - sample: aio_dx11_textured
+            sample_label: 'AIO D3D11 Textured'
+            sample_file: aio_dx11_textured_lvp_frames1-10.gfxr
+            sample_frames: '1-10'
+          - sample: aio_dx11_dolphin
+            sample_label: 'AIO D3D11 Dolphin'
+            sample_file: aio_dx11_dolphin_lvp_frames1-10.gfxr
             sample_frames: '1-10'
           - driver: panvk
             display_name: 'PanVK (libpanthor_emu)'
