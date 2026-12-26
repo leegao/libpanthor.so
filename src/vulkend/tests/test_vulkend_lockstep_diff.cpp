@@ -498,6 +498,48 @@ OpFunctionEnd
         std::printf("[PASS] Case 4 (v169 Cluster E2): 16B-aligned SRDT + 8-bit LEA_BUF_IMM idx=17/18 + desc_type 8/9 + 56-bit VA.\n");
     }
 
+    /* Case 5 (v171): Aliasing SRT buffer descriptors (two SSBO views of the same guest VA,
+     * mirroring DDK r54p3 vkCmdCopyBuffer's vec4 + u8 destination views) must read all Vulkan
+     * outputs BEFORE restoring any initial guest memory in VULKEND_MODE_LOCKSTEP_DIFF. */
+    {
+        vulkend_device *dev5 = vulkend_device_create(&cfg);
+        CHECK(dev5 != nullptr);
+        CHECK(vulkend_register_shader_provider(dev5, &nterp_ops, &adapter, 50) == 0);
+        CHECK(vulkend_register_spirv_override(dev5, code_hash, spv_match.data(), spv_match.size()) == 0);
+        vulkend_mem *vmem5 = vulkend_device_mem(dev5);
+        CHECK(vulkend_mem_write(vmem5, 0, ssbo_va, init_vals, sizeof(init_vals)).ok);
+        write_csf_compute_descriptors(vmem5, spd_va, code_va, srt_va, ssbo_va,
+                                      sizeof(init_vals), prog, sizeof(prog), regs);
+        /* Overwrite SRT buffer table with 2 descriptors aliasing the exact same ssbo_va. */
+        const uint64_t tbl_va = srt_va + 256u;
+        uint32_t bufs2[16] = {};
+        for (int b = 0; b < 2; ++b) {
+            bufs2[b * 8 + 0] = 9u | (1u << 4);
+            bufs2[b * 8 + 1] = sizeof(init_vals);
+            bufs2[b * 8 + 2] = static_cast<uint32_t>(ssbo_va & 0xFFFFFFFFu);
+            bufs2[b * 8 + 3] = static_cast<uint32_t>(ssbo_va >> 32);
+        }
+        CHECK(vulkend_mem_write(vmem5, 0, tbl_va, bufs2, sizeof(bufs2)).ok);
+        uint32_t srdt2[4] = {};
+        srdt2[0] = static_cast<uint32_t>(tbl_va & 0xFFFFFFFFu);
+        srdt2[1] = (static_cast<uint32_t>(tbl_va >> 32) & 0xFFFFFFu) | (2u << 24);
+        srdt2[2] = sizeof(bufs2);
+        CHECK(vulkend_mem_write(vmem5, 0, srt_va, srdt2, sizeof(srdt2)).ok);
+
+        CHECK(vulkend_exec_cs_compute(dev5, 0, 0x04 /* RUN_COMPUTE */, regs, 96) == 0);
+        vulkend_stats_t st5{};
+        vulkend_get_stats(dev5, &st5);
+        CHECK(st5.lockstep_checks == 1u);
+        CHECK(st5.lockstep_diffs == 0u);
+        uint32_t out5[16] = {};
+        CHECK(vulkend_mem_read(vmem5, 0, ssbo_va, out5, sizeof(out5), VULKEND_ACCESS_READ).ok);
+        for (uint32_t i = 0; i < 16u; ++i) {
+            CHECK(out5[i] == 10u * i + 7u);
+        }
+        vulkend_device_destroy(dev5);
+        std::printf("[PASS] Case 5 (v171): Aliasing SRT SSBOs pass VULKEND_MODE_LOCKSTEP_DIFF (0 diffs).\n");
+    }
+
     std::printf("ALL test_vulkend_lockstep_diff PASSED\n");
     return 0;
 }

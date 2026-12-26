@@ -8138,17 +8138,15 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     }
 
     if (do_lockstep) {
-        /* Capture Vulkan outputs, restore initial guest SSBOs & RW BDA ranges, run execute_direct (nterp), and compare. */
+        /* Capture all Vulkan outputs first before restoring any initial guest memory,
+         * because multiple SRT buffer/attribute descriptors can alias the same guest VA
+         * (e.g., DDK vkCmdCopyBuffer binds a vec4 and u8 view of the same destination VA). */
         std::vector<std::vector<uint8_t>> vk_out(lockstep_ctx.ssbo_count);
         for (uint32_t i = 0; i < lockstep_ctx.ssbo_count; ++i) {
             vk_out[i].resize(lockstep_ctx.ssbo_sizes[i]);
             if (!vulkend_mem_read(mem_, job.as_nr, lockstep_ctx.ssbo_vas[i],
                                   vk_out[i].data(), lockstep_ctx.ssbo_sizes[i],
                                   VULKEND_ACCESS_READ).ok) {
-                return false;
-            }
-            if (!vulkend_mem_write(mem_, job.as_nr, lockstep_ctx.ssbo_vas[i],
-                                   lockstep_initial[i].data(), lockstep_ctx.ssbo_sizes[i]).ok) {
                 return false;
             }
         }
@@ -8160,6 +8158,14 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                   VULKEND_ACCESS_READ).ok) {
                 return false;
             }
+        }
+        for (uint32_t i = 0; i < lockstep_ctx.ssbo_count; ++i) {
+            if (!vulkend_mem_write(mem_, job.as_nr, lockstep_ctx.ssbo_vas[i],
+                                   lockstep_initial[i].data(), lockstep_ctx.ssbo_sizes[i]).ok) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < lockstep_bda_ranges.size(); ++i) {
             if (!vulkend_mem_write(mem_, job.as_nr, lockstep_bda_ranges[i].guest_va,
                                    lockstep_bda_ranges[i].initial.data(),
                                    lockstep_bda_ranges[i].size_bytes).ok) {

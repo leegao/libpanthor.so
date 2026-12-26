@@ -1392,6 +1392,67 @@ static int test_v160_async_swap_consumes_multi_tiler_queues() {
     return 0;
 }
 
+static int test_v170_s8_uint_stencil_only_fbd_format() {
+    FakeGuestMem mem;
+    const uint64_t fbd_va = 0x50000ULL;
+    const uint64_t s_va = 0x60000ULL;
+    mem.map_page(fbd_va);
+    mem.map_page(s_va);
+
+    vulkend_mem_ops_t ops{};
+    ops.lookup_page = [](void *ctx, uint32_t /*as_nr*/, uint64_t page_va,
+                         vulkend_page_info_t *out) -> bool {
+        auto *m = static_cast<FakeGuestMem *>(ctx);
+        const uint64_t va = page_va << 12;
+        auto it = m->pages.find(va);
+        if (it == m->pages.end()) return false;
+        out->host_ptr = it->second.data();
+        out->phys_addr = va;
+        out->perm_flags = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE;
+        out->cache_attr = 1u;
+        out->valid = true;
+        out->fault_level = 0u;
+        return true;
+    };
+    vulkend_mem *vmem = vulkend_mem_create(&ops, &mem);
+    CHECK(vmem != nullptr);
+
+    /* Stencil-only FBD (clear-only): 64x64, has_zs_ext=1, s_write_en=1, z_write_en=0, zs_fmt=0. */
+    uint32_t fbp[32] = {};
+    fbp[8]  = (63u) | (63u << 16);        /* width-1 | (height-1)<<16 */
+    fbp[9]  = (0u)  | (0u  << 16);        /* min_x | min_y<<16 */
+    fbp[10] = (63u) | (63u << 16);        /* max_x | max_y<<16 */
+    fbp[12] = (1u << 8) | (1u << 21);     /* s_write_en (bit 8) | has_zs_ext (bit 21) */
+    CHECK(vulkend_mem_write(vmem, 0u, fbd_va, fbp, sizeof(fbp)).ok);
+
+    /* ZS extension at fbd_va + 128: zs_fmt=0, zs_blk_fmt=0, s_fmt=1, s_blk_fmt=2 (linear). */
+    uint32_t zse[16] = {};
+    zse[0]  = (1u << 16) | (2u << 20);
+    zse[12] = static_cast<uint32_t>(s_va & 0xFFFFFFFFu);
+    zse[13] = static_cast<uint32_t>(s_va >> 32);
+    zse[14] = 64u;                        /* stencil row stride */
+    CHECK(vulkend_mem_write(vmem, 0u, fbd_va + 128ULL, zse, sizeof(zse)).ok);
+
+    nterp::PreparedVulkendGfxPass prep{};
+    bool is_noop = true;
+    bool ok = nterp::nterp_csf_gfx_prepare_vulkend_clear_only(vmem, 0u, fbd_va | 3u, &prep, &is_noop, 0);
+    CHECK(ok);
+    CHECK(!is_noop);
+    CHECK(prep.passes.size() == 1u);
+    CHECK(prep.passes[0].ds.enabled);
+    CHECK(prep.passes[0].ds.mali_format == 93u);
+    CHECK(prep.passes[0].ds.guest_va == s_va);
+
+    vulkend_format_info_t fi{};
+    CHECK(vulkend_lookup_mali_format(93u, false, &fi) == VULKEND_FAULT_NONE);
+    CHECK(fi.vk_format == VK_FORMAT_S8_UINT);
+    CHECK(fi.bytes_per_block == 1u);
+
+    vulkend_mem_destroy(vmem);
+    std::printf("[PASS] v170/v171 Cluster E3: stencil-only FBD maps to mali_zs=93u (VK_FORMAT_S8_UINT, bpp=1)\n");
+    return 0;
+}
+
 int main() {
     if (test_decoder_dst_and_swizzle_fields() != 0) return 1;
     if (test_live_csf_compute_fau_and_iadd64() != 0) return 1;
@@ -1403,6 +1464,7 @@ int main() {
     if (test_v132_multi_as_propagation() != 0) return 1;
     if (test_v153_gfx_dispatch_fastpath() != 0) return 1;
     if (test_v155_scan_gfx_shader_cache() != 0) return 1;
+    if (test_v170_s8_uint_stencil_only_fbd_format() != 0) return 1;
     if (test_v159_shader_cache_4way_and_chunked_reads() != 0) return 1;
     if (test_v160_async_swap_consumes_multi_tiler_queues() != 0) return 1;
     std::printf("test_nterp_csf_live_bridge: PASS (12/12)\n");

@@ -2096,6 +2096,35 @@ int main() {
                     loc16_var_id, comp2_u32);
     }
 
+    // v170/v171 regression: ZS-only fragment shader (ZS_EMIT without BLEND) sets
+    // skips_color_outputs == true so vulkend clears colorWriteMask to 0u, while a
+    // fragment shader with BLEND keeps skips_color_outputs == false.
+    {
+        const uint16_t op_zs_emit = find_op_by_name("ZS_EMIT");
+        const uint64_t fs_zs_only[] = {
+            encode_vh_op(op_zs_emit, 0u, 0xC0u, 0xC0u, 0u, 15u) | (1ULL << 24) | (1ULL << 25),
+        };
+        const uint64_t fs_with_blend[] = {
+            0x787f4008327c0084ULL, // BLEND r0..r3
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.frag_use_bda_tex = false;
+        fopts.validate_spirv = true;
+
+        std::vector<uint32_t> spv_zs, spv_bl;
+        v2s::VhCfgTranslateStats st_zs{}, st_bl{};
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_zs_only, 1u, fopts, spv_zs, &st_zs, &diag) == v2s::VhCfgStatus::Ok);
+        CHECK(st_zs.skips_color_outputs == true);
+        CHECK(v2s::vh_translate_shader_cfg(fs_with_blend, 1u, fopts, spv_bl, &st_bl, &diag) == v2s::VhCfgStatus::Ok);
+        CHECK(st_bl.skips_color_outputs == false);
+        std::printf("[PASS] v170/v171 skips_color_outputs: ZS_EMIT-only=%d, BLEND=%d\n",
+                    (int)st_zs.skips_color_outputs, (int)st_bl.skips_color_outputs);
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }
