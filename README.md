@@ -143,6 +143,25 @@ VULKEND_FAST_UMA_DESC=1 VULKEND_ASYNC_UMA_WRITES=1 \
 
 Results are written to `AIO Results/Benchmark/AIO-Graphics-Test_bench_Vulkan.txt`, `AIO Results/Benchmark/AIO-Graphics-Test_bench_D3D11 Cube.txt`, and `AIO Results/Benchmark/AIO-Graphics-Test_bench.csv`.
 
+#### Lifted DDK r54p3 ICD
+
+Note: DDK r54p3 ICD's `vkQueuePresentKHR` is a no-op stub, so `tools/run_dxvk_app.sh` enables `VULKEND_WSI_HOST_PRESENT=1` by default when `PANTHOR_DRIVER=ddk_r54p3`:
+
+```bash
+cmake --build build --target mali_kbase_emu VkLayer_panthor_wsi_host_present -j$(nproc)
+
+PANTHOR_DRIVER=ddk_r54p3 \
+./tools/run_dxvk_app.sh ~/Downloads/AIO-Graphics-Test-64bit.exe
+
+PANTHOR_DRIVER=ddk_r54p3 \
+./tools/run_dxvk_app.sh ~/Downloads/AIO-Graphics-Test-64bit.exe --cube dx11
+
+PANTHOR_DRIVER=ddk_r54p3 \
+VULKEND_UNCAPPED=1 VULKEND_HOST_ICD=auto VULKEND_PROFILE=2 \
+./tools/run_dxvk_app.sh ~/Downloads/AIO-Graphics-Test-64bit.exe \
+  --cube dx11 --bench 5 --autoclose 1
+```
+
 ---
 
 ```bash
