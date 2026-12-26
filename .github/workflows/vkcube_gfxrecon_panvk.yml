@@ -52,7 +52,7 @@ jobs:
             sample_frames: '1-5'
           - sample: aio_dx11_cube
             sample_label: 'AIO D3D11 Cube'
-            sample_file: aio_dx11_cube_radv_frames1-10.gfxr
+            sample_file: aio_dx11_cube_lvp_frames1-10.gfxr
             sample_frames: '1-10'
 
     steps:
@@ -230,7 +230,7 @@ jobs:
             sample_frames: '1-5'
           - sample: aio_dx11_cube
             sample_label: 'AIO D3D11 Cube'
-            sample_file: aio_dx11_cube_radv_frames1-10.gfxr
+            sample_file: aio_dx11_cube_lvp_frames1-10.gfxr
             sample_frames: '1-10'
           - driver: panvk
             display_name: 'PanVK (libpanthor_emu)'
