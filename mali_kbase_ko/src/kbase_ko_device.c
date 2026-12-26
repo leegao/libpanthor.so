@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -135,7 +136,7 @@ static void kbase_bo_gen_register(uint64_t va_start, uint64_t size_bytes, bool n
 static void kbase_bo_gen_bump_va(uint64_t gpu_va, bool remove_entry)
 {
 	if (gpu_va == 0) {
-		__atomic_fetch_add(&g_kbase_bo_write_gen, 1, __ATOMIC_RELEASE);
+		atomic_fetch_add_explicit(&g_kbase_bo_write_gen, 1, memory_order_release);
 		return;
 	}
 	pthread_mutex_lock(&g_kbase_bo_gen_lock);
@@ -166,14 +167,14 @@ bool kbase_emu_lookup_bo_gen(uint64_t gpu_va, size_t len, uint64_t *out_gen, boo
 			bool nm = g_kbase_bo_gen_slots[i].no_mmap;
 			pthread_mutex_unlock(&g_kbase_bo_gen_lock);
 			if (!nm)
-				g ^= (__atomic_load_n(&g_kbase_bo_write_gen, __ATOMIC_ACQUIRE) << 32);
+				g ^= (atomic_load_explicit(&g_kbase_bo_write_gen, memory_order_acquire) << 32);
 			*out_gen = g ? g : 1ULL;
 			if (out_no_mmap) *out_no_mmap = nm;
 			return true;
 		}
 	}
 	pthread_mutex_unlock(&g_kbase_bo_gen_lock);
-	uint64_t fallback = __atomic_load_n(&g_kbase_bo_write_gen, __ATOMIC_ACQUIRE);
+	uint64_t fallback = atomic_load_explicit(&g_kbase_bo_write_gen, memory_order_acquire);
 	*out_gen = fallback;
 	if (out_no_mmap) *out_no_mmap = false;
 	return (fallback != 0);
@@ -1460,7 +1461,7 @@ void *kbase_ko_mmap(struct kbase_ko_context *kctx, void *addr, size_t length,
 	void *mapped = NULL;
 	int mrc = kbase_ko_lifted_mmap(kctx->lifted_ctx, addr, length, prot, flags, offset, &mapped);
 	if (mrc == 0) {
-		__atomic_fetch_add(&g_kbase_bo_write_gen, 1, __ATOMIC_RELEASE);
+		atomic_fetch_add_explicit(&g_kbase_bo_write_gen, 1, memory_order_release);
 		kbase_ko_flush_tlb(kctx);
 	}
 	kctx_unlock(kctx);
