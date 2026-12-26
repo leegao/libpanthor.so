@@ -53,7 +53,7 @@ jobs:
 
       - name: Download predownloaded archives and vkcube .gfxr trace
         env:
-          TRACE_URL: ${{ inputs.trace_url || 'https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcube_radv_frames1-5.gfxr' }}
+          TRACE_URL: ${{ inputs.trace_url || 'https://github.com/leegao/libpanthor.so/releases/download/gfxreconstruct-samples/vkcube_radv_frames1-5.gfxr' }}
         run: |
           mkdir -p predownloaded traces
           download() {
