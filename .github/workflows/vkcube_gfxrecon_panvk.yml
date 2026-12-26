@@ -1,45 +1,62 @@
-name: vkcube GFXReconstruct replay (PanVK & DDK r54p3)
+name: GFXReconstruct replay (PanVK & DDK r54p3)
 
 on:
   push:
   pull_request:
   workflow_dispatch:
     inputs:
-      trace_url:
-        description: 'URL to the .gfxr capture archive to replay'
+      samples_release_tag:
+        description: 'GitHub release tag hosting sample .gfxr captures'
         required: false
-        default: 'https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcube_radv_frames1-5.gfxr'
+        default: 'gfxreconstruct-samples'
+        type: string
+      trace_url:
+        description: 'Optional direct .gfxr URL override (overrides all matrix samples)'
+        required: false
+        default: ''
         type: string
       screenshot_frames:
-        description: 'Frame range to screenshot during replay (e.g. 1-5)'
+        description: 'Optional frame range override (e.g. 1-5); blank uses each sample default'
         required: false
-        default: '1-5'
+        default: ''
         type: string
 
 permissions:
   contents: write
 
 jobs:
-  vkcube-gfxrecon-replay:
-    name: ${{ matrix.display_name }}
+  gfxrecon-replay:
+    name: ${{ matrix.sample_label }} — ${{ matrix.display_name }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     continue-on-error: ${{ matrix.allow_failure }}
     strategy:
       fail-fast: false
       matrix:
+        sample:
+          - vkcube
+          - aio_dx11_cube
+        driver:
+          - panvk
+          - ddk_r54p3
         include:
+          - sample: vkcube
+            sample_label: 'vkcube'
+            sample_file: vkcube_radv_frames1-5.gfxr
+            sample_frames: '1-5'
+          - sample: aio_dx11_cube
+            sample_label: 'AIO D3D11 Cube'
+            sample_file: aio_dx11_cube_radv_frames1-10.gfxr
+            sample_frames: '1-10'
           - driver: panvk
             display_name: 'PanVK (libpanthor_emu)'
             cmake_target: panthor_emu
             prebuilt_target: vulkan_panfrost
-            screenshot_prefix: vkcube_panvk
             allow_failure: false
           - driver: ddk_r54p3
             display_name: 'DDK r54p3 (libmali_kbase_emu)'
             cmake_target: mali_kbase_emu
             prebuilt_target: ddk_r54p3
-            screenshot_prefix: vkcube_ddk_r54p3
             allow_failure: true
 
     steps:
@@ -70,9 +87,11 @@ jobs:
             echo "VULKEND_HOST_ICD=$LVP_SO" >> "$GITHUB_ENV"
           fi
 
-      - name: Download predownloaded archives and vkcube .gfxr trace
+      - name: Download predownloaded archives and sample .gfxr trace
         env:
-          TRACE_URL: ${{ inputs.trace_url || 'https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcube_radv_frames1-5.gfxr' }}
+          SAMPLES_RELEASE_TAG: ${{ inputs.samples_release_tag || 'gfxreconstruct-samples' }}
+          SAMPLE_FILE: ${{ matrix.sample_file }}
+          TRACE_URL_OVERRIDE: ${{ inputs.trace_url || '' }}
           DRIVER: ${{ matrix.driver }}
         run: |
           mkdir -p predownloaded traces
@@ -100,7 +119,12 @@ jobs:
           else
             download https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.63-vulkan-icd/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz predownloaded/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz
           fi
-          download "$TRACE_URL" traces/vkcube.gfxr
+          if [ -n "$TRACE_URL_OVERRIDE" ]; then
+            TRACE_URL="$TRACE_URL_OVERRIDE"
+          else
+            TRACE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${SAMPLES_RELEASE_TAG}/${SAMPLE_FILE}"
+          fi
+          download "$TRACE_URL" traces/sample.gfxr
 
       - name: Provision driver ICD, GFXReconstruct, and upstream kernel sources
         env:
@@ -149,7 +173,7 @@ jobs:
               exit 1
             fi
           done
-          third_party/prebuilts/gfxreconstruct/bin/gfxrecon-info traces/vkcube.gfxr
+          third_party/prebuilts/gfxreconstruct/bin/gfxrecon-info traces/sample.gfxr
 
       - name: Configure and build kernel emulator
         env:
@@ -172,17 +196,18 @@ jobs:
             exit 1
           fi
 
-      - name: Replay vkcube .gfxr (vulkend Lavapipe + valhall2spirv)
+      - name: Replay sample .gfxr (vulkend Lavapipe + valhall2spirv)
         id: replay
         env:
+          SAMPLE_ID: ${{ matrix.sample }}
           DRIVER: ${{ matrix.driver }}
-          SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || '1-5' }}
-          SCREENSHOT_PREFIX: ${{ matrix.screenshot_prefix }}
+          SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || matrix.sample_frames }}
         run: |
           set +e
           set -o pipefail
           mkdir -p "$PWD/gfxrecon_screenshots"
-          LOG_FILE="$PWD/gfxrecon_replay_${DRIVER}.log"
+          LOG_FILE="$PWD/gfxrecon_replay_${SAMPLE_ID}_${DRIVER}.log"
+          SCREENSHOT_PREFIX="${SAMPLE_ID}_${DRIVER}"
           start_ts=$(date +%s)
 
           if [ "$DRIVER" = "panvk" ]; then
@@ -196,12 +221,13 @@ jobs:
             PANTHOR_EMU_FW_DIR="$PWD/firmware" \
             LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
             timeout 120 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+              --remove-unsupported \
               --swapchain offscreen \
               --screenshots "$SCREENSHOT_FRAMES" \
               --screenshot-dir "$PWD/gfxrecon_screenshots" \
               --screenshot-format png \
               --screenshot-prefix "$SCREENSHOT_PREFIX" \
-              "$PWD/traces/vkcube.gfxr" 2>&1 | tee "$LOG_FILE"
+              "$PWD/traces/sample.gfxr" 2>&1 | tee "$LOG_FILE"
             REPLAY_RC=${PIPESTATUS[0]}
           else
             DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
@@ -215,12 +241,13 @@ jobs:
             VK_ICD_FILENAMES="$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json" \
             LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
             timeout 120 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+              --remove-unsupported \
               --swapchain offscreen \
               --screenshots "$SCREENSHOT_FRAMES" \
               --screenshot-dir "$PWD/gfxrecon_screenshots" \
               --screenshot-format png \
               --screenshot-prefix "$SCREENSHOT_PREFIX" \
-              "$PWD/traces/vkcube.gfxr" 2>&1 | tee "$LOG_FILE"
+              "$PWD/traces/sample.gfxr" 2>&1 | tee "$LOG_FILE"
             REPLAY_RC=${PIPESTATUS[0]}
           fi
 
@@ -235,10 +262,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vkcube-gfxrecon-${{ matrix.driver }}-screenshots
+          name: gfxrecon-${{ matrix.sample }}-${{ matrix.driver }}-screenshots
           path: |
             gfxrecon_screenshots/*.png
-            gfxrecon_replay_${{ matrix.driver }}.log
+            gfxrecon_replay_${{ matrix.sample }}_${{ matrix.driver }}.log
           if-no-files-found: warn
           retention-days: 14
 
@@ -247,18 +274,20 @@ jobs:
         if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         continue-on-error: true
         env:
+          SAMPLE_ID: ${{ matrix.sample }}
+          SAMPLE_LABEL: ${{ matrix.sample_label }}
           DISPLAY_NAME: ${{ matrix.display_name }}
           DRIVER: ${{ matrix.driver }}
-          SCREENSHOT_PREFIX: ${{ matrix.screenshot_prefix }}
         run: |
           set -euo pipefail
+          SCREENSHOT_PREFIX="${SAMPLE_ID}_${DRIVER}"
           latest="$(ls gfxrecon_screenshots/${SCREENSHOT_PREFIX}_*.png 2>/dev/null | sort -V | tail -n 1 || true)"
           if [[ -z "$latest" ]]; then
             echo "No PNG screenshot to publish."
             exit 0
           fi
           branch="gfxrecon-screenshots"
-          dest_file="${GITHUB_RUN_ID}-${DRIVER}/$(basename "$latest")"
+          dest_file="${GITHUB_RUN_ID}-${SAMPLE_ID}-${DRIVER}/$(basename "$latest")"
           url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_file}"
           echo "Publishing $latest to $url"
 
@@ -277,7 +306,7 @@ jobs:
           if git -C "$worktree" diff --cached --quiet; then
             echo "Screenshot unchanged (re-run); already published."
           else
-            git -C "$worktree" commit -m "vkcube GFXReconstruct ($DISPLAY_NAME) screenshot from run $GITHUB_RUN_ID"
+            git -C "$worktree" commit -m "GFXReconstruct $SAMPLE_LABEL ($DISPLAY_NAME) screenshot from run $GITHUB_RUN_ID"
             for attempt in 1 2 3; do
               if git -C "$worktree" push origin "HEAD:$branch"; then
                 break
@@ -293,6 +322,8 @@ jobs:
         if: always()
         env:
           IMAGE_URL: ${{ steps.screenshot.outputs.url }}
+          SAMPLE_ID: ${{ matrix.sample }}
+          SAMPLE_LABEL: ${{ matrix.sample_label }}
           DISPLAY_NAME: ${{ matrix.display_name }}
           DRIVER: ${{ matrix.driver }}
           ELAPSED_SECONDS: ${{ steps.replay.outputs.elapsed_seconds }}
@@ -300,11 +331,12 @@ jobs:
           ALLOW_FAILURE: ${{ matrix.allow_failure }}
         run: |
           set -euo pipefail
-          LOG_FILE="gfxrecon_replay_${DRIVER}.log"
-          ARTIFACT_NAME="vkcube-gfxrecon-${DRIVER}-screenshots"
+          LOG_FILE="gfxrecon_replay_${SAMPLE_ID}_${DRIVER}.log"
+          ARTIFACT_NAME="gfxrecon-${SAMPLE_ID}-${DRIVER}-screenshots"
           {
-            echo "## vkcube GFXReconstruct — $DISPLAY_NAME"
+            echo "## GFXReconstruct — $SAMPLE_LABEL ($DISPLAY_NAME)"
             echo ""
+            echo "- **Sample:** \`${SAMPLE_ID}\`"
             echo "- **Driver:** \`${DRIVER}\`"
             echo "- **Exit code:** \`${EXIT_CODE:-unknown}\`${ALLOW_FAILURE:+ (allow_failure=${ALLOW_FAILURE})}"
             echo "- **Elapsed:** \`${ELAPSED_SECONDS:-unknown}s\`"
@@ -312,7 +344,7 @@ jobs:
             if [[ -n "$IMAGE_URL" ]]; then
               echo "Final screenshot (full set in the \`${ARTIFACT_NAME}\` artifact):"
               echo ""
-              echo "![$DISPLAY_NAME final screenshot]($IMAGE_URL)"
+              echo "![$SAMPLE_LABEL $DISPLAY_NAME final screenshot]($IMAGE_URL)"
             else
               echo "No screenshot available to embed. See the \`${ARTIFACT_NAME}\` artifact and \`${LOG_FILE}\`."
             fi
