@@ -3410,13 +3410,49 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 default: return VK_COMPONENT_SWIZZLE_IDENTITY;
             }
         };
-        uint32_t swz = tex[2] & 0xFFFu;
-        if (swz == 0u) {
-            td->swizzle = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-                           VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+        auto swz4 = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) -> uint32_t {
+            return r | (g << 3u) | (b << 6u) | (a << 9u);
+        };
+        auto mali_rgb_order_to_swz12 = [&](uint32_t order) -> uint32_t {
+            /* Maps Mali Pixel Format RGB Component Order (specs/csf/v11.xml) to 12-bit swizzle. */
+            switch (order & 0xFFu) {
+                case 0u:   return swz4(0u, 1u, 2u, 3u); // RGBA
+                case 2u:   return swz4(1u, 0u, 2u, 3u); // GRBA
+                case 4u:   return swz4(2u, 1u, 0u, 3u); // BGRA
+                case 8u:   return swz4(3u, 0u, 1u, 2u); // ARGB
+                case 10u:  return swz4(3u, 1u, 0u, 2u); // AGRB
+                case 12u:  return swz4(3u, 2u, 1u, 0u); // ABGR
+                case 16u:  return swz4(0u, 1u, 2u, 5u); // RGB1
+                case 18u:  return swz4(1u, 0u, 2u, 5u); // GRB1
+                case 20u:  return swz4(2u, 1u, 0u, 5u); // BGR1
+                case 24u:  return swz4(5u, 0u, 1u, 2u); // 1RGB
+                case 26u:  return swz4(5u, 1u, 0u, 2u); // 1GRB
+                case 28u:  return swz4(5u, 2u, 1u, 0u); // 1BGR
+                case 226u: return swz4(0u, 0u, 0u, 0u); // RRRR
+                case 227u: return swz4(0u, 0u, 0u, 5u); // RRR1
+                case 228u: return swz4(0u, 0u, 0u, 3u); // RRRA
+                case 229u: return swz4(4u, 4u, 4u, 3u); // 000A
+                case 230u: return swz4(4u, 4u, 4u, 5u); // 0001
+                case 231u: return swz4(4u, 4u, 4u, 4u); // 0000
+                case 240u: return swz4(0u, 4u, 4u, 4u); // R000
+                case 242u: return swz4(0u, 2u, 1u, 3u); // RBGA
+                default:   return swz4(0u, 1u, 2u, 3u); // RGBA fallback
+            }
+        };
+        const uint32_t base_fmt_swz = mali_rgb_order_to_swz12(fmt22 & 0xFFu);
+        const uint32_t view_swz = tex[2] & 0xFFFu;
+        uint32_t eff_swz = 0u;
+        if (view_swz == 0u) {
+            eff_swz = base_fmt_swz;
         } else {
-            td->swizzle = {map_swz(swz), map_swz(swz >> 3), map_swz(swz >> 6), map_swz(swz >> 9)};
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                const uint32_t vs = (view_swz >> (c * 3u)) & 7u;
+                const uint32_t mapped = (vs <= 3u) ? ((base_fmt_swz >> (vs * 3u)) & 7u) : vs;
+                eff_swz |= (mapped << (c * 3u));
+            }
         }
+        td->swizzle = {map_swz(eff_swz), map_swz(eff_swz >> 3),
+                       map_swz(eff_swz >> 6), map_swz(eff_swz >> 9)};
 
         auto map_wrap = [](uint32_t w) -> VkSamplerAddressMode {
             switch (w) {
