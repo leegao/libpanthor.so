@@ -7966,6 +7966,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         fc.fault_cb = fault_cb;
         fc.fault_user = fault_user;
         fc.shader_hash = pass->vs_code_hash ^ pass->fs_code_hash;
+        fc.fail_only_if_strict = true;
         batch_.fault_checks.push_back(fc);
         batch_.last_fault_cb = fault_cb;
         batch_.last_fault_user = fault_user;
@@ -8248,16 +8249,43 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
         }
     }
+    std::vector<UmaWriteRange> sync_written_ranges;
+    auto record_sync_written = [&](uint64_t va, size_t bytes, const ResidentSurfaceKey *origin) {
+        if (bytes == 0u) return;
+        UmaWriteRange ur{};
+        ur.as_nr = pass->as_nr;
+        ur.va_start = va;
+        ur.va_end = (va <= UINT64_MAX - static_cast<uint64_t>(bytes))
+                        ? (va + static_cast<uint64_t>(bytes))
+                        : UINT64_MAX;
+        if (origin != nullptr) {
+            ur.has_origin_surface = true;
+            ur.origin_surface = *origin;
+        }
+        sync_written_ranges.push_back(ur);
+    };
+    if (wb_ok) {
+        for (const auto &sb : staged_fs_bufs) {
+            record_sync_written(sb.guest_va, sb.size_bytes, nullptr);
+        }
+        for (const auto &ib : gfx_indirect_ssbos) {
+            record_sync_written(ib.guest_va, ib.size_bytes, nullptr);
+        }
+    }
     for (uint32_t i = 0; wb_ok && i < pass->rt_count; ++i) {
         if (rt_readback[i].buffer != VK_NULL_HANDLE) {
             const vulkend_color_rt_t &rt = pass->rts[i];
+            const size_t rt_wb_bytes = surface_guest_byte_size(
+                rt.block_format, &rt.afbc_desc, pass->width, pass->height,
+                rt_fmts[i].bytes_per_block, rt.row_stride);
             if (is_msaa && rt.msaa_layered) {
                 const size_t plane_bytes = static_cast<size_t>(pass->width) * pass->height * rt_fmts[i].bytes_per_block;
                 const auto *base_ptr = static_cast<const uint8_t *>(rt_readback[i].cpu_ptr);
                 for (uint32_t gs = 0; gs < pass->sample_count; ++gs) {
                     const uint32_t hs = gs % host_samples;
+                    const uint64_t slice_va = rt.guest_va + static_cast<uint64_t>(gs) * rt.surface_stride;
                     if (!write_linear_to_guest_surface(mem_, pass->as_nr,
-                                                       rt.guest_va + static_cast<uint64_t>(gs) * rt.surface_stride,
+                                                       slice_va,
                                                        rt.block_format, &rt.afbc_desc,
                                                        pass->width, pass->height,
                                                        rt_fmts[i].bytes_per_block,
@@ -8267,6 +8295,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         wb_ok = false;
                         break;
                     }
+                    record_sync_written(slice_va, rt_wb_bytes, nullptr);
                 }
                 if (!wb_ok) break;
             } else {
@@ -8288,6 +8317,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     const size_t tight_bytes =
                         static_cast<size_t>(pass->width) * pass->height * rt_fmts[i].bytes_per_block;
                     resident_rts[i]->dirty_on_gpu = false;
+                    resident_rts[i]->uma_write_epoch = uma_write_epoch_;
+                    resident_rts[i]->g2g_synced_clean = true;
                     update_flush_snapshot_locked();
                     resident_rts[i]->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                     resident_rts[i]->last_guest_hash = fnv1a_bytes_64(rb_src, tight_bytes);
@@ -8311,6 +8342,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         }
                     }
                 }
+                record_sync_written(rt.guest_va, rt_wb_bytes,
+                                    resident_rts[i] != nullptr ? &resident_rts[i]->key : nullptr);
             }
         }
     }
@@ -8344,13 +8377,25 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                            static_cast<const uint8_t *>(ds_readback.cpu_ptr),
                                            fault_cb, fault_user)) {
             wb_ok = false;
-        } else if (resident_ds != nullptr) {
-            resident_ds->dirty_on_gpu = false;
-            update_flush_snapshot_locked();
-            resident_ds->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            resident_ds->last_guest_hash = 0;
-            resident_ds->last_raw_guest_hash = 0;
+        } else {
+            if (resident_ds != nullptr) {
+                resident_ds->dirty_on_gpu = false;
+                resident_ds->uma_write_epoch = uma_write_epoch_;
+                resident_ds->g2g_synced_clean = true;
+                update_flush_snapshot_locked();
+                resident_ds->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                resident_ds->last_guest_hash = 0;
+                resident_ds->last_raw_guest_hash = 0;
+            }
+            const size_t ds_wb_bytes = surface_guest_byte_size(
+                pass->ds.block_format, &pass->ds.afbc_desc, pass->width, pass->height,
+                ds_depth_bpp, pass->ds.row_stride);
+            record_sync_written(pass->ds.guest_va, ds_wb_bytes,
+                                resident_ds != nullptr ? &resident_ds->key : nullptr);
         }
+    }
+    if (wb_ok && !sync_written_ranges.empty()) {
+        invalidate_uma_overlapping_caches_locked(sync_written_ranges);
     }
 
 

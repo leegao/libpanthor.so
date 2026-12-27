@@ -529,6 +529,7 @@ struct BatchedFaultCheck {
     vulkend_fault_cb_t fault_cb = nullptr;
     void *fault_user = nullptr;
     uint64_t shader_hash = 0;
+    bool fail_only_if_strict = false;
 };
 
 /** Cache key for host DEVICE_LOCAL resident color surfaces (Workstream 3A.2). */
@@ -863,6 +864,7 @@ struct VulkendEnvConfig {
     bool force_tex_bda_rw = false;
     bool force_indirect_bda_rw = false;
     bool allow_nterp_fallback = false;
+    uint64_t lockstep_max_compute_threads = 65536ULL;
     bool eds_enabled = true;
     bool push_desc_enabled = true;
     bool bindless_enabled = true;

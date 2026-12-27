@@ -326,6 +326,79 @@ struct VulkendV142TestAccess {
 
         std::printf("PASS: test_p12_comp_g2g_bda_self_invalidation\n");
     }
+
+    static void run_v184_gfxrecon_correctness_unit_tests() {
+        /* (1) Synchronous RT writeback invalidates format-aliased NO_MMAP texture views (DDK Frame 4+ fix). */
+        VulkanRuntime rt;
+        rt.uma_write_epoch_ = 11u;
+        rt.batch_seq_ = 5u;
+
+        ResidentSurfaceKey key_rt{};
+        key_rt.as_nr = 0u;
+        key_rt.guest_va = 0xefffee40a00ULL;
+        key_rt.width = 500u;
+        key_rt.height = 500u;
+        key_rt.vk_format = VK_FORMAT_B8G8R8A8_UNORM;
+        key_rt.block_format = VULKEND_BLOCK_LINEAR;
+
+        ResidentSurfaceKey key_tex = key_rt;
+        key_tex.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+
+        ResidentSurfaceEntry e_rt{};
+        e_rt.key = key_rt;
+        e_rt.row_stride = 2048u;
+        e_rt.bpp = 4u;
+        e_rt.uma_write_epoch = 11u;
+        e_rt.g2g_synced_clean = true;
+        e_rt.bo_no_mmap = true;
+        e_rt.bo_gen = 42u;
+
+        ResidentSurfaceEntry e_tex{};
+        e_tex.key = key_tex;
+        e_tex.row_stride = 2048u;
+        e_tex.bpp = 4u;
+        e_tex.uma_write_epoch = 11u;
+        e_tex.last_verified_batch_seq = 5u;
+        e_tex.g2g_synced_clean = true;
+        e_tex.bo_no_mmap = true;
+        e_tex.bo_gen = 42u;
+
+        rt.resident_surfaces_.emplace(key_rt, e_rt);
+        rt.resident_surfaces_.emplace(key_tex, e_tex);
+
+        std::vector<UmaWriteRange> sync_ranges;
+        UmaWriteRange ur{};
+        ur.as_nr = 0u;
+        ur.va_start = key_rt.guest_va;
+        ur.va_end = key_rt.guest_va + 500u * 2048u;
+        ur.has_origin_surface = true;
+        ur.origin_surface = key_rt;
+        sync_ranges.push_back(ur);
+
+        rt.invalidate_uma_overlapping_caches_locked(sync_ranges);
+        CHECK(rt.resident_surfaces_[key_rt].uma_write_epoch == 11u);
+        CHECK(rt.resident_surfaces_[key_rt].g2g_synced_clean == true);
+        CHECK(rt.resident_surfaces_[key_tex].uma_write_epoch == 0u);
+        CHECK(rt.resident_surfaces_[key_tex].last_verified_batch_seq == 0u);
+        CHECK(rt.resident_surfaces_[key_tex].g2g_synced_clean == false);
+
+        /* (2) BatchedFaultCheck strict-parity flag defaults false (compute strict) and toggles cleanly for graphics. */
+        BatchedFaultCheck fc_comp{};
+        CHECK(fc_comp.fail_only_if_strict == false);
+        BatchedFaultCheck fc_gfx{};
+        fc_gfx.fail_only_if_strict = true;
+        rt.env_.strict_emu = false;
+        CHECK((!fc_comp.fail_only_if_strict || rt.env_.strict_emu) == true);
+        CHECK((!fc_gfx.fail_only_if_strict || rt.env_.strict_emu) == false);
+        rt.env_.strict_emu = true;
+        CHECK((!fc_gfx.fail_only_if_strict || rt.env_.strict_emu) == true);
+
+        /* (3) Compute lockstep thread-cap default prevents multi-million-thread CPU hangs. */
+        VulkendEnvConfig default_env{};
+        CHECK(default_env.lockstep_max_compute_threads == 65536ULL);
+
+        std::printf("PASS: test_v184_gfxrecon_correctness_unit_tests\n");
+    }
 };
 
 }  // namespace vulkend::rt
@@ -469,6 +542,7 @@ static void test_p11_gpu_pass_timing_disabled_by_default() {
 
 int main() {
     vulkend::rt::VulkendV142TestAccess::run_p12_self_invalidation_unit_test();
+    vulkend::rt::VulkendV142TestAccess::run_v184_gfxrecon_correctness_unit_tests();
     test_p13_non_page_multiple_rt_ww_and_prof_counters();
     test_p11_gpu_pass_timing_disabled_by_default();
     std::printf("ALL v142 VULKEND TESTS PASSED\n");

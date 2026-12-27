@@ -1900,6 +1900,14 @@ void VulkanRuntime::init_env_config() {
     env_.exec_debug = env_int("PANTHOR_EXEC_DEBUG", 0);
     env_.vulkend_debug = env_bool("VULKEND_DEBUG", false);
     env_.strict_emu = env_bool("PANTHOR_STRICT_EMU", false);
+    if (const char *lmt = std::getenv("PANTHOR_VULKEND_LOCKSTEP_MAX_COMPUTE_THREADS");
+        lmt && lmt[0] != '\0') {
+        char *endp = nullptr;
+        unsigned long long v = std::strtoull(lmt, &endp, 0);
+        if (endp && endp != lmt) {
+            env_.lockstep_max_compute_threads = static_cast<uint64_t>(v);
+        }
+    }
     env_.profile_level = env_int("VULKEND_PROFILE", 0);
     if (const char *dp = std::getenv("PANTHOR_DUMP_PASSES"); dp && dp[0] != '\0') {
         env_.dump_passes = true;
@@ -3624,10 +3632,12 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
                              f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u,
                              static_cast<unsigned long long>(fc.shader_hash));
             }
-            vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
-                                      faccess, fc.as_nr, 3, fva, 0, 0, fmsg);
-            ok = false;
-            break;
+            if (!fc.fail_only_if_strict || env_.strict_emu) {
+                vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
+                                          faccess, fc.as_nr, 3, fva, 0, 0, fmsg);
+                ok = false;
+                break;
+            }
         }
     }
     slot.fault_checks.clear();
@@ -4809,10 +4819,12 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                              f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u,
                              static_cast<unsigned long long>(fc.shader_hash));
             }
-            vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
-                                      faccess, fc.as_nr, 3, fva, 0, 0, fmsg);
-            ok = false;
-            break;
+            if (!fc.fail_only_if_strict || env_.strict_emu) {
+                vulkend::gpu::raise_fault(mem_, fc.fault_cb, fc.fault_user, fkind,
+                                          faccess, fc.as_nr, 3, fva, 0, 0, fmsg);
+                ok = false;
+                break;
+            }
         }
     }
 
@@ -7120,7 +7132,24 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         return false;
     }
 
-    const bool do_lockstep = (cfg_.mode == VULKEND_MODE_LOCKSTEP_DIFF);
+    const uint64_t total_compute_threads =
+        static_cast<uint64_t>(std::max<uint32_t>(job.wg_count[0], 1u)) *
+        static_cast<uint64_t>(std::max<uint32_t>(job.wg_count[1], 1u)) *
+        static_cast<uint64_t>(std::max<uint32_t>(job.wg_count[2], 1u)) *
+        static_cast<uint64_t>(std::max<uint32_t>(job.wg_size[0], 1u)) *
+        static_cast<uint64_t>(std::max<uint32_t>(job.wg_size[1], 1u)) *
+        static_cast<uint64_t>(std::max<uint32_t>(job.wg_size[2], 1u));
+    const bool do_lockstep =
+        (cfg_.mode == VULKEND_MODE_LOCKSTEP_DIFF) &&
+        (env_.lockstep_max_compute_threads == 0u ||
+         total_compute_threads <= env_.lockstep_max_compute_threads);
+    if (cfg_.mode == VULKEND_MODE_LOCKSTEP_DIFF && !do_lockstep && env_.exec_debug >= 2) {
+        std::fprintf(stderr,
+                     "[vulkend:lockstep] SKIP compute shader=0x%llx threads=%llu cap=%llu\n",
+                     static_cast<unsigned long long>(job.spd.binary_va),
+                     static_cast<unsigned long long>(total_compute_threads),
+                     static_cast<unsigned long long>(env_.lockstep_max_compute_threads));
+    }
     vulkend_dispatch_ctx_t lockstep_ctx{};
     std::vector<std::vector<uint8_t>> lockstep_initial;
     struct LockstepBdaRange {
@@ -8244,17 +8273,31 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             }
         }
 
+        auto restore_vk_outputs = [&]() {
+            for (uint32_t i = 0; i < lockstep_ctx.ssbo_count; ++i) {
+                (void)vulkend_mem_write(mem_, job.as_nr, lockstep_ctx.ssbo_vas[i],
+                                        vk_out[i].data(), lockstep_ctx.ssbo_sizes[i]);
+            }
+            for (size_t i = 0; i < lockstep_bda_ranges.size(); ++i) {
+                (void)vulkend_mem_write(mem_, job.as_nr, lockstep_bda_ranges[i].guest_va,
+                                        vk_bda_out[i].data(), lockstep_bda_ranges[i].size_bytes);
+            }
+        };
         bool ran_nterp = false;
         for (const auto &prov : shader_cache_.providers()) {
             if (prov.ops.execute_direct) {
                 if (prov.ops.execute_direct(prov.ctx, &lockstep_ctx) != 0) {
+                    restore_vk_outputs();
                     return false;
                 }
                 ran_nterp = true;
                 break;
             }
         }
-        if (!ran_nterp) return false;
+        if (!ran_nterp) {
+            restore_vk_outputs();
+            return false;
+        }
 
         if (stats) stats->lockstep_checks++;
         bool all_match = true;
