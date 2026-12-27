@@ -133,8 +133,8 @@ public:
     static constexpr uint32_t kBdaHashMask = 16383u;
     static constexpr uint32_t kBdaHashShift = 50u;
     static constexpr uint32_t kSrtDirOffset = 16384u;
-    static constexpr uint32_t kSrtDirSlots = 64u;
-    static constexpr uint32_t kSrtDirMask = 63u;
+    static constexpr uint32_t kSrtDirSlots = 256u;
+    static constexpr uint32_t kSrtDirMask = 255u;
     static constexpr uint32_t kVsSrtDirOffset = kSrtDirOffset + kSrtDirSlots;
     static constexpr uint32_t kVarySrtDirOffset = kVsSrtDirOffset + kSrtDirSlots;
     static constexpr uint32_t kTexDirOffset = kVarySrtDirOffset + kSrtDirSlots;

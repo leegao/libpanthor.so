@@ -1893,7 +1893,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_FLUSH:
-            res = ftz_in ? ctx.emit_ftz_f32_bits(raw_s0) : raw_s0;
+            res = prep_f32(raw_s0, 0u, 39u, 38u);
             break;
         case VH_LOP_LDEXP: {
             // GLSL.std.450 Ldexp is only defined for exp in [-126, 128]. Covering the full
@@ -1905,7 +1905,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             const SpvId hi = m.const_i32(128);
             const SpvId c_all[3] = {m.emit_bitcast(ti32, s1), m.const_i32(-378), m.const_i32(384)};
             SpvId rem = m.emit_glsl_ext(ti32, spv::GLSLstd450::SClamp, c_all);
-            SpvId cur = m.emit_bitcast(tf32, raw_s0);
+            SpvId cur = m.emit_bitcast(tf32, prep_f32(raw_s0, 0u, 39u, 38u));
             for (int step = 0; step < 3; ++step) {
                 const SpvId ca[3] = {rem, lo, hi};
                 const SpvId ei = m.emit_glsl_ext(ti32, spv::GLSLstd450::SClamp, ca);
@@ -1932,19 +1932,25 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_F32_TO_S32:
-            res = ctx.emit_f32_to_s32_sat(raw_s0);
+            res = ctx.emit_f32_to_s32_sat(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             break;
         case VH_LOP_F32_TO_U32:
-            res = ctx.emit_f32_to_u32_sat(raw_s0);
+            res = ctx.emit_f32_to_u32_sat(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             break;
         case VH_LOP_F16_TO_S32: {
             const SpvId h = extract_lane16(ctx, raw_s0, insn.swz[0] == 1u ? 1u : 0u, false);
-            res = ctx.emit_f32_to_s32_sat(ctx.emit_f16_bits_to_f32_bits(h));
+            SpvId a = ctx.emit_f16_bits_to_f32_bits(h);
+            if ((rule.stage_flags & kVhRuleAbsNeg) && (((insn.raw >> 39) & 1u) != 0u)) a = m.emit_bitwise_and(t32, a, m.const_u32(0x7FFFFFFFu));
+            if ((rule.stage_flags & kVhRuleAbsNeg) && (((insn.raw >> 38) & 1u) != 0u)) a = m.emit_bitwise_xor(t32, a, m.const_u32(0x80000000u));
+            res = ctx.emit_f32_to_s32_sat(a);
             break;
         }
         case VH_LOP_F16_TO_U32: {
             const SpvId h = extract_lane16(ctx, raw_s0, insn.swz[0] == 1u ? 1u : 0u, false);
-            res = ctx.emit_f32_to_u32_sat(ctx.emit_f16_bits_to_f32_bits(h));
+            SpvId a = ctx.emit_f16_bits_to_f32_bits(h);
+            if ((rule.stage_flags & kVhRuleAbsNeg) && (((insn.raw >> 39) & 1u) != 0u)) a = m.emit_bitwise_and(t32, a, m.const_u32(0x7FFFFFFFu));
+            if ((rule.stage_flags & kVhRuleAbsNeg) && (((insn.raw >> 38) & 1u) != 0u)) a = m.emit_bitwise_xor(t32, a, m.const_u32(0x80000000u));
+            res = ctx.emit_f32_to_u32_sat(a);
             break;
         }
         case VH_LOP_S32_TO_F32:
@@ -1977,16 +1983,20 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
         case VH_LOP_U8_TO_U32:
             res = extract_lane8(ctx, s0, 0u, false);
             break;
-        case VH_LOP_V2F32_TO_V2F16:
-            res = pack_v2i16(ctx, ctx.emit_f32_bits_to_f16_bits(raw_s0, true), ctx.emit_f32_bits_to_f16_bits(raw_s1, true));
+        case VH_LOP_V2F32_TO_V2F16: {
+            const SpvId a = prep_f32(raw_s0, 0u, 39u, 38u);
+            const SpvId b = prep_f32(raw_s1, 0u, 37u, 36u);
+            res = pack_v2i16(ctx, ctx.emit_f32_bits_to_f16_bits(a, true), ctx.emit_f32_bits_to_f16_bits(b, true));
             if (cl != 0u) res = ctx.emit_fclamp_v2f16_bits(res, cl);
             break;
+        }
         case VH_LOP_V2F16_TO_V2S16: {
+            const SpvId v = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
             const SpvId c_lo = m.const_i32(-32768);
             const SpvId c_hi = m.const_i32(32767);
             SpvId lanes[2];
             for (uint32_t k = 0u; k < 2u; ++k) {
-                const SpvId s32_v = m.emit_bitcast(ctx.t_i32(), ctx.emit_f32_to_s32_sat(ctx.emit_f16_bits_to_f32_bits(extract_lane16(ctx, raw_s0, k, false))));
+                const SpvId s32_v = m.emit_bitcast(ctx.t_i32(), ctx.emit_f32_to_s32_sat(ctx.emit_f16_bits_to_f32_bits(extract_lane16(ctx, v, k, false))));
                 const SpvId args[3] = {s32_v, c_lo, c_hi};
                 lanes[k] = m.emit_bitcast(t32, m.emit_glsl_ext(ctx.t_i32(), spv::GLSLstd450::SClamp, args));
             }
@@ -1994,10 +2004,11 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_V2F16_TO_V2U16: {
+            const SpvId v = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
             const SpvId c_hi = m.const_u32(65535u);
             SpvId lanes[2];
             for (uint32_t k = 0u; k < 2u; ++k) {
-                const SpvId u32_v = ctx.emit_f32_to_u32_sat(ctx.emit_f16_bits_to_f32_bits(extract_lane16(ctx, raw_s0, k, false)));
+                const SpvId u32_v = ctx.emit_f32_to_u32_sat(ctx.emit_f16_bits_to_f32_bits(extract_lane16(ctx, v, k, false)));
                 const SpvId args[2] = {u32_v, c_hi};
                 lanes[k] = m.emit_glsl_ext(t32, spv::GLSLstd450::UMin, args);
             }
@@ -2043,9 +2054,12 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             res = pack_v2i16(ctx, extract_lane8(ctx, raw_s0, 0u, false), extract_lane8(ctx, raw_s0, 1u, false));
             break;
         case VH_LOP_CUBEFACE1: {
-            const SpvId fx = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{m.emit_bitcast(tf32, raw_s0)});
-            const SpvId fy = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{m.emit_bitcast(tf32, raw_s1)});
-            const SpvId fz = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{m.emit_bitcast(tf32, raw_s2)});
+            const SpvId a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            const SpvId b = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
+            const SpvId c = prep_f32(raw_s2, insn.swz[2], 35u, 34u);
+            const SpvId fx = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{m.emit_bitcast(tf32, a)});
+            const SpvId fy = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{m.emit_bitcast(tf32, b)});
+            const SpvId fz = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{m.emit_bitcast(tf32, c)});
             const SpvId mxy = m.emit_glsl_ext(tf32, spv::GLSLstd450::NMax, std::array<SpvId, 2>{fx, fy});
             const SpvId ma = m.emit_glsl_ext(tf32, spv::GLSLstd450::NMax, std::array<SpvId, 2>{mxy, fz});
             res = m.emit_bitcast(t32, ma);
@@ -2054,9 +2068,9 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
         case VH_LOP_CUBEFACE2: {
             const SpvTypeId tb = ctx.t_bool();
             // Mali face index: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z
-            const SpvId vx = m.emit_bitcast(tf32, raw_s0);
-            const SpvId vy = m.emit_bitcast(tf32, raw_s1);
-            const SpvId vz = m.emit_bitcast(tf32, raw_s2);
+            const SpvId vx = m.emit_bitcast(tf32, prep_f32(raw_s0, insn.swz[0], 39u, 38u));
+            const SpvId vy = m.emit_bitcast(tf32, prep_f32(raw_s1, insn.swz[1], 37u, 36u));
+            const SpvId vz = m.emit_bitcast(tf32, prep_f32(raw_s2, insn.swz[2], 35u, 34u));
             const SpvId ax = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{vx});
             const SpvId ay = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{vy});
             const SpvId az = m.emit_glsl_ext(tf32, spv::GLSLstd450::FAbs, std::array<SpvId, 1>{vz});
@@ -2078,12 +2092,14 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
         case VH_LOP_CUBE_SSEL: {
             const SpvTypeId tb = ctx.t_bool();
             // face 0: -y; face 1: +y; face 5: -x; default (2,3,4): +x
+            const SpvId sx = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            const SpvId sy = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
             const SpvId sign = m.const_u32(0x80000000u);
-            const SpvId neg_x = m.emit_bitwise_xor(t32, raw_s0, sign);
-            const SpvId neg_y = m.emit_bitwise_xor(t32, raw_s1, sign);
-            SpvId r = raw_s0;
+            const SpvId neg_x = m.emit_bitwise_xor(t32, sx, sign);
+            const SpvId neg_y = m.emit_bitwise_xor(t32, sy, sign);
+            SpvId r = sx;
             r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(5u)), neg_x, r);
-            r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(1u)), raw_s1, r);
+            r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(1u)), sy, r);
             r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(0u)), neg_y, r);
             res = r;
             break;
@@ -2091,18 +2107,20 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
         case VH_LOP_CUBE_TSEL: {
             const SpvTypeId tb = ctx.t_bool();
             // face 2: +x; face 3: -x; face 0,1,4,5: -y; default: +y
+            const SpvId sx = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            const SpvId sy = prep_f32(raw_s1, insn.swz[1], 37u, 36u);
             const SpvId sign = m.const_u32(0x80000000u);
-            const SpvId neg_x = m.emit_bitwise_xor(t32, raw_s0, sign);
-            const SpvId neg_y = m.emit_bitwise_xor(t32, raw_s1, sign);
+            const SpvId neg_x = m.emit_bitwise_xor(t32, sx, sign);
+            const SpvId neg_y = m.emit_bitwise_xor(t32, sy, sign);
             const SpvId is_0 = m.emit_i_equal(tb, raw_s2, m.const_u32(0u));
             const SpvId is_1 = m.emit_i_equal(tb, raw_s2, m.const_u32(1u));
             const SpvId is_4 = m.emit_i_equal(tb, raw_s2, m.const_u32(4u));
             const SpvId is_5 = m.emit_i_equal(tb, raw_s2, m.const_u32(5u));
             const SpvId is_neg_y = m.emit_logical_or(tb, m.emit_logical_or(tb, is_0, is_1),
                                                      m.emit_logical_or(tb, is_4, is_5));
-            SpvId r = m.emit_select(t32, is_neg_y, neg_y, raw_s1);
+            SpvId r = m.emit_select(t32, is_neg_y, neg_y, sy);
             r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(3u)), neg_x, r);
-            r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(2u)), raw_s0, r);
+            r = m.emit_select(t32, m.emit_i_equal(tb, raw_s2, m.const_u32(2u)), sx, r);
             res = r;
             break;
         }
@@ -2209,10 +2227,11 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
         case VH_LOP_FPCLASS: {
             const SpvTypeId tb = ctx.t_bool();
             const SpvId c0 = m.const_u32(0u);
-            const SpvId neg = m.emit_i_not_equal(tb, m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x80000000u)), c0);
-            const SpvId exp = m.emit_bitwise_and(t32, m.emit_shift_right_logical(t32, raw_s0, m.const_u32(23u)),
+            const SpvId a = prep_f32(raw_s0, 0u, 39u, 38u);
+            const SpvId neg = m.emit_i_not_equal(tb, m.emit_bitwise_and(t32, a, m.const_u32(0x80000000u)), c0);
+            const SpvId exp = m.emit_bitwise_and(t32, m.emit_shift_right_logical(t32, a, m.const_u32(23u)),
                                                  m.const_u32(0xFFu));
-            const SpvId mant = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x007FFFFFu));
+            const SpvId mant = m.emit_bitwise_and(t32, a, m.const_u32(0x007FFFFFu));
             const SpvId exp_is_ff = m.emit_i_equal(tb, exp, m.const_u32(0xFFu));
             const SpvId exp_is_0 = m.emit_i_equal(tb, exp, c0);
             const SpvId mant_is_0 = m.emit_i_equal(tb, mant, c0);

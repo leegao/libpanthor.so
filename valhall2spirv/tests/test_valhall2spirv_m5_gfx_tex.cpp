@@ -1676,8 +1676,8 @@ int main() {
             return false;
         };
         /* Parameterized fn_srt_dir_ea must receive both VS (16512) and Vary (16640) directory offsets. */
-        CHECK(has_u32_const(16448u)); /* VhMemLower::kVsSrtDirOffset */
-        CHECK(has_u32_const(16512u)); /* VhMemLower::kVarySrtDirOffset */
+        CHECK(has_u32_const(16640u)); /* VhMemLower::kVsSrtDirOffset (16384 + 256) */
+        CHECK(has_u32_const(16896u)); /* VhMemLower::kVarySrtDirOffset (16384 + 512) */
         std::printf("[PASS] v98 WS1/WS2 split IDVS LD_PKA (VS=16448, Vary=16512) + ADR program_counter (0xFE/0xFF) verified\n");
     }
 

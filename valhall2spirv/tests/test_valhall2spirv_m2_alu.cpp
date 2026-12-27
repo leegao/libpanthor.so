@@ -1481,6 +1481,70 @@ int main() {
             CHECK(got[0] == ref);
         }
         std::printf("[PASS] v179 FNEG/FABS clamp + FROUND abs/neg lockstep (f32 + v2f16): 0 diffs\n");
+        // v181: Unmasked stage_a.abs_neg lockstep across conversions, LDEXP, FPCLASS, CUBEFACE2
+        // F32_TO_S32 r0, -r1 (id=90, arch=11, neg0=bit38)
+        {
+            const uint64_t w = 0x0090c040000c0001ULL;
+            const auto spv = build_batched_alu_shader(w, 11u, 1u);
+            std::vector<uint32_t> in = {0u, 0x40a00000u, 0u, 0u}; // +5.0f -> -5.0f -> -5
+            const auto got = vk.run_compute(spv, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, 0x40a00000u, 0u, 0u);
+            CHECK(ref == static_cast<uint32_t>(-5));
+            CHECK(got[0] == ref);
+        }
+        // F32_TO_U32 r0, |r1| (id=93, arch=11, abs0=bit39)
+        {
+            const uint64_t w = 0x0090c080001c0001ULL;
+            const auto spv = build_batched_alu_shader(w, 11u, 1u);
+            std::vector<uint32_t> in = {0u, 0xc0e00000u, 0u, 0u}; // |-7.0f| -> 7u
+            const auto got = vk.run_compute(spv, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, 0xc0e00000u, 0u, 0u);
+            CHECK(ref == 7u);
+            CHECK(got[0] == ref);
+        }
+        // LDEXP.f32 r0, -r1, r2 (id=237, arch=11, neg0=bit38)
+        {
+            const uint64_t w = 0x00a4c04000060201ULL;
+            const auto spv = build_batched_alu_shader(w, 11u, 1u);
+            std::vector<uint32_t> in = {0u, 0x3fc00000u, 2u, 0u}; // -(1.5f) * 2^2 = -6.0f (0xc0c00000)
+            const auto got = vk.run_compute(spv, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, 0x3fc00000u, 2u, 0u);
+            CHECK(ref == 0xc0c00000u);
+            CHECK(got[0] == ref);
+        }
+        // FPCLASS.f32 r0, -r1 (id=139, arch=11, neg0=bit38)
+        {
+            const uint64_t w = 0x009cc040000a0001ULL;
+            const auto spv = build_batched_alu_shader(w, 11u, 1u);
+            std::vector<uint32_t> in = {0u, 0x3f800000u, 0u, 0u}; // +1.0f -> -1.0f (neg normal = 1<<3 = 8)
+            const auto got = vk.run_compute(spv, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, 0x3f800000u, 0u, 0u);
+            CHECK(ref == (1u << 3));
+            CHECK(got[0] == ref);
+        }
+        // V2F32_TO_V2F16 r0, |r1|, -r2 (id=585, arch=11, abs0=bit39, neg1=bit36)
+        {
+            const uint64_t w = 0x00a5c09000040201ULL;
+            const auto spv = build_batched_alu_shader(w, 11u, 1u);
+            // lo: |-2.0f| -> +2.0h (0x4000); hi: -(+0.5f) -> -0.5h (0xb800)
+            std::vector<uint32_t> in = {0u, 0xc0000000u, 0x3f000000u, 0u};
+            const auto got = vk.run_compute(spv, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, 0xc0000000u, 0x3f000000u, 0u);
+            CHECK(ref == 0xb8004000u);
+            CHECK(got[0] == ref);
+        }
+        // CUBEFACE2 r0, -r1, r2, r3 (id=78, arch=11, neg0=bit38)
+        {
+            const uint64_t w = 0x00c1c04000030201ULL;
+            const auto spv = build_batched_alu_shader(w, 11u, 1u);
+            // (+3.0f, 1.0f, 1.0f) with neg0 -> (-3.0f, 1.0f, 1.0f) -> face 1 (-X)
+            std::vector<uint32_t> in = {0u, 0x40400000u, 0x3f800000u, 0x3f800000u};
+            const auto got = vk.run_compute(spv, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w, 11u, 0u, 0x40400000u, 0x3f800000u, 0x3f800000u);
+            CHECK(ref == 1u);
+            CHECK(got[0] == ref);
+        }
+        std::printf("[PASS] v181 24-op unmasked stage_a.abs_neg lockstep (F32_TO_S32/U32, LDEXP, FPCLASS, V2F32_TO_V2F16, CUBEFACE2): 0 diffs\n");
     }
     std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
     return 0;

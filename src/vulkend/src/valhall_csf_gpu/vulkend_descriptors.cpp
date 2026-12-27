@@ -383,7 +383,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
         if (table_cache && table_cache->tex_samp_only) {
             continue;
         }
-        if (maybe_ddk_table && desc_type != 9u) {
+        if (maybe_ddk_table && desc_type != 8u && desc_type != 9u) {
             continue;
         }
         BufferT b = BufferT::unpack(buf_words);

@@ -3837,17 +3837,28 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 }
                 if (std::strncmp(nm, "LD_VAR_BUF_IMM", 14) == 0) {
                     uint32_t boff = static_cast<uint32_t>((raw >> 8) & 0x7FFu);
-                    if ((boff & 7u) != 0u || boff >= 256u) {
+                    const uint32_t src_fmt = static_cast<uint32_t>((raw >> 24) & 3u);
+                    const uint32_t vecsize = static_cast<uint32_t>(((raw >> 28) & 3u) + 1u);
+                    const bool is_f16_fmt = (src_fmt == 1u || src_fmt == 3u);
+                    if ((boff & 3u) != 0u || ((boff & 7u) == 4u && is_f16_fmt) ||
+                        boff + vecsize * 4u > 256u) {
                         cs.reject_why = "var_boff";
                         cs.reject_a = boff;
                         break;
                     }
-                    uint32_t loc = ((boff & 15u) != 0u) ? (16u + ((boff / 16u) & 15u)) : ((boff / 16u) & 15u);
-                    const uint32_t src_fmt = static_cast<uint32_t>((raw >> 24) & 3u);
-                    if (src_fmt == 1u || src_fmt == 3u) {
-                        cs.var_f16_mask |= (1u << loc);
+                    if ((boff & 7u) == 4u) {
+                        for (uint32_t c = 0u; c < vecsize; ++c) {
+                            const uint32_t w = (boff / 4u) + c;
+                            const uint32_t loc = (w / 4u) & 15u;
+                            cs.var_mask |= (1u << loc);
+                        }
+                    } else {
+                        uint32_t loc = ((boff & 15u) != 0u) ? (16u + ((boff / 16u) & 15u)) : ((boff / 16u) & 15u);
+                        if (is_f16_fmt) {
+                            cs.var_f16_mask |= (1u << loc);
+                        }
+                        cs.var_mask |= (1u << loc);
                     }
-                    cs.var_mask |= (1u << loc);
                 } else if (std::strncmp(nm, "LD_VAR_IMM", 10) == 0) {
                     uint32_t loc = static_cast<uint32_t>((raw >> 16) & 0xFu);
                     cs.var_mask |= (1u << loc);

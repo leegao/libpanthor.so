@@ -2132,7 +2132,7 @@ void VhMemLower::emit_srt_dir_ea_helper() {
 
     mod_.emit_label_id(lbl_hdr);
     const SpvId probe = mod_.emit_load(t_u32_, probe_var);
-    const SpvId in_range = mod_.emit_u_less_than(t_bool_, probe, c8);
+    const SpvId in_range = mod_.emit_u_less_than(t_bool_, probe, mod_.const_u32(32u));
     mod_.emit_loop_merge(lbl_merge.as_id(), lbl_cont.as_id(), spv::LoopControlMask::None);
     mod_.emit_branch_conditional(in_range, lbl_body.as_id(), lbl_merge.as_id());
 

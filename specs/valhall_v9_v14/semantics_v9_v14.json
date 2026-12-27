@@ -3181,7 +3181,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "fp32_f16",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3222,7 +3222,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "fp32_f16",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3263,7 +3263,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "fp32_f16",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3304,7 +3304,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "fp32_f16",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3345,7 +3345,7 @@
         "lane_bits": 0,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3550,7 +3550,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3591,7 +3591,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3673,7 +3673,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3714,7 +3714,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3755,7 +3755,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3796,7 +3796,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3837,7 +3837,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -3878,7 +3878,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -4944,7 +4944,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -4985,7 +4985,7 @@
         "lane_bits": 16,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -5682,7 +5682,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -5723,7 +5723,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -9741,7 +9741,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -9782,7 +9782,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -9823,7 +9823,7 @@
         "lane_bits": 16,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -9864,7 +9864,7 @@
         "lane_bits": 16,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -23927,7 +23927,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -23968,7 +23968,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -24009,7 +24009,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "none",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false

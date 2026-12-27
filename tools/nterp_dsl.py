@@ -1115,16 +1115,22 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             res = sf32_fsincos_offset(raw_s0);
             break;
         case NTERP_EOP_CUBEFACE1:
-            res = sf32_cubeface1(raw_s0, raw_s1, raw_s2);
+            res = sf32_cubeface1(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                                 prep_f32(raw_s1, insn.swz[1], 37u, 36u),
+                                 prep_f32(raw_s2, insn.swz[2], 35u, 34u));
             break;
         case NTERP_EOP_CUBEFACE2:
-            res = sf32_cubeface2(raw_s0, raw_s1, raw_s2);
+            res = sf32_cubeface2(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                                 prep_f32(raw_s1, insn.swz[1], 37u, 36u),
+                                 prep_f32(raw_s2, insn.swz[2], 35u, 34u));
             break;
         case NTERP_EOP_CUBE_SSEL:
-            res = sf32_cube_ssel(raw_s0, raw_s1, raw_s2);
+            res = sf32_cube_ssel(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                                 prep_f32(raw_s1, insn.swz[1], 37u, 36u), raw_s2);
             break;
         case NTERP_EOP_CUBE_TSEL:
-            res = sf32_cube_tsel(raw_s0, raw_s1, raw_s2);
+            res = sf32_cube_tsel(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                                 prep_f32(raw_s1, insn.swz[1], 37u, 36u), raw_s2);
             break;
         case NTERP_EOP_FROUND: {
             uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
@@ -1134,13 +1140,13 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             break;
         }
         case NTERP_EOP_FLUSH:
-            res = sf32_flush(raw_s0, ftz_in, false, 0u);
+            res = sf32_flush(prep_f32(raw_s0, 0u, 39u, 38u), ftz_in, false, 0u);
             break;
         case NTERP_EOP_FPCLASS:
-            res = sf32_fpclass(raw_s0);
+            res = sf32_fpclass(prep_f32(raw_s0, 0u, 39u, 38u));
             break;
         case NTERP_EOP_LDEXP:
-            res = sf32_ldexp(raw_s0, static_cast<int32_t>(s1), static_cast<NterpLdexpInf>(insn.special & 3u));
+            res = sf32_ldexp(prep_f32(raw_s0, 0u, 39u, 38u), static_cast<int32_t>(s1), static_cast<NterpLdexpInf>(insn.special & 3u));
             break;
         case NTERP_EOP_F32_TO_F16: {
             uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
@@ -1159,19 +1165,25 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             break;
         }
         case NTERP_EOP_F32_TO_S32:
-            res = static_cast<uint32_t>(sf32_to_s32(raw_s0, NTERP_ROUND_RTZ));
+            res = static_cast<uint32_t>(sf32_to_s32(prep_f32(raw_s0, insn.swz[0], 39u, 38u), NTERP_ROUND_RTZ));
             break;
         case NTERP_EOP_F32_TO_U32:
-            res = sf32_to_u32(raw_s0, NTERP_ROUND_RTZ);
+            res = sf32_to_u32(prep_f32(raw_s0, insn.swz[0], 39u, 38u), NTERP_ROUND_RTZ);
             break;
         case NTERP_EOP_F16_TO_S32: {
             uint16_t h = (insn.swz[0] == 1u) ? static_cast<uint16_t>(raw_s0 >> 16) : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
-            res = static_cast<uint32_t>(sf32_to_s32(f32_to_bits(f16_to_f32(h)), NTERP_ROUND_RTZ));
+            uint32_t a = f32_to_bits(f16_to_f32(h));
+            if ((rule.stage_flags & kNterpRuleAbsNeg) && (((insn.raw >> 39) & 1u) != 0u)) a &= 0x7FFFFFFFu;
+            if ((rule.stage_flags & kNterpRuleAbsNeg) && (((insn.raw >> 38) & 1u) != 0u)) a ^= 0x80000000u;
+            res = static_cast<uint32_t>(sf32_to_s32(a, NTERP_ROUND_RTZ));
             break;
         }
         case NTERP_EOP_F16_TO_U32: {
             uint16_t h = (insn.swz[0] == 1u) ? static_cast<uint16_t>(raw_s0 >> 16) : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
-            res = sf32_to_u32(f32_to_bits(f16_to_f32(h)), NTERP_ROUND_RTZ);
+            uint32_t a = f32_to_bits(f16_to_f32(h));
+            if ((rule.stage_flags & kNterpRuleAbsNeg) && (((insn.raw >> 39) & 1u) != 0u)) a &= 0x7FFFFFFFu;
+            if ((rule.stage_flags & kNterpRuleAbsNeg) && (((insn.raw >> 38) & 1u) != 0u)) a ^= 0x80000000u;
+            res = sf32_to_u32(a, NTERP_ROUND_RTZ);
             break;
         }
         case NTERP_EOP_S32_TO_F32:
@@ -1205,8 +1217,8 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             res = s0 & 0xFFu;
             break;
         case NTERP_EOP_V2F32_TO_V2F16: {
-            uint16_t lo = f32_to_f16(bits_to_f32(raw_s0));
-            uint16_t hi = f32_to_f16(bits_to_f32(raw_s1));
+            uint16_t lo = f32_to_f16(bits_to_f32(prep_f32(raw_s0, 0u, 39u, 38u)));
+            uint16_t hi = f32_to_f16(bits_to_f32(prep_f32(raw_s1, 0u, 37u, 36u)));
             if (cl != 0u) {
                 lo = sf16_clamp(lo, static_cast<NterpClampMode>(cl));
                 hi = sf16_clamp(hi, static_cast<NterpClampMode>(cl));
@@ -1215,14 +1227,16 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             break;
         }
         case NTERP_EOP_V2F16_TO_V2S16: {
-            int16_t lo = static_cast<int16_t>(std::clamp<int32_t>(sf32_to_s32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(raw_s0 & 0xFFFFu))), NTERP_ROUND_RTZ), -32768, 32767));
-            int16_t hi = static_cast<int16_t>(std::clamp<int32_t>(sf32_to_s32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(raw_s0 >> 16))), NTERP_ROUND_RTZ), -32768, 32767));
+            uint32_t v = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
+            int16_t lo = static_cast<int16_t>(std::clamp<int32_t>(sf32_to_s32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(v & 0xFFFFu))), NTERP_ROUND_RTZ), -32768, 32767));
+            int16_t hi = static_cast<int16_t>(std::clamp<int32_t>(sf32_to_s32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(v >> 16))), NTERP_ROUND_RTZ), -32768, 32767));
             res = static_cast<uint32_t>(static_cast<uint16_t>(lo)) | (static_cast<uint32_t>(static_cast<uint16_t>(hi)) << 16);
             break;
         }
         case NTERP_EOP_V2F16_TO_V2U16: {
-            uint16_t lo = static_cast<uint16_t>(std::min<uint32_t>(sf32_to_u32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(raw_s0 & 0xFFFFu))), NTERP_ROUND_RTZ), 65535u));
-            uint16_t hi = static_cast<uint16_t>(std::min<uint32_t>(sf32_to_u32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(raw_s0 >> 16))), NTERP_ROUND_RTZ), 65535u));
+            uint32_t v = prep_v2f16(raw_s0, insn.swz[0], 39u, 38u);
+            uint16_t lo = static_cast<uint16_t>(std::min<uint32_t>(sf32_to_u32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(v & 0xFFFFu))), NTERP_ROUND_RTZ), 65535u));
+            uint16_t hi = static_cast<uint16_t>(std::min<uint32_t>(sf32_to_u32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(v >> 16))), NTERP_ROUND_RTZ), 65535u));
             res = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
             break;
         }

@@ -185,14 +185,14 @@ void vulkend_mem_bda_clear_va_range(struct vulkend_mem *mem, uint32_t as_nr,
 /**
  * GPU-side open-addressed 48-bit Guest-VA -> Host-BDA hash table slot
  * bound at Set 0 Binding 14 (16,384 slots x 16 bytes = 256 KiB, 64 MiB VA span),
- * followed by three 64-slot per-stage SRT directories (Fragment/Compute, Vertex
+ * followed by three 256-slot per-stage SRT directories (Fragment/Compute, Vertex
  * Position, and Vertex Varying) and optional Texture/Sampler directories.
  * A slot with host_bda == 0 is empty / unmapped.
  */
 #define VULKEND_BDA_HASH_SLOTS 16384U
 #define VULKEND_BDA_HASH_SHIFT 50U
 #define VULKEND_SRT_DIR_OFFSET VULKEND_BDA_HASH_SLOTS
-#define VULKEND_SRT_DIR_SLOTS 64U
+#define VULKEND_SRT_DIR_SLOTS 256U
 #define VULKEND_VS_SRT_DIR_OFFSET (VULKEND_SRT_DIR_OFFSET + VULKEND_SRT_DIR_SLOTS)
 #define VULKEND_VARY_SRT_DIR_OFFSET (VULKEND_VS_SRT_DIR_OFFSET + VULKEND_SRT_DIR_SLOTS)
 #define VULKEND_BDA_BASE_SLOTS (VULKEND_VARY_SRT_DIR_OFFSET + VULKEND_SRT_DIR_SLOTS)

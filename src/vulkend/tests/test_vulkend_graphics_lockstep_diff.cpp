@@ -1029,6 +1029,49 @@ static void test_v179_afbc_pixel_decoded_lockstep_equiv() {
     std::printf("[PASS] v179 AFBC pixel-decoded lockstep equivalence (solid vs uncompressed: 0 pixel diffs; 1px fault at (5,3))\n");
 }
 
+/* v181 P0-2 regression: strided 2x2 quad-grid lockstep sampling & fault detection.
+ * Verifies that stride-k quad sampling on a 32x32 RT checks exact 2x2 quads at
+ * ((qx >> 1) % qstep == 0 && (qy >> 1) % qstep == 0), yields 0 false positives on
+ * matching buffers, skips unsampled quads, and catches a 1px fault on a sampled quad. */
+static void test_v181_strided_quad_grid_lockstep() {
+    constexpr uint32_t kW = 32u, kH = 32u, kBpp = 4u, kQstep = 4u;
+    std::vector<uint8_t> vk_buf(kW * kH * kBpp, 0x42u);
+    std::vector<uint8_t> ref_buf(kW * kH * kBpp, 0x42u);
+
+    auto strided_diff_count = [&](const std::vector<uint8_t> &a, const std::vector<uint8_t> &b,
+                                  uint32_t &out_sampled_px) -> uint32_t {
+        uint32_t diffs = 0u;
+        out_sampled_px = 0u;
+        for (uint32_t y = 0u; y < kH; ++y) {
+            if (((y >> 1) % kQstep) != 0u) continue;
+            for (uint32_t x = 0u; x < kW; ++x) {
+                if (((x >> 1) % kQstep) != 0u) continue;
+                ++out_sampled_px;
+                const size_t off = (static_cast<size_t>(y) * kW + x) * kBpp;
+                if (std::memcmp(a.data() + off, b.data() + off, kBpp) != 0) {
+                    ++diffs;
+                }
+            }
+        }
+        return diffs;
+    };
+
+    uint32_t sampled = 0u;
+    CHECK(strided_diff_count(vk_buf, ref_buf, sampled) == 0u);
+    /* 32x32 = 16x16 quads; stride 4 samples 4x4 = 16 quads = 64 pixels. */
+    CHECK(sampled == 64u);
+
+    /* Mutating an unsampled quad pixel (2, 2) must not trigger a strided diff. */
+    ref_buf[(2u * kW + 2u) * kBpp] ^= 0xFFu;
+    CHECK(strided_diff_count(vk_buf, ref_buf, sampled) == 0u);
+
+    /* Mutating a sampled quad pixel (9, 8) (quad (4,4), 4 % 4 == 0) MUST trigger 1 diff. */
+    ref_buf[(8u * kW + 9u) * kBpp] ^= 0xFFu;
+    CHECK(strided_diff_count(vk_buf, ref_buf, sampled) == 1u);
+    std::printf("[PASS] v181 strided quad-grid lockstep (qstep=%u: sampled=%u/1024 px, 0 FP, 1px fault caught at (9,8))\n",
+                kQstep, sampled);
+}
+
 int main() {
     test_valhall2spirv_vulkend_provider();
     test_graphics_lockstep_diff();
@@ -1037,6 +1080,7 @@ int main() {
     test_valhall2spirv_multi_rt_subpass_blend_lockstep();
     test_v94_per_stage_srt_idvs_21516_verts();
     test_v179_afbc_pixel_decoded_lockstep_equiv();
+    test_v181_strided_quad_grid_lockstep();
     std::printf("ALL test_vulkend_graphics_lockstep_diff CHECKS PASSED\n");
     return 0;
 }

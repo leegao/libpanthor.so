@@ -9,14 +9,18 @@ namespace v2s {
 
 namespace {
 
-uint32_t decode_ld_var_loc(const VhInsn &insn, const VhLowerRule &rule, uint8_t gpu_arch) noexcept {
-    uint32_t byte_off = 0u;
+uint32_t decode_ld_var_byte_off(const VhInsn &insn, const VhLowerRule &rule, uint8_t gpu_arch) noexcept {
     if ((rule.op_flags & 16u) != 0u) {
-        byte_off = (gpu_arch >= 11u) ? static_cast<uint32_t>((insn.raw >> 8) & 0x7FFu)
-                                     : static_cast<uint32_t>((insn.raw >> 16) & 0xFFu);
+        return (gpu_arch >= 11u) ? static_cast<uint32_t>((insn.raw >> 8) & 0x7FFu)
+                                 : static_cast<uint32_t>((insn.raw >> 16) & 0xFFu);
     } else if ((rule.op_flags & 4u) != 0u) {
-        byte_off = static_cast<uint32_t>(((insn.raw >> 16) & 0xFu) * 16u);
+        return static_cast<uint32_t>(((insn.raw >> 16) & 0xFu) * 16u);
     }
+    return 0u;
+}
+
+uint32_t decode_ld_var_loc(const VhInsn &insn, const VhLowerRule &rule, uint8_t gpu_arch) noexcept {
+    const uint32_t byte_off = decode_ld_var_byte_off(insn, rule, gpu_arch);
     return ((byte_off & 15u) != 0u) ? (16u + ((byte_off / 16u) & 15u)) : ((byte_off / 16u) & 15u);
 }
 
@@ -153,10 +157,25 @@ void scan_cfg_gfx(const VhCfg &cfg,
         if (rule.dispatch != VH_LDISP_GFX) continue;
         switch (rule.op) {
             case VH_LOP_LD_VAR: {
-                const uint32_t loc = decode_ld_var_loc(insn, rule, gpu_arch);
-                res.var_in_loc_mask |= (1u << loc);
-                if (decode_ld_var_is_flat(insn, rule)) {
-                    res.var_in_flat_mask |= (1u << loc);
+                const uint32_t byte_off = decode_ld_var_byte_off(insn, rule, gpu_arch);
+                const bool is_buf_imm = (rule.op_flags & 16u) != 0u;
+                const bool is_flat = decode_ld_var_is_flat(insn, rule);
+                if (is_buf_imm && (byte_off & 7u) == 4u) {
+                    const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+                    const bool is_f16 = (rule.op_flags & 8u) != 0u;
+                    const uint32_t nwords = is_f16 ? ((vecsize + 1u) / 2u) : vecsize;
+                    for (uint32_t c = 0u; c < nwords; ++c) {
+                        const uint32_t w = (byte_off / 4u) + c;
+                        const uint32_t loc = (w / 4u) & 15u;
+                        res.var_in_loc_mask |= (1u << loc);
+                        if (is_flat) res.var_in_flat_mask |= (1u << loc);
+                    }
+                } else {
+                    const uint32_t loc = decode_ld_var_loc(insn, rule, gpu_arch);
+                    res.var_in_loc_mask |= (1u << loc);
+                    if (is_flat) {
+                        res.var_in_flat_mask |= (1u << loc);
+                    }
                 }
                 break;
             }
@@ -817,6 +836,19 @@ bool VhGfxLower::lower_ld_var(VhLowerCtx &ctx, const VhInsn &insn, const VhLower
     const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
     const bool is_f16 = (rule.op_flags & 8u) != 0u;
     const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+    const uint32_t byte_off = decode_ld_var_byte_off(insn, rule, gpu_arch_);
+    const bool is_buf_imm = (rule.op_flags & 16u) != 0u;
+    if (is_buf_imm && (byte_off & 7u) == 4u && !is_f16) {
+        for (uint32_t c = 0u; c < vecsize && sr_reg + c < 64u; ++c) {
+            const uint32_t w = (byte_off / 4u) + c;
+            const uint32_t loc = (w / 4u) & 15u;
+            const uint32_t ci[1] = {w & 3u};
+            const SpvId v4 = load_varying_vec4(loc);
+            const SpvId cf_c = mod_.emit_composite_extract(t_f32, v4, ci);
+            ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + c), mod_.emit_bitcast(t_u32, cf_c));
+        }
+        return !mod_.oom();
+    }
     const uint32_t loc = decode_ld_var_loc(insn, rule, gpu_arch_);
 
     const SpvId v4 = load_varying_vec4(loc);
