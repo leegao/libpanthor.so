@@ -29,51 +29,186 @@ on:
           - valhall2spirv
           - nterp
           - lockstep
+      samples:
+        description: 'Comma- or space-separated sample IDs to test (or "default" / "all"). Available: vkcube, aio_dx11_cube, aio_dx11_textured, aio_dx11_dolphin, aio_dx11_planet, spiritfall_mainmenu, spiritfall_gameplay, slot_or_not_battle'
+        required: false
+        default: 'vkcube,aio_dx11_cube,aio_dx11_textured,aio_dx11_dolphin,aio_dx11_planet,spiritfall_mainmenu'
+        type: string
 
 permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Resolve sample matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      control_include: ${{ steps.resolve.outputs.control_include }}
+      replay_include: ${{ steps.resolve.outputs.replay_include }}
+      selected_samples: ${{ steps.resolve.outputs.selected_samples }}
+    steps:
+      - name: Build sample and driver matrices
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SAMPLES: ${{ inputs.samples }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          DEFAULT_SAMPLES = [
+              "vkcube",
+              "aio_dx11_cube",
+              "aio_dx11_textured",
+              "aio_dx11_dolphin",
+              "aio_dx11_planet",
+              "spiritfall_mainmenu",
+          ]
+
+          CATALOG = {
+              "vkcube": {
+                  "sample": "vkcube",
+                  "sample_label": "vkcube",
+                  "sample_file": "vkcube_radv_frames1-5.gfxr",
+                  "sample_frames": "1-5",
+              },
+              "aio_dx11_cube": {
+                  "sample": "aio_dx11_cube",
+                  "sample_label": "AIO D3D11 Cube",
+                  "sample_file": "aio_dx11_cube_lvp_frames1-10.gfxr",
+                  "sample_frames": "1-10",
+              },
+              "aio_dx11_textured": {
+                  "sample": "aio_dx11_textured",
+                  "sample_label": "AIO D3D11 Textured",
+                  "sample_file": "aio_dx11_textured_lvp_frames1-10.gfxr",
+                  "sample_frames": "1-10",
+              },
+              "aio_dx11_dolphin": {
+                  "sample": "aio_dx11_dolphin",
+                  "sample_label": "AIO D3D11 Dolphin",
+                  "sample_file": "aio_dx11_dolphin_lvp_frames1-10.gfxr",
+                  "sample_frames": "1-10",
+              },
+              "aio_dx11_planet": {
+                  "sample": "aio_dx11_planet",
+                  "sample_label": "AIO D3D11 Planet",
+                  "sample_file": "aio_dx11_planet_lvp_frames1-10.gfxr",
+                  "sample_frames": "1-10",
+              },
+              "spiritfall_mainmenu": {
+                  "sample": "spiritfall_mainmenu",
+                  "sample_label": "Spiritfall Main Menu",
+                  "sample_file": "spiritfall_mainmenu_radv_frames1000-1009.gfxr",
+                  "sample_frames": "1-10",
+              },
+              "spiritfall_gameplay": {
+                  "sample": "spiritfall_gameplay",
+                  "sample_label": "Spiritfall Gameplay",
+                  "sample_file": "spiritfall_gameplay_radv_frames2000-2004.gfxr",
+                  "sample_frames": "1-5",
+              },
+              "slot_or_not_battle": {
+                  "sample": "slot_or_not_battle",
+                  "sample_label": "Slot or Not Battle",
+                  "sample_file": "slot_or_not_battle_radv_frames2000-2004.gfxr",
+                  "sample_frames": "1-5",
+              },
+          }
+
+          DRIVERS = [
+              {
+                  "driver": "panvk",
+                  "display_name": "PanVK (libpanthor_emu)",
+                  "cmake_target": "panthor_emu",
+                  "prebuilt_target": "vulkan_panfrost",
+                  "allow_failure": False,
+              },
+              {
+                  "driver": "ddk_r54p3",
+                  "display_name": "DDK r54p3 (libmali_kbase_emu)",
+                  "cmake_target": "mali_kbase_emu",
+                  "prebuilt_target": "ddk_r54p3",
+                  "allow_failure": False,
+              },
+          ]
+
+          # Keep Spiritfall Main Menu DDK soft-failed until upstream lifted DDK r54p3
+          # (mali_ddk_compilers-x86-64 release-v0.63-vulkan-icd) fixes its
+          # non-deterministic `malloc(): unaligned tcache chunk detected` flake.
+          ALLOW_FAILURE_OVERRIDES = {
+              ("spiritfall_mainmenu", "ddk_r54p3"): True,
+          }
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          raw = os.environ.get("INPUT_SAMPLES", "").strip() if event_name == "workflow_dispatch" else ""
+
+          if not raw or raw.lower() == "default":
+              selected = list(DEFAULT_SAMPLES)
+          elif raw.lower() == "all":
+              selected = list(CATALOG.keys())
+          else:
+              tokens = [t for t in re.split(r"[,\s]+", raw) if t]
+              selected = []
+              seen = set()
+              unknown = []
+              for tok in tokens:
+                  if tok == "default":
+                      for s in DEFAULT_SAMPLES:
+                          if s not in seen:
+                              seen.add(s)
+                              selected.append(s)
+                  elif tok == "all":
+                      for s in CATALOG.keys():
+                          if s not in seen:
+                              seen.add(s)
+                              selected.append(s)
+                  elif tok not in CATALOG:
+                      unknown.append(tok)
+                  elif tok not in seen:
+                      seen.add(tok)
+                      selected.append(tok)
+              if unknown:
+                  valid = ", ".join(CATALOG.keys())
+                  print(f"ERROR: unknown sample ID(s): {', '.join(unknown)}. Valid IDs: {valid}", file=sys.stderr)
+                  sys.exit(1)
+
+          if not selected:
+              print("ERROR: no samples selected.", file=sys.stderr)
+              sys.exit(1)
+
+          control_include = [CATALOG[s] for s in selected]
+          replay_include = []
+          for s in selected:
+              for d in DRIVERS:
+                  entry = dict(CATALOG[s])
+                  entry.update(d)
+                  override = ALLOW_FAILURE_OVERRIDES.get((s, d["driver"]))
+                  if override is not None:
+                      entry["allow_failure"] = override
+                  replay_include.append(entry)
+
+          print(f"Selected samples ({len(selected)}): {', '.join(selected)}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"control_include={json.dumps(control_include)}\n")
+              fh.write(f"replay_include={json.dumps(replay_include)}\n")
+              fh.write(f"selected_samples={','.join(selected)}\n")
+          PY
+
   control:
     name: ${{ matrix.sample_label }} — Vanilla LVP Control
+    needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
-        sample:
-          - vkcube
-          - aio_dx11_cube
-          - aio_dx11_textured
-          - aio_dx11_dolphin
-          - aio_dx11_planet
-          - spiritfall_mainmenu
-        include:
-          - sample: vkcube
-            sample_label: 'vkcube'
-            sample_file: vkcube_radv_frames1-5.gfxr
-            sample_frames: '1-5'
-          - sample: aio_dx11_cube
-            sample_label: 'AIO D3D11 Cube'
-            sample_file: aio_dx11_cube_lvp_frames1-10.gfxr
-            sample_frames: '1-10'
-          - sample: aio_dx11_textured
-            sample_label: 'AIO D3D11 Textured'
-            sample_file: aio_dx11_textured_lvp_frames1-10.gfxr
-            sample_frames: '1-10'
-          - sample: aio_dx11_dolphin
-            sample_label: 'AIO D3D11 Dolphin'
-            sample_file: aio_dx11_dolphin_lvp_frames1-10.gfxr
-            sample_frames: '1-10'
-          - sample: aio_dx11_planet
-            sample_label: 'AIO D3D11 Planet'
-            sample_file: aio_dx11_planet_lvp_frames1-10.gfxr
-            sample_frames: '1-10'
-          - sample: spiritfall_mainmenu
-            sample_label: 'Spiritfall Main Menu'
-            sample_file: spiritfall_mainmenu_radv_frames1000-1009.gfxr
-            sample_frames: '1-10'
+        include: ${{ fromJson(needs.prepare.outputs.control_include) }}
 
     steps:
       - name: Checkout repository
@@ -231,64 +366,14 @@ jobs:
 
   gfxrecon-replay:
     name: ${{ matrix.sample_label }} — ${{ matrix.display_name }} (${{ inputs.exec_mode || 'valhall2spirv' }})
-    needs: [control]
+    needs: [prepare, control]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     continue-on-error: ${{ matrix.allow_failure }}
     strategy:
       fail-fast: false
       matrix:
-        sample:
-          - vkcube
-          - aio_dx11_cube
-          - aio_dx11_textured
-          - aio_dx11_dolphin
-          - aio_dx11_planet
-          - spiritfall_mainmenu
-        driver:
-          - panvk
-          - ddk_r54p3
-        include:
-          - sample: vkcube
-            sample_label: 'vkcube'
-            sample_file: vkcube_radv_frames1-5.gfxr
-            sample_frames: '1-5'
-          - sample: aio_dx11_cube
-            sample_label: 'AIO D3D11 Cube'
-            sample_file: aio_dx11_cube_lvp_frames1-10.gfxr
-            sample_frames: '1-10'
-          - sample: aio_dx11_textured
-            sample_label: 'AIO D3D11 Textured'
-            sample_file: aio_dx11_textured_lvp_frames1-10.gfxr
-            sample_frames: '1-10'
-          - sample: aio_dx11_dolphin
-            sample_label: 'AIO D3D11 Dolphin'
-            sample_file: aio_dx11_dolphin_lvp_frames1-10.gfxr
-            sample_frames: '1-10'
-          - sample: aio_dx11_planet
-            sample_label: 'AIO D3D11 Planet'
-            sample_file: aio_dx11_planet_lvp_frames1-10.gfxr
-            sample_frames: '1-10'
-          - sample: spiritfall_mainmenu
-            sample_label: 'Spiritfall Main Menu'
-            sample_file: spiritfall_mainmenu_radv_frames1000-1009.gfxr
-            sample_frames: '1-10'
-          - driver: panvk
-            display_name: 'PanVK (libpanthor_emu)'
-            cmake_target: panthor_emu
-            prebuilt_target: vulkan_panfrost
-            allow_failure: false
-          - driver: ddk_r54p3
-            display_name: 'DDK r54p3 (libmali_kbase_emu)'
-            cmake_target: mali_kbase_emu
-            prebuilt_target: ddk_r54p3
-            allow_failure: false
-          # Keep Spiritfall DDK soft-failed until upstream lifted DDK r54p3
-          # (mali_ddk_compilers-x86-64 release-v0.63-vulkan-icd) fixes its
-          # non-deterministic `malloc(): unaligned tcache chunk detected` flake.
-          - sample: spiritfall_mainmenu
-            driver: ddk_r54p3
-            allow_failure: true
+        include: ${{ fromJson(needs.prepare.outputs.replay_include) }}
 
     steps:
       - name: Checkout repository

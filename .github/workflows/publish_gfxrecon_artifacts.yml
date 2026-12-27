@@ -219,10 +219,11 @@ jobs:
             fi
 
             # Record run summary entry via Python (including extracted artifact file lists).
+            # For runs that are 100% matching vs LVP control, keep only the final frame PNG.
             python3 - "$OUT_ROOT" "$art_dir" "$jobs_json" \
               "$run_id" "$event" "$status" "$conclusion" "$url" \
               "$artifacts_error" "$job_log_rel" "$job_log_err" >>"$SUMMARY_JSONL" <<'PY'
-          import json, sys
+          import json, re, sys
           from pathlib import Path
 
           out_root = Path(sys.argv[1])
@@ -231,6 +232,83 @@ jobs:
           run_id = int(sys.argv[4])
           event, status, conclusion, url = sys.argv[5:9]
           artifacts_error, job_log_rel, job_log_err = sys.argv[9:12]
+
+          FRAME_RE = re.compile(r"_frame_(\d+)\.png$")
+          CONTROL_ART_RE = re.compile(r"^gfxrecon-(.+)-lvp-control$")
+          DRIVER_ART_RE = re.compile(r"^gfxrecon-(.+)-([^-]+)-screenshots$")
+
+          def is_diff_report_100pct_match(report_path: Path) -> bool:
+              if not report_path.is_file():
+                  return False
+              text = report_path.read_text(encoding="utf-8", errors="replace")
+              if "**First divergence vs LVP control:** None (" not in text:
+                  return False
+              if "❌ DIFF" in text or "⚠️" in text:
+                  return False
+              match_rows = re.findall(r"^\|\s*\d+\s*\|.*\|\s*✅ MATCH\s*\|$", text, flags=re.MULTILINE)
+              return len(match_rows) > 0
+
+          def prune_to_final_frame(shots_dir: Path) -> int:
+              if not shots_dir.is_dir():
+                  return 0
+              frames = []
+              for p in shots_dir.glob("*.png"):
+                  m = FRAME_RE.search(p.name)
+                  if m:
+                      frames.append((int(m.group(1)), p))
+              if len(frames) <= 1:
+                  return 0
+              frames.sort(key=lambda item: item[0])
+              removed = 0
+              for _, p in frames[:-1]:
+                  p.unlink()
+                  removed += 1
+              return removed
+
+          sample_driver_match: dict[str, list[bool]] = {}
+          if art_dir.is_dir():
+              for child in sorted(art_dir.iterdir()):
+                  if not child.is_dir():
+                      continue
+                  dm = DRIVER_ART_RE.match(child.name)
+                  if not dm:
+                      continue
+                  sample_id, driver_id = dm.group(1), dm.group(2)
+                  report = child / f"gfxrecon_diff_report_{sample_id}_{driver_id}.md"
+                  diff_png = child / "gfxrecon_screenshots" / f"{sample_id}_{driver_id}_first_diff.png"
+                  matched = (not diff_png.exists()) and is_diff_report_100pct_match(report)
+                  sample_driver_match.setdefault(sample_id, []).append(matched)
+                  if matched:
+                      shots_dir = child / "gfxrecon_screenshots"
+                      if not shots_dir.is_dir():
+                          shots_dir = child
+                      removed = prune_to_final_frame(shots_dir)
+                      if removed:
+                          print(
+                              f"[publish-gfxrecon-release]     Pruned {removed} earlier screenshot(s) "
+                              f"in {child.name} (100% matching)",
+                              file=sys.stderr,
+                          )
+
+              for child in sorted(art_dir.iterdir()):
+                  if not child.is_dir():
+                      continue
+                  cm = CONTROL_ART_RE.match(child.name)
+                  if not cm:
+                      continue
+                  sample_id = cm.group(1)
+                  results = sample_driver_match.get(sample_id, [])
+                  if results and all(results):
+                      shots_dir = child / "control_screenshots"
+                      if not shots_dir.is_dir():
+                          shots_dir = child
+                      removed = prune_to_final_frame(shots_dir)
+                      if removed:
+                          print(
+                              f"[publish-gfxrecon-release]     Pruned {removed} earlier screenshot(s) "
+                              f"in {child.name} (all drivers 100% matching)",
+                              file=sys.stderr,
+                          )
 
           artifacts_info = []
           if art_dir.is_dir():
