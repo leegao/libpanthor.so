@@ -14,6 +14,7 @@
 #include "valhall_exec.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -568,6 +569,39 @@ static uint64_t get_vulkend_lockstep_max_draws() {
     return max_draws;
 }
 
+static uint64_t get_vulkend_lockstep_max_pixels() {
+    const char *env = std::getenv("PANTHOR_VULKEND_LOCKSTEP_MAX_PIXELS");
+    if (!env || !*env) return 0u;
+    unsigned long long v = std::strtoull(env, nullptr, 10);
+    return static_cast<uint64_t>(v);
+}
+
+static uint32_t compute_lockstep_quad_stride(const nterp::PreparedVulkendGfxPass &prep,
+                                             uint64_t max_pixels) {
+    if (max_pixels == 0u || prep.passes.empty()) return 1u;
+    uint32_t max_w = 0u, max_h = 0u;
+    uint64_t max_fs_insns = 0u;
+    for (const auto &pass : prep.passes) {
+        if (pass.width > max_w) max_w = pass.width;
+        if (pass.height > max_h) max_h = pass.height;
+        uint64_t insns = pass.fs_code_bytes / 8u;
+        if (insns > max_fs_insns) max_fs_insns = insns;
+    }
+    if (max_w == 0u || max_h == 0u) return 1u;
+    uint64_t eff_pixels = max_pixels;
+    if (max_fs_insns > 256u) {
+        eff_pixels = std::max<uint64_t>(64u, (max_pixels * 256u) / max_fs_insns);
+    }
+    const uint64_t qx_cnt = (static_cast<uint64_t>(max_w) + 1u) / 2u;
+    const uint64_t qy_cnt = (static_cast<uint64_t>(max_h) + 1u) / 2u;
+    const uint64_t total_quads = qx_cnt * qy_cnt;
+    const uint64_t budget_quads = std::max<uint64_t>(16u, eff_pixels / 4u);
+    if (total_quads <= budget_quads) return 1u;
+    double ratio = static_cast<double>(total_quads) / static_cast<double>(budget_quads);
+    uint32_t qstep = static_cast<uint32_t>(std::ceil(std::sqrt(ratio)));
+    return (qstep < 2u) ? 2u : qstep;
+}
+
 static bool is_vulkend_lockstep_raw_afbc_env() {
     static const bool raw_afbc = []() -> bool {
         const char *env = std::getenv("PANTHOR_VULKEND_LOCKSTEP_RAW_AFBC");
@@ -581,6 +615,11 @@ struct RtSnapshotRegion {
     uint32_t as_nr = 0;
     uint64_t va = 0;
     size_t size = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t bpp = 0;
+    uint32_t row_stride = 0;
+    vulkend_block_format_t block_format = VULKEND_BLOCK_LINEAR;
     bool is_afbc_part = false;
     std::vector<uint8_t> bytes;
 };
@@ -642,7 +681,9 @@ static bool collect_rt_snapshot_regions(struct vulkend_mem *mem,
     out->clear();
     if (afbc_targets) afbc_targets->clear();
     auto add_region = [&](uint32_t rt_idx, uint32_t as_nr, uint64_t va, size_t sz,
-                          bool is_afbc_part, size_t *out_idx) -> bool {
+                          bool is_afbc_part, uint32_t w, uint32_t h, uint32_t bpp,
+                          uint32_t row_stride, vulkend_block_format_t bf,
+                          size_t *out_idx) -> bool {
         if (va == 0 || sz == 0) return true;
         for (size_t idx = 0; idx < out->size(); ++idx) {
             if ((*out)[idx].as_nr == as_nr && (*out)[idx].va == va && (*out)[idx].size == sz) {
@@ -656,6 +697,11 @@ static bool collect_rt_snapshot_regions(struct vulkend_mem *mem,
         reg.as_nr = as_nr;
         reg.va = va;
         reg.size = sz;
+        reg.width = w;
+        reg.height = h;
+        reg.bpp = bpp;
+        reg.row_stride = row_stride;
+        reg.block_format = bf;
         reg.is_afbc_part = is_afbc_part;
         reg.bytes.resize(sz);
         if (!vulkend_mem_read(mem, as_nr, va, reg.bytes.data(), sz, VULKEND_ACCESS_READ).ok) {
@@ -689,8 +735,8 @@ static bool collect_rt_snapshot_regions(struct vulkend_mem *mem,
                 const size_t body_bytes = total_bytes - body_off;
                 const size_t actual_body_off = (rt.row_stride != 0u) ? static_cast<size_t>(rt.row_stride) : body_off;
                 size_t hdr_idx = 0, body_idx = 0;
-                if (!add_region(i, pass.as_nr, rt.guest_va, hdr_bytes, true, &hdr_idx)) return false;
-                if (!add_region(i, pass.as_nr, rt.guest_va + actual_body_off, body_bytes, true, &body_idx)) return false;
+                if (!add_region(i, pass.as_nr, rt.guest_va, hdr_bytes, true, pass.width, pass.height, bpp, rt.row_stride, rt.block_format, &hdr_idx)) return false;
+                if (!add_region(i, pass.as_nr, rt.guest_va + actual_body_off, body_bytes, true, pass.width, pass.height, bpp, rt.row_stride, rt.block_format, &body_idx)) return false;
                 if (afbc_targets) {
                     bool dup = false;
                     for (const auto &et : *afbc_targets) {
@@ -718,11 +764,11 @@ static bool collect_rt_snapshot_regions(struct vulkend_mem *mem,
                 uint32_t tx = (pass.width + 15u) / 16u;
                 uint32_t ty = (pass.height + 15u) / 16u;
                 size_t sz = static_cast<size_t>(tx) * ty * 256u * bpp;
-                if (!add_region(i, pass.as_nr, rt.guest_va, sz, false, nullptr)) return false;
+                if (!add_region(i, pass.as_nr, rt.guest_va, sz, false, pass.width, pass.height, bpp, pass.width * bpp, VULKEND_BLOCK_TILED_U_INTERLEAVED, nullptr)) return false;
             } else {
                 uint32_t stride = rt.row_stride ? rt.row_stride : (pass.width * bpp);
                 size_t sz = static_cast<size_t>(stride) * pass.height;
-                if (!add_region(i, pass.as_nr, rt.guest_va, sz, false, nullptr)) return false;
+                if (!add_region(i, pass.as_nr, rt.guest_va, sz, false, pass.width, pass.height, bpp, stride, VULKEND_BLOCK_LINEAR, nullptr)) return false;
             }
         }
     }
@@ -1068,11 +1114,6 @@ struct LazyVulkendRouter {
                                  (unsigned long long)p.fs_code_hash, rc,
                                  last_gfx_reject_reason_, p.width, p.height, p.rt_count,
                                  p.ds.enabled ? 1 : 0);
-                    uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
-                    if (key != 0) {
-                        if (untranslatable_gfx_hashes.size() > 4096u) untranslatable_gfx_hashes.clear();
-                        untranslatable_gfx_hashes.insert(key);
-                    }
                 }
             }
         } else {
@@ -1090,8 +1131,12 @@ struct LazyVulkendRouter {
                              p.rt_count ? static_cast<unsigned>(p.rts[0].block_format) : 0u,
                              p.ds.enabled ? p.ds.mali_format : 0u,
                              p.ds.enabled ? static_cast<unsigned>(p.ds.block_format) : 0u);
+                const bool is_runtime_flush_or_fault =
+                    (std::strcmp(last_gfx_reject_reason_, "exec_gfx_L3601") == 0) ||
+                    (std::strcmp(last_gfx_reject_reason_, "exec_gfx_L3606") == 0) ||
+                    (std::strcmp(last_gfx_reject_reason_, "exec_graphics_failed") == 0);
                 uint64_t key = p.vs_code_hash ^ (p.fs_code_hash * 0x9E3779B97F4A7C15ULL);
-                if (key != 0) {
+                if (!is_runtime_flush_or_fault && key != 0) {
                     if (untranslatable_gfx_hashes.size() > 4096u) untranslatable_gfx_hashes.clear();
                     untranslatable_gfx_hashes.insert(key);
                 }
@@ -1506,7 +1551,13 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                     }
                                 }
                                 if (read_ok && restore_rt_snapshot_regions(gfx_mem, initial_snaps)) {
-                                    bool ref_ok = nterp::nterp_csf_gfx_exec_fragment(gfx_mem, 0u, fbd_va, dbg_g);
+                                    const uint32_t ls_qstep =
+                                        compute_lockstep_quad_stride(prep, get_vulkend_lockstep_max_pixels());
+                                    bool ref_ok = false;
+                                    {
+                                        nterp::ScopedLockstepQuadStride ls_stride_guard(ls_qstep);
+                                        ref_ok = nterp::nterp_csf_gfx_exec_fragment(gfx_mem, 0u, fbd_va, dbg_g);
+                                    }
                                     g_graphics_lockstep_checks.fetch_add(1u, std::memory_order_relaxed);
                                     if (ref_ok) {
                                         bool all_match = true;
@@ -1521,6 +1572,52 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                                 break;
                                             }
                                         }
+                                        auto diff_linear_pixels = [&](const uint8_t *ref_p, const uint8_t *vk_p,
+                                                                      size_t buf_sz, uint32_t w, uint32_t h,
+                                                                      uint32_t bpp, uint32_t stride,
+                                                                      size_t *out_checked, size_t *out_diff_cnt,
+                                                                      size_t *out_first_off, uint32_t *out_px,
+                                                                      uint32_t *out_py, uint8_t *out_ref,
+                                                                      uint8_t *out_vk, uint32_t *out_max_delta) {
+                                            size_t checked = 0, diff_cnt = 0, first_off = 0;
+                                            uint32_t fpx = 0, fpy = 0, max_delta = 0;
+                                            uint8_t fref = 0, fvk = 0;
+                                            for (uint32_t py = 0; py < h; ++py) {
+                                                if (ls_qstep > 1u && (((py >> 1) % ls_qstep) != 0u)) continue;
+                                                const size_t row_off = static_cast<size_t>(py) * stride;
+                                                for (uint32_t px = 0; px < w; ++px) {
+                                                    if (ls_qstep > 1u && (((px >> 1) % ls_qstep) != 0u)) continue;
+                                                    const size_t px_off = row_off + static_cast<size_t>(px) * bpp;
+                                                    if (px_off + bpp > buf_sz) continue;
+                                                    checked += bpp;
+                                                    for (uint32_t b = 0; b < bpp; ++b) {
+                                                        const uint8_t rv = ref_p[px_off + b];
+                                                        const uint8_t vv = vk_p[px_off + b];
+                                                        if (rv != vv) {
+                                                            if (diff_cnt == 0) {
+                                                                first_off = px_off + b;
+                                                                fpx = px;
+                                                                fpy = py;
+                                                                fref = rv;
+                                                                fvk = vv;
+                                                            }
+                                                            uint32_t d = (rv > vv) ? static_cast<uint32_t>(rv - vv)
+                                                                                   : static_cast<uint32_t>(vv - rv);
+                                                            if (d > max_delta) max_delta = d;
+                                                            diff_cnt++;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            *out_checked = checked;
+                                            *out_diff_cnt = diff_cnt;
+                                            *out_first_off = first_off;
+                                            *out_px = fpx;
+                                            *out_py = fpy;
+                                            *out_ref = fref;
+                                            *out_vk = fvk;
+                                            *out_max_delta = max_delta;
+                                        };
                                         // Gap #5A: Pixel-decoded AFBC lockstep comparison (unless raw AFBC requested).
                                         std::vector<bool> skip_raw_region(initial_snaps.size(), false);
                                         const bool use_decoded_afbc = !afbc_targets.empty() && !is_vulkend_lockstep_raw_afbc_env();
@@ -1542,43 +1639,68 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                                 }
                                                 skip_raw_region[at.hdr_snap_idx] = true;
                                                 skip_raw_region[at.body_snap_idx] = true;
-                                                total_checked += ref_lin.size();
-                                                size_t first_off = 0, diff_cnt = 0;
-                                                uint32_t max_delta = 0;
+                                                size_t checked = 0, first_off = 0, diff_cnt = 0;
+                                                uint32_t px = 0, py = 0, max_delta = 0;
                                                 uint8_t first_ref = 0, first_vk = 0;
-                                                for (size_t off = 0; off < ref_lin.size(); ++off) {
-                                                    if (ref_lin[off] != vk_lin[off]) {
-                                                        if (diff_cnt == 0) {
-                                                            first_off = off;
-                                                            first_ref = ref_lin[off];
-                                                            first_vk = vk_lin[off];
-                                                        }
-                                                        uint32_t d = (ref_lin[off] > vk_lin[off])
-                                                            ? static_cast<uint32_t>(ref_lin[off] - vk_lin[off])
-                                                            : static_cast<uint32_t>(vk_lin[off] - ref_lin[off]);
-                                                        if (d > max_delta) max_delta = d;
-                                                        diff_cnt++;
-                                                    }
-                                                }
+                                                diff_linear_pixels(ref_lin.data(), vk_lin.data(), ref_lin.size(),
+                                                                   at.desc.width, at.desc.height, at.desc.bpp,
+                                                                   at.desc.width * at.desc.bpp,
+                                                                   &checked, &diff_cnt, &first_off, &px, &py,
+                                                                   &first_ref, &first_vk, &max_delta);
+                                                total_checked += checked;
                                                 if (diff_cnt > 0) {
                                                     all_match = false;
-                                                    const uint32_t row_bytes = at.desc.width * at.desc.bpp;
-                                                    const uint32_t py = row_bytes ? static_cast<uint32_t>(first_off / row_bytes) : 0u;
-                                                    const uint32_t px = (at.desc.bpp && row_bytes)
-                                                                            ? static_cast<uint32_t>((first_off % row_bytes) / at.desc.bpp)
-                                                                            : 0u;
                                                     std::fprintf(stderr,
-                                                                 "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP DIFF (afbc_decoded) fbd=0x%llx rt=%u va=0x%llx px=(%u,%u) first_off=%zu nterp=0x%02x vulkan=0x%02x diff_bytes=%zu/%zu max_delta=%u\n",
-                                                                 static_cast<unsigned long long>(fbd_va),
+                                                                 "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP DIFF (afbc_decoded qstep=%u) fbd=0x%llx rt=%u va=0x%llx px=(%u,%u) first_off=%zu nterp=0x%02x vulkan=0x%02x diff_bytes=%zu/%zu max_delta=%u\n",
+                                                                 ls_qstep, static_cast<unsigned long long>(fbd_va),
                                                                  at.rt_index, static_cast<unsigned long long>(at.hdr_va),
                                                                  px, py, first_off, first_ref, first_vk,
-                                                                 diff_cnt, ref_lin.size(), max_delta);
+                                                                 diff_cnt, checked, max_delta);
                                                 }
                                             }
                                         }
                                         for (size_t si = 0; all_match && si < initial_snaps.size(); ++si) {
                                             if (skip_raw_region[si]) continue;
+                                            const auto &snap = initial_snaps[si];
                                             const auto &ref_bytes = ref_bytes_all[si];
+                                            if (ls_qstep > 1u && snap.width > 0u && snap.height > 0u && snap.bpp > 0u) {
+                                                size_t checked = 0, first_off = 0, diff_cnt = 0;
+                                                uint32_t px = 0, py = 0, max_delta = 0;
+                                                uint8_t first_ref = 0, first_vk = 0;
+                                                if (snap.block_format == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
+                                                    const uint32_t lin_stride = snap.width * snap.bpp;
+                                                    const size_t lin_sz = static_cast<size_t>(lin_stride) * snap.height;
+                                                    std::vector<uint8_t> ref_lin(lin_sz, 0u), vk_lin(lin_sz, 0u);
+                                                    auto fk_r = vulkend_morton_detile(ref_bytes.data(), ref_bytes.size(),
+                                                                                      ref_lin.data(), lin_sz,
+                                                                                      snap.width, snap.height, snap.bpp, lin_stride);
+                                                    auto fk_v = vulkend_morton_detile(vk_bytes[si].data(), vk_bytes[si].size(),
+                                                                                      vk_lin.data(), lin_sz,
+                                                                                      snap.width, snap.height, snap.bpp, lin_stride);
+                                                    if (fk_r == VULKEND_FAULT_NONE && fk_v == VULKEND_FAULT_NONE) {
+                                                        diff_linear_pixels(ref_lin.data(), vk_lin.data(), lin_sz,
+                                                                           snap.width, snap.height, snap.bpp, lin_stride,
+                                                                           &checked, &diff_cnt, &first_off, &px, &py,
+                                                                           &first_ref, &first_vk, &max_delta);
+                                                    }
+                                                } else {
+                                                    diff_linear_pixels(ref_bytes.data(), vk_bytes[si].data(), ref_bytes.size(),
+                                                                       snap.width, snap.height, snap.bpp, snap.row_stride,
+                                                                       &checked, &diff_cnt, &first_off, &px, &py,
+                                                                       &first_ref, &first_vk, &max_delta);
+                                                }
+                                                total_checked += checked;
+                                                if (diff_cnt > 0) {
+                                                    all_match = false;
+                                                    std::fprintf(stderr,
+                                                                 "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP DIFF (qstep=%u) fbd=0x%llx rt=%u va=0x%llx px=(%u,%u) first_off=%zu nterp=0x%02x vulkan=0x%02x diff_bytes=%zu/%zu max_delta=%u\n",
+                                                                 ls_qstep, static_cast<unsigned long long>(fbd_va),
+                                                                 snap.rt_index, static_cast<unsigned long long>(snap.va),
+                                                                 px, py, first_off, first_ref, first_vk,
+                                                                 diff_cnt, checked, max_delta);
+                                                }
+                                                continue;
+                                            }
                                             total_checked += ref_bytes.size();
                                             size_t first_off = 0, diff_cnt = 0;
                                             uint32_t max_delta = 0;
@@ -1615,13 +1737,23 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                                 }
                                             }
                                         }
+                                        /* When strided lockstep ran, nterp only rendered sparse 2x2 quads,
+                                         * so always restore vulkend's complete RT output for downstream passes. */
+                                        if (ls_qstep > 1u) {
+                                            for (size_t si = 0; si < initial_snaps.size(); ++si) {
+                                                vulkend_mem_write(gfx_mem, initial_snaps[si].as_nr,
+                                                                  initial_snaps[si].va, vk_bytes[si].data(),
+                                                                  initial_snaps[si].size);
+                                            }
+                                        }
                                         (void)gfx_mem;
                                         if (all_match) {
                                             if (dbg_g > 0) {
                                                 std::fprintf(stderr,
-                                                             "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP PASS fbd=0x%llx regions=%zu afbc_decoded=%zu bytes=%zu (0 diffs)\n",
+                                                             "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP PASS fbd=0x%llx regions=%zu afbc_decoded=%zu qstep=%u bytes=%zu (0 diffs)\n",
                                                              static_cast<unsigned long long>(fbd_va),
-                                                             initial_snaps.size(), use_decoded_afbc ? afbc_targets.size() : 0u, total_checked);
+                                                             initial_snaps.size(), use_decoded_afbc ? afbc_targets.size() : 0u,
+                                                             ls_qstep, total_checked);
                                             }
                                             g_graphics_vulkend_routed.fetch_add(1u, std::memory_order_relaxed);
                                         } else {

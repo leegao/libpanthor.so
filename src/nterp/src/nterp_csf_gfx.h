@@ -89,6 +89,22 @@ bool nterp_csf_gfx_prepare_vulkend_clear_only(struct vulkend_mem *mem,
                                               bool *out_is_noop,
                                               int debug_log) noexcept;
 
+/**
+ * RAII thread-local quad stride guard for strided graphics lockstep verification.
+ * When stride > 1, nterp_csf_gfx_exec_fragment() only rasterizes 2x2 quads where
+ * ((qx >> 1) % stride == 0) && ((qy >> 1) % stride == 0), preserving exact 2x2
+ * quad derivatives (dFdx/dFdy) while bounding software rasterization cost.
+ */
+class ScopedLockstepQuadStride {
+public:
+    explicit ScopedLockstepQuadStride(uint32_t stride) noexcept;
+    ~ScopedLockstepQuadStride() noexcept;
+    ScopedLockstepQuadStride(const ScopedLockstepQuadStride &) = delete;
+    ScopedLockstepQuadStride &operator=(const ScopedLockstepQuadStride &) = delete;
+private:
+    uint32_t prev_stride_;
+};
+
 /** Consumes queued draws for tiler_va after vulkend_exec_graphics() succeeds. */
 void nterp_csf_gfx_consume_tiler_queue(uint64_t tiler_va) noexcept;
 

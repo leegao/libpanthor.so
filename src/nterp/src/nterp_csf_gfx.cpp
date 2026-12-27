@@ -1112,6 +1112,8 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
     }
 }
 
+static thread_local uint32_t tl_lockstep_quad_stride = 1u;
+
 static void rasterize_triangle_live(NterpVulkendAdapter &adapter,
                                     const vulkend_dispatch_ctx_t &frag_dctx,
                                     const NterpDecodedShader &frag_shader,
@@ -1182,8 +1184,11 @@ static void rasterize_triangle_live(NterpVulkendAdapter &adapter,
     uint32_t qx1 = static_cast<uint32_t>(max_x) & ~1u;
     uint32_t qy1 = static_cast<uint32_t>(max_y) & ~1u;
 
+    const uint32_t ls_qstep = tl_lockstep_quad_stride;
     for (uint32_t qy = qy0; qy <= qy1; qy += 2u) {
+        if (ls_qstep > 1u && (((qy >> 1) % ls_qstep) != 0u)) continue;
         for (uint32_t qx = qx0; qx <= qx1; qx += 2u) {
+            if (ls_qstep > 1u && (((qx >> 1) % ls_qstep) != 0u)) continue;
             NterpQuadContext quad{};
             quad.quad_x = qx;
             quad.quad_y = qy;
@@ -1446,8 +1451,11 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
         if (x0 <= x1 && y0 <= y1) {
             NterpScreenVertex dummy{};
             uint32_t tv[3] = {0, 0, 0};
+            const uint32_t ls_qstep = tl_lockstep_quad_stride;
             for (uint32_t qy = (y0 & ~1u); qy <= (y1 & ~1u); qy += 2u) {
+                if (ls_qstep > 1u && (((qy >> 1) % ls_qstep) != 0u)) continue;
                 for (uint32_t qx = (x0 & ~1u); qx <= (x1 & ~1u); qx += 2u) {
+                    if (ls_qstep > 1u && (((qx >> 1) % ls_qstep) != 0u)) continue;
                     NterpQuadContext quad{};
                     quad.quad_x = qx;
                     quad.quad_y = qy;
@@ -1958,9 +1966,10 @@ bool nterp_csf_gfx_queue_fullscreen(const struct csffw_emu_state *st,
 
     if (have_dcd) {
         const uint64_t spd_va = ((static_cast<uint64_t>(dcd[27]) << 32) | dcd[26]) & 0x0000FFFFFFFFFFFFULL;
-        draw.frag_shader_va = (dec && dec->frag_shader_va)
-            ? dec->frag_shader_va
-            : (spd_va ? read_spd_shader_va(mem, as_nr, spd_va) : read_spd_shader_va(mem, as_nr, reg64(st, 20u)));
+        draw.frag_shader_va = spd_va
+            ? read_spd_shader_va(mem, as_nr, spd_va)
+            : ((dec && dec->frag_shader_va) ? dec->frag_shader_va
+                                            : read_spd_shader_va(mem, as_nr, reg64(st, 20u)));
         scan_gfx_shader(mem, as_nr, draw.frag_shader_va, draw.frag_code, &draw.frag_code_hash);
         const uint64_t raw_fsrt = ((static_cast<uint64_t>(dcd[25]) << 32) | dcd[24]) & 0x0000FFFFFFFFFFFFULL;
         draw.frag_srt_va = raw_fsrt & ~0x3FULL;
@@ -5028,6 +5037,15 @@ bool nterp_csf_gfx_prepare_vulkend_clear_only(struct vulkend_mem *mem,
     }
     out->passes.push_back(pass);
     return true;
+}
+
+ScopedLockstepQuadStride::ScopedLockstepQuadStride(uint32_t stride) noexcept
+    : prev_stride_(tl_lockstep_quad_stride) {
+    tl_lockstep_quad_stride = (stride > 1u) ? stride : 1u;
+}
+
+ScopedLockstepQuadStride::~ScopedLockstepQuadStride() noexcept {
+    tl_lockstep_quad_stride = prev_stride_;
 }
 
 void nterp_csf_gfx_consume_tiler_queue(uint64_t tiler_va) noexcept {

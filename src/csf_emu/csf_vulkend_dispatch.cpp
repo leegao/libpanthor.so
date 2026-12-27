@@ -410,7 +410,7 @@ int valhall_exec_on_gpu_run(const struct csffw_emu_state *st,
         dec.fbd_va = info->fbd_va;
         dec.vary_spd_va = (static_cast<uint64_t>(st->cshwif_regs[19]) << 32) | st->cshwif_regs[18];
         dec.frag_spd_va = (static_cast<uint64_t>(st->cshwif_regs[21]) << 32) | st->cshwif_regs[20];
-        if (st->translate_va_fn && (info->opcode == 0x06u || info->opcode == 0x08u)) {
+        if (st->translate_va_fn && info->opcode == 0x06u) {
             auto read_spd_sva = [&](uint64_t spd_va) -> uint64_t {
                 if (spd_va == 0u) return 0u;
                 const auto *spd = static_cast<const uint32_t *>(
