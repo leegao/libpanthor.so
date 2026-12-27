@@ -474,7 +474,12 @@ jobs:
               export PANTHOR_EXEC_BACKEND=valhall2spirv
               export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0
               export PANTHOR_VULKEND_LOCKSTEP=0
-              export PANTHOR_EXEC_DEBUG=0
+              export PANTHOR_EXEC_DEBUG=2
+              export MALI_SO_DEBUG_FLAGS=15
+              export MALI_KBASE_STUB_TRACE=1
+              export MALI_BIONIC_LOGCAT=1
+              export MALI_AOT_ICD_LOG=1
+              export MALI_EMU_LOG_LEVEL=trace
               ;;
           esac
           echo "EXEC_MODE=$EXEC_MODE PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP"
