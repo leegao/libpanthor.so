@@ -152,6 +152,10 @@ int kbase_ko_lpae_translate(void *lctx_opaque, uint64_t gpu_va, bool is_write,
 void *kbase_ko_lifted_find_same_va_host(void *lctx_opaque, uint64_t gpu_va, size_t access_bytes);
 void kbase_ko_default_as_bind_lifted(void *as_handle, void *lifted_ctx, void *kbdev);
 
+
+struct kbase_ko_context;
+void *kbase_ko_context_get_lifted(struct kbase_ko_context *kctx);
+
 #ifdef __cplusplus
 }
 #endif

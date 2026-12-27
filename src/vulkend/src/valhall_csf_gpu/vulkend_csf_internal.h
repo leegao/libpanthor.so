@@ -32,6 +32,7 @@ struct SrtTextureMip {
     uint32_t row_stride = 0;
     uint32_t slice_stride = 0;
     bool is_u_interleaved = false;
+    bool is_interleaved_64k = false;
     bool is_afbc = false;
     uint8_t afbc_sb_size = 0;
     bool afbc_ytr = false;
@@ -53,6 +54,7 @@ struct SrtTextureDesc {
     uint32_t cvt_desc = 0;
     uint16_t swizzle = 0x688u;
     bool is_u_interleaved = false;
+    bool is_interleaved_64k = false;
     bool is_afbc = false;
     uint8_t afbc_sb_size = 0;
     bool afbc_ytr = false;

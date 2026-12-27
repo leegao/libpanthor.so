@@ -186,6 +186,25 @@ int main() {
     verify_arena_layers(updated_colors);
     std::printf("[PASS] Pass 3: Mutated Layer 2 auto-invalidated & re-decoded while Layers 0/1/3 hit cache (misses=5 hits=7).\n");
 
+    // Pass 4 (v177): Partial 64 KiB prefix already staged must NOT prevent staging a >4 MiB contiguous span.
+    {
+        const uint64_t kBigBo = 0x0000000200000000ULL;
+        const size_t kBigBytes = 5u * 1024u * 1024u; // 5 MiB (> 64 KiB and > 4 MiB)
+        gmem.map(kBigBo, kBigBytes);
+
+        // First stage only the 64 KiB prefix (mirrors fs_fau_words kMaxFragFauSpan = 64 KiB).
+        CHECK(rt->stage_bda_pages_ro_for_test(0u, kBigBo, 65536u, &stats));
+        uint64_t bda0 = 0u, bda64k = 0u, bda4m = 0u;
+        CHECK(vulkend_mem_bda_probe(mem, 0u, kBigBo, VULKEND_ACCESS_READ, &bda0));
+        CHECK(!vulkend_mem_bda_probe(mem, 0u, kBigBo + 65536u, VULKEND_ACCESS_READ, &bda64k));
+
+        // Now stage the full 5 MiB span across the already-staged 64 KiB prefix.
+        CHECK(rt->stage_bda_pages_ro_for_test(0u, kBigBo, kBigBytes, &stats));
+        CHECK(vulkend_mem_bda_probe(mem, 0u, kBigBo + 65536u, VULKEND_ACCESS_READ, &bda64k));
+        CHECK(vulkend_mem_bda_probe(mem, 0u, kBigBo + 0x420000ULL, VULKEND_ACCESS_READ, &bda4m));
+        std::printf("[PASS] Pass 4 (v177): 5 MiB BDA span staged cleanly past pre-staged 64 KiB prefix & 4 MiB mark.\n");
+    }
+
     rt.reset();
     vulkend_mem_destroy(mem);
     std::printf("ALL test_vulkend_v168 PASSED\n");

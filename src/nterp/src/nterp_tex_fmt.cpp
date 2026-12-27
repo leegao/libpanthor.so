@@ -795,6 +795,19 @@ static uint64_t calc_texel_va(const vulkend_dispatch_ctx_t *dispatch,
                static_cast<uint64_t>(tx) * 256ULL * bpp +
                static_cast<uint64_t>(u_idx) * bpp;
     }
+    if (clump_ord == 8u) {
+        uint32_t tw = 0u, th = 0u;
+        if (vulkend_interleaved_64k_tile_dims(bpp, &tw, &th)) {
+            uint32_t tx = x / tw;
+            uint32_t ty = y / th;
+            uint32_t pidx = vulkend_interleaved_64k_pixel_index(x % tw, y % th, bpp);
+            uint32_t t_stride = (row_stride > 0u) ? row_stride : ((si.width + tw - 1u) / tw) * 65536u;
+            return base_ptr + slice_off +
+                   static_cast<uint64_t>(ty) * t_stride +
+                   static_cast<uint64_t>(tx) * 65536ULL +
+                   static_cast<uint64_t>(pidx) * bpp;
+        }
+    }
     uint32_t r_stride = (row_stride > 0u) ? row_stride : si.width * bpp;
     return base_ptr + slice_off +
            static_cast<uint64_t>(y) * r_stride +

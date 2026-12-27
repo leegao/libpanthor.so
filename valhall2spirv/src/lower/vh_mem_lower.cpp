@@ -2933,7 +2933,9 @@ VhMemLower::TexDirLookup VhMemLower::emit_tex_dir_lookup(SpvId tbl_u32, SpvId id
     const SpvId attr_off = mod_.emit_i_mul(
         t_u64_, mod_.emit_u_convert(t_u64_, attr_elem_idx), mod_.emit_u_convert(t_u64_, row_stride));
     const SpvId is_u = mod_.emit_i_not_equal(t_bool_, mod_.emit_bitwise_and(t_u32_, flags_u32, c1), c0);
-    const SpvId tex_2d_off = mod_.emit_select(t_u64_, is_u, u_off, lin_off);
+    const SpvId is_64k = mod_.emit_i_not_equal(t_bool_, mod_.emit_bitwise_and(t_u32_, flags_u32, mod_.const_u32(1u << 21)), c0);
+    const SpvId off_64k = emit_interleaved_64k_offset(x, y, width, row_stride, bpp_u32);
+    const SpvId tex_2d_off = mod_.emit_select(t_u64_, is_64k, off_64k, mod_.emit_select(t_u64_, is_u, u_off, lin_off));
     const SpvId tex_off = is_attr ? attr_off : mod_.emit_i_add(t_u64_, slice_off, tex_2d_off);
     const SpvId in_x = mod_.emit_u_less_than(t_bool_, x, width);
     const SpvId in_y = mod_.emit_u_less_than(t_bool_, y, height);
@@ -4118,9 +4120,15 @@ VhMemLower::TexDirEntry VhMemLower::emit_tex_dir_entry(SpvId tbl_u32, SpvId idx_
     const SpvId swz_valid = mod_.emit_bitwise_and(
         t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_ms, mod_.const_u64(6ULL))),
         mod_.const_u32(1u));
+    const SpvId is_64k_bit = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_ms, mod_.const_u64(7ULL))),
+        mod_.const_u32(1u));
     ent.flags = mod_.emit_bitwise_or(
         t_u32_,
-        mod_.emit_bitwise_or(t_u32_, base_flags, mod_.emit_shift_left_logical(t_u32_, is_srgb_bit, mod_.const_u32(7u))),
+        mod_.emit_bitwise_or(
+            t_u32_,
+            mod_.emit_bitwise_or(t_u32_, base_flags, mod_.emit_shift_left_logical(t_u32_, is_srgb_bit, mod_.const_u32(7u))),
+            mod_.emit_shift_left_logical(t_u32_, is_64k_bit, mod_.const_u32(21u))),
         mod_.emit_bitwise_or(
             t_u32_, mod_.emit_shift_left_logical(t_u32_, swz12, mod_.const_u32(8u)),
             mod_.emit_shift_left_logical(t_u32_, swz_valid, mod_.const_u32(20u))));
@@ -4240,6 +4248,70 @@ SpvId VhMemLower::emit_wrap_coord_s32(SpvId coord_s32, SpvId dim_u32, SpvId wrap
     return mod_.emit_bitcast(t_u32_, res);
 }
 
+SpvId VhMemLower::emit_interleaved_64k_offset(SpvId x_u32, SpvId y_u32, SpvId width_u32, SpvId row_stride_u32, SpvId bpp_u32) {
+    const SpvId c0 = mod_.const_u32(0u);
+    const SpvId c1 = mod_.const_u32(1u);
+    const SpvId is_b1 = mod_.emit_i_equal(t_bool_, bpp_u32, c1);
+    const SpvId is_b2 = mod_.emit_i_equal(t_bool_, bpp_u32, mod_.const_u32(2u));
+    const SpvId is_b4 = mod_.emit_i_equal(t_bool_, bpp_u32, mod_.const_u32(4u));
+    const SpvId is_b8 = mod_.emit_i_equal(t_bool_, bpp_u32, mod_.const_u32(8u));
+    const SpvId wx = mod_.emit_select(
+        t_u32_, mod_.emit_logical_or(t_bool_, is_b1, is_b2), mod_.const_u32(8u),
+        mod_.emit_select(t_u32_, mod_.emit_logical_or(t_bool_, is_b4, is_b8), mod_.const_u32(7u), mod_.const_u32(6u)));
+    const SpvId hy = mod_.emit_select(
+        t_u32_, is_b1, mod_.const_u32(8u),
+        mod_.emit_select(t_u32_, mod_.emit_logical_or(t_bool_, is_b2, is_b4), mod_.const_u32(7u), mod_.const_u32(6u)));
+    const SpvId tw = mod_.emit_shift_left_logical(t_u32_, c1, wx);
+    const SpvId th = mod_.emit_shift_left_logical(t_u32_, c1, hy);
+    const SpvId lx = mod_.emit_bitwise_and(t_u32_, x_u32, mod_.emit_i_sub(t_u32_, tw, c1));
+    const SpvId ly = mod_.emit_bitwise_and(t_u32_, y_u32, mod_.emit_i_sub(t_u32_, th, c1));
+    const SpvId yx = mod_.emit_bitwise_xor(t_u32_, ly, lx);
+
+    SpvId m = c0;
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        const SpvId bi = mod_.const_u32(1u << i);
+        const SpvId py_bit = mod_.emit_shift_left_logical(
+            t_u32_, mod_.emit_shift_right_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, ly, bi), mod_.const_u32(i)),
+            mod_.const_u32(2u * i));
+        const SpvId px_bit = mod_.emit_shift_left_logical(
+            t_u32_, mod_.emit_shift_right_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, yx, bi), mod_.const_u32(i)),
+            mod_.const_u32(2u * i + 1u));
+        m = mod_.emit_bitwise_or(t_u32_, m, mod_.emit_bitwise_or(t_u32_, py_bit, px_bit));
+    }
+    const SpvId hy_ge7 = mod_.emit_u_greater_than_equal(t_bool_, hy, mod_.const_u32(7u));
+    const SpvId pair6 = mod_.emit_bitwise_or(
+        t_u32_,
+        mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, ly, mod_.const_u32(6u)), c1), mod_.const_u32(12u)),
+        mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, yx, mod_.const_u32(6u)), c1), mod_.const_u32(13u)));
+    m = mod_.emit_bitwise_or(t_u32_, m, mod_.emit_select(t_u32_, hy_ge7, pair6, c0));
+    const SpvId hy_ge8 = mod_.emit_i_equal(t_bool_, hy, mod_.const_u32(8u));
+    const SpvId pair7 = mod_.emit_bitwise_or(
+        t_u32_,
+        mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, ly, mod_.const_u32(7u)), c1), mod_.const_u32(14u)),
+        mod_.emit_shift_left_logical(t_u32_, mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, yx, mod_.const_u32(7u)), c1), mod_.const_u32(15u)));
+    m = mod_.emit_bitwise_or(t_u32_, m, mod_.emit_select(t_u32_, hy_ge8, pair7, c0));
+    const SpvId wx_gt_hy = mod_.emit_u_greater_than(t_bool_, wx, hy);
+    const SpvId extra_x = mod_.emit_shift_left_logical(
+        t_u32_, mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, lx, hy), c1),
+        mod_.emit_shift_left_logical(t_u32_, hy, c1));
+    m = mod_.emit_bitwise_or(t_u32_, m, mod_.emit_select(t_u32_, wx_gt_hy, extra_x, c0));
+
+    const SpvId tx = mod_.emit_shift_right_logical(t_u32_, x_u32, wx);
+    const SpvId ty = mod_.emit_shift_right_logical(t_u32_, y_u32, hy);
+    const SpvId tiles_w = mod_.emit_shift_right_logical(
+        t_u32_, mod_.emit_i_add(t_u32_, width_u32, mod_.emit_i_sub(t_u32_, tw, c1)), wx);
+    const SpvId def_stride = mod_.emit_shift_left_logical(t_u32_, tiles_w, mod_.const_u32(16u));
+    const SpvId has_stride = mod_.emit_i_not_equal(t_bool_, row_stride_u32, c0);
+    const SpvId stride_64k = mod_.emit_select(t_u32_, has_stride, row_stride_u32, def_stride);
+    return mod_.emit_i_add(
+        t_u64_,
+        mod_.emit_i_add(
+            t_u64_,
+            mod_.emit_i_mul(t_u64_, mod_.emit_u_convert(t_u64_, ty), mod_.emit_u_convert(t_u64_, stride_64k)),
+            mod_.emit_shift_left_logical(t_u64_, mod_.emit_u_convert(t_u64_, tx), mod_.const_u64(16ULL))),
+        mod_.emit_i_mul(t_u64_, mod_.emit_u_convert(t_u64_, m), mod_.emit_u_convert(t_u64_, bpp_u32)));
+}
+
 SpvId VhMemLower::emit_tex_addr_from_entry(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32, SpvId z_u32) {
     const SpvId c0 = mod_.const_u32(0u);
     const SpvId c1 = mod_.const_u32(1u);
@@ -4290,7 +4362,9 @@ SpvId VhMemLower::emit_tex_addr_from_entry(const TexDirEntry &ent, SpvId x_u32, 
     const SpvId slice_off = mod_.emit_i_mul(
         t_u64_, mod_.emit_u_convert(t_u64_, z_u32), mod_.emit_u_convert(t_u64_, ent.slice_stride));
     const SpvId is_u = mod_.emit_i_not_equal(t_bool_, mod_.emit_bitwise_and(t_u32_, ent.flags, c1), c0);
-    const SpvId tex_2d_off = mod_.emit_select(t_u64_, is_u, u_off, lin_off);
+    const SpvId is_64k = mod_.emit_i_not_equal(t_bool_, mod_.emit_bitwise_and(t_u32_, ent.flags, mod_.const_u32(1u << 21)), c0);
+    const SpvId off_64k = emit_interleaved_64k_offset(x_u32, y_u32, ent.width, ent.row_stride, ent.bpp);
+    const SpvId tex_2d_off = mod_.emit_select(t_u64_, is_64k, off_64k, mod_.emit_select(t_u64_, is_u, u_off, lin_off));
     const SpvId tex_off = mod_.emit_i_add(t_u64_, slice_off, tex_2d_off);
     const SpvId in_x = mod_.emit_u_less_than(t_bool_, x_u32, ent.width);
     const SpvId in_y = mod_.emit_u_less_than(t_bool_, y_u32, ent.height);

@@ -1385,11 +1385,15 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         case NTERP_EOP_FLOGD:
             res = sf32_flogd(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             break;
-        case NTERP_EOP_FREXPE:
-            res = static_cast<uint32_t>(sf32_frexpe(raw_s0, static_cast<NterpFrexpSpecial>(insn.special & 3u)));
+        case NTERP_EOP_FREXPE: {
+            int32_t e = sf32_frexpe(raw_s0, static_cast<NterpFrexpSpecial>(insn.special & 3u));
+            if (((insn.raw >> 30) & 1u) != 0u) e = -e;
+            res = static_cast<uint32_t>(e);
             break;
+        }
         case NTERP_EOP_FREXPM:
-            res = sf32_frexpm(raw_s0, static_cast<NterpFrexpSpecial>(insn.special & 3u));
+            res = sf32_frexpm(prep_f32(raw_s0, insn.swz[0], 39u, 38u),
+                              static_cast<NterpFrexpSpecial>(insn.special & 3u));
             break;
         case NTERP_EOP_FSIN_TABLE:
             res = sf32_fsin_table(raw_s0);
@@ -1412,9 +1416,13 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         case NTERP_EOP_CUBE_TSEL:
             res = sf32_cube_tsel(raw_s0, raw_s1, raw_s2);
             break;
-        case NTERP_EOP_FROUND:
-            res = sf32_fround(raw_s0, static_cast<NterpRoundMode>((insn.raw >> 30) & 3u));
+        case NTERP_EOP_FROUND: {
+            uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            uint32_t rm = static_cast<uint32_t>((insn.raw >> 30) & 7u);
+            if (rm > 4u) rm = 0u;
+            res = sf32_fround(a, static_cast<NterpRoundMode>(rm));
             break;
+        }
         case NTERP_EOP_FLUSH:
             res = sf32_flush(raw_s0, ftz_in, false, 0u);
             break;

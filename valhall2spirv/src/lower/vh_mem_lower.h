@@ -225,6 +225,7 @@ private:
     SampDirEntry emit_samp_dir_lookup(SpvId smp_tbl_u32, SpvId smp_idx_u32);
     SpvId emit_wrap_coord_s32(SpvId coord_s32, SpvId dim_u32, SpvId wrap_mode_u32);
     SpvId emit_tex_addr_from_entry(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32, SpvId z_u32);
+    SpvId emit_interleaved_64k_offset(SpvId x_u32, SpvId y_u32, SpvId width_u32, SpvId row_stride_u32, SpvId bpp_u32);
     std::array<SpvId, 4> emit_sample_texel_bda(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32,
                                                SpvId z_u32, SpvId pc_bytes_u32,
                                                SpvLabelId *out_end_lbl);

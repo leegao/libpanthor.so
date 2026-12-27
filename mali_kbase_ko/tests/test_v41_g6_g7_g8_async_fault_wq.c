@@ -561,6 +561,116 @@ static int test_v60_wq_eventfd_and_fd_install_race(void)
 	return 0;
 }
 
+struct rr_visit_state {
+	uint32_t count;
+	uint8_t first_csi;
+	uint32_t seen_mask;
+};
+
+static void rr_visit_cb(void *user, uint32_t slot, uint64_t buf_va, uint32_t buf_sz,
+			uint8_t grp_handle, uint8_t csi_index, void *uio,
+			void *cs_state, bool *blocked, uint64_t *pending_extract,
+			int32_t doorbell_nr)
+{
+	(void)slot; (void)buf_va; (void)buf_sz; (void)grp_handle;
+	(void)uio; (void)cs_state; (void)blocked; (void)pending_extract; (void)doorbell_nr;
+	struct rr_visit_state *st = (struct rr_visit_state *)user;
+	if (st->count == 0)
+		st->first_csi = csi_index;
+	st->count++;
+	if (csi_index < 32)
+		st->seen_mask |= (1u << csi_index);
+}
+
+static int test_v177_round_robin_csi_visit_order(struct kbase_ko_context *ctx)
+{
+	/* Bind two queues (csi=0 and csi=1) and verify kbase_ko_lifted_csf_foreach_bound_queue
+	 * rotates the starting index across calls so higher-numbered CSIs are never starved. */
+	union kbase_ioctl_mem_alloc ma0, ma1;
+	memset(&ma0, 0, sizeof(ma0));
+	ma0.in.va_pages = 1;
+	ma0.in.commit_pages = 1;
+	ma0.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
+		       BASE_MEM_PROT_GPU_RD | BASE_MEM_SAME_VA;
+	V41_CHECK(kbase_ko_ioctl(ctx, KBASE_IOCTL_MEM_ALLOC, &ma0) == 0);
+	void *ring0 = kbase_ko_mmap(ctx, NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
+				    (off_t)ma0.out.gpu_va);
+	V41_CHECK(ring0 != MAP_FAILED);
+
+	memset(&ma1, 0, sizeof(ma1));
+	ma1.in.va_pages = 1;
+	ma1.in.commit_pages = 1;
+	ma1.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
+		       BASE_MEM_PROT_GPU_RD | BASE_MEM_SAME_VA;
+	V41_CHECK(kbase_ko_ioctl(ctx, KBASE_IOCTL_MEM_ALLOC, &ma1) == 0);
+	void *ring1 = kbase_ko_mmap(ctx, NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
+				    (off_t)ma1.out.gpu_va);
+	V41_CHECK(ring1 != MAP_FAILED);
+
+	union kbase_ioctl_cs_queue_group_create grp;
+	memset(&grp, 0, sizeof(grp));
+	grp.in.tiler_mask = 1;
+	grp.in.fragment_mask = 1;
+	grp.in.compute_mask = 1;
+	grp.in.cs_min = 2;
+	grp.in.priority = 1;
+	grp.in.tiler_max = 1;
+	grp.in.fragment_max = 1;
+	grp.in.compute_max = 1;
+	V41_CHECK(kbase_ko_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &grp) == 0);
+
+	struct kbase_ioctl_cs_queue_register qreg0, qreg1;
+	memset(&qreg0, 0, sizeof(qreg0));
+	qreg0.buffer_gpu_addr = (uint64_t)(uintptr_t)ring0;
+	qreg0.buffer_size = 4096;
+	qreg0.priority = 1;
+	V41_CHECK(kbase_ko_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_REGISTER, &qreg0) == 0);
+
+	memset(&qreg1, 0, sizeof(qreg1));
+	qreg1.buffer_gpu_addr = (uint64_t)(uintptr_t)ring1;
+	qreg1.buffer_size = 4096;
+	qreg1.priority = 1;
+	V41_CHECK(kbase_ko_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_REGISTER, &qreg1) == 0);
+
+	union kbase_ioctl_cs_queue_bind qb0, qb1;
+	memset(&qb0, 0, sizeof(qb0));
+	qb0.in.buffer_gpu_addr = (uint64_t)(uintptr_t)ring0;
+	qb0.in.group_handle = grp.out.group_handle;
+	qb0.in.csi_index = 0;
+	V41_CHECK(kbase_ko_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_BIND, &qb0) == 0);
+	void *uio0 = kbase_ko_mmap(ctx, NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
+				   (off_t)qb0.out.mmap_handle);
+	V41_CHECK(uio0 != MAP_FAILED);
+
+	memset(&qb1, 0, sizeof(qb1));
+	qb1.in.buffer_gpu_addr = (uint64_t)(uintptr_t)ring1;
+	qb1.in.group_handle = grp.out.group_handle;
+	qb1.in.csi_index = 1;
+	V41_CHECK(kbase_ko_ioctl(ctx, KBASE_IOCTL_CS_QUEUE_BIND, &qb1) == 0);
+	void *uio1 = kbase_ko_mmap(ctx, NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
+				   (off_t)qb1.out.mmap_handle);
+	V41_CHECK(uio1 != MAP_FAILED);
+
+	uint32_t first_seen_mask = 0;
+	for (int iter = 0; iter < 64; iter++) {
+		struct rr_visit_state st;
+		memset(&st, 0, sizeof(st));
+		kbase_ko_lifted_csf_foreach_bound_queue(kbase_ko_context_get_lifted(ctx), rr_visit_cb, &st);
+		V41_CHECK(st.count >= 2);
+		V41_CHECK((st.seen_mask & 0x3u) == 0x3u);
+		if (st.first_csi < 32)
+			first_seen_mask |= (1u << st.first_csi);
+	}
+	V41_CHECK((first_seen_mask & 0x3u) == 0x3u);
+
+	V41_CHECK(kbase_ko_munmap(ctx, uio1, 3 * 4096) == 0);
+	V41_CHECK(kbase_ko_munmap(ctx, uio0, 3 * 4096) == 0);
+	V41_CHECK(kbase_ko_munmap(ctx, ring1, 4096) == 0);
+	V41_CHECK(kbase_ko_munmap(ctx, ring0, 4096) == 0);
+	printf("  [PASS] v177 round-robin CSI visit-order rotation (both csi=0 and csi=1 lead)\n");
+	return 0;
+}
+
 int main(void)
 {
 	printf("=== Checkpoint v41: Phases G6 / G7 / G8 Verification ===\n");
@@ -577,6 +687,8 @@ int main(void)
 	if (test_g8_sync_file_callbacks_and_wq() != 0)
 		return 1;
 	if (test_v60_wq_eventfd_and_fd_install_race() != 0)
+		return 1;
+	if (test_v177_round_robin_csi_visit_order(ctx) != 0)
 		return 1;
 
 	kbase_ko_close(ctx);

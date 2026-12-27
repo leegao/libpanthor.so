@@ -248,6 +248,15 @@ static size_t surface_guest_byte_size(vulkend_block_format_t bf,
         uint32_t ty = (height + 15u) / 16u;
         return static_cast<size_t>(tx) * ty * 256u * bpp;
     }
+    if (bf == VULKEND_BLOCK_INTERLEAVED_64K) {
+        uint32_t tw = 0u, th = 0u;
+        if (!vulkend_interleaved_64k_tile_dims(bpp, &tw, &th)) return 0u;
+        const uint32_t tx = (width + tw - 1u) / tw;
+        const uint32_t ty = (height + th - 1u) / th;
+        const size_t min_pitch = static_cast<size_t>(tx) * 65536u;
+        const size_t row_pitch = (linear_stride >= min_pitch) ? static_cast<size_t>(linear_stride) : min_pitch;
+        return static_cast<size_t>(ty) * row_pitch;
+    }
     uint32_t stride = linear_stride ? linear_stride : (width * bpp);
     return static_cast<size_t>(height) * stride;
 }
@@ -427,6 +436,18 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
         }
         return true;
     }
+    if (bf == VULKEND_BLOCK_INTERLEAVED_64K) {
+        vulkend_fault_kind_t fk = vulkend_interleaved_64k_detile(
+            s_raw.data(), guest_bytes, out_linear->data(), out_linear->size(),
+            width, height, bpp, linear_stride, tight_stride);
+        if (fk != VULKEND_FAULT_NONE) {
+            vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
+                                      VULKEND_FAULT_ACCESS_READ, as_nr, 0, guest_va, 0, 0,
+                                      "interleaved 64k detile failed");
+            return false;
+        }
+        return true;
+    }
 
     /* Linear */
     uint32_t src_stride = linear_stride ? linear_stride : tight_stride;
@@ -467,6 +488,21 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
             vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
                                       VULKEND_FAULT_ACCESS_WRITE, as_nr, 0, guest_va, 0, 0,
                                       "morton retile failed");
+            return false;
+        }
+        vulkend_mem_status_t st = vulkend_mem_write(mem, as_nr, guest_va, tiled.data(), tiled.size());
+        return st.ok;
+    }
+    if (bf == VULKEND_BLOCK_INTERLEAVED_64K) {
+        size_t tiled_bytes = surface_guest_byte_size(bf, afbc, width, height, bpp, linear_stride);
+        std::vector<uint8_t> tiled(tiled_bytes, 0);
+        vulkend_fault_kind_t fk = vulkend_interleaved_64k_retile(
+            linear_src, tight_bytes, tiled.data(), tiled.size(),
+            width, height, bpp, tight_stride, linear_stride);
+        if (fk != VULKEND_FAULT_NONE) {
+            vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
+                                      VULKEND_FAULT_ACCESS_WRITE, as_nr, 0, guest_va, 0, 0,
+                                      "interleaved 64k retile failed");
             return false;
         }
         vulkend_mem_status_t st = vulkend_mem_write(mem, as_nr, guest_va, tiled.data(), tiled.size());
@@ -3962,6 +3998,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         } else {
                             const uint32_t cord = (plane[0] >> 8) & 0xFu;
                             if (cord == 4u || cord == 1u) pbf = VULKEND_BLOCK_TILED_U_INTERLEAVED;
+                            else if (cord == 8u) pbf = VULKEND_BLOCK_INTERLEAVED_64K;
                         }
                         const uint64_t def_zbytes =
                             static_cast<uint64_t>(mw) * mh * tfmt.bytes_per_block;
@@ -6126,7 +6163,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
 
-    /* Stage direct 48-bit guest VA pointers carried in vertex/fragment FAU words (e.g. buffer-to-image blits). */
+    /* Stage direct 48-bit guest VA pointers carried in vertex/fragment FAU words (e.g. buffer-to-image blits).
+     * Never early-skip solely because base_page is already staged (the fs_fau_words pass above stages only
+     * kMaxFragFauSpan=64 KiB, and earlier draws may have staged a smaller prefix of a 16-64 MiB upload BO). */
     auto stage_fau_bda_ptrs = [&](const uint32_t *words, uint32_t word_count) {
         if (!has_bda_ || !words || word_count < 2u) return;
         for (uint32_t wi = 0; wi + 1u < word_count; ++wi) {
@@ -6135,9 +6174,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             const uint64_t va = raw & 0x0000FFFFFFFFFFFFULL;
             if (va < 0x10000ULL || (raw >> 48) != 0ULL) continue;
             const uint64_t base_page = va & ~0xFFFULL;
-            uint64_t existing_fau_bda = 0;
-            if (vulkend_mem_bda_probe(mem_, pass->as_nr, base_page, VULKEND_ACCESS_READ, &existing_fau_bda) &&
-                existing_fau_bda != 0) {
+            const uint64_t bkey = (static_cast<uint64_t>(pass->as_nr) << 48) | base_page;
+            if (batch_.cmd != VK_NULL_HANDLE && !batch_.scanned_fau_bda_bases.insert(bkey).second) {
                 prof_totals_.fau_bda_skip_hits++;
                 continue;
             }
@@ -6146,18 +6184,20 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
                 continue;
             }
+            uint64_t uma_bda0 = 0;
+            const bool is_uma = resolve_uma_bda(pi.host_ptr, &uma_bda0);
+            constexpr size_t kMaxFauUmaSpan = 64u * 1024u * 1024u;
+            constexpr size_t kMaxFauCopySpan = 16u * 1024u * 1024u;
+            const size_t max_span = is_uma ? kMaxFauUmaSpan : kMaxFauCopySpan;
+            constexpr uint64_t kUserVaHi = 0x800000000000ULL;
             size_t span = 0;
-            constexpr size_t kMaxFauSpan = 4u * 1024u * 1024u;
-            while (span < kMaxFauSpan) {
-                if (span > 0u) {
-                    uint64_t ex_next = 0;
-                    if (vulkend_mem_bda_probe(mem_, pass->as_nr, base_page + span, VULKEND_ACCESS_READ, &ex_next) &&
-                        ex_next != 0) {
-                        break;
-                    }
+            while (span < max_span) {
+                const uint64_t cur_va = base_page + span;
+                if (base_page < kUserVaHi && cur_va >= kUserVaHi) {
+                    break;
                 }
                 vulkend_page_info_t pchk{};
-                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page + span, &pchk) ||
+                if (!vulkend_mem_probe_page(mem_, pass->as_nr, cur_va, &pchk) ||
                     (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
                     break;
                 }

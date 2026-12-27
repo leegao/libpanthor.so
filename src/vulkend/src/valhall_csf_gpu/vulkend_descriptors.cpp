@@ -193,16 +193,23 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     }
                 }
                 const bool is_u = (!is_afbc && clump_ord == 1u);
+                uint32_t tw64 = 0u, th64 = 0u;
+                const bool is_64k = (!is_afbc && clump_ord == 8u &&
+                                     vulkend_interleaved_64k_tile_dims(bpp, &tw64, &th64));
                 const uint32_t eff_stride = is_afbc
                     ? (tw * bpp)
-                    : (is_u
-                        ? (raw_stride ? raw_stride : ((tw + 15u) / 16u) * 256u * bpp)
-                        : (raw_stride ? raw_stride : tw * bpp));
+                    : (is_64k
+                        ? (raw_stride ? raw_stride : ((tw + tw64 - 1u) / tw64) * 65536u)
+                        : (is_u
+                            ? (raw_stride ? raw_stride : ((tw + 15u) / 16u) * 256u * bpp)
+                            : (raw_stride ? raw_stride : tw * bpp)));
                 uint32_t eff_slice_stride = plane[6];
                 const uint32_t layers = std::max(tarr, tdepth);
-                const uint64_t layer_bytes = is_u
-                    ? static_cast<uint64_t>((th + 15u) / 16u) * eff_stride
-                    : static_cast<uint64_t>(th) * eff_stride;
+                const uint64_t layer_bytes = is_64k
+                    ? static_cast<uint64_t>((th + th64 - 1u) / th64) * eff_stride
+                    : (is_u
+                        ? static_cast<uint64_t>((th + 15u) / 16u) * eff_stride
+                        : static_cast<uint64_t>(th) * eff_stride);
                 auto verify_array_stride = [&](uint32_t mip, uint64_t base_va, uint64_t mip_layer_bytes,
                                                bool mip_afbc, uint32_t *io_slice_stride) -> bool {
                     if (tarr > 1u && !mip_afbc) {
@@ -269,6 +276,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     td.cvt_desc = fmt22 | ((bpp & 0xFFu) << 24);
                     td.swizzle = static_cast<uint16_t>(buf_words[2] & 0xFFFu);
                     td.is_u_interleaved = is_u;
+                    td.is_interleaved_64k = is_64k;
                     td.is_afbc = is_afbc;
                     if (is_afbc) {
                         td.afbc_sb_size = static_cast<uint8_t>((plane[0] >> 8) & 7u);
@@ -297,18 +305,25 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                             const uint32_t m_raw_stride = mp[4] & 0x07FFFFFFu;
                             const bool m_is_afbc = (m_plane_type == 6u);
                             const bool m_is_u = (!m_is_afbc && m_clump_ord == 1u);
+                            uint32_t mtw64 = 0u, mth64 = 0u;
+                            const bool m_is_64k = (!m_is_afbc && m_clump_ord == 8u &&
+                                                   vulkend_interleaved_64k_tile_dims(bpp, &mtw64, &mth64));
                             const uint32_t mw = std::max(1u, tw >> m);
                             const uint32_t mh = (tex_dim == 1u) ? 1u : std::max(1u, th >> m);
                             const uint32_t md = (tex_dim == 3u) ? std::max(1u, tdepth >> m) : 1u;
                             const uint32_t m_stride = m_is_afbc
                                 ? (mw * bpp)
-                                : (m_is_u
-                                    ? (m_raw_stride ? m_raw_stride : ((mw + 15u) / 16u) * 256u * bpp)
-                                    : (m_raw_stride ? m_raw_stride : mw * bpp));
+                                : (m_is_64k
+                                    ? (m_raw_stride ? m_raw_stride : ((mw + mtw64 - 1u) / mtw64) * 65536u)
+                                    : (m_is_u
+                                        ? (m_raw_stride ? m_raw_stride : ((mw + 15u) / 16u) * 256u * bpp)
+                                        : (m_raw_stride ? m_raw_stride : mw * bpp)));
                             uint32_t m_slice_stride = mp[6];
-                            const uint64_t m_layer_bytes = m_is_u
-                                ? static_cast<uint64_t>((mh + 15u) / 16u) * m_stride
-                                : static_cast<uint64_t>(mh) * m_stride;
+                            const uint64_t m_layer_bytes = m_is_64k
+                                ? static_cast<uint64_t>((mh + mth64 - 1u) / mth64) * m_stride
+                                : (m_is_u
+                                    ? static_cast<uint64_t>((mh + 15u) / 16u) * m_stride
+                                    : static_cast<uint64_t>(mh) * m_stride);
                             const uint32_t m_layers = std::max(tarr, md);
                             bool m_uniform = true;
                             if (tarr > 1u) {
@@ -334,6 +349,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                             sm.row_stride = m_stride;
                             sm.slice_stride = m_slice_stride;
                             sm.is_u_interleaved = m_is_u;
+                            sm.is_interleaved_64k = m_is_64k;
                             sm.is_afbc = m_is_afbc;
                             if (m_is_afbc) {
                                 sm.afbc_sb_size = static_cast<uint8_t>((mp[0] >> 8) & 7u);
@@ -762,7 +778,7 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
             }
             auto emit_dir_entry = [&](uint32_t mip_idx, uint64_t p_va, uint32_t p_w, uint32_t p_h,
                                       uint32_t p_depth, uint32_t p_row_stride, uint32_t p_slice_stride,
-                                      bool p_is_u, uint32_t p_mip_levels) {
+                                      bool p_is_u, bool p_is_64k, uint32_t p_mip_levels) {
                 const uint32_t flags = (p_is_u ? 1u : 0u) |
                                        (is_raw ? 2u : 0u) |
                                        ((unpack_mode & 0xFu) << 2) |
@@ -808,16 +824,17 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                     static_cast<uint64_t>(p_mip_levels & 0x1Fu) |
                     (is_srgb ? (1ULL << 5) : 0ULL) |
                     (swz_valid ? (1ULL << 6) : 0ULL) |
+                    (p_is_64k ? (1ULL << 7) : 0ULL) |
                     (static_cast<uint64_t>(eff_swz & 0xFFFu) << 8);
             };
             emit_dir_entry(0u, td.plane_va, td.width, td.height, td.depth,
-                           td.row_stride, td.slice_stride, td.is_u_interleaved,
+                           td.row_stride, td.slice_stride, td.is_u_interleaved, td.is_interleaved_64k,
                            std::max(1u, td.mip_levels));
             for (size_t mi = 0; mi < td.extra_mips.size() && mi < 15u; ++mi) {
                 const auto &sm = td.extra_mips[mi];
                 if (sm.plane_va == 0 || sm.surface_bytes == 0) continue;
                 emit_dir_entry(static_cast<uint32_t>(mi + 1u), sm.plane_va, sm.width, sm.height,
-                               sm.depth, sm.row_stride, sm.slice_stride, sm.is_u_interleaved,
+                               sm.depth, sm.row_stride, sm.slice_stride, sm.is_u_interleaved, sm.is_interleaved_64k,
                                std::max(1u, td.mip_levels));
             }
         }

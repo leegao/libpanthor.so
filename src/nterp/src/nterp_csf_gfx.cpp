@@ -1007,6 +1007,8 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
 
     /* Commit surviving pixels after discard + depth/stencil test. */
     uint8_t surviving = static_cast<uint8_t>(live_mask & (~gfx_ctx.discard_mask) & (~warp.discard_mask));
+    if (quad.quad_x == 0u && quad.quad_y == 0u) {
+    }
     for (uint8_t l = 0; l < 4u; ++l) {
         if (((surviving >> l) & 1u) == 0u) continue;
         uint32_t idx = px_idx[l];
@@ -3411,6 +3413,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             uint32_t clump_ord = (plane[0] >> 8) & 0xFu;
             if (clump_ord == 0u || clump_ord == 2u) td->block_format = VULKEND_BLOCK_LINEAR;
             else if (clump_ord == 1u) td->block_format = VULKEND_BLOCK_TILED_U_INTERLEAVED;
+            else if (clump_ord == 8u) td->block_format = VULKEND_BLOCK_INTERLEAVED_64K;
             else return trej("clump", clump_ord, plane_type);
         }
         auto map_swz = [](uint32_t s) -> VkComponentSwizzle {

@@ -4434,6 +4434,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     batch_.deferred_samplers.clear();
     batch_.deferred_framebuffers.clear();
     batch_.scanned_indirect_roots.clear();
+    batch_.scanned_fau_bda_bases.clear();
 
     auto release_deferred_objs = [&]() {
         for (VkFramebuffer fb : deferred_fbs) {

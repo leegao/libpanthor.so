@@ -93,6 +93,34 @@ vulkend_fault_kind_t vulkend_morton_retile(const uint8_t *linear_src,
                                            uint32_t bpp,
                                            uint32_t linear_row_stride);
 
+/**
+ * Mali Valhall Interleaved 64k (clump_ord == 8) tile dimensions and pixel addressing.
+ * Returns true for supported power-of-two bpp (1, 2, 4, 8, 16) with 64 KiB tiles:
+ *   bpp=1: 256x256, bpp=2: 256x128, bpp=4: 128x128, bpp=8: 128x64, bpp=16: 64x64.
+ */
+bool vulkend_interleaved_64k_tile_dims(uint32_t bpp, uint32_t *out_w, uint32_t *out_h);
+uint32_t vulkend_interleaved_64k_pixel_index(uint32_t lx, uint32_t ly, uint32_t bpp);
+
+vulkend_fault_kind_t vulkend_interleaved_64k_detile(const uint8_t *tiled_src,
+                                                    size_t tiled_size,
+                                                    uint8_t *linear_dst,
+                                                    size_t linear_size,
+                                                    uint32_t width,
+                                                    uint32_t height,
+                                                    uint32_t bpp,
+                                                    uint32_t tiled_row_stride,
+                                                    uint32_t linear_row_stride);
+
+vulkend_fault_kind_t vulkend_interleaved_64k_retile(const uint8_t *linear_src,
+                                                    size_t linear_size,
+                                                    uint8_t *tiled_dst,
+                                                    size_t tiled_size,
+                                                    uint32_t width,
+                                                    uint32_t height,
+                                                    uint32_t bpp,
+                                                    uint32_t linear_row_stride,
+                                                    uint32_t tiled_row_stride);
+
 /** AFBC v1.0-v1.3 configuration flags. */
 typedef struct vulkend_afbc_desc {
     uint32_t width;

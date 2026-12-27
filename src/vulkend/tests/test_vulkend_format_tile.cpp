@@ -486,9 +486,54 @@ static void test_afbc_bpp8_solid_and_zero_hdr() {
     std::printf("  [OK] AFBC bpp=8 (RGBA16F) solid-color & zeroed-header round-trip verified\n");
 }
 
+
+static void test_interleaved_64k_all_bpps() {
+    const uint32_t bpps[] = {1u, 2u, 4u, 8u, 16u};
+    for (uint32_t bpp : bpps) {
+        uint32_t tw = 0u, th = 0u;
+        CHECK(vulkend_interleaved_64k_tile_dims(bpp, &tw, &th));
+        CHECK(tw * th * bpp == 65536u);
+        // Verify low 16x16 sub-block matches 16x16 U-interleaved Morton index bit-for-bit
+        for (uint32_t y = 0u; y < 16u; ++y) {
+            for (uint32_t x = 0u; x < 16u; ++x) {
+                CHECK(vulkend_interleaved_64k_pixel_index(x, y, bpp) == vulkend_morton_16x16_index(x, y));
+            }
+        }
+        // Non-PoT round-trip spanning >1 tile in both axes
+        const uint32_t w = tw + 17u;
+        const uint32_t h = th + 13u;
+        const uint32_t lin_stride = w * bpp + 16u;
+        std::vector<uint8_t> src(static_cast<size_t>(h) * lin_stride, 0u);
+        for (uint32_t y = 0u; y < h; ++y) {
+            for (uint32_t x = 0u; x < w; ++x) {
+                for (uint32_t c = 0u; c < bpp; ++c) {
+                    src[static_cast<size_t>(y) * lin_stride + static_cast<size_t>(x) * bpp + c] =
+                        static_cast<uint8_t>((x * 7u + y * 13u + c * 31u + bpp) & 0xFFu);
+                }
+            }
+        }
+        const uint32_t tiles_x = (w + tw - 1u) / tw;
+        const uint32_t tiles_y = (h + th - 1u) / th;
+        const uint32_t tiled_stride = tiles_x * 65536u;
+        std::vector<uint8_t> tiled(static_cast<size_t>(tiles_y) * tiled_stride, 0u);
+        CHECK(vulkend_interleaved_64k_retile(src.data(), src.size(), tiled.data(), tiled.size(),
+                                             w, h, bpp, lin_stride, tiled_stride) == VULKEND_FAULT_NONE);
+        std::vector<uint8_t> dec(src.size(), 0u);
+        CHECK(vulkend_interleaved_64k_detile(tiled.data(), tiled.size(), dec.data(), dec.size(),
+                                             w, h, bpp, tiled_stride, lin_stride) == VULKEND_FAULT_NONE);
+        for (uint32_t y = 0u; y < h; ++y) {
+            CHECK(std::memcmp(src.data() + static_cast<size_t>(y) * lin_stride,
+                              dec.data() + static_cast<size_t>(y) * lin_stride,
+                              static_cast<size_t>(w) * bpp) == 0);
+        }
+    }
+    std::printf("  [OK] Interleaved 64k (clump_ord=8) round-trips across 1/2/4/8/16 Bpp & non-PoT verified\n");
+}
+
 int main() {
     test_mali_format_table();
     test_morton_all_bpps_and_non_pot();
+    test_interleaved_64k_all_bpps();
     test_afbc_and_afrc();
     test_afbc_bpp8_solid_and_zero_hdr();
     test_etc2_and_ycbcr_decoders();

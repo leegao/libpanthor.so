@@ -541,7 +541,7 @@ uint32_t sf32_flogd(uint32_t x) noexcept {
     if (m_u == 0x3F800000u) return 0x3FB8AA3Bu; // 1 / ln(2)
     float m = u2f(m_u);
     if (m < 0.0f) return 0x7FC00000u;
-    if (m == 0.0f) return 0xFF800000u;
+    if (m == 0.0f) return 0x7F800000u; // log2(0) / (0 - 1) = (-Inf) / (-1) = +Inf
     double lg = std::log2(static_cast<double>(m));
     return f2u(static_cast<float>(lg / (static_cast<double>(m) - 1.0)));
 }

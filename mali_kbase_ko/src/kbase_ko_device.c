@@ -1596,3 +1596,8 @@ void *kbase_ko_device_get_kbdev(struct kbase_ko_device *dev)
 {
 	return dev ? dev->kbdev : NULL;
 }
+
+void *kbase_ko_context_get_lifted(struct kbase_ko_context *kctx)
+{
+	return kctx ? kctx->lifted_ctx : NULL;
+}

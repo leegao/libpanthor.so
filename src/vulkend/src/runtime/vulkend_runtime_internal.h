@@ -1084,6 +1084,7 @@ struct AsyncBatchState {
     std::vector<VkSampler> deferred_samplers;
     std::vector<VkFramebuffer> deferred_framebuffers;
     std::unordered_set<uint64_t> scanned_indirect_roots;
+    std::unordered_set<uint64_t> scanned_fau_bda_bases;
     vulkend_fault_cb_t last_fault_cb = nullptr;
     void *last_fault_user = nullptr;
     struct CachedGfxBdaTable {
@@ -1183,6 +1184,10 @@ public:
     }
     uint64_t afbc_decoded_cache_hits() const { return afbc_decoded_cache_hits_; }
     uint64_t afbc_decoded_cache_misses() const { return afbc_decoded_cache_misses_; }
+    bool stage_bda_pages_ro_for_test(uint32_t as_nr, uint64_t guest_va, size_t size_bytes,
+                                     vulkend_stats_t *stats) {
+        return stage_bda_pages_ro(as_nr, guest_va, size_bytes, stats);
+    }
     const void *arena_slab_mapped() const { return arena_.slab_mapped; }
     uint64_t arena_slab_bda() const { return static_cast<uint64_t>(arena_.slab_bda); }
     void destroy();

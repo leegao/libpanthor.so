@@ -21,6 +21,39 @@
 static inline uint32_t f2u(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 static inline float u2f(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 
+
+static void test_flogd_zero_pos_inf() {
+    // Valhall FLOGD(m) = log2(m) / (m - 1). At m = 0.0, (-Inf)/(-1.0) = +Inf.
+    // DDK r54p3 computes log2(0.0) via FMA(FLOGD(0.0), 0.0 - 1.0, exp) -> -Inf -> FEXP(-Inf) = 0.0.
+    // Returning -Inf for FLOGD(0.0) caused (-Inf)*(-1.0) = +Inf -> FEXP(+Inf) = +Inf (solid white).
+    uint32_t flogd_pos0 = nterp::sf32_flogd(0x00000000u);
+    uint32_t flogd_neg0 = nterp::sf32_flogd(0x80000000u);
+    assert(flogd_pos0 == 0x7F800000u);
+    assert(flogd_neg0 == 0x7F800000u);
+    // Simulate DDK log2(0.0) -> FMA(FLOGD(0), -1.0, 0.0) = -Inf -> FEXP(-Inf) = +0.0
+    uint32_t log2_0 = nterp::sf32_fma_rscale(flogd_pos0, 0xBF800000u, 0x00000000u, 0);
+    assert(log2_0 == 0xFF800000u);
+    uint32_t exp_res = nterp::sf32_fexp(log2_0);
+    assert(exp_res == 0x00000000u);
+}
+
+static void test_fround_modes_and_sign_mods() {
+    // Verify all 5 round_integer_m modes on sf32_fround: 0=RTE, 1=RTP(Ceil), 2=RTN(Floor), 3=RTZ(Trunc), 4=RNA(Round)
+    const uint32_t pos_1_5 = 0x3FC00000u; // +1.5f
+    const uint32_t neg_1_5 = 0xBFC00000u; // -1.5f
+    const uint32_t pos_2_5 = 0x40200000u; // +2.5f
+    assert(nterp::sf32_fround(pos_1_5, nterp::NTERP_ROUND_RTE) == 0x40000000u); // 2.0f
+    assert(nterp::sf32_fround(pos_2_5, nterp::NTERP_ROUND_RTE) == 0x40000000u); // 2.0f (ties to even)
+    assert(nterp::sf32_fround(pos_1_5, nterp::NTERP_ROUND_RTP) == 0x40000000u); // ceil(1.5) = 2.0f
+    assert(nterp::sf32_fround(neg_1_5, nterp::NTERP_ROUND_RTP) == 0xBF800000u); // ceil(-1.5) = -1.0f
+    assert(nterp::sf32_fround(pos_1_5, nterp::NTERP_ROUND_RTN) == 0x3F800000u); // floor(1.5) = 1.0f
+    assert(nterp::sf32_fround(neg_1_5, nterp::NTERP_ROUND_RTN) == 0xC0000000u); // floor(-1.5) = -2.0f
+    assert(nterp::sf32_fround(pos_1_5, nterp::NTERP_ROUND_RTZ) == 0x3F800000u); // trunc(1.5) = 1.0f
+    assert(nterp::sf32_fround(neg_1_5, nterp::NTERP_ROUND_RTZ) == 0xBF800000u); // trunc(-1.5) = -1.0f
+    assert(nterp::sf32_fround(pos_2_5, nterp::NTERP_ROUND_RNA) == 0x40400000u); // round(2.5) = 3.0f (ties away)
+    assert(nterp::sf32_fround(neg_1_5, nterp::NTERP_ROUND_RNA) == 0xC0000000u); // round(-1.5) = -2.0f
+}
+
 int main() {
     using namespace nterp;
 
@@ -228,5 +261,7 @@ int main() {
         }
         std::printf("[PASS] v175: sf32_frsq_approx mantissa-only lookup & DDK sqrt sequence verified\n");
     }
+        test_flogd_zero_pos_inf();
+    test_fround_modes_and_sign_mods();
     return 0;
 }

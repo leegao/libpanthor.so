@@ -457,7 +457,60 @@ int main() {
         check_or_die(find_mip_slot(2u, &s0_bda, &s2_bda) && s0_bda == 0x5000042800ULL, "mip 2 found in tex directory");
     }
 
+    /* v177: clump_ord == 8 (Interleaved 64k) texture descriptor decode + array_stride verification
+     * (32x32 arr=6 bpp=16 RGBA32F -> 1 64x64 tile = 65536 bytes per layer). */
+    {
+        uint32_t tw = 0u, th = 0u;
+        check_or_die(vulkend_interleaved_64k_tile_dims(16u, &tw, &th) && tw == 64u && th == 64u,
+                     "Interleaved 64k bpp=16 tile dims == 64x64");
+
+        /* 6 consecutive Plane descriptors (32B each) for arr=6: clump_ord=8 (Interleaved 64k),
+         * 16bpp, row_stride=65536 (1 64x64 tile), uniform layer stride=65536 bytes. */
+        uint32_t planes64k[6u * 8u] = {};
+        const uint64_t kImg64kVa = 0x5000080000ULL;
+        for (uint32_t l = 0u; l < 6u; ++l) {
+            const uint64_t lva = kImg64kVa + static_cast<uint64_t>(l) * 65536ULL;
+            planes64k[l * 8u + 0u] = (1u << 4) | (8u << 8) | (4u << 24);
+            planes64k[l * 8u + 2u] = static_cast<uint32_t>(lva);
+            planes64k[l * 8u + 3u] = static_cast<uint32_t>(lva >> 32);
+            planes64k[l * 8u + 4u] = 65536u; /* row_stride */
+            planes64k[l * 8u + 6u] = 65536u; /* slice_stride */
+        }
+        const uint64_t kPlane64kVa = 0x5000079000ULL;
+        mmu.map_rw(kPlane64kVa, planes64k, sizeof(planes64k));
+
+        /* Texture descriptor (32B): type=2 (Texture), dim=2 (2D), width=32 (31), height=32 (31),
+         * array_size=6 (5), format=191 (RGBA32F, bpp=16) at fmt22[19:12] -> word0[29:22]. */
+        uint32_t tex64k[8] = {};
+        tex64k[0] = 2u | (2u << 4) | (191u << 22);
+        tex64k[1] = 31u | (31u << 16);
+        tex64k[2] = 0x688u; /* swizzle RGBA, tlevels=1 (0) */
+        tex64k[6] = 5u; /* array_size=6 (5) */
+        tex64k[3] = 0u;
+        tex64k[4] = static_cast<uint32_t>(kPlane64kVa);
+        tex64k[5] = static_cast<uint32_t>(kPlane64kVa >> 32);
+        const uint64_t kTbl64kVa = 0x500007A000ULL;
+        mmu.map_rw(kTbl64kVa, tex64k, sizeof(tex64k));
+
+        uint32_t srdt64k[4] = {};
+        srdt64k[0] = static_cast<uint32_t>(kTbl64kVa);
+        srdt64k[1] = (static_cast<uint32_t>(kTbl64kVa >> 32) & 0xFFFFFFu) | (1u << 24);
+        srdt64k[2] = 32u;
+        const uint64_t kSrdt64kVa = 0x500007B000ULL;
+        mmu.map_rw(kSrdt64kVa, srdt64k, sizeof(srdt64k));
+
+        std::vector<vulkend::gpu::SrtTable> tbl64k;
+        check_or_die(vulkend::gpu::decode_srt_tables(mem, 11, 0, kSrdt64kVa, 1u, &tbl64k, on_fault, &fl),
+                     "decode_srt_tables clump_ord=8");
+        check_or_die(tbl64k.size() == 1u && tbl64k[0].textures.size() == 1u, "1 Interleaved 64k tex decoded");
+        const auto &td64 = tbl64k[0].textures[0];
+        check_or_die(!td64.unsupported_tex, "clump_ord=8 32x32 arr=6 bpp=16 stride=65536 supported");
+        check_or_die(td64.is_interleaved_64k && td64.row_stride == 65536u, "is_interleaved_64k && row_stride == 65536");
+        check_or_die(td64.width == 32u && td64.height == 32u && td64.array_size == 6u,
+                     "clump_ord=8 geometry matches 32x32 arr=6");
+    }
+
     vulkend_mem_destroy(mem);
-    std::printf("PASS: test_vulkend_csf_decode (v10..v14, >64-insn scan, 256-word FAU, 2D SRT, DDK Attr)\n");
+    std::printf("PASS: test_vulkend_csf_decode (v10..v14, >64-insn scan, 256-word FAU, 2D SRT, DDK Attr, clump_ord=8)\n");
     return 0;
 }

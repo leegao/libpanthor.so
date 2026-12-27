@@ -1841,12 +1841,17 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_FROUND: {
-            const uint32_t rm = static_cast<uint32_t>((insn.raw >> 30) & 3u);
-            const spv::GLSLstd450 op = (rm == 0u)   ? spv::GLSLstd450::RoundEven
-                                       : (rm == 1u) ? spv::GLSLstd450::Trunc
+            // Valhall round_integer_m (bits 32:30): 0=none(RTE), 1=round_up(Ceil),
+            // 2=round_down(Floor), 3=round_zero(Trunc), 4=round_na(Round).
+            // Source0 supports widen0 (29:28), neg0 (38), abs0 (39).
+            const SpvId a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            const uint32_t rm = static_cast<uint32_t>((insn.raw >> 30) & 7u);
+            const spv::GLSLstd450 op = (rm == 1u)   ? spv::GLSLstd450::Ceil
                                        : (rm == 2u) ? spv::GLSLstd450::Floor
-                                                    : spv::GLSLstd450::Ceil;
-            const SpvId args[1] = {m.emit_bitcast(tf32, raw_s0)};
+                                       : (rm == 3u) ? spv::GLSLstd450::Trunc
+                                       : (rm == 4u) ? spv::GLSLstd450::Round
+                                                    : spv::GLSLstd450::RoundEven;
+            const SpvId args[1] = {m.emit_bitcast(tf32, a)};
             res = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, op, args));
             break;
         }
@@ -2099,14 +2104,18 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             } else if (special == 2u) {
                 adj_e = m.emit_i_sub(t32, frexp_e, m.const_u32(1u));
             }
+            if (((insn.raw >> 30) & 1u) != 0u) {
+                adj_e = m.emit_i_sub(t32, c0, adj_e);
+            }
             res = m.emit_select(t32, is_special, c0, adj_e);
             break;
         }
         case VH_LOP_FREXPM: {
             const SpvTypeId tb = ctx.t_bool();
             const SpvId c0 = m.const_u32(0u);
-            const SpvId sign = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x80000000u));
-            const SpvId absx = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x7FFFFFFFu));
+            const SpvId x_u = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
+            const SpvId sign = m.emit_bitwise_and(t32, x_u, m.const_u32(0x80000000u));
+            const SpvId absx = m.emit_bitwise_and(t32, x_u, m.const_u32(0x7FFFFFFFu));
             const SpvId is_zero = m.emit_i_equal(tb, absx, c0);
             const SpvId is_nan = m.emit_u_greater_than(tb, absx, m.const_u32(0x7F800000u));
             const SpvId is_inf = m.emit_i_equal(tb, absx, m.const_u32(0x7F800000u));
@@ -2116,7 +2125,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
 
             const SpvTypeId frexp_members[2] = {tf32, t32};
             const SpvTypeId t_frexp = m.type_struct(frexp_members, 0x46525850u);
-            const SpvId fx = m.emit_bitcast(tf32, raw_s0);
+            const SpvId fx = m.emit_bitcast(tf32, x_u);
             const SpvId fr = m.emit_glsl_ext(t_frexp, spv::GLSLstd450::FrexpStruct, std::array<SpvId, 1>{fx});
             const uint32_t idx0[1] = {0u};
             const uint32_t idx1[1] = {1u};
@@ -2138,7 +2147,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             const SpvId sig_no_exp = m.emit_bitwise_and(t32, sig_bits, m.const_u32(0x807FFFFFu));
 
             const uint32_t special = insn.special & 3u;
-            SpvId normal_res = raw_s0;
+            SpvId normal_res = x_u;
             if (special == 0u) {
                 normal_res = sig_bits;
             } else if (special == 1u) {
@@ -2149,14 +2158,14 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
                 normal_res = m.emit_bitwise_or(t32, sig_no_exp, m.const_u32(127u << 23));
             }
 
-            const SpvId qnan_res = m.emit_bitwise_or(t32, raw_s0, m.const_u32(0x00400000u));
+            const SpvId qnan_res = m.emit_bitwise_or(t32, x_u, m.const_u32(0x00400000u));
             const SpvId inf_res = (special == 2u)
                 ? m.emit_bitwise_or(t32, sign, m.const_u32(0x3F800000u))
-                : raw_s0;
+                : x_u;
 
             SpvId r = m.emit_select(t32, is_inf, inf_res, normal_res);
             r = m.emit_select(t32, is_nan, qnan_res, r);
-            res = m.emit_select(t32, is_zero, raw_s0, r);
+            res = m.emit_select(t32, is_zero, x_u, r);
             break;
         }
         case VH_LOP_FPCLASS: {
