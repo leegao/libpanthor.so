@@ -3617,7 +3617,8 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
                 vulkend_page_info_t fpi{};
                 const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
                 std::fprintf(stderr,
-                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=async_slot as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x shader_hash=0x%llx\n",
+                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=async_slot slot=%u tl=%llu as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x shader_hash=0x%llx\n",
+                             slot_idx, static_cast<unsigned long long>(waited_val),
                              fc.as_nr, ff->fault_count, static_cast<unsigned long long>(fva),
                              ff->fault_pc, static_cast<int>(faccess), ff->fault_type,
                              f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u,
@@ -5033,6 +5034,9 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     }
 
     arena_commit_batch(done_val);
+    if (max_inflight_ > 1u && !reclaim_completed_slots_locked(stats)) {
+        ok = false;
+    }
     arena_reclaim_completed(stats);
     for (uint32_t as_nr : pending_bda_as) {
         if (imported_slabs_.empty()) {
@@ -7241,21 +7245,44 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     }
     const size_t min_headroom = std::min<size_t>(32u * 1024u * 1024u, static_cast<size_t>(arena_.capacity) / 4u);
     const size_t required_headroom = std::max(min_headroom, estimated_arena_need);
+    if (!arena_.pending.empty()) {
+        if (max_inflight_ > 1u && !reclaim_completed_slots_locked(stats)) {
+            return false;
+        }
+        arena_reclaim_completed(stats);
+    }
+    bool has_live_arena = false;
+    size_t live_start = 0u;
+    for (const auto &pb : arena_.pending) {
+        if (pb.has_allocs) {
+            has_live_arena = true;
+            live_start = static_cast<size_t>(pb.start_offset);
+            break;
+        }
+    }
+    if (!has_live_arena && arena_.batch_has_allocs) {
+        has_live_arena = true;
+        live_start = static_cast<size_t>(arena_.batch_start_offset);
+    }
     bool arena_low = false;
-    if (arena_.batch_has_allocs) {
+    if (has_live_arena) {
         const size_t cap = static_cast<size_t>(arena_.capacity);
         const size_t head = static_cast<size_t>(arena_.head);
         if (!arena_.wrapped) {
             const size_t tail_free = (cap > head) ? (cap - head) : 0u;
-            arena_low = (tail_free < required_headroom);
+            const bool can_wrap = (required_headroom < live_start);
+            arena_low = (tail_free < required_headroom) && !can_wrap;
         } else {
-            const size_t live_start = static_cast<size_t>(arena_.batch_start_offset);
             const size_t wrap_free = (live_start > head) ? (live_start - head) : 0u;
             arena_low = (wrap_free < required_headroom);
         }
     }
     if ((use_async && batch_.kick_count >= 64u) || arena_low) {
         if (!flush_batch_locked(stats, true, true, nullptr, FlushReason::kArenaFull)) return false;
+        if (arena_low && !arena_.pending.empty()) {
+            if (max_inflight_ > 1u && !wait_all_slots_locked(stats)) return false;
+            arena_reclaim_completed(stats);
+        }
     }
 
     if (!ensure_batch_open_locked()) return false;

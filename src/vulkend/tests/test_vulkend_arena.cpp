@@ -34,7 +34,34 @@ int main() {
     assert(stats.arena_alloc_bytes == 500ULL * 16384ULL);
     assert(stats.arena_reclaimed_batches == 500ULL);
 
+    /* Wrapped-arena live_start test:
+     * 1. Allocate batch A (512 KiB at [0, 512 KiB)), commit at tl=0 (completed).
+     * 2. Allocate batch B (256 KiB at [512 KiB, 768 KiB)), commit at tl=999999 (pinned in-flight).
+     * 3. Reclaim completed -> batch A freed, batch B remains live with live_start=512 KiB.
+     * 4. Allocate batch C (384 KiB): tail_free=256 KiB < 384 KiB, live_start=512 KiB > 384 KiB
+     *    -> must wrap cleanly to offset 0 without overlapping batch B.
+     * 5. Allocate batch D (64 KiB): wrapped head=384 KiB, wrap_free=128 KiB > 64 KiB -> offset 384 KiB.
+     */
+    vulkend::rt::ArenaAllocation alloc_a{}, alloc_b{}, alloc_c{}, alloc_d{};
+    assert(rt.arena_alloc(512u * 1024u, 256u, &alloc_a, &stats));
+    assert(alloc_a.offset == 0u);
+    rt.arena_commit_batch(0u);
+
+    assert(rt.arena_alloc(256u * 1024u, 256u, &alloc_b, &stats));
+    assert(alloc_b.offset == 512u * 1024u);
+    rt.arena_commit_batch(999999u);
+
+    rt.arena_reclaim_completed(&stats);
+    assert(stats.arena_reclaimed_batches == 501ULL);
+
+    assert(rt.arena_alloc(384u * 1024u, 256u, &alloc_c, &stats));
+    assert(alloc_c.offset == 0u);
+
+    assert(rt.arena_alloc(64u * 1024u, 256u, &alloc_d, &stats));
+    assert(alloc_d.offset == 384u * 1024u);
+    assert(alloc_d.offset + alloc_d.size < alloc_b.offset);
+
     rt.destroy();
-    std::printf("PASS: test_vulkend_arena (500 cycles, 0 leaks)\n");
+    std::printf("PASS: test_vulkend_arena (500 cycles + wrapped live_start, 0 leaks)\n");
     return 0;
 }
