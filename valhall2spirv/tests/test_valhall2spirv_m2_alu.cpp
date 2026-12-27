@@ -1546,6 +1546,76 @@ int main() {
         }
         std::printf("[PASS] v181 24-op unmasked stage_a.abs_neg lockstep (F32_TO_S32/U32, LDEXP, FPCLASS, V2F32_TO_V2F16, CUBEFACE2): 0 diffs\n");
     }
+        // v182: Lockstep verification for CSEL.f32 cmpf=0..7 (incl. cmpf=6 ORD),
+        // FRSQ.f32 canonical NaN, FLOGD.f32 UB-safe special inputs, and RSCALE 3-step clamped Ldexp
+        {
+            auto check_exact = [&](const char *label, uint64_t w, const std::vector<std::array<uint32_t, 4>> &cases) {
+                const auto spv = build_batched_alu_shader(w, 11u, static_cast<uint32_t>(cases.size()));
+                std::vector<uint32_t> in;
+                in.reserve(cases.size() * 4u);
+                for (const auto &c : cases) {
+                    in.push_back(c[0]); in.push_back(c[1]); in.push_back(c[2]); in.push_back(c[3]);
+                }
+                const auto got = vk.run_compute(spv, in, static_cast<uint32_t>(cases.size()), 1u);
+                for (size_t i = 0; i < cases.size(); ++i) {
+                    const uint32_t ref = eval_nterp_single(w, 11u, cases[i][0], cases[i][1], cases[i][2], cases[i][3]);
+                    if (got[i] != ref) {
+                        std::fprintf(stderr, "[FAIL] v182 %s case %zu: got=0x%08x ref=0x%08x\n",
+                                     label, i, got[i], ref);
+                        CHECK(got[i] == ref);
+                    }
+                }
+            };
+            // CSEL.f32 across all 8 cmpf modes (specifically fixing cmpf=6 ORD vs OpFOrdNotEqual)
+            for (uint64_t cmpf = 0; cmpf < 8; ++cmpf) {
+                const uint64_t w_csel = (encode_spec("CSEL", "f32", 11u) & ~(7ULL << 32) & ~(0xFFULL << 24)) | (cmpf << 32) | (0ULL << 24);
+                check_exact("CSEL.f32", w_csel, {
+                    {0x11111111u, 0x3f800000u, 0x3f800000u, 0x22222222u}, // 1 == 1
+                    {0x11111111u, 0x3f800000u, 0x40000000u, 0x22222222u}, // 1 < 2
+                    {0x11111111u, 0x40000000u, 0x3f800000u, 0x22222222u}, // 2 > 1
+                    {0x11111111u, 0x7fc00000u, 0x3f800000u, 0x22222222u}, // NaN vs 1
+                    {0x11111111u, 0x3f800000u, 0x7fc00000u, 0x22222222u}, // 1 vs NaN
+                    {0x11111111u, 0x7fc00000u, 0x7fc00000u, 0x22222222u}, // NaN vs NaN
+                    {0x11111111u, 0x00000000u, 0x80000000u, 0x22222222u}, // +0 vs -0
+                });
+            }
+            // FRSQ.f32 canonical +qNaN on negative inputs (-1.0, -Inf) + normal/zero/Inf
+            check_exact("FRSQ.f32", encode_spec("FRSQ", "f32", 11u), {
+                {0u, 0x00000000u, 0u, 0u}, // +0.0 -> +Inf
+                {0u, 0x80000000u, 0u, 0u}, // -0.0 -> -Inf
+                {0u, 0x3f800000u, 0u, 0u}, // 1.0 -> 1.0
+                {0u, 0x40800000u, 0u, 0u}, // 4.0 -> 0.5
+                {0u, 0xbf800000u, 0u, 0u}, // -1.0 -> +qNaN (0x7fc00000)
+                {0u, 0x7f800000u, 0u, 0u}, // +Inf -> +0.0
+                {0u, 0xff800000u, 0u, 0u}, // -Inf -> +qNaN (0x7fc00000)
+                {0u, 0x7fc00000u, 0u, 0u}, // qNaN -> +qNaN
+            });
+            // FLOGD.f32 special inputs (avoiding SPIR-V Log2(x<=0) UB)
+            check_exact("FLOGD.f32", encode_spec("FLOGD", "f32", 11u), {
+                {0u, 0x00000000u, 0u, 0u}, // +0.0 -> +Inf
+                {0u, 0x80000000u, 0u, 0u}, // -0.0 -> +Inf
+                {0u, 0x3f800000u, 0u, 0u}, // 1.0 -> 1/ln(2)
+                {0u, 0xbf800000u, 0u, 0u}, // -1.0 -> qNaN
+                {0u, 0x7fc00000u, 0u, 0u}, // qNaN -> qNaN
+            });
+            // FMA_RSCALE.f32 / FMUL_RSCALE.f32 with extreme scales outside [-126, 128]
+            const uint64_t w_fma_rs = (encode_spec("FMA_RSCALE", "f32", 11u) & ~(0xFFULL << 24)) | (3ULL << 24);
+            check_exact("FMA_RSCALE.f32", w_fma_rs, {
+                {0u, 0x3f800000u, 0x3f800000u, 0u},
+                {0u, 0x3f800000u, 0x3f800000u, 24u},
+                {0u, 0x3f800000u, 0x3f800000u, 0xffffff80u}, // scale=-128
+                {0u, 0x3f800000u, 0x3f800000u, 0xffffff00u}, // scale=-256
+                {0u, 0x3f800000u, 0x3f800000u, 200u},        // scale=+200
+            });
+            const uint64_t w_fmul_rs = (encode_spec("FMUL_RSCALE", "f32", 11u) & ~(0xFFULL << 24)) | (3ULL << 24);
+            check_exact("FMUL_RSCALE.f32", w_fmul_rs, {
+                {0u, 0x3f800000u, 0x3fc00000u, 24u},
+                {0u, 0x3f800000u, 0x3fc00000u, 0xffffff80u},
+                {0u, 0x3f800000u, 0x3fc00000u, 0xffffff00u},
+                {0u, 0x3f800000u, 0x3fc00000u, 200u},
+            });
+            std::printf("[PASS] v182 CSEL cmpf=6 ORD + FRSQ canon NaN + FLOGD UB guards + RSCALE clamped Ldexp lockstep: 0 diffs\n");
+        }
     std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
     return 0;
 }

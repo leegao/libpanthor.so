@@ -7204,14 +7204,57 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         return false;
     }
 
-    /* Flush if batch descriptor budget is nearly full or transient arena headroom is low. */
+    /* Flush if batch descriptor budget is nearly full or transient arena headroom is insufficient
+     * for this compute job's FAU/WLS/TLS/BDA + unaliased SRT SSBO staging allocations. */
     const bool use_async = (cfg_.enable_async_batching && !cfg_.force_sync_per_kick);
+    size_t estimated_arena_need = 1024u * 1024u;
+    estimated_arena_need += static_cast<size_t>(job.fau.word_count) * 4u + sizeof(FaultFeedbackHeader);
+    if (pso.uses_wls || do_lockstep || env_.strict_emu) {
+        estimated_arena_need += std::max<size_t>(job.tsd.wls_size_bytes, 64u);
+    }
+    if (pso.uses_tls || do_lockstep || env_.strict_emu) {
+        estimated_arena_need += std::max<size_t>(job.tsd.tls_size_bytes, 64u);
+    }
+    if (!use_gpu_desc_walk) {
+        size_t ssbo_count = 0u;
+        for (const auto &tbl : job.srt_tables) {
+            for (const auto &buf : tbl.buffers) {
+                if (ssbo_count >= kMaxSrtSsboBindings) break;
+                if (buf.address == 0 || buf.size_bytes == 0) continue;
+                ++ssbo_count;
+                bool already_batched = false;
+                for (const auto &existing : batch_.ssbos) {
+                    if (existing.as_nr == job.as_nr &&
+                        existing.guest_va == buf.address &&
+                        existing.size_bytes == static_cast<size_t>(buf.size_bytes)) {
+                        already_batched = true;
+                        break;
+                    }
+                }
+                if (!already_batched) {
+                    const uint64_t p_lo = buf.address & ~0xFFFULL;
+                    const uint64_t p_hi = (buf.address + static_cast<uint64_t>(buf.size_bytes) + 0xFFFULL) & ~0xFFFULL;
+                    estimated_arena_need += static_cast<size_t>(p_hi - p_lo) + 64u;
+                }
+            }
+        }
+    }
     const size_t min_headroom = std::min<size_t>(32u * 1024u * 1024u, static_cast<size_t>(arena_.capacity) / 4u);
-    const bool arena_low = arena_.batch_has_allocs &&
-                           !arena_.wrapped &&
-                           (static_cast<size_t>(arena_.capacity) <= static_cast<size_t>(arena_.head) ||
-                            static_cast<size_t>(arena_.capacity - arena_.head) < min_headroom);
-    if (use_async && (batch_.kick_count >= 64u || arena_low)) {
+    const size_t required_headroom = std::max(min_headroom, estimated_arena_need);
+    bool arena_low = false;
+    if (arena_.batch_has_allocs) {
+        const size_t cap = static_cast<size_t>(arena_.capacity);
+        const size_t head = static_cast<size_t>(arena_.head);
+        if (!arena_.wrapped) {
+            const size_t tail_free = (cap > head) ? (cap - head) : 0u;
+            arena_low = (tail_free < required_headroom);
+        } else {
+            const size_t live_start = static_cast<size_t>(arena_.batch_start_offset);
+            const size_t wrap_free = (live_start > head) ? (live_start - head) : 0u;
+            arena_low = (wrap_free < required_headroom);
+        }
+    }
+    if ((use_async && batch_.kick_count >= 64u) || arena_low) {
         if (!flush_batch_locked(stats, true, true, nullptr, FlushReason::kArenaFull)) return false;
     }
 
