@@ -37,7 +37,7 @@ void fill_spd_fields(const SpdT &raw, uint64_t spd_va, DecodedShaderProgram *out
 template <typename TsdT>
 void fill_tsd_fields(const TsdT &raw, uint64_t tsd_va, DecodedThreadStorage *out) {
     out->tsd_va = tsd_va;
-    out->tls_size_bytes = raw.tls_size ? (1u << raw.tls_size) : 0u;
+    out->tls_size_bytes = (raw.tls_size > 0u && raw.tls_size < 27u) ? (16u << raw.tls_size) : 0u;
     out->wls_size_bytes = raw.wls_size_scale ? (raw.wls_size_base << raw.wls_size_scale) : 0u;
     out->tls_alloc_va = raw.tls_base_pointer;
     out->wls_alloc_va = raw.wls_base_pointer;

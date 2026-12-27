@@ -1052,7 +1052,9 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             res = sf32_frcp(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             break;
         case NTERP_EOP_FRSQ:
-            res = sf32_frsq(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
+            res = (insn.opcode == NTERP_OP_FRSQ_APPROX_f32)
+                      ? sf32_frsq_approx(prep_f32(raw_s0, insn.swz[0], 39u, 38u))
+                      : sf32_frsq(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             break;
         case NTERP_EOP_FSQRT: {
             uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
@@ -2794,9 +2796,28 @@ def z3_eval_alu32_insn(
         core = _z3_ftz_f32(z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), f1, z3.fpBVToFP(a, z3.Float32()))))
     elif op == "frsq":
         ftz_in = bool(entry["ftz_in"])
-        a = _z3_ftz_f32(_z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in))
-        f1 = z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32())
-        core = _z3_ftz_f32(z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), f1, z3.fpSqrt(z3.RNE(), z3.fpBVToFP(a, z3.Float32())))))
+        if entry["name"] == "FRSQ_APPROX":
+            a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, False)
+            sgn = a & z3.BitVecVal(0x80000000, 32)
+            mag = a & z3.BitVecVal(0x7FFFFFFF, 32)
+            is_zero = (mag == z3.BitVecVal(0, 32))
+            is_inf = (mag == z3.BitVecVal(0x7F800000, 32))
+            is_nan = z3.UGT(mag, z3.BitVecVal(0x7F800000, 32))
+            is_neg = (sgn != z3.BitVecVal(0, 32))
+            exp_u = z3.LShR(mag, z3.BitVecVal(23, 32))
+            # FREXPM.sqrt maps normal/subnormal x into [0.25, 1.0)
+            m_norm = z3.If((exp_u & z3.BitVecVal(1, 32)) != z3.BitVecVal(0, 32),
+                           (mag & z3.BitVecVal(0x007FFFFF, 32)) | z3.BitVecVal(0x3E800000, 32),
+                           (mag & z3.BitVecVal(0x007FFFFF, 32)) | z3.BitVecVal(0x3F000000, 32))
+            f1 = z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32())
+            rsq = z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), f1, z3.fpSqrt(z3.RNE(), z3.fpBVToFP(m_norm, z3.Float32()))))
+            out = z3.If(is_inf, z3.BitVecVal(0, 32), rsq)
+            out = z3.If(is_zero, sgn | z3.BitVecVal(0x7F800000, 32), out)
+            core = z3.If(z3.Or(is_nan, z3.And(is_neg, z3.Not(is_zero))), z3.BitVecVal(0x7FC00000, 32), out)
+        else:
+            a = _z3_ftz_f32(_z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in))
+            f1 = z3.fpBVToFP(z3.BitVecVal(0x3F800000, 32), z3.Float32())
+            core = _z3_ftz_f32(z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), f1, z3.fpSqrt(z3.RNE(), z3.fpBVToFP(a, z3.Float32())))))
     elif op == "fsqrt":
         ftz_in = bool(entry["ftz_in"])
         a = _z3_apply_fp32_mod(raw_s0, swz[0], ((word >> 39) & 1) != 0, ((word >> 38) & 1) != 0, ftz_in)

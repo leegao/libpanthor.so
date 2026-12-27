@@ -511,6 +511,19 @@ uint32_t sf32_frsq(uint32_t x) noexcept {
     return sf32_ftz(f2u(r));
 }
 
+uint32_t sf32_frsq_approx(uint32_t x) noexcept {
+    // Valhall FRSQ_APPROX.f32 computes 1.0 / sqrt(FREXPM.sqrt(x)) (mantissa-only
+    // reciprocal square root paired with FREXPM.sqrt + FREXPE.sqrt + FMUL/FMA_RSCALE).
+    const uint32_t sign = x & 0x80000000u;
+    const uint32_t absx = x & 0x7FFFFFFFu;
+    if (absx > 0x7F800000u) return 0x7FC00000u; // NaN -> qNaN
+    if (absx == 0u) return sign | 0x7F800000u;  // +/-0 -> +/-Inf
+    if (sign != 0u) return 0x7FC00000u;         // negative finite/Inf -> qNaN
+    if (absx == 0x7F800000u) return 0u;         // +Inf -> +0.0
+    const uint32_t m_sqrt = sf32_frexpm(absx, NTERP_FREXP_SQRT);
+    return f2u(static_cast<float>(1.0 / std::sqrt(static_cast<double>(u2f(m_sqrt)))));
+}
+
 uint32_t sf32_fexp(uint32_t x) noexcept {
     if (f32_is_nan(x)) return x | 0x00400000u;
     return f2u(static_cast<float>(std::exp2(static_cast<double>(u2f(x)))));

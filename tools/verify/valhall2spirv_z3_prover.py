@@ -245,7 +245,7 @@ def _prove_sfu_ulp_bounds(
     """
     sfu_families = (
         ("frcp", "FRCP_APPROX", "glsl_rcp_f32"),
-        ("frsq", "FRSQ_APPROX", "glsl_rsq_f32"),
+        ("frsq", "FRSQ", "glsl_rsq_f32"),
         ("fexp", "FEXP", "glsl_exp2_f32"),
         ("flogd", "FLOGD", "glsl_log2_f32"),
         ("fsin_table", "FSINCOS", "glsl_sin_f32"),

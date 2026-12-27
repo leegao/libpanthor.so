@@ -98,6 +98,7 @@ uint32_t sf32_to_u32(uint32_t x, NterpRoundMode rmode = NTERP_ROUND_RTZ) noexcep
 // SFU (FRCP/FRSQ flush subnormals on both input and output)
 uint32_t sf32_frcp(uint32_t x) noexcept;
 uint32_t sf32_frsq(uint32_t x) noexcept;
+uint32_t sf32_frsq_approx(uint32_t x) noexcept;
 uint32_t sf32_fexp(uint32_t x) noexcept;
 uint32_t sf32_fexp_q824(uint32_t q824_bits) noexcept;
 uint32_t sf32_flogd(uint32_t x) noexcept;

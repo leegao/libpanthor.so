@@ -300,11 +300,53 @@ static void test_scoreboard_hazards_and_20seed_reorder_fuzz() {
                 distinct_orders);
 }
 
+static void test_tsd_local_storage_decode_v175() {
+    // Valhall TSD local storage decoding (PanVK & ARM DDK r54p3):
+    // Mode 1 (Packed): VA = ((w3[15:0] << 32) | w2) << 8; stride = 16 << w0[4:0].
+    {
+        const uint32_t tsd_panvk[8] = {0x00000002u, 0x0000001fu, 0xfffb9c20u, 0x1000007fu,
+                                       0x12345678u, 0x0000000au, 0u, 0u};
+        uint64_t tls_base = 0, wls_base = 0;
+        uint32_t tls_stride = 0;
+        nterp::nterp_decode_tsd_local_storage(tsd_panvk, &tls_base, &tls_stride, &wls_base);
+        CHECK(tls_base == 0x7ffffb9c2000ULL);
+        CHECK(tls_stride == 64u);
+        CHECK(wls_base == 0x0000000a12345678ULL);
+    }
+    {
+        const uint32_t tsd_ddk[8] = {0x00000003u, 0x0000001fu, 0xffffe040u, 0x1000000eu,
+                                     0u, 0u, 0u, 0u};
+        uint64_t tls_base = 0;
+        uint32_t tls_stride = 0;
+        nterp::nterp_decode_tsd_local_storage(tsd_ddk, &tls_base, &tls_stride, nullptr);
+        CHECK(tls_base == 0xeffffe04000ULL);
+        CHECK(tls_stride == 128u);
+    }
+    {
+        const uint32_t tsd_flat[8] = {0x00000000u, 0u, 0x10000000u, 0x00000001u, 0u, 0u, 0u, 0u};
+        uint64_t tls_base = 0;
+        uint32_t tls_stride = 99u;
+        nterp::nterp_decode_tsd_local_storage(tsd_flat, &tls_base, &tls_stride, nullptr);
+        CHECK(tls_base == 0x0000000110000000ULL);
+        CHECK(tls_stride == 0u);
+    }
+    {
+        const uint32_t tsd_bad[8] = {0x00000004u, 0u, 0x10000000u, 0x20000001u, 0u, 0u, 0u, 0u};
+        uint64_t tls_base = 1u;
+        uint32_t tls_stride = 0u;
+        nterp::nterp_decode_tsd_local_storage(tsd_bad, &tls_base, &tls_stride, nullptr);
+        CHECK(tls_base == 0ULL);
+        CHECK(tls_stride == 256u);
+    }
+    std::printf("  [OK] v175 TSD Packed/Flat/Invalid base & 16<<tls_size stride verified\n");
+}
+
 int main() {
     test_load_store_widths_sext_sublane_and_cross_page();
     test_ld_st_checked_oob();
     test_atomics_acmpxchg_and_wls_tls();
     test_scoreboard_hazards_and_20seed_reorder_fuzz();
+    test_tsd_local_storage_decode_v175();
     std::printf("[PASS] test_nterp_mem_scoreboard\n");
     return 0;
 }

@@ -2183,6 +2183,58 @@ int main() {
         std::printf("[PASS] v173 Target A: IDVS STORE.i128 imm_off=8 declares both Location 16 and Location 1\n");
     }
 
+    // Checkpoint v175 Bug 3: cross-block LEA_BUF_IMM (IDVS varying/pos) -> branch/merge -> STORE.i128
+    {
+        const uint16_t op_lea_buf_v175 = find_op_by_name("LEA_BUF_IMM");
+        const uint16_t op_branchz_v175 = find_op_by_name("BRANCH");
+        const uint16_t op_store_i128_v175 = find_op_by_name("STORE", "i128");
+        auto encode_lea_buf_v175 = [&](uint32_t dst_reg, uint32_t idx_reg, uint32_t tbl, uint32_t idx) -> uint64_t {
+            uint64_t w = encode_vh_op(op_lea_buf_v175, dst_reg, idx_reg, 0u, 0u, 0u);
+            w = (w & ~(0xFULL << 8)) | (static_cast<uint64_t>(tbl & 0xFu) << 8);
+            w = (w & ~(0xFULL << 12)) | (static_cast<uint64_t>(idx & 0xFu) << 12);
+            return w;
+        };
+        const uint64_t vs_pos_v175[2] = {
+            encode_lea_buf_v175(4u, 59u, 61u, 0u),
+            encode_vh_op(op_store_i128_v175, 0u, 4u, 0u, 0u, 0u),
+        };
+        const uint16_t op_nop_v175 = find_op_by_name("NOP");
+        const uint64_t vs_vary_v175[4] = {
+            encode_lea_buf_v175(6u, 59u, 61u, 0u),
+            encode_vh_op(op_branchz_v175, 0u, 0u, 0u, 1u, 0u), // BRANCH +2 (target PC 3, splits CFG block)
+            encode_vh_op(op_nop_v175, 0u, 0u, 0u, 0u, 0u),
+            encode_vh_op(op_store_i128_v175, 0u, 6u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions vopts{};
+        vopts.gpu_arch = 11u;
+        vopts.stage = v2s::VhShaderStage::Vertex;
+        vopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        vopts.vs_use_bda_attr = true;
+        vopts.idvs_screen_space_pos = false;
+        vopts.validate_spirv = true;
+        vopts.secondary_words = vs_vary_v175;
+        vopts.secondary_word_count = 4u;
+
+        std::vector<uint32_t> spv_v175;
+        v2s::VhCfgDiag diag{};
+        auto st_v175 = v2s::vh_translate_shader_cfg(vs_pos_v175, 2u, vopts, spv_v175, nullptr, &diag);
+        if (st_v175 != v2s::VhCfgStatus::Ok) std::fprintf(stderr, "v175 Bug3 diag: %s\n", diag.message.c_str());
+        CHECK(st_v175 == v2s::VhCfgStatus::Ok);
+
+        bool has_vary_tag_const = false;
+        for (size_t i = 5u; i < spv_v175.size();) {
+            const uint32_t op = spv_v175[i] & 0xFFFFu;
+            const uint32_t wc = spv_v175[i] >> 16;
+            if (wc == 0u || i + wc > spv_v175.size()) break;
+            if (op == 43u /* OpConstant */ && wc == 4u && spv_v175[i + 3u] == 0x10000000u) {
+                has_vary_tag_const = true;
+            }
+            i += wc;
+        }
+        CHECK(has_vary_tag_const);
+        std::printf("[PASS] v175 Bug 3: cross-block LEA_BUF_IMM -> branch -> STORE.i128 preserves IDVS tag\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

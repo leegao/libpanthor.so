@@ -194,5 +194,39 @@ int main() {
             return 1;
         }
     }
+
+    // Checkpoint v175: FRSQ_APPROX.f32 mantissa-only lookup + DDK IEEE-754 sqrt(x) sequence
+    // (Valhall FRSQ_APPROX.f32 computes 1/sqrt(FREXPM.sqrt(x)) where FREXPM.sqrt(x) in [0.25, 1.0),
+    // paired with FREXPM.sqrt + FMUL_RSCALE.left + FMA_RSCALE.n + FREXPE.sqrt in ARM DDK r54p3.)
+    {
+        CHECK(sf32_frsq_approx(f2u(0.0f)) == 0x7F800000u);   // +0 -> +Inf
+        CHECK(sf32_frsq_approx(0x80000000u) == 0xFF800000u); // -0 -> -Inf
+        CHECK(sf32_frsq_approx(f2u(-1.0f)) == 0x7FC00000u);  // negative -> qNaN
+        CHECK(sf32_frsq_approx(0x7F800000u) == 0x00000000u); // +Inf -> +0.0
+        CHECK(sf32_frsq_approx(0x7FC00001u) == 0x7FC00000u); // NaN -> qNaN
+
+        // Mantissa-only invariant: x = 1.0 (e=127 odd -> FREXPM.sqrt=0.25 -> 1/sqrt(0.25)=2.0)
+        // and x = 4.0 (e=129 odd -> FREXPM.sqrt=0.25 -> 1/sqrt(0.25)=2.0)
+        CHECK(std::fabs(u2f(sf32_frsq_approx(f2u(1.0f))) - 2.0f) < 1e-5f);
+        CHECK(std::fabs(u2f(sf32_frsq_approx(f2u(4.0f))) - 2.0f) < 1e-5f);
+        // x = 2.0 (e=128 even -> FREXPM.sqrt=0.5 -> 1/sqrt(0.5)=sqrt(2)=1.4142135)
+        CHECK(std::fabs(u2f(sf32_frsq_approx(f2u(2.0f))) - 1.41421356f) < 1e-5f);
+        // x = 0.25 (e=125 odd -> FREXPM.sqrt=0.25 -> 1/sqrt(0.25)=2.0)
+        CHECK(std::fabs(u2f(sf32_frsq_approx(f2u(0.25f))) - 2.0f) < 1e-5f);
+
+        // Full DDK r54p3 IEEE-754 sqrt(x) sequence:
+        // y0 = FRSQ_APPROX(x); m = FREXPM.sqrt(x); e = FREXPE.sqrt(x);
+        // sqrt(x) = LDEXP(m * y0, e)
+        const float sqrt_cases[] = {0.25f, 1.0f, 2.0f, 4.0f, 9.0f, 100.0f};
+        for (float x : sqrt_cases) {
+            const uint32_t xu = f2u(x);
+            const uint32_t y0 = sf32_frsq_approx(xu);
+            const uint32_t m = sf32_frexpm(xu, NTERP_FREXP_SQRT);
+            const int32_t e = sf32_frexpe(xu, NTERP_FREXP_SQRT);
+            const uint32_t approx_sqrt = sf32_fmul_rscale(m, y0, e);
+            CHECK(std::fabs(u2f(approx_sqrt) - std::sqrt(x)) < 1e-4f);
+        }
+        std::printf("[PASS] v175: sf32_frsq_approx mantissa-only lookup & DDK sqrt sequence verified\n");
+    }
     return 0;
 }

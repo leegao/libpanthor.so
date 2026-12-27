@@ -22,6 +22,8 @@ constexpr uint32_t kSpvMemSemAcquireWorkgroup = 0x0102u;     // Acquire (0x2) | 
 constexpr uint32_t kSpvMemSemAcqRelWorkgroup = 0x0108u;      // AcquireRelease (0x8) | WorkgroupMemory (0x100)
 constexpr uint32_t kVhPtrTagWlsHi = 0x80000000u;             // Bit 63: Workgroup Local Storage (WLS) tagged offset
 constexpr uint32_t kVhPtrTagTlsHi = 0x40000000u;             // Bit 62: Thread Local Storage (TLS) tagged offset
+constexpr uint32_t kVhPtrTagIdvsPosHi = 0x20000000u;         // Bit 61: IDVS position output buffer tagged offset
+constexpr uint32_t kVhPtrTagIdvsVaryHi = 0x10000000u;        // Bit 60: IDVS varying output buffer tagged offset
 constexpr uint32_t kSpvMemSemAcqRelDeviceAll = 0x0148u;      // AcquireRelease | UniformMemory | WorkgroupMemory
 
 uint32_t decode_lea_buf_table(uint64_t raw) noexcept {
@@ -1791,6 +1793,16 @@ bool VhMemLower::lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn) {
             if (dst + 1u < 64u) {
                 ctx.regs().write_gpr32(static_cast<uint8_t>(dst + 1u), mod_.const_u32(kVhPtrTagTlsHi));
             }
+        } else if (orig.space == VhAddrSpace::IdvsPosOut) {
+            ctx.regs().write_gpr32(dst, byte_off);
+            if (dst + 1u < 64u) {
+                ctx.regs().write_gpr32(static_cast<uint8_t>(dst + 1u), mod_.const_u32(kVhPtrTagIdvsPosHi));
+            }
+        } else if (orig.space == VhAddrSpace::IdvsVaryOut) {
+            ctx.regs().write_gpr32(dst, byte_off);
+            if (dst + 1u < 64u) {
+                ctx.regs().write_gpr32(static_cast<uint8_t>(dst + 1u), mod_.const_u32(kVhPtrTagIdvsVaryHi));
+            }
         } else if ((orig.space == VhAddrSpace::GenericBda || orig.space == VhAddrSpace::SrtSsbo) &&
                    bda_table_buf_.valid()) {
             const uint32_t pkt_imm = ((tbl & 0x3Fu) << 24) | (idx & 0xFFFFFFu);
@@ -2391,6 +2403,42 @@ bool VhMemLower::lower_store(VhLowerCtx &ctx, const VhInsn &insn,
         guest_va = mod_.emit_i_add(t_u64_, guest_va, mod_.const_u64(sext_off));
     }
 
+    const bool has_idvs_tag = static_cast<bool>(idvs_output_writer_);
+    SpvLabelId lbl_idvs_done{0u};
+    if (has_idvs_tag) {
+        const SpvId idvs_tag = mod_.emit_bitwise_and(
+            t_u32_,
+            mod_.emit_u_convert(
+                t_u32_, mod_.emit_shift_right_logical(t_u64_, guest_va, mod_.const_u64(60ULL))),
+            mod_.const_u32(3u));
+        const SpvId is_idvs_pos = mod_.emit_i_equal(t_bool_, idvs_tag, mod_.const_u32(2u));
+        const SpvId is_idvs_vary = mod_.emit_i_equal(t_bool_, idvs_tag, mod_.const_u32(1u));
+        const SpvId is_idvs = mod_.emit_logical_or(t_bool_, is_idvs_pos, is_idvs_vary);
+        const SpvLabelId lbl_idvs = mod_.alloc_label_id();
+        const SpvLabelId lbl_non_idvs = mod_.alloc_label_id();
+        lbl_idvs_done = mod_.alloc_label_id();
+        mod_.emit_selection_merge(lbl_idvs_done.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(is_idvs, lbl_idvs.as_id(), lbl_non_idvs.as_id());
+
+        mod_.emit_label_id(lbl_idvs);
+        const uint32_t out_off = (imm_off >= 0) ? static_cast<uint32_t>(imm_off) : 0u;
+        const SpvLabelId lbl_pos = mod_.alloc_label_id();
+        const SpvLabelId lbl_vary = mod_.alloc_label_id();
+        const SpvLabelId lbl_idvs_m = mod_.alloc_label_id();
+        mod_.emit_selection_merge(lbl_idvs_m.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(is_idvs_pos, lbl_pos.as_id(), lbl_vary.as_id());
+        mod_.emit_label_id(lbl_pos);
+        idvs_output_writer_(true, out_off, xfer_bytes, words);
+        mod_.emit_branch(lbl_idvs_m.as_id());
+        mod_.emit_label_id(lbl_vary);
+        idvs_output_writer_(false, out_off, xfer_bytes, words);
+        mod_.emit_branch(lbl_idvs_m.as_id());
+        mod_.emit_label_id(lbl_idvs_m);
+        mod_.emit_branch(lbl_idvs_done.as_id());
+
+        mod_.emit_label_id(lbl_non_idvs);
+    }
+
     const bool has_local_tag = (scan_.uses_wls && wls_wg_arr_.valid()) || (scan_.uses_tls && tls_priv_arr_.valid());
     SpvLabelId lbl_store_done{0u};
     if (has_local_tag) {
@@ -2517,6 +2565,10 @@ bool VhMemLower::lower_store(VhLowerCtx &ctx, const VhInsn &insn,
     if (has_local_tag) {
         mod_.emit_branch(lbl_store_done.as_id());
         mod_.emit_label_id(lbl_store_done);
+    }
+    if (has_idvs_tag) {
+        mod_.emit_branch(lbl_idvs_done.as_id());
+        mod_.emit_label_id(lbl_idvs_done);
     }
     return true;
 }

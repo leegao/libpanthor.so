@@ -1370,7 +1370,9 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             res = sf32_frcp(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             break;
         case NTERP_EOP_FRSQ:
-            res = sf32_frsq(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
+            res = (insn.opcode == NTERP_OP_FRSQ_APPROX_f32)
+                      ? sf32_frsq_approx(prep_f32(raw_s0, insn.swz[0], 39u, 38u))
+                      : sf32_frsq(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             break;
         case NTERP_EOP_FSQRT: {
             uint32_t a = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
