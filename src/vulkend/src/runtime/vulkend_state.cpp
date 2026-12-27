@@ -235,7 +235,7 @@ static size_t surface_guest_byte_size(vulkend_block_format_t bf,
         vulkend_afbc_desc_t d = *afbc;
         if (d.width == 0) d.width = width;
         if (d.height == 0) d.height = height;
-        if (d.bpp == 0) d.bpp = bpp;
+        if (bpp != 0u) d.bpp = bpp;
         if (bf == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
         size_t hdr = 0, body = 0, total = 0;
         if (vulkend_afbc_calc_layout(&d, &hdr, &body, &total) == VULKEND_FAULT_NONE) {
@@ -355,7 +355,7 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
         vulkend_afbc_desc_t d = *afbc;
         if (d.width == 0) d.width = width;
         if (d.height == 0) d.height = height;
-        if (d.bpp == 0) d.bpp = bpp;
+        if (bpp != 0u) d.bpp = bpp;
         if (bf == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
         size_t hdr = 0, body = 0, total = 0;
         if (vulkend_afbc_calc_layout(&d, &hdr, &body, &total) != VULKEND_FAULT_NONE || total == 0) {
@@ -477,7 +477,7 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
         vulkend_afbc_desc_t d = *afbc;
         if (d.width == 0) d.width = width;
         if (d.height == 0) d.height = height;
-        if (d.bpp == 0) d.bpp = bpp;
+        if (bpp != 0u) d.bpp = bpp;
         if (bf == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
         size_t hdr = 0, body = 0, total = 0;
         vulkend_fault_kind_t fk = vulkend_afbc_calc_layout(&d, &hdr, &body, &total);
@@ -2850,7 +2850,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 return prov.ops.execute_graphics_direct(prov.ctx, mem_, pass) == 0;
             }
         }
-        return false;
+        return fail_early("exec_gfx_L2853");
     }
     bool has_input_attachments = false;
     if (!pass->clear_only) {
@@ -2893,7 +2893,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (static_cast<size_t>(arena_.capacity) <= static_cast<size_t>(arena_.head) ||
             static_cast<size_t>(arena_.capacity - arena_.head) < min_headroom) {
             if (!flush_batch_locked(stats, true, true, nullptr, FlushReason::kArenaFull)) {
-                return false;
+                return fail_early("exec_gfx_L2896");
             }
         }
     }
@@ -3009,7 +3009,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (!vulkend_mem_read(mem_, pass->as_nr, rt.guest_va,
                                   lockstep_rt_initial[i].data(), nbytes,
                                   VULKEND_ACCESS_READ).ok) {
-                return false;
+                return fail_early("exec_gfx_L3012");
             }
         }
     }
@@ -3077,7 +3077,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                 nullptr, &dt)) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L3080");
         }
         dummy_tex_image_ = dt.image;
         dummy_tex_mem_ = dt.mem;
@@ -3094,7 +3094,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         dummy_sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (vk_.create_sampler(device_, &dummy_sci, nullptr, &dummy_sampler_) != VK_SUCCESS) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L3097");
         }
     }
 
@@ -3216,7 +3216,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                 nullptr, &rt_images[i])) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L3219");
         }
         if (is_msaa) {
             if (!create_owned_image(*this, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D,
@@ -3227,7 +3227,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                         VK_IMAGE_USAGE_SAMPLED_BIT,
                                     nullptr, &msaa_rt_images[i])) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L3230");
             }
         }
     }
@@ -3307,7 +3307,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                 nullptr, &ds_image)) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L3310");
         }
         if (ds_needs_msaa_resolve) {
             if (!create_owned_image(*this, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D,
@@ -3317,7 +3317,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                     nullptr, &ds_resolve_image)) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L3320");
             }
         }
     }
@@ -3369,7 +3369,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         const bool wait_gpu = flush_surfaces;
         if (!flush_batch_locked(stats, flush_surfaces, wait_gpu)) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L3372");
         }
     }
     if (want_occ) {
@@ -3378,7 +3378,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         qci.queryCount = 1;
         if (vk_.create_query_pool(device_, &qci, nullptr, &occ_pool) != VK_SUCCESS) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L3381");
         }
     }
     if (want_ts) {
@@ -3387,7 +3387,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         qci.queryCount = 2;
         if (vk_.create_query_pool(device_, &qci, nullptr, &ts_pool) != VK_SUCCESS) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L3390");
         }
     }
 
@@ -3434,7 +3434,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             const vulkend_texture_desc_t &td = pass->textures[i];
             if (td.slot >= VULKEND_MAX_GFX_TEXTURES || td.width == 0 || td.height == 0) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L3437");
             }
             vulkend_format_info_t tfmt{};
             vulkend_fault_kind_t fk = vulkend_lookup_mali_format(td.mali_format, td.srgb, &tfmt);
@@ -3444,7 +3444,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                           td.guest_va, 0, 0,
                                           "unmapped Mali texture format");
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L3447");
             }
 
             uint32_t depth = td.depth ? td.depth : 1u;
@@ -3467,7 +3467,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                       uint32_t sw, uint32_t sh, uint32_t rstride,
                                       std::vector<uint8_t> *out_bytes) -> bool {
                 if (has_pending_uma_writes_locked() && !ensure_uma_writes_visible_to_cpu_locked(stats)) {
-                    return false;
+                    return fail_early("exec_gfx_L3470");
                 }
                 const uint32_t gw = (sw + tex_bw - 1u) / tex_bw;
                 const uint32_t gh = (sh + tex_bh - 1u) / tex_bh;
@@ -3480,7 +3480,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 if (!read_guest_surface_to_linear(mem_, pass->as_nr, va, bf, afbc,
                                                   gw, gh, tfmt.bytes_per_block,
                                                   rstride, &raw_blocks, fault_cb, fault_user)) {
-                    return false;
+                    return fail_early("exec_gfx_L3483");
                 }
                 out_bytes->assign(static_cast<size_t>(sw) * sh * 4u, 0u);
                 const bool has_a = (tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK ||
@@ -3598,12 +3598,12 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     !flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true,
                                         nullptr, FlushReason::kSyncWait)) {
                     cleanup();
-                    return false;
+                    return fail_early("exec_gfx_L3601");
                 }
                 if (has_pending_uma_writes_overlapping_locked(pass->as_nr, td.guest_va, slice_raw_bytes) &&
                     !ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, td.guest_va, slice_raw_bytes, stats)) {
                     cleanup();
-                    return false;
+                    return fail_early("exec_gfx_L3606");
                 }
                 if (is_simple_2d_tex) {
                     if (slice_raw_bytes > 0u && slice_raw_bytes <= budget_bytes) {
@@ -3874,7 +3874,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                                   &td.swizzle, &tex_images[i])) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L3877");
             }
 
             const uint32_t total_slices = layers * depth;
@@ -3939,7 +3939,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         if (!vulkend_mem_read(mem_, pass->as_nr, pva, plane, 32u,
                                               VULKEND_ACCESS_READ).ok) {
                             cleanup();
-                            return false;
+                            return fail_early("exec_gfx_L3942");
                         }
                         const uint32_t ptype = (plane[0] >> 4) & 0xFu;
                         const uint64_t pptr = (static_cast<uint64_t>(plane[3] & 0xFFFFu) << 32) |
@@ -3971,7 +3971,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                             if (!read_tex_slice(pptr + static_cast<uint64_t>(z) * zstep,
                                                 pbf, &pafbc, mw, mh, pstride, &slice_buf)) {
                                 cleanup();
-                                return false;
+                                return fail_early("exec_gfx_L3974");
                             }
                             linear_tex.insert(linear_tex.end(), slice_buf.begin(), slice_buf.end());
                         }
@@ -3984,7 +3984,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 if (!read_tex_slice(td.guest_va, td.block_format, &td.afbc_desc,
                                     td.width, td.height, eff_row_stride, &linear_tex)) {
                     cleanup();
-                    return false;
+                    return fail_early("exec_gfx_L3987");
                 }
             } else {
                 const uint32_t eff_row_stride =
@@ -4000,7 +4000,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                         td.block_format, &td.afbc_desc,
                                         td.width, td.height, eff_row_stride, &slice_buf)) {
                         cleanup();
-                        return false;
+                        return fail_early("exec_gfx_L4003");
                     }
                     linear_tex.insert(linear_tex.end(), slice_buf.begin(), slice_buf.end());
                 }
@@ -4031,7 +4031,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                              (unsigned long long)arena_.batch_start_offset, (int)arena_.batch_has_allocs,
                              (int)arena_.wrapped);
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L4034");
             }
             if (!use_gpu_afbc_dec) {
                 std::memcpy(stg.cpu_ptr, linear_tex.data(), linear_tex.size());
@@ -4110,13 +4110,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (sd.slot >= VULKEND_MAX_GFX_SAMPLERS) {
                 std::fprintf(stderr, "[vulkend_gfx] FAIL sampler slot=%u\n", sd.slot);
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L4113");
             }
             VkSampler samp = get_or_create_sampler_locked(sd);
             if (samp == VK_NULL_HANDLE) {
                 std::fprintf(stderr, "[vulkend_gfx] FAIL create_sampler slot=%u\n", sd.slot);
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L4119");
             }
             bound_samplers[sd.slot] = samp;
             if (pass->sampler_count == 1u) {
@@ -4365,7 +4365,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
             if (has_pending_uma_writes_locked() && !ensure_uma_writes_visible_to_cpu_locked(stats)) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L4368");
             }
             static thread_local std::vector<uint8_t> linear_rt;
             if (!read_guest_surface_to_linear(mem_, pass->as_nr, rt.guest_va,
@@ -4375,7 +4375,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                               rt.row_stride, &linear_rt,
                                               fault_cb, fault_user)) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L4378");
             }
             const uint64_t ghash = fnv1a_bytes_64(linear_rt.data(), linear_rt.size());
             auto update_rt_raw_hash = [&]() {
@@ -4416,7 +4416,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             ArenaAllocation stg{};
             if (!arena_alloc(linear_rt.size(), 64u, &stg, stats)) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L4419");
             }
             std::memcpy(stg.cpu_ptr, linear_rt.data(), linear_rt.size());
             if (resident_rts[i]) {
@@ -4521,7 +4521,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     if (non_afbc_ds && ds_raw_bytes > 0u && expected_ds_raw_hash != 0u) {
                         if (has_pending_uma_writes_locked() && !ensure_uma_writes_visible_to_cpu_locked(stats)) {
                             cleanup();
-                            return false;
+                            return fail_early("exec_gfx_L4524");
                         }
                         bool zc_ok = false;
                         const uint64_t zc_hash = fast_hash64_guest(mem_, pass->as_nr, pass->ds.guest_va, ds_raw_bytes, &zc_ok);
@@ -4551,7 +4551,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             } else {
             if (has_pending_uma_writes_locked() && !ensure_uma_writes_visible_to_cpu_locked(stats)) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L4554");
             }
             static thread_local std::vector<uint8_t> linear_ds;
             if (read_guest_surface_to_linear(mem_, pass->as_nr, pass->ds.guest_va,
@@ -5083,7 +5083,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     } else {
         if (!arena_alloc(vs_fau_bytes, 64u, &vs_fau_alloc, stats)) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L5086");
         }
         auto *vs_words = static_cast<uint32_t *>(vs_fau_alloc.cpu_ptr);
         if (copied_vs > 0u) {
@@ -5125,7 +5125,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     } else {
         if (!arena_alloc(VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t), 64u, &fs_fau_alloc, stats)) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L5128");
         }
         auto *fs_words = static_cast<uint32_t *>(fs_fau_alloc.cpu_ptr);
         if (copied_fs > 0u) {
@@ -5143,7 +5143,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
     if (!arena_alloc(kFaultFeedbackHeaderBytes, 64u, &fault_fb_alloc, stats)) {
         cleanup();
-        return false;
+        return fail_early("exec_gfx_L5146");
     }
     std::memset(fault_fb_alloc.cpu_ptr, 0, kFaultFeedbackHeaderBytes);
 
@@ -5161,7 +5161,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
         if (!arena_alloc(vb.size_bytes, 64u, &vb_allocs[i], stats)) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L5164");
         }
         if (vb.host_data) {
             std::memcpy(vb_allocs[i].cpu_ptr, vb.host_data, vb.size_bytes);
@@ -5174,7 +5174,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                                        VULKEND_ACCESS_READ);
             if (!st.ok) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L5177");
             }
         }
     }
@@ -5189,11 +5189,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (!vulkend_mem_read(mem_, pass->as_nr, pass->index_buffer_va,
                                   raw_u8.data(), raw_u8.size(), VULKEND_ACCESS_READ).ok) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L5192");
             }
             if (!arena_alloc(raw_u8.size() * sizeof(uint16_t), 64u, &ib_alloc, stats)) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L5196");
             }
             auto *dst = static_cast<uint16_t *>(ib_alloc.cpu_ptr);
             for (size_t i = 0; i < raw_u8.size(); ++i) {
@@ -5211,13 +5211,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                                    &ib_alloc.buffer, &ib_alloc.offset, stats)) {
                 if (!arena_alloc(pass->index_buffer_bytes, 64u, &ib_alloc, stats)) {
                     cleanup();
-                    return false;
+                    return fail_early("exec_gfx_L5214");
                 }
                 if (!vulkend_mem_read(mem_, pass->as_nr, pass->index_buffer_va,
                                       ib_alloc.cpu_ptr, pass->index_buffer_bytes,
                                       VULKEND_ACCESS_READ).ok) {
                     cleanup();
-                    return false;
+                    return fail_early("exec_gfx_L5220");
                 }
             } else {
                 ib_alloc.size = pass->index_buffer_bytes;
@@ -5232,7 +5232,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (!vulkend_mem_read(mem_, pass->as_nr, pass->conditional_buffer_va,
                               &cond_pred, sizeof(cond_pred), VULKEND_ACCESS_READ).ok) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L5235");
         }
         cond_skip_draw = ((cond_pred == 0u) != pass->conditional_inverted);
     }
@@ -5247,20 +5247,20 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (!vulkend_mem_read(mem_, pass->as_nr, pass->indirect_count_va,
                                   &raw_cnt, sizeof(raw_cnt), VULKEND_ACCESS_READ).ok) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L5250");
             }
             if (raw_cnt < effective_ind_count) effective_ind_count = raw_cnt;
         }
         if (pass->indirect_buffer_va == 0 || (pass->indirect_draw_count == 0 && pass->indirect_count_va == 0)) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L5256");
         }
         uint32_t min_stride = pass->indexed ? static_cast<uint32_t>(sizeof(VkDrawIndexedIndirectCommand))
                                             : static_cast<uint32_t>(sizeof(VkDrawIndirectCommand));
         ind_stride = pass->indirect_stride ? pass->indirect_stride : min_stride;
         if (ind_stride < min_stride) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L5263");
         }
         size_t ind_bytes = static_cast<size_t>(effective_ind_count) * ind_stride;
         if (ind_bytes > 0) {
@@ -5285,12 +5285,12 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (!ind_uma_bound) {
                 if (!arena_alloc(ind_bytes, 64u, &ind_alloc, stats)) {
                     cleanup();
-                    return false;
+                    return fail_early("exec_gfx_L5288");
                 }
                 if (!vulkend_mem_read(mem_, pass->as_nr, pass->indirect_buffer_va,
                                       ind_alloc.cpu_ptr, ind_bytes, VULKEND_ACCESS_READ).ok) {
                     cleanup();
-                    return false;
+                    return fail_early("exec_gfx_L5293");
                 }
             }
         }
@@ -5487,7 +5487,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             pass->ds.depth_load_op, pass->ds.depth_store_op, has_input_attachments);
         if (legacy_rp == VK_NULL_HANDLE) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L5490");
         }
     }
 
@@ -5759,7 +5759,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                      (unsigned long long)pass->vs_code_hash, (unsigned long long)pass->fs_code_hash,
                      illegal_enc ? 1 : 0);
         cleanup();
-        return false;
+        return fail_early("exec_gfx_L5762");
     }
     const auto t_gfx_pso1 = prof_fine ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
@@ -6075,7 +6075,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                  td.fmt22, td.is_afbc ? 1 : 0, td.is_u_interleaved ? 1 : 0);
                     if (vulkend_strict_emu_enabled()) {
                         cleanup();
-                        return false;
+                        return fail_early("exec_gfx_L6078");
                     }
                     continue;
                 }
@@ -6343,7 +6343,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (!uses_bda_tex_or_attr) {
             if (!arena_alloc(64u, 64u, &gfx_bda_radix, stats)) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L6346");
             }
             std::memset(gfx_bda_radix.cpu_ptr, 0, gfx_bda_radix.size);
         } else {
@@ -6371,7 +6371,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 if (!used_persistent_compact &&
                     !arena_alloc(kCompactTexSampBytes, 64u, &gfx_bda_radix, stats)) {
                     cleanup();
-                    return false;
+                    return fail_early("exec_gfx_L6374");
                 }
                 auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr);
                 std::memset(bda_slots, 0, kCompactTexSampBytes);
@@ -6440,7 +6440,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     if (!reused_gfx_bda) {
         if (!arena_alloc(kGfxBdaTableBytes, 64u, &gfx_bda_radix, stats)) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L6443");
         }
         auto *bda_slots = static_cast<vulkend_bda_hash_slot_t *>(gfx_bda_radix.cpu_ptr);
         uint32_t gfx_bda_overflow = 0u;
@@ -6456,7 +6456,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             std::fprintf(stderr, "[vulkend_gfx] FAIL bda_overflow vs=0x%llx fs=0x%llx\n",
                          (unsigned long long)pass->vs_code_hash, (unsigned long long)pass->fs_code_hash);
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L6459");
         }
         fill_srt_directory(bda_slots + VULKEND_SRT_DIR_OFFSET, effective_fs_srt);
         fill_srt_directory(bda_slots + VULKEND_VS_SRT_DIR_OFFSET, effective_vs_srt_ref);
@@ -6607,7 +6607,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     if (can_batch_gfx) {
         if (!ensure_batch_open_locked()) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L6610");
         }
         if (batch_had_lazy_sync_) {
             prof_totals_.coalesced_submits++;
@@ -6704,7 +6704,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         ds_ai.pSetLayouts = need_layouts;
         if (vk_.alloc_desc_sets(device_, &ds_ai, tmp_sets) != VK_SUCCESS) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L6707");
         }
         if (stats) stats->desc_set_allocs += need_cnt;
         prof_totals_.desc_set_allocs += need_cnt;
@@ -6777,7 +6777,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             size_t bytes = static_cast<size_t>(pass->width) * pass->height * rt_fmts[i].bytes_per_block * plane_cnt;
             if (!arena_alloc(bytes, 64u, &rt_readback[i], stats)) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L6780");
             }
         }
     }
@@ -6790,14 +6790,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         cb_ai.commandBufferCount = 1;
         if (vk_.alloc_cmd_bufs(device_, &cb_ai, &cmd) != VK_SUCCESS) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L6793");
         }
 
         VkCommandBufferBeginInfo cb_bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         cb_bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (vk_.begin_cmd_buf(cmd, &cb_bi) != VK_SUCCESS) {
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L6800");
         }
     }
 
@@ -7300,7 +7300,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             fb_ci.layers = 1;
             if (vk_.create_framebuffer(device_, &fb_ci, nullptr, &legacy_fb) != VK_SUCCESS) {
                 cleanup();
-                return false;
+                return fail_early("exec_gfx_L7303");
             }
             legacy_fb_handle = legacy_fb;
             VkRenderPassBeginInfo rp_bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -7732,7 +7732,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 VkPipeline ext_pipe = get_or_create_msaa_extract_pipeline(vk_rt_fmts[i], fmt_kind);
                 if (ext_pipe == VK_NULL_HANDLE) {
                     cleanup();
-                    return false;
+                    return fail_early("exec_gfx_L7735");
                 }
                 VkDescriptorSet ext_set = VK_NULL_HANDLE;
                 VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -7741,7 +7741,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 ds_ai.pSetLayouts = &msaa_ext_set_layout_;
                 if (vk_.alloc_desc_sets(device_, &ds_ai, &ext_set) != VK_SUCCESS) {
                     cleanup();
-                    return false;
+                    return fail_early("exec_gfx_L7744");
                 }
                 msaa_ext_sets.push_back(ext_set);
                 VkDescriptorImageInfo dii{};
@@ -8070,7 +8070,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         std::fprintf(stderr, "[vulkend_gfx] FAIL end_cmd_buf vs=0x%llx fs=0x%llx\n",
                      (unsigned long long)pass->vs_code_hash, (unsigned long long)pass->fs_code_hash);
         cleanup();
-        return false;
+        return fail_early("exec_gfx_L8073");
     }
 
     const bool prof_gfx = (env_.profile_level > 0);
@@ -8088,7 +8088,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         std::fprintf(stderr, "[vulkend_gfx] FAIL submit_and_wait vs=0x%llx fs=0x%llx\n",
                      (unsigned long long)pass->vs_code_hash, (unsigned long long)pass->fs_code_hash);
         cleanup();
-        return false;
+        return fail_early("exec_gfx_L8091");
     }
 
     const auto *fb = static_cast<const uint32_t *>(fault_fb_alloc.cpu_ptr);
@@ -8125,7 +8125,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             vulkend::gpu::raise_fault(mem_, fault_cb, fault_user, fkind, facc,
                                       pass->as_nr, 3, gfx_fault_va, 0, 0, fmsg);
             cleanup();
-            return false;
+            return fail_early("exec_gfx_L8128");
         }
     }
     if (dump_enabled) { const char *dump_dir = env_.dump_passes_dir.c_str();
@@ -8360,11 +8360,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (!vulkend_mem_read(mem_, pass->as_nr, pass->rts[i].guest_va,
                                   vk_rt_out[i].data(), lockstep_rt_bytes[i],
                                   VULKEND_ACCESS_READ).ok) {
-                return false;
+                return fail_early("exec_gfx_L8363");
             }
             if (!vulkend_mem_write(mem_, pass->as_nr, pass->rts[i].guest_va,
                                    lockstep_rt_initial[i].data(), lockstep_rt_bytes[i]).ok) {
-                return false;
+                return fail_early("exec_gfx_L8367");
             }
         }
 
@@ -8372,7 +8372,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         for (const auto &prov : shader_cache_.providers()) {
             if (prov.ops.execute_graphics_direct) {
                 if (prov.ops.execute_graphics_direct(prov.ctx, mem_, pass) != 0) {
-                    return false;
+                    return fail_early("exec_gfx_L8375");
                 }
                 ran_ref = true;
                 break;
@@ -8388,7 +8388,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (!vulkend_mem_read(mem_, pass->as_nr, pass->rts[i].guest_va,
                                   ref_out.data(), lockstep_rt_bytes[i],
                                   VULKEND_ACCESS_READ).ok) {
-                return false;
+                return fail_early("exec_gfx_L8391");
             }
             for (size_t off = 0; off < ref_out.size(); ++off) {
                 if (ref_out[off] != vk_rt_out[i][off]) {
@@ -8403,7 +8403,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
         if (!all_match) {
             if (stats) stats->lockstep_diffs++;
-            return false;
+            return fail_early("exec_gfx_L8406");
         }
     }
     return wb_ok;
@@ -8698,10 +8698,11 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             const bool allow_batch = (pass_count > 1u) ||
                                      (cfg_.enable_async_batching && !cfg_.force_sync_per_kick);
             if (!exec_graphics_locked(&passes[idx], allow_batch, stats, fault_cb, fault_user)) {
-                std::fprintf(stderr, "[vulkend_gfx_batch] FAIL idx=%u/%u vs=0x%llx fs=0x%llx\n",
+                std::fprintf(stderr, "[vulkend_gfx_batch] FAIL idx=%u/%u vs=0x%llx fs=0x%llx why=%s\n",
                              idx, pass_count,
                              (unsigned long long)passes[idx].vs_code_hash,
-                             (unsigned long long)passes[idx].fs_code_hash);
+                             (unsigned long long)passes[idx].fs_code_hash,
+                             last_gfx_reject_reason_ ? last_gfx_reject_reason_ : "unknown");
                 return false;
             }
             idx = run_end;

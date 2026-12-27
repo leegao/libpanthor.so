@@ -1044,7 +1044,12 @@ void kbase_ko_lifted_csf_foreach_bound_queue(void *lctx_opaque,
 	struct kbase_ko_lifted_ctx *lctx = (struct kbase_ko_lifted_ctx *)lctx_opaque;
 	if (!lctx || !fn)
 		return;
-	for (uint32_t i = 0; i < KBASE_KO_LIFTED_MAX_QUEUES; i++) {
+	static uint32_t rr_cursor = 0;
+	const uint32_t start =
+		__atomic_fetch_add(&rr_cursor, 1u, __ATOMIC_RELAXED) %
+		KBASE_KO_LIFTED_MAX_QUEUES;
+	for (uint32_t step = 0; step < KBASE_KO_LIFTED_MAX_QUEUES; step++) {
+		const uint32_t i = (start + step) % KBASE_KO_LIFTED_MAX_QUEUES;
 		struct kbase_ko_queue_sidecar *sc = &lctx->queues[i];
 		if (!sc->active)
 			continue;

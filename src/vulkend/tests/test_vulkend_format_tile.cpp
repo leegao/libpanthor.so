@@ -441,10 +441,56 @@ static void test_etc2_and_ycbcr_decoders() {
     std::printf("  [OK] ETC2 RGB8/RGBA8+EAC & YCbCr (NV12/I420 BT.601/BT.709) decoders verified\n");
 }
 
+
+static void test_afbc_bpp8_solid_and_zero_hdr() {
+    for (int tiled = 0; tiled <= 1; ++tiled) {
+        vulkend_afbc_desc_t cfg{};
+        cfg.width = 32;
+        cfg.height = 16;
+        cfg.bpp = 8;
+        cfg.sb_size = VULKEND_AFBC_SB_16X16;
+        cfg.ytr = false;
+        cfg.split_block = false;
+        cfg.tiled_headers = (tiled != 0);
+
+        size_t hdr_b = 0, body_off = 0, total_b = 0;
+        CHECK(vulkend_afbc_calc_layout(&cfg, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE);
+
+        const uint8_t px8[8] = {0x00, 0x3C, 0x00, 0x38, 0x00, 0x34, 0x00, 0x3C};
+        std::vector<uint8_t> src(32u * 16u * 8u, 0);
+        for (size_t i = 0; i < 32u * 16u; ++i) {
+            std::memcpy(src.data() + i * 8u, px8, 8u);
+        }
+        std::vector<uint8_t> enc(total_b, 0);
+        CHECK(vulkend_afbc_encode(&cfg, src.data(), 32u * 8u, enc.data(), enc.size()) == VULKEND_FAULT_NONE);
+
+        // Verify solid sentinel (0xFFFFFFFF) was emitted for bpp=8
+        uint32_t magic = 0;
+        std::memcpy(&magic, enc.data(), 4u);
+        CHECK(magic == 0xFFFFFFFFu);
+
+        std::vector<uint8_t> dec(src.size(), 0);
+        CHECK(vulkend_afbc_decode(&cfg, enc.data(), enc.size(), dec.data(), 32u * 8u) == VULKEND_FAULT_NONE);
+        CHECK(dec == src);
+
+        // Also verify AFBC v1.2+ zeroed solid header (payload_off==0, hdr[4..7]==0, color in hdr[8..15])
+        std::vector<uint8_t> zero_hdr(total_b, 0);
+        for (uint32_t sbx = 0; sbx < 2u; ++sbx) {
+            uint32_t hidx = vulkend_afbc_header_index(sbx, 0u, 2u, cfg.tiled_headers);
+            std::memcpy(zero_hdr.data() + static_cast<size_t>(hidx) * 16u + 8u, px8, 8u);
+        }
+        std::fill(dec.begin(), dec.end(), 0xAA);
+        CHECK(vulkend_afbc_decode(&cfg, zero_hdr.data(), zero_hdr.size(), dec.data(), 32u * 8u) == VULKEND_FAULT_NONE);
+        CHECK(dec == src);
+    }
+    std::printf("  [OK] AFBC bpp=8 (RGBA16F) solid-color & zeroed-header round-trip verified\n");
+}
+
 int main() {
     test_mali_format_table();
     test_morton_all_bpps_and_non_pot();
     test_afbc_and_afrc();
+    test_afbc_bpp8_solid_and_zero_hdr();
     test_etc2_and_ycbcr_decoders();
     test_lavapipe_image_roundtrip();
     test_ddk_vkcube_rt_capture();

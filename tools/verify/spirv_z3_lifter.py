@@ -609,6 +609,12 @@ class SpirvZ3Lifter:
                 return _z3_sfu_uf("glsl_sin_f32", 1)(args[0])
             if op_name == "Cos":
                 return _z3_sfu_uf("glsl_cos_f32", 1)(args[0])
+            if op_name == "UnpackHalf2x16":
+                src_bv = _as_bv32(args[0])
+                lo16 = z3.fpBVToFP(z3.Extract(15, 0, src_bv), z3.Float16())
+                hi16 = z3.fpBVToFP(z3.Extract(31, 16, src_bv), z3.Float16())
+                return (z3.fpToFP(z3.RNE(), lo16, z3.Float32()),
+                        z3.fpToFP(z3.RNE(), hi16, z3.Float32()))
             raise NotImplementedError(f"Unsupported GLSL.std.450 op: {op_name}")
 
         def _eval_glsl(op_name: str, res_ty: SpirvType, args: list[Any]) -> Any:

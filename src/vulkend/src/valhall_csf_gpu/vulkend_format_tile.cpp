@@ -658,7 +658,7 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
             uint32_t base_y = sby * sb_h;
             std::memcpy(first_px, linear_src + static_cast<size_t>(base_y) * linear_row_stride +
                         static_cast<size_t>(base_x) * desc->bpp, desc->bpp);
-            bool solid = (desc->bpp <= 4u);
+            bool solid = (desc->bpp <= 8u);
             for (uint32_t ly = 0; ly < sb_h && solid; ++ly) {
                 uint32_t py = std::min(base_y + ly, desc->height - 1u);
                 const uint8_t *row = linear_src + static_cast<size_t>(py) * linear_row_stride;
@@ -672,11 +672,13 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
             }
 
             if (solid) {
-                uint8_t enc_px[4] = {first_px[0], first_px[1], first_px[2], first_px[3]};
+                uint8_t enc_px[8] = {};
+                const uint32_t copy_n = std::min<uint32_t>(desc->bpp, 8u);
+                std::memcpy(enc_px, first_px, copy_n);
                 if (desc->ytr) ytr_forward(enc_px, desc->bpp);
                 uint32_t solid_magic = 0xFFFFFFFFu;
                 std::memcpy(hdr + 0, &solid_magic, 4);
-                std::memcpy(hdr + 8, enc_px, 4);
+                std::memcpy(hdr + 8, enc_px, 8);
                 continue;
             }
 
@@ -839,12 +841,17 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
             uint32_t base_x = sbx * sb_w;
             uint32_t base_y = sby * sb_h;
 
-            // Solid-color superblock: AFBC v1.2+ spec (payload_off==0, hdr[4..7]==0, color in hdr[8..11])
-            // or legacy solid sentinel (payload_off==0xFFFFFFFFu, color in hdr[8..11]).
+            // Solid-color superblock: AFBC v1.2+ spec (payload_off==0, hdr[4..7]==0, color in hdr[8..15])
+            // or legacy solid sentinel (payload_off==0xFFFFFFFFu, color in hdr[8..15]).
+            // Supports up to 8 bpp solid colors (e.g. RGBA16F) and zeroed 16 bpp headers.
             bool hdr_4_7_zero = (hdr[4] == 0u && hdr[5] == 0u && hdr[6] == 0u && hdr[7] == 0u);
-            if (desc->bpp <= 4u && (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero))) {
-                uint8_t px[4] = {};
-                std::memcpy(px, hdr + 8, 4);
+            const bool is_solid_hdr =
+                (desc->bpp <= 8u && (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero))) ||
+                (desc->bpp <= 16u && payload_off == 0u && hdr_4_7_zero);
+            if (is_solid_hdr) {
+                uint8_t px[16] = {};
+                const uint32_t copy_n = std::min<uint32_t>(desc->bpp, 8u);
+                std::memcpy(px, hdr + 8, copy_n);
                 if (desc->ytr && payload_off == 0xFFFFFFFFu) {
                     ytr_inverse(px, desc->bpp);
                 }
