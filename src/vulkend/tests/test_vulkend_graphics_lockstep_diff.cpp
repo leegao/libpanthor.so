@@ -959,6 +959,76 @@ static void test_v94_per_stage_srt_idvs_21516_verts() {
                 ms, center_px[0], center_px[1], center_px[2], center_px[3]);
 }
 
+
+/* v179 Gap #5A regression: pixel-decoded AFBC lockstep equivalence.
+ * Two distinct valid AFBC encodings of identical pixels (solid-color superblock
+ * vs. uncompressed-payload superblock) differ in raw AFBC header/payload bytes
+ * but must decode to bit-identical linear pixels via vulkend_afbc_decode(). */
+static void test_v179_afbc_pixel_decoded_lockstep_equiv() {
+    constexpr uint32_t kW = 16u, kH = 16u, kBpp = 4u;
+    vulkend_afbc_desc_t d{};
+    d.width = kW;
+    d.height = kH;
+    d.bpp = kBpp;
+    d.sb_size = VULKEND_AFBC_SB_16X16;
+    d.tiled_headers = false;
+
+    size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
+    CHECK(vulkend_afbc_calc_layout(&d, &hdr_bytes, &body_off, &total_bytes) == VULKEND_FAULT_NONE);
+
+    std::vector<uint8_t> linear_in(kW * kH * kBpp, 0u);
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        linear_in[i * 4u + 0u] = 0x11u;
+        linear_in[i * 4u + 1u] = 0x22u;
+        linear_in[i * 4u + 2u] = 0x33u;
+        linear_in[i * 4u + 3u] = 0xFFu;
+    }
+
+    /* Encoding A: Solid-color AFBC superblock produced by vulkend_afbc_encode() on uniform input. */
+    std::vector<uint8_t> afbc_solid(total_bytes, 0u);
+    CHECK(vulkend_afbc_encode(&d, linear_in.data(), kW * kBpp, afbc_solid.data(), afbc_solid.size()) == VULKEND_FAULT_NONE);
+
+    /* Encoding B: Uncompressed 4x4-subblock AFBC superblock (payload_off=body_off, all 16 subblock sz_code=1). */
+    std::vector<uint8_t> afbc_raw(total_bytes, 0u);
+    uint32_t off32 = static_cast<uint32_t>(body_off);
+    std::memcpy(afbc_raw.data(), &off32, 4u);
+    for (uint32_t sidx = 0u; sidx < 16u; ++sidx) {
+        uint32_t bit = sidx * 6u;
+        uint32_t byte_idx = 4u + (bit / 8u);
+        uint32_t shift = bit & 7u;
+        afbc_raw[byte_idx] |= static_cast<uint8_t>((1u << shift) & 0xFFu);
+        if (shift > 2u && byte_idx + 1u < 16u) {
+            afbc_raw[byte_idx + 1u] |= static_cast<uint8_t>(1u >> (8u - shift));
+        }
+    }
+    for (uint32_t i = 0u; i < kW * kH; ++i) {
+        afbc_raw[body_off + i * 4u + 0u] = 0x11u;
+        afbc_raw[body_off + i * 4u + 1u] = 0x22u;
+        afbc_raw[body_off + i * 4u + 2u] = 0x33u;
+        afbc_raw[body_off + i * 4u + 3u] = 0xFFu;
+    }
+
+    /* Raw AFBC bytes MUST differ (solid header vs payload pointer + uncompressed body). */
+    CHECK(afbc_solid != afbc_raw);
+
+    /* Decoded linear pixels MUST be bit-for-bit identical. */
+    std::vector<uint8_t> dec_a(kW * kH * kBpp, 0u), dec_b(kW * kH * kBpp, 0u);
+    CHECK(vulkend_afbc_decode(&d, afbc_solid.data(), afbc_solid.size(), dec_a.data(), kW * kBpp) == VULKEND_FAULT_NONE);
+    CHECK(vulkend_afbc_decode(&d, afbc_raw.data(), afbc_raw.size(), dec_b.data(), kW * kBpp) == VULKEND_FAULT_NONE);
+    CHECK(dec_a == dec_b);
+
+    /* Mutating a single pixel (x=5, y=3) in Encoding B must surface at the exact linear offset. */
+    linear_in[(3u * kW + 5u) * kBpp + 0u] = 0x99u;
+    CHECK(vulkend_afbc_encode(&d, linear_in.data(), kW * kBpp, afbc_raw.data(), afbc_raw.size()) == VULKEND_FAULT_NONE);
+    CHECK(vulkend_afbc_decode(&d, afbc_raw.data(), afbc_raw.size(), dec_b.data(), kW * kBpp) == VULKEND_FAULT_NONE);
+    size_t first_off = 0;
+    for (; first_off < dec_a.size(); ++first_off) {
+        if (dec_a[first_off] != dec_b[first_off]) break;
+    }
+    CHECK(first_off == (3u * kW + 5u) * kBpp);
+    std::printf("[PASS] v179 AFBC pixel-decoded lockstep equivalence (solid vs uncompressed: 0 pixel diffs; 1px fault at (5,3))\n");
+}
+
 int main() {
     test_valhall2spirv_vulkend_provider();
     test_graphics_lockstep_diff();
@@ -966,6 +1036,7 @@ int main() {
     test_valhall2spirv_compute_bda_lockstep_live();
     test_valhall2spirv_multi_rt_subpass_blend_lockstep();
     test_v94_per_stage_srt_idvs_21516_verts();
+    test_v179_afbc_pixel_decoded_lockstep_equiv();
     std::printf("ALL test_vulkend_graphics_lockstep_diff CHECKS PASSED\n");
     return 0;
 }

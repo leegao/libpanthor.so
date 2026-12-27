@@ -558,27 +558,96 @@ static bool is_vulkend_async_batch_env() {
     return enabled;
 }
 
+static uint64_t get_vulkend_lockstep_max_draws() {
+    static const uint64_t max_draws = []() -> uint64_t {
+        const char *env = std::getenv("PANTHOR_VULKEND_LOCKSTEP_MAX_DRAWS");
+        if (!env || !*env) return 0u;
+        unsigned long long v = std::strtoull(env, nullptr, 10);
+        return static_cast<uint64_t>(v);
+    }();
+    return max_draws;
+}
+
+static bool is_vulkend_lockstep_raw_afbc_env() {
+    static const bool raw_afbc = []() -> bool {
+        const char *env = std::getenv("PANTHOR_VULKEND_LOCKSTEP_RAW_AFBC");
+        return env && std::strcmp(env, "1") == 0;
+    }();
+    return raw_afbc;
+}
+
 struct RtSnapshotRegion {
     uint32_t rt_index = 0;
     uint32_t as_nr = 0;
     uint64_t va = 0;
     size_t size = 0;
+    bool is_afbc_part = false;
     std::vector<uint8_t> bytes;
 };
+
+struct RtAfbcCompareTarget {
+    uint32_t rt_index = 0;
+    uint32_t as_nr = 0;
+    uint64_t hdr_va = 0;
+    size_t hdr_snap_idx = 0;
+    size_t body_snap_idx = 0;
+    size_t hdr_bytes = 0;
+    size_t layout_body_off = 0;
+    size_t actual_body_off = 0;
+    size_t total_bytes = 0;
+    vulkend_afbc_desc_t desc{};
+};
+
+static vulkend_fault_kind_t decode_afbc_snapshot_to_linear(
+    const RtAfbcCompareTarget &t,
+    const std::vector<uint8_t> &hdr_bytes,
+    const std::vector<uint8_t> &body_bytes,
+    std::vector<uint8_t> *out_linear) {
+    std::vector<uint8_t> raw(t.total_bytes, 0u);
+    if (hdr_bytes.size() < t.hdr_bytes || t.layout_body_off + body_bytes.size() > raw.size()) {
+        return VULKEND_FAULT_DATA_INVALID;
+    }
+    std::memcpy(raw.data(), hdr_bytes.data(), t.hdr_bytes);
+    if (!body_bytes.empty()) {
+        std::memcpy(raw.data() + t.layout_body_off, body_bytes.data(), body_bytes.size());
+    }
+    if (t.actual_body_off != t.layout_body_off) {
+        const int64_t delta = static_cast<int64_t>(t.layout_body_off) -
+                              static_cast<int64_t>(t.actual_body_off);
+        for (size_t off = 0; off + 4u <= t.hdr_bytes; off += 16u) {
+            uint32_t poff = 0;
+            std::memcpy(&poff, raw.data() + off, 4u);
+            if (poff != 0u && poff != 0xFFFFFFFFu) {
+                uint32_t adj = static_cast<uint32_t>(static_cast<int64_t>(poff) + delta);
+                std::memcpy(raw.data() + off, &adj, 4u);
+            }
+        }
+    }
+    const uint32_t tight_stride = t.desc.width * t.desc.bpp;
+    out_linear->assign(static_cast<size_t>(tight_stride) * t.desc.height, 0u);
+    return vulkend_afbc_decode(&t.desc, raw.data(), raw.size(), out_linear->data(), tight_stride);
+}
 
 /**
  * Collects unique guest render-target byte ranges written by `prep` so live
  * graphics lockstep can snapshot, restore, and diff `vulkend` against
  * `nterp_csf_gfx_exec_fragment()` without reading unmapped AFBC gap pages.
+ * For AFBC RTs, also records `RtAfbcCompareTarget` entries so lockstep compares
+ * decoded linear pixels instead of raw AFBC header/payload layout bytes.
  */
 static bool collect_rt_snapshot_regions(struct vulkend_mem *mem,
                                         const nterp::PreparedVulkendGfxPass &prep,
-                                        std::vector<RtSnapshotRegion> *out) {
+                                        std::vector<RtSnapshotRegion> *out,
+                                        std::vector<RtAfbcCompareTarget> *afbc_targets = nullptr) {
     out->clear();
-    auto add_region = [&](uint32_t rt_idx, uint32_t as_nr, uint64_t va, size_t sz) -> bool {
+    if (afbc_targets) afbc_targets->clear();
+    auto add_region = [&](uint32_t rt_idx, uint32_t as_nr, uint64_t va, size_t sz,
+                          bool is_afbc_part, size_t *out_idx) -> bool {
         if (va == 0 || sz == 0) return true;
-        for (const auto &existing : *out) {
-            if (existing.as_nr == as_nr && existing.va == va && existing.size == sz) {
+        for (size_t idx = 0; idx < out->size(); ++idx) {
+            if ((*out)[idx].as_nr == as_nr && (*out)[idx].va == va && (*out)[idx].size == sz) {
+                if (is_afbc_part) (*out)[idx].is_afbc_part = true;
+                if (out_idx) *out_idx = idx;
                 return true;
             }
         }
@@ -587,10 +656,12 @@ static bool collect_rt_snapshot_regions(struct vulkend_mem *mem,
         reg.as_nr = as_nr;
         reg.va = va;
         reg.size = sz;
+        reg.is_afbc_part = is_afbc_part;
         reg.bytes.resize(sz);
         if (!vulkend_mem_read(mem, as_nr, va, reg.bytes.data(), sz, VULKEND_ACCESS_READ).ok) {
             return false;
         }
+        if (out_idx) *out_idx = out->size();
         out->push_back(std::move(reg));
         return true;
     };
@@ -617,17 +688,41 @@ static bool collect_rt_snapshot_regions(struct vulkend_mem *mem,
                 }
                 const size_t body_bytes = total_bytes - body_off;
                 const size_t actual_body_off = (rt.row_stride != 0u) ? static_cast<size_t>(rt.row_stride) : body_off;
-                if (!add_region(i, pass.as_nr, rt.guest_va, hdr_bytes)) return false;
-                if (!add_region(i, pass.as_nr, rt.guest_va + actual_body_off, body_bytes)) return false;
+                size_t hdr_idx = 0, body_idx = 0;
+                if (!add_region(i, pass.as_nr, rt.guest_va, hdr_bytes, true, &hdr_idx)) return false;
+                if (!add_region(i, pass.as_nr, rt.guest_va + actual_body_off, body_bytes, true, &body_idx)) return false;
+                if (afbc_targets) {
+                    bool dup = false;
+                    for (const auto &et : *afbc_targets) {
+                        if (et.as_nr == pass.as_nr && et.hdr_va == rt.guest_va) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        RtAfbcCompareTarget target{};
+                        target.rt_index = i;
+                        target.as_nr = pass.as_nr;
+                        target.hdr_va = rt.guest_va;
+                        target.hdr_snap_idx = hdr_idx;
+                        target.body_snap_idx = body_idx;
+                        target.hdr_bytes = hdr_bytes;
+                        target.layout_body_off = body_off;
+                        target.actual_body_off = actual_body_off;
+                        target.total_bytes = total_bytes;
+                        target.desc = d;
+                        afbc_targets->push_back(target);
+                    }
+                }
             } else if (rt.block_format == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
                 uint32_t tx = (pass.width + 15u) / 16u;
                 uint32_t ty = (pass.height + 15u) / 16u;
                 size_t sz = static_cast<size_t>(tx) * ty * 256u * bpp;
-                if (!add_region(i, pass.as_nr, rt.guest_va, sz)) return false;
+                if (!add_region(i, pass.as_nr, rt.guest_va, sz, false, nullptr)) return false;
             } else {
                 uint32_t stride = rt.row_stride ? rt.row_stride : (pass.width * bpp);
                 size_t sz = static_cast<size_t>(stride) * pass.height;
-                if (!add_region(i, pass.as_nr, rt.guest_va, sz)) return false;
+                if (!add_region(i, pass.as_nr, rt.guest_va, sz, false, nullptr)) return false;
             }
         }
     }
@@ -1377,11 +1472,16 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                     static thread_local nterp::PreparedVulkendGfxPass prep{};
                     bool prepared = nterp::nterp_csf_gfx_prepare_vulkend(gfx_mem, as_nr, fbd_va, &prep, dbg_g);
                     if (prep.has_draws) {
-                        const bool gfx_lockstep = is_vulkend_lockstep_env();
+                        const uint64_t ls_max_draws = get_vulkend_lockstep_max_draws();
+                        const bool ls_budget_exceeded =
+                            (ls_max_draws > 0u) &&
+                            (g_graphics_lockstep_checks.load(std::memory_order_relaxed) >= ls_max_draws);
+                        const bool gfx_lockstep = is_vulkend_lockstep_env() && !ls_budget_exceeded;
                         std::vector<RtSnapshotRegion> initial_snaps;
+                        std::vector<RtAfbcCompareTarget> afbc_targets;
                         bool snapped = false;
                         if (prepared && gfx_lockstep) {
-                            snapped = collect_rt_snapshot_regions(gfx_mem, prep, &initial_snaps);
+                            snapped = collect_rt_snapshot_regions(gfx_mem, prep, &initial_snaps, &afbc_targets);
                         }
                         const uint64_t prep_tiler_va = prep.tiler_va;
                         const bool prep_consume_tiler = prep.consume_tiler;
@@ -1411,14 +1511,74 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                     if (ref_ok) {
                                         bool all_match = true;
                                         size_t total_checked = 0;
+                                        std::vector<std::vector<uint8_t>> ref_bytes_all(initial_snaps.size());
                                         for (size_t si = 0; si < initial_snaps.size(); ++si) {
-                                            std::vector<uint8_t> ref_bytes(initial_snaps[si].size);
+                                            ref_bytes_all[si].resize(initial_snaps[si].size);
                                             if (!vulkend_mem_read(gfx_mem, initial_snaps[si].as_nr,
-                                                                  initial_snaps[si].va, ref_bytes.data(),
+                                                                  initial_snaps[si].va, ref_bytes_all[si].data(),
                                                                   initial_snaps[si].size, VULKEND_ACCESS_READ).ok) {
                                                 all_match = false;
                                                 break;
                                             }
+                                        }
+                                        // Gap #5A: Pixel-decoded AFBC lockstep comparison (unless raw AFBC requested).
+                                        std::vector<bool> skip_raw_region(initial_snaps.size(), false);
+                                        const bool use_decoded_afbc = !afbc_targets.empty() && !is_vulkend_lockstep_raw_afbc_env();
+                                        if (all_match && use_decoded_afbc) {
+                                            for (const auto &at : afbc_targets) {
+                                                std::vector<uint8_t> ref_lin, vk_lin;
+                                                auto fk_ref = decode_afbc_snapshot_to_linear(
+                                                    at, ref_bytes_all[at.hdr_snap_idx], ref_bytes_all[at.body_snap_idx], &ref_lin);
+                                                auto fk_vk = decode_afbc_snapshot_to_linear(
+                                                    at, vk_bytes[at.hdr_snap_idx], vk_bytes[at.body_snap_idx], &vk_lin);
+                                                if (fk_ref != VULKEND_FAULT_NONE || fk_vk != VULKEND_FAULT_NONE ||
+                                                    ref_lin.size() != vk_lin.size()) {
+                                                    std::fprintf(stderr,
+                                                                 "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP AFBC_DECODE_FALLBACK fbd=0x%llx rt=%u va=0x%llx fk_ref=%d fk_vk=%d\n",
+                                                                 static_cast<unsigned long long>(fbd_va),
+                                                                 at.rt_index, static_cast<unsigned long long>(at.hdr_va),
+                                                                 static_cast<int>(fk_ref), static_cast<int>(fk_vk));
+                                                    continue;
+                                                }
+                                                skip_raw_region[at.hdr_snap_idx] = true;
+                                                skip_raw_region[at.body_snap_idx] = true;
+                                                total_checked += ref_lin.size();
+                                                size_t first_off = 0, diff_cnt = 0;
+                                                uint32_t max_delta = 0;
+                                                uint8_t first_ref = 0, first_vk = 0;
+                                                for (size_t off = 0; off < ref_lin.size(); ++off) {
+                                                    if (ref_lin[off] != vk_lin[off]) {
+                                                        if (diff_cnt == 0) {
+                                                            first_off = off;
+                                                            first_ref = ref_lin[off];
+                                                            first_vk = vk_lin[off];
+                                                        }
+                                                        uint32_t d = (ref_lin[off] > vk_lin[off])
+                                                            ? static_cast<uint32_t>(ref_lin[off] - vk_lin[off])
+                                                            : static_cast<uint32_t>(vk_lin[off] - ref_lin[off]);
+                                                        if (d > max_delta) max_delta = d;
+                                                        diff_cnt++;
+                                                    }
+                                                }
+                                                if (diff_cnt > 0) {
+                                                    all_match = false;
+                                                    const uint32_t row_bytes = at.desc.width * at.desc.bpp;
+                                                    const uint32_t py = row_bytes ? static_cast<uint32_t>(first_off / row_bytes) : 0u;
+                                                    const uint32_t px = (at.desc.bpp && row_bytes)
+                                                                            ? static_cast<uint32_t>((first_off % row_bytes) / at.desc.bpp)
+                                                                            : 0u;
+                                                    std::fprintf(stderr,
+                                                                 "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP DIFF (afbc_decoded) fbd=0x%llx rt=%u va=0x%llx px=(%u,%u) first_off=%zu nterp=0x%02x vulkan=0x%02x diff_bytes=%zu/%zu max_delta=%u\n",
+                                                                 static_cast<unsigned long long>(fbd_va),
+                                                                 at.rt_index, static_cast<unsigned long long>(at.hdr_va),
+                                                                 px, py, first_off, first_ref, first_vk,
+                                                                 diff_cnt, ref_lin.size(), max_delta);
+                                                }
+                                            }
+                                        }
+                                        for (size_t si = 0; all_match && si < initial_snaps.size(); ++si) {
+                                            if (skip_raw_region[si]) continue;
+                                            const auto &ref_bytes = ref_bytes_all[si];
                                             total_checked += ref_bytes.size();
                                             size_t first_off = 0, diff_cnt = 0;
                                             uint32_t max_delta = 0;
@@ -1459,9 +1619,9 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                         if (all_match) {
                                             if (dbg_g > 0) {
                                                 std::fprintf(stderr,
-                                                             "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP PASS fbd=0x%llx regions=%zu bytes=%zu (0 diffs)\n",
+                                                             "[nterp_csf_bridge] VULKEND_GFX_LOCKSTEP PASS fbd=0x%llx regions=%zu afbc_decoded=%zu bytes=%zu (0 diffs)\n",
                                                              static_cast<unsigned long long>(fbd_va),
-                                                             initial_snaps.size(), total_checked);
+                                                             initial_snaps.size(), use_decoded_afbc ? afbc_targets.size() : 0u, total_checked);
                                             }
                                             g_graphics_vulkend_routed.fetch_add(1u, std::memory_order_relaxed);
                                         } else {

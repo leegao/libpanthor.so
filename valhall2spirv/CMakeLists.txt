@@ -28,6 +28,22 @@ set_target_properties(valhall2spirv PROPERTIES
     CXX_STANDARD_REQUIRED ON
 )
 
+# Deterministic compiler source hash for spv_cache_v1 disk cache invalidation.
+set(VALHALL2SPIRV_BUILD_HASH_HEADER "${CMAKE_CURRENT_BINARY_DIR}/valhall2spirv_build_hash.h")
+add_custom_target(valhall2spirv_build_hash ALL
+    COMMAND ${CMAKE_COMMAND}
+        -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+        -DOUT_HEADER=${VALHALL2SPIRV_BUILD_HASH_HEADER}
+        -DMACRO_NAME=VALHALL2SPIRV_COMPILER_BUILD_HASH
+        -P "${CMAKE_SOURCE_DIR}/cmake/gen_source_hash.cmake"
+    COMMENT "Updating valhall2spirv compiler build hash"
+)
+add_dependencies(valhall2spirv valhall2spirv_build_hash)
+
+target_include_directories(valhall2spirv PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}
+)
+
 target_include_directories(valhall2spirv PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/generated

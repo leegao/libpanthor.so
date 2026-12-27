@@ -1732,10 +1732,32 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)) {
 		struct drm_syncobj_wait *sw = (struct drm_syncobj_wait *)arg;
 		const uint64_t t0 = panthor_trace_begin();
+		s64 eff_timeout_ns = sw->timeout_nsec;
+		if (eff_timeout_ns > 0) {
+			static int s_grace_ms = -1;
+			if (s_grace_ms < 0) {
+				const char *gm = getenv("PANTHOR_SYNCOBJ_WAIT_GRACE_MS");
+				if (gm && *gm) {
+					s_grace_ms = atoi(gm);
+				} else {
+					const char *ls1 = getenv("PANTHOR_VULKEND_LOCKSTEP");
+					const char *ls2 = getenv("PANTHOR_LOCKSTEP");
+					s_grace_ms = ((ls1 && strcmp(ls1, "1") == 0) || (ls2 && strcmp(ls2, "1") == 0)) ? 60000 : 0;
+				}
+			}
+			if (s_grace_ms > 0) {
+				struct timespec ts_now;
+				if (clock_gettime(CLOCK_MONOTONIC, &ts_now) == 0) {
+					s64 min_deadline = (s64)ts_now.tv_sec * 1000000000LL + (s64)ts_now.tv_nsec +
+							   (s64)s_grace_ms * 1000000LL;
+					if (eff_timeout_ns < min_deadline) eff_timeout_ns = min_deadline;
+				}
+			}
+		}
 		g_emu.stats.syncobj_waits++;
 		pthread_mutex_unlock(&g_emu.lock);
 		ret = ukshim_syncobj_wait(filp, (const u32 *)(uintptr_t)sw->handles, NULL,
-					  sw->count_handles, sw->timeout_nsec, sw->flags,
+					  sw->count_handles, eff_timeout_ns, sw->flags,
 					  &sw->first_signaled);
 		if (ret < 0) {
 			panthor_trace_end(t0, "ioctl_syncobj_wait", "handles", sw->count_handles, "rc", (uint64_t)(int64_t)ret);
@@ -1768,11 +1790,33 @@ static int panthor_emu_ioctl_drm_impl(int fd, unsigned long req, void *arg)
 	if (nr == _IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT)) {
 		struct drm_syncobj_timeline_wait *sw = (struct drm_syncobj_timeline_wait *)arg;
 		const uint64_t t0 = panthor_trace_begin();
+		s64 eff_timeout_ns = sw->timeout_nsec;
+		if (eff_timeout_ns > 0) {
+			static int s_tl_grace_ms = -1;
+			if (s_tl_grace_ms < 0) {
+				const char *gm = getenv("PANTHOR_SYNCOBJ_WAIT_GRACE_MS");
+				if (gm && *gm) {
+					s_tl_grace_ms = atoi(gm);
+				} else {
+					const char *ls1 = getenv("PANTHOR_VULKEND_LOCKSTEP");
+					const char *ls2 = getenv("PANTHOR_LOCKSTEP");
+					s_tl_grace_ms = ((ls1 && strcmp(ls1, "1") == 0) || (ls2 && strcmp(ls2, "1") == 0)) ? 60000 : 0;
+				}
+			}
+			if (s_tl_grace_ms > 0) {
+				struct timespec ts_now;
+				if (clock_gettime(CLOCK_MONOTONIC, &ts_now) == 0) {
+					s64 min_deadline = (s64)ts_now.tv_sec * 1000000000LL + (s64)ts_now.tv_nsec +
+							   (s64)s_tl_grace_ms * 1000000LL;
+					if (eff_timeout_ns < min_deadline) eff_timeout_ns = min_deadline;
+				}
+			}
+		}
 		g_emu.stats.syncobj_waits++;
 		pthread_mutex_unlock(&g_emu.lock);
 		ret = ukshim_syncobj_wait(filp, (const u32 *)(uintptr_t)sw->handles,
 					  (const u64 *)(uintptr_t)sw->points,
-					  sw->count_handles, sw->timeout_nsec, sw->flags,
+					  sw->count_handles, eff_timeout_ns, sw->flags,
 					  &sw->first_signaled);
 		if (ret < 0) {
 			panthor_trace_end(t0, "ioctl_syncobj_timeline_wait", "handles", sw->count_handles, "rc", (uint64_t)(int64_t)ret);

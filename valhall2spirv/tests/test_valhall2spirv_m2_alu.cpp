@@ -1405,6 +1405,83 @@ int main() {
         std::printf("[PASS] v94 f32->f16 negative qNaN sign-bit parity (0x%08x == 0x%08x)\n",
                     got_nan[0], ref_nan);
     }
+    // v179 regression (aio_dx11_planet DDK r54p3 pc=0x2600): FNEG/FABS FADD-alias clamp modifiers.
+    {
+        // FNEG.f32.clamp_0_inf r0, -r1, -0.0 (exact encoding from aio_dx11_planet DDK pc=0x2600)
+        const uint64_t w_fneg_c0inf = 0x00a4c0510000c001ULL;
+        const auto spv_fneg_c0inf = build_batched_alu_shader(w_fneg_c0inf, 11u, 1u);
+        // +101.764f (0x42cb874b) -> -101.764f -> clamp_0_inf -> +0.0f
+        {
+            std::vector<uint32_t> in = {0u, 0x42cb874bu, 0u, 0u};
+            const auto got = vk.run_compute(spv_fneg_c0inf, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w_fneg_c0inf, 11u, 0u, 0x42cb874bu, 0u, 0u);
+            CHECK(ref == 0x00000000u);
+            CHECK(got[0] == ref);
+        }
+        // -2.5f (0xc0200000) -> +2.5f -> clamp_0_inf -> +2.5f (0x40200000)
+        {
+            std::vector<uint32_t> in = {0u, 0xc0200000u, 0u, 0u};
+            const auto got = vk.run_compute(spv_fneg_c0inf, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w_fneg_c0inf, 11u, 0u, 0xc0200000u, 0u, 0u);
+            CHECK(ref == 0x40200000u);
+            CHECK(got[0] == ref);
+        }
+        // FABS.f32.clamp_0_1 r0, |r1|, -0.0
+        const uint64_t w_fabs_c01 = 0x00a4c0930000c001ULL;
+        const auto spv_fabs_c01 = build_batched_alu_shader(w_fabs_c01, 11u, 1u);
+        {
+            std::vector<uint32_t> in = {0u, 0xc0200000u, 0u, 0u}; // |-2.5f| -> 1.0f
+            const auto got = vk.run_compute(spv_fabs_c01, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w_fabs_c01, 11u, 0u, 0xc0200000u, 0u, 0u);
+            CHECK(ref == 0x3f800000u);
+            CHECK(got[0] == ref);
+        }
+        // FNEG.v2f16.clamp_0_inf r0, -r1.h01, -0.0
+        const uint64_t w_fneg16_c0inf = 0x00a5c0512800c001ULL;
+        const auto spv_fneg16 = build_batched_alu_shader(w_fneg16_c0inf, 11u, 1u);
+        {
+            // lo=+2.0h (0x4000) -> -2.0h -> 0.0h; hi=-0.5h (0xb800) -> +0.5h (0x3800)
+            std::vector<uint32_t> in = {0u, 0xb8004000u, 0u, 0u};
+            const auto got = vk.run_compute(spv_fneg16, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w_fneg16_c0inf, 11u, 0u, 0xb8004000u, 0u, 0u);
+            CHECK(ref == 0x38000000u);
+            CHECK(got[0] == ref);
+        }
+        // FABS.v2f16.clamp_0_1 r0, |r1.h01|, -0.0
+        const uint64_t w_fabs16_c01 = 0x00a5c0932800c001ULL;
+        const auto spv_fabs16 = build_batched_alu_shader(w_fabs16_c01, 11u, 1u);
+        {
+            // lo=-2.0h (0xc000) -> 1.0h (0x3c00); hi=-0.5h (0xb800) -> 0.5h (0x3800)
+            std::vector<uint32_t> in = {0u, 0xb800c000u, 0u, 0u};
+            const auto got = vk.run_compute(spv_fabs16, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w_fabs16_c01, 11u, 0u, 0xb800c000u, 0u, 0u);
+            CHECK(ref == 0x38003c00u);
+            CHECK(got[0] == ref);
+        }
+        // FROUND.f32.floor r0, -r1 (id=155, arch=11, neg0=bit38, rm=2=Floor)
+        const uint64_t w_fround_neg = 0x0090c040800d0001ULL;
+        const auto spv_fround_neg = build_batched_alu_shader(w_fround_neg, 11u, 1u);
+        {
+            // +1.3f (0x3fa66666) -> -1.3f -> floor -> -2.0f (0xc0000000)
+            std::vector<uint32_t> in = {0u, 0x3fa66666u, 0u, 0u};
+            const auto got = vk.run_compute(spv_fround_neg, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w_fround_neg, 11u, 0u, 0x3fa66666u, 0u, 0u);
+            CHECK(ref == 0xc0000000u);
+            CHECK(got[0] == ref);
+        }
+        // FROUND.f32.floor r0, |r1| (id=155, arch=11, abs0=bit39, rm=2=Floor)
+        const uint64_t w_fround_abs = 0x0090c080800d0001ULL;
+        const auto spv_fround_abs = build_batched_alu_shader(w_fround_abs, 11u, 1u);
+        {
+            // -1.3f (0xbfa66666) -> +1.3f -> floor -> +1.0f (0x3f800000)
+            std::vector<uint32_t> in = {0u, 0xbfa66666u, 0u, 0u};
+            const auto got = vk.run_compute(spv_fround_abs, in, 1u, 1u);
+            const uint32_t ref = eval_nterp_single(w_fround_abs, 11u, 0u, 0xbfa66666u, 0u, 0u);
+            CHECK(ref == 0x3f800000u);
+            CHECK(got[0] == ref);
+        }
+        std::printf("[PASS] v179 FNEG/FABS clamp + FROUND abs/neg lockstep (f32 + v2f16): 0 diffs\n");
+    }
     std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
     return 0;
 }

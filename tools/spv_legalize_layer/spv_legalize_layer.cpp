@@ -1,8 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Opt-in Vulkan explicit layer (VK_LAYER_PANTHOR_spv_legalize) that legalizes
- * invalid OpConstantComposite instructions referencing specialization constants
- * into OpSpecConstantComposite on vkCreateShaderModule.
+ * SPIR-V modules on vkCreateShaderModule:
+ *   1. Promotes invalid OpConstantComposite referencing specialization constants
+ *      to OpSpecConstantComposite (DXVK bug rejected by strict drivers).
+ *   2. Strips unsupported SPV_EXT_shader_stencil_export (StencilExportEXT) and
+ *      SPV_EXT_shader_viewport_index_layer (ShaderViewportIndexLayerEXT) when
+ *      the VkDevice was created without those extensions/features (e.g. RADV
+ *      GFXReconstruct captures replayed on Arm Mali DDK r54p3).
  *
  * Intentionally decoupled from panthor_ko, mali_kbase_ko, src/vulkend, and
  * src/nterp: works transparently in front of Arm DDK r54p3, PanVK, or Lavapipe.
@@ -36,6 +41,7 @@ struct DeviceState {
     PFN_vkGetDeviceProcAddr next_gdpa = nullptr;
     PFN_vkDestroyDevice destroy_device = nullptr;
     PFN_vkCreateShaderModule create_shader_module = nullptr;
+    spv_legalize::LegalizeOptions legalize_opts{};
 };
 
 std::mutex g_mu;
@@ -49,6 +55,47 @@ inline void *dispatch_key(void *handle) {
 bool log_enabled() {
     const char *env = std::getenv("PANTHOR_SPV_LEGALIZE_LOG");
     return env && env[0] != '\0' && env[0] != '0';
+}
+
+bool strip_unsupported_enabled() {
+    const char *env = std::getenv("PANTHOR_SPV_LEGALIZE_STRIP_UNSUPPORTED");
+    if (env && env[0] == '0' && env[1] == '\0') return false;
+    return true;
+}
+
+spv_legalize::LegalizeOptions detect_device_legalize_opts(const VkDeviceCreateInfo *pCreateInfo) {
+    spv_legalize::LegalizeOptions opts{};
+    if (!pCreateInfo || !strip_unsupported_enabled()) {
+        return opts;
+    }
+
+    bool has_stencil_export = false;
+    bool has_vp_layer = false;
+
+    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+        const char *ext = pCreateInfo->ppEnabledExtensionNames[i];
+        if (!ext) continue;
+        if (std::strcmp(ext, "VK_EXT_shader_stencil_export") == 0) {
+            has_stencil_export = true;
+        } else if (std::strcmp(ext, "VK_EXT_shader_viewport_index_layer") == 0) {
+            has_vp_layer = true;
+        }
+    }
+
+    const auto *pnext = reinterpret_cast<const VkBaseInStructure *>(pCreateInfo->pNext);
+    while (pnext) {
+        if (pnext->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            const auto *f12 = reinterpret_cast<const VkPhysicalDeviceVulkan12Features *>(pnext);
+            if (f12->shaderOutputLayer == VK_TRUE || f12->shaderOutputViewportIndex == VK_TRUE) {
+                has_vp_layer = true;
+            }
+        }
+        pnext = pnext->pNext;
+    }
+
+    opts.strip_stencil_export = !has_stencil_export;
+    opts.strip_viewport_index_layer = !has_vp_layer;
+    return opts;
 }
 
 VkLayerInstanceCreateInfo *find_instance_chain_info(const VkInstanceCreateInfo *pCreateInfo) {
@@ -135,6 +182,8 @@ VKAPI_ATTR VkResult VKAPI_CALL legalize_CreateDevice(VkPhysicalDevice physicalDe
         reinterpret_cast<PFN_vkCreateDevice>(next_gipa(VK_NULL_HANDLE, "vkCreateDevice"));
     if (!create_dev) return VK_ERROR_INITIALIZATION_FAILED;
 
+    const spv_legalize::LegalizeOptions dev_opts = detect_device_legalize_opts(pCreateInfo);
+
     VkResult res = create_dev(physicalDevice, pCreateInfo, pAllocator, pDevice);
     if (res != VK_SUCCESS) return res;
 
@@ -144,6 +193,14 @@ VKAPI_ATTR VkResult VKAPI_CALL legalize_CreateDevice(VkPhysicalDevice physicalDe
         reinterpret_cast<PFN_vkDestroyDevice>(next_gdpa(*pDevice, "vkDestroyDevice"));
     st.create_shader_module =
         reinterpret_cast<PFN_vkCreateShaderModule>(next_gdpa(*pDevice, "vkCreateShaderModule"));
+    st.legalize_opts = dev_opts;
+
+    if (log_enabled()) {
+        std::fprintf(stderr,
+                     "[spv_legalize] device created: strip_stencil_export=%d strip_viewport_index_layer=%d\n",
+                     st.legalize_opts.strip_stencil_export ? 1 : 0,
+                     st.legalize_opts.strip_viewport_index_layer ? 1 : 0);
+    }
 
     std::lock_guard<std::mutex> lock(g_mu);
     g_devices[dispatch_key(*pDevice)] = st;
@@ -171,11 +228,13 @@ VKAPI_ATTR VkResult VKAPI_CALL legalize_CreateShaderModule(
     const VkAllocationCallbacks *pAllocator,
     VkShaderModule *pShaderModule) {
     PFN_vkCreateShaderModule next_fn = nullptr;
+    spv_legalize::LegalizeOptions opts{};
     {
         std::lock_guard<std::mutex> lock(g_mu);
         auto it = g_devices.find(dispatch_key(device));
         if (it != g_devices.end()) {
             next_fn = it->second.create_shader_module;
+            opts = it->second.legalize_opts;
         }
     }
     if (!next_fn) return VK_ERROR_INITIALIZATION_FAILED;
@@ -184,12 +243,13 @@ VKAPI_ATTR VkResult VKAPI_CALL legalize_CreateShaderModule(
         std::vector<uint32_t> patched;
         const size_t nwords = pCreateInfo->codeSize / sizeof(uint32_t);
         const spv_legalize::LegalizeResult lr =
-            spv_legalize::legalize_spec_const_composites(pCreateInfo->pCode, nwords, patched);
+            spv_legalize::legalize_spirv_module(pCreateInfo->pCode, nwords, opts, patched);
         if (lr.modified) {
             if (log_enabled()) {
                 std::fprintf(stderr,
-                             "[spv_legalize] promoted %u OpConstantComposite -> OpSpecConstantComposite (words=%zu)\n",
-                             lr.promoted_composites, nwords);
+                             "[spv_legalize] legalized module (words %zu -> %zu): promoted_composites=%u stripped_caps=%u stripped_insts=%u\n",
+                             nwords, patched.size(), lr.promoted_composites,
+                             lr.stripped_capabilities, lr.stripped_instructions);
             }
             VkShaderModuleCreateInfo mod_ci = *pCreateInfo;
             mod_ci.pCode = patched.data();
@@ -213,9 +273,9 @@ VKAPI_ATTR VkResult VKAPI_CALL legalize_EnumerateInstanceLayerProperties(
     std::memset(pProperties, 0, sizeof(VkLayerProperties));
     std::strncpy(pProperties->layerName, kLayerName, VK_MAX_EXTENSION_NAME_SIZE - 1);
     pProperties->specVersion = VK_API_VERSION_1_3;
-    pProperties->implementationVersion = 1;
+    pProperties->implementationVersion = 2;
     std::strncpy(pProperties->description,
-                 "SPIR-V OpConstantComposite -> OpSpecConstantComposite legalization layer",
+                 "SPIR-V spec-constant composite and unsupported extension legalization layer",
                  VK_MAX_DESCRIPTION_SIZE - 1);
     return VK_SUCCESS;
 }

@@ -1043,10 +1043,34 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             break;
         }
         case NTERP_EOP_FNEG:
-            res = is_v2 ? (raw_s0 ^ 0x80008000u) : (raw_s0 ^ 0x80000000u);
+            if (is_v2) {
+                uint32_t va = apply_v2f16_mod(raw_s0, insn.swz[0], false, true);
+                if (cl != 0u) {
+                    uint16_t lo = sf16_clamp(static_cast<uint16_t>(va & 0xFFFFu), static_cast<NterpClampMode>(cl));
+                    uint16_t hi = sf16_clamp(static_cast<uint16_t>(va >> 16), static_cast<NterpClampMode>(cl));
+                    res = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+                } else {
+                    res = va;
+                }
+            } else {
+                res = apply_fp32_mod(raw_s0, insn.swz[0], false, true);
+                if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+            }
             break;
         case NTERP_EOP_FABS:
-            res = is_v2 ? (raw_s0 & 0x7FFF7FFFu) : (raw_s0 & 0x7FFFFFFFu);
+            if (is_v2) {
+                uint32_t va = apply_v2f16_mod(raw_s0, insn.swz[0], true, false);
+                if (cl != 0u) {
+                    uint16_t lo = sf16_clamp(static_cast<uint16_t>(va & 0xFFFFu), static_cast<NterpClampMode>(cl));
+                    uint16_t hi = sf16_clamp(static_cast<uint16_t>(va >> 16), static_cast<NterpClampMode>(cl));
+                    res = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+                } else {
+                    res = va;
+                }
+            } else {
+                res = apply_fp32_mod(raw_s0, insn.swz[0], true, false);
+                if (cl != 0u) res = sf32_clamp(res, static_cast<NterpClampMode>(cl));
+            }
             break;
         case NTERP_EOP_FRCP:
             res = sf32_frcp(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
@@ -1180,10 +1204,16 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         case NTERP_EOP_U8_TO_U32:
             res = s0 & 0xFFu;
             break;
-        case NTERP_EOP_V2F32_TO_V2F16:
-            res = static_cast<uint32_t>(f32_to_f16(bits_to_f32(raw_s0))) |
-                  (static_cast<uint32_t>(f32_to_f16(bits_to_f32(raw_s1))) << 16);
+        case NTERP_EOP_V2F32_TO_V2F16: {
+            uint16_t lo = f32_to_f16(bits_to_f32(raw_s0));
+            uint16_t hi = f32_to_f16(bits_to_f32(raw_s1));
+            if (cl != 0u) {
+                lo = sf16_clamp(lo, static_cast<NterpClampMode>(cl));
+                hi = sf16_clamp(hi, static_cast<NterpClampMode>(cl));
+            }
+            res = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
             break;
+        }
         case NTERP_EOP_V2F16_TO_V2S16: {
             int16_t lo = static_cast<int16_t>(std::clamp<int32_t>(sf32_to_s32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(raw_s0 & 0xFFFFu))), NTERP_ROUND_RTZ), -32768, 32767));
             int16_t hi = static_cast<int16_t>(std::clamp<int32_t>(sf32_to_s32(f32_to_bits(f16_to_f32(static_cast<uint16_t>(raw_s0 >> 16))), NTERP_ROUND_RTZ), -32768, 32767));

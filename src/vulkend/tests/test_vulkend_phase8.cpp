@@ -336,6 +336,56 @@ static void test_8a_spv_disk_cache_version_invalidation() {
         vulkend_device_destroy(dev);
     }
 
+    // 4. v179 P0-C: Verify compiler_build_hash invalidation (same hash hits; changed hash re-lifts)
+    {
+        vulkend_config_t cfg = make_cfg(&mem);
+        struct vulkend_device *dev = vulkend_device_create(&cfg);
+        CHECK(dev != nullptr);
+        CountingProvider cp{};
+        vulkend_shader_provider_ops_t ops{};
+        ops.name = "p8_8a";
+        ops.translate_to_spirv = counting_lift_spv;
+        ops.free_spirv = free_spv;
+        ops.compiler_build_hash = 0x1111222233334444ULL;
+        vulkend_register_shader_provider(dev, &ops, &cp, 100);
+        CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+        CHECK(vulkend_flush_pending(dev) == 0);
+        CHECK(cp.lifts.load() >= 2u);
+        vulkend_device_destroy(dev);
+    }
+    {
+        vulkend_config_t cfg = make_cfg(&mem);
+        struct vulkend_device *dev = vulkend_device_create(&cfg);
+        CHECK(dev != nullptr);
+        CountingProvider cp{};
+        vulkend_shader_provider_ops_t ops{};
+        ops.name = "p8_8a";
+        ops.translate_to_spirv = counting_lift_spv;
+        ops.free_spirv = free_spv;
+        ops.compiler_build_hash = 0x1111222233334444ULL;
+        vulkend_register_shader_provider(dev, &ops, &cp, 100);
+        CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+        CHECK(vulkend_flush_pending(dev) == 0);
+        CHECK(cp.lifts.load() == 0u);
+        vulkend_device_destroy(dev);
+    }
+    {
+        vulkend_config_t cfg = make_cfg(&mem);
+        struct vulkend_device *dev = vulkend_device_create(&cfg);
+        CHECK(dev != nullptr);
+        CountingProvider cp{};
+        vulkend_shader_provider_ops_t ops{};
+        ops.name = "p8_8a";
+        ops.translate_to_spirv = counting_lift_spv;
+        ops.free_spirv = free_spv;
+        ops.compiler_build_hash = 0x9999888877776666ULL;
+        vulkend_register_shader_provider(dev, &ops, &cp, 100);
+        CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+        CHECK(vulkend_flush_pending(dev) == 0);
+        CHECK(cp.lifts.load() >= 2u);
+        vulkend_device_destroy(dev);
+    }
+
     std::filesystem::remove_all(xdg_dir);
     unsetenv("XDG_CACHE_HOME");
     std::printf("[PASS] test_8a_spv_disk_cache_version_invalidation (bumped=%d, re-lifted=2)\n", bumped);

@@ -1,4 +1,5 @@
 #include "valhall_to_spirv_vulkend.h"
+#include "valhall2spirv_build_hash.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -229,6 +230,7 @@ vulkend_shader_provider_ops_t valhall_to_spirv_make_vulkend_provider_ops(void) {
     ops.free_spirv = v2s_free_spirv;
     ops.execute_direct = NULL;
     ops.execute_graphics_direct = NULL;
+    ops.compiler_build_hash = VALHALL2SPIRV_COMPILER_BUILD_HASH;
     return ops;
 }
 

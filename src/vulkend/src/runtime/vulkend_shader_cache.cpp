@@ -15,7 +15,7 @@
 namespace {
 
 constexpr uint32_t kSpvDiskMagic = 0x53505643u; /* "SPVC" */
-constexpr uint32_t kSpvDiskAbiVersion = 5u;
+constexpr uint32_t kSpvDiskAbiVersion = 6u;
 
 struct DiskSpvHeader {
     uint32_t magic;
@@ -31,6 +31,7 @@ struct DiskSpvHeader {
     uint32_t used_sampler_mask;
     uint32_t used_storage_img_mask;
     uint32_t flags; /* bit0:bda bit1:wls bit2:discard bit3:frag_depth */
+    uint64_t compiler_build_hash;
     uint64_t spv_fnv1a;
 };
 
@@ -43,14 +44,15 @@ static inline uint64_t fnv1a_update(uint64_t h, const void *data, size_t len) {
     return h;
 }
 
-static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_t sec_hash, const char *provider_name) {
+static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_t sec_hash, const char *provider_name, uint64_t compiler_build_hash) {
     uint64_t h = 14695981039346656037ULL;
     auto mix = [&](const auto &v) { h = fnv1a_update(h, &v, sizeof(v)); };
     mix(kSpvDiskAbiVersion);
     mix(req->abi_version);
     /* v157 P7.2a: bump codegen epoch so stale DontInline fn_bda_translate disk cache entries refresh. */
-    const uint32_t spv_codegen_epoch = 157u;
+    const uint32_t spv_codegen_epoch = 179u;
     mix(spv_codegen_epoch);
+    mix(compiler_build_hash);
     mix(req->gpu_arch);
     uint32_t stg = static_cast<uint32_t>(req->stage);
     mix(stg);
@@ -238,7 +240,8 @@ static std::string spv_disk_cache_path(const std::string &dir, uint32_t stage, u
 }
 
 static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t sec_hash,
-                                   uint64_t req_key_hash, std::vector<uint32_t> *out_words,
+                                   uint64_t req_key_hash, uint64_t compiler_build_hash,
+                                   std::vector<uint32_t> *out_words,
                                    vulkend_spirv_output_t *out_meta) {
     if (!spv_disk_cache_enabled() || !req || req->code_hash == 0u || !out_words || !out_meta) {
         return false;
@@ -255,6 +258,7 @@ static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t
     if (!ifs.good() || hdr.magic != kSpvDiskMagic || hdr.abi_version != kSpvDiskAbiVersion ||
         hdr.stage != static_cast<uint32_t>(req->stage) || hdr.req_key_hash != req_key_hash ||
         hdr.code_hash != req->code_hash || hdr.sec_hash != sec_hash ||
+        hdr.compiler_build_hash != compiler_build_hash ||
         hdr.word_count == 0u || hdr.word_count > (16u * 1024u * 1024u)) {
         return false;
     }
@@ -294,7 +298,8 @@ static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t
 }
 
 static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_hash,
-                             uint64_t req_key_hash, const vulkend_spirv_output_t &spv,
+                             uint64_t req_key_hash, uint64_t compiler_build_hash,
+                             const vulkend_spirv_output_t &spv,
                              bool was_optimized = false) {
     if (!spv_disk_cache_enabled() || !req || req->code_hash == 0u || !spv.words || spv.word_count == 0u) {
         return;
@@ -333,6 +338,7 @@ static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_h
                 (spv.uses_bda_store ? kSpvDiskFlagBdaStore : 0u) |
                 (spv.uses_tls ? kSpvDiskFlagTls : 0u) |
                 (spv.skips_color_outputs ? kSpvDiskFlagSkipsColorOutputs : 0u);
+    hdr.compiler_build_hash = compiler_build_hash;
     hdr.spv_fnv1a = fnv1a_update(14695981039346656037ULL, spv.words,
                                  spv.word_count * sizeof(uint32_t));
 
@@ -442,7 +448,7 @@ void ShaderCache::prelift_worker_loop() {
 
         std::vector<uint32_t> disk_words;
         vulkend_spirv_output_t disk_meta{};
-        if (try_load_spv_from_disk(&job.req, job.sec_hash, job.disk_req_hash,
+        if (try_load_spv_from_disk(&job.req, job.sec_hash, job.disk_req_hash, job.compiler_build_hash,
                                    &disk_words, &disk_meta)) {
             spv_disk_hits_.fetch_add(1u, std::memory_order_relaxed);
             std::lock_guard<std::mutex> plk(prelift_mu_);
@@ -475,11 +481,11 @@ void ShaderCache::prelift_worker_loop() {
                     vulkend_spirv_output_t opt_out = tmp;
                     opt_out.words = opt_words.data();
                     opt_out.word_count = opt_words.size();
-                    save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, opt_out, /*was_optimized=*/true);
+                    save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, job.compiler_build_hash, opt_out, /*was_optimized=*/true);
                     entry.words = std::move(opt_words);
                 } else {
                     if (!spirv_opt_enabled()) {
-                        save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, tmp, /*was_optimized=*/false);
+                        save_spv_to_disk(&job.req, job.sec_hash, job.disk_req_hash, job.compiler_build_hash, tmp, /*was_optimized=*/false);
                     }
                     entry.words.assign(tmp.words, tmp.words + tmp.word_count);
                 }
@@ -502,14 +508,16 @@ void ShaderCache::prelift_worker_loop() {
 bool ShaderCache::prelift_async(const vulkend_shader_request_t *req) {
     if (!req || !req->code || req->code_bytes == 0u || req->code_hash == 0u) return false;
     std::string prov_name;
+    uint64_t comp_build_hash = 0u;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (providers_.empty()) return false;
         if (providers_[0].ops.name) prov_name = providers_[0].ops.name;
+        comp_build_hash = providers_[0].ops.compiler_build_hash;
     }
     const bool has_sec = (req->secondary_code != nullptr && req->secondary_bytes > 0u);
     const uint64_t sec_hash = has_sec ? vulkend_hash_code(req->secondary_code, req->secondary_bytes) : 0u;
-    const uint64_t disk_req_hash = hash_shader_request(req, sec_hash, prov_name.c_str());
+    const uint64_t disk_req_hash = hash_shader_request(req, sec_hash, prov_name.c_str(), comp_build_hash);
 
     std::lock_guard<std::mutex> plk(prelift_mu_);
     if (prelift_stop_) return false;
@@ -528,6 +536,7 @@ bool ShaderCache::prelift_async(const vulkend_shader_request_t *req) {
     job.req.secondary_code = nullptr;
     job.sec_hash = sec_hash;
     job.disk_req_hash = disk_req_hash;
+    job.compiler_build_hash = comp_build_hash;
     prelift_q_.push_back(std::move(job));
     prelift_cv_.notify_one();
     return true;
@@ -659,7 +668,8 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
             return false;
         }
         const char *prov_name = (!providers_.empty() && providers_[0].ops.name) ? providers_[0].ops.name : "";
-        const uint64_t disk_req_hash = hash_shader_request(req, sec_hash, prov_name);
+        const uint64_t comp_build_hash = !providers_.empty() ? providers_[0].ops.compiler_build_hash : 0u;
+        const uint64_t disk_req_hash = hash_shader_request(req, sec_hash, prov_name, comp_build_hash);
         bool prelift_hit = false;
         {
             std::lock_guard<std::mutex> plk(prelift_mu_);
@@ -673,7 +683,7 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
                 async_prelift_hits_.fetch_add(1u, std::memory_order_relaxed);
             }
         }
-        const bool loaded_from_disk = !prelift_hit && try_load_spv_from_disk(req, sec_hash, disk_req_hash,
+        const bool loaded_from_disk = !prelift_hit && try_load_spv_from_disk(req, sec_hash, disk_req_hash, comp_build_hash,
                                                                              &local_spirv, &spirv_out);
         if (loaded_from_disk) spv_disk_hits_.fetch_add(1u, std::memory_order_relaxed);
         const bool disk_hit = prelift_hit || loaded_from_disk;
@@ -736,12 +746,12 @@ bool ShaderCache::resolve_shader_module(const vulkend_shader_request_t *req,
                     spirv_out.word_count = local_spirv.size();
                     if (prov.ops.free_spirv) prov.ops.free_spirv(prov.ctx, &tmp);
                     used_provider = nullptr;
-                    save_spv_to_disk(req, sec_hash, disk_req_hash, spirv_out, /*was_optimized=*/true);
+                    save_spv_to_disk(req, sec_hash, disk_req_hash, comp_build_hash, spirv_out, /*was_optimized=*/true);
                 } else {
                     spirv_out = tmp;
                     used_provider = &prov;
                     if (!spirv_opt_enabled()) {
-                        save_spv_to_disk(req, sec_hash, disk_req_hash, spirv_out, /*was_optimized=*/false);
+                        save_spv_to_disk(req, sec_hash, disk_req_hash, comp_build_hash, spirv_out, /*was_optimized=*/false);
                     }
                 }
                 break;
@@ -931,10 +941,11 @@ bool ShaderCache::probe_fs_input_attachments(const vulkend_shader_request_t *fs_
 
     bool has_ia = false;
     const char *prov_name = (!providers_.empty() && providers_[0].ops.name) ? providers_[0].ops.name : "";
-    const uint64_t disk_req_hash = hash_shader_request(fs_req, sec_hash, prov_name);
+    const uint64_t comp_build_hash = !providers_.empty() ? providers_[0].ops.compiler_build_hash : 0u;
+    const uint64_t disk_req_hash = hash_shader_request(fs_req, sec_hash, prov_name, comp_build_hash);
     std::vector<uint32_t> disk_words;
     vulkend_spirv_output_t disk_meta{};
-    if (try_load_spv_from_disk(fs_req, sec_hash, disk_req_hash, &disk_words, &disk_meta)) {
+    if (try_load_spv_from_disk(fs_req, sec_hash, disk_req_hash, comp_build_hash, &disk_words, &disk_meta)) {
         spv_disk_hits_.fetch_add(1u, std::memory_order_relaxed);
         has_ia = spirv_has_input_attachment_cap(disk_words.data(), disk_words.size());
     } else {
@@ -954,10 +965,10 @@ bool ShaderCache::probe_fs_input_attachments(const vulkend_shader_request_t *fs_
                             vulkend_spirv_output_t opt_out = spirv_out;
                             opt_out.words = opt_words.data();
                             opt_out.word_count = opt_words.size();
-                            save_spv_to_disk(fs_req, sec_hash, disk_req_hash, opt_out, /*was_optimized=*/true);
+                            save_spv_to_disk(fs_req, sec_hash, disk_req_hash, comp_build_hash, opt_out, /*was_optimized=*/true);
                         }
                     } else {
-                        save_spv_to_disk(fs_req, sec_hash, disk_req_hash, spirv_out, /*was_optimized=*/false);
+                        save_spv_to_disk(fs_req, sec_hash, disk_req_hash, comp_build_hash, spirv_out, /*was_optimized=*/false);
                     }
                 }
                 if (p.ops.free_spirv) {

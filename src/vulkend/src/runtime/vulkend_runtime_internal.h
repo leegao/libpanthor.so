@@ -436,6 +436,7 @@ private:
         std::vector<uint8_t> sec_copy;
         uint64_t sec_hash = 0;
         uint64_t disk_req_hash = 0;
+        uint64_t compiler_build_hash = 0;
     };
     struct PreliftedSpirv {
         std::vector<uint32_t> words;

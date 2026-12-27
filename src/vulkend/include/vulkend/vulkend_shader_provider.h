@@ -158,6 +158,9 @@ typedef struct vulkend_shader_provider_ops {
     int (*execute_graphics_direct)(void *ctx,
                                    struct vulkend_mem *mem,
                                    const struct vulkend_graphics_pass *pass);
+    /* Optional compiler build fingerprint (0 if unset); mixed into spv_cache_v1 disk keys
+     * and verified in DiskSpvHeader so translator edits invalidate stale .spvc files. */
+    uint64_t compiler_build_hash;
 } vulkend_shader_provider_ops_t;
 
 #ifdef __cplusplus

@@ -1717,12 +1717,26 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
         }
         case VH_LOP_FNEG:
             // Pure bitwise sign-bit flip preserves sNaN payloads on both f32 and v2f16
-            // (avoids f16->f32->f16 sNaN quietening in software Vulkan drivers).
-            res = m.emit_bitwise_xor(t32, raw_s0, m.const_u32(is_v2 ? 0x80008000u : 0x80000000u));
+            // when unclamped/unswizzled, while honoring FADD-alias swz and clamp modifiers
+            // (e.g. DDK FADD.f32.clamp_0_inf -rN, -0.0 decoded as FNEG.f32 with cl=1).
+            if (is_v2) {
+                res = ctx.apply_v2f16_mod(raw_s0, insn.swz[0], false, true);
+                if (cl != 0u) res = ctx.emit_fclamp_v2f16_bits(res, cl);
+            } else {
+                res = ctx.apply_fp32_mod(raw_s0, insn.swz[0], false, true, false);
+                if (cl != 0u) res = ctx.emit_fclamp_f32_bits(res, cl);
+            }
             break;
         case VH_LOP_FABS:
-            // Pure bitwise sign-bit clear preserves sNaN payloads on both f32 and v2f16.
-            res = m.emit_bitwise_and(t32, raw_s0, m.const_u32(is_v2 ? 0x7FFF7FFFu : 0x7FFFFFFFu));
+            // Pure bitwise sign-bit clear preserves sNaN payloads on both f32 and v2f16
+            // when unclamped/unswizzled, while honoring FADD-alias swz and clamp modifiers.
+            if (is_v2) {
+                res = ctx.apply_v2f16_mod(raw_s0, insn.swz[0], true, false);
+                if (cl != 0u) res = ctx.emit_fclamp_v2f16_bits(res, cl);
+            } else {
+                res = ctx.apply_fp32_mod(raw_s0, insn.swz[0], true, false, false);
+                if (cl != 0u) res = ctx.emit_fclamp_f32_bits(res, cl);
+            }
             break;
         case VH_LOP_FRCP: {
             // Valhall FRCP flushes subnormals on input and output (matches sf32_frcp).
@@ -1965,6 +1979,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         case VH_LOP_V2F32_TO_V2F16:
             res = pack_v2i16(ctx, ctx.emit_f32_bits_to_f16_bits(raw_s0, true), ctx.emit_f32_bits_to_f16_bits(raw_s1, true));
+            if (cl != 0u) res = ctx.emit_fclamp_v2f16_bits(res, cl);
             break;
         case VH_LOP_V2F16_TO_V2S16: {
             const SpvId c_lo = m.const_i32(-32768);

@@ -1007,7 +1007,44 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
 
     /* Commit surviving pixels after discard + depth/stencil test. */
     uint8_t surviving = static_cast<uint8_t>(live_mask & (~gfx_ctx.discard_mask) & (~warp.discard_mask));
-    if (quad.quad_x == 0u && quad.quad_y == 0u) {
+    struct NterpTracePx {
+        bool enabled = false;
+        uint32_t x = 0, y = 0;
+        NterpTracePx() {
+            const char *env = std::getenv("PANTHOR_NTERP_TRACE_PX");
+            if (env && std::sscanf(env, "%u,%u", &x, &y) == 2) enabled = true;
+        }
+    };
+    static const NterpTracePx kTracePx;
+    if (kTracePx.enabled) {
+        for (uint8_t l = 0; l < 4u; ++l) {
+            uint32_t px = quad.quad_x + (l & 1u);
+            uint32_t py = quad.quad_y + ((l >> 1) & 1u);
+            if (px == kTracePx.x && py == kTracePx.y && ((surviving >> l) & 1u)) {
+                auto c = gfx_ctx.rt_color[0][l];
+                std::fprintf(stderr,
+                    "[nterp_trace_px] (%u,%u) frag_va=0x%llx insns=%zu rt0=(%.7f,%.7f,%.7f,%.7f) "
+                    "bary=(%.6f,%.6f,%.6f) fau_n=%u\n",
+                    px, py, static_cast<unsigned long long>(draw.frag_shader_va),
+                    frag_shader.insns.size(), c.x, c.y, c.z, c.w,
+                    quad.bary[l][0], quad.bary[l][1], quad.bary[l][2],
+                    frag_dctx.fau_word_count);
+                if (frag_dctx.fau_words && frag_dctx.fau_word_count > 0 && frag_shader.insns.size() > 1000) {
+                    static int fau_dumped = 0;
+                    if (fau_dumped < 1) {
+                        fau_dumped++;
+                        uint32_t nf = std::min<uint32_t>(frag_dctx.fau_word_count, 64u);
+                        std::fprintf(stderr, "[nterp_trace_fau] n=%u", nf);
+                        for (uint32_t fi = 0; fi < nf; ++fi) {
+                            float fv = 0.0f;
+                            std::memcpy(&fv, &frag_dctx.fau_words[fi], 4);
+                            std::fprintf(stderr, " [%u]=0x%08x(%.6g)", fi, frag_dctx.fau_words[fi], fv);
+                        }
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+            }
+        }
     }
     for (uint8_t l = 0; l < 4u; ++l) {
         if (((surviving >> l) & 1u) == 0u) continue;
@@ -1115,6 +1152,24 @@ static void rasterize_triangle_live(NterpVulkendAdapter &adapter,
     int32_t clip_y0 = static_cast<int32_t>(std::max(fb.min_y, draw.scissor_min_y));
     int32_t clip_x1 = static_cast<int32_t>(std::min(fb.max_x, draw.scissor_max_x));
     int32_t clip_y1 = static_cast<int32_t>(std::min(fb.max_y, draw.scissor_max_y));
+
+    struct NterpRoiFilter {
+        bool enabled = false;
+        int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        NterpRoiFilter() {
+            const char *env = std::getenv("PANTHOR_NTERP_ROI");
+            if (env && std::sscanf(env, "%d,%d,%d,%d", &x0, &y0, &x1, &y1) == 4) {
+                enabled = true;
+            }
+        }
+    };
+    static const NterpRoiFilter kRoi;
+    if (kRoi.enabled) {
+        clip_x0 = std::max(clip_x0, kRoi.x0);
+        clip_y0 = std::max(clip_y0, kRoi.y0);
+        clip_x1 = std::min(clip_x1, kRoi.x1);
+        clip_y1 = std::min(clip_y1, kRoi.y1);
+    }
 
     int32_t min_x = std::max(clip_x0, static_cast<int32_t>(std::floor(std::min({v0.x, v1.x, v2.x}))));
     int32_t min_y = std::max(clip_y0, static_cast<int32_t>(std::floor(std::min({v0.y, v1.y, v2.y}))));

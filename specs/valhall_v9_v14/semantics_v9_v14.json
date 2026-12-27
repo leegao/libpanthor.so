@@ -3928,7 +3928,7 @@
           "round": "rte",
           "ftz_out": false,
           "nan_mode": "canonical",
-          "clamp": false,
+          "clamp": true,
           "cmp_chain": "none",
           "imm_mode": "none",
           "mem_bytes": 0,
@@ -3969,7 +3969,7 @@
           "round": "rte",
           "ftz_out": false,
           "nan_mode": "canonical",
-          "clamp": false,
+          "clamp": true,
           "cmp_chain": "none",
           "imm_mode": "none",
           "mem_bytes": 0,
@@ -5609,7 +5609,7 @@
           "round": "rte",
           "ftz_out": false,
           "nan_mode": "canonical",
-          "clamp": false,
+          "clamp": true,
           "cmp_chain": "none",
           "imm_mode": "none",
           "mem_bytes": 0,
@@ -5650,7 +5650,7 @@
           "round": "rte",
           "ftz_out": false,
           "nan_mode": "canonical",
-          "clamp": false,
+          "clamp": true,
           "cmp_chain": "none",
           "imm_mode": "none",
           "mem_bytes": 0,
@@ -6338,7 +6338,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -6379,7 +6379,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -6420,7 +6420,7 @@
         "lane_bits": 32,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -6461,7 +6461,7 @@
         "lane_bits": 16,
         "stage_a": {
           "swz": "int_widen",
-          "abs_neg": false,
+          "abs_neg": true,
           "ftz_in": false,
           "not2": false,
           "not_res": false
@@ -24018,7 +24018,7 @@
           "round": "rte",
           "ftz_out": false,
           "nan_mode": "canonical",
-          "clamp": false,
+          "clamp": true,
           "cmp_chain": "none",
           "imm_mode": "none",
           "mem_bytes": 0,
