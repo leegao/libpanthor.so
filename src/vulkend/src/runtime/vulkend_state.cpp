@@ -6187,7 +6187,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             uint64_t uma_bda0 = 0;
             const bool is_uma = resolve_uma_bda(pi.host_ptr, &uma_bda0);
             constexpr size_t kMaxFauUmaSpan = 64u * 1024u * 1024u;
-            constexpr size_t kMaxFauCopySpan = 16u * 1024u * 1024u;
+            constexpr size_t kMaxFauCopySpan = 32u * 1024u * 1024u;
             const size_t max_span = is_uma ? kMaxFauUmaSpan : kMaxFauCopySpan;
             constexpr uint64_t kUserVaHi = 0x800000000000ULL;
             size_t span = 0;
@@ -8146,11 +8146,21 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     if (gfx_fault_count > 0u) {
         vulkend_page_info_t fpi{};
         const bool f_mapped = vulkend_mem_probe_page(mem_, pass->as_nr, gfx_fault_va & ~0xFFFULL, &fpi);
+        uint64_t f_host_bda = 0ULL;
+        const vulkend_mem_access_t probe_acc =
+            (gfx_fault_acc == VULKEND_FAULT_ACCESS_WRITE) ? VULKEND_ACCESS_WRITE : VULKEND_ACCESS_READ;
+        const bool f_bda_probed = f_mapped &&
+            vulkend_mem_bda_probe(mem_, pass->as_nr, gfx_fault_va & ~0xFFFULL, probe_acc, &f_host_bda);
+        const uint64_t f_radix_gen = vulkend_mem_bda_get_gen(mem_);
         std::fprintf(stderr,
-                     "[EMU_FAIL_LOUD] [BDA_FAULT] stage=graphics as=%u count=%u first_va=0x%llx pc=0x%x access=%u type=%u guest_mapped=%d perms=0x%x shader_hash=0x%llx\n",
+                     "[EMU_FAIL_LOUD] [BDA_FAULT] stage=graphics as=%u count=%u first_va=0x%llx pc=0x%x access=%u type=%u guest_mapped=%d perms=0x%x bda_probed=%d radix_gen=%llu cached_radix_gen=%llu persist_radix_gen=%llu shader_hash=0x%llx\n",
                      pass->as_nr, gfx_fault_count, (unsigned long long)gfx_fault_va,
                      gfx_fault_pc, gfx_fault_acc, gfx_fault_type,
                      f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u,
+                     f_bda_probed ? 1 : 0,
+                     static_cast<unsigned long long>(f_radix_gen),
+                     static_cast<unsigned long long>(batch_.cached_radix_gen),
+                     static_cast<unsigned long long>(persist_radix_.bda_gen),
                      static_cast<unsigned long long>(pass->vs_code_hash ^ pass->fs_code_hash));
         if (vulkend_strict_emu_enabled()) {
             const vulkend_fault_kind_t fkind = (gfx_fault_type == VULKEND_FAULT_MMU_PERMISSION)

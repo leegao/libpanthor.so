@@ -399,6 +399,74 @@ struct VulkendV142TestAccess {
 
         std::printf("PASS: test_v184_gfxrecon_correctness_unit_tests\n");
     }
+
+    static void run_v185_bda_span_and_repro_dir_tests() {
+        /* Gap 5: non-UMA FAU pointer spanning >16 MiB (e.g. unaligned 2048x2048x4 blit) stages tail pages. */
+        SlabMem mem;
+        constexpr size_t kSlabBytes = 20u * 1024u * 1024u;
+        CHECK(mem.init(kSlabBytes));
+
+        vulkend_config_t cfg{};
+        cfg.gpu_arch = 11u;
+        cfg.gpu_id = 0xB8A20000u;
+        cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+        cfg.enable_async_batching = true;
+        cfg.mem_ctx = &mem;
+        cfg.mem_ops.lookup_page = slab_lookup_page;
+        cfg.mem_ops.lookup_range = slab_lookup_range;
+
+        struct vulkend_mem *vmem = vulkend_mem_create(&cfg.mem_ops, cfg.mem_ctx);
+        CHECK(vmem != nullptr);
+        VulkanRuntime rt;
+        CHECK(rt.init(&cfg, vmem));
+        vulkend_shader_provider_ops_t prov{};
+        prov.name = "test_v185";
+        prov.translate_to_spirv = test_translate_spirv;
+        prov.free_spirv = test_free_spirv;
+        rt.shader_cache().add_provider(&prov, nullptr, 100);
+
+        vulkend_vertex_binding_t vbind{};
+        vbind.binding = 0u;
+        vbind.stride = 24u;
+        vbind.guest_va = mem.va(0x0);
+        vbind.size_bytes = 72u;
+        vulkend_vertex_attr_t vattrs[2]{};
+        vattrs[0] = {0u, 0u, VK_FORMAT_R32G32_SFLOAT, 0u};
+        vattrs[1] = {1u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, 8u};
+
+        const uint64_t src_va = mem.va(0x10800u); /* Non-4K-aligned start inside 20 MiB slab */
+        uint32_t fs_fau[2] = {
+            static_cast<uint32_t>(src_va & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(src_va >> 32),
+        };
+        const float clear_blk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        const float verts[18] = {
+            -1.0f, -1.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+             3.0f, -1.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+            -1.0f,  3.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+        };
+        std::memcpy(mem.ptr(0x0), verts, sizeof(verts));
+        vulkend_graphics_pass_t p = make_rgba_pass(mem.va(0x4000u), &vbind, vattrs, 16u, 16u, 64u,
+                                                   VK_ATTACHMENT_LOAD_OP_CLEAR, clear_blk, 3u);
+        p.fs_fau_words = fs_fau;
+        p.fs_fau_word_count = 2u;
+
+        vulkend_stats_t stats{};
+        CHECK(rt.exec_graphics(&p, &stats, nullptr, nullptr));
+
+        /* Tail page beyond base_page + 16 MiB must be registered in bda_radix while staged (Gap 5 fix). */
+        const uint64_t tail_va = (src_va & ~0xFFFULL) + (16u * 1024u * 1024u) + 4096u;
+        uint64_t host_bda = 0ULL;
+        CHECK(vulkend_mem_bda_probe(vmem, 0u, tail_va, VULKEND_ACCESS_READ, &host_bda));
+        CHECK(host_bda != 0ULL);
+
+        CHECK(rt.flush_pending(&stats) == 0);
+        rt.destroy();
+        vulkend_mem_destroy(vmem);
+        mem.destroy();
+
+        std::printf("PASS: test_v185_bda_span_and_repro_dir_tests\n");
+    }
 };
 
 }  // namespace vulkend::rt
@@ -543,6 +611,7 @@ static void test_p11_gpu_pass_timing_disabled_by_default() {
 int main() {
     vulkend::rt::VulkendV142TestAccess::run_p12_self_invalidation_unit_test();
     vulkend::rt::VulkendV142TestAccess::run_v184_gfxrecon_correctness_unit_tests();
+    vulkend::rt::VulkendV142TestAccess::run_v185_bda_span_and_repro_dir_tests();
     test_p13_non_page_multiple_rt_ww_and_prof_counters();
     test_p11_gpu_pass_timing_disabled_by_default();
     std::printf("ALL v142 VULKEND TESTS PASSED\n");

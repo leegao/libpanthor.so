@@ -12,6 +12,10 @@ FRAME_RE = re.compile(r"_frame_(\d+)\.png$")
 LOCKSTEP_DIFF_RE = re.compile(
     r"(VULKEND_GFX_LOCKSTEP|VULKEND_LOCKSTEP|LOCKSTEP)\s+DIFF\b.*"
 )
+GFX_LOCKSTEP_DIFF_RE = re.compile(r"VULKEND_GFX_LOCKSTEP\s+DIFF\b")
+COMP_LOCKSTEP_DIFF_RE = re.compile(r"(?:^|[^A-Za-z0-9_])(?:VULKEND_LOCKSTEP|LOCKSTEP)\s+DIFF\b")
+BDA_FAULT_RE = re.compile(r"\[BDA_FAULT\]")
+COMPUTE_REJECT_RE = re.compile(r"COMPUTE_REJECT")
 CTX_RE = re.compile(
     r"\[(nterp_csf_gfx|nterp_csf_bridge|vulkend_gfx|tex_stage|vulkend_attr)\]\s+"
     r"(PREPARE_VULKEND|VULKEND_ROUTE|VULKEND_GFX_ROUTE|VULKEND_GFX_FAIL_EARLY|"
@@ -166,6 +170,70 @@ def cmd_first_divergence(args: argparse.Namespace) -> int:
     return 0
 
 
+def summarize_replay_log(lines: list[str]) -> dict[str, object]:
+    bda_fault_count = 0
+    compute_reject_count = 0
+    gfx_lockstep_diffs = 0
+    comp_lockstep_diffs = 0
+    distinct_bda_faults: list[str] = []
+    seen_bda: set[str] = set()
+
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if BDA_FAULT_RE.search(line):
+            bda_fault_count += 1
+            if line not in seen_bda and len(distinct_bda_faults) < 16:
+                seen_bda.add(line)
+                distinct_bda_faults.append(line)
+        if COMPUTE_REJECT_RE.search(line):
+            compute_reject_count += 1
+        if GFX_LOCKSTEP_DIFF_RE.search(line):
+            gfx_lockstep_diffs += 1
+        elif COMP_LOCKSTEP_DIFF_RE.search(line):
+            comp_lockstep_diffs += 1
+
+    return {
+        "bda_fault_count": bda_fault_count,
+        "compute_reject_count": compute_reject_count,
+        "gfx_lockstep_diffs": gfx_lockstep_diffs,
+        "comp_lockstep_diffs": comp_lockstep_diffs,
+        "distinct_bda_faults": distinct_bda_faults,
+    }
+
+
+def cmd_summarize_log(args: argparse.Namespace) -> int:
+    log_path = Path(args.log)
+    if not log_path.is_file():
+        print(f"No log file found at {log_path}")
+        return 0
+
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    summary = summarize_replay_log(lines)
+
+    print("### Runtime Diagnostics Summary")
+    print()
+    print("| Metric | Count |")
+    print("| :--- | ---: |")
+    print(f"| `bda_fault_count` | `{summary['bda_fault_count']}` |")
+    print(f"| `compute_reject_count` | `{summary['compute_reject_count']}` |")
+    print(f"| `gfx_lockstep_diffs` | `{summary['gfx_lockstep_diffs']}` |")
+    print(f"| `comp_lockstep_diffs` | `{summary['comp_lockstep_diffs']}` |")
+
+    distinct_bda: list[str] = summary["distinct_bda_faults"]  # type: ignore[assignment]
+    if distinct_bda:
+        print()
+        print(f"<details><summary>Distinct [BDA_FAULT] signatures ({len(distinct_bda)})</summary>")
+        print()
+        print("```log")
+        for sig in distinct_bda:
+            print(sig)
+        print("```")
+        print("</details>")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="GFXReconstruct divergence and control diff helper")
     sub = p.add_subparsers(dest="subcmd", required=True)
@@ -182,6 +250,10 @@ def build_parser() -> argparse.ArgumentParser:
     pf = sub.add_parser("first-divergence", help="Extract first lockstep divergence from replay log")
     pf.add_argument("--log", required=True)
     pf.set_defaults(func=cmd_first_divergence)
+
+    ps = sub.add_parser("summarize-log", help="Summarize BDA faults, compute rejects, and lockstep diffs from replay log")
+    ps.add_argument("--log", required=True)
+    ps.set_defaults(func=cmd_summarize_log)
     return p
 
 

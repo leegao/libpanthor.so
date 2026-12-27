@@ -138,14 +138,24 @@ static void write_lockstep_repro_bundle(
     const std::vector<std::vector<uint8_t>> &initial_ssbos,
     const std::vector<std::vector<uint8_t>> &nterp_ssbos,
     const std::vector<std::vector<uint8_t>> &vk_ssbos) {
-    const char *root_env = std::getenv("VULKEND_REPRO_DIR");
+    const char *root_env = std::getenv("VULKEND_LOCKSTEP_REPRO_DIR");
+    if (!root_env || root_env[0] == '\0') {
+        root_env = std::getenv("VULKEND_REPRO_DIR");
+    }
     std::string root = (root_env && root_env[0] != '\0') ? root_env : "/tmp";
     char dir_buf[512];
     std::snprintf(dir_buf, sizeof(dir_buf), "%s/repro_shader_%016llx",
                   root.c_str(), static_cast<unsigned long long>(code_hash));
     std::string dir(dir_buf);
-    mkdir(root.c_str(), 0755);
-    mkdir(dir.c_str(), 0755);
+    auto mkdir_p = [](const std::string &path) {
+        for (size_t pos = 1; pos < path.size(); ++pos) {
+            if (path[pos] == '/') {
+                mkdir(path.substr(0, pos).c_str(), 0755);
+            }
+        }
+        mkdir(path.c_str(), 0755);
+    };
+    mkdir_p(dir);
 
     auto write_raw = [&](const char *fname, const void *data, size_t nbytes) {
         std::ofstream ofs(dir + "/" + fname, std::ios::binary);
@@ -3624,12 +3634,22 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
             if (env_.vulkend_debug || env_.strict_emu || log_distinct_fault) {
                 vulkend_page_info_t fpi{};
                 const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
+                uint64_t f_host_bda = 0ULL;
+                const vulkend_mem_access_t probe_acc =
+                    (faccess == VULKEND_FAULT_ACCESS_WRITE) ? VULKEND_ACCESS_WRITE : VULKEND_ACCESS_READ;
+                const bool f_bda_probed = f_mapped &&
+                    vulkend_mem_bda_probe(mem_, fc.as_nr, fva & ~0xFFFULL, probe_acc, &f_host_bda);
+                const uint64_t f_radix_gen = vulkend_mem_bda_get_gen(mem_);
                 std::fprintf(stderr,
-                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=async_slot slot=%u tl=%llu as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x shader_hash=0x%llx\n",
+                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=async_slot slot=%u tl=%llu as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x bda_probed=%d radix_gen=%llu cached_radix_gen=%llu persist_radix_gen=%llu shader_hash=0x%llx\n",
                              slot_idx, static_cast<unsigned long long>(waited_val),
                              fc.as_nr, ff->fault_count, static_cast<unsigned long long>(fva),
                              ff->fault_pc, static_cast<int>(faccess), ff->fault_type,
                              f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u,
+                             f_bda_probed ? 1 : 0,
+                             static_cast<unsigned long long>(f_radix_gen),
+                             static_cast<unsigned long long>(batch_.cached_radix_gen),
+                             static_cast<unsigned long long>(persist_radix_.bda_gen),
                              static_cast<unsigned long long>(fc.shader_hash));
             }
             if (!fc.fail_only_if_strict || env_.strict_emu) {
@@ -4812,11 +4832,21 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             if (env_.vulkend_debug || env_.strict_emu || log_distinct_fault) {
                 vulkend_page_info_t fpi{};
                 const bool f_mapped = vulkend_mem_probe_page(mem_, fc.as_nr, fva & ~0xFFFULL, &fpi);
+                uint64_t f_host_bda = 0ULL;
+                const vulkend_mem_access_t probe_acc =
+                    (faccess == VULKEND_FAULT_ACCESS_WRITE) ? VULKEND_ACCESS_WRITE : VULKEND_ACCESS_READ;
+                const bool f_bda_probed = f_mapped &&
+                    vulkend_mem_bda_probe(mem_, fc.as_nr, fva & ~0xFFFULL, probe_acc, &f_host_bda);
+                const uint64_t f_radix_gen = vulkend_mem_bda_get_gen(mem_);
                 std::fprintf(stderr,
-                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=batch as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x shader_hash=0x%llx\n",
+                             "[EMU_FAIL_LOUD] [BDA_FAULT] stage=batch as=%u count=%u first_va=0x%llx pc=0x%x access=%d type=%u guest_mapped=%d perms=0x%x bda_probed=%d radix_gen=%llu cached_radix_gen=%llu persist_radix_gen=%llu shader_hash=0x%llx\n",
                              fc.as_nr, ff->fault_count, static_cast<unsigned long long>(fva),
                              ff->fault_pc, static_cast<int>(faccess), ff->fault_type,
                              f_mapped ? 1 : 0, f_mapped ? fpi.perm_flags : 0u,
+                             f_bda_probed ? 1 : 0,
+                             static_cast<unsigned long long>(f_radix_gen),
+                             static_cast<unsigned long long>(batch_.cached_radix_gen),
+                             static_cast<unsigned long long>(persist_radix_.bda_gen),
                              static_cast<unsigned long long>(fc.shader_hash));
             }
             if (!fc.fail_only_if_strict || env_.strict_emu) {
@@ -7769,7 +7799,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
              * may have staged only part of a large staging ring buffer (e.g. DXVK 32-64 MiB upload BO). */
             const uint32_t page_perms = pi.perm_flags & (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
             constexpr size_t kMaxFauUmaSpan = 64u * 1024u * 1024u;
-            constexpr size_t kMaxFauCopySpan = 16u * 1024u * 1024u;
+            constexpr size_t kMaxFauCopySpan = 32u * 1024u * 1024u;
             /* Fast O(1) persistent GPU PT path before falling back to 4KB page-by-page walk. */
             if (env_.persistent_gpu_pt && env_.uma_zerocopy &&
                 job.as_nr < kMaxGpuPtAs && gpu_pts_[job.as_nr] && gpu_pts_[job.as_nr]->initialized()) {

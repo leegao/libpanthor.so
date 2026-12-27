@@ -282,6 +282,12 @@ jobs:
             display_name: 'DDK r54p3 (libmali_kbase_emu)'
             cmake_target: mali_kbase_emu
             prebuilt_target: ddk_r54p3
+            allow_failure: false
+          # Keep Spiritfall DDK soft-failed until upstream lifted DDK r54p3
+          # (mali_ddk_compilers-x86-64 release-v0.63-vulkan-icd) fixes its
+          # non-deterministic `malloc(): unaligned tcache chunk detected` flake.
+          - sample: spiritfall_mainmenu
+            driver: ddk_r54p3
             allow_failure: true
 
     steps:
@@ -465,6 +471,8 @@ jobs:
               export PANTHOR_VULKEND_LOCKSTEP=1
               export PANTHOR_VULKEND_LOCKSTEP_MAX_DRAWS="${PANTHOR_VULKEND_LOCKSTEP_MAX_DRAWS:-32}"
               export PANTHOR_VULKEND_LOCKSTEP_MAX_PIXELS="${PANTHOR_VULKEND_LOCKSTEP_MAX_PIXELS:-4096}"
+              mkdir -p "$PWD/lockstep_repro"
+              export VULKEND_LOCKSTEP_REPRO_DIR="$PWD/lockstep_repro"
               export PANTHOR_EXEC_DEBUG=2
               export MALI_SO_DEBUG_FLAGS=15
               export MALI_KBASE_STUB_TRACE=1
@@ -589,6 +597,8 @@ jobs:
           rm -f "$REPORT_FILE" "$DIFF_PNG"
 
           {
+            python3 tools/debugging/gfxrecon_diff.py summarize-log --log "$LOG_FILE"
+            echo ""
             if [[ "$EXEC_MODE" == "lockstep" ]]; then
               python3 tools/debugging/gfxrecon_diff.py first-divergence --log "$LOG_FILE"
               echo ""
@@ -613,6 +623,7 @@ jobs:
             gfxrecon_screenshots/*.png
             gfxrecon_replay_${{ matrix.sample }}_${{ matrix.driver }}.log
             gfxrecon_diff_report_${{ matrix.sample }}_${{ matrix.driver }}.md
+            lockstep_repro/**
           if-no-files-found: warn
           retention-days: 14
 

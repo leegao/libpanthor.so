@@ -74,6 +74,10 @@ add_test(
     NAME test_diff_equiv_traces
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diff_equiv_traces.py
 )
+add_test(
+    NAME test_gfxrecon_diff
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gfxrecon_diff.py
+)
 
 # Cross-driver / multi-ICD integration tests
 add_executable(test_m5_kbase_gpuprops_valhall_exec
