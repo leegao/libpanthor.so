@@ -1,0 +1,415 @@
+name: Publish GFXReconstruct Artifacts Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA to collect runs for (ignored if run_ids is set)
+        required: false
+        default: main
+        type: string
+      run_ids:
+        description: Optional comma- or space-separated workflow run IDs to package instead of resolving ref
+        required: false
+        default: ''
+        type: string
+      workflow:
+        description: Workflow file name or ID to query when run_ids is empty
+        required: false
+        default: vkcube_gfxrecon_panvk.yml
+        type: string
+      release_tag:
+        description: Rolling GitHub release tag to publish the .tar.xz archive to
+        required: false
+        default: gfxrecon-artifacts-latest
+        type: string
+      repo:
+        description: Optional OWNER/REPO override (defaults to current repository)
+        required: false
+        default: ''
+        type: string
+      include_job_logs:
+        description: Include full GitHub Actions job logs (gh_run.log)
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  actions: read
+  checks: read
+  contents: write
+
+concurrency:
+  group: publish-gfxrecon-release-${{ inputs.release_tag || 'gfxrecon-artifacts-latest' }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_REF: ${{ inputs.ref }}
+      INPUT_RUN_IDS: ${{ inputs.run_ids }}
+      INPUT_WORKFLOW: ${{ inputs.workflow }}
+      INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+      INPUT_REPO: ${{ inputs.repo }}
+      INPUT_INCLUDE_JOB_LOGS: ${{ inputs.include_job_logs }}
+      DEFAULT_REPO: ${{ github.repository }}
+      WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Collect GFXReconstruct runs and publish rolling release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPO="${INPUT_REPO:-$DEFAULT_REPO}"
+          REF="${INPUT_REF:-main}"
+          WORKFLOW="${INPUT_WORKFLOW:-vkcube_gfxrecon_panvk.yml}"
+          RELEASE_TAG="${INPUT_RELEASE_TAG:-gfxrecon-artifacts-latest}"
+          INCLUDE_JOB_LOGS="${INPUT_INCLUDE_JOB_LOGS:-true}"
+
+          TMP_DIR="$(mktemp -d -t gfxrecon_ci_pkg.XXXXXX)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          log() {
+            echo "[publish-gfxrecon-release] $*" >&2
+          }
+
+          RUN_IDS=()
+          COMMIT_SHA=""
+          SOURCE_DESC=""
+
+          if [[ -n "${INPUT_RUN_IDS//[,[:space:]]/}" ]]; then
+            read -r -a RAW_IDS <<<"$(printf '%s' "$INPUT_RUN_IDS" | tr ',' ' ')"
+            SEEN=" "
+            for rid in "${RAW_IDS[@]}"; do
+              [[ -z "$rid" ]] && continue
+              if ! [[ "$rid" =~ ^[0-9]+$ ]]; then
+                echo "ERROR: invalid run ID '${rid}' (expected numeric ID)." >&2
+                exit 1
+              fi
+              if [[ "$SEEN" != *" ${rid} "* ]]; then
+                SEEN="${SEEN}${rid} "
+                RUN_IDS+=("$rid")
+              fi
+            done
+            log "Using explicit run ID(s) on ${REPO}: ${RUN_IDS[*]}"
+            SOURCE_DESC="Explicit runs: ${RUN_IDS[*]}"
+          else
+            log "Resolving '${REF}' on ${REPO}..."
+            COMMIT_SHA="$(gh api "repos/${REPO}/commits/${REF}" --jq '.sha')"
+            log "Resolved commit SHA: ${COMMIT_SHA}"
+            SOURCE_DESC="Ref \`${REF}\` (\`${COMMIT_SHA}\`)"
+
+            mapfile -t RUN_IDS < <(
+              gh api "repos/${REPO}/actions/workflows/${WORKFLOW}/runs?head_sha=${COMMIT_SHA}&per_page=100" \
+                --jq '.workflow_runs | sort_by(.created_at) | .[].id'
+            )
+
+            if [[ ${#RUN_IDS[@]} -eq 0 ]]; then
+              echo "ERROR: no runs found for workflow '${WORKFLOW}' on commit ${COMMIT_SHA} (ref: ${REF})." >&2
+              exit 1
+            fi
+          fi
+
+          # Fetch metadata for each run and resolve COMMIT_SHA if using explicit run_ids.
+          RUNS_META_FILE="${TMP_DIR}/runs_meta.jsonl"
+          : >"$RUNS_META_FILE"
+          for run_id in "${RUN_IDS[@]}"; do
+            log "Fetching metadata for run ${run_id}..."
+            meta="$(gh api "repos/${REPO}/actions/runs/${run_id}")"
+            echo "$meta" >>"$RUNS_META_FILE"
+            if [[ -z "$COMMIT_SHA" ]]; then
+              run_sha="$(jq -r '.head_sha // empty' <<<"$meta")"
+              if [[ -n "$run_sha" ]]; then
+                COMMIT_SHA="$run_sha"
+              fi
+            fi
+          done
+
+          SHORT_SHA="${COMMIT_SHA:0:12}"
+          [[ -z "$SHORT_SHA" ]] && SHORT_SHA="unknown"
+
+          COMMIT_SUBJECT=""
+          if [[ -n "$COMMIT_SHA" ]]; then
+            COMMIT_SUBJECT="$(gh api "repos/${REPO}/commits/${COMMIT_SHA}" --jq '.commit.message | split("\n")[0]' 2>/dev/null || true)"
+          fi
+
+          BUNDLE_NAME="gfxrecon_ci_${SHORT_SHA}"
+          OUT_ROOT="${TMP_DIR}/${BUNDLE_NAME}"
+          mkdir -p "${OUT_ROOT}/runs"
+
+          SUMMARY_JSONL="${TMP_DIR}/runs_summary.jsonl"
+          : >"$SUMMARY_JSONL"
+
+          log "Processing ${#RUN_IDS[@]} run(s): ${RUN_IDS[*]}"
+
+          while IFS= read -r run_json; do
+            [[ -z "$run_json" ]] && continue
+            run_id="$(jq -r '.id' <<<"$run_json")"
+            event="$(jq -r '.event // "unknown"' <<<"$run_json")"
+            status="$(jq -r '.status // "unknown"' <<<"$run_json")"
+            conclusion="$(jq -r '.conclusion // ""' <<<"$run_json")"
+            url="$(jq -r '.html_url // ""' <<<"$run_json")"
+            log "  -> Run ${run_id} (${event}, status=${status}, conclusion=${conclusion:-'-'})"
+
+            run_dir="${OUT_ROOT}/runs/${run_id}_${event}"
+            art_dir="${run_dir}/artifacts"
+            mkdir -p "$art_dir"
+
+            # Save run + jobs metadata.
+            jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100" --jq '.jobs[]' 2>/dev/null | jq -s '.' || echo '[]')"
+            jq -n --argjson run "$run_json" --argjson jobs "$jobs_json" '{run: $run, jobs: $jobs}' >"${run_dir}/metadata.json"
+
+            # Save CLI summary if available.
+            if gh run view "$run_id" -R "$REPO" --verbose >"${run_dir}/summary.txt" 2>/dev/null && [[ -s "${run_dir}/summary.txt" ]]; then
+              log "     Saved CLI summary -> summary.txt"
+            else
+              rm -f "${run_dir}/summary.txt"
+            fi
+
+            # Download and extract all non-expired artifacts.
+            artifacts_json="$(
+              gh api --paginate "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100" \
+                --jq '.artifacts[] | select(.expired == false) | {id, name}' 2>/dev/null || true
+            )"
+            artifacts_error=""
+            if [[ -z "$artifacts_json" ]]; then
+              log "     No non-expired artifacts found for run ${run_id}"
+            else
+              while IFS= read -r art_line; do
+                [[ -z "$art_line" ]] && continue
+                art_id="$(jq -r '.id' <<<"$art_line")"
+                art_name="$(jq -r '.name' <<<"$art_line")"
+                safe_name="$(printf '%s' "$art_name" | tr -c 'A-Za-z0-9._-' '_')"
+                tmp_zip="${TMP_DIR}/art_${run_id}_${art_id}.zip"
+                dest_art_dir="${art_dir}/${safe_name}"
+                log "     Downloading artifact '${art_name}' (id=${art_id})"
+                if gh api "repos/${REPO}/actions/artifacts/${art_id}/zip" >"$tmp_zip"; then
+                  mkdir -p "$dest_art_dir"
+                  python3 - "$tmp_zip" "$dest_art_dir" <<'PY'
+          import sys, zipfile
+          zip_path, dest_dir = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              zf.extractall(dest_dir)
+          PY
+                  rm -f "$tmp_zip"
+                else
+                  rm -f "$tmp_zip"
+                  log "     WARNING: failed to download artifact '${art_name}' (id=${art_id})"
+                  artifacts_error="Failed to download one or more artifacts (including ${art_name})"
+                fi
+              done < <(jq -c '.' <<<"$artifacts_json")
+            fi
+
+            # Optional full GitHub Actions log.
+            job_log_rel=""
+            job_log_err=""
+            if [[ "$INCLUDE_JOB_LOGS" == "true" ]]; then
+              log_file="${run_dir}/gh_run.log"
+              if gh run view "$run_id" -R "$REPO" --log >"$log_file" 2>/dev/null && [[ -s "$log_file" ]]; then
+                job_log_rel="runs/${run_id}_${event}/gh_run.log"
+                log "     Saved full job log -> gh_run.log"
+              else
+                rm -f "$log_file"
+                job_log_err="gh run view --log unavailable"
+                log "     WARNING: full job log unavailable for run ${run_id}"
+              fi
+            fi
+
+            # Record run summary entry via Python (including extracted artifact file lists).
+            python3 - "$OUT_ROOT" "$art_dir" "$jobs_json" \
+              "$run_id" "$event" "$status" "$conclusion" "$url" \
+              "$artifacts_error" "$job_log_rel" "$job_log_err" >>"$SUMMARY_JSONL" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          out_root = Path(sys.argv[1])
+          art_dir = Path(sys.argv[2])
+          jobs = json.loads(sys.argv[3])
+          run_id = int(sys.argv[4])
+          event, status, conclusion, url = sys.argv[5:9]
+          artifacts_error, job_log_rel, job_log_err = sys.argv[9:12]
+
+          artifacts_info = []
+          if art_dir.is_dir():
+              for child in sorted(art_dir.iterdir()):
+                  if child.is_dir():
+                      files = [str(p.relative_to(out_root)) for p in sorted(child.rglob("*")) if p.is_file()]
+                      artifacts_info.append({"name": child.name, "files": files})
+
+          entry = {
+              "run_id": run_id,
+              "event": event,
+              "status": status,
+              "conclusion": conclusion,
+              "url": url,
+              "jobs": jobs,
+              "artifacts": artifacts_info,
+              "artifacts_error": artifacts_error,
+              "job_log": job_log_rel or None,
+              "job_log_error": job_log_err,
+          }
+          print(json.dumps(entry))
+          PY
+          done <"$RUNS_META_FILE"
+
+          # Generate manifest.json and INDEX.md (matches tools/debugging/package_gfxrecon_ci_artifacts.py).
+          python3 - "$OUT_ROOT" "$SUMMARY_JSONL" "$WORKFLOW" "$COMMIT_SHA" "$COMMIT_SUBJECT" <<'PY'
+          import datetime as dt
+          import json
+          import sys
+          from pathlib import Path
+
+          out_root = Path(sys.argv[1])
+          summary_jsonl = Path(sys.argv[2])
+          workflow, sha, commit_subject = sys.argv[3:6]
+
+          runs_summary = [json.loads(line) for line in summary_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+          packaged_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+          manifest = {
+              "workflow": workflow,
+              "commit": sha,
+              "commit_subject": commit_subject,
+              "packaged_at_utc": packaged_at,
+              "runs": runs_summary,
+          }
+          (out_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+          lines = [
+              "# GFXReconstruct CI Artifact Bundle",
+              "",
+              f"- **Workflow:** `{workflow}`",
+              f"- **Commit:** `{sha}` — {commit_subject}",
+              f"- **Packaged at (UTC):** `{packaged_at}`",
+              f"- **Runs included:** `{len(runs_summary)}`",
+              "",
+              "## Runs",
+              "",
+              "| Run ID | Event | Status | Conclusion | Artifacts | Job Log | URL |",
+              "| ---: | --- | --- | --- | ---: | --- | --- |",
+          ]
+          for r in runs_summary:
+              log_cell = f"`{r['job_log']}`" if r.get("job_log") else "unavailable"
+              lines.append(
+                  f"| {r['run_id']} | `{r['event']}` | `{r['status']}` | `{r['conclusion'] or '-'}` "
+                  f"| {len(r['artifacts'])} | {log_cell} | {r['url']} |"
+              )
+          lines.append("")
+
+          for r in runs_summary:
+              lines.append(f"## Run {r['run_id']} (`{r['event']}`, `{r['conclusion'] or r['status']}`)")
+              lines.append("")
+              if r.get("jobs"):
+                  lines.append("### Jobs")
+                  lines.append("")
+                  lines.append("| Job | Status | Conclusion |")
+                  lines.append("| --- | --- | --- |")
+                  for j in r["jobs"]:
+                      lines.append(f"| {j.get('name', '?')} | `{j.get('status', '?')}` | `{j.get('conclusion') or '-'}` |")
+                  lines.append("")
+
+              if r.get("artifacts_error"):
+                  lines.append(f"> Artifact download warning: `{r['artifacts_error']}`")
+                  lines.append("")
+
+              lines.append("### Artifacts & Logs")
+              lines.append("")
+              for art in r["artifacts"]:
+                  lines.append(f"- **`{art['name']}`**")
+                  for f in art["files"]:
+                      lines.append(f"  - `{f}`")
+              if r.get("job_log"):
+                  lines.append(f"- Full GitHub Actions log: `{r['job_log']}`")
+              elif r.get("job_log_error"):
+                  lines.append(f"- Full GitHub Actions log unavailable: `{r['job_log_error']}`")
+              lines.append("")
+
+          lines.extend([
+              "## Quick Debugging Commands",
+              "",
+              "```bash",
+              "# Check image stats (dimensions, SHA-256, magenta pixels) on a screenshot",
+              "python3 tools/debugging/check_image_stats.py <path/to/frame.png>",
+              "",
+              "# Re-run diff report against the bundled LVP control screenshots",
+              "python3 tools/debugging/gfxrecon_diff.py compare-frames \\",
+              "  --control-dir <run>/artifacts/gfxrecon-<sample>-lvp-control/control_screenshots \\",
+              "  --test-dir <run>/artifacts/gfxrecon-<sample>-panvk-screenshots/gfxrecon_screenshots \\",
+              "  --diff-out /tmp/first_diff.png",
+              "",
+              "# Extract first lockstep divergence from a replay log",
+              "python3 tools/debugging/gfxrecon_diff.py first-divergence \\",
+              "  --log <run>/artifacts/gfxrecon-<sample>-panvk-screenshots/gfxrecon_replay_<sample>_panvk.log",
+              "```",
+              "",
+          ])
+          (out_root / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
+          PY
+
+          DATE_STR="$(date -u +%Y%m%d)"
+          PRIMARY_RUN="${RUN_IDS[0]}"
+          OUT_NAME="gfxrecon_ci_${DATE_STR}_${SHORT_SHA}_${PRIMARY_RUN}.tar.xz"
+          OUT_ARCHIVE="${RUNNER_TEMP}/${OUT_NAME}"
+          rm -f "$OUT_ARCHIVE"
+
+          log "Creating archive ${OUT_NAME} (tar.xz -9)..."
+          XZ_OPT="-9 -T0" tar -cJf "$OUT_ARCHIVE" -C "$TMP_DIR" "$BUNDLE_NAME"
+
+          ls -lh "$OUT_ARCHIVE"
+
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+          {
+            echo "Rolling GFXReconstruct CI artifacts bundle (mirrors \`tools/debugging/package_gfxrecon_ci_artifacts.py\`)."
+            echo ""
+            echo "- **Source:** ${SOURCE_DESC}"
+            echo "- **Commit:** \`${COMMIT_SHA}\` — ${COMMIT_SUBJECT}"
+            echo "- **Workflow:** \`${WORKFLOW}\`"
+            echo "- **Repository:** \`${REPO}\`"
+            echo "- **Archive:** \`${OUT_NAME}\` (\`xz -9\`)"
+            echo "- **Updated:** $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- **Workflow run:** ${WORKFLOW_RUN_URL}"
+            echo "- **Run(s) included:** ${RUN_IDS[*]}"
+            echo ""
+            echo "Download & extract:"
+            echo "\`\`\`bash"
+            echo "gh release download ${RELEASE_TAG} -R ${GITHUB_REPOSITORY} -p '${OUT_NAME}' --clobber"
+            echo "tar -xJf '${OUT_NAME}'"
+            echo "\`\`\`"
+          } >"$NOTES_FILE"
+
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            log "Updating existing rolling release '${RELEASE_TAG}'..."
+            mapfile -t OLD_ASSETS < <(
+              gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --json assets \
+                --jq '.assets[] | select(.name | test("^gfxrecon_ci_.*\\.tar\\.xz$")) | .name'
+            )
+            for asset in "${OLD_ASSETS[@]}"; do
+              [[ -z "$asset" ]] && continue
+              if [[ "$asset" != "$OUT_NAME" ]]; then
+                log "  Removing previous asset '${asset}'..."
+                gh release delete-asset "$RELEASE_TAG" "$asset" -R "$GITHUB_REPOSITORY" --yes
+              fi
+            done
+            gh release upload "$RELEASE_TAG" "$OUT_ARCHIVE" -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --title "GFXReconstruct Artifacts (Rolling)" --notes-file "$NOTES_FILE" --prerelease
+          else
+            log "Creating rolling release '${RELEASE_TAG}'..."
+            gh release create "$RELEASE_TAG" "$OUT_ARCHIVE" \
+              -R "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "GFXReconstruct Artifacts (Rolling)" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease \
+              --latest=false
+          fi
+
+          {
+            echo "## Published GFXReconstruct Artifacts Release"
+            echo ""
+            cat "$NOTES_FILE"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          log "Done!"

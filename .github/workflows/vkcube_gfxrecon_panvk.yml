@@ -80,13 +80,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Lavapipe and GFXReconstruct runtime dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            python3 mesa-vulkan-drivers vulkan-tools \
-            liblz4-1 libzstd1 zlib1g \
-            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0 \
-            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1 \
+        uses: ./.github/actions/apt-install-cached
+        with:
+          cache-prefix: apt-debs-vkcube-gfxrecon
+          packages: |
+            python3 mesa-vulkan-drivers vulkan-tools
+            liblz4-1 libzstd1 zlib1g
+            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0
+            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1
             libwayland-client0 libx11-xcb1 libxkbcommon0 libxrandr2
 
       - name: Download GFXReconstruct and sample .gfxr trace
@@ -288,14 +289,15 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install build, Lavapipe, and GFXReconstruct runtime dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang cmake ninja-build python3 python3-numpy python3-pil \
-            mesa-vulkan-drivers libvulkan-dev vulkan-tools \
-            liblz4-1 libzstd1 zlib1g \
-            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0 \
-            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1 \
+        uses: ./.github/actions/apt-install-cached
+        with:
+          cache-prefix: apt-debs-vkcube-gfxrecon
+          packages: |
+            clang cmake ninja-build python3 python3-numpy python3-pil
+            mesa-vulkan-drivers libvulkan-dev vulkan-tools
+            liblz4-1 libzstd1 zlib1g
+            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0
+            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1
             libwayland-client0 libx11-xcb1 libxkbcommon0 libxrandr2
 
       - name: Detect Lavapipe host ICD library

@@ -1,0 +1,112 @@
+name: Install apt packages with cached .deb files
+description: Installs apt packages using a cached .deb archive directory to avoid slow/flaky mirror downloads in GitHub Actions.
+
+inputs:
+  packages:
+    description: Space- or newline-separated list of apt packages to install
+    required: true
+  cache-prefix:
+    description: Cache key prefix for grouping compatible apt caches
+    required: false
+    default: apt-debs
+  update:
+    description: Run apt-get update before installing
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare apt cache metadata
+      id: prep
+      shell: bash
+      env:
+        INPUT_PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -euo pipefail
+        CACHE_DIR="${RUNNER_TEMP}/apt-cache-debs"
+        mkdir -p "${CACHE_DIR}/partial"
+        # Normalize package list into sorted unique tokens for a stable cache key.
+        PKG_LIST="$(printf '%s\n' "$INPUT_PACKAGES" | tr -s '[:space:]' '\n' | grep -v '^$' | sort -u)"
+        PKG_HASH="$(printf '%s\n' "$PKG_LIST" | sha256sum | cut -c1-16)"
+        {
+          echo "cache_dir=${CACHE_DIR}"
+          echo "pkg_hash=${PKG_HASH}"
+          echo "packages=$(printf '%s' "$PKG_LIST" | tr '\n' ' ')"
+        } >>"$GITHUB_OUTPUT"
+
+    - name: Restore cached .deb files
+      id: cache-restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.prep.outputs.cache_dir }}
+        key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.prep.outputs.pkg_hash }}-
+        restore-keys: |
+          ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.prep.outputs.pkg_hash }}-
+          ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Install apt packages
+      id: install
+      shell: bash
+      env:
+        CACHE_DIR: ${{ steps.prep.outputs.cache_dir }}
+        PKGS: ${{ steps.prep.outputs.packages }}
+        DO_UPDATE: ${{ inputs.update }}
+        CACHE_PREFIX: ${{ inputs.cache-prefix }}
+        PKG_HASH: ${{ steps.prep.outputs.pkg_hash }}
+        MATCHED_KEY: ${{ steps.cache-restore.outputs.cache-matched-key }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${CACHE_DIR}/partial"
+
+        manifest() {
+          find "$CACHE_DIR" -maxdepth 1 -type f -name '*.deb' -printf '%f %s\n' | sort
+        }
+
+        BEFORE="$(manifest)"
+        APT_OPTS=(
+          -o "Dir::Cache::Archives=${CACHE_DIR}"
+          -o "Acquire::Retries=5"
+          -o "Acquire::http::Timeout=30"
+          -o "Acquire::https::Timeout=30"
+        )
+
+        if [[ "$DO_UPDATE" == "true" ]]; then
+          sudo apt-get update "${APT_OPTS[@]}"
+        fi
+
+        # shellcheck disable=SC2086
+        sudo apt-get install -y --no-install-recommends "${APT_OPTS[@]}" $PKGS
+
+        # Drop superseded .deb versions that are no longer in the repository index.
+        sudo apt-get autoclean "${APT_OPTS[@]}" >/dev/null 2>&1 || true
+
+        # Clean up lock/partial and restore ownership so actions/cache can archive cleanly.
+        sudo rm -rf "${CACHE_DIR}/partial" "${CACHE_DIR}/lock"
+        sudo chown -R "$(id -u):$(id -g)" "$CACHE_DIR"
+
+        AFTER="$(manifest)"
+        DEB_COUNT="$(find "$CACHE_DIR" -maxdepth 1 -type f -name '*.deb' | wc -l)"
+        echo "Cached .deb files: ${DEB_COUNT}"
+
+        if [[ "$BEFORE" != "$AFTER" && -n "$AFTER" ]]; then
+          AFTER_HASH="$(printf '%s\n' "$AFTER" | sha256sum | cut -c1-16)"
+          NEW_KEY="${CACHE_PREFIX}-${RUNNER_OS}-${RUNNER_ARCH}-${PKG_HASH}-${AFTER_HASH}"
+          if [[ "$NEW_KEY" != "$MATCHED_KEY" ]]; then
+            echo "save_cache=true" >>"$GITHUB_OUTPUT"
+            echo "new_key=${NEW_KEY}" >>"$GITHUB_OUTPUT"
+            echo "Cache updated; will save under key ${NEW_KEY}"
+          else
+            echo "save_cache=false" >>"$GITHUB_OUTPUT"
+          fi
+        else
+          echo "save_cache=false" >>"$GITHUB_OUTPUT"
+          echo "Cache unchanged; skipping upload."
+        fi
+
+    - name: Save updated .deb cache
+      if: steps.install.outputs.save_cache == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.prep.outputs.cache_dir }}
+        key: ${{ steps.install.outputs.new_key }}
