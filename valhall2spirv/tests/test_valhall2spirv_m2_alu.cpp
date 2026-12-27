@@ -1095,7 +1095,43 @@ void test_m1_1_frexp_fpclass_fsincos_lockstep(LavapipeComputeRunner &vk) {
         }
     }
 
-    std::printf("[PASS] M1.1 FREXPE/FREXPM (all 3 special modes), FPCLASS (all 10 classes), FSINCOS_OFFSET lockstep vs nterp: 0 diffs\n");
+    // 5. v178: FSIN_TABLE.u6 & FCOS_TABLE.u6 (offset=0 and offset=1) lockstep vs nterp,
+    // including DDK range-reduction bit patterns (0x49400000 | u6) where upper bits must be masked.
+    {
+        const uint32_t kTableInputs[] = {
+            0x00000000u, 0x00000001u, 0x00000008u, 0x00000010u,
+            0x00000018u, 0x00000020u, 0x00000030u, 0x0000003Fu,
+            0x49400000u, 0x49400005u, 0x49400010u, 0x4940001Fu,
+            0x49400020u, 0x4940002Au, 0x49400037u, 0x4940003Fu,
+            0x7FC00007u, 0xFFFFFFFFu,
+        };
+        const uint32_t kTN = static_cast<uint32_t>(sizeof(kTableInputs) / sizeof(kTableInputs[0]));
+        std::vector<uint32_t> tin(kTN * 4u, 0u);
+        for (uint32_t i = 0; i < kTN; ++i) tin[i * 4u + 1u] = kTableInputs[i];
+
+        const char *ops[2] = {"FSIN_TABLE", "FCOS_TABLE"};
+        for (const char *op : ops) {
+            for (uint32_t off = 0u; off <= 1u; ++off) {
+                const uint64_t w = encode_spec(op, "u6", 11u) | (static_cast<uint64_t>(off) << 30);
+                const auto spv = build_batched_alu_shader(w, 11u, kTN);
+                const auto got = vk.run_compute(spv, tin, kTN, 1u);
+                for (uint32_t i = 0; i < kTN; ++i) {
+                    const uint32_t ref = eval_nterp_single(w, 11u, 0u, kTableInputs[i], 0u, 0u);
+                    float fg = 0.0f, fr = 0.0f;
+                    std::memcpy(&fg, &got[i], 4u);
+                    std::memcpy(&fr, &ref, 4u);
+                    const float err = std::fabs(fg - fr);
+                    if (!(err <= 1e-5f)) {
+                        std::fprintf(stderr, "  %s.u6(off=%u) diff at [%u] x=0x%08x: spv=%g(0x%08x) nterp=%g(0x%08x) err=%g\n",
+                                     op, off, i, kTableInputs[i], fg, got[i], fr, ref, err);
+                        CHECK(err <= 1e-5f);
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("[PASS] M1.1 FREXPE/FREXPM (all 3 special modes), FPCLASS (all 10 classes), FSINCOS_OFFSET, FSIN_TABLE/FCOS_TABLE lockstep vs nterp: 0 diffs\n");
 }
 
 

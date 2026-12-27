@@ -102,8 +102,9 @@ uint32_t sf32_frsq_approx(uint32_t x) noexcept;
 uint32_t sf32_fexp(uint32_t x) noexcept;
 uint32_t sf32_fexp_q824(uint32_t q824_bits) noexcept;
 uint32_t sf32_flogd(uint32_t x) noexcept;
-uint32_t sf32_fsin_table(uint32_t x) noexcept;
-uint32_t sf32_fcos_table(uint32_t x) noexcept;
+uint32_t sf32_fsin_table(uint32_t x, bool offset = false) noexcept;
+uint32_t sf32_fcos_table(uint32_t x, bool offset = false) noexcept;
+uint32_t sf32_fsincos(uint32_t x, bool is_sin) noexcept;
 uint32_t sf32_fsincos_offset(uint32_t x) noexcept;
 
 // Cube map helpers

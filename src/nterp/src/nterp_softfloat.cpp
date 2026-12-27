@@ -546,14 +546,29 @@ uint32_t sf32_flogd(uint32_t x) noexcept {
     return f2u(static_cast<float>(lg / (static_cast<double>(m) - 1.0)));
 }
 
-uint32_t sf32_fsin_table(uint32_t x) noexcept {
-    if (f32_is_nan(x)) return x | 0x00400000u;
-    return f2u(static_cast<float>(std::sin(static_cast<double>(u2f(x)))));
+uint32_t sf32_fsin_table(uint32_t x, bool offset) noexcept {
+    // Valhall FSIN_TABLE.u6: low 6 bits index a 64-entry full-circle sine table
+    // at pi/32 rad steps (16 steps per pi/2 quadrant). Bit 30 (.offset) adds +0.5 step.
+    const uint32_t idx = x & 0x3Fu;
+    constexpr double kPiOver32 = 3.14159265358979323846 / 32.0;
+    const double theta = (static_cast<double>(idx) + (offset ? 0.5 : 0.0)) * kPiOver32;
+    return f2u(static_cast<float>(std::sin(theta)));
 }
 
-uint32_t sf32_fcos_table(uint32_t x) noexcept {
+uint32_t sf32_fcos_table(uint32_t x, bool offset) noexcept {
+    // Valhall FCOS_TABLE.u6: low 6 bits index a 64-entry full-circle cosine table
+    // at pi/32 rad steps (16 steps per pi/2 quadrant). Bit 30 (.offset) adds +0.5 step.
+    const uint32_t idx = x & 0x3Fu;
+    constexpr double kPiOver32 = 3.14159265358979323846 / 32.0;
+    const double theta = (static_cast<double>(idx) + (offset ? 0.5 : 0.0)) * kPiOver32;
+    return f2u(static_cast<float>(std::cos(theta)));
+}
+
+uint32_t sf32_fsincos(uint32_t x, bool is_sin) noexcept {
+    // Valhall v14 FSINCOS.f32: bit 30 selects 0=cos, 1=sin on IEEE-754 f32 input.
     if (f32_is_nan(x)) return x | 0x00400000u;
-    return f2u(static_cast<float>(std::cos(static_cast<double>(u2f(x)))));
+    const double d = static_cast<double>(u2f(x));
+    return f2u(static_cast<float>(is_sin ? std::sin(d) : std::cos(d)));
 }
 
 uint32_t sf32_fsincos_offset(uint32_t x) noexcept {

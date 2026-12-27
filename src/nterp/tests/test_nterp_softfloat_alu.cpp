@@ -263,5 +263,52 @@ int main() {
     }
         test_flogd_zero_pos_inf();
     test_fround_modes_and_sign_mods();
+
+    // Checkpoint v178: FSIN_TABLE.u6 / FCOS_TABLE.u6 64-entry u6 table semantics
+    // + DDK r54p3 range-reduction & 2nd-order Taylor reconstruction of sin(x) / cos(x).
+    {
+        constexpr double kPi = 3.14159265358979323846;
+        for (uint32_t idx = 0u; idx < 64u; ++idx) {
+            // Upper bits from DDK fma(x, 2/pi, 1.5*2^19) = 0x49400000 must be ignored.
+            const uint32_t raw_ddk = 0x49400000u | idx;
+            const float s_got = u2f(sf32_fsin_table(raw_ddk, false));
+            const float c_got = u2f(sf32_fcos_table(raw_ddk, false));
+            const float s_ref = static_cast<float>(std::sin(static_cast<double>(idx) * (kPi / 32.0)));
+            const float c_ref = static_cast<float>(std::cos(static_cast<double>(idx) * (kPi / 32.0)));
+            CHECK(std::fabs(s_got - s_ref) < 1e-6f);
+            CHECK(std::fabs(c_got - c_ref) < 1e-6f);
+
+            // Bit 30 (.offset) adds +0.5 step (pi/64 rad).
+            const float so_got = u2f(sf32_fsin_table(raw_ddk, true));
+            const float co_got = u2f(sf32_fcos_table(raw_ddk, true));
+            const float so_ref = static_cast<float>(std::sin((static_cast<double>(idx) + 0.5) * (kPi / 32.0)));
+            const float co_ref = static_cast<float>(std::cos((static_cast<double>(idx) + 0.5) * (kPi / 32.0)));
+            CHECK(std::fabs(so_got - so_ref) < 1e-6f);
+            CHECK(std::fabs(co_got - co_ref) < 1e-6f);
+        }
+
+        // Exact DDK r54p3 Taylor sequence (from aio_dx11_planet sky shader):
+        //   t = fma(x, 2/pi, 786432.0f)        // 1.5 * 2^19 -> 1 ULP = 1/16 quadrant
+        //   k = t - 786432.0f
+        //   r = fma(k, -pi/2, x)
+        //   S = FSIN_TABLE.u6(bits(t)), C = FCOS_TABLE.u6(bits(t))
+        //   sin(x) ~= S + r*C - 0.5*r*r*S
+        //   cos(x) ~= C - r*S - 0.5*r*r*C
+        const float angles[] = {-5.0f, -2.5f, -1.0f, -0.25f, 0.0f, 0.37f, 1.0f, 1.5707963f, 2.71828f, 3.1415926f, 6.0f, 12.34f};
+        for (float x : angles) {
+            const float t = std::fmaf(x, 0.636619747f, 786432.0f);
+            const float k = t - 786432.0f;
+            const float r = std::fmaf(k, -1.57079637f, x);
+            const uint32_t tb = f2u(t);
+            const float S = u2f(sf32_fsin_table(tb, false));
+            const float C = u2f(sf32_fcos_table(tb, false));
+            const float half_r2 = 0.5f * r * r;
+            const float sin_est = S + r * C - half_r2 * S;
+            const float cos_est = C - r * S - half_r2 * C;
+            CHECK(std::fabs(sin_est - std::sin(x)) < 1e-4f);
+            CHECK(std::fabs(cos_est - std::cos(x)) < 1e-4f);
+        }
+        std::printf("[PASS] v178: FSIN_TABLE.u6 / FCOS_TABLE.u6 64-entry table, .offset, & DDK Taylor trig verified\n");
+    }
     return 0;
 }

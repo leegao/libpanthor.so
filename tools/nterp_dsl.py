@@ -1078,10 +1078,14 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
                               static_cast<NterpFrexpSpecial>(insn.special & 3u));
             break;
         case NTERP_EOP_FSIN_TABLE:
-            res = sf32_fsin_table(raw_s0);
+            if (insn.opcode == NTERP_OP_FSINCOS_f32) {
+                res = sf32_fsincos(raw_s0, ((insn.raw >> 30) & 1u) != 0u);
+            } else {
+                res = sf32_fsin_table(raw_s0, ((insn.raw >> 30) & 1u) != 0u);
+            }
             break;
         case NTERP_EOP_FCOS_TABLE:
-            res = sf32_fcos_table(raw_s0);
+            res = sf32_fcos_table(raw_s0, ((insn.raw >> 30) & 1u) != 0u);
             break;
         case NTERP_EOP_FSINCOS_OFFSET:
             res = sf32_fsincos_offset(raw_s0);
@@ -2849,9 +2853,21 @@ def z3_eval_alu32_insn(
         q_bv = z3.fpToIEEEBV(z3.fpDiv(z3.RNE(), lg_fp, dm_fp))
         core = z3.If(m_bv == z3.BitVecVal(0x3F800000, 32), z3.BitVecVal(0x3FB8AA3B, 32), q_bv)
     elif op == "fsin_table":
-        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_sin_f32", 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
+        if entry["name"] == "FSINCOS":
+            uf_sc = "glsl_sin_f32" if ((word >> 30) & 1) != 0 else "glsl_cos_f32"
+            core = z3.fpToIEEEBV(_z3_sfu_uf(uf_sc, 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
+        else:
+            idx_fp = z3.fpUnsignedToFP(z3.RNE(), raw_s0 & z3.BitVecVal(0x3F, 32), z3.Float32())
+            if ((word >> 30) & 1) != 0:
+                idx_fp = z3.fpAdd(z3.RNE(), idx_fp, z3.fpBVToFP(z3.BitVecVal(0x3F000000, 32), z3.Float32()))
+            theta_fp = z3.fpMul(z3.RNE(), idx_fp, z3.fpBVToFP(z3.BitVecVal(0x3DC90FDB, 32), z3.Float32()))
+            core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_sin_f32", 1)(theta_fp))
     elif op == "fcos_table":
-        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_cos_f32", 1)(z3.fpBVToFP(raw_s0, z3.Float32())))
+        idx_fp = z3.fpUnsignedToFP(z3.RNE(), raw_s0 & z3.BitVecVal(0x3F, 32), z3.Float32())
+        if ((word >> 30) & 1) != 0:
+            idx_fp = z3.fpAdd(z3.RNE(), idx_fp, z3.fpBVToFP(z3.BitVecVal(0x3F000000, 32), z3.Float32()))
+        theta_fp = z3.fpMul(z3.RNE(), idx_fp, z3.fpBVToFP(z3.BitVecVal(0x3DC90FDB, 32), z3.Float32()))
+        core = z3.fpToIEEEBV(_z3_sfu_uf("glsl_cos_f32", 1)(theta_fp))
     elif op == "fround":
         rm = (word >> 30) & 3
         zrm = z3.RNE() if rm == 0 else (z3.RTZ() if rm == 1 else (z3.RTN() if rm == 2 else z3.RTP()))

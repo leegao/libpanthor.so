@@ -1396,10 +1396,14 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
                               static_cast<NterpFrexpSpecial>(insn.special & 3u));
             break;
         case NTERP_EOP_FSIN_TABLE:
-            res = sf32_fsin_table(raw_s0);
+            if (insn.opcode == NTERP_OP_FSINCOS_f32) {
+                res = sf32_fsincos(raw_s0, ((insn.raw >> 30) & 1u) != 0u);
+            } else {
+                res = sf32_fsin_table(raw_s0, ((insn.raw >> 30) & 1u) != 0u);
+            }
             break;
         case NTERP_EOP_FCOS_TABLE:
-            res = sf32_fcos_table(raw_s0);
+            res = sf32_fcos_table(raw_s0, ((insn.raw >> 30) & 1u) != 0u);
             break;
         case NTERP_EOP_FSINCOS_OFFSET:
             res = sf32_fsincos_offset(raw_s0);

@@ -1831,12 +1831,35 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_FSIN_TABLE: {
-            const SpvId args[1] = {m.emit_bitcast(tf32, raw_s0)};
-            res = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Sin, args));
+            if (insn.opcode == VH_OP_FSINCOS_f32) {
+                const bool is_sin = ((insn.raw >> 30) & 1u) != 0u;
+                const SpvId args[1] = {m.emit_bitcast(tf32, raw_s0)};
+                res = m.emit_bitcast(
+                    t32, m.emit_glsl_ext(tf32, is_sin ? spv::GLSLstd450::Sin : spv::GLSLstd450::Cos, args));
+            } else {
+                // Valhall FSIN_TABLE.u6: low 6 bits index a 64-entry full-circle sine table
+                // at pi/32 rad steps (16 steps per pi/2 quadrant). Bit 30 (.offset) adds +0.5 step.
+                const SpvId idx_u = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x3Fu));
+                SpvId idx_f = m.emit_convert_u_to_f(tf32, idx_u);
+                if (((insn.raw >> 30) & 1u) != 0u) {
+                    idx_f = m.emit_f_add(tf32, idx_f, m.const_f32_bits(0x3F000000u));
+                }
+                const SpvId theta = m.emit_f_mul(tf32, idx_f, m.const_f32_bits(0x3DC90FDBu));  // pi / 32.0f
+                const SpvId args[1] = {theta};
+                res = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Sin, args));
+            }
             break;
         }
         case VH_LOP_FCOS_TABLE: {
-            const SpvId args[1] = {m.emit_bitcast(tf32, raw_s0)};
+            // Valhall FCOS_TABLE.u6: low 6 bits index a 64-entry full-circle cosine table
+            // at pi/32 rad steps (16 steps per pi/2 quadrant). Bit 30 (.offset) adds +0.5 step.
+            const SpvId idx_u = m.emit_bitwise_and(t32, raw_s0, m.const_u32(0x3Fu));
+            SpvId idx_f = m.emit_convert_u_to_f(tf32, idx_u);
+            if (((insn.raw >> 30) & 1u) != 0u) {
+                idx_f = m.emit_f_add(tf32, idx_f, m.const_f32_bits(0x3F000000u));
+            }
+            const SpvId theta = m.emit_f_mul(tf32, idx_f, m.const_f32_bits(0x3DC90FDBu));  // pi / 32.0f
+            const SpvId args[1] = {theta};
             res = m.emit_bitcast(t32, m.emit_glsl_ext(tf32, spv::GLSLstd450::Cos, args));
             break;
         }

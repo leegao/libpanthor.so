@@ -318,6 +318,20 @@ def _prove_sfu_ulp_bounds(
             sfu_fp = z3.fpBVToFP(z3.If(m_bv == z3.BitVecVal(0x3F800000, 32), z3.BitVecVal(0x3FB8AA3B, 32), q_bv), z3.Float32())
             ideal_fn = z3.Function("ideal_flogd_f32", z3.Float32(), z3.Float32())
             ideal_fp = ideal_fn(x_fp)
+        elif op_name in ("fsin_table", "fcos_table"):
+            if sp["name"] == "FSINCOS":
+                uf_sc = "glsl_sin_f32" if ((word >> 30) & 1) != 0 else "glsl_cos_f32"
+                sfu_fp = nz3._z3_sfu_uf(uf_sc, 1)(x_fp)
+                ideal_fn = z3.Function(f"ideal_{uf_sc}", z3.Float32(), z3.Float32())
+                ideal_fp = ideal_fn(x_fp)
+            else:
+                idx_fp = z3.fpUnsignedToFP(z3.RNE(), regs[1] & z3.BitVecVal(0x3F, 32), z3.Float32())
+                if ((word >> 30) & 1) != 0:
+                    idx_fp = z3.fpAdd(z3.RNE(), idx_fp, z3.fpBVToFP(z3.BitVecVal(0x3F000000, 32), z3.Float32()))
+                theta_fp = z3.fpMul(z3.RNE(), idx_fp, z3.fpBVToFP(z3.BitVecVal(0x3DC90FDB, 32), z3.Float32()))
+                sfu_fp = nz3._z3_sfu_uf(uf_name, 1)(theta_fp)
+                ideal_fn = z3.Function(f"ideal_{op_name}_u6", z3.Float32(), z3.Float32())
+                ideal_fp = ideal_fn(theta_fp)
         else:
             sfu_fp = nz3._z3_sfu_uf(uf_name, 1)(x_fp)
             ideal_fn = z3.Function(f"ideal_{op_name}_f32", z3.Float32(), z3.Float32())
