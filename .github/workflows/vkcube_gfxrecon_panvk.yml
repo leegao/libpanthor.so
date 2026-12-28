@@ -585,24 +585,26 @@ jobs:
               export PANTHOR_VULKEND_LOCKSTEP_MAX_PIXELS="${PANTHOR_VULKEND_LOCKSTEP_MAX_PIXELS:-4096}"
               mkdir -p "$PWD/lockstep_repro"
               export VULKEND_LOCKSTEP_REPRO_DIR="$PWD/lockstep_repro"
-              export PANTHOR_EXEC_DEBUG=2
-              export MALI_SO_DEBUG_FLAGS=15
-              export MALI_KBASE_STUB_TRACE=1
-              export MALI_BIONIC_LOGCAT=1
-              export MALI_AOT_ICD_LOG=1
-              export MALI_EMU_LOG_LEVEL=trace
+              export PANTHOR_EXEC_DEBUG=1
+              export MALI_SO_DEBUG_FLAGS=0
+              export MALI_KBASE_STUB_TRACE=0
+              export MALI_BIONIC_LOGCAT=0
+              export MALI_AOT_ICD_LOG=0
+              export MALI_EMU_LOG_LEVEL=error
+              export MALI_EMU_UNWIND_ON_ERROR=1
               ;;
             *)
               export PANTHOR_EXEC_BACKEND=valhall2spirv
               export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0
               export PANTHOR_VULKEND_LOCKSTEP=0
               export PANTHOR_STRICT_EMU=1
-              export PANTHOR_EXEC_DEBUG=2
-              export MALI_SO_DEBUG_FLAGS=15
-              export MALI_KBASE_STUB_TRACE=1
-              export MALI_BIONIC_LOGCAT=1
-              export MALI_AOT_ICD_LOG=1
-              export MALI_EMU_LOG_LEVEL=trace
+              export PANTHOR_EXEC_DEBUG=1
+              export MALI_SO_DEBUG_FLAGS=0
+              export MALI_KBASE_STUB_TRACE=0
+              export MALI_BIONIC_LOGCAT=0
+              export MALI_AOT_ICD_LOG=0
+              export MALI_EMU_LOG_LEVEL=error
+              export MALI_EMU_UNWIND_ON_ERROR=1
               ;;
           esac
           if [ -n "${ENV_OVERRIDES:-}" ]; then

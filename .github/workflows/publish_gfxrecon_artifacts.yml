@@ -225,7 +225,7 @@ jobs:
             fi
 
             # Record run summary entry via Python (including extracted artifact file lists).
-            # For runs that are 100% matching vs LVP control, keep only the final frame PNG.
+            # For runs that are 100% matching vs LVP control, prune all frame PNGs.
             python3 - "$OUT_ROOT" "$art_dir" "$jobs_file" \
               "$run_id" "$event" "$status" "$conclusion" "$url" \
               "$artifacts_error" "$job_log_rel" "$job_log_err" >>"$SUMMARY_JSONL" <<'PY'
@@ -254,19 +254,11 @@ jobs:
               match_rows = re.findall(r"^\|\s*\d+\s*\|.*\|\s*✅ MATCH\s*\|$", text, flags=re.MULTILINE)
               return len(match_rows) > 0
 
-          def prune_to_final_frame(shots_dir: Path) -> int:
+          def prune_all_screenshots(shots_dir: Path) -> int:
               if not shots_dir.is_dir():
                   return 0
-              frames = []
-              for p in shots_dir.glob("*.png"):
-                  m = FRAME_RE.search(p.name)
-                  if m:
-                      frames.append((int(m.group(1)), p))
-              if len(frames) <= 1:
-                  return 0
-              frames.sort(key=lambda item: item[0])
               removed = 0
-              for _, p in frames[:-1]:
+              for p in sorted(shots_dir.glob("*.png")):
                   p.unlink()
                   removed += 1
               return removed
@@ -288,10 +280,10 @@ jobs:
                       shots_dir = child / "gfxrecon_screenshots"
                       if not shots_dir.is_dir():
                           shots_dir = child
-                      removed = prune_to_final_frame(shots_dir)
+                      removed = prune_all_screenshots(shots_dir)
                       if removed:
                           print(
-                              f"[publish-gfxrecon-release]     Pruned {removed} earlier screenshot(s) "
+                              f"[publish-gfxrecon-release]     Pruned {removed} screenshot(s) "
                               f"in {child.name} (100% matching)",
                               file=sys.stderr,
                           )
@@ -308,10 +300,10 @@ jobs:
                       shots_dir = child / "control_screenshots"
                       if not shots_dir.is_dir():
                           shots_dir = child
-                      removed = prune_to_final_frame(shots_dir)
+                      removed = prune_all_screenshots(shots_dir)
                       if removed:
                           print(
-                              f"[publish-gfxrecon-release]     Pruned {removed} earlier screenshot(s) "
+                              f"[publish-gfxrecon-release]     Pruned {removed} screenshot(s) "
                               f"in {child.name} (all drivers 100% matching)",
                               file=sys.stderr,
                           )
@@ -401,12 +393,72 @@ jobs:
           runs_summary = [json.loads(line) for line in summary_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
           packaged_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
+          # Deduplicate vanilla LVP control screenshots across all runs:
+          # move the most complete set per sample to lvp_control_shared/<sample_id>/
+          # and remove duplicate PNGs from individual run artifact dirs.
+          import shutil
+          shared_ctrl_root = out_root / "lvp_control_shared"
+          ctrl_dirs_by_sample: dict[str, list[Path]] = {}
+          for r in runs_summary:
+              run_art_dir = out_root / "runs" / f"{r['run_id']}_{r['event']}" / "artifacts"
+              if not run_art_dir.is_dir():
+                  continue
+              for child in sorted(run_art_dir.iterdir()):
+                  if not child.is_dir():
+                      continue
+                  cm = CONTROL_ART_RE.match(child.name)
+                  if not cm:
+                      continue
+                  sample_id = cm.group(1)
+                  shots_dir = child / "control_screenshots"
+                  if not shots_dir.is_dir():
+                      shots_dir = child
+                  if any(shots_dir.glob("*.png")):
+                      ctrl_dirs_by_sample.setdefault(sample_id, []).append(shots_dir)
+
+          shared_ctrl_files: dict[str, list[str]] = {}
+          for sample_id, shots_dirs in sorted(ctrl_dirs_by_sample.items()):
+              # Pick the directory with the most PNGs (e.g., prefer an unpruned divergent run).
+              shots_dirs.sort(key=lambda d: len(list(d.glob("*.png"))), reverse=True)
+              canonical_src = shots_dirs[0]
+              dest_dir = shared_ctrl_root / sample_id
+              dest_dir.mkdir(parents=True, exist_ok=True)
+              for png in sorted(canonical_src.glob("*.png")):
+                  shutil.copy2(png, dest_dir / png.name)
+              removed_total = 0
+              for d in shots_dirs:
+                  for png in sorted(d.glob("*.png")):
+                      png.unlink()
+                      removed_total += 1
+              shared_ctrl_files[sample_id] = [
+                  str(p.relative_to(out_root)) for p in sorted(dest_dir.glob("*.png"))
+              ]
+              print(
+                  f"[publish-gfxrecon-release] Deduplicated LVP control PNGs for {sample_id}: "
+                  f"kept {len(shared_ctrl_files[sample_id])} in lvp_control_shared/{sample_id}/, "
+                  f"removed {removed_total} per-run copy/copies",
+                  file=sys.stderr,
+              )
+
+          # Refresh per-run artifact file lists after pruning & deduplication.
+          for r in runs_summary:
+              run_art_dir = out_root / "runs" / f"{r['run_id']}_{r['event']}" / "artifacts"
+              for art in r.get("artifacts", []):
+                  art_path = run_art_dir / art["name"]
+                  if art_path.is_dir():
+                      art["files"] = [
+                          str(p.relative_to(out_root))
+                          for p in sorted(art_path.rglob("*"))
+                          if p.is_file()
+                      ]
+
           manifest = {
               "workflow": workflow,
               "commit": sha,
               "commit_subject": commit_subject,
               "packaged_at_utc": packaged_at,
               "collated_summary": "COLLATED_SUMMARY.md",
+              "shared_lvp_control": shared_ctrl_files,
               "runs": runs_summary,
           }
           (out_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
