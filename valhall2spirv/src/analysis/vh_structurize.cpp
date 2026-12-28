@@ -605,6 +605,69 @@ public:
         return emit_region(0u, UINT32_MAX, SpvLabelId{0u}, dummy_reach, no_loop, true);
     }
 
+    bool emit_dag_topo(SpvId state_var, const std::vector<uint32_t> &topo) {
+        const SpvTypeId t_u32 = ctx_.t_u32();
+        const SpvTypeId t_bool = ctx_.t_bool();
+        const size_t k = topo.size();
+        for (size_t idx = 0u; idx < k; ++idx) {
+            const uint32_t b = topo[idx];
+            if (idx == 0u) {
+                if (!lower_block_body(b)) return false;
+                const auto &bb = cfg_.blocks[b];
+                if (bb.term_kind == VhTermKind::End) {
+                    emit_epilogue_and_return(false);
+                    return !mod_.oom();
+                } else if (bb.term_kind == VhTermKind::Fallthrough ||
+                           bb.term_kind == VhTermKind::UncondBranch) {
+                    regs_.flush_block(live_.live_out[b]);
+                    mod_.emit_store(state_var, mod_.const_u32(bb.succ[0]));
+                } else {
+                    const SpvId cond_b = emit_branch_cond_bool(ctx_, bb.cond);
+                    regs_.flush_block(live_.live_out[b]);
+                    const SpvId nxt = mod_.emit_select(
+                        t_u32, cond_b, mod_.const_u32(bb.succ[0]), mod_.const_u32(bb.succ[1]));
+                    mod_.emit_store(state_var, nxt);
+                }
+            } else {
+                const SpvLabelId body_lbl = mod_.alloc_label_id();
+                const SpvLabelId merge_lbl = mod_.alloc_label_id();
+                if (opts_.debug_symbols) {
+                    char nm[32];
+                    std::snprintf(nm, sizeof(nm), "dag_bb%u_pc%u", b, cfg_.blocks[b].start_pc);
+                    mod_.debug_name(body_lbl.as_id(), nm);
+                }
+                const SpvId st_val = mod_.emit_load(t_u32, state_var);
+                const SpvId is_b = mod_.emit_i_equal(t_bool, st_val, mod_.const_u32(b));
+                mod_.emit_selection_merge(merge_lbl.as_id(), spv::SelectionControlMask::None);
+                mod_.emit_branch_conditional(is_b, body_lbl.as_id(), merge_lbl.as_id());
+
+                mod_.emit_label_id(body_lbl);
+                if (!lower_block_body(b)) return false;
+                const auto &bb = cfg_.blocks[b];
+                if (bb.term_kind == VhTermKind::End) {
+                    emit_epilogue_and_return(false);
+                } else if (bb.term_kind == VhTermKind::Fallthrough ||
+                           bb.term_kind == VhTermKind::UncondBranch) {
+                    regs_.flush_block(live_.live_out[b]);
+                    mod_.emit_store(state_var, mod_.const_u32(bb.succ[0]));
+                    mod_.emit_branch(merge_lbl.as_id());
+                } else {
+                    const SpvId cond_b = emit_branch_cond_bool(ctx_, bb.cond);
+                    regs_.flush_block(live_.live_out[b]);
+                    const SpvId nxt = mod_.emit_select(
+                        t_u32, cond_b, mod_.const_u32(bb.succ[0]), mod_.const_u32(bb.succ[1]));
+                    mod_.emit_store(state_var, nxt);
+                    mod_.emit_branch(merge_lbl.as_id());
+                }
+                mod_.emit_label_id(merge_lbl);
+                ++stats_.num_reducible_selections;
+            }
+        }
+        regs_.begin_block(UINT32_MAX);
+        emit_epilogue_and_return(true);
+        return !mod_.oom();
+    }
+
     bool emit_state_machine(SpvId state_var, SpvId trip_var) {
         ++stats_.num_irreducible_fallbacks;
         const uint32_t n = static_cast<uint32_t>(cfg_.blocks.size());
@@ -1583,6 +1646,73 @@ private:
  * Emits the body of a single Valhall CFG inside an already-opened SPIR-V
  * function (`OpFunction` already emitted; caller emits `OpFunctionEnd`).
  */
+static bool try_build_dag_topo(const VhCfg &cfg, std::vector<uint32_t> &out_topo) {
+    out_topo.clear();
+    const uint32_t n = static_cast<uint32_t>(cfg.blocks.size());
+    if (n == 0u) return false;
+    std::vector<uint8_t> reachable(n, 0u);
+    std::vector<uint32_t> stack;
+    stack.push_back(0u);
+    reachable[0u] = 1u;
+    uint32_t num_reach = 0u;
+    while (!stack.empty()) {
+        const uint32_t u = stack.back();
+        stack.pop_back();
+        ++num_reach;
+        const auto &bb = cfg.blocks[u];
+        if (bb.term_kind == VhTermKind::Fallthrough || bb.term_kind == VhTermKind::UncondBranch) {
+            const uint32_t v = bb.succ[0];
+            if (v < n && !reachable[v]) {
+                reachable[v] = 1u;
+                stack.push_back(v);
+            }
+        } else if (bb.term_kind == VhTermKind::CondBranch) {
+            for (uint32_t k = 0u; k < 2u; ++k) {
+                const uint32_t v = bb.succ[k];
+                if (v < n && !reachable[v]) {
+                    reachable[v] = 1u;
+                    stack.push_back(v);
+                }
+            }
+        }
+    }
+    std::vector<uint32_t> indeg(n, 0u);
+    for (uint32_t u = 0u; u < n; ++u) {
+        if (!reachable[u]) continue;
+        const auto &bb = cfg.blocks[u];
+        if (bb.term_kind == VhTermKind::Fallthrough || bb.term_kind == VhTermKind::UncondBranch) {
+            const uint32_t v = bb.succ[0];
+            if (v < n) ++indeg[v];
+        } else if (bb.term_kind == VhTermKind::CondBranch) {
+            const uint32_t v0 = bb.succ[0];
+            const uint32_t v1 = bb.succ[1];
+            if (v0 < n) ++indeg[v0];
+            if (v1 < n && v1 != v0) ++indeg[v1];
+        }
+    }
+    if (indeg[0u] != 0u) return false;
+    std::vector<uint32_t> ready;
+    ready.reserve(num_reach);
+    ready.push_back(0u);
+    out_topo.reserve(num_reach);
+    size_t head = 0u;
+    while (head < ready.size()) {
+        const uint32_t u = ready[head++];
+        out_topo.push_back(u);
+        const auto &bb = cfg.blocks[u];
+        if (bb.term_kind == VhTermKind::Fallthrough || bb.term_kind == VhTermKind::UncondBranch) {
+            const uint32_t v = bb.succ[0];
+            if (v < n && --indeg[v] == 0u) ready.push_back(v);
+        } else if (bb.term_kind == VhTermKind::CondBranch) {
+            const uint32_t v0 = bb.succ[0];
+            const uint32_t v1 = bb.succ[1];
+            if (v0 < n && --indeg[v0] == 0u) ready.push_back(v0);
+            if (v1 < n && v1 != v0 && --indeg[v1] == 0u) ready.push_back(v1);
+        }
+    }
+    return out_topo.size() == num_reach && !out_topo.empty() && out_topo[0] == 0u;
+}
+
 bool emit_cfg_function_body(SpvModule &mod,
                             const VhCfg &cfg,
                             const VhDomInfo &dom,
@@ -1614,6 +1744,11 @@ bool emit_cfg_function_body(SpvModule &mod,
         cfg.blocks.size() > 1u) {
         use_subgroup_lockstep = true;
     }
+    std::vector<uint32_t> dag_topo;
+    const bool use_dag_topo = !use_reducible && !use_subgroup_lockstep &&
+                              !opts.force_state_machine &&
+                              dom.loops.empty() && !dom.is_irreducible &&
+                              try_build_dag_topo(cfg, dag_topo);
 
     SpvId state_var{0u};
     SpvId iter_slot_var{0u};
@@ -1638,7 +1773,7 @@ bool emit_cfg_function_body(SpvModule &mod,
         sg_tmp2 = mod.emit_function_variable(t_ptr_fn_u32);
     }
     SpvId trip_var{0u};
-    if (opts.fuzzer_trip_guard > 0u && (!use_reducible || use_subgroup_lockstep || !dom.loops.empty())) {
+    if (opts.fuzzer_trip_guard > 0u && ((!use_reducible && !use_dag_topo) || use_subgroup_lockstep || !dom.loops.empty())) {
         trip_var = mod.emit_function_variable(t_ptr_fn_u32);
         if (opts.debug_symbols) mod.debug_name(trip_var, "fuzzer_trip_cnt");
     }
@@ -1748,7 +1883,8 @@ bool emit_cfg_function_body(SpvModule &mod,
                                                                        sg_res_var, sg_loop_k_var,
                                                                        sg_tmp0, sg_tmp1, sg_tmp2)
                         : (use_reducible ? emitter.emit_reducible(trip_var, loop_exit_var)
-                                         : emitter.emit_state_machine(state_var, trip_var));
+                                         : (use_dag_topo ? emitter.emit_dag_topo(state_var, dag_topo)
+                                                         : emitter.emit_state_machine(state_var, trip_var)));
     if (!ok) return false;
 
     stats.num_func_vars += regs.num_func_vars();

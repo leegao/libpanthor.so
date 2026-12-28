@@ -7034,6 +7034,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                                   VULKEND_FAULT_ACCESS_READ,
                                                   job.as_nr, 3, 0, 0, 0,
                                                   "BDA hash table overflow in compute pilot");
+                        last_compute_reject_reason_ = "pilot_bda_overflow";
                         return false;
                     }
                     fill_srt_directory(
@@ -7085,6 +7086,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                         bool ok = flush_batch_locked(stats);
                         if (stats) stats->pilot_shader_runs++;
                         if (!ok) {
+                            last_compute_reject_reason_ = "pilot_flush_failed";
                             return false;
                         }
                         uint32_t out_words = std::min<uint32_t>(
@@ -7129,6 +7131,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 const std::vector<ResidentSurfaceKey> *sel_keys =
                     (!did_g2g && ovlp.overlap_all) ? nullptr : &remaining_keys;
                 if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true, sel_keys, FlushReason::kCompute)) {
+                    last_compute_reject_reason_ = "surface_overlap_flush_failed";
                     return false;
                 }
             }
@@ -7146,6 +7149,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         dctx.code = job.spd.code.data();
         dctx.code_bytes = job.spd.code.size();
         dctx.code_hash = job.spd.code_hash;
+        dctx.shader_va = job.spd.binary_va;
         dctx.fau_words = job.fau.words;
         dctx.fau_word_count = job.fau.word_count;
         dctx.wls_size_bytes = job.tsd.wls_size_bytes;
@@ -7204,7 +7208,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     };
     std::vector<LockstepBdaRange> lockstep_bda_ranges;
     if (do_lockstep) {
-        if (!flush_batch_locked(stats)) return false;
+        if (!flush_batch_locked(stats)) { last_compute_reject_reason_ = "lockstep_pre_flush_failed"; return false; }
         lockstep_ctx = build_dispatch_ctx();
         lockstep_initial.resize(lockstep_ctx.ssbo_count);
         for (uint32_t i = 0; i < lockstep_ctx.ssbo_count; ++i) {
@@ -7212,6 +7216,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             if (!vulkend_mem_read(mem_, job.as_nr, lockstep_ctx.ssbo_vas[i],
                                   lockstep_initial[i].data(), lockstep_ctx.ssbo_sizes[i],
                                   VULKEND_ACCESS_READ).ok) {
+                last_compute_reject_reason_ = "lockstep_initial_read_failed";
                 return false;
             }
         }
@@ -7279,6 +7284,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                       job.spd.binary_va, 0, 0,
                                       "Illegal Valhall instruction encoding");
         }
+        last_compute_reject_reason_ = "compute_pso_failed";
         return false;
     }
 
@@ -7390,6 +7396,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         !arena_alloc(sizeof(FaultFeedbackHeader), 64u, &fault_alloc, stats) ||
         (need_wls && !arena_alloc(std::max<size_t>(job.tsd.wls_size_bytes, 64u), 64u, &wls_alloc, stats)) ||
         (need_tls && !arena_alloc(std::max<size_t>(job.tsd.tls_size_bytes, 64u), 64u, &tls_alloc, stats))) {
+        last_compute_reject_reason_ = "arena_alloc_fau_wls_tls_failed";
         return false;
     }
     if ((!need_wls || !need_tls) && dummy_scratch_buf_ == VK_NULL_HANDLE) {
@@ -7615,6 +7622,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                  (unsigned long long)arena_.batch_start_offset, (int)arena_.batch_has_allocs,
                                  (int)arena_.wrapped);
                     destroy_imported();
+                    last_compute_reject_reason_ = "ssbo_arena_alloc_failed";
                     return false;
                 }
                 if (!vulkend_mem_read(mem_, job.as_nr, page_base, page_alloc.cpu_ptr,
@@ -7623,6 +7631,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                         std::fprintf(stderr, "[vulkend] COMPUTE_SSBO_READ_FAIL va=0x%llx sz=%zu\n",
                                      (unsigned long long)buf.address, static_cast<size_t>(buf.size_bytes));
                     destroy_imported();
+                    last_compute_reject_reason_ = "ssbo_read_failed";
                     return false;
                 }
                 if (has_bda_ && page_alloc.bda != 0) {
@@ -7658,6 +7667,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                  td.fmt22, td.is_afbc ? 1 : 0, td.is_u_interleaved ? 1 : 0);
                 }
                 destroy_imported();
+                last_compute_reject_reason_ = "unsupported_tex";
                 return false;
             }
             const uint32_t mali_fmt = (td.fmt22 >> 12) & 0xFFu;
@@ -7705,6 +7715,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                      mali_fmt, static_cast<int>(fi.vk_format), td.fmt22);
                     }
                     destroy_imported();
+                    last_compute_reject_reason_ = "unsupported_tex_fmt";
                     return false;
                 }
             }
@@ -8281,6 +8292,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 }
             }
             }
+            last_compute_reject_reason_ = "compute_flush_failed";
             return false;
         }
     }
@@ -8336,6 +8348,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             if (prov.ops.execute_direct) {
                 if (prov.ops.execute_direct(prov.ctx, &lockstep_ctx) != 0) {
                     restore_vk_outputs();
+                    last_compute_reject_reason_ = "lockstep_nterp_fault";
                     return false;
                 }
                 ran_nterp = true;
@@ -8395,6 +8408,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 job.fau.words, job.fau.word_count, lockstep_ctx,
                 lockstep_initial, nterp_all, vk_out);
             if (stats) stats->lockstep_diffs++;
+            last_compute_reject_reason_ = "lockstep_diff";
             return false;
         }
     }

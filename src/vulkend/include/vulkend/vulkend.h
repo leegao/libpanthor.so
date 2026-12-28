@@ -91,6 +91,7 @@ typedef struct vulkend_dispatch_ctx {
     const uint8_t *code;
     size_t code_bytes;
     uint64_t code_hash;
+    uint64_t shader_va;             /* Guest VA of shader binary for PC-relative FAU (0xFE/0xFF) */
     const uint32_t *fau_words;      /* Up to 256 words (Pages 0..3) */
     uint32_t fau_word_count;
     uint32_t wls_size_bytes;

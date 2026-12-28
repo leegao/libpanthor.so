@@ -4406,13 +4406,16 @@ std::array<SpvId, 4> VhMemLower::emit_sample_texel_bda(const TexDirEntry &ent, S
     const SpvLabelId lbl_unmapped = mod_.alloc_label_id();
     const SpvLabelId lbl_merge = mod_.alloc_label_id();
 
-    // Unbound sparse descriptor slots (plane_va == 0) return {0,0,0,0} without recording a
-    // strict-mode BDA translation fault. Non-zero unmapped/OOB addresses still trap normally.
+    // Unbound sparse descriptor slots (plane_va == 0) and out-of-bounds texel fetches
+    // (emit_tex_addr_from_entry returns 0 when x >= width, y >= height, or z >= max_z)
+    // return {0,0,0,0} without recording a strict-mode BDA translation fault.
+    // In-bounds non-zero unmapped addresses still trap normally.
+    const SpvId guest_va = emit_tex_addr_from_entry(ent, x_u32, y_u32, z_u32);
+    const SpvId valid_va = mod_.emit_i_not_equal(t_bool_, guest_va, mod_.const_u64(0ULL));
     mod_.emit_selection_merge(lbl_merge.as_id(), spv::SelectionControlMask::None);
-    mod_.emit_branch_conditional(ent.valid_va, lbl_valid_desc.as_id(), lbl_unmapped.as_id());
+    mod_.emit_branch_conditional(valid_va, lbl_valid_desc.as_id(), lbl_unmapped.as_id());
 
     mod_.emit_label_id(lbl_valid_desc);
-    const SpvId guest_va = emit_tex_addr_from_entry(ent, x_u32, y_u32, z_u32);
     const SpvId host_va = call_bda_translate_dyn(guest_va, pc_bytes_u32, kFaultAccessRead);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 

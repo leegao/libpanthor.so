@@ -1445,6 +1445,7 @@ static void init_compute_warp(NterpWarpState &warp,
                               uint32_t widx) noexcept {
     warp.init(arch, warp_width);
     warp.specials.resource_table_pointer = dispatch->srt_va;
+    warp.specials.shader_base_va = dispatch->shader_va;
     warp.specials.workgroup_local_pointer = wls_base_va;
     warp.specials.thread_local_pointer = tls_base_va;
     warp.specials.tls_stride_bytes = tls_stride_bytes;
@@ -1601,6 +1602,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
         NterpWarpState warp{};
         warp.init(arch, warp_width);
         warp.specials.resource_table_pointer = dispatch->srt_va;
+        warp.specials.shader_base_va = dispatch->shader_va;
         warp.specials.workgroup_local_pointer = wls_base_va;
         warp.specials.thread_local_pointer = tls_base_va;
         warp.specials.tls_stride_bytes = tls_stride_bytes;

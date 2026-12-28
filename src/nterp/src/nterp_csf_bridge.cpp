@@ -2126,6 +2126,7 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     dctx.code = code.data();
     dctx.code_bytes = code.size();
     dctx.code_hash = dctx_hash;
+    dctx.shader_va = dec->shader_va;
     dctx.fau_words = fau_words;
     dctx.fau_word_count = fau_word_count;
     dctx.srt_va = srt_va;
