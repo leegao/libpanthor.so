@@ -32,7 +32,7 @@ on:
       samples:
         description: 'Comma- or space-separated sample IDs to test (or "default" / "all"). Available: vkcube, aio_dx11_cube, aio_dx11_textured, aio_dx11_dolphin, aio_dx11_planet, spiritfall_mainmenu, spiritfall_gameplay, slot_or_not_battle'
         required: false
-        default: 'vkcube,aio_dx11_cube,aio_dx11_textured,aio_dx11_dolphin,aio_dx11_planet,spiritfall_mainmenu'
+        default: 'vkcube,aio_dx11_cube,aio_dx11_textured,aio_dx11_dolphin,aio_dx11_planet,spiritfall_mainmenu,spiritfall_gameplay,slot_or_not_battle'
         type: string
 
 permissions:
