@@ -146,6 +146,12 @@ jobs:
                   "sample_label": "Vulkan Samples: dynamic_rendering",
                   "sample_file": "vulkan_samples_3_radv_f12_5f_dynamic_rendering.gfxr.tar.xz",
                   "sample_frames": "1-4",
+              },
+              "what_the_golf": {
+                  "sample": "what_the_golf",
+                  "sample_label": "What the Golf",
+                  "sample_file": "what_the_golf_lvp_f12_5f.gfxr.tar.xz",
+                  "sample_frames": "1-4",
               }
           }
 
