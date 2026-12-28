@@ -1,0 +1,258 @@
+name: Prune gfxrecon-screenshots branch
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      keep_runs:
+        description: 'Number of most recent vkcube_gfxrecon_panvk.yml runs to keep'
+        required: false
+        default: '10'
+        type: string
+      dry_run:
+        description: 'Report what would be pruned without pushing changes'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: prune-gfxrecon-screenshots
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Prune old gfxrecon-screenshots artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Prune screenshots older than the last N runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TARGET_BRANCH: gfxrecon-screenshots
+          TARGET_WORKFLOW: vkcube_gfxrecon_panvk.yml
+          KEEP_RUNS: ${{ inputs.keep_runs || '10' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          branch = os.environ["TARGET_BRANCH"]
+          workflow = os.environ["TARGET_WORKFLOW"]
+          dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+
+          try:
+              keep_runs = int(os.environ.get("KEEP_RUNS", "10").strip())
+          except ValueError:
+              print(f"ERROR: keep_runs must be a positive integer, got {os.environ.get('KEEP_RUNS')!r}", file=sys.stderr)
+              sys.exit(1)
+          if keep_runs < 1:
+              print(f"ERROR: keep_runs must be >= 1, got {keep_runs}", file=sys.stderr)
+              sys.exit(1)
+
+          def run(cmd, *, cwd=None, input_bytes=None, check=True):
+              return subprocess.run(
+                  cmd,
+                  cwd=cwd,
+                  input=input_bytes,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  check=check,
+              )
+
+          def write_summary(lines):
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write("\n".join(lines) + "\n")
+
+          # Fetch the most recent invocations of the target workflow.
+          # Paginate up to keep_runs (capped at 100 per page by the GitHub API).
+          runs = []
+          page = 1
+          while len(runs) < keep_runs:
+              per_page = min(100, keep_runs - len(runs))
+              res = run([
+                  "gh", "api",
+                  f"repos/{repo}/actions/workflows/{workflow}/runs?per_page={per_page}&page={page}",
+              ])
+              payload = json.loads(res.stdout.decode("utf-8"))
+              batch = payload.get("workflow_runs") or []
+              if not batch:
+                  break
+              runs.extend(batch)
+              if len(batch) < per_page:
+                  break
+              page += 1
+
+          # Sort defensively by run ID descending (GitHub run IDs are monotonic).
+          runs.sort(key=lambda r: int(r["id"]), reverse=True)
+          kept_runs = runs[:keep_runs]
+          if not kept_runs:
+              print(f"ERROR: no workflow runs found for {workflow}; aborting without pruning.", file=sys.stderr)
+              sys.exit(1)
+
+          keep_ids = {str(r["id"]) for r in kept_runs}
+          min_keep_id = min(int(rid) for rid in keep_ids)
+          print(f"Keeping last {len(kept_runs)} invocations of {workflow} (min run id={min_keep_id}):")
+          for r in kept_runs:
+              print(f"  - {r['id']} (#{r.get('run_number')}, {r.get('status')}/{r.get('conclusion')}, {r.get('created_at')})")
+
+          # Verify the target branch exists before fetching.
+          remote_url = f"https://x-access-token:{os.environ['GH_TOKEN']}@github.com/{repo}.git"
+          ls_remote = run(["git", "ls-remote", "--heads", remote_url, f"refs/heads/{branch}"])
+          if not ls_remote.stdout.strip():
+              msg = f"Branch `{branch}` does not exist; nothing to prune."
+              print(msg)
+              write_summary(["## Prune `gfxrecon-screenshots`", "", msg])
+              sys.exit(0)
+
+          run_prefix_re = re.compile(r"^(\d+)-")
+
+          with tempfile.TemporaryDirectory() as tmp:
+              repo_dir = Path(tmp) / "repo"
+              repo_dir.mkdir()
+              run(["git", "init", "--bare", str(repo_dir)])
+              run(["git", "config", "user.name", "github-actions[bot]"], cwd=repo_dir)
+              run(["git", "config", "user.email", "4189824+github-actions[bot]@users.noreply.github.com"], cwd=repo_dir)
+
+              for attempt in range(1, 4):
+                  # Blobless shallow fetch: reads only commit & tree metadata, no PNG blobs.
+                  run([
+                      "git", "fetch", "--depth=1", "--filter=blob:none",
+                      remote_url, f"refs/heads/{branch}:refs/remotes/origin/{branch}",
+                  ], cwd=repo_dir)
+
+                  old_commit = run(
+                      ["git", "rev-parse", f"refs/remotes/origin/{branch}"],
+                      cwd=repo_dir,
+                  ).stdout.decode("utf-8").strip()
+
+                  tree_raw = run(
+                      ["git", "ls-tree", "-z", old_commit],
+                      cwd=repo_dir,
+                  ).stdout
+
+                  kept_entries = []
+                  pruned_names = []
+                  kept_names = []
+                  skipped_names = []
+
+                  for record in tree_raw.split(b"\0"):
+                      if not record:
+                          continue
+                      meta, name_bytes = record.split(b"\t", 1)
+                      name = name_bytes.decode("utf-8", errors="surrogateescape")
+                      m = run_prefix_re.match(name)
+                      if not m:
+                          kept_entries.append(record)
+                          skipped_names.append(name)
+                          continue
+                      rid_str = m.group(1)
+                      rid = int(rid_str)
+                      # Only prune entries strictly older than the oldest kept invocation,
+                      # so concurrent in-flight runs that started after our API query stay safe.
+                      if rid_str in keep_ids or rid >= min_keep_id:
+                          kept_entries.append(record)
+                          kept_names.append(name)
+                      else:
+                          pruned_names.append(name)
+
+                  print(
+                      f"Tree scan: {len(kept_names)} kept, {len(pruned_names)} to prune, "
+                      f"{len(skipped_names)} non-run entries left untouched."
+                  )
+                  if skipped_names:
+                      print(f"Untouched non-run entries: {', '.join(skipped_names[:20])}")
+
+                  if not pruned_names:
+                      summary = [
+                          "## Prune `gfxrecon-screenshots`",
+                          "",
+                          f"- **Workflow:** `{workflow}`",
+                          f"- **Keep last:** `{keep_runs}` runs (min run ID `{min_keep_id}`)",
+                          f"- **Kept entries:** `{len(kept_names)}`",
+                          f"- **Pruned entries:** `0`",
+                          f"- **Dry run:** `{dry_run}`",
+                      ]
+                      write_summary(summary)
+                      print("Nothing to prune.")
+                      sys.exit(0)
+
+                  pruned_run_ids = sorted({run_prefix_re.match(n).group(1) for n in pruned_names}, key=int)
+                  print(f"Pruning {len(pruned_names)} entries from {len(pruned_run_ids)} older run(s): {', '.join(pruned_run_ids)}")
+
+                  if dry_run:
+                      summary = [
+                          "## Prune `gfxrecon-screenshots` (dry run)",
+                          "",
+                          f"- **Workflow:** `{workflow}`",
+                          f"- **Keep last:** `{keep_runs}` runs (min run ID `{min_keep_id}`)",
+                          f"- **Kept entries:** `{len(kept_names)}`",
+                          f"- **Would prune:** `{len(pruned_names)}` entries across `{len(pruned_run_ids)}` run(s)",
+                          "",
+                          "Run IDs that would be pruned:",
+                          ", ".join(f"`{rid}`" for rid in pruned_run_ids),
+                      ]
+                      write_summary(summary)
+                      print("Dry run enabled; not pushing changes.")
+                      sys.exit(0)
+
+                  mktree_input = b"".join(entry + b"\0" for entry in kept_entries)
+                  new_tree = run(
+                      ["git", "mktree", "-z"],
+                      cwd=repo_dir,
+                      input_bytes=mktree_input,
+                  ).stdout.decode("utf-8").strip()
+
+                  commit_msg = (
+                      f"Prune {len(pruned_names)} gfxrecon-screenshots entries "
+                      f"older than last {keep_runs} {workflow} invocations\n\n"
+                      f"Kept min run id: {min_keep_id}\n"
+                      f"Pruned run ids ({len(pruned_run_ids)}): {', '.join(pruned_run_ids)}"
+                  )
+                  new_commit = run(
+                      ["git", "commit-tree", new_tree, "-p", old_commit, "-m", commit_msg],
+                      cwd=repo_dir,
+                  ).stdout.decode("utf-8").strip()
+
+                  push = run(
+                      ["git", "push", remote_url, f"{new_commit}:refs/heads/{branch}"],
+                      cwd=repo_dir,
+                      check=False,
+                  )
+                  if push.returncode == 0:
+                      print(f"Successfully pushed prune commit {new_commit} to {branch}.")
+                      summary = [
+                          "## Prune `gfxrecon-screenshots`",
+                          "",
+                          f"- **Workflow:** `{workflow}`",
+                          f"- **Keep last:** `{keep_runs}` runs (min run ID `{min_keep_id}`)",
+                          f"- **Kept entries:** `{len(kept_names)}`",
+                          f"- **Pruned entries:** `{len(pruned_names)}` entries across `{len(pruned_run_ids)}` run(s)",
+                          f"- **Commit:** `{new_commit}`",
+                      ]
+                      write_summary(summary)
+                      sys.exit(0)
+
+                  print(
+                      f"Push rejected (attempt {attempt}/3); retrying on latest {branch}...\n"
+                      f"{push.stderr.decode('utf-8', errors='replace')}",
+                      file=sys.stderr,
+                  )
+
+              print(f"ERROR: failed to push prune commit to {branch} after 3 attempts.", file=sys.stderr)
+              sys.exit(1)
+          PY
