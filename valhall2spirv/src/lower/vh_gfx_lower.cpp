@@ -1023,8 +1023,9 @@ bool VhGfxLower::lower_blend(VhLowerCtx &ctx, const VhInsn &insn) {
     const uint32_t sr_cnt = static_cast<uint32_t>((insn.raw >> 33) & 0x7u);
     if (rt >= rt_count_) return true;
 
+    const bool is_uint_rt = ((frag_rt_uint_mask_ >> rt) & 1u) != 0u;
     SpvId color{0u};
-    if (sr_cnt == 2u) {
+    if (sr_cnt == 2u && !is_uint_rt) {
         const SpvTypeId t_u32 = mod_.type_int(32u, false);
         const SpvId w0 = (sr_reg + 0u < 64u) ? ctx.regs().read_gpr32(sr_reg + 0u) : mod_.const_u32(0u);
         const SpvId w1 = (sr_reg + 1u < 64u) ? ctx.regs().read_gpr32(sr_reg + 1u) : mod_.const_u32(0u);
@@ -1037,9 +1038,13 @@ bool VhGfxLower::lower_blend(VhLowerCtx &ctx, const VhInsn &insn) {
         color = pack_u32x4_to_v4f32(r_u, g_u, b_u, a_u);
     } else {
         const SpvId w0 = (sr_reg + 0u < 64u) ? ctx.regs().read_gpr32(sr_reg + 0u) : mod_.const_u32(0u);
-        const SpvId w1 = (sr_reg + 1u < 64u) ? ctx.regs().read_gpr32(sr_reg + 1u) : mod_.const_u32(0u);
-        const SpvId w2 = (sr_reg + 2u < 64u) ? ctx.regs().read_gpr32(sr_reg + 2u) : mod_.const_u32(0u);
-        const SpvId w3 = (sr_reg + 3u < 64u) ? ctx.regs().read_gpr32(sr_reg + 3u) : mod_.const_u32(0x3F800000u);
+        const SpvId w1 = ((sr_cnt == 0u || sr_cnt >= 2u || !is_uint_rt) && sr_reg + 1u < 64u)
+                             ? ctx.regs().read_gpr32(sr_reg + 1u) : mod_.const_u32(0u);
+        const SpvId w2 = ((sr_cnt == 0u || sr_cnt >= 3u || !is_uint_rt) && sr_reg + 2u < 64u)
+                             ? ctx.regs().read_gpr32(sr_reg + 2u) : mod_.const_u32(0u);
+        const SpvId w3 = ((sr_cnt == 0u || sr_cnt >= 4u || !is_uint_rt) && sr_reg + 3u < 64u)
+                             ? ctx.regs().read_gpr32(sr_reg + 3u)
+                             : mod_.const_u32(is_uint_rt ? 0u : 0x3F800000u);
         color = pack_u32x4_to_v4f32(w0, w1, w2, w3);
     }
 

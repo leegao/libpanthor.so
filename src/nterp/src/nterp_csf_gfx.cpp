@@ -2973,8 +2973,8 @@ static uint16_t map_wb_fmt_to_mali_format(uint32_t int_fmt, uint32_t wb_fmt) noe
         case 0u:  return 131u; /* RAW8  -> R8_UINT */
         case 1u:  return 132u; /* RAW16 -> R16_UINT */
         case 3u:  return 133u; /* RAW32 -> R32_UINT */
-        case 5u:  return 223u; /* RAW64 -> RGBA16F */
-        case 7u:  return 191u; /* RAW128 -> RGBA32F */
+        case 5u:  return 141u; /* RAW64 -> RG32_UINT (raw 64-bit bits, no f16 unpack/swizzle) */
+        case 7u:  return 157u; /* RAW128 -> RGBA32_UINT (raw 128-bit bits, no f32 quant/swizzle) */
         case 16u: return 163u; /* R8_UNORM */
         case 17u: return 171u; /* RG8_UNORM */
         case 18u: return 179u; /* RGB8_UNORM */
@@ -3388,7 +3388,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t swizzle = (rtd[1] >> 16) & 0xFFFu;
         bool clean_write = ((rtd[1] >> 31) & 1u) != 0;
         uint32_t wb_msaa = (rtd[1] >> 12) & 3u;
-        const bool rt_no_write = (blk_fmt == 0u);
+        const uint64_t rtd_va = (static_cast<uint64_t>(rtd[9]) << 32) | rtd[8];
+        const bool rt_no_write = (blk_fmt == 0u) || (!write_en && rtd_va == 0ULL);
         bool is_raw = !rt_no_write && (int_fmt == 0u || int_fmt >= 32u || wb_fmt <= 7u);
         const bool supported_raw_rt = is_raw && (wb_fmt == 0u || wb_fmt == 1u || wb_fmt == 3u || wb_fmt == 5u || wb_fmt == 7u);
         if (is_raw && !supported_raw_rt) return reject("rt_raw", int_fmt, wb_fmt);
@@ -3449,7 +3450,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                     : (clean_write ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD);
         crt.store_op = (write_en && !rt_no_write) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         uint32_t clr[4] = {rtd[12], rtd[13], rtd[14], rtd[15]};
-        if (is_raw && (wb_fmt == 0u || wb_fmt == 1u || wb_fmt == 3u)) {
+        if (is_raw && (wb_fmt == 0u || wb_fmt == 1u || wb_fmt == 3u || wb_fmt == 5u || wb_fmt == 7u)) {
             std::memcpy(crt.clear_color, clr, sizeof(crt.clear_color));
         } else {
             NterpVec4 crgba = decode_rtd_clear_rgba(int_fmt, clr, srgb);
@@ -3460,8 +3461,9 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         }
         if (debug_log >= 2) {
             std::fprintf(stderr,
-                         "[nterp_csf_gfx] RTD[%u] int_fmt=%u wb_fmt=%u blk=%u srgb=%d clean=%d raw=%d swz=0x%03x clr=(%08x %08x %08x %08x) -> (%.4f,%.4f,%.4f,%.4f)\n",
-                         rt, int_fmt, wb_fmt, blk_fmt, srgb ? 1 : 0, clean_write ? 1 : 0, is_raw ? 1 : 0,
+                         "[nterp_csf_gfx] RTD[%u] va=0x%llx w_en=%d int_fmt=%u wb_fmt=%u blk=%u srgb=%d clean=%d raw=%d swz=0x%03x clr=(%08x %08x %08x %08x) -> (%.4f,%.4f,%.4f,%.4f)\n",
+                         rt, static_cast<unsigned long long>(crt.guest_va), write_en ? 1 : 0,
+                         int_fmt, wb_fmt, blk_fmt, srgb ? 1 : 0, clean_write ? 1 : 0, is_raw ? 1 : 0,
                          swizzle, clr[0], clr[1], clr[2], clr[3],
                          crt.clear_color[0], crt.clear_color[1], crt.clear_color[2], crt.clear_color[3]);
         }

@@ -370,48 +370,88 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
         if (vulkend_afbc_calc_layout(&d, &hdr, &body, &total) != VULKEND_FAULT_NONE || total == 0) {
             return false;
         }
-        std::vector<uint8_t> raw(total, 0);
-        if (!vulkend_mem_read(mem, as_nr, guest_va, raw.data(), hdr, VULKEND_ACCESS_READ).ok) {
+        std::vector<uint8_t> hdr_buf(hdr, 0);
+        if (!vulkend_mem_read(mem, as_nr, guest_va, hdr_buf.data(), hdr, VULKEND_ACCESS_READ).ok) {
+            std::fprintf(stderr, "[vulkend] AFBC_SURFACE_HDR_READ_FAIL va=0x%llx %ux%u bpp=%u hdr=%zu\n",
+                         static_cast<unsigned long long>(guest_va), width, height, bpp, hdr);
             return false;
         }
         size_t src_body = (linear_stride >= hdr && linear_stride != 0u) ? static_cast<size_t>(linear_stride) : body;
-        if (linear_stride == 0u) {
-            size_t min_poff = SIZE_MAX;
-            for (size_t off = 0; off + 4u <= hdr; off += 16u) {
-                uint32_t poff = 0;
-                std::memcpy(&poff, raw.data() + off, 4u);
-                if (poff >= body && poff != 0xFFFFFFFFu && poff < (64u << 20)) {
-                    if (poff < min_poff) min_poff = poff;
+        size_t min_poff = SIZE_MAX;
+        size_t max_poff_end = 0u;
+        const size_t sb_max_bytes = 256u * static_cast<size_t>(d.bpp);
+        for (size_t off = 0; off + 4u <= hdr; off += 16u) {
+            uint32_t poff = 0;
+            std::memcpy(&poff, hdr_buf.data() + off, 4u);
+            if (poff != 0u && poff != 0xFFFFFFFFu && poff < (64u << 20)) {
+                if (poff >= hdr && poff < min_poff) min_poff = poff;
+                const size_t end_off = static_cast<size_t>(poff) + sb_max_bytes;
+                if (end_off > max_poff_end && end_off <= (64u << 20)) max_poff_end = end_off;
+            }
+        }
+        if (linear_stride == 0u && min_poff != SIZE_MAX && min_poff > body) {
+            src_body = min_poff;
+        }
+        size_t body_req = (total > body) ? (total - body) : 0u;
+        if (max_poff_end > src_body && (max_poff_end - src_body) > body_req) {
+            body_req = std::min<size_t>(max_poff_end - src_body, 64u << 20);
+        }
+        std::vector<uint8_t> raw(body + body_req, 0);
+        std::memcpy(raw.data(), hdr_buf.data(), hdr);
+        size_t body_read_ok = 0u;
+        if (body_req > 0u) {
+            /* Fast path: single contiguous read when the full worst-case body is mapped. */
+            if (vulkend_mem_read(mem, as_nr, guest_va + src_body, raw.data() + body,
+                                 body_req, VULKEND_ACCESS_READ).ok) {
+                body_read_ok = body_req;
+            } else {
+                /* Compact/compressed AFBC BOs may be smaller than worst-case uncompressed size;
+                 * read page-by-page up to the mapped BO boundary instead of failing early. */
+                for (size_t off = 0u; off < body_req; ) {
+                    const uint64_t cur_va = guest_va + src_body + off;
+                    const size_t page_rem = 4096u - static_cast<size_t>(cur_va & 0xFFFULL);
+                    const size_t chunk = std::min<size_t>(page_rem, body_req - off);
+                    if (!vulkend_mem_read(mem, as_nr, cur_va, raw.data() + body + off,
+                                          chunk, VULKEND_ACCESS_READ).ok) {
+                        break;
+                    }
+                    off += chunk;
+                    body_read_ok = off;
                 }
             }
-            if (min_poff != SIZE_MAX && min_poff > body) {
-                src_body = min_poff;
-            }
         }
-        if (total > body) {
-            if (!vulkend_mem_read(mem, as_nr, guest_va + src_body, raw.data() + body,
-                                  total - body, VULKEND_ACCESS_READ).ok) {
-                return false;
-            }
-        }
+        raw.resize(body + body_read_ok);
         if (src_body != body) {
             const int64_t delta = static_cast<int64_t>(body) - static_cast<int64_t>(src_body);
             for (size_t off = 0; off + 4u <= hdr; off += 16u) {
                 uint32_t poff = 0;
                 std::memcpy(&poff, raw.data() + off, 4u);
                 if (poff != 0u && poff != 0xFFFFFFFFu) {
-                    uint32_t adj = static_cast<uint32_t>(static_cast<int64_t>(poff) + delta);
-                    std::memcpy(raw.data() + off, &adj, 4u);
+                    const int64_t adj64 = static_cast<int64_t>(poff) + delta;
+                    if (adj64 >= 0) {
+                        const uint32_t adj = static_cast<uint32_t>(adj64);
+                        std::memcpy(raw.data() + off, &adj, 4u);
+                    }
                 }
             }
         }
         vulkend_fault_kind_t fk = vulkend_afbc_decode(
             &d, raw.data(), raw.size(), out_linear->data(), tight_stride);
         if (fk != VULKEND_FAULT_NONE) {
-            vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
-                                      VULKEND_FAULT_ACCESS_READ, as_nr, 0, guest_va, 0, 0,
-                                      "afbc decode failed");
-            return false;
+            /* Match nterp_csf_gfx.cpp: uninitialized or CPU-overwritten AFBC headers (e.g.
+             * LOAD_OP_LOAD on a fresh AFBC attachment or mapped-memory replay of a non-AFBC
+             * capture) must not abort the entire render pass; zero-fill and continue. */
+            static uint32_t s_afbc_dec_fail_logs = 0;
+            if (s_afbc_dec_fail_logs < 8u) {
+                ++s_afbc_dec_fail_logs;
+                std::fprintf(stderr,
+                             "[vulkend] AFBC_SURFACE_DECODE_FALLBACK_ZERO va=0x%llx %ux%u bpp=%u sb=%u ytr=%d split=%d tiled=%d hdr=%zu body=%zu src_body=%zu read_ok=%zu\n",
+                             static_cast<unsigned long long>(guest_va), width, height, bpp,
+                             static_cast<unsigned>(d.sb_size), d.ytr ? 1 : 0, d.split_block ? 1 : 0,
+                             d.tiled_headers ? 1 : 0, hdr, body, src_body, body_read_ok);
+            }
+            std::memset(out_linear->data(), 0, out_linear->size());
+            return true;
         }
         return true;
     }
@@ -6283,10 +6323,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 (fpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
                 continue;
             }
+            uint64_t tmp_uma_bda = 0ULL;
+            const bool is_uma_page = env_.uma_zerocopy && !imported_slabs_.empty() &&
+                                     resolve_uma_bda(fpi.host_ptr, &tmp_uma_bda) && tmp_uma_bda != 0ULL;
+            const size_t max_frag_fau_span = is_uma_page ? (16u * 1024u * 1024u) : (256u * 1024u);
             size_t span = 0;
-            constexpr size_t kMaxFragFauSpan = 64u * 1024u;
             constexpr uint64_t kUserVaHi = 0x800000000000ULL;
-            while (span < kMaxFragFauSpan) {
+            while (span < max_frag_fau_span) {
                 const uint64_t cur_va = base_page + span;
                 if (base_page < kUserVaHi && cur_va >= kUserVaHi) {
                     break;
@@ -6302,7 +6345,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             bool already_staged = false;
             for (const auto &sb : staged_fs_bufs) {
                 if (base_page >= (sb.guest_va & ~0xFFFULL) &&
-                    base_page < sb.guest_va + sb.size_bytes) {
+                    base_page + span <= sb.guest_va + sb.size_bytes) {
                     already_staged = true;
                     break;
                 }
@@ -6313,34 +6356,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 (void)stage_bda_pages_ro(pass->as_nr, base_page, span, stats);
                 continue;
             }
-            uint64_t existing_fs_bda = 0;
-            if (vulkend_mem_bda_probe(mem_, pass->as_nr, base_page,
-                                      static_cast<vulkend_mem_access_t>(VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE),
-                                      &existing_fs_bda) &&
-                existing_fs_bda != 0) {
-                continue;
-            }
-            const uint32_t f_perms = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE;
-            void *uma_hptr = nullptr;
-            uint64_t uma_fs_bda = 0;
-            if (env_.uma_zerocopy && !imported_slabs_.empty() &&
-                vulkend_mem_try_contiguous_host_ptr(mem_, pass->as_nr, base_page, span, f_perms, &uma_hptr) &&
-                resolve_uma_bda(uma_hptr, &uma_fs_bda) && uma_fs_bda != 0) {
-                vulkend_mem_bda_register(mem_, pass->as_nr, base_page, span, uma_fs_bda, f_perms);
-                if (gfx_has_bda_store) {
-                    record_uma_write_range_locked(pass->as_nr, base_page, span);
-                }
-                prof_totals_.uma_zerocopy_pages += (span >> 12);
-                continue;
-            }
-            ArenaAllocation palloc{};
-            if (arena_alloc(span, 64u, &palloc, stats) && palloc.bda != 0) {
-                if (vulkend_mem_read(mem_, pass->as_nr, base_page, palloc.cpu_ptr, span, VULKEND_ACCESS_READ).ok) {
-                    vulkend_mem_bda_register(mem_, pass->as_nr, base_page, span,
-                                             palloc.bda, f_perms);
-                    staged_fs_bufs.push_back({base_page, span, palloc.cpu_ptr});
-                }
-            }
+            (void)stage_bda_pages_rw(pass->as_nr, base_page, span, &gfx_indirect_ssbos, stats);
         }
     }
     if (has_bda_ && pass->vs_use_bda_tex) {
