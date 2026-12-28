@@ -2746,6 +2746,31 @@ bool VulkanRuntime::try_g2g_sync_overlapping_surfaces_locked(
     return true;
 }
 
+void VulkanRuntime::collect_dirty_resident_overlapping_locked(
+    uint32_t as_nr, uint64_t guest_va, size_t size_bytes,
+    std::vector<ResidentSurfaceKey> *out_keys) const {
+    if (!out_keys || guest_va == 0u || resident_surfaces_.empty()) return;
+    const size_t span = (size_bytes > 0u) ? size_bytes : 1u;
+    const uint64_t end_va = (UINT64_MAX - guest_va < span) ? UINT64_MAX : (guest_va + span);
+    for (const auto &kv : resident_surfaces_) {
+        const ResidentSurfaceEntry &e = kv.second;
+        if (!e.dirty_on_gpu || e.key.as_nr != as_nr) continue;
+        const auto e_bf = static_cast<vulkend_block_format_t>(e.key.block_format);
+        size_t e_bytes = surface_guest_byte_size(
+            e_bf, &e.afbc_desc, e.key.width, e.key.height, e.bpp,
+            (e_bf == VULKEND_BLOCK_AFBC || e_bf == VULKEND_BLOCK_AFBC_TILED) ? 0u : e.row_stride);
+        if (e_bytes == 0u) {
+            e_bytes = static_cast<size_t>(e.key.width) * e.key.height * std::max<uint32_t>(e.bpp, 1u);
+        }
+        const uint64_t e_end = (UINT64_MAX - e.key.guest_va < e_bytes) ? UINT64_MAX : (e.key.guest_va + e_bytes);
+        if (guest_va < e_end && e.key.guest_va < end_va) {
+            if (std::find(out_keys->begin(), out_keys->end(), e.key) == out_keys->end()) {
+                out_keys->push_back(e.key);
+            }
+        }
+    }
+}
+
 bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
     VkCommandBuffer cmd,
     std::vector<PendingSurfaceWriteback> *out_wbs,
@@ -3541,6 +3566,117 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (!flush_batch_locked(stats, flush_surfaces, wait_gpu)) {
             cleanup();
             return fail_early("exec_gfx_L3372");
+        }
+    }
+
+    /* Before any arena_alloc for this pass, flush any dirty GPU-resident surfaces whose guest VA
+     * overlaps a sampled texture that will read from guest RAM (non-identity swizzle, format/view
+     * mismatch, cubemap/array/mipmapped, ETC2, or BDA fragment/vertex texture planes). */
+    if (!resident_surfaces_.empty()) {
+        bool has_dirty_as = false;
+        for (const auto &kv : resident_surfaces_) {
+            if (kv.second.dirty_on_gpu && kv.second.key.as_nr == pass->as_nr) {
+                has_dirty_as = true;
+                break;
+            }
+        }
+        if (has_dirty_as) {
+            std::vector<ResidentSurfaceKey> pre_flush_keys;
+            std::vector<uint64_t> zero_copy_tex_vas;
+            for (uint32_t ti = 0; ti < pass->texture_count; ++ti) {
+                const vulkend_texture_desc_t &td = pass->textures[ti];
+                if (td.guest_va == 0 || td.width == 0 || td.height == 0) continue;
+                vulkend_format_info_t tfmt{};
+                if (vulkend_lookup_mali_format(td.mali_format, td.srgb, &tfmt) != VULKEND_FAULT_NONE || tfmt.bytes_per_block == 0u) continue;
+                const uint32_t mips = std::max(1u, td.mip_levels);
+                const uint32_t layers = std::max(1u, td.array_layers);
+                const uint32_t depth = std::max(1u, td.depth);
+                const VkImageViewType vt = td.view_type ? td.view_type : VK_IMAGE_VIEW_TYPE_2D;
+                const bool is_simple_2d = (vt == VK_IMAGE_VIEW_TYPE_2D && mips == 1u && layers == 1u && depth == 1u);
+                const bool sw_etc2 = tfmt.is_compressed && !has_etc2_ &&
+                    (tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK ||
+                     tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK ||
+                     tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK ||
+                     tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK);
+                if (is_simple_2d && !sw_etc2 && is_identity_swizzle(td.swizzle)) {
+                    ResidentSurfaceKey probe{};
+                    probe.as_nr = pass->as_nr;
+                    probe.guest_va = td.guest_va;
+                    probe.width = td.width;
+                    probe.height = td.height;
+                    probe.depth = 1u;
+                    probe.mip_levels = 1u;
+                    probe.array_layers = 1u;
+                    probe.view_type = VK_IMAGE_VIEW_TYPE_2D;
+                    probe.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    probe.vk_format = tfmt.vk_format;
+                    probe.block_format = (td.block_format == 0) ? static_cast<uint32_t>(VULKEND_BLOCK_LINEAR)
+                                                                : static_cast<uint32_t>(td.block_format);
+                    probe.samples = VK_SAMPLE_COUNT_1_BIT;
+                    ResidentSurfaceEntry *hit = find_resident_surface_locked(probe);
+                    if (hit && hit->dirty_on_gpu) {
+                        zero_copy_tex_vas.push_back(td.guest_va);
+                        continue; /* Zero-copy GPU->GPU hit; no D2H needed */
+                    }
+                }
+                const auto eff_bf = (td.block_format == 0) ? VULKEND_BLOCK_LINEAR : td.block_format;
+                const uint32_t tex_bw = (tfmt.is_compressed && tfmt.block_w > 1u) ? tfmt.block_w : 1u;
+                const uint32_t tex_bh = (tfmt.is_compressed && tfmt.block_h > 1u) ? tfmt.block_h : 1u;
+                const uint32_t gw = (td.width + tex_bw - 1u) / tex_bw;
+                const uint32_t gh = (td.height + tex_bh - 1u) / tex_bh;
+                const size_t tbytes = surface_guest_byte_size(
+                    eff_bf, &td.afbc_desc, gw, gh, tfmt.bytes_per_block,
+                    (eff_bf == VULKEND_BLOCK_AFBC || eff_bf == VULKEND_BLOCK_AFBC_TILED) ? 0u : td.row_stride);
+                collect_dirty_resident_overlapping_locked(pass->as_nr, td.guest_va, tbytes, &pre_flush_keys);
+            }
+            auto scan_bda_srdt_for_dirty = [&](uint64_t srdt_va, uint32_t tbl_cnt) {
+                if (srdt_va == 0u || tbl_cnt == 0u) return;
+                const std::vector<vulkend::gpu::SrtTable> *tbls_ptr = nullptr;
+                if (!decode_srt_tables_cached_locked(pass->as_nr, srdt_va, tbl_cnt, &tbls_ptr,
+                                                     /*tex_samp_only=*/true) || !tbls_ptr) {
+                    return;
+                }
+                for (const auto &tbl : *tbls_ptr) {
+                    for (const auto &btd : tbl.textures) {
+                        if (btd.plane_va != 0u &&
+                            std::find(zero_copy_tex_vas.begin(), zero_copy_tex_vas.end(), btd.plane_va) ==
+                                zero_copy_tex_vas.end()) {
+                            collect_dirty_resident_overlapping_locked(
+                                pass->as_nr, btd.plane_va, static_cast<size_t>(btd.surface_bytes), &pre_flush_keys);
+                        }
+                        for (const auto &sm : btd.extra_mips) {
+                            if (sm.plane_va != 0u) {
+                                collect_dirty_resident_overlapping_locked(
+                                    pass->as_nr, sm.plane_va, static_cast<size_t>(sm.surface_bytes), &pre_flush_keys);
+                            }
+                        }
+                    }
+                }
+            };
+            if (has_bda_ && pass->frag_use_bda_tex) {
+                scan_bda_srdt_for_dirty(pass->fs_srdt_va, pass->fs_srt_table_count);
+            }
+            if (has_bda_ && pass->vs_use_bda_tex) {
+                if (pass->vs_srdt_va != pass->fs_srdt_va || !pass->frag_use_bda_tex) {
+                    scan_bda_srdt_for_dirty(pass->vs_srdt_va, pass->vs_srt_table_count);
+                }
+                if (pass->vs_vary_srdt_va != pass->vs_srdt_va &&
+                    (pass->vs_vary_srdt_va != pass->fs_srdt_va || !pass->frag_use_bda_tex)) {
+                    scan_bda_srdt_for_dirty(pass->vs_vary_srdt_va, pass->vs_vary_srt_table_count);
+                }
+            }
+            if (!pre_flush_keys.empty()) {
+                if (env_.exec_debug >= 2) {
+                    std::fprintf(stderr,
+                                 "[vulkend] pre_tex_flush_dirty_resident as=%u flushed=%zu\n",
+                                 pass->as_nr, pre_flush_keys.size());
+                }
+                if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true,
+                                        &pre_flush_keys, FlushReason::kSyncWait)) {
+                    cleanup();
+                    return fail_early("exec_gfx_L3375");
+                }
+            }
         }
     }
     if (want_occ) {

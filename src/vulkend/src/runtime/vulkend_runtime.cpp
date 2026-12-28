@@ -271,7 +271,7 @@ void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,
             insert_slot(62u, tbl.table_idx, 1u, tbl.address);
         }
         for (const auto &buf : tbl.buffers) {
-            if (buf.address == 0 || buf.size_bytes == 0) continue;
+            if (buf.address == 0 || (buf.address >> 48) != 0ULL || buf.size_bytes == 0) continue;
             const uint32_t t = buf.table_idx & 0x3Fu;
             const uint32_t idx = buf.entry_idx & 0xFFFFFFu;
             const uint32_t eff_stride = (buf.stride != 0u) ? buf.stride : 1u;
@@ -6999,7 +6999,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                     for (const auto &tbl : job.srt_tables) {
                         for (const auto &buf : tbl.buffers) {
                             if (pilot_ssbos.size() >= kMaxSrtSsboBindings) break;
-                            if (buf.address == 0 || buf.size_bytes == 0) continue;
+                            if (buf.address == 0 || (buf.address >> 48) != 0ULL || buf.size_bytes == 0) continue;
                             ArenaAllocation salloc{};
                             if (!arena_alloc(static_cast<size_t>(buf.size_bytes), 64u, &salloc, stats)) {
                                 break;
@@ -7164,7 +7164,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         for (const auto &tbl : job.srt_tables) {
             for (const auto &buf : tbl.buffers) {
                 if (dctx.ssbo_count >= 16u) break;
-                if (buf.address == 0 || buf.size_bytes == 0) continue;
+                if (buf.address == 0 || (buf.address >> 48) != 0ULL || buf.size_bytes == 0) continue;
                 dctx.ssbo_vas[dctx.ssbo_count] = buf.address;
                 dctx.ssbo_sizes[dctx.ssbo_count] = buf.size_bytes;
                 dctx.ssbo_count++;
@@ -7306,7 +7306,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         for (const auto &tbl : job.srt_tables) {
             for (const auto &buf : tbl.buffers) {
                 if (ssbo_count >= kMaxSrtSsboBindings) break;
-                if (buf.address == 0 || buf.size_bytes == 0) continue;
+                if (buf.address == 0 || (buf.address >> 48) != 0ULL || buf.size_bytes == 0) continue;
                 ++ssbo_count;
                 bool already_batched = false;
                 for (const auto &existing : batch_.ssbos) {
@@ -7503,7 +7503,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     for (const auto &tbl : job.srt_tables) {
         for (const auto &buf : tbl.buffers) {
             if (kick_ssbos.size() >= kMaxSrtSsboBindings) break;
-            if (buf.address == 0 || buf.size_bytes == 0) continue;
+            if (buf.address == 0 || (buf.address >> 48) != 0ULL || buf.size_bytes == 0) continue;
 
             ArenaAllocation found{};
             bool aliased = false;

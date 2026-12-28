@@ -1367,6 +1367,10 @@ private:
                                               vulkend_stats_t *stats,
                                               const std::vector<ResidentSurfaceKey> *only_keys = nullptr,
                                               bool *out_more_dirty = nullptr);
+    void collect_dirty_resident_overlapping_locked(uint32_t as_nr,
+                                                   uint64_t guest_va,
+                                                   size_t size_bytes,
+                                                   std::vector<ResidentSurfaceKey> *out_keys) const;
     bool collect_compute_overlapping_surfaces_locked(const vulkend::gpu::DecodedComputeJob &job,
                                                      ComputeOverlapInfo *out) const;
     void destroy_resident_surfaces_locked();

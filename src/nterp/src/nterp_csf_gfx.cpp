@@ -912,7 +912,7 @@ static NterpVec4 unpack_wb_to_rgba(const uint8_t in_px[16], uint32_t int_fmt, ui
     return {ch[0], ch[1], ch[2], ch[3]};
 }
 
-static NterpVec4 decode_rtd_clear_rgba(uint32_t int_fmt, const uint32_t clr[4]) noexcept {
+static NterpVec4 decode_rtd_clear_rgba(uint32_t int_fmt, const uint32_t clr[4], bool srgb = false) noexcept {
     if (int_fmt == 35u || int_fmt == 18u || int_fmt == 19u) { /* RAW64 / RGB16F / RGBA16F: 4x packed f16 in clr[0..1] */
         return { nterp_f16_to_f32(static_cast<uint16_t>(clr[0] & 0xFFFFu)),
                  nterp_f16_to_f32(static_cast<uint16_t>((clr[0] >> 16) & 0xFFFFu)),
@@ -934,24 +934,32 @@ static NterpVec4 decode_rtd_clear_rgba(uint32_t int_fmt, const uint32_t clr[4]) 
         return { u32_to_f32(clr[0]), u32_to_f32(clr[1]), u32_to_f32(clr[2]), u32_to_f32(clr[3]) };
     }
     uint32_t c0 = clr[0];
+    NterpVec4 out{};
     if (int_fmt == 2u) { /* R10G10B10A2 */
-        return { (c0 & 0x3FFu) / 1023.0f, ((c0 >> 10) & 0x3FFu) / 1023.0f,
-                 ((c0 >> 20) & 0x3FFu) / 1023.0f, ((c0 >> 30) & 0x3u) / 3.0f };
+        out = { (c0 & 0x3FFu) / 1023.0f, ((c0 >> 10) & 0x3FFu) / 1023.0f,
+                ((c0 >> 20) & 0x3FFu) / 1023.0f, ((c0 >> 30) & 0x3u) / 3.0f };
+    } else if (int_fmt == 5u) {
+        out = { ((c0 >> 5) & 0x1Fu) / 31.0f, ((c0 >> 14) & 0x3Fu) / 63.0f,
+                ((c0 >> 25) & 0x1Fu) / 31.0f, 1.0f };
+    } else if (int_fmt == 6u) {
+        out = { ((c0 >> 5) & 0x1Fu) / 31.0f, ((c0 >> 15) & 0x1Fu) / 31.0f,
+                ((c0 >> 25) & 0x1Fu) / 31.0f, ((c0 >> 31) & 1u) ? 1.0f : 0.0f };
+    } else if (int_fmt == 4u) {
+        out = { ((c0 >> 4) & 0xFu) / 15.0f, ((c0 >> 12) & 0xFu) / 15.0f,
+                ((c0 >> 20) & 0xFu) / 15.0f, ((c0 >> 28) & 0xFu) / 15.0f };
+    } else {
+        out = { (c0 & 0xFFu) / 255.0f, ((c0 >> 8) & 0xFFu) / 255.0f,
+                ((c0 >> 16) & 0xFFu) / 255.0f, ((c0 >> 24) & 0xFFu) / 255.0f };
     }
-    if (int_fmt == 5u) {
-        return { ((c0 >> 5) & 0x1Fu) / 31.0f, ((c0 >> 14) & 0x3Fu) / 63.0f,
-                 ((c0 >> 25) & 0x1Fu) / 31.0f, 1.0f };
+    /* Valhall stores sRGB-encoded RGB values directly in normalized fixed-point tile buffers
+     * when RTD word1 bit 14 (srgb) is set. Decode to linear so downstream host Vulkan
+     * VK_FORMAT_*_SRGB clear and nterp writeback (linear_to_srgb) do not double-encode. */
+    if (srgb) {
+        out.x = srgb_to_linear(out.x);
+        out.y = srgb_to_linear(out.y);
+        out.z = srgb_to_linear(out.z);
     }
-    if (int_fmt == 6u) {
-        return { ((c0 >> 5) & 0x1Fu) / 31.0f, ((c0 >> 15) & 0x1Fu) / 31.0f,
-                 ((c0 >> 25) & 0x1Fu) / 31.0f, ((c0 >> 31) & 1u) ? 1.0f : 0.0f };
-    }
-    if (int_fmt == 4u) {
-        return { ((c0 >> 4) & 0xFu) / 15.0f, ((c0 >> 12) & 0xFu) / 15.0f,
-                 ((c0 >> 20) & 0xFu) / 15.0f, ((c0 >> 28) & 0xFu) / 15.0f };
-    }
-    return { (c0 & 0xFFu) / 255.0f, ((c0 >> 8) & 0xFFu) / 255.0f,
-             ((c0 >> 16) & 0xFFu) / 255.0f, ((c0 >> 24) & 0xFFu) / 255.0f };
+    return out;
 }
 
 struct RtDescInfo {
@@ -2336,7 +2344,7 @@ bool nterp_csf_gfx_try_fast_clear(struct vulkend_mem *mem,
         const bool int_is_float = (ri.int_fmt >= 16u && ri.int_fmt <= 20u);
         ri.is_raw = !int_is_float && (ri.int_fmt == 0u || ri.int_fmt >= 32u || ri.wb_fmt <= 7u);
         for (int k = 0; k < 4; ++k) ri.clr[k] = rtd[12 + k];
-        ri.clear_rgba = decode_rtd_clear_rgba(ri.int_fmt, ri.clr);
+        ri.clear_rgba = decode_rtd_clear_rgba(ri.int_fmt, ri.clr, ri.srgb);
 
         if (!ri.write_en || ri.dst_va == 0u) continue;
         if (!ri.clean_write) continue; /* Load-only with no draws is a no-op. */
@@ -2525,7 +2533,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         const bool int_is_float = (ri.int_fmt >= 16u && ri.int_fmt <= 20u);
         ri.is_raw = !int_is_float && (ri.int_fmt == 0u || ri.int_fmt >= 32u || ri.wb_fmt <= 7u);
         for (int k = 0; k < 4; ++k) ri.clr[k] = rtd[12 + k];
-        ri.clear_rgba = decode_rtd_clear_rgba(ri.int_fmt, ri.clr);
+        ri.clear_rgba = decode_rtd_clear_rgba(ri.int_fmt, ri.clr, ri.srgb);
 
         fb.color[rt].assign(npix, ri.clear_rgba);
         if (fb.sample_count > 1u && fb.sample_count <= 16u && !ri.is_raw) {
@@ -3444,11 +3452,18 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         if (is_raw && (wb_fmt == 0u || wb_fmt == 1u || wb_fmt == 3u)) {
             std::memcpy(crt.clear_color, clr, sizeof(crt.clear_color));
         } else {
-            NterpVec4 crgba = decode_rtd_clear_rgba(int_fmt, clr);
+            NterpVec4 crgba = decode_rtd_clear_rgba(int_fmt, clr, srgb);
             crt.clear_color[0] = crgba.x;
             crt.clear_color[1] = crgba.y;
             crt.clear_color[2] = crgba.z;
             crt.clear_color[3] = crgba.w;
+        }
+        if (debug_log >= 2) {
+            std::fprintf(stderr,
+                         "[nterp_csf_gfx] RTD[%u] int_fmt=%u wb_fmt=%u blk=%u srgb=%d clean=%d raw=%d swz=0x%03x clr=(%08x %08x %08x %08x) -> (%.4f,%.4f,%.4f,%.4f)\n",
+                         rt, int_fmt, wb_fmt, blk_fmt, srgb ? 1 : 0, clean_write ? 1 : 0, is_raw ? 1 : 0,
+                         swizzle, clr[0], clr[1], clr[2], clr[3],
+                         crt.clear_color[0], crt.clear_color[1], crt.clear_color[2], crt.clear_color[3]);
         }
     }
 
@@ -3793,14 +3808,13 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
         }
         if (debug_log >= 2) {
-            uint8_t sample4[4] = {};
-            vulkend_mem_read(mem, as_nr, td->guest_va, sample4, 4u, VULKEND_ACCESS_READ);
+            /* Do not dereference td->guest_va here: unmapped/unbacked DDK texture pages can
+             * trigger a host SIGSEGV retry storm under kbase_ko while holding kctx_lock. */
             std::fprintf(stderr,
-                         "[tex_stage] ok tbl=%u idx=%u smp_tbl=%u smp_idx=%u slot=%u/%u %ux%u fmt=%u blk=%u stride=%u va=0x%llx first4=%02x,%02x,%02x,%02x\n",
+                         "[tex_stage] ok tbl=%u idx=%u smp_tbl=%u smp_idx=%u slot=%u/%u %ux%u fmt=%u blk=%u stride=%u va=0x%llx\n",
                          tbl, idx, smp_tbl, smp_idx, td->slot, sd->slot,
                          td->width, td->height, td->mali_format, static_cast<unsigned>(td->block_format),
-                         td->row_stride, static_cast<unsigned long long>(td->guest_va),
-                         sample4[0], sample4[1], sample4[2], sample4[3]);
+                         td->row_stride, static_cast<unsigned long long>(td->guest_va));
         }
         ce.mem_ptr = mem;
         ce.as_nr = as_nr;
@@ -5190,7 +5204,7 @@ bool nterp_csf_gfx_prepare_vulkend_clear_only(struct vulkend_mem *mem,
         if (is_raw && (wb_fmt == 0u || wb_fmt == 1u || wb_fmt == 3u)) {
             std::memcpy(crt.clear_color, clr, sizeof(crt.clear_color));
         } else {
-            const NterpVec4 crgba = decode_rtd_clear_rgba(int_fmt, clr);
+            const NterpVec4 crgba = decode_rtd_clear_rgba(int_fmt, clr, srgb);
             crt.clear_color[0] = crgba.x;
             crt.clear_color[1] = crgba.y;
             crt.clear_color[2] = crgba.z;
