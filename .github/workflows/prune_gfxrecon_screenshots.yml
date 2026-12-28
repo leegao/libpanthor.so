@@ -15,6 +15,11 @@ on:
         required: false
         default: false
         type: boolean
+      flatten_history:
+        description: 'Flatten branch history to a single root commit (--force-with-lease)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -38,6 +43,7 @@ jobs:
           TARGET_WORKFLOW: vkcube_gfxrecon_panvk.yml
           KEEP_RUNS: ${{ inputs.keep_runs || '10' }}
           DRY_RUN: ${{ inputs.dry_run || false }}
+          FLATTEN_HISTORY: ${{ inputs.flatten_history != false }}
         run: |
           python3 - <<'PY'
           import json
@@ -53,6 +59,7 @@ jobs:
           branch = os.environ["TARGET_BRANCH"]
           workflow = os.environ["TARGET_WORKFLOW"]
           dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+          flatten_history = os.environ.get("FLATTEN_HISTORY", "true").lower() == "true"
 
           try:
               keep_runs = int(os.environ.get("KEEP_RUNS", "10").strip())
@@ -151,6 +158,14 @@ jobs:
                       cwd=repo_dir,
                   ).stdout.decode("utf-8").strip()
 
+                  # Check if the tip commit has any parent commits (depth=1 fetch marks
+                  # grafted parents differently; use `cat-file -p` to inspect the raw header).
+                  commit_header = run(
+                      ["git", "cat-file", "-p", old_commit],
+                      cwd=repo_dir,
+                  ).stdout.decode("utf-8", errors="replace").split("\n\n", 1)[0]
+                  has_parents = any(line.startswith("parent ") for line in commit_header.splitlines())
+
                   tree_raw = run(
                       ["git", "ls-tree", "-z", old_commit],
                       cwd=repo_dir,
@@ -188,7 +203,8 @@ jobs:
                   if skipped_names:
                       print(f"Untouched non-run entries: {', '.join(skipped_names[:20])}")
 
-                  if not pruned_names:
+                  should_flatten = flatten_history and has_parents
+                  if not pruned_names and not should_flatten:
                       summary = [
                           "## Prune `gfxrecon-screenshots`",
                           "",
@@ -196,14 +212,18 @@ jobs:
                           f"- **Keep last:** `{keep_runs}` runs (min run ID `{min_keep_id}`)",
                           f"- **Kept entries:** `{len(kept_names)}`",
                           f"- **Pruned entries:** `0`",
+                          f"- **Flattened history:** `false`",
                           f"- **Dry run:** `{dry_run}`",
                       ]
                       write_summary(summary)
-                      print("Nothing to prune.")
+                      print("Nothing to prune and history is already flattened.")
                       sys.exit(0)
 
                   pruned_run_ids = sorted({run_prefix_re.match(n).group(1) for n in pruned_names}, key=int)
-                  print(f"Pruning {len(pruned_names)} entries from {len(pruned_run_ids)} older run(s): {', '.join(pruned_run_ids)}")
+                  if pruned_names:
+                      print(f"Pruning {len(pruned_names)} entries from {len(pruned_run_ids)} older run(s): {', '.join(pruned_run_ids)}")
+                  else:
+                      print("No entries to prune, but flattening branch history to a single root commit.")
 
                   if dry_run:
                       summary = [
@@ -213,10 +233,14 @@ jobs:
                           f"- **Keep last:** `{keep_runs}` runs (min run ID `{min_keep_id}`)",
                           f"- **Kept entries:** `{len(kept_names)}`",
                           f"- **Would prune:** `{len(pruned_names)}` entries across `{len(pruned_run_ids)}` run(s)",
-                          "",
-                          "Run IDs that would be pruned:",
-                          ", ".join(f"`{rid}`" for rid in pruned_run_ids),
+                          f"- **Would flatten history:** `{should_flatten}`",
                       ]
+                      if pruned_run_ids:
+                          summary += [
+                              "",
+                              "Run IDs that would be pruned:",
+                              ", ".join(f"`{rid}`" for rid in pruned_run_ids),
+                          ]
                       write_summary(summary)
                       print("Dry run enabled; not pushing changes.")
                       sys.exit(0)
@@ -228,24 +252,37 @@ jobs:
                       input_bytes=mktree_input,
                   ).stdout.decode("utf-8").strip()
 
-                  commit_msg = (
-                      f"Prune {len(pruned_names)} gfxrecon-screenshots entries "
-                      f"older than last {keep_runs} {workflow} invocations\n\n"
-                      f"Kept min run id: {min_keep_id}\n"
-                      f"Pruned run ids ({len(pruned_run_ids)}): {', '.join(pruned_run_ids)}"
-                  )
+                  if pruned_names:
+                      commit_msg = (
+                          f"Prune {len(pruned_names)} gfxrecon-screenshots entries "
+                          f"older than last {keep_runs} {workflow} invocations\n\n"
+                          f"Kept min run id: {min_keep_id}\n"
+                          f"Pruned run ids ({len(pruned_run_ids)}): {', '.join(pruned_run_ids)}"
+                      )
+                  else:
+                      commit_msg = (
+                          f"Flatten gfxrecon-screenshots history "
+                          f"(keeping last {keep_runs} {workflow} invocations)\n\n"
+                          f"Kept min run id: {min_keep_id}"
+                      )
+
+                  commit_cmd = ["git", "commit-tree", new_tree, "-m", commit_msg]
+                  if not flatten_history:
+                      commit_cmd.extend(["-p", old_commit])
+
                   new_commit = run(
-                      ["git", "commit-tree", new_tree, "-p", old_commit, "-m", commit_msg],
+                      commit_cmd,
                       cwd=repo_dir,
                   ).stdout.decode("utf-8").strip()
 
-                  push = run(
-                      ["git", "push", remote_url, f"{new_commit}:refs/heads/{branch}"],
-                      cwd=repo_dir,
-                      check=False,
-                  )
+                  push_cmd = ["git", "push"]
+                  if flatten_history:
+                      push_cmd.append(f"--force-with-lease=refs/heads/{branch}:{old_commit}")
+                  push_cmd.extend([remote_url, f"{new_commit}:refs/heads/{branch}"])
+
+                  push = run(push_cmd, cwd=repo_dir, check=False)
                   if push.returncode == 0:
-                      print(f"Successfully pushed prune commit {new_commit} to {branch}.")
+                      print(f"Successfully pushed {'flattened ' if flatten_history else ''}commit {new_commit} to {branch}.")
                       summary = [
                           "## Prune `gfxrecon-screenshots`",
                           "",
@@ -253,6 +290,7 @@ jobs:
                           f"- **Keep last:** `{keep_runs}` runs (min run ID `{min_keep_id}`)",
                           f"- **Kept entries:** `{len(kept_names)}`",
                           f"- **Pruned entries:** `{len(pruned_names)}` entries across `{len(pruned_run_ids)}` run(s)",
+                          f"- **Flattened history:** `{flatten_history}`",
                           f"- **Commit:** `{new_commit}`",
                       ]
                       write_summary(summary)
