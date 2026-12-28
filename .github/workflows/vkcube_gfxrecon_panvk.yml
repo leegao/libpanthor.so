@@ -392,7 +392,7 @@ jobs:
           cache-prefix: apt-debs-vkcube-gfxrecon
           packages: |
             clang cmake ninja-build python3 python3-numpy python3-pil
-            mesa-vulkan-drivers libvulkan-dev vulkan-tools
+            mesa-vulkan-drivers libvulkan-dev vulkan-tools spirv-tools
             liblz4-1 libzstd1 zlib1g
             libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0
             libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1
@@ -576,6 +576,7 @@ jobs:
               export PANTHOR_EXEC_BACKEND=valhall2spirv
               export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0
               export PANTHOR_VULKEND_LOCKSTEP=0
+              export PANTHOR_STRICT_EMU=1
               export PANTHOR_EXEC_DEBUG=2
               export MALI_SO_DEBUG_FLAGS=15
               export MALI_KBASE_STUB_TRACE=1
@@ -584,7 +585,7 @@ jobs:
               export MALI_EMU_LOG_LEVEL=trace
               ;;
           esac
-          echo "EXEC_MODE=$EXEC_MODE PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP"
+          echo "EXEC_MODE=$EXEC_MODE PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP PANTHOR_STRICT_EMU=${PANTHOR_STRICT_EMU:-0}"
           start_ts=$(date +%s)
 
           # Install and register VK_LAYER_BCN_BCnLayer for BOTH panvk and ddk_r54p3:

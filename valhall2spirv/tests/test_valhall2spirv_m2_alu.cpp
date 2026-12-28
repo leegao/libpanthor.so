@@ -1,6 +1,7 @@
 #include "ir/spv_module.h"
 #include "ir/spv_validate.h"
 #include "lower/vh_combinators.h"
+#include "analysis/vh_liveness.h"
 #include "valhall_spirv_lower_gen.h"
 #include "vh_decode_gen.h"
 
@@ -506,6 +507,8 @@ uint32_t eval_nterp_single(uint64_t raw_insn, uint8_t gpu_arch,
     if (rule.dw_policy == NTERP_DWPOL_FORCE_FULL32) {
         dk = NTERP_DEST_FULL32;
         dw = 3u;
+    } else if (rule.dw_policy == NTERP_DWPOL_MOV_IMM_V2 && meta.dest_width_w > 0u && dw != 3u) {
+        dk = NTERP_DEST_PACKED_V2_MASK;
     }
     nterp_stage_c_write32(warp, 0u, 0u, core, static_cast<NterpDestKind>(dk), dw);
     return warp.gpr[0][0];
@@ -1694,6 +1697,110 @@ int main() {
         check_narrow_lanes("U8_TO_F32", 4u);
         check_narrow_lanes("S8_TO_F32", 4u);
         std::printf("[PASS] v188 Bug C: 8 narrowing-source lane16_m/lane8_m ops + exact DDK blit U16_TO_U32 lockstep: 0 diffs\n");
+    }
+    // v189 Bug C2: dest_width_m (.h0/.h1 half-register write-enable mask) on full32 opcodes
+    // (CSEL, AND_IMM, IADD, MOV, AND, OR, XOR, etc.) + exact DDK slot_or_not_battle vary[16..21] UV-pack sequence.
+    {
+        // Exact DDK r54p3 slot_or_not_battle varying shader words:
+        //   vary[16]: 0x01504101c03f7b91  CSEL.u32 r1.h0, u17, r59, r63, 0   (dest_width=1 .h0)
+        //   vary[17]: 0x00a181100800c041  SWZ.v2i16 r1.h1, r1.h10            (dest_width=2 .h1)
+        //   vary[18]: 0x01504100c07f917c  CSEL.u32 r1.h0, r60, u17, r63, 0   (dest_width=1 .h0)
+        //   vary[21]: 0x0118400000002040  AND_IMM.i32 r0.h0, r0, #0x2000     (dest_width=1 .h0)
+        const uint64_t ddk_csel_u   = 0x01504101c03f7b91ULL;
+        const uint64_t ddk_swz_move = 0x00a181100800c041ULL;
+        const uint64_t ddk_csel_v   = 0x01504100c07f917cULL;
+        const uint64_t ddk_and_imm  = 0x0118400000002040ULL;
+
+        // Verify nterp preserves r1.h1 (U) across vary[18] CSEL.u32 r1.h0 (V).
+        auto run_ddk_uv_pack = [&](uint32_t cond_u_r59, uint32_t cond_v_r60) -> uint32_t {
+            nterp::NterpWarpState warp{};
+            warp.init(11u, 1u);
+            warp.gpr[0][1] = 0xDEADBEEFu;
+            warp.gpr[0][59] = cond_u_r59;
+            warp.gpr[0][60] = cond_v_r60;
+            warp.gpr[0][63] = 0x3C003C00u; // v2f16(1.0h, 1.0h)
+            warp.fau_uniforms[17] = 1u;
+            const uint64_t seq[3] = {ddk_csel_u, ddk_swz_move, ddk_csel_v};
+            for (uint64_t w : seq) {
+                nterp::NterpInsn di{};
+                CHECK(nterp::nterp_decode(w, 11u, &di) == nterp::NTERP_FAULT_NONE);
+                const uint32_t core = nterp::nterp_eval_alu32_lane(di, warp, 0u);
+                const auto &meta = nterp::kNterpOpMeta[di.opcode];
+                const auto &rule = nterp::kNterpEvalRules[di.opcode];
+                uint8_t dw = (meta.dest_width_w > 0u) ? di.dest_width : 3u;
+                uint8_t dk = di.dest_kind;
+                if (rule.dw_policy == nterp::NTERP_DWPOL_FORCE_FULL32) {
+                    dk = nterp::NTERP_DEST_FULL32;
+                    dw = 3u;
+                } else if (rule.dw_policy == nterp::NTERP_DWPOL_MOV_IMM_V2 && meta.dest_width_w > 0u && dw != 3u) {
+                    dk = nterp::NTERP_DEST_PACKED_V2_MASK;
+                }
+                nterp::nterp_stage_c_write32(warp, 0u, di.dst, core, static_cast<nterp::NterpDestKind>(dk), dw);
+            }
+            return warp.gpr[0][1];
+        };
+        CHECK(run_ddk_uv_pack(0u, 0u) == 0x3C000000u); // (U=1.0h, V=0.0h)
+        CHECK(run_ddk_uv_pack(1u, 1u) == 0x00003C00u); // (U=0.0h, V=1.0h)
+        CHECK(run_ddk_uv_pack(0u, 1u) == 0x3C003C00u); // (U=1.0h, V=1.0h)
+        CHECK(run_ddk_uv_pack(1u, 0u) == 0x00000000u); // (U=0.0h, V=0.0h)
+
+        // Verify vh_liveness treats CSEL.u32 r1.h0 and AND_IMM.i32 r0.h0 as RMW (reading previous dst).
+        {
+            const uint64_t words[2] = {ddk_csel_v, ddk_and_imm};
+            v2s::VhCfg cfg{};
+            v2s::VhCfgDiag diag{};
+            CHECK(v2s::vh_build_cfg(words, 2u, 11u, cfg, &diag) == v2s::VhCfgStatus::Ok);
+            v2s::VhLivenessInfo live{};
+            v2s::vh_compute_liveness(cfg, /*output_reg_mask=*/(1ULL << 0) | (1ULL << 1), /*spd_preload_mask=*/0ULL, live);
+            CHECK(!live.live_in.empty());
+            CHECK((live.live_in[0] & (1ULL << 1)) != 0ULL);
+            CHECK((live.live_in[0] & (1ULL << 0)) != 0ULL);
+        }
+
+        // Lavapipe vs nterp lockstep on dest_width = 1 (.h0), 2 (.h1), 3 (none) across representative dest_width_m ops.
+        const std::vector<std::array<uint32_t, 4>> dw_cases = {
+            {0xCAFEBABEu, 0x11112222u, 0x11112222u, 0x3C001234u},
+            {0x12345678u, 0x00000001u, 0x00000000u, 0xABCD9876u},
+            {0x3C00FFFFu, 0x00000000u, 0x00000000u, 0x00003C00u},
+            {0xDEAD0000u, 0x7FFF8000u, 0x00010002u, 0x5555AAAAu},
+        };
+        std::vector<uint32_t> dw_in;
+        dw_in.reserve(dw_cases.size() * 4u);
+        for (const auto &c : dw_cases) {
+            dw_in.push_back(c[0]); dw_in.push_back(c[1]); dw_in.push_back(c[2]); dw_in.push_back(c[3]);
+        }
+        auto check_dw_mask = [&](const char *opname, const char *variant) {
+            for (uint8_t dw = 1u; dw <= 3u; ++dw) {
+                const uint64_t w = encode_spec(opname, variant, 11u, 0u, 1u, 2u, 3u, dw);
+                const auto spv = build_batched_alu_shader(w, 11u, static_cast<uint32_t>(dw_cases.size()));
+                const auto got = vk.run_compute(spv, dw_in, static_cast<uint32_t>(dw_cases.size()), 1u);
+                for (size_t i = 0; i < dw_cases.size(); ++i) {
+                    const uint32_t prev = dw_cases[i][0];
+                    const uint32_t ref = eval_nterp_single(w, 11u, prev, dw_cases[i][1], dw_cases[i][2], dw_cases[i][3]);
+                    if (got[i] != ref) {
+                        std::fprintf(stderr, "[FAIL] v189 %s.%s dw=%u case %zu: spv=0x%08x nterp=0x%08x\n",
+                                     opname, variant, dw, i, got[i], ref);
+                        CHECK(got[i] == ref);
+                    }
+                    if (dw == 1u) {
+                        CHECK((got[i] & 0xFFFF0000u) == (prev & 0xFFFF0000u));
+                    } else if (dw == 2u) {
+                        CHECK((got[i] & 0x0000FFFFu) == (prev & 0x0000FFFFu));
+                    }
+                }
+            }
+        };
+        check_dw_mask("CSEL", "u32");
+        check_dw_mask("CSEL", "s32");
+        check_dw_mask("CSEL", "f32");
+        check_dw_mask("AND_IMM", "i32");
+        check_dw_mask("IADD", "s32");
+        check_dw_mask("IADD", "u32");
+        check_dw_mask("MOV", "i32");
+        check_dw_mask("AND", "i32");
+        check_dw_mask("OR", "i32");
+        check_dw_mask("XOR", "i32");
+        std::printf("[PASS] v189 Bug C2: dest_width_m (.h0/.h1) half-reg mask + DDK vary[16..21] UV-pack + vh_liveness lockstep: 0 diffs\n");
     }
     std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
     return 0;

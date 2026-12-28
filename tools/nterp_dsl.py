@@ -3156,6 +3156,8 @@ def z3_eval_alu32_insn(
     if entry["dw_policy"] == "force_full32":
         return core
     dk = entry["dest_kind"]
+    if entry["dw_policy"] == "mov_imm_v2" and fields["dest_width_w"] > 0 and dw != 3:
+        dk = "packed_v2_mask"
     mask_str = "h01" if dw == 0 else ("h0" if dw == 1 else ("h1" if dw == 2 else "none"))
     return z3_stage_c(regs[0], core, dk, mask_str)
 
