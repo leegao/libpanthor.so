@@ -30,7 +30,31 @@ Key paths:
 
 ## 2. Capturing a New `.gfxr` Sample
 
-### Native Vulkan app (e.g. `vkcube`)
+### Recommended: `tools/gfxrecord/record.py`
+
+[`tools/gfxrecord/record.py`](gfxrecord/record.py) wraps Wine/DXVK (or native Vulkan executables), captures into a timestamped temp dir (preventing Wine's `explorer.exe` from overwriting the trace), picks the largest `.gfxr`, and **runs `gfxrecon-optimize` by default** (`--no-optimize` to skip, `--keep-raw` to keep both):
+
+```bash
+# Record 5 frames starting at frame 2000 on Lavapipe (default):
+python3 tools/gfxrecord/record.py /path/to/game.exe \
+  --icd lvp --frame 2000 --frame-count 5
+
+# Record 5 frames at frame 2000 on the host hardware ICD (e.g. RADV) with Unity windowed flags:
+python3 tools/gfxrecord/record.py ~/Games/Spiritfall/Spiritfall.exe \
+  --icd host --frame 2000 --frame-count 5 --dxvk-frame-rate 60 --windowed 1280x720
+
+# Interactive capture: press F12 in-game to record 5 frames:
+python3 tools/gfxrecord/record.py /path/to/game.exe \
+  --icd host --f12 --frame-count 5
+
+# Skip optimization or keep raw alongside optimized:
+python3 tools/gfxrecord/record.py /path/to/game.exe --icd lvp --frame 2000 --keep-raw
+python3 tools/gfxrecord/record.py /path/to/game.exe --icd lvp --frame 2000 --no-optimize
+```
+
+Pass `--dry-run` or `--print-env` to inspect the exact command and environment variables before launching. See [`tools/gfxrecord/README.md`](gfxrecord/README.md) for all options.
+
+### Manual Capture: Native Vulkan app (e.g. `vkcube`)
 
 ```bash
 GFX_DIR="$PWD/third_party/prebuilts/gfxreconstruct"
@@ -154,7 +178,34 @@ cmake -S . -B build -G Ninja \
 cmake --build build -j"$(nproc)" --target panthor_emu mali_kbase_emu VkLayer_panthor_spv_legalize
 ```
 
-### A. Vanilla Lavapipe control
+### Recommended: `tools/gfxrecord/replay.py` (with automatic triage)
+
+[`tools/gfxrecord/replay.py`](gfxrecord/replay.py) runs a `.gfxr` trace on `panvk-libpanthor` or `ddk_r54p3_google-libmali_kbase` (with `lvp` or `host` as `VULKEND_HOST_ICD` and `valhall2spirv`, `nterp`, or `lockstep` as the backend), exposes common flags from [`docs/config.md`](../docs/config.md), automatically compares against a vanilla LVP control replay, and collates debugging info into `<out-dir>/triage/` (`triage_report.md`, `triage_summary.json`, `first_diff.png`, `repro.sh`, and logs):
+
+```bash
+# PanVK + libpanthor_emu (valhall2spirv on LVP)
+python3 tools/gfxrecord/replay.py gfxr/aio_dx11_dolphin_lvp_frames1-10.gfxr \
+  --driver panvk-libpanthor --host lvp --backend valhall2spirv
+
+# DDK r54p3 + libmali_kbase_emu in lockstep mode with debug diagnostics
+python3 tools/gfxrecord/replay.py gfxr/aio_dx11_dolphin_lvp_frames1-10.gfxr \
+  --driver ddk_r54p3_google-libmali_kbase --host lvp --backend lockstep \
+  --log-level debug --exec-debug 2 --dump-passes --spv-legalize-log
+
+# CPU nterp reference backend on host ICD (skip re-running control if reusing existing dir)
+python3 tools/gfxrecord/replay.py gfxr/sample.gfxr \
+  --driver panvk-libpanthor --host host --backend nterp \
+  --control-dir /path/to/control_screenshots
+
+# Crash/timeout investigation flags from docs/config.md
+python3 tools/gfxrecord/replay.py gfxr/sample.gfxr \
+  --driver panvk-libpanthor --log-level trace --backtrace all \
+  --unwind-on-error --flight-recorder 8192 --trace-json --dump-spv
+```
+
+Use `--env KEY=VALUE` (repeatable) for any additional variable listed in [`docs/config.md`](../docs/config.md), or run [`tools/gfxrecord/triage.py`](gfxrecord/triage.py) standalone on an existing replay directory.
+
+### Manual Replay — A. Vanilla Lavapipe control
 
 ```bash
 GFX_DIR="$PWD/third_party/prebuilts/gfxreconstruct"
