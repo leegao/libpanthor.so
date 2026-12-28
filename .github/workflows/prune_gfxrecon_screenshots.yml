@@ -46,6 +46,7 @@ jobs:
           import subprocess
           import sys
           import tempfile
+          import time
           from pathlib import Path
 
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -63,14 +64,22 @@ jobs:
               sys.exit(1)
 
           def run(cmd, *, cwd=None, input_bytes=None, check=True):
-              return subprocess.run(
+              res = subprocess.run(
                   cmd,
                   cwd=cwd,
                   input=input_bytes,
                   stdout=subprocess.PIPE,
                   stderr=subprocess.PIPE,
-                  check=check,
+                  check=False,
               )
+              if check and res.returncode != 0:
+                  stderr_text = res.stderr.decode("utf-8", errors="replace").strip()
+                  if stderr_text:
+                      print(stderr_text, file=sys.stderr)
+                  raise subprocess.CalledProcessError(
+                      res.returncode, cmd, output=res.stdout, stderr=res.stderr
+                  )
+              return res
 
           def write_summary(lines):
               summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -128,11 +137,13 @@ jobs:
               run(["git", "config", "user.name", "github-actions[bot]"], cwd=repo_dir)
               run(["git", "config", "user.email", "4189824+github-actions[bot]@users.noreply.github.com"], cwd=repo_dir)
 
-              for attempt in range(1, 4):
+              max_attempts = 5
+              for attempt in range(1, max_attempts + 1):
                   # Blobless shallow fetch: reads only commit & tree metadata, no PNG blobs.
+                  # Leading '+' allows updating the shallow tracking ref on retry.
                   run([
                       "git", "fetch", "--depth=1", "--filter=blob:none",
-                      remote_url, f"refs/heads/{branch}:refs/remotes/origin/{branch}",
+                      remote_url, f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
                   ], cwd=repo_dir)
 
                   old_commit = run(
@@ -248,11 +259,13 @@ jobs:
                       sys.exit(0)
 
                   print(
-                      f"Push rejected (attempt {attempt}/3); retrying on latest {branch}...\n"
+                      f"Push rejected (attempt {attempt}/{max_attempts}); retrying on latest {branch}...\n"
                       f"{push.stderr.decode('utf-8', errors='replace')}",
                       file=sys.stderr,
                   )
+                  if attempt < max_attempts:
+                      time.sleep(attempt * 2)
 
-              print(f"ERROR: failed to push prune commit to {branch} after 3 attempts.", file=sys.stderr)
+              print(f"ERROR: failed to push prune commit to {branch} after {max_attempts} attempts.", file=sys.stderr)
               sys.exit(1)
           PY
