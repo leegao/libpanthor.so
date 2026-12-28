@@ -158,9 +158,15 @@ jobs:
             art_dir="${run_dir}/artifacts"
             mkdir -p "$art_dir"
 
-            # Save run + jobs metadata.
-            jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100" --jq '.jobs[]' 2>/dev/null | jq -s '.' || echo '[]')"
-            jq -n --argjson run "$run_json" --argjson jobs "$jobs_json" '{run: $run, jobs: $jobs}' >"${run_dir}/metadata.json"
+            # Save run + jobs metadata via temp files to avoid argv ARG_MAX limits on large job matrices.
+            run_file="${TMP_DIR}/run_${run_id}.json"
+            jobs_file="${TMP_DIR}/jobs_${run_id}.json"
+            printf '%s\n' "$run_json" >"$run_file"
+            if ! (gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100" --jq '.jobs[]' 2>/dev/null | jq -s '.' >"$jobs_file"); then
+              echo '[]' >"$jobs_file"
+            fi
+            [[ -s "$jobs_file" ]] || echo '[]' >"$jobs_file"
+            jq -n --slurpfile run "$run_file" --slurpfile jobs "$jobs_file" '{run: $run[0], jobs: $jobs[0]}' >"${run_dir}/metadata.json"
 
             # Save CLI summary if available.
             if gh run view "$run_id" -R "$REPO" --verbose >"${run_dir}/summary.txt" 2>/dev/null && [[ -s "${run_dir}/summary.txt" ]]; then
@@ -220,7 +226,7 @@ jobs:
 
             # Record run summary entry via Python (including extracted artifact file lists).
             # For runs that are 100% matching vs LVP control, keep only the final frame PNG.
-            python3 - "$OUT_ROOT" "$art_dir" "$jobs_json" \
+            python3 - "$OUT_ROOT" "$art_dir" "$jobs_file" \
               "$run_id" "$event" "$status" "$conclusion" "$url" \
               "$artifacts_error" "$job_log_rel" "$job_log_err" >>"$SUMMARY_JSONL" <<'PY'
           import json, re, sys
@@ -228,7 +234,7 @@ jobs:
 
           out_root = Path(sys.argv[1])
           art_dir = Path(sys.argv[2])
-          jobs = json.loads(sys.argv[3])
+          jobs = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
           run_id = int(sys.argv[4])
           event, status, conclusion, url = sys.argv[5:9]
           artifacts_error, job_log_rel, job_log_err = sys.argv[9:12]
