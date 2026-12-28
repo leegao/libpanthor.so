@@ -4,7 +4,10 @@
 Supports capturing on either Lavapipe (`lvp`) or the host hardware ICD (`host`),
 triggered either at a deterministic frame index (e.g. `--frame 2000`, default 5 frames)
 or interactively when pressing `F12` (`--f12` / `--hotkey F12`).
-Runs `gfxrecon-optimize` on the captured trace by default (`--no-optimize` to skip).
+Runs `bake_bcn` (re-capturing a trimmed snapshot below `VK_LAYER_BCN_BCnLayer`
+so BCn textures are pre-decompressed into raw uncompressed images) and
+`gfxrecon-optimize` on the captured trace by default (`--no-bake-bcn` /
+`--no-optimize` to skip).
 """
 
 from __future__ import annotations
@@ -25,8 +28,11 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from bake_bcn import bake_bcn_trace  # noqa: E402
 from common import (  # noqa: E402
+    BCN_LAYER_NAME,
     DEFAULT_GFXR_DIR,
+    detect_bcn_layer_manifest,
     find_gfxrecon_layer_dir,
     find_gfxrecon_lib_dir,
     find_gfxrecon_prefix,
@@ -72,6 +78,7 @@ def _build_capture_env(
     lib_dir: Optional[Path],
     raw_capture_path: Path,
     is_exe: bool,
+    extra_lead_in: bool = False,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     env = os.environ.copy()
     delta: Dict[str, str] = {}
@@ -97,15 +104,21 @@ def _build_capture_env(
     set_var("GFXRECON_MEMORY_TRACKING_MODE", args.memory_tracking)
     set_var("GFXRECON_LOG_LEVEL", args.log_level)
 
+    capture_frame_count = args.frame_count + (1 if extra_lead_in else 0)
     if args.f12 or args.hotkey:
         key = args.hotkey or "F12"
         set_var("GFXRECON_CAPTURE_TRIGGER", key)
-        set_var("GFXRECON_CAPTURE_TRIGGER_FRAMES", str(args.frame_count))
+        set_var("GFXRECON_CAPTURE_TRIGGER_FRAMES", str(capture_frame_count))
     elif args.frames:
         set_var("GFXRECON_CAPTURE_FRAMES", args.frames)
     else:
         start = args.frame if args.frame is not None else 2000
         end = start + args.frame_count - 1
+        if extra_lead_in:
+            if start > 1:
+                start -= 1
+            else:
+                end += 1
         set_var("GFXRECON_CAPTURE_FRAMES", f"{start}-{end}")
 
     if is_exe:
@@ -232,6 +245,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         default=None,
         help="Output .gfxr path (default: gfxr/<stem>_<icd>_<frames>.gfxr).",
+    )
+    p.add_argument(
+        "--bake-bcn",
+        dest="bake_bcn",
+        action="store_true",
+        default=True,
+        help="Re-capture a trimmed snapshot below VK_LAYER_BCN_BCnLayer to bake BCn textures to raw uncompressed images (default: enabled).",
+    )
+    p.add_argument(
+        "--no-bake-bcn",
+        dest="bake_bcn",
+        action="store_false",
+        help="Skip baking BCn textures to raw uncompressed images.",
+    )
+    p.add_argument(
+        "--bake-icd",
+        default=None,
+        help="ICD to run the BCn bake pass on (default: same as --icd).",
     )
     p.add_argument(
         "--optimize",
@@ -378,6 +409,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cmd.extend(["-screen-fullscreen", "0", "-screen-width", str(w), "-screen-height", str(h)])
     cmd.extend(args.app_args)
 
+    bake_enabled = args.bake_bcn
+    if bake_enabled and detect_bcn_layer_manifest() is None:
+        print(
+            f"[gfxrecord] WARNING: {BCN_LAYER_NAME} (libbcn_layer.json) not found; skipping BCn bake pass.",
+            file=sys.stderr,
+        )
+        bake_enabled = False
+    extra_lead_in = bake_enabled and not args.frames
+
     env, delta = _build_capture_env(
         args,
         icd_manifest=icd_manifest,
@@ -385,6 +425,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lib_dir=lib_dir,
         raw_capture_path=raw_capture_path,
         is_exe=is_exe,
+        extra_lead_in=extra_lead_in,
     )
 
     if args.print_env:
@@ -394,7 +435,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.dry_run:
         sys.stdout.write(format_shell_command(delta, cmd))
-        print(f"# mode={mode_label} optimize={args.optimize} out={out_path}")
+        print(
+            f"# mode={mode_label} bake_bcn={bake_enabled} lead_in={extra_lead_in} "
+            f"optimize={args.optimize} out={out_path}"
+        )
         return 0
 
     if not target_path.is_file():
@@ -408,6 +452,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"[gfxrecord] Target:   {target_path} ({'Wine/DXVK' if is_exe else 'native'})", file=sys.stderr)
     print(f"[gfxrecord] ICD:      {icd_manifest}", file=sys.stderr)
     print(f"[gfxrecord] Trigger:  {mode_label}", file=sys.stderr)
+    print(f"[gfxrecord] Bake BCn: {bake_enabled}", file=sys.stderr)
     print(f"[gfxrecord] Optimize: {args.optimize}", file=sys.stderr)
     print(f"[gfxrecord] Cap dir:  {cap_dir}", file=sys.stderr)
     print(f"[gfxrecord] Output:   {out_path}", file=sys.stderr)
@@ -457,34 +502,54 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if args.optimize:
-        if args.keep_raw:
-            raw_dest = out_path.with_name(f"{out_path.stem}_raw.gfxr")
-            shutil.copy2(largest, raw_dest)
-            print(f"[gfxrecord] Kept raw capture at {raw_dest}", file=sys.stderr)
-        opt_rc = _run_optimize(
+    if args.keep_raw and (bake_enabled or args.optimize):
+        raw_dest = out_path.with_name(f"{out_path.stem}_raw.gfxr")
+        shutil.copy2(largest, raw_dest)
+        print(f"[gfxrecord] Kept raw capture at {raw_dest}", file=sys.stderr)
+
+    if bake_enabled:
+        bake_rc = bake_bcn_trace(
             input_gfxr=largest,
             output_gfxr=out_path,
+            icd=args.bake_icd or args.icd,
+            compression=args.compression,
             prefix=prefix,
-            lib_dir=lib_dir,
+            optimize=args.optimize,
             no_aliasing_metadata=args.no_aliasing_metadata,
+            keep_raw=False,
+            log_level=args.log_level,
         )
-        if opt_rc != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        if bake_rc != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
             print(
-                f"[gfxrecord] WARNING: gfxrecon-optimize failed (rc={opt_rc}); copying raw capture instead.",
+                f"[gfxrecord] WARNING: BCn bake failed (rc={bake_rc}); falling back to unbaked trace.",
                 file=sys.stderr,
             )
-            shutil.copy2(largest, out_path)
+            bake_enabled = False
+    if not bake_enabled:
+        if args.optimize:
+            opt_rc = _run_optimize(
+                input_gfxr=largest,
+                output_gfxr=out_path,
+                prefix=prefix,
+                lib_dir=lib_dir,
+                no_aliasing_metadata=args.no_aliasing_metadata,
+            )
+            if opt_rc != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+                print(
+                    f"[gfxrecord] WARNING: gfxrecon-optimize failed (rc={opt_rc}); copying raw capture instead.",
+                    file=sys.stderr,
+                )
+                shutil.copy2(largest, out_path)
+            else:
+                raw_mb = largest.stat().st_size / (1024 * 1024)
+                opt_mb = out_path.stat().st_size / (1024 * 1024)
+                print(
+                    f"[gfxrecord] Optimized trace: {raw_mb:.2f} MiB -> {opt_mb:.2f} MiB ({out_path})",
+                    file=sys.stderr,
+                )
         else:
-            raw_mb = largest.stat().st_size / (1024 * 1024)
-            opt_mb = out_path.stat().st_size / (1024 * 1024)
-            print(
-                f"[gfxrecord] Optimized trace: {raw_mb:.2f} MiB -> {opt_mb:.2f} MiB ({out_path})",
-                file=sys.stderr,
-            )
-    else:
-        shutil.copy2(largest, out_path)
-        print(f"[gfxrecord] Saved unoptimized trace to {out_path}", file=sys.stderr)
+            shutil.copy2(largest, out_path)
+            print(f"[gfxrecord] Saved unoptimized trace to {out_path}", file=sys.stderr)
 
     _print_gfxr_info(out_path, prefix, lib_dir)
     if not args.cap_dir and args.out:

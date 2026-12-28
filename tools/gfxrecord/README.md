@@ -4,7 +4,8 @@ Subproject for recording, optimizing, replaying, and automatically triaging GFXR
 
 ## Scripts
 
-- [`record.py`](record.py) — Runs a `.exe` game (via Wine/DXVK) or native Vulkan binary on `lvp` or the `host` ICD, records 5 frames at a fixed frame index (e.g. `--frame 2000`) or when pressing `F12` (`--f12`), and runs `gfxrecon-optimize` by default.
+- [`record.py`](record.py) — Runs a `.exe` game (via Wine/DXVK) or native Vulkan binary on `lvp` or the `host` ICD, records 5 frames at a fixed frame index (e.g. `--frame 2000`) or when pressing `F12` (`--f12`), and runs BCn baking (`bake_bcn.py`) + `gfxrecon-optimize` by default.
+- [`bake_bcn.py`](bake_bcn.py) — Re-captures an existing `.gfxr` below `VK_LAYER_BCN_BCnLayer` (skipping frame 1 so BCn compute decode completes on the bake GPU) to produce a trace with raw uncompressed images and zero BCn formats/dispatches.
 - [`replay.py`](replay.py) — Replays a `.gfxr` trace on `panvk-libpanthor` or `ddk_r54p3_google-libmali_kbase` using `lvp` or the `host` ICD as `VULKEND_HOST_ICD`, with `valhall2spirv`, `nterp`, or `lockstep` backends, common flags from [`docs/config.md`](../../docs/config.md), optional automatic LVP control replay, and automatic mismatch triage.
 - [`triage.py`](triage.py) — Standalone or integrated mismatch collector and initial triage analyzer. Produces `<out-dir>/triage/{triage_report.md,triage_summary.json,first_diff.png,replay.log,control.log,repro.sh}` with ranked findings and next-step commands.
 - [`common.py`](common.py) — Shared ICD, layer, and GFXReconstruct tool resolvers.
@@ -28,7 +29,14 @@ python3 tools/gfxrecord/record.py /path/to/game.exe --icd lvp --frame 2000
 python3 tools/gfxrecord/record.py /path/to/game.exe --icd host --f12 --frame-count 5
 ```
 
-Pass `--no-optimize` to skip `gfxrecon-optimize`, or `--keep-raw` to retain the raw `.gfxr` alongside the optimized output.
+Pass `--no-bake-bcn` to skip the BCn-to-uncompressed bake pass, `--no-optimize` to skip `gfxrecon-optimize`, or `--keep-raw` to retain the raw `.gfxr` alongside the optimized output.
+
+To bake BCn textures in an existing `.gfxr` offline:
+
+```bash
+python3 tools/gfxrecord/bake_bcn.py gfxr/spiritfall_gameplay_radv_frames2000-2004.gfxr \
+  -o gfxr/spiritfall_gameplay_radv_frames2000-2004_nobcn.gfxr
+```
 
 ### 3. Replay on PanVK or DDK r54p3 with auto-triage
 
