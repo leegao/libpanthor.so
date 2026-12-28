@@ -2138,7 +2138,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             mod, opts.stage, opts.gpu_arch, opts.rt_count, gfx_scan, opts.debug_symbols,
             opts.early_fragment_tests, opts.idvs_screen_space_pos,
             opts.idvs_depth_clamp_enable, opts.idvs_meta_fau_offset_words,
-            opts.idvs_frag_var_f16_mask, in_buf, t_ptr_ssbo_u32, opts.frag_rt_uint_mask);
+            opts.idvs_frag_var_f16_mask, in_buf, t_ptr_ssbo_u32, opts.frag_rt_uint_mask,
+            opts.frag_rt_swizzle);
         gfx_lower->declare_stage_interface(iface);
         if (mem_lower) {
             VhGfxLower *gl_ptr = gfx_lower.get();
@@ -2420,6 +2421,10 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.idvs_meta_fau_offset_words = req->idvs_meta_fau_offset_words;
     opts.idvs_frag_var_f16_mask = req->idvs_frag_var_f16_mask;
     opts.frag_rt_uint_mask = req->frag_rt_uint_mask;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint16_t s = req->frag_rt_swizzle[i];
+        opts.frag_rt_swizzle[i] = s ? static_cast<uint16_t>(s & 0xFFFu) : 0x688u;
+    }
     opts.frag_use_bda_tex = req->frag_use_bda_tex;
     opts.vs_use_bda_attr = req->vs_use_bda_attr;
     opts.enable_gpu_desc_walk = req->enable_gpu_desc_walk;

@@ -72,7 +72,9 @@ public:
                uint32_t idvs_frag_var_f16_mask = 0u,
                SpvId fau_buf = SpvId{0u},
                SpvTypeId t_ptr_ssbo_u32 = SpvTypeId{0u},
-               uint8_t frag_rt_uint_mask = 0u);
+               uint8_t frag_rt_uint_mask = 0u,
+               const std::array<uint16_t, kMaxColorRts> &frag_rt_swizzle = {
+                   0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u});
 
     /** Declares stage Input/Output variables and built-ins; appends them to `out_interface`. */
     void declare_stage_interface(std::vector<SpvId> &out_interface);
@@ -171,6 +173,8 @@ private:
     uint32_t idvs_meta_fau_offset_words_ = 0u;
     uint32_t idvs_frag_var_f16_mask_ = 0u;
     uint8_t frag_rt_uint_mask_ = 0u;
+    std::array<uint16_t, kMaxColorRts> frag_rt_swizzle_ = {
+        0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u};
     SpvId fau_buf_{0u};
     SpvTypeId t_ptr_ssbo_u32_{0u};
     bool in_varying_pass_ = false;

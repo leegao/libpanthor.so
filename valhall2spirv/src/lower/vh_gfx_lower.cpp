@@ -254,7 +254,8 @@ VhGfxLower::VhGfxLower(SpvModule &mod,
                        uint32_t idvs_frag_var_f16_mask,
                        SpvId fau_buf,
                        SpvTypeId t_ptr_ssbo_u32,
-                       uint8_t frag_rt_uint_mask)
+                       uint8_t frag_rt_uint_mask,
+                       const std::array<uint16_t, kMaxColorRts> &frag_rt_swizzle)
     : mod_(mod),
       stage_(stage),
       gpu_arch_(gpu_arch),
@@ -267,6 +268,7 @@ VhGfxLower::VhGfxLower(SpvModule &mod,
       idvs_meta_fau_offset_words_(idvs_meta_fau_offset_words),
       idvs_frag_var_f16_mask_(idvs_frag_var_f16_mask),
       frag_rt_uint_mask_(frag_rt_uint_mask),
+      frag_rt_swizzle_(frag_rt_swizzle),
       fau_buf_(fau_buf),
       t_ptr_ssbo_u32_(t_ptr_ssbo_u32) {}
 
@@ -1224,11 +1226,47 @@ void VhGfxLower::emit_fragment_exit(SpvId r0, SpvId r1, SpvId r2, SpvId r3, bool
             final_c = mod_.emit_select(t_v4f32, written, stored, subpass_c);
         }
         const bool is_uint_rt = ((frag_rt_uint_mask_ >> rt) & 1u) != 0u;
+        const uint16_t rt_swz = (rt < kMaxColorRts && frag_rt_swizzle_[rt] != 0u)
+                                    ? static_cast<uint16_t>(frag_rt_swizzle_[rt] & 0xFFFu)
+                                    : 0x688u;
         if (is_uint_rt) {
-            const SpvTypeId t_v4u32 = mod_.type_vector(mod_.type_int(32u, false), 4u);
-            mod_.emit_store(color_out_vars_[rt], mod_.emit_bitcast(t_v4u32, final_c));
+            const SpvTypeId t_u32 = mod_.type_int(32u, false);
+            const SpvTypeId t_v4u32 = mod_.type_vector(t_u32, 4u);
+            SpvId out_u4 = mod_.emit_bitcast(t_v4u32, final_c);
+            if (rt_swz != 0x688u) {
+                SpvId lanes[4];
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    const uint32_t sel = (rt_swz >> (c * 3u)) & 7u;
+                    if (sel < 4u) {
+                        const uint32_t ci[1] = {sel};
+                        lanes[c] = mod_.emit_composite_extract(t_u32, out_u4, ci);
+                    } else if (sel == 5u) {
+                        lanes[c] = mod_.const_u32(1u);
+                    } else {
+                        lanes[c] = mod_.const_u32(0u);
+                    }
+                }
+                out_u4 = mod_.emit_composite_construct(t_v4u32, lanes);
+            }
+            mod_.emit_store(color_out_vars_[rt], out_u4);
         } else {
-            mod_.emit_store(color_out_vars_[rt], final_c);
+            SpvId out_f4 = final_c;
+            if (rt_swz != 0x688u) {
+                SpvId lanes[4];
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    const uint32_t sel = (rt_swz >> (c * 3u)) & 7u;
+                    if (sel < 4u) {
+                        const uint32_t ci[1] = {sel};
+                        lanes[c] = mod_.emit_composite_extract(t_f32, out_f4, ci);
+                    } else if (sel == 5u) {
+                        lanes[c] = mod_.const_f32(1.0f);
+                    } else {
+                        lanes[c] = mod_.const_f32(0.0f);
+                    }
+                }
+                out_f4 = mod_.emit_composite_construct(t_v4f32, lanes);
+            }
+            mod_.emit_store(color_out_vars_[rt], out_f4);
         }
     }
 }

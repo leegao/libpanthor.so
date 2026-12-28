@@ -19,7 +19,9 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <atomic>
 #include <cstdio>
+#include <fstream>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -240,6 +242,19 @@ VKAPI_ATTR VkResult VKAPI_CALL legalize_CreateShaderModule(
     if (!next_fn) return VK_ERROR_INITIALIZATION_FAILED;
 
     if (pCreateInfo && pCreateInfo->pCode && (pCreateInfo->codeSize % 4u) == 0u) {
+        static std::atomic<uint32_t> s_dump_seq{0u};
+        const char *dump_dir = std::getenv("PANTHOR_SPV_LEGALIZE_DUMP_DIR");
+        const uint32_t seq = dump_dir && dump_dir[0] ? s_dump_seq.fetch_add(1u, std::memory_order_relaxed) : 0u;
+        if (dump_dir && dump_dir[0]) {
+            char pbuf[512];
+            std::snprintf(pbuf, sizeof(pbuf), "%s/mod_%04u_raw_%zuB.spv",
+                          dump_dir, seq, pCreateInfo->codeSize);
+            std::ofstream ofs(pbuf, std::ios::binary);
+            if (ofs) {
+                ofs.write(reinterpret_cast<const char *>(pCreateInfo->pCode),
+                          static_cast<std::streamsize>(pCreateInfo->codeSize));
+            }
+        }
         std::vector<uint32_t> patched;
         const size_t nwords = pCreateInfo->codeSize / sizeof(uint32_t);
         const spv_legalize::LegalizeResult lr =

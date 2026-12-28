@@ -913,7 +913,7 @@ static NterpVec4 unpack_wb_to_rgba(const uint8_t in_px[16], uint32_t int_fmt, ui
 }
 
 static NterpVec4 decode_rtd_clear_rgba(uint32_t int_fmt, const uint32_t clr[4]) noexcept {
-    if (int_fmt == 35u || int_fmt == 18u) { /* RAW64 / RGBA16F: 4x packed f16 in clr[0..1] */
+    if (int_fmt == 35u || int_fmt == 18u || int_fmt == 19u) { /* RAW64 / RGB16F / RGBA16F: 4x packed f16 in clr[0..1] */
         return { nterp_f16_to_f32(static_cast<uint16_t>(clr[0] & 0xFFFFu)),
                  nterp_f16_to_f32(static_cast<uint16_t>((clr[0] >> 16) & 0xFFFFu)),
                  nterp_f16_to_f32(static_cast<uint16_t>(clr[1] & 0xFFFFu)),
@@ -3394,37 +3394,20 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         if (mali_fmt == 0u || (!rt_no_write && !map_blk_fmt_to_vulkend(blk_fmt, &vbf))) {
             return reject("rt_fmt", wb_fmt, blk_fmt);
         }
-        const bool bgra_swizzle_ok =
-            (swizzle == 0x60au) &&
-            (mali_fmt == 187u || mali_fmt == 67u || mali_fmt == 64u ||
-             mali_fmt == 65u || mali_fmt == 186u || mali_fmt == 89u);
-        /* 1-channel (R*) formats only store lane 0; 2-channel (RG*) formats only store lanes 0..1.
-         * PanVK clears D16_UNORM via RG8_UNORM (fmt=171) with swizzle=0x908 (R,G,0,0). */
-        const bool is_1ch_fmt =
-            (mali_fmt == 163u || mali_fmt == 164u || mali_fmt == 165u || mali_fmt == 167u ||
-             mali_fmt == 131u || mali_fmt == 132u || mali_fmt == 133u ||
-             mali_fmt == 99u  || mali_fmt == 100u || mali_fmt == 101u ||
-             mali_fmt == 195u || mali_fmt == 196u || mali_fmt == 197u ||
-             mali_fmt == 199u || mali_fmt == 231u);
-        const bool is_2ch_fmt =
-            (mali_fmt == 171u || mali_fmt == 172u || mali_fmt == 173u || mali_fmt == 175u ||
-             mali_fmt == 139u || mali_fmt == 140u || mali_fmt == 141u ||
-             mali_fmt == 107u || mali_fmt == 108u || mali_fmt == 109u ||
-             mali_fmt == 203u || mali_fmt == 204u || mali_fmt == 205u ||
-             mali_fmt == 207u || mali_fmt == 239u);
-        /* 3-channel (RGB*) formats discard lane 3 (Alpha) on writeback, so (R,G,B,*) is identity. */
-        const bool is_3ch_fmt =
-            (mali_fmt == 64u  || mali_fmt == 83u  || mali_fmt == 89u  || mali_fmt == 90u  ||
-             mali_fmt == 91u  || mali_fmt == 92u  || mali_fmt == 115u || mali_fmt == 116u ||
-             mali_fmt == 117u || mali_fmt == 147u || mali_fmt == 148u || mali_fmt == 149u ||
-             mali_fmt == 179u || mali_fmt == 180u || mali_fmt == 181u || mali_fmt == 183u ||
-             mali_fmt == 211u || mali_fmt == 212u || mali_fmt == 213u || mali_fmt == 215u ||
-             mali_fmt == 226u || mali_fmt == 227u || mali_fmt == 247u);
-        const bool narrow_ident_swizzle =
-            (is_1ch_fmt && (swizzle & 0x7u) == 0u) ||
-            (is_2ch_fmt && (swizzle & 0x3Fu) == 0x08u) ||
-            (is_3ch_fmt && (swizzle & 0x1FFu) == 0x088u);
-        if (swizzle != 0u && swizzle != 0x688u && !bgra_swizzle_ok && !narrow_ident_swizzle) {
+        /* v192: vulkend + valhall2spirv support general 12-bit Mali writeback swizzles
+         * (4x3-bit lanes: 0=R, 1=G, 2=B, 3=A, 4=0.0, 5=1.0), including e.g. 0xb08 (R,G,0,1)
+         * on RGBA16F (mali_fmt=223). Only reject reserved selector encodings (6 or 7). */
+        bool swizzle_valid = (swizzle == 0u);
+        if (!swizzle_valid) {
+            swizzle_valid = true;
+            for (uint32_t lane = 0u; lane < 4u; ++lane) {
+                if (((swizzle >> (lane * 3u)) & 7u) > 5u) {
+                    swizzle_valid = false;
+                    break;
+                }
+            }
+        }
+        if (!swizzle_valid) {
             return reject("rt_swizzle", mali_fmt, swizzle);
         }
 

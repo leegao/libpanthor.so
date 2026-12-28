@@ -438,6 +438,10 @@ static uint64_t encode_real_valhall_op(nterp::NterpOpcode op,
     for (uint8_t r = 0; r < m.restrict_count; ++r) {
         const auto &rr = nterp::kNterpRestrictRules[m.restrict_start + r];
         uint32_t legal = static_cast<uint32_t>(__builtin_ctzll(rr.allowed_mask));
+        if (m.dest_width_w == 2u && rr.pos == m.dest_width_pos &&
+            (rr.allowed_mask & (1ULL << 3))) {
+            legal = 3u;
+        }
         uint64_t fmask = (1ULL << rr.width) - 1ULL;
         raw = (raw & ~(fmask << rr.pos)) | ((static_cast<uint64_t>(legal) & fmask) << rr.pos);
     }

@@ -84,6 +84,11 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
     mix(req->idvs_vary_fau_offset_words);
     mix(req->idvs_meta_fau_offset_words);
     mix(req->idvs_frag_var_f16_mask);
+    for (uint32_t i = 0u; i < 8u; i += 2u) {
+        uint32_t s0 = req->frag_rt_swizzle[i] ? (req->frag_rt_swizzle[i] & 0xFFFu) : 0x688u;
+        uint32_t s1 = req->frag_rt_swizzle[i + 1u] ? (req->frag_rt_swizzle[i + 1u] & 0xFFFu) : 0x688u;
+        mix(s0 | (s1 << 16));
+    }
     mix(req->descriptor_layout.fau_set);
     mix(req->descriptor_layout.fau_binding);
     mix(req->descriptor_layout.srt_ssbo_set);

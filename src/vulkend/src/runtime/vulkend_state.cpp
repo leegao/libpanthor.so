@@ -463,6 +463,43 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
     return true;
 }
 
+/* v192: Helpers for general 12-bit Mali RT writeback swizzle (4x3-bit lanes: 0..3=R..A, 4=0, 5=1). */
+static bool rt_swizzle_handled_by_vk_format(uint16_t mali_fmt, uint16_t swizzle) {
+    if (swizzle != 0x60au) return false;
+    switch (mali_fmt) {
+        case 187u:
+        case 67u:
+        case 64u:
+        case 65u:
+        case 186u:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static uint16_t effective_shader_rt_swizzle(const vulkend_color_rt_t &rt) {
+    const uint16_t swz = static_cast<uint16_t>(rt.swizzle & 0xFFFu);
+    if (swz == 0u || swz == 0x688u || rt_swizzle_handled_by_vk_format(rt.mali_format, swz)) {
+        return 0x688u;
+    }
+    return swz;
+}
+
+static void apply_rt_swizzle_to_clear_color(const vulkend_color_rt_t &rt, float out_rgba[4]) {
+    const uint16_t swz = effective_shader_rt_swizzle(rt);
+    if (swz == 0x688u) {
+        std::memcpy(out_rgba, rt.clear_color, 16u);
+        return;
+    }
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        const uint32_t sel = (swz >> (c * 3u)) & 7u;
+        if (sel < 4u) out_rgba[c] = rt.clear_color[sel];
+        else if (sel == 5u) out_rgba[c] = 1.0f;
+        else out_rgba[c] = 0.0f;
+    }
+}
+
 static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
                                           uint32_t as_nr,
                                           uint64_t guest_va,
@@ -4796,7 +4833,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             color_atts[i].imageView = is_msaa ? msaa_rt_images[i].view : rt_images[i].view;
             color_atts[i].loadOp = pass->rts[i].load_op;
             color_atts[i].storeOp = pass->rts[i].store_op;
-            std::memcpy(color_atts[i].clearValue.color.float32, pass->rts[i].clear_color, 16u);
+            apply_rt_swizzle_to_clear_color(pass->rts[i], color_atts[i].clearValue.color.float32);
         }
         VkRenderingAttachmentInfo depth_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         VkRenderingAttachmentInfo stencil_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -4824,7 +4861,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             for (uint32_t i = 0; i < pass->rt_count; ++i) {
                 fb_views.push_back(is_msaa ? msaa_rt_images[i].view : rt_images[i].view);
                 VkClearValue cv{};
-                std::memcpy(cv.color.float32, pass->rts[i].clear_color, 16u);
+                apply_rt_swizzle_to_clear_color(pass->rts[i], cv.color.float32);
                 fb_clears.push_back(cv);
             }
             if (pass->ds.enabled) {
@@ -5741,8 +5778,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     };
     std::memcpy(&ff2c_meta[2], &pass->line_width, sizeof(float));
     std::memcpy(&ff2c_meta[3], &pass->min_sample_shading, sizeof(float));
+    uint16_t rt_swz_meta[8] = {0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u};
+    for (uint32_t i = 0; i < pass->rt_count && i < 8u; ++i) {
+        rt_swz_meta[i] = effective_shader_rt_swizzle(pass->rts[i]);
+    }
     state_hash = fnv1a_mix(state_hash, idvs_hash_meta, sizeof(idvs_hash_meta));
     state_hash = fnv1a_mix(state_hash, ff2c_meta, sizeof(ff2c_meta));
+    state_hash = fnv1a_mix(state_hash, rt_swz_meta, sizeof(rt_swz_meta));
 
     vulkend_shader_request_t fs_req{};
     fs_req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
@@ -5761,6 +5803,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     fs_req.enable_bda_tlb = has_bda_ && env_.bda_tlb;
     fs_req.enable_bda_tlb_subgroup = false;
     fs_req.frag_rt_uint_mask = frag_rt_uint_mask;
+    for (uint32_t i = 0; i < 8u; ++i) {
+        fs_req.frag_rt_swizzle[i] = rt_swz_meta[i];
+    }
     fs_req.frag_use_bda_tex = pass->frag_use_bda_tex;
     fs_req.descriptor_layout = vulkend_default_descriptor_layout();
 
@@ -7255,7 +7300,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
                     : pass->rts[i].load_op;
             color_atts[i].storeOp = pass->rts[i].store_op;
-            std::memcpy(color_atts[i].clearValue.color.float32, pass->rts[i].clear_color, 16u);
+            apply_rt_swizzle_to_clear_color(pass->rts[i], color_atts[i].clearValue.color.float32);
             if (is_msaa) {
                 color_atts[i].imageView = msaa_rt_images[i].view;
                 if (!pass->rts[i].msaa_layered) {
@@ -7321,7 +7366,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             for (uint32_t i = 0; i < pass->rt_count; ++i) {
                 fb_views.push_back(is_msaa ? msaa_rt_images[i].view : rt_images[i].view);
                 VkClearValue cv{};
-                std::memcpy(cv.color.float32, pass->rts[i].clear_color, sizeof(cv.color.float32));
+                apply_rt_swizzle_to_clear_color(pass->rts[i], cv.color.float32);
                 fb_clears.push_back(cv);
             }
             if (is_msaa) {
@@ -9027,6 +9072,9 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             fs_req.code = p.fs_code;
             fs_req.code_bytes = p.fs_code_bytes;
             fs_req.code_hash = p.fs_code_hash;
+            for (uint32_t ri = 0; ri < first.rt_count && ri < 8u; ++ri) {
+                fs_req.frag_rt_swizzle[ri] = effective_shader_rt_swizzle(first.rts[ri]);
+            }
             fs_req.descriptor_layout = vulkend_default_descriptor_layout();
 
             bool illegal = false;
@@ -9070,8 +9118,7 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
             color_atts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             color_atts[i].loadOp = first.rts[i].load_op;
             color_atts[i].storeOp = last.rts[i].store_op;
-            std::memcpy(color_atts[i].clearValue.color.float32, first.rts[i].clear_color,
-                        sizeof(color_atts[i].clearValue.color.float32));
+            apply_rt_swizzle_to_clear_color(first.rts[i], color_atts[i].clearValue.color.float32);
         }
 
         VkRenderingInfo rinfo{VK_STRUCTURE_TYPE_RENDERING_INFO};

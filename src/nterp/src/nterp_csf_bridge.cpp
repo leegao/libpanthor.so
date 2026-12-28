@@ -576,6 +576,62 @@ static uint64_t get_vulkend_lockstep_max_pixels() {
     return static_cast<uint64_t>(v);
 }
 
+static const std::vector<uint64_t> &get_vulkend_lockstep_hashes() {
+    static const std::vector<uint64_t> hashes = []() {
+        std::vector<uint64_t> out;
+        const char *env = std::getenv("PANTHOR_VULKEND_LOCKSTEP_HASH");
+        if (!env || !*env) return out;
+        const char *p = env;
+        while (*p) {
+            while (*p == ',' || *p == ' ' || *p == ';') ++p;
+            if (!*p) break;
+            char *end = nullptr;
+            unsigned long long h = std::strtoull(p, &end, 16);
+            if (end == p) break;
+            if (h != 0ULL) out.push_back(static_cast<uint64_t>(h));
+            p = end;
+        }
+        return out;
+    }();
+    return hashes;
+}
+
+static bool lockstep_hash_matches(const nterp::PreparedVulkendGfxPass &prep) {
+    const auto &targets = get_vulkend_lockstep_hashes();
+    if (targets.empty()) return true;
+    for (const auto &pass : prep.passes) {
+        for (uint64_t h : targets) {
+            if (pass.fs_code_hash == h || pass.vs_code_hash == h) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void maybe_dump_lockstep_shaders(const nterp::PreparedVulkendGfxPass &prep) {
+    const char *dir = std::getenv("PANTHOR_VULKEND_LOCKSTEP_DUMP_SHADER_DIR");
+    if (!dir || !*dir) return;
+    const auto &targets = get_vulkend_lockstep_hashes();
+    for (size_t i = 0; i < prep.passes.size(); ++i) {
+        const auto &pass = prep.passes[i];
+        bool match = targets.empty();
+        for (uint64_t h : targets) {
+            if (pass.fs_code_hash == h || pass.vs_code_hash == h) match = true;
+        }
+        if (!match) continue;
+        if (i < prep.fs_codes.size() && !prep.fs_codes[i].empty()) {
+            char path[512];
+            std::snprintf(path, sizeof(path), "%s/fs_0x%016llx.bin",
+                          dir, static_cast<unsigned long long>(pass.fs_code_hash));
+            if (FILE *fp = std::fopen(path, "wb")) {
+                std::fwrite(prep.fs_codes[i].data(), 1, prep.fs_codes[i].size(), fp);
+                std::fclose(fp);
+            }
+        }
+    }
+}
+
 static uint32_t compute_lockstep_quad_stride(const nterp::PreparedVulkendGfxPass &prep,
                                              uint64_t max_pixels) {
     if (max_pixels == 0u || prep.passes.empty()) return 1u;
@@ -793,7 +849,7 @@ static bool is_vulkend_async_submit_thread_env() {
     if (!s_submit_thread_enabled) {
         return false;
     }
-    return is_vulkend_async_batch_env() && !is_vulkend_lockstep_env();
+    return is_vulkend_async_batch_env() && (!is_vulkend_lockstep_env() || !get_vulkend_lockstep_hashes().empty());
 }
 
 struct LazyVulkendRouter {
@@ -1031,12 +1087,17 @@ struct LazyVulkendRouter {
         if (init_failed) return false;
         if (dev) return true;
         const bool enable_lockstep = is_vulkend_lockstep_env();
+        const bool ls_hash_filter_active = !get_vulkend_lockstep_hashes().empty();
         dev_lockstep_mode = enable_lockstep;
         vulkend_config_t cfg{};
-        cfg.mode = enable_lockstep ? VULKEND_MODE_LOCKSTEP_DIFF : VULKEND_MODE_VULKAN_ONLY;
+        /* When PANTHOR_VULKEND_LOCKSTEP_HASH targets specific graphics shaders,
+         * keep compute on VULKAN_ONLY so init texture-upload dispatches stay fast. */
+        cfg.mode = (enable_lockstep && !ls_hash_filter_active)
+                       ? VULKEND_MODE_LOCKSTEP_DIFF
+                       : VULKEND_MODE_VULKAN_ONLY;
         cfg.gpu_arch = 11u;
         cfg.disable_gfx_lockstep = enable_lockstep;
-        cfg.enable_async_batching = (!enable_lockstep && is_vulkend_async_batch_env());
+        cfg.enable_async_batching = ((!enable_lockstep || ls_hash_filter_active) && is_vulkend_async_batch_env());
         cfg.mem_ops.lookup_page = csf_lookup_page;
         cfg.mem_ops.lookup_range = csf_lookup_range;
     cfg.mem_ops.lookup_bo_gen = csf_lookup_bo_gen;
@@ -1152,7 +1213,7 @@ struct LazyVulkendRouter {
                 if (key != 0) verified_translatable_gfx_hashes_.insert(key);
             }
         }
-        if (rc == 0 && is_vulkend_lockstep_env()) {
+        if (rc == 0 && is_vulkend_lockstep_env() && get_vulkend_lockstep_hashes().empty()) {
             (void)vulkend_flush_pending(gdev);
         }
         mctx.st = nullptr;
@@ -1517,15 +1578,27 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                     static thread_local nterp::PreparedVulkendGfxPass prep{};
                     bool prepared = nterp::nterp_csf_gfx_prepare_vulkend(gfx_mem, as_nr, fbd_va, &prep, dbg_g);
                     if (prep.has_draws) {
+                        const bool ls_hash_filter_active = !get_vulkend_lockstep_hashes().empty();
+                        const bool ls_hash_ok = lockstep_hash_matches(prep);
                         const uint64_t ls_max_draws = get_vulkend_lockstep_max_draws();
                         const bool ls_budget_exceeded =
                             (ls_max_draws > 0u) &&
                             (g_graphics_lockstep_checks.load(std::memory_order_relaxed) >= ls_max_draws);
-                        const bool gfx_lockstep = is_vulkend_lockstep_env() && !ls_budget_exceeded;
+                        const bool gfx_lockstep =
+                            is_vulkend_lockstep_env() && ls_hash_ok &&
+                            (ls_hash_filter_active || !ls_budget_exceeded);
+                        if (gfx_lockstep && prepared) {
+                            maybe_dump_lockstep_shaders(prep);
+                            std::fprintf(stderr, "[nterp_csf_bridge] LOCKSTEP_BEGIN fbd=0x%llx draws=%zu fs_hash=0x%016llx\n",
+                                         static_cast<unsigned long long>(fbd_va), prep.passes.size(),
+                                         prep.passes.empty() ? 0ULL : static_cast<unsigned long long>(prep.passes[0].fs_code_hash));
+                            std::fflush(stderr);
+                        }
                         std::vector<RtSnapshotRegion> initial_snaps;
                         std::vector<RtAfbcCompareTarget> afbc_targets;
                         bool snapped = false;
                         if (prepared && gfx_lockstep) {
+                            g_vulkend_router.flush_pending(st);
                             snapped = collect_rt_snapshot_regions(gfx_mem, prep, &initial_snaps, &afbc_targets);
                         }
                         const uint64_t prep_tiler_va = prep.tiler_va;
@@ -1538,6 +1611,9 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                          n_prep_passes, prepared ? 1 : 0, vk_rc);
                         }
                         if (vk_rc == 0) {
+                            if (gfx_lockstep) {
+                                g_vulkend_router.flush_pending(st);
+                            }
                             if (gfx_lockstep && snapped && !initial_snaps.empty()) {
                                 std::vector<std::vector<uint8_t>> vk_bytes(initial_snaps.size());
                                 bool read_ok = true;
@@ -1554,10 +1630,16 @@ static int csf_vulkend_hook_cb(void * /*user*/,
                                     const uint32_t ls_qstep =
                                         compute_lockstep_quad_stride(prep, get_vulkend_lockstep_max_pixels());
                                     bool ref_ok = false;
+                                    std::fprintf(stderr, "[nterp_csf_bridge] LOCKSTEP_VK_DONE fbd=0x%llx qstep=%u running nterp...\n",
+                                                 static_cast<unsigned long long>(fbd_va), ls_qstep);
+                                    std::fflush(stderr);
                                     {
                                         nterp::ScopedLockstepQuadStride ls_stride_guard(ls_qstep);
                                         ref_ok = nterp::nterp_csf_gfx_exec_fragment(gfx_mem, 0u, fbd_va, dbg_g);
                                     }
+                                    std::fprintf(stderr, "[nterp_csf_bridge] LOCKSTEP_NTERP_DONE fbd=0x%llx ref_ok=%d\n",
+                                                 static_cast<unsigned long long>(fbd_va), ref_ok ? 1 : 0);
+                                    std::fflush(stderr);
                                     g_graphics_lockstep_checks.fetch_add(1u, std::memory_order_relaxed);
                                     if (ref_ok) {
                                         bool all_match = true;

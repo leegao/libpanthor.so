@@ -113,6 +113,14 @@ static int v2s_translate_to_spirv(void *ctx,
         (req->idvs_vary_fau_offset_words * 0x01000193u) ^
         (req->idvs_frag_var_f16_mask * 0x9E3779B1u) ^
         ((uint32_t)req->frag_rt_uint_mask * 0x85EBCA6Bu) ^
+        (((uint32_t)(req->frag_rt_swizzle[0] ? (req->frag_rt_swizzle[0] & 0xFFFu) : 0x688u) |
+          ((uint32_t)(req->frag_rt_swizzle[1] ? (req->frag_rt_swizzle[1] & 0xFFFu) : 0x688u) << 16)) * 0x9E3779B9u) ^
+        (((uint32_t)(req->frag_rt_swizzle[2] ? (req->frag_rt_swizzle[2] & 0xFFFu) : 0x688u) |
+          ((uint32_t)(req->frag_rt_swizzle[3] ? (req->frag_rt_swizzle[3] & 0xFFFu) : 0x688u) << 16)) * 0xC2B2AE35u) ^
+        (((uint32_t)(req->frag_rt_swizzle[4] ? (req->frag_rt_swizzle[4] & 0xFFFu) : 0x688u) |
+          ((uint32_t)(req->frag_rt_swizzle[5] ? (req->frag_rt_swizzle[5] & 0xFFFu) : 0x688u) << 16)) * 0x27D4EB2Fu) ^
+        (((uint32_t)(req->frag_rt_swizzle[6] ? (req->frag_rt_swizzle[6] & 0xFFFu) : 0x688u) |
+          ((uint32_t)(req->frag_rt_swizzle[7] ? (req->frag_rt_swizzle[7] & 0xFFFu) : 0x688u) << 16)) * 0x165667B1u) ^
         (req->frag_use_bda_tex ? 0x3C6EF372u : 0u) ^
         (req->vs_use_bda_attr ? 0x517CC1B7u : 0u) ^
         (req->enable_gpu_desc_walk ? 0x6A09E667u : 0u) ^

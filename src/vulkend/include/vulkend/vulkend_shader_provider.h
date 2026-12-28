@@ -113,6 +113,8 @@ typedef struct vulkend_shader_request {
     uint32_t idvs_meta_fau_offset_words;
     uint32_t idvs_frag_var_f16_mask;
     uint8_t frag_rt_uint_mask;
+    /* 12-bit Mali writeback swizzle per RT (4x3-bit lanes: 0..3=R..A, 4=0, 5=1); 0 or 0x688 = identity. */
+    uint16_t frag_rt_swizzle[8];
     bool frag_use_bda_tex;
     bool vs_use_bda_attr;
     bool enable_gpu_desc_walk;      /* Phase 2 (v128): persistent GPU PT + GPU-side SRDT SSBO walk */

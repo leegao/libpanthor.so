@@ -66,6 +66,38 @@ static uint16_t f32_to_f16(float f) noexcept {
     return static_cast<uint16_t>(sign | ((exp + 15) << 10) | ((mant + 0x1000u) >> 13));
 }
 
+template <unsigned MantBits>
+static uint32_t f32_to_ufloat(float f) noexcept {
+    static_assert(MantBits == 5u || MantBits == 6u, "only uf10 and uf11 supported");
+    constexpr uint32_t kInf = 0x1Fu << MantBits;
+    constexpr uint32_t kMaxFinite = (30u << MantBits) | ((1u << MantBits) - 1u);
+    if (std::isnan(f)) return kInf | (1u << (MantBits - 1u));
+    if (f <= 0.0f) return 0u;
+    if (std::isinf(f)) return kInf;
+    uint32_t bits = f32_to_bits(f);
+    int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp > 15) return kMaxFinite;
+    if (exp < -14) {
+        int32_t shift = (-14 - exp) + static_cast<int32_t>(23u - MantBits);
+        if (shift >= 25) return 0u;
+        uint32_t full = 0x800000u | mant;
+        uint32_t half_lsb = 1u << (shift - 1);
+        uint32_t q = (full + half_lsb) >> shift;
+        return std::min<uint32_t>(q, (1u << MantBits) - 1u);
+    }
+    uint32_t shift = 23u - MantBits;
+    uint32_t rounded = mant + (1u << (shift - 1u));
+    int32_t e = exp + 15;
+    uint32_t q = rounded >> shift;
+    if (q >= (1u << MantBits)) {
+        q = 0u;
+        ++e;
+        if (e >= 31) return kMaxFinite;
+    }
+    return (static_cast<uint32_t>(e) << MantBits) | q;
+}
+
 } // namespace
 
 uint64_t resolve_srt_buffer_va(const vulkend_dispatch_ctx_t *dispatch,
@@ -403,6 +435,28 @@ void unpack_mali_pixel(uint32_t fmt22, const uint8_t *in_buf, uint32_t bpp,
                 raw_ch[3] = (p >> 30) & 0x3u;
                 break;
             }
+            case VK_FORMAT_B10G11R11_UFLOAT_PACK32: {
+                /* 11-bit R [10:0] (5e+6m), 11-bit G [21:11] (5e+6m), 10-bit B [31:22] (5e+5m).
+                 * Shifting into the top bits of non-negative fp16 preserves normals, subnormals, 0, Inf, NaN. */
+                uint32_t p = 0;
+                std::memcpy(&p, in_buf, 4u);
+                raw_ch[0] = f32_to_bits(f16_to_f32(static_cast<uint16_t>(((p >> 0) & 0x7FFu) << 4)));
+                raw_ch[1] = f32_to_bits(f16_to_f32(static_cast<uint16_t>(((p >> 11) & 0x7FFu) << 4)));
+                raw_ch[2] = f32_to_bits(f16_to_f32(static_cast<uint16_t>(((p >> 22) & 0x3FFu) << 5)));
+                raw_ch[3] = 0x3F800000u;
+                break;
+            }
+            case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: {
+                uint32_t p = 0;
+                std::memcpy(&p, in_buf, 4u);
+                int32_t exp = static_cast<int32_t>((p >> 27) & 0x1Fu) - 24;
+                float scale = std::ldexp(1.0f, exp);
+                raw_ch[0] = f32_to_bits(static_cast<float>((p >> 0) & 0x1FFu) * scale);
+                raw_ch[1] = f32_to_bits(static_cast<float>((p >> 9) & 0x1FFu) * scale);
+                raw_ch[2] = f32_to_bits(static_cast<float>((p >> 18) & 0x1FFu) * scale);
+                raw_ch[3] = 0x3F800000u;
+                break;
+            }
             default: {
                 is_float = false;
                 uint32_t nwords = std::min<uint32_t>(4u, (bpp + 3u) / 4u);
@@ -595,6 +649,13 @@ void pack_mali_pixel(uint32_t fmt22, uint32_t reg_fmt, const uint32_t in_rgba[4]
                          (quantize_unorm(as_f32(1), 10u) << 10) |
                          (quantize_unorm(as_f32(2), 10u) << 20) |
                          (quantize_unorm(as_f32(3), 2u) << 30);
+            std::memcpy(out_buf, &p, 4u);
+            break;
+        }
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: {
+            uint32_t p = (f32_to_ufloat<6u>(as_f32(0)) << 0) |
+                         (f32_to_ufloat<6u>(as_f32(1)) << 11) |
+                         (f32_to_ufloat<5u>(as_f32(2)) << 22);
             std::memcpy(out_buf, &p, 4u);
             break;
         }

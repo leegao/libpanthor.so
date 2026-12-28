@@ -363,6 +363,59 @@ void test_run_idvs2_and_run_fragment2_dispatch() {
     CHECK(st.stats.run_fragment_ops == 1u);
 }
 
+static void test_v191_r11g11b10_rgb9e5_tex_fmt() {
+    auto bits_to_f = [](uint32_t b) {
+        float f = 0.0f;
+        std::memcpy(&f, &b, 4u);
+        return f;
+    };
+    auto f_to_bits = [](float f) {
+        uint32_t b = 0u;
+        std::memcpy(&b, &f, 4u);
+        return b;
+    };
+
+    /* Exact kinny qstep=23 pixel: 0x72dcbb97 -> (0.6796875, 0.6796875, 0.671875, 1.0) */
+    const uint32_t fmt89 = (89u << 12) | 0x688u;
+    const uint32_t kinny_raw = 0x72dcbb97u;
+    uint8_t in_buf[4] = {};
+    std::memcpy(in_buf, &kinny_raw, 4u);
+    uint32_t rgba[4] = {};
+    bool is_float = false;
+    nterp::unpack_mali_pixel(fmt89, in_buf, 4u, rgba, &is_float);
+    CHECK(is_float);
+    CHECK(std::fabs(bits_to_f(rgba[0]) - 0.6796875f) < 1e-6f);
+    CHECK(std::fabs(bits_to_f(rgba[1]) - 0.6796875f) < 1e-6f);
+    CHECK(std::fabs(bits_to_f(rgba[2]) - 0.6718750f) < 1e-6f);
+    CHECK(std::fabs(bits_to_f(rgba[3]) - 1.0f) < 1e-6f);
+
+    /* Round-trip pack_mali_pixel back to 0x72dcbb97 */
+    uint8_t out_buf[16] = {};
+    nterp::pack_mali_pixel(fmt89, 2u, rgba, 4u, out_buf);
+    uint32_t repacked = 0u;
+    std::memcpy(&repacked, out_buf, 4u);
+    CHECK(repacked == kinny_raw);
+
+    /* Negative input clamps to 0.0f */
+    uint32_t neg_rgba[4] = { f_to_bits(-2.5f), f_to_bits(1.0f), f_to_bits(0.5f), f_to_bits(1.0f) };
+    nterp::pack_mali_pixel(fmt89, 2u, neg_rgba, 4u, out_buf);
+    nterp::unpack_mali_pixel(fmt89, out_buf, 4u, rgba, &is_float);
+    CHECK(bits_to_f(rgba[0]) == 0.0f);
+    CHECK(std::fabs(bits_to_f(rgba[1]) - 1.0f) < 1e-6f);
+    CHECK(std::fabs(bits_to_f(rgba[2]) - 0.5f) < 1e-6f);
+
+    /* E5B9G9R9 (fmt=91): exp=15 (scale=2^-9), R=256 (0.5), G=512? No max 511 -> R=256 (0.5), G=128 (0.25), B=64 (0.125) */
+    const uint32_t fmt91 = (91u << 12) | 0x688u;
+    const uint32_t rgb9e5_raw = (15u << 27) | (64u << 18) | (128u << 9) | 256u;
+    std::memcpy(in_buf, &rgb9e5_raw, 4u);
+    nterp::unpack_mali_pixel(fmt91, in_buf, 4u, rgba, &is_float);
+    CHECK(is_float);
+    CHECK(std::fabs(bits_to_f(rgba[0]) - 0.5f) < 1e-6f);
+    CHECK(std::fabs(bits_to_f(rgba[1]) - 0.25f) < 1e-6f);
+    CHECK(std::fabs(bits_to_f(rgba[2]) - 0.125f) < 1e-6f);
+    CHECK(std::fabs(bits_to_f(rgba[3]) - 1.0f) < 1e-6f);
+}
+
 } // namespace
 
 int main() {
@@ -370,6 +423,7 @@ int main() {
     test_run_fullscreen_dcd_extraction();
     test_var_tex_single_fullscreen_pixel_center();
     test_run_idvs2_and_run_fragment2_dispatch();
-    std::printf("test_nterp_v109_oracle_and_v12: PASS (4/4)\n");
+    test_v191_r11g11b10_rgb9e5_tex_fmt();
+    std::printf("test_nterp_v109_oracle_and_v12: PASS (5/5)\n");
     return 0;
 }

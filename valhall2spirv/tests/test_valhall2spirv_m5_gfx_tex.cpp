@@ -2261,6 +2261,50 @@ int main() {
         std::printf("[PASS] v175 Bug 3: cross-block LEA_BUF_IMM -> branch -> STORE.i128 preserves IDVS tag\n");
     }
 
+    {
+        /* v192 P1b: General 12-bit Mali RT writeback swizzle (e.g. 0xb08 = (R, G, 0.0, 1.0)
+         * for RGBA16F / mali_fmt=223 on Going Under DDK r54p3). Verify spirv-val clean
+         * lowering emits OpCompositeConstruct with 0.0f/1.0f constants and differs from identity. */
+        const uint64_t fs_swz_v192[] = {
+            /* BLEND sr_cnt=2 (r0..r3) -> fragment exit */
+            encode_vh_op(0x007fu /* BLEND */, 0u, 0u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions fopts_id{};
+        fopts_id.gpu_arch = 11u;
+        fopts_id.stage = v2s::VhShaderStage::Fragment;
+        fopts_id.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts_id.rt_count = 1u;
+        fopts_id.validate_spirv = true;
+        fopts_id.frag_rt_swizzle[0] = 0x688u; /* identity (R,G,B,A) */
+
+        v2s::VhCfgTranslateOptions fopts_b08 = fopts_id;
+        fopts_b08.frag_rt_swizzle[0] = 0x0b08u; /* (R, G, 0.0, 1.0) */
+
+        std::vector<uint32_t> spv_id, spv_b08;
+        v2s::VhCfgDiag d1{}, d2{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_swz_v192, 1u, fopts_id, spv_id, nullptr, &d1) == v2s::VhCfgStatus::Ok);
+        CHECK(v2s::vh_translate_shader_cfg(fs_swz_v192, 1u, fopts_b08, spv_b08, nullptr, &d2) == v2s::VhCfgStatus::Ok);
+        CHECK(spv_b08.size() > spv_id.size());
+
+        bool has_const_f32_one = false;
+        uint32_t comp_constructs = 0u;
+        for (size_t i = 5u; i < spv_b08.size();) {
+            const uint32_t op = spv_b08[i] & 0xFFFFu;
+            const uint32_t wc = spv_b08[i] >> 16;
+            if (wc == 0u || i + wc > spv_b08.size()) break;
+            if (op == 43u /* OpConstant */ && wc == 4u && spv_b08[i + 3u] == 0x3f800000u) {
+                has_const_f32_one = true;
+            }
+            if (op == 80u /* OpCompositeConstruct */) {
+                ++comp_constructs;
+            }
+            i += wc;
+        }
+        CHECK(has_const_f32_one);
+        CHECK(comp_constructs >= 2u);
+        std::printf("[PASS] v192 P1b: general RT writeback swizzle 0xb08 (R,G,0,1) spirv-val clean\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }
