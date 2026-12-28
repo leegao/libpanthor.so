@@ -1592,6 +1592,10 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
     const uint32_t warps_per_wg = (total_local + warp_width - 1u) / warp_width;
     const uint64_t sb_seed = resolve_scoreboard_seed(scoreboard_fuzz_seed);
 
+    const uint64_t eff_wls_va = dispatch->wls_base_va ? dispatch->wls_base_va : wls_base_va;
+    const uint64_t eff_tls_va = dispatch->tls_base_va ? dispatch->tls_base_va : tls_base_va;
+    const uint32_t eff_tls_stride = dispatch->tls_size_bytes ? dispatch->tls_size_bytes : tls_stride_bytes;
+
     invalidate_descriptor_caches();
     SrtCache srt_cache{};
     FastMemTlb mem_tlb{};
@@ -1603,9 +1607,9 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
         warp.init(arch, warp_width);
         warp.specials.resource_table_pointer = dispatch->srt_va;
         warp.specials.shader_base_va = dispatch->shader_va;
-        warp.specials.workgroup_local_pointer = wls_base_va;
-        warp.specials.thread_local_pointer = tls_base_va;
-        warp.specials.tls_stride_bytes = tls_stride_bytes;
+        warp.specials.workgroup_local_pointer = eff_wls_va;
+        warp.specials.thread_local_pointer = eff_tls_va;
+        warp.specials.tls_stride_bytes = eff_tls_stride;
         if (dispatch->fau_words && dispatch->fau_word_count > 0) {
             uint32_t copy_n = std::min<uint32_t>(dispatch->fau_word_count, kNterpFauWords);
             std::memcpy(warp.fau_uniforms, dispatch->fau_words, copy_n * sizeof(uint32_t));
@@ -1742,7 +1746,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                 for (uint32_t wx = 0; wx < wgx; ++wx) {
                     for (uint32_t widx = 0; widx < wg_warps; ++widx) {
                         init_compute_warp(warps[widx], dispatch, arch, warp_width,
-                                          wls_base_va, tls_base_va, tls_stride_bytes, wx, wy, wz, lsx, lsy, lsz, widx);
+                                          eff_wls_va, eff_tls_va, eff_tls_stride, wx, wy, wz, lsx, lsy, lsz, widx);
                         reconvs[widx].reset();
                         sbs[widx].reset(sb_seed);
                     }
@@ -1967,7 +1971,25 @@ int NterpVulkendAdapter::execute_graphics_warp(const vulkend_dispatch_ctx_t *dis
 static int adapter_execute_direct_cb(void *ctx,
                                      const vulkend_dispatch_ctx_t *dispatch) noexcept {
     auto *self = static_cast<NterpVulkendAdapter *>(ctx);
-    return self ? self->execute_dispatch(dispatch) : -1;
+    if (!self) return -1;
+    int rc = self->execute_dispatch(dispatch);
+    if (rc != 0 && self->last_fault != NTERP_FAULT_NONE) {
+        const char *dbg = std::getenv("VULKEND_EXEC_DEBUG");
+        const char *ls = std::getenv("VULKEND_LOCKSTEP");
+        if ((dbg && dbg[0] != '\0' && dbg[0] != '0') ||
+            (ls && ls[0] != '\0' && ls[0] != '0')) {
+            std::fprintf(stderr,
+                         "[nterp_direct] FAULT kind=%d pc=0x%llx va=0x%llx insns=%zu wls_va=0x%llx tls_va=0x%llx tls_stride=%u\n",
+                         static_cast<int>(self->last_fault),
+                         static_cast<unsigned long long>(self->last_fault_pc),
+                         static_cast<unsigned long long>(self->last_fault_va),
+                         dispatch ? (dispatch->code_bytes / 8u) : 0u,
+                         static_cast<unsigned long long>(dispatch ? dispatch->wls_base_va : 0ULL),
+                         static_cast<unsigned long long>(dispatch ? dispatch->tls_base_va : 0ULL),
+                         dispatch ? dispatch->tls_size_bytes : 0u);
+        }
+    }
+    return rc;
 }
 
 static int adapter_execute_graphics_direct_cb(void *ctx,

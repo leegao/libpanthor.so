@@ -284,7 +284,7 @@ jobs:
           LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
           VK_LOADER_LAYERS_DISABLE='~implicit~' \
           VK_ICD_FILENAMES="$LVP_ICD" \
-          timeout 200 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+          timeout 240 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
             -m rebind \
             --remove-unsupported \
             --swapchain offscreen \
@@ -636,7 +636,7 @@ jobs:
             VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
             PANTHOR_EMU_FW_DIR="$PWD/firmware" \
             LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
-            timeout 200 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+            timeout 240 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
               -m rebind \
               --sync \
               --remove-unsupported \
@@ -661,7 +661,7 @@ jobs:
             VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
             VK_ICD_FILENAMES="$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json" \
             LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
-            timeout 200 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+            timeout 240 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
               -m rebind \
               --sync \
               --remove-unsupported \

@@ -7154,6 +7154,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         dctx.fau_word_count = job.fau.word_count;
         dctx.wls_size_bytes = job.tsd.wls_size_bytes;
         dctx.tls_size_bytes = job.tsd.tls_size_bytes;
+        dctx.wls_base_va = job.tsd.wls_alloc_va;
+        dctx.tls_base_va = job.tsd.tls_alloc_va;
         dctx.srt_va = job.srdt_va;
         dctx.srt_count = (job.srdt_va != 0ULL && job.srt_tables.empty())
                              ? 1u

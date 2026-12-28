@@ -806,6 +806,69 @@ int main() {
     vulkend::rt::VulkendV166TestAccess::run_clear_only_pass_test();
     vulkend::rt::VulkendV166TestAccess::run_fau_prefix_overlap_staging_test();
     vulkend::rt::VulkendV166TestAccess::run_notify_va_unmap_async_compute_test();
+    {
+        // v190 Gap 3: non-Plane desc_type=2 tex_dim=0 slot must NOT trigger false-positive
+        // unsupported_tex, while a genuine Cube (tex_dim=0) pointing to a Plane (type=10) MUST.
+        SlabMem slab;
+        CHECK(slab.init(0x10000u));
+        vulkend_mem_ops_t ops{};
+        ops.lookup_page = slab_lookup_page;
+        ops.lookup_range = slab_lookup_range;
+        struct vulkend_mem *mem = vulkend_mem_create(&ops, &slab);
+        CHECK(mem != nullptr);
+
+        const uint64_t srdt_va = slab.gpu_va + 0x1000ULL;
+        const uint64_t tbl_va = slab.gpu_va + 0x2000ULL;
+        const uint64_t plane_va = slab.gpu_va + 0x3000ULL;
+        const uint64_t nonplane_va = slab.gpu_va + 0x3100ULL;
+
+        // Valid Mali Plane descriptor (type=10 in bits [3:0])
+        uint32_t valid_plane[8] = {};
+        valid_plane[0] = 10u | (1u << 4);
+        CHECK(vulkend_mem_write(mem, 0, plane_va, valid_plane, sizeof(valid_plane)).ok);
+
+        // Non-Plane garbage data (type=0)
+        uint32_t garbage[8] = { 0x12345670u, 0, 0, 0, 0, 0, 0, 0 };
+        CHECK(vulkend_mem_write(mem, 0, nonplane_va, garbage, sizeof(garbage)).ok);
+
+        // 2-entry SRT table:
+        //   entry 0: desc_type=2, tex_dim=0, surfaces_va=nonplane_va (garbage slot -> must be ignored)
+        //   entry 1: desc_type=2, tex_dim=0 (real Cube), surfaces_va=plane_va (valid Plane -> must flag unsupported_tex)
+        uint32_t entries[16] = {};
+        entries[0] = 2u; // desc_type=2, tex_dim=0
+        entries[4] = static_cast<uint32_t>(nonplane_va & 0xFFFFFFFFu);
+        entries[5] = static_cast<uint32_t>(nonplane_va >> 32);
+        entries[6] = 15124u; // arr=15125
+        entries[7] = 15124u; // depth=15125
+
+        entries[8 + 0] = 2u | (0u << 4) | (187u << 10); // desc_type=2, tex_dim=0 (Cube), fmt22=187
+        entries[8 + 1] = 63u | (63u << 16);             // 64x64
+        entries[8 + 4] = static_cast<uint32_t>(plane_va & 0xFFFFFFFFu);
+        entries[8 + 5] = static_cast<uint32_t>(plane_va >> 32);
+        entries[8 + 6] = 5u; // arr=6
+        entries[8 + 7] = 0u; // depth=1
+        CHECK(vulkend_mem_write(mem, 0, tbl_va, entries, sizeof(entries)).ok);
+
+        uint32_t srdt[4] = {};
+        srdt[0] = static_cast<uint32_t>(tbl_va & 0xFFFFFFFFu);
+        srdt[1] = static_cast<uint32_t>((tbl_va >> 32) & 0xFFFFFFu) | (2u << 24);
+        srdt[2] = sizeof(entries);
+        CHECK(vulkend_mem_write(mem, 0, srdt_va, srdt, sizeof(srdt)).ok);
+
+        std::vector<vulkend::gpu::SrtTable> tbls;
+        CHECK(vulkend::gpu::decode_srt_tables(mem, 11u, 0u, srdt_va, 1u, &tbls, nullptr, nullptr));
+        CHECK(tbls.size() == 1u);
+        CHECK(tbls[0].textures.size() == 1u);
+        const auto &td = tbls[0].textures[0];
+        CHECK(td.entry_idx == 1u);
+        CHECK(td.unsupported_tex);
+        CHECK(td.tex_dim == 0u);
+        CHECK(td.width == 64u && td.height == 64u);
+        CHECK(td.fmt22 == 187u);
+        CHECK(td.array_size == 6u);
+        vulkend_mem_destroy(mem);
+        std::printf("PASS: test_vulkend_v166 non-Plane tex_dim=0 ignored & real Cube flagged\n");
+    }
     std::printf("ALL v166 VULKEND TESTS PASSED\n");
     return 0;
 }

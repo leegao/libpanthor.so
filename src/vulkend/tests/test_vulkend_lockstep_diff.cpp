@@ -68,6 +68,10 @@ static uint64_t encode_valhall_op(nterp::NterpOpcode op,
     for (uint8_t r = 0; r < m.restrict_count; ++r) {
         const auto &rr = nterp::kNterpRestrictRules[m.restrict_start + r];
         uint32_t legal = static_cast<uint32_t>(__builtin_ctzll(rr.allowed_mask));
+        if (m.dest_width_w == 2u && rr.pos == m.dest_width_pos &&
+            (rr.allowed_mask & (1ULL << 3))) {
+            legal = 3u;
+        }
         uint64_t fmask = (1ULL << rr.width) - 1ULL;
         raw = (raw & ~(fmask << rr.pos)) | ((static_cast<uint64_t>(legal) & fmask) << rr.pos);
     }
@@ -633,6 +637,127 @@ OpFunctionEnd
         vulkend_device_destroy(dev6);
         std::printf("[PASS] Case 6 (v187 G4b): shader_va=0x%llx propagated to nterp for PC-relative FAU 0xFE/0xFF (0 diffs).\n",
                     (unsigned long long)cap6.seen_shader_va);
+    }
+
+    // Case 7 (v190 Gap 4): build_dispatch_ctx must propagate dctx->tls_base_va and
+    // dctx->wls_base_va from job.tsd so NterpVulkendAdapter resolves TLS/WLS pointers
+    // in VULKEND_MODE_LOCKSTEP_DIFF without hitting lockstep_nterp_fault.
+    {
+        const uint64_t tsd_va = 0x60000ULL;
+        const uint64_t tls_va = 0x61000ULL;
+        const uint64_t wls_va = 0x62000ULL;
+        gmem.map(tsd_va, 4096u); gmem.map(tls_va, 4096u); gmem.map(wls_va, 4096u);
+        const uint32_t kTlsMagic = 0xCAFEBABEu;
+        // Valhall v10 compute shader:
+        //   r2 = FAU 0xF8 (tls_ptr lo, fau_page=3)
+        //   r3 = FAU 0xF9 (tls_ptr hi, fau_page=3)
+        //   r10 = LOAD.i32 [r2:r3 + 0]
+        //   STORE.i32 r10, [r0:r1] (ssbo0[gid])
+        const uint64_t tls_prog[4] = {
+            encode_valhall_op(nterp::NTERP_OP_MOV_i32, 2, 0xE2u, 0, 0, 0) | (1ULL << 57),
+            encode_valhall_op(nterp::NTERP_OP_MOV_i32, 3, 0xE3u, 0, 0, 0) | (1ULL << 57),
+            encode_valhall_op(nterp::NTERP_OP_LOAD_i32, 10, 2, 0, 0, 0),
+            encode_valhall_op(nterp::NTERP_OP_STORE_i32, 10, 0, 0, 0, 15),
+        };
+        const uint64_t tls_hash = vulkend_hash_code(tls_prog, sizeof(tls_prog));
+        const std::string tls_spvasm = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %gid %ssbo0
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %rtarr ArrayStride 4
+OpMemberDecorate %ssbo_t 0 Offset 0
+OpDecorate %ssbo_t Block
+OpDecorate %ssbo0 DescriptorSet 1
+OpDecorate %ssbo0 Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u32 = OpTypeInt 32 0
+%v3u32 = OpTypeVector %u32 3
+%ptr_in_v3 = OpTypePointer Input %v3u32
+%ptr_in_u32 = OpTypePointer Input %u32
+%rtarr = OpTypeRuntimeArray %u32
+%ssbo_t = OpTypeStruct %rtarr
+%ptr_ssbo = OpTypePointer StorageBuffer %ssbo_t
+%ptr_u32 = OpTypePointer StorageBuffer %u32
+%gid = OpVariable %ptr_in_v3 Input
+%ssbo0 = OpVariable %ptr_ssbo StorageBuffer
+%c0 = OpConstant %u32 0
+%cmagic = OpConstant %u32 3405691582
+%main = OpFunction %void None %fn
+%lbl = OpLabel
+%gx_ptr = OpAccessChain %ptr_in_u32 %gid %c0
+%gx = OpLoad %u32 %gx_ptr
+%elem_ptr = OpAccessChain %ptr_u32 %ssbo0 %c0 %gx
+OpStore %elem_ptr %cmagic
+OpReturn
+OpFunctionEnd
+)";
+        auto spv_tls = assemble_spirv(tls_spvasm, "tls_magic");
+
+        struct TsdCapture {
+            nterp::NterpVulkendAdapter *real_adapter = nullptr;
+            vulkend_shader_provider_ops_t real_ops{};
+            uint64_t seen_tls_va = 0;
+            uint64_t seen_wls_va = 0;
+            uint32_t seen_tls_size = 0;
+            uint32_t seen_wls_size = 0;
+        } cap7{&adapter, nterp_ops, 0, 0, 0, 0};
+
+        vulkend_shader_provider_ops_t wrap7 = nterp_ops;
+        wrap7.execute_direct = [](void *u, const vulkend_dispatch_ctx_t *dctx) -> int {
+            auto *c = static_cast<TsdCapture *>(u);
+            c->seen_tls_va = dctx->tls_base_va;
+            c->seen_wls_va = dctx->wls_base_va;
+            c->seen_tls_size = dctx->tls_size_bytes;
+            c->seen_wls_size = dctx->wls_size_bytes;
+            return c->real_ops.execute_direct(c->real_adapter, dctx);
+        };
+
+        vulkend_device *dev7 = vulkend_device_create(&cfg);
+        CHECK(dev7 != nullptr);
+        CHECK(vulkend_register_shader_provider(dev7, &wrap7, &cap7, 50) == 0);
+        CHECK(vulkend_register_spirv_override(dev7, tls_hash, spv_tls.data(), spv_tls.size()) == 0);
+        vulkend_mem *vmem7 = vulkend_device_mem(dev7);
+        CHECK(vulkend_mem_write(vmem7, 0, ssbo_va, init_vals, sizeof(init_vals)).ok);
+        CHECK(vulkend_mem_write(vmem7, 0, tls_va, &kTlsMagic, sizeof(kTlsMagic)).ok);
+        uint32_t wls_zero[16] = {};
+        CHECK(vulkend_mem_write(vmem7, 0, wls_va, wls_zero, sizeof(wls_zero)).ok);
+        write_csf_compute_descriptors(vmem7, spd_va, code_va, srt_va, ssbo_va,
+                                      sizeof(init_vals), tls_prog, sizeof(tls_prog), regs);
+        // Populate Mali CSF Thread Storage Descriptor (32B):
+        //   w0[4:0]   = log2(tls_size) = 6 (64B)
+        //   w1[4:0]   = log2(wls_size) = 6 (64B), w1[12:8] = log2(wls_instances) = 0 (1)
+        //   w2..w3    = tls_alloc_va
+        //   w4..w5    = wls_alloc_va
+        uint32_t tsd[8] = {};
+        tsd[0] = 2u;                  // tls_size = 16 << 2 = 64B
+        tsd[1] = (1u << 5) | (6u << 8);      // wls_size_base=1, wls_size_scale=6 -> 64B
+        tsd[2] = static_cast<uint32_t>(tls_va & 0xFFFFFFFFu);
+        tsd[3] = static_cast<uint32_t>(tls_va >> 32);
+        tsd[4] = static_cast<uint32_t>(wls_va & 0xFFFFFFFFu);
+        tsd[5] = static_cast<uint32_t>(wls_va >> 32);
+        CHECK(vulkend_mem_write(vmem7, 0, tsd_va, tsd, sizeof(tsd)).ok);
+        regs[42] = static_cast<uint32_t>(tsd_va & 0xFFFFFFFFu);
+        regs[43] = static_cast<uint32_t>(tsd_va >> 32);
+        regs[32] = 1u;
+
+        CHECK(vulkend_exec_cs_compute(dev7, 0, 0x04 /* RUN_COMPUTE */, regs, 96) == 0);
+        CHECK(cap7.seen_tls_va == tls_va);
+        CHECK(cap7.seen_wls_va == wls_va);
+        CHECK(cap7.seen_tls_size == 64u);
+        CHECK(cap7.seen_wls_size == 64u);
+        vulkend_stats_t st7{};
+        vulkend_get_stats(dev7, &st7);
+        CHECK(st7.lockstep_checks == 1u);
+        CHECK(st7.lockstep_diffs == 0u);
+        uint32_t out7[16] = {};
+        CHECK(vulkend_mem_read(vmem7, 0, ssbo_va, out7, sizeof(out7), VULKEND_ACCESS_READ).ok);
+        CHECK(out7[0] == kTlsMagic);
+        vulkend_device_destroy(dev7);
+        std::printf("[PASS] Case 7 (v190 Gap 4): tls_base_va=0x%llx wls_base_va=0x%llx propagated to nterp (0 diffs).\n",
+                    (unsigned long long)cap7.seen_tls_va, (unsigned long long)cap7.seen_wls_va);
     }
 
     std::printf("ALL test_vulkend_lockstep_diff PASSED\n");

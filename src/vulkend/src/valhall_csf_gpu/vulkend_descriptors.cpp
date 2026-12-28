@@ -368,15 +368,24 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     decoded_ok = true;
                 }
             }
-            if (!decoded_ok && surfaces_va != 0 && (tex_dim == 0u || tex_dim == 1u || tex_dim == 3u)) {
-                SrtTextureDesc td{};
-                td.table_idx = table_idx;
-                td.entry_idx = entry_idx;
-                td.tex_dim = tex_dim;
-                td.depth = tdepth;
-                td.array_size = tarr;
-                td.unsupported_tex = true;
-                out_tbl->textures.push_back(td);
+            if (!decoded_ok && surfaces_va != 0 && (surfaces_va & 31ULL) == 0 &&
+                (tex_dim == 0u || tex_dim == 1u || tex_dim == 3u)) {
+                uint32_t probe_plane[8] = {};
+                if (vulkend_mem_read(mem, as_nr, surfaces_va, probe_plane, 32u, VULKEND_ACCESS_READ).ok &&
+                    (probe_plane[0] & 0xFu) == 10u) {
+                    SrtTextureDesc td{};
+                    td.table_idx = table_idx;
+                    td.entry_idx = entry_idx;
+                    td.tex_dim = tex_dim;
+                    td.width = tw;
+                    td.height = th;
+                    td.fmt22 = fmt22;
+                    td.mip_levels = tlevels;
+                    td.depth = tdepth;
+                    td.array_size = tarr;
+                    td.unsupported_tex = true;
+                    out_tbl->textures.push_back(td);
+                }
             }
             continue;
         }

@@ -66,6 +66,10 @@ uint64_t encode_op(nterp::NterpOpcode op, uint8_t dst, uint8_t src0, uint8_t src
     for (uint8_t r = 0; r < m.restrict_count; ++r) {
         const auto &rr = nterp::kNterpRestrictRules[m.restrict_start + r];
         uint32_t legal = static_cast<uint32_t>(__builtin_ctzll(rr.allowed_mask));
+        if (m.dest_width_w == 2u && rr.pos == m.dest_width_pos &&
+            (rr.allowed_mask & (1ULL << 3))) {
+            legal = 3u;
+        }
         uint64_t fmask = (1ULL << rr.width) - 1ULL;
         raw = (raw & ~(fmask << rr.pos)) | ((static_cast<uint64_t>(legal) & fmask) << rr.pos);
     }
@@ -1468,5 +1472,71 @@ int main() {
     if (test_v159_shader_cache_4way_and_chunked_reads() != 0) return 1;
     if (test_v160_async_swap_consumes_multi_tiler_queues() != 0) return 1;
     std::printf("test_nterp_csf_live_bridge: PASS (12/12)\n");
+
+    /* v190 Gap 2: Mali CSF float internal formats (RG11F_B10F int=20/wb=20, RGBA16F int=18/wb=19) */
+    {
+        struct FloatWbMem {
+            uint64_t base = 0x10000ULL;
+            std::vector<uint8_t> mem = std::vector<uint8_t>(64u * 1024u, 0u);
+            static bool lookup_page(void *ctx, uint32_t, uint64_t vpn, vulkend_page_info_t *out) {
+                auto *s = static_cast<FloatWbMem *>(ctx);
+                uint64_t va = vpn << 12;
+                if (va < s->base || va + 4096u > s->base + s->mem.size()) return false;
+                out->host_ptr = s->mem.data() + (va - s->base);
+                out->phys_addr = va;
+                out->perm_flags = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC;
+                out->cache_attr = 1u;
+                out->valid = true;
+                return true;
+            }
+        } fwm;
+        vulkend_mem_ops_t fops{};
+        fops.lookup_page = FloatWbMem::lookup_page;
+        struct vulkend_mem *fmem = vulkend_mem_create(&fops, &fwm);
+        assert(fmem != nullptr);
+
+        const uint64_t fbd_va = fwm.base + 0x1000ULL;
+        const uint64_t rt_va = fwm.base + 0x2000ULL;
+        uint32_t fbd[32] = {};
+        fbd[8] = 3u | (3u << 16);
+        fbd[10] = 3u | (3u << 16);
+        assert(vulkend_mem_write(fmem, 0, fbd_va, fbd, sizeof(fbd)).ok);
+
+        const uint32_t kExpectedRg11b10 = 0x72DCBB97u;
+        uint32_t rtd[16] = {};
+        rtd[0] = (20u << 26);
+        rtd[1] = 1u | (20u << 3) | (2u << 8) | (0x688u << 16) | (1u << 31);
+        rtd[8] = static_cast<uint32_t>(rt_va & 0xFFFFFFFFu);
+        rtd[9] = static_cast<uint32_t>(rt_va >> 32);
+        rtd[10] = 4u * 4u;
+        rtd[12] = kExpectedRg11b10;
+        assert(vulkend_mem_write(fmem, 0, fbd_va + 128ULL, rtd, sizeof(rtd)).ok);
+        assert(nterp::nterp_csf_gfx_exec_fragment(fmem, 0u, fbd_va, 0));
+        uint32_t out_px[16] = {};
+        assert(vulkend_mem_read(fmem, 0, rt_va, out_px, sizeof(out_px), VULKEND_ACCESS_READ).ok);
+        for (int i = 0; i < 16; ++i) assert(out_px[i] == kExpectedRg11b10);
+
+        const uint64_t rt16_va = fwm.base + 0x3000ULL;
+        const uint32_t clr16[2] = { 0x40003E00u, 0x3C003800u };
+        std::memset(rtd, 0, sizeof(rtd));
+        rtd[0] = (18u << 26);
+        rtd[1] = 1u | (19u << 3) | (2u << 8) | (0x688u << 16) | (1u << 31);
+        rtd[8] = static_cast<uint32_t>(rt16_va & 0xFFFFFFFFu);
+        rtd[9] = static_cast<uint32_t>(rt16_va >> 32);
+        rtd[10] = 4u * 8u;
+        rtd[12] = clr16[0];
+        rtd[13] = clr16[1];
+        assert(vulkend_mem_write(fmem, 0, fbd_va + 128ULL, rtd, sizeof(rtd)).ok);
+        assert(nterp::nterp_csf_gfx_exec_fragment(fmem, 0u, fbd_va, 0));
+        uint32_t out16[32] = {};
+        assert(vulkend_mem_read(fmem, 0, rt16_va, out16, sizeof(out16), VULKEND_ACCESS_READ).ok);
+        for (int i = 0; i < 16; ++i) {
+            assert(out16[i * 2] == clr16[0]);
+            assert(out16[i * 2 + 1] == clr16[1]);
+        }
+        vulkend_mem_destroy(fmem);
+        std::printf("[PASS] v190 Gap 2: RG11F_B10F (int=20/wb=20) & RGBA16F (int=18/wb=19) writeback exact\n");
+    }
+
     return 0;
 }

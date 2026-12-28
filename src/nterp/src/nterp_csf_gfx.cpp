@@ -60,7 +60,19 @@ static uint32_t morton_interleave_16x16(uint32_t lx, uint32_t ly) noexcept {
     return idx;
 }
 
-static uint32_t color_format_bpp(uint32_t color_fmt) noexcept {
+static uint32_t color_format_bpp(uint32_t color_fmt, uint32_t int_fmt = 0u) noexcept {
+    if (int_fmt >= 16u && int_fmt <= 20u) {
+        switch (color_fmt) {
+            case 16u: return 2u;  /* R16F */
+            case 17u: return 4u;  /* RG16F */
+            case 18u: return 6u;  /* RGB16F */
+            case 19u: return 8u;  /* RGBA16F */
+            case 20u: return 4u;  /* RG11F_B10F */
+            case 5u:  return 8u;  /* RAW64 -> RGBA16F */
+            case 7u:  return 16u; /* RAW128 -> RGBA32F */
+            default: break;
+        }
+    }
     switch (color_fmt) {
         case 0u: case 16u: return 1u;
         case 1u: case 17u: case 20u: case 21u: case 28u: case 29u: return 2u;
@@ -567,15 +579,84 @@ static void parse_blend_and_ds(struct vulkend_mem *mem,
     parse_blend_and_ds_raw(mem, as_nr, reg64(st, 50u), reg64(st, 52u), draw);
 }
 
+template <unsigned MantBits>
+static uint32_t nterp_f32_to_ufloat_rte(float f) noexcept {
+    static_assert(MantBits == 5u || MantBits == 6u, "only uf10 and uf11 supported");
+    constexpr uint32_t kExpMask = 0x1Fu;
+    constexpr uint32_t kInf = kExpMask << MantBits;
+    constexpr uint32_t kNan = kInf | 1u;
+    constexpr uint32_t kShift = 23u - MantBits;
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, 4u);
+    const uint32_t exp = (bits >> 23) & 0xFFu;
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if ((bits & 0x80000000u) != 0u) {
+        return (exp == 0xFFu && mant != 0u) ? kNan : 0u;
+    }
+    if (exp == 0xFFu) {
+        return mant ? kNan : kInf;
+    }
+    int e = static_cast<int>(exp) - 127 + 15;
+    if (e >= 31) {
+        return kInf;
+    }
+    if (e <= 0) {
+        if (e < -static_cast<int>(MantBits + 1u)) return 0u;
+        const uint32_t sig = 0x800000u | mant;
+        const uint32_t rshift = kShift + static_cast<uint32_t>(1 - e);
+        const uint32_t half = 1u << (rshift - 1u);
+        const uint32_t rem = sig & ((1u << rshift) - 1u);
+        uint32_t q = sig >> rshift;
+        if (rem > half || (rem == half && (q & 1u) != 0u)) {
+            ++q;
+        }
+        return q;
+    }
+    const uint32_t half = 1u << (kShift - 1u);
+    const uint32_t rem = mant & ((1u << kShift) - 1u);
+    uint32_t q = mant >> kShift;
+    if (rem > half || (rem == half && (q & 1u) != 0u)) {
+        ++q;
+        if (q == (1u << MantBits)) {
+            q = 0u;
+            ++e;
+            if (e >= 31) return kInf;
+        }
+    }
+    return (static_cast<uint32_t>(e) << MantBits) | q;
+}
+
+template <unsigned MantBits>
+static float nterp_ufloat_to_f32(uint32_t v) noexcept {
+    static_assert(MantBits == 5u || MantBits == 6u, "only uf10 and uf11 supported");
+    constexpr uint32_t kMantMask = (1u << MantBits) - 1u;
+    const uint32_t exp = (v >> MantBits) & 0x1Fu;
+    const uint32_t mant = v & kMantMask;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) return 0.0f;
+        return std::ldexp(static_cast<float>(mant), -14 - static_cast<int>(MantBits));
+    }
+    if (exp == 31u) {
+        bits = 0x7F800000u | (mant << (23u - MantBits));
+    } else {
+        bits = ((exp - 15u + 127u) << 23) | (mant << (23u - MantBits));
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, 4u);
+    return out;
+}
+
 /* Converts a float RGBA color to Mali writeback format bytes with swizzle & optional sRGB. */
 static void pack_rgba_to_wb(const NterpVec4 &c, const uint32_t raw4[4], bool is_raw,
-                            uint32_t wb_fmt, uint32_t swizzle, bool srgb,
+                            uint32_t int_fmt, uint32_t wb_fmt, uint32_t swizzle, bool srgb,
                             uint8_t out_px[16], uint32_t bpp) noexcept {
     std::memset(out_px, 0, 16u);
     if (is_raw || (wb_fmt <= 7u && wb_fmt != 5u && wb_fmt != 7u)) {
         std::memcpy(out_px, raw4, std::min<uint32_t>(bpp, 16u));
         return;
     }
+    const bool is_float_int = (int_fmt >= 16u && int_fmt <= 20u);
     if (wb_fmt == 5u) { /* Non-raw RGBA16F (e.g. int_fmt=18) */
         uint16_t h[4] = {
             nterp_f32_to_f16_rte(c.x), nterp_f32_to_f16_rte(c.y),
@@ -590,10 +671,10 @@ static void pack_rgba_to_wb(const NterpVec4 &c, const uint32_t raw4[4], bool is_
         return;
     }
     float ch[4] = {
-        srgb ? linear_to_srgb(c.x) : clamp01(c.x),
-        srgb ? linear_to_srgb(c.y) : clamp01(c.y),
-        srgb ? linear_to_srgb(c.z) : clamp01(c.z),
-        clamp01(c.w),
+        is_float_int ? c.x : (srgb ? linear_to_srgb(c.x) : clamp01(c.x)),
+        is_float_int ? c.y : (srgb ? linear_to_srgb(c.y) : clamp01(c.y)),
+        is_float_int ? c.z : (srgb ? linear_to_srgb(c.z) : clamp01(c.z)),
+        is_float_int ? c.w : clamp01(c.w),
     };
     float sw[4] = { ch[0], ch[1], ch[2], ch[3] };
     if (swizzle != 0u) {
@@ -602,6 +683,44 @@ static void pack_rgba_to_wb(const NterpVec4 &c, const uint32_t raw4[4], bool is_
             if (s < 4u) sw[i] = ch[s];
             else if (s == 4u) sw[i] = 0.0f;
             else if (s == 5u) sw[i] = 1.0f;
+        }
+    }
+    if (is_float_int) {
+        switch (wb_fmt) {
+            case 16u: {
+                uint16_t h0 = nterp_f32_to_f16_rte(sw[0]);
+                std::memcpy(out_px, &h0, 2u);
+                return;
+            }
+            case 17u: {
+                uint16_t h[2] = { nterp_f32_to_f16_rte(sw[0]), nterp_f32_to_f16_rte(sw[1]) };
+                std::memcpy(out_px, h, 4u);
+                return;
+            }
+            case 18u: {
+                uint16_t h[3] = {
+                    nterp_f32_to_f16_rte(sw[0]), nterp_f32_to_f16_rte(sw[1]), nterp_f32_to_f16_rte(sw[2]),
+                };
+                std::memcpy(out_px, h, 6u);
+                return;
+            }
+            case 19u: {
+                uint16_t h[4] = {
+                    nterp_f32_to_f16_rte(sw[0]), nterp_f32_to_f16_rte(sw[1]),
+                    nterp_f32_to_f16_rte(sw[2]), nterp_f32_to_f16_rte(sw[3]),
+                };
+                std::memcpy(out_px, h, 8u);
+                return;
+            }
+            case 20u: {
+                uint32_t v = (nterp_f32_to_ufloat_rte<6u>(sw[0]) & 0x7FFu) |
+                             ((nterp_f32_to_ufloat_rte<6u>(sw[1]) & 0x7FFu) << 11) |
+                             ((nterp_f32_to_ufloat_rte<5u>(sw[2]) & 0x3FFu) << 22);
+                std::memcpy(out_px, &v, 4u);
+                return;
+            }
+            default:
+                break;
         }
     }
     auto u8 = [](float f) -> uint8_t {
@@ -669,9 +788,58 @@ static void pack_rgba_to_wb(const NterpVec4 &c, const uint32_t raw4[4], bool is_
     }
 }
 
-static NterpVec4 unpack_wb_to_rgba(const uint8_t in_px[16], uint32_t wb_fmt,
+static NterpVec4 unpack_wb_to_rgba(const uint8_t in_px[16], uint32_t int_fmt, uint32_t wb_fmt,
                                    uint32_t swizzle, bool srgb) noexcept {
+    const bool is_float_int = (int_fmt >= 16u && int_fmt <= 20u);
     float sw[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (is_float_int && wb_fmt >= 16u && wb_fmt <= 20u) {
+        switch (wb_fmt) {
+            case 16u: {
+                uint16_t h0 = 0u; std::memcpy(&h0, in_px, 2u);
+                sw[0] = nterp_f16_to_f32(h0);
+                break;
+            }
+            case 17u: {
+                uint16_t h[2] = {}; std::memcpy(h, in_px, 4u);
+                sw[0] = nterp_f16_to_f32(h[0]);
+                sw[1] = nterp_f16_to_f32(h[1]);
+                break;
+            }
+            case 18u: {
+                uint16_t h[3] = {}; std::memcpy(h, in_px, 6u);
+                sw[0] = nterp_f16_to_f32(h[0]);
+                sw[1] = nterp_f16_to_f32(h[1]);
+                sw[2] = nterp_f16_to_f32(h[2]);
+                break;
+            }
+            case 19u: {
+                uint16_t h[4] = {}; std::memcpy(h, in_px, 8u);
+                sw[0] = nterp_f16_to_f32(h[0]);
+                sw[1] = nterp_f16_to_f32(h[1]);
+                sw[2] = nterp_f16_to_f32(h[2]);
+                sw[3] = nterp_f16_to_f32(h[3]);
+                break;
+            }
+            case 20u: {
+                uint32_t v = 0u; std::memcpy(&v, in_px, 4u);
+                sw[0] = nterp_ufloat_to_f32<6u>(v & 0x7FFu);
+                sw[1] = nterp_ufloat_to_f32<6u>((v >> 11) & 0x7FFu);
+                sw[2] = nterp_ufloat_to_f32<5u>((v >> 22) & 0x3FFu);
+                sw[3] = 1.0f;
+                break;
+            }
+            default:
+                break;
+        }
+        float ch[4] = { sw[0], sw[1], sw[2], sw[3] };
+        if (swizzle != 0u) {
+            for (int i = 0; i < 4; ++i) {
+                uint32_t s = (swizzle >> (i * 3)) & 7u;
+                if (s < 4u) ch[s] = sw[i];
+            }
+        }
+        return {ch[0], ch[1], ch[2], ch[3]};
+    }
     switch (wb_fmt) {
         case 16u: sw[0] = in_px[0] / 255.0f; break;
         case 17u: sw[0] = in_px[0] / 255.0f; sw[1] = in_px[1] / 255.0f; break;
@@ -755,6 +923,12 @@ static NterpVec4 decode_rtd_clear_rgba(uint32_t int_fmt, const uint32_t clr[4]) 
         return { nterp_f16_to_f32(static_cast<uint16_t>(clr[0] & 0xFFFFu)),
                  (int_fmt == 17u) ? nterp_f16_to_f32(static_cast<uint16_t>((clr[0] >> 16) & 0xFFFFu)) : 0.0f,
                  0.0f, 1.0f };
+    }
+    if (int_fmt == 20u) { /* RG11F_B10F */
+        return { nterp_ufloat_to_f32<6u>(clr[0] & 0x7FFu),
+                 nterp_ufloat_to_f32<6u>((clr[0] >> 11) & 0x7FFu),
+                 nterp_ufloat_to_f32<5u>((clr[0] >> 22) & 0x3FFu),
+                 1.0f };
     }
     if (int_fmt == 0u || int_fmt >= 32u) {
         return { u32_to_f32(clr[0]), u32_to_f32(clr[1]), u32_to_f32(clr[2]), u32_to_f32(clr[3]) };
@@ -2156,7 +2330,7 @@ bool nterp_csf_gfx_try_fast_clear(struct vulkend_mem *mem,
         ri.swizzle = (rtd[1] >> 16) & 0xFFFu;
         ri.clean_write = ((rtd[1] >> 31) & 1u) != 0;
         ri.dst_va = (static_cast<uint64_t>(rtd[9]) << 32) | rtd[8];
-        ri.bpp = color_format_bpp(ri.wb_fmt);
+        ri.bpp = color_format_bpp(ri.wb_fmt, ri.int_fmt);
         const uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
         ri.row_stride = raw_rstride ? raw_rstride : (width * ri.bpp);
         const bool int_is_float = (ri.int_fmt >= 16u && ri.int_fmt <= 20u);
@@ -2177,7 +2351,7 @@ bool nterp_csf_gfx_try_fast_clear(struct vulkend_mem *mem,
         const RtDescInfo &ri = fast_rts[rt];
         if (!ri.valid || !ri.write_en || ri.dst_va == 0u || !ri.clean_write) continue;
         uint8_t px[16] = {};
-        pack_rgba_to_wb(ri.clear_rgba, ri.clr, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
+        pack_rgba_to_wb(ri.clear_rgba, ri.clr, ri.is_raw, ri.int_fmt, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
         const size_t row_bytes = static_cast<size_t>(span_w) * ri.bpp;
         row_buf.resize(row_bytes);
         for (uint32_t x = 0; x < span_w; ++x) {
@@ -2343,7 +2517,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         ri.afbc_split = ((rtd[2] >> 1) & 1u) != 0;
         ri.afbc_wide = ((rtd[2] >> 2) & 1u) != 0;
         ri.dst_va = (static_cast<uint64_t>(rtd[9]) << 32) | rtd[8];
-        ri.bpp = color_format_bpp(ri.wb_fmt);
+        ri.bpp = color_format_bpp(ri.wb_fmt, ri.int_fmt);
         const uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
         ri.row_stride = raw_rstride ? raw_rstride : (fb.width * ri.bpp);
         ri.surface_stride = rtd[11];
@@ -2383,7 +2557,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                         if (ri.is_raw) {
                             std::memcpy(&fb.raw_color[rt][idx * 4u], px, std::min<uint32_t>(ri.bpp, 16u));
                         } else {
-                            fb.color[rt][idx] = unpack_wb_to_rgba(px, ri.wb_fmt, ri.swizzle, ri.srgb);
+                            fb.color[rt][idx] = unpack_wb_to_rgba(px, ri.int_fmt, ri.wb_fmt, ri.swizzle, ri.srgb);
                         }
                     }
                 }
@@ -2432,7 +2606,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                                 if (ri.is_raw) {
                                     std::memcpy(&fb.raw_color[rt][idx * 4u], px, ri.bpp);
                                 } else {
-                                    fb.color[rt][idx] = unpack_wb_to_rgba(px, ri.wb_fmt, ri.swizzle, ri.srgb);
+                                    fb.color[rt][idx] = unpack_wb_to_rgba(px, ri.int_fmt, ri.wb_fmt, ri.swizzle, ri.srgb);
                                 }
                             }
                         }
@@ -2552,7 +2726,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                         size_t idx = static_cast<size_t>(y) * fb.width + x;
                         uint8_t px[16] = {};
                         const uint32_t *rawp = ri.is_raw ? &fb.raw_color[rt][idx * 4u] : ri.clr;
-                        pack_rgba_to_wb(fb.color[rt][idx], rawp, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
+                        pack_rgba_to_wb(fb.color[rt][idx], rawp, ri.is_raw, ri.int_fmt, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
                         std::memcpy(lin.data() + idx * ri.bpp, px, ri.bpp);
                     }
                 }
@@ -2618,7 +2792,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                         size_t idx = static_cast<size_t>(y) * fb.width + x;
                         uint8_t px[16] = {};
                         const uint32_t *rawp = ri.is_raw ? &fb.raw_color[rt][idx * 4u] : ri.clr;
-                        pack_rgba_to_wb(get_wb_color(idx, surf), rawp, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
+                        pack_rgba_to_wb(get_wb_color(idx, surf), rawp, ri.is_raw, ri.int_fmt, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
                         std::memcpy(row_buf.data() + static_cast<size_t>(x - fb.min_x) * ri.bpp, px, ri.bpp);
                     }
                     uint64_t va = surf_dst_va + static_cast<uint64_t>(y) * ri.row_stride + static_cast<uint64_t>(fb.min_x) * ri.bpp;
@@ -2642,7 +2816,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                                     size_t idx = static_cast<size_t>(y0 + ly) * fb.width + (x0 + lx);
                                     uint8_t px[16] = {};
                                     const uint32_t *rawp = ri.is_raw ? &fb.raw_color[rt][idx * 4u] : ri.clr;
-                                    pack_rgba_to_wb(get_wb_color(idx, surf), rawp, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
+                                    pack_rgba_to_wb(get_wb_color(idx, surf), rawp, ri.is_raw, ri.int_fmt, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
                                     std::memcpy(tile_buf.data() + static_cast<size_t>(morton_interleave_16x16(lx, ly)) * ri.bpp,
                                                 px, ri.bpp);
                                 }
@@ -2658,7 +2832,7 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
                                     size_t idx = static_cast<size_t>(y0 + ly) * fb.width + (x0 + lx);
                                     uint8_t px[16] = {};
                                     const uint32_t *rawp = ri.is_raw ? &fb.raw_color[rt][idx * 4u] : ri.clr;
-                                    pack_rgba_to_wb(get_wb_color(idx, surf), rawp, ri.is_raw, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
+                                    pack_rgba_to_wb(get_wb_color(idx, surf), rawp, ri.is_raw, ri.int_fmt, ri.wb_fmt, ri.swizzle, ri.srgb, px, ri.bpp);
                                     uint64_t va = tile_va + static_cast<uint64_t>(morton_interleave_16x16(lx, ly)) * ri.bpp;
                                     vulkend_mem_write(mem, as_nr, va, px, ri.bpp);
                                 }
@@ -3264,7 +3438,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             crt.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             crt.write_disable = true;
         }
-        uint32_t bpp = color_format_bpp(wb_fmt);
+        uint32_t bpp = color_format_bpp(wb_fmt, int_fmt);
         uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
         crt.row_stride = raw_rstride ? raw_rstride : (width * bpp);
         crt.msaa_layered = msaa_layered;
@@ -5014,7 +5188,7 @@ bool nterp_csf_gfx_prepare_vulkend_clear_only(struct vulkend_mem *mem,
         crt.srgb = srgb;
         crt.block_format = vbf;
         crt.guest_va = (static_cast<uint64_t>(rtd[9]) << 32) | rtd[8];
-        const uint32_t bpp = color_format_bpp(wb_fmt);
+        const uint32_t bpp = color_format_bpp(wb_fmt, int_fmt);
         const uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
         crt.row_stride = raw_rstride ? raw_rstride : (width * bpp);
         if (vbf == VULKEND_BLOCK_AFBC || vbf == VULKEND_BLOCK_AFBC_TILED) {
