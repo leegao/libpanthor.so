@@ -514,7 +514,18 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
     const bool has_lod_reg = !is_var_tex && (lod_mode == 4u || lod_mode == 5u || lod_mode == 7u);
     SpvId lod_or_bias_f32 = mod_.const_f32(0.0f);
     if (has_lod_reg && sr_cur < 64u) {
-        lod_or_bias_f32 = mod_.emit_bitcast(t_f32, ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur)));
+        const SpvId raw_lod = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
+        if (lod_mode == 7u) {
+            /* Valhall lod_mode=7 carries signed 8.8 fixed-point in low 16 bits (s16 / 256.0f). */
+            const SpvTypeId t_s32 = mod_.type_int(32u, true);
+            const SpvId raw_s32 = mod_.emit_bitcast(t_s32, raw_lod);
+            const SpvId shl16 = mod_.emit_shift_left_logical(t_s32, raw_s32, mod_.const_u32(16u));
+            const SpvId s16 = mod_.emit_shift_right_arithmetic(t_s32, shl16, mod_.const_u32(16u));
+            lod_or_bias_f32 = mod_.emit_f_mul(
+                t_f32, mod_.emit_convert_s_to_f(t_f32, s16), mod_.const_f32(1.0f / 256.0f));
+        } else {
+            lod_or_bias_f32 = mod_.emit_bitcast(t_f32, raw_lod);
+        }
         ++sr_cur;
     }
 

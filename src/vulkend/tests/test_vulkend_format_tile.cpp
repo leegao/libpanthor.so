@@ -1,5 +1,6 @@
 #include "vulkend/vulkend.h"
 #include "vulkend/vulkend_format_tile.h"
+#include "vulkend/vulkend_graphics.h"
 #include "vulkend_runtime_internal.h"
 
 #include <cstdint>
@@ -530,8 +531,57 @@ static void test_interleaved_64k_all_bpps() {
     std::printf("  [OK] Interleaved 64k (clump_ord=8) round-trips across 1/2/4/8/16 Bpp & non-PoT verified\n");
 }
 
+static void test_effective_shader_rt_swizzle() {
+    /* B10G11R11_UFLOAT_PACK32 (fmt=89, 3-ch) swz=0xa88 (R,G,B,1) + SRC_ALPHA blend -> 0x688 identity. */
+    {
+        vulkend_color_rt_t rt{};
+        rt.mali_format = 89u;
+        rt.swizzle = 0xa88u;
+        rt.blend_enable = true;
+        rt.src_color_factor = VK_BLEND_FACTOR_SRC_ALPHA;
+        rt.dst_color_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        CHECK(vulkend_effective_shader_rt_swizzle(&rt) == 0x688u);
+    }
+    /* B10G11R11 (fmt=89, 3-ch) swz=0x888 (R,G,B,0) without blend -> trailing lane 3 normalized to 0x688. */
+    {
+        vulkend_color_rt_t rt{};
+        rt.mali_format = 89u;
+        rt.swizzle = 0x888u;
+        rt.blend_enable = false;
+        CHECK(vulkend_effective_shader_rt_swizzle(&rt) == 0x688u);
+    }
+    /* RGBA16F (fmt=223, 4-ch) swz=0xb08 (R,G,0,1) without blend -> preserved as 0xb08. */
+    {
+        vulkend_color_rt_t rt{};
+        rt.mali_format = 223u;
+        rt.swizzle = 0xb08u;
+        rt.blend_enable = false;
+        CHECK(vulkend_effective_shader_rt_swizzle(&rt) == 0xb08u);
+    }
+    /* RGBA16F (fmt=223, 4-ch) swz=0xb08 (R,G,0,1) with SRC_ALPHA blend -> lane 3 preserved (0x708). */
+    {
+        vulkend_color_rt_t rt{};
+        rt.mali_format = 223u;
+        rt.swizzle = 0xb08u;
+        rt.blend_enable = true;
+        rt.src_color_factor = VK_BLEND_FACTOR_SRC_ALPHA;
+        rt.dst_color_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        CHECK(vulkend_effective_shader_rt_swizzle(&rt) == 0x708u);
+    }
+    /* RG8_UNORM (fmt=171, 2-ch) swz=0x908 (R,G,0,1) -> trailing lanes 2 & 3 normalized to 0x688. */
+    {
+        vulkend_color_rt_t rt{};
+        rt.mali_format = 171u;
+        rt.swizzle = 0x908u;
+        rt.blend_enable = false;
+        CHECK(vulkend_effective_shader_rt_swizzle(&rt) == 0x688u);
+    }
+    std::printf("  [OK] v194 effective_shader_rt_swizzle narrow-format & alpha-blend normalization verified\n");
+}
+
 int main() {
     test_mali_format_table();
+    test_effective_shader_rt_swizzle();
     test_morton_all_bpps_and_non_pot();
     test_interleaved_64k_all_bpps();
     test_afbc_and_afrc();

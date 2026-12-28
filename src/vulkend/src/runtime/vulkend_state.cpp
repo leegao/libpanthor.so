@@ -547,30 +547,35 @@ static uint32_t vk_format_channel_count(VkFormat fmt) {
  * B10G11R11_UFLOAT_PACK32, 0x908 on RG8, 0x920 on R8) corrupts SRC_ALPHA fixed-function
  * blending. Normalize unused trailing lanes (c >= num_channels) back to identity (sel=c),
  * and also preserve lane 3 when alpha-dependent color blending is enabled. */
-static uint16_t effective_shader_rt_swizzle(const vulkend_color_rt_t &rt) {
-    uint16_t swz = static_cast<uint16_t>(rt.swizzle & 0xFFFu);
-    if (swz == 0u || swz == 0x688u || rt_swizzle_handled_by_vk_format(rt.mali_format, swz)) {
+extern "C" uint16_t vulkend_effective_shader_rt_swizzle(const vulkend_color_rt_t *rt) {
+    if (!rt) return 0x688u;
+    uint16_t swz = static_cast<uint16_t>(rt->swizzle & 0xFFFu);
+    if (swz == 0u || swz == 0x688u || rt_swizzle_handled_by_vk_format(rt->mali_format, swz)) {
         return 0x688u;
     }
     vulkend_format_info_t fi{};
     uint32_t ch = 4u;
-    if (vulkend_lookup_mali_format(rt.mali_format, rt.srgb, &fi) == VULKEND_FAULT_NONE) {
+    if (vulkend_lookup_mali_format(rt->mali_format, rt->srgb, &fi) == VULKEND_FAULT_NONE) {
         ch = vk_format_channel_count(fi.vk_format);
     }
     for (uint32_t c = ch; c < 4u; ++c) {
         swz = static_cast<uint16_t>((swz & ~(0x7u << (c * 3u))) | (c << (c * 3u)));
     }
-    if (rt.blend_enable) {
+    if (rt->blend_enable) {
         auto uses_src_alpha = [](VkBlendFactor f) -> bool {
             return f == VK_BLEND_FACTOR_SRC_ALPHA ||
                    f == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA ||
                    f == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
         };
-        if (uses_src_alpha(rt.src_color_factor) || uses_src_alpha(rt.dst_color_factor)) {
+        if (uses_src_alpha(rt->src_color_factor) || uses_src_alpha(rt->dst_color_factor)) {
             swz = static_cast<uint16_t>((swz & ~(0x7u << 9u)) | (3u << 9u));
         }
     }
     return swz;
+}
+
+static uint16_t effective_shader_rt_swizzle(const vulkend_color_rt_t &rt) {
+    return vulkend_effective_shader_rt_swizzle(&rt);
 }
 
 static void apply_rt_swizzle_to_clear_color(const vulkend_color_rt_t &rt, float out_rgba[4]) {
@@ -5868,6 +5873,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     uint16_t rt_swz_meta[8] = {0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u};
     for (uint32_t i = 0; i < pass->rt_count && i < 8u; ++i) {
         rt_swz_meta[i] = effective_shader_rt_swizzle(pass->rts[i]);
+        const uint16_t raw_swz = static_cast<uint16_t>(pass->rts[i].swizzle & 0xFFFu);
+        if (env_.exec_debug >= 2 && raw_swz != 0u && raw_swz != 0x688u && raw_swz != rt_swz_meta[i]) {
+            std::fprintf(stderr,
+                         "[vulkend_rt_swz] rt=%u mali_fmt=%u blend=%u raw_swz=0x%03x -> eff_swz=0x%03x\n",
+                         i, pass->rts[i].mali_format, pass->rts[i].blend_enable ? 1u : 0u,
+                         raw_swz, rt_swz_meta[i]);
+        }
     }
     state_hash = fnv1a_mix(state_hash, idvs_hash_meta, sizeof(idvs_hash_meta));
     state_hash = fnv1a_mix(state_hash, ff2c_meta, sizeof(ff2c_meta));

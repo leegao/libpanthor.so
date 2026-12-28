@@ -312,6 +312,14 @@ int vulkend_exec_graphics_batch(struct vulkend_device *dev,
  */
 const char *vulkend_last_gfx_reject_reason(const struct vulkend_device *dev);
 
+/**
+ * Computes the effective 12-bit fragment-shader RT writeback swizzle for `rt`,
+ * normalizing unused trailing lanes on narrow (<4-channel) formats back to
+ * identity and preserving lane 3 (Alpha) whenever alpha-dependent color
+ * blending is enabled. Returns 0x688 (identity) when handled by VkFormat.
+ */
+uint16_t vulkend_effective_shader_rt_swizzle(const vulkend_color_rt_t *rt);
+
 #ifdef __cplusplus
 }
 #endif

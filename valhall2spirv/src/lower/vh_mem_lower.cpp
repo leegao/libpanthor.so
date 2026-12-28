@@ -4752,7 +4752,20 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
         }
         SpvId lod_bits = c0;
         if (!is_var_tex && (lod_mode == 4u || lod_mode == 5u || lod_mode == 7u) && sr_cur < 64u) {
-            lod_bits = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
+            const SpvId raw_lod = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
+            if (lod_mode == 7u) {
+                /* Valhall lod_mode=7 carries signed 8.8 fixed-point in low 16 bits (s16 / 256.0f). */
+                const SpvTypeId t_f32 = mod_.type_float(32u);
+                const SpvTypeId t_s32 = mod_.type_int(32u, true);
+                const SpvId raw_s32 = mod_.emit_bitcast(t_s32, raw_lod);
+                const SpvId shl16 = mod_.emit_shift_left_logical(t_s32, raw_s32, mod_.const_u32(16u));
+                const SpvId s16 = mod_.emit_shift_right_arithmetic(t_s32, shl16, mod_.const_u32(16u));
+                const SpvId lod_f = mod_.emit_f_mul(
+                    t_f32, mod_.emit_convert_s_to_f(t_f32, s16), mod_.const_f32(1.0f / 256.0f));
+                lod_bits = mod_.emit_bitcast(t_u32_, lod_f);
+            } else {
+                lod_bits = raw_lod;
+            }
         }
         const SpvId args[11] = {
             tbl_u32, idx_u32, smp_tbl_u32, smp_idx_u32,

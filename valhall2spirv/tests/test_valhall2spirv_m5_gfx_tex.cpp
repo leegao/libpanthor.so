@@ -1793,6 +1793,53 @@ int main() {
     }
 
     {
+        /* v194: TEX_SINGLE with lod_mode=7 must decode signed 8.8 fixed-point (s16 / 256.0f)
+         * rather than bitcasting raw u32 bits as IEEE f32 (both BDA and sampled-image paths). */
+        const uint16_t op_tex_single = find_op_by_name("TEX_SINGLE");
+        CHECK(op_tex_single != UINT16_MAX);
+        uint64_t w = encode_vh_op(op_tex_single, 0u, 8u, 0u, 0u, 0u);
+        w = (w & ~(0x7ULL << 13)) | (7ULL << 13); /* lod_mode = 7 (signed 8.8 fixed-point) */
+        w = (w & ~(0x3ULL << 28)) | (1ULL << 28); /* dim = 2D */
+
+        const uint64_t code[1] = {w};
+        for (int use_bda = 0; use_bda <= 1; ++use_bda) {
+            v2s::VhCfgTranslateOptions opts{};
+            opts.gpu_arch = 11u;
+            opts.stage = v2s::VhShaderStage::Fragment;
+            opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+            opts.frag_use_bda_tex = (use_bda != 0);
+            opts.validate_spirv = true;
+
+            std::vector<uint32_t> spv;
+            v2s::VhCfgDiag diag{};
+            auto st = v2s::vh_translate_shader_cfg(code, 1u, opts, spv, nullptr, &diag);
+            if (st != v2s::VhCfgStatus::Ok) {
+                std::fprintf(stderr, "v194 lod_mode=7 (bda=%d) fail: %s\n", use_bda, diag.message.c_str());
+            }
+            CHECK(st == v2s::VhCfgStatus::Ok);
+            CHECK(!spv.empty());
+
+            /* Verify 1.0f/256.0f (0x3b800000) scale constant and OpShiftRightArithmetic (195) are emitted. */
+            bool has_inv256 = false;
+            bool has_ashr = false;
+            for (size_t pos = 5; pos < spv.size(); ) {
+                const uint32_t wc = spv[pos] >> 16;
+                const uint16_t op = static_cast<uint16_t>(spv[pos] & 0xFFFFu);
+                if (wc == 0u || pos + wc > spv.size()) break;
+                if (op == 43u /* OpConstant */ && wc == 4u && spv[pos + 3] == 0x3b800000u) {
+                    has_inv256 = true;
+                } else if (op == 195u /* OpShiftRightArithmetic */) {
+                    has_ashr = true;
+                }
+                pos += wc;
+            }
+            CHECK(has_inv256);
+            CHECK(has_ashr);
+        }
+        std::printf("[PASS] v194 TEX_SINGLE lod_mode=7 signed 8.8 fixed-point decoding (BDA + sampled) + spirv-val verified\n");
+    }
+
+    {
         /* Regression test: liveness must NOT over-kill r60 on 1-word LD_PKA.i32 r58 or
          * VAR_TEX_BUF_SINGLE (iclass=0x13), so ATEST r60 in a later block keeps r60 live. */
         const uint64_t liveness_frag_code[] = {

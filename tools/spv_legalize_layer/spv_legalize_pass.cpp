@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 namespace spv_legalize {
 
@@ -17,18 +18,33 @@ constexpr uint16_t kOpExtension = 10u;
 constexpr uint16_t kOpEntryPoint = 15u;
 constexpr uint16_t kOpExecutionMode = 16u;
 constexpr uint16_t kOpCapability = 17u;
+constexpr uint16_t kOpTypeInt = 21u;
+constexpr uint16_t kOpTypeFloat = 22u;
+constexpr uint16_t kOpTypeVector = 23u;
+constexpr uint16_t kOpTypePointer = 32u;
 constexpr uint16_t kOpConstantComposite = 44u;
+constexpr uint16_t kOpConstantNull = 46u;
 constexpr uint16_t kOpSpecConstantTrue = 48u;
 constexpr uint16_t kOpSpecConstantFalse = 49u;
 constexpr uint16_t kOpSpecConstant = 50u;
 constexpr uint16_t kOpSpecConstantComposite = 51u;
 constexpr uint16_t kOpSpecConstantOp = 52u;
 constexpr uint16_t kOpFunction = 54u;
+constexpr uint16_t kOpFunctionCall = 57u;
 constexpr uint16_t kOpVariable = 59u;
+constexpr uint16_t kOpLoad = 61u;
 constexpr uint16_t kOpStore = 62u;
+constexpr uint16_t kOpCopyMemory = 63u;
+constexpr uint16_t kOpCopyMemorySized = 64u;
 constexpr uint16_t kOpAccessChain = 65u;
 constexpr uint16_t kOpInBoundsAccessChain = 66u;
+constexpr uint16_t kOpPtrAccessChain = 67u;
+constexpr uint16_t kOpInBoundsPtrAccessChain = 70u;
 constexpr uint16_t kOpDecorate = 71u;
+constexpr uint16_t kOpCompositeConstruct = 80u;
+constexpr uint16_t kOpCopyObject = 83u;
+constexpr uint16_t kOpSelect = 169u;
+constexpr uint16_t kOpPhi = 245u;
 
 /* SPIR-V capabilities */
 constexpr uint32_t kCapStencilExportEXT = 5013u;
@@ -40,13 +56,20 @@ constexpr uint32_t kExecModeStencilRefReplacingEXT = 5027u;
 
 /* SPIR-V decorations / built-ins / storage classes */
 constexpr uint32_t kDecorationBuiltIn = 11u;
+constexpr uint32_t kDecorationLocation = 30u;
+constexpr uint32_t kDecorationComponent = 31u;
 constexpr uint32_t kBuiltInLayer = 9u;
 constexpr uint32_t kBuiltInViewportIndex = 10u;
 constexpr uint32_t kBuiltInFragStencilRefEXT = 5014u;
+constexpr uint32_t kStorageClassInput = 1u;
 constexpr uint32_t kStorageClassOutput = 3u;
 
 /* Hard cap on SPIR-V ID bound to avoid unbounded allocation on corrupt headers. */
 constexpr uint32_t kMaxSafeBound = 16u * 1024u * 1024u;
+
+inline uint32_t make_op_word(uint16_t op, uint32_t wc) noexcept {
+    return (wc << 16) | static_cast<uint32_t>(op);
+}
 
 inline bool is_spec_const_opcode(uint16_t op) noexcept {
     return op == kOpSpecConstantTrue || op == kOpSpecConstantFalse ||
@@ -267,6 +290,188 @@ bool strip_unsupported_capabilities(const uint32_t *words,
     return true;
 }
 
+enum class ScalarKind : uint8_t {
+    kNone = 0,
+    kFloat = 1,
+    kInt = 2,
+};
+
+struct ScalarTypeDesc {
+    ScalarKind kind = ScalarKind::kNone;
+    uint32_t bit_width = 0;
+    uint32_t signedness = 0;
+
+    bool operator==(const ScalarTypeDesc &o) const noexcept {
+        return kind == o.kind && bit_width == o.bit_width && signedness == o.signedness;
+    }
+};
+
+struct VectorTypeDesc {
+    uint32_t elem_type_id = 0;
+    uint32_t count = 0;
+};
+
+struct PointerTypeDesc {
+    uint32_t storage_class = 0;
+    uint32_t pointee_type_id = 0;
+};
+
+struct LocationVarInfo {
+    uint32_t var_id = 0;
+    uint32_t location = 0;
+    uint32_t elem_type_id = 0;
+    ScalarTypeDesc scalar{};
+    uint32_t width = 0;
+    bool has_initializer = false;
+};
+
+struct ModuleInterfaceScan {
+    uint32_t bound = 0;
+    size_t first_func_pos = 0;
+    std::unordered_map<uint32_t, LocationVarInfo> loc_vars;
+    /* Key: (uint64_t(elem_type_id) << 32) | count -> existing OpTypeVector ID */
+    std::unordered_map<uint64_t, uint32_t> existing_vec_types;
+    /* Key: pointee_type_id -> existing OpTypePointer Output ID */
+    std::unordered_map<uint32_t, uint32_t> existing_ptr_out_types;
+    /* Key: elem_type_id -> existing OpConstantNull ID */
+    std::unordered_map<uint32_t, uint32_t> existing_null_consts;
+};
+
+inline uint64_t vec_type_key(uint32_t elem_type_id, uint32_t count) noexcept {
+    return (static_cast<uint64_t>(elem_type_id) << 32) | static_cast<uint64_t>(count);
+}
+
+bool scan_module_interface(const uint32_t *words,
+                           size_t word_count,
+                           uint32_t target_storage_class,
+                           ModuleInterfaceScan &out) {
+    if (!words || word_count < 5u || words[0] != kSpirvMagic) {
+        return false;
+    }
+    const uint32_t bound = words[3];
+    if (bound == 0u || bound > kMaxSafeBound) {
+        return false;
+    }
+    out.bound = bound;
+    out.first_func_pos = word_count;
+
+    std::unordered_map<uint32_t, uint32_t> var_location;
+    std::unordered_map<uint32_t, uint32_t> var_component;
+    std::unordered_map<uint32_t, ScalarTypeDesc> scalar_types;
+    std::unordered_map<uint32_t, VectorTypeDesc> vector_types;
+    std::unordered_map<uint32_t, PointerTypeDesc> pointer_types;
+
+    size_t pos = 5u;
+    while (pos < word_count) {
+        const uint32_t hdr = words[pos];
+        const uint32_t wc = hdr >> 16;
+        const uint16_t op = static_cast<uint16_t>(hdr & 0xFFFFu);
+        if (wc == 0u || pos + wc > word_count) break;
+        if (op == kOpFunction) {
+            out.first_func_pos = pos;
+            break;
+        }
+
+        if (op == kOpDecorate && wc >= 4u) {
+            const uint32_t target = words[pos + 1u];
+            const uint32_t dec = words[pos + 2u];
+            if (dec == kDecorationLocation) {
+                var_location[target] = words[pos + 3u];
+            } else if (dec == kDecorationComponent) {
+                var_component[target] = words[pos + 3u];
+            }
+        } else if (op == kOpTypeFloat && wc >= 3u) {
+            const uint32_t id = words[pos + 1u];
+            const uint32_t bits = words[pos + 2u];
+            if (bits == 32u) {
+                scalar_types[id] = ScalarTypeDesc{ScalarKind::kFloat, bits, 0u};
+            }
+        } else if (op == kOpTypeInt && wc >= 4u) {
+            const uint32_t id = words[pos + 1u];
+            const uint32_t bits = words[pos + 2u];
+            const uint32_t sign = words[pos + 3u];
+            if (bits == 32u) {
+                scalar_types[id] = ScalarTypeDesc{ScalarKind::kInt, bits, sign};
+            }
+        } else if (op == kOpTypeVector && wc >= 4u) {
+            const uint32_t id = words[pos + 1u];
+            const uint32_t elem = words[pos + 2u];
+            const uint32_t cnt = words[pos + 3u];
+            vector_types[id] = VectorTypeDesc{elem, cnt};
+            out.existing_vec_types[vec_type_key(elem, cnt)] = id;
+        } else if (op == kOpTypePointer && wc >= 4u) {
+            const uint32_t id = words[pos + 1u];
+            const uint32_t sc = words[pos + 2u];
+            const uint32_t pointee = words[pos + 3u];
+            pointer_types[id] = PointerTypeDesc{sc, pointee};
+            if (sc == kStorageClassOutput) {
+                out.existing_ptr_out_types[pointee] = id;
+            }
+        } else if (op == kOpConstantNull && wc == 3u) {
+            const uint32_t type_id = words[pos + 1u];
+            const uint32_t const_id = words[pos + 2u];
+            out.existing_null_consts[type_id] = const_id;
+        } else if (op == kOpVariable && wc >= 4u) {
+            const uint32_t ptr_id = words[pos + 1u];
+            const uint32_t var_id = words[pos + 2u];
+            const uint32_t sc = words[pos + 3u];
+            if (sc != target_storage_class) {
+                pos += wc;
+                continue;
+            }
+            auto loc_it = var_location.find(var_id);
+            if (loc_it == var_location.end()) {
+                pos += wc;
+                continue;
+            }
+            /* Skip non-zero Component packing: sub-location slices have distinct semantics. */
+            auto comp_it = var_component.find(var_id);
+            if (comp_it != var_component.end() && comp_it->second != 0u) {
+                pos += wc;
+                continue;
+            }
+            auto ptr_it = pointer_types.find(ptr_id);
+            if (ptr_it == pointer_types.end() || ptr_it->second.storage_class != target_storage_class) {
+                pos += wc;
+                continue;
+            }
+            const uint32_t pointee = ptr_it->second.pointee_type_id;
+            LocationVarInfo info{};
+            info.var_id = var_id;
+            info.location = loc_it->second;
+            info.has_initializer = (wc > 4u);
+
+            auto sc_it = scalar_types.find(pointee);
+            if (sc_it != scalar_types.end()) {
+                info.elem_type_id = pointee;
+                info.scalar = sc_it->second;
+                info.width = 1u;
+            } else {
+                auto vec_it = vector_types.find(pointee);
+                if (vec_it != vector_types.end() && vec_it->second.count >= 2u && vec_it->second.count <= 4u) {
+                    auto elem_it = scalar_types.find(vec_it->second.elem_type_id);
+                    if (elem_it != scalar_types.end()) {
+                        info.elem_type_id = vec_it->second.elem_type_id;
+                        info.scalar = elem_it->second;
+                        info.width = vec_it->second.count;
+                    }
+                }
+            }
+            if (info.width > 0u) {
+                /* If two variables share a location (e.g. component-packed), mark invalid by width=0. */
+                auto existing = out.loc_vars.find(info.location);
+                if (existing != out.loc_vars.end()) {
+                    existing->second.width = 0u;
+                } else {
+                    out.loc_vars[info.location] = info;
+                }
+            }
+        }
+        pos += wc;
+    }
+    return true;
+}
+
 }  // namespace
 
 LegalizeResult legalize_spec_const_composites(const uint32_t *words,
@@ -351,6 +556,239 @@ LegalizeResult legalize_spirv_module(const uint32_t *words,
     if (strip_unsupported_capabilities(src_words, src_count, opts, cap_out, res)) {
         out_words = std::move(cap_out);
     }
+    return res;
+}
+
+InterfaceLegalizeResult legalize_vs_fs_location_widths(const uint32_t *vs_words,
+                                                       size_t vs_word_count,
+                                                       const uint32_t *fs_words,
+                                                       size_t fs_word_count,
+                                                       std::vector<uint32_t> &out_vs_words) {
+    InterfaceLegalizeResult res{};
+    ModuleInterfaceScan vs_scan{};
+    ModuleInterfaceScan fs_scan{};
+    if (!scan_module_interface(vs_words, vs_word_count, kStorageClassOutput, vs_scan) ||
+        !scan_module_interface(fs_words, fs_word_count, kStorageClassInput, fs_scan)) {
+        return res;
+    }
+    if (vs_scan.first_func_pos >= vs_word_count) {
+        return res;
+    }
+
+    struct WidenPlan {
+        uint32_t var_id = 0;
+        uint32_t elem_type_id = 0;
+        uint32_t old_width = 0;
+        uint32_t target_width = 0;
+        uint32_t vec_type_id = 0;
+        uint32_t ptr_type_id = 0;
+        uint32_t null_const_id = 0;
+        bool unsafe_use = false;
+    };
+
+    std::unordered_map<uint32_t, WidenPlan> plans_by_var;
+    for (const auto &kv : fs_scan.loc_vars) {
+        const uint32_t loc = kv.first;
+        const LocationVarInfo &fs_var = kv.second;
+        if (fs_var.width < 2u || fs_var.width > 4u) continue;
+
+        auto vs_it = vs_scan.loc_vars.find(loc);
+        if (vs_it == vs_scan.loc_vars.end()) continue;
+        const LocationVarInfo &vs_var = vs_it->second;
+        if (vs_var.width == 0u || vs_var.width >= fs_var.width || vs_var.has_initializer) continue;
+        if (!(vs_var.scalar == fs_var.scalar)) continue;
+
+        WidenPlan plan{};
+        plan.var_id = vs_var.var_id;
+        plan.elem_type_id = vs_var.elem_type_id;
+        plan.old_width = vs_var.width;
+        plan.target_width = fs_var.width;
+        plans_by_var[vs_var.var_id] = plan;
+    }
+
+    if (plans_by_var.empty()) {
+        return res;
+    }
+
+    /* Verify candidate VS Output variables are only referenced as OpStore pointers in functions. */
+    auto mark_unsafe = [&](uint32_t id) {
+        auto it = plans_by_var.find(id);
+        if (it != plans_by_var.end()) {
+            it->second.unsafe_use = true;
+        }
+    };
+
+    size_t pos = vs_scan.first_func_pos;
+    while (pos < vs_word_count) {
+        const uint32_t hdr = vs_words[pos];
+        const uint32_t wc = hdr >> 16;
+        const uint16_t op = static_cast<uint16_t>(hdr & 0xFFFFu);
+        if (wc == 0u || pos + wc > vs_word_count) break;
+
+        if (op == kOpStore && wc >= 3u) {
+            mark_unsafe(vs_words[pos + 2u]);
+        } else if (op == kOpLoad && wc >= 4u) {
+            mark_unsafe(vs_words[pos + 3u]);
+        } else if ((op == kOpAccessChain || op == kOpInBoundsAccessChain ||
+                    op == kOpPtrAccessChain || op == kOpInBoundsPtrAccessChain) &&
+                   wc >= 4u) {
+            mark_unsafe(vs_words[pos + 3u]);
+        } else if ((op == kOpCopyMemory || op == kOpCopyMemorySized) && wc >= 3u) {
+            mark_unsafe(vs_words[pos + 1u]);
+            mark_unsafe(vs_words[pos + 2u]);
+        } else if (op == kOpFunctionCall && wc >= 5u) {
+            for (uint32_t k = 4u; k < wc; ++k) mark_unsafe(vs_words[pos + k]);
+        } else if (op == kOpCopyObject && wc >= 4u) {
+            mark_unsafe(vs_words[pos + 3u]);
+        } else if (op == kOpSelect && wc >= 6u) {
+            mark_unsafe(vs_words[pos + 4u]);
+            mark_unsafe(vs_words[pos + 5u]);
+        } else if (op == kOpPhi && wc >= 5u) {
+            for (uint32_t k = 3u; k + 1u < wc; k += 2u) mark_unsafe(vs_words[pos + k]);
+        }
+        pos += wc;
+    }
+
+    for (auto it = plans_by_var.begin(); it != plans_by_var.end();) {
+        if (it->second.unsafe_use) {
+            it = plans_by_var.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (plans_by_var.empty()) {
+        return res;
+    }
+
+    /* Allocate or reuse OpTypeVector, OpTypePointer(Output), and OpConstantNull IDs.
+     * New declarations and rewritten OpVariable instructions are emitted right before
+     * the first OpFunction so reused types/constants never create forward references
+     * and non-aggregate OpTypeVector declarations are never duplicated. */
+    uint32_t next_id = vs_scan.bound;
+    std::vector<uint32_t> appended_decls;
+
+    for (auto &kv : plans_by_var) {
+        WidenPlan &p = kv.second;
+
+        const uint64_t vkey = vec_type_key(p.elem_type_id, p.target_width);
+        auto vit = vs_scan.existing_vec_types.find(vkey);
+        if (vit != vs_scan.existing_vec_types.end()) {
+            p.vec_type_id = vit->second;
+        } else {
+            p.vec_type_id = next_id++;
+            vs_scan.existing_vec_types[vkey] = p.vec_type_id;
+            appended_decls.push_back(make_op_word(kOpTypeVector, 4u));
+            appended_decls.push_back(p.vec_type_id);
+            appended_decls.push_back(p.elem_type_id);
+            appended_decls.push_back(p.target_width);
+        }
+
+        auto pit = vs_scan.existing_ptr_out_types.find(p.vec_type_id);
+        if (pit != vs_scan.existing_ptr_out_types.end()) {
+            p.ptr_type_id = pit->second;
+        } else {
+            p.ptr_type_id = next_id++;
+            vs_scan.existing_ptr_out_types[p.vec_type_id] = p.ptr_type_id;
+            appended_decls.push_back(make_op_word(kOpTypePointer, 4u));
+            appended_decls.push_back(p.ptr_type_id);
+            appended_decls.push_back(kStorageClassOutput);
+            appended_decls.push_back(p.vec_type_id);
+        }
+
+        auto nit = vs_scan.existing_null_consts.find(p.elem_type_id);
+        if (nit != vs_scan.existing_null_consts.end()) {
+            p.null_const_id = nit->second;
+        } else {
+            p.null_const_id = next_id++;
+            vs_scan.existing_null_consts[p.elem_type_id] = p.null_const_id;
+            appended_decls.push_back(make_op_word(kOpConstantNull, 3u));
+            appended_decls.push_back(p.elem_type_id);
+            appended_decls.push_back(p.null_const_id);
+        }
+    }
+
+    std::vector<uint32_t> emitted;
+    emitted.reserve(vs_word_count + appended_decls.size() + plans_by_var.size() * 12u);
+    emitted.insert(emitted.end(), vs_words, vs_words + 5u);
+
+    std::vector<uint32_t> hoisted_vars;
+    hoisted_vars.reserve(plans_by_var.size() * 4u);
+
+    /* Emit global section, deferring rewritten OpVariable instructions until right before OpFunction. */
+    pos = 5u;
+    while (pos < vs_scan.first_func_pos) {
+        const uint32_t hdr = vs_words[pos];
+        const uint32_t wc = hdr >> 16;
+        const uint16_t op = static_cast<uint16_t>(hdr & 0xFFFFu);
+        if (wc == 0u || pos + wc > vs_scan.first_func_pos) {
+            emitted.insert(emitted.end(), vs_words + pos, vs_words + vs_scan.first_func_pos);
+            break;
+        }
+        if (op == kOpVariable && wc == 4u) {
+            const uint32_t var_id = vs_words[pos + 2u];
+            auto pit = plans_by_var.find(var_id);
+            if (pit != plans_by_var.end()) {
+                hoisted_vars.push_back(hdr);
+                hoisted_vars.push_back(pit->second.ptr_type_id);
+                hoisted_vars.push_back(var_id);
+                hoisted_vars.push_back(kStorageClassOutput);
+                pos += wc;
+                continue;
+            }
+        }
+        emitted.insert(emitted.end(), vs_words + pos, vs_words + pos + wc);
+        pos += wc;
+    }
+
+    emitted.insert(emitted.end(), appended_decls.begin(), appended_decls.end());
+    emitted.insert(emitted.end(), hoisted_vars.begin(), hoisted_vars.end());
+
+    /* Emit function bodies, widening OpStore values to target_width with trailing OpConstantNull lanes. */
+    pos = vs_scan.first_func_pos;
+    while (pos < vs_word_count) {
+        const uint32_t hdr = vs_words[pos];
+        const uint32_t wc = hdr >> 16;
+        const uint16_t op = static_cast<uint16_t>(hdr & 0xFFFFu);
+        if (wc == 0u || pos + wc > vs_word_count) {
+            emitted.insert(emitted.end(), vs_words + pos, vs_words + vs_word_count);
+            break;
+        }
+        if (op == kOpStore && wc >= 3u) {
+            const uint32_t ptr_id = vs_words[pos + 1u];
+            auto pit = plans_by_var.find(ptr_id);
+            if (pit != plans_by_var.end()) {
+                const WidenPlan &p = pit->second;
+                const uint32_t val_id = vs_words[pos + 2u];
+                const uint32_t pad_lanes = p.target_width - p.old_width;
+                const uint32_t comp_id = next_id++;
+
+                emitted.push_back(make_op_word(kOpCompositeConstruct, 4u + pad_lanes));
+                emitted.push_back(p.vec_type_id);
+                emitted.push_back(comp_id);
+                emitted.push_back(val_id);
+                for (uint32_t k = 0u; k < pad_lanes; ++k) {
+                    emitted.push_back(p.null_const_id);
+                }
+
+                emitted.push_back(hdr);
+                emitted.push_back(ptr_id);
+                emitted.push_back(comp_id);
+                for (uint32_t k = 3u; k < wc; ++k) {
+                    emitted.push_back(vs_words[pos + k]);
+                }
+                pos += wc;
+                continue;
+            }
+        }
+        emitted.insert(emitted.end(), vs_words + pos, vs_words + pos + wc);
+        pos += wc;
+    }
+
+    emitted[3] = next_id;
+    out_vs_words = std::move(emitted);
+    res.widened_outputs = static_cast<uint32_t>(plans_by_var.size());
+    res.modified = true;
     return res;
 }
 
