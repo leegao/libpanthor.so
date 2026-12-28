@@ -240,7 +240,7 @@ unsigned long page_to_pfn(struct page *p);
 
 static inline unsigned long totalram_pages(void)
 {
-	return (256UL * 1024UL); /* 1 GiB virtual RAM baseline */
+	return (1024UL * 1024UL); /* 4 GiB virtual RAM baseline */
 }
 
 static inline void *page_address(const struct page *page)

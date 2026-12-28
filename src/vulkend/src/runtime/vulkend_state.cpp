@@ -2621,7 +2621,9 @@ bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
     VkCommandBuffer cmd,
     std::vector<PendingSurfaceWriteback> *out_wbs,
     vulkend_stats_t *stats,
-    const std::vector<ResidentSurfaceKey> *only_keys) {
+    const std::vector<ResidentSurfaceKey> *only_keys,
+    bool *out_more_dirty) {
+    if (out_more_dirty) *out_more_dirty = false;
     if (!out_wbs || cmd == VK_NULL_HANDLE) return true;
     for (auto &kv : resident_surfaces_) {
         ResidentSurfaceEntry &e = kv.second;
@@ -2650,6 +2652,10 @@ bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
         const size_t tight_bytes = static_cast<size_t>(e.key.width) * e.key.height * e.bpp;
         ArenaAllocation rb{};
         if (!arena_alloc(tight_bytes, 64u, &rb, stats)) {
+            if (out_more_dirty) {
+                *out_more_dirty = true;
+                return true;
+            }
             return false;
         }
         const bool is_ds = (e.key.aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;

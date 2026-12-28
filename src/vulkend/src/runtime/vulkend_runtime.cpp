@@ -4498,7 +4498,15 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     };
 
     std::vector<PendingSurfaceWriteback> pending_surface_wbs;
-    if (flush_surfaces && !flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats, only_surface_keys)) {
+    bool more_dirty_surfaces = false;
+    if (flush_surfaces && !flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats, only_surface_keys, &more_dirty_surfaces)) {
+        release_deferred_objs();
+        return false;
+    }
+    if (more_dirty_surfaces && pending_surface_wbs.empty() &&
+        batch_kicks == 0u && batch_gfx == 0u && !arena_.batch_has_allocs && arena_.pending.empty()) {
+        std::fprintf(stderr, "[vulkend] SURFACE_FLUSH_ARENA_FAIL head=%llu cap=%llu\n",
+                     (unsigned long long)arena_.head, (unsigned long long)arena_.capacity);
         release_deferred_objs();
         return false;
     }
@@ -4538,7 +4546,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
         return false;
     }
 
-    const bool can_async_submit = (!wait_gpu && max_inflight_ > 1u &&
+    const bool can_async_submit = (!wait_gpu && !more_dirty_surfaces && max_inflight_ > 1u &&
                                    has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
                                    pending_ssbos.empty() && pending_surface_wbs.empty() &&
                                    (!batch_uma_writes || env_.async_uma_writes));
@@ -5088,10 +5096,15 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
         }
     }
     release_deferred_objs();
-    if (flush_surfaces && max_inflight_ > 1u) {
+    if ((flush_surfaces || more_dirty_surfaces) && max_inflight_ > 1u) {
         wait_all_slots_locked(stats);
+        arena_reclaim_completed(stats);
     }
     ++batch_seq_;
+    if (ok && more_dirty_surfaces) {
+        return flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true,
+                                  only_surface_keys, reason, allow_unlock_exec, out_done_val);
+    }
     return ok;
 }
 
@@ -6929,7 +6942,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                  vulkend_stats_t *stats,
                                  vulkend_fault_cb_t fault_cb,
                                  void *fault_user) {
+    last_compute_reject_reason_ = nullptr;
     if (device_lost_.load(std::memory_order_acquire)) {
+        last_compute_reject_reason_ = "device_lost";
         return false;
     }
     vulkend::gpu::DecodedComputeJob job = job_in;
@@ -7337,7 +7352,10 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         }
     }
     if ((use_async && batch_.kick_count >= 64u) || arena_low) {
-        if (!flush_batch_locked(stats, true, true, nullptr, FlushReason::kArenaFull)) return false;
+        if (!flush_batch_locked(stats, true, true, nullptr, FlushReason::kArenaFull)) {
+            last_compute_reject_reason_ = "flush_arena_full";
+            return false;
+        }
         if (arena_low && !arena_.pending.empty()) {
             if (max_inflight_ > 1u && !wait_all_slots_locked(stats)) return false;
             arena_reclaim_completed(stats);

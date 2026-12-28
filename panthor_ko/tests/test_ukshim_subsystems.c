@@ -235,5 +235,10 @@ int main(void)
 	CHECK(test_gem_memfd_and_csffw_a13() == 0);
 	CHECK(test_phys_arena_v58_slab_and_alignment() == 0);
 	printf("test_ukshim_subsystems: PASS (xarray, dma_fence, drm_sched, gem_memfd, csffw_A13)\n");
-	return 0;
+	    {
+        struct ukshim_phys_slab_info si;
+        assert(ukshim_phys_get_slab_info(&si) == 0);
+        assert(si.size_bytes >= (4096ULL * 1024ULL * 1024ULL));
+    }
+    return 0;
 }

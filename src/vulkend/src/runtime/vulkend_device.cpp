@@ -379,7 +379,9 @@ int vulkend_exec_cs_compute(struct vulkend_device *dev,
     if (!ok) {
         const char *e = std::getenv("PANTHOR_EXEC_DEBUG");
         if (e && std::atoi(e) > 0) {
-            std::fprintf(stderr, "[vulkend] COMPUTE_REJECT why=exec_compute shader=0x%llx insns=%zu spd=0x%llx tsd=0x%llx\n",
+            const char *sub = dev->runtime.last_compute_reject_reason();
+            std::fprintf(stderr, "[vulkend] COMPUTE_REJECT why=exec_compute sub=%s shader=0x%llx insns=%zu spd=0x%llx tsd=0x%llx\n",
+                         sub ? sub : "unknown",
                          (unsigned long long)job.spd.binary_va, job.spd.code.size() / 8u,
                          (unsigned long long)(((uint64_t)regs[41] << 32) | regs[40]), (unsigned long long)(((uint64_t)regs[43] << 32) | regs[42]));
         }

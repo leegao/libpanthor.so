@@ -1216,6 +1216,7 @@ public:
                              void *fault_user);
 
     const char *last_gfx_reject_reason() const noexcept { return last_gfx_reject_reason_; }
+    const char *last_compute_reject_reason() const noexcept { return last_compute_reject_reason_; }
 
     int flush_cache2(uint32_t flush_flags, vulkend_stats_t *stats);
     int flush_pending(vulkend_stats_t *stats);
@@ -1364,7 +1365,8 @@ private:
     bool flush_dirty_resident_surfaces_locked(VkCommandBuffer cmd,
                                               std::vector<PendingSurfaceWriteback> *out_wbs,
                                               vulkend_stats_t *stats,
-                                              const std::vector<ResidentSurfaceKey> *only_keys = nullptr);
+                                              const std::vector<ResidentSurfaceKey> *only_keys = nullptr,
+                                              bool *out_more_dirty = nullptr);
     bool collect_compute_overlapping_surfaces_locked(const vulkend::gpu::DecodedComputeJob &job,
                                                      ComputeOverlapInfo *out) const;
     void destroy_resident_surfaces_locked();
@@ -1392,6 +1394,7 @@ private:
                               vulkend_fault_cb_t fault_cb,
                               void *fault_user);
     const char *last_gfx_reject_reason_ = nullptr;
+    const char *last_compute_reject_reason_ = nullptr;
     bool try_import_host_buffer(void *host_ptr, size_t size,
                                 VkBuffer *out_buf, VkDeviceMemory *out_mem,
                                 VkDeviceSize *out_offset,

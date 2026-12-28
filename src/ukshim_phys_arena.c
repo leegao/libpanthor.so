@@ -16,7 +16,7 @@
  *  2. An external mapping table for memfd-backed GEM BOs whose host VA lives
  *     outside the slab arena, assigned non-overlapping GPAs above the slab.
  */
-#define SLAB_ARENA_BYTES (1024ULL * 1024ULL * 1024ULL)
+#define SLAB_ARENA_BYTES (4096ULL * 1024ULL * 1024ULL)
 #define SLAB_ARENA_PAGES (SLAB_ARENA_BYTES >> UKSHIM_PAGE_SHIFT)
 #define MAX_EXT_REGIONS  4096
 
