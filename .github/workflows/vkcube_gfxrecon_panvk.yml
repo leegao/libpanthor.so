@@ -30,9 +30,14 @@ on:
           - nterp
           - lockstep
       samples:
-        description: 'Comma- or space-separated sample IDs to test (or "default" / "all"). Available: vkcube, aio_dx11_cube, aio_dx11_textured, aio_dx11_dolphin, aio_dx11_planet, spiritfall_mainmenu, spiritfall_gameplay, slot_or_not_battle, kinny_and_the_cosmic_cauldron'
+        description: 'Comma- or space-separated sample IDs to test (or "default" / "others" / "all"). Available: vkcube, aio_dx11_cube, aio_dx11_textured, aio_dx11_dolphin, aio_dx11_planet, spiritfall_mainmenu, spiritfall_gameplay, slot_or_not_battle, kinny_and_the_cosmic_cauldron, going_under'
         required: false
         default: 'vkcube,aio_dx11_cube,aio_dx11_textured,aio_dx11_dolphin,aio_dx11_planet,spiritfall_mainmenu,spiritfall_gameplay,slot_or_not_battle,kinny_and_the_cosmic_cauldron,going_under'
+        type: string
+      env_overrides:
+        description: 'Optional env var overrides (KEY=VALUE per line or whitespace-separated; e.g. PANTHOR_VULKEND_LOCKSTEP_HASH=0x...,0x...)'
+        required: false
+        default: ''
         type: string
 
 permissions:
@@ -158,9 +163,12 @@ jobs:
 
           event_name = os.environ.get("EVENT_NAME", "")
           raw = os.environ.get("INPUT_SAMPLES", "").strip() if event_name == "workflow_dispatch" else ""
+          OTHER_SAMPLES = [s for s in CATALOG.keys() if s not in DEFAULT_SAMPLES]
 
           if not raw or raw.lower() == "default":
               selected = list(DEFAULT_SAMPLES)
+          elif raw.lower() == "others":
+              selected = list(OTHER_SAMPLES)
           elif raw.lower() == "all":
               selected = list(CATALOG.keys())
           else:
@@ -171,6 +179,11 @@ jobs:
               for tok in tokens:
                   if tok == "default":
                       for s in DEFAULT_SAMPLES:
+                          if s not in seen:
+                              seen.add(s)
+                              selected.append(s)
+                  elif tok == "others":
+                      for s in OTHER_SAMPLES:
                           if s not in seen:
                               seen.add(s)
                               selected.append(s)
@@ -549,6 +562,7 @@ jobs:
           DRIVER: ${{ matrix.driver }}
           EXEC_MODE: ${{ github.event_name == 'workflow_dispatch' && (inputs.exec_mode || 'valhall2spirv') || 'valhall2spirv' }}
           SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || matrix.sample_frames }}
+          ENV_OVERRIDES: ${{ github.event_name == 'workflow_dispatch' && (inputs.env_overrides || '') || '' }}
         run: |
           set +e
           set -o pipefail
@@ -591,6 +605,42 @@ jobs:
               export MALI_EMU_LOG_LEVEL=trace
               ;;
           esac
+          if [ -n "${ENV_OVERRIDES:-}" ]; then
+            OVR_FILE="$(mktemp)"
+            python3 - "$OVR_FILE" <<'PY'
+          import os, re, shlex, sys
+          from pathlib import Path
+
+          KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+          raw = os.environ.get("ENV_OVERRIDES", "")
+          pairs = []
+          for raw_line in raw.splitlines():
+              stripped = raw_line.strip()
+              if not stripped or stripped.startswith("#"):
+                  continue
+              for tok in shlex.split(stripped):
+                  if "=" not in tok:
+                      print(f"ERROR: invalid env_overrides entry {tok!r} (expected KEY=VALUE)", file=sys.stderr)
+                      sys.exit(1)
+                  k, v = tok.split("=", 1)
+                  if not KEY_RE.match(k):
+                      print(f"ERROR: invalid env_overrides key {k!r}", file=sys.stderr)
+                      sys.exit(1)
+                  pairs.append((k, v))
+
+          Path(sys.argv[1]).write_text("".join(f"export {k}={shlex.quote(v)}\n" for k, v in pairs), encoding="utf-8")
+          for k, v in pairs:
+              print(f"Applying env override: {k}={v}")
+          PY
+            OVR_RC=$?
+            if [ "$OVR_RC" -ne 0 ]; then
+              rm -f "$OVR_FILE"
+              exit "$OVR_RC"
+            fi
+            # shellcheck disable=SC1090
+            source "$OVR_FILE"
+            rm -f "$OVR_FILE"
+          fi
           echo "EXEC_MODE=$EXEC_MODE PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP PANTHOR_STRICT_EMU=${PANTHOR_STRICT_EMU:-0}"
           start_ts=$(date +%s)
 
