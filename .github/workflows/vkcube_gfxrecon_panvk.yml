@@ -108,32 +108,32 @@ jobs:
               "spiritfall_mainmenu": {
                   "sample": "spiritfall_mainmenu",
                   "sample_label": "Spiritfall Main Menu",
-                  "sample_file": "spiritfall_mainmenu_radv_frames1000-1009.gfxr",
-                  "sample_frames": "1-10",
+                  "sample_file": "spiritfall_mainmenu_radv_frames1000-1009_nobcn.gfxr.tar.xz",
+                  "sample_frames": "1-9",
               },
               "spiritfall_gameplay": {
                   "sample": "spiritfall_gameplay",
                   "sample_label": "Spiritfall Gameplay",
-                  "sample_file": "spiritfall_gameplay_radv_frames2000-2004.gfxr",
-                  "sample_frames": "1-5",
+                  "sample_file": "spiritfall_gameplay_radv_frames2000-2004_nobcn.gfxr.tar.xz",
+                  "sample_frames": "1-4",
               },
               "slot_or_not_battle": {
                   "sample": "slot_or_not_battle",
                   "sample_label": "Slot or Not Battle",
-                  "sample_file": "slot_or_not_battle_radv_frames2000-2004.gfxr",
-                  "sample_frames": "1-5",
+                  "sample_file": "slot_or_not_battle_radv_frames2000-2004_nobcn.gfxr.tar.xz",
+                  "sample_frames": "1-4",
               },
               "kinny_and_the_cosmic_cauldron": {
                   "sample": "kinny_and_the_cosmic_cauldron",
                   "sample_label": "Kinny and the Cosmic Cauldron",
-                  "sample_file": "kinny_and_the_cosmic_cauldron_lvp_f12_5f.gfxr",
-                  "sample_frames": "1-5",
+                  "sample_file": "kinny_and_the_cosmic_cauldron_lvp_f12_5f_nobcn.gfxr.tar.xz",
+                  "sample_frames": "1-4",
               },
               "going_under": {
                   "sample": "going_under",
                   "sample_label": "Going Under",
-                  "sample_file": "going_under_radv_f12_5f.gfxr",
-                  "sample_frames": "1-5",
+                  "sample_file": "going_under_radv_f12_5f_nobcn.gfxr.tar.xz",
+                  "sample_frames": "1-4",
               },
           }
 
@@ -278,7 +278,26 @@ jobs:
           else
             TRACE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${SAMPLES_RELEASE_TAG}/${SAMPLE_FILE}"
           fi
-          download "$TRACE_URL" traces/sample.gfxr
+          case "$TRACE_URL" in
+            *.tar.xz|*.tar.xz\?*)
+              download "$TRACE_URL" traces/sample.tar.xz
+              rm -rf traces/extracted
+              mkdir -p traces/extracted
+              tar -xJf traces/sample.tar.xz -C traces/extracted
+              EXTRACTED_GFXR="$(ls -1t traces/extracted/gfxr/*.gfxr 2>/dev/null | head -n 1 || true)"
+              if [ -z "$EXTRACTED_GFXR" ] || [ ! -s "$EXTRACTED_GFXR" ]; then
+                echo "ERROR: no gfxr/*.gfxr found inside traces/sample.tar.xz" >&2
+                find traces/extracted -maxdepth 3 -ls >&2 || true
+                exit 1
+              fi
+              echo "Selected extracted trace: $EXTRACTED_GFXR"
+              mv "$EXTRACTED_GFXR" traces/sample.gfxr
+              rm -rf traces/extracted traces/sample.tar.xz
+              ;;
+            *)
+              download "$TRACE_URL" traces/sample.gfxr
+              ;;
+          esac
           python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
 
       - name: Replay sample .gfxr on vanilla Lavapipe (control)
@@ -474,7 +493,26 @@ jobs:
           else
             TRACE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${SAMPLES_RELEASE_TAG}/${SAMPLE_FILE}"
           fi
-          download "$TRACE_URL" traces/sample.gfxr
+          case "$TRACE_URL" in
+            *.tar.xz|*.tar.xz\?*)
+              download "$TRACE_URL" traces/sample.tar.xz
+              rm -rf traces/extracted
+              mkdir -p traces/extracted
+              tar -xJf traces/sample.tar.xz -C traces/extracted
+              EXTRACTED_GFXR="$(ls -1t traces/extracted/gfxr/*.gfxr 2>/dev/null | head -n 1 || true)"
+              if [ -z "$EXTRACTED_GFXR" ] || [ ! -s "$EXTRACTED_GFXR" ]; then
+                echo "ERROR: no gfxr/*.gfxr found inside traces/sample.tar.xz" >&2
+                find traces/extracted -maxdepth 3 -ls >&2 || true
+                exit 1
+              fi
+              echo "Selected extracted trace: $EXTRACTED_GFXR"
+              mv "$EXTRACTED_GFXR" traces/sample.gfxr
+              rm -rf traces/extracted traces/sample.tar.xz
+              ;;
+            *)
+              download "$TRACE_URL" traces/sample.gfxr
+              ;;
+          esac
 
       - name: Provision driver ICD, GFXReconstruct, and upstream kernel sources
         env:
