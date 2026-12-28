@@ -132,6 +132,51 @@ int main()
 	CTS_CHECK(data[4] == 0x55AA1234U);
 	CTS_CHECK(*ext1 == 3 * sizeof(uint64_t));
 
+	/* v188 Bug A regression: >16-pass (24-pass) SYNC_ADD32/SYNC_WAIT32 ping-pong chain
+	 * across Queue 0 and Queue 1 in a single kick must drain completely without stalling
+	 * at the old max_passes=16 cap in drain_runnable_cs_queues_unlocked(). */
+	{
+		constexpr uint32_t kPingPongPasses = 24;
+		data[8] = 0;  /* cqs_a: signaled by Queue 0, waited by Queue 1 */
+		data[10] = 0; /* cqs_b: signaled by Queue 1, waited by Queue 0 */
+
+		uint32_t p0 = static_cast<uint32_t>(*ins0 / sizeof(uint64_t));
+		uint32_t p1 = static_cast<uint32_t>(*ins1 / sizeof(uint64_t));
+		rb0[p0++] = csf_mov48(0, data_va + 32); /* &data[8] (cqs_a) */
+		rb0[p0++] = csf_mov48(4, data_va + 40); /* &data[10] (cqs_b) */
+		rb0[p0++] = csf_mov32(2, 1);
+
+		rb1[p1++] = csf_mov48(0, data_va + 40); /* &data[10] (cqs_b) */
+		rb1[p1++] = csf_mov48(4, data_va + 32); /* &data[8] (cqs_a) */
+		rb1[p1++] = csf_mov32(2, 1);
+
+		for (uint32_t iter = 0; iter < kPingPongPasses; ++iter) {
+			/* Queue 0: cqs_a += 1; wait(cqs_b > iter) */
+			rb0[p0++] = csf_sync_add32(0, 2);
+			rb0[p0++] = csf_mov32(6, iter);
+			rb0[p0++] = csf_sync_wait32_gt(4, 6);
+
+			/* Queue 1: wait(cqs_a > iter); cqs_b += 1 */
+			rb1[p1++] = csf_mov32(6, iter);
+			rb1[p1++] = csf_sync_wait32_gt(4, 6);
+			rb1[p1++] = csf_sync_add32(0, 2);
+		}
+
+		const uint64_t target_ext0 = static_cast<uint64_t>(p0) * sizeof(uint64_t);
+		const uint64_t target_ext1 = static_cast<uint64_t>(p1) * sizeof(uint64_t);
+		*ins1 = target_ext1;
+		*ins0 = target_ext0;
+
+		/* Single kick must drain all 24 cross-queue ping-pong passes without another doorbell. */
+		CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_QUEUE_KICK, &qk0) == 0);
+		for (int w = 0; w < 1000 && (*ext0 != target_ext0 || *ext1 != target_ext1); ++w)
+			usleep(1000);
+		CTS_CHECK(__atomic_load_n(&data[8], __ATOMIC_ACQUIRE) == kPingPongPasses);
+		CTS_CHECK(__atomic_load_n(&data[10], __ATOMIC_ACQUIRE) == kPingPongPasses);
+		CTS_CHECK(*ext0 == target_ext0);
+		CTS_CHECK(*ext1 == target_ext1);
+	}
+
 	/* CS_CPU_QUEUE_DUMP */
 	struct kbase_ioctl_cs_cpu_queue_info dump_info {};
 	CTS_CHECK(sess.ioctl_call(KBASE_IOCTL_CS_CPU_QUEUE_DUMP, &dump_info) == 0);

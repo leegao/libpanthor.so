@@ -1616,6 +1616,85 @@ int main() {
             });
             std::printf("[PASS] v182 CSEL cmpf=6 ORD + FRSQ canon NaN + FLOGD UB guards + RSCALE clamped Ldexp lockstep: 0 diffs\n");
         }
+    // v188 Bug C: lane16_m / lane8_m lane extraction for all 8 integer-narrowing-source conversions
+    // (U16_TO_U32, S16_TO_S32, U16_TO_F32, S16_TO_F32, U8_TO_U32, S8_TO_S32, U8_TO_F32, S8_TO_F32)
+    // plus exact DDK r54p3 slot_or_not_battle blit shader U16_TO_U32 encodings.
+    {
+        // Exact DDK blit shader words from slot_or_not_battle (r59 holds packed (Y << 16) | X):
+        //   0x6890c1001014003b: U16_TO_U32 r1, r59.h1 (bit 28 = 1 -> pixel Y)
+        //   0x0090c0000014007b: U16_TO_U32 r0, ^r59.h0 (bit 28 = 0 -> pixel X)
+        const uint64_t ddk_y_word = 0x6890c1001014003bULL;
+        const uint64_t ddk_x_word = 0x0090c0000014007bULL;
+        {
+            nterp::NterpInsn di_y{}, di_x{};
+            CHECK(nterp::nterp_decode(ddk_y_word, 11u, &di_y) == nterp::NTERP_FAULT_NONE);
+            CHECK(nterp::nterp_decode(ddk_x_word, 11u, &di_x) == nterp::NTERP_FAULT_NONE);
+            CHECK(di_y.swz[0] == 1u);
+            CHECK(di_x.swz[0] == 0u);
+            nterp::NterpWarpState warp{};
+            warp.init(11u, 1u);
+            warp.gpr[0][59] = 0x040B0123u; // Y=1035 (0x040B), X=291 (0x0123)
+            CHECK(nterp::nterp_eval_alu32_lane(di_y, warp, 0u) == 0x040Bu);
+            CHECK(nterp::nterp_eval_alu32_lane(di_x, warp, 0u) == 0x0123u);
+        }
+
+        const std::vector<uint32_t> lane_inputs = {
+            0x040B0123u, // positive u16/s16, distinct bytes
+            0x81FE7F02u, // signed negative h1/b3/b2, positive h0/b1/b0
+            0xFF807F00u, // min/max signed 8-bit & 16-bit boundaries
+            0x80007FFFu, // INT16_MIN in h1, INT16_MAX in h0
+            0x0000FFFFu, // 0 in h1, -1 / 65535 in h0
+            0xABCD1234u, // mixed hex nibbles
+        };
+        std::vector<uint32_t> in_buf(lane_inputs.size() * 4u, 0u);
+        for (size_t i = 0; i < lane_inputs.size(); ++i) {
+            in_buf[i * 4u + 1u] = lane_inputs[i];
+        }
+
+        auto check_narrow_lanes = [&](const char *opname, uint32_t num_lanes) {
+            const uint64_t base_w = encode_spec(opname, "", 11u);
+            v2s::VhInsn dec{};
+            CHECK(v2s::vh_decode(base_w, 11u, &dec) == v2s::VH_DEC_OK);
+            const auto &meta = v2s::kVhOpMeta[dec.opcode];
+            CHECK(meta.swz_pos[0] != 255u && meta.swz_w[0] > 0u);
+            const uint64_t swz_mask = ((1ULL << meta.swz_w[0]) - 1ULL) << meta.swz_pos[0];
+            for (uint32_t lane = 0u; lane < num_lanes; ++lane) {
+                const uint64_t w = (base_w & ~swz_mask) | (static_cast<uint64_t>(lane) << meta.swz_pos[0]);
+                const auto spv = build_batched_alu_shader(w, 11u, static_cast<uint32_t>(lane_inputs.size()));
+                const auto got = vk.run_compute(spv, in_buf, static_cast<uint32_t>(lane_inputs.size()), 1u);
+                for (size_t i = 0; i < lane_inputs.size(); ++i) {
+                    const uint32_t ref = eval_nterp_single(w, 11u, 0u, lane_inputs[i], 0u, 0u);
+                    if (got[i] != ref) {
+                        std::fprintf(stderr, "[FAIL] v188 %s lane=%u x=0x%08x: spv=0x%08x nterp=0x%08x\n",
+                                     opname, lane, lane_inputs[i], got[i], ref);
+                        CHECK(got[i] == ref);
+                    }
+                    // Verify expected extracted value independently of nterp for U16_TO_U32 / S16_TO_S32 / U8_TO_U32 / S8_TO_S32
+                    if (std::strcmp(opname, "U16_TO_U32") == 0) {
+                        CHECK(got[i] == ((lane_inputs[i] >> (lane * 16u)) & 0xFFFFu));
+                    } else if (std::strcmp(opname, "S16_TO_S32") == 0) {
+                        const int16_t s16 = static_cast<int16_t>((lane_inputs[i] >> (lane * 16u)) & 0xFFFFu);
+                        CHECK(got[i] == static_cast<uint32_t>(static_cast<int32_t>(s16)));
+                    } else if (std::strcmp(opname, "U8_TO_U32") == 0) {
+                        CHECK(got[i] == ((lane_inputs[i] >> (lane * 8u)) & 0xFFu));
+                    } else if (std::strcmp(opname, "S8_TO_S32") == 0) {
+                        const int8_t s8 = static_cast<int8_t>((lane_inputs[i] >> (lane * 8u)) & 0xFFu);
+                        CHECK(got[i] == static_cast<uint32_t>(static_cast<int32_t>(s8)));
+                    }
+                }
+            }
+        };
+
+        check_narrow_lanes("U16_TO_U32", 2u);
+        check_narrow_lanes("S16_TO_S32", 2u);
+        check_narrow_lanes("U16_TO_F32", 2u);
+        check_narrow_lanes("S16_TO_F32", 2u);
+        check_narrow_lanes("U8_TO_U32", 4u);
+        check_narrow_lanes("S8_TO_S32", 4u);
+        check_narrow_lanes("U8_TO_F32", 4u);
+        check_narrow_lanes("S8_TO_F32", 4u);
+        std::printf("[PASS] v188 Bug C: 8 narrowing-source lane16_m/lane8_m ops + exact DDK blit U16_TO_U32 lockstep: 0 diffs\n");
+    }
     std::printf("[PASS] ALL Milestone 2 ALU32/ALU64 Lavapipe lockstep & corner-case tests passed!\n");
     return 0;
 }

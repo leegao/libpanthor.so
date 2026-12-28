@@ -1192,30 +1192,50 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
         case NTERP_EOP_U32_TO_F32:
             res = f32_to_bits(static_cast<float>(s0));
             break;
-        case NTERP_EOP_S16_TO_F32:
-            res = f32_to_bits(static_cast<float>(static_cast<int16_t>(s0 & 0xFFFFu)));
+        case NTERP_EOP_S16_TO_F32: {
+            const uint16_t h = (insn.swz[0] & 1u) ? static_cast<uint16_t>(raw_s0 >> 16)
+                                                  : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
+            res = f32_to_bits(static_cast<float>(static_cast<int16_t>(h)));
             break;
-        case NTERP_EOP_U16_TO_F32:
-            res = f32_to_bits(static_cast<float>(static_cast<uint16_t>(s0 & 0xFFFFu)));
+        }
+        case NTERP_EOP_U16_TO_F32: {
+            const uint16_t h = (insn.swz[0] & 1u) ? static_cast<uint16_t>(raw_s0 >> 16)
+                                                  : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
+            res = f32_to_bits(static_cast<float>(h));
             break;
-        case NTERP_EOP_S8_TO_F32:
-            res = f32_to_bits(static_cast<float>(static_cast<int8_t>(s0 & 0xFFu)));
+        }
+        case NTERP_EOP_S8_TO_F32: {
+            const uint8_t b = static_cast<uint8_t>((raw_s0 >> ((insn.swz[0] & 3u) * 8u)) & 0xFFu);
+            res = f32_to_bits(static_cast<float>(static_cast<int8_t>(b)));
             break;
-        case NTERP_EOP_U8_TO_F32:
-            res = f32_to_bits(static_cast<float>(static_cast<uint8_t>(s0 & 0xFFu)));
+        }
+        case NTERP_EOP_U8_TO_F32: {
+            const uint8_t b = static_cast<uint8_t>((raw_s0 >> ((insn.swz[0] & 3u) * 8u)) & 0xFFu);
+            res = f32_to_bits(static_cast<float>(b));
             break;
-        case NTERP_EOP_S16_TO_S32:
-            res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(s0 & 0xFFFFu)));
+        }
+        case NTERP_EOP_S16_TO_S32: {
+            const uint16_t h = (insn.swz[0] & 1u) ? static_cast<uint16_t>(raw_s0 >> 16)
+                                                  : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
+            res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(h)));
             break;
-        case NTERP_EOP_U16_TO_U32:
-            res = s0 & 0xFFFFu;
+        }
+        case NTERP_EOP_U16_TO_U32: {
+            const uint16_t h = (insn.swz[0] & 1u) ? static_cast<uint16_t>(raw_s0 >> 16)
+                                                  : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
+            res = static_cast<uint32_t>(h);
             break;
-        case NTERP_EOP_S8_TO_S32:
-            res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(s0 & 0xFFu)));
+        }
+        case NTERP_EOP_S8_TO_S32: {
+            const uint8_t b = static_cast<uint8_t>((raw_s0 >> ((insn.swz[0] & 3u) * 8u)) & 0xFFu);
+            res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(b)));
             break;
-        case NTERP_EOP_U8_TO_U32:
-            res = s0 & 0xFFu;
+        }
+        case NTERP_EOP_U8_TO_U32: {
+            const uint8_t b = static_cast<uint8_t>((raw_s0 >> ((insn.swz[0] & 3u) * 8u)) & 0xFFu);
+            res = static_cast<uint32_t>(b);
             break;
+        }
         case NTERP_EOP_V2F32_TO_V2F16: {
             uint16_t lo = f32_to_f16(bits_to_f32(prep_f32(raw_s0, 0u, 39u, 38u)));
             uint16_t hi = f32_to_f16(bits_to_f32(prep_f32(raw_s1, 0u, 37u, 36u)));
@@ -2696,13 +2716,17 @@ def z3_eval_alu32_insn(
             else:
                 core = (s0 & s2) | (s1 & ~s2)
     elif op == "s8_to_s32":
-        core = z3.SignExt(24, z3.Extract(7, 0, s0))
+        lo_bit = (swz[0] & 3) * 8
+        core = z3.SignExt(24, z3.Extract(lo_bit + 7, lo_bit, raw_s0))
     elif op == "u8_to_u32":
-        core = z3.ZeroExt(24, z3.Extract(7, 0, s0))
+        lo_bit = (swz[0] & 3) * 8
+        core = z3.ZeroExt(24, z3.Extract(lo_bit + 7, lo_bit, raw_s0))
     elif op == "s16_to_s32":
-        core = z3.SignExt(16, z3.Extract(15, 0, s0))
+        lo_bit = (swz[0] & 1) * 16
+        core = z3.SignExt(16, z3.Extract(lo_bit + 15, lo_bit, raw_s0))
     elif op == "u16_to_u32":
-        core = z3.ZeroExt(16, z3.Extract(15, 0, s0))
+        lo_bit = (swz[0] & 1) * 16
+        core = z3.ZeroExt(16, z3.Extract(lo_bit + 15, lo_bit, raw_s0))
     elif op == "v2s8_to_v2s16":
         core = z3.Concat(z3.SignExt(8, z3.Extract(15, 8, s0)), z3.SignExt(8, z3.Extract(7, 0, s0)))
     elif op == "v2u8_to_v2u16":

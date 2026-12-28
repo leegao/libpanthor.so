@@ -540,6 +540,101 @@ OpFunctionEnd
         std::printf("[PASS] Case 5 (v171): Aliasing SRT SSBOs pass VULKEND_MODE_LOCKSTEP_DIFF (0 diffs).\n");
     }
 
+    // Case 6 (v187 G4b): build_dispatch_ctx must propagate dctx->shader_va = job.spd.binary_va
+    // into NterpVulkendAdapter (warp.specials.shader_base_va) so PC-relative FAU 0xFE/0xFF
+    // rodata loads resolve cleanly in VULKEND_MODE_LOCKSTEP_DIFF.
+    {
+        constexpr uint32_t kRodataMagic = 0xDEADBEEFu;
+        constexpr uint32_t kRodataOffset = 64u;
+        // Valhall v10 compute shader:
+        //   r2 = FAU 0xFE (shader_base_va lo, fau_page=3)
+        //   r3 = FAU 0xFF (shader_base_va hi, fau_page=3)
+        //   r10 = LOAD.i32 [r2:r3 + 64]
+        //   STORE.i32 r10, [r0:r1] (ssbo0[gid])
+        const uint64_t pcrel_prog[4] = {
+            encode_valhall_op(nterp::NTERP_OP_MOV_i32, 2, 0xFEu, 0, 0, 0) | (3ULL << 57),
+            encode_valhall_op(nterp::NTERP_OP_MOV_i32, 3, 0xFFu, 0, 0, 0) | (3ULL << 57),
+            encode_valhall_op(nterp::NTERP_OP_LOAD_i32, 10, 2, 0, kRodataOffset, 0),
+            encode_valhall_op(nterp::NTERP_OP_STORE_i32, 10, 0, 0, 0, 15),
+        };
+        const uint64_t pcrel_hash = vulkend_hash_code(pcrel_prog, sizeof(pcrel_prog));
+        // SPIR-V override that writes kRodataMagic to ssbo0[gid]
+        const std::string magic_spvasm = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %gid %ssbo0
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %rtarr ArrayStride 4
+OpMemberDecorate %ssbo_t 0 Offset 0
+OpDecorate %ssbo_t Block
+OpDecorate %ssbo0 DescriptorSet 1
+OpDecorate %ssbo0 Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u32 = OpTypeInt 32 0
+%v3u32 = OpTypeVector %u32 3
+%ptr_in_v3 = OpTypePointer Input %v3u32
+%ptr_in_u32 = OpTypePointer Input %u32
+%rtarr = OpTypeRuntimeArray %u32
+%ssbo_t = OpTypeStruct %rtarr
+%ptr_ssbo = OpTypePointer StorageBuffer %ssbo_t
+%ptr_u32 = OpTypePointer StorageBuffer %u32
+%gid = OpVariable %ptr_in_v3 Input
+%ssbo0 = OpVariable %ptr_ssbo StorageBuffer
+%c0 = OpConstant %u32 0
+%cmagic = OpConstant %u32 3735928559
+%main = OpFunction %void None %fn
+%lbl = OpLabel
+%gx_ptr = OpAccessChain %ptr_in_u32 %gid %c0
+%gx = OpLoad %u32 %gx_ptr
+%elem_ptr = OpAccessChain %ptr_u32 %ssbo0 %c0 %gx
+OpStore %elem_ptr %cmagic
+OpReturn
+OpFunctionEnd
+)";
+        auto spv_magic = assemble_spirv(magic_spvasm, "pcrel_magic");
+
+        struct ShaderVaCapture {
+            nterp::NterpVulkendAdapter *real_adapter = nullptr;
+            vulkend_shader_provider_ops_t real_ops{};
+            uint64_t seen_shader_va = 0;
+        } cap6{&adapter, nterp_ops, 0};
+
+        vulkend_shader_provider_ops_t wrap6 = nterp_ops;
+        wrap6.execute_direct = [](void *u, const vulkend_dispatch_ctx_t *dctx) -> int {
+            auto *c = static_cast<ShaderVaCapture *>(u);
+            c->seen_shader_va = dctx->shader_va;
+            return c->real_ops.execute_direct(c->real_adapter, dctx);
+        };
+
+        vulkend_device *dev6 = vulkend_device_create(&cfg);
+        CHECK(dev6 != nullptr);
+        CHECK(vulkend_register_shader_provider(dev6, &wrap6, &cap6, 50) == 0);
+        CHECK(vulkend_register_spirv_override(dev6, pcrel_hash, spv_magic.data(), spv_magic.size()) == 0);
+        vulkend_mem *vmem6 = vulkend_device_mem(dev6);
+        CHECK(vulkend_mem_write(vmem6, 0, ssbo_va, init_vals, sizeof(init_vals)).ok);
+        write_csf_compute_descriptors(vmem6, spd_va, code_va, srt_va, ssbo_va,
+                                      sizeof(init_vals), pcrel_prog, sizeof(pcrel_prog), regs);
+        regs[32] = 1u; // single workgroup (gid=0)
+        // PC-relative FAU 0xFE at PC=0 returns shader_base_va + pc + 8 = code_va + 8;
+        // LOAD.i32 adds kRodataOffset -> effective address code_va + 8 + kRodataOffset.
+        CHECK(vulkend_mem_write(vmem6, 0, code_va + 8u + kRodataOffset, &kRodataMagic, sizeof(kRodataMagic)).ok);
+
+        CHECK(vulkend_exec_cs_compute(dev6, 0, 0x04 /* RUN_COMPUTE */, regs, 96) == 0);
+        CHECK(cap6.seen_shader_va == code_va);
+        vulkend_stats_t st6{};
+        vulkend_get_stats(dev6, &st6);
+        CHECK(st6.lockstep_checks == 1u);
+        CHECK(st6.lockstep_diffs == 0u);
+        uint32_t out6[16] = {};
+        CHECK(vulkend_mem_read(vmem6, 0, ssbo_va, out6, sizeof(out6), VULKEND_ACCESS_READ).ok);
+        CHECK(out6[0] == kRodataMagic);
+        vulkend_device_destroy(dev6);
+        std::printf("[PASS] Case 6 (v187 G4b): shader_va=0x%llx propagated to nterp for PC-relative FAU 0xFE/0xFF (0 diffs).\n",
+                    (unsigned long long)cap6.seen_shader_va);
+    }
+
     std::printf("ALL test_vulkend_lockstep_diff PASSED\n");
     return 0;
 }

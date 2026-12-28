@@ -1108,6 +1108,46 @@ int main(int argc, char **argv) {
     test_irreducible_two_entry_loop(runner);
     test_v72_fuzzer_regressions(runner);
 
+    // v187 emit_dag_topo regression: acyclic shared-tail DAG (natural_loops == 0) where
+    // two branches share a common intermediate tail block B3 -> B4. Must compile via
+    // topological forward-branch lowering with num_irreducible_fallbacks == 0, pass
+    // spirv-val, and match nterp on Lavapipe across all input combinations.
+    {
+        // B0 (PC0): if r0 == 0 goto B2 (PC4), else fallthrough B1 (PC1)
+        // B1 (PC1..3): r3 += 10; if r1 == 0 goto B3 (PC7), else goto B4 (PC8)
+        // B2 (PC4..6): r3 += 20; if r2 == 0 goto B3 (PC7), else goto B4 (PC8)
+        // B3 (PC7):    r3 += 100 (shared tail, falls through to B4)
+        // B4 (PC8):    r3 += 1; FLOW_END
+        const std::vector<uint64_t> shared_tail_dag = {
+            enc_branch(0u, 3, true),             // PC0: if r0==0 goto PC4 (B2)
+            enc_iadd_imm_i32(3u, 3u, 10),        // PC1 (B1): r3 += 10
+            enc_branch(1u, 4, true),             // PC2: if r1==0 goto PC7 (B3)
+            enc_jmp(4),                          // PC3: goto PC8 (B4)
+            enc_iadd_imm_i32(3u, 3u, 20),        // PC4 (B2): r3 += 20
+            enc_branch(2u, 1, true),             // PC5: if r2==0 goto PC7 (B3)
+            enc_jmp(1),                          // PC6: goto PC8 (B4)
+            enc_iadd_imm_i32(3u, 3u, 100),       // PC7 (B3): r3 += 100
+            enc_iadd_imm_i32(3u, 3u, 1, 15u),    // PC8 (B4): r3 += 1; FLOW_END
+        };
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.spd_preload_mask = 0x0FULL;
+        opts.output_reg_mask = (1ULL << 3);
+        v2s::VhCfgTranslateStats stats{};
+        verify_lockstep(runner, "v187_emit_dag_topo_shared_tail", shared_tail_dag,
+                        {
+                            {0u, 0u, 0u, 5u}, // B0->B2->B3->B4: 5+20+100+1 = 126
+                            {0u, 0u, 1u, 5u}, // B0->B2->B4:     5+20+1     = 26
+                            {1u, 0u, 0u, 5u}, // B0->B1->B3->B4: 5+10+100+1 = 116
+                            {1u, 1u, 0u, 5u}, // B0->B1->B4:     5+10+1     = 16
+                        },
+                        opts, &stats);
+        CHECK(stats.num_natural_loops == 0u);
+        CHECK(stats.num_irreducible_fallbacks == 0u);
+        std::printf("[PASS] v187 emit_dag_topo shared-tail DAG (blocks=%u, irred=%u)\n",
+                    stats.num_blocks, stats.num_irreducible_fallbacks);
+    }
+
     std::printf("[ALL PASS] test_valhall2spirv_m3_cfg\n");
     return 0;
 }

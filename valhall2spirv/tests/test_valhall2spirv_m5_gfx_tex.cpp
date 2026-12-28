@@ -1016,6 +1016,32 @@ void test_graphics_live_vulkend() {
     std::printf("[PASS] Live Lavapipe 2D TEX_SINGLE (Set 2 SampledImage+Sampler): RGBA=(%u,%u,%u,%u)\n",
                 fb[0], fb[1], fb[2], fb[3]);
 
+    // Pass D2 (v187 G1b): Out-of-bounds TEX_FETCH on valid 4x4 BDA texture must return
+    // (0,0,0,0) and raise zero BDA faults (faults_raised unchanged).
+    {
+        const uint16_t op_tex_fetch = find_op_by_name("TEX_FETCH");
+        CHECK(op_tex_fetch != UINT16_MAX);
+        // TEX_FETCH r0..r3, coord=(r4=x, r5=y), handle=r6 (tex=0, samp=0), dim=2D, write_mask=0xF, reg_w32=1
+        const uint64_t fs_tex_fetch_oob[5] = {
+            encode_vh_op(op_mov_i32, 4u, 0x80u, 0u, 0u, 0u),
+            encode_vh_op(op_mov_i32, 5u, 0x81u, 0u, 0u, 0u),
+            encode_vh_op(op_mov_i32, 6u, 0x82u, 0u, 0u, 0u),
+            encode_vh_op(op_tex_fetch, 4u, 6u, 0u, 0u, 0u,
+                         (0ULL << 16) | (0xFULL << 22) | (1ULL << 28) | (1ULL << 46)),
+            encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, (4ULL << 33)),
+        };
+        vulkend_stats_t st_before{}, st_after{};
+        vulkend_get_stats(vdev, &st_before);
+        const uint32_t fau_oob_xy[4] = {100u, 200u, 0u, 0u}; // OOB for 4x4 texture
+        run_gfx(fs_tex_fetch_oob, sizeof(fs_tex_fetch_oob), fau_oob_xy, 4u, nullptr, 0u, true);
+        vulkend_get_stats(vdev, &st_after);
+        CHECK(fb[0] == 0u && fb[1] == 0u && fb[2] == 0u && fb[3] == 0u);
+        CHECK(st_after.faults_raised == st_before.faults_raised);
+        std::printf("[PASS] v187 G1b OOB TEX_FETCH on valid 4x4 BDA texture: RGBA=(%u,%u,%u,%u) faults_delta=%llu\n",
+                    fb[0], fb[1], fb[2], fb[3],
+                    static_cast<unsigned long long>(st_after.faults_raised - st_before.faults_raised));
+    }
+
     // Pass E: Fragment ATEST reading preloaded r60 (0xFFFF coverage mask) must NOT demote live pixels
     const uint64_t fs_atest_fau[] = {
         0x087dbc0200ead07cULL, // ATEST r60, r60, 1.0f, 0xea (exact PanVK v11 encoding)

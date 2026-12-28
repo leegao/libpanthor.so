@@ -2016,28 +2016,28 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             res = m.emit_bitcast(t32, m.emit_convert_u_to_f(tf32, s0));
             break;
         case VH_LOP_S16_TO_F32:
-            res = m.emit_bitcast(t32, m.emit_convert_s_to_f(tf32, m.emit_bitcast(ctx.t_i32(), extract_lane16(ctx, s0, 0u, true))));
+            res = m.emit_bitcast(t32, m.emit_convert_s_to_f(tf32, m.emit_bitcast(ctx.t_i32(), extract_lane16(ctx, raw_s0, insn.swz[0] & 1u, true))));
             break;
         case VH_LOP_U16_TO_F32:
-            res = m.emit_bitcast(t32, m.emit_convert_u_to_f(tf32, extract_lane16(ctx, s0, 0u, false)));
+            res = m.emit_bitcast(t32, m.emit_convert_u_to_f(tf32, extract_lane16(ctx, raw_s0, insn.swz[0] & 1u, false)));
             break;
         case VH_LOP_S8_TO_F32:
-            res = m.emit_bitcast(t32, m.emit_convert_s_to_f(tf32, m.emit_bitcast(ctx.t_i32(), extract_lane8(ctx, s0, 0u, true))));
+            res = m.emit_bitcast(t32, m.emit_convert_s_to_f(tf32, m.emit_bitcast(ctx.t_i32(), extract_lane8(ctx, raw_s0, insn.swz[0] & 3u, true))));
             break;
         case VH_LOP_U8_TO_F32:
-            res = m.emit_bitcast(t32, m.emit_convert_u_to_f(tf32, extract_lane8(ctx, s0, 0u, false)));
+            res = m.emit_bitcast(t32, m.emit_convert_u_to_f(tf32, extract_lane8(ctx, raw_s0, insn.swz[0] & 3u, false)));
             break;
         case VH_LOP_S16_TO_S32:
-            res = extract_lane16(ctx, s0, 0u, true);
+            res = extract_lane16(ctx, raw_s0, insn.swz[0] & 1u, true);
             break;
         case VH_LOP_U16_TO_U32:
-            res = extract_lane16(ctx, s0, 0u, false);
+            res = extract_lane16(ctx, raw_s0, insn.swz[0] & 1u, false);
             break;
         case VH_LOP_S8_TO_S32:
-            res = extract_lane8(ctx, s0, 0u, true);
+            res = extract_lane8(ctx, raw_s0, insn.swz[0] & 3u, true);
             break;
         case VH_LOP_U8_TO_U32:
-            res = extract_lane8(ctx, s0, 0u, false);
+            res = extract_lane8(ctx, raw_s0, insn.swz[0] & 3u, false);
             break;
         case VH_LOP_V2F32_TO_V2F16: {
             const SpvId a = prep_f32(raw_s0, 0u, 39u, 38u);

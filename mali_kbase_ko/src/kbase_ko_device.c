@@ -686,7 +686,8 @@ static void drain_one_lifted_queue_cb(void *user,
 
 static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx)
 {
-	for (int pass = 0; pass < 16; pass++) {
+	const int max_passes = 1024;
+	for (int pass = 0; pass < max_passes; pass++) {
 		struct kbase_drain_pass_ctx pctx = { .kctx = kctx, .progress = false };
 		kbase_ko_lifted_csf_foreach_bound_queue(kctx->lifted_ctx,
 							drain_one_lifted_queue_cb, &pctx);
@@ -694,6 +695,11 @@ static void drain_runnable_cs_queues_unlocked(struct kbase_ko_context *kctx)
 			kctx_signal_cpu_event_and_fd(kctx);
 		if (!pctx.progress)
 			break;
+		if (pass + 1 == max_passes) {
+			mali_emu_log_printf(MALI_EMU_LOG_ERROR, MALI_EMU_CAT_CSF,
+				"[EMU_FAIL_LOUD] csf_drain hit max_passes=%d while queues still making progress",
+				max_passes);
+		}
 	}
 }
 
