@@ -30,9 +30,9 @@ on:
           - nterp
           - lockstep
       samples:
-        description: 'Comma- or space-separated sample IDs to test (or "default" / "all"). Available: vkcube, aio_dx11_cube, aio_dx11_textured, aio_dx11_dolphin, aio_dx11_planet, spiritfall_mainmenu, spiritfall_gameplay, slot_or_not_battle'
+        description: 'Comma- or space-separated sample IDs to test (or "default" / "all"). Available: vkcube, aio_dx11_cube, aio_dx11_textured, aio_dx11_dolphin, aio_dx11_planet, spiritfall_mainmenu, spiritfall_gameplay, slot_or_not_battle, kinny_and_the_cosmic_cauldron'
         required: false
-        default: 'vkcube,aio_dx11_cube,aio_dx11_textured,aio_dx11_dolphin,aio_dx11_planet,spiritfall_mainmenu,spiritfall_gameplay,slot_or_not_battle'
+        default: 'vkcube,aio_dx11_cube,aio_dx11_textured,aio_dx11_dolphin,aio_dx11_planet,spiritfall_mainmenu,spiritfall_gameplay,slot_or_not_battle,kinny_and_the_cosmic_cauldron'
         type: string
 
 permissions:
@@ -116,6 +116,12 @@ jobs:
                   "sample": "slot_or_not_battle",
                   "sample_label": "Slot or Not Battle",
                   "sample_file": "slot_or_not_battle_radv_frames2000-2004.gfxr",
+                  "sample_frames": "1-5",
+              },
+              "kinny_and_the_cosmic_cauldron": {
+                  "sample": "kinny_and_the_cosmic_cauldron",
+                  "sample_label": "Kinny and the Cosmic Cauldron",
+                  "sample_file": "kinny_and_the_cosmic_cauldron_lvp_f12_5f.gfxr",
                   "sample_frames": "1-5",
               },
           }
