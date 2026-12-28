@@ -478,10 +478,97 @@ static bool rt_swizzle_handled_by_vk_format(uint16_t mali_fmt, uint16_t swizzle)
     }
 }
 
+static uint32_t vk_format_channel_count(VkFormat fmt) {
+    switch (fmt) {
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8_SNORM:
+        case VK_FORMAT_R8_UINT:
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8_SRGB:
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16_SNORM:
+        case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16_SFLOAT:
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32_SFLOAT:
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_D32_SFLOAT:
+        case VK_FORMAT_S8_UINT:
+            return 1u;
+        case VK_FORMAT_R4G4_UNORM_PACK8:
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R8G8_UINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8_SRGB:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16_SNORM:
+        case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16_SFLOAT:
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32_SFLOAT:
+            return 2u;
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+        case VK_FORMAT_B5G6R5_UNORM_PACK16:
+        case VK_FORMAT_R8G8B8_UNORM:
+        case VK_FORMAT_R8G8B8_SNORM:
+        case VK_FORMAT_R8G8B8_UINT:
+        case VK_FORMAT_R8G8B8_SINT:
+        case VK_FORMAT_R8G8B8_SRGB:
+        case VK_FORMAT_B8G8R8_UNORM:
+        case VK_FORMAT_B8G8R8_SNORM:
+        case VK_FORMAT_B8G8R8_UINT:
+        case VK_FORMAT_B8G8R8_SINT:
+        case VK_FORMAT_B8G8R8_SRGB:
+        case VK_FORMAT_R16G16B16_UNORM:
+        case VK_FORMAT_R16G16B16_SNORM:
+        case VK_FORMAT_R16G16B16_UINT:
+        case VK_FORMAT_R16G16B16_SINT:
+        case VK_FORMAT_R16G16B16_SFLOAT:
+        case VK_FORMAT_R32G32B32_UINT:
+        case VK_FORMAT_R32G32B32_SINT:
+        case VK_FORMAT_R32G32B32_SFLOAT:
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+            return 3u;
+        default:
+            return 4u;
+    }
+}
+
+/* Compute the effective fragment-shader RT swizzle.
+ * In Mali hardware, rtd.swizzle runs at tilebuffer writeback AFTER internal blending, and
+ * narrow (<4-channel) formats drop unused trailing lanes. Overwriting lane 3 (Alpha) in the
+ * fragment shader for narrow formats (e.g. 0x888=(R,G,B,0) or 0xa88=(R,G,B,1) on fmt=89
+ * B10G11R11_UFLOAT_PACK32, 0x908 on RG8, 0x920 on R8) corrupts SRC_ALPHA fixed-function
+ * blending. Normalize unused trailing lanes (c >= num_channels) back to identity (sel=c),
+ * and also preserve lane 3 when alpha-dependent color blending is enabled. */
 static uint16_t effective_shader_rt_swizzle(const vulkend_color_rt_t &rt) {
-    const uint16_t swz = static_cast<uint16_t>(rt.swizzle & 0xFFFu);
+    uint16_t swz = static_cast<uint16_t>(rt.swizzle & 0xFFFu);
     if (swz == 0u || swz == 0x688u || rt_swizzle_handled_by_vk_format(rt.mali_format, swz)) {
         return 0x688u;
+    }
+    vulkend_format_info_t fi{};
+    uint32_t ch = 4u;
+    if (vulkend_lookup_mali_format(rt.mali_format, rt.srgb, &fi) == VULKEND_FAULT_NONE) {
+        ch = vk_format_channel_count(fi.vk_format);
+    }
+    for (uint32_t c = ch; c < 4u; ++c) {
+        swz = static_cast<uint16_t>((swz & ~(0x7u << (c * 3u))) | (c << (c * 3u)));
+    }
+    if (rt.blend_enable) {
+        auto uses_src_alpha = [](VkBlendFactor f) -> bool {
+            return f == VK_BLEND_FACTOR_SRC_ALPHA ||
+                   f == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA ||
+                   f == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+        };
+        if (uses_src_alpha(rt.src_color_factor) || uses_src_alpha(rt.dst_color_factor)) {
+            swz = static_cast<uint16_t>((swz & ~(0x7u << 9u)) | (3u << 9u));
+        }
     }
     return swz;
 }
