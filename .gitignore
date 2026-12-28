@@ -100,3 +100,5 @@ third_party/prebuilts/gfxreconstruct/
 gfxr/
 gfxrecon_ci_*.tar.gz
 SavedGames/
+shaders
+assets
