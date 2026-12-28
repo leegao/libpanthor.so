@@ -333,16 +333,64 @@ jobs:
           PY
           done <"$RUNS_META_FILE"
 
-          # Generate manifest.json and INDEX.md (matches tools/debugging/package_gfxrecon_ci_artifacts.py).
-          python3 - "$OUT_ROOT" "$SUMMARY_JSONL" "$WORKFLOW" "$COMMIT_SHA" "$COMMIT_SUBJECT" <<'PY'
+          # Generate manifest.json, INDEX.md (matches tools/debugging/package_gfxrecon_ci_artifacts.py),
+          # and COLLATED_SUMMARY.md (all runs' summaries, excluding vanilla LVP control runs).
+          COLLATED_SUMMARY_PATH="${OUT_ROOT}/COLLATED_SUMMARY.md"
+          python3 - "$OUT_ROOT" "$SUMMARY_JSONL" "$WORKFLOW" "$COMMIT_SHA" "$COMMIT_SUBJECT" "$COLLATED_SUMMARY_PATH" <<'PY'
           import datetime as dt
           import json
+          import re
           import sys
           from pathlib import Path
 
           out_root = Path(sys.argv[1])
           summary_jsonl = Path(sys.argv[2])
           workflow, sha, commit_subject = sys.argv[3:6]
+          collated_path = Path(sys.argv[6])
+
+          CONTROL_ART_RE = re.compile(r"^gfxrecon-(.+)-lvp-control$", re.IGNORECASE)
+          DRIVER_ART_RE = re.compile(r"^gfxrecon-(.+)-([^-]+)-screenshots$")
+          FIRST_DIV_NONE_RE = re.compile(r"\*\*First divergence vs LVP control:\*\*\s*None\b")
+          FIRST_DIV_FRAME_RE = re.compile(r"\*\*First divergence vs LVP control:\*\*\s*Frame\s+`?(\d+)`?")
+          FIRST_DIV_ANY_RE = re.compile(r"\*\*First divergence vs LVP control:\*\*\s*(.+)")
+
+          def is_control_job(name: str) -> bool:
+              low = name.lower()
+              return "lvp control" in low or "lvp-control" in low
+
+          def is_control_artifact(name: str) -> bool:
+              return bool(CONTROL_ART_RE.match(name)) or "lvp-control" in name.lower() or "lvp_control" in name.lower()
+
+          def summarize_diff_verdict(text: str) -> str:
+              if FIRST_DIV_NONE_RE.search(text) and "❌ DIFF" not in text and "⚠️" not in text:
+                  match_rows = re.findall(r"^\|\s*\d+\s*\|.*\|\s*✅ MATCH\s*\|$", text, flags=re.MULTILINE)
+                  if match_rows:
+                      return f"✅ MATCH ({len(match_rows)} frame(s))"
+              m = FIRST_DIV_FRAME_RE.search(text)
+              if m:
+                  return f"❌ DIFF (frame {m.group(1)})"
+              m = FIRST_DIV_ANY_RE.search(text)
+              if m:
+                  return f"⚠️ {m.group(1).strip()}"
+              return "-"
+
+          def demote_headings(md: str, delta: int = 1) -> str:
+              out = []
+              in_fence = False
+              for line in md.splitlines():
+                  stripped = line.lstrip()
+                  if stripped.startswith("```"):
+                      in_fence = not in_fence
+                      out.append(line)
+                      continue
+                  if not in_fence:
+                      m = re.match(r"^(#{1,6})(\s+.*)$", line)
+                      if m:
+                          level = min(6, len(m.group(1)) + delta)
+                          out.append(("#" * level) + m.group(2))
+                          continue
+                  out.append(line)
+              return "\n".join(out)
 
           runs_summary = [json.loads(line) for line in summary_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
           packaged_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
@@ -352,6 +400,7 @@ jobs:
               "commit": sha,
               "commit_subject": commit_subject,
               "packaged_at_utc": packaged_at,
+              "collated_summary": "COLLATED_SUMMARY.md",
               "runs": runs_summary,
           }
           (out_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -363,6 +412,7 @@ jobs:
               f"- **Commit:** `{sha}` — {commit_subject}",
               f"- **Packaged at (UTC):** `{packaged_at}`",
               f"- **Runs included:** `{len(runs_summary)}`",
+              "- **Collated summaries (excl. LVP control):** `COLLATED_SUMMARY.md`",
               "",
               "## Runs",
               "",
@@ -425,6 +475,90 @@ jobs:
               "",
           ])
           (out_root / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
+
+          # Build COLLATED_SUMMARY.md across every run, excluding vanilla LVP control runs.
+          overview_rows = []
+          run_sections = []
+          for r in runs_summary:
+              run_id = r["run_id"]
+              event = r["event"]
+              status = r["status"]
+              conclusion = r["conclusion"] or status
+              run_url = r.get("url") or ""
+
+              sec = [f"## Run {run_id} (`{event}`, `{conclusion}`)"]
+              if run_url:
+                  sec.append("")
+                  sec.append(f"- **URL:** {run_url}")
+              sec.append("")
+
+              non_control_jobs = [
+                  j for j in (r.get("jobs") or [])
+                  if not is_control_job(j.get("name", ""))
+                  and j.get("name", "").strip().lower() != "resolve sample matrix"
+              ]
+              if non_control_jobs:
+                  sec.append("### Jobs")
+                  sec.append("")
+                  sec.append("| Job | Status | Conclusion |")
+                  sec.append("| --- | --- | --- |")
+                  for j in non_control_jobs:
+                      sec.append(f"| {j.get('name', '?')} | `{j.get('status', '?')}` | `{j.get('conclusion') or '-'}` |")
+                  sec.append("")
+
+              non_control_arts = [
+                  art for art in (r.get("artifacts") or [])
+                  if not is_control_artifact(art.get("name", ""))
+              ]
+              found_report = False
+              for art in non_control_arts:
+                  art_name = art["name"]
+                  dm = DRIVER_ART_RE.match(art_name)
+                  sample_id, driver_id = (dm.group(1), dm.group(2)) if dm else (art_name, "-")
+                  report_rels = [f for f in art.get("files", []) if Path(f).name.startswith("gfxrecon_diff_report_") and f.endswith(".md")]
+                  if not report_rels:
+                      continue
+                  found_report = True
+                  for rel in report_rels:
+                      report_path = out_root / rel
+                      report_text = report_path.read_text(encoding="utf-8", errors="replace").strip()
+                      verdict = summarize_diff_verdict(report_text)
+                      overview_rows.append((run_id, sample_id, driver_id, conclusion, verdict))
+                      heading = f"### `{sample_id}` — `{driver_id}`" if dm else f"### `{art_name}`"
+                      sec.append(heading)
+                      sec.append("")
+                      if report_text:
+                          sec.append(demote_headings(report_text, delta=1))
+                      else:
+                          sec.append("_Empty diff report._")
+                      sec.append("")
+
+              if not found_report:
+                  overview_rows.append((run_id, "-", "-", conclusion, "No diff report artifacts"))
+                  sec.append("_No non-control diff report artifacts found for this run._")
+                  sec.append("")
+
+              run_sections.append("\n".join(sec))
+
+          collated = [
+              "# Collated GFXReconstruct Summaries (excluding LVP control)",
+              "",
+              f"- **Workflow:** `{workflow}`",
+              f"- **Commit:** `{sha}` — {commit_subject}",
+              f"- **Packaged at (UTC):** `{packaged_at}`",
+              f"- **Runs included:** `{len(runs_summary)}`",
+              "",
+              "## Overview",
+              "",
+              "| Run ID | Sample | Driver | Run Result | Diff Verdict |",
+              "| ---: | --- | --- | --- | --- |",
+          ]
+          for run_id, sample_id, driver_id, conclusion, verdict in overview_rows:
+              collated.append(f"| {run_id} | `{sample_id}` | `{driver_id}` | `{conclusion}` | {verdict} |")
+          collated.append("")
+          collated.extend(run_sections)
+
+          collated_path.write_text("\n".join(collated), encoding="utf-8")
           PY
 
           DATE_STR="$(date -u +%Y%m%d)"
@@ -457,6 +591,31 @@ jobs:
             echo "tar -xJf '${OUT_NAME}'"
             echo "\`\`\`"
           } >"$NOTES_FILE"
+
+          if [[ -s "$COLLATED_SUMMARY_PATH" ]]; then
+            python3 - "$NOTES_FILE" "$COLLATED_SUMMARY_PATH" <<'PY'
+          import sys
+          from pathlib import Path
+
+          notes_path = Path(sys.argv[1])
+          collated_path = Path(sys.argv[2])
+          MAX_BODY_CHARS = 120000
+
+          header = notes_path.read_text(encoding="utf-8")
+          collated = collated_path.read_text(encoding="utf-8")
+          sep = "\n---\n\n"
+          combined = header + sep + collated
+          if len(combined) > MAX_BODY_CHARS:
+              suffix = (
+                  "\n\n---\n\n"
+                  "> _Release notes truncated to stay within GitHub's release body size limit. "
+                  "See `COLLATED_SUMMARY.md` inside the downloaded archive for the full collated summary._\n"
+              )
+              budget = max(0, MAX_BODY_CHARS - len(header) - len(sep) - len(suffix))
+              combined = header + sep + collated[:budget].rstrip() + suffix
+          notes_path.write_text(combined, encoding="utf-8")
+          PY
+          fi
 
           if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             log "Updating existing rolling release '${RELEASE_TAG}'..."
