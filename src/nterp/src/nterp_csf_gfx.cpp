@@ -4853,12 +4853,21 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             const uint32_t has_point_size = (topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ? 1u : 0u;
             const uint32_t floats_per_vert = (1u + num_vars + has_point_size) * 4u;
             out->host_vbs[i].assign(static_cast<size_t>(total_verts) * floats_per_vert, 0.0f);
+            std::vector<uint8_t> bad_vert(total_verts, 0u);
+            uint32_t bad_vert_count = 0u;
             for (uint32_t vi = 0; vi < total_verts; ++vi) {
                 float xyzw[4] = {0.0f, 0.0f, 0.0f, 1.0f};
                 std::memcpy(xyzw, pos_buf.data() + static_cast<size_t>(vi) * kPosStride, 16u);
                 if (!std::isfinite(xyzw[0]) || !std::isfinite(xyzw[1]) ||
                     !std::isfinite(xyzw[2]) || !std::isfinite(xyzw[3]) || xyzw[3] <= 0.0f) {
-                    return reject("idvs_clip_vtx", vi);
+                    bad_vert[vi] = 1u;
+                    ++bad_vert_count;
+                    float *dst = out->host_vbs[i].data() + static_cast<size_t>(vi) * floats_per_vert;
+                    dst[0] = 0.0f;
+                    dst[1] = 0.0f;
+                    dst[2] = -2.0f;
+                    dst[3] = 1.0f;
+                    continue;
                 }
                 float w = 1.0f / xyzw[3];
                 float ndc_x = (xyzw[0] / static_cast<float>(width)) * 2.0f - 1.0f;
@@ -4910,6 +4919,19 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                         }
                     }
                     dst[(1u + num_vars) * 4u + 0u] = pt_sz;
+                }
+            }
+            if (bad_vert_count > 0u && topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+                for (uint32_t t = 0u; t + 2u < total_verts; t += 3u) {
+                    if (bad_vert[t] || bad_vert[t + 1u] || bad_vert[t + 2u]) {
+                        for (uint32_t c = 0u; c < 3u; ++c) {
+                            float *dst = out->host_vbs[i].data() + static_cast<size_t>(t + c) * floats_per_vert;
+                            dst[0] = 0.0f;
+                            dst[1] = 0.0f;
+                            dst[2] = -2.0f;
+                            dst[3] = 1.0f;
+                        }
+                    }
                 }
             }
 
