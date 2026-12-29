@@ -99,6 +99,7 @@ Prefs/
 third_party/prebuilts/gfxreconstruct/
 gfxr/
 gfxrecon_ci_*.tar.gz
+local_gfxrecon_ci/
 SavedGames/
 shaders
 assets
