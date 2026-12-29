@@ -25,6 +25,7 @@ import datetime as dt
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -479,19 +480,33 @@ def run_with_tee(
             assert proc.stdout is not None
             try:
                 deadline = start + timeout_s
-                for chunk in iter(lambda: proc.stdout.readline(), b""):
+                fd = proc.stdout.fileno()
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        proc.kill()
+                        msg = f"\n[local-gfxrecon] TIMEOUT after {timeout_s}s\n".encode("utf-8")
+                        fh.write(msg)
+                        sys.stdout.buffer.write(msg)
+                        sys.stdout.buffer.flush()
+                        proc.wait()
+                        return 124, time.monotonic() - start
+                    ready, _, _ = select.select([fd], [], [], remaining)
+                    if not ready:
+                        continue
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
                     fh.write(chunk)
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
-                    if time.monotonic() > deadline:
-                        proc.kill()
-                        fh.write(f"\n[local-gfxrecon] TIMEOUT after {timeout_s}s\n".encode("utf-8"))
-                        proc.wait()
-                        return 124, time.monotonic() - start
                 rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 proc.kill()
-                fh.write(f"\n[local-gfxrecon] TIMEOUT after {timeout_s}s\n".encode("utf-8"))
+                msg = f"\n[local-gfxrecon] TIMEOUT after {timeout_s}s\n".encode("utf-8")
+                fh.write(msg)
+                sys.stdout.buffer.write(msg)
+                sys.stdout.buffer.flush()
                 proc.wait()
                 return 124, time.monotonic() - start
     except OSError as exc:
