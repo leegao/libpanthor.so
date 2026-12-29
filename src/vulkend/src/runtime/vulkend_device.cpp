@@ -338,6 +338,9 @@ int vulkend_prelift_shader_async(struct vulkend_device *dev,
             eff.enable_bda_tlb_subgroup = true;
         }
     }
+    if (eff.stage == VULKEND_STAGE_FRAGMENT && eff.fs_frame_arg_fau_offset_words == 0u) {
+        eff.fs_frame_arg_fau_offset_words = VULKEND_MAX_STAGE_FAU_WORDS;
+    }
     return dev->runtime.shader_cache().prelift_async(&eff) ? 0 : -1;
 }
 

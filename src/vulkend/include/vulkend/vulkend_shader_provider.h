@@ -111,6 +111,7 @@ typedef struct vulkend_shader_request {
     bool idvs_depth_clamp_enable;
     uint32_t idvs_vary_fau_offset_words;
     uint32_t idvs_meta_fau_offset_words;
+    uint32_t fs_frame_arg_fau_offset_words;
     uint32_t idvs_frag_var_f16_mask;
     uint8_t frag_rt_uint_mask;
     /* 12-bit Mali writeback swizzle per RT (4x3-bit lanes: 0..3=R..A, 4=0, 5=1); 0 or 0x688 = identity. */

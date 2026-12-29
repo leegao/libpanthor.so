@@ -991,6 +991,7 @@ struct HostFb {
     uint32_t rt_count = 0;
     uint32_t zs_fmt = 0;
     uint32_t layer_index = 0;
+    uint64_t frame_argument = 0;
     uint32_t sample_count = 1;
     uint32_t cur_sample_id = 0;
     RtDescInfo rts[8] = {};
@@ -1172,7 +1173,8 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
         warp.gpr[l][59] = ((py & 0xFFFFu) << 16) | (px & 0xFFFFu);
         warp.gpr[l][60] = ((live_mask >> l) & 1u) ? 0x0000FFFFu : 0u;
         warp.gpr[l][61] = (front_facing ? 1u : 0u) | ((fb.cur_sample_id & 0x1Fu) << 16);
-        warp.gpr[l][62] = fb.layer_index & 0xFFu;
+        warp.gpr[l][62] = static_cast<uint32_t>(fb.frame_argument & 0xFFFFFFFFULL);
+        warp.gpr[l][63] = static_cast<uint32_t>(fb.frame_argument >> 32);
     }
 
     if (adapter.execute_graphics_warp(&frag_dctx, frag_shader, warp, &gfx_ctx) != 0) {
@@ -2430,6 +2432,10 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
     }
 
     fb.layer_index = (fbp[0] >> 24) & 0xFFu;
+    {
+        const uint64_t fa = (static_cast<uint64_t>(fbp[3]) << 32) | fbp[2];
+        fb.frame_argument = (fa != 0ULL) ? fa : static_cast<uint64_t>(fb.layer_index);
+    }
     fb.sample_count = 1u << (fbp[11] & 7u);
     fb.rt_count = std::min<uint32_t>(((fbp[11] >> 19) & 0xFu) + 1u, 8u);
     bool has_zs_ext = ((fbp[12] >> 21) & 1u) != 0;
@@ -3154,6 +3160,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     uint64_t tiler_va = ((static_cast<uint64_t>(fbp[15]) << 32) | fbp[14]) & 0x0000FFFFFFFFFFFFULL;
     out->tiler_va = tiler_va;
     const uint32_t fbd_layer_idx = (fbp[0] >> 24) & 0xFFu;
+    const uint64_t fbd_frame_arg_raw = (static_cast<uint64_t>(fbp[3]) << 32) | fbp[2];
+    const uint64_t fbd_frame_arg = (fbd_frame_arg_raw != 0ULL) ? fbd_frame_arg_raw : static_cast<uint64_t>(fbd_layer_idx);
     uint32_t tiler_layer_count = 1u;
     bool first_provoking_vertex = true;
     if (tiler_va != 0u) {
@@ -4964,6 +4972,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 : fnv1a_bytes(p.vs_secondary_code, p.vs_secondary_bytes);
             p.vs_code_hash ^= vary_h * 1099511628211ULL;
         }
+        p.frame_argument = fbd_frame_arg;
         p.fs_code = out->fs_codes[i].data();
         p.fs_code_bytes = out->fs_codes[i].size();
         p.fs_code_hash = (!d.frag_code.empty() && d.frag_code_hash != 0ULL)

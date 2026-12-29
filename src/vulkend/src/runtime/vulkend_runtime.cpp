@@ -8482,13 +8482,15 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
             return false;
         }
         size_t read_bytes = total_bytes;
+        const size_t max_read_bytes = std::min<size_t>(64ULL << 20,
+                                                       total_bytes + (total_bytes / 2u) + 65536u);
         const size_t sb_payload_bytes = 256u * static_cast<size_t>(p_bpp);
         for (size_t hoff = 0; hoff + 4u <= hdr_bytes; hoff += 16u) {
             uint32_t poff = 0;
             std::memcpy(&poff, afbc_hdr.data() + hoff, 4u);
-            if (poff != 0u && poff != 0xFFFFFFFFu) {
+            if (poff >= body_off && poff != 0xFFFFFFFFu) {
                 size_t end_off = static_cast<size_t>(poff) + sb_payload_bytes;
-                if (end_off > read_bytes && end_off <= (64ULL << 20)) {
+                if (end_off > read_bytes && end_off <= max_read_bytes) {
                     read_bytes = end_off;
                 }
             }
@@ -8534,11 +8536,24 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
         }
         if (!cache_hit) {
             if (vulkend_afbc_decode(&ad, afbc_raw.data(), read_ok, dst_layer, p_row_stride) != VULKEND_FAULT_NONE) {
+                /* Match vulkend_state.cpp AFBC_SURFACE_DECODE_FALLBACK_ZERO: uninitialized or
+                 * non-AFBC-encoded headers (e.g. LVP-captured linear uploads into a PanVK AFBC
+                 * image) must zero-fill and still register the BDA mapping rather than leaving
+                 * the texture VA unmapped and triggering millions of BDA faults in fragment shaders. */
                 if (env_.exec_debug > 0) {
-                    std::fprintf(stderr, "[vulkend] AFBC_TEX_DECODE_FAIL va=0x%llx layer=%u %ux%u bpp=%u\n",
-                                 (unsigned long long)l_va, layer, p_w, p_h, p_bpp);
+                    uint32_t h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+                    if (read_ok >= 16u) {
+                        std::memcpy(&h0, afbc_raw.data() + 0, 4u);
+                        std::memcpy(&h1, afbc_raw.data() + 4, 4u);
+                        std::memcpy(&h2, afbc_raw.data() + 8, 4u);
+                        std::memcpy(&h3, afbc_raw.data() + 12, 4u);
+                    }
+                    std::fprintf(stderr, "[vulkend] AFBC_TEX_DECODE_FALLBACK_ZERO va=0x%llx layer=%u %ux%u bpp=%u sb=%u ytr=%d tiled=%d hdr=%zu body=%zu read_ok=%zu h=(%08x %08x %08x %08x)\n",
+                                 (unsigned long long)l_va, layer, p_w, p_h, p_bpp,
+                                 (unsigned)ad.sb_size, ad.ytr ? 1 : 0, ad.tiled_headers ? 1 : 0,
+                                 hdr_bytes, body_off, read_ok, h0, h1, h2, h3);
                 }
-                return false;
+                std::memset(dst_layer, 0, layer_bytes);
             }
             afbc_decoded_cache_misses_++;
             if (layer_bytes <= (4ULL << 20)) {

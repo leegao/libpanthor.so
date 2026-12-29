@@ -5412,8 +5412,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
     const uint32_t copied_fs = (pass->fs_fau_words && fs_fau_n > 0) ? fs_fau_n : 0u;
     const uint64_t fs_fau_hash =
-        ((copied_fs > 0u) ? fast_hash64(pass->fs_fau_words, copied_fs * sizeof(uint32_t)) : 0x46534630ULL) ^
-        (static_cast<uint64_t>(copied_fs) << 40);
+        (((copied_fs > 0u) ? fast_hash64(pass->fs_fau_words, copied_fs * sizeof(uint32_t)) : 0x46534630ULL) ^
+         (static_cast<uint64_t>(copied_fs) << 40) ^
+         (pass->frame_argument * 1099511628211ULL));
 
     const bool reuse_vs_fau =
         can_batch_gfx && batch_.last_vs_fau_valid &&
@@ -5471,7 +5472,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         fs_fau_alloc = batch_.last_fs_fau_alloc;
         prof_totals_.fau_bda_skip_hits++;
     } else {
-        if (!arena_alloc(VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t), 64u, &fs_fau_alloc, stats)) {
+        if (!arena_alloc((VULKEND_MAX_STAGE_FAU_WORDS + 4u) * sizeof(uint32_t), 64u, &fs_fau_alloc, stats)) {
             cleanup();
             return fail_early("exec_gfx_L5128");
         }
@@ -5483,6 +5484,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             std::memset(fs_words + copied_fs, 0,
                         (VULKEND_MAX_STAGE_FAU_WORDS - copied_fs) * sizeof(uint32_t));
         }
+        fs_words[VULKEND_MAX_STAGE_FAU_WORDS + 0u] = static_cast<uint32_t>(pass->frame_argument & 0xFFFFFFFFULL);
+        fs_words[VULKEND_MAX_STAGE_FAU_WORDS + 1u] = static_cast<uint32_t>(pass->frame_argument >> 32);
+        fs_words[VULKEND_MAX_STAGE_FAU_WORDS + 2u] = 0u;
+        fs_words[VULKEND_MAX_STAGE_FAU_WORDS + 3u] = 0u;
         if (can_batch_gfx) {
             batch_.last_fs_fau_valid = true;
             batch_.last_fs_fau_hash = fs_fau_hash;
@@ -6072,6 +6077,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     fs_req.early_fragment_tests = pass->early_fragment_tests;
     fs_req.secondary_bytes = chained_blend_bytes;
     fs_req.fau_word_count = fs_fau_n;
+    fs_req.fs_frame_arg_fau_offset_words = VULKEND_MAX_STAGE_FAU_WORDS;
     fs_req.rt_count = pass->rt_count;
     fs_req.enable_bda_xlate_hook = has_bda_;
     fs_req.enable_gpu_desc_walk = use_gfx_gpu_desc_walk;
@@ -6981,7 +6987,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const uint32_t s0_bindings[5] = {0u, 1u, 2u, 14u, 15u};
     VkDescriptorBufferInfo s0_bufs[5] = {
         {vs_fau_alloc.buffer, vs_fau_alloc.offset, vs_fau_bytes},
-        {fs_fau_alloc.buffer, fs_fau_alloc.offset, VULKEND_MAX_STAGE_FAU_WORDS * sizeof(uint32_t)},
+        {fs_fau_alloc.buffer, fs_fau_alloc.offset, (VULKEND_MAX_STAGE_FAU_WORDS + 4u) * sizeof(uint32_t)},
         {fault_fb_alloc.buffer, fault_fb_alloc.offset, kFaultFeedbackHeaderBytes},
         {gfx_bda_radix.buffer, gfx_bda_radix.offset,
          use_gfx_gpu_desc_walk ? (uses_bda_tex_or_attr ? kCompactTexSampBytes : 64u) : kGfxBdaTableBytes},

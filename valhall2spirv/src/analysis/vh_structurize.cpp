@@ -1866,6 +1866,21 @@ bool emit_cfg_function_body(SpvModule &mod,
         if (gfx_lower && gfx_lower->has_front_facing()) {
             regs.set_builtin_preload(61u, gfx_lower->emit_frag_front_facing_u32());
         }
+        /* Mali Valhall fragment entry preloads r62-r63 with FBD 64-bit frame_argument
+         * (used by PanVK for gl_Layer / cubemap face & array slice index). */
+        if (opts.fs_frame_arg_fau_offset_words != 0u && in_buf.valid()) {
+            const uint64_t need6263 = live.live_in[0] | effective_cross_mask;
+            if ((need6263 >> 62) & 1ULL) {
+                const SpvId idxs[2] = {mod.const_u32(0u), mod.const_u32(opts.fs_frame_arg_fau_offset_words + 0u)};
+                const SpvId ptr = mod.emit_access_chain(t_ptr_ssbo_u32, in_buf, idxs);
+                regs.set_builtin_preload(62u, mod.emit_load(t_u32, ptr));
+            }
+            if ((need6263 >> 63) & 1ULL) {
+                const SpvId idxs[2] = {mod.const_u32(0u), mod.const_u32(opts.fs_frame_arg_fau_offset_words + 1u)};
+                const SpvId ptr = mod.emit_access_chain(t_ptr_ssbo_u32, in_buf, idxs);
+                regs.set_builtin_preload(63u, mod.emit_load(t_u32, ptr));
+            }
+        }
     }
 
     if (trip_var.valid() && use_reducible && !use_subgroup_lockstep) {
@@ -2419,6 +2434,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.idvs_depth_clamp_enable = req->idvs_depth_clamp_enable;
     opts.idvs_vary_fau_offset_words = req->idvs_vary_fau_offset_words;
     opts.idvs_meta_fau_offset_words = req->idvs_meta_fau_offset_words;
+    opts.fs_frame_arg_fau_offset_words = req->fs_frame_arg_fau_offset_words;
     opts.idvs_frag_var_f16_mask = req->idvs_frag_var_f16_mask;
     opts.frag_rt_uint_mask = req->frag_rt_uint_mask;
     for (uint32_t i = 0u; i < 8u; ++i) {

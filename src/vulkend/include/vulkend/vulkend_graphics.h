@@ -207,6 +207,7 @@ typedef struct vulkend_graphics_pass {
     /* Shader hashes (resolved via vulkend_shader_provider / SPIR-V override) */
     uint64_t vs_code_hash;
     uint64_t fs_code_hash;
+    uint64_t frame_argument;
     const uint8_t *vs_code;
     size_t vs_code_bytes;
     const uint8_t *vs_secondary_code;  /* Optional IDVS varying shader binary */
