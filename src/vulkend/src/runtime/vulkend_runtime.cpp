@@ -8469,14 +8469,8 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
         return false;
     }
 
-    auto fnv1a64 = [](const uint8_t *data, size_t len) -> uint64_t {
-        uint64_t h = 14695981039346656037ULL;
-        for (size_t i = 0; i < len; ++i) {
-            h ^= static_cast<uint64_t>(data[i]);
-            h *= 1099511628211ULL;
-        }
-        return h;
-    };
+    static thread_local std::vector<uint8_t> afbc_hdr;
+    static thread_local std::vector<uint8_t> afbc_raw;
 
     for (uint32_t layer = 0u; layer < afbc_layers; ++layer) {
         uint64_t l_va = p_va;
@@ -8508,7 +8502,7 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
             total_bytes == 0 || total_bytes > (64ULL << 20)) {
             return false;
         }
-        std::vector<uint8_t> afbc_hdr(hdr_bytes, 0u);
+        if (afbc_hdr.size() < hdr_bytes) afbc_hdr.resize(hdr_bytes);
         if (!vulkend_mem_read(mem_, as_nr, l_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
             if (env_.exec_debug > 0) {
                 std::fprintf(stderr, "[vulkend] AFBC_TEX_HDR_READ_FAIL va=0x%llx layer=%u hdr=%zu\n",
@@ -8566,8 +8560,11 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
         }
 
         const size_t read_bytes = std::max(body_off, required_bytes);
-        std::vector<uint8_t> afbc_raw(read_bytes, 0u);
+        if (afbc_raw.size() < read_bytes) afbc_raw.resize(read_bytes);
         std::memcpy(afbc_raw.data(), afbc_hdr.data(), hdr_bytes);
+        if (body_off > hdr_bytes) {
+            std::memset(afbc_raw.data() + hdr_bytes, 0, body_off - hdr_bytes);
+        }
         size_t read_ok = body_off;
         if (required_bytes > body_off) {
             if (vulkend_mem_read(mem_, as_nr, l_va + body_off,
@@ -8605,7 +8602,7 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
         key.ytr = ad.ytr;
         key.tiled_hdr = ad.tiled_headers;
         key.raw_size = read_ok;
-        key.raw_hash = fnv1a64(afbc_raw.data(), read_ok);
+        key.raw_hash = fnv1a_bytes_64(afbc_raw.data(), read_ok);
 
         bool cache_hit = false;
         for (const auto &ce : afbc_decoded_cache_) {

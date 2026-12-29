@@ -718,8 +718,11 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
                                       "afbc calc_layout failed");
             return false;
         }
-        std::vector<uint8_t> encoded(total, 0);
-        fk = vulkend_afbc_encode(&d, linear_src, tight_stride, encoded.data(), encoded.size());
+        static thread_local std::vector<uint8_t> encoded;
+        if (encoded.size() < total) {
+            encoded.resize(total);
+        }
+        fk = vulkend_afbc_encode(&d, linear_src, tight_stride, encoded.data(), total);
         if (fk != VULKEND_FAULT_NONE) {
             vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
                                       VULKEND_FAULT_ACCESS_WRITE, as_nr, 0, guest_va, 0, 0,

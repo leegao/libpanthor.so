@@ -1,8 +1,11 @@
 #include "vulkend/vulkend_format_tile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <thread>
+#include <vector>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -297,21 +300,10 @@ static uint32_t afbc_encode_subblock_4x4(const uint8_t *sub_px,
                                          size_t out_cap,
                                          size_t *out_written) {
     const size_t uncomp_bytes = static_cast<size_t>(16u) * bpp;
-    bool all_zero = true;
-    for (size_t i = 0u; i < uncomp_bytes; ++i) {
-        if (sub_px[i] != 0u) {
-            all_zero = false;
-            break;
-        }
-    }
-    if (all_zero) {
-        *out_written = 0u;
-        return 0u;
-    }
-
     uint8_t min_v[16] = {};
     uint8_t bc[16] = {};
     uint32_t total_delta_bits = 0u;
+    uint8_t or_all = 0u;
     for (uint32_t c = 0u; c < bpp; ++c) {
         uint8_t lo = 255u, hi = 0u;
         for (uint32_t i = 0u; i < 16u; ++i) {
@@ -319,9 +311,14 @@ static uint32_t afbc_encode_subblock_4x4(const uint8_t *sub_px,
             if (v < lo) lo = v;
             if (v > hi) hi = v;
         }
+        or_all |= hi;
         min_v[c] = lo;
         bc[c] = static_cast<uint8_t>(afbc_bits_for_range(static_cast<uint32_t>(hi - lo)));
         total_delta_bits += 16u * bc[c];
+    }
+    if (or_all == 0u) {
+        *out_written = 0u;
+        return 0u;
     }
 
     const size_t total_bits = static_cast<size_t>(bpp) * 12u + total_delta_bits;
@@ -952,65 +949,159 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
     uint32_t sub_rows = sb_h / 4u;
 
     std::memset(afbc_dst, 0, body_off);
-    size_t cursor = body_off;
 
-    for (uint32_t sby = 0; sby < sb_rows; ++sby) {
-        for (uint32_t sbx = 0; sbx < sb_cols; ++sbx) {
-            uint32_t hidx = afbc_header_index(sbx, sby, sb_cols, desc->tiled_headers);
-            uint8_t *hdr = afbc_dst + static_cast<size_t>(hidx) * 16u;
-            std::memset(hdr, 0, 16u);
+    auto encode_sb_range = [&](uint32_t sby0, uint32_t sby1, uint8_t *body_out, size_t body_cap,
+                               size_t base_off_for_hdr) -> size_t {
+        size_t local_cursor = 0u;
+        const uint32_t bpp = desc->bpp;
+        const uint32_t sub_row_bytes = 4u * bpp;
+        const bool do_ytr = desc->ytr;
+        uint8_t solid_row[16 * 16] = {}; // max sb_w=16 * max bpp=8 (only used when bpp<=8)
+        for (uint32_t sby = sby0; sby < sby1; ++sby) {
+            const uint32_t base_y = sby * sb_h;
+            const bool y_interior = (base_y + sb_h <= desc->height);
+            for (uint32_t sbx = 0; sbx < sb_cols; ++sbx) {
+                const uint32_t hidx = afbc_header_index(sbx, sby, sb_cols, desc->tiled_headers);
+                uint8_t *hdr = afbc_dst + static_cast<size_t>(hidx) * 16u;
+                std::memset(hdr, 0, 16u);
 
-            uint8_t first_px[16] = {};
-            uint32_t base_x = sbx * sb_w;
-            uint32_t base_y = sby * sb_h;
-            std::memcpy(first_px, linear_src + static_cast<size_t>(base_y) * linear_row_stride +
-                        static_cast<size_t>(base_x) * desc->bpp, desc->bpp);
-            bool solid = (desc->bpp <= 8u);
-            for (uint32_t ly = 0; ly < sb_h && solid; ++ly) {
-                uint32_t py = std::min(base_y + ly, desc->height - 1u);
-                const uint8_t *row = linear_src + static_cast<size_t>(py) * linear_row_stride;
-                for (uint32_t lx = 0; lx < sb_w; ++lx) {
-                    uint32_t px = std::min(base_x + lx, desc->width - 1u);
-                    if (std::memcmp(row + static_cast<size_t>(px) * desc->bpp, first_px, desc->bpp) != 0) {
-                        solid = false;
-                        break;
-                    }
-                }
-            }
-
-            if (solid) {
-                /* Emit spec-compliant AFBC v1.2 solid-color superblock header:
-                 * hdr[0..3] = 0 (payload_off = 0), hdr[4..7] = 0 (zero subblock sizes),
-                 * hdr[8..15] = raw untransformed color value (YTR is not applied to solid color). */
-                const uint32_t copy_n = std::min<uint32_t>(desc->bpp, 8u);
-                std::memcpy(hdr + 8, first_px, copy_n);
-                continue;
-            }
-
-            uint32_t off32 = static_cast<uint32_t>(cursor);
-            std::memcpy(hdr + 0, &off32, 4);
-            uint8_t sub_px[256] = {};
-            for (uint32_t sub_y = 0; sub_y < sub_rows; ++sub_y) {
-                for (uint32_t sub_x = 0; sub_x < sub_cols; ++sub_x) {
-                    uint32_t sidx = sub_y * sub_cols + sub_x;
-                    for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
-                        uint32_t py = std::min(base_y + sub_y * 4u + py_l, desc->height - 1u);
-                        const uint8_t *row = linear_src + static_cast<size_t>(py) * linear_row_stride;
-                        for (uint32_t px_l = 0; px_l < 4u; ++px_l) {
-                            uint32_t px = std::min(base_x + sub_x * 4u + px_l, desc->width - 1u);
-                            uint8_t *dst_px = sub_px + (py_l * 4u + px_l) * desc->bpp;
-                            std::memcpy(dst_px, row + static_cast<size_t>(px) * desc->bpp, desc->bpp);
-                            if (desc->ytr) ytr_forward(dst_px, desc->bpp);
+                const uint32_t base_x = sbx * sb_w;
+                const bool interior = y_interior && (base_x + sb_w <= desc->width);
+                const uint8_t *first_px_ptr = linear_src + static_cast<size_t>(base_y) * linear_row_stride +
+                                              static_cast<size_t>(base_x) * bpp;
+                bool solid = (bpp <= 8u);
+                if (solid) {
+                    if (interior && sb_w * bpp <= sizeof(solid_row)) {
+                        const uint32_t row_bytes = sb_w * bpp;
+                        for (uint32_t lx = 0; lx < sb_w; ++lx) {
+                            std::memcpy(solid_row + lx * bpp, first_px_ptr, bpp);
+                        }
+                        for (uint32_t ly = 0; ly < sb_h; ++ly) {
+                            const uint8_t *row_p = linear_src + static_cast<size_t>(base_y + ly) * linear_row_stride +
+                                                   static_cast<size_t>(base_x) * bpp;
+                            if (std::memcmp(row_p, solid_row, row_bytes) != 0) {
+                                solid = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        for (uint32_t ly = 0; ly < sb_h && solid; ++ly) {
+                            const uint32_t py = std::min(base_y + ly, desc->height - 1u);
+                            const uint8_t *row = linear_src + static_cast<size_t>(py) * linear_row_stride;
+                            for (uint32_t lx = 0; lx < sb_w; ++lx) {
+                                const uint32_t px = std::min(base_x + lx, desc->width - 1u);
+                                if (std::memcmp(row + static_cast<size_t>(px) * bpp, first_px_ptr, bpp) != 0) {
+                                    solid = false;
+                                    break;
+                                }
+                            }
                         }
                     }
-                    size_t written = 0u;
-                    uint32_t sz_code = afbc_encode_subblock_4x4(
-                        sub_px, desc->bpp, afbc_dst + cursor, afbc_dst_size - cursor, &written);
-                    afbc_set_subblock_size(hdr, sidx, sz_code);
-                    cursor += written;
+                }
+
+                if (solid) {
+                    const uint32_t copy_n = std::min<uint32_t>(bpp, 8u);
+                    std::memcpy(hdr + 8, first_px_ptr, copy_n);
+                    continue;
+                }
+
+                const uint32_t off32 = static_cast<uint32_t>(base_off_for_hdr + local_cursor);
+                std::memcpy(hdr + 0, &off32, 4);
+                uint8_t sub_px[256] = {};
+                for (uint32_t sub_y = 0; sub_y < sub_rows; ++sub_y) {
+                    for (uint32_t sub_x = 0; sub_x < sub_cols; ++sub_x) {
+                        const uint32_t sidx = sub_y * sub_cols + sub_x;
+                        if (interior) {
+                            const uint8_t *sb_base = linear_src +
+                                static_cast<size_t>(base_y + sub_y * 4u) * linear_row_stride +
+                                static_cast<size_t>(base_x + sub_x * 4u) * bpp;
+                            for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
+                                std::memcpy(sub_px + py_l * sub_row_bytes,
+                                            sb_base + static_cast<size_t>(py_l) * linear_row_stride,
+                                            sub_row_bytes);
+                            }
+                            if (do_ytr) {
+                                for (uint32_t p = 0u; p < 16u; ++p) {
+                                    ytr_forward(sub_px + p * bpp, bpp);
+                                }
+                            }
+                        } else {
+                            for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
+                                const uint32_t py = std::min(base_y + sub_y * 4u + py_l, desc->height - 1u);
+                                const uint8_t *row = linear_src + static_cast<size_t>(py) * linear_row_stride;
+                                for (uint32_t px_l = 0; px_l < 4u; ++px_l) {
+                                    const uint32_t px = std::min(base_x + sub_x * 4u + px_l, desc->width - 1u);
+                                    uint8_t *dst_px = sub_px + (py_l * 4u + px_l) * bpp;
+                                    std::memcpy(dst_px, row + static_cast<size_t>(px) * bpp, bpp);
+                                    if (do_ytr) ytr_forward(dst_px, bpp);
+                                }
+                            }
+                        }
+                        size_t written = 0u;
+                        const uint32_t sz_code = afbc_encode_subblock_4x4(
+                            sub_px, bpp, body_out + local_cursor, body_cap - local_cursor, &written);
+                        afbc_set_subblock_size(hdr, sidx, sz_code);
+                        local_cursor += written;
+                    }
                 }
             }
         }
+        return local_cursor;
+    };
+
+    const uint64_t total_px = static_cast<uint64_t>(desc->width) * desc->height;
+    const uint32_t max_threads = (total_px >= (256ULL * 256ULL) && sb_rows >= 16u)
+                                     ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()))
+                                     : 1u;
+    if (max_threads <= 1u) {
+        (void)encode_sb_range(0u, sb_rows, afbc_dst + body_off, afbc_dst_size - body_off, body_off);
+        return VULKEND_FAULT_NONE;
+    }
+
+    const uint32_t nchunks = std::min<uint32_t>(max_threads, sb_rows);
+    const size_t max_sb_bytes = static_cast<size_t>(sb_w) * sb_h * desc->bpp + 64u;
+    std::vector<std::vector<uint8_t>> chunk_bufs(nchunks);
+    std::vector<size_t> chunk_sizes(nchunks, 0u);
+    std::vector<uint32_t> row_start(nchunks, 0u), row_end(nchunks, 0u);
+    std::vector<std::thread> workers;
+    workers.reserve(nchunks - 1u);
+    for (uint32_t t = 0u; t < nchunks; ++t) {
+        row_start[t] = (sb_rows * t) / nchunks;
+        row_end[t] = (sb_rows * (t + 1u)) / nchunks;
+        const size_t chunk_cap = static_cast<size_t>(row_end[t] - row_start[t]) * sb_cols * max_sb_bytes;
+        chunk_bufs[t].resize(chunk_cap);
+    }
+    for (uint32_t t = 1u; t < nchunks; ++t) {
+        workers.emplace_back([&, t]() {
+            chunk_sizes[t] = encode_sb_range(row_start[t], row_end[t],
+                                             chunk_bufs[t].data(), chunk_bufs[t].size(), 1u);
+        });
+    }
+    chunk_sizes[0] = encode_sb_range(row_start[0], row_end[0],
+                                     chunk_bufs[0].data(), chunk_bufs[0].size(), 1u);
+    for (auto &w : workers) w.join();
+
+    size_t cursor = body_off;
+    for (uint32_t t = 0u; t < nchunks; ++t) {
+        if (cursor + chunk_sizes[t] > afbc_dst_size) {
+            return VULKEND_FAULT_DATA_INVALID;
+        }
+        if (chunk_sizes[t] > 0u) {
+            std::memcpy(afbc_dst + cursor, chunk_bufs[t].data(), chunk_sizes[t]);
+        }
+        const uint32_t base_off = static_cast<uint32_t>(cursor);
+        for (uint32_t sby = row_start[t]; sby < row_end[t]; ++sby) {
+            for (uint32_t sbx = 0u; sbx < sb_cols; ++sbx) {
+                const uint32_t hidx = afbc_header_index(sbx, sby, sb_cols, desc->tiled_headers);
+                uint8_t *hdr = afbc_dst + static_cast<size_t>(hidx) * 16u;
+                uint32_t off32 = 0u;
+                std::memcpy(&off32, hdr, 4u);
+                if (off32 == 0u) continue;
+                off32 = (off32 - 1u) + base_off;
+                std::memcpy(hdr, &off32, 4u);
+            }
+        }
+        cursor += chunk_sizes[t];
     }
     return VULKEND_FAULT_NONE;
 }
@@ -1133,85 +1224,142 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
     uint32_t sub_cols = sb_w / 4u;
     uint32_t sub_rows = sb_h / 4u;
 
-    uint8_t sub_out[256] = {};
-    for (uint32_t sby = 0; sby < sb_rows; ++sby) {
-        for (uint32_t sbx = 0; sbx < sb_cols; ++sbx) {
-            uint32_t hidx = vulkend_afbc_header_index(sbx, sby, sb_cols, desc->tiled_headers);
-            size_t hdr_off = static_cast<size_t>(hidx) * 16u;
-            if (hdr_off + 16u > afbc_src_size) return VULKEND_FAULT_DATA_INVALID;
-            const uint8_t *hdr = afbc_src + hdr_off;
+    auto decode_sb_range = [&](uint32_t sby0, uint32_t sby1) -> vulkend_fault_kind_t {
+        uint8_t sub_out[256] = {};
+        uint8_t solid_row[16 * 16] = {};
+        const uint32_t bpp = desc->bpp;
+        const uint32_t sub_row_bytes = 4u * bpp;
+        for (uint32_t sby = sby0; sby < sby1; ++sby) {
+            const uint32_t base_y = sby * sb_h;
+            const bool y_interior = (base_y + sb_h <= desc->height);
+            for (uint32_t sbx = 0; sbx < sb_cols; ++sbx) {
+                const uint32_t hidx = vulkend_afbc_header_index(sbx, sby, sb_cols, desc->tiled_headers);
+                const size_t hdr_off = static_cast<size_t>(hidx) * 16u;
+                if (hdr_off + 16u > afbc_src_size) return VULKEND_FAULT_DATA_INVALID;
+                const uint8_t *hdr = afbc_src + hdr_off;
 
-            uint32_t payload_off = 0;
-            std::memcpy(&payload_off, hdr + 0, 4);
-            uint32_t base_x = sbx * sb_w;
-            uint32_t base_y = sby * sb_h;
+                uint32_t payload_off = 0;
+                std::memcpy(&payload_off, hdr + 0, 4);
+                const uint32_t base_x = sbx * sb_w;
+                const bool interior = y_interior && (base_x + sb_w <= desc->width);
 
-            // Solid-color superblock: AFBC v1.2+ spec (payload_off==0, hdr[4..7]==0, color in hdr[8..15])
-            // or legacy solid sentinel (payload_off==0xFFFFFFFFu, color in hdr[8..15]).
-            // Supports up to 8 bpp solid colors (e.g. RGBA16F) and zeroed 16 bpp headers.
-            bool hdr_4_7_zero = (hdr[4] == 0u && hdr[5] == 0u && hdr[6] == 0u && hdr[7] == 0u);
-            const bool is_solid_hdr =
-                (desc->bpp <= 8u && (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero))) ||
-                (desc->bpp <= 16u && payload_off == 0u && hdr_4_7_zero);
-            if (is_solid_hdr) {
-                uint8_t px[16] = {};
-                const uint32_t copy_n = std::min<uint32_t>(desc->bpp, 8u);
-                std::memcpy(px, hdr + 8, copy_n);
-                if (desc->ytr && payload_off == 0xFFFFFFFFu) {
-                    ytr_inverse(px, desc->bpp);
+                const bool hdr_4_7_zero = (hdr[4] == 0u && hdr[5] == 0u && hdr[6] == 0u && hdr[7] == 0u);
+                const bool is_solid_hdr =
+                    (bpp <= 8u && (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero))) ||
+                    (bpp <= 16u && payload_off == 0u && hdr_4_7_zero);
+                if (is_solid_hdr) {
+                    uint8_t px[16] = {};
+                    const uint32_t copy_n = std::min<uint32_t>(bpp, 8u);
+                    std::memcpy(px, hdr + 8, copy_n);
+                    if (desc->ytr && payload_off == 0xFFFFFFFFu) {
+                        ytr_inverse(px, bpp);
+                    }
+                    if (interior && sb_w * bpp <= sizeof(solid_row)) {
+                        const uint32_t row_bytes = sb_w * bpp;
+                        for (uint32_t lx = 0; lx < sb_w; ++lx) {
+                            std::memcpy(solid_row + lx * bpp, px, bpp);
+                        }
+                        for (uint32_t ly = 0; ly < sb_h; ++ly) {
+                            std::memcpy(linear_dst + static_cast<size_t>(base_y + ly) * linear_row_stride +
+                                            static_cast<size_t>(base_x) * bpp,
+                                        solid_row, row_bytes);
+                        }
+                    } else {
+                        for (uint32_t ly = 0; ly < sb_h; ++ly) {
+                            if (base_y + ly >= desc->height) break;
+                            uint8_t *row = linear_dst + static_cast<size_t>(base_y + ly) * linear_row_stride;
+                            for (uint32_t lx = 0; lx < sb_w; ++lx) {
+                                if (base_x + lx >= desc->width) break;
+                                std::memcpy(row + static_cast<size_t>(base_x + lx) * bpp, px, bpp);
+                            }
+                        }
+                    }
+                    continue;
                 }
-                for (uint32_t ly = 0; ly < sb_h; ++ly) {
-                    if (base_y + ly >= desc->height) break;
-                    uint8_t *row = linear_dst + static_cast<size_t>(base_y + ly) * linear_row_stride;
-                    for (uint32_t lx = 0; lx < sb_w; ++lx) {
-                        if (base_x + lx >= desc->width) break;
-                        std::memcpy(row + static_cast<size_t>(base_x + lx) * desc->bpp, px, desc->bpp);
-                    }
+
+                if (payload_off < body_off || payload_off >= afbc_src_size) {
+                    return VULKEND_FAULT_DATA_INVALID;
                 }
-                continue;
-            }
 
-            // Validate payload_off is inside body region (traps corrupt headers!)
-            if (payload_off < body_off || payload_off >= afbc_src_size) {
-                return VULKEND_FAULT_DATA_INVALID;
-            }
-
-            size_t cursor = payload_off;
-            for (uint32_t sub_y = 0; sub_y < sub_rows; ++sub_y) {
-                for (uint32_t sub_x = 0; sub_x < sub_cols; ++sub_x) {
-                    uint32_t sidx = sub_y * sub_cols + sub_x;
-                    uint32_t sz_code = afbc_get_subblock_size(hdr, sidx);
-                    uint32_t sub_bytes = (sz_code == 1u) ? (16u * desc->bpp) : sz_code;
-                    if (cursor + sub_bytes > afbc_src_size) {
-                        return VULKEND_FAULT_DATA_INVALID;
-                    }
-                    auto sub_st = vulkend_afbc_decode_subblock(
-                        sz_code,
-                        (sub_bytes > 0u) ? (afbc_src + cursor) : nullptr,
-                        sub_bytes,
-                        desc->bpp,
-                        desc->ytr,
-                        sub_out);
-                    if (sub_st != VULKEND_FAULT_NONE) {
-                        return sub_st;
-                    }
-                    cursor += sub_bytes;
-                    for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
-                        uint32_t py = base_y + sub_y * 4u + py_l;
-                        if (py >= desc->height) break;
-                        uint8_t *row = linear_dst + static_cast<size_t>(py) * linear_row_stride;
-                        for (uint32_t px_l = 0; px_l < 4u; ++px_l) {
-                            uint32_t px = base_x + sub_x * 4u + px_l;
-                            if (px >= desc->width) break;
-                            std::memcpy(row + static_cast<size_t>(px) * desc->bpp,
-                                        sub_out + (py_l * 4u + px_l) * desc->bpp, desc->bpp);
+                size_t cursor = payload_off;
+                for (uint32_t sub_y = 0; sub_y < sub_rows; ++sub_y) {
+                    for (uint32_t sub_x = 0; sub_x < sub_cols; ++sub_x) {
+                        const uint32_t sidx = sub_y * sub_cols + sub_x;
+                        const uint32_t sz_code = afbc_get_subblock_size(hdr, sidx);
+                        const uint32_t sub_bytes = (sz_code == 1u) ? (16u * bpp) : sz_code;
+                        if (cursor + sub_bytes > afbc_src_size) {
+                            return VULKEND_FAULT_DATA_INVALID;
+                        }
+                        auto sub_st = vulkend_afbc_decode_subblock(
+                            sz_code,
+                            (sub_bytes > 0u) ? (afbc_src + cursor) : nullptr,
+                            sub_bytes,
+                            bpp,
+                            desc->ytr,
+                            sub_out);
+                        if (sub_st != VULKEND_FAULT_NONE) {
+                            return sub_st;
+                        }
+                        cursor += sub_bytes;
+                        if (interior) {
+                            uint8_t *dst_base = linear_dst +
+                                static_cast<size_t>(base_y + sub_y * 4u) * linear_row_stride +
+                                static_cast<size_t>(base_x + sub_x * 4u) * bpp;
+                            for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
+                                std::memcpy(dst_base + static_cast<size_t>(py_l) * linear_row_stride,
+                                            sub_out + py_l * sub_row_bytes,
+                                            sub_row_bytes);
+                            }
+                        } else {
+                            for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
+                                const uint32_t py = base_y + sub_y * 4u + py_l;
+                                if (py >= desc->height) break;
+                                uint8_t *row = linear_dst + static_cast<size_t>(py) * linear_row_stride;
+                                for (uint32_t px_l = 0; px_l < 4u; ++px_l) {
+                                    const uint32_t px = base_x + sub_x * 4u + px_l;
+                                    if (px >= desc->width) break;
+                                    std::memcpy(row + static_cast<size_t>(px) * bpp,
+                                                sub_out + (py_l * 4u + px_l) * bpp, bpp);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+        return VULKEND_FAULT_NONE;
+    };
+
+    const uint64_t total_px = static_cast<uint64_t>(desc->width) * desc->height;
+    const uint32_t max_threads = (total_px >= (256ULL * 256ULL) && sb_rows >= 16u)
+                                     ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()))
+                                     : 1u;
+    if (max_threads <= 1u) {
+        return decode_sb_range(0u, sb_rows);
     }
-    return VULKEND_FAULT_NONE;
+
+    const uint32_t nchunks = std::min<uint32_t>(max_threads, sb_rows);
+    std::atomic<uint32_t> first_err{static_cast<uint32_t>(VULKEND_FAULT_NONE)};
+    std::vector<std::thread> workers;
+    workers.reserve(nchunks - 1u);
+    for (uint32_t t = 1u; t < nchunks; ++t) {
+        const uint32_t r0 = (sb_rows * t) / nchunks;
+        const uint32_t r1 = (sb_rows * (t + 1u)) / nchunks;
+        workers.emplace_back([&, r0, r1]() {
+            const auto rc = decode_sb_range(r0, r1);
+            if (rc != VULKEND_FAULT_NONE) {
+                uint32_t expected = static_cast<uint32_t>(VULKEND_FAULT_NONE);
+                first_err.compare_exchange_strong(expected, static_cast<uint32_t>(rc));
+            }
+        });
+    }
+    const auto rc0 = decode_sb_range(0u, sb_rows / nchunks);
+    if (rc0 != VULKEND_FAULT_NONE) {
+        uint32_t expected = static_cast<uint32_t>(VULKEND_FAULT_NONE);
+        first_err.compare_exchange_strong(expected, static_cast<uint32_t>(rc0));
+    }
+    for (auto &w : workers) w.join();
+    return static_cast<vulkend_fault_kind_t>(first_err.load());
 }
 
 vulkend_fault_kind_t vulkend_afrc_calc_layout(const vulkend_afrc_desc_t *desc,

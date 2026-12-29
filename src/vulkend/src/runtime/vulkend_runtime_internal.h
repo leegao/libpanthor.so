@@ -1729,7 +1729,7 @@ private:
         uint64_t pt_gen_attr_mapped = 0;
         std::vector<vulkend::gpu::SrtTable> tables;
     };
-    static constexpr size_t kMaxSrdtCacheEntries = 2048u;
+    static constexpr size_t kMaxSrdtCacheEntries = 8192u;
     std::unordered_map<SrdtCacheKey, CachedSrdtEntry, SrdtCacheKeyHash> srdt_cache_;
     struct SrdtBatchAlias {
         SrdtCacheKey alias_key;

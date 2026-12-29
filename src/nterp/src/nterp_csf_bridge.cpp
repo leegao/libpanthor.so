@@ -1479,15 +1479,17 @@ static LazyVulkendRouter &vulkend_router_singleton() {
 static void csf_vulkend_flush_hook_cb(struct csffw_emu_state *st,
                                       uint64_t /*sync_va*/,
                                       void * /*user*/) {
-    static const bool use_async_sync = []() {
+    static const vulkend_flush_mode_t sync_mode = []() {
         const char *dd = std::getenv("VULKEND_DEMAND_D2H");
         const char *as = std::getenv("VULKEND_ASYNC_SYNC");
         const bool demand_on = (dd && dd[0] == '1');
         const bool async_on = !(as && as[0] == '0');
-        return demand_on && async_on;
+        if (demand_on && async_on) return VULKEND_FLUSH_SUBMIT_ASYNC;
+        const char *fd = std::getenv("VULKEND_SYNC_FULL_D2H");
+        if (fd && fd[0] == '1') return VULKEND_FLUSH_FULL_D2H;
+        return VULKEND_FLUSH_WAIT_ONLY;
     }();
-    g_vulkend_router.flush_pending(
-        st, use_async_sync ? VULKEND_FLUSH_SUBMIT_ASYNC : VULKEND_FLUSH_FULL_D2H);
+    g_vulkend_router.flush_pending(st, sync_mode);
 }
 
 struct PersistentGfxMem {
