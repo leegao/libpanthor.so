@@ -188,7 +188,7 @@ fi
 if [[ "$SKIP_LOCKSTEP" -eq 0 ]]; then
   all_lockstep_envs=("${COMMON_ENVS[@]}" "${LOCKSTEP_ENVS[@]}")
   env_str="$(join_lines "${all_lockstep_envs[@]}")"
-  dispatch "all lockstep" "all" "lockstep" "$env_str"
+  dispatch "others lockstep" "others" "lockstep" "$env_str"
   dispatched=$((dispatched + 1))
 fi
 
