@@ -112,6 +112,7 @@ foreach(t IN ITEMS
     test_vulkend_v197
     test_vulkend_v198
     test_vulkend_v199
+    test_vulkend_v200
 )
     add_executable(${t} "tests/${t}.cpp")
     set_target_properties(${t} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
@@ -138,3 +139,6 @@ target_link_libraries(test_vulkend_v198 PRIVATE valhall2spirv)
 
 target_include_directories(test_vulkend_v199 PRIVATE "${CMAKE_SOURCE_DIR}/valhall2spirv/include")
 target_link_libraries(test_vulkend_v199 PRIVATE valhall2spirv)
+
+target_include_directories(test_vulkend_v200 PRIVATE "${CMAKE_SOURCE_DIR}/valhall2spirv/include")
+target_link_libraries(test_vulkend_v200 PRIVATE valhall2spirv)

@@ -921,6 +921,7 @@ struct SamplerInfo {
     bool normalized = true;
     bool min_nearest = true;
     bool mag_nearest = true;
+    bool srgb_override = false;
     uint32_t border_rgba[4] = {0u, 0u, 0u, 0x3F800000u};
 };
 
@@ -998,6 +999,7 @@ static bool read_sampler_info_uncached(const vulkend_dispatch_ctx_t *dispatch,
     out->wrap_r = (smp[0] >> 8) & 0xFu;
     out->wrap_t = (smp[0] >> 12) & 0xFu;
     out->wrap_s = (smp[0] >> 16) & 0xFu;
+    out->srgb_override = ((smp[0] >> 22) & 1u) != 0;
     out->normalized = ((smp[0] >> 25) & 1u) != 0;
     out->min_nearest = ((smp[0] >> 27) & 1u) != 0;
     out->mag_nearest = ((smp[0] >> 28) & 1u) != 0;
@@ -1238,7 +1240,7 @@ bool exec_tex_op(NterpWarpState &warp,
             last_si_ok = read_tex_surface_info(dispatch, tbl, idx, &last_si);
             have_last_smp = false;
         }
-        const TexSurfaceInfo &si = last_si;
+        TexSurfaceInfo si = last_si;
         uint32_t out_vals[4] = {0u, 0u, 0u, 0u};
         if (last_si_ok) {
             if (is_fetch) {
@@ -1282,6 +1284,9 @@ bool exec_tex_op(NterpWarpState &warp,
                     have_last_smp = true;
                 }
                 const SamplerInfo &smp = last_smp;
+                if (smp.srgb_override) {
+                    si.fmt22 &= ~(1u << 20);
+                }
                 float raw_c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 if (is_var_tex) {
                     uint32_t ncoords = (dim == 0u) ? 1u : (dim == 1u ? 2u : 3u);
@@ -1494,6 +1499,9 @@ bool exec_tex_op(NterpWarpState &warp,
             if (read_tex_surface_info(dispatch, stbl, sidx, &sec_si)) {
                 SamplerInfo sec_smp{};
                 read_sampler_info(dispatch, sec_h, false, &sec_smp);
+                if (sec_smp.srgb_override) {
+                    sec_si.fmt22 &= ~(1u << 20);
+                }
                 float raw_c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 if (is_var_tex) {
                     uint32_t ncoords = (dim == 0u) ? 1u : (dim == 1u ? 2u : 3u);

@@ -7139,7 +7139,29 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 }
             }
         } else {
-            prof_totals_.compute_flush_skipped++;
+            /* Compute shaders (such as PanVK AFBC blit/resolve kernels) may chase AFBC surface
+             * addresses indirectly through UBO/SSBO descriptors not visible to static FAU/SRDT
+             * overlap scanning. Always flush dirty resident AFBC surfaces in the same AS. */
+            std::vector<ResidentSurfaceKey> dirty_afbc_keys;
+            for (const auto &kv : resident_surfaces_) {
+                const auto &e = kv.second;
+                if (!e.dirty_on_gpu || e.key.as_nr != job.as_nr) continue;
+                if (e.key.block_format == static_cast<uint32_t>(VULKEND_BLOCK_AFBC) ||
+                    e.key.block_format == static_cast<uint32_t>(VULKEND_BLOCK_AFBC_TILED)) {
+                    dirty_afbc_keys.push_back(kv.first);
+                }
+            }
+            if (!dirty_afbc_keys.empty()) {
+                prof_totals_.compute_flush_overlap++;
+                prof_totals_.comp_ovlp_surfs += dirty_afbc_keys.size();
+                if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true,
+                                        &dirty_afbc_keys, FlushReason::kCompute)) {
+                    last_compute_reject_reason_ = "afbc_compute_flush_failed";
+                    return false;
+                }
+            } else {
+                prof_totals_.compute_flush_skipped++;
+            }
         }
     }
 

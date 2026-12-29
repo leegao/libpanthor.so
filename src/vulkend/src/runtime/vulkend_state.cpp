@@ -231,34 +231,43 @@ static size_t surface_guest_byte_size(vulkend_block_format_t bf,
                                       uint32_t height,
                                       uint32_t bpp,
                                       uint32_t linear_stride) {
-    if (bf == VULKEND_BLOCK_AFBC || bf == VULKEND_BLOCK_AFBC_TILED) {
-        vulkend_afbc_desc_t d = *afbc;
-        if (d.width == 0) d.width = width;
-        if (d.height == 0) d.height = height;
-        if (bpp != 0u) d.bpp = bpp;
-        if (bf == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
-        size_t hdr = 0, body = 0, total = 0;
-        if (vulkend_afbc_calc_layout(&d, &hdr, &body, &total) == VULKEND_FAULT_NONE) {
-            return total;
+    vulkend_surface_layout_t layout{};
+    layout.block_format = bf;
+    layout.width = width;
+    layout.height = height;
+    layout.bpp = bpp;
+    layout.guest_row_stride = linear_stride;
+    if (afbc) layout.afbc = *afbc;
+    return vulkend_surface_guest_byte_size(&layout);
+}
+
+struct AfbcSelfWrittenTracker {
+    static constexpr size_t kCap = 128u;
+    std::mutex mu;
+    std::pair<uint32_t, uint64_t> ring[kCap] = {};
+    size_t cursor = 0u;
+
+    void record(uint32_t as_nr, uint64_t va) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i = 0u; i < kCap; ++i) {
+            if (ring[i].first == as_nr && ring[i].second == va) return;
         }
-        return 0;
+        ring[cursor % kCap] = {as_nr, va};
+        cursor++;
     }
-    if (bf == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
-        uint32_t tx = (width + 15u) / 16u;
-        uint32_t ty = (height + 15u) / 16u;
-        return static_cast<size_t>(tx) * ty * 256u * bpp;
+
+    bool contains(uint32_t as_nr, uint64_t va) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i = 0u; i < kCap; ++i) {
+            if (ring[i].first == as_nr && ring[i].second == va) return true;
+        }
+        return false;
     }
-    if (bf == VULKEND_BLOCK_INTERLEAVED_64K) {
-        uint32_t tw = 0u, th = 0u;
-        if (!vulkend_interleaved_64k_tile_dims(bpp, &tw, &th)) return 0u;
-        const uint32_t tx = (width + tw - 1u) / tw;
-        const uint32_t ty = (height + th - 1u) / th;
-        const size_t min_pitch = static_cast<size_t>(tx) * 65536u;
-        const size_t row_pitch = (linear_stride >= min_pitch) ? static_cast<size_t>(linear_stride) : min_pitch;
-        return static_cast<size_t>(ty) * row_pitch;
-    }
-    uint32_t stride = linear_stride ? linear_stride : (width * bpp);
-    return static_cast<size_t>(height) * stride;
+};
+
+static AfbcSelfWrittenTracker &afbc_self_written_tracker() {
+    static AfbcSelfWrittenTracker tracker;
+    return tracker;
 }
 
 static inline uint64_t fast_hash64(const void *data, size_t n) {
@@ -441,14 +450,31 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
             /* Match nterp_csf_gfx.cpp: uninitialized or CPU-overwritten AFBC headers (e.g.
              * LOAD_OP_LOAD on a fresh AFBC attachment or mapped-memory replay of a non-AFBC
              * capture) must not abort the entire render pass; zero-fill and continue. */
+            vulkend_afbc_hdr_diag_t diag{};
+            size_t req_bytes = 0u;
+            (void)vulkend_afbc_validate_headers(&d, raw.data(), hdr, raw.size(), &req_bytes, &diag);
+            const bool self_written = afbc_self_written_tracker().contains(as_nr, guest_va);
             static uint32_t s_afbc_dec_fail_logs = 0;
-            if (s_afbc_dec_fail_logs < 8u) {
+            if (s_afbc_dec_fail_logs < 16u) {
                 ++s_afbc_dec_fail_logs;
                 std::fprintf(stderr,
-                             "[vulkend] AFBC_SURFACE_DECODE_FALLBACK_ZERO va=0x%llx %ux%u bpp=%u sb=%u ytr=%d split=%d tiled=%d hdr=%zu body=%zu src_body=%zu read_ok=%zu\n",
+                             "[vulkend] AFBC_SURFACE_DECODE_FALLBACK_ZERO va=0x%llx %ux%u bpp=%u sb=%u ytr=%d split=%d tiled=%d hdr=%zu body=%zu src_body=%zu read_ok=%zu reason=%u sbx=%u sby=%u poff=0x%x sb_bytes=%u self_written=%d\n",
                              static_cast<unsigned long long>(guest_va), width, height, bpp,
                              static_cast<unsigned>(d.sb_size), d.ytr ? 1 : 0, d.split_block ? 1 : 0,
-                             d.tiled_headers ? 1 : 0, hdr, body, src_body, body_read_ok);
+                             d.tiled_headers ? 1 : 0, hdr, body, src_body, body_read_ok,
+                             diag.reason, diag.first_bad_sbx, diag.first_bad_sby,
+                             diag.first_bad_poff, diag.first_bad_sb_bytes, self_written ? 1 : 0);
+            }
+            if (self_written) {
+                static uint32_t s_self_corrupt_logs = 0u;
+                if (s_self_corrupt_logs < 8u) {
+                    ++s_self_corrupt_logs;
+                    std::fprintf(stderr,
+                                 "[vulkend] AFBC_SELF_ROUNDTRIP_CORRUPT va=0x%llx %ux%u bpp=%u reason=%u sbx=%u sby=%u poff=0x%x sb_bytes=%u\n",
+                                 static_cast<unsigned long long>(guest_va), width, height, bpp,
+                                 diag.reason, diag.first_bad_sbx, diag.first_bad_sby,
+                                 diag.first_bad_poff, diag.first_bad_sb_bytes);
+                }
             }
             std::memset(out_linear->data(), 0, out_linear->size());
             return true;
@@ -465,9 +491,9 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
     }
 
     if (bf == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
-        vulkend_fault_kind_t fk = vulkend_morton_detile(
+        vulkend_fault_kind_t fk = vulkend_morton_detile_strided(
             s_raw.data(), guest_bytes, out_linear->data(), out_linear->size(),
-            width, height, bpp, tight_stride);
+            width, height, bpp, linear_stride, tight_stride);
         if (fk != VULKEND_FAULT_NONE) {
             vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
                                       VULKEND_FAULT_ACCESS_READ, as_nr, 0, guest_va, 0, 0,
@@ -650,9 +676,9 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
     if (bf == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
         size_t tiled_bytes = surface_guest_byte_size(bf, afbc, width, height, bpp, linear_stride);
         std::vector<uint8_t> tiled(tiled_bytes, 0);
-        vulkend_fault_kind_t fk = vulkend_morton_retile(
+        vulkend_fault_kind_t fk = vulkend_morton_retile_strided(
             linear_src, tight_bytes, tiled.data(), tiled.size(),
-            width, height, bpp, tight_stride);
+            width, height, bpp, tight_stride, linear_stride);
         if (fk != VULKEND_FAULT_NONE) {
             vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
                                       VULKEND_FAULT_ACCESS_WRITE, as_nr, 0, guest_va, 0, 0,
@@ -700,10 +726,25 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
                                       "afbc encode failed");
             return false;
         }
+        auto log_afbc_write_fail = [&](const char *stage, size_t dst_body_val) {
+            static uint32_t s_afbc_wr_fail_logs = 0u;
+            if (s_afbc_wr_fail_logs < 16u) {
+                ++s_afbc_wr_fail_logs;
+                std::fprintf(stderr,
+                             "[vulkend] AFBC_SURFACE_WRITE_FAIL va=0x%llx %ux%u bpp=%u hdr=%zu body=%zu dst_body=%zu total=%zu stage=%s\n",
+                             static_cast<unsigned long long>(guest_va), width, height, bpp,
+                             hdr, body, dst_body_val, total, stage);
+            }
+        };
         const size_t dst_body = (linear_stride >= hdr && linear_stride != 0u) ? static_cast<size_t>(linear_stride) : body;
         if (dst_body == body) {
             vulkend_mem_status_t st = vulkend_mem_write(mem, as_nr, guest_va, encoded.data(), encoded.size());
-            return st.ok;
+            if (!st.ok) {
+                log_afbc_write_fail("full", dst_body);
+                return false;
+            }
+            afbc_self_written_tracker().record(as_nr, guest_va);
+            return true;
         }
         const int64_t delta = static_cast<int64_t>(dst_body) - static_cast<int64_t>(body);
         for (size_t off = 0; off + 4u <= hdr; off += 16u) {
@@ -715,13 +756,16 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
             }
         }
         if (!vulkend_mem_write(mem, as_nr, guest_va, encoded.data(), hdr).ok) {
+            log_afbc_write_fail("hdr", dst_body);
             return false;
         }
         if (total > body) {
             if (!vulkend_mem_write(mem, as_nr, guest_va + dst_body, encoded.data() + body, total - body).ok) {
+                log_afbc_write_fail("body", dst_body);
                 return false;
             }
         }
+        afbc_self_written_tracker().record(as_nr, guest_va);
         return true;
     }
 
@@ -4711,6 +4755,18 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     continue;
                 }
             }
+            if (!resident_surfaces_.empty()) {
+                std::vector<ResidentSurfaceKey> rt_overlap_keys;
+                const size_t rt_overlap_sz = rt_raw_bytes ? rt_raw_bytes : 4096u;
+                collect_dirty_resident_overlapping_locked(pass->as_nr, rt.guest_va, rt_overlap_sz, &rt_overlap_keys);
+                if (!rt_overlap_keys.empty()) {
+                    if (!flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true,
+                                            &rt_overlap_keys, FlushReason::kExternal)) {
+                        cleanup();
+                        return fail_early("exec_gfx_rt_overlap_flush");
+                    }
+                }
+            }
             if (has_pending_uma_writes_locked() && !ensure_uma_writes_visible_to_cpu_locked(stats)) {
                 cleanup();
                 return fail_early("exec_gfx_L4368");
@@ -7123,6 +7179,18 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     for (uint32_t i = 0; i < pass->rt_count; ++i) {
         if (pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE && pass->rts[i].guest_va != 0) {
             if (can_batch_gfx && (resident_rts[i] != nullptr || direct_hp_sc[i] != nullptr)) {
+                if (pass->rts[i].block_format == VULKEND_BLOCK_AFBC ||
+                    pass->rts[i].block_format == VULKEND_BLOCK_AFBC_TILED) {
+                    static uint32_t s_afbc_skip_rb_logs = 0u;
+                    if (s_afbc_skip_rb_logs < 8u && std::getenv("PANTHOR_EXEC_DEBUG")) {
+                        ++s_afbc_skip_rb_logs;
+                        std::fprintf(stderr,
+                                     "[vulkend] AFBC_RT_READBACK_DEFERRED va=0x%llx %ux%u resident=%d direct_sc=%d\n",
+                                     static_cast<unsigned long long>(pass->rts[i].guest_va),
+                                     pass->width, pass->height,
+                                     resident_rts[i] ? 1 : 0, direct_hp_sc[i] ? 1 : 0);
+                    }
+                }
                 continue;
             }
             const uint32_t plane_cnt = (is_msaa && pass->rts[i].msaa_layered) ? host_samples : 1u;

@@ -1489,8 +1489,12 @@ void VhMemLower::emit_bda_translate_helper() {
         const SpvId lod_plus_half[1] = {mod_.emit_f_add(t_f32, lod_f, mod_.const_f32(0.5f))};
         const SpvId mip_s32 = mod_.emit_convert_f_to_s(
             t_s32, mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, lod_plus_half));
-        const TexDirEntry ts_ent = emit_tex_dir_entry(p_tbl, p_idx, 0u, mip_s32);
+        TexDirEntry ts_ent = emit_tex_dir_entry(p_tbl, p_idx, 0u, mip_s32);
         const SampDirEntry smp = emit_samp_dir_lookup(p_stbl, p_sidx);
+        ts_ent.flags = mod_.emit_select(
+            t_u32_, smp.srgb_override,
+            mod_.emit_bitwise_and(t_u32_, ts_ent.flags, mod_.const_u32(~0x80u)),
+            ts_ent.flags);
         const SpvId uf = mod_.emit_bitcast(t_f32, p_xb);
         const SpvId vf = mod_.emit_bitcast(t_f32, p_yb);
         const SpvId wf = mod_.emit_convert_u_to_f(t_f32, ts_ent.width);
@@ -4446,6 +4450,7 @@ VhMemLower::SampDirEntry VhMemLower::emit_samp_dir_lookup(SpvId smp_tbl_u32, Spv
         out.wrap_r = mod_.const_u32(9u);
         out.normalized = mod_.const_bool(true);
         out.linear_filter = mod_.const_bool(false);
+        out.srgb_override = mod_.const_bool(false);
         return out;
     }
 
@@ -4482,6 +4487,12 @@ VhMemLower::SampDirEntry VhMemLower::emit_samp_dir_lookup(SpvId smp_tbl_u32, Spv
             t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(43ULL))),
             mod_.const_u32(1u)),
         c0);
+    const SpvId raw_srgb_ovr = mod_.emit_i_not_equal(
+        t_bool_,
+        mod_.emit_bitwise_and(
+            t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(44ULL))),
+            mod_.const_u32(1u)),
+        c0);
 
     const SpvId def_wrap = mod_.const_u32(9u);
     out.wrap_s = mod_.emit_select(t_u32_, found, raw_ws, def_wrap);
@@ -4489,6 +4500,7 @@ VhMemLower::SampDirEntry VhMemLower::emit_samp_dir_lookup(SpvId smp_tbl_u32, Spv
     out.wrap_r = mod_.emit_select(t_u32_, found, raw_wr, def_wrap);
     out.normalized = mod_.emit_select(t_bool_, found, raw_norm, mod_.const_bool(true));
     out.linear_filter = mod_.emit_select(t_bool_, found, raw_lin, mod_.const_bool(false));
+    out.srgb_override = mod_.emit_select(t_bool_, found, raw_srgb_ovr, mod_.const_bool(false));
     return out;
 }
 
@@ -5001,10 +5013,14 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
         const SpvTypeId t_f32 = mod_.type_float(32u);
         const SpvTypeId t_s32 = mod_.type_int(32u, true);
         const uint32_t gather_comp = static_cast<uint32_t>((insn.raw >> 14) & 3u);
-        const TexDirEntry gent = emit_tex_dir_entry(tbl_u32, idx_u32, 0u, mod_.const_i32(0));
+        TexDirEntry gent = emit_tex_dir_entry(tbl_u32, idx_u32, 0u, mod_.const_i32(0));
         fetch_is_int = mod_.emit_i_not_equal(
             t_bool_, mod_.emit_bitwise_and(t_u32_, gent.flags, mod_.const_u32(0x40u)), c0);
         const SampDirEntry gsmp = emit_samp_dir_lookup(smp_tbl_u32, smp_idx_u32);
+        gent.flags = mod_.emit_select(
+            t_u32_, gsmp.srgb_override,
+            mod_.emit_bitwise_and(t_u32_, gent.flags, mod_.const_u32(~0x80u)),
+            gent.flags);
         const SpvId uf = mod_.emit_bitcast(t_f32, x_val);
         const SpvId vf = mod_.emit_bitcast(t_f32, y_val);
         const SpvId wf = mod_.emit_convert_u_to_f(t_f32, gent.width);

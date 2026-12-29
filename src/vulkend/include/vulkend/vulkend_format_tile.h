@@ -94,6 +94,31 @@ vulkend_fault_kind_t vulkend_morton_retile(const uint8_t *linear_src,
                                            uint32_t linear_row_stride);
 
 /**
+ * Strided 16x16 U-interleaved (Morton) detile/retile supporting padded tile-row strides
+ * (guest_row_stride >= tiles_x * 256 * bpp; falls back to packed tiles_x * 256 * bpp when 0
+ * or smaller than the packed row pitch).
+ */
+vulkend_fault_kind_t vulkend_morton_detile_strided(const uint8_t *tiled_src,
+                                                   size_t tiled_size,
+                                                   uint8_t *linear_dst,
+                                                   size_t linear_size,
+                                                   uint32_t width,
+                                                   uint32_t height,
+                                                   uint32_t bpp,
+                                                   uint32_t tiled_row_stride,
+                                                   uint32_t linear_row_stride);
+
+vulkend_fault_kind_t vulkend_morton_retile_strided(const uint8_t *linear_src,
+                                                   size_t linear_size,
+                                                   uint8_t *tiled_dst,
+                                                   size_t tiled_size,
+                                                   uint32_t width,
+                                                   uint32_t height,
+                                                   uint32_t bpp,
+                                                   uint32_t linear_row_stride,
+                                                   uint32_t tiled_row_stride);
+
+/**
  * Mali Valhall Interleaved 64k (clump_ord == 8) tile dimensions and pixel addressing.
  * Returns true for supported power-of-two bpp (1, 2, 4, 8, 16) with 64 KiB tiles:
  *   bpp=1: 256x256, bpp=2: 256x128, bpp=4: 128x128, bpp=8: 128x64, bpp=16: 64x64.
@@ -142,6 +167,21 @@ typedef struct vulkend_afbc_hdr_diag {
     size_t bound_bytes;
     uint32_t reason; /* 0=ok, 1=invalid_desc_or_hdr, 2=poff_below_body, 3=poff_exceeds_bound */
 } vulkend_afbc_hdr_diag_t;
+
+/**
+ * Unified guest surface layout descriptor for byte-size calculation and tile/detile helpers.
+ */
+typedef struct vulkend_surface_layout {
+    vulkend_block_format_t block_format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bpp;
+    uint32_t guest_row_stride; /* Linear row stride, tiled tile-row stride, or AFBC body offset */
+    vulkend_afbc_desc_t afbc;  /* Populated when block_format is AFBC or AFBC_TILED */
+} vulkend_surface_layout_t;
+
+/** Computes the guest byte footprint required for a surface with the given layout. */
+size_t vulkend_surface_guest_byte_size(const vulkend_surface_layout_t *layout);
 
 /** Computes header byte size and total buffer byte size for an uncompressed AFBC surface. */
 vulkend_fault_kind_t vulkend_afbc_calc_layout(const vulkend_afbc_desc_t *desc,

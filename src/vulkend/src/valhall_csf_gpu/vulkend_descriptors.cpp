@@ -106,6 +106,15 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
             sd.wrap_r = (buf_words[0] >> 8) & 0xFu;
             sd.wrap_t = (buf_words[0] >> 12) & 0xFu;
             sd.wrap_s = (buf_words[0] >> 16) & 0xFu;
+            sd.srgb_override = ((buf_words[0] >> 22) & 1u) != 0u;
+            if (sd.srgb_override) {
+                static uint32_t s_srgb_ovr_logs = 0u;
+                if (s_srgb_ovr_logs < 8u) {
+                    ++s_srgb_ovr_logs;
+                    std::fprintf(stderr, "[vulkend] SAMPLER_SRGB_OVERRIDE_SEEN tbl=%u idx=%u w0=0x%08x\n",
+                                 table_idx, entry_idx, buf_words[0]);
+                }
+            }
             sd.normalized = ((buf_words[0] >> 25) & 1u) != 0u;
             sd.min_nearest = ((buf_words[0] >> 27) & 1u) != 0u;
             sd.mag_nearest = ((buf_words[0] >> 28) & 1u) != 0u;
@@ -878,10 +887,12 @@ void fill_samp_directory(vulkend_bda_hash_slot_t *samp_slots,
                 }
             }
             if (target_bucket >= VULKEND_SAMP_DIR_MAX_ENTRIES) continue;
+            const uint32_t srgb_ovr_bit = sd.srgb_override ? 1u : 0u;
             const uint32_t linear_bit = (!sd.min_nearest || !sd.mag_nearest) ? 1u : 0u;
             const uint32_t norm_bit = sd.normalized ? 1u : 0u;
             samp_slots[target_bucket].guest_vpn =
                 (1ULL << 63) |
+                (static_cast<uint64_t>(srgb_ovr_bit) << 44) |
                 (static_cast<uint64_t>(linear_bit) << 43) |
                 (static_cast<uint64_t>(norm_bit) << 42) |
                 (static_cast<uint64_t>(sd.wrap_r & 0xFu) << 38) |

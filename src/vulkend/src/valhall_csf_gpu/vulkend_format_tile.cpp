@@ -500,38 +500,44 @@ uint32_t vulkend_morton_16x16_index(uint32_t lx, uint32_t ly) {
     return kMortonLut.idx[ly & 15u][lx & 15u];
 }
 
-vulkend_fault_kind_t vulkend_morton_detile(const uint8_t *tiled_src,
-                                           size_t tiled_size,
-                                           uint8_t *linear_dst,
-                                           size_t linear_size,
-                                           uint32_t width,
-                                           uint32_t height,
-                                           uint32_t bpp,
-                                           uint32_t linear_row_stride) {
+vulkend_fault_kind_t vulkend_morton_detile_strided(const uint8_t *tiled_src,
+                                                   size_t tiled_size,
+                                                   uint8_t *linear_dst,
+                                                   size_t linear_size,
+                                                   uint32_t width,
+                                                   uint32_t height,
+                                                   uint32_t bpp,
+                                                   uint32_t tiled_row_stride,
+                                                   uint32_t linear_row_stride) {
     if (!tiled_src || !linear_dst || width == 0 || height == 0 || !valid_bpp(bpp)) {
         return VULKEND_FAULT_DATA_INVALID;
     }
     if (linear_row_stride < width * bpp) return VULKEND_FAULT_DATA_INVALID;
-    uint32_t tiles_x = (width + 15u) / 16u;
-    uint32_t tiles_y = (height + 15u) / 16u;
-    size_t req_tiled = static_cast<size_t>(tiles_x) * tiles_y * 256u * bpp;
-    size_t req_linear = static_cast<size_t>(height - 1u) * linear_row_stride + static_cast<size_t>(width) * bpp;
+    const uint32_t tiles_x = (width + 15u) / 16u;
+    const uint32_t tiles_y = (height + 15u) / 16u;
+    const size_t tile_bytes = static_cast<size_t>(256u) * bpp;
+    const size_t min_row_pitch = static_cast<size_t>(tiles_x) * tile_bytes;
+    const size_t row_pitch = (tiled_row_stride >= min_row_pitch)
+                                 ? static_cast<size_t>(tiled_row_stride)
+                                 : min_row_pitch;
+    const size_t req_tiled = static_cast<size_t>(tiles_y - 1u) * row_pitch + min_row_pitch;
+    const size_t req_linear = static_cast<size_t>(height - 1u) * linear_row_stride + static_cast<size_t>(width) * bpp;
     if (tiled_size < req_tiled || linear_size < req_linear) {
         return VULKEND_FAULT_DATA_INVALID;
     }
 
-    const size_t tile_bytes = static_cast<size_t>(256u) * bpp;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     const bool use_avx2 = (bpp == 4u) && host_has_avx2();
 #endif
     for (uint32_t ty = 0; ty < tiles_y; ++ty) {
-        uint32_t y0 = ty * 16u;
-        uint32_t y_end = std::min(y0 + 16u, height);
+        const uint32_t y0 = ty * 16u;
+        const uint32_t y_end = std::min(y0 + 16u, height);
         const bool full_y = (y_end - y0) == 16u;
+        const uint8_t *tile_row_base = tiled_src + static_cast<size_t>(ty) * row_pitch;
         for (uint32_t tx = 0; tx < tiles_x; ++tx) {
-            uint32_t x0 = tx * 16u;
-            uint32_t x_end = std::min(x0 + 16u, width);
-            const uint8_t *tile_ptr = tiled_src + (static_cast<size_t>(ty) * tiles_x + tx) * tile_bytes;
+            const uint32_t x0 = tx * 16u;
+            const uint32_t x_end = std::min(x0 + 16u, width);
+            const uint8_t *tile_ptr = tile_row_base + static_cast<size_t>(tx) * tile_bytes;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
             if (use_avx2 && full_y && (x_end - x0) == 16u) {
                 uint8_t *dst_base = linear_dst + static_cast<size_t>(y0) * linear_row_stride +
@@ -555,34 +561,52 @@ vulkend_fault_kind_t vulkend_morton_detile(const uint8_t *tiled_src,
     return VULKEND_FAULT_NONE;
 }
 
-vulkend_fault_kind_t vulkend_morton_retile(const uint8_t *linear_src,
-                                           size_t linear_size,
-                                           uint8_t *tiled_dst,
+vulkend_fault_kind_t vulkend_morton_detile(const uint8_t *tiled_src,
                                            size_t tiled_size,
+                                           uint8_t *linear_dst,
+                                           size_t linear_size,
                                            uint32_t width,
                                            uint32_t height,
                                            uint32_t bpp,
                                            uint32_t linear_row_stride) {
+    return vulkend_morton_detile_strided(tiled_src, tiled_size, linear_dst, linear_size,
+                                         width, height, bpp, 0u, linear_row_stride);
+}
+
+vulkend_fault_kind_t vulkend_morton_retile_strided(const uint8_t *linear_src,
+                                                   size_t linear_size,
+                                                   uint8_t *tiled_dst,
+                                                   size_t tiled_size,
+                                                   uint32_t width,
+                                                   uint32_t height,
+                                                   uint32_t bpp,
+                                                   uint32_t linear_row_stride,
+                                                   uint32_t tiled_row_stride) {
     if (!linear_src || !tiled_dst || width == 0 || height == 0 || !valid_bpp(bpp)) {
         return VULKEND_FAULT_DATA_INVALID;
     }
     if (linear_row_stride < width * bpp) return VULKEND_FAULT_DATA_INVALID;
-    uint32_t tiles_x = (width + 15u) / 16u;
-    uint32_t tiles_y = (height + 15u) / 16u;
-    size_t req_tiled = static_cast<size_t>(tiles_x) * tiles_y * 256u * bpp;
-    size_t req_linear = static_cast<size_t>(height - 1u) * linear_row_stride + static_cast<size_t>(width) * bpp;
+    const uint32_t tiles_x = (width + 15u) / 16u;
+    const uint32_t tiles_y = (height + 15u) / 16u;
+    const size_t tile_bytes = static_cast<size_t>(256u) * bpp;
+    const size_t min_row_pitch = static_cast<size_t>(tiles_x) * tile_bytes;
+    const size_t row_pitch = (tiled_row_stride >= min_row_pitch)
+                                 ? static_cast<size_t>(tiled_row_stride)
+                                 : min_row_pitch;
+    const size_t req_tiled = static_cast<size_t>(tiles_y - 1u) * row_pitch + min_row_pitch;
+    const size_t req_linear = static_cast<size_t>(height - 1u) * linear_row_stride + static_cast<size_t>(width) * bpp;
     if (tiled_size < req_tiled || linear_size < req_linear) {
         return VULKEND_FAULT_DATA_INVALID;
     }
 
-    const size_t tile_bytes = static_cast<size_t>(256u) * bpp;
     for (uint32_t ty = 0; ty < tiles_y; ++ty) {
-        uint32_t y0 = ty * 16u;
-        uint32_t y_end = std::min(y0 + 16u, height);
+        const uint32_t y0 = ty * 16u;
+        const uint32_t y_end = std::min(y0 + 16u, height);
+        uint8_t *tile_row_base = tiled_dst + static_cast<size_t>(ty) * row_pitch;
         for (uint32_t tx = 0; tx < tiles_x; ++tx) {
-            uint32_t x0 = tx * 16u;
-            uint32_t x_end = std::min(x0 + 16u, width);
-            uint8_t *tile_ptr = tiled_dst + (static_cast<size_t>(ty) * tiles_x + tx) * tile_bytes;
+            const uint32_t x0 = tx * 16u;
+            const uint32_t x_end = std::min(x0 + 16u, width);
+            uint8_t *tile_ptr = tile_row_base + static_cast<size_t>(tx) * tile_bytes;
             switch (bpp) {
                 case 1u:  retile_tile_typed<uint8_t>(linear_src, tile_ptr, linear_row_stride, x0, x_end, y0, y_end); break;
                 case 2u:  retile_tile_typed<uint16_t>(linear_src, tile_ptr, linear_row_stride, x0, x_end, y0, y_end); break;
@@ -594,6 +618,58 @@ vulkend_fault_kind_t vulkend_morton_retile(const uint8_t *linear_src,
         }
     }
     return VULKEND_FAULT_NONE;
+}
+
+vulkend_fault_kind_t vulkend_morton_retile(const uint8_t *linear_src,
+                                           size_t linear_size,
+                                           uint8_t *tiled_dst,
+                                           size_t tiled_size,
+                                           uint32_t width,
+                                           uint32_t height,
+                                           uint32_t bpp,
+                                           uint32_t linear_row_stride) {
+    return vulkend_morton_retile_strided(linear_src, linear_size, tiled_dst, tiled_size,
+                                         width, height, bpp, linear_row_stride, 0u);
+}
+
+size_t vulkend_surface_guest_byte_size(const vulkend_surface_layout_t *layout) {
+    if (!layout || layout->width == 0u || layout->height == 0u || layout->bpp == 0u) return 0u;
+    if (layout->block_format == VULKEND_BLOCK_AFBC || layout->block_format == VULKEND_BLOCK_AFBC_TILED) {
+        vulkend_afbc_desc_t d = layout->afbc;
+        if (d.width == 0u) d.width = layout->width;
+        if (d.height == 0u) d.height = layout->height;
+        d.bpp = layout->bpp;
+        if (layout->block_format == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
+        size_t hdr = 0u, body = 0u, total = 0u;
+        if (vulkend_afbc_calc_layout(&d, &hdr, &body, &total) == VULKEND_FAULT_NONE) {
+            return total;
+        }
+        return 0u;
+    }
+    if (layout->block_format == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
+        const uint32_t tx = (layout->width + 15u) / 16u;
+        const uint32_t ty = (layout->height + 15u) / 16u;
+        const size_t min_pitch = static_cast<size_t>(tx) * 256u * layout->bpp;
+        const size_t row_pitch = (layout->guest_row_stride >= min_pitch)
+                                     ? static_cast<size_t>(layout->guest_row_stride)
+                                     : min_pitch;
+        return static_cast<size_t>(ty) * row_pitch;
+    }
+    if (layout->block_format == VULKEND_BLOCK_INTERLEAVED_64K) {
+        uint32_t tw = 0u, th = 0u;
+        if (!vulkend_interleaved_64k_tile_dims(layout->bpp, &tw, &th)) return 0u;
+        const uint32_t tx = (layout->width + tw - 1u) / tw;
+        const uint32_t ty = (layout->height + th - 1u) / th;
+        const size_t min_pitch = static_cast<size_t>(tx) * 65536u;
+        const size_t row_pitch = (layout->guest_row_stride >= min_pitch)
+                                     ? static_cast<size_t>(layout->guest_row_stride)
+                                     : min_pitch;
+        return static_cast<size_t>(ty) * row_pitch;
+    }
+    const size_t stride = layout->guest_row_stride
+                              ? static_cast<size_t>(layout->guest_row_stride)
+                              : (static_cast<size_t>(layout->width) * layout->bpp);
+    return static_cast<size_t>(layout->height) * stride;
 }
 
 bool vulkend_interleaved_64k_tile_dims(uint32_t bpp, uint32_t *out_w, uint32_t *out_h) {
@@ -903,13 +979,11 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
             }
 
             if (solid) {
-                uint8_t enc_px[8] = {};
+                /* Emit spec-compliant AFBC v1.2 solid-color superblock header:
+                 * hdr[0..3] = 0 (payload_off = 0), hdr[4..7] = 0 (zero subblock sizes),
+                 * hdr[8..15] = raw untransformed color value (YTR is not applied to solid color). */
                 const uint32_t copy_n = std::min<uint32_t>(desc->bpp, 8u);
-                std::memcpy(enc_px, first_px, copy_n);
-                if (desc->ytr) ytr_forward(enc_px, desc->bpp);
-                uint32_t solid_magic = 0xFFFFFFFFu;
-                std::memcpy(hdr + 0, &solid_magic, 4);
-                std::memcpy(hdr + 8, enc_px, 8);
+                std::memcpy(hdr + 8, first_px, copy_n);
                 continue;
             }
 

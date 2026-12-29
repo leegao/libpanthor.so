@@ -2530,6 +2530,19 @@ bool nterp_csf_gfx_exec_fragment(struct vulkend_mem *mem,
         ri.blk_fmt = (rtd[1] >> 8) & 0xFu;
         ri.wb_msaa = (rtd[1] >> 12) & 3u;
         ri.srgb = ((rtd[1] >> 14) & 1u) != 0;
+        for (const auto &d : draws) {
+            if (rt < 8u && d.blends[rt].srgb) {
+                if (!ri.srgb) {
+                    static uint32_t s_nterp_blend_srgb_logs = 0u;
+                    if (s_nterp_blend_srgb_logs < 8u) {
+                        ++s_nterp_blend_srgb_logs;
+                        std::fprintf(stderr, "[nterp_csf_gfx] BLEND_SRGB_PROMOTE_NTERP rt=%u rtd_srgb=0 blend_srgb=1\n", rt);
+                    }
+                    ri.srgb = true;
+                }
+                break;
+            }
+        }
         ri.swizzle = (rtd[1] >> 16) & 0xFFFu;
         ri.clean_write = ((rtd[1] >> 31) & 1u) != 0;
         ri.afbc_ytr = (rtd[2] & 1u) != 0;
@@ -3016,6 +3029,7 @@ static bool map_blk_fmt_to_vulkend(uint32_t blk_fmt, vulkend_block_format_t *out
     switch (blk_fmt) {
         case 1u:  *out = VULKEND_BLOCK_TILED_U_INTERLEAVED; return true;
         case 2u:  *out = VULKEND_BLOCK_LINEAR; return true;
+        case 8u:  *out = VULKEND_BLOCK_INTERLEAVED_64K; return true;
         case 12u: *out = VULKEND_BLOCK_AFBC; return true;
         case 13u: *out = VULKEND_BLOCK_AFBC_TILED; return true;
         default:  return false;
@@ -3398,6 +3412,19 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t wb_fmt = (rtd[1] >> 3) & 0x1Fu;
         uint32_t blk_fmt = (rtd[1] >> 8) & 0xFu;
         bool srgb = ((rtd[1] >> 14) & 1u) != 0;
+        for (const auto &d : draws) {
+            if (rt < 8u && d.blends[rt].srgb) {
+                if (!srgb) {
+                    static uint32_t s_vk_blend_srgb_logs = 0u;
+                    if (s_vk_blend_srgb_logs < 8u) {
+                        ++s_vk_blend_srgb_logs;
+                        std::fprintf(stderr, "[nterp_csf_gfx] BLEND_SRGB_PROMOTE_VULKEND rt=%u rtd_srgb=0 blend_srgb=1\n", rt);
+                    }
+                    srgb = true;
+                }
+                break;
+            }
+        }
         uint32_t swizzle = (rtd[1] >> 16) & 0xFFFu;
         bool clean_write = ((rtd[1] >> 31) & 1u) != 0;
         uint32_t wb_msaa = (rtd[1] >> 12) & 3u;
@@ -3755,6 +3782,16 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 sd->address_u = map_wrap((smp[0] >> 16) & 0xFu);
                 sd->address_v = map_wrap((smp[0] >> 12) & 0xFu);
                 sd->address_w = map_wrap((smp[0] >> 8) & 0xFu);
+                const bool smp_srgb_override = ((smp[0] >> 22) & 1u) != 0u;
+                if (smp_srgb_override && td->srgb) {
+                    static uint32_t s_gfx_srgb_ovr_logs = 0u;
+                    if (s_gfx_srgb_ovr_logs < 8u) {
+                        ++s_gfx_srgb_ovr_logs;
+                        std::fprintf(stderr, "[nterp_csf_gfx] SAMPLER_SRGB_OVERRIDE tex_fmt=%u -> linear\n",
+                                     static_cast<unsigned>(td->mali_format));
+                    }
+                    td->srgb = false;
+                }
                 sd->non_seamless_cube_map = ((smp[0] >> 23) & 1u) == 0u;
                 sd->mip_mode = (((smp[0] >> 30) & 3u) == 3u) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
                 sd->min_lod = static_cast<float>(smp[1] & 0x1FFFu) / 256.0f;

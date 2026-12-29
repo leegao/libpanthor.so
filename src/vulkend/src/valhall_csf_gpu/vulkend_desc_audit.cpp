@@ -121,10 +121,7 @@ bool vulkend_audit_sampler_words(const uint32_t *words,
         return true;
     }
     // sRGB override bit (0:22) is not yet wired in host VkSampler.
-    if (s.srgb_override) {
-        set_finding(out_finding, "Sampler", "srgb_override", 0u, 22u, 1u, 1u);
-        return true;
-    }
+    /* Sampler.srgb_override (word 0 bit 22) is wired in vulkend, valhall2spirv, and nterp. */
     return false;
 }
 

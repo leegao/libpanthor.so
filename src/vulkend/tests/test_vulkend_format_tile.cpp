@@ -465,10 +465,14 @@ static void test_afbc_bpp8_solid_and_zero_hdr() {
         std::vector<uint8_t> enc(total_b, 0);
         CHECK(vulkend_afbc_encode(&cfg, src.data(), 32u * 8u, enc.data(), enc.size()) == VULKEND_FAULT_NONE);
 
-        // Verify solid sentinel (0xFFFFFFFF) was emitted for bpp=8
-        uint32_t magic = 0;
-        std::memcpy(&magic, enc.data(), 4u);
-        CHECK(magic == 0xFFFFFFFFu);
+        // Verify spec-compliant AFBC v1.2 solid header (payload_off=0, hdr[4..7]=0, raw color in hdr[8..15])
+        uint32_t payload_off = 0xDEADBEEFu;
+        uint32_t sub_sizes = 0xDEADBEEFu;
+        std::memcpy(&payload_off, enc.data(), 4u);
+        std::memcpy(&sub_sizes, enc.data() + 4u, 4u);
+        CHECK(payload_off == 0u);
+        CHECK(sub_sizes == 0u);
+        CHECK(std::memcmp(enc.data() + 8u, px8, 8u) == 0);
 
         std::vector<uint8_t> dec(src.size(), 0);
         CHECK(vulkend_afbc_decode(&cfg, enc.data(), enc.size(), dec.data(), 32u * 8u) == VULKEND_FAULT_NONE);

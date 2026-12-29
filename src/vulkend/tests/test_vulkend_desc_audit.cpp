@@ -110,15 +110,14 @@ static void test_sampler_and_texture_audit() {
     samp[0] = 1u | (9u << 8) | (9u << 12) | (9u << 16);
     samp[4] = 0u;
 
-    // Reserved reduction_mode == 1 and unhandled srgb_override still trigger audit findings.
+    // Reserved reduction_mode == 1 still triggers an audit finding; srgb_override is wired.
     samp[0] |= (1u << 4);
     CHECK(vulkend_audit_sampler_words(samp, 8u, &f));
     CHECK(std::strcmp(f.field_name, "reduction_mode") == 0);
     samp[0] &= ~(3u << 4);
 
     samp[0] |= (1u << 22);
-    CHECK(vulkend_audit_sampler_words(samp, 8u, &f));
-    CHECK(std::strcmp(f.field_name, "srgb_override") == 0);
+    CHECK(!vulkend_audit_sampler_words(samp, 8u, &f));
 
     // Texture MSAA sample_count: 1x..16x (0..4) supported; >4 (32x+) rejected
     uint32_t tex[8] = {};
