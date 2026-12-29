@@ -24,6 +24,7 @@ struct VhGfxScanResult {
     uint32_t var_in_flat_mask = 0u;   // Subset of var_in_loc_mask with Flat interpolation
     bool uses_frag_coord = false;
     bool uses_front_facing = false;
+    bool uses_primitive_id = false;
     bool uses_frag_depth = false;
     bool uses_frag_stencil = false;
     bool uses_discard = false;
@@ -97,10 +98,17 @@ public:
     /** Computes Mali Valhall fragment `r59` preload: `((uint(gl_FragCoord.y) & 0xFFFF) << 16) | (uint(gl_FragCoord.x) & 0xFFFF)`. */
     SpvId emit_frag_pos_xy_u32();
 
+    /** Returns true if `gl_PrimitiveID` input built-in was declared for this fragment shader. */
+    bool has_primitive_id() const noexcept { return gl_primitive_id_in_.valid(); }
+
+    /** Loads Mali Valhall fragment `r57` preload: `uint(gl_PrimitiveID)`. */
+    SpvId emit_frag_primitive_id_u32();
+
     /** Returns true if `gl_FrontFacing` input built-in was declared for this fragment shader. */
     bool has_front_facing() const noexcept { return gl_front_facing_in_.valid(); }
 
-    /** Computes Mali Valhall fragment `r61` preload: `gl_FrontFacing ? 1u : 0u`. */
+    /** Computes Mali Valhall fragment `r58` (PrimitiveFlags) preload: `gl_FrontFacing ? 0u : 1u`
+     *  (per Valhall v9/v10/v11 hardware ABI: bit 0 == 0 means front-facing). */
     SpvId emit_frag_front_facing_u32();
 
     /** Sets whether `ST_CVT` is currently lowering the IDVS varying shader (`secondary_code`). */
@@ -191,6 +199,7 @@ private:
     // Fragment stage interface
     SpvId gl_frag_coord_in_{0u};
     SpvId gl_front_facing_in_{0u};
+    SpvId gl_primitive_id_in_{0u};
     SpvId gl_frag_depth_out_{0u};
     SpvId gl_frag_stencil_out_{0u};
     std::array<SpvId, kMaxLocations> var_in_vars_;

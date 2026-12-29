@@ -38,6 +38,7 @@ void scan_cfg_gfx(const VhCfg &cfg,
                   VhGfxScanResult &res) noexcept {
     uint64_t idvs_pos_regs = 0ULL;
     uint64_t idvs_vary_regs = 0ULL;
+    uint64_t written_regs = 0ULL;
     for (const auto &insn : cfg.insns) {
         if (insn.opcode >= kVhTotalSpecs) continue;
         const VhLowerRule &rule = kVhLowerRules[insn.opcode];
@@ -139,16 +140,18 @@ void scan_cfg_gfx(const VhCfg &cfg,
             }
             continue;
         }
-        if (insn.dst < 64u) {
-            idvs_pos_regs &= ~(1ULL << insn.dst);
-            idvs_vary_regs &= ~(1ULL << insn.dst);
-        }
         for (uint8_t si = 0u; si < insn.num_srcs && si < 4u; ++si) {
             if (insn.src[si] < 0x80u) {
                 const uint8_t reg = insn.src[si] & 0x3Fu;
+                if (reg == 57u && ((written_regs >> 57) & 1ULL) == 0ULL) res.uses_primitive_id = true;
+                if (reg == 58u && ((written_regs >> 58) & 1ULL) == 0ULL) res.uses_front_facing = true;
                 if (reg == 59u) res.uses_frag_coord = true;
-                if (reg == 61u) res.uses_front_facing = true;
             }
+        }
+        if (insn.dst < 64u) {
+            written_regs |= (1ULL << insn.dst);
+            idvs_pos_regs &= ~(1ULL << insn.dst);
+            idvs_vary_regs &= ~(1ULL << insn.dst);
         }
         if (rule.dispatch == VH_LDISP_CF && rule.op == VH_LOP_DISCARD) {
             res.uses_discard = true;
@@ -361,6 +364,16 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
             if (debug_symbols_) mod_.debug_name(gl_frag_coord_in_, "gl_FragCoord");
             out_interface.push_back(gl_frag_coord_in_);
         }
+        if (scan_.uses_primitive_id) {
+            mod_.require_capability(spv::Capability::Geometry);
+            const SpvTypeId t_ptr_in_i32 = mod_.type_pointer(spv::StorageClass::Input, t_i32);
+            gl_primitive_id_in_ = mod_.emit_global_variable(t_ptr_in_i32, spv::StorageClass::Input);
+            mod_.decorate_u32(gl_primitive_id_in_, spv::Decoration::BuiltIn,
+                              static_cast<uint32_t>(spv::BuiltIn::PrimitiveId));
+            mod_.decorate(gl_primitive_id_in_, spv::Decoration::Flat);
+            if (debug_symbols_) mod_.debug_name(gl_primitive_id_in_, "gl_PrimitiveID");
+            out_interface.push_back(gl_primitive_id_in_);
+        }
         if (scan_.uses_front_facing) {
             const SpvTypeId t_ptr_in_bool = mod_.type_pointer(spv::StorageClass::Input, mod_.type_bool());
             gl_front_facing_in_ = mod_.emit_global_variable(t_ptr_in_bool, spv::StorageClass::Input);
@@ -523,12 +536,21 @@ SpvId VhGfxLower::emit_frag_pos_xy_u32() {
     return mod_.emit_bitwise_or(t_u32, lx, ly_hi);
 }
 
+SpvId VhGfxLower::emit_frag_primitive_id_u32() {
+    if (!gl_primitive_id_in_.valid()) return mod_.const_u32(0u);
+    const SpvTypeId t_i32 = mod_.type_int(32u, true);
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvId pid = mod_.emit_load(t_i32, gl_primitive_id_in_);
+    return mod_.emit_bitcast(t_u32, pid);
+}
+
 SpvId VhGfxLower::emit_frag_front_facing_u32() {
-    if (!gl_front_facing_in_.valid()) return mod_.const_u32(1u);
+    /* Valhall v9/v10/v11 PrimitiveFlags (r58): bit 0 == 0 means front-facing, 1 means back-facing. */
+    if (!gl_front_facing_in_.valid()) return mod_.const_u32(0u);
     const SpvTypeId t_bool = mod_.type_bool();
     const SpvTypeId t_u32 = mod_.type_int(32u, false);
     const SpvId ff = mod_.emit_load(t_bool, gl_front_facing_in_);
-    return mod_.emit_select(t_u32, ff, mod_.const_u32(1u), mod_.const_u32(0u));
+    return mod_.emit_select(t_u32, ff, mod_.const_u32(0u), mod_.const_u32(1u));
 }
 
 void VhGfxLower::emit_vertex_builtin_preloads(SpvId &out_vertex_index_u32,

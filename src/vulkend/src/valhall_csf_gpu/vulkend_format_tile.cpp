@@ -762,6 +762,98 @@ vulkend_fault_kind_t vulkend_afbc_calc_layout(const vulkend_afbc_desc_t *desc,
     return VULKEND_FAULT_NONE;
 }
 
+vulkend_fault_kind_t vulkend_afbc_validate_headers(const vulkend_afbc_desc_t *desc,
+                                                   const uint8_t *hdr_buf,
+                                                   size_t hdr_size,
+                                                   size_t max_surface_bytes,
+                                                   size_t *out_required_bytes,
+                                                   vulkend_afbc_hdr_diag_t *out_diag) {
+    if (out_diag) std::memset(out_diag, 0, sizeof(*out_diag));
+    if (!desc || !hdr_buf) {
+        if (out_diag) out_diag->reason = 1u;
+        return VULKEND_FAULT_DATA_INVALID;
+    }
+    size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
+    auto st = vulkend_afbc_calc_layout(desc, &hdr_bytes, &body_off, &total_bytes);
+    if (st != VULKEND_FAULT_NONE || hdr_size < hdr_bytes) {
+        if (out_diag) {
+            out_diag->body_off = body_off;
+            out_diag->bound_bytes = max_surface_bytes;
+            out_diag->reason = 1u;
+        }
+        return VULKEND_FAULT_DATA_INVALID;
+    }
+    uint32_t sb_w = 0, sb_h = 0;
+    afbc_sb_dims(desc->sb_size, &sb_w, &sb_h);
+    const uint32_t sb_cols = (desc->width + sb_w - 1u) / sb_w;
+    const uint32_t sb_rows = (desc->height + sb_h - 1u) / sb_h;
+    const uint32_t num_subs = (sb_w / 4u) * (sb_h / 4u);
+
+    size_t max_end = body_off;
+    for (uint32_t sby = 0u; sby < sb_rows; ++sby) {
+        for (uint32_t sbx = 0u; sbx < sb_cols; ++sbx) {
+            const uint32_t hidx = afbc_header_index(sbx, sby, sb_cols, desc->tiled_headers);
+            const size_t hoff = static_cast<size_t>(hidx) * 16u;
+            if (hoff + 16u > hdr_size) {
+                if (out_diag) {
+                    out_diag->first_bad_sbx = sbx;
+                    out_diag->first_bad_sby = sby;
+                    out_diag->body_off = body_off;
+                    out_diag->bound_bytes = max_surface_bytes;
+                    out_diag->reason = 1u;
+                }
+                return VULKEND_FAULT_DATA_INVALID;
+            }
+            const uint8_t *hdr = hdr_buf + hoff;
+            uint32_t payload_off = 0u;
+            std::memcpy(&payload_off, hdr, 4u);
+            const bool hdr_4_7_zero = (hdr[4] == 0u && hdr[5] == 0u && hdr[6] == 0u && hdr[7] == 0u);
+            const bool is_solid_hdr =
+                (desc->bpp <= 8u && (payload_off == 0xFFFFFFFFu || (payload_off == 0u && hdr_4_7_zero))) ||
+                (desc->bpp <= 16u && payload_off == 0u && hdr_4_7_zero);
+            if (is_solid_hdr) continue;
+
+            if (payload_off < body_off) {
+                if (out_diag) {
+                    out_diag->first_bad_sbx = sbx;
+                    out_diag->first_bad_sby = sby;
+                    out_diag->first_bad_poff = payload_off;
+                    out_diag->body_off = body_off;
+                    out_diag->bound_bytes = max_surface_bytes;
+                    out_diag->reason = 2u;
+                }
+                return VULKEND_FAULT_DATA_INVALID;
+            }
+            uint32_t sb_bytes = 0u;
+            for (uint32_t s = 0u; s < num_subs; ++s) {
+                const uint32_t sz_code = afbc_get_subblock_size(hdr, s);
+                sb_bytes += (sz_code == 1u) ? (16u * desc->bpp) : sz_code;
+            }
+            const size_t end_off = static_cast<size_t>(payload_off) + static_cast<size_t>(sb_bytes);
+            if (end_off < static_cast<size_t>(payload_off) || end_off > max_surface_bytes) {
+                if (out_diag) {
+                    out_diag->first_bad_sbx = sbx;
+                    out_diag->first_bad_sby = sby;
+                    out_diag->first_bad_poff = payload_off;
+                    out_diag->first_bad_sb_bytes = sb_bytes;
+                    out_diag->body_off = body_off;
+                    out_diag->bound_bytes = max_surface_bytes;
+                    out_diag->reason = 3u;
+                }
+                return VULKEND_FAULT_DATA_INVALID;
+            }
+            if (end_off > max_end) max_end = end_off;
+        }
+    }
+    if (out_required_bytes) *out_required_bytes = max_end;
+    if (out_diag) {
+        out_diag->body_off = body_off;
+        out_diag->bound_bytes = max_surface_bytes;
+        out_diag->reason = 0u;
+    }
+    return VULKEND_FAULT_NONE;
+}
+
 vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
                                          const uint8_t *linear_src,
                                          uint32_t linear_row_stride,

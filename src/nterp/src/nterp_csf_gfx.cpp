@@ -1030,7 +1030,8 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
                                uint32_t vary_stride,
                                HostFb &fb,
                                uint64_t &occlusion_passed,
-                               const uint16_t *sample_cov = nullptr) noexcept {
+                               const uint16_t *sample_cov = nullptr,
+                               uint32_t prim_id = 0u) noexcept {
     if (quad.coverage_mask == 0u) return;
 
     uint8_t live_mask = quad.coverage_mask;
@@ -1170,9 +1171,12 @@ static void exec_fragment_quad(NterpVulkendAdapter &adapter,
     for (uint8_t l = 0; l < 4u; ++l) {
         uint32_t px = quad.quad_x + (l & 1u);
         uint32_t py = quad.quad_y + ((l >> 1) & 1u);
+        const uint32_t lane_cov = ((live_mask >> l) & 1u) ? 0x0000FFFFu : 0u;
+        warp.gpr[l][57] = prim_id;
+        warp.gpr[l][58] = front_facing ? 0u : 1u;
         warp.gpr[l][59] = ((py & 0xFFFFu) << 16) | (px & 0xFFFFu);
-        warp.gpr[l][60] = ((live_mask >> l) & 1u) ? 0x0000FFFFu : 0u;
-        warp.gpr[l][61] = (front_facing ? 1u : 0u) | ((fb.cur_sample_id & 0x1Fu) << 16);
+        warp.gpr[l][60] = lane_cov;
+        warp.gpr[l][61] = lane_cov | ((fb.cur_sample_id & 0x1Fu) << 16);
         warp.gpr[l][62] = static_cast<uint32_t>(fb.frame_argument & 0xFFFFFFFFULL);
         warp.gpr[l][63] = static_cast<uint32_t>(fb.frame_argument >> 32);
     }
@@ -1309,7 +1313,8 @@ static void rasterize_triangle_live(NterpVulkendAdapter &adapter,
                                     std::vector<uint8_t> *vary_buf,
                                     uint32_t vary_stride,
                                     HostFb &fb,
-                                    uint64_t &occlusion_passed) noexcept {
+                                    uint64_t &occlusion_passed,
+                                    uint32_t prim_id = 0u) noexcept {
     float area2 = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
     if (std::fabs(area2) < 1e-8f) return;
 
@@ -1430,7 +1435,7 @@ static void rasterize_triangle_live(NterpVulkendAdapter &adapter,
             if (quad.coverage_mask != 0u) {
                 exec_fragment_quad(adapter, frag_dctx, frag_shader, draw, quad, tri_vidx,
                                    is_front, vary_buf, vary_stride, fb, occlusion_passed,
-                                   use_msaa ? sample_cov : nullptr);
+                                   use_msaa ? sample_cov : nullptr, prim_id);
             }
         }
     }
@@ -1925,21 +1930,21 @@ static bool run_queued_draw(struct vulkend_mem *mem, uint32_t as_nr,
                 uint32_t tv[3] = {i0, i1, i2};
                 rasterize_triangle_live(adapter, frag_dctx, frag_shader, draw,
                                         verts[i0], verts[i1], verts[i2], tv,
-                                        vb_ptr, vb_stride, fb, occlusion_passed);
+                                        vb_ptr, vb_stride, fb, occlusion_passed, i);
             }
         } else if (draw_mode == 12u) { /* TriangleFan */
             for (uint32_t i = 1u; i + 1u < vcount; ++i) {
                 uint32_t tv[3] = {0u, i, i + 1u};
                 rasterize_triangle_live(adapter, frag_dctx, frag_shader, draw,
                                         verts[0], verts[i], verts[i + 1u], tv,
-                                        vb_ptr, vb_stride, fb, occlusion_passed);
+                                        vb_ptr, vb_stride, fb, occlusion_passed, i - 1u);
             }
         } else { /* Triangles (8) */
             for (uint32_t i = 0; i + 2u < vcount; i += 3u) {
                 uint32_t tv[3] = {i, i + 1u, i + 2u};
                 rasterize_triangle_live(adapter, frag_dctx, frag_shader, draw,
                                         verts[i], verts[i + 1u], verts[i + 2u], tv,
-                                        vb_ptr, vb_stride, fb, occlusion_passed);
+                                        vb_ptr, vb_stride, fb, occlusion_passed, i / 3u);
             }
         }
     }

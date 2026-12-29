@@ -6427,13 +6427,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 auto stage_fs_tex_plane = [&](uint64_t p_va, uint64_t p_surfaces_va, uint64_t p_bytes,
                                               uint32_t p_w, uint32_t p_h, uint32_t p_row_stride, uint32_t p_bpp,
                                               uint32_t p_arr, uint32_t p_levels, bool p_is_afbc,
-                                              uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr) {
+                                              uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr,
+                                              uint32_t p_afbc_plane_size, bool p_split_block) {
                     if (p_va == 0 || p_bytes == 0) return;
                     if (p_is_afbc) {
                         (void)stage_afbc_texture_plane_locked(pass->as_nr, p_va, p_surfaces_va, p_bytes,
                                                               p_w, p_h, p_row_stride, p_bpp,
                                                               p_arr, p_levels,
-                                                              p_sb_size, p_ytr, p_tiled_hdr, stats);
+                                                              p_sb_size, p_ytr, p_tiled_hdr, stats,
+                                                              p_afbc_plane_size, p_split_block);
                         return;
                     }
                     /* Stage sampled texture planes read-only by default to avoid copying multi-MB
@@ -6461,11 +6463,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 const uint32_t fs_afbc_layers = std::max(1u, td.array_size) * std::max(1u, td.depth);
                 stage_fs_tex_plane(td.plane_va, td.surfaces_va, td.surface_bytes, td.width, td.height,
                                    td.row_stride, td.bpp, fs_afbc_layers, td.mip_levels, td.is_afbc,
-                                   td.afbc_sb_size, td.afbc_ytr, td.afbc_tiled_hdr);
+                                   td.afbc_sb_size, td.afbc_ytr, td.afbc_tiled_hdr,
+                                   td.afbc_plane_size, td.afbc_split_block);
                 for (const auto &sm : td.extra_mips) {
                     stage_fs_tex_plane(sm.plane_va, sm.surfaces_va, sm.surface_bytes, sm.width, sm.height,
                                        sm.row_stride, td.bpp, fs_afbc_layers, td.mip_levels, sm.is_afbc,
-                                       sm.afbc_sb_size, sm.afbc_ytr, sm.afbc_tiled_hdr);
+                                       sm.afbc_sb_size, sm.afbc_ytr, sm.afbc_tiled_hdr,
+                                       sm.afbc_plane_size, sm.afbc_split_block);
                 }
             }
         }

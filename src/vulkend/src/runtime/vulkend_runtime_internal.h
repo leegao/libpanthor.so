@@ -1178,12 +1178,15 @@ public:
                                   uint32_t p_row_stride, uint32_t p_bpp,
                                   uint32_t p_arr, uint32_t p_levels,
                                   uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr,
-                                  vulkend_stats_t *stats) {
+                                  vulkend_stats_t *stats,
+                                  uint32_t p_afbc_plane_size = 0u,
+                                  bool p_split_block = false) {
         std::lock_guard<std::mutex> lk(exec_mu_);
         return stage_afbc_texture_plane_locked(as_nr, p_va, p_surfaces_va, p_bytes,
                                                p_w, p_h, p_row_stride, p_bpp,
                                                p_arr, p_levels, p_sb_size, p_ytr,
-                                               p_tiled_hdr, stats);
+                                               p_tiled_hdr, stats,
+                                               p_afbc_plane_size, p_split_block);
     }
     uint64_t afbc_decoded_cache_hits() const { return afbc_decoded_cache_hits_; }
     uint64_t afbc_decoded_cache_misses() const { return afbc_decoded_cache_misses_; }
@@ -1465,7 +1468,9 @@ private:
                                          uint32_t p_row_stride, uint32_t p_bpp,
                                          uint32_t p_arr, uint32_t p_levels,
                                          uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr,
-                                         vulkend_stats_t *stats);
+                                         vulkend_stats_t *stats,
+                                         uint32_t p_afbc_plane_size = 0u,
+                                         bool p_split_block = false);
     bool fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t *slots,
                               uint32_t *fault_fb_words, vulkend_stats_t *stats,
                               uint32_t *out_overflow);

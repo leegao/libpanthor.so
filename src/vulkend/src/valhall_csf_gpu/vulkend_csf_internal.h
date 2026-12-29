@@ -36,7 +36,9 @@ struct SrtTextureMip {
     bool is_afbc = false;
     uint8_t afbc_sb_size = 0;
     bool afbc_ytr = false;
+    bool afbc_split_block = false;
     bool afbc_tiled_hdr = false;
+    uint32_t afbc_plane_size = 0;
 };
 
 struct SrtTextureDesc {
@@ -58,7 +60,9 @@ struct SrtTextureDesc {
     bool is_afbc = false;
     uint8_t afbc_sb_size = 0;
     bool afbc_ytr = false;
+    bool afbc_split_block = false;
     bool afbc_tiled_hdr = false;
+    uint32_t afbc_plane_size = 0;
     uint32_t tex_dim = 2;
     uint32_t array_size = 1;
     uint32_t depth = 1;

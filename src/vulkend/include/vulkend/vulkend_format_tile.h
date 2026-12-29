@@ -132,11 +132,35 @@ typedef struct vulkend_afbc_desc {
     bool tiled_headers;                /* 8x8 tiled superblock header layout */
 } vulkend_afbc_desc_t;
 
+/** Diagnostic summary from pre-flight AFBC header validation. */
+typedef struct vulkend_afbc_hdr_diag {
+    uint32_t first_bad_sbx;
+    uint32_t first_bad_sby;
+    uint32_t first_bad_poff;
+    uint32_t first_bad_sb_bytes;
+    size_t body_off;
+    size_t bound_bytes;
+    uint32_t reason; /* 0=ok, 1=invalid_desc_or_hdr, 2=poff_below_body, 3=poff_exceeds_bound */
+} vulkend_afbc_hdr_diag_t;
+
 /** Computes header byte size and total buffer byte size for an uncompressed AFBC surface. */
 vulkend_fault_kind_t vulkend_afbc_calc_layout(const vulkend_afbc_desc_t *desc,
                                               size_t *out_header_bytes,
                                               size_t *out_body_offset,
                                               size_t *out_total_bytes);
+
+/**
+ * Validates all superblock headers in an AFBC header buffer against an authoritative
+ * surface size bound (e.g., Valhall AFBC Plane word 1 `Size` or mapped guest VA extent)
+ * before allocating or reading the body. Computes the exact minimum byte length
+ * (`out_required_bytes >= body_off`) needed to decode every referenced superblock payload.
+ */
+vulkend_fault_kind_t vulkend_afbc_validate_headers(const vulkend_afbc_desc_t *desc,
+                                                   const uint8_t *hdr_buf,
+                                                   size_t hdr_size,
+                                                   size_t max_surface_bytes,
+                                                   size_t *out_required_bytes,
+                                                   vulkend_afbc_hdr_diag_t *out_diag);
 
 /**
  * Encodes linear pixels into an AFBC v1.2+ buffer (solid-color superblocks when uniform,

@@ -606,6 +606,9 @@ bool VulkanRuntime::create_device() {
             enabled_feats.alphaToOne = VK_TRUE;
             has_alpha_to_one_ = true;
         }
+        if (avail_feats.geometryShader) {
+            enabled_feats.geometryShader = VK_TRUE;
+        }
     }
 
     bool ext_vertex_divisor = false;
@@ -7728,12 +7731,14 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     auto stage_compute_tex_plane = [&](uint64_t p_va, uint64_t p_surfaces_va, uint64_t p_bytes,
                                        uint32_t p_w, uint32_t p_h, uint32_t p_row_stride,
                                        uint32_t p_bpp, uint32_t p_arr, uint32_t p_levels,
-                                       bool p_is_afbc, uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr) -> bool {
+                                       bool p_is_afbc, uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr,
+                                       uint32_t p_afbc_plane_size, bool p_split_block) -> bool {
         if (p_va == 0 || p_bytes == 0) return true;
         if (p_is_afbc) {
             return stage_afbc_texture_plane_locked(job.as_nr, p_va, p_surfaces_va, p_bytes,
                                                    p_w, p_h, p_row_stride, p_bpp, p_arr, p_levels,
-                                                   p_sb_size, p_ytr, p_tiled_hdr, stats);
+                                                   p_sb_size, p_ytr, p_tiled_hdr, stats,
+                                                   p_afbc_plane_size, p_split_block);
         }
         if (!stage_bda_pages_rw(job.as_nr, p_va, static_cast<size_t>(p_bytes), &batch_.ssbos, stats)) {
             if (env_.exec_debug > 0)
@@ -7748,7 +7753,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             if (!stage_compute_tex_plane(td.plane_va, td.surfaces_va, td.surface_bytes,
                                          td.width, td.height, td.row_stride, td.bpp,
                                          td.array_size, td.mip_levels, td.is_afbc,
-                                         td.afbc_sb_size, td.afbc_ytr, td.afbc_tiled_hdr)) {
+                                         td.afbc_sb_size, td.afbc_ytr, td.afbc_tiled_hdr,
+                                         td.afbc_plane_size, td.afbc_split_block)) {
                 destroy_imported();
                 return false;
             }
@@ -7756,7 +7762,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                 if (!stage_compute_tex_plane(sm.plane_va, sm.surfaces_va, sm.surface_bytes,
                                              sm.width, sm.height, sm.row_stride, td.bpp,
                                              td.array_size, td.mip_levels, sm.is_afbc,
-                                             sm.afbc_sb_size, sm.afbc_ytr, sm.afbc_tiled_hdr)) {
+                                             sm.afbc_sb_size, sm.afbc_ytr, sm.afbc_tiled_hdr,
+                                             sm.afbc_plane_size, sm.afbc_split_block)) {
                     destroy_imported();
                     return false;
                 }
@@ -8422,7 +8429,9 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
                                                     uint32_t p_row_stride, uint32_t p_bpp,
                                                     uint32_t p_arr, uint32_t p_levels,
                                                     uint8_t p_sb_size, bool p_ytr, bool p_tiled_hdr,
-                                                    vulkend_stats_t *stats) {
+                                                    vulkend_stats_t *stats,
+                                                    uint32_t p_afbc_plane_size,
+                                                    bool p_split_block) {
     if (p_va == 0 || p_bytes == 0 || p_w == 0 || p_h == 0 || p_row_stride == 0) return true;
     const uint32_t afbc_layers = std::max(1u, p_arr);
     const uint32_t stride_levels = std::max(1u, p_levels);
@@ -8449,12 +8458,14 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
 
     for (uint32_t layer = 0u; layer < afbc_layers; ++layer) {
         uint64_t l_va = p_va;
+        uint32_t l_plane_size = p_afbc_plane_size;
         vulkend_afbc_desc_t ad{};
         ad.width = p_w;
         ad.height = p_h;
         ad.bpp = p_bpp;
         ad.sb_size = static_cast<vulkend_afbc_sb_size_t>(p_sb_size);
         ad.ytr = p_ytr;
+        ad.split_block = p_split_block;
         ad.tiled_headers = p_tiled_hdr;
         if (layer > 0u && p_surfaces_va != 0u) {
             uint32_t lp[8] = {};
@@ -8464,8 +8475,10 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
                 return false;
             }
             l_va = (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | lp[2];
+            l_plane_size = lp[1];
             ad.sb_size = static_cast<vulkend_afbc_sb_size_t>((lp[0] >> 8) & 7u);
             ad.ytr = ((lp[0] >> 16) & 1u) != 0;
+            ad.split_block = ((lp[0] >> 17) & 1u) != 0;
             ad.tiled_headers = ((lp[0] >> 19) & 1u) != 0;
         }
         size_t hdr_bytes = 0, body_off = 0, total_bytes = 0;
@@ -8481,29 +8494,77 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
             }
             return false;
         }
-        size_t read_bytes = total_bytes;
-        const size_t max_read_bytes = std::min<size_t>(64ULL << 20,
-                                                       total_bytes + (total_bytes / 2u) + 65536u);
-        const size_t sb_payload_bytes = 256u * static_cast<size_t>(p_bpp);
-        for (size_t hoff = 0; hoff + 4u <= hdr_bytes; hoff += 16u) {
-            uint32_t poff = 0;
-            std::memcpy(&poff, afbc_hdr.data() + hoff, 4u);
-            if (poff >= body_off && poff != 0xFFFFFFFFu) {
-                size_t end_off = static_cast<size_t>(poff) + sb_payload_bytes;
-                if (end_off > read_bytes && end_off <= max_read_bytes) {
-                    read_bytes = end_off;
+
+        /* Authoritative AFBC surface bound:
+         * 1) Valhall AFBC Plane descriptor word 1 (`Size`, per v10.xml / Mesa pan_texture.c) when non-zero.
+         * 2) Otherwise, the contiguous mapped guest VA extent starting at l_va (clamped to 64 MiB). */
+        constexpr size_t kMaxAfbcSurfaceBytes = 64ULL << 20;
+        size_t bound_bytes = 0u;
+        if (l_plane_size > 0u) {
+            bound_bytes = std::min<size_t>(static_cast<size_t>(l_plane_size), kMaxAfbcSurfaceBytes);
+        } else if (as_nr < gpu_pts_.size() && gpu_pts_[as_nr]) {
+            uint64_t cur = l_va;
+            while (bound_bytes < kMaxAfbcSurfaceBytes) {
+                uint64_t pa = 0u;
+                size_t run = 0u;
+                if (!gpu_pts_[as_nr]->lookup_contig_run(cur, l_va + kMaxAfbcSurfaceBytes,
+                                                        VULKEND_ACCESS_READ, &pa, &run) || run == 0u) {
+                    break;
+                }
+                bound_bytes += run;
+                cur += run;
+            }
+            if (bound_bytes > kMaxAfbcSurfaceBytes) bound_bytes = kMaxAfbcSurfaceBytes;
+        } else {
+            bound_bytes = kMaxAfbcSurfaceBytes;
+        }
+
+        uint8_t *dst_layer = static_cast<uint8_t *>(talloc.cpu_ptr) + static_cast<size_t>(layer) * layer_bytes;
+
+        /* Pre-flight structural validation of all superblock headers against `bound_bytes`
+         * before allocating or reading any body bytes. Rejects non-AFBC/uninitialized buffers
+         * in O(sb_count) without ever allocating or reading past the real surface bound, while
+         * supporting arbitrary valid sparse/padded AFBC layouts up to `bound_bytes`. */
+        size_t required_bytes = 0u;
+        vulkend_afbc_hdr_diag_t hdr_diag{};
+        if (vulkend_afbc_validate_headers(&ad, afbc_hdr.data(), hdr_bytes, bound_bytes,
+                                          &required_bytes, &hdr_diag) != VULKEND_FAULT_NONE) {
+            if (env_.exec_debug > 0) {
+                std::fprintf(stderr,
+                             "[vulkend] AFBC_TEX_HDR_INVALID va=0x%llx layer=%u %ux%u bpp=%u sb=%u ytr=%d tiled=%d "
+                             "reason=%u sb=(%u,%u) poff=0x%x sb_bytes=%u body=%zu bound=%zu plane_sz=%u\n",
+                             (unsigned long long)l_va, layer, p_w, p_h, p_bpp,
+                             (unsigned)ad.sb_size, ad.ytr ? 1 : 0, ad.tiled_headers ? 1 : 0,
+                             hdr_diag.reason, hdr_diag.first_bad_sbx, hdr_diag.first_bad_sby,
+                             hdr_diag.first_bad_poff, hdr_diag.first_bad_sb_bytes,
+                             hdr_diag.body_off, hdr_diag.bound_bytes, l_plane_size);
+            }
+            std::memset(dst_layer, 0, layer_bytes);
+            continue;
+        }
+
+        const size_t read_bytes = std::max(body_off, required_bytes);
+        std::vector<uint8_t> afbc_raw(read_bytes, 0u);
+        std::memcpy(afbc_raw.data(), afbc_hdr.data(), hdr_bytes);
+        size_t read_ok = body_off;
+        if (required_bytes > body_off) {
+            if (vulkend_mem_read(mem_, as_nr, l_va + body_off,
+                                 afbc_raw.data() + body_off, required_bytes - body_off,
+                                 VULKEND_ACCESS_READ).ok) {
+                read_ok = required_bytes;
+            } else {
+                for (size_t off = body_off; off < required_bytes; ) {
+                    const uint64_t cur_va = l_va + off;
+                    const size_t page_rem = 4096u - static_cast<size_t>(cur_va & 0xFFFULL);
+                    const size_t chunk = std::min<size_t>(page_rem, read_bytes - off);
+                    if (!vulkend_mem_read(mem_, as_nr, cur_va,
+                                          afbc_raw.data() + off, chunk, VULKEND_ACCESS_READ).ok) {
+                        break;
+                    }
+                    off += chunk;
+                    read_ok = off;
                 }
             }
-        }
-        std::vector<uint8_t> afbc_raw(read_bytes, 0u);
-        size_t read_ok = 0;
-        for (size_t off = 0; off < read_bytes; off += 4096u) {
-            size_t chunk = std::min<size_t>(4096u, read_bytes - off);
-            if (!vulkend_mem_read(mem_, as_nr, l_va + off,
-                                  afbc_raw.data() + off, chunk, VULKEND_ACCESS_READ).ok) {
-                break;
-            }
-            read_ok += chunk;
         }
         if (read_ok < body_off) {
             if (env_.exec_debug > 0) {
@@ -8513,7 +8574,6 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
             return false;
         }
 
-        uint8_t *dst_layer = static_cast<uint8_t *>(talloc.cpu_ptr) + static_cast<size_t>(layer) * layer_bytes;
         AfbcDecodedLayerKey key{};
         key.width = p_w;
         key.height = p_h;

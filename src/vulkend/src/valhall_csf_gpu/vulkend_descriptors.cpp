@@ -281,7 +281,9 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                     if (is_afbc) {
                         td.afbc_sb_size = static_cast<uint8_t>((plane[0] >> 8) & 7u);
                         td.afbc_ytr = ((plane[0] >> 16) & 1u) != 0;
+                        td.afbc_split_block = ((plane[0] >> 17) & 1u) != 0;
                         td.afbc_tiled_hdr = ((plane[0] >> 19) & 1u) != 0;
+                        td.afbc_plane_size = plane[1];
                     }
                     td.tex_dim = tex_dim;
                     td.depth = tdepth;
@@ -354,7 +356,9 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                             if (m_is_afbc) {
                                 sm.afbc_sb_size = static_cast<uint8_t>((mp[0] >> 8) & 7u);
                                 sm.afbc_ytr = ((mp[0] >> 16) & 1u) != 0;
+                                sm.afbc_split_block = ((mp[0] >> 17) & 1u) != 0;
                                 sm.afbc_tiled_hdr = ((mp[0] >> 19) & 1u) != 0;
+                                sm.afbc_plane_size = mp[1];
                             }
                             td.extra_mips.push_back(sm);
                         }

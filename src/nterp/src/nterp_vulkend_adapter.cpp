@@ -2151,9 +2151,12 @@ int NterpVulkendAdapter::execute_graphics_pass(struct vulkend_mem *mem,
                 for (uint8_t l = 0; l < 4u; ++l) {
                     uint32_t px = qx + (l & 1u);
                     uint32_t py = qy + ((l >> 1) & 1u);
+                    const uint32_t lane_cov = ((live >> l) & 1u) ? 0x0000FFFFu : 0u;
+                    warp.gpr[l][57] = 0u;
+                    warp.gpr[l][58] = 0u;
                     warp.gpr[l][59] = ((py & 0xFFFFu) << 16) | (px & 0xFFFFu);
-                    warp.gpr[l][60] = ((live >> l) & 1u) ? 0x0000FFFFu : 0u;
-                    warp.gpr[l][61] = 1u;
+                    warp.gpr[l][60] = lane_cov;
+                    warp.gpr[l][61] = lane_cov;
                 }
                 if (execute_graphics_warp(&fs_dctx, fs_shader, warp, &gfx_ctx) != 0) {
                     return -1;

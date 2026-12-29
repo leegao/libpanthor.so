@@ -1858,14 +1858,24 @@ bool emit_cfg_function_body(SpvModule &mod,
         }
         regs.set_builtin_preload(60u, mod.const_u32(0x0000FFFFu));
     } else if (opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend) {
-        /* Mali Valhall fragment entry preloads r59 with (y<<16)|x pixel coords and r60 with 16-bit coverage mask. */
+        /* Mali Valhall v9/v10/v11 fragment entry preloads (verified against Mesa kraid/bifrost):
+         *   r57: PrimitiveId (gl_PrimitiveID)
+         *   r58: PrimitiveFlags (bit 0 == 0 for front-facing, 1 for back-facing)
+         *   r59: PositionXY ((uint16(y) << 16) | uint16(x))
+         *   r60: CumulativeCoverage (16-bit coverage mask)
+         *   r61: RasterizerCoverage (bits [0:15]) | SampleCentroidId (bits [16:20])
+         *   r62..r63: FrameArg (64-bit FBD frame_argument) */
+        if (gfx_lower && gfx_lower->has_primitive_id()) {
+            regs.set_builtin_preload(57u, gfx_lower->emit_frag_primitive_id_u32());
+        }
+        if (gfx_lower && gfx_lower->has_front_facing()) {
+            regs.set_builtin_preload(58u, gfx_lower->emit_frag_front_facing_u32());
+        }
         if (gfx_lower && gfx_lower->has_frag_coord()) {
             regs.set_builtin_preload(59u, gfx_lower->emit_frag_pos_xy_u32());
         }
         regs.set_builtin_preload(60u, mod.const_u32(0x0000FFFFu));
-        if (gfx_lower && gfx_lower->has_front_facing()) {
-            regs.set_builtin_preload(61u, gfx_lower->emit_frag_front_facing_u32());
-        }
+        regs.set_builtin_preload(61u, mod.const_u32(0x0000FFFFu));
         /* Mali Valhall fragment entry preloads r62-r63 with FBD 64-bit frame_argument
          * (used by PanVK for gl_Layer / cubemap face & array slice index). */
         if (opts.fs_frame_arg_fau_offset_words != 0u && in_buf.valid()) {
