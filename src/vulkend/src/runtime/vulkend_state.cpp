@@ -3259,6 +3259,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                       "unmapped or non-ZS Mali depth/stencil format");
             return fail_early("unmapped_ds_format");
         }
+        /* Separate depth + stencil on Valhall (e.g. D32_SFLOAT + S8_UINT) arrives with
+         * mali_format=Z32 (no stencil bit). Promote the host attachment to D32_SFLOAT_S8_UINT
+         * so stencil tests and ops actually execute while depth aspect I/O remains 4-byte float32. */
+        if (ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT && !ds_fmt.is_stencil &&
+            (pass->ds.stencil_test_enable ||
+             pass->ds.stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+             pass->ds.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)) {
+            ds_fmt.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+            ds_fmt.is_stencil = true;
+        }
     }
 
     /* In VULKEND_MODE_LOCKSTEP_DIFF, snapshot initial guest RT surfaces before Vulkan executes. */
@@ -7760,7 +7770,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
             stencil_att.imageView = ds_image.view;
             stencil_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-            stencil_att.loadOp = (pass->ds.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+            stencil_att.loadOp = (pass->ds.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD && !ds_resident_preserved)
                                      ? VK_ATTACHMENT_LOAD_OP_CLEAR
                                      : pass->ds.stencil_load_op;
             stencil_att.storeOp = pass->ds.stencil_store_op;

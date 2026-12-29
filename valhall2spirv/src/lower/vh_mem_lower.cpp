@@ -1447,9 +1447,9 @@ void VhMemLower::emit_bda_translate_helper() {
         mod_.emit_return_value(mod_.emit_composite_construct(t_v4u32, vals));
         mod_.emit_function_end();
 
-        // Outlined %fn_tex_single_bda(tbl, idx, smp_tbl, smp_idx, x_bits, y_bits, z_bits, dim_flags, pc_bytes, lod_bits, texel_off) -> v4u32
-        const SpvTypeId ts_params[11] = {
-            t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_,
+        // Outlined %fn_tex_single_bda(tbl, idx, smp_tbl, smp_idx, x_bits, y_bits, z_bits, dim_flags, pc_bytes, lod_bits, texel_off, dref_bits) -> v4u32
+        const SpvTypeId ts_params[12] = {
+            t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_,
         };
         const SpvTypeId t_ts_fn = mod_.type_function(t_v4u32, ts_params);
         fn_tex_single_bda_ = mod_.emit_function(t_v4u32, spv::FunctionControlMask::DontInline, t_ts_fn.as_id());
@@ -1467,6 +1467,7 @@ void VhMemLower::emit_bda_translate_helper() {
         const SpvId p_ts_pc = mod_.emit_function_parameter(t_u32_);
         const SpvId p_lod_bits = mod_.emit_function_parameter(t_u32_);
         const SpvId p_texel_off = mod_.emit_function_parameter(t_u32_);
+        const SpvId p_dref_bits = mod_.emit_function_parameter(t_u32_);
         (void)mod_.emit_label();
 
         const SpvId c0 = mod_.const_u32(0u);
@@ -1494,6 +1495,9 @@ void VhMemLower::emit_bda_translate_helper() {
         const SpvId is_dim2 = mod_.emit_i_equal(t_bool_, dim_u32, mod_.const_u32(2u));
         const SpvId is_array = mod_.emit_i_not_equal(
             t_bool_, mod_.emit_bitwise_and(t_u32_, p_dflags, mod_.const_u32(4u)), c0);
+        const SpvId is_compare = mod_.emit_i_not_equal(
+            t_bool_, mod_.emit_bitwise_and(t_u32_, p_dflags, mod_.const_u32(8u)), c0);
+        const SpvId dref_f = mod_.emit_bitcast(t_f32, p_dref_bits);
 
         const SpvId lod_f = mod_.emit_bitcast(t_f32, p_lod_bits);
         const SpvId lod_plus_half[1] = {mod_.emit_f_add(t_f32, lod_f, mod_.const_f32(0.5f))};
@@ -1625,12 +1629,51 @@ void VhMemLower::emit_bda_translate_helper() {
         const SpvId wy = mod_.emit_select(t_f32, is_bot, p_ay, p_inv_ay);
         const SpvId w = mod_.emit_f_mul(t_f32, wx, wy);
         const auto tap_vals = call_sample_texel_bda(ts_ent, tx, ty, iz, p_ts_pc);
+        // Guard shadow compare behind if (is_compare): dim_flags bit 3 is a compile-time
+        // constant at every call site, so NIR deletes the entire block for non-shadow taps.
+        const SpvLabelId lbl_cmp_then = mod_.alloc_label_id();
+        const SpvLabelId lbl_cmp_else = mod_.alloc_label_id();
+        const SpvLabelId lbl_cmp_merge = mod_.alloc_label_id();
+        mod_.emit_selection_merge(lbl_cmp_merge.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(is_compare, lbl_cmp_then.as_id(), lbl_cmp_else.as_id());
+
+        mod_.emit_label_id(lbl_cmp_then);
+        // Mali Valhall MALI_SAMPLER compare_function evaluates (texel_depth <cmp> dref)
+        // (opposite operand order to SPIR-V OpImageSampleDref*'s Dref <cmp> Ds),
+        // encoded as bit 0 (<), bit 1 (==), bit 2 (>).
+        const SpvId tap_d_f = mod_.emit_bitcast(t_f32, tap_vals[0]);
+        const SpvId bit_lt = mod_.emit_select(
+            t_u32_, mod_.emit_f_ord_less_than(t_bool_, tap_d_f, dref_f), mod_.const_u32(1u), c0);
+        const SpvId bit_eq = mod_.emit_select(
+            t_u32_, mod_.emit_f_ord_equal(t_bool_, tap_d_f, dref_f), mod_.const_u32(2u), c0);
+        const SpvId bit_gt = mod_.emit_select(
+            t_u32_, mod_.emit_f_ord_greater_than(t_bool_, tap_d_f, dref_f), mod_.const_u32(4u), c0);
+        const SpvId cmp_bits = mod_.emit_bitwise_or(t_u32_, mod_.emit_bitwise_or(t_u32_, bit_lt, bit_eq), bit_gt);
+        const SpvId cmp_pass = mod_.emit_logical_or(
+            t_bool_,
+            mod_.emit_i_not_equal(t_bool_, mod_.emit_bitwise_and(t_u32_, cmp_bits, smp.compare_func), c0),
+            mod_.emit_i_equal(t_bool_, smp.compare_func, mod_.const_u32(7u)));
+        const SpvId cmp_res_u = mod_.emit_bitcast(t_u32_, mod_.emit_select(t_f32, cmp_pass, one_f, zero_f));
+        const SpvId one_f_u = mod_.emit_bitcast(t_u32_, one_f);
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const SpvId cmp_ch_u = (c < 3u) ? cmp_res_u : one_f_u;
+            const SpvId cur_acc = mod_.emit_load(t_f32, acc_var[c]);
+            const SpvId contrib = mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, cmp_ch_u), w);
+            mod_.emit_store(acc_var[c], mod_.emit_f_add(t_f32, cur_acc, contrib));
+            mod_.emit_store(raw_var[c], cmp_ch_u);
+        }
+        mod_.emit_branch(lbl_cmp_merge.as_id());
+
+        mod_.emit_label_id(lbl_cmp_else);
         for (uint32_t c = 0u; c < 4u; ++c) {
             const SpvId cur_acc = mod_.emit_load(t_f32, acc_var[c]);
             const SpvId contrib = mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, tap_vals[c]), w);
             mod_.emit_store(acc_var[c], mod_.emit_f_add(t_f32, cur_acc, contrib));
             mod_.emit_store(raw_var[c], tap_vals[c]);
         }
+        mod_.emit_branch(lbl_cmp_merge.as_id());
+
+        mod_.emit_label_id(lbl_cmp_merge);
         mod_.emit_branch(lbl_tap_cont.as_id());
 
         mod_.emit_label_id(lbl_tap_cont);
@@ -4625,6 +4668,7 @@ VhMemLower::SampDirEntry VhMemLower::emit_samp_dir_lookup(SpvId smp_tbl_u32, Spv
         out.normalized = mod_.const_bool(true);
         out.linear_filter = mod_.const_bool(false);
         out.srgb_override = mod_.const_bool(false);
+        out.compare_func = c0;
         return out;
     }
 
@@ -4667,6 +4711,9 @@ VhMemLower::SampDirEntry VhMemLower::emit_samp_dir_lookup(SpvId smp_tbl_u32, Spv
             t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(44ULL))),
             mod_.const_u32(1u)),
         c0);
+    const SpvId raw_cmp_func = mod_.emit_bitwise_and(
+        t_u32_, mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, phi_w0, mod_.const_u64(45ULL))),
+        mod_.const_u32(7u));
 
     const SpvId def_wrap = mod_.const_u32(9u);
     out.wrap_s = mod_.emit_select(t_u32_, found, raw_ws, def_wrap);
@@ -4675,6 +4722,7 @@ VhMemLower::SampDirEntry VhMemLower::emit_samp_dir_lookup(SpvId smp_tbl_u32, Spv
     out.normalized = mod_.emit_select(t_bool_, found, raw_norm, mod_.const_bool(true));
     out.linear_filter = mod_.emit_select(t_bool_, found, raw_lin, mod_.const_bool(false));
     out.srgb_override = mod_.emit_select(t_bool_, found, raw_srgb_ovr, mod_.const_bool(false));
+    out.compare_func = mod_.emit_select(t_u32_, found, raw_cmp_func, c0);
     return out;
 }
 
@@ -5218,9 +5266,14 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
         out_vals = {t01[gather_comp], t11[gather_comp], t10[gather_comp], t00[gather_comp]};
     } else {
         const SpvTypeId t_v4u32 = mod_.type_vector(t_u32_, 4u);
-        const uint32_t dim_flags = (dim & 3u) | (array_en ? 4u : 0u);
         const bool compare_en = !is_var_tex && (((insn.raw >> 12) & 1u) != 0u);
-        uint32_t sr_cur = static_cast<uint32_t>(sr_in) + ncoords + (array_en ? 1u : 0u) + (compare_en ? 1u : 0u);
+        const uint32_t dim_flags = (dim & 3u) | (array_en ? 4u : 0u) | (compare_en ? 8u : 0u);
+        uint32_t sr_cur = static_cast<uint32_t>(sr_in) + ncoords + (array_en ? 1u : 0u);
+        SpvId dref_bits = c0;
+        if (compare_en) {
+            if (sr_cur < 64u) dref_bits = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
+            ++sr_cur;
+        }
         SpvId texel_off_word = c0;
         if (texel_off) {
             if (sr_cur < 64u) texel_off_word = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
@@ -5243,9 +5296,9 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
                 lod_bits = raw_lod;
             }
         }
-        const SpvId args[11] = {
+        const SpvId args[12] = {
             tbl_u32, idx_u32, smp_tbl_u32, smp_idx_u32,
-            x_val, y_val, z_val, mod_.const_u32(dim_flags), pc_bytes, lod_bits, texel_off_word,
+            x_val, y_val, z_val, mod_.const_u32(dim_flags), pc_bytes, lod_bits, texel_off_word, dref_bits,
         };
         const SpvId v = mod_.emit_function_call(t_v4u32, fn_tex_single_bda_, args);
         for (uint32_t c = 0u; c < 4u; ++c) {
@@ -5253,9 +5306,9 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
             out_vals[c] = mod_.emit_composite_extract(t_u32_, v, ci);
         }
         if (is_dual && sec_wmask != 0u) {
-            const SpvId sec_args[11] = {
+            const SpvId sec_args[12] = {
                 sec_tbl_u32, sec_idx_u32, sec_smp_tbl_u32, sec_smp_idx_u32,
-                x_val, y_val, z_val, mod_.const_u32(dim_flags), pc_bytes, lod_bits, texel_off_word,
+                x_val, y_val, z_val, mod_.const_u32(dim_flags), pc_bytes, lod_bits, texel_off_word, dref_bits,
             };
             const SpvId sv = mod_.emit_function_call(t_v4u32, fn_tex_single_bda_, sec_args);
             for (uint32_t c = 0u; c < 4u; ++c) {

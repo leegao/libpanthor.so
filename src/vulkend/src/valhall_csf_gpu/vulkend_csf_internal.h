@@ -87,6 +87,7 @@ struct SrtSamplerDesc {
     bool min_nearest = true;
     bool mag_nearest = true;
     bool srgb_override = false;
+    uint32_t compare_func = 0u;
     uint32_t border_rgba[4] = {0u, 0u, 0u, 0x3F800000u};
 };
 

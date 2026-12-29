@@ -226,6 +226,7 @@ private:
         SpvId normalized{0u};
         SpvId linear_filter{0u};
         SpvId srgb_override{0u};
+        SpvId compare_func{0u};
     };
     TexDirEntry emit_tex_dir_entry(SpvId tbl_u32, SpvId idx_u32, uint32_t key_ns_bits = 0u, SpvId mip_s32 = SpvId{0u}, SpvId key_ns_id = SpvId{0u});
     TexDirLookup emit_tex_dir_lookup_body(SpvId tbl_u32, SpvId idx_u32, SpvId xy_u32, SpvId zw_u32, SpvId key_ns_id, SpvId is_attr_b, SpvId has_zw_b);

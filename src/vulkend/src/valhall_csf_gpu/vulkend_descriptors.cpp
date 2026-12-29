@@ -118,6 +118,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
             sd.normalized = ((buf_words[0] >> 25) & 1u) != 0u;
             sd.min_nearest = ((buf_words[0] >> 27) & 1u) != 0u;
             sd.mag_nearest = ((buf_words[0] >> 28) & 1u) != 0u;
+            sd.compare_func = (buf_words[1] >> 13) & 0x7u;
             sd.border_rgba[0] = buf_words[4];
             sd.border_rgba[1] = buf_words[5];
             sd.border_rgba[2] = buf_words[6];
@@ -891,8 +892,10 @@ void fill_samp_directory(vulkend_bda_hash_slot_t *samp_slots,
             const uint32_t srgb_ovr_bit = sd.srgb_override ? 1u : 0u;
             const uint32_t linear_bit = (!sd.min_nearest || !sd.mag_nearest) ? 1u : 0u;
             const uint32_t norm_bit = sd.normalized ? 1u : 0u;
+            const uint32_t cmp_func_bits = sd.compare_func & 0x7u;
             samp_slots[target_bucket].guest_vpn =
                 (1ULL << 63) |
+                (static_cast<uint64_t>(cmp_func_bits) << 45) |
                 (static_cast<uint64_t>(srgb_ovr_bit) << 44) |
                 (static_cast<uint64_t>(linear_bit) << 43) |
                 (static_cast<uint64_t>(norm_bit) << 42) |
