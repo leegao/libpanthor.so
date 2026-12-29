@@ -7385,7 +7385,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         }
     }
     if ((use_async && batch_.kick_count >= 64u) || arena_low) {
-        if (!flush_batch_locked(stats, true, true, nullptr, FlushReason::kArenaFull)) {
+        if (!flush_batch_locked(stats, /*flush_surfaces=*/!env_.lazy_d2h, /*wait_gpu=*/true, nullptr, FlushReason::kArenaFull)) {
             last_compute_reject_reason_ = "flush_arena_full";
             return false;
         }

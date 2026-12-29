@@ -3185,7 +3185,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             std::min<size_t>(32u * 1024u * 1024u, static_cast<size_t>(arena_.capacity) / 4u);
         if (static_cast<size_t>(arena_.capacity) <= static_cast<size_t>(arena_.head) ||
             static_cast<size_t>(arena_.capacity - arena_.head) < min_headroom) {
-            if (!flush_batch_locked(stats, true, true, nullptr, FlushReason::kArenaFull)) {
+            if (!flush_batch_locked(stats, /*flush_surfaces=*/!env_.lazy_d2h, /*wait_gpu=*/true, nullptr, FlushReason::kArenaFull)) {
                 return fail_early("exec_gfx_L2896");
             }
         }
@@ -3677,6 +3677,17 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
 
     const bool lazy_d2h_enabled = env_.lazy_d2h;
+    struct PendingBdaImgCopy {
+        ResidentSurfaceKey key{};
+        ArenaAllocation dst{};
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t bpp = 0;
+        bool is_depth = false;
+    };
+    std::unordered_map<uint64_t, ResidentSurfaceKey> bda_gpu_copy_map;
+    std::vector<PendingBdaImgCopy> pending_bda_img_copies;
+    std::vector<uint64_t> bda_gpu_copy_queued;
     /* Flush any open batch before non-batchable passes or when hitting batch kick cap.
      * Phase 6F: On capacity flush with lazy D2H, submit asynchronously into the N=3
      * FrameSlot ring (wait_gpu=false) to overlap CPU recording with GPU execution. */
@@ -3761,8 +3772,34 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         if (btd.plane_va != 0u &&
                             std::find(zero_copy_tex_vas.begin(), zero_copy_tex_vas.end(), btd.plane_va) ==
                                 zero_copy_tex_vas.end()) {
-                            collect_dirty_resident_overlapping_locked(
-                                pass->as_nr, btd.plane_va, static_cast<size_t>(btd.surface_bytes), &pre_flush_keys);
+                            bool handled_gpu_bda = false;
+                            if (can_batch_gfx && has_bda_ && btd.is_afbc &&
+                                btd.extra_mips.empty() && btd.array_size <= 1u && btd.depth <= 1u &&
+                                btd.row_stride == btd.width * btd.bpp) {
+                                bool self_att = (pass->ds.guest_va == btd.plane_va);
+                                for (uint32_t rti = 0u; rti < pass->rt_count && !self_att; ++rti) {
+                                    if (pass->rts[rti].guest_va == btd.plane_va) self_att = true;
+                                }
+                                if (!self_att) {
+                                    for (const auto &rkv : resident_surfaces_) {
+                                        const ResidentSurfaceEntry &re = rkv.second;
+                                        if (!re.dirty_on_gpu || re.key.as_nr != pass->as_nr ||
+                                            re.key.guest_va != btd.plane_va) continue;
+                                        if (re.key.width == btd.width && re.key.height == btd.height &&
+                                            re.bpp == btd.bpp && re.key.mip_levels <= 1u &&
+                                            re.key.array_layers <= 1u && re.key.depth <= 1u &&
+                                            re.key.samples == VK_SAMPLE_COUNT_1_BIT) {
+                                            bda_gpu_copy_map[btd.plane_va] = re.key;
+                                            handled_gpu_bda = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!handled_gpu_bda) {
+                                collect_dirty_resident_overlapping_locked(
+                                    pass->as_nr, btd.plane_va, static_cast<size_t>(btd.surface_bytes), &pre_flush_keys);
+                            }
                         }
                         for (const auto &sm : btd.extra_mips) {
                             if (sm.plane_va != 0u) {
@@ -6582,6 +6619,29 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                               uint32_t p_afbc_plane_size, bool p_split_block) {
                     if (p_va == 0 || p_bytes == 0) return;
                     if (p_is_afbc) {
+                        auto git = bda_gpu_copy_map.find(p_va);
+                        if (git != bda_gpu_copy_map.end() && p_arr <= 1u && p_levels <= 1u &&
+                            p_row_stride == p_w * p_bpp) {
+                            auto rit = resident_surfaces_.find(git->second);
+                            if (rit != resident_surfaces_.end() && rit->second.dirty_on_gpu) {
+                                if (std::find(bda_gpu_copy_queued.begin(), bda_gpu_copy_queued.end(), p_va) ==
+                                    bda_gpu_copy_queued.end()) {
+                                    const size_t tight_bytes = static_cast<size_t>(p_w) * p_h * p_bpp;
+                                    ArenaAllocation talloc{};
+                                    if (arena_alloc(tight_bytes, 64u, &talloc, stats) && talloc.bda != 0) {
+                                        const bool is_depth_e = (rit->second.key.aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+                                        pending_bda_img_copies.push_back(
+                                            PendingBdaImgCopy{rit->second.key, talloc, p_w, p_h, p_bpp, is_depth_e});
+                                        bda_gpu_copy_queued.push_back(p_va);
+                                        vulkend_mem_bda_register(mem_, pass->as_nr, p_va, tight_bytes,
+                                                                 talloc.bda, VULKEND_ACCESS_READ);
+                                        return;
+                                    }
+                                } else {
+                                    return;
+                                }
+                            }
+                        }
                         (void)stage_afbc_texture_plane_locked(pass->as_nr, p_va, p_surfaces_va, p_bytes,
                                                               p_w, p_h, p_row_stride, p_bpp,
                                                               p_arr, p_levels,
@@ -7098,7 +7158,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
 
-    if (batch_.has_pending_compute_writes) {
+    if (batch_.has_pending_compute_writes || !pending_bda_img_copies.empty()) {
         coalesce_into_open_rp = false;
     }
     const auto t_gfx_rec0 = prof_fine ? std::chrono::steady_clock::now()
@@ -7123,6 +7183,50 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 emit_full_barrier_locked(cmd);
                 batch_.has_pending_compute_writes = false;
             }
+        }
+        if (!pending_bda_img_copies.empty()) {
+            for (const auto &cp : pending_bda_img_copies) {
+                auto rit = resident_surfaces_.find(cp.key);
+                if (rit == resident_surfaces_.end()) continue;
+                ResidentSurfaceEntry &e = rit->second;
+                const VkImageAspectFlags barrier_aspect =
+                    e.key.aspect_mask ? e.key.aspect_mask : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
+                const VkImageAspectFlags copy_aspect =
+                    cp.is_depth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT)
+                                : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
+                if (cp.is_depth) {
+                    emit_image_barrier(vk_, cmd, e.image, barrier_aspect, 1, 1,
+                                       e.current_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                                       VK_ACCESS_TRANSFER_READ_BIT,
+                                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT);
+                } else {
+                    emit_image_barrier(vk_, cmd, e.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                       e.current_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                                           VK_ACCESS_TRANSFER_WRITE_BIT,
+                                       VK_ACCESS_TRANSFER_READ_BIT,
+                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT);
+                }
+                VkBufferImageCopy region{};
+                region.bufferOffset = cp.dst.offset;
+                region.imageSubresource = {copy_aspect, 0, 0, 1};
+                region.imageExtent = {cp.width, cp.height, 1};
+                vk_.cmd_copy_img_to_buf(cmd, e.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        cp.dst.buffer, 1, &region);
+                e.current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                e.last_stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                e.last_access_mask = VK_ACCESS_TRANSFER_READ_BIT;
+            }
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vk_.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                                     0, 1, &mb, 0, nullptr, 0, nullptr);
         }
     } else {
         vk_.reset_desc_pool(device_, desc_pool_, 0);
