@@ -55,7 +55,9 @@ def touch_tree(root: Path) -> None:
                     pass
 
 
-def extract_tar_xz(archive: Path, dest_dir: Path) -> None:
+def extract_tar_xz(
+    archive: Path, dest_dir: Path, touch_root: Optional[Path] = None
+) -> None:
     dest_dir.mkdir(parents=True, exist_ok=True)
     # Prefer system `tar -m -xJf` for speed and TTL-safe mtime preservation.
     cmd = ["tar", "-m", "-xJf", str(archive), "-C", str(dest_dir)]
@@ -63,7 +65,7 @@ def extract_tar_xz(archive: Path, dest_dir: Path) -> None:
     if res.returncode != 0:
         with tarfile.open(archive, mode="r:xz") as tf:
             tf.extractall(dest_dir)
-    touch_tree(dest_dir)
+    touch_tree(touch_root if touch_root is not None else dest_dir)
 
 
 def find_payload_root(staging: Path, marker_relpaths: Iterable[str]) -> Path:
@@ -391,6 +393,34 @@ def setup_kbase_upstream(
     return any_ok
 
 
+GFXR_ARCHIVES = (
+    "all_gfxr.tar.xz",
+    "core_gfxr.tar.xz",
+    "others_gfxr.tar.xz",
+)
+
+
+def setup_gfxr(
+    repo_root: Path, predownloaded: Path, prebuilts: Path, clean: bool
+) -> bool:
+    del prebuilts
+    archives = [predownloaded / name for name in GFXR_ARCHIVES if (predownloaded / name).is_file()]
+    if not archives:
+        print(
+            f"[skip] gfxr: none of {', '.join(GFXR_ARCHIVES)} found in {predownloaded}"
+        )
+        return False
+
+    dst = repo_root / "gfxr"
+    if clean and dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+    for archive in archives:
+        extract_tar_xz(archive, repo_root, touch_root=dst)
+        print(f"[ok]   gfxr -> {dst} (from {archive.name})")
+    return True
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
@@ -426,6 +456,11 @@ def main() -> int:
         help="Extract only a specific bundle or group (default: all).",
     )
     parser.add_argument(
+        "--gfxr",
+        action="store_true",
+        help="Extract predownloaded gfxr archives (all_gfxr.tar.xz, core_gfxr.tar.xz, others_gfxr.tar.xz) into <repo>/gfxr.",
+    )
+    parser.add_argument(
         "--clean",
         action="store_true",
         help="Remove existing destination directory before extracting.",
@@ -436,6 +471,15 @@ def main() -> int:
         help="Return non-zero if any requested archive is missing.",
     )
     args = parser.parse_args()
+
+    if args.gfxr:
+        ok = setup_gfxr(repo_root, args.predownloaded_dir, args.prebuilts_dir, args.clean)
+        if args.strict and not ok:
+            print("ERROR: missing archives for: gfxr", file=sys.stderr)
+            return 1
+        if not ok:
+            print("No archives extracted.", file=sys.stderr)
+        return 0
 
     dispatch = {
         "ddk_r54p3": setup_ddk_r54p3,
