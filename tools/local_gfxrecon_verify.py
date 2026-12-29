@@ -211,10 +211,10 @@ def parse_env_pairs(entries: list[str]) -> dict[str, str]:
     return out
 
 
-def detect_lvp_host_icd() -> Path:
-    default_path = Path("/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so")
-    if default_path.is_file():
-        return default_path
+def _find_icd_so(name: str) -> Path | None:
+    candidate = Path(f"/usr/lib/x86_64-linux-gnu/{name}")
+    if candidate.is_file():
+        return candidate
     try:
         res = subprocess.run(
             ["dpkg", "-L", "mesa-vulkan-drivers"],
@@ -223,18 +223,47 @@ def detect_lvp_host_icd() -> Path:
             check=True,
         )
         for line in res.stdout.splitlines():
-            if line.endswith("/libvulkan_lvp.so") and Path(line).is_file():
+            if line.endswith(f"/{name}") and Path(line).is_file():
                 return Path(line)
     except (subprocess.SubprocessError, OSError):
         pass
-    raise SystemExit("ERROR: libvulkan_lvp.so not found (install mesa-vulkan-drivers)")
+    return None
 
 
-def detect_lvp_icd_json() -> Path:
-    matches = sorted(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
-    if not matches:
-        raise SystemExit("ERROR: /usr/share/vulkan/icd.d/lvp_icd*.json not found")
-    return matches[0]
+def _find_icd_json(pattern: str) -> Path | None:
+    matches = sorted(Path("/usr/share/vulkan/icd.d").glob(pattern))
+    return matches[0] if matches else None
+
+
+def detect_host_icd(spec: str) -> tuple[str, Path, Path | None]:
+    """Resolve (label, host_icd_so, control_icd_json) for --host-icd.
+
+    Default 'auto' prefers radv (libvulkan_radeon.so) and falls back to lvp.
+    """
+    low = spec.strip().lower()
+    if low == "auto":
+        radv_so = _find_icd_so("libvulkan_radeon.so")
+        if radv_so is not None:
+            return "radv", radv_so, _find_icd_json("radeon_icd*.json")
+        lvp_so = _find_icd_so("libvulkan_lvp.so")
+        if lvp_so is not None:
+            return "lvp", lvp_so, _find_icd_json("lvp_icd*.json")
+        raise SystemExit("ERROR: neither libvulkan_radeon.so nor libvulkan_lvp.so found")
+    if low == "radv":
+        radv_so = _find_icd_so("libvulkan_radeon.so")
+        if radv_so is None:
+            raise SystemExit("ERROR: libvulkan_radeon.so not found (install mesa-vulkan-drivers)")
+        return "radv", radv_so, _find_icd_json("radeon_icd*.json")
+    if low == "lvp":
+        lvp_so = _find_icd_so("libvulkan_lvp.so")
+        if lvp_so is None:
+            raise SystemExit("ERROR: libvulkan_lvp.so not found (install mesa-vulkan-drivers)")
+        return "lvp", lvp_so, _find_icd_json("lvp_icd*.json")
+
+    custom = Path(spec).expanduser()
+    if not custom.is_file():
+        raise SystemExit(f"ERROR: --host-icd path not found: {custom}")
+    return custom.stem, custom, _find_icd_json("radeon_icd*.json") or _find_icd_json("lvp_icd*.json")
 
 
 def ensure_bcn_layer(offline: bool) -> None:
@@ -475,7 +504,8 @@ def run_lvp_control(
     sample_id: str,
     trace_path: Path,
     frames: str,
-    lvp_icd_json: Path,
+    control_icd_json: Path | None,
+    control_icd_label: str,
     ctrl_dir: Path,
     timeout_s: int,
     dry_run: bool,
@@ -488,10 +518,12 @@ def run_lvp_control(
     gfxrecon_dir = REPO_ROOT / "third_party/prebuilts/gfxreconstruct"
     env = os.environ.copy()
     ld_prev = env.get("LD_LIBRARY_PATH", "")
-    env["GALLIVM_PERF"] = "no_aos_sampling"
+    if control_icd_label == "lvp":
+        env["GALLIVM_PERF"] = "no_aos_sampling"
     env["LD_LIBRARY_PATH"] = f"{gfxrecon_dir / 'lib'}:{ld_prev}" if ld_prev else str(gfxrecon_dir / "lib")
     env["VK_LOADER_LAYERS_DISABLE"] = "~implicit~"
-    env["VK_ICD_FILENAMES"] = str(lvp_icd_json)
+    if control_icd_json is not None:
+        env["VK_ICD_FILENAMES"] = str(control_icd_json)
 
     cmd = [
         str(gfxrecon_dir / "bin/gfxrecon-replay"),
@@ -510,7 +542,7 @@ def run_lvp_control(
         f"{sample_id}_lvp_control",
         str(trace_path),
     ]
-    log(f"[control] {sample_id} (frames={frames})")
+    log(f"[control:{control_icd_label}] {sample_id} (frames={frames})")
     if dry_run:
         log(f"  DRY-RUN: {' '.join(shlex.quote(c) for c in cmd)}")
         return 0, 0.0
@@ -1030,6 +1062,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="local_gfxrecon_ci",
         help="Output directory for collected artifacts and archive (default: local_gfxrecon_ci).",
     )
+    p.add_argument(
+        "--host-icd",
+        default="auto",
+        help="Host Vulkan ICD for VULKEND_HOST_ICD and control replay: 'auto' (prefers radv, falls back to lvp), 'radv', 'lvp', or a path to a libvulkan_*.so.",
+    )
     p.add_argument("--samples-release-tag", default="gfxreconstruct-samples", help="GitHub release tag for fallback trace download.")
     p.add_argument("--offline", action="store_true", help="Never download missing traces or BCn layer.")
     p.add_argument("--skip-build", action="store_true", help="Skip cmake configure/build step.")
@@ -1073,15 +1110,16 @@ def main() -> int:
     trace_cache = out_dir / "_trace_cache"
     ctrl_cache = out_dir / "_control_cache"
 
+    host_icd_label, host_icd_so, control_icd_json = detect_host_icd(args.host_icd)
     log(f"Commit: {short_sha} — {commit_subject}")
+    log(f"Host ICD: {host_icd_label} ({host_icd_so})")
+    log(f"Control ICD: {control_icd_json or 'default loader'}")
     log(f"Modes: {', '.join(modes)}")
     log(f"Drivers: {', '.join(d['driver'] for d in drivers)}")
     log(f"Samples ({len(selected_samples)}): {', '.join(selected_samples)}")
     log(f"Output dir: {out_root}")
 
     if not args.dry_run:
-        lvp_host_icd = detect_lvp_host_icd()
-        lvp_icd_json = detect_lvp_icd_json()
         ensure_bcn_layer(args.offline)
         resolve_prebuilts(drivers, dry_run=False)
         if not args.skip_build:
@@ -1092,8 +1130,6 @@ def main() -> int:
         (out_root / "runs").mkdir(parents=True, exist_ok=True)
         ctrl_cache.mkdir(parents=True, exist_ok=True)
     else:
-        lvp_host_icd = Path("/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so")
-        lvp_icd_json = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
         if not args.skip_build:
             build_kernel_emus(build_dir, drivers, dry_run=True)
 
@@ -1126,7 +1162,8 @@ def main() -> int:
             sample_id=sample_id,
             trace_path=trace_paths[sample_id],
             frames=frames,
-            lvp_icd_json=lvp_icd_json,
+            control_icd_json=control_icd_json,
+            control_icd_label=host_icd_label,
             ctrl_dir=cdir,
             timeout_s=args.timeout,
             dry_run=args.dry_run,
@@ -1179,7 +1216,7 @@ def main() -> int:
                     exec_mode=mode,
                     trace_path=trace_paths[sample_id],
                     frames=frames,
-                    lvp_host_icd=lvp_host_icd,
+                    lvp_host_icd=host_icd_so,
                     build_dir=build_dir,
                     art_dir=art_dir,
                     ctrl_shots_dir=ctrl_shots_dir,
