@@ -5220,11 +5220,16 @@ bool nterp_csf_gfx_prepare_vulkend_clear_only(struct vulkend_mem *mem,
         const bool write_en = (rtd[1] & 1u) != 0;
         const uint32_t wb_fmt = (rtd[1] >> 3) & 0x1Fu;
         const uint32_t blk_fmt = (rtd[1] >> 8) & 0xFu;
+        const uint32_t wb_msaa = (rtd[1] >> 12) & 3u;
         const bool srgb = ((rtd[1] >> 14) & 1u) != 0;
         const uint32_t swizzle = (rtd[1] >> 16) & 0xFFFu;
         const bool clean_write = ((rtd[1] >> 31) & 1u) != 0;
         if (!write_en || blk_fmt == 0u || !clean_write) {
             continue;
+        }
+        const bool msaa_layered = (sample_count > 1u && wb_msaa == 3u);
+        if (msaa_layered && rtd[11] == 0u) {
+            return reject("msaa_rt", 1u, wb_msaa);
         }
         const bool is_raw = (int_fmt == 0u || int_fmt >= 32u || wb_fmt <= 7u);
         const uint16_t mali_fmt = map_wb_fmt_to_mali_format(int_fmt, wb_fmt);
@@ -5241,6 +5246,8 @@ bool nterp_csf_gfx_prepare_vulkend_clear_only(struct vulkend_mem *mem,
         const uint32_t bpp = color_format_bpp(wb_fmt, int_fmt);
         const uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
         crt.row_stride = raw_rstride ? raw_rstride : (width * bpp);
+        crt.msaa_layered = msaa_layered;
+        crt.surface_stride = rtd[11];
         if (vbf == VULKEND_BLOCK_AFBC || vbf == VULKEND_BLOCK_AFBC_TILED) {
             crt.afbc_desc.width = width;
             crt.afbc_desc.height = height;

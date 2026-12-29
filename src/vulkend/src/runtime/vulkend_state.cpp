@@ -5125,6 +5125,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                    src_st, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
             }
+            if (is_msaa && rt_images[i].image != VK_NULL_HANDLE) {
+                emit_image_barrier(vk_, clr_cmd, rt_images[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                   VK_IMAGE_LAYOUT_UNDEFINED, rt_att_layout, 0u,
+                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            }
         }
         if (pass->ds.enabled && ds_image.image != VK_NULL_HANDLE && !ds_preloaded) {
             VkImageAspectFlags ds_asp = 0u;
@@ -5157,6 +5164,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             color_atts[i].imageView = is_msaa ? msaa_rt_images[i].view : rt_images[i].view;
             color_atts[i].loadOp = pass->rts[i].load_op;
             color_atts[i].storeOp = pass->rts[i].store_op;
+            if (is_msaa && rt_images[i].view != VK_NULL_HANDLE) {
+                color_atts[i].resolveMode = (msaa_extract_fmt_kind(vk_rt_fmts[i]) != 0u)
+                                                ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+                                                : VK_RESOLVE_MODE_AVERAGE_BIT;
+                color_atts[i].resolveImageView = rt_images[i].view;
+                color_atts[i].resolveImageLayout = rt_att_layout;
+            }
             apply_rt_swizzle_to_clear_color(pass->rts[i], color_atts[i].clearValue.color.float32);
         }
         VkRenderingAttachmentInfo depth_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -5187,6 +5201,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 VkClearValue cv{};
                 apply_rt_swizzle_to_clear_color(pass->rts[i], cv.color.float32);
                 fb_clears.push_back(cv);
+            }
+            if (is_msaa) {
+                for (uint32_t i = 0; i < pass->rt_count; ++i) {
+                    fb_views.push_back(rt_images[i].view);
+                    VkClearValue rcv{};
+                    fb_clears.push_back(rcv);
+                }
             }
             if (pass->ds.enabled) {
                 fb_views.push_back(ds_image.view);
@@ -5373,22 +5394,48 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         vk_.free_cmd_bufs(device_, cmd_pool_, 1, &clr_cmd);
         for (uint32_t i = 0; i < pass->rt_count && wb_ok; ++i) {
             if (clr_rt_rb[i].buffer == VK_NULL_HANDLE) continue;
-            if (resident_rts[i]) unarm_surface_write_watch_locked(resident_rts[i]);
-            if (!write_linear_to_guest_surface(mem_, pass->as_nr, pass->rts[i].guest_va,
-                                               pass->rts[i].block_format, &pass->rts[i].afbc_desc,
-                                               pass->width, pass->height,
-                                               rt_fmts[i].bytes_per_block,
-                                               pass->rts[i].row_stride,
-                                               static_cast<const uint8_t *>(clr_rt_rb[i].cpu_ptr),
-                                               fault_cb, fault_user)) {
-                last_gfx_reject_reason_ = "clear_only_rt_writeback_failed";
-                wb_ok = false;
-            } else if (resident_rts[i]) {
-                resident_rts[i]->dirty_on_gpu = false;
-                resident_rts[i]->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                resident_rts[i]->last_guest_hash = 0;
-                resident_rts[i]->last_raw_guest_hash = 0;
-                update_flush_snapshot_locked();
+            const vulkend_color_rt_t &rt = pass->rts[i];
+            if (is_msaa && rt.msaa_layered) {
+                const uint32_t slices = (pass->sample_count > 1u) ? pass->sample_count : 1u;
+                if (env_.exec_debug >= 2) {
+                    std::fprintf(stderr,
+                                 "[vulkend] clear_only msaa_layered writeback fbd=0x%llx rt=%u samples=%u stride=%u base_va=0x%llx fmt=%u\n",
+                                 static_cast<unsigned long long>(pass->fbd_va), i, slices,
+                                 rt.surface_stride, static_cast<unsigned long long>(rt.guest_va),
+                                 rt.mali_format);
+                }
+                for (uint32_t gs = 0; gs < slices; ++gs) {
+                    const uint64_t slice_va = rt.guest_va + static_cast<uint64_t>(gs) * rt.surface_stride;
+                    if (!write_linear_to_guest_surface(mem_, pass->as_nr, slice_va,
+                                                       rt.block_format, &rt.afbc_desc,
+                                                       pass->width, pass->height,
+                                                       rt_fmts[i].bytes_per_block,
+                                                       rt.row_stride,
+                                                       static_cast<const uint8_t *>(clr_rt_rb[i].cpu_ptr),
+                                                       fault_cb, fault_user)) {
+                        last_gfx_reject_reason_ = "clear_only_msaa_rt_writeback_failed";
+                        wb_ok = false;
+                        break;
+                    }
+                }
+            } else {
+                if (resident_rts[i]) unarm_surface_write_watch_locked(resident_rts[i]);
+                if (!write_linear_to_guest_surface(mem_, pass->as_nr, rt.guest_va,
+                                                   rt.block_format, &rt.afbc_desc,
+                                                   pass->width, pass->height,
+                                                   rt_fmts[i].bytes_per_block,
+                                                   rt.row_stride,
+                                                   static_cast<const uint8_t *>(clr_rt_rb[i].cpu_ptr),
+                                                   fault_cb, fault_user)) {
+                    last_gfx_reject_reason_ = "clear_only_rt_writeback_failed";
+                    wb_ok = false;
+                } else if (resident_rts[i]) {
+                    resident_rts[i]->dirty_on_gpu = false;
+                    resident_rts[i]->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    resident_rts[i]->last_guest_hash = 0;
+                    resident_rts[i]->last_raw_guest_hash = 0;
+                    update_flush_snapshot_locked();
+                }
             }
         }
         if (wb_ok && clr_ds_rb.buffer != VK_NULL_HANDLE && clr_ds_bpp > 0u) {

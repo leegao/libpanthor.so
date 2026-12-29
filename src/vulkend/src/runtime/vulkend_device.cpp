@@ -38,7 +38,19 @@ uint32_t morton_interleave_16x16(uint32_t lx, uint32_t ly) {
     return idx;
 }
 
-uint32_t color_format_bpp(uint32_t color_fmt) {
+uint32_t color_format_bpp(uint32_t color_fmt, uint32_t internal_fmt = 0u) {
+    if (internal_fmt >= 16u && internal_fmt <= 20u) {
+        switch (color_fmt) {
+            case 16u: return 2u;  /* R16F */
+            case 17u: return 4u;  /* RG16F */
+            case 18u: return 6u;  /* RGB16F */
+            case 19u: return 8u;  /* RGBA16F */
+            case 20u: return 4u;  /* RG11F_B10F */
+            case 5u:  return 8u;  /* RAW64 -> RGBA16F */
+            case 7u:  return 16u; /* RAW128 -> RGBA32F */
+            default: break;
+        }
+    }
     switch (color_fmt) {
         case 0u: case 16u: return 1u;  /* RAW8, R8 */
         case 1u: case 17u: case 20u: case 21u: case 28u: case 29u: return 2u; /* RAW16, R8G8, R4G4B4A4, R5G6B5, R5G5B5A1, A1B5G5R5 */
@@ -54,12 +66,60 @@ uint32_t color_format_bpp(uint32_t color_fmt) {
 
 void pack_rt_clear_pixel(uint32_t internal_fmt, uint32_t wb_fmt, uint32_t swizzle,
                          const uint32_t clr[4], uint8_t out_px[16], uint32_t *out_bpp) {
-    uint32_t bpp = color_format_bpp(wb_fmt);
+    uint32_t bpp = color_format_bpp(wb_fmt, internal_fmt);
     *out_bpp = bpp;
     std::memset(out_px, 0, 16u);
     /* Raw internal formats (RAW8..RAW128 = 32..36 or Raw Value = 0) store bit-exact clear data in clr[0..3]. */
     if (internal_fmt == 0u || internal_fmt >= 32u || wb_fmt <= 7u) {
         std::memcpy(out_px, clr, bpp <= 16u ? bpp : 16u);
+        return;
+    }
+    /* Float internal format RG11F_B10F (20): clr[0] stores packed B10G11R11_UFLOAT_PACK32. */
+    if (internal_fmt == 20u && wb_fmt == 20u) {
+        uint32_t packed = clr[0];
+        if (swizzle != 0u && swizzle != 0x688u) {
+            /* Normalize all 3 channels to 11-bit ufloat (5e6m) before swizzling, then repack B as 10-bit (5e5m). */
+            const uint32_t ch11[4] = {
+                packed & 0x7FFu,
+                (packed >> 11) & 0x7FFu,
+                ((packed >> 22) & 0x3FFu) << 1,
+                0x3C0u, /* 1.0 in 11-bit ufloat */
+            };
+            uint32_t sw11[3] = {ch11[0], ch11[1], ch11[2]};
+            for (int i = 0; i < 3; ++i) {
+                const uint32_t s = (swizzle >> (i * 3)) & 7u;
+                if (s < 4u) sw11[i] = ch11[s];
+                else if (s == 4u) sw11[i] = 0u;
+                else if (s == 5u) sw11[i] = 0x3C0u;
+            }
+            packed = (sw11[0] & 0x7FFu) |
+                     ((sw11[1] & 0x7FFu) << 11) |
+                     (((sw11[2] >> 1) & 0x3FFu) << 22);
+        }
+        std::memcpy(out_px, &packed, 4u);
+        return;
+    }
+    /* Float internal formats R16F..RGBA16F (16..19): 4x packed f16 in clr[0..1]. */
+    if (internal_fmt >= 16u && internal_fmt <= 19u && wb_fmt >= 16u && wb_fmt <= 19u) {
+        const uint16_t ch16[4] = {
+            static_cast<uint16_t>(clr[0] & 0xFFFFu),
+            static_cast<uint16_t>((clr[0] >> 16) & 0xFFFFu),
+            static_cast<uint16_t>(clr[1] & 0xFFFFu),
+            static_cast<uint16_t>((clr[1] >> 16) & 0xFFFFu),
+        };
+        uint16_t sw16[4] = {ch16[0], ch16[1], ch16[2], ch16[3]};
+        if (swizzle != 0u) {
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t s = (swizzle >> (i * 3)) & 7u;
+                if (s < 4u) sw16[i] = ch16[s];
+                else if (s == 4u) sw16[i] = 0x0000u;
+                else if (s == 5u) sw16[i] = 0x3C00u; /* 1.0 in IEEE 754 fp16 */
+            }
+        }
+        const uint32_t lanes = bpp / 2u;
+        for (uint32_t i = 0; i < lanes && i < 4u; ++i) {
+            std::memcpy(out_px + i * 2u, &sw16[i], 2u);
+        }
         return;
     }
     /* Decode normalized RGBA8 channels from Internal Format (default R8G8B8A8 = 1). */
@@ -169,6 +229,8 @@ bool exec_csf_fragment_clear(struct vulkend_mem *mem, uint32_t as_nr, uint64_t f
     if (max_y >= height) max_y = height - 1u;
     if (min_x > max_x || min_y > max_y || width > 8192u || height > 8192u) return false;
 
+    uint32_t sample_count = 1u << (fbp[11] & 7u);
+    if (sample_count > 16u) sample_count = 1u;
     uint32_t rt_count = ((fbp[11] >> 19) & 0xFu) + 1u;
     if (rt_count > 8u) rt_count = 8u;
     bool has_zs_ext = ((fbp[12] >> 21) & 1u) != 0;
@@ -186,13 +248,18 @@ bool exec_csf_fragment_clear(struct vulkend_mem *mem, uint32_t as_nr, uint64_t f
         if (!write_en || !clean_write || (blk_fmt != 1u && blk_fmt != 2u)) {
             continue;
         }
-        uint64_t dst_va = (static_cast<uint64_t>(rtd[9]) << 32) | rtd[8];
+        uint64_t base_dst_va = (static_cast<uint64_t>(rtd[9]) << 32) | rtd[8];
         uint32_t row_stride = rtd[10];
-        if (dst_va == 0) continue;
+        if (base_dst_va == 0) continue;
 
         uint32_t int_fmt = (rtd[0] >> 26) & 0x3Fu;
         uint32_t wb_fmt = (rtd[1] >> 3) & 0x1Fu;
+        uint32_t wb_msaa = (rtd[1] >> 12) & 3u;
         uint32_t swizzle = (rtd[1] >> 16) & 0xFFFu;
+        uint32_t surface_stride = rtd[11];
+        uint32_t num_slices = (sample_count > 1u && wb_msaa == 3u && surface_stride != 0u)
+                                  ? sample_count
+                                  : 1u;
         uint32_t clr[4] = { rtd[12], rtd[13], rtd[14], rtd[15] };
         uint8_t px[16] = {};
         uint32_t bpp = 4u;
@@ -203,60 +270,61 @@ bool exec_csf_fragment_clear(struct vulkend_mem *mem, uint32_t as_nr, uint64_t f
             rtd_dbg = e ? std::atoi(e) : 0;
         }
         if (rtd_dbg >= 3) {
-            std::fprintf(stderr, "[rtd_clear] fbd=0x%llx rt=%u wh=(%u,%u) box=(%u..%u,%u..%u) int=%u wb=%u blk=%u swz=0x%x clr=(0x%x,0x%x) px=%02x%02x bpp=%u dst=0x%llx stride=%u\n",
+            std::fprintf(stderr, "[rtd_clear] fbd=0x%llx rt=%u wh=(%u,%u) box=(%u..%u,%u..%u) int=%u wb=%u blk=%u swz=0x%x clr=(0x%x,0x%x) px=%02x%02x bpp=%u dst=0x%llx stride=%u slices=%u sstride=%u\n",
                          (unsigned long long)base_va, rt, width, height, min_x, max_x, min_y, max_y,
                          int_fmt, wb_fmt, blk_fmt, swizzle, clr[0], clr[1], px[0], px[1], bpp,
-                         (unsigned long long)dst_va, row_stride);
+                         (unsigned long long)base_dst_va, row_stride, num_slices, surface_stride);
         }
         if (row_stride == 0) row_stride = width * bpp;
 
-        if (blk_fmt == 2u) { /* Linear */
-            uint32_t span = max_x - min_x + 1u;
-            uint8_t row_buf[1024];
-            for (uint32_t y = min_y; y <= max_y; ++y) {
-                uint32_t x = min_x;
-                while (x <= max_x) {
-                    uint32_t chunk_px = std::min<uint32_t>(max_x - x + 1u, static_cast<uint32_t>(sizeof(row_buf)) / bpp);
-                    for (uint32_t i = 0; i < chunk_px; ++i) {
-                        std::memcpy(row_buf + i * bpp, px, bpp);
+        for (uint32_t slice = 0; slice < num_slices; ++slice) {
+            uint64_t dst_va = base_dst_va + static_cast<uint64_t>(slice) * surface_stride;
+            if (blk_fmt == 2u) { /* Linear */
+                uint8_t row_buf[1024];
+                for (uint32_t y = min_y; y <= max_y; ++y) {
+                    uint32_t x = min_x;
+                    while (x <= max_x) {
+                        uint32_t chunk_px = std::min<uint32_t>(max_x - x + 1u, static_cast<uint32_t>(sizeof(row_buf)) / bpp);
+                        for (uint32_t i = 0; i < chunk_px; ++i) {
+                            std::memcpy(row_buf + i * bpp, px, bpp);
+                        }
+                        uint64_t va = dst_va + static_cast<uint64_t>(y) * row_stride + static_cast<uint64_t>(x) * bpp;
+                        vulkend_mem_write(mem, as_nr, va, row_buf, chunk_px * bpp);
+                        x += chunk_px;
                     }
-                    uint64_t va = dst_va + static_cast<uint64_t>(y) * row_stride + static_cast<uint64_t>(x) * bpp;
-                    vulkend_mem_write(mem, as_nr, va, row_buf, chunk_px * bpp);
-                    x += chunk_px;
                 }
-            }
-            (void)span;
-            any_written = true;
-        } else if (blk_fmt == 1u) { /* 16x16 Tiled U-Interleaved */
-            uint32_t tile_bytes = 256u * bpp;
-            uint8_t tile_buf[256u * 16u];
-            for (uint32_t i = 0; i < 256u; ++i) {
-                std::memcpy(tile_buf + i * bpp, px, bpp);
-            }
-            uint32_t tx0 = min_x >> 4, tx1 = max_x >> 4;
-            uint32_t ty0 = min_y >> 4, ty1 = max_y >> 4;
-            for (uint32_t ty = ty0; ty <= ty1; ++ty) {
-                for (uint32_t tx = tx0; tx <= tx1; ++tx) {
-                    uint64_t tile_va = dst_va + static_cast<uint64_t>(ty) * row_stride +
-                                       static_cast<uint64_t>(tx) * tile_bytes;
-                    uint32_t x0 = tx << 4, y0 = ty << 4;
-                    if (x0 >= min_x && (x0 + 15u) <= max_x && y0 >= min_y && (y0 + 15u) <= max_y) {
-                        vulkend_mem_write(mem, as_nr, tile_va, tile_buf, tile_bytes);
-                    } else {
-                        uint32_t ly0 = (y0 < min_y) ? (min_y - y0) : 0u;
-                        uint32_t ly1 = (y0 + 15u > max_y) ? (max_y - y0) : 15u;
-                        uint32_t lx0 = (x0 < min_x) ? (min_x - x0) : 0u;
-                        uint32_t lx1 = (x0 + 15u > max_x) ? (max_x - x0) : 15u;
-                        for (uint32_t ly = ly0; ly <= ly1; ++ly) {
-                            for (uint32_t lx = lx0; lx <= lx1; ++lx) {
-                                uint64_t va = tile_va + static_cast<uint64_t>(morton_interleave_16x16(lx, ly)) * bpp;
-                                vulkend_mem_write(mem, as_nr, va, px, bpp);
+                any_written = true;
+            } else if (blk_fmt == 1u) { /* 16x16 Tiled U-Interleaved */
+                uint32_t tile_bytes = 256u * bpp;
+                uint8_t tile_buf[256u * 16u];
+                for (uint32_t i = 0; i < 256u; ++i) {
+                    std::memcpy(tile_buf + i * bpp, px, bpp);
+                }
+                uint32_t tx0 = min_x >> 4, tx1 = max_x >> 4;
+                uint32_t ty0 = min_y >> 4, ty1 = max_y >> 4;
+                for (uint32_t ty = ty0; ty <= ty1; ++ty) {
+                    for (uint32_t tx = tx0; tx <= tx1; ++tx) {
+                        uint64_t tile_va = dst_va + static_cast<uint64_t>(ty) * row_stride +
+                                           static_cast<uint64_t>(tx) * tile_bytes;
+                        uint32_t x0 = tx << 4, y0 = ty << 4;
+                        if (x0 >= min_x && (x0 + 15u) <= max_x && y0 >= min_y && (y0 + 15u) <= max_y) {
+                            vulkend_mem_write(mem, as_nr, tile_va, tile_buf, tile_bytes);
+                        } else {
+                            uint32_t ly0 = (y0 < min_y) ? (min_y - y0) : 0u;
+                            uint32_t ly1 = (y0 + 15u > max_y) ? (max_y - y0) : 15u;
+                            uint32_t lx0 = (x0 < min_x) ? (min_x - x0) : 0u;
+                            uint32_t lx1 = (x0 + 15u > max_x) ? (max_x - x0) : 15u;
+                            for (uint32_t ly = ly0; ly <= ly1; ++ly) {
+                                for (uint32_t lx = lx0; lx <= lx1; ++lx) {
+                                    uint64_t va = tile_va + static_cast<uint64_t>(morton_interleave_16x16(lx, ly)) * bpp;
+                                    vulkend_mem_write(mem, as_nr, va, px, bpp);
+                                }
                             }
                         }
                     }
                 }
+                any_written = true;
             }
-            any_written = true;
         }
     }
     return any_written;
@@ -265,6 +333,15 @@ bool exec_csf_fragment_clear(struct vulkend_mem *mem, uint32_t as_nr, uint64_t f
 } // namespace
 
 extern "C" {
+
+uint32_t vulkend_color_format_bpp(uint32_t color_fmt, uint32_t internal_fmt) {
+    return color_format_bpp(color_fmt, internal_fmt);
+}
+
+void vulkend_pack_rt_clear_pixel(uint32_t internal_fmt, uint32_t wb_fmt, uint32_t swizzle,
+                                 const uint32_t clr[4], uint8_t out_px[16], uint32_t *out_bpp) {
+    pack_rt_clear_pixel(internal_fmt, wb_fmt, swizzle, clr, out_px, out_bpp);
+}
 
 uint64_t vulkend_trace_now_us(const struct vulkend_device *dev) {
     if (!dev) return 0ULL;

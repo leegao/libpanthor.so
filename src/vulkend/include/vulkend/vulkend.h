@@ -398,6 +398,20 @@ void vulkend_record_external_trace_slice(struct vulkend_device *dev,
 /** Computes 64-bit FNV-1a hash of a Valhall shader binary. */
 uint64_t vulkend_hash_code(const void *data, size_t len);
 
+/**
+ * Returns bytes-per-pixel for a Valhall RT writeback color_fmt paired with internal_fmt.
+ * Float internal formats (16..20: R16F..RGBA16F, RG11F_B10F) disambiguate color_fmt=16..20
+ * from normalized 8-bit/16-bit formats (e.g. color_fmt=20 is 4 Bpp RG11F_B10F vs 2 Bpp R4G4B4A4).
+ */
+uint32_t vulkend_color_format_bpp(uint32_t color_fmt, uint32_t internal_fmt);
+
+/**
+ * Packs a Valhall RTD clear color (clr[0..3]) into guest memory pixel bytes (out_px)
+ * according to internal_fmt, writeback wb_fmt, and 12-bit component swizzle.
+ */
+void vulkend_pack_rt_clear_pixel(uint32_t internal_fmt, uint32_t wb_fmt, uint32_t swizzle,
+                                 const uint32_t clr[4], uint8_t out_px[16], uint32_t *out_bpp);
+
 #ifdef __cplusplus
 }
 #endif
