@@ -54,7 +54,12 @@ struct VhMemScanResult {
     bool uses_atomics_i64 = false;
     bool uses_subword_bda_store = false;
     bool uses_bda_tex = false;
+    bool uses_tex_dir_lookup = false;
+    bool uses_ld_tex_unpack = false;
+    bool uses_st_cvt = false;
     uint32_t used_ssbo_mask = 0u;
+    uint32_t insn_count = 0u;
+    uint32_t bda_op_count = 0u;
 };
 
 /**
@@ -221,7 +226,9 @@ private:
         SpvId normalized{0u};
         SpvId linear_filter{0u};
     };
-    TexDirEntry emit_tex_dir_entry(SpvId tbl_u32, SpvId idx_u32, uint32_t key_ns_bits = 0u, SpvId mip_s32 = SpvId{0u});
+    TexDirEntry emit_tex_dir_entry(SpvId tbl_u32, SpvId idx_u32, uint32_t key_ns_bits = 0u, SpvId mip_s32 = SpvId{0u}, SpvId key_ns_id = SpvId{0u});
+    TexDirLookup emit_tex_dir_lookup_body(SpvId tbl_u32, SpvId idx_u32, SpvId xy_u32, SpvId zw_u32, SpvId key_ns_id, SpvId is_attr_b, SpvId has_zw_b);
+    std::array<SpvId, 4> emit_unpack_ld_tex_bda_body(const SpvId words[4], SpvId flags, SpvId bpp, SpvId fill_attr_w_b);
     SampDirEntry emit_samp_dir_lookup(SpvId smp_tbl_u32, SpvId smp_idx_u32);
     SpvId emit_wrap_coord_s32(SpvId coord_s32, SpvId dim_u32, SpvId wrap_mode_u32);
     SpvId emit_tex_addr_from_entry(const TexDirEntry &ent, SpvId x_u32, SpvId y_u32, SpvId z_u32);
@@ -234,6 +241,8 @@ private:
     TexDirLookup emit_tex_dir_lookup(SpvId tbl_u32, SpvId idx_u32, SpvId xy_u32, SpvId zw_u32 = SpvId{0u}, bool is_attr = false, bool is_tex_single = false, SpvId u_bits = SpvId{0u}, SpvId v_bits = SpvId{0u}, bool z_is_direct = false, bool z_is_norm_f32 = false, bool z_is_array_f32 = false);
     bool lower_lea_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm, bool is_attr = false);
     bool lower_ld_tex_bda(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm, uint32_t pc_index, bool is_attr = false);
+    void emit_st_cvt_bda_body(SpvId lane_va, SpvId cvt, const SpvId words_in[4],
+                              SpvId def_bpp_u32, SpvId pc_bytes_u32);
     bool lower_st_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index);
     bool lower_ld_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index);
     struct MaliCvtInfo {
@@ -244,6 +253,7 @@ private:
         SpvId is_const{0u};
         SpvId is_srgb{0u};
     };
+    MaliCvtInfo emit_decode_mali_cvt(SpvId cvt_u32, SpvId def_bpp_u32);
     MaliCvtInfo emit_decode_mali_cvt(SpvId cvt_u32, uint32_t def_bpp);
     SpvId emit_mali_rgb_order_to_swz12(SpvId order_u32);
     SpvId emit_srgb_to_linear_u32(SpvId bits_u32);
@@ -335,6 +345,10 @@ private:
     SpvId fn_srt_dir_ea_{0u};
     SpvId fn_sample_texel_bda_{0u};
     SpvId fn_tex_single_bda_{0u};
+    SpvTypeId t_tex_dir_lookup_ret_{0u};
+    SpvId fn_tex_dir_lookup_{0u};
+    SpvId fn_unpack_ld_tex_bda_{0u};
+    SpvId fn_st_cvt_bda_{0u};
 
     // Intra-block static address provenance (keyed by low register index of 64-bit pair)
     std::array<VhStaticAddrOrigin, 64> addr_origin_{};
