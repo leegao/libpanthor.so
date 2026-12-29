@@ -3692,7 +3692,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     probe.mip_levels = 1u;
                     probe.array_layers = 1u;
                     probe.view_type = VK_IMAGE_VIEW_TYPE_2D;
-                    probe.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    probe.aspect_mask = tfmt.is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
                     probe.vk_format = tfmt.vk_format;
                     probe.block_format = (td.block_format == 0) ? static_cast<uint32_t>(VULKEND_BLOCK_LINEAR)
                                                                 : static_cast<uint32_t>(td.block_format);
@@ -3843,6 +3843,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             uint32_t layers = td.array_layers ? td.array_layers : 1u;
             VkImageViewType vt = td.view_type ? td.view_type : VK_IMAGE_VIEW_TYPE_2D;
 
+            const bool is_depth_tex =
+                tfmt.is_depth && !tfmt.is_stencil &&
+                (tfmt.vk_format == VK_FORMAT_D16_UNORM || tfmt.vk_format == VK_FORMAT_D32_SFLOAT);
+            const VkImageAspectFlags tex_aspect =
+                is_depth_tex ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
             const bool sw_decode_etc2 =
                 tfmt.is_compressed && !has_etc2_ &&
                 (tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK ||
@@ -3900,7 +3905,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 tkey.mip_levels = mips;
                 tkey.array_layers = layers;
                 tkey.view_type = vt;
-                tkey.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+                tkey.aspect_mask = tex_aspect;
                 tkey.vk_format = upload_vk_fmt;
                 tkey.block_format = (td.block_format == 0) ? static_cast<uint32_t>(VULKEND_BLOCK_LINEAR) : static_cast<uint32_t>(td.block_format);
                 tkey.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -4119,7 +4124,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                             VkBufferImageCopy reg{};
                             reg.bufferOffset = moff;
                             reg.bufferRowLength = (pstride == mw * bpp) ? 0u : (pstride / bpp);
-                            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+                            reg.imageSubresource = {tex_aspect, m, 0, 1};
                             reg.imageExtent = {mw, mh, 1};
                             uma_regions.push_back(reg);
                         }
@@ -4130,14 +4135,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                     : acquire_resident_surface_locked(
                                           tkey, bpp, td.row_stride, td.afbc_desc);
                             if (cache_dst || create_owned_image(*this, image_type_for_view(vt), vt,
-                                                                upload_vk_fmt, VK_IMAGE_ASPECT_COLOR_BIT,
+                                                                upload_vk_fmt, tex_aspect,
                                                                 VK_SAMPLE_COUNT_1_BIT,
                                                                 td.width, td.height, depth, mips, layers,
                                                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                                                 &td.swizzle, &tex_images[i])) {
                                 PendingImgUpload up{};
                                 up.dst_image = cache_dst ? cache_dst->image : tex_images[i].image;
-                                up.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+                                up.aspect = tex_aspect;
                                 up.final_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                                 up.final_access = VK_ACCESS_SHADER_READ_BIT;
                                 up.final_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
@@ -4259,7 +4264,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                             tkey, tfmt.bytes_per_block, eff_stride, td.afbc_desc);
             }
             if (!cache_dst && !create_owned_image(*this, image_type_for_view(vt), vt,
-                                                  upload_vk_fmt, VK_IMAGE_ASPECT_COLOR_BIT,
+                                                  upload_vk_fmt, tex_aspect,
                                                   VK_SAMPLE_COUNT_1_BIT,
                                                   td.width, td.height, depth, mips, layers,
                                                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -4320,7 +4325,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     while ((linear_tex.size() & 15u) != 0u) linear_tex.push_back(0u);
                     VkBufferImageCopy reg{};
                     reg.bufferOffset = linear_tex.size();
-                    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, layers};
+                    reg.imageSubresource = {tex_aspect, m, 0, layers};
                     reg.imageExtent = {mw, mh, md};
                     mip_regions.push_back(reg);
                     for (uint32_t l = 0u; l < layers; ++l) {
@@ -4434,7 +4439,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
             PendingImgUpload up{};
             up.dst_image = cache_dst ? cache_dst->image : tex_images[i].image;
-            up.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+            up.aspect = tex_aspect;
             up.final_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             up.final_access = VK_ACCESS_SHADER_READ_BIT;
             up.final_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
@@ -7419,12 +7424,26 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         /* Transition resident Set-2 textures from their previous GPU layout to SHADER_READ_ONLY_OPTIMAL. */
         for (ResidentSurfaceEntry *tre : resident_tex_barriers) {
             if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                push_pass_barrier(tre->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                const bool is_depth_tre = (tre->key.aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+                const VkImageAspectFlags tre_aspect =
+                    is_depth_tre ? tre->key.aspect_mask
+                                 : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
+                const VkAccessFlags tre_src_access =
+                    is_depth_tre
+                        ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
+                        : (VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                const VkPipelineStageFlags tre_src_stage =
+                    is_depth_tre
+                        ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                           VK_PIPELINE_STAGE_TRANSFER_BIT)
+                        : (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                           VK_PIPELINE_STAGE_TRANSFER_BIT);
+                push_pass_barrier(tre->image, tre_aspect,
                                   tre->current_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  tre_src_access,
                                   VK_ACCESS_SHADER_READ_BIT,
-                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  tre_src_stage,
                                   VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
                 tre->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

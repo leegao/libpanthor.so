@@ -261,7 +261,8 @@ private:
     std::array<SpvId, 4> emit_unpack_channels_bda(const SpvId words[4], SpvId bpp,
                                                   SpvId unpack_mode, SpvId is_int_fmt,
                                                   SpvId is_raw_fmt, SpvId is_srgb,
-                                                  SpvId swz12, SpvId apply_swz);
+                                                  SpvId swz12, SpvId apply_swz,
+                                                  SpvLabelId *out_end_lbl = nullptr);
     bool lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t pc_index,
                              bool is_tex_single = false, bool is_gather = false);
     bool lower_load(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerRule &rule, uint32_t pc_index);

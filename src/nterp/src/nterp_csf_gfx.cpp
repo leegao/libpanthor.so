@@ -3640,7 +3640,16 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint16_t mali_code = static_cast<uint16_t>((fmt22 >> 12) & 0xFFu);
         bool tex_srgb = ((fmt22 >> 20) & 1u) != 0;
         vulkend_format_info_t fi{};
-        if (vulkend_lookup_mali_format(mali_code, tex_srgb, &fi) != VULKEND_FAULT_NONE || fi.is_compressed || fi.is_depth || fi.is_stencil || fi.bytes_per_block == 0u) return trej("fmt", mali_code, tex_srgb);
+        if (vulkend_lookup_mali_format(mali_code, tex_srgb, &fi) != VULKEND_FAULT_NONE) {
+            return trej("fmt", mali_code, tex_srgb);
+        }
+        const bool supported_depth =
+            fi.is_depth && !fi.is_stencil &&
+            (fi.vk_format == VK_FORMAT_D16_UNORM || fi.vk_format == VK_FORMAT_D32_SFLOAT);
+        if (fi.is_compressed || fi.is_stencil || (fi.is_depth && !supported_depth) ||
+            fi.bytes_per_block == 0u) {
+            return trej("fmt", mali_code, tex_srgb);
+        }
         uint64_t surfaces_va = (static_cast<uint64_t>(tex[5]) << 32) | static_cast<uint64_t>(tex[4]);
         uint32_t plane[8] = {};
         if (surfaces_va == 0u || !vulkend_mem_read(mem, as_nr, surfaces_va, plane, 32u, VULKEND_ACCESS_READ).ok) return trej("plane_rd", surfaces_va);

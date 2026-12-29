@@ -3817,7 +3817,8 @@ SpvId VhMemLower::emit_srgb_to_linear_u32(SpvId bits_u32) {
 std::array<SpvId, 4> VhMemLower::emit_unpack_channels_bda(const SpvId words[4], SpvId bpp,
                                                           SpvId unpack_mode, SpvId is_int_fmt,
                                                           SpvId is_raw_fmt, SpvId is_srgb,
-                                                          SpvId swz12, SpvId apply_swz) {
+                                                          SpvId swz12, SpvId apply_swz,
+                                                          SpvLabelId *out_end_lbl) {
     const SpvId c0 = mod_.const_u32(0u);
     const SpvTypeId t_f32 = mod_.type_float(32u);
     const SpvTypeId t_i32 = mod_.type_int(32u, true);
@@ -4031,6 +4032,7 @@ std::array<SpvId, 4> VhMemLower::emit_unpack_channels_bda(const SpvId words[4], 
             const SpvPairIdId ops[2] = {{lin_rgb[c], lbl_srgb.as_id()}, {unpacked[c], lbl_srgb_skip.as_id()}};
             unpacked[c] = mod_.emit_phi(t_u32_, ops);
         }
+        if (out_end_lbl) *out_end_lbl = lbl_srgb_merge;
     }
 
     std::array<SpvId, 4> swz_out = unpacked;
@@ -4427,7 +4429,8 @@ bool VhMemLower::lower_ld_cvt_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32_t 
         lbl_mapped_end = lr_m;
     }
     const auto unpacked = emit_unpack_channels_bda(
-        words, bpp, ci.unpack_mode, ci.is_int, ci.is_raw, ci.is_srgb, swz12, apply_swz);
+        words, bpp, ci.unpack_mode, ci.is_int, ci.is_raw, ci.is_srgb, swz12, apply_swz,
+        &lbl_mapped_end);
     mod_.emit_branch(lbl_inner_merge.as_id());
 
     mod_.emit_label_id(lbl_unmapped);
@@ -4978,7 +4981,8 @@ std::array<SpvId, 4> VhMemLower::emit_sample_texel_bda(const TexDirEntry &ent, S
     const SpvId has_swz = mod_.emit_logical_or(
         t_bool_, swz_valid, mod_.emit_i_not_equal(t_bool_, swz_all, c0));
     const auto unpacked = emit_unpack_channels_bda(
-        words, ent.bpp, unpack_mode, is_int_fmt, is_raw_fmt, is_srgb, swz_all, has_swz);
+        words, ent.bpp, unpack_mode, is_int_fmt, is_raw_fmt, is_srgb, swz_all, has_swz,
+        &lbl_mapped_end);
     mod_.emit_branch(lbl_inner_merge.as_id());
 
     mod_.emit_label_id(lbl_inner_unmapped);
