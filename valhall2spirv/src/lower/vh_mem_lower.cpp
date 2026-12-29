@@ -1472,6 +1472,16 @@ void VhMemLower::emit_bda_translate_helper() {
         const SpvId c0 = mod_.const_u32(0u);
         const SpvTypeId t_f32 = mod_.type_float(32u);
         const SpvTypeId t_s32 = mod_.type_int(32u, true);
+        const SpvId zero_f = mod_.const_f32(0.0f);
+        const SpvTypeId t_ptr_fn_u32 = mod_.type_pointer(spv::StorageClass::Function, t_u32_);
+        const SpvTypeId t_ptr_fn_f32 = mod_.type_pointer(spv::StorageClass::Function, t_f32);
+        const SpvId tap_i_var = mod_.emit_variable(t_ptr_fn_u32, spv::StorageClass::Function);
+        SpvId acc_var[4] = {SpvId{0u}, SpvId{0u}, SpvId{0u}, SpvId{0u}};
+        SpvId raw_var[4] = {SpvId{0u}, SpvId{0u}, SpvId{0u}, SpvId{0u}};
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            acc_var[c] = mod_.emit_variable(t_ptr_fn_f32, spv::StorageClass::Function);
+            raw_var[c] = mod_.emit_variable(t_ptr_fn_u32, spv::StorageClass::Function);
+        }
         auto extract_s4 = [&](SpvId word, uint32_t shift) -> SpvId {
             const SpvId shl_v = mod_.emit_shift_left_logical(t_u32_, word, mod_.const_u32(28u - shift));
             return mod_.emit_shift_right_arithmetic(t_s32, mod_.emit_bitcast(t_s32, shl_v), mod_.const_u32(28u));
@@ -1529,12 +1539,12 @@ void VhMemLower::emit_bda_translate_helper() {
         const SpvLabelId lbl_lin = mod_.alloc_label_id();
         const SpvLabelId lbl_near = mod_.alloc_label_id();
         const SpvLabelId lbl_fmerge = mod_.alloc_label_id();
+        const SpvId one_f = mod_.const_f32(1.0f);
         mod_.emit_selection_merge(lbl_fmerge.as_id(), spv::SelectionControlMask::None);
         mod_.emit_branch_conditional(smp.linear_filter, lbl_lin.as_id(), lbl_near.as_id());
 
         mod_.emit_label_id(lbl_lin);
         const SpvId half_f = mod_.const_f32(0.5f);
-        const SpvId one_f = mod_.const_f32(1.0f);
         const SpvId one_s = mod_.const_i32(1);
         const SpvId fx = mod_.emit_f_sub(t_f32, su, half_f);
         const SpvId fx_arg[1] = {fx};
@@ -1550,30 +1560,10 @@ void VhMemLower::emit_bda_translate_helper() {
         const SpvId fy_fl = mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, fy_arg);
         const SpvId y0_s = mod_.emit_convert_f_to_s(t_s32, fy_fl);
         const SpvId ay_raw = mod_.emit_f_sub(t_f32, fy, fy_fl);
-        const SpvId ay = mod_.emit_select(t_f32, is_dim0, mod_.const_f32(0.0f), ay_raw);
+        const SpvId ay = mod_.emit_select(t_f32, is_dim0, zero_f, ay_raw);
         const SpvId inv_ay = mod_.emit_f_sub(t_f32, one_f, ay);
         const SpvId wy0 = mod_.emit_select(t_u32_, is_dim0, c0, emit_wrap_coord_s32(y0_s, ts_ent.height, smp.wrap_t));
         const SpvId wy1 = mod_.emit_select(t_u32_, is_dim0, c0, emit_wrap_coord_s32(mod_.emit_i_add(t_s32, y0_s, one_s), ts_ent.height, smp.wrap_t));
-
-        const auto t00 = call_sample_texel_bda(ts_ent, wx0, wy0, iz, p_ts_pc);
-        const auto t10 = call_sample_texel_bda(ts_ent, wx1, wy0, iz, p_ts_pc);
-        const auto t01 = call_sample_texel_bda(ts_ent, wx0, wy1, iz, p_ts_pc);
-        const auto t11 = call_sample_texel_bda(ts_ent, wx1, wy1, iz, p_ts_pc);
-        std::array<SpvId, 4> lin_vals = {c0, c0, c0, c0};
-        for (uint32_t c = 0u; c < 4u; ++c) {
-            const SpvId row0 = mod_.emit_f_add(
-                t_f32,
-                mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, t00[c]), inv_ax),
-                mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, t10[c]), ax));
-            const SpvId row1 = mod_.emit_f_add(
-                t_f32,
-                mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, t01[c]), inv_ax),
-                mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, t11[c]), ax));
-            const SpvId blended = mod_.emit_f_add(
-                t_f32, mod_.emit_f_mul(t_f32, row0, inv_ay), mod_.emit_f_mul(t_f32, row1, ay));
-            lin_vals[c] = mod_.emit_bitcast(t_u32_, blended);
-        }
-        const SpvId lin_vec = mod_.emit_composite_construct(t_v4u32, lin_vals);
         mod_.emit_branch(lbl_fmerge.as_id());
 
         mod_.emit_label_id(lbl_near);
@@ -1585,13 +1575,77 @@ void VhMemLower::emit_bda_translate_helper() {
             mod_.emit_convert_f_to_s(t_s32, mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, sv_arg)),
             ts_ent.height, smp.wrap_t);
         const SpvId iy = mod_.emit_select(t_u32_, is_dim0, c0, iy_raw);
-        const auto near_vals = call_sample_texel_bda(ts_ent, ix, iy, iz, p_ts_pc);
-        const SpvId near_vec = mod_.emit_composite_construct(t_v4u32, near_vals);
         mod_.emit_branch(lbl_fmerge.as_id());
 
         mod_.emit_label_id(lbl_fmerge);
-        const SpvPairIdId fops[2] = {{lin_vec, lbl_lin.as_id()}, {near_vec, lbl_near.as_id()}};
-        mod_.emit_return_value(mod_.emit_phi(t_v4u32, fops));
+        auto sel_phi_u32 = [&](SpvId lv, SpvId nv) -> SpvId {
+            const SpvPairIdId ops[2] = {{lv, lbl_lin.as_id()}, {nv, lbl_near.as_id()}};
+            return mod_.emit_phi(t_u32_, ops);
+        };
+        auto sel_phi_f32 = [&](SpvId lv, SpvId nv) -> SpvId {
+            const SpvPairIdId ops[2] = {{lv, lbl_lin.as_id()}, {nv, lbl_near.as_id()}};
+            return mod_.emit_phi(t_f32, ops);
+        };
+        const SpvId p_wx0 = sel_phi_u32(wx0, ix);
+        const SpvId p_wx1 = sel_phi_u32(wx1, ix);
+        const SpvId p_wy0 = sel_phi_u32(wy0, iy);
+        const SpvId p_wy1 = sel_phi_u32(wy1, iy);
+        const SpvId p_ax = sel_phi_f32(ax, zero_f);
+        const SpvId p_inv_ax = sel_phi_f32(inv_ax, one_f);
+        const SpvId p_ay = sel_phi_f32(ay, zero_f);
+        const SpvId p_inv_ay = sel_phi_f32(inv_ay, one_f);
+        const SpvId tap_count = mod_.emit_select(t_u32_, smp.linear_filter, mod_.const_u32(4u), mod_.const_u32(1u));
+
+        // Single-call tap loop (1 tap for nearest, 4 taps for bilinear) avoids 5x inlining
+        // of fn_sample_texel_bda_ in drivers like RADV/NIR that ignore DontInline.
+        mod_.emit_store(tap_i_var, c0);
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            mod_.emit_store(acc_var[c], zero_f);
+            mod_.emit_store(raw_var[c], c0);
+        }
+        const SpvLabelId lbl_tap_hdr = mod_.alloc_label_id();
+        const SpvLabelId lbl_tap_body = mod_.alloc_label_id();
+        const SpvLabelId lbl_tap_cont = mod_.alloc_label_id();
+        const SpvLabelId lbl_tap_merge = mod_.alloc_label_id();
+        mod_.emit_branch(lbl_tap_hdr.as_id());
+
+        mod_.emit_label_id(lbl_tap_hdr);
+        const SpvId tap_i = mod_.emit_load(t_u32_, tap_i_var);
+        const SpvId has_more = mod_.emit_u_less_than(t_bool_, tap_i, tap_count);
+        mod_.emit_loop_merge(lbl_tap_merge.as_id(), lbl_tap_cont.as_id(), spv::LoopControlMask::DontUnroll);
+        mod_.emit_branch_conditional(has_more, lbl_tap_body.as_id(), lbl_tap_merge.as_id());
+
+        mod_.emit_label_id(lbl_tap_body);
+        const SpvId is_right = mod_.emit_i_not_equal(
+            t_bool_, mod_.emit_bitwise_and(t_u32_, tap_i, mod_.const_u32(1u)), c0);
+        const SpvId is_bot = mod_.emit_u_greater_than_equal(t_bool_, tap_i, mod_.const_u32(2u));
+        const SpvId tx = mod_.emit_select(t_u32_, is_right, p_wx1, p_wx0);
+        const SpvId ty = mod_.emit_select(t_u32_, is_bot, p_wy1, p_wy0);
+        const SpvId wx = mod_.emit_select(t_f32, is_right, p_ax, p_inv_ax);
+        const SpvId wy = mod_.emit_select(t_f32, is_bot, p_ay, p_inv_ay);
+        const SpvId w = mod_.emit_f_mul(t_f32, wx, wy);
+        const auto tap_vals = call_sample_texel_bda(ts_ent, tx, ty, iz, p_ts_pc);
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const SpvId cur_acc = mod_.emit_load(t_f32, acc_var[c]);
+            const SpvId contrib = mod_.emit_f_mul(t_f32, mod_.emit_bitcast(t_f32, tap_vals[c]), w);
+            mod_.emit_store(acc_var[c], mod_.emit_f_add(t_f32, cur_acc, contrib));
+            mod_.emit_store(raw_var[c], tap_vals[c]);
+        }
+        mod_.emit_branch(lbl_tap_cont.as_id());
+
+        mod_.emit_label_id(lbl_tap_cont);
+        mod_.emit_store(tap_i_var, mod_.emit_i_add(t_u32_, tap_i, mod_.const_u32(1u)));
+        mod_.emit_branch(lbl_tap_hdr.as_id());
+
+        mod_.emit_label_id(lbl_tap_merge);
+        std::array<SpvId, 4> out_vals = {c0, c0, c0, c0};
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            out_vals[c] = mod_.emit_select(
+                t_u32_, smp.linear_filter,
+                mod_.emit_bitcast(t_u32_, mod_.emit_load(t_f32, acc_var[c])),
+                mod_.emit_load(t_u32_, raw_var[c]));
+        }
+        mod_.emit_return_value(mod_.emit_composite_construct(t_v4u32, out_vals));
         mod_.emit_function_end();
     }
 
@@ -3932,9 +3986,25 @@ std::array<SpvId, 4> VhMemLower::emit_unpack_channels_bda(const SpvId words[4], 
 
     // Apply IEC 61966-2-1 sRGB -> linear on RGB before channel swizzle for float formats.
     const SpvId do_srgb = mod_.emit_logical_and(t_bool_, is_srgb, mod_.emit_logical_not(t_bool_, is_int_fmt));
-    for (uint32_t c = 0u; c < 3u; ++c) {
-        const SpvId lin = emit_srgb_to_linear_u32(unpacked[c]);
-        unpacked[c] = mod_.emit_select(t_u32_, do_srgb, lin, unpacked[c]);
+    {
+        const SpvLabelId lbl_srgb = mod_.alloc_label_id();
+        const SpvLabelId lbl_srgb_skip = mod_.alloc_label_id();
+        const SpvLabelId lbl_srgb_merge = mod_.alloc_label_id();
+        mod_.emit_selection_merge(lbl_srgb_merge.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(do_srgb, lbl_srgb.as_id(), lbl_srgb_skip.as_id());
+        mod_.emit_label_id(lbl_srgb);
+        SpvId lin_rgb[3] = {unpacked[0], unpacked[1], unpacked[2]};
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            lin_rgb[c] = emit_srgb_to_linear_u32(unpacked[c]);
+        }
+        mod_.emit_branch(lbl_srgb_merge.as_id());
+        mod_.emit_label_id(lbl_srgb_skip);
+        mod_.emit_branch(lbl_srgb_merge.as_id());
+        mod_.emit_label_id(lbl_srgb_merge);
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            const SpvPairIdId ops[2] = {{lin_rgb[c], lbl_srgb.as_id()}, {unpacked[c], lbl_srgb_skip.as_id()}};
+            unpacked[c] = mod_.emit_phi(t_u32_, ops);
+        }
     }
 
     std::array<SpvId, 4> swz_out = unpacked;
