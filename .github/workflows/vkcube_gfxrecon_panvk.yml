@@ -480,6 +480,7 @@ jobs:
           SAMPLE_FILE: ${{ matrix.sample_file }}
           TRACE_URL_OVERRIDE: ${{ inputs.trace_url || '' }}
           DRIVER: ${{ matrix.driver }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p predownloaded traces
           download() {
@@ -502,9 +503,9 @@ jobs:
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
           if [ "$DRIVER" = "panvk" ]; then
-            download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
+            bash tools/package_panvk.sh -0
           else
-            download https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.63-vulkan-icd/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz predownloaded/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz
+            bash tools/package_ddk_r54p3.sh
           fi
           if [ -n "$TRACE_URL_OVERRIDE" ]; then
             TRACE_URL="$TRACE_URL_OVERRIDE"

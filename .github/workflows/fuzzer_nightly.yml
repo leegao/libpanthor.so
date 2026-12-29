@@ -58,6 +58,8 @@ jobs:
           echo "Using VK_ICD_FILENAMES=$VK_ICD_FILENAMES"
 
       - name: Prepopulate predownloaded archives from release bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p predownloaded
           download() {
@@ -77,11 +79,11 @@ jobs:
           }
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
-          download https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.63-vulkan-icd/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz predownloaded/mali_google_r54p3_vulkan_icd-bookworm-release-mode.tar.xz
+          bash tools/package_ddk_r54p3.sh
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/spirv-tools-linux-x86_64.tar.xz predownloaded/spirv-tools-linux-x86_64.tar.xz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vkcts-bookworm-vulkan_headless-Release.zip predownloaded/vkcts-bookworm-vulkan_headless-Release.zip
-          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
+          bash tools/package_panvk.sh -0
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
 
       - name: Provision optional prebuilt archives and upstream kernel sources

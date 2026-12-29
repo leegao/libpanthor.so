@@ -53,6 +53,8 @@ jobs:
             libwayland-client0 libx11-xcb1
 
       - name: Download predownloaded archives from release bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p predownloaded
           download() {
@@ -73,7 +75,7 @@ jobs:
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
-          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
+          bash tools/package_panvk.sh -0
           mkdir -p third_party/prebuilts/vulkan_implicit_layers
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/libdxvk_mali_compat_layer.so third_party/prebuilts/vulkan_implicit_layers/libdxvk_mali_compat_layer.so
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/libbcn_layer.so third_party/prebuilts/vulkan_implicit_layers/libbcn_layer.so

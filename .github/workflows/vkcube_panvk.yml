@@ -40,6 +40,8 @@ jobs:
           fi
 
       - name: Download predownloaded archives from release bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p predownloaded
           download() {
@@ -60,7 +62,7 @@ jobs:
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
-          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/vulkan_panfrost.tar.xz predownloaded/vulkan_panfrost.tar.xz
+          bash tools/package_panvk.sh -0
 
       - name: Provision PanVK prebuilt and upstream kernel sources
         run: |

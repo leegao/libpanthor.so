@@ -17,7 +17,7 @@ set -euo pipefail
 #   └── panfrost_vk_compile
 #
 # Usage:
-#   tools/package_panvk.sh [--tag TAG] [--repo OWNER/REPO] [--output PATH]
+#   tools/package_panvk.sh [--tag TAG] [--repo OWNER/REPO] [--output PATH] [-0..-9 | --compression LEVEL]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -25,6 +25,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO="leegao/mesa-upstream"
 TAG=""
 OUTPUT="$REPO_ROOT/predownloaded/vulkan_panfrost.tar.xz"
+COMPRESSION="6"
 TAG_PREFIX="panfrost-vulkan-icd-bookworm-"
 HEADED_ASSET="panfrost-vulkan-icd-bookworm-headed-kraid.tar.xz"
 HEADLESS_ASSET="panfrost-vulkan-icd-bookworm-headless-kraid.tar.xz"
@@ -34,10 +35,12 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Options:
-  --tag TAG          Release tag to download (default: latest ${TAG_PREFIX}*)
-  --repo OWNER/REPO  GitHub repository (default: ${REPO})
-  --output PATH      Output tarball path (default: predownloaded/vulkan_panfrost.tar.xz)
-  -h, --help         Show this help and exit
+  --tag TAG            Release tag to download (default: latest ${TAG_PREFIX}*)
+  --repo OWNER/REPO    GitHub repository (default: ${REPO})
+  --output PATH        Output tarball path (default: predownloaded/vulkan_panfrost.tar.xz)
+  --compression LEVEL  xz compression level 0-9 (default: ${COMPRESSION})
+  -0 .. -9             Shorthand for --compression 0 .. --compression 9
+  -h, --help           Show this help and exit
 EOF
 }
 
@@ -55,6 +58,14 @@ while [[ $# -gt 0 ]]; do
             OUTPUT="${2:-}"
             shift 2
             ;;
+        --compression)
+            COMPRESSION="${2:-}"
+            shift 2
+            ;;
+        -[0-9])
+            COMPRESSION="${1#-}"
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -67,6 +78,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ ! "$COMPRESSION" =~ ^[0-9]$ ]]; then
+    echo "ERROR: invalid compression level: $COMPRESSION (expected 0-9)" >&2
+    exit 1
+fi
+
 for cmd in python3 tar xz; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "ERROR: required command not found: $cmd" >&2
@@ -75,10 +91,10 @@ for cmd in python3 tar xz; do
 done
 
 USE_GH=0
-if command -v gh >/dev/null 2>&1; then
+if command -v gh >/dev/null 2>&1 && { [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] || gh auth status >/dev/null 2>&1; }; then
     USE_GH=1
 elif ! command -v curl >/dev/null 2>&1; then
-    echo "ERROR: either 'gh' or 'curl' is required" >&2
+    echo "ERROR: either authenticated 'gh' or 'curl' is required" >&2
     exit 1
 fi
 
@@ -211,8 +227,9 @@ mkdir -p "$OUTPUT_DIR"
 TMP_OUT="$(mktemp "$OUTPUT_DIR/.vulkan_panfrost.tar.xz.XXXXXX")"
 trap 'rm -rf "$TMPDIR" "$TMP_OUT"' EXIT
 
-echo "Creating ${OUTPUT}..."
-tar -cJf "$TMP_OUT" -C "$STAGE_ROOT" third_party/prebuilts/vulkan_panfrost
+echo "Creating ${OUTPUT} (xz -${COMPRESSION})..."
+tar -cf - -C "$STAGE_ROOT" third_party/prebuilts/vulkan_panfrost | xz "-${COMPRESSION}" -T0 > "$TMP_OUT"
+chmod 0644 "$TMP_OUT"
 mv "$TMP_OUT" "$OUTPUT"
 
 echo "Done! Packaged contents:"

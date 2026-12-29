@@ -30,13 +30,14 @@ jobs:
             clang cmake ninja-build python3 python3-z3 mesa-vulkan-drivers \
             libvulkan-dev vulkan-tools vulkan-validationlayers spirv-tools
 
-      - name: Provision prebuilt archives if present
+      - name: Provision prebuilt archives
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -d predownloaded ]; then
-            python3 tools/setup_prebuilts.py
-          else
-            echo "predownloaded/ not present; running unit/audit gates only."
-          fi
+          mkdir -p predownloaded
+          bash tools/package_ddk_r54p3.sh
+          bash tools/package_panvk.sh -0
+          python3 tools/setup_prebuilts.py
 
       - name: Configure and build libpanthor (Release)
         run: |
@@ -52,7 +53,7 @@ jobs:
 
       - name: Run all 7 static, formal, preload, kernel, and Gate-7 audits
         run: |
-          if [ -d predownloaded ]; then
+          if [ -f predownloaded/panthor_ko_src.zip ] && [ -f predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz ]; then
             python3 -m tools.audit_upstream_kernel_sources
           fi
           python3 tools/gen_nterp_spec.py --check

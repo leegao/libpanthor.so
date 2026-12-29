@@ -64,10 +64,10 @@ for cmd in python3 tar xz sha256sum; do
 done
 
 USE_GH=0
-if command -v gh >/dev/null 2>&1; then
+if command -v gh >/dev/null 2>&1 && { [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] || gh auth status >/dev/null 2>&1; }; then
     USE_GH=1
 elif ! command -v curl >/dev/null 2>&1; then
-    echo "ERROR: either 'gh' or 'curl' is required" >&2
+    echo "ERROR: either authenticated 'gh' or 'curl' is required" >&2
     exit 1
 fi
 
