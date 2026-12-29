@@ -4578,7 +4578,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         p.ds.depth_bias_clamp = d.ds.depth_bias_clamp;
         p.early_fragment_tests = (((d.dcd_flags0 >> 4) & 3u) == 0u);
         if (p.ds.enabled) {
-            if (i > 0) {
+            if (i > 0 || (i == 0 && pre0_mode != 0u && pre1_mode != 0u &&
+                          !d.ds.depth_write && !d.ds.stencil_enable)) {
                 p.ds.depth_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
                 p.ds.stencil_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
             }

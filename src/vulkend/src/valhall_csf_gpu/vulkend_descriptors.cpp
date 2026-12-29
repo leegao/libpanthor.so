@@ -665,6 +665,7 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                         case VK_FORMAT_R16G16_UNORM:
                         case VK_FORMAT_R16G16B16_UNORM:
                         case VK_FORMAT_R16G16B16A16_UNORM:
+                        case VK_FORMAT_D16_UNORM:
                             unpack_mode = 6u;
                             break;
                         case VK_FORMAT_R16_SNORM:

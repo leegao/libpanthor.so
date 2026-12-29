@@ -737,8 +737,14 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
             }
         };
         const size_t dst_body = (linear_stride >= hdr && linear_stride != 0u) ? static_cast<size_t>(linear_stride) : body;
+        size_t actual_bytes = body;
+        if (vulkend_afbc_validate_headers(&d, encoded.data(), hdr, total, &actual_bytes, nullptr) != VULKEND_FAULT_NONE ||
+            actual_bytes < body || actual_bytes > total) {
+            actual_bytes = total;
+        }
+        const size_t body_bytes_written = actual_bytes - body;
         if (dst_body == body) {
-            vulkend_mem_status_t st = vulkend_mem_write(mem, as_nr, guest_va, encoded.data(), encoded.size());
+            vulkend_mem_status_t st = vulkend_mem_write(mem, as_nr, guest_va, encoded.data(), actual_bytes);
             if (!st.ok) {
                 log_afbc_write_fail("full", dst_body);
                 return false;
@@ -759,8 +765,8 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
             log_afbc_write_fail("hdr", dst_body);
             return false;
         }
-        if (total > body) {
-            if (!vulkend_mem_write(mem, as_nr, guest_va + dst_body, encoded.data() + body, total - body).ok) {
+        if (body_bytes_written > 0u) {
+            if (!vulkend_mem_write(mem, as_nr, guest_va + dst_body, encoded.data() + body, body_bytes_written).ok) {
                 log_afbc_write_fail("body", dst_body);
                 return false;
             }
@@ -2896,9 +2902,13 @@ bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
             }
             return false;
         }
-        const bool is_ds = (e.key.aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+        const bool is_depth_e = (e.key.aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+        const bool is_stencil_only_e = !is_depth_e && (e.key.aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
+        const bool is_ds = is_depth_e || is_stencil_only_e;
         const VkImageAspectFlags barrier_aspect = e.key.aspect_mask ? e.key.aspect_mask : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
-        const VkImageAspectFlags copy_aspect = is_ds ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        const VkImageAspectFlags copy_aspect = is_depth_e ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT)
+                                             : (is_stencil_only_e ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT)
+                                                                  : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT));
         if (is_ds) {
             emit_image_barrier(vk_, cmd, e.image, barrier_aspect, 1, 1,
                                e.current_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -3609,8 +3619,21 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const bool want_ts = ((pass->timestamp_begin_va != 0 || pass->timestamp_end_va != 0) &&
                           vk_.create_query_pool && vk_.cmd_reset_query_pool &&
                           vk_.cmd_write_timestamp && vk_.get_query_pool_results);
-    const bool dump_enabled = dump_passes_active_now(
-        env_.dump_passes, env_.dump_on_signal, env_.dump_signal, env_.dump_passes_count);
+    const bool dump_va_filter_match = [&]() {
+        static const uint64_t s_dump_va_flt = []() -> uint64_t {
+            const char *v = std::getenv("PANTHOR_DUMP_PASSES_VA");
+            return (v && v[0]) ? std::strtoull(v, nullptr, 0) : 0ULL;
+        }();
+        if (s_dump_va_flt == 0ULL) return true;
+        for (uint32_t i = 0; i < pass->rt_count; ++i) {
+            if (pass->rts[i].guest_va == s_dump_va_flt) return true;
+        }
+        return false;
+    }();
+    const bool dump_enabled =
+        dump_va_filter_match &&
+        dump_passes_active_now(env_.dump_passes, env_.dump_on_signal, env_.dump_signal,
+                               env_.dump_passes_count);
     const bool ds_needs_depth_readback =
         pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
         pass->ds.guest_va != 0 && ds_fmt.is_depth;
@@ -4409,7 +4432,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 std::fprintf(stderr, "[vulkend_tex] slot=%u %ux%u mips=%u layers=%u bf=%u bytes=%zu nz=%zu\n",
                              td.slot, td.width, td.height, mips, layers, (unsigned)td.block_format, linear_tex.size(), nz);
             }
-            if (dump_enabled) { const char *dump_dir = env_.dump_passes_dir.c_str();
+            static const uint64_t s_dump_va_tex = []() -> uint64_t {
+                const char *v = std::getenv("PANTHOR_DUMP_PASSES_VA");
+                return (v && v[0]) ? std::strtoull(v, nullptr, 0) : 0ULL;
+            }();
+            const bool dump_tex_match =
+                (s_dump_va_tex == 0ULL) ||
+                (pass->rt_count > 0u && pass->rts[0].guest_va == s_dump_va_tex);
+            if (dump_enabled && dump_tex_match) { const char *dump_dir = env_.dump_passes_dir.c_str();
                 ::mkdir(dump_dir, 0755);
                 const uint64_t cur_seq = g_dump_pass_seq.load(std::memory_order_relaxed);
                 char tpath[512];
@@ -7424,16 +7454,17 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         /* Transition resident Set-2 textures from their previous GPU layout to SHADER_READ_ONLY_OPTIMAL. */
         for (ResidentSurfaceEntry *tre : resident_tex_barriers) {
             if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                const bool is_depth_tre = (tre->key.aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+                const bool is_ds_tre =
+                    (tre->key.aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u;
                 const VkImageAspectFlags tre_aspect =
-                    is_depth_tre ? tre->key.aspect_mask
-                                 : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
+                    is_ds_tre ? tre->key.aspect_mask
+                              : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
                 const VkAccessFlags tre_src_access =
-                    is_depth_tre
+                    is_ds_tre
                         ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
                         : (VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
                 const VkPipelineStageFlags tre_src_stage =
-                    is_depth_tre
+                    is_ds_tre
                         ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
                            VK_PIPELINE_STAGE_TRANSFER_BIT)
@@ -8626,18 +8657,31 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
     if (dump_enabled) { const char *dump_dir = env_.dump_passes_dir.c_str();
-        ::mkdir(dump_dir, 0755);
         const uint64_t seq = g_dump_pass_seq.fetch_add(1u, std::memory_order_relaxed);
+        static const uint64_t s_dump_va = []() -> uint64_t {
+            const char *v = std::getenv("PANTHOR_DUMP_PASSES_VA");
+            return (v && v[0]) ? std::strtoull(v, nullptr, 0) : 0ULL;
+        }();
+        bool dump_va_match = (s_dump_va == 0ULL);
+        if (!dump_va_match) {
+            for (uint32_t i = 0; i < pass->rt_count; ++i) {
+                if (pass->rts[i].guest_va == s_dump_va) { dump_va_match = true; break; }
+            }
+        }
         if (env_.dump_on_signal) {
             int rem = g_dump_remaining.fetch_sub(1, std::memory_order_relaxed);
             if (rem <= 1) {
                 g_dump_remaining.store(0, std::memory_order_relaxed);
             }
         }
-        char meta_path[512];
-        std::snprintf(meta_path, sizeof(meta_path), "%s/pass_%04llu_meta.json",
-                      dump_dir, static_cast<unsigned long long>(seq));
-        FILE *mf = std::fopen(meta_path, "wb");
+        FILE *mf = nullptr;
+        if (dump_va_match) {
+            ::mkdir(dump_dir, 0755);
+            char meta_path[512];
+            std::snprintf(meta_path, sizeof(meta_path), "%s/pass_%04llu_meta.json",
+                          dump_dir, static_cast<unsigned long long>(seq));
+            mf = std::fopen(meta_path, "wb");
+        }
         if (mf) {
             std::fprintf(mf, "{\n");
             std::fprintf(mf, "  \"pass_seq\": %llu,\n", static_cast<unsigned long long>(seq));
@@ -8655,6 +8699,33 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             std::fprintf(mf, "  \"depth_test\": %s, \"stencil_test\": %s,\n",
                          (pass->ds.enabled && pass->ds.depth_test_enable) ? "true" : "false",
                          (pass->ds.enabled && pass->ds.stencil_test_enable) ? "true" : "false");
+            if (pass->ds.enabled) {
+                std::fprintf(mf,
+                             "  \"ds\": {\"d_va\": \"0x%llx\", \"d_write\": %s, \"d_cmp\": %d, \"d_load\": %d, \"d_store\": %d, \"clear_d\": %.4f, \"clear_s\": %u, \"s_load\": %d, \"s_store\": %d, \"front\": {\"cmp\": %d, \"sfail\": %d, \"dfail\": %d, \"dpass\": %d, \"cmask\": %u, \"wmask\": %u, \"ref\": %u}, \"back\": {\"cmp\": %d, \"sfail\": %d, \"dfail\": %d, \"dpass\": %d, \"cmask\": %u, \"wmask\": %u, \"ref\": %u}},\n",
+                             static_cast<unsigned long long>(pass->ds.guest_va),
+                             pass->ds.depth_write_enable ? "true" : "false",
+                             static_cast<int>(pass->ds.depth_compare_op),
+                             static_cast<int>(pass->ds.depth_load_op),
+                             static_cast<int>(pass->ds.depth_store_op),
+                             static_cast<double>(pass->ds.clear_depth),
+                             static_cast<unsigned>(pass->ds.clear_stencil),
+                             static_cast<int>(pass->ds.stencil_load_op),
+                             static_cast<int>(pass->ds.stencil_store_op),
+                             static_cast<int>(pass->ds.front.compare_op),
+                             static_cast<int>(pass->ds.front.fail_op),
+                             static_cast<int>(pass->ds.front.depth_fail_op),
+                             static_cast<int>(pass->ds.front.pass_op),
+                             static_cast<unsigned>(pass->ds.front.compare_mask),
+                             static_cast<unsigned>(pass->ds.front.write_mask),
+                             static_cast<unsigned>(pass->ds.front.reference),
+                             static_cast<int>(pass->ds.back.compare_op),
+                             static_cast<int>(pass->ds.back.fail_op),
+                             static_cast<int>(pass->ds.back.depth_fail_op),
+                             static_cast<int>(pass->ds.back.pass_op),
+                             static_cast<unsigned>(pass->ds.back.compare_mask),
+                             static_cast<unsigned>(pass->ds.back.write_mask),
+                             static_cast<unsigned>(pass->ds.back.reference));
+            }
             std::fprintf(mf, "  \"vs_use_bda_attr\": %s,\n", pass->vs_use_bda_attr ? "true" : "false");
             std::fprintf(mf, "  \"frag_use_bda_tex\": %s,\n", pass->frag_use_bda_tex ? "true" : "false");
             std::fprintf(mf, "  \"fault_count\": %u,\n", gfx_fault_count);
