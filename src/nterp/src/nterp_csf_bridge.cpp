@@ -1476,18 +1476,43 @@ static LazyVulkendRouter &vulkend_router_singleton() {
 }
 #define g_vulkend_router (vulkend_router_singleton())
 
+/* Resolve the CSF SYNC_SET/SYNC_ADD flush policy.
+ * When demand-D2H (mprotect/userfaultfd) is inactive, HOST_COHERENT Vulkan memory
+ * does not require a kernel BO_SYNC/MEM_SYNC before CPU readback after a fence,
+ * so defaulting to FULL_D2H is required for soundness across both PanVK and DDK r54p3.
+ * Callers can explicitly opt into wait-only sync via VULKEND_SYNC_FULL_D2H=0. */
+static vulkend_flush_mode_t resolve_csf_sync_flush_mode(bool *out_demand_on, bool *out_async_on) {
+    const char *dd = std::getenv("VULKEND_DEMAND_D2H");
+    const char *as = std::getenv("VULKEND_ASYNC_SYNC");
+    const bool demand_on = (dd && dd[0] == '1');
+    const bool async_on = !(as && as[0] == '0');
+    if (out_demand_on) *out_demand_on = demand_on;
+    if (out_async_on) *out_async_on = async_on;
+    if (demand_on && async_on) return VULKEND_FLUSH_SUBMIT_ASYNC;
+    const char *fd = std::getenv("VULKEND_SYNC_FULL_D2H");
+    if (fd && fd[0] == '0') return VULKEND_FLUSH_WAIT_ONLY;
+    if (fd && fd[0] == '1') return VULKEND_FLUSH_FULL_D2H;
+    return VULKEND_FLUSH_FULL_D2H;
+}
+
 static void csf_vulkend_flush_hook_cb(struct csffw_emu_state *st,
                                       uint64_t /*sync_va*/,
                                       void * /*user*/) {
     static const vulkend_flush_mode_t sync_mode = []() {
-        const char *dd = std::getenv("VULKEND_DEMAND_D2H");
-        const char *as = std::getenv("VULKEND_ASYNC_SYNC");
-        const bool demand_on = (dd && dd[0] == '1');
-        const bool async_on = !(as && as[0] == '0');
-        if (demand_on && async_on) return VULKEND_FLUSH_SUBMIT_ASYNC;
-        const char *fd = std::getenv("VULKEND_SYNC_FULL_D2H");
-        if (fd && fd[0] == '1') return VULKEND_FLUSH_FULL_D2H;
-        return VULKEND_FLUSH_WAIT_ONLY;
+        bool demand_on = false;
+        bool async_on = true;
+        const vulkend_flush_mode_t mode = resolve_csf_sync_flush_mode(&demand_on, &async_on);
+        const char *dbg = std::getenv("PANTHOR_EXEC_DEBUG");
+        const char *tf = std::getenv("VULKEND_TRACE_FLUSH");
+        if ((dbg && dbg[0] == '1') || (tf && tf[0] == '1')) {
+            const char *mode_name =
+                (mode == VULKEND_FLUSH_SUBMIT_ASYNC) ? "SUBMIT_ASYNC" :
+                (mode == VULKEND_FLUSH_WAIT_ONLY)    ? "WAIT_ONLY" : "FULL_D2H";
+            std::fprintf(stderr,
+                         "[nterp_csf_bridge] SYNC_FLUSH_POLICY mode=%s demand_d2h=%d async_sync=%d\n",
+                         mode_name, demand_on ? 1 : 0, async_on ? 1 : 0);
+        }
+        return mode;
     }();
     g_vulkend_router.flush_pending(st, sync_mode);
 }

@@ -2156,4 +2156,8 @@ inline uint64_t fnv1a_bytes_64(const void *data, size_t len) {
     return h ? h : 1ULL;
 }
 
+void afbc_self_written_erase_range(uint32_t as_nr, uint64_t lo, uint64_t hi);
+bool afbc_self_written_contains_for_test(uint32_t as_nr, uint64_t va);
+void afbc_self_written_record_for_test(uint32_t as_nr, uint64_t va);
+
 } // namespace vulkend::rt

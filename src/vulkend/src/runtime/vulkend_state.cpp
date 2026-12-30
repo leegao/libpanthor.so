@@ -259,9 +259,20 @@ struct AfbcSelfWrittenTracker {
     bool contains(uint32_t as_nr, uint64_t va) {
         std::lock_guard<std::mutex> lk(mu);
         for (size_t i = 0u; i < kCap; ++i) {
-            if (ring[i].first == as_nr && ring[i].second == va) return true;
+            if (ring[i].second != 0u && ring[i].first == as_nr && ring[i].second == va) return true;
         }
         return false;
+    }
+
+    void erase_range(uint32_t as_nr, uint64_t lo, uint64_t hi) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i = 0u; i < kCap; ++i) {
+            if (ring[i].second == 0u) continue;
+            if (as_nr != UINT32_MAX && ring[i].first != as_nr) continue;
+            if (ring[i].second >= lo && ring[i].second < hi) {
+                ring[i] = {0u, 0u};
+            }
+        }
     }
 };
 
@@ -269,6 +280,8 @@ static AfbcSelfWrittenTracker &afbc_self_written_tracker() {
     static AfbcSelfWrittenTracker tracker;
     return tracker;
 }
+
+
 
 static inline uint64_t fast_hash64(const void *data, size_t n) {
     return fnv1a_bytes_64(data, n);
@@ -997,6 +1010,18 @@ static VkStencilOpState to_vk_stencil(const vulkend_stencil_op_state_t &s) {
 }
 
 } // namespace
+
+void afbc_self_written_erase_range(uint32_t as_nr, uint64_t lo, uint64_t hi) {
+    afbc_self_written_tracker().erase_range(as_nr, lo, hi);
+}
+
+bool afbc_self_written_contains_for_test(uint32_t as_nr, uint64_t va) {
+    return afbc_self_written_tracker().contains(as_nr, va);
+}
+
+void afbc_self_written_record_for_test(uint32_t as_nr, uint64_t va) {
+    afbc_self_written_tracker().record(as_nr, va);
+}
 
 namespace {
 

@@ -5913,6 +5913,7 @@ int VulkanRuntime::notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t siz
     if (mem_) {
         vulkend_mem_bda_clear_va_range(mem_, as_nr, guest_va, size_bytes);
     }
+    afbc_self_written_erase_range(as_nr, lo, hi);
 
     bool any_surface_invalidated = false;
     for (auto &kv : resident_surfaces_) {

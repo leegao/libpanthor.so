@@ -75,6 +75,9 @@ struct kbase_ko_context {
 };
 
 extern void kbase_ko_register_user_doorbell_hook(void (*fn)(void *kbdev, int doorbell_nr));
+extern void nterp_csf_bridge_flush_pending(void) __attribute__((weak));
+extern void nterp_csf_bridge_flush_va_range(uint64_t guest_va, size_t size_bytes) __attribute__((weak));
+extern void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes) __attribute__((weak));
 static pthread_mutex_t g_ko_dev_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /**
@@ -133,6 +136,28 @@ static void kbase_bo_gen_register(uint64_t va_start, uint64_t size_bytes, bool n
 	pthread_mutex_unlock(&g_kbase_bo_gen_lock);
 }
 
+static bool kbase_bo_gen_lookup_range(uint64_t gpu_va, uint64_t *out_va_start, size_t *out_size)
+{
+	if (gpu_va == 0)
+		return false;
+	bool found = false;
+	pthread_mutex_lock(&g_kbase_bo_gen_lock);
+	for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
+		if (!g_kbase_bo_gen_slots[i].in_use)
+			continue;
+		if (gpu_va >= g_kbase_bo_gen_slots[i].va_start && gpu_va < g_kbase_bo_gen_slots[i].va_end) {
+			if (out_va_start)
+				*out_va_start = g_kbase_bo_gen_slots[i].va_start;
+			if (out_size)
+				*out_size = (size_t)(g_kbase_bo_gen_slots[i].va_end - g_kbase_bo_gen_slots[i].va_start);
+			found = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_kbase_bo_gen_lock);
+	return found;
+}
+
 static void kbase_bo_gen_bump_va(uint64_t gpu_va, bool remove_entry)
 {
 	if (gpu_va == 0) {
@@ -151,6 +176,39 @@ static void kbase_bo_gen_bump_va(uint64_t gpu_va, bool remove_entry)
 		}
 	}
 	pthread_mutex_unlock(&g_kbase_bo_gen_lock);
+}
+
+/* Flush pending GPU-resident surfaces and clear BDA/AFBC caches before a kbase VA
+ * range is unmapped or freed so recycled VAs never alias stale GPU state. */
+static void kbase_ko_flush_and_unmap_va(uint64_t gpu_va, size_t size_bytes)
+{
+	if (gpu_va == 0 || size_bytes == 0)
+		return;
+	if (nterp_csf_bridge_flush_va_range)
+		nterp_csf_bridge_flush_va_range(gpu_va, size_bytes);
+	if (nterp_csf_bridge_notify_va_unmap)
+		nterp_csf_bridge_notify_va_unmap(UINT32_MAX, gpu_va, size_bytes);
+}
+
+/* Flush dirty GPU-resident surfaces covering a KBASE_IOCTL_MEM_SYNC range before
+ * CPU access, matching panthor_bo_gen_flush_bo_sync(). */
+static void kbase_ko_flush_mem_sync(const struct kbase_ioctl_mem_sync *ms)
+{
+	if (!ms)
+		return;
+	if (ms->gpu_va != 0 && ms->size > 0 && nterp_csf_bridge_flush_va_range) {
+		nterp_csf_bridge_flush_va_range(ms->gpu_va, (size_t)ms->size);
+		return;
+	}
+	uint64_t va0 = 0;
+	size_t sz0 = 0;
+	if (ms->gpu_va != 0 && kbase_bo_gen_lookup_range(ms->gpu_va, &va0, &sz0) &&
+	    sz0 > 0 && nterp_csf_bridge_flush_va_range) {
+		nterp_csf_bridge_flush_va_range(va0, sz0);
+		return;
+	}
+	if (nterp_csf_bridge_flush_pending)
+		nterp_csf_bridge_flush_pending();
 }
 
 bool kbase_emu_lookup_bo_gen(uint64_t gpu_va, size_t len, uint64_t *out_gen, bool *out_no_mmap)
@@ -1097,6 +1155,10 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 	case _IOC_NR(KBASE_IOCTL_MEM_FREE): {
 		const struct kbase_ioctl_mem_free *mf = (const struct kbase_ioctl_mem_free *)arg;
 		if (!mf) { ret = -EINVAL; break; }
+		uint64_t free_va0 = 0;
+		size_t free_sz0 = 0;
+		if (kbase_bo_gen_lookup_range(mf->gpu_addr, &free_va0, &free_sz0))
+			kbase_ko_flush_and_unmap_va(free_va0, free_sz0);
 		ret = kbase_ko_lifted_ensure_kctx(kctx->lifted_ctx);
 		if (ret == 0)
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_MEM_FREE, arg);
@@ -1119,6 +1181,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, (unsigned int)req, arg);
 		if (ret == 0 && nr == _IOC_NR(KBASE_IOCTL_MEM_SYNC)) {
 			const struct kbase_ioctl_mem_sync *ms = (const struct kbase_ioctl_mem_sync *)arg;
+			kbase_ko_flush_mem_sync(ms);
 			kbase_bo_gen_bump_va(ms->gpu_va, false);
 		}
 		if (ret == 0 && (nr == _IOC_NR(KBASE_IOCTL_MEM_COMMIT) ||
