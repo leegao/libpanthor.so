@@ -417,7 +417,7 @@ struct kbase_as {
 #define KBASE_REG_MEMATTR_INDEX(x)     (((unsigned long)(x) & 7UL) << 16)
 #define KBASE_REG_MEMATTR_VALUE(x)     (((x) & KBASE_REG_MEMATTR_MASK) >> 16)
 #define KBASE_REG_DONT_NEED            (1UL << 19)
-#define KBASE_REG_ACTIVE_JIT_ALLOC     (1UL << 20)
+#define KBASE_REG_ACTIVE_JIT_ALLOC     (1UL << 61)
 #define KBASE_REG_CSF_EVENT            (1UL << 21)
 #define KBASE_REG_PROTECTED            (1UL << 22)
 #define KBASE_REG_NO_USER_FREE         (1UL << 23)
@@ -3073,7 +3073,7 @@ static inline u8 kbase_get_lock_region_min_size_log2(const struct kbase_gpu_prop
 #define GROWABLE_FLAGS_REQUIRED (KBASE_REG_PF_GROW)
 #endif
 #ifndef BASEP_MEM_ACTIVE_JIT_ALLOC
-#define BASEP_MEM_ACTIVE_JIT_ALLOC ((base_mem_alloc_flags)1 << 61)
+#define BASEP_MEM_ACTIVE_JIT_ALLOC KBASE_REG_ACTIVE_JIT_ALLOC
 #endif
 #ifndef BASEP_MEM_PERMANENT_KERNEL_MAPPING
 #define BASEP_MEM_PERMANENT_KERNEL_MAPPING ((base_mem_alloc_flags)1 << 63)

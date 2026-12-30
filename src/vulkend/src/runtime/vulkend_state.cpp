@@ -3003,6 +3003,17 @@ bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
                     uma_buf, uma_off, tiled_bytes,
                     e.key.width, e.key.height, e.bpp, e.key.width * e.bpp, stats);
                 if (dispatched) {
+                    const uintptr_t u_lo = reinterpret_cast<uintptr_t>(uma_host_ptr);
+                    const uintptr_t u_hi = u_lo + tiled_bytes;
+                    for (auto &wkv : resident_surfaces_) {
+                        auto &we = wkv.second;
+                        if (we.watch_host_ptr == nullptr) continue;
+                        const uintptr_t w_lo = reinterpret_cast<uintptr_t>(we.watch_host_ptr);
+                        const uintptr_t w_hi = w_lo + we.watch_len;
+                        if (w_lo < u_hi && w_hi > u_lo) {
+                            unarm_surface_write_watch_locked(&we);
+                        }
+                    }
                     swb.already_in_uma = true;
                     swb.tiled_bytes = tiled_bytes;
                 }
