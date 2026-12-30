@@ -3073,7 +3073,7 @@ static inline u8 kbase_get_lock_region_min_size_log2(const struct kbase_gpu_prop
 #define GROWABLE_FLAGS_REQUIRED (KBASE_REG_PF_GROW)
 #endif
 #ifndef BASEP_MEM_ACTIVE_JIT_ALLOC
-#define BASEP_MEM_ACTIVE_JIT_ALLOC KBASE_REG_ACTIVE_JIT_ALLOC
+#define BASEP_MEM_ACTIVE_JIT_ALLOC ((base_mem_alloc_flags)1 << 61)
 #endif
 #ifndef BASEP_MEM_PERMANENT_KERNEL_MAPPING
 #define BASEP_MEM_PERMANENT_KERNEL_MAPPING ((base_mem_alloc_flags)1 << 63)
