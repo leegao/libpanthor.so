@@ -181,13 +181,14 @@ jobs:
             download "$TRACE_URL" traces/sample.gfxr
           fi
 
-      - name: Extract GFXReconstruct & firmware
+      - name: Provision PanVK, GFXReconstruct, upstream kernel sources, and firmware
         run: |
-          mkdir -p third_party/prebuilts/gfxreconstruct
-          tar -xJf predownloaded/gfxreconstruct-bookworm-amd64.tar.xz -C third_party/prebuilts/gfxreconstruct
+          python3 tools/setup_prebuilts.py --only upstream --strict
+          python3 tools/setup_prebuilts.py --only vulkan_panfrost --strict
+          python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
           mkdir -p firmware
           python3 -c '
-          import zipfile, os
+          import zipfile
           with zipfile.ZipFile("predownloaded/panthor_ko_src.zip") as z:
               for n in z.namelist():
                   if "mali_csffw.bin" in n:
@@ -200,7 +201,7 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DPANTHOR_ENABLE_VALHALL2SPIRV=ON
+            -DPANTHOR_BUILD_KERNEL_EMUS=ON
           cmake --build build --target panthor_emu v2s_cli -j"$(nproc)"
 
       - name: Run SPIR-V bloat profiler
