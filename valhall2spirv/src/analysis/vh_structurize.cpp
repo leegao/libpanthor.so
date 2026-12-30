@@ -2351,9 +2351,11 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     }
     if (use_direct_fastpath) {
         stats.direct_desc_tier = direct_plan.tier;
-        stats.direct_pka_slot_count = static_cast<uint8_t>(std::min<size_t>(direct_plan.pka_slots.size(), 16u));
-        for (uint32_t i = 0u; i < stats.direct_pka_slot_count; ++i) {
-            stats.direct_pka_fau_words[i] = direct_plan.pka_slots[i].fau_word_idx;
+        if (direct_plan.eligible_direct_pka) {
+            stats.direct_pka_slot_count = static_cast<uint8_t>(std::min<size_t>(direct_plan.pka_slots.size(), 16u));
+            for (uint32_t i = 0u; i < stats.direct_pka_slot_count; ++i) {
+                stats.direct_pka_fau_words[i] = direct_plan.pka_slots[i].fau_word_idx;
+            }
         }
     }
     if (out_stats) *out_stats = stats;

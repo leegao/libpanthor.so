@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define VULKEND_SHADER_PROVIDER_ABI_VERSION 2U
+#define VULKEND_SHADER_PROVIDER_ABI_VERSION 3U
 
 typedef enum vulkend_shader_stage {
     VULKEND_STAGE_COMPUTE  = 0,

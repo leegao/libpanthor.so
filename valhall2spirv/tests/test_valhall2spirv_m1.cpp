@@ -253,7 +253,7 @@ void test_arena_oom_guard() {
 }
 
 void test_abi_v2_and_telemetry() {
-    CHECK(VULKEND_SHADER_PROVIDER_ABI_VERSION == 2U);
+    CHECK(VULKEND_SHADER_PROVIDER_ABI_VERSION == 3U);
 
     vulkend_shader_provider_ops_t ops = valhall_to_spirv_make_vulkend_provider_ops();
     valhall_to_spirv_vulkend_ctx_t ctx{};

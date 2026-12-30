@@ -1823,27 +1823,40 @@ SpvId VhMemLower::emit_ssbo_load_bytes(SpvId ssbo_var, SpvId byte_off_u32,
         t_u32_,
         mod_.emit_shift_right_logical(t_u32_, byte_off_u32, mod_.const_u32(2u)),
         mod_.const_u32(word_idx));
-    const SpvId idxs[2] = {mod_.const_u32(0u), w_off};
-    const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, ssbo_var, idxs);
-    SpvId val = mod_.emit_load(t_u32_, ptr);
+    const SpvId idxs0[2] = {mod_.const_u32(0u), w_off};
+    const SpvId ptr0 = mod_.emit_access_chain(t_ptr_ssbo_u32_, ssbo_var, idxs0);
+    const SpvId w0 = mod_.emit_load(t_u32_, ptr0);
+    const SpvId rem = mod_.emit_bitwise_and(t_u32_, byte_off_u32, mod_.const_u32(3u));
+    const SpvId sh = mod_.emit_shift_left_logical(t_u32_, rem, mod_.const_u32(3u));
 
     if (xfer_bytes == 1u) {
-        const SpvId sh = mod_.emit_shift_left_logical(
-            t_u32_, mod_.emit_bitwise_and(t_u32_, byte_off_u32, mod_.const_u32(3u)),
-            mod_.const_u32(3u));
-        val = mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, val, sh),
-                                    mod_.const_u32(0xFFu));
+        SpvId val = mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, w0, sh),
+                                          mod_.const_u32(0xFFu));
         if (sign_ext) {
             val = mod_.emit_shift_right_arithmetic(
                 t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(24u)),
                 mod_.const_u32(24u));
         }
-    } else if (xfer_bytes == 2u) {
-        const SpvId sh = mod_.emit_shift_left_logical(
-            t_u32_, mod_.emit_bitwise_and(t_u32_, byte_off_u32, mod_.const_u32(2u)),
-            mod_.const_u32(3u));
-        val = mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, val, sh),
-                                    mod_.const_u32(0xFFFFu));
+        return val;
+    }
+
+    // Branchless cross-word little-endian extraction handles arbitrary byte alignment
+    // without emitting extra basic blocks or undefined shift-by-32.
+    const SpvId w_off1 = mod_.emit_i_add(t_u32_, w_off, mod_.const_u32(1u));
+    const SpvId idxs1[2] = {mod_.const_u32(0u), w_off1};
+    const SpvId ptr1 = mod_.emit_access_chain(t_ptr_ssbo_u32_, ssbo_var, idxs1);
+    const SpvId w1 = mod_.emit_load(t_u32_, ptr1);
+    const SpvId lo = mod_.emit_shift_right_logical(t_u32_, w0, sh);
+    const SpvId is_unaligned = mod_.emit_i_not_equal(t_bool_, rem, mod_.const_u32(0u));
+    const SpvId inv_sh = mod_.emit_i_sub(t_u32_, mod_.const_u32(32u), sh);
+    const SpvId safe_inv_sh = mod_.emit_select(t_u32_, is_unaligned, inv_sh, mod_.const_u32(0u));
+    const SpvId hi = mod_.emit_select(t_u32_, is_unaligned,
+                                      mod_.emit_shift_left_logical(t_u32_, w1, safe_inv_sh),
+                                      mod_.const_u32(0u));
+    SpvId val = mod_.emit_bitwise_or(t_u32_, lo, hi);
+
+    if (xfer_bytes == 2u) {
+        val = mod_.emit_bitwise_and(t_u32_, val, mod_.const_u32(0xFFFFu));
         if (sign_ext) {
             val = mod_.emit_shift_right_arithmetic(
                 t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(16u)),
@@ -1851,6 +1864,11 @@ SpvId VhMemLower::emit_ssbo_load_bytes(SpvId ssbo_var, SpvId byte_off_u32,
         }
     } else if (xfer_bytes == 3u) {
         val = mod_.emit_bitwise_and(t_u32_, val, mod_.const_u32(0x00FFFFFFu));
+        if (sign_ext) {
+            val = mod_.emit_shift_right_arithmetic(
+                t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(8u)),
+                mod_.const_u32(8u));
+        }
     }
     return val;
 }
@@ -1907,7 +1925,9 @@ bool VhMemLower::lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn) {
             orig.space = VhAddrSpace::Wls;
         } else if (tbl == 63u && tls_priv_arr_.valid()) {
             orig.space = VhAddrSpace::Tls;
-        } else if (!enable_gpu_desc_walk_ && tbl == 0u && idx < srt_ssbo_count_ && srt_ssbos_[idx].valid()) {
+        } else if (!enable_gpu_desc_walk_ &&
+                   !(direct_desc_plan_ && direct_desc_plan_->eligible_direct_pka) &&
+                   tbl == 0u && idx < srt_ssbo_count_ && srt_ssbos_[idx].valid()) {
             orig.space = VhAddrSpace::SrtSsbo;
             orig.binding_index = idx;
             used_ssbo_mask_ |= (1u << idx);

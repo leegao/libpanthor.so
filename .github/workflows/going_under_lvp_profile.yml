@@ -483,7 +483,7 @@ jobs:
                       return i;
                   }
               }
-              return 0;
+              return UINT32_MAX;
           }
           int main(int argc, char **argv) {
               int is_compute = 0;
@@ -545,10 +545,12 @@ jobs:
               if (vkCreateBuffer(dev, &bci, NULL, &ssbo) != VK_SUCCESS) return 4;
               VkMemoryRequirements breq;
               vkGetBufferMemoryRequirements(dev, ssbo, &breq);
+              uint32_t b_mem_type = find_mem_type(&mp, breq.memoryTypeBits,
+                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+              if (b_mem_type == UINT32_MAX) return 4;
               VkMemoryAllocateInfo bmai = {
                   .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = breq.size,
-                  .memoryTypeIndex = find_mem_type(&mp, breq.memoryTypeBits,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+                  .memoryTypeIndex = b_mem_type,
               };
               VkDeviceMemory ssbo_mem = VK_NULL_HANDLE;
               if (vkAllocateMemory(dev, &bmai, NULL, &ssbo_mem) != VK_SUCCESS) return 4;
@@ -572,9 +574,11 @@ jobs:
               if (vkCreateImage(dev, &rt_ici, NULL, &tex_img) != VK_SUCCESS) return 5;
               VkMemoryRequirements ireq;
               vkGetImageMemoryRequirements(dev, rt_img, &ireq);
+              uint32_t i_mem_type = find_mem_type(&mp, ireq.memoryTypeBits, 0);
+              if (i_mem_type == UINT32_MAX) return 5;
               VkMemoryAllocateInfo imai = {
                   .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = ireq.size,
-                  .memoryTypeIndex = find_mem_type(&mp, ireq.memoryTypeBits, 0),
+                  .memoryTypeIndex = i_mem_type,
               };
               VkDeviceMemory rt_mem = VK_NULL_HANDLE, tex_mem = VK_NULL_HANDLE;
               vkAllocateMemory(dev, &imai, NULL, &rt_mem);
@@ -747,9 +751,11 @@ jobs:
               }
               double t1 = now_s();
               if (r != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
-                  printf("rc=%d p1_nir=%.3fs p2_jit=0.000s warm=0.000s total=%.3fs\n", r, t1 - t0, t1 - t0);
+                  printf("rc=%d p1_nir=%.3fs p2_jit=0.000s p2_cold=0.000s warm=0.000s total=%.3fs\n", r, t1 - t0, t1 - t0);
                   return 0;
               }
+              printf("p1_done=%.3fs\n", t1 - t0);
+              fflush(stdout);
 
               /* Phase 2: Record and submit a real 1x1 fullscreen draw / dispatch to trigger Lavapipe lazy LLVM JIT. */
               VkCommandPoolCreateInfo cpci = {
@@ -823,8 +829,12 @@ jobs:
               }
               double t5 = now_s();
 
-              printf("rc=%d p1_nir=%.3fs p2_jit=%.3fs warm=%.3fs total=%.3fs\n",
-                     r, t1 - t0, t3 - t2, t5 - t4, (t1 - t0) + (t3 - t2));
+              double p1 = t1 - t0;
+              double p2_cold = t3 - t2;
+              double warm = t5 - t4;
+              double p2_jit = (p2_cold > warm) ? (p2_cold - warm) : 0.0;
+              printf("rc=%d p1_nir=%.3fs p2_jit=%.3fs p2_cold=%.3fs warm=%.3fs total=%.3fs\n",
+                     r, p1, p2_jit, p2_cold, warm, p1 + p2_jit);
               return 0;
           }
           EOF
@@ -894,6 +904,7 @@ jobs:
           env = os.environ.copy()
           env["VK_ICD_FILENAMES"] = sorted(glob.glob("/usr/share/vulkan/icd.d/lvp_icd*.json"))[0]
           env["LP_NUM_THREADS"] = "1"
+          env["MESA_SHADER_CACHE_DISABLE"] = "true"
           files = sorted(glob.glob("prof_out/shaders/*.spv"), key=os.path.getsize, reverse=True)
 
           def classify(name):
@@ -914,17 +925,24 @@ jobs:
               kb = os.path.getsize(p) / 1024.0
               try:
                   out = subprocess.check_output(args, env=env, text=True, timeout=90, stderr=subprocess.DEVNULL).strip()
-                  m = re.search(r"rc=(-?\d+)\s+p1_nir=([0-9.]+)s\s+p2_jit=([0-9.]+)s\s+warm=([0-9.]+)s\s+total=([0-9.]+)s", out)
+                  m = re.search(r"rc=(-?\d+)\s+p1_nir=([0-9.]+)s\s+p2_jit=([0-9.]+)s\s+p2_cold=([0-9.]+)s\s+warm=([0-9.]+)s\s+total=([0-9.]+)s", out)
                   if m:
                       return {
                           "name": name, "stage": stage, "kb": round(kb, 1),
                           "rc": int(m.group(1)), "p1_nir_s": float(m.group(2)),
-                          "p2_jit_s": float(m.group(3)), "warm_s": float(m.group(4)),
-                          "total_s": float(m.group(5)), "timeout": False,
+                          "p2_jit_s": float(m.group(3)), "p2_cold_s": float(m.group(4)),
+                          "warm_s": float(m.group(5)), "total_s": float(m.group(6)),
+                          "timeout": False, "timeout_stage": None,
                       }
-                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": -99, "p1_nir_s": 0.0, "p2_jit_s": 0.0, "warm_s": 0.0, "total_s": 0.0, "timeout": False, "err": out}
-              except subprocess.TimeoutExpired:
-                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": 124, "p1_nir_s": 0.0, "p2_jit_s": 90.0, "warm_s": 0.0, "total_s": 90.0, "timeout": True}
+                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": -99, "p1_nir_s": 0.0, "p2_jit_s": 0.0, "p2_cold_s": 0.0, "warm_s": 0.0, "total_s": 0.0, "timeout": False, "timeout_stage": None, "err": out}
+              except subprocess.TimeoutExpired as te:
+                  partial = te.output.decode("utf-8", errors="replace") if isinstance(te.output, (bytes, bytearray)) else (te.output or "")
+                  mp1 = re.search(r"p1_done=([0-9.]+)s", partial)
+                  if mp1:
+                      p1_s = float(mp1.group(1))
+                      p2_s = max(0.0, 90.0 - p1_s)
+                      return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": 124, "p1_nir_s": p1_s, "p2_jit_s": round(p2_s, 3), "p2_cold_s": round(p2_s, 3), "warm_s": 0.0, "total_s": 90.0, "timeout": True, "timeout_stage": "p2_jit"}
+                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": 124, "p1_nir_s": 90.0, "p2_jit_s": 0.0, "p2_cold_s": 0.0, "warm_s": 0.0, "total_s": 90.0, "timeout": True, "timeout_stage": "p1_nir"}
               except Exception as e:
                   return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": -98, "p1_nir_s": 0.0, "p2_jit_s": 0.0, "warm_s": 0.0, "total_s": 0.0, "timeout": False, "err": str(e)}
 

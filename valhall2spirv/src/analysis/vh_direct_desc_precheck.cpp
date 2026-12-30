@@ -24,10 +24,75 @@ void scan_cfg_direct_desc(const VhCfg &cfg,
                           VhShaderStage stage,
                           VhDirectDescPlan &plan) noexcept {
     const bool is_vertex = (stage == VhShaderStage::Vertex);
-    std::array<bool, 64> reg_is_idvs_or_local{};
+    const size_t nblocks = cfg.blocks.size();
+    std::vector<std::array<bool, 64>> in_idvs(nblocks);
+    std::vector<std::array<bool, 64>> out_idvs(nblocks);
+    std::vector<bool> visited(nblocks, false);
+    for (auto &a : in_idvs) a.fill(false);
+    for (auto &a : out_idvs) a.fill(false);
 
-    for (const auto &bb : cfg.blocks) {
-        reg_is_idvs_or_local.fill(false);
+    // Sound forward intersection dataflow for IDVS (table 60/61 in VS) and WLS/TLS (table 62/63) base regs.
+    bool changed = true;
+    for (uint32_t iter = 0u; changed && iter < 8u; ++iter) {
+        changed = false;
+        for (size_t bi = 0; bi < nblocks; ++bi) {
+            const auto &bb = cfg.blocks[bi];
+            std::array<bool, 64> cur{};
+            if (bi == 0 || bb.preds.empty()) {
+                cur.fill(false);
+            } else {
+                cur.fill(true);
+                bool any_pred = false;
+                for (uint32_t pred : bb.preds) {
+                    if (pred < nblocks && visited[pred]) {
+                        any_pred = true;
+                        for (size_t r = 0; r < 64; ++r) {
+                            cur[r] = cur[r] && out_idvs[pred][r];
+                        }
+                    }
+                }
+                if (!any_pred) cur.fill(false);
+            }
+            in_idvs[bi] = cur;
+            const uint32_t body_end = bb.term_is_branch_insn ? (bb.end_pc - 1u) : bb.end_pc;
+            for (uint32_t pc = bb.start_pc; pc < body_end; ++pc) {
+                const VhInsn &insn = cfg.insns[pc];
+                if (insn.opcode >= kVhTotalSpecs) continue;
+                const VhLowerRule &rule = kVhLowerRules[insn.opcode];
+                if (rule.dispatch == VH_LDISP_MEM && rule.op == VH_LOP_LEA_BUF) {
+                    const uint32_t tbl = decode_lea_buf_table_precheck(insn.raw);
+                    const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                         : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                    if (dst < 64u) {
+                        const bool ok = ((tbl == 60u || tbl == 61u) && is_vertex) || (tbl == 62u || tbl == 63u);
+                        cur[dst] = ok;
+                        if (dst + 1u < 64u) cur[dst + 1u] = false;
+                    }
+                    continue;
+                }
+                const VhOpMeta &meta = kVhOpMeta[insn.opcode];
+                if (meta.dest_kind != VH_DEST_NONE && meta.dst_w > 0u) {
+                    const uint8_t dst = (insn.dst < 64u) ? insn.dst
+                                                         : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
+                    if (dst < 64u) {
+                        cur[dst] = false;
+                        if (meta.dest_kind == VH_DEST_FULL64 && dst + 1u < 64u) {
+                            cur[dst + 1u] = false;
+                        }
+                    }
+                }
+            }
+            if (!visited[bi] || cur != out_idvs[bi]) {
+                out_idvs[bi] = cur;
+                visited[bi] = true;
+                changed = true;
+            }
+        }
+    }
+
+    for (size_t bi = 0; bi < nblocks; ++bi) {
+        const auto &bb = cfg.blocks[bi];
+        std::array<bool, 64> reg_is_idvs_or_local = in_idvs[bi];
         const uint32_t body_end = bb.term_is_branch_insn ? (bb.end_pc - 1u) : bb.end_pc;
         for (uint32_t pc = bb.start_pc; pc < body_end; ++pc) {
             const VhInsn &insn = cfg.insns[pc];
@@ -73,7 +138,7 @@ void scan_cfg_direct_desc(const VhCfg &cfg,
                 const uint32_t tbl = decode_lea_buf_table_precheck(insn.raw);
                 const uint8_t dst = (insn.dst < 64u) ? insn.dst
                                                      : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-                if (tbl == 61u && is_vertex) {
+                if ((tbl == 60u || tbl == 61u) && is_vertex) {
                     ++plan.idvs_buf_ops;
                     if (dst < 64u) reg_is_idvs_or_local[dst] = true;
                 } else if (tbl == 62u || tbl == 63u) {
@@ -125,9 +190,7 @@ void scan_cfg_direct_desc(const VhCfg &cfg,
                 const uint8_t s0 = (has_src0 && insn.src[0] < 128u)
                                        ? static_cast<uint8_t>(insn.src[0] & 0x3Fu)
                                        : 0xFFu;
-                const bool is_idvs_store = is_vertex &&
-                                           ((has_src0 && s0 < 64u && reg_is_idvs_or_local[s0]) ||
-                                            plan.idvs_buf_ops > 0u);
+                const bool is_idvs_store = (has_src0 && s0 < 64u && reg_is_idvs_or_local[s0]);
                 if (!is_idvs_store) {
                     ++plan.raw_store_ops;
                 }
