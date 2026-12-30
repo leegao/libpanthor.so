@@ -7336,6 +7336,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     } else {
         vk_.reset_desc_pool(device_, desc_pool_, 0);
+        frame_slots_[0].direct_dummy_buf = {};
+        frame_slots_[0].direct_buf_cache.clear();
+        frame_slots_[0].direct_set1_cache.clear();
     }
     /* Phase 8E: Zero-allocation steady-state descriptors via VK_KHR_push_descriptor (Set 0)
      * + persistent Set 1/2/3 caches (0 vkAllocateDescriptorSets per steady-state draw). */
@@ -7429,12 +7432,24 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
 
         const size_t ssbo_align = std::max<size_t>(64u, static_cast<size_t>(min_ssbo_offset_align_));
-        ArenaAllocation direct_dummy{};
-        bool direct_ok = arena_alloc(256u, ssbo_align, &direct_dummy, stats);
+        VkDescriptorBufferInfo dummy_bi{};
+        bool direct_ok = true;
+        if (can_batch_gfx && frame_slots_[active_slot_].direct_dummy_buf.buffer != VK_NULL_HANDLE) {
+            dummy_bi = frame_slots_[active_slot_].direct_dummy_buf;
+        } else {
+            ArenaAllocation direct_dummy{};
+            direct_ok = arena_alloc(256u, ssbo_align, &direct_dummy, stats);
+            if (direct_ok) {
+                std::memset(direct_dummy.cpu_ptr, 0, 256u);
+                dummy_bi = {direct_dummy.buffer, direct_dummy.offset, 256u};
+                if (can_batch_gfx) {
+                    frame_slots_[active_slot_].direct_dummy_buf = dummy_bi;
+                }
+            }
+        }
         if (direct_ok) {
-            std::memset(direct_dummy.cpu_ptr, 0, 256u);
             for (uint32_t i = 0; i < kDirectSet1Bindings; ++i) {
-                s1_direct_bufs[i] = {direct_dummy.buffer, direct_dummy.offset, 256u};
+                s1_direct_bufs[i] = dummy_bi;
             }
         }
         struct DirectStagedBuf {
@@ -7490,18 +7505,49 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 }
             }
             const size_t alloc_bytes = std::max<size_t>(16u, (static_cast<size_t>(buf_size) + 15u) & ~size_t(15u));
+            const uint64_t cache_key =
+                (buf_addr * 0x9E3779B97F4A7C15ULL) ^
+                (buf_size * 0xBF58476D1CE4E5B9ULL) ^
+                (static_cast<uint64_t>(pass->as_nr) * 0x94D049BB133111EBULL);
+            const bool try_buf_cache = can_batch_gfx && buf_size <= 65536ULL;
+            if (try_buf_cache) {
+                if (direct_pka_scratch_.size() < static_cast<size_t>(buf_size)) {
+                    direct_pka_scratch_.resize(static_cast<size_t>(buf_size));
+                }
+                if (!vulkend_mem_read(mem_, pass->as_nr, buf_addr, direct_pka_scratch_.data(),
+                                      static_cast<size_t>(buf_size), VULKEND_ACCESS_READ).ok) {
+                    return false;
+                }
+                auto &bcache = frame_slots_[active_slot_].direct_buf_cache;
+                auto it = bcache.find(cache_key);
+                if (it != bcache.end() && it->second.info.range == alloc_bytes &&
+                    it->second.cpu_ptr != nullptr &&
+                    std::memcmp(it->second.cpu_ptr, direct_pka_scratch_.data(),
+                                static_cast<size_t>(buf_size)) == 0) {
+                    direct_staged.push_back({buf_addr, buf_size, it->second.info});
+                    s1_direct_bufs[binding_idx] = it->second.info;
+                    return true;
+                }
+            }
             ArenaAllocation alloc{};
             if (!arena_alloc(alloc_bytes, ssbo_align, &alloc, stats)) return false;
             if (min_ssbo_offset_align_ > 1u && (alloc.offset % min_ssbo_offset_align_) != 0u) return false;
-            if (!vulkend_mem_read(mem_, pass->as_nr, buf_addr, alloc.cpu_ptr,
-                                  static_cast<size_t>(buf_size), VULKEND_ACCESS_READ).ok) {
-                return false;
+            if (try_buf_cache) {
+                std::memcpy(alloc.cpu_ptr, direct_pka_scratch_.data(), static_cast<size_t>(buf_size));
+            } else {
+                if (!vulkend_mem_read(mem_, pass->as_nr, buf_addr, alloc.cpu_ptr,
+                                      static_cast<size_t>(buf_size), VULKEND_ACCESS_READ).ok) {
+                    return false;
+                }
             }
             if (alloc_bytes > static_cast<size_t>(buf_size)) {
                 std::memset(static_cast<uint8_t *>(alloc.cpu_ptr) + buf_size, 0,
                             alloc_bytes - static_cast<size_t>(buf_size));
             }
             VkDescriptorBufferInfo bi{alloc.buffer, alloc.offset, alloc_bytes};
+            if (try_buf_cache) {
+                frame_slots_[active_slot_].direct_buf_cache[cache_key] = {bi, alloc.cpu_ptr};
+            }
             direct_staged.push_back({buf_addr, buf_size, bi});
             s1_direct_bufs[binding_idx] = bi;
             return true;
@@ -7527,6 +7573,12 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (direct_ok) {
             use_direct_set1 = true;
             prof_totals_.direct_pka_draws++;
+            if (!pso.vs_uses_bda) {
+                prof_totals_.direct_zero_bda_vs_draws++;
+            }
+            if (!pso.fs_uses_bda) {
+                prof_totals_.direct_zero_bda_fs_draws++;
+            }
             if (!pso.vs_uses_bda && !pso.fs_uses_bda) {
                 prof_totals_.direct_zero_bda_draws++;
             }
@@ -7545,7 +7597,22 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     VkDescriptorSet sets[4] = {};
     VkDescriptorPool active_dp = can_batch_gfx ? frame_slots_[active_slot_].desc_pool : desc_pool_;
     const bool use_push_set0 = has_push_desc_ && vk_.cmd_push_desc_set != nullptr;
-    if (!use_direct_set1 && persistent_set1_ != VK_NULL_HANDLE) sets[1] = persistent_set1_;
+    bool direct_set1_cache_hit = false;
+    FrameSlot::DirectSet1Key direct_set1_key{};
+    if (!use_direct_set1 && persistent_set1_ != VK_NULL_HANDLE) {
+        sets[1] = persistent_set1_;
+    } else if (use_direct_set1 && can_batch_gfx) {
+        for (uint32_t i = 0u; i < kDirectSet1Bindings; ++i) {
+            direct_set1_key.bufs[i] = s1_direct_bufs[i];
+        }
+        const auto &scache = frame_slots_[active_slot_].direct_set1_cache;
+        auto it = scache.find(direct_set1_key);
+        if (it != scache.end()) {
+            sets[1] = it->second;
+            direct_set1_cache_hit = true;
+            prof_totals_.direct_set1_cache_hits++;
+        }
+    }
     if (all_tex_persistent) {
         sets[2] = acquire_persistent_gfx_set2_locked(bound_tex_views, bound_samplers, stats);
     }
@@ -7586,7 +7653,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             wcnt++;
         }
     }
-    if (use_direct_set1) {
+    if (use_direct_set1 && !direct_set1_cache_hit) {
+        if (can_batch_gfx && sets[1] != VK_NULL_HANDLE) {
+            frame_slots_[active_slot_].direct_set1_cache.emplace(direct_set1_key, sets[1]);
+        }
         for (uint32_t i = 0; i < kDirectSet1Bindings; ++i) {
             writes[wcnt].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[wcnt].dstSet = sets[1];

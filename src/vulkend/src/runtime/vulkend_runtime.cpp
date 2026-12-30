@@ -2043,7 +2043,7 @@ void VulkanRuntime::init_env_config() {
     env_.selective_optimal_rt = env_bool("VULKEND_SELECTIVE_OPTIMAL_RT", true);
     /* P9.1 (v159): Direct-to-swapchain rendering on Path B (zero vkCmdCopyImage); default ON. */
     env_.host_present_direct = env_bool("VULKEND_HOST_PRESENT_DIRECT", true);
-    env_.direct_desc_fastpath = env_bool("VULKEND_DIRECT_DESC_FASTPATH", false);
+    env_.direct_desc_fastpath = env_bool("VULKEND_DIRECT_DESC_FASTPATH", true);
     env_.async_uma_writes = env_bool("VULKEND_ASYNC_UMA_WRITES", true);
     env_.fast_uma_desc = env_bool("VULKEND_FAST_UMA_DESC", false);
     env_.persistent_gpu_pt = env_bool("VULKEND_PERSISTENT_GPU_PT", env_.fast_uma_desc);
@@ -2387,7 +2387,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu "
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
-                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_pka_fallbacks=%llu\n",
+                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2527,7 +2527,10 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      env_.bda_tlb ? 1u : 0u,
                      static_cast<unsigned long long>(prof_totals_.direct_pka_draws),
                      static_cast<unsigned long long>(prof_totals_.direct_zero_bda_draws),
-                     static_cast<unsigned long long>(prof_totals_.direct_pka_fallbacks));
+                     static_cast<unsigned long long>(prof_totals_.direct_zero_bda_vs_draws),
+                     static_cast<unsigned long long>(prof_totals_.direct_zero_bda_fs_draws),
+                     static_cast<unsigned long long>(prof_totals_.direct_pka_fallbacks),
+                     static_cast<unsigned long long>(prof_totals_.direct_set1_cache_hits));
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
             const double gfx_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kGfxPass)];
             const uint64_t gfx_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kGfxPass)];
@@ -3842,6 +3845,9 @@ bool VulkanRuntime::ensure_batch_open_locked() {
 
     vk_.reset_cmd_pool(device_, slot.cmd_pool, 0);
     vk_.reset_desc_pool(device_, slot.desc_pool, 0);
+    slot.direct_dummy_buf = {};
+    slot.direct_buf_cache.clear();
+    slot.direct_set1_cache.clear();
 
     bool any_other_inflight = false;
     for (uint32_t si = 0; si < max_inflight_; ++si) {

@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace v2s {
@@ -192,6 +193,7 @@ public:
     // Hash-interned constant constructors (unbounded; replaces MAX_DYN_CONSTS 64U)
     SpvId const_bool(bool value);
     SpvId const_u32(uint32_t value);
+    bool try_get_const_u32(SpvId id, uint32_t *out_value) const noexcept;
     SpvId const_i32(int32_t value);
     SpvId const_u64(uint64_t value);
     SpvId const_f32(float value);
@@ -238,6 +240,7 @@ private:
     SpvWordStream sections_[static_cast<size_t>(SpvSection::Count)];
     SpvInternTable type_intern_;
     SpvInternTable const_intern_;
+    std::unordered_map<uint32_t, uint32_t> const_u32_values_;
 
     std::vector<spv::Capability> capabilities_;
     std::vector<std::string> extensions_;

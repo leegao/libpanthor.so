@@ -3674,7 +3674,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         }
 
         *td = vulkend_texture_desc_t{};
-        td->slot = idx & 15u;
+        td->slot = idx & 31u;
         td->view_type = view_type;
         td->mali_format = mali_code;
         td->srgb = tex_srgb;
@@ -3768,7 +3768,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
         };
         *sd = vulkend_sampler_desc_t{};
-        sd->slot = smp_idx & 15u;
+        sd->slot = smp_idx & 31u;
         sd->min_filter = VK_FILTER_LINEAR;
         sd->mag_filter = VK_FILTER_LINEAR;
         sd->mip_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -4159,11 +4159,22 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             frag_var_mask |= 0xFFFFu;
         }
         bool frag_uses_tex = false;
-        bool frag_tex_is_fetch = false;
         bool frag_use_bda_tex = fscan->sets_bda_tex;
-        uint32_t frag_tex_dim = 1u;
-        bool frag_tex_arr = false;
-        uint32_t tex_tbl = 0u, tex_idx = 0u, smp_tbl = 0u, smp_idx = 0u;
+        struct StagedTexReq {
+            uint32_t tex_tbl;
+            uint32_t tex_idx;
+            uint32_t smp_tbl;
+            uint32_t smp_idx;
+            uint32_t tdim;
+            bool tarr;
+            bool is_fetch;
+        };
+        std::vector<StagedTexReq> tex_reqs;
+        tex_reqs.reserve(fscan->tex_sites.size());
+        bool tex_slot_used[32] = {};
+        uint64_t tex_slot_key[32] = {};
+        bool smp_slot_used[32] = {};
+        uint64_t smp_slot_key[32] = {};
         for (const auto &ts : fscan->tex_sites) {
             uint64_t handle = 0ULL;
             bool gpr_handle = false;
@@ -4205,43 +4216,100 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 cur_smp_tbl = (lo >> 11) & 0x1Fu;
                 cur_smp_idx = lo & 0x7FFu;
             }
-            if (!frag_uses_tex) {
-                frag_uses_tex = true;
-                frag_tex_is_fetch = ts.is_fetch;
-                frag_tex_dim = ts.tdim;
-                frag_tex_arr = ts.tarr;
-                tex_tbl = cur_tex_tbl;
-                tex_idx = cur_tex_idx;
-                smp_tbl = cur_smp_tbl;
-                smp_idx = cur_smp_idx;
-            } else if (!frag_use_bda_tex) {
-                const bool same_binding =
-                    !gpr_handle &&
-                    cur_tex_tbl == tex_tbl && cur_tex_idx == tex_idx &&
-                    cur_smp_tbl == smp_tbl && cur_smp_idx == smp_idx &&
-                    ts.tdim == frag_tex_dim && ts.tarr == frag_tex_arr;
-                if (!same_binding) {
+            frag_uses_tex = true;
+            if (frag_use_bda_tex || gpr_handle) continue;
+
+            const uint32_t tslot = cur_tex_idx & 31u;
+            const uint32_t sslot = cur_smp_idx & 31u;
+            const uint64_t tkey =
+                (static_cast<uint64_t>(cur_tex_tbl) << 24) |
+                static_cast<uint64_t>(cur_tex_idx) |
+                (static_cast<uint64_t>(ts.tdim & 3u) << 30) |
+                (static_cast<uint64_t>(ts.tarr ? 1u : 0u) << 32);
+            const uint64_t skey =
+                (static_cast<uint64_t>(cur_smp_tbl) << 24) |
+                static_cast<uint64_t>(cur_smp_idx);
+
+            bool conflict = false;
+            if (tex_slot_used[tslot] && tex_slot_key[tslot] != tkey) conflict = true;
+            if (!ts.is_fetch && smp_slot_used[sslot] && smp_slot_key[sslot] != skey) conflict = true;
+            if (conflict) {
+                if (d.frag_srt_va != 0u) {
+                    frag_use_bda_tex = true;
+                } else {
+                    return reject("multi_tex", i);
+                }
+                continue;
+            }
+
+            const bool new_tex = !tex_slot_used[tslot];
+            const bool new_smp = !ts.is_fetch && !smp_slot_used[sslot];
+            if (new_tex) {
+                tex_slot_used[tslot] = true;
+                tex_slot_key[tslot] = tkey;
+            }
+            if (new_smp) {
+                smp_slot_used[sslot] = true;
+                smp_slot_key[sslot] = skey;
+            }
+            if (new_tex || new_smp) {
+                tex_reqs.push_back({cur_tex_tbl, cur_tex_idx, cur_smp_tbl, cur_smp_idx,
+                                    ts.tdim, ts.tarr, ts.is_fetch});
+            }
+        }
+
+        if (frag_uses_tex && !frag_use_bda_tex && tex_reqs.size() > 1u) {
+            for (const auto &tr : tex_reqs) {
+                if (tr.tdim != 1u || tr.tarr) {
                     if (d.frag_srt_va != 0u) {
                         frag_use_bda_tex = true;
                     } else {
-                        return reject("multi_tex", i);
+                        return reject("multi_tex_dim", i);
                     }
+                    break;
                 }
             }
         }
 
         if (frag_uses_tex && !frag_use_bda_tex) {
-            vulkend_texture_desc_t td{};
-            vulkend_sampler_desc_t sd{};
-            if (!stage_srt_2d_texture(d.frag_srt_va, tex_tbl, tex_idx, smp_tbl, smp_idx, frag_tex_dim, frag_tex_arr, frag_tex_is_fetch, &td, &sd)) {
+            std::vector<vulkend_texture_desc_t> staged_tds;
+            std::vector<vulkend_sampler_desc_t> staged_sds;
+            staged_tds.reserve(tex_reqs.size());
+            staged_sds.reserve(tex_reqs.size());
+            bool pushed_tex_slot[32] = {};
+            bool pushed_smp_slot[32] = {};
+            bool stage_ok = true;
+            uint32_t fail_tbl = 0u, fail_idx = 0u;
+            for (const auto &tr : tex_reqs) {
+                vulkend_texture_desc_t td{};
+                vulkend_sampler_desc_t sd{};
+                if (!stage_srt_2d_texture(d.frag_srt_va, tr.tex_tbl, tr.tex_idx, tr.smp_tbl, tr.smp_idx,
+                                          tr.tdim, tr.tarr, tr.is_fetch, &td, &sd)) {
+                    stage_ok = false;
+                    fail_tbl = tr.tex_tbl;
+                    fail_idx = tr.tex_idx;
+                    break;
+                }
+                const uint32_t tslot = td.slot & 31u;
+                const uint32_t sslot = sd.slot & 31u;
+                if (!pushed_tex_slot[tslot]) {
+                    pushed_tex_slot[tslot] = true;
+                    staged_tds.push_back(td);
+                }
+                if (!tr.is_fetch && !pushed_smp_slot[sslot]) {
+                    pushed_smp_slot[sslot] = true;
+                    staged_sds.push_back(sd);
+                }
+            }
+            if (!stage_ok) {
                 if (d.frag_srt_va != 0u) {
                     frag_use_bda_tex = true;
                 } else {
-                    return reject("tex_stage", tex_tbl, tex_idx);
+                    return reject("tex_stage", fail_tbl, fail_idx);
                 }
             } else {
-                out->tex_descs[i].push_back(td);
-                out->samp_descs[i].push_back(sd);
+                for (const auto &td : staged_tds) out->tex_descs[i].push_back(td);
+                for (const auto &sd : staged_sds) out->samp_descs[i].push_back(sd);
             }
         }
 

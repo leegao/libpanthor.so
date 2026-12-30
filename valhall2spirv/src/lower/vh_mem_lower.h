@@ -289,6 +289,8 @@ private:
 
     SpvId emit_ssbo_load_bytes(SpvId ssbo_var, SpvId byte_off_u32, uint32_t xfer_bytes,
                                bool sign_ext, uint32_t word_idx);
+    void emit_ssbo_load_vec(SpvId ssbo_var, SpvId byte_off_u32, uint32_t xfer_bytes,
+                            bool sign_ext, uint32_t nregs, SpvId *out_words);
     void emit_ssbo_store_bytes(SpvId ssbo_var, SpvId byte_off_u32, uint32_t xfer_bytes,
                                const SpvId *words, uint32_t nregs);
     SpvId emit_array_load_u32(SpvId arr_var, spv::StorageClass sc, uint32_t arr_words, SpvId word_idx);

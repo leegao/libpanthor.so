@@ -494,7 +494,16 @@ SpvId SpvModule::const_u32(uint32_t value) {
     }
     const SpvId id = emit_constant(uty, value);
     const_intern_.insert(key, 3u, id.raw());
+    const_u32_values_[id.raw()] = value;
     return id;
+}
+
+bool SpvModule::try_get_const_u32(SpvId id, uint32_t *out_value) const noexcept {
+    if (!id.valid()) return false;
+    auto it = const_u32_values_.find(id.raw());
+    if (it == const_u32_values_.end()) return false;
+    if (out_value) *out_value = it->second;
+    return true;
 }
 
 SpvId SpvModule::const_i32(int32_t value) {

@@ -812,7 +812,10 @@ struct VulkendProfTotals {
     uint64_t coalesced_submits = 0;
     uint64_t direct_pka_draws = 0;
     uint64_t direct_zero_bda_draws = 0;
+    uint64_t direct_zero_bda_vs_draws = 0;
+    uint64_t direct_zero_bda_fs_draws = 0;
     uint64_t direct_pka_fallbacks = 0;
+    uint64_t direct_set1_cache_hits = 0;
     /* v152 P4.12 SRDT parse timing attribution (split out of vb_ib_ms) */
     double srdt_parse_ms = 0.0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
@@ -915,7 +918,7 @@ struct VulkendEnvConfig {
     bool lazy_flush_explicit = false;
     bool selective_optimal_rt = true;
     bool host_present_direct = true;
-    bool direct_desc_fastpath = false;
+    bool direct_desc_fastpath = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -988,6 +991,40 @@ struct FrameSlot {
     std::vector<VkFramebuffer> deferred_framebuffers;
     std::vector<std::pair<uint8_t *, size_t>> bda_snaps;
     std::vector<uint32_t> bda_as_nrs;
+    struct DirectBufEntry {
+        VkDescriptorBufferInfo info{};
+        const void *cpu_ptr = nullptr;
+    };
+    struct DirectSet1Key {
+        VkDescriptorBufferInfo bufs[16];
+        bool operator==(const DirectSet1Key &o) const noexcept {
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                if (bufs[i].buffer != o.bufs[i].buffer ||
+                    bufs[i].offset != o.bufs[i].offset ||
+                    bufs[i].range != o.bufs[i].range) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+    struct DirectSet1KeyHash {
+        size_t operator()(const DirectSet1Key &k) const noexcept {
+            uint64_t h = 0x9E3779B97F4A7C15ULL;
+            auto mix = [&](uint64_t v) {
+                h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+            };
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                mix(reinterpret_cast<uint64_t>(k.bufs[i].buffer));
+                mix(static_cast<uint64_t>(k.bufs[i].offset));
+                mix(static_cast<uint64_t>(k.bufs[i].range));
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    VkDescriptorBufferInfo direct_dummy_buf{};
+    std::unordered_map<uint64_t, DirectBufEntry> direct_buf_cache;
+    std::unordered_map<DirectSet1Key, VkDescriptorSet, DirectSet1KeyHash> direct_set1_cache;
 };
 
 /** Track IDs used in Perfetto Chrome-JSON traces emitted via VULKEND_TRACE_JSON. */
@@ -1923,6 +1960,7 @@ private:
     VkDescriptorSet persistent_set1_ = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, VkDescriptorSet> cached_gfx_set2_;
     std::unordered_map<uint64_t, VkDescriptorSet> cached_gfx_set3_;
+    std::vector<uint8_t> direct_pka_scratch_;
     std::atomic<bool> device_lost_{false};
     bool check_vk_device_lost(const char *op, VkResult vr);
     bool persistent_desc_reset_pending_ = false;

@@ -1326,6 +1326,185 @@ void test_v205_direct_desc_review_fixes(LavapipeM4Runner &vk) {
     std::printf("[PASS] v205 Direct-Descriptor Review Fixes (#1 IDVS dataflow, #3 unaligned LD_PKA live, #4 slot-count guard, IDVS secondary FAU offset)\n");
 }
 
+void test_v206_emit_ssbo_load_vec(LavapipeM4Runner &vk) {
+    auto encode_ld_pka_i128 = [](uint8_t dst, uint8_t off_src, uint8_t pkt_src, uint8_t flow = 0u) -> uint64_t {
+        return 0x006a80f838000000ULL |
+               (static_cast<uint64_t>(flow & 0xFu) << 59) |
+               (static_cast<uint64_t>(dst & 0x3Fu) << 40) |
+               (4ULL << 33) |
+               (static_cast<uint64_t>(pkt_src) << 8) |
+               static_cast<uint64_t>(off_src);
+    };
+
+    /* 1. Compile-time constant aligned LD_PKA.i128 (off_src = 0xC0 = 0):
+     *    must emit 0 OpSelect in main() and load 4 words bit-exactly on Lavapipe. */
+    {
+        std::vector<uint64_t> prog = {
+            encode_vh_op(nterp::NTERP_OP_MOV_i32, 0u, 0x80u | 0u, 0u, 0u, 0u),
+            encode_vh_op(nterp::NTERP_OP_MOV_i32, 1u, 0x80u | 1u, 0u, 0u, 0u),
+            encode_ld_pka_i128(4u, 0xC0u, 0x82u, 0u),
+            encode_vh_op(nterp::NTERP_OP_STORE_i128, 4u, 0u, 0u, 0u, 15u),
+        };
+
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.enable_direct_desc_fastpath = true;
+        opts.workgroup_size[0] = 1u;
+        v2s::VhCfgTranslateStats stats{};
+        std::vector<uint32_t> spv;
+        CHECK(v2s::vh_translate_compute_cfg(prog.data(), prog.size(), opts, spv, &stats, nullptr) ==
+              v2s::VhCfgStatus::Ok);
+        validate_spv_or_die(spv, "v206_const_aligned_ld_pka_i128");
+        CHECK(stats.direct_pka_slot_count == 1u);
+        CHECK(stats.direct_pka_fau_words[0] == 2u);
+
+        uint32_t fn_count = 0u;
+        for (size_t wi = 5u; wi < spv.size(); ) {
+            const uint32_t wc = spv[wi] >> 16;
+            const uint32_t op = spv[wi] & 0xFFFFu;
+            CHECK(wc >= 1u);
+            if (op == 54u /* OpFunction */) fn_count++;
+            wi += wc;
+        }
+        uint32_t last_fn_selects = 0u;
+        uint32_t cur_fn = 0u;
+        bool in_fn = false;
+        for (size_t wi = 5u; wi < spv.size(); ) {
+            const uint32_t wc = spv[wi] >> 16;
+            const uint32_t op = spv[wi] & 0xFFFFu;
+            if (op == 54u) { cur_fn++; in_fn = true; }
+            else if (op == 56u) { in_fn = false; }
+            else if (in_fn && cur_fn == fn_count && op == 169u /* OpSelect */) { last_fn_selects++; }
+            wi += wc;
+        }
+        CHECK(last_fn_selects == 0u);
+
+        auto fau = vk.create_bda_buf(256u);
+        auto bda_tbl = vk.create_bda_buf(VULKEND_BDA_TOTAL_SLOTS * sizeof(vulkend_bda_hash_slot_t));
+        auto fault_fb = vk.create_bda_buf(256u);
+        auto out_buf = vk.create_bda_buf(4096u);
+        auto wls = vk.create_bda_buf(256u);
+        auto tls = vk.create_bda_buf(256u);
+        LavapipeM4Runner::Buf ssbos[4];
+        for (uint32_t i = 0; i < 4u; ++i) ssbos[i] = vk.create_bda_buf(256u);
+
+        auto *src_w = static_cast<uint32_t *>(ssbos[0].ptr);
+        for (uint32_t i = 0; i < 8u; ++i) src_w[i] = 0xA0B0C000u + i;
+        std::memset(out_buf.ptr, 0, 64u);
+        std::memset(fault_fb.ptr, 0, 64u);
+
+        const uint64_t out_va = 0x0000100080000000ULL;
+        SparseGuestMem gmem{};
+        gmem.map(out_va, 4096u);
+        vulkend_mem_ops_t mops{};
+        mops.lookup_page = SparseGuestMem::lookup_page;
+        vulkend_mem *vmem = vulkend_mem_create(&mops, &gmem);
+        CHECK(vmem != nullptr);
+        CHECK(vulkend_mem_bda_register(vmem, 0, out_va, 4096u, out_buf.bda,
+                                       VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE));
+        vulkend_mem_bda_fill_hash_table(vmem, 0,
+                                        static_cast<vulkend_bda_hash_slot_t *>(bda_tbl.ptr),
+                                        VULKEND_BDA_HASH_SLOTS);
+
+        auto *fw = static_cast<uint32_t *>(fau.ptr);
+        fw[0] = static_cast<uint32_t>(out_va & 0xFFFFFFFFULL);
+        fw[1] = static_cast<uint32_t>(out_va >> 32);
+        fw[2] = 0x01000000u;
+
+        vk.dispatch(spv, fau, bda_tbl, fault_fb, ssbos, wls, tls, 1u, 1u, 1u);
+        CHECK(static_cast<const uint32_t *>(fault_fb.ptr)[0] == 0u);
+        const auto *out_w = static_cast<const uint32_t *>(out_buf.ptr);
+        CHECK(out_w[0] == 0xA0B0C000u);
+        CHECK(out_w[1] == 0xA0B0C001u);
+        CHECK(out_w[2] == 0xA0B0C002u);
+        CHECK(out_w[3] == 0xA0B0C003u);
+
+        vulkend_mem_destroy(vmem);
+        vk.destroy_bda_buf(out_buf);
+        vk.destroy_bda_buf(fau);
+        vk.destroy_bda_buf(bda_tbl);
+        vk.destroy_bda_buf(fault_fb);
+        for (auto &b : ssbos) vk.destroy_bda_buf(b);
+        vk.destroy_bda_buf(wls);
+        vk.destroy_bda_buf(tls);
+    }
+
+    /* 2. Dynamic unaligned LD_PKA.i128 live Lavapipe parity across byte offsets 0, 1, 2, 3. */
+    {
+        std::vector<uint64_t> prog = {
+            encode_vh_op(nterp::NTERP_OP_MOV_i32, 0u, 0x80u | 0u, 0u, 0u, 0u),
+            encode_vh_op(nterp::NTERP_OP_MOV_i32, 1u, 0x80u | 1u, 0u, 0u, 0u),
+            encode_vh_op(nterp::NTERP_OP_MOV_i32, 8u, 0x80u | 3u, 0u, 0u, 0u),
+            encode_ld_pka_i128(4u, 8u, 0x82u, 0u),
+            encode_vh_op(nterp::NTERP_OP_STORE_i128, 4u, 0u, 0u, 0u, 15u),
+        };
+
+        v2s::VhCfgTranslateOptions opts{};
+        opts.gpu_arch = 11u;
+        opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opts.enable_direct_desc_fastpath = true;
+        opts.workgroup_size[0] = 1u;
+        std::vector<uint32_t> spv;
+        CHECK(v2s::vh_translate_compute_cfg(prog.data(), prog.size(), opts, spv) ==
+              v2s::VhCfgStatus::Ok);
+        validate_spv_or_die(spv, "v206_dynamic_unaligned_ld_pka_i128");
+
+        auto fau = vk.create_bda_buf(256u);
+        auto bda_tbl = vk.create_bda_buf(VULKEND_BDA_TOTAL_SLOTS * sizeof(vulkend_bda_hash_slot_t));
+        auto fault_fb = vk.create_bda_buf(256u);
+        auto out_buf = vk.create_bda_buf(4096u);
+        auto wls = vk.create_bda_buf(256u);
+        auto tls = vk.create_bda_buf(256u);
+        LavapipeM4Runner::Buf ssbos[4];
+        for (uint32_t i = 0; i < 4u; ++i) ssbos[i] = vk.create_bda_buf(256u);
+
+        auto *src_b = static_cast<uint8_t *>(ssbos[0].ptr);
+        for (uint32_t i = 0; i < 32u; ++i) src_b[i] = static_cast<uint8_t>(0x10u + i);
+
+        const uint64_t out_va = 0x0000100080010000ULL;
+        SparseGuestMem gmem{};
+        gmem.map(out_va, 4096u);
+        vulkend_mem_ops_t mops{};
+        mops.lookup_page = SparseGuestMem::lookup_page;
+        vulkend_mem *vmem = vulkend_mem_create(&mops, &gmem);
+        CHECK(vmem != nullptr);
+        CHECK(vulkend_mem_bda_register(vmem, 0, out_va, 4096u, out_buf.bda,
+                                       VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE));
+        vulkend_mem_bda_fill_hash_table(vmem, 0,
+                                        static_cast<vulkend_bda_hash_slot_t *>(bda_tbl.ptr),
+                                        VULKEND_BDA_HASH_SLOTS);
+
+        auto *fw = static_cast<uint32_t *>(fau.ptr);
+        fw[0] = static_cast<uint32_t>(out_va & 0xFFFFFFFFULL);
+        fw[1] = static_cast<uint32_t>(out_va >> 32);
+        fw[2] = 0x01000000u;
+
+        for (uint32_t off = 0u; off < 4u; ++off) {
+            std::memset(out_buf.ptr, 0, 64u);
+            std::memset(fault_fb.ptr, 0, 64u);
+            fw[3] = off;
+            vk.dispatch(spv, fau, bda_tbl, fault_fb, ssbos, wls, tls, 1u, 1u, 1u);
+            CHECK(static_cast<const uint32_t *>(fault_fb.ptr)[0] == 0u);
+            const auto *out_b = static_cast<const uint8_t *>(out_buf.ptr);
+            for (uint32_t bi = 0; bi < 16u; ++bi) {
+                CHECK(out_b[bi] == src_b[off + bi]);
+            }
+        }
+
+        vulkend_mem_destroy(vmem);
+        vk.destroy_bda_buf(out_buf);
+        vk.destroy_bda_buf(fau);
+        vk.destroy_bda_buf(bda_tbl);
+        vk.destroy_bda_buf(fault_fb);
+        for (auto &b : ssbos) vk.destroy_bda_buf(b);
+        vk.destroy_bda_buf(wls);
+        vk.destroy_bda_buf(tls);
+    }
+
+    std::printf("[PASS] v206 emit_ssbo_load_vec (const-aligned 0-OpSelect + dynamic unaligned i128 offsets 0..3 live)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1338,6 +1517,7 @@ int main() {
     test_4b_all_12_atomics_lockstep(vk);
     test_2a_radix_3hop_linked_list(vk);
     test_v205_direct_desc_review_fixes(vk);
+    test_v206_emit_ssbo_load_vec(vk);
     std::printf("ALL test_valhall2spirv_m4_mem CHECKS PASSED\n");
     return 0;
 }

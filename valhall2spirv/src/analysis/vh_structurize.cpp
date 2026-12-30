@@ -2036,8 +2036,12 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         direct_plan = vh_run_direct_desc_precheck(primary_cfg, sec_cfg_ptr, opts.stage,
                                                   max_ssbos, sec_fau_off);
     }
-    const bool eff_frag_use_bda_tex = opts.frag_use_bda_tex;
-    const bool eff_vs_use_bda_attr = opts.vs_use_bda_attr;
+    VhTexScanResult tex_scan = vh_scan_tex_usage(primary_cfg);
+    if (has_secondary) {
+        merge_tex_scan(tex_scan, vh_scan_tex_usage(secondary_cfg));
+    }
+    const bool eff_frag_use_bda_tex = opts.frag_use_bda_tex && tex_scan.has_tex_ops;
+    const bool eff_vs_use_bda_attr = opts.vs_use_bda_attr && (opts.stage == VhShaderStage::Vertex);
     const bool direct_zero_bda = use_direct_fastpath && !direct_plan.needs_bda &&
                                  !eff_frag_use_bda_tex && !eff_vs_use_bda_attr;
     const bool eff_enable_bda_hook = opts.enable_bda_xlate_hook && !direct_zero_bda;
@@ -2071,10 +2075,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         merge_subgroup_scan(subgroup_scan, vh_scan_subgroup_usage(secondary_cfg));
     }
 
-    VhTexScanResult tex_scan = vh_scan_tex_usage(primary_cfg);
-    if (has_secondary) {
-        merge_tex_scan(tex_scan, vh_scan_tex_usage(secondary_cfg));
-    }
+
 
     VhGfxScanResult gfx_scan{};
     if (!is_compute) {

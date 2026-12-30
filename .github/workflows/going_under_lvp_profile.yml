@@ -33,6 +33,15 @@ on:
         required: false
         default: true
         type: boolean
+      direct_desc_fastpath:
+        description: 'VULKEND_DIRECT_DESC_FASTPATH override (default = runtime default ON)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - 'default'
+          - '1'
+          - '0'
       env_overrides:
         description: 'Optional extra env vars (KEY=VALUE per line or whitespace-separated)'
         required: false
@@ -175,6 +184,7 @@ jobs:
           DUMP_SHADERS: ${{ inputs.dump_shaders }}
           ENABLE_PERF: ${{ inputs.enable_perf }}
           ENABLE_PERFETTO: ${{ inputs.enable_perfetto }}
+          DIRECT_DESC_FASTPATH: ${{ inputs.direct_desc_fastpath || 'default' }}
           ENV_OVERRIDES: ${{ inputs.env_overrides || '' }}
         run: |
           set +e
@@ -330,6 +340,9 @@ jobs:
           fi
           if [ "$ENABLE_PERFETTO" = "true" ]; then
             REPLAY_ENV+=("VULKEND_TRACE_JSON=$PWD/prof_out/perfetto_trace.json")
+          fi
+          if [ "$DIRECT_DESC_FASTPATH" = "0" ] || [ "$DIRECT_DESC_FASTPATH" = "1" ]; then
+            REPLAY_ENV+=("VULKEND_DIRECT_DESC_FASTPATH=$DIRECT_DESC_FASTPATH")
           fi
 
           # Also pass any extra env_overrides into REPLAY_ENV
@@ -536,7 +549,7 @@ jobs:
               VkQueue queue = VK_NULL_HANDLE;
               vkGetDeviceQueue(dev, 0, 0, &queue);
 
-              const VkDeviceSize buf_bytes = 1024ULL * 1024ULL;
+              const VkDeviceSize buf_bytes = 8ULL * 1024ULL * 1024ULL;
               VkBuffer ssbo = VK_NULL_HANDLE;
               VkBufferCreateInfo bci = {
                   .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = buf_bytes,
@@ -659,7 +672,17 @@ jobs:
               };
               vkAllocateDescriptorSets(dev, &dsai, dsets);
 
-              VkDescriptorBufferInfo binfo = { .buffer = ssbo, .offset = 0, .range = VK_WHOLE_SIZE };
+              const VkDescriptorBufferInfo s0_binfos[4] = {
+                  { .buffer = ssbo, .offset = 0ULL,                        .range = 64ULL * 1024ULL },
+                  { .buffer = ssbo, .offset = 64ULL * 1024ULL,             .range = 64ULL * 1024ULL },
+                  { .buffer = ssbo, .offset = 128ULL * 1024ULL,            .range = 4ULL * 1024ULL * 1024ULL },
+                  { .buffer = ssbo, .offset = (4ULL * 1024ULL + 128ULL) * 1024ULL, .range = 64ULL * 1024ULL },
+              };
+              VkDescriptorBufferInfo binfo = {
+                  .buffer = ssbo,
+                  .offset = (4ULL * 1024ULL + 192ULL) * 1024ULL,
+                  .range = 3ULL * 1024ULL * 1024ULL,
+              };
               VkDescriptorImageInfo sampled_infos[32], sampler_infos[32];
               for (uint32_t i = 0; i < 32; ++i) {
                   sampled_infos[i] = (VkDescriptorImageInfo){ .imageView = tex_view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
@@ -673,7 +696,7 @@ jobs:
                   writes[nw++] = (VkWriteDescriptorSet){
                       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[0],
                       .dstBinding = s0_bindings[i], .descriptorCount = 1,
-                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &binfo,
+                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &s0_binfos[i],
                   };
               }
               for (uint32_t i = 0; i < 16; ++i) {
@@ -870,9 +893,25 @@ jobs:
           cat > /tmp/stub_vs.spvasm <<'EOF'
           OpCapability Shader
           OpMemoryModel Logical GLSL450
-          OpEntryPoint Vertex %main "main" %pos %vid
+          OpEntryPoint Vertex %main "main" %pos %vid %loc0 %loc1 %loc2 %loc3 %loc4 %loc5 %loc6 %loc7 %loc8 %loc9 %loc10 %loc11 %loc12 %loc13 %loc14 %loc15
           OpDecorate %pos BuiltIn Position
           OpDecorate %vid BuiltIn VertexIndex
+          OpDecorate %loc0 Location 0
+          OpDecorate %loc1 Location 1
+          OpDecorate %loc2 Location 2
+          OpDecorate %loc3 Location 3
+          OpDecorate %loc4 Location 4
+          OpDecorate %loc5 Location 5
+          OpDecorate %loc6 Location 6
+          OpDecorate %loc7 Location 7
+          OpDecorate %loc8 Location 8
+          OpDecorate %loc9 Location 9
+          OpDecorate %loc10 Location 10
+          OpDecorate %loc11 Location 11
+          OpDecorate %loc12 Location 12
+          OpDecorate %loc13 Location 13
+          OpDecorate %loc14 Location 14
+          OpDecorate %loc15 Location 15
           %void = OpTypeVoid
           %fn = OpTypeFunction %void
           %f32 = OpTypeFloat 32
@@ -883,6 +922,22 @@ jobs:
           %ptr_in = OpTypePointer Input %i32
           %pos = OpVariable %ptr_out Output
           %vid = OpVariable %ptr_in Input
+          %loc0 = OpVariable %ptr_out Output
+          %loc1 = OpVariable %ptr_out Output
+          %loc2 = OpVariable %ptr_out Output
+          %loc3 = OpVariable %ptr_out Output
+          %loc4 = OpVariable %ptr_out Output
+          %loc5 = OpVariable %ptr_out Output
+          %loc6 = OpVariable %ptr_out Output
+          %loc7 = OpVariable %ptr_out Output
+          %loc8 = OpVariable %ptr_out Output
+          %loc9 = OpVariable %ptr_out Output
+          %loc10 = OpVariable %ptr_out Output
+          %loc11 = OpVariable %ptr_out Output
+          %loc12 = OpVariable %ptr_out Output
+          %loc13 = OpVariable %ptr_out Output
+          %loc14 = OpVariable %ptr_out Output
+          %loc15 = OpVariable %ptr_out Output
           %c_n1 = OpConstant %f32 -1.0
           %c_0 = OpConstant %f32 0.0
           %c_1 = OpConstant %f32 1.0
@@ -892,6 +947,7 @@ jobs:
           %v0 = OpConstantComposite %v4f32 %c_n1 %c_n1 %c_0 %c_1
           %v1 = OpConstantComposite %v4f32 %c_3  %c_n1 %c_0 %c_1
           %v2 = OpConstantComposite %v4f32 %c_n1 %c_3  %c_0 %c_1
+          %vzero = OpConstantComposite %v4f32 %c_0 %c_0 %c_0 %c_1
           %main = OpFunction %void None %fn
           %entry = OpLabel
           %idx = OpLoad %i32 %vid
@@ -900,6 +956,22 @@ jobs:
           %p01 = OpSelect %v4f32 %is1 %v1 %v0
           %p012 = OpSelect %v4f32 %is2 %v2 %p01
           OpStore %pos %p012
+          OpStore %loc0 %vzero
+          OpStore %loc1 %vzero
+          OpStore %loc2 %vzero
+          OpStore %loc3 %vzero
+          OpStore %loc4 %vzero
+          OpStore %loc5 %vzero
+          OpStore %loc6 %vzero
+          OpStore %loc7 %vzero
+          OpStore %loc8 %vzero
+          OpStore %loc9 %vzero
+          OpStore %loc10 %vzero
+          OpStore %loc11 %vzero
+          OpStore %loc12 %vzero
+          OpStore %loc13 %vzero
+          OpStore %loc14 %vzero
+          OpStore %loc15 %vzero
           OpReturn
           OpFunctionEnd
           EOF

@@ -729,7 +729,7 @@ void VhMemLower::emit_bda_translate_helper() {
      * so RADV ACO hoists wavefront-uniform BDA addresses into SGPRs, but switch to DontInline on
      * large BDA-dense shaders (e.g. >256 insns or >32 BDA ops like going_under 0x2662a90fb7e0302e
      * with 326 calls) to prevent Lavapipe LLVM MCJIT IR explosion and 240s+ compile timeouts. */
-    const bool large_bda_shader = (scan_.insn_count > 256u || scan_.bda_op_count > 32u);
+    const bool large_bda_shader = (scan_.insn_count > 256u || scan_.bda_op_count > 8u || allow_bda_attr_);
     const spv::FunctionControlMask xlate_fc =
         (use_bda_tlb && !large_bda_shader) ? spv::FunctionControlMask::Inline
                                            : spv::FunctionControlMask::DontInline;
@@ -1817,60 +1817,120 @@ void VhMemLower::emit_array_store_u32(SpvId arr_var, spv::StorageClass sc,
     mod_.emit_label_id(lbl_m);
 }
 
-SpvId VhMemLower::emit_ssbo_load_bytes(SpvId ssbo_var, SpvId byte_off_u32,
-                                       uint32_t xfer_bytes, bool sign_ext, uint32_t word_idx) {
-    const SpvId w_off = mod_.emit_i_add(
-        t_u32_,
-        mod_.emit_shift_right_logical(t_u32_, byte_off_u32, mod_.const_u32(2u)),
-        mod_.const_u32(word_idx));
-    const SpvId idxs0[2] = {mod_.const_u32(0u), w_off};
-    const SpvId ptr0 = mod_.emit_access_chain(t_ptr_ssbo_u32_, ssbo_var, idxs0);
-    const SpvId w0 = mod_.emit_load(t_u32_, ptr0);
+void VhMemLower::emit_ssbo_load_vec(SpvId ssbo_var, SpvId byte_off_u32,
+                                    uint32_t xfer_bytes, bool sign_ext,
+                                    uint32_t nregs, SpvId *out_words) {
+    if (nregs == 0u) return;
+    if (nregs > 4u) nregs = 4u;
+
+    auto apply_subword_mask = [&](SpvId val) -> SpvId {
+        if (xfer_bytes == 1u) {
+            val = mod_.emit_bitwise_and(t_u32_, val, mod_.const_u32(0xFFu));
+            if (sign_ext) {
+                val = mod_.emit_shift_right_arithmetic(
+                    t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(24u)),
+                    mod_.const_u32(24u));
+            }
+        } else if (xfer_bytes == 2u) {
+            val = mod_.emit_bitwise_and(t_u32_, val, mod_.const_u32(0xFFFFu));
+            if (sign_ext) {
+                val = mod_.emit_shift_right_arithmetic(
+                    t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(16u)),
+                    mod_.const_u32(16u));
+            }
+        } else if (xfer_bytes == 3u) {
+            val = mod_.emit_bitwise_and(t_u32_, val, mod_.const_u32(0x00FFFFFFu));
+            if (sign_ext) {
+                val = mod_.emit_shift_right_arithmetic(
+                    t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(8u)),
+                    mod_.const_u32(8u));
+            }
+        }
+        return val;
+    };
+
+    auto load_word = [&](SpvId w_idx) -> SpvId {
+        const SpvId idxs[2] = {mod_.const_u32(0u), w_idx};
+        const SpvId ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, ssbo_var, idxs);
+        return mod_.emit_load(t_u32_, ptr);
+    };
+
+    // Compile-time constant byte offset fast path: eliminates cross-word w1 loads,
+    // runtime alignment checks, and OpSelect on statically aligned offsets.
+    uint32_t const_off = 0u;
+    if (mod_.try_get_const_u32(byte_off_u32, &const_off)) {
+        const uint32_t base_w = const_off >> 2u;
+        const uint32_t rem = const_off & 3u;
+        const uint32_t sh = rem * 8u;
+        if (rem == 0u) {
+            for (uint32_t r = 0u; r < nregs; ++r) {
+                SpvId w = load_word(mod_.const_u32(base_w + r));
+                out_words[r] = (xfer_bytes < 4u && r == 0u) ? apply_subword_mask(w) : w;
+            }
+            return;
+        }
+        if (xfer_bytes < 4u && rem + xfer_bytes <= 4u) {
+            SpvId w = load_word(mod_.const_u32(base_w));
+            w = mod_.emit_shift_right_logical(t_u32_, w, mod_.const_u32(sh));
+            out_words[0] = apply_subword_mask(w);
+            return;
+        }
+        SpvId raw[5];
+        for (uint32_t r = 0u; r <= nregs; ++r) {
+            raw[r] = load_word(mod_.const_u32(base_w + r));
+        }
+        const SpvId c_sh = mod_.const_u32(sh);
+        const SpvId c_inv = mod_.const_u32(32u - sh);
+        for (uint32_t r = 0u; r < nregs; ++r) {
+            SpvId lo = mod_.emit_shift_right_logical(t_u32_, raw[r], c_sh);
+            SpvId hi = mod_.emit_shift_left_logical(t_u32_, raw[r + 1u], c_inv);
+            SpvId val = mod_.emit_bitwise_or(t_u32_, lo, hi);
+            out_words[r] = (xfer_bytes < 4u && r == 0u) ? apply_subword_mask(val) : val;
+        }
+        return;
+    }
+
+    // Dynamic byte offset path: hoist shift/mask/select setup once and share
+    // adjacent 32-bit SSBO loads across multi-word transfers (nregs + 1 loads total).
+    const SpvId w_base = mod_.emit_shift_right_logical(t_u32_, byte_off_u32, mod_.const_u32(2u));
     const SpvId rem = mod_.emit_bitwise_and(t_u32_, byte_off_u32, mod_.const_u32(3u));
     const SpvId sh = mod_.emit_shift_left_logical(t_u32_, rem, mod_.const_u32(3u));
 
     if (xfer_bytes == 1u) {
-        SpvId val = mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, w0, sh),
-                                          mod_.const_u32(0xFFu));
-        if (sign_ext) {
-            val = mod_.emit_shift_right_arithmetic(
-                t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(24u)),
-                mod_.const_u32(24u));
-        }
-        return val;
+        const SpvId w0 = load_word(w_base);
+        const SpvId shifted = mod_.emit_shift_right_logical(t_u32_, w0, sh);
+        out_words[0] = apply_subword_mask(shifted);
+        return;
     }
 
-    // Branchless cross-word little-endian extraction handles arbitrary byte alignment
-    // without emitting extra basic blocks or undefined shift-by-32.
-    const SpvId w_off1 = mod_.emit_i_add(t_u32_, w_off, mod_.const_u32(1u));
-    const SpvId idxs1[2] = {mod_.const_u32(0u), w_off1};
-    const SpvId ptr1 = mod_.emit_access_chain(t_ptr_ssbo_u32_, ssbo_var, idxs1);
-    const SpvId w1 = mod_.emit_load(t_u32_, ptr1);
-    const SpvId lo = mod_.emit_shift_right_logical(t_u32_, w0, sh);
+    SpvId raw[5];
+    raw[0] = load_word(w_base);
+    for (uint32_t r = 1u; r <= nregs; ++r) {
+        const SpvId w_idx = mod_.emit_i_add(t_u32_, w_base, mod_.const_u32(r));
+        raw[r] = load_word(w_idx);
+    }
+
     const SpvId is_unaligned = mod_.emit_i_not_equal(t_bool_, rem, mod_.const_u32(0u));
     const SpvId inv_sh = mod_.emit_i_sub(t_u32_, mod_.const_u32(32u), sh);
     const SpvId safe_inv_sh = mod_.emit_select(t_u32_, is_unaligned, inv_sh, mod_.const_u32(0u));
-    const SpvId hi = mod_.emit_select(t_u32_, is_unaligned,
-                                      mod_.emit_shift_left_logical(t_u32_, w1, safe_inv_sh),
-                                      mod_.const_u32(0u));
-    SpvId val = mod_.emit_bitwise_or(t_u32_, lo, hi);
-
-    if (xfer_bytes == 2u) {
-        val = mod_.emit_bitwise_and(t_u32_, val, mod_.const_u32(0xFFFFu));
-        if (sign_ext) {
-            val = mod_.emit_shift_right_arithmetic(
-                t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(16u)),
-                mod_.const_u32(16u));
-        }
-    } else if (xfer_bytes == 3u) {
-        val = mod_.emit_bitwise_and(t_u32_, val, mod_.const_u32(0x00FFFFFFu));
-        if (sign_ext) {
-            val = mod_.emit_shift_right_arithmetic(
-                t_u32_, mod_.emit_shift_left_logical(t_u32_, val, mod_.const_u32(8u)),
-                mod_.const_u32(8u));
-        }
+    for (uint32_t r = 0u; r < nregs; ++r) {
+        const SpvId lo = mod_.emit_shift_right_logical(t_u32_, raw[r], sh);
+        const SpvId hi = mod_.emit_select(t_u32_, is_unaligned,
+                                          mod_.emit_shift_left_logical(t_u32_, raw[r + 1u], safe_inv_sh),
+                                          mod_.const_u32(0u));
+        SpvId val = mod_.emit_bitwise_or(t_u32_, lo, hi);
+        out_words[r] = (xfer_bytes < 4u && r == 0u) ? apply_subword_mask(val) : val;
     }
-    return val;
+}
+
+SpvId VhMemLower::emit_ssbo_load_bytes(SpvId ssbo_var, SpvId byte_off_u32,
+                                       uint32_t xfer_bytes, bool sign_ext, uint32_t word_idx) {
+    SpvId eff_off = (word_idx == 0u)
+                        ? byte_off_u32
+                        : mod_.emit_i_add(t_u32_, byte_off_u32, mod_.const_u32(word_idx * 4u));
+    SpvId out[1];
+    emit_ssbo_load_vec(ssbo_var, eff_off, xfer_bytes, sign_ext, 1u, out);
+    return out[0];
 }
 
 void VhMemLower::emit_ssbo_store_bytes(SpvId ssbo_var, SpvId byte_off_u32,
@@ -2016,9 +2076,10 @@ bool VhMemLower::lower_load(VhLowerCtx &ctx, const VhInsn &insn,
                                                      mod_.const_u32(static_cast<uint32_t>(imm_off)));
         if (orig.space == VhAddrSpace::SrtSsbo && srt_ssbos_[orig.binding_index].valid()) {
             const SpvId ssbo = srt_ssbos_[orig.binding_index];
+            SpvId words[4];
+            emit_ssbo_load_vec(ssbo, byte_off, xfer_bytes, sign_ext, nregs, words);
             for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
-                const SpvId w = emit_ssbo_load_bytes(ssbo, byte_off, xfer_bytes, sign_ext, r);
-                ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), w);
+                ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), words[r]);
                 invalidate_reg(static_cast<uint8_t>(sr_reg + r));
             }
             return true;
@@ -2375,9 +2436,10 @@ bool VhMemLower::lower_ld_pka(VhLowerCtx &ctx, const VhInsn &insn,
             srt_ssbos_[static_cast<uint32_t>(bind)].valid()) {
             const SpvId ssbo = srt_ssbos_[static_cast<uint32_t>(bind)];
             const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
+            SpvId words[4];
+            emit_ssbo_load_vec(ssbo, byte_off, xfer_bytes, sign_ext, nregs, words);
             for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
-                const SpvId w = emit_ssbo_load_bytes(ssbo, byte_off, xfer_bytes, sign_ext, r);
-                ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), w);
+                ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), words[r]);
                 invalidate_reg(static_cast<uint8_t>(sr_reg + r));
             }
             used_ssbo_mask_ |= (1u << static_cast<uint32_t>(bind));
