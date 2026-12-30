@@ -2320,62 +2320,41 @@ void VhMemLower::emit_srt_dir_ea_helper() {
         t_u64_, mod_.const_u64(1ULL << 63), mod_.emit_u_convert(t_u64_, key30));
     const SpvId key_mask = mod_.const_u64(0x800000003FFFFFFFULL);
 
-    const SpvLabelId lbl_hdr = mod_.alloc_label_id();
-    const SpvLabelId lbl_body = mod_.alloc_label_id();
-    const SpvLabelId lbl_nonempty = mod_.alloc_label_id();
-    const SpvLabelId lbl_match = mod_.alloc_label_id();
-    const SpvLabelId lbl_after_match = mod_.alloc_label_id();
-    const SpvLabelId lbl_after_empty = mod_.alloc_label_id();
-    const SpvLabelId lbl_cont = mod_.alloc_label_id();
-    const SpvLabelId lbl_merge = mod_.alloc_label_id();
-
-    mod_.emit_branch(lbl_hdr.as_id());
-
-    mod_.emit_label_id(lbl_hdr);
-    const SpvId probe = mod_.emit_load(t_u32_, probe_var);
-    const SpvId in_range = mod_.emit_u_less_than(t_bool_, probe, mod_.const_u32(32u));
-    mod_.emit_loop_merge(lbl_merge.as_id(), lbl_cont.as_id(), spv::LoopControlMask::None);
-    mod_.emit_branch_conditional(in_range, lbl_body.as_id(), lbl_merge.as_id());
-
-    mod_.emit_label_id(lbl_body);
-    const SpvId slot_off = mod_.emit_bitwise_and(
-        t_u32_, mod_.emit_i_add(t_u32_, h0, probe), mod_.const_u32(kSrtDirMask));
-    const SpvId abs_slot = mod_.emit_i_add(t_u32_, p_dir_off, slot_off);
-    const SpvId idx_a[3] = {c0, abs_slot, c0};
-    const SpvId ptr_a = mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx_a);
-    const SpvId slot_a = mod_.emit_load(t_u64_, ptr_a);
-    const SpvId is_empty = mod_.emit_i_equal(t_bool_, slot_a, c0_u64);
-    mod_.emit_selection_merge(lbl_after_empty.as_id(), spv::SelectionControlMask::None);
-    mod_.emit_branch_conditional(is_empty, lbl_merge.as_id(), lbl_nonempty.as_id());
-
-    mod_.emit_label_id(lbl_nonempty);
-    const SpvId masked = mod_.emit_bitwise_and(t_u64_, slot_a, key_mask);
-    const SpvId is_match = mod_.emit_i_equal(t_bool_, masked, target_key);
-    mod_.emit_selection_merge(lbl_after_match.as_id(), spv::SelectionControlMask::None);
-    mod_.emit_branch_conditional(is_match, lbl_match.as_id(), lbl_after_match.as_id());
-
-    mod_.emit_label_id(lbl_match);
-    const SpvId idx_b[3] = {c0, abs_slot, c1};
-    const SpvId ptr_b = mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx_b);
-    const SpvId slot_b = mod_.emit_load(t_u64_, ptr_b);
-    const SpvId stride64 = mod_.emit_bitwise_and(
-        t_u64_, mod_.emit_shift_right_logical(t_u64_, slot_a, mod_.const_u64(32ULL)),
-        mod_.const_u64(0x7FFFFFFFULL));
-    mod_.emit_store(va_var, slot_b);
-    mod_.emit_store(stride_var, stride64);
-    mod_.emit_branch(lbl_merge.as_id());
-
-    mod_.emit_label_id(lbl_after_match);
-    mod_.emit_branch(lbl_after_empty.as_id());
-
-    mod_.emit_label_id(lbl_after_empty);
-    mod_.emit_branch(lbl_cont.as_id());
-
-    mod_.emit_label_id(lbl_cont);
-    mod_.emit_store(probe_var, mod_.emit_i_add(t_u32_, probe, c1));
-    mod_.emit_branch(lbl_hdr.as_id());
-
-    mod_.emit_label_id(lbl_merge);
+    /* Loop-free 4-way linear probe using straight-line OpSelect (no OpLoopMerge):
+     * Mesa NIR/LLVM inlines fn_srt_dir_ea_ at every call site (45-68x per shader in
+     * going_under); keeping an OpLoopMerge inside it creates 50+ loops per shader
+     * and causes a ~2.8x compile-time slowdown on Lavapipe. */
+    SpvId cur_va = c0_u64;
+    SpvId cur_stride = c1_u64;
+    SpvId found = mod_.const_bool(false);
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        const SpvId slot_off = (p == 0u)
+                                   ? h0
+                                   : mod_.emit_bitwise_and(
+                                         t_u32_, mod_.emit_i_add(t_u32_, h0, mod_.const_u32(p)),
+                                         mod_.const_u32(kSrtDirMask));
+        const SpvId abs_slot = mod_.emit_i_add(t_u32_, p_dir_off, slot_off);
+        const SpvId idx_a[3] = {c0, abs_slot, c0};
+        const SpvId slot_a = mod_.emit_load(
+            t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx_a));
+        const SpvId masked = mod_.emit_bitwise_and(t_u64_, slot_a, key_mask);
+        const SpvId raw_match = mod_.emit_i_equal(t_bool_, masked, target_key);
+        const SpvId is_match = (p == 0u)
+                                   ? raw_match
+                                   : mod_.emit_logical_and(
+                                         t_bool_, mod_.emit_logical_not(t_bool_, found), raw_match);
+        const SpvId idx_b[3] = {c0, abs_slot, c1};
+        const SpvId slot_b = mod_.emit_load(
+            t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx_b));
+        const SpvId stride64 = mod_.emit_bitwise_and(
+            t_u64_, mod_.emit_shift_right_logical(t_u64_, slot_a, mod_.const_u64(32ULL)),
+            mod_.const_u64(0x7FFFFFFFULL));
+        cur_va = mod_.emit_select(t_u64_, is_match, slot_b, cur_va);
+        cur_stride = mod_.emit_select(t_u64_, is_match, stride64, cur_stride);
+        found = (p == 0u) ? raw_match : mod_.emit_logical_or(t_bool_, found, is_match);
+    }
+    mod_.emit_store(va_var, cur_va);
+    mod_.emit_store(stride_var, cur_stride);
     mod_.emit_branch(lbl_srt_final.as_id());
 
     mod_.emit_label_id(lbl_srt_final);

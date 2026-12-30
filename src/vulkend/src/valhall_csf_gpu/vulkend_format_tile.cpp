@@ -294,12 +294,36 @@ static inline uint32_t afbc_bits_for_range(uint32_t range) {
 // Encodes a 4x4 subblock (16 * bpp bytes in post-YTR order) using lossless per-channel
 // base+delta compression when it fits in [2..63] bytes and beats uncompressed storage.
 // Returns the 6-bit sz_code (0=zero, 1=uncompressed, 2..63=compressed byte count).
+static bool afbc_fast_encode_enabled() {
+    static const bool enabled = []() {
+        const char *e = std::getenv("VULKEND_AFBC_FAST_ENCODE");
+        if (!e || !e[0]) return false;
+        return (e[0] == '1' || e[0] == 't' || e[0] == 'T' || e[0] == 'y' || e[0] == 'Y');
+    }();
+    return enabled;
+}
+
 static uint32_t afbc_encode_subblock_4x4(const uint8_t *sub_px,
                                          uint32_t bpp,
                                          uint8_t *out_buf,
                                          size_t out_cap,
                                          size_t *out_written) {
     const size_t uncomp_bytes = static_cast<size_t>(16u) * bpp;
+    if (afbc_fast_encode_enabled()) {
+        uint64_t any = 0u;
+        for (size_t i = 0u; i + 8u <= uncomp_bytes; i += 8u) {
+            uint64_t w = 0u;
+            std::memcpy(&w, sub_px + i, 8u);
+            any |= w;
+        }
+        if (any == 0u) {
+            *out_written = 0u;
+            return 0u;
+        }
+        std::memcpy(out_buf, sub_px, uncomp_bytes);
+        *out_written = uncomp_bytes;
+        return 1u;
+    }
     uint8_t min_v[16] = {};
     uint8_t bc[16] = {};
     uint32_t total_delta_bits = 0u;
@@ -963,7 +987,6 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
             for (uint32_t sbx = 0; sbx < sb_cols; ++sbx) {
                 const uint32_t hidx = afbc_header_index(sbx, sby, sb_cols, desc->tiled_headers);
                 uint8_t *hdr = afbc_dst + static_cast<size_t>(hidx) * 16u;
-                std::memset(hdr, 0, 16u);
 
                 const uint32_t base_x = sbx * sb_w;
                 const bool interior = y_interior && (base_x + sb_w <= desc->width);
@@ -1060,7 +1083,8 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
 
     const uint32_t nchunks = std::min<uint32_t>(max_threads, sb_rows);
     const size_t max_sb_bytes = static_cast<size_t>(sb_w) * sb_h * desc->bpp + 64u;
-    std::vector<std::vector<uint8_t>> chunk_bufs(nchunks);
+    static thread_local std::vector<std::vector<uint8_t>> chunk_bufs;
+    if (chunk_bufs.size() < nchunks) chunk_bufs.resize(nchunks);
     std::vector<size_t> chunk_sizes(nchunks, 0u);
     std::vector<uint32_t> row_start(nchunks, 0u), row_end(nchunks, 0u);
     std::vector<std::thread> workers;
@@ -1069,16 +1093,19 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
         row_start[t] = (sb_rows * t) / nchunks;
         row_end[t] = (sb_rows * (t + 1u)) / nchunks;
         const size_t chunk_cap = static_cast<size_t>(row_end[t] - row_start[t]) * sb_cols * max_sb_bytes;
-        chunk_bufs[t].resize(chunk_cap);
+        if (chunk_bufs[t].size() < chunk_cap) chunk_bufs[t].resize(chunk_cap);
     }
+    /* Capture a raw pointer to the calling thread's TLS vector array so worker
+     * threads do not re-evaluate `thread_local chunk_bufs` on their own (empty) TLS. */
+    std::vector<uint8_t> *const bufs_ptr = chunk_bufs.data();
     for (uint32_t t = 1u; t < nchunks; ++t) {
-        workers.emplace_back([&, t]() {
+        workers.emplace_back([&, bufs_ptr, t]() {
             chunk_sizes[t] = encode_sb_range(row_start[t], row_end[t],
-                                             chunk_bufs[t].data(), chunk_bufs[t].size(), 1u);
+                                             bufs_ptr[t].data(), bufs_ptr[t].size(), 1u);
         });
     }
     chunk_sizes[0] = encode_sb_range(row_start[0], row_end[0],
-                                     chunk_bufs[0].data(), chunk_bufs[0].size(), 1u);
+                                     bufs_ptr[0].data(), bufs_ptr[0].size(), 1u);
     for (auto &w : workers) w.join();
 
     size_t cursor = body_off;
@@ -1087,7 +1114,7 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
             return VULKEND_FAULT_DATA_INVALID;
         }
         if (chunk_sizes[t] > 0u) {
-            std::memcpy(afbc_dst + cursor, chunk_bufs[t].data(), chunk_sizes[t]);
+            std::memcpy(afbc_dst + cursor, bufs_ptr[t].data(), chunk_sizes[t]);
         }
         const uint32_t base_off = static_cast<uint32_t>(cursor);
         for (uint32_t sby = row_start[t]; sby < row_end[t]; ++sby) {

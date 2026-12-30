@@ -260,6 +260,15 @@ void fill_srt_directory(vulkend_bda_hash_slot_t *srt_slots,
             uint64_t existing = tmp[cur].guest_vpn;
             if ((existing & (1ULL << 63)) == 0ULL ||
                 (existing & 0x3FFFFFFFULL) == static_cast<uint64_t>(key30)) {
+                if (probe >= 4u) {
+                    static std::atomic<bool> warned{false};
+                    if (!warned.exchange(true)) {
+                        std::fprintf(stderr,
+                                     "[vulkend:srt_dir] WARNING: probe=%u >= 4 for key30=0x%x "
+                                     "(shader lookup checks 4 straight-line probes)\n",
+                                     probe, key30);
+                    }
+                }
                 tmp[cur].guest_vpn = packed_key;
                 tmp[cur].host_bda = addr;
                 break;
