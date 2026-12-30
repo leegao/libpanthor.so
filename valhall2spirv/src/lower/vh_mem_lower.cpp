@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace v2s {
@@ -883,56 +884,73 @@ void VhMemLower::emit_bda_translate_helper() {
 
         mod_.emit_label_id(lbl_resolved);
         const SpvId res = mod_.emit_load(t_u64_, res_var);
-        const SpvId is_unmapped = mod_.emit_i_equal(t_bool_, res, c0_u64);
+        const char *fault_log_env = std::getenv("VULKEND_BDA_FAULT_LOG");
+        const bool emit_fault_log = !(fault_log_env && fault_log_env[0] == '0');
+        if (emit_fault_log) {
+            const SpvId is_unmapped = mod_.emit_i_equal(t_bool_, res, c0_u64);
 
-        const SpvLabelId lbl_fault = mod_.alloc_label_id();
-        const SpvLabelId lbl_record = mod_.alloc_label_id();
-        const SpvLabelId lbl_fault_done = mod_.alloc_label_id();
-        const SpvLabelId lbl_ret = mod_.alloc_label_id();
+            const SpvLabelId lbl_fault = mod_.alloc_label_id();
+            const SpvLabelId lbl_record = mod_.alloc_label_id();
+            const SpvLabelId lbl_fault_done = mod_.alloc_label_id();
+            const SpvLabelId lbl_ret = mod_.alloc_label_id();
 
-        mod_.emit_selection_merge(lbl_ret.as_id(), spv::SelectionControlMask::None);
-        mod_.emit_branch_conditional(is_unmapped, lbl_fault.as_id(), lbl_ret.as_id());
+            mod_.emit_selection_merge(lbl_ret.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(is_unmapped, lbl_fault.as_id(), lbl_ret.as_id());
 
-        mod_.emit_label_id(lbl_fault);
-        const SpvId fb0_idxs[2] = {c0_u32, c0_u32};
-        const SpvId fb0_ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb0_idxs);
-        const SpvId prev_cnt = mod_.emit_atomic_i_add(
-            t_u32_, fb0_ptr, mod_.const_u32(kSpvScopeDevice), mod_.const_u32(kSpvMemSemNone), c1_u32);
-        const SpvId first_fault = mod_.emit_i_equal(t_bool_, prev_cnt, c0_u32);
+            mod_.emit_label_id(lbl_fault);
+            const SpvId fb0_idxs[2] = {c0_u32, c0_u32};
+            const SpvId fb0_ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb0_idxs);
+            const SpvId prev_cnt = mod_.emit_atomic_i_add(
+                t_u32_, fb0_ptr, mod_.const_u32(kSpvScopeDevice), mod_.const_u32(kSpvMemSemNone), c1_u32);
+            const SpvId first_fault = mod_.emit_i_equal(t_bool_, prev_cnt, c0_u32);
 
-        mod_.emit_selection_merge(lbl_fault_done.as_id(), spv::SelectionControlMask::None);
-        mod_.emit_branch_conditional(first_fault, lbl_record.as_id(), lbl_fault_done.as_id());
+            mod_.emit_selection_merge(lbl_fault_done.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(first_fault, lbl_record.as_id(), lbl_fault_done.as_id());
 
-        mod_.emit_label_id(lbl_record);
-        const SpvId fb1_idxs[2] = {c0_u32, c1_u32};
-        const SpvId fb2_idxs[2] = {c0_u32, c2_u32};
-        const SpvId fb3_idxs[2] = {c0_u32, c3_u32};
-        const SpvId fb4_idxs[2] = {c0_u32, c4_u32};
-        const SpvId fb5_idxs[2] = {c0_u32, c5_u32};
-        const SpvId va_lo = mod_.emit_u_convert(t_u32_, p_guest_va);
-        const SpvId va_hi = mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, p_guest_va, c_32_u64));
-        mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb1_idxs),
-                        mod_.emit_load(t_u32_, ftype_var));
-        mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb2_idxs), va_lo);
-        mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb3_idxs), va_hi);
-        mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb4_idxs), p_fault_pc);
-        mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb5_idxs), p_fault_access);
-        mod_.emit_branch(lbl_fault_done.as_id());
+            mod_.emit_label_id(lbl_record);
+            const SpvId fb1_idxs[2] = {c0_u32, c1_u32};
+            const SpvId fb2_idxs[2] = {c0_u32, c2_u32};
+            const SpvId fb3_idxs[2] = {c0_u32, c3_u32};
+            const SpvId fb4_idxs[2] = {c0_u32, c4_u32};
+            const SpvId fb5_idxs[2] = {c0_u32, c5_u32};
+            const SpvId va_lo = mod_.emit_u_convert(t_u32_, p_guest_va);
+            const SpvId va_hi = mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, p_guest_va, c_32_u64));
+            mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb1_idxs),
+                            mod_.emit_load(t_u32_, ftype_var));
+            mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb2_idxs), va_lo);
+            mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb3_idxs), va_hi);
+            mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb4_idxs), p_fault_pc);
+            mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb5_idxs), p_fault_access);
+            mod_.emit_branch(lbl_fault_done.as_id());
 
-        mod_.emit_label_id(lbl_fault_done);
-        if (enable_gpu_desc_walk_ && bda_mode_var_.valid() && scratch_bda_var_.valid()) {
-            const SpvId is_pers = mod_.emit_i_equal(t_bool_, mod_.emit_load(t_u32_, bda_mode_var_), c2_u32);
-            const SpvId sb = mod_.emit_load(t_u64_, scratch_bda_var_);
-            const SpvId sb_ok = mod_.emit_logical_and(
-                t_bool_, is_pers, mod_.emit_i_not_equal(t_bool_, sb, c0_u64));
-            const SpvId safe_res = mod_.emit_select(
-                t_u64_, sb_ok, mod_.emit_i_add(t_u64_, sb, page_off), c0_u64);
-            mod_.emit_store(res_var, safe_res);
+            mod_.emit_label_id(lbl_fault_done);
+            if (enable_gpu_desc_walk_ && bda_mode_var_.valid() && scratch_bda_var_.valid()) {
+                const SpvId is_pers = mod_.emit_i_equal(t_bool_, mod_.emit_load(t_u32_, bda_mode_var_), c2_u32);
+                const SpvId sb = mod_.emit_load(t_u64_, scratch_bda_var_);
+                const SpvId sb_ok = mod_.emit_logical_and(
+                    t_bool_, is_pers, mod_.emit_i_not_equal(t_bool_, sb, c0_u64));
+                const SpvId safe_res = mod_.emit_select(
+                    t_u64_, sb_ok, mod_.emit_i_add(t_u64_, sb, page_off), c0_u64);
+                mod_.emit_store(res_var, safe_res);
+            }
+            mod_.emit_branch(lbl_ret.as_id());
+
+            mod_.emit_label_id(lbl_ret);
+            mod_.emit_return_value(mod_.emit_load(t_u64_, res_var));
+        } else {
+            SpvId final_res = res;
+            if (enable_gpu_desc_walk_ && bda_mode_var_.valid() && scratch_bda_var_.valid()) {
+                const SpvId is_unmapped = mod_.emit_i_equal(t_bool_, res, c0_u64);
+                const SpvId is_pers = mod_.emit_i_equal(t_bool_, mod_.emit_load(t_u32_, bda_mode_var_), c2_u32);
+                const SpvId sb = mod_.emit_load(t_u64_, scratch_bda_var_);
+                const SpvId sb_ok = mod_.emit_logical_and(
+                    t_bool_, is_pers, mod_.emit_i_not_equal(t_bool_, sb, c0_u64));
+                const SpvId safe_res = mod_.emit_select(
+                    t_u64_, sb_ok, mod_.emit_i_add(t_u64_, sb, page_off), c0_u64);
+                final_res = mod_.emit_select(t_u64_, is_unmapped, safe_res, res);
+            }
+            mod_.emit_return_value(final_res);
         }
-        mod_.emit_branch(lbl_ret.as_id());
-
-        mod_.emit_label_id(lbl_ret);
-        mod_.emit_return_value(mod_.emit_load(t_u64_, res_var));
         mod_.emit_function_end();
 
         emit_srt_dir_ea_helper();
@@ -1233,10 +1251,6 @@ void VhMemLower::emit_bda_translate_helper() {
 
         const SpvLabelId l_hdr = mod_.alloc_label_id();
         const SpvLabelId l_body = mod_.alloc_label_id();
-        const SpvLabelId l_chk = mod_.alloc_label_id();
-        const SpvLabelId l_hit = mod_.alloc_label_id();
-        const SpvLabelId l_after_hit = mod_.alloc_label_id();
-        const SpvLabelId l_after_emp = mod_.alloc_label_id();
         const SpvLabelId l_cont = mod_.alloc_label_id();
         const SpvLabelId l_merge = mod_.alloc_label_id();
 
@@ -1254,23 +1268,10 @@ void VhMemLower::emit_bda_translate_helper() {
         const SpvId idx00[3] = {c0_u32, s0, c0_u32};
         const SpvId cur_w0 = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx00));
         const SpvId is_emp = mod_.emit_i_equal(t_bool_, cur_w0, c0_u64);
-        mod_.emit_selection_merge(l_after_emp.as_id(), spv::SelectionControlMask::None);
-        mod_.emit_branch_conditional(is_emp, l_merge.as_id(), l_chk.as_id());
-
-        mod_.emit_label_id(l_chk);
         const SpvId is_hit = mod_.emit_i_equal(t_bool_, mod_.emit_bitwise_and(t_u64_, cur_w0, key_mask), target_key);
-        mod_.emit_selection_merge(l_after_hit.as_id(), spv::SelectionControlMask::None);
-        mod_.emit_branch_conditional(is_hit, l_hit.as_id(), l_after_hit.as_id());
-
-        mod_.emit_label_id(l_hit);
-        mod_.emit_store(r_var, s0);
-        mod_.emit_branch(l_merge.as_id());
-
-        mod_.emit_label_id(l_after_hit);
-        mod_.emit_branch(l_after_emp.as_id());
-
-        mod_.emit_label_id(l_after_emp);
-        mod_.emit_branch(l_cont.as_id());
+        const SpvId is_done = mod_.emit_logical_or(t_bool_, is_emp, is_hit);
+        mod_.emit_store(r_var, mod_.emit_select(t_u32_, is_hit, s0, c0_u32));
+        mod_.emit_branch_conditional(is_done, l_merge.as_id(), l_cont.as_id());
 
         mod_.emit_label_id(l_cont);
         mod_.emit_store(p_var, mod_.emit_i_add(t_u32_, pv, c1_u32));
@@ -1316,10 +1317,6 @@ void VhMemLower::emit_bda_translate_helper() {
 
         const SpvLabelId l_hdr = mod_.alloc_label_id();
         const SpvLabelId l_body = mod_.alloc_label_id();
-        const SpvLabelId l_chk = mod_.alloc_label_id();
-        const SpvLabelId l_hit = mod_.alloc_label_id();
-        const SpvLabelId l_after_hit = mod_.alloc_label_id();
-        const SpvLabelId l_after_emp = mod_.alloc_label_id();
         const SpvLabelId l_cont = mod_.alloc_label_id();
         const SpvLabelId l_merge = mod_.alloc_label_id();
 
@@ -1337,23 +1334,10 @@ void VhMemLower::emit_bda_translate_helper() {
         const SpvId idx00[3] = {c0_u32, s0, c0_u32};
         const SpvId cur_w0 = mod_.emit_load(t_u64_, mod_.emit_access_chain(t_ptr_ssbo_u64_, bda_table_buf_, idx00));
         const SpvId is_emp = mod_.emit_i_equal(t_bool_, cur_w0, c0_u64);
-        mod_.emit_selection_merge(l_after_emp.as_id(), spv::SelectionControlMask::None);
-        mod_.emit_branch_conditional(is_emp, l_merge.as_id(), l_chk.as_id());
-
-        mod_.emit_label_id(l_chk);
         const SpvId is_hit = mod_.emit_i_equal(t_bool_, mod_.emit_bitwise_and(t_u64_, cur_w0, key_mask), target_key);
-        mod_.emit_selection_merge(l_after_hit.as_id(), spv::SelectionControlMask::None);
-        mod_.emit_branch_conditional(is_hit, l_hit.as_id(), l_after_hit.as_id());
-
-        mod_.emit_label_id(l_hit);
-        mod_.emit_store(r_var, cur_w0);
-        mod_.emit_branch(l_merge.as_id());
-
-        mod_.emit_label_id(l_after_hit);
-        mod_.emit_branch(l_after_emp.as_id());
-
-        mod_.emit_label_id(l_after_emp);
-        mod_.emit_branch(l_cont.as_id());
+        const SpvId is_done = mod_.emit_logical_or(t_bool_, is_emp, is_hit);
+        mod_.emit_store(r_var, mod_.emit_select(t_u64_, is_hit, cur_w0, c0_u64));
+        mod_.emit_branch_conditional(is_done, l_merge.as_id(), l_cont.as_id());
 
         mod_.emit_label_id(l_cont);
         mod_.emit_store(p_var, mod_.emit_i_add(t_u32_, pv, c1_u32));
@@ -1724,6 +1708,7 @@ void VhMemLower::emit_bda_translate_helper() {
 
 void VhMemLower::begin_block() noexcept {
     addr_origin_.fill(VhStaticAddrOrigin{});
+    srt_pka_cache_.clear();
 }
 
 void VhMemLower::invalidate_reg(uint8_t reg) noexcept {
@@ -2369,6 +2354,30 @@ bool VhMemLower::lower_ld_pka(VhLowerCtx &ctx, const VhInsn &insn,
     const SpvId pkt = (insn.num_srcs >= 2u && insn.src[1] != 0xFFu)
                           ? ctx.decode_src32(insn.src[1], insn.fau_page)
                           : mod_.const_u32(0u);
+
+    static const bool use_srt_bda_cache = []() {
+        const char *e = std::getenv("VULKEND_SRT_BDA_CACHE");
+        return !(e && e[0] == '0');
+    }();
+    const bool pkt_is_fau = (insn.num_srcs >= 2u && insn.src[1] >= 0x80u && insn.src[1] <= 0xBFu);
+    if (use_srt_bda_cache && pkt_is_fau && fn_srt_dir_ea_.valid()) {
+        const uint64_t cache_key =
+            (static_cast<uint64_t>(srt_dir_offset_) << 32) |
+            (static_cast<uint64_t>(insn.fau_page) << 8) |
+            static_cast<uint64_t>(insn.src[1]);
+        auto it = srt_pka_cache_.find(cache_key);
+        if (it == srt_pka_cache_.end()) {
+            const SpvId base_va = emit_srt_dir_ea(mod_.const_u32(0u), pkt);
+            const SpvId host_base_va = call_bda_translate(base_va, pc_index * 8u, kFaultAccessRead);
+            it = srt_pka_cache_.emplace(cache_key, SrtPkaCacheEntry{base_va, mod_.const_u64(1ULL), host_base_va}).first;
+        }
+        const SpvId off64 = mod_.emit_u_convert(t_u64_, byte_off);
+        const SpvId host_va = mod_.emit_i_add(t_u64_, it->second.host_base_va, off64);
+        const SpvId host_ok = mod_.emit_i_not_equal(t_bool_, it->second.host_base_va, mod_.const_u64(0ULL));
+        const SpvId eff_host_va = mod_.emit_select(t_u64_, host_ok, host_va, mod_.const_u64(0ULL));
+        return emit_bda_load_at_host_va(ctx, eff_host_va, sr_reg, xfer_bytes, sign_ext);
+    }
+
     const SpvId guest_va = emit_srt_dir_ea(byte_off, pkt);
     return emit_bda_load_at_guest_va(ctx, guest_va, sr_reg, xfer_bytes, sign_ext, pc_index);
 }
@@ -2377,8 +2386,16 @@ bool VhMemLower::emit_bda_load_at_guest_va(VhLowerCtx &ctx, SpvId guest_va, uint
                                            uint32_t xfer_bytes, bool sign_ext, uint32_t pc_index,
                                            SpvId *out_merged_words,
                                            SpvLabelId *out_merge_lbl) {
-    const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
     const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessRead);
+    return emit_bda_load_at_host_va(ctx, host_va, sr_reg, xfer_bytes, sign_ext,
+                                    out_merged_words, out_merge_lbl);
+}
+
+bool VhMemLower::emit_bda_load_at_host_va(VhLowerCtx &ctx, SpvId host_va, uint8_t sr_reg,
+                                          uint32_t xfer_bytes, bool sign_ext,
+                                          SpvId *out_merged_words,
+                                          SpvLabelId *out_merge_lbl) {
+    const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
 
     const SpvLabelId lbl_mapped = mod_.alloc_label_id();

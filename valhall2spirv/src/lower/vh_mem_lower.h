@@ -9,6 +9,7 @@
 #include <array>
 #include <functional>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace v2s {
@@ -195,6 +196,16 @@ private:
                                    uint32_t xfer_bytes, bool sign_ext, uint32_t pc_index,
                                    SpvId *out_merged_words = nullptr,
                                    SpvLabelId *out_merge_lbl = nullptr);
+    bool emit_bda_load_at_host_va(VhLowerCtx &ctx, SpvId host_va, uint8_t sr_reg,
+                                  uint32_t xfer_bytes, bool sign_ext,
+                                  SpvId *out_merged_words = nullptr,
+                                  SpvLabelId *out_merge_lbl = nullptr);
+    void emit_srt_dir_base_helper();
+    struct SrtDirBase {
+        SpvId va{0u};
+        SpvId stride{0u};
+    };
+    SrtDirBase emit_srt_dir_base(SpvId pkt_u32);
 
     bool lower_lea_buf(VhLowerCtx &ctx, const VhInsn &insn);
     bool lower_lea_pka(VhLowerCtx &ctx, const VhInsn &insn);
@@ -346,6 +357,8 @@ private:
     SpvId fn_tex_dir_find_slot_{0u};
     SpvId fn_samp_dir_lookup_{0u};
     SpvId fn_srt_dir_ea_{0u};
+    SpvTypeId t_srt_dir_base_ret_{0u};
+    SpvId fn_srt_dir_base_{0u};
     SpvId fn_sample_texel_bda_{0u};
     SpvId fn_tex_single_bda_{0u};
     SpvTypeId t_tex_dir_lookup_ret_{0u};
@@ -355,6 +368,14 @@ private:
 
     // Intra-block static address provenance (keyed by low register index of 64-bit pair)
     std::array<VhStaticAddrOrigin, 64> addr_origin_{};
+
+    // Intra-block FAU-keyed SRT base + BDA host translation cache for LD_PKA
+    struct SrtPkaCacheEntry {
+        SpvId base_va{0u};
+        SpvId stride{0u};
+        SpvId host_base_va{0u};
+    };
+    std::unordered_map<uint64_t, SrtPkaCacheEntry> srt_pka_cache_;
 };
 
 }  // namespace v2s
