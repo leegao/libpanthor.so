@@ -5999,6 +5999,17 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
     VkPipelineColorBlendStateCreateInfo cb_ci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    if (has_input_attachments && has_rast_order_color_att_) {
+        cb_ci.flags |= VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
+    }
+    if (has_input_attachments && env_.vulkend_debug) {
+        std::fprintf(stderr, "[roaa] fs=0x%016llx roaa=%d indexed=%d icnt=%u vcnt=%u inst=%u\n",
+                     (unsigned long long)pass->fs_code_hash,
+                     has_rast_order_color_att_ ? 1 : 0,
+                     pass->indexed ? 1 : 0,
+                     pass->index_count, pass->vertex_count,
+                     pass->instance_count);
+    }
     cb_ci.logicOpEnable = pass->logic_op_enable ? VK_TRUE : VK_FALSE;
     cb_ci.logicOp = pass->logic_op;
     cb_ci.attachmentCount = pass->rt_count;
@@ -8311,6 +8322,34 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 vk_.cmd_draw_indexed_indirect(cmd, ind_alloc.buffer, ind_alloc.offset,
                                               effective_ind_count, ind_stride);
             }
+        } else if (has_input_attachments && !has_rast_order_color_att_ && !is_llvmpipe_ &&
+                   vk_.cmd_pipeline_barrier &&
+                   pass->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+                   (pass->index_count > 3u || inst_count > 1u)) {
+            /* Without VK_EXT_rasterization_order_attachment_access (e.g. RADV Renoir),
+             * overlapping primitives inside a single draw can read stale color RT data
+             * through an input attachment. Serialize per primitive with a subpass
+             * BY_REGION self-dependency barrier. */
+            VkMemoryBarrier ia_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            ia_mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            ia_mb.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+            const uint32_t prim_step = 3u;
+            for (uint32_t inst = 0; inst < inst_count; ++inst) {
+                for (uint32_t off = 0; off < pass->index_count; off += prim_step) {
+                    const uint32_t cnt = std::min<uint32_t>(prim_step, pass->index_count - off);
+                    if (inst > 0u || off > 0u) {
+                        vk_.cmd_pipeline_barrier(
+                            cmd,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            VK_DEPENDENCY_BY_REGION_BIT,
+                            1u, &ia_mb, 0u, nullptr, 0u, nullptr);
+                    }
+                    vk_.cmd_draw_indexed(cmd, cnt, 1u,
+                                         pass->first_index + off, pass->vertex_offset,
+                                         pass->first_instance + inst);
+                }
+            }
         } else {
             vk_.cmd_draw_indexed(cmd, pass->index_count, inst_count,
                                  pass->first_index, pass->vertex_offset, pass->first_instance);
@@ -8884,6 +8923,20 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             std::fprintf(mf, "  \"fault_count\": %u,\n", gfx_fault_count);
             std::fprintf(mf, "  \"fault_va\": \"0x%llx\",\n", static_cast<unsigned long long>(gfx_fault_va));
             std::fprintf(mf, "  \"fault_pc\": \"0x%x\",\n", gfx_fault_pc);
+            std::fprintf(mf, "  \"textures\": [\n");
+            for (uint32_t ti = 0; ti < pass->texture_count; ++ti) {
+                const vulkend_texture_desc_t &td = pass->textures[ti];
+                std::fprintf(mf,
+                             "    {\"index\": %u, \"guest_va\": \"0x%llx\", \"w\": %u, \"h\": %u, \"d\": %u, \"mips\": %u, \"layers\": %u, \"mali_fmt\": \"0x%x\", \"blk\": %u, \"srgb\": %u, \"vt\": %u}%s\n",
+                             ti, static_cast<unsigned long long>(td.guest_va),
+                             td.width, td.height, td.depth, td.mip_levels, td.array_layers,
+                             static_cast<unsigned>(td.mali_format),
+                             static_cast<unsigned>(td.block_format),
+                             static_cast<unsigned>(td.srgb),
+                             static_cast<unsigned>(td.view_type),
+                             (ti + 1u < pass->texture_count) ? "," : "");
+            }
+            std::fprintf(mf, "  ],\n");
             std::fprintf(mf, "  \"rts\": [\n");
             for (uint32_t i = 0; i < pass->rt_count; ++i) {
                 size_t nz = 0u;
@@ -8896,6 +8949,21 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     char ppm_path[512];
                     std::snprintf(ppm_path, sizeof(ppm_path), "%s/%s", dump_dir, ppm_name);
                     dump_surface_ppm(ppm_path, px, pass->width, pass->height, rt_fmts[i].bytes_per_block);
+                    static const bool s_dump_raw = []() {
+                        const char *v = std::getenv("PANTHOR_DUMP_RAW");
+                        return v && v[0] == '1';
+                    }();
+                    if (s_dump_raw && rt_fmts[i].bytes_per_block >= 8u) {
+                        char raw_path[512];
+                        std::snprintf(raw_path, sizeof(raw_path), "%s/pass_%04llu_rt%u.raw",
+                                      dump_dir, static_cast<unsigned long long>(seq), i);
+                        if (FILE *rf = std::fopen(raw_path, "wb")) {
+                            const size_t total = static_cast<size_t>(pass->width) * pass->height *
+                                                 rt_fmts[i].bytes_per_block;
+                            std::fwrite(px, 1u, total, rf);
+                            std::fclose(rf);
+                        }
+                    }
                 }
                 std::fprintf(mf,
                              "    {\"index\": %u, \"guest_va\": \"0x%llx\", \"blk\": %u, \"bpp\": %u, \"vk_format\": %u, \"blend\": %s, \"wmask\": %u, \"nonzero_pixels\": %zu, \"ppm\": \"%s\"}%s\n",
@@ -9383,6 +9451,9 @@ VkRenderPass VulkanRuntime::get_or_create_render_pass(const VkFormat *color_fmts
     sub.colorAttachmentCount = rt_count;
     sub.pColorAttachments = color_refs.data();
     if (has_input_attachments) {
+        if (has_rast_order_color_att_) {
+            sub.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
+        }
         sub.inputAttachmentCount = static_cast<uint32_t>(input_refs.size());
         sub.pInputAttachments = input_refs.data();
     }

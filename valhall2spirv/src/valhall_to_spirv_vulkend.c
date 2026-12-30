@@ -63,6 +63,39 @@ uint64_t valhall_to_spirv_total_unsupported_ops(const valhall_to_spirv_vulkend_c
     return total;
 }
 
+static void maybe_dump_shader(const vulkend_shader_request_t *req,
+                              const vh_shader_cache_key_t *cache_key,
+                              const uint32_t *words, size_t wc) {
+    const char *dump_dir = getenv("VALHALL2SPIRV_DUMP_DIR");
+    if (!dump_dir || dump_dir[0] == '\0' || !words || wc == 0u) return;
+    const char *want = getenv("VALHALL2SPIRV_DUMP_HASH");
+    if (want && want[0] != '\0') {
+        uint64_t wh = strtoull(want, NULL, 0);
+        if (wh != 0ULL && req->code_hash != wh) return;
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/vh_s%u_0x%016llx.spv",
+             dump_dir, (unsigned)req->stage, (unsigned long long)req->code_hash);
+    FILE *fp = fopen(path, "wb");
+    if (fp) {
+        fwrite(words, sizeof(uint32_t), wc, fp);
+        fclose(fp);
+    }
+    if (req->code && req->code_bytes > 0u) {
+        snprintf(path, sizeof(path), "%s/vh_s%u_0x%016llx.bin",
+                 dump_dir, (unsigned)req->stage, (unsigned long long)req->code_hash);
+        fp = fopen(path, "wb");
+        if (fp) {
+            fwrite(req->code, 1u, req->code_bytes, fp);
+            fclose(fp);
+        }
+    }
+    fprintf(stderr, "[vh_dump] stage=%u hash=0x%016llx code=%zu spv_words=%zu key=%02x%02x%02x%02x\n",
+            (unsigned)req->stage, (unsigned long long)req->code_hash,
+            req->code_bytes, wc,
+            cache_key->bytes[0], cache_key->bytes[1], cache_key->bytes[2], cache_key->bytes[3]);
+}
+
 static int v2s_translate_to_spirv(void *ctx,
                                   const vulkend_shader_request_t *req,
                                   vulkend_spirv_output_t *out) {
@@ -137,6 +170,7 @@ static int v2s_translate_to_spirv(void *ctx,
     uint32_t *cached_words = NULL;
     size_t cached_wc = 0u;
     if (vh_shader_cache_lookup(&cache_key, &cached_words, &cached_wc) != 0) {
+        maybe_dump_shader(req, &cache_key, cached_words, cached_wc);
         out->status = VULKEND_TRANSLATE_OK;
         out->words = cached_words;
         out->word_count = cached_wc;
@@ -170,19 +204,7 @@ static int v2s_translate_to_spirv(void *ctx,
     int crc = vh_translate_vulkend_shader_c(req, &cpp_out);
     if (crc == 0 && cpp_out.words && cpp_out.word_count > 0) {
         vh_shader_cache_store(&cache_key, cpp_out.words, cpp_out.word_count);
-        const char *dump_dir = getenv("VALHALL2SPIRV_DUMP_DIR");
-        if (dump_dir && dump_dir[0] != '\0' && cpp_out.words && cpp_out.word_count > 0u) {
-            char spv_path[512];
-            snprintf(spv_path, sizeof(spv_path), "%s/vh_s%u_%02x%02x%02x%02x%02x%02x%02x%02x.spv",
-                     dump_dir, (unsigned)req->stage,
-                     cache_key.bytes[0], cache_key.bytes[1], cache_key.bytes[2], cache_key.bytes[3],
-                     cache_key.bytes[4], cache_key.bytes[5], cache_key.bytes[6], cache_key.bytes[7]);
-            FILE *fp = fopen(spv_path, "wb");
-            if (fp) {
-                fwrite(cpp_out.words, sizeof(uint32_t), cpp_out.word_count, fp);
-                fclose(fp);
-            }
-        }
+        maybe_dump_shader(req, &cache_key, cpp_out.words, cpp_out.word_count);
         *out = cpp_out;
         if (vctx) vctx->translate_successes++;
         return 0;

@@ -625,6 +625,7 @@ bool VulkanRuntime::create_device() {
     bool ext_shader_atomic_float = false;
     bool ext_shader_clock = false;
     bool ext_conservative_rasterization = false;
+    bool ext_rast_order_att = false;
     bool ext_sem_fd = false;
     bool ext_eds1 = false;
     bool ext_eds2 = false;
@@ -674,6 +675,8 @@ bool VulkanRuntime::create_device() {
                         ext_shader_clock = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME) == 0) {
                         ext_conservative_rasterization = true;
+                    } else if (std::strcmp(e.extensionName, VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME) == 0) {
+                        ext_rast_order_att = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) == 0) {
                         ext_eds1 = true;
                     } else if (std::strcmp(e.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) == 0) {
@@ -787,6 +790,9 @@ bool VulkanRuntime::create_device() {
     if (ext_conservative_rasterization) {
         enabled_exts.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
     }
+    if (ext_rast_order_att) {
+        enabled_exts.push_back(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME);
+    }
     if (ext_eds1 && env_.eds_enabled) {
         enabled_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
     }
@@ -866,6 +872,8 @@ bool VulkanRuntime::create_device() {
     avail_gpl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
     VkPhysicalDeviceShaderObjectFeaturesEXT avail_so{};
     avail_so.sType = kVkStructPhysDevShaderObjectFeaturesEXT;
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT avail_roaa{};
+    avail_roaa.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT;
 
     bool queried_feats2 = false;
     if (vk_.get_phys_feats2) {
@@ -897,6 +905,7 @@ bool VulkanRuntime::create_device() {
         if (ext_desc_indexing && env_.bindless_enabled) push_q(avail_di);
         if (ext_pipe_lib && ext_gpl && env_.gpl_enabled) push_q(avail_gpl);
         if (ext_shader_obj && env_.shader_object_enabled) push_q(avail_so);
+        if (ext_rast_order_att) push_q(avail_roaa);
         vk_.get_phys_feats2(phys_dev_, &feats2);
         queried_feats2 = true;
     }
@@ -978,6 +987,9 @@ bool VulkanRuntime::create_device() {
     VkPhysicalDeviceShaderObjectFeaturesEXT so_feat{};
     so_feat.sType = kVkStructPhysDevShaderObjectFeaturesEXT;
     so_feat.shaderObject = avail_so.shaderObject;
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_feat{};
+    roaa_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT;
+    roaa_feat.rasterizationOrderColorAttachmentAccess = avail_roaa.rasterizationOrderColorAttachmentAccess;
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1020,6 +1032,9 @@ bool VulkanRuntime::create_device() {
     if (ext_shader_obj && env_.shader_object_enabled && so_feat.shaderObject) {
         push_e(so_feat);
     }
+    if (ext_rast_order_att && roaa_feat.rasterizationOrderColorAttachmentAccess) {
+        push_e(roaa_feat);
+    }
     dci.pNext = pnext_head;
 
     dci.queueCreateInfoCount = qci_count;
@@ -1048,6 +1063,7 @@ bool VulkanRuntime::create_device() {
         has_shader_atomic_float_ = ext_shader_atomic_float && queried_feats2;
         has_shader_clock_ = ext_shader_clock && queried_feats2;
         has_conservative_rasterization_ = ext_conservative_rasterization;
+        has_rast_order_color_att_ = ext_rast_order_att && (roaa_feat.rasterizationOrderColorAttachmentAccess == VK_TRUE);
         has_eds1_ = ext_eds1 && env_.eds_enabled && (eds1_feat.extendedDynamicState == VK_TRUE);
         has_eds2_ = ext_eds2 && env_.eds_enabled && (eds2_feat.extendedDynamicState2 == VK_TRUE);
         has_eds3_blend_enable_ = ext_eds3 && env_.eds_enabled && (eds3_feat.extendedDynamicState3ColorBlendEnable == VK_TRUE);
@@ -1102,14 +1118,15 @@ bool VulkanRuntime::create_device() {
         if (vk_.get_phys_props) vk_.get_phys_props(phys_dev_, &dp);
         std::fprintf(stderr,
                      "[vulkend] device='%s' qf=%u bda=%d ts=%d dr=%d sync2=%d f16=%d div=%d "
-                     "u8idx=%d host_mem=%d af=%d clk=%d crast=%d\n",
+                     "u8idx=%d host_mem=%d af=%d clk=%d crast=%d roaa=%d\n",
                      dp.deviceName, queue_family_,
                      has_bda_ ? 1 : 0, has_timeline_sem_ ? 1 : 0,
                      has_dynamic_rendering_ ? 1 : 0, has_sync2_ ? 1 : 0,
                      has_shader_float16_ ? 1 : 0, has_vertex_divisor_ ? 1 : 0,
                      has_index_type_uint8_ ? 1 : 0, has_ext_mem_host_ ? 1 : 0,
                      has_shader_atomic_float_ ? 1 : 0, has_shader_clock_ ? 1 : 0,
-                     has_conservative_rasterization_ ? 1 : 0);
+                     has_conservative_rasterization_ ? 1 : 0,
+                     has_rast_order_color_att_ ? 1 : 0);
     }
 
 #define LOAD_DEV(field, name) \

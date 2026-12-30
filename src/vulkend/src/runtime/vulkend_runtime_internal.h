@@ -1277,6 +1277,7 @@ public:
     bool has_shader_atomic_float() const { return has_shader_atomic_float_; }
     bool has_shader_clock() const { return has_shader_clock_; }
     bool has_conservative_rasterization() const { return has_conservative_rasterization_; }
+    bool has_rast_order_color_att() const { return has_rast_order_color_att_; }
     bool has_eds1() const { return has_eds1_; }
     bool has_eds2() const { return has_eds2_; }
     bool has_eds3() const { return has_eds3_; }
@@ -1547,6 +1548,7 @@ private:
     bool has_shader_atomic_float_ = false;
     bool has_shader_clock_ = false;
     bool has_conservative_rasterization_ = false;
+    bool has_rast_order_color_att_ = false;
     bool has_provoking_vertex_ = false;
     bool has_multiview_ = false;
     float max_sampler_anisotropy_ = 1.0f;
