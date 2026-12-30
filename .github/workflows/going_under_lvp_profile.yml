@@ -291,30 +291,57 @@ jobs:
           ) &
           SAMPLER_PID=$!
 
+          # Run replay (passing env explicitly inside sudo because sudo -E is disabled on Ubuntu runners)
+          REPLAY_ENV=(
+            "HOME=$HOME"
+            "LD_LIBRARY_PATH=$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            "VK_LOADER_LAYERS_DISABLE=~implicit~"
+            "VK_LOADER_LAYERS_ENABLE=VK_LAYER_BCN_BCnLayer"
+            "ENABLE_BCN_COMPUTE=1"
+            "VULKEND_HOST_ICD=$VULKEND_HOST_ICD"
+            "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1"
+            "VK_ICD_FILENAMES=$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json"
+            "PANTHOR_EMU_FW_DIR=$PWD/firmware"
+            "LD_PRELOAD=$PWD/build/libpanthor_emu.so"
+            "PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND"
+            "PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=$PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK"
+            "PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP"
+            "PANTHOR_STRICT_EMU=$PANTHOR_STRICT_EMU"
+            "PANTHOR_EXEC_DEBUG=$PANTHOR_EXEC_DEBUG"
+            "VULKEND_DEBUG=$VULKEND_DEBUG"
+            "VULKEND_PROFILE=$VULKEND_PROFILE"
+            "MALI_SO_DEBUG_FLAGS=$MALI_SO_DEBUG_FLAGS"
+            "MALI_KBASE_STUB_TRACE=$MALI_KBASE_STUB_TRACE"
+            "MALI_BIONIC_LOGCAT=$MALI_BIONIC_LOGCAT"
+            "MALI_AOT_ICD_LOG=$MALI_AOT_ICD_LOG"
+            "MALI_EMU_LOG_LEVEL=$MALI_EMU_LOG_LEVEL"
+          )
+          if [ "$DUMP_SHADERS" = "true" ]; then
+            REPLAY_ENV+=("VALHALL2SPIRV_DUMP_DIR=$PWD/prof_out/shaders")
+          fi
+
+          # Also pass any extra env_overrides into REPLAY_ENV
+          while IFS='=' read -r k v; do
+            case "$k" in
+              PANTHOR_*|VULKEND_*|VALHALL2SPIRV_*|LP_*|MESA_*|GALLIVM_*|RADV_*)
+                REPLAY_ENV+=("$k=$v")
+                ;;
+            esac
+          done < <(env)
+
           start_ts=$(date +%s)
-          LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-          VK_LOADER_LAYERS_DISABLE='~implicit~' \
-          VK_LOADER_LAYERS_ENABLE='VK_LAYER_BCN_BCnLayer' \
-          ENABLE_BCN_COMPUTE=1 \
-          VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
-          PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
-          VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
-          PANTHOR_EMU_FW_DIR="$PWD/firmware" \
-          LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
-          bash -c '
+          (
             set -o pipefail
-            if [ "$1" -eq 1 ]; then
-              shift
-              exec perf record -F 99 -o "$PWD/prof_out/perf.data" -- "$@"
-            elif [ "$1" -eq 2 ]; then
-              shift
-              exec sudo -E perf record -F 99 -o "$PWD/prof_out/perf.data" -- "$@"
+            if [ "$PERF_OK" -eq 1 ]; then
+              perf record -F 99 -o "$PWD/prof_out/perf.data" -- \
+                env "${REPLAY_ENV[@]}" "${TIME_WRAP[@]}" timeout -s INT "$TIMEOUT_SECONDS" "$REPLAY_BIN" "${REPLAY_ARGS[@]}" 2>&1
+            elif [ "$PERF_OK" -eq 2 ]; then
+              sudo perf record -F 99 -o "$PWD/prof_out/perf.data" -- \
+                env "${REPLAY_ENV[@]}" "${TIME_WRAP[@]}" timeout -s INT "$TIMEOUT_SECONDS" "$REPLAY_BIN" "${REPLAY_ARGS[@]}" 2>&1
             else
-              shift
-              exec "$@"
+              env "${REPLAY_ENV[@]}" "${TIME_WRAP[@]}" timeout -s INT "$TIMEOUT_SECONDS" "$REPLAY_BIN" "${REPLAY_ARGS[@]}" 2>&1
             fi
-          ' _ "$PERF_OK" "${TIME_WRAP[@]}" timeout -s INT "$TIMEOUT_SECONDS" "$REPLAY_BIN" "${REPLAY_ARGS[@]}" 2>&1 \
-            | python3 -u -c '
+          ) | python3 -u -c '
           import sys, time
           t0 = time.monotonic()
           for line in sys.stdin:
