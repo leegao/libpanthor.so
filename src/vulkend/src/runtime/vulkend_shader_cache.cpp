@@ -15,7 +15,7 @@
 namespace {
 
 constexpr uint32_t kSpvDiskMagic = 0x53505643u; /* "SPVC" */
-constexpr uint32_t kSpvDiskAbiVersion = 6u;
+constexpr uint32_t kSpvDiskAbiVersion = 7u;
 
 struct DiskSpvHeader {
     uint32_t magic;
@@ -31,6 +31,10 @@ struct DiskSpvHeader {
     uint32_t used_sampler_mask;
     uint32_t used_storage_img_mask;
     uint32_t flags; /* bit0:bda bit1:wls bit2:discard bit3:frag_depth */
+    uint8_t direct_desc_tier;
+    uint8_t direct_pka_slot_count;
+    uint16_t direct_pka_reserved;
+    uint16_t direct_pka_fau_words[16];
     uint64_t compiler_build_hash;
     uint64_t spv_fnv1a;
 };
@@ -79,6 +83,7 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
                      (req->enable_gpu_desc_walk ? 64u : 0u) |
                      (req->enable_bda_tlb ? 128u : 0u) |
                      (req->enable_bda_tlb_subgroup ? 65536u : 0u) |
+                     (req->enable_direct_desc_fastpath ? 131072u : 0u) |
                      (static_cast<uint32_t>(req->frag_rt_uint_mask) << 8);
     mix(bools);
     mix(req->idvs_vary_fau_offset_words);
@@ -300,6 +305,9 @@ static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t
     out_meta->uses_bda_store = (hdr.flags & 32u) != 0u;
     out_meta->uses_tls = (hdr.flags & 64u) != 0u;
     out_meta->skips_color_outputs = (hdr.flags & 128u) != 0u;
+    out_meta->direct_desc_tier = hdr.direct_desc_tier;
+    out_meta->direct_pka_slot_count = hdr.direct_pka_slot_count;
+    std::memcpy(out_meta->direct_pka_fau_words, hdr.direct_pka_fau_words, sizeof(hdr.direct_pka_fau_words));
     return true;
 }
 
@@ -344,6 +352,10 @@ static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_h
                 (spv.uses_bda_store ? kSpvDiskFlagBdaStore : 0u) |
                 (spv.uses_tls ? kSpvDiskFlagTls : 0u) |
                 (spv.skips_color_outputs ? kSpvDiskFlagSkipsColorOutputs : 0u);
+    hdr.direct_desc_tier = spv.direct_desc_tier;
+    hdr.direct_pka_slot_count = spv.direct_pka_slot_count;
+    hdr.direct_pka_reserved = 0u;
+    std::memcpy(hdr.direct_pka_fau_words, spv.direct_pka_fau_words, sizeof(hdr.direct_pka_fau_words));
     hdr.compiler_build_hash = compiler_build_hash;
     hdr.spv_fnv1a = fnv1a_update(14695981039346656037ULL, spv.words,
                                  spv.word_count * sizeof(uint32_t));
@@ -864,6 +876,9 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     pso.uses_bda = meta.uses_bda;
     pso.uses_wls = meta.uses_wls;
     pso.uses_tls = meta.uses_tls;
+    pso.direct_desc_tier = meta.direct_desc_tier;
+    pso.direct_pka_slot_count = meta.direct_pka_slot_count;
+    std::memcpy(pso.direct_pka_fau_words, meta.direct_pka_fau_words, sizeof(pso.direct_pka_fau_words));
 
     VkPipelineShaderStageCreateInfo stage_ci{};
     stage_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1040,7 +1055,15 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     if (!resolve_shader_module(vs_req, &vs_mod, &vs_meta, out_illegal_encoding)) {
         return false;
     }
-    if (!resolve_shader_module(fs_req, &fs_mod, &fs_meta, out_illegal_encoding)) {
+    vulkend_shader_request_t fs_req_eff = *fs_req;
+    uint8_t fs_direct_base = 0u;
+    if (fs_req_eff.enable_direct_desc_fastpath && vs_meta.direct_pka_slot_count > 0u) {
+        const uint32_t vs_slots = std::min<uint32_t>(vs_meta.direct_pka_slot_count, 16u);
+        fs_direct_base = static_cast<uint8_t>(vs_slots);
+        fs_req_eff.descriptor_layout.srt_ssbo_base_binding = vs_slots;
+        fs_req_eff.descriptor_layout.srt_ssbo_count = 16u - vs_slots;
+    }
+    if (!resolve_shader_module(&fs_req_eff, &fs_mod, &fs_meta, out_illegal_encoding)) {
         vk_->destroy_shader_module(dev_, vs_mod, nullptr);
         return false;
     }
@@ -1082,7 +1105,7 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult vr = VK_ERROR_UNKNOWN;
     if (gpl_enabled_ && pipe_ci.renderPass == VK_NULL_HANDLE &&
-        try_create_graphics_gpl_locked(vs_req, fs_req, vs_mod, fs_mod, &pipe_ci, &pipe)) {
+        try_create_graphics_gpl_locked(vs_req, &fs_req_eff, vs_mod, fs_mod, &pipe_ci, &pipe)) {
         vr = VK_SUCCESS;
     } else {
         vr = vk_->create_graphics_pipelines(dev_, pipe_cache_, 1, &pipe_ci, nullptr, &pipe);
@@ -1093,7 +1116,21 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
         return false;
     }
 
-    CachedGraphicsPso pso{vs_mod, fs_mod, pipe, vs_meta.uses_bda_store || fs_meta.uses_bda_store, fs_meta.skips_color_outputs};
+    CachedGraphicsPso pso{};
+    pso.vs_module = vs_mod;
+    pso.fs_module = fs_mod;
+    pso.pipeline = pipe;
+    pso.uses_bda_store = vs_meta.uses_bda_store || fs_meta.uses_bda_store;
+    pso.skips_color_outputs = fs_meta.skips_color_outputs;
+    pso.vs_uses_bda = vs_meta.uses_bda;
+    pso.fs_uses_bda = fs_meta.uses_bda;
+    pso.vs_direct_desc_tier = vs_meta.direct_desc_tier;
+    pso.fs_direct_desc_tier = fs_meta.direct_desc_tier;
+    pso.vs_direct_pka_slot_count = vs_meta.direct_pka_slot_count;
+    pso.fs_direct_pka_slot_count = fs_meta.direct_pka_slot_count;
+    pso.fs_direct_pka_base_binding = (fs_meta.direct_pka_slot_count > 0u) ? fs_direct_base : 0u;
+    std::memcpy(pso.vs_direct_pka_fau_words, vs_meta.direct_pka_fau_words, sizeof(pso.vs_direct_pka_fau_words));
+    std::memcpy(pso.fs_direct_pka_fau_words, fs_meta.direct_pka_fau_words, sizeof(pso.fs_direct_pka_fau_words));
     if (pso.uses_bda_store) {
         static const int prof_lvl = []() {
             const char *e = std::getenv("VULKEND_PROFILE");

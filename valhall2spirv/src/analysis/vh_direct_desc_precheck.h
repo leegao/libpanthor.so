@@ -60,8 +60,9 @@ struct VhDirectDescPlan {
     uint32_t raw_store_ops = 0u;
     uint32_t atomic_ops = 0u;
 
-    /** Looks up the assigned Set 1 binding for `(fau_page, fau_src)`, or -1 if unmapped. */
-    int32_t find_pka_binding(uint8_t fau_page, uint8_t fau_src) const noexcept;
+    /** Looks up the assigned Set 1 binding for `(fau_page, fau_src, fau_word_offset)`, or -1 if unmapped. */
+    int32_t find_pka_binding(uint8_t fau_page, uint8_t fau_src,
+                             uint32_t fau_word_offset = 0u) const noexcept;
 };
 
 /**
@@ -71,10 +72,13 @@ struct VhDirectDescPlan {
  *
  * `max_direct_ssbos` caps the number of Set 1 StorageBuffer bindings available
  * for FAU-keyed LD_PKA handles (clamped to [0, 16]).
+ * `secondary_fau_offset` is the FAU word base offset applied to `secondary_cfg`
+ * (e.g. `idvs_vary_fau_offset_words` for stitched IDVS vertex varying shaders).
  */
 VhDirectDescPlan vh_run_direct_desc_precheck(const VhCfg &primary_cfg,
                                              const VhCfg *secondary_cfg,
                                              VhShaderStage stage,
-                                             uint32_t max_direct_ssbos) noexcept;
+                                             uint32_t max_direct_ssbos,
+                                             uint32_t secondary_fau_offset = 0u) noexcept;
 
 }  // namespace v2s

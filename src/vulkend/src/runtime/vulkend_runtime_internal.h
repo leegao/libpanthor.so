@@ -330,6 +330,9 @@ struct CachedComputePso {
     bool uses_bda = false;
     bool uses_wls = false;
     bool uses_tls = false;
+    uint8_t direct_desc_tier = 0;
+    uint8_t direct_pka_slot_count = 0;
+    uint16_t direct_pka_fau_words[16] = {};
     std::shared_ptr<const std::vector<uint32_t>> spv_words;
 };
 
@@ -339,6 +342,15 @@ struct CachedGraphicsPso {
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool uses_bda_store = false;
     bool skips_color_outputs = false;
+    bool vs_uses_bda = true;
+    bool fs_uses_bda = true;
+    uint8_t vs_direct_desc_tier = 0;
+    uint8_t fs_direct_desc_tier = 0;
+    uint8_t vs_direct_pka_slot_count = 0;
+    uint8_t fs_direct_pka_slot_count = 0;
+    uint8_t fs_direct_pka_base_binding = 0;
+    uint16_t vs_direct_pka_fau_words[16] = {};
+    uint16_t fs_direct_pka_fau_words[16] = {};
 };
 
 struct PooledImageEntry {
@@ -798,6 +810,9 @@ struct VulkendProfTotals {
     uint64_t vb_ib_bind_skips = 0;
     uint64_t exec_lock_splits = 0;
     uint64_t coalesced_submits = 0;
+    uint64_t direct_pka_draws = 0;
+    uint64_t direct_zero_bda_draws = 0;
+    uint64_t direct_pka_fallbacks = 0;
     /* v152 P4.12 SRDT parse timing attribution (split out of vb_ib_ms) */
     double srdt_parse_ms = 0.0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
@@ -900,6 +915,7 @@ struct VulkendEnvConfig {
     bool lazy_flush_explicit = false;
     bool selective_optimal_rt = true;
     bool host_present_direct = true;
+    bool direct_desc_fastpath = false;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */

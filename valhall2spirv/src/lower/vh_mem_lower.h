@@ -151,6 +151,9 @@ public:
     /** Selects which 64-slot SRT directory in Set 0 Binding 14 LEA_BUF/LEA_PKA reads from. */
     void set_srt_dir_offset(uint32_t offset) noexcept { srt_dir_offset_ = offset; }
 
+    /** Sets the active FAU word offset for direct-descriptor LD_PKA slot lookups. */
+    void set_fau_word_offset(uint32_t offset) noexcept { fau_word_offset_ = offset; }
+
     using IdvsOutputWriter = std::function<void(bool is_pos_buf, uint32_t byte_off, uint32_t xfer_bytes, const SpvId words[4])>;
     void set_idvs_output_writer(IdvsOutputWriter fn) { idvs_output_writer_ = std::move(fn); }
 
@@ -312,6 +315,7 @@ private:
     uint32_t used_ssbo_mask_ = 0u;
     bool emitted_bda_store_ = false;
     uint32_t srt_dir_offset_ = kSrtDirOffset;
+    uint32_t fau_word_offset_ = 0u;
 
     // Common SPIR-V types
     SpvTypeId t_void_{0u};

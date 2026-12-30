@@ -561,40 +561,43 @@ jobs:
                   vkUnmapMemory(dev, ssbo_mem);
               }
 
-              VkImage rt_img = VK_NULL_HANDLE, tex_img = VK_NULL_HANDLE;
+              VkImage rt_imgs[8] = {0}, tex_img = VK_NULL_HANDLE;
               VkImageCreateInfo rt_ici = {
                   .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
                   .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = { 16, 16, 1 },
                   .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                   .tiling = VK_IMAGE_TILING_OPTIMAL,
-                  .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+                  .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
                   .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
               };
-              if (vkCreateImage(dev, &rt_ici, NULL, &rt_img) != VK_SUCCESS) return 5;
               if (vkCreateImage(dev, &rt_ici, NULL, &tex_img) != VK_SUCCESS) return 5;
               VkMemoryRequirements ireq;
-              vkGetImageMemoryRequirements(dev, rt_img, &ireq);
+              vkGetImageMemoryRequirements(dev, tex_img, &ireq);
               uint32_t i_mem_type = find_mem_type(&mp, ireq.memoryTypeBits, 0);
               if (i_mem_type == UINT32_MAX) return 5;
               VkMemoryAllocateInfo imai = {
                   .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = ireq.size,
                   .memoryTypeIndex = i_mem_type,
               };
-              VkDeviceMemory rt_mem = VK_NULL_HANDLE, tex_mem = VK_NULL_HANDLE;
-              vkAllocateMemory(dev, &imai, NULL, &rt_mem);
-              vkBindImageMemory(dev, rt_img, rt_mem, 0);
+              VkDeviceMemory rt_mems[8] = {0}, tex_mem = VK_NULL_HANDLE;
               vkAllocateMemory(dev, &imai, NULL, &tex_mem);
               vkBindImageMemory(dev, tex_img, tex_mem, 0);
 
               VkImageViewCreateInfo ivci = {
-                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = rt_img,
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = tex_img,
                   .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
                   .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
               };
-              VkImageView rt_view = VK_NULL_HANDLE, tex_view = VK_NULL_HANDLE;
-              vkCreateImageView(dev, &ivci, NULL, &rt_view);
-              ivci.image = tex_img;
+              VkImageView rt_views[8] = {0}, tex_view = VK_NULL_HANDLE;
               vkCreateImageView(dev, &ivci, NULL, &tex_view);
+              for (int i = 0; i < 8; ++i) {
+                  if (vkCreateImage(dev, &rt_ici, NULL, &rt_imgs[i]) != VK_SUCCESS) return 5;
+                  vkAllocateMemory(dev, &imai, NULL, &rt_mems[i]);
+                  vkBindImageMemory(dev, rt_imgs[i], rt_mems[i], 0);
+                  ivci.image = rt_imgs[i];
+                  vkCreateImageView(dev, &ivci, NULL, &rt_views[i]);
+              }
               VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
               VkSampler sampler = VK_NULL_HANDLE;
               vkCreateSampler(dev, &sci, NULL, &sampler);
@@ -618,8 +621,11 @@ jobs:
               };
               VkDescriptorSetLayoutBinding s3_b[18];
               for (uint32_t i = 0; i < 18; ++i) {
+                  VkDescriptorType dt = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                  if (i == 8 || i == 9) dt = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                  else if (i >= 10) dt = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
                   s3_b[i] = (VkDescriptorSetLayoutBinding){
-                      .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                      .binding = i, .descriptorType = dt,
                       .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL,
                   };
               }
@@ -633,15 +639,16 @@ jobs:
               vkCreateDescriptorSetLayout(dev, &dslci2, NULL, &dsls[2]);
               vkCreateDescriptorSetLayout(dev, &dslci3, NULL, &dsls[3]);
 
-              VkDescriptorPoolSize psizes[4] = {
-                  { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 },
-                  { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  32 },
-                  { VK_DESCRIPTOR_TYPE_SAMPLER,        32 },
-                  { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  32 },
+              VkDescriptorPoolSize psizes[5] = {
+                  { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,   34 },
+                  { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    32 },
+                  { VK_DESCRIPTOR_TYPE_SAMPLER,          32 },
+                  { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,    16 },
+                  { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,  8 },
               };
               VkDescriptorPoolCreateInfo dpci = {
                   .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                  .maxSets = 4, .poolSizeCount = 4, .pPoolSizes = psizes,
+                  .maxSets = 4, .poolSizeCount = 5, .pPoolSizes = psizes,
               };
               VkDescriptorPool dpool = VK_NULL_HANDLE;
               vkCreateDescriptorPool(dev, &dpci, NULL, &dpool);
@@ -686,11 +693,25 @@ jobs:
                   .dstBinding = 1, .descriptorCount = 32,
                   .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = sampler_infos,
               };
-              for (uint32_t i = 0; i < 18; ++i) {
+              for (uint32_t i = 0; i < 8; ++i) {
                   writes[nw++] = (VkWriteDescriptorSet){
                       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[3],
                       .dstBinding = i, .descriptorCount = 1,
                       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &simg_info,
+                  };
+              }
+              for (uint32_t i = 8; i < 10; ++i) {
+                  writes[nw++] = (VkWriteDescriptorSet){
+                      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[3],
+                      .dstBinding = i, .descriptorCount = 1,
+                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &binfo,
+                  };
+              }
+              for (uint32_t i = 10; i < 18; ++i) {
+                  writes[nw++] = (VkWriteDescriptorSet){
+                      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[3],
+                      .dstBinding = i, .descriptorCount = 1,
+                      .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .pImageInfo = &simg_info,
                   };
               }
               vkUpdateDescriptorSets(dev, nw, writes, 0, NULL);
@@ -722,10 +743,15 @@ jobs:
                   VkShaderModuleCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = fs_sz, .pCode = fs_code };
                   vkCreateShaderModule(dev, &vci, NULL, &vs_m);
                   vkCreateShaderModule(dev, &fci, NULL, &fs_m);
-                  VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+                  VkFormat cfmts[8];
+                  VkPipelineColorBlendAttachmentState cbas[8];
+                  for (int i = 0; i < 8; ++i) {
+                      cfmts[i] = VK_FORMAT_R8G8B8A8_UNORM;
+                      cbas[i] = (VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xf };
+                  }
                   VkPipelineRenderingCreateInfo prci = {
                       .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-                      .colorAttachmentCount = 1, .pColorAttachmentFormats = &cfmt,
+                      .colorAttachmentCount = 8, .pColorAttachmentFormats = cfmts,
                   };
                   VkPipelineShaderStageCreateInfo stages[2] = {
                       { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_m, .pName = "main" },
@@ -736,8 +762,7 @@ jobs:
                   VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
                   VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f };
                   VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
-                  VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
-                  VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba };
+                  VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 8, .pAttachments = cbas };
                   VkDynamicState ds[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
                   VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = ds };
                   VkGraphicsPipelineCreateInfo gpci = {
@@ -772,36 +797,40 @@ jobs:
               vkAllocateCommandBuffers(dev, &cbai, &cb);
               VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
               vkBeginCommandBuffer(cb, &cbbi);
-              VkImageMemoryBarrier bars[2] = {
-                  {
+              VkImageMemoryBarrier bars[9];
+              for (int i = 0; i < 8; ++i) {
+                  bars[i] = (VkImageMemoryBarrier){
                       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                       .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                      .image = rt_img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-                  },
-                  {
-                      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                      .image = tex_img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-                  },
+                      .image = rt_imgs[i], .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+                  };
+              }
+              bars[8] = (VkImageMemoryBarrier){
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                  .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                  .image = tex_img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
               };
               vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                   0, 0, NULL, 0, NULL, 2, bars);
+                                   0, 0, NULL, 0, NULL, 9, bars);
               if (is_compute) {
                   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
                   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 4, dsets, 0, NULL);
                   vkCmdDispatch(cb, 1, 1, 1);
               } else {
-                  VkRenderingAttachmentInfo ca = {
-                      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                      .imageView = rt_view, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                  };
+                  VkRenderingAttachmentInfo cas[8];
+                  for (int i = 0; i < 8; ++i) {
+                      cas[i] = (VkRenderingAttachmentInfo){
+                          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                          .imageView = rt_views[i], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                      };
+                  }
                   VkRenderingInfo ri = {
                       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
                       .renderArea = { { 0, 0 }, { 1, 1 } },
-                      .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca,
+                      .layerCount = 1, .colorAttachmentCount = 8, .pColorAttachments = cas,
                   };
                   vkCmdBeginRendering(cb, &ri);
                   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -898,6 +927,7 @@ jobs:
           clang -O2 /tmp/bench_lvp_ci.c -lvulkan -o /tmp/bench_lvp_ci
           spirv-as /tmp/stub_vs.spvasm -o /tmp/stub_vs.spv
           spirv-as /tmp/stub_fs.spvasm -o /tmp/stub_fs.spv
+          ulimit -s 65536 || true
 
           python3 - <<'PY' | tee "$PWD/prof_out/shader_compile_bench.txt"
           import concurrent.futures, glob, json, os, re, subprocess
@@ -924,7 +954,20 @@ jobs:
               args = [p if x is None else x for x in tmpl]
               kb = os.path.getsize(p) / 1024.0
               try:
-                  out = subprocess.check_output(args, env=env, text=True, timeout=90, stderr=subprocess.DEVNULL).strip()
+                  res = subprocess.run(args, env=env, text=True, timeout=90, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                  out = (res.stdout or "").strip()
+                  if res.returncode != 0:
+                      mp1 = re.search(r"p1_done=([0-9.]+)s", out)
+                      p1_s = float(mp1.group(1)) if mp1 else 0.0
+                      c_stage = "p2_jit" if mp1 else "p1_nir"
+                      return {
+                          "name": name, "stage": stage, "kb": round(kb, 1),
+                          "rc": res.returncode, "p1_nir_s": p1_s,
+                          "p2_jit_s": 0.0, "p2_cold_s": 0.0, "warm_s": 0.0, "total_s": p1_s,
+                          "timeout": False, "timeout_stage": None,
+                          "crashed": True, "crash_stage": c_stage,
+                          "err": (res.stderr or "")[-200:],
+                      }
                   m = re.search(r"rc=(-?\d+)\s+p1_nir=([0-9.]+)s\s+p2_jit=([0-9.]+)s\s+p2_cold=([0-9.]+)s\s+warm=([0-9.]+)s\s+total=([0-9.]+)s", out)
                   if m:
                       return {
@@ -933,18 +976,19 @@ jobs:
                           "p2_jit_s": float(m.group(3)), "p2_cold_s": float(m.group(4)),
                           "warm_s": float(m.group(5)), "total_s": float(m.group(6)),
                           "timeout": False, "timeout_stage": None,
+                          "crashed": False, "crash_stage": None,
                       }
-                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": -99, "p1_nir_s": 0.0, "p2_jit_s": 0.0, "p2_cold_s": 0.0, "warm_s": 0.0, "total_s": 0.0, "timeout": False, "timeout_stage": None, "err": out}
+                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": -99, "p1_nir_s": 0.0, "p2_jit_s": 0.0, "p2_cold_s": 0.0, "warm_s": 0.0, "total_s": 0.0, "timeout": False, "timeout_stage": None, "crashed": True, "crash_stage": "parse", "err": out}
               except subprocess.TimeoutExpired as te:
                   partial = te.output.decode("utf-8", errors="replace") if isinstance(te.output, (bytes, bytearray)) else (te.output or "")
                   mp1 = re.search(r"p1_done=([0-9.]+)s", partial)
                   if mp1:
                       p1_s = float(mp1.group(1))
                       p2_s = max(0.0, 90.0 - p1_s)
-                      return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": 124, "p1_nir_s": p1_s, "p2_jit_s": round(p2_s, 3), "p2_cold_s": round(p2_s, 3), "warm_s": 0.0, "total_s": 90.0, "timeout": True, "timeout_stage": "p2_jit"}
-                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": 124, "p1_nir_s": 90.0, "p2_jit_s": 0.0, "p2_cold_s": 0.0, "warm_s": 0.0, "total_s": 90.0, "timeout": True, "timeout_stage": "p1_nir"}
+                      return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": 124, "p1_nir_s": p1_s, "p2_jit_s": round(p2_s, 3), "p2_cold_s": round(p2_s, 3), "warm_s": 0.0, "total_s": 90.0, "timeout": True, "timeout_stage": "p2_jit", "crashed": False, "crash_stage": None}
+                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": 124, "p1_nir_s": 90.0, "p2_jit_s": 0.0, "p2_cold_s": 0.0, "warm_s": 0.0, "total_s": 90.0, "timeout": True, "timeout_stage": "p1_nir", "crashed": False, "crash_stage": None}
               except Exception as e:
-                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": -98, "p1_nir_s": 0.0, "p2_jit_s": 0.0, "warm_s": 0.0, "total_s": 0.0, "timeout": False, "err": str(e)}
+                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": -98, "p1_nir_s": 0.0, "p2_jit_s": 0.0, "p2_cold_s": 0.0, "warm_s": 0.0, "total_s": 0.0, "timeout": False, "timeout_stage": None, "crashed": True, "crash_stage": "exec", "err": str(e)}
 
           workers = min(2, max(1, (os.cpu_count() or 2) // 2))
           rows = []
@@ -961,7 +1005,10 @@ jobs:
           tot_p2 = sum(r["p2_jit_s"] for r in rows)
           tot_warm = sum(r["warm_s"] for r in rows)
           n_to = sum(1 for r in rows if r["timeout"])
-          print(f"Benchmarked {len(rows)} shaders (LP_NUM_THREADS=1, workers={workers}, timeouts={n_to})")
+          n_crash = sum(1 for r in rows if r.get("crashed"))
+          n_crash_p1 = sum(1 for r in rows if r.get("crashed") and r.get("crash_stage") == "p1_nir")
+          n_crash_p2 = sum(1 for r in rows if r.get("crashed") and r.get("crash_stage") == "p2_jit")
+          print(f"Benchmarked {len(rows)} shaders (LP_NUM_THREADS=1, workers={workers}, timeouts={n_to}, crashes={n_crash} [p1={n_crash_p1}, p2={n_crash_p2}])")
           print(f"  Total Phase 1 (NIR):      {tot_p1:8.2f}s")
           print(f"  Total Phase 2 (LLVM JIT): {tot_p2:8.2f}s")
           print(f"  Total Warm Draw (2nd):    {tot_warm:8.2f}s")

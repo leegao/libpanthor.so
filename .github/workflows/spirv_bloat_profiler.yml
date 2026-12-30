@@ -32,6 +32,15 @@ on:
         required: false
         default: '360'
         type: string
+      direct_desc_fastpath:
+        description: 'VULKEND_DIRECT_DESC_FASTPATH override (default, 1, or 0)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - '1'
+          - '0'
 
 permissions:
   contents: read
@@ -211,7 +220,11 @@ jobs:
           TOP_N: ${{ inputs.top_n || '20' }}
           SORT_BY: ${{ inputs.sort_by || 'ratio' }}
           TIMEOUT_S: ${{ inputs.timeout_seconds || '360' }}
+          DIRECT_DESC_MODE: ${{ inputs.direct_desc_fastpath || 'default' }}
         run: |
+          if [ "$DIRECT_DESC_MODE" = "1" ] || [ "$DIRECT_DESC_MODE" = "0" ]; then
+            export VULKEND_DIRECT_DESC_FASTPATH="$DIRECT_DESC_MODE"
+          fi
           chmod +x tools/spirv_bloat_profile.py
           python3 tools/spirv_bloat_profile.py \
             traces/sample.gfxr \

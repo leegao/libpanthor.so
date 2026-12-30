@@ -2024,13 +2024,22 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     const bool use_direct_fastpath = is_reconciled && opts.enable_direct_desc_fastpath;
     VhDirectDescPlan direct_plan{};
     if (use_direct_fastpath) {
-        const uint32_t max_ssbos = std::min<uint32_t>(
-            std::max<uint32_t>(opts.srt_ssbo_count, opts.descriptor_layout.srt_ssbo_count), 16u);
-        direct_plan = vh_run_direct_desc_precheck(primary_cfg, sec_cfg_ptr, opts.stage, max_ssbos);
+        const uint32_t base_b = opts.descriptor_layout.srt_ssbo_base_binding;
+        const uint32_t avail = (base_b < 16u) ? (16u - base_b) : 0u;
+        const uint32_t req_cap = opts.descriptor_layout.srt_ssbo_count
+                                     ? opts.descriptor_layout.srt_ssbo_count
+                                     : opts.srt_ssbo_count;
+        const uint32_t max_ssbos = std::min<uint32_t>(req_cap, avail);
+        const uint32_t sec_fau_off = (opts.stage == VhShaderStage::Vertex)
+                                         ? opts.idvs_vary_fau_offset_words
+                                         : 0u;
+        direct_plan = vh_run_direct_desc_precheck(primary_cfg, sec_cfg_ptr, opts.stage,
+                                                  max_ssbos, sec_fau_off);
     }
-    const bool direct_zero_bda = use_direct_fastpath && !direct_plan.needs_bda;
-    const bool eff_frag_use_bda_tex = opts.frag_use_bda_tex && !(use_direct_fastpath && direct_plan.eligible_direct_tex);
-    const bool eff_vs_use_bda_attr = opts.vs_use_bda_attr && !(use_direct_fastpath && direct_plan.eligible_direct_attr);
+    const bool eff_frag_use_bda_tex = opts.frag_use_bda_tex;
+    const bool eff_vs_use_bda_attr = opts.vs_use_bda_attr;
+    const bool direct_zero_bda = use_direct_fastpath && !direct_plan.needs_bda &&
+                                 !eff_frag_use_bda_tex && !eff_vs_use_bda_attr;
     const bool eff_enable_bda_hook = opts.enable_bda_xlate_hook && !direct_zero_bda;
     const bool eff_enable_gpu_desc_walk = opts.enable_gpu_desc_walk && !direct_zero_bda;
 
@@ -2243,7 +2252,10 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         const SpvId fn_secondary = mod.emit_function(t_void, spv::FunctionControlMask::None, t_fn.as_id());
         if (opts.debug_symbols) mod.debug_name(fn_secondary, is_vs ? "fn_var" : "fn_blend");
         if (gfx_lower) gfx_lower->set_in_varying_pass(is_vs);
-        if (mem_lower && is_vs) mem_lower->set_srt_dir_offset(VhMemLower::kVarySrtDirOffset);
+        if (mem_lower && is_vs) {
+            mem_lower->set_srt_dir_offset(VhMemLower::kVarySrtDirOffset);
+            mem_lower->set_fau_word_offset(opts.idvs_vary_fau_offset_words);
+        }
         const bool ok2 = emit_cfg_function_body(
             mod, secondary_cfg, secondary_dom, secondary_live, secondary_reducible, false,
             is_vs ? PreloadMode::Vertex : PreloadMode::BlendChained,
@@ -2499,8 +2511,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.enable_bda_tlb_subgroup = req->enable_bda_tlb_subgroup;
     opts.enable_direct_desc_fastpath = req->enable_direct_desc_fastpath;
     if (const char *ddenv = std::getenv("VULKEND_DIRECT_DESC_FASTPATH")) {
-        if (ddenv[0] == '1') opts.enable_direct_desc_fastpath = true;
-        else if (ddenv[0] == '0') opts.enable_direct_desc_fastpath = false;
+        if (ddenv[0] == '0') opts.enable_direct_desc_fastpath = false;
     }
     opts.diag_sink = req->diag_sink;
     if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {

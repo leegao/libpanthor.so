@@ -22,6 +22,7 @@ uint16_t resolve_fau_word_index(uint8_t fau_page, uint8_t src) noexcept {
 
 void scan_cfg_direct_desc(const VhCfg &cfg,
                           VhShaderStage stage,
+                          uint32_t fau_word_offset,
                           VhDirectDescPlan &plan) noexcept {
     const bool is_vertex = (stage == VhShaderStage::Vertex);
     const size_t nblocks = cfg.blocks.size();
@@ -106,9 +107,11 @@ void scan_cfg_direct_desc(const VhCfg &cfg,
                     ++plan.pka_fau;
                     const uint8_t page = static_cast<uint8_t>(insn.fau_page & 3u);
                     const uint8_t src1 = insn.src[1];
+                    const uint16_t abs_word = static_cast<uint16_t>(
+                        fau_word_offset + resolve_fau_word_index(page, src1));
                     bool found = false;
                     for (auto &slot : plan.pka_slots) {
-                        if (slot.fau_page == page && slot.fau_src == src1) {
+                        if (slot.fau_word_idx == abs_word) {
                             ++slot.load_count;
                             found = true;
                             break;
@@ -118,7 +121,7 @@ void scan_cfg_direct_desc(const VhCfg &cfg,
                         VhDirectPkaSlot slot{};
                         slot.fau_page = page;
                         slot.fau_src = src1;
-                        slot.fau_word_idx = resolve_fau_word_index(page, src1);
+                        slot.fau_word_idx = abs_word;
                         slot.load_count = 1u;
                         plan.pka_slots.push_back(slot);
                     }
@@ -219,11 +222,13 @@ void scan_cfg_direct_desc(const VhCfg &cfg,
 
 }  // namespace
 
-int32_t VhDirectDescPlan::find_pka_binding(uint8_t fau_page, uint8_t fau_src) const noexcept {
+int32_t VhDirectDescPlan::find_pka_binding(uint8_t fau_page, uint8_t fau_src,
+                                           uint32_t fau_word_offset) const noexcept {
     if (!eligible_direct_pka) return -1;
-    const uint8_t page = static_cast<uint8_t>(fau_page & 3u);
+    const uint16_t abs_word = static_cast<uint16_t>(
+        fau_word_offset + resolve_fau_word_index(static_cast<uint8_t>(fau_page & 3u), fau_src));
     for (const auto &slot : pka_slots) {
-        if (slot.fau_page == page && slot.fau_src == fau_src) {
+        if (slot.fau_word_idx == abs_word) {
             return static_cast<int32_t>(slot.ssbo_binding);
         }
     }
@@ -233,19 +238,19 @@ int32_t VhDirectDescPlan::find_pka_binding(uint8_t fau_page, uint8_t fau_src) co
 VhDirectDescPlan vh_run_direct_desc_precheck(const VhCfg &primary_cfg,
                                              const VhCfg *secondary_cfg,
                                              VhShaderStage stage,
-                                             uint32_t max_direct_ssbos) noexcept {
+                                             uint32_t max_direct_ssbos,
+                                             uint32_t secondary_fau_offset) noexcept {
     VhDirectDescPlan plan{};
     const uint32_t cap = std::min<uint32_t>(max_direct_ssbos, 16u);
 
-    scan_cfg_direct_desc(primary_cfg, stage, plan);
+    scan_cfg_direct_desc(primary_cfg, stage, 0u, plan);
     if (secondary_cfg) {
-        scan_cfg_direct_desc(*secondary_cfg, stage, plan);
+        scan_cfg_direct_desc(*secondary_cfg, stage, secondary_fau_offset, plan);
     }
 
     std::sort(plan.pka_slots.begin(), plan.pka_slots.end(),
               [](const VhDirectPkaSlot &a, const VhDirectPkaSlot &b) {
-                  if (a.fau_page != b.fau_page) return a.fau_page < b.fau_page;
-                  return a.fau_src < b.fau_src;
+                  return a.fau_word_idx < b.fau_word_idx;
               });
 
     const bool pka_fits = (plan.pka_dynamic == 0u) && (plan.pka_slots.size() <= cap);

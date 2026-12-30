@@ -2370,7 +2370,7 @@ bool VhMemLower::lower_ld_pka(VhLowerCtx &ctx, const VhInsn &insn,
                                : mod_.const_u32(0u);
     if (direct_desc_plan_ && direct_desc_plan_->eligible_direct_pka &&
         insn.num_srcs >= 2u && insn.src[1] >= 0x80u && insn.src[1] <= 0xBFu) {
-        const int32_t bind = direct_desc_plan_->find_pka_binding(insn.fau_page, insn.src[1]);
+        const int32_t bind = direct_desc_plan_->find_pka_binding(insn.fau_page, insn.src[1], fau_word_offset_);
         if (bind >= 0 && static_cast<uint32_t>(bind) < srt_ssbos_.size() &&
             srt_ssbos_[static_cast<uint32_t>(bind)].valid()) {
             const SpvId ssbo = srt_ssbos_[static_cast<uint32_t>(bind)];

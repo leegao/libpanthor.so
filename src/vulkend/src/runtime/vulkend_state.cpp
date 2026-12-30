@@ -6374,6 +6374,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     fs_req.frag_use_bda_tex = pass->frag_use_bda_tex;
     fs_req.descriptor_layout = vulkend_default_descriptor_layout();
 
+    const bool can_use_shader_obj =
+        has_shader_object_ && env_.shader_object_enabled && !use_legacy_rp &&
+        has_eds1_ && has_eds2_ && has_eds3_ && vk_.cmd_bind_shaders_ext;
+    const bool try_direct_desc = env_.direct_desc_fastpath && !can_use_shader_obj;
+    vs_req.enable_direct_desc_fastpath = try_direct_desc;
+    fs_req.enable_direct_desc_fastpath = try_direct_desc;
+    const uint64_t base_state_hash = state_hash;
+    const uint64_t active_state_hash =
+        try_direct_desc ? (base_state_hash ^ 0x9E3779B97F4A7C15ULL) : base_state_hash;
+
     const auto t_gfx_pso0 = prof_fine ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
     if (prof_fine) {
@@ -6388,8 +6398,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     bool fs_obj_skips_color_outputs = false;
     VkShaderEXT vs_shader_ext = VK_NULL_HANDLE;
     VkShaderEXT fs_shader_ext = VK_NULL_HANDLE;
-    if (has_shader_object_ && env_.shader_object_enabled && !use_legacy_rp &&
-        has_eds1_ && has_eds2_ && has_eds3_ && vk_.cmd_bind_shaders_ext) {
+    if (can_use_shader_obj) {
         if (shader_cache_.get_or_create_shader_object(&vs_req, VK_SHADER_STAGE_VERTEX_BIT,
                                                       VK_SHADER_STAGE_FRAGMENT_BIT,
                                                       &vs_shader_ext, &illegal_enc) &&
@@ -6400,7 +6409,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
     if (!use_shader_obj &&
-        !shader_cache_.get_or_create_graphics(&vs_req, &fs_req, state_hash, &pipe_ci,
+        !shader_cache_.get_or_create_graphics(&vs_req, &fs_req, active_state_hash, &pipe_ci,
                                               &pso, stats, &illegal_enc)) {
         if (illegal_enc) {
             vulkend::gpu::raise_fault(mem_, fault_cb, fault_user,
@@ -7382,10 +7391,161 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
 
+    /* Direct-descriptor fast path: resolve FAU-keyed LD_PKA packets to Set 1 StorageBuffers. */
+    constexpr uint32_t kDirectSet1Bindings = 16u;
+    bool use_direct_set1 = false;
+    VkDescriptorBufferInfo s1_direct_bufs[kDirectSet1Bindings] = {};
+    if (!use_shader_obj &&
+        (pso.vs_direct_pka_slot_count > 0u || pso.fs_direct_pka_slot_count > 0u)) {
+        const std::vector<vulkend::gpu::SrtTable> *dir_fs_ptr = &effective_fs_srt;
+        const std::vector<vulkend::gpu::SrtTable> *dir_vs_ptr = &effective_vs_srt_ref;
+        const std::vector<vulkend::gpu::SrtTable> *dir_vary_ptr = &effective_vary_srt_ref;
+        if (use_gfx_gpu_desc_walk) {
+            const std::vector<vulkend::gpu::SrtTable> *full_fs = &kEmptySrtVec;
+            const std::vector<vulkend::gpu::SrtTable> *full_vs = &kEmptySrtVec;
+            const std::vector<vulkend::gpu::SrtTable> *full_vary = &kEmptySrtVec;
+            if (pass->fs_srdt_va != 0 && pass->fs_srt_table_count > 0) {
+                (void)decode_srt_tables_cached_locked(pass->as_nr, pass->fs_srdt_va,
+                                                      pass->fs_srt_table_count, &full_fs, false);
+            }
+            if (pass->vs_srdt_va != 0 && pass->vs_srdt_va != pass->fs_srdt_va && pass->vs_srt_table_count > 0) {
+                (void)decode_srt_tables_cached_locked(pass->as_nr, pass->vs_srdt_va,
+                                                      pass->vs_srt_table_count, &full_vs, false);
+            } else {
+                full_vs = full_fs;
+            }
+            if (pass->vs_vary_srdt_va != 0 && pass->vs_vary_srdt_va != pass->vs_srdt_va &&
+                pass->vs_vary_srdt_va != pass->fs_srdt_va && pass->vs_vary_srt_table_count > 0) {
+                (void)decode_srt_tables_cached_locked(pass->as_nr, pass->vs_vary_srdt_va,
+                                                      pass->vs_vary_srt_table_count, &full_vary, false);
+            } else if (pass->vs_vary_srdt_va == pass->fs_srdt_va) {
+                full_vary = full_fs;
+            } else {
+                full_vary = full_vs;
+            }
+            dir_fs_ptr = !full_fs->empty() ? full_fs : full_vs;
+            dir_vs_ptr = !full_vs->empty() ? full_vs : full_fs;
+            dir_vary_ptr = !full_vary->empty() ? full_vary : dir_vs_ptr;
+        }
+
+        const size_t ssbo_align = std::max<size_t>(64u, static_cast<size_t>(min_ssbo_offset_align_));
+        ArenaAllocation direct_dummy{};
+        bool direct_ok = arena_alloc(256u, ssbo_align, &direct_dummy, stats);
+        if (direct_ok) {
+            std::memset(direct_dummy.cpu_ptr, 0, 256u);
+            for (uint32_t i = 0; i < kDirectSet1Bindings; ++i) {
+                s1_direct_bufs[i] = {direct_dummy.buffer, direct_dummy.offset, 256u};
+            }
+        }
+        struct DirectStagedBuf {
+            uint64_t addr;
+            uint64_t size;
+            VkDescriptorBufferInfo info;
+        };
+        std::vector<DirectStagedBuf> direct_staged;
+        direct_staged.reserve(16u);
+
+        auto resolve_pka_slot = [&](uint32_t pkt,
+                                    const std::vector<vulkend::gpu::SrtTable> &tbls,
+                                    uint32_t binding_idx) -> bool {
+            if (binding_idx >= kDirectSet1Bindings) return false;
+            const uint32_t key30 = pkt & 0x3FFFFFFFu;
+            if (key30 == 0u) return true;
+            const uint32_t tbl_id = key30 >> 24;
+            const uint32_t entry_id = key30 & 0x00FFFFFFu;
+            uint64_t buf_addr = 0ULL;
+            uint64_t buf_size = 0ULL;
+            uint32_t buf_stride = 1u;
+            bool found = false;
+            for (const auto &tbl : tbls) {
+                if (tbl_id == 62u) {
+                    if (tbl.table_idx == entry_id && tbl.address != 0ULL && tbl.size_bytes != 0ULL) {
+                        buf_addr = tbl.address;
+                        buf_size = tbl.size_bytes;
+                        buf_stride = 1u;
+                        found = true;
+                        break;
+                    }
+                } else {
+                    for (const auto &b : tbl.buffers) {
+                        if ((b.table_idx & 0x3Fu) == tbl_id &&
+                            (b.entry_idx & 0xFFFFFFu) == entry_id &&
+                            b.address != 0ULL && (b.address >> 48) == 0ULL && b.size_bytes != 0ULL) {
+                            buf_addr = b.address;
+                            buf_size = b.size_bytes;
+                            buf_stride = (b.stride != 0u) ? b.stride : 1u;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                }
+            }
+            if (!found) return true;
+            if (buf_stride > 1u || buf_size > (16ULL << 20)) return false;
+            for (const auto &st : direct_staged) {
+                if (st.addr == buf_addr && st.size == buf_size) {
+                    s1_direct_bufs[binding_idx] = st.info;
+                    return true;
+                }
+            }
+            const size_t alloc_bytes = std::max<size_t>(16u, (static_cast<size_t>(buf_size) + 15u) & ~size_t(15u));
+            ArenaAllocation alloc{};
+            if (!arena_alloc(alloc_bytes, ssbo_align, &alloc, stats)) return false;
+            if (min_ssbo_offset_align_ > 1u && (alloc.offset % min_ssbo_offset_align_) != 0u) return false;
+            if (!vulkend_mem_read(mem_, pass->as_nr, buf_addr, alloc.cpu_ptr,
+                                  static_cast<size_t>(buf_size), VULKEND_ACCESS_READ).ok) {
+                return false;
+            }
+            if (alloc_bytes > static_cast<size_t>(buf_size)) {
+                std::memset(static_cast<uint8_t *>(alloc.cpu_ptr) + buf_size, 0,
+                            alloc_bytes - static_cast<size_t>(buf_size));
+            }
+            VkDescriptorBufferInfo bi{alloc.buffer, alloc.offset, alloc_bytes};
+            direct_staged.push_back({buf_addr, buf_size, bi});
+            s1_direct_bufs[binding_idx] = bi;
+            return true;
+        };
+
+        for (uint32_t i = 0u; direct_ok && i < pso.vs_direct_pka_slot_count; ++i) {
+            const uint16_t w = pso.vs_direct_pka_fau_words[i];
+            if (w < VULKEND_MAX_STAGE_FAU_WORDS) {
+                const uint32_t pkt = (pass->vs_fau_words && w < vs_fau_n) ? pass->vs_fau_words[w] : 0u;
+                direct_ok = resolve_pka_slot(pkt, *dir_vs_ptr, i);
+            } else {
+                const uint32_t vw = static_cast<uint32_t>(w - VULKEND_MAX_STAGE_FAU_WORDS);
+                const uint32_t pkt = (vary_src && vw < vary_cnt) ? vary_src[vw] : 0u;
+                direct_ok = resolve_pka_slot(pkt, *dir_vary_ptr, i);
+            }
+        }
+        for (uint32_t i = 0u; direct_ok && i < pso.fs_direct_pka_slot_count; ++i) {
+            const uint16_t w = pso.fs_direct_pka_fau_words[i];
+            const uint32_t pkt = (pass->fs_fau_words && w < fs_fau_n) ? pass->fs_fau_words[w] : 0u;
+            direct_ok = resolve_pka_slot(pkt, *dir_fs_ptr, static_cast<uint32_t>(pso.fs_direct_pka_base_binding) + i);
+        }
+
+        if (direct_ok) {
+            use_direct_set1 = true;
+            prof_totals_.direct_pka_draws++;
+            if (!pso.vs_uses_bda && !pso.fs_uses_bda) {
+                prof_totals_.direct_zero_bda_draws++;
+            }
+        } else {
+            prof_totals_.direct_pka_fallbacks++;
+            vs_req.enable_direct_desc_fastpath = false;
+            fs_req.enable_direct_desc_fastpath = false;
+            if (!shader_cache_.get_or_create_graphics(&vs_req, &fs_req, base_state_hash, &pipe_ci,
+                                                      &pso, stats, &illegal_enc)) {
+                cleanup();
+                return fail_early("exec_gfx_direct_pka_fallback");
+            }
+        }
+    }
+
     VkDescriptorSet sets[4] = {};
     VkDescriptorPool active_dp = can_batch_gfx ? frame_slots_[active_slot_].desc_pool : desc_pool_;
     const bool use_push_set0 = has_push_desc_ && vk_.cmd_push_desc_set != nullptr;
-    if (persistent_set1_ != VK_NULL_HANDLE) sets[1] = persistent_set1_;
+    if (!use_direct_set1 && persistent_set1_ != VK_NULL_HANDLE) sets[1] = persistent_set1_;
     if (all_tex_persistent) {
         sets[2] = acquire_persistent_gfx_set2_locked(bound_tex_views, bound_samplers, stats);
     }
@@ -7417,12 +7577,23 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
 
     VkDescriptorImageInfo s2_imgs[VULKEND_MAX_GFX_TEXTURES] = {};
     VkDescriptorImageInfo s2_samps[VULKEND_MAX_GFX_SAMPLERS] = {};
-    VkWriteDescriptorSet writes[7u + VULKEND_MAX_COLOR_RTS] = {};
+    VkWriteDescriptorSet writes[7u + kDirectSet1Bindings + VULKEND_MAX_COLOR_RTS] = {};
     uint32_t wcnt = 0;
     if (!use_push_set0) {
         for (uint32_t i = 0; i < 5u; ++i) {
             writes[wcnt] = s0_writes[i];
             writes[wcnt].dstSet = sets[0];
+            wcnt++;
+        }
+    }
+    if (use_direct_set1) {
+        for (uint32_t i = 0; i < kDirectSet1Bindings; ++i) {
+            writes[wcnt].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[wcnt].dstSet = sets[1];
+            writes[wcnt].dstBinding = i;
+            writes[wcnt].descriptorCount = 1;
+            writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[wcnt].pBufferInfo = &s1_direct_bufs[i];
             wcnt++;
         }
     }
