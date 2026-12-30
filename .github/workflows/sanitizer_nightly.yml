@@ -1,8 +1,6 @@
 name: Sanitizer Nightly Gate (ASan + UBSan)
 
 on:
-  schedule:
-    - cron: '0 11 * * *'
   workflow_dispatch:
     inputs:
       run_cts:

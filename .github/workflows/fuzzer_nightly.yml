@@ -1,8 +1,6 @@
 name: Panthor Fuzzer Nightly Soak (ASan + UBSan + SanCov)
 
 on:
-  schedule:
-    - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
       lane_a_cases:

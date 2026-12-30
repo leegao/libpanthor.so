@@ -1,8 +1,6 @@
 name: Prune gfxrecon-screenshots branch
 
 on:
-  schedule:
-    - cron: '0 4 * * *'
   workflow_dispatch:
     inputs:
       keep_runs:

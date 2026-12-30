@@ -1,8 +1,6 @@
 name: VK-CTS 10,000+ Nightly Conformance & Real-App Smoke Gate
 
 on:
-  schedule:
-    - cron: '0 8 * * *'
   workflow_dispatch:
     inputs:
       run_all_waves:
