@@ -28,6 +28,11 @@ on:
         required: false
         default: true
         type: boolean
+      enable_perfetto:
+        description: 'Capture VULKEND_TRACE_JSON Perfetto trace (prof_out/perfetto_trace.json + analysis markdown)'
+        required: false
+        default: true
+        type: boolean
       env_overrides:
         description: 'Optional extra env vars (KEY=VALUE per line or whitespace-separated)'
         required: false
@@ -169,6 +174,7 @@ jobs:
           TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
           DUMP_SHADERS: ${{ inputs.dump_shaders }}
           ENABLE_PERF: ${{ inputs.enable_perf }}
+          ENABLE_PERFETTO: ${{ inputs.enable_perfetto }}
           ENV_OVERRIDES: ${{ inputs.env_overrides || '' }}
         run: |
           set +e
@@ -216,6 +222,9 @@ jobs:
           export MALI_EMU_LOG_LEVEL=error
           if [ "$DUMP_SHADERS" = "true" ]; then
             export VALHALL2SPIRV_DUMP_DIR="$PWD/prof_out/shaders"
+          fi
+          if [ "$ENABLE_PERFETTO" = "true" ]; then
+            export VULKEND_TRACE_JSON="$PWD/prof_out/perfetto_trace.json"
           fi
 
           if [ -n "${ENV_OVERRIDES:-}" ]; then
@@ -319,6 +328,9 @@ jobs:
           if [ "$DUMP_SHADERS" = "true" ]; then
             REPLAY_ENV+=("VALHALL2SPIRV_DUMP_DIR=$PWD/prof_out/shaders")
           fi
+          if [ "$ENABLE_PERFETTO" = "true" ]; then
+            REPLAY_ENV+=("VULKEND_TRACE_JSON=$PWD/prof_out/perfetto_trace.json")
+          fi
 
           # Also pass any extra env_overrides into REPLAY_ENV
           while IFS='=' read -r k v; do
@@ -366,6 +378,12 @@ jobs:
               2>&1 | head -n 120 > "$PWD/prof_out/perf_top_symbols.txt" || true
             # Keep artifact size small
             rm -f "$PWD/prof_out/perf.data"
+          fi
+
+          # Generate Perfetto trace analysis if VULKEND_TRACE_JSON was captured
+          if [ -s "$PWD/prof_out/perfetto_trace.json" ] && [ -f "tools/analyze_vulkend_trace.py" ]; then
+            python3 tools/analyze_vulkend_trace.py --trace "$PWD/prof_out/perfetto_trace.json" \
+              > "$PWD/prof_out/perfetto_trace_analysis.md" 2>&1 || true
           fi
 
           echo "elapsed_seconds=$((end_ts - start_ts))" >> "$GITHUB_OUTPUT"
@@ -629,6 +647,10 @@ jobs:
               echo '```'
               head -n 40 prof_out/perf_top_symbols.txt
               echo '```'
+            fi
+            if [ -s prof_out/perfetto_trace_analysis.md ]; then
+              echo "### Perfetto trace analysis (\`prof_out/perfetto_trace.json\`)"
+              head -n 80 prof_out/perfetto_trace_analysis.md
             fi
             if [ -s prof_out/top_gaps.txt ]; then
               echo "### Top timestamp gaps & key events"
