@@ -411,7 +411,8 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
                 if (end_off > max_poff_end && end_off <= (64u << 20)) max_poff_end = end_off;
             }
         }
-        if (linear_stride == 0u && min_poff != SIZE_MAX && min_poff > body) {
+        if (linear_stride == 0u && min_poff != SIZE_MAX && min_poff > body &&
+            (min_poff & 0x3Fu) == 0u && min_poff <= body + (1u << 20)) {
             src_body = min_poff;
         }
         size_t body_req = (total > body) ? (total - body) : 0u;
@@ -3811,6 +3812,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                             bool handled_gpu_bda = false;
                             if (can_batch_gfx && has_bda_ && btd.is_afbc &&
                                 btd.extra_mips.empty() && btd.array_size <= 1u && btd.depth <= 1u &&
+                                btd.log2_samples == 0u &&
                                 btd.row_stride == btd.width * btd.bpp) {
                                 bool self_att = (pass->ds.guest_va == btd.plane_va);
                                 for (uint32_t rti = 0u; rti < pass->rt_count && !self_att; ++rti) {
@@ -3835,6 +3837,30 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                             if (!handled_gpu_bda) {
                                 collect_dirty_resident_overlapping_locked(
                                     pass->as_nr, btd.plane_va, static_cast<size_t>(btd.surface_bytes), &pre_flush_keys);
+                                const uint32_t afbc_slices =
+                                    std::max(1u, btd.array_size) * std::max(1u, btd.depth) *
+                                    (1u << (btd.log2_samples & 7u));
+                                if (btd.is_afbc && afbc_slices > 1u && btd.surfaces_va != 0u) {
+                                    const uint32_t stride_levels = std::max(1u, btd.mip_levels);
+                                    for (uint32_t sl = 1u; sl < afbc_slices; ++sl) {
+                                        uint32_t lp[8] = {};
+                                        const uint64_t lp_va =
+                                            btd.surfaces_va + static_cast<uint64_t>(sl) * stride_levels * 32ULL;
+                                        if (!vulkend_mem_read(mem_, pass->as_nr, lp_va, lp, 32u,
+                                                              VULKEND_ACCESS_READ).ok) {
+                                            break;
+                                        }
+                                        const uint64_t l_va =
+                                            (static_cast<uint64_t>(lp[3] & 0xFFFFu) << 32) | lp[2];
+                                        const size_t l_span = (lp[1] > 0u)
+                                            ? static_cast<size_t>(lp[1])
+                                            : static_cast<size_t>(btd.width) * btd.height * btd.bpp;
+                                        if (l_va != 0u && l_span > 0u) {
+                                            collect_dirty_resident_overlapping_locked(
+                                                pass->as_nr, l_va, l_span, &pre_flush_keys);
+                                        }
+                                    }
+                                }
                             }
                         }
                         for (const auto &sm : btd.extra_mips) {
@@ -6718,7 +6744,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                                  static_cast<size_t>(p_bytes), stats);
                     }
                 };
-                const uint32_t fs_afbc_layers = std::max(1u, td.array_size) * std::max(1u, td.depth);
+                const uint32_t fs_afbc_layers =
+                    std::max(1u, td.array_size) * std::max(1u, td.depth) * (1u << (td.log2_samples & 7u));
                 stage_fs_tex_plane(td.plane_va, td.surfaces_va, td.surface_bytes, td.width, td.height,
                                    td.row_stride, td.bpp, fs_afbc_layers, td.mip_levels, td.is_afbc,
                                    td.afbc_sb_size, td.afbc_ytr, td.afbc_tiled_hdr,

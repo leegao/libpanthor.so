@@ -253,8 +253,8 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                         }
                         return true;
                     }
-                    if (tarr > 1u && tsamples == 1u && mip_afbc) {
-                        if (tarr > 256u) return false;
+                    if ((tarr > 1u || tsamples > 1u) && mip_afbc) {
+                        if (static_cast<uint64_t>(tarr) * tsamples > 256ULL) return false;
                         *io_slice_stride = static_cast<uint32_t>(mip_layer_bytes);
                         return true;
                     }
@@ -262,6 +262,10 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                 };
                 bool uniform_slices_ok = true;
                 if (tarr > 1u) {
+                    uniform_slices_ok = verify_array_stride(0u, plane_va, layer_bytes, is_afbc, &eff_slice_stride);
+                } else if (tsamples > 1u && is_afbc) {
+                    /* Multisampled AFBC textures decode each sample's plane descriptor into
+                     * tightly packed linear slices of layer_bytes in the BDA staging arena. */
                     uniform_slices_ok = verify_array_stride(0u, plane_va, layer_bytes, is_afbc, &eff_slice_stride);
                 } else if (tdepth > 1u) {
                     uniform_slices_ok = !is_afbc && (eff_slice_stride >= layer_bytes);

@@ -7790,9 +7790,11 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     };
     for (const auto &tbl : job.srt_tables) {
         for (const auto &td : tbl.textures) {
+            const uint32_t cs_afbc_layers =
+                std::max(1u, td.array_size) * std::max(1u, td.depth) * (1u << (td.log2_samples & 7u));
             if (!stage_compute_tex_plane(td.plane_va, td.surfaces_va, td.surface_bytes,
                                          td.width, td.height, td.row_stride, td.bpp,
-                                         td.array_size, td.mip_levels, td.is_afbc,
+                                         cs_afbc_layers, td.mip_levels, td.is_afbc,
                                          td.afbc_sb_size, td.afbc_ytr, td.afbc_tiled_hdr,
                                          td.afbc_plane_size, td.afbc_split_block)) {
                 destroy_imported();
@@ -7801,7 +7803,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             for (const auto &sm : td.extra_mips) {
                 if (!stage_compute_tex_plane(sm.plane_va, sm.surfaces_va, sm.surface_bytes,
                                              sm.width, sm.height, sm.row_stride, td.bpp,
-                                             td.array_size, td.mip_levels, sm.is_afbc,
+                                             cs_afbc_layers, td.mip_levels, sm.is_afbc,
                                              sm.afbc_sb_size, sm.afbc_ytr, sm.afbc_tiled_hdr,
                                              sm.afbc_plane_size, sm.afbc_split_block)) {
                     destroy_imported();
@@ -8800,7 +8802,7 @@ bool VulkanRuntime::arm_dirty_surfaces_for_demand_d2h_locked(vulkend_stats_t *st
         if (e.demand_d2h_unarmable) continue;
         if (demand_d2h_.is_armed(e.key.as_nr, e.key.guest_va)) continue;
         const auto bf = static_cast<vulkend_block_format_t>(e.key.block_format);
-        if (bf == VULKEND_BLOCK_AFBC) {
+        if (bf == VULKEND_BLOCK_AFBC || bf == VULKEND_BLOCK_AFBC_TILED) {
             e.demand_d2h_unarmable = true;
             all_armed = false;
             continue;
