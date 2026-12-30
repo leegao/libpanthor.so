@@ -1,5 +1,6 @@
 #pragma once
 
+#include "analysis/vh_direct_desc_precheck.h"
 #include "analysis/vh_dom.h"
 #include "analysis/vh_liveness.h"
 #include "frontend/vh_cfg.h"
@@ -51,6 +52,7 @@ struct VhCfgTranslateOptions {
     bool enable_gpu_desc_walk = false;
     bool enable_bda_tlb = false;
     bool enable_bda_tlb_subgroup = false;
+    bool enable_direct_desc_fastpath = false;
     const vulkend_diagnostics_sink_t *diag_sink = nullptr;
 };
 
@@ -78,6 +80,9 @@ struct VhCfgTranslateStats {
     bool uses_discard = false;
     bool writes_frag_depth = false;
     bool skips_color_outputs = false;
+    VhDirectDescTier direct_desc_tier = VhDirectDescTier::FullBdaFallback;
+    uint8_t direct_pka_slot_count = 0u;
+    std::array<uint16_t, 16> direct_pka_fau_words{};
 };
 
 /**

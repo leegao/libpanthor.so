@@ -259,7 +259,8 @@ VhMemLower::VhMemLower(SpvModule &mod,
                        bool allow_bda_attr,
                        bool enable_gpu_desc_walk,
                        bool enable_bda_tlb,
-                       bool enable_bda_tlb_subgroup)
+                       bool enable_bda_tlb_subgroup,
+                       const VhDirectDescPlan *direct_desc_plan)
     : mod_(mod),
       layout_(layout.layout_valid ? layout : vulkend_default_descriptor_layout()),
       scan_(scan),
@@ -275,7 +276,8 @@ VhMemLower::VhMemLower(SpvModule &mod,
       enable_bda_tlb_(enable_bda_tlb),
       enable_bda_tlb_subgroup_(enable_bda_tlb_subgroup),
       fau_binding_(fau_binding_override == 0xFFFFFFFFu ? layout_.fau_binding : fau_binding_override),
-      used_ssbo_mask_(scan.used_ssbo_mask) {
+      used_ssbo_mask_(scan.used_ssbo_mask),
+      direct_desc_plan_(direct_desc_plan) {
     srt_ssbos_.fill(SpvId{0u});
     addr_origin_.fill(VhStaticAddrOrigin{});
 }
@@ -2339,11 +2341,6 @@ bool VhMemLower::lower_lea_pka(VhLowerCtx &ctx, const VhInsn &insn) {
 
 bool VhMemLower::lower_ld_pka(VhLowerCtx &ctx, const VhInsn &insn,
                               const VhLowerRule &rule, uint32_t pc_index) {
-    if (!bda_table_buf_.valid()) {
-        const uint8_t sr = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-        if (sr < 64u) ctx.regs().write_gpr32(sr, mod_.const_u32(0u));
-        return !mod_.oom();
-    }
     const uint32_t xfer_bytes = rule.mem_bytes ? static_cast<uint32_t>(rule.mem_bytes) : 4u;
     const bool sign_ext = ((insn.raw >> 39) & 1u) != 0u;
     const uint8_t sr_reg = (insn.dst < 64u) ? insn.dst
@@ -2351,6 +2348,26 @@ bool VhMemLower::lower_ld_pka(VhLowerCtx &ctx, const VhInsn &insn,
     const SpvId byte_off = (insn.num_srcs >= 1u && insn.src[0] != 0xFFu)
                                ? ctx.decode_src32(insn.src[0], insn.fau_page)
                                : mod_.const_u32(0u);
+    if (direct_desc_plan_ && direct_desc_plan_->eligible_direct_pka &&
+        insn.num_srcs >= 2u && insn.src[1] >= 0x80u && insn.src[1] <= 0xBFu) {
+        const int32_t bind = direct_desc_plan_->find_pka_binding(insn.fau_page, insn.src[1]);
+        if (bind >= 0 && static_cast<uint32_t>(bind) < srt_ssbos_.size() &&
+            srt_ssbos_[static_cast<uint32_t>(bind)].valid()) {
+            const SpvId ssbo = srt_ssbos_[static_cast<uint32_t>(bind)];
+            const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
+            for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
+                const SpvId w = emit_ssbo_load_bytes(ssbo, byte_off, xfer_bytes, sign_ext, r);
+                ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), w);
+                invalidate_reg(static_cast<uint8_t>(sr_reg + r));
+            }
+            used_ssbo_mask_ |= (1u << static_cast<uint32_t>(bind));
+            return !mod_.oom();
+        }
+    }
+    if (!bda_table_buf_.valid()) {
+        if (sr_reg < 64u) ctx.regs().write_gpr32(sr_reg, mod_.const_u32(0u));
+        return !mod_.oom();
+    }
     const SpvId pkt = (insn.num_srcs >= 2u && insn.src[1] != 0xFFu)
                           ? ctx.decode_src32(insn.src[1], insn.fau_page)
                           : mod_.const_u32(0u);

@@ -438,7 +438,7 @@ jobs:
                   print(f"  {os.path.getsize(f)/1024:6.1f} KB  {os.path.basename(f)}")
           PY
 
-      - name: Standalone LVP compile benchmark on top 25 dumped shaders
+      - name: Standalone LVP Phase 1 (NIR) + Phase 2 (LLVM JIT) benchmark on all dumped shaders
         if: ${{ always() && inputs.dump_shaders }}
         continue-on-error: true
         run: |
@@ -453,6 +453,7 @@ jobs:
           #include <stdio.h>
           #include <stdlib.h>
           #include <stdint.h>
+          #include <string.h>
           #include <time.h>
           #include <vulkan/vulkan.h>
 
@@ -467,98 +468,399 @@ jobs:
               fseek(f, 0, SEEK_END);
               long sz = ftell(f);
               fseek(f, 0, SEEK_SET);
-              uint32_t *buf = malloc((size_t)sz);
-              if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(buf); return NULL; }
+              if (sz <= 0) { fclose(f); return NULL; }
+              uint32_t *buf = (uint32_t *)malloc((size_t)sz);
+              if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(buf); return NULL; }
               fclose(f);
               *out_bytes = (size_t)sz;
               return buf;
           }
+          static uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties *mp,
+                                        uint32_t type_bits, VkFlags req_flags) {
+              for (uint32_t i = 0; i < mp->memoryTypeCount; ++i) {
+                  if ((type_bits & (1U << i)) &&
+                      (mp->memoryTypes[i].propertyFlags & req_flags) == req_flags) {
+                      return i;
+                  }
+              }
+              return 0;
+          }
           int main(int argc, char **argv) {
-              if (argc < 3) return 1;
-              size_t vs_sz = 0, fs_sz = 0;
-              uint32_t *vs_code = read_spv(argv[1], &vs_sz);
-              uint32_t *fs_code = read_spv(argv[2], &fs_sz);
-              if (!vs_code || !fs_code) return 1;
+              int is_compute = 0;
+              const char *vs_path = NULL, *fs_path = NULL, *cs_path = NULL;
+              if (argc == 3 && strcmp(argv[1], "--compute") == 0) {
+                  is_compute = 1;
+                  cs_path = argv[2];
+              } else if (argc >= 3) {
+                  vs_path = argv[1];
+                  fs_path = argv[2];
+              } else {
+                  return 1;
+              }
+              size_t vs_sz = 0, fs_sz = 0, cs_sz = 0;
+              uint32_t *vs_code = NULL, *fs_code = NULL, *cs_code = NULL;
+              if (is_compute) {
+                  cs_code = read_spv(cs_path, &cs_sz);
+                  if (!cs_code) return 1;
+              } else {
+                  vs_code = read_spv(vs_path, &vs_sz);
+                  fs_code = read_spv(fs_path, &fs_sz);
+                  if (!vs_code || !fs_code) return 1;
+              }
+
               VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
               VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
-              VkInstance inst; if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS) return 2;
-              uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(inst, &n, &pd);
+              VkInstance inst = VK_NULL_HANDLE;
+              if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS) return 2;
+              uint32_t n = 1;
+              VkPhysicalDevice pd = VK_NULL_HANDLE;
+              vkEnumeratePhysicalDevices(inst, &n, &pd);
+              VkPhysicalDeviceMemoryProperties mp;
+              vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+
               float prio = 1.0f;
-              VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &prio };
-              VkPhysicalDeviceVulkan12Features f12 = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-                  .bufferDeviceAddress = VK_TRUE, .descriptorIndexing = VK_TRUE,
-                  .runtimeDescriptorArray = VK_TRUE, .shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
+              VkDeviceQueueCreateInfo qci = {
+                  .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                  .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &prio,
               };
-              VkPhysicalDeviceVulkan13Features f13 = {
-                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &f12,
-                  .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE,
-              };
+              VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+              VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &f12 };
               VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13 };
-              f2.features.shaderInt64 = VK_TRUE;
-              f2.features.fragmentStoresAndAtomics = VK_TRUE;
-              f2.features.vertexPipelineStoresAndAtomics = VK_TRUE;
-              VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci };
-              VkDevice dev; if (vkCreateDevice(pd, &dci, NULL, &dev) != VK_SUCCESS) return 3;
-              VkShaderModule vs_m, fs_m;
-              VkShaderModuleCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = vs_sz, .pCode = vs_code };
-              VkShaderModuleCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = fs_sz, .pCode = fs_code };
-              vkCreateShaderModule(dev, &vci, NULL, &vs_m);
-              vkCreateShaderModule(dev, &fci, NULL, &fs_m);
-              VkDescriptorSetLayoutBinding b_ssbo = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL };
-              VkDescriptorSetLayout dsl;
-              VkDescriptorSetLayoutCreateInfo dslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b_ssbo };
-              vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl);
-              VkDescriptorSetLayout dsls[3] = { dsl, dsl, dsl };
-              VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 3, .pSetLayouts = dsls };
-              VkPipelineLayout pl; vkCreatePipelineLayout(dev, &plci, NULL, &pl);
-              VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
-              VkPipelineRenderingCreateInfo prci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &cfmt };
-              VkPipelineShaderStageCreateInfo stages[2] = {
-                  { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_m, .pName = "main" },
-                  { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_m, .pName = "main" },
+              vkGetPhysicalDeviceFeatures2(pd, &f2);
+              VkDeviceCreateInfo dci = {
+                  .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2,
+                  .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
               };
-              VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-              VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
-              VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
-              VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f };
-              VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
-              VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
-              VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba };
-              VkDynamicState ds[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-              VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = ds };
-              VkGraphicsPipelineCreateInfo gpci = {
-                  .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &prci,
-                  .stageCount = 2, .pStages = stages,
-                  .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp,
-                  .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &dy,
-                  .layout = pl,
+              VkDevice dev = VK_NULL_HANDLE;
+              if (vkCreateDevice(pd, &dci, NULL, &dev) != VK_SUCCESS) return 3;
+              VkQueue queue = VK_NULL_HANDLE;
+              vkGetDeviceQueue(dev, 0, 0, &queue);
+
+              const VkDeviceSize buf_bytes = 1024ULL * 1024ULL;
+              VkBuffer ssbo = VK_NULL_HANDLE;
+              VkBufferCreateInfo bci = {
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = buf_bytes,
+                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
               };
-              double t0 = now_s();
+              if (vkCreateBuffer(dev, &bci, NULL, &ssbo) != VK_SUCCESS) return 4;
+              VkMemoryRequirements breq;
+              vkGetBufferMemoryRequirements(dev, ssbo, &breq);
+              VkMemoryAllocateInfo bmai = {
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = breq.size,
+                  .memoryTypeIndex = find_mem_type(&mp, breq.memoryTypeBits,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+              };
+              VkDeviceMemory ssbo_mem = VK_NULL_HANDLE;
+              if (vkAllocateMemory(dev, &bmai, NULL, &ssbo_mem) != VK_SUCCESS) return 4;
+              vkBindBufferMemory(dev, ssbo, ssbo_mem, 0);
+              void *mapped = NULL;
+              if (vkMapMemory(dev, ssbo_mem, 0, buf_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
+                  memset(mapped, 0, (size_t)buf_bytes);
+                  vkUnmapMemory(dev, ssbo_mem);
+              }
+
+              VkImage rt_img = VK_NULL_HANDLE, tex_img = VK_NULL_HANDLE;
+              VkImageCreateInfo rt_ici = {
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                  .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = { 16, 16, 1 },
+                  .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                  .tiling = VK_IMAGE_TILING_OPTIMAL,
+                  .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+                  .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+              };
+              if (vkCreateImage(dev, &rt_ici, NULL, &rt_img) != VK_SUCCESS) return 5;
+              if (vkCreateImage(dev, &rt_ici, NULL, &tex_img) != VK_SUCCESS) return 5;
+              VkMemoryRequirements ireq;
+              vkGetImageMemoryRequirements(dev, rt_img, &ireq);
+              VkMemoryAllocateInfo imai = {
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = ireq.size,
+                  .memoryTypeIndex = find_mem_type(&mp, ireq.memoryTypeBits, 0),
+              };
+              VkDeviceMemory rt_mem = VK_NULL_HANDLE, tex_mem = VK_NULL_HANDLE;
+              vkAllocateMemory(dev, &imai, NULL, &rt_mem);
+              vkBindImageMemory(dev, rt_img, rt_mem, 0);
+              vkAllocateMemory(dev, &imai, NULL, &tex_mem);
+              vkBindImageMemory(dev, tex_img, tex_mem, 0);
+
+              VkImageViewCreateInfo ivci = {
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = rt_img,
+                  .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                  .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+              };
+              VkImageView rt_view = VK_NULL_HANDLE, tex_view = VK_NULL_HANDLE;
+              vkCreateImageView(dev, &ivci, NULL, &rt_view);
+              ivci.image = tex_img;
+              vkCreateImageView(dev, &ivci, NULL, &tex_view);
+              VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+              VkSampler sampler = VK_NULL_HANDLE;
+              vkCreateSampler(dev, &sci, NULL, &sampler);
+
+              VkDescriptorSetLayoutBinding s0_b[4] = {
+                  { .binding = 0,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL },
+                  { .binding = 1,  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL },
+                  { .binding = 14, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL },
+                  { .binding = 15, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL },
+              };
+              VkDescriptorSetLayoutBinding s1_b[16];
+              for (uint32_t i = 0; i < 16; ++i) {
+                  s1_b[i] = (VkDescriptorSetLayoutBinding){
+                      .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL,
+                  };
+              }
+              VkDescriptorSetLayoutBinding s2_b[2] = {
+                  { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 32, .stageFlags = VK_SHADER_STAGE_ALL },
+                  { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,       .descriptorCount = 32, .stageFlags = VK_SHADER_STAGE_ALL },
+              };
+              VkDescriptorSetLayoutBinding s3_b[18];
+              for (uint32_t i = 0; i < 18; ++i) {
+                  s3_b[i] = (VkDescriptorSetLayoutBinding){
+                      .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL,
+                  };
+              }
+              VkDescriptorSetLayout dsls[4];
+              VkDescriptorSetLayoutCreateInfo dslci0 = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4,  .pBindings = s0_b };
+              VkDescriptorSetLayoutCreateInfo dslci1 = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 16, .pBindings = s1_b };
+              VkDescriptorSetLayoutCreateInfo dslci2 = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2,  .pBindings = s2_b };
+              VkDescriptorSetLayoutCreateInfo dslci3 = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 18, .pBindings = s3_b };
+              vkCreateDescriptorSetLayout(dev, &dslci0, NULL, &dsls[0]);
+              vkCreateDescriptorSetLayout(dev, &dslci1, NULL, &dsls[1]);
+              vkCreateDescriptorSetLayout(dev, &dslci2, NULL, &dsls[2]);
+              vkCreateDescriptorSetLayout(dev, &dslci3, NULL, &dsls[3]);
+
+              VkDescriptorPoolSize psizes[4] = {
+                  { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 },
+                  { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  32 },
+                  { VK_DESCRIPTOR_TYPE_SAMPLER,        32 },
+                  { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  32 },
+              };
+              VkDescriptorPoolCreateInfo dpci = {
+                  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                  .maxSets = 4, .poolSizeCount = 4, .pPoolSizes = psizes,
+              };
+              VkDescriptorPool dpool = VK_NULL_HANDLE;
+              vkCreateDescriptorPool(dev, &dpci, NULL, &dpool);
+              VkDescriptorSet dsets[4];
+              VkDescriptorSetAllocateInfo dsai = {
+                  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                  .descriptorPool = dpool, .descriptorSetCount = 4, .pSetLayouts = dsls,
+              };
+              vkAllocateDescriptorSets(dev, &dsai, dsets);
+
+              VkDescriptorBufferInfo binfo = { .buffer = ssbo, .offset = 0, .range = VK_WHOLE_SIZE };
+              VkDescriptorImageInfo sampled_infos[32], sampler_infos[32];
+              for (uint32_t i = 0; i < 32; ++i) {
+                  sampled_infos[i] = (VkDescriptorImageInfo){ .imageView = tex_view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+                  sampler_infos[i] = (VkDescriptorImageInfo){ .sampler = sampler };
+              }
+              VkDescriptorImageInfo simg_info = { .imageView = tex_view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+              VkWriteDescriptorSet writes[40];
+              uint32_t nw = 0;
+              const uint32_t s0_bindings[4] = { 0, 1, 14, 15 };
+              for (uint32_t i = 0; i < 4; ++i) {
+                  writes[nw++] = (VkWriteDescriptorSet){
+                      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[0],
+                      .dstBinding = s0_bindings[i], .descriptorCount = 1,
+                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &binfo,
+                  };
+              }
+              for (uint32_t i = 0; i < 16; ++i) {
+                  writes[nw++] = (VkWriteDescriptorSet){
+                      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[1],
+                      .dstBinding = i, .descriptorCount = 1,
+                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &binfo,
+                  };
+              }
+              writes[nw++] = (VkWriteDescriptorSet){
+                  .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[2],
+                  .dstBinding = 0, .descriptorCount = 32,
+                  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = sampled_infos,
+              };
+              writes[nw++] = (VkWriteDescriptorSet){
+                  .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[2],
+                  .dstBinding = 1, .descriptorCount = 32,
+                  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = sampler_infos,
+              };
+              for (uint32_t i = 0; i < 18; ++i) {
+                  writes[nw++] = (VkWriteDescriptorSet){
+                      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[3],
+                      .dstBinding = i, .descriptorCount = 1,
+                      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &simg_info,
+                  };
+              }
+              vkUpdateDescriptorSets(dev, nw, writes, 0, NULL);
+
+              VkPipelineLayoutCreateInfo plci = {
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                  .setLayoutCount = 4, .pSetLayouts = dsls,
+              };
+              VkPipelineLayout pl = VK_NULL_HANDLE;
+              vkCreatePipelineLayout(dev, &plci, NULL, &pl);
+
+              /* Phase 1: Pipeline creation (SPIR-V -> NIR + nir_inline_functions). */
               VkPipeline pipe = VK_NULL_HANDLE;
-              VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe);
+              VkResult r = VK_SUCCESS;
+              double t0 = now_s();
+              if (is_compute) {
+                  VkShaderModule cs_m = VK_NULL_HANDLE;
+                  VkShaderModuleCreateInfo cci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = cs_sz, .pCode = cs_code };
+                  vkCreateShaderModule(dev, &cci, NULL, &cs_m);
+                  VkComputePipelineCreateInfo cpci = {
+                      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                      .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs_m, .pName = "main" },
+                      .layout = pl,
+                  };
+                  r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe);
+              } else {
+                  VkShaderModule vs_m = VK_NULL_HANDLE, fs_m = VK_NULL_HANDLE;
+                  VkShaderModuleCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = vs_sz, .pCode = vs_code };
+                  VkShaderModuleCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = fs_sz, .pCode = fs_code };
+                  vkCreateShaderModule(dev, &vci, NULL, &vs_m);
+                  vkCreateShaderModule(dev, &fci, NULL, &fs_m);
+                  VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+                  VkPipelineRenderingCreateInfo prci = {
+                      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                      .colorAttachmentCount = 1, .pColorAttachmentFormats = &cfmt,
+                  };
+                  VkPipelineShaderStageCreateInfo stages[2] = {
+                      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_m, .pName = "main" },
+                      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_m, .pName = "main" },
+                  };
+                  VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+                  VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+                  VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
+                  VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f };
+                  VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+                  VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+                  VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba };
+                  VkDynamicState ds[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+                  VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = ds };
+                  VkGraphicsPipelineCreateInfo gpci = {
+                      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &prci,
+                      .stageCount = 2, .pStages = stages,
+                      .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp,
+                      .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &dy,
+                      .layout = pl,
+                  };
+                  r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe);
+              }
               double t1 = now_s();
-              printf("rc=%d time=%.3fs\n", r, t1 - t0);
+              if (r != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
+                  printf("rc=%d p1_nir=%.3fs p2_jit=0.000s warm=0.000s total=%.3fs\n", r, t1 - t0, t1 - t0);
+                  return 0;
+              }
+
+              /* Phase 2: Record and submit a real 1x1 fullscreen draw / dispatch to trigger Lavapipe lazy LLVM JIT. */
+              VkCommandPoolCreateInfo cpci = {
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                  .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = 0,
+              };
+              VkCommandPool cpool = VK_NULL_HANDLE;
+              vkCreateCommandPool(dev, &cpci, NULL, &cpool);
+              VkCommandBufferAllocateInfo cbai = {
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                  .commandPool = cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+              };
+              VkCommandBuffer cb = VK_NULL_HANDLE;
+              vkAllocateCommandBuffers(dev, &cbai, &cb);
+              VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+              vkBeginCommandBuffer(cb, &cbbi);
+              VkImageMemoryBarrier bars[2] = {
+                  {
+                      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                      .image = rt_img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+                  },
+                  {
+                      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                      .image = tex_img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+                  },
+              };
+              vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   0, 0, NULL, 0, NULL, 2, bars);
+              if (is_compute) {
+                  vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                  vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 4, dsets, 0, NULL);
+                  vkCmdDispatch(cb, 1, 1, 1);
+              } else {
+                  VkRenderingAttachmentInfo ca = {
+                      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                      .imageView = rt_view, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                  };
+                  VkRenderingInfo ri = {
+                      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                      .renderArea = { { 0, 0 }, { 1, 1 } },
+                      .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca,
+                  };
+                  vkCmdBeginRendering(cb, &ri);
+                  vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                  vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 4, dsets, 0, NULL);
+                  VkViewport viewport = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+                  VkRect2D scissor = { { 0, 0 }, { 1, 1 } };
+                  vkCmdSetViewport(cb, 0, 1, &viewport);
+                  vkCmdSetScissor(cb, 0, 1, &scissor);
+                  vkCmdDraw(cb, 3, 1, 0, 0);
+                  vkCmdEndRendering(cb);
+              }
+              vkEndCommandBuffer(cb);
+
+              VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+              double t2 = now_s();
+              r = vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+              if (r == VK_SUCCESS) r = vkQueueWaitIdle(queue);
+              double t3 = now_s();
+
+              /* Second submit executes the cached LLVM variant to isolate steady-state draw time. */
+              double t4 = now_s();
+              if (r == VK_SUCCESS) {
+                  r = vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+                  if (r == VK_SUCCESS) r = vkQueueWaitIdle(queue);
+              }
+              double t5 = now_s();
+
+              printf("rc=%d p1_nir=%.3fs p2_jit=%.3fs warm=%.3fs total=%.3fs\n",
+                     r, t1 - t0, t3 - t2, t5 - t4, (t1 - t0) + (t3 - t2));
               return 0;
           }
           EOF
           cat > /tmp/stub_vs.spvasm <<'EOF'
           OpCapability Shader
           OpMemoryModel Logical GLSL450
-          OpEntryPoint Vertex %main "main" %pos
+          OpEntryPoint Vertex %main "main" %pos %vid
           OpDecorate %pos BuiltIn Position
+          OpDecorate %vid BuiltIn VertexIndex
           %void = OpTypeVoid
           %fn = OpTypeFunction %void
           %f32 = OpTypeFloat 32
+          %i32 = OpTypeInt 32 1
+          %bool = OpTypeBool
           %v4f32 = OpTypeVector %f32 4
           %ptr_out = OpTypePointer Output %v4f32
+          %ptr_in = OpTypePointer Input %i32
           %pos = OpVariable %ptr_out Output
-          %c0 = OpConstant %f32 0
-          %c1 = OpConstant %f32 1
-          %zero = OpConstantComposite %v4f32 %c0 %c0 %c0 %c1
+          %vid = OpVariable %ptr_in Input
+          %c_n1 = OpConstant %f32 -1.0
+          %c_0 = OpConstant %f32 0.0
+          %c_1 = OpConstant %f32 1.0
+          %c_3 = OpConstant %f32 3.0
+          %i1 = OpConstant %i32 1
+          %i2 = OpConstant %i32 2
+          %v0 = OpConstantComposite %v4f32 %c_n1 %c_n1 %c_0 %c_1
+          %v1 = OpConstantComposite %v4f32 %c_3  %c_n1 %c_0 %c_1
+          %v2 = OpConstantComposite %v4f32 %c_n1 %c_3  %c_0 %c_1
           %main = OpFunction %void None %fn
           %entry = OpLabel
-          OpStore %pos %zero
+          %idx = OpLoad %i32 %vid
+          %is1 = OpIEqual %bool %idx %i1
+          %is2 = OpIEqual %bool %idx %i2
+          %p01 = OpSelect %v4f32 %is1 %v1 %v0
+          %p012 = OpSelect %v4f32 %is2 %v2 %p01
+          OpStore %pos %p012
           OpReturn
           OpFunctionEnd
           EOF
@@ -588,31 +890,77 @@ jobs:
           spirv-as /tmp/stub_fs.spvasm -o /tmp/stub_fs.spv
 
           python3 - <<'PY' | tee "$PWD/prof_out/shader_compile_bench.txt"
-          import glob, os, subprocess
+          import concurrent.futures, glob, json, os, re, subprocess
           env = os.environ.copy()
           env["VK_ICD_FILENAMES"] = sorted(glob.glob("/usr/share/vulkan/icd.d/lvp_icd*.json"))[0]
-          files = sorted(glob.glob("prof_out/shaders/*.spv"), key=os.path.getsize, reverse=True)[:25]
-          rows = []
-          total = 0.0
-          for p in files:
-              name = os.path.basename(p)
+          env["LP_NUM_THREADS"] = "1"
+          files = sorted(glob.glob("prof_out/shaders/*.spv"), key=os.path.getsize, reverse=True)
+
+          def classify(name):
+              if "_s0_" in name:
+                  return "compute", ["/tmp/bench_lvp_ci", "--compute", None]
               if "_s1_" in name:
-                  args = ["/tmp/bench_lvp_ci", p, "/tmp/stub_fs.spv"]
-              elif "_s3_" in name:
-                  args = ["/tmp/bench_lvp_ci", "/tmp/stub_vs.spv", p]
-              else:
-                  continue
+                  return "vertex", ["/tmp/bench_lvp_ci", None, "/tmp/stub_fs.spv"]
+              if "_s3_" in name:
+                  return "fragment", ["/tmp/bench_lvp_ci", "/tmp/stub_vs.spv", None]
+              return None, None
+
+          def bench_one(p):
+              name = os.path.basename(p)
+              stage, tmpl = classify(name)
+              if not stage:
+                  return None
+              args = [p if x is None else x for x in tmpl]
+              kb = os.path.getsize(p) / 1024.0
               try:
-                  out = subprocess.check_output(args, env=env, text=True, timeout=60).strip()
-                  t = float(out.split("time=")[1].rstrip("s"))
+                  out = subprocess.check_output(args, env=env, text=True, timeout=90, stderr=subprocess.DEVNULL).strip()
+                  m = re.search(r"rc=(-?\d+)\s+p1_nir=([0-9.]+)s\s+p2_jit=([0-9.]+)s\s+warm=([0-9.]+)s\s+total=([0-9.]+)s", out)
+                  if m:
+                      return {
+                          "name": name, "stage": stage, "kb": round(kb, 1),
+                          "rc": int(m.group(1)), "p1_nir_s": float(m.group(2)),
+                          "p2_jit_s": float(m.group(3)), "warm_s": float(m.group(4)),
+                          "total_s": float(m.group(5)), "timeout": False,
+                      }
+                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": -99, "p1_nir_s": 0.0, "p2_jit_s": 0.0, "warm_s": 0.0, "total_s": 0.0, "timeout": False, "err": out}
+              except subprocess.TimeoutExpired:
+                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": 124, "p1_nir_s": 0.0, "p2_jit_s": 90.0, "warm_s": 0.0, "total_s": 90.0, "timeout": True}
               except Exception as e:
-                  out = f"ERR: {e}"
-                  t = 60.0
-              total += t
-              rows.append((t, os.path.getsize(p)/1024, name, out))
-          print(f"Benchmarked {len(rows)} shaders, total={total:.2f}s")
-          for t, kb, name, out in sorted(rows, reverse=True):
-              print(f"  {t:6.3f}s  {kb:6.1f}KB  {name}  ({out})")
+                  return {"name": name, "stage": stage, "kb": round(kb, 1), "rc": -98, "p1_nir_s": 0.0, "p2_jit_s": 0.0, "warm_s": 0.0, "total_s": 0.0, "timeout": False, "err": str(e)}
+
+          workers = min(2, max(1, (os.cpu_count() or 2) // 2))
+          rows = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+              for res in ex.map(bench_one, files):
+                  if res is not None:
+                      rows.append(res)
+
+          rows.sort(key=lambda r: r["p2_jit_s"], reverse=True)
+          with open("prof_out/shader_jit_attribution.json", "w") as jf:
+              json.dump(rows, jf, indent=2)
+
+          tot_p1 = sum(r["p1_nir_s"] for r in rows)
+          tot_p2 = sum(r["p2_jit_s"] for r in rows)
+          tot_warm = sum(r["warm_s"] for r in rows)
+          n_to = sum(1 for r in rows if r["timeout"])
+          print(f"Benchmarked {len(rows)} shaders (LP_NUM_THREADS=1, workers={workers}, timeouts={n_to})")
+          print(f"  Total Phase 1 (NIR):      {tot_p1:8.2f}s")
+          print(f"  Total Phase 2 (LLVM JIT): {tot_p2:8.2f}s")
+          print(f"  Total Warm Draw (2nd):    {tot_warm:8.2f}s")
+          print(f"  Grand Total (P1 + P2):    {tot_p1 + tot_p2:8.2f}s")
+          print("\nPer-stage attribution:")
+          for st in ("fragment", "vertex", "compute"):
+              sub = [r for r in rows if r["stage"] == st]
+              if not sub:
+                  continue
+              sp1 = sum(r["p1_nir_s"] for r in sub)
+              sp2 = sum(r["p2_jit_s"] for r in sub)
+              print(f"  {st:8s} ({len(sub):3d} shaders): P1={sp1:7.2f}s  P2_JIT={sp2:7.2f}s  Total={sp1+sp2:7.2f}s  ({100.0*(sp1+sp2)/max(tot_p1+tot_p2,1e-9):5.1f}%)")
+          print("\nTop 40 shaders by Phase 2 LLVM JIT time:")
+          print(f"  {'P2_JIT':>8s}  {'P1_NIR':>8s}  {'WARM':>7s}  {'TOTAL':>8s}  {'SIZE':>8s}  {'STAGE':8s}  SHADER")
+          for r in rows[:40]:
+              flag = " [TIMEOUT]" if r["timeout"] else ("" if r["rc"] == 0 else f" [rc={r['rc']}]")
+              print(f"  {r['p2_jit_s']:7.3f}s  {r['p1_nir_s']:7.3f}s  {r['warm_s']:6.3f}s  {r['total_s']:7.3f}s  {r['kb']:6.1f}KB  {r['stage']:8s}  {r['name']}{flag}")
           PY
 
       - name: Upload profile artifacts
@@ -659,7 +1007,7 @@ jobs:
               echo '```'
             fi
             if [ -s prof_out/shader_compile_bench.txt ]; then
-              echo "### Standalone LVP compile bench (top 25 shaders)"
+              echo "### Standalone LVP Phase 1 (NIR) + Phase 2 (LLVM JIT) attribution (all dumped shaders)"
               echo '```'
               cat prof_out/shader_compile_bench.txt
               echo '```'

@@ -17,6 +17,7 @@ add_library(valhall2spirv STATIC
     src/frontend/vh_cfg.cpp
     src/analysis/vh_dom.cpp
     src/analysis/vh_liveness.cpp
+    src/analysis/vh_direct_desc_precheck.cpp
     src/analysis/vh_structurize.cpp
 )
 

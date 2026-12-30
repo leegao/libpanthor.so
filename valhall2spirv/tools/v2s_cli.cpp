@@ -183,6 +183,8 @@ int main(int argc, char **argv) {
     bool disasm = false;
     bool force_sm = false;
     bool print_stats = false;
+    bool vulkend_bda = false;
+    bool direct_desc = false;
     uint64_t preload_mask = 0xFFULL;
     uint64_t output_mask = 0xFFULL;
     uint32_t trip_guard = 0u;
@@ -209,6 +211,13 @@ int main(int argc, char **argv) {
             force_sm = true;
         } else if (arg == "--stats") {
             print_stats = true;
+        } else if (arg == "--vulkend-bda") {
+            vulkend_bda = true;
+            translate_cfg = true;
+        } else if (arg == "--direct-desc") {
+            direct_desc = true;
+            vulkend_bda = true;
+            translate_cfg = true;
         } else if (arg == "--preload-mask" && i + 1 < argc) {
             preload_mask = std::strtoull(argv[++i], nullptr, 0);
         } else if (arg == "--output-mask" && i + 1 < argc) {
@@ -325,9 +334,24 @@ int main(int argc, char **argv) {
         opts.debug_symbols = debug_symbols;
         opts.validate_spirv = false;
         opts.force_state_machine = force_sm;
+        if (stage == VH_STAGE_VERTEX) opts.stage = v2s::VhShaderStage::Vertex;
+        else if (stage == VH_STAGE_FRAGMENT) opts.stage = v2s::VhShaderStage::Fragment;
+        else if (stage == VH_STAGE_BLEND) opts.stage = v2s::VhShaderStage::Blend;
+        else opts.stage = v2s::VhShaderStage::Compute;
+        if (vulkend_bda) {
+            opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+            opts.descriptor_layout = vulkend_default_descriptor_layout();
+            opts.srt_ssbo_count = num_buffers ? num_buffers : 16u;
+            opts.enable_bda_xlate_hook = true;
+            opts.enable_gpu_desc_walk = true;
+            opts.enable_bda_tlb = true;
+            opts.frag_use_bda_tex = (opts.stage == v2s::VhShaderStage::Fragment || opts.stage == v2s::VhShaderStage::Blend);
+            opts.vs_use_bda_attr = (opts.stage == v2s::VhShaderStage::Vertex);
+            opts.enable_direct_desc_fastpath = direct_desc;
+        }
         v2s::VhCfgTranslateStats stats{};
         v2s::VhCfgDiag diag{};
-        const v2s::VhCfgStatus st = v2s::vh_translate_compute_cfg(
+        const v2s::VhCfgStatus st = v2s::vh_translate_shader_cfg(
             w64.data(), w64.size(), opts, spv_words, &stats, &diag);
         if (st != v2s::VhCfgStatus::Ok) {
             std::fprintf(stderr, "v2s_cli: --translate-cfg failed status=%u pc=%u: %s\n",
@@ -336,12 +360,15 @@ int main(int argc, char **argv) {
         }
         if (print_stats) {
             std::fprintf(stderr,
-                         "v2s_cfg_stats: blocks=%u loops=%u synth_latches=%u sel=%u red_loops=%u irred=%u vars=%u fwd=%u loads=%u stores=%u cross=0x%llx\n",
+                         "v2s_cfg_stats: blocks=%u loops=%u synth_latches=%u sel=%u red_loops=%u irred=%u vars=%u fwd=%u loads=%u stores=%u cross=0x%llx uses_bda=%u direct_tier=%u pka_slots=%u\n",
                          stats.num_blocks, stats.num_natural_loops, stats.num_synthetic_latches,
                          stats.num_reducible_selections, stats.num_reducible_loops,
                          stats.num_irreducible_fallbacks, stats.num_func_vars,
                          stats.num_ssa_forwards, stats.num_loads, stats.num_stores,
-                         static_cast<unsigned long long>(stats.cross_mask));
+                         static_cast<unsigned long long>(stats.cross_mask),
+                         stats.uses_bda ? 1u : 0u,
+                         static_cast<unsigned>(stats.direct_desc_tier),
+                         static_cast<unsigned>(stats.direct_pka_slot_count));
         }
     } else if (probe_alu) {
         std::vector<uint64_t> w64;

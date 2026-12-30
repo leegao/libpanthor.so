@@ -1,5 +1,6 @@
 #pragma once
 
+#include "analysis/vh_direct_desc_precheck.h"
 #include "frontend/vh_cfg.h"
 #include "ir/spv_module.h"
 #include "lower/vh_combinators.h"
@@ -106,7 +107,8 @@ public:
                bool allow_bda_attr = false,
                bool enable_gpu_desc_walk = false,
                bool enable_bda_tlb = false,
-               bool enable_bda_tlb_subgroup = false);
+               bool enable_bda_tlb_subgroup = false,
+               const VhDirectDescPlan *direct_desc_plan = nullptr);
 
     /**
      * Emits all Set 0..3 storage buffer variables, Workgroup/Private arrays, and
@@ -376,6 +378,7 @@ private:
         SpvId host_base_va{0u};
     };
     std::unordered_map<uint64_t, SrtPkaCacheEntry> srt_pka_cache_;
+    const VhDirectDescPlan *direct_desc_plan_ = nullptr;
 };
 
 }  // namespace v2s

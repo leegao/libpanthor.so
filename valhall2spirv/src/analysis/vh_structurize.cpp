@@ -2020,15 +2020,40 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         secondary_reducible = !opts.force_state_machine && dry_secondary.check();
     }
 
+    // Optional fast-pass pre-check: avoid BDA emulation when resources map directly to Vulkan descriptors
+    const bool use_direct_fastpath = is_reconciled && opts.enable_direct_desc_fastpath;
+    VhDirectDescPlan direct_plan{};
+    if (use_direct_fastpath) {
+        const uint32_t max_ssbos = std::min<uint32_t>(
+            std::max<uint32_t>(opts.srt_ssbo_count, opts.descriptor_layout.srt_ssbo_count), 16u);
+        direct_plan = vh_run_direct_desc_precheck(primary_cfg, sec_cfg_ptr, opts.stage, max_ssbos);
+    }
+    const bool direct_zero_bda = use_direct_fastpath && !direct_plan.needs_bda;
+    const bool eff_frag_use_bda_tex = opts.frag_use_bda_tex && !(use_direct_fastpath && direct_plan.eligible_direct_tex);
+    const bool eff_vs_use_bda_attr = opts.vs_use_bda_attr && !(use_direct_fastpath && direct_plan.eligible_direct_attr);
+    const bool eff_enable_bda_hook = opts.enable_bda_xlate_hook && !direct_zero_bda;
+    const bool eff_enable_gpu_desc_walk = opts.enable_gpu_desc_walk && !direct_zero_bda;
+
     // Pre-scan memory, subgroup, texture, and graphics interface usage
     VhMemScanResult mem_scan{};
     if (is_reconciled) {
         mem_scan = vh_scan_mem_usage(primary_cfg, opts.srt_ssbo_count, opts.wls_size_bytes,
-                                     opts.tls_size_bytes, opts.enable_bda_xlate_hook);
+                                     opts.tls_size_bytes, eff_enable_bda_hook);
         if (has_secondary) {
             merge_mem_scan(mem_scan,
                            vh_scan_mem_usage(secondary_cfg, opts.srt_ssbo_count, 0u, 0u,
-                                             opts.enable_bda_xlate_hook));
+                                             eff_enable_bda_hook));
+        }
+        if (use_direct_fastpath) {
+            mem_scan.used_ssbo_mask |= direct_plan.used_direct_ssbo_mask;
+            if (direct_zero_bda) {
+                mem_scan.uses_bda = false;
+                mem_scan.uses_bda_store = false;
+                mem_scan.uses_bda_tex = false;
+                mem_scan.uses_tex_dir_lookup = false;
+                mem_scan.uses_ld_tex_unpack = false;
+                mem_scan.uses_subword_bda_store = false;
+            }
         }
     }
 
@@ -2045,12 +2070,15 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     VhGfxScanResult gfx_scan{};
     if (!is_compute) {
         gfx_scan = vh_scan_gfx_usage(primary_cfg, sec_cfg_ptr, opts.stage, opts.gpu_arch,
-                                     tex_scan.var_tex_loc_mask, opts.vs_use_bda_attr);
-        if (opts.frag_use_bda_tex || opts.vs_use_bda_attr) {
+                                     tex_scan.var_tex_loc_mask, eff_vs_use_bda_attr);
+        if ((eff_frag_use_bda_tex && tex_scan.has_tex_ops) ||
+            (eff_vs_use_bda_attr && !direct_zero_bda)) {
+            mem_scan.uses_bda = true;
+        } else if (!use_direct_fastpath && (opts.frag_use_bda_tex || opts.vs_use_bda_attr)) {
             mem_scan.uses_bda = true;
         }
     }
-    if (is_reconciled && opts.enable_gpu_desc_walk && opts.enable_bda_xlate_hook) {
+    if (is_reconciled && eff_enable_gpu_desc_walk && eff_enable_bda_hook) {
         mem_scan.uses_bda = true;
     }
 
@@ -2089,17 +2117,21 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
                                               opts.stage == VhShaderStage::Blend)
                                                  ? 1u
                                                  : 0u);
+        const uint32_t eff_ssbo_cnt = use_direct_fastpath
+                                          ? std::max<uint32_t>(opts.srt_ssbo_count, static_cast<uint32_t>(direct_plan.pka_slots.size()))
+                                          : opts.srt_ssbo_count;
         mem_lower = std::make_unique<VhMemLower>(
-            mod, opts.descriptor_layout, mem_scan, opts.srt_ssbo_count,
+            mod, opts.descriptor_layout, mem_scan, eff_ssbo_cnt,
             is_compute ? opts.wls_size_bytes : 0u,
             is_compute ? opts.tls_size_bytes : 0u,
             synth_short, opts.debug_symbols, is_compute, fau_override,
-            opts.frag_use_bda_tex, opts.vs_use_bda_attr,
-            opts.enable_gpu_desc_walk && opts.enable_bda_xlate_hook,
-            opts.enable_bda_tlb && opts.enable_bda_xlate_hook,
+            eff_frag_use_bda_tex, eff_vs_use_bda_attr,
+            eff_enable_gpu_desc_walk && eff_enable_bda_hook,
+            opts.enable_bda_tlb && eff_enable_bda_hook,
             /* P7.2a (v157): allow subgroup BDA broadcast in Compute and Vertex stages (no helper invocations). */
-            opts.enable_bda_tlb_subgroup && opts.enable_bda_xlate_hook &&
-                (is_compute || opts.stage == VhShaderStage::Vertex));
+            opts.enable_bda_tlb_subgroup && eff_enable_bda_hook &&
+                (is_compute || opts.stage == VhShaderStage::Vertex),
+            use_direct_fastpath ? &direct_plan : nullptr);
         mem_lower->declare_descriptors_and_builtins(iface);
         mem_lower->emit_bda_translate_helper();
         in_buf = mem_lower->fau_buf();
@@ -2147,7 +2179,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     }
 
     const bool bda_handles_compute_tex = is_compute && is_reconciled && mem_scan.uses_bda;
-    const bool bda_handles_frag_tex = !is_compute && is_reconciled && opts.frag_use_bda_tex;
+    const bool bda_handles_frag_tex = !is_compute && is_reconciled && eff_frag_use_bda_tex;
     if (!bda_handles_frag_tex &&
         ((tex_scan.uses_tex && (!bda_handles_compute_tex || tex_scan.uses_sampler)) ||
          (!bda_handles_compute_tex && (tex_scan.has_tex_ops || tex_scan.uses_storage_img)))) {
@@ -2317,6 +2349,13 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         stats.writes_frag_depth = gfx_lower->writes_frag_depth();
         stats.skips_color_outputs = gfx_lower->skips_color_outputs();
     }
+    if (use_direct_fastpath) {
+        stats.direct_desc_tier = direct_plan.tier;
+        stats.direct_pka_slot_count = static_cast<uint8_t>(std::min<size_t>(direct_plan.pka_slots.size(), 16u));
+        for (uint32_t i = 0u; i < stats.direct_pka_slot_count; ++i) {
+            stats.direct_pka_fau_words[i] = direct_plan.pka_slots[i].fau_word_idx;
+        }
+    }
     if (out_stats) *out_stats = stats;
 
     if (opts.validate_spirv) {
@@ -2456,6 +2495,11 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.enable_gpu_desc_walk = req->enable_gpu_desc_walk;
     opts.enable_bda_tlb = req->enable_bda_tlb;
     opts.enable_bda_tlb_subgroup = req->enable_bda_tlb_subgroup;
+    opts.enable_direct_desc_fastpath = req->enable_direct_desc_fastpath;
+    if (const char *ddenv = std::getenv("VULKEND_DIRECT_DESC_FASTPATH")) {
+        if (ddenv[0] == '1') opts.enable_direct_desc_fastpath = true;
+        else if (ddenv[0] == '0') opts.enable_direct_desc_fastpath = false;
+    }
     opts.diag_sink = req->diag_sink;
     if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {
         if (venv[0] == '1') opts.validate_spirv = true;
@@ -2522,6 +2566,11 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     out->uses_discard = stats.uses_discard;
     out->writes_frag_depth = stats.writes_frag_depth;
     out->skips_color_outputs = stats.skips_color_outputs;
+    out->direct_desc_tier = static_cast<uint8_t>(stats.direct_desc_tier);
+    out->direct_pka_slot_count = stats.direct_pka_slot_count;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        out->direct_pka_fau_words[i] = stats.direct_pka_fau_words[i];
+    }
     return 0;
 }
 
