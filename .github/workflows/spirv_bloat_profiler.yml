@@ -1,0 +1,234 @@
+name: SPIR-V Bloat Profiler
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: 'Comma/space-separated sample IDs, or "others" (default) / "default" / "all"'
+        required: false
+        default: 'others'
+        type: string
+      samples_release_tag:
+        description: 'GitHub release tag hosting sample .gfxr captures'
+        required: false
+        default: 'gfxreconstruct-samples'
+        type: string
+      top_n:
+        description: 'Number of top bloated shaders to bundle per sample'
+        required: false
+        default: '20'
+        type: string
+      sort_by:
+        description: 'Ranking metric (ratio, spv, inlined)'
+        required: false
+        default: 'ratio'
+        type: choice
+        options:
+          - ratio
+          - spv
+          - inlined
+      timeout_seconds:
+        description: 'Per-sample replay timeout in seconds'
+        required: false
+        default: '360'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve sample matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - name: Build sample matrix
+        id: resolve
+        env:
+          INPUT_SAMPLES: ${{ inputs.samples }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          DEFAULT_SAMPLES = [
+              "vkcube",
+              "aio_dx11_cube",
+              "aio_dx11_textured",
+              "aio_dx11_dolphin",
+              "aio_dx11_planet",
+              "spiritfall_mainmenu",
+          ]
+
+          CATALOG = {
+              "vkcube": ("vkcube_radv_frames1-5.gfxr", "1-5"),
+              "aio_dx11_cube": ("aio_dx11_cube_lvp_frames1-10.gfxr", "1-10"),
+              "aio_dx11_textured": ("aio_dx11_textured_lvp_frames1-10.gfxr", "1-10"),
+              "aio_dx11_dolphin": ("aio_dx11_dolphin_lvp_frames1-10.gfxr", "1-10"),
+              "aio_dx11_planet": ("aio_dx11_planet_lvp_frames1-10.gfxr", "1-10"),
+              "spiritfall_mainmenu": ("spiritfall_mainmenu_radv_frames1000-1009_nobcn.gfxr.tar.xz", "1-9"),
+              "spiritfall_gameplay": ("spiritfall_gameplay_radv_frames2000-2004_nobcn.gfxr.tar.xz", "1-4"),
+              "slot_or_not_battle": ("slot_or_not_battle_radv_frames2000-2004_nobcn.gfxr.tar.xz", "1-4"),
+              "kinny_and_the_cosmic_cauldron": ("kinny_and_the_cosmic_cauldron_lvp_f12_5f_nobcn.gfxr.tar.xz", "1-4"),
+              "going_under": ("going_under_radv_f12_5f_nobcn.gfxr.tar.xz", "1-4"),
+              "vulkan_samples_triangle": ("vulkan_samples_3_radv_f12_5f_triangle.gfxr", "1-4"),
+              "vulkan_samples_dynamic_rendering": ("vulkan_samples_3_radv_f12_5f_dynamic_rendering.gfxr.tar.xz", "1-4"),
+              "what_the_golf": ("what_the_golf_lvp_f12_5f.gfxr.tar.xz", "1-5"),
+          }
+
+          OTHER_SAMPLES = [s for s in CATALOG.keys() if s not in DEFAULT_SAMPLES]
+          raw = os.environ.get("INPUT_SAMPLES", "others").strip()
+          if not raw or raw.lower() == "others":
+              selected = list(OTHER_SAMPLES)
+          elif raw.lower() == "default":
+              selected = list(DEFAULT_SAMPLES)
+          elif raw.lower() == "all":
+              selected = list(CATALOG.keys())
+          else:
+              selected = []
+              seen = set()
+              for tok in [t for t in re.split(r"[,\s]+", raw) if t]:
+                  if tok == "others":
+                      items = OTHER_SAMPLES
+                  elif tok == "default":
+                      items = DEFAULT_SAMPLES
+                  elif tok == "all":
+                      items = list(CATALOG.keys())
+                  elif tok in CATALOG:
+                      items = [tok]
+                  else:
+                      print(f"ERROR: unknown sample '{tok}'", file=sys.stderr)
+                      sys.exit(1)
+                  for s in items:
+                      if s not in seen:
+                          seen.add(s)
+                          selected.append(s)
+
+          include = [
+              {"sample": s, "sample_file": CATALOG[s][0], "sample_frames": CATALOG[s][1]}
+              for s in selected
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps({'include': include})}\n")
+          print("Selected samples:", selected)
+          PY
+
+  profile:
+    name: "SPV bloat: ${{ matrix.sample }}"
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build, Lavapipe, GFXReconstruct, and SPIR-V dependencies
+        uses: ./.github/actions/apt-install-cached
+        with:
+          cache-prefix: apt-debs-vkcube-gfxrecon
+          packages: |
+            clang cmake ninja-build python3
+            mesa-vulkan-drivers libvulkan-dev vulkan-tools spirv-tools
+            liblz4-1 libzstd1 zlib1g
+            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0
+            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1
+            libwayland-client0 libx11-xcb1 libxkbcommon0 libxrandr2
+
+      - name: Download prebuilt archives and sample trace
+        env:
+          SAMPLES_RELEASE_TAG: ${{ inputs.samples_release_tag || 'gfxreconstruct-samples' }}
+          SAMPLE_FILE: ${{ matrix.sample_file }}
+        run: |
+          mkdir -p predownloaded traces
+          download() {
+            local url="$1" out="$2"
+            for i in 1 2 3; do
+              if curl -L -f --retry 3 --connect-timeout 30 -o "$out" "$url" && [ -s "$out" ]; then
+                echo "Downloaded $out"
+                return 0
+              fi
+              sleep 5
+            done
+            echo "ERROR: failed to download $url" >&2
+            exit 1
+          }
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
+          bash tools/package_panvk.sh -0
+
+          TRACE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${SAMPLES_RELEASE_TAG}/${SAMPLE_FILE}"
+          if [[ "$SAMPLE_FILE" == *.tar.xz ]]; then
+            download "$TRACE_URL" traces/sample.tar.xz
+            mkdir -p traces/extracted
+            tar -xJf traces/sample.tar.xz -C traces/extracted
+            EXTRACTED="$(find traces/extracted -name '*.gfxr' | head -n 1 || true)"
+            if [ -z "$EXTRACTED" ]; then
+              echo "ERROR: no .gfxr found inside $SAMPLE_FILE" >&2
+              exit 1
+            fi
+            mv "$EXTRACTED" traces/sample.gfxr
+          else
+            download "$TRACE_URL" traces/sample.gfxr
+          fi
+
+      - name: Extract GFXReconstruct & firmware
+        run: |
+          mkdir -p third_party/prebuilts/gfxreconstruct
+          tar -xJf predownloaded/gfxreconstruct-bookworm-amd64.tar.xz -C third_party/prebuilts/gfxreconstruct
+          mkdir -p firmware
+          python3 -c '
+          import zipfile, os
+          with zipfile.ZipFile("predownloaded/panthor_ko_src.zip") as z:
+              for n in z.namelist():
+                  if "mali_csffw.bin" in n:
+                      open("firmware/mali_csffw.bin", "wb").write(z.read(n))
+                      break
+          ' 2>/dev/null || true
+
+      - name: Build panthor_emu and v2s_cli
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DPANTHOR_ENABLE_VALHALL2SPIRV=ON
+          cmake --build build --target panthor_emu v2s_cli -j"$(nproc)"
+
+      - name: Run SPIR-V bloat profiler
+        env:
+          SAMPLE: ${{ matrix.sample }}
+          FRAMES: ${{ matrix.sample_frames }}
+          TOP_N: ${{ inputs.top_n || '20' }}
+          SORT_BY: ${{ inputs.sort_by || 'ratio' }}
+          TIMEOUT_S: ${{ inputs.timeout_seconds || '360' }}
+        run: |
+          chmod +x tools/spirv_bloat_profile.py
+          python3 tools/spirv_bloat_profile.py \
+            traces/sample.gfxr \
+            --sample-name "$SAMPLE" \
+            --icd lvp \
+            --frames "$FRAMES" \
+            --timeout "$TIMEOUT_S" \
+            --top-n "$TOP_N" \
+            --sort-by "$SORT_BY" \
+            --out-dir "bloat_out/${SAMPLE}"
+          if [ -f "bloat_out/${SAMPLE}/summary.md" ]; then
+            cat "bloat_out/${SAMPLE}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload SPIR-V bloat artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spirv-bloat-${{ matrix.sample }}-${{ github.run_id }}
+          path: bloat_out/${{ matrix.sample }}
+          retention-days: 14

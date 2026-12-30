@@ -3,6 +3,7 @@
 #include "analysis/vh_structurize.h"
 #include "lower/vh_combinators.h"
 #include "valhall_to_spirv.h"
+#include "vh_decode_gen.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -179,6 +180,7 @@ int main(int argc, char **argv) {
     uint8_t gpu_arch = 11u;
     bool probe_alu = false;
     bool translate_cfg = false;
+    bool disasm = false;
     bool force_sm = false;
     bool print_stats = false;
     uint64_t preload_mask = 0xFFULL;
@@ -201,6 +203,8 @@ int main(int argc, char **argv) {
             probe_alu = true;
         } else if (arg == "--translate-cfg") {
             translate_cfg = true;
+        } else if (arg == "--disasm") {
+            disasm = true;
         } else if (arg == "--force-sm") {
             force_sm = true;
         } else if (arg == "--stats") {
@@ -235,6 +239,51 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "Usage: v2s_cli (--words HEX,... | --in FILE | --smoke-spv KIND) [--probe-alu] [--arch N] [--debug-symbols] [--out FILE] [--stage S] [--buffers N] [--srt-set N] [--validate]\n");
             return 2;
         }
+    }
+
+    if (disasm) {
+        std::vector<uint8_t> code_bytes;
+        if (!words_csv.empty()) {
+            std::vector<uint64_t> w64;
+            if (!parse_hex_words(words_csv, w64)) {
+                std::fprintf(stderr, "v2s_cli: failed to parse --words\n");
+                return 2;
+            }
+            code_bytes.resize(w64.size() * sizeof(uint64_t));
+            std::memcpy(code_bytes.data(), w64.data(), code_bytes.size());
+        } else if (!in_path.empty()) {
+            std::ifstream ifs(in_path, std::ios::binary);
+            if (!ifs) {
+                std::fprintf(stderr, "v2s_cli: cannot open %s\n", in_path.c_str());
+                return 1;
+            }
+            code_bytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        } else {
+            std::fprintf(stderr, "v2s_cli: --disasm requires --in or --words\n");
+            return 2;
+        }
+        FILE *outf = stdout;
+        if (!out_path.empty()) {
+            outf = std::fopen(out_path.c_str(), "w");
+            if (!outf) {
+                std::fprintf(stderr, "v2s_cli: cannot write %s\n", out_path.c_str());
+                return 1;
+            }
+        }
+        const size_t nwords = code_bytes.size() / 8u;
+        char buf[256];
+        for (size_t i = 0; i < nwords; ++i) {
+            uint64_t w = 0u;
+            std::memcpy(&w, code_bytes.data() + i * 8u, 8u);
+            v2s::VhInsn insn{};
+            (void)v2s::vh_decode(w, gpu_arch, &insn);
+            buf[0] = '\0';
+            (void)v2s::vh_disasm(&insn, buf, sizeof(buf));
+            std::fprintf(outf, "0x%04zx: %016llx  %s\n",
+                         i * 8u, static_cast<unsigned long long>(w), buf);
+        }
+        if (outf != stdout) std::fclose(outf);
+        return 0;
     }
 
     std::vector<uint32_t> spv_words;
