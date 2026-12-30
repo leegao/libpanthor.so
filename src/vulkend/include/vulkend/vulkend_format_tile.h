@@ -212,6 +212,15 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
                                          uint8_t *afbc_dst,
                                          size_t afbc_dst_size);
 
+/* Same as vulkend_afbc_encode(), with explicit control over fast (uncompressed/constant-only)
+ * subblock encoding regardless of VULKEND_AFBC_FAST_ENCODE. */
+vulkend_fault_kind_t vulkend_afbc_encode_ex(const vulkend_afbc_desc_t *desc,
+                                            const uint8_t *linear_src,
+                                            uint32_t linear_row_stride,
+                                            uint8_t *afbc_dst,
+                                            size_t afbc_dst_size,
+                                            bool allow_fast);
+
 /**
  * Decodes an AFBC v1.0-v1.3 buffer (solid-color, uncompressed, and delta-compressed subblocks,
  * with optional YTR and 8x8 tiled headers) into a linear buffer.

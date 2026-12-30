@@ -759,6 +759,29 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
             actual_bytes < body || actual_bytes > total) {
             actual_bytes = total;
         }
+        /* PanVK sizes AFBC_TILED allocations using unpadded (sb_cols*sb_rows*16) headers
+         * aligned to 4 KiB rather than 8x8-tile-padded header rows. When fast-encode emits
+         * uncompressed subblocks, actual_bytes can exceed that tighter allocation by a few KiB
+         * and clobber the adjacent BO (e.g. going_under 0x7fff67f3c000 -> 0x7fff68f4c000).
+         * Re-encode with delta compression when that happens so the write stays in bounds. */
+        if (d.tiled_headers && dst_body == body) {
+            const uint32_t sb_cols = (d.width + 15u) / 16u;
+            const uint32_t sb_rows = (d.height + 15u) / 16u;
+            const size_t unpadded_hdr = static_cast<size_t>(sb_cols) * sb_rows * 16u;
+            const size_t unpadded_body = (unpadded_hdr + 4095u) & ~size_t{4095u};
+            const size_t safe_cap = unpadded_body + (total - body);
+            if (actual_bytes > safe_cap) {
+                vulkend_fault_kind_t fk2 = vulkend_afbc_encode_ex(
+                    &d, linear_src, tight_stride, encoded.data(), total, false);
+                if (fk2 == VULKEND_FAULT_NONE) {
+                    size_t re_bytes = body;
+                    if (vulkend_afbc_validate_headers(&d, encoded.data(), hdr, total, &re_bytes, nullptr) == VULKEND_FAULT_NONE &&
+                        re_bytes >= body && re_bytes <= total) {
+                        actual_bytes = re_bytes;
+                    }
+                }
+            }
+        }
         const size_t body_bytes_written = actual_bytes - body;
         if (dst_body == body) {
             vulkend_mem_status_t st = vulkend_mem_write(mem, as_nr, guest_va, encoded.data(), actual_bytes);

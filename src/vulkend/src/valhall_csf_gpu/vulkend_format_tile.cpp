@@ -307,9 +307,10 @@ static uint32_t afbc_encode_subblock_4x4(const uint8_t *sub_px,
                                          uint32_t bpp,
                                          uint8_t *out_buf,
                                          size_t out_cap,
-                                         size_t *out_written) {
+                                         size_t *out_written,
+                                         bool allow_fast) {
     const size_t uncomp_bytes = static_cast<size_t>(16u) * bpp;
-    if (afbc_fast_encode_enabled()) {
+    if (allow_fast && afbc_fast_encode_enabled()) {
         uint64_t any = 0u;
         for (size_t i = 0u; i + 8u <= uncomp_bytes; i += 8u) {
             uint64_t w = 0u;
@@ -319,6 +320,30 @@ static uint32_t afbc_encode_subblock_4x4(const uint8_t *sub_px,
         if (any == 0u) {
             *out_written = 0u;
             return 0u;
+        }
+        /* Fast constant-4x4 check: avoids emitting full uncompressed payload on flat
+         * regions (UI/sky/cleared targets) so fast-encode stays compact and avoids
+         * overflowing tightly sized guest AFBC allocations. */
+        bool all_same = true;
+        for (uint32_t i = 1u; i < 16u; ++i) {
+            if (std::memcmp(sub_px, sub_px + static_cast<size_t>(i) * bpp, bpp) != 0) {
+                all_same = false;
+                break;
+            }
+        }
+        if (all_same) {
+            const size_t comp_bytes = (static_cast<size_t>(bpp) * 12u + 7u) / 8u;
+            if (comp_bytes >= 2u && comp_bytes <= 63u && comp_bytes < uncomp_bytes && comp_bytes <= out_cap) {
+                std::memset(out_buf, 0, comp_bytes);
+                AfbcBitWriter bw{out_buf, comp_bytes, 0u};
+                bool ok = true;
+                for (uint32_t c = 0u; c < bpp && ok; ++c) ok = bw.write_bits(0u, 4u);
+                for (uint32_t c = 0u; c < bpp && ok; ++c) ok = bw.write_bits(sub_px[c], 8u);
+                if (ok) {
+                    *out_written = comp_bytes;
+                    return static_cast<uint32_t>(comp_bytes);
+                }
+            }
         }
         std::memcpy(out_buf, sub_px, uncomp_bytes);
         *out_written = uncomp_bytes;
@@ -956,6 +981,15 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
                                          uint32_t linear_row_stride,
                                          uint8_t *afbc_dst,
                                          size_t afbc_dst_size) {
+    return vulkend_afbc_encode_ex(desc, linear_src, linear_row_stride, afbc_dst, afbc_dst_size, true);
+}
+
+vulkend_fault_kind_t vulkend_afbc_encode_ex(const vulkend_afbc_desc_t *desc,
+                                            const uint8_t *linear_src,
+                                            uint32_t linear_row_stride,
+                                            uint8_t *afbc_dst,
+                                            size_t afbc_dst_size,
+                                            bool allow_fast) {
     if (!desc || !linear_src || !afbc_dst) return VULKEND_FAULT_DATA_INVALID;
     if (linear_row_stride < desc->width * desc->bpp) return VULKEND_FAULT_DATA_INVALID;
 
@@ -1062,7 +1096,7 @@ vulkend_fault_kind_t vulkend_afbc_encode(const vulkend_afbc_desc_t *desc,
                         }
                         size_t written = 0u;
                         const uint32_t sz_code = afbc_encode_subblock_4x4(
-                            sub_px, bpp, body_out + local_cursor, body_cap - local_cursor, &written);
+                            sub_px, bpp, body_out + local_cursor, body_cap - local_cursor, &written, allow_fast);
                         afbc_set_subblock_size(hdr, sidx, sz_code);
                         local_cursor += written;
                     }
