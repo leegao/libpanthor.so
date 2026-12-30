@@ -1,0 +1,624 @@
+name: Profile Going Under on Lavapipe (CI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples_release_tag:
+        description: 'GitHub release tag hosting sample .gfxr captures'
+        required: false
+        default: 'gfxreconstruct-samples'
+        type: string
+      screenshot_frames:
+        description: 'Frame range to replay (e.g. 1-4)'
+        required: false
+        default: '1-4'
+        type: string
+      timeout_seconds:
+        description: 'Replay timeout in seconds'
+        required: false
+        default: '600'
+        type: string
+      dump_shaders:
+        description: 'Dump all emitted valhall2spirv .spv/.bin shaders and run standalone LVP compile bench'
+        required: false
+        default: true
+        type: boolean
+      enable_perf:
+        description: 'Attempt perf sampling (falls back to periodic gdb backtraces if restricted)'
+        required: false
+        default: true
+        type: boolean
+      env_overrides:
+        description: 'Optional extra env vars (KEY=VALUE per line or whitespace-separated)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    name: Going Under — PanVK + LVP full profile
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build, Lavapipe, GFXReconstruct, and profiling dependencies
+        uses: ./.github/actions/apt-install-cached
+        with:
+          cache-prefix: apt-debs-vkcube-gfxrecon
+          packages: |
+            clang cmake ninja-build python3
+            mesa-vulkan-drivers libvulkan-dev vulkan-tools spirv-tools
+            liblz4-1 libzstd1 zlib1g
+            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0
+            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1
+            libwayland-client0 libx11-xcb1 libxkbcommon0 libxrandr2
+
+      - name: Install optional profiling tools (gdb, time, linux-tools)
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq gdb time || true
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" linux-tools-common linux-tools-generic || true
+
+      - name: Detect Lavapipe host ICD library
+        run: |
+          if [ -f /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so ]; then
+            echo "VULKEND_HOST_ICD=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so" >> "$GITHUB_ENV"
+          else
+            LVP_SO="$(dpkg -L mesa-vulkan-drivers | grep -E '/libvulkan_lvp\.so$' | head -n 1 || true)"
+            if [ -z "$LVP_SO" ]; then
+              echo "ERROR: libvulkan_lvp.so not found in mesa-vulkan-drivers" >&2
+              exit 1
+            fi
+            echo "VULKEND_HOST_ICD=$LVP_SO" >> "$GITHUB_ENV"
+          fi
+
+      - name: Collect runner environment info
+        run: |
+          mkdir -p "$PWD/prof_out"
+          {
+            echo "=== Date ==="
+            date -u
+            echo "=== uname ==="
+            uname -a
+            echo "=== nproc ==="
+            nproc
+            echo "=== lscpu ==="
+            lscpu || true
+            echo "=== free -h ==="
+            free -h || true
+            echo "=== df -h ==="
+            df -h || true
+            echo "=== perf_event_paranoid / ptrace_scope ==="
+            cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo "N/A"
+            cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo "N/A"
+            echo "=== mesa / llvm packages ==="
+            dpkg -l mesa-vulkan-drivers 'libllvm*' 2>/dev/null | grep -E '^ii' || true
+            echo "=== vulkaninfo --summary ==="
+            VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)" vulkaninfo --summary 2>&1 || true
+          } > "$PWD/prof_out/env_info.txt" 2>&1
+          cat "$PWD/prof_out/env_info.txt"
+
+      - name: Download predownloaded archives and going_under trace
+        env:
+          SAMPLES_RELEASE_TAG: ${{ inputs.samples_release_tag || 'gfxreconstruct-samples' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p predownloaded traces
+          download() {
+            local url="$1" out="$2"
+            for i in 1 2 3; do
+              if curl -L -f --retry 3 --connect-timeout 30 -o "$out" "$url"; then
+                if [ -s "$out" ]; then
+                  echo "Downloaded $out"
+                  return 0
+                fi
+              fi
+              echo "Attempt $i failed for $url, retrying..."
+              sleep 5
+            done
+            echo "ERROR: failed to download $url" >&2
+            exit 1
+          }
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
+          bash tools/package_panvk.sh -0
+
+          TRACE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${SAMPLES_RELEASE_TAG}/going_under_radv_f12_5f_nobcn.gfxr.tar.xz"
+          download "$TRACE_URL" traces/sample.tar.xz
+          rm -rf traces/extracted
+          mkdir -p traces/extracted
+          tar -xJf traces/sample.tar.xz -C traces/extracted
+          EXTRACTED_GFXR="$(ls -1t traces/extracted/gfxr/*.gfxr 2>/dev/null | head -n 1 || true)"
+          if [ -z "$EXTRACTED_GFXR" ] || [ ! -s "$EXTRACTED_GFXR" ]; then
+            echo "ERROR: no gfxr/*.gfxr found inside traces/sample.tar.xz" >&2
+            find traces/extracted -maxdepth 3 -ls >&2 || true
+            exit 1
+          fi
+          mv "$EXTRACTED_GFXR" traces/sample.gfxr
+          rm -rf traces/extracted traces/sample.tar.xz
+
+      - name: Provision PanVK ICD, GFXReconstruct, and upstream kernel sources
+        run: |
+          python3 tools/setup_prebuilts.py --only upstream --strict
+          python3 tools/setup_prebuilts.py --only vulkan_panfrost --strict
+          python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
+
+      - name: Build panthor_emu (RelWithDebInfo)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPANTHOR_BUILD_KERNEL_EMUS=ON
+          cmake --build build -j"$(nproc)" --target panthor_emu
+          test -f build/libpanthor_emu.so
+
+      - name: Run instrumented going_under replay on Lavapipe
+        id: replay
+        env:
+          SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || '1-4' }}
+          TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
+          DUMP_SHADERS: ${{ inputs.dump_shaders }}
+          ENABLE_PERF: ${{ inputs.enable_perf }}
+          ENV_OVERRIDES: ${{ inputs.env_overrides || '' }}
+        run: |
+          set +e
+          set -o pipefail
+          mkdir -p "$PWD/prof_out/screenshots" "$PWD/prof_out/shaders"
+
+          # Install BCn layer matching vkcube_gfxrecon_panvk.yml
+          BCN_LAYER_DIR="$HOME/.local/share/vulkan/implicit_layer.d"
+          mkdir -p "$BCN_LAYER_DIR"
+          if [ ! -f "$BCN_LAYER_DIR/libbcn_layer.so" ]; then
+            curl -fsSL -o "$BCN_LAYER_DIR/libbcn_layer.so" \
+              "https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/libbcn_layer.so"
+          fi
+          cat > "$BCN_LAYER_DIR/libbcn_layer.json" <<BCNEOF
+            {
+              "file_format_version": "1.0.0",
+              "layer": {
+                "name": "VK_LAYER_BCN_BCnLayer",
+                "type": "GLOBAL",
+                "library_path": "$BCN_LAYER_DIR/libbcn_layer.so",
+                "api_version": "1.3.296",
+                "implementation_version": "1",
+                "description": "BCn texture transcoding layer for Mali (PanVK + DDK)",
+                "functions": {
+                  "vkGetInstanceProcAddr": "BCnLayer_GetInstanceProcAddr",
+                  "vkGetDeviceProcAddr": "BCnLayer_GetDeviceProcAddr"
+                },
+                "enable_environment": { "ENABLE_BCN_COMPUTE": "1" },
+                "disable_environment": { "DISABLE_BCN_COMPUTE": "1" }
+              }
+            }
+          BCNEOF
+
+          export PANTHOR_EXEC_BACKEND=valhall2spirv
+          export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0
+          export PANTHOR_VULKEND_LOCKSTEP=0
+          export PANTHOR_STRICT_EMU=0
+          export PANTHOR_EXEC_DEBUG=1
+          export VULKEND_DEBUG=1
+          export VULKEND_PROFILE=1
+          export MALI_SO_DEBUG_FLAGS=0
+          export MALI_KBASE_STUB_TRACE=0
+          export MALI_BIONIC_LOGCAT=0
+          export MALI_AOT_ICD_LOG=0
+          export MALI_EMU_LOG_LEVEL=error
+          if [ "$DUMP_SHADERS" = "true" ]; then
+            export VALHALL2SPIRV_DUMP_DIR="$PWD/prof_out/shaders"
+          fi
+
+          if [ -n "${ENV_OVERRIDES:-}" ]; then
+            OVR_FILE="$(mktemp)"
+            python3 - "$OVR_FILE" <<'PY'
+          import os, re, shlex, sys
+          from pathlib import Path
+          KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+          pairs = []
+          for raw_line in os.environ.get("ENV_OVERRIDES", "").splitlines():
+              stripped = raw_line.strip()
+              if not stripped or stripped.startswith("#"):
+                  continue
+              for tok in shlex.split(stripped):
+                  if "=" not in tok:
+                      raise SystemExit(f"ERROR: invalid env_overrides entry {tok!r}")
+                  k, v = tok.split("=", 1)
+                  if not KEY_RE.match(k):
+                      raise SystemExit(f"ERROR: invalid env_overrides key {k!r}")
+                  pairs.append((k, v))
+          Path(sys.argv[1]).write_text("".join(f"export {k}={shlex.quote(v)}\n" for k, v in pairs), encoding="utf-8")
+          for k, v in pairs:
+              print(f"Applying env override: {k}={v}")
+          PY
+            source "$OVR_FILE"
+            rm -f "$OVR_FILE"
+          fi
+
+          REPLAY_BIN="$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay"
+          REPLAY_ARGS=(
+            -m rebind --sync --remove-unsupported --swapchain offscreen
+            --screenshots "$SCREENSHOT_FRAMES"
+            --screenshot-dir "$PWD/prof_out/screenshots"
+            --screenshot-format png
+            --screenshot-prefix going_under_prof
+            "$PWD/traces/sample.gfxr"
+          )
+
+          # Check if perf works on this runner
+          PERF_OK=0
+          if [ "$ENABLE_PERF" = "true" ] && command -v perf >/dev/null 2>&1; then
+            if perf record -F 99 -o "$PWD/prof_out/perf_probe.data" -- true >/dev/null 2>&1; then
+              PERF_OK=1
+              rm -f "$PWD/prof_out/perf_probe.data"
+            elif sudo -n perf record -F 99 -o "$PWD/prof_out/perf_probe.data" -- true >/dev/null 2>&1; then
+              PERF_OK=2
+              sudo rm -f "$PWD/prof_out/perf_probe.data"
+            fi
+          fi
+          echo "PERF_OK=$PERF_OK" | tee -a "$PWD/prof_out/env_info.txt"
+
+          TIME_WRAP=()
+          if [ -x /usr/bin/time ]; then
+            TIME_WRAP=(/usr/bin/time -v -o "$PWD/prof_out/time_v.txt")
+          fi
+
+          # Background periodic sampler (always collects RSS/CPU; also collects gdb backtraces if perf unavailable)
+          SAMPLER_PID=""
+          (
+            for i in $(seq 1 120); do
+              sleep 10
+              GPID="$(pgrep -f 'gfxrecon-replay' | head -n 1 || true)"
+              [ -z "$GPID" ] && continue
+              {
+                echo "=== sample #$i @ $(date -u +%H:%M:%S) pid=$GPID ==="
+                ps -o pid,ppid,pcpu,pmem,rss,vsz,etime,stat,comm -p "$GPID" 2>/dev/null || true
+                if [ "$PERF_OK" -eq 0 ] && command -v gdb >/dev/null 2>&1; then
+                  sudo -n gdb -batch -ex "thread apply all bt 16" -p "$GPID" 2>&1 || \
+                    gdb -batch -ex "thread apply all bt 16" -p "$GPID" 2>&1 || true
+                fi
+              } >> "$PWD/prof_out/gdb_samples.txt"
+            done
+          ) &
+          SAMPLER_PID=$!
+
+          start_ts=$(date +%s)
+          LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          VK_LOADER_LAYERS_DISABLE='~implicit~' \
+          VK_LOADER_LAYERS_ENABLE='VK_LAYER_BCN_BCnLayer' \
+          ENABLE_BCN_COMPUTE=1 \
+          VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
+          PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
+          VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
+          PANTHOR_EMU_FW_DIR="$PWD/firmware" \
+          LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
+          bash -c '
+            set -o pipefail
+            if [ "$1" -eq 1 ]; then
+              shift
+              exec perf record -F 99 -o "$PWD/prof_out/perf.data" -- "$@"
+            elif [ "$1" -eq 2 ]; then
+              shift
+              exec sudo -E perf record -F 99 -o "$PWD/prof_out/perf.data" -- "$@"
+            else
+              shift
+              exec "$@"
+            fi
+          ' _ "$PERF_OK" "${TIME_WRAP[@]}" timeout -s INT "$TIMEOUT_SECONDS" "$REPLAY_BIN" "${REPLAY_ARGS[@]}" 2>&1 \
+            | python3 -u -c '
+          import sys, time
+          t0 = time.monotonic()
+          for line in sys.stdin:
+              out = f"[{time.monotonic() - t0:7.2f}s] {line}"
+              sys.stdout.write(out)
+          ' | tee "$PWD/prof_out/replay_timestamped.log"
+          REPLAY_RC=${PIPESTATUS[0]}
+          end_ts=$(date +%s)
+
+          if [ -n "$SAMPLER_PID" ]; then
+            kill "$SAMPLER_PID" 2>/dev/null || true
+            wait "$SAMPLER_PID" 2>/dev/null || true
+          fi
+
+          # Generate perf reports if perf.data was captured
+          if [ -s "$PWD/prof_out/perf.data" ]; then
+            PERF_CMD=(perf)
+            [ "$PERF_OK" -eq 2 ] && PERF_CMD=(sudo perf)
+            "${PERF_CMD[@]}" report -i "$PWD/prof_out/perf.data" --stdio --no-children --sort dso \
+              > "$PWD/prof_out/perf_dso.txt" 2>&1 || true
+            "${PERF_CMD[@]}" report -i "$PWD/prof_out/perf.data" --stdio --no-children --sort dso,symbol \
+              2>&1 | head -n 120 > "$PWD/prof_out/perf_top_symbols.txt" || true
+            # Keep artifact size small
+            rm -f "$PWD/prof_out/perf.data"
+          fi
+
+          echo "elapsed_seconds=$((end_ts - start_ts))" >> "$GITHUB_OUTPUT"
+          echo "exit_code=$REPLAY_RC" >> "$GITHUB_OUTPUT"
+          ls -lh "$PWD/prof_out/screenshots" || true
+          exit 0
+
+      - name: Analyze timestamp gaps and shader stats
+        if: always()
+        run: |
+          python3 - <<'PY' | tee "$PWD/prof_out/top_gaps.txt"
+          import glob, os, re
+          from pathlib import Path
+
+          log_path = Path("prof_out/replay_timestamped.log")
+          if not log_path.exists():
+              print("No replay_timestamped.log found.")
+              raise SystemExit(0)
+
+          lines = log_path.read_text(errors="replace").splitlines()
+          prev = None
+          gaps = []
+          for i, l in enumerate(lines):
+              m = re.match(r"\[ *(\d+\.\d+)s\] (.*)", l)
+              if not m:
+                  continue
+              t = float(m.group(1))
+              msg = m.group(2)
+              if prev is not None:
+                  dt = t - prev[0]
+                  if dt >= 1.0:
+                      gaps.append((dt, i, prev[0], prev[1][:110], msg[:110]))
+              prev = (t, msg)
+
+          print(f"Total log lines: {len(lines)}")
+          if prev:
+              print(f"Last timestamp: {prev[0]:.2f}s")
+          print("\n=== Top 35 time gaps (>= 1.0s) ===")
+          for dt, i, t_start, a, b in sorted(gaps, reverse=True)[:35]:
+              print(f"  {dt:7.2f}s (@{t_start:7.2f}s L{i}): {a!r} -> {b!r}")
+
+          print("\n=== Key events ===")
+          for l in lines:
+              if any(k in l for k in ["Load time", "Total time", "Measured FPS", "draws=205", "PROFILE", "profile", "srt_dir", "WritePngImage", "WriteBmpImage"]):
+                  print(" ", l[:180])
+
+          spvs = sorted(glob.glob("prof_out/shaders/*.spv"), key=os.path.getsize, reverse=True)
+          if spvs:
+              total_mb = sum(os.path.getsize(f) for f in spvs) / (1024 * 1024)
+              print(f"\n=== Dumped shaders: {len(spvs)} .spv files ({total_mb:.2f} MB) ===")
+              for f in spvs[:25]:
+                  print(f"  {os.path.getsize(f)/1024:6.1f} KB  {os.path.basename(f)}")
+          PY
+
+      - name: Standalone LVP compile benchmark on top 25 dumped shaders
+        if: ${{ always() && inputs.dump_shaders }}
+        continue-on-error: true
+        run: |
+          shopt -s nullglob
+          spvs=(prof_out/shaders/*.spv)
+          if [ "${#spvs[@]}" -eq 0 ]; then
+            echo "No dumped .spv files." > "$PWD/prof_out/shader_compile_bench.txt"
+            exit 0
+          fi
+
+          cat > /tmp/bench_lvp_ci.c <<'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <stdint.h>
+          #include <time.h>
+          #include <vulkan/vulkan.h>
+
+          static double now_s(void) {
+              struct timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              return ts.tv_sec + ts.tv_nsec * 1e-9;
+          }
+          static uint32_t *read_spv(const char *path, size_t *out_bytes) {
+              FILE *f = fopen(path, "rb");
+              if (!f) return NULL;
+              fseek(f, 0, SEEK_END);
+              long sz = ftell(f);
+              fseek(f, 0, SEEK_SET);
+              uint32_t *buf = malloc((size_t)sz);
+              if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(buf); return NULL; }
+              fclose(f);
+              *out_bytes = (size_t)sz;
+              return buf;
+          }
+          int main(int argc, char **argv) {
+              if (argc < 3) return 1;
+              size_t vs_sz = 0, fs_sz = 0;
+              uint32_t *vs_code = read_spv(argv[1], &vs_sz);
+              uint32_t *fs_code = read_spv(argv[2], &fs_sz);
+              if (!vs_code || !fs_code) return 1;
+              VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
+              VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+              VkInstance inst; if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS) return 2;
+              uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(inst, &n, &pd);
+              float prio = 1.0f;
+              VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &prio };
+              VkPhysicalDeviceVulkan12Features f12 = {
+                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                  .bufferDeviceAddress = VK_TRUE, .descriptorIndexing = VK_TRUE,
+                  .runtimeDescriptorArray = VK_TRUE, .shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
+              };
+              VkPhysicalDeviceVulkan13Features f13 = {
+                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &f12,
+                  .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE,
+              };
+              VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13 };
+              f2.features.shaderInt64 = VK_TRUE;
+              f2.features.fragmentStoresAndAtomics = VK_TRUE;
+              f2.features.vertexPipelineStoresAndAtomics = VK_TRUE;
+              VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci };
+              VkDevice dev; if (vkCreateDevice(pd, &dci, NULL, &dev) != VK_SUCCESS) return 3;
+              VkShaderModule vs_m, fs_m;
+              VkShaderModuleCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = vs_sz, .pCode = vs_code };
+              VkShaderModuleCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = fs_sz, .pCode = fs_code };
+              vkCreateShaderModule(dev, &vci, NULL, &vs_m);
+              vkCreateShaderModule(dev, &fci, NULL, &fs_m);
+              VkDescriptorSetLayoutBinding b_ssbo = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL };
+              VkDescriptorSetLayout dsl;
+              VkDescriptorSetLayoutCreateInfo dslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b_ssbo };
+              vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl);
+              VkDescriptorSetLayout dsls[3] = { dsl, dsl, dsl };
+              VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 3, .pSetLayouts = dsls };
+              VkPipelineLayout pl; vkCreatePipelineLayout(dev, &plci, NULL, &pl);
+              VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+              VkPipelineRenderingCreateInfo prci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &cfmt };
+              VkPipelineShaderStageCreateInfo stages[2] = {
+                  { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_m, .pName = "main" },
+                  { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_m, .pName = "main" },
+              };
+              VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+              VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+              VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
+              VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f };
+              VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+              VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+              VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba };
+              VkDynamicState ds[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+              VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = ds };
+              VkGraphicsPipelineCreateInfo gpci = {
+                  .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &prci,
+                  .stageCount = 2, .pStages = stages,
+                  .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp,
+                  .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &dy,
+                  .layout = pl,
+              };
+              double t0 = now_s();
+              VkPipeline pipe = VK_NULL_HANDLE;
+              VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe);
+              double t1 = now_s();
+              printf("rc=%d time=%.3fs\n", r, t1 - t0);
+              return 0;
+          }
+          EOF
+          cat > /tmp/stub_vs.spvasm <<'EOF'
+          OpCapability Shader
+          OpMemoryModel Logical GLSL450
+          OpEntryPoint Vertex %main "main" %pos
+          OpDecorate %pos BuiltIn Position
+          %void = OpTypeVoid
+          %fn = OpTypeFunction %void
+          %f32 = OpTypeFloat 32
+          %v4f32 = OpTypeVector %f32 4
+          %ptr_out = OpTypePointer Output %v4f32
+          %pos = OpVariable %ptr_out Output
+          %c0 = OpConstant %f32 0
+          %c1 = OpConstant %f32 1
+          %zero = OpConstantComposite %v4f32 %c0 %c0 %c0 %c1
+          %main = OpFunction %void None %fn
+          %entry = OpLabel
+          OpStore %pos %zero
+          OpReturn
+          OpFunctionEnd
+          EOF
+          cat > /tmp/stub_fs.spvasm <<'EOF'
+          OpCapability Shader
+          OpMemoryModel Logical GLSL450
+          OpEntryPoint Fragment %main "main" %col
+          OpExecutionMode %main OriginUpperLeft
+          OpDecorate %col Location 0
+          %void = OpTypeVoid
+          %fn = OpTypeFunction %void
+          %f32 = OpTypeFloat 32
+          %v4f32 = OpTypeVector %f32 4
+          %ptr_out = OpTypePointer Output %v4f32
+          %col = OpVariable %ptr_out Output
+          %c0 = OpConstant %f32 0
+          %c1 = OpConstant %f32 1
+          %zero = OpConstantComposite %v4f32 %c0 %c0 %c0 %c1
+          %main = OpFunction %void None %fn
+          %entry = OpLabel
+          OpStore %col %zero
+          OpReturn
+          OpFunctionEnd
+          EOF
+          clang -O2 /tmp/bench_lvp_ci.c -lvulkan -o /tmp/bench_lvp_ci
+          spirv-as /tmp/stub_vs.spvasm -o /tmp/stub_vs.spv
+          spirv-as /tmp/stub_fs.spvasm -o /tmp/stub_fs.spv
+
+          python3 - <<'PY' | tee "$PWD/prof_out/shader_compile_bench.txt"
+          import glob, os, subprocess
+          env = os.environ.copy()
+          env["VK_ICD_FILENAMES"] = sorted(glob.glob("/usr/share/vulkan/icd.d/lvp_icd*.json"))[0]
+          files = sorted(glob.glob("prof_out/shaders/*.spv"), key=os.path.getsize, reverse=True)[:25]
+          rows = []
+          total = 0.0
+          for p in files:
+              name = os.path.basename(p)
+              if "_s1_" in name:
+                  args = ["/tmp/bench_lvp_ci", p, "/tmp/stub_fs.spv"]
+              elif "_s3_" in name:
+                  args = ["/tmp/bench_lvp_ci", "/tmp/stub_vs.spv", p]
+              else:
+                  continue
+              try:
+                  out = subprocess.check_output(args, env=env, text=True, timeout=60).strip()
+                  t = float(out.split("time=")[1].rstrip("s"))
+              except Exception as e:
+                  out = f"ERR: {e}"
+                  t = 60.0
+              total += t
+              rows.append((t, os.path.getsize(p)/1024, name, out))
+          print(f"Benchmarked {len(rows)} shaders, total={total:.2f}s")
+          for t, kb, name, out in sorted(rows, reverse=True):
+              print(f"  {t:6.3f}s  {kb:6.1f}KB  {name}  ({out})")
+          PY
+
+      - name: Upload profile artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: going-under-lvp-profile-${{ github.run_id }}
+          path: prof_out/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Write job summary
+        if: always()
+        env:
+          ELAPSED_SECONDS: ${{ steps.replay.outputs.elapsed_seconds }}
+          EXIT_CODE: ${{ steps.replay.outputs.exit_code }}
+        run: |
+          {
+            echo "## Going Under — Lavapipe Profile (Run \`${GITHUB_RUN_ID}\`)"
+            echo ""
+            echo "- **Replay elapsed:** \`${ELAPSED_SECONDS:-?}s\`"
+            echo "- **Replay exit code:** \`${EXIT_CODE:-?}\`"
+            echo ""
+            if [ -s prof_out/perf_dso.txt ]; then
+              echo "### perf DSO breakdown"
+              echo '```'
+              head -n 25 prof_out/perf_dso.txt
+              echo '```'
+            fi
+            if [ -s prof_out/perf_top_symbols.txt ]; then
+              echo "### perf top symbols"
+              echo '```'
+              head -n 40 prof_out/perf_top_symbols.txt
+              echo '```'
+            fi
+            if [ -s prof_out/top_gaps.txt ]; then
+              echo "### Top timestamp gaps & key events"
+              echo '```'
+              head -n 60 prof_out/top_gaps.txt
+              echo '```'
+            fi
+            if [ -s prof_out/shader_compile_bench.txt ]; then
+              echo "### Standalone LVP compile bench (top 25 shaders)"
+              echo '```'
+              cat prof_out/shader_compile_bench.txt
+              echo '```'
+            fi
+            if [ -s prof_out/time_v.txt ]; then
+              echo "### /usr/bin/time -v"
+              echo '```'
+              cat prof_out/time_v.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
