@@ -3877,10 +3877,14 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                                    : (red_mode == 3u) ? VK_SAMPLER_REDUCTION_MODE_MAX
                                                       : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
                 const uint32_t cmp_func = (smp[1] >> 13) & 7u;
-                /* PanVK writes 0 (Never) and ARM DDK writes 7 (Always) on non-shadow samplers. */
+                /* PanVK writes 0 (Never) and ARM DDK writes 7 (Always) on non-shadow samplers.
+                 * Mali evaluates (texel_depth <cmp> dref), whereas Vulkan OpImageSampleDref*
+                 * evaluates (dref <cmp> texel_depth), so swap < (bit 0) and > (bit 2). */
                 if (cmp_func != 0u && cmp_func != 7u) {
+                    const uint32_t vk_cmp =
+                        ((cmp_func & 1u) << 2u) | (cmp_func & 2u) | ((cmp_func & 4u) >> 2u);
                     sd->compare_enable = true;
-                    sd->compare_op = static_cast<VkCompareOp>(cmp_func);
+                    sd->compare_op = static_cast<VkCompareOp>(vk_cmp);
                 }
                 const uint32_t max_aniso = ((smp[2] >> 16) & 0x1Fu) + 1u;
                 if (max_aniso > 1u) {
