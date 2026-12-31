@@ -2004,6 +2004,35 @@ void VulkanRuntime::init_env_config() {
         env_.dump_passes_dir = dp;
         env_.dump_on_signal = env_bool("PANTHOR_DUMP_ON_SIGNAL", false);
         env_.dump_signal = env_int("PANTHOR_DUMP_SIGNAL", SIGUSR2);
+        env_.dump_passes_raw = env_bool("PANTHOR_DUMP_RAW", false);
+        if (const char *dm = std::getenv("PANTHOR_DUMP_PASSES_MODE"); dm && dm[0] != '\0') {
+            env_.dump_passes_meta_only = (std::strcmp(dm, "meta") == 0);
+        }
+        if (const char *ds = std::getenv("PANTHOR_DUMP_PASSES_SEQ"); ds && ds[0] != '\0') {
+            const char *p = ds;
+            while (*p != '\0') {
+                while (*p == ' ' || *p == ',' || *p == '\t') ++p;
+                if (*p == '\0') break;
+                char *end1 = nullptr;
+                unsigned long long lo = std::strtoull(p, &end1, 0);
+                if (end1 == p) break;
+                unsigned long long hi = lo;
+                p = end1;
+                if (*p == '-') {
+                    ++p;
+                    char *end2 = nullptr;
+                    const unsigned long long parsed_hi = std::strtoull(p, &end2, 0);
+                    if (end2 != p) {
+                        hi = parsed_hi;
+                        p = end2;
+                    }
+                }
+                if (hi < lo) std::swap(hi, lo);
+                env_.dump_passes_seq_ranges.emplace_back(static_cast<uint64_t>(lo),
+                                                         static_cast<uint64_t>(hi));
+            }
+            env_.dump_passes_seq_filter = !env_.dump_passes_seq_ranges.empty();
+        }
         const int cnt = env_int("PANTHOR_DUMP_PASSES_COUNT", env_.dump_on_signal ? 16 : 0);
         env_.dump_passes_count = (cnt > 0) ? static_cast<uint32_t>(cnt) : 0u;
         if (env_.dump_on_signal) {

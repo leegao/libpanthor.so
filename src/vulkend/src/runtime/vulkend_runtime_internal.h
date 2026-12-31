@@ -861,9 +861,13 @@ struct VulkendEnvConfig {
     int profile_level = 0;
     bool dump_passes = false;
     bool dump_on_signal = false;
+    bool dump_passes_meta_only = false;
+    bool dump_passes_seq_filter = false;
+    bool dump_passes_raw = false;
     int dump_signal = 0;
     uint32_t dump_passes_count = 0u;
     std::string dump_passes_dir;
+    std::vector<std::pair<uint64_t, uint64_t>> dump_passes_seq_ranges;
     bool coalesce_draws = true;
     bool lazy_d2h = true;
     bool uma_zerocopy = true;

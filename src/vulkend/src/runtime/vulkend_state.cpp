@@ -1075,6 +1075,35 @@ bool dump_passes_active_now(bool dump_passes, bool dump_on_signal, int /*dump_si
     return g_dump_remaining.load(std::memory_order_relaxed) > 0;
 }
 
+bool dump_seq_in_ranges(bool filter_enabled,
+                        const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
+                        uint64_t seq) {
+    if (!filter_enabled) return true;
+    for (const auto &r : ranges) {
+        if (seq >= r.first && seq <= r.second) return true;
+    }
+    return false;
+}
+
+bool dump_raw_format_eligible(uint32_t bpp, VkFormat vk_fmt) {
+    if (bpp >= 8u) return true;
+    if (bpp == 4u) {
+        switch (vk_fmt) {
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_R32_SFLOAT:
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32_SINT:
+            return true;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void VulkanRuntime::install_dump_passes_signal(int sig, uint32_t count) {
@@ -3779,10 +3808,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
         return false;
     }();
-    const bool dump_enabled =
-        dump_va_filter_match &&
+    const bool dump_clock_active =
         dump_passes_active_now(env_.dump_passes, env_.dump_on_signal, env_.dump_signal,
                                env_.dump_passes_count);
+    const uint64_t dump_cur_seq = g_dump_pass_seq.load(std::memory_order_relaxed);
+    const bool dump_seq_match =
+        dump_seq_in_ranges(env_.dump_passes_seq_filter, env_.dump_passes_seq_ranges, dump_cur_seq);
+    const bool dump_enabled = dump_clock_active && dump_va_filter_match && dump_seq_match;
+    const bool dump_pixels_enabled = dump_enabled && !env_.dump_passes_meta_only;
     const bool ds_needs_depth_readback =
         pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
         pass->ds.guest_va != 0 && ds_fmt.is_depth;
@@ -3798,11 +3831,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     const bool can_batch_gfx =
         allow_async_batch &&
         cfg_.mode == VULKEND_MODE_VULKAN_ONLY &&
-        !dump_enabled && legacy_rp_batchable && !is_msaa &&
+        !dump_pixels_enabled && legacy_rp_batchable && !is_msaa &&
         !want_occ && !want_ts &&
         (!pass->indirect_draw || indirect_uma_eligible) &&
         (!ds_needs_readback || resident_ds != nullptr);
-    if (!can_batch_gfx && allow_async_batch && cfg_.mode == VULKEND_MODE_VULKAN_ONLY && !dump_enabled) {
+    if (!can_batch_gfx && allow_async_batch && cfg_.mode == VULKEND_MODE_VULKAN_ONLY && !dump_pixels_enabled) {
         if (!legacy_rp_batchable) prof_totals_.nb_legacy_rp++;
         if (is_msaa) prof_totals_.nb_msaa++;
         if (want_occ) prof_totals_.nb_occ++;
@@ -4656,7 +4689,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             const bool dump_tex_match =
                 (s_dump_va_tex == 0ULL) ||
                 (pass->rt_count > 0u && pass->rts[0].guest_va == s_dump_va_tex);
-            if (dump_enabled && dump_tex_match) { const char *dump_dir = env_.dump_passes_dir.c_str();
+            if (dump_pixels_enabled && dump_tex_match) { const char *dump_dir = env_.dump_passes_dir.c_str();
                 ::mkdir(dump_dir, 0755);
                 const uint64_t cur_seq = g_dump_pass_seq.load(std::memory_order_relaxed);
                 char tpath[512];
@@ -9172,6 +9205,71 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (stats) stats->batched_graphics_passes++;
         prof_totals_.gfx_passes++;
         prof_totals_.batched_gfx_passes++;
+        if (dump_clock_active) {
+            const uint64_t seq = g_dump_pass_seq.fetch_add(1u, std::memory_order_relaxed);
+            static const uint64_t s_dump_va_b = []() -> uint64_t {
+                const char *v = std::getenv("PANTHOR_DUMP_PASSES_VA");
+                return (v && v[0]) ? std::strtoull(v, nullptr, 0) : 0ULL;
+            }();
+            bool dump_va_match = (s_dump_va_b == 0ULL);
+            if (!dump_va_match) {
+                for (uint32_t i = 0; i < pass->rt_count; ++i) {
+                    if (pass->rts[i].guest_va == s_dump_va_b) { dump_va_match = true; break; }
+                }
+            }
+            const bool seq_match_end =
+                dump_seq_in_ranges(env_.dump_passes_seq_filter, env_.dump_passes_seq_ranges, seq);
+            if (env_.dump_on_signal) {
+                int rem = g_dump_remaining.fetch_sub(1, std::memory_order_relaxed);
+                if (rem <= 1) g_dump_remaining.store(0, std::memory_order_relaxed);
+            }
+            if (env_.dump_passes_meta_only && dump_va_match && seq_match_end) {
+                const char *dump_dir = env_.dump_passes_dir.c_str();
+                ::mkdir(dump_dir, 0755);
+                char meta_path[512];
+                std::snprintf(meta_path, sizeof(meta_path), "%s/pass_%04llu_meta.json",
+                              dump_dir, static_cast<unsigned long long>(seq));
+                if (FILE *mf = std::fopen(meta_path, "wb")) {
+                    std::fprintf(mf, "{\n");
+                    std::fprintf(mf, "  \"pass_seq\": %llu,\n", static_cast<unsigned long long>(seq));
+                    std::fprintf(mf, "  \"backend\": \"vulkend\",\n");
+                    std::fprintf(mf, "  \"batched\": true,\n");
+                    std::fprintf(mf, "  \"width\": %u,\n", pass->width);
+                    std::fprintf(mf, "  \"height\": %u,\n", pass->height);
+                    std::fprintf(mf, "  \"vs_hash\": \"0x%016llx\",\n", static_cast<unsigned long long>(pass->vs_code_hash));
+                    std::fprintf(mf, "  \"fs_hash\": \"0x%016llx\",\n", static_cast<unsigned long long>(pass->fs_code_hash));
+                    std::fprintf(mf, "  \"texture_count\": %u,\n", pass->texture_count);
+                    std::fprintf(mf, "  \"textures\": [\n");
+                    for (uint32_t ti = 0; ti < pass->texture_count; ++ti) {
+                        const vulkend_texture_desc_t &td = pass->textures[ti];
+                        std::fprintf(mf,
+                                     "    {\"index\": %u, \"guest_va\": \"0x%llx\", \"w\": %u, \"h\": %u, \"d\": %u, \"mips\": %u, \"layers\": %u, \"mali_fmt\": \"0x%x\", \"blk\": %u, \"srgb\": %u, \"vt\": %u}%s\n",
+                                     ti, static_cast<unsigned long long>(td.guest_va),
+                                     td.width, td.height, td.depth, td.mip_levels, td.array_layers,
+                                     static_cast<unsigned>(td.mali_format),
+                                     static_cast<unsigned>(td.block_format),
+                                     static_cast<unsigned>(td.srgb),
+                                     static_cast<unsigned>(td.view_type),
+                                     (ti + 1u < pass->texture_count) ? "," : "");
+                    }
+                    std::fprintf(mf, "  ],\n");
+                    std::fprintf(mf, "  \"rts\": [\n");
+                    for (uint32_t i = 0; i < pass->rt_count; ++i) {
+                        std::fprintf(mf,
+                                     "    {\"index\": %u, \"guest_va\": \"0x%llx\", \"blk\": %u, \"bpp\": %u, \"vk_format\": %u, \"blend\": %s, \"wmask\": %u, \"pixels_dumped\": false, \"nonzero_pixels\": 0, \"ppm\": \"\", \"raw\": \"\"}%s\n",
+                                     i, static_cast<unsigned long long>(pass->rts[i].guest_va),
+                                     static_cast<unsigned>(pass->rts[i].block_format),
+                                     rt_fmts[i].bytes_per_block,
+                                     static_cast<unsigned>(rt_fmts[i].vk_format),
+                                     pass->rts[i].blend_enable ? "true" : "false",
+                                     static_cast<unsigned>(pass->rts[i].write_mask),
+                                     (i + 1u < pass->rt_count) ? "," : "");
+                    }
+                    std::fprintf(mf, "  ]\n}\n");
+                    std::fclose(mf);
+                }
+            }
+        }
         return true;
     }
 
@@ -9248,7 +9346,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             return fail_early("exec_gfx_L8128");
         }
     }
-    if (dump_enabled) { const char *dump_dir = env_.dump_passes_dir.c_str();
+    if (dump_clock_active) {
+        const char *dump_dir = env_.dump_passes_dir.c_str();
         const uint64_t seq = g_dump_pass_seq.fetch_add(1u, std::memory_order_relaxed);
         static const uint64_t s_dump_va = []() -> uint64_t {
             const char *v = std::getenv("PANTHOR_DUMP_PASSES_VA");
@@ -9260,6 +9359,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 if (pass->rts[i].guest_va == s_dump_va) { dump_va_match = true; break; }
             }
         }
+        const bool seq_match_end =
+            dump_seq_in_ranges(env_.dump_passes_seq_filter, env_.dump_passes_seq_ranges, seq);
         if (env_.dump_on_signal) {
             int rem = g_dump_remaining.fetch_sub(1, std::memory_order_relaxed);
             if (rem <= 1) {
@@ -9267,7 +9368,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
         }
         FILE *mf = nullptr;
-        if (dump_va_match) {
+        if (dump_va_match && seq_match_end) {
             ::mkdir(dump_dir, 0755);
             char meta_path[512];
             std::snprintf(meta_path, sizeof(meta_path), "%s/pass_%04llu_meta.json",
@@ -9340,23 +9441,25 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             std::fprintf(mf, "  \"rts\": [\n");
             for (uint32_t i = 0; i < pass->rt_count; ++i) {
                 size_t nz = 0u;
+                bool px_dumped = false;
                 char ppm_name[128] = "";
-                if (rt_readback[i].buffer != VK_NULL_HANDLE && rt_readback[i].cpu_ptr) {
+                char raw_name[128] = "";
+                if (!env_.dump_passes_meta_only &&
+                    rt_readback[i].buffer != VK_NULL_HANDLE && rt_readback[i].cpu_ptr) {
                     const auto *px = static_cast<const uint8_t *>(rt_readback[i].cpu_ptr);
                     nz = count_nonzero_pixels(px, pass->width, pass->height, rt_fmts[i].bytes_per_block);
+                    px_dumped = true;
                     std::snprintf(ppm_name, sizeof(ppm_name), "pass_%04llu_rt%u.ppm",
                                   static_cast<unsigned long long>(seq), i);
                     char ppm_path[512];
                     std::snprintf(ppm_path, sizeof(ppm_path), "%s/%s", dump_dir, ppm_name);
                     dump_surface_ppm(ppm_path, px, pass->width, pass->height, rt_fmts[i].bytes_per_block);
-                    static const bool s_dump_raw = []() {
-                        const char *v = std::getenv("PANTHOR_DUMP_RAW");
-                        return v && v[0] == '1';
-                    }();
-                    if (s_dump_raw && rt_fmts[i].bytes_per_block >= 8u) {
+                    if (env_.dump_passes_raw &&
+                        dump_raw_format_eligible(rt_fmts[i].bytes_per_block, rt_fmts[i].vk_format)) {
+                        std::snprintf(raw_name, sizeof(raw_name), "pass_%04llu_rt%u.raw",
+                                      static_cast<unsigned long long>(seq), i);
                         char raw_path[512];
-                        std::snprintf(raw_path, sizeof(raw_path), "%s/pass_%04llu_rt%u.raw",
-                                      dump_dir, static_cast<unsigned long long>(seq), i);
+                        std::snprintf(raw_path, sizeof(raw_path), "%s/%s", dump_dir, raw_name);
                         if (FILE *rf = std::fopen(raw_path, "wb")) {
                             const size_t total = static_cast<size_t>(pass->width) * pass->height *
                                                  rt_fmts[i].bytes_per_block;
@@ -9366,14 +9469,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     }
                 }
                 std::fprintf(mf,
-                             "    {\"index\": %u, \"guest_va\": \"0x%llx\", \"blk\": %u, \"bpp\": %u, \"vk_format\": %u, \"blend\": %s, \"wmask\": %u, \"nonzero_pixels\": %zu, \"ppm\": \"%s\"}%s\n",
+                             "    {\"index\": %u, \"guest_va\": \"0x%llx\", \"blk\": %u, \"bpp\": %u, \"vk_format\": %u, \"blend\": %s, \"wmask\": %u, \"pixels_dumped\": %s, \"nonzero_pixels\": %zu, \"ppm\": \"%s\", \"raw\": \"%s\"}%s\n",
                              i, static_cast<unsigned long long>(pass->rts[i].guest_va),
                              static_cast<unsigned>(pass->rts[i].block_format),
                              rt_fmts[i].bytes_per_block,
                              static_cast<unsigned>(rt_fmts[i].vk_format),
                              pass->rts[i].blend_enable ? "true" : "false",
                              static_cast<unsigned>(pass->rts[i].write_mask),
-                             nz, ppm_name, (i + 1u < pass->rt_count) ? "," : "");
+                             px_dumped ? "true" : "false",
+                             nz, ppm_name, raw_name, (i + 1u < pass->rt_count) ? "," : "");
             }
             std::fprintf(mf, "  ]\n}\n");
             std::fclose(mf);
