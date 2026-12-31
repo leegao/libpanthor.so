@@ -289,7 +289,29 @@ jobs:
       - name: Provision prebuilts and upstream kernel sources
         env:
           PREBUILT_TARGET: ${{ matrix.prebuilt_target }}
+          DRIVER: ${{ matrix.driver }}
         run: |
+          set -euo pipefail
+          mkdir -p predownloaded
+          download() {
+            local url="$1" out="$2"
+            for i in 1 2 3; do
+              if curl -L -f --retry 3 --connect-timeout 30 -o "$out" "$url"; then
+                if [ -s "$out" ]; then
+                  echo "Downloaded $out"
+                  return 0
+                fi
+              fi
+              echo "Attempt $i failed for $url, retrying..."
+              sleep 5
+            done
+            echo "ERROR: failed to download $url" >&2
+            exit 1
+          }
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/AX504X08X-SW-99002-r54p3-00eac0.tar.gz predownloaded/AX504X08X-SW-99002-r54p3-00eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
+          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
           python3 tools/setup_prebuilts.py --only upstream --strict
           python3 tools/setup_prebuilts.py --only "$PREBUILT_TARGET" --strict
           python3 tools/setup_prebuilts.py --only gfxreconstruct --strict

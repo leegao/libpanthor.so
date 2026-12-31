@@ -162,6 +162,7 @@ class PassContext:
     seq: int
     meta: Dict[str, Any]
     dump_dir: Path
+    target_rt_index: int = 0
 
     @property
     def width(self) -> int:
@@ -171,7 +172,9 @@ class PassContext:
     def height(self) -> int:
         return int(self.meta.get("height", 0))
 
-    def rt(self, index: int = 0) -> Optional[np.ndarray]:
+    def rt(self, index: Optional[int] = None) -> Optional[np.ndarray]:
+        if index is None:
+            index = self.target_rt_index
         rts = self.meta.get("rts", [])
         if index < 0 or index >= len(rts):
             return None
@@ -204,9 +207,9 @@ def _make_builtin_eval(spec: str) -> Callable[[PassContext], bool]:
     thresh = float(val_str) if val_str is not None else 0.0
 
     def _eval(ctx: PassContext) -> bool:
-        arr = ctx.rt(0)
+        arr = ctx.rt()
         if arr is None:
-            raise RuntimeError(f"Pass {ctx.seq} has no dumped rt[0]")
+            raise RuntimeError(f"Pass {ctx.seq} has no dumped rt[{ctx.target_rt_index}]")
         if name == "nonzero_fraction":
             f = float(np.any(arr != 0, axis=-1).mean())
             return op(f, thresh) if op else (f > 0.0)
@@ -231,9 +234,9 @@ def _load_evaluator(eval_spec: Optional[str], eval_expr: Optional[str]) -> Calla
         code = compile(eval_expr, "<--eval-expr>", "eval")
 
         def _expr_eval(ctx: PassContext) -> Any:
-            rt = ctx.rt(0)
+            rt = ctx.rt()
             if rt is None:
-                raise RuntimeError(f"Pass {ctx.seq} has no dumped rt[0]")
+                raise RuntimeError(f"Pass {ctx.seq} has no dumped rt[{ctx.target_rt_index}]")
             return eval(code, {"np": np}, {"rt": rt, "meta": ctx.meta, "seq": ctx.seq, "ctx": ctx})
 
         return _expr_eval
@@ -324,24 +327,32 @@ def _load_meta_dir(meta_dir: Path) -> Dict[int, Dict[str, Any]]:
     return passes
 
 
-def _build_writer_index(passes: Dict[int, Dict[str, Any]]) -> Dict[int, List[int]]:
-    writers: Dict[int, List[int]] = {}
+def _build_writer_index(passes: Dict[int, Dict[str, Any]]) -> Dict[int, List[Tuple[int, int]]]:
+    """Map guest VA -> sorted list of (pass_seq, rt_index) writers."""
+    writers: Dict[int, List[Tuple[int, int]]] = {}
     for seq in sorted(passes):
         for rt in passes[seq].get("rts", []):
             va = _parse_hex(rt.get("guest_va", 0))
             if va:
-                writers.setdefault(va, []).append(seq)
+                rt_idx = int(rt.get("index", 0))
+                writers.setdefault(va, []).append((seq, rt_idx))
     return writers
 
 
-def _last_writer_before(writers: Dict[int, List[int]], va: int, seq_limit: int, inclusive: bool = False) -> Optional[int]:
+def _last_writer_before(
+    writers: Dict[int, List[Tuple[int, int]]],
+    va: int,
+    seq_limit: int,
+    inclusive: bool = False,
+) -> Optional[Tuple[int, int]]:
     lst = writers.get(va)
     if not lst:
         return None
-    best: Optional[int] = None
-    for s in lst:
+    best: Optional[Tuple[int, int]] = None
+    for entry in lst:
+        s = entry[0]
         if (s <= seq_limit) if inclusive else (s < seq_limit):
-            best = s
+            best = entry
         else:
             break
     return best
@@ -349,17 +360,21 @@ def _last_writer_before(writers: Dict[int, List[int]], va: int, seq_limit: int, 
 
 def _collect_ancestor_chain(
     passes: Dict[int, Dict[str, Any]],
-    writers: Dict[int, List[int]],
+    writers: Dict[int, List[Tuple[int, int]]],
     root_va: int,
     max_seq: int,
     max_depth: int = 32,
-) -> List[int]:
-    """BFS backwards from last writer of root_va, returning sorted unique seqs."""
+) -> Tuple[List[int], Dict[int, int]]:
+    """BFS backwards from last writer of root_va.
+
+    Returns (sorted unique seqs, map of seq -> producer rt_index that feeds downstream).
+    """
     start = _last_writer_before(writers, root_va, max_seq, inclusive=True)
     if start is None:
-        return []
+        return [], {}
     visited: Set[int] = set()
-    queue: List[Tuple[int, int]] = [(start, 0)]
+    rt_targets: Dict[int, int] = {start[0]: start[1]}
+    queue: List[Tuple[int, int]] = [(start[0], 0)]
     while queue:
         seq, depth = queue.pop(0)
         if seq in visited:
@@ -375,9 +390,13 @@ def _collect_ancestor_chain(
             if not tva:
                 continue
             prod = _last_writer_before(writers, tva, seq, inclusive=False)
-            if prod is not None and prod not in visited:
-                queue.append((prod, depth + 1))
-    return sorted(visited)
+            if prod is not None:
+                pseq, prt = prod
+                if pseq not in rt_targets:
+                    rt_targets[pseq] = prt
+                if pseq not in visited:
+                    queue.append((pseq, depth + 1))
+    return sorted(visited), rt_targets
 
 
 def _format_seq_list(seqs: Sequence[int]) -> str:
@@ -506,11 +525,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     hi_seq = args.end_seq if args.end_seq is not None else all_seqs[-1]
     writers = _build_writer_index(passes)
 
+    target_rt_by_seq: Dict[int, int] = {}
     if args.follow_va:
         root_va = _parse_hex(args.follow_va)
-        candidates = _collect_ancestor_chain(passes, writers, root_va, hi_seq, max_depth=args.max_depth)
+        candidates, target_rt_by_seq = _collect_ancestor_chain(
+            passes, writers, root_va, hi_seq, max_depth=args.max_depth
+        )
         candidates = [s for s in candidates if lo_seq <= s <= hi_seq]
-        print(f"[bisect] DAG ancestor chain for {hex(root_va)} (seq <= {hi_seq}): {len(candidates)} pass(es): {candidates}")
+        chain_desc = ", ".join(f"{s}:rt{target_rt_by_seq.get(s, 0)}" for s in candidates)
+        print(f"[bisect] DAG ancestor chain for {hex(root_va)} (seq <= {hi_seq}): {len(candidates)} pass(es): [{chain_desc}]")
     else:
         candidates = [s for s in all_seqs if lo_seq <= s <= hi_seq]
         print(f"[bisect] Linear pass range [{lo_seq}..{hi_seq}]: {len(candidates)} pass(es)")
@@ -556,7 +579,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             meta_p = probe_dir / f"pass_{s:04d}_meta.json"
             m = json.loads(meta_p.read_text()) if meta_p.exists() else passes[s]
             passes[s] = m
-            ctx = PassContext(seq=s, meta=m, dump_dir=probe_dir)
+            rt_idx = target_rt_by_seq.get(s, 0)
+            ctx = PassContext(seq=s, meta=m, dump_dir=probe_dir, target_rt_index=rt_idx)
             try:
                 ok = bool(eval_fn(ctx))
             except Exception as exc:
@@ -564,11 +588,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ok = False
             batch_out[s] = ok
             results[s] = ok
-            rt0 = m.get("rts", [{}])[0] if m.get("rts") else {}
+            rts = m.get("rts", [])
+            rt_info = next((r for r in rts if int(r.get("index", 0)) == rt_idx), rts[0] if rts else {})
             print(
                 f"  [eval] seq={s:4d} {'PASS' if ok else 'FAIL'}  "
-                f"rt0={rt0.get('guest_va')} {m.get('width')}x{m.get('height')} "
-                f"nz={rt0.get('nonzero_pixels')} fs={m.get('fs_hash')}",
+                f"rt[{rt_idx}]={rt_info.get('guest_va')} {m.get('width')}x{m.get('height')} "
+                f"nz={rt_info.get('nonzero_pixels')} fs={m.get('fs_hash')}",
                 flush=True,
             )
         return batch_out
@@ -624,7 +649,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tva = _parse_hex(t.get("guest_va", 0))
             prod = _last_writer_before(writers, tva, frontier, inclusive=False)
             if prod is not None:
-                keep.add(prod)
+                keep.add(prod[0])
         _cleanup_pass_files(probe_dir, [s for s in results if s not in keep])
 
     _print_frontier(frontier, passes, results, trace, args.driver, args.host, args.frames)
