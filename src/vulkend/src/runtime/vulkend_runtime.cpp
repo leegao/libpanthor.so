@@ -95,6 +95,7 @@ namespace {
 
 constexpr size_t kDefaultArenaBytes = 256u * 1024u * 1024u;
 constexpr uint32_t kMaxSrtSsboBindings = 16u;
+constexpr VkDeviceSize kDirectSet1DynRangeBytes = 16u * 1024u * 1024u;
 
 inline size_t align_up(size_t v, size_t a) {
     return (v + a - 1u) & ~(a - 1u);
@@ -510,6 +511,7 @@ bool VulkanRuntime::create_device() {
         if (props.limits.minStorageBufferOffsetAlignment > 0u) {
             min_ssbo_offset_align_ = props.limits.minStorageBufferOffsetAlignment;
         }
+        max_desc_set_ssbo_dynamic_ = props.limits.maxDescriptorSetStorageBuffersDynamic;
         is_llvmpipe_ = (std::strstr(props.deviceName, "llvmpipe") != nullptr);
         if (vk_.get_phys_props2 && props.apiVersion >= VK_API_VERSION_1_1) {
             VkPhysicalDeviceSubgroupProperties sg_props{};
@@ -1522,9 +1524,10 @@ uint32_t VulkanRuntime::find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags 
 
 bool VulkanRuntime::init_arena(size_t bytes) {
     size_t cap = bytes ? bytes : kDefaultArenaBytes;
+    const size_t tail_pad = static_cast<size_t>(kDirectSet1DynRangeBytes);
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = cap;
+    bci.size = cap + tail_pad;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
@@ -1782,8 +1785,32 @@ bool VulkanRuntime::init_graphics_descriptors() {
         return false;
     }
 
+    use_gfx_set1_dynamic_ = (max_desc_set_ssbo_dynamic_ >= kMaxSrtSsboBindings &&
+                             arena_.slab_buf != VK_NULL_HANDLE &&
+                             max_storage_buffer_range_ >= kDirectSet1DynRangeBytes);
+    if (use_gfx_set1_dynamic_) {
+        VkDescriptorSetLayoutBinding s1_dyn[kMaxSrtSsboBindings] = {};
+        for (uint32_t i = 0u; i < kMaxSrtSsboBindings; ++i) {
+            s1_dyn[i].binding = i;
+            s1_dyn[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+            s1_dyn[i].descriptorCount = 1u;
+            s1_dyn[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo s1d_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        s1d_ci.bindingCount = kMaxSrtSsboBindings;
+        s1d_ci.pBindings = s1_dyn;
+        if (vk_.create_desc_set_layout(device_, &s1d_ci, nullptr, &gfx_set1_layout_) == VK_SUCCESS) {
+            direct_set1_dyn_range_ = kDirectSet1DynRangeBytes;
+        } else {
+            use_gfx_set1_dynamic_ = false;
+            gfx_set1_layout_ = VK_NULL_HANDLE;
+        }
+    }
+    VkDescriptorSetLayout eff_gfx_set1_layout =
+        use_gfx_set1_dynamic_ ? gfx_set1_layout_ : set1_layout_;
+
     VkDescriptorSetLayout layouts[4] = {
-        gfx_set0_layout_, set1_layout_, gfx_set2_layout_, gfx_set3_layout_};
+        gfx_set0_layout_, eff_gfx_set1_layout, gfx_set2_layout_, gfx_set3_layout_};
     VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl_ci.setLayoutCount = 4;
     pl_ci.pSetLayouts = layouts;
@@ -1793,7 +1820,9 @@ bool VulkanRuntime::init_graphics_descriptors() {
 
     /* Phase 8E: Persistent descriptor pool for zero-allocation steady-state Set 1/2/3 binding */
     VkDescriptorPoolSize psizes[4] = {};
-    psizes[0] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16u * kMaxSrtSsboBindings};
+    psizes[0] = {use_gfx_set1_dynamic_ ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+                                       : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                 16u * kMaxSrtSsboBindings};
     psizes[1] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512u * VULKEND_MAX_GFX_TEXTURES};
     psizes[2] = {VK_DESCRIPTOR_TYPE_SAMPLER, 512u * VULKEND_MAX_GFX_SAMPLERS};
     psizes[3] = {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 512u * VULKEND_MAX_COLOR_RTS};
@@ -1806,10 +1835,29 @@ bool VulkanRuntime::init_graphics_descriptors() {
         VkDescriptorSetAllocateInfo s1_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         s1_ai.descriptorPool = persistent_desc_pool_;
         s1_ai.descriptorSetCount = 1u;
-        s1_ai.pSetLayouts = &set1_layout_;
+        s1_ai.pSetLayouts = &eff_gfx_set1_layout;
         (void)vk_.alloc_desc_sets(device_, &s1_ai, &persistent_set1_);
+        populate_persistent_gfx_set1_locked();
     }
     return true;
+}
+
+void VulkanRuntime::populate_persistent_gfx_set1_locked() {
+    if (!use_gfx_set1_dynamic_ || persistent_set1_ == VK_NULL_HANDLE ||
+        arena_.slab_buf == VK_NULL_HANDLE || direct_set1_dyn_range_ == 0u) {
+        return;
+    }
+    VkDescriptorBufferInfo bi{arena_.slab_buf, 0u, direct_set1_dyn_range_};
+    VkWriteDescriptorSet ws[kMaxSrtSsboBindings] = {};
+    for (uint32_t i = 0u; i < kMaxSrtSsboBindings; ++i) {
+        ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[i].dstSet = persistent_set1_;
+        ws[i].dstBinding = i;
+        ws[i].descriptorCount = 1u;
+        ws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+        ws[i].pBufferInfo = &bi;
+    }
+    vk_.update_desc_sets(device_, kMaxSrtSsboBindings, ws, 0u, nullptr);
 }
 
 void VulkanRuntime::reset_persistent_desc_caches_locked() {
@@ -1832,8 +1880,10 @@ void VulkanRuntime::reset_persistent_desc_caches_locked() {
         VkDescriptorSetAllocateInfo s1_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         s1_ai.descriptorPool = persistent_desc_pool_;
         s1_ai.descriptorSetCount = 1u;
-        s1_ai.pSetLayouts = &set1_layout_;
+        VkDescriptorSetLayout eff_s1 = use_gfx_set1_dynamic_ ? gfx_set1_layout_ : set1_layout_;
+        s1_ai.pSetLayouts = &eff_s1;
         (void)vk_.alloc_desc_sets(device_, &s1_ai, &persistent_set1_);
+        populate_persistent_gfx_set1_locked();
     }
 }
 
@@ -2897,7 +2947,8 @@ bool VulkanRuntime::init(const vulkend_config_t *cfg, struct vulkend_mem *mem) {
     shader_cache_.set_gpl_enabled(has_gpl_, env_.gpl_fast_link);
     {
         VkDescriptorSetLayout gfx_dsls[4] = {
-            gfx_set0_layout_, set1_layout_, gfx_set2_layout_, gfx_set3_layout_
+            gfx_set0_layout_, use_gfx_set1_dynamic_ ? gfx_set1_layout_ : set1_layout_,
+            gfx_set2_layout_, gfx_set3_layout_
         };
         shader_cache_.set_graphics_set_layouts(gfx_dsls, 4u);
     }
@@ -3050,6 +3101,10 @@ void VulkanRuntime::destroy() {
     if (set0_layout_ != VK_NULL_HANDLE) {
         vk_.destroy_desc_set_layout(device_, set0_layout_, nullptr);
         set0_layout_ = VK_NULL_HANDLE;
+    }
+    if (gfx_set1_layout_ != VK_NULL_HANDLE) {
+        vk_.destroy_desc_set_layout(device_, gfx_set1_layout_, nullptr);
+        gfx_set1_layout_ = VK_NULL_HANDLE;
     }
     if (set1_layout_ != VK_NULL_HANDLE) {
         vk_.destroy_desc_set_layout(device_, set1_layout_, nullptr);

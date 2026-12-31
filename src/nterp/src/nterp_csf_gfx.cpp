@@ -3168,6 +3168,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     out->vs_vary_faus.clear();
     out->fs_faus.clear();
     out->vbinds.clear();
+    out->multi_vbinds.clear();
 
     uint64_t base_va = fbd_va & ~0x3FULL;
     if (base_va == 0) return false;
@@ -3552,6 +3553,69 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         buf.insert(buf.end(), b, b + 8u);
     };
 
+    struct FsTexBailoutStats {
+        std::atomic<uint64_t> total{0};
+        std::atomic<uint64_t> sets_bda_tex{0};
+        std::atomic<uint64_t> gpr_handle{0};
+        std::atomic<uint64_t> dual_or_gather{0};
+        std::atomic<uint64_t> slot_conflict{0};
+        std::atomic<uint64_t> multi_tex_dim{0};
+        std::atomic<uint64_t> stage_srt0{0};
+        std::atomic<uint64_t> stage_rtd{0};
+        std::atomic<uint64_t> stage_tex_rd{0};
+        std::atomic<uint64_t> stage_geom{0};
+        std::atomic<uint64_t> stage_fmt{0};
+        std::atomic<uint64_t> stage_plane_rd{0};
+        std::atomic<uint64_t> stage_plane0{0};
+        std::atomic<uint64_t> stage_3d_afbc{0};
+        std::atomic<uint64_t> stage_clump{0};
+        std::atomic<uint64_t> fmt_hist[256];
+        std::atomic<uint64_t> dim_hist[8];
+        FsTexBailoutStats() {
+            for (auto &x : fmt_hist) x.store(0, std::memory_order_relaxed);
+            for (auto &x : dim_hist) x.store(0, std::memory_order_relaxed);
+        }
+        ~FsTexBailoutStats() {
+            const char *prof = std::getenv("VULKEND_PROFILE");
+            if (!prof || prof[0] == '0') return;
+            const uint64_t tot = total.load(std::memory_order_relaxed);
+            if (tot == 0u) return;
+            std::fprintf(stderr,
+                "[nterp:fs_tex_bailout] total=%llu sets_bda_tex=%llu gpr_handle=%llu "
+                "dual_or_gather=%llu slot_conflict=%llu multi_tex_dim=%llu "
+                "stage_srt0=%llu stage_rtd=%llu stage_tex_rd=%llu stage_geom=%llu "
+                "stage_fmt=%llu stage_plane_rd=%llu stage_plane0=%llu "
+                "stage_3d_afbc=%llu stage_clump=%llu",
+                (unsigned long long)tot,
+                (unsigned long long)sets_bda_tex.load(std::memory_order_relaxed),
+                (unsigned long long)gpr_handle.load(std::memory_order_relaxed),
+                (unsigned long long)dual_or_gather.load(std::memory_order_relaxed),
+                (unsigned long long)slot_conflict.load(std::memory_order_relaxed),
+                (unsigned long long)multi_tex_dim.load(std::memory_order_relaxed),
+                (unsigned long long)stage_srt0.load(std::memory_order_relaxed),
+                (unsigned long long)stage_rtd.load(std::memory_order_relaxed),
+                (unsigned long long)stage_tex_rd.load(std::memory_order_relaxed),
+                (unsigned long long)stage_geom.load(std::memory_order_relaxed),
+                (unsigned long long)stage_fmt.load(std::memory_order_relaxed),
+                (unsigned long long)stage_plane_rd.load(std::memory_order_relaxed),
+                (unsigned long long)stage_plane0.load(std::memory_order_relaxed),
+                (unsigned long long)stage_3d_afbc.load(std::memory_order_relaxed),
+                (unsigned long long)stage_clump.load(std::memory_order_relaxed));
+            for (uint32_t c = 0u; c < 256u; ++c) {
+                uint64_t n = fmt_hist[c].load(std::memory_order_relaxed);
+                if (n > 0u) std::fprintf(stderr, " fmt[0x%02x]=%llu", c, (unsigned long long)n);
+            }
+            for (uint32_t d = 0u; d < 8u; ++d) {
+                uint64_t n = dim_hist[d].load(std::memory_order_relaxed);
+                if (n > 0u) std::fprintf(stderr, " mdim[%u]=%llu", d, (unsigned long long)n);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    };
+    static FsTexBailoutStats s_fs_tex_bailout;
+    const char *last_tex_stage_fail = "";
+    uint32_t last_tex_stage_fmt = 0u;
+
     auto stage_srt_2d_texture = [&](uint64_t srt_va, uint32_t tbl, uint32_t idx,
                                     uint32_t smp_tbl, uint32_t smp_idx,
                                     uint32_t insn_dim, bool insn_array,
@@ -3559,6 +3623,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                                     vulkend_texture_desc_t *td,
                                     vulkend_sampler_desc_t *sd) -> bool {
         auto trej = [&](const char *w, uint64_t a=0, uint64_t b=0) -> bool {
+            last_tex_stage_fail = w;
+            if (std::strcmp(w, "fmt") == 0) last_tex_stage_fmt = static_cast<uint32_t>(a & 0xFFu);
             if (debug_log >= 1) std::fprintf(stderr, "[tex_stage] fail=%s a=0x%llx b=0x%llx\n", w, (unsigned long long)a, (unsigned long long)b);
             return false;
         };
@@ -3910,6 +3976,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     out->fs_faus.resize(n);
     out->host_vbs.resize(n);
     out->vbinds.resize(n);
+    out->multi_vbinds.resize(n);
     out->vattrs.resize(n);
     out->tex_descs.resize(n);
     out->samp_descs.resize(n);
@@ -4160,6 +4227,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         }
         bool frag_uses_tex = false;
         bool frag_use_bda_tex = fscan->sets_bda_tex;
+        const char *fs_tex_bail_reason = fscan->sets_bda_tex ? "sets_bda_tex" : nullptr;
+        uint32_t fs_tex_bail_dim = 0u;
         struct StagedTexReq {
             uint32_t tex_tbl;
             uint32_t tex_idx;
@@ -4183,93 +4252,98 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                     uint32_t widx = static_cast<uint32_t>(ts.fau_page) * 64u + static_cast<uint32_t>(ts.s0 - 0x80u);
                     if (widx < 256u) {
                         handle = d.frag_fau[widx];
-                        if (ts.twide && (widx + 1u) < 256u) {
+                        if ((ts.twide || ts.is_dual) && (widx + 1u) < 256u) {
                             handle |= (static_cast<uint64_t>(d.frag_fau[widx + 1u]) << 32);
                         }
                     }
                 } else if (ts.s0 < 0x80u) {
                     gpr_handle = true;
                     if (d.frag_srt_va != 0u) {
+                        if (!fs_tex_bail_reason) fs_tex_bail_reason = "gpr_handle";
                         frag_use_bda_tex = true;
                     } else {
                         return reject("tex_gpr_handle", ts.s0);
                     }
                 }
             }
-            if (ts.is_dual || ts.is_gather) {
+            if (ts.is_gather) {
                 if (d.frag_srt_va != 0u) {
+                    if (!fs_tex_bail_reason) fs_tex_bail_reason = "dual_or_gather";
                     frag_use_bda_tex = true;
                 }
-            }
-            uint32_t cur_tex_tbl = 0u, cur_tex_idx = 0u, cur_smp_tbl = 0u, cur_smp_idx = 0u;
-            if (ts.twide) {
-                uint32_t hi = static_cast<uint32_t>(handle >> 32);
-                uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
-                cur_tex_tbl = (hi >> 24) & 0x3Fu;
-                cur_tex_idx = hi & 0xFFFFFFu;
-                cur_smp_tbl = (lo >> 24) & 0x3Fu;
-                cur_smp_idx = lo & 0xFFFFFFu;
-            } else {
-                uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
-                cur_tex_tbl = (lo >> 27) & 0x1Fu;
-                cur_tex_idx = (lo >> 16) & 0x7FFu;
-                cur_smp_tbl = (lo >> 11) & 0x1Fu;
-                cur_smp_idx = lo & 0x7FFu;
             }
             frag_uses_tex = true;
             if (frag_use_bda_tex || gpr_handle) continue;
 
-            const uint32_t tslot = cur_tex_idx & 31u;
-            const uint32_t sslot = cur_smp_idx & 31u;
-            const uint64_t tkey =
-                (static_cast<uint64_t>(cur_tex_tbl) << 24) |
-                static_cast<uint64_t>(cur_tex_idx) |
-                (static_cast<uint64_t>(ts.tdim & 3u) << 30) |
-                (static_cast<uint64_t>(ts.tarr ? 1u : 0u) << 32);
-            const uint64_t skey =
-                (static_cast<uint64_t>(cur_smp_tbl) << 24) |
-                static_cast<uint64_t>(cur_smp_idx);
+            auto record_tex_req = [&](uint32_t cur_tex_tbl, uint32_t cur_tex_idx,
+                                      uint32_t cur_smp_tbl, uint32_t cur_smp_idx) -> bool {
+                const uint32_t tslot = cur_tex_idx & 31u;
+                const uint32_t sslot = cur_smp_idx & 31u;
+                const uint64_t tkey =
+                    (static_cast<uint64_t>(cur_tex_tbl) << 24) |
+                    static_cast<uint64_t>(cur_tex_idx) |
+                    (static_cast<uint64_t>(ts.tdim & 3u) << 30) |
+                    (static_cast<uint64_t>(ts.tarr ? 1u : 0u) << 32);
+                const uint64_t skey =
+                    (static_cast<uint64_t>(cur_smp_tbl) << 24) |
+                    static_cast<uint64_t>(cur_smp_idx);
+                bool conflict = false;
+                if (tex_slot_used[tslot] && tex_slot_key[tslot] != tkey) conflict = true;
+                if (!ts.is_fetch && smp_slot_used[sslot] && smp_slot_key[sslot] != skey) conflict = true;
+                if (conflict) {
+                    if (d.frag_srt_va != 0u) {
+                        if (!fs_tex_bail_reason) fs_tex_bail_reason = "slot_conflict";
+                        frag_use_bda_tex = true;
+                        return true;
+                    }
+                    return false;
+                }
+                const bool new_tex = !tex_slot_used[tslot];
+                const bool new_smp = !ts.is_fetch && !smp_slot_used[sslot];
+                if (new_tex) {
+                    tex_slot_used[tslot] = true;
+                    tex_slot_key[tslot] = tkey;
+                }
+                if (new_smp) {
+                    smp_slot_used[sslot] = true;
+                    smp_slot_key[sslot] = skey;
+                }
+                if (new_tex || new_smp) {
+                    tex_reqs.push_back({cur_tex_tbl, cur_tex_idx, cur_smp_tbl, cur_smp_idx,
+                                        ts.tdim, ts.tarr, ts.is_fetch});
+                }
+                return true;
+            };
 
-            bool conflict = false;
-            if (tex_slot_used[tslot] && tex_slot_key[tslot] != tkey) conflict = true;
-            if (!ts.is_fetch && smp_slot_used[sslot] && smp_slot_key[sslot] != skey) conflict = true;
-            if (conflict) {
-                if (d.frag_srt_va != 0u) {
-                    frag_use_bda_tex = true;
-                } else {
+            if (ts.is_dual) {
+                const uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
+                const uint32_t hi = static_cast<uint32_t>(handle >> 32);
+                if (!record_tex_req((lo >> 27) & 0x1Fu, (lo >> 16) & 0x7FFu,
+                                    (lo >> 11) & 0x1Fu, lo & 0x7FFu)) {
                     return reject("multi_tex", i);
                 }
-                continue;
-            }
-
-            const bool new_tex = !tex_slot_used[tslot];
-            const bool new_smp = !ts.is_fetch && !smp_slot_used[sslot];
-            if (new_tex) {
-                tex_slot_used[tslot] = true;
-                tex_slot_key[tslot] = tkey;
-            }
-            if (new_smp) {
-                smp_slot_used[sslot] = true;
-                smp_slot_key[sslot] = skey;
-            }
-            if (new_tex || new_smp) {
-                tex_reqs.push_back({cur_tex_tbl, cur_tex_idx, cur_smp_tbl, cur_smp_idx,
-                                    ts.tdim, ts.tarr, ts.is_fetch});
-            }
-        }
-
-        if (frag_uses_tex && !frag_use_bda_tex && tex_reqs.size() > 1u) {
-            for (const auto &tr : tex_reqs) {
-                if (tr.tdim != 1u || tr.tarr) {
-                    if (d.frag_srt_va != 0u) {
-                        frag_use_bda_tex = true;
-                    } else {
-                        return reject("multi_tex_dim", i);
-                    }
-                    break;
+                if (!frag_use_bda_tex &&
+                    !record_tex_req((hi >> 27) & 0x1Fu, (hi >> 16) & 0x7FFu,
+                                    (hi >> 11) & 0x1Fu, hi & 0x7FFu)) {
+                    return reject("multi_tex", i);
+                }
+            } else if (ts.twide) {
+                const uint32_t hi = static_cast<uint32_t>(handle >> 32);
+                const uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
+                if (!record_tex_req((hi >> 24) & 0x3Fu, hi & 0xFFFFFFu,
+                                    (lo >> 24) & 0x3Fu, lo & 0xFFFFFFu)) {
+                    return reject("multi_tex", i);
+                }
+            } else {
+                const uint32_t lo = static_cast<uint32_t>(handle & 0xFFFFFFFFULL);
+                if (!record_tex_req((lo >> 27) & 0x1Fu, (lo >> 16) & 0x7FFu,
+                                    (lo >> 11) & 0x1Fu, lo & 0x7FFu)) {
+                    return reject("multi_tex", i);
                 }
             }
         }
+
+
 
         if (frag_uses_tex && !frag_use_bda_tex) {
             std::vector<vulkend_texture_desc_t> staged_tds;
@@ -4303,6 +4377,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             }
             if (!stage_ok) {
                 if (d.frag_srt_va != 0u) {
+                    if (!fs_tex_bail_reason) fs_tex_bail_reason = last_tex_stage_fail;
                     frag_use_bda_tex = true;
                 } else {
                     return reject("tex_stage", fail_tbl, fail_idx);
@@ -4311,6 +4386,30 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 for (const auto &td : staged_tds) out->tex_descs[i].push_back(td);
                 for (const auto &sd : staged_sds) out->samp_descs[i].push_back(sd);
             }
+        }
+        if (frag_use_bda_tex) {
+            s_fs_tex_bailout.total.fetch_add(1u, std::memory_order_relaxed);
+            const char *r = fs_tex_bail_reason ? fs_tex_bail_reason : "";
+            if (std::strcmp(r, "sets_bda_tex") == 0) s_fs_tex_bailout.sets_bda_tex.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "gpr_handle") == 0) s_fs_tex_bailout.gpr_handle.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "dual_or_gather") == 0) s_fs_tex_bailout.dual_or_gather.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "slot_conflict") == 0) s_fs_tex_bailout.slot_conflict.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "multi_tex_dim") == 0) {
+                s_fs_tex_bailout.multi_tex_dim.fetch_add(1u, std::memory_order_relaxed);
+                s_fs_tex_bailout.dim_hist[fs_tex_bail_dim & 7u].fetch_add(1u, std::memory_order_relaxed);
+            }
+            else if (std::strcmp(r, "srt0") == 0) s_fs_tex_bailout.stage_srt0.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "rtd") == 0) s_fs_tex_bailout.stage_rtd.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "tex_rd") == 0) s_fs_tex_bailout.stage_tex_rd.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "geom") == 0) s_fs_tex_bailout.stage_geom.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "fmt") == 0) {
+                s_fs_tex_bailout.stage_fmt.fetch_add(1u, std::memory_order_relaxed);
+                s_fs_tex_bailout.fmt_hist[last_tex_stage_fmt & 0xFFu].fetch_add(1u, std::memory_order_relaxed);
+            }
+            else if (std::strcmp(r, "plane_rd") == 0) s_fs_tex_bailout.stage_plane_rd.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "plane0") == 0) s_fs_tex_bailout.stage_plane0.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "3d_afbc") == 0) s_fs_tex_bailout.stage_3d_afbc.fetch_add(1u, std::memory_order_relaxed);
+            else if (std::strcmp(r, "clump") == 0) s_fs_tex_bailout.stage_clump.fetch_add(1u, std::memory_order_relaxed);
         }
 
         if (d.is_fullscreen && (frag_var_mask & ~1u) != 0u) {
@@ -4334,6 +4433,16 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         }
         bool vs_uses_lea_buf = false;
         bool vs_use_bda_tex = false;
+        struct VsAttrSite {
+            uint8_t tbl = 0u;
+            uint8_t idx = 0u;
+            uint8_t reg_fmt = 0u;
+            uint8_t s0 = 0xFFu;
+            uint8_t s1 = 0xFFu;
+        };
+        bool vs_has_non_imm_attr = false;
+        std::vector<VsAttrSite> vs_pos_attr_sites;
+        std::vector<VsAttrSite> vs_vary_attr_sites;
         struct CachedIdvsScan {
             std::vector<uint8_t> code;
             bool is_pos = false;
@@ -4342,6 +4451,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             bool saw_idvs_out = false;
             bool uses_lea_buf = false;
             bool uses_attr = false;
+            bool has_non_imm_attr = false;
+            std::vector<VsAttrSite> attr_sites;
             bool breaks_canonical = false;
             bool has_tex_single_or_fetch = false;
             const char *tex_single_or_fetch_nm = nullptr;
@@ -4397,6 +4508,18 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                         std::strncmp(nm, "LEA_ATTR", 8) == 0) {
                         if (is_pos) cs.breaks_canonical = true;
                         cs.uses_attr = true;
+                        if (std::strncmp(nm, "LD_ATTR_IMM", 11) == 0) {
+                            uint32_t atbl = static_cast<uint32_t>((raw >> 16) & 0xFu);
+                            if ((atbl & 12u) == 12u) atbl |= 60u;
+                            const uint32_t aidx = static_cast<uint32_t>((raw >> 20) & 0xFu);
+                            const uint32_t rfmt = static_cast<uint32_t>((raw >> 24) & 7u);
+                            const uint8_t s0 = (insn.num_srcs >= 1u) ? insn.src[0] : 0xFFu;
+                            const uint8_t s1 = (insn.num_srcs >= 2u) ? insn.src[1] : 0xFFu;
+                            cs.attr_sites.push_back({static_cast<uint8_t>(atbl), static_cast<uint8_t>(aidx),
+                                                     static_cast<uint8_t>(rfmt), s0, s1});
+                        } else {
+                            cs.has_non_imm_attr = true;
+                        }
                     }
                     if (is_pos && (std::strncmp(nm, "LOAD", 4) == 0 ||
                                    std::strncmp(nm, "STORE", 5) == 0 ||
@@ -4477,6 +4600,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             if (iscan->saw_idvs_out) pos_saw_idvs_out = true;
             if (iscan->uses_lea_buf) vs_uses_lea_buf = true;
             if (iscan->uses_attr) vs_uses_attr = true;
+            if (iscan->has_non_imm_attr) vs_has_non_imm_attr = true;
+            for (const auto &as : iscan->attr_sites) {
+                (is_pos ? vs_pos_attr_sites : vs_vary_attr_sites).push_back(as);
+            }
             if (iscan->breaks_canonical) pos_is_canonical = false;
             if (iscan->hard_native_reject) {
                 if (native_gpu_idvs_ok) native_reject_why = iscan->hard_reject_why;
@@ -4741,7 +4868,237 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 p.vs_vary_srt_table_count = d.vary_srt_va ? (d.vary_srt_count ? d.vary_srt_count : 8u) : 0u;
                 p.idvs_screen_space_pos = true;
                 p.idvs_frag_var_f16_mask = frag_var_f16_mask;
-                p.vs_use_bda_attr = vs_uses_attr;
+                struct VsAttrStats {
+                    std::atomic<uint64_t> total{0}, resolved{0}, non_imm{0}, reg_fmt{0}, src_reg{0};
+                    std::atomic<uint64_t> srt_fail{0}, fmt_fail{0}, order_fail{0}, freq_fail{0}, conflict{0};
+                    ~VsAttrStats() {
+                        const char *prof = std::getenv("VULKEND_PROFILE");
+                        if (!prof || prof[0] == '0') return;
+                        const uint64_t t = total.load(std::memory_order_relaxed);
+                        if (t == 0u) return;
+                        std::fprintf(stderr,
+                            "[nterp:vs_attr] total=%llu resolved=%llu non_imm=%llu reg_fmt=%llu "
+                            "src_reg=%llu srt_fail=%llu fmt_fail=%llu order_fail=%llu freq_fail=%llu conflict=%llu\n",
+                            (unsigned long long)t,
+                            (unsigned long long)resolved.load(std::memory_order_relaxed),
+                            (unsigned long long)non_imm.load(std::memory_order_relaxed),
+                            (unsigned long long)reg_fmt.load(std::memory_order_relaxed),
+                            (unsigned long long)src_reg.load(std::memory_order_relaxed),
+                            (unsigned long long)srt_fail.load(std::memory_order_relaxed),
+                            (unsigned long long)fmt_fail.load(std::memory_order_relaxed),
+                            (unsigned long long)order_fail.load(std::memory_order_relaxed),
+                            (unsigned long long)freq_fail.load(std::memory_order_relaxed),
+                            (unsigned long long)conflict.load(std::memory_order_relaxed));
+                    }
+                };
+                static VsAttrStats s_vs_attr_stats;
+                auto is_native_float_vfmt = [](VkFormat f) -> bool {
+                    switch (f) {
+                        case VK_FORMAT_R8_UNORM:
+                        case VK_FORMAT_R8_SNORM:
+                        case VK_FORMAT_R8G8_UNORM:
+                        case VK_FORMAT_R8G8_SNORM:
+                        case VK_FORMAT_R8G8B8A8_UNORM:
+                        case VK_FORMAT_R8G8B8A8_SNORM:
+                        case VK_FORMAT_B8G8R8A8_UNORM:
+                        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+                        case VK_FORMAT_A2B10G10R10_SNORM_PACK32:
+                        case VK_FORMAT_R16_UNORM:
+                        case VK_FORMAT_R16_SNORM:
+                        case VK_FORMAT_R16_SFLOAT:
+                        case VK_FORMAT_R16G16_UNORM:
+                        case VK_FORMAT_R16G16_SNORM:
+                        case VK_FORMAT_R16G16_SFLOAT:
+                        case VK_FORMAT_R16G16B16A16_UNORM:
+                        case VK_FORMAT_R16G16B16A16_SNORM:
+                        case VK_FORMAT_R16G16B16A16_SFLOAT:
+                        case VK_FORMAT_R32_SFLOAT:
+                        case VK_FORMAT_R32G32_SFLOAT:
+                        case VK_FORMAT_R32G32B32_SFLOAT:
+                        case VK_FORMAT_R32G32B32A32_SFLOAT:
+                            return true;
+                        default:
+                            return false;
+                    }
+                };
+                bool resolved_native_attrs = false;
+                if (vs_uses_attr) {
+                    s_vs_attr_stats.total.fetch_add(1u, std::memory_order_relaxed);
+                    bool ok = !vs_has_non_imm_attr && (!vs_pos_attr_sites.empty() || !vs_vary_attr_sites.empty());
+                    if (!ok) {
+                        s_vs_attr_stats.non_imm.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    struct ResolvedAttr {
+                        bool present = false;
+                        uint64_t base_va = 0u;
+                        uint32_t size_bytes = 0u;
+                        uint32_t stride = 0u;
+                        VkFormat vk_fmt = VK_FORMAT_UNDEFINED;
+                        VkVertexInputRate rate = VK_VERTEX_INPUT_RATE_VERTEX;
+                    };
+                    ResolvedAttr locs[16] = {};
+                    auto resolve_stage_attrs = [&](uint64_t srt_va, const std::vector<VsAttrSite> &sites) -> bool {
+                        if (sites.empty()) return true;
+                        if (srt_va == 0u) {
+                            s_vs_attr_stats.srt_fail.fetch_add(1u, std::memory_order_relaxed);
+                            return false;
+                        }
+                        for (const auto &as : sites) {
+                            if (as.reg_fmt != 2u) {
+                                s_vs_attr_stats.reg_fmt.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            const uint8_t s0r = (as.s0 < 0x80u) ? static_cast<uint8_t>(as.s0 & 0x3Fu) : as.s0;
+                            const uint8_t s1r = (as.s1 < 0x80u) ? static_cast<uint8_t>(as.s1 & 0x3Fu) : as.s1;
+                            if (as.idx >= 16u) {
+                                s_vs_attr_stats.srt_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            uint32_t res_w[4] = {};
+                            const uint64_t rtd_va = (srt_va & ~0x3FULL) + static_cast<uint64_t>(as.tbl) * 16ULL;
+                            if (!vulkend_mem_read(mem, as_nr, rtd_va, res_w, 16u, VULKEND_ACCESS_READ).ok) {
+                                s_vs_attr_stats.srt_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            const uint64_t tbl_va = ((static_cast<uint64_t>(res_w[1] & 0xFFFFu) << 32) | res_w[0]);
+                            const uint64_t tbl_sz = (static_cast<uint64_t>(res_w[3]) << 32) | res_w[2];
+                            if (tbl_va == 0u || (static_cast<uint64_t>(as.idx) + 1ULL) * 32ULL > tbl_sz) {
+                                s_vs_attr_stats.srt_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            uint32_t aw[8] = {};
+                            if (!vulkend_mem_read(mem, as_nr, tbl_va + static_cast<uint64_t>(as.idx) * 32ULL,
+                                                  aw, 32u, VULKEND_ACCESS_READ).ok ||
+                                (aw[0] & 0xFu) != 5u) {
+                                s_vs_attr_stats.srt_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            const uint32_t fmt22 = (aw[0] >> 10) & 0x3FFFFFu;
+                            const uint32_t buf_tbl = aw[1] & 0x3Fu;
+                            const uint32_t freq = (aw[1] >> 6) & 3u;
+                            const uint32_t div_r = (aw[1] >> 24) & 0x1Fu;
+                            const uint32_t div_e = (aw[1] >> 29) & 1u;
+                            const int32_t offset = static_cast<int32_t>(aw[2]);
+                            const uint32_t buf_idx = aw[3];
+                            const uint32_t stride = aw[4];
+                            const uint32_t div_d = aw[5];
+                            if (freq > 1u || (freq == 1u && (div_r != 0u || div_e != 0u || div_d > 1u))) {
+                                s_vs_attr_stats.freq_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            /* Mali IDVS: r60/r62 = gl_VertexIndex, r61 = gl_InstanceIndex (bit 6 = discard).
+                             * Per-vertex attributes ignore s1 (instance_id); per-instance attributes ignore s0. */
+                            if (freq == 0u && s0r != 60u && s0r != 62u && s0r != 0xFFu) {
+                                s_vs_attr_stats.src_reg.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            if (freq == 1u && s1r != 61u && s1r != 0xFFu) {
+                                s_vs_attr_stats.src_reg.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            const uint32_t rgb_order = fmt22 & 0xFFu;
+                            if (rgb_order != 0u && rgb_order != 16u && rgb_order != 240u && rgb_order != 227u) {
+                                s_vs_attr_stats.order_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            const uint16_t mali_code = static_cast<uint16_t>((fmt22 >> 12) & 0xFFu);
+                            const bool is_srgb = ((fmt22 >> 20) & 1u) != 0;
+                            vulkend_format_info_t fi{};
+                            if (is_srgb ||
+                                vulkend_lookup_mali_format(mali_code, false, &fi) != VULKEND_FAULT_NONE ||
+                                !is_native_float_vfmt(fi.vk_format)) {
+                                s_vs_attr_stats.fmt_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            uint32_t bres_w[4] = {};
+                            const uint64_t brtd_va = (srt_va & ~0x3FULL) + static_cast<uint64_t>(buf_tbl) * 16ULL;
+                            if (!vulkend_mem_read(mem, as_nr, brtd_va, bres_w, 16u, VULKEND_ACCESS_READ).ok) {
+                                s_vs_attr_stats.srt_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            const uint64_t btbl_va = ((static_cast<uint64_t>(bres_w[1] & 0xFFFFu) << 32) | bres_w[0]);
+                            const uint64_t btbl_sz = (static_cast<uint64_t>(bres_w[3]) << 32) | bres_w[2];
+                            if (btbl_va == 0u || (static_cast<uint64_t>(buf_idx) + 1ULL) * 32ULL > btbl_sz) {
+                                s_vs_attr_stats.srt_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            uint32_t bw[8] = {};
+                            if (!vulkend_mem_read(mem, as_nr, btbl_va + static_cast<uint64_t>(buf_idx) * 32ULL,
+                                                  bw, 32u, VULKEND_ACCESS_READ).ok) {
+                                s_vs_attr_stats.srt_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            const uint32_t btype = bw[0] & 0xFu;
+                            const uint64_t buf_sz = static_cast<uint64_t>(bw[1]);
+                            const uint64_t buf_va = (static_cast<uint64_t>(bw[3]) << 32) | bw[2];
+                            if ((btype != 8u && btype != 9u) || buf_va == 0u || buf_sz == 0u) {
+                                s_vs_attr_stats.srt_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            const int64_t signed_va = static_cast<int64_t>(buf_va) + static_cast<int64_t>(offset);
+                            if (signed_va <= 0) {
+                                s_vs_attr_stats.srt_fail.fetch_add(1u, std::memory_order_relaxed);
+                                return false;
+                            }
+                            const uint64_t base_va = static_cast<uint64_t>(signed_va);
+                            const uint64_t rem_bytes = (offset >= 0 && buf_sz > static_cast<uint64_t>(offset))
+                                ? (buf_sz - static_cast<uint64_t>(offset))
+                                : buf_sz;
+                            const uint32_t eff_bytes = static_cast<uint32_t>(
+                                std::min<uint64_t>(rem_bytes ? rem_bytes : 4096ULL, 64ULL << 20));
+                            const VkVertexInputRate rate =
+                                (freq == 1u) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+                            ResolvedAttr &slot = locs[as.idx];
+                            if (slot.present) {
+                                if (slot.base_va != base_va || slot.stride != stride ||
+                                    slot.vk_fmt != fi.vk_format || slot.rate != rate) {
+                                    s_vs_attr_stats.conflict.fetch_add(1u, std::memory_order_relaxed);
+                                    return false;
+                                }
+                            } else {
+                                slot.present = true;
+                                slot.base_va = base_va;
+                                slot.size_bytes = eff_bytes;
+                                slot.stride = stride;
+                                slot.vk_fmt = fi.vk_format;
+                                slot.rate = rate;
+                            }
+                        }
+                        return true;
+                    };
+                    if (ok &&
+                        resolve_stage_attrs(d.pos_srt_va, vs_pos_attr_sites) &&
+                        resolve_stage_attrs(d.vary_srt_va ? d.vary_srt_va : d.pos_srt_va, vs_vary_attr_sites)) {
+                        out->multi_vbinds[i].clear();
+                        out->vattrs[i].clear();
+                        for (uint32_t loc = 0u; loc < 16u; ++loc) {
+                            if (!locs[loc].present) continue;
+                            const uint32_t bi = static_cast<uint32_t>(out->multi_vbinds[i].size());
+                            vulkend_vertex_binding_t vb{};
+                            vb.binding = bi;
+                            vb.guest_va = locs[loc].base_va;
+                            vb.size_bytes = locs[loc].size_bytes;
+                            vb.stride = locs[loc].stride;
+                            vb.input_rate = locs[loc].rate;
+                            out->multi_vbinds[i].push_back(vb);
+                            vulkend_vertex_attr_t va{};
+                            va.location = loc;
+                            va.binding = bi;
+                            va.format = locs[loc].vk_fmt;
+                            va.offset = 0u;
+                            out->vattrs[i].push_back(va);
+                        }
+                        if (!out->multi_vbinds[i].empty()) {
+                            p.vertex_bindings = out->multi_vbinds[i].data();
+                            p.vertex_binding_count = static_cast<uint32_t>(out->multi_vbinds[i].size());
+                            p.vertex_attrs = out->vattrs[i].data();
+                            p.vertex_attr_count = static_cast<uint32_t>(out->vattrs[i].size());
+                            resolved_native_attrs = true;
+                            s_vs_attr_stats.resolved.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                p.vs_use_bda_attr = vs_uses_attr && !resolved_native_attrs;
                 p.vs_code_va = d.pos_shader_va;
                 p.vs_vary_code_va = d.vary_shader_va;
             }
@@ -5208,6 +5565,7 @@ bool nterp_csf_gfx_prepare_vulkend_clear_only(struct vulkend_mem *mem,
     out->vs_vary_faus.clear();
     out->fs_faus.clear();
     out->vbinds.clear();
+    out->multi_vbinds.clear();
 
     const uint64_t base_va = fbd_va & ~0x3FULL;
     if (base_va == 0u) return false;

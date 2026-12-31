@@ -314,6 +314,10 @@ SpvTypeId SpvModule::type_int(uint32_t width, bool is_signed) {
     }
     const SpvTypeId id = emit_type_int(width, is_signed ? 1u : 0u);
     type_intern_.insert(key, 3u, id.raw());
+    if (width == 32u) {
+        if (is_signed) cached_t_i32_ = id;
+        else cached_t_u32_ = id;
+    }
     return id;
 }
 
@@ -326,6 +330,7 @@ SpvTypeId SpvModule::type_float(uint32_t width) {
     }
     const SpvTypeId id = emit_type_float(width);
     type_intern_.insert(key, 2u, id.raw());
+    if (width == 32u) cached_t_f32_ = id;
     return id;
 }
 
@@ -495,6 +500,7 @@ SpvId SpvModule::const_u32(uint32_t value) {
     const SpvId id = emit_constant(uty, value);
     const_intern_.insert(key, 3u, id.raw());
     const_u32_values_[id.raw()] = value;
+    const_32_bits_[id.raw()] = value;
     return id;
 }
 
@@ -515,6 +521,7 @@ SpvId SpvModule::const_i32(int32_t value) {
     }
     const SpvId id = emit_constant(ity, raw_bits);
     const_intern_.insert(key, 3u, id.raw());
+    const_32_bits_[id.raw()] = raw_bits;
     return id;
 }
 
@@ -540,6 +547,7 @@ SpvId SpvModule::const_f32_bits(uint32_t bits) {
     }
     const SpvId id = emit_constant(fty, bits);
     const_intern_.insert(key, 3u, id.raw());
+    const_32_bits_[id.raw()] = bits;
     return id;
 }
 
@@ -634,6 +642,78 @@ void SpvModule::debug_valhall_pc(uint32_t valhall_insn_index) {
     emit_line(file_id, last_pc_bytes_, 0u);
 }
 
+void SpvModule::on_insn_emitted(SpvSection sec, uint32_t start, spv::Op op) noexcept {
+    if (op == spv::Op::OpFunction || op == spv::Op::OpFunctionEnd) {
+        block_bitcast_cse_.clear();
+        return;
+    }
+    if (sec != SpvSection::Functions && sec != SpvSection::TypesConstsGlobals) return;
+    if (op == spv::Op::OpStore || op == spv::Op::OpBranch || op == spv::Op::OpBranchConditional ||
+        op == spv::Op::OpSwitch || op == spv::Op::OpReturn || op == spv::Op::OpReturnValue ||
+        op == spv::Op::OpSelectionMerge || op == spv::Op::OpLoopMerge || op == spv::Op::OpLabel ||
+        op == spv::Op::OpKill || op == spv::Op::OpDemoteToHelperInvocation ||
+        op == spv::Op::OpControlBarrier || op == spv::Op::OpMemoryBarrier ||
+        op == spv::Op::OpImageWrite || op == spv::Op::OpCopyMemory ||
+        op == spv::Op::OpLine || op == spv::Op::OpNoLine) {
+        return;
+    }
+    const auto &stream = sections_[static_cast<uint8_t>(sec)];
+    const uint32_t wc = stream.size() - start;
+    if (wc < 3u) return;
+    const uint32_t w1 = stream.data()[start + 1u];
+    const uint32_t w2 = stream.data()[start + 2u];
+    if (w1 < is_type_id_.size() && is_type_id_[w1] != 0u &&
+        w2 < next_id_ && (w2 >= is_type_id_.size() || is_type_id_[w2] == 0u)) {
+        if (w2 >= id_type_.size()) id_type_.resize(static_cast<size_t>(w2) + 256u, 0u);
+        id_type_[w2] = w1;
+    }
+}
+
+SpvId SpvModule::emit_bitcast(SpvTypeId result_type, SpvId operand) {
+    if (!operand.valid() || !result_type.valid()) {
+        return SpvBuilderMixin<SpvModule>::emit_bitcast(result_type, operand);
+    }
+
+    // 1. Identity bitcast elimination.
+    const SpvTypeId op_ty = get_id_type(operand);
+    if (op_ty.valid() && op_ty == result_type) {
+        return operand;
+    }
+
+    // 2. Round-trip and chained bitcast collapse (SSA-dominance-safe: src dominates operand).
+    if (auto it = bitcast_def_.find(operand.raw()); it != bitcast_def_.end()) {
+        const SpvId src = it->second.src_id;
+        const SpvTypeId src_ty = it->second.src_type;
+        if (src.valid() && src_ty.valid()) {
+            if (src_ty == result_type) {
+                return src;
+            }
+            operand = src;
+        }
+    }
+
+    // 3. 32-bit constant folding (u32 <-> i32 <-> f32).
+    if (auto cit = const_32_bits_.find(operand.raw()); cit != const_32_bits_.end()) {
+        const uint32_t bits = cit->second;
+        if (cached_t_u32_.valid() && result_type == cached_t_u32_) return const_u32(bits);
+        if (cached_t_i32_.valid() && result_type == cached_t_i32_) return const_i32(static_cast<int32_t>(bits));
+        if (cached_t_f32_.valid() && result_type == cached_t_f32_) return const_f32_bits(bits);
+    }
+
+    // 4. Per-basic-block bitcast CSE.
+    const uint64_t cse_key = (static_cast<uint64_t>(operand.raw()) << 32u) |
+                             static_cast<uint64_t>(result_type.raw());
+    if (auto cse_it = block_bitcast_cse_.find(cse_key); cse_it != block_bitcast_cse_.end()) {
+        return cse_it->second;
+    }
+
+    const SpvTypeId src_ty = get_id_type(operand);
+    const SpvId res = SpvBuilderMixin<SpvModule>::emit_bitcast(result_type, operand);
+    bitcast_def_[res.raw()] = BitcastDef{operand, src_ty};
+    block_bitcast_cse_[cse_key] = res;
+    return res;
+}
+
 bool SpvModule::finalize(std::vector<uint32_t> &out) const {
     out.clear();
     if (arena_.oom()) return false;
@@ -688,12 +768,86 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
         out.insert(out.end(), ext_stream.data(), ext_stream.data() + ext_stream.size());
     }
 
-    // Sections 3..10 in strict SPIR-V §2.4 order.
+    // Sections 3..9 in strict SPIR-V §2.4 order (everything before Functions).
     for (size_t s = static_cast<size_t>(SpvSection::ExtInstImports);
-         s < static_cast<size_t>(SpvSection::Count); ++s) {
+         s < static_cast<size_t>(SpvSection::Functions); ++s) {
         const auto &stream = sections_[s];
         if (!stream.empty()) {
             out.insert(out.end(), stream.data(), stream.data() + stream.size());
+        }
+    }
+
+    // Section 10 (Functions): strip dead OpBitcast instructions left unused after
+    // round-trip cancellation (e.g. f32 -> u32 -> f32 where the u32 intermediate has 0 uses).
+    const auto &fn_stream = sections_[static_cast<size_t>(SpvSection::Functions)];
+    if (!fn_stream.empty()) {
+        const uint32_t *fd = fn_stream.data();
+        const uint32_t fn_len = fn_stream.size();
+        std::vector<uint32_t> occ(next_id_, 0u);
+        auto count_section_ids = [&](SpvSection sec) {
+            const auto &st = sections_[static_cast<size_t>(sec)];
+            const uint32_t *d = st.data();
+            const uint32_t n = st.size();
+            for (uint32_t i = 0u; i < n;) {
+                const uint32_t wc = d[i] >> 16u;
+                if (wc == 0u || i + wc > n) break;
+                for (uint32_t k = 1u; k < wc; ++k) {
+                    const uint32_t w = d[i + k];
+                    if (w < next_id_) ++occ[w];
+                }
+                i += wc;
+            }
+        };
+        count_section_ids(SpvSection::EntryPoints);
+        count_section_ids(SpvSection::DebugNames);
+        count_section_ids(SpvSection::Annotations);
+
+        std::vector<uint32_t> bitcast_offsets;
+        for (uint32_t i = 0u; i < fn_len;) {
+            const uint32_t wc = fd[i] >> 16u;
+            const uint32_t op = fd[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > fn_len) break;
+            if (op == static_cast<uint32_t>(spv::Op::OpBitcast) && wc == 4u) {
+                bitcast_offsets.push_back(i);
+            }
+            for (uint32_t k = 1u; k < wc; ++k) {
+                const uint32_t w = fd[i + k];
+                if (w < next_id_) ++occ[w];
+            }
+            i += wc;
+        }
+
+        // Fixed-point dead OpBitcast marking (reverse pass handles chains in 1-2 sweeps).
+        std::vector<uint8_t> dead_id(next_id_, 0u);
+        bool changed = true;
+        for (int pass = 0; pass < 4 && changed; ++pass) {
+            changed = false;
+            for (auto rit = bitcast_offsets.rbegin(); rit != bitcast_offsets.rend(); ++rit) {
+                const uint32_t off = *rit;
+                const uint32_t res_id = fd[off + 2u];
+                const uint32_t op_id = fd[off + 3u];
+                if (res_id < next_id_ && dead_id[res_id] == 0u && occ[res_id] == 1u) {
+                    dead_id[res_id] = 1u;
+                    occ[res_id] = 0u;
+                    if (op_id < next_id_ && occ[op_id] > 0u) --occ[op_id];
+                    changed = true;
+                }
+            }
+        }
+
+        for (uint32_t i = 0u; i < fn_len;) {
+            const uint32_t wc = fd[i] >> 16u;
+            const uint32_t op = fd[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > fn_len) break;
+            if (op == static_cast<uint32_t>(spv::Op::OpBitcast) && wc == 4u) {
+                const uint32_t res_id = fd[i + 2u];
+                if (res_id < next_id_ && dead_id[res_id] != 0u) {
+                    i += wc;
+                    continue;
+                }
+            }
+            out.insert(out.end(), fd + i, fd + i + wc);
+            i += wc;
         }
     }
 

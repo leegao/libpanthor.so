@@ -131,9 +131,15 @@ public:
 
     // CRTP hooks required by SpvBuilderMixin
     SpvId alloc_id() noexcept { return SpvId{next_id_++}; }
-    SpvTypeId alloc_type_id() noexcept { return SpvTypeId{next_id_++}; }
+    SpvTypeId alloc_type_id() noexcept {
+        const uint32_t id = next_id_++;
+        if (id >= is_type_id_.size()) is_type_id_.resize(static_cast<size_t>(id) + 64u, 0u);
+        is_type_id_[id] = 1u;
+        return SpvTypeId{id};
+    }
     SpvLabelId alloc_label_id() noexcept { return SpvLabelId{next_id_++}; }
     void emit_label_id(SpvLabelId id) noexcept {
+        block_bitcast_cse_.clear();
         const uint32_t s = begin_insn(SpvSection::Functions);
         push_word(SpvSection::Functions, id.raw());
         end_insn(SpvSection::Functions, s, spv::Op::OpLabel);
@@ -149,8 +155,16 @@ public:
         return sections_[static_cast<uint8_t>(sec)].begin_insn();
     }
     void end_insn(SpvSection sec, uint32_t start, spv::Op op) noexcept {
-        sections_[static_cast<uint8_t>(sec)].end_insn(start, op);
+        auto &stream = sections_[static_cast<uint8_t>(sec)];
+        stream.end_insn(start, op);
+        on_insn_emitted(sec, start, op);
     }
+
+    /**
+     * Bitcast emitter with identity elimination, 32-bit constant folding,
+     * SSA-dominance-preserving round-trip/chain cancellation, and per-block CSE.
+     */
+    SpvId emit_bitcast(SpvTypeId result_type, SpvId operand);
 
     /** Registers a capability and its transitive grammar closure (capabilities + extension). */
     void require_capability(spv::Capability cap);
@@ -231,6 +245,15 @@ public:
 
 private:
     SpvId ensure_debug_file_id();
+    void on_insn_emitted(SpvSection sec, uint32_t start, spv::Op op) noexcept;
+    SpvTypeId get_id_type(SpvId id) const noexcept {
+        return (id.valid() && id.raw() < id_type_.size()) ? SpvTypeId{id_type_[id.raw()]} : SpvTypeId{0u};
+    }
+
+    struct BitcastDef {
+        SpvId src_id{0u};
+        SpvTypeId src_type{0u};
+    };
 
     SpvArena arena_;
     uint32_t spirv_version_ = spv::kVersion1_6;
@@ -241,6 +264,14 @@ private:
     SpvInternTable type_intern_;
     SpvInternTable const_intern_;
     std::unordered_map<uint32_t, uint32_t> const_u32_values_;
+    std::unordered_map<uint32_t, uint32_t> const_32_bits_;
+    std::vector<uint8_t> is_type_id_;
+    std::vector<uint32_t> id_type_;
+    std::unordered_map<uint32_t, BitcastDef> bitcast_def_;
+    std::unordered_map<uint64_t, SpvId> block_bitcast_cse_;
+    SpvTypeId cached_t_u32_{0u};
+    SpvTypeId cached_t_i32_{0u};
+    SpvTypeId cached_t_f32_{0u};
 
     std::vector<spv::Capability> capabilities_;
     std::vector<std::string> extensions_;

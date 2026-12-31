@@ -583,6 +583,95 @@ static void test_effective_shader_rt_swizzle() {
     std::printf("  [OK] v194 effective_shader_rt_swizzle narrow-format & alpha-blend normalization verified\n");
 }
 
+
+static size_t afbc_measure_payload_end(const vulkend_afbc_desc_t &cfg,
+                                       const uint8_t *enc,
+                                       size_t hdr_b,
+                                       size_t body_off) {
+    const uint32_t sb_x = (cfg.width + 15u) / 16u;
+    const uint32_t sb_y = (cfg.height + 15u) / 16u;
+    const uint32_t num_sbs = sb_x * sb_y;
+    const size_t raw_sub = 16u * static_cast<size_t>(cfg.bpp);
+    size_t max_end = body_off;
+    for (uint32_t i = 0u; i < num_sbs; ++i) {
+        const uint8_t *h = enc + static_cast<size_t>(i) * 16u;
+        if (static_cast<size_t>(i) * 16u + 16u > hdr_b) break;
+        uint32_t off = 0u;
+        std::memcpy(&off, h, 4u);
+        uint32_t sum = 0u;
+        for (uint32_t sub = 0u; sub < 16u; ++sub) {
+            const uint32_t bit = 32u + sub * 6u;
+            const uint32_t bi = bit / 8u;
+            const uint32_t sh = bit % 8u;
+            const uint32_t w = static_cast<uint32_t>(h[bi]) |
+                               (static_cast<uint32_t>(h[bi + 1u]) << 8u);
+            const uint32_t sz = (w >> sh) & 0x3Fu;
+            sum += (sz == 1u) ? static_cast<uint32_t>(raw_sub) : sz;
+        }
+        if (sum > 0u && static_cast<size_t>(off) + sum > max_end) {
+            max_end = static_cast<size_t>(off) + sum;
+        }
+    }
+    return max_end;
+}
+
+static void test_v207_afbc_encode_bounded() {
+    for (int tiled = 0; tiled <= 1; ++tiled) {
+        vulkend_afbc_desc_t cfg{};
+        cfg.width = 128;
+        cfg.height = 128;
+        cfg.bpp = 4;
+        cfg.sb_size = VULKEND_AFBC_SB_16X16;
+        cfg.ytr = true;
+        cfg.split_block = false;
+        cfg.tiled_headers = (tiled != 0);
+
+        size_t hdr_b = 0, body_off = 0, total_b = 0;
+        CHECK(vulkend_afbc_calc_layout(&cfg, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE);
+
+        std::vector<uint8_t> src(128u * 128u * 4u, 0);
+        for (uint32_t y = 0; y < 128u; ++y) {
+            for (uint32_t x = 0; x < 128u; ++x) {
+                size_t off = (static_cast<size_t>(y) * 128u + x) * 4u;
+                if (x < 32u && y < 32u) {
+                    src[off + 0] = 42u;
+                    src[off + 1] = 128u;
+                    src[off + 2] = 210u;
+                    src[off + 3] = 255u;
+                } else {
+                    src[off + 0] = static_cast<uint8_t>((x * 2u + (y & 3u)) & 0xFFu);
+                    src[off + 1] = static_cast<uint8_t>((y * 2u + (x & 3u)) & 0xFFu);
+                    src[off + 2] = static_cast<uint8_t>(((x + y) & 0xFEu));
+                    src[off + 3] = 255u;
+                }
+            }
+        }
+
+        // Case A: PanVK-style tight cap (body_off + 90% of raw payload).
+        const size_t raw_payload = 128u * 128u * 4u;
+        const size_t safe_cap = body_off + (raw_payload * 9u) / 10u;
+        std::vector<uint8_t> enc(total_b, 0);
+        CHECK(vulkend_afbc_encode_bounded(&cfg, src.data(), 128u * 4u,
+                                          enc.data(), enc.size(), safe_cap) == VULKEND_FAULT_NONE);
+        const size_t actual_bytes = afbc_measure_payload_end(cfg, enc.data(), hdr_b, body_off);
+        CHECK(actual_bytes > 0u && actual_bytes <= safe_cap);
+
+        std::vector<uint8_t> dec(src.size(), 0);
+        CHECK(vulkend_afbc_decode(&cfg, enc.data(), enc.size(), dec.data(), 128u * 4u) == VULKEND_FAULT_NONE);
+        CHECK(dec == src);
+
+        // Case B: Generous cap (total_b) — fast raw path after solid SBs, still bit-exact.
+        std::fill(enc.begin(), enc.end(), 0);
+        CHECK(vulkend_afbc_encode_bounded(&cfg, src.data(), 128u * 4u,
+                                          enc.data(), enc.size(), total_b) == VULKEND_FAULT_NONE);
+        const size_t actual_bytes_b = afbc_measure_payload_end(cfg, enc.data(), hdr_b, body_off);
+        CHECK(actual_bytes_b > 0u && actual_bytes_b <= total_b);
+        std::fill(dec.begin(), dec.end(), 0);
+        CHECK(vulkend_afbc_decode(&cfg, enc.data(), enc.size(), dec.data(), 128u * 4u) == VULKEND_FAULT_NONE);
+        CHECK(dec == src);
+    }
+    std::printf("  [OK] v207 vulkend_afbc_encode_bounded cap adherence & bit-exact decode verified\n");
+}
 int main() {
     test_mali_format_table();
     test_effective_shader_rt_swizzle();
@@ -590,6 +679,7 @@ int main() {
     test_interleaved_64k_all_bpps();
     test_afbc_and_afrc();
     test_afbc_bpp8_solid_and_zero_hdr();
+    test_v207_afbc_encode_bounded();
     test_etc2_and_ycbcr_decoders();
     test_lavapipe_image_roundtrip();
     test_ddk_vkcube_rt_capture();

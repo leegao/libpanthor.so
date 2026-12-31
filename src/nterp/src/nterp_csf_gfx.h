@@ -62,6 +62,7 @@ struct PreparedVulkendGfxPass {
     std::vector<std::array<uint32_t, 256>> fs_faus;
     std::vector<std::vector<float>> host_vbs;
     std::vector<vulkend_vertex_binding_t> vbinds;
+    std::vector<std::vector<vulkend_vertex_binding_t>> multi_vbinds;
     std::vector<std::vector<vulkend_vertex_attr_t>> vattrs;
     std::vector<std::vector<vulkend_texture_desc_t>> tex_descs;
     std::vector<std::vector<vulkend_sampler_desc_t>> samp_descs;

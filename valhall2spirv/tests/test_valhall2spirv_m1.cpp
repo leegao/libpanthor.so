@@ -338,6 +338,103 @@ void test_abi_v2_and_telemetry() {
     std::printf("[PASS] ABI v2 descriptor_layout, status codes, and unsupported-op histogram\n");
 }
 
+
+void test_v207_bitcast_folding_and_dce() {
+    v2s::SpvModule mod(v2s::spv::kVersion1_6);
+    mod.require_capability(v2s::spv::Capability::Shader);
+    mod.emit_memory_model(v2s::spv::AddressingModel::Logical, v2s::spv::MemoryModel::GLSL450);
+
+    const v2s::SpvTypeId t_void = mod.type_void();
+    const v2s::SpvTypeId t_u32 = mod.type_int(32u, false);
+    const v2s::SpvTypeId t_i32 = mod.type_int(32u, true);
+    const v2s::SpvTypeId t_f32 = mod.type_float(32u);
+    const v2s::SpvTypeId t_fn = mod.type_function(t_void);
+
+    const v2s::SpvTypeId t_arr = mod.type_runtime_array(t_u32);
+    mod.decorate_u32(t_arr.as_id(), v2s::spv::Decoration::ArrayStride, 4u);
+    const v2s::SpvTypeId members[1] = {t_arr};
+    const v2s::SpvTypeId t_blk = mod.type_struct(members, 1u);
+    mod.decorate(t_blk.as_id(), v2s::spv::Decoration::Block);
+    mod.member_decorate_u32(t_blk, 0u, v2s::spv::Decoration::Offset, 0u);
+    const v2s::SpvTypeId t_ptr_blk = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_blk);
+    const v2s::SpvTypeId t_ptr_u32 = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_u32);
+    const v2s::SpvId ssbo = mod.emit_global_variable(t_ptr_blk, v2s::spv::StorageClass::StorageBuffer);
+    mod.decorate_u32(ssbo, v2s::spv::Decoration::DescriptorSet, 0u);
+    mod.decorate_u32(ssbo, v2s::spv::Decoration::Binding, 0u);
+
+    const v2s::SpvId fn = mod.emit_function(t_void, v2s::spv::FunctionControlMask::None, t_fn.as_id());
+    const v2s::SpvId iface[1] = {ssbo};
+    mod.emit_entry_point(v2s::spv::ExecutionModel::GLCompute, fn, "main", iface);
+    const uint32_t ls[3] = {1u, 1u, 1u};
+    mod.emit_execution_mode(fn, v2s::spv::ExecutionMode::LocalSize, ls);
+
+    const v2s::SpvLabelId lbl0 = mod.alloc_label_id();
+    const v2s::SpvLabelId lbl1 = mod.alloc_label_id();
+    mod.emit_label_id(lbl0);
+
+    // 1. Constant bitcast folding (u32 -> f32 -> i32 -> u32): emits 0 OpBitcast.
+    const v2s::SpvId c_u_one = mod.const_u32(0x3F800000u);
+    const v2s::SpvId c_f_one = mod.emit_bitcast(t_f32, c_u_one);
+    CHECK(c_f_one == mod.const_f32(1.0f));
+    const v2s::SpvId c_i_one = mod.emit_bitcast(t_i32, c_f_one);
+    CHECK(c_i_one == mod.const_i32(0x3F800000));
+    const v2s::SpvId c_u_back = mod.emit_bitcast(t_u32, c_i_one);
+    CHECK(c_u_back == c_u_one);
+
+    // Load a dynamic u32 from SSBO[0].
+    const v2s::SpvId c0 = mod.const_u32(0u);
+    const v2s::SpvId c1 = mod.const_u32(1u);
+    const v2s::SpvId idx0[2] = {c0, c0};
+    const v2s::SpvId ptr0 = mod.emit_access_chain(t_ptr_u32, ssbo, idx0);
+    const v2s::SpvId dyn_u = mod.emit_load(t_u32, ptr0);
+
+    // 2. Identity bitcast: emits 0 OpBitcast.
+    CHECK(mod.emit_bitcast(t_u32, dyn_u) == dyn_u);
+
+    // 3. Round-trip cancellation + dead producer DCE: f_dead is unused after u_rt cancels back to dyn_u.
+    const v2s::SpvId f_dead = mod.emit_bitcast(t_f32, dyn_u);
+    const v2s::SpvId u_rt = mod.emit_bitcast(t_u32, f_dead);
+    CHECK(u_rt == dyn_u);
+
+    // 4. Same-block CSE: two live bitcasts of dyn_u -> i32 share one SSA ID.
+    const v2s::SpvId i_a = mod.emit_bitcast(t_i32, dyn_u);
+    const v2s::SpvId i_b = mod.emit_bitcast(t_i32, dyn_u);
+    CHECK(i_a == i_b);
+    const v2s::SpvId i_sum = mod.emit_i_add(t_i32, i_a, i_b);
+
+    mod.emit_branch(lbl1.as_id());
+    mod.emit_label_id(lbl1);
+
+    // 5. Cross-block CSE resets on new label so non-dominating sibling blocks stay valid.
+    const v2s::SpvId i_after = mod.emit_bitcast(t_i32, dyn_u);
+    CHECK(i_after != i_a);
+    const v2s::SpvId i_tot = mod.emit_i_add(t_i32, i_sum, i_after);
+    const v2s::SpvId u_out = mod.emit_bitcast(t_u32, i_tot);
+
+    const v2s::SpvId idx1[2] = {c0, c1};
+    const v2s::SpvId ptr1 = mod.emit_access_chain(t_ptr_u32, ssbo, idx1);
+    mod.emit_store(ptr1, u_out);
+    mod.emit_return();
+    mod.emit_function_end();
+
+    std::vector<uint32_t> words;
+    CHECK(mod.finalize(words));
+
+    // Only 3 live OpBitcast ops should survive: i_a, i_after, u_out (f_dead stripped by DCE,
+    // constants folded, identity and i_b eliminated).
+    int bitcast_count = 0;
+    for (size_t off = 5u; off < words.size();) {
+        const uint32_t wc = words[off] >> 16u;
+        const uint32_t op = words[off] & 0xFFFFu;
+        if (op == static_cast<uint32_t>(v2s::spv::Op::OpBitcast)) bitcast_count++;
+        off += wc;
+    }
+    CHECK(bitcast_count == 3);
+
+    assert_spirv_valid(words, "v207_bitcast_folding_and_dce");
+    std::printf("[PASS] v207 SpvModule OpBitcast folding, round-trip cancellation, CSE, and DCE (%d live)\n",
+                bitcast_count);
+}
 }  // namespace
 
 int main() {
@@ -347,6 +444,7 @@ int main() {
     test_out_of_process_validator_catches_bad_spirv();
     test_arena_oom_guard();
     test_abi_v2_and_telemetry();
+    test_v207_bitcast_folding_and_dce();
     std::printf("[PASS] ALL Milestone 1 valhall2spirv tests passed!\n");
     return 0;
 }

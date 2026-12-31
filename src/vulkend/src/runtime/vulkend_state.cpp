@@ -736,7 +736,16 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
         if (encoded.size() < total) {
             encoded.resize(total);
         }
-        fk = vulkend_afbc_encode(&d, linear_src, tight_stride, encoded.data(), total);
+        const size_t dst_body_pre = (linear_stride >= hdr && linear_stride != 0u) ? static_cast<size_t>(linear_stride) : body;
+        size_t encode_cap = total;
+        if (d.tiled_headers && dst_body_pre == body) {
+            const uint32_t sb_cols = (d.width + 15u) / 16u;
+            const uint32_t sb_rows = (d.height + 15u) / 16u;
+            const size_t unpadded_hdr = static_cast<size_t>(sb_cols) * sb_rows * 16u;
+            const size_t unpadded_body = (unpadded_hdr + 4095u) & ~size_t{4095u};
+            encode_cap = unpadded_body + (total - body);
+        }
+        fk = vulkend_afbc_encode_bounded(&d, linear_src, tight_stride, encoded.data(), total, encode_cap);
         if (fk != VULKEND_FAULT_NONE) {
             vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
                                       VULKEND_FAULT_ACCESS_WRITE, as_nr, 0, guest_va, 0, 0,
@@ -7509,7 +7518,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 (buf_addr * 0x9E3779B97F4A7C15ULL) ^
                 (buf_size * 0xBF58476D1CE4E5B9ULL) ^
                 (static_cast<uint64_t>(pass->as_nr) * 0x94D049BB133111EBULL);
-            const bool try_buf_cache = can_batch_gfx && buf_size <= 65536ULL;
+            const bool try_buf_cache = can_batch_gfx && buf_size <= 262144ULL;
             if (try_buf_cache) {
                 if (direct_pka_scratch_.size() < static_cast<size_t>(buf_size)) {
                     direct_pka_scratch_.resize(static_cast<size_t>(buf_size));
@@ -7598,8 +7607,18 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     VkDescriptorPool active_dp = can_batch_gfx ? frame_slots_[active_slot_].desc_pool : desc_pool_;
     const bool use_push_set0 = has_push_desc_ && vk_.cmd_push_desc_set != nullptr;
     bool direct_set1_cache_hit = false;
+    uint32_t s1_dyn_offsets[kDirectSet1Bindings] = {};
     FrameSlot::DirectSet1Key direct_set1_key{};
-    if (!use_direct_set1 && persistent_set1_ != VK_NULL_HANDLE) {
+    if (use_gfx_set1_dynamic_ && persistent_set1_ != VK_NULL_HANDLE) {
+        sets[1] = persistent_set1_;
+        direct_set1_cache_hit = true;
+        if (use_direct_set1) {
+            for (uint32_t i = 0u; i < kDirectSet1Bindings; ++i) {
+                s1_dyn_offsets[i] = static_cast<uint32_t>(s1_direct_bufs[i].offset);
+            }
+            prof_totals_.direct_set1_cache_hits++;
+        }
+    } else if (!use_direct_set1 && persistent_set1_ != VK_NULL_HANDLE) {
         sets[1] = persistent_set1_;
     } else if (use_direct_set1 && can_batch_gfx) {
         for (uint32_t i = 0u; i < kDirectSet1Bindings; ++i) {
@@ -8336,26 +8355,42 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 cs.push_set0_valid = true;
             }
         }
-        if (track_cmd_state && cs.valid &&
+        const uint32_t dyn_cnt = use_gfx_set1_dynamic_ ? kDirectSet1Bindings : 0u;
+        const uint32_t *dyn_ptr = use_gfx_set1_dynamic_ ? s1_dyn_offsets : nullptr;
+        const bool dyn_match =
+            !use_gfx_set1_dynamic_ ||
+            (cs.set1_dyn_valid &&
+             std::memcmp(cs.set1_dyn_offsets, s1_dyn_offsets, sizeof(s1_dyn_offsets)) == 0);
+        if (track_cmd_state && cs.valid && dyn_match &&
             cs.desc_sets[1] == sets[1] && cs.desc_sets[2] == sets[2] && cs.desc_sets[3] == sets[3]) {
             prof_totals_.cmd_state_skips++;
         } else {
             vk_.cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_layout_,
-                                   1, 3, &sets[1], 0, nullptr);
+                                   1, 3, &sets[1], dyn_cnt, dyn_ptr);
             if (track_cmd_state) {
                 cs.desc_sets[1] = sets[1];
                 cs.desc_sets[2] = sets[2];
                 cs.desc_sets[3] = sets[3];
+                if (use_gfx_set1_dynamic_) {
+                    std::memcpy(cs.set1_dyn_offsets, s1_dyn_offsets, sizeof(s1_dyn_offsets));
+                    cs.set1_dyn_valid = true;
+                }
             }
         }
         if (stats) stats->push_desc_hits++;
         prof_totals_.push_desc_hits++;
     } else {
+        const uint32_t dyn_cnt = use_gfx_set1_dynamic_ ? kDirectSet1Bindings : 0u;
+        const uint32_t *dyn_ptr = use_gfx_set1_dynamic_ ? s1_dyn_offsets : nullptr;
         vk_.cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_layout_,
-                               0, 4, sets, 0, nullptr);
+                               0, 4, sets, dyn_cnt, dyn_ptr);
         if (track_cmd_state) {
             for (int si = 0; si < 4; ++si) cs.desc_sets[si] = sets[si];
             cs.push_set0_valid = false;
+            if (use_gfx_set1_dynamic_) {
+                std::memcpy(cs.set1_dyn_offsets, s1_dyn_offsets, sizeof(s1_dyn_offsets));
+                cs.set1_dyn_valid = true;
+            }
         }
     }
     if (vk_.cmd_set_blend_constants) {

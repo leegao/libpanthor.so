@@ -467,8 +467,23 @@ jobs:
           #include <stdlib.h>
           #include <stdint.h>
           #include <string.h>
+          #include <signal.h>
+          #include <execinfo.h>
+          #include <unistd.h>
           #include <time.h>
           #include <vulkan/vulkan.h>
+
+          static void segv_handler(int sig, siginfo_t *si, void *uctx) {
+              (void)uctx;
+              char buf[128];
+              int n = snprintf(buf, sizeof(buf), "[bench_lvp_ci] SIGNAL=%d si_addr=%p\n",
+                               sig, si ? si->si_addr : NULL);
+              if (n > 0) (void)write(2, buf, (size_t)n);
+              void *frames[24];
+              int nf = backtrace(frames, 24);
+              backtrace_symbols_fd(frames, nf, 2);
+              _exit(128 + sig);
+          }
 
           static double now_s(void) {
               struct timespec ts;
@@ -499,6 +514,12 @@ jobs:
               return UINT32_MAX;
           }
           int main(int argc, char **argv) {
+              struct sigaction sa;
+              memset(&sa, 0, sizeof(sa));
+              sa.sa_sigaction = segv_handler;
+              sa.sa_flags = SA_SIGINFO;
+              sigaction(SIGSEGV, &sa, NULL);
+              sigaction(SIGABRT, &sa, NULL);
               int is_compute = 0;
               const char *vs_path = NULL, *fs_path = NULL, *cs_path = NULL;
               if (argc == 3 && strcmp(argv[1], "--compute") == 0) {
@@ -553,7 +574,8 @@ jobs:
               VkBuffer ssbo = VK_NULL_HANDLE;
               VkBufferCreateInfo bci = {
                   .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = buf_bytes,
-                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                  .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
               };
               if (vkCreateBuffer(dev, &bci, NULL, &ssbo) != VK_SUCCESS) return 4;
               VkMemoryRequirements breq;
@@ -561,8 +583,13 @@ jobs:
               uint32_t b_mem_type = find_mem_type(&mp, breq.memoryTypeBits,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
               if (b_mem_type == UINT32_MAX) return 4;
+              VkMemoryAllocateFlagsInfo bmafi = {
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                  .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+              };
               VkMemoryAllocateInfo bmai = {
-                  .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = breq.size,
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &bmafi,
+                  .allocationSize = breq.size,
                   .memoryTypeIndex = b_mem_type,
               };
               VkDeviceMemory ssbo_mem = VK_NULL_HANDLE;

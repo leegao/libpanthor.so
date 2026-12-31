@@ -1075,6 +1075,8 @@ struct AsyncBatchState {
         bool valid = false;
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkDescriptorSet desc_sets[4] = {};
+        bool set1_dyn_valid = false;
+        uint32_t set1_dyn_offsets[16] = {};
         bool push_set0_valid = false;
         VkDescriptorBufferInfo push_set0_bufs[5] = {};
         bool blend_const_valid = false;
@@ -1562,6 +1564,7 @@ private:
     VkDescriptorSetLayout set3_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout compute_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout gfx_set0_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout gfx_set1_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout gfx_set2_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout gfx_set3_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout graphics_layout_ = VK_NULL_HANDLE;
@@ -1619,6 +1622,9 @@ private:
     VkDeviceSize min_imported_host_align_ = 4096u;
     uint32_t max_storage_buffer_range_ = 128u * 1024u * 1024u;
     VkDeviceSize min_ssbo_offset_align_ = 64u;
+    uint32_t max_desc_set_ssbo_dynamic_ = 0u;
+    bool use_gfx_set1_dynamic_ = false;
+    VkDeviceSize direct_set1_dyn_range_ = 0u;
     uint32_t phys_vendor_id_ = 0;
     uint32_t phys_device_id_ = 0;
     bool is_cpu_host_device_ = false;
@@ -1965,6 +1971,7 @@ private:
     bool check_vk_device_lost(const char *op, VkResult vr);
     bool persistent_desc_reset_pending_ = false;
     void reset_persistent_desc_caches_locked();
+    void populate_persistent_gfx_set1_locked();
     static void install_dump_passes_signal(int sig, uint32_t count);
     VkDescriptorSet acquire_persistent_gfx_set2_locked(const VkImageView views[VULKEND_MAX_GFX_TEXTURES],
                                                        const VkSampler samplers[VULKEND_MAX_GFX_SAMPLERS],

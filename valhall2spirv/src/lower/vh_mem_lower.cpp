@@ -729,7 +729,7 @@ void VhMemLower::emit_bda_translate_helper() {
      * so RADV ACO hoists wavefront-uniform BDA addresses into SGPRs, but switch to DontInline on
      * large BDA-dense shaders (e.g. >256 insns or >32 BDA ops like going_under 0x2662a90fb7e0302e
      * with 326 calls) to prevent Lavapipe LLVM MCJIT IR explosion and 240s+ compile timeouts. */
-    const bool large_bda_shader = (scan_.insn_count > 256u || scan_.bda_op_count > 8u || allow_bda_attr_);
+    const bool large_bda_shader = (scan_.insn_count > 256u || scan_.bda_op_count > 8u || (!is_compute_stage_ && allow_bda_attr_));
     const spv::FunctionControlMask xlate_fc =
         (use_bda_tlb && !large_bda_shader) ? spv::FunctionControlMask::Inline
                                            : spv::FunctionControlMask::DontInline;

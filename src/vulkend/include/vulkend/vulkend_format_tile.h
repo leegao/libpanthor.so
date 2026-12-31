@@ -222,6 +222,19 @@ vulkend_fault_kind_t vulkend_afbc_encode_ex(const vulkend_afbc_desc_t *desc,
                                             bool allow_fast);
 
 /**
+ * Budget-aware AFBC encoder: delta-compresses subblocks only until the output fits
+ * within max_total_bytes (saving the required delta vs worst-case uncompressed size),
+ * then emits fast uncompressed (sz_code=1) subblocks for the remainder of the surface.
+ * Respects VULKEND_AFBC_FAST_ENCODE=0 to force full delta compression.
+ */
+vulkend_fault_kind_t vulkend_afbc_encode_bounded(const vulkend_afbc_desc_t *desc,
+                                                 const uint8_t *linear_src,
+                                                 uint32_t linear_row_stride,
+                                                 uint8_t *afbc_dst,
+                                                 size_t afbc_dst_size,
+                                                 size_t max_total_bytes);
+
+/**
  * Decodes an AFBC v1.0-v1.3 buffer (solid-color, uncompressed, and delta-compressed subblocks,
  * with optional YTR and 8x8 tiled headers) into a linear buffer.
  * Returns VULKEND_FAULT_DATA_INVALID on corrupt/out-of-bounds superblock headers or payloads.
