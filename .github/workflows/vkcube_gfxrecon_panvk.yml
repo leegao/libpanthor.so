@@ -735,6 +735,7 @@ jobs:
           echo "BCn layer manifest verified at $BCN_LAYER_DIR/libbcn_layer.json"
 
           if [ "$DRIVER" = "panvk" ]; then
+            GALLIVM_PERF="${GALLIVM_PERF:-no_aos_sampling}" \
             LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             VK_LOADER_LAYERS_DISABLE='~implicit~' \
             VK_LOADER_LAYERS_ENABLE='VK_LAYER_BCN_BCnLayer' \
@@ -758,6 +759,7 @@ jobs:
           else
             DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
             SPV_LEGALIZE_DIR="$PWD/build/tools/spv_legalize_layer"
+            GALLIVM_PERF="${GALLIVM_PERF:-no_aos_sampling}" \
             LD_LIBRARY_PATH="$DDK_DIR:$PWD/build/mali_kbase_ko:$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             VK_LOADER_LAYERS_DISABLE='~implicit~' \
             VK_LOADER_LAYERS_ENABLE='VK_LAYER_BCN_BCnLayer' \

@@ -639,6 +639,8 @@ def run_driver_replay(
     env["VK_LOADER_LAYERS_ENABLE"] = "VK_LAYER_BCN_BCnLayer"
     env["ENABLE_BCN_COMPUTE"] = "1"
     env["VULKEND_HOST_ICD"] = str(lvp_host_icd)
+    if "lvp" in lvp_host_icd.name.lower() or "lavapipe" in lvp_host_icd.name.lower():
+        env.setdefault("GALLIVM_PERF", "no_aos_sampling")
 
     if driver == "panvk":
         env["LD_LIBRARY_PATH"] = f"{gfxrecon_dir / 'lib'}:{ld_prev}" if ld_prev else str(gfxrecon_dir / "lib")
