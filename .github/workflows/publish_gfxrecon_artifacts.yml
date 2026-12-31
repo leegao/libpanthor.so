@@ -39,12 +39,12 @@ on:
         default: true
         type: boolean
       include_going_under_profile:
-        description: Include latest going_under_lvp_profile.yml artifacts, summary (.md), and logs
+        description: Include all matching going_under_lvp_profile.yml artifacts, summary (.md), and logs
         required: false
         default: true
         type: boolean
       include_spirv_bloat:
-        description: Include latest spirv_bloat_profiler.yml artifacts, summary (.md), and logs
+        description: Include all matching spirv_bloat_profiler.yml artifacts, summary (.md), and logs
         required: false
         default: true
         type: boolean
@@ -362,7 +362,7 @@ jobs:
           PY
           done <"$RUNS_META_FILE"
 
-          # Collect latest runs from companion profiler workflows (going_under_lvp_profile.yml, spirv_bloat_profiler.yml).
+          # Collect all matching runs from companion profiler workflows (going_under_lvp_profile.yml, spirv_bloat_profiler.yml).
           COMPANION_JSONL="${TMP_DIR}/companion_runs.jsonl"
           : >"$COMPANION_JSONL"
 
@@ -370,128 +370,132 @@ jobs:
             local wf_file="$1"
             local wf_slug="$2"
             local match_scope=""
-            local run_json=""
+            local runs_file="${TMP_DIR}/comp_match_${wf_slug}.jsonl"
+            : >"$runs_file"
 
-            log "Resolving latest run for companion workflow '${wf_file}'..."
+            log "Resolving all matching runs for companion workflow '${wf_file}'..."
             if [[ -n "$COMMIT_SHA" ]]; then
-              run_json="$(
-                gh api "repos/${REPO}/actions/workflows/${wf_file}/runs?head_sha=${COMMIT_SHA}&per_page=20" \
-                  --jq '.workflow_runs | sort_by(.created_at) | last // empty' 2>/dev/null || true
-              )"
-              if [[ -n "$run_json" && "$run_json" != "null" ]]; then
+              (
+                gh api --paginate "repos/${REPO}/actions/workflows/${wf_file}/runs?head_sha=${COMMIT_SHA}&per_page=100" \
+                  --jq '.workflow_runs[]' 2>/dev/null || true
+              ) | jq -sc 'sort_by(.created_at) | .[]' >"$runs_file" 2>/dev/null || : >"$runs_file"
+              if [[ -s "$runs_file" ]]; then
                 match_scope="head_sha:${COMMIT_SHA}"
-              else
-                run_json=""
               fi
             fi
 
-            if [[ -z "$run_json" && -n "$RESOLVED_BRANCH" ]]; then
+            if [[ ! -s "$runs_file" && -n "$RESOLVED_BRANCH" ]]; then
               local enc_branch
               enc_branch="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$RESOLVED_BRANCH")"
-              run_json="$(
+              (
                 gh api "repos/${REPO}/actions/workflows/${wf_file}/runs?branch=${enc_branch}&per_page=20" \
                   --jq '.workflow_runs | sort_by(.created_at) | last // empty' 2>/dev/null || true
-              )"
-              if [[ -n "$run_json" && "$run_json" != "null" ]]; then
-                match_scope="branch:${RESOLVED_BRANCH}"
-              else
-                run_json=""
+              ) | jq -c 'select(. != null)' >"$runs_file" 2>/dev/null || : >"$runs_file"
+              if [[ -s "$runs_file" ]]; then
+                match_scope="branch:${RESOLVED_BRANCH} (latest fallback)"
               fi
             fi
 
-            if [[ -z "$run_json" ]]; then
+            if [[ ! -s "$runs_file" ]]; then
               log "  No runs found for '${wf_file}' (commit=${COMMIT_SHA:-none}, branch=${RESOLVED_BRANCH:-none}); skipping."
               return 0
             fi
 
-            local run_id event status conclusion url head_sha head_branch created_at
-            run_id="$(jq -r '.id' <<<"$run_json")"
-            event="$(jq -r '.event // "unknown"' <<<"$run_json")"
-            status="$(jq -r '.status // "unknown"' <<<"$run_json")"
-            conclusion="$(jq -r '.conclusion // ""' <<<"$run_json")"
-            url="$(jq -r '.html_url // ""' <<<"$run_json")"
-            head_sha="$(jq -r '.head_sha // ""' <<<"$run_json")"
-            head_branch="$(jq -r '.head_branch // ""' <<<"$run_json")"
-            created_at="$(jq -r '.created_at // ""' <<<"$run_json")"
-            log "  -> ${wf_file} run ${run_id} (matched=${match_scope}, head_sha=${head_sha:0:12}, status=${status}, conclusion=${conclusion:-'-'})"
+            local run_count
+            run_count="$(wc -l <"$runs_file" | tr -d '[:space:]')"
+            log "  Found ${run_count} run(s) for '${wf_file}' (matched=${match_scope})"
 
-            local run_dir="${OUT_ROOT}/companion/${wf_slug}/${run_id}_${event}"
-            local art_dir="${run_dir}/artifacts"
-            mkdir -p "$art_dir"
+            local run_json
+            while IFS= read -r run_json; do
+              [[ -z "$run_json" || "$run_json" == "null" ]] && continue
+              local run_id event status conclusion url head_sha head_branch created_at
+              run_id="$(jq -r '.id' <<<"$run_json")"
+              event="$(jq -r '.event // "unknown"' <<<"$run_json")"
+              status="$(jq -r '.status // "unknown"' <<<"$run_json")"
+              conclusion="$(jq -r '.conclusion // ""' <<<"$run_json")"
+              url="$(jq -r '.html_url // ""' <<<"$run_json")"
+              head_sha="$(jq -r '.head_sha // ""' <<<"$run_json")"
+              head_branch="$(jq -r '.head_branch // ""' <<<"$run_json")"
+              created_at="$(jq -r '.created_at // ""' <<<"$run_json")"
+              log "  -> ${wf_file} run ${run_id} (matched=${match_scope}, head_sha=${head_sha:0:12}, status=${status}, conclusion=${conclusion:-'-'})"
 
-            local run_file="${TMP_DIR}/comp_run_${wf_slug}_${run_id}.json"
-            local jobs_file="${TMP_DIR}/comp_jobs_${wf_slug}_${run_id}.json"
-            printf '%s\n' "$run_json" >"$run_file"
-            if ! (gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100" --jq '.jobs[]' 2>/dev/null | jq -s '.' >"$jobs_file"); then
-              echo '[]' >"$jobs_file"
-            fi
-            [[ -s "$jobs_file" ]] || echo '[]' >"$jobs_file"
-            jq -n --slurpfile run "$run_file" --slurpfile jobs "$jobs_file" '{run: $run[0], jobs: $jobs[0]}' >"${run_dir}/metadata.json"
+              local run_dir="${OUT_ROOT}/companion/${wf_slug}/${run_id}_${event}"
+              local art_dir="${run_dir}/artifacts"
+              mkdir -p "$art_dir"
 
-            if gh run view "$run_id" -R "$REPO" --verbose >"${run_dir}/summary.txt" 2>/dev/null && [[ -s "${run_dir}/summary.txt" ]]; then
-              log "     Saved CLI summary -> summary.txt"
-            else
-              rm -f "${run_dir}/summary.txt"
-            fi
+              local run_file="${TMP_DIR}/comp_run_${wf_slug}_${run_id}.json"
+              local jobs_file="${TMP_DIR}/comp_jobs_${wf_slug}_${run_id}.json"
+              printf '%s\n' "$run_json" >"$run_file"
+              if ! (gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100" --jq '.jobs[]' 2>/dev/null | jq -s '.' >"$jobs_file"); then
+                echo '[]' >"$jobs_file"
+              fi
+              [[ -s "$jobs_file" ]] || echo '[]' >"$jobs_file"
+              jq -n --slurpfile run "$run_file" --slurpfile jobs "$jobs_file" '{run: $run[0], jobs: $jobs[0]}' >"${run_dir}/metadata.json"
 
-            local artifacts_json artifacts_error=""
-            artifacts_json="$(
-              gh api --paginate "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100" \
-                --jq '.artifacts[] | select(.expired == false) | {id, name}' 2>/dev/null || true
-            )"
-            if [[ -z "$artifacts_json" ]]; then
-              log "     No non-expired artifacts found for ${wf_file} run ${run_id}"
-            else
-              while IFS= read -r art_line; do
-                [[ -z "$art_line" ]] && continue
-                local art_id art_name safe_name tmp_zip dest_art_dir
-                art_id="$(jq -r '.id' <<<"$art_line")"
-                art_name="$(jq -r '.name' <<<"$art_line")"
-                safe_name="$(printf '%s' "$art_name" | tr -c 'A-Za-z0-9._-' '_')"
-                tmp_zip="${TMP_DIR}/comp_art_${run_id}_${art_id}.zip"
-                dest_art_dir="${art_dir}/${safe_name}"
-                log "     Downloading artifact '${art_name}' (id=${art_id})"
-                if gh api "repos/${REPO}/actions/artifacts/${art_id}/zip" >"$tmp_zip"; then
-                  mkdir -p "$dest_art_dir"
-                  python3 - "$tmp_zip" "$dest_art_dir" <<'PY'
+              if gh run view "$run_id" -R "$REPO" --verbose >"${run_dir}/summary.txt" 2>/dev/null && [[ -s "${run_dir}/summary.txt" ]]; then
+                log "     Saved CLI summary -> summary.txt"
+              else
+                rm -f "${run_dir}/summary.txt"
+              fi
+
+              local artifacts_json artifacts_error=""
+              artifacts_json="$(
+                gh api --paginate "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100" \
+                  --jq '.artifacts[] | select(.expired == false) | {id, name}' 2>/dev/null || true
+              )"
+              if [[ -z "$artifacts_json" ]]; then
+                log "     No non-expired artifacts found for ${wf_file} run ${run_id}"
+              else
+                while IFS= read -r art_line; do
+                  [[ -z "$art_line" ]] && continue
+                  local art_id art_name safe_name tmp_zip dest_art_dir
+                  art_id="$(jq -r '.id' <<<"$art_line")"
+                  art_name="$(jq -r '.name' <<<"$art_line")"
+                  safe_name="$(printf '%s' "$art_name" | tr -c 'A-Za-z0-9._-' '_')"
+                  tmp_zip="${TMP_DIR}/comp_art_${run_id}_${art_id}.zip"
+                  dest_art_dir="${art_dir}/${safe_name}"
+                  log "     Downloading artifact '${art_name}' (id=${art_id})"
+                  if gh api "repos/${REPO}/actions/artifacts/${art_id}/zip" >"$tmp_zip"; then
+                    mkdir -p "$dest_art_dir"
+                    python3 - "$tmp_zip" "$dest_art_dir" <<'PY'
           import sys, zipfile
           zip_path, dest_dir = sys.argv[1], sys.argv[2]
           with zipfile.ZipFile(zip_path, "r") as zf:
               zf.extractall(dest_dir)
           PY
-                  rm -f "$tmp_zip"
-                else
-                  rm -f "$tmp_zip"
-                  log "     WARNING: failed to download artifact '${art_name}' (id=${art_id})"
-                  artifacts_error="Failed to download one or more artifacts (including ${art_name})"
-                fi
-              done < <(jq -c '.' <<<"$artifacts_json")
-            fi
+                    rm -f "$tmp_zip"
+                  else
+                    rm -f "$tmp_zip"
+                    log "     WARNING: failed to download artifact '${art_name}' (id=${art_id})"
+                    artifacts_error="Failed to download one or more artifacts (including ${art_name})"
+                  fi
+                done < <(jq -c '.' <<<"$artifacts_json")
+              fi
 
-            local job_log_rel="" job_log_err=""
-            if [[ "$INCLUDE_JOB_LOGS" == "true" ]]; then
-              local log_file="${run_dir}/gh_run.log"
-              local log_zip="${run_dir}/gh_logs.zip"
-              if gh run view "$run_id" -R "$REPO" --log >"$log_file" 2>/dev/null && [[ -s "$log_file" ]]; then
-                job_log_rel="companion/${wf_slug}/${run_id}_${event}/gh_run.log"
-                log "     Saved full job log -> gh_run.log"
-              else
-                rm -f "$log_file"
-                if gh api "repos/${REPO}/actions/runs/${run_id}/logs" >"$log_zip" 2>/dev/null && [[ -s "$log_zip" ]]; then
-                  job_log_rel="companion/${wf_slug}/${run_id}_${event}/gh_logs.zip"
-                  log "     Saved job log archive -> gh_logs.zip"
+              local job_log_rel="" job_log_err=""
+              if [[ "$INCLUDE_JOB_LOGS" == "true" ]]; then
+                local log_file="${run_dir}/gh_run.log"
+                local log_zip="${run_dir}/gh_logs.zip"
+                if gh run view "$run_id" -R "$REPO" --log >"$log_file" 2>/dev/null && [[ -s "$log_file" ]]; then
+                  job_log_rel="companion/${wf_slug}/${run_id}_${event}/gh_run.log"
+                  log "     Saved full job log -> gh_run.log"
                 else
-                  rm -f "$log_zip"
-                  job_log_err="gh run view --log and /logs zip unavailable"
-                  log "     WARNING: full job log unavailable for ${wf_file} run ${run_id}"
+                  rm -f "$log_file"
+                  if gh api "repos/${REPO}/actions/runs/${run_id}/logs" >"$log_zip" 2>/dev/null && [[ -s "$log_zip" ]]; then
+                    job_log_rel="companion/${wf_slug}/${run_id}_${event}/gh_logs.zip"
+                    log "     Saved job log archive -> gh_logs.zip"
+                  else
+                    rm -f "$log_zip"
+                    job_log_err="gh run view --log and /logs zip unavailable"
+                    log "     WARNING: full job log unavailable for ${wf_file} run ${run_id}"
+                  fi
                 fi
               fi
-            fi
 
-            # Reconstruct / collate run summary (.md) from extracted artifacts.
-            local summary_md_path="${run_dir}/summary.md"
-            local summary_md_rel=""
-            python3 - "$wf_slug" "$run_id" "$art_dir" "$summary_md_path" <<'PY'
+              # Reconstruct / collate run summary (.md) from extracted artifacts.
+              local summary_md_path="${run_dir}/summary.md"
+              local summary_md_rel=""
+              python3 - "$wf_slug" "$run_id" "$art_dir" "$summary_md_path" <<'PY'
           import sys
           from pathlib import Path
 
@@ -553,15 +557,15 @@ jobs:
           if parts:
               out_path.write_text("\n".join(parts).rstrip() + "\n", encoding="utf-8")
           PY
-            if [[ -s "$summary_md_path" ]]; then
-              summary_md_rel="companion/${wf_slug}/${run_id}_${event}/summary.md"
-              log "     Generated run summary -> summary.md"
-            fi
+              if [[ -s "$summary_md_path" ]]; then
+                summary_md_rel="companion/${wf_slug}/${run_id}_${event}/summary.md"
+                log "     Generated run summary -> summary.md"
+              fi
 
-            python3 - "$OUT_ROOT" "$art_dir" "$jobs_file" \
-              "$wf_file" "$wf_slug" "$run_id" "$event" "$status" "$conclusion" "$url" \
-              "$head_sha" "$head_branch" "$created_at" "$match_scope" \
-              "$artifacts_error" "$job_log_rel" "$job_log_err" "$summary_md_rel" >>"$COMPANION_JSONL" <<'PY'
+              python3 - "$OUT_ROOT" "$art_dir" "$jobs_file" \
+                "$wf_file" "$wf_slug" "$run_id" "$event" "$status" "$conclusion" "$url" \
+                "$head_sha" "$head_branch" "$created_at" "$match_scope" \
+                "$artifacts_error" "$job_log_rel" "$job_log_err" "$summary_md_rel" >>"$COMPANION_JSONL" <<'PY'
           import json, sys
           from pathlib import Path
 
@@ -600,6 +604,7 @@ jobs:
               "summary_md": summary_md_rel or None,
           }))
           PY
+            done <"$runs_file"
           }
 
           if [[ "$INCLUDE_GOING_UNDER_PROFILE" == "true" ]]; then
@@ -754,6 +759,10 @@ jobs:
                           if p.is_file()
                       ]
 
+          companion_by_wf: dict[str, list[dict]] = {}
+          for cr in companion_runs:
+              companion_by_wf.setdefault(cr["workflow"], []).append(cr)
+
           manifest = {
               "workflow": workflow,
               "commit": sha,
@@ -763,7 +772,7 @@ jobs:
               "collated_summary": "COLLATED_SUMMARY.md",
               "shared_lvp_control": shared_ctrl_files,
               "runs": runs_summary,
-              "companion_runs": {cr["workflow"]: cr for cr in companion_runs},
+              "companion_runs": companion_by_wf,
           }
           (out_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
