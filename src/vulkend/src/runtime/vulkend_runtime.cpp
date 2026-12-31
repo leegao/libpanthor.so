@@ -5116,6 +5116,28 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             if (it != resident_surfaces_.end()) {
                 it->second.dirty_on_gpu = false;
                 update_flush_snapshot_locked();
+                /* Invalidate any other cached view overlapping this freshly written-back VA range
+                 * so a NO_MMAP bo_gen hit cannot return stale pixels written before this flush. */
+                const uint64_t wb_lo = swb.key.guest_va;
+                const size_t wb_span = calc_resident_surface_bytes(it->second);
+                const uint64_t wb_hi = (wb_lo <= UINT64_MAX - static_cast<uint64_t>(wb_span))
+                                           ? (wb_lo + static_cast<uint64_t>(wb_span))
+                                           : UINT64_MAX;
+                for (auto &okv : resident_surfaces_) {
+                    if (okv.first == swb.key || okv.second.key.as_nr != swb.key.as_nr) continue;
+                    const uint64_t o_lo = okv.second.key.guest_va;
+                    const size_t o_span = calc_resident_surface_bytes(okv.second);
+                    const uint64_t o_hi = (o_lo <= UINT64_MAX - static_cast<uint64_t>(o_span))
+                                              ? (o_lo + static_cast<uint64_t>(o_span))
+                                              : UINT64_MAX;
+                    if (wb_lo < o_hi && wb_hi > o_lo) {
+                        okv.second.bo_gen = 0u;
+                        okv.second.last_raw_guest_hash = 0u;
+                        okv.second.last_guest_hash = 0u;
+                        okv.second.last_verified_batch_seq = 0u;
+                        okv.second.uma_write_epoch = 0u;
+                    }
+                }
                 if (src) {
                     it->second.last_guest_hash = fnv1a_bytes_64(src, tight_bytes);
                 }
