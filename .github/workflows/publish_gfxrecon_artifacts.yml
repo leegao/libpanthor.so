@@ -33,6 +33,21 @@ on:
         required: false
         default: true
         type: boolean
+      include_screenshots:
+        description: Include screenshot PNGs in the published archive (set false for no-screenshots bundle)
+        required: false
+        default: true
+        type: boolean
+      include_going_under_profile:
+        description: Include latest going_under_lvp_profile.yml artifacts, summary (.md), and logs
+        required: false
+        default: true
+        type: boolean
+      include_spirv_bloat:
+        description: Include latest spirv_bloat_profiler.yml artifacts, summary (.md), and logs
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   actions: read
@@ -46,7 +61,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
       INPUT_REF: ${{ inputs.ref }}
@@ -55,6 +70,9 @@ jobs:
       INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
       INPUT_REPO: ${{ inputs.repo }}
       INPUT_INCLUDE_JOB_LOGS: ${{ inputs.include_job_logs }}
+      INPUT_INCLUDE_SCREENSHOTS: ${{ inputs.include_screenshots }}
+      INPUT_INCLUDE_GOING_UNDER_PROFILE: ${{ inputs.include_going_under_profile }}
+      INPUT_INCLUDE_SPIRV_BLOAT: ${{ inputs.include_spirv_bloat }}
       DEFAULT_REPO: ${{ github.repository }}
       WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -68,6 +86,9 @@ jobs:
           WORKFLOW="${INPUT_WORKFLOW:-vkcube_gfxrecon_panvk.yml}"
           RELEASE_TAG="${INPUT_RELEASE_TAG:-gfxrecon-artifacts-latest}"
           INCLUDE_JOB_LOGS="${INPUT_INCLUDE_JOB_LOGS:-true}"
+          INCLUDE_SCREENSHOTS="${INPUT_INCLUDE_SCREENSHOTS:-true}"
+          INCLUDE_GOING_UNDER_PROFILE="${INPUT_INCLUDE_GOING_UNDER_PROFILE:-true}"
+          INCLUDE_SPIRV_BLOAT="${INPUT_INCLUDE_SPIRV_BLOAT:-true}"
 
           TMP_DIR="$(mktemp -d -t gfxrecon_ci_pkg.XXXXXX)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -113,9 +134,13 @@ jobs:
             fi
           fi
 
-          # Fetch metadata for each run and resolve COMMIT_SHA if using explicit run_ids.
+          # Fetch metadata for each run and resolve COMMIT_SHA/RESOLVED_BRANCH if using explicit run_ids.
           RUNS_META_FILE="${TMP_DIR}/runs_meta.jsonl"
           : >"$RUNS_META_FILE"
+          RESOLVED_BRANCH=""
+          if [[ -z "${INPUT_RUN_IDS//[,[:space:]]/}" ]] && ! [[ "$REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            RESOLVED_BRANCH="$REF"
+          fi
           for run_id in "${RUN_IDS[@]}"; do
             log "Fetching metadata for run ${run_id}..."
             meta="$(gh api "repos/${REPO}/actions/runs/${run_id}")"
@@ -124,6 +149,12 @@ jobs:
               run_sha="$(jq -r '.head_sha // empty' <<<"$meta")"
               if [[ -n "$run_sha" ]]; then
                 COMMIT_SHA="$run_sha"
+              fi
+            fi
+            if [[ -z "$RESOLVED_BRANCH" ]]; then
+              run_branch="$(jq -r '.head_branch // empty' <<<"$meta")"
+              if [[ -n "$run_branch" ]]; then
+                RESOLVED_BRANCH="$run_branch"
               fi
             fi
           done
@@ -331,20 +362,270 @@ jobs:
           PY
           done <"$RUNS_META_FILE"
 
+          # Collect latest runs from companion profiler workflows (going_under_lvp_profile.yml, spirv_bloat_profiler.yml).
+          COMPANION_JSONL="${TMP_DIR}/companion_runs.jsonl"
+          : >"$COMPANION_JSONL"
+
+          collect_companion_workflow() {
+            local wf_file="$1"
+            local wf_slug="$2"
+            local match_scope=""
+            local run_json=""
+
+            log "Resolving latest run for companion workflow '${wf_file}'..."
+            if [[ -n "$COMMIT_SHA" ]]; then
+              run_json="$(
+                gh api "repos/${REPO}/actions/workflows/${wf_file}/runs?head_sha=${COMMIT_SHA}&per_page=20" \
+                  --jq '.workflow_runs | sort_by(.created_at) | last // empty' 2>/dev/null || true
+              )"
+              if [[ -n "$run_json" && "$run_json" != "null" ]]; then
+                match_scope="head_sha:${COMMIT_SHA}"
+              else
+                run_json=""
+              fi
+            fi
+
+            if [[ -z "$run_json" && -n "$RESOLVED_BRANCH" ]]; then
+              local enc_branch
+              enc_branch="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$RESOLVED_BRANCH")"
+              run_json="$(
+                gh api "repos/${REPO}/actions/workflows/${wf_file}/runs?branch=${enc_branch}&per_page=20" \
+                  --jq '.workflow_runs | sort_by(.created_at) | last // empty' 2>/dev/null || true
+              )"
+              if [[ -n "$run_json" && "$run_json" != "null" ]]; then
+                match_scope="branch:${RESOLVED_BRANCH}"
+              else
+                run_json=""
+              fi
+            fi
+
+            if [[ -z "$run_json" ]]; then
+              log "  No runs found for '${wf_file}' (commit=${COMMIT_SHA:-none}, branch=${RESOLVED_BRANCH:-none}); skipping."
+              return 0
+            fi
+
+            local run_id event status conclusion url head_sha head_branch created_at
+            run_id="$(jq -r '.id' <<<"$run_json")"
+            event="$(jq -r '.event // "unknown"' <<<"$run_json")"
+            status="$(jq -r '.status // "unknown"' <<<"$run_json")"
+            conclusion="$(jq -r '.conclusion // ""' <<<"$run_json")"
+            url="$(jq -r '.html_url // ""' <<<"$run_json")"
+            head_sha="$(jq -r '.head_sha // ""' <<<"$run_json")"
+            head_branch="$(jq -r '.head_branch // ""' <<<"$run_json")"
+            created_at="$(jq -r '.created_at // ""' <<<"$run_json")"
+            log "  -> ${wf_file} run ${run_id} (matched=${match_scope}, head_sha=${head_sha:0:12}, status=${status}, conclusion=${conclusion:-'-'})"
+
+            local run_dir="${OUT_ROOT}/companion/${wf_slug}/${run_id}_${event}"
+            local art_dir="${run_dir}/artifacts"
+            mkdir -p "$art_dir"
+
+            local run_file="${TMP_DIR}/comp_run_${wf_slug}_${run_id}.json"
+            local jobs_file="${TMP_DIR}/comp_jobs_${wf_slug}_${run_id}.json"
+            printf '%s\n' "$run_json" >"$run_file"
+            if ! (gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100" --jq '.jobs[]' 2>/dev/null | jq -s '.' >"$jobs_file"); then
+              echo '[]' >"$jobs_file"
+            fi
+            [[ -s "$jobs_file" ]] || echo '[]' >"$jobs_file"
+            jq -n --slurpfile run "$run_file" --slurpfile jobs "$jobs_file" '{run: $run[0], jobs: $jobs[0]}' >"${run_dir}/metadata.json"
+
+            if gh run view "$run_id" -R "$REPO" --verbose >"${run_dir}/summary.txt" 2>/dev/null && [[ -s "${run_dir}/summary.txt" ]]; then
+              log "     Saved CLI summary -> summary.txt"
+            else
+              rm -f "${run_dir}/summary.txt"
+            fi
+
+            local artifacts_json artifacts_error=""
+            artifacts_json="$(
+              gh api --paginate "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100" \
+                --jq '.artifacts[] | select(.expired == false) | {id, name}' 2>/dev/null || true
+            )"
+            if [[ -z "$artifacts_json" ]]; then
+              log "     No non-expired artifacts found for ${wf_file} run ${run_id}"
+            else
+              while IFS= read -r art_line; do
+                [[ -z "$art_line" ]] && continue
+                local art_id art_name safe_name tmp_zip dest_art_dir
+                art_id="$(jq -r '.id' <<<"$art_line")"
+                art_name="$(jq -r '.name' <<<"$art_line")"
+                safe_name="$(printf '%s' "$art_name" | tr -c 'A-Za-z0-9._-' '_')"
+                tmp_zip="${TMP_DIR}/comp_art_${run_id}_${art_id}.zip"
+                dest_art_dir="${art_dir}/${safe_name}"
+                log "     Downloading artifact '${art_name}' (id=${art_id})"
+                if gh api "repos/${REPO}/actions/artifacts/${art_id}/zip" >"$tmp_zip"; then
+                  mkdir -p "$dest_art_dir"
+                  python3 - "$tmp_zip" "$dest_art_dir" <<'PY'
+          import sys, zipfile
+          zip_path, dest_dir = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              zf.extractall(dest_dir)
+          PY
+                  rm -f "$tmp_zip"
+                else
+                  rm -f "$tmp_zip"
+                  log "     WARNING: failed to download artifact '${art_name}' (id=${art_id})"
+                  artifacts_error="Failed to download one or more artifacts (including ${art_name})"
+                fi
+              done < <(jq -c '.' <<<"$artifacts_json")
+            fi
+
+            local job_log_rel="" job_log_err=""
+            if [[ "$INCLUDE_JOB_LOGS" == "true" ]]; then
+              local log_file="${run_dir}/gh_run.log"
+              local log_zip="${run_dir}/gh_logs.zip"
+              if gh run view "$run_id" -R "$REPO" --log >"$log_file" 2>/dev/null && [[ -s "$log_file" ]]; then
+                job_log_rel="companion/${wf_slug}/${run_id}_${event}/gh_run.log"
+                log "     Saved full job log -> gh_run.log"
+              else
+                rm -f "$log_file"
+                if gh api "repos/${REPO}/actions/runs/${run_id}/logs" >"$log_zip" 2>/dev/null && [[ -s "$log_zip" ]]; then
+                  job_log_rel="companion/${wf_slug}/${run_id}_${event}/gh_logs.zip"
+                  log "     Saved job log archive -> gh_logs.zip"
+                else
+                  rm -f "$log_zip"
+                  job_log_err="gh run view --log and /logs zip unavailable"
+                  log "     WARNING: full job log unavailable for ${wf_file} run ${run_id}"
+                fi
+              fi
+            fi
+
+            # Reconstruct / collate run summary (.md) from extracted artifacts.
+            local summary_md_path="${run_dir}/summary.md"
+            local summary_md_rel=""
+            python3 - "$wf_slug" "$run_id" "$art_dir" "$summary_md_path" <<'PY'
+          import sys
+          from pathlib import Path
+
+          wf_slug, run_id, art_dir_s, out_s = sys.argv[1:5]
+          art_dir = Path(art_dir_s)
+          out_path = Path(out_s)
+
+          def read_lines(path: Path, limit: int | None = None) -> str:
+              if not path.is_file():
+                  return ""
+              text = path.read_text(encoding="utf-8", errors="replace")
+              if limit is not None:
+                  return "\n".join(text.splitlines()[:limit])
+              return text.rstrip()
+
+          parts: list[str] = []
+          if wf_slug == "going_under_lvp_profile":
+              # Match the 'Write job summary' step in going_under_lvp_profile.yml.
+              prof_dirs = [d for d in sorted(art_dir.iterdir()) if d.is_dir()]
+              if prof_dirs:
+                  pdir = prof_dirs[0]
+                  if (pdir / "prof_out").is_dir():
+                      pdir = pdir / "prof_out"
+                  parts.append(f"## Going Under — Lavapipe Profile (Run `{run_id}`)")
+                  parts.append("")
+                  for title, fname, limit, fence in [
+                      ("perf DSO breakdown", "perf_dso.txt", 25, True),
+                      ("perf top symbols", "perf_top_symbols.txt", 40, True),
+                      ("Perfetto trace analysis (`prof_out/perfetto_trace.json`)", "perfetto_trace_analysis.md", 80, False),
+                      ("Top timestamp gaps & key events", "top_gaps.txt", 60, True),
+                      ("Standalone LVP Phase 1 (NIR) + Phase 2 (LLVM JIT) attribution (all dumped shaders)", "shader_compile_bench.txt", None, True),
+                      ("/usr/bin/time -v", "time_v.txt", None, True),
+                  ]:
+                      body = read_lines(pdir / fname, limit)
+                      if body:
+                          parts.append(f"### {title}")
+                          if fence:
+                              parts.append("```")
+                              parts.append(body)
+                              parts.append("```")
+                          else:
+                              parts.append(body)
+                          parts.append("")
+          elif wf_slug == "spirv_bloat_profiler":
+              md_files = sorted(art_dir.rglob("summary.md"))
+              if md_files:
+                  parts.append(f"## SPIR-V Bloat Profiler (Run `{run_id}`)")
+                  parts.append("")
+                  for md in md_files:
+                      rel = md.relative_to(art_dir)
+                      sample_label = md.parent.name if md.parent != art_dir else str(rel)
+                      content = md.read_text(encoding="utf-8", errors="replace").strip()
+                      if content:
+                          parts.append(f"### Sample `{sample_label}`")
+                          parts.append("")
+                          parts.append(content)
+                          parts.append("")
+
+          if parts:
+              out_path.write_text("\n".join(parts).rstrip() + "\n", encoding="utf-8")
+          PY
+            if [[ -s "$summary_md_path" ]]; then
+              summary_md_rel="companion/${wf_slug}/${run_id}_${event}/summary.md"
+              log "     Generated run summary -> summary.md"
+            fi
+
+            python3 - "$OUT_ROOT" "$art_dir" "$jobs_file" \
+              "$wf_file" "$wf_slug" "$run_id" "$event" "$status" "$conclusion" "$url" \
+              "$head_sha" "$head_branch" "$created_at" "$match_scope" \
+              "$artifacts_error" "$job_log_rel" "$job_log_err" "$summary_md_rel" >>"$COMPANION_JSONL" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          out_root = Path(sys.argv[1])
+          art_dir = Path(sys.argv[2])
+          jobs = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+          wf_file, wf_slug = sys.argv[4], sys.argv[5]
+          run_id = int(sys.argv[6])
+          (event, status, conclusion, url, head_sha, head_branch,
+           created_at, match_scope, artifacts_error, job_log_rel, job_log_err, summary_md_rel) = sys.argv[7:19]
+
+          artifacts_info = []
+          if art_dir.is_dir():
+              for child in sorted(art_dir.iterdir()):
+                  if child.is_dir():
+                      files = [str(p.relative_to(out_root)) for p in sorted(child.rglob("*")) if p.is_file()]
+                      artifacts_info.append({"name": child.name, "files": files})
+
+          print(json.dumps({
+              "workflow": wf_file,
+              "slug": wf_slug,
+              "run_id": run_id,
+              "event": event,
+              "status": status,
+              "conclusion": conclusion,
+              "url": url,
+              "head_sha": head_sha,
+              "head_branch": head_branch,
+              "created_at": created_at,
+              "match_scope": match_scope,
+              "jobs": jobs,
+              "artifacts": artifacts_info,
+              "artifacts_error": artifacts_error,
+              "job_log": job_log_rel or None,
+              "job_log_error": job_log_err,
+              "summary_md": summary_md_rel or None,
+          }))
+          PY
+          }
+
+          if [[ "$INCLUDE_GOING_UNDER_PROFILE" == "true" ]]; then
+            collect_companion_workflow "going_under_lvp_profile.yml" "going_under_lvp_profile"
+          fi
+          if [[ "$INCLUDE_SPIRV_BLOAT" == "true" ]]; then
+            collect_companion_workflow "spirv_bloat_profiler.yml" "spirv_bloat_profiler"
+          fi
+
           # Generate manifest.json, INDEX.md (matches tools/debugging/package_gfxrecon_ci_artifacts.py),
           # and COLLATED_SUMMARY.md (all runs' summaries, excluding vanilla LVP control runs).
           COLLATED_SUMMARY_PATH="${OUT_ROOT}/COLLATED_SUMMARY.md"
-          python3 - "$OUT_ROOT" "$SUMMARY_JSONL" "$WORKFLOW" "$COMMIT_SHA" "$COMMIT_SUBJECT" "$COLLATED_SUMMARY_PATH" <<'PY'
+          python3 - "$OUT_ROOT" "$SUMMARY_JSONL" "$COMPANION_JSONL" "$WORKFLOW" "$COMMIT_SHA" "$COMMIT_SUBJECT" "$COLLATED_SUMMARY_PATH" "$INCLUDE_SCREENSHOTS" <<'PY'
           import datetime as dt
           import json
           import re
+          import shutil
           import sys
           from pathlib import Path
 
           out_root = Path(sys.argv[1])
           summary_jsonl = Path(sys.argv[2])
-          workflow, sha, commit_subject = sys.argv[3:6]
-          collated_path = Path(sys.argv[6])
+          companion_jsonl = Path(sys.argv[3])
+          workflow, sha, commit_subject = sys.argv[4:7]
+          collated_path = Path(sys.argv[7])
+          include_screenshots = sys.argv[8].lower() == "true"
 
           CONTROL_ART_RE = re.compile(r"^gfxrecon-(.+)-lvp-control$", re.IGNORECASE)
           DRIVER_ART_RE = re.compile(r"^gfxrecon-(.+)-([^-]+)-screenshots$")
@@ -391,52 +672,62 @@ jobs:
               return "\n".join(out)
 
           runs_summary = [json.loads(line) for line in summary_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+          companion_runs = [json.loads(line) for line in companion_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
           packaged_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
-          # Deduplicate vanilla LVP control screenshots across all runs:
-          # move the most complete set per sample to lvp_control_shared/<sample_id>/
-          # and remove duplicate PNGs from individual run artifact dirs.
-          import shutil
           shared_ctrl_root = out_root / "lvp_control_shared"
-          ctrl_dirs_by_sample: dict[str, list[Path]] = {}
-          for r in runs_summary:
-              run_art_dir = out_root / "runs" / f"{r['run_id']}_{r['event']}" / "artifacts"
-              if not run_art_dir.is_dir():
-                  continue
-              for child in sorted(run_art_dir.iterdir()):
-                  if not child.is_dir():
-                      continue
-                  cm = CONTROL_ART_RE.match(child.name)
-                  if not cm:
-                      continue
-                  sample_id = cm.group(1)
-                  shots_dir = child / "control_screenshots"
-                  if not shots_dir.is_dir():
-                      shots_dir = child
-                  if any(shots_dir.glob("*.png")):
-                      ctrl_dirs_by_sample.setdefault(sample_id, []).append(shots_dir)
-
           shared_ctrl_files: dict[str, list[str]] = {}
-          for sample_id, shots_dirs in sorted(ctrl_dirs_by_sample.items()):
-              # Pick the directory with the most PNGs (e.g., prefer an unpruned divergent run).
-              shots_dirs.sort(key=lambda d: len(list(d.glob("*.png"))), reverse=True)
-              canonical_src = shots_dirs[0]
-              dest_dir = shared_ctrl_root / sample_id
-              dest_dir.mkdir(parents=True, exist_ok=True)
-              for png in sorted(canonical_src.glob("*.png")):
-                  shutil.copy2(png, dest_dir / png.name)
-              removed_total = 0
-              for d in shots_dirs:
-                  for png in sorted(d.glob("*.png")):
-                      png.unlink()
-                      removed_total += 1
-              shared_ctrl_files[sample_id] = [
-                  str(p.relative_to(out_root)) for p in sorted(dest_dir.glob("*.png"))
-              ]
+          if include_screenshots:
+              # Deduplicate vanilla LVP control screenshots across all runs:
+              # move the most complete set per sample to lvp_control_shared/<sample_id>/
+              # and remove duplicate PNGs from individual run artifact dirs.
+              ctrl_dirs_by_sample: dict[str, list[Path]] = {}
+              for r in runs_summary:
+                  run_art_dir = out_root / "runs" / f"{r['run_id']}_{r['event']}" / "artifacts"
+                  if not run_art_dir.is_dir():
+                      continue
+                  for child in sorted(run_art_dir.iterdir()):
+                      if not child.is_dir():
+                          continue
+                      cm = CONTROL_ART_RE.match(child.name)
+                      if not cm:
+                          continue
+                      sample_id = cm.group(1)
+                      shots_dir = child / "control_screenshots"
+                      if not shots_dir.is_dir():
+                          shots_dir = child
+                      if any(shots_dir.glob("*.png")):
+                          ctrl_dirs_by_sample.setdefault(sample_id, []).append(shots_dir)
+
+              for sample_id, shots_dirs in sorted(ctrl_dirs_by_sample.items()):
+                  # Pick the directory with the most PNGs (e.g., prefer an unpruned divergent run).
+                  shots_dirs.sort(key=lambda d: len(list(d.glob("*.png"))), reverse=True)
+                  canonical_src = shots_dirs[0]
+                  dest_dir = shared_ctrl_root / sample_id
+                  dest_dir.mkdir(parents=True, exist_ok=True)
+                  for png in sorted(canonical_src.glob("*.png")):
+                      shutil.copy2(png, dest_dir / png.name)
+                  removed_total = 0
+                  for d in shots_dirs:
+                      for png in sorted(d.glob("*.png")):
+                          png.unlink()
+                          removed_total += 1
+                  shared_ctrl_files[sample_id] = [
+                      str(p.relative_to(out_root)) for p in sorted(dest_dir.glob("*.png"))
+                  ]
+                  print(
+                      f"[publish-gfxrecon-release] Deduplicated LVP control PNGs for {sample_id}: "
+                      f"kept {len(shared_ctrl_files[sample_id])} in lvp_control_shared/{sample_id}/, "
+                      f"removed {removed_total} per-run copy/copies",
+                      file=sys.stderr,
+                  )
+          else:
+              removed_pngs = 0
+              for png in sorted(out_root.rglob("*.png")):
+                  png.unlink()
+                  removed_pngs += 1
               print(
-                  f"[publish-gfxrecon-release] Deduplicated LVP control PNGs for {sample_id}: "
-                  f"kept {len(shared_ctrl_files[sample_id])} in lvp_control_shared/{sample_id}/, "
-                  f"removed {removed_total} per-run copy/copies",
+                  f"[publish-gfxrecon-release] include_screenshots=false: removed {removed_pngs} PNG screenshot(s) from bundle",
                   file=sys.stderr,
               )
 
@@ -452,14 +743,27 @@ jobs:
                           if p.is_file()
                       ]
 
+          for cr in companion_runs:
+              comp_art_dir = out_root / "companion" / cr["slug"] / f"{cr['run_id']}_{cr['event']}" / "artifacts"
+              for art in cr.get("artifacts", []):
+                  art_path = comp_art_dir / art["name"]
+                  if art_path.is_dir():
+                      art["files"] = [
+                          str(p.relative_to(out_root))
+                          for p in sorted(art_path.rglob("*"))
+                          if p.is_file()
+                      ]
+
           manifest = {
               "workflow": workflow,
               "commit": sha,
               "commit_subject": commit_subject,
               "packaged_at_utc": packaged_at,
+              "include_screenshots": include_screenshots,
               "collated_summary": "COLLATED_SUMMARY.md",
               "shared_lvp_control": shared_ctrl_files,
               "runs": runs_summary,
+              "companion_runs": {cr["workflow"]: cr for cr in companion_runs},
           }
           (out_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
@@ -469,7 +773,9 @@ jobs:
               f"- **Workflow:** `{workflow}`",
               f"- **Commit:** `{sha}` — {commit_subject}",
               f"- **Packaged at (UTC):** `{packaged_at}`",
+              f"- **Screenshots included:** `{str(include_screenshots).lower()}`",
               f"- **Runs included:** `{len(runs_summary)}`",
+              f"- **Companion profiler runs included:** `{len(companion_runs)}`",
               "- **Collated summaries (excl. LVP control):** `COLLATED_SUMMARY.md`",
               "",
               "## Runs",
@@ -512,6 +818,39 @@ jobs:
               elif r.get("job_log_error"):
                   lines.append(f"- Full GitHub Actions log unavailable: `{r['job_log_error']}`")
               lines.append("")
+
+          if companion_runs:
+              lines.extend([
+                  "## Companion Workflow Runs",
+                  "",
+                  "| Workflow | Run ID | Match | Head SHA | Conclusion | Summary (.md) | Job Log | URL |",
+                  "| --- | ---: | --- | --- | --- | --- | --- | --- |",
+              ])
+              for cr in companion_runs:
+                  sum_cell = f"`{cr['summary_md']}`" if cr.get("summary_md") else "unavailable"
+                  log_cell = f"`{cr['job_log']}`" if cr.get("job_log") else "unavailable"
+                  lines.append(
+                      f"| `{cr['workflow']}` | {cr['run_id']} | `{cr['match_scope']}` | `{cr['head_sha'][:12]}` "
+                      f"| `{cr['conclusion'] or cr['status']}` | {sum_cell} | {log_cell} | {cr['url']} |"
+                  )
+              lines.append("")
+              for cr in companion_runs:
+                  lines.append(f"### `{cr['workflow']}` — Run {cr['run_id']} (`{cr['conclusion'] or cr['status']}`)")
+                  lines.append("")
+                  if cr.get("artifacts_error"):
+                      lines.append(f"> Artifact download warning: `{cr['artifacts_error']}`")
+                      lines.append("")
+                  for art in cr["artifacts"]:
+                      lines.append(f"- **`{art['name']}`**")
+                      for f in art["files"]:
+                          lines.append(f"  - `{f}`")
+                  if cr.get("summary_md"):
+                      lines.append(f"- Run summary: `{cr['summary_md']}`")
+                  if cr.get("job_log"):
+                      lines.append(f"- Full GitHub Actions log: `{cr['job_log']}`")
+                  elif cr.get("job_log_error"):
+                      lines.append(f"- Full GitHub Actions log unavailable: `{cr['job_log_error']}`")
+                  lines.append("")
 
           lines.extend([
               "## Quick Debugging Commands",
@@ -616,6 +955,27 @@ jobs:
           collated.append("")
           collated.extend(run_sections)
 
+          if companion_runs:
+              collated.append("## Companion Profiler Summaries")
+              collated.append("")
+              for cr in companion_runs:
+                  collated.append(f"### `{cr['workflow']}` — Run {cr['run_id']} (`{cr['conclusion'] or cr['status']}`)")
+                  collated.append("")
+                  collated.append(f"- **URL:** {cr['url']}")
+                  collated.append(f"- **Matched by:** `{cr['match_scope']}` (`head_sha={cr['head_sha'][:12]}`)")
+                  if cr.get("job_log"):
+                      collated.append(f"- **Job log:** `{cr['job_log']}`")
+                  collated.append("")
+                  if cr.get("summary_md"):
+                      md_text = (out_root / cr["summary_md"]).read_text(encoding="utf-8", errors="replace").strip()
+                      if md_text:
+                          collated.append(demote_headings(md_text, delta=2))
+                      else:
+                          collated.append("_Empty summary.md._")
+                  else:
+                      collated.append("_No summary.md available for this run._")
+                  collated.append("")
+
           collated_path.write_text("\n".join(collated), encoding="utf-8")
           PY
 
@@ -638,6 +998,7 @@ jobs:
             echo "- **Commit:** \`${COMMIT_SHA}\` — ${COMMIT_SUBJECT}"
             echo "- **Workflow:** \`${WORKFLOW}\`"
             echo "- **Repository:** \`${REPO}\`"
+            echo "- **Screenshots included:** \`${INCLUDE_SCREENSHOTS}\`"
             echo "- **Archive:** \`${OUT_NAME}\` (\`xz -9\`)"
             echo "- **Updated:** $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "- **Workflow run:** ${WORKFLOW_RUN_URL}"
