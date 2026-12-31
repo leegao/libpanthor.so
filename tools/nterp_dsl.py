@@ -1086,15 +1086,33 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             break;
         }
         case NTERP_EOP_FEXP:
-            res = (!is_v2 && insn.num_srcs >= 2u) ? sf32_fexp_q824(raw_s0) : sf32_fexp(raw_s0);
+            if (is_v2) {
+                uint32_t a = prep_f32(raw_s0, (insn.swz[0] & 1u) ? 2u : 1u, 39u, 38u);
+                res = static_cast<uint32_t>(f32_to_f16(bits_to_f32(sf32_fexp(a))));
+            } else if (insn.num_srcs >= 2u) {
+                res = sf32_fexp_q824(raw_s0);
+            } else {
+                res = sf32_fexp(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
+            }
             break;
         case NTERP_EOP_FLOGD:
             res = sf32_flogd(prep_f32(raw_s0, insn.swz[0], 39u, 38u));
             break;
         case NTERP_EOP_FREXPE: {
-            int32_t e = sf32_frexpe(raw_s0, static_cast<NterpFrexpSpecial>(insn.special & 3u));
-            if (((insn.raw >> 30) & 1u) != 0u) e = -e;
-            res = static_cast<uint32_t>(e);
+            const bool neg_exp = ((insn.raw >> 30) & 1u) != 0u;
+            const NterpFrexpSpecial sp = static_cast<NterpFrexpSpecial>(insn.special & 3u);
+            if (is_v2) {
+                uint32_t v = nterp_stage_a_v2i16(raw_s0, insn.swz[0] & 3u, false);
+                int32_t e0 = sf32_frexpe(f32_to_bits(f16_to_f32(static_cast<uint16_t>(v & 0xFFFFu))), sp);
+                int32_t e1 = sf32_frexpe(f32_to_bits(f16_to_f32(static_cast<uint16_t>(v >> 16))), sp);
+                if (neg_exp) { e0 = -e0; e1 = -e1; }
+                res = (static_cast<uint32_t>(e0) & 0xFFFFu) | ((static_cast<uint32_t>(e1) & 0xFFFFu) << 16);
+            } else {
+                uint32_t a = apply_fp32_mod(raw_s0, insn.swz[0], false, false);
+                int32_t e = sf32_frexpe(a, sp);
+                if (neg_exp) e = -e;
+                res = static_cast<uint32_t>(e);
+            }
             break;
         }
         case NTERP_EOP_FREXPM:
@@ -1143,7 +1161,26 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             res = sf32_flush(prep_f32(raw_s0, insn.swz[0], 39u, 38u), ftz_in, false, 0u);
             break;
         case NTERP_EOP_FPCLASS:
-            res = sf32_fpclass(prep_f32(raw_s0, 0u, 39u, 38u));
+            if (rule.lane_type == NTERP_LTYPE_U32) {
+                uint16_t h = (insn.swz[0] & 1u) ? static_cast<uint16_t>(raw_s0 >> 16)
+                                                : static_cast<uint16_t>(raw_s0 & 0xFFFFu);
+                if ((rule.stage_flags & kNterpRuleAbsNeg) && (((insn.raw >> 39) & 1u) != 0u)) h &= 0x7FFFu;
+                if ((rule.stage_flags & kNterpRuleAbsNeg) && (((insn.raw >> 38) & 1u) != 0u)) h ^= 0x8000u;
+                bool neg = (h & 0x8000u) != 0u;
+                uint16_t exp = static_cast<uint16_t>((h >> 10) & 0x1Fu);
+                uint16_t mant = static_cast<uint16_t>(h & 0x03FFu);
+                if (exp == 0x1Fu) {
+                    res = (mant == 0u) ? (neg ? (1u << 2) : (1u << 9))
+                                       : ((mant & 0x0200u) ? (1u << 1) : (1u << 0));
+                } else if (exp == 0u) {
+                    res = (mant == 0u) ? (neg ? (1u << 5) : (1u << 6))
+                                       : (neg ? (1u << 4) : (1u << 7));
+                } else {
+                    res = neg ? (1u << 3) : (1u << 8);
+                }
+            } else {
+                res = sf32_fpclass(prep_f32(raw_s0, 0u, 39u, 38u));
+            }
             break;
         case NTERP_EOP_LDEXP:
             res = sf32_ldexp(prep_f32(raw_s0, 0u, 39u, 38u), static_cast<int32_t>(s1), static_cast<NterpLdexpInf>(insn.special & 3u));
@@ -1260,29 +1297,42 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             res = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
             break;
         }
-        case NTERP_EOP_V2S16_TO_V2F16:
-            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int16_t>(raw_s0 & 0xFFFFu)))) |
-                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int16_t>(raw_s0 >> 16)))) << 16);
+        case NTERP_EOP_V2S16_TO_V2F16: {
+            uint32_t v = nterp_stage_a_v2i16(raw_s0, insn.swz[0], true);
+            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int16_t>(v & 0xFFFFu)))) |
+                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int16_t>(v >> 16)))) << 16);
             break;
-        case NTERP_EOP_V2U16_TO_V2F16:
-            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint16_t>(raw_s0 & 0xFFFFu)))) |
-                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint16_t>(raw_s0 >> 16)))) << 16);
+        }
+        case NTERP_EOP_V2U16_TO_V2F16: {
+            uint32_t v = nterp_stage_a_v2i16(raw_s0, insn.swz[0], false);
+            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint16_t>(v & 0xFFFFu)))) |
+                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint16_t>(v >> 16)))) << 16);
             break;
-        case NTERP_EOP_V2S8_TO_V2F16:
-            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int8_t>(raw_s0 & 0xFFu)))) |
-                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int8_t>((raw_s0 >> 8) & 0xFFu)))) << 16);
+        }
+        case NTERP_EOP_V2S8_TO_V2F16: {
+            uint8_t sw = (insn.swz[0] >= 4u) ? insn.swz[0] : 12u;
+            uint32_t v = nterp_stage_a_v2i16(raw_s0, sw, true);
+            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int16_t>(v & 0xFFFFu)))) |
+                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<int16_t>(v >> 16)))) << 16);
             break;
-        case NTERP_EOP_V2U8_TO_V2F16:
-            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint8_t>(raw_s0 & 0xFFu)))) |
-                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint8_t>((raw_s0 >> 8) & 0xFFu)))) << 16);
+        }
+        case NTERP_EOP_V2U8_TO_V2F16: {
+            uint8_t sw = (insn.swz[0] >= 4u) ? insn.swz[0] : 12u;
+            uint32_t v = nterp_stage_a_v2i16(raw_s0, sw, false);
+            res = static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint16_t>(v & 0xFFFFu)))) |
+                  (static_cast<uint32_t>(f32_to_f16(static_cast<float>(static_cast<uint16_t>(v >> 16)))) << 16);
             break;
-        case NTERP_EOP_V2S8_TO_V2S16:
-            res = static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>(raw_s0 & 0xFFu)))) |
-                  (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>((raw_s0 >> 8) & 0xFFu)))) << 16);
+        }
+        case NTERP_EOP_V2S8_TO_V2S16: {
+            uint8_t sw = (insn.swz[0] >= 4u) ? insn.swz[0] : 12u;
+            res = nterp_stage_a_v2i16(raw_s0, sw, true);
             break;
-        case NTERP_EOP_V2U8_TO_V2U16:
-            res = (raw_s0 & 0xFFu) | (((raw_s0 >> 8) & 0xFFu) << 16);
+        }
+        case NTERP_EOP_V2U8_TO_V2U16: {
+            uint8_t sw = (insn.swz[0] >= 4u) ? insn.swz[0] : 12u;
+            res = nterp_stage_a_v2i16(raw_s0, sw, false);
             break;
+        }
         default:
             res = s0;
             break;
