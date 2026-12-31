@@ -437,7 +437,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stdout.write(format_shell_command(delta, cmd))
         print(
             f"# mode={mode_label} bake_bcn={bake_enabled} lead_in={extra_lead_in} "
-            f"optimize={args.optimize} out={out_path}"
+            f"memory_tracking={args.memory_tracking} optimize={args.optimize} out={out_path}"
         )
         return 0
 
@@ -513,6 +513,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_gfxr=out_path,
             icd=args.bake_icd or args.icd,
             compression=args.compression,
+            memory_tracking=args.memory_tracking,
             prefix=prefix,
             optimize=args.optimize,
             no_aliasing_metadata=args.no_aliasing_metadata,

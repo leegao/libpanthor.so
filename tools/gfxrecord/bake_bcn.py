@@ -52,6 +52,7 @@ def build_bake_env(
     raw_baked_path: Path,
     frames_spec: str,
     compression: str = "LZ4",
+    memory_tracking: str = "page_guard",
     log_level: str = "info",
     extra_env: Sequence[str] = (),
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
@@ -80,9 +81,11 @@ def build_bake_env(
     set_var("GFXRECON_CAPTURE_FILE_TIMESTAMP", "false")
     set_var("GFXRECON_CAPTURE_COMPRESSION_TYPE", compression)
     set_var("GFXRECON_CAPTURE_FRAMES", frames_spec)
-    # Avoid page_guard SIGSEGV/overhead on large BCn->RGBA8 state loads;
-    # the trimmed frame-2 state snapshot reads back live GPU state directly.
-    set_var("GFXRECON_MEMORY_TRACKING_MODE", "unassisted")
+    # Default to page_guard so trimmed captures do not replay full raw
+    # FillMemory writes over driver-internal metadata (e.g. AFBC headers).
+    # Pass --memory-tracking unassisted only as an explicit workaround if
+    # page_guard triggers SIGSEGV/overhead on a large state load.
+    set_var("GFXRECON_MEMORY_TRACKING_MODE", memory_tracking)
     set_var("GFXRECON_LOG_LEVEL", log_level)
 
     for item in extra_env:
@@ -102,6 +105,7 @@ def bake_bcn_trace(
     frames_spec: Optional[str] = None,
     compression: str = "LZ4",
     memory_mode: str = "rebind",
+    memory_tracking: str = "page_guard",
     prefix: Optional[Path] = None,
     optimize: bool = True,
     no_aliasing_metadata: bool = False,
@@ -176,6 +180,7 @@ def bake_bcn_trace(
         raw_baked_path=raw_baked_path,
         frames_spec=frames_spec,
         compression=compression,
+        memory_tracking=memory_tracking,
         log_level=log_level,
         extra_env=extra_env,
     )
@@ -183,6 +188,7 @@ def bake_bcn_trace(
     print(f"[bake_bcn] Input:  {input_gfxr}", file=sys.stderr)
     print(f"[bake_bcn] ICD:    {icd_manifest}", file=sys.stderr)
     print(f"[bake_bcn] Frames: {frames_spec} (skipping frame 1 so BCn decode finishes)", file=sys.stderr)
+    print(f"[bake_bcn] MemTrk: {memory_tracking}", file=sys.stderr)
     print(f"[bake_bcn] Output: {output_gfxr}", file=sys.stderr)
 
     t0 = time.monotonic()
@@ -287,6 +293,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="gfxrecon-replay memory translation mode (default: rebind).",
     )
     p.add_argument(
+        "--memory-tracking",
+        default="page_guard",
+        choices=("page_guard", "assisted", "unassisted"),
+        help="GFXRECON_MEMORY_TRACKING_MODE for the re-capture (default: page_guard).",
+    )
+    p.add_argument(
         "--optimize",
         dest="optimize",
         action="store_true",
@@ -365,12 +377,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raw_baked_path=Path(f"/tmp/gfxrecord_bake_dryrun/{out_path.stem}_baked_raw.gfxr"),
             frames_spec=frames_spec,
             compression=args.compression,
+            memory_tracking=args.memory_tracking,
             log_level=args.log_level,
             extra_env=args.env,
         )
         cmd = [str(replay_bin), "--remove-unsupported", "-m", args.memory_mode, str(input_path)]
         sys.stdout.write(format_shell_command(delta, cmd))
-        print(f"# frames={frames_spec} optimize={args.optimize} out={out_path}")
+        print(
+            f"# frames={frames_spec} memory_tracking={args.memory_tracking} "
+            f"optimize={args.optimize} out={out_path}"
+        )
         return 0
 
     return bake_bcn_trace(
@@ -380,6 +396,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         frames_spec=args.frames,
         compression=args.compression,
         memory_mode=args.memory_mode,
+        memory_tracking=args.memory_tracking,
         prefix=prefix,
         optimize=args.optimize,
         no_aliasing_metadata=args.no_aliasing_metadata,

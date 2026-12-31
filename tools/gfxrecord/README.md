@@ -31,7 +31,7 @@ python3 tools/gfxrecord/record.py /path/to/game.exe --icd host --f12 --frame-cou
 
 Pass `--no-bake-bcn` to skip the BCn-to-uncompressed bake pass, `--no-optimize` to skip `gfxrecon-optimize`, or `--keep-raw` to retain the raw `.gfxr` alongside the optimized output.
 
-To bake BCn textures in an existing `.gfxr` offline:
+To bake BCn textures in an existing `.gfxr` offline (defaults to `--memory-tracking page_guard`; `record.py` auto-propagates its `--memory-tracking` setting):
 
 ```bash
 python3 tools/gfxrecord/bake_bcn.py gfxr/spiritfall_gameplay_radv_frames2000-2004.gfxr \
