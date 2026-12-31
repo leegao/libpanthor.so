@@ -3,13 +3,31 @@ name: Profile Going Under on Lavapipe (CI)
 on:
   workflow_dispatch:
     inputs:
+      driver:
+        description: 'Driver to profile (panvk or ddk_r54p3)'
+        required: false
+        default: 'panvk'
+        type: choice
+        options:
+          - panvk
+          - ddk_r54p3
       samples_release_tag:
         description: 'GitHub release tag hosting sample .gfxr captures'
         required: false
         default: 'gfxreconstruct-samples'
         type: string
+      sample_file:
+        description: 'Sample .gfxr or .gfxr.tar.xz filename in samples_release_tag'
+        required: false
+        default: 'going_under_radv_f12_5f_nobcn.gfxr.tar.xz'
+        type: string
+      trace_url:
+        description: 'Optional direct .gfxr or .tar.xz URL override (overrides samples_release_tag + sample_file)'
+        required: false
+        default: ''
+        type: string
       screenshot_frames:
-        description: 'Frame range to replay (e.g. 1-4)'
+        description: 'Frame range to replay/screenshot (e.g. 1-4)'
         required: false
         default: '1-4'
         type: string
@@ -53,7 +71,7 @@ permissions:
 
 jobs:
   profile:
-    name: Going Under — PanVK + LVP full profile
+    name: ${{ inputs.sample_file || 'going_under' }} — ${{ inputs.driver || 'panvk' }} + LVP full profile
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -119,9 +137,12 @@ jobs:
           } > "$PWD/prof_out/env_info.txt" 2>&1
           cat "$PWD/prof_out/env_info.txt"
 
-      - name: Download predownloaded archives and going_under trace
+      - name: Download predownloaded archives and sample trace
         env:
+          DRIVER: ${{ inputs.driver || 'panvk' }}
           SAMPLES_RELEASE_TAG: ${{ inputs.samples_release_tag || 'gfxreconstruct-samples' }}
+          SAMPLE_FILE: ${{ inputs.sample_file || 'going_under_radv_f12_5f_nobcn.gfxr.tar.xz' }}
+          TRACE_URL_OVERRIDE: ${{ inputs.trace_url || '' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p predownloaded traces
@@ -144,41 +165,77 @@ jobs:
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
-          bash tools/package_panvk.sh -0
-
-          TRACE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${SAMPLES_RELEASE_TAG}/going_under_radv_f12_5f_nobcn.gfxr.tar.xz"
-          download "$TRACE_URL" traces/sample.tar.xz
-          rm -rf traces/extracted
-          mkdir -p traces/extracted
-          tar -xJf traces/sample.tar.xz -C traces/extracted
-          EXTRACTED_GFXR="$(ls -1t traces/extracted/gfxr/*.gfxr 2>/dev/null | head -n 1 || true)"
-          if [ -z "$EXTRACTED_GFXR" ] || [ ! -s "$EXTRACTED_GFXR" ]; then
-            echo "ERROR: no gfxr/*.gfxr found inside traces/sample.tar.xz" >&2
-            find traces/extracted -maxdepth 3 -ls >&2 || true
-            exit 1
+          if [ "$DRIVER" = "panvk" ]; then
+            bash tools/package_panvk.sh -0
+          else
+            bash tools/package_ddk_r54p3.sh
           fi
-          mv "$EXTRACTED_GFXR" traces/sample.gfxr
-          rm -rf traces/extracted traces/sample.tar.xz
 
-      - name: Provision PanVK ICD, GFXReconstruct, and upstream kernel sources
+          if [ -n "$TRACE_URL_OVERRIDE" ]; then
+            TRACE_URL="$TRACE_URL_OVERRIDE"
+          else
+            TRACE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${SAMPLES_RELEASE_TAG}/${SAMPLE_FILE}"
+          fi
+          case "$TRACE_URL" in
+            *.tar.xz|*.tar.xz\?*)
+              download "$TRACE_URL" traces/sample.tar.xz
+              rm -rf traces/extracted
+              mkdir -p traces/extracted
+              tar -xJf traces/sample.tar.xz -C traces/extracted
+              EXTRACTED_GFXR="$(ls -1t traces/extracted/gfxr/*.gfxr 2>/dev/null | head -n 1 || true)"
+              if [ -z "$EXTRACTED_GFXR" ] || [ ! -s "$EXTRACTED_GFXR" ]; then
+                EXTRACTED_GFXR="$(find traces/extracted -type f -name '*.gfxr' | head -n 1 || true)"
+              fi
+              if [ -z "$EXTRACTED_GFXR" ] || [ ! -s "$EXTRACTED_GFXR" ]; then
+                echo "ERROR: no .gfxr found inside traces/sample.tar.xz" >&2
+                find traces/extracted -maxdepth 3 -ls >&2 || true
+                exit 1
+              fi
+              echo "Selected extracted trace: $EXTRACTED_GFXR"
+              mv "$EXTRACTED_GFXR" traces/sample.gfxr
+              rm -rf traces/extracted traces/sample.tar.xz
+              ;;
+            *)
+              download "$TRACE_URL" traces/sample.gfxr
+              ;;
+          esac
+
+      - name: Provision driver ICD, GFXReconstruct, and upstream kernel sources
+        env:
+          DRIVER: ${{ inputs.driver || 'panvk' }}
         run: |
+          if [ "$DRIVER" = "panvk" ]; then
+            PREBUILT_TARGET="vulkan_panfrost"
+          else
+            PREBUILT_TARGET="ddk_r54p3"
+          fi
           python3 tools/setup_prebuilts.py --only upstream --strict
-          python3 tools/setup_prebuilts.py --only vulkan_panfrost --strict
+          python3 tools/setup_prebuilts.py --only "$PREBUILT_TARGET" --strict
           python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
 
-      - name: Build panthor_emu (RelWithDebInfo)
+      - name: Build kernel emulator (RelWithDebInfo)
+        env:
+          DRIVER: ${{ inputs.driver || 'panvk' }}
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPANTHOR_BUILD_KERNEL_EMUS=ON
-          cmake --build build -j"$(nproc)" --target panthor_emu
-          test -f build/libpanthor_emu.so
+          if [ "$DRIVER" = "panvk" ]; then
+            cmake --build build -j"$(nproc)" --target panthor_emu
+            test -f build/libpanthor_emu.so
+          else
+            cmake --build build -j"$(nproc)" --target mali_kbase_emu VkLayer_panthor_spv_legalize
+            test -f build/mali_kbase_ko/libmali_kbase_emu.so
+            test -f build/tools/spv_legalize_layer/libVkLayer_panthor_spv_legalize.so
+            test -f build/tools/spv_legalize_layer/VkLayer_panthor_spv_legalize.json
+          fi
 
-      - name: Run instrumented going_under replay on Lavapipe
+      - name: Run instrumented replay on Lavapipe
         id: replay
         env:
+          DRIVER: ${{ inputs.driver || 'panvk' }}
           SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || '1-4' }}
           TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
           DUMP_SHADERS: ${{ inputs.dump_shaders }}
@@ -313,15 +370,10 @@ jobs:
           # Run replay (passing env explicitly inside sudo because sudo -E is disabled on Ubuntu runners)
           REPLAY_ENV=(
             "HOME=$HOME"
-            "LD_LIBRARY_PATH=$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             "VK_LOADER_LAYERS_DISABLE=~implicit~"
             "VK_LOADER_LAYERS_ENABLE=VK_LAYER_BCN_BCnLayer"
             "ENABLE_BCN_COMPUTE=1"
             "VULKEND_HOST_ICD=$VULKEND_HOST_ICD"
-            "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1"
-            "VK_ICD_FILENAMES=$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json"
-            "PANTHOR_EMU_FW_DIR=$PWD/firmware"
-            "LD_PRELOAD=$PWD/build/libpanthor_emu.so"
             "PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND"
             "PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=$PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK"
             "PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP"
@@ -335,6 +387,27 @@ jobs:
             "MALI_AOT_ICD_LOG=$MALI_AOT_ICD_LOG"
             "MALI_EMU_LOG_LEVEL=$MALI_EMU_LOG_LEVEL"
           )
+          if [ "$DRIVER" = "panvk" ]; then
+            REPLAY_ENV+=(
+              "LD_LIBRARY_PATH=$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1"
+              "VK_ICD_FILENAMES=$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json"
+              "PANTHOR_EMU_FW_DIR=$PWD/firmware"
+              "LD_PRELOAD=$PWD/build/libpanthor_emu.so"
+            )
+          else
+            DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
+            SPV_LEGALIZE_DIR="$PWD/build/tools/spv_legalize_layer"
+            REPLAY_ENV+=(
+              "LD_LIBRARY_PATH=$DDK_DIR:$PWD/build/mali_kbase_ko:$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              "VK_ADD_LAYER_PATH=$SPV_LEGALIZE_DIR${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+              "VK_INSTANCE_LAYERS=VK_LAYER_PANTHOR_spv_legalize${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
+              "MALI_VULKAN_ICD_AUTO_BOOTSTRAP=1"
+              "MALI_VULKAN_ICD_DDK_SO=$DDK_DIR/libGLES_mali.so"
+              "VK_ICD_FILENAMES=$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json"
+              "LD_PRELOAD=$PWD/build/mali_kbase_ko/libmali_kbase_emu.so"
+            )
+          fi
           if [ "$DUMP_SHADERS" = "true" ]; then
             REPLAY_ENV+=("VALHALL2SPIRV_DUMP_DIR=$PWD/prof_out/shaders")
           fi
@@ -348,7 +421,7 @@ jobs:
           # Also pass any extra env_overrides into REPLAY_ENV
           while IFS='=' read -r k v; do
             case "$k" in
-              PANTHOR_*|VULKEND_*|VALHALL2SPIRV_*|LP_*|MESA_*|GALLIVM_*|RADV_*)
+              PANTHOR_*|VULKEND_*|VALHALL2SPIRV_*|MALI_*|LP_*|MESA_*|GALLIVM_*|RADV_*)
                 REPLAY_ENV+=("$k=$v")
                 ;;
             esac
@@ -1165,12 +1238,17 @@ jobs:
       - name: Write job summary
         if: always()
         env:
+          DRIVER: ${{ inputs.driver || 'panvk' }}
+          SAMPLE_FILE: ${{ inputs.trace_url || inputs.sample_file || 'going_under_radv_f12_5f_nobcn.gfxr.tar.xz' }}
+          SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || '1-4' }}
           ELAPSED_SECONDS: ${{ steps.replay.outputs.elapsed_seconds }}
           EXIT_CODE: ${{ steps.replay.outputs.exit_code }}
         run: |
           {
-            echo "## Going Under — Lavapipe Profile (Run \`${GITHUB_RUN_ID}\`)"
+            echo "## Lavapipe Profile — \`${DRIVER}\` (Run \`${GITHUB_RUN_ID}\`)"
             echo ""
+            echo "- **Sample:** \`${SAMPLE_FILE}\`"
+            echo "- **Frames:** \`${SCREENSHOT_FRAMES}\`"
             echo "- **Replay elapsed:** \`${ELAPSED_SECONDS:-?}s\`"
             echo "- **Replay exit code:** \`${EXIT_CODE:-?}\`"
             echo ""
