@@ -1,3 +1,4 @@
+#include "nterp/nterp_vulkend_adapter.h"
 #include "nterp/nterp_csf_bridge.h"
 #include "../src/nterp_csf_gfx.h"
 #include "nterp_decode_gen.h"
@@ -1565,6 +1566,36 @@ int main() {
         unsetenv("PANTHOR_NTERP_SMALL_COMPUTE_MAX_THREADS");
         unsetenv("PANTHOR_NTERP_SMALL_COMPUTE_MIN_BYTES");
         std::printf("[PASS] v211 small-thread/large-IR compute nterp routing heuristic & env overrides\n");
+    }
+
+    {
+        /* v212 Workstream 1: Verify NterpVulkendAdapter page-coalesced dirty-range tracking
+         * and overflow handling, plus safe vulkend_invalidate_guest_ranges(NULL, ...) handling. */
+        nterp::NterpVulkendAdapter ad{};
+        ad.record_dirty_range(0x100040ULL, 16u);
+        ad.record_dirty_range(0x100800ULL, 64u); /* same 4 KiB page -> coalesced */
+        ad.record_dirty_range(0x101000ULL, 32u); /* contiguous next page -> coalesced */
+        assert(!ad.dirty_ranges_overflowed);
+        assert(ad.dirty_ranges.size() == 1u);
+        assert(ad.dirty_ranges[0].va_start == 0x100000ULL);
+        assert(ad.dirty_ranges[0].va_end == 0x102000ULL);
+
+        ad.record_dirty_range(0x200000ULL, 4u); /* disjoint page */
+        assert(ad.dirty_ranges.size() == 2u);
+        assert(ad.dirty_ranges[1].va_start == 0x200000ULL);
+        assert(ad.dirty_ranges[1].va_end == 0x201000ULL);
+
+        /* Overflow cap (>64 disjoint pages) switches cleanly to full-AS invalidation. */
+        for (uint64_t i = 0; i < 70u; ++i) {
+            ad.record_dirty_range(0x400000ULL + i * 0x2000ULL, 4u);
+        }
+        assert(ad.dirty_ranges_overflowed);
+
+        /* Null-safe API contract check. */
+        vulkend_guest_range_t gr{0x100000ULL, 0x102000ULL};
+        vulkend_invalidate_guest_ranges(nullptr, 0u, &gr, 1u);
+        vulkend_invalidate_guest_ranges(nullptr, UINT32_MAX, nullptr, 0u);
+        std::printf("[PASS] v212 nterp dirty-range coalescing/overflow & vulkend_invalidate_guest_ranges API\n");
     }
 
     return 0;

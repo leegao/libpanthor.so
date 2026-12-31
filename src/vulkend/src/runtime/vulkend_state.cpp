@@ -6624,11 +6624,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         has_shader_object_ && env_.shader_object_enabled && !use_legacy_rp &&
         has_eds1_ && has_eds2_ && has_eds3_ && vk_.cmd_bind_shaders_ext;
     const bool try_direct_desc = env_.direct_desc_fastpath && !can_use_shader_obj;
+    const bool try_pka_aligned4 = try_direct_desc && env_.direct_pka_aligned4;
     vs_req.enable_direct_desc_fastpath = try_direct_desc;
     fs_req.enable_direct_desc_fastpath = try_direct_desc;
+    vs_req.direct_pka_aligned4 = try_pka_aligned4;
+    fs_req.direct_pka_aligned4 = try_pka_aligned4;
     const uint64_t base_state_hash = state_hash;
-    const uint64_t active_state_hash =
+    const uint64_t direct_state_hash =
         try_direct_desc ? (base_state_hash ^ 0x9E3779B97F4A7C15ULL) : base_state_hash;
+    const uint64_t active_state_hash =
+        try_pka_aligned4 ? (direct_state_hash ^ 0x517CC1B727220A95ULL) : direct_state_hash;
 
     const auto t_gfx_pso0 = prof_fine ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
@@ -7818,6 +7823,37 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             direct_ok = resolve_pka_slot(pkt, *dir_fs_ptr, static_cast<uint32_t>(pso.fs_direct_pka_base_binding) + i);
         }
 
+        /* Runtime 4-byte alignment guard for FAU-sourced direct LD_PKA byte offsets. */
+        if (direct_ok && try_pka_aligned4 &&
+            (pso.vs_direct_pka_off_count > 0u || pso.fs_direct_pka_off_count > 0u)) {
+            bool align4_ok = true;
+            for (uint32_t i = 0u; align4_ok && i < pso.vs_direct_pka_off_count; ++i) {
+                const uint16_t w = pso.vs_direct_pka_off_fau_words[i];
+                uint32_t off_val = 0u;
+                if (w < VULKEND_MAX_STAGE_FAU_WORDS) {
+                    off_val = (pass->vs_fau_words && w < vs_fau_n) ? pass->vs_fau_words[w] : 0u;
+                } else {
+                    const uint32_t vw = static_cast<uint32_t>(w - VULKEND_MAX_STAGE_FAU_WORDS);
+                    off_val = (vary_src && vw < vary_cnt) ? vary_src[vw] : 0u;
+                }
+                if ((off_val & 3u) != 0u) align4_ok = false;
+            }
+            for (uint32_t i = 0u; align4_ok && i < pso.fs_direct_pka_off_count; ++i) {
+                const uint16_t w = pso.fs_direct_pka_off_fau_words[i];
+                const uint32_t off_val = (pass->fs_fau_words && w < fs_fau_n) ? pass->fs_fau_words[w] : 0u;
+                if ((off_val & 3u) != 0u) align4_ok = false;
+            }
+            if (!align4_ok) {
+                vs_req.direct_pka_aligned4 = false;
+                fs_req.direct_pka_aligned4 = false;
+                if (!shader_cache_.get_or_create_graphics(&vs_req, &fs_req, direct_state_hash, &pipe_ci,
+                                                          &pso, stats, &illegal_enc)) {
+                    cleanup();
+                    return fail_early("exec_gfx_direct_pka_align4_fallback");
+                }
+            }
+        }
+
         if (direct_ok) {
             use_direct_set1 = true;
             prof_totals_.direct_pka_draws++;
@@ -7834,6 +7870,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             prof_totals_.direct_pka_fallbacks++;
             vs_req.enable_direct_desc_fastpath = false;
             fs_req.enable_direct_desc_fastpath = false;
+            vs_req.direct_pka_aligned4 = false;
+            fs_req.direct_pka_aligned4 = false;
             if (!shader_cache_.get_or_create_graphics(&vs_req, &fs_req, base_state_hash, &pipe_ci,
                                                       &pso, stats, &illegal_enc)) {
                 cleanup();

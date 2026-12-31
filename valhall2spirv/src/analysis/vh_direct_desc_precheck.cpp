@@ -125,6 +125,20 @@ void scan_cfg_direct_desc(const VhCfg &cfg,
                         slot.load_count = 1u;
                         plan.pka_slots.push_back(slot);
                     }
+                    const uint32_t xfer_bytes = rule.mem_bytes ? static_cast<uint32_t>(rule.mem_bytes) : 4u;
+                    const bool off_is_fau = (insn.num_srcs >= 1u && insn.src[0] >= 0x80u && insn.src[0] <= 0xBFu);
+                    if (off_is_fau && xfer_bytes >= 4u && (xfer_bytes & 3u) == 0u && !plan.pka_off_fau_overflow) {
+                        const uint16_t off_word = static_cast<uint16_t>(
+                            fau_word_offset + resolve_fau_word_index(page, insn.src[0]));
+                        if (std::find(plan.pka_off_fau_words.begin(), plan.pka_off_fau_words.end(), off_word) ==
+                            plan.pka_off_fau_words.end()) {
+                            if (plan.pka_off_fau_words.size() < 32u) {
+                                plan.pka_off_fau_words.push_back(off_word);
+                            } else {
+                                plan.pka_off_fau_overflow = true;
+                            }
+                        }
+                    }
                 } else {
                     ++plan.pka_dynamic;
                 }

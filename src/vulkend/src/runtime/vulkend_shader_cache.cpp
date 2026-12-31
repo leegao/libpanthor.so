@@ -15,7 +15,7 @@
 namespace {
 
 constexpr uint32_t kSpvDiskMagic = 0x53505643u; /* "SPVC" */
-constexpr uint32_t kSpvDiskAbiVersion = 7u;
+constexpr uint32_t kSpvDiskAbiVersion = 8u;
 
 struct DiskSpvHeader {
     uint32_t magic;
@@ -33,8 +33,10 @@ struct DiskSpvHeader {
     uint32_t flags; /* bit0:bda bit1:wls bit2:discard bit3:frag_depth */
     uint8_t direct_desc_tier;
     uint8_t direct_pka_slot_count;
-    uint16_t direct_pka_reserved;
+    uint8_t direct_pka_off_count;
+    uint8_t direct_pka_reserved;
     uint16_t direct_pka_fau_words[16];
+    uint16_t direct_pka_off_fau_words[32];
     uint64_t compiler_build_hash;
     uint64_t spv_fnv1a;
 };
@@ -54,7 +56,7 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
     mix(kSpvDiskAbiVersion);
     mix(req->abi_version);
     /* v157 P7.2a: bump codegen epoch so stale DontInline fn_bda_translate disk cache entries refresh. */
-    const uint32_t spv_codegen_epoch = 180u;
+    const uint32_t spv_codegen_epoch = 181u;
     mix(spv_codegen_epoch);
     mix(compiler_build_hash);
     mix(req->gpu_arch);
@@ -84,6 +86,7 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
                      (req->enable_bda_tlb ? 128u : 0u) |
                      (req->enable_bda_tlb_subgroup ? 65536u : 0u) |
                      (req->enable_direct_desc_fastpath ? 131072u : 0u) |
+                     (req->direct_pka_aligned4 ? 262144u : 0u) |
                      (static_cast<uint32_t>(req->frag_rt_uint_mask) << 8);
     mix(bools);
     mix(req->idvs_vary_fau_offset_words);
@@ -311,6 +314,8 @@ static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t
     out_meta->direct_desc_tier = hdr.direct_desc_tier;
     out_meta->direct_pka_slot_count = hdr.direct_pka_slot_count;
     std::memcpy(out_meta->direct_pka_fau_words, hdr.direct_pka_fau_words, sizeof(hdr.direct_pka_fau_words));
+    out_meta->direct_pka_off_count = hdr.direct_pka_off_count;
+    std::memcpy(out_meta->direct_pka_off_fau_words, hdr.direct_pka_off_fau_words, sizeof(hdr.direct_pka_off_fau_words));
     return true;
 }
 
@@ -363,8 +368,10 @@ static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_h
                 (static_cast<uint32_t>(written_rt_mask) << 8u);
     hdr.direct_desc_tier = spv.direct_desc_tier;
     hdr.direct_pka_slot_count = spv.direct_pka_slot_count;
+    hdr.direct_pka_off_count = spv.direct_pka_off_count;
     hdr.direct_pka_reserved = 0u;
     std::memcpy(hdr.direct_pka_fau_words, spv.direct_pka_fau_words, sizeof(hdr.direct_pka_fau_words));
+    std::memcpy(hdr.direct_pka_off_fau_words, spv.direct_pka_off_fau_words, sizeof(hdr.direct_pka_off_fau_words));
     hdr.compiler_build_hash = compiler_build_hash;
     hdr.spv_fnv1a = fnv1a_update(14695981039346656037ULL, spv.words,
                                  spv.word_count * sizeof(uint32_t));
@@ -888,6 +895,8 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     pso.direct_desc_tier = meta.direct_desc_tier;
     pso.direct_pka_slot_count = meta.direct_pka_slot_count;
     std::memcpy(pso.direct_pka_fau_words, meta.direct_pka_fau_words, sizeof(pso.direct_pka_fau_words));
+    pso.direct_pka_off_count = meta.direct_pka_off_count;
+    std::memcpy(pso.direct_pka_off_fau_words, meta.direct_pka_off_fau_words, sizeof(pso.direct_pka_off_fau_words));
 
     VkPipelineShaderStageCreateInfo stage_ci{};
     stage_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1162,6 +1171,10 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     pso.fs_direct_pka_base_binding = (fs_meta.direct_pka_slot_count > 0u) ? fs_direct_base : 0u;
     std::memcpy(pso.vs_direct_pka_fau_words, vs_meta.direct_pka_fau_words, sizeof(pso.vs_direct_pka_fau_words));
     std::memcpy(pso.fs_direct_pka_fau_words, fs_meta.direct_pka_fau_words, sizeof(pso.fs_direct_pka_fau_words));
+    pso.vs_direct_pka_off_count = vs_meta.direct_pka_off_count;
+    pso.fs_direct_pka_off_count = fs_meta.direct_pka_off_count;
+    std::memcpy(pso.vs_direct_pka_off_fau_words, vs_meta.direct_pka_off_fau_words, sizeof(pso.vs_direct_pka_off_fau_words));
+    std::memcpy(pso.fs_direct_pka_off_fau_words, fs_meta.direct_pka_off_fau_words, sizeof(pso.fs_direct_pka_off_fau_words));
     if (pso.uses_bda_store) {
         static const int prof_lvl = []() {
             const char *e = std::getenv("VULKEND_PROFILE");

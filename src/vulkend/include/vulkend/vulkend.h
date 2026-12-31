@@ -208,6 +208,22 @@ int vulkend_try_flush_va_range_lockfree(struct vulkend_device *dev, uint32_t as_
                                         uint64_t guest_va, size_t size_bytes,
                                         uint64_t max_tl_cap);
 
+typedef struct vulkend_guest_range {
+    uint64_t va_start;
+    uint64_t va_end; /* exclusive */
+} vulkend_guest_range_t;
+
+/**
+ * Invalidates cached resident-surface, host-buffer, and SRDT metadata for guest
+ * VA ranges modified directly in guest RAM outside vulkend (e.g. by software
+ * nterp compute dispatches). Passing ranges == NULL or count == 0 invalidates
+ * all cached entries for as_nr (or all address spaces when as_nr == UINT32_MAX).
+ */
+void vulkend_invalidate_guest_ranges(struct vulkend_device *dev,
+                                     uint32_t as_nr,
+                                     const vulkend_guest_range_t *ranges,
+                                     size_t count);
+
 /**
  * Registers a contiguous host-virtual physical memory slab (e.g. ukshim_phys_arena)
  * for persistent UMA zero-copy BDA via VK_EXT_external_memory_host.

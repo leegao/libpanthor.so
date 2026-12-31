@@ -122,6 +122,7 @@ typedef struct vulkend_shader_request {
     bool enable_bda_tlb;            /* P3.4 (v149): 2-slot per-invocation BDA software TLB */
     bool enable_bda_tlb_subgroup;   /* P3.4 (v149): wavefront-uniform subgroup broadcast BDA walk */
     bool enable_direct_desc_fastpath; /* Fast-pass pre-check: lower eligible resources to native descriptors */
+    bool direct_pka_aligned4;         /* Assume FAU-sourced direct LD_PKA byte offsets are 4-byte aligned (runtime-guarded) */
     vulkend_descriptor_layout_t descriptor_layout;
     const vulkend_diagnostics_sink_t *diag_sink;
 } vulkend_shader_request_t;
@@ -149,6 +150,8 @@ typedef struct vulkend_spirv_output {
     uint8_t direct_desc_tier;
     uint8_t direct_pka_slot_count;
     uint16_t direct_pka_fau_words[16];
+    uint8_t direct_pka_off_count;
+    uint16_t direct_pka_off_fau_words[32];
 } vulkend_spirv_output_t;
 
 struct vulkend_dispatch_ctx;

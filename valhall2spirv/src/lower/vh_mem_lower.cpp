@@ -1816,7 +1816,8 @@ void VhMemLower::emit_array_store_u32(SpvId arr_var, spv::StorageClass sc,
 
 void VhMemLower::emit_ssbo_load_vec(SpvId ssbo_var, SpvId byte_off_u32,
                                     uint32_t xfer_bytes, bool sign_ext,
-                                    uint32_t nregs, SpvId *out_words) {
+                                    uint32_t nregs, SpvId *out_words,
+                                    bool assume_align4) {
     if (nregs == 0u) return;
     if (nregs > 4u) nregs = 4u;
 
@@ -1883,6 +1884,19 @@ void VhMemLower::emit_ssbo_load_vec(SpvId ssbo_var, SpvId byte_off_u32,
             SpvId hi = mod_.emit_shift_left_logical(t_u32_, raw[r + 1u], c_inv);
             SpvId val = mod_.emit_bitwise_or(t_u32_, lo, hi);
             out_words[r] = (xfer_bytes < 4u && r == 0u) ? apply_subword_mask(val) : val;
+        }
+        return;
+    }
+
+    // Aligned dynamic byte offset fast path: statically proven 4-byte alignment
+    // (SpvModule::is_known_align4_u32) or runtime-guarded FAU alignment (direct_pka_aligned4)
+    // eliminates the 31-36 insn unaligned funnel-shift ladder and extra (nregs+1)th SSBO load.
+    if (xfer_bytes >= 4u && (xfer_bytes & 3u) == 0u &&
+        (assume_align4 || mod_.is_known_align4_u32(byte_off_u32))) {
+        const SpvId w_base = mod_.emit_shift_right_logical(t_u32_, byte_off_u32, mod_.const_u32(2u));
+        for (uint32_t r = 0u; r < nregs; ++r) {
+            const SpvId w_idx = (r == 0u) ? w_base : mod_.emit_i_add(t_u32_, w_base, mod_.const_u32(r));
+            out_words[r] = load_word(w_idx);
         }
         return;
     }
@@ -2433,8 +2447,12 @@ bool VhMemLower::lower_ld_pka(VhLowerCtx &ctx, const VhInsn &insn,
             srt_ssbos_[static_cast<uint32_t>(bind)].valid()) {
             const SpvId ssbo = srt_ssbos_[static_cast<uint32_t>(bind)];
             const uint32_t nregs = std::min<uint32_t>((xfer_bytes + 3u) / 4u, 4u);
+            const bool off_is_fau = (insn.num_srcs >= 1u && insn.src[0] >= 0x80u && insn.src[0] <= 0xBFu);
+            const bool assume_align4 =
+                direct_pka_aligned4_ && off_is_fau && xfer_bytes >= 4u && (xfer_bytes & 3u) == 0u &&
+                !direct_desc_plan_->pka_off_fau_overflow;
             SpvId words[4];
-            emit_ssbo_load_vec(ssbo, byte_off, xfer_bytes, sign_ext, nregs, words);
+            emit_ssbo_load_vec(ssbo, byte_off, xfer_bytes, sign_ext, nregs, words, assume_align4);
             for (uint32_t r = 0u; r < nregs && sr_reg + r < 64u; ++r) {
                 ctx.regs().write_gpr32(static_cast<uint8_t>(sr_reg + r), words[r]);
                 invalidate_reg(static_cast<uint8_t>(sr_reg + r));

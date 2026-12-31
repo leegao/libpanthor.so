@@ -157,6 +157,9 @@ public:
     /** Marks a compute workgroup as single-threaded (1x1x1) so BARRIER lowers to OpMemoryBarrier. */
     void set_single_thread_wg(bool v) noexcept { single_thread_wg_ = v; }
 
+    /** Enables 4-byte aligned word-load fast path for FAU-offset direct LD_PKA loads. */
+    void set_direct_pka_aligned4(bool v) noexcept { direct_pka_aligned4_ = v; }
+
     using IdvsOutputWriter = std::function<void(bool is_pos_buf, uint32_t byte_off, uint32_t xfer_bytes, const SpvId words[4])>;
     void set_idvs_output_writer(IdvsOutputWriter fn) { idvs_output_writer_ = std::move(fn); }
 
@@ -293,7 +296,8 @@ private:
     SpvId emit_ssbo_load_bytes(SpvId ssbo_var, SpvId byte_off_u32, uint32_t xfer_bytes,
                                bool sign_ext, uint32_t word_idx);
     void emit_ssbo_load_vec(SpvId ssbo_var, SpvId byte_off_u32, uint32_t xfer_bytes,
-                            bool sign_ext, uint32_t nregs, SpvId *out_words);
+                            bool sign_ext, uint32_t nregs, SpvId *out_words,
+                            bool assume_align4 = false);
     void emit_ssbo_store_bytes(SpvId ssbo_var, SpvId byte_off_u32, uint32_t xfer_bytes,
                                const SpvId *words, uint32_t nregs);
     SpvId emit_array_load_u32(SpvId arr_var, spv::StorageClass sc, uint32_t arr_words, SpvId word_idx);
@@ -389,6 +393,7 @@ private:
     std::unordered_map<uint64_t, SrtPkaCacheEntry> srt_pka_cache_;
     const VhDirectDescPlan *direct_desc_plan_ = nullptr;
     bool single_thread_wg_ = false;
+    bool direct_pka_aligned4_ = false;
 };
 
 }  // namespace v2s

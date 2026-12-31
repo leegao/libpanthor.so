@@ -47,6 +47,8 @@ struct VhDirectDescPlan {
     bool needs_bda = true;
     uint32_t used_direct_ssbo_mask = 0u;
     std::vector<VhDirectPkaSlot> pka_slots;
+    std::vector<uint16_t> pka_off_fau_words;
+    bool pka_off_fau_overflow = false;
 
     uint32_t pka_total = 0u;
     uint32_t pka_fau = 0u;

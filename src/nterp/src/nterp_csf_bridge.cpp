@@ -1329,6 +1329,13 @@ struct LazyVulkendRouter {
         }
     }
 
+    void invalidate_guest_ranges(uint32_t as_nr, const vulkend_guest_range_t *ranges, size_t count) {
+        if (!dev_ready_.load(std::memory_order_acquire) || !dev) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev) return;
+        vulkend_invalidate_guest_ranges(dev, as_nr, ranges, count);
+    }
+
     void flush_va_range(uint64_t guest_va, size_t size_bytes, uint64_t max_tl_cap = 0u) {
         if (!dev_ready_.load(std::memory_order_acquire) || !dev) return;
         if (max_tl_cap > 0u &&
@@ -2264,6 +2271,16 @@ static int csf_vulkend_hook_cb(void * /*user*/,
         }
     }
     int rc = adapter.execute_dispatch(&dctx);
+    if (adapter.dirty_ranges_overflowed) {
+        g_vulkend_router.invalidate_guest_ranges(as_nr, nullptr, 0u);
+    } else if (!adapter.dirty_ranges.empty()) {
+        std::vector<vulkend_guest_range_t> vk_ranges;
+        vk_ranges.reserve(adapter.dirty_ranges.size());
+        for (const auto &r : adapter.dirty_ranges) {
+            vk_ranges.push_back(vulkend_guest_range_t{r.va_start, r.va_end});
+        }
+        g_vulkend_router.invalidate_guest_ranges(as_nr, vk_ranges.data(), vk_ranges.size());
+    }
     vulkend_mem_destroy(mem);
 
     int dbg_lvl = g_debug_log.load(std::memory_order_relaxed);
@@ -2315,6 +2332,28 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     if (rc == 0) {
         g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
         return 0;
+    }
+
+    /* Fail-closed fallback: if we speculatively routed a small dispatch of a large shader
+     * to nterp (NTERP_SMALL_LARGE_COMPUTE) and nterp faulted (e.g. unsupported/unmapped
+     * descriptor/BDA layout), retry via vulkend rather than silently dropping the dispatch. */
+    if (route_small_large_nterp) {
+        if (dbg_lvl > 0 || strict_emu) {
+            std::fprintf(stderr,
+                         "[nterp_csf_bridge] [NTERP_FALLBACK] shader=0x%llx fault=%u pc=0x%llx va=0x%llx -> retrying via vulkend\n",
+                         static_cast<unsigned long long>(dec->shader_va),
+                         static_cast<unsigned>(adapter.last_fault),
+                         static_cast<unsigned long long>(adapter.last_fault_pc),
+                         static_cast<unsigned long long>(adapter.last_fault_va));
+        }
+        int vk_rc = g_vulkend_router.try_run_compute(
+            st, as_nr, dctx_hash, wgx, wgy, wgz, lsx, lsy, lsz,
+            dec->spd_va, tsd_va, fau_va, fau_word_count, srt_va, srt_count);
+        if (vk_rc == 0) {
+            g_compute_vulkend_routed.fetch_add(1u, std::memory_order_relaxed);
+            g_compute_ok.fetch_add(1u, std::memory_order_relaxed);
+            return 0;
+        }
     }
 
     g_compute_fallbacks.fetch_add(1u, std::memory_order_relaxed);

@@ -2152,6 +2152,9 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
                 (opts.workgroup_size[2] ? opts.workgroup_size[2] : 1u);
             mem_lower->set_single_thread_wg(total_wg == 1u);
         }
+        if (use_direct_fastpath && opts.direct_pka_aligned4 && !direct_plan.pka_off_fau_overflow) {
+            mem_lower->set_direct_pka_aligned4(true);
+        }
         mem_lower->declare_descriptors_and_builtins(iface);
         mem_lower->emit_bda_translate_helper();
         in_buf = mem_lower->fau_buf();
@@ -2380,6 +2383,12 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             for (uint32_t i = 0u; i < stats.direct_pka_slot_count; ++i) {
                 stats.direct_pka_fau_words[i] = direct_plan.pka_slots[i].fau_word_idx;
             }
+            if (opts.direct_pka_aligned4 && !direct_plan.pka_off_fau_overflow) {
+                stats.direct_pka_off_count = static_cast<uint8_t>(std::min<size_t>(direct_plan.pka_off_fau_words.size(), 32u));
+                for (uint32_t i = 0u; i < stats.direct_pka_off_count; ++i) {
+                    stats.direct_pka_off_fau_words[i] = direct_plan.pka_off_fau_words[i];
+                }
+            }
         }
     }
     if (out_stats) *out_stats = stats;
@@ -2525,6 +2534,10 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     if (const char *ddenv = std::getenv("VULKEND_DIRECT_DESC_FASTPATH")) {
         if (ddenv[0] == '0') opts.enable_direct_desc_fastpath = false;
     }
+    opts.direct_pka_aligned4 = req->direct_pka_aligned4 && opts.enable_direct_desc_fastpath;
+    if (const char *aenv = std::getenv("VULKEND_DIRECT_PKA_ALIGNED4")) {
+        if (aenv[0] == '0') opts.direct_pka_aligned4 = false;
+    }
     opts.diag_sink = req->diag_sink;
     if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {
         if (venv[0] == '1') opts.validate_spirv = true;
@@ -2596,6 +2609,10 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     out->direct_pka_slot_count = stats.direct_pka_slot_count;
     for (uint32_t i = 0u; i < 16u; ++i) {
         out->direct_pka_fau_words[i] = stats.direct_pka_fau_words[i];
+    }
+    out->direct_pka_off_count = stats.direct_pka_off_count;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        out->direct_pka_off_fau_words[i] = stats.direct_pka_off_fau_words[i];
     }
     return 0;
 }

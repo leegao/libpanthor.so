@@ -67,6 +67,11 @@ struct NterpDecodedShader {
  * vulkend_shader_provider_ops_t::execute_direct callback and the live CSF
  * graphics pipeline (RUN_IDVS / RUN_FULLSCREEN -> RUN_FRAGMENT).
  */
+struct NterpDirtyRange {
+    uint64_t va_start = 0;
+    uint64_t va_end = 0; /* exclusive, page-aligned */
+};
+
 struct NterpVulkendAdapter {
     uint64_t dispatches_executed = 0;
     uint64_t warps_executed = 0;
@@ -79,6 +84,10 @@ struct NterpVulkendAdapter {
     uint32_t tls_stride_bytes = 0;
     uint64_t scoreboard_fuzz_seed = 0;
     uint64_t scoreboard_retirements = 0;
+    std::vector<NterpDirtyRange> dirty_ranges;
+    bool dirty_ranges_overflowed = false;
+
+    void record_dirty_range(uint64_t va, size_t len) noexcept;
 
     int execute_dispatch(const vulkend_dispatch_ctx_t *dispatch) noexcept;
 

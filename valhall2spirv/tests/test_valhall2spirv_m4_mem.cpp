@@ -1567,6 +1567,100 @@ int main() {
         CHECK(count_spv_op(spv2, 224u /* OpControlBarrier */) >= 1u);
         std::printf("[PASS] v211 single-thread WG (1x1x1: 0 OpControlBarrier, >=1 OpMemoryBarrier, 0 Ballot/Shuffle; 2x1x1: >=1 OpControlBarrier)\n");
     }
+    {
+        /* v212 Workstream 2A: Verify SpvModule::is_known_align4_u32 static provenance propagation. */
+        v2s::SpvModule mod;
+        const v2s::SpvTypeId t_void = mod.type_void();
+        const v2s::SpvTypeId t_u32 = mod.type_int(32u, false);
+        const v2s::SpvTypeId t_fn = mod.type_function(t_void);
+        mod.emit_function(t_void, v2s::spv::FunctionControlMask::None, t_fn.as_id());
+        mod.emit_label();
+
+        const v2s::SpvId c0 = mod.const_u32(0u);
+        const v2s::SpvId c1 = mod.const_u32(1u);
+        const v2s::SpvId c2 = mod.const_u32(2u);
+        const v2s::SpvId c4 = mod.const_u32(4u);
+        const v2s::SpvId c16 = mod.const_u32(16u);
+        const v2s::SpvId mask4 = mod.const_u32(~3u);
+        CHECK(mod.is_known_align4_u32(c0));
+        CHECK(!mod.is_known_align4_u32(c1));
+        CHECK(!mod.is_known_align4_u32(c2));
+        CHECK(mod.is_known_align4_u32(c4));
+        CHECK(mod.is_known_align4_u32(c16));
+
+        const v2s::SpvId dyn = mod.emit_i_add(t_u32, c1, c2); /* 3, not align4 */
+        CHECK(!mod.is_known_align4_u32(dyn));
+        const v2s::SpvId shl2 = mod.emit_shift_left_logical(t_u32, dyn, c2);
+        CHECK(mod.is_known_align4_u32(shl2));
+        const v2s::SpvId shl1 = mod.emit_shift_left_logical(t_u32, dyn, c1);
+        CHECK(!mod.is_known_align4_u32(shl1));
+        const v2s::SpvId mul4 = mod.emit_i_mul(t_u32, dyn, c4);
+        CHECK(mod.is_known_align4_u32(mul4));
+        const v2s::SpvId add4 = mod.emit_i_add(t_u32, mul4, c16);
+        CHECK(mod.is_known_align4_u32(add4));
+        const v2s::SpvId add_bad = mod.emit_i_add(t_u32, mul4, c1);
+        CHECK(!mod.is_known_align4_u32(add_bad));
+        const v2s::SpvId and4 = mod.emit_bitwise_and(t_u32, dyn, mask4);
+        CHECK(mod.is_known_align4_u32(and4));
+        const v2s::SpvId sel4 = mod.emit_select(t_u32, mod.const_bool(true), add4, and4);
+        CHECK(mod.is_known_align4_u32(sel4));
+        const v2s::SpvId sel_bad = mod.emit_select(t_u32, mod.const_bool(true), add4, dyn);
+        CHECK(!mod.is_known_align4_u32(sel_bad));
+        mod.emit_return();
+        mod.emit_function_end();
+        std::printf("[PASS] v212 SpvModule::is_known_align4_u32 static provenance\n");
+    }
+    {
+        /* v212 Workstream 2B: Verify direct_pka_aligned4 eliminates the unaligned funnel-shift
+         * ladder on FAU-sourced LD_PKA.i128 and records the exact FAU offset word index. */
+        const uint64_t insns[] = {
+            /* LD_PKA.i128 r0, u4 (0x84), u8 (0x88) ; FAU offset=u4, FAU handle=u8 */
+            encode_vh_op(nterp::NTERP_OP_LD_PKA_i128, 0, 0x84u, 0x88u, 0, 8u /* END */),
+        };
+        auto count_spv_op = [](const std::vector<uint32_t> &spv, uint16_t target_op) -> uint32_t {
+            uint32_t cnt = 0u;
+            size_t i = 5u;
+            while (i < spv.size()) {
+                uint32_t wc = spv[i] >> 16;
+                uint16_t op = static_cast<uint16_t>(spv[i] & 0xFFFFu);
+                if (wc == 0u) break;
+                if (op == target_op) ++cnt;
+                i += wc;
+            }
+            return cnt;
+        };
+
+        v2s::VhCfgTranslateOptions o_unaligned{};
+        o_unaligned.gpu_arch = 11u;
+        o_unaligned.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        o_unaligned.srt_ssbo_count = 1u;
+        o_unaligned.enable_direct_desc_fastpath = true;
+        o_unaligned.direct_pka_aligned4 = false;
+        v2s::VhCfgTranslateStats st_u{};
+        std::vector<uint32_t> spv_u;
+        CHECK(v2s::vh_translate_compute_cfg(insns, 1u, o_unaligned, spv_u, &st_u, nullptr) == v2s::VhCfgStatus::Ok);
+        validate_spv_or_die(spv_u, "v212_direct_pka_unaligned");
+        CHECK(st_u.direct_pka_slot_count == 1u);
+        CHECK(st_u.direct_pka_fau_words[0] == 8u);
+        CHECK(st_u.direct_pka_off_count == 0u);
+
+        v2s::VhCfgTranslateOptions o_aligned = o_unaligned;
+        o_aligned.direct_pka_aligned4 = true;
+        v2s::VhCfgTranslateStats st_a{};
+        std::vector<uint32_t> spv_a;
+        CHECK(v2s::vh_translate_compute_cfg(insns, 1u, o_aligned, spv_a, &st_a, nullptr) == v2s::VhCfgStatus::Ok);
+        validate_spv_or_die(spv_a, "v212_direct_pka_aligned4");
+        CHECK(st_a.direct_pka_slot_count == 1u);
+        CHECK(st_a.direct_pka_off_count == 1u);
+        CHECK(st_a.direct_pka_off_fau_words[0] == 4u);
+        CHECK(spv_a.size() < spv_u.size());
+        CHECK(count_spv_op(spv_u, 169u /* OpSelect */) >= 4u);
+        CHECK(count_spv_op(spv_a, 169u /* OpSelect */) == 0u);
+        CHECK(count_spv_op(spv_a, 198u /* OpBitwiseOr */) == 0u);
+        std::printf("[PASS] v212 direct_pka_aligned4 (unaligned=%zu words, OpSelect=%u -> aligned=%zu words, OpSelect=%u)\n",
+                    spv_u.size(), count_spv_op(spv_u, 169u),
+                    spv_a.size(), count_spv_op(spv_a, 169u));
+    }
     std::printf("ALL test_valhall2spirv_m4_mem CHECKS PASSED\n");
     return 0;
 }

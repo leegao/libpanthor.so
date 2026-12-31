@@ -501,6 +501,9 @@ SpvId SpvModule::const_u32(uint32_t value) {
     const_intern_.insert(key, 3u, id.raw());
     const_u32_values_[id.raw()] = value;
     const_32_bits_[id.raw()] = value;
+    if ((value & 3u) == 0u) {
+        mark_align4_u32(id.raw());
+    }
     return id;
 }
 
@@ -510,6 +513,10 @@ bool SpvModule::try_get_const_u32(SpvId id, uint32_t *out_value) const noexcept 
     if (it == const_u32_values_.end()) return false;
     if (out_value) *out_value = it->second;
     return true;
+}
+
+bool SpvModule::is_known_align4_u32(SpvId id) const noexcept {
+    return id.valid() && id.raw() < align4_u32_id_.size() && align4_u32_id_[id.raw()] != 0u;
 }
 
 SpvId SpvModule::const_i32(int32_t value) {
@@ -666,6 +673,29 @@ void SpvModule::on_insn_emitted(SpvSection sec, uint32_t start, spv::Op op) noex
         w2 < next_id_ && (w2 >= is_type_id_.size() || is_type_id_[w2] == 0u)) {
         if (w2 >= id_type_.size()) id_type_.resize(static_cast<size_t>(w2) + 256u, 0u);
         id_type_[w2] = w1;
+        if (cached_t_u32_.valid() && w1 == cached_t_u32_.raw()) {
+            if (op == spv::Op::OpShiftLeftLogical && wc == 5u) {
+                uint32_t sh = 0u;
+                if (try_get_const_u32(SpvId{stream.data()[start + 4u]}, &sh) && sh >= 2u) {
+                    mark_align4_u32(w2);
+                }
+            } else if ((op == spv::Op::OpIMul || op == spv::Op::OpBitwiseAnd) && wc == 5u) {
+                if (is_known_align4_u32(SpvId{stream.data()[start + 3u]}) ||
+                    is_known_align4_u32(SpvId{stream.data()[start + 4u]})) {
+                    mark_align4_u32(w2);
+                }
+            } else if ((op == spv::Op::OpIAdd || op == spv::Op::OpISub || op == spv::Op::OpBitwiseOr) && wc == 5u) {
+                if (is_known_align4_u32(SpvId{stream.data()[start + 3u]}) &&
+                    is_known_align4_u32(SpvId{stream.data()[start + 4u]})) {
+                    mark_align4_u32(w2);
+                }
+            } else if (op == spv::Op::OpSelect && wc == 6u) {
+                if (is_known_align4_u32(SpvId{stream.data()[start + 4u]}) &&
+                    is_known_align4_u32(SpvId{stream.data()[start + 5u]})) {
+                    mark_align4_u32(w2);
+                }
+            }
+        }
     }
 }
 

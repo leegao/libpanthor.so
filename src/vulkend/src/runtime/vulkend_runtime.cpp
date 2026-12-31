@@ -2123,6 +2123,7 @@ void VulkanRuntime::init_env_config() {
     /* P9.1 (v159): Direct-to-swapchain rendering on Path B (zero vkCmdCopyImage); default ON. */
     env_.host_present_direct = env_bool("VULKEND_HOST_PRESENT_DIRECT", true);
     env_.direct_desc_fastpath = env_bool("VULKEND_DIRECT_DESC_FASTPATH", true);
+    env_.direct_pka_aligned4 = env_bool("VULKEND_DIRECT_PKA_ALIGNED4", true);
     env_.async_uma_writes = env_bool("VULKEND_ASYNC_UMA_WRITES", true);
     env_.fast_uma_desc = env_bool("VULKEND_FAST_UMA_DESC", false);
     env_.persistent_gpu_pt = env_bool("VULKEND_PERSISTENT_GPU_PT", env_.fast_uma_desc);
@@ -9171,6 +9172,66 @@ uint64_t VulkanRuntime::max_inflight_uma_timeline_for_range_locked(uint32_t as_n
         }
     }
     return max_tl;
+}
+
+void VulkanRuntime::invalidate_guest_ranges(uint32_t as_nr,
+                                            const vulkend_guest_range_t *ranges,
+                                            size_t count) {
+    std::lock_guard<std::mutex> lk(exec_mu_);
+    const bool invalidate_all = (ranges == nullptr || count == 0u);
+    auto overlaps = [&](uint64_t lo, uint64_t hi) -> bool {
+        if (invalidate_all) return true;
+        for (size_t i = 0; i < count; ++i) {
+            if (ranges[i].va_start < hi && ranges[i].va_end > lo) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (auto &kv : resident_surfaces_) {
+        if (as_nr != UINT32_MAX && kv.second.key.as_nr != as_nr) continue;
+        const uint64_t o_lo = kv.second.key.guest_va;
+        const size_t o_span = calc_resident_surface_bytes(kv.second);
+        const uint64_t o_hi = (o_lo <= UINT64_MAX - static_cast<uint64_t>(o_span))
+                                  ? (o_lo + static_cast<uint64_t>(o_span))
+                                  : UINT64_MAX;
+        if (overlaps(o_lo, o_hi)) {
+            kv.second.bo_gen = 0u;
+            kv.second.last_raw_guest_hash = 0u;
+            kv.second.last_guest_hash = 0u;
+            kv.second.last_verified_batch_seq = 0u;
+            kv.second.uma_write_epoch = 0u;
+            kv.second.g2g_synced_clean = false;
+        }
+    }
+
+    for (auto &kv : host_buf_cache_) {
+        if (as_nr != UINT32_MAX && kv.second.key.as_nr != as_nr) continue;
+        const uint64_t b_lo = kv.second.key.guest_va;
+        const size_t b_span = kv.second.key.size_bytes;
+        const uint64_t b_hi = (b_lo <= UINT64_MAX - static_cast<uint64_t>(b_span))
+                                  ? (b_lo + static_cast<uint64_t>(b_span))
+                                  : UINT64_MAX;
+        if (overlaps(b_lo, b_hi)) {
+            kv.second.bo_gen = 0u;
+            kv.second.content_hash = 0u;
+            kv.second.uma_write_epoch = 0u;
+        }
+    }
+
+    for (auto &kv : srdt_cache_) {
+        if (as_nr != UINT32_MAX && kv.first.as_nr != as_nr) continue;
+        kv.second.dir_bo_gen = 0u;
+        kv.second.uma_write_epoch = 0u;
+        kv.second.verified_batch_seq = 0u;
+    }
+    srdt_batch_aliases_.clear();
+
+    ++uma_write_epoch_;
+    if (mem_) {
+        vulkend_mem_invalidate_bo_gen_tlb(mem_);
+    }
 }
 
 int VulkanRuntime::flush_va_range(uint32_t as_nr, uint64_t guest_va,

@@ -282,6 +282,8 @@ struct FastMemTlb {
         return out_st->ok;
     }
 
+    NterpVulkendAdapter *owner = nullptr;
+
     inline bool write(struct vulkend_mem *mem, uint32_t as_nr, uint64_t va,
                       const void *src, size_t len, vulkend_mem_status_t *out_st) noexcept {
         uint32_t off = static_cast<uint32_t>(va & 4095u);
@@ -290,6 +292,7 @@ struct FastMemTlb {
             Entry &e = entries[vpn & 7u];
             if (e.vpn == vpn && e.host && (e.perms & VULKEND_ACCESS_WRITE)) {
                 std::memcpy(e.host + off, src, len);
+                if (owner) owner->record_dirty_range(va, len);
                 out_st->ok = true;
                 return true;
             }
@@ -303,10 +306,12 @@ struct FastMemTlb {
             e.host = static_cast<uint8_t *>(info.host_ptr);
             e.perms = info.perm_flags;
             std::memcpy(e.host + off, src, len);
+            if (owner) owner->record_dirty_range(va, len);
             out_st->ok = true;
             return true;
         }
         *out_st = vulkend_mem_write(mem, as_nr, va, src, len);
+        if (out_st->ok && owner) owner->record_dirty_range(va, len);
         return out_st->ok;
     }
 };
@@ -1150,6 +1155,7 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                                 pack_mali_pixel(fmt22, reg_fmt, rgba, bpp, out_buf);
                             }
                             vulkend_mem_status_t st = vulkend_mem_write(dispatch->mem, dispatch->as_nr, lane_va, out_buf, bpp);
+                            if (st.ok && tlb && tlb->owner) tlb->owner->record_dirty_range(lane_va, bpp);
                             if (!st.ok) {
                                 if (out_fault_va) *out_fault_va = lane_va;
                                 if (out_fault) *out_fault = (st.fault_kind == VULKEND_FAULT_MMU_PERMISSION)
@@ -1487,10 +1493,43 @@ static void init_compute_warp(NterpWarpState &warp,
 
 } // namespace
 
+void NterpVulkendAdapter::record_dirty_range(uint64_t va, size_t len) noexcept {
+    if (dirty_ranges_overflowed || len == 0u) return;
+    const uint64_t lo = va & ~4095ULL;
+    const uint64_t end_raw = (va <= UINT64_MAX - static_cast<uint64_t>(len))
+                                 ? (va + static_cast<uint64_t>(len))
+                                 : UINT64_MAX;
+    const uint64_t hi = (end_raw <= UINT64_MAX - 4095ULL)
+                            ? ((end_raw + 4095ULL) & ~4095ULL)
+                            : UINT64_MAX;
+    if (!dirty_ranges.empty()) {
+        auto &back = dirty_ranges.back();
+        if (lo <= back.va_end && hi >= back.va_start) {
+            if (lo < back.va_start) back.va_start = lo;
+            if (hi > back.va_end) back.va_end = hi;
+            return;
+        }
+    }
+    for (auto &r : dirty_ranges) {
+        if (lo <= r.va_end && hi >= r.va_start) {
+            if (lo < r.va_start) r.va_start = lo;
+            if (hi > r.va_end) r.va_end = hi;
+            return;
+        }
+    }
+    if (dirty_ranges.size() >= 64u) {
+        dirty_ranges_overflowed = true;
+        return;
+    }
+    dirty_ranges.push_back(NterpDirtyRange{lo, hi});
+}
+
 int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch) noexcept {
     last_fault = NTERP_FAULT_NONE;
     last_fault_pc = 0;
     last_fault_va = 0;
+    dirty_ranges.clear();
+    dirty_ranges_overflowed = false;
 
     if (!dispatch || !dispatch->code || dispatch->code_bytes < 8u ||
         (dispatch->code_bytes % 8u) != 0u || !dispatch->mem) {
@@ -1599,6 +1638,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
     invalidate_descriptor_caches();
     SrtCache srt_cache{};
     FastMemTlb mem_tlb{};
+    mem_tlb.owner = this;
     constexpr uint32_t kMaxSteps = 65536u;
 
     if (warps_per_wg <= 1u || !has_barrier) {

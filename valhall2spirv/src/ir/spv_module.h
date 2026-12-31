@@ -208,6 +208,7 @@ public:
     SpvId const_bool(bool value);
     SpvId const_u32(uint32_t value);
     bool try_get_const_u32(SpvId id, uint32_t *out_value) const noexcept;
+    bool is_known_align4_u32(SpvId id) const noexcept;
     SpvId const_i32(int32_t value);
     SpvId const_u64(uint64_t value);
     SpvId const_f32(float value);
@@ -265,8 +266,16 @@ private:
     SpvInternTable const_intern_;
     std::unordered_map<uint32_t, uint32_t> const_u32_values_;
     std::unordered_map<uint32_t, uint32_t> const_32_bits_;
+    void mark_align4_u32(uint32_t raw_id) noexcept {
+        if (raw_id >= align4_u32_id_.size()) {
+            align4_u32_id_.resize(static_cast<size_t>(raw_id) + 256u, 0u);
+        }
+        align4_u32_id_[raw_id] = 1u;
+    }
+
     std::vector<uint8_t> is_type_id_;
     std::vector<uint32_t> id_type_;
+    std::vector<uint8_t> align4_u32_id_;
     std::unordered_map<uint32_t, BitcastDef> bitcast_def_;
     std::unordered_map<uint64_t, SpvId> block_bitcast_cse_;
     SpvTypeId cached_t_u32_{0u};

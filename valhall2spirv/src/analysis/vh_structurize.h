@@ -53,6 +53,7 @@ struct VhCfgTranslateOptions {
     bool enable_bda_tlb = false;
     bool enable_bda_tlb_subgroup = false;
     bool enable_direct_desc_fastpath = false;
+    bool direct_pka_aligned4 = false;
     const vulkend_diagnostics_sink_t *diag_sink = nullptr;
 };
 
@@ -84,6 +85,8 @@ struct VhCfgTranslateStats {
     VhDirectDescTier direct_desc_tier = VhDirectDescTier::FullBdaFallback;
     uint8_t direct_pka_slot_count = 0u;
     std::array<uint16_t, 16> direct_pka_fau_words{};
+    uint8_t direct_pka_off_count = 0u;
+    std::array<uint16_t, 32> direct_pka_off_fau_words{};
 };
 
 /**

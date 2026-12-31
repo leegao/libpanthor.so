@@ -333,6 +333,8 @@ struct CachedComputePso {
     uint8_t direct_desc_tier = 0;
     uint8_t direct_pka_slot_count = 0;
     uint16_t direct_pka_fau_words[16] = {};
+    uint8_t direct_pka_off_count = 0;
+    uint16_t direct_pka_off_fau_words[32] = {};
     std::shared_ptr<const std::vector<uint32_t>> spv_words;
 };
 
@@ -352,6 +354,10 @@ struct CachedGraphicsPso {
     uint8_t fs_direct_pka_base_binding = 0;
     uint16_t vs_direct_pka_fau_words[16] = {};
     uint16_t fs_direct_pka_fau_words[16] = {};
+    uint8_t vs_direct_pka_off_count = 0;
+    uint8_t fs_direct_pka_off_count = 0;
+    uint16_t vs_direct_pka_off_fau_words[32] = {};
+    uint16_t fs_direct_pka_off_fau_words[32] = {};
 };
 
 struct PooledImageEntry {
@@ -929,6 +935,7 @@ struct VulkendEnvConfig {
     bool selective_optimal_rt = true;
     bool host_present_direct = true;
     bool direct_desc_fastpath = true;
+    bool direct_pka_aligned4 = true;
 };
 
 /** Phase 6E: Canonical key for persistent VkSampler LRU cache (512 entries). */
@@ -1297,6 +1304,8 @@ public:
                                 uint64_t max_tl_cap, vulkend_stats_t *stats);
     bool try_flush_va_range_lockfree(uint32_t as_nr, uint64_t guest_va,
                                      size_t size_bytes, uint64_t max_tl_cap);
+    void invalidate_guest_ranges(uint32_t as_nr, const vulkend_guest_range_t *ranges,
+                                 size_t count);
     int register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base, int memfd = -1);
     int notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
                       size_t size_bytes, uint32_t perm_flags);
