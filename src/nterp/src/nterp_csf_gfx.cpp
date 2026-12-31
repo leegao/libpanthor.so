@@ -3942,9 +3942,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             /* Do not dereference td->guest_va here: unmapped/unbacked DDK texture pages can
              * trigger a host SIGSEGV retry storm under kbase_ko while holding kctx_lock. */
             std::fprintf(stderr,
-                         "[tex_stage] ok tbl=%u idx=%u smp_tbl=%u smp_idx=%u slot=%u/%u %ux%u fmt=%u blk=%u stride=%u va=0x%llx\n",
+                         "[tex_stage] ok tbl=%u idx=%u smp_tbl=%u smp_idx=%u slot=%u/%u %ux%u fmt=%u fmt22=0x%06x vswz=0x%03x eswz=0x%03x srgb=%d blk=%u stride=%u va=0x%llx\n",
                          tbl, idx, smp_tbl, smp_idx, td->slot, sd->slot,
-                         td->width, td->height, td->mali_format, static_cast<unsigned>(td->block_format),
+                         td->width, td->height, td->mali_format, fmt22, view_swz, eff_swz, td->srgb ? 1 : 0,
+                         static_cast<unsigned>(td->block_format),
                          td->row_stride, static_cast<unsigned long long>(td->guest_va));
         }
         ce.mem_ptr = mem;

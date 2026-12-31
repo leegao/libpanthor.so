@@ -1458,7 +1458,7 @@ uint32_t nterp_eval_alu32_lane(const NterpInsn &insn, const NterpWarpState &warp
             break;
         }
         case NTERP_EOP_FLUSH:
-            res = sf32_flush(prep_f32(raw_s0, 0u, 39u, 38u), ftz_in, false, 0u);
+            res = sf32_flush(prep_f32(raw_s0, insn.swz[0], 39u, 38u), ftz_in, false, 0u);
             break;
         case NTERP_EOP_FPCLASS:
             res = sf32_fpclass(prep_f32(raw_s0, 0u, 39u, 38u));

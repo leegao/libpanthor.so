@@ -1949,7 +1949,7 @@ bool vh_lower_alu32_dispatch(VhLowerCtx &ctx, const VhInsn &insn, const VhLowerR
             break;
         }
         case VH_LOP_FLUSH:
-            res = prep_f32(raw_s0, 0u, 39u, 38u);
+            res = prep_f32(raw_s0, insn.swz[0], 39u, 38u);
             break;
         case VH_LOP_LDEXP: {
             // GLSL.std.450 Ldexp is only defined for exp in [-126, 128]. Covering the full
