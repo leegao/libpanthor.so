@@ -59,6 +59,10 @@ int nterp_csf_bridge_host_present_submit(uint64_t swapchain_handle, uint32_t gue
 void nterp_csf_bridge_host_present_destroy(uint64_t swapchain_handle);
 void nterp_csf_bridge_set_allow_nterp_fallback(int allow);
 int nterp_csf_bridge_get_allow_nterp_fallback(void);
+/** Returns non-zero if a tiny-thread, large-IR compute dispatch should bypass
+ *  valhall2spirv/Lavapipe CoroSplitPass compilation and run directly on nterp. */
+int nterp_csf_bridge_should_route_small_large_compute(uint64_t total_threads,
+                                                      size_t code_bytes);
 
 #ifdef __cplusplus
 }

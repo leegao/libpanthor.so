@@ -185,6 +185,10 @@ void *kbase_ko_kbdev_create(void)
 	kbase_cache_set_coherency_mode(kbdev, COHERENCY_NONE);
 	kbase_mmu_hw_enable_fault(kbdev, &kbdev->as[0], KBASE_MMU_FAULT_TYPE_PAGE);
 	(void)kbase_set_mmu_quirks(kbdev);
+	(void)kbase_backend_time_init(kbdev);
+#ifndef MALI_KBASE_VARIANT_VX504X08X
+	kbase_io_clear_status(kbdev->io, KBASE_IO_STATUS_GPU_OFF);
+#endif
 	(void)kbase_csf_timeout_init(kbdev);
 	(void)kbase_csf_protected_memory_init(kbdev);
 	kbdev->mmu_mode = kbase_mmu_mode_get_aarch64();

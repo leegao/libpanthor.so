@@ -1518,6 +1518,55 @@ int main() {
     test_2a_radix_3hop_linked_list(vk);
     test_v205_direct_desc_review_fixes(vk);
     test_v206_emit_ssbo_load_vec(vk);
+    {
+        /* v211: Verify single-thread workgroup (1x1x1) lowers BARRIER to OpMemoryBarrier
+         * (0 OpControlBarrier) and WMASK/CLPER directly without subgroup ops, while 2x1x1
+         * preserves OpControlBarrier. */
+        const uint64_t insns[] = {
+            encode_vh_op(nterp::NTERP_OP_MOV_i32, 0, 0xC1u, 0, 0, 0),
+            encode_vh_op(nterp::NTERP_OP_BARRIER, 0, 0, 0, 0, 0),
+            encode_vh_op(nterp::NTERP_OP_WMASK, 1, 0, 0, 0, 0),
+            encode_vh_op(nterp::NTERP_OP_CLPER, 2, 1, 0xC0u, 0, 0),
+            encode_vh_op(nterp::NTERP_OP_IADD_u32, 3, 1, 2, 0, 8u /* END */),
+        };
+        auto count_spv_op = [](const std::vector<uint32_t> &spv, uint16_t target_op) -> uint32_t {
+            uint32_t cnt = 0u;
+            size_t i = 5u;
+            while (i < spv.size()) {
+                uint32_t wc = spv[i] >> 16;
+                uint16_t op = static_cast<uint16_t>(spv[i] & 0xFFFFu);
+                if (wc == 0u) break;
+                if (op == target_op) ++cnt;
+                i += wc;
+            }
+            return cnt;
+        };
+
+        v2s::VhCfgTranslateOptions o1{};
+        o1.gpu_arch = 11u;
+        o1.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        o1.workgroup_size[0] = 1u; o1.workgroup_size[1] = 1u; o1.workgroup_size[2] = 1u;
+        o1.srt_ssbo_count = 1u;
+        o1.enable_bda_xlate_hook = false;
+        v2s::VhCfgTranslateStats st1{};
+        std::vector<uint32_t> spv1;
+        CHECK(v2s::vh_translate_compute_cfg(insns, 5u, o1, spv1, &st1, nullptr) == v2s::VhCfgStatus::Ok);
+        validate_spv_or_die(spv1, "v211_single_thread_wg_1x1x1");
+        CHECK(st1.num_irreducible_fallbacks == 0u);
+        CHECK(count_spv_op(spv1, 224u /* OpControlBarrier */) == 0u);
+        CHECK(count_spv_op(spv1, 225u /* OpMemoryBarrier */) >= 1u);
+        CHECK(count_spv_op(spv1, 339u /* OpGroupNonUniformBallot */) == 0u);
+        CHECK(count_spv_op(spv1, 345u /* OpGroupNonUniformShuffle */) == 0u);
+
+        v2s::VhCfgTranslateOptions o2 = o1;
+        o2.workgroup_size[0] = 2u;
+        v2s::VhCfgTranslateStats st2{};
+        std::vector<uint32_t> spv2;
+        CHECK(v2s::vh_translate_compute_cfg(insns, 5u, o2, spv2, &st2, nullptr) == v2s::VhCfgStatus::Ok);
+        validate_spv_or_die(spv2, "v211_multi_thread_wg_2x1x1");
+        CHECK(count_spv_op(spv2, 224u /* OpControlBarrier */) >= 1u);
+        std::printf("[PASS] v211 single-thread WG (1x1x1: 0 OpControlBarrier, >=1 OpMemoryBarrier, 0 Ballot/Shuffle; 2x1x1: >=1 OpControlBarrier)\n");
+    }
     std::printf("ALL test_valhall2spirv_m4_mem CHECKS PASSED\n");
     return 0;
 }

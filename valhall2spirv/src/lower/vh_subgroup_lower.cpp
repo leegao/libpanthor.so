@@ -109,7 +109,7 @@ void VhSubgroupLower::declare_builtins(std::vector<SpvId> &out_interface) {
     out_interface.push_back(gl_subgroup_local_id_);
 
     if (!is_fragment_stage_ && gl_compute_local_idx_.valid() &&
-        total_wg_threads_ > 0u && total_wg_threads_ <= kMaxWgSubgroupThreads &&
+        total_wg_threads_ > 1u && total_wg_threads_ <= kMaxWgSubgroupThreads &&
         (scan_.uses_ballot || scan_.uses_shuffle)) {
         const SpvTypeId t_wg_arr = mod_.type_array(t_u32, mod_.const_u32(total_wg_threads_));
         const SpvTypeId t_ptr_wg_arr = mod_.type_pointer(spv::StorageClass::Workgroup, t_wg_arr);
@@ -142,7 +142,7 @@ bool VhSubgroupLower::can_use_lockstep_wg_emul() const noexcept {
     return !is_fragment_stage_ && sg_shared_arr_.valid() && sg_shared_arr1_.valid() &&
            sg_active_arr_.valid() && sg_active_arr1_.valid() && wg_min_bb_ring_.valid() &&
            gl_compute_local_idx_.valid() &&
-           total_wg_threads_ > 0u && total_wg_threads_ <= kMaxWgSubgroupThreads;
+           total_wg_threads_ > 1u && total_wg_threads_ <= kMaxWgSubgroupThreads;
 }
 
 void VhSubgroupLower::emit_lockstep_init(SpvId iter_slot_var) {
@@ -454,7 +454,11 @@ bool VhSubgroupLower::lower_wmask(VhLowerCtx &ctx, const VhInsn &insn, bool bloc
     }
     SpvId ballot{0u};
 
-    if (!is_fragment_stage_ && gl_compute_local_idx_.valid() && total_wg_threads_ > 0u && is_const_true) {
+    if (!is_fragment_stage_ && total_wg_threads_ == 1u) {
+        ballot = is_const_true
+                     ? mod_.const_u32(1u)
+                     : mod_.emit_select(t_u32, pred_b, mod_.const_u32(1u), mod_.const_u32(0u));
+    } else if (!is_fragment_stage_ && gl_compute_local_idx_.valid() && total_wg_threads_ > 0u && is_const_true) {
         /* Emulate Valhall's architectural 16-lane linear LocalInvocationIndex warp mask so
          * non-power-of-two LocalSize workgroups match Mali hardware on 4/8-wide host subgroups. */
         const SpvId lidx = mod_.emit_load(t_u32, gl_compute_local_idx_);
@@ -560,7 +564,10 @@ bool VhSubgroupLower::lower_clper(VhLowerCtx &ctx, const VhInsn &insn, bool bloc
                      sg_size, lane_op, (int)block_is_uniform, (int)use_wg_emul, total_wg_threads_,
                      (unsigned)sg_shared_arr_.valid(), (unsigned)gl_compute_local_idx_.valid());
     }
-    const SpvId lid = use_wg_emul ? mod_.emit_load(t_u32, gl_compute_local_idx_) : load_subgroup_local_id();
+    const bool single_thread_wg = (!is_fragment_stage_ && total_wg_threads_ == 1u);
+    const SpvId lid = single_thread_wg
+                          ? mod_.const_u32(0u)
+                          : (use_wg_emul ? mod_.emit_load(t_u32, gl_compute_local_idx_) : load_subgroup_local_id());
     const SpvId sg_base = mod_.emit_bitwise_and(t_u32, lid, mod_.const_u32(~sg_mask));
     const SpvId sg_off = mod_.emit_bitwise_and(t_u32, lid, mod_.const_u32(sg_mask));
 
@@ -608,7 +615,11 @@ bool VhSubgroupLower::lower_clper(VhLowerCtx &ctx, const VhInsn &insn, bool bloc
     const SpvId inactive_c = mod_.const_u32(clper_inactive_val(inactive_mode));
     SpvId out_v{0u};
 
-    if (use_wg_emul) {
+    if (single_thread_wg) {
+        const SpvId is_lane0 = mod_.emit_i_equal(t_bool, src_lane, mod_.const_u32(0u));
+        const SpvId valid = mod_.emit_logical_and(t_bool, mod_.emit_logical_not(t_bool, oob), is_lane0);
+        out_v = mod_.emit_select(t_u32, valid, s0, inactive_c);
+    } else if (use_wg_emul) {
         const SpvId in_wg = mod_.emit_u_less_than(t_bool, src_lane, mod_.const_u32(total_wg_threads_));
         const SpvId valid = mod_.emit_logical_and(t_bool, mod_.emit_logical_not(t_bool, oob), in_wg);
         const SpvId self_idxs[1] = {lid};

@@ -2145,7 +2145,16 @@ static int csf_vulkend_hook_cb(void * /*user*/,
         g_compute_budget_skipped.fetch_add(1u, std::memory_order_relaxed);
         return fail_loud ? -1 : 0;
     }
-    if (prefer_v2s || over_nterp_cap) {
+    const bool route_small_large_nterp =
+        prefer_v2s && !over_nterp_cap &&
+        (nterp_csf_bridge_should_route_small_large_compute(total_threads, code.size()) != 0);
+    if (route_small_large_nterp && g_debug_log.load(std::memory_order_relaxed) > 0) {
+        std::fprintf(stderr,
+                     "[nterp_csf_bridge] NTERP_SMALL_LARGE_COMPUTE shader=0x%llx threads=%llu code_bytes=%zu\n",
+                     static_cast<unsigned long long>(dec->shader_va),
+                     static_cast<unsigned long long>(total_threads), code.size());
+    }
+    if ((prefer_v2s && !route_small_large_nterp) || over_nterp_cap) {
         uint64_t sh_hash = dec->shader_hash;
         if (sh_hash == 0u) {
             sh_hash = 14695981039346656037ULL;
@@ -2213,6 +2222,9 @@ static int csf_vulkend_hook_cb(void * /*user*/,
             }
         }
     }
+
+    /* Ensure any queued vulkend GPU writes are visible in guest RAM before nterp reads them. */
+    g_vulkend_router.flush_pending(st, VULKEND_FLUSH_FULL_D2H);
 
     vulkend_dispatch_ctx_t dctx{};
     dctx.as_nr = as_nr;
@@ -2510,6 +2522,25 @@ void nterp_csf_bridge_trace_slice(const char *name, const char *cat, uint32_t ti
 
 void nterp_csf_bridge_set_allow_nterp_fallback(int allow) {
     g_allow_nterp_fallback.store(allow < 0 ? -1 : (allow ? 1 : 0), std::memory_order_relaxed);
+}
+
+int nterp_csf_bridge_should_route_small_large_compute(uint64_t total_threads,
+                                                      size_t code_bytes) {
+    if (total_threads == 0u || code_bytes == 0u) return 0;
+    const char *backend = std::getenv("PANTHOR_EXEC_BACKEND");
+    if (backend && std::strcmp(backend, "valhall2spirv_strict") == 0) {
+        return 0;
+    }
+    uint64_t max_small_threads = 4ULL;
+    if (const char *env = std::getenv("PANTHOR_NTERP_SMALL_COMPUTE_MAX_THREADS"); env && env[0] != '\0') {
+        max_small_threads = std::strtoull(env, nullptr, 10);
+    }
+    if (max_small_threads == 0ULL) return 0;
+    size_t min_large_bytes = 1024u;
+    if (const char *env = std::getenv("PANTHOR_NTERP_SMALL_COMPUTE_MIN_BYTES"); env && env[0] != '\0') {
+        min_large_bytes = static_cast<size_t>(std::strtoull(env, nullptr, 10));
+    }
+    return (total_threads <= max_small_threads && code_bytes >= min_large_bytes) ? 1 : 0;
 }
 
 int nterp_csf_bridge_get_allow_nterp_fallback(void) {

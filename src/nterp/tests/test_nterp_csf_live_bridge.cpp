@@ -1538,5 +1538,34 @@ int main() {
         std::printf("[PASS] v190 Gap 2: RG11F_B10F (int=20/wb=20) & RGBA16F (int=18/wb=19) writeback exact\n");
     }
 
+    {
+        /* v211: Verify small-thread, large-IR compute routing heuristic & env overrides. */
+        unsetenv("PANTHOR_EXEC_BACKEND");
+        unsetenv("PANTHOR_NTERP_SMALL_COMPUTE_MAX_THREADS");
+        unsetenv("PANTHOR_NTERP_SMALL_COMPUTE_MIN_BYTES");
+        assert(nterp_csf_bridge_should_route_small_large_compute(1u, 10880u) == 1);
+        assert(nterp_csf_bridge_should_route_small_large_compute(4u, 1024u) == 1);
+        assert(nterp_csf_bridge_should_route_small_large_compute(5u, 10880u) == 0);
+        assert(nterp_csf_bridge_should_route_small_large_compute(1u, 1023u) == 0);
+        assert(nterp_csf_bridge_should_route_small_large_compute(0u, 4096u) == 0);
+        assert(nterp_csf_bridge_should_route_small_large_compute(1u, 0u) == 0);
+
+        setenv("PANTHOR_NTERP_SMALL_COMPUTE_MAX_THREADS", "0", 1);
+        assert(nterp_csf_bridge_should_route_small_large_compute(1u, 10880u) == 0);
+
+        setenv("PANTHOR_NTERP_SMALL_COMPUTE_MAX_THREADS", "8", 1);
+        setenv("PANTHOR_NTERP_SMALL_COMPUTE_MIN_BYTES", "512", 1);
+        assert(nterp_csf_bridge_should_route_small_large_compute(8u, 512u) == 1);
+        assert(nterp_csf_bridge_should_route_small_large_compute(9u, 512u) == 0);
+
+        setenv("PANTHOR_EXEC_BACKEND", "valhall2spirv_strict", 1);
+        assert(nterp_csf_bridge_should_route_small_large_compute(1u, 10880u) == 0);
+
+        unsetenv("PANTHOR_EXEC_BACKEND");
+        unsetenv("PANTHOR_NTERP_SMALL_COMPUTE_MAX_THREADS");
+        unsetenv("PANTHOR_NTERP_SMALL_COMPUTE_MIN_BYTES");
+        std::printf("[PASS] v211 small-thread/large-IR compute nterp routing heuristic & env overrides\n");
+    }
+
     return 0;
 }

@@ -2145,6 +2145,13 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             opts.enable_bda_tlb_subgroup && eff_enable_bda_hook &&
                 (is_compute || opts.stage == VhShaderStage::Vertex),
             use_direct_fastpath ? &direct_plan : nullptr);
+        if (is_compute) {
+            const uint32_t total_wg =
+                (opts.workgroup_size[0] ? opts.workgroup_size[0] : 1u) *
+                (opts.workgroup_size[1] ? opts.workgroup_size[1] : 1u) *
+                (opts.workgroup_size[2] ? opts.workgroup_size[2] : 1u);
+            mem_lower->set_single_thread_wg(total_wg == 1u);
+        }
         mem_lower->declare_descriptors_and_builtins(iface);
         mem_lower->emit_bda_translate_helper();
         in_buf = mem_lower->fau_buf();

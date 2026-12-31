@@ -174,6 +174,19 @@ static void test_mmu_hw_direct(struct kbase_device *kbdev)
 	       irq_mask_rb);
 }
 
+static void test_v211_backend_time_scaling(struct kbase_device *kbdev)
+{
+	unsigned int ping_ms = kbase_get_timeout_ms(kbdev, CSF_FIRMWARE_PING_TIMEOUT);
+	unsigned int fw_ms = kbase_get_timeout_ms(kbdev, CSF_FIRMWARE_TIMEOUT);
+	u32 gpu_id = kbase_reg_read32(kbdev, GPU_CONTROL_ENUM(GPU_ID));
+
+	V25_CHECK(ping_ms >= 1000U);
+	V25_CHECK(fw_ms > 0U);
+	V25_CHECK(gpu_id == 0xb8020000U);
+	printf("  [PASS] v211 backend_time_init scaling (ping_timeout=%ums, fw_timeout=%ums, gpu_id=0x%x)\n",
+	       ping_ms, fw_ms, gpu_id);
+}
+
 int main(void)
 {
 	struct kbase_device *kbdev;
@@ -184,6 +197,7 @@ int main(void)
 	test_io_and_hw_access_regmap(kbdev);
 	test_gpuprops_and_cache_and_l2_and_config(kbdev);
 	test_csf_protected_mem_and_timeout(kbdev);
+	test_v211_backend_time_scaling(kbdev);
 	test_mmu_hw_direct(kbdev);
 	kbase_ko_kbdev_destroy(kbdev);
 	printf("ALL v25 mali_kbase_ko lifted-source tests PASSED.\n");

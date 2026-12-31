@@ -3485,6 +3485,7 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
         if (xfer_wait_val != 0u) pending_xfer_wait_tl_ = 0u;
         last_submitted_tl_.store(sig_val, std::memory_order_release);
         if (stats) stats->cmd_batches_submitted++;
+        const auto t_w0 = std::chrono::steady_clock::now();
         if (use_timeline) {
             VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
             wi.semaphoreCount = 1;
@@ -3496,9 +3497,26 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
             vr = vk_.wait_for_fences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
             (void)check_vk_device_lost("submit_and_wait_timeline:vkWaitForFences", vr);
         }
+        const auto t_w1 = std::chrono::steady_clock::now();
+        const double wait_ms = std::chrono::duration<double, std::milli>(t_w1 - t_w0).count();
+        static const double kSlowWaitMs = []() -> double {
+            if (const char *env = std::getenv("VULKEND_SLOW_WAIT_MS"); env && env[0] != '\0') {
+                return std::strtod(env, nullptr);
+            }
+            return 5000.0;
+        }();
+        if (kSlowWaitMs > 0.0 && wait_ms >= kSlowWaitMs) {
+            std::fprintf(stderr,
+                         "[vulkend_runtime] SLOW_WAIT wait_ms=%.1f sig_val=%llu mode=%s cmd_batches=%llu dispatches=%llu draws=%llu\n",
+                         wait_ms,
+                         static_cast<unsigned long long>(sig_val),
+                         use_timeline ? "timeline" : "fence",
+                         static_cast<unsigned long long>(stats ? stats->cmd_batches_submitted : 0u),
+                         static_cast<unsigned long long>(stats ? stats->compute_dispatches : 0u),
+                         static_cast<unsigned long long>(stats ? stats->graphics_draws : 0u));
+        }
         if (prof_fine) {
-            const auto t_q2 = std::chrono::steady_clock::now();
-            prof_totals_.fence_wait_ms += std::chrono::duration<double, std::milli>(t_q2 - t_q1).count();
+            prof_totals_.fence_wait_ms += std::chrono::duration<double, std::milli>(t_w1 - t_q1).count();
         }
     }
     if (fence != VK_NULL_HANDLE) {

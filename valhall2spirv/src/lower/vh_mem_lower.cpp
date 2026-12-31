@@ -3013,6 +3013,11 @@ bool VhMemLower::lower_atomic(VhLowerCtx &ctx, const VhInsn &insn,
 
 bool VhMemLower::lower_barrier(const VhLowerRule &rule) {
     if (rule.op == VH_LOP_BARRIER) {
+        if (single_thread_wg_) {
+            mod_.emit_memory_barrier(mod_.const_u32(kSpvScopeWorkgroup),
+                                     mod_.const_u32(kSpvMemSemAcqRelWorkgroup));
+            return true;
+        }
         mod_.emit_control_barrier(mod_.const_u32(kSpvScopeWorkgroup),
                                   mod_.const_u32(kSpvScopeWorkgroup),
                                   mod_.const_u32(kSpvMemSemAcqRelWorkgroup));

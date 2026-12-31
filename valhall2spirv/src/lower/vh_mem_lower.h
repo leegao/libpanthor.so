@@ -154,6 +154,9 @@ public:
     /** Sets the active FAU word offset for direct-descriptor LD_PKA slot lookups. */
     void set_fau_word_offset(uint32_t offset) noexcept { fau_word_offset_ = offset; }
 
+    /** Marks a compute workgroup as single-threaded (1x1x1) so BARRIER lowers to OpMemoryBarrier. */
+    void set_single_thread_wg(bool v) noexcept { single_thread_wg_ = v; }
+
     using IdvsOutputWriter = std::function<void(bool is_pos_buf, uint32_t byte_off, uint32_t xfer_bytes, const SpvId words[4])>;
     void set_idvs_output_writer(IdvsOutputWriter fn) { idvs_output_writer_ = std::move(fn); }
 
@@ -385,6 +388,7 @@ private:
     };
     std::unordered_map<uint64_t, SrtPkaCacheEntry> srt_pka_cache_;
     const VhDirectDescPlan *direct_desc_plan_ = nullptr;
+    bool single_thread_wg_ = false;
 };
 
 }  // namespace v2s
