@@ -893,8 +893,17 @@ void VhMemLower::emit_bda_translate_helper() {
             const SpvLabelId lbl_fault_done = mod_.alloc_label_id();
             const SpvLabelId lbl_ret = mod_.alloc_label_id();
 
+            // ARM Valhall bit-63 null/discard sentinel (0x8000000000000000 + small offset):
+            // DDK uses this for unbound XFB/storage buffers; return 0 without logging a BDA fault.
+            const SpvId is_null_discard = mod_.emit_i_equal(
+                t_bool_,
+                mod_.emit_bitwise_and(t_u64_, p_guest_va, mod_.const_u64(0xFFFFFFFFFFFF0000ULL)),
+                mod_.const_u64(0x8000000000000000ULL));
+            const SpvId should_fault = mod_.emit_logical_and(
+                t_bool_, is_unmapped, mod_.emit_logical_not(t_bool_, is_null_discard));
+
             mod_.emit_selection_merge(lbl_ret.as_id(), spv::SelectionControlMask::None);
-            mod_.emit_branch_conditional(is_unmapped, lbl_fault.as_id(), lbl_ret.as_id());
+            mod_.emit_branch_conditional(should_fault, lbl_fault.as_id(), lbl_ret.as_id());
 
             mod_.emit_label_id(lbl_fault);
             const SpvId fb0_idxs[2] = {c0_u32, c0_u32};
@@ -1168,8 +1177,15 @@ void VhMemLower::emit_bda_translate_helper() {
     const SpvLabelId lbl_fault_done = mod_.alloc_label_id();
     const SpvLabelId lbl_ret = mod_.alloc_label_id();
 
+    const SpvId is_null_discard = mod_.emit_i_equal(
+        t_bool_,
+        mod_.emit_bitwise_and(t_u64_, p_guest_va, mod_.const_u64(0xFFFFFFFFFFFF0000ULL)),
+        mod_.const_u64(0x8000000000000000ULL));
+    const SpvId should_fault = mod_.emit_logical_and(
+        t_bool_, is_unmapped, mod_.emit_logical_not(t_bool_, is_null_discard));
+
     mod_.emit_selection_merge(lbl_ret.as_id(), spv::SelectionControlMask::None);
-    mod_.emit_branch_conditional(is_unmapped, lbl_fault.as_id(), lbl_ret.as_id());
+    mod_.emit_branch_conditional(should_fault, lbl_fault.as_id(), lbl_ret.as_id());
 
     mod_.emit_label_id(lbl_fault);
     const SpvId fb0_idxs[2] = {c0_u32, c0_u32};

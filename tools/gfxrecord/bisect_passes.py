@@ -486,6 +486,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-dumps", action="store_true", help="Do not delete intermediate PPM/RAW files.")
     p.add_argument("--env", action="append", default=[], help="Extra env var KEY=VALUE forwarded to replay.py.")
     p.add_argument("--exec-debug", type=int, default=None, help="Optional PANTHOR_EXEC_DEBUG.")
+    p.add_argument("--include-depth-only", action="store_true", help="Include depth-only passes with rt[0] guest_va=0x0 in linear bisect.")
     p.add_argument("--list-only", action="store_true", help="Only list candidate passes and exit.")
     return p
 
@@ -535,7 +536,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         chain_desc = ", ".join(f"{s}:rt{target_rt_by_seq.get(s, 0)}" for s in candidates)
         print(f"[bisect] DAG ancestor chain for {hex(root_va)} (seq <= {hi_seq}): {len(candidates)} pass(es): [{chain_desc}]")
     else:
-        candidates = [s for s in all_seqs if lo_seq <= s <= hi_seq]
+        raw_candidates = [s for s in all_seqs if lo_seq <= s <= hi_seq]
+        if args.include_depth_only:
+            candidates = raw_candidates
+        else:
+            candidates = []
+            skipped_depth = 0
+            for s in raw_candidates:
+                rts = passes[s].get("rts", [])
+                rt0 = next((r for r in rts if int(r.get("index", 0)) == 0), rts[0] if rts else None)
+                if rt0 is not None and _parse_hex(rt0.get("guest_va", 0)) != 0:
+                    candidates.append(s)
+                else:
+                    skipped_depth += 1
+            if skipped_depth:
+                print(
+                    f"[bisect] Filtered out {skipped_depth} depth-only pass(es) with rt[0] va=0x0 "
+                    f"(pass --include-depth-only to keep them)"
+                )
         print(f"[bisect] Linear pass range [{lo_seq}..{hi_seq}]: {len(candidates)} pass(es)")
 
     if not candidates:

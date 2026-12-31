@@ -1247,6 +1247,43 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                             (synthetic_stride ? static_cast<int64_t>(warp.gpr[l][60]) * static_cast<int64_t>(xfer_bytes) : 0LL) +
                             static_cast<int64_t>(byte_off));
 
+                        // ARM Valhall bit-63 null/discard sentinel (0x8000000000000000 + small offset):
+                        // DDK binds this VA for unused XFB counter/output slots; loads return 0 and
+                        // stores/atomics are dropped silently without faulting.
+                        const bool is_null_discard =
+                            ((lane_va & 0xFFFFFFFFFFFF0000ULL) == 0x8000000000000000ULL);
+                        if (is_null_discard) {
+                            if (is_atom) {
+                                const bool do_return = (rule.op_flags & 1u) != 0 ||
+                                                       rule.op == NTERP_EOP_ACMPXCHG ||
+                                                       rule.op == NTERP_EOP_AXCHG;
+                                const uint8_t ret_reg = (rule.op == NTERP_EOP_ATOM1)
+                                                            ? static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu)
+                                                            : static_cast<uint8_t>((insn.raw >> 16) & 0x3Fu);
+                                const size_t aw = (xfer_bytes >= 8u) ? 8u : 4u;
+                                if (do_return && ret_reg < 64u) {
+                                    if (aw == 8u && ret_reg + 1u < 64u) nterp_stage_c_write64(warp, l, ret_reg, 0ULL);
+                                    else warp.gpr[l][ret_reg] = 0u;
+                                }
+                            } else if (!is_store && sr_reg < 64u) {
+                                if (xfer_bytes <= 4u) {
+                                    if (sb.reorder_seed == 0u) {
+                                        nterp_stage_c_write32(warp, l, sr_reg, 0u,
+                                                              static_cast<NterpDestKind>(insn.dest_kind),
+                                                              insn.dest_width);
+                                    } else {
+                                        batch.push(l, sr_reg, 0u);
+                                    }
+                                } else {
+                                    uint32_t nregs = static_cast<uint32_t>((xfer_bytes + 3u) / 4u);
+                                    for (uint32_t r = 0; r < nregs && sr_reg + r < 64u; ++r) {
+                                        batch.push(l, static_cast<uint8_t>(sr_reg + r), 0u);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
                         if (is_atom) {
                             uint64_t old_val = 0;
                             size_t aw = (xfer_bytes >= 8u) ? 8u : 4u;
