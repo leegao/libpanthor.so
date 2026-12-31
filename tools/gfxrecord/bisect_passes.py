@@ -306,8 +306,10 @@ def _run_replay(
     log_path = out_dir / "replay.log"
     log_path.write_text(proc.stdout or "")
     if proc.returncode != 0:
-        tail = "\n".join((proc.stdout or "").splitlines()[-25:])
-        raise RuntimeError(f"replay.py failed (rc={proc.returncode}):\n{tail}")
+        # replay.py returns 1 on pixel mismatch vs LVP control even when the replay itself succeeded.
+        if "Replay finished (rc=0," not in (proc.stdout or ""):
+            tail = "\n".join((proc.stdout or "").splitlines()[-25:])
+            raise RuntimeError(f"replay.py failed (rc={proc.returncode}):\n{tail}")
 
 
 def _load_meta_dir(meta_dir: Path) -> Dict[int, Dict[str, Any]]:
