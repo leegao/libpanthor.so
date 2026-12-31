@@ -1,0 +1,469 @@
+name: GFXReconstruct Pass Bisect
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: 'Existing vkcube_gfxrecon_panvk.yml workflow run ID to inspect'
+        required: true
+        type: string
+      mae_threshold:
+        description: 'Also bisect MATCH samples whose worst-frame MAE >= this threshold'
+        required: false
+        default: '1.0'
+        type: string
+      max_err_threshold:
+        description: 'Also bisect MATCH samples whose worst-frame max abs error >= this threshold'
+        required: false
+        default: '32.0'
+        type: string
+      eval_presets:
+        description: 'Comma-separated eval presets (nonzero_fraction,finite_only,mean_rgb,flat_fill,hf_garbage,quadrant_coverage)'
+        required: false
+        default: 'nonzero_fraction,finite_only,mean_rgb,flat_fill,hf_garbage'
+        type: string
+      custom_eval_expr:
+        description: 'Optional extra inline Python expression passed to bisect_passes.py --eval-expr'
+        required: false
+        default: ''
+        type: string
+      drivers:
+        description: 'Filter drivers to bisect'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - panvk
+          - ddk_r54p3
+      samples:
+        description: 'Optional comma-separated sample filter (blank = all matching from source_run_id)'
+        required: false
+        default: ''
+        type: string
+      frames:
+        description: 'Frame range to replay during bisection (default 1-1)'
+        required: false
+        default: '1-1'
+        type: string
+      dump_raw:
+        description: 'Enable PANTHOR_DUMP_RAW=1 for FP16/packed-float NaN checks'
+        required: false
+        default: true
+        type: boolean
+      exec_mode:
+        description: 'Backend mode for bisection replays'
+        required: false
+        default: 'valhall2spirv'
+        type: choice
+        options:
+          - valhall2spirv
+          - nterp
+      samples_release_tag:
+        description: 'GitHub release tag hosting sample .gfxr captures'
+        required: false
+        default: 'gfxreconstruct-samples'
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  resolve:
+    name: Select diverging samples from run ${{ inputs.source_run_id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      include: ${{ steps.pick.outputs.include }}
+      selected_count: ${{ steps.pick.outputs.selected_count }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+      MAE_THRESHOLD: ${{ inputs.mae_threshold }}
+      MAX_ERR_THRESHOLD: ${{ inputs.max_err_threshold }}
+      FILTER_DRIVERS: ${{ inputs.drivers }}
+      FILTER_SAMPLES: ${{ inputs.samples }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Inspect diff reports from source run
+        id: pick
+        run: |
+          set -euo pipefail
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+
+          python3 - "$TMP" <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          tmp = Path(sys.argv[1])
+          repo = os.environ["REPO"]
+          run_id = os.environ["SOURCE_RUN_ID"].strip()
+          mae_thresh = float(os.environ["MAE_THRESHOLD"] or "1.0")
+          max_err_thresh = float(os.environ["MAX_ERR_THRESHOLD"] or "32.0")
+          filter_drivers = (os.environ.get("FILTER_DRIVERS") or "all").strip().lower()
+          raw_samples = (os.environ.get("FILTER_SAMPLES") or "").strip()
+          allowed_samples = {s.strip() for s in re.split(r"[,\s]+", raw_samples) if s.strip()} if raw_samples else set()
+
+          CATALOG = {
+              "vkcube": "vkcube_radv_frames1-5.gfxr",
+              "aio_dx11_cube": "aio_dx11_cube_lvp_frames1-10.gfxr",
+              "aio_dx11_textured": "aio_dx11_textured_lvp_frames1-10.gfxr",
+              "aio_dx11_dolphin": "aio_dx11_dolphin_lvp_frames1-10.gfxr",
+              "aio_dx11_planet": "aio_dx11_planet_lvp_frames1-10.gfxr",
+              "spiritfall_mainmenu": "spiritfall_mainmenu_radv_frames1000-1009_nobcn.gfxr.tar.xz",
+              "spiritfall_gameplay": "spiritfall_gameplay_radv_frames2000-2004_nobcn.gfxr.tar.xz",
+              "slot_or_not_battle": "slot_or_not_battle_radv_frames2000-2004_nobcn.gfxr.tar.xz",
+              "kinny_and_the_cosmic_cauldron": "kinny_and_the_cosmic_cauldron_lvp_f12_5f_nobcn_pg.gfxr.tar.xz",
+              "going_under": "going_under_radv_f12_5f_nobcn.gfxr.tar.xz",
+              "vulkan_samples_triangle": "vulkan_samples_3_radv_f12_5f_triangle.gfxr",
+              "vulkan_samples_dynamic_rendering": "vulkan_samples_3_radv_f12_5f_dynamic_rendering.gfxr.tar.xz",
+              "what_the_golf": "what_the_golf_lvp_f12_5f.gfxr.tar.xz",
+              "turnip_boy": "turnip_boy_commits_tax_evasion_lvp_f12_5f.gfxr.tar.xz",
+          }
+
+          DRIVER_META = {
+              "panvk": {
+                  "prebuilt_target": "vulkan_panfrost",
+                  "cmake_target": "panthor_emu",
+              },
+              "ddk_r54p3": {
+                  "prebuilt_target": "ddk_r54p3",
+                  "cmake_target": "mali_kbase_emu",
+              },
+          }
+
+          ART_RE = re.compile(r"^gfxrecon-(.+)-([^-]+)-screenshots$")
+          ROW_RE = re.compile(
+              r"^\|\s*(\d+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)\s*\|\s*([0-9.]+)%?\s*\|\s*(.*?)\s*\|$",
+              re.MULTILINE,
+          )
+
+          out = subprocess.check_output(
+              [
+                  "gh", "api", "--paginate",
+                  f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100",
+                  "--jq", ".artifacts[] | select(.expired == false) | {id, name}",
+              ],
+              text=True,
+          )
+          selected = []
+          summary_rows = []
+          for line in out.splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              art = json.loads(line)
+              m = ART_RE.match(art["name"])
+              if not m:
+                  continue
+              sample_id, driver_id = m.group(1), m.group(2)
+              if filter_drivers != "all" and driver_id != filter_drivers:
+                  continue
+              if allowed_samples and sample_id not in allowed_samples:
+                  continue
+              if sample_id not in CATALOG or driver_id not in DRIVER_META:
+                  print(f"[resolve] skipping uncatalogued {sample_id}/{driver_id}", file=sys.stderr)
+                  continue
+
+              zpath = tmp / f"{art['id']}.zip"
+              subprocess.check_call(
+                  ["gh", "api", f"repos/{repo}/actions/artifacts/{art['id']}/zip"],
+                  stdout=zpath.open("wb"),
+              )
+              report_text = ""
+              with zipfile.ZipFile(zpath, "r") as zf:
+                  for name in zf.namelist():
+                      if name.endswith(f"gfxrecon_diff_report_{sample_id}_{driver_id}.md"):
+                          report_text = zf.read(name).decode("utf-8", errors="replace")
+                          break
+              zpath.unlink(missing_ok=True)
+              if not report_text:
+                  continue
+
+              rows = ROW_RE.findall(report_text)
+              if not rows:
+                  continue
+              has_diff = any("DIFF" in r[4] for r in rows)
+              worst_mae = max(float(r[1]) for r in rows)
+              worst_max = max(float(r[2]) for r in rows)
+              worst_pct = max(float(r[3]) for r in rows)
+
+              reason = ""
+              if has_diff:
+                  reason = "DIFF"
+              elif worst_mae >= mae_thresh:
+                  reason = f"MAE>={mae_thresh}"
+              elif worst_max >= max_err_thresh:
+                  reason = f"MAX_ERR>={max_err_thresh}"
+
+              summary_rows.append((sample_id, driver_id, "DIFF" if has_diff else "MATCH", worst_mae, worst_max, worst_pct, reason or "skip"))
+              if reason:
+                  selected.append({
+                      "sample": sample_id,
+                      "driver": driver_id,
+                      "sample_file": CATALOG[sample_id],
+                      "prebuilt_target": DRIVER_META[driver_id]["prebuilt_target"],
+                      "cmake_target": DRIVER_META[driver_id]["cmake_target"],
+                      "reason": reason,
+                      "worst_mae": round(worst_mae, 4),
+                      "worst_max": round(worst_max, 2),
+                  })
+
+          md = [
+              f"## Bisect Selection for Run `{run_id}`",
+              "",
+              f"- **MAE threshold (for MATCH):** `{mae_thresh}`",
+              f"- **Max-err threshold (for MATCH):** `{max_err_thresh}`",
+              f"- **Selected:** `{len(selected)}` target(s)",
+              "",
+              "| Sample | Driver | Verdict | Worst MAE | Worst Max | Worst % > 2 | Action |",
+              "| --- | --- | :---: | ---: | ---: | ---: | --- |",
+          ]
+          for s, d, v, mae, mx, pct, rsn in sorted(summary_rows):
+              md.append(f"| `{s}` | `{d}` | `{v}` | {mae:.4f} | {mx:.1f} | {pct:.3f}% | `{rsn}` |")
+          md.append("")
+          summary_file = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          with summary_file.open("a", encoding="utf-8") as sf:
+              sf.write("\n".join(md))
+
+          gh_out = Path(os.environ["GITHUB_OUTPUT"])
+          with gh_out.open("a", encoding="utf-8") as of:
+              of.write(f"include={json.dumps(selected)}\n")
+              of.write(f"selected_count={len(selected)}\n")
+          PY
+
+  bisect:
+    name: Bisect ${{ matrix.sample }} — ${{ matrix.driver }} (${{ matrix.reason }})
+    needs: resolve
+    if: ${{ needs.resolve.outputs.selected_count != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.resolve.outputs.include) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm lld cmake ninja-build pkg-config \
+            python3 python3-numpy python3-pil \
+            libvulkan-dev vulkan-tools mesa-vulkan-drivers \
+            libxcb1-dev libxcb-keysyms1-dev libx11-dev libxrandr-dev \
+            libwayland-dev xz-utils curl jq
+
+      - name: Download sample trace
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.samples_release_tag }}
+          SAMPLE_FILE: ${{ matrix.sample_file }}
+        run: |
+          set -euo pipefail
+          mkdir -p traces
+          gh release download "$TAG" -p "$SAMPLE_FILE" -D traces --clobber
+          case "$SAMPLE_FILE" in
+            *.tar.xz)
+              mkdir -p traces/extracted
+              tar -xJf "traces/$SAMPLE_FILE" -C traces/extracted
+              EXTRACTED_GFXR="$(find traces/extracted -name '*.gfxr' | head -n 1)"
+              test -n "$EXTRACTED_GFXR"
+              mv "$EXTRACTED_GFXR" traces/sample.gfxr
+              rm -rf traces/extracted "traces/$SAMPLE_FILE"
+              ;;
+            *)
+              mv "traces/$SAMPLE_FILE" traces/sample.gfxr
+              ;;
+          esac
+
+      - name: Provision prebuilts and upstream kernel sources
+        env:
+          PREBUILT_TARGET: ${{ matrix.prebuilt_target }}
+        run: |
+          python3 tools/setup_prebuilts.py --only upstream --strict
+          python3 tools/setup_prebuilts.py --only "$PREBUILT_TARGET" --strict
+          python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
+
+      - name: Configure and build kernel emulator
+        env:
+          CMAKE_TARGET: ${{ matrix.cmake_target }}
+          DRIVER: ${{ matrix.driver }}
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPANTHOR_BUILD_KERNEL_EMUS=ON
+          if [ "$DRIVER" = "panvk" ]; then
+            cmake --build build -j"$(nproc)" --target "$CMAKE_TARGET"
+          else
+            cmake --build build -j"$(nproc)" --target "$CMAKE_TARGET" VkLayer_panthor_spv_legalize
+          fi
+
+      - name: Run pass bisection presets
+        env:
+          SAMPLE_ID: ${{ matrix.sample }}
+          DRIVER: ${{ matrix.driver }}
+          REASON: ${{ matrix.reason }}
+          WORST_MAE: ${{ matrix.worst_mae }}
+          WORST_MAX: ${{ matrix.worst_max }}
+          FRAMES: ${{ inputs.frames }}
+          EXEC_MODE: ${{ inputs.exec_mode }}
+          DUMP_RAW: ${{ inputs.dump_raw }}
+          EVAL_PRESETS: ${{ inputs.eval_presets }}
+          CUSTOM_EVAL_EXPR: ${{ inputs.custom_eval_expr }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$PWD/bisect_out"
+          mkdir -p "$OUT_DIR"
+
+          python3 - "$OUT_DIR" <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          sample = os.environ["SAMPLE_ID"]
+          driver = os.environ["DRIVER"]
+          reason = os.environ["REASON"]
+          worst_mae = os.environ["WORST_MAE"]
+          worst_max = os.environ["WORST_MAX"]
+          frames = os.environ["FRAMES"] or "1-1"
+          exec_mode = os.environ["EXEC_MODE"] or "valhall2spirv"
+          dump_raw = (os.environ.get("DUMP_RAW", "true").lower() == "true")
+          raw_presets = os.environ.get("EVAL_PRESETS", "")
+          custom_expr = (os.environ.get("CUSTOM_EVAL_EXPR") or "").strip()
+
+          PRESET_MAP = {
+              "nonzero_fraction": ("--eval", "builtin:nonzero_fraction>0.001"),
+              "mean_rgb": ("--eval", "builtin:mean_rgb>0.5"),
+              "finite_only": ("--eval", "builtin:finite_only"),
+              "flat_fill": ("--eval-expr", "float(rt[...,:3].std()) > 1.0"),
+              "hf_garbage": ("--eval-expr", "float(np.abs(np.diff(rt[...,:3].astype(np.float32), axis=1)).mean()) < 40.0"),
+              "quadrant_coverage": (
+                  "--eval-expr",
+                  "all(np.any(q != 0, axis=-1).mean() > 0.001 for q in [rt[:rt.shape[0]//2,:rt.shape[1]//2], rt[:rt.shape[0]//2,rt.shape[1]//2:], rt[rt.shape[0]//2:,:rt.shape[1]//2], rt[rt.shape[0]//2:,rt.shape[1]//2:]])",
+              ),
+          }
+
+          jobs = []
+          for p in [x.strip() for x in raw_presets.split(",") if x.strip()]:
+              if p in PRESET_MAP:
+                  flag, val = PRESET_MAP[p]
+                  jobs.append((p, flag, val))
+              elif p.startswith("builtin:"):
+                  jobs.append((p, "--eval", p))
+          if custom_expr:
+              jobs.append(("custom", "--eval-expr", custom_expr))
+          if not jobs:
+              jobs.append(("nonzero_fraction", "--eval", "builtin:nonzero_fraction>0.001"))
+
+          results = []
+          for name, flag, val in jobs:
+              cmd = [
+                  sys.executable, "tools/gfxrecord/bisect_passes.py",
+                  "--driver", driver,
+                  "--host", "lvp",
+                  "--backend", exec_mode,
+                  "--frames", frames,
+                  "--out-dir", str(out_dir),
+                  flag, val,
+              ]
+              if dump_raw:
+                  cmd.append("--dump-raw")
+              cmd.append("traces/sample.gfxr")
+              print(f"\n>>> Running preset '{name}': {' '.join(cmd)}", flush=True)
+              proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              log_text = proc.stdout or ""
+              (out_dir / f"bisect_{sample}_{driver}_{name}.log").write_text(log_text, encoding="utf-8")
+              frontier = "-"
+              fs_hash = "-"
+              vs_hash = "-"
+              for line in log_text.splitlines():
+                  if line.startswith("FRONTIER PASS: seq="):
+                      frontier = line.split("seq=", 1)[1].split()[0]
+                  elif line.strip().startswith("fs_hash :"):
+                      fs_hash = line.split(":", 1)[1].strip()
+                  elif line.strip().startswith("vs_hash :"):
+                      vs_hash = line.split(":", 1)[1].strip()
+              status = "FOUND" if frontier != "-" else ("OK" if proc.returncode == 0 else f"ERR({proc.returncode})")
+              results.append({
+                  "preset": name,
+                  "status": status,
+                  "frontier_seq": frontier,
+                  "vs_hash": vs_hash,
+                  "fs_hash": fs_hash,
+              })
+
+          # Collect lightweight meta stats
+          meta_dir = out_dir / "meta"
+          meta_files = sorted(meta_dir.glob("pass_*_meta.json")) if meta_dir.is_dir() else []
+          meta_bytes = sum(p.stat().st_size for p in meta_files)
+          (out_dir / f"meta_stats_{sample}_{driver}.json").write_text(
+              json.dumps({
+                  "sample": sample,
+                  "driver": driver,
+                  "reason": reason,
+                  "worst_mae": float(worst_mae),
+                  "worst_max": float(worst_max),
+                  "pass_count": len(meta_files),
+                  "meta_bytes": meta_bytes,
+                  "results": results,
+              }, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          # Write summary markdown
+          lines = [
+              f"### Bisect: `{sample}` — `{driver}` (`{reason}`, MAE={worst_mae}, max={worst_max})",
+              "",
+              f"- **Passes indexed:** `{len(meta_files)}` (`{meta_bytes / (1024*1024):.2f} MB` metadata)",
+              f"- **Frames:** `{frames}` | **Backend:** `{exec_mode}` | **Dump raw:** `{dump_raw}`",
+              "",
+              "| Eval Preset | Status | Frontier `seq` | `vs_hash` | `fs_hash` |",
+              "| --- | :---: | ---: | --- | --- |",
+          ]
+          for r in results:
+              lines.append(
+                  f"| `{r['preset']}` | `{r['status']}` | `{r['frontier_seq']}` | `{r['vs_hash']}` | `{r['fs_hash']}` |"
+              )
+          lines.append("")
+          summary_md = "\n".join(lines)
+          (out_dir / f"bisect_summary_{sample}_{driver}.md").write_text(summary_md, encoding="utf-8")
+
+          gh_sum = os.environ.get("GITHUB_STEP_SUMMARY")
+          if gh_sum:
+              with open(gh_sum, "a", encoding="utf-8") as sf:
+                  sf.write(summary_md + "\n")
+
+          # Trim large intermediate meta JSONs from artifact upload (keep stats + summaries + logs + frontier probe)
+          if meta_dir.is_dir():
+              import shutil
+              shutil.rmtree(meta_dir, ignore_errors=True)
+          PY
+
+      - name: Upload bisect results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfxrecon-bisect-${{ matrix.sample }}-${{ matrix.driver }}
+          path: |
+            bisect_out/bisect_summary_*.md
+            bisect_out/meta_stats_*.json
+            bisect_out/bisect_*.log
+            bisect_out/probe/pass_*_meta.json
+            bisect_out/probe/pass_*_rt*.ppm
+          if-no-files-found: warn
+          retention-days: 14

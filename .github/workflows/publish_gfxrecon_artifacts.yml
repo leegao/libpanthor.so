@@ -48,6 +48,11 @@ on:
         required: false
         default: true
         type: boolean
+      include_bisect:
+        description: Include all matching gfxrecon_bisect.yml artifacts, summary (.md), and logs
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   actions: read
@@ -73,6 +78,7 @@ jobs:
       INPUT_INCLUDE_SCREENSHOTS: ${{ inputs.include_screenshots }}
       INPUT_INCLUDE_GOING_UNDER_PROFILE: ${{ inputs.include_going_under_profile }}
       INPUT_INCLUDE_SPIRV_BLOAT: ${{ inputs.include_spirv_bloat }}
+      INPUT_INCLUDE_BISECT: ${{ inputs.include_bisect }}
       DEFAULT_REPO: ${{ github.repository }}
       WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -89,6 +95,7 @@ jobs:
           INCLUDE_SCREENSHOTS="${INPUT_INCLUDE_SCREENSHOTS:-true}"
           INCLUDE_GOING_UNDER_PROFILE="${INPUT_INCLUDE_GOING_UNDER_PROFILE:-true}"
           INCLUDE_SPIRV_BLOAT="${INPUT_INCLUDE_SPIRV_BLOAT:-true}"
+          INCLUDE_BISECT="${INPUT_INCLUDE_BISECT:-true}"
 
           TMP_DIR="$(mktemp -d -t gfxrecon_ci_pkg.XXXXXX)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -553,6 +560,16 @@ jobs:
                           parts.append("")
                           parts.append(content)
                           parts.append("")
+          elif wf_slug == "gfxrecon_bisect":
+              md_files = sorted(art_dir.rglob("bisect_summary_*.md"))
+              if md_files:
+                  parts.append(f"## GFXReconstruct Pass Bisect (Run `{run_id}`)")
+                  parts.append("")
+                  for md in md_files:
+                      content = md.read_text(encoding="utf-8", errors="replace").strip()
+                      if content:
+                          parts.append(content)
+                          parts.append("")
 
           if parts:
               out_path.write_text("\n".join(parts).rstrip() + "\n", encoding="utf-8")
@@ -612,6 +629,9 @@ jobs:
           fi
           if [[ "$INCLUDE_SPIRV_BLOAT" == "true" ]]; then
             collect_companion_workflow "spirv_bloat_profiler.yml" "spirv_bloat_profiler"
+          fi
+          if [[ "$INCLUDE_BISECT" == "true" ]]; then
+            collect_companion_workflow "gfxrecon_bisect.yml" "gfxrecon_bisect"
           fi
 
           # Generate manifest.json, INDEX.md (matches tools/debugging/package_gfxrecon_ci_artifacts.py),
