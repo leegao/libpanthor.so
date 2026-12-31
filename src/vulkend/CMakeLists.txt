@@ -114,6 +114,7 @@ foreach(t IN ITEMS
     test_vulkend_v199
     test_vulkend_v200
     test_vulkend_v202
+    test_vulkend_v209
     test_vulkend_v203
     test_vulkend_v204
 )

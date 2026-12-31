@@ -1053,6 +1053,11 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     vulkend_spirv_output_t vs_meta{};
     vulkend_spirv_output_t fs_meta{};
     if (!resolve_shader_module(vs_req, &vs_mod, &vs_meta, out_illegal_encoding)) {
+        std::fprintf(stderr,
+                     "[vulkend:cache] get_or_create_graphics FAIL stage=vs_resolve vs=0x%016llx fs=0x%016llx illegal=%d\n",
+                     static_cast<unsigned long long>(vs_req->code_hash),
+                     static_cast<unsigned long long>(fs_req->code_hash),
+                     (out_illegal_encoding && *out_illegal_encoding) ? 1 : 0);
         return false;
     }
     vulkend_shader_request_t fs_req_eff = *fs_req;
@@ -1064,6 +1069,12 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
         fs_req_eff.descriptor_layout.srt_ssbo_count = 16u - vs_slots;
     }
     if (!resolve_shader_module(&fs_req_eff, &fs_mod, &fs_meta, out_illegal_encoding)) {
+        std::fprintf(stderr,
+                     "[vulkend:cache] get_or_create_graphics FAIL stage=fs_resolve vs=0x%016llx fs=0x%016llx fs_base=%u illegal=%d\n",
+                     static_cast<unsigned long long>(vs_req->code_hash),
+                     static_cast<unsigned long long>(fs_req->code_hash),
+                     static_cast<unsigned>(fs_direct_base),
+                     (out_illegal_encoding && *out_illegal_encoding) ? 1 : 0);
         vk_->destroy_shader_module(dev_, vs_mod, nullptr);
         return false;
     }
@@ -1111,6 +1122,11 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
         vr = vk_->create_graphics_pipelines(dev_, pipe_cache_, 1, &pipe_ci, nullptr, &pipe);
     }
     if (vr != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
+        std::fprintf(stderr,
+                     "[vulkend:cache] get_or_create_graphics FAIL stage=vkCreateGraphicsPipelines vr=%d gpl=%d vs=0x%016llx fs=0x%016llx\n",
+                     static_cast<int>(vr), gpl_enabled_ ? 1 : 0,
+                     static_cast<unsigned long long>(vs_req->code_hash),
+                     static_cast<unsigned long long>(fs_req->code_hash));
         vk_->destroy_shader_module(dev_, vs_mod, nullptr);
         vk_->destroy_shader_module(dev_, fs_mod, nullptr);
         return false;

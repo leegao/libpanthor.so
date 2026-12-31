@@ -598,6 +598,9 @@ struct ResidentSurfaceEntry {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    /* v209: Lazily created VkImageViews for non-identity VkComponentMapping swizzles
+     * sharing the same resident VkImage (eliminates tex_miss_swz re-uploads). */
+    std::unordered_map<uint32_t, VkImageView> swizzle_views;
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageUsageFlags usage = 0;
     uint32_t bpp = 0;
@@ -1433,6 +1436,10 @@ private:
     bool collect_compute_overlapping_surfaces_locked(const vulkend::gpu::DecodedComputeJob &job,
                                                      ComputeOverlapInfo *out) const;
     void destroy_resident_surfaces_locked();
+    VkImageView get_or_create_resident_tex_view_locked(ResidentSurfaceEntry *tre,
+                                                       const VkComponentMapping &swz);
+    void destroy_resident_entry_views_locked(ResidentSurfaceEntry &entry,
+                                             std::vector<PooledImageEntry> *defer_list);
     TransientAttachmentEntry *acquire_transient_attachment_locked(const TransientAttachmentKey &key,
                                                                   bool *out_hit = nullptr);
     void destroy_transient_attachments_locked();

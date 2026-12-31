@@ -14,9 +14,15 @@ constexpr uint64_t kL1Bits = 10ULL;
 constexpr uint64_t kL1Mask = (1ULL << kL1Bits) - 1ULL;
 
 struct BdaL2Table {
-    static constexpr size_t kWritableWords = (1u << kL1Bits) / 64u;
-    std::unordered_map<uint64_t, vulkend_bda_radix_entry_t> leaves;
+    static constexpr size_t kL2Entries = 1u << kL1Bits;
+    static constexpr size_t kWritableWords = kL2Entries / 64u;
+    /* v209: Flat 8 KiB host_bdas array matches the exact GPU L2 page-table layout
+     * (0 == unmapped), turning fill_radix_l1 into a single memcpy and eliminating
+     * per-page std::unordered_map heap allocations and pointer chasing. */
+    uint64_t host_bdas[kL2Entries] = {};
+    uint32_t perm_flags[kL2Entries] = {};
     uint64_t writable_bits[kWritableWords] = {};
+    uint32_t valid_count = 0u;
     uint32_t writable_count = 0u;
 
     int32_t set_writable(uint64_t l2_idx, bool writable) {
@@ -436,27 +442,20 @@ bool vulkend_mem_bda_register(struct vulkend_mem *mem,
             cur_l1 = l1_idx;
             l2_ptr = &radix.l1[l1_idx];
         }
-        auto &leaves = l2_ptr->leaves;
         uint64_t delta_bytes = (vpn - start_vpn) * kPageSize;
         const uint64_t h_bda = host_base_page + delta_bytes;
-        auto it = leaves.find(l2_idx);
-        if (it != leaves.end() && it->second.valid &&
-            it->second.guest_vpn == vpn &&
-            it->second.host_bda == h_bda &&
-            it->second.perm_flags == perm_flags) {
+        const uint64_t prev_bda = l2_ptr->host_bdas[l2_idx];
+        if (prev_bda != 0ULL && prev_bda == h_bda && l2_ptr->perm_flags[l2_idx] == perm_flags) {
             continue;
         }
-        vulkend_bda_radix_entry_t entry{};
-        entry.guest_vpn = vpn;
-        entry.host_bda = h_bda;
-        entry.perm_flags = perm_flags;
-        entry.valid = 1u;
-        if (it != leaves.end()) {
-            it->second = entry;
-        } else {
-            leaves.emplace(l2_idx, entry);
+        if (prev_bda == 0ULL && h_bda != 0ULL) {
+            l2_ptr->valid_count++;
+        } else if (prev_bda != 0ULL && h_bda == 0ULL) {
+            l2_ptr->valid_count--;
         }
-        const int32_t wdelta = l2_ptr->set_writable(l2_idx, is_writable);
+        l2_ptr->host_bdas[l2_idx] = h_bda;
+        l2_ptr->perm_flags[l2_idx] = perm_flags;
+        const int32_t wdelta = l2_ptr->set_writable(l2_idx, is_writable && h_bda != 0ULL);
         if (wdelta > 0) radix.total_writable_pages++;
         else if (wdelta < 0) radix.total_writable_pages--;
         changed = true;
@@ -481,13 +480,13 @@ bool vulkend_mem_bda_probe(struct vulkend_mem *mem,
     if (as_it == mem->bda_radix.end()) return false;
     auto l1_it = as_it->second.l1.find(vpn >> kL1Bits);
     if (l1_it == as_it->second.l1.end()) return false;
-    auto l2_it = l1_it->second.leaves.find(vpn & kL1Mask);
-    if (l2_it == l1_it->second.leaves.end() || !l2_it->second.valid) return false;
-    const auto &e = l2_it->second;
-    if ((e.perm_flags & static_cast<uint32_t>(access)) != static_cast<uint32_t>(access)) {
+    const uint64_t l2_idx = vpn & kL1Mask;
+    const uint64_t h_bda = l1_it->second.host_bdas[l2_idx];
+    if (h_bda == 0ULL) return false;
+    if ((l1_it->second.perm_flags[l2_idx] & static_cast<uint32_t>(access)) != static_cast<uint32_t>(access)) {
         return false;
     }
-    if (out_host_bda) *out_host_bda = e.host_bda + off;
+    if (out_host_bda) *out_host_bda = h_bda + off;
     return true;
 }
 
@@ -548,10 +547,10 @@ bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
     if (as_it != mem->bda_radix.end()) {
         auto l1_it = as_it->second.l1.find(vpn >> kL1Bits);
         if (l1_it != as_it->second.l1.end()) {
-            auto l2_it = l1_it->second.leaves.find(vpn & kL1Mask);
-            if (l2_it != l1_it->second.leaves.end() && l2_it->second.valid) {
-                const auto &e = l2_it->second;
-                if ((e.perm_flags & static_cast<uint32_t>(access)) !=
+            const uint64_t l2_idx = vpn & kL1Mask;
+            const uint64_t h_bda = l1_it->second.host_bdas[l2_idx];
+            if (h_bda != 0ULL) {
+                if ((l1_it->second.perm_flags[l2_idx] & static_cast<uint32_t>(access)) !=
                     static_cast<uint32_t>(access)) {
                     vulkend_mem_status_t st = make_fault_status(
                         mem, VULKEND_FAULT_MMU_PERMISSION, to_fault_access(access),
@@ -559,7 +558,7 @@ bool vulkend_mem_bda_translate(struct vulkend_mem *mem,
                     if (out_status) *out_status = st;
                     return false;
                 }
-                if (out_host_bda) *out_host_bda = e.host_bda + off;
+                if (out_host_bda) *out_host_bda = h_bda + off;
                 if (out_status) {
                     out_status->ok = true;
                     out_status->fault_kind = VULKEND_FAULT_NONE;
@@ -594,19 +593,19 @@ void vulkend_mem_bda_clear_range(struct vulkend_mem *mem, uint32_t as_nr,
     auto &radix = it->second;
     for (auto l1_it = radix.l1.begin(); l1_it != radix.l1.end(); ) {
         auto &l2 = l1_it->second;
-        auto &leaves = l2.leaves;
-        for (auto l2_it = leaves.begin(); l2_it != leaves.end(); ) {
-            if (l2_it->second.host_bda >= bda_lo && l2_it->second.host_bda < bda_hi) {
-                if (l2.set_writable(l2_it->first, false) < 0) {
+        for (uint64_t l2_idx = 0u; l2_idx < BdaL2Table::kL2Entries && l2.valid_count > 0u; ++l2_idx) {
+            const uint64_t h_bda = l2.host_bdas[l2_idx];
+            if (h_bda >= bda_lo && h_bda < bda_hi) {
+                l2.host_bdas[l2_idx] = 0ULL;
+                l2.perm_flags[l2_idx] = 0u;
+                l2.valid_count--;
+                if (l2.set_writable(l2_idx, false) < 0) {
                     radix.total_writable_pages--;
                 }
-                l2_it = leaves.erase(l2_it);
                 erased_any = true;
-            } else {
-                ++l2_it;
             }
         }
-        if (leaves.empty()) {
+        if (l2.valid_count == 0u) {
             l1_it = radix.l1.erase(l1_it);
         } else {
             ++l1_it;
@@ -648,25 +647,13 @@ void vulkend_mem_bda_clear_va_range(struct vulkend_mem *mem, uint32_t as_nr,
     auto clear_l2 = [&](BdaAsRadix &radix, BdaL2Table &l2, uint64_t l1_idx) {
         const uint64_t l2_lo = (l1_idx == start_l1) ? (start_vpn & kL1Mask) : 0ULL;
         const uint64_t l2_hi = (l1_idx == end_l1) ? (end_vpn & kL1Mask) : kL1Mask;
-        auto &leaves = l2.leaves;
-        if ((l2_hi - l2_lo) < leaves.size()) {
-            for (uint64_t l2_idx = l2_lo; l2_idx <= l2_hi; ++l2_idx) {
-                auto lit = leaves.find(l2_idx);
-                if (lit == leaves.end()) continue;
-                if (l2.set_writable(l2_idx, false) < 0) radix.total_writable_pages--;
-                leaves.erase(lit);
-                erased_any = true;
-            }
-        } else {
-            for (auto lit = leaves.begin(); lit != leaves.end(); ) {
-                if (lit->second.guest_vpn >= start_vpn && lit->second.guest_vpn <= end_vpn) {
-                    if (l2.set_writable(lit->first, false) < 0) radix.total_writable_pages--;
-                    lit = leaves.erase(lit);
-                    erased_any = true;
-                } else {
-                    ++lit;
-                }
-            }
+        for (uint64_t l2_idx = l2_lo; l2_idx <= l2_hi && l2.valid_count > 0u; ++l2_idx) {
+            if (l2.host_bdas[l2_idx] == 0ULL) continue;
+            l2.host_bdas[l2_idx] = 0ULL;
+            l2.perm_flags[l2_idx] = 0u;
+            l2.valid_count--;
+            if (l2.set_writable(l2_idx, false) < 0) radix.total_writable_pages--;
+            erased_any = true;
         }
     };
     auto clear_radix = [&](BdaAsRadix &radix) {
@@ -675,7 +662,7 @@ void vulkend_mem_bda_clear_va_range(struct vulkend_mem *mem, uint32_t as_nr,
                 auto l1_it = radix.l1.find(l1_idx);
                 if (l1_it == radix.l1.end()) continue;
                 clear_l2(radix, l1_it->second, l1_idx);
-                if (l1_it->second.leaves.empty()) {
+                if (l1_it->second.valid_count == 0u) {
                     radix.l1.erase(l1_it);
                 }
             }
@@ -683,7 +670,7 @@ void vulkend_mem_bda_clear_va_range(struct vulkend_mem *mem, uint32_t as_nr,
             for (auto l1_it = radix.l1.begin(); l1_it != radix.l1.end(); ) {
                 if (l1_it->first >= start_l1 && l1_it->first <= end_l1) {
                     clear_l2(radix, l1_it->second, l1_it->first);
-                    if (l1_it->second.leaves.empty()) {
+                    if (l1_it->second.valid_count == 0u) {
                         l1_it = radix.l1.erase(l1_it);
                         continue;
                     }
@@ -767,10 +754,13 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
     uint32_t overflowed = 0u;
     const uint32_t mask = slot_count - 1u;
     for (const auto &l1_kv : as_it->second.l1) {
-        for (const auto &l2_kv : l1_kv.second.leaves) {
-            const vulkend_bda_radix_entry_t &e = l2_kv.second;
-            if (!e.valid || e.host_bda == 0ULL) continue;
-            const uint64_t vpn = e.guest_vpn & 0x0000000FFFFFFFFFULL;
+        const BdaL2Table &l2 = l1_kv.second;
+        if (l2.valid_count == 0u) continue;
+        const uint64_t l1_base_vpn = l1_kv.first << kL1Bits;
+        for (uint64_t l2_idx = 0u; l2_idx < BdaL2Table::kL2Entries; ++l2_idx) {
+            const uint64_t h_bda = l2.host_bdas[l2_idx];
+            if (h_bda == 0ULL) continue;
+            const uint64_t vpn = (l1_base_vpn | l2_idx) & 0x0000000FFFFFFFFFULL;
             if (inserted >= slot_count) {
                 /* Table is full; avoid O(N) full-table linear probing per overflowing page. */
                 ++overflowed;
@@ -782,13 +772,13 @@ uint32_t vulkend_mem_bda_fill_hash_table_ex(struct vulkend_mem *mem,
                 vulkend_bda_hash_slot_t &dst = build_slots[(idx + probe) & mask];
                 if (dst.host_bda == 0ULL) {
                     dst.guest_vpn = vpn;
-                    dst.host_bda = e.host_bda;
+                    dst.host_bda = h_bda;
                     ++inserted;
                     placed = true;
                     break;
                 }
                 if (dst.guest_vpn == vpn) {
-                    dst.host_bda = e.host_bda;
+                    dst.host_bda = h_bda;
                     placed = true;
                     break;
                 }
@@ -825,7 +815,7 @@ uint32_t vulkend_mem_bda_count_pages(const struct vulkend_mem *mem,
     if (as_it == mem->bda_radix.end()) return 0u;
     uint32_t total = 0u;
     for (const auto &l1_kv : as_it->second.l1) {
-        const size_t n = l1_kv.second.leaves.size();
+        const size_t n = l1_kv.second.valid_count;
         if (stop_after > 0u && (n >= stop_after || total >= stop_after - static_cast<uint32_t>(n))) {
             return stop_after;
         }
@@ -893,11 +883,8 @@ uint32_t vulkend_mem_bda_fill_radix_l1(struct vulkend_mem *mem,
     const uint32_t mask = l1_slot_count - 1u;
 
     for (const auto &l1_kv : as_it->second.l1) {
-        /* Count valid leaves in this 4 MiB chunk before allocating an 8 KiB L2 table. */
-        uint32_t valid_in_chunk = 0u;
-        for (const auto &l2_kv : l1_kv.second.leaves) {
-            if (l2_kv.second.valid && l2_kv.second.host_bda != 0ULL) ++valid_in_chunk;
-        }
+        const BdaL2Table &l2 = l1_kv.second;
+        const uint32_t valid_in_chunk = l2.valid_count;
         if (valid_in_chunk == 0u) continue;
 
         void *l2_cpu = nullptr;
@@ -907,14 +894,9 @@ uint32_t vulkend_mem_bda_fill_radix_l1(struct vulkend_mem *mem,
             overflowed += valid_in_chunk;
             continue;
         }
-        std::memset(l2_cpu, 0, VULKEND_BDA_RADIX_L2_BYTES);
-        auto *l2_arr = static_cast<uint64_t *>(l2_cpu);
-        for (const auto &l2_kv : l1_kv.second.leaves) {
-            const vulkend_bda_radix_entry_t &e = l2_kv.second;
-            if (!e.valid || e.host_bda == 0ULL) continue;
-            const uint32_t leaf_idx = static_cast<uint32_t>(e.guest_vpn & VULKEND_BDA_RADIX_L2_MASK);
-            l2_arr[leaf_idx] = e.host_bda;
-        }
+        static_assert(sizeof(l2.host_bdas) == VULKEND_BDA_RADIX_L2_BYTES,
+                      "BdaL2Table::host_bdas must match GPU L2 table size");
+        std::memcpy(l2_cpu, l2.host_bdas, VULKEND_BDA_RADIX_L2_BYTES);
 
         const uint64_t l1_chunk = l1_kv.first & 0x0000000003FFFFFFULL;
         const uint64_t l1_key = l1_chunk | VULKEND_BDA_RADIX_L1_TAG_BIT;

@@ -595,9 +595,34 @@ jobs:
               VkDeviceMemory ssbo_mem = VK_NULL_HANDLE;
               if (vkAllocateMemory(dev, &bmai, NULL, &ssbo_mem) != VK_SUCCESS) return 4;
               vkBindBufferMemory(dev, ssbo, ssbo_mem, 0);
+              VkBufferDeviceAddressInfo bdai = {
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                  .buffer = ssbo,
+              };
+              const uint64_t ssbo_bda = vkGetBufferDeviceAddress(dev, &bdai);
               void *mapped = NULL;
               if (vkMapMemory(dev, ssbo_mem, 0, buf_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
                   memset(mapped, 0, (size_t)buf_bytes);
+                  /* v209: Populate Set 0 Binding 15 (fault_fb at 4 MiB + 128 KiB) with
+                   * persistent-PT mode=2 and valid scratch/srdt BDAs inside ssbo so BDA
+                   * misses during p2_jit draws redirect to scratch instead of NULL SIGSEGV. */
+                  if (ssbo_bda != 0ULL) {
+                      uint32_t *fb = (uint32_t *)((uint8_t *)mapped + (4ULL * 1024ULL + 128ULL) * 1024ULL);
+                      const uint64_t l1_bda = ssbo_bda + (5ULL * 1024ULL * 1024ULL);
+                      const uint64_t scratch_bda = ssbo_bda + (5ULL * 1024ULL + 64ULL) * 1024ULL;
+                      fb[6]  = 2u; /* persistent GPU PT mode -> safe scratch fallback on miss */
+                      fb[7]  = 0u; /* pt_l1_mask = 0 (single zeroed L1 entry) */
+                      fb[8]  = (uint32_t)(l1_bda & 0xFFFFFFFFULL);
+                      fb[9]  = (uint32_t)(l1_bda >> 32);
+                      fb[10] = (uint32_t)(scratch_bda & 0xFFFFFFFFULL);
+                      fb[11] = (uint32_t)(scratch_bda >> 32);
+                      fb[12] = (uint32_t)(scratch_bda & 0xFFFFFFFFULL);
+                      fb[13] = (uint32_t)(scratch_bda >> 32);
+                      fb[14] = (uint32_t)(scratch_bda & 0xFFFFFFFFULL);
+                      fb[15] = (uint32_t)(scratch_bda >> 32);
+                      fb[16] = (uint32_t)(scratch_bda & 0xFFFFFFFFULL);
+                      fb[17] = (uint32_t)(scratch_bda >> 32);
+                  }
                   vkUnmapMemory(dev, ssbo_mem);
               }
 

@@ -1963,8 +1963,9 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
             pe.image = ve.image;
             pe.mem = ve.mem;
             pe.view = ve.view;
+            std::vector<PooledImageEntry> *defer_vec = nullptr;
             if (batch_.cmd != VK_NULL_HANDLE) {
-                batch_.deferred_images.push_back(pe);
+                defer_vec = &batch_.deferred_images;
             } else {
                 uint32_t latest_si = 0u;
                 uint64_t latest_tl = 0u;
@@ -1974,10 +1975,13 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
                         latest_si = si;
                     }
                 }
-                frame_slots_[latest_si].deferred_images.push_back(pe);
+                defer_vec = &frame_slots_[latest_si].deferred_images;
             }
+            defer_vec->push_back(pe);
+            ve.view = VK_NULL_HANDLE;
+            destroy_resident_entry_views_locked(ve, defer_vec);
         } else {
-            if (ve.view != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, ve.view, nullptr);
+            destroy_resident_entry_views_locked(ve, nullptr);
             if (ve.image != VK_NULL_HANDLE && vk_.destroy_image) vk_.destroy_image(device_, ve.image, nullptr);
             if (ve.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, ve.mem, nullptr);
         }
@@ -3167,13 +3171,70 @@ void VulkanRuntime::destroy_resident_surfaces_locked() {
     }
     for (auto &kv : resident_surfaces_) {
         auto &e = kv.second;
-        if (e.view != VK_NULL_HANDLE && vk_.destroy_image_view) vk_.destroy_image_view(device_, e.view, nullptr);
+        destroy_resident_entry_views_locked(e, nullptr);
         if (e.image != VK_NULL_HANDLE && vk_.destroy_image) vk_.destroy_image(device_, e.image, nullptr);
         if (e.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, e.mem, nullptr);
     }
     resident_surfaces_.clear();
     resident_surface_bytes_ = 0;
     reset_persistent_desc_caches_locked();
+}
+
+void VulkanRuntime::destroy_resident_entry_views_locked(ResidentSurfaceEntry &entry,
+                                                        std::vector<PooledImageEntry> *defer_list) {
+    if (entry.view != VK_NULL_HANDLE) {
+        if (defer_list) {
+            PooledImageEntry pe{};
+            pe.view = entry.view;
+            defer_list->push_back(pe);
+        } else if (device_ != VK_NULL_HANDLE && vk_.destroy_image_view) {
+            vk_.destroy_image_view(device_, entry.view, nullptr);
+        }
+        entry.view = VK_NULL_HANDLE;
+    }
+    for (auto &sv : entry.swizzle_views) {
+        if (sv.second == VK_NULL_HANDLE) continue;
+        if (defer_list) {
+            PooledImageEntry pe{};
+            pe.view = sv.second;
+            defer_list->push_back(pe);
+        } else if (device_ != VK_NULL_HANDLE && vk_.destroy_image_view) {
+            vk_.destroy_image_view(device_, sv.second, nullptr);
+        }
+    }
+    entry.swizzle_views.clear();
+}
+
+VkImageView VulkanRuntime::get_or_create_resident_tex_view_locked(ResidentSurfaceEntry *tre,
+                                                                  const VkComponentMapping &swz) {
+    if (!tre || tre->image == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (is_identity_swizzle(swz)) return tre->view;
+    const uint32_t key = (static_cast<uint32_t>(swz.r) & 0xFu) |
+                         ((static_cast<uint32_t>(swz.g) & 0xFu) << 4u) |
+                         ((static_cast<uint32_t>(swz.b) & 0xFu) << 8u) |
+                         ((static_cast<uint32_t>(swz.a) & 0xFu) << 12u);
+    auto it = tre->swizzle_views.find(key);
+    if (it != tre->swizzle_views.end()) return it->second;
+    if (device_ == VK_NULL_HANDLE || !vk_.create_image_view) return VK_NULL_HANDLE;
+
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ivci.image = tre->image;
+    ivci.viewType = tre->key.view_type;
+    ivci.format = tre->key.vk_format;
+    ivci.components = swz;
+    ivci.subresourceRange.aspectMask = tre->key.aspect_mask;
+    ivci.subresourceRange.baseMipLevel = 0u;
+    ivci.subresourceRange.levelCount = tre->key.mip_levels ? tre->key.mip_levels : 1u;
+    ivci.subresourceRange.baseArrayLayer = 0u;
+    ivci.subresourceRange.layerCount = tre->key.array_layers ? tre->key.array_layers : 1u;
+
+    VkImageView view = VK_NULL_HANDLE;
+    if (vk_.create_image_view(device_, &ivci, nullptr, &view) != VK_SUCCESS ||
+        view == VK_NULL_HANDLE) {
+        return VK_NULL_HANDLE;
+    }
+    tre->swizzle_views.emplace(key, view);
+    return view;
 }
 
 bool VulkanRuntime::exec_graphics(const vulkend_graphics_pass_t *pass,
@@ -4058,7 +4119,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             const bool is_simple_2d_tex =
                 (vt == VK_IMAGE_VIEW_TYPE_2D && mips == 1u && layers == 1u && depth == 1u);
             const bool can_cache_tex =
-                (!sw_decode_etc2 && is_identity_swizzle(td.swizzle) && td.guest_va != 0 &&
+                (!sw_decode_etc2 && td.guest_va != 0 &&
                  (td.surfaces_va == 0u || (mips <= 16u && layers <= 64u)));
             uint64_t tex_raw_hash = 0;
             ResidentSurfaceKey tkey{};
@@ -4078,10 +4139,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 tkey.samples = VK_SAMPLE_COUNT_1_BIT;
                 tre = find_resident_surface_locked(tkey);
                 if (is_simple_2d_tex && tre && tre->dirty_on_gpu) {
-                    bound_tex_views[td.slot] = tre->view;
+                    const VkImageView tv = get_or_create_resident_tex_view_locked(tre, td.swizzle);
+                    bound_tex_views[td.slot] = (tv != VK_NULL_HANDLE) ? tv : tre->view;
                     if (pass->texture_count == 1u) {
                         for (uint32_t j = 0; j < VULKEND_MAX_GFX_TEXTURES; ++j) {
-                            bound_tex_views[j] = tre->view;
+                            bound_tex_views[j] = bound_tex_views[td.slot];
                         }
                     }
                     resident_tex_barriers.push_back(tre);
@@ -4116,7 +4178,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     !has_pending_uma_writes_overlapping_locked(pass->as_nr, td.guest_va, tex_watch_bytes) &&
                     tre->uma_write_epoch == uma_write_epoch_) {
                     if (tre->last_verified_batch_seq == batch_seq_) {
-                        bound_tex_views[td.slot] = tre->view;
+                        const VkImageView tv = get_or_create_resident_tex_view_locked(tre, td.swizzle);
+                        bound_tex_views[td.slot] = (tv != VK_NULL_HANDLE) ? tv : tre->view;
                         if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                             resident_tex_barriers.push_back(tre);
                         }
@@ -4128,7 +4191,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     if (tex_has_bo_gen && tex_bo_gen != 0u && tre->bo_gen == tex_bo_gen &&
                         (tex_no_mmap || tre->bo_no_mmap)) {
                         tre->last_verified_batch_seq = batch_seq_;
-                        bound_tex_views[td.slot] = tre->view;
+                        const VkImageView tv = get_or_create_resident_tex_view_locked(tre, td.swizzle);
+                        bound_tex_views[td.slot] = (tv != VK_NULL_HANDLE) ? tv : tre->view;
                         if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                             resident_tex_barriers.push_back(tre);
                         }
@@ -4141,7 +4205,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     if (env_.write_watch && tre->watch_host_ptr != nullptr &&
                         write_watch_.is_clean(tre->watch_host_ptr, tre->watch_len, tre->watch_gen)) {
                         tre->last_verified_batch_seq = batch_seq_;
-                        bound_tex_views[td.slot] = tre->view;
+                        const VkImageView tv = get_or_create_resident_tex_view_locked(tre, td.swizzle);
+                        bound_tex_views[td.slot] = (tv != VK_NULL_HANDLE) ? tv : tre->view;
                         if (tre->current_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                             resident_tex_barriers.push_back(tre);
                         }
@@ -4334,7 +4399,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                     cache_dst->last_raw_guest_hash = 0;
                                     cache_dst->last_verified_batch_seq = batch_seq_;
                                     cache_dst->uma_write_epoch = uma_write_epoch_;
-                                    bound_tex_views[td.slot] = cache_dst->view;
+                                    const VkImageView tv = get_or_create_resident_tex_view_locked(cache_dst, td.swizzle);
+                                    bound_tex_views[td.slot] = (tv != VK_NULL_HANDLE) ? tv : cache_dst->view;
                                 } else {
                                     bound_tex_views[td.slot] = tex_images[i].view;
                                 }
@@ -4404,7 +4470,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                             prof_totals_.tex_mip_ww_hits++;
                         }
                     }
-                    bound_tex_views[td.slot] = tre->view;
+                    const VkImageView tv = get_or_create_resident_tex_view_locked(tre, td.swizzle);
+                    bound_tex_views[td.slot] = (tv != VK_NULL_HANDLE) ? tv : tre->view;
                     if (stats) stats->resident_tex_hits++;
                     prof_totals_.resident_tex_hits++;
                     continue;
@@ -4664,7 +4731,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         (void)arm_surface_write_watch_locked(cache_dst, sb);
                     }
                 }
-                bound_tex_views[td.slot] = cache_dst->view;
+                const VkImageView tv = get_or_create_resident_tex_view_locked(cache_dst, td.swizzle);
+                bound_tex_views[td.slot] = (tv != VK_NULL_HANDLE) ? tv : cache_dst->view;
             } else {
                 bound_tex_views[td.slot] = tex_images[i].view;
             }
