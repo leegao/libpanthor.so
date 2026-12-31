@@ -2738,6 +2738,18 @@ bool VhMemLower::lower_store(VhLowerCtx &ctx, const VhInsn &insn,
         mod_.emit_label_id(lbl_bda);
     }
 
+    if (!scan_.uses_bda || !fn_bda_translate_.valid() || !t_ptr_psb_u32_.valid()) {
+        if (has_local_tag) {
+            mod_.emit_branch(lbl_store_done.as_id());
+            mod_.emit_label_id(lbl_store_done);
+        }
+        if (has_idvs_tag) {
+            mod_.emit_branch(lbl_idvs_done.as_id());
+            mod_.emit_label_id(lbl_idvs_done);
+        }
+        return true;
+    }
+
     emitted_bda_store_ = true;
     const SpvId host_va = call_bda_translate(guest_va, pc_index * 8u, kFaultAccessWrite);
     const SpvId is_mapped = mod_.emit_i_not_equal(t_bool_, host_va, mod_.const_u64(0ULL));
