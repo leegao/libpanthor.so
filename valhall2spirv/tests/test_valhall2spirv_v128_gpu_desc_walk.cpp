@@ -601,11 +601,58 @@ void test_v133_vertex_st_cvt_and_idvs_out_not_bda_store() {
     std::printf("[PASS] test_v133_vertex_st_cvt_and_idvs_out_not_bda_store\n");
 }
 
+static void test_v210_pure_alu_skips_bda_under_gpu_desc_walk() {
+    // Pure-ALU shader (IADD.u32 r9, r60, r60 + END) with enable_gpu_desc_walk=true must NOT
+    // force PhysicalStorageBuffer64 / fn_bda_translate when no memory or descriptor ops exist.
+    const uint64_t pure_alu_prog[2] = {
+        encode_vh_op(nterp::NTERP_OP_IADD_u32, 9, 60, 60, 0, 0),
+        encode_vh_op(nterp::NTERP_OP_IADD_IMM_i32, 9, 9, 0, 1u, 15),
+    };
+    v2s::VhCfgTranslateOptions opts{};
+    opts.gpu_arch = 11u;
+    opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+    opts.workgroup_size[0] = 16u;
+    opts.enable_bda_xlate_hook = true;
+    opts.enable_gpu_desc_walk = true;
+    std::vector<uint32_t> spv;
+    v2s::VhCfgTranslateStats stats{};
+    v2s::VhCfgDiag diag{};
+    auto st = v2s::vh_translate_compute_cfg(pure_alu_prog, 2u, opts, spv, &stats, &diag);
+    if (st != v2s::VhCfgStatus::Ok) {
+        std::fprintf(stderr, "translate failed st=%d pc=%u op=%u msg=%s\n",
+                     (int)st, diag.fault_pc, diag.fault_opcode, diag.message.c_str());
+    }
+    CHECK(st == v2s::VhCfgStatus::Ok);
+    CHECK(!stats.uses_bda);
+    CHECK(!spv.empty());
+    v2s::SpvValidateReport vr = v2s::validate_spirv_out_of_process(spv.data(), spv.size());
+    CHECK(vr.status != v2s::SpvValidateStatus::InvalidSpirv &&
+          vr.status != v2s::SpvValidateStatus::SpawnError);
+    // Inspect OpMemoryModel (opcode 14): operand 1 must be Logical (0), not PhysicalStorageBuffer64 (5348).
+    bool saw_mem_model = false;
+    uint32_t addr_model = 0xFFFFFFFFu;
+    for (size_t i = 5u; i < spv.size();) {
+        const uint32_t wc = spv[i] >> 16;
+        const uint32_t op = spv[i] & 0xFFFFu;
+        CHECK(wc > 0u);
+        if (op == 14u && wc >= 3u) {
+            saw_mem_model = true;
+            addr_model = spv[i + 1u];
+            break;
+        }
+        i += wc;
+    }
+    CHECK(saw_mem_model);
+    CHECK(addr_model == 0u); // spv::AddressingModel::Logical
+    std::printf("[PASS] test_v210_pure_alu_skips_bda_under_gpu_desc_walk\n");
+}
+
 int main() {
     test_v128_gpu_desc_walk_ssbo_parity();
     test_v128_gpu_desc_walk_fault_safety_scratch_page();
     test_v131_uses_bda_store_metadata();
     test_v133_vertex_st_cvt_and_idvs_out_not_bda_store();
+    test_v210_pure_alu_skips_bda_under_gpu_desc_walk();
     std::printf("ALL v128 GPU DESC WALK TESTS PASSED\n");
     return 0;
 }

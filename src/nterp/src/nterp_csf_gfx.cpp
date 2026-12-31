@@ -4478,7 +4478,39 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 cs.is_pos = is_pos;
                 cs.decode_ok = true;
                 uint64_t idvs_out_addr_regs = 0ULL;
+                // Track registers proven equal to gl_VertexIndex (r60/r62) and
+                // gl_InstanceIndex (r61) through identity register moves/copies so
+                // LD_ATTR_IMM sites using saved copies still qualify for native VS inputs.
+                bool has_back_or_ind_branch = false;
+                for (size_t poff = 0; poff + 8u <= code.size(); poff += 8u) {
+                    uint64_t praw = 0;
+                    std::memcpy(&praw, code.data() + poff, 8u);
+                    const uint32_t op8 = static_cast<uint32_t>((praw >> 48) & 0xFFu);
+                    if (op8 == 0x1Fu) {
+                        const int32_t rel =
+                            static_cast<int32_t>(static_cast<uint32_t>((praw >> 8) & 0x07FFFFFFu) << 5) >> 5;
+                        if (rel <= 0) {
+                            has_back_or_ind_branch = true;
+                            break;
+                        }
+                    } else if (op8 == 0x1Eu) {
+                        has_back_or_ind_branch = true;
+                        break;
+                    }
+                }
+                uint64_t vtx_idx_regs = (1ULL << 60) | (1ULL << 62);
+                uint64_t inst_idx_regs = (1ULL << 61);
+                std::unordered_map<size_t, std::pair<uint64_t, uint64_t>> branch_merge_in;
                 for (size_t off = 0; off + 8u <= code.size(); off += 8u) {
+                    if (!has_back_or_ind_branch) {
+                        if (auto mit = branch_merge_in.find(off); mit != branch_merge_in.end()) {
+                            vtx_idx_regs &= mit->second.first;
+                            inst_idx_regs &= mit->second.second;
+                        }
+                    } else {
+                        vtx_idx_regs &= ((1ULL << 60) | (1ULL << 62));
+                        inst_idx_regs &= (1ULL << 61);
+                    }
                     uint64_t raw = 0;
                     std::memcpy(&raw, code.data() + off, 8u);
                     NterpInsn insn{};
@@ -4517,8 +4549,14 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                             if ((atbl & 12u) == 12u) atbl |= 60u;
                             const uint32_t aidx = static_cast<uint32_t>((raw >> 20) & 0xFu);
                             const uint32_t rfmt = static_cast<uint32_t>((raw >> 24) & 7u);
-                            const uint8_t s0 = (insn.num_srcs >= 1u) ? insn.src[0] : 0xFFu;
-                            const uint8_t s1 = (insn.num_srcs >= 2u) ? insn.src[1] : 0xFFu;
+                            uint8_t s0 = (insn.num_srcs >= 1u) ? insn.src[0] : 0xFFu;
+                            uint8_t s1 = (insn.num_srcs >= 2u) ? insn.src[1] : 0xFFu;
+                            if (s0 < 0x80u && ((vtx_idx_regs >> (s0 & 0x3Fu)) & 1ULL) != 0ULL) {
+                                s0 = 60u;
+                            }
+                            if (s1 < 0x80u && ((inst_idx_regs >> (s1 & 0x3Fu)) & 1ULL) != 0ULL) {
+                                s1 = 61u;
+                            }
                             cs.attr_sites.push_back({static_cast<uint8_t>(atbl), static_cast<uint8_t>(aidx),
                                                      static_cast<uint8_t>(rfmt), s0, s1});
                         } else {
@@ -4560,8 +4598,72 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                             cs.hard_reject_why = nm;
                         }
                     }
-                    if (insn.dst < 64u) {
-                        uint8_t nregs = 1u;
+                    // Capture identity-copy provenance before clobbering destination registers.
+                    uint8_t copy_nregs = 0u;
+                    bool copy_lo_vtx = false, copy_lo_inst = false;
+                    bool copy_hi_vtx = false, copy_hi_inst = false;
+                    if (!has_back_or_ind_branch && insn.dst < 64u) {
+                        const bool no_mods = (insn.abs_mask == 0u && insn.neg_mask == 0u);
+                        const bool is_iadd = (std::strcmp(nm, "IADD") == 0);
+                        const bool is_or_xor = (std::strcmp(nm, "OR") == 0 || std::strcmp(nm, "XOR") == 0);
+                        const bool is_i64_copy =
+                            (insn.dest_kind == NTERP_DEST_FULL64) && no_mods &&
+                            (is_iadd || is_or_xor) && insn.num_srcs >= 2u;
+                        const bool is_mov32 =
+                            (insn.dest_kind == NTERP_DEST_FULL32) && no_mods &&
+                            (std::strcmp(nm, "MOV") == 0) && insn.num_srcs >= 1u &&
+                            insn.src[0] < 0x80u && insn.swz[0] == 0u;
+                        const bool is_alu32_zero =
+                            (insn.dest_kind == NTERP_DEST_FULL32) && no_mods &&
+                            (is_iadd || is_or_xor) && insn.num_srcs >= 2u;
+                        const bool is_iadd_imm0 =
+                            (insn.dest_kind == NTERP_DEST_FULL32) && no_mods &&
+                            (std::strcmp(nm, "IADD_IMM") == 0) && insn.imm32 == 0u &&
+                            insn.num_srcs >= 1u && insn.src[0] < 0x80u && insn.swz[0] == 0u;
+                        auto find_id_gpr = [&]() -> int {
+                            if (is_iadd) {
+                                if (insn.src[0] < 0x80u && insn.src[1] == 0xC0u && insn.swz[0] == 0u) return 0;
+                                if (insn.src[1] < 0x80u && insn.src[0] == 0xC0u && insn.swz[1] == 0u) return 1;
+                                return -1;
+                            }
+                            const bool not_res = ((raw >> 30) & 1u) != 0u;
+                            const bool not2 = ((raw >> 35) & 1u) != 0u;
+                            if (not_res || not2 || insn.num_srcs < 3u) return -1;
+                            if (insn.src[0] < 0x80u && insn.src[1] == 0xC0u &&
+                                insn.src[2] == 0xC0u && insn.swz[0] == 0u) {
+                                return 0;
+                            }
+                            return -1;
+                        };
+                        if (is_i64_copy && insn.dst < 63u) {
+                            const int gpr_idx = find_id_gpr();
+                            if (gpr_idx >= 0) {
+                                const uint8_t sr = static_cast<uint8_t>(insn.src[gpr_idx] & 0x3Fu);
+                                if (sr < 63u) {
+                                    copy_nregs = 2u;
+                                    copy_lo_vtx = ((vtx_idx_regs >> sr) & 1ULL) != 0ULL;
+                                    copy_lo_inst = ((inst_idx_regs >> sr) & 1ULL) != 0ULL;
+                                    copy_hi_vtx = ((vtx_idx_regs >> (sr + 1u)) & 1ULL) != 0ULL;
+                                    copy_hi_inst = ((inst_idx_regs >> (sr + 1u)) & 1ULL) != 0ULL;
+                                }
+                            }
+                        } else if (is_mov32 || is_iadd_imm0) {
+                            const uint8_t sr = static_cast<uint8_t>(insn.src[0] & 0x3Fu);
+                            copy_nregs = 1u;
+                            copy_lo_vtx = ((vtx_idx_regs >> sr) & 1ULL) != 0ULL;
+                            copy_lo_inst = ((inst_idx_regs >> sr) & 1ULL) != 0ULL;
+                        } else if (is_alu32_zero) {
+                            const int gpr_idx = find_id_gpr();
+                            if (gpr_idx >= 0) {
+                                const uint8_t sr = static_cast<uint8_t>(insn.src[gpr_idx] & 0x3Fu);
+                                copy_nregs = 1u;
+                                copy_lo_vtx = ((vtx_idx_regs >> sr) & 1ULL) != 0ULL;
+                                copy_lo_inst = ((inst_idx_regs >> sr) & 1ULL) != 0ULL;
+                            }
+                        }
+                    }
+                    if (insn.dst < 64u && insn.dest_kind != NTERP_DEST_NONE) {
+                        uint8_t nregs = (insn.dest_kind == NTERP_DEST_FULL64) ? 2u : 1u;
                         if (std::strncmp(nm, "LD_CVT", 6) == 0 ||
                             std::strncmp(nm, "LD_ATTR", 7) == 0 ||
                             std::strncmp(nm, "LD_TEX", 6) == 0) {
@@ -4589,10 +4691,38 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                         } else if (std::strncmp(nm, "LEA_", 4) == 0) {
                             nregs = 2u;
                         }
+                        else if (std::strncmp(nm, "TEX_DUAL", 8) == 0) {
+                            nregs = 8u;
+                        } else if (std::strncmp(nm, "TEX", 3) == 0) {
+                            nregs = 4u;
+                        }
                         const bool is_lea_buf = (std::strncmp(nm, "LEA_BUF", 7) == 0);
                         for (uint8_t r = 0u; r < nregs && static_cast<uint32_t>(insn.dst) + r < 64u; ++r) {
                             const uint8_t gr = static_cast<uint8_t>(insn.dst + r);
                             if (!is_lea_buf) idvs_out_addr_regs &= ~(1ULL << gr);
+                            vtx_idx_regs &= ~(1ULL << gr);
+                            inst_idx_regs &= ~(1ULL << gr);
+                        }
+                        if (copy_nregs >= 1u) {
+                            if (copy_lo_vtx) vtx_idx_regs |= (1ULL << insn.dst);
+                            if (copy_lo_inst) inst_idx_regs |= (1ULL << insn.dst);
+                        }
+                        if (copy_nregs >= 2u && insn.dst < 63u) {
+                            if (copy_hi_vtx) vtx_idx_regs |= (1ULL << (insn.dst + 1u));
+                            if (copy_hi_inst) inst_idx_regs |= (1ULL << (insn.dst + 1u));
+                        }
+                    }
+                    if (!has_back_or_ind_branch && static_cast<uint32_t>((raw >> 48) & 0xFFu) == 0x1Fu) {
+                        const int32_t rel =
+                            static_cast<int32_t>(static_cast<uint32_t>((raw >> 8) & 0x07FFFFFFu) << 5) >> 5;
+                        const size_t target_off = off + static_cast<size_t>(rel) * 8u;
+                        if (target_off < code.size()) {
+                            auto [mit, inserted] =
+                                branch_merge_in.emplace(target_off, std::make_pair(vtx_idx_regs, inst_idx_regs));
+                            if (!inserted) {
+                                mit->second.first &= vtx_idx_regs;
+                                mit->second.second &= inst_idx_regs;
+                            }
                         }
                     }
                 }

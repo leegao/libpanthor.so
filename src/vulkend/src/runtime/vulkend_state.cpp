@@ -3229,8 +3229,14 @@ VkImageView VulkanRuntime::get_or_create_resident_tex_view_locked(ResidentSurfac
     ivci.subresourceRange.layerCount = tre->key.array_layers ? tre->key.array_layers : 1u;
 
     VkImageView view = VK_NULL_HANDLE;
-    if (vk_.create_image_view(device_, &ivci, nullptr, &view) != VK_SUCCESS ||
-        view == VK_NULL_HANDLE) {
+    const VkResult vr = vk_.create_image_view(device_, &ivci, nullptr, &view);
+    if (vr != VK_SUCCESS || view == VK_NULL_HANDLE) {
+        std::fprintf(stderr,
+                     "[vulkend:tex:WARN] vkCreateImageView failed for swizzle=(%u,%u,%u,%u) "
+                     "fmt=%u res=%d; falling back to identity view\n",
+                     static_cast<unsigned>(swz.r), static_cast<unsigned>(swz.g),
+                     static_cast<unsigned>(swz.b), static_cast<unsigned>(swz.a),
+                     static_cast<unsigned>(tre->key.vk_format), static_cast<int>(vr));
         return VK_NULL_HANDLE;
     }
     tre->swizzle_views.emplace(key, view);
@@ -3859,7 +3865,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                      tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK ||
                      tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK ||
                      tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK);
-                if (is_simple_2d && !sw_etc2 && is_identity_swizzle(td.swizzle)) {
+                if (is_simple_2d && !sw_etc2) {
                     ResidentSurfaceKey probe{};
                     probe.as_nr = pass->as_nr;
                     probe.guest_va = td.guest_va;

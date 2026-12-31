@@ -296,7 +296,7 @@ jobs:
           (
             for i in $(seq 1 120); do
               sleep 10
-              GPID="$(pgrep -f 'gfxrecon-replay' | head -n 1 || true)"
+              GPID="$(pgrep -x 'gfxrecon-replay' | tail -n 1 || true)"
               [ -z "$GPID" ] && continue
               {
                 echo "=== sample #$i @ $(date -u +%H:%M:%S) pid=$GPID ==="
@@ -604,8 +604,9 @@ jobs:
               if (vkMapMemory(dev, ssbo_mem, 0, buf_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
                   memset(mapped, 0, (size_t)buf_bytes);
                   /* v209: Populate Set 0 Binding 15 (fault_fb at 4 MiB + 128 KiB) with
-                   * persistent-PT mode=2 and valid scratch/srdt BDAs inside ssbo so BDA
-                   * misses during p2_jit draws redirect to scratch instead of NULL SIGSEGV. */
+                   * persistent-PT mode=2 with zeroed l1_bda (pt_l1_mask=0), valid scratch_bda,
+                   * and guest SRDT VAs in fb[12..17] (which miss the zeroed PT and redirect to
+                   * scratch_bda instead of dereferencing NULL during p2_jit draws). */
                   if (ssbo_bda != 0ULL) {
                       uint32_t *fb = (uint32_t *)((uint8_t *)mapped + (4ULL * 1024ULL + 128ULL) * 1024ULL);
                       const uint64_t l1_bda = ssbo_bda + (5ULL * 1024ULL * 1024ULL);

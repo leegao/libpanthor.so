@@ -2088,7 +2088,10 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             mem_scan.uses_bda = true;
         }
     }
-    if (is_reconciled && eff_enable_gpu_desc_walk && eff_enable_bda_hook) {
+    if (is_reconciled && eff_enable_gpu_desc_walk && eff_enable_bda_hook &&
+        (mem_scan.uses_bda || mem_scan.used_ssbo_mask != 0u ||
+         mem_scan.uses_bda_store || mem_scan.uses_bda_tex ||
+         mem_scan.bda_op_count > 0u)) {
         mem_scan.uses_bda = true;
     }
 

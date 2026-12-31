@@ -10,6 +10,7 @@
  */
 
 #include "vulkend/vulkend.h"
+#include "vulkend_runtime_internal.h"
 #include "vulkend/vulkend_faults.h"
 #include "vulkend/vulkend_graphics.h"
 #include "vulkend/vulkend_mem.h"
@@ -145,60 +146,136 @@ void test_flat_bda_l2_table() {
     std::printf("[PASS] test_flat_bda_l2_table\n");
 }
 
+}  // namespace
+
+namespace vulkend::rt {
+struct VulkanRuntimeTestPeer {
+    static void run_swizzle_view_cache_test() {
+        vulkend_config_t cfg{};
+        cfg.host_icd_path = std::getenv("VULKEND_HOST_ICD");
+        if (!cfg.host_icd_path || !cfg.host_icd_path[0]) {
+            cfg.host_icd_path = "/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so";
+        }
+        VulkanRuntime rt;
+        if (!rt.init(&cfg, nullptr)) {
+            std::printf("[SKIP] test_resident_swizzle_view_cache (no host Vulkan ICD)\n");
+            return;
+        }
+        assert(rt.device_ != VK_NULL_HANDLE);
+        assert(rt.vk_.create_image != nullptr);
+        assert(rt.vk_.create_image_view != nullptr);
+        assert(rt.vk_.destroy_image != nullptr);
+        assert(rt.vk_.destroy_image_view != nullptr);
+
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent = {16u, 16u, 1u};
+        ici.mipLevels = 1u;
+        ici.arrayLayers = 1u;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        VkImage img = VK_NULL_HANDLE;
+        assert(rt.vk_.create_image(rt.device_, &ici, nullptr, &img) == VK_SUCCESS);
+        assert(img != VK_NULL_HANDLE);
+
+        VkMemoryRequirements mr{};
+        rt.vk_.get_img_mem_req(rt.device_, img, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = 0u;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            if ((mr.memoryTypeBits & (1u << i)) != 0u) {
+                mai.memoryTypeIndex = i;
+                break;
+            }
+        }
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        assert(rt.vk_.alloc_mem(rt.device_, &mai, nullptr, &mem) == VK_SUCCESS);
+        assert(rt.vk_.bind_img_mem(rt.device_, img, mem, 0u) == VK_SUCCESS);
+
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        ivci.image = img;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ivci.subresourceRange.baseMipLevel = 0u;
+        ivci.subresourceRange.levelCount = 1u;
+        ivci.subresourceRange.baseArrayLayer = 0u;
+        ivci.subresourceRange.layerCount = 1u;
+
+        VkImageView id_view = VK_NULL_HANDLE;
+        assert(rt.vk_.create_image_view(rt.device_, &ivci, nullptr, &id_view) == VK_SUCCESS);
+        assert(id_view != VK_NULL_HANDLE);
+
+        ResidentSurfaceEntry tre{};
+        tre.key.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+        tre.key.view_type = VK_IMAGE_VIEW_TYPE_2D;
+        tre.key.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+        tre.key.mip_levels = 1u;
+        tre.key.array_layers = 1u;
+        tre.image = img;
+        tre.view = id_view;
+
+        // Identity swizzles must hit fast path and return tre.view without inserting cache entries.
+        const VkComponentMapping swz_ident = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                                              VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+        const VkComponentMapping swz_rgba = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                                             VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+        assert(rt.get_or_create_resident_tex_view_locked(&tre, swz_ident) == id_view);
+        assert(rt.get_or_create_resident_tex_view_locked(&tre, swz_rgba) == id_view);
+        assert(tre.swizzle_views.empty());
+
+        // Non-identity swizzles create distinct cached VkImageViews and reuse on hit.
+        const VkComponentMapping swz_bgra = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G,
+                                             VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
+        const VkComponentMapping swz_rrrr = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                                             VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE};
+        const VkImageView v_bgra1 = rt.get_or_create_resident_tex_view_locked(&tre, swz_bgra);
+        assert(v_bgra1 != VK_NULL_HANDLE && v_bgra1 != id_view);
+        assert(tre.swizzle_views.size() == 1u);
+
+        const VkImageView v_bgra2 = rt.get_or_create_resident_tex_view_locked(&tre, swz_bgra);
+        assert(v_bgra2 == v_bgra1);
+        assert(tre.swizzle_views.size() == 1u);
+
+        const VkImageView v_rrrr = rt.get_or_create_resident_tex_view_locked(&tre, swz_rrrr);
+        assert(v_rrrr != VK_NULL_HANDLE && v_rrrr != id_view && v_rrrr != v_bgra1);
+        assert(tre.swizzle_views.size() == 2u);
+
+        // Deferred retirement must clear entry.view + swizzle_views and emit 3 view-only entries.
+        std::vector<PooledImageEntry> deferred;
+        rt.destroy_resident_entry_views_locked(tre, &deferred);
+        assert(tre.view == VK_NULL_HANDLE);
+        assert(tre.swizzle_views.empty());
+        assert(deferred.size() == 3u);
+        for (const auto &pe : deferred) {
+            assert(pe.image == VK_NULL_HANDLE);
+            assert(pe.view == id_view || pe.view == v_bgra1 || pe.view == v_rrrr);
+            rt.vk_.destroy_image_view(rt.device_, pe.view, nullptr);
+        }
+
+        // Immediate destruction path (defer_list == nullptr) must also clear cleanly.
+        const VkImageView v_bgra3 = rt.get_or_create_resident_tex_view_locked(&tre, swz_bgra);
+        assert(v_bgra3 != VK_NULL_HANDLE && tre.swizzle_views.size() == 1u);
+        rt.destroy_resident_entry_views_locked(tre, nullptr);
+        assert(tre.swizzle_views.empty());
+        rt.vk_.destroy_image(rt.device_, img, nullptr);
+        rt.vk_.free_mem(rt.device_, mem, nullptr);
+        rt.destroy();
+        std::printf("[PASS] test_resident_swizzle_view_cache\n");
+    }
+};
+}  // namespace vulkend::rt
+
+namespace {
+
 void test_resident_swizzle_view_cache() {
-    FlatMemCtx mctx{};
-    mctx.ram.resize(256u * 1024u, 0u);
-    /* Fill a 16x16 RGBA8 texture at base_va + 0x10000 with non-zero pixels. */
-    const uint64_t tex_va = mctx.base_va + 0x10000ULL;
-    const uint64_t rt_va = mctx.base_va + 0x20000ULL;
-    for (size_t i = 0; i < 16u * 16u * 4u; i += 4u) {
-        mctx.ram[0x10000u + i + 0u] = 0x10u;
-        mctx.ram[0x10000u + i + 1u] = 0x20u;
-        mctx.ram[0x10000u + i + 2u] = 0x30u;
-        mctx.ram[0x10000u + i + 3u] = 0xFFu;
-    }
-
-    vulkend_mem_ops_t ops{};
-    ops.lookup_page = mock_translate;
-    struct vulkend_mem *mem = vulkend_mem_create(&ops, &mctx);
-    assert(mem != nullptr);
-
-    vulkend_config_t cfg{};
-    cfg.host_icd_path = std::getenv("VULKEND_HOST_ICD");
-    if (!cfg.host_icd_path || !cfg.host_icd_path[0]) {
-        cfg.host_icd_path = "/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so";
-    }
-    struct vulkend_device *rt = vulkend_device_create(&cfg);
-    if (!rt) {
-        std::printf("[SKIP] test_resident_swizzle_view_cache (no host Vulkan ICD)\n");
-        vulkend_mem_destroy(mem);
-        return;
-    }
-
-    /* Run three minimal clear_only=0 passes is unnecessary; test texture caching via
-     * two graphics passes that bind the same guest_va with non-identity swizzles. */
-    vulkend_texture_desc_t td{};
-    td.slot = 0u;
-    td.guest_va = tex_va;
-    td.width = 16u;
-    td.height = 16u;
-    td.depth = 1u;
-    td.mip_levels = 1u;
-    td.array_layers = 1u;
-    td.mali_format = 187u; /* RGBA8_UNORM */
-    td.block_format = VULKEND_BLOCK_LINEAR;
-    td.row_stride = 16u * 4u;
-    td.swizzle = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G,
-                  VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
-
-    /* Minimal valid SPIR-V VS + FS overrides (trivial fullscreen triangle / solid color)
-     * are not needed just to verify texture upload caching if we use clear_only=false with
-     * tiny valid SPIR-V modules; skip execution check if shader override isn't attached. */
-    (void)rt_va;
-    (void)td;
-    vulkend_device_destroy(rt);
-    vulkend_mem_destroy(mem);
-    std::printf("[PASS] test_resident_swizzle_view_cache (lifecycle)\n");
+    vulkend::rt::VulkanRuntimeTestPeer::run_swizzle_view_cache_test();
 }
 
 }  // namespace

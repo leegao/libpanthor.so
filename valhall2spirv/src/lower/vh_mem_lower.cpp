@@ -239,9 +239,6 @@ VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
         }
     }
 
-    if (force_bda_hook && res.used_ssbo_mask == 0u && !res.uses_wls && !res.uses_tls) {
-        res.uses_bda = true;
-    }
     return res;
 }
 

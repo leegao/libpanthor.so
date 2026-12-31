@@ -1221,7 +1221,10 @@ struct ComputeOverlapInfo {
 struct VulkendV142TestAccess;
 struct VulkendV160TestAccess;
 
+struct VulkanRuntimeTestPeer;
+
 class VulkanRuntime {
+    friend struct VulkanRuntimeTestPeer;
     friend struct VulkendV142TestAccess;
     friend struct VulkendV160TestAccess;
     friend struct VulkendV161TestAccess;
