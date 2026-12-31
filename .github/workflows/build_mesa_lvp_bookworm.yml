@@ -1,0 +1,312 @@
+name: Bookworm Mesa Lavapipe Bundle
+
+# Builds or packages a portable Debian 12 (bookworm, GLIBC 2.36) Mesa Lavapipe
+# (libvulkan_lvp.so) bundle together with all non-glibc runtime shared library
+# dependencies (LLVM, libdrm, libelf, libzstd, libexpat, XCB/Wayland/X11, etc.),
+# ICD manifest (lvp_icd.x86_64.json), and env.sh.
+#
+# Modes:
+#   * apt    (default): Packages Bookworm's exact Mesa 22.3.6 + LLVM 15.0.6
+#                       (fast, matches local Bookworm baseline).
+#   * source          : Builds the requested Mesa version from source against
+#                       the requested LLVM version (e.g. Mesa 24.3.x / 25.0.x
+#                       with LLVM 19+ / 22 from apt.llvm.org) to eliminate the
+#                       Mesa 22.3.6 PanVK textured-surface color shift.
+
+on:
+  push:
+    branches:
+      - mesa-lvp-bookworm-package
+  workflow_dispatch:
+    inputs:
+      mesa_version:
+        description: 'Mesa version (22.3.6 for apt mode, or e.g. 24.3.4 / 25.0.7 for source mode)'
+        required: false
+        default: '22.3.6'
+        type: string
+      build_mode:
+        description: 'apt = Debian Bookworm mesa-vulkan-drivers (22.3.6), source = build from archive.mesa3d.org'
+        required: false
+        default: 'apt'
+        type: choice
+        options:
+          - apt
+          - source
+      llvm_version:
+        description: 'LLVM major version (used in source mode; e.g. 15, 19, 21, 22)'
+        required: false
+        default: '15'
+        type: string
+      build_type:
+        description: 'Meson build type (source mode only)'
+        required: false
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debugoptimized
+      split_chunk_mb:
+        description: 'Optional split size in MiB (0 = single .tar.xz)'
+        required: false
+        default: '0'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-mesa-lvp-bookworm:
+    name: Build Mesa Lavapipe (Debian Bookworm amd64)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+
+    steps:
+      - name: Install Bookworm Mesa Lavapipe (apt mode)
+        if: ${{ (inputs.build_mode || 'apt') == 'apt' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates binutils file xz-utils tar coreutils findutils python3 \
+            libvulkan1 mesa-vulkan-drivers
+          dpkg-query -W -f='${Package} ${Version}\n' mesa-vulkan-drivers 'libllvm*' | tee /tmp/mesa-pkgs.txt
+          head -n 4 /etc/os-release
+          ldd --version | sed -n '1p'
+
+      - name: Install build dependencies and build Mesa Lavapipe (source mode)
+        if: ${{ inputs.build_mode == 'source' }}
+        shell: bash
+        env:
+          MESA_VERSION: ${{ inputs.mesa_version || '22.3.6' }}
+          LLVM_VERSION: ${{ inputs.llvm_version || '15' }}
+          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg meson ninja-build pkg-config gcc g++ \
+            python3 python3-mako python3-yaml python3-packaging \
+            bison flex glslang-tools \
+            binutils file xz-utils tar coreutils findutils \
+            libvulkan-dev libexpat1-dev libelf-dev zlib1g-dev libzstd-dev libdrm-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-dri3-dev libxcb-present-dev \
+            libxcb-shm0-dev libxcb-randr0-dev libxcb-sync-dev libxcb-xfixes0-dev \
+            libxshmfence-dev libwayland-dev wayland-protocols libwayland-egl-backend-dev \
+            libxrandr-dev
+
+          # Install requested LLVM dev package (use apt.llvm.org when not in Bookworm base repos)
+          if ! apt-cache show "llvm-${LLVM_VERSION}-dev" >/dev/null 2>&1; then
+            echo "Adding apt.llvm.org repository for LLVM ${LLVM_VERSION} on bookworm"
+            mkdir -p /etc/apt/keyrings
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+              | gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+            echo "deb [signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-${LLVM_VERSION} main" \
+              > /etc/apt/sources.list.d/llvm.list
+            apt-get update
+          fi
+          apt-get install -y --no-install-recommends "llvm-${LLVM_VERSION}-dev"
+          LLVM_CONFIG="$(command -v "llvm-config-${LLVM_VERSION}")"
+          echo "Using LLVM_CONFIG=$LLVM_CONFIG ($("$LLVM_CONFIG" --version))"
+
+          # Download Mesa source tarball
+          mkdir -p /tmp/mesa-src
+          MESA_URL="https://archive.mesa3d.org/mesa-${MESA_VERSION}.tar.xz"
+          echo "Downloading $MESA_URL"
+          curl -fSL -o /tmp/mesa.tar.xz "$MESA_URL"
+          tar -C /tmp/mesa-src --strip-components=1 -xJf /tmp/mesa.tar.xz
+
+          # Detect gallium swrast vs llvmpipe option name (Mesa 24.3+ renamed swrast -> llvmpipe)
+          GALLIUM_OPT="swrast"
+          MESON_OPTS_FILE="/tmp/mesa-src/meson_options.txt"
+          if [ ! -f "$MESON_OPTS_FILE" ] && [ -f /tmp/mesa-src/meson.options ]; then
+            MESON_OPTS_FILE="/tmp/mesa-src/meson.options"
+          fi
+          if [ -f "$MESON_OPTS_FILE" ] && grep -q "'llvmpipe'" "$MESON_OPTS_FILE"; then
+            if ! grep -A 8 "option('gallium-drivers'" "$MESON_OPTS_FILE" | grep -q "'swrast'"; then
+              GALLIUM_OPT="llvmpipe"
+            fi
+          fi
+          echo "Selected gallium-drivers=${GALLIUM_OPT}"
+
+          cat > /tmp/mesa-native.ini <<EOF
+          [binaries]
+          llvm-config = '${LLVM_CONFIG}'
+          EOF
+
+          meson setup /tmp/mesa-build /tmp/mesa-src \
+            --native-file /tmp/mesa-native.ini \
+            --prefix=/tmp/mesa-install \
+            --libdir=lib \
+            --buildtype="$BUILD_TYPE" \
+            -Dplatforms=x11,wayland \
+            -Dgallium-drivers="$GALLIUM_OPT" \
+            -Dvulkan-drivers=swrast \
+            -Dllvm=enabled \
+            -Dshared-llvm=enabled \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dvalgrind=disabled \
+            -Dlibunwind=disabled \
+            -Dvideo-codecs=
+          ninja -C /tmp/mesa-build -j"$(nproc)"
+          ninja -C /tmp/mesa-build install
+
+      - name: Package portable Bookworm Lavapipe bundle
+        shell: bash
+        env:
+          MESA_VERSION: ${{ inputs.mesa_version || '22.3.6' }}
+          BUILD_MODE: ${{ inputs.build_mode || 'apt' }}
+          LLVM_VERSION: ${{ inputs.llvm_version || '15' }}
+          SPLIT_CHUNK_MB: ${{ inputs.split_chunk_mb || '0' }}
+        run: |
+          set -euo pipefail
+          OUT=/tmp/mesa-lvp-pkg
+          rm -rf "$OUT"
+          mkdir -p "$OUT/lib" "$OUT/share/vulkan/icd.d"
+
+          if [ "$BUILD_MODE" = "source" ]; then
+            LVP_SO="$(find /tmp/mesa-install -name 'libvulkan_lvp.so' -type f | head -n 1)"
+          else
+            LVP_SO="$(find /usr/lib/x86_64-linux-gnu -maxdepth 2 -name 'libvulkan_lvp.so' -type f | head -n 1)"
+          fi
+          if [ -z "$LVP_SO" ] || [ ! -f "$LVP_SO" ]; then
+            echo "ERROR: libvulkan_lvp.so not found" >&2
+            exit 1
+          fi
+          echo "Packaging $LVP_SO"
+          cp -aL "$LVP_SO" "$OUT/lib/libvulkan_lvp.so"
+
+          # Recursively collect all non-glibc runtime shared libraries needed by libvulkan_lvp.so
+          python3 - "$LVP_SO" "$OUT/lib" <<'PY'
+          import os, re, shutil, subprocess, sys
+          from pathlib import Path
+
+          root_so = Path(sys.argv[1]).resolve()
+          out_lib = Path(sys.argv[2])
+          skip_re = re.compile(
+              r"^(libc|libm|libpthread|libdl|librt|libgcc_s|ld-linux.*|libstdc\+\+)\.so"
+          )
+
+          seen = set()
+          queue = [root_so]
+          copied = 0
+          while queue:
+              cur = queue.pop(0)
+              if cur in seen:
+                  continue
+              seen.add(cur)
+              res = subprocess.run(
+                  ["ldd", str(cur)],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+                  check=False,
+              )
+              for line in res.stdout.splitlines():
+                  m = re.search(r"=>\s+(/\S+)", line)
+                  if not m:
+                      continue
+                  dep = Path(m.group(1))
+                  soname = dep.name
+                  if skip_re.match(soname):
+                      continue
+                  if not dep.exists():
+                      continue
+                  dst = out_lib / soname
+                  if not dst.exists():
+                      shutil.copy2(dep.resolve(), dst)
+                      copied += 1
+                  real = dep.resolve()
+                  if real not in seen:
+                      queue.append(real)
+          print(f"Copied {copied} dependent shared libraries")
+          PY
+
+          cat > "$OUT/share/vulkan/icd.d/lvp_icd.x86_64.json" <<'EOF'
+          {
+              "ICD": {
+                  "api_version": "1.1.230",
+                  "library_path": "../../../lib/libvulkan_lvp.so"
+              },
+              "file_format_version": "1.0.0"
+          }
+          EOF
+
+          # Copy api_version from the installed ICD manifest if present
+          SRC_ICD="$(find /tmp/mesa-install /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -type f 2>/dev/null | head -n 1 || true)"
+          if [ -n "$SRC_ICD" ] && [ -f "$SRC_ICD" ]; then
+            python3 - "$SRC_ICD" "$OUT/share/vulkan/icd.d/lvp_icd.x86_64.json" <<'PY'
+          import json, sys
+          src = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          src.setdefault("ICD", {})["library_path"] = "../../../lib/libvulkan_lvp.so"
+          with open(sys.argv[2], "w", encoding="utf-8") as f:
+              json.dump(src, f, indent=4)
+              f.write("\n")
+          PY
+          fi
+
+          cat > "$OUT/env.sh" <<'EOF'
+          #!/usr/bin/env bash
+          MESA_LVP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          export MESA_LVP_ROOT
+          export LD_LIBRARY_PATH="$MESA_LVP_ROOT/lib:${LD_LIBRARY_PATH:-}"
+          SRC_ICD="$MESA_LVP_ROOT/share/vulkan/icd.d/lvp_icd.x86_64.json"
+          RESOLVED_ICD="$MESA_LVP_ROOT/share/vulkan/icd.d/lvp_icd.resolved.json"
+          if [ -f "$SRC_ICD" ]; then
+            python3 - "$SRC_ICD" "$RESOLVED_ICD" "$MESA_LVP_ROOT/lib/libvulkan_lvp.so" <<'PY'
+          import json, sys
+          data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          data.setdefault("ICD", {})["library_path"] = sys.argv[3]
+          with open(sys.argv[2], "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=4)
+              f.write("\n")
+          PY
+            export VK_ICD_FILENAMES="$RESOLVED_ICD"
+            export VULKEND_HOST_ICD="$RESOLVED_ICD"
+          fi
+          EOF
+          chmod +x "$OUT/env.sh"
+
+          DETECTED_LLVM="$(find "$OUT/lib" -maxdepth 1 -name 'libLLVM*.so*' -printf '%f\n' | head -n 1 || true)"
+          cat > "$OUT/VERSION.txt" <<EOF
+          mesa_version=${MESA_VERSION}
+          build_mode=${BUILD_MODE}
+          llvm_version=${LLVM_VERSION}
+          llvm_lib=${DETECTED_LLVM:-unknown}
+          distro=debian:bookworm
+          arch=$(uname -m)
+          lvp_sha256=$(sha256sum "$OUT/lib/libvulkan_lvp.so" | awk '{print $1}')
+          EOF
+          if [ -f /tmp/mesa-pkgs.txt ]; then
+            echo "--- apt packages ---" >> "$OUT/VERSION.txt"
+            cat /tmp/mesa-pkgs.txt >> "$OUT/VERSION.txt"
+          fi
+
+          # Strip unneeded symbols to keep the runtime tarball compact
+          find "$OUT/lib" -type f -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null || true
+
+          mkdir -p /tmp/artifacts
+          ARCHIVE="/tmp/artifacts/mesa-lvp-${MESA_VERSION}-bookworm-amd64.tar.xz"
+          tar -C "$OUT" -cJf "$ARCHIVE" .
+          ls -lh "$ARCHIVE"
+
+          if [ "$SPLIT_CHUNK_MB" != "0" ]; then
+            split -b "${SPLIT_CHUNK_MB}m" -d -a 2 "$ARCHIVE" "${ARCHIVE}.part"
+            rm -f "$ARCHIVE"
+            ls -lh /tmp/artifacts/
+          fi
+
+      - name: Upload Mesa Lavapipe Bookworm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-lvp-${{ inputs.mesa_version || '22.3.6' }}-bookworm-amd64
+          path: /tmp/artifacts/*
+          if-no-files-found: error
+          retention-days: 30
