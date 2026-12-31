@@ -30,6 +30,11 @@ typedef struct vulkend_color_rt {
     uint32_t row_stride;               /* Linear row stride in bytes (0 -> tight width * bpp) */
     bool msaa_layered;                 /* Mali RTD wb_msaa == 3: write all sample planes */
     uint32_t surface_stride;           /* Byte stride between MSAA sample planes (RTD word 11) */
+    bool has_resolve_alias;            /* Separate Mali RTD aliasing same tile buffer with wb_msaa == 1 */
+    uint64_t resolve_guest_va;         /* Guest VA for 1x averaged MSAA resolve writeback */
+    uint32_t resolve_row_stride;       /* Linear row stride (or AFBC body offset) for resolve_guest_va */
+    vulkend_block_format_t resolve_block_format;
+    vulkend_afbc_desc_t resolve_afbc_desc;
 
     VkAttachmentLoadOp load_op;
     VkAttachmentStoreOp store_op;

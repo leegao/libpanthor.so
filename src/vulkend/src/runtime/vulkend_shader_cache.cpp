@@ -54,7 +54,7 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
     mix(kSpvDiskAbiVersion);
     mix(req->abi_version);
     /* v157 P7.2a: bump codegen epoch so stale DontInline fn_bda_translate disk cache entries refresh. */
-    const uint32_t spv_codegen_epoch = 179u;
+    const uint32_t spv_codegen_epoch = 180u;
     mix(spv_codegen_epoch);
     mix(compiler_build_hash);
     mix(req->gpu_arch);
@@ -305,6 +305,9 @@ static bool try_load_spv_from_disk(const vulkend_shader_request_t *req, uint64_t
     out_meta->uses_bda_store = (hdr.flags & 32u) != 0u;
     out_meta->uses_tls = (hdr.flags & 64u) != 0u;
     out_meta->skips_color_outputs = (hdr.flags & 128u) != 0u;
+    out_meta->frag_written_rt_mask = (hdr.flags & (1u << 16)) != 0u
+                                         ? static_cast<uint8_t>((hdr.flags >> 8) & 0xFFu)
+                                         : (out_meta->skips_color_outputs ? 0x00u : 0xFFu);
     out_meta->direct_desc_tier = hdr.direct_desc_tier;
     out_meta->direct_pka_slot_count = hdr.direct_pka_slot_count;
     std::memcpy(out_meta->direct_pka_fau_words, hdr.direct_pka_fau_words, sizeof(hdr.direct_pka_fau_words));
@@ -344,6 +347,10 @@ static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_h
     static constexpr uint32_t kSpvDiskFlagBdaStore = 32u;
     static constexpr uint32_t kSpvDiskFlagTls = 64u;
     static constexpr uint32_t kSpvDiskFlagSkipsColorOutputs = 128u;
+    static constexpr uint32_t kSpvDiskFlagHasWrittenRtMask = 1u << 16;
+    const uint8_t written_rt_mask = spv.skips_color_outputs
+                                        ? 0x00u
+                                        : (spv.frag_written_rt_mask ? spv.frag_written_rt_mask : 0xFFu);
     hdr.flags = (spv.uses_bda ? 1u : 0u) |
                 (spv.uses_wls ? 2u : 0u) |
                 (spv.uses_discard ? 4u : 0u) |
@@ -351,7 +358,9 @@ static void save_spv_to_disk(const vulkend_shader_request_t *req, uint64_t sec_h
                 (was_optimized ? kSpvDiskFlagOptimized : 0u) |
                 (spv.uses_bda_store ? kSpvDiskFlagBdaStore : 0u) |
                 (spv.uses_tls ? kSpvDiskFlagTls : 0u) |
-                (spv.skips_color_outputs ? kSpvDiskFlagSkipsColorOutputs : 0u);
+                (spv.skips_color_outputs ? kSpvDiskFlagSkipsColorOutputs : 0u) |
+                kSpvDiskFlagHasWrittenRtMask |
+                (static_cast<uint32_t>(written_rt_mask) << 8u);
     hdr.direct_desc_tier = spv.direct_desc_tier;
     hdr.direct_pka_slot_count = spv.direct_pka_slot_count;
     hdr.direct_pka_reserved = 0u;
@@ -1096,18 +1105,23 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     pipe_ci.layout = graphics_layout_;
     VkPipelineColorBlendStateCreateInfo zero_cb_ci{};
     VkPipelineColorBlendAttachmentState zero_cb_atts[VULKEND_MAX_COLOR_RTS] = {};
-    if (fs_meta.skips_color_outputs && pipe_ci.pColorBlendState &&
+    const uint8_t fs_written_rt_mask = fs_meta.skips_color_outputs
+                                           ? 0x00u
+                                           : (fs_meta.frag_written_rt_mask ? fs_meta.frag_written_rt_mask : 0xFFu);
+    if ((fs_meta.skips_color_outputs || fs_written_rt_mask != 0xFFu) && pipe_ci.pColorBlendState &&
         pipe_ci.pColorBlendState->attachmentCount > 0u &&
         pipe_ci.pColorBlendState->attachmentCount <= VULKEND_MAX_COLOR_RTS &&
         pipe_ci.pColorBlendState->pAttachments) {
         // Vulkan leaves color attachment writes undefined when a fragment shader
-        // omits Location N outputs (e.g. ZS-only preload/clear shaders without BLEND)
-        // while colorWriteMask is non-zero. Mask all color writes off to preserve
-        // the attachment contents (such as LOAD_OP_CLEAR background colors).
+        // omits Location N outputs (e.g. ZS-only preload/clear shaders without BLEND,
+        // or MRT shaders that only emit BLEND for a subset of attachments) while
+        // colorWriteMask is non-zero. Mask unwritten RTs off to preserve their contents.
         zero_cb_ci = *pipe_ci.pColorBlendState;
         for (uint32_t i = 0; i < zero_cb_ci.attachmentCount; ++i) {
             zero_cb_atts[i] = zero_cb_ci.pAttachments[i];
-            zero_cb_atts[i].colorWriteMask = 0u;
+            if (fs_meta.skips_color_outputs || (i < 8u && ((fs_written_rt_mask >> i) & 1u) == 0u)) {
+                zero_cb_atts[i].colorWriteMask = 0u;
+            }
         }
         zero_cb_ci.pAttachments = zero_cb_atts;
         pipe_ci.pColorBlendState = &zero_cb_ci;
@@ -1138,6 +1152,7 @@ bool ShaderCache::get_or_create_graphics(const vulkend_shader_request_t *vs_req,
     pso.pipeline = pipe;
     pso.uses_bda_store = vs_meta.uses_bda_store || fs_meta.uses_bda_store;
     pso.skips_color_outputs = fs_meta.skips_color_outputs;
+    pso.frag_written_rt_mask = fs_written_rt_mask;
     pso.vs_uses_bda = vs_meta.uses_bda;
     pso.fs_uses_bda = fs_meta.uses_bda;
     pso.vs_direct_desc_tier = vs_meta.direct_desc_tier;
@@ -1416,7 +1431,8 @@ bool ShaderCache::get_or_create_shader_object(const vulkend_shader_request_t *re
                                               VkShaderStageFlags next_stage,
                                               VkShaderEXT *out_shader,
                                               bool *out_illegal_encoding,
-                                              bool *out_skips_color_outputs) {
+                                              bool *out_skips_color_outputs,
+                                              uint8_t *out_written_rt_mask) {
     if (!req || !out_shader || !vk_ || !vk_->create_shaders_ext || dev_ == VK_NULL_HANDLE) {
         return false;
     }
@@ -1431,6 +1447,7 @@ bool ShaderCache::get_or_create_shader_object(const vulkend_shader_request_t *re
         shader_obj_hits_.fetch_add(1, std::memory_order_relaxed);
         *out_shader = it->second.shader;
         if (out_skips_color_outputs) *out_skips_color_outputs = it->second.skips_color_outputs;
+        if (out_written_rt_mask) *out_written_rt_mask = it->second.frag_written_rt_mask;
         return true;
     }
 
@@ -1462,9 +1479,13 @@ bool ShaderCache::get_or_create_shader_object(const vulkend_shader_request_t *re
         return false;
     }
     shader_obj_misses_.fetch_add(1, std::memory_order_relaxed);
-    shader_objs_[key] = CachedShaderObject{shader, spv_meta.skips_color_outputs};
+    const uint8_t obj_written_rt_mask = spv_meta.skips_color_outputs
+                                            ? 0x00u
+                                            : (spv_meta.frag_written_rt_mask ? spv_meta.frag_written_rt_mask : 0xFFu);
+    shader_objs_[key] = CachedShaderObject{shader, spv_meta.skips_color_outputs, obj_written_rt_mask};
     *out_shader = shader;
     if (out_skips_color_outputs) *out_skips_color_outputs = spv_meta.skips_color_outputs;
+    if (out_written_rt_mask) *out_written_rt_mask = obj_written_rt_mask;
     return true;
 }
 

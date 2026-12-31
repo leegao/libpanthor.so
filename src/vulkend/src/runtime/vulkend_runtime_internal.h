@@ -342,6 +342,7 @@ struct CachedGraphicsPso {
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool uses_bda_store = false;
     bool skips_color_outputs = false;
+    uint8_t frag_written_rt_mask = 0xFFu;
     bool vs_uses_bda = true;
     bool fs_uses_bda = true;
     uint8_t vs_direct_desc_tier = 0;
@@ -485,7 +486,8 @@ public:
                                      VkShaderStageFlags next_stage,
                                      VkShaderEXT *out_shader,
                                      bool *out_illegal_encoding,
-                                     bool *out_skips_color_outputs = nullptr);
+                                     bool *out_skips_color_outputs = nullptr,
+                                     uint8_t *out_written_rt_mask = nullptr);
     uint64_t spirv_opt_passes() const { return spirv_opt_passes_.load(std::memory_order_relaxed); }
     uint64_t spirv_opt_words_before() const { return spirv_opt_words_before_.load(std::memory_order_relaxed); }
     uint64_t spirv_opt_words_after() const { return spirv_opt_words_after_.load(std::memory_order_relaxed); }
@@ -512,6 +514,7 @@ private:
     struct CachedShaderObject {
         VkShaderEXT shader = VK_NULL_HANDLE;
         bool skips_color_outputs = false;
+        uint8_t frag_written_rt_mask = 0xFFu;
     };
     std::unordered_map<uint64_t, CachedShaderObject> shader_objs_;
     std::atomic<uint64_t> gpl_links_{0};
@@ -1647,6 +1650,7 @@ private:
     mutable std::vector<PooledImageEntry> image_pool_;
     bool ensure_msaa_extract_resources();
     VkPipeline get_or_create_msaa_extract_pipeline(VkFormat vk_fmt, uint32_t fmt_kind);
+    VkPipeline get_or_create_msaa_preload_pipeline(VkFormat vk_fmt, uint32_t fmt_kind, VkSampleCountFlagBits samples);
     bool ensure_tile_compute_resources_locked();
     void destroy_tile_compute_resources_locked();
     bool dispatch_gpu_tile_op_locked(VkCommandBuffer cmd,
@@ -1672,6 +1676,8 @@ private:
     VkShaderModule msaa_ext_vs_ = VK_NULL_HANDLE;
     VkShaderModule msaa_ext_fs_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::unordered_map<uint64_t, VkPipeline> msaa_ext_pipes_;
+    VkShaderModule msaa_pre_fs_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    std::unordered_map<uint64_t, VkPipeline> msaa_pre_pipes_;
     VkDescriptorSetLayout tile_desc_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout tile_pipe_layout_ = VK_NULL_HANDLE;
     VkShaderModule tile_detile_mod_ = VK_NULL_HANDLE;

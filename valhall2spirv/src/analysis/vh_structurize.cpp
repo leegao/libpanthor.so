@@ -2371,6 +2371,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         stats.uses_discard = gfx_lower->uses_discard();
         stats.writes_frag_depth = gfx_lower->writes_frag_depth();
         stats.skips_color_outputs = gfx_lower->skips_color_outputs();
+        stats.frag_written_rt_mask = gfx_lower->frag_written_rt_mask();
     }
     if (use_direct_fastpath) {
         stats.direct_desc_tier = direct_plan.tier;
@@ -2590,6 +2591,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     out->uses_discard = stats.uses_discard;
     out->writes_frag_depth = stats.writes_frag_depth;
     out->skips_color_outputs = stats.skips_color_outputs;
+    out->frag_written_rt_mask = stats.frag_written_rt_mask;
     out->direct_desc_tier = static_cast<uint8_t>(stats.direct_desc_tier);
     out->direct_pka_slot_count = stats.direct_pka_slot_count;
     for (uint32_t i = 0u; i < 16u; ++i) {

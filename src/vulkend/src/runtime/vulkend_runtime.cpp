@@ -3179,6 +3179,18 @@ void VulkanRuntime::destroy() {
             }
         }
         msaa_ext_pipes_.clear();
+        for (auto &kv : msaa_pre_pipes_) {
+            if (kv.second != VK_NULL_HANDLE && vk_.destroy_pipeline) {
+                vk_.destroy_pipeline(device_, kv.second, nullptr);
+            }
+        }
+        msaa_pre_pipes_.clear();
+        for (int k = 0; k < 3; ++k) {
+            if (msaa_pre_fs_[k] != VK_NULL_HANDLE && vk_.destroy_shader_module) {
+                vk_.destroy_shader_module(device_, msaa_pre_fs_[k], nullptr);
+                msaa_pre_fs_[k] = VK_NULL_HANDLE;
+            }
+        }
         if (msaa_ext_vs_ != VK_NULL_HANDLE && vk_.destroy_shader_module) {
             vk_.destroy_shader_module(device_, msaa_ext_vs_, nullptr);
             msaa_ext_vs_ = VK_NULL_HANDLE;

@@ -30,6 +30,8 @@ struct VhGfxScanResult {
     bool uses_discard = false;
     bool uses_atest = false;
     bool uses_blend_op = false;
+    uint8_t blend_rt_mask = 0u;
+    bool uses_st_tile = false;
     bool uses_ld_tile = false;
     bool uses_st_cvt = false;
     bool uses_idvs_vary_buf_store = false;
@@ -145,6 +147,17 @@ public:
     bool writes_frag_depth() const noexcept { return scan_.uses_frag_depth; }
     bool skips_color_outputs() const noexcept {
         return (scan_.uses_frag_depth || scan_.uses_frag_stencil) && !scan_.uses_blend_op;
+    }
+    bool rt_may_be_written(uint32_t rt) const noexcept {
+        if (skips_color_outputs()) return false;
+        if (rt == 0u) return true;
+        if (scan_.uses_st_tile) return true;
+        return ((scan_.blend_rt_mask >> rt) & 1u) != 0u;
+    }
+    uint8_t frag_written_rt_mask() const noexcept {
+        if (skips_color_outputs()) return 0u;
+        if (scan_.uses_st_tile) return 0xFFu;
+        return static_cast<uint8_t>(scan_.blend_rt_mask | 1u);
     }
     bool writes_frag_stencil() const noexcept { return scan_.uses_frag_stencil; }
 

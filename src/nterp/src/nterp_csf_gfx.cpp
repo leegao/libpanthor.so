@@ -3396,6 +3396,9 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
     }
 
     vulkend_color_rt_t base_rts[VULKEND_MAX_COLOR_RTS] = {};
+    uint32_t out_rt_count = 0u;
+    uint32_t base_rt_w0[VULKEND_MAX_COLOR_RTS] = {};
+    uint32_t base_rt_wb_fmt[VULKEND_MAX_COLOR_RTS] = {};
     for (uint32_t rt = 0; rt < rt_count; ++rt) {
         uint32_t rtd[16] = {};
         if (!vulkend_mem_read(mem, as_nr, rt_base_va + rt * 64ULL, rtd, sizeof(rtd), VULKEND_ACCESS_READ).ok) {
@@ -3461,7 +3464,44 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             return reject("rt_swizzle", mali_fmt, swizzle);
         }
 
-        vulkend_color_rt_t &crt = base_rts[rt];
+        uint32_t bpp = color_format_bpp(wb_fmt, int_fmt);
+        uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
+        if (is_msaa && !rt_no_write && write_en && wb_msaa == 1u) {
+            bool folded = false;
+            for (uint32_t prev = 0u; prev < out_rt_count; ++prev) {
+                if (base_rts[prev].msaa_layered && !base_rts[prev].has_resolve_alias &&
+                    base_rt_w0[prev] == rtd[0] && base_rt_wb_fmt[prev] == wb_fmt) {
+                    base_rts[prev].has_resolve_alias = true;
+                    base_rts[prev].resolve_guest_va = rtd_va;
+                    base_rts[prev].resolve_block_format = vbf;
+                    base_rts[prev].resolve_row_stride = raw_rstride ? raw_rstride : (width * bpp);
+                    if (vbf == VULKEND_BLOCK_AFBC || vbf == VULKEND_BLOCK_AFBC_TILED) {
+                        base_rts[prev].resolve_afbc_desc.width = width;
+                        base_rts[prev].resolve_afbc_desc.height = height;
+                        base_rts[prev].resolve_afbc_desc.bpp = bpp;
+                        base_rts[prev].resolve_afbc_desc.sb_size =
+                            ((rtd[2] >> 2) & 1u) ? VULKEND_AFBC_SB_32X8 : VULKEND_AFBC_SB_16X16;
+                        base_rts[prev].resolve_afbc_desc.ytr = (rtd[2] & 1u) != 0;
+                        base_rts[prev].resolve_afbc_desc.split_block = ((rtd[2] >> 1) & 1u) != 0;
+                        base_rts[prev].resolve_afbc_desc.tiled_headers = (vbf == VULKEND_BLOCK_AFBC_TILED);
+                        base_rts[prev].resolve_row_stride = rtd[11];
+                    }
+                    if (debug_log >= 2) {
+                        std::fprintf(stderr,
+                                     "[nterp_csf_gfx] RTD_MSAA_RESOLVE_ALIAS rt=%u -> base_rt=%u va=0x%llx w0=%08x\n",
+                                     rt, prev, static_cast<unsigned long long>(rtd_va), rtd[0]);
+                    }
+                    folded = true;
+                    break;
+                }
+            }
+            if (folded) continue;
+        }
+
+        vulkend_color_rt_t &crt = base_rts[out_rt_count];
+        base_rt_w0[out_rt_count] = rtd[0];
+        base_rt_wb_fmt[out_rt_count] = wb_fmt;
+        ++out_rt_count;
         crt.mali_format = mali_fmt;
         crt.swizzle = static_cast<uint16_t>(swizzle);
         crt.srgb = srgb;
@@ -3471,8 +3511,6 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             crt.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             crt.write_disable = true;
         }
-        uint32_t bpp = color_format_bpp(wb_fmt, int_fmt);
-        uint32_t raw_rstride = rtd[10] & 0x07FFFFFFu;
         crt.row_stride = raw_rstride ? raw_rstride : (width * bpp);
         crt.msaa_layered = msaa_layered;
         crt.surface_stride = rtd[11];
@@ -3502,13 +3540,14 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         }
         if (debug_log >= 2) {
             std::fprintf(stderr,
-                         "[nterp_csf_gfx] RTD[%u] va=0x%llx w_en=%d int_fmt=%u wb_fmt=%u blk=%u srgb=%d clean=%d raw=%d swz=0x%03x clr=(%08x %08x %08x %08x) -> (%.4f,%.4f,%.4f,%.4f)\n",
+                         "[nterp_csf_gfx] RTD[%u] va=0x%llx w_en=%d int_fmt=%u wb_fmt=%u blk=%u msaa=%u srgb=%d clean=%d raw=%d swz=0x%03x w0=%08x w1=%08x w2=%08x w3=%08x w10=%08x w11=%08x clr=(%08x %08x %08x %08x) -> (%.4f,%.4f,%.4f,%.4f)\n",
                          rt, static_cast<unsigned long long>(crt.guest_va), write_en ? 1 : 0,
-                         int_fmt, wb_fmt, blk_fmt, srgb ? 1 : 0, clean_write ? 1 : 0, is_raw ? 1 : 0,
-                         swizzle, clr[0], clr[1], clr[2], clr[3],
+                         int_fmt, wb_fmt, blk_fmt, wb_msaa, srgb ? 1 : 0, clean_write ? 1 : 0, is_raw ? 1 : 0,
+                         swizzle, rtd[0], rtd[1], rtd[2], rtd[3], rtd[10], rtd[11], clr[0], clr[1], clr[2], clr[3],
                          crt.clear_color[0], crt.clear_color[1], crt.clear_color[2], crt.clear_color[3]);
         }
     }
+    rt_count = out_rt_count;
 
     if (strict_emu) {
         for (size_t di = 0; di < draws.size(); ++di) {

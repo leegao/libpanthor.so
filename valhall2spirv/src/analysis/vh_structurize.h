@@ -80,6 +80,7 @@ struct VhCfgTranslateStats {
     bool uses_discard = false;
     bool writes_frag_depth = false;
     bool skips_color_outputs = false;
+    uint8_t frag_written_rt_mask = 0xFFu;
     VhDirectDescTier direct_desc_tier = VhDirectDescTier::FullBdaFallback;
     uint8_t direct_pka_slot_count = 0u;
     std::array<uint16_t, 16> direct_pka_fau_words{};

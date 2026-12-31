@@ -196,8 +196,16 @@ void scan_cfg_gfx(const VhCfg &cfg,
                     res.uses_frag_stencil = true;
                 }
                 break;
-            case VH_LOP_BLEND:
+            case VH_LOP_BLEND: {
                 res.uses_blend_op = true;
+                const uint32_t rt = static_cast<uint32_t>((insn.raw >> 8) & 0x7u);
+                if (rt < 8u) {
+                    res.blend_rt_mask |= static_cast<uint8_t>(1u << rt);
+                }
+                break;
+            }
+            case VH_LOP_ST_TILE:
+                res.uses_st_tile = true;
                 break;
             case VH_LOP_LD_TILE:
                 res.uses_ld_tile = true;
@@ -400,6 +408,7 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
         const SpvTypeId t_ptr_out_v4u = mod_.type_pointer(spv::StorageClass::Output, t_v4u32);
         const bool skip_color_outs = skips_color_outputs();
         for (uint32_t rt = 0u; !skip_color_outs && rt < rt_count_; ++rt) {
+            if (!rt_may_be_written(rt)) continue;
             const bool is_uint_rt = ((frag_rt_uint_mask_ >> rt) & 1u) != 0u;
             color_out_vars_[rt] = mod_.emit_global_variable(
                 is_uint_rt ? t_ptr_out_v4u : t_ptr_out_v4f, spv::StorageClass::Output);
