@@ -1117,6 +1117,139 @@ static void test_v222_lazy_msaa_d2h_sync_flush() {
     std::printf("  [PASS] test_v222_lazy_msaa_d2h_sync_flush (1x flushed, msaa_layered skipped then materialized)\n");
 }
 
+
+static void test_v223_batched_coalesced_msaa_ds() {
+    constexpr uint32_t W = 16, H = 16;
+    constexpr uint64_t kVbFullVa = 0x47000000ULL;
+    constexpr uint64_t kColGrnVa = 0x47010000ULL;
+    constexpr uint64_t kColBluVa = 0x47020000ULL;
+    constexpr uint64_t kColRedVa = 0x47030000ULL;
+    constexpr uint64_t kRtVa     = 0x47100000ULL;
+    constexpr uint64_t kDsVa     = 0x47200000ULL;
+
+    MockMmu mmu;
+    const uint32_t rw = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE;
+    mmu.map(kVbFullVa, 4096, VULKEND_ACCESS_READ);
+    mmu.map(kColGrnVa, 4096, VULKEND_ACCESS_READ);
+    mmu.map(kColBluVa, 4096, VULKEND_ACCESS_READ);
+    mmu.map(kColRedVa, 4096, VULKEND_ACCESS_READ);
+    mmu.map(kRtVa, 4096, rw);
+    mmu.map(kDsVa, 4096, rw);
+
+    const float full_quad[12] = {
+        -1.0f, -1.0f,  1.0f, -1.0f,  1.0f,  1.0f,
+        -1.0f, -1.0f,  1.0f,  1.0f, -1.0f,  1.0f,
+    };
+    const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    const float blue[4]  = {0.0f, 0.0f, 1.0f, 1.0f};
+    const float red[4]   = {1.0f, 0.0f, 0.0f, 1.0f};
+    mmu.write(kVbFullVa, full_quad, sizeof(full_quad));
+    mmu.write(kColGrnVa, green, sizeof(green));
+    mmu.write(kColBluVa, blue, sizeof(blue));
+    mmu.write(kColRedVa, red, sizeof(red));
+
+    // Sentinel 0.75f in guest DS memory so we can verify D2H resolve actually overwrote it with 0.0f.
+    std::vector<float> ds_init(W * H, 0.75f);
+    mmu.write(kDsVa, ds_init.data(), ds_init.size() * sizeof(float));
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 11;
+    cfg.gpu_id = 0xB8A20000u;
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.enable_async_batching = true;
+    cfg.mem_ops.lookup_page = mock_lookup;
+    cfg.mem_ctx = &mmu;
+
+    vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+
+    const uint64_t kVsHash = 0x2230000000000001ULL;
+    const uint64_t kFsHash = 0x2230000000000002ULL;
+    CHECK(vulkend_register_spirv_override(dev, kVsHash, kVertInstSpv,
+                                          sizeof(kVertInstSpv) / sizeof(uint32_t)) == 0);
+    CHECK(vulkend_register_spirv_override(dev, kFsHash, kFragPassSpv,
+                                          sizeof(kFragPassSpv) / sizeof(uint32_t)) == 0);
+
+    vulkend_vertex_attr_t attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    attrs[1] = {1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+
+    vulkend_vertex_binding_t vbs_grn[2]{};
+    vbs_grn[0] = {0, kVbFullVa, static_cast<uint32_t>(sizeof(full_quad)), 8, VK_VERTEX_INPUT_RATE_VERTEX, 0, false, nullptr};
+    vbs_grn[1] = {1, kColGrnVa, 16, 16, VK_VERTEX_INPUT_RATE_INSTANCE, 1, false, nullptr};
+    vulkend_vertex_binding_t vbs_blu[2] = {vbs_grn[0], vbs_grn[1]};
+    vbs_blu[1].guest_va = kColBluVa;
+    vulkend_vertex_binding_t vbs_red[2] = {vbs_grn[0], vbs_grn[1]};
+    vbs_red[1].guest_va = kColRedVa;
+
+    // Pass 1: 4x MSAA color + D32_SFLOAT depth (STORE -> msaa resolve). Clears depth to 1.0,
+    // draws green at z=0.0 -> passes LESS, writes depth=0.0 and color=green to all 4 samples.
+    vulkend_graphics_pass_t p1{};
+    p1.as_nr = 0; p1.width = W; p1.height = H; p1.sample_count = 4u; p1.sample_mask = 0xFu;
+    p1.vs_code_hash = kVsHash; p1.fs_code_hash = kFsHash;
+    p1.vertex_count = 6; p1.instance_count = 1;
+    p1.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    p1.cull_mode = VK_CULL_MODE_NONE; p1.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    p1.vertex_bindings = vbs_grn; p1.vertex_binding_count = 2;
+    p1.vertex_attrs = attrs; p1.vertex_attr_count = 2;
+    p1.rt_count = 1;
+    p1.rts[0].mali_format = 187u; p1.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+    p1.rts[0].guest_va = kRtVa; p1.rts[0].row_stride = W * 4u;
+    p1.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR; p1.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    p1.rts[0].clear_color[3] = 1.0f; p1.rts[0].write_mask = 0xFu;
+    p1.ds.enabled = true;
+    p1.ds.mali_format = 76u; // D32_SFLOAT
+    p1.ds.block_format = VULKEND_BLOCK_LINEAR;
+    p1.ds.guest_va = kDsVa;
+    p1.ds.row_stride = W * 4u;
+    p1.ds.depth_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    p1.ds.depth_store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    p1.ds.clear_depth = 1.0f;
+    p1.ds.depth_test_enable = true;
+    p1.ds.depth_write_enable = true;
+    p1.ds.depth_compare_op = VK_COMPARE_OP_LESS;
+    p1.ds.depth_resolve_mode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+
+    // Pass 2: LOAD color + LOAD depth, draws blue at z=0.0 with LESS -> MUST be occluded by z=0.0!
+    vulkend_graphics_pass_t p2 = p1;
+    p2.vertex_bindings = vbs_blu;
+    p2.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+    p2.ds.depth_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+
+    // Pass 3: LOAD color + LOAD depth, draws red at z=0.0 with EQUAL on samples 0..1 only
+    // -> resolves to average(red, red, green, green) = (128, 128, 0, 255).
+    vulkend_graphics_pass_t p3 = p2;
+    p3.vertex_bindings = vbs_red;
+    p3.sample_mask = 0x3u;
+    p3.ds.depth_compare_op = VK_COMPARE_OP_EQUAL;
+
+    vulkend_stats_t st{};
+    CHECK(vulkend_exec_graphics(dev, &p1) == 0);
+    CHECK(vulkend_exec_graphics(dev, &p2) == 0);
+    CHECK(vulkend_exec_graphics(dev, &p3) == 0);
+    vulkend_get_stats(dev, &st);
+    CHECK(st.batched_graphics_passes >= 3u);
+    CHECK(st.d2h_readbacks_skipped >= 3u);
+    CHECK(vulkend_flush_pending(dev) == 0);
+
+    const size_t mid_idx = (H / 2u) * W + (W / 2u);
+    uint8_t px[4] = {};
+    mmu.read(kRtVa + mid_idx * 4u, px, 4u);
+    CHECK(std::abs(int(px[0]) - 128) <= 2);
+    CHECK(std::abs(int(px[1]) - 128) <= 2);
+    CHECK(px[2] == 0u && px[3] == 255u);
+
+    float resolved_d = -1.0f;
+    mmu.read(kDsVa + mid_idx * 4u, &resolved_d, sizeof(float));
+    CHECK(std::fabs(resolved_d - 0.0f) < 1e-4f);
+
+    vulkend_device_destroy(dev);
+    std::printf("  [PASS] test_v223_batched_coalesced_msaa_ds (batched=%llu coalesced=%llu px=(%u,%u,%u) d=%.3f)\n",
+                (unsigned long long)st.batched_graphics_passes,
+                (unsigned long long)st.coalesced_render_passes,
+                px[0], px[1], px[2], resolved_d);
+}
+
 int main() {
     test_ws4_batched_coalesced_msaa();
     test_ws4_1x_to_msaa_gpu_replication();
@@ -1126,6 +1259,7 @@ int main() {
     test_v219_batched_resident_msaa_layered(true);
     test_v221_msaa_layered_g2g_tex_extract();
     test_v222_lazy_msaa_d2h_sync_flush();
+    test_v223_batched_coalesced_msaa_ds();
     std::printf("test_vulkend_v213: ALL CHECKS PASSED\n");
     return 0;
 }

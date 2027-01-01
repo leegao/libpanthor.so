@@ -136,6 +136,13 @@ This document catalogs **reverted experiments, rejected designs, deprioritized o
   - In `kinny`, `0xa1a20a45b2d6bafb` (32 B, 4 Valhall insns) bloats **18×** (`478 -> 8,643 words`) when `frag_use_bda_tex=true`.
 - **Decision / Rule:** Do not keep adding monolithic BDA helper call sites; v223 must pursue native compute texture staging / compact format-specialized helpers (P8.1) and per-slot `tex_bda_mask` hybrid lowering (P6.2).
 
+
+### 2.9 10-Way `OpSwitch` on `pmode` Inside Inlined `emit_st_cvt_bda_body` (v223)
+- **Tried:** Replacing the unconditional 10-mode `OpSelect` pixel-packing cascade in `valhall2spirv/src/lower/vh_mem_lower.cpp` (`emit_st_cvt_bda_body`) with a structured 10-way `OpSwitch` + 9-predecessor `OpPhi` on `pmode`, to avoid evaluating unused packing modes per texel in `kinny` compute shader `0xadbe234626d8e112` (which calls `ST_CVT` 8 times per thread across 2.09M threads).
+- **Result:** Passed `spirv-val` and unit tests (`test_valhall2spirv_m4_mem`, `test_valhall2spirv_m5_gfx_tex`), but **severely regressed Lavapipe 26.2.4**: batch-62 `SLOW_WAIT` jumped from `6,276.9 ms` to `19,580.1 ms` (`3.12×` worse) and the 4-frame `kinny|panvk` replay hit the `180 s` timeout (vs `30.67 s` with branchless `OpSelect`).
+- **Root Cause:** Mesa NIR aggressively inlines `__vh_st_cvt_bda` across all 8 call sites, multiplying the 10-case `OpSwitch` into 80+ basic blocks and 160+ CFG edges; in `llvmpipe`'s 8-wide SIMD backend, each divergent/switch block adds LLVM compile-time blowup and execution-mask push/pop overhead, whereas branchless `OpSelect` vectorizes into straight-line AVX2 ALU in a single basic block.
+- **Decision / Rule:** Do **not** replace branchless `OpSelect` format-packing chains with runtime `OpSwitch` inside frequently-called SPIR-V helpers. Reduce `0xadbe234626d8e112` overhead via compile-time/dispatch-time constant specialization of `cvt`/`pmode` or native image-store staging instead.
+
 ---
 
 ## 3. Ruled-Out Debugging Hypotheses & Measurement Traps (Do Not Repeat)

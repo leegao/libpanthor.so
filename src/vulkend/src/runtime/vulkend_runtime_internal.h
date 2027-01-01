@@ -1100,6 +1100,7 @@ struct ActiveRenderPassState {
     VkImageView color_views[VULKEND_MAX_COLOR_RTS] = {};
     VkImageView msaa_color_views[VULKEND_MAX_COLOR_RTS] = {};
     VkImageView ds_view = VK_NULL_HANDLE;
+    VkImageView ds_resolve_view = VK_NULL_HANDLE;
     bool has_depth = false;
     bool has_stencil = false;
     VkRect2D render_area{};

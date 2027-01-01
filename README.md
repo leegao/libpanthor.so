@@ -175,6 +175,12 @@ VULKEND_UNCAPPED=1 VULKEND_HOST_ICD=auto VULKEND_PROFILE=2 \
 ./tools/make_profile_bundle.sh --build --skip-raw
 ```
 
+Steady State profiling from a gfxrecon
+
+```bash
+python3 tools/gfxrecord/fps.py --profile --host radv --frames 15 gfxr/son_radv_f12_100f.gfxr
+```
+
 ---
 
 NOTE: Going under's remaining gaps are due to lack of VK_EXT_transform_feedback on panvk
