@@ -87,8 +87,8 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl gnupg meson ninja-build pkg-config gcc g++ \
-            python3 python3-mako python3-yaml python3-packaging \
+            ca-certificates curl gnupg ninja-build pkg-config gcc g++ \
+            python3 python3-pip python3-mako python3-yaml python3-packaging \
             bison flex glslang-tools \
             binutils file xz-utils tar coreutils findutils \
             libvulkan-dev libexpat1-dev libelf-dev zlib1g-dev libzstd-dev libdrm-dev \
@@ -135,6 +135,11 @@ jobs:
           [binaries]
           llvm-config = '${LLVM_CONFIG}'
           EOF
+
+          # Debian Bookworm's apt meson is 1.0.1, which is too old for Mesa 24+/26+.
+          # Install a current meson into /usr/local via pip (PEP 668 break-system-packages).
+          pip3 install --no-cache-dir --break-system-packages 'meson>=1.4.0'
+          echo "Using meson: $(command -v meson) ($(meson --version))"
 
           meson setup /tmp/mesa-build /tmp/mesa-src \
             --native-file /tmp/mesa-native.ini \
