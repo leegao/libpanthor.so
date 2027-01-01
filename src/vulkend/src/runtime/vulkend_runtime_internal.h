@@ -643,6 +643,10 @@ struct ResidentSurfaceEntry {
     /* v143 P4.1: Exact last-producer stage/access masks for tightened attachment barriers. */
     VkPipelineStageFlags last_stage_mask = 0;
     VkAccessFlags last_access_mask = 0;
+    /* v219 P4: Resident layered-MSAA color RT metadata (sample slices stored at guest_va + s * stride). */
+    bool msaa_layered = false;
+    uint32_t msaa_surface_stride = 0;
+    uint32_t msaa_guest_samples = 1;
 };
 
 /** Deferred guest-RAM writeback scheduled when flushing dirty resident surfaces. */
@@ -658,6 +662,11 @@ struct PendingSurfaceWriteback {
     vulkend_afbc_desc_t afbc_desc{};
     vulkend_fault_cb_t fault_cb = nullptr;
     void *fault_user = nullptr;
+    /* v219 P4: Multi-slice layered-MSAA readback metadata. */
+    bool msaa_layered = false;
+    uint32_t msaa_surface_stride = 0;
+    uint32_t msaa_guest_samples = 1;
+    uint32_t msaa_host_samples = 1;
 };
 
 /** Cache key for host-cached static vertex/index buffers (Workstream 3A.3). */
@@ -752,6 +761,11 @@ struct VulkendProfTotals {
     uint64_t timeline_sync_waits = 0;
     uint64_t nb_legacy_rp = 0;
     uint64_t nb_msaa = 0;
+    uint64_t nb_msaa_layered = 0;
+    uint64_t nb_msaa_ds = 0;
+    uint64_t nb_msaa_other = 0;
+    uint64_t resident_msaa_layered_hits = 0;
+    uint64_t deferred_msaa_extracts = 0;
     uint64_t nb_occ = 0;
     uint64_t nb_ts = 0;
     uint64_t nb_indirect = 0;
@@ -1457,7 +1471,8 @@ private:
                                               std::vector<PendingSurfaceWriteback> *out_wbs,
                                               vulkend_stats_t *stats,
                                               const std::vector<ResidentSurfaceKey> *only_keys = nullptr,
-                                              bool *out_more_dirty = nullptr);
+                                              bool *out_more_dirty = nullptr,
+                                              std::vector<VkDescriptorSet> *out_deferred_msaa_sets = nullptr);
     void collect_dirty_resident_overlapping_locked(uint32_t as_nr,
                                                    uint64_t guest_va,
                                                    size_t size_bytes,

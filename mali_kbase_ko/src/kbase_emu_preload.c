@@ -17,6 +17,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <dirent.h>
+#include <execinfo.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #define KBASE_FD_BASE 10000
@@ -785,13 +791,141 @@ ssize_t mali_kbase_backend_read(int fd, void *buf, size_t count)
 	return kbase_backend_read_cb(fd, buf, count);
 }
 
+/* v219 P5.1: Opt-in in-process hang watchdog & SIGUSR1 backtrace dumper.
+ * Works even on CI runners with kernel.yama.ptrace_scope=1 where external gdb cannot attach. */
+static _Atomic bool g_hang_wd_stop = false;
+static bool g_hang_wd_started = false;
+static pthread_t g_hang_wd_thread;
+static int g_hang_wd_sec = 0;
+static bool g_hang_wd_abort = false;
+
+static void kbase_write_str_raw(const char *s)
+{
+	if (!s)
+		return;
+	size_t n = 0;
+	while (s[n])
+		n++;
+	if (n > 0) {
+		ssize_t r = write(STDERR_FILENO, s, n);
+		(void)r;
+	}
+}
+
+static void kbase_write_u64_raw(unsigned long long v)
+{
+	char buf[32];
+	int i = 0;
+	if (v == 0) {
+		buf[i++] = '0';
+	} else {
+		char tmp[32];
+		int j = 0;
+		while (v > 0 && j < 30) {
+			tmp[j++] = (char)('0' + (v % 10ULL));
+			v /= 10ULL;
+		}
+		while (j > 0)
+			buf[i++] = tmp[--j];
+	}
+	ssize_t r = write(STDERR_FILENO, buf, (size_t)i);
+	(void)r;
+}
+
+static void kbase_sigusr1_dump_handler(int sig)
+{
+	(void)sig;
+	long tid = syscall(SYS_gettid);
+	kbase_write_str_raw("\n[mali_kbase_emu:hang_dump] tid=");
+	kbase_write_u64_raw((unsigned long long)(tid > 0 ? tid : 0));
+	kbase_write_str_raw(" backtrace:\n");
+	void *frames[64];
+	int n = backtrace(frames, 64);
+	if (n > 0)
+		backtrace_symbols_fd(frames, n, STDERR_FILENO);
+	kbase_write_str_raw("[mali_kbase_emu:hang_dump] end tid=");
+	kbase_write_u64_raw((unsigned long long)(tid > 0 ? tid : 0));
+	kbase_write_str_raw("\n");
+}
+
+static void kbase_dump_all_threads_sigusr1(void)
+{
+	pid_t pid = getpid();
+	long self_tid = syscall(SYS_gettid);
+	DIR *d = opendir("/proc/self/task");
+	if (!d)
+		return;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] < '0' || de->d_name[0] > '9')
+			continue;
+		long tid = strtol(de->d_name, NULL, 10);
+		if (tid <= 0 || tid == self_tid)
+			continue;
+		syscall(SYS_tgkill, pid, tid, SIGUSR1);
+		usleep(20000);
+	}
+	closedir(d);
+}
+
+static void *kbase_hang_watchdog_main(void *arg)
+{
+	(void)arg;
+	int elapsed = 0;
+	while (!atomic_load(&g_hang_wd_stop)) {
+		sleep(1);
+		if (atomic_load(&g_hang_wd_stop))
+			break;
+		elapsed++;
+		if (elapsed >= g_hang_wd_sec) {
+			fprintf(stderr,
+				"[mali_kbase_emu:watchdog] timeout=%ds reached (pid=%d); dumping all thread stacks\n",
+				g_hang_wd_sec, (int)getpid());
+			fflush(stderr);
+			kbase_dump_all_threads_sigusr1();
+			if (g_hang_wd_abort) {
+				fprintf(stderr, "[mali_kbase_emu:watchdog] KBASE_HANG_WATCHDOG_ABORT=1 -> aborting\n");
+				fflush(stderr);
+				abort();
+			}
+			elapsed = 0;
+		}
+	}
+	return NULL;
+}
+
 __attribute__((constructor)) static void kbase_emu_preload_init(void)
 {
 	kbase_ko_install_sigsegv_handler();
+	const char *wd_env = getenv("KBASE_HANG_WATCHDOG_SEC");
+	const char *sig_env = getenv("KBASE_HANG_DUMP_SIGUSR1");
+	int wd_sec = (wd_env && wd_env[0]) ? atoi(wd_env) : 0;
+	bool want_sig = (wd_sec > 0) || (sig_env && sig_env[0] && sig_env[0] != '0');
+	if (want_sig) {
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = kbase_sigusr1_dump_handler;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = SA_RESTART;
+		sigaction(SIGUSR1, &sa, NULL);
+	}
+	if (wd_sec > 0) {
+		g_hang_wd_sec = wd_sec;
+		const char *ab_env = getenv("KBASE_HANG_WATCHDOG_ABORT");
+		g_hang_wd_abort = (ab_env && ab_env[0] && ab_env[0] != '0');
+		atomic_store(&g_hang_wd_stop, false);
+		if (pthread_create(&g_hang_wd_thread, NULL, kbase_hang_watchdog_main, NULL) == 0)
+			g_hang_wd_started = true;
+	}
 }
 
 __attribute__((destructor)) static void kbase_emu_preload_fini(void)
 {
+	if (g_hang_wd_started) {
+		atomic_store(&g_hang_wd_stop, true);
+		pthread_join(g_hang_wd_thread, NULL);
+		g_hang_wd_started = false;
+	}
 	pthread_mutex_lock(&g_preload_lock);
 	struct kbase_ko_device *dev = g_dev;
 	g_dev = NULL;

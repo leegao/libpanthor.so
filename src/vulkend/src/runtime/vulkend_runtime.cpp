@@ -2459,7 +2459,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "static_buf_hits=%llu uma_vb_ib_hits=%llu bo_gen_hits=%llu ww_hits=%llu "
                      "sampler_hits=%llu sampler_misses=%llu d2h_skipped=%llu uma_zc_pages=%llu "
                      "dmabuf_exports=%llu gpu_tile_ops=%llu demand_d2h_faults=%llu sync_async=%llu wait_all_slots=%llu desc_allocs=%llu push_desc=%llu bindless_tex=%llu mt_sec_passes=%llu mt_sec_draws=%llu uma_ind=%llu spv_opt=%llu spv_disk_hits=%llu uma_slabs=%zu rt_setup=%.2fms tex_upload=%.2fms rt_preload=%.2fms vb_ib=%.2fms "
-                     "nb_legacy=%llu nb_msaa=%llu nb_occ=%llu nb_ts=%llu nb_ind=%llu nb_ds=%llu nb_inatt=%llu "
+                     "nb_legacy=%llu nb_msaa=%llu(lay=%llu,ds=%llu,oth=%llu) msaa_lay_hits=%llu msaa_def_ext=%llu nb_occ=%llu nb_ts=%llu nb_ind=%llu nb_ds=%llu nb_inatt=%llu "
                      "tex_miss_swz=%llu tex_miss_hash=%llu tex_miss_unc=%llu tex_miss_cold=%llu "
                      "comp_flush_skip=%llu comp_flush_ovlp=%llu "
                      "comp_ovlp_ssbo=%llu comp_ovlp_tex=%llu comp_ovlp_fau=%llu comp_ovlp_unres=%llu comp_ovlp_surfs=%llu "
@@ -2524,6 +2524,11 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      prof_totals_.vb_ib_ms,
                      static_cast<unsigned long long>(prof_totals_.nb_legacy_rp),
                      static_cast<unsigned long long>(prof_totals_.nb_msaa),
+                     static_cast<unsigned long long>(prof_totals_.nb_msaa_layered),
+                     static_cast<unsigned long long>(prof_totals_.nb_msaa_ds),
+                     static_cast<unsigned long long>(prof_totals_.nb_msaa_other),
+                     static_cast<unsigned long long>(prof_totals_.resident_msaa_layered_hits),
+                     static_cast<unsigned long long>(prof_totals_.deferred_msaa_extracts),
                      static_cast<unsigned long long>(prof_totals_.nb_occ),
                      static_cast<unsigned long long>(prof_totals_.nb_ts),
                      static_cast<unsigned long long>(prof_totals_.nb_indirect),
@@ -4143,6 +4148,7 @@ void VulkanRuntime::close_active_render_pass_locked(VkCommandBuffer cmd) {
 size_t VulkanRuntime::calc_resident_surface_bytes(const ResidentSurfaceEntry &e) {
     const auto bf = static_cast<vulkend_block_format_t>(e.key.block_format);
     const uint32_t bpp = e.bpp ? e.bpp : 4u;
+    size_t single_plane = 0u;
     if (bf == VULKEND_BLOCK_AFBC || bf == VULKEND_BLOCK_AFBC_TILED) {
         vulkend_afbc_desc_t d = e.afbc_desc;
         d.width = e.key.width;
@@ -4151,17 +4157,22 @@ size_t VulkanRuntime::calc_resident_surface_bytes(const ResidentSurfaceEntry &e)
         if (bf == VULKEND_BLOCK_AFBC_TILED) d.tiled_headers = true;
         size_t total = 0;
         if (vulkend_afbc_calc_layout(&d, nullptr, nullptr, &total) == VULKEND_FAULT_NONE && total > 0) {
-            return total;
+            single_plane = total;
+        } else {
+            single_plane = static_cast<size_t>(e.key.width) * e.key.height * bpp * 2u;
         }
-        return static_cast<size_t>(e.key.width) * e.key.height * bpp * 2u;
-    }
-    if (bf == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
+    } else if (bf == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
         const uint32_t tx = (e.key.width + 15u) / 16u;
         const uint32_t ty = (e.key.height + 15u) / 16u;
-        return static_cast<size_t>(tx) * ty * 256u * bpp;
+        single_plane = static_cast<size_t>(tx) * ty * 256u * bpp;
+    } else {
+        const uint32_t rstride = e.row_stride ? e.row_stride : (e.key.width * bpp);
+        single_plane = static_cast<size_t>(e.key.height) * rstride;
     }
-    const uint32_t rstride = e.row_stride ? e.row_stride : (e.key.width * bpp);
-    return static_cast<size_t>(e.key.height) * rstride;
+    if (e.msaa_layered && e.msaa_guest_samples > 1u && e.msaa_surface_stride > 0u) {
+        return static_cast<size_t>(e.msaa_surface_stride) * (e.msaa_guest_samples - 1u) + single_plane;
+    }
+    return single_plane;
 }
 
 bool VulkanRuntime::has_dirty_resident_surfaces_locked() const {
@@ -4682,7 +4693,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
 
     std::vector<PendingSurfaceWriteback> pending_surface_wbs;
     bool more_dirty_surfaces = false;
-    if (flush_surfaces && !flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats, only_surface_keys, &more_dirty_surfaces)) {
+    if (flush_surfaces && !flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats, only_surface_keys, &more_dirty_surfaces, &deferred_msaa_sets)) {
         release_deferred_objs();
         return false;
     }
@@ -5191,6 +5202,26 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                     ok = false;
                     break;
                 }
+            } else if (swb.msaa_layered) {
+                const uint32_t g_samples = swb.msaa_guest_samples ? swb.msaa_guest_samples : 1u;
+                const uint32_t h_samples = swb.msaa_host_samples ? swb.msaa_host_samples : 1u;
+                for (uint32_t gs = 0; gs < g_samples; ++gs) {
+                    const uint32_t hs = gs % h_samples;
+                    const uint64_t slice_va =
+                        swb.key.guest_va + static_cast<uint64_t>(gs) * swb.msaa_surface_stride;
+                    rb_bytes += tight_bytes;
+                    if (!write_linear_to_guest_surface(
+                            mem_, swb.key.as_nr, slice_va,
+                            static_cast<vulkend_block_format_t>(swb.key.block_format),
+                            &swb.afbc_desc, swb.key.width, swb.key.height,
+                            swb.bpp, swb.row_stride,
+                            src + static_cast<size_t>(hs) * tight_bytes,
+                            swb.fault_cb, swb.fault_user)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
             } else {
                 rb_bytes += tight_bytes;
                 if (!write_linear_to_guest_surface(mem_, swb.key.as_nr, swb.key.guest_va,
@@ -5228,6 +5259,11 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                         okv.second.uma_write_epoch = 0u;
                     }
                 }
+                if (swb.msaa_layered) {
+                    it->second.last_guest_hash = 0u;
+                    it->second.last_raw_guest_hash = 0u;
+                    it->second.bo_gen = 0u;
+                } else {
                 if (src) {
                     it->second.last_guest_hash = fnv1a_bytes_64(src, tight_bytes);
                 }
@@ -5261,6 +5297,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                     if (raw_bytes >= 4096u) {
                         arm_surface_write_watch_locked(&it->second, raw_bytes);
                     }
+                }
                 }
             }
         }
