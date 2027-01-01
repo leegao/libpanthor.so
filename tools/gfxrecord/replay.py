@@ -234,6 +234,28 @@ def _build_replay_env(
     return env, delta, warnings
 
 
+def _max_frame_from_range(frames_range: str) -> Optional[int]:
+    """Return the highest 1-based frame index in a gfxrecon --screenshots spec."""
+    max_frame: Optional[int] = None
+    for part in frames_range.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            bounds = tok.split("-", 1)
+            if len(bounds) != 2 or not bounds[0].strip().isdigit() or not bounds[1].strip().isdigit():
+                return None
+            hi = int(bounds[1].strip())
+        elif tok.isdigit():
+            hi = int(tok)
+        else:
+            return None
+        if hi <= 0:
+            return None
+        max_frame = hi if max_frame is None else max(max_frame, hi)
+    return max_frame
+
+
 def _run_subprocess_logged(
     cmd: List[str],
     env: Dict[str, str],
@@ -447,6 +469,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for w in warnings:
         print(f"[gfxrecord] WARNING: {w}", file=sys.stderr)
 
+    max_frame = _max_frame_from_range(frames_range)
     replay_cmd = [
         str(replay_bin),
         "-m",
@@ -466,8 +489,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "png",
         "--screenshot-prefix",
         f"{sample_slug}_{driver_short}",
-        str(trace_path),
     ])
+    if max_frame is not None:
+        replay_cmd.extend([
+            "--measurement-frame-range",
+            f"1-{max_frame + 1}",
+            "--quit-after-measurement-range",
+            "--measurement-file",
+            str(out_dir / "measurements.json"),
+        ])
+    replay_cmd.append(str(trace_path))
 
     if args.print_env:
         for k in sorted(delta):
@@ -516,8 +547,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "png",
             "--screenshot-prefix",
             f"{sample_slug}_lvp_control",
-            str(trace_path),
         ]
+        if max_frame is not None:
+            ctrl_cmd.extend([
+                "--measurement-frame-range",
+                f"1-{max_frame + 1}",
+                "--quit-after-measurement-range",
+                "--measurement-file",
+                str(out_dir / "control_measurements.json"),
+            ])
+        ctrl_cmd.append(str(trace_path))
         print(f"[gfxrecord] Running LVP control replay (frames={frames_range})...", file=sys.stderr)
         ctrl_rc, ctrl_to, ctrl_elapsed = _run_subprocess_logged(ctrl_cmd, ctrl_env, control_log, args.timeout)
         print(
