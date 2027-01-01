@@ -30,6 +30,15 @@ static void emit_v2s_diag(const vulkend_diagnostics_sink_t *sink,
     }
 }
 
+static uint32_t fnv1a_32_bytes(const uint8_t *p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < n; ++i) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
 static uint32_t hash_descriptor_layout(const vulkend_descriptor_layout_t *l,
                                        uint32_t num_buffers,
                                        bool enable_bda,
@@ -156,6 +165,9 @@ static int v2s_translate_to_spirv(void *ctx,
         (((uint32_t)(req->frag_rt_swizzle[6] ? (req->frag_rt_swizzle[6] & 0xFFFu) : 0x688u) |
           ((uint32_t)(req->frag_rt_swizzle[7] ? (req->frag_rt_swizzle[7] & 0xFFFu) : 0x688u) << 16)) * 0x165667B1u) ^
         (req->frag_use_bda_tex ? 0x3C6EF372u : 0u) ^
+        (req->tex_msaa_mask * 0x45D9F3Bu) ^
+        (req->tex_uint_mask * 0x119DE1F3u) ^
+        (req->tex_msaa_mask ? fnv1a_32_bytes(req->tex_msaa_log2, sizeof(req->tex_msaa_log2)) : 0u) ^
         (req->vs_use_bda_attr ? 0x517CC1B7u : 0u) ^
         (req->enable_gpu_desc_walk ? 0x6A09E667u : 0u) ^
         (req->enable_bda_tlb ? 0xBB67AE85u : 0u) ^

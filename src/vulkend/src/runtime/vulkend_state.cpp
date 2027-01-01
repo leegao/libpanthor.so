@@ -4303,6 +4303,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             const bool is_depth_tex =
                 tfmt.is_depth && !tfmt.is_stencil &&
                 (tfmt.vk_format == VK_FORMAT_D16_UNORM || tfmt.vk_format == VK_FORMAT_D32_SFLOAT);
+            const bool is_stencil_s8_tex =
+                tfmt.is_stencil && !tfmt.is_depth && (tfmt.vk_format == VK_FORMAT_S8_UINT);
             const VkImageAspectFlags tex_aspect =
                 is_depth_tex ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
             const bool sw_decode_etc2 =
@@ -4313,7 +4315,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                  tfmt.vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK);
             const VkFormat upload_vk_fmt =
                 sw_decode_etc2 ? (tfmt.is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM)
-                               : tfmt.vk_format;
+                               : (is_stencil_s8_tex ? VK_FORMAT_R8_UINT : tfmt.vk_format);
             const uint32_t tex_bw = (tfmt.is_compressed && tfmt.block_w > 1u) ? tfmt.block_w : 1u;
             const uint32_t tex_bh = (tfmt.is_compressed && tfmt.block_h > 1u) ? tfmt.block_h : 1u;
             auto read_tex_slice = [&](uint64_t va, vulkend_block_format_t bf, const vulkend_afbc_desc_t *afbc,
@@ -6865,6 +6867,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     state_hash = fnv1a_mix(state_hash, idvs_hash_meta, sizeof(idvs_hash_meta));
     state_hash = fnv1a_mix(state_hash, ff2c_meta, sizeof(ff2c_meta));
     state_hash = fnv1a_mix(state_hash, rt_swz_meta, sizeof(rt_swz_meta));
+    if (pass->fs_tex_msaa_mask != 0u || pass->fs_tex_uint_mask != 0u) {
+        const uint32_t tex_meta[2] = {pass->fs_tex_msaa_mask, pass->fs_tex_uint_mask};
+        state_hash = fnv1a_mix(state_hash, tex_meta, sizeof(tex_meta));
+        if (pass->fs_tex_msaa_mask != 0u) {
+            state_hash = fnv1a_mix(state_hash, pass->fs_tex_msaa_log2, sizeof(pass->fs_tex_msaa_log2));
+        }
+    }
 
     vulkend_shader_request_t fs_req{};
     fs_req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
@@ -6888,6 +6897,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         fs_req.frag_rt_swizzle[i] = rt_swz_meta[i];
     }
     fs_req.frag_use_bda_tex = pass->frag_use_bda_tex;
+    fs_req.tex_msaa_mask = pass->fs_tex_msaa_mask;
+    std::memcpy(fs_req.tex_msaa_log2, pass->fs_tex_msaa_log2, sizeof(fs_req.tex_msaa_log2));
+    fs_req.tex_uint_mask = pass->fs_tex_uint_mask;
     fs_req.descriptor_layout = vulkend_default_descriptor_layout();
 
     const bool can_use_shader_obj =

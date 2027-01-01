@@ -2777,6 +2777,123 @@ int main() {
         std::printf("[PASS] v213 W2.4a: Fragment TEX_FETCH wide GPR handle discard-bit (0x42) spirv-val clean\n");
     }
 
+    {
+        /* v218 P1: Fragment compact TEX_FETCH with tex_msaa_mask (4x MSAA -> Dim2DArray,
+         * sample index extracted from src0[47:40]) must emit OpTypeImage Dim2D Arrayed=1
+         * and OpImageFetch, passing spirv-val cleanly. */
+        const uint64_t fs_tex_msaa_v218[] = {
+            0x0091c200000000c0ULL, /* MOV r2, #0 */
+            0x0091c300000000c0ULL, /* MOV r3, #0 */
+            0x0925408410480002ULL, /* TEX_FETCH dst=r0, s0=r2 (compact) */
+            encode_vh_op(0x007fu /* BLEND */, 0u, 0u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.rt_count = 1u;
+        fopts.frag_use_bda_tex = false;
+        fopts.tex_msaa_mask = 1u << 0u;
+        fopts.tex_msaa_log2[0] = 2u; /* 4x MSAA */
+        fopts.validate_spirv = true;
+
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_tex_msaa_v218, 4u, fopts, spv, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        bool has_2d_array_img = false;
+        bool has_image_fetch = false;
+        for (size_t i = 5u; i < spv.size();) {
+            const uint32_t op = spv[i] & 0xFFFFu;
+            const uint32_t wc = spv[i] >> 16;
+            if (wc == 0u || i + wc > spv.size()) break;
+            if (op == 25u /* OpTypeImage */ && wc >= 6u && spv[i + 3u] == 1u /* Dim2D */ && spv[i + 5u] == 1u /* Arrayed */) {
+                has_2d_array_img = true;
+            }
+            if (op == 95u /* OpImageFetch */) has_image_fetch = true;
+            i += wc;
+        }
+        CHECK(has_2d_array_img);
+        CHECK(has_image_fetch);
+        std::printf("[PASS] v218 P1: Fragment TEX_FETCH 4x MSAA Dim2DArray spirv-val clean\n");
+    }
+
+    {
+        /* v218 P2: Fragment TEX_FETCH with tex_uint_mask (S8_UINT stencil preload)
+         * must declare OpTypeImage with SampledType=%uint and pass spirv-val cleanly. */
+        const uint64_t fs_tex_s8_v218[] = {
+            0x0091c200000000c0ULL, /* MOV r2, #0 */
+            0x0091c300000000c0ULL, /* MOV r3, #0 */
+            0x0925408410480002ULL, /* TEX_FETCH dst=r0, s0=r2 */
+            encode_vh_op(0x007fu /* BLEND */, 0u, 0u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.rt_count = 1u;
+        fopts.frag_use_bda_tex = false;
+        fopts.tex_uint_mask = 1u << 0u;
+        fopts.validate_spirv = true;
+
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_tex_s8_v218, 4u, fopts, spv, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        uint32_t uint_type_id = 0u;
+        bool has_uint_img = false;
+        bool has_image_fetch = false;
+        for (size_t i = 5u; i < spv.size();) {
+            const uint32_t op = spv[i] & 0xFFFFu;
+            const uint32_t wc = spv[i] >> 16;
+            if (wc == 0u || i + wc > spv.size()) break;
+            if (op == 21u /* OpTypeInt */ && wc >= 4u && spv[i + 2u] == 32u && spv[i + 3u] == 0u) {
+                uint_type_id = spv[i + 1u];
+            }
+            i += wc;
+        }
+        CHECK(uint_type_id != 0u);
+        for (size_t i = 5u; i < spv.size();) {
+            const uint32_t op = spv[i] & 0xFFFFu;
+            const uint32_t wc = spv[i] >> 16;
+            if (wc == 0u || i + wc > spv.size()) break;
+            if (op == 25u /* OpTypeImage */ && wc >= 6u && spv[i + 2u] == uint_type_id && spv[i + 3u] == 1u /* Dim2D */) {
+                has_uint_img = true;
+            }
+            if (op == 95u /* OpImageFetch */) has_image_fetch = true;
+            i += wc;
+        }
+        CHECK(has_uint_img);
+        CHECK(has_image_fetch);
+        std::printf("[PASS] v218 P2: Fragment TEX_FETCH S8_UINT OpTypeImage %%uint spirv-val clean\n");
+    }
+
+    {
+        /* v218 P1+P2: Mixed MSAA + S8_UINT + standard 2D float TEX_FETCH in one shader
+         * (e.g., PanVK ZS preload shader 0x64add8e048e0421f mixing D32_SFLOAT + S8_UINT)
+         * must emit valid nested OpPhi merge blocks and pass spirv-val cleanly. */
+        const uint64_t fs_tex_mixed_v218[] = {
+            0x0091c200000000c0ULL, /* MOV r2, #0 */
+            0x0091c300000000c0ULL, /* MOV r3, #0 */
+            0x0925408410480002ULL, /* TEX_FETCH dst=r0, s0=r2 */
+            encode_vh_op(0x007fu /* BLEND */, 0u, 0u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.rt_count = 1u;
+        fopts.frag_use_bda_tex = false;
+        fopts.tex_msaa_mask = (1u << 0u) | (1u << 2u);
+        fopts.tex_msaa_log2[0] = 2u;
+        fopts.tex_msaa_log2[2] = 2u;
+        fopts.tex_uint_mask = (1u << 1u) | (1u << 2u);
+        fopts.validate_spirv = true;
+
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_tex_mixed_v218, 4u, fopts, spv, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        std::printf("[PASS] v218 P1+P2: Mixed MSAA+S8_UINT+2D float TEX_FETCH nested OpPhi spirv-val clean\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

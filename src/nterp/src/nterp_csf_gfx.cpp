@@ -3609,6 +3609,8 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         std::atomic<uint64_t> stage_plane0{0};
         std::atomic<uint64_t> stage_3d_afbc{0};
         std::atomic<uint64_t> stage_clump{0};
+        std::atomic<uint64_t> native_msaa_hits{0};
+        std::atomic<uint64_t> native_stencil_hits{0};
         std::atomic<uint64_t> fmt_hist[256];
         std::atomic<uint64_t> dim_hist[8];
         FsTexBailoutStats() {
@@ -3619,14 +3621,16 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             const char *prof = std::getenv("VULKEND_PROFILE");
             if (!prof || prof[0] == '0') return;
             const uint64_t tot = total.load(std::memory_order_relaxed);
-            if (tot == 0u) return;
+            const uint64_t nm = native_msaa_hits.load(std::memory_order_relaxed);
+            const uint64_t ns = native_stencil_hits.load(std::memory_order_relaxed);
+            if (tot == 0u && nm == 0u && ns == 0u) return;
             std::fprintf(stderr,
-                "[nterp:fs_tex_bailout] total=%llu sets_bda_tex=%llu gpr_handle=%llu "
+                "[nterp:fs_tex_bailout] total=%llu native_msaa=%llu native_stencil=%llu sets_bda_tex=%llu gpr_handle=%llu "
                 "dual_or_gather=%llu slot_conflict=%llu multi_tex_dim=%llu "
                 "stage_srt0=%llu stage_rtd=%llu stage_tex_rd=%llu stage_geom=%llu "
                 "stage_fmt=%llu stage_plane_rd=%llu stage_plane0=%llu "
                 "stage_3d_afbc=%llu stage_clump=%llu",
-                (unsigned long long)tot,
+                (unsigned long long)tot, (unsigned long long)nm, (unsigned long long)ns,
                 (unsigned long long)sets_bda_tex.load(std::memory_order_relaxed),
                 (unsigned long long)gpr_handle.load(std::memory_order_relaxed),
                 (unsigned long long)dual_or_gather.load(std::memory_order_relaxed),
@@ -3734,11 +3738,15 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         uint32_t tw = (tex[1] & 0xFFFFu) + 1u;
         uint32_t th = ((tex[1] >> 16) & 0xFFFFu) + 1u;
         uint32_t levels = ((tex[2] >> 16) & 0x1Fu) + 1u;
-        uint32_t sc = 1u << ((tex[3] >> 13) & 7u);
+        const uint32_t log2_sc = (tex[3] >> 13) & 7u;
+        uint32_t sc = 1u << log2_sc;
         uint32_t arr = (tex[6] & 0xFFFFu) + 1u;
         if (tex_dim == 0u) arr *= 6u; /* Cube stores cube count with 6 planes per cube. */
         uint32_t tdepth = (tex_dim == 3u) ? (((tex[7] >> 0) & 0xFFFFu) + 1u) : 1u;
-        if (tex_dim > 3u || levels == 0u || levels > 16u || sc != 1u ||
+        const bool is_msaa_2d_fetch =
+            (sc > 1u && sc <= 16u && tex_dim == 2u && levels == 1u && is_tex_fetch &&
+             insn_dim == 1u && arr * sc <= 256u);
+        if (tex_dim > 3u || levels == 0u || levels > 16u || (sc != 1u && !is_msaa_2d_fetch) ||
             arr > 256u || tdepth > 256u || tw > 4096u || th > 4096u) {
             return trej("geom", (tex_dim<<16)|(levels<<8)|sc, (tw<<16)|th);
         }
@@ -3752,7 +3760,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         const bool supported_depth =
             fi.is_depth && !fi.is_stencil &&
             (fi.vk_format == VK_FORMAT_D16_UNORM || fi.vk_format == VK_FORMAT_D32_SFLOAT);
-        if (fi.is_compressed || fi.is_stencil || (fi.is_depth && !supported_depth) ||
+        const bool supported_stencil =
+            fi.is_stencil && !fi.is_depth &&
+            (fi.vk_format == VK_FORMAT_S8_UINT) && is_tex_fetch && insn_dim == 1u && levels == 1u;
+        if (fi.is_compressed || (fi.is_stencil && !supported_stencil) || (fi.is_depth && !supported_depth) ||
             fi.bytes_per_block == 0u) {
             return trej("fmt", mali_code, tex_srgb);
         }
@@ -3779,18 +3790,24 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             view_type = insn_array ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
         }
 
+        if (is_msaa_2d_fetch && plane_type == 6u && slice_stride == 0u) {
+            return trej("geom", (tex_dim<<16)|(levels<<8)|sc, (tw<<16)|th);
+        }
         *td = vulkend_texture_desc_t{};
         td->slot = idx & 31u;
-        td->view_type = view_type;
+        td->view_type = is_msaa_2d_fetch ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : view_type;
         td->mali_format = mali_code;
         td->srgb = tex_srgb;
         td->width = tw;
         td->height = (insn_dim == 0u) ? 1u : th;
         td->depth = (insn_dim == 2u) ? tdepth : 1u;
-        td->mip_levels = levels;
-        td->array_layers = (insn_dim == 3u || insn_array || arr > 1u) ? arr : 1u;
+        td->mip_levels = is_msaa_2d_fetch ? 1u : levels;
+        td->array_layers = is_msaa_2d_fetch ? (arr * sc)
+                                            : ((insn_dim == 3u || insn_array || arr > 1u) ? arr : 1u);
         td->guest_va = plane_ptr;
-        td->surfaces_va = surfaces_va;
+        td->surfaces_va = is_msaa_2d_fetch ? 0u : surfaces_va;
+        td->log2_samples = is_msaa_2d_fetch ? static_cast<uint8_t>(log2_sc) : 0u;
+        td->is_uint_tex = supported_stencil;
         td->row_stride = plane[4] & 0x07FFFFFFu;
         td->slice_stride = slice_stride;
         if (plane_type == 6u) {
@@ -4610,7 +4627,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                     return reject("tex_stage", fail_tbl, fail_idx);
                 }
             } else {
-                for (const auto &td : staged_tds) out->tex_descs[i].push_back(td);
+                for (const auto &td : staged_tds) {
+                    if (td.log2_samples > 0u) s_fs_tex_bailout.native_msaa_hits.fetch_add(1u, std::memory_order_relaxed);
+                    if (td.is_uint_tex) s_fs_tex_bailout.native_stencil_hits.fetch_add(1u, std::memory_order_relaxed);
+                    out->tex_descs[i].push_back(td);
+                }
                 for (const auto &sd : staged_sds) out->samp_descs[i].push_back(sd);
             }
         }
@@ -5140,6 +5161,16 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         p.render_area = base_render_area;
         p.frag_use_bda_tex = frag_use_bda_tex;
         p.vs_use_bda_tex = vs_use_bda_tex;
+        for (const auto &td : out->tex_descs[i]) {
+            const uint32_t ts = td.slot & 31u;
+            if (td.log2_samples > 0u) {
+                p.fs_tex_msaa_mask |= (1u << ts);
+                p.fs_tex_msaa_log2[ts] = td.log2_samples;
+            }
+            if (td.is_uint_tex) {
+                p.fs_tex_uint_mask |= (1u << ts);
+            }
+        }
         uint32_t sx0 = std::max(std::min(d.scissor_min_x, width - 1u), min_x);
         uint32_t sy0 = std::max(std::min(d.scissor_min_y, height - 1u), min_y);
         uint32_t sx1 = std::min(std::min(d.scissor_max_x, width - 1u), max_x);

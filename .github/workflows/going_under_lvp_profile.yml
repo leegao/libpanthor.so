@@ -320,13 +320,14 @@ jobs:
             rm -f "$OVR_FILE"
           fi
 
+          SAMPLE_SLUG="$(basename "${SAMPLE_FILE:-going_under}" | sed -E 's/\.tar\.xz$//; s/\.gfxr$//; s/[^A-Za-z0-9._-]+/_/g')"
           REPLAY_BIN="$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay"
           REPLAY_ARGS=(
             -m rebind --sync --remove-unsupported --swapchain offscreen
             --screenshots "$SCREENSHOT_FRAMES"
             --screenshot-dir "$PWD/prof_out/screenshots"
             --screenshot-format png
-            --screenshot-prefix going_under_prof
+            --screenshot-prefix "${SAMPLE_SLUG:-going_under}_prof"
             "$PWD/traces/sample.gfxr"
           )
 

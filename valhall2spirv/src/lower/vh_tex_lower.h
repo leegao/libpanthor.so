@@ -38,7 +38,7 @@ struct VhTexScanResult {
 };
 
 /** Scans `cfg` to determine Set 2 / Set 3 texture & storage-image descriptors needed. */
-VhTexScanResult vh_scan_tex_usage(const VhCfg &cfg) noexcept;
+VhTexScanResult vh_scan_tex_usage(const VhCfg &cfg, uint32_t tex_msaa_mask = 0u) noexcept;
 
 /** Returns true if `insn` is a Milestone 5 texture or storage-image op supported by VhTexLower. */
 bool vh_is_supported_tex(const VhInsn &insn) noexcept;
@@ -66,7 +66,10 @@ public:
                const vulkend_descriptor_layout_t &layout,
                const VhTexScanResult &scan,
                bool is_fragment_stage,
-               bool debug_symbols);
+               bool debug_symbols,
+               uint32_t tex_msaa_mask = 0u,
+               const std::array<uint8_t, 32> &tex_msaa_log2 = {},
+               uint32_t tex_uint_mask = 0u);
 
     /** Declares Set 2 sampled-image/sampler arrays and Set 3 storage images. */
     void declare_descriptors(std::vector<SpvId> &out_interface);
@@ -87,6 +90,7 @@ private:
     bool lower_lea_tex(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm);
 
     SpvId load_sampled_image(VhTexDimKey key, SpvId tex_idx_u32);
+    SpvId load_sampled_uint_image(VhTexDimKey key, SpvId tex_idx_u32);
     SpvId load_sampler(SpvId samp_idx_u32);
     SpvId build_float_coords(VhTexDimKey key, const std::array<SpvId, 4> &c_f32);
     SpvId build_int_coords(VhTexDimKey key, const std::array<SpvId, 4> &c_i32);
@@ -98,11 +102,17 @@ private:
     VhTexScanResult scan_;
     bool is_fragment_stage_ = false;
     bool debug_symbols_ = false;
+    uint32_t tex_msaa_mask_ = 0u;
+    std::array<uint8_t, 32> tex_msaa_log2_{};
+    uint32_t tex_uint_mask_ = 0u;
     VaryingFetchFn varying_fetch_;
 
     std::array<SpvTypeId, static_cast<size_t>(VhTexDimKey::Count)> img_types_;
     std::array<SpvTypeId, static_cast<size_t>(VhTexDimKey::Count)> ptr_img_types_;
     std::array<SpvId, static_cast<size_t>(VhTexDimKey::Count)> tex_arr_vars_;
+    std::array<SpvTypeId, static_cast<size_t>(VhTexDimKey::Count)> uint_img_types_;
+    std::array<SpvTypeId, static_cast<size_t>(VhTexDimKey::Count)> ptr_uint_img_types_;
+    std::array<SpvId, static_cast<size_t>(VhTexDimKey::Count)> tex_uint_arr_vars_;
 
     SpvTypeId t_sampler_{0u};
     SpvTypeId t_ptr_sampler_{0u};

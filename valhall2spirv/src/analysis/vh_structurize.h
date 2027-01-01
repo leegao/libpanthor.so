@@ -49,6 +49,9 @@ struct VhCfgTranslateOptions {
     std::array<uint16_t, 8> frag_rt_swizzle = {
         0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u};
     bool frag_use_bda_tex = false;
+    uint32_t tex_msaa_mask = 0u;
+    std::array<uint8_t, 32> tex_msaa_log2{};
+    uint32_t tex_uint_mask = 0u;
     bool vs_use_bda_attr = false;
     bool enable_gpu_desc_walk = false;
     bool enable_bda_tlb = false;

@@ -118,6 +118,9 @@ typedef struct vulkend_shader_request {
     /* 12-bit Mali writeback swizzle per RT (4x3-bit lanes: 0..3=R..A, 4=0, 5=1); 0 or 0x688 = identity. */
     uint16_t frag_rt_swizzle[8];
     bool frag_use_bda_tex;
+    uint32_t tex_msaa_mask;            /* Bitmask of Set 2 texture slots staged as layered MSAA 2D arrays */
+    uint8_t tex_msaa_log2[32];         /* Per-slot log2(samples) (1..4) when bit set in tex_msaa_mask */
+    uint32_t tex_uint_mask;            /* Bitmask of Set 2 texture slots requiring OpTypeImage %uint */
     bool vs_use_bda_attr;
     bool enable_gpu_desc_walk;      /* Phase 2 (v128): persistent GPU PT + GPU-side SRDT SSBO walk */
     bool enable_bda_tlb;            /* P3.4 (v149): 2-slot per-invocation BDA software TLB */

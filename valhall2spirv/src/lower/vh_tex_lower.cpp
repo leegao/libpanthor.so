@@ -69,7 +69,7 @@ uint32_t var_tex_off_to_loc(uint32_t raw_off, bool is_var_buf) noexcept {
 
 }  // namespace
 
-VhTexScanResult vh_scan_tex_usage(const VhCfg &cfg) noexcept {
+VhTexScanResult vh_scan_tex_usage(const VhCfg &cfg, uint32_t tex_msaa_mask) noexcept {
     VhTexScanResult res{};
     for (const auto &insn : cfg.insns) {
         if (insn.opcode >= kVhTotalSpecs) continue;
@@ -79,6 +79,9 @@ VhTexScanResult vh_scan_tex_usage(const VhCfg &cfg) noexcept {
         res.uses_tex = true;
             const VhTexDimKey dk = decode_tex_dim_key(insn, rule.op);
             res.dim_mask |= (1u << static_cast<uint32_t>(dk));
+            if (tex_msaa_mask != 0u && rule.op == VH_LOP_TEX_FETCH && dk == VhTexDimKey::Dim2D) {
+                res.dim_mask |= (1u << static_cast<uint32_t>(VhTexDimKey::Dim2DArray));
+            }
             if (rule.op != VH_LOP_TEX_FETCH) {
                 res.uses_sampler = true;
             }
@@ -130,12 +133,18 @@ VhTexLower::VhTexLower(SpvModule &mod,
                        const vulkend_descriptor_layout_t &layout,
                        const VhTexScanResult &scan,
                        bool is_fragment_stage,
-                       bool debug_symbols)
+                       bool debug_symbols,
+                       uint32_t tex_msaa_mask,
+                       const std::array<uint8_t, 32> &tex_msaa_log2,
+                       uint32_t tex_uint_mask)
     : mod_(mod),
       layout_(layout),
       scan_(scan),
       is_fragment_stage_(is_fragment_stage),
-      debug_symbols_(debug_symbols) {}
+      debug_symbols_(debug_symbols),
+      tex_msaa_mask_(tex_msaa_mask),
+      tex_msaa_log2_(tex_msaa_log2),
+      tex_uint_mask_(tex_uint_mask) {}
 
 void VhTexLower::declare_descriptors(std::vector<SpvId> &out_interface) {
     const SpvTypeId t_f32 = mod_.type_float(32u);
@@ -163,6 +172,22 @@ void VhTexLower::declare_descriptors(std::vector<SpvId> &out_interface) {
                 mod_.debug_name(tex_arr_vars_[k], nm);
             }
             out_interface.push_back(tex_arr_vars_[k]);
+            if (tex_uint_mask_ != 0u) {
+                const SpvTypeId t_u32 = mod_.type_int(32u, false);
+                uint_img_types_[k] = mod_.type_image(t_u32, dim, 0u, arrayed, 0u, 1u, spv::ImageFormat::Unknown);
+                ptr_uint_img_types_[k] = mod_.type_pointer(spv::StorageClass::UniformConstant, uint_img_types_[k]);
+                const SpvTypeId t_uarr = mod_.type_array(uint_img_types_[k], c_tex_n);
+                const SpvTypeId t_ptr_uarr = mod_.type_pointer(spv::StorageClass::UniformConstant, t_uarr);
+                tex_uint_arr_vars_[k] = mod_.emit_global_variable(t_ptr_uarr, spv::StorageClass::UniformConstant);
+                mod_.decorate_u32(tex_uint_arr_vars_[k], spv::Decoration::DescriptorSet, layout_.tex_set);
+                mod_.decorate_u32(tex_uint_arr_vars_[k], spv::Decoration::Binding, 0u);
+                if (debug_symbols_) {
+                    char nm[40];
+                    std::snprintf(nm, sizeof(nm), "tex_s2_b0_uint_dim%u", k);
+                    mod_.debug_name(tex_uint_arr_vars_[k], nm);
+                }
+                out_interface.push_back(tex_uint_arr_vars_[k]);
+            }
         }
     }
 
@@ -204,6 +229,16 @@ SpvId VhTexLower::load_sampled_image(VhTexDimKey key, SpvId tex_idx_u32) {
     const SpvId ptr = mod_.emit_access_chain(ptr_img_types_[k], tex_arr_vars_[k], idx_arr);
     used_tex_mask_ |= 1u;
     return mod_.emit_load(img_types_[k], ptr);
+}
+
+SpvId VhTexLower::load_sampled_uint_image(VhTexDimKey key, SpvId tex_idx_u32) {
+    const uint32_t k = static_cast<uint32_t>(key);
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvId clamped = mod_.emit_bitwise_and(t_u32, tex_idx_u32, mod_.const_u32(kMaxTextures - 1u));
+    const SpvId idx_arr[1] = {clamped};
+    const SpvId ptr = mod_.emit_access_chain(ptr_uint_img_types_[k], tex_uint_arr_vars_[k], idx_arr);
+    used_tex_mask_ |= 1u;
+    return mod_.emit_load(uint_img_types_[k], ptr);
 }
 
 SpvId VhTexLower::load_sampler(SpvId samp_idx_u32) {
@@ -400,7 +435,7 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
             // Compact Valhall TEX_SINGLE/GATHER src0[63:32] (even-aligned 64-bit pair) packs inline
             // 4-bit signed (dx, dy, dz) in [3:0], [7:4], [11:8] with upper bits [31:12] == 0.
             // TEX_FETCH uses compact src0[47:40] for MSAA sample index rather than inline offsets.
-            if (!is_var_tex && lop != VH_LOP_TEX_FETCH && has_even_hi_pair) {
+            if (!is_var_tex && has_even_hi_pair) {
                 const SpvId cand_hi = ctx.decode_src32(hi_src, insn.fau_page);
                 if (cand_hi.raw() != mod_.const_u32(0u).raw()) {
                     inline_off_word = cand_hi;
@@ -408,8 +443,6 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
             }
         }
     }
-
-    const SpvId img = load_sampled_image(dk, tex_idx);
 
     const uint32_t raw_dim = static_cast<uint32_t>((insn.raw >> 28) & 3u);
     const bool array_en = ((insn.raw >> 10) & 1u) != 0u;
@@ -430,25 +463,115 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
                                                : mod_.const_u32(0u);
             ci[i] = mod_.emit_bitcast(t_i32, ru);
         }
+        SpvId sample_i32 = mod_.const_i32(0);
         uint32_t sr_cur = static_cast<uint32_t>(sr_in) + ncoords + (array_en ? 1u : 0u);
         if (texel_off_en && sr_cur < 64u) {
             const SpvId off_w = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
             ci[0] = mod_.emit_i_add(t_i32, ci[0], extract_s4(off_w, 0u));
             if (ncoords >= 2u) ci[1] = mod_.emit_i_add(t_i32, ci[1], extract_s4(off_w, 8u));
             if (ncoords >= 3u) ci[2] = mod_.emit_i_add(t_i32, ci[2], extract_s4(off_w, 16u));
+            sample_i32 = mod_.emit_bitcast(
+                t_i32,
+                mod_.emit_bitwise_and(t_u32, mod_.emit_shift_right_logical(t_u32, off_w, mod_.const_u32(16u)),
+                                      mod_.const_u32(0xFFu)));
             ++sr_cur;
+        } else if (inline_off_word.valid()) {
+            // Valhall compact TEX_FETCH packs MSAA sample index in src0[47:40] (hi_word[15:8]).
+            sample_i32 = mod_.emit_bitcast(
+                t_i32,
+                mod_.emit_bitwise_and(t_u32,
+                                      mod_.emit_shift_right_logical(t_u32, inline_off_word, mod_.const_u32(8u)),
+                                      mod_.const_u32(0xFFu)));
         }
         SpvId lod_i32 = mod_.const_i32(0);
         if (lod_mode == 4u && sr_cur < 64u) {
             lod_i32 = mod_.emit_bitcast(t_i32, ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur)));
         }
-        const SpvId coord = build_int_coords(dk, ci);
-        const uint32_t lod_w[1] = {lod_i32.raw()};
-        const SpvId texel = mod_.emit_image_fetch(t_v4f32, img, coord,
-                                                  spv::ImageOperandsMask::Lod, lod_w);
+        const SpvTypeId t_v4u32 = mod_.type_vector(t_u32, 4u);
+        const SpvTypeId t_bool = mod_.type_bool();
+        const SpvId slot_u32 = mod_.emit_bitwise_and(t_u32, tex_idx, mod_.const_u32(kMaxTextures - 1u));
+
+        auto emit_typed_fetch = [&](VhTexDimKey fdk, const std::array<SpvId, 4> &fci, SpvId flod,
+                                    SpvLabelId cur_blk) -> std::pair<SpvId, SpvLabelId> {
+            const SpvId fcoord = build_int_coords(fdk, fci);
+            const uint32_t flod_w[1] = {flod.raw()};
+            if (tex_uint_mask_ == 0u) {
+                const SpvId fimg = load_sampled_image(fdk, tex_idx);
+                return {mod_.emit_image_fetch(t_v4f32, fimg, fcoord, spv::ImageOperandsMask::Lod, flod_w),
+                        cur_blk};
+            }
+            const SpvId ubit = mod_.emit_bitwise_and(
+                t_u32, mod_.emit_shift_right_logical(t_u32, mod_.const_u32(tex_uint_mask_), slot_u32),
+                mod_.const_u32(1u));
+            const SpvId is_u = mod_.emit_i_not_equal(t_bool, ubit, mod_.const_u32(0u));
+            const SpvLabelId l_u = mod_.alloc_label_id();
+            const SpvLabelId l_f = mod_.alloc_label_id();
+            const SpvLabelId l_m = mod_.alloc_label_id();
+            mod_.emit_selection_merge(l_m.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(is_u, l_u.as_id(), l_f.as_id());
+            mod_.emit_label_id(l_u);
+            const SpvId uimg = load_sampled_uint_image(fdk, tex_idx);
+            const SpvId ures = mod_.emit_image_fetch(t_v4u32, uimg, fcoord, spv::ImageOperandsMask::Lod, flod_w);
+            const SpvId u_as_f = mod_.emit_bitcast(t_v4f32, ures);
+            mod_.emit_branch(l_m.as_id());
+            mod_.emit_label_id(l_f);
+            const SpvId fimg = load_sampled_image(fdk, tex_idx);
+            const SpvId fres = mod_.emit_image_fetch(t_v4f32, fimg, fcoord, spv::ImageOperandsMask::Lod, flod_w);
+            mod_.emit_branch(l_m.as_id());
+            mod_.emit_label_id(l_m);
+            const std::array<SpvPairIdId, 2> phi_in = {{{u_as_f, l_u.as_id()}, {fres, l_f.as_id()}}};
+            return {mod_.emit_phi(t_v4f32, phi_in), l_m};
+        };
+
+        SpvId texel{0u};
+        if (tex_msaa_mask_ != 0u && (dk == VhTexDimKey::Dim2D || dk == VhTexDimKey::Dim2DArray)) {
+            const SpvId mbit = mod_.emit_bitwise_and(
+                t_u32, mod_.emit_shift_right_logical(t_u32, mod_.const_u32(tex_msaa_mask_), slot_u32),
+                mod_.const_u32(1u));
+            const SpvId is_ms = mod_.emit_i_not_equal(t_bool, mbit, mod_.const_u32(0u));
+            SpvId log2_i32 = mod_.const_i32(0);
+            uint8_t uniform_log2 = 0u;
+            bool all_same_log2 = true;
+            for (uint32_t s = 0u; s < 32u; ++s) {
+                if (((tex_msaa_mask_ >> s) & 1u) == 0u) continue;
+                if (uniform_log2 == 0u) uniform_log2 = tex_msaa_log2_[s];
+                else if (tex_msaa_log2_[s] != uniform_log2) all_same_log2 = false;
+            }
+            if (all_same_log2) {
+                log2_i32 = mod_.const_i32(static_cast<int32_t>(uniform_log2));
+            } else {
+                for (uint32_t s = 0u; s < 32u; ++s) {
+                    if (((tex_msaa_mask_ >> s) & 1u) == 0u) continue;
+                    const SpvId eq_s = mod_.emit_i_equal(t_bool, slot_u32, mod_.const_u32(s));
+                    log2_i32 = mod_.emit_select(t_i32, eq_s, mod_.const_i32(static_cast<int32_t>(tex_msaa_log2_[s])), log2_i32);
+                }
+            }
+            std::array<SpvId, 4> ms_ci = ci;
+            ms_ci[2] = array_en
+                           ? mod_.emit_i_add(t_i32, mod_.emit_shift_left_logical(t_i32, ci[2], log2_i32), sample_i32)
+                           : sample_i32;
+            const SpvLabelId l_ms = mod_.alloc_label_id();
+            const SpvLabelId l_1x = mod_.alloc_label_id();
+            const SpvLabelId l_mm = mod_.alloc_label_id();
+            mod_.emit_selection_merge(l_mm.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(is_ms, l_ms.as_id(), l_1x.as_id());
+            mod_.emit_label_id(l_ms);
+            const auto ms_pair = emit_typed_fetch(VhTexDimKey::Dim2DArray, ms_ci, mod_.const_i32(0), l_ms);
+            mod_.emit_branch(l_mm.as_id());
+            mod_.emit_label_id(l_1x);
+            const auto s1_pair = emit_typed_fetch(dk, ci, lod_i32, l_1x);
+            mod_.emit_branch(l_mm.as_id());
+            mod_.emit_label_id(l_mm);
+            const std::array<SpvPairIdId, 2> mphi = {{{ms_pair.first, ms_pair.second.as_id()}, {s1_pair.first, s1_pair.second.as_id()}}};
+            texel = mod_.emit_phi(t_v4f32, mphi);
+        } else {
+            texel = emit_typed_fetch(dk, ci, lod_i32, SpvLabelId{0u}).first;
+        }
         write_tex_result(ctx, sr_out, texel, write_mask, reg_w32);
         return !mod_.oom();
     }
+
+    const SpvId img = load_sampled_image(dk, tex_idx);
 
     // Gather float coordinates from either fused varying Input (VAR_TEX*) or staging regs sr_in..sr_in+3.
     std::array<SpvId, 4> cf;

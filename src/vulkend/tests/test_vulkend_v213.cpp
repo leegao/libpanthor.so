@@ -544,10 +544,140 @@ static void test_ws3_tiled_multimip_plane_span_and_bogen() {
                 mmu.bo_gen_queries, mmu.bo_gen_oob_queries);
 }
 
+static void test_v218_native_msaa_and_s8_uint_tex_staging() {
+    constexpr uint32_t W = 16, H = 16;
+    constexpr uint64_t kVbFullVa = 0x43000000ULL;
+    constexpr uint64_t kColRedVa = 0x43010000ULL;
+    constexpr uint64_t kRtVa     = 0x43100000ULL;
+    constexpr uint64_t kMsaaTexVa = 0x43200000ULL;
+    constexpr uint64_t kS8TexVa   = 0x43300000ULL;
+
+    MockMmu mmu;
+    const uint32_t rw = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE;
+    mmu.map(kVbFullVa, 4096, VULKEND_ACCESS_READ);
+    mmu.map(kColRedVa, 4096, VULKEND_ACCESS_READ);
+    mmu.map(kRtVa, W * H * 4u + 4096u, rw);
+    /* 4x MSAA 2D_ARRAY texture: 4 slices * 16 * 16 * 4 B = 4096 B */
+    mmu.map(kMsaaTexVa, W * H * 4u * 4u, VULKEND_ACCESS_READ);
+    /* S8_UINT stencil texture: 16 * 16 * 1 B = 256 B (1 page) */
+    mmu.map(kS8TexVa, 4096u, VULKEND_ACCESS_READ);
+
+    const float full_quad[12] = {
+        -1.0f, -1.0f,  1.0f, -1.0f,  1.0f,  1.0f,
+        -1.0f, -1.0f,  1.0f,  1.0f, -1.0f,  1.0f,
+    };
+    const float red[4] = {1.0f, 0.25f, 0.5f, 1.0f};
+    mmu.write(kVbFullVa, full_quad, sizeof(full_quad));
+    mmu.write(kColRedVa, red, sizeof(red));
+
+    std::vector<uint8_t> msaa_px(W * H * 4u * 4u, 0x7Fu);
+    std::vector<uint8_t> s8_px(W * H, 0xA5u);
+    mmu.write(kMsaaTexVa, msaa_px.data(), msaa_px.size());
+    mmu.write(kS8TexVa, s8_px.data(), s8_px.size());
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 11;
+    cfg.gpu_id = 0xB8A20000u;
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.enable_async_batching = true;
+    cfg.mem_ops.lookup_page = mock_lookup;
+    cfg.mem_ctx = &mmu;
+
+    vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+
+    const uint64_t kVsHash = 0x2180000000000001ULL;
+    const uint64_t kFsHash = 0x2180000000000002ULL;
+    CHECK(vulkend_register_spirv_override(dev, kVsHash, kVertInstSpv,
+                                          sizeof(kVertInstSpv) / sizeof(uint32_t)) == 0);
+    CHECK(vulkend_register_spirv_override(dev, kFsHash, kFragPassSpv,
+                                          sizeof(kFragPassSpv) / sizeof(uint32_t)) == 0);
+
+    vulkend_vertex_attr_t attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    attrs[1] = {1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+
+    vulkend_vertex_binding_t vbs[2]{};
+    vbs[0] = {0, kVbFullVa, static_cast<uint32_t>(sizeof(full_quad)), 8, VK_VERTEX_INPUT_RATE_VERTEX, 0, false, nullptr};
+    vbs[1] = {1, kColRedVa, 16, 16, VK_VERTEX_INPUT_RATE_INSTANCE, 1, false, nullptr};
+
+    vulkend_texture_desc_t texs[2]{};
+    /* Slot 0: 4x MSAA layered 2D texture staged as VK_IMAGE_VIEW_TYPE_2D_ARRAY */
+    texs[0].guest_va = kMsaaTexVa;
+    texs[0].width = W;
+    texs[0].height = H;
+    texs[0].depth = 1u;
+    texs[0].array_layers = 4u;
+    texs[0].mip_levels = 1u;
+    texs[0].mali_format = 187u;
+    texs[0].block_format = VULKEND_BLOCK_LINEAR;
+    texs[0].view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    texs[0].row_stride = W * 4u;
+    texs[0].slice_stride = W * H * 4u;
+    texs[0].log2_samples = 2u;
+    texs[0].is_uint_tex = false;
+
+    /* Slot 1: S8_UINT stencil texture staged via R8_UINT color view */
+    texs[1].guest_va = kS8TexVa;
+    texs[1].width = W;
+    texs[1].height = H;
+    texs[1].depth = 1u;
+    texs[1].array_layers = 1u;
+    texs[1].mip_levels = 1u;
+    texs[1].mali_format = 0x5du;
+    texs[1].block_format = VULKEND_BLOCK_LINEAR;
+    texs[1].view_type = VK_IMAGE_VIEW_TYPE_2D;
+    texs[1].row_stride = W;
+    texs[1].slice_stride = W * H;
+    texs[1].log2_samples = 0u;
+    texs[1].is_uint_tex = true;
+
+    vulkend_graphics_pass_t p{};
+    p.as_nr = 0;
+    p.width = W;
+    p.height = H;
+    p.vs_code_hash = kVsHash;
+    p.fs_code_hash = kFsHash;
+    p.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    p.cull_mode = VK_CULL_MODE_NONE;
+    p.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    p.sample_count = 1;
+    p.sample_mask = 0xFu;
+    p.vertex_count = 6;
+    p.instance_count = 1;
+    p.vertex_bindings = vbs;
+    p.vertex_binding_count = 2;
+    p.vertex_attrs = attrs;
+    p.vertex_attr_count = 2;
+    p.rt_count = 1;
+    p.rts[0].guest_va = kRtVa;
+    p.rts[0].mali_format = 187u;
+    p.rts[0].row_stride = W * 4u;
+    p.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    p.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    p.rts[0].write_mask = 0xFu;
+    p.textures = texs;
+    p.texture_count = 2;
+    p.fs_tex_msaa_mask = 1u << 0u;
+    p.fs_tex_msaa_log2[0] = 2u;
+    p.fs_tex_uint_mask = 1u << 1u;
+
+    CHECK(vulkend_exec_graphics(dev, &p) == 0);
+    CHECK(vulkend_flush_pending(dev) == 0);
+
+    std::vector<uint8_t> fb(W * H * 4u, 0);
+    mmu.read(kRtVa, fb.data(), fb.size());
+    const uint8_t *px = &fb[(8 * W + 8) * 4];
+    CHECK(near_u8(px[0], 255, 4) && near_u8(px[1], 64, 4) && near_u8(px[2], 128, 4));
+    vulkend_device_destroy(dev);
+    std::printf("  [PASS] test_v218_native_msaa_and_s8_uint_tex_staging (px=(%u,%u,%u))\n", px[0], px[1], px[2]);
+}
+
 int main() {
     test_ws4_batched_coalesced_msaa();
     test_ws4_1x_to_msaa_gpu_replication();
     test_ws3_tiled_multimip_plane_span_and_bogen();
+    test_v218_native_msaa_and_s8_uint_tex_staging();
     std::printf("test_vulkend_v213: ALL CHECKS PASSED\n");
     return 0;
 }

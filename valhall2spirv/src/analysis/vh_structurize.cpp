@@ -2036,9 +2036,9 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         direct_plan = vh_run_direct_desc_precheck(primary_cfg, sec_cfg_ptr, opts.stage,
                                                   max_ssbos, sec_fau_off);
     }
-    VhTexScanResult tex_scan = vh_scan_tex_usage(primary_cfg);
+    VhTexScanResult tex_scan = vh_scan_tex_usage(primary_cfg, opts.tex_msaa_mask);
     if (has_secondary) {
-        merge_tex_scan(tex_scan, vh_scan_tex_usage(secondary_cfg));
+        merge_tex_scan(tex_scan, vh_scan_tex_usage(secondary_cfg, opts.tex_msaa_mask));
     }
     const bool eff_frag_use_bda_tex = opts.frag_use_bda_tex && tex_scan.has_tex_ops;
     const bool eff_vs_use_bda_attr = opts.vs_use_bda_attr && (opts.stage == VhShaderStage::Vertex);
@@ -2209,7 +2209,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         const bool is_frag = (opts.stage == VhShaderStage::Fragment ||
                               opts.stage == VhShaderStage::Blend);
         tex_lower = std::make_unique<VhTexLower>(
-            mod, opts.descriptor_layout, tex_scan, is_frag, opts.debug_symbols);
+            mod, opts.descriptor_layout, tex_scan, is_frag, opts.debug_symbols,
+            opts.tex_msaa_mask, opts.tex_msaa_log2, opts.tex_uint_mask);
         tex_lower->declare_descriptors(iface);
     }
 
@@ -2527,6 +2528,9 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
         opts.frag_rt_swizzle[i] = s ? static_cast<uint16_t>(s & 0xFFFu) : 0x688u;
     }
     opts.frag_use_bda_tex = req->frag_use_bda_tex;
+    opts.tex_msaa_mask = req->tex_msaa_mask;
+    std::memcpy(opts.tex_msaa_log2.data(), req->tex_msaa_log2, sizeof(opts.tex_msaa_log2));
+    opts.tex_uint_mask = req->tex_uint_mask;
     opts.vs_use_bda_attr = req->vs_use_bda_attr;
     opts.enable_gpu_desc_walk = req->enable_gpu_desc_walk;
     opts.enable_bda_tlb = req->enable_bda_tlb;

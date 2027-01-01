@@ -123,6 +123,8 @@ typedef struct vulkend_texture_desc {
     VkComponentMapping swizzle;
     bool has_paired_sampler;           /* true when paired_sampler_slot holds the sampler slot paired with this texture */
     uint32_t paired_sampler_slot;      /* Sampler slot (0..VULKEND_MAX_GFX_SAMPLERS-1) paired with this texture */
+    uint8_t log2_samples;              /* 0 = 1x; 1..4 = 2x/4x/8x/16x MSAA layered 2D array (slices = arr * 2^log2) */
+    bool is_uint_tex;                  /* true for unsigned-integer / S8_UINT stencil textures sampled via OpTypeImage %uint */
 } vulkend_texture_desc_t;
 
 /** Sampler descriptor bound into Set 2, Binding 1 (sampler array). */
@@ -287,6 +289,9 @@ typedef struct vulkend_graphics_pass {
     /* Optional sub-rectangle render area (extent == {0,0} defaults to full {width, height}) */
     VkRect2D render_area;
     bool frag_use_bda_tex;             /* Route fragment TEX_SINGLE/TEX_FETCH through BDA tex_dir + samp_dir */
+    uint32_t fs_tex_msaa_mask;         /* Bitmask of fragment texture slots (0..31) staged as layered MSAA 2D arrays */
+    uint8_t fs_tex_msaa_log2[VULKEND_MAX_GFX_TEXTURES]; /* Per-slot log2(samples) (1..4) when bit set in fs_tex_msaa_mask */
+    uint32_t fs_tex_uint_mask;         /* Bitmask of fragment texture slots (0..31) requiring OpTypeImage %uint */
     bool vs_use_bda_attr;
     bool vs_use_bda_tex;              /* Route vertex LD_ATTR/LEA_ATTR through BDA tex_dir attribute entries */
     uint64_t vs_code_va;               /* Guest VA of position VS binary (for ADR PC-relative constant tables) */
