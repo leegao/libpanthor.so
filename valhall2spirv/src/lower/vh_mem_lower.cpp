@@ -5291,6 +5291,8 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
     const uint32_t lod_mode = is_var_tex ? 1u : static_cast<uint32_t>((insn.raw >> 13) & 7u);
     const uint32_t ncoords = (dim == 0u) ? 1u : ((dim == 1u) ? 2u : 3u);
     const bool texel_off = !is_var_tex && (((insn.raw >> 11) & 1u) != 0u);
+    const uint8_t s0 = (insn.num_srcs >= 1u) ? insn.src[0] : 0xFFu;
+    const bool s0_even_pair = ((s0 & 1u) == 0u) && (s0 < 63u || (s0 >= 0x80u && s0 < 0xBFu));
     if (!is_tex_single && !is_gather) {
         SpvId sample_val = c0;
         uint32_t sr_cur = static_cast<uint32_t>(sr_in) + ncoords + (array_en ? 1u : 0u);
@@ -5353,11 +5355,14 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
             const SpvId ow = ctx.regs().read_gpr32(static_cast<uint8_t>(g_off_reg));
             i0_s = mod_.emit_i_add(t_s32, i0_s, extract_s4_g(ow, 0u));
             j0_s = mod_.emit_i_add(t_s32, j0_s, extract_s4_g(ow, 8u));
-        } else if (!texel_off && !wide && !is_dual) {
-            const SpvId h_hi = mod_.emit_u_convert(
+        } else if (!texel_off && !wide && !is_dual && s0_even_pair) {
+            const SpvId raw_hi = mod_.emit_u_convert(
                 t_u32_, mod_.emit_shift_right_logical(t_u64_, handle, mod_.const_u64(32ULL)));
-            i0_s = mod_.emit_i_add(t_s32, i0_s, extract_s4_g(h_hi, 0u));
-            j0_s = mod_.emit_i_add(t_s32, j0_s, extract_s4_g(h_hi, 4u));
+            const SpvId hi_zero = mod_.emit_i_equal(
+                t_bool_, mod_.emit_bitwise_and(t_u32_, raw_hi, mod_.const_u32(0xFFFFF000u)), c0);
+            const SpvId safe_hi = mod_.emit_select(t_u32_, hi_zero, raw_hi, c0);
+            i0_s = mod_.emit_i_add(t_s32, i0_s, extract_s4_g(safe_hi, 0u));
+            j0_s = mod_.emit_i_add(t_s32, j0_s, extract_s4_g(safe_hi, 4u));
         }
         const SpvId wx0 = emit_wrap_coord_s32(i0_s, gent.width, gsmp.wrap_s);
         const SpvId wx1 = emit_wrap_coord_s32(mod_.emit_i_add(t_s32, i0_s, mod_.const_i32(1)), gent.width, gsmp.wrap_s);
@@ -5383,19 +5388,23 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
         if (texel_off) {
             if (sr_cur < 64u) texel_off_word = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
             ++sr_cur;
-        } else if (!is_var_tex && !wide && !is_dual) {
-            // Compact src0[63:32] packs signed 4-bit (dx, dy, dz) in [3:0], [7:4], [11:8];
-            // repack to fn_tex_single_bda's 8-bit-spaced layout ([3:0], [11:8], [19:16]).
-            const SpvId h_hi = mod_.emit_u_convert(
+        } else if (!is_var_tex && !wide && !is_dual && s0_even_pair) {
+            // Compact src0[63:32] (even-aligned pair, bits[31:12] == 0) packs signed 4-bit
+            // (dx, dy, dz) in [3:0], [7:4], [11:8]; repack to fn_tex_single_bda's 8-bit-spaced
+            // layout ([3:0], [11:8], [19:16]).
+            const SpvId raw_hi = mod_.emit_u_convert(
                 t_u32_, mod_.emit_shift_right_logical(t_u64_, handle, mod_.const_u64(32ULL)));
-            const SpvId dx_n = mod_.emit_bitwise_and(t_u32_, h_hi, mod_.const_u32(0xFu));
+            const SpvId hi_zero = mod_.emit_i_equal(
+                t_bool_, mod_.emit_bitwise_and(t_u32_, raw_hi, mod_.const_u32(0xFFFFF000u)), c0);
+            const SpvId safe_hi = mod_.emit_select(t_u32_, hi_zero, raw_hi, c0);
+            const SpvId dx_n = mod_.emit_bitwise_and(t_u32_, safe_hi, mod_.const_u32(0xFu));
             const SpvId dy_n = mod_.emit_shift_left_logical(
                 t_u32_,
-                mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, h_hi, mod_.const_u32(4u)), mod_.const_u32(0xFu)),
+                mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, safe_hi, mod_.const_u32(4u)), mod_.const_u32(0xFu)),
                 mod_.const_u32(8u));
             const SpvId dz_n = mod_.emit_shift_left_logical(
                 t_u32_,
-                mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, h_hi, mod_.const_u32(8u)), mod_.const_u32(0xFu)),
+                mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, safe_hi, mod_.const_u32(8u)), mod_.const_u32(0xFu)),
                 mod_.const_u32(16u));
             texel_off_word = mod_.emit_bitwise_or(t_u32_, mod_.emit_bitwise_or(t_u32_, dx_n, dy_n), dz_n);
         }

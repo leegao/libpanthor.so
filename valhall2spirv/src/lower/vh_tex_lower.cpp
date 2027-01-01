@@ -365,6 +365,7 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
         const SpvId h_lo = ctx.decode_src32(insn.src[0], insn.fau_page);
         const uint8_t s0 = insn.src[0];
         const bool has_hi_pair = (s0 < 63u || (s0 >= 0x80u && s0 < 0xBFu));
+        const bool has_even_hi_pair = ((s0 & 1u) == 0u) && has_hi_pair;
         if (is_wide || is_dual) {
             SpvId h_hi = mod_.const_u32(0u);
             if (has_hi_pair) {
@@ -388,9 +389,14 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
                                             mod_.emit_shift_right_logical(t_u32, h_lo, mod_.const_u32(16u)),
                                             mod_.const_u32(0x7FFu));
             samp_idx = mod_.emit_bitwise_and(t_u32, h_lo, mod_.const_u32(0x7FFu));
-            // Compact Valhall TEX src0[63:32] packs inline 4-bit signed (dx, dy, dz) in [3:0], [7:4], [11:8].
-            if (!is_var_tex && has_hi_pair) {
-                inline_off_word = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+            // Compact Valhall TEX_SINGLE/GATHER src0[63:32] (even-aligned 64-bit pair) packs inline
+            // 4-bit signed (dx, dy, dz) in [3:0], [7:4], [11:8] with upper bits [31:12] == 0.
+            // TEX_FETCH uses compact src0[47:40] for MSAA sample index rather than inline offsets.
+            if (!is_var_tex && lop != VH_LOP_TEX_FETCH && has_even_hi_pair) {
+                const SpvId cand_hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+                if (cand_hi.raw() != mod_.const_u32(0u).raw()) {
+                    inline_off_word = cand_hi;
+                }
             }
         }
     }
@@ -423,10 +429,6 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
             if (ncoords >= 2u) ci[1] = mod_.emit_i_add(t_i32, ci[1], extract_s4(off_w, 8u));
             if (ncoords >= 3u) ci[2] = mod_.emit_i_add(t_i32, ci[2], extract_s4(off_w, 16u));
             ++sr_cur;
-        } else if (!texel_off_en && inline_off_word.valid()) {
-            ci[0] = mod_.emit_i_add(t_i32, ci[0], extract_s4(inline_off_word, 0u));
-            if (ncoords >= 2u) ci[1] = mod_.emit_i_add(t_i32, ci[1], extract_s4(inline_off_word, 4u));
-            if (ncoords >= 3u) ci[2] = mod_.emit_i_add(t_i32, ci[2], extract_s4(inline_off_word, 8u));
         }
         SpvId lod_i32 = mod_.const_i32(0);
         if (lod_mode == 4u && sr_cur < 64u) {
@@ -503,7 +505,17 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
     const bool use_inline_off = !texel_off_en && inline_off_word.valid();
     if ((use_reg_off || use_inline_off) &&
         dk != VhTexDimKey::DimCube && dk != VhTexDimKey::DimCubeArray) {
-        const SpvId off_w = use_reg_off ? ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur)) : inline_off_word;
+        SpvId off_w = use_reg_off ? ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur)) : inline_off_word;
+        if (!use_reg_off) {
+            // Guard against packed adjacent 32-bit FAU/GPR values (e.g. a second compact texture
+            // handle) in s0+1: valid inline offsets only populate bits [11:0].
+            const SpvTypeId t_bool = mod_.type_bool();
+            const SpvId hi_zero = mod_.emit_i_equal(
+                t_bool,
+                mod_.emit_bitwise_and(t_u32, inline_off_word, mod_.const_u32(0xFFFFF000u)),
+                mod_.const_u32(0u));
+            off_w = mod_.emit_select(t_u32, hi_zero, inline_off_word, mod_.const_u32(0u));
+        }
         const uint32_t axis_stride = use_reg_off ? 8u : 4u;
         if (use_reg_off) ++sr_cur;
         // Apply signed 4-bit (-8..7) texel offsets in normalized UV space via OpImageQuerySizeLod.

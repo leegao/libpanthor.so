@@ -1220,6 +1220,8 @@ bool exec_tex_op(NterpWarpState &warp,
     const bool wide = !is_dual && (((insn.raw >> 8) & 1u) != 0);
     const bool is_fetch = (eval_op == NTERP_EOP_TEX_FETCH);
     const bool is_gather = (eval_op == NTERP_EOP_TEX_GATHER);
+    const uint8_t s0 = (insn.num_srcs >= 1u) ? insn.src[0] : 0xFFu;
+    const bool s0_even_pair = ((s0 & 1u) == 0u) && (s0 < 63u || (s0 >= 0x80u && s0 < 0xBFu));
     const uint32_t gather_comp = static_cast<uint32_t>((insn.raw >> 14) & 3u);
 
     const uint32_t active_clamped = (nlanes >= 32u) ? active : (active & ((1u << nlanes) - 1u));
@@ -1277,10 +1279,12 @@ bool exec_tex_op(NterpWarpState &warp,
                     const uint32_t ow = warp.gpr[l][g_off_reg];
                     i0 += extract_s4_n(ow, 0u);
                     j0 += extract_s4_n(ow, 8u);
-                } else if (!g_texel_off && !wide) {
+                } else if (!g_texel_off && !wide && s0_even_pair) {
                     const uint32_t h_hi = static_cast<uint32_t>(handle >> 32);
-                    i0 += extract_s4_n(h_hi, 0u);
-                    j0 += extract_s4_n(h_hi, 4u);
+                    if ((h_hi & 0xFFFFF000u) == 0u) {
+                        i0 += extract_s4_n(h_hi, 0u);
+                        j0 += extract_s4_n(h_hi, 4u);
+                    }
                 }
                 uint32_t t00[4], t10[4], t11[4], t01[4];
                 sample_texel_rgba(dispatch, si, i0,     j0,     z, true, t00);
@@ -1406,11 +1410,13 @@ bool exec_tex_op(NterpWarpState &warp,
                         su += static_cast<float>(extract_s4_n(ow, 0u));
                         if (dim >= 1u) sv += static_cast<float>(extract_s4_n(ow, 8u));
                         if (dim == 2u) sw += static_cast<float>(extract_s4_n(ow, 16u));
-                    } else if (!s_texel_off && !wide) {
+                    } else if (!s_texel_off && !wide && s0_even_pair) {
                         const uint32_t h_hi = static_cast<uint32_t>(handle >> 32);
-                        su += static_cast<float>(extract_s4_n(h_hi, 0u));
-                        if (dim >= 1u) sv += static_cast<float>(extract_s4_n(h_hi, 4u));
-                        if (dim == 2u) sw += static_cast<float>(extract_s4_n(h_hi, 8u));
+                        if ((h_hi & 0xFFFFF000u) == 0u) {
+                            su += static_cast<float>(extract_s4_n(h_hi, 0u));
+                            if (dim >= 1u) sv += static_cast<float>(extract_s4_n(h_hi, 4u));
+                            if (dim == 2u) sw += static_cast<float>(extract_s4_n(h_hi, 8u));
+                        }
                     }
                 }
 
