@@ -22,6 +22,7 @@ constexpr uint16_t kOpTypeInt = 21u;
 constexpr uint16_t kOpTypeFloat = 22u;
 constexpr uint16_t kOpTypeVector = 23u;
 constexpr uint16_t kOpTypePointer = 32u;
+constexpr uint16_t kOpConstant = 43u;
 constexpr uint16_t kOpConstantComposite = 44u;
 constexpr uint16_t kOpConstantNull = 46u;
 constexpr uint16_t kOpSpecConstantTrue = 48u;
@@ -41,12 +42,18 @@ constexpr uint16_t kOpInBoundsAccessChain = 66u;
 constexpr uint16_t kOpPtrAccessChain = 67u;
 constexpr uint16_t kOpInBoundsPtrAccessChain = 70u;
 constexpr uint16_t kOpDecorate = 71u;
+constexpr uint16_t kOpMemberDecorate = 72u;
 constexpr uint16_t kOpCompositeConstruct = 80u;
 constexpr uint16_t kOpCopyObject = 83u;
 constexpr uint16_t kOpSelect = 169u;
+constexpr uint16_t kOpEmitVertex = 218u;
+constexpr uint16_t kOpEndPrimitive = 219u;
+constexpr uint16_t kOpEmitStreamVertex = 220u;
+constexpr uint16_t kOpEndStreamPrimitive = 221u;
 constexpr uint16_t kOpPhi = 245u;
 
 /* SPIR-V capabilities */
+constexpr uint32_t kCapGeometryStreams = 54u;
 constexpr uint32_t kCapStencilExportEXT = 5013u;
 constexpr uint32_t kCapShaderViewportIndexLayerEXT = 5254u;
 
@@ -58,6 +65,7 @@ constexpr uint32_t kExecModeStencilRefReplacingEXT = 5027u;
 constexpr uint32_t kDecorationBuiltIn = 11u;
 constexpr uint32_t kDecorationLocation = 30u;
 constexpr uint32_t kDecorationComponent = 31u;
+constexpr uint32_t kDecorationStream = 29u;
 constexpr uint32_t kBuiltInLayer = 9u;
 constexpr uint32_t kBuiltInViewportIndex = 10u;
 constexpr uint32_t kBuiltInFragStencilRefEXT = 5014u;
@@ -282,6 +290,133 @@ bool strip_unsupported_capabilities(const uint32_t *words,
         } else {
             emitted.insert(emitted.end(), words + pos, words + pos + wc);
         }
+        pos += wc;
+    }
+
+    out_words = std::move(emitted);
+    res.modified = true;
+    return true;
+}
+
+bool lower_geometry_streams_pass(const uint32_t *words,
+                                 size_t word_count,
+                                 const LegalizeOptions &opts,
+                                 std::vector<uint32_t> &out_words,
+                                 LegalizeResult &res) {
+    if (!opts.lower_geometry_streams) {
+        return false;
+    }
+    if (!words || word_count < 5u || words[0] != kSpirvMagic) {
+        return false;
+    }
+    const uint32_t bound = words[3];
+    if (bound == 0u || bound > kMaxSafeBound) {
+        return false;
+    }
+
+    /* Fast pre-scan: require OpCapability GeometryStreams (54). */
+    bool found_geom_streams_cap = false;
+    size_t pos = 5u;
+    while (pos < word_count) {
+        const uint32_t hdr = words[pos];
+        const uint32_t wc = hdr >> 16;
+        const uint16_t op = static_cast<uint16_t>(hdr & 0xFFFFu);
+        if (wc == 0u || pos + wc > word_count) break;
+        if (op == kOpFunction) break;
+        if (op == kOpCapability && wc >= 2u && words[pos + 1u] == kCapGeometryStreams) {
+            found_geom_streams_cap = true;
+            break;
+        }
+        pos += wc;
+    }
+    if (!found_geom_streams_cap) {
+        return false;
+    }
+
+    /* Collect integer constant values so stream operand IDs can be resolved. */
+    std::unordered_map<uint32_t, uint32_t> int_type_widths;
+    std::unordered_map<uint32_t, uint64_t> int_consts;
+    pos = 5u;
+    while (pos < word_count) {
+        const uint32_t hdr = words[pos];
+        const uint32_t wc = hdr >> 16;
+        const uint16_t op = static_cast<uint16_t>(hdr & 0xFFFFu);
+        if (wc == 0u || pos + wc > word_count) break;
+        if (op == kOpFunction) break;
+
+        if (op == kOpTypeInt && wc >= 4u) {
+            int_type_widths[words[pos + 1u]] = words[pos + 2u];
+        } else if (op == kOpConstant && wc >= 4u) {
+            const uint32_t type_id = words[pos + 1u];
+            const uint32_t res_id = words[pos + 2u];
+            auto tit = int_type_widths.find(type_id);
+            if (tit != int_type_widths.end()) {
+                uint64_t val = static_cast<uint64_t>(words[pos + 3u]);
+                if (tit->second == 64u && wc >= 5u) {
+                    val |= (static_cast<uint64_t>(words[pos + 4u]) << 32);
+                }
+                int_consts[res_id] = val;
+            }
+        } else if (op == kOpConstantNull && wc == 3u) {
+            const uint32_t type_id = words[pos + 1u];
+            const uint32_t res_id = words[pos + 2u];
+            if (int_type_widths.find(type_id) != int_type_widths.end()) {
+                int_consts[res_id] = 0u;
+            }
+        }
+        pos += wc;
+    }
+
+    std::vector<uint32_t> emitted;
+    emitted.reserve(word_count);
+    emitted.insert(emitted.end(), words, words + 5u);
+
+    pos = 5u;
+    while (pos < word_count) {
+        const uint32_t hdr = words[pos];
+        const uint32_t wc = hdr >> 16;
+        const uint16_t op = static_cast<uint16_t>(hdr & 0xFFFFu);
+        if (wc == 0u || pos + wc > word_count) {
+            emitted.insert(emitted.end(), words + pos, words + word_count);
+            break;
+        }
+
+        if (op == kOpCapability && wc >= 2u && words[pos + 1u] == kCapGeometryStreams) {
+            ++res.stripped_capabilities;
+            ++res.stripped_instructions;
+            pos += wc;
+            continue;
+        }
+        if (op == kOpDecorate && wc >= 4u &&
+            words[pos + 2u] == kDecorationStream && words[pos + 3u] == 0u) {
+            ++res.stripped_instructions;
+            pos += wc;
+            continue;
+        }
+        if (op == kOpMemberDecorate && wc >= 5u &&
+            words[pos + 3u] == kDecorationStream && words[pos + 4u] == 0u) {
+            ++res.stripped_instructions;
+            pos += wc;
+            continue;
+        }
+        if ((op == kOpEmitStreamVertex || op == kOpEndStreamPrimitive) && wc == 2u) {
+            const uint32_t stream_id = words[pos + 1u];
+            auto cit = int_consts.find(stream_id);
+            if (cit != int_consts.end()) {
+                if (cit->second == 0u) {
+                    const uint16_t new_op =
+                        (op == kOpEmitStreamVertex) ? kOpEmitVertex : kOpEndPrimitive;
+                    emitted.push_back(make_op_word(new_op, 1u));
+                    ++res.lowered_stream_ops;
+                } else {
+                    ++res.stripped_instructions;
+                }
+                pos += wc;
+                continue;
+            }
+        }
+
+        emitted.insert(emitted.end(), words + pos, words + pos + wc);
         pos += wc;
     }
 
@@ -550,11 +685,18 @@ LegalizeResult legalize_spirv_module(const uint32_t *words,
     LegalizeResult res = legalize_spec_const_composites(words, word_count, out_words);
 
     const uint32_t *src_words = res.modified ? out_words.data() : words;
-    const size_t src_count = res.modified ? out_words.size() : word_count;
+    size_t src_count = res.modified ? out_words.size() : word_count;
 
     std::vector<uint32_t> cap_out;
     if (strip_unsupported_capabilities(src_words, src_count, opts, cap_out, res)) {
         out_words = std::move(cap_out);
+        src_words = out_words.data();
+        src_count = out_words.size();
+    }
+
+    std::vector<uint32_t> gs_out;
+    if (lower_geometry_streams_pass(src_words, src_count, opts, gs_out, res)) {
+        out_words = std::move(gs_out);
     }
     return res;
 }

@@ -992,7 +992,10 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                         uint64_t elem_va = 0;
                         uint32_t cvt_desc = 0;
                         uint32_t bpp = 4u;
-                        if (!resolve_attr_addr(dispatch, srt_cache, tbl, idx, vert_idx, inst_idx, &elem_va, &cvt_desc, &bpp)) {
+                        bool is_synth = false;
+                        uint32_t synth_val = 0u;
+                        if (!resolve_attr_addr(dispatch, srt_cache, tbl, idx, vert_idx, inst_idx,
+                                               &elem_va, &cvt_desc, &bpp, &is_synth, &synth_val)) {
                             if (out_fault_va) *out_fault_va = dispatch->srt_va;
                             if (out_fault) *out_fault = NTERP_FAULT_MMU_TRANSLATION;
                             return NterpCfStatus::FAULT;
@@ -1002,6 +1005,10 @@ static NterpCfStatus exec_warp_insn(NterpWarpState &warp,
                                 warp.gpr[l][sr_reg + 0u] = static_cast<uint32_t>(elem_va & 0xFFFFFFFFULL);
                                 warp.gpr[l][sr_reg + 1u] = static_cast<uint32_t>(elem_va >> 32);
                                 warp.gpr[l][sr_reg + 2u] = cvt_desc;
+                            }
+                        } else if (is_synth) {
+                            for (uint32_t c = 0; c < vecsize && sr_reg + c < 64u; ++c) {
+                                batch.push(l, static_cast<uint8_t>(sr_reg + c), (c == 0u) ? synth_val : 0u);
                             }
                         } else {
                             uint8_t in_buf[16] = {};
@@ -1735,7 +1742,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                             g[56] = lz & 0xFFFFu;
                             g[57] = wx;
                             g[58] = wy;
-                            g[59] = wz;
+                            g[59] = (dispatch->spd_stage == 3u) ? (wx * lsx + lx) : wz;
                             g[60] = wx * lsx + lx;
                             g[61] = wy * lsy + ly;
                             g[62] = wz * lsz + lz;

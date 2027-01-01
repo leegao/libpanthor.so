@@ -169,6 +169,7 @@ static int v2s_translate_to_spirv(void *ctx,
         (req->tex_uint_mask * 0x119DE1F3u) ^
         (req->tex_msaa_mask ? fnv1a_32_bytes(req->tex_msaa_log2, sizeof(req->tex_msaa_log2)) : 0u) ^
         (req->vs_use_bda_attr ? 0x517CC1B7u : 0u) ^
+        (req->compute_vertex_stage ? 0x9E3779B5u : 0u) ^
         (req->enable_gpu_desc_walk ? 0x6A09E667u : 0u) ^
         (req->enable_bda_tlb ? 0xBB67AE85u : 0u) ^
         (req->enable_bda_tlb_subgroup ? 0x3C6EF373u : 0u) ^

@@ -5585,7 +5585,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 p.index_buffer_va = d.index_array_va;
                 const uint32_t elem_sz = (idx_type == 1u) ? 1u : (idx_type == 2u) ? 2u : 4u;
                 const uint32_t min_bytes = (d.first_index + d.vertex_count) * elem_sz;
-                p.index_buffer_bytes = std::max<uint32_t>(d.index_array_size, min_bytes);
+                p.index_buffer_bytes = (min_bytes > 0u) ? min_bytes : d.index_array_size;
                 p.index_type = (idx_type == 1u) ? VK_INDEX_TYPE_UINT8_EXT :
                                (idx_type == 2u) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
                 p.index_count = d.vertex_count;

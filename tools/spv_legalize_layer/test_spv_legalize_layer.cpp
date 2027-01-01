@@ -28,6 +28,7 @@ constexpr uint16_t kOpTypeFloat = 22u;
 constexpr uint16_t kOpTypeVector = 23u;
 constexpr uint16_t kOpTypePointer = 32u;
 constexpr uint16_t kOpConstantTrue = 41u;
+constexpr uint16_t kOpConstant = 43u;
 constexpr uint16_t kOpConstantComposite = 44u;
 constexpr uint16_t kOpConstantNull = 46u;
 constexpr uint16_t kOpSpecConstantTrue = 48u;
@@ -38,9 +39,14 @@ constexpr uint16_t kOpLoad = 61u;
 constexpr uint16_t kOpStore = 62u;
 constexpr uint16_t kOpDecorate = 71u;
 constexpr uint16_t kOpCompositeConstruct = 80u;
+constexpr uint16_t kOpEmitVertex = 218u;
+constexpr uint16_t kOpEndPrimitive = 219u;
+constexpr uint16_t kOpEmitStreamVertex = 220u;
+constexpr uint16_t kOpEndStreamPrimitive = 221u;
 
 constexpr uint32_t kCapShader = 1u;
 constexpr uint32_t kCapGeometry = 2u;
+constexpr uint32_t kCapGeometryStreams = 54u;
 constexpr uint32_t kCapStencilExportEXT = 5013u;
 constexpr uint32_t kCapShaderViewportIndexLayerEXT = 5254u;
 
@@ -52,6 +58,7 @@ constexpr uint32_t kExecModeStencilRefReplacingEXT = 5027u;
 
 constexpr uint32_t kDecorationBuiltIn = 11u;
 constexpr uint32_t kDecorationLocation = 30u;
+constexpr uint32_t kDecorationStream = 29u;
 constexpr uint32_t kBuiltInLayer = 9u;
 constexpr uint32_t kBuiltInFragStencilRefEXT = 5014u;
 constexpr uint32_t kStorageClassInput = 1u;
@@ -423,6 +430,44 @@ int main() {
             vs.data(), vs.size(), fs.data(), fs.size(), out);
         CHECK(!ir.modified);
         CHECK(out.empty());
+    }
+
+    /* lower_geometry_streams: strips GeometryStreams + Stream 0, lowers stream-0 emits/ends, drops stream-1 emits. */
+    {
+        auto spv = make_header(20u);
+        spv.push_back(op_word(kOpCapability, 2u)); spv.push_back(kCapGeometry);
+        spv.push_back(op_word(kOpCapability, 2u)); spv.push_back(kCapGeometryStreams);
+        spv.push_back(op_word(kOpDecorate, 4u)); spv.push_back(10u); spv.push_back(kDecorationStream); spv.push_back(0u);
+        spv.push_back(op_word(kOpDecorate, 4u)); spv.push_back(11u); spv.push_back(kDecorationStream); spv.push_back(1u);
+        spv.push_back(op_word(kOpTypeInt, 4u)); spv.push_back(2u); spv.push_back(32u); spv.push_back(0u);
+        spv.push_back(op_word(kOpConstant, 4u)); spv.push_back(2u); spv.push_back(3u); spv.push_back(0u); /* %uint_0 */
+        spv.push_back(op_word(kOpConstant, 4u)); spv.push_back(2u); spv.push_back(4u); spv.push_back(1u); /* %uint_1 */
+        spv.push_back(op_word(kOpFunction, 5u)); spv.push_back(1u); spv.push_back(5u); spv.push_back(0u); spv.push_back(6u);
+        spv.push_back(op_word(kOpEmitStreamVertex, 2u)); spv.push_back(3u);
+        spv.push_back(op_word(kOpEndStreamPrimitive, 2u)); spv.push_back(3u);
+        spv.push_back(op_word(kOpEmitStreamVertex, 2u)); spv.push_back(4u);
+        spv.push_back(op_word(kOpEndStreamPrimitive, 2u)); spv.push_back(4u);
+
+        spv_legalize::LegalizeOptions opts{};
+        opts.lower_geometry_streams = true;
+        std::vector<uint32_t> out;
+        auto lr = spv_legalize::legalize_spirv_module(spv.data(), spv.size(), opts, out);
+        CHECK(lr.modified);
+        CHECK(lr.stripped_capabilities == 1u);
+        CHECK(lr.lowered_stream_ops == 2u);
+        CHECK(lr.stripped_instructions == 4u); /* cap + Stream 0 decorate + 2 non-zero stream ops */
+        CHECK(count_opcode(out, kOpCapability) == 1u);
+        CHECK(count_opcode(out, kOpDecorate) == 1u);
+        CHECK(count_opcode(out, kOpEmitVertex) == 1u);
+        CHECK(count_opcode(out, kOpEndPrimitive) == 1u);
+        CHECK(count_opcode(out, kOpEmitStreamVertex) == 0u);
+        CHECK(count_opcode(out, kOpEndStreamPrimitive) == 0u);
+
+        /* Re-running must be a zero-copy no-op. */
+        std::vector<uint32_t> out2;
+        auto lr2 = spv_legalize::legalize_spirv_module(out.data(), out.size(), opts, out2);
+        CHECK(!lr2.modified);
+        CHECK(out2.empty());
     }
 
     /* Invalid / truncated / non-SPIR-V buffers -> safe no-op. */

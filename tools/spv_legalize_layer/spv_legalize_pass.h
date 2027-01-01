@@ -17,12 +17,18 @@ struct LegalizeOptions {
      * ViewportIndex variables/stores when the target VkDevice does not enable
      * VK_EXT_shader_viewport_index_layer or Vulkan 1.2 shaderOutputLayer/ViewportIndex. */
     bool strip_viewport_index_layer = false;
+    /* Lower single-stream OpCapability GeometryStreams (54) modules by
+     * stripping GeometryStreams and Stream 0 decorations, rewriting
+     * OpEmitStreamVertex/OpEndStreamPrimitive for stream 0 to
+     * OpEmitVertex/OpEndPrimitive, and dropping non-zero constant stream emits. */
+    bool lower_geometry_streams = false;
 };
 
 struct LegalizeResult {
     uint32_t promoted_composites = 0;
     uint32_t stripped_capabilities = 0;
     uint32_t stripped_instructions = 0;
+    uint32_t lowered_stream_ops = 0;
     bool modified = false;
 };
 

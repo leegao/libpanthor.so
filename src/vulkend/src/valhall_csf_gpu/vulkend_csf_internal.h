@@ -68,6 +68,7 @@ struct SrtTextureDesc {
     uint32_t depth = 1;
     uint8_t log2_samples = 0;
     bool is_attr = false;
+    bool is_synth_prim_idx = false;
     uint8_t attr_freq = 0;
     uint8_t attr_div_r = 0;
     uint8_t attr_div_e = 0;

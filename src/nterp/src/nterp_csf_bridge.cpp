@@ -2255,6 +2255,12 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     dctx.code_bytes = code.size();
     dctx.code_hash = dctx_hash;
     dctx.shader_va = dec->shader_va;
+    if (dec->spd_va != 0u) {
+        uint32_t spd_w0 = 0u;
+        if (vulkend_mem_read(mem, as_nr, dec->spd_va, &spd_w0, sizeof(spd_w0), VULKEND_ACCESS_READ).ok) {
+            dctx.spd_stage = (spd_w0 >> 4) & 0xFu;
+        }
+    }
     dctx.fau_words = fau_words;
     dctx.fau_word_count = fau_word_count;
     dctx.srt_va = srt_va;

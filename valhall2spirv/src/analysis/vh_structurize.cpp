@@ -1852,6 +1852,11 @@ bool emit_cfg_function_body(SpvModule &mod,
         for (uint32_t i = 0u; i < 8u; ++i) {
             regs.set_builtin_preload(static_cast<uint8_t>(55u + i), bi[i]);
         }
+        /* Mali Valhall v11/v12 Vertex-stage shader dispatched via QUEUE_COMPUTE
+         * (SPD Stage == 3) preloads r59 with global_invocation_id.x. */
+        if (opts.compute_vertex_stage) {
+            regs.set_builtin_preload(59u, bi[5]);
+        }
     } else if (preload_mode == PreloadMode::Vertex && gfx_lower) {
         SpvId vi{0u};
         SpvId ii{0u};
@@ -2549,6 +2554,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     std::memcpy(opts.tex_msaa_log2.data(), req->tex_msaa_log2, sizeof(opts.tex_msaa_log2));
     opts.tex_uint_mask = req->tex_uint_mask;
     opts.vs_use_bda_attr = req->vs_use_bda_attr;
+    opts.compute_vertex_stage = req->compute_vertex_stage;
     opts.enable_gpu_desc_walk = req->enable_gpu_desc_walk;
     opts.enable_bda_tlb = req->enable_bda_tlb;
     opts.enable_bda_tlb_subgroup = req->enable_bda_tlb_subgroup;

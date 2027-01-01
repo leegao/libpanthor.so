@@ -202,6 +202,7 @@ spv_legalize::LegalizeOptions detect_device_legalize_opts(const VkDeviceCreateIn
 
     bool has_stencil_export = false;
     bool has_vp_layer = false;
+    bool has_geometry_streams = false;
 
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char *ext = pCreateInfo->ppEnabledExtensionNames[i];
@@ -220,12 +221,19 @@ spv_legalize::LegalizeOptions detect_device_legalize_opts(const VkDeviceCreateIn
             if (f12->shaderOutputLayer == VK_TRUE || f12->shaderOutputViewportIndex == VK_TRUE) {
                 has_vp_layer = true;
             }
+        } else if (pnext->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT) {
+            const auto *xfb =
+                reinterpret_cast<const VkPhysicalDeviceTransformFeedbackFeaturesEXT *>(pnext);
+            if (xfb->geometryStreams == VK_TRUE) {
+                has_geometry_streams = true;
+            }
         }
         pnext = pnext->pNext;
     }
 
     opts.strip_stencil_export = !has_stencil_export;
     opts.strip_viewport_index_layer = !has_vp_layer;
+    opts.lower_geometry_streams = !has_geometry_streams;
     return opts;
 }
 
@@ -340,9 +348,10 @@ VKAPI_ATTR VkResult VKAPI_CALL legalize_CreateDevice(VkPhysicalDevice physicalDe
 
     if (log_enabled()) {
         std::fprintf(stderr,
-                     "[spv_legalize] device created: strip_stencil_export=%d strip_viewport_index_layer=%d interface_widen=%d\n",
+                     "[spv_legalize] device created: strip_stencil_export=%d strip_viewport_index_layer=%d lower_geometry_streams=%d interface_widen=%d\n",
                      st.legalize_opts.strip_stencil_export ? 1 : 0,
                      st.legalize_opts.strip_viewport_index_layer ? 1 : 0,
+                     st.legalize_opts.lower_geometry_streams ? 1 : 0,
                      interface_legalize_enabled() ? 1 : 0);
     }
 
@@ -407,9 +416,10 @@ VKAPI_ATTR VkResult VKAPI_CALL legalize_CreateShaderModule(
         if (lr.modified) {
             if (log_enabled()) {
                 std::fprintf(stderr,
-                             "[spv_legalize] legalized module (words %zu -> %zu): promoted_composites=%u stripped_caps=%u stripped_insts=%u\n",
+                             "[spv_legalize] legalized module (words %zu -> %zu): promoted_composites=%u stripped_caps=%u stripped_insts=%u lowered_stream_ops=%u\n",
                              nwords, patched.size(), lr.promoted_composites,
-                             lr.stripped_capabilities, lr.stripped_instructions);
+                             lr.stripped_capabilities, lr.stripped_instructions,
+                             lr.lowered_stream_ops);
             }
             VkShaderModuleCreateInfo mod_ci = *pCreateInfo;
             mod_ci.pCode = patched.data();

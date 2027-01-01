@@ -83,6 +83,8 @@ bool resolve_attr_addr(const vulkend_dispatch_ctx_t *dispatch,
                        uint32_t attr_tbl, uint32_t attr_idx,
                        uint32_t vert_idx, uint32_t inst_idx,
                        uint64_t *out_va, uint32_t *out_cvt,
-                       uint32_t *out_bpp) noexcept;
+                       uint32_t *out_bpp,
+                       bool *out_is_synth = nullptr,
+                       uint32_t *out_synth_val = nullptr) noexcept;
 
 } // namespace nterp

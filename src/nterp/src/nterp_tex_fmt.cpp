@@ -1699,7 +1699,11 @@ bool resolve_attr_addr(const vulkend_dispatch_ctx_t *dispatch,
                               uint32_t attr_tbl, uint32_t attr_idx,
                               uint32_t vert_idx, uint32_t inst_idx,
                               uint64_t *out_va, uint32_t *out_cvt,
-                              uint32_t *out_bpp) noexcept {
+                              uint32_t *out_bpp,
+                              bool *out_is_synth,
+                              uint32_t *out_synth_val) noexcept {
+    if (out_is_synth) *out_is_synth = false;
+    if (out_synth_val) *out_synth_val = 0u;
     if (!dispatch || !dispatch->mem || dispatch->srt_va == 0) return false;
     uint64_t rtd = 0;
     uint32_t rtd_idx = (attr_tbl == 62u) ? attr_idx : attr_tbl;
@@ -1713,6 +1717,7 @@ bool resolve_attr_addr(const vulkend_dispatch_ctx_t *dispatch,
     if (!vulkend_mem_read(dispatch->mem, dispatch->as_nr, attr_va, attr, 32u, VULKEND_ACCESS_READ).ok) {
         return false;
     }
+    uint32_t attr_type = (attr[0] >> 4) & 0xFu;
     uint32_t fmt22 = (attr[0] >> 10) & 0x3FFFFFu;
     uint32_t buf_tbl = attr[1] & 0x3Fu;
     uint32_t freq = (attr[1] >> 6) & 3u;
@@ -1733,7 +1738,23 @@ bool resolve_attr_addr(const vulkend_dispatch_ctx_t *dispatch,
         }
     }
     uint64_t buf_va = resolve_srt_buffer_va(dispatch, srt_cache, buf_tbl, buf_idx);
-    if (buf_va == 0) return false;
+    if (buf_va == 0) {
+        if (attr_type == 5u) {
+            /* Attribute Type 5 (1D Primitive Index Buffer) with no backing buffer:
+             * non-indexed draw synthesizes vertex_id = prim_id * stride + offset. */
+            const uint32_t synth_val = static_cast<uint32_t>(
+                static_cast<int64_t>(offset) +
+                static_cast<int64_t>(elem_idx) * static_cast<int64_t>(stride));
+            const uint32_t bpp = mali_pixel_fmt_bpp(fmt22, stride);
+            if (out_va) *out_va = 0ULL;
+            if (out_cvt) *out_cvt = fmt22 | ((bpp & 0xFFu) << 24);
+            if (out_bpp) *out_bpp = bpp;
+            if (out_is_synth) *out_is_synth = true;
+            if (out_synth_val) *out_synth_val = synth_val;
+            return true;
+        }
+        return false;
+    }
     uint64_t elem_va = static_cast<uint64_t>(
         static_cast<int64_t>(buf_va) + static_cast<int64_t>(offset) +
         static_cast<int64_t>(elem_idx) * static_cast<int64_t>(stride));

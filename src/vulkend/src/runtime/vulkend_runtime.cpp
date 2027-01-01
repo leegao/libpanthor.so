@@ -7510,6 +7510,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     req.code_bytes = job.spd.code.size();
     req.code_hash = job.spd.code_hash;
     req.spd_preload_mask = job.spd.preload_mask;
+    req.compute_vertex_stage = (job.spd.stage == 3u);
     std::memcpy(req.workgroup_size, job.wg_size, sizeof(req.workgroup_size));
     const uint32_t compute_meta_off =
         (job.spd.binary_va != 0ULL) ? std::max<uint32_t>(job.fau.word_count, 16u) : 0u;
@@ -7549,6 +7550,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     uint64_t state_hash = static_cast<uint64_t>(job.gpu_arch) ^
                           (static_cast<uint64_t>(job.fau.word_count) << 16) ^
                           (use_gpu_desc_walk ? 0x517CC1B727220A95ULL : 0ULL) ^
+                          (req.compute_vertex_stage ? 0xD6E8FEB86659FD93ULL : 0ULL) ^
                           (static_cast<uint64_t>(job.wg_size[0]) * 0x9E3779B97F4A7C15ULL) ^
                           (static_cast<uint64_t>(job.wg_size[1]) * 0xBF58476D1CE4E5B9ULL) ^
                           (static_cast<uint64_t>(job.wg_size[2]) * 0x94D049BB133111EBULL);
@@ -7938,7 +7940,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     /* Verify all SRT texture descriptors fall within the verified 2D single-layer BDA subset; otherwise reject cleanly. */
     for (const auto &tbl : job.srt_tables) {
         for (const auto &td : tbl.textures) {
-            if (td.unsupported_tex || td.plane_va == 0 || td.surface_bytes == 0) {
+            if (td.unsupported_tex ||
+                (!td.is_synth_prim_idx && (td.plane_va == 0 || td.surface_bytes == 0))) {
                 if (env_.exec_debug > 0 || env_.strict_emu) {
                     std::fprintf(stderr,
                                  "[EMU_FAIL_LOUD] [UNSUPPORTED_TEX] stage=compute table=%u entry=%u dim=%u %ux%u arr=%u d=%u mips=%u va=0x%llx fmt22=0x%x afbc=%d u_int=%d\n",

@@ -21,6 +21,7 @@ struct PendingSrtAttr {
     uint8_t div_r = 0;
     uint8_t div_e = 0;
     uint32_t div_d = 0;
+    uint8_t attr_type = 0;
 };
 
 uint32_t attr_pixel_fmt_bpp(uint32_t fmt22, uint32_t stride) {
@@ -132,6 +133,7 @@ bool unpack_one_srt_table(struct vulkend_mem *mem,
                 PendingSrtAttr pa{};
                 pa.table_idx = table_idx;
                 pa.entry_idx = entry_idx;
+                pa.attr_type = static_cast<uint8_t>((buf_words[0] >> 4) & 0xFu);
                 pa.format = a.format;
                 pa.buf_table = a.table;
                 pa.buf_index = a.buffer_index;
@@ -543,6 +545,27 @@ bool decode_srt_tables_ex(struct vulkend_mem *mem,
                 }
             }
         }
+        if (buf_va == 0 && pa.attr_type == 5u && pa.table_idx < out_tables->size()) {
+            /* Attribute Type 5 (1D Primitive Index Buffer) with no backing buffer:
+             * non-indexed draw synthesizes vertex_id = prim_id * stride + offset. */
+            SrtTextureDesc td{};
+            td.table_idx = pa.table_idx;
+            td.entry_idx = pa.entry_idx;
+            td.plane_va = static_cast<uint64_t>(static_cast<uint32_t>(pa.offset));
+            td.surface_bytes = 0u;
+            td.row_stride = pa.stride;
+            td.bpp = 4u;
+            td.fmt22 = pa.format;
+            td.cvt_desc = pa.format | (4u << 24);
+            td.is_attr = true;
+            td.is_synth_prim_idx = true;
+            td.attr_freq = pa.freq;
+            td.attr_div_r = pa.div_r;
+            td.attr_div_e = pa.div_e;
+            td.attr_div_d = pa.div_d;
+            (*out_tables)[pa.table_idx].textures.push_back(td);
+            continue;
+        }
         if (buf_va == 0 || pa.table_idx >= out_tables->size()) continue;
         const int64_t signed_va = static_cast<int64_t>(buf_va) + static_cast<int64_t>(pa.offset);
         if (signed_va <= 0) continue;
@@ -619,7 +642,7 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
     for (const auto &tbl : tables) {
         for (const auto &td : tbl.textures) {
             if (attrs_only && !td.is_attr) continue;
-            if (td.plane_va == 0 || td.surface_bytes == 0) continue;
+            if (!td.is_synth_prim_idx && (td.plane_va == 0 || td.surface_bytes == 0)) continue;
             const uint32_t mali_fmt = (td.fmt22 >> 12) & 0xFFu;
             const bool is_srgb = ((td.fmt22 >> 20) & 1u) != 0u;
             const bool is_raw = (mali_fmt <= 4u) || (mali_fmt == 8u) || (mali_fmt == 9u) || (mali_fmt == 10u);
@@ -853,7 +876,8 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                     (is_srgb ? (1ULL << 5) : 0ULL) |
                     (swz_valid ? (1ULL << 6) : 0ULL) |
                     (p_is_64k ? (1ULL << 7) : 0ULL) |
-                    (static_cast<uint64_t>(eff_swz & 0xFFFu) << 8);
+                    (static_cast<uint64_t>(eff_swz & 0xFFFu) << 8) |
+                    (td.is_synth_prim_idx ? (1ULL << 20) : 0ULL);
             };
             emit_dir_entry(0u, td.plane_va, td.width, td.height, td.depth,
                            td.row_stride, td.slice_stride, td.is_u_interleaved, td.is_interleaved_64k,
