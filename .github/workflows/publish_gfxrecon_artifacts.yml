@@ -136,18 +136,13 @@ jobs:
             )
 
             if [[ ${#RUN_IDS[@]} -eq 0 ]]; then
-              echo "ERROR: no runs found for workflow '${WORKFLOW}' on commit ${COMMIT_SHA} (ref: ${REF})." >&2
-              exit 1
+              log "No runs found for workflow '${WORKFLOW}' on commit ${COMMIT_SHA} (ref: ${REF}); skipping this category."
             fi
           fi
 
-          # Fetch metadata for each run and resolve COMMIT_SHA/RESOLVED_BRANCH if using explicit run_ids.
+          # Fetch metadata for each run and resolve COMMIT_SHA if using explicit run_ids.
           RUNS_META_FILE="${TMP_DIR}/runs_meta.jsonl"
           : >"$RUNS_META_FILE"
-          RESOLVED_BRANCH=""
-          if [[ -z "${INPUT_RUN_IDS//[,[:space:]]/}" ]] && ! [[ "$REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-            RESOLVED_BRANCH="$REF"
-          fi
           for run_id in "${RUN_IDS[@]}"; do
             log "Fetching metadata for run ${run_id}..."
             meta="$(gh api "repos/${REPO}/actions/runs/${run_id}")"
@@ -156,12 +151,6 @@ jobs:
               run_sha="$(jq -r '.head_sha // empty' <<<"$meta")"
               if [[ -n "$run_sha" ]]; then
                 COMMIT_SHA="$run_sha"
-              fi
-            fi
-            if [[ -z "$RESOLVED_BRANCH" ]]; then
-              run_branch="$(jq -r '.head_branch // empty' <<<"$meta")"
-              if [[ -n "$run_branch" ]]; then
-                RESOLVED_BRANCH="$run_branch"
               fi
             fi
           done
@@ -391,20 +380,8 @@ jobs:
               fi
             fi
 
-            if [[ ! -s "$runs_file" && -n "$RESOLVED_BRANCH" ]]; then
-              local enc_branch
-              enc_branch="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$RESOLVED_BRANCH")"
-              (
-                gh api "repos/${REPO}/actions/workflows/${wf_file}/runs?branch=${enc_branch}&per_page=20" \
-                  --jq '.workflow_runs | sort_by(.created_at) | last // empty' 2>/dev/null || true
-              ) | jq -c 'select(. != null)' >"$runs_file" 2>/dev/null || : >"$runs_file"
-              if [[ -s "$runs_file" ]]; then
-                match_scope="branch:${RESOLVED_BRANCH} (latest fallback)"
-              fi
-            fi
-
             if [[ ! -s "$runs_file" ]]; then
-              log "  No runs found for '${wf_file}' (commit=${COMMIT_SHA:-none}, branch=${RESOLVED_BRANCH:-none}); skipping."
+              log "  No runs found for '${wf_file}' on commit ${COMMIT_SHA:-none}; skipping."
               return 0
             fi
 
@@ -807,18 +784,21 @@ jobs:
               f"- **Companion profiler runs included:** `{len(companion_runs)}`",
               "- **Collated summaries (excl. LVP control):** `COLLATED_SUMMARY.md`",
               "",
-              "## Runs",
-              "",
-              "| Run ID | Event | Status | Conclusion | Artifacts | Job Log | URL |",
-              "| ---: | --- | --- | --- | ---: | --- | --- |",
           ]
-          for r in runs_summary:
-              log_cell = f"`{r['job_log']}`" if r.get("job_log") else "unavailable"
-              lines.append(
-                  f"| {r['run_id']} | `{r['event']}` | `{r['status']}` | `{r['conclusion'] or '-'}` "
-                  f"| {len(r['artifacts'])} | {log_cell} | {r['url']} |"
-              )
-          lines.append("")
+          if runs_summary:
+              lines.extend([
+                  "## Runs",
+                  "",
+                  "| Run ID | Event | Status | Conclusion | Artifacts | Job Log | URL |",
+                  "| ---: | --- | --- | --- | ---: | --- | --- |",
+              ])
+              for r in runs_summary:
+                  log_cell = f"`{r['job_log']}`" if r.get("job_log") else "unavailable"
+                  lines.append(
+                      f"| {r['run_id']} | `{r['event']}` | `{r['status']}` | `{r['conclusion'] or '-'}` "
+                      f"| {len(r['artifacts'])} | {log_cell} | {r['url']} |"
+                  )
+              lines.append("")
 
           for r in runs_summary:
               lines.append(f"## Run {r['run_id']} (`{r['event']}`, `{r['conclusion'] or r['status']}`)")
@@ -1009,8 +989,13 @@ jobs:
           PY
 
           DATE_STR="$(date -u +%Y%m%d)"
-          PRIMARY_RUN="${RUN_IDS[0]}"
-          OUT_NAME="gfxrecon_ci_${DATE_STR}_${SHORT_SHA}_${PRIMARY_RUN}.tar.xz"
+          if [[ ${#RUN_IDS[@]} -gt 0 ]]; then
+            PRIMARY_RUN="${RUN_IDS[0]}"
+            OUT_NAME="gfxrecon_ci_${DATE_STR}_${SHORT_SHA}_${PRIMARY_RUN}.tar.xz"
+          else
+            PRIMARY_RUN=""
+            OUT_NAME="gfxrecon_ci_${DATE_STR}_${SHORT_SHA}.tar.xz"
+          fi
           OUT_ARCHIVE="${RUNNER_TEMP}/${OUT_NAME}"
           rm -f "$OUT_ARCHIVE"
 
@@ -1031,7 +1016,7 @@ jobs:
             echo "- **Archive:** \`${OUT_NAME}\` (\`xz -9\`)"
             echo "- **Updated:** $(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "- **Workflow run:** ${WORKFLOW_RUN_URL}"
-            echo "- **Run(s) included:** ${RUN_IDS[*]}"
+            echo "- **Run(s) included:** ${RUN_IDS[*]:-none}"
             echo ""
             echo "Download & extract:"
             echo "\`\`\`bash"
