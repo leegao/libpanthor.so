@@ -165,7 +165,16 @@ void merge_mem_scan(VhMemScanResult &dst, const VhMemScanResult &src) noexcept {
     dst.uses_barrier = dst.uses_barrier || src.uses_barrier;
     dst.uses_atomics_i64 = dst.uses_atomics_i64 || src.uses_atomics_i64;
     dst.uses_subword_bda_store = dst.uses_subword_bda_store || src.uses_subword_bda_store;
+    dst.uses_bda_tex = dst.uses_bda_tex || src.uses_bda_tex;
+    dst.uses_bda_tex_single = dst.uses_bda_tex_single || src.uses_bda_tex_single;
+    dst.uses_bda_tex_samp = dst.uses_bda_tex_samp || src.uses_bda_tex_samp;
+    dst.uses_tex_dir_lookup = dst.uses_tex_dir_lookup || src.uses_tex_dir_lookup;
+    dst.uses_ld_tex_unpack = dst.uses_ld_tex_unpack || src.uses_ld_tex_unpack;
+    dst.uses_st_cvt = dst.uses_st_cvt || src.uses_st_cvt;
+    dst.uses_srt_dir_ea = dst.uses_srt_dir_ea || src.uses_srt_dir_ea;
     dst.used_ssbo_mask |= src.used_ssbo_mask;
+    dst.insn_count += src.insn_count;
+    dst.bda_op_count += src.bda_op_count;
 }
 
 void merge_subgroup_scan(VhSubgroupScanResult &dst, const VhSubgroupScanResult &src) noexcept {
@@ -2048,14 +2057,19 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     const bool eff_enable_gpu_desc_walk = opts.enable_gpu_desc_walk && !direct_zero_bda;
 
     // Pre-scan memory, subgroup, texture, and graphics interface usage
+    const bool is_vertex_stage = (opts.stage == VhShaderStage::Vertex);
     VhMemScanResult mem_scan{};
     if (is_reconciled) {
         mem_scan = vh_scan_mem_usage(primary_cfg, opts.srt_ssbo_count, opts.wls_size_bytes,
-                                     opts.tls_size_bytes, eff_enable_bda_hook);
+                                     opts.tls_size_bytes, eff_enable_bda_hook,
+                                     is_compute, is_vertex_stage,
+                                     eff_frag_use_bda_tex, eff_vs_use_bda_attr);
         if (has_secondary) {
             merge_mem_scan(mem_scan,
                            vh_scan_mem_usage(secondary_cfg, opts.srt_ssbo_count, 0u, 0u,
-                                             eff_enable_bda_hook));
+                                             eff_enable_bda_hook,
+                                             is_compute, is_vertex_stage,
+                                             eff_frag_use_bda_tex, eff_vs_use_bda_attr));
         }
         if (use_direct_fastpath) {
             mem_scan.used_ssbo_mask |= direct_plan.used_direct_ssbo_mask;
@@ -2063,8 +2077,12 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
                 mem_scan.uses_bda = false;
                 mem_scan.uses_bda_store = false;
                 mem_scan.uses_bda_tex = false;
+                mem_scan.uses_bda_tex_single = false;
+                mem_scan.uses_bda_tex_samp = false;
                 mem_scan.uses_tex_dir_lookup = false;
                 mem_scan.uses_ld_tex_unpack = false;
+                mem_scan.uses_st_cvt = false;
+                mem_scan.uses_srt_dir_ea = false;
                 mem_scan.uses_subword_bda_store = false;
             }
         }
@@ -2081,10 +2099,9 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     if (!is_compute) {
         gfx_scan = vh_scan_gfx_usage(primary_cfg, sec_cfg_ptr, opts.stage, opts.gpu_arch,
                                      tex_scan.var_tex_loc_mask, eff_vs_use_bda_attr);
-        if ((eff_frag_use_bda_tex && tex_scan.has_tex_ops) ||
-            (eff_vs_use_bda_attr && !direct_zero_bda)) {
-            mem_scan.uses_bda = true;
-        } else if (!use_direct_fastpath && (opts.frag_use_bda_tex || opts.vs_use_bda_attr)) {
+        // P6.1 (v220): vh_scan_mem_usage is now stage- and mode-aware, so only
+        // shaders that actually execute BDA texture/attribute/memory ops set uses_bda.
+        if (eff_frag_use_bda_tex && tex_scan.has_tex_ops) {
             mem_scan.uses_bda = true;
         }
     }

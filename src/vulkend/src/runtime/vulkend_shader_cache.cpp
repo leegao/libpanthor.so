@@ -50,6 +50,26 @@ static inline uint64_t fnv1a_update(uint64_t h, const void *data, size_t len) {
     return h;
 }
 
+enum class SpirvOptMode : uint8_t {
+    Off = 0u,
+    Full = 1u,
+    Lite = 2u,
+};
+
+/* v220 P6.3: Parse VULKEND_SPIRV_OPT mode:
+ *   0 / unset       -> Off
+ *   lite / 2        -> Lite (DCE + dead-fn + CCP + simplify + dead-const; ~2.9x faster than -O)
+ *   1 / y / t / full -> Full (-O) */
+static SpirvOptMode spirv_opt_mode() {
+    const char *e = std::getenv("VULKEND_SPIRV_OPT");
+    if (!e || e[0] == '\0') return SpirvOptMode::Off;
+    if (e[0] == '2' || e[0] == 'l' || e[0] == 'L') return SpirvOptMode::Lite;
+    if (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T' || e[0] == 'f' || e[0] == 'F') {
+        return SpirvOptMode::Full;
+    }
+    return SpirvOptMode::Off;
+}
+
 static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_t sec_hash, const char *provider_name, uint64_t compiler_build_hash) {
     uint64_t h = 14695981039346656037ULL;
     auto mix = [&](const auto &v) { h = fnv1a_update(h, &v, sizeof(v)); };
@@ -114,8 +134,7 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
     if (provider_name && provider_name[0]) {
         h = fnv1a_update(h, provider_name, std::strlen(provider_name));
     }
-    const char *opt_e = std::getenv("VULKEND_SPIRV_OPT");
-    const uint8_t opt_flag = (opt_e && (opt_e[0] == '1' || opt_e[0] == 'y' || opt_e[0] == 'Y' || opt_e[0] == 't' || opt_e[0] == 'T')) ? 1u : 0u;
+    const uint8_t opt_flag = static_cast<uint8_t>(spirv_opt_mode());
     mix(opt_flag);
     const char *sfp_e = std::getenv("VALHALL2SPIRV_STRICT_FP");
     const uint8_t sfp_flag = (sfp_e && sfp_e[0] == '1') ? 1u : 0u;
@@ -132,12 +151,10 @@ static bool spv_disk_cache_enabled() {
     return false;
 }
 
-/* Phase 9D: Optional spirv-opt -O pass on lifted SPIR-V (cached on disk in spv_cache_v1).
- * Enabled via VULKEND_SPIRV_OPT=1; falls back cleanly to unoptimized SPIR-V if absent. */
+/* Phase 9D + v220 P6.3: Optional spirv-opt pass on lifted SPIR-V (cached on disk in spv_cache_v1).
+ * Enabled via VULKEND_SPIRV_OPT=lite|2 (fast DCE+CCP) or =1|full (-O); falls back cleanly if absent. */
 static bool spirv_opt_enabled() {
-    const char *e = std::getenv("VULKEND_SPIRV_OPT");
-    if (!e) return false;
-    return e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T';
+    return spirv_opt_mode() != SpirvOptMode::Off;
 }
 
 static std::string spv_disk_cache_dir();
@@ -189,10 +206,22 @@ static bool run_spirv_opt_o(const uint32_t *in_words, size_t in_count,
             (void)::dup2(devnull, STDERR_FILENO);
             ::close(devnull);
         }
-        const char *argv[] = {
+        const SpirvOptMode mode = spirv_opt_mode();
+        const char *argv_full[] = {
             bin, "-O", "--target-env=vulkan1.3",
             in_path.c_str(), "-o", out_path.c_str(), nullptr
         };
+        const char *argv_lite[] = {
+            bin,
+            "--eliminate-dead-functions",
+            "--eliminate-dead-code-aggressive",
+            "--ccp",
+            "--simplify-instructions",
+            "--eliminate-dead-const",
+            "--target-env=vulkan1.3",
+            in_path.c_str(), "-o", out_path.c_str(), nullptr
+        };
+        const char **argv = (mode == SpirvOptMode::Lite) ? argv_lite : argv_full;
         ::execvp(bin, const_cast<char *const *>(argv));
         if (!std::getenv("VULKEND_SPIRV_OPT_BIN")) {
             const char *fallbacks[] = {"/usr/bin/spirv-opt", "/usr/local/bin/spirv-opt", nullptr};

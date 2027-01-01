@@ -56,9 +56,12 @@ struct VhMemScanResult {
     bool uses_atomics_i64 = false;
     bool uses_subword_bda_store = false;
     bool uses_bda_tex = false;
+    bool uses_bda_tex_single = false;
+    bool uses_bda_tex_samp = false;
     bool uses_tex_dir_lookup = false;
     bool uses_ld_tex_unpack = false;
     bool uses_st_cvt = false;
+    bool uses_srt_dir_ea = false;
     uint32_t used_ssbo_mask = 0u;
     uint32_t insn_count = 0u;
     uint32_t bda_op_count = 0u;
@@ -66,13 +69,19 @@ struct VhMemScanResult {
 
 /**
  * Scans `cfg` to determine whether the shader requires PhysicalStorageBuffer64
- * (`%fn_bda_translate`), Workgroup/WLS, Private/TLS, or 64-bit atomic capabilities.
+ * (`%fn_bda_translate`), specific BDA helper functions, Workgroup/WLS, Private/TLS,
+ * or 64-bit atomic capabilities. Stage- and mode-aware so native Set 2 textures,
+ * native VS attributes, graphics ST_CVT, and IDVS outputs do not force BDA.
  */
 VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
                                   uint32_t srt_ssbo_count,
                                   uint32_t wls_size_bytes,
                                   uint32_t tls_size_bytes,
-                                  bool force_bda_hook);
+                                  bool force_bda_hook,
+                                  bool is_compute_stage = true,
+                                  bool is_vertex_stage = false,
+                                  bool allow_bda_tex = false,
+                                  bool allow_bda_attr = false);
 
 /** Returns true if `insn` is a Milestone 4 memory, atomic, or sync op supported by VhMemLower. */
 bool vh_is_supported_mem_atomic_sync(const VhInsn &insn) noexcept;

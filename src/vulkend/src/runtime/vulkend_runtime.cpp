@@ -2079,7 +2079,7 @@ void VulkanRuntime::init_env_config() {
     int flush_n = env_int("VULKEND_TRACE_FLUSH_EVERY_N", 0);
     if (flush_n < 0) flush_n = 0;
     env_.trace_flush_every_n = static_cast<uint32_t>(flush_n);
-    int max_ev = env_int("VULKEND_TRACE_MAX_EVENTS", 200000);
+    int max_ev = env_int("VULKEND_TRACE_MAX_EVENTS", 1000000);
     if (max_ev < 1024) max_ev = 1024;
     env_.trace_max_events = static_cast<uint32_t>(max_ev);
     env_.demand_d2h = env_bool("VULKEND_DEMAND_D2H", false);

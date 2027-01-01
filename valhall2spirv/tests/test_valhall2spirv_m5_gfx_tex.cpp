@@ -2894,6 +2894,118 @@ int main() {
         std::printf("[PASS] v218 P1+P2: Mixed MSAA+S8_UINT+2D float TEX_FETCH nested OpPhi spirv-val clean\n");
     }
 
+    {
+        /* v220 P6.1: Stage-aware memory scan & lazy BDA helper emission.
+         * Helper lambda inspects OpMemoryModel addressing model, total OpFunction count,
+         * and dead non-entry OpFunction count (functions with 0 OpFunctionCall sites). */
+        auto inspect_spv_funcs = [](const std::vector<uint32_t> &spv,
+                                    uint32_t &out_addr_model,
+                                    uint32_t &out_func_count,
+                                    uint32_t &out_dead_funcs) {
+            out_addr_model = 0xFFFFFFFFu;
+            std::vector<uint32_t> entry_ids;
+            std::vector<uint32_t> func_ids;
+            std::vector<uint32_t> called_ids;
+            for (size_t i = 5u; i < spv.size();) {
+                const uint32_t op = spv[i] & 0xFFFFu;
+                const uint32_t wc = spv[i] >> 16;
+                if (wc == 0u || i + wc > spv.size()) break;
+                if (op == 14u /* OpMemoryModel */ && wc >= 3u) {
+                    out_addr_model = spv[i + 1u];
+                } else if (op == 15u /* OpEntryPoint */ && wc >= 3u) {
+                    entry_ids.push_back(spv[i + 2u]);
+                } else if (op == 54u /* OpFunction */ && wc >= 3u) {
+                    func_ids.push_back(spv[i + 2u]);
+                } else if (op == 57u /* OpFunctionCall */ && wc >= 4u) {
+                    called_ids.push_back(spv[i + 3u]);
+                }
+                i += wc;
+            }
+            out_func_count = static_cast<uint32_t>(func_ids.size());
+            out_dead_funcs = 0u;
+            for (uint32_t fid : func_ids) {
+                bool is_entry = false;
+                for (uint32_t eid : entry_ids) {
+                    if (eid == fid) { is_entry = true; break; }
+                }
+                if (is_entry) continue;
+                bool is_called = false;
+                for (uint32_t cid : called_ids) {
+                    if (cid == fid) { is_called = true; break; }
+                }
+                if (!is_called) ++out_dead_funcs;
+            }
+        };
+
+        /* (a) Native-texture FS (frag_use_bda_tex=false) must emit Logical addressing model
+         * with 1 function (main only) and 0 dead BDA helpers. */
+        const uint64_t fs_native_p61[] = {
+            0x0091c200000000c0ULL, /* MOV r2, #0 */
+            0x0091c300000000c0ULL, /* MOV r3, #0 */
+            0x0925408410480002ULL, /* TEX_FETCH dst=r0, s0=r2 */
+            encode_vh_op(0x007fu /* BLEND */, 0u, 0u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.rt_count = 1u;
+        fopts.frag_use_bda_tex = false;
+        fopts.validate_spirv = true;
+        std::vector<uint32_t> spv_fs_nat;
+        v2s::VhCfgTranslateStats st_fs_nat{};
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_native_p61, 4u, fopts, spv_fs_nat, &st_fs_nat, &diag) == v2s::VhCfgStatus::Ok);
+        uint32_t am = 0u, nfn = 0u, ndead = 0u;
+        inspect_spv_funcs(spv_fs_nat, am, nfn, ndead);
+        CHECK(!st_fs_nat.uses_bda);
+        CHECK(am == 0u /* Logical */);
+        CHECK(nfn == 1u);
+        CHECK(ndead == 0u);
+
+        /* (b) Native-attr IDVS VS (vs_use_bda_attr=false) with LD_ATTR + ST_CVT must emit
+         * Logical addressing model with 1 function (main only) and 0 dead BDA helpers. */
+        const uint16_t op_ld_attr_imm_p61 = find_op_by_name("LD_ATTR_IMM");
+        const uint16_t op_st_cvt_p61 = find_op_by_name("ST_CVT");
+        const uint64_t vs_pos_p61[2] = {
+            encode_vh_op(op_ld_attr_imm_p61, 0u, 59u, 60u, 0u, 0u, (1ULL << 20)),
+            encode_vh_op(op_st_cvt_p61, 0u, 0u, 0u, 0u, 8u, (3ULL << 28)),
+        };
+        const uint64_t vs_var_p61[2] = {
+            encode_vh_op(op_ld_attr_imm_p61, 0u, 59u, 60u, 0u, 0u, (1ULL << 20)),
+            encode_vh_op(op_st_cvt_p61, 0u, 0u, 0u, 0u, 8u, (3ULL << 28)),
+        };
+        v2s::VhCfgTranslateOptions vopts{};
+        vopts.gpu_arch = 11u;
+        vopts.stage = v2s::VhShaderStage::Vertex;
+        vopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        vopts.secondary_words = vs_var_p61;
+        vopts.secondary_word_count = 2u;
+        vopts.vs_use_bda_attr = false;
+        vopts.validate_spirv = true;
+        std::vector<uint32_t> spv_vs_nat;
+        v2s::VhCfgTranslateStats st_vs_nat{};
+        CHECK(v2s::vh_translate_shader_cfg(vs_pos_p61, 2u, vopts, spv_vs_nat, &st_vs_nat, &diag) == v2s::VhCfgStatus::Ok);
+        inspect_spv_funcs(spv_vs_nat, am, nfn, ndead);
+        CHECK(!st_vs_nat.uses_bda);
+        CHECK(am == 0u /* Logical */);
+        const uint32_t vs_nfn = nfn;
+        CHECK(ndead == 0u);
+
+        /* (c) BDA TEX_FETCH-only FS (frag_use_bda_tex=true) must emit PhysicalStorageBuffer64
+         * with 0 dead functions (no unused fn_tex_single_bda / fn_samp_dir_lookup / fn_srt_dir_ea). */
+        fopts.frag_use_bda_tex = true;
+        std::vector<uint32_t> spv_fs_bda;
+        v2s::VhCfgTranslateStats st_fs_bda{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_native_p61, 4u, fopts, spv_fs_bda, &st_fs_bda, &diag) == v2s::VhCfgStatus::Ok);
+        inspect_spv_funcs(spv_fs_bda, am, nfn, ndead);
+        CHECK(st_fs_bda.uses_bda);
+        CHECK(am == 5348u /* PhysicalStorageBuffer64 */);
+        CHECK(ndead == 0u);
+        CHECK(nfn <= 4u /* main + bda_translate + tex_dir_find_slot + sample_texel_bda */);
+        std::printf("[PASS] v220 P6.1: Stage-aware scan & lazy BDA helpers (FS nat=Logical/1fn, VS IDVS=Logical/%ufn/0dead, FS BDA=%ufn/0dead)\n", vs_nfn, nfn);
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

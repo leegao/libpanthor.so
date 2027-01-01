@@ -69,11 +69,17 @@ VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
                                   uint32_t srt_ssbo_count,
                                   uint32_t wls_size_bytes,
                                   uint32_t tls_size_bytes,
-                                  bool force_bda_hook) {
+                                  bool force_bda_hook,
+                                  bool is_compute_stage,
+                                  bool is_vertex_stage,
+                                  bool allow_bda_tex,
+                                  bool allow_bda_attr) {
     VhMemScanResult res{};
     res.uses_wls = (wls_size_bytes > 0u);
     res.uses_tls = (tls_size_bytes > 0u);
     res.insn_count = static_cast<uint32_t>(cfg.insns.size());
+    const bool eff_bda_tex = is_compute_stage || allow_bda_tex;
+    const bool eff_bda_attr = is_compute_stage || allow_bda_attr;
 
     const bool short_synth = (!force_bda_hook && cfg.insns.size() <= 16u && srt_ssbo_count > 0u);
     std::array<VhAddrSpace, 64> reg_space{};
@@ -113,7 +119,11 @@ VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
                 if (dst < 64u) {
                     written_regs |= (1ULL << dst);
                     if (dst + 1u < 64u) written_regs |= (1ULL << (dst + 1u));
-                    if (tbl == 62u) {
+                    if (is_vertex_stage && tbl == 61u && idx == 0u) {
+                        reg_space[dst] = VhAddrSpace::IdvsPosOut;
+                    } else if (is_vertex_stage && (tbl == 60u || (tbl == 61u && idx == 1u))) {
+                        reg_space[dst] = VhAddrSpace::IdvsVaryOut;
+                    } else if (tbl == 62u) {
                         reg_space[dst] = VhAddrSpace::Wls;
                         res.uses_wls = true;
                     } else if (tbl == 63u) {
@@ -123,38 +133,66 @@ VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
                         reg_space[dst] = VhAddrSpace::SrtSsbo;
                         reg_bind[dst] = idx;
                         res.used_ssbo_mask |= (1u << idx);
+                        res.uses_srt_dir_ea = true;
                     } else {
                         reg_space[dst] = VhAddrSpace::GenericBda;
                         res.uses_bda = true;
+                        res.uses_srt_dir_ea = true;
+                        ++res.bda_op_count;
                     }
                 }
                 continue;
             }
 
-            if (rule.dispatch == VH_LDISP_TEX &&
-                (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE || rule.op == VH_LOP_TEX_OTHER)) {
-                res.uses_bda_tex = true;
-            }
-            if ((rule.dispatch == VH_LDISP_TEX &&
-                 (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE || rule.op == VH_LOP_TEX_OTHER)) ||
+            const bool is_tex_op =
+                (rule.dispatch == VH_LDISP_TEX &&
+                 (rule.op == VH_LOP_TEX_FETCH || rule.op == VH_LOP_TEX_SINGLE ||
+                  rule.op == VH_LOP_TEX_OTHER || rule.op == VH_LOP_TEX_GATHER));
+            const bool is_mem_tex_op =
                 (rule.dispatch == VH_LDISP_MEM &&
-                 (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
-                  rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR ||
-                  rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT))) {
-                res.uses_bda = true;
-                ++res.bda_op_count;
-                if (rule.dispatch == VH_LDISP_MEM &&
-                    (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
-                     rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR)) {
+                 (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX));
+            const bool is_mem_attr_op =
+                (rule.dispatch == VH_LDISP_MEM &&
+                 (rule.op == VH_LOP_LEA_ATTR || rule.op == VH_LOP_LD_ATTR));
+            const bool is_mem_cvt_op =
+                (rule.dispatch == VH_LDISP_MEM &&
+                 (rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT));
+            if (is_tex_op || is_mem_tex_op || is_mem_attr_op || is_mem_cvt_op) {
+                if (is_tex_op && eff_bda_tex) {
+                    res.uses_bda = true;
+                    res.uses_bda_tex = true;
+                    ++res.bda_op_count;
+                    if (rule.op == VH_LOP_TEX_SINGLE || rule.op == VH_LOP_TEX_OTHER) {
+                        res.uses_bda_tex_single = true;
+                        res.uses_bda_tex_samp = true;
+                    } else if (rule.op == VH_LOP_TEX_GATHER) {
+                        res.uses_bda_tex_samp = true;
+                    }
+                } else if (is_mem_tex_op && eff_bda_tex) {
+                    res.uses_bda = true;
+                    ++res.bda_op_count;
                     res.uses_tex_dir_lookup = true;
-                    if (rule.op == VH_LOP_LD_TEX || rule.op == VH_LOP_LD_ATTR) {
+                    if (rule.op == VH_LOP_LD_TEX) {
                         res.uses_ld_tex_unpack = true;
                     }
-                }
-                if (rule.op == VH_LOP_ST_CVT) {
-                    res.uses_subword_bda_store = true;
-                    res.uses_bda_store = true;
-                    res.uses_st_cvt = true;
+                } else if (is_mem_attr_op && eff_bda_attr) {
+                    res.uses_bda = true;
+                    ++res.bda_op_count;
+                    res.uses_tex_dir_lookup = true;
+                    if (rule.op == VH_LOP_LD_ATTR) {
+                        res.uses_ld_tex_unpack = true;
+                    }
+                } else if (is_mem_cvt_op) {
+                    if (rule.op == VH_LOP_LD_CVT) {
+                        res.uses_bda = true;
+                        ++res.bda_op_count;
+                    } else if (rule.op == VH_LOP_ST_CVT && is_compute_stage) {
+                        res.uses_bda = true;
+                        ++res.bda_op_count;
+                        res.uses_subword_bda_store = true;
+                        res.uses_bda_store = true;
+                        res.uses_st_cvt = true;
+                    }
                 }
                 const uint8_t dst = (insn.dst < 64u) ? insn.dst
                                                      : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -171,6 +209,7 @@ VhMemScanResult vh_scan_mem_usage(const VhCfg &cfg,
             if (rule.dispatch == VH_LDISP_MEM &&
                 (rule.op == VH_LOP_LEA_PKA || rule.op == VH_LOP_LD_PKA)) {
                 res.uses_bda = true;
+                res.uses_srt_dir_ea = true;
                 ++res.bda_op_count;
                 const uint8_t dst = (insn.dst < 64u) ? insn.dst
                                                      : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
@@ -961,7 +1000,9 @@ void VhMemLower::emit_bda_translate_helper() {
         }
         mod_.emit_function_end();
 
-        emit_srt_dir_ea_helper();
+        if (scan_.uses_srt_dir_ea) {
+            emit_srt_dir_ea_helper();
+        }
     } else {
     mod_.emit_store(probe_var, c0_u32);
     mod_.emit_store(res_var, c0_u64);
@@ -1228,11 +1269,16 @@ void VhMemLower::emit_bda_translate_helper() {
     mod_.emit_return_value(mod_.emit_load(t_u64_, res_var));
     mod_.emit_function_end();
 
-    emit_srt_dir_ea_helper();
+    if (scan_.uses_srt_dir_ea) {
+        emit_srt_dir_ea_helper();
+    }
     }
 
-    // Emit %fn_tex_dir_find_slot(u32 key30) -> u32 (matched base slot or 0)
-    {
+    // Emit %fn_tex_dir_find_slot(u32 key30) -> u32 (matched base slot or 0) only when needed
+    const bool need_tex_dir_find =
+        (allow_bda_tex_ && scan_.uses_bda_tex) ||
+        ((allow_bda_tex_ || allow_bda_attr_) && scan_.uses_tex_dir_lookup);
+    if (need_tex_dir_find && bda_table_buf_.valid() && !fn_tex_dir_find_slot_.valid()) {
         const SpvTypeId tex_params[1] = {t_u32_};
         const SpvTypeId t_tex_fn = mod_.type_function(t_u32_, tex_params);
         fn_tex_dir_find_slot_ = mod_.emit_function(t_u32_, spv::FunctionControlMask::DontInline, t_tex_fn.as_id());
@@ -1297,8 +1343,8 @@ void VhMemLower::emit_bda_translate_helper() {
         mod_.emit_function_end();
     }
 
-    // Emit %fn_samp_dir_lookup(u32 key30) -> u64 (matched sampler word0 or 0)
-    {
+    // Emit %fn_samp_dir_lookup(u32 key30) -> u64 (matched sampler word0 or 0) only when needed
+    if (allow_bda_tex_ && scan_.uses_bda_tex_samp && bda_table_buf_.valid() && !fn_samp_dir_lookup_.valid()) {
         const SpvTypeId smp_params[1] = {t_u32_};
         const SpvTypeId t_smp_fn = mod_.type_function(t_u64_, smp_params);
         fn_samp_dir_lookup_ = mod_.emit_function(t_u64_, spv::FunctionControlMask::None, t_smp_fn.as_id());
@@ -1392,7 +1438,10 @@ void VhMemLower::emit_bda_translate_helper() {
         const auto vals = emit_sample_texel_bda(ent, p_x, p_y, p_z, p_pc, nullptr);
         mod_.emit_return_value(mod_.emit_composite_construct(t_v4u32, vals));
         mod_.emit_function_end();
+    }
 
+    if (allow_bda_tex_ && scan_.uses_bda_tex_single && !fn_tex_single_bda_.valid()) {
+        const SpvTypeId t_v4u32 = mod_.type_vector(t_u32_, 4u);
         // Outlined %fn_tex_single_bda(tbl, idx, smp_tbl, smp_idx, x_bits, y_bits, z_bits, dim_flags, pc_bytes, lod_bits, texel_off, dref_bits) -> v4u32
         const SpvTypeId ts_params[12] = {
             t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_, t_u32_,
