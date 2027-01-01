@@ -2177,6 +2177,15 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     } else {
         usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!is_ds && key.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
+            eff_mips == 1u && eff_depth == 1u && eff_samples == 1u &&
+            vk_.get_phys_fmt_props) {
+            VkFormatProperties fp{};
+            vk_.get_phys_fmt_props(phys_dev_, key.vk_format, &fp);
+            if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0u) {
+                usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            }
+        }
     }
 
     const VkImageViewType vt = key.view_type ? key.view_type : VK_IMAGE_VIEW_TYPE_2D;
@@ -3126,6 +3135,68 @@ bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
                 }
                 return false;
             }
+            /* v221 P4.4b: If in-batch GPU->GPU extract already populated the matching 2D_ARRAY
+             * resident texture for this exact msaa_write_gen, copy all sample layers directly
+             * with 1 vkCmdCopyImageToBuffer instead of re-running host_samples fullscreen draws. */
+            if (e.msaa_write_gen != 0u) {
+                ResidentSurfaceKey arr_key{};
+                arr_key.as_nr = e.key.as_nr;
+                arr_key.guest_va = e.key.guest_va;
+                arr_key.width = e.key.width;
+                arr_key.height = e.key.height;
+                arr_key.depth = 1u;
+                arr_key.mip_levels = 1u;
+                arr_key.array_layers = host_samples;
+                arr_key.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+                arr_key.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+                arr_key.vk_format = e.key.vk_format;
+                arr_key.block_format = e.key.block_format;
+                arr_key.samples = VK_SAMPLE_COUNT_1_BIT;
+                ResidentSurfaceEntry *arr_re = find_resident_surface_locked(arr_key);
+                if (arr_re && arr_re->msaa_extract_src_gen == e.msaa_write_gen &&
+                    (arr_re->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u &&
+                    arr_re->current_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                    emit_image_barrier(vk_, cmd, arr_re->image, VK_IMAGE_ASPECT_COLOR_BIT, 1, host_samples,
+                                       arr_re->current_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       arr_re->last_access_mask ? arr_re->last_access_mask
+                                                                : static_cast<VkAccessFlags>(VK_ACCESS_SHADER_READ_BIT),
+                                       VK_ACCESS_TRANSFER_READ_BIT,
+                                       arr_re->last_stage_mask ? arr_re->last_stage_mask
+                                                               : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    VkBufferImageCopy region{};
+                    region.bufferOffset = rb.offset;
+                    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, host_samples};
+                    region.imageExtent = {e.key.width, e.key.height, 1};
+                    vk_.cmd_copy_img_to_buf(cmd, arr_re->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                            rb.buffer, 1, &region);
+                    emit_image_barrier(vk_, cmd, arr_re->image, VK_IMAGE_ASPECT_COLOR_BIT, 1, host_samples,
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                       VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                    arr_re->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    arr_re->last_stage_mask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                    arr_re->last_access_mask = VK_ACCESS_SHADER_READ_BIT;
+                    prof_totals_.deferred_msaa_extracts++;
+                    prof_totals_.msaa_def_ext_reused++;
+
+                    PendingSurfaceWriteback swb{};
+                    swb.key = e.key;
+                    swb.readback = rb;
+                    swb.bpp = e.bpp;
+                    swb.row_stride = e.row_stride;
+                    swb.afbc_desc = e.afbc_desc;
+                    swb.fault_cb = batch_.last_fault_cb;
+                    swb.fault_user = batch_.last_fault_user;
+                    swb.msaa_layered = true;
+                    swb.msaa_surface_stride = e.msaa_surface_stride;
+                    swb.msaa_guest_samples = e.msaa_guest_samples;
+                    swb.msaa_host_samples = host_samples;
+                    out_wbs->push_back(swb);
+                    continue;
+                }
+            }
             const uint32_t fmt_kind = msaa_extract_fmt_kind(e.key.vk_format);
             VkPipeline ext_pipe = get_or_create_msaa_extract_pipeline(e.key.vk_format, fmt_kind);
             if (ext_pipe == VK_NULL_HANDLE) {
@@ -3509,6 +3580,17 @@ void VulkanRuntime::destroy_resident_entry_views_locked(ResidentSurfaceEntry &en
         }
     }
     entry.swizzle_views.clear();
+    for (VkImageView lv : entry.layer_views) {
+        if (lv == VK_NULL_HANDLE) continue;
+        if (defer_list) {
+            PooledImageEntry pe{};
+            pe.view = lv;
+            defer_list->push_back(pe);
+        } else if (device_ != VK_NULL_HANDLE && vk_.destroy_image_view) {
+            vk_.destroy_image_view(device_, lv, nullptr);
+        }
+    }
+    entry.layer_views.clear();
 }
 
 VkImageView VulkanRuntime::get_or_create_resident_tex_view_locked(ResidentSurfaceEntry *tre,
@@ -4350,6 +4432,33 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                         zero_copy_tex_vas.push_back(td.guest_va);
                         continue; /* Zero-copy GPU->GPU hit; no D2H needed */
                     }
+                } else if (td.log2_samples > 0u && td.log2_samples <= 4u &&
+                           vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY && mips == 1u && depth == 1u &&
+                           layers == (1u << td.log2_samples) && !sw_etc2 &&
+                           !tfmt.is_depth && !tfmt.is_stencil) {
+                    ResidentSurfaceKey mprobe{};
+                    mprobe.as_nr = pass->as_nr;
+                    mprobe.guest_va = td.guest_va;
+                    mprobe.width = td.width;
+                    mprobe.height = td.height;
+                    mprobe.depth = 1u;
+                    mprobe.mip_levels = 1u;
+                    mprobe.array_layers = 1u;
+                    mprobe.view_type = VK_IMAGE_VIEW_TYPE_2D;
+                    mprobe.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    mprobe.vk_format = tfmt.vk_format;
+                    mprobe.block_format = (td.block_format == 0) ? static_cast<uint32_t>(VULKEND_BLOCK_LINEAR)
+                                                                 : static_cast<uint32_t>(td.block_format);
+                    mprobe.samples = static_cast<VkSampleCountFlagBits>(layers);
+                    ResidentSurfaceEntry *mhit = find_resident_surface_locked(mprobe);
+                    if (mhit && mhit->dirty_on_gpu && mhit->msaa_layered &&
+                        mhit->msaa_guest_samples == layers &&
+                        (td.slice_stride == 0u || mhit->msaa_surface_stride == td.slice_stride) &&
+                        get_or_create_msaa_extract_pipeline(tfmt.vk_format,
+                                                            msaa_extract_fmt_kind(tfmt.vk_format)) != VK_NULL_HANDLE) {
+                        zero_copy_tex_vas.push_back(td.guest_va);
+                        continue; /* v221 P4.4: In-batch GPU->GPU MSAA extract; no synchronous D2H needed */
+                    }
                 }
                 const auto eff_bf = (td.block_format == 0) ? VULKEND_BLOCK_LINEAR : td.block_format;
                 const uint32_t tex_bw = (tfmt.is_compressed && tfmt.block_w > 1u) ? tfmt.block_w : 1u;
@@ -4517,6 +4626,12 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         uint32_t afbc_body_off = 0;
     };
     std::vector<PendingImgUpload> uploads;
+    struct PendingMsaaTexExtract {
+        ResidentSurfaceEntry *src = nullptr;
+        ResidentSurfaceEntry *dst = nullptr;
+        uint32_t samples = 1u;
+    };
+    std::vector<PendingMsaaTexExtract> msaa_tex_extracts;
 
     if (pass->textures && pass->texture_count > 0) {
         tex_images.resize(pass->texture_count);
@@ -4623,6 +4738,78 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     if (stats) stats->resident_tex_hits++;
                     prof_totals_.resident_tex_hits++;
                     continue;
+                }
+                if (td.log2_samples > 0u && td.log2_samples <= 4u &&
+                    vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY && mips == 1u && depth == 1u &&
+                    layers == (1u << td.log2_samples) && !sw_decode_etc2 &&
+                    !is_depth_tex && !is_stencil_s8_tex) {
+                    ResidentSurfaceKey mprobe{};
+                    mprobe.as_nr = pass->as_nr;
+                    mprobe.guest_va = td.guest_va;
+                    mprobe.width = td.width;
+                    mprobe.height = td.height;
+                    mprobe.depth = 1u;
+                    mprobe.mip_levels = 1u;
+                    mprobe.array_layers = 1u;
+                    mprobe.view_type = VK_IMAGE_VIEW_TYPE_2D;
+                    mprobe.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    mprobe.vk_format = upload_vk_fmt;
+                    mprobe.block_format = tkey.block_format;
+                    mprobe.samples = static_cast<VkSampleCountFlagBits>(layers);
+                    ResidentSurfaceEntry *msaa_re = find_resident_surface_locked(mprobe);
+                    if (msaa_re && msaa_re->dirty_on_gpu && msaa_re->msaa_layered &&
+                        msaa_re->msaa_guest_samples == layers &&
+                        (td.slice_stride == 0u || msaa_re->msaa_surface_stride == td.slice_stride) &&
+                        get_or_create_msaa_extract_pipeline(upload_vk_fmt,
+                                                            msaa_extract_fmt_kind(upload_vk_fmt)) != VK_NULL_HANDLE) {
+                        ResidentSurfaceEntry *dst_arr =
+                            tre ? tre
+                                : acquire_resident_surface_locked(tkey, tfmt.bytes_per_block,
+                                                                  td.row_stride, td.afbc_desc);
+                        if (dst_arr && (dst_arr->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) {
+                            bool views_ok = (dst_arr->layer_views.size() == layers);
+                            if (!views_ok && vk_.create_image_view) {
+                                dst_arr->layer_views.resize(layers, VK_NULL_HANDLE);
+                                views_ok = true;
+                                for (uint32_t sl = 0u; sl < layers; ++sl) {
+                                    if (dst_arr->layer_views[sl] != VK_NULL_HANDLE) continue;
+                                    VkImageViewCreateInfo lvi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                                    lvi.image = dst_arr->image;
+                                    lvi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                                    lvi.format = upload_vk_fmt;
+                                    lvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, sl, 1u};
+                                    if (vk_.create_image_view(device_, &lvi, nullptr,
+                                                              &dst_arr->layer_views[sl]) != VK_SUCCESS) {
+                                        views_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (views_ok) {
+                                const VkImageView tv = get_or_create_resident_tex_view_locked(dst_arr, td.swizzle);
+                                bound_tex_views[td.slot] = (tv != VK_NULL_HANDLE) ? tv : dst_arr->view;
+                                if (pass->texture_count == 1u) {
+                                    for (uint32_t j = 0; j < VULKEND_MAX_GFX_TEXTURES; ++j) {
+                                        bound_tex_views[j] = bound_tex_views[td.slot];
+                                    }
+                                }
+                                if (dst_arr->msaa_extract_src_gen != 0u &&
+                                    dst_arr->msaa_extract_src_gen == msaa_re->msaa_write_gen &&
+                                    dst_arr->current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                                    prof_totals_.msaa_g2g_tex_hits++;
+                                } else {
+                                    msaa_tex_extracts.push_back(PendingMsaaTexExtract{msaa_re, dst_arr, layers});
+                                    dst_arr->msaa_extract_src_gen = msaa_re->msaa_write_gen;
+                                    dst_arr->last_raw_guest_hash = 0u;
+                                    dst_arr->last_guest_hash = 0u;
+                                    prof_totals_.msaa_g2g_tex_extracts++;
+                                }
+                                if (stats) stats->resident_tex_hits++;
+                                prof_totals_.resident_tex_hits++;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 const auto eff_bf_pre = static_cast<vulkend_block_format_t>(tkey.block_format);
                 const uint32_t eff_stride_pre =
@@ -6192,6 +6379,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE &&
                     pass->rts[i].guest_va != 0) {
                     resident_rts[i]->dirty_on_gpu = true;
+                    if (resident_rts[i]->msaa_layered) {
+                        resident_rts[i]->msaa_write_gen = ++msaa_write_gen_clock_;
+                    }
                     resident_rts[i]->g2g_synced_clean = false;
                     resident_rts[i]->current_layout = rt_att_layout;
                     resident_rts[i]->last_stage_mask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -7997,7 +8187,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     bool coalesce_into_open_rp = false;
     if (can_batch_gfx && coalesce_draws_enabled && !use_legacy_rp && batch_.cmd != VK_NULL_HANDLE &&
         batch_.active_rp.open && dummy_tex_ready_ &&
-        uploads.empty() && resident_tex_barriers.empty() &&
+        uploads.empty() && msaa_tex_extracts.empty() && resident_tex_barriers.empty() &&
         batch_.active_rp.samples == samples &&
         batch_.active_rp.rt_count == pass->rt_count &&
         batch_.active_rp.render_area.offset.x == render_area.offset.x &&
@@ -8749,6 +8939,91 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (rtp_ts_span >= 0) {
                 end_gpu_pass_ts_locked(cmd, rtp_ts_span);
             }
+        }
+
+        /* v221 P4.4: In-batch GPU->GPU layered-MSAA sample extraction into 2D_ARRAY resident textures. */
+        for (const auto &ex : msaa_tex_extracts) {
+            if (!ex.src || !ex.dst || ex.dst->layer_views.size() < ex.samples) continue;
+            const uint32_t fmt_kind = msaa_extract_fmt_kind(ex.src->key.vk_format);
+            VkPipeline ext_pipe = get_or_create_msaa_extract_pipeline(ex.src->key.vk_format, fmt_kind);
+            if (ext_pipe == VK_NULL_HANDLE) continue;
+            VkDescriptorSet ext_set = VK_NULL_HANDLE;
+            VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ds_ai.descriptorPool = msaa_ext_desc_pool_;
+            ds_ai.descriptorSetCount = 1;
+            ds_ai.pSetLayouts = &msaa_ext_set_layout_;
+            if (vk_.alloc_desc_sets(device_, &ds_ai, &ext_set) != VK_SUCCESS) continue;
+            if (can_batch_gfx) {
+                batch_.deferred_msaa_desc_sets.push_back(ext_set);
+            } else {
+                msaa_ext_sets.push_back(ext_set);
+            }
+            VkDescriptorImageInfo dii{};
+            dii.imageView = ex.src->view;
+            dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wds.dstSet = ext_set;
+            wds.dstBinding = 0;
+            wds.descriptorCount = 1;
+            wds.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            wds.pImageInfo = &dii;
+            vk_.update_desc_sets(device_, 1, &wds, 0, nullptr);
+
+            emit_image_barrier(vk_, cmd, ex.src->image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                               ex.src->current_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               ex.src->last_access_mask ? ex.src->last_access_mask
+                                                        : static_cast<VkAccessFlags>(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
+                               VK_ACCESS_SHADER_READ_BIT,
+                               ex.src->last_stage_mask ? ex.src->last_stage_mask
+                                                       : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT),
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            ex.src->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            ex.src->last_stage_mask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            ex.src->last_access_mask = VK_ACCESS_SHADER_READ_BIT;
+
+            emit_image_barrier(vk_, cmd, ex.dst->image, VK_IMAGE_ASPECT_COLOR_BIT, 1, ex.samples,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                               ex.dst->last_access_mask ? ex.dst->last_access_mask : 0u,
+                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                               ex.dst->last_stage_mask ? ex.dst->last_stage_mask
+                                                       : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
+                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            for (uint32_t s = 0u; s < ex.samples; ++s) {
+                VkRenderingAttachmentInfo ext_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                ext_att.imageView = ex.dst->layer_views[s];
+                ext_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                ext_att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                ext_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                VkRenderingInfo ext_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                ext_ri.renderArea = {{0, 0}, {ex.src->key.width, ex.src->key.height}};
+                ext_ri.layerCount = 1;
+                ext_ri.colorAttachmentCount = 1;
+                ext_ri.pColorAttachments = &ext_att;
+                vk_.cmd_begin_rendering(cmd, &ext_ri);
+                vk_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ext_pipe);
+                vk_.cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, msaa_ext_pipe_layout_,
+                                       0, 1, &ext_set, 0, nullptr);
+                VkViewport evp{0.0f, 0.0f, static_cast<float>(ex.src->key.width),
+                               static_cast<float>(ex.src->key.height), 0.0f, 1.0f};
+                VkRect2D esc{{0, 0}, {ex.src->key.width, ex.src->key.height}};
+                vk_.cmd_set_viewport(cmd, 0, 1, &evp);
+                vk_.cmd_set_scissor(cmd, 0, 1, &esc);
+                int32_t sid = static_cast<int32_t>(s);
+                vk_.cmd_push_constants(cmd, msaa_ext_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &sid);
+                vk_.cmd_draw(cmd, 3, 1, 0, 0);
+                vk_.cmd_end_rendering(cmd);
+            }
+            emit_image_barrier(vk_, cmd, ex.dst->image, VK_IMAGE_ASPECT_COLOR_BIT, 1, ex.samples,
+                               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                               VK_ACCESS_SHADER_READ_BIT,
+                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                               VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            ex.dst->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            ex.dst->last_stage_mask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            ex.dst->last_access_mask = VK_ACCESS_SHADER_READ_BIT;
+            batch_.cmd_state = AsyncBatchState::ActiveCmdState{};
         }
 
         /* Batch all per-pass image layout and execution barriers (resident textures,
@@ -10111,6 +10386,9 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_STORE &&
                 pass->rts[i].guest_va != 0) {
                 resident_rts[i]->dirty_on_gpu = true;
+                if (resident_rts[i]->msaa_layered) {
+                    resident_rts[i]->msaa_write_gen = ++msaa_write_gen_clock_;
+                }
                 resident_rts[i]->g2g_synced_clean = false;
                 resident_rts[i]->msaa_samples_valid = is_msaa;
                 if (is_msaa && transient_msaa_rts[i] != nullptr) {

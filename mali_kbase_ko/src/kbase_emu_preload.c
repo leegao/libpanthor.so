@@ -42,6 +42,8 @@ struct kbase_fd_ref {
 static pthread_mutex_t g_preload_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct kbase_ko_device *g_dev = NULL;
 static struct kbase_fd_ref *g_fds[KBASE_MAX_FDS];
+static _Atomic uint64_t g_kbase_ioctl_count = 0;
+static void kbase_hang_watchdog_maybe_start_locked(void);
 
 static bool is_mali_path(const char *path)
 {
@@ -71,6 +73,8 @@ static int alloc_mali_fd(void)
 	pthread_mutex_lock(&g_preload_lock);
 	if (!g_dev)
 		g_dev = kbase_ko_device_create(NULL);
+	if (g_dev)
+		kbase_hang_watchdog_maybe_start_locked();
 	int slot = -1;
 	for (int i = 0; i < KBASE_MAX_FDS; i++) {
 		if (!g_fds[i]) {
@@ -372,6 +376,7 @@ int ioctl(int fd, unsigned long request, ...)
 
 	struct kbase_ko_context *c = fd_to_ctx(fd);
 	if (c) {
+		atomic_fetch_add(&g_kbase_ioctl_count, 1);
 		int rc = kbase_ko_ioctl(c, request, arg);
 		if (getenv("KBASE_EMU_DEBUG"))
 			fprintf(stderr, "[mali_kbase_emu] ioctl(fd=%d, req=0x%lx) -> %d\n", fd, request, rc);
@@ -797,7 +802,7 @@ static _Atomic bool g_hang_wd_stop = false;
 static bool g_hang_wd_started = false;
 static pthread_t g_hang_wd_thread;
 static int g_hang_wd_sec = 0;
-static bool g_hang_wd_abort = false;
+static bool g_hang_wd_abort = true;
 
 static void kbase_write_str_raw(const char *s)
 {
@@ -872,15 +877,24 @@ static void *kbase_hang_watchdog_main(void *arg)
 {
 	(void)arg;
 	int elapsed = 0;
+	int idle_sec = 0;
+	uint64_t last_ioctls = atomic_load(&g_kbase_ioctl_count);
 	while (!atomic_load(&g_hang_wd_stop)) {
 		sleep(1);
 		if (atomic_load(&g_hang_wd_stop))
 			break;
 		elapsed++;
+		uint64_t cur_ioctls = atomic_load(&g_kbase_ioctl_count);
+		if (cur_ioctls != last_ioctls) {
+			last_ioctls = cur_ioctls;
+			idle_sec = 0;
+		} else {
+			idle_sec++;
+		}
 		if (elapsed >= g_hang_wd_sec) {
 			fprintf(stderr,
-				"[mali_kbase_emu:watchdog] timeout=%ds reached (pid=%d); dumping all thread stacks\n",
-				g_hang_wd_sec, (int)getpid());
+				"[mali_kbase_emu:watchdog] timeout=%ds reached (pid=%d, ioctls=%llu, idle=%ds); dumping all thread stacks\n",
+				g_hang_wd_sec, (int)getpid(), (unsigned long long)cur_ioctls, idle_sec);
 			fflush(stderr);
 			kbase_dump_all_threads_sigusr1();
 			if (g_hang_wd_abort) {
@@ -892,6 +906,17 @@ static void *kbase_hang_watchdog_main(void *arg)
 		}
 	}
 	return NULL;
+}
+
+/* v221 P7.1: Arm watchdog lazily on first /dev/mali0 open (g_preload_lock held) so
+ * non-GPU wrapper processes (bash/python) inheriting LD_PRELOAD never spawn a watchdog. */
+static void kbase_hang_watchdog_maybe_start_locked(void)
+{
+	if (g_hang_wd_sec <= 0 || g_hang_wd_started)
+		return;
+	atomic_store(&g_hang_wd_stop, false);
+	if (pthread_create(&g_hang_wd_thread, NULL, kbase_hang_watchdog_main, NULL) == 0)
+		g_hang_wd_started = true;
 }
 
 __attribute__((constructor)) static void kbase_emu_preload_init(void)
@@ -911,11 +936,10 @@ __attribute__((constructor)) static void kbase_emu_preload_init(void)
 	}
 	if (wd_sec > 0) {
 		g_hang_wd_sec = wd_sec;
+		/* v221 P7.1: Default to aborting after stack dump so CI fails fast instead of
+		 * looping forever until job timeout; set KBASE_HANG_WATCHDOG_ABORT=0 for gdb. */
 		const char *ab_env = getenv("KBASE_HANG_WATCHDOG_ABORT");
-		g_hang_wd_abort = (ab_env && ab_env[0] && ab_env[0] != '0');
-		atomic_store(&g_hang_wd_stop, false);
-		if (pthread_create(&g_hang_wd_thread, NULL, kbase_hang_watchdog_main, NULL) == 0)
-			g_hang_wd_started = true;
+		g_hang_wd_abort = !(ab_env && ab_env[0] == '0' && ab_env[1] == '\0');
 	}
 }
 

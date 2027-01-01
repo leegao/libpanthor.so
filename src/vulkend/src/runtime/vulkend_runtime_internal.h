@@ -647,6 +647,10 @@ struct ResidentSurfaceEntry {
     bool msaa_layered = false;
     uint32_t msaa_surface_stride = 0;
     uint32_t msaa_guest_samples = 1;
+    /* v221 P4.4: In-batch GPU->GPU layered-MSAA sample extraction into 2D_ARRAY resident textures. */
+    std::vector<VkImageView> layer_views;
+    uint64_t msaa_write_gen = 0;
+    uint64_t msaa_extract_src_gen = 0;
 };
 
 /** Deferred guest-RAM writeback scheduled when flushing dirty resident surfaces. */
@@ -766,6 +770,9 @@ struct VulkendProfTotals {
     uint64_t nb_msaa_other = 0;
     uint64_t resident_msaa_layered_hits = 0;
     uint64_t deferred_msaa_extracts = 0;
+    uint64_t msaa_g2g_tex_extracts = 0;
+    uint64_t msaa_g2g_tex_hits = 0;
+    uint64_t msaa_def_ext_reused = 0;
     uint64_t nb_occ = 0;
     uint64_t nb_ts = 0;
     uint64_t nb_indirect = 0;
@@ -1771,6 +1778,7 @@ private:
     std::unordered_map<HostBufferCacheKey, HostBufferCacheEntry, HostBufferCacheKeyHash> host_buf_cache_;
     size_t host_buf_cache_bytes_ = 0;
     uint64_t cache_lru_clock_ = 1;
+    uint64_t msaa_write_gen_clock_ = 0;
     uint64_t batch_seq_ = 1;
     uint64_t uma_write_epoch_ = 1;
     bool gpu_ts_cal_valid_ = false;

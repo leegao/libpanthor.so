@@ -2459,7 +2459,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "static_buf_hits=%llu uma_vb_ib_hits=%llu bo_gen_hits=%llu ww_hits=%llu "
                      "sampler_hits=%llu sampler_misses=%llu d2h_skipped=%llu uma_zc_pages=%llu "
                      "dmabuf_exports=%llu gpu_tile_ops=%llu demand_d2h_faults=%llu sync_async=%llu wait_all_slots=%llu desc_allocs=%llu push_desc=%llu bindless_tex=%llu mt_sec_passes=%llu mt_sec_draws=%llu uma_ind=%llu spv_opt=%llu spv_disk_hits=%llu uma_slabs=%zu rt_setup=%.2fms tex_upload=%.2fms rt_preload=%.2fms vb_ib=%.2fms "
-                     "nb_legacy=%llu nb_msaa=%llu(lay=%llu,ds=%llu,oth=%llu) msaa_lay_hits=%llu msaa_def_ext=%llu nb_occ=%llu nb_ts=%llu nb_ind=%llu nb_ds=%llu nb_inatt=%llu "
+                     "nb_legacy=%llu nb_msaa=%llu(lay=%llu,ds=%llu,oth=%llu) msaa_lay_hits=%llu msaa_def_ext=%llu(reused=%llu) msaa_g2g_tex=%llu(hit=%llu) nb_occ=%llu nb_ts=%llu nb_ind=%llu nb_ds=%llu nb_inatt=%llu "
                      "tex_miss_swz=%llu tex_miss_hash=%llu tex_miss_unc=%llu tex_miss_cold=%llu "
                      "comp_flush_skip=%llu comp_flush_ovlp=%llu "
                      "comp_ovlp_ssbo=%llu comp_ovlp_tex=%llu comp_ovlp_fau=%llu comp_ovlp_unres=%llu comp_ovlp_surfs=%llu "
@@ -2529,6 +2529,9 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.nb_msaa_other),
                      static_cast<unsigned long long>(prof_totals_.resident_msaa_layered_hits),
                      static_cast<unsigned long long>(prof_totals_.deferred_msaa_extracts),
+                     static_cast<unsigned long long>(prof_totals_.msaa_def_ext_reused),
+                     static_cast<unsigned long long>(prof_totals_.msaa_g2g_tex_extracts),
+                     static_cast<unsigned long long>(prof_totals_.msaa_g2g_tex_hits),
                      static_cast<unsigned long long>(prof_totals_.nb_occ),
                      static_cast<unsigned long long>(prof_totals_.nb_ts),
                      static_cast<unsigned long long>(prof_totals_.nb_indirect),
