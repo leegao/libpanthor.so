@@ -2434,6 +2434,7 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"coalesced_submits\":" << prof_totals_.coalesced_submits
         << ",\"bda_tlb\":" << (env_.bda_tlb ? 1u : 0u)
         << ",\"msaa_d2h_skip\":" << prof_totals_.msaa_d2h_skipped
+        << ",\"trace_t0_us\":" << trace_t0_us_
         << "}}\n";
     ofs << "]}\n";
     ofs.close();

@@ -294,13 +294,47 @@ jobs:
             export VULKEND_TRACE_JSON="$PWD/prof_out/perfetto_trace.json"
           fi
 
+          SAMPLE_SLUG="$(basename "${SAMPLE_FILE:-going_under}" | sed -E 's/\.tar\.xz$//; s/\.gfxr$//; s/[^A-Za-z0-9._-]+/_/g')"
+          FPS_ARGS=(
+            --driver "$DRIVER"
+            --host "$VULKEND_HOST_ICD"
+            --backend valhall2spirv
+            --profile
+            --no-keep-perf-data
+            --sync
+            --out-dir "$PWD/prof_out"
+            --frames "$SCREENSHOT_FRAMES"
+            --screenshots "$SCREENSHOT_FRAMES"
+            --screenshot-prefix "${SAMPLE_SLUG:-going_under}_prof"
+            --timeout "$TIMEOUT_SECONDS"
+            --log-level error
+            --exec-debug 1
+            --vulkend-debug
+            --vulkend-profile 1
+            --bcn-layer
+            --env "MALI_SO_DEBUG_FLAGS=0"
+            --env "MALI_KBASE_STUB_TRACE=0"
+            --env "MALI_BIONIC_LOGCAT=0"
+            --env "MALI_AOT_ICD_LOG=0"
+          )
+          if [ "$DUMP_SHADERS" = "true" ]; then
+            FPS_ARGS+=(--dump-shaders)
+          fi
+          if [ "$ENABLE_PERF" != "true" ]; then
+            FPS_ARGS+=(--no-perf)
+          fi
+          if [ "$ENABLE_PERFETTO" != "true" ]; then
+            FPS_ARGS+=(--no-perfetto)
+          fi
+          if [ "$DIRECT_DESC_FASTPATH" = "0" ] || [ "$DIRECT_DESC_FASTPATH" = "1" ]; then
+            FPS_ARGS+=(--direct-desc-fastpath "$DIRECT_DESC_FASTPATH")
+          fi
           if [ -n "${ENV_OVERRIDES:-}" ]; then
-            OVR_FILE="$(mktemp)"
-            python3 - "$OVR_FILE" <<'PY'
-          import os, re, shlex, sys
-          from pathlib import Path
+            while IFS= read -r kv; do
+              [ -n "$kv" ] && FPS_ARGS+=(--env "$kv")
+            done < <(python3 - <<'PY'
+          import os, re, shlex
           KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-          pairs = []
           for raw_line in os.environ.get("ENV_OVERRIDES", "").splitlines():
               stripped = raw_line.strip()
               if not stripped or stripped.startswith("#"):
@@ -308,222 +342,36 @@ jobs:
               for tok in shlex.split(stripped):
                   if "=" not in tok:
                       raise SystemExit(f"ERROR: invalid env_overrides entry {tok!r}")
-                  k, v = tok.split("=", 1)
+                  k, _v = tok.split("=", 1)
                   if not KEY_RE.match(k):
                       raise SystemExit(f"ERROR: invalid env_overrides key {k!r}")
-                  pairs.append((k, v))
-          Path(sys.argv[1]).write_text("".join(f"export {k}={shlex.quote(v)}\n" for k, v in pairs), encoding="utf-8")
-          for k, v in pairs:
-              print(f"Applying env override: {k}={v}")
+                  print(tok)
           PY
-            source "$OVR_FILE"
-            rm -f "$OVR_FILE"
-          fi
-
-          SAMPLE_SLUG="$(basename "${SAMPLE_FILE:-going_under}" | sed -E 's/\.tar\.xz$//; s/\.gfxr$//; s/[^A-Za-z0-9._-]+/_/g')"
-          REPLAY_BIN="$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay"
-          REPLAY_ARGS=(
-            -m rebind --sync --remove-unsupported --swapchain offscreen
-            --screenshots "$SCREENSHOT_FRAMES"
-            --screenshot-dir "$PWD/prof_out/screenshots"
-            --screenshot-format png
-            --screenshot-prefix "${SAMPLE_SLUG:-going_under}_prof"
-            "$PWD/traces/sample.gfxr"
-          )
-
-          # Check if perf works on this runner
-          PERF_OK=0
-          if [ "$ENABLE_PERF" = "true" ] && command -v perf >/dev/null 2>&1; then
-            if perf record -F 99 -o "$PWD/prof_out/perf_probe.data" -- true >/dev/null 2>&1; then
-              PERF_OK=1
-              rm -f "$PWD/prof_out/perf_probe.data"
-            elif sudo -n perf record -F 99 -o "$PWD/prof_out/perf_probe.data" -- true >/dev/null 2>&1; then
-              PERF_OK=2
-              sudo rm -f "$PWD/prof_out/perf_probe.data"
-            fi
-          fi
-          echo "PERF_OK=$PERF_OK" | tee -a "$PWD/prof_out/env_info.txt"
-
-          TIME_WRAP=()
-          if [ -x /usr/bin/time ]; then
-            TIME_WRAP=(/usr/bin/time -v -o "$PWD/prof_out/time_v.txt")
-          fi
-
-          # Background periodic sampler (always collects RSS/CPU; also collects gdb backtraces if perf unavailable)
-          SAMPLER_PID=""
-          (
-            for i in $(seq 1 120); do
-              sleep 10
-              GPID="$(pgrep -x 'gfxrecon-replay' | tail -n 1 || true)"
-              [ -z "$GPID" ] && continue
-              {
-                echo "=== sample #$i @ $(date -u +%H:%M:%S) pid=$GPID ==="
-                ps -o pid,ppid,pcpu,pmem,rss,vsz,etime,stat,comm -p "$GPID" 2>/dev/null || true
-                if [ "$PERF_OK" -eq 0 ] && command -v gdb >/dev/null 2>&1; then
-                  sudo -n gdb -batch -ex "thread apply all bt 16" -p "$GPID" 2>&1 || \
-                    gdb -batch -ex "thread apply all bt 16" -p "$GPID" 2>&1 || true
-                fi
-              } >> "$PWD/prof_out/gdb_samples.txt"
-            done
-          ) &
-          SAMPLER_PID=$!
-
-          # Run replay (passing env explicitly inside sudo because sudo -E is disabled on Ubuntu runners)
-          REPLAY_ENV=(
-            "HOME=$HOME"
-            "VK_LOADER_LAYERS_DISABLE=~implicit~"
-            "VK_LOADER_LAYERS_ENABLE=VK_LAYER_BCN_BCnLayer"
-            "ENABLE_BCN_COMPUTE=1"
-            "VULKEND_HOST_ICD=$VULKEND_HOST_ICD"
-            "PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND"
-            "PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=$PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK"
-            "PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP"
-            "PANTHOR_STRICT_EMU=$PANTHOR_STRICT_EMU"
-            "PANTHOR_EXEC_DEBUG=$PANTHOR_EXEC_DEBUG"
-            "VULKEND_DEBUG=$VULKEND_DEBUG"
-            "VULKEND_PROFILE=$VULKEND_PROFILE"
-            "MALI_SO_DEBUG_FLAGS=$MALI_SO_DEBUG_FLAGS"
-            "MALI_KBASE_STUB_TRACE=$MALI_KBASE_STUB_TRACE"
-            "MALI_BIONIC_LOGCAT=$MALI_BIONIC_LOGCAT"
-            "MALI_AOT_ICD_LOG=$MALI_AOT_ICD_LOG"
-            "MALI_EMU_LOG_LEVEL=$MALI_EMU_LOG_LEVEL"
-          )
-          if [ "$DRIVER" = "panvk" ]; then
-            REPLAY_ENV+=(
-              "LD_LIBRARY_PATH=$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-              "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1"
-              "VK_ICD_FILENAMES=$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json"
-              "PANTHOR_EMU_FW_DIR=$PWD/firmware"
-              "LD_PRELOAD=$PWD/build/libpanthor_emu.so"
-            )
-          else
-            DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
-            SPV_LEGALIZE_DIR="$PWD/build/tools/spv_legalize_layer"
-            REPLAY_ENV+=(
-              "LD_LIBRARY_PATH=$DDK_DIR:$PWD/build/mali_kbase_ko:$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-              "VK_ADD_LAYER_PATH=$SPV_LEGALIZE_DIR${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
-              "VK_INSTANCE_LAYERS=VK_LAYER_PANTHOR_spv_legalize${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
-              "MALI_VULKAN_ICD_AUTO_BOOTSTRAP=1"
-              "MALI_VULKAN_ICD_DDK_SO=$DDK_DIR/libGLES_mali.so"
-              "VK_ICD_FILENAMES=$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json"
-              "LD_PRELOAD=$PWD/build/mali_kbase_ko/libmali_kbase_emu.so"
             )
           fi
-          if [ "$DUMP_SHADERS" = "true" ]; then
-            REPLAY_ENV+=("VALHALL2SPIRV_DUMP_DIR=$PWD/prof_out/shaders")
-          fi
-          if [ "$ENABLE_PERFETTO" = "true" ]; then
-            REPLAY_ENV+=("VULKEND_TRACE_JSON=$PWD/prof_out/perfetto_trace.json")
-          fi
-          if [ "$DIRECT_DESC_FASTPATH" = "0" ] || [ "$DIRECT_DESC_FASTPATH" = "1" ]; then
-            REPLAY_ENV+=("VULKEND_DIRECT_DESC_FASTPATH=$DIRECT_DESC_FASTPATH")
-          fi
-
-          # Also pass any extra env_overrides into REPLAY_ENV
-          while IFS='=' read -r k v; do
-            case "$k" in
-              PANTHOR_*|VULKEND_*|VALHALL2SPIRV_*|MALI_*|LP_*|MESA_*|GALLIVM_*|RADV_*)
-                REPLAY_ENV+=("$k=$v")
-                ;;
-            esac
-          done < <(env)
 
           start_ts=$(date +%s)
-          (
-            set -o pipefail
-            if [ "$PERF_OK" -eq 1 ]; then
-              perf record -F 99 -o "$PWD/prof_out/perf.data" -- \
-                env "${REPLAY_ENV[@]}" "${TIME_WRAP[@]}" timeout -s INT "$TIMEOUT_SECONDS" "$REPLAY_BIN" "${REPLAY_ARGS[@]}" 2>&1
-            elif [ "$PERF_OK" -eq 2 ]; then
-              sudo perf record -F 99 -o "$PWD/prof_out/perf.data" -- \
-                env "${REPLAY_ENV[@]}" "${TIME_WRAP[@]}" timeout -s INT "$TIMEOUT_SECONDS" "$REPLAY_BIN" "${REPLAY_ARGS[@]}" 2>&1
-            else
-              env "${REPLAY_ENV[@]}" "${TIME_WRAP[@]}" timeout -s INT "$TIMEOUT_SECONDS" "$REPLAY_BIN" "${REPLAY_ARGS[@]}" 2>&1
-            fi
-          ) | python3 -u -c '
-          import sys, time
-          t0 = time.monotonic()
-          for line in sys.stdin:
-              out = f"[{time.monotonic() - t0:7.2f}s] {line}"
-              sys.stdout.write(out)
-          ' | tee "$PWD/prof_out/replay_timestamped.log"
-          REPLAY_RC=${PIPESTATUS[0]}
+          python3 tools/gfxrecord/fps.py "${FPS_ARGS[@]}" "$PWD/traces/sample.gfxr"
+          REPLAY_RC=$?
           end_ts=$(date +%s)
-
-          if [ -n "$SAMPLER_PID" ]; then
-            kill "$SAMPLER_PID" 2>/dev/null || true
-            wait "$SAMPLER_PID" 2>/dev/null || true
-          fi
-
-          # Generate perf reports if perf.data was captured
-          if [ -s "$PWD/prof_out/perf.data" ]; then
-            PERF_CMD=(perf)
-            [ "$PERF_OK" -eq 2 ] && PERF_CMD=(sudo perf)
-            "${PERF_CMD[@]}" report -i "$PWD/prof_out/perf.data" --stdio --no-children --sort dso \
-              > "$PWD/prof_out/perf_dso.txt" 2>&1 || true
-            "${PERF_CMD[@]}" report -i "$PWD/prof_out/perf.data" --stdio --no-children --sort dso,symbol \
-              2>&1 | head -n 120 > "$PWD/prof_out/perf_top_symbols.txt" || true
-            # Keep artifact size small
-            rm -f "$PWD/prof_out/perf.data"
-          fi
-
-          # Generate Perfetto trace analysis if VULKEND_TRACE_JSON was captured
-          if [ -s "$PWD/prof_out/perfetto_trace.json" ] && [ -f "tools/analyze_vulkend_trace.py" ]; then
-            python3 tools/analyze_vulkend_trace.py --trace "$PWD/prof_out/perfetto_trace.json" \
-              > "$PWD/prof_out/perfetto_trace_analysis.md" 2>&1 || true
-          fi
 
           echo "elapsed_seconds=$((end_ts - start_ts))" >> "$GITHUB_OUTPUT"
           echo "exit_code=$REPLAY_RC" >> "$GITHUB_OUTPUT"
           ls -lh "$PWD/prof_out/screenshots" || true
+          ls -lh "$PWD/prof_out/"perfetto_trace*.json 2>/dev/null || true
           exit 0
 
-      - name: Analyze timestamp gaps and shader stats
+      - name: Print FPS attribution, timestamp gaps, and shader stats
         if: always()
         run: |
-          python3 - <<'PY' | tee "$PWD/prof_out/top_gaps.txt"
-          import glob, os, re
-          from pathlib import Path
-
-          log_path = Path("prof_out/replay_timestamped.log")
-          if not log_path.exists():
-              print("No replay_timestamped.log found.")
-              raise SystemExit(0)
-
-          lines = log_path.read_text(errors="replace").splitlines()
-          prev = None
-          gaps = []
-          for i, l in enumerate(lines):
-              m = re.match(r"\[ *(\d+\.\d+)s\] (.*)", l)
-              if not m:
-                  continue
-              t = float(m.group(1))
-              msg = m.group(2)
-              if prev is not None:
-                  dt = t - prev[0]
-                  if dt >= 1.0:
-                      gaps.append((dt, i, prev[0], prev[1][:110], msg[:110]))
-              prev = (t, msg)
-
-          print(f"Total log lines: {len(lines)}")
-          if prev:
-              print(f"Last timestamp: {prev[0]:.2f}s")
-          print("\n=== Top 35 time gaps (>= 1.0s) ===")
-          for dt, i, t_start, a, b in sorted(gaps, reverse=True)[:35]:
-              print(f"  {dt:7.2f}s (@{t_start:7.2f}s L{i}): {a!r} -> {b!r}")
-
-          print("\n=== Key events ===")
-          for l in lines:
-              if any(k in l for k in ["Load time", "Total time", "Measured FPS", "draws=205", "PROFILE", "profile", "srt_dir", "WritePngImage", "WriteBmpImage"]):
-                  print(" ", l[:180])
-
-          spvs = sorted(glob.glob("prof_out/shaders/*.spv"), key=os.path.getsize, reverse=True)
-          if spvs:
-              total_mb = sum(os.path.getsize(f) for f in spvs) / (1024 * 1024)
-              print(f"\n=== Dumped shaders: {len(spvs)} .spv files ({total_mb:.2f} MB) ===")
-              for f in spvs[:25]:
-                  print(f"  {os.path.getsize(f)/1024:6.1f} KB  {os.path.basename(f)}")
-          PY
+          if [ -s "$PWD/prof_out/frame_attribution.md" ]; then
+            cat "$PWD/prof_out/frame_attribution.md"
+          fi
+          if [ -s "$PWD/prof_out/top_gaps.txt" ]; then
+            cat "$PWD/prof_out/top_gaps.txt"
+          else
+            echo "No top_gaps.txt generated by fps.py."
+          fi
 
       - name: Standalone LVP Phase 1 (NIR) + Phase 2 (LLVM JIT) benchmark on all dumped shaders
         if: ${{ always() && inputs.dump_shaders }}
@@ -1253,6 +1101,10 @@ jobs:
             echo "- **Replay elapsed:** \`${ELAPSED_SECONDS:-?}s\`"
             echo "- **Replay exit code:** \`${EXIT_CODE:-?}\`"
             echo ""
+            if [ -s prof_out/frame_attribution.md ]; then
+              cat prof_out/frame_attribution.md
+              echo ""
+            fi
             if [ -s prof_out/perf_dso.txt ]; then
               echo "### perf DSO breakdown"
               echo '```'
