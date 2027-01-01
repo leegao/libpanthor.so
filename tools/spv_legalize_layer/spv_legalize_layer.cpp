@@ -22,6 +22,9 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
+#include <dlfcn.h>
+#include <link.h>
+
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -46,15 +49,120 @@ struct InstanceState {
     PFN_vkDestroyInstance destroy_instance = nullptr;
 };
 
+using MaliAotEntryFn = void (*)(void *);
+using MaliInvokeGuestFn = uint64_t (*)(MaliAotEntryFn fn,
+                                       uint64_t a0, uint64_t a1, uint64_t a2,
+                                       uint64_t a3, uint64_t a4,
+                                       uint64_t a5, uint64_t a6, uint64_t a7);
+
+struct AotFpBridge {
+    MaliInvokeGuestFn invoke_guest_fn = nullptr;
+    MaliAotEntryFn aot_cmd_set_depth_bias = nullptr;
+    MaliAotEntryFn aot_cmd_set_depth_bounds = nullptr;
+    MaliAotEntryFn aot_cmd_set_line_width = nullptr;
+};
+
 struct DeviceState {
     PFN_vkGetDeviceProcAddr next_gdpa = nullptr;
     PFN_vkDestroyDevice destroy_device = nullptr;
     PFN_vkCreateShaderModule create_shader_module = nullptr;
     PFN_vkDestroyShaderModule destroy_shader_module = nullptr;
     PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;
+    PFN_vkCmdSetDepthBias cmd_set_depth_bias = nullptr;
+    PFN_vkCmdSetDepthBounds cmd_set_depth_bounds = nullptr;
+    PFN_vkCmdSetLineWidth cmd_set_line_width = nullptr;
+    AotFpBridge aot_fp{};
     spv_legalize::LegalizeOptions legalize_opts{};
     std::unordered_map<uint64_t, SpirvBuffer> module_spv;
 };
+
+/*
+ * Workaround for prebuilt AOT ARM64->x86_64 Mali DDK ICD trampolines whose
+ * aapcs64TrampolineEntry<N> -> invokeAapcs64Raw12 zeroes AOTCPUState and only
+ * forwards integer x0..x7, dropping SysV x86_64 xmm0..xmm2 float parameters
+ * (so vkCmdSetDepthBias / vkCmdSetDepthBounds / vkCmdSetLineWidth receive 0.0f).
+ *
+ * We invoke the ICD's own exported mali_vulkan_icd_invoke_guest_fn with this
+ * tiny thunk: x0 carries VkCommandBuffer, x1..x3 carry up to 3 IEEE-754 float
+ * bit patterns, and x4 carries the aot_vkCmdSet* entry point. The thunk writes
+ * the floats into AAPCS64 v0.s0..v2.s0 (AOTCPUState offsets 0x110, 0x120, 0x130)
+ * and tail-calls the AOT guest entry point.
+ */
+constexpr size_t kAotCpuStateX1Off = 0x08u;
+constexpr size_t kAotCpuStateX2Off = 0x10u;
+constexpr size_t kAotCpuStateX3Off = 0x18u;
+constexpr size_t kAotCpuStateX4Off = 0x20u;
+constexpr size_t kAotCpuStateV0Off = 0x110u;
+constexpr size_t kAotCpuStateV1Off = 0x120u;
+constexpr size_t kAotCpuStateV2Off = 0x130u;
+
+void aot_fp_thunk(void *cpu_state) {
+    auto *b = static_cast<uint8_t *>(cpu_state);
+    uint64_t f0 = 0, f1 = 0, f2 = 0, target = 0;
+    std::memcpy(&f0, b + kAotCpuStateX1Off, sizeof(f0));
+    std::memcpy(&f1, b + kAotCpuStateX2Off, sizeof(f1));
+    std::memcpy(&f2, b + kAotCpuStateX3Off, sizeof(f2));
+    std::memcpy(&target, b + kAotCpuStateX4Off, sizeof(target));
+    const uint64_t zero = 0;
+    std::memcpy(b + kAotCpuStateX1Off, &zero, sizeof(zero));
+    std::memcpy(b + kAotCpuStateX2Off, &zero, sizeof(zero));
+    std::memcpy(b + kAotCpuStateX3Off, &zero, sizeof(zero));
+    std::memcpy(b + kAotCpuStateX4Off, &zero, sizeof(zero));
+    const uint32_t u0 = static_cast<uint32_t>(f0);
+    const uint32_t u1 = static_cast<uint32_t>(f1);
+    const uint32_t u2 = static_cast<uint32_t>(f2);
+    std::memcpy(b + kAotCpuStateV0Off, &u0, sizeof(u0));
+    std::memcpy(b + kAotCpuStateV1Off, &u1, sizeof(u1));
+    std::memcpy(b + kAotCpuStateV2Off, &u2, sizeof(u2));
+    if (target != 0u) {
+        reinterpret_cast<MaliAotEntryFn>(target)(cpu_state);
+    }
+}
+
+inline uint32_t f32_bits(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+bool fp_trampoline_enabled() {
+    const char *env = std::getenv("PANTHOR_SPV_LEGALIZE_FP_TRAMPOLINE");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+AotFpBridge detect_aot_fp_bridge() {
+    AotFpBridge out{};
+    if (!fp_trampoline_enabled()) return out;
+    struct Probe {
+        AotFpBridge *out;
+    } probe{&out};
+    dl_iterate_phdr(
+        [](struct dl_phdr_info *info, size_t, void *data) -> int {
+            if (!info || !info->dlpi_name || info->dlpi_name[0] == '\0') return 0;
+            if (!std::strstr(info->dlpi_name, "mali") || !std::strstr(info->dlpi_name, "icd"))
+                return 0;
+            void *h = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD);
+            if (!h) return 0;
+            auto invoke = reinterpret_cast<MaliInvokeGuestFn>(
+                dlsym(h, "mali_vulkan_icd_invoke_guest_fn"));
+            auto db = reinterpret_cast<MaliAotEntryFn>(dlsym(h, "aot_vkCmdSetDepthBias"));
+            if (invoke && db) {
+                auto *p = static_cast<Probe *>(data);
+                p->out->invoke_guest_fn = invoke;
+                p->out->aot_cmd_set_depth_bias = db;
+                p->out->aot_cmd_set_depth_bounds = reinterpret_cast<MaliAotEntryFn>(
+                    dlsym(h, "aot_vkCmdSetDepthBounds"));
+                p->out->aot_cmd_set_line_width = reinterpret_cast<MaliAotEntryFn>(
+                    dlsym(h, "aot_vkCmdSetLineWidth"));
+                dlclose(h);
+                return 1;
+            }
+            dlclose(h);
+            return 0;
+        },
+        &probe);
+    return out;
+}
 
 std::mutex g_mu;
 std::unordered_map<void *, InstanceState> g_instances;
@@ -222,6 +330,13 @@ VKAPI_ATTR VkResult VKAPI_CALL legalize_CreateDevice(VkPhysicalDevice physicalDe
         reinterpret_cast<PFN_vkCreateGraphicsPipelines>(
             next_gdpa(*pDevice, "vkCreateGraphicsPipelines"));
     st.legalize_opts = dev_opts;
+    st.cmd_set_depth_bias =
+        reinterpret_cast<PFN_vkCmdSetDepthBias>(next_gdpa(*pDevice, "vkCmdSetDepthBias"));
+    st.cmd_set_depth_bounds =
+        reinterpret_cast<PFN_vkCmdSetDepthBounds>(next_gdpa(*pDevice, "vkCmdSetDepthBounds"));
+    st.cmd_set_line_width =
+        reinterpret_cast<PFN_vkCmdSetLineWidth>(next_gdpa(*pDevice, "vkCmdSetLineWidth"));
+    st.aot_fp = detect_aot_fp_bridge();
 
     if (log_enabled()) {
         std::fprintf(stderr,
@@ -458,6 +573,92 @@ VKAPI_ATTR VkResult VKAPI_CALL legalize_CreateGraphicsPipelines(
     return res;
 }
 
+VKAPI_ATTR void VKAPI_CALL legalize_CmdSetDepthBias(
+    VkCommandBuffer commandBuffer,
+    float depthBiasConstantFactor,
+    float depthBiasClamp,
+    float depthBiasSlopeFactor) {
+    PFN_vkCmdSetDepthBias next_fn = nullptr;
+    MaliInvokeGuestFn aot_invoke = nullptr;
+    MaliAotEntryFn aot_fn = nullptr;
+    if (commandBuffer != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(g_mu);
+        auto it = g_devices.find(dispatch_key(commandBuffer));
+        if (it != g_devices.end()) {
+            next_fn = it->second.cmd_set_depth_bias;
+            aot_invoke = it->second.aot_fp.invoke_guest_fn;
+            aot_fn = it->second.aot_fp.aot_cmd_set_depth_bias;
+        }
+    }
+    if (aot_invoke && aot_fn && commandBuffer != VK_NULL_HANDLE) {
+        aot_invoke(&aot_fp_thunk,
+                   reinterpret_cast<uint64_t>(commandBuffer),
+                   static_cast<uint64_t>(f32_bits(depthBiasConstantFactor)),
+                   static_cast<uint64_t>(f32_bits(depthBiasClamp)),
+                   static_cast<uint64_t>(f32_bits(depthBiasSlopeFactor)),
+                   reinterpret_cast<uint64_t>(aot_fn),
+                   0u, 0u, 0u);
+        return;
+    }
+    if (next_fn) next_fn(commandBuffer, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
+}
+
+VKAPI_ATTR void VKAPI_CALL legalize_CmdSetDepthBounds(
+    VkCommandBuffer commandBuffer,
+    float minDepthBounds,
+    float maxDepthBounds) {
+    PFN_vkCmdSetDepthBounds next_fn = nullptr;
+    MaliInvokeGuestFn aot_invoke = nullptr;
+    MaliAotEntryFn aot_fn = nullptr;
+    if (commandBuffer != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(g_mu);
+        auto it = g_devices.find(dispatch_key(commandBuffer));
+        if (it != g_devices.end()) {
+            next_fn = it->second.cmd_set_depth_bounds;
+            aot_invoke = it->second.aot_fp.invoke_guest_fn;
+            aot_fn = it->second.aot_fp.aot_cmd_set_depth_bounds;
+        }
+    }
+    if (aot_invoke && aot_fn && commandBuffer != VK_NULL_HANDLE) {
+        aot_invoke(&aot_fp_thunk,
+                   reinterpret_cast<uint64_t>(commandBuffer),
+                   static_cast<uint64_t>(f32_bits(minDepthBounds)),
+                   static_cast<uint64_t>(f32_bits(maxDepthBounds)),
+                   0u,
+                   reinterpret_cast<uint64_t>(aot_fn),
+                   0u, 0u, 0u);
+        return;
+    }
+    if (next_fn) next_fn(commandBuffer, minDepthBounds, maxDepthBounds);
+}
+
+VKAPI_ATTR void VKAPI_CALL legalize_CmdSetLineWidth(
+    VkCommandBuffer commandBuffer,
+    float lineWidth) {
+    PFN_vkCmdSetLineWidth next_fn = nullptr;
+    MaliInvokeGuestFn aot_invoke = nullptr;
+    MaliAotEntryFn aot_fn = nullptr;
+    if (commandBuffer != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(g_mu);
+        auto it = g_devices.find(dispatch_key(commandBuffer));
+        if (it != g_devices.end()) {
+            next_fn = it->second.cmd_set_line_width;
+            aot_invoke = it->second.aot_fp.invoke_guest_fn;
+            aot_fn = it->second.aot_fp.aot_cmd_set_line_width;
+        }
+    }
+    if (aot_invoke && aot_fn && commandBuffer != VK_NULL_HANDLE) {
+        aot_invoke(&aot_fp_thunk,
+                   reinterpret_cast<uint64_t>(commandBuffer),
+                   static_cast<uint64_t>(f32_bits(lineWidth)),
+                   0u, 0u,
+                   reinterpret_cast<uint64_t>(aot_fn),
+                   0u, 0u, 0u);
+        return;
+    }
+    if (next_fn) next_fn(commandBuffer, lineWidth);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL legalize_EnumerateInstanceLayerProperties(
     uint32_t *pPropertyCount, VkLayerProperties *pProperties) {
     if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
@@ -490,6 +691,12 @@ legalize_GetDeviceProcAddr(VkDevice device, const char *pName) {
         return reinterpret_cast<PFN_vkVoidFunction>(legalize_DestroyShaderModule);
     if (std::strcmp(pName, "vkCreateGraphicsPipelines") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(legalize_CreateGraphicsPipelines);
+    if (std::strcmp(pName, "vkCmdSetDepthBias") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(legalize_CmdSetDepthBias);
+    if (std::strcmp(pName, "vkCmdSetDepthBounds") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(legalize_CmdSetDepthBounds);
+    if (std::strcmp(pName, "vkCmdSetLineWidth") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(legalize_CmdSetLineWidth);
 
     PFN_vkGetDeviceProcAddr next_gdpa = nullptr;
     if (device) {
@@ -519,6 +726,12 @@ legalize_GetInstanceProcAddr(VkInstance instance, const char *pName) {
         return reinterpret_cast<PFN_vkVoidFunction>(legalize_DestroyShaderModule);
     if (std::strcmp(pName, "vkCreateGraphicsPipelines") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(legalize_CreateGraphicsPipelines);
+    if (std::strcmp(pName, "vkCmdSetDepthBias") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(legalize_CmdSetDepthBias);
+    if (std::strcmp(pName, "vkCmdSetDepthBounds") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(legalize_CmdSetDepthBounds);
+    if (std::strcmp(pName, "vkCmdSetLineWidth") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(legalize_CmdSetLineWidth);
     if (std::strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(legalize_EnumerateInstanceLayerProperties);
 

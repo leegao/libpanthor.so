@@ -1316,6 +1316,9 @@ bool ShaderCache::try_create_graphics_gpl_locked(
         pr_key = gpl_hash_bytes(pr_key, &rs->cullMode, sizeof(VkCullModeFlags));
         pr_key = gpl_hash_bytes(pr_key, &rs->frontFace, sizeof(VkFrontFace));
         pr_key = gpl_hash_bytes(pr_key, &rs->depthBiasEnable, sizeof(VkBool32));
+        pr_key = gpl_hash_bytes(pr_key, &rs->depthBiasConstantFactor, sizeof(float));
+        pr_key = gpl_hash_bytes(pr_key, &rs->depthBiasClamp, sizeof(float));
+        pr_key = gpl_hash_bytes(pr_key, &rs->depthBiasSlopeFactor, sizeof(float));
         pr_key = gpl_hash_bytes(pr_key, &rs->lineWidth, sizeof(float));
     }
     pr_key = gpl_hash_dynamic_state(pr_key, pipe_ci_template->pDynamicState);

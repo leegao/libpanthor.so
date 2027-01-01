@@ -32,7 +32,7 @@ if(SPV_LEGALIZE_VULKAN_INCLUDE_DIR)
     target_compile_options(VkLayer_panthor_spv_legalize PRIVATE
         -Wall -Wextra -Wno-unused-parameter -fvisibility=hidden
     )
-    target_link_libraries(VkLayer_panthor_spv_legalize PRIVATE spv_legalize_pass pthread)
+    target_link_libraries(VkLayer_panthor_spv_legalize PRIVATE spv_legalize_pass pthread ${CMAKE_DL_LIBS})
 
     set(SPV_LEGALIZE_LAYER_LIB_PATH "${CMAKE_CURRENT_BINARY_DIR}/libVkLayer_panthor_spv_legalize.so")
     configure_file(
