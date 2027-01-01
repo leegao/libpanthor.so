@@ -2334,10 +2334,14 @@ static int csf_vulkend_hook_cb(void * /*user*/,
         return 0;
     }
 
-    /* Fail-closed fallback: if we speculatively routed a small dispatch of a large shader
-     * to nterp (NTERP_SMALL_LARGE_COMPUTE) and nterp faulted (e.g. unsupported/unmapped
-     * descriptor/BDA layout), retry via vulkend rather than silently dropping the dispatch. */
-    if (route_small_large_nterp) {
+    /* Opt-in fallback: retrying a faulting NTERP_SMALL_LARGE_COMPUTE dispatch via vulkend
+     * can trigger >140s Lavapipe LLVM JIT stalls on 280 KB+ compute shaders (e.g. DDK
+     * going_under 0x2662a90fb7e0302e). Keep disabled by default unless explicitly opted in. */
+    static const bool s_small_large_vulkend_retry = []() {
+        const char *env = std::getenv("PANTHOR_NTERP_SMALL_LARGE_VULKEND_RETRY");
+        return env && (env[0] == '1' || env[0] == 'y' || env[0] == 'Y');
+    }();
+    if (route_small_large_nterp && s_small_large_vulkend_retry) {
         if (dbg_lvl > 0 || strict_emu) {
             std::fprintf(stderr,
                          "[nterp_csf_bridge] [NTERP_FALLBACK] shader=0x%llx fault=%u pc=0x%llx va=0x%llx -> retrying via vulkend\n",

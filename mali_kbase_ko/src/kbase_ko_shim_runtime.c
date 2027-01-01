@@ -1573,6 +1573,9 @@ int kbase_ko_handle_cpu_fault(void *fault_addr, bool is_write)
 	if (ret != VM_FAULT_NOPAGE || inserts_after == inserts_before)
 		return -EFAULT;
 
+	extern void kbase_bo_gen_notify_cpu_touch(uint64_t va) __attribute__((weak));
+	if ((vma->vm_flags & VM_WRITE) && kbase_bo_gen_notify_cpu_touch)
+		kbase_bo_gen_notify_cpu_touch((uint64_t)page_addr);
 	__atomic_add_fetch(&g_kbase_demand_faults, 1, __ATOMIC_RELAXED);
 	return 0;
 }

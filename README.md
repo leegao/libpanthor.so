@@ -174,3 +174,7 @@ VULKEND_UNCAPPED=1 VULKEND_HOST_ICD=auto VULKEND_PROFILE=2 \
 # Faster run skipping raw RADV re-benchmarks
 ./tools/make_profile_bundle.sh --build --skip-raw
 ```
+
+---
+
+NOTE: Going under's remaining gaps are due to lack of VK_EXT_transform_feedback on panvk

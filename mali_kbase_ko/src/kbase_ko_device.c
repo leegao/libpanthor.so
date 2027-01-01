@@ -96,42 +96,134 @@ struct kbase_ko_tracked_vma {
 static pthread_mutex_t g_kbase_vma_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Phase 8D: Per-BO CPU-write generation tracking for Mali DDK (kbase). */
-#define KBASE_BO_GEN_SLOTS 1024
+#define KBASE_BO_GEN_SLOTS 4096
 struct kbase_bo_gen_entry {
-	bool in_use;
+	_Atomic uint32_t in_use;
+	uint64_t cookie;
 	uint64_t va_start;
 	uint64_t va_end;
+	uint64_t size_bytes;
 	uint64_t write_gen;
 	bool no_mmap;
+	_Atomic uint32_t cpu_touched;
 };
 static pthread_mutex_t g_kbase_bo_gen_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct kbase_bo_gen_entry g_kbase_bo_gen_slots[KBASE_BO_GEN_SLOTS];
 static _Atomic uint64_t g_kbase_bo_write_gen = 1;
 
-static void kbase_bo_gen_register(uint64_t va_start, uint64_t size_bytes, bool no_mmap)
+static void kbase_bo_gen_register(uint64_t gpu_va_or_cookie, uint64_t size_bytes, bool no_mmap, bool is_same_va)
 {
-	if (va_start == 0 || size_bytes == 0)
+	if (gpu_va_or_cookie == 0 || size_bytes == 0)
 		return;
-	uint64_t va_end = va_start + size_bytes;
+	uint64_t va_start = is_same_va ? 0ULL : gpu_va_or_cookie;
+	uint64_t va_end = is_same_va ? 0ULL : (gpu_va_or_cookie + size_bytes);
+	uint64_t cookie = is_same_va ? gpu_va_or_cookie : 0ULL;
 	pthread_mutex_lock(&g_kbase_bo_gen_lock);
 	int free_idx = -1;
 	for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
-		if (g_kbase_bo_gen_slots[i].in_use && g_kbase_bo_gen_slots[i].va_start == va_start) {
+		if (atomic_load_explicit(&g_kbase_bo_gen_slots[i].in_use, memory_order_relaxed) &&
+		    ((!is_same_va && g_kbase_bo_gen_slots[i].va_start == va_start) ||
+		     (is_same_va && g_kbase_bo_gen_slots[i].cookie == cookie))) {
+			atomic_store_explicit(&g_kbase_bo_gen_slots[i].in_use, 0, memory_order_release);
+			g_kbase_bo_gen_slots[i].va_start = va_start;
 			g_kbase_bo_gen_slots[i].va_end = va_end;
+			g_kbase_bo_gen_slots[i].size_bytes = size_bytes;
 			g_kbase_bo_gen_slots[i].no_mmap = no_mmap;
+			atomic_store_explicit(&g_kbase_bo_gen_slots[i].cpu_touched, 0, memory_order_relaxed);
 			g_kbase_bo_gen_slots[i].write_gen++;
+			atomic_store_explicit(&g_kbase_bo_gen_slots[i].in_use, 1, memory_order_release);
 			pthread_mutex_unlock(&g_kbase_bo_gen_lock);
 			return;
 		}
-		if (!g_kbase_bo_gen_slots[i].in_use && free_idx < 0)
+		if (!atomic_load_explicit(&g_kbase_bo_gen_slots[i].in_use, memory_order_relaxed) && free_idx < 0)
 			free_idx = i;
 	}
 	if (free_idx >= 0) {
-		g_kbase_bo_gen_slots[free_idx].in_use = true;
+		g_kbase_bo_gen_slots[free_idx].cookie = cookie;
 		g_kbase_bo_gen_slots[free_idx].va_start = va_start;
 		g_kbase_bo_gen_slots[free_idx].va_end = va_end;
+		g_kbase_bo_gen_slots[free_idx].size_bytes = size_bytes;
 		g_kbase_bo_gen_slots[free_idx].write_gen = 1;
 		g_kbase_bo_gen_slots[free_idx].no_mmap = no_mmap;
+		atomic_store_explicit(&g_kbase_bo_gen_slots[free_idx].cpu_touched, 0, memory_order_relaxed);
+		atomic_store_explicit(&g_kbase_bo_gen_slots[free_idx].in_use, 1, memory_order_release);
+	}
+	pthread_mutex_unlock(&g_kbase_bo_gen_lock);
+}
+
+/* Async-signal-safe: called from kbase_ko_handle_cpu_fault() on first CPU touch
+ * of a writable VMA (and from kbase_ko_lifted_mmap for pre-mapped UMM/USER_BUF). */
+void kbase_bo_gen_notify_cpu_touch(uint64_t va)
+{
+	if (va == 0)
+		return;
+	for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
+		if (!atomic_load_explicit(&g_kbase_bo_gen_slots[i].in_use, memory_order_acquire))
+			continue;
+		uint64_t s = g_kbase_bo_gen_slots[i].va_start;
+		uint64_t e = g_kbase_bo_gen_slots[i].va_end;
+		if (e != 0 && va >= s && va < e) {
+			atomic_store_explicit(&g_kbase_bo_gen_slots[i].cpu_touched, 1, memory_order_release);
+			atomic_fetch_add_explicit(&g_kbase_bo_write_gen, 1, memory_order_release);
+			return;
+		}
+	}
+}
+
+/* Bind SAME_VA cookie to its assigned GPU/CPU VA. Normal kbase VMAs start
+ * PROT_NONE until demand-faulted in kbase_ko_handle_cpu_fault(), so cpu_touched
+ * remains 0 until an actual CPU access occurs (or eager_cpu_mapped is true). */
+static void kbase_bo_gen_bind_mmap(uint64_t mmap_off, uint64_t mapped_va, size_t length, bool eager_cpu_mapped)
+{
+	if (mapped_va == 0 || length == 0)
+		return;
+	pthread_mutex_lock(&g_kbase_bo_gen_lock);
+	int free_idx = -1;
+	bool matched = false;
+	for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
+		if (!atomic_load_explicit(&g_kbase_bo_gen_slots[i].in_use, memory_order_relaxed)) {
+			if (free_idx < 0) free_idx = i;
+			continue;
+		}
+		if (mmap_off != 0 && g_kbase_bo_gen_slots[i].cookie == mmap_off) {
+			uint64_t sz = g_kbase_bo_gen_slots[i].size_bytes ? g_kbase_bo_gen_slots[i].size_bytes : (uint64_t)length;
+			atomic_store_explicit(&g_kbase_bo_gen_slots[i].in_use, 0, memory_order_release);
+			g_kbase_bo_gen_slots[i].va_start = mapped_va;
+			g_kbase_bo_gen_slots[i].va_end = mapped_va + sz;
+			g_kbase_bo_gen_slots[i].cookie = 0;
+			if (eager_cpu_mapped)
+				atomic_store_explicit(&g_kbase_bo_gen_slots[i].cpu_touched, 1, memory_order_relaxed);
+			g_kbase_bo_gen_slots[i].write_gen++;
+			atomic_store_explicit(&g_kbase_bo_gen_slots[i].in_use, 1, memory_order_release);
+			matched = true;
+			break;
+		}
+	}
+	if (!matched) {
+		for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
+			if (!atomic_load_explicit(&g_kbase_bo_gen_slots[i].in_use, memory_order_relaxed))
+				continue;
+			if (g_kbase_bo_gen_slots[i].va_end != 0 &&
+			    mmap_off >= g_kbase_bo_gen_slots[i].va_start &&
+			    mmap_off < g_kbase_bo_gen_slots[i].va_end) {
+				if (eager_cpu_mapped)
+					atomic_store_explicit(&g_kbase_bo_gen_slots[i].cpu_touched, 1, memory_order_release);
+				g_kbase_bo_gen_slots[i].write_gen++;
+				matched = true;
+				break;
+			}
+		}
+	}
+	if (!matched && free_idx >= 0) {
+		g_kbase_bo_gen_slots[free_idx].cookie = 0;
+		g_kbase_bo_gen_slots[free_idx].va_start = mapped_va;
+		g_kbase_bo_gen_slots[free_idx].va_end = mapped_va + (uint64_t)length;
+		g_kbase_bo_gen_slots[free_idx].size_bytes = (uint64_t)length;
+		g_kbase_bo_gen_slots[free_idx].write_gen = 1;
+		g_kbase_bo_gen_slots[free_idx].no_mmap = false;
+		/* Unmatched mmaps (e.g. MEM_IMPORT UMM/USER_BUF) are eagerly CPU-mapped. */
+		atomic_store_explicit(&g_kbase_bo_gen_slots[free_idx].cpu_touched, 1, memory_order_relaxed);
+		atomic_store_explicit(&g_kbase_bo_gen_slots[free_idx].in_use, 1, memory_order_release);
 	}
 	pthread_mutex_unlock(&g_kbase_bo_gen_lock);
 }
@@ -143,7 +235,7 @@ static bool kbase_bo_gen_lookup_range(uint64_t gpu_va, uint64_t *out_va_start, s
 	bool found = false;
 	pthread_mutex_lock(&g_kbase_bo_gen_lock);
 	for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
-		if (!g_kbase_bo_gen_slots[i].in_use)
+		if (!atomic_load_explicit(&g_kbase_bo_gen_slots[i].in_use, memory_order_relaxed))
 			continue;
 		if (gpu_va >= g_kbase_bo_gen_slots[i].va_start && gpu_va < g_kbase_bo_gen_slots[i].va_end) {
 			if (out_va_start)
@@ -166,12 +258,12 @@ static void kbase_bo_gen_bump_va(uint64_t gpu_va, bool remove_entry)
 	}
 	pthread_mutex_lock(&g_kbase_bo_gen_lock);
 	for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
-		if (!g_kbase_bo_gen_slots[i].in_use)
+		if (!atomic_load_explicit(&g_kbase_bo_gen_slots[i].in_use, memory_order_relaxed))
 			continue;
 		if (gpu_va >= g_kbase_bo_gen_slots[i].va_start && gpu_va < g_kbase_bo_gen_slots[i].va_end) {
 			g_kbase_bo_gen_slots[i].write_gen++;
 			if (remove_entry)
-				g_kbase_bo_gen_slots[i].in_use = false;
+				atomic_store_explicit(&g_kbase_bo_gen_slots[i].in_use, 0, memory_order_release);
 			break;
 		}
 	}
@@ -218,11 +310,12 @@ bool kbase_emu_lookup_bo_gen(uint64_t gpu_va, size_t len, uint64_t *out_gen, boo
 	uint64_t va_end = gpu_va + (uint64_t)len;
 	pthread_mutex_lock(&g_kbase_bo_gen_lock);
 	for (int i = 0; i < KBASE_BO_GEN_SLOTS; i++) {
-		if (!g_kbase_bo_gen_slots[i].in_use)
+		if (!atomic_load_explicit(&g_kbase_bo_gen_slots[i].in_use, memory_order_relaxed))
 			continue;
-		if (gpu_va >= g_kbase_bo_gen_slots[i].va_start && va_end <= g_kbase_bo_gen_slots[i].va_end) {
+		if (g_kbase_bo_gen_slots[i].va_end != 0 &&
+		    gpu_va >= g_kbase_bo_gen_slots[i].va_start && va_end <= g_kbase_bo_gen_slots[i].va_end) {
 			uint64_t g = g_kbase_bo_gen_slots[i].write_gen;
-			bool nm = g_kbase_bo_gen_slots[i].no_mmap;
+			bool nm = g_kbase_bo_gen_slots[i].no_mmap || (atomic_load_explicit(&g_kbase_bo_gen_slots[i].cpu_touched, memory_order_acquire) == 0);
 			pthread_mutex_unlock(&g_kbase_bo_gen_lock);
 			if (!nm)
 				g ^= (atomic_load_explicit(&g_kbase_bo_write_gen, memory_order_acquire) << 32);
@@ -1120,7 +1213,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 		if (ret == 0)
 			ret = kbase_ko_lifted_ioctl(kctx->lifted_ctx, KBASE_IOCTL_MEM_ALLOC, arg);
 		if (ret == 0) {
-			kbase_bo_gen_register(ma->out.gpu_va, req_vp * 4096ULL, (req_fl & (1ULL << 1)) == 0);
+			kbase_bo_gen_register(ma->out.gpu_va, req_vp * 4096ULL, (req_fl & (1ULL << 1)) == 0, ((ma->out.flags & (1ULL << 14)) != 0) || ((req_fl & (1ULL << 13)) != 0) || (ma->out.gpu_va >= 0x40000ULL && ma->out.gpu_va < 0x80000ULL));
 			kbase_ko_flush_tlb(kctx);
 			pthread_mutex_lock(&dev->lock);
 			dev->stats.mem_allocs++;
@@ -1144,7 +1237,7 @@ static int kbase_ko_ioctl_impl(struct kbase_ko_context *kctx, unsigned long req,
 			(unsigned long long)req_fl, (unsigned long long)req_fa,
 			(unsigned long long)(ret == 0 ? ma->out.gpu_va : 0ULL), ret);
 		if (ret == 0) {
-			kbase_bo_gen_register(ma->out.gpu_va, req_vp * 4096ULL, (req_fl & (1ULL << 1)) == 0);
+			kbase_bo_gen_register(ma->out.gpu_va, req_vp * 4096ULL, (req_fl & (1ULL << 1)) == 0, ((ma->out.flags & (1ULL << 14)) != 0) || ((req_fl & (1ULL << 13)) != 0) || (ma->out.gpu_va >= 0x40000ULL && ma->out.gpu_va < 0x80000ULL));
 			kbase_ko_flush_tlb(kctx);
 			pthread_mutex_lock(&dev->lock);
 			dev->stats.mem_allocs++;
@@ -1530,6 +1623,8 @@ void *kbase_ko_mmap(struct kbase_ko_context *kctx, void *addr, size_t length,
 	void *mapped = NULL;
 	int mrc = kbase_ko_lifted_mmap(kctx->lifted_ctx, addr, length, prot, flags, offset, &mapped);
 	if (mrc == 0) {
+		if (mapped)
+			kbase_bo_gen_bind_mmap(off, (uint64_t)(uintptr_t)mapped, length, false);
 		atomic_fetch_add_explicit(&g_kbase_bo_write_gen, 1, memory_order_release);
 		kbase_ko_flush_tlb(kctx);
 	}

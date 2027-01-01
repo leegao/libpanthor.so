@@ -2724,6 +2724,59 @@ int main() {
         std::printf("[PASS] v216: mixed Flat+Smooth Location 0 shadow-mirrors to Location 31 without VS flush clobber\n");
     }
 
+    {
+        /* v213 W2.4b: Fragment LD_TEX_IMM with frag_use_bda_tex=false lowers directly
+         * to OpImageFetch on the native 2D texture array (ddk going_under sets_bda_tex=0). */
+        const uint64_t fs_ld_tex_v213[] = {
+            0x486680283204c040ULL, /* LD_TEX_IMM dst=r0, tbl=4, idx=0, z=0 */
+            encode_vh_op(0x007fu /* BLEND */, 0u, 0u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.rt_count = 1u;
+        fopts.frag_use_bda_tex = false;
+        fopts.validate_spirv = true;
+
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_ld_tex_v213, 2u, fopts, spv, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        bool has_image_fetch = false;
+        for (size_t i = 5u; i < spv.size();) {
+            const uint32_t op = spv[i] & 0xFFFFu;
+            const uint32_t wc = spv[i] >> 16;
+            if (wc == 0u || i + wc > spv.size()) break;
+            if (op == 95u /* OpImageFetch */) has_image_fetch = true;
+            i += wc;
+        }
+        CHECK(has_image_fetch);
+        std::printf("[PASS] v213 W2.4b: Fragment LD_TEX_IMM native OpImageFetch spirv-val clean\n");
+    }
+
+    {
+        /* v213 W2.4a: Fragment TEX_FETCH with GPR handle discard bit (0x40) on r2 (s0=0x42)
+         * must strip bit 6 (& 0x3Fu) when reading the 64-bit register pair (r2, r3). */
+        const uint64_t fs_tex_gpr_discard_v213[] = {
+            0x0091c200000000c0ULL, /* MOV r2, #0 */
+            0x0091c300000000c0ULL, /* MOV r3, #0 */
+            0x0925408410480042ULL, /* TEX_FETCH dst=r0, s0=0x42 (r2 | discard) */
+            encode_vh_op(0x007fu /* BLEND */, 0u, 0u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.rt_count = 1u;
+        fopts.frag_use_bda_tex = false;
+        fopts.validate_spirv = true;
+
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        CHECK(v2s::vh_translate_shader_cfg(fs_tex_gpr_discard_v213, 4u, fopts, spv, nullptr, &diag) == v2s::VhCfgStatus::Ok);
+        std::printf("[PASS] v213 W2.4a: Fragment TEX_FETCH wide GPR handle discard-bit (0x42) spirv-val clean\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

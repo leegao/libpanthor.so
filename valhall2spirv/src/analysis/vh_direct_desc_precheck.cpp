@@ -176,6 +176,11 @@ void scan_cfg_direct_desc(const VhCfg &cfg,
             if (rule.dispatch == VH_LDISP_MEM &&
                 (rule.op == VH_LOP_LEA_TEX || rule.op == VH_LOP_LD_TEX ||
                  rule.op == VH_LOP_ST_CVT || rule.op == VH_LOP_LD_CVT)) {
+                if (rule.op == VH_LOP_LD_TEX && stage == VhShaderStage::Fragment &&
+                    ((rule.op_flags & 1u) != 0u)) {
+                    ++plan.tex_direct_ops;
+                    continue;
+                }
                 ++plan.tex_bda_only_ops;
                 continue;
             }

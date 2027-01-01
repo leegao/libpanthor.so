@@ -627,6 +627,8 @@ struct ResidentSurfaceEntry {
     /* Phase 6D: O(1) BO-generation & mprotect write-watch dirty tracking */
     uint64_t bo_gen = 0;
     bool bo_no_mmap = false;
+    uint64_t surfaces_ptab_hash = 0;
+    bool msaa_samples_valid = false;
     uint64_t uma_write_epoch = 0;
     void *watch_host_ptr = nullptr;
     size_t watch_len = 0;
@@ -879,6 +881,7 @@ struct VulkendEnvConfig {
     std::string dump_passes_dir;
     std::vector<std::pair<uint64_t, uint64_t>> dump_passes_seq_ranges;
     bool coalesce_draws = true;
+    bool batch_msaa = true;
     bool lazy_d2h = true;
     bool uma_zerocopy = true;
     bool bo_gen_tracking = true;
@@ -1007,6 +1010,7 @@ struct FrameSlot {
     std::vector<PooledImageEntry> deferred_images;
     std::vector<VkSampler> deferred_samplers;
     std::vector<VkFramebuffer> deferred_framebuffers;
+    std::vector<VkDescriptorSet> deferred_msaa_desc_sets;
     std::vector<std::pair<uint8_t *, size_t>> bda_snaps;
     std::vector<uint32_t> bda_as_nrs;
     struct DirectBufEntry {
@@ -1070,7 +1074,9 @@ struct TraceEvent {
 struct ActiveRenderPassState {
     bool open = false;
     uint32_t rt_count = 0;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageView color_views[VULKEND_MAX_COLOR_RTS] = {};
+    VkImageView msaa_color_views[VULKEND_MAX_COLOR_RTS] = {};
     VkImageView ds_view = VK_NULL_HANDLE;
     bool has_depth = false;
     bool has_stencil = false;
@@ -1159,6 +1165,7 @@ struct AsyncBatchState {
     std::vector<PooledImageEntry> deferred_images;
     std::vector<VkSampler> deferred_samplers;
     std::vector<VkFramebuffer> deferred_framebuffers;
+    std::vector<VkDescriptorSet> deferred_msaa_desc_sets;
     std::unordered_set<uint64_t> scanned_indirect_roots;
     std::unordered_set<uint64_t> scanned_fau_bda_bases;
     vulkend_fault_cb_t last_fault_cb = nullptr;
@@ -1221,6 +1228,8 @@ struct TransientAttachmentEntry {
     VkImageView view = VK_NULL_HANDLE;
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     uint64_t lru_tick = 0;
+    uint32_t last_rt_as_nr = UINT32_MAX;
+    uint64_t last_rt_guest_va = 0;
 };
 
 /** Exact overlap classification between a compute job and dirty resident surfaces. */

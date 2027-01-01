@@ -2047,6 +2047,7 @@ void VulkanRuntime::init_env_config() {
         }
     }
     env_.coalesce_draws = env_bool("VULKEND_COALESCE_DRAWS", true);
+    env_.batch_msaa = env_bool("VULKEND_BATCH_MSAA", true);
     env_.lazy_d2h = env_bool("VULKEND_LAZY_D2H", true);
     env_.uma_zerocopy = env_bool("VULKEND_UMA_ZEROCOPY", true);
     env_.bo_gen_tracking = env_bool("VULKEND_BO_GEN_TRACKING", true);
@@ -3831,6 +3832,12 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
         }
     }
     slot.deferred_samplers.clear();
+    if (!slot.deferred_msaa_desc_sets.empty() && msaa_ext_desc_pool_ != VK_NULL_HANDLE && vk_.free_desc_sets) {
+        vk_.free_desc_sets(device_, msaa_ext_desc_pool_,
+                           static_cast<uint32_t>(slot.deferred_msaa_desc_sets.size()),
+                           slot.deferred_msaa_desc_sets.data());
+    }
+    slot.deferred_msaa_desc_sets.clear();
     for (auto &pe : slot.deferred_images) {
         if (pe.format != VK_FORMAT_UNDEFINED && image_pool_.size() < 64u &&
             pe.image != VK_NULL_HANDLE && pe.view != VK_NULL_HANDLE && pe.mem != VK_NULL_HANDLE) {
@@ -4601,12 +4608,20 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     batch_.last_vs_fau_valid = false;
     batch_.last_fs_fau_valid = false;
     batch_.last_fault_fb_valid = false;
-    if (batch_uma_unbounded || !batch_.ssbos.empty()) {
+    if (batch_uma_unbounded) {
         ++uma_write_epoch_;
         for (auto &kv : resident_surfaces_) {
             kv.second.g2g_synced_clean = false;
         }
-    } else if (batch_uma_writes) {
+    } else if (batch_uma_writes || !batch_.ssbos.empty()) {
+        if (!batch_.ssbos.empty()) {
+            for (const auto &sb : batch_.ssbos) {
+                const uint64_t sb_end = (sb.guest_va <= UINT64_MAX - static_cast<uint64_t>(sb.size_bytes))
+                                            ? (sb.guest_va + static_cast<uint64_t>(sb.size_bytes))
+                                            : UINT64_MAX;
+                batch_uma_ranges.push_back({sb.as_nr, sb.guest_va, sb_end});
+            }
+        }
         invalidate_uma_overlapping_caches_locked(batch_uma_ranges);
     }
 
@@ -4617,6 +4632,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     auto deferred_imgs = std::move(batch_.deferred_images);
     auto deferred_samps = std::move(batch_.deferred_samplers);
     auto deferred_fbs = std::move(batch_.deferred_framebuffers);
+    auto deferred_msaa_sets = std::move(batch_.deferred_msaa_desc_sets);
     batch_.ssbos.clear();
     batch_.bda_snaps.clear();
     batch_.fault_checks.clear();
@@ -4624,6 +4640,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
     batch_.deferred_images.clear();
     batch_.deferred_samplers.clear();
     batch_.deferred_framebuffers.clear();
+    batch_.deferred_msaa_desc_sets.clear();
     batch_.scanned_indirect_roots.clear();
     batch_.scanned_fau_bda_bases.clear();
 
@@ -4640,6 +4657,12 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             }
         }
         deferred_samps.clear();
+        if (!deferred_msaa_sets.empty() && msaa_ext_desc_pool_ != VK_NULL_HANDLE && vk_.free_desc_sets) {
+            vk_.free_desc_sets(device_, msaa_ext_desc_pool_,
+                               static_cast<uint32_t>(deferred_msaa_sets.size()),
+                               deferred_msaa_sets.data());
+        }
+        deferred_msaa_sets.clear();
         for (auto &pe : deferred_imgs) {
             if (image_pool_.size() < 64u && pe.image != VK_NULL_HANDLE &&
                 pe.view != VK_NULL_HANDLE && pe.mem != VK_NULL_HANDLE) {
@@ -4746,6 +4769,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             slot.deferred_images = std::move(deferred_imgs);
             slot.deferred_samplers = std::move(deferred_samps);
             slot.deferred_framebuffers = std::move(deferred_fbs);
+            slot.deferred_msaa_desc_sets = std::move(deferred_msaa_sets);
             slot.bda_snaps = std::move(pending_bda_snaps);
             slot.bda_as_nrs = std::move(pending_bda_as);
             active_slot_ = (active_slot_ + 1u) % max_inflight_;
@@ -4896,6 +4920,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             slot.deferred_images = std::move(deferred_imgs);
             slot.deferred_samplers = std::move(deferred_samps);
             slot.deferred_framebuffers = std::move(deferred_fbs);
+            slot.deferred_msaa_desc_sets = std::move(deferred_msaa_sets);
             slot.bda_snaps = std::move(pending_bda_snaps);
             slot.bda_as_nrs = std::move(pending_bda_as);
             prof_totals_.batches++;
@@ -5224,6 +5249,15 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                         it->second.last_raw_guest_hash = fnv1a_bytes_64(hp, raw_bytes);
                     }
                     it->second.uma_write_epoch = uma_write_epoch_;
+                    if (env_.bo_gen_tracking && raw_bytes > 0u) {
+                        uint64_t bg = 0u;
+                        bool nm = false;
+                        if (vulkend_mem_lookup_bo_gen(mem_, swb.key.as_nr, swb.key.guest_va, raw_bytes, &bg, &nm)) {
+                            it->second.bo_gen = bg;
+                            it->second.bo_no_mmap = nm;
+                            it->second.surfaces_ptab_hash = 0u;
+                        }
+                    }
                     if (raw_bytes >= 4096u) {
                         arm_surface_write_watch_locked(&it->second, raw_bytes);
                     }
@@ -6113,6 +6147,8 @@ int VulkanRuntime::notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t siz
             e.last_guest_hash = 0u;
             e.last_raw_guest_hash = 0u;
             e.bo_gen = 0u;
+            e.surfaces_ptab_hash = 0u;
+            e.msaa_samples_valid = false;
             e.uma_write_epoch = 0u;
             e.last_verified_batch_seq = 0u;
             e.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -9233,7 +9269,9 @@ void VulkanRuntime::invalidate_guest_ranges(uint32_t as_nr,
     }
     srdt_batch_aliases_.clear();
 
-    ++uma_write_epoch_;
+    if (invalidate_all) {
+        ++uma_write_epoch_;
+    }
     if (mem_) {
         vulkend_mem_invalidate_bo_gen_tlb(mem_);
     }

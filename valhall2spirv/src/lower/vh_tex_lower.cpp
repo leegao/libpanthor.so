@@ -100,8 +100,12 @@ VhTexScanResult vh_scan_tex_usage(const VhCfg &cfg) noexcept {
             res.has_tex_ops = true;
         } else if (rule.dispatch == VH_LDISP_MEM && rule.op == VH_LOP_LD_TEX) {
             res.has_tex_ops = true;
-            res.uses_storage_img = true;
             const bool is_imm = (rule.op_flags & 1u) != 0u;
+            if (is_imm) {
+                res.uses_tex = true;
+                res.dim_mask |= (1u << static_cast<uint32_t>(VhTexDimKey::Dim2D));
+            }
+            res.uses_storage_img = true;
             const uint32_t idx = is_imm ? (static_cast<uint32_t>((insn.raw >> 20) & 0xFu) & 7u) : 0u;
             res.storage_img_mask |= (1u << idx);
         }
@@ -364,12 +368,16 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
     if (insn.num_srcs >= 1u && insn.src[0] != 0xFFu) {
         const SpvId h_lo = ctx.decode_src32(insn.src[0], insn.fau_page);
         const uint8_t s0 = insn.src[0];
-        const bool has_hi_pair = (s0 < 63u || (s0 >= 0x80u && s0 < 0xBFu));
-        const bool has_even_hi_pair = ((s0 & 1u) == 0u) && has_hi_pair;
+        const bool is_gpr = (s0 < 0x80u);
+        const uint8_t reg_idx = static_cast<uint8_t>(s0 & 0x3Fu);
+        const bool has_hi_pair = ((is_gpr && reg_idx < 63u) || (s0 >= 0x80u && s0 < 0xBFu));
+        const uint8_t hi_src = is_gpr ? static_cast<uint8_t>(reg_idx + 1u)
+                                      : static_cast<uint8_t>(s0 + 1u);
+        const bool has_even_hi_pair = (((is_gpr ? reg_idx : s0) & 1u) == 0u) && has_hi_pair;
         if (is_wide || is_dual) {
             SpvId h_hi = mod_.const_u32(0u);
             if (has_hi_pair) {
-                h_hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+                h_hi = ctx.decode_src32(hi_src, insn.fau_page);
             }
             if (is_dual) {
                 tex_idx = mod_.emit_bitwise_and(t_u32,
@@ -393,7 +401,7 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
             // 4-bit signed (dx, dy, dz) in [3:0], [7:4], [11:8] with upper bits [31:12] == 0.
             // TEX_FETCH uses compact src0[47:40] for MSAA sample index rather than inline offsets.
             if (!is_var_tex && lop != VH_LOP_TEX_FETCH && has_even_hi_pair) {
-                const SpvId cand_hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+                const SpvId cand_hi = ctx.decode_src32(hi_src, insn.fau_page);
                 if (cand_hi.raw() != mod_.const_u32(0u).raw()) {
                     inline_off_word = cand_hi;
                 }
@@ -684,20 +692,29 @@ bool VhTexLower::lower_ld_tex(VhLowerCtx &ctx, const VhInsn &insn, bool is_imm) 
     const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
 
     const uint8_t sr_out = (insn.dst < 64u) ? insn.dst : static_cast<uint8_t>((insn.raw >> 40) & 0x3Fu);
-    const uint32_t idx = is_imm ? (static_cast<uint32_t>((insn.raw >> 20) & 0xFu) & 7u) : 0u;
+    const uint32_t idx_full = is_imm ? static_cast<uint32_t>((insn.raw >> 20) & 0xFu) : 0u;
+    const uint32_t idx = idx_full & 7u;
     const SpvId xy = (insn.num_srcs >= 1u && insn.src[0] != 0xFFu)
                          ? ctx.decode_src32(insn.src[0], insn.fau_page)
                          : mod_.const_u32(0u);
     const SpvId x_i = mod_.emit_bitcast(t_i32, mod_.emit_bitwise_and(t_u32, xy, mod_.const_u32(0xFFFFu)));
     const SpvId y_i = mod_.emit_bitcast(t_i32, mod_.emit_shift_right_logical(t_u32, xy, mod_.const_u32(16u)));
     const SpvId coord = mod_.emit_composite_construct(t_v2i32, std::array<SpvId, 2>{x_i, y_i});
+    const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+    const uint32_t reg_fmt = static_cast<uint32_t>((insn.raw >> 24) & 7u);
+    const bool reg_w32 = !(reg_fmt == 3u || reg_fmt == 5u || reg_fmt == 7u);
 
-    if (idx < kMaxStorageImages && simg_vars_[idx].valid()) {
+    if (is_fragment_stage_ && is_imm && tex_arr_vars_[static_cast<uint32_t>(VhTexDimKey::Dim2D)].valid()) {
+        const SpvId img = load_sampled_image(VhTexDimKey::Dim2D, mod_.const_u32(idx_full));
+        const uint32_t lod_w[1] = {mod_.const_i32(0).raw()};
+        const SpvId texel = mod_.emit_image_fetch(t_v4f32, img, coord,
+                                                  spv::ImageOperandsMask::Lod, lod_w);
+        write_tex_result(ctx, sr_out, texel, (1u << vecsize) - 1u, reg_w32);
+    } else if (idx < kMaxStorageImages && simg_vars_[idx].valid()) {
         const SpvId img = mod_.emit_load(t_simg_2d_, simg_vars_[idx]);
         const SpvId texel = mod_.emit_image_read(t_v4f32, img, coord);
         used_simg_mask_ |= (1u << idx);
-        const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
-        write_tex_result(ctx, sr_out, texel, (1u << vecsize) - 1u, true);
+        write_tex_result(ctx, sr_out, texel, (1u << vecsize) - 1u, reg_w32);
     } else {
         for (uint32_t c = 0u; c < 4u && sr_out + c < 64u; ++c) {
             ctx.regs().write_gpr32(static_cast<uint8_t>(sr_out + c), mod_.const_u32(0u));
