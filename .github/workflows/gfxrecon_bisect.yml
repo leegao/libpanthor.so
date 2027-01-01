@@ -56,6 +56,21 @@ on:
         required: false
         default: true
         type: boolean
+      track_all_resources:
+        description: 'Opt-in: instrument and track ALL input/output SSBOs, textures, and attachments pass-by-pass'
+        required: false
+        default: false
+        type: boolean
+      spirv_reduce:
+        description: 'Opt-in: run spirv-reduce on the first diverging pass shader to shrink to a minimal repro'
+        required: false
+        default: false
+        type: boolean
+      spirv_reduce_step_limit:
+        description: 'Step limit passed to spirv-reduce when spirv_reduce=true'
+        required: false
+        default: '2000'
+        type: string
       exec_mode:
         description: 'Backend mode for bisection replays'
         required: false
@@ -370,6 +385,9 @@ jobs:
           FRAMES: ${{ inputs.frames || '1-1' }}
           EXEC_MODE: ${{ inputs.exec_mode || 'valhall2spirv' }}
           DUMP_RAW: ${{ github.event_name == 'workflow_dispatch' && inputs.dump_raw || true }}
+          TRACK_ALL_RESOURCES: ${{ github.event_name == 'workflow_dispatch' && inputs.track_all_resources || false }}
+          SPIRV_REDUCE: ${{ github.event_name == 'workflow_dispatch' && inputs.spirv_reduce || false }}
+          SPIRV_REDUCE_STEP_LIMIT: ${{ inputs.spirv_reduce_step_limit || '2000' }}
           EVAL_PRESETS: ${{ inputs.eval_presets || 'nonzero_fraction,finite_only,mean_rgb,flat_fill,hf_garbage' }}
           CUSTOM_EVAL_EXPR: ${{ inputs.custom_eval_expr || '' }}
         run: |
@@ -422,6 +440,9 @@ jobs:
           frames = os.environ["FRAMES"] or "1-1"
           exec_mode = os.environ["EXEC_MODE"] or "valhall2spirv"
           dump_raw = (os.environ.get("DUMP_RAW", "true").lower() == "true")
+          track_all = (os.environ.get("TRACK_ALL_RESOURCES", "false").lower() == "true")
+          spirv_reduce = (os.environ.get("SPIRV_REDUCE", "false").lower() == "true")
+          reduce_steps = (os.environ.get("SPIRV_REDUCE_STEP_LIMIT") or "2000").strip()
           raw_presets = os.environ.get("EVAL_PRESETS", "")
           custom_expr = (os.environ.get("CUSTOM_EVAL_EXPR") or "").strip()
 
@@ -462,6 +483,8 @@ jobs:
               ]
               if dump_raw:
                   cmd.append("--dump-raw")
+              if spirv_reduce and not track_all:
+                  cmd.extend(["--spirv-reduce", "--spirv-reduce-step-limit", reduce_steps])
               cmd.append("traces/sample.gfxr")
               print(f"\n>>> Running preset '{name}': {' '.join(cmd)}", flush=True)
               proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -484,6 +507,42 @@ jobs:
                   "frontier_seq": frontier,
                   "vs_hash": vs_hash,
                   "fs_hash": fs_hash,
+              })
+
+          # Optional full per-pass resource tracking mode (disabled by default).
+          if track_all:
+              track_cmd = [
+                  sys.executable, "tools/gfxrecord/bisect_passes.py",
+                  "--driver", driver,
+                  "--host", "lvp",
+                  "--backend", exec_mode,
+                  "--frames", frames,
+                  "--out-dir", str(out_dir),
+                  "--track-all-resources",
+              ]
+              if spirv_reduce:
+                  track_cmd.extend(["--spirv-reduce", "--spirv-reduce-step-limit", reduce_steps])
+              track_cmd.append("traces/sample.gfxr")
+              print(f"\n>>> Running track-all-resources: {' '.join(track_cmd)}", flush=True)
+              tproc = subprocess.run(track_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              tlog = tproc.stdout or ""
+              (out_dir / f"bisect_{sample}_{driver}_track_all_resources.log").write_text(tlog, encoding="utf-8")
+              t_frontier = "-"
+              t_fs = "-"
+              t_vs = "-"
+              for line in tlog.splitlines():
+                  if line.startswith("FIRST DIVERGENCE: seq="):
+                      t_frontier = line.split("seq=", 1)[1].split()[0]
+                  elif line.strip().startswith("fs_hash :"):
+                      t_fs = line.split(":", 1)[1].strip()
+                  elif line.strip().startswith("vs_hash :"):
+                      t_vs = line.split(":", 1)[1].strip()
+              results.append({
+                  "preset": "track_all_resources",
+                  "status": "FOUND" if t_frontier != "-" else ("OK" if tproc.returncode == 0 else f"ERR({tproc.returncode})"),
+                  "frontier_seq": t_frontier,
+                  "vs_hash": t_vs,
+                  "fs_hash": t_fs,
               })
 
           # Collect lightweight meta stats
@@ -542,6 +601,9 @@ jobs:
             bisect_out/bisect_summary_*.md
             bisect_out/meta_stats_*.json
             bisect_out/bisect_*.log
+            bisect_out/resource_trace.json
+            bisect_out/first_divergence.json
+            bisect_out/spirv_reduce/**
             bisect_out/probe/pass_*_meta.json
             bisect_out/probe/pass_*_rt*.ppm
           if-no-files-found: warn

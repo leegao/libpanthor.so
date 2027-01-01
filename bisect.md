@@ -202,6 +202,65 @@ def match_ref_rt0(ctx: PassContext) -> bool:
 
 ---
 
+## Full Per-Pass Resource Tracking (`--track-all-resources`, Opt-In)
+
+By default, `bisect_passes.py` runs lightweight metadata-only discovery plus targeted pixel probes. Pass `--track-all-resources` to instrument and record **all** input/output resources (textures, SSBOs, color render targets, and depth/stencil attachments) pass-by-pass into `<out-dir>/resource_trace.json`, and flag the **first divergence** in `<out-dir>/first_divergence.json`:
+
+```bash
+# Reference diff mode: compare every pass's inputs and outputs against a known-good dump dir
+python3 tools/gfxrecord/bisect_passes.py \
+  --driver ddk_r54p3 --host lvp --frames 1-1 \
+  --track-all-resources \
+  --ref-dump-dir /tmp/ref_panvk/resource_dumps \
+  --out-dir /tmp/bisect_track \
+  gfxr/sample.gfxr
+
+# Integrity-check mode (no reference): flags NaN/Inf and zeroed outputs with non-zero inputs
+python3 tools/gfxrecord/bisect_passes.py \
+  --driver ddk_r54p3 --host lvp --frames 1-1 \
+  --track-all-resources \
+  --out-dir /tmp/bisect_track \
+  gfxr/sample.gfxr
+```
+
+| Flag | Default | Purpose |
+| :--- | :--- | :--- |
+| `--track-all-resources` | off | Sets `PANTHOR_DUMP_PASSES_MODE=full`, `PANTHOR_DUMP_PASSES_ALL_RESOURCES=1`, `PANTHOR_DUMP_SSBOS=1`, `PANTHOR_DUMP_ATTACHMENTS=1`, `PANTHOR_DUMP_TEXTURES=1`, `PANTHOR_DUMP_RAW=1`, hashes every pass's inputs/outputs into `resource_trace.json`, and writes `first_divergence.json`. |
+| `--ref-dump-dir <dir>` | none | Reference dump directory to diff against (checks SHA-256, byte count, MAE / max error for `.ppm`, byte diff count for `.raw`/`.bin`). Flags `inputs_clean: true` when inputs match and outputs diverge. |
+| `--track-max-bytes <N>` | `0` (all) | Optional per-resource byte cap when computing SHA-256 digests. |
+
+> **Note on runtime support:** `src/vulkend/` natively emits `pass_XXXX_meta.json` (`textures`, `rts`, `ds`, `samplers`), `pass_XXXX_rt*.{ppm,raw}`, and `pass_XXXX_tex*.ppm` today. `bisect_passes.py --track-all-resources` also automatically tracks forward-compatible SSBO and depth/stencil dumps (`pass_XXXX_ssbo<N>[_in|_out].bin`, `pass_XXXX_ds.{raw,ppm}`, and metadata keys `ssbos` / `input_ssbos` / `output_ssbos` / `attachments`) as soon as the runtime emits them for those env vars.
+
+---
+
+## Optional `spirv-reduce` Minimization (`--spirv-reduce`, Opt-In)
+
+After finding a frontier / first diverging pass (in either standard bisect mode or `--track-all-resources`), pass `--spirv-reduce` to shrink the failing shader module to a minimal repro under `<out-dir>/spirv_reduce/`:
+
+```bash
+# Reduce using an explicit SPIR-V module and custom interestingness oracle
+python3 tools/gfxrecord/bisect_passes.py \
+  --driver ddk_r54p3 --host lvp --frames 1-1 \
+  --track-all-resources \
+  --ref-dump-dir /tmp/ref_panvk/resource_dumps \
+  --spirv-reduce \
+  --spirv-reduce-spv /tmp/failing_fs.spv \
+  --spirv-reduce-cmd 'my_repro_check.sh {spv}' \
+  --spirv-reduce-step-limit 2000 \
+  gfxr/sample.gfxr
+```
+
+| Flag | Default | Purpose |
+| :--- | :--- | :--- |
+| `--spirv-reduce` | off | Run `spirv-reduce` after flagging the first diverging pass. Writes `original.spv`, `reduced.spv`, `reduced.spvasm`, `interesting.sh`, `repro.sh`, and `reduce_summary.json`. |
+| `--spirv-reduce-spv <path>` | auto | Explicit `.spv` to reduce. If omitted, runs `replay.py --dump-spv` for the frontier pass and matches `fs_hash`. |
+| `--spirv-reduce-vs <path>` | none | Optional paired vertex `.spv` for graphics shader reduction via `tools/fuzzer/py/shrink_failure.py`. |
+| `--spirv-reduce-cmd <cmd>` | auto | Shell oracle command (`{spv}` or `$SPV` expands to candidate `.spv`). When omitted and `build/tools/fuzzer/panthor_fuzzer` exists, delegates to `tools/fuzzer/py/shrink_failure.py`; otherwise writes a ready-to-edit `interesting.sh` template. |
+| `--spirv-reduce-step-limit <N>` | `2000` | Step limit passed to `spirv-reduce`. |
+| `--spirv-reduce-out-dir <dir>` | `<out-dir>/spirv_reduce` | Output directory for reduction artifacts. |
+
+---
+
 ## CI Workflow: `gfxrecon_bisect.yml`
 
 You can trigger automatic bisection on any existing `vkcube_gfxrecon_panvk.yml` run via **Actions → GFXReconstruct Pass Bisect → Run workflow**:
@@ -210,5 +269,7 @@ You can trigger automatic bisection on any existing `vkcube_gfxrecon_panvk.yml` 
 - **`mae_threshold` / `max_err_threshold`**: Bisects every `DIFF` sample/driver **and** any `MATCH` sample/driver whose worst frame exceeds either threshold (defaults: `1.0` MAE, `32.0` max error).
 - **`eval_presets`**: Comma-separated presets run against the shared cached `meta/` directory (default: `nonzero_fraction>0.001,finite_only,mean_rgb>0.5,flat_fill,hf_garbage`).
 - **`custom_eval_expr`**: Optional inline expression passed as `--eval-expr`.
+- **`track_all_resources`**: Opt-in (`false` by default). Runs `--track-all-resources` pass-by-pass and uploads `resource_trace.json` + `first_divergence.json`.
+- **`spirv_reduce`** / **`spirv_reduce_step_limit`**: Opt-in (`false` by default, step limit `2000`). Runs `--spirv-reduce` on the first diverging pass and uploads `bisect_out/spirv_reduce/**`.
 
 Outputs are uploaded as `gfxrecon-bisect-<sample>-<driver>` and automatically collated into the rolling release when running **Publish GFXReconstruct Artifacts Release** (`include_bisect: true`).
