@@ -2564,6 +2564,166 @@ int main() {
         std::printf("[PASS] v192 P1b: general RT writeback swizzle 0xb08 (R,G,0,1) spirv-val clean\n");
     }
 
+    // v216: Mixed Flat + Smooth varyings packed in Location 0 (ARM DDK r54p3 pattern:
+    // flat uint instance_id at byte_off=0 + smooth vec3 normal at byte_off=4).
+    // Verify FS emits smooth Location 0 + Flat shadow Location 31, reports
+    // var_in_mixed_flat_mask=1, and IDVS VS mirrors Location 0 -> Location 31 once
+    // without clobbering Location 31 in emit_vertex_vary_flush().
+    {
+        const uint64_t fs_mixed_flat[] = {
+            // LD_VAR_BUF_IMM.f32 r0, src_fmt=1 (u32 -> Flat), vecsize=1, byte_off=0 (Location 0.x, Flat)
+            encode_vh_op(nterp::NTERP_OP_LD_VAR_BUF_IMM_f32_V11_13_1, 0u, 0xC0u, 0u, 0u, 0u,
+                         (1ULL << 24)),
+            // LD_VAR_BUF_IMM.f32 r1..r3, src_fmt=2 (f32 -> Smooth), vecsize=3 (2<<28), byte_off=4 (4<<8) (Location 0.yzw, Smooth)
+            encode_vh_op(nterp::NTERP_OP_LD_VAR_BUF_IMM_f32_V11_13_1, 1u, 0xC0u, 0u, 0u, 0u,
+                         (2ULL << 28) | (2ULL << 24) | (4ULL << 8)),
+            // BLEND r0..r3
+            encode_vh_op(0x007fu /* BLEND */, 0u, 0u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.rt_count = 1u;
+        fopts.validate_spirv = true;
+
+        std::vector<uint32_t> fspv;
+        v2s::VhCfgTranslateStats fstats{};
+        v2s::VhCfgDiag fdiag{};
+        auto fst = v2s::vh_translate_shader_cfg(fs_mixed_flat, 3u, fopts, fspv, &fstats, &fdiag);
+        if (fst != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "v216 mixed flat+smooth FS diag: %s\n", fdiag.message.c_str());
+        }
+        CHECK(fst == v2s::VhCfgStatus::Ok);
+
+        // Parse SPIR-V OpDecorate to verify Input Location 0 is smooth (no Flat) and
+        // shadow Input Location 31 has Flat decoration.
+        uint32_t loc0_id = 0u, loc31_id = 0u;
+        bool loc0_flat = false, loc31_flat = false;
+        std::vector<uint32_t> input_vars;
+        for (size_t i = 5u; i < fspv.size();) {
+            const uint32_t op = fspv[i] & 0xFFFFu;
+            const uint32_t wc = fspv[i] >> 16;
+            if (wc == 0u || i + wc > fspv.size()) break;
+            if (op == 59u /* OpVariable */ && wc >= 4u && fspv[i + 3u] == 1u /* Input */) {
+                input_vars.push_back(fspv[i + 2u]);
+            }
+            i += wc;
+        }
+        auto is_input = [&](uint32_t id) {
+            for (uint32_t v : input_vars) if (v == id) return true;
+            return false;
+        };
+        for (size_t i = 5u; i < fspv.size();) {
+            const uint32_t op = fspv[i] & 0xFFFFu;
+            const uint32_t wc = fspv[i] >> 16;
+            if (wc == 0u || i + wc > fspv.size()) break;
+            if (op == 71u /* OpDecorate */ && wc >= 4u && fspv[i + 2u] == 30u /* Location */) {
+                if (is_input(fspv[i + 1u])) {
+                    if (fspv[i + 3u] == 0u) loc0_id = fspv[i + 1u];
+                    if (fspv[i + 3u] == 31u) loc31_id = fspv[i + 1u];
+                }
+            }
+            i += wc;
+        }
+        CHECK(loc0_id != 0u);
+        CHECK(loc31_id != 0u);
+        for (size_t i = 5u; i < fspv.size();) {
+            const uint32_t op = fspv[i] & 0xFFFFu;
+            const uint32_t wc = fspv[i] >> 16;
+            if (wc == 0u || i + wc > fspv.size()) break;
+            if (op == 71u /* OpDecorate */ && wc >= 3u && fspv[i + 2u] == 14u /* Flat */) {
+                if (fspv[i + 1u] == loc0_id) loc0_flat = true;
+                if (fspv[i + 1u] == loc31_id) loc31_flat = true;
+            }
+            i += wc;
+        }
+        CHECK(!loc0_flat);
+        CHECK(loc31_flat);
+
+        // Verify IDVS Vertex shader mirrors Location 0 -> shadow Location 31 exactly once
+        // (no clobber from emit_vertex_vary_flush() iterating over shadow slot 31).
+        const uint16_t op_lea_buf = find_op_by_name("LEA_BUF_IMM");
+        const uint16_t op_store_i128 = find_op_by_name("STORE", "i128");
+        auto encode_lea = [&](uint32_t dst_reg, uint32_t idx_reg, uint32_t tbl, uint32_t idx) -> uint64_t {
+            uint64_t w = encode_vh_op(op_lea_buf, dst_reg, idx_reg, 0u, 0u, 0u);
+            w = (w & ~(0xFULL << 8)) | (static_cast<uint64_t>(tbl & 0xFu) << 8);
+            w = (w & ~(0xFULL << 12)) | (static_cast<uint64_t>(idx & 0xFu) << 12);
+            return w;
+        };
+        const uint64_t vs_pos[] = {
+            encode_lea(4u, 59u, 61u, 0u),
+            encode_vh_op(op_store_i128, 0u, 4u, 0u, 0u, 0u),
+        };
+        const uint64_t vs_vary[] = {
+            encode_lea(6u, 59u, 61u, 0u),
+            encode_vh_op(op_store_i128, 0u, 6u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions vopts{};
+        vopts.gpu_arch = 11u;
+        vopts.stage = v2s::VhShaderStage::Vertex;
+        vopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        vopts.vs_use_bda_attr = true;
+        vopts.idvs_screen_space_pos = false;
+        vopts.idvs_frag_var_mixed_flat_mask = 1u;
+        vopts.validate_spirv = true;
+        vopts.secondary_words = vs_vary;
+        vopts.secondary_word_count = 2u;
+
+        std::vector<uint32_t> vspv;
+        v2s::VhCfgDiag vdiag{};
+        auto vst = v2s::vh_translate_shader_cfg(vs_pos, 2u, vopts, vspv, nullptr, &vdiag);
+        if (vst != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "v216 mixed flat+smooth VS diag: %s\n", vdiag.message.c_str());
+        }
+        CHECK(vst == v2s::VhCfgStatus::Ok);
+
+        uint32_t vs_loc0_id = 0u;
+        uint32_t vs_loc31_id = 0u;
+        std::vector<uint32_t> vs_loc0_vals;
+        std::vector<uint32_t> vs_loc31_vals;
+        std::vector<uint32_t> output_vars;
+        for (size_t i = 5u; i < vspv.size();) {
+            const uint32_t op = vspv[i] & 0xFFFFu;
+            const uint32_t wc = vspv[i] >> 16;
+            if (wc == 0u || i + wc > vspv.size()) break;
+            if (op == 59u /* OpVariable */ && wc >= 4u && vspv[i + 3u] == 3u /* Output */) {
+                output_vars.push_back(vspv[i + 2u]);
+            }
+            i += wc;
+        }
+        auto is_output = [&](uint32_t id) {
+            for (uint32_t v : output_vars) if (v == id) return true;
+            return false;
+        };
+        for (size_t i = 5u; i < vspv.size();) {
+            const uint32_t op = vspv[i] & 0xFFFFu;
+            const uint32_t wc = vspv[i] >> 16;
+            if (wc == 0u || i + wc > vspv.size()) break;
+            if (op == 71u /* OpDecorate */ && wc >= 4u && vspv[i + 2u] == 30u /* Location */ &&
+                is_output(vspv[i + 1u])) {
+                if (vspv[i + 3u] == 0u) vs_loc0_id = vspv[i + 1u];
+                if (vspv[i + 3u] == 31u) vs_loc31_id = vspv[i + 1u];
+            }
+            i += wc;
+        }
+        CHECK(vs_loc0_id != 0u);
+        CHECK(vs_loc31_id != 0u);
+        for (size_t i = 5u; i < vspv.size();) {
+            const uint32_t op = vspv[i] & 0xFFFFu;
+            const uint32_t wc = vspv[i] >> 16;
+            if (wc == 0u || i + wc > vspv.size()) break;
+            if (op == 62u /* OpStore */ && wc >= 3u) {
+                if (vspv[i + 1u] == vs_loc0_id) vs_loc0_vals.push_back(vspv[i + 2u]);
+                if (vspv[i + 1u] == vs_loc31_id) vs_loc31_vals.push_back(vspv[i + 2u]);
+            }
+            i += wc;
+        }
+        CHECK(!vs_loc0_vals.empty());
+        CHECK(vs_loc31_vals == vs_loc0_vals);
+        std::printf("[PASS] v216: mixed Flat+Smooth Location 0 shadow-mirrors to Location 31 without VS flush clobber\n");
+    }
+
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

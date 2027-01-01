@@ -4098,6 +4098,9 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
             bool sets_bda_tex = false;
             uint32_t var_mask = 0u;
             uint32_t var_f16_mask = 0u;
+            uint8_t var_comp_flat[32] = {};
+            uint8_t var_comp_smooth[32] = {};
+            uint32_t var_mixed_flat_mask = 0u;
             bool has_var_tex_gpr = false;
             std::vector<VarTexFauOff> var_tex_fau_offs;
             std::vector<FragTexSite> tex_sites;
@@ -4189,22 +4192,35 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                         cs.reject_a = boff;
                         break;
                     }
+                    const bool is_flat = (std::strstr(nm, "FLAT") != nullptr) || (src_fmt == 0u || src_fmt == 1u);
                     if ((boff & 7u) == 4u) {
                         for (uint32_t c = 0u; c < vecsize; ++c) {
                             const uint32_t w = (boff / 4u) + c;
                             const uint32_t loc = (w / 4u) & 15u;
+                            const uint8_t cbit = static_cast<uint8_t>(1u << (w & 3u));
                             cs.var_mask |= (1u << loc);
+                            if (is_flat) cs.var_comp_flat[loc] |= cbit;
+                            else cs.var_comp_smooth[loc] |= cbit;
                         }
                     } else {
                         uint32_t loc = ((boff & 15u) != 0u) ? (16u + ((boff / 16u) & 15u)) : ((boff / 16u) & 15u);
+                        const uint32_t nwords = is_f16_fmt ? ((vecsize + 1u) / 2u) : vecsize;
+                        const uint8_t cmask = static_cast<uint8_t>((1u << std::min<uint32_t>(nwords, 4u)) - 1u);
                         if (is_f16_fmt) {
                             cs.var_f16_mask |= (1u << loc);
                         }
                         cs.var_mask |= (1u << loc);
+                        if (is_flat) cs.var_comp_flat[loc] |= cmask;
+                        else cs.var_comp_smooth[loc] |= cmask;
                     }
                 } else if (std::strncmp(nm, "LD_VAR_IMM", 10) == 0) {
                     uint32_t loc = static_cast<uint32_t>((raw >> 16) & 0xFu);
+                    const bool is_flat = (std::strstr(nm, "FLAT") != nullptr);
+                    const uint32_t vecsize = static_cast<uint32_t>(((raw >> 28) & 3u) + 1u);
+                    const uint8_t cmask = static_cast<uint8_t>((1u << std::min<uint32_t>(vecsize, 4u)) - 1u);
                     cs.var_mask |= (1u << loc);
+                    if (is_flat) cs.var_comp_flat[loc] |= cmask;
+                    else cs.var_comp_smooth[loc] |= cmask;
                 } else if (std::strncmp(nm, "TEX_SINGLE", 10) == 0 ||
                            std::strncmp(nm, "TEX_DUAL", 8) == 0 ||
                            std::strncmp(nm, "TEX_GRADIENT", 12) == 0 ||
@@ -4241,6 +4257,12 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                     ts.s0 = ts.has_s0 ? insn.src[0] : 0u;
                     ts.fau_page = insn.fau_page;
                     cs.tex_sites.push_back(ts);
+                }
+            }
+            for (uint32_t loc = 0u; loc < 16u; ++loc) {
+                if (cs.var_comp_flat[loc] != 0u && cs.var_comp_smooth[loc] != 0u &&
+                    ((cs.var_mask >> (31u - loc)) & 1u) == 0u) {
+                    cs.var_mixed_flat_mask |= (1u << loc);
                 }
             }
             auto [ins_it, _] = s_frag_scan_cache.insert_or_assign(frag_code_hash, std::move(cs));
@@ -5046,6 +5068,7 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 p.vs_vary_srt_table_count = d.vary_srt_va ? (d.vary_srt_count ? d.vary_srt_count : 8u) : 0u;
                 p.idvs_screen_space_pos = true;
                 p.idvs_frag_var_f16_mask = frag_var_f16_mask;
+                p.idvs_frag_var_mixed_flat_mask = fscan->var_mixed_flat_mask;
                 struct VsAttrStats {
                     std::atomic<uint64_t> total{0}, resolved{0}, non_imm{0}, reg_fmt{0}, src_reg{0};
                     std::atomic<uint64_t> srt_fail{0}, fmt_fail{0}, order_fail{0}, freq_fail{0}, conflict{0};

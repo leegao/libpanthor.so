@@ -462,6 +462,97 @@ static void run_live_gpu_suite(bool enable_bda_tlb) {
         CHECK(fr.faults[0].kind == VULKEND_FAULT_MMU_TRANSLATION);
     }
 
+    // Case 5 (W6.5): ATOM_RETURN.i32 at ARM Valhall bit-63 null/discard sentinel
+    // (0x8000000000000000 & +0x10) must drop the atomic and return 0 with 0 faults,
+    // while valid mapped VA increments and returns old value, and VA=0x0 still faults.
+    {
+        auto encode_atom_ret = [&](uint8_t sr_in, uint8_t sr_out, uint8_t addr_src, uint32_t sub_opc) -> uint64_t {
+            uint64_t extra = (static_cast<uint64_t>(sr_out & 0x3Fu) << 16) |
+                             (static_cast<uint64_t>(sub_opc & 0xFu) << 22);
+            return encode_vh_op(nterp::NTERP_OP_ATOM_RETURN_i32, sr_in, addr_src, 0u, 0u, 0u, extra);
+        };
+        // r10:r11 = LEA_BUF_IMM(tbl=0, idx=0) (target_va)
+        // r14:r15 = LEA_BUF_IMM(tbl=0, idx=1) (out_va)
+        // r8 = gid.x + 5 (= 5 for wg_x=1)
+        // r12 = ATOM_RETURN.i32(add, r10:r11, r8)
+        // STORE.i32(r14:r15, r12)
+        const uint64_t atom_prog[6] = {
+            encode_vh_op(nterp::NTERP_OP_IADD_u32, 9u, 60u, 60u, 0u, 0u),
+            encode_lea_buf_imm(10u, 9u, 0u, 0u, 0u),
+            encode_lea_buf_imm(14u, 9u, 0u, 1u, 0u),
+            encode_vh_op(nterp::NTERP_OP_IADD_IMM_i32, 8u, 60u, 0u, 5u, 0u),
+            encode_atom_ret(8u, 12u, 10u, 0u /* add */),
+            encode_vh_op(nterp::NTERP_OP_STORE_i32, 12u, 14u, 0u, 0u, 15u),
+        };
+        const uint64_t atom_bin_va = bin_va + 256u;
+        const uint64_t atom_spd_va = spd_va + 64u;
+        std::memcpy(bin_host + 256u, atom_prog, sizeof(atom_prog));
+        uint32_t atom_spd[8] = {};
+        atom_spd[0] = 8u | (1u << 4);
+        atom_spd[2] = static_cast<uint32_t>(atom_bin_va);
+        atom_spd[3] = static_cast<uint32_t>(atom_bin_va >> 32);
+        std::memcpy(spd_host + 64u, atom_spd, sizeof(atom_spd));
+
+        auto run_atom = [&](uint64_t target_va, uint64_t dst_va, bool expect_ok) {
+            uint32_t bufs[16] = {};
+            bufs[0] = 9u | (1u << 4); bufs[1] = 4u;
+            bufs[2] = static_cast<uint32_t>(target_va); bufs[3] = static_cast<uint32_t>(target_va >> 32);
+            bufs[8] = 9u | (1u << 4); bufs[9] = 4u;
+            bufs[10] = static_cast<uint32_t>(dst_va); bufs[11] = static_cast<uint32_t>(dst_va >> 32);
+            std::memcpy(tbl_host, bufs, sizeof(bufs));
+
+            uint32_t regs[96] = {};
+            regs[32] = 1u; regs[33] = 1u; regs[34] = 1u;
+            regs[40] = static_cast<uint32_t>(atom_spd_va);
+            regs[41] = static_cast<uint32_t>(atom_spd_va >> 32);
+            regs[44] = static_cast<uint32_t>(fau_va);
+            regs[45] = static_cast<uint32_t>(fau_va >> 32);
+            regs[46] = static_cast<uint32_t>(srdt_va);
+            regs[47] = static_cast<uint32_t>(srdt_va >> 32);
+            regs[48] = 128u;
+            regs[49] = 1u;
+
+            int rc1 = vulkend_exec_cs_compute(dev, 0u, 0x04u, regs, 96u);
+            int rc2 = vulkend_flush_pending(dev);
+            if (expect_ok) {
+                if (rc1 != 0 || rc2 != 0) {
+                    std::fprintf(stderr, "atom dispatch failed: target=0x%llx rc1=%d rc2=%d faults=%zu\n",
+                                 (unsigned long long)target_va, rc1, rc2, fr.faults.size());
+                    CHECK(false);
+                }
+            }
+        };
+
+        auto *in_u32 = reinterpret_cast<uint32_t *>(in_pg0);
+        auto *out_u32 = reinterpret_cast<uint32_t *>(out_pg0);
+
+        // Valid mapped VA: 40 + 5 -> mem=45, ret=40, 0 faults.
+        fr.faults.clear();
+        in_u32[0] = 40u;
+        out_u32[0] = 0xDEADBEEFu;
+        run_atom(in_va, out_va, true);
+        CHECK(fr.faults.empty());
+        CHECK(in_u32[0] == 45u);
+        CHECK(out_u32[0] == 40u);
+
+        // Bit-63 sentinels: atomic dropped, returns 0, 0 faults.
+        const uint64_t sentinels[2] = {0x8000000000000000ULL, 0x8000000000000010ULL};
+        for (uint64_t sva : sentinels) {
+            fr.faults.clear();
+            out_u32[0] = 0xCAFEBABEu;
+            run_atom(sva, out_va, true);
+            CHECK(fr.faults.empty());
+            CHECK(out_u32[0] == 0u);
+        }
+
+        // Genuine null VA=0x0 must still raise an MMU translation fault.
+        fr.faults.clear();
+        run_atom(0x0ULL, out_va, false);
+        CHECK(!fr.faults.empty());
+        CHECK(fr.faults[0].fault_va == 0x0ULL);
+        CHECK(fr.faults[0].kind == VULKEND_FAULT_MMU_TRANSLATION);
+    }
+
     munmap(slab, kSlabBytes);
     vulkend_device_destroy(dev);
     unsetenv("VULKEND_BDA_TLB");

@@ -145,6 +145,7 @@ static int v2s_translate_to_spirv(void *ctx,
         (req->idvs_depth_clamp_enable ? 0xDC1A4902u : 0u) ^
         (req->idvs_vary_fau_offset_words * 0x01000193u) ^
         (req->idvs_frag_var_f16_mask * 0x9E3779B1u) ^
+        (req->idvs_frag_var_mixed_flat_mask * 0x85EBCA6Bu) ^
         ((uint32_t)req->frag_rt_uint_mask * 0x85EBCA6Bu) ^
         (((uint32_t)(req->frag_rt_swizzle[0] ? (req->frag_rt_swizzle[0] & 0xFFFu) : 0x688u) |
           ((uint32_t)(req->frag_rt_swizzle[1] ? (req->frag_rt_swizzle[1] & 0xFFFu) : 0x688u) << 16)) * 0x9E3779B9u) ^

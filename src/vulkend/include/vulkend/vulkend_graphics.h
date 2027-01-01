@@ -282,6 +282,7 @@ typedef struct vulkend_graphics_pass {
     uint32_t vs_vary_fau_word_count;
     bool idvs_screen_space_pos;        /* Position shader ST_CVT outputs Mali screen-space (sx, sy, z, 1/w) */
     uint32_t idvs_frag_var_f16_mask;   /* Bitmask of varying locations packed as f16x4 in vary_code ST_CVT */
+    uint32_t idvs_frag_var_mixed_flat_mask; /* Bitmask of loc 0..15 with mixed flat+smooth components in FS */
 
     /* Optional sub-rectangle render area (extent == {0,0} defaults to full {width, height}) */
     VkRect2D render_area;

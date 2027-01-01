@@ -21,7 +21,9 @@ struct VhGfxScanResult {
     uint32_t attr_in_loc_mask = 0u;   // Vertex Input Locations 0..15 read by LD_ATTR*
     uint32_t var_out_loc_mask = 0u;   // Vertex Output Locations 0..15 written by ST_CVT (IDVS varying)
     uint32_t var_in_loc_mask = 0u;    // Fragment Input Locations 0..15 read by LD_VAR* or VAR_TEX*
-    uint32_t var_in_flat_mask = 0u;   // Subset of var_in_loc_mask with Flat interpolation
+    uint32_t var_in_flat_mask = 0u;   // Subset of var_in_loc_mask with any Flat component
+    std::array<uint8_t, 32> var_in_comp_flat_mask{};    // Per-location 4-bit Flat component mask
+    std::array<uint8_t, 32> var_in_comp_smooth_mask{};  // Per-location 4-bit Smooth component mask
     bool uses_frag_coord = false;
     bool uses_front_facing = false;
     bool uses_primitive_id = false;
@@ -73,6 +75,7 @@ public:
                bool idvs_depth_clamp_enable = false,
                uint32_t idvs_meta_fau_offset_words = 0u,
                uint32_t idvs_frag_var_f16_mask = 0u,
+               uint32_t idvs_frag_var_mixed_flat_mask = 0u,
                SpvId fau_buf = SpvId{0u},
                SpvTypeId t_ptr_ssbo_u32 = SpvTypeId{0u},
                uint8_t frag_rt_uint_mask = 0u,
@@ -193,6 +196,7 @@ private:
     bool idvs_depth_clamp_enable_ = false;
     uint32_t idvs_meta_fau_offset_words_ = 0u;
     uint32_t idvs_frag_var_f16_mask_ = 0u;
+    uint32_t idvs_frag_var_mixed_flat_mask_ = 0u;
     uint8_t frag_rt_uint_mask_ = 0u;
     std::array<uint16_t, kMaxColorRts> frag_rt_swizzle_ = {
         0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u};
@@ -216,6 +220,7 @@ private:
     SpvId gl_frag_depth_out_{0u};
     SpvId gl_frag_stencil_out_{0u};
     std::array<SpvId, kMaxLocations> var_in_vars_;
+    std::array<SpvId, 16> var_in_flat_shadow_vars_;
     std::array<SpvId, kMaxColorRts> color_out_vars_;
     SpvTypeId t_subpass_img_{0u};
     std::array<SpvId, kMaxColorRts> subpass_input_vars_;

@@ -163,21 +163,32 @@ void scan_cfg_gfx(const VhCfg &cfg,
                 const uint32_t byte_off = decode_ld_var_byte_off(insn, rule, gpu_arch);
                 const bool is_buf_imm = (rule.op_flags & 16u) != 0u;
                 const bool is_flat = decode_ld_var_is_flat(insn, rule);
+                const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
+                const bool is_f16 = (rule.op_flags & 8u) != 0u;
+                const uint32_t nwords = is_f16 ? ((vecsize + 1u) / 2u) : vecsize;
                 if (is_buf_imm && (byte_off & 7u) == 4u) {
-                    const uint32_t vecsize = static_cast<uint32_t>(((insn.raw >> 28) & 3u) + 1u);
-                    const bool is_f16 = (rule.op_flags & 8u) != 0u;
-                    const uint32_t nwords = is_f16 ? ((vecsize + 1u) / 2u) : vecsize;
                     for (uint32_t c = 0u; c < nwords; ++c) {
                         const uint32_t w = (byte_off / 4u) + c;
                         const uint32_t loc = (w / 4u) & 15u;
+                        const uint8_t comp_bit = static_cast<uint8_t>(1u << (w & 3u));
                         res.var_in_loc_mask |= (1u << loc);
-                        if (is_flat) res.var_in_flat_mask |= (1u << loc);
+                        if (is_flat) {
+                            res.var_in_flat_mask |= (1u << loc);
+                            res.var_in_comp_flat_mask[loc] |= comp_bit;
+                        } else {
+                            res.var_in_comp_smooth_mask[loc] |= comp_bit;
+                        }
                     }
                 } else {
                     const uint32_t loc = decode_ld_var_loc(insn, rule, gpu_arch);
                     res.var_in_loc_mask |= (1u << loc);
+                    const uint32_t clamped = std::min<uint32_t>(nwords, 4u);
+                    const uint8_t comp_mask = static_cast<uint8_t>((1u << clamped) - 1u);
                     if (is_flat) {
                         res.var_in_flat_mask |= (1u << loc);
+                        res.var_in_comp_flat_mask[loc] |= comp_mask;
+                    } else {
+                        res.var_in_comp_smooth_mask[loc] |= comp_mask;
                     }
                 }
                 break;
@@ -226,6 +237,11 @@ VhGfxScanResult vh_scan_gfx_usage(const VhCfg &primary_cfg,
                                   bool vs_use_bda_attr) noexcept {
     VhGfxScanResult res{};
     res.var_in_loc_mask = extra_var_in_loc_mask;
+    for (uint32_t loc = 0u; loc < 32u; ++loc) {
+        if (((extra_var_in_loc_mask >> loc) & 1u) != 0u) {
+            res.var_in_comp_smooth_mask[loc] |= 0xFu;
+        }
+    }
     scan_cfg_gfx(primary_cfg, false, stage, gpu_arch, vs_use_bda_attr, res);
     if (secondary_cfg) {
         scan_cfg_gfx(*secondary_cfg, true, stage, gpu_arch, vs_use_bda_attr, res);
@@ -263,6 +279,7 @@ VhGfxLower::VhGfxLower(SpvModule &mod,
                        bool idvs_depth_clamp_enable,
                        uint32_t idvs_meta_fau_offset_words,
                        uint32_t idvs_frag_var_f16_mask,
+                       uint32_t idvs_frag_var_mixed_flat_mask,
                        SpvId fau_buf,
                        SpvTypeId t_ptr_ssbo_u32,
                        uint8_t frag_rt_uint_mask,
@@ -278,6 +295,7 @@ VhGfxLower::VhGfxLower(SpvModule &mod,
       idvs_depth_clamp_enable_(idvs_depth_clamp_enable),
       idvs_meta_fau_offset_words_(idvs_meta_fau_offset_words),
       idvs_frag_var_f16_mask_(idvs_frag_var_f16_mask),
+      idvs_frag_var_mixed_flat_mask_(idvs_frag_var_mixed_flat_mask),
       frag_rt_uint_mask_(frag_rt_uint_mask),
       frag_rt_swizzle_(frag_rt_swizzle),
       fau_buf_(fau_buf),
@@ -325,6 +343,14 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
         if (debug_symbols_) mod_.debug_name(gl_instance_index_in_, "gl_InstanceIndex");
         out_interface.push_back(gl_instance_index_in_);
 
+        uint32_t eff_var_out_mask = scan_.var_out_loc_mask;
+        for (uint32_t loc = 0u; loc < 16u; ++loc) {
+            if (((scan_.var_out_loc_mask >> loc) & 1u) != 0u &&
+                ((idvs_frag_var_mixed_flat_mask_ >> loc) & 1u) != 0u &&
+                ((scan_.var_out_loc_mask >> (31u - loc)) & 1u) == 0u) {
+                eff_var_out_mask |= (1u << (31u - loc));
+            }
+        }
         for (uint32_t loc = 0u; loc < kMaxLocations; ++loc) {
             if (((scan_.attr_in_loc_mask >> loc) & 1u) != 0u) {
                 attr_in_vars_[loc] = mod_.emit_global_variable(t_ptr_in_v4f, spv::StorageClass::Input);
@@ -336,7 +362,7 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
                 }
                 out_interface.push_back(attr_in_vars_[loc]);
             }
-            if (((scan_.var_out_loc_mask >> loc) & 1u) != 0u) {
+            if (((eff_var_out_mask >> loc) & 1u) != 0u) {
                 var_out_vars_[loc] = mod_.emit_global_variable(t_ptr_out_v4f, spv::StorageClass::Output);
                 mod_.decorate_u32(var_out_vars_[loc], spv::Decoration::Location, loc);
                 if (debug_symbols_) {
@@ -392,9 +418,14 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
         }
         for (uint32_t loc = 0u; loc < kMaxLocations; ++loc) {
             if (((scan_.var_in_loc_mask >> loc) & 1u) == 0u) continue;
+            const uint8_t flat_m = scan_.var_in_comp_flat_mask[loc];
+            const uint8_t smooth_m = scan_.var_in_comp_smooth_mask[loc];
+            const bool split_shadow =
+                (flat_m != 0u && smooth_m != 0u && loc < 16u &&
+                 ((scan_.var_in_loc_mask >> (31u - loc)) & 1u) == 0u);
             var_in_vars_[loc] = mod_.emit_global_variable(t_ptr_in_v4f, spv::StorageClass::Input);
             mod_.decorate_u32(var_in_vars_[loc], spv::Decoration::Location, loc);
-            if (((scan_.var_in_flat_mask >> loc) & 1u) != 0u) {
+            if (flat_m != 0u && !split_shadow) {
                 mod_.decorate(var_in_vars_[loc], spv::Decoration::Flat);
             }
             if (debug_symbols_) {
@@ -403,6 +434,21 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
                 mod_.debug_name(var_in_vars_[loc], nm);
             }
             out_interface.push_back(var_in_vars_[loc]);
+            if (split_shadow) {
+                // Mirror flat components onto unused shadow Location (31 - loc) with Flat
+                // decoration so smooth components on Location loc remain perspective-interpolated
+                // without violating Vulkan's per-Location uniform interpolation rule.
+                const SpvId sv = mod_.emit_global_variable(t_ptr_in_v4f, spv::StorageClass::Input);
+                mod_.decorate_u32(sv, spv::Decoration::Location, 31u - loc);
+                mod_.decorate(sv, spv::Decoration::Flat);
+                if (debug_symbols_) {
+                    char nm[28];
+                    std::snprintf(nm, sizeof(nm), "f_in_loc%u_flat", loc);
+                    mod_.debug_name(sv, nm);
+                }
+                var_in_flat_shadow_vars_[loc] = sv;
+                out_interface.push_back(sv);
+            }
         }
         const SpvTypeId t_v4u32 = mod_.type_vector(mod_.type_int(32u, false), 4u);
         const SpvTypeId t_ptr_out_v4u = mod_.type_pointer(spv::StorageClass::Output, t_v4u32);
@@ -577,7 +623,19 @@ SpvId VhGfxLower::load_varying_vec4(uint32_t loc) {
     const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
     const uint32_t idx = loc & 0x1Fu;
     if (var_in_vars_[idx].valid()) {
-        return mod_.emit_load(t_v4f32, var_in_vars_[idx]);
+        const SpvId smooth_v4 = mod_.emit_load(t_v4f32, var_in_vars_[idx]);
+        if (idx < 16u && var_in_flat_shadow_vars_[idx].valid()) {
+            const SpvId flat_v4 = mod_.emit_load(t_v4f32, var_in_flat_shadow_vars_[idx]);
+            const uint8_t flat_m = scan_.var_in_comp_flat_mask[idx];
+            std::array<SpvId, 4> cvals;
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                const uint32_t ci[1] = {c};
+                const SpvId src = (((flat_m >> c) & 1u) != 0u) ? flat_v4 : smooth_v4;
+                cvals[c] = mod_.emit_composite_extract(t_f32, src, ci);
+            }
+            return mod_.emit_composite_construct(t_v4f32, cvals);
+        }
+        return smooth_v4;
     }
     const SpvId f0 = mod_.const_f32(0.0f);
     return mod_.const_composite(t_v4f32, std::array<SpvId, 4>{f0, f0, f0, mod_.const_f32(1.0f)});
@@ -709,6 +767,11 @@ bool VhGfxLower::lower_st_cvt(VhLowerCtx &ctx, const VhInsn &insn) {
                                      mod_.emit_composite_extract(t_f32, hi, c1)});
                 }
                 mod_.emit_store(var_out_vars_[loc], out_v4);
+                if (loc < 16u && ((idvs_frag_var_mixed_flat_mask_ >> loc) & 1u) != 0u &&
+                    var_out_vars_[31u - loc].valid() &&
+                    ((scan_.var_out_loc_mask >> (31u - loc)) & 1u) == 0u) {
+                    mod_.emit_store(var_out_vars_[31u - loc], out_v4);
+                }
             }
         } else if ((byte_off == 16u || byte_off == 64u) && scan_.writes_point_size) {
             if (idvs_screen_space_pos_) {
@@ -810,6 +873,9 @@ void VhGfxLower::emit_vertex_vary_flush() {
     const SpvTypeId t_v4f32 = mod_.type_vector(t_f32, 4u);
     for (uint32_t loc = 0u; loc < kMaxLocations; ++loc) {
         if (!var_out_vars_[loc].valid()) continue;
+        // Skip flat-shadow output slots allocated solely as mirrors for (31 - loc);
+        // otherwise the loop clobbers the mirrored Location (31 - loc) with uninitialized words.
+        if (((scan_.var_out_loc_mask >> loc) & 1u) == 0u) continue;
         const uint32_t base_w = (loc < 16u) ? (loc * 4u) : ((loc - 16u) * 4u + 2u);
         SpvId w[4] = {mod_.const_u32(0u), mod_.const_u32(0u), mod_.const_u32(0u), mod_.const_u32(0x3F800000u)};
         // Half-slot varyings (loc >= 16, starting at byte_off = 8, 24, ...) can carry
@@ -838,6 +904,11 @@ void VhGfxLower::emit_vertex_vary_flush() {
                              mod_.emit_composite_extract(t_f32, hi, c1)});
         }
         mod_.emit_store(var_out_vars_[loc], out_v4);
+        if (loc < 16u && ((idvs_frag_var_mixed_flat_mask_ >> loc) & 1u) != 0u &&
+            var_out_vars_[31u - loc].valid() &&
+            ((scan_.var_out_loc_mask >> (31u - loc)) & 1u) == 0u) {
+            mod_.emit_store(var_out_vars_[31u - loc], out_v4);
+        }
     }
 }
 

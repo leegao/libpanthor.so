@@ -44,6 +44,7 @@ struct VhCfgTranslateOptions {
     uint32_t idvs_meta_fau_offset_words = 0u;
     uint32_t fs_frame_arg_fau_offset_words = 0u;
     uint32_t idvs_frag_var_f16_mask = 0u;
+    uint32_t idvs_frag_var_mixed_flat_mask = 0u;
     uint8_t frag_rt_uint_mask = 0u;
     std::array<uint16_t, 8> frag_rt_swizzle = {
         0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u, 0x688u};

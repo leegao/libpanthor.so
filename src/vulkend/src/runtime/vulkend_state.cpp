@@ -6563,6 +6563,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     vs_req.idvs_vary_fau_offset_words = pass->idvs_screen_space_pos ? VULKEND_MAX_STAGE_FAU_WORDS : 0u;
     vs_req.idvs_meta_fau_offset_words = pass->idvs_screen_space_pos ? (2u * VULKEND_MAX_STAGE_FAU_WORDS) : 0u;
     vs_req.idvs_frag_var_f16_mask = pass->idvs_frag_var_f16_mask;
+    vs_req.idvs_frag_var_mixed_flat_mask = pass->idvs_frag_var_mixed_flat_mask;
     vs_req.vs_use_bda_attr = pass->vs_use_bda_attr;
     vs_req.frag_use_bda_tex = pass->vs_use_bda_tex;
     vs_req.descriptor_layout = vulkend_default_descriptor_layout();
@@ -6584,10 +6585,11 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 break;
         }
     }
-    uint32_t idvs_hash_meta[4] = {
+    uint32_t idvs_hash_meta[5] = {
         pass->idvs_screen_space_pos ? 1u : 0u,
         pass->ds.depth_clamp_enable ? 1u : 0u,
         pass->idvs_frag_var_f16_mask,
+        pass->idvs_frag_var_mixed_flat_mask,
         static_cast<uint32_t>(frag_rt_uint_mask) | (pass->frag_use_bda_tex ? 0x100u : 0u) | (pass->vs_use_bda_attr ? 0x200u : 0u) | (pass->vs_use_bda_tex ? 0x400u : 0u) | (use_gfx_gpu_desc_walk ? 0x800u : 0u),
     };
     uint32_t ff2c_meta[5] = {
