@@ -416,6 +416,95 @@ void test_pre_frame_dcd_msaa_resolve() {
     std::fprintf(stderr, "  [PASS] test_pre_frame_dcd_msaa_resolve\n");
 }
 
+
+void test_bit63_null_discard_sentinel() {
+    /* W2.4: ARM Valhall bit-63 null/discard sentinel (0x8000000000000000 + small offset).
+     * LOAD, STORE, and ATOM targeting 0x8000000000000000 and 0x8000000000000010 must return 0 /
+     * drop silently with rc == 0, while VA=0x0 and unmapped 48-bit VAs must still fault. */
+    auto find_mem_op = [](const char *name, const char *ty) -> uint16_t {
+        for (uint16_t i = 0; i < kNterpTotalSpecs; ++i) {
+            if (kNterpOpMeta[i].name && std::strcmp(kNterpOpMeta[i].name, name) == 0 &&
+                kNterpOpMeta[i].variant && std::strcmp(kNterpOpMeta[i].variant, ty) == 0) {
+                return i;
+            }
+        }
+        CHECK(false && "opcode not found");
+        return 0u;
+    };
+    auto encode_mem = [](uint16_t op_id, uint8_t sr, uint8_t base_r, uint32_t off16) -> uint64_t {
+        const auto &m = kNterpOpMeta[op_id];
+        uint64_t raw = (static_cast<uint64_t>(base_r & 0x3Fu) << 0) |
+                       (static_cast<uint64_t>(off16 & 0xFFFFu) << 8) |
+                       (static_cast<uint64_t>(sr & 0x3Fu) << 40);
+        raw = (raw & ~m.mask) | m.value;
+        raw = (raw | m.reserved_one) & ~m.reserved_zero;
+        for (uint16_t ri = 0; ri < m.restrict_count; ++ri) {
+            const auto &rule = kNterpRestrictRules[m.restrict_start + ri];
+            const uint64_t fmask = (1ULL << rule.width) - 1ULL;
+            const uint32_t cur = static_cast<uint32_t>((raw >> rule.pos) & fmask);
+            if (((rule.allowed_mask >> cur) & 1ULL) == 0ULL && rule.allowed_mask != 0ULL) {
+                const uint32_t first_ok = static_cast<uint32_t>(__builtin_ctzll(rule.allowed_mask));
+                raw = (raw & ~(fmask << rule.pos)) | (static_cast<uint64_t>(first_ok) << rule.pos);
+            }
+        }
+        return raw;
+    };
+    const uint64_t insn_load = encode_mem(find_mem_op("LOAD", "i32"), 2u, 0u, 0u);
+    const uint64_t insn_store = encode_mem(find_mem_op("STORE", "i32"), 2u, 0u, 0u);
+    const uint64_t insn_atom = 0x5068420218800040ULL; /* ATOM.i32.ainc sr=r2, addr=r0:r1, offset=0 */
+    const uint64_t insn_end = 0x7800c00000000000ULL;  /* NOP.end */
+
+    TestMem tm;
+    vulkend_mem *mem = make_vulkend_mem(tm);
+    NterpVulkendAdapter adapter{};
+
+    auto run_one = [&](uint64_t insn_word, uint64_t va, uint32_t init_r2,
+                       uint32_t *out_r2) -> int {
+        const uint64_t code[2] = {insn_word, insn_end};
+        NterpDecodedShader shader{};
+        CHECK(adapter.decode_shader(reinterpret_cast<const uint8_t *>(code), sizeof(code), 11u, &shader) == 0);
+        vulkend_dispatch_ctx_t dctx{};
+        dctx.as_nr = 0u;
+        dctx.gpu_arch = 11u;
+        dctx.code = reinterpret_cast<const uint8_t *>(code);
+        dctx.code_bytes = sizeof(code);
+        dctx.mem = mem;
+
+        NterpWarpState warp{};
+        warp.gpu_arch = 11u;
+        warp.num_lanes = 1u;
+        warp.active_mask = 1u;
+        warp.gpr[0][0] = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
+        warp.gpr[0][1] = static_cast<uint32_t>(va >> 32);
+        warp.gpr[0][2] = init_r2;
+
+        int rc = adapter.execute_graphics_warp(&dctx, shader, warp, nullptr);
+        if (out_r2) *out_r2 = warp.gpr[0][2];
+        return rc;
+    };
+
+    const uint64_t sentinels[2] = {0x8000000000000000ULL, 0x8000000000000010ULL};
+    for (uint64_t sva : sentinels) {
+        uint32_t r2 = 0xDEADBEEFu;
+        CHECK(run_one(insn_load, sva, 0xDEADBEEFu, &r2) == 0);
+        CHECK(r2 == 0u);
+
+        CHECK(run_one(insn_store, sva, 0xCAFEBABEu, &r2) == 0);
+
+        CHECK(run_one(insn_atom, sva, 0x12345678u, &r2) == 0);
+    }
+
+    const uint64_t bad_vas[2] = {0x0ULL, 0x0000DEADBEEF0040ULL};
+    for (uint64_t bva : bad_vas) {
+        uint32_t r2 = 0u;
+        CHECK(run_one(insn_load, bva, 0u, &r2) != 0);
+        CHECK(run_one(insn_store, bva, 0x11223344u, &r2) != 0);
+    }
+
+    vulkend_mem_destroy(mem);
+    std::fprintf(stderr, "  [PASS] test_bit63_null_discard_sentinel (LOAD/STORE/ATOM + negative faults)\n");
+}
+
 } // namespace
 
 int main() {
@@ -425,6 +514,7 @@ int main() {
     test_atom_i32_byte_offset();
     test_msaa_tex_fetch_and_lea_tex();
     test_pre_frame_dcd_msaa_resolve();
+    test_bit63_null_discard_sentinel();
     std::fprintf(stderr, "ALL test_nterp_v63_msaa_stride_atom PASSED\n");
     return 0;
 }

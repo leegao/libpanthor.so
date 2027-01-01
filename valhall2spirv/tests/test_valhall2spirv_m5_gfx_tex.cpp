@@ -1016,6 +1016,218 @@ void test_graphics_live_vulkend() {
     std::printf("[PASS] Live Lavapipe 2D TEX_SINGLE (Set 2 SampledImage+Sampler): RGBA=(%u,%u,%u,%u)\n",
                 fb[0], fb[1], fb[2], fb[3]);
 
+    // Pass D1b (v214 W3.4): Compact src0[63:32] inline 4-bit signed (dx, dy) texel offset
+    // on TEX_SINGLE (wide_indices=0, bit 11 texel_offset=0).
+    {
+        const uint64_t kTexVaOff = kTexVa + 0x10000ULL;
+        const uint64_t kTexVaLin = kTexVa + 0x20000ULL;
+        uint8_t tex_off[4u * 4u * 4u];
+        for (uint32_t i = 0; i < 16u; ++i) {
+            tex_off[i * 4u + 0u] = 40u;
+            tex_off[i * 4u + 1u] = 160u;
+            tex_off[i * 4u + 2u] = 220u;
+            tex_off[i * 4u + 3u] = 255u;
+        }
+        // Texel (x=3, y=1) -> index 1*4 + 3 = 7
+        tex_off[7u * 4u + 0u] = 210u;
+        tex_off[7u * 4u + 1u] = 50u;
+        tex_off[7u * 4u + 2u] = 90u;
+        tex_off[7u * 4u + 3u] = 255u;
+        gmem.write(kTexVaOff, tex_off, sizeof(tex_off));
+
+        // Base UV = (2.5/4.0, 2.5/4.0) = (0.625, 0.625) -> center texel (2,2).
+        // Compact handle in FAU u2:u3 (src0 = 0x82u): u2=0 (tex=0, samp=0), u3=0x000000F1 (dx=+1, dy=-1).
+        const uint64_t fs_tex_off[4] = {
+            encode_vh_op(op_mov_i32, 4u, 0x80u, 0u, 0u, 0u),
+            encode_vh_op(op_mov_i32, 5u, 0x81u, 0u, 0u, 0u),
+            encode_vh_op(op_tex_single, 4u, 0x82u, 0u, 0u, 0u,
+                         (0ULL << 16) | (0xFULL << 22) | (1ULL << 28) | (1ULL << 46)),
+            encode_vh_op(op_blend, 0u, 0u, 0u, 0u, 8u, (4ULL << 33)),
+        };
+        const uint32_t fau_off[4] = {
+            0x3F200000u,  // u=0.625f
+            0x3F200000u,  // v=0.625f
+            0x00000000u,  // tex_idx=0, samp_idx=0
+            0x000000F1u,  // dx=+1 (0x1), dy=-1 (0xF)
+        };
+        auto run_custom = [&](const uint64_t *fsc, size_t fsz, uint64_t fhash,
+                              const uint32_t *fau, uint32_t fau_n, uint64_t tva,
+                              const vulkend_sampler_desc_t *sds, uint32_t sd_n,
+                              uint32_t paired_smp = 0u) {
+            vulkend_graphics_pass_t p{};
+            p.as_nr = 0;
+            p.width = kW;
+            p.height = kH;
+            p.vs_code = reinterpret_cast<const uint8_t *>(vs_code);
+            p.vs_code_bytes = sizeof(vs_code);
+            p.vs_code_hash = 0x5653000000000001ULL;
+            p.fs_code = reinterpret_cast<const uint8_t *>(fsc);
+            p.fs_code_bytes = fsz;
+            p.fs_code_hash = fhash;
+            p.fs_fau_words = fau;
+            p.fs_fau_word_count = fau_n;
+            p.rts[0].guest_va = kFbVa;
+            p.rts[0].mali_format = 187u;
+            p.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+            p.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            p.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+            p.rts[0].write_mask = 0xFu;
+            p.rt_count = 1u;
+            p.viewport = {0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+            p.scissor = {{0, 0}, {kW, kH}};
+            p.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            p.vertex_bindings = &vbind;
+            p.vertex_binding_count = 1u;
+            p.vertex_attrs = &vattr;
+            p.vertex_attr_count = 1u;
+            p.vertex_count = 3u;
+            vulkend_texture_desc_t td{};
+            td.slot = 0u;
+            td.view_type = VK_IMAGE_VIEW_TYPE_2D;
+            td.mali_format = 187u;
+            td.block_format = VULKEND_BLOCK_LINEAR;
+            td.width = 4u;
+            td.height = 4u;
+            td.depth = 1u;
+            td.mip_levels = 1u;
+            td.array_layers = 1u;
+            td.guest_va = tva;
+            td.swizzle = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                          VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+            td.has_paired_sampler = (sd_n > 0u);
+            td.paired_sampler_slot = paired_smp;
+            p.textures = &td;
+            p.texture_count = 1u;
+            p.samplers = sds;
+            p.sampler_count = sd_n;
+            CHECK(vulkend_exec_graphics(vdev, &p) == 0);
+            gmem.read(kFbVa, fb.data(), fb.size());
+        };
+
+        vulkend_sampler_desc_t sd_near{};
+        sd_near.slot = 0u;
+        sd_near.min_filter = VK_FILTER_NEAREST;
+        sd_near.mag_filter = VK_FILTER_NEAREST;
+        sd_near.mip_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sd_near.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sd_near.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sd_near.address_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+
+        run_custom(fs_tex_off, sizeof(fs_tex_off), 0x4653000000000214ULL,
+                   fau_off, 4u, kTexVaOff, &sd_near, 1u);
+        std::printf("[PASS] v214 W3.4 Compact src0[63:32] inline texel offset (dx=+1,dy=-1): RGBA=(%u,%u,%u,%u)\n",
+                    fb[0], fb[1], fb[2], fb[3]);
+        CHECK(std::abs(static_cast<int>(fb[0]) - 210) <= 2);
+        CHECK(std::abs(static_cast<int>(fb[1]) - 50) <= 2);
+        CHECK(std::abs(static_cast<int>(fb[2]) - 90) <= 2);
+        CHECK(fb[3] == 255u);
+
+        // Diagnostic probe: 2-sampler array (slot 0 = NEAREST, slot 1 = LINEAR) sampled
+        // dynamically via FAU samp_idx=1 at u=0.5 (midpoint between texel x=1 [0] and x=2 [255]).
+        uint8_t tex_lin[4u * 4u * 4u];
+        for (uint32_t y = 0; y < 4u; ++y) {
+            for (uint32_t x = 0; x < 4u; ++x) {
+                uint8_t v = (x >= 2u) ? 255u : 0u;
+                tex_lin[(y * 4u + x) * 4u + 0u] = v;
+                tex_lin[(y * 4u + x) * 4u + 1u] = v;
+                tex_lin[(y * 4u + x) * 4u + 2u] = v;
+                tex_lin[(y * 4u + x) * 4u + 3u] = 255u;
+            }
+        }
+        gmem.write(kTexVaLin, tex_lin, sizeof(tex_lin));
+        vulkend_sampler_desc_t lsds[2] = {sd_near, sd_near};
+        lsds[1].slot = 1u;
+        lsds[1].min_filter = VK_FILTER_LINEAR;
+        lsds[1].mag_filter = VK_FILTER_LINEAR;
+
+        const uint32_t fau_lin_1[4] = {0x3F000000u, 0x3F000000u, 0x00000001u, 0x00000000u};
+        run_custom(fs_tex_off, sizeof(fs_tex_off), 0x4653000000000215ULL,
+                   fau_lin_1, 4u, kTexVaLin, lsds, 2u, 1u);
+        std::printf("[PASS] v214 2-sampler dynamic index (slot0=NEAREST, slot1=LINEAR, idx=1, u=0.5): RGBA=(%u,%u,%u,%u)\n",
+                    fb[0], fb[1], fb[2], fb[3]);
+        CHECK(std::abs(static_cast<int>(fb[0]) - 128) <= 2);
+
+        // Also test reversed slots (slot 0 = LINEAR, slot 1 = NEAREST, idx=1):
+        vulkend_sampler_desc_t lsds_rev[2] = {lsds[1], lsds[0]};
+        lsds_rev[0].slot = 0u;
+        lsds_rev[1].slot = 1u;
+        run_custom(fs_tex_off, sizeof(fs_tex_off), 0x4653000000000216ULL,
+                   fau_lin_1, 4u, kTexVaLin, lsds_rev, 2u, 1u);
+        std::printf("[PASS] v214 2-sampler dynamic index REVERSED (slot0=LINEAR, slot1=NEAREST, idx=1, u=0.5): RGBA=(%u,%u,%u,%u)\n",
+                    fb[0], fb[1], fb[2], fb[3]);
+        CHECK(fb[0] == 0u || fb[0] == 255u);
+
+        // Also probe 2-texture dynamic index (slot0=RED (200,10,10), slot1=GREEN (10,200,10), tex_idx=1):
+        const uint64_t kTexVaRed = kTexVa + 0x30000ULL;
+        const uint64_t kTexVaGrn = kTexVa + 0x40000ULL;
+        uint8_t tred[64], tgrn[64];
+        for (uint32_t i = 0; i < 16u; ++i) {
+            tred[i*4+0]=200; tred[i*4+1]=10; tred[i*4+2]=10; tred[i*4+3]=255;
+            tgrn[i*4+0]=10;  tgrn[i*4+1]=200; tgrn[i*4+2]=10; tgrn[i*4+3]=255;
+        }
+        gmem.write(kTexVaRed, tred, 64);
+        gmem.write(kTexVaGrn, tgrn, 64);
+        vulkend_graphics_pass_t tp{};
+        tp.as_nr = 0; tp.width = kW; tp.height = kH;
+        tp.vs_code = reinterpret_cast<const uint8_t *>(vs_code);
+        tp.vs_code_bytes = sizeof(vs_code);
+        tp.vs_code_hash = 0x5653000000000001ULL;
+        tp.fs_code = reinterpret_cast<const uint8_t *>(fs_tex_off);
+        tp.fs_code_bytes = sizeof(fs_tex_off);
+        tp.fs_code_hash = 0x4653000000000217ULL;
+        const uint32_t fau_t1[4] = {0x3F000000u, 0x3F000000u, (1u << 16), 0x00000000u};
+        tp.fs_fau_words = fau_t1; tp.fs_fau_word_count = 4u;
+        tp.rts[0].guest_va = kFbVa; tp.rts[0].mali_format = 187u;
+        tp.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+        tp.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        tp.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+        tp.rts[0].write_mask = 0xFu; tp.rt_count = 1u;
+        tp.viewport = {0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+        tp.scissor = {{0, 0}, {kW, kH}};
+        tp.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        tp.vertex_bindings = &vbind; tp.vertex_binding_count = 1u;
+        tp.vertex_attrs = &vattr; tp.vertex_attr_count = 1u;
+        tp.vertex_count = 3u;
+        vulkend_texture_desc_t tds[2] = {};
+        for (int ti = 0; ti < 2; ++ti) {
+            tds[ti].slot = static_cast<uint32_t>(ti);
+            tds[ti].view_type = VK_IMAGE_VIEW_TYPE_2D;
+            tds[ti].mali_format = 187u;
+            tds[ti].block_format = VULKEND_BLOCK_LINEAR;
+            tds[ti].width = 4u; tds[ti].height = 4u; tds[ti].depth = 1u;
+            tds[ti].mip_levels = 1u; tds[ti].array_layers = 1u;
+            tds[ti].guest_va = (ti == 0) ? kTexVaRed : kTexVaGrn;
+            tds[ti].swizzle = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                               VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+        }
+        tp.textures = tds; tp.texture_count = 2u;
+        tp.samplers = &sd_near; tp.sampler_count = 1u;
+        CHECK(vulkend_exec_graphics(vdev, &tp) == 0);
+        gmem.read(kFbVa, fb.data(), fb.size());
+        std::printf("[PASS] v214 2-texture dynamic index (slot0=RED, slot1=GREEN, tex_idx=1): RGBA=(%u,%u,%u,%u)\n",
+                    fb[0], fb[1], fb[2], fb[3]);
+        CHECK(std::abs(static_cast<int>(fb[0]) - 10) <= 2 && std::abs(static_cast<int>(fb[1]) - 200) <= 2);
+        // Verify tex=1 paired with smp=0 (NEAREST) does not inherit slot1 (LINEAR):
+        {
+            vulkend_texture_desc_t tds2[2] = {tds[0], tds[1]};
+            tds2[0].guest_va = kTexVaLin;
+            tds2[1].guest_va = kTexVaLin;
+            tds2[0].has_paired_sampler = true;
+            tds2[0].paired_sampler_slot = 1u;
+            tds2[1].has_paired_sampler = true;
+            tds2[1].paired_sampler_slot = 0u;
+            tp.textures = tds2;
+            tp.texture_count = 2u;
+            tp.samplers = lsds;
+            tp.sampler_count = 2u;
+            tp.fs_code_hash = 0x4653000000000218ULL;
+            CHECK(vulkend_exec_graphics(vdev, &tp) == 0);
+            gmem.read(kFbVa, fb.data(), fb.size());
+            CHECK(fb[0] == 0u || fb[0] == 255u);
+            std::printf("[PASS] v214 paired-sampler Mesa 22.3 workaround (tex=1, smp=0 NEAREST): R=%u\n", fb[0]);
+        }
+    }
+
     // Pass D2 (v187 G1b): Out-of-bounds TEX_FETCH on valid 4x4 BDA texture must return
     // (0,0,0,0) and raise zero BDA faults (faults_raised unchanged).
     {

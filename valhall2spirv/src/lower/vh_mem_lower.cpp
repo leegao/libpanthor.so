@@ -5340,10 +5340,25 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
         const SpvId hf = mod_.emit_convert_u_to_f(t_f32, gent.height);
         const SpvId su = mod_.emit_select(t_f32, gsmp.normalized, mod_.emit_f_mul(t_f32, uf, wf), uf);
         const SpvId sv = mod_.emit_select(t_f32, gsmp.normalized, mod_.emit_f_mul(t_f32, vf, hf), vf);
-        const SpvId i0_s = mod_.emit_convert_f_to_s(
+        SpvId i0_s = mod_.emit_convert_f_to_s(
             t_s32, mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, std::array<SpvId, 1>{mod_.emit_f_sub(t_f32, su, mod_.const_f32(0.5f))}));
-        const SpvId j0_s = mod_.emit_convert_f_to_s(
+        SpvId j0_s = mod_.emit_convert_f_to_s(
             t_s32, mod_.emit_glsl_ext(t_f32, spv::GLSLstd450::Floor, std::array<SpvId, 1>{mod_.emit_f_sub(t_f32, sv, mod_.const_f32(0.5f))}));
+        auto extract_s4_g = [&](SpvId word, uint32_t bit_shift) -> SpvId {
+            const SpvId shl_v = mod_.emit_shift_left_logical(t_u32_, word, mod_.const_u32(28u - bit_shift));
+            return mod_.emit_shift_right_arithmetic(t_s32, mod_.emit_bitcast(t_s32, shl_v), mod_.const_u32(28u));
+        };
+        const uint32_t g_off_reg = static_cast<uint32_t>(sr_in) + ncoords + (array_en ? 1u : 0u);
+        if (texel_off && g_off_reg < 64u) {
+            const SpvId ow = ctx.regs().read_gpr32(static_cast<uint8_t>(g_off_reg));
+            i0_s = mod_.emit_i_add(t_s32, i0_s, extract_s4_g(ow, 0u));
+            j0_s = mod_.emit_i_add(t_s32, j0_s, extract_s4_g(ow, 8u));
+        } else if (!texel_off && !wide && !is_dual) {
+            const SpvId h_hi = mod_.emit_u_convert(
+                t_u32_, mod_.emit_shift_right_logical(t_u64_, handle, mod_.const_u64(32ULL)));
+            i0_s = mod_.emit_i_add(t_s32, i0_s, extract_s4_g(h_hi, 0u));
+            j0_s = mod_.emit_i_add(t_s32, j0_s, extract_s4_g(h_hi, 4u));
+        }
         const SpvId wx0 = emit_wrap_coord_s32(i0_s, gent.width, gsmp.wrap_s);
         const SpvId wx1 = emit_wrap_coord_s32(mod_.emit_i_add(t_s32, i0_s, mod_.const_i32(1)), gent.width, gsmp.wrap_s);
         const SpvId wy0 = emit_wrap_coord_s32(j0_s, gent.height, gsmp.wrap_t);
@@ -5368,6 +5383,21 @@ bool VhMemLower::lower_tex_fetch_bda(VhLowerCtx &ctx, const VhInsn &insn, uint32
         if (texel_off) {
             if (sr_cur < 64u) texel_off_word = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
             ++sr_cur;
+        } else if (!is_var_tex && !wide && !is_dual) {
+            // Compact src0[63:32] packs signed 4-bit (dx, dy, dz) in [3:0], [7:4], [11:8];
+            // repack to fn_tex_single_bda's 8-bit-spaced layout ([3:0], [11:8], [19:16]).
+            const SpvId h_hi = mod_.emit_u_convert(
+                t_u32_, mod_.emit_shift_right_logical(t_u64_, handle, mod_.const_u64(32ULL)));
+            const SpvId dx_n = mod_.emit_bitwise_and(t_u32_, h_hi, mod_.const_u32(0xFu));
+            const SpvId dy_n = mod_.emit_shift_left_logical(
+                t_u32_,
+                mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, h_hi, mod_.const_u32(4u)), mod_.const_u32(0xFu)),
+                mod_.const_u32(8u));
+            const SpvId dz_n = mod_.emit_shift_left_logical(
+                t_u32_,
+                mod_.emit_bitwise_and(t_u32_, mod_.emit_shift_right_logical(t_u32_, h_hi, mod_.const_u32(8u)), mod_.const_u32(0xFu)),
+                mod_.const_u32(16u));
+            texel_off_word = mod_.emit_bitwise_or(t_u32_, mod_.emit_bitwise_or(t_u32_, dx_n, dy_n), dz_n);
         }
         SpvId lod_bits = c0;
         if (!is_var_tex && (lod_mode == 4u || lod_mode == 5u || lod_mode == 7u) && sr_cur < 64u) {

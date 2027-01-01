@@ -121,6 +121,8 @@ typedef struct vulkend_texture_desc {
     uint32_t row_stride;               /* 0 -> tight width * bpp */
     uint32_t slice_stride;             /* 0 -> tight layer/slice size */
     VkComponentMapping swizzle;
+    bool has_paired_sampler;           /* true when paired_sampler_slot holds the sampler slot paired with this texture */
+    uint32_t paired_sampler_slot;      /* Sampler slot (0..VULKEND_MAX_GFX_SAMPLERS-1) paired with this texture */
 } vulkend_texture_desc_t;
 
 /** Sampler descriptor bound into Set 2, Binding 1 (sampler array). */

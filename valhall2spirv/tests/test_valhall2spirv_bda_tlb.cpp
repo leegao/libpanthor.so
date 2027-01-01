@@ -435,6 +435,33 @@ static void run_live_gpu_suite(bool enable_bda_tlb) {
         CHECK(fr.faults[0].kind == VULKEND_FAULT_MMU_TRANSLATION);
     }
 
+    // Case 4 (W2.4): ARM Valhall bit-63 null/discard sentinel (0x8000000000000000 & +0x10)
+    // must return 0 on LOAD and drop STORE with zero BDA faults, while VA=0x0 still faults.
+    {
+        const uint64_t sentinels[2] = {0x8000000000000000ULL, 0x8000000000000010ULL};
+        for (uint64_t sva : sentinels) {
+            // Bit-63 sentinel as STORE destination: write dropped, 0 faults.
+            fr.faults.clear();
+            run_dispatch(in_va, sva, 1u, true);
+            CHECK(fr.faults.empty());
+
+            // Bit-63 sentinel as LOAD source: read returns 0 -> out[i] = 2*0 + 7 = 7, 0 faults.
+            fr.faults.clear();
+            std::memset(out_pg0, 0xAA, 4096u);
+            run_dispatch(sva, out_va, 1u, true);
+            CHECK(fr.faults.empty());
+            auto *out_u32 = reinterpret_cast<uint32_t *>(out_pg0);
+            CHECK(out_u32[0] == 7u);
+        }
+
+        // Genuine null VA=0x0 must still raise an MMU translation fault.
+        fr.faults.clear();
+        run_dispatch(in_va, 0x0ULL, 1u, false);
+        CHECK(!fr.faults.empty());
+        CHECK(fr.faults[0].fault_va == 0x0ULL);
+        CHECK(fr.faults[0].kind == VULKEND_FAULT_MMU_TRANSLATION);
+    }
+
     munmap(slab, kSlabBytes);
     vulkend_device_destroy(dev);
     unsetenv("VULKEND_BDA_TLB");

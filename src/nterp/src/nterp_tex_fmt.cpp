@@ -1268,6 +1268,20 @@ bool exec_tex_op(NterpWarpState &warp,
                 int32_t z = (array_en && sr_in + 2u < 64u) ? static_cast<int32_t>(warp.gpr[l][sr_in + 2u]) : 0;
                 int32_t i0 = static_cast<int32_t>(std::floor(u * static_cast<float>(si.width) - 0.5f));
                 int32_t j0 = static_cast<int32_t>(std::floor(v * static_cast<float>(si.height) - 0.5f));
+                auto extract_s4_n = [](uint32_t w, uint32_t sh) -> int32_t {
+                    return static_cast<int32_t>(w << (28u - sh)) >> 28;
+                };
+                const bool g_texel_off = ((insn.raw >> 11) & 1u) != 0;
+                const uint32_t g_off_reg = sr_in + 2u + (array_en ? 1u : 0u);
+                if (g_texel_off && g_off_reg < 64u) {
+                    const uint32_t ow = warp.gpr[l][g_off_reg];
+                    i0 += extract_s4_n(ow, 0u);
+                    j0 += extract_s4_n(ow, 8u);
+                } else if (!g_texel_off && !wide) {
+                    const uint32_t h_hi = static_cast<uint32_t>(handle >> 32);
+                    i0 += extract_s4_n(h_hi, 0u);
+                    j0 += extract_s4_n(h_hi, 4u);
+                }
                 uint32_t t00[4], t10[4], t11[4], t01[4];
                 sample_texel_rgba(dispatch, si, i0,     j0,     z, true, t00);
                 sample_texel_rgba(dispatch, si, i0 + 1, j0,     z, true, t10);
@@ -1379,6 +1393,26 @@ bool exec_tex_op(NterpWarpState &warp,
                 }
                 float su = (smp.normalized || is_cube) ? (u * static_cast<float>(si.width)) : u;
                 float sv = (dim >= 1u) ? ((smp.normalized || is_cube) ? (v * static_cast<float>(si.height)) : v) : 0.0f;
+                if (!is_var_tex && !is_cube) {
+                    auto extract_s4_n = [](uint32_t w, uint32_t sh) -> int32_t {
+                        return static_cast<int32_t>(w << (28u - sh)) >> 28;
+                    };
+                    const bool s_texel_off = ((insn.raw >> 11) & 1u) != 0;
+                    const bool s_compare_en = ((insn.raw >> 12) & 1u) != 0;
+                    const uint32_t s_ncoords = (dim == 0u) ? 1u : (dim == 1u ? 2u : 3u);
+                    const uint32_t s_off_reg = sr_in + s_ncoords + (array_en ? 1u : 0u) + (s_compare_en ? 1u : 0u);
+                    if (s_texel_off && s_off_reg < 64u) {
+                        const uint32_t ow = warp.gpr[l][s_off_reg];
+                        su += static_cast<float>(extract_s4_n(ow, 0u));
+                        if (dim >= 1u) sv += static_cast<float>(extract_s4_n(ow, 8u));
+                        if (dim == 2u) sw += static_cast<float>(extract_s4_n(ow, 16u));
+                    } else if (!s_texel_off && !wide) {
+                        const uint32_t h_hi = static_cast<uint32_t>(handle >> 32);
+                        su += static_cast<float>(extract_s4_n(h_hi, 0u));
+                        if (dim >= 1u) sv += static_cast<float>(extract_s4_n(h_hi, 4u));
+                        if (dim == 2u) sw += static_cast<float>(extract_s4_n(h_hi, 8u));
+                    }
+                }
 
                 auto sample_tap = [&](int32_t tx, int32_t ty, int32_t tz, uint32_t dst[4]) {
                     bool tap_border = false;

@@ -4927,6 +4927,24 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         }
     }
 
+    /* On Mesa 22.3 Lavapipe (LLVM 15), dynamic indexing of separate OpTypeImage + OpTypeSampler
+     * arrays indexes bound_samplers[tex_idx] instead of bound_samplers[samp_idx]. Mirror each
+     * texture's paired sampler into bound_samplers[td.slot] so multi-sampler passes sample with
+     * the intended filter/addressing state. */
+    if (is_mesa_22_llvmpipe_ && pass->textures && pass->texture_count > 0 &&
+        pass->samplers && pass->sampler_count > 1u) {
+        VkSampler orig_samplers[VULKEND_MAX_GFX_SAMPLERS];
+        std::memcpy(orig_samplers, bound_samplers, sizeof(orig_samplers));
+        for (uint32_t i = 0; i < pass->texture_count; ++i) {
+            const vulkend_texture_desc_t &td = pass->textures[i];
+            if (td.has_paired_sampler &&
+                td.slot < VULKEND_MAX_GFX_SAMPLERS &&
+                td.paired_sampler_slot < VULKEND_MAX_GFX_SAMPLERS) {
+                bound_samplers[td.slot] = orig_samplers[td.paired_sampler_slot];
+            }
+        }
+    }
+
     /* Compute clamped render_area; partial sub-rects require preloading existing guest RT pixels outside the rect. */
     VkRect2D render_area = {{0, 0}, {pass->width, pass->height}};
     if (pass->render_area.extent.width > 0u && pass->render_area.extent.height > 0u) {
@@ -9718,6 +9736,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             std::fprintf(mf, "  \"height\": %u,\n", pass->height);
             std::fprintf(mf, "  \"vs_hash\": \"0x%016llx\",\n", static_cast<unsigned long long>(pass->vs_code_hash));
             std::fprintf(mf, "  \"fs_hash\": \"0x%016llx\",\n", static_cast<unsigned long long>(pass->fs_code_hash));
+            if (pass->fs_fau_words && pass->fs_fau_word_count > 0u) {
+                const uint32_t fn = std::min<uint32_t>(pass->fs_fau_word_count, 64u);
+                std::fprintf(mf, "  \"fs_fau\": [");
+                for (uint32_t fi = 0; fi < fn; ++fi) {
+                    std::fprintf(mf, "\"0x%08x\"%s", pass->fs_fau_words[fi], (fi + 1u < fn) ? ", " : "");
+                }
+                std::fprintf(mf, "],\n");
+            }
             std::fprintf(mf, "  \"viewport\": [%.1f, %.1f, %.1f, %.1f],\n",
                          pass->viewport.x, pass->viewport.y, pass->viewport.width, pass->viewport.height);
             std::fprintf(mf, "  \"scissor\": [%d, %d, %u, %u],\n",
@@ -9771,6 +9797,19 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                              static_cast<unsigned>(td.srgb),
                              static_cast<unsigned>(td.view_type),
                              (ti + 1u < pass->texture_count) ? "," : "");
+            }
+            std::fprintf(mf, "  ],\n");
+            std::fprintf(mf, "  \"samplers\": [\n");
+            for (uint32_t si = 0; si < pass->sampler_count; ++si) {
+                const vulkend_sampler_desc_t &sd = pass->samplers[si];
+                std::fprintf(mf,
+                             "    {\"index\": %u, \"slot\": %u, \"min\": %u, \"mag\": %u, \"mip\": %u, \"addr\": [%u, %u, %u], \"unnorm\": %s}%s\n",
+                             si, sd.slot, static_cast<unsigned>(sd.min_filter),
+                             static_cast<unsigned>(sd.mag_filter), static_cast<unsigned>(sd.mip_mode),
+                             static_cast<unsigned>(sd.address_u), static_cast<unsigned>(sd.address_v),
+                             static_cast<unsigned>(sd.address_w),
+                             sd.unnormalized_coordinates ? "true" : "false",
+                             (si + 1u < pass->sampler_count) ? "," : "");
             }
             std::fprintf(mf, "  ],\n");
             std::fprintf(mf, "  \"rts\": [\n");

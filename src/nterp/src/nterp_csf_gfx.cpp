@@ -4410,6 +4410,10 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
                 }
                 const uint32_t tslot = td.slot & 31u;
                 const uint32_t sslot = sd.slot & 31u;
+                if (!tr.is_fetch) {
+                    td.has_paired_sampler = true;
+                    td.paired_sampler_slot = sslot;
+                }
                 if (!pushed_tex_slot[tslot]) {
                     pushed_tex_slot[tslot] = true;
                     staged_tds.push_back(td);

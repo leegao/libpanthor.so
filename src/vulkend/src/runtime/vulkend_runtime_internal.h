@@ -1730,6 +1730,7 @@ private:
     VkSampler dummy_sampler_ = VK_NULL_HANDLE;
     bool dummy_tex_ready_ = false;
     bool is_llvmpipe_ = false;
+    bool is_mesa_22_llvmpipe_ = false;
     VkSampleCountFlags supported_color_samples_ = VK_SAMPLE_COUNT_1_BIT;
     VkSampleCountFlags supported_depth_samples_ = VK_SAMPLE_COUNT_1_BIT;
     /* Eviction is purely byte-budget driven (resident_surface_budget_bytes(),

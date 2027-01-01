@@ -360,12 +360,14 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
     SpvId sec_tex_idx = mod_.const_u32(0u);
     SpvId sec_samp_idx = mod_.const_u32(0u);
     const bool is_wide = !is_dual && (((insn.raw >> 8) & 1u) != 0u);
+    SpvId inline_off_word{0u};
     if (insn.num_srcs >= 1u && insn.src[0] != 0xFFu) {
         const SpvId h_lo = ctx.decode_src32(insn.src[0], insn.fau_page);
+        const uint8_t s0 = insn.src[0];
+        const bool has_hi_pair = (s0 < 63u || (s0 >= 0x80u && s0 < 0xBFu));
         if (is_wide || is_dual) {
-            const uint8_t s0 = insn.src[0];
             SpvId h_hi = mod_.const_u32(0u);
-            if (s0 < 63u || (s0 >= 0x80u && s0 < 0xBFu)) {
+            if (has_hi_pair) {
                 h_hi = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
             }
             if (is_dual) {
@@ -386,6 +388,10 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
                                             mod_.emit_shift_right_logical(t_u32, h_lo, mod_.const_u32(16u)),
                                             mod_.const_u32(0x7FFu));
             samp_idx = mod_.emit_bitwise_and(t_u32, h_lo, mod_.const_u32(0x7FFu));
+            // Compact Valhall TEX src0[63:32] packs inline 4-bit signed (dx, dy, dz) in [3:0], [7:4], [11:8].
+            if (!is_var_tex && has_hi_pair) {
+                inline_off_word = ctx.decode_src32(static_cast<uint8_t>(s0 + 1u), insn.fau_page);
+            }
         }
     }
 
@@ -417,6 +423,10 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
             if (ncoords >= 2u) ci[1] = mod_.emit_i_add(t_i32, ci[1], extract_s4(off_w, 8u));
             if (ncoords >= 3u) ci[2] = mod_.emit_i_add(t_i32, ci[2], extract_s4(off_w, 16u));
             ++sr_cur;
+        } else if (!texel_off_en && inline_off_word.valid()) {
+            ci[0] = mod_.emit_i_add(t_i32, ci[0], extract_s4(inline_off_word, 0u));
+            if (ncoords >= 2u) ci[1] = mod_.emit_i_add(t_i32, ci[1], extract_s4(inline_off_word, 4u));
+            if (ncoords >= 3u) ci[2] = mod_.emit_i_add(t_i32, ci[2], extract_s4(inline_off_word, 8u));
         }
         SpvId lod_i32 = mod_.const_i32(0);
         if (lod_mode == 4u && sr_cur < 64u) {
@@ -489,10 +499,13 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
         dref_f32 = mod_.emit_bitcast(t_f32, ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur)));
         ++sr_cur;
     }
-    if (texel_off_en && sr_cur < 64u &&
+    const bool use_reg_off = texel_off_en && sr_cur < 64u;
+    const bool use_inline_off = !texel_off_en && inline_off_word.valid();
+    if ((use_reg_off || use_inline_off) &&
         dk != VhTexDimKey::DimCube && dk != VhTexDimKey::DimCubeArray) {
-        const SpvId off_w = ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur));
-        ++sr_cur;
+        const SpvId off_w = use_reg_off ? ctx.regs().read_gpr32(static_cast<uint8_t>(sr_cur)) : inline_off_word;
+        const uint32_t axis_stride = use_reg_off ? 8u : 4u;
+        if (use_reg_off) ++sr_cur;
         // Apply signed 4-bit (-8..7) texel offsets in normalized UV space via OpImageQuerySizeLod.
         mod_.require_capability(spv::Capability::ImageQuery);
         const uint32_t qdim = (dk == VhTexDimKey::Dim1D) ? 1u
@@ -505,7 +518,7 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
             const uint32_t eidx[1] = {axis};
             const SpvId dim_u = (qdim == 1u) ? qsz : mod_.emit_composite_extract(t_u32, qsz, eidx);
             const SpvId dim_f = mod_.emit_convert_u_to_f(t_f32, dim_u);
-            const SpvId off_i = extract_s4(off_w, axis * 8u);
+            const SpvId off_i = extract_s4(off_w, axis * axis_stride);
             const SpvId off_f = mod_.emit_convert_s_to_f(t_f32, off_i);
             const SpvId duv = mod_.emit_f_div(t_f32, off_f, dim_f);
             cf[axis] = mod_.emit_f_add(t_f32, cf[axis], duv);

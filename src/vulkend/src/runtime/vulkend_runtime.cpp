@@ -513,6 +513,10 @@ bool VulkanRuntime::create_device() {
         }
         max_desc_set_ssbo_dynamic_ = props.limits.maxDescriptorSetStorageBuffersDynamic;
         is_llvmpipe_ = (std::strstr(props.deviceName, "llvmpipe") != nullptr);
+        is_mesa_22_llvmpipe_ = is_llvmpipe_ &&
+            (std::strstr(props.deviceName, "LLVM 15.") != nullptr ||
+             std::strstr(props.deviceName, "LLVM 14.") != nullptr ||
+             props.apiVersion < VK_MAKE_API_VERSION(0, 1, 3, 250));
         if (vk_.get_phys_props2 && props.apiVersion >= VK_API_VERSION_1_1) {
             VkPhysicalDeviceSubgroupProperties sg_props{};
             sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
