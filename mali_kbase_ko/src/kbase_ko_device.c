@@ -472,17 +472,26 @@ uint64_t kbase_ko_csf_worker_get_async_drains(struct kbase_ko_device *dev)
 static void kbase_ko_on_user_doorbell_mmio(void *kbdev, int doorbell_nr)
 {
 	(void)doorbell_nr;
+	struct kbase_ko_device *targets[16];
+	size_t n_targets = 0;
 	pthread_mutex_lock(&g_ko_dev_registry_lock);
-	struct kbase_ko_device *target = NULL;
 	for (size_t i = 0; i < 16; i++) {
 		if (g_ko_active_devs[i] && (!kbdev || g_ko_active_devs[i]->kbdev == kbdev)) {
-			target = g_ko_active_devs[i];
-			break;
+			targets[n_targets++] = g_ko_active_devs[i];
+			if (kbdev)
+				break;
+		}
+	}
+	/* If kbdev was a non-matching model pointer (e.g. no_mali doorbell 0), wake all active devs. */
+	if (n_targets == 0 && kbdev) {
+		for (size_t i = 0; i < 16; i++) {
+			if (g_ko_active_devs[i])
+				targets[n_targets++] = g_ko_active_devs[i];
 		}
 	}
 	pthread_mutex_unlock(&g_ko_dev_registry_lock);
-	if (target)
-		kbase_ko_csf_worker_wake(target);
+	for (size_t i = 0; i < n_targets; i++)
+		kbase_ko_csf_worker_wake(targets[i]);
 }
 
 static void *kbase_ko_csf_worker_main(void *arg)
@@ -1764,4 +1773,90 @@ void *kbase_ko_device_get_kbdev(struct kbase_ko_device *dev)
 void *kbase_ko_context_get_lifted(struct kbase_ko_context *kctx)
 {
 	return kctx ? kctx->lifted_ctx : NULL;
+}
+
+extern uint64_t kbase_ko_shim_doorbell_count(void);
+extern uint64_t kbase_ko_get_user_doorbell_mmio_count(void);
+extern uint64_t kbase_ko_get_wq_executed_count(void);
+extern size_t kbase_ko_get_wq_pending_count(void);
+
+static void hang_dump_queue_cb(void *user,
+			       uint32_t slot_idx,
+			       uint64_t buffer_gpu_va,
+			       uint32_t buffer_size,
+			       uint8_t group_handle,
+			       uint8_t csi_index,
+			       void *user_io_pages,
+			       void *cs_state,
+			       bool *blocked,
+			       uint64_t *pending_extract,
+			       int doorbell_nr)
+{
+	(void)user;
+	(void)buffer_size;
+	(void)cs_state;
+	uint64_t ins = 0, ext = 0;
+	if (user_io_pages) {
+		size_t off = (size_t)csi_index * 16U;
+		ins = *(volatile uint64_t *)((uint8_t *)user_io_pages + LOCAL_PAGE_SIZE + off);
+		ext = *(volatile uint64_t *)((uint8_t *)user_io_pages + 2ULL * LOCAL_PAGE_SIZE + off);
+		if (off != 0 && ins == 0 &&
+		    *(volatile uint64_t *)((uint8_t *)user_io_pages + LOCAL_PAGE_SIZE) != 0) {
+			ins = *(volatile uint64_t *)((uint8_t *)user_io_pages + LOCAL_PAGE_SIZE);
+			ext = *(volatile uint64_t *)((uint8_t *)user_io_pages + 2ULL * LOCAL_PAGE_SIZE);
+		}
+	}
+	fprintf(stderr,
+		"[mali_kbase_emu:hang_state]   q[%u] grp=%u csi=%u db=%d va=0x%llx blocked=%d ins=%llu ext=%llu pend_ext=%llu\n",
+		slot_idx, (unsigned)group_handle, (unsigned)csi_index, doorbell_nr,
+		(unsigned long long)buffer_gpu_va, blocked ? (int)(*blocked) : -1,
+		(unsigned long long)ins, (unsigned long long)ext,
+		pending_extract ? (unsigned long long)(*pending_extract) : 0ULL);
+}
+
+void kbase_ko_dump_hang_state(void)
+{
+	size_t wq_pend = kbase_ko_get_wq_pending_count();
+	fprintf(stderr,
+		"[mali_kbase_emu:hang_state] wq_pending=%lld wq_exec=%llu db0=%llu user_db_mmio=%llu\n",
+		(wq_pend == (size_t)-1) ? -1LL : (long long)wq_pend,
+		(unsigned long long)kbase_ko_get_wq_executed_count(),
+		(unsigned long long)kbase_ko_shim_doorbell_count(),
+		(unsigned long long)kbase_ko_get_user_doorbell_mmio_count());
+	if (pthread_mutex_trylock(&g_ko_dev_registry_lock) != 0) {
+		fprintf(stderr, "[mali_kbase_emu:hang_state] (g_ko_dev_registry_lock busy)\n");
+		fflush(stderr);
+		return;
+	}
+	for (size_t i = 0; i < 16; i++) {
+		struct kbase_ko_device *dev = g_ko_active_devs[i];
+		if (!dev)
+			continue;
+		uint64_t pend_gen = 0, done_gen = 0, drains = 0;
+		int running = -1;
+		if (pthread_mutex_trylock(&dev->csf_worker_lock) == 0) {
+			pend_gen = dev->csf_worker_pending_gen;
+			done_gen = dev->csf_worker_done_gen;
+			drains = dev->csf_worker_async_drains;
+			running = dev->csf_worker_running ? 1 : 0;
+			pthread_mutex_unlock(&dev->csf_worker_lock);
+		}
+		fprintf(stderr,
+			"[mali_kbase_emu:hang_state] dev[%zu] csf_worker: pend_gen=%llu done_gen=%llu running=%d async_drains=%llu sync=%llu comp=%llu frag=%llu\n",
+			i, (unsigned long long)pend_gen, (unsigned long long)done_gen,
+			running, (unsigned long long)drains,
+			(unsigned long long)dev->stats.csf_sync_ops,
+			(unsigned long long)dev->stats.csf_compute_ops,
+			(unsigned long long)dev->stats.csf_fragment_ops);
+		for (size_t c = 0; c < KBASE_KO_MAX_ACTIVE_CTXS; c++) {
+			struct kbase_ko_context *kctx = dev->active_ctxs[c];
+			if (!kctx || kctx->closing || !kctx->lifted_ctx)
+				continue;
+			fprintf(stderr, "[mali_kbase_emu:hang_state]  ctx[%zu] id=%u event_fd=%d:\n",
+				c, kctx->id, kctx->event_fd);
+			kbase_ko_lifted_csf_foreach_bound_queue(kctx->lifted_ctx, hang_dump_queue_cb, NULL);
+		}
+	}
+	pthread_mutex_unlock(&g_ko_dev_registry_lock);
+	fflush(stderr);
 }

@@ -1499,7 +1499,13 @@ static vulkend_flush_mode_t resolve_csf_sync_flush_mode(bool *out_demand_on, boo
     const char *fd = std::getenv("VULKEND_SYNC_FULL_D2H");
     if (fd && fd[0] == '0') return VULKEND_FLUSH_WAIT_ONLY;
     if (fd && fd[0] == '1') return VULKEND_FLUSH_FULL_D2H;
-    return VULKEND_FLUSH_FULL_D2H;
+    /* v222 P8.2: Multisampled (msaa_layered) images are strictly VK_IMAGE_TILING_OPTIMAL
+     * and cannot be read directly by the CPU without a GPU resolve/copy (which vulkend
+     * handles via GPU->GPU extract or targeted flush_va_range/compute overlap). Default
+     * CSF SYNC_SET to VULKEND_FLUSH_SYNC_LAZY_MSAA unless VULKEND_LAZY_MSAA_D2H=0. */
+    const char *lm = std::getenv("VULKEND_LAZY_MSAA_D2H");
+    if (lm && lm[0] == '0') return VULKEND_FLUSH_FULL_D2H;
+    return VULKEND_FLUSH_SYNC_LAZY_MSAA;
 }
 
 static void csf_vulkend_flush_hook_cb(struct csffw_emu_state *st,
@@ -1513,8 +1519,9 @@ static void csf_vulkend_flush_hook_cb(struct csffw_emu_state *st,
         const char *tf = std::getenv("VULKEND_TRACE_FLUSH");
         if ((dbg && dbg[0] == '1') || (tf && tf[0] == '1')) {
             const char *mode_name =
-                (mode == VULKEND_FLUSH_SUBMIT_ASYNC) ? "SUBMIT_ASYNC" :
-                (mode == VULKEND_FLUSH_WAIT_ONLY)    ? "WAIT_ONLY" : "FULL_D2H";
+                (mode == VULKEND_FLUSH_SUBMIT_ASYNC)   ? "SUBMIT_ASYNC" :
+                (mode == VULKEND_FLUSH_WAIT_ONLY)      ? "WAIT_ONLY" :
+                (mode == VULKEND_FLUSH_SYNC_LAZY_MSAA) ? "SYNC_LAZY_MSAA" : "FULL_D2H";
             std::fprintf(stderr,
                          "[nterp_csf_bridge] SYNC_FLUSH_POLICY mode=%s demand_d2h=%d async_sync=%d\n",
                          mode_name, demand_on ? 1 : 0, async_on ? 1 : 0);

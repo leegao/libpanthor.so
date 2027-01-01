@@ -995,6 +995,128 @@ static void test_v221_msaa_layered_g2g_tex_extract() {
                 static_cast<unsigned long long>(st.resident_tex_hits));
 }
 
+
+/* v222 P8.2: Verify VULKEND_FLUSH_SYNC_LAZY_MSAA skips D2H readback of internal msaa_layered RTs
+ * while still flushing 1x RTs, and a subsequent explicit VA-range flush writes all 4 MSAA samples. */
+static void test_v222_lazy_msaa_d2h_sync_flush() {
+    constexpr uint32_t W = 16, H = 16;
+    constexpr uint32_t kStride = 4096u;
+    constexpr uint64_t kVbFullVa = 0x46000000ULL;
+    constexpr uint64_t kColGrnVa = 0x46010000ULL;
+    constexpr uint64_t kColBluVa = 0x46020000ULL;
+    constexpr uint64_t kMsaaRtVa = 0x46100000ULL;
+    constexpr uint64_t kOutRtVa  = 0x46200000ULL;
+
+    MockMmu mmu;
+    const uint32_t rw = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE;
+    mmu.map(kVbFullVa, 4096, VULKEND_ACCESS_READ);
+    mmu.map(kColGrnVa, 4096, VULKEND_ACCESS_READ);
+    mmu.map(kColBluVa, 4096, VULKEND_ACCESS_READ);
+    mmu.map(kMsaaRtVa, kStride * 4u, rw);
+    mmu.map(kOutRtVa, 4096u, rw);
+
+    std::vector<uint8_t> msaa_sent(kStride * 4u, 0xAAu);
+    std::vector<uint8_t> out_sent(4096u, 0xBBu);
+    mmu.write(kMsaaRtVa, msaa_sent.data(), msaa_sent.size());
+    mmu.write(kOutRtVa, out_sent.data(), out_sent.size());
+
+    const float full_quad[12] = {
+        -1.0f, -1.0f,  1.0f, -1.0f,  1.0f,  1.0f,
+        -1.0f, -1.0f,  1.0f,  1.0f, -1.0f,  1.0f,
+    };
+    const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    const float blue[4]  = {0.0f, 0.0f, 1.0f, 1.0f};
+    mmu.write(kVbFullVa, full_quad, sizeof(full_quad));
+    mmu.write(kColGrnVa, green, sizeof(green));
+    mmu.write(kColBluVa, blue, sizeof(blue));
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 11;
+    cfg.gpu_id = 0xB8A20000u;
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.enable_async_batching = true;
+    cfg.mem_ops.lookup_page = mock_lookup;
+    cfg.mem_ctx = &mmu;
+
+    vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+
+    const uint64_t kVsHash = 0x2220000000000001ULL;
+    const uint64_t kFsHash = 0x2220000000000002ULL;
+    CHECK(vulkend_register_spirv_override(dev, kVsHash, kVertInstSpv,
+                                          sizeof(kVertInstSpv) / sizeof(uint32_t)) == 0);
+    CHECK(vulkend_register_spirv_override(dev, kFsHash, kFragPassSpv,
+                                          sizeof(kFragPassSpv) / sizeof(uint32_t)) == 0);
+
+    vulkend_vertex_attr_t attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    attrs[1] = {1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+
+    vulkend_vertex_binding_t vbs_grn[2]{};
+    vbs_grn[0] = {0, kVbFullVa, static_cast<uint32_t>(sizeof(full_quad)), 8, VK_VERTEX_INPUT_RATE_VERTEX, 0, false, nullptr};
+    vbs_grn[1] = {1, kColGrnVa, 16, 16, VK_VERTEX_INPUT_RATE_INSTANCE, 1, false, nullptr};
+    vulkend_vertex_binding_t vbs_blu[2] = {vbs_grn[0], vbs_grn[1]};
+    vbs_blu[1].guest_va = kColBluVa;
+
+    /* Pass 1 & 2: 4x msaa_layered RT cleared red, samples 0..1 green, sample 2 blue. */
+    vulkend_graphics_pass_t p1{};
+    p1.as_nr = 0; p1.width = W; p1.height = H; p1.sample_count = 4u; p1.sample_mask = 0x3u;
+    p1.vs_code_hash = kVsHash; p1.fs_code_hash = kFsHash;
+    p1.vertex_count = 6; p1.instance_count = 1;
+    p1.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    p1.cull_mode = VK_CULL_MODE_NONE; p1.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    p1.vertex_bindings = vbs_grn; p1.vertex_binding_count = 2;
+    p1.vertex_attrs = attrs; p1.vertex_attr_count = 2;
+    p1.rt_count = 1;
+    p1.rts[0].mali_format = 187u; p1.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+    p1.rts[0].guest_va = kMsaaRtVa; p1.rts[0].row_stride = W * 4u;
+    p1.rts[0].msaa_layered = true; p1.rts[0].surface_stride = kStride;
+    p1.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR; p1.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    p1.rts[0].clear_color[0] = 1.0f; p1.rts[0].clear_color[3] = 1.0f; p1.rts[0].write_mask = 0xFu;
+
+    vulkend_graphics_pass_t p2 = p1;
+    p2.vertex_bindings = vbs_blu; p2.sample_mask = 0x4u;
+    p2.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+
+    /* Pass 3: 1x RT drawn green. */
+    vulkend_graphics_pass_t p3 = p1;
+    p3.sample_count = 1u; p3.sample_mask = 0xFu;
+    p3.rts[0].guest_va = kOutRtVa; p3.rts[0].msaa_layered = false; p3.rts[0].surface_stride = 0u;
+    p3.rts[0].clear_color[0] = 0.0f;
+
+    CHECK(vulkend_exec_graphics(dev, &p1) == 0);
+    CHECK(vulkend_exec_graphics(dev, &p2) == 0);
+    CHECK(vulkend_exec_graphics(dev, &p3) == 0);
+
+    /* SYNC_LAZY_MSAA flush: 1x RT must be flushed to guest RAM, msaa_layered must stay 0xAA. */
+    CHECK(vulkend_flush_pending_ex(dev, VULKEND_FLUSH_SYNC_LAZY_MSAA) == 0);
+    const size_t mid_off = ((H / 2u) * W + (W / 2u)) * 4u;
+    auto read_mid_px = [&](uint64_t base_va) {
+        uint8_t px[4] = {};
+        mmu.read(base_va + mid_off, px, 4u);
+        return std::array<uint8_t, 4>{{px[0], px[1], px[2], px[3]}};
+    };
+    const auto out_px = read_mid_px(kOutRtVa);
+    CHECK(out_px[0] == 0u && out_px[1] == 255u && out_px[2] == 0u && out_px[3] == 255u);
+    const auto msaa_skipped = read_mid_px(kMsaaRtVa);
+    CHECK(msaa_skipped[0] == 0xAAu && msaa_skipped[1] == 0xAAu &&
+          msaa_skipped[2] == 0xAAu && msaa_skipped[3] == 0xAAu);
+
+    /* Explicit VA-range flush must materialize all 4 MSAA samples bit-exact. */
+    CHECK(vulkend_flush_va_range(dev, 0, kMsaaRtVa, 4u * kStride) == 0);
+    const auto s0 = read_mid_px(kMsaaRtVa + 0ULL * kStride);
+    const auto s1 = read_mid_px(kMsaaRtVa + 1ULL * kStride);
+    const auto s2 = read_mid_px(kMsaaRtVa + 2ULL * kStride);
+    const auto s3 = read_mid_px(kMsaaRtVa + 3ULL * kStride);
+    CHECK(s0[0] == 0u && s0[1] == 255u && s0[2] == 0u && s0[3] == 255u);
+    CHECK(s1[0] == 0u && s1[1] == 255u && s1[2] == 0u && s1[3] == 255u);
+    CHECK(s2[0] == 0u && s2[1] == 0u && s2[2] == 255u && s2[3] == 255u);
+    CHECK(s3[0] == 255u && s3[1] == 0u && s3[2] == 0u && s3[3] == 255u);
+
+    vulkend_device_destroy(dev);
+    std::printf("  [PASS] test_v222_lazy_msaa_d2h_sync_flush (1x flushed, msaa_layered skipped then materialized)\n");
+}
+
 int main() {
     test_ws4_batched_coalesced_msaa();
     test_ws4_1x_to_msaa_gpu_replication();
@@ -1003,6 +1125,7 @@ int main() {
     test_v219_batched_resident_msaa_layered(false);
     test_v219_batched_resident_msaa_layered(true);
     test_v221_msaa_layered_g2g_tex_extract();
+    test_v222_lazy_msaa_d2h_sync_flush();
     std::printf("test_vulkend_v213: ALL CHECKS PASSED\n");
     return 0;
 }

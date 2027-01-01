@@ -634,6 +634,8 @@ void gpu_model_glb_request_job_irq(void *model)
 #endif
 	if (g_kbase_doorbell_hook)
 		g_kbase_doorbell_hook(model);
+	else if (g_kbase_user_doorbell_hook)
+		g_kbase_user_doorbell_hook(model, 0);
 }
 
 void gpu_model_prfcnt_dump_request(u32 *sample_buf, struct gpu_model_prfcnt_en enable_maps)
@@ -1053,12 +1055,21 @@ void mali_writel(u32 val, volatile void __iomem *addr)
 			}
 			return;
 		} else if (off == 0x80000U) { /* DOORBELL_BLOCK_0__DOORBELL */
+			struct kbase_device *win_kbdev = g_kbase_active_kbdev;
+			u32 tmp_off = 0;
+			(void)kbase_ko_mmio_lookup(addr, &tmp_off, &win_kbdev);
 			mmio_write32_raw(0x80000U, val);
-			g_kbase_doorbell_count++;
-			if (g_kbase_active_kbdev)
-				kbase_ko_vmcu_handle_doorbell0(g_kbase_active_kbdev);
-			if (g_kbase_doorbell_hook)
-				g_kbase_doorbell_hook(g_kbase_active_kbdev);
+			__atomic_add_fetch(&g_kbase_doorbell_count, 1ULL, __ATOMIC_SEQ_CST);
+			if (win_kbdev)
+				kbase_ko_vmcu_handle_doorbell0(win_kbdev);
+			if (g_kbase_doorbell_hook) {
+				g_kbase_doorbell_hook(win_kbdev);
+			} else if (g_kbase_user_doorbell_hook) {
+				/* v222 P5.2: Async KCPU workers (CQS_SET -> kbase_csf_event_signal_notify_gpu)
+				 * ring DOORBELL_BLOCK_0 without the thread-local CS_EVENT_SIGNAL hook.
+				 * Wake the CSF worker so blocked SYNC_WAIT queues resume immediately. */
+				g_kbase_user_doorbell_hook(win_kbdev, 0);
+			}
 			return;
 		} else if (off >= 0x90000U && off < KBASE_DEVICE_REG_SIZE &&
 			   ((off - 0x80000U) & 0xFFFFU) == 0U) { /* DOORBELL_BLOCK_n__DOORBELL (n >= 1) */
@@ -3782,6 +3793,15 @@ static uint64_t g_wq_executed_count = 0;
 uint64_t kbase_ko_get_wq_executed_count(void)
 {
 	return __atomic_load_n(&g_wq_executed_count, __ATOMIC_RELAXED);
+}
+
+size_t kbase_ko_get_wq_pending_count(void)
+{
+	if (pthread_mutex_trylock(&g_wq_mtx) != 0)
+		return (size_t)-1;
+	size_t n = g_wq_count;
+	pthread_mutex_unlock(&g_wq_mtx);
+	return n;
 }
 
 static bool kbase_ko_wq_item_busy_locked(const struct kbase_ko_wq_item *cand)

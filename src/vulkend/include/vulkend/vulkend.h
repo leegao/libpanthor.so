@@ -175,9 +175,10 @@ int vulkend_on_sync_add(struct vulkend_device *dev, uint32_t as_nr,
 
 /** Phase 7B: Explicit flush granularity for async SYNC_ADD and demand-paged D2H. */
 typedef enum vulkend_flush_mode {
-    VULKEND_FLUSH_SUBMIT_ASYNC = 0, /* Submit pending cmd buffer asynchronously (no wait, no D2H) */
-    VULKEND_FLUSH_WAIT_ONLY    = 1, /* Submit and wait for GPU completion, skip dirty surface D2H */
-    VULKEND_FLUSH_FULL_D2H     = 2, /* Submit, wait, and write all dirty resident surfaces to guest RAM */
+    VULKEND_FLUSH_SUBMIT_ASYNC    = 0, /* Submit pending cmd buffer asynchronously (no wait, no D2H) */
+    VULKEND_FLUSH_WAIT_ONLY       = 1, /* Submit and wait for GPU completion, skip dirty surface D2H */
+    VULKEND_FLUSH_FULL_D2H        = 2, /* Submit, wait, and write all dirty resident surfaces to guest RAM */
+    VULKEND_FLUSH_SYNC_LAZY_MSAA  = 3, /* Submit, wait, and D2H 1x surfaces while leaving internal MSAA RTs GPU-resident */
 } vulkend_flush_mode_t;
 
 /** Flushes any pending async compute/graphics batch using the requested flush mode. */

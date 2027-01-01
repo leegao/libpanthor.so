@@ -773,6 +773,7 @@ struct VulkendProfTotals {
     uint64_t msaa_g2g_tex_extracts = 0;
     uint64_t msaa_g2g_tex_hits = 0;
     uint64_t msaa_def_ext_reused = 0;
+    uint64_t msaa_d2h_skipped = 0;
     uint64_t nb_occ = 0;
     uint64_t nb_ts = 0;
     uint64_t nb_indirect = 0;
@@ -1464,7 +1465,8 @@ private:
                             const std::vector<ResidentSurfaceKey> *only_surface_keys = nullptr,
                             FlushReason reason = FlushReason::kExternal,
                             bool allow_unlock_exec = false,
-                            uint64_t *out_done_val = nullptr);
+                            uint64_t *out_done_val = nullptr,
+                            bool skip_msaa_layered = false);
     int begin_gpu_pass_ts_locked(VkCommandBuffer cmd, GpuPassKind kind);
     void end_gpu_pass_ts_locked(VkCommandBuffer cmd, int span_idx);
     size_t resident_surface_budget_bytes() const;
@@ -1479,7 +1481,8 @@ private:
                                               vulkend_stats_t *stats,
                                               const std::vector<ResidentSurfaceKey> *only_keys = nullptr,
                                               bool *out_more_dirty = nullptr,
-                                              std::vector<VkDescriptorSet> *out_deferred_msaa_sets = nullptr);
+                                              std::vector<VkDescriptorSet> *out_deferred_msaa_sets = nullptr,
+                                              bool skip_msaa_layered = false);
     void collect_dirty_resident_overlapping_locked(uint32_t as_nr,
                                                    uint64_t guest_va,
                                                    size_t size_bytes,
@@ -2050,7 +2053,7 @@ private:
     bool ensure_mt_sec_workers_locked(uint32_t count);
     void destroy_mt_sec_workers_locked();
     static size_t calc_resident_surface_bytes(const ResidentSurfaceEntry &e);
-    bool has_dirty_resident_surfaces_locked() const;
+    bool has_dirty_resident_surfaces_locked(bool skip_msaa_layered = false) const;
     bool has_dirty_resident_surface_overlapping_locked(uint32_t as_nr, uint64_t va, size_t size_bytes) const;
     void record_uma_write_range_locked(uint32_t as_nr, uint64_t va, size_t len,
                                        const ResidentSurfaceKey *origin_surface = nullptr);

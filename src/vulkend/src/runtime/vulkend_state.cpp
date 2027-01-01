@@ -3111,7 +3111,8 @@ bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
     vulkend_stats_t *stats,
     const std::vector<ResidentSurfaceKey> *only_keys,
     bool *out_more_dirty,
-    std::vector<VkDescriptorSet> *out_deferred_msaa_sets) {
+    std::vector<VkDescriptorSet> *out_deferred_msaa_sets,
+    bool skip_msaa_layered) {
     if (out_more_dirty) *out_more_dirty = false;
     if (!out_wbs || cmd == VK_NULL_HANDLE) return true;
     for (auto &kv : resident_surfaces_) {
@@ -3122,6 +3123,10 @@ bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
             continue;
         }
         if (e.msaa_layered) {
+            if (skip_msaa_layered && !only_keys) {
+                prof_totals_.msaa_d2h_skipped++;
+                continue;
+            }
             /* v219 P4: Deferred per-sample MSAA extraction for resident layered-MSAA color RTs. */
             const uint32_t host_samples =
                 std::max<uint32_t>(1u, static_cast<uint32_t>(e.key.samples));

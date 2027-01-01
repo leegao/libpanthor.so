@@ -873,36 +873,51 @@ static void kbase_dump_all_threads_sigusr1(void)
 	closedir(d);
 }
 
+extern uint64_t kbase_ko_shim_doorbell_count(void);
+extern uint64_t kbase_ko_get_user_doorbell_mmio_count(void);
+extern uint64_t kbase_ko_get_wq_executed_count(void);
+extern void kbase_ko_dump_hang_state(void);
+
 static void *kbase_hang_watchdog_main(void *arg)
 {
 	(void)arg;
 	int elapsed = 0;
 	int idle_sec = 0;
-	uint64_t last_ioctls = atomic_load(&g_kbase_ioctl_count);
+	uint64_t last_progress = atomic_load(&g_kbase_ioctl_count) +
+				 kbase_ko_shim_doorbell_count() +
+				 kbase_ko_get_user_doorbell_mmio_count() +
+				 kbase_ko_get_wq_executed_count();
 	while (!atomic_load(&g_hang_wd_stop)) {
 		sleep(1);
 		if (atomic_load(&g_hang_wd_stop))
 			break;
 		elapsed++;
 		uint64_t cur_ioctls = atomic_load(&g_kbase_ioctl_count);
-		if (cur_ioctls != last_ioctls) {
-			last_ioctls = cur_ioctls;
+		uint64_t cur_progress = cur_ioctls +
+					kbase_ko_shim_doorbell_count() +
+					kbase_ko_get_user_doorbell_mmio_count() +
+					kbase_ko_get_wq_executed_count();
+		if (cur_progress != last_progress) {
+			last_progress = cur_progress;
 			idle_sec = 0;
 		} else {
 			idle_sec++;
 		}
-		if (elapsed >= g_hang_wd_sec) {
+		/* v222 P5.2: Trigger on true idle stall (no ioctl/doorbell/wq progress for
+		 * g_hang_wd_sec seconds) rather than wall time so slow active runs never false-abort. */
+		if (idle_sec >= g_hang_wd_sec) {
 			fprintf(stderr,
-				"[mali_kbase_emu:watchdog] timeout=%ds reached (pid=%d, ioctls=%llu, idle=%ds); dumping all thread stacks\n",
-				g_hang_wd_sec, (int)getpid(), (unsigned long long)cur_ioctls, idle_sec);
+				"[mali_kbase_emu:watchdog] idle_timeout=%ds reached (pid=%d, elapsed=%ds, ioctls=%llu); dumping CSF/CQS state and all thread stacks\n",
+				g_hang_wd_sec, (int)getpid(), elapsed, (unsigned long long)cur_ioctls);
 			fflush(stderr);
+			kbase_ko_dump_hang_state();
 			kbase_dump_all_threads_sigusr1();
 			if (g_hang_wd_abort) {
 				fprintf(stderr, "[mali_kbase_emu:watchdog] KBASE_HANG_WATCHDOG_ABORT=1 -> aborting\n");
 				fflush(stderr);
 				abort();
 			}
-			elapsed = 0;
+			idle_sec = 0;
 		}
 	}
 	return NULL;

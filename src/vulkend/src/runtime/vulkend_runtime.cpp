@@ -2074,9 +2074,9 @@ void VulkanRuntime::init_env_config() {
     env_.max_inflight = static_cast<uint32_t>(inflight);
     /* Default ON (host-verified on AMD RADV and Lavapipe); kill-switch via VULKEND_WSI_ZEROCOPY=0. */
     env_.wsi_zerocopy = env_bool("VULKEND_WSI_ZEROCOPY", true);
-    /* Default 0 flushes once on shutdown/summary to avoid O(N^2) mid-run JSON rewrites;
-     * set VULKEND_TRACE_FLUSH_EVERY_N > 0 explicitly for crash-resilient periodic flushes. */
-    int flush_n = env_int("VULKEND_TRACE_FLUSH_EVERY_N", 0);
+    /* v222 P3.4: Default 64 atomically checkpoints perfetto_trace.json via .tmp+rename
+     * so CI timeouts (SIGTERM/SIGKILL) retain all completed batches; set 0 to disable. */
+    int flush_n = env_int("VULKEND_TRACE_FLUSH_EVERY_N", 64);
     if (flush_n < 0) flush_n = 0;
     env_.trace_flush_every_n = static_cast<uint32_t>(flush_n);
     int max_ev = env_int("VULKEND_TRACE_MAX_EVENTS", 1000000);
@@ -2433,6 +2433,7 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"wsi_host_present_piggyback_hits\":" << prof_wsi_host_present_piggyback_hits_.load(std::memory_order_relaxed)
         << ",\"coalesced_submits\":" << prof_totals_.coalesced_submits
         << ",\"bda_tlb\":" << (env_.bda_tlb ? 1u : 0u)
+        << ",\"msaa_d2h_skip\":" << prof_totals_.msaa_d2h_skipped
         << "}}\n";
     ofs << "]}\n";
     ofs.close();
@@ -2459,7 +2460,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "static_buf_hits=%llu uma_vb_ib_hits=%llu bo_gen_hits=%llu ww_hits=%llu "
                      "sampler_hits=%llu sampler_misses=%llu d2h_skipped=%llu uma_zc_pages=%llu "
                      "dmabuf_exports=%llu gpu_tile_ops=%llu demand_d2h_faults=%llu sync_async=%llu wait_all_slots=%llu desc_allocs=%llu push_desc=%llu bindless_tex=%llu mt_sec_passes=%llu mt_sec_draws=%llu uma_ind=%llu spv_opt=%llu spv_disk_hits=%llu uma_slabs=%zu rt_setup=%.2fms tex_upload=%.2fms rt_preload=%.2fms vb_ib=%.2fms "
-                     "nb_legacy=%llu nb_msaa=%llu(lay=%llu,ds=%llu,oth=%llu) msaa_lay_hits=%llu msaa_def_ext=%llu(reused=%llu) msaa_g2g_tex=%llu(hit=%llu) nb_occ=%llu nb_ts=%llu nb_ind=%llu nb_ds=%llu nb_inatt=%llu "
+                     "nb_legacy=%llu nb_msaa=%llu(lay=%llu,ds=%llu,oth=%llu) msaa_lay_hits=%llu msaa_def_ext=%llu(reused=%llu) msaa_g2g_tex=%llu(hit=%llu) msaa_d2h_skip=%llu nb_occ=%llu nb_ts=%llu nb_ind=%llu nb_ds=%llu nb_inatt=%llu "
                      "tex_miss_swz=%llu tex_miss_hash=%llu tex_miss_unc=%llu tex_miss_cold=%llu "
                      "comp_flush_skip=%llu comp_flush_ovlp=%llu "
                      "comp_ovlp_ssbo=%llu comp_ovlp_tex=%llu comp_ovlp_fau=%llu comp_ovlp_unres=%llu comp_ovlp_surfs=%llu "
@@ -2532,6 +2533,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.msaa_def_ext_reused),
                      static_cast<unsigned long long>(prof_totals_.msaa_g2g_tex_extracts),
                      static_cast<unsigned long long>(prof_totals_.msaa_g2g_tex_hits),
+                     static_cast<unsigned long long>(prof_totals_.msaa_d2h_skipped),
                      static_cast<unsigned long long>(prof_totals_.nb_occ),
                      static_cast<unsigned long long>(prof_totals_.nb_ts),
                      static_cast<unsigned long long>(prof_totals_.nb_indirect),
@@ -2677,7 +2679,11 @@ void VulkanRuntime::flush_trace_and_profile_on_exit() {
     }
     shader_cache_.detach_prelift_workers_on_exit();
     std::unique_lock<std::mutex> lk(exec_mu_, std::try_to_lock);
-    if (!lk.owns_lock()) return;
+    if (!lk.owns_lock()) {
+        /* v222 P3.4: exec_mu_ busy during forced exit; still flush Perfetto JSON (uses trace_mu_). */
+        write_trace_json_if_enabled();
+        return;
+    }
     emit_prof_summary_locked();
     if (env_.exit_diag) {
         std::fprintf(stderr, "[vulkend:exit] atexit flush done\n");
@@ -4178,9 +4184,11 @@ size_t VulkanRuntime::calc_resident_surface_bytes(const ResidentSurfaceEntry &e)
     return single_plane;
 }
 
-bool VulkanRuntime::has_dirty_resident_surfaces_locked() const {
+bool VulkanRuntime::has_dirty_resident_surfaces_locked(bool skip_msaa_layered) const {
     for (const auto &kv : resident_surfaces_) {
-        if (kv.second.dirty_on_gpu) return true;
+        if (!kv.second.dirty_on_gpu) continue;
+        if (skip_msaa_layered && kv.second.msaa_layered) continue;
+        return true;
     }
     return false;
 }
@@ -4575,7 +4583,8 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                                        const std::vector<ResidentSurfaceKey> *only_surface_keys,
                                        FlushReason reason,
                                        bool allow_unlock_exec,
-                                       uint64_t *out_done_val) {
+                                       uint64_t *out_done_val,
+                                       bool skip_msaa_layered) {
     auto note_flush_reason = [&]() {
         switch (reason) {
             case FlushReason::kSyncWait:  prof_totals_.flush_sync_wait++; break;
@@ -4591,7 +4600,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
         /* If an earlier VULKEND_FLUSH_SUBMIT_ASYNC submitted the batch with flush_surfaces=false,
          * resident surfaces may still be dirty_on_gpu. Open a lightweight readback batch when
          * flush_surfaces=true so guest RAM receives the latest rendered frame. */
-        if (!flush_surfaces || !has_dirty_resident_surfaces_locked()) {
+        if (!flush_surfaces || !has_dirty_resident_surfaces_locked(skip_msaa_layered && !only_surface_keys)) {
             return true;
         }
         if (only_surface_keys && only_surface_keys->empty()) {
@@ -4696,7 +4705,7 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
 
     std::vector<PendingSurfaceWriteback> pending_surface_wbs;
     bool more_dirty_surfaces = false;
-    if (flush_surfaces && !flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats, only_surface_keys, &more_dirty_surfaces, &deferred_msaa_sets)) {
+    if (flush_surfaces && !flush_dirty_resident_surfaces_locked(cmd, &pending_surface_wbs, stats, only_surface_keys, &more_dirty_surfaces, &deferred_msaa_sets, skip_msaa_layered)) {
         release_deferred_objs();
         return false;
     }
@@ -9139,7 +9148,10 @@ int VulkanRuntime::flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *
         if (stats) stats->demand_d2h_faults = prof_totals_.demand_d2h_faults;
         return ok ? 0 : -1;
     }
-    bool ok = flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true);
+    const bool skip_msaa = (mode == VULKEND_FLUSH_SYNC_LAZY_MSAA);
+    bool ok = flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true,
+                                 nullptr, FlushReason::kExternal, /*allow_unlock_exec=*/false,
+                                 nullptr, skip_msaa);
     if (max_inflight_ > 1u) {
         if (!wait_all_slots_locked(stats)) ok = false;
     }

@@ -37,6 +37,8 @@ extern uint64_t kbase_ko_csf_worker_get_async_drains(struct kbase_ko_device *dev
 extern uint64_t kbase_ko_get_demand_fault_count(void);
 extern uint64_t kbase_ko_get_wq_executed_count(void);
 extern void kbase_ko_install_sigsegv_handler(void);
+extern void gpu_model_glb_request_job_irq(void *model);
+extern void kbase_ko_dump_hang_state(void);
 
 #define V41_CHECK(cond)                                                               \
 	do {                                                                          \
@@ -671,6 +673,32 @@ static int test_v177_round_robin_csi_visit_order(struct kbase_ko_context *ctx)
 	return 0;
 }
 
+
+/* v222 P5.2: Verify ringing kernel doorbell (gpu_model_glb_request_job_irq) when the calling
+ * thread has no TLS g_kbase_doorbell_hook (as on async KCPU CQS_SET workqueue threads) still
+ * wakes the CSF worker and drains pending queues, and kbase_ko_dump_hang_state() runs cleanly. */
+static int test_v222_async_kernel_doorbell_wakeup(struct kbase_ko_device *dev)
+{
+	uint64_t drains_before = kbase_ko_csf_worker_get_async_drains(dev);
+	/* Simulate async KCPU worker calling kbase_csf_event_signal_notify_gpu() ->
+	 * gpu_model_glb_request_job_irq() with TLS g_kbase_doorbell_hook == NULL. */
+	gpu_model_glb_request_job_irq(NULL);
+	bool woke = false;
+	for (int i = 0; i < 200; i++) {
+		if (kbase_ko_csf_worker_get_async_drains(dev) > drains_before) {
+			woke = true;
+			break;
+		}
+		usleep(1000);
+	}
+	V41_CHECK(woke);
+	kbase_ko_dump_hang_state();
+	printf("  [PASS] v222 async kernel doorbell wakeup (drains %llu -> %llu) + hang state dump\n",
+	       (unsigned long long)drains_before,
+	       (unsigned long long)kbase_ko_csf_worker_get_async_drains(dev));
+	return 0;
+}
+
 int main(void)
 {
 	printf("=== Checkpoint v41: Phases G6 / G7 / G8 Verification ===\n");
@@ -689,6 +717,8 @@ int main(void)
 	if (test_v60_wq_eventfd_and_fd_install_race() != 0)
 		return 1;
 	if (test_v177_round_robin_csi_visit_order(ctx) != 0)
+		return 1;
+	if (test_v222_async_kernel_doorbell_wakeup(dev) != 0)
 		return 1;
 
 	kbase_ko_close(ctx);
