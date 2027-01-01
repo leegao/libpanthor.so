@@ -309,7 +309,7 @@ jobs:
 
           mkdir -p /tmp/artifacts
           ARCHIVE="/tmp/artifacts/mesa-lvp-${MESA_VERSION}-bookworm-amd64.tar.xz"
-          tar -C "$OUT" -cJf "$ARCHIVE" .
+          tar -C "$OUT" -cf - . | xz -9 -T0 > "$ARCHIVE"
           ls -lh "$ARCHIVE"
 
           if [ "$SPLIT_CHUNK_MB" != "0" ]; then
