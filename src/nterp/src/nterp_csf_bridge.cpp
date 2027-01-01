@@ -2256,9 +2256,13 @@ static int csf_vulkend_hook_cb(void * /*user*/,
     dctx.code_hash = dctx_hash;
     dctx.shader_va = dec->shader_va;
     if (dec->spd_va != 0u) {
-        uint32_t spd_w0 = 0u;
-        if (vulkend_mem_read(mem, as_nr, dec->spd_va, &spd_w0, sizeof(spd_w0), VULKEND_ACCESS_READ).ok) {
-            dctx.spd_stage = (spd_w0 >> 4) & 0xFu;
+        uint32_t spd_w[2] = {};
+        if (vulkend_mem_read(mem, as_nr, dec->spd_va, spd_w, sizeof(spd_w), VULKEND_ACCESS_READ).ok) {
+            dctx.spd_stage = (spd_w[0] >> 4) & 0xFu;
+            dctx.spd_suppress_nan = ((spd_w[0] >> 16) & 1u) != 0u;
+            dctx.spd_ftz_mode = static_cast<uint8_t>((spd_w[0] >> 17) & 3u);
+            dctx.spd_suppress_inf = ((spd_w[0] >> 19) & 1u) != 0u;
+            dctx.spd_preload_mask = spd_w[1] & 0xFFFFu;
         }
     }
     dctx.fau_words = fau_words;

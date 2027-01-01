@@ -107,6 +107,11 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
                      (req->enable_bda_tlb_subgroup ? 65536u : 0u) |
                      (req->enable_direct_desc_fastpath ? 131072u : 0u) |
                      (req->direct_pka_aligned4 ? 262144u : 0u) |
+                     (req->compute_vertex_stage ? 524288u : 0u) |
+                     (req->spd_suppress_nan ? 1048576u : 0u) |
+                     (req->spd_suppress_inf ? 2097152u : 0u) |
+                     (req->emit_float_controls ? 4194304u : 0u) |
+                     (static_cast<uint32_t>(req->spd_ftz_mode & 3u) << 23) |
                      (static_cast<uint32_t>(req->frag_rt_uint_mask) << 8);
     mix(bools);
     mix(req->idvs_vary_fau_offset_words);

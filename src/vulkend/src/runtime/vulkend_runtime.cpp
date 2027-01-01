@@ -7510,6 +7510,9 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     req.code_bytes = job.spd.code.size();
     req.code_hash = job.spd.code_hash;
     req.spd_preload_mask = job.spd.preload_mask;
+    req.spd_ftz_mode = static_cast<uint8_t>(job.spd.ftz_mode & 3u);
+    req.spd_suppress_nan = job.spd.suppress_nan;
+    req.spd_suppress_inf = job.spd.suppress_inf;
     req.compute_vertex_stage = (job.spd.stage == 3u);
     std::memcpy(req.workgroup_size, job.wg_size, sizeof(req.workgroup_size));
     const uint32_t compute_meta_off =
@@ -7551,6 +7554,10 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                           (static_cast<uint64_t>(job.fau.word_count) << 16) ^
                           (use_gpu_desc_walk ? 0x517CC1B727220A95ULL : 0ULL) ^
                           (req.compute_vertex_stage ? 0xD6E8FEB86659FD93ULL : 0ULL) ^
+                          (static_cast<uint64_t>(req.spd_preload_mask & 0xFFFFu) * 0x94D049BB133111EBULL) ^
+                          ((static_cast<uint64_t>(req.spd_ftz_mode & 3u) |
+                            (req.spd_suppress_nan ? 4ULL : 0ULL) |
+                            (req.spd_suppress_inf ? 8ULL : 0ULL)) * 0x2545F4914F6CDD1DULL) ^
                           (static_cast<uint64_t>(job.wg_size[0]) * 0x9E3779B97F4A7C15ULL) ^
                           (static_cast<uint64_t>(job.wg_size[1]) * 0xBF58476D1CE4E5B9ULL) ^
                           (static_cast<uint64_t>(job.wg_size[2]) * 0x94D049BB133111EBULL);

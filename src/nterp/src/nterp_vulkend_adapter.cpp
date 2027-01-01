@@ -15,10 +15,42 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace nterp {
 
 namespace {
+
+class ScopedSpdFtzMode {
+public:
+    explicit ScopedSpdFtzMode(uint8_t ftz_mode) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (ftz_mode != 0u) {
+            prev_csr_ = _mm_getcsr();
+            active_ = true;
+            /* MXCSR bit 15 = FTZ (Flush-To-Zero), bit 6 = DAZ (Denormals-Are-Zero). */
+            constexpr unsigned int kFtzDazMask = (1u << 15) | (1u << 6);
+            _mm_setcsr(prev_csr_ | kFtzDazMask);
+        }
+#else
+        (void)ftz_mode;
+#endif
+    }
+    ~ScopedSpdFtzMode() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (active_) _mm_setcsr(prev_csr_);
+#endif
+    }
+    ScopedSpdFtzMode(const ScopedSpdFtzMode &) = delete;
+    ScopedSpdFtzMode &operator=(const ScopedSpdFtzMode &) = delete;
+private:
+#if defined(__x86_64__) || defined(_M_X64)
+    unsigned int prev_csr_ = 0u;
+    bool active_ = false;
+#endif
+};
 
 static uint64_t read_u64_le(const uint8_t *p) noexcept {
     uint64_t v = 0;
@@ -1518,14 +1550,19 @@ static void init_compute_warp(NterpWarpState &warp,
         uint32_t gy = wy * lsy + ly;
         uint32_t gz = wz * lsz + lz;
 
-        warp.gpr[l][55] = ((ly & 0xFFFFu) << 16) | (lx & 0xFFFFu);
-        warp.gpr[l][56] = lz & 0xFFFFu;
-        warp.gpr[l][57] = wx;
-        warp.gpr[l][58] = wy;
-        warp.gpr[l][59] = wz;
-        warp.gpr[l][60] = gx;
-        warp.gpr[l][61] = gy;
-        warp.gpr[l][62] = gz;
+        const uint32_t preload_mask = dispatch->spd_preload_mask & 0xFFFFu;
+        auto allow_pre = [preload_mask](uint8_t r) noexcept -> bool {
+            return preload_mask == 0u || r < 48u || ((preload_mask >> (r - 48u)) & 1u) != 0u;
+        };
+        if (allow_pre(55u)) warp.gpr[l][55] = ((ly & 0xFFFFu) << 16) | (lx & 0xFFFFu);
+        if (allow_pre(56u)) warp.gpr[l][56] = lz & 0xFFFFu;
+        if (allow_pre(57u)) warp.gpr[l][57] = wx;
+        if (allow_pre(58u)) warp.gpr[l][58] = wy;
+        if (allow_pre(59u)) warp.gpr[l][59] = (dispatch->spd_stage == 3u) ? gx : wz;
+        if (allow_pre(60u)) warp.gpr[l][60] = gx;
+        if (allow_pre(61u)) warp.gpr[l][61] = gy;
+        if (allow_pre(62u)) warp.gpr[l][62] = gz;
+        if (allow_pre(63u)) warp.gpr[l][63] = 0u;
 
         for (uint32_t s = 0; s < dispatch->ssbo_count && s < 4u; ++s) {
             warp.gpr[l][s * 2u] = static_cast<uint32_t>(dispatch->ssbo_vas[s] & 0xFFFFFFFFULL);
@@ -1663,6 +1700,7 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
     const std::vector<NterpInsn> &decoded = cache_slot.insns;
     const bool has_barrier = cache_slot.has_barrier;
     const uint64_t used_regs_mask = cache_slot.used_regs_mask;
+    const ScopedSpdFtzMode ftz_guard(dispatch->spd_ftz_mode);
 
     const uint32_t wgx = std::max<uint32_t>(dispatch->wg_count[0], 1u);
     const uint32_t wgy = std::max<uint32_t>(dispatch->wg_count[1], 1u);
@@ -1738,14 +1776,19 @@ int NterpVulkendAdapter::execute_dispatch(const vulkend_dispatch_ctx_t *dispatch
                                 lz = t / lsy;
                             }
                             uint32_t *g = warp.gpr[l];
-                            g[55] = ((ly & 0xFFFFu) << 16) | (lx & 0xFFFFu);
-                            g[56] = lz & 0xFFFFu;
-                            g[57] = wx;
-                            g[58] = wy;
-                            g[59] = (dispatch->spd_stage == 3u) ? (wx * lsx + lx) : wz;
-                            g[60] = wx * lsx + lx;
-                            g[61] = wy * lsy + ly;
-                            g[62] = wz * lsz + lz;
+                            const uint32_t preload_mask = dispatch->spd_preload_mask & 0xFFFFu;
+                            auto allow_pre = [preload_mask](uint8_t r) noexcept -> bool {
+                                return preload_mask == 0u || r < 48u || ((preload_mask >> (r - 48u)) & 1u) != 0u;
+                            };
+                            if (allow_pre(55u)) g[55] = ((ly & 0xFFFFu) << 16) | (lx & 0xFFFFu);
+                            if (allow_pre(56u)) g[56] = lz & 0xFFFFu;
+                            if (allow_pre(57u)) g[57] = wx;
+                            if (allow_pre(58u)) g[58] = wy;
+                            if (allow_pre(59u)) g[59] = (dispatch->spd_stage == 3u) ? (wx * lsx + lx) : wz;
+                            if (allow_pre(60u)) g[60] = wx * lsx + lx;
+                            if (allow_pre(61u)) g[61] = wy * lsy + ly;
+                            if (allow_pre(62u)) g[62] = wz * lsz + lz;
+                            if (allow_pre(63u)) g[63] = 0u;
                             for (uint32_t s = 0; s < dispatch->ssbo_count && s < 4u; ++s) {
                                 warp.gpr[l][s * 2u] = static_cast<uint32_t>(dispatch->ssbo_vas[s] & 0xFFFFFFFFULL);
                                 warp.gpr[l][s * 2u + 1u] = static_cast<uint32_t>(dispatch->ssbo_vas[s] >> 32);

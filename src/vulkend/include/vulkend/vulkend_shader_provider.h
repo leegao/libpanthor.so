@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define VULKEND_SHADER_PROVIDER_ABI_VERSION 3U
+#define VULKEND_SHADER_PROVIDER_ABI_VERSION 4U
 
 typedef enum vulkend_shader_stage {
     VULKEND_STAGE_COMPUTE  = 0,
@@ -98,6 +98,10 @@ typedef struct vulkend_shader_request {
     const uint8_t *secondary_code;  /* Optional IDVS varying or blend shader */
     size_t secondary_bytes;
     uint32_t spd_preload_mask;
+    uint8_t spd_ftz_mode;              /* SPD flush_to_zero_mode (0=Preserve,1=DX11,2=Always,3=Abrupt) */
+    bool spd_suppress_nan;             /* SPD suppress_nan bit */
+    bool spd_suppress_inf;             /* SPD suppress_inf bit */
+    bool emit_float_controls;          /* Emit SPIR-V Denorm/SignedZeroInfNanPreserve ExecutionModes when supported */
     uint32_t workgroup_size[3];
     uint32_t fau_word_count;        /* Up to 256 words (Pages 0..3) */
     uint32_t wls_size_bytes;

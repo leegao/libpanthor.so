@@ -27,6 +27,7 @@ struct VhGfxScanResult {
     bool uses_frag_coord = false;
     bool uses_front_facing = false;
     bool uses_primitive_id = false;
+    bool uses_sample_mask = false;
     bool uses_frag_depth = false;
     bool uses_frag_stencil = false;
     bool uses_discard = false;
@@ -115,6 +116,12 @@ public:
     /** Computes Mali Valhall fragment `r58` (PrimitiveFlags) preload: `gl_FrontFacing ? 0u : 1u`
      *  (per Valhall v9/v10/v11 hardware ABI: bit 0 == 0 means front-facing). */
     SpvId emit_frag_front_facing_u32();
+
+    /** Returns true if `gl_SampleMaskIn` input built-in was declared for this fragment shader. */
+    bool has_sample_mask() const noexcept { return gl_sample_mask_in_.valid(); }
+
+    /** Loads Mali Valhall fragment `r60`/`r61` coverage mask preload from `gl_SampleMaskIn[0] & 0xFFFFu`. */
+    SpvId emit_frag_sample_mask_u32();
 
     /** Sets whether `ST_CVT` is currently lowering the IDVS varying shader (`secondary_code`). */
     void set_in_varying_pass(bool v) noexcept { in_varying_pass_ = v; }
@@ -217,6 +224,7 @@ private:
     SpvId gl_frag_coord_in_{0u};
     SpvId gl_front_facing_in_{0u};
     SpvId gl_primitive_id_in_{0u};
+    SpvId gl_sample_mask_in_{0u};
     SpvId gl_frag_depth_out_{0u};
     SpvId gl_frag_stencil_out_{0u};
     std::array<SpvId, kMaxLocations> var_in_vars_;

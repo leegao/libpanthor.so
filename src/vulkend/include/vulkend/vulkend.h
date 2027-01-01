@@ -93,6 +93,10 @@ typedef struct vulkend_dispatch_ctx {
     uint64_t code_hash;
     uint64_t shader_va;             /* Guest VA of shader binary for PC-relative FAU (0xFE/0xFF) */
     uint32_t spd_stage;             /* Shader Program Descriptor stage (1=Compute, 3=Vertex) */
+    uint32_t spd_preload_mask;      /* 16-bit SPD Preload mask (bits [0:15] = R48..R63) */
+    uint8_t spd_ftz_mode;           /* 2-bit SPD flush_to_zero_mode (0=Preserve,1=DX11,2=Always,3=Abrupt) */
+    bool spd_suppress_nan;          /* SPD suppress_nan bit */
+    bool spd_suppress_inf;          /* SPD suppress_inf bit */
     const uint32_t *fau_words;      /* Up to 256 words (Pages 0..3) */
     uint32_t fau_word_count;
     uint32_t wls_size_bytes;

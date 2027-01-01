@@ -1797,12 +1797,17 @@ bool emit_cfg_function_body(SpvModule &mod,
         }
     }
 
+    auto hw_preload_allows = [&](uint8_t reg) noexcept -> bool {
+        if (opts.spd_hw_preload_mask == 0u || reg < 48u || reg > 63u) return true;
+        return ((opts.spd_hw_preload_mask >> (reg - 48u)) & 1u) != 0u;
+    };
+
     if (opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend) {
         pre_mask |= (1ULL << 59) | (1ULL << 60) | (1ULL << 61);
     } else if (preload_mode == PreloadMode::Vertex) {
         pre_mask |= (1ULL << 59) | (1ULL << 60) | (1ULL << 61) | (1ULL << 62);
     } else if (preload_mode == PreloadMode::Compute) {
-        pre_mask |= (0xFFULL << 55);
+        pre_mask |= (0x1FFULL << 55);
     }
     uint64_t effective_cross_mask = live.cross_mask;
     if (use_subgroup_lockstep) {
@@ -1850,27 +1855,41 @@ bool emit_cfg_function_body(SpvModule &mod,
         std::array<SpvId, 8> bi;
         mem_lower->emit_compute_builtin_preloads(bi);
         for (uint32_t i = 0u; i < 8u; ++i) {
-            regs.set_builtin_preload(static_cast<uint8_t>(55u + i), bi[i]);
+            const uint8_t reg = static_cast<uint8_t>(55u + i);
+            if (hw_preload_allows(reg)) {
+                regs.set_builtin_preload(reg, bi[i]);
+            }
         }
         /* Mali Valhall v11/v12 Vertex-stage shader dispatched via QUEUE_COMPUTE
          * (SPD Stage == 3) preloads r59 with global_invocation_id.x. */
-        if (opts.compute_vertex_stage) {
+        if (opts.compute_vertex_stage && hw_preload_allows(59u)) {
             regs.set_builtin_preload(59u, bi[5]);
+        }
+        /* Valhall compute does not assign a builtin to r63; zero it deterministically. */
+        if (hw_preload_allows(63u)) {
+            regs.set_builtin_preload(63u, mod.const_u32(0u));
         }
     } else if (preload_mode == PreloadMode::Vertex && gfx_lower) {
         SpvId vi{0u};
         SpvId ii{0u};
         gfx_lower->emit_vertex_builtin_preloads(vi, ii);
-        regs.set_builtin_preload(59u, mod.const_u32(0u));
-        regs.set_builtin_preload(60u, vi);
-        regs.set_builtin_preload(61u, ii);
-        regs.set_builtin_preload(62u, vi);
+        /* Note: in Vulkan-hosted IDVS position/varying lowering, r59 holds the
+         * per-invocation position/varying buffer offset (0), while r60/r62 carry
+         * VertexIndex and r61 carries InstanceIndex. */
+        if (hw_preload_allows(59u)) regs.set_builtin_preload(59u, mod.const_u32(0u));
+        if (hw_preload_allows(60u)) regs.set_builtin_preload(60u, vi);
+        if (hw_preload_allows(61u)) regs.set_builtin_preload(61u, ii);
+        if (hw_preload_allows(62u)) regs.set_builtin_preload(62u, vi);
     } else if (preload_mode == PreloadMode::BlendChained && gfx_lower) {
         const auto rt0 = gfx_lower->load_rt0_u32x4();
         for (uint32_t c = 0u; c < 4u; ++c) {
             regs.set_builtin_preload(static_cast<uint8_t>(c), rt0[c]);
         }
-        regs.set_builtin_preload(60u, mod.const_u32(0x0000FFFFu));
+        const SpvId cov = gfx_lower->has_sample_mask()
+                              ? gfx_lower->emit_frag_sample_mask_u32()
+                              : mod.const_u32(0x0000FFFFu);
+        if (hw_preload_allows(60u)) regs.set_builtin_preload(60u, cov);
+        if (hw_preload_allows(61u)) regs.set_builtin_preload(61u, cov);
     } else if (opts.stage == VhShaderStage::Fragment || opts.stage == VhShaderStage::Blend) {
         /* Mali Valhall v9/v10/v11 fragment entry preloads (verified against Mesa kraid/bifrost):
          *   r57: PrimitiveId (gl_PrimitiveID)
@@ -1879,27 +1898,30 @@ bool emit_cfg_function_body(SpvModule &mod,
          *   r60: CumulativeCoverage (16-bit coverage mask)
          *   r61: RasterizerCoverage (bits [0:15]) | SampleCentroidId (bits [16:20])
          *   r62..r63: FrameArg (64-bit FBD frame_argument) */
-        if (gfx_lower && gfx_lower->has_primitive_id()) {
+        if (gfx_lower && gfx_lower->has_primitive_id() && hw_preload_allows(57u)) {
             regs.set_builtin_preload(57u, gfx_lower->emit_frag_primitive_id_u32());
         }
-        if (gfx_lower && gfx_lower->has_front_facing()) {
+        if (gfx_lower && gfx_lower->has_front_facing() && hw_preload_allows(58u)) {
             regs.set_builtin_preload(58u, gfx_lower->emit_frag_front_facing_u32());
         }
-        if (gfx_lower && gfx_lower->has_frag_coord()) {
+        if (gfx_lower && gfx_lower->has_frag_coord() && hw_preload_allows(59u)) {
             regs.set_builtin_preload(59u, gfx_lower->emit_frag_pos_xy_u32());
         }
-        regs.set_builtin_preload(60u, mod.const_u32(0x0000FFFFu));
-        regs.set_builtin_preload(61u, mod.const_u32(0x0000FFFFu));
+        const SpvId cov = (gfx_lower && gfx_lower->has_sample_mask())
+                              ? gfx_lower->emit_frag_sample_mask_u32()
+                              : mod.const_u32(0x0000FFFFu);
+        if (hw_preload_allows(60u)) regs.set_builtin_preload(60u, cov);
+        if (hw_preload_allows(61u)) regs.set_builtin_preload(61u, cov);
         /* Mali Valhall fragment entry preloads r62-r63 with FBD 64-bit frame_argument
          * (used by PanVK for gl_Layer / cubemap face & array slice index). */
         if (opts.fs_frame_arg_fau_offset_words != 0u && in_buf.valid()) {
             const uint64_t need6263 = live.live_in[0] | effective_cross_mask;
-            if ((need6263 >> 62) & 1ULL) {
+            if (((need6263 >> 62) & 1ULL) && hw_preload_allows(62u)) {
                 const SpvId idxs[2] = {mod.const_u32(0u), mod.const_u32(opts.fs_frame_arg_fau_offset_words + 0u)};
                 const SpvId ptr = mod.emit_access_chain(t_ptr_ssbo_u32, in_buf, idxs);
                 regs.set_builtin_preload(62u, mod.emit_load(t_u32, ptr));
             }
-            if ((need6263 >> 63) & 1ULL) {
+            if (((need6263 >> 63) & 1ULL) && hw_preload_allows(63u)) {
                 const SpvId idxs[2] = {mod.const_u32(0u), mod.const_u32(opts.fs_frame_arg_fau_offset_words + 1u)};
                 const SpvId ptr = mod.emit_access_chain(t_ptr_ssbo_u32, in_buf, idxs);
                 regs.set_builtin_preload(63u, mod.emit_load(t_u32, ptr));
@@ -2007,7 +2029,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
         primary_pre_mask = is_reconciled ? 0ULL : opts.spd_preload_mask;
     } else if (opts.stage == VhShaderStage::Vertex) {
         primary_out_mask = 0xFULL;
-        primary_pre_mask = (1ULL << 59u) | (1ULL << 60u);
+        primary_pre_mask = (1ULL << 59u) | (1ULL << 60u) | (1ULL << 61u) | (1ULL << 62u);
     } else {
         primary_out_mask = 0xFULL;
         primary_pre_mask = 0ULL;
@@ -2020,8 +2042,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     if (has_secondary) {
         const uint64_t sec_out_mask = (opts.stage == VhShaderStage::Fragment) ? 0xFULL : 0ULL;
         secondary_pre_mask = (opts.stage == VhShaderStage::Vertex)
-                                 ? ((1ULL << 59u) | (1ULL << 60u))
-                                 : 0xFULL;
+                                 ? ((1ULL << 59u) | (1ULL << 60u) | (1ULL << 61u) | (1ULL << 62u))
+                                 : (0xFULL | (1ULL << 60u) | (1ULL << 61u));
         vh_compute_liveness(secondary_cfg, sec_out_mask, secondary_pre_mask, secondary_live);
         stats.cross_mask |= secondary_live.cross_mask;
     }
@@ -2374,6 +2396,20 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     } else if (gfx_lower) {
         gfx_lower->emit_execution_modes(main_fn);
     }
+    if (opts.emit_float_controls) {
+        const uint32_t w32[1] = {32u};
+        if (opts.spd_ftz_mode != 0u) {
+            mod.require_capability(spv::Capability::DenormFlushToZero);
+            mod.emit_execution_mode(main_fn, spv::ExecutionMode::DenormFlushToZero, w32);
+        } else {
+            mod.require_capability(spv::Capability::DenormPreserve);
+            mod.emit_execution_mode(main_fn, spv::ExecutionMode::DenormPreserve, w32);
+        }
+        if (!opts.spd_suppress_nan && !opts.spd_suppress_inf) {
+            mod.require_capability(spv::Capability::SignedZeroInfNanPreserve);
+            mod.emit_execution_mode(main_fn, spv::ExecutionMode::SignedZeroInfNanPreserve, w32);
+        }
+    }
 
     // Pass 6: Finalize & optional out-of-process spirv-val
     if (!mod.finalize(out_spirv)) {
@@ -2555,6 +2591,11 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     opts.tex_uint_mask = req->tex_uint_mask;
     opts.vs_use_bda_attr = req->vs_use_bda_attr;
     opts.compute_vertex_stage = req->compute_vertex_stage;
+    opts.spd_hw_preload_mask = static_cast<uint16_t>(req->spd_preload_mask & 0xFFFFu);
+    opts.spd_ftz_mode = static_cast<uint8_t>(req->spd_ftz_mode & 3u);
+    opts.spd_suppress_nan = req->spd_suppress_nan;
+    opts.spd_suppress_inf = req->spd_suppress_inf;
+    opts.emit_float_controls = req->emit_float_controls;
     opts.enable_gpu_desc_walk = req->enable_gpu_desc_walk;
     opts.enable_bda_tlb = req->enable_bda_tlb;
     opts.enable_bda_tlb_subgroup = req->enable_bda_tlb_subgroup;

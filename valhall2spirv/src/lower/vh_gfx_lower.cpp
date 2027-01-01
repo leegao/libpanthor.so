@@ -146,6 +146,7 @@ void scan_cfg_gfx(const VhCfg &cfg,
                 if (reg == 57u && ((written_regs >> 57) & 1ULL) == 0ULL) res.uses_primitive_id = true;
                 if (reg == 58u && ((written_regs >> 58) & 1ULL) == 0ULL) res.uses_front_facing = true;
                 if (reg == 59u) res.uses_frag_coord = true;
+                if ((reg == 60u || reg == 61u) && ((written_regs >> reg) & 1ULL) == 0ULL) res.uses_sample_mask = true;
             }
         }
         if (insn.dst < 64u) {
@@ -416,6 +417,17 @@ void VhGfxLower::declare_stage_interface(std::vector<SpvId> &out_interface) {
             if (debug_symbols_) mod_.debug_name(gl_front_facing_in_, "gl_FrontFacing");
             out_interface.push_back(gl_front_facing_in_);
         }
+        if (scan_.uses_sample_mask) {
+            const SpvTypeId t_u32_sm = mod_.type_int(32u, false);
+            const SpvTypeId t_arr1_i32 = mod_.type_array(t_i32, mod_.const_u32(1u));
+            (void)t_u32_sm;
+            const SpvTypeId t_ptr_in_arr1_i32 = mod_.type_pointer(spv::StorageClass::Input, t_arr1_i32);
+            gl_sample_mask_in_ = mod_.emit_global_variable(t_ptr_in_arr1_i32, spv::StorageClass::Input);
+            mod_.decorate_u32(gl_sample_mask_in_, spv::Decoration::BuiltIn,
+                              static_cast<uint32_t>(spv::BuiltIn::SampleMask));
+            if (debug_symbols_) mod_.debug_name(gl_sample_mask_in_, "gl_SampleMaskIn");
+            out_interface.push_back(gl_sample_mask_in_);
+        }
         for (uint32_t loc = 0u; loc < kMaxLocations; ++loc) {
             if (((scan_.var_in_loc_mask >> loc) & 1u) == 0u) continue;
             const uint8_t flat_m = scan_.var_in_comp_flat_mask[loc];
@@ -606,6 +618,17 @@ SpvId VhGfxLower::emit_frag_front_facing_u32() {
     const SpvTypeId t_u32 = mod_.type_int(32u, false);
     const SpvId ff = mod_.emit_load(t_bool, gl_front_facing_in_);
     return mod_.emit_select(t_u32, ff, mod_.const_u32(0u), mod_.const_u32(1u));
+}
+
+SpvId VhGfxLower::emit_frag_sample_mask_u32() {
+    if (!gl_sample_mask_in_.valid()) return mod_.const_u32(0x0000FFFFu);
+    const SpvTypeId t_i32 = mod_.type_int(32u, true);
+    const SpvTypeId t_u32 = mod_.type_int(32u, false);
+    const SpvTypeId t_ptr_in_i32 = mod_.type_pointer(spv::StorageClass::Input, t_i32);
+    const SpvId idx[1] = {mod_.const_u32(0u)};
+    const SpvId ptr = mod_.emit_access_chain(t_ptr_in_i32, gl_sample_mask_in_, idx);
+    const SpvId sm = mod_.emit_bitcast(t_u32, mod_.emit_load(t_i32, ptr));
+    return mod_.emit_bitwise_and(t_u32, sm, mod_.const_u32(0xFFFFu));
 }
 
 void VhGfxLower::emit_vertex_builtin_preloads(SpvId &out_vertex_index_u32,

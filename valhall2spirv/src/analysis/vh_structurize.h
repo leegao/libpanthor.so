@@ -19,7 +19,12 @@ struct VhCfgTranslateOptions {
     uint32_t rt_count = 1u;
     const uint64_t *secondary_words = nullptr;
     size_t secondary_word_count = 0u;
-    uint64_t spd_preload_mask = 0xFFULL;  // Registers preloaded from Set 0 Binding 0 [0..63]
+    uint64_t spd_preload_mask = 0xFFULL;  // ProbeTest: registers preloaded from Set 0 Binding 0 [0..63]
+    uint16_t spd_hw_preload_mask = 0u;    // VulkendReconciled: 16-bit hardware SPD Preload mask (R48..R63); 0 = preload all builtins
+    uint8_t spd_ftz_mode = 0u;            // SPD flush_to_zero_mode (0=Preserve,1=DX11,2=Always,3=Abrupt)
+    bool spd_suppress_nan = false;        // SPD suppress_nan bit
+    bool spd_suppress_inf = false;        // SPD suppress_inf bit
+    bool emit_float_controls = false;     // Emit SPIR-V Denorm/SignedZeroInfNanPreserve ExecutionModes when host supports them
     uint64_t output_reg_mask = 0xFFULL;   // Registers written to Set 0 Binding 1 at shader exit
     uint32_t fuzzer_trip_guard = 0u;      // 0 = disabled (normal/debug); >0 = opt-in fuzzer loop cap
     bool debug_symbols = false;
