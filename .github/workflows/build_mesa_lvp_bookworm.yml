@@ -6,12 +6,11 @@ name: Bookworm Mesa Lavapipe Bundle
 # ICD manifest (lvp_icd.x86_64.json), and env.sh.
 #
 # Modes:
-#   * apt    (default): Packages Bookworm's exact Mesa 22.3.6 + LLVM 15.0.6
+#   * source (default): Builds Mesa 26.2.4 from source against LLVM 22 from
+#                       apt.llvm.org, matching upstream GitHub CI
+#                       (mesa-vulkan-drivers 26.2.4-1ubuntu1~26.04.1, LLVM 22.1.2).
+#   * apt             : Packages Bookworm's exact Mesa 22.3.6 + LLVM 15.0.6
 #                       (fast, matches local Bookworm baseline).
-#   * source          : Builds the requested Mesa version from source against
-#                       the requested LLVM version (e.g. Mesa 24.3.x / 25.0.x
-#                       with LLVM 19+ / 22 from apt.llvm.org) to eliminate the
-#                       Mesa 22.3.6 PanVK textured-surface color shift.
 
 on:
   push:
@@ -20,22 +19,22 @@ on:
   workflow_dispatch:
     inputs:
       mesa_version:
-        description: 'Mesa version (22.3.6 for apt mode, or e.g. 24.3.4 / 25.0.7 for source mode)'
+        description: 'Mesa version (default 26.2.4 matches upstream CI; 22.3.6 for apt mode)'
         required: false
-        default: '22.3.6'
+        default: '26.2.4'
         type: string
       build_mode:
-        description: 'apt = Debian Bookworm mesa-vulkan-drivers (22.3.6), source = build from archive.mesa3d.org'
+        description: 'source = build from archive.mesa3d.org (default, matches upstream CI), apt = Debian Bookworm mesa-vulkan-drivers (22.3.6)'
         required: false
-        default: 'apt'
+        default: 'source'
         type: choice
         options:
           - apt
           - source
       llvm_version:
-        description: 'LLVM major version (used in source mode; e.g. 15, 19, 21, 22)'
+        description: 'LLVM major version (used in source mode; default 22 matches upstream CI)'
         required: false
-        default: '15'
+        default: '22'
         type: string
       build_type:
         description: 'Meson build type (source mode only)'
@@ -63,7 +62,7 @@ jobs:
 
     steps:
       - name: Install Bookworm Mesa Lavapipe (apt mode)
-        if: ${{ (inputs.build_mode || 'apt') == 'apt' }}
+        if: ${{ inputs.build_mode == 'apt' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -77,11 +76,11 @@ jobs:
           ldd --version | sed -n '1p'
 
       - name: Install build dependencies and build Mesa Lavapipe (source mode)
-        if: ${{ inputs.build_mode == 'source' }}
+        if: ${{ (inputs.build_mode || 'source') == 'source' }}
         shell: bash
         env:
-          MESA_VERSION: ${{ inputs.mesa_version || '22.3.6' }}
-          LLVM_VERSION: ${{ inputs.llvm_version || '15' }}
+          MESA_VERSION: ${{ inputs.mesa_version || '26.2.4' }}
+          LLVM_VERSION: ${{ inputs.llvm_version || '22' }}
           BUILD_TYPE: ${{ inputs.build_type || 'release' }}
         run: |
           set -euo pipefail
@@ -161,9 +160,9 @@ jobs:
       - name: Package portable Bookworm Lavapipe bundle
         shell: bash
         env:
-          MESA_VERSION: ${{ inputs.mesa_version || '22.3.6' }}
-          BUILD_MODE: ${{ inputs.build_mode || 'apt' }}
-          LLVM_VERSION: ${{ inputs.llvm_version || '15' }}
+          MESA_VERSION: ${{ inputs.mesa_version || '26.2.4' }}
+          BUILD_MODE: ${{ inputs.build_mode || 'source' }}
+          LLVM_VERSION: ${{ inputs.llvm_version || '22' }}
           SPLIT_CHUNK_MB: ${{ inputs.split_chunk_mb || '0' }}
         run: |
           set -euo pipefail
@@ -306,7 +305,7 @@ jobs:
       - name: Upload Mesa Lavapipe Bookworm artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mesa-lvp-${{ inputs.mesa_version || '22.3.6' }}-bookworm-amd64
+          name: mesa-lvp-${{ inputs.mesa_version || '26.2.4' }}-bookworm-amd64
           path: /tmp/artifacts/*
           if-no-files-found: error
           retention-days: 30
