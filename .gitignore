@@ -103,3 +103,4 @@ local_gfxrecon_ci/
 SavedGames/
 shaders
 assets
+!docs/negative_decisions.md
