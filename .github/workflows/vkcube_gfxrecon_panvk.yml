@@ -36,7 +36,7 @@ on:
       env_overrides:
         description: 'Optional env var overrides (KEY=VALUE per line or whitespace-separated; e.g. PANTHOR_VULKEND_LOCKSTEP_HASH=0x...,0x...)'
         required: false
-        default: ''
+        default: 'KBASE_HANG_WATCHDOG_SEC=60'
         type: string
 
 permissions:
