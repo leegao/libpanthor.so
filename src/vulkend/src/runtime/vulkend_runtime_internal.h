@@ -873,6 +873,7 @@ struct VulkendEnvConfig {
     bool dump_passes_meta_only = false;
     bool dump_passes_seq_filter = false;
     bool dump_passes_raw = false;
+    bool dump_passes_ssbos = false;
     int dump_signal = 0;
     uint32_t dump_passes_count = 0u;
     std::string dump_passes_dir;

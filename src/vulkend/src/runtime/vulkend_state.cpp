@@ -7668,6 +7668,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     }
 
     /* Direct-descriptor fast path: resolve FAU-keyed LD_PKA packets to Set 1 StorageBuffers. */
+    struct DumpSsboEntry {
+        uint32_t binding = 0u;
+        uint64_t guest_va = 0u;
+        size_t size_bytes = 0u;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<DumpSsboEntry> dump_ssbo_entries;
     constexpr uint32_t kDirectSet1Bindings = 16u;
     bool use_direct_set1 = false;
     VkDescriptorBufferInfo s1_direct_bufs[kDirectSet1Bindings] = {};
@@ -7774,6 +7781,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             for (const auto &st : direct_staged) {
                 if (st.addr == buf_addr && st.size == buf_size) {
                     s1_direct_bufs[binding_idx] = st.info;
+                    if (dump_enabled && env_.dump_passes_ssbos && buf_size <= (1ULL << 20)) {
+                        for (const auto &de : dump_ssbo_entries) {
+                            if (de.guest_va == buf_addr && de.size_bytes == static_cast<size_t>(buf_size)) {
+                                dump_ssbo_entries.push_back({binding_idx, buf_addr, de.size_bytes, de.bytes});
+                                break;
+                            }
+                        }
+                    }
                     return true;
                 }
             }
@@ -7799,6 +7814,12 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                 static_cast<size_t>(buf_size)) == 0) {
                     direct_staged.push_back({buf_addr, buf_size, it->second.info});
                     s1_direct_bufs[binding_idx] = it->second.info;
+                    if (dump_enabled && env_.dump_passes_ssbos && buf_size <= (1ULL << 20)) {
+                        const uint8_t *src = direct_pka_scratch_.data();
+                        dump_ssbo_entries.push_back(
+                            {binding_idx, buf_addr, static_cast<size_t>(buf_size),
+                             std::vector<uint8_t>(src, src + static_cast<size_t>(buf_size))});
+                    }
                     return true;
                 }
             }
@@ -7820,6 +7841,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             VkDescriptorBufferInfo bi{alloc.buffer, alloc.offset, alloc_bytes};
             if (try_buf_cache) {
                 frame_slots_[active_slot_].direct_buf_cache[cache_key] = {bi, alloc.cpu_ptr};
+            }
+            if (dump_enabled && env_.dump_passes_ssbos && buf_size <= (1ULL << 20)) {
+                const uint8_t *src = try_buf_cache ? direct_pka_scratch_.data()
+                                                   : static_cast<const uint8_t *>(alloc.cpu_ptr);
+                dump_ssbo_entries.push_back(
+                    {binding_idx, buf_addr, static_cast<size_t>(buf_size),
+                     std::vector<uint8_t>(src, src + static_cast<size_t>(buf_size))});
             }
             direct_staged.push_back({buf_addr, buf_size, bi});
             s1_direct_bufs[binding_idx] = bi;
@@ -9325,9 +9353,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     ArenaAllocation ds_readback{};
     ArenaAllocation ds_s_readback{};
     uint32_t ds_depth_bpp = 0u;
+    const bool keep_resident_ds_for_dump =
+        !can_batch_gfx && dump_pixels_enabled && resident_ds != nullptr &&
+        legacy_rp_batchable && !is_msaa && !want_occ && !want_ts &&
+        (!pass->indirect_draw || indirect_uma_eligible);
     if (pass->ds.enabled && pass->ds.depth_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
         pass->ds.guest_va != 0 && ds_fmt.is_depth &&
-        !(can_batch_gfx && resident_ds != nullptr)) {
+        !((can_batch_gfx || keep_resident_ds_for_dump) && resident_ds != nullptr)) {
         VkImage ds_src_img = is_msaa ? ds_resolve_image.image : ds_image.image;
         if (ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT ||
             ds_fmt.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
@@ -9369,6 +9401,13 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 }
             }
         }
+    } else if (keep_resident_ds_for_dump && ds_needs_readback) {
+        resident_ds->dirty_on_gpu = true;
+        resident_ds->g2g_synced_clean = false;
+        update_flush_snapshot_locked();
+        resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        if (stats) stats->d2h_readbacks_skipped++;
+        prof_totals_.d2h_readbacks_skipped++;
     }
 
     if (prof_fine) {
@@ -9855,7 +9894,54 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                              px_dumped ? "true" : "false",
                              nz, ppm_name, raw_name, (i + 1u < pass->rt_count) ? "," : "");
             }
-            std::fprintf(mf, "  ]\n}\n");
+            if (env_.dump_passes_ssbos) {
+                std::fprintf(mf, "  ],\n  \"ssbos\": [\n");
+                uint32_t s_out = 0u;
+                for (size_t si = 0; si < dump_ssbo_entries.size(); ++si) {
+                    const auto &se = dump_ssbo_entries[si];
+                    char sname[128];
+                    std::snprintf(sname, sizeof(sname), "pass_%04llu_ssbo%u.bin",
+                                  static_cast<unsigned long long>(seq), se.binding);
+                    char spath[512];
+                    std::snprintf(spath, sizeof(spath), "%s/%s", dump_dir, sname);
+                    if (FILE *sf = std::fopen(spath, "wb")) {
+                        if (!se.bytes.empty()) {
+                            std::fwrite(se.bytes.data(), 1u, se.bytes.size(), sf);
+                        }
+                        std::fclose(sf);
+                    }
+                    std::fprintf(mf,
+                                 "%s    {\"index\": %u, \"binding\": %u, \"guest_va\": \"0x%llx\", \"size\": %zu, \"file\": \"%s\"}",
+                                 (s_out > 0u) ? ",\n" : "", se.binding, se.binding,
+                                 static_cast<unsigned long long>(se.guest_va),
+                                 se.size_bytes, sname);
+                    s_out++;
+                }
+                for (size_t si = 0; si < staged_fs_bufs.size(); ++si) {
+                    const auto &sb = staged_fs_bufs[si];
+                    const uint32_t idx = 100u + static_cast<uint32_t>(si);
+                    char sname[128];
+                    std::snprintf(sname, sizeof(sname), "pass_%04llu_ssbo%u.bin",
+                                  static_cast<unsigned long long>(seq), idx);
+                    char spath[512];
+                    std::snprintf(spath, sizeof(spath), "%s/%s", dump_dir, sname);
+                    if (FILE *sf = std::fopen(spath, "wb")) {
+                        if (sb.cpu_ptr && sb.size_bytes > 0u) {
+                            std::fwrite(sb.cpu_ptr, 1u, sb.size_bytes, sf);
+                        }
+                        std::fclose(sf);
+                    }
+                    std::fprintf(mf,
+                                 "%s    {\"index\": %u, \"guest_va\": \"0x%llx\", \"size\": %zu, \"file\": \"%s\"}",
+                                 (s_out > 0u) ? ",\n" : "", idx,
+                                 static_cast<unsigned long long>(sb.guest_va),
+                                 sb.size_bytes, sname);
+                    s_out++;
+                }
+                std::fprintf(mf, "%s  ]\n}\n", (s_out > 0u) ? "\n" : "");
+            } else {
+                std::fprintf(mf, "  ]\n}\n");
+            }
             std::fclose(mf);
         }
     }

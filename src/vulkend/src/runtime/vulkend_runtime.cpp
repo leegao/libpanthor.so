@@ -2009,6 +2009,7 @@ void VulkanRuntime::init_env_config() {
         env_.dump_on_signal = env_bool("PANTHOR_DUMP_ON_SIGNAL", false);
         env_.dump_signal = env_int("PANTHOR_DUMP_SIGNAL", SIGUSR2);
         env_.dump_passes_raw = env_bool("PANTHOR_DUMP_RAW", false);
+        env_.dump_passes_ssbos = env_bool("PANTHOR_DUMP_SSBOS", false);
         if (const char *dm = std::getenv("PANTHOR_DUMP_PASSES_MODE"); dm && dm[0] != '\0') {
             env_.dump_passes_meta_only = (std::strcmp(dm, "meta") == 0);
         }
