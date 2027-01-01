@@ -31,7 +31,7 @@ on:
       samples:
         description: 'Comma- or space-separated sample IDs to test (or "default" / "others" / "all"). Available: vkcube, aio_dx11_cube, aio_dx11_textured, aio_dx11_dolphin, aio_dx11_planet, spiritfall_mainmenu, spiritfall_gameplay, slot_or_not_battle, kinny_and_the_cosmic_cauldron, going_under'
         required: false
-        default: 'vkcube,aio_dx11_cube,aio_dx11_textured,aio_dx11_dolphin,aio_dx11_planet,spiritfall_mainmenu,spiritfall_gameplay,slot_or_not_battle,kinny_and_the_cosmic_cauldron,going_under'
+        default: 'others'
         type: string
       env_overrides:
         description: 'Optional env var overrides (KEY=VALUE per line or whitespace-separated; e.g. PANTHOR_VULKEND_LOCKSTEP_HASH=0x...,0x...)'

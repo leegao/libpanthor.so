@@ -16,7 +16,7 @@ on:
       top_n:
         description: 'Number of top bloated shaders to bundle per sample'
         required: false
-        default: '20'
+        default: '200'
         type: string
       sort_by:
         description: 'Ranking metric (ratio, spv, inlined)'
