@@ -38,6 +38,11 @@ on:
         required: false
         default: 'KBASE_HANG_WATCHDOG_SEC=60'
         type: string
+      warmup_seconds:
+        description: 'Max seconds for per-driver cache warmup run before measured replay (0 to disable)'
+        required: false
+        default: '60'
+        type: string
 
 permissions:
   contents: write
@@ -48,11 +53,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      control_include: ${{ steps.resolve.outputs.control_include }}
-      replay_include: ${{ steps.resolve.outputs.replay_include }}
+      sample_include: ${{ steps.resolve.outputs.sample_include }}
       selected_samples: ${{ steps.resolve.outputs.selected_samples }}
     steps:
-      - name: Build sample and driver matrices
+      - name: Build sample matrix
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -172,23 +176,6 @@ jobs:
               }
           }
 
-          DRIVERS = [
-              {
-                  "driver": "panvk",
-                  "display_name": "PanVK (libpanthor_emu)",
-                  "cmake_target": "panthor_emu",
-                  "prebuilt_target": "vulkan_panfrost",
-                  "allow_failure": False,
-              },
-              {
-                  "driver": "ddk_r54p3",
-                  "display_name": "DDK r54p3 (libmali_kbase_emu)",
-                  "cmake_target": "mali_kbase_emu",
-                  "prebuilt_target": "ddk_r54p3",
-                  "allow_failure": False,
-              },
-          ]
-
           # Keep Spiritfall Main Menu DDK soft-failed until upstream lifted DDK r54p3
           # (mali_ddk_compilers-x86-64 release-v0.63-vulkan-icd) fixes its
           # non-deterministic `malloc(): unaligned tcache chunk detected` flake.
@@ -241,219 +228,28 @@ jobs:
               print("ERROR: no samples selected.", file=sys.stderr)
               sys.exit(1)
 
-          control_include = [CATALOG[s] for s in selected]
-          replay_include = []
+          sample_include = []
           for s in selected:
-              for d in DRIVERS:
-                  entry = dict(CATALOG[s])
-                  entry.update(d)
-                  override = ALLOW_FAILURE_OVERRIDES.get((s, d["driver"]))
-                  if override is not None:
-                      entry["allow_failure"] = override
-                  replay_include.append(entry)
+              entry = dict(CATALOG[s])
+              entry["panvk_allow_failure"] = bool(ALLOW_FAILURE_OVERRIDES.get((s, "panvk"), False))
+              entry["ddk_allow_failure"] = bool(ALLOW_FAILURE_OVERRIDES.get((s, "ddk_r54p3"), False))
+              sample_include.append(entry)
 
           print(f"Selected samples ({len(selected)}): {', '.join(selected)}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"control_include={json.dumps(control_include)}\n")
-              fh.write(f"replay_include={json.dumps(replay_include)}\n")
+              fh.write(f"sample_include={json.dumps(sample_include)}\n")
               fh.write(f"selected_samples={','.join(selected)}\n")
           PY
 
-  control:
-    name: ${{ matrix.sample_label }} — Vanilla LVP Control
+  gfxrecon-replay:
+    name: ${{ matrix.sample_label }} — LVP, PanVK & DDK r54p3 (${{ inputs.exec_mode || 'valhall2spirv' }})
     needs: [prepare]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    continue-on-error: true
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.prepare.outputs.control_include) }}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Lavapipe and GFXReconstruct runtime dependencies
-        uses: ./.github/actions/apt-install-cached
-        with:
-          cache-prefix: apt-debs-vkcube-gfxrecon
-          packages: |
-            python3 mesa-vulkan-drivers vulkan-tools
-            liblz4-1 libzstd1 zlib1g
-            libxcb-keysyms1 libxcb-randr0 libxcb-dri3-0 libxcb-present0
-            libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxshmfence1
-            libwayland-client0 libx11-xcb1 libxkbcommon0 libxrandr2
-
-      - name: Download GFXReconstruct and sample .gfxr trace
-        env:
-          SAMPLES_RELEASE_TAG: ${{ inputs.samples_release_tag || 'gfxreconstruct-samples' }}
-          SAMPLE_FILE: ${{ matrix.sample_file }}
-          TRACE_URL_OVERRIDE: ${{ inputs.trace_url || '' }}
-        run: |
-          mkdir -p predownloaded traces
-          download() {
-            local url="$1" out="$2"
-            for i in 1 2 3; do
-              if curl -L -f --retry 3 --connect-timeout 30 -o "$out" "$url"; then
-                if [ -s "$out" ]; then
-                  echo "Downloaded $out"
-                  return 0
-                fi
-              fi
-              echo "Attempt $i failed for $url, retrying..."
-              sleep 5
-            done
-            echo "ERROR: failed to download $url" >&2
-            exit 1
-          }
-          download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
-          if [ -n "$TRACE_URL_OVERRIDE" ]; then
-            TRACE_URL="$TRACE_URL_OVERRIDE"
-          else
-            TRACE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${SAMPLES_RELEASE_TAG}/${SAMPLE_FILE}"
-          fi
-          case "$TRACE_URL" in
-            *.tar.xz|*.tar.xz\?*)
-              download "$TRACE_URL" traces/sample.tar.xz
-              rm -rf traces/extracted
-              mkdir -p traces/extracted
-              tar -xJf traces/sample.tar.xz -C traces/extracted
-              EXTRACTED_GFXR="$(ls -1t traces/extracted/gfxr/*.gfxr 2>/dev/null | head -n 1 || true)"
-              if [ -z "$EXTRACTED_GFXR" ] || [ ! -s "$EXTRACTED_GFXR" ]; then
-                echo "ERROR: no gfxr/*.gfxr found inside traces/sample.tar.xz" >&2
-                find traces/extracted -maxdepth 3 -ls >&2 || true
-                exit 1
-              fi
-              echo "Selected extracted trace: $EXTRACTED_GFXR"
-              mv "$EXTRACTED_GFXR" traces/sample.gfxr
-              rm -rf traces/extracted traces/sample.tar.xz
-              ;;
-            *)
-              download "$TRACE_URL" traces/sample.gfxr
-              ;;
-          esac
-          python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
-
-      - name: Replay sample .gfxr on vanilla Lavapipe (control)
-        id: replay
-        env:
-          SAMPLE_ID: ${{ matrix.sample }}
-          SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || matrix.sample_frames }}
-        run: |
-          set +e
-          set -o pipefail
-          mkdir -p "$PWD/control_screenshots"
-          LOG_FILE="$PWD/gfxrecon_replay_${SAMPLE_ID}_lvp_control.log"
-          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
-          start_ts=$(date +%s)
-          GALLIVM_PERF=no_aos_sampling \
-          LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-          VK_LOADER_LAYERS_DISABLE='~implicit~' \
-          VK_ICD_FILENAMES="$LVP_ICD" \
-          timeout 240 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
-            -m rebind \
-            --remove-unsupported \
-            --swapchain offscreen \
-            --screenshots "$SCREENSHOT_FRAMES" \
-            --screenshot-dir "$PWD/control_screenshots" \
-            --screenshot-format png \
-            --screenshot-prefix "${SAMPLE_ID}_lvp_control" \
-            "$PWD/traces/sample.gfxr" 2>&1 | tee "$LOG_FILE"
-          REPLAY_RC=${PIPESTATUS[0]}
-          set -e
-          end_ts=$(date +%s)
-          echo "elapsed_seconds=$((end_ts - start_ts))" >> "$GITHUB_OUTPUT"
-          echo "exit_code=$REPLAY_RC" >> "$GITHUB_OUTPUT"
-          ls -lh "$PWD/control_screenshots" || true
-          exit "$REPLAY_RC"
-
-      - name: Upload control screenshots and log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gfxrecon-${{ matrix.sample }}-lvp-control
-          path: |
-            control_screenshots/*.png
-            gfxrecon_replay_${{ matrix.sample }}_lvp_control.log
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Publish control screenshot to screenshots branch
-        id: screenshot
-        if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        continue-on-error: true
-        env:
-          SAMPLE_ID: ${{ matrix.sample }}
-          SAMPLE_LABEL: ${{ matrix.sample_label }}
-        run: |
-          set -euo pipefail
-          latest="$(ls control_screenshots/${SAMPLE_ID}_lvp_control_*.png 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -z "$latest" ]]; then
-            echo "No PNG screenshot to publish."
-            exit 0
-          fi
-          branch="gfxrecon-screenshots"
-          dest_file="${GITHUB_RUN_ID}-${SAMPLE_ID}-lvp-control/$(basename "$latest")"
-          url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_file}"
-          git config user.name "github-actions[bot]"
-          git config user.email "4189824+github-actions[bot]@users.noreply.github.com"
-          worktree="$(mktemp -d)/shots"
-          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
-            git fetch origin "$branch"
-            git worktree add "$worktree" "origin/$branch"
-          else
-            git worktree add --orphan -b "$branch" "$worktree"
-          fi
-          mkdir -p "$worktree/$(dirname "$dest_file")"
-          cp "$latest" "$worktree/$dest_file"
-          git -C "$worktree" add "$dest_file"
-          if ! git -C "$worktree" diff --cached --quiet; then
-            git -C "$worktree" commit -m "GFXReconstruct $SAMPLE_LABEL (vanilla LVP control) screenshot from run $GITHUB_RUN_ID"
-            for attempt in 1 2 3; do
-              if git -C "$worktree" push origin "HEAD:$branch"; then
-                break
-              fi
-              git -C "$worktree" fetch origin "$branch"
-              git -C "$worktree" rebase --onto "origin/$branch" HEAD~1
-            done
-          fi
-          echo "url=$url" >> "$GITHUB_OUTPUT"
-
-      - name: Add control summary
-        if: always()
-        env:
-          IMAGE_URL: ${{ steps.screenshot.outputs.url }}
-          SAMPLE_ID: ${{ matrix.sample }}
-          SAMPLE_LABEL: ${{ matrix.sample_label }}
-          ELAPSED_SECONDS: ${{ steps.replay.outputs.elapsed_seconds }}
-          EXIT_CODE: ${{ steps.replay.outputs.exit_code }}
-        run: |
-          set -euo pipefail
-          {
-            echo "## GFXReconstruct — $SAMPLE_LABEL (Vanilla LVP Control)"
-            echo ""
-            echo "- **Sample:** \`${SAMPLE_ID}\`"
-            echo "- **Exit code:** \`${EXIT_CODE:-unknown}\`"
-            echo "- **Elapsed:** \`${ELAPSED_SECONDS:-unknown}s\`"
-            echo ""
-            if [[ -n "$IMAGE_URL" ]]; then
-              echo "![$SAMPLE_LABEL LVP control screenshot]($IMAGE_URL)"
-            else
-              echo "No screenshot available to embed."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  gfxrecon-replay:
-    name: ${{ matrix.sample_label }} — ${{ matrix.display_name }} (${{ inputs.exec_mode || 'valhall2spirv' }})
-    needs: [prepare, control]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    continue-on-error: ${{ matrix.allow_failure }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.prepare.outputs.replay_include) }}
+        include: ${{ fromJson(needs.prepare.outputs.sample_include) }}
 
     steps:
       - name: Checkout repository
@@ -484,19 +280,27 @@ jobs:
             echo "VULKEND_HOST_ICD=$LVP_SO" >> "$GITHUB_ENV"
           fi
 
-      - name: Download vanilla LVP control screenshots
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: gfxrecon-${{ matrix.sample }}-lvp-control
-          path: control_artifact
+      - name: Collect runner environment info
+        run: |
+          {
+            echo "=== Date ==="
+            date -u
+            echo "=== uname ==="
+            uname -a
+            echo "=== nproc ==="
+            nproc
+            echo "=== lscpu ==="
+            lscpu || true
+            echo "=== free -h ==="
+            free -h || true
+          } > "$PWD/env_info.txt" 2>&1
+          grep -E '^(Model name|CPU\(s\)|Thread|Core|L2|L3):' "$PWD/env_info.txt" || true
 
       - name: Download predownloaded archives and sample .gfxr trace
         env:
           SAMPLES_RELEASE_TAG: ${{ inputs.samples_release_tag || 'gfxreconstruct-samples' }}
           SAMPLE_FILE: ${{ matrix.sample_file }}
           TRACE_URL_OVERRIDE: ${{ inputs.trace_url || '' }}
-          DRIVER: ${{ matrix.driver }}
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p predownloaded traces
@@ -519,11 +323,8 @@ jobs:
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
-          if [ "$DRIVER" = "panvk" ]; then
-            bash tools/package_panvk.sh -0
-          else
-            bash tools/package_ddk_r54p3.sh
-          fi
+          bash tools/package_panvk.sh -0
+          bash tools/package_ddk_r54p3.sh
           if [ -n "$TRACE_URL_OVERRIDE" ]; then
             TRACE_URL="$TRACE_URL_OVERRIDE"
           else
@@ -550,17 +351,14 @@ jobs:
               ;;
           esac
 
-      - name: Provision driver ICD, GFXReconstruct, and upstream kernel sources
-        env:
-          PREBUILT_TARGET: ${{ matrix.prebuilt_target }}
+      - name: Provision driver ICDs, GFXReconstruct, and upstream kernel sources
         run: |
           python3 tools/setup_prebuilts.py --only upstream --strict
-          python3 tools/setup_prebuilts.py --only "$PREBUILT_TARGET" --strict
+          python3 tools/setup_prebuilts.py --only vulkan_panfrost --strict
+          python3 tools/setup_prebuilts.py --only ddk_r54p3 --strict
           python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
 
       - name: Verify prebuilts and upstream kernel sources
-        env:
-          DRIVER: ${{ matrix.driver }}
         run: |
           for f in \
             third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay \
@@ -568,27 +366,19 @@ jobs:
             third_party/prebuilts/gfxreconstruct/lib/libVkLayer_gfxreconstruct.so \
             panthor_ko/upstream/lib/rbtree.c \
             panthor_ko/upstream/lib/xarray.c \
-            mali_kbase_ko/AX504X08X-r54p3/upstream/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c; do
+            mali_kbase_ko/AX504X08X-r54p3/upstream/drivers/gpu/arm/midgard/mali_kbase_cache_policy.c \
+            third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so \
+            third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json \
+            third_party/prebuilts/ddk_r54p3_vulkan_icd/libGLES_mali.so \
+            third_party/prebuilts/ddk_r54p3_vulkan_icd/mali_google_r54p3_icd_kbase_direct.x86_64.json; do
             if [ ! -f "$f" ]; then
               echo "ERROR: required file missing after setup_prebuilts.py: $f" >&2
               exit 1
             fi
           done
-          if [ "$DRIVER" = "panvk" ]; then
-            ICD_SO="third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so"
-            ICD_JSON="third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json"
-          else
-            ICD_SO="third_party/prebuilts/ddk_r54p3_vulkan_icd/libGLES_mali.so"
-            ICD_JSON="third_party/prebuilts/ddk_r54p3_vulkan_icd/mali_google_r54p3_icd_kbase_direct.x86_64.json"
-          fi
-          for f in "$ICD_SO" "$ICD_JSON"; do
-            if [ ! -f "$f" ]; then
-              echo "ERROR: required driver file missing: $f" >&2
-              exit 1
-            fi
-          done
           for bin in \
-            "$ICD_SO" \
+            third_party/prebuilts/vulkan_panfrost/headed/libvulkan_panfrost.so \
+            third_party/prebuilts/ddk_r54p3_vulkan_icd/libGLES_mali.so \
             third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay \
             third_party/prebuilts/gfxreconstruct/lib/libVkLayer_gfxreconstruct.so; do
             if ldd "$bin" | grep -q "not found"; then
@@ -599,51 +389,82 @@ jobs:
           done
           third_party/prebuilts/gfxreconstruct/bin/gfxrecon-info traces/sample.gfxr
 
-      - name: Configure and build kernel emulator
-        env:
-          CMAKE_TARGET: ${{ matrix.cmake_target }}
-          DRIVER: ${{ matrix.driver }}
+      - name: Configure and build kernel emulators (PanVK + DDK r54p3)
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPANTHOR_BUILD_KERNEL_EMUS=ON
-          if [ "$DRIVER" = "panvk" ]; then
-            cmake --build build -j"$(nproc)" --target "$CMAKE_TARGET"
-            EMU_SO="build/libpanthor_emu.so"
-          else
-            cmake --build build -j"$(nproc)" --target "$CMAKE_TARGET" VkLayer_panthor_spv_legalize
-            EMU_SO="build/mali_kbase_ko/libmali_kbase_emu.so"
-            for f in \
-              build/tools/spv_legalize_layer/libVkLayer_panthor_spv_legalize.so \
-              build/tools/spv_legalize_layer/VkLayer_panthor_spv_legalize.json; do
-              if [ ! -f "$f" ]; then
-                echo "ERROR: expected build output missing: $f" >&2
-                exit 1
-              fi
-            done
-          fi
-          if [ ! -f "$EMU_SO" ]; then
-            echo "ERROR: expected build output missing: $EMU_SO" >&2
-            exit 1
-          fi
+          cmake --build build -j"$(nproc)" --target panthor_emu mali_kbase_emu VkLayer_panthor_spv_legalize
+          for f in \
+            build/libpanthor_emu.so \
+            build/mali_kbase_ko/libmali_kbase_emu.so \
+            build/tools/spv_legalize_layer/libVkLayer_panthor_spv_legalize.so \
+            build/tools/spv_legalize_layer/VkLayer_panthor_spv_legalize.json; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: expected build output missing: $f" >&2
+              exit 1
+            fi
+          done
 
-      - name: Replay sample .gfxr
+      - name: Replay sample .gfxr on LVP (control), PanVK, and DDK r54p3
         id: replay
         env:
           SAMPLE_ID: ${{ matrix.sample }}
-          DRIVER: ${{ matrix.driver }}
           EXEC_MODE: ${{ github.event_name == 'workflow_dispatch' && (inputs.exec_mode || 'valhall2spirv') || 'valhall2spirv' }}
           SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || matrix.sample_frames }}
           ENV_OVERRIDES: ${{ github.event_name == 'workflow_dispatch' && (inputs.env_overrides || '') || '' }}
+          WARMUP_SECONDS: ${{ inputs.warmup_seconds || '60' }}
+          PANVK_ALLOW_FAILURE: ${{ matrix.panvk_allow_failure }}
+          DDK_ALLOW_FAILURE: ${{ matrix.ddk_allow_failure }}
         run: |
           set +e
           set -o pipefail
-          mkdir -p "$PWD/gfxrecon_screenshots"
-          LOG_FILE="$PWD/gfxrecon_replay_${SAMPLE_ID}_${DRIVER}.log"
-          SCREENSHOT_PREFIX="${SAMPLE_ID}_${DRIVER}"
+          mkdir -p "$PWD/control_screenshots" "$PWD/gfxrecon_screenshots_panvk" "$PWD/gfxrecon_screenshots_ddk_r54p3"
 
+          # --- 1. Vanilla Lavapipe Control ---
+          echo "::group::[1/3] Vanilla LVP Control"
+          LVP_LOG="$PWD/gfxrecon_replay_${SAMPLE_ID}_lvp_control.log"
+          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+          if [ "${WARMUP_SECONDS:-0}" -gt 0 ] 2>/dev/null; then
+            echo "Warming up LVP shader cache (max ${WARMUP_SECONDS}s)..."
+            w_start=$(date +%s)
+            GALLIVM_PERF=no_aos_sampling \
+            LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            VK_LOADER_LAYERS_DISABLE='~implicit~' \
+            VK_ICD_FILENAMES="$LVP_ICD" \
+            timeout "$WARMUP_SECONDS" "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+              -m rebind \
+              --remove-unsupported \
+              --swapchain offscreen \
+              "$PWD/traces/sample.gfxr" >"/tmp/warmup_${SAMPLE_ID}_lvp_control.log" 2>&1 || true
+            w_end=$(date +%s)
+            echo "LVP warmup done in $((w_end - w_start))s"
+          fi
+          lvp_start=$(date +%s)
+          GALLIVM_PERF=no_aos_sampling \
+          LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          VK_LOADER_LAYERS_DISABLE='~implicit~' \
+          VK_ICD_FILENAMES="$LVP_ICD" \
+          timeout 240 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+            -m rebind \
+            --remove-unsupported \
+            --swapchain offscreen \
+            --screenshots "$SCREENSHOT_FRAMES" \
+            --screenshot-dir "$PWD/control_screenshots" \
+            --screenshot-format png \
+            --screenshot-prefix "${SAMPLE_ID}_lvp_control" \
+            "$PWD/traces/sample.gfxr" 2>&1 | tee "$LVP_LOG"
+          LVP_RC=${PIPESTATUS[0]}
+          lvp_end=$(date +%s)
+          LVP_ELAPSED=$((lvp_end - lvp_start))
+          echo "lvp_exit_code=$LVP_RC" >> "$GITHUB_OUTPUT"
+          echo "lvp_elapsed_seconds=$LVP_ELAPSED" >> "$GITHUB_OUTPUT"
+          ls -lh "$PWD/control_screenshots" || true
+          echo "::endgroup::"
+
+          # Shared exec mode + env overrides for PanVK and DDK r54p3
           case "$EXEC_MODE" in
             nterp)
               export PANTHOR_EXEC_BACKEND=nterp
@@ -657,8 +478,6 @@ jobs:
               export PANTHOR_VULKEND_LOCKSTEP=1
               export PANTHOR_VULKEND_LOCKSTEP_MAX_DRAWS="${PANTHOR_VULKEND_LOCKSTEP_MAX_DRAWS:-32}"
               export PANTHOR_VULKEND_LOCKSTEP_MAX_PIXELS="${PANTHOR_VULKEND_LOCKSTEP_MAX_PIXELS:-4096}"
-              mkdir -p "$PWD/lockstep_repro"
-              export VULKEND_LOCKSTEP_REPRO_DIR="$PWD/lockstep_repro"
               export PANTHOR_EXEC_DEBUG=1
               export MALI_SO_DEBUG_FLAGS=0
               export MALI_KBASE_STUB_TRACE=0
@@ -718,7 +537,6 @@ jobs:
             rm -f "$OVR_FILE"
           fi
           echo "EXEC_MODE=$EXEC_MODE PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP PANTHOR_STRICT_EMU=${PANTHOR_STRICT_EMU:-0}"
-          start_ts=$(date +%s)
 
           # Install and register VK_LAYER_BCN_BCnLayer for BOTH panvk and ddk_r54p3:
           # neither Mali driver exposes native textureCompressionBC, and the Vulkan
@@ -752,7 +570,16 @@ jobs:
           grep -q '"BCnLayer_GetInstanceProcAddr"' "$BCN_LAYER_DIR/libbcn_layer.json"
           echo "BCn layer manifest verified at $BCN_LAYER_DIR/libbcn_layer.json"
 
-          if [ "$DRIVER" = "panvk" ]; then
+          # --- 2. PanVK ---
+          echo "::group::[2/3] PanVK (libpanthor_emu)"
+          PANVK_LOG="$PWD/gfxrecon_replay_${SAMPLE_ID}_panvk.log"
+          PANVK_LOCKSTEP_DIR="$PWD/lockstep_repro/panvk"
+          if [ "$EXEC_MODE" = "lockstep" ]; then
+            mkdir -p "$PANVK_LOCKSTEP_DIR"
+          fi
+          if [ "${WARMUP_SECONDS:-0}" -gt 0 ] 2>/dev/null; then
+            echo "Warming up PanVK + host shader cache (max ${WARMUP_SECONDS}s)..."
+            w_start=$(date +%s)
             GALLIVM_PERF="${GALLIVM_PERF:-no_aos_sampling}" \
             LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             VK_LOADER_LAYERS_DISABLE='~implicit~' \
@@ -763,20 +590,57 @@ jobs:
             VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
             PANTHOR_EMU_FW_DIR="$PWD/firmware" \
             LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
-            timeout 240 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+            timeout "$WARMUP_SECONDS" "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
               -m rebind \
               --sync \
               --remove-unsupported \
               --swapchain offscreen \
-              --screenshots "$SCREENSHOT_FRAMES" \
-              --screenshot-dir "$PWD/gfxrecon_screenshots" \
-              --screenshot-format png \
-              --screenshot-prefix "$SCREENSHOT_PREFIX" \
-              "$PWD/traces/sample.gfxr" 2>&1 | tee "$LOG_FILE"
-            REPLAY_RC=${PIPESTATUS[0]}
-          else
-            DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
-            SPV_LEGALIZE_DIR="$PWD/build/tools/spv_legalize_layer"
+              "$PWD/traces/sample.gfxr" >"/tmp/warmup_${SAMPLE_ID}_panvk.log" 2>&1 || true
+            w_end=$(date +%s)
+            echo "PanVK warmup done in $((w_end - w_start))s"
+          fi
+          panvk_start=$(date +%s)
+          VULKEND_LOCKSTEP_REPRO_DIR="$PANVK_LOCKSTEP_DIR" \
+          GALLIVM_PERF="${GALLIVM_PERF:-no_aos_sampling}" \
+          LD_LIBRARY_PATH="$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          VK_LOADER_LAYERS_DISABLE='~implicit~' \
+          VK_LOADER_LAYERS_ENABLE='VK_LAYER_BCN_BCnLayer' \
+          ENABLE_BCN_COMPUTE=1 \
+          VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
+          PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
+          VK_ICD_FILENAMES="$PWD/third_party/prebuilts/vulkan_panfrost/headed/panfrost_devenv_icd.x86_64.json" \
+          PANTHOR_EMU_FW_DIR="$PWD/firmware" \
+          LD_PRELOAD="$PWD/build/libpanthor_emu.so" \
+          timeout 240 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+            -m rebind \
+            --sync \
+            --remove-unsupported \
+            --swapchain offscreen \
+            --screenshots "$SCREENSHOT_FRAMES" \
+            --screenshot-dir "$PWD/gfxrecon_screenshots_panvk" \
+            --screenshot-format png \
+            --screenshot-prefix "${SAMPLE_ID}_panvk" \
+            "$PWD/traces/sample.gfxr" 2>&1 | tee "$PANVK_LOG"
+          PANVK_RC=${PIPESTATUS[0]}
+          panvk_end=$(date +%s)
+          PANVK_ELAPSED=$((panvk_end - panvk_start))
+          echo "panvk_exit_code=$PANVK_RC" >> "$GITHUB_OUTPUT"
+          echo "panvk_elapsed_seconds=$PANVK_ELAPSED" >> "$GITHUB_OUTPUT"
+          ls -lh "$PWD/gfxrecon_screenshots_panvk" || true
+          echo "::endgroup::"
+
+          # --- 3. DDK r54p3 ---
+          echo "::group::[3/3] DDK r54p3 (libmali_kbase_emu)"
+          DDK_LOG="$PWD/gfxrecon_replay_${SAMPLE_ID}_ddk_r54p3.log"
+          DDK_DIR="$PWD/third_party/prebuilts/ddk_r54p3_vulkan_icd"
+          SPV_LEGALIZE_DIR="$PWD/build/tools/spv_legalize_layer"
+          DDK_LOCKSTEP_DIR="$PWD/lockstep_repro/ddk_r54p3"
+          if [ "$EXEC_MODE" = "lockstep" ]; then
+            mkdir -p "$DDK_LOCKSTEP_DIR"
+          fi
+          if [ "${WARMUP_SECONDS:-0}" -gt 0 ] 2>/dev/null; then
+            echo "Warming up DDK r54p3 + host shader cache (max ${WARMUP_SECONDS}s)..."
+            w_start=$(date +%s)
             GALLIVM_PERF="${GALLIVM_PERF:-no_aos_sampling}" \
             LD_LIBRARY_PATH="$DDK_DIR:$PWD/build/mali_kbase_ko:$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
             VK_LOADER_LAYERS_DISABLE='~implicit~' \
@@ -789,91 +653,164 @@ jobs:
             VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
             VK_ICD_FILENAMES="$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json" \
             LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
-            timeout 240 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+            timeout "$WARMUP_SECONDS" "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
               -m rebind \
               --sync \
               --remove-unsupported \
               --swapchain offscreen \
-              --screenshots "$SCREENSHOT_FRAMES" \
-              --screenshot-dir "$PWD/gfxrecon_screenshots" \
-              --screenshot-format png \
-              --screenshot-prefix "$SCREENSHOT_PREFIX" \
-              "$PWD/traces/sample.gfxr" 2>&1 | tee "$LOG_FILE"
-            REPLAY_RC=${PIPESTATUS[0]}
+              "$PWD/traces/sample.gfxr" >"/tmp/warmup_${SAMPLE_ID}_ddk_r54p3.log" 2>&1 || true
+            w_end=$(date +%s)
+            echo "DDK r54p3 warmup done in $((w_end - w_start))s"
           fi
+          ddk_start=$(date +%s)
+          VULKEND_LOCKSTEP_REPRO_DIR="$DDK_LOCKSTEP_DIR" \
+          GALLIVM_PERF="${GALLIVM_PERF:-no_aos_sampling}" \
+          LD_LIBRARY_PATH="$DDK_DIR:$PWD/build/mali_kbase_ko:$PWD/third_party/prebuilts/gfxreconstruct/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          VK_LOADER_LAYERS_DISABLE='~implicit~' \
+          VK_LOADER_LAYERS_ENABLE='VK_LAYER_BCN_BCnLayer' \
+          ENABLE_BCN_COMPUTE=1 \
+          VK_ADD_LAYER_PATH="$SPV_LEGALIZE_DIR${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}" \
+          VK_INSTANCE_LAYERS="VK_LAYER_PANTHOR_spv_legalize${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}" \
+          MALI_VULKAN_ICD_AUTO_BOOTSTRAP=1 \
+          MALI_VULKAN_ICD_DDK_SO="$DDK_DIR/libGLES_mali.so" \
+          VULKEND_HOST_ICD="$VULKEND_HOST_ICD" \
+          VK_ICD_FILENAMES="$DDK_DIR/mali_google_r54p3_icd_kbase_direct.x86_64.json" \
+          LD_PRELOAD="$PWD/build/mali_kbase_ko/libmali_kbase_emu.so" \
+          timeout 240 "$PWD/third_party/prebuilts/gfxreconstruct/bin/gfxrecon-replay" \
+            -m rebind \
+            --sync \
+            --remove-unsupported \
+            --swapchain offscreen \
+            --screenshots "$SCREENSHOT_FRAMES" \
+            --screenshot-dir "$PWD/gfxrecon_screenshots_ddk_r54p3" \
+            --screenshot-format png \
+            --screenshot-prefix "${SAMPLE_ID}_ddk_r54p3" \
+            "$PWD/traces/sample.gfxr" 2>&1 | tee "$DDK_LOG"
+          DDK_RC=${PIPESTATUS[0]}
+          ddk_end=$(date +%s)
+          DDK_ELAPSED=$((ddk_end - ddk_start))
+          echo "ddk_exit_code=$DDK_RC" >> "$GITHUB_OUTPUT"
+          echo "ddk_elapsed_seconds=$DDK_ELAPSED" >> "$GITHUB_OUTPUT"
+          ls -lh "$PWD/gfxrecon_screenshots_ddk_r54p3" || true
+          echo "::endgroup::"
 
-          set -e
-          end_ts=$(date +%s)
           echo "exec_mode=$EXEC_MODE" >> "$GITHUB_OUTPUT"
-          echo "elapsed_seconds=$((end_ts - start_ts))" >> "$GITHUB_OUTPUT"
-          echo "exit_code=$REPLAY_RC" >> "$GITHUB_OUTPUT"
-          ls -lh "$PWD/gfxrecon_screenshots" || true
-          exit "$REPLAY_RC"
+          set -e
 
-      - name: Analyze divergence (lockstep and vs vanilla LVP control)
+          # Honor per-driver allow_failure overrides without masking hard failures
+          FAIL_RC=0
+          if [ "$PANVK_RC" -ne 0 ]; then
+            if [ "$PANVK_ALLOW_FAILURE" = "true" ]; then
+              echo "::warning::PanVK exited with code $PANVK_RC (allow_failure=true)"
+            else
+              echo "::error::PanVK exited with code $PANVK_RC"
+              FAIL_RC="$PANVK_RC"
+            fi
+          fi
+          if [ "$DDK_RC" -ne 0 ]; then
+            if [ "$DDK_ALLOW_FAILURE" = "true" ]; then
+              echo "::warning::DDK r54p3 exited with code $DDK_RC (allow_failure=true)"
+            else
+              echo "::error::DDK r54p3 exited with code $DDK_RC"
+              if [ "$FAIL_RC" -eq 0 ]; then
+                FAIL_RC="$DDK_RC"
+              fi
+            fi
+          fi
+          exit "$FAIL_RC"
+
+      - name: Analyze divergence (PanVK and DDK r54p3 vs vanilla LVP control)
         if: always()
         env:
           SAMPLE_ID: ${{ matrix.sample }}
-          DRIVER: ${{ matrix.driver }}
           EXEC_MODE: ${{ steps.replay.outputs.exec_mode || 'valhall2spirv' }}
         run: |
           set -euo pipefail
-          LOG_FILE="$PWD/gfxrecon_replay_${SAMPLE_ID}_${DRIVER}.log"
-          REPORT_FILE="$PWD/gfxrecon_diff_report_${SAMPLE_ID}_${DRIVER}.md"
-          DIFF_PNG="$PWD/gfxrecon_screenshots/${SAMPLE_ID}_${DRIVER}_first_diff.png"
-          rm -f "$REPORT_FILE" "$DIFF_PNG"
+          for DRIVER in panvk ddk_r54p3; do
+            LOG_FILE="$PWD/gfxrecon_replay_${SAMPLE_ID}_${DRIVER}.log"
+            REPORT_FILE="$PWD/gfxrecon_diff_report_${SAMPLE_ID}_${DRIVER}.md"
+            TEST_DIR="$PWD/gfxrecon_screenshots_${DRIVER}"
+            DIFF_PNG="${TEST_DIR}/${SAMPLE_ID}_${DRIVER}_first_diff.png"
+            rm -f "$REPORT_FILE" "$DIFF_PNG"
+            mkdir -p "$TEST_DIR"
 
-          {
-            python3 tools/debugging/gfxrecon_diff.py summarize-log --log "$LOG_FILE"
-            echo ""
-            if [[ "$EXEC_MODE" == "lockstep" ]]; then
-              python3 tools/debugging/gfxrecon_diff.py first-divergence --log "$LOG_FILE"
+            echo "::group::Divergence report: ${DRIVER}"
+            {
+              python3 tools/debugging/gfxrecon_diff.py summarize-log --log "$LOG_FILE"
               echo ""
-            fi
-            CTRL_DIR="$PWD/control_artifact/control_screenshots"
-            if [[ ! -d "$CTRL_DIR" ]]; then
-              CTRL_DIR="$PWD/control_artifact"
-            fi
-            python3 tools/debugging/gfxrecon_diff.py compare-frames \
-              --control-dir "$CTRL_DIR" \
-              --test-dir "$PWD/gfxrecon_screenshots" \
-              --diff-out "$DIFF_PNG"
-          } > "$REPORT_FILE"
-          cat "$REPORT_FILE"
+              if [[ "$EXEC_MODE" == "lockstep" ]]; then
+                python3 tools/debugging/gfxrecon_diff.py first-divergence --log "$LOG_FILE"
+                echo ""
+              fi
+              python3 tools/debugging/gfxrecon_diff.py compare-frames \
+                --control-dir "$PWD/control_screenshots" \
+                --test-dir "$TEST_DIR" \
+                --diff-out "$DIFF_PNG"
+            } > "$REPORT_FILE"
+            cat "$REPORT_FILE"
+            echo "::endgroup::"
+          done
 
-      - name: Upload replayed screenshots, diff report, and log
+      - name: Upload LVP control screenshots and log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gfxrecon-${{ matrix.sample }}-${{ matrix.driver }}-screenshots
+          name: gfxrecon-${{ matrix.sample }}-lvp-control
           path: |
-            gfxrecon_screenshots/*.png
-            gfxrecon_replay_${{ matrix.sample }}_${{ matrix.driver }}.log
-            gfxrecon_diff_report_${{ matrix.sample }}_${{ matrix.driver }}.md
-            lockstep_repro/**
+            control_screenshots/*.png
+            gfxrecon_replay_${{ matrix.sample }}_lvp_control.log
+            env_info.txt
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Publish final and diff screenshots to screenshots branch
+      - name: Upload PanVK screenshots, diff report, and log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfxrecon-${{ matrix.sample }}-panvk-screenshots
+          path: |
+            gfxrecon_screenshots_panvk/*.png
+            gfxrecon_replay_${{ matrix.sample }}_panvk.log
+            gfxrecon_diff_report_${{ matrix.sample }}_panvk.md
+            lockstep_repro/panvk/**
+            env_info.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload DDK r54p3 screenshots, diff report, and log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfxrecon-${{ matrix.sample }}-ddk_r54p3-screenshots
+          path: |
+            gfxrecon_screenshots_ddk_r54p3/*.png
+            gfxrecon_replay_${{ matrix.sample }}_ddk_r54p3.log
+            gfxrecon_diff_report_${{ matrix.sample }}_ddk_r54p3.md
+            lockstep_repro/ddk_r54p3/**
+            env_info.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish control, PanVK, and DDK screenshots to screenshots branch
         id: screenshot
         if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         continue-on-error: true
         env:
           SAMPLE_ID: ${{ matrix.sample }}
           SAMPLE_LABEL: ${{ matrix.sample_label }}
-          DISPLAY_NAME: ${{ matrix.display_name }}
-          DRIVER: ${{ matrix.driver }}
         run: |
           set -euo pipefail
-          SCREENSHOT_PREFIX="${SAMPLE_ID}_${DRIVER}"
-          latest="$(ls gfxrecon_screenshots/${SCREENSHOT_PREFIX}_frame_*.png 2>/dev/null | sort -V | tail -n 1 || true)"
-          diff_png="gfxrecon_screenshots/${SCREENSHOT_PREFIX}_first_diff.png"
-          if [[ -z "$latest" && ! -f "$diff_png" ]]; then
-            echo "No PNG screenshot to publish."
+          branch="gfxrecon-screenshots"
+          lvp_latest="$(ls control_screenshots/${SAMPLE_ID}_lvp_control_*.png 2>/dev/null | sort -V | tail -n 1 || true)"
+          panvk_latest="$(ls gfxrecon_screenshots_panvk/${SAMPLE_ID}_panvk_frame_*.png 2>/dev/null | sort -V | tail -n 1 || true)"
+          panvk_diff="gfxrecon_screenshots_panvk/${SAMPLE_ID}_panvk_first_diff.png"
+          ddk_latest="$(ls gfxrecon_screenshots_ddk_r54p3/${SAMPLE_ID}_ddk_r54p3_frame_*.png 2>/dev/null | sort -V | tail -n 1 || true)"
+          ddk_diff="gfxrecon_screenshots_ddk_r54p3/${SAMPLE_ID}_ddk_r54p3_first_diff.png"
+
+          if [[ -z "$lvp_latest" && -z "$panvk_latest" && ! -f "$panvk_diff" && -z "$ddk_latest" && ! -f "$ddk_diff" ]]; then
+            echo "No PNG screenshots to publish."
             exit 0
           fi
-          branch="gfxrecon-screenshots"
-          dest_dir="${GITHUB_RUN_ID}-${SAMPLE_ID}-${DRIVER}"
 
           git config user.name "github-actions[bot]"
           git config user.email "4189824+github-actions[bot]@users.noreply.github.com"
@@ -884,21 +821,29 @@ jobs:
           else
             git worktree add --orphan -b "$branch" "$worktree"
           fi
-          mkdir -p "$worktree/$dest_dir"
-          if [[ -n "$latest" ]]; then
-            cp "$latest" "$worktree/$dest_dir/$(basename "$latest")"
-            git -C "$worktree" add "$dest_dir/$(basename "$latest")"
-            echo "url=https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_dir}/$(basename "$latest")" >> "$GITHUB_OUTPUT"
-          fi
-          if [[ -f "$diff_png" ]]; then
-            cp "$diff_png" "$worktree/$dest_dir/$(basename "$diff_png")"
-            git -C "$worktree" add "$dest_dir/$(basename "$diff_png")"
-            echo "diff_url=https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_dir}/$(basename "$diff_png")" >> "$GITHUB_OUTPUT"
-          fi
+
+          publish_file() {
+            local src="$1" dest_dir="$2" out_key="$3"
+            if [[ -n "$src" && -f "$src" ]]; then
+              local base
+              base="$(basename "$src")"
+              mkdir -p "$worktree/$dest_dir"
+              cp "$src" "$worktree/$dest_dir/$base"
+              git -C "$worktree" add "$dest_dir/$base"
+              echo "${out_key}=https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_dir}/${base}" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
+          publish_file "$lvp_latest"   "${GITHUB_RUN_ID}-${SAMPLE_ID}-lvp-control" "lvp_url"
+          publish_file "$panvk_latest" "${GITHUB_RUN_ID}-${SAMPLE_ID}-panvk"       "panvk_url"
+          publish_file "$panvk_diff"   "${GITHUB_RUN_ID}-${SAMPLE_ID}-panvk"       "panvk_diff_url"
+          publish_file "$ddk_latest"   "${GITHUB_RUN_ID}-${SAMPLE_ID}-ddk_r54p3"   "ddk_url"
+          publish_file "$ddk_diff"     "${GITHUB_RUN_ID}-${SAMPLE_ID}-ddk_r54p3"   "ddk_diff_url"
+
           if git -C "$worktree" diff --cached --quiet; then
-            echo "Screenshot unchanged (re-run); already published."
+            echo "Screenshots unchanged (re-run); already published."
           else
-            git -C "$worktree" commit -m "GFXReconstruct $SAMPLE_LABEL ($DISPLAY_NAME) screenshot from run $GITHUB_RUN_ID"
+            git -C "$worktree" commit -m "GFXReconstruct $SAMPLE_LABEL (LVP, PanVK, DDK r54p3) screenshots from run $GITHUB_RUN_ID"
             for attempt in 1 2 3; do
               if git -C "$worktree" push origin "HEAD:$branch"; then
                 break
@@ -909,60 +854,86 @@ jobs:
             done
           fi
 
-      - name: Add final screenshot, divergence report, and replay log to run summary
+      - name: Add combined summary (LVP control, PanVK, and DDK r54p3)
         if: always()
         env:
-          IMAGE_URL: ${{ steps.screenshot.outputs.url }}
-          DIFF_URL: ${{ steps.screenshot.outputs.diff_url }}
           SAMPLE_ID: ${{ matrix.sample }}
           SAMPLE_LABEL: ${{ matrix.sample_label }}
-          DISPLAY_NAME: ${{ matrix.display_name }}
-          DRIVER: ${{ matrix.driver }}
           EXEC_MODE: ${{ steps.replay.outputs.exec_mode || 'valhall2spirv' }}
-          ELAPSED_SECONDS: ${{ steps.replay.outputs.elapsed_seconds }}
-          EXIT_CODE: ${{ steps.replay.outputs.exit_code }}
-          ALLOW_FAILURE: ${{ matrix.allow_failure }}
+          LVP_ELAPSED: ${{ steps.replay.outputs.lvp_elapsed_seconds }}
+          LVP_EXIT: ${{ steps.replay.outputs.lvp_exit_code }}
+          PANVK_ELAPSED: ${{ steps.replay.outputs.panvk_elapsed_seconds }}
+          PANVK_EXIT: ${{ steps.replay.outputs.panvk_exit_code }}
+          PANVK_ALLOW_FAILURE: ${{ matrix.panvk_allow_failure }}
+          DDK_ELAPSED: ${{ steps.replay.outputs.ddk_elapsed_seconds }}
+          DDK_EXIT: ${{ steps.replay.outputs.ddk_exit_code }}
+          DDK_ALLOW_FAILURE: ${{ matrix.ddk_allow_failure }}
+          LVP_URL: ${{ steps.screenshot.outputs.lvp_url }}
+          PANVK_URL: ${{ steps.screenshot.outputs.panvk_url }}
+          PANVK_DIFF_URL: ${{ steps.screenshot.outputs.panvk_diff_url }}
+          DDK_URL: ${{ steps.screenshot.outputs.ddk_url }}
+          DDK_DIFF_URL: ${{ steps.screenshot.outputs.ddk_diff_url }}
         run: |
           set -euo pipefail
-          LOG_FILE="gfxrecon_replay_${SAMPLE_ID}_${DRIVER}.log"
-          REPORT_FILE="gfxrecon_diff_report_${SAMPLE_ID}_${DRIVER}.md"
-          ARTIFACT_NAME="gfxrecon-${SAMPLE_ID}-${DRIVER}-screenshots"
+          CPU_MODEL="$(grep -m1 '^Model name:' env_info.txt 2>/dev/null | sed 's/^Model name:[[:space:]]*//' || echo 'unknown')"
           {
-            echo "## GFXReconstruct — $SAMPLE_LABEL ($DISPLAY_NAME, mode=\`${EXEC_MODE}\`)"
+            echo "## GFXReconstruct — $SAMPLE_LABEL (Same-runner LVP / PanVK / DDK r54p3, mode=\`${EXEC_MODE}\`)"
             echo ""
             echo "- **Sample:** \`${SAMPLE_ID}\`"
-            echo "- **Driver:** \`${DRIVER}\`"
-            echo "- **Mode:** \`${EXEC_MODE}\`"
-            echo "- **Exit code:** \`${EXIT_CODE:-unknown}\`${ALLOW_FAILURE:+ (allow_failure=${ALLOW_FAILURE})}"
-            echo "- **Elapsed:** \`${ELAPSED_SECONDS:-unknown}s\`"
+            echo "- **Runner CPU:** \`${CPU_MODEL}\`"
             echo ""
-            if [[ -n "$IMAGE_URL" ]]; then
-              echo "Final screenshot (full set in the \`${ARTIFACT_NAME}\` artifact):"
-              echo ""
-              echo "![$SAMPLE_LABEL $DISPLAY_NAME final screenshot]($IMAGE_URL)"
+            echo "| Driver | Exit code | Elapsed |"
+            echo "| --- | --- | --- |"
+            echo "| Vanilla LVP Control | \`${LVP_EXIT:-unknown}\` | \`${LVP_ELAPSED:-unknown}s\` |"
+            echo "| PanVK (libpanthor_emu) | \`${PANVK_EXIT:-unknown}\`${PANVK_ALLOW_FAILURE:+ (allow_failure=${PANVK_ALLOW_FAILURE})} | \`${PANVK_ELAPSED:-unknown}s\` |"
+            echo "| DDK r54p3 (libmali_kbase_emu) | \`${DDK_EXIT:-unknown}\`${DDK_ALLOW_FAILURE:+ (allow_failure=${DDK_ALLOW_FAILURE})} | \`${DDK_ELAPSED:-unknown}s\` |"
+            echo ""
+
+            echo "### Vanilla LVP Control"
+            if [[ -n "$LVP_URL" ]]; then
+              echo "![$SAMPLE_LABEL LVP control screenshot]($LVP_URL)"
             else
-              echo "No screenshot available to embed. See the \`${ARTIFACT_NAME}\` artifact and \`${LOG_FILE}\`."
+              echo "No screenshot available to embed."
             fi
             echo ""
-            if [[ -s "$REPORT_FILE" ]]; then
-              cat "$REPORT_FILE"
+
+            for pair in \
+              "panvk|PanVK (libpanthor_emu)|${PANVK_URL}|${PANVK_DIFF_URL}" \
+              "ddk_r54p3|DDK r54p3 (libmali_kbase_emu)|${DDK_URL}|${DDK_DIFF_URL}"; do
+              IFS='|' read -r DRIVER DISPLAY_NAME IMAGE_URL DIFF_URL <<< "$pair"
+              LOG_FILE="gfxrecon_replay_${SAMPLE_ID}_${DRIVER}.log"
+              REPORT_FILE="gfxrecon_diff_report_${SAMPLE_ID}_${DRIVER}.md"
+              ARTIFACT_NAME="gfxrecon-${SAMPLE_ID}-${DRIVER}-screenshots"
+              echo "### $DISPLAY_NAME"
               echo ""
-            fi
-            if [[ -n "$DIFF_URL" ]]; then
-              echo "First divergent frame (4x amplified diff vs LVP control):"
+              if [[ -n "$IMAGE_URL" ]]; then
+                echo "Final screenshot (full set in \`${ARTIFACT_NAME}\`):"
+                echo ""
+                echo "![$SAMPLE_LABEL $DISPLAY_NAME final screenshot]($IMAGE_URL)"
+              else
+                echo "No screenshot available to embed. See \`${ARTIFACT_NAME}\` and \`${LOG_FILE}\`."
+              fi
               echo ""
-              echo "![$SAMPLE_LABEL $DISPLAY_NAME diff vs LVP control]($DIFF_URL)"
+              if [[ -s "$REPORT_FILE" ]]; then
+                cat "$REPORT_FILE"
+                echo ""
+              fi
+              if [[ -n "$DIFF_URL" ]]; then
+                echo "First divergent frame (4x amplified diff vs LVP control):"
+                echo ""
+                echo "![$SAMPLE_LABEL $DISPLAY_NAME diff vs LVP control]($DIFF_URL)"
+                echo ""
+              fi
+              if [[ -s "$LOG_FILE" ]]; then
+                echo "<details><summary>Last 200 lines of <code>${LOG_FILE}</code></summary>"
+                echo ""
+                echo '```log'
+                tail -n 200 "$LOG_FILE" | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g' || true
+                echo '```'
+                echo "</details>"
+              else
+                echo "No replay log captured (\`${LOG_FILE}\` missing or empty)."
+              fi
               echo ""
-            fi
-            echo "### Replay log"
-            echo ""
-            if [[ -s "$LOG_FILE" ]]; then
-              echo "Last 200 lines of \`${LOG_FILE}\` (full log in the artifact):"
-              echo ""
-              echo '```log'
-              tail -n 200 "$LOG_FILE" | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g' || true
-              echo '```'
-            else
-              echo "No replay log captured (\`${LOG_FILE}\` missing or empty)."
-            fi
+            done
           } >> "$GITHUB_STEP_SUMMARY"

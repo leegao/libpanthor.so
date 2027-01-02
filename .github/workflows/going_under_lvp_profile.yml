@@ -3,14 +3,6 @@ name: Profile Going Under on Lavapipe (CI)
 on:
   workflow_dispatch:
     inputs:
-      driver:
-        description: 'Driver to profile (panvk or ddk_r54p3)'
-        required: false
-        default: 'panvk'
-        type: choice
-        options:
-          - panvk
-          - ddk_r54p3
       samples_release_tag:
         description: 'GitHub release tag hosting sample .gfxr captures'
         required: false
@@ -32,9 +24,14 @@ on:
         default: '1-4'
         type: string
       timeout_seconds:
-        description: 'Replay timeout in seconds'
+        description: 'Replay timeout in seconds (per config A and B)'
         required: false
         default: '600'
+        type: string
+      warmup_seconds:
+        description: 'Max seconds for per-config cache warmup run before measured replay (0 to disable)'
+        required: false
+        default: '60'
         type: string
       dump_shaders:
         description: 'Dump all emitted valhall2spirv .spv/.bin shaders and run standalone LVP compile bench'
@@ -47,12 +44,20 @@ on:
         default: true
         type: boolean
       enable_perfetto:
-        description: 'Capture VULKEND_TRACE_JSON Perfetto trace (prof_out/perfetto_trace.json + analysis markdown)'
+        description: 'Capture VULKEND_TRACE_JSON Perfetto trace (perfetto_trace.json + analysis markdown)'
         required: false
         default: true
         type: boolean
-      direct_desc_fastpath:
-        description: 'VULKEND_DIRECT_DESC_FASTPATH override (default = runtime default ON)'
+      a_driver:
+        description: 'Config A: driver to profile (panvk or ddk_r54p3)'
+        required: false
+        default: 'panvk'
+        type: choice
+        options:
+          - panvk
+          - ddk_r54p3
+      a_direct_desc_fastpath:
+        description: 'Config A: VULKEND_DIRECT_DESC_FASTPATH override (default = runtime default ON)'
         required: false
         default: 'default'
         type: choice
@@ -60,8 +65,30 @@ on:
           - 'default'
           - '1'
           - '0'
-      env_overrides:
-        description: 'Optional extra env vars (KEY=VALUE per line or whitespace-separated)'
+      a_env_overrides:
+        description: 'Config A: optional extra env vars (KEY=VALUE per line or whitespace-separated)'
+        required: false
+        default: ''
+        type: string
+      b_driver:
+        description: 'Config B: driver to profile (panvk or ddk_r54p3)'
+        required: false
+        default: 'panvk'
+        type: choice
+        options:
+          - panvk
+          - ddk_r54p3
+      b_direct_desc_fastpath:
+        description: 'Config B: VULKEND_DIRECT_DESC_FASTPATH override (default = runtime default ON)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - 'default'
+          - '1'
+          - '0'
+      b_env_overrides:
+        description: 'Config B: optional extra env vars (KEY=VALUE per line or whitespace-separated)'
         required: false
         default: ''
         type: string
@@ -71,9 +98,9 @@ permissions:
 
 jobs:
   profile:
-    name: ${{ inputs.sample_file || 'going_under' }} — ${{ inputs.driver || 'panvk' }} + LVP full profile
+    name: ${{ inputs.sample_file || 'going_under' }} — A(${{ inputs.a_driver || 'panvk' }}) vs B(${{ inputs.b_driver || 'panvk' }}) + LVP full profile
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -139,7 +166,8 @@ jobs:
 
       - name: Download predownloaded archives and sample trace
         env:
-          DRIVER: ${{ inputs.driver || 'panvk' }}
+          A_DRIVER: ${{ inputs.a_driver || 'panvk' }}
+          B_DRIVER: ${{ inputs.b_driver || 'panvk' }}
           SAMPLES_RELEASE_TAG: ${{ inputs.samples_release_tag || 'gfxreconstruct-samples' }}
           SAMPLE_FILE: ${{ inputs.sample_file || 'going_under_radv_f12_5f_nobcn.gfxr.tar.xz' }}
           TRACE_URL_OVERRIDE: ${{ inputs.trace_url || '' }}
@@ -165,9 +193,10 @@ jobs:
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/VX504X08X-SW-99002-r54p3-01eac0.tar.gz predownloaded/VX504X08X-SW-99002-r54p3-01eac0.tar.gz
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/panthor_ko_src.zip predownloaded/panthor_ko_src.zip
           download https://github.com/leegao/libpanthor.so/releases/download/predownloaded-bundle/gfxreconstruct-bookworm-amd64.tar.xz predownloaded/gfxreconstruct-bookworm-amd64.tar.xz
-          if [ "$DRIVER" = "panvk" ]; then
+          if [ "$A_DRIVER" = "panvk" ] || [ "$B_DRIVER" = "panvk" ]; then
             bash tools/package_panvk.sh -0
-          else
+          fi
+          if [ "$A_DRIVER" = "ddk_r54p3" ] || [ "$B_DRIVER" = "ddk_r54p3" ]; then
             bash tools/package_ddk_r54p3.sh
           fi
 
@@ -200,53 +229,66 @@ jobs:
               ;;
           esac
 
-      - name: Provision driver ICD, GFXReconstruct, and upstream kernel sources
+      - name: Provision driver ICD(s), GFXReconstruct, and upstream kernel sources
         env:
-          DRIVER: ${{ inputs.driver || 'panvk' }}
+          A_DRIVER: ${{ inputs.a_driver || 'panvk' }}
+          B_DRIVER: ${{ inputs.b_driver || 'panvk' }}
         run: |
-          if [ "$DRIVER" = "panvk" ]; then
-            PREBUILT_TARGET="vulkan_panfrost"
-          else
-            PREBUILT_TARGET="ddk_r54p3"
-          fi
           python3 tools/setup_prebuilts.py --only upstream --strict
-          python3 tools/setup_prebuilts.py --only "$PREBUILT_TARGET" --strict
+          if [ "$A_DRIVER" = "panvk" ] || [ "$B_DRIVER" = "panvk" ]; then
+            python3 tools/setup_prebuilts.py --only vulkan_panfrost --strict
+          fi
+          if [ "$A_DRIVER" = "ddk_r54p3" ] || [ "$B_DRIVER" = "ddk_r54p3" ]; then
+            python3 tools/setup_prebuilts.py --only ddk_r54p3 --strict
+          fi
           python3 tools/setup_prebuilts.py --only gfxreconstruct --strict
 
-      - name: Build kernel emulator (RelWithDebInfo)
+      - name: Build kernel emulator(s) (RelWithDebInfo)
         env:
-          DRIVER: ${{ inputs.driver || 'panvk' }}
+          A_DRIVER: ${{ inputs.a_driver || 'panvk' }}
+          B_DRIVER: ${{ inputs.b_driver || 'panvk' }}
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPANTHOR_BUILD_KERNEL_EMUS=ON
-          if [ "$DRIVER" = "panvk" ]; then
-            cmake --build build -j"$(nproc)" --target panthor_emu
+          TARGETS=()
+          if [ "$A_DRIVER" = "panvk" ] || [ "$B_DRIVER" = "panvk" ]; then
+            TARGETS+=(panthor_emu)
+          fi
+          if [ "$A_DRIVER" = "ddk_r54p3" ] || [ "$B_DRIVER" = "ddk_r54p3" ]; then
+            TARGETS+=(mali_kbase_emu VkLayer_panthor_spv_legalize)
+          fi
+          cmake --build build -j"$(nproc)" --target "${TARGETS[@]}"
+          if [ "$A_DRIVER" = "panvk" ] || [ "$B_DRIVER" = "panvk" ]; then
             test -f build/libpanthor_emu.so
-          else
-            cmake --build build -j"$(nproc)" --target mali_kbase_emu VkLayer_panthor_spv_legalize
+          fi
+          if [ "$A_DRIVER" = "ddk_r54p3" ] || [ "$B_DRIVER" = "ddk_r54p3" ]; then
             test -f build/mali_kbase_ko/libmali_kbase_emu.so
             test -f build/tools/spv_legalize_layer/libVkLayer_panthor_spv_legalize.so
             test -f build/tools/spv_legalize_layer/VkLayer_panthor_spv_legalize.json
           fi
 
-      - name: Run instrumented replay on Lavapipe
+      - name: Run instrumented A/B replays on Lavapipe (same runner)
         id: replay
         env:
-          DRIVER: ${{ inputs.driver || 'panvk' }}
+          SAMPLE_FILE: ${{ inputs.sample_file || 'going_under_radv_f12_5f_nobcn.gfxr.tar.xz' }}
           SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || '1-4' }}
           TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
+          WARMUP_SECONDS: ${{ inputs.warmup_seconds || '60' }}
           DUMP_SHADERS: ${{ inputs.dump_shaders }}
           ENABLE_PERF: ${{ inputs.enable_perf }}
           ENABLE_PERFETTO: ${{ inputs.enable_perfetto }}
-          DIRECT_DESC_FASTPATH: ${{ inputs.direct_desc_fastpath || 'default' }}
-          ENV_OVERRIDES: ${{ inputs.env_overrides || '' }}
+          A_DRIVER: ${{ inputs.a_driver || 'panvk' }}
+          A_DIRECT_DESC_FASTPATH: ${{ inputs.a_direct_desc_fastpath || 'default' }}
+          A_ENV_OVERRIDES: ${{ inputs.a_env_overrides || '' }}
+          B_DRIVER: ${{ inputs.b_driver || 'panvk' }}
+          B_DIRECT_DESC_FASTPATH: ${{ inputs.b_direct_desc_fastpath || 'default' }}
+          B_ENV_OVERRIDES: ${{ inputs.b_env_overrides || '' }}
         run: |
           set +e
           set -o pipefail
-          mkdir -p "$PWD/prof_out/screenshots" "$PWD/prof_out/shaders"
 
           # Install BCn layer matching vkcube_gfxrecon_panvk.yml
           BCN_LAYER_DIR="$HOME/.local/share/vulkan/implicit_layer.d"
@@ -275,64 +317,76 @@ jobs:
             }
           BCNEOF
 
-          export PANTHOR_EXEC_BACKEND=valhall2spirv
-          export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0
-          export PANTHOR_VULKEND_LOCKSTEP=0
-          export PANTHOR_STRICT_EMU=0
-          export PANTHOR_EXEC_DEBUG=1
-          export VULKEND_DEBUG=1
-          export VULKEND_PROFILE=1
-          export MALI_SO_DEBUG_FLAGS=0
-          export MALI_KBASE_STUB_TRACE=0
-          export MALI_BIONIC_LOGCAT=0
-          export MALI_AOT_ICD_LOG=0
-          export MALI_EMU_LOG_LEVEL=error
-          if [ "$DUMP_SHADERS" = "true" ]; then
-            export VALHALL2SPIRV_DUMP_DIR="$PWD/prof_out/shaders"
-          fi
-          if [ "$ENABLE_PERFETTO" = "true" ]; then
-            export VULKEND_TRACE_JSON="$PWD/prof_out/perfetto_trace.json"
-          fi
-
           SAMPLE_SLUG="$(basename "${SAMPLE_FILE:-going_under}" | sed -E 's/\.tar\.xz$//; s/\.gfxr$//; s/[^A-Za-z0-9._-]+/_/g')"
-          FPS_ARGS=(
-            --driver "$DRIVER"
-            --host "$VULKEND_HOST_ICD"
-            --backend valhall2spirv
-            --profile
-            --no-keep-perf-data
-            --sync
-            --out-dir "$PWD/prof_out"
-            --frames "$SCREENSHOT_FRAMES"
-            --screenshots "$SCREENSHOT_FRAMES"
-            --screenshot-prefix "${SAMPLE_SLUG:-going_under}_prof"
-            --timeout "$TIMEOUT_SECONDS"
-            --log-level error
-            --exec-debug 1
-            --vulkend-debug
-            --vulkend-profile 1
-            --bcn-layer
-            --env "MALI_SO_DEBUG_FLAGS=0"
-            --env "MALI_KBASE_STUB_TRACE=0"
-            --env "MALI_BIONIC_LOGCAT=0"
-            --env "MALI_AOT_ICD_LOG=0"
-          )
-          if [ "$DUMP_SHADERS" = "true" ]; then
-            FPS_ARGS+=(--dump-shaders)
-          fi
-          if [ "$ENABLE_PERF" != "true" ]; then
-            FPS_ARGS+=(--no-perf)
-          fi
-          if [ "$ENABLE_PERFETTO" != "true" ]; then
-            FPS_ARGS+=(--no-perfetto)
-          fi
-          if [ "$DIRECT_DESC_FASTPATH" = "0" ] || [ "$DIRECT_DESC_FASTPATH" = "1" ]; then
-            FPS_ARGS+=(--direct-desc-fastpath "$DIRECT_DESC_FASTPATH")
-          fi
-          if [ -n "${ENV_OVERRIDES:-}" ]; then
-            while IFS= read -r kv; do
-              [ -n "$kv" ] && FPS_ARGS+=(--env "$kv")
-            done < <(python3 - <<'PY'
+
+          run_variant() {
+            local LABEL="$1"
+            local DRIVER="$2"
+            local DIRECT_DESC_FASTPATH="$3"
+            local ENV_OVERRIDES="$4"
+            local OUT_DIR="$PWD/prof_out/${LABEL}"
+
+            echo "::group::Config ${LABEL^^}: driver=${DRIVER} direct_desc_fastpath=${DIRECT_DESC_FASTPATH}"
+            mkdir -p "$OUT_DIR/screenshots" "$OUT_DIR/shaders"
+
+            (
+              export PANTHOR_EXEC_BACKEND=valhall2spirv
+              export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0
+              export PANTHOR_VULKEND_LOCKSTEP=0
+              export PANTHOR_STRICT_EMU=0
+              export PANTHOR_EXEC_DEBUG=1
+              export VULKEND_DEBUG=1
+              export VULKEND_PROFILE=1
+              export MALI_SO_DEBUG_FLAGS=0
+              export MALI_KBASE_STUB_TRACE=0
+              export MALI_BIONIC_LOGCAT=0
+              export MALI_AOT_ICD_LOG=0
+              export MALI_EMU_LOG_LEVEL=error
+              if [ "$DUMP_SHADERS" = "true" ]; then
+                export VALHALL2SPIRV_DUMP_DIR="$OUT_DIR/shaders"
+              fi
+              if [ "$ENABLE_PERFETTO" = "true" ]; then
+                export VULKEND_TRACE_JSON="$OUT_DIR/perfetto_trace.json"
+              fi
+
+              FPS_ARGS=(
+                --driver "$DRIVER"
+                --host "$VULKEND_HOST_ICD"
+                --backend valhall2spirv
+                --profile
+                --no-keep-perf-data
+                --sync
+                --out-dir "$OUT_DIR"
+                --frames "$SCREENSHOT_FRAMES"
+                --screenshots "$SCREENSHOT_FRAMES"
+                --screenshot-prefix "${SAMPLE_SLUG:-going_under}_${LABEL}_prof"
+                --timeout "$TIMEOUT_SECONDS"
+                --log-level error
+                --exec-debug 1
+                --vulkend-debug
+                --vulkend-profile 1
+                --bcn-layer
+                --env "MALI_SO_DEBUG_FLAGS=0"
+                --env "MALI_KBASE_STUB_TRACE=0"
+                --env "MALI_BIONIC_LOGCAT=0"
+                --env "MALI_AOT_ICD_LOG=0"
+              )
+              if [ "$DUMP_SHADERS" = "true" ]; then
+                FPS_ARGS+=(--dump-shaders)
+              fi
+              if [ "$ENABLE_PERF" != "true" ]; then
+                FPS_ARGS+=(--no-perf)
+              fi
+              if [ "$ENABLE_PERFETTO" != "true" ]; then
+                FPS_ARGS+=(--no-perfetto)
+              fi
+              if [ "$DIRECT_DESC_FASTPATH" = "0" ] || [ "$DIRECT_DESC_FASTPATH" = "1" ]; then
+                FPS_ARGS+=(--direct-desc-fastpath "$DIRECT_DESC_FASTPATH")
+              fi
+              if [ -n "${ENV_OVERRIDES:-}" ]; then
+                while IFS= read -r kv; do
+                  [ -n "$kv" ] && FPS_ARGS+=(--env "$kv")
+                done < <(ENV_OVERRIDES="$ENV_OVERRIDES" python3 - <<'PY'
           import os, re, shlex
           KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
           for raw_line in os.environ.get("ENV_OVERRIDES", "").splitlines():
@@ -347,44 +401,119 @@ jobs:
                       raise SystemExit(f"ERROR: invalid env_overrides key {k!r}")
                   print(tok)
           PY
+                )
+              fi
+
+              if [ "${WARMUP_SECONDS:-0}" -gt 0 ] 2>/dev/null; then
+                WARMUP_DIR="$OUT_DIR/_warmup"
+                WARMUP_ARGS=(
+                  --driver "$DRIVER"
+                  --host "$VULKEND_HOST_ICD"
+                  --backend valhall2spirv
+                  --sync
+                  --out-dir "$WARMUP_DIR"
+                  --frames "$SCREENSHOT_FRAMES"
+                  --timeout "$WARMUP_SECONDS"
+                  --log-level error
+                  --bcn-layer
+                  --env "MALI_SO_DEBUG_FLAGS=0"
+                  --env "MALI_KBASE_STUB_TRACE=0"
+                  --env "MALI_BIONIC_LOGCAT=0"
+                  --env "MALI_AOT_ICD_LOG=0"
+                )
+                if [ "$DIRECT_DESC_FASTPATH" = "0" ] || [ "$DIRECT_DESC_FASTPATH" = "1" ]; then
+                  WARMUP_ARGS+=(--direct-desc-fastpath "$DIRECT_DESC_FASTPATH")
+                fi
+                if [ -n "${ENV_OVERRIDES:-}" ]; then
+                  while IFS= read -r kv; do
+                    [ -n "$kv" ] && WARMUP_ARGS+=(--env "$kv")
+                  done < <(ENV_OVERRIDES="$ENV_OVERRIDES" python3 - <<'PY'
+          import os, re, shlex
+          KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+          for raw_line in os.environ.get("ENV_OVERRIDES", "").splitlines():
+              stripped = raw_line.strip()
+              if not stripped or stripped.startswith("#"):
+                  continue
+              for tok in shlex.split(stripped):
+                  if "=" not in tok:
+                      raise SystemExit(f"ERROR: invalid env_overrides entry {tok!r}")
+                  k, _v = tok.split("=", 1)
+                  if not KEY_RE.match(k):
+                      raise SystemExit(f"ERROR: invalid env_overrides key {k!r}")
+                  print(tok)
+          PY
+                  )
+                fi
+                echo "Warming up Config ${LABEL^^} shader/driver caches (max ${WARMUP_SECONDS}s)..."
+                w_start=$(date +%s)
+                (
+                  unset VALHALL2SPIRV_DUMP_DIR VULKEND_TRACE_JSON VULKEND_PROFILE VULKEND_DEBUG
+                  python3 tools/gfxrecord/fps.py "${WARMUP_ARGS[@]}" "$PWD/traces/sample.gfxr" >"$OUT_DIR/warmup.log" 2>&1 || true
+                )
+                w_end=$(date +%s)
+                echo "Config ${LABEL^^} warmup done in $((w_end - w_start))s"
+                rm -rf "$WARMUP_DIR"
+              fi
+
+              python3 tools/gfxrecord/fps.py "${FPS_ARGS[@]}" "$PWD/traces/sample.gfxr"
             )
+            local RC=$?
+            ls -lh "$OUT_DIR/screenshots" || true
+            ls -lh "$OUT_DIR/"perfetto_trace*.json 2>/dev/null || true
+            echo "::endgroup::"
+            return "$RC"
+          }
+
+          a_start=$(date +%s)
+          run_variant "a" "$A_DRIVER" "$A_DIRECT_DESC_FASTPATH" "$A_ENV_OVERRIDES"
+          A_RC=$?
+          a_end=$(date +%s)
+          echo "a_elapsed_seconds=$((a_end - a_start))" >> "$GITHUB_OUTPUT"
+          echo "a_exit_code=$A_RC" >> "$GITHUB_OUTPUT"
+
+          b_start=$(date +%s)
+          run_variant "b" "$B_DRIVER" "$B_DIRECT_DESC_FASTPATH" "$B_ENV_OVERRIDES"
+          B_RC=$?
+          b_end=$(date +%s)
+          echo "b_elapsed_seconds=$((b_end - b_start))" >> "$GITHUB_OUTPUT"
+          echo "b_exit_code=$B_RC" >> "$GITHUB_OUTPUT"
+
+          if [ "$A_RC" -ne 0 ] && [ "$A_RC" -ne 124 ]; then
+            echo "::error::Config A fps.py failed with exit code $A_RC (see replay logs/traceback above)."
+            exit "$A_RC"
           fi
-
-          start_ts=$(date +%s)
-          python3 tools/gfxrecord/fps.py "${FPS_ARGS[@]}" "$PWD/traces/sample.gfxr"
-          REPLAY_RC=$?
-          end_ts=$(date +%s)
-
-          echo "elapsed_seconds=$((end_ts - start_ts))" >> "$GITHUB_OUTPUT"
-          echo "exit_code=$REPLAY_RC" >> "$GITHUB_OUTPUT"
-          ls -lh "$PWD/prof_out/screenshots" || true
-          ls -lh "$PWD/prof_out/"perfetto_trace*.json 2>/dev/null || true
-          if [ "$REPLAY_RC" -ne 0 ] && [ "$REPLAY_RC" -ne 124 ]; then
-            echo "::error::fps.py failed with exit code $REPLAY_RC (see replay logs/traceback above)."
-            exit "$REPLAY_RC"
+          if [ "$B_RC" -ne 0 ] && [ "$B_RC" -ne 124 ]; then
+            echo "::error::Config B fps.py failed with exit code $B_RC (see replay logs/traceback above)."
+            exit "$B_RC"
           fi
           exit 0
 
-      - name: Print FPS attribution, timestamp gaps, and shader stats
+      - name: Print FPS attribution, timestamp gaps, and shader stats (A and B)
         if: always()
         run: |
-          if [ -s "$PWD/prof_out/frame_attribution.md" ]; then
-            cat "$PWD/prof_out/frame_attribution.md"
-          fi
-          if [ -s "$PWD/prof_out/top_gaps.txt" ]; then
-            cat "$PWD/prof_out/top_gaps.txt"
-          else
-            echo "No top_gaps.txt generated by fps.py."
-          fi
+          for LABEL in a b; do
+            echo "::group::Config ${LABEL^^} attribution & gaps"
+            if [ -s "$PWD/prof_out/${LABEL}/frame_attribution.md" ]; then
+              cat "$PWD/prof_out/${LABEL}/frame_attribution.md"
+            fi
+            if [ -s "$PWD/prof_out/${LABEL}/top_gaps.txt" ]; then
+              cat "$PWD/prof_out/${LABEL}/top_gaps.txt"
+            else
+              echo "No top_gaps.txt generated for config ${LABEL^^}."
+            fi
+            echo "::endgroup::"
+          done
 
-      - name: Standalone LVP Phase 1 (NIR) + Phase 2 (LLVM JIT) benchmark on all dumped shaders
+      - name: Standalone LVP Phase 1 (NIR) + Phase 2 (LLVM JIT) benchmark on all dumped shaders (A and B)
         if: ${{ always() && inputs.dump_shaders }}
         continue-on-error: true
         run: |
           shopt -s nullglob
-          spvs=(prof_out/shaders/*.spv)
-          if [ "${#spvs[@]}" -eq 0 ]; then
-            echo "No dumped .spv files." > "$PWD/prof_out/shader_compile_bench.txt"
+          spvs_a=(prof_out/a/shaders/*.spv)
+          spvs_b=(prof_out/b/shaders/*.spv)
+          if [ "${#spvs_a[@]}" -eq 0 ] && [ "${#spvs_b[@]}" -eq 0 ]; then
+            echo "No dumped .spv files." > "$PWD/prof_out/a/shader_compile_bench.txt"
+            echo "No dumped .spv files." > "$PWD/prof_out/b/shader_compile_bench.txt"
             exit 0
           fi
 
@@ -980,13 +1109,20 @@ jobs:
           spirv-as /tmp/stub_fs.spvasm -o /tmp/stub_fs.spv
           ulimit -s 65536 || true
 
-          python3 - <<'PY' | tee "$PWD/prof_out/shader_compile_bench.txt"
-          import concurrent.futures, glob, json, os, re, subprocess
+          for LABEL in a b; do
+            OUT_DIR="$PWD/prof_out/${LABEL}"
+            echo "::group::Shader compile bench: Config ${LABEL^^}"
+            python3 - "$OUT_DIR" <<'PY' | tee "$OUT_DIR/shader_compile_bench.txt"
+          import concurrent.futures, glob, json, os, re, subprocess, sys
+          out_dir = sys.argv[1]
           env = os.environ.copy()
           env["VK_ICD_FILENAMES"] = sorted(glob.glob("/usr/share/vulkan/icd.d/lvp_icd*.json"))[0]
           env["LP_NUM_THREADS"] = "1"
           env["MESA_SHADER_CACHE_DISABLE"] = "true"
-          files = sorted(glob.glob("prof_out/shaders/*.spv"), key=os.path.getsize, reverse=True)
+          files = sorted(glob.glob(os.path.join(out_dir, "shaders/*.spv")), key=os.path.getsize, reverse=True)
+          if not files:
+              print("No dumped .spv files.")
+              sys.exit(0)
 
           def classify(name):
               if "_s0_" in name:
@@ -1049,7 +1185,7 @@ jobs:
                       rows.append(res)
 
           rows.sort(key=lambda r: r["p2_jit_s"], reverse=True)
-          with open("prof_out/shader_jit_attribution.json", "w") as jf:
+          with open(os.path.join(out_dir, "shader_jit_attribution.json"), "w") as jf:
               json.dump(rows, jf, indent=2)
 
           tot_p1 = sum(r["p1_nir_s"] for r in rows)
@@ -1078,6 +1214,8 @@ jobs:
               flag = " [TIMEOUT]" if r["timeout"] else ("" if r["rc"] == 0 else f" [rc={r['rc']}]")
               print(f"  {r['p2_jit_s']:7.3f}s  {r['p1_nir_s']:7.3f}s  {r['warm_s']:6.3f}s  {r['total_s']:7.3f}s  {r['kb']:6.1f}KB  {r['stage']:8s}  {r['name']}{flag}")
           PY
+            echo "::endgroup::"
+          done
 
       - name: Upload profile artifacts
         if: always()
@@ -1091,56 +1229,80 @@ jobs:
       - name: Write job summary
         if: always()
         env:
-          DRIVER: ${{ inputs.driver || 'panvk' }}
           SAMPLE_FILE: ${{ inputs.trace_url || inputs.sample_file || 'going_under_radv_f12_5f_nobcn.gfxr.tar.xz' }}
           SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || '1-4' }}
-          ELAPSED_SECONDS: ${{ steps.replay.outputs.elapsed_seconds }}
-          EXIT_CODE: ${{ steps.replay.outputs.exit_code }}
+          TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
+          A_DRIVER: ${{ inputs.a_driver || 'panvk' }}
+          A_DIRECT_DESC_FASTPATH: ${{ inputs.a_direct_desc_fastpath || 'default' }}
+          A_ENV_OVERRIDES: ${{ inputs.a_env_overrides || '' }}
+          A_ELAPSED: ${{ steps.replay.outputs.a_elapsed_seconds }}
+          A_EXIT: ${{ steps.replay.outputs.a_exit_code }}
+          B_DRIVER: ${{ inputs.b_driver || 'panvk' }}
+          B_DIRECT_DESC_FASTPATH: ${{ inputs.b_direct_desc_fastpath || 'default' }}
+          B_ENV_OVERRIDES: ${{ inputs.b_env_overrides || '' }}
+          B_ELAPSED: ${{ steps.replay.outputs.b_elapsed_seconds }}
+          B_EXIT: ${{ steps.replay.outputs.b_exit_code }}
         run: |
+          CPU_MODEL="$(grep -m1 '^Model name:' prof_out/env_info.txt 2>/dev/null | sed 's/^Model name:[[:space:]]*//' || echo 'unknown')"
           {
-            echo "## Lavapipe Profile — \`${DRIVER}\` (Run \`${GITHUB_RUN_ID}\`)"
+            echo "## Lavapipe A/B Profile (Same Runner, Run \`${GITHUB_RUN_ID}\`)"
             echo ""
             echo "- **Sample:** \`${SAMPLE_FILE}\`"
             echo "- **Frames:** \`${SCREENSHOT_FRAMES}\`"
-            echo "- **Replay elapsed:** \`${ELAPSED_SECONDS:-?}s\`"
-            echo "- **Replay exit code:** \`${EXIT_CODE:-?}\`"
+            echo "- **Timeout:** \`${TIMEOUT_SECONDS}s\`"
+            echo "- **Runner CPU:** \`${CPU_MODEL}\`"
             echo ""
-            if [ -s prof_out/frame_attribution.md ]; then
-              cat prof_out/frame_attribution.md
+            echo "| Config | Driver | \`direct_desc_fastpath\` | \`env_overrides\` | Exit code | Elapsed |"
+            echo "| --- | --- | --- | --- | --- | --- |"
+            echo "| **A** | \`${A_DRIVER}\` | \`${A_DIRECT_DESC_FASTPATH}\` | \`${A_ENV_OVERRIDES:-none}\` | \`${A_EXIT:-?}\` | \`${A_ELAPSED:-?}s\` |"
+            echo "| **B** | \`${B_DRIVER}\` | \`${B_DIRECT_DESC_FASTPATH}\` | \`${B_ENV_OVERRIDES:-none}\` | \`${B_EXIT:-?}\` | \`${B_ELAPSED:-?}s\` |"
+            echo ""
+
+            for pair in \
+              "a|A|${A_DRIVER}|${A_DIRECT_DESC_FASTPATH}|${A_ELAPSED:-?}|${A_EXIT:-?}" \
+              "b|B|${B_DRIVER}|${B_DIRECT_DESC_FASTPATH}|${B_ELAPSED:-?}|${B_EXIT:-?}"; do
+              IFS='|' read -r LABEL UPPER DRIVER FASTPATH ELAPSED EXIT_CODE <<< "$pair"
+              DIR="prof_out/${LABEL}"
+              echo "### Config ${UPPER} — \`${DRIVER}\` (fastpath=\`${FASTPATH}\`, exit=\`${EXIT_CODE}\`, elapsed=\`${ELAPSED}s\`)"
               echo ""
-            fi
-            if [ -s prof_out/perf_dso.txt ]; then
-              echo "### perf DSO breakdown"
-              echo '```'
-              head -n 25 prof_out/perf_dso.txt
-              echo '```'
-            fi
-            if [ -s prof_out/perf_top_symbols.txt ]; then
-              echo "### perf top symbols"
-              echo '```'
-              head -n 40 prof_out/perf_top_symbols.txt
-              echo '```'
-            fi
-            if [ -s prof_out/perfetto_trace_analysis.md ]; then
-              echo "### Perfetto trace analysis (\`prof_out/perfetto_trace.json\`)"
-              head -n 80 prof_out/perfetto_trace_analysis.md
-            fi
-            if [ -s prof_out/top_gaps.txt ]; then
-              echo "### Top timestamp gaps & key events"
-              echo '```'
-              head -n 60 prof_out/top_gaps.txt
-              echo '```'
-            fi
-            if [ -s prof_out/shader_compile_bench.txt ]; then
-              echo "### Standalone LVP Phase 1 (NIR) + Phase 2 (LLVM JIT) attribution (all dumped shaders)"
-              echo '```'
-              cat prof_out/shader_compile_bench.txt
-              echo '```'
-            fi
-            if [ -s prof_out/time_v.txt ]; then
-              echo "### /usr/bin/time -v"
-              echo '```'
-              cat prof_out/time_v.txt
-              echo '```'
-            fi
+              if [ -s "$DIR/frame_attribution.md" ]; then
+                cat "$DIR/frame_attribution.md"
+                echo ""
+              fi
+              if [ -s "$DIR/perf_dso.txt" ]; then
+                echo "#### perf DSO breakdown (${UPPER})"
+                echo '```'
+                head -n 25 "$DIR/perf_dso.txt"
+                echo '```'
+              fi
+              if [ -s "$DIR/perf_top_symbols.txt" ]; then
+                echo "#### perf top symbols (${UPPER})"
+                echo '```'
+                head -n 40 "$DIR/perf_top_symbols.txt"
+                echo '```'
+              fi
+              if [ -s "$DIR/perfetto_trace_analysis.md" ]; then
+                echo "#### Perfetto trace analysis (${UPPER}, \`$DIR/perfetto_trace.json\`)"
+                head -n 80 "$DIR/perfetto_trace_analysis.md"
+              fi
+              if [ -s "$DIR/top_gaps.txt" ]; then
+                echo "#### Top timestamp gaps & key events (${UPPER})"
+                echo '```'
+                head -n 60 "$DIR/top_gaps.txt"
+                echo '```'
+              fi
+              if [ -s "$DIR/shader_compile_bench.txt" ]; then
+                echo "#### Standalone LVP Phase 1 (NIR) + Phase 2 (LLVM JIT) attribution (${UPPER})"
+                echo '```'
+                cat "$DIR/shader_compile_bench.txt"
+                echo '```'
+              fi
+              if [ -s "$DIR/time_v.txt" ]; then
+                echo "#### /usr/bin/time -v (${UPPER})"
+                echo '```'
+                cat "$DIR/time_v.txt"
+                echo '```'
+              fi
+              echo ""
+            done
           } >> "$GITHUB_STEP_SUMMARY"
