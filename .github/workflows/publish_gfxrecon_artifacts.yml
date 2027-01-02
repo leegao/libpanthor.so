@@ -300,13 +300,15 @@ jobs:
                       continue
                   sample_id, driver_id = dm.group(1), dm.group(2)
                   report = child / f"gfxrecon_diff_report_{sample_id}_{driver_id}.md"
-                  diff_png = child / "gfxrecon_screenshots" / f"{sample_id}_{driver_id}_first_diff.png"
+                  shots_dir = child / f"gfxrecon_screenshots_{driver_id}"
+                  if not shots_dir.is_dir():
+                      shots_dir = child / "gfxrecon_screenshots"
+                  if not shots_dir.is_dir():
+                      shots_dir = child
+                  diff_png = shots_dir / f"{sample_id}_{driver_id}_first_diff.png"
                   matched = (not diff_png.exists()) and is_diff_report_100pct_match(report)
                   sample_driver_match.setdefault(sample_id, []).append(matched)
                   if matched:
-                      shots_dir = child / "gfxrecon_screenshots"
-                      if not shots_dir.is_dir():
-                          shots_dir = child
                       removed = prune_all_screenshots(shots_dir)
                       if removed:
                           print(
@@ -497,32 +499,71 @@ jobs:
 
           parts: list[str] = []
           if wf_slug == "going_under_lvp_profile":
-              # Match the 'Write job summary' step in going_under_lvp_profile.yml.
+              # Match the 'Write job summary' step in going_under_lvp_profile.yml
+              # (supports both the A/B same-runner layout prof_out/{a,b}/ and legacy flat prof_out/).
               prof_dirs = [d for d in sorted(art_dir.iterdir()) if d.is_dir()]
               if prof_dirs:
                   pdir = prof_dirs[0]
                   if (pdir / "prof_out").is_dir():
                       pdir = pdir / "prof_out"
-                  parts.append(f"## Going Under — Lavapipe Profile (Run `{run_id}`)")
-                  parts.append("")
-                  for title, fname, limit, fence in [
+
+                  cpu_model = ""
+                  env_info = pdir / "env_info.txt"
+                  if env_info.is_file():
+                      for line in env_info.read_text(encoding="utf-8", errors="replace").splitlines():
+                          if line.startswith("Model name:"):
+                              cpu_model = line.split(":", 1)[1].strip()
+                              break
+
+                  sections = [
+                      ("Frame attribution", "frame_attribution.md", None, False),
                       ("perf DSO breakdown", "perf_dso.txt", 25, True),
                       ("perf top symbols", "perf_top_symbols.txt", 40, True),
-                      ("Perfetto trace analysis (`prof_out/perfetto_trace.json`)", "perfetto_trace_analysis.md", 80, False),
+                      ("Perfetto trace analysis (`perfetto_trace.json`)", "perfetto_trace_analysis.md", 80, False),
                       ("Top timestamp gaps & key events", "top_gaps.txt", 60, True),
                       ("Standalone LVP Phase 1 (NIR) + Phase 2 (LLVM JIT) attribution (all dumped shaders)", "shader_compile_bench.txt", None, True),
                       ("/usr/bin/time -v", "time_v.txt", None, True),
-                  ]:
-                      body = read_lines(pdir / fname, limit)
-                      if body:
-                          parts.append(f"### {title}")
-                          if fence:
-                              parts.append("```")
-                              parts.append(body)
-                              parts.append("```")
-                          else:
-                              parts.append(body)
+                  ]
+
+                  variants = [v for v in ("a", "b") if (pdir / v).is_dir()]
+                  if variants:
+                      parts.append(f"## Lavapipe A/B Profile (Same Runner, Run `{run_id}`)")
+                      parts.append("")
+                      if cpu_model:
+                          parts.append(f"- **Runner CPU:** `{cpu_model}`")
                           parts.append("")
+                      for v in variants:
+                          vdir = pdir / v
+                          parts.append(f"### Config {v.upper()}")
+                          parts.append("")
+                          for title, fname, limit, fence in sections:
+                              body = read_lines(vdir / fname, limit)
+                              if body:
+                                  parts.append(f"#### {title} ({v.upper()})")
+                                  if fence:
+                                      parts.append("```")
+                                      parts.append(body)
+                                      parts.append("```")
+                                  else:
+                                      parts.append(body)
+                                  parts.append("")
+                  else:
+                      parts.append(f"## Going Under — Lavapipe Profile (Run `{run_id}`)")
+                      parts.append("")
+                      if cpu_model:
+                          parts.append(f"- **Runner CPU:** `{cpu_model}`")
+                          parts.append("")
+                      for title, fname, limit, fence in sections:
+                          body = read_lines(pdir / fname, limit)
+                          if body:
+                              parts.append(f"### {title}")
+                              if fence:
+                                  parts.append("```")
+                                  parts.append(body)
+                                  parts.append("```")
+                              else:
+                                  parts.append(body)
+                              parts.append("")
           elif wf_slug == "spirv_bloat_profiler":
               md_files = sorted(art_dir.rglob("summary.md"))
               if md_files:
@@ -871,7 +912,7 @@ jobs:
               "# Re-run diff report against the bundled LVP control screenshots",
               "python3 tools/debugging/gfxrecon_diff.py compare-frames \\",
               "  --control-dir <run>/artifacts/gfxrecon-<sample>-lvp-control/control_screenshots \\",
-              "  --test-dir <run>/artifacts/gfxrecon-<sample>-panvk-screenshots/gfxrecon_screenshots \\",
+              "  --test-dir <run>/artifacts/gfxrecon-<sample>-panvk-screenshots/gfxrecon_screenshots_panvk \\",
               "  --diff-out /tmp/first_diff.png",
               "",
               "# Extract first lockstep divergence from a replay log",
@@ -925,6 +966,13 @@ jobs:
                   if not report_rels:
                       continue
                   found_report = True
+                  cpu_model = ""
+                  env_rels = [f for f in art.get("files", []) if Path(f).name == "env_info.txt"]
+                  if env_rels:
+                      for line in (out_root / env_rels[0]).read_text(encoding="utf-8", errors="replace").splitlines():
+                          if line.startswith("Model name:"):
+                              cpu_model = line.split(":", 1)[1].strip()
+                              break
                   for rel in report_rels:
                       report_path = out_root / rel
                       report_text = report_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -933,6 +981,9 @@ jobs:
                       heading = f"### `{sample_id}` — `{driver_id}`" if dm else f"### `{art_name}`"
                       sec.append(heading)
                       sec.append("")
+                      if cpu_model:
+                          sec.append(f"- **Runner CPU:** `{cpu_model}`")
+                          sec.append("")
                       if report_text:
                           sec.append(demote_headings(report_text, delta=1))
                       else:
