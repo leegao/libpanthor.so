@@ -1858,7 +1858,10 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
             const uint64_t sh = (*ctx->hash_surfs)(tbl_as, it->second.table, &sok);
             if (!sok || sh != it->second.surfaces_hash) return false;
         }
-        it->second.lru_tick = ++ctx->rt->srt_table_cache_lru_;
+        ctx->rt->srt_table_lru_order_.splice(
+            ctx->rt->srt_table_lru_order_.begin(),
+            ctx->rt->srt_table_lru_order_,
+            it->second.lru_it);
         ctx->rt->prof_totals_.srdt_table_cache_hits++;
         *out_tbl = it->second.table;
         out_tbl->address = tbl_addr;
@@ -1888,21 +1891,67 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         tkey.res_word3 = res_words[3];
         tkey.tbl_bytes = static_cast<uint32_t>(tbl_bytes);
         tkey.payload_hash = ph;
-        if (ctx->rt->srt_table_cache_.size() >= kMaxSrtTableCacheEntries &&
-            ctx->rt->srt_table_cache_.find(tkey) == ctx->rt->srt_table_cache_.end()) {
-            auto victim = ctx->rt->srt_table_cache_.begin();
-            for (auto it = ctx->rt->srt_table_cache_.begin(); it != ctx->rt->srt_table_cache_.end(); ++it) {
-                if (it->second.lru_tick < victim->second.lru_tick) victim = it;
+        auto *rt = ctx->rt;
+        const size_t entry_bytes = VulkanRuntime::estimate_srt_table_entry_bytes(tbl);
+        auto existing = rt->srt_table_cache_.find(tkey);
+        if (existing != rt->srt_table_cache_.end()) {
+            if (rt->srt_table_cache_bytes_ >= existing->second.approx_bytes) {
+                rt->srt_table_cache_bytes_ -= existing->second.approx_bytes;
+            } else {
+                rt->srt_table_cache_bytes_ = 0;
             }
-            if (victim != ctx->rt->srt_table_cache_.end()) {
-                ctx->rt->srt_table_cache_.erase(victim);
+            existing->second.payload_hash = ph;
+            existing->second.surfaces_hash = sh;
+            existing->second.approx_bytes = entry_bytes;
+            existing->second.table = tbl;
+            rt->srt_table_cache_bytes_ += entry_bytes;
+            rt->srt_table_lru_order_.splice(rt->srt_table_lru_order_.begin(),
+                                            rt->srt_table_lru_order_,
+                                            existing->second.lru_it);
+        } else {
+            rt->srt_table_lru_order_.push_front(tkey);
+            auto &ent = rt->srt_table_cache_[tkey];
+            ent.payload_hash = ph;
+            ent.surfaces_hash = sh;
+            ent.approx_bytes = entry_bytes;
+            ent.lru_it = rt->srt_table_lru_order_.begin();
+            ent.table = tbl;
+            rt->srt_table_cache_bytes_ += entry_bytes;
+        }
+        if (rt->srt_table_cache_bytes_ > rt->prof_totals_.srdt_table_cache_peak_bytes) {
+            rt->prof_totals_.srdt_table_cache_peak_bytes = rt->srt_table_cache_bytes_;
+        }
+        if (rt->srt_table_cache_.size() > rt->prof_totals_.srdt_table_cache_peak_entries) {
+            rt->prof_totals_.srdt_table_cache_peak_entries = rt->srt_table_cache_.size();
+        }
+        const size_t max_bytes = rt->env_.srt_table_cache_max_bytes;
+        while ((rt->srt_table_cache_bytes_ > max_bytes ||
+                rt->srt_table_cache_.size() > kSrtTableCacheHardEntryCap) &&
+               rt->srt_table_lru_order_.size() > 1u) {
+            const SrtTableCacheKey victim_key = rt->srt_table_lru_order_.back();
+            rt->srt_table_lru_order_.pop_back();
+            auto vit = rt->srt_table_cache_.find(victim_key);
+            if (vit != rt->srt_table_cache_.end()) {
+                if (rt->srt_table_cache_bytes_ >= vit->second.approx_bytes) {
+                    rt->srt_table_cache_bytes_ -= vit->second.approx_bytes;
+                } else {
+                    rt->srt_table_cache_bytes_ = 0;
+                }
+                rt->srt_table_cache_.erase(vit);
+                rt->prof_totals_.srdt_table_evicts++;
+                if (!rt->srt_table_thrash_warned_ &&
+                    rt->prof_totals_.srdt_table_evicts >= kSrtTableThrashWarnThreshold) {
+                    rt->srt_table_thrash_warned_ = true;
+                    std::fprintf(stderr,
+                                 "[vulkend] WARNING: srt_table_cache_ evicted %llu entries "
+                                 "(budget=%zu MiB, entries=%zu); raise VULKEND_SRT_TABLE_CACHE_MAX_MB "
+                                 "to avoid descriptor re-decode thrashing\n",
+                                 static_cast<unsigned long long>(rt->prof_totals_.srdt_table_evicts),
+                                 max_bytes / (1024u * 1024u),
+                                 rt->srt_table_cache_.size());
+                }
             }
         }
-        auto &ent = ctx->rt->srt_table_cache_[tkey];
-        ent.payload_hash = ph;
-        ent.surfaces_hash = sh;
-        ent.lru_tick = ++ctx->rt->srt_table_cache_lru_;
-        ent.table = tbl;
     };
 
     std::vector<vulkend::gpu::SrtTable> decoded;

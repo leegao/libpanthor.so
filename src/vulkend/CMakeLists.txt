@@ -26,6 +26,7 @@ add_library(vulkend STATIC
     src/runtime/vulkend_write_watch.cpp
     src/runtime/vulkend_demand_d2h.cpp
     src/runtime/vulkend_gpu_pt.cpp
+    src/runtime/vulkend_flat_slab_pool.cpp
     src/runtime/vulkend_host_present.cpp
 )
 
@@ -34,6 +35,7 @@ set_target_properties(vulkend PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED O
 target_include_directories(vulkend
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_SOURCE_DIR}/include"
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/generated"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/valhall_csf_gpu"
@@ -118,6 +120,7 @@ foreach(t IN ITEMS
     test_vulkend_v203
     test_vulkend_v204
     test_vulkend_v213
+    test_vulkend_relaxed_slab_reclaim
 )
     add_executable(${t} "tests/${t}.cpp")
     set_target_properties(${t} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

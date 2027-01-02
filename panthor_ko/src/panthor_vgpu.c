@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include "panthor_vgpu.h"
+#include "panthor_flat_mmu.h"
 #include "mali_emu_log.h"
 #include "lifted_csffw.h"
 #include "valhall_exec.h"
@@ -15,6 +16,11 @@
 extern void nterp_csf_bridge_invalidate_tlb(void) __attribute__((weak));
 extern void nterp_csf_bridge_notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
 					   size_t size_bytes, uint32_t perm_flags) __attribute__((weak));
+extern int nterp_csf_bridge_flat_bo_alloc(size_t size_bytes, uint64_t *out_bo_id,
+					  void **out_host_ptr, int *out_memfd,
+					  size_t *out_memfd_offset,
+					  uint64_t *out_vk_bda) __attribute__((weak));
+extern int nterp_csf_bridge_flat_bo_retire(uint64_t bo_id) __attribute__((weak));
 extern void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va,
 					     size_t size_bytes) __attribute__((weak));
 extern uint64_t nterp_csf_bridge_trace_now_us(void) __attribute__((weak));
@@ -104,6 +110,8 @@ struct vgpu_as_state {
 	uint64_t faultaddress;
 	uint64_t synced_transtab;
 	bool synced_mapped;
+	bool region_locked;
+	uint64_t locked_lockaddr;
 	uint64_t tlb_gen;
 };
 
@@ -793,6 +801,53 @@ static void vgpu_release_firmware(void *ctx, const uint8_t *data)
 	free((void *)data);
 }
 
+/* Sprint 2 S2.2: Track BOs allocated from vulkend's unified FlatSlabPool
+ * so vgpu_mem_bo_free() retires them via FIFO timeline-epoch deferred reclamation. */
+struct vgpu_flat_bo_rec {
+	void *host_va;
+	uint64_t bo_id;
+	uint64_t gpa;
+	size_t size;
+	struct vgpu_flat_bo_rec *next;
+};
+static pthread_mutex_t g_vgpu_flat_bo_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct vgpu_flat_bo_rec *g_vgpu_flat_bo_head = NULL;
+
+static void vgpu_flat_bo_track(void *host_va, uint64_t bo_id, uint64_t gpa, size_t size)
+{
+	struct vgpu_flat_bo_rec *r = (struct vgpu_flat_bo_rec *)malloc(sizeof(*r));
+	if (!r) return;
+	r->host_va = host_va;
+	r->bo_id = bo_id;
+	r->gpa = gpa;
+	r->size = size;
+	pthread_mutex_lock(&g_vgpu_flat_bo_mu);
+	r->next = g_vgpu_flat_bo_head;
+	g_vgpu_flat_bo_head = r;
+	pthread_mutex_unlock(&g_vgpu_flat_bo_mu);
+}
+
+static bool vgpu_flat_bo_untrack(void *host_va, uint64_t *out_bo_id, uint64_t *out_gpa, size_t *out_sz)
+{
+	pthread_mutex_lock(&g_vgpu_flat_bo_mu);
+	struct vgpu_flat_bo_rec **pp = &g_vgpu_flat_bo_head;
+	while (*pp) {
+		if ((*pp)->host_va == host_va) {
+			struct vgpu_flat_bo_rec *hit = *pp;
+			*pp = hit->next;
+			pthread_mutex_unlock(&g_vgpu_flat_bo_mu);
+			if (out_bo_id) *out_bo_id = hit->bo_id;
+			if (out_gpa) *out_gpa = hit->gpa;
+			if (out_sz) *out_sz = hit->size;
+			free(hit);
+			return true;
+		}
+		pp = &(*pp)->next;
+	}
+	pthread_mutex_unlock(&g_vgpu_flat_bo_mu);
+	return false;
+}
+
 /* Domain 2 implementations */
 static int vgpu_mem_bo_alloc(void *ctx, size_t size, uint32_t flags,
 			     int *out_memfd, void **out_host_va,
@@ -811,6 +866,30 @@ static int vgpu_mem_bo_alloc(void *ctx, size_t size, uint32_t flags,
 		*out_host_va = slab_va;
 		*out_gpa = slab_gpa;
 		return 0;
+	}
+
+	/* Sprint 2 S2.2: In Relaxed MMU mode, allocate overflow BOs from vulkend's
+	 * unified 64 MiB memfd + Vulkan FlatSlabPool so guest mmap() and host
+	 * VkBuffer share identical physical pages with zero H2D staging copies. */
+	if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED &&
+	    nterp_csf_bridge_flat_bo_alloc) {
+		uint64_t fbo_id = 0ULL;
+		void *fva = NULL;
+		int fmemfd = -1;
+		size_t foff = 0;
+		uint64_t fbda = 0ULL;
+		if (nterp_csf_bridge_flat_bo_alloc(aligned, &fbo_id, &fva, &fmemfd, &foff, &fbda) == 0 && fva) {
+			uint64_t fgpa = ukshim_phys_register_external(fva, aligned);
+			if (fgpa) {
+				vgpu_flat_bo_track(fva, fbo_id, fgpa, aligned);
+				*out_memfd = -1;
+				*out_host_va = fva;
+				*out_gpa = fgpa;
+				return 0;
+			}
+			if (nterp_csf_bridge_flat_bo_retire)
+				(void)nterp_csf_bridge_flat_bo_retire(fbo_id);
+		}
 	}
 
 	int fd = memfd_create("panthor_bo", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -847,8 +926,18 @@ static void vgpu_mem_bo_free(void *ctx, int memfd, void *host_va, size_t size)
 	(void)ctx;
 	size_t aligned = (size + UKSHIM_PAGE_SIZE - 1) & UKSHIM_PAGE_MASK;
 	if (memfd < 0) {
-		if (host_va)
+		if (host_va) {
+			uint64_t fbo_id = 0ULL, fgpa = 0ULL;
+			size_t fsz = 0;
+			if (vgpu_flat_bo_untrack(host_va, &fbo_id, &fgpa, &fsz)) {
+				if (fgpa)
+					ukshim_phys_unregister_external(fgpa, fsz);
+				if (nterp_csf_bridge_flat_bo_retire)
+					(void)nterp_csf_bridge_flat_bo_retire(fbo_id);
+				return;
+			}
 			ukshim_phys_free_pages(host_va, aligned >> UKSHIM_PAGE_SHIFT);
+		}
 		return;
 	}
 	if (host_va) {
@@ -937,10 +1026,23 @@ static void vgpu_lpae_replay_walk_level(struct vgpu_lpae_replay_run *run,
 	}
 }
 
+static void vgpu_flat_replay_cb(uint32_t as_nr, uint64_t va_start,
+				void *host_ptr, size_t size_bytes,
+				uint32_t perm_flags, void *user_data)
+{
+	(void)user_data;
+	if (nterp_csf_bridge_notify_va_map && host_ptr && size_bytes > 0U)
+		nterp_csf_bridge_notify_va_map(as_nr, va_start, host_ptr, size_bytes, perm_flags);
+}
+
 static void vgpu_replay_lpae_to_gpu_pt(uint32_t as_nr, uint64_t pgd_gpa)
 {
 	if (!nterp_csf_bridge_notify_va_map || pgd_gpa == 0ULL)
 		return;
+	if (panthor_is_flat_ttbr(pgd_gpa)) {
+		panthor_flat_ttbr_replay(pgd_gpa, as_nr, vgpu_flat_replay_cb, NULL);
+		return;
+	}
 	struct vgpu_lpae_replay_run run;
 	memset(&run, 0, sizeof(run));
 	run.as_nr = as_nr;
@@ -1184,6 +1286,128 @@ static void vgpu_mcu_handle_glb_doorbell_unlocked(struct panthor_vgpu *vgpu)
 	raise_irq_unlocked(vgpu, PANTHOR_IRQ_JOB, (1U << 31));
 }
 
+enum vgpu_as_tlb_action {
+	VGPU_TLB_NO_FLUSH = 0,
+	VGPU_TLB_FLUSH_AS = 1,
+};
+
+/*
+ * Explicit Mali Valhall/CSF MMU AS_COMMAND state machine.
+ *
+ * Every legal AS_COMMAND value (0..5) is handled explicitly rather than via
+ * negated magic-number checks, and unknown/reserved commands or LOCK/UNLOCK
+ * protocol violations fail loudly (stderr + stats counter; abort() when
+ * PANTHOR_STRICT_AS_CONTRACT=1).
+ *
+ * Hardware contract reference:
+ *   - panfrost_regs.h:295 / panthor_mmu.c:1806-1835:
+ *     Drivers update live page tables using:
+ *       AS_LOCKADDR -> AS_COMMAND_LOCK -> modify PTEs -> AS_COMMAND_UNLOCK
+ *     AS_COMMAND_UNLOCK atomically unlocks the region AND issues a flush-region
+ *     command to all MMUs; skipping TLB invalidation on UNLOCK leaves stale PTEs!
+ */
+static bool vgpu_handle_as_command_locked(struct panthor_vgpu *vgpu,
+					  uint32_t as,
+					  uint32_t raw_cmd,
+					  bool *need_unmap_all,
+					  bool *need_replay,
+					  uint64_t *replay_pgd)
+{
+	enum vgpu_as_tlb_action tlb_action = VGPU_TLB_FLUSH_AS;
+	bool notify_abi = false;
+	const char *strict_env = getenv("PANTHOR_STRICT_AS_CONTRACT");
+	const bool strict_contract = (strict_env && strict_env[0] == '1');
+
+	vgpu->as[as].status = 0; /* Synchronous completion */
+
+	switch ((enum panthor_mmu_as_op)raw_cmd) {
+	case PANTHOR_MMU_AS_NOP:
+		tlb_action = VGPU_TLB_NO_FLUSH;
+		notify_abi = false;
+		break;
+
+	case PANTHOR_MMU_AS_LOCK:
+		if (vgpu->as[as].region_locked) {
+			vgpu->stats.as_cmd_contract_warnings++;
+			fprintf(stderr,
+				"[panthor_vgpu] WARNING: AS %u received nested AS_COMMAND_LOCK "
+				"(prev lockaddr=0x%llx, new lockaddr=0x%llx)\n",
+				as,
+				(unsigned long long)vgpu->as[as].locked_lockaddr,
+				(unsigned long long)vgpu->as[as].lockaddr);
+			if (strict_contract)
+				abort();
+		}
+		vgpu->as[as].region_locked = true;
+		vgpu->as[as].locked_lockaddr = vgpu->as[as].lockaddr;
+		tlb_action = VGPU_TLB_NO_FLUSH;
+		notify_abi = true;
+		break;
+
+	case PANTHOR_MMU_AS_UNLOCK:
+		if (!vgpu->as[as].region_locked) {
+			vgpu->stats.as_cmd_contract_warnings++;
+			fprintf(stderr,
+				"[panthor_vgpu] WARNING: AS %u received AS_COMMAND_UNLOCK without "
+				"prior AS_COMMAND_LOCK (lockaddr=0x%llx)\n",
+				as, (unsigned long long)vgpu->as[as].lockaddr);
+			if (strict_contract)
+				abort();
+		}
+		vgpu->as[as].region_locked = false;
+		vgpu->as[as].locked_lockaddr = 0ULL;
+		/* Mali hardware contract: UNLOCK atomically issues a region flush. */
+		tlb_action = VGPU_TLB_FLUSH_AS;
+		notify_abi = true;
+		break;
+
+	case PANTHOR_MMU_AS_UPDATE: {
+		vgpu->as[as].region_locked = false;
+		vgpu->as[as].locked_lockaddr = 0ULL;
+		tlb_action = VGPU_TLB_FLUSH_AS;
+		notify_abi = true;
+		if (as > 0U) {
+			const uint64_t pgd = vgpu->as[as].transtab & 0x0000FFFFFFFFF000ULL;
+			const bool now_mapped =
+				((vgpu->as[as].transcfg & 0xFULL) != 1ULL) && (pgd != 0ULL);
+			if (now_mapped != vgpu->as[as].synced_mapped ||
+			    (now_mapped && pgd != vgpu->as[as].synced_transtab)) {
+				*need_unmap_all = vgpu->as[as].synced_mapped;
+				*need_replay = now_mapped;
+				*replay_pgd = pgd;
+				vgpu->as[as].synced_mapped = now_mapped;
+				vgpu->as[as].synced_transtab = now_mapped ? pgd : 0ULL;
+			}
+		}
+		break;
+	}
+
+	case PANTHOR_MMU_AS_FLUSH_PT:
+	case PANTHOR_MMU_AS_FLUSH_MEM:
+		tlb_action = VGPU_TLB_FLUSH_AS;
+		notify_abi = true;
+		break;
+
+	default:
+		vgpu->stats.as_cmd_invalid++;
+		fprintf(stderr,
+			"[panthor_vgpu] ERROR: AS %u received invalid/unknown AS_COMMAND=0x%x "
+			"(expected 0..5); defensively invalidating TLB\n",
+			as, raw_cmd);
+		/* Fail-safe: defensively invalidate TLB; fail-loud in strict mode. */
+		tlb_action = VGPU_TLB_FLUSH_AS;
+		notify_abi = false;
+		if (strict_contract)
+			abort();
+		break;
+	}
+
+	if (tlb_action == VGPU_TLB_FLUSH_AS)
+		__atomic_fetch_add(&vgpu->as[as].tlb_gen, 1ULL, __ATOMIC_RELEASE);
+
+	return notify_abi;
+}
+
 static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 {
 	struct panthor_vgpu *vgpu = (struct panthor_vgpu *)ctx;
@@ -1225,28 +1449,12 @@ static void vgpu_mmio_write32(void *ctx, uint32_t reg, uint32_t val)
 				__atomic_fetch_add(&vgpu->as[as].tlb_gen, 1ULL, __ATOMIC_RELEASE);
 				break;
 			case 0x18: /* AS_COMMAND */ {
-				vgpu->as[as].status = 0; /* Synchronous completion */
-				/* AS_COMMAND_NOP (0) and AS_COMMAND_LOCK (2) do not invalidate TLBs;
-				 * AS_COMMAND_UNLOCK (3) issues a flush-region command to all MMUs! */
-				if (val != 0U && val != 2U)
-					__atomic_fetch_add(&vgpu->as[as].tlb_gen, 1ULL, __ATOMIC_RELEASE);
 				bool need_unmap_all = false;
 				bool need_replay = false;
 				uint64_t replay_pgd = 0ULL;
-				if (val == PANTHOR_MMU_AS_UPDATE && as > 0U) {
-					const uint64_t pgd = vgpu->as[as].transtab & 0x0000FFFFFFFFF000ULL;
-					const bool now_mapped =
-						((vgpu->as[as].transcfg & 0xFULL) != 1ULL) && (pgd != 0ULL);
-					if (now_mapped != vgpu->as[as].synced_mapped ||
-					    (now_mapped && pgd != vgpu->as[as].synced_transtab)) {
-						need_unmap_all = vgpu->as[as].synced_mapped;
-						need_replay = now_mapped;
-						replay_pgd = pgd;
-						vgpu->as[as].synced_mapped = now_mapped;
-						vgpu->as[as].synced_transtab = now_mapped ? pgd : 0ULL;
-					}
-				}
-				if (vgpu->abi.mmu_as_notify && val >= 1 && val <= 5) {
+				const bool notify_abi = vgpu_handle_as_command_locked(
+					vgpu, as, val, &need_unmap_all, &need_replay, &replay_pgd);
+				if (notify_abi && vgpu->abi.mmu_as_notify) {
 					vgpu->abi.mmu_as_notify(vgpu, as,
 								(enum panthor_mmu_as_op)val,
 								vgpu->as[as].transtab,
@@ -1705,6 +1913,21 @@ bool panthor_vgpu_translate_as(const struct panthor_vgpu *vgpu, uint32_t as_nr,
 	/* Reject unmapped address space (AS_TRANSCFG_ADRMODE_UNMAPPED == 1, Audit S-16). */
 	if ((vgpu->as[as_nr].transcfg & 0xFULL) == 1ULL)
 		return false;
+
+	/* Relaxed ("API-Directed") MMU fast path: bypass 4-level LPAE & SW TLB! */
+	if (panthor_is_flat_ttbr(vgpu->as[as_nr].transtab)) {
+		const bool ok = panthor_flat_ttbr_translate(vgpu->as[as_nr].transtab, gpu_va, out);
+		if (ok) {
+			struct panthor_sw_tlb_state *tls = panthor_sw_tlb_get_tls();
+			if (__builtin_expect(tls != NULL, 1))
+				panthor_sw_tlb_record_hit(tls, vgpu);
+			else
+				__atomic_fetch_add(&((struct panthor_vgpu *)vgpu)->stats.tlb_hits, 1ULL, __ATOMIC_RELAXED);
+		} else {
+			__atomic_fetch_add(&((struct panthor_vgpu *)vgpu)->stats.tlb_misses, 1ULL, __ATOMIC_RELAXED);
+		}
+		return ok;
+	}
 
 	const uint64_t gen = __atomic_load_n(&vgpu->as[as_nr].tlb_gen, __ATOMIC_ACQUIRE);
 	const uint64_t vid = vgpu->vgpu_id;

@@ -1354,6 +1354,26 @@ struct LazyVulkendRouter {
         mctx.st = prev_st;
     }
 
+    int flat_bo_alloc(size_t size_bytes, uint64_t *out_bo_id, void **out_host_ptr,
+                      int *out_memfd, size_t *out_memfd_offset, uint64_t *out_vk_bda) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev) return -1;
+        vulkend_flat_bo_info_t info{};
+        if (vulkend_flat_bo_alloc(dev, size_bytes, &info) != 0) return -1;
+        if (out_bo_id) *out_bo_id = info.bo_id;
+        if (out_host_ptr) *out_host_ptr = info.host_ptr;
+        if (out_memfd) *out_memfd = info.memfd;
+        if (out_memfd_offset) *out_memfd_offset = info.memfd_offset;
+        if (out_vk_bda) *out_vk_bda = info.vk_bda;
+        return 0;
+    }
+
+    int flat_bo_retire(uint64_t bo_id) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev || bo_id == 0ULL) return -1;
+        return vulkend_flat_bo_retire(dev, bo_id);
+    }
+
     void notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
                        size_t size_bytes, uint32_t perm_flags) {
         std::lock_guard<std::mutex> lk(mu);
@@ -2486,6 +2506,18 @@ void nterp_csf_bridge_notify_va_map(uint32_t as_nr, uint64_t guest_va, void *hos
 __attribute__((visibility("default")))
 void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes) {
     g_vulkend_router.notify_va_unmap(as_nr, guest_va, size_bytes);
+}
+
+extern "C" __attribute__((visibility("default")))
+int nterp_csf_bridge_flat_bo_alloc(size_t size_bytes, uint64_t *out_bo_id, void **out_host_ptr,
+                                   int *out_memfd, size_t *out_memfd_offset, uint64_t *out_vk_bda) {
+    return g_vulkend_router.flat_bo_alloc(size_bytes, out_bo_id, out_host_ptr,
+                                          out_memfd, out_memfd_offset, out_vk_bda);
+}
+
+extern "C" __attribute__((visibility("default")))
+int nterp_csf_bridge_flat_bo_retire(uint64_t bo_id) {
+    return g_vulkend_router.flat_bo_retire(bo_id);
 }
 
 __attribute__((visibility("default")))

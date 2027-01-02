@@ -21,7 +21,10 @@
 #define AS_TRANSTAB_HI(as)   (MMU_AS_BASE + ((as) << 6) + 0x04U)
 #define AS_COMMAND(as)       (MMU_AS_BASE + ((as) << 6) + 0x18U)
 #define AS_TRANSCFG_LO(as)   (MMU_AS_BASE + ((as) << 6) + 0x30U)
+#define AS_COMMAND_NOP       0U
 #define AS_COMMAND_UPDATE    1U
+#define AS_COMMAND_LOCK      2U
+#define AS_COMMAND_UNLOCK    3U
 #define AS_COMMAND_FLUSH_PT  4U
 
 static void dummy_tlb_flush_all(void *cookie) { (void)cookie; }
@@ -292,6 +295,90 @@ static int test_lpae_sw_tlb_v226_huge_and_working_set(void)
 	return 0;
 }
 
+/*
+ * Test 5 (v227): Explicit Mali AS_COMMAND LOCK -> mutate PTE -> UNLOCK contract
+ * and fail-loud diagnostics on unmatched UNLOCK or unknown AS_COMMAND values.
+ */
+static int test_as_command_lock_unlock_contract(void)
+{
+	ukshim_phys_arena_reset();
+	struct panthor_vgpu *vgpu = panthor_vgpu_create(PANTHOR_PROFILE_HUSKY_G715, NULL, NULL);
+	CHECK(vgpu != NULL);
+	const struct panthor_host_abi *abi = panthor_vgpu_get_abi(vgpu);
+	panthor_host_abi_set(abi);
+
+	struct device dev = { .name = "panthor-as-contract-v227", .numa_node = NUMA_NO_NODE };
+	struct io_pgtable_cfg cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.pgsize_bitmap = SZ_4K | SZ_2M;
+	cfg.ias = 48;
+	cfg.oas = 40;
+	cfg.coherent_walk = true;
+	cfg.tlb = &g_tlb_ops;
+	cfg.iommu_dev = &dev;
+	struct io_pgtable_ops *ops = alloc_io_pgtable_ops(ARM_64_LPAE_S1, &cfg, NULL);
+	CHECK(ops != NULL);
+
+	uint64_t pgd_gpa = cfg.arm_lpae_s1_cfg.ttbr;
+	abi->hw_mmio_write32(abi->backend_ctx, AS_TRANSTAB_LO(1), (uint32_t)(pgd_gpa & 0xFFFFFFFFU));
+	abi->hw_mmio_write32(abi->backend_ctx, AS_TRANSTAB_HI(1), (uint32_t)(pgd_gpa >> 32));
+	abi->hw_mmio_write32(abi->backend_ctx, AS_COMMAND(1), AS_COMMAND_UPDATE);
+
+	uint64_t gpa_a = 0, gpa_b = 0;
+	uint8_t *va_a = (uint8_t *)ukshim_phys_alloc_pages(1, &gpa_a);
+	uint8_t *va_b = (uint8_t *)ukshim_phys_alloc_pages(1, &gpa_b);
+	CHECK(va_a && va_b);
+	va_a[0] = 0xAA;
+	va_b[0] = 0xBB;
+
+	const uint64_t iova = 0x10000000ULL;
+	size_t mapped = 0;
+	CHECK(ops->map_pages(ops, iova, gpa_a, SZ_4K, 1,
+			     IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped) == 0);
+
+	struct panthor_lpae_walk_result w;
+	CHECK(panthor_vgpu_translate_as(vgpu, 1, iova, &w));
+	CHECK(w.gpa == gpa_a && *(uint8_t *)w.host_va == 0xAA);
+
+	/* 1. LOCK does NOT flush TLB; mutate PTE to gpa_b while locked. */
+	abi->hw_mmio_write32(abi->backend_ctx, AS_COMMAND(1), AS_COMMAND_LOCK);
+	CHECK(ops->unmap_pages(ops, iova, SZ_4K, 1, NULL) == SZ_4K);
+	CHECK(ops->map_pages(ops, iova, gpa_b, SZ_4K, 1,
+			     IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped) == 0);
+	/* While locked and before UNLOCK, cached TLB entry still sees gpa_a. */
+	CHECK(panthor_vgpu_translate_as(vgpu, 1, iova, &w));
+	CHECK(w.gpa == gpa_a);
+
+	/* 2. UNLOCK MUST flush TLB immediately so gpa_b is visible! */
+	abi->hw_mmio_write32(abi->backend_ctx, AS_COMMAND(1), AS_COMMAND_UNLOCK);
+	CHECK(panthor_vgpu_translate_as(vgpu, 1, iova, &w));
+	CHECK(w.gpa == gpa_b && *(uint8_t *)w.host_va == 0xBB);
+
+	struct panthor_vgpu_stats st;
+	panthor_vgpu_get_stats(vgpu, &st);
+	CHECK(st.as_cmd_contract_warnings == 0ULL);
+	CHECK(st.as_cmd_invalid == 0ULL);
+
+	/* 3. Unmatched UNLOCK increments contract warning counter. */
+	abi->hw_mmio_write32(abi->backend_ctx, AS_COMMAND(1), AS_COMMAND_UNLOCK);
+	panthor_vgpu_get_stats(vgpu, &st);
+	CHECK(st.as_cmd_contract_warnings == 1ULL);
+
+	/* 4. Unknown/invalid AS_COMMAND increments as_cmd_invalid and defensively flushes. */
+	CHECK(ops->unmap_pages(ops, iova, SZ_4K, 1, NULL) == SZ_4K);
+	abi->hw_mmio_write32(abi->backend_ctx, AS_COMMAND(1), 0x7U);
+	CHECK(!panthor_vgpu_translate_as(vgpu, 1, iova, &w));
+	panthor_vgpu_get_stats(vgpu, &st);
+	CHECK(st.as_cmd_invalid == 1ULL);
+
+	free_io_pgtable_ops(ops);
+	ukshim_phys_free_pages(va_a, 1);
+	ukshim_phys_free_pages(va_b, 1);
+	panthor_vgpu_destroy(vgpu);
+	printf("[test_lpae_tlb_and_arena] v227 AS_COMMAND LOCK/UNLOCK contract PASS\n");
+	return 0;
+}
+
 int main(void)
 {
 	if (test_virgin_and_recycled_arena_zeroing() != 0)
@@ -301,6 +388,8 @@ int main(void)
 	if (test_lpae_sw_tlb() != 0)
 		return 1;
 	if (test_lpae_sw_tlb_v226_huge_and_working_set() != 0)
+		return 1;
+	if (test_as_command_lock_unlock_contract() != 0)
 		return 1;
 	printf("[test_lpae_tlb_and_arena] PASS\n");
 	return 0;

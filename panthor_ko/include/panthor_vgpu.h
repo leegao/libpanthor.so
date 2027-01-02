@@ -53,6 +53,8 @@ struct panthor_vgpu_stats {
 	uint64_t tlb_hits;
 	uint64_t tlb_misses;
 	uint64_t lpae_walks;
+	uint64_t as_cmd_invalid;
+	uint64_t as_cmd_contract_warnings;
 };
 
 struct panthor_vgpu *panthor_vgpu_create(enum panthor_hw_profile profile,

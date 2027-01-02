@@ -1,6 +1,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include "vulkend_runtime_internal.h"
+#include "panthor_mmu_mode.h"
 
 #include <algorithm>
 #include <csignal>
@@ -2143,6 +2144,10 @@ void VulkanRuntime::init_env_config() {
     if (mb < 16) mb = 16;
     if (mb > 4096) mb = 4096;
     env_.resident_budget_bytes = static_cast<size_t>(mb) * 1024u * 1024u;
+    int srt_mb = env_int("VULKEND_SRT_TABLE_CACHE_MAX_MB", 16);
+    if (srt_mb < 1) srt_mb = 1;
+    if (srt_mb > 512) srt_mb = 512;
+    env_.srt_table_cache_max_bytes = static_cast<size_t>(srt_mb) * 1024u * 1024u;
     int inflight = env_int("VULKEND_MAX_INFLIGHT", static_cast<int>(kMaxInFlightFrames));
     if (inflight < 1) inflight = 1;
     if (inflight > static_cast<int>(kMaxInFlightFrames)) inflight = static_cast<int>(kMaxInFlightFrames);
@@ -2565,6 +2570,9 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"tightened_att_barriers\":" << prof_totals_.tightened_att_barriers
         << ",\"push_desc_skips\":" << prof_totals_.push_desc_skips
         << ",\"srdt_table_cache_hits\":" << prof_totals_.srdt_table_cache_hits
+        << ",\"srdt_table_evicts\":" << prof_totals_.srdt_table_evicts
+        << ",\"srdt_table_cache_peak_bytes\":" << prof_totals_.srdt_table_cache_peak_bytes
+        << ",\"srdt_table_cache_peak_entries\":" << prof_totals_.srdt_table_cache_peak_entries
         << ",\"ww_arm_reuse_hits\":" << prof_totals_.ww_arm_reuse_hits
         << ",\"srdt_batch_hits\":" << prof_totals_.srdt_batch_hits
         << ",\"async_xfer_submits\":" << prof_totals_.async_xfer_submits
@@ -2625,10 +2633,11 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "gpl_links=%llu gpl_lib_hits=%llu gpl_lib_misses=%llu so_binds=%llu "
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu srdt_bg_hits=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
+                     "relaxed_maps=%llu relaxed_def_unmaps=%llu relaxed_reclaim=%llu relaxed_disc_rt=%llu relaxed_bp_waits=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
                      "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu "
                      "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu "
-                     "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu "
+                     "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu srdt_tbl_evicts=%llu ww_reuse=%llu srdt_batch_hits=%llu "
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
                      "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu desc_parse_net=%.2fms exec_gfx=%.2fms mmu_tlb_hits=%llu mmu_tlb_misses=%llu mmu_lpae_walks=%llu tex_comp_flush_skips=%llu vb_comp_flush_skips=%llu tex_slice_uma_skips=%llu",
@@ -2729,6 +2738,11 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.gpu_pt_l2_allocs),
                      static_cast<unsigned long long>(prof_totals_.gpu_pt_ssbo_hits),
                      static_cast<unsigned long long>(prof_totals_.gpu_pt_unmap_waits),
+                     static_cast<unsigned long long>(prof_totals_.relaxed_va_maps),
+                     static_cast<unsigned long long>(prof_totals_.relaxed_deferred_unmaps),
+                     static_cast<unsigned long long>(prof_totals_.relaxed_reclaimed),
+                     static_cast<unsigned long long>(prof_totals_.relaxed_discard_on_unmap),
+                     static_cast<unsigned long long>(prof_totals_.relaxed_backpressure_waits),
                      static_cast<unsigned long long>(prof_totals_.rt_preload_uma_g2g),
                      static_cast<unsigned long long>(prof_totals_.uma_cpu_sync_waits),
                      static_cast<unsigned long long>(prof_totals_.gpu_desc_walk_dispatches),
@@ -2754,6 +2768,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.tightened_att_barriers),
                      static_cast<unsigned long long>(prof_totals_.push_desc_skips),
                      static_cast<unsigned long long>(prof_totals_.srdt_table_cache_hits),
+                     static_cast<unsigned long long>(prof_totals_.srdt_table_evicts),
                      static_cast<unsigned long long>(prof_totals_.ww_arm_reuse_hits),
                      static_cast<unsigned long long>(prof_totals_.srdt_batch_hits),
                      static_cast<unsigned long long>(prof_timeline_spin_hits_.load(std::memory_order_relaxed)),
@@ -3242,6 +3257,8 @@ void VulkanRuntime::destroy() {
     destroy_host_buffer_cache_locked();
     destroy_compact_tex_samp_cache_locked();
     destroy_gpu_pts_locked();
+    flat_slab_pool_.destroy();
+    for (auto &v : relaxed_va_backings_) v.clear();
     destroy_persist_radix_locked();
     emit_prof_summary_locked();
     for (auto &slab : imported_slabs_) {
@@ -4113,6 +4130,7 @@ bool VulkanRuntime::reclaim_slot_locked(FrameSlot &slot, vulkend_stats_t *stats)
     }
     slot.bda_as_nrs.clear();
     arena_reclaim_completed(stats);
+    (void)drain_retired_bos_locked();
     return ok;
 }
 
@@ -4132,6 +4150,7 @@ bool VulkanRuntime::reclaim_completed_slots_locked(vulkend_stats_t *stats) {
             }
         }
     }
+    (void)drain_retired_bos_locked();
     return all_ok;
 }
 
@@ -6025,7 +6044,25 @@ bool VulkanRuntime::resolve_uma_slab_memory(const void *host_ptr, size_t size_by
 bool VulkanRuntime::resolve_uma_buffer(const void *host_ptr, size_t size_bytes,
                                        VkBuffer *out_buf, VkDeviceSize *out_offset,
                                        bool for_ssbo) const {
-    if (imported_slabs_.empty() || !host_ptr || size_bytes == 0u || !out_buf || !out_offset) {
+    if (!host_ptr || size_bytes == 0u || !out_buf || !out_offset) {
+        return false;
+    }
+    if (flat_slab_pool_.initialized()) {
+        VkBuffer fb = VK_NULL_HANDLE;
+        VkDeviceSize foff = 0;
+        size_t frun = 0u;
+        if (flat_slab_pool_.lookup_host_ptr(host_ptr, size_bytes, &fb, &foff, nullptr, &frun) &&
+            fb != VK_NULL_HANDLE && frun >= size_bytes) {
+            if (!for_ssbo ||
+                (size_bytes <= static_cast<size_t>(max_storage_buffer_range_) &&
+                 (min_ssbo_offset_align_ <= 1u || (foff % min_ssbo_offset_align_) == 0u))) {
+                *out_buf = fb;
+                *out_offset = foff;
+                return true;
+            }
+        }
+    }
+    if (imported_slabs_.empty()) {
         return false;
     }
     const uintptr_t addr = reinterpret_cast<uintptr_t>(host_ptr);
@@ -6273,8 +6310,257 @@ void VulkanRuntime::destroy_gpu_pts_locked() {
     gpu_pt_scratch_.destroy(ops);
 }
 
+vulkend::runtime::FlatSlabVkOps VulkanRuntime::make_flat_slab_ops() {
+    vulkend::runtime::FlatSlabVkOps ops{};
+    ops.import_host_ptr = [this](void *host_ptr, size_t size_bytes,
+                                 vulkend::runtime::FlatSlabVkHandle *out) -> bool {
+        if (!out || !has_ext_mem_host_ || !has_bda_ || !vk_.get_buf_bda) return false;
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkDeviceSize sub_off = 0;
+        const char *fail_step = nullptr;
+        VkResult fail_rc = VK_SUCCESS;
+        bool ok = try_import_host_buffer(host_ptr, size_bytes, &buf, &mem, &sub_off,
+                                         /*require_coherent=*/true, &fail_step, &fail_rc);
+        bool coherent = true;
+        if (!ok) {
+            ok = try_import_host_buffer(host_ptr, size_bytes, &buf, &mem, &sub_off,
+                                        /*require_coherent=*/false, &fail_step, &fail_rc);
+            coherent = false;
+        }
+        if (!ok) return false;
+        VkBufferDeviceAddressInfo bdai{};
+        bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        bdai.buffer = buf;
+        uint64_t bda = vk_.get_buf_bda(device_, &bdai);
+        if (bda == 0ULL) {
+            vk_.destroy_buffer(device_, buf, nullptr);
+            vk_.free_mem(device_, mem, nullptr);
+            return false;
+        }
+        out->buffer = buf;
+        out->memory = mem;
+        out->buf_offset_base = sub_off;
+        out->bda_base = bda + static_cast<uint64_t>(sub_off);
+        out->coherent = coherent;
+        return true;
+    };
+    ops.alloc_host_visible = [this](size_t size_bytes,
+                                    vulkend::runtime::FlatSlabVkHandle *out) -> bool {
+        if (!out || !has_bda_) return false;
+        vulkend::runtime::GpuPtBuffer gbuf{};
+        auto pt_ops = make_gpu_pt_ops();
+        if (!pt_ops.alloc_coherent_bda || !pt_ops.alloc_coherent_bda(size_bytes, &gbuf)) {
+            return false;
+        }
+        out->buffer = gbuf.buf;
+        out->memory = gbuf.mem;
+        out->buf_offset_base = 0;
+        out->bda_base = gbuf.bda;
+        out->fallback_host_ptr = gbuf.mapped;
+        out->coherent = true;
+        return true;
+    };
+    ops.destroy_slab = [this](vulkend::runtime::FlatSlabVkHandle *handle) {
+        if (!handle || device_ == VK_NULL_HANDLE) return;
+        if (handle->buffer != VK_NULL_HANDLE && vk_.destroy_buffer) {
+            vk_.destroy_buffer(device_, handle->buffer, nullptr);
+            handle->buffer = VK_NULL_HANDLE;
+        }
+        if (handle->memory != VK_NULL_HANDLE && vk_.free_mem) {
+            vk_.free_mem(device_, handle->memory, nullptr);
+            handle->memory = VK_NULL_HANDLE;
+        }
+    };
+    return ops;
+}
+
+bool VulkanRuntime::ensure_flat_slab_pool_locked() {
+    if (flat_slab_pool_.initialized()) return true;
+    const size_t max_retired = vulkend::runtime::flat_slab_parse_max_retired_bytes_env();
+    return flat_slab_pool_.init(make_flat_slab_ops(),
+                                vulkend::runtime::kFlatSlabDefaultBytes,
+                                max_retired);
+}
+
+uint64_t VulkanRuntime::compute_active_retire_epoch_locked() const {
+    uint64_t epoch = 0ULL;
+    for (uint32_t si = 0; si < max_inflight_; ++si) {
+        if (frame_slots_[si].in_flight && frame_slots_[si].timeline_value > epoch) {
+            epoch = frame_slots_[si].timeline_value;
+        }
+    }
+    if (batch_.cmd != VK_NULL_HANDLE) {
+        const uint64_t open_epoch = has_timeline_sem_ ? timeline_next_ : (epoch + 1ULL);
+        if (open_epoch > epoch) epoch = open_epoch;
+    }
+    return epoch;
+}
+
+size_t VulkanRuntime::drain_retired_bos_locked() {
+    if (!flat_slab_pool_.initialized() || flat_slab_pool_.retired_count() == 0u) return 0u;
+    uint64_t completed = 0ULL;
+    if (has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE && vk_.get_sem_counter) {
+        if (vk_.get_sem_counter(device_, timeline_sem_, &completed) != VK_SUCCESS) {
+            return 0u;
+        }
+    } else {
+        /* Without timeline semaphores, reclaim once all frame slots are idle. */
+        bool any_inflight = (batch_.cmd != VK_NULL_HANDLE);
+        for (uint32_t si = 0; si < max_inflight_ && !any_inflight; ++si) {
+            if (frame_slots_[si].in_flight) any_inflight = true;
+        }
+        completed = any_inflight ? 0ULL : UINT64_MAX;
+    }
+    const size_t n = flat_slab_pool_.reclaim_up_to_epoch(completed);
+    prof_totals_.relaxed_reclaimed += static_cast<uint64_t>(n);
+    return n;
+}
+
+void VulkanRuntime::enforce_retired_backpressure_locked() {
+    if (!flat_slab_pool_.initialized() || !flat_slab_pool_.needs_backpressure()) return;
+    (void)drain_retired_bos_locked();
+    if (!flat_slab_pool_.needs_backpressure()) return;
+
+    flat_slab_pool_.record_backpressure_hit();
+    prof_totals_.relaxed_backpressure_waits++;
+
+    HostDrmPassthroughGuard drm_guard;
+    /* If an open batch holds the oldest pending epoch, submit it non-blocking first. */
+    if (batch_.cmd != VK_NULL_HANDLE) {
+        flush_batch_locked(nullptr, /*flush_surfaces=*/false, /*wait_gpu=*/false);
+    }
+    const uint64_t target_epoch = flat_slab_pool_.oldest_retired_epoch();
+    if (target_epoch > 0ULL && has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE) {
+        (void)wait_timeline_value(target_epoch);
+        (void)reclaim_completed_slots_locked(nullptr);
+        (void)drain_retired_bos_locked();
+    } else {
+        wait_all_slots_locked(nullptr);
+        const size_t n = flat_slab_pool_.reclaim_up_to_epoch(UINT64_MAX);
+        prof_totals_.relaxed_reclaimed += static_cast<uint64_t>(n);
+    }
+}
+
+int VulkanRuntime::flat_bo_alloc(size_t size_bytes, vulkend_flat_bo_info_t *out_bo) {
+    if (!out_bo || size_bytes == 0u) return -1;
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    if (!ensure_flat_slab_pool_locked()) return -1;
+    (void)drain_retired_bos_locked();
+
+    vulkend::runtime::FlatBoAlloc alloc{};
+    if (!flat_slab_pool_.alloc_bo(size_bytes, &alloc)) return -1;
+    out_bo->bo_id = alloc.bo_id;
+    out_bo->host_ptr = alloc.host_ptr;
+    out_bo->vk_bda = alloc.vk_bda;
+    out_bo->slab_offset = static_cast<uint64_t>(alloc.slab_offset);
+    out_bo->size_bytes = alloc.size_bytes;
+    out_bo->memfd = alloc.memfd;
+    out_bo->memfd_offset = alloc.memfd_offset;
+    return 0;
+}
+
+int VulkanRuntime::flat_bo_retire(uint64_t bo_id) {
+    if (bo_id == 0ULL) return -1;
+    std::unique_lock<std::mutex> lock(exec_mu_, std::defer_lock);
+    lock_exec_disarmed(lock);
+    if (!flat_slab_pool_.initialized()) return -1;
+    (void)drain_retired_bos_locked();
+
+    const uint64_t retire_epoch = compute_active_retire_epoch_locked();
+    flat_slab_pool_.retire_bo(bo_id, retire_epoch);
+    if (retire_epoch > 0ULL) {
+        prof_totals_.relaxed_deferred_unmaps++;
+        enforce_retired_backpressure_locked();
+    } else {
+        prof_totals_.relaxed_reclaimed++;
+    }
+    return 0;
+}
+
+int VulkanRuntime::poll_reclaim_retired(size_t *out_reclaimed) {
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    (void)reclaim_completed_slots_locked(nullptr);
+    const size_t n = drain_retired_bos_locked();
+    if (out_reclaimed) *out_reclaimed = n;
+    return 0;
+}
+
+int VulkanRuntime::set_retired_bo_watermark(size_t max_bytes) {
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    if (!ensure_flat_slab_pool_locked()) return -1;
+    flat_slab_pool_.set_max_retired_bytes(max_bytes);
+    return 0;
+}
+
+int VulkanRuntime::get_relaxed_mmu_stats(vulkend_relaxed_mmu_stats_t *out_stats) const {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    std::lock_guard<std::mutex> lock(exec_mu_);
+    out_stats->relaxed_mode_active =
+        (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) ? 1ULL : 0ULL;
+    out_stats->gpu_pt_maps = prof_totals_.gpu_pt_maps;
+    out_stats->gpu_pt_unmaps = prof_totals_.gpu_pt_unmaps;
+    out_stats->gpu_pt_l2_allocs = prof_totals_.gpu_pt_l2_allocs;
+    out_stats->gpu_pt_unmap_waits = prof_totals_.gpu_pt_unmap_waits;
+    out_stats->relaxed_va_maps = prof_totals_.relaxed_va_maps;
+    out_stats->relaxed_deferred_unmaps = prof_totals_.relaxed_deferred_unmaps;
+    out_stats->relaxed_reclaimed = prof_totals_.relaxed_reclaimed;
+    out_stats->relaxed_discard_on_unmap = prof_totals_.relaxed_discard_on_unmap;
+    out_stats->relaxed_backpressure_waits = prof_totals_.relaxed_backpressure_waits;
+    if (flat_slab_pool_.initialized()) {
+        const auto st = flat_slab_pool_.get_stats();
+        out_stats->flat_slabs_allocated = st.slabs_allocated;
+        out_stats->flat_active_bo_count = st.active_bo_count;
+        out_stats->flat_retired_queue_depth = st.retired_queue_depth;
+        out_stats->flat_retired_bytes = st.retired_bytes;
+        out_stats->flat_max_retired_bytes = st.max_retired_bytes;
+    }
+    return 0;
+}
+
 int VulkanRuntime::notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
                                  size_t size_bytes, uint32_t perm_flags) {
+    /* Sprint 2 S2.3: Relaxed ("API-Directed") MMU completely bypasses
+     * PersistentGpuPageTable (gpu_pts_[as_nr]) and non_uma_mapped_vas_, recording
+     * the direct VkBuffer + BDA backing directly in relaxed_va_backings_[as_nr]. */
+    if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+        if (as_nr >= relaxed_va_backings_.size() || !host_ptr || size_bytes == 0u) return 0;
+        std::lock_guard<std::mutex> lock(exec_mu_);
+        const uint64_t aligned_va = guest_va & ~0xFFFULL;
+        const size_t head_off = static_cast<size_t>(guest_va - aligned_va);
+        const size_t aligned_sz = static_cast<size_t>(
+            (static_cast<uint64_t>(head_off) + static_cast<uint64_t>(size_bytes) + 0xFFFULL) & ~0xFFFULL);
+        const uint8_t *aligned_host = static_cast<const uint8_t *>(host_ptr) - head_off;
+
+        VkBuffer vk_buf = VK_NULL_HANDLE;
+        VkDeviceSize vk_off = 0;
+        uint64_t vk_bda = 0ULL;
+        size_t run_bytes = 0u;
+        if (flat_slab_pool_.initialized() &&
+            flat_slab_pool_.lookup_host_ptr(aligned_host, aligned_sz, &vk_buf, &vk_off, &vk_bda, &run_bytes)) {
+            /* Direct FlatSlabPool hit */
+        } else {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(aligned_host);
+            for (const auto &slab : imported_slabs_) {
+                if (addr >= slab.host_base && (addr - slab.host_base) < slab.size_bytes) {
+                    const size_t rel = static_cast<size_t>(addr - slab.host_base);
+                    vk_buf = slab.buf;
+                    vk_off = slab.buf_offset_base + static_cast<VkDeviceSize>(rel);
+                    vk_bda = slab.bda_base + static_cast<uint64_t>(rel);
+                    break;
+                }
+            }
+        }
+        auto &vec = relaxed_va_backings_[as_nr];
+        const uint64_t va_end = aligned_va + static_cast<uint64_t>(aligned_sz);
+        vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const RelaxedVaBacking &b) {
+            return b.va_start < va_end && b.va_end > aligned_va;
+        }), vec.end());
+        vec.push_back(RelaxedVaBacking{aligned_va, va_end, vk_buf, vk_bda, vk_off, perm_flags});
+        prof_totals_.relaxed_va_maps++;
+        return 0;
+    }
     if (!env_.persistent_gpu_pt || !has_bda_ || !gpu_pt_scratch_.valid()) return 0;
     if (as_nr >= kMaxGpuPtAs || !host_ptr || size_bytes == 0u) return 0;
 
@@ -6388,6 +6674,102 @@ int VulkanRuntime::notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t siz
     const uint64_t hi = is_clear_all
                             ? UINT64_MAX
                             : ((size_bytes >= UINT64_MAX - lo) ? UINT64_MAX : (lo + size_bytes));
+
+    /* Sprint 2 S2.4 + S2.5: Relaxed ("API-Directed") MMU zero-wait unmap path.
+     * - S2.5: Discard overlapping dirty_on_gpu ResidentSurface entries directly
+     *   without forcing a GPU-to-CPU readback on destroyed render targets.
+     * - S2.4: Enqueue into FIFO timeline-epoch deferred retirement queue with
+     *   configurable 256 MiB backpressure watermark; zero synchronous GPU waits
+     *   under normal operation (gpu_pt_unmap_waits == 0). */
+    if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+        (void)drain_retired_bos_locked();
+
+        if (as_nr == UINT32_MAX) {
+            for (auto &v : relaxed_va_backings_) {
+                if (is_clear_all) {
+                    v.clear();
+                } else {
+                    v.erase(std::remove_if(v.begin(), v.end(), [&](const RelaxedVaBacking &b) {
+                        return b.va_start < hi && b.va_end > lo;
+                    }), v.end());
+                }
+            }
+        } else if (as_nr < relaxed_va_backings_.size()) {
+            auto &v = relaxed_va_backings_[as_nr];
+            if (is_clear_all) {
+                v.clear();
+            } else {
+                v.erase(std::remove_if(v.begin(), v.end(), [&](const RelaxedVaBacking &b) {
+                    return b.va_start < hi && b.va_end > lo;
+                }), v.end());
+            }
+        }
+
+        if (mem_) {
+            vulkend_mem_bda_clear_va_range(mem_, as_nr, guest_va, size_bytes);
+        }
+        afbc_self_written_erase_range(as_nr, lo, hi);
+
+        bool any_surface_invalidated = false;
+        for (auto &kv : resident_surfaces_) {
+            auto &e = kv.second;
+            if (as_nr != UINT32_MAX && e.key.as_nr != as_nr) continue;
+            const uint64_t s0 = e.key.guest_va;
+            const size_t sb = calc_resident_surface_bytes(e);
+            const uint64_t s1 = (s0 <= UINT64_MAX - static_cast<uint64_t>(sb))
+                                    ? (s0 + static_cast<uint64_t>(sb))
+                                    : UINT64_MAX;
+            if (lo < s1 && hi > s0) {
+                if (e.dirty_on_gpu) {
+                    prof_totals_.relaxed_discard_on_unmap++;
+                }
+                unarm_surface_write_watch_locked(&e);
+                if (env_.demand_d2h) {
+                    demand_d2h_.disarm_by_va(e.key.as_nr, e.key.guest_va);
+                }
+                e.dirty_on_gpu = false;
+                e.g2g_synced_clean = false;
+                e.last_guest_hash = 0u;
+                e.last_raw_guest_hash = 0u;
+                e.bo_gen = 0u;
+                e.surfaces_ptab_hash = 0u;
+                e.msaa_samples_valid = false;
+                e.uma_write_epoch = 0u;
+                e.last_verified_batch_seq = 0u;
+                e.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                any_surface_invalidated = true;
+            }
+        }
+        if (any_surface_invalidated) {
+            update_flush_snapshot_locked();
+        }
+        for (auto &kv : host_buf_cache_) {
+            if (as_nr != UINT32_MAX && kv.first.as_nr != as_nr) continue;
+            const uint64_t b0 = kv.first.guest_va;
+            const uint64_t b1 = (b0 <= UINT64_MAX - kv.first.size_bytes)
+                                    ? (b0 + kv.first.size_bytes)
+                                    : UINT64_MAX;
+            if (lo < b1 && hi > b0) {
+                kv.second.uma_write_epoch = 0u;
+            }
+        }
+        srdt_batch_aliases_.clear();
+        for (auto &kv : srdt_cache_) {
+            if (as_nr == UINT32_MAX || kv.first.as_nr == as_nr) {
+                kv.second.uma_write_epoch = 0u;
+                kv.second.dir_bo_known_mmapped = false;
+            }
+        }
+
+        const uint64_t retire_epoch = compute_active_retire_epoch_locked();
+        const size_t tracked_bytes = is_clear_all ? 4096u : size_bytes;
+        if (retire_epoch > 0ULL && ensure_flat_slab_pool_locked()) {
+            flat_slab_pool_.retire_range(as_nr, lo, tracked_bytes, retire_epoch);
+            prof_totals_.relaxed_deferred_unmaps++;
+            enforce_retired_backpressure_locked();
+        }
+        return 0;
+    }
 
     bool any_inflight = (batch_.cmd != VK_NULL_HANDLE);
     if (!any_inflight) {

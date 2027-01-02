@@ -8,6 +8,7 @@
 #include "vulkend_write_watch.h"
 #include "vulkend_demand_d2h.h"
 #include "vulkend_gpu_pt.h"
+#include "vulkend_flat_slab_pool.h"
 
 #include <array>
 #include <atomic>
@@ -818,6 +819,11 @@ struct VulkendProfTotals {
     uint64_t gpu_pt_l2_allocs = 0;
     uint64_t gpu_pt_ssbo_hits = 0;
     uint64_t gpu_pt_unmap_waits = 0;
+    uint64_t relaxed_va_maps = 0;
+    uint64_t relaxed_deferred_unmaps = 0;
+    uint64_t relaxed_reclaimed = 0;
+    uint64_t relaxed_discard_on_unmap = 0;
+    uint64_t relaxed_backpressure_waits = 0;
     uint64_t rt_preload_uma_g2g = 0;
     uint64_t uma_cpu_sync_waits = 0;
     uint64_t gpu_desc_walk_dispatches = 0;
@@ -853,6 +859,9 @@ struct VulkendProfTotals {
     /* v144 P4.2 & P4.3 counters */
     uint64_t push_desc_skips = 0;
     uint64_t srdt_table_cache_hits = 0;
+    uint64_t srdt_table_evicts = 0;
+    uint64_t srdt_table_cache_peak_bytes = 0;
+    uint64_t srdt_table_cache_peak_entries = 0;
     /* v146 P4.6 & P4.7 counters */
     uint64_t ww_arm_reuse_hits = 0;
     uint64_t srdt_batch_hits = 0;
@@ -928,6 +937,7 @@ struct VulkendEnvConfig {
     bool disk_cache = true;
     std::string pipeline_cache_dir;
     size_t resident_budget_bytes = 512u * 1024u * 1024u;
+    size_t srt_table_cache_max_bytes = 16u * 1024u * 1024u;
     uint32_t max_inflight = 6u;
     bool wsi_zerocopy = true;
     uint32_t trace_flush_every_n = 0u;
@@ -1360,6 +1370,11 @@ public:
     void invalidate_guest_ranges(uint32_t as_nr, const vulkend_guest_range_t *ranges,
                                  size_t count);
     int register_phys_slab(void *host_base, size_t size_bytes, uint64_t phys_base, int memfd = -1);
+    int flat_bo_alloc(size_t size_bytes, vulkend_flat_bo_info_t *out_bo);
+    int flat_bo_retire(uint64_t bo_id);
+    int poll_reclaim_retired(size_t *out_reclaimed);
+    int set_retired_bo_watermark(size_t max_bytes);
+    int get_relaxed_mmu_stats(vulkend_relaxed_mmu_stats_t *out_stats) const;
     int notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
                       size_t size_bytes, uint32_t perm_flags);
     int notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t size_bytes);
@@ -1957,12 +1972,24 @@ private:
     struct CachedSrtTableEntry {
         uint64_t payload_hash = 0;
         uint64_t surfaces_hash = 0;
-        uint64_t lru_tick = 0;
+        size_t approx_bytes = 0;
+        std::list<SrtTableCacheKey>::iterator lru_it{};
         vulkend::gpu::SrtTable table{};
     };
-    static constexpr size_t kMaxSrtTableCacheEntries = 2048u;
+    /* v227: O(1) byte-budgeted LRU cache (default 16 MiB via VULKEND_SRT_TABLE_CACHE_MAX_MB)
+     * with a high safety ceiling on entry count, replacing the old O(N) scan + arbitrary count cap. */
+    static constexpr size_t kSrtTableCacheHardEntryCap = 16384u;
+    static constexpr uint64_t kSrtTableThrashWarnThreshold = 64u;
     std::unordered_map<SrtTableCacheKey, CachedSrtTableEntry, SrtTableCacheKeyHash> srt_table_cache_;
-    uint64_t srt_table_cache_lru_ = 0;
+    std::list<SrtTableCacheKey> srt_table_lru_order_;
+    size_t srt_table_cache_bytes_ = 0;
+    bool srt_table_thrash_warned_ = false;
+    static size_t estimate_srt_table_entry_bytes(const vulkend::gpu::SrtTable &tbl) {
+        return sizeof(CachedSrtTableEntry) + sizeof(SrtTableCacheKey) + 64u +
+               tbl.buffers.capacity() * sizeof(vulkend::gpu::SrtBufferDesc) +
+               tbl.textures.capacity() * sizeof(vulkend::gpu::SrtTextureDesc) +
+               tbl.samplers.capacity() * sizeof(vulkend::gpu::SrtSamplerDesc);
+    }
 
     struct CompactTexSampEntry {
         uint32_t as_nr = 0;
@@ -2190,6 +2217,21 @@ private:
     bool try_g2g_sync_overlapping_surfaces_locked(const std::vector<ResidentSurfaceKey> &keys,
                                                   std::vector<ResidentSurfaceKey> *remaining_keys,
                                                   vulkend_stats_t *stats);
+    vulkend::runtime::FlatSlabVkOps make_flat_slab_ops();
+    bool ensure_flat_slab_pool_locked();
+    size_t drain_retired_bos_locked();
+    uint64_t compute_active_retire_epoch_locked() const;
+    void enforce_retired_backpressure_locked();
+    struct RelaxedVaBacking {
+        uint64_t va_start = 0ULL;
+        uint64_t va_end = 0ULL;
+        VkBuffer vk_buffer = VK_NULL_HANDLE;
+        uint64_t vk_bda = 0ULL;
+        VkDeviceSize slab_offset = 0;
+        uint32_t perm_flags = 0u;
+    };
+    vulkend::runtime::FlatSlabPool flat_slab_pool_{};
+    std::array<std::vector<RelaxedVaBacking>, 16u> relaxed_va_backings_;
     vulkend::runtime::GpuPtBufferOps make_gpu_pt_ops() const;
     void destroy_gpu_pts_locked();
     void destroy_persist_radix_locked();

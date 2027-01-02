@@ -62,6 +62,7 @@ enum panthor_hw_profile {
  * `AS_COMMAND` register writes by unmodified `panthor_mmu.c`.
  */
 enum panthor_mmu_as_op {
+	PANTHOR_MMU_AS_NOP = 0,
 	PANTHOR_MMU_AS_UPDATE = 1,
 	PANTHOR_MMU_AS_LOCK = 2,
 	PANTHOR_MMU_AS_UNLOCK = 3,

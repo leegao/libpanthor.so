@@ -677,6 +677,34 @@ int vulkend_notify_va_unmap(struct vulkend_device *dev,
     return dev->runtime.notify_va_unmap(as_nr, guest_va, size_bytes);
 }
 
+int vulkend_flat_bo_alloc(struct vulkend_device *dev,
+                          size_t size_bytes,
+                          vulkend_flat_bo_info_t *out_bo) {
+    if (!dev || !out_bo || size_bytes == 0u) return -1;
+    return dev->runtime.flat_bo_alloc(size_bytes, out_bo);
+}
+
+int vulkend_flat_bo_retire(struct vulkend_device *dev, uint64_t bo_id) {
+    if (!dev || bo_id == 0ULL) return -1;
+    return dev->runtime.flat_bo_retire(bo_id);
+}
+
+int vulkend_poll_reclaim_retired(struct vulkend_device *dev, size_t *out_reclaimed) {
+    if (!dev) return -1;
+    return dev->runtime.poll_reclaim_retired(out_reclaimed);
+}
+
+int vulkend_set_retired_bo_watermark(struct vulkend_device *dev, size_t max_bytes) {
+    if (!dev) return -1;
+    return dev->runtime.set_retired_bo_watermark(max_bytes);
+}
+
+int vulkend_get_relaxed_mmu_stats(const struct vulkend_device *dev,
+                                  vulkend_relaxed_mmu_stats_t *out_stats) {
+    if (!dev || !out_stats) return -1;
+    return dev->runtime.get_relaxed_mmu_stats(out_stats);
+}
+
 int vulkend_get_gpu_pt_info(const struct vulkend_device *dev,
                             uint32_t as_nr,
                             vulkend_gpu_pt_info_t *out_info) {

@@ -326,6 +326,55 @@ uint64_t vulkend_translate_gpu_pt(const struct vulkend_device *dev,
                                   uint32_t required_perm,
                                   int *out_faulted);
 
+
+/** Per-BO allocation descriptor returned by vulkend_flat_bo_alloc() (Sprint 2). */
+typedef struct vulkend_flat_bo_info {
+    uint64_t bo_id;
+    void *host_ptr;
+    uint64_t vk_bda;
+    uint64_t slab_offset;
+    size_t size_bytes;
+    int memfd;
+    size_t memfd_offset;
+} vulkend_flat_bo_info_t;
+
+/** Telemetry snapshot for Relaxed MMU slab pool & deferred epoch reclamation. */
+typedef struct vulkend_relaxed_mmu_stats {
+    uint64_t relaxed_mode_active;
+    uint64_t gpu_pt_maps;
+    uint64_t gpu_pt_unmaps;
+    uint64_t gpu_pt_l2_allocs;
+    uint64_t gpu_pt_unmap_waits;
+    uint64_t relaxed_va_maps;
+    uint64_t relaxed_deferred_unmaps;
+    uint64_t relaxed_reclaimed;
+    uint64_t relaxed_discard_on_unmap;
+    uint64_t relaxed_backpressure_waits;
+    uint64_t flat_slabs_allocated;
+    uint64_t flat_active_bo_count;
+    uint64_t flat_retired_queue_depth;
+    uint64_t flat_retired_bytes;
+    uint64_t flat_max_retired_bytes;
+} vulkend_relaxed_mmu_stats_t;
+
+/** Allocate a page-aligned BO from the 64 MiB memfd + Vulkan FlatSlabPool. */
+int vulkend_flat_bo_alloc(struct vulkend_device *dev,
+                          size_t size_bytes,
+                          vulkend_flat_bo_info_t *out_bo);
+
+/** Retire a FlatSlabPool BO using FIFO timeline-epoch deferred reclamation. */
+int vulkend_flat_bo_retire(struct vulkend_device *dev, uint64_t bo_id);
+
+/** Poll host timeline semaphore and drain completed retired BOs/ranges. */
+int vulkend_poll_reclaim_retired(struct vulkend_device *dev, size_t *out_reclaimed);
+
+/** Override the deferred-retirement backpressure watermark (default 256 MiB). */
+int vulkend_set_retired_bo_watermark(struct vulkend_device *dev, size_t max_bytes);
+
+/** Snapshot Relaxed MMU and gpu_pt counters for diagnostics and exit-gate tests. */
+int vulkend_get_relaxed_mmu_stats(const struct vulkend_device *dev,
+                                  vulkend_relaxed_mmu_stats_t *out_stats);
+
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats);
 struct vulkend_mem *vulkend_device_mem(struct vulkend_device *dev);
 

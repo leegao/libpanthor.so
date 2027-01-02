@@ -21,6 +21,7 @@ target_compile_options(ukshim_rbtree PRIVATE
 # Virtual Mali CSF GPU model implementing struct panthor_host_abi
 add_library(panthor_vgpu STATIC
     src/panthor_vgpu.c
+    src/panthor_flat_mmu.c
 )
 target_include_directories(panthor_vgpu
     PUBLIC
@@ -56,8 +57,9 @@ add_library(panthor_kernel_lifted STATIC
     ${PANTHOR_UPSTREAM_DIR}/drivers/gpu/drm/drm_mm.c
     ${PANTHOR_UPSTREAM_DIR}/drivers/gpu/drm/drm_exec.c
     ${PANTHOR_UPSTREAM_DIR}/drivers/gpu/drm/drm_gpuvm.c
-    ${PANTHOR_UPSTREAM_DIR}/drivers/iommu/io-pgtable.c
+    src/panthor_io_pgtable_dispatch.c
     ${PANTHOR_UPSTREAM_DIR}/drivers/iommu/io-pgtable-arm.c
+    src/panthor_flat_io_pgtable.c
     ${PANTHOR_UPSTREAM_DIR}/drivers/gpu/drm/drm_managed.c
     ${PANTHOR_UPSTREAM_DIR}/drivers/gpu/drm/drm_cache.c
     ${PANTHOR_DRV_DIR}/panthor_hw.c
@@ -151,6 +153,10 @@ add_executable(test_lpae_tlb_and_arena tests/test_lpae_tlb_and_arena.c)
 target_link_libraries(test_lpae_tlb_and_arena PRIVATE panthor_lifted)
 add_test(NAME test_lpae_tlb_and_arena COMMAND test_lpae_tlb_and_arena)
 
+add_executable(test_flat_mmu_intervals tests/test_flat_mmu_intervals.c)
+target_link_libraries(test_flat_mmu_intervals PRIVATE panthor_lifted)
+add_test(NAME test_flat_mmu_intervals COMMAND test_flat_mmu_intervals)
+
 add_executable(test_panthor_hw_boot tests/test_panthor_hw_boot.c)
 target_link_libraries(test_panthor_hw_boot PRIVATE panthor_lifted)
 add_test(NAME test_panthor_hw_boot COMMAND test_panthor_hw_boot)
@@ -190,6 +196,8 @@ target_compile_definitions(test_panthor_group_submit PRIVATE
 )
 target_link_libraries(test_panthor_group_submit PRIVATE panthor_emu_core)
 add_test(NAME test_panthor_group_submit COMMAND test_panthor_group_submit)
+add_test(NAME test_panthor_group_submit_relaxed COMMAND test_panthor_group_submit)
+set_tests_properties(test_panthor_group_submit_relaxed PROPERTIES ENVIRONMENT "PANTHOR_MMU_MODE=relaxed")
 
 add_executable(test_v162_drain_csf_cpu tests/test_v162_drain_csf_cpu.c)
 target_include_directories(test_v162_drain_csf_cpu PRIVATE
