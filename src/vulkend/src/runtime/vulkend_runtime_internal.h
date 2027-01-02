@@ -1960,7 +1960,7 @@ private:
         uint64_t lru_tick = 0;
         vulkend::gpu::SrtTable table{};
     };
-    static constexpr size_t kMaxSrtTableCacheEntries = 512u;
+    static constexpr size_t kMaxSrtTableCacheEntries = 2048u;
     std::unordered_map<SrtTableCacheKey, CachedSrtTableEntry, SrtTableCacheKeyHash> srt_table_cache_;
     uint64_t srt_table_cache_lru_ = 0;
 

@@ -346,25 +346,90 @@ bool VulkanRuntime::check_vk_device_lost(const char *op, VkResult vr) {
     return true;
 }
 
+static std::string resolve_icd_library_path(const char *path, bool warn_on_fail) {
+    if (!path || !path[0]) return {};
+    std::string p(path);
+    if (p.size() < 5u || p.compare(p.size() - 5u, 5u, ".json") != 0) {
+        return p;
+    }
+    std::ifstream ifs(p);
+    if (!ifs.is_open()) {
+        if (warn_on_fail) {
+            std::fprintf(stderr,
+                         "[vulkend] WARNING: failed to open Vulkan ICD JSON manifest '%s'\n",
+                         p.c_str());
+        }
+        return {};
+    }
+    std::string content((std::istreambuf_iterator<char>(ifs)),
+                        std::istreambuf_iterator<char>());
+    const std::string key = "\"library_path\"";
+    const size_t kpos = content.find(key);
+    if (kpos == std::string::npos) {
+        if (warn_on_fail) {
+            std::fprintf(stderr,
+                         "[vulkend] WARNING: Vulkan ICD JSON manifest '%s' missing \"library_path\"\n",
+                         p.c_str());
+        }
+        return {};
+    }
+    const size_t colon = content.find(':', kpos + key.size());
+    if (colon == std::string::npos) return {};
+    const size_t q1 = content.find('"', colon + 1u);
+    if (q1 == std::string::npos) return {};
+    std::string lib;
+    for (size_t i = q1 + 1u; i < content.size(); ++i) {
+        if (content[i] == '\\' && i + 1u < content.size()) {
+            lib.push_back(content[++i]);
+        } else if (content[i] == '"') {
+            break;
+        } else {
+            lib.push_back(content[i]);
+        }
+    }
+    if (lib.empty()) return {};
+    /* Per Khronos ICD spec, relative paths containing a slash resolve relative to the JSON dir. */
+    if (lib[0] != '/' && lib.find('/') != std::string::npos) {
+        const size_t slash = p.rfind('/');
+        if (slash != std::string::npos) {
+            lib = p.substr(0, slash + 1u) + lib;
+        }
+    }
+    return lib;
+}
+
 bool VulkanRuntime::load_icd(const char *override_path) {
     HostDrmPassthroughGuard drm_guard;
     const bool dbg = vulkend_init_debug_enabled();
-    const char *candidates[5] = {
-        override_path,
-        std::getenv("VULKEND_HOST_ICD"),
-        "/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so",
-        "/usr/lib/aarch64-linux-gnu/libvulkan_lvp.so",
-        "libvulkan_lvp.so",
+    const char *env_icd = std::getenv("VULKEND_HOST_ICD");
+    const struct {
+        const char *path;
+        bool is_explicit;
+    } candidates[5] = {
+        { override_path, true },
+        { env_icd, true },
+        { "/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so", false },
+        { "/usr/lib/aarch64-linux-gnu/libvulkan_lvp.so", false },
+        { "libvulkan_lvp.so", false },
     };
 
+    std::string loaded_path_str;
     const char *loaded_path = nullptr;
-    for (const char *path : candidates) {
+    for (const auto &cand : candidates) {
+        const char *path = cand.path;
         if (!path || !path[0]) continue;
-        void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        std::string resolved = resolve_icd_library_path(path, cand.is_explicit || dbg);
+        if (resolved.empty()) continue;
+        void *dl = dlopen(resolved.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!dl) {
-            if (dbg) {
-                std::fprintf(stderr, "[vulkend] load_icd dlopen(%s) failed: %s\n",
-                             path, dlerror() ? dlerror() : "unknown");
+            if (cand.is_explicit || dbg) {
+                std::fprintf(stderr,
+                             "[vulkend] %sload_icd dlopen(%s%s%s) failed: %s\n",
+                             cand.is_explicit ? "WARNING: explicit " : "",
+                             resolved.c_str(),
+                             (resolved != path) ? " from " : "",
+                             (resolved != path) ? path : "",
+                             dlerror() ? dlerror() : "unknown");
             }
             continue;
         }
@@ -375,21 +440,29 @@ bool VulkanRuntime::load_icd(const char *override_path) {
                 dlsym(dl, "vkGetInstanceProcAddr"));
         }
         if (!get_ip) {
-            if (dbg) {
-                std::fprintf(stderr, "[vulkend] load_icd missing vkGetInstanceProcAddr in %s\n", path);
+            if (cand.is_explicit || dbg) {
+                std::fprintf(stderr, "[vulkend] load_icd missing vkGetInstanceProcAddr in %s\n",
+                             resolved.c_str());
             }
             dlclose(dl);
             continue;
         }
         vk_.icd_dl = dl;
         vk_.get_inst_proc = get_ip;
-        loaded_path = path;
+        loaded_path_str = std::move(resolved);
+        loaded_path = loaded_path_str.c_str();
+        if (dbg || std::getenv("VULKEND_PROFILE")) {
+            std::fprintf(stderr, "[vulkend] load_icd: loaded %s%s%s\n",
+                         loaded_path,
+                         (loaded_path_str != path) ? " (resolved from " : "",
+                         (loaded_path_str != path) ? (std::string(path) + ")").c_str() : "");
+        }
         break;
     }
 
     if (!vk_.icd_dl || !vk_.get_inst_proc) {
         std::fprintf(stderr, "[vulkend] load_icd failed: no usable host Vulkan ICD found (VULKEND_HOST_ICD=%s)\n",
-                     std::getenv("VULKEND_HOST_ICD") ? std::getenv("VULKEND_HOST_ICD") : "<unset>");
+                     env_icd ? env_icd : "<unset>");
         return false;
     }
 

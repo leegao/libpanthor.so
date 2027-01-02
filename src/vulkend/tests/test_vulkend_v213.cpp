@@ -1,3 +1,4 @@
+#include <unistd.h>
 #include <fstream>
 #include "vulkend/vulkend.h"
 #include "vulkend/vulkend_graphics.h"
@@ -1254,7 +1255,7 @@ static void test_v223_batched_coalesced_msaa_ds() {
 
 static void test_v224_ws0_telemetry_attribution() {
     std::printf("[TEST] v224 WS-0: telemetry attribution (exclusive desc_parse, CPU-TID sync submit, MMU/rusage counters)...\n");
-    const std::string trace_path = "/working_dir/c_dc73fddd787e7a0f/artifacts/v224_ws0_unit_trace.json";
+    const std::string trace_path = "/tmp/v224_ws0_unit_trace_" + std::to_string(getpid()) + ".json";
     std::remove(trace_path.c_str());
     setenv("VULKEND_TRACE_JSON", trace_path.c_str(), 1);
     setenv("VULKEND_TRACE_SUBSPANS", "1", 1);
@@ -1549,6 +1550,41 @@ int main() {
     test_v223_batched_coalesced_msaa_ds();
     test_v224_ws0_telemetry_attribution();
     test_v225_p82b_range_scoped_compute_tex_sync();
+    {
+        std::printf("[TEST] v226 P9.3: VULKEND_HOST_ICD .json manifest library_path resolution...\n");
+        const char *orig_icd = std::getenv("VULKEND_HOST_ICD");
+        std::string saved_icd = orig_icd ? orig_icd : "";
+        std::string so_path;
+        if (!saved_icd.empty() && saved_icd.size() >= 3 && saved_icd.compare(saved_icd.size() - 3, 3, ".so") == 0) {
+            so_path = saved_icd;
+        } else if (std::ifstream("/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so").good()) {
+            so_path = "/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so";
+        }
+        if (!so_path.empty()) {
+            const std::string json_path = "/tmp/v226_test_icd_" + std::to_string(getpid()) + ".json";
+            {
+                std::ofstream ofs(json_path);
+                ofs << "{\n  \"file_format_version\": \"1.0.0\",\n  \"ICD\": {\n    \"library_path\": \""
+                    << so_path << "\"\n  }\n}\n";
+            }
+            MockMmu mmu;
+            vulkend_config_t cfg{};
+            cfg.gpu_arch = 11;
+            cfg.gpu_id = 0xB8A20000u;
+            cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+            cfg.host_icd_path = json_path.c_str();
+            cfg.mem_ops.lookup_page = mock_lookup;
+            cfg.mem_ctx = &mmu;
+            vulkend_device *dev = vulkend_device_create(&cfg);
+            CHECK(dev != nullptr);
+            vulkend_device_destroy(dev);
+            std::remove(json_path.c_str());
+            std::printf("  [PASS] v226 P9.3 JSON ICD manifest resolution (%s -> %s)\n",
+                        json_path.c_str(), so_path.c_str());
+        } else {
+            std::printf("  [SKIP] v226 P9.3 JSON ICD test (no direct .so path detected)\n");
+        }
+    }
     std::printf("test_vulkend_v213: ALL CHECKS PASSED\n");
     return 0;
 }

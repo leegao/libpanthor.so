@@ -359,6 +359,10 @@ jobs:
           echo "exit_code=$REPLAY_RC" >> "$GITHUB_OUTPUT"
           ls -lh "$PWD/prof_out/screenshots" || true
           ls -lh "$PWD/prof_out/"perfetto_trace*.json 2>/dev/null || true
+          if [ "$REPLAY_RC" -ne 0 ] && [ "$REPLAY_RC" -ne 124 ]; then
+            echo "::error::fps.py failed with exit code $REPLAY_RC (see replay logs/traceback above)."
+            exit "$REPLAY_RC"
+          fi
           exit 0
 
       - name: Print FPS attribution, timestamp gaps, and shader stats
