@@ -694,22 +694,57 @@ void SpvModule::debug_valhall_pc(uint32_t valhall_insn_index) {
 }
 
 void SpvModule::on_insn_emitted(SpvSection sec, uint32_t start, spv::Op op) noexcept {
-    if (op == spv::Op::OpFunction || op == spv::Op::OpFunctionEnd) {
+    if (op == spv::Op::OpFunction || op == spv::Op::OpFunctionEnd || op == spv::Op::OpLabel) {
         clear_block_cse();
         return;
     }
     if (sec != SpvSection::Functions && sec != SpvSection::TypesConstsGlobals) return;
-    if (op == spv::Op::OpStore || op == spv::Op::OpBranch || op == spv::Op::OpBranchConditional ||
+    const auto &stream = sections_[static_cast<uint8_t>(sec)];
+    const uint32_t wc = stream.size() - start;
+    if (op == spv::Op::OpStore) {
+        if (wc >= 3u) {
+            const uint32_t ptr_id = stream.data()[start + 1u];
+            if (is_trackable_local_var(ptr_id)) {
+                if (wc == 3u) {
+                    block_var_val_[ptr_id] = SpvId{stream.data()[start + 2u]};
+                } else {
+                    block_var_val_.erase(ptr_id);
+                }
+            }
+        }
+        return;
+    }
+    if (op == spv::Op::OpCopyMemory || op == spv::Op::OpCopyMemorySized) {
+        block_var_val_.clear();
+        return;
+    }
+    if (op == spv::Op::OpBranch || op == spv::Op::OpBranchConditional ||
         op == spv::Op::OpSwitch || op == spv::Op::OpReturn || op == spv::Op::OpReturnValue ||
-        op == spv::Op::OpSelectionMerge || op == spv::Op::OpLoopMerge || op == spv::Op::OpLabel ||
+        op == spv::Op::OpSelectionMerge || op == spv::Op::OpLoopMerge ||
         op == spv::Op::OpKill || op == spv::Op::OpDemoteToHelperInvocation ||
         op == spv::Op::OpControlBarrier || op == spv::Op::OpMemoryBarrier ||
-        op == spv::Op::OpImageWrite || op == spv::Op::OpCopyMemory ||
+        op == spv::Op::OpImageWrite ||
         op == spv::Op::OpLine || op == spv::Op::OpNoLine) {
         return;
     }
-    const auto &stream = sections_[static_cast<uint8_t>(sec)];
-    const uint32_t wc = stream.size() - start;
+    if (op == spv::Op::OpFunctionCall) {
+        block_var_val_.clear();
+    } else if ((op == spv::Op::OpAccessChain || op == spv::Op::OpInBoundsAccessChain ||
+                op == spv::Op::OpPtrAccessChain) && wc >= 4u) {
+        const uint32_t base_id = stream.data()[start + 3u];
+        if (is_trackable_local_var(base_id)) {
+            trackable_local_var_[base_id] = 0u;
+            block_var_val_.erase(base_id);
+        }
+    } else if (op == spv::Op::OpVariable && wc >= 4u) {
+        const uint32_t sc = stream.data()[start + 3u];
+        if ((sec == SpvSection::TypesConstsGlobals &&
+             sc == static_cast<uint32_t>(spv::StorageClass::Private)) ||
+            (sec == SpvSection::Functions &&
+             sc == static_cast<uint32_t>(spv::StorageClass::Function))) {
+            mark_trackable_local_var(stream.data()[start + 2u]);
+        }
+    }
     if (wc < 3u) return;
     const uint32_t w1 = stream.data()[start + 1u];
     const uint32_t w2 = stream.data()[start + 2u];
@@ -996,6 +1031,27 @@ SpvId SpvModule::emit_f_negate(SpvTypeId result_type, SpvId operand) {
     return res;
 }
 
+SpvId SpvModule::emit_load(SpvTypeId result_type,
+                           SpvId pointer,
+                           std::optional<spv::MemoryAccessMask> memoryaccess,
+                           std::span<const uint32_t> extra_words) {
+    if (!memoryaccess.has_value() && extra_words.empty() &&
+        result_type.valid() && pointer.valid() &&
+        is_trackable_local_var(pointer.raw())) {
+        if (auto it = block_var_val_.find(pointer.raw()); it != block_var_val_.end()) {
+            if (get_id_type(it->second) == result_type) {
+                return it->second;
+            }
+        }
+        const SpvId res = SpvBuilderMixin<SpvModule>::emit_load(result_type, pointer, memoryaccess, extra_words);
+        if (res.valid()) {
+            block_var_val_[pointer.raw()] = res;
+        }
+        return res;
+    }
+    return SpvBuilderMixin<SpvModule>::emit_load(result_type, pointer, memoryaccess, extra_words);
+}
+
 bool SpvModule::finalize(std::vector<uint32_t> &out) const {
     out.clear();
     if (arena_.oom()) return false;
@@ -1050,14 +1106,46 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
         out.insert(out.end(), ext_stream.data(), ext_stream.data() + ext_stream.size());
     }
 
-    // Section 10 (Functions) pre-pass: fixed-point pure-op DCE + live ID usage for
-    // dead Private OpVariable pruning (v232 S4B.3).
+    // Section 10 (Functions) pre-pass: iterative write-only Private/Function
+    // OpVariable + dead OpStore + dead local OpLoad + pure-op fixed-point DCE (v233).
     std::vector<uint32_t> pruned_fn;
     std::vector<uint8_t> fn_used_id(next_id_, 0u);
+    std::vector<uint8_t> dead_private_var(next_id_, 0u);
+    bool has_dead_private_vars = false;
     const auto &fn_stream = sections_[static_cast<size_t>(SpvSection::Functions)];
     if (!fn_stream.empty()) {
         const uint32_t *fd = fn_stream.data();
         const uint32_t fn_len = fn_stream.size();
+
+        // Collect invocation-local OpVariables: Private (in TypesConstsGlobals) and
+        // Function (in Functions). Also guard against any unexpected reference in
+        // TypesConstsGlobals outside the OpVariable definition itself.
+        std::vector<uint8_t> is_local_var(next_id_, 0u);
+        std::vector<uint8_t> tcg_escaped(next_id_, 0u);
+        {
+            const auto &tcg = sections_[static_cast<size_t>(SpvSection::TypesConstsGlobals)];
+            const uint32_t *td = tcg.data();
+            const uint32_t tn = tcg.size();
+            for (uint32_t i = 0u; i < tn;) {
+                const uint32_t wc = td[i] >> 16u;
+                const uint32_t op = td[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > tn) break;
+                if (op == static_cast<uint32_t>(spv::Op::OpVariable) && wc >= 4u &&
+                    td[i + 3u] == static_cast<uint32_t>(spv::StorageClass::Private)) {
+                    const uint32_t var_id = td[i + 2u];
+                    if (var_id < next_id_) is_local_var[var_id] = 1u;
+                } else {
+                    for (uint32_t k = 1u; k < wc; ++k) {
+                        const uint32_t w = td[i + k];
+                        if (w < next_id_) tcg_escaped[w] = 1u;
+                    }
+                }
+                i += wc;
+            }
+        }
+
+        std::vector<uint32_t> insn_offsets;
+        insn_offsets.reserve(fn_len / 4u + 1u);
         std::vector<uint32_t> occ(next_id_, 0u);
         auto count_section_ids = [&](SpvSection sec) {
             const auto &st = sections_[static_cast<size_t>(sec)];
@@ -1077,13 +1165,42 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
         count_section_ids(SpvSection::DebugNames);
         count_section_ids(SpvSection::Annotations);
 
+        for (uint32_t i = 0u; i < fn_len;) {
+            const uint32_t wc = fd[i] >> 16u;
+            const uint32_t op = fd[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > fn_len) break;
+            insn_offsets.push_back(i);
+            if (op == static_cast<uint32_t>(spv::Op::OpVariable) && wc >= 4u &&
+                fd[i + 3u] == static_cast<uint32_t>(spv::StorageClass::Function)) {
+                const uint32_t var_id = fd[i + 2u];
+                if (var_id < next_id_) is_local_var[var_id] = 1u;
+            }
+            for (uint32_t k = 1u; k < wc; ++k) {
+                const uint32_t w = fd[i + k];
+                if (w < next_id_) ++occ[w];
+            }
+            i += wc;
+        }
+
         const uint32_t glsl_set_raw = glsl_ext_id_.raw();
-        auto is_pure_dce_op = [glsl_set_raw](const uint32_t *insn, uint32_t op, uint32_t wc,
-                                             uint32_t *out_id_start, uint32_t *out_id_end) -> bool {
+        auto is_pure_dce_op = [glsl_set_raw, &is_local_var, next_id = next_id_](
+                                  const uint32_t *insn, uint32_t op, uint32_t wc,
+                                  uint32_t *out_id_start, uint32_t *out_id_end) -> bool {
             *out_id_start = 3u;
             switch (static_cast<spv::Op>(op)) {
+                case spv::Op::OpLoad:
+                    // Non-volatile load from an invocation-local (Private/Function)
+                    // OpVariable has no side effects and is pure if its result is unused.
+                    if (wc == 4u && insn[3u] < next_id && is_local_var[insn[3u]] != 0u) {
+                        *out_id_end = 4u;
+                        return true;
+                    }
+                    return false;
                 case spv::Op::OpBitcast:
                 case spv::Op::OpFNegate:
+                case spv::Op::OpSNegate:
+                case spv::Op::OpNot:
+                case spv::Op::OpLogicalNot:
                 case spv::Op::OpUConvert:
                 case spv::Op::OpSConvert:
                 case spv::Op::OpFConvert:
@@ -1101,11 +1218,17 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
                     // Word 3 is composite ID; words 4..wc-1 are literal indices.
                     if (wc >= 5u) { *out_id_end = 4u; return true; }
                     return false;
+                case spv::Op::OpVectorShuffle:
+                case spv::Op::OpCompositeInsert:
+                    // Words 3..4 are IDs; words 5..wc-1 are literal indices.
+                    if (wc >= 6u) { *out_id_end = 5u; return true; }
+                    return false;
                 case spv::Op::OpBitwiseAnd:
                 case spv::Op::OpBitwiseOr:
                 case spv::Op::OpBitwiseXor:
                 case spv::Op::OpShiftLeftLogical:
                 case spv::Op::OpShiftRightLogical:
+                case spv::Op::OpShiftRightArithmetic:
                 case spv::Op::OpIAdd:
                 case spv::Op::OpISub:
                 case spv::Op::OpIMul:
@@ -1113,11 +1236,33 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
                 case spv::Op::OpFSub:
                 case spv::Op::OpFMul:
                 case spv::Op::OpFDiv:
+                case spv::Op::OpLogicalAnd:
+                case spv::Op::OpLogicalOr:
+                case spv::Op::OpIEqual:
+                case spv::Op::OpINotEqual:
+                case spv::Op::OpULessThan:
+                case spv::Op::OpUGreaterThan:
+                case spv::Op::OpULessThanEqual:
+                case spv::Op::OpUGreaterThanEqual:
+                case spv::Op::OpSLessThan:
+                case spv::Op::OpSGreaterThan:
+                case spv::Op::OpSLessThanEqual:
+                case spv::Op::OpSGreaterThanEqual:
+                case spv::Op::OpFOrdEqual:
+                case spv::Op::OpFOrdNotEqual:
+                case spv::Op::OpFOrdLessThan:
+                case spv::Op::OpFOrdGreaterThan:
+                case spv::Op::OpFOrdLessThanEqual:
+                case spv::Op::OpFOrdGreaterThanEqual:
                     if (wc == 5u) { *out_id_end = 5u; return true; }
                     return false;
                 case spv::Op::OpBitFieldUExtract:
+                case spv::Op::OpBitFieldSExtract:
                 case spv::Op::OpSelect:
                     if (wc == 6u) { *out_id_end = 6u; return true; }
+                    return false;
+                case spv::Op::OpBitFieldInsert:
+                    if (wc == 7u) { *out_id_end = 7u; return true; }
                     return false;
                 case spv::Op::OpExtInst:
                     if (wc >= 5u && glsl_set_raw != 0u && insn[3u] == glsl_set_raw &&
@@ -1132,72 +1277,111 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
             }
         };
 
-        std::vector<uint32_t> pure_offsets;
-        for (uint32_t i = 0u; i < fn_len;) {
-            const uint32_t wc = fd[i] >> 16u;
-            const uint32_t op = fd[i] & 0xFFFFu;
-            if (wc == 0u || i + wc > fn_len) break;
-            uint32_t id_start = 3u, id_end = 0u;
-            if (is_pure_dce_op(fd + i, op, wc, &id_start, &id_end)) {
-                pure_offsets.push_back(i);
-            }
-            for (uint32_t k = 1u; k < wc; ++k) {
-                const uint32_t w = fd[i + k];
-                if (w < next_id_) ++occ[w];
-            }
-            i += wc;
-        }
-
-        // Fixed-point dead pure-instruction marking (reverse pass handles chains cleanly).
-        std::vector<uint8_t> dead_id(next_id_, 0u);
+        const size_t n_insns = insn_offsets.size();
+        std::vector<uint8_t> dead_insn(n_insns, 0u);
+        std::vector<uint8_t> local_var_escaped(next_id_, 0u);
         bool changed = true;
         for (int pass = 0; pass < 8 && changed; ++pass) {
             changed = false;
-            for (auto rit = pure_offsets.rbegin(); rit != pure_offsets.rend(); ++rit) {
-                const uint32_t off = *rit;
+
+            // Step 1: Identify write-only Private/Function OpVariables (only used as
+            // word 1 pointer target of OpStore, never read or address-taken) and strip
+            // their dead OpStores so feeding pure ALU/load chains also die in Step 2.
+            std::copy(tcg_escaped.begin(), tcg_escaped.end(), local_var_escaped.begin());
+            for (size_t idx = 0u; idx < n_insns; ++idx) {
+                if (dead_insn[idx] != 0u) continue;
+                const uint32_t off = insn_offsets[idx];
                 const uint32_t wc = fd[off] >> 16u;
                 const uint32_t op = fd[off] & 0xFFFFu;
-                uint32_t id_start = 3u, id_end = 0u;
-                if (!is_pure_dce_op(fd + off, op, wc, &id_start, &id_end)) continue;
-                const uint32_t res_id = fd[off + 2u];
-                if (res_id < next_id_ && dead_id[res_id] == 0u && occ[res_id] == 1u) {
-                    dead_id[res_id] = 1u;
-                    occ[res_id] = 0u;
-                    for (uint32_t k = id_start; k < id_end; ++k) {
-                        const uint32_t op_id = fd[off + k];
-                        if (op_id < next_id_ && occ[op_id] > 0u) --occ[op_id];
-                    }
-                    changed = true;
+                if (op == static_cast<uint32_t>(spv::Op::OpVariable)) continue;
+                const uint32_t k_start = (op == static_cast<uint32_t>(spv::Op::OpStore) && wc >= 3u) ? 2u : 1u;
+                for (uint32_t k = k_start; k < wc; ++k) {
+                    const uint32_t w = fd[off + k];
+                    if (w < next_id_) local_var_escaped[w] = 1u;
                 }
+            }
+            for (size_t idx = 0u; idx < n_insns; ++idx) {
+                if (dead_insn[idx] != 0u) continue;
+                const uint32_t off = insn_offsets[idx];
+                const uint32_t wc = fd[off] >> 16u;
+                const uint32_t op = fd[off] & 0xFFFFu;
+                if (op == static_cast<uint32_t>(spv::Op::OpStore) && wc >= 3u) {
+                    const uint32_t ptr_id = fd[off + 1u];
+                    if (ptr_id < next_id_ && is_local_var[ptr_id] != 0u &&
+                        local_var_escaped[ptr_id] == 0u) {
+                        dead_insn[idx] = 1u;
+                        for (uint32_t k = 1u; k < wc; ++k) {
+                            const uint32_t op_id = fd[off + k];
+                            if (op_id < next_id_ && occ[op_id] > 0u) --occ[op_id];
+                        }
+                        changed = true;
+                    }
+                }
+            }
+
+            // Step 2: Fixed-point dead pure-instruction marking (reverse pass handles
+            // chains cleanly, including dead non-volatile Private/Function OpLoads).
+            bool pure_changed = true;
+            for (int sub = 0; sub < 8 && pure_changed; ++sub) {
+                pure_changed = false;
+                for (size_t ridx = n_insns; ridx-- > 0u;) {
+                    if (dead_insn[ridx] != 0u) continue;
+                    const uint32_t off = insn_offsets[ridx];
+                    const uint32_t wc = fd[off] >> 16u;
+                    const uint32_t op = fd[off] & 0xFFFFu;
+                    uint32_t id_start = 3u, id_end = 0u;
+                    if (!is_pure_dce_op(fd + off, op, wc, &id_start, &id_end)) continue;
+                    const uint32_t res_id = fd[off + 2u];
+                    if (res_id < next_id_ && occ[res_id] == 1u) {
+                        dead_insn[ridx] = 1u;
+                        occ[res_id] = 0u;
+                        for (uint32_t k = id_start; k < id_end; ++k) {
+                            const uint32_t op_id = fd[off + k];
+                            if (op_id < next_id_ && occ[op_id] > 0u) --occ[op_id];
+                        }
+                        pure_changed = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Collect all IDs still referenced by surviving non-OpVariable instructions
+        // so unused Function OpVariables and Private OpVariables can both be stripped.
+        for (size_t idx = 0u; idx < n_insns; ++idx) {
+            if (dead_insn[idx] != 0u) continue;
+            const uint32_t off = insn_offsets[idx];
+            const uint32_t wc = fd[off] >> 16u;
+            const uint32_t op = fd[off] & 0xFFFFu;
+            if (op == static_cast<uint32_t>(spv::Op::OpVariable) && wc >= 4u &&
+                fd[off + 3u] == static_cast<uint32_t>(spv::StorageClass::Function)) {
+                continue;
+            }
+            for (uint32_t k = 1u; k < wc; ++k) {
+                const uint32_t w = fd[off + k];
+                if (w < next_id_) fn_used_id[w] = 1u;
             }
         }
 
         pruned_fn.reserve(fn_len);
-        for (uint32_t i = 0u; i < fn_len;) {
-            const uint32_t wc = fd[i] >> 16u;
-            const uint32_t op = fd[i] & 0xFFFFu;
-            if (wc == 0u || i + wc > fn_len) break;
-            uint32_t id_start = 3u, id_end = 0u;
-            if (is_pure_dce_op(fd + i, op, wc, &id_start, &id_end)) {
-                const uint32_t res_id = fd[i + 2u];
-                if (res_id < next_id_ && dead_id[res_id] != 0u) {
-                    i += wc;
+        for (size_t idx = 0u; idx < n_insns; ++idx) {
+            if (dead_insn[idx] != 0u) continue;
+            const uint32_t off = insn_offsets[idx];
+            const uint32_t wc = fd[off] >> 16u;
+            const uint32_t op = fd[off] & 0xFFFFu;
+            if (op == static_cast<uint32_t>(spv::Op::OpVariable) && wc >= 4u &&
+                fd[off + 3u] == static_cast<uint32_t>(spv::StorageClass::Function)) {
+                const uint32_t var_id = fd[off + 2u];
+                if (var_id < next_id_ && fn_used_id[var_id] == 0u) {
+                    dead_private_var[var_id] = 1u;
+                    has_dead_private_vars = true;
                     continue;
                 }
             }
-            for (uint32_t k = 1u; k < wc; ++k) {
-                const uint32_t w = fd[i + k];
-                if (w < next_id_) fn_used_id[w] = 1u;
-            }
-            pruned_fn.insert(pruned_fn.end(), fd + i, fd + i + wc);
-            i += wc;
+            pruned_fn.insert(pruned_fn.end(), fd + off, fd + off + wc);
         }
-    }
 
-    // Identify unreferenced Private OpVariables (e.g. unused Valhall r0..r63 slots).
-    std::vector<uint8_t> dead_private_var(next_id_, 0u);
-    bool has_dead_private_vars = false;
-    if (!fn_stream.empty()) {
+        // Identify unreferenced / write-only Private OpVariables in TypesConstsGlobals.
         const auto &tcg = sections_[static_cast<size_t>(SpvSection::TypesConstsGlobals)];
         const uint32_t *td = tcg.data();
         const uint32_t tn = tcg.size();

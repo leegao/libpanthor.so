@@ -1856,9 +1856,95 @@ int main() {
         CHECK(count_op(spv, 12u /* OpExtInst */) == 1u);
         // Only 1 OpFNegate (duplicate CSEd, double-neg folded to x0).
         CHECK(count_op(spv, 127u /* OpFNegate */) == 1u);
-        // Only 2 OpVariable (buf + live_priv; dead_priv1 & dead_priv2 pruned).
+        // Only 1 OpVariable (buf): v233 per-BB store-to-load forwarding turns live_priv
+        // into a write-only Private var, so live_priv, dead_priv1 & dead_priv2 are all pruned!
+        CHECK(raw2 == raw);
+        CHECK(count_op(spv, 59u /* OpVariable */) == 1u);
+        std::printf("[PASS] v232 S4B.3 + v233 SPIR-V IR compaction (GLSL CSE, FNegate CSE/fold, pure ExtInst DCE, local var forwarding & pruning)\n");
+    }
+    /* v233 Pillar 2: Verify write-only Private/Function OpVariable + dead OpStore + dead
+     * local OpLoad + feeding ALU chain elimination, and cross-BB preservation of live locals. */
+    {
+        v2s::SpvModule mod;
+        mod.require_capability(v2s::spv::Capability::Shader);
+        mod.emit_memory_model(v2s::spv::AddressingModel::Logical, v2s::spv::MemoryModel::GLSL450);
+        const v2s::SpvTypeId t_void = mod.type_void();
+        const v2s::SpvTypeId t_u32 = mod.type_int(32u, false);
+        const v2s::SpvTypeId t_rta = mod.type_runtime_array(t_u32);
+        mod.decorate_u32(t_rta.as_id(), v2s::spv::Decoration::ArrayStride, 4u);
+        const v2s::SpvTypeId mtypes[1] = {t_rta};
+        const v2s::SpvTypeId t_ssbo = mod.type_struct(mtypes, 0x23301u);
+        mod.decorate(t_ssbo.as_id(), v2s::spv::Decoration::Block);
+        mod.member_decorate_u32(t_ssbo, 0u, v2s::spv::Decoration::Offset, 0u);
+        const v2s::SpvTypeId t_ptr_ssbo = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_ssbo);
+        const v2s::SpvTypeId t_ptr_u32 = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_u32);
+        const v2s::SpvTypeId t_ptr_priv = mod.type_pointer(v2s::spv::StorageClass::Private, t_u32);
+        const v2s::SpvTypeId t_ptr_fn = mod.type_pointer(v2s::spv::StorageClass::Function, t_u32);
+        const v2s::SpvId buf = mod.emit_global_variable(t_ptr_ssbo, v2s::spv::StorageClass::StorageBuffer);
+        mod.decorate_u32(buf, v2s::spv::Decoration::DescriptorSet, 0u);
+        mod.decorate_u32(buf, v2s::spv::Decoration::Binding, 0u);
+        const v2s::SpvId wo_priv = mod.emit_global_variable(t_ptr_priv, v2s::spv::StorageClass::Private);
+        const v2s::SpvId live_cross_bb_priv = mod.emit_global_variable(t_ptr_priv, v2s::spv::StorageClass::Private);
+        mod.set_debug_symbols(true);
+        mod.debug_name(wo_priv, "write_only_priv");
+        const v2s::SpvTypeId t_fn = mod.type_function(t_void);
+        const v2s::SpvId fn = mod.emit_function(t_void, v2s::spv::FunctionControlMask::None, t_fn.as_id());
+        const v2s::SpvId ifaces[3] = {buf, wo_priv, live_cross_bb_priv};
+        mod.emit_entry_point(v2s::spv::ExecutionModel::GLCompute, fn, "main", ifaces);
+        const uint32_t ls[3] = {1u, 1u, 1u};
+        mod.emit_execution_mode(fn, v2s::spv::ExecutionMode::LocalSize, ls);
+
+        const v2s::SpvLabelId bb0 = mod.alloc_label_id();
+        const v2s::SpvLabelId bb1 = mod.alloc_label_id();
+        mod.emit_label_id(bb0);
+        const v2s::SpvId wo_fn = mod.emit_function_variable(t_ptr_fn);
+        mod.debug_name(wo_fn, "write_only_fn");
+        const v2s::SpvId idx0[2] = {mod.const_u32(0u), mod.const_u32(0u)};
+        const v2s::SpvId p0 = mod.emit_access_chain(t_ptr_u32, buf, idx0);
+        const v2s::SpvId in_v = mod.emit_load(t_u32, p0);
+        // Write-only Private var fed by an otherwise-dead OpIAdd: both OpStore and OpIAdd must die.
+        const v2s::SpvId dead_calc = mod.emit_i_add(t_u32, in_v, mod.const_u32(77u));
+        mod.emit_store(wo_priv, dead_calc);
+        // Write-only Function var with a dead OpLoad in another BB: cascades to strip wo_fn too.
+        mod.emit_store(wo_fn, mod.emit_i_add(t_u32, in_v, mod.const_u32(99u)));
+        // Live cross-BB Private var: stored in bb0, loaded twice in bb1 (2nd load CSEs to 1st).
+        mod.emit_store(live_cross_bb_priv, in_v);
+        mod.emit_branch(bb1.as_id());
+
+        mod.emit_label_id(bb1);
+        const v2s::SpvId dead_fn_load = mod.emit_load(t_u32, wo_fn);
+        (void)dead_fn_load;
+        const v2s::SpvId l1 = mod.emit_load(t_u32, live_cross_bb_priv);
+        const v2s::SpvId l2 = mod.emit_load(t_u32, live_cross_bb_priv);
+        CHECK(l1 == l2);
+        const v2s::SpvId idx1[2] = {mod.const_u32(0u), mod.const_u32(1u)};
+        const v2s::SpvId p1 = mod.emit_access_chain(t_ptr_u32, buf, idx1);
+        mod.emit_store(p1, l2);
+        mod.emit_return();
+        mod.emit_function_end();
+
+        std::vector<uint32_t> spv;
+        CHECK(mod.finalize(spv));
+        validate_spv_or_die(spv, "v233_p2_write_only_local_var_and_bb_forwarding");
+        auto count_op = [](const std::vector<uint32_t> &s, uint16_t target_op) -> uint32_t {
+            uint32_t cnt = 0u;
+            for (size_t i = 5u; i < s.size();) {
+                uint32_t wc = s[i] >> 16;
+                if (wc == 0u) break;
+                if ((s[i] & 0xFFFFu) == target_op) ++cnt;
+                i += wc;
+            }
+            return cnt;
+        };
+        // Only buf + live_cross_bb_priv survive (wo_priv & wo_fn stripped).
         CHECK(count_op(spv, 59u /* OpVariable */) == 2u);
-        std::printf("[PASS] v232 S4B.3 SPIR-V IR compaction (GLSL CSE, FNegate CSE/fold, pure ExtInst DCE, dead Private OpVariable pruning)\n");
+        // Both dead OpIAdd producers stripped (0 OpIAdd left).
+        CHECK(count_op(spv, 128u /* OpIAdd */) == 0u);
+        // Only 2 OpStore survive (live_cross_bb_priv in bb0 + SSBO store in bb1).
+        CHECK(count_op(spv, 62u /* OpStore */) == 2u);
+        // Only 2 OpLoad survive (SSBO load in bb0 + 1 load of live_cross_bb_priv in bb1).
+        CHECK(count_op(spv, 61u /* OpLoad */) == 2u);
+        std::printf("[PASS] v233 Pillar 2 write-only Private/Function OpVariable + dead OpStore/OpLoad DCE & per-BB forwarding\n");
     }
     std::printf("ALL test_valhall2spirv_m4_mem CHECKS PASSED\n");
     return 0;

@@ -2125,8 +2125,11 @@ void VulkanRuntime::init_env_config() {
     env_.coalesce_draws = env_bool("VULKEND_COALESCE_DRAWS", true);
     env_.batch_msaa = env_bool("VULKEND_BATCH_MSAA", true);
     env_.lazy_d2h = env_bool("VULKEND_LAZY_D2H", true);
-    env_.lazy_no_mmap_d2h = env_bool("VULKEND_LAZY_NO_MMAP_D2H",
-                                     panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED);
+    /* Opt-in only (v233): defaulting ON in relaxed mode left NO_MMAP RTs
+     * dirty_on_gpu=true across CSF flush_external boundaries, triggering a
+     * sync-flush cascade (+78 flush_sync_wait / +1,337 ms rt_setup on going_under,
+     * +45 flush_compute / +174 ms exec_compute on son, and uma_va_flush_lf_skips=0). */
+    env_.lazy_no_mmap_d2h = env_bool("VULKEND_LAZY_NO_MMAP_D2H", false);
     env_.uma_zerocopy = env_bool("VULKEND_UMA_ZEROCOPY", true);
     env_.bo_gen_tracking = env_bool("VULKEND_BO_GEN_TRACKING", true);
     /* Default ON (host-verified on AMD RADV and Lavapipe); kill-switch via VULKEND_WRITE_WATCH=0. */
@@ -7439,6 +7442,13 @@ void VulkanRuntime::destroy_persist_radix_locked() {
     persist_radix_.l1.clear();
     persist_radix_.bda_gen = 0u;
     persist_radix_.as_nr = UINT32_MAX;
+    persist_radix_.uses_active_slab = false;
+    if (radix_active_slab_.size > 0u && ops.free_buffer) {
+        ops.free_buffer(&radix_active_slab_);
+    }
+    radix_active_slab_ = {};
+    radix_active_slab_off_ = 0u;
+    radix_active_slab_last_use_seq_ = 0u;
     for (auto &s : retired_radix_snapshots_) {
         free_slabs(s.l2_slabs);
     }
@@ -7473,6 +7483,9 @@ bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t
         persist_radix_.as_nr == as_nr &&
         persist_radix_.l1.size() == VULKEND_BDA_HASH_SLOTS) {
         persist_radix_.last_use_batch_seq = batch_seq_;
+        if (persist_radix_.uses_active_slab) {
+            radix_active_slab_last_use_seq_ = std::max(radix_active_slab_last_use_seq_, batch_seq_);
+        }
         std::memcpy(slots, persist_radix_.l1.data(), l1_bytes);
         if (fault_fb_words) fault_fb_words[6] = 1u;
         if (out_overflow) *out_overflow = 0u;
@@ -7516,8 +7529,8 @@ bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t
 
         if (!persist_radix_.l2_slabs.empty()) {
             retired_radix_snapshots_.push_back(std::move(persist_radix_));
-            persist_radix_ = PersistentRadixSnapshot{};
         }
+        persist_radix_ = PersistentRadixSnapshot{};
 
         PersistentRadixSnapshot next{};
         next.as_nr = as_nr;
@@ -7525,17 +7538,34 @@ bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t
         next.last_use_batch_seq = batch_seq_;
         next.l1.resize(VULKEND_BDA_HASH_SLOTS);
 
+        /* Monotonically sub-allocate L2 pages from a single shared 2 MiB active slab
+         * across cur_gen bumps so lazy UMA backfill does not trigger a fresh 2 MiB
+         * amdgpu_bo_alloc on every generation bump (v233). Only full slabs are rolled
+         * into next.l2_slabs and retired once batch_seq_ passes safe_margin. */
         static constexpr size_t kSlabBytes = 2u * 1024u * 1024u;
         struct SlabAllocCtx {
             PersistentRadixSnapshot *snap;
+            vulkend::runtime::GpuPtBuffer *active_slab;
+            size_t *active_off;
+            uint64_t *active_last_use;
+            uint64_t batch_seq;
             std::vector<vulkend::runtime::GpuPtBuffer> *free_slabs;
             vulkend::runtime::GpuPtBufferOps *ops;
-        } sctx{&next, &free_radix_l2_slabs_, &ops};
+        } sctx{&next, &radix_active_slab_, &radix_active_slab_off_,
+               &radix_active_slab_last_use_seq_, batch_seq_, &free_radix_l2_slabs_, &ops};
         auto slab_alloc_cb = [](void *user, size_t bytes, void **out_cpu, uint64_t *out_bda) -> bool {
             auto *c = static_cast<SlabAllocCtx *>(user);
             const size_t aligned = (bytes + 63u) & ~static_cast<size_t>(63u);
-            if (c->snap->l2_slabs.empty() ||
-                c->snap->l2_slab_off + aligned > c->snap->l2_slabs.back().size) {
+            if (c->active_slab->size == 0u ||
+                *c->active_off + aligned > c->active_slab->size) {
+                if (c->active_slab->size > 0u) {
+                    /* Transfer full slab to next.l2_slabs so it stays alive until
+                     * next (and every earlier snapshot that sub-allocated from it)
+                     * passes safe_margin. */
+                    c->snap->l2_slabs.push_back(*c->active_slab);
+                    *c->active_slab = {};
+                    *c->active_off = 0u;
+                }
                 vulkend::runtime::GpuPtBuffer buf{};
                 if (!c->free_slabs->empty() && c->free_slabs->back().size >= aligned) {
                     buf = c->free_slabs->back();
@@ -7547,13 +7577,15 @@ bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t
                         return false;
                     }
                 }
-                c->snap->l2_slabs.push_back(buf);
-                c->snap->l2_slab_off = 0u;
+                *c->active_slab = buf;
+                *c->active_off = 0u;
+                *c->active_last_use = c->batch_seq;
             }
-            auto &cur = c->snap->l2_slabs.back();
-            *out_cpu = static_cast<uint8_t *>(cur.mapped) + c->snap->l2_slab_off;
-            *out_bda = cur.bda + static_cast<uint64_t>(c->snap->l2_slab_off);
-            c->snap->l2_slab_off += aligned;
+            *out_cpu = static_cast<uint8_t *>(c->active_slab->mapped) + *c->active_off;
+            *out_bda = c->active_slab->bda + static_cast<uint64_t>(*c->active_off);
+            *c->active_off += aligned;
+            *c->active_last_use = std::max(*c->active_last_use, c->batch_seq);
+            c->snap->uses_active_slab = true;
             return true;
         };
 
@@ -7566,9 +7598,10 @@ bool VulkanRuntime::fill_bda_radix_table(uint32_t as_nr, vulkend_bda_hash_slot_t
             if (out_overflow) *out_overflow = 0u;
             return true;
         }
-        /* Release partial slabs back to free-list before falling back to arena. */
-        for (auto &slab : next.l2_slabs) {
-            free_radix_l2_slabs_.push_back(slab);
+        /* Retire any rolled-over slabs safely (they may still hold live earlier snapshots). */
+        if (!next.l2_slabs.empty()) {
+            next.last_use_batch_seq = std::max(batch_seq_, radix_active_slab_last_use_seq_);
+            retired_radix_snapshots_.push_back(std::move(next));
         }
     }
 
@@ -9476,7 +9509,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         }
     }
 
-    if (!use_async || do_lockstep || (pso.uses_bda && has_dirty_resident_surfaces_locked())) {
+    if (!use_async || do_lockstep ||
+        (pso.uses_bda && has_dirty_resident_surfaces_locked(/*skip_msaa_layered=*/true))) {
         bool flushed = flush_batch_locked(stats, true, true, nullptr, FlushReason::kCompute);
         destroy_imported();
         if (!flushed) {

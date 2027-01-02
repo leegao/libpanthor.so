@@ -190,6 +190,12 @@ public:
     /** Per-BB CSE + double-negation folding for OpFNegate (v232 S4B.3). */
     SpvId emit_f_negate(SpvTypeId result_type, SpvId operand);
 
+    /** Per-BB store-to-load & redundant-load forwarding for unaliased Private/Function OpVariables (v233). */
+    SpvId emit_load(SpvTypeId result_type,
+                    SpvId pointer,
+                    std::optional<spv::MemoryAccessMask> memoryaccess = std::nullopt,
+                    std::span<const uint32_t> extra_words = {});
+
     /** Registers a capability and its transitive grammar closure (capabilities + extension). */
     void require_capability(spv::Capability cap);
 
@@ -343,13 +349,25 @@ private:
             return static_cast<size_t>(h);
         }
     };
+    void mark_trackable_local_var(uint32_t raw_id) noexcept {
+        if (raw_id >= trackable_local_var_.size()) {
+            trackable_local_var_.resize(static_cast<size_t>(raw_id) + 256u, 0u);
+        }
+        trackable_local_var_[raw_id] = 1u;
+    }
+    bool is_trackable_local_var(uint32_t raw_id) const noexcept {
+        return raw_id < trackable_local_var_.size() && trackable_local_var_[raw_id] != 0u;
+    }
     void clear_block_cse() noexcept {
         block_bitcast_cse_.clear();
         block_ac_cse_.clear();
         block_alu_cse_.clear();
         block_fneg_src_.clear();
+        block_var_val_.clear();
     }
 
+    std::vector<uint8_t> trackable_local_var_;
+    std::unordered_map<uint32_t, SpvId> block_var_val_;
     std::unordered_map<uint32_t, BitcastDef> bitcast_def_;
     std::unordered_map<uint64_t, SpvId> block_bitcast_cse_;
     std::unordered_map<AccessChainKey, SpvId, AccessChainKeyHash> block_ac_cse_;

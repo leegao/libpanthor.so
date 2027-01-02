@@ -31,7 +31,7 @@ on:
       warmup_seconds:
         description: 'Max seconds for per-config cache warmup run before measured replay (0 to disable)'
         required: false
-        default: '60'
+        default: '150'
         type: string
       dump_shaders:
         description: 'Dump all emitted valhall2spirv .spv/.bin shaders and run standalone LVP compile bench'
@@ -276,7 +276,7 @@ jobs:
           SAMPLE_FILE: ${{ inputs.sample_file || 'going_under_radv_f12_5f_nobcn.gfxr.tar.xz' }}
           SCREENSHOT_FRAMES: ${{ inputs.screenshot_frames || '1-4' }}
           TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '600' }}
-          WARMUP_SECONDS: ${{ inputs.warmup_seconds || '60' }}
+          WARMUP_SECONDS: ${{ inputs.warmup_seconds || '150' }}
           DUMP_SHADERS: ${{ inputs.dump_shaders }}
           ENABLE_PERF: ${{ inputs.enable_perf }}
           ENABLE_PERFETTO: ${{ inputs.enable_perfetto }}
@@ -327,9 +327,13 @@ jobs:
             local OUT_DIR="$PWD/prof_out/${LABEL}"
 
             echo "::group::Config ${LABEL^^}: driver=${DRIVER} direct_desc_fastpath=${DIRECT_DESC_FASTPATH}"
-            mkdir -p "$OUT_DIR/screenshots" "$OUT_DIR/shaders"
+            mkdir -p "$OUT_DIR/screenshots" "$OUT_DIR/shaders" "$OUT_DIR/_mesa_cache" "$OUT_DIR/_spv_cache"
 
             (
+              # Isolate Mesa LLVM/Gallium and valhall2spirv disk caches per A/B config so
+              # Config A never warms Config B's cache (v233 A/B confounder fix).
+              export MESA_SHADER_CACHE_DIR="$OUT_DIR/_mesa_cache"
+              export VULKEND_SPV_CACHE_DIR="$OUT_DIR/_spv_cache"
               export PANTHOR_EXEC_BACKEND=valhall2spirv
               export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0
               export PANTHOR_VULKEND_LOCKSTEP=0

@@ -2298,8 +2298,12 @@ private:
         std::vector<vulkend::runtime::GpuPtBuffer> l2_slabs;
         size_t l2_slab_off = 0u;
         uint64_t last_use_batch_seq = 0u;
+        bool uses_active_slab = false;
     };
     PersistentRadixSnapshot persist_radix_;
+    vulkend::runtime::GpuPtBuffer radix_active_slab_{};
+    size_t radix_active_slab_off_ = 0u;
+    uint64_t radix_active_slab_last_use_seq_ = 0u;
     std::vector<PersistentRadixSnapshot> retired_radix_snapshots_;
     std::vector<vulkend::runtime::GpuPtBuffer> free_radix_l2_slabs_;
     static constexpr uint32_t kMaxGpuPtAs = 8u;
