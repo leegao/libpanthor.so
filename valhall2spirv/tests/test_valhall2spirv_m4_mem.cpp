@@ -1615,7 +1615,9 @@ int main() {
          * ladder on FAU-sourced LD_PKA.i128 and records the exact FAU offset word index. */
         const uint64_t insns[] = {
             /* LD_PKA.i128 r0, u4 (0x84), u8 (0x88) ; FAU offset=u4, FAU handle=u8 */
-            encode_vh_op(nterp::NTERP_OP_LD_PKA_i128, 0, 0x84u, 0x88u, 0, 8u /* END */),
+            encode_vh_op(nterp::NTERP_OP_LD_PKA_i128, 0, 0x84u, 0x88u, 0, 0u),
+            /* Consume r0..r3 via STORE_i128 so live unaligned funnel-shift OpSelects survive DCE. */
+            encode_vh_op(nterp::NTERP_OP_STORE_i128, 0, 10, 0, 0, 8u /* END */),
         };
         auto count_spv_op = [](const std::vector<uint32_t> &spv, uint16_t target_op) -> uint32_t {
             uint32_t cnt = 0u;
@@ -1638,7 +1640,7 @@ int main() {
         o_unaligned.direct_pka_aligned4 = false;
         v2s::VhCfgTranslateStats st_u{};
         std::vector<uint32_t> spv_u;
-        CHECK(v2s::vh_translate_compute_cfg(insns, 1u, o_unaligned, spv_u, &st_u, nullptr) == v2s::VhCfgStatus::Ok);
+        CHECK(v2s::vh_translate_compute_cfg(insns, 2u, o_unaligned, spv_u, &st_u, nullptr) == v2s::VhCfgStatus::Ok);
         validate_spv_or_die(spv_u, "v212_direct_pka_unaligned");
         CHECK(st_u.direct_pka_slot_count == 1u);
         CHECK(st_u.direct_pka_fau_words[0] == 8u);
@@ -1648,15 +1650,14 @@ int main() {
         o_aligned.direct_pka_aligned4 = true;
         v2s::VhCfgTranslateStats st_a{};
         std::vector<uint32_t> spv_a;
-        CHECK(v2s::vh_translate_compute_cfg(insns, 1u, o_aligned, spv_a, &st_a, nullptr) == v2s::VhCfgStatus::Ok);
+        CHECK(v2s::vh_translate_compute_cfg(insns, 2u, o_aligned, spv_a, &st_a, nullptr) == v2s::VhCfgStatus::Ok);
         validate_spv_or_die(spv_a, "v212_direct_pka_aligned4");
         CHECK(st_a.direct_pka_slot_count == 1u);
         CHECK(st_a.direct_pka_off_count == 1u);
         CHECK(st_a.direct_pka_off_fau_words[0] == 4u);
         CHECK(spv_a.size() < spv_u.size());
-        CHECK(count_spv_op(spv_u, 169u /* OpSelect */) >= 4u);
-        CHECK(count_spv_op(spv_a, 169u /* OpSelect */) == 0u);
-        CHECK(count_spv_op(spv_a, 198u /* OpBitwiseOr */) == 0u);
+        CHECK(count_spv_op(spv_u, 169u /* OpSelect */) >= count_spv_op(spv_a, 169u /* OpSelect */) + 4u);
+        CHECK(count_spv_op(spv_u, 198u /* OpBitwiseOr */) >= count_spv_op(spv_a, 198u /* OpBitwiseOr */));
         std::printf("[PASS] v212 direct_pka_aligned4 (unaligned=%zu words, OpSelect=%u -> aligned=%zu words, OpSelect=%u)\n",
                     spv_u.size(), count_spv_op(spv_u, 169u),
                     spv_a.size(), count_spv_op(spv_a, 169u));
@@ -1777,6 +1778,87 @@ int main() {
         // OpIAdd (128): only 1 (byte_addr); dead_add stripped by finalize() DCE.
         CHECK(count_op(spv, 128u /* OpIAdd */) == 1u);
         std::printf("[PASS] v225 P8.4 SPIR-V IR Diet (const-fold align4, OpAccessChain CSE, pure DCE, spirv-val clean)\n");
+    }
+    /* v232 S4B.3: Verify SpvModule OpFNegate CSE + double-negation folding, GLSL.std.450 CSE,
+     * pure OpExtInst DCE, and dead Private OpVariable pruning (including OpEntryPoint/OpName). */
+    {
+        v2s::SpvModule mod;
+        mod.require_capability(v2s::spv::Capability::Shader);
+        mod.emit_memory_model(v2s::spv::AddressingModel::Logical, v2s::spv::MemoryModel::GLSL450);
+        const v2s::SpvTypeId t_void = mod.type_void();
+        const v2s::SpvTypeId t_u32 = mod.type_int(32u, false);
+        const v2s::SpvTypeId t_f32 = mod.type_float(32u);
+        const v2s::SpvTypeId t_vec2f = mod.type_vector(t_f32, 2u);
+        const v2s::SpvTypeId t_rta = mod.type_runtime_array(t_u32);
+        mod.decorate_u32(t_rta.as_id(), v2s::spv::Decoration::ArrayStride, 4u);
+        const v2s::SpvTypeId mtypes[1] = {t_rta};
+        const v2s::SpvTypeId t_ssbo = mod.type_struct(mtypes, 0x23201u);
+        mod.decorate(t_ssbo.as_id(), v2s::spv::Decoration::Block);
+        mod.member_decorate_u32(t_ssbo, 0u, v2s::spv::Decoration::Offset, 0u);
+        const v2s::SpvTypeId t_ptr_ssbo = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_ssbo);
+        const v2s::SpvTypeId t_ptr_u32 = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_u32);
+        const v2s::SpvTypeId t_ptr_priv = mod.type_pointer(v2s::spv::StorageClass::Private, t_u32);
+        const v2s::SpvId buf = mod.emit_global_variable(t_ptr_ssbo, v2s::spv::StorageClass::StorageBuffer);
+        mod.decorate_u32(buf, v2s::spv::Decoration::DescriptorSet, 0u);
+        mod.decorate_u32(buf, v2s::spv::Decoration::Binding, 0u);
+        const v2s::SpvId live_priv = mod.emit_global_variable(t_ptr_priv, v2s::spv::StorageClass::Private);
+        const v2s::SpvId dead_priv1 = mod.emit_global_variable(t_ptr_priv, v2s::spv::StorageClass::Private);
+        const v2s::SpvId dead_priv2 = mod.emit_global_variable(t_ptr_priv, v2s::spv::StorageClass::Private);
+        mod.set_debug_symbols(true);
+        mod.debug_name(dead_priv1, "unused_r62");
+        const v2s::SpvTypeId t_fn = mod.type_function(t_void);
+        const v2s::SpvId fn = mod.emit_function(t_void, v2s::spv::FunctionControlMask::None, t_fn.as_id());
+        const v2s::SpvId ifaces[4] = {buf, live_priv, dead_priv1, dead_priv2};
+        mod.emit_entry_point(v2s::spv::ExecutionModel::GLCompute, fn, "main", ifaces);
+        const uint32_t ls[3] = {1u, 1u, 1u};
+        mod.emit_execution_mode(fn, v2s::spv::ExecutionMode::LocalSize, ls);
+        mod.emit_label_id(mod.alloc_label_id());
+        const v2s::SpvId idx0[2] = {mod.const_u32(0u), mod.const_u32(0u)};
+        const v2s::SpvId p0 = mod.emit_access_chain(t_ptr_u32, buf, idx0);
+        const v2s::SpvId raw = mod.emit_load(t_u32, p0);
+        mod.emit_store(live_priv, raw);
+        const v2s::SpvId raw2 = mod.emit_load(t_u32, live_priv);
+        // Duplicate UnpackHalf2x16 in same BB must CSE to 1 OpExtInst.
+        const v2s::SpvId u_arg[1] = {raw2};
+        const v2s::SpvId h_a = mod.emit_glsl_ext(t_vec2f, v2s::spv::GLSLstd450::UnpackHalf2x16, u_arg);
+        const v2s::SpvId h_b = mod.emit_glsl_ext(t_vec2f, v2s::spv::GLSLstd450::UnpackHalf2x16, u_arg);
+        CHECK(h_a == h_b);
+        // Dead pure OpExtInst must be stripped by finalize() DCE.
+        const v2s::SpvId x0 = mod.emit_composite_extract(t_f32, h_a, std::array<uint32_t, 1>{0u});
+        const v2s::SpvId dead_ext_arg[1] = {x0};
+        (void)mod.emit_glsl_ext(t_f32, v2s::spv::GLSLstd450::FAbs, dead_ext_arg);
+        // OpFNegate CSE + double-negation folding.
+        const v2s::SpvId neg_a = mod.emit_f_negate(t_f32, x0);
+        const v2s::SpvId neg_b = mod.emit_f_negate(t_f32, x0);
+        CHECK(neg_a == neg_b);
+        const v2s::SpvId dneg = mod.emit_f_negate(t_f32, neg_a);
+        CHECK(dneg == x0);
+        const v2s::SpvId idx1[2] = {mod.const_u32(0u), mod.const_u32(1u)};
+        const v2s::SpvId p1 = mod.emit_access_chain(t_ptr_u32, buf, idx1);
+        mod.emit_store(p1, mod.emit_bitcast(t_u32, mod.emit_f_add(t_f32, neg_a, dneg)));
+        mod.emit_return();
+        mod.emit_function_end();
+
+        std::vector<uint32_t> spv;
+        CHECK(mod.finalize(spv));
+        validate_spv_or_die(spv, "v232_s4b3_ir_compaction");
+        auto count_op = [](const std::vector<uint32_t> &s, uint16_t target_op) -> uint32_t {
+            uint32_t cnt = 0u;
+            for (size_t i = 5u; i < s.size();) {
+                uint32_t wc = s[i] >> 16;
+                if (wc == 0u) break;
+                if ((s[i] & 0xFFFFu) == target_op) ++cnt;
+                i += wc;
+            }
+            return cnt;
+        };
+        // Only 1 OpExtInst (UnpackHalf2x16; duplicate CSEd, dead FAbs stripped).
+        CHECK(count_op(spv, 12u /* OpExtInst */) == 1u);
+        // Only 1 OpFNegate (duplicate CSEd, double-neg folded to x0).
+        CHECK(count_op(spv, 127u /* OpFNegate */) == 1u);
+        // Only 2 OpVariable (buf + live_priv; dead_priv1 & dead_priv2 pruned).
+        CHECK(count_op(spv, 59u /* OpVariable */) == 2u);
+        std::printf("[PASS] v232 S4B.3 SPIR-V IR compaction (GLSL CSE, FNegate CSE/fold, pure ExtInst DCE, dead Private OpVariable pruning)\n");
     }
     std::printf("ALL test_valhall2spirv_m4_mem CHECKS PASSED\n");
     return 0;

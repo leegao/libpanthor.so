@@ -823,6 +823,7 @@ struct VulkendProfTotals {
     uint64_t msaa_g2g_tex_hits = 0;
     uint64_t msaa_def_ext_reused = 0;
     uint64_t msaa_d2h_skipped = 0;
+    uint64_t no_mmap_d2h_skipped = 0;
     uint64_t nb_occ = 0;
     uint64_t nb_ts = 0;
     uint64_t nb_indirect = 0;
@@ -978,6 +979,7 @@ struct VulkendEnvConfig {
     bool coalesce_draws = true;
     bool batch_msaa = true;
     bool lazy_d2h = true;
+    bool lazy_no_mmap_d2h = false;
     bool uma_zerocopy = true;
     bool bo_gen_tracking = true;
     bool write_watch = false;
@@ -2160,6 +2162,7 @@ private:
     bool ensure_mt_sec_workers_locked(uint32_t count);
     void destroy_mt_sec_workers_locked();
     static size_t calc_resident_surface_bytes(const ResidentSurfaceEntry &e);
+    bool is_surface_no_mmap_locked(const ResidentSurfaceEntry &e) const;
     bool has_dirty_resident_surfaces_locked(bool skip_msaa_layered = false) const;
     bool has_dirty_resident_surface_overlapping_locked(uint32_t as_nr, uint64_t va, size_t size_bytes) const;
     void record_uma_write_range_locked(uint32_t as_nr, uint64_t va, size_t len,
@@ -2229,6 +2232,7 @@ private:
     mutable std::atomic<uint64_t> tl_wake_us_[kTlWakeRingSize]{};
     std::vector<uint32_t> prof_wakeup_lags_us_;
     mutable std::atomic<uint64_t> prof_uma_lazy_imports_{0u};
+    mutable std::atomic<uint64_t> prof_relaxed_va_maps_{0u};
     bool srdt_planes_mapped_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
                                           const std::vector<vulkend::gpu::SrtTable> &tbls,
                                           bool check_tex, bool check_attr);
@@ -2271,11 +2275,15 @@ private:
     size_t drain_retired_bos_locked();
     uint64_t compute_active_retire_epoch_locked() const;
     void enforce_retired_backpressure_locked();
+    bool backfill_relaxed_span_uma_locked(uint32_t as_nr, uint64_t start_va,
+                                          size_t min_bytes) const;
     bool lookup_contig_run_fast_locked(uint32_t as_nr, uint64_t start_va, uint64_t end_va,
                                        uint32_t req_perms, uint64_t *out_bda,
                                        size_t *out_bytes) const;
     void index_resident_surface_bo_locked(ResidentSurfaceEntry &e);
     void erase_resident_surface_bo_locked(const ResidentSurfaceEntry &e);
+    mutable std::mutex flat_slab_mu_{};
+    std::atomic<bool> flat_slab_pool_ready_{false};
     vulkend::runtime::FlatSlabPool flat_slab_pool_{};
     vulkend::runtime::FlatDescriptorResolver flat_desc_resolver_{};
     std::unordered_map<FlatSurfaceBoKey, ResidentSurfaceKey, FlatSurfaceBoKeyHash> resident_surface_by_bo_;

@@ -273,11 +273,43 @@ SpvId SpvModule::import_glsl_std_450() {
     return glsl_ext_id_;
 }
 
+namespace {
+inline bool is_pure_glsl_std450_op(uint32_t ext_op) noexcept {
+    switch (static_cast<spv::GLSLstd450>(ext_op)) {
+        case spv::GLSLstd450::Modf:
+        case spv::GLSLstd450::Frexp:
+        case spv::GLSLstd450::InterpolateAtCentroid:
+        case spv::GLSLstd450::InterpolateAtSample:
+        case spv::GLSLstd450::InterpolateAtOffset:
+            return false;
+        default:
+            return true;
+    }
+}
+}  // namespace
+
 SpvId SpvModule::emit_glsl_ext(SpvTypeId result_type,
                                spv::GLSLstd450 op,
                                std::span<const SpvId> operands) {
+    const uint32_t ext_op = static_cast<uint32_t>(op);
+    const bool can_cse = !operands.empty() && operands.size() <= 3u && is_pure_glsl_std450_op(ext_op);
+    AluCseKey key{};
+    if (can_cse) {
+        key.op = 0x80000000u | ext_op;
+        key.result_type = result_type.raw();
+        key.a = operands[0].raw();
+        key.b = operands.size() > 1u ? operands[1].raw() : 0u;
+        key.c = operands.size() > 2u ? operands[2].raw() : 0u;
+        if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) {
+            return it->second;
+        }
+    }
     const SpvId set_id = import_glsl_std_450();
-    return emit_ext_inst(result_type, set_id, static_cast<uint32_t>(op), operands);
+    const SpvId res = emit_ext_inst(result_type, set_id, ext_op, operands);
+    if (can_cse && res.valid()) {
+        block_alu_cse_[key] = res;
+    }
+    return res;
 }
 
 SpvTypeId SpvModule::type_void() {
@@ -946,6 +978,24 @@ SpvId SpvModule::emit_i_sub(SpvTypeId result_type, SpvId operand_1, SpvId operan
     return res;
 }
 
+SpvId SpvModule::emit_f_negate(SpvTypeId result_type, SpvId operand) {
+    if (auto it = block_fneg_src_.find(operand.raw()); it != block_fneg_src_.end()) {
+        if (get_id_type(it->second) == result_type) {
+            return it->second;
+        }
+    }
+    const AluCseKey key{static_cast<uint32_t>(spv::Op::OpFNegate), result_type.raw(), operand.raw(), 0u, 0u};
+    if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) {
+        return it->second;
+    }
+    const SpvId res = SpvBuilderMixin<SpvModule>::emit_f_negate(result_type, operand);
+    if (res.valid()) {
+        block_alu_cse_[key] = res;
+        block_fneg_src_[res.raw()] = operand;
+    }
+    return res;
+}
+
 bool SpvModule::finalize(std::vector<uint32_t> &out) const {
     out.clear();
     if (arena_.oom()) return false;
@@ -1000,17 +1050,10 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
         out.insert(out.end(), ext_stream.data(), ext_stream.data() + ext_stream.size());
     }
 
-    // Sections 3..9 in strict SPIR-V §2.4 order (everything before Functions).
-    for (size_t s = static_cast<size_t>(SpvSection::ExtInstImports);
-         s < static_cast<size_t>(SpvSection::Functions); ++s) {
-        const auto &stream = sections_[s];
-        if (!stream.empty()) {
-            out.insert(out.end(), stream.data(), stream.data() + stream.size());
-        }
-    }
-
-    // Section 10 (Functions): strip dead OpBitcast instructions left unused after
-    // round-trip cancellation (e.g. f32 -> u32 -> f32 where the u32 intermediate has 0 uses).
+    // Section 10 (Functions) pre-pass: fixed-point pure-op DCE + live ID usage for
+    // dead Private OpVariable pruning (v232 S4B.3).
+    std::vector<uint32_t> pruned_fn;
+    std::vector<uint8_t> fn_used_id(next_id_, 0u);
     const auto &fn_stream = sections_[static_cast<size_t>(SpvSection::Functions)];
     if (!fn_stream.empty()) {
         const uint32_t *fd = fn_stream.data();
@@ -1034,12 +1077,24 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
         count_section_ids(SpvSection::DebugNames);
         count_section_ids(SpvSection::Annotations);
 
-        auto is_pure_dce_op = [](uint32_t op, uint32_t wc, uint32_t *out_id_end) -> bool {
+        const uint32_t glsl_set_raw = glsl_ext_id_.raw();
+        auto is_pure_dce_op = [glsl_set_raw](const uint32_t *insn, uint32_t op, uint32_t wc,
+                                             uint32_t *out_id_start, uint32_t *out_id_end) -> bool {
+            *out_id_start = 3u;
             switch (static_cast<spv::Op>(op)) {
                 case spv::Op::OpBitcast:
+                case spv::Op::OpFNegate:
+                case spv::Op::OpUConvert:
+                case spv::Op::OpSConvert:
+                case spv::Op::OpFConvert:
+                case spv::Op::OpConvertUToF:
+                case spv::Op::OpConvertSToF:
+                case spv::Op::OpConvertFToU:
+                case spv::Op::OpConvertFToS:
                     if (wc == 4u) { *out_id_end = 4u; return true; }
                     return false;
                 case spv::Op::OpAccessChain:
+                case spv::Op::OpCompositeConstruct:
                     if (wc >= 4u) { *out_id_end = wc; return true; }
                     return false;
                 case spv::Op::OpCompositeExtract:
@@ -1053,10 +1108,24 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
                 case spv::Op::OpShiftRightLogical:
                 case spv::Op::OpIAdd:
                 case spv::Op::OpISub:
+                case spv::Op::OpIMul:
+                case spv::Op::OpFAdd:
+                case spv::Op::OpFSub:
+                case spv::Op::OpFMul:
+                case spv::Op::OpFDiv:
                     if (wc == 5u) { *out_id_end = 5u; return true; }
                     return false;
                 case spv::Op::OpBitFieldUExtract:
+                case spv::Op::OpSelect:
                     if (wc == 6u) { *out_id_end = 6u; return true; }
+                    return false;
+                case spv::Op::OpExtInst:
+                    if (wc >= 5u && glsl_set_raw != 0u && insn[3u] == glsl_set_raw &&
+                        is_pure_glsl_std450_op(insn[4u])) {
+                        *out_id_start = 5u;
+                        *out_id_end = wc;
+                        return true;
+                    }
                     return false;
                 default:
                     return false;
@@ -1068,8 +1137,8 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
             const uint32_t wc = fd[i] >> 16u;
             const uint32_t op = fd[i] & 0xFFFFu;
             if (wc == 0u || i + wc > fn_len) break;
-            uint32_t id_end = 0u;
-            if (is_pure_dce_op(op, wc, &id_end)) {
+            uint32_t id_start = 3u, id_end = 0u;
+            if (is_pure_dce_op(fd + i, op, wc, &id_start, &id_end)) {
                 pure_offsets.push_back(i);
             }
             for (uint32_t k = 1u; k < wc; ++k) {
@@ -1088,13 +1157,13 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
                 const uint32_t off = *rit;
                 const uint32_t wc = fd[off] >> 16u;
                 const uint32_t op = fd[off] & 0xFFFFu;
-                uint32_t id_end = 0u;
-                if (!is_pure_dce_op(op, wc, &id_end)) continue;
+                uint32_t id_start = 3u, id_end = 0u;
+                if (!is_pure_dce_op(fd + off, op, wc, &id_start, &id_end)) continue;
                 const uint32_t res_id = fd[off + 2u];
                 if (res_id < next_id_ && dead_id[res_id] == 0u && occ[res_id] == 1u) {
                     dead_id[res_id] = 1u;
                     occ[res_id] = 0u;
-                    for (uint32_t k = 3u; k < id_end; ++k) {
+                    for (uint32_t k = id_start; k < id_end; ++k) {
                         const uint32_t op_id = fd[off + k];
                         if (op_id < next_id_ && occ[op_id] > 0u) --occ[op_id];
                     }
@@ -1103,21 +1172,140 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
             }
         }
 
+        pruned_fn.reserve(fn_len);
         for (uint32_t i = 0u; i < fn_len;) {
             const uint32_t wc = fd[i] >> 16u;
             const uint32_t op = fd[i] & 0xFFFFu;
             if (wc == 0u || i + wc > fn_len) break;
-            uint32_t id_end = 0u;
-            if (is_pure_dce_op(op, wc, &id_end)) {
+            uint32_t id_start = 3u, id_end = 0u;
+            if (is_pure_dce_op(fd + i, op, wc, &id_start, &id_end)) {
                 const uint32_t res_id = fd[i + 2u];
                 if (res_id < next_id_ && dead_id[res_id] != 0u) {
                     i += wc;
                     continue;
                 }
             }
-            out.insert(out.end(), fd + i, fd + i + wc);
+            for (uint32_t k = 1u; k < wc; ++k) {
+                const uint32_t w = fd[i + k];
+                if (w < next_id_) fn_used_id[w] = 1u;
+            }
+            pruned_fn.insert(pruned_fn.end(), fd + i, fd + i + wc);
             i += wc;
         }
+    }
+
+    // Identify unreferenced Private OpVariables (e.g. unused Valhall r0..r63 slots).
+    std::vector<uint8_t> dead_private_var(next_id_, 0u);
+    bool has_dead_private_vars = false;
+    if (!fn_stream.empty()) {
+        const auto &tcg = sections_[static_cast<size_t>(SpvSection::TypesConstsGlobals)];
+        const uint32_t *td = tcg.data();
+        const uint32_t tn = tcg.size();
+        for (uint32_t i = 0u; i < tn;) {
+            const uint32_t wc = td[i] >> 16u;
+            const uint32_t op = td[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > tn) break;
+            if (op == static_cast<uint32_t>(spv::Op::OpVariable) && wc >= 4u &&
+                td[i + 3u] == static_cast<uint32_t>(spv::StorageClass::Private)) {
+                const uint32_t var_id = td[i + 2u];
+                if (var_id < next_id_ && fn_used_id[var_id] == 0u) {
+                    dead_private_var[var_id] = 1u;
+                    has_dead_private_vars = true;
+                }
+            }
+            i += wc;
+        }
+    }
+
+    // Sections 3..9 in strict SPIR-V §2.4 order (everything before Functions).
+    for (size_t s = static_cast<size_t>(SpvSection::ExtInstImports);
+         s < static_cast<size_t>(SpvSection::Functions); ++s) {
+        const auto &stream = sections_[s];
+        if (stream.empty()) continue;
+        if (!has_dead_private_vars) {
+            out.insert(out.end(), stream.data(), stream.data() + stream.size());
+            continue;
+        }
+        const uint32_t *sd = stream.data();
+        const uint32_t sn = stream.size();
+        const SpvSection sec = static_cast<SpvSection>(s);
+        if (sec == SpvSection::EntryPoints) {
+            for (uint32_t i = 0u; i < sn;) {
+                const uint32_t wc = sd[i] >> 16u;
+                const uint32_t op = sd[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > sn) break;
+                if (op == static_cast<uint32_t>(spv::Op::OpEntryPoint) && wc >= 4u) {
+                    // OpEntryPoint: [header, exec_model, entry_id, name_words..., interface_ids...]
+                    uint32_t name_end = 3u;
+                    while (name_end < wc) {
+                        const uint32_t w = sd[i + name_end];
+                        ++name_end;
+                        if (((w & 0xFFu) == 0u) || (((w >> 8u) & 0xFFu) == 0u) ||
+                            (((w >> 16u) & 0xFFu) == 0u) || (((w >> 24u) & 0xFFu) == 0u)) {
+                            break;
+                        }
+                    }
+                    const size_t hdr_pos = out.size();
+                    out.insert(out.end(), sd + i, sd + i + name_end);
+                    uint32_t kept = name_end;
+                    for (uint32_t k = name_end; k < wc; ++k) {
+                        const uint32_t iface_id = sd[i + k];
+                        if (iface_id < next_id_ && dead_private_var[iface_id] != 0u) continue;
+                        out.push_back(iface_id);
+                        ++kept;
+                    }
+                    out[hdr_pos] = (kept << 16u) | op;
+                } else {
+                    out.insert(out.end(), sd + i, sd + i + wc);
+                }
+                i += wc;
+            }
+        } else if (sec == SpvSection::DebugNames) {
+            for (uint32_t i = 0u; i < sn;) {
+                const uint32_t wc = sd[i] >> 16u;
+                const uint32_t op = sd[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > sn) break;
+                if (op == static_cast<uint32_t>(spv::Op::OpName) && wc >= 2u &&
+                    sd[i + 1u] < next_id_ && dead_private_var[sd[i + 1u]] != 0u) {
+                    i += wc;
+                    continue;
+                }
+                out.insert(out.end(), sd + i, sd + i + wc);
+                i += wc;
+            }
+        } else if (sec == SpvSection::Annotations) {
+            for (uint32_t i = 0u; i < sn;) {
+                const uint32_t wc = sd[i] >> 16u;
+                const uint32_t op = sd[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > sn) break;
+                if (op == static_cast<uint32_t>(spv::Op::OpDecorate) && wc >= 2u &&
+                    sd[i + 1u] < next_id_ && dead_private_var[sd[i + 1u]] != 0u) {
+                    i += wc;
+                    continue;
+                }
+                out.insert(out.end(), sd + i, sd + i + wc);
+                i += wc;
+            }
+        } else if (sec == SpvSection::TypesConstsGlobals) {
+            for (uint32_t i = 0u; i < sn;) {
+                const uint32_t wc = sd[i] >> 16u;
+                const uint32_t op = sd[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > sn) break;
+                if (op == static_cast<uint32_t>(spv::Op::OpVariable) && wc >= 4u &&
+                    sd[i + 2u] < next_id_ && dead_private_var[sd[i + 2u]] != 0u) {
+                    i += wc;
+                    continue;
+                }
+                out.insert(out.end(), sd + i, sd + i + wc);
+                i += wc;
+            }
+        } else {
+            out.insert(out.end(), sd, sd + sn);
+        }
+    }
+
+    if (!pruned_fn.empty()) {
+        out.insert(out.end(), pruned_fn.begin(), pruned_fn.end());
     }
 
     if (out.size() * sizeof(uint32_t) > max_output_bytes_) {

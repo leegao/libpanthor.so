@@ -632,10 +632,13 @@ static uint64_t panthor_bo_gen_lookup_va_by_handle(uint32_t handle)
 	return va;
 }
 
+extern int panthor_get_mmu_mode(void) __attribute__((weak));
+
 static void panthor_bo_gen_mark_prime_exported(uint32_t handle)
 {
 	if (handle == 0)
 		return;
+	uint64_t flush_va0 = 0, flush_va1 = 0;
 	pthread_mutex_lock(&g_bo_gen_lock);
 	int free_idx = -1;
 	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
@@ -644,8 +647,14 @@ static void panthor_bo_gen_mark_prime_exported(uint32_t handle)
 				g_bo_gen_slots[i].is_prime_exported = true;
 				__atomic_fetch_add(&g_prime_export_gen, 1, __ATOMIC_RELEASE);
 				__atomic_fetch_add(&g_prime_exported_count, 1, __ATOMIC_RELEASE);
+				if (g_bo_gen_slots[i].va_end > g_bo_gen_slots[i].va_start) {
+					flush_va0 = g_bo_gen_slots[i].va_start;
+					flush_va1 = g_bo_gen_slots[i].va_end;
+				}
 			}
 			pthread_mutex_unlock(&g_bo_gen_lock);
+			if (flush_va1 > flush_va0 && nterp_csf_bridge_flush_va_range)
+				nterp_csf_bridge_flush_va_range(flush_va0, (size_t)(flush_va1 - flush_va0));
 			return;
 		}
 		if (!g_bo_gen_slots[i].in_use && free_idx < 0)
@@ -691,11 +700,15 @@ static void panthor_bo_gen_flush_vm_bind_unmaps(struct drm_file *filp,
 	const int as_nr = panthor_resolve_vm_as_locked(filp, vb->vm_id);
 	size_t stride = vb->ops.stride ? (size_t)vb->ops.stride : sizeof(struct drm_panthor_vm_bind_op);
 	const uint8_t *base = (const uint8_t *)(uintptr_t)vb->ops.array;
+	/* v232 S4B.2: In PANTHOR_MMU_MODE=relaxed (1), skip the synchronous pre-unmap
+	 * flush_va_range() GPU drain + D2H readback so notify_va_unmap() can execute
+	 * its Sprint 2 S2.4/S2.5 zero-wait discard-on-unmap + epoch-deferred retirement. */
+	const bool relaxed_mmu = (panthor_get_mmu_mode != NULL && panthor_get_mmu_mode() == 1);
 	for (uint32_t k = 0; k < vb->ops.count; k++) {
 		const struct drm_panthor_vm_bind_op *op =
 			(const struct drm_panthor_vm_bind_op *)(base + (size_t)k * stride);
 		if (op->bo_handle == 0 && op->size > 0) {
-			if (nterp_csf_bridge_flush_va_range)
+			if (!relaxed_mmu && nterp_csf_bridge_flush_va_range)
 				nterp_csf_bridge_flush_va_range(op->va, (size_t)op->size);
 			if (nterp_csf_bridge_notify_va_unmap)
 				nterp_csf_bridge_notify_va_unmap((as_nr >= 0) ? (uint32_t)as_nr : UINT32_MAX,
@@ -822,15 +835,24 @@ static void panthor_bo_gen_mark_mmapped(uint32_t handle)
 {
 	if (handle == 0)
 		return;
+	uint64_t flush_va0 = 0, flush_va1 = 0;
 	pthread_mutex_lock(&g_bo_gen_lock);
 	for (int i = 0; i < PANTHOR_BO_GEN_SLOTS; i++) {
 		if (g_bo_gen_slots[i].in_use && g_bo_gen_slots[i].handle == handle) {
+			if (!g_bo_gen_slots[i].ever_mmapped &&
+			    g_bo_gen_slots[i].va_end > g_bo_gen_slots[i].va_start) {
+				flush_va0 = g_bo_gen_slots[i].va_start;
+				flush_va1 = g_bo_gen_slots[i].va_end;
+			}
 			g_bo_gen_slots[i].ever_mmapped = true;
 			g_bo_gen_slots[i].write_gen++;
 			break;
 		}
 	}
 	pthread_mutex_unlock(&g_bo_gen_lock);
+	/* v232 S4B.1: Materialize any lazily-skipped D2H surface writeback before CPU mmap reads it. */
+	if (flush_va1 > flush_va0 && nterp_csf_bridge_flush_va_range)
+		nterp_csf_bridge_flush_va_range(flush_va0, (size_t)(flush_va1 - flush_va0));
 }
 
 static void panthor_bo_gen_on_vm_bind(const struct drm_panthor_vm_bind *vb)
@@ -980,7 +1002,8 @@ bool panthor_emu_lookup_bo_gen(uint64_t gpu_va, size_t len, uint64_t *out_gen, b
 			continue;
 		if (gpu_va >= g_bo_gen_slots[i].va_start && va_end <= g_bo_gen_slots[i].va_end) {
 			uint64_t g = g_bo_gen_slots[i].write_gen;
-			bool nm = g_bo_gen_slots[i].no_mmap || !g_bo_gen_slots[i].ever_mmapped;
+			bool nm = !g_bo_gen_slots[i].is_prime_exported &&
+				  (g_bo_gen_slots[i].no_mmap || !g_bo_gen_slots[i].ever_mmapped);
 			pthread_mutex_unlock(&g_bo_gen_lock);
 			if (!nm)
 				g ^= (__atomic_load_n(&g_panthor_bo_write_gen, __ATOMIC_ACQUIRE) << 32);

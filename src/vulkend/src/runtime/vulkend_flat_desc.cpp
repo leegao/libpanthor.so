@@ -37,6 +37,7 @@ void FlatDescriptorResolver::map_span(uint32_t as_nr,
                                       uint32_t perm_flags,
                                       uint64_t bo_base_offset) {
     if (as_nr >= kMaxAs || size_bytes == 0u) return;
+    std::lock_guard<std::mutex> lk(mu_);
     const uint64_t va_end = (static_cast<uint64_t>(size_bytes) >= UINT64_MAX - va_start)
                                 ? UINT64_MAX
                                 : (va_start + static_cast<uint64_t>(size_bytes));
@@ -111,14 +112,97 @@ void FlatDescriptorResolver::map_span(uint32_t as_nr,
     invalidate_mru(as_nr);
 }
 
+bool FlatDescriptorResolver::update_span_vk_backing(uint32_t as_nr,
+                                                    uint64_t va_start,
+                                                    size_t size_bytes,
+                                                    VkBuffer vk_buffer,
+                                                    uint64_t vk_bda,
+                                                    VkDeviceSize slab_offset,
+                                                    uint64_t bo_id,
+                                                    uint64_t bo_base_offset) {
+    if (as_nr >= kMaxAs || size_bytes == 0u || vk_bda == 0ULL) return false;
+    const uint64_t va_end = (static_cast<uint64_t>(size_bytes) >= UINT64_MAX - va_start)
+                                ? UINT64_MAX
+                                : (va_start + static_cast<uint64_t>(size_bytes));
+    if (va_end <= va_start) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto &vec = spans_[as_nr];
+    auto it = std::lower_bound(
+        vec.begin(), vec.end(), va_start,
+        [](const FlatDescSpan &s, uint64_t target) { return s.va_end <= target; });
+    bool updated = false;
+    while (it != vec.end() && it->va_start < va_end) {
+        if (it->va_start >= va_start && it->va_end <= va_end) {
+            const uint64_t delta = it->va_start - va_start;
+            it->vk_buffer = vk_buffer;
+            it->vk_bda = vk_bda + delta;
+            it->slab_offset = slab_offset + static_cast<VkDeviceSize>(delta);
+            if (bo_id != 0ULL) {
+                it->bo_id = bo_id;
+                it->bo_base_offset = bo_base_offset + delta;
+            }
+            updated = true;
+        } else if (it->va_start <= va_start && it->va_end >= va_end && it->vk_bda == 0ULL) {
+            /* Split partial coverage if a lazy UMA chunk covers a sub-range of a large span. */
+            const FlatDescSpan orig = *it;
+            std::vector<FlatDescSpan> repl;
+            if (orig.va_start < va_start) {
+                FlatDescSpan left = orig;
+                left.va_end = va_start;
+                repl.push_back(left);
+            }
+            FlatDescSpan mid = orig;
+            const uint64_t mid_shift = va_start - orig.va_start;
+            mid.va_start = va_start;
+            mid.va_end = va_end;
+            if (mid.host_ptr != nullptr) {
+                mid.host_ptr = static_cast<uint8_t *>(mid.host_ptr) + mid_shift;
+            }
+            mid.vk_buffer = vk_buffer;
+            mid.vk_bda = vk_bda;
+            mid.slab_offset = slab_offset;
+            if (bo_id != 0ULL) {
+                mid.bo_id = bo_id;
+                mid.bo_base_offset = bo_base_offset;
+            }
+            repl.push_back(mid);
+            if (orig.va_end > va_end) {
+                const uint64_t r_shift = va_end - orig.va_start;
+                FlatDescSpan right = orig;
+                right.va_start = va_end;
+                if (right.host_ptr != nullptr) {
+                    right.host_ptr = static_cast<uint8_t *>(right.host_ptr) + r_shift;
+                }
+                right.bo_base_offset += r_shift;
+                repl.push_back(right);
+            }
+            const auto pos = vec.erase(it);
+            vec.insert(pos, repl.begin(), repl.end());
+            updated = true;
+            break;
+        }
+        ++it;
+    }
+    if (updated) {
+        as_gen_[as_nr]++;
+        invalidate_mru(as_nr);
+    }
+    return updated;
+}
+
 void FlatDescriptorResolver::unmap_range(uint32_t as_nr, uint64_t va_start, size_t size_bytes) {
-    const bool is_clear_all = (va_start == 0ULL && size_bytes == SIZE_MAX);
+    std::lock_guard<std::mutex> lk(mu_);
     if (as_nr == UINT32_MAX) {
         for (uint32_t a = 0u; a < kMaxAs; ++a) {
-            unmap_range(a, va_start, size_bytes);
+            unmap_range_locked(a, va_start, size_bytes);
         }
         return;
     }
+    unmap_range_locked(as_nr, va_start, size_bytes);
+}
+
+void FlatDescriptorResolver::unmap_range_locked(uint32_t as_nr, uint64_t va_start, size_t size_bytes) {
+    const bool is_clear_all = (va_start == 0ULL && size_bytes == SIZE_MAX);
     if (as_nr >= kMaxAs || size_bytes == 0u) return;
 
     auto &vec = spans_[as_nr];
@@ -184,6 +268,7 @@ void FlatDescriptorResolver::unmap_range(uint32_t as_nr, uint64_t va_start, size
 }
 
 void FlatDescriptorResolver::clear_all() {
+    std::lock_guard<std::mutex> lk(mu_);
     for (uint32_t a = 0u; a < kMaxAs; ++a) {
         spans_[a].clear();
         as_gen_[a]++;
@@ -194,6 +279,7 @@ void FlatDescriptorResolver::clear_all() {
 
 void FlatDescriptorResolver::bump_write_gen(uint32_t as_nr, uint64_t va_start, size_t size_bytes) {
     if (as_nr >= kMaxAs || size_bytes == 0u) return;
+    std::lock_guard<std::mutex> lk(mu_);
     const uint64_t va_end = (static_cast<uint64_t>(size_bytes) >= UINT64_MAX - va_start)
                                 ? UINT64_MAX
                                 : (va_start + static_cast<uint64_t>(size_bytes));
@@ -210,6 +296,7 @@ void FlatDescriptorResolver::bump_write_gen(uint32_t as_nr, uint64_t va_start, s
 
 void FlatDescriptorResolver::bump_bo_write_gen(uint64_t bo_id) {
     if (bo_id == 0ULL) return;
+    std::lock_guard<std::mutex> lk(mu_);
     for (uint32_t a = 0u; a < kMaxAs; ++a) {
         for (auto &span : spans_[a]) {
             if (span.bo_id == bo_id) {
@@ -263,6 +350,7 @@ bool FlatDescriptorResolver::resolve_buffer_info(uint32_t as_nr,
                                                  uint32_t required_perms,
                                                  FlatBufferBinding *out) const {
     if (!out || size_bytes == 0u) return false;
+    std::lock_guard<std::mutex> lk(mu_);
     const size_t idx = find_span_index(as_nr, guest_va);
     if (idx == SIZE_MAX) return false;
 
@@ -313,6 +401,7 @@ bool FlatDescriptorResolver::lookup_contig_run(uint32_t as_nr,
                                                size_t *out_bytes,
                                                void **out_host_ptr) const {
     if (!out_bda || !out_bytes || max_end_va <= start_va) return false;
+    std::lock_guard<std::mutex> lk(mu_);
     const size_t idx = find_span_index(as_nr, start_va);
     if (idx == SIZE_MAX) return false;
 
@@ -351,6 +440,7 @@ bool FlatDescriptorResolver::resolve_host_span(uint32_t as_nr,
                                                void **out_host_ptr,
                                                size_t *out_avail_bytes) const {
     if (!out_host_ptr || !out_avail_bytes) return false;
+    std::lock_guard<std::mutex> lk(mu_);
     const size_t idx = find_span_index(as_nr, guest_va);
     if (idx == SIZE_MAX) return false;
 
@@ -390,6 +480,7 @@ bool FlatDescriptorResolver::lookup_bo_identity(uint32_t as_nr,
                                                 uint64_t *out_bo_offset,
                                                 uint64_t *out_write_gen,
                                                 void **out_host_ptr) const {
+    std::lock_guard<std::mutex> lk(mu_);
     const size_t idx = find_span_index(as_nr, guest_va);
     if (idx == SIZE_MAX) return false;
     const FlatDescSpan &s0 = spans_[as_nr][idx];
@@ -407,6 +498,7 @@ bool FlatDescriptorResolver::lookup_bo_identity(uint32_t as_nr,
 
 const FlatDescBindEntry *FlatDescriptorResolver::lookup_desc_binding(uint32_t as_nr,
                                                                      const FlatDescBindKey &key) const {
+    std::lock_guard<std::mutex> lk(mu_);
     if (as_nr >= kMaxAs) {
         desc_bind_misses_++;
         return nullptr;
@@ -423,6 +515,7 @@ const FlatDescBindEntry *FlatDescriptorResolver::lookup_desc_binding(uint32_t as
 
 void FlatDescriptorResolver::store_desc_binding(uint32_t as_nr, FlatDescBindEntry entry) {
     if (as_nr >= kMaxAs) return;
+    std::lock_guard<std::mutex> lk(mu_);
     entry.as_gen = as_gen_[as_nr];
     entry.lru_tick = ++desc_bind_lru_clock_;
     auto it = desc_bind_cache_.find(entry.key);
@@ -443,6 +536,7 @@ void FlatDescriptorResolver::store_desc_binding(uint32_t as_nr, FlatDescBindEntr
 }
 
 FlatDescResolverStats FlatDescriptorResolver::get_stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
     FlatDescResolverStats st{};
     st.mru_hits = mru_hits_;
     st.binary_hits = binary_hits_;
@@ -457,8 +551,8 @@ FlatDescResolverStats FlatDescriptorResolver::get_stats() const {
     for (const auto &v : spans_) total += v.size();
     st.active_spans = total;
     st.desc_bind_entries = desc_bind_cache_.size();
-    st.surf_zc_reads = surf_zc_reads_;
-    st.surf_zc_writes = surf_zc_writes_;
+    st.surf_zc_reads = surf_zc_reads_.load(std::memory_order_relaxed);
+    st.surf_zc_writes = surf_zc_writes_.load(std::memory_order_relaxed);
     return st;
 }
 

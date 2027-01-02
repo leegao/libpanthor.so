@@ -2,6 +2,8 @@
 #define VULKEND_FLAT_DESC_H
 
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -113,8 +115,10 @@ struct FlatDescResolverStats {
  * scans in PANTHOR_MMU_MODE=relaxed with a per-AS sorted non-overlapping span
  * table + 4-entry MRU cache and a 256-entry flat SRDT descriptor binding cache.
  *
- * Threading: Caller holds VulkanRuntime::exec_mu_ (same lock discipline as
- * gpu_pts_ and resident_surfaces_).
+ * Threading: Internally synchronized via a lightweight mutex (mu_) so
+ * notify_va_map() on the application thread (DRM_PANTHOR_VM_BIND) never
+ * contends with VulkanRuntime::exec_mu_ during shader compilation or draw
+ * recording (v232 Sprint 4B.2).
  */
 class FlatDescriptorResolver {
 public:
@@ -135,6 +139,20 @@ public:
                   uint64_t bo_id,
                   uint32_t perm_flags,
                   uint64_t bo_base_offset = 0ULL);
+
+    /**
+     * S4B.2: Backfills Vulkan buffer / BDA backing on an already-mapped span
+     * (e.g. after lazy udmabuf chunk import on first GPU BDA demand) while
+     * preserving existing perm_flags and write_gen.
+     */
+    bool update_span_vk_backing(uint32_t as_nr,
+                                uint64_t va_start,
+                                size_t size_bytes,
+                                VkBuffer vk_buffer,
+                                uint64_t vk_bda,
+                                VkDeviceSize slab_offset,
+                                uint64_t bo_id,
+                                uint64_t bo_base_offset);
 
     /**
      * Unmaps [va_start, va_start + size_bytes) in `as_nr` (splitting partial overlaps).
@@ -201,6 +219,7 @@ public:
 
     /** Returns the current mapping generation for `as_nr` (bumped on every map/unmap). */
     uint64_t as_generation(uint32_t as_nr) const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
         return (as_nr < kMaxAs) ? as_gen_[as_nr] : 0ULL;
     }
 
@@ -211,8 +230,8 @@ public:
     void store_desc_binding(uint32_t as_nr, FlatDescBindEntry entry);
 
     /** Records a zero-copy surface readback or writeback via resolve_host_span(). */
-    void note_surf_zc_read() const noexcept { surf_zc_reads_++; }
-    void note_surf_zc_write() const noexcept { surf_zc_writes_++; }
+    void note_surf_zc_read() const noexcept { surf_zc_reads_.fetch_add(1ULL, std::memory_order_relaxed); }
+    void note_surf_zc_write() const noexcept { surf_zc_writes_.fetch_add(1ULL, std::memory_order_relaxed); }
 
     /** Returns telemetry snapshot. */
     FlatDescResolverStats get_stats() const;
@@ -224,11 +243,13 @@ private:
         size_t span_index = SIZE_MAX;
     };
 
-    /** Finds index into spans_[as_nr] containing `va`, or SIZE_MAX if unmapped. */
+    /** Finds index into spans_[as_nr] containing `va`, or SIZE_MAX if unmapped. Caller holds mu_. */
     size_t find_span_index(uint32_t as_nr, uint64_t va) const;
+    void unmap_range_locked(uint32_t as_nr, uint64_t va_start, size_t size_bytes);
     void invalidate_mru(uint32_t as_nr) noexcept;
     void erase_desc_bind_for_as(uint32_t as_nr);
 
+    mutable std::mutex mu_{};
     std::array<std::vector<FlatDescSpan>, kMaxAs> spans_{};
     std::array<uint64_t, kMaxAs> as_gen_{};
     mutable std::array<std::array<MruSlot, kMruSize>, kMaxAs> mru_{};
@@ -248,8 +269,8 @@ private:
     uint64_t write_gen_bumps_ = 0ULL;
     mutable uint64_t desc_bind_hits_ = 0ULL;
     mutable uint64_t desc_bind_misses_ = 0ULL;
-    mutable uint64_t surf_zc_reads_ = 0ULL;
-    mutable uint64_t surf_zc_writes_ = 0ULL;
+    mutable std::atomic<uint64_t> surf_zc_reads_{0ULL};
+    mutable std::atomic<uint64_t> surf_zc_writes_{0ULL};
 };
 
 /**

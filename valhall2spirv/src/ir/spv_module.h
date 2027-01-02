@@ -187,6 +187,8 @@ public:
     SpvId emit_bitwise_xor(SpvTypeId result_type, SpvId operand_1, SpvId operand_2);
     SpvId emit_i_add(SpvTypeId result_type, SpvId operand_1, SpvId operand_2);
     SpvId emit_i_sub(SpvTypeId result_type, SpvId operand_1, SpvId operand_2);
+    /** Per-BB CSE + double-negation folding for OpFNegate (v232 S4B.3). */
+    SpvId emit_f_negate(SpvTypeId result_type, SpvId operand);
 
     /** Registers a capability and its transitive grammar closure (capabilities + extension). */
     void require_capability(spv::Capability cap);
@@ -345,12 +347,14 @@ private:
         block_bitcast_cse_.clear();
         block_ac_cse_.clear();
         block_alu_cse_.clear();
+        block_fneg_src_.clear();
     }
 
     std::unordered_map<uint32_t, BitcastDef> bitcast_def_;
     std::unordered_map<uint64_t, SpvId> block_bitcast_cse_;
     std::unordered_map<AccessChainKey, SpvId, AccessChainKeyHash> block_ac_cse_;
     std::unordered_map<AluCseKey, SpvId, AluCseKeyHash> block_alu_cse_;
+    std::unordered_map<uint32_t, SpvId> block_fneg_src_;
     SpvTypeId cached_t_u32_{0u};
     SpvTypeId cached_t_i32_{0u};
     SpvTypeId cached_t_f32_{0u};

@@ -14,6 +14,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -264,6 +265,50 @@ static void test_scoped_tls_flat_resolver_and_zc_counters() {
     std::printf("  [PASS] test_scoped_tls_flat_resolver_and_zc_counters\n");
 }
 
+static void test_v232_lazy_uma_backfill_and_concurrent_maps() {
+    using vulkend::runtime::FlatDescriptorResolver;
+    FlatDescriptorResolver r;
+    alignas(4096) uint8_t host_a[8192]{};
+    // Map span without VkBuffer/BDA (simulating v232 lazy UMA deferral on VM_BIND).
+    r.map_span(/*as_nr=*/0u, 0x80000000ULL, sizeof(host_a), host_a,
+               VK_NULL_HANDLE, 0ULL, 0u, 0xAA01ULL, 0x3u, 0ULL);
+    uint64_t bda = 0ULL;
+    size_t bytes = 0u;
+    assert(!r.lookup_contig_run(0u, 0x80000000ULL, 0x80002000ULL, 0x3u, &bda, &bytes));
+    void *hp = nullptr;
+    size_t avail = 0u;
+    assert(r.resolve_host_span(0u, 0x80000000ULL, 4096u, 0x3u, &hp, &avail));
+    assert(hp == host_a && avail == sizeof(host_a));
+    // Backfill VkBuffer/BDA on first GPU BDA demand.
+    const VkBuffer fake_buf = reinterpret_cast<VkBuffer>(uintptr_t{0xB00F1000ULL});
+    assert(r.update_span_vk_backing(0u, 0x80000000ULL, sizeof(host_a),
+                                    fake_buf, 0xF0000000ULL, 0x1000u, 0xBB02ULL, 0x1000ULL));
+    assert(r.lookup_contig_run(0u, 0x80000000ULL, 0x80002000ULL, 0x3u, &bda, &bytes));
+    assert(bda == 0xF0000000ULL && bytes == sizeof(host_a));
+
+    // Concurrent VM_BIND map_span writer vs MCU lookup_contig_run reader (S4B.2 lock decoupling).
+    std::thread writer([&]() {
+        for (uint64_t i = 0; i < 200; ++i) {
+            r.map_span(1u, 0x90000000ULL + i * 4096ULL, 4096u, host_a,
+                       fake_buf, 0xE0000000ULL + i * 4096ULL, i * 4096ULL, 0xCC00ULL + i, 0x3u, 0ULL);
+        }
+    });
+    std::thread reader([&]() {
+        for (uint64_t i = 0; i < 200; ++i) {
+            uint64_t ob = 0ULL;
+            size_t os = 0u;
+            (void)r.lookup_contig_run(1u, 0x90000000ULL + (i % 50u) * 4096ULL,
+                                      0x90000000ULL + (i % 50u + 1u) * 4096ULL, 0x1u, &ob, &os);
+        }
+    });
+    writer.join();
+    reader.join();
+    assert(r.lookup_contig_run(1u, 0x90000000ULL + 199ULL * 4096ULL,
+                               0x90000000ULL + 200ULL * 4096ULL, 0x3u, &bda, &bytes));
+    assert(bda == 0xE0000000ULL + 199ULL * 4096ULL && bytes == 4096u);
+    std::printf("  [PASS] test_v232_lazy_uma_backfill_and_concurrent_maps\n");
+}
+
 int main() {
     std::printf("Running Sprint 3/v231 test_vulkend_flat_srdt...\n");
     test_direct_buffer_binding_and_mru();
@@ -271,6 +316,7 @@ int main() {
     test_write_gen_and_cross_va_bo_aliasing();
     test_desc_binding_cache_and_host_span();
     test_scoped_tls_flat_resolver_and_zc_counters();
+    test_v232_lazy_uma_backfill_and_concurrent_maps();
     test_live_relaxed_device_smoke();
     std::printf("ALL test_vulkend_flat_srdt checks PASSED.\n");
     return 0;

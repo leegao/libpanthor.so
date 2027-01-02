@@ -3443,6 +3443,10 @@ bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
             std::find(only_keys->begin(), only_keys->end(), e.key) == only_keys->end()) {
             continue;
         }
+        if (skip_msaa_layered && !only_keys && !e.msaa_layered && is_surface_no_mmap_locked(e)) {
+            prof_totals_.no_mmap_d2h_skipped++;
+            continue;
+        }
         if (e.msaa_layered) {
             if (skip_msaa_layered && !only_keys) {
                 prof_totals_.msaa_d2h_skipped++;
