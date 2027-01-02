@@ -167,12 +167,168 @@ bool parse_hex_words(std::string_view csv, std::vector<uint64_t> &out) {
     return !out.empty();
 }
 
+bool json_find_value(const std::string &json, std::string_view key, size_t &val_pos) {
+    std::string needle = "\"";
+    needle.append(key);
+    needle.push_back('"');
+    size_t pos = 0;
+    while ((pos = json.find(needle, pos)) != std::string::npos) {
+        size_t after = pos + needle.size();
+        while (after < json.size() && (json[after] == ' ' || json[after] == '\t' || json[after] == '\r' || json[after] == '\n')) ++after;
+        if (after < json.size() && json[after] == ':') {
+            ++after;
+            while (after < json.size() && (json[after] == ' ' || json[after] == '\t' || json[after] == '\r' || json[after] == '\n')) ++after;
+            val_pos = after;
+            return true;
+        }
+        pos = after;
+    }
+    return false;
+}
+
+bool json_get_bool(const std::string &json, std::string_view key, bool &out) {
+    size_t p = 0;
+    if (!json_find_value(json, key, p)) return false;
+    if (json.compare(p, 4, "true") == 0) { out = true; return true; }
+    if (json.compare(p, 5, "false") == 0) { out = false; return true; }
+    return false;
+}
+
+bool json_get_u64(const std::string &json, std::string_view key, uint64_t &out) {
+    size_t p = 0;
+    if (!json_find_value(json, key, p)) return false;
+    if (json[p] == '"') {
+        ++p;
+        size_t end = json.find('"', p);
+        if (end == std::string::npos) return false;
+        std::string s = json.substr(p, end - p);
+        char *ep = nullptr;
+        out = std::strtoull(s.c_str(), &ep, 0);
+        return ep && *ep == '\0';
+    }
+    char *ep = nullptr;
+    out = std::strtoull(json.c_str() + p, &ep, 0);
+    return ep && ep != json.c_str() + p;
+}
+
+bool json_get_str(const std::string &json, std::string_view key, std::string &out) {
+    size_t p = 0;
+    if (!json_find_value(json, key, p) || p >= json.size() || json[p] != '"') return false;
+    ++p;
+    size_t end = json.find('"', p);
+    if (end == std::string::npos) return false;
+    out = json.substr(p, end - p);
+    return true;
+}
+
+bool json_get_u64_array(const std::string &json, std::string_view key, std::vector<uint64_t> &out) {
+    size_t p = 0;
+    if (!json_find_value(json, key, p) || p >= json.size() || json[p] != '[') return false;
+    ++p;
+    size_t close = json.find(']', p);
+    if (close == std::string::npos) return false;
+    out.clear();
+    const char *cur = json.c_str() + p;
+    const char *lim = json.c_str() + close;
+    while (cur < lim) {
+        while (cur < lim && (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n' || *cur == ',')) ++cur;
+        if (cur >= lim) break;
+        char *ep = nullptr;
+        uint64_t v = std::strtoull(cur, &ep, 0);
+        if (!ep || ep == cur) return false;
+        out.push_back(v);
+        cur = ep;
+    }
+    return true;
+}
+
+bool load_lift_opts_json(const std::string &path, v2s::VhCfgTranslateOptions &opts) {
+    std::ifstream ifs(path);
+    if (!ifs) return false;
+    std::string json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (json.empty()) return false;
+
+    opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+    opts.descriptor_layout = vulkend_default_descriptor_layout();
+
+    std::string stage_str;
+    if (json_get_str(json, "stage", stage_str)) {
+        if (stage_str == "vertex") opts.stage = v2s::VhShaderStage::Vertex;
+        else if (stage_str == "varying") { opts.stage = v2s::VhShaderStage::Vertex; opts.is_varying_only = true; }
+        else if (stage_str == "fragment") opts.stage = v2s::VhShaderStage::Fragment;
+        else if (stage_str == "blend") opts.stage = v2s::VhShaderStage::Blend;
+        else opts.stage = v2s::VhShaderStage::Compute;
+    }
+    uint64_t u = 0;
+    bool b = false;
+    std::vector<uint64_t> arr;
+    if (json_get_bool(json, "is_varying_only", b)) opts.is_varying_only = b;
+    if (json_get_u64(json, "gpu_arch", u)) opts.gpu_arch = static_cast<uint8_t>(u);
+    if (json_get_u64(json, "rt_count", u)) opts.rt_count = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "srt_ssbo_count", u)) opts.srt_ssbo_count = static_cast<uint32_t>(u);
+    if (json_get_u64_array(json, "workgroup_size", arr) && arr.size() >= 3u) {
+        opts.workgroup_size[0] = static_cast<uint32_t>(arr[0]);
+        opts.workgroup_size[1] = static_cast<uint32_t>(arr[1]);
+        opts.workgroup_size[2] = static_cast<uint32_t>(arr[2]);
+    }
+    if (json_get_u64(json, "wls_size_bytes", u)) opts.wls_size_bytes = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "tls_size_bytes", u)) opts.tls_size_bytes = static_cast<uint32_t>(u);
+    if (json_get_bool(json, "enable_bda_xlate_hook", b)) opts.enable_bda_xlate_hook = b;
+    if (json_get_bool(json, "early_fragment_tests", b)) opts.early_fragment_tests = b;
+    if (json_get_bool(json, "idvs_screen_space_pos", b)) opts.idvs_screen_space_pos = b;
+    if (json_get_bool(json, "idvs_depth_clamp_enable", b)) opts.idvs_depth_clamp_enable = b;
+    if (json_get_u64(json, "idvs_vary_fau_offset_words", u)) opts.idvs_vary_fau_offset_words = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "idvs_meta_fau_offset_words", u)) opts.idvs_meta_fau_offset_words = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "fs_frame_arg_fau_offset_words", u)) opts.fs_frame_arg_fau_offset_words = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "idvs_frag_var_f16_mask", u)) opts.idvs_frag_var_f16_mask = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "idvs_frag_var_mixed_flat_mask", u)) opts.idvs_frag_var_mixed_flat_mask = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "frag_rt_uint_mask", u)) opts.frag_rt_uint_mask = static_cast<uint8_t>(u);
+    if (json_get_u64_array(json, "frag_rt_swizzle", arr)) {
+        for (size_t i = 0; i < arr.size() && i < 8u; ++i) {
+            opts.frag_rt_swizzle[i] = static_cast<uint16_t>(arr[i] & 0xFFFu);
+        }
+    }
+    if (json_get_bool(json, "frag_use_bda_tex", b)) opts.frag_use_bda_tex = b;
+    if (json_get_u64(json, "tex_msaa_mask", u)) opts.tex_msaa_mask = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "tex_uint_mask", u)) opts.tex_uint_mask = static_cast<uint32_t>(u);
+    if (json_get_u64_array(json, "tex_msaa_log2", arr)) {
+        for (size_t i = 0; i < arr.size() && i < 32u; ++i) {
+            opts.tex_msaa_log2[i] = static_cast<uint8_t>(arr[i]);
+        }
+    }
+    if (json_get_bool(json, "vs_use_bda_attr", b)) opts.vs_use_bda_attr = b;
+    if (json_get_bool(json, "compute_vertex_stage", b)) opts.compute_vertex_stage = b;
+    if (json_get_u64(json, "spd_hw_preload_mask", u)) opts.spd_hw_preload_mask = static_cast<uint16_t>(u & 0xFFFFu);
+    if (json_get_u64(json, "spd_ftz_mode", u)) opts.spd_ftz_mode = static_cast<uint8_t>(u & 3u);
+    if (json_get_bool(json, "spd_suppress_nan", b)) opts.spd_suppress_nan = b;
+    if (json_get_bool(json, "spd_suppress_inf", b)) opts.spd_suppress_inf = b;
+    if (json_get_bool(json, "emit_float_controls", b)) opts.emit_float_controls = b;
+    if (json_get_bool(json, "enable_gpu_desc_walk", b)) opts.enable_gpu_desc_walk = b;
+    if (json_get_bool(json, "enable_bda_tlb", b)) opts.enable_bda_tlb = b;
+    if (json_get_bool(json, "enable_bda_tlb_subgroup", b)) opts.enable_bda_tlb_subgroup = b;
+    if (json_get_bool(json, "enable_direct_desc_fastpath", b)) opts.enable_direct_desc_fastpath = b;
+    if (json_get_bool(json, "direct_pka_aligned4", b)) opts.direct_pka_aligned4 = b;
+    if (json_get_u64(json, "fau_set", u)) opts.descriptor_layout.fau_set = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "fau_binding", u)) opts.descriptor_layout.fau_binding = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "bda_table_set", u)) opts.descriptor_layout.bda_table_set = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "bda_table_binding", u)) opts.descriptor_layout.bda_table_binding = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "fault_fb_set", u)) opts.descriptor_layout.fault_fb_set = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "fault_fb_binding", u)) opts.descriptor_layout.fault_fb_binding = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "srt_ssbo_set", u)) opts.descriptor_layout.srt_ssbo_set = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "srt_ssbo_base_binding", u)) opts.descriptor_layout.srt_ssbo_base_binding = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "tex_set", u)) opts.descriptor_layout.tex_set = static_cast<uint32_t>(u);
+    if (json_get_u64(json, "storage_img_set", u)) opts.descriptor_layout.storage_img_set = static_cast<uint32_t>(u);
+    opts.descriptor_layout.layout_valid = true;
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     std::string words_csv;
     std::string in_path;
     std::string out_path;
+    std::string opts_path;
     std::string smoke_kind;
     uint32_t stage = VH_STAGE_COMPUTE;
     uint32_t num_buffers = 2u;
@@ -199,6 +355,9 @@ int main(int argc, char **argv) {
             in_path = argv[++i];
         } else if (arg == "--out" && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (arg == "--opts" && i + 1 < argc) {
+            opts_path = argv[++i];
+            translate_cfg = true;
         } else if (arg == "--smoke-spv" && i + 1 < argc) {
             smoke_kind = argv[++i];
         } else if (arg == "--probe-alu") {
@@ -245,7 +404,7 @@ int main(int argc, char **argv) {
                 return 2;
             }
         } else {
-            std::fprintf(stderr, "Usage: v2s_cli (--words HEX,... | --in FILE | --smoke-spv KIND) [--probe-alu] [--arch N] [--debug-symbols] [--out FILE] [--stage S] [--buffers N] [--srt-set N] [--validate]\n");
+            std::fprintf(stderr, "Usage: v2s_cli (--words HEX,... | --in FILE | --smoke-spv KIND) [--opts lift_opts.json] [--probe-alu] [--arch N] [--debug-symbols] [--out FILE] [--stage S] [--buffers N] [--srt-set N] [--validate]\n");
             return 2;
         }
     }
@@ -338,7 +497,15 @@ int main(int argc, char **argv) {
         else if (stage == VH_STAGE_FRAGMENT) opts.stage = v2s::VhShaderStage::Fragment;
         else if (stage == VH_STAGE_BLEND) opts.stage = v2s::VhShaderStage::Blend;
         else opts.stage = v2s::VhShaderStage::Compute;
-        if (vulkend_bda) {
+        if (!opts_path.empty()) {
+            if (!load_lift_opts_json(opts_path, opts)) {
+                std::fprintf(stderr, "v2s_cli: failed to load --opts '%s'\n", opts_path.c_str());
+                return 2;
+            }
+            opts.debug_symbols = debug_symbols;
+            opts.force_state_machine = force_sm;
+            opts.fuzzer_trip_guard = trip_guard;
+        } else if (vulkend_bda) {
             opts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
             opts.descriptor_layout = vulkend_default_descriptor_layout();
             opts.srt_ssbo_count = num_buffers ? num_buffers : 16u;

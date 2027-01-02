@@ -2088,6 +2088,7 @@ void VulkanRuntime::init_env_config() {
     env_.async_sync = env_bool("VULKEND_ASYNC_SYNC", true);
     env_.gpu_detile = env_bool("VULKEND_GPU_DETILE", true);
     env_.spv_disk_cache = env_bool("VULKEND_SPV_DISK_CACHE", false);
+    env_.srdt_audit = env_bool("VULKEND_SRDT_AUDIT", false);
     env_.trace_subspans = env_bool("VULKEND_TRACE_SUBSPANS", false);
     if (const char *tj = std::getenv("VULKEND_TRACE_JSON"); tj && tj[0] != '\0') {
         env_.trace_json_path = tj;
@@ -2430,6 +2431,11 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
             ofs << "\"" << e.extra_keys[ai] << "\":" << e.extra_vals[ai];
             first_arg = false;
         }
+        if (e.site) {
+            if (!first_arg) ofs << ",";
+            ofs << "\"site\":\"" << e.site << "\"";
+            first_arg = false;
+        }
         ofs << "}},\n";
     }
     ofs << "  {\"name\":\"vulkend_summary\",\"cat\":\"vulkend\",\"ph\":\"i\",\"pid\":1,\"tid\":"
@@ -2503,6 +2509,14 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"coalesced_submits\":" << prof_totals_.coalesced_submits
         << ",\"bda_tlb\":" << (env_.bda_tlb ? 1u : 0u)
         << ",\"msaa_d2h_skip\":" << prof_totals_.msaa_d2h_skipped
+        << ",\"srdt_audit_lookups\":" << prof_totals_.srdt_audit_lookups
+        << ",\"srdt_audit_unique_vas\":" << srdt_audit_unique_vas_.size()
+        << ",\"srdt_audit_unique_hashes\":" << srdt_audit_unique_hashes_.size()
+        << ",\"srdt_audit_avg_bytes\":"
+        << (prof_totals_.srdt_audit_lookups > 0u
+                ? static_cast<double>(prof_totals_.srdt_audit_payload_bytes) /
+                      static_cast<double>(prof_totals_.srdt_audit_lookups)
+                : 0.0)
         << ",\"trace_t0_us\":" << trace_t0_us_
         << "}}\n";
     ofs << "]}\n";
@@ -2544,7 +2558,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu "
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
-                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu desc_parse_net=%.2fms exec_gfx=%.2fms mmu_tlb_hits=%llu mmu_tlb_misses=%llu mmu_lpae_walks=%llu tex_comp_flush_skips=%llu vb_comp_flush_skips=%llu tex_slice_uma_skips=%llu\n",
+                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu desc_parse_net=%.2fms exec_gfx=%.2fms mmu_tlb_hits=%llu mmu_tlb_misses=%llu mmu_lpae_walks=%llu tex_comp_flush_skips=%llu vb_comp_flush_skips=%llu tex_slice_uma_skips=%llu",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2705,6 +2719,36 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.tex_comp_flush_skips),
                      static_cast<unsigned long long>(prof_totals_.vb_comp_flush_skips),
                      static_cast<unsigned long long>(prof_totals_.tex_slice_uma_skips));
+        if (prof_totals_.uma_cpu_sync_waits > 0u) {
+            std::fprintf(stderr, " uma_sync_sites=");
+            bool first_site = true;
+            for (size_t si = 0; si < static_cast<size_t>(UmaSyncSite::kCount); ++si) {
+                if (prof_totals_.uma_cpu_sync_site_waits[si] == 0u &&
+                    prof_totals_.flush_sync_wait_site[si] == 0u) {
+                    continue;
+                }
+                if (!first_site) std::fprintf(stderr, ",");
+                std::fprintf(stderr, "%s:%llu/%llu/%.2fms",
+                             uma_sync_site_name(static_cast<UmaSyncSite>(si)),
+                             static_cast<unsigned long long>(prof_totals_.uma_cpu_sync_site_waits[si]),
+                             static_cast<unsigned long long>(prof_totals_.flush_sync_wait_site[si]),
+                             prof_totals_.uma_cpu_sync_site_ms[si]);
+                first_site = false;
+            }
+        }
+        if (env_.srdt_audit) {
+            const double avg_bytes = prof_totals_.srdt_audit_lookups > 0u
+                ? static_cast<double>(prof_totals_.srdt_audit_payload_bytes) /
+                      static_cast<double>(prof_totals_.srdt_audit_lookups)
+                : 0.0;
+            std::fprintf(stderr,
+                         " srdt_audit_lookups=%llu srdt_audit_unique_vas=%zu srdt_audit_unique_hashes=%zu srdt_audit_avg_bytes=%.1f",
+                         static_cast<unsigned long long>(prof_totals_.srdt_audit_lookups),
+                         srdt_audit_unique_vas_.size(),
+                         srdt_audit_unique_hashes_.size(),
+                         avg_bytes);
+        }
+        std::fprintf(stderr, "\n");
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
             const double gfx_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kGfxPass)];
             const uint64_t gfx_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kGfxPass)];
@@ -4531,11 +4575,17 @@ bool VulkanRuntime::wait_slots_for_va_range_locked(uint32_t as_nr, uint64_t va, 
 
 bool VulkanRuntime::ensure_uma_writes_visible_to_cpu_range_locked(uint32_t as_nr, uint64_t va,
                                                                   size_t len,
-                                                                  vulkend_stats_t *stats) {
+                                                                  vulkend_stats_t *stats,
+                                                                  UmaSyncSite site) {
     if (!has_pending_uma_writes_overlapping_locked(as_nr, va, len)) return true;
-    const uint64_t ts_u0 = tracing_enabled() ? trace_now_us() : 0ULL;
+    const uint64_t ts_u0 = (tracing_enabled() || env_.profile_level > 0) ? trace_now_us() : 0ULL;
+    const size_t si = static_cast<size_t>(site) < static_cast<size_t>(UmaSyncSite::kCount)
+                          ? static_cast<size_t>(site)
+                          : static_cast<size_t>(UmaSyncSite::kOther);
     prof_totals_.uma_cpu_sync_waits++;
+    prof_totals_.uma_cpu_sync_site_waits[si]++;
     if (batch_has_uma_writes_overlapping_locked(as_nr, va, len)) {
+        prof_totals_.flush_sync_wait_site[si]++;
         if (!flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true, nullptr, FlushReason::kSyncWait)) {
             return false;
         }
@@ -4543,36 +4593,56 @@ bool VulkanRuntime::ensure_uma_writes_visible_to_cpu_range_locked(uint32_t as_nr
     if (max_inflight_ > 1u) {
         (void)wait_slots_for_va_range_locked(as_nr, va, len, stats);
     }
-    if (tracing_enabled()) {
+    if (tracing_enabled() || env_.profile_level > 0) {
         const uint64_t ts_u1 = trace_now_us();
-        record_trace_slice_locked("uma_cpu_sync", "vulkend.sync", kTraceTidSync,
-                                  ts_u0, ts_u1 >= ts_u0 ? ts_u1 - ts_u0 : 0ULL,
-                                  active_slot_, 0u, false);
+        const uint64_t dur_us = (ts_u1 >= ts_u0) ? (ts_u1 - ts_u0) : 0ULL;
+        prof_totals_.uma_cpu_sync_site_ms[si] += static_cast<double>(dur_us) * 1e-3;
+        if (tracing_enabled()) {
+            record_trace_slice_locked("uma_cpu_sync", "vulkend.sync", kTraceTidSync,
+                                      ts_u0, dur_us, active_slot_, 0u, false);
+            std::lock_guard<std::mutex> tlk(trace_mu_);
+            if (!trace_events_.empty() && trace_events_.back().ts_us == ts_u0) {
+                trace_events_.back().site = uma_sync_site_name(site);
+            }
+        }
     }
     return true;
 }
 
-bool VulkanRuntime::ensure_uma_writes_visible_to_cpu_locked(vulkend_stats_t *stats) {
+bool VulkanRuntime::ensure_uma_writes_visible_to_cpu_locked(vulkend_stats_t *stats,
+                                                            UmaSyncSite site) {
     if (!has_pending_uma_writes_locked()) return true;
-    const uint64_t ts_u0 = tracing_enabled() ? trace_now_us() : 0ULL;
+    const uint64_t ts_u0 = (tracing_enabled() || env_.profile_level > 0) ? trace_now_us() : 0ULL;
+    const size_t si = static_cast<size_t>(site) < static_cast<size_t>(UmaSyncSite::kCount)
+                          ? static_cast<size_t>(site)
+                          : static_cast<size_t>(UmaSyncSite::kOther);
     prof_totals_.uma_cpu_sync_waits++;
+    prof_totals_.uma_cpu_sync_site_waits[si]++;
     if (batch_.has_uma_bda_writes || !batch_.ssbos.empty()) {
+        prof_totals_.flush_sync_wait_site[si]++;
         if (!flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true, nullptr, FlushReason::kSyncWait)) {
             return false;
         }
     }
     if (max_inflight_ > 1u) {
-        for (uint32_t si = 0; si < max_inflight_; ++si) {
-            if (frame_slots_[si].in_flight && frame_slots_[si].has_uma_bda_writes) {
-                (void)reclaim_slot_locked(frame_slots_[si], stats);
+        for (uint32_t s = 0; s < max_inflight_; ++s) {
+            if (frame_slots_[s].in_flight && frame_slots_[s].has_uma_bda_writes) {
+                (void)reclaim_slot_locked(frame_slots_[s], stats);
             }
         }
     }
-    if (tracing_enabled()) {
+    if (tracing_enabled() || env_.profile_level > 0) {
         const uint64_t ts_u1 = trace_now_us();
-        record_trace_slice_locked("uma_cpu_sync", "vulkend.sync", kTraceTidSync,
-                                  ts_u0, ts_u1 >= ts_u0 ? ts_u1 - ts_u0 : 0ULL,
-                                  active_slot_, 0u, false);
+        const uint64_t dur_us = (ts_u1 >= ts_u0) ? (ts_u1 - ts_u0) : 0ULL;
+        prof_totals_.uma_cpu_sync_site_ms[si] += static_cast<double>(dur_us) * 1e-3;
+        if (tracing_enabled()) {
+            record_trace_slice_locked("uma_cpu_sync", "vulkend.sync", kTraceTidSync,
+                                      ts_u0, dur_us, active_slot_, 0u, false);
+            std::lock_guard<std::mutex> tlk(trace_mu_);
+            if (!trace_events_.empty() && trace_events_.back().ts_us == ts_u0) {
+                trace_events_.back().site = uma_sync_site_name(site);
+            }
+        }
     }
     return true;
 }

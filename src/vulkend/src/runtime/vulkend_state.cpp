@@ -1464,6 +1464,17 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     if (srdt_va == 0 || table_count == 0) return true;
 
     const uint32_t clamped = std::min<uint32_t>(table_count, 64u);
+    auto record_srdt_audit = [&](uint64_t content_hash, const std::vector<vulkend::gpu::SrtTable> &tbls) {
+        if (!env_.srdt_audit) return;
+        prof_totals_.srdt_audit_lookups++;
+        srdt_audit_unique_vas_.insert(srdt_va);
+        if (content_hash != 0ULL) srdt_audit_unique_hashes_.insert(content_hash);
+        uint64_t payload_bytes = 0ULL;
+        for (const auto &tbl : tbls) {
+            payload_bytes += tbl.size_bytes;
+        }
+        prof_totals_.srdt_audit_payload_bytes += payload_bytes;
+    };
     if (!env_.srdt_cache) {
         static thread_local std::vector<vulkend::gpu::SrtTable> s_uncached;
         s_uncached.clear();
@@ -1473,6 +1484,16 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
                                                 env_.strict_emu, &uncached_opts,
                                                 &s_uncached, nullptr, nullptr)) {
             return false;
+        }
+        if (env_.srdt_audit) {
+            uint64_t h = 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(s_uncached.size()) << 32);
+            for (const auto &tbl : s_uncached) {
+                if (tbl.address == 0 || tbl.size_bytes == 0 || tbl.size_bytes > 65536u) continue;
+                bool tok = false;
+                const uint64_t th = fast_hash64_guest(mem_, as_nr, tbl.address, static_cast<size_t>(tbl.size_bytes), &tok);
+                if (tok) h = (h ^ th) * 0x94d049bb133111ebULL;
+            }
+            record_srdt_audit(h ? h : 1ULL, s_uncached);
         }
         *out_tables = &s_uncached;
         return true;
@@ -1788,6 +1809,8 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
                 }
             }
             prof_totals_.srdt_cache_hits++;
+            record_srdt_audit(match_it->second.tables_hash ? match_it->second.tables_hash : match_it->second.dir_hash,
+                              match_it->second.tables);
             *out_tables = &match_it->second.tables;
             return true;
         }
@@ -1933,6 +1956,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         if (pay_hash == 0ULL) pay_hash = 1ULL;
     }
     if (!pay_ok) {
+        record_srdt_audit(dir_hash, decoded);
         static thread_local std::vector<vulkend::gpu::SrtTable> s_fallback2;
         s_fallback2 = std::move(decoded);
         *out_tables = &s_fallback2;
@@ -1942,11 +1966,13 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
     bool surf_ok = true;
     const uint64_t surf_hash = hash_all_surfaces(as_nr, decoded, &surf_ok);
     if (!surf_ok) {
+        record_srdt_audit(pay_hash, decoded);
         static thread_local std::vector<vulkend::gpu::SrtTable> s_fallback3;
         s_fallback3 = std::move(decoded);
         *out_tables = &s_fallback3;
         return true;
     }
+    record_srdt_audit(pay_hash, decoded);
 
     if (srdt_cache_.size() >= kMaxSrdtCacheEntries && srdt_cache_.find(key) == srdt_cache_.end()) {
         auto victim = srdt_cache_.begin();
@@ -4714,7 +4740,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 const size_t slice_sync_bytes =
                     surface_guest_byte_size(bf, afbc, sw, sh, tfmt.bytes_per_block, eff_rs);
                 if (has_pending_uma_writes_overlapping_locked(pass->as_nr, va, slice_sync_bytes)) {
-                    if (!ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, va, slice_sync_bytes, stats)) {
+                    if (!ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, va, slice_sync_bytes, stats,
+                                                                       UmaSyncSite::kTexSlice)) {
                         return fail_early("exec_gfx_L3470");
                     }
                 } else if (has_pending_uma_writes_locked()) {
@@ -4985,7 +5012,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 const size_t tex_overlap_bytes = is_simple_2d_tex ? slice_raw_bytes : 0u;
                 if (has_pending_uma_writes_overlapping_locked(pass->as_nr, td.guest_va, tex_overlap_bytes)) {
                     if (!ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, td.guest_va,
-                                                                       tex_overlap_bytes, stats)) {
+                                                                       tex_overlap_bytes, stats,
+                                                                       UmaSyncSite::kTexUpload)) {
                         cleanup();
                         return fail_early("exec_gfx_L3606");
                     }
@@ -5933,7 +5961,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     }
                 }
             }
-            if (has_pending_uma_writes_locked() && !ensure_uma_writes_visible_to_cpu_locked(stats)) {
+            if (has_pending_uma_writes_locked() &&
+                !ensure_uma_writes_visible_to_cpu_locked(stats, UmaSyncSite::kRtPreload)) {
                 cleanup();
                 return fail_early("exec_gfx_L4368");
             }
@@ -6106,7 +6135,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                             ? resident_ds->last_raw_guest_hash
                             : (is_tight_linear_ds ? resident_ds->last_guest_hash : 0u);
                     if (non_afbc_ds && ds_raw_bytes > 0u && expected_ds_raw_hash != 0u) {
-                        if (has_pending_uma_writes_locked() && !ensure_uma_writes_visible_to_cpu_locked(stats)) {
+                        if (has_pending_uma_writes_locked() &&
+                            !ensure_uma_writes_visible_to_cpu_locked(stats, UmaSyncSite::kRtPreload)) {
                             cleanup();
                             return fail_early("exec_gfx_L4524");
                         }
@@ -6136,7 +6166,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 prof_totals_.resident_ds_hits++;
                 prof_totals_.rt_preload_zero_copy_hits++;
             } else {
-            if (has_pending_uma_writes_locked() && !ensure_uma_writes_visible_to_cpu_locked(stats)) {
+            if (has_pending_uma_writes_locked() &&
+                !ensure_uma_writes_visible_to_cpu_locked(stats, UmaSyncSite::kRtPreload)) {
                 cleanup();
                 return fail_early("exec_gfx_L4554");
             }
@@ -6824,7 +6855,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             /* v225 P8.2-B: Range-scoped compute/UMA sync for vertex buffer uploads. */
             if (has_pending_uma_writes_overlapping_locked(pass->as_nr, vb.guest_va, vb.size_bytes)) {
                 if (!ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, vb.guest_va,
-                                                                   vb.size_bytes, stats)) {
+                                                                   vb.size_bytes, stats,
+                                                                   UmaSyncSite::kVbUpload)) {
                     cleanup();
                     return fail_early("exec_gfx_L5174");
                 }

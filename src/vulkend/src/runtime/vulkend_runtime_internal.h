@@ -838,6 +838,14 @@ struct VulkendProfTotals {
     uint64_t flush_present = 0;
     uint64_t flush_arena_full = 0;
     uint64_t flush_external = 0;
+    /* Per-site attribution for uma_cpu_sync & flush_sync_wait */
+    static constexpr size_t kUmaSyncSiteCount = 6u;
+    uint64_t uma_cpu_sync_site_waits[kUmaSyncSiteCount] = {};
+    double uma_cpu_sync_site_ms[kUmaSyncSiteCount] = {};
+    uint64_t flush_sync_wait_site[kUmaSyncSiteCount] = {};
+    /* SRDT churn audit (VULKEND_SRDT_AUDIT=1) */
+    uint64_t srdt_audit_lookups = 0;
+    uint64_t srdt_audit_payload_bytes = 0;
     /* v143 P3.2 & P4.1 counters */
     uint64_t comp_g2g_uma_alias_hits = 0;
     uint64_t linear_uma_rt_creates = 0;
@@ -929,6 +937,7 @@ struct VulkendEnvConfig {
     bool async_sync = true;
     bool gpu_detile = true;
     bool spv_disk_cache = true;
+    bool srdt_audit = false;
     std::string trace_json_path;
     bool force_fs_buf_bda_rw = false;
     bool force_tex_bda_rw = false;
@@ -1101,6 +1110,7 @@ struct TraceEvent {
     uint8_t extra_count = 0;
     const char *extra_keys[8] = {};
     uint64_t extra_vals[8] = {};
+    const char *site = nullptr;
 };
 
 struct ActiveRenderPassState {
@@ -2146,9 +2156,33 @@ private:
     bool srdt_planes_mapped_cached_locked(uint32_t as_nr, uint64_t srdt_va, uint32_t table_count,
                                           const std::vector<vulkend::gpu::SrtTable> &tbls,
                                           bool check_tex, bool check_attr);
-    bool ensure_uma_writes_visible_to_cpu_locked(vulkend_stats_t *stats);
+    enum class UmaSyncSite : uint8_t {
+        kTexUpload = 0,
+        kTexSlice = 1,
+        kVbUpload = 2,
+        kRtPreload = 3,
+        kSrdt = 4,
+        kOther = 5,
+        kCount = 6,
+    };
+    static const char *uma_sync_site_name(UmaSyncSite site) {
+        switch (site) {
+            case UmaSyncSite::kTexUpload: return "tex_upload";
+            case UmaSyncSite::kTexSlice:  return "tex_slice";
+            case UmaSyncSite::kVbUpload:  return "vb_upload";
+            case UmaSyncSite::kRtPreload: return "rt_preload";
+            case UmaSyncSite::kSrdt:      return "srdt";
+            case UmaSyncSite::kOther:     return "other";
+            default:                      return "other";
+        }
+    }
+    bool ensure_uma_writes_visible_to_cpu_locked(vulkend_stats_t *stats,
+                                                 UmaSyncSite site = UmaSyncSite::kOther);
     bool ensure_uma_writes_visible_to_cpu_range_locked(uint32_t as_nr, uint64_t va, size_t len,
-                                                       vulkend_stats_t *stats);
+                                                       vulkend_stats_t *stats,
+                                                       UmaSyncSite site = UmaSyncSite::kOther);
+    std::unordered_set<uint64_t> srdt_audit_unique_vas_;
+    std::unordered_set<uint64_t> srdt_audit_unique_hashes_;
     bool populate_gpu_pt_fault_fb_locked(uint32_t as_nr, uint32_t *fb_words,
                                          uint64_t cs_or_fs_srdt_va,
                                          uint64_t vs_srdt_va = 0ULL,

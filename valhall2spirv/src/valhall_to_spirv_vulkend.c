@@ -72,6 +72,18 @@ uint64_t valhall_to_spirv_total_unsupported_ops(const valhall_to_spirv_vulkend_c
     return total;
 }
 
+static const char *stage_to_json_name(vulkend_shader_stage_t stage) {
+    switch (stage) {
+        case VULKEND_STAGE_COMPUTE: return "compute";
+        case VULKEND_STAGE_VERTEX: return "vertex";
+        case VULKEND_STAGE_VARYING: return "varying";
+        case VULKEND_STAGE_FRAGMENT: return "fragment";
+        case VULKEND_STAGE_BLEND: return "blend";
+        case VULKEND_STAGE_PILOT: return "pilot";
+        default: return "compute";
+    }
+}
+
 static void maybe_dump_shader(const vulkend_shader_request_t *req,
                               const vh_shader_cache_key_t *cache_key,
                               const uint32_t *words, size_t wc) {
@@ -98,6 +110,118 @@ static void maybe_dump_shader(const vulkend_shader_request_t *req,
             fwrite(req->code, 1u, req->code_bytes, fp);
             fclose(fp);
         }
+    }
+    snprintf(path, sizeof(path), "%s/vh_s%u_0x%016llx.lift_opts.json",
+             dump_dir, (unsigned)req->stage, (unsigned long long)req->code_hash);
+    fp = fopen(path, "w");
+    if (fp) {
+        const vulkend_descriptor_layout_t layout = req->descriptor_layout.layout_valid
+            ? req->descriptor_layout
+            : vulkend_default_descriptor_layout();
+        const uint32_t gpu_arch = (req->gpu_arch >= 9u && req->gpu_arch <= 14u) ? req->gpu_arch : 11u;
+        fprintf(fp,
+                "{\n"
+                "  \"stage\": \"%s\",\n"
+                "  \"stage_id\": %u,\n"
+                "  \"gpu_arch\": %u,\n"
+                "  \"code_hash\": \"0x%016llx\",\n"
+                "  \"is_varying_only\": %s,\n"
+                "  \"rt_count\": %u,\n"
+                "  \"srt_ssbo_count\": %u,\n"
+                "  \"workgroup_size\": [%u, %u, %u],\n"
+                "  \"wls_size_bytes\": %u,\n"
+                "  \"tls_size_bytes\": %u,\n"
+                "  \"enable_bda_xlate_hook\": %s,\n"
+                "  \"early_fragment_tests\": %s,\n"
+                "  \"idvs_screen_space_pos\": %s,\n"
+                "  \"idvs_depth_clamp_enable\": %s,\n"
+                "  \"idvs_vary_fau_offset_words\": %u,\n"
+                "  \"idvs_meta_fau_offset_words\": %u,\n"
+                "  \"fs_frame_arg_fau_offset_words\": %u,\n"
+                "  \"idvs_frag_var_f16_mask\": %u,\n"
+                "  \"idvs_frag_var_mixed_flat_mask\": %u,\n"
+                "  \"frag_rt_uint_mask\": %u,\n"
+                "  \"frag_rt_swizzle\": [%u, %u, %u, %u, %u, %u, %u, %u],\n"
+                "  \"frag_use_bda_tex\": %s,\n"
+                "  \"tex_msaa_mask\": %u,\n"
+                "  \"tex_uint_mask\": %u,\n"
+                "  \"tex_msaa_log2\": [",
+                stage_to_json_name(req->stage),
+                (unsigned)req->stage,
+                gpu_arch,
+                (unsigned long long)req->code_hash,
+                (req->stage == VULKEND_STAGE_VARYING) ? "true" : "false",
+                req->rt_count ? req->rt_count : 1u,
+                req->max_srt_tables ? req->max_srt_tables : 2u,
+                req->workgroup_size[0] ? req->workgroup_size[0] : 1u,
+                req->workgroup_size[1] ? req->workgroup_size[1] : 1u,
+                req->workgroup_size[2] ? req->workgroup_size[2] : 1u,
+                req->wls_size_bytes,
+                req->tls_size_bytes,
+                req->enable_bda_xlate_hook ? "true" : "false",
+                req->early_fragment_tests ? "true" : "false",
+                req->idvs_screen_space_pos ? "true" : "false",
+                req->idvs_depth_clamp_enable ? "true" : "false",
+                req->idvs_vary_fau_offset_words,
+                req->idvs_meta_fau_offset_words,
+                req->fs_frame_arg_fau_offset_words,
+                req->idvs_frag_var_f16_mask,
+                req->idvs_frag_var_mixed_flat_mask,
+                (unsigned)req->frag_rt_uint_mask,
+                (unsigned)(req->frag_rt_swizzle[0] ? (req->frag_rt_swizzle[0] & 0xFFFu) : 0x688u),
+                (unsigned)(req->frag_rt_swizzle[1] ? (req->frag_rt_swizzle[1] & 0xFFFu) : 0x688u),
+                (unsigned)(req->frag_rt_swizzle[2] ? (req->frag_rt_swizzle[2] & 0xFFFu) : 0x688u),
+                (unsigned)(req->frag_rt_swizzle[3] ? (req->frag_rt_swizzle[3] & 0xFFFu) : 0x688u),
+                (unsigned)(req->frag_rt_swizzle[4] ? (req->frag_rt_swizzle[4] & 0xFFFu) : 0x688u),
+                (unsigned)(req->frag_rt_swizzle[5] ? (req->frag_rt_swizzle[5] & 0xFFFu) : 0x688u),
+                (unsigned)(req->frag_rt_swizzle[6] ? (req->frag_rt_swizzle[6] & 0xFFFu) : 0x688u),
+                (unsigned)(req->frag_rt_swizzle[7] ? (req->frag_rt_swizzle[7] & 0xFFFu) : 0x688u),
+                req->frag_use_bda_tex ? "true" : "false",
+                req->tex_msaa_mask,
+                req->tex_uint_mask);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            fprintf(fp, "%s%u", i ? ", " : "", (unsigned)req->tex_msaa_log2[i]);
+        }
+        fprintf(fp,
+                "],\n"
+                "  \"vs_use_bda_attr\": %s,\n"
+                "  \"compute_vertex_stage\": %s,\n"
+                "  \"spd_hw_preload_mask\": %u,\n"
+                "  \"spd_ftz_mode\": %u,\n"
+                "  \"spd_suppress_nan\": %s,\n"
+                "  \"spd_suppress_inf\": %s,\n"
+                "  \"emit_float_controls\": %s,\n"
+                "  \"enable_gpu_desc_walk\": %s,\n"
+                "  \"enable_bda_tlb\": %s,\n"
+                "  \"enable_bda_tlb_subgroup\": %s,\n"
+                "  \"enable_direct_desc_fastpath\": %s,\n"
+                "  \"direct_pka_aligned4\": %s,\n"
+                "  \"descriptor_layout\": {\n"
+                "    \"fau_set\": %u, \"fau_binding\": %u,\n"
+                "    \"bda_table_set\": %u, \"bda_table_binding\": %u,\n"
+                "    \"fault_fb_set\": %u, \"fault_fb_binding\": %u,\n"
+                "    \"srt_ssbo_set\": %u, \"srt_ssbo_base_binding\": %u,\n"
+                "    \"tex_set\": %u, \"storage_img_set\": %u\n"
+                "  }\n"
+                "}\n",
+                req->vs_use_bda_attr ? "true" : "false",
+                req->compute_vertex_stage ? "true" : "false",
+                (unsigned)(req->spd_preload_mask & 0xFFFFu),
+                (unsigned)(req->spd_ftz_mode & 3u),
+                req->spd_suppress_nan ? "true" : "false",
+                req->spd_suppress_inf ? "true" : "false",
+                req->emit_float_controls ? "true" : "false",
+                req->enable_gpu_desc_walk ? "true" : "false",
+                req->enable_bda_tlb ? "true" : "false",
+                req->enable_bda_tlb_subgroup ? "true" : "false",
+                req->enable_direct_desc_fastpath ? "true" : "false",
+                req->direct_pka_aligned4 ? "true" : "false",
+                layout.fau_set, layout.fau_binding,
+                layout.bda_table_set, layout.bda_table_binding,
+                layout.fault_fb_set, layout.fault_fb_binding,
+                layout.srt_ssbo_set, layout.srt_ssbo_base_binding,
+                layout.tex_set, layout.storage_img_set);
+        fclose(fp);
     }
     fprintf(stderr, "[vh_dump] stage=%u hash=0x%016llx code=%zu spv_words=%zu key=%02x%02x%02x%02x\n",
             (unsigned)req->stage, (unsigned long long)req->code_hash,

@@ -556,6 +556,9 @@ def main() -> int:
         sub = top_dir / f"{rank:02d}_{sm.stage_name}_{sm.hash_hex}_{sm.bloat_ratio:.1f}x"
         sub.mkdir(parents=True, exist_ok=True)
         shutil.copy2(sm.spv_path, sub / "shader.spv")
+        opts_path = sm.spv_path.with_suffix(".lift_opts.json")
+        if opts_path.is_file():
+            shutil.copy2(opts_path, sub / "lift_opts.json")
         if sm.bin_path and sm.bin_path.is_file():
             shutil.copy2(sm.bin_path, sub / "shader.bin")
             (sub / "shader.vh.isa").write_text(disassemble_valhall(sm.bin_path, v2s_cli))
