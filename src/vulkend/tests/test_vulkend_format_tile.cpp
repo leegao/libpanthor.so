@@ -672,6 +672,85 @@ static void test_v207_afbc_encode_bounded() {
     }
     std::printf("  [OK] v207 vulkend_afbc_encode_bounded cap adherence & bit-exact decode verified\n");
 }
+
+static void test_v235_afbc_pool_and_fast_paths() {
+    // Exercise persistent AfbcThreadPool across repeated parallel dispatches,
+    // both bounded_fast (>= 512x512) and full delta-compressed (>= 256x256),
+    // including non-16-aligned edge superblocks and YTR on/off.
+    struct Case {
+        uint32_t w;
+        uint32_t h;
+        uint32_t bpp;
+        bool ytr;
+        bool tiled_headers;
+        bool bounded;
+    };
+    const Case cases[] = {
+        {512u, 512u, 4u, false, false, true},
+        {512u, 512u, 4u, true,  true,  true},
+        {520u, 520u, 4u, false, true,  true},
+        {512u, 512u, 4u, true,  false, false},
+        {520u, 520u, 8u, false, false, true},
+        {256u, 256u, 4u, false, false, false},
+    };
+    for (const auto &c : cases) {
+        vulkend_afbc_desc_t cfg{};
+        cfg.width = c.w;
+        cfg.height = c.h;
+        cfg.bpp = c.bpp;
+        cfg.sb_size = VULKEND_AFBC_SB_16X16;
+        cfg.ytr = c.ytr;
+        cfg.tiled_headers = c.tiled_headers;
+        size_t hdr_b = 0, body_off = 0, total_b = 0;
+        CHECK(vulkend_afbc_calc_layout(&cfg, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE);
+
+        const uint32_t stride = c.w * c.bpp;
+        std::vector<uint8_t> src(static_cast<size_t>(c.h) * stride, 0u);
+        for (uint32_t y = 0; y < c.h; ++y) {
+            for (uint32_t x = 0; x < c.w; ++x) {
+                uint8_t *px = src.data() + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * c.bpp;
+                if ((y / 16u) % 4u == 0u && (x / 16u) % 4u == 0u) {
+                    // Solid superblock
+                    for (uint32_t b = 0; b < c.bpp; ++b) px[b] = static_cast<uint8_t>(0x30u + b * 17u);
+                } else if ((y / 16u) % 2u == 0u) {
+                    // Smooth gradient (compresses via delta subblocks)
+                    for (uint32_t b = 0; b < c.bpp; ++b) px[b] = static_cast<uint8_t>(((x + y) & 0x1Fu) + b * 31u);
+                } else {
+                    // High-entropy (raw uncompressed subblocks)
+                    uint32_t h = (x * 2654435761u) ^ (y * 2246822519u);
+                    for (uint32_t b = 0; b < c.bpp; ++b) px[b] = static_cast<uint8_t>((h >> ((b & 3u) * 8u)) ^ (b * 53u));
+                }
+            }
+        }
+        std::vector<uint8_t> enc(total_b, 0u);
+        std::vector<uint8_t> dec(src.size(), 0u);
+        // Repeat twice to verify persistent pool reuse across back-to-back calls.
+        for (int iter = 0; iter < 2; ++iter) {
+            std::fill(enc.begin(), enc.end(), 0u);
+            if (c.bounded) {
+                CHECK(vulkend_afbc_encode_bounded(&cfg, src.data(), stride,
+                                                  enc.data(), enc.size(), total_b) == VULKEND_FAULT_NONE);
+            } else {
+                CHECK(vulkend_afbc_encode_ex(&cfg, src.data(), stride,
+                                             enc.data(), enc.size(), false) == VULKEND_FAULT_NONE);
+            }
+            std::fill(dec.begin(), dec.end(), 0u);
+            CHECK(vulkend_afbc_decode(&cfg, enc.data(), enc.size(), dec.data(), stride) == VULKEND_FAULT_NONE);
+            CHECK(dec == src);
+        }
+    }
+    // Verify bpp==4 fast subblock decoder still rejects truncated & invalid bit_count (>8) inputs.
+    {
+        uint8_t out_4x4[64] = {};
+        const uint8_t short_buf[4] = {0, 0, 0, 0};
+        CHECK(vulkend_afbc_decode_subblock(4u, short_buf, sizeof(short_buf), 4u, false, out_4x4) ==
+              VULKEND_FAULT_DATA_INVALID);
+        const uint8_t bad_bc[8] = {0x90u, 0x00u, 0, 0, 0, 0, 0, 0}; // bc1 = 9 > 8
+        CHECK(vulkend_afbc_decode_subblock(8u, bad_bc, sizeof(bad_bc), 4u, false, out_4x4) ==
+              VULKEND_FAULT_DATA_INVALID);
+    }
+    std::printf("  [OK] v235 AfbcThreadPool parallel bounded_fast/delta + fast subblock decode verified\n");
+}
 int main() {
     test_mali_format_table();
     test_effective_shader_rt_swizzle();
@@ -680,6 +759,7 @@ int main() {
     test_afbc_and_afrc();
     test_afbc_bpp8_solid_and_zero_hdr();
     test_v207_afbc_encode_bounded();
+    test_v235_afbc_pool_and_fast_paths();
     test_etc2_and_ycbcr_decoders();
     test_lavapipe_image_roundtrip();
     test_ddk_vkcube_rt_capture();

@@ -4,6 +4,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <thread>
 #include <vector>
 #if defined(__x86_64__) || defined(_M_X64)
@@ -321,6 +324,140 @@ struct AfbcBitReader {
         acc_bits -= nbits;
         return true;
     }
+
+    inline uint32_t read_bits_fast(uint32_t nbits, uint64_t mask) {
+        if (acc_bits < nbits) refill();
+        const uint32_t v = static_cast<uint32_t>(acc & mask);
+        acc >>= nbits;
+        acc_bits -= nbits;
+        return v;
+    }
+};
+
+// Persistent AFBC worker pool (v235 S4C.2a): eliminates per-call pthread_create,
+// TLS allocation (_dl_allocate_tls_init), and stack munmap in afbc_encode_impl
+// and vulkend_afbc_decode. Caller executes chunk 0 inline; workers execute [1..nchunks).
+class AfbcThreadPool {
+public:
+    static AfbcThreadPool &instance() {
+        static AfbcThreadPool pool;
+        return pool;
+    }
+
+    uint32_t max_threads() const { return max_threads_; }
+
+    // Runs fn(chunk_idx) for chunk_idx in [0, nchunks). Safe if called recursively
+    // or concurrently (re-entrant/contended callers execute inline without blocking).
+    void run(uint32_t nchunks, const std::function<void(uint32_t)> &fn) {
+        if (nchunks <= 1u || max_threads_ <= 1u) {
+            for (uint32_t c = 0u; c < nchunks; ++c) fn(c);
+            return;
+        }
+        thread_local bool in_pool_call = false;
+        if (in_pool_call) {
+            for (uint32_t c = 0u; c < nchunks; ++c) fn(c);
+            return;
+        }
+        std::unique_lock<std::mutex> call_lock(call_mu_, std::try_to_lock);
+        if (!call_lock.owns_lock()) {
+            for (uint32_t c = 0u; c < nchunks; ++c) fn(c);
+            return;
+        }
+        in_pool_call = true;
+        ensure_workers_started();
+        if (workers_.empty()) {
+            for (uint32_t c = 0u; c < nchunks; ++c) fn(c);
+            in_pool_call = false;
+            return;
+        }
+        const uint32_t active_workers =
+            std::min<uint32_t>(nchunks - 1u, static_cast<uint32_t>(workers_.size()));
+        const uint32_t total_chunks = active_workers + 1u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_fn_ = &fn;
+            cur_chunks_ = total_chunks;
+            remaining_.store(active_workers, std::memory_order_release);
+            ++gen_;
+        }
+        cv_work_.notify_all();
+
+        // Execute chunk 0 (and any overflow chunks if nchunks > total_chunks) inline.
+        fn(0u);
+        for (uint32_t c = total_chunks; c < nchunks; ++c) fn(c);
+
+        if (remaining_.load(std::memory_order_acquire) != 0u) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&]() {
+                return remaining_.load(std::memory_order_acquire) == 0u;
+            });
+        }
+        cur_fn_ = nullptr;
+        in_pool_call = false;
+    }
+
+private:
+    AfbcThreadPool() {
+        const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+        max_threads_ = std::min<uint32_t>(8u, hw);
+    }
+
+    ~AfbcThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        for (auto &w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    void ensure_workers_started() {
+        if (started_ || max_threads_ <= 1u) return;
+        started_ = true;
+        const uint32_t nworkers = max_threads_ - 1u;
+        workers_.reserve(nworkers);
+        for (uint32_t wi = 0u; wi < nworkers; ++wi) {
+            const uint32_t chunk_id = wi + 1u;
+            workers_.emplace_back([this, chunk_id]() {
+                uint64_t seen_gen = 0u;
+                for (;;) {
+                    const std::function<void(uint32_t)> *fn_ptr = nullptr;
+                    uint32_t chunks = 0u;
+                    {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
+                        if (stop_) return;
+                        seen_gen = gen_;
+                        fn_ptr = cur_fn_;
+                        chunks = cur_chunks_;
+                    }
+                    if (fn_ptr && chunk_id < chunks) {
+                        (*fn_ptr)(chunk_id);
+                        if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            cv_done_.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    uint32_t max_threads_ = 1u;
+    bool started_ = false;
+    bool stop_ = false;
+    uint64_t gen_ = 0u;
+    uint32_t cur_chunks_ = 0u;
+    const std::function<void(uint32_t)> *cur_fn_ = nullptr;
+    std::atomic<uint32_t> remaining_{0u};
+    std::mutex call_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
 };
 
 static inline uint32_t afbc_bits_for_range(uint32_t range) {
@@ -1198,6 +1335,31 @@ static vulkend_fault_kind_t afbc_encode_impl(const vulkend_afbc_desc_t *desc,
 
                 const uint32_t off32 = static_cast<uint32_t>(base_off_for_hdr + local_cursor);
                 std::memcpy(hdr + 0, &off32, 4);
+                const bool fast_raw_sb = interior && !do_ytr &&
+                    ((bounded_fast && saved_bytes >= chunk_need_save) ||
+                     (allow_fast && afbc_fast_encode_enabled())) &&
+                    (local_cursor + sb_uncomp_bytes <= body_cap);
+                if (fast_raw_sb) {
+                    // Direct linear_src -> body_out uncompressed 4x4 subblocks (zero sub_px double-copy).
+                    uint8_t *dst_p = body_out + local_cursor;
+                    for (uint32_t sub_y = 0; sub_y < sub_rows; ++sub_y) {
+                        for (uint32_t sub_x = 0; sub_x < sub_cols; ++sub_x) {
+                            const uint32_t sidx = sub_y * sub_cols + sub_x;
+                            const uint8_t *sb_base = linear_src +
+                                static_cast<size_t>(base_y + sub_y * 4u) * linear_row_stride +
+                                static_cast<size_t>(base_x + sub_x * 4u) * bpp;
+                            for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
+                                std::memcpy(dst_p + py_l * sub_row_bytes,
+                                            sb_base + static_cast<size_t>(py_l) * linear_row_stride,
+                                            sub_row_bytes);
+                            }
+                            dst_p += sub_uncomp_bytes;
+                            afbc_set_subblock_size(hdr, sidx, 1u);
+                        }
+                    }
+                    local_cursor += sb_uncomp_bytes;
+                    continue;
+                }
                 uint8_t sub_px[256] = {};
                 for (uint32_t sub_y = 0; sub_y < sub_rows; ++sub_y) {
                     for (uint32_t sub_x = 0; sub_x < sub_cols; ++sub_x) {
@@ -1249,10 +1411,12 @@ static vulkend_fault_kind_t afbc_encode_impl(const vulkend_afbc_desc_t *desc,
                                        ? (total_bytes - max_total_bytes)
                                        : 0u;
     const uint64_t total_px = static_cast<uint64_t>(desc->width) * desc->height;
-    // In bounded_fast mode, ~99.8% of subblocks are pure memcpy: single-threaded direct write
-    // avoids thread spawn/join, double-copying chunk_bufs, and header offset fixups.
-    const uint32_t max_threads = (!bounded_fast && total_px >= (256ULL * 256ULL) && sb_rows >= 16u)
-                                     ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()))
+    // v235 S4C.2a: With persistent AfbcThreadPool (zero pthread_create/munmap), parallelize
+    // both full delta-compressed encode (>= 256x256) and bounded_fast encode (>= 512x512).
+    const uint64_t min_par_px = bounded_fast ? (512ULL * 512ULL) : (256ULL * 256ULL);
+    auto &pool = AfbcThreadPool::instance();
+    const uint32_t max_threads = (total_px >= min_par_px && sb_rows >= 16u)
+                                     ? pool.max_threads()
                                      : 1u;
     if (max_threads <= 1u) {
         (void)encode_sb_range(0u, sb_rows, afbc_dst + body_off, afbc_dst_size - body_off,
@@ -1267,8 +1431,6 @@ static vulkend_fault_kind_t afbc_encode_impl(const vulkend_afbc_desc_t *desc,
     if (chunk_bufs.size() < nchunks) chunk_bufs.resize(nchunks);
     std::vector<size_t> chunk_sizes(nchunks, 0u);
     std::vector<uint32_t> row_start(nchunks, 0u), row_end(nchunks, 0u);
-    std::vector<std::thread> workers;
-    workers.reserve(nchunks - 1u);
     for (uint32_t t = 0u; t < nchunks; ++t) {
         row_start[t] = (sb_rows * t) / nchunks;
         row_end[t] = (sb_rows * (t + 1u)) / nchunks;
@@ -1278,15 +1440,10 @@ static vulkend_fault_kind_t afbc_encode_impl(const vulkend_afbc_desc_t *desc,
     /* Capture a raw pointer to the calling thread's TLS vector array so worker
      * threads do not re-evaluate `thread_local chunk_bufs` on their own (empty) TLS. */
     std::vector<uint8_t> *const bufs_ptr = chunk_bufs.data();
-    for (uint32_t t = 1u; t < nchunks; ++t) {
-        workers.emplace_back([&, bufs_ptr, t]() {
-            chunk_sizes[t] = encode_sb_range(row_start[t], row_end[t],
-                                             bufs_ptr[t].data(), bufs_ptr[t].size(), 1u, chunk_need_save);
-        });
-    }
-    chunk_sizes[0] = encode_sb_range(row_start[0], row_end[0],
-                                     bufs_ptr[0].data(), bufs_ptr[0].size(), 1u, chunk_need_save);
-    for (auto &w : workers) w.join();
+    pool.run(nchunks, [&](uint32_t t) {
+        chunk_sizes[t] = encode_sb_range(row_start[t], row_end[t],
+                                         bufs_ptr[t].data(), bufs_ptr[t].size(), 1u, chunk_need_save);
+    });
 
     size_t cursor = body_off;
     for (uint32_t t = 0u; t < nchunks; ++t) {
@@ -1364,15 +1521,12 @@ vulkend_fault_kind_t vulkend_afbc_subblock_info(const uint8_t hdr[16],
     return VULKEND_FAULT_NONE;
 }
 
-vulkend_fault_kind_t vulkend_afbc_decode_subblock(uint32_t sz_code,
-                                                  const uint8_t *sub_data,
-                                                  size_t sub_size,
-                                                  uint32_t bpp,
-                                                  bool ytr,
-                                                  uint8_t *out_4x4) {
-    if (!out_4x4 || !afbc_valid_bpp(bpp)) {
-        return VULKEND_FAULT_DATA_INVALID;
-    }
+static inline vulkend_fault_kind_t afbc_decode_subblock_inline(uint32_t sz_code,
+                                                               const uint8_t *sub_data,
+                                                               size_t sub_size,
+                                                               uint32_t bpp,
+                                                               bool ytr,
+                                                               uint8_t *out_4x4) {
     const size_t uncomp_bytes = static_cast<size_t>(16u) * bpp;
     if (sz_code == 0u) {
         std::memset(out_4x4, 0, uncomp_bytes);
@@ -1394,6 +1548,46 @@ vulkend_fault_kind_t vulkend_afbc_decode_subblock(uint32_t sz_code,
     // [C x 4-bit bit_count][C x 8-bit base_val][per-channel 16 x bit_count-bit deltas].
     if (sub_size < sz_code) return VULKEND_FAULT_DATA_INVALID;
     AfbcBitReader br(sub_data, sz_code);
+    if (bpp == 4u) {
+        if (sz_code < 6u) return VULKEND_FAULT_DATA_INVALID;
+        const uint32_t bc16 = br.read_bits_fast(16u, 0xFFFFu);
+        const uint32_t bc0 = bc16 & 0xFu;
+        const uint32_t bc1 = (bc16 >> 4u) & 0xFu;
+        const uint32_t bc2 = (bc16 >> 8u) & 0xFu;
+        const uint32_t bc3 = (bc16 >> 12u) & 0xFu;
+        if (bc0 > 8u || bc1 > 8u || bc2 > 8u || bc3 > 8u) {
+            return VULKEND_FAULT_DATA_INVALID;
+        }
+        const size_t req_bits = 48u + static_cast<size_t>(bc0 + bc1 + bc2 + bc3) * 16u;
+        if ((req_bits + 7u) / 8u > sz_code) {
+            return VULKEND_FAULT_DATA_INVALID;
+        }
+        const uint32_t bv32 = br.read_bits_fast(32u, 0xFFFFFFFFu);
+        const uint32_t bc_arr[4] = {bc0, bc1, bc2, bc3};
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            const uint32_t bits = bc_arr[c];
+            const uint32_t bv = (bv32 >> (c * 8u)) & 0xFFu;
+            if (bits == 0u) {
+                const uint8_t b8 = static_cast<uint8_t>(bv);
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    out_4x4[i * 4u + c] = b8;
+                }
+            } else {
+                const uint64_t mask = (1ULL << bits) - 1ULL;
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint32_t delta = br.read_bits_fast(bits, mask);
+                    out_4x4[i * 4u + c] = static_cast<uint8_t>((bv + delta) & 0xFFu);
+                }
+            }
+        }
+        if (ytr) {
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                ytr_inverse(out_4x4 + i * 4u, 4u);
+            }
+        }
+        return VULKEND_FAULT_NONE;
+    }
+
     uint32_t bc[16] = {};
     uint32_t total_delta_bits = 0u;
     for (uint32_t c = 0u; c < bpp; ++c) {
@@ -1408,40 +1602,21 @@ vulkend_fault_kind_t vulkend_afbc_decode_subblock(uint32_t sz_code,
     }
     uint32_t base_v[16] = {};
     for (uint32_t c = 0u; c < bpp; ++c) {
-        if (!br.read_bits(8u, &base_v[c])) return VULKEND_FAULT_DATA_INVALID;
+        base_v[c] = br.read_bits_fast(8u, 0xFFu);
     }
-    if (bpp == 4u) {
-        for (uint32_t c = 0u; c < 4u; ++c) {
-            const uint32_t bits = bc[c];
-            const uint32_t bv = base_v[c];
-            if (bits == 0u) {
-                const uint8_t b8 = static_cast<uint8_t>(bv);
-                for (uint32_t i = 0u; i < 16u; ++i) {
-                    out_4x4[i * 4u + c] = b8;
-                }
-            } else {
-                for (uint32_t i = 0u; i < 16u; ++i) {
-                    uint32_t delta = 0u;
-                    if (!br.read_bits(bits, &delta)) return VULKEND_FAULT_DATA_INVALID;
-                    out_4x4[i * 4u + c] = static_cast<uint8_t>((bv + delta) & 0xFFu);
-                }
+    for (uint32_t c = 0u; c < bpp; ++c) {
+        const uint32_t bits = bc[c];
+        const uint32_t bv = base_v[c];
+        if (bits == 0u) {
+            const uint8_t b8 = static_cast<uint8_t>(bv);
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                out_4x4[i * bpp + c] = b8;
             }
-        }
-    } else {
-        for (uint32_t c = 0u; c < bpp; ++c) {
-            const uint32_t bits = bc[c];
-            const uint32_t bv = base_v[c];
-            if (bits == 0u) {
-                const uint8_t b8 = static_cast<uint8_t>(bv);
-                for (uint32_t i = 0u; i < 16u; ++i) {
-                    out_4x4[i * bpp + c] = b8;
-                }
-            } else {
-                for (uint32_t i = 0u; i < 16u; ++i) {
-                    uint32_t delta = 0u;
-                    if (!br.read_bits(bits, &delta)) return VULKEND_FAULT_DATA_INVALID;
-                    out_4x4[i * bpp + c] = static_cast<uint8_t>((bv + delta) & 0xFFu);
-                }
+        } else {
+            const uint64_t mask = (1ULL << bits) - 1ULL;
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t delta = br.read_bits_fast(bits, mask);
+                out_4x4[i * bpp + c] = static_cast<uint8_t>((bv + delta) & 0xFFu);
             }
         }
     }
@@ -1451,6 +1626,18 @@ vulkend_fault_kind_t vulkend_afbc_decode_subblock(uint32_t sz_code,
         }
     }
     return VULKEND_FAULT_NONE;
+}
+
+vulkend_fault_kind_t vulkend_afbc_decode_subblock(uint32_t sz_code,
+                                                  const uint8_t *sub_data,
+                                                  size_t sub_size,
+                                                  uint32_t bpp,
+                                                  bool ytr,
+                                                  uint8_t *out_4x4) {
+    if (!out_4x4 || !afbc_valid_bpp(bpp)) {
+        return VULKEND_FAULT_DATA_INVALID;
+    }
+    return afbc_decode_subblock_inline(sz_code, sub_data, sub_size, bpp, ytr, out_4x4);
 }
 
 vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
@@ -1540,7 +1727,20 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
                         if (cursor + sub_bytes > afbc_src_size) {
                             return VULKEND_FAULT_DATA_INVALID;
                         }
-                        auto sub_st = vulkend_afbc_decode_subblock(
+                        if (interior && sz_code == 1u && !desc->ytr) {
+                            const uint8_t *raw_p = afbc_src + cursor;
+                            uint8_t *dst_base = linear_dst +
+                                static_cast<size_t>(base_y + sub_y * 4u) * linear_row_stride +
+                                static_cast<size_t>(base_x + sub_x * 4u) * bpp;
+                            for (uint32_t py_l = 0; py_l < 4u; ++py_l) {
+                                std::memcpy(dst_base + static_cast<size_t>(py_l) * linear_row_stride,
+                                            raw_p + py_l * sub_row_bytes,
+                                            sub_row_bytes);
+                            }
+                            cursor += sub_bytes;
+                            continue;
+                        }
+                        auto sub_st = afbc_decode_subblock_inline(
                             sz_code,
                             (sub_bytes > 0u) ? (afbc_src + cursor) : nullptr,
                             sub_bytes,
@@ -1581,8 +1781,9 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
     };
 
     const uint64_t total_px = static_cast<uint64_t>(desc->width) * desc->height;
+    auto &pool = AfbcThreadPool::instance();
     const uint32_t max_threads = (total_px >= (256ULL * 256ULL) && sb_rows >= 16u)
-                                     ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()))
+                                     ? pool.max_threads()
                                      : 1u;
     if (max_threads <= 1u) {
         return decode_sb_range(0u, sb_rows);
@@ -1590,25 +1791,15 @@ vulkend_fault_kind_t vulkend_afbc_decode(const vulkend_afbc_desc_t *desc,
 
     const uint32_t nchunks = std::min<uint32_t>(max_threads, sb_rows);
     std::atomic<uint32_t> first_err{static_cast<uint32_t>(VULKEND_FAULT_NONE)};
-    std::vector<std::thread> workers;
-    workers.reserve(nchunks - 1u);
-    for (uint32_t t = 1u; t < nchunks; ++t) {
+    pool.run(nchunks, [&](uint32_t t) {
         const uint32_t r0 = (sb_rows * t) / nchunks;
         const uint32_t r1 = (sb_rows * (t + 1u)) / nchunks;
-        workers.emplace_back([&, r0, r1]() {
-            const auto rc = decode_sb_range(r0, r1);
-            if (rc != VULKEND_FAULT_NONE) {
-                uint32_t expected = static_cast<uint32_t>(VULKEND_FAULT_NONE);
-                first_err.compare_exchange_strong(expected, static_cast<uint32_t>(rc));
-            }
-        });
-    }
-    const auto rc0 = decode_sb_range(0u, sb_rows / nchunks);
-    if (rc0 != VULKEND_FAULT_NONE) {
-        uint32_t expected = static_cast<uint32_t>(VULKEND_FAULT_NONE);
-        first_err.compare_exchange_strong(expected, static_cast<uint32_t>(rc0));
-    }
-    for (auto &w : workers) w.join();
+        const auto rc = decode_sb_range(r0, r1);
+        if (rc != VULKEND_FAULT_NONE) {
+            uint32_t expected = static_cast<uint32_t>(VULKEND_FAULT_NONE);
+            first_err.compare_exchange_strong(expected, static_cast<uint32_t>(rc));
+        }
+    });
     return static_cast<vulkend_fault_kind_t>(first_err.load());
 }
 

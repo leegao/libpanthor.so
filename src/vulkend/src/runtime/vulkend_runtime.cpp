@@ -2223,6 +2223,12 @@ void VulkanRuntime::init_env_config() {
     env_.gpu_pass_timing = env_bool("VULKEND_GPU_PASS_TIMING", false);
     env_.diag_g2g_ww = env_bool("VULKEND_DIAG_G2G_WW", false);
     env_.lazy_udmabuf = env_bool("VULKEND_LAZY_UDMABUF", true);
+    {
+        int lcmb = env_int("VULKEND_LAZY_UDMABUF_CHUNK_MB", 8);
+        if (lcmb < 1) lcmb = 1;
+        if (lcmb > 64) lcmb = 64;
+        env_.lazy_udmabuf_chunk_bytes = static_cast<size_t>(lcmb) * 1024u * 1024u;
+    }
     env_.bda_tlb = env_bool("VULKEND_BDA_TLB", true);
     env_.async_xfer_queue = env_bool("VULKEND_ASYNC_XFER_QUEUE", false);
     env_.exec_lock_split = env_bool("VULKEND_EXEC_LOCK_SPLIT", true);
@@ -5818,6 +5824,15 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
         std::vector<size_t> udmabuf_chunks;
         if (env_.uma_max_chunk_bytes > 0u && env_.uma_max_chunk_bytes < size_bytes) {
             udmabuf_chunks.push_back(env_.uma_max_chunk_bytes);
+        } else if (env_.lazy_udmabuf && env_.lazy_udmabuf_chunk_bytes > 0u &&
+                   size_bytes > env_.lazy_udmabuf_chunk_bytes) {
+            /* v235 S4C.2b: Use finer lazy udmabuf chunks (default 8 MiB vs 64 MiB) so first
+             * touch of a BO in a 4 GiB memfd slab pins/zeroes 8x fewer unused shmem folios. */
+            udmabuf_chunks.push_back(env_.lazy_udmabuf_chunk_bytes);
+            if (env_.lazy_udmabuf_chunk_bytes != (32u * 1024u * 1024u) &&
+                size_bytes >= (32u * 1024u * 1024u)) {
+                udmabuf_chunks.push_back(32u * 1024u * 1024u);
+            }
         } else {
             /* Default Linux udmabuf.size_limit_mb is 64 MiB; try 64 MiB then 32 MiB. */
             if (size_bytes >= (64u * 1024u * 1024u)) udmabuf_chunks.push_back(64u * 1024u * 1024u);
@@ -5903,10 +5918,19 @@ int VulkanRuntime::register_phys_slab(void *host_base, size_t size_bytes, uint64
                         la.coherent = req_coh;
                         la.num_chunks = static_cast<uint32_t>((size_bytes + eff_chunk - 1u) / eff_chunk);
                         la.chunk_imported.assign(la.num_chunks, 0u);
+                        la.chunk_slab_idx.assign(la.num_chunks, UINT32_MAX);
                         if (!la.chunk_imported.empty()) la.chunk_imported[0] = 1u;
                         {
                             std::lock_guard<std::mutex> llock(lazy_uma_mu_);
+                            const size_t need_cap = imported_slabs_.size() + la.num_chunks + 16u;
+                            if (imported_slabs_.capacity() < need_cap) {
+                                imported_slabs_.reserve(need_cap);
+                            }
+                            const uint32_t first_idx = static_cast<uint32_t>(imported_slabs_.size());
                             for (const auto &st : staged) imported_slabs_.push_back(st);
+                            if (!la.chunk_slab_idx.empty() && !staged.empty()) {
+                                la.chunk_slab_idx[0] = first_idx;
+                            }
                             lazy_udmabuf_arenas_.push_back(std::move(la));
                             has_lazy_uma_arenas_.store(true, std::memory_order_release);
                         }
@@ -6009,7 +6033,11 @@ bool VulkanRuntime::ensure_lazy_uma_chunk_for_ptr(const void *host_ptr, size_t s
         slab.mem_type_index = mem_type_idx;
         slab.mem_size_bytes = mem_sz;
         slab.dedicated_buffer = ded_buf;
+        const uint32_t sidx = static_cast<uint32_t>(imported_slabs_.size());
         imported_slabs_.push_back(slab);
+        if (cidx < la.chunk_slab_idx.size()) {
+            la.chunk_slab_idx[cidx] = sidx;
+        }
         la.chunk_imported[cidx] = 1u;
         prof_uma_lazy_imports_.fetch_add(1u, std::memory_order_relaxed);
         return true;
@@ -6021,20 +6049,44 @@ bool VulkanRuntime::ensure_lazy_uma_chunk_for_ptr(const void *host_ptr, size_t s
     return false;
 }
 
+const VulkanRuntime::ImportedPhysSlab *
+VulkanRuntime::find_imported_slab_for_ptr(uintptr_t addr) const {
+    if (has_lazy_uma_arenas_.load(std::memory_order_acquire)) {
+        for (const auto &la : lazy_udmabuf_arenas_) {
+            if (addr >= la.host_base && addr < la.host_base + la.size_bytes) {
+                const uint32_t cidx = static_cast<uint32_t>((addr - la.host_base) / la.chunk_size);
+                if (cidx < la.chunk_slab_idx.size()) {
+                    const uint32_t sidx = la.chunk_slab_idx[cidx];
+                    if (sidx != UINT32_MAX && sidx < imported_slabs_.size()) {
+                        return &imported_slabs_[sidx];
+                    }
+                }
+                return nullptr;
+            }
+        }
+    }
+    for (const auto &slab : imported_slabs_) {
+        if (addr >= slab.host_base && (addr - slab.host_base) < slab.size_bytes) {
+            return &slab;
+        }
+    }
+    return nullptr;
+}
+
 bool VulkanRuntime::resolve_uma_bda(const void *host_ptr, uint64_t *out_bda) const {
     if (imported_slabs_.empty() || !host_ptr || !out_bda) return false;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(host_ptr);
-    for (const auto &slab : imported_slabs_) {
-        if (addr >= slab.host_base && (addr - slab.host_base) + 4096u <= slab.size_bytes) {
-            *out_bda = slab.bda_base + static_cast<uint64_t>(addr - slab.host_base);
+    if (const ImportedPhysSlab *slab = find_imported_slab_for_ptr(addr)) {
+        if ((addr - slab->host_base) + 4096u <= slab->size_bytes) {
+            *out_bda = slab->bda_base + static_cast<uint64_t>(addr - slab->host_base);
             return true;
         }
     }
     if (has_lazy_uma_arenas_.load(std::memory_order_acquire) &&
         ensure_lazy_uma_chunk_for_ptr(host_ptr, 4096u)) {
-        for (const auto &slab : imported_slabs_) {
-            if (addr >= slab.host_base && (addr - slab.host_base) + 4096u <= slab.size_bytes) {
-                *out_bda = slab.bda_base + static_cast<uint64_t>(addr - slab.host_base);
+        if (const ImportedPhysSlab *slab = find_imported_slab_for_ptr(addr)) {
+            if ((addr - slab->host_base) + 4096u <= slab->size_bytes) {
+                *out_bda = slab->bda_base + static_cast<uint64_t>(addr - slab->host_base);
                 return true;
             }
         }
@@ -6045,10 +6097,8 @@ bool VulkanRuntime::resolve_uma_bda(const void *host_ptr, uint64_t *out_bda) con
 bool VulkanRuntime::is_hostptr_uma_slab(const void *host_ptr) const {
     if (imported_slabs_.empty() || !host_ptr) return false;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(host_ptr);
-    for (const auto &slab : imported_slabs_) {
-        if (addr >= slab.host_base && (addr - slab.host_base) < slab.size_bytes) {
-            return !slab.via_udmabuf;
-        }
+    if (const ImportedPhysSlab *slab = find_imported_slab_for_ptr(addr)) {
+        return !slab->via_udmabuf;
     }
     return false;
 }
@@ -6640,18 +6690,17 @@ bool VulkanRuntime::backfill_relaxed_span_uma_locked(uint32_t as_nr, uint64_t st
     uint64_t bo_base_off = 0ULL;
     {
         std::lock_guard<std::mutex> llock(lazy_uma_mu_);
-        for (const auto &slab : imported_slabs_) {
-            if (addr >= slab.host_base && (addr - slab.host_base) + 4096u <= slab.size_bytes) {
-                const size_t rel = static_cast<size_t>(addr - slab.host_base);
-                const size_t avail = (slab.size_bytes - rel) & ~size_t{0xFFFu};
+        if (const ImportedPhysSlab *slab = find_imported_slab_for_ptr(addr)) {
+            if ((addr - slab->host_base) + 4096u <= slab->size_bytes) {
+                const size_t rel = static_cast<size_t>(addr - slab->host_base);
+                const size_t avail = (slab->size_bytes - rel) & ~size_t{0xFFFu};
                 if (avail >= 4096u) {
-                    vk_buf = slab.buf;
-                    vk_off = slab.buf_offset_base + static_cast<VkDeviceSize>(rel);
-                    vk_bda = slab.bda_base + static_cast<uint64_t>(rel);
+                    vk_buf = slab->buf;
+                    vk_off = slab->buf_offset_base + static_cast<VkDeviceSize>(rel);
+                    vk_bda = slab->bda_base + static_cast<uint64_t>(rel);
                     run_bytes = std::min(avail, host_avail);
-                    bo_id = static_cast<uint64_t>(slab.host_base);
+                    bo_id = static_cast<uint64_t>(slab->host_base);
                     bo_base_off = static_cast<uint64_t>(rel);
-                    break;
                 }
             }
         }

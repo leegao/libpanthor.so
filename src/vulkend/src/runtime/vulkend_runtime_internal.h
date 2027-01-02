@@ -1031,6 +1031,7 @@ struct VulkendEnvConfig {
     bool timeline_spin_backoff = false;
     bool timeline_marker_poll = true;
     bool lazy_udmabuf = true;
+    size_t lazy_udmabuf_chunk_bytes = 8u * 1024u * 1024u;
     bool bda_tlb = true;
     bool async_xfer_queue = false;
     bool exec_lock_split = true;
@@ -1905,6 +1906,7 @@ private:
         bool coherent = true;
         uint32_t num_chunks = 0;
         std::vector<uint8_t> chunk_imported;
+        std::vector<uint32_t> chunk_slab_idx;
     };
     struct SrdtCacheKey {
         uint32_t as_nr = 0;
@@ -2067,6 +2069,7 @@ private:
     mutable std::mutex lazy_uma_mu_;
     std::atomic<bool> has_lazy_uma_arenas_{false};
     bool ensure_lazy_uma_chunk_for_ptr(const void *host_ptr, size_t size_bytes) const;
+    const ImportedPhysSlab *find_imported_slab_for_ptr(uintptr_t addr) const;
     VkBuffer dummy_scratch_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory dummy_scratch_mem_ = VK_NULL_HANDLE;
     uint64_t dummy_scratch_bda_ = 0;
@@ -2194,7 +2197,7 @@ private:
         uint64_t va_end = 0;
     };
     struct FlushRangeSnapshot {
-        static constexpr size_t kMaxDirtySurfaces = 64u;
+        static constexpr size_t kMaxDirtySurfaces = 256u;
         uint32_t dirty_count = 0;
         bool dirty_overflow = false;
         DirtySurfaceRange dirty[kMaxDirtySurfaces]{};
