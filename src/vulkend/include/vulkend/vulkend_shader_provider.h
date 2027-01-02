@@ -132,6 +132,7 @@ typedef struct vulkend_shader_request {
     bool enable_bda_tlb_subgroup;   /* P3.4 (v149): wavefront-uniform subgroup broadcast BDA walk */
     bool enable_direct_desc_fastpath; /* Fast-pass pre-check: lower eligible resources to native descriptors */
     bool direct_pka_aligned4;         /* Assume FAU-sourced direct LD_PKA byte offsets are 4-byte aligned (runtime-guarded) */
+    bool mmu_mode_relaxed;            /* S4.5 (v231): PANTHOR_MMU_MODE=relaxed lowering & cache-key isolation */
     vulkend_descriptor_layout_t descriptor_layout;
     const vulkend_diagnostics_sink_t *diag_sink;
 } vulkend_shader_request_t;

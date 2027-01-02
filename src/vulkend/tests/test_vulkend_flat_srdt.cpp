@@ -238,12 +238,39 @@ static void test_live_relaxed_device_smoke() {
                 static_cast<unsigned long long>(st.relaxed_va_maps));
 }
 
+static void test_scoped_tls_flat_resolver_and_zc_counters() {
+    using vulkend::runtime::get_tls_flat_desc_resolver;
+    using vulkend::runtime::ScopedFlatDescResolver;
+    FlatDescriptorResolver r1, r2;
+    assert(get_tls_flat_desc_resolver() == nullptr);
+    {
+        ScopedFlatDescResolver g1(&r1);
+        assert(get_tls_flat_desc_resolver() == &r1);
+        r1.note_surf_zc_read();
+        r1.note_surf_zc_write();
+        r1.note_surf_zc_write();
+        {
+            ScopedFlatDescResolver g2(&r2);
+            assert(get_tls_flat_desc_resolver() == &r2);
+            r2.note_surf_zc_read();
+        }
+        assert(get_tls_flat_desc_resolver() == &r1);
+    }
+    assert(get_tls_flat_desc_resolver() == nullptr);
+    const auto st1 = r1.get_stats();
+    const auto st2 = r2.get_stats();
+    assert(st1.surf_zc_reads == 1ULL && st1.surf_zc_writes == 2ULL);
+    assert(st2.surf_zc_reads == 1ULL && st2.surf_zc_writes == 0ULL);
+    std::printf("  [PASS] test_scoped_tls_flat_resolver_and_zc_counters\n");
+}
+
 int main() {
-    std::printf("Running Sprint 3 test_vulkend_flat_srdt...\n");
+    std::printf("Running Sprint 3/v231 test_vulkend_flat_srdt...\n");
     test_direct_buffer_binding_and_mru();
     test_adjacent_coalescing_and_splitting();
     test_write_gen_and_cross_va_bo_aliasing();
     test_desc_binding_cache_and_host_span();
+    test_scoped_tls_flat_resolver_and_zc_counters();
     test_live_relaxed_device_smoke();
     std::printf("ALL test_vulkend_flat_srdt checks PASSED.\n");
     return 0;

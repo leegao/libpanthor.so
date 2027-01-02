@@ -117,7 +117,8 @@ public:
                bool enable_gpu_desc_walk = false,
                bool enable_bda_tlb = false,
                bool enable_bda_tlb_subgroup = false,
-               const VhDirectDescPlan *direct_desc_plan = nullptr);
+               const VhDirectDescPlan *direct_desc_plan = nullptr,
+               bool mmu_mode_relaxed = false);
 
     /**
      * Emits all Set 0..3 storage buffer variables, Workgroup/Private arrays, and
@@ -325,6 +326,7 @@ private:
     bool allow_bda_tex_ = true;
     bool allow_bda_attr_ = false;
     bool enable_gpu_desc_walk_ = false;
+    bool mmu_mode_relaxed_ = false;
     bool enable_bda_tlb_ = false;
     bool enable_bda_tlb_subgroup_ = false;
     std::function<SpvId(uint32_t)> var_in_loader_;

@@ -102,6 +102,8 @@ struct FlatDescResolverStats {
     uint64_t desc_bind_misses = 0ULL;
     size_t active_spans = 0u;
     size_t desc_bind_entries = 0u;
+    uint64_t surf_zc_reads = 0ULL;
+    uint64_t surf_zc_writes = 0ULL;
 };
 
 /**
@@ -208,6 +210,10 @@ public:
     /** S3.4: Stores/replaces a flat descriptor binding set for `as_nr` (LRU-bounded to 256). */
     void store_desc_binding(uint32_t as_nr, FlatDescBindEntry entry);
 
+    /** Records a zero-copy surface readback or writeback via resolve_host_span(). */
+    void note_surf_zc_read() const noexcept { surf_zc_reads_++; }
+    void note_surf_zc_write() const noexcept { surf_zc_writes_++; }
+
     /** Returns telemetry snapshot. */
     FlatDescResolverStats get_stats() const;
 
@@ -242,6 +248,27 @@ private:
     uint64_t write_gen_bumps_ = 0ULL;
     mutable uint64_t desc_bind_hits_ = 0ULL;
     mutable uint64_t desc_bind_misses_ = 0ULL;
+    mutable uint64_t surf_zc_reads_ = 0ULL;
+    mutable uint64_t surf_zc_writes_ = 0ULL;
+};
+
+/**
+ * Thread-local accessor & RAII guard for the active FlatDescriptorResolver.
+ * Scoped across exec_graphics_locked, exec_graphics_batch, exec_compute,
+ * flush_batch_locked, and parse_srdt_locked so all relaxed-mode surface
+ * readbacks, writebacks, and SRDT hashes share the same zero-copy host-span
+ * fast path across translation units.
+ */
+const FlatDescriptorResolver *get_tls_flat_desc_resolver() noexcept;
+
+class ScopedFlatDescResolver {
+public:
+    explicit ScopedFlatDescResolver(const FlatDescriptorResolver *r) noexcept;
+    ~ScopedFlatDescResolver() noexcept;
+    ScopedFlatDescResolver(const ScopedFlatDescResolver &) = delete;
+    ScopedFlatDescResolver &operator=(const ScopedFlatDescResolver &) = delete;
+private:
+    const FlatDescriptorResolver *prev_ = nullptr;
 };
 
 }  // namespace vulkend::runtime

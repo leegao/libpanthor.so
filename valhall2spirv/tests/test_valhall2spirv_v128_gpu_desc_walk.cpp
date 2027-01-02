@@ -647,12 +647,101 @@ static void test_v210_pure_alu_skips_bda_under_gpu_desc_walk() {
     std::printf("[PASS] test_v210_pure_alu_skips_bda_under_gpu_desc_walk\n");
 }
 
+static uint32_t count_spv_opcode(const std::vector<uint32_t> &spv, uint32_t target_op) {
+    uint32_t cnt = 0u;
+    for (size_t i = 5u; i < spv.size();) {
+        const uint32_t wc = spv[i] >> 16;
+        const uint32_t op = spv[i] & 0xFFFFu;
+        CHECK(wc > 0u);
+        if (op == target_op) ++cnt;
+        i += wc;
+    }
+    return cnt;
+}
+
+static void test_v231_relaxed_mmu_lowering_and_cache_isolation() {
+    // BDA store shader: ST_CVT.u32 (triggers fn_bda_translate + fault_fb in strict mode).
+    const uint64_t bda_prog[2] = {
+        encode_vh_op(nterp::NTERP_OP_STORE_i32, 0, 60, 0, 0, 0),
+        encode_vh_op(nterp::NTERP_OP_IADD_IMM_i32, 9, 9, 0, 1u, 15),
+    };
+    v2s::VhCfgTranslateOptions opts_strict{};
+    opts_strict.gpu_arch = 11u;
+    opts_strict.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+    opts_strict.workgroup_size[0] = 16u;
+    opts_strict.enable_bda_xlate_hook = true;
+    opts_strict.enable_gpu_desc_walk = true;
+    opts_strict.enable_bda_tlb = true;
+    opts_strict.mmu_mode_relaxed = false;
+
+    v2s::VhCfgTranslateOptions opts_relaxed = opts_strict;
+    opts_relaxed.mmu_mode_relaxed = true;
+
+    std::vector<uint32_t> spv_strict, spv_relaxed;
+    v2s::VhCfgTranslateStats st_s{}, st_r{};
+    v2s::VhCfgDiag diag_s{}, diag_r{};
+    CHECK(v2s::vh_translate_compute_cfg(bda_prog, 2u, opts_strict, spv_strict, &st_s, &diag_s) ==
+          v2s::VhCfgStatus::Ok);
+    CHECK(v2s::vh_translate_compute_cfg(bda_prog, 2u, opts_relaxed, spv_relaxed, &st_r, &diag_r) ==
+          v2s::VhCfgStatus::Ok);
+    CHECK(st_s.uses_bda && st_r.uses_bda);
+
+    // Both must pass spirv-val.
+    auto vr_s = v2s::validate_spirv_out_of_process(spv_strict.data(), spv_strict.size());
+    auto vr_r = v2s::validate_spirv_out_of_process(spv_relaxed.data(), spv_relaxed.size());
+    CHECK(vr_s.status != v2s::SpvValidateStatus::InvalidSpirv &&
+          vr_s.status != v2s::SpvValidateStatus::SpawnError);
+    CHECK(vr_r.status != v2s::SpvValidateStatus::InvalidSpirv &&
+          vr_r.status != v2s::SpvValidateStatus::SpawnError);
+
+    // Relaxed mode suppresses dead persistent-GPU-PT walk + atomic fault_fb logging.
+    const uint32_t atomic_strict = count_spv_opcode(spv_strict, 234u /* OpAtomicIAdd */);
+    const uint32_t atomic_relaxed = count_spv_opcode(spv_relaxed, 234u /* OpAtomicIAdd */);
+    CHECK(atomic_strict >= 1u);
+    CHECK(atomic_relaxed == 0u);
+    CHECK(spv_relaxed.size() < spv_strict.size());
+
+    // Verify vulkend shader provider cache key isolates strict vs relaxed modules.
+    valhall_to_spirv_vulkend_ctx_t ctx{};
+    vulkend_shader_provider_ops_t ops = valhall_to_spirv_make_vulkend_provider_ops();
+
+    vulkend_shader_request_t req{};
+    req.abi_version = VULKEND_SHADER_PROVIDER_ABI_VERSION;
+    req.stage = VULKEND_STAGE_COMPUTE;
+    req.gpu_arch = 11u;
+    req.workgroup_size[0] = 16u;
+    req.workgroup_size[1] = 1u;
+    req.workgroup_size[2] = 1u;
+    req.enable_bda_xlate_hook = true;
+    req.enable_gpu_desc_walk = true;
+    req.enable_bda_tlb = true;
+    req.code = reinterpret_cast<const uint8_t *>(bda_prog);
+    req.code_bytes = sizeof(bda_prog);
+
+    req.mmu_mode_relaxed = false;
+    vulkend_spirv_output_t out_s{};
+    CHECK(ops.translate_to_spirv(&ctx, &req, &out_s) == 0);
+
+    req.mmu_mode_relaxed = true;
+    vulkend_spirv_output_t out_r{};
+    CHECK(ops.translate_to_spirv(&ctx, &req, &out_r) == 0);
+
+    CHECK(out_r.word_count > 0u && out_r.word_count < out_s.word_count);
+    ops.free_spirv(&ctx, &out_s);
+    ops.free_spirv(&ctx, &out_r);
+
+    std::printf("[PASS] test_v231_relaxed_mmu_lowering_and_cache_isolation (strict=%zu words, relaxed=%zu words, -%.1f%%)\n",
+                spv_strict.size(), spv_relaxed.size(),
+                100.0 * (1.0 - static_cast<double>(spv_relaxed.size()) / static_cast<double>(spv_strict.size())));
+}
+
 int main() {
     test_v128_gpu_desc_walk_ssbo_parity();
     test_v128_gpu_desc_walk_fault_safety_scratch_page();
     test_v131_uses_bda_store_metadata();
     test_v133_vertex_st_cvt_and_idvs_out_not_bda_store();
     test_v210_pure_alu_skips_bda_under_gpu_desc_walk();
+    test_v231_relaxed_mmu_lowering_and_cache_isolation();
     std::printf("ALL v128 GPU DESC WALK TESTS PASSED\n");
     return 0;
 }

@@ -2634,7 +2634,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu srdt_bg_hits=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "relaxed_maps=%llu relaxed_def_unmaps=%llu relaxed_reclaim=%llu relaxed_disc_rt=%llu relaxed_bp_waits=%llu "
-                     "flat_desc_hits=%llu bo_alias_hits=%llu flat_srdt_gen_hits=%llu flat_desc_bind_hits=%llu flat_host_span_hits=%llu "
+                     "flat_desc_hits=%llu bo_alias_hits=%llu flat_srdt_gen_hits=%llu flat_desc_bind_hits=%llu flat_host_span_hits=%llu flat_surf_zc_r=%llu flat_surf_zc_w=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
                      "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu "
                      "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu "
@@ -2749,6 +2749,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.relaxed_srdt_gen_hits),
                      static_cast<unsigned long long>(prof_totals_.relaxed_desc_bind_hits),
                      static_cast<unsigned long long>(prof_totals_.relaxed_host_span_hits),
+                     static_cast<unsigned long long>(flat_desc_resolver_.get_stats().surf_zc_reads),
+                     static_cast<unsigned long long>(flat_desc_resolver_.get_stats().surf_zc_writes),
                      static_cast<unsigned long long>(prof_totals_.rt_preload_uma_g2g),
                      static_cast<unsigned long long>(prof_totals_.uma_cpu_sync_waits),
                      static_cast<unsigned long long>(prof_totals_.gpu_desc_walk_dispatches),
@@ -4847,6 +4849,8 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                                        bool allow_unlock_exec,
                                        uint64_t *out_done_val,
                                        bool skip_msaa_layered) {
+    vulkend::runtime::ScopedFlatDescResolver flat_scope(
+        panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED ? &flat_desc_resolver_ : nullptr);
     auto note_flush_reason = [&]() {
         switch (reason) {
             case FlushReason::kSyncWait:  prof_totals_.flush_sync_wait++; break;
@@ -5491,7 +5495,19 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                 /* Phase 7C: GPU compute shader retiled directly into guest UMA slab (0 CPU bytes copied). */
             } else if (swb.already_tiled && swb.tiled_readback.cpu_ptr != nullptr && swb.tiled_bytes > 0u) {
                 rb_bytes += swb.tiled_bytes;
-                if (!vulkend_mem_write(mem_, swb.key.as_nr, swb.key.guest_va,
+                bool zc_ok = false;
+                if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+                    void *hp = nullptr;
+                    size_t avail = 0u;
+                    if (flat_desc_resolver_.resolve_host_span(
+                            swb.key.as_nr, swb.key.guest_va, swb.tiled_bytes,
+                            VULKEND_ACCESS_WRITE, &hp, &avail) && hp) {
+                        std::memcpy(hp, swb.tiled_readback.cpu_ptr, swb.tiled_bytes);
+                        flat_desc_resolver_.note_surf_zc_write();
+                        zc_ok = true;
+                    }
+                }
+                if (!zc_ok && !vulkend_mem_write(mem_, swb.key.as_nr, swb.key.guest_va,
                                        swb.tiled_readback.cpu_ptr, swb.tiled_bytes).ok) {
                     ok = false;
                     break;
@@ -7883,6 +7899,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                  vulkend_stats_t *stats,
                                  vulkend_fault_cb_t fault_cb,
                                  void *fault_user) {
+    vulkend::runtime::ScopedFlatDescResolver flat_scope(
+        panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED ? &flat_desc_resolver_ : nullptr);
     const uint64_t t_comp0_us = tracing_enabled() ? trace_now_us() : 0ULL;
     last_compute_reject_reason_ = nullptr;
     if (device_lost_.load(std::memory_order_acquire)) {
@@ -8229,16 +8247,19 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
         }
     }
     req.enable_bda_xlate_hook = has_bda_;
-    req.enable_gpu_desc_walk = use_gpu_desc_walk;
+    const bool mmu_relaxed = (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED);
+    req.enable_gpu_desc_walk = use_gpu_desc_walk && !mmu_relaxed;
     req.enable_bda_tlb = has_bda_ && env_.bda_tlb;
     req.enable_bda_tlb_subgroup = has_bda_ && env_.bda_tlb && host_bda_tlb_subgroup_ok_;
+    req.mmu_mode_relaxed = mmu_relaxed;
     req.descriptor_layout = vulkend_default_descriptor_layout();
 
     CachedComputePso pso{};
     bool illegal_enc = false;
     uint64_t state_hash = static_cast<uint64_t>(job.gpu_arch) ^
                           (static_cast<uint64_t>(job.fau.word_count) << 16) ^
-                          (use_gpu_desc_walk ? 0x517CC1B727220A95ULL : 0ULL) ^
+                          ((use_gpu_desc_walk && !mmu_relaxed) ? 0x517CC1B727220A95ULL : 0ULL) ^
+                          (mmu_relaxed ? 0xA54FF53A5F1D36F1ULL : 0ULL) ^
                           (req.compute_vertex_stage ? 0xD6E8FEB86659FD93ULL : 0ULL) ^
                           (static_cast<uint64_t>(req.spd_preload_mask & 0xFFFFu) * 0x94D049BB133111EBULL) ^
                           ((static_cast<uint64_t>(req.spd_ftz_mode & 3u) |

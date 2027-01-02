@@ -422,24 +422,17 @@ static inline uint64_t fast_hash64(const void *data, size_t n) {
     return fnv1a_bytes_64(data, n);
 }
 
-static thread_local const vulkend::runtime::FlatDescriptorResolver *g_tls_flat_desc_resolver = nullptr;
-
-struct ScopedFlatDescResolver {
-    const vulkend::runtime::FlatDescriptorResolver *prev = nullptr;
-    explicit ScopedFlatDescResolver(const vulkend::runtime::FlatDescriptorResolver *r) {
-        prev = g_tls_flat_desc_resolver;
-        g_tls_flat_desc_resolver = r;
-    }
-    ~ScopedFlatDescResolver() { g_tls_flat_desc_resolver = prev; }
-};
+using vulkend::runtime::get_tls_flat_desc_resolver;
+using vulkend::runtime::ScopedFlatDescResolver;
 
 static inline uint64_t fast_hash64_guest(struct vulkend_mem *mem, uint32_t as_nr,
                                          uint64_t guest_va, size_t len, bool *out_ok) {
     void *contig_ptr = nullptr;
-    if (len > 0u && g_tls_flat_desc_resolver != nullptr &&
+    const auto *flat_r = get_tls_flat_desc_resolver();
+    if (len > 0u && flat_r != nullptr &&
         panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
         size_t avail = 0u;
-        if (g_tls_flat_desc_resolver->resolve_host_span(
+        if (flat_r->resolve_host_span(
                 as_nr, guest_va, len, VULKEND_ACCESS_READ, &contig_ptr, &avail) && contig_ptr) {
             if (out_ok) *out_ok = true;
             return fnv1a_bytes_64(contig_ptr, len);
@@ -531,17 +524,38 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
         const uint32_t src_stride = linear_stride ? linear_stride : tight_stride;
         if (src_stride == tight_stride && guest_bytes == tight_bytes) {
             out_linear->resize(tight_bytes);
-            if (g_tls_flat_desc_resolver != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+            const auto *flat_r = get_tls_flat_desc_resolver();
+            if (flat_r != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
                 void *hp = nullptr;
                 size_t avail = 0u;
-                if (g_tls_flat_desc_resolver->resolve_host_span(
+                if (flat_r->resolve_host_span(
                         as_nr, guest_va, tight_bytes, VULKEND_ACCESS_READ, &hp, &avail) && hp) {
                     std::memcpy(out_linear->data(), hp, tight_bytes);
+                    flat_r->note_surf_zc_read();
                     return true;
                 }
             }
             return vulkend_mem_read(mem, as_nr, guest_va, out_linear->data(),
                                     tight_bytes, VULKEND_ACCESS_READ).ok;
+        }
+        if (height > 0u) {
+            const auto *flat_r = get_tls_flat_desc_resolver();
+            if (flat_r != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+                const size_t span_bytes = static_cast<size_t>(height - 1u) * src_stride + tight_stride;
+                void *hp = nullptr;
+                size_t avail = 0u;
+                if (flat_r->resolve_host_span(
+                        as_nr, guest_va, span_bytes, VULKEND_ACCESS_READ, &hp, &avail) && hp) {
+                    out_linear->resize(tight_bytes);
+                    const uint8_t *src_p = static_cast<const uint8_t *>(hp);
+                    for (uint32_t y = 0; y < height; ++y) {
+                        std::memcpy(out_linear->data() + static_cast<size_t>(y) * tight_stride,
+                                    src_p + static_cast<size_t>(y) * src_stride, tight_stride);
+                    }
+                    flat_r->note_surf_zc_read();
+                    return true;
+                }
+            }
         }
     }
     out_linear->resize(tight_bytes);
@@ -556,11 +570,30 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
         if (vulkend_afbc_calc_layout(&d, &hdr, &body, &total) != VULKEND_FAULT_NONE || total == 0) {
             return false;
         }
-        std::vector<uint8_t> hdr_buf(hdr, 0);
-        if (!vulkend_mem_read(mem, as_nr, guest_va, hdr_buf.data(), hdr, VULKEND_ACCESS_READ).ok) {
-            std::fprintf(stderr, "[vulkend] AFBC_SURFACE_HDR_READ_FAIL va=0x%llx %ux%u bpp=%u hdr=%zu\n",
-                         static_cast<unsigned long long>(guest_va), width, height, bpp, hdr);
-            return false;
+        /* v231: Zero-copy AFBC read path in relaxed mode — inspect header and decode
+         * directly from the flat host-memory span without heap allocation, memset, or
+         * vulkend_mem_read when src_body == body and the BO span covers the payload. */
+        const auto *flat_r = get_tls_flat_desc_resolver();
+        const uint8_t *hdr_ptr = nullptr;
+        size_t hdr_avail = 0u;
+        bool have_zc_hdr = false;
+        if (flat_r != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+            void *hp = nullptr;
+            if (flat_r->resolve_host_span(
+                    as_nr, guest_va, hdr, VULKEND_ACCESS_READ, &hp, &hdr_avail) && hp) {
+                hdr_ptr = static_cast<const uint8_t *>(hp);
+                have_zc_hdr = true;
+            }
+        }
+        static thread_local std::vector<uint8_t> s_afbc_hdr_buf;
+        if (!have_zc_hdr) {
+            if (s_afbc_hdr_buf.size() < hdr) s_afbc_hdr_buf.resize(hdr);
+            if (!vulkend_mem_read(mem, as_nr, guest_va, s_afbc_hdr_buf.data(), hdr, VULKEND_ACCESS_READ).ok) {
+                std::fprintf(stderr, "[vulkend] AFBC_SURFACE_HDR_READ_FAIL va=0x%llx %ux%u bpp=%u hdr=%zu\n",
+                             static_cast<unsigned long long>(guest_va), width, height, bpp, hdr);
+                return false;
+            }
+            hdr_ptr = s_afbc_hdr_buf.data();
         }
         size_t src_body = (linear_stride >= hdr && linear_stride != 0u) ? static_cast<size_t>(linear_stride) : body;
         size_t min_poff = SIZE_MAX;
@@ -568,7 +601,7 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
         const size_t sb_max_bytes = 256u * static_cast<size_t>(d.bpp);
         for (size_t off = 0; off + 4u <= hdr; off += 16u) {
             uint32_t poff = 0;
-            std::memcpy(&poff, hdr_buf.data() + off, 4u);
+            std::memcpy(&poff, hdr_ptr + off, 4u);
             if (poff != 0u && poff != 0xFFFFFFFFu && poff < (64u << 20)) {
                 if (poff >= hdr && poff < min_poff) min_poff = poff;
                 const size_t end_off = static_cast<size_t>(poff) + sb_max_bytes;
@@ -583,54 +616,68 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
         if (max_poff_end > src_body && (max_poff_end - src_body) > body_req) {
             body_req = std::min<size_t>(max_poff_end - src_body, 64u << 20);
         }
-        std::vector<uint8_t> raw(body + body_req, 0);
-        std::memcpy(raw.data(), hdr_buf.data(), hdr);
+
+        const uint8_t *decode_ptr = nullptr;
+        size_t decode_size = 0u;
         size_t body_read_ok = 0u;
-        if (body_req > 0u) {
-            /* Fast path: single contiguous read when the full worst-case body is mapped. */
-            if (vulkend_mem_read(mem, as_nr, guest_va + src_body, raw.data() + body,
-                                 body_req, VULKEND_ACCESS_READ).ok) {
-                body_read_ok = body_req;
-            } else {
-                /* Compact/compressed AFBC BOs may be smaller than worst-case uncompressed size;
-                 * read page-by-page up to the mapped BO boundary instead of failing early. */
-                for (size_t off = 0u; off < body_req; ) {
-                    const uint64_t cur_va = guest_va + src_body + off;
-                    const size_t page_rem = 4096u - static_cast<size_t>(cur_va & 0xFFFULL);
-                    const size_t chunk = std::min<size_t>(page_rem, body_req - off);
-                    if (!vulkend_mem_read(mem, as_nr, cur_va, raw.data() + body + off,
-                                          chunk, VULKEND_ACCESS_READ).ok) {
-                        break;
-                    }
-                    off += chunk;
-                    body_read_ok = off;
-                }
-            }
-        }
-        raw.resize(body + body_read_ok);
-        if (src_body != body) {
-            const int64_t delta = static_cast<int64_t>(body) - static_cast<int64_t>(src_body);
-            for (size_t off = 0; off + 4u <= hdr; off += 16u) {
-                uint32_t poff = 0;
-                std::memcpy(&poff, raw.data() + off, 4u);
-                if (poff != 0u && poff != 0xFFFFFFFFu) {
-                    const int64_t adj64 = static_cast<int64_t>(poff) + delta;
-                    if (adj64 >= 0) {
-                        const uint32_t adj = static_cast<uint32_t>(adj64);
-                        std::memcpy(raw.data() + off, &adj, 4u);
+        static thread_local std::vector<uint8_t> s_afbc_raw;
+        if (have_zc_hdr && src_body == body && hdr_avail >= body &&
+            (hdr_avail >= body + body_req || max_poff_end <= hdr_avail)) {
+            decode_ptr = hdr_ptr;
+            decode_size = std::min<size_t>(hdr_avail, body + body_req);
+            body_read_ok = (decode_size > body) ? (decode_size - body) : 0u;
+            flat_r->note_surf_zc_read();
+        } else {
+            if (s_afbc_raw.size() < body + body_req) s_afbc_raw.resize(body + body_req);
+            std::memcpy(s_afbc_raw.data(), hdr_ptr, hdr);
+            if (body > hdr) std::memset(s_afbc_raw.data() + hdr, 0, body - hdr);
+            if (body_req > 0u) {
+                /* Fast path: single contiguous read when the full worst-case body is mapped. */
+                if (vulkend_mem_read(mem, as_nr, guest_va + src_body, s_afbc_raw.data() + body,
+                                     body_req, VULKEND_ACCESS_READ).ok) {
+                    body_read_ok = body_req;
+                } else {
+                    /* Compact/compressed AFBC BOs may be smaller than worst-case uncompressed size;
+                     * read page-by-page up to the mapped BO boundary instead of failing early. */
+                    for (size_t off = 0u; off < body_req; ) {
+                        const uint64_t cur_va = guest_va + src_body + off;
+                        const size_t page_rem = 4096u - static_cast<size_t>(cur_va & 0xFFFULL);
+                        const size_t chunk = std::min<size_t>(page_rem, body_req - off);
+                        if (!vulkend_mem_read(mem, as_nr, cur_va, s_afbc_raw.data() + body + off,
+                                              chunk, VULKEND_ACCESS_READ).ok) {
+                            break;
+                        }
+                        off += chunk;
+                        body_read_ok = off;
                     }
                 }
             }
+            if (src_body != body) {
+                const int64_t delta = static_cast<int64_t>(body) - static_cast<int64_t>(src_body);
+                for (size_t off = 0; off + 4u <= hdr; off += 16u) {
+                    uint32_t poff = 0;
+                    std::memcpy(&poff, s_afbc_raw.data() + off, 4u);
+                    if (poff != 0u && poff != 0xFFFFFFFFu) {
+                        const int64_t adj64 = static_cast<int64_t>(poff) + delta;
+                        if (adj64 >= 0) {
+                            const uint32_t adj = static_cast<uint32_t>(adj64);
+                            std::memcpy(s_afbc_raw.data() + off, &adj, 4u);
+                        }
+                    }
+                }
+            }
+            decode_ptr = s_afbc_raw.data();
+            decode_size = body + body_read_ok;
         }
         vulkend_fault_kind_t fk = vulkend_afbc_decode(
-            &d, raw.data(), raw.size(), out_linear->data(), tight_stride);
+            &d, decode_ptr, decode_size, out_linear->data(), tight_stride);
         if (fk != VULKEND_FAULT_NONE) {
             /* Match nterp_csf_gfx.cpp: uninitialized or CPU-overwritten AFBC headers (e.g.
              * LOAD_OP_LOAD on a fresh AFBC attachment or mapped-memory replay of a non-AFBC
              * capture) must not abort the entire render pass; zero-fill and continue. */
             vulkend_afbc_hdr_diag_t diag{};
             size_t req_bytes = 0u;
-            (void)vulkend_afbc_validate_headers(&d, raw.data(), hdr, raw.size(), &req_bytes, &diag);
+            (void)vulkend_afbc_validate_headers(&d, decode_ptr, hdr, decode_size, &req_bytes, &diag);
             const bool self_written = afbc_self_written_tracker().contains(as_nr, guest_va);
             static uint32_t s_afbc_dec_fail_logs = 0;
             if (s_afbc_dec_fail_logs < 16u) {
@@ -660,17 +707,31 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
         return true;
     }
 
+    const uint8_t *raw_src_ptr = nullptr;
     static thread_local std::vector<uint8_t> s_raw;
-    if (s_raw.size() < guest_bytes) s_raw.resize(guest_bytes);
-    vulkend_mem_status_t st = vulkend_mem_read(mem, as_nr, guest_va, s_raw.data(),
-                                               guest_bytes, VULKEND_ACCESS_READ);
-    if (!st.ok) {
-        return false;
+    const auto *flat_r_tiled = get_tls_flat_desc_resolver();
+    if (flat_r_tiled != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+        void *hp = nullptr;
+        size_t avail = 0u;
+        if (flat_r_tiled->resolve_host_span(
+                as_nr, guest_va, guest_bytes, VULKEND_ACCESS_READ, &hp, &avail) && hp) {
+            raw_src_ptr = static_cast<const uint8_t *>(hp);
+            flat_r_tiled->note_surf_zc_read();
+        }
+    }
+    if (!raw_src_ptr) {
+        if (s_raw.size() < guest_bytes) s_raw.resize(guest_bytes);
+        vulkend_mem_status_t st = vulkend_mem_read(mem, as_nr, guest_va, s_raw.data(),
+                                                   guest_bytes, VULKEND_ACCESS_READ);
+        if (!st.ok) {
+            return false;
+        }
+        raw_src_ptr = s_raw.data();
     }
 
     if (bf == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
         vulkend_fault_kind_t fk = vulkend_morton_detile_strided(
-            s_raw.data(), guest_bytes, out_linear->data(), out_linear->size(),
+            raw_src_ptr, guest_bytes, out_linear->data(), out_linear->size(),
             width, height, bpp, linear_stride, tight_stride);
         if (fk != VULKEND_FAULT_NONE) {
             vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
@@ -682,7 +743,7 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
     }
     if (bf == VULKEND_BLOCK_INTERLEAVED_64K) {
         vulkend_fault_kind_t fk = vulkend_interleaved_64k_detile(
-            s_raw.data(), guest_bytes, out_linear->data(), out_linear->size(),
+            raw_src_ptr, guest_bytes, out_linear->data(), out_linear->size(),
             width, height, bpp, linear_stride, tight_stride);
         if (fk != VULKEND_FAULT_NONE) {
             vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
@@ -853,10 +914,11 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
 
     if (bf == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
         size_t tiled_bytes = surface_guest_byte_size(bf, afbc, width, height, bpp, linear_stride);
-        if (g_tls_flat_desc_resolver != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+        const auto *flat_r = get_tls_flat_desc_resolver();
+        if (flat_r != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
             void *hp = nullptr;
             size_t avail = 0u;
-            if (g_tls_flat_desc_resolver->resolve_host_span(
+            if (flat_r->resolve_host_span(
                     as_nr, guest_va, tiled_bytes, VULKEND_ACCESS_WRITE, &hp, &avail) && hp) {
                 vulkend_fault_kind_t fk = vulkend_morton_retile_strided(
                     linear_src, tight_bytes, static_cast<uint8_t *>(hp), tiled_bytes,
@@ -867,6 +929,7 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
                                               "morton retile failed");
                     return false;
                 }
+                flat_r->note_surf_zc_write();
                 return true;
             }
         }
@@ -973,13 +1036,15 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
             }
         }
         const size_t body_bytes_written = actual_bytes - body;
+        const auto *flat_r = get_tls_flat_desc_resolver();
         if (dst_body == body) {
-            if (g_tls_flat_desc_resolver != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+            if (flat_r != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
                 void *hp = nullptr;
                 size_t avail = 0u;
-                if (g_tls_flat_desc_resolver->resolve_host_span(
+                if (flat_r->resolve_host_span(
                         as_nr, guest_va, actual_bytes, VULKEND_ACCESS_WRITE, &hp, &avail) && hp) {
                     std::memcpy(hp, encoded.data(), actual_bytes);
+                    flat_r->note_surf_zc_write();
                     afbc_self_written_tracker().record(as_nr, guest_va);
                     return true;
                 }
@@ -1001,15 +1066,37 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
                 std::memcpy(encoded.data() + off, &adj, 4u);
             }
         }
-        if (!vulkend_mem_write(mem, as_nr, guest_va, encoded.data(), hdr).ok) {
+        bool hdr_written = false;
+        if (flat_r != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+            void *hp = nullptr;
+            size_t avail = 0u;
+            if (flat_r->resolve_host_span(
+                    as_nr, guest_va, hdr, VULKEND_ACCESS_WRITE, &hp, &avail) && hp) {
+                std::memcpy(hp, encoded.data(), hdr);
+                hdr_written = true;
+            }
+        }
+        if (!hdr_written && !vulkend_mem_write(mem, as_nr, guest_va, encoded.data(), hdr).ok) {
             log_afbc_write_fail("hdr", dst_body);
             return false;
         }
-        if (body_bytes_written > 0u) {
-            if (!vulkend_mem_write(mem, as_nr, guest_va + dst_body, encoded.data() + body, body_bytes_written).ok) {
-                log_afbc_write_fail("body", dst_body);
-                return false;
+        bool body_written = (body_bytes_written == 0u);
+        if (!body_written && flat_r != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+            void *hp = nullptr;
+            size_t avail = 0u;
+            if (flat_r->resolve_host_span(
+                    as_nr, guest_va + dst_body, body_bytes_written, VULKEND_ACCESS_WRITE, &hp, &avail) && hp) {
+                std::memcpy(hp, encoded.data() + body, body_bytes_written);
+                body_written = true;
             }
+        }
+        if (!body_written &&
+            !vulkend_mem_write(mem, as_nr, guest_va + dst_body, encoded.data() + body, body_bytes_written).ok) {
+            log_afbc_write_fail("body", dst_body);
+            return false;
+        }
+        if (hdr_written && body_written && flat_r != nullptr) {
+            flat_r->note_surf_zc_write();
         }
         afbc_self_written_tracker().record(as_nr, guest_va);
         return true;
@@ -1017,6 +1104,26 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
 
     /* Linear */
     uint32_t dst_stride = linear_stride ? linear_stride : tight_stride;
+    const auto *flat_r_lin = get_tls_flat_desc_resolver();
+    if (flat_r_lin != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED && height > 0u) {
+        const size_t span_bytes = static_cast<size_t>(height - 1u) * dst_stride + tight_stride;
+        void *hp = nullptr;
+        size_t avail = 0u;
+        if (flat_r_lin->resolve_host_span(
+                as_nr, guest_va, span_bytes, VULKEND_ACCESS_WRITE, &hp, &avail) && hp) {
+            uint8_t *dst_p = static_cast<uint8_t *>(hp);
+            if (dst_stride == tight_stride) {
+                std::memcpy(dst_p, linear_src, tight_bytes);
+            } else {
+                for (uint32_t y = 0; y < height; ++y) {
+                    std::memcpy(dst_p + static_cast<size_t>(y) * dst_stride,
+                                linear_src + static_cast<size_t>(y) * tight_stride, tight_stride);
+                }
+            }
+            flat_r_lin->note_surf_zc_write();
+            return true;
+        }
+    }
     if (dst_stride == tight_stride) {
         return vulkend_mem_write(mem, as_nr, guest_va, linear_src, tight_bytes).ok;
     }
@@ -3872,6 +3979,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                          vulkend_stats_t *stats,
                                          vulkend_fault_cb_t fault_cb,
                                          void *fault_user) {
+    ScopedFlatDescResolver flat_scope(
+        panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED ? &flat_desc_resolver_ : nullptr);
     last_gfx_reject_reason_ = nullptr;
     auto fail_early = [&](const char *why) -> bool {
         last_gfx_reject_reason_ = why;
@@ -7547,8 +7656,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             }
         }
     }
+    const bool mmu_relaxed = (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED);
     vs_req.enable_bda_xlate_hook = has_bda_;
-    vs_req.enable_gpu_desc_walk = use_gfx_gpu_desc_walk;
+    vs_req.enable_gpu_desc_walk = use_gfx_gpu_desc_walk && !mmu_relaxed;
+    vs_req.mmu_mode_relaxed = mmu_relaxed;
     vs_req.enable_bda_tlb = has_bda_ && env_.bda_tlb;
     /* P7.2a (v157): Vertex shaders have no helper invocations — enable subgroup BDA broadcast. */
     vs_req.enable_bda_tlb_subgroup = has_bda_ && env_.bda_tlb && host_bda_tlb_subgroup_vs_ok_;
@@ -7584,7 +7695,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         pass->ds.depth_clamp_enable ? 1u : 0u,
         pass->idvs_frag_var_f16_mask,
         pass->idvs_frag_var_mixed_flat_mask,
-        static_cast<uint32_t>(frag_rt_uint_mask) | (pass->frag_use_bda_tex ? 0x100u : 0u) | (pass->vs_use_bda_attr ? 0x200u : 0u) | (pass->vs_use_bda_tex ? 0x400u : 0u) | (use_gfx_gpu_desc_walk ? 0x800u : 0u),
+        static_cast<uint32_t>(frag_rt_uint_mask) | (pass->frag_use_bda_tex ? 0x100u : 0u) | (pass->vs_use_bda_attr ? 0x200u : 0u) | (pass->vs_use_bda_tex ? 0x400u : 0u) | ((use_gfx_gpu_desc_walk && !mmu_relaxed) ? 0x800u : 0u) | (mmu_relaxed ? 0x1000u : 0u),
     };
     uint32_t ff2c_meta[5] = {
         (pass->logic_op_enable ? 1u : 0u) | (static_cast<uint32_t>(pass->logic_op) << 1),
@@ -7631,7 +7742,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     fs_req.fs_frame_arg_fau_offset_words = VULKEND_MAX_STAGE_FAU_WORDS;
     fs_req.rt_count = pass->rt_count;
     fs_req.enable_bda_xlate_hook = has_bda_;
-    fs_req.enable_gpu_desc_walk = use_gfx_gpu_desc_walk;
+    fs_req.enable_gpu_desc_walk = use_gfx_gpu_desc_walk && !mmu_relaxed;
+    fs_req.mmu_mode_relaxed = mmu_relaxed;
     fs_req.enable_bda_tlb = has_bda_ && env_.bda_tlb;
     fs_req.enable_bda_tlb_subgroup = false;
     fs_req.frag_rt_uint_mask = frag_rt_uint_mask;
@@ -11860,6 +11972,8 @@ bool VulkanRuntime::exec_graphics_batch(const vulkend_graphics_pass_t *passes,
                                         vulkend_fault_cb_t fault_cb,
                                         void *fault_user) {
     if (!passes || pass_count == 0) return false;
+    ScopedFlatDescResolver flat_scope(
+        panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED ? &flat_desc_resolver_ : nullptr);
 
     auto can_coalesce = [](const vulkend_graphics_pass_t &a, const vulkend_graphics_pass_t &b) -> bool {
         if (a.clear_only || b.clear_only) return false;

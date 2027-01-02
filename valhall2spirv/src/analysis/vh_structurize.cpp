@@ -2081,7 +2081,7 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
     const bool direct_zero_bda = use_direct_fastpath && !direct_plan.needs_bda &&
                                  !eff_frag_use_bda_tex && !eff_vs_use_bda_attr;
     const bool eff_enable_bda_hook = opts.enable_bda_xlate_hook && !direct_zero_bda;
-    const bool eff_enable_gpu_desc_walk = opts.enable_gpu_desc_walk && !direct_zero_bda;
+    const bool eff_enable_gpu_desc_walk = opts.enable_gpu_desc_walk && !direct_zero_bda && !opts.mmu_mode_relaxed;
 
     // Pre-scan memory, subgroup, texture, and graphics interface usage
     const bool is_vertex_stage = (opts.stage == VhShaderStage::Vertex);
@@ -2188,7 +2188,8 @@ VhCfgStatus vh_translate_shader_cfg(const uint64_t *words,
             /* P7.2a (v157): allow subgroup BDA broadcast in Compute and Vertex stages (no helper invocations). */
             opts.enable_bda_tlb_subgroup && eff_enable_bda_hook &&
                 (is_compute || opts.stage == VhShaderStage::Vertex),
-            use_direct_fastpath ? &direct_plan : nullptr);
+            use_direct_fastpath ? &direct_plan : nullptr,
+            opts.mmu_mode_relaxed);
         if (is_compute) {
             const uint32_t total_wg =
                 (opts.workgroup_size[0] ? opts.workgroup_size[0] : 1u) *
@@ -2607,6 +2608,7 @@ extern "C" int vh_translate_vulkend_shader_c(const vulkend_shader_request_t *req
     if (const char *aenv = std::getenv("VULKEND_DIRECT_PKA_ALIGNED4")) {
         if (aenv[0] == '0') opts.direct_pka_aligned4 = false;
     }
+    opts.mmu_mode_relaxed = req->mmu_mode_relaxed;
     opts.diag_sink = req->diag_sink;
     if (const char *venv = std::getenv("VALHALL2SPIRV_VALIDATE_SPIRV")) {
         if (venv[0] == '1') opts.validate_spirv = true;

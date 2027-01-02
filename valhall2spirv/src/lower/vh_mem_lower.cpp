@@ -296,7 +296,8 @@ VhMemLower::VhMemLower(SpvModule &mod,
                        bool enable_gpu_desc_walk,
                        bool enable_bda_tlb,
                        bool enable_bda_tlb_subgroup,
-                       const VhDirectDescPlan *direct_desc_plan)
+                       const VhDirectDescPlan *direct_desc_plan,
+                       bool mmu_mode_relaxed)
     : mod_(mod),
       layout_(layout.layout_valid ? layout : vulkend_default_descriptor_layout()),
       scan_(scan),
@@ -308,7 +309,8 @@ VhMemLower::VhMemLower(SpvModule &mod,
       is_compute_stage_(is_compute_stage),
       allow_bda_tex_(is_compute_stage || allow_bda_tex),
       allow_bda_attr_(is_compute_stage || allow_bda_attr),
-      enable_gpu_desc_walk_(enable_gpu_desc_walk),
+      enable_gpu_desc_walk_(enable_gpu_desc_walk && !mmu_mode_relaxed),
+      mmu_mode_relaxed_(mmu_mode_relaxed),
       enable_bda_tlb_(enable_bda_tlb),
       enable_bda_tlb_subgroup_(enable_bda_tlb_subgroup),
       fau_binding_(fau_binding_override == 0xFFFFFFFFu ? layout_.fau_binding : fau_binding_override),
@@ -923,7 +925,9 @@ void VhMemLower::emit_bda_translate_helper() {
         mod_.emit_label_id(lbl_resolved);
         const SpvId res = mod_.emit_load(t_u64_, res_var);
         const char *fault_log_env = std::getenv("VULKEND_BDA_FAULT_LOG");
-        const bool emit_fault_log = !(fault_log_env && fault_log_env[0] == '0');
+        const bool emit_fault_log = mmu_mode_relaxed_
+            ? (fault_log_env && fault_log_env[0] == '1')
+            : !(fault_log_env && fault_log_env[0] == '0');
         if (emit_fault_log) {
             const SpvId is_unmapped = mod_.emit_i_equal(t_bool_, res, c0_u64);
 
@@ -1211,62 +1215,70 @@ void VhMemLower::emit_bda_translate_helper() {
 
     mod_.emit_label_id(lbl_resolved);
     const SpvId res = mod_.emit_load(t_u64_, res_var);
-    const SpvId is_unmapped = mod_.emit_i_equal(t_bool_, res, c0_u64);
+    const char *fault_log_env_nt = std::getenv("VULKEND_BDA_FAULT_LOG");
+    const bool emit_fault_log_nt = mmu_mode_relaxed_
+        ? (fault_log_env_nt && fault_log_env_nt[0] == '1')
+        : !(fault_log_env_nt && fault_log_env_nt[0] == '0');
+    if (emit_fault_log_nt) {
+        const SpvId is_unmapped = mod_.emit_i_equal(t_bool_, res, c0_u64);
 
-    const SpvLabelId lbl_fault = mod_.alloc_label_id();
-    const SpvLabelId lbl_record = mod_.alloc_label_id();
-    const SpvLabelId lbl_fault_done = mod_.alloc_label_id();
-    const SpvLabelId lbl_ret = mod_.alloc_label_id();
+        const SpvLabelId lbl_fault = mod_.alloc_label_id();
+        const SpvLabelId lbl_record = mod_.alloc_label_id();
+        const SpvLabelId lbl_fault_done = mod_.alloc_label_id();
+        const SpvLabelId lbl_ret = mod_.alloc_label_id();
 
-    const SpvId is_null_discard = mod_.emit_i_equal(
-        t_bool_,
-        mod_.emit_bitwise_and(t_u64_, p_guest_va, mod_.const_u64(0xFFFFFFFFFFFF0000ULL)),
-        mod_.const_u64(0x8000000000000000ULL));
-    const SpvId should_fault = mod_.emit_logical_and(
-        t_bool_, is_unmapped, mod_.emit_logical_not(t_bool_, is_null_discard));
+        const SpvId is_null_discard = mod_.emit_i_equal(
+            t_bool_,
+            mod_.emit_bitwise_and(t_u64_, p_guest_va, mod_.const_u64(0xFFFFFFFFFFFF0000ULL)),
+            mod_.const_u64(0x8000000000000000ULL));
+        const SpvId should_fault = mod_.emit_logical_and(
+            t_bool_, is_unmapped, mod_.emit_logical_not(t_bool_, is_null_discard));
 
-    mod_.emit_selection_merge(lbl_ret.as_id(), spv::SelectionControlMask::None);
-    mod_.emit_branch_conditional(should_fault, lbl_fault.as_id(), lbl_ret.as_id());
+        mod_.emit_selection_merge(lbl_ret.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(should_fault, lbl_fault.as_id(), lbl_ret.as_id());
 
-    mod_.emit_label_id(lbl_fault);
-    const SpvId fb0_idxs[2] = {c0_u32, c0_u32};
-    const SpvId fb0_ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb0_idxs);
-    const SpvId prev_cnt = mod_.emit_atomic_i_add(
-        t_u32_, fb0_ptr, mod_.const_u32(kSpvScopeDevice), mod_.const_u32(kSpvMemSemNone), c1_u32);
-    const SpvId first_fault = mod_.emit_i_equal(t_bool_, prev_cnt, c0_u32);
+        mod_.emit_label_id(lbl_fault);
+        const SpvId fb0_idxs[2] = {c0_u32, c0_u32};
+        const SpvId fb0_ptr = mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb0_idxs);
+        const SpvId prev_cnt = mod_.emit_atomic_i_add(
+            t_u32_, fb0_ptr, mod_.const_u32(kSpvScopeDevice), mod_.const_u32(kSpvMemSemNone), c1_u32);
+        const SpvId first_fault = mod_.emit_i_equal(t_bool_, prev_cnt, c0_u32);
 
-    mod_.emit_selection_merge(lbl_fault_done.as_id(), spv::SelectionControlMask::None);
-    mod_.emit_branch_conditional(first_fault, lbl_record.as_id(), lbl_fault_done.as_id());
+        mod_.emit_selection_merge(lbl_fault_done.as_id(), spv::SelectionControlMask::None);
+        mod_.emit_branch_conditional(first_fault, lbl_record.as_id(), lbl_fault_done.as_id());
 
-    mod_.emit_label_id(lbl_record);
-    const SpvId fb1_idxs[2] = {c0_u32, c1_u32};
-    const SpvId fb2_idxs[2] = {c0_u32, c2_u32};
-    const SpvId fb3_idxs[2] = {c0_u32, c3_u32};
-    const SpvId fb4_idxs[2] = {c0_u32, c4_u32};
-    const SpvId fb5_idxs[2] = {c0_u32, c5_u32};
-    const SpvId va_lo = mod_.emit_u_convert(t_u32_, p_guest_va);
-    const SpvId va_hi = mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, p_guest_va, c_32_u64));
-    mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb1_idxs),
-                    mod_.emit_load(t_u32_, ftype_var));
-    mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb2_idxs), va_lo);
-    mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb3_idxs), va_hi);
-    mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb4_idxs), p_fault_pc);
-    mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb5_idxs), p_fault_access);
-    mod_.emit_branch(lbl_fault_done.as_id());
+        mod_.emit_label_id(lbl_record);
+        const SpvId fb1_idxs[2] = {c0_u32, c1_u32};
+        const SpvId fb2_idxs[2] = {c0_u32, c2_u32};
+        const SpvId fb3_idxs[2] = {c0_u32, c3_u32};
+        const SpvId fb4_idxs[2] = {c0_u32, c4_u32};
+        const SpvId fb5_idxs[2] = {c0_u32, c5_u32};
+        const SpvId va_lo = mod_.emit_u_convert(t_u32_, p_guest_va);
+        const SpvId va_hi = mod_.emit_u_convert(t_u32_, mod_.emit_shift_right_logical(t_u64_, p_guest_va, c_32_u64));
+        mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb1_idxs),
+                        mod_.emit_load(t_u32_, ftype_var));
+        mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb2_idxs), va_lo);
+        mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb3_idxs), va_hi);
+        mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb4_idxs), p_fault_pc);
+        mod_.emit_store(mod_.emit_access_chain(t_ptr_ssbo_u32_, fault_fb_buf_, fb5_idxs), p_fault_access);
+        mod_.emit_branch(lbl_fault_done.as_id());
 
-    mod_.emit_label_id(lbl_fault_done);
-    if (enable_gpu_desc_walk_ && scratch_bda_var_.valid()) {
-        const SpvId sb = mod_.emit_load(t_u64_, scratch_bda_var_);
-        const SpvId sb_ok = mod_.emit_logical_and(
-            t_bool_, is_persistent, mod_.emit_i_not_equal(t_bool_, sb, c0_u64));
-        const SpvId safe_res = mod_.emit_select(
-            t_u64_, sb_ok, mod_.emit_i_add(t_u64_, sb, page_off), c0_u64);
-        mod_.emit_store(res_var, safe_res);
+        mod_.emit_label_id(lbl_fault_done);
+        if (enable_gpu_desc_walk_ && scratch_bda_var_.valid()) {
+            const SpvId sb = mod_.emit_load(t_u64_, scratch_bda_var_);
+            const SpvId sb_ok = mod_.emit_logical_and(
+                t_bool_, is_persistent, mod_.emit_i_not_equal(t_bool_, sb, c0_u64));
+            const SpvId safe_res = mod_.emit_select(
+                t_u64_, sb_ok, mod_.emit_i_add(t_u64_, sb, page_off), c0_u64);
+            mod_.emit_store(res_var, safe_res);
+        }
+        mod_.emit_branch(lbl_ret.as_id());
+
+        mod_.emit_label_id(lbl_ret);
+        mod_.emit_return_value(mod_.emit_load(t_u64_, res_var));
+    } else {
+        mod_.emit_return_value(res);
     }
-    mod_.emit_branch(lbl_ret.as_id());
-
-    mod_.emit_label_id(lbl_ret);
-    mod_.emit_return_value(mod_.emit_load(t_u64_, res_var));
     mod_.emit_function_end();
 
     if (scan_.uses_srt_dir_ea) {

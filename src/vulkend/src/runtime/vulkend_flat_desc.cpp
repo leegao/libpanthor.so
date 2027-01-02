@@ -457,7 +457,26 @@ FlatDescResolverStats FlatDescriptorResolver::get_stats() const {
     for (const auto &v : spans_) total += v.size();
     st.active_spans = total;
     st.desc_bind_entries = desc_bind_cache_.size();
+    st.surf_zc_reads = surf_zc_reads_;
+    st.surf_zc_writes = surf_zc_writes_;
     return st;
+}
+
+namespace {
+thread_local const FlatDescriptorResolver *g_tls_flat_desc_resolver = nullptr;
+}  // namespace
+
+const FlatDescriptorResolver *get_tls_flat_desc_resolver() noexcept {
+    return g_tls_flat_desc_resolver;
+}
+
+ScopedFlatDescResolver::ScopedFlatDescResolver(const FlatDescriptorResolver *r) noexcept
+    : prev_(g_tls_flat_desc_resolver) {
+    g_tls_flat_desc_resolver = r;
+}
+
+ScopedFlatDescResolver::~ScopedFlatDescResolver() noexcept {
+    g_tls_flat_desc_resolver = prev_;
 }
 
 }  // namespace vulkend::runtime

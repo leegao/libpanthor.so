@@ -112,6 +112,7 @@ static uint64_t hash_shader_request(const vulkend_shader_request_t *req, uint64_
                      (req->spd_suppress_inf ? 2097152u : 0u) |
                      (req->emit_float_controls ? 4194304u : 0u) |
                      (static_cast<uint32_t>(req->spd_ftz_mode & 3u) << 23) |
+                     (req->mmu_mode_relaxed ? (1u << 25) : 0u) |
                      (static_cast<uint32_t>(req->frag_rt_uint_mask) << 8);
     mix(bools);
     mix(req->idvs_vary_fau_offset_words);

@@ -64,6 +64,7 @@ struct VhCfgTranslateOptions {
     bool enable_bda_tlb_subgroup = false;
     bool enable_direct_desc_fastpath = false;
     bool direct_pka_aligned4 = false;
+    bool mmu_mode_relaxed = false;
     const vulkend_diagnostics_sink_t *diag_sink = nullptr;
 };
 
