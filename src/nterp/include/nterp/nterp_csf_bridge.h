@@ -57,6 +57,7 @@ int nterp_csf_bridge_host_present_acquire(uint64_t swapchain_handle, uint64_t ti
                                           uint32_t *out_host_idx);
 int nterp_csf_bridge_host_present_submit(uint64_t swapchain_handle, uint32_t guest_img_idx);
 void nterp_csf_bridge_host_present_destroy(uint64_t swapchain_handle);
+void nterp_csf_bridge_report_mmu_stats(uint64_t tlb_hits, uint64_t tlb_misses, uint64_t lpae_walks);
 void nterp_csf_bridge_set_allow_nterp_fallback(int allow);
 int nterp_csf_bridge_get_allow_nterp_fallback(void);
 /** Returns non-zero if a tiny-thread, large-IR compute dispatch should bypass

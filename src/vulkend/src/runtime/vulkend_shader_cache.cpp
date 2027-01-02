@@ -895,7 +895,8 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
                                         uint64_t state_hash,
                                         CachedComputePso *out_pso,
                                         vulkend_stats_t *stats,
-                                        bool *out_illegal_encoding) {
+                                        bool *out_illegal_encoding,
+                                        const VkSpecializationInfo *spec_info) {
     if (!req || !out_pso || !vk_ || dev_ == VK_NULL_HANDLE) return false;
     if (out_illegal_encoding) *out_illegal_encoding = false;
 
@@ -943,6 +944,7 @@ bool ShaderCache::get_or_create_compute(const vulkend_shader_request_t *req,
     stage_ci.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     stage_ci.module = mod;
     stage_ci.pName = "main";
+    stage_ci.pSpecializationInfo = spec_info;
 
     VkComputePipelineCreateInfo pipe_ci{};
     pipe_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;

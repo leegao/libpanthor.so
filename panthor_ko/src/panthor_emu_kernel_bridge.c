@@ -119,6 +119,7 @@ extern uint64_t nterp_csf_bridge_get_timeline_value(void) __attribute__((weak));
 extern int nterp_csf_bridge_wait_timeline_value(uint64_t val, uint64_t timeout_ns) __attribute__((weak));
 extern int nterp_csf_bridge_submit_async_timeline_fence(uint64_t *out_val) __attribute__((weak));
 extern uint64_t nterp_csf_bridge_get_submitted_timeline_value(void) __attribute__((weak));
+extern void nterp_csf_bridge_report_mmu_stats(uint64_t tlb_hits, uint64_t tlb_misses, uint64_t lpae_walks) __attribute__((weak));
 extern uint64_t nterp_csf_bridge_reserve_pending_timeline(void) __attribute__((weak));
 extern uint64_t nterp_csf_bridge_trace_now_us(void) __attribute__((weak));
 extern void nterp_csf_bridge_trace_slice(const char *name, const char *cat, uint32_t tid,
@@ -2297,6 +2298,8 @@ void panthor_emu_get_stats(struct panthor_emu_stats *out_stats)
 		out_stats->csf_rings_executed = vs.csf_rings_executed;
 		out_stats->shaders_executed = vs.shaders_executed;
 		out_stats->csf_sync_ops = vs.csf_sync_ops;
+		if (nterp_csf_bridge_report_mmu_stats)
+			nterp_csf_bridge_report_mmu_stats(vs.tlb_hits, vs.tlb_misses, vs.lpae_walks);
 	}
 	pthread_mutex_unlock(&g_emu.lock);
 }

@@ -3760,9 +3760,11 @@ bool nterp_csf_gfx_prepare_vulkend(struct vulkend_mem *mem,
         const bool supported_depth =
             fi.is_depth && !fi.is_stencil &&
             (fi.vk_format == VK_FORMAT_D16_UNORM || fi.vk_format == VK_FORMAT_D32_SFLOAT);
+        /* v224 P6.2/P8.1-C: Allow native R8_UINT staging for 2D S8_UINT (fmt=0x5d) on both
+         * TEX_FETCH and VAR_TEX_BUF_SINGLE/TEX_SINGLE (kills 1,088x BDA bailout on kinny 0xa1a20a45b2d6bafb). */
         const bool supported_stencil =
             fi.is_stencil && !fi.is_depth &&
-            (fi.vk_format == VK_FORMAT_S8_UINT) && is_tex_fetch && insn_dim == 1u && levels == 1u;
+            (fi.vk_format == VK_FORMAT_S8_UINT) && insn_dim == 1u && levels == 1u;
         if (fi.is_compressed || (fi.is_stencil && !supported_stencil) || (fi.is_depth && !supported_depth) ||
             fi.bytes_per_block == 0u) {
             return trej("fmt", mali_code, tex_srgb);

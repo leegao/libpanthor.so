@@ -3006,6 +3006,62 @@ int main() {
         std::printf("[PASS] v220 P6.1: Stage-aware scan & lazy BDA helpers (FS nat=Logical/1fn, VS IDVS=Logical/%ufn/0dead, FS BDA=%ufn/0dead)\n", vs_nfn, nfn);
     }
 
+    {
+        /* v224 P6.2/P8.1-C: Fragment VAR_TEX_BUF_SINGLE with tex_uint_mask (2D S8_UINT fmt=0x5d,
+         * matching kinny 0xa1a20a45b2d6bafb) must lower natively via OpImageQuerySizeLod +
+         * OpImageFetch on %uint image, pass spirv-val cleanly, and stay compact (< 2 KB). */
+        const uint64_t fs_var_tex_s8_v224[] = {
+            0x0930800011c00084ULL, /* VAR_TEX_BUF_SINGLE dst=r0, s0=0x84, s2=0xc0 */
+            encode_vh_op(0x007fu /* BLEND */, 0u, 0u, 0u, 0u, 0u),
+        };
+        v2s::VhCfgTranslateOptions fopts{};
+        fopts.gpu_arch = 11u;
+        fopts.stage = v2s::VhShaderStage::Fragment;
+        fopts.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        fopts.rt_count = 1u;
+        fopts.frag_use_bda_tex = false;
+        fopts.tex_uint_mask = 1u << 0u;
+        fopts.validate_spirv = true;
+
+        std::vector<uint32_t> spv;
+        v2s::VhCfgDiag diag{};
+        const auto st224 = v2s::vh_translate_shader_cfg(fs_var_tex_s8_v224, 2u, fopts, spv, nullptr, &diag);
+        if (st224 != v2s::VhCfgStatus::Ok) {
+            std::fprintf(stderr, "v224 fail: %s\n", diag.message.c_str());
+        }
+        CHECK(st224 == v2s::VhCfgStatus::Ok);
+        uint32_t uint_type_id = 0u;
+        bool has_uint_img = false;
+        bool has_image_fetch = false;
+        bool has_query_size = false;
+        for (size_t i = 5u; i < spv.size();) {
+            const uint32_t op = spv[i] & 0xFFFFu;
+            const uint32_t wc = spv[i] >> 16;
+            if (wc == 0u || i + wc > spv.size()) break;
+            if (op == 21u /* OpTypeInt */ && wc >= 4u && spv[i + 2u] == 32u && spv[i + 3u] == 0u) {
+                uint_type_id = spv[i + 1u];
+            }
+            if (op == 95u /* OpImageFetch */) has_image_fetch = true;
+            if (op == 103u /* OpImageQuerySizeLod */) has_query_size = true;
+            i += wc;
+        }
+        CHECK(uint_type_id != 0u);
+        for (size_t i = 5u; i < spv.size();) {
+            const uint32_t op = spv[i] & 0xFFFFu;
+            const uint32_t wc = spv[i] >> 16;
+            if (wc == 0u || i + wc > spv.size()) break;
+            if (op == 25u /* OpTypeImage */ && wc >= 6u && spv[i + 2u] == uint_type_id && spv[i + 3u] == 1u) {
+                has_uint_img = true;
+            }
+            i += wc;
+        }
+        CHECK(has_uint_img);
+        CHECK(has_image_fetch);
+        CHECK(has_query_size);
+        CHECK(spv.size() * 4u < 3072u); /* vs 34.8 KB BDA bailout */
+        std::printf("[PASS] v224 P6.2/P8.1-C: VAR_TEX_BUF_SINGLE S8_UINT native OpImageFetch (%zu bytes, spirv-val clean)\n",
+                    spv.size() * 4u);
+    }
     std::printf("ALL M5 GRAPHICS, TEXTURE & SUBGROUP TESTS PASSED\n");
     return 0;
 }

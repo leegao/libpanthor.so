@@ -297,6 +297,10 @@ bool decode_fragment2_job(struct vulkend_mem *mem,
 
 void fill_tex_directory(vulkend_bda_hash_slot_t *tex_slots,
                         const std::vector<SrtTable> &tables);
+uint32_t compute_tex_unpack_mode(const SrtTextureDesc &td,
+                                 bool *out_is_raw = nullptr,
+                                 bool *out_is_int_fmt = nullptr);
+
 void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                            const std::vector<SrtTable> &tables,
                            uint32_t key_ns_bits,

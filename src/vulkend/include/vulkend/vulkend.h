@@ -416,6 +416,34 @@ void vulkend_record_external_trace_slice(struct vulkend_device *dev,
                                          uint64_t v0,
                                          const char *k1,
                                          uint64_t v1);
+void vulkend_record_external_trace_counter(struct vulkend_device *dev,
+                                           const char *name,
+                                           const char *key,
+                                           uint64_t val);
+void vulkend_set_external_mmu_stats(struct vulkend_device *dev,
+                                    uint64_t tlb_hits,
+                                    uint64_t tlb_misses,
+                                    uint64_t lpae_walks);
+void vulkend_record_frame_rusage_counters(struct vulkend_device *dev);
+
+/** Exclusive per-phase profiling breakdown (WS-0.3 verification & telemetry). */
+typedef struct vulkend_prof_breakdown {
+    double exec_gfx_total_ms;
+    double desc_parse_net_ms;
+    double rt_setup_ms;
+    double tex_upload_ms;
+    double rt_preload_ms;
+    double srdt_parse_ms;
+    double vb_ib_ms;
+    double shader_lift_ms;
+    double pso_lookup_ms;
+    double h2d_upload_ms;
+    double cmd_record_ms;
+    uint64_t ext_tlb_hits;
+    uint64_t ext_tlb_misses;
+    uint64_t ext_lpae_walks;
+} vulkend_prof_breakdown_t;
+void vulkend_get_prof_breakdown(const struct vulkend_device *dev, vulkend_prof_breakdown_t *out);
 
 /** Computes 64-bit FNV-1a hash of a Valhall shader binary. */
 uint64_t vulkend_hash_code(const void *data, size_t len);

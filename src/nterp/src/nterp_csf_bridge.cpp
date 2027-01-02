@@ -1433,7 +1433,13 @@ struct LazyVulkendRouter {
         drain_submit_worker();
         std::lock_guard<std::mutex> lk(mu);
         if (!dev) return -1;
+        vulkend_record_frame_rusage_counters(dev);
         return vulkend_host_present_submit(dev, swapchain_handle, guest_img_idx);
+    }
+    void report_mmu_stats(uint64_t tlb_hits, uint64_t tlb_misses, uint64_t lpae_walks) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!dev) return;
+        vulkend_set_external_mmu_stats(dev, tlb_hits, tlb_misses, lpae_walks);
     }
     void host_present_destroy(uint64_t swapchain_handle) {
         drain_submit_worker();
@@ -2541,6 +2547,11 @@ int nterp_csf_bridge_host_present_submit(uint64_t swapchain_handle, uint32_t gue
 __attribute__((visibility("default")))
 void nterp_csf_bridge_host_present_destroy(uint64_t swapchain_handle) {
     g_vulkend_router.host_present_destroy(swapchain_handle);
+}
+
+__attribute__((visibility("default")))
+void nterp_csf_bridge_report_mmu_stats(uint64_t tlb_hits, uint64_t tlb_misses, uint64_t lpae_walks) {
+    g_vulkend_router.report_mmu_stats(tlb_hits, tlb_misses, lpae_walks);
 }
 
 __attribute__((visibility("default")))

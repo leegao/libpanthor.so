@@ -1661,6 +1661,43 @@ int main() {
                     spv_u.size(), count_spv_op(spv_u, 169u),
                     spv_a.size(), count_spv_op(spv_a, 169u));
     }
+    /* v224 P8.3: ST_CVT dispatch-time OpSpecConstant specialization (SpecId 10/11/12). */
+    {
+        /* Exact kinny compute 0xadbe234626d8e112 LEA_TEX_IMM + ST_CVT pair (+ flow END on ST_CVT). */
+        const uint64_t insns[2] = {
+            0x0067b82600113635ULL,                // LEA_TEX_IMM r56
+            0x00717c08307a0078ULL | (1ULL << 59), // ST_CVT r60 (flow=END)
+        };
+        v2s::VhCfgTranslateOptions opt{};
+        opt.gpu_arch = 11u;
+        opt.abi_mode = v2s::VhComputeAbiMode::VulkendReconciled;
+        opt.srt_ssbo_count = 1u;
+        opt.enable_bda_xlate_hook = true;
+        v2s::VhCfgTranslateStats st{};
+        std::vector<uint32_t> spv;
+        CHECK(v2s::vh_translate_compute_cfg(insns, 2u, opt, spv, &st, nullptr) == v2s::VhCfgStatus::Ok);
+        validate_spv_or_die(spv, "v224_p8_3_st_cvt_spec_const");
+
+        uint32_t spec_const_count = 0u;
+        bool has_spec10 = false, has_spec11 = false, has_spec12 = false;
+        size_t i = 5u;
+        while (i < spv.size()) {
+            uint32_t wc = spv[i] >> 16;
+            uint16_t op = static_cast<uint16_t>(spv[i] & 0xFFFFu);
+            if (wc == 0u) break;
+            if (op == 50u /* OpSpecConstant */) ++spec_const_count;
+            if (op == 71u /* OpDecorate */ && wc >= 4u && spv[i + 2u] == 1u /* SpecId */) {
+                if (spv[i + 3u] == 10u) has_spec10 = true;
+                if (spv[i + 3u] == 11u) has_spec11 = true;
+                if (spv[i + 3u] == 12u) has_spec12 = true;
+            }
+            i += wc;
+        }
+        CHECK(spec_const_count == 3u);
+        CHECK(has_spec10 && has_spec11 && has_spec12);
+        std::printf("[PASS] v224 P8.3 ST_CVT OpSpecConstant (SpecId 10/11/12, %zu words, spirv-val clean)\n",
+                    spv.size());
+    }
     std::printf("ALL test_valhall2spirv_m4_mem CHECKS PASSED\n");
     return 0;
 }

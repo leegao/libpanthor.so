@@ -400,7 +400,8 @@ public:
                                uint64_t state_hash,
                                CachedComputePso *out_pso,
                                vulkend_stats_t *stats,
-                               bool *out_illegal_encoding);
+                               bool *out_illegal_encoding,
+                               const VkSpecializationInfo *spec_info = nullptr);
 
     bool get_or_create_graphics(const vulkend_shader_request_t *vs_req,
                                 const vulkend_shader_request_t *fs_req,
@@ -736,6 +737,11 @@ struct VulkendProfTotals {
     double readback_ms = 0.0;
     double cpu_hash_ms = 0.0;
     double desc_parse_ms = 0.0;
+    double desc_parse_net_ms = 0.0;
+    double exec_gfx_total_ms = 0.0;
+    uint64_t ext_tlb_hits = 0;
+    uint64_t ext_tlb_misses = 0;
+    uint64_t ext_lpae_walks = 0;
     double rt_setup_ms = 0.0;
     double tex_upload_ms = 0.0;
     double rt_preload_ms = 0.0;
@@ -915,6 +921,7 @@ struct VulkendEnvConfig {
     bool wsi_zerocopy = true;
     uint32_t trace_flush_every_n = 0u;
     uint32_t trace_max_events = 200000u;
+    bool trace_subspans = false;
     bool demand_d2h = false;
     bool async_sync = true;
     bool gpu_detile = true;
@@ -1089,8 +1096,8 @@ struct TraceEvent {
     uint32_t kicks = 0;
     bool has_slot_args = true;
     uint8_t extra_count = 0;
-    const char *extra_keys[4] = {};
-    uint64_t extra_vals[4] = {};
+    const char *extra_keys[8] = {};
+    uint64_t extra_vals[8] = {};
 };
 
 struct ActiveRenderPassState {
@@ -1358,6 +1365,10 @@ public:
                                      uint64_t ts_us, uint64_t dur_us,
                                      const char *k0, uint64_t v0,
                                      const char *k1, uint64_t v1);
+    void record_external_trace_counter(const char *name, const char *key, uint64_t val);
+    void set_external_mmu_stats(uint64_t tlb_hits, uint64_t tlb_misses, uint64_t lpae_walks);
+    void record_frame_rusage_counters();
+    void get_prof_breakdown(vulkend_prof_breakdown_t *out) const;
     int wait_timeline_value(uint64_t value, uint64_t timeout_ns);
     int submit_async_timeline_fence(uint64_t *out_value);
     uint64_t reserve_pending_timeline();
@@ -1419,7 +1430,9 @@ public:
     }
     bool submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val,
                                   vulkend_stats_t *stats = nullptr,
-                                  uint64_t pre_sig_val = 0u);
+                                  uint64_t pre_sig_val = 0u,
+                                  uint64_t *out_submit_us = nullptr,
+                                  uint64_t *out_wait_us = nullptr);
 
 private:
     bool load_icd(const char *override_path);
@@ -2012,7 +2025,11 @@ private:
                                    const char *k0 = nullptr, uint64_t v0 = 0,
                                    const char *k1 = nullptr, uint64_t v1 = 0,
                                    const char *k2 = nullptr, uint64_t v2 = 0,
-                                   const char *k3 = nullptr, uint64_t v3 = 0);
+                                   const char *k3 = nullptr, uint64_t v3 = 0,
+                                   const char *k4 = nullptr, uint64_t v4 = 0,
+                                   const char *k5 = nullptr, uint64_t v5 = 0,
+                                   const char *k6 = nullptr, uint64_t v6 = 0,
+                                   const char *k7 = nullptr, uint64_t v7 = 0);
     void record_trace_counter_locked(const char *name, uint64_t ts_us,
                                      const char *key, uint64_t val);
     uint32_t count_inflight_slots_locked() const;

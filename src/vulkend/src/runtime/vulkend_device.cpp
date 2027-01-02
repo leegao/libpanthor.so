@@ -768,6 +768,33 @@ void vulkend_host_present_destroy(struct vulkend_device *dev,
     dev->runtime.host_present_destroy(swapchain_handle);
 }
 
+void vulkend_record_external_trace_counter(struct vulkend_device *dev,
+                                           const char *name,
+                                           const char *key,
+                                           uint64_t val) {
+    if (!dev || !name || !key) return;
+    dev->runtime.record_external_trace_counter(name, key, val);
+}
+
+void vulkend_set_external_mmu_stats(struct vulkend_device *dev,
+                                    uint64_t tlb_hits,
+                                    uint64_t tlb_misses,
+                                    uint64_t lpae_walks) {
+    if (!dev) return;
+    dev->runtime.set_external_mmu_stats(tlb_hits, tlb_misses, lpae_walks);
+}
+
+void vulkend_record_frame_rusage_counters(struct vulkend_device *dev) {
+    if (!dev) return;
+    dev->runtime.record_frame_rusage_counters();
+}
+
+void vulkend_get_prof_breakdown(const struct vulkend_device *dev,
+                                vulkend_prof_breakdown_t *out) {
+    if (!dev || !out) return;
+    dev->runtime.get_prof_breakdown(out);
+}
+
 void vulkend_get_stats(const struct vulkend_device *dev, vulkend_stats_t *out_stats) {
     if (!dev || !out_stats) return;
     *out_stats = dev->stats;

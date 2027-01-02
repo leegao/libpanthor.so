@@ -4395,12 +4395,24 @@ void VhMemLower::emit_st_cvt_bda_body(SpvId lane_va, SpvId cvt, const SpvId word
     const SpvTypeId t_i32 = mod_.type_int(32u, true);
     const SpvTypeId t_v2f32 = mod_.type_vector(t_f32, 2u);
     SpvId words[4] = {words_in[0], words_in[1], words_in[2], words_in[3]};
+    // v224 P8.3: Dispatch-time specialization constants for ST_CVT packing mode & bpp.
+    // Defaults (SpecId 10=0xFFFFFFFF, 11=0, 12=0xFFFFFFFF) keep 100% dynamic behavior.
+    // When specialized by vulkend's compute PSO cache, Mesa NIR constant-folds away
+    // unused packing pipelines and store loops before LLVM lowering (zero CFG blowup).
+    const SpvId spec_pmode_mask = mod_.spec_const_u32(10u, 0xFFFFFFFFu);
+    const SpvId spec_fixed_bpp = mod_.spec_const_u32(11u, 0u);
+    const SpvId spec_fixed_pmode = mod_.spec_const_u32(12u, 0xFFFFFFFFu);
+
     const MaliCvtInfo ci = emit_decode_mali_cvt(cvt, def_bpp_u32);
     const SpvId bpp_bad = mod_.emit_logical_or(
         t_bool_, mod_.emit_i_equal(t_bool_, ci.bpp, c0),
         mod_.emit_u_greater_than(t_bool_, ci.bpp, mod_.const_u32(16u)));
-    const SpvId bpp = mod_.emit_select(t_u32_, bpp_bad, def_bpp_u32, ci.bpp);
-    const SpvId pmode = ci.unpack_mode;
+    const SpvId dyn_bpp = mod_.emit_select(t_u32_, bpp_bad, def_bpp_u32, ci.bpp);
+    const SpvId has_fixed_bpp = mod_.emit_i_not_equal(t_bool_, spec_fixed_bpp, c0);
+    const SpvId bpp = mod_.emit_select(t_u32_, has_fixed_bpp, spec_fixed_bpp, dyn_bpp);
+
+    const SpvId has_fixed_pmode = mod_.emit_i_not_equal(t_bool_, spec_fixed_pmode, mod_.const_u32(0xFFFFFFFFu));
+    const SpvId pmode = mod_.emit_select(t_u32_, has_fixed_pmode, spec_fixed_pmode, ci.unpack_mode);
 
     auto pack_f_unorm = [&](SpvId fbits, float scale) -> SpvId {
         const SpvId fv = mod_.emit_bitcast(t_f32, fbits);
@@ -4467,16 +4479,21 @@ void VhMemLower::emit_st_cvt_bda_body(SpvId lane_va, SpvId cvt, const SpvId word
         t_u32_, pack_r11(words[0], 4u, 0x7FFu, 0u),
         mod_.emit_bitwise_or(t_u32_, pack_r11(words[1], 4u, 0x7FFu, 11u), pack_r11(words[2], 5u, 0x3FFu, 22u)));
 
-    const SpvId is_pm1 = mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(1u));
-    const SpvId is_pm2 = mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(2u));
-    const SpvId is_pm3 = mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(3u));
-    const SpvId is_pm4 = mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(4u));
-    const SpvId is_pm5 = mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(5u));
-    const SpvId is_pm6 = mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(6u));
-    const SpvId is_pm7 = mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(7u));
-    const SpvId is_pm8 = mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(8u));
-    const SpvId is_pm9 = mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(9u));
-    const SpvId is_pm10 = mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(10u));
+    auto emit_is_pm = [&](uint32_t m) -> SpvId {
+        const SpvId allowed = mod_.emit_i_not_equal(
+            t_bool_, mod_.emit_bitwise_and(t_u32_, spec_pmode_mask, mod_.const_u32(1u << m)), c0);
+        return mod_.emit_logical_and(t_bool_, allowed, mod_.emit_i_equal(t_bool_, pmode, mod_.const_u32(m)));
+    };
+    const SpvId is_pm1 = emit_is_pm(1u);
+    const SpvId is_pm2 = emit_is_pm(2u);
+    const SpvId is_pm3 = emit_is_pm(3u);
+    const SpvId is_pm4 = emit_is_pm(4u);
+    const SpvId is_pm5 = emit_is_pm(5u);
+    const SpvId is_pm6 = emit_is_pm(6u);
+    const SpvId is_pm7 = emit_is_pm(7u);
+    const SpvId is_pm8 = emit_is_pm(8u);
+    const SpvId is_pm9 = emit_is_pm(9u);
+    const SpvId is_pm10 = emit_is_pm(10u);
     SpvId out_w0 = words[0];
     out_w0 = mod_.emit_select(t_u32_, is_pm1, p8_unorm, out_w0);
     out_w0 = mod_.emit_select(t_u32_, mod_.emit_logical_or(t_bool_, is_pm2, is_pm8), p8_int, out_w0);

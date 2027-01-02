@@ -72,7 +72,11 @@ TRACE_TID_COUNTERS = 30
 TRACE_TID_FRAMES = 99
 
 # Sub-spans emitted nested inside exec_graphics_pass.
-GFX_SUBSPANS = {"tex_upload", "rt_preload", "cmd_record"}
+GFX_SUBSPANS = {
+    "tex_upload", "rt_preload", "cmd_record",
+    "rt_setup", "srdt_decode", "pso_lookup", "shader_lift", "h2d_upload",
+}
+SUBMIT_SUBSPANS = {"batch_submit_cpu", "batch_wait_cpu"}
 
 KEY_EVENT_SUBSTRINGS = (
     "Load time",
@@ -770,6 +774,17 @@ def _generate_perf_reports(
         sym_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except Exception:
         sym_txt = None
+    cg_txt = out_dir / "perf_callgraph_top.txt"
+    try:
+        r3 = subprocess.run(
+            [*perf_cmd, "report", "-i", str(perf_data), "--stdio", "--call-graph", "folded,0.5,callee"],
+            capture_output=True, text=True, errors="replace", timeout=60,
+        )
+        if r3.returncode == 0 and r3.stdout.strip():
+            cg_lines = r3.stdout.splitlines()[:120]
+            cg_txt.write_text("\n".join(cg_lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
     if not keep_perf_data:
         try:
             perf_data.unlink()
@@ -1074,11 +1089,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable Perfetto trace (+ phase-tagged split traces), perf record, /usr/bin/time -v, and attribution.",
     )
-    p.add_argument("--perf-freq", type=int, default=99, help="perf record sampling frequency (default: 99).")
-    p.add_argument("--perf-callgraph", default=None, help="Optional perf --call-graph mode (e.g. dwarf, fp, lbr).")
+    p.add_argument("--perf-freq", type=int, default=999, help="perf record sampling frequency (default: 999).")
+    p.add_argument("--perf-callgraph", default="dwarf,16384", help="perf --call-graph mode (default: dwarf,16384; use 'none' to disable).")
+    p.add_argument("--perf-steady-only", action="store_true", help="Hint to restrict perf attribution focus to steady-state window.")
     p.add_argument("--no-perf", action="store_true", help="Disable perf record in --profile mode.")
     p.add_argument("--no-keep-perf-data", action="store_true", help="Remove perf.data after generating reports.")
     p.add_argument("--no-perfetto", action="store_true", help="Disable VULKEND_TRACE_JSON in --profile mode.")
+    p.add_argument("--no-gpu-pass-timing", action="store_true", help="Disable VULKEND_GPU_PASS_TIMING=1 default in --profile mode.")
     p.add_argument("--no-split-traces", action="store_true", help="Skip writing split load/first_frame/steady_state traces.")
     p.add_argument("--dump-shaders", action="store_true", help="Dump translated shaders to <out-dir>/shaders.")
     p.add_argument("--screenshots", default=None, help="Optional screenshot frame range (e.g. '1-4'); off by default.")
@@ -1201,6 +1218,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.profile and not args.no_perfetto:
             env["VULKEND_TRACE_JSON"] = str(perfetto_path)
             delta["VULKEND_TRACE_JSON"] = str(perfetto_path)
+            env.setdefault("VULKEND_TRACE_SUBSPANS", "1")
+            delta["VULKEND_TRACE_SUBSPANS"] = env["VULKEND_TRACE_SUBSPANS"]
+        is_lvp_host = "lvp" in str(host_icd).lower() if host_icd else False
+        if args.profile and not args.no_gpu_pass_timing and not is_lvp_host:
+            env.setdefault("VULKEND_GPU_PASS_TIMING", "1")
+            delta["VULKEND_GPU_PASS_TIMING"] = env["VULKEND_GPU_PASS_TIMING"]
 
     replay_cmd: List[str] = [str(replay_bin), "-m", "rebind"]
     if args.sync:
@@ -1233,7 +1256,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_cmd = ["/usr/bin/time", "-v", "-o", str(time_v_path), *run_cmd]
     if perf_mode in ("direct", "sudo"):
         perf_prefix = (["sudo"] if perf_mode == "sudo" else []) + ["perf", "record", "-F", str(args.perf_freq)]
-        if args.perf_callgraph:
+        if args.perf_callgraph and args.perf_callgraph.lower() != "none":
             perf_prefix.extend(["--call-graph", args.perf_callgraph])
         perf_prefix.extend(["-o", str(perf_data_path), "--"])
         if perf_mode == "sudo":

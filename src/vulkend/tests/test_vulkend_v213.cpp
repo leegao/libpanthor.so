@@ -1,3 +1,4 @@
+#include <fstream>
 #include "vulkend/vulkend.h"
 #include "vulkend/vulkend_graphics.h"
 
@@ -1250,6 +1251,103 @@ static void test_v223_batched_coalesced_msaa_ds() {
                 px[0], px[1], px[2], resolved_d);
 }
 
+
+static void test_v224_ws0_telemetry_attribution() {
+    std::printf("[TEST] v224 WS-0: telemetry attribution (exclusive desc_parse, CPU-TID sync submit, MMU/rusage counters)...\n");
+    const std::string trace_path = "/working_dir/c_dc73fddd787e7a0f/artifacts/v224_ws0_unit_trace.json";
+    std::remove(trace_path.c_str());
+    setenv("VULKEND_TRACE_JSON", trace_path.c_str(), 1);
+    setenv("VULKEND_TRACE_SUBSPANS", "1", 1);
+    setenv("VULKEND_PROFILE", "2", 1);
+
+    MockMmu mmu;
+    const uint32_t W = 32, H = 32;
+    const uint64_t kRtVa = 0x18000000ULL;
+    const uint64_t kVbVa = 0x18200000ULL;
+    const uint64_t kColVa = 0x18210000ULL;
+    const uint32_t rw = VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE;
+    mmu.map(kRtVa, size_t(W) * H * 4u, rw);
+    mmu.map(kVbVa, 4096u, VULKEND_ACCESS_READ);
+    mmu.map(kColVa, 4096u, VULKEND_ACCESS_READ);
+    const float quad[12] = {-1.f,-1.f, 1.f,-1.f, 1.f,1.f, -1.f,-1.f, 1.f,1.f, -1.f,1.f};
+    const float col[4] = {0.25f, 0.50f, 0.75f, 1.0f};
+    mmu.write(kVbVa, quad, sizeof(quad));
+    mmu.write(kColVa, col, sizeof(col));
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 11;
+    cfg.gpu_id = 0xB8A20000u;
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.enable_async_batching = true;
+    cfg.mem_ops.lookup_page = mock_lookup;
+    cfg.mem_ctx = &mmu;
+    vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+    const uint64_t kVsHash = 0x224001ULL;
+    const uint64_t kFsHash = 0x224002ULL;
+    CHECK(vulkend_register_spirv_override(dev, kVsHash, kVertInstSpv,
+                                          sizeof(kVertInstSpv) / sizeof(uint32_t)) == 0);
+    CHECK(vulkend_register_spirv_override(dev, kFsHash, kFragPassSpv,
+                                          sizeof(kFragPassSpv) / sizeof(uint32_t)) == 0);
+
+    vulkend_set_external_mmu_stats(dev, 4200ULL, 123ULL, 456ULL);
+    vulkend_record_frame_rusage_counters(dev);
+
+    vulkend_vertex_attr_t attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    attrs[1] = {1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    vulkend_vertex_binding_t vbs[2]{};
+    vbs[0] = {0, kVbVa, static_cast<uint32_t>(sizeof(quad)), 8, VK_VERTEX_INPUT_RATE_VERTEX, 0, false, nullptr};
+    vbs[1] = {1, kColVa, 16, 16, VK_VERTEX_INPUT_RATE_INSTANCE, 1, false, nullptr};
+
+    vulkend_graphics_pass_t pass{};
+    pass.as_nr = 0; pass.width = W; pass.height = H; pass.sample_count = 1u; pass.sample_mask = 1u;
+    pass.vs_code_hash = kVsHash; pass.fs_code_hash = kFsHash;
+    pass.vertex_count = 6; pass.instance_count = 1;
+    pass.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    pass.cull_mode = VK_CULL_MODE_NONE; pass.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    pass.vertex_bindings = vbs; pass.vertex_binding_count = 2;
+    pass.vertex_attrs = attrs; pass.vertex_attr_count = 2;
+    pass.rt_count = 1;
+    pass.rts[0].mali_format = 187u; pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+    pass.rts[0].guest_va = kRtVa; pass.rts[0].row_stride = W * 4u;
+    pass.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR; pass.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    pass.rts[0].clear_color[3] = 1.0f; pass.rts[0].write_mask = 0xFu;
+
+    for (int i = 0; i < 3; ++i) {
+        CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+    }
+    CHECK(vulkend_flush_pending(dev) == 0);
+
+    vulkend_prof_breakdown_t br{};
+    vulkend_get_prof_breakdown(dev, &br);
+    const double sum_excl = br.rt_setup_ms + br.tex_upload_ms + br.rt_preload_ms +
+                            br.srdt_parse_ms + br.vb_ib_ms + br.shader_lift_ms +
+                            br.pso_lookup_ms + br.h2d_upload_ms + br.cmd_record_ms;
+    CHECK(br.exec_gfx_total_ms > 0.0);
+    CHECK(sum_excl <= br.exec_gfx_total_ms * 1.05 + 0.05);
+    CHECK(br.desc_parse_net_ms <= br.exec_gfx_total_ms + 0.05);
+    CHECK(br.ext_tlb_hits == 4200ULL);
+    CHECK(br.ext_tlb_misses == 123ULL);
+    CHECK(br.ext_lpae_walks == 456ULL);
+
+    vulkend_device_destroy(dev);
+
+    std::ifstream ifs(trace_path);
+    CHECK(ifs.is_open());
+    std::string trace_txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    CHECK(trace_txt.find("\"name\":\"batch_sync_submit\",\"cat\":\"vulkend.submit\",\"ph\":\"X\",\"pid\":1,\"tid\":1,") != std::string::npos);
+    CHECK(trace_txt.find("\"name\":\"mmu_lpae_walks\"") != std::string::npos);
+    CHECK(trace_txt.find("\"name\":\"rusage_minflt\"") != std::string::npos);
+    CHECK(trace_txt.find("\"name\":\"rt_setup\"") != std::string::npos);
+
+    unsetenv("VULKEND_TRACE_JSON");
+    unsetenv("VULKEND_TRACE_SUBSPANS");
+    std::remove(trace_path.c_str());
+    std::printf("  [PASS] test_v224_ws0_telemetry_attribution (exec_gfx=%.3fms sum_excl=%.3fms desc_net=%.3fms)\n",
+                br.exec_gfx_total_ms, sum_excl, br.desc_parse_net_ms);
+}
+
 int main() {
     test_ws4_batched_coalesced_msaa();
     test_ws4_1x_to_msaa_gpu_replication();
@@ -1260,6 +1358,7 @@ int main() {
     test_v221_msaa_layered_g2g_tex_extract();
     test_v222_lazy_msaa_d2h_sync_flush();
     test_v223_batched_coalesced_msaa_ds();
+    test_v224_ws0_telemetry_attribution();
     std::printf("test_vulkend_v213: ALL CHECKS PASSED\n");
     return 0;
 }

@@ -1888,7 +1888,7 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
                                             &decoded, nullptr, nullptr)) {
         return false;
     }
-    if (tex_samp_only && !tbl_ctx.any_table_decoded && !decoded.empty()) {
+    if (!tbl_ctx.any_table_decoded && !decoded.empty()) {
         prof_totals_.srdt_cache_hits++;
     } else {
         prof_totals_.srdt_cache_misses++;
@@ -7424,8 +7424,10 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                       : std::chrono::steady_clock::time_point{};
     if (prof_fine) {
         const double state_total_ms = std::chrono::duration<double, std::milli>(t_gfx_pso0 - t_gfx_state0).count();
-        prof_totals_.vb_ib_ms += std::max(0.0, state_total_ms - srdt_parse_this_ms);
-        prof_totals_.desc_parse_ms += std::chrono::duration<double, std::milli>(t_gfx_pso0 - t_gfx_entry).count();
+        const double vb_ib_this_ms = std::max(0.0, state_total_ms - srdt_parse_this_ms);
+        prof_totals_.vb_ib_ms += vb_ib_this_ms;
+        prof_totals_.desc_parse_net_ms += state_total_ms;
+        prof_totals_.desc_parse_ms += state_total_ms;
     }
     const uint64_t sh_misses_before = stats ? stats->shader_module_misses : 0u;
     CachedGraphicsPso pso{};
@@ -10451,6 +10453,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
     if (prof_fine) {
         const auto t_gfx_rec1 = std::chrono::steady_clock::now();
         prof_totals_.cmd_record_ms += std::chrono::duration<double, std::milli>(t_gfx_rec1 - t_gfx_rec0).count();
+        prof_totals_.exec_gfx_total_ms += std::chrono::duration<double, std::milli>(t_gfx_rec1 - t_gfx_entry).count();
     }
     if (can_batch_gfx) {
         /* Keep stored resident RTs and depth/stencil in host DEVICE_LOCAL VRAM with zero immediate D2H copy. */
@@ -10643,6 +10646,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             const uint64_t ts_tex0 = tp_to_rel_us(t_gfx_tex0);
             const uint64_t ts_rtp0 = tp_to_rel_us(t_gfx_rt_preload0);
             const uint64_t ts_st0 = tp_to_rel_us(t_gfx_state0);
+            const uint64_t ts_pso0 = tp_to_rel_us(t_gfx_pso0);
+            const uint64_t ts_pso1 = tp_to_rel_us(t_gfx_pso1);
             const uint64_t ts_rec0 = tp_to_rel_us(t_gfx_rec0);
             const uint64_t ts_end = trace_now_us();
             const uint64_t ts_rec1 = ts_end;
@@ -10676,6 +10681,31 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                                               "preloaded", preloaded_cnt,
                                               "preserved", preserved_cnt,
                                               "uploads", static_cast<uint64_t>(uploads.size()));
+                }
+            }
+            if (env_.trace_subspans) {
+                if (ts_tex0 > ts_entry) {
+                    record_trace_slice_locked("rt_setup", "vulkend.gfx", kTraceTidCpu,
+                                              ts_entry, ts_tex0 - ts_entry,
+                                              active_slot_, 0u, false,
+                                              "rts", pass->rt_count);
+                }
+                if (ts_pso0 > ts_st0) {
+                    record_trace_slice_locked("srdt_decode", "vulkend.gfx", kTraceTidCpu,
+                                              ts_st0, ts_pso0 - ts_st0,
+                                              active_slot_, 0u, false);
+                }
+                if (ts_pso1 > ts_pso0) {
+                    const bool was_lift = (stats && stats->shader_module_misses > sh_misses_before);
+                    record_trace_slice_locked(was_lift ? "shader_lift" : "pso_lookup",
+                                              "vulkend.gfx", kTraceTidCpu,
+                                              ts_pso0, ts_pso1 - ts_pso0,
+                                              active_slot_, 0u, false);
+                }
+                if (ts_rec0 > ts_pso1) {
+                    record_trace_slice_locked("h2d_upload", "vulkend.gfx", kTraceTidCpu,
+                                              ts_pso1, ts_rec0 - ts_pso1,
+                                              active_slot_, 0u, false);
                 }
             }
             if (ts_rec1 > ts_rec0) {

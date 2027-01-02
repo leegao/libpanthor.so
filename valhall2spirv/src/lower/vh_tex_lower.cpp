@@ -783,20 +783,78 @@ bool VhTexLower::lower_tex_op(VhLowerCtx &ctx, const VhInsn &insn, uint16_t lop)
         }
     } else {
         // TEX_SINGLE / VAR_TEX_*_SINGLE
-        if (lod_mode == 4u) {
-            const uint32_t lod_w[1] = {lod_or_bias_f32.raw()};
-            texel = mod_.emit_image_sample_explicit_lod(t_v4f32, sampled, coord,
-                                                        spv::ImageOperandsMask::Lod, lod_w);
-        } else if (lod_mode == 0u || !is_fragment_stage_) {
-            const uint32_t lod_w[1] = {mod_.const_f32(0.0f).raw()};
-            texel = mod_.emit_image_sample_explicit_lod(t_v4f32, sampled, coord,
-                                                        spv::ImageOperandsMask::Lod, lod_w);
-        } else if (lod_mode == 5u || lod_mode == 7u) {
-            const uint32_t bias_w[1] = {lod_or_bias_f32.raw()};
-            texel = mod_.emit_image_sample_implicit_lod(t_v4f32, sampled, coord,
-                                                        spv::ImageOperandsMask::Bias, bias_w);
+        auto emit_float_sample = [&](SpvId s_img) -> SpvId {
+            if (lod_mode == 4u) {
+                const uint32_t lod_w[1] = {lod_or_bias_f32.raw()};
+                return mod_.emit_image_sample_explicit_lod(t_v4f32, s_img, coord,
+                                                           spv::ImageOperandsMask::Lod, lod_w);
+            } else if (lod_mode == 0u || !is_fragment_stage_) {
+                const uint32_t lod_w[1] = {mod_.const_f32(0.0f).raw()};
+                return mod_.emit_image_sample_explicit_lod(t_v4f32, s_img, coord,
+                                                           spv::ImageOperandsMask::Lod, lod_w);
+            } else if (lod_mode == 5u || lod_mode == 7u) {
+                const uint32_t bias_w[1] = {lod_or_bias_f32.raw()};
+                return mod_.emit_image_sample_implicit_lod(t_v4f32, s_img, coord,
+                                                           spv::ImageOperandsMask::Bias, bias_w);
+            }
+            return mod_.emit_image_sample_implicit_lod(t_v4f32, s_img, coord);
+        };
+        if (tex_uint_mask_ != 0u && dk == VhTexDimKey::Dim2D) {
+            /* v224 P6.2/P8.1-C: Native 2D S8_UINT (R8_UINT) sampling via OpImageQuerySizeLod +
+             * nearest-texel OpImageFetch on tex_2d_uint_, avoiding invalid OpImageSample on uint images. */
+            const SpvTypeId t_bool = mod_.type_bool();
+            const SpvTypeId t_v2u32 = mod_.type_vector(t_u32, 2u);
+            const SpvTypeId t_v2i32 = mod_.type_vector(t_i32, 2u);
+            const SpvTypeId t_v4u32 = mod_.type_vector(t_u32, 4u);
+            const SpvId slot_u32 = mod_.emit_bitwise_and(t_u32, tex_idx, mod_.const_u32(kMaxTextures - 1u));
+            const SpvId ubit = mod_.emit_bitwise_and(
+                t_u32, mod_.emit_shift_right_logical(t_u32, mod_.const_u32(tex_uint_mask_), slot_u32),
+                mod_.const_u32(1u));
+            const SpvId is_u = mod_.emit_i_not_equal(t_bool, ubit, mod_.const_u32(0u));
+            const SpvLabelId l_u = mod_.alloc_label_id();
+            const SpvLabelId l_f = mod_.alloc_label_id();
+            const SpvLabelId l_m = mod_.alloc_label_id();
+            mod_.emit_selection_merge(l_m.as_id(), spv::SelectionControlMask::None);
+            mod_.emit_branch_conditional(is_u, l_u.as_id(), l_f.as_id());
+            mod_.emit_label_id(l_u);
+            mod_.require_capability(spv::Capability::ImageQuery);
+            const SpvId uimg = load_sampled_uint_image(VhTexDimKey::Dim2D, tex_idx);
+            const SpvId qsz = mod_.emit_image_query_size_lod(t_v2u32, uimg, mod_.const_i32(0));
+            const uint32_t ix0[1] = {0u};
+            const uint32_t ix1[1] = {1u};
+            const SpvId w_u = mod_.emit_composite_extract(t_u32, qsz, ix0);
+            const SpvId h_u = mod_.emit_composite_extract(t_u32, qsz, ix1);
+            const SpvId w_f = mod_.emit_convert_u_to_f(t_f32, w_u);
+            const SpvId h_f = mod_.emit_convert_u_to_f(t_f32, h_u);
+            const SpvId w_i = mod_.emit_bitcast(t_i32, w_u);
+            const SpvId h_i = mod_.emit_bitcast(t_i32, h_u);
+            const SpvId max_x = mod_.emit_i_sub(t_i32, w_i, mod_.const_i32(1));
+            const SpvId max_y = mod_.emit_i_sub(t_i32, h_i, mod_.const_i32(1));
+            auto uv_to_texel = [&](SpvId uv, SpvId dim_f, SpvId max_c) -> SpvId {
+                const SpvId scaled = mod_.emit_f_mul(t_f32, uv, dim_f);
+                const SpvId neg = mod_.emit_f_ord_less_than(t_bool, scaled, mod_.const_f32(0.0f));
+                const SpvId clamped_lo = mod_.emit_select(t_f32, neg, mod_.const_f32(0.0f), scaled);
+                const SpvId ci_raw = mod_.emit_convert_f_to_s(t_i32, clamped_lo);
+                const SpvId hi = mod_.emit_s_greater_than(t_bool, ci_raw, max_c);
+                return mod_.emit_select(t_i32, hi, max_c, ci_raw);
+            };
+            const SpvId tx = uv_to_texel(cf[0], w_f, max_x);
+            const SpvId ty = uv_to_texel(cf[1], h_f, max_y);
+            const SpvId ucoord = mod_.emit_composite_construct(t_v2i32, std::array<SpvId, 2>{tx, ty});
+            const uint32_t ulod_w[1] = {mod_.const_i32(0).raw()};
+            const SpvId ures = mod_.emit_image_fetch(t_v4u32, uimg, ucoord,
+                                                     spv::ImageOperandsMask::Lod, ulod_w);
+            const SpvId u_as_f = mod_.emit_bitcast(t_v4f32, ures);
+            mod_.emit_branch(l_m.as_id());
+            mod_.emit_label_id(l_f);
+            const SpvId f_sampled = mod_.emit_sampled_image(t_simg, img, samp);
+            const SpvId f_texel = emit_float_sample(f_sampled);
+            mod_.emit_branch(l_m.as_id());
+            mod_.emit_label_id(l_m);
+            const std::array<SpvPairIdId, 2> uphi = {{{u_as_f, l_u.as_id()}, {f_texel, l_f.as_id()}}};
+            texel = mod_.emit_phi(t_v4f32, uphi);
         } else {
-            texel = mod_.emit_image_sample_implicit_lod(t_v4f32, sampled, coord);
+            texel = emit_float_sample(sampled);
         }
     }
 

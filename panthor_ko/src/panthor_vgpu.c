@@ -1603,6 +1603,7 @@ bool panthor_vgpu_translate_as(const struct panthor_vgpu *vgpu, uint32_t as_nr,
 		return true;
 	}
 	__atomic_fetch_add(&((struct panthor_vgpu *)vgpu)->stats.tlb_misses, 1ULL, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&((struct panthor_vgpu *)vgpu)->stats.lpae_walks, 1ULL, __ATOMIC_RELAXED);
 	if (!panthor_vgpu_walk_lpae_48bit(vgpu->as[as_nr].transtab, gpu_va, out))
 		return false;
 	if (gen != 0ULL && out->valid && out->host_va != NULL) {

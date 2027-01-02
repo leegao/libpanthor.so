@@ -630,6 +630,146 @@ bool decode_fau_block(struct vulkend_mem *mem,
 }
 
 
+uint32_t compute_tex_unpack_mode(const SrtTextureDesc &td,
+                                 bool *out_is_raw,
+                                 bool *out_is_int_fmt) {
+    const uint32_t mali_fmt = (td.fmt22 >> 12) & 0xFFu;
+    const bool is_srgb = ((td.fmt22 >> 20) & 1u) != 0u;
+    const bool is_raw = (mali_fmt <= 4u) || (mali_fmt == 8u) || (mali_fmt == 9u) || (mali_fmt == 10u);
+    uint32_t unpack_mode = 0u;
+    bool is_int_fmt = false;
+    if (!is_raw) {
+        vulkend_format_info_t fi{};
+        if (vulkend_lookup_mali_format(static_cast<uint16_t>(mali_fmt), is_srgb, &fi) == VULKEND_FAULT_NONE) {
+            switch (fi.vk_format) {
+                case VK_FORMAT_R8_UNORM:
+                case VK_FORMAT_R8G8_UNORM:
+                case VK_FORMAT_R8G8B8_UNORM:
+                case VK_FORMAT_R8G8B8A8_UNORM:
+                case VK_FORMAT_R8_SRGB:
+                case VK_FORMAT_R8G8_SRGB:
+                case VK_FORMAT_R8G8B8_SRGB:
+                case VK_FORMAT_R8G8B8A8_SRGB:
+                    unpack_mode = 1u;
+                    break;
+                case VK_FORMAT_R8_UINT:
+                case VK_FORMAT_R8G8_UINT:
+                case VK_FORMAT_R8G8B8_UINT:
+                case VK_FORMAT_R8G8B8A8_UINT:
+                case VK_FORMAT_S8_UINT:
+                    unpack_mode = 2u;
+                    is_int_fmt = true;
+                    break;
+                case VK_FORMAT_R16_UINT:
+                case VK_FORMAT_R16G16_UINT:
+                case VK_FORMAT_R16G16B16_UINT:
+                case VK_FORMAT_R16G16B16A16_UINT:
+                    unpack_mode = 3u;
+                    is_int_fmt = true;
+                    break;
+                case VK_FORMAT_R16_SFLOAT:
+                case VK_FORMAT_R16G16_SFLOAT:
+                case VK_FORMAT_R16G16B16_SFLOAT:
+                case VK_FORMAT_R16G16B16A16_SFLOAT:
+                    unpack_mode = 4u;
+                    break;
+                case VK_FORMAT_R8_SNORM:
+                case VK_FORMAT_R8G8_SNORM:
+                case VK_FORMAT_R8G8B8_SNORM:
+                case VK_FORMAT_R8G8B8A8_SNORM:
+                    unpack_mode = 5u;
+                    break;
+                case VK_FORMAT_R16_UNORM:
+                case VK_FORMAT_R16G16_UNORM:
+                case VK_FORMAT_R16G16B16_UNORM:
+                case VK_FORMAT_R16G16B16A16_UNORM:
+                case VK_FORMAT_D16_UNORM:
+                    unpack_mode = 6u;
+                    break;
+                case VK_FORMAT_R16_SNORM:
+                case VK_FORMAT_R16G16_SNORM:
+                case VK_FORMAT_R16G16B16_SNORM:
+                case VK_FORMAT_R16G16B16A16_SNORM:
+                    unpack_mode = 7u;
+                    break;
+                case VK_FORMAT_R8_SINT:
+                case VK_FORMAT_R8G8_SINT:
+                case VK_FORMAT_R8G8B8_SINT:
+                case VK_FORMAT_R8G8B8A8_SINT:
+                    unpack_mode = 8u;
+                    is_int_fmt = true;
+                    break;
+                case VK_FORMAT_R16_SINT:
+                case VK_FORMAT_R16G16_SINT:
+                case VK_FORMAT_R16G16B16_SINT:
+                case VK_FORMAT_R16G16B16A16_SINT:
+                    unpack_mode = 9u;
+                    is_int_fmt = true;
+                    break;
+                case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+                    unpack_mode = 10u;
+                    break;
+                case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+                case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+                    unpack_mode = 11u;
+                    break;
+                case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+                case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+                    unpack_mode = 12u;
+                    is_int_fmt = true;
+                    break;
+                case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+                    unpack_mode = 13u;
+                    break;
+                case VK_FORMAT_R5G6B5_UNORM_PACK16:
+                case VK_FORMAT_B5G6R5_UNORM_PACK16:
+                    unpack_mode = 14u;
+                    break;
+                case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
+                case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+                    unpack_mode = 15u;
+                    break;
+                case VK_FORMAT_R32_UINT:
+                case VK_FORMAT_R32G32_UINT:
+                case VK_FORMAT_R32G32B32_UINT:
+                case VK_FORMAT_R32G32B32A32_UINT:
+                case VK_FORMAT_R32_SINT:
+                case VK_FORMAT_R32G32_SINT:
+                case VK_FORMAT_R32G32B32_SINT:
+                case VK_FORMAT_R32G32B32A32_SINT:
+                    unpack_mode = 0u;
+                    is_int_fmt = true;
+                    break;
+                case VK_FORMAT_R32_SFLOAT:
+                case VK_FORMAT_R32G32_SFLOAT:
+                case VK_FORMAT_R32G32B32_SFLOAT:
+                case VK_FORMAT_R32G32B32A32_SFLOAT:
+                case VK_FORMAT_D32_SFLOAT:
+                    unpack_mode = 0u;
+                    break;
+                default: {
+                    static uint64_t s_warned_fmts[8] = {};
+                    const uint32_t fmt_u = static_cast<uint32_t>(fi.vk_format);
+                    if (fmt_u < 512u) {
+                        const uint64_t bit = 1ULL << (fmt_u & 63u);
+                        if ((s_warned_fmts[fmt_u >> 6] & bit) == 0u) {
+                            s_warned_fmts[fmt_u >> 6] |= bit;
+                            std::fprintf(stderr,
+                                         "[vulkend_desc] WARN: unhandled BDA tex unpack vk_format=%u mali_fmt=0x%x (using raw mode 0)\n",
+                                         fmt_u, static_cast<unsigned>(mali_fmt));
+                        }
+                    }
+                    unpack_mode = 0u;
+                    break;
+                }
+            }
+        }
+    }
+    if (out_is_raw) *out_is_raw = is_raw;
+    if (out_is_int_fmt) *out_is_int_fmt = is_int_fmt;
+    return unpack_mode;
+}
+
 void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
                            const std::vector<SrtTable> &tables,
                            uint32_t key_ns_bits,
@@ -643,138 +783,10 @@ void fill_tex_directory_ns(vulkend_bda_hash_slot_t *tex_slots,
         for (const auto &td : tbl.textures) {
             if (attrs_only && !td.is_attr) continue;
             if (!td.is_synth_prim_idx && (td.plane_va == 0 || td.surface_bytes == 0)) continue;
-            const uint32_t mali_fmt = (td.fmt22 >> 12) & 0xFFu;
             const bool is_srgb = ((td.fmt22 >> 20) & 1u) != 0u;
-            const bool is_raw = (mali_fmt <= 4u) || (mali_fmt == 8u) || (mali_fmt == 9u) || (mali_fmt == 10u);
-            uint32_t unpack_mode = 0u;
+            bool is_raw = false;
             bool is_int_fmt = false;
-            if (!is_raw) {
-                vulkend_format_info_t fi{};
-                if (vulkend_lookup_mali_format(static_cast<uint16_t>(mali_fmt), is_srgb, &fi) == VULKEND_FAULT_NONE) {
-                    switch (fi.vk_format) {
-                        case VK_FORMAT_R8_UNORM:
-                        case VK_FORMAT_R8G8_UNORM:
-                        case VK_FORMAT_R8G8B8_UNORM:
-                        case VK_FORMAT_R8G8B8A8_UNORM:
-                        case VK_FORMAT_R8_SRGB:
-                        case VK_FORMAT_R8G8_SRGB:
-                        case VK_FORMAT_R8G8B8_SRGB:
-                        case VK_FORMAT_R8G8B8A8_SRGB:
-                            unpack_mode = 1u;
-                            break;
-                        case VK_FORMAT_R8_UINT:
-                        case VK_FORMAT_R8G8_UINT:
-                        case VK_FORMAT_R8G8B8_UINT:
-                        case VK_FORMAT_R8G8B8A8_UINT:
-                        case VK_FORMAT_S8_UINT:
-                            unpack_mode = 2u;
-                            is_int_fmt = true;
-                            break;
-                        case VK_FORMAT_R16_UINT:
-                        case VK_FORMAT_R16G16_UINT:
-                        case VK_FORMAT_R16G16B16_UINT:
-                        case VK_FORMAT_R16G16B16A16_UINT:
-                            unpack_mode = 3u;
-                            is_int_fmt = true;
-                            break;
-                        case VK_FORMAT_R16_SFLOAT:
-                        case VK_FORMAT_R16G16_SFLOAT:
-                        case VK_FORMAT_R16G16B16_SFLOAT:
-                        case VK_FORMAT_R16G16B16A16_SFLOAT:
-                            unpack_mode = 4u;
-                            break;
-                        case VK_FORMAT_R8_SNORM:
-                        case VK_FORMAT_R8G8_SNORM:
-                        case VK_FORMAT_R8G8B8_SNORM:
-                        case VK_FORMAT_R8G8B8A8_SNORM:
-                            unpack_mode = 5u;
-                            break;
-                        case VK_FORMAT_R16_UNORM:
-                        case VK_FORMAT_R16G16_UNORM:
-                        case VK_FORMAT_R16G16B16_UNORM:
-                        case VK_FORMAT_R16G16B16A16_UNORM:
-                        case VK_FORMAT_D16_UNORM:
-                            unpack_mode = 6u;
-                            break;
-                        case VK_FORMAT_R16_SNORM:
-                        case VK_FORMAT_R16G16_SNORM:
-                        case VK_FORMAT_R16G16B16_SNORM:
-                        case VK_FORMAT_R16G16B16A16_SNORM:
-                            unpack_mode = 7u;
-                            break;
-                        case VK_FORMAT_R8_SINT:
-                        case VK_FORMAT_R8G8_SINT:
-                        case VK_FORMAT_R8G8B8_SINT:
-                        case VK_FORMAT_R8G8B8A8_SINT:
-                            unpack_mode = 8u;
-                            is_int_fmt = true;
-                            break;
-                        case VK_FORMAT_R16_SINT:
-                        case VK_FORMAT_R16G16_SINT:
-                        case VK_FORMAT_R16G16B16_SINT:
-                        case VK_FORMAT_R16G16B16A16_SINT:
-                            unpack_mode = 9u;
-                            is_int_fmt = true;
-                            break;
-                        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
-                            unpack_mode = 10u;
-                            break;
-                        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
-                        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
-                            unpack_mode = 11u;
-                            break;
-                        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
-                        case VK_FORMAT_A2R10G10B10_UINT_PACK32:
-                            unpack_mode = 12u;
-                            is_int_fmt = true;
-                            break;
-                        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
-                            unpack_mode = 13u;
-                            break;
-                        case VK_FORMAT_R5G6B5_UNORM_PACK16:
-                        case VK_FORMAT_B5G6R5_UNORM_PACK16:
-                            unpack_mode = 14u;
-                            break;
-                        case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
-                        case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
-                            unpack_mode = 15u;
-                            break;
-                        case VK_FORMAT_R32_UINT:
-                        case VK_FORMAT_R32G32_UINT:
-                        case VK_FORMAT_R32G32B32_UINT:
-                        case VK_FORMAT_R32G32B32A32_UINT:
-                        case VK_FORMAT_R32_SINT:
-                        case VK_FORMAT_R32G32_SINT:
-                        case VK_FORMAT_R32G32B32_SINT:
-                        case VK_FORMAT_R32G32B32A32_SINT:
-                            unpack_mode = 0u;
-                            is_int_fmt = true;
-                            break;
-                        case VK_FORMAT_R32_SFLOAT:
-                        case VK_FORMAT_R32G32_SFLOAT:
-                        case VK_FORMAT_R32G32B32_SFLOAT:
-                        case VK_FORMAT_R32G32B32A32_SFLOAT:
-                        case VK_FORMAT_D32_SFLOAT:
-                            unpack_mode = 0u;
-                            break;
-                        default: {
-                            static uint64_t s_warned_fmts[8] = {};
-                            const uint32_t fmt_u = static_cast<uint32_t>(fi.vk_format);
-                            if (fmt_u < 512u) {
-                                const uint64_t bit = 1ULL << (fmt_u & 63u);
-                                if ((s_warned_fmts[fmt_u >> 6] & bit) == 0u) {
-                                    s_warned_fmts[fmt_u >> 6] |= bit;
-                                    std::fprintf(stderr,
-                                                 "[vulkend_desc] WARN: unhandled BDA tex unpack vk_format=%u mali_fmt=0x%x (using raw mode 0)\n",
-                                                 fmt_u, static_cast<unsigned>(mali_fmt));
-                                }
-                            }
-                            unpack_mode = 0u;
-                            break;
-                        }
-                    }
-                }
-            }
+            const uint32_t unpack_mode = compute_tex_unpack_mode(td, &is_raw, &is_int_fmt);
             /* Synthetic cvt_desc layout (bit 23 = 1 distinguishes from guest Internal Conversion):
              * [31:28] unpack_mode (0..15), [27:24] bpp - 1 (0..15), [23] synthetic=1,
              * [22] is_raw, [21:0] original Mali fmt22. */

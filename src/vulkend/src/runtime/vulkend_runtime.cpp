@@ -1,3 +1,5 @@
+#include <sys/resource.h>
+#include <unistd.h>
 #include "vulkend_runtime_internal.h"
 
 #include <algorithm>
@@ -2086,6 +2088,7 @@ void VulkanRuntime::init_env_config() {
     env_.async_sync = env_bool("VULKEND_ASYNC_SYNC", true);
     env_.gpu_detile = env_bool("VULKEND_GPU_DETILE", true);
     env_.spv_disk_cache = env_bool("VULKEND_SPV_DISK_CACHE", false);
+    env_.trace_subspans = env_bool("VULKEND_TRACE_SUBSPANS", false);
     if (const char *tj = std::getenv("VULKEND_TRACE_JSON"); tj && tj[0] != '\0') {
         env_.trace_json_path = tj;
         trace_t0_us_ = static_cast<uint64_t>(
@@ -2253,7 +2256,11 @@ void VulkanRuntime::record_trace_slice_locked(
     const char *k0, uint64_t v0,
     const char *k1, uint64_t v1,
     const char *k2, uint64_t v2,
-    const char *k3, uint64_t v3) {
+    const char *k3, uint64_t v3,
+    const char *k4, uint64_t v4,
+    const char *k5, uint64_t v5,
+    const char *k6, uint64_t v6,
+    const char *k7, uint64_t v7) {
     if (!tracing_enabled()) return;
     std::lock_guard<std::mutex> tlk(trace_mu_);
     if (trace_events_.size() >= env_.trace_max_events) return;
@@ -2269,7 +2276,7 @@ void VulkanRuntime::record_trace_slice_locked(
     ev.has_slot_args = has_slot_args;
     uint8_t n = 0;
     auto push_arg = [&](const char *k, uint64_t v) {
-        if (k && n < 4u) {
+        if (k && n < 8u) {
             ev.extra_keys[n] = k;
             ev.extra_vals[n] = v;
             ++n;
@@ -2279,8 +2286,66 @@ void VulkanRuntime::record_trace_slice_locked(
     push_arg(k1, v1);
     push_arg(k2, v2);
     push_arg(k3, v3);
+    push_arg(k4, v4);
+    push_arg(k5, v5);
+    push_arg(k6, v6);
+    push_arg(k7, v7);
     ev.extra_count = n;
     trace_events_.push_back(ev);
+}
+
+void VulkanRuntime::record_external_trace_counter(const char *name, const char *key, uint64_t val) {
+    if (!tracing_enabled() || !name || !key) return;
+    record_trace_counter_locked(name, trace_now_us(), key, val);
+}
+
+void VulkanRuntime::set_external_mmu_stats(uint64_t tlb_hits, uint64_t tlb_misses, uint64_t lpae_walks) {
+    prof_totals_.ext_tlb_hits = tlb_hits;
+    prof_totals_.ext_tlb_misses = tlb_misses;
+    prof_totals_.ext_lpae_walks = lpae_walks;
+    if (tracing_enabled()) {
+        const uint64_t now = trace_now_us();
+        record_trace_counter_locked("mmu_tlb_hits", now, "count", tlb_hits);
+        record_trace_counter_locked("mmu_tlb_misses", now, "count", tlb_misses);
+        record_trace_counter_locked("mmu_lpae_walks", now, "count", lpae_walks);
+    }
+}
+
+void VulkanRuntime::record_frame_rusage_counters() {
+    if (!tracing_enabled()) return;
+    const uint64_t now = trace_now_us();
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        record_trace_counter_locked("rusage_minflt", now, "count", static_cast<uint64_t>(ru.ru_minflt));
+        record_trace_counter_locked("rusage_nivcsw", now, "count", static_cast<uint64_t>(ru.ru_nivcsw));
+    }
+    if (FILE *fp = std::fopen("/proc/self/statm", "r")) {
+        unsigned long size_pages = 0, rss_pages = 0;
+        if (std::fscanf(fp, "%lu %lu", &size_pages, &rss_pages) == 2) {
+            const long pg = sysconf(_SC_PAGESIZE);
+            const uint64_t rss_mb = (pg > 0) ? ((static_cast<uint64_t>(rss_pages) * static_cast<uint64_t>(pg)) >> 20) : 0ULL;
+            record_trace_counter_locked("rss_mb", now, "mb", rss_mb);
+        }
+        std::fclose(fp);
+    }
+}
+
+void VulkanRuntime::get_prof_breakdown(vulkend_prof_breakdown_t *out) const {
+    if (!out) return;
+    out->exec_gfx_total_ms = prof_totals_.exec_gfx_total_ms;
+    out->rt_setup_ms = prof_totals_.rt_setup_ms;
+    out->tex_upload_ms = prof_totals_.tex_upload_ms;
+    out->rt_preload_ms = prof_totals_.rt_preload_ms;
+    out->srdt_parse_ms = prof_totals_.srdt_parse_ms;
+    out->vb_ib_ms = prof_totals_.vb_ib_ms;
+    out->desc_parse_net_ms = prof_totals_.desc_parse_net_ms;
+    out->shader_lift_ms = prof_totals_.shader_lift_ms;
+    out->pso_lookup_ms = prof_totals_.pso_lookup_ms;
+    out->h2d_upload_ms = prof_totals_.h2d_upload_ms;
+    out->cmd_record_ms = prof_totals_.cmd_record_ms;
+    out->ext_tlb_hits = prof_totals_.ext_tlb_hits;
+    out->ext_tlb_misses = prof_totals_.ext_tlb_misses;
+    out->ext_lpae_walks = prof_totals_.ext_lpae_walks;
 }
 
 void VulkanRuntime::record_trace_counter_locked(
@@ -2475,7 +2540,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu "
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
-                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu\n",
+                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu desc_parse_net=%.2fms exec_gfx=%.2fms mmu_tlb_hits=%llu mmu_tlb_misses=%llu mmu_lpae_walks=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2627,7 +2692,12 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.direct_zero_bda_vs_draws),
                      static_cast<unsigned long long>(prof_totals_.direct_zero_bda_fs_draws),
                      static_cast<unsigned long long>(prof_totals_.direct_pka_fallbacks),
-                     static_cast<unsigned long long>(prof_totals_.direct_set1_cache_hits));
+                     static_cast<unsigned long long>(prof_totals_.direct_set1_cache_hits),
+                     prof_totals_.desc_parse_net_ms,
+                     prof_totals_.exec_gfx_total_ms,
+                     static_cast<unsigned long long>(prof_totals_.ext_tlb_hits),
+                     static_cast<unsigned long long>(prof_totals_.ext_tlb_misses),
+                     static_cast<unsigned long long>(prof_totals_.ext_lpae_walks));
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
             const double gfx_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kGfxPass)];
             const uint64_t gfx_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kGfxPass)];
@@ -3446,7 +3516,11 @@ void VulkanRuntime::arena_reclaim_completed(vulkend_stats_t *stats) {
 
 bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_val,
                                              vulkend_stats_t *stats,
-                                             uint64_t pre_sig_val) {
+                                             uint64_t pre_sig_val,
+                                             uint64_t *out_submit_us,
+                                             uint64_t *out_wait_us) {
+    if (out_submit_us) *out_submit_us = 0ULL;
+    if (out_wait_us) *out_wait_us = 0ULL;
     uint64_t sig_val = (pre_sig_val != 0u) ? pre_sig_val : (timeline_next_++);
     const bool use_timeline = (has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
                                vk_.wait_semaphores != nullptr);
@@ -3543,6 +3617,10 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
     (void)check_vk_device_lost("submit_and_wait_timeline:vkQueueSubmit", vr);
     if (prof_fine) {
         prof_totals_.vk_submit_ms += std::chrono::duration<double, std::milli>(t_q1 - t_q0).count();
+        if (out_submit_us) {
+            *out_submit_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t_q1 - t_q0).count());
+        }
     }
     if (vr == VK_SUCCESS) {
         if (xfer_wait_val != 0u) pending_xfer_wait_tl_ = 0u;
@@ -3562,6 +3640,10 @@ bool VulkanRuntime::submit_and_wait_timeline(VkCommandBuffer cmd, uint64_t *out_
         }
         const auto t_w1 = std::chrono::steady_clock::now();
         const double wait_ms = std::chrono::duration<double, std::milli>(t_w1 - t_w0).count();
+        if (out_wait_us) {
+            *out_wait_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t_w1 - t_w0).count());
+        }
         static const double kSlowWaitMs = []() -> double {
             if (const char *env = std::getenv("VULKEND_SLOW_WAIT_MS"); env && env[0] != '\0') {
                 return std::strtod(env, nullptr);
@@ -4982,22 +5064,42 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
 
     frame_slots_[active_slot_].submit_start_us = sub_start_us;
     frame_slots_[active_slot_].gfx_passes = batch_gfx;
-    sub_ok = submit_and_wait_timeline(cmd, &done_val, stats, pre_sig_val);
+    uint64_t submit_cpu_us = 0ULL;
+    uint64_t wait_cpu_us = 0ULL;
+    sub_ok = submit_and_wait_timeline(cmd, &done_val, stats, pre_sig_val, &submit_cpu_us, &wait_cpu_us);
     const auto t_sub1 = record_time ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
-    frame_slots_[active_slot_].submit_end_us = sub_start_us;
+    frame_slots_[active_slot_].submit_end_us = sub_start_us + submit_cpu_us;
     if (tracing_enabled() && sub_ok) {
         const uint64_t ts = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(t_sub0.time_since_epoch()).count());
         const uint64_t dur = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(t_sub1 - t_sub0).count());
         const uint64_t rel_ts = ts >= trace_t0_us_ ? ts - trace_t0_us_ : 0ULL;
+        const uint64_t batch_computes = (batch_kicks >= batch_gfx) ? (batch_kicks - batch_gfx) : 0ULL;
         record_trace_slice_locked("batch_sync_submit", "vulkend.submit",
-                                  kTraceTidGpuSlotBase + active_slot_,
+                                  kTraceTidCpu,
                                   rel_ts, dur, active_slot_, batch_kicks, true,
                                   "gfx_passes", batch_gfx,
-                                  "surfs", static_cast<uint64_t>(pending_surface_wbs.size()),
-                                  "uma_writes", batch_uma_writes ? 1ULL : 0ULL);
+                                  "computes", batch_computes,
+                                  "rb_count", static_cast<uint64_t>(pending_surface_wbs.size()),
+                                  "uma_writes", batch_uma_writes ? 1ULL : 0ULL,
+                                  "async_eligible", can_async_submit ? 1ULL : 0ULL,
+                                  "reason", static_cast<uint64_t>(reason));
+        if (submit_cpu_us > 0ULL) {
+            record_trace_slice_locked("batch_submit_cpu", "vulkend.submit",
+                                      kTraceTidCpu,
+                                      rel_ts, submit_cpu_us, active_slot_, batch_kicks, false);
+        }
+        if (wait_cpu_us > 0ULL) {
+            const uint64_t wait_ts = rel_ts + std::min(submit_cpu_us, dur);
+            record_trace_slice_locked("batch_wait_cpu", "vulkend.submit",
+                                      kTraceTidCpu,
+                                      wait_ts, wait_cpu_us, active_slot_, batch_kicks, false);
+        }
+        if (env_.trace_subspans && (prof_totals_.batches % 10u) == 0u) {
+            record_frame_rusage_counters();
+        }
         if (env_.trace_flush_every_n > 0u &&
             ++trace_batches_since_flush_ >= env_.trace_flush_every_n) {
             trace_batches_since_flush_ = 0;
@@ -7211,6 +7313,7 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                                  vulkend_stats_t *stats,
                                  vulkend_fault_cb_t fault_cb,
                                  void *fault_user) {
+    const uint64_t t_comp0_us = tracing_enabled() ? trace_now_us() : 0ULL;
     last_compute_reject_reason_ = nullptr;
     if (device_lost_.load(std::memory_order_acquire)) {
         last_compute_reject_reason_ = "device_lost";
@@ -7574,7 +7677,68 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                           (static_cast<uint64_t>(job.wg_size[0]) * 0x9E3779B97F4A7C15ULL) ^
                           (static_cast<uint64_t>(job.wg_size[1]) * 0xBF58476D1CE4E5B9ULL) ^
                           (static_cast<uint64_t>(job.wg_size[2]) * 0x94D049BB133111EBULL);
-    if (!shader_cache_.get_or_create_compute(&req, state_hash, &pso, stats, &illegal_enc)) {
+    /* v224 P8.3: Dispatch-time ST_CVT specialization constants (SpecId 10/11/12).
+     * Collect unique (unpack_mode, bpp) across all non-attr SRT textures in this
+     * compute dispatch so Mesa NIR constant-folds away unused packing pipelines and
+     * store loops before LLVM lowering without introducing any CFG switches. */
+    static const bool s_spec_st_cvt = []() {
+        const char *e = std::getenv("VULKEND_SPEC_ST_CVT");
+        return !e || std::atoi(e) != 0;
+    }();
+    uint32_t spec_data[3] = {0xFFFFFFFFu, 0u, 0xFFFFFFFFu};
+    VkSpecializationMapEntry spec_entries[3] = {
+        {10u, 0u, sizeof(uint32_t)},
+        {11u, sizeof(uint32_t), sizeof(uint32_t)},
+        {12u, 2u * sizeof(uint32_t), sizeof(uint32_t)},
+    };
+    VkSpecializationInfo spec_info{};
+    const VkSpecializationInfo *spec_info_ptr = nullptr;
+    if (s_spec_st_cvt && !job.srt_tables.empty()) {
+        uint32_t pmode_mask = 0u;
+        uint32_t single_bpp = 0u;
+        bool bpp_mixed = false;
+        uint32_t single_pmode = 0xFFFFFFFFu;
+        bool pmode_mixed = false;
+        size_t tex_count = 0u;
+        for (const auto &tbl : job.srt_tables) {
+            for (const auto &td : tbl.textures) {
+                if (td.is_attr || td.plane_va == 0ULL || td.surface_bytes == 0ULL) continue;
+                const uint32_t pm = vulkend::gpu::compute_tex_unpack_mode(td);
+                const uint32_t bp = td.bpp;
+                if (bp == 0u || bp > 16u || pm > 15u) {
+                    pmode_mask = 0xFFFFFFFFu;
+                    bpp_mixed = true;
+                    pmode_mixed = true;
+                    break;
+                }
+                pmode_mask |= (1u << pm);
+                if (tex_count == 0u) {
+                    single_bpp = bp;
+                    single_pmode = pm;
+                } else {
+                    if (bp != single_bpp) bpp_mixed = true;
+                    if (pm != single_pmode) pmode_mixed = true;
+                }
+                tex_count++;
+            }
+            if (pmode_mask == 0xFFFFFFFFu) break;
+        }
+        if (tex_count > 0u && pmode_mask != 0xFFFFFFFFu) {
+            spec_data[0] = pmode_mask;
+            spec_data[1] = bpp_mixed ? 0u : single_bpp;
+            spec_data[2] = pmode_mixed ? 0xFFFFFFFFu : single_pmode;
+            spec_info.mapEntryCount = 3u;
+            spec_info.pMapEntries = spec_entries;
+            spec_info.dataSize = sizeof(spec_data);
+            spec_info.pData = spec_data;
+            spec_info_ptr = &spec_info;
+            state_hash ^= (static_cast<uint64_t>(spec_data[0]) * 0x9E3779B97F4A7C15ULL) ^
+                          (static_cast<uint64_t>(spec_data[1]) * 0xBF58476D1CE4E5B9ULL) ^
+                          (static_cast<uint64_t>(spec_data[2]) * 0x94D049BB133111EBULL) ^
+                          0x5350454353544356ULL;
+        }
+    }
+    if (!shader_cache_.get_or_create_compute(&req, state_hash, &pso, stats, &illegal_enc, spec_info_ptr)) {
         if (env_.exec_debug > 0) {
             std::fprintf(stderr, "[vulkend] COMPUTE_PSO_FAIL shader=0x%llx insns=%zu illegal_enc=%d\n",
                          (unsigned long long)job.spd.binary_va, job.spd.code.size() / 8u, (int)illegal_enc);
@@ -8541,12 +8705,21 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
     end_gpu_pass_ts_locked(batch_.cmd, comp_ts_span);
     if (tracing_enabled()) {
         const uint64_t ts_c = trace_now_us();
+        const uint64_t dur_c = (ts_c >= t_comp0_us) ? (ts_c - t_comp0_us) : 0ULL;
+        const uint64_t threads = static_cast<uint64_t>(job.wg_count[0]) *
+                                 static_cast<uint64_t>(job.wg_count[1]) *
+                                 static_cast<uint64_t>(job.wg_count[2]) *
+                                 static_cast<uint64_t>(std::max(1u, job.wg_size[0])) *
+                                 static_cast<uint64_t>(std::max(1u, job.wg_size[1])) *
+                                 static_cast<uint64_t>(std::max(1u, job.wg_size[2]));
         record_trace_slice_locked("exec_compute", "vulkend.compute", kTraceTidCpu,
-                                  ts_c, 1ULL, active_slot_, 1u, true,
+                                  t_comp0_us, dur_c, active_slot_, 1u, true,
                                   "wg_x", job.wg_count[0],
                                   "wg_y", job.wg_count[1],
                                   "wg_z", job.wg_count[2],
-                                  "gpu_desc_walk", use_gpu_desc_walk ? 1ULL : 0ULL);
+                                  "threads", threads,
+                                  "gpu_desc_walk", use_gpu_desc_walk ? 1ULL : 0ULL,
+                                  "shader_hash", job.spd.code_hash);
     }
 
     batch_.fault_checks.push_back(BatchedFaultCheck{job.as_nr, fault_alloc, fault_cb, fault_user, job.spd.code_hash});

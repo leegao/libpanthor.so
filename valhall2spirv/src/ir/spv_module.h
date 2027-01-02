@@ -207,6 +207,7 @@ public:
     // Hash-interned constant constructors (unbounded; replaces MAX_DYN_CONSTS 64U)
     SpvId const_bool(bool value);
     SpvId const_u32(uint32_t value);
+    SpvId spec_const_u32(uint32_t spec_id, uint32_t default_value);
     bool try_get_const_u32(SpvId id, uint32_t *out_value) const noexcept;
     bool is_known_align4_u32(SpvId id) const noexcept;
     SpvId const_i32(int32_t value);
@@ -265,6 +266,7 @@ private:
     SpvInternTable type_intern_;
     SpvInternTable const_intern_;
     std::unordered_map<uint32_t, uint32_t> const_u32_values_;
+    std::unordered_map<uint32_t, SpvId> spec_const_u32_;
     std::unordered_map<uint32_t, uint32_t> const_32_bits_;
     void mark_align4_u32(uint32_t raw_id) noexcept {
         if (raw_id >= align4_u32_id_.size()) {

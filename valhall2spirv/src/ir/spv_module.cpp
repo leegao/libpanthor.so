@@ -507,6 +507,18 @@ SpvId SpvModule::const_u32(uint32_t value) {
     return id;
 }
 
+SpvId SpvModule::spec_const_u32(uint32_t spec_id, uint32_t default_value) {
+    auto it = spec_const_u32_.find(spec_id);
+    if (it != spec_const_u32_.end()) {
+        return it->second;
+    }
+    const SpvTypeId uty = type_int(32u, false);
+    const SpvId id = emit_spec_constant(uty, default_value);
+    decorate_u32(id, spv::Decoration::SpecId, spec_id);
+    spec_const_u32_[spec_id] = id;
+    return id;
+}
+
 bool SpvModule::try_get_const_u32(SpvId id, uint32_t *out_value) const noexcept {
     if (!id.valid()) return false;
     auto it = const_u32_values_.find(id.raw());
