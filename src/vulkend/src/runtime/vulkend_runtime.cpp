@@ -2611,6 +2611,13 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
                       static_cast<double>(prof_totals_.srdt_audit_lookups)
                 : 0.0)
         << ",\"flat_va_span_hits\":" << flat_desc_resolver_.get_stats().mapped_va_span_hits
+        << ",\"fmt_alias_g2g_hits\":" << prof_totals_.fmt_alias_g2g_hits
+        << ",\"mip_g2g_copy_hits\":" << prof_totals_.mip_g2g_copy_hits
+        << ",\"pre_tex_flushes\":" << prof_totals_.pre_tex_flushes
+        << ",\"afbc_gpu_dec_rej_tiled\":" << prof_totals_.afbc_gpu_dec_rej_tiled
+        << ",\"afbc_gpu_dec_rej_ytr\":" << prof_totals_.afbc_gpu_dec_rej_ytr
+        << ",\"afbc_gpu_dec_rej_delta\":" << prof_totals_.afbc_gpu_dec_rej_delta
+        << ",\"afbc_gpu_dec_rej_mips\":" << prof_totals_.afbc_gpu_dec_rej_mips
         << ",\"trace_t0_us\":" << trace_t0_us_
         << "}}\n";
     ofs << "]}\n";
@@ -2654,7 +2661,8 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu srdt_tbl_evicts=%llu ww_reuse=%llu srdt_batch_hits=%llu "
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
-                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu desc_parse_net=%.2fms exec_gfx=%.2fms mmu_tlb_hits=%llu mmu_tlb_misses=%llu mmu_lpae_walks=%llu tex_comp_flush_skips=%llu vb_comp_flush_skips=%llu tex_slice_uma_skips=%llu",
+                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu desc_parse_net=%.2fms exec_gfx=%.2fms mmu_tlb_hits=%llu mmu_tlb_misses=%llu mmu_lpae_walks=%llu tex_comp_flush_skips=%llu vb_comp_flush_skips=%llu tex_slice_uma_skips=%llu "
+                     "fmt_alias_g2g_hits=%llu mip_g2g_copy_hits=%llu pre_tex_flushes=%llu afbc_gpu_dec_rej_tiled=%llu afbc_gpu_dec_rej_ytr=%llu afbc_gpu_dec_rej_delta=%llu afbc_gpu_dec_rej_mips=%llu",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2830,7 +2838,14 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.ext_lpae_walks),
                      static_cast<unsigned long long>(prof_totals_.tex_comp_flush_skips),
                      static_cast<unsigned long long>(prof_totals_.vb_comp_flush_skips),
-                     static_cast<unsigned long long>(prof_totals_.tex_slice_uma_skips));
+                     static_cast<unsigned long long>(prof_totals_.tex_slice_uma_skips),
+                     static_cast<unsigned long long>(prof_totals_.fmt_alias_g2g_hits),
+                     static_cast<unsigned long long>(prof_totals_.mip_g2g_copy_hits),
+                     static_cast<unsigned long long>(prof_totals_.pre_tex_flushes),
+                     static_cast<unsigned long long>(prof_totals_.afbc_gpu_dec_rej_tiled),
+                     static_cast<unsigned long long>(prof_totals_.afbc_gpu_dec_rej_ytr),
+                     static_cast<unsigned long long>(prof_totals_.afbc_gpu_dec_rej_delta),
+                     static_cast<unsigned long long>(prof_totals_.afbc_gpu_dec_rej_mips));
         if (prof_totals_.uma_cpu_sync_waits > 0u) {
             std::fprintf(stderr, " uma_sync_sites=");
             bool first_site = true;

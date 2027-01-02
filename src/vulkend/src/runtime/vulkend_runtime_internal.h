@@ -610,9 +610,10 @@ struct ResidentSurfaceEntry {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
-    /* v209: Lazily created VkImageViews for non-identity VkComponentMapping swizzles
-     * sharing the same resident VkImage (eliminates tex_miss_swz re-uploads). */
-    std::unordered_map<uint32_t, VkImageView> swizzle_views;
+    /* v209/v237: Lazily created VkImageViews keyed by (swizzle_16b | (VkFormat << 16))
+     * sharing the same resident VkImage (eliminates tex_miss_swz & format-alias re-uploads). */
+    std::unordered_map<uint64_t, VkImageView> swizzle_views;
+    bool mutable_format = false;
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageUsageFlags usage = 0;
     uint32_t bpp = 0;
@@ -928,6 +929,14 @@ struct VulkendProfTotals {
     uint64_t direct_set1_cache_hits = 0;
     /* v152 P4.12 SRDT parse timing attribution (split out of vb_ib_ms) */
     double srdt_parse_ms = 0.0;
+    /* v237 Sprint 0/1: G2G persistence & AFBC GPU-decode rejection telemetry */
+    uint64_t fmt_alias_g2g_hits = 0;
+    uint64_t mip_g2g_copy_hits = 0;
+    uint64_t pre_tex_flushes = 0;
+    uint64_t afbc_gpu_dec_rej_tiled = 0;
+    uint64_t afbc_gpu_dec_rej_ytr = 0;
+    uint64_t afbc_gpu_dec_rej_delta = 0;
+    uint64_t afbc_gpu_dec_rej_mips = 0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
     double gpu_pass_ms[6] = {};
     uint64_t gpu_pass_count[6] = {};
@@ -1564,6 +1573,7 @@ private:
     size_t resident_surface_budget_bytes() const;
 
     ResidentSurfaceEntry *find_resident_surface_locked(const ResidentSurfaceKey &key);
+    ResidentSurfaceEntry *find_dirty_resident_compat_locked(const ResidentSurfaceKey &probe);
     ResidentSurfaceEntry *acquire_resident_surface_locked(const ResidentSurfaceKey &key,
                                                           uint32_t bpp,
                                                           uint32_t row_stride,
@@ -1583,7 +1593,9 @@ private:
                                                      ComputeOverlapInfo *out) const;
     void destroy_resident_surfaces_locked();
     VkImageView get_or_create_resident_tex_view_locked(ResidentSurfaceEntry *tre,
-                                                       const VkComponentMapping &swz);
+                                                       const VkComponentMapping &swz,
+                                                       VkFormat view_fmt = VK_FORMAT_UNDEFINED,
+                                                       VkImageAspectFlags view_aspect = 0u);
     void destroy_resident_entry_views_locked(ResidentSurfaceEntry &entry,
                                              std::vector<PooledImageEntry> *defer_list);
     TransientAttachmentEntry *acquire_transient_attachment_locked(const TransientAttachmentKey &key,
