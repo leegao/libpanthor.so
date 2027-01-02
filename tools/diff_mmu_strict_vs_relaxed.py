@@ -236,7 +236,7 @@ def main() -> int:
     host_icd = detect_host_icd(repo_root, args.host_icd)
 
     search_dirs = [Path(d).resolve() for d in args.trace_dir] + [
-        repo_root / "third_party/prebuilts/traces",
+        repo_root / "gfxr",
         repo_root / "traces",
         repo_root / "predownloaded",
         repo_root,
