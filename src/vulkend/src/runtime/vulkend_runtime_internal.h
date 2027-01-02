@@ -790,6 +790,9 @@ struct VulkendProfTotals {
     uint64_t tex_miss_uncacheable = 0;
     uint64_t tex_miss_cold = 0;
     uint64_t compute_flush_skipped = 0;
+    uint64_t tex_comp_flush_skips = 0;
+    uint64_t vb_comp_flush_skips = 0;
+    uint64_t tex_slice_uma_skips = 0;
     uint64_t compute_flush_overlap = 0;
     uint64_t comp_ovlp_ssbo = 0;
     uint64_t comp_ovlp_tex = 0;

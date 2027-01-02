@@ -340,7 +340,31 @@ static bool strict_fp_enabled() {
     return enabled;
 }
 
+static uint32_t fold_f16_to_f32_bits(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+    const uint32_t exp = (static_cast<uint32_t>(h) >> 10u) & 0x1Fu;
+    const uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return sign;
+        uint32_t m = mant;
+        uint32_t e = 113u;
+        while ((m & 0x0400u) == 0u) {
+            m <<= 1u;
+            --e;
+        }
+        return sign | (e << 23u) | ((m & 0x03FFu) << 13u);
+    }
+    if (exp == 31u) {
+        return (mant == 0u) ? (sign | 0x7F800000u) : (sign | 0x7FC00000u | (mant << 13u));
+    }
+    return sign | ((exp + 112u) << 23u) | (mant << 13u);
+}
+
 SpvId VhLowerCtx::emit_f16_bits_to_f32_bits(SpvId f16_in_low16_u32) {
+    uint32_t raw_const = 0u;
+    if (mod_.try_get_const_u32(f16_in_low16_u32, &raw_const)) {
+        return mod_.const_u32(fold_f16_to_f32_bits(static_cast<uint16_t>(raw_const & 0xFFFFu)));
+    }
     if (!strict_fp_enabled()) {
         const SpvId packed_args[1] = {f16_in_low16_u32};
         const SpvId v2f = mod_.emit_glsl_ext(t_v2f32(), spv::GLSLstd450::UnpackHalf2x16, packed_args);
@@ -495,11 +519,28 @@ SpvId VhLowerCtx::apply_fp32_mod(SpvId raw_u32, uint8_t swz, bool do_abs, bool d
         bits = emit_f16_bits_to_f32_bits(hi);
     }
     // Valhall invariant: .abs is applied strictly BEFORE .neg so -|x| is always non-positive.
-    if (do_abs) {
-        bits = mod_.emit_bitwise_and(t_u32_, bits, mod_.const_u32(0x7FFFFFFFu));
-    }
-    if (do_neg) {
-        bits = mod_.emit_bitwise_xor(t_u32_, bits, mod_.const_u32(0x80000000u));
+    uint32_t cval = 0u;
+    if ((do_abs || do_neg) && mod_.try_get_const_u32(bits, &cval)) {
+        if (do_abs) cval &= 0x7FFFFFFFu;
+        if (do_neg) cval ^= 0x80000000u;
+        bits = mod_.const_u32(cval);
+    } else if ((do_abs || do_neg) && !strict_fp_enabled()) {
+        SpvId f = mod_.emit_bitcast(t_f32_, bits);
+        if (do_abs) {
+            const SpvId args[1] = {f};
+            f = mod_.emit_glsl_ext(t_f32_, spv::GLSLstd450::FAbs, args);
+        }
+        if (do_neg) {
+            f = mod_.emit_f_negate(t_f32_, f);
+        }
+        bits = mod_.emit_bitcast(t_u32_, f);
+    } else {
+        if (do_abs) {
+            bits = mod_.emit_bitwise_and(t_u32_, bits, mod_.const_u32(0x7FFFFFFFu));
+        }
+        if (do_neg) {
+            bits = mod_.emit_bitwise_xor(t_u32_, bits, mod_.const_u32(0x80000000u));
+        }
     }
     if (ftz_in) {
         bits = emit_ftz_f32_bits(bits);

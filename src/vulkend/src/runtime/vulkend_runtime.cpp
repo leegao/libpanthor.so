@@ -2346,6 +2346,10 @@ void VulkanRuntime::get_prof_breakdown(vulkend_prof_breakdown_t *out) const {
     out->ext_tlb_hits = prof_totals_.ext_tlb_hits;
     out->ext_tlb_misses = prof_totals_.ext_tlb_misses;
     out->ext_lpae_walks = prof_totals_.ext_lpae_walks;
+    out->flush_sync_wait = prof_totals_.flush_sync_wait;
+    out->tex_comp_flush_skips = prof_totals_.tex_comp_flush_skips;
+    out->vb_comp_flush_skips = prof_totals_.vb_comp_flush_skips;
+    out->tex_slice_uma_skips = prof_totals_.tex_slice_uma_skips;
 }
 
 void VulkanRuntime::record_trace_counter_locked(
@@ -2540,7 +2544,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "uma_alias_hits=%llu linear_uma_rt=%llu tight_bar=%llu push_desc_skips=%llu srdt_tbl_hits=%llu ww_reuse=%llu srdt_batch_hits=%llu "
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
-                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu desc_parse_net=%.2fms exec_gfx=%.2fms mmu_tlb_hits=%llu mmu_tlb_misses=%llu mmu_lpae_walks=%llu\n",
+                     "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu desc_parse_net=%.2fms exec_gfx=%.2fms mmu_tlb_hits=%llu mmu_tlb_misses=%llu mmu_lpae_walks=%llu tex_comp_flush_skips=%llu vb_comp_flush_skips=%llu tex_slice_uma_skips=%llu\n",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2697,7 +2701,10 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      prof_totals_.exec_gfx_total_ms,
                      static_cast<unsigned long long>(prof_totals_.ext_tlb_hits),
                      static_cast<unsigned long long>(prof_totals_.ext_tlb_misses),
-                     static_cast<unsigned long long>(prof_totals_.ext_lpae_walks));
+                     static_cast<unsigned long long>(prof_totals_.ext_lpae_walks),
+                     static_cast<unsigned long long>(prof_totals_.tex_comp_flush_skips),
+                     static_cast<unsigned long long>(prof_totals_.vb_comp_flush_skips),
+                     static_cast<unsigned long long>(prof_totals_.tex_slice_uma_skips));
         if (env_.gpu_pass_timing && prof_totals_.gpu_batches > 0u) {
             const double gfx_ms = prof_totals_.gpu_pass_ms[static_cast<size_t>(GpuPassKind::kGfxPass)];
             const uint64_t gfx_n = prof_totals_.gpu_pass_count[static_cast<size_t>(GpuPassKind::kGfxPass)];

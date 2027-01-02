@@ -1698,6 +1698,86 @@ int main() {
         std::printf("[PASS] v224 P8.3 ST_CVT OpSpecConstant (SpecId 10/11/12, %zu words, spirv-val clean)\n",
                     spv.size());
     }
+    /* v225 P8.4: SPIR-V IR Diet (constant folding + align4 provenance + per-BB OpAccessChain/ALU CSE + pure DCE). */
+    {
+        auto count_op = [](const std::vector<uint32_t> &s, uint16_t target_op) -> uint32_t {
+            uint32_t n = 0u;
+            for (size_t i = 5u; i < s.size();) {
+                const uint32_t wc = s[i] >> 16u;
+                if (wc == 0u || i + wc > s.size()) break;
+                if ((s[i] & 0xFFFFu) == target_op) ++n;
+                i += wc;
+            }
+            return n;
+        };
+        v2s::SpvModule mod;
+        mod.require_capability(v2s::spv::Capability::Shader);
+        mod.emit_memory_model(v2s::spv::AddressingModel::Logical, v2s::spv::MemoryModel::GLSL450);
+        const v2s::SpvTypeId t_void = mod.type_void();
+        const v2s::SpvTypeId t_u32 = mod.type_int(32u, false);
+        const v2s::SpvTypeId t_f32 = mod.type_float(32u);
+        const v2s::SpvTypeId t_arr = mod.type_runtime_array(t_u32);
+        mod.decorate_u32(t_arr.as_id(), v2s::spv::Decoration::ArrayStride, 4u);
+        const v2s::SpvTypeId st_members[1] = {t_arr};
+        const v2s::SpvTypeId t_struct = mod.type_struct(st_members);
+        mod.decorate(t_struct.as_id(), v2s::spv::Decoration::Block);
+        mod.member_decorate_u32(t_struct, 0u, v2s::spv::Decoration::Offset, 0u);
+        const v2s::SpvTypeId t_ptr_sb = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_struct);
+        const v2s::SpvTypeId t_ptr_u32 = mod.type_pointer(v2s::spv::StorageClass::StorageBuffer, t_u32);
+        const v2s::SpvId buf = mod.emit_global_variable(t_ptr_sb, v2s::spv::StorageClass::StorageBuffer);
+        mod.decorate_u32(buf, v2s::spv::Decoration::DescriptorSet, 0u);
+        mod.decorate_u32(buf, v2s::spv::Decoration::Binding, 0u);
+        const v2s::SpvTypeId t_fn = mod.type_function(t_void);
+        const v2s::SpvId fn = mod.emit_function(t_void, v2s::spv::FunctionControlMask::None, t_fn.as_id());
+        const v2s::SpvId iface[1] = {buf}; mod.emit_entry_point(v2s::spv::ExecutionModel::GLCompute, fn, "main", iface);
+        mod.emit_execution_mode(fn, v2s::spv::ExecutionMode::LocalSize, std::array<uint32_t, 3>{1u, 1u, 1u});
+        mod.emit_label_id(mod.alloc_label_id());
+
+        // 1. Constant folding of OpBitFieldUExtract + OpBitwiseAnd + OpBitwiseOr -> preserves is_known_align4_u32.
+        const v2s::SpvId c_sh = mod.emit_bit_field_u_extract(t_u32, mod.const_u32(117835012u), mod.const_u32(24u), mod.const_u32(8u));
+        const v2s::SpvId c_sh_masked = mod.emit_bitwise_and(t_u32, mod.emit_bitwise_and(t_u32, c_sh, mod.const_u32(255u)), mod.const_u32(31u));
+        uint32_t folded_sh = 0u;
+        CHECK(mod.try_get_const_u32(c_sh_masked, &folded_sh) && folded_sh == 7u);
+        const v2s::SpvId c_off = mod.emit_bit_field_u_extract(t_u32, mod.const_u32(1885360176u), mod.const_u32(8u), mod.const_u32(8u));
+        uint32_t folded_off = 0u;
+        CHECK(mod.try_get_const_u32(c_off, &folded_off) && folded_off == 80u);
+
+        const v2s::SpvId idxs0[2] = {mod.const_u32(0u), mod.const_u32(0u)};
+        const v2s::SpvId p0_a = mod.emit_access_chain(t_ptr_u32, buf, idxs0);
+        const v2s::SpvId p0_b = mod.emit_access_chain(t_ptr_u32, buf, idxs0);
+        // 2. Per-BB OpAccessChain CSE returns identical SSA ID.
+        CHECK(p0_a == p0_b);
+        const v2s::SpvId dyn = mod.emit_load(t_u32, p0_a);
+        const v2s::SpvId shifted = mod.emit_shift_left_logical(t_u32, dyn, c_sh_masked);
+        const v2s::SpvId or0 = mod.emit_bitwise_or(t_u32, shifted, mod.const_u32(0u));
+        CHECK(or0 == shifted);
+        const v2s::SpvId byte_addr = mod.emit_i_add(t_u32, or0, c_off);
+        CHECK(mod.is_known_align4_u32(byte_addr));
+
+        // 3. Dead pure-instruction DCE in finalize() strips unused intermediate ALU + OpAccessChain.
+        const v2s::SpvId dead_add = mod.emit_i_add(t_u32, byte_addr, mod.const_u32(12u));
+        (void)dead_add;
+        const v2s::SpvId idxs1[2] = {mod.const_u32(0u), mod.const_u32(1u)};
+        const v2s::SpvId p1 = mod.emit_access_chain(t_ptr_u32, buf, idxs1);
+        const v2s::SpvId f_val = mod.emit_bitcast(t_f32, byte_addr);
+        const v2s::SpvId u_val = mod.emit_bitcast(t_u32, mod.emit_f_negate(t_f32, f_val));
+        mod.emit_store(p1, u_val);
+        mod.emit_return();
+        mod.emit_function_end();
+
+        std::vector<uint32_t> spv;
+        CHECK(mod.finalize(spv));
+        validate_spv_or_die(spv, "v225_p84_spirv_ir_diet");
+        // OpBitFieldUExtract (203), OpBitwiseAnd (199), OpBitwiseOr (198) must all be 0 (folded away).
+        CHECK(count_op(spv, 203u /* OpBitFieldUExtract */) == 0u);
+        CHECK(count_op(spv, 199u /* OpBitwiseAnd */) == 0u);
+        CHECK(count_op(spv, 198u /* OpBitwiseOr */) == 0u);
+        // OpAccessChain (65): only 2 (p0 and p1), not 3.
+        CHECK(count_op(spv, 65u /* OpAccessChain */) == 2u);
+        // OpIAdd (128): only 1 (byte_addr); dead_add stripped by finalize() DCE.
+        CHECK(count_op(spv, 128u /* OpIAdd */) == 1u);
+        std::printf("[PASS] v225 P8.4 SPIR-V IR Diet (const-fold align4, OpAccessChain CSE, pure DCE, spirv-val clean)\n");
+    }
     std::printf("ALL test_valhall2spirv_m4_mem CHECKS PASSED\n");
     return 0;
 }

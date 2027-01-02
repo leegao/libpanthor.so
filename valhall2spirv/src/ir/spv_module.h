@@ -139,7 +139,7 @@ public:
     }
     SpvLabelId alloc_label_id() noexcept { return SpvLabelId{next_id_++}; }
     void emit_label_id(SpvLabelId id) noexcept {
-        block_bitcast_cse_.clear();
+        clear_block_cse();
         const uint32_t s = begin_insn(SpvSection::Functions);
         push_word(SpvSection::Functions, id.raw());
         end_insn(SpvSection::Functions, s, spv::Op::OpLabel);
@@ -165,6 +165,28 @@ public:
      * SSA-dominance-preserving round-trip/chain cancellation, and per-block CSE.
      */
     SpvId emit_bitcast(SpvTypeId result_type, SpvId operand);
+
+    /**
+     * If `id` was produced by an OpBitcast from a value of type `expected_src_type`,
+     * returns that source SSA ID; otherwise returns invalid SpvId{0}.
+     */
+    SpvId try_unwrap_bitcast_src(SpvId id, SpvTypeId expected_src_type) const noexcept;
+
+    /** Per-basic-block OpAccessChain CSE. */
+    SpvId emit_access_chain(SpvTypeId result_type, SpvId base, std::span<const SpvId> indexes = {});
+
+    /** Per-basic-block OpCompositeExtract CSE. */
+    SpvId emit_composite_extract(SpvTypeId result_type, SpvId composite, std::span<const uint32_t> indexes = {});
+
+    /** Constant folding, algebraic simplification, and per-BB CSE for hot 32-bit integer ALU ops. */
+    SpvId emit_bit_field_u_extract(SpvTypeId result_type, SpvId base, SpvId offset, SpvId count);
+    SpvId emit_shift_right_logical(SpvTypeId result_type, SpvId base, SpvId shift);
+    SpvId emit_shift_left_logical(SpvTypeId result_type, SpvId base, SpvId shift);
+    SpvId emit_bitwise_and(SpvTypeId result_type, SpvId operand_1, SpvId operand_2);
+    SpvId emit_bitwise_or(SpvTypeId result_type, SpvId operand_1, SpvId operand_2);
+    SpvId emit_bitwise_xor(SpvTypeId result_type, SpvId operand_1, SpvId operand_2);
+    SpvId emit_i_add(SpvTypeId result_type, SpvId operand_1, SpvId operand_2);
+    SpvId emit_i_sub(SpvTypeId result_type, SpvId operand_1, SpvId operand_2);
 
     /** Registers a capability and its transitive grammar closure (capabilities + extension). */
     void require_capability(spv::Capability cap);
@@ -278,8 +300,57 @@ private:
     std::vector<uint8_t> is_type_id_;
     std::vector<uint32_t> id_type_;
     std::vector<uint8_t> align4_u32_id_;
+    struct AccessChainKey {
+        uint32_t result_type = 0u;
+        uint32_t base = 0u;
+        uint32_t count = 0u;
+        uint32_t idx[4] = {0u, 0u, 0u, 0u};
+        bool operator==(const AccessChainKey &o) const noexcept {
+            if (result_type != o.result_type || base != o.base || count != o.count) return false;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (idx[i] != o.idx[i]) return false;
+            }
+            return true;
+        }
+    };
+    struct AccessChainKeyHash {
+        size_t operator()(const AccessChainKey &k) const noexcept {
+            uint64_t h = (static_cast<uint64_t>(k.result_type) << 32u) ^ k.base ^ (static_cast<uint64_t>(k.count) << 48u);
+            for (uint32_t i = 0u; i < k.count; ++i) {
+                h ^= static_cast<uint64_t>(k.idx[i]) + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+    struct AluCseKey {
+        uint32_t op = 0u;
+        uint32_t result_type = 0u;
+        uint32_t a = 0u;
+        uint32_t b = 0u;
+        uint32_t c = 0u;
+        bool operator==(const AluCseKey &o) const noexcept {
+            return op == o.op && result_type == o.result_type && a == o.a && b == o.b && c == o.c;
+        }
+    };
+    struct AluCseKeyHash {
+        size_t operator()(const AluCseKey &k) const noexcept {
+            uint64_t h = (static_cast<uint64_t>(k.op) << 32u) ^ k.result_type;
+            h ^= static_cast<uint64_t>(k.a) + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+            h ^= static_cast<uint64_t>(k.b) + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+            h ^= static_cast<uint64_t>(k.c) + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+            return static_cast<size_t>(h);
+        }
+    };
+    void clear_block_cse() noexcept {
+        block_bitcast_cse_.clear();
+        block_ac_cse_.clear();
+        block_alu_cse_.clear();
+    }
+
     std::unordered_map<uint32_t, BitcastDef> bitcast_def_;
     std::unordered_map<uint64_t, SpvId> block_bitcast_cse_;
+    std::unordered_map<AccessChainKey, SpvId, AccessChainKeyHash> block_ac_cse_;
+    std::unordered_map<AluCseKey, SpvId, AluCseKeyHash> block_alu_cse_;
     SpvTypeId cached_t_u32_{0u};
     SpvTypeId cached_t_i32_{0u};
     SpvTypeId cached_t_f32_{0u};

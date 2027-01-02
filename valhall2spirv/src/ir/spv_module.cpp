@@ -663,7 +663,7 @@ void SpvModule::debug_valhall_pc(uint32_t valhall_insn_index) {
 
 void SpvModule::on_insn_emitted(SpvSection sec, uint32_t start, spv::Op op) noexcept {
     if (op == spv::Op::OpFunction || op == spv::Op::OpFunctionEnd) {
-        block_bitcast_cse_.clear();
+        clear_block_cse();
         return;
     }
     if (sec != SpvSection::Functions && sec != SpvSection::TypesConstsGlobals) return;
@@ -756,6 +756,196 @@ SpvId SpvModule::emit_bitcast(SpvTypeId result_type, SpvId operand) {
     return res;
 }
 
+SpvId SpvModule::try_unwrap_bitcast_src(SpvId id, SpvTypeId expected_src_type) const noexcept {
+    if (!id.valid() || !expected_src_type.valid()) return SpvId{0u};
+    auto it = bitcast_def_.find(id.raw());
+    if (it != bitcast_def_.end() && it->second.src_id.valid() && it->second.src_type == expected_src_type) {
+        return it->second.src_id;
+    }
+    return SpvId{0u};
+}
+
+SpvId SpvModule::emit_access_chain(SpvTypeId result_type, SpvId base, std::span<const SpvId> indexes) {
+    if (result_type.valid() && base.valid() && indexes.size() <= 4u) {
+        AccessChainKey key{};
+        key.result_type = result_type.raw();
+        key.base = base.raw();
+        key.count = static_cast<uint32_t>(indexes.size());
+        for (uint32_t i = 0u; i < key.count; ++i) key.idx[i] = indexes[i].raw();
+        if (auto it = block_ac_cse_.find(key); it != block_ac_cse_.end()) {
+            return it->second;
+        }
+        const SpvId res = SpvBuilderMixin<SpvModule>::emit_access_chain(result_type, base, indexes);
+        block_ac_cse_[key] = res;
+        return res;
+    }
+    return SpvBuilderMixin<SpvModule>::emit_access_chain(result_type, base, indexes);
+}
+
+SpvId SpvModule::emit_composite_extract(SpvTypeId result_type, SpvId composite, std::span<const uint32_t> indexes) {
+    if (result_type.valid() && composite.valid() && indexes.size() == 1u) {
+        const AluCseKey key{static_cast<uint32_t>(spv::Op::OpCompositeExtract),
+                            result_type.raw(), composite.raw(), indexes[0], 0u};
+        if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) {
+            return it->second;
+        }
+        const SpvId res = SpvBuilderMixin<SpvModule>::emit_composite_extract(result_type, composite, indexes);
+        block_alu_cse_[key] = res;
+        return res;
+    }
+    return SpvBuilderMixin<SpvModule>::emit_composite_extract(result_type, composite, indexes);
+}
+
+SpvId SpvModule::emit_bit_field_u_extract(SpvTypeId result_type, SpvId base, SpvId offset, SpvId count) {
+    if (cached_t_u32_.valid() && result_type == cached_t_u32_) {
+        uint32_t vb = 0u, vo = 0u, vc = 0u;
+        if (try_get_const_u32(base, &vb) && try_get_const_u32(offset, &vo) && try_get_const_u32(count, &vc)) {
+            uint32_t out = 0u;
+            if (vc == 0u || vo >= 32u) {
+                out = 0u;
+            } else if (vc >= 32u || vo + vc >= 32u) {
+                out = vb >> vo;
+            } else {
+                out = (vb >> vo) & ((1u << vc) - 1u);
+            }
+            return const_u32(out);
+        }
+    }
+    const AluCseKey key{static_cast<uint32_t>(spv::Op::OpBitFieldUExtract),
+                        result_type.raw(), base.raw(), offset.raw(), count.raw()};
+    if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) return it->second;
+    const SpvId res = SpvBuilderMixin<SpvModule>::emit_bit_field_u_extract(result_type, base, offset, count);
+    block_alu_cse_[key] = res;
+    return res;
+}
+
+SpvId SpvModule::emit_shift_right_logical(SpvTypeId result_type, SpvId base, SpvId shift) {
+    if (cached_t_u32_.valid() && result_type == cached_t_u32_) {
+        uint32_t vb = 0u, vs = 0u;
+        const bool hb = try_get_const_u32(base, &vb);
+        const bool hs = try_get_const_u32(shift, &vs);
+        if (hb && hs && vs < 32u) return const_u32(vb >> vs);
+        if (hs && vs == 0u) return base;
+        if (hb && vb == 0u) return const_u32(0u);
+    }
+    const AluCseKey key{static_cast<uint32_t>(spv::Op::OpShiftRightLogical),
+                        result_type.raw(), base.raw(), shift.raw(), 0u};
+    if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) return it->second;
+    const SpvId res = SpvBuilderMixin<SpvModule>::emit_shift_right_logical(result_type, base, shift);
+    block_alu_cse_[key] = res;
+    return res;
+}
+
+SpvId SpvModule::emit_shift_left_logical(SpvTypeId result_type, SpvId base, SpvId shift) {
+    if (cached_t_u32_.valid() && result_type == cached_t_u32_) {
+        uint32_t vb = 0u, vs = 0u;
+        const bool hb = try_get_const_u32(base, &vb);
+        const bool hs = try_get_const_u32(shift, &vs);
+        if (hb && hs && vs < 32u) return const_u32(vb << vs);
+        if (hs && vs == 0u) return base;
+        if (hb && vb == 0u) return const_u32(0u);
+    }
+    const AluCseKey key{static_cast<uint32_t>(spv::Op::OpShiftLeftLogical),
+                        result_type.raw(), base.raw(), shift.raw(), 0u};
+    if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) return it->second;
+    const SpvId res = SpvBuilderMixin<SpvModule>::emit_shift_left_logical(result_type, base, shift);
+    block_alu_cse_[key] = res;
+    return res;
+}
+
+SpvId SpvModule::emit_bitwise_and(SpvTypeId result_type, SpvId operand_1, SpvId operand_2) {
+    if (cached_t_u32_.valid() && result_type == cached_t_u32_) {
+        uint32_t v1 = 0u, v2 = 0u;
+        const bool h1 = try_get_const_u32(operand_1, &v1);
+        const bool h2 = try_get_const_u32(operand_2, &v2);
+        if (h1 && h2) return const_u32(v1 & v2);
+        if ((h1 && v1 == 0u) || (h2 && v2 == 0u)) return const_u32(0u);
+        if (h1 && v1 == 0xFFFFFFFFu) return operand_2;
+        if (h2 && v2 == 0xFFFFFFFFu) return operand_1;
+        if (operand_1 == operand_2) return operand_1;
+    }
+    const uint32_t lo = std::min(operand_1.raw(), operand_2.raw());
+    const uint32_t hi = std::max(operand_1.raw(), operand_2.raw());
+    const AluCseKey key{static_cast<uint32_t>(spv::Op::OpBitwiseAnd), result_type.raw(), lo, hi, 0u};
+    if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) return it->second;
+    const SpvId res = SpvBuilderMixin<SpvModule>::emit_bitwise_and(result_type, operand_1, operand_2);
+    block_alu_cse_[key] = res;
+    return res;
+}
+
+SpvId SpvModule::emit_bitwise_or(SpvTypeId result_type, SpvId operand_1, SpvId operand_2) {
+    if (cached_t_u32_.valid() && result_type == cached_t_u32_) {
+        uint32_t v1 = 0u, v2 = 0u;
+        const bool h1 = try_get_const_u32(operand_1, &v1);
+        const bool h2 = try_get_const_u32(operand_2, &v2);
+        if (h1 && h2) return const_u32(v1 | v2);
+        if (h1 && v1 == 0u) return operand_2;
+        if (h2 && v2 == 0u) return operand_1;
+        if (operand_1 == operand_2) return operand_1;
+    }
+    const uint32_t lo = std::min(operand_1.raw(), operand_2.raw());
+    const uint32_t hi = std::max(operand_1.raw(), operand_2.raw());
+    const AluCseKey key{static_cast<uint32_t>(spv::Op::OpBitwiseOr), result_type.raw(), lo, hi, 0u};
+    if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) return it->second;
+    const SpvId res = SpvBuilderMixin<SpvModule>::emit_bitwise_or(result_type, operand_1, operand_2);
+    block_alu_cse_[key] = res;
+    return res;
+}
+
+SpvId SpvModule::emit_bitwise_xor(SpvTypeId result_type, SpvId operand_1, SpvId operand_2) {
+    if (cached_t_u32_.valid() && result_type == cached_t_u32_) {
+        uint32_t v1 = 0u, v2 = 0u;
+        const bool h1 = try_get_const_u32(operand_1, &v1);
+        const bool h2 = try_get_const_u32(operand_2, &v2);
+        if (h1 && h2) return const_u32(v1 ^ v2);
+        if (h1 && v1 == 0u) return operand_2;
+        if (h2 && v2 == 0u) return operand_1;
+        if (operand_1 == operand_2) return const_u32(0u);
+    }
+    const uint32_t lo = std::min(operand_1.raw(), operand_2.raw());
+    const uint32_t hi = std::max(operand_1.raw(), operand_2.raw());
+    const AluCseKey key{static_cast<uint32_t>(spv::Op::OpBitwiseXor), result_type.raw(), lo, hi, 0u};
+    if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) return it->second;
+    const SpvId res = SpvBuilderMixin<SpvModule>::emit_bitwise_xor(result_type, operand_1, operand_2);
+    block_alu_cse_[key] = res;
+    return res;
+}
+
+SpvId SpvModule::emit_i_add(SpvTypeId result_type, SpvId operand_1, SpvId operand_2) {
+    if (cached_t_u32_.valid() && result_type == cached_t_u32_) {
+        uint32_t v1 = 0u, v2 = 0u;
+        const bool h1 = try_get_const_u32(operand_1, &v1);
+        const bool h2 = try_get_const_u32(operand_2, &v2);
+        if (h1 && h2) return const_u32(v1 + v2);
+        if (h1 && v1 == 0u) return operand_2;
+        if (h2 && v2 == 0u) return operand_1;
+    }
+    const uint32_t lo = std::min(operand_1.raw(), operand_2.raw());
+    const uint32_t hi = std::max(operand_1.raw(), operand_2.raw());
+    const AluCseKey key{static_cast<uint32_t>(spv::Op::OpIAdd), result_type.raw(), lo, hi, 0u};
+    if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) return it->second;
+    const SpvId res = SpvBuilderMixin<SpvModule>::emit_i_add(result_type, operand_1, operand_2);
+    block_alu_cse_[key] = res;
+    return res;
+}
+
+SpvId SpvModule::emit_i_sub(SpvTypeId result_type, SpvId operand_1, SpvId operand_2) {
+    if (cached_t_u32_.valid() && result_type == cached_t_u32_) {
+        uint32_t v1 = 0u, v2 = 0u;
+        const bool h1 = try_get_const_u32(operand_1, &v1);
+        const bool h2 = try_get_const_u32(operand_2, &v2);
+        if (h1 && h2) return const_u32(v1 - v2);
+        if (h2 && v2 == 0u) return operand_1;
+        if (operand_1 == operand_2) return const_u32(0u);
+    }
+    const AluCseKey key{static_cast<uint32_t>(spv::Op::OpISub),
+                        result_type.raw(), operand_1.raw(), operand_2.raw(), 0u};
+    if (auto it = block_alu_cse_.find(key); it != block_alu_cse_.end()) return it->second;
+    const SpvId res = SpvBuilderMixin<SpvModule>::emit_i_sub(result_type, operand_1, operand_2);
+    block_alu_cse_[key] = res;
+    return res;
+}
+
 bool SpvModule::finalize(std::vector<uint32_t> &out) const {
     out.clear();
     if (arena_.oom()) return false;
@@ -844,13 +1034,43 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
         count_section_ids(SpvSection::DebugNames);
         count_section_ids(SpvSection::Annotations);
 
-        std::vector<uint32_t> bitcast_offsets;
+        auto is_pure_dce_op = [](uint32_t op, uint32_t wc, uint32_t *out_id_end) -> bool {
+            switch (static_cast<spv::Op>(op)) {
+                case spv::Op::OpBitcast:
+                    if (wc == 4u) { *out_id_end = 4u; return true; }
+                    return false;
+                case spv::Op::OpAccessChain:
+                    if (wc >= 4u) { *out_id_end = wc; return true; }
+                    return false;
+                case spv::Op::OpCompositeExtract:
+                    // Word 3 is composite ID; words 4..wc-1 are literal indices.
+                    if (wc >= 5u) { *out_id_end = 4u; return true; }
+                    return false;
+                case spv::Op::OpBitwiseAnd:
+                case spv::Op::OpBitwiseOr:
+                case spv::Op::OpBitwiseXor:
+                case spv::Op::OpShiftLeftLogical:
+                case spv::Op::OpShiftRightLogical:
+                case spv::Op::OpIAdd:
+                case spv::Op::OpISub:
+                    if (wc == 5u) { *out_id_end = 5u; return true; }
+                    return false;
+                case spv::Op::OpBitFieldUExtract:
+                    if (wc == 6u) { *out_id_end = 6u; return true; }
+                    return false;
+                default:
+                    return false;
+            }
+        };
+
+        std::vector<uint32_t> pure_offsets;
         for (uint32_t i = 0u; i < fn_len;) {
             const uint32_t wc = fd[i] >> 16u;
             const uint32_t op = fd[i] & 0xFFFFu;
             if (wc == 0u || i + wc > fn_len) break;
-            if (op == static_cast<uint32_t>(spv::Op::OpBitcast) && wc == 4u) {
-                bitcast_offsets.push_back(i);
+            uint32_t id_end = 0u;
+            if (is_pure_dce_op(op, wc, &id_end)) {
+                pure_offsets.push_back(i);
             }
             for (uint32_t k = 1u; k < wc; ++k) {
                 const uint32_t w = fd[i + k];
@@ -859,19 +1079,25 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
             i += wc;
         }
 
-        // Fixed-point dead OpBitcast marking (reverse pass handles chains in 1-2 sweeps).
+        // Fixed-point dead pure-instruction marking (reverse pass handles chains cleanly).
         std::vector<uint8_t> dead_id(next_id_, 0u);
         bool changed = true;
-        for (int pass = 0; pass < 4 && changed; ++pass) {
+        for (int pass = 0; pass < 8 && changed; ++pass) {
             changed = false;
-            for (auto rit = bitcast_offsets.rbegin(); rit != bitcast_offsets.rend(); ++rit) {
+            for (auto rit = pure_offsets.rbegin(); rit != pure_offsets.rend(); ++rit) {
                 const uint32_t off = *rit;
+                const uint32_t wc = fd[off] >> 16u;
+                const uint32_t op = fd[off] & 0xFFFFu;
+                uint32_t id_end = 0u;
+                if (!is_pure_dce_op(op, wc, &id_end)) continue;
                 const uint32_t res_id = fd[off + 2u];
-                const uint32_t op_id = fd[off + 3u];
                 if (res_id < next_id_ && dead_id[res_id] == 0u && occ[res_id] == 1u) {
                     dead_id[res_id] = 1u;
                     occ[res_id] = 0u;
-                    if (op_id < next_id_ && occ[op_id] > 0u) --occ[op_id];
+                    for (uint32_t k = 3u; k < id_end; ++k) {
+                        const uint32_t op_id = fd[off + k];
+                        if (op_id < next_id_ && occ[op_id] > 0u) --occ[op_id];
+                    }
                     changed = true;
                 }
             }
@@ -881,7 +1107,8 @@ bool SpvModule::finalize(std::vector<uint32_t> &out) const {
             const uint32_t wc = fd[i] >> 16u;
             const uint32_t op = fd[i] & 0xFFFFu;
             if (wc == 0u || i + wc > fn_len) break;
-            if (op == static_cast<uint32_t>(spv::Op::OpBitcast) && wc == 4u) {
+            uint32_t id_end = 0u;
+            if (is_pure_dce_op(op, wc, &id_end)) {
                 const uint32_t res_id = fd[i + 2u];
                 if (res_id < next_id_ && dead_id[res_id] != 0u) {
                     i += wc;

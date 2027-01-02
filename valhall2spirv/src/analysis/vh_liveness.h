@@ -4,6 +4,7 @@
 #include "lower/vh_combinators.h"
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace v2s {
@@ -117,6 +118,7 @@ private:
     SpvId var_id_[64];
     SpvId preload_val_[64];
     SpvId local_val_[64];
+    std::unordered_map<uint32_t, SpvId> local_fau_;
     uint64_t dirty_mask_ = 0ULL;
     uint32_t cur_bb_ = 0u;
 

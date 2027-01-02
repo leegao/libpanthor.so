@@ -416,6 +416,7 @@ void VhHybridRegFile::set_builtin_preload(uint8_t reg, SpvId val_u32) {
 void VhHybridRegFile::begin_block(uint32_t bb_idx) noexcept {
     cur_bb_ = bb_idx;
     dirty_mask_ = 0ULL;
+    local_fau_.clear();
     for (uint32_t r = 0u; r < 64u; ++r) {
         local_val_[r] = SpvId{0u};
     }
@@ -473,7 +474,12 @@ void VhHybridRegFile::write_gpr32(uint8_t reg, SpvId val_u32) {
 SpvId VhHybridRegFile::read_fau32(uint8_t fau_page, uint8_t index) {
     const uint32_t flat = fau_base_word_ +
                           ((static_cast<uint32_t>(fau_page) * 64u + static_cast<uint32_t>(index)) & fau_word_mask_);
-    return load_in_buf_word(flat);
+    if (auto it = local_fau_.find(flat); it != local_fau_.end()) {
+        return it->second;
+    }
+    const SpvId v = load_in_buf_word(flat);
+    local_fau_[flat] = v;
+    return v;
 }
 
 SpvId VhHybridRegFile::read_special64(uint8_t fau_page, uint8_t spec_idx) {

@@ -4709,8 +4709,16 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             auto read_tex_slice = [&](uint64_t va, vulkend_block_format_t bf, const vulkend_afbc_desc_t *afbc,
                                       uint32_t sw, uint32_t sh, uint32_t rstride,
                                       std::vector<uint8_t> *out_bytes) -> bool {
-                if (has_pending_uma_writes_locked() && !ensure_uma_writes_visible_to_cpu_locked(stats)) {
-                    return fail_early("exec_gfx_L3470");
+                const uint32_t eff_rs =
+                    (bf == VULKEND_BLOCK_AFBC || bf == VULKEND_BLOCK_AFBC_TILED) ? 0u : rstride;
+                const size_t slice_sync_bytes =
+                    surface_guest_byte_size(bf, afbc, sw, sh, tfmt.bytes_per_block, eff_rs);
+                if (has_pending_uma_writes_overlapping_locked(pass->as_nr, va, slice_sync_bytes)) {
+                    if (!ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, va, slice_sync_bytes, stats)) {
+                        return fail_early("exec_gfx_L3470");
+                    }
+                } else if (has_pending_uma_writes_locked()) {
+                    prof_totals_.tex_slice_uma_skips++;
                 }
                 const uint32_t gw = (sw + tex_bw - 1u) / tex_bw;
                 const uint32_t gh = (sh + tex_bh - 1u) / tex_bh;
@@ -4971,16 +4979,18 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 const size_t slice_raw_bytes = surface_guest_byte_size(
                     eff_bf, &td.afbc_desc, td.width, td.height, tfmt.bytes_per_block, eff_stride);
                 const size_t budget_bytes = resident_surface_budget_bytes();
-                if (batch_.has_pending_compute_writes &&
-                    !flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true,
-                                        nullptr, FlushReason::kSyncWait)) {
-                    cleanup();
-                    return fail_early("exec_gfx_L3601");
-                }
-                if (has_pending_uma_writes_overlapping_locked(pass->as_nr, td.guest_va, slice_raw_bytes) &&
-                    !ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, td.guest_va, slice_raw_bytes, stats)) {
-                    cleanup();
-                    return fail_early("exec_gfx_L3606");
+                /* v225 P8.2-B: Replace coarse batch_.has_pending_compute_writes sync flush with
+                 * exact VA-range overlap against batch_.ssbos + UMA write ranges + writable BDA
+                 * pages (conservative full-AS overlap len=0 for multi-mip/array/3D textures). */
+                const size_t tex_overlap_bytes = is_simple_2d_tex ? slice_raw_bytes : 0u;
+                if (has_pending_uma_writes_overlapping_locked(pass->as_nr, td.guest_va, tex_overlap_bytes)) {
+                    if (!ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, td.guest_va,
+                                                                       tex_overlap_bytes, stats)) {
+                        cleanup();
+                        return fail_early("exec_gfx_L3606");
+                    }
+                } else if (batch_.has_pending_compute_writes) {
+                    prof_totals_.tex_comp_flush_skips++;
                 }
                 if (is_simple_2d_tex) {
                     if (slice_raw_bytes > 0u && slice_raw_bytes <= budget_bytes) {
@@ -6811,8 +6821,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         if (vb.host_data) {
             std::memcpy(vb_allocs[i].cpu_ptr, vb.host_data, vb.size_bytes);
         } else {
-            if (batch_.has_pending_compute_writes) {
-                (void)flush_batch_locked(stats, /*flush_surfaces=*/false, /*wait_gpu=*/true);
+            /* v225 P8.2-B: Range-scoped compute/UMA sync for vertex buffer uploads. */
+            if (has_pending_uma_writes_overlapping_locked(pass->as_nr, vb.guest_va, vb.size_bytes)) {
+                if (!ensure_uma_writes_visible_to_cpu_range_locked(pass->as_nr, vb.guest_va,
+                                                                   vb.size_bytes, stats)) {
+                    cleanup();
+                    return fail_early("exec_gfx_L5174");
+                }
+            } else if (batch_.has_pending_compute_writes) {
+                prof_totals_.vb_comp_flush_skips++;
             }
             vulkend_mem_status_t st = vulkend_mem_read(mem_, pass->as_nr, vb.guest_va,
                                                        vb_allocs[i].cpu_ptr, vb.size_bytes,

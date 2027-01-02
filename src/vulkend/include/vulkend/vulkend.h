@@ -442,6 +442,10 @@ typedef struct vulkend_prof_breakdown {
     uint64_t ext_tlb_hits;
     uint64_t ext_tlb_misses;
     uint64_t ext_lpae_walks;
+    uint64_t flush_sync_wait;
+    uint64_t tex_comp_flush_skips;
+    uint64_t vb_comp_flush_skips;
+    uint64_t tex_slice_uma_skips;
 } vulkend_prof_breakdown_t;
 void vulkend_get_prof_breakdown(const struct vulkend_device *dev, vulkend_prof_breakdown_t *out);
 

@@ -1348,6 +1348,195 @@ static void test_v224_ws0_telemetry_attribution() {
                 br.exec_gfx_total_ms, sum_excl, br.desc_parse_net_ms);
 }
 
+
+/* v225 P8.2-B: Verify range-scoped compute/UMA sync in tex_upload + VB upload:
+ *  - Non-overlapping async compute SSBO write followed by textured graphics pass
+ *    skips synchronous flush_batch_locked(wait_gpu=true) and increments
+ *    tex_comp_flush_skips + vb_comp_flush_skips (flush_sync_wait == 0).
+ *  - Overlapping async compute SSBO write into the sampled texture's guest VA
+ *    triggers a synchronous flush before CPU readback so the texture upload sees
+ *    the exact compute-written green pixels (0xFF00FF00).
+ */
+static void test_v225_p82b_range_scoped_compute_tex_sync() {
+    static const uint32_t kComputeFillGreenSpv[] = {
+        0x07230203u, 0x00010500u, 0x00070000u, 0x00000014u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
+        0x00000000u, 0x00000001u, 0x0007000fu, 0x00000005u, 0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u,
+        0x00000003u, 0x00060010u, 0x00000001u, 0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00040047u,
+        0x00000002u, 0x0000000bu, 0x0000001cu, 0x00040047u, 0x00000004u, 0x00000006u, 0x00000004u, 0x00030047u,
+        0x00000005u, 0x00000002u, 0x00050048u, 0x00000005u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u,
+        0x00000003u, 0x00000022u, 0x00000001u, 0x00040047u, 0x00000003u, 0x00000021u, 0x00000000u, 0x00020013u,
+        0x00000006u, 0x00030021u, 0x00000007u, 0x00000006u, 0x00040015u, 0x00000008u, 0x00000020u, 0x00000000u,
+        0x00040017u, 0x00000009u, 0x00000008u, 0x00000003u, 0x00040020u, 0x0000000au, 0x00000001u, 0x00000009u,
+        0x00040020u, 0x0000000bu, 0x00000001u, 0x00000008u, 0x0004003bu, 0x0000000au, 0x00000002u, 0x00000001u,
+        0x0003001du, 0x00000004u, 0x00000008u, 0x0003001eu, 0x00000005u, 0x00000004u, 0x00040020u, 0x0000000cu,
+        0x0000000cu, 0x00000005u, 0x00040020u, 0x0000000du, 0x0000000cu, 0x00000008u, 0x0004003bu, 0x0000000cu,
+        0x00000003u, 0x0000000cu, 0x0004002bu, 0x00000008u, 0x0000000eu, 0x00000000u, 0x0004002bu, 0x00000008u,
+        0x0000000fu, 0xff00ff00u, 0x00050036u, 0x00000006u, 0x00000001u, 0x00000000u, 0x00000007u, 0x000200f8u,
+        0x00000010u, 0x00050041u, 0x0000000bu, 0x00000011u, 0x00000002u, 0x0000000eu, 0x0004003du, 0x00000008u,
+        0x00000012u, 0x00000011u, 0x00060041u, 0x0000000du, 0x00000013u, 0x00000003u, 0x0000000eu, 0x00000012u,
+        0x0003003eu, 0x00000013u, 0x0000000fu, 0x000100fdu, 0x00010038u,
+    };
+
+    MockMmu mmu;
+    const uint32_t W = 4u, H = 4u;
+    const uint64_t kVbVa = 0x10000000ULL;
+    const uint64_t kColVa = 0x10010000ULL;
+    const uint64_t kRtVa = 0x10020000ULL;
+    const uint64_t kTexNonOvlpVa = 0x20000000ULL;
+    const uint64_t kTexOvlpVa = 0x21000000ULL;
+    const uint64_t kCompNonOvlpVa = 0x30000000ULL;
+    const uint64_t kSpdVa = 0x40000000ULL;
+    const uint64_t kCodeVa = 0x40010000ULL;
+    const uint64_t kSrtVa = 0x40020000ULL;
+
+    mmu.map(kVbVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kColVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kRtVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kTexNonOvlpVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kTexOvlpVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kCompNonOvlpVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kSpdVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+    mmu.map(kCodeVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE | VULKEND_ACCESS_EXEC);
+    mmu.map(kSrtVa, 4096u, VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+
+    const float quad[12] = {-1.f, -1.f, 1.f, -1.f, 1.f, 1.f, -1.f, -1.f, 1.f, 1.f, -1.f, 1.f};
+    const float white[4] = {1.f, 1.f, 1.f, 1.f};
+    mmu.write(kVbVa, quad, sizeof(quad));
+    mmu.write(kColVa, white, sizeof(white));
+    std::vector<uint8_t> init_aa(W * H * 4u, 0xAA); mmu.write(kTexNonOvlpVa, init_aa.data(), init_aa.size());
+    std::vector<uint8_t> init_11(W * H * 4u, 0x11); mmu.write(kTexOvlpVa, init_11.data(), init_11.size());
+    std::vector<uint8_t> init_00(W * H * 4u, 0x00); mmu.write(kCompNonOvlpVa, init_00.data(), init_00.size());
+
+    vulkend_config_t cfg{};
+    cfg.gpu_arch = 10u;
+    cfg.mode = VULKEND_MODE_VULKAN_ONLY;
+    cfg.enable_async_batching = true;
+    cfg.mem_ops.lookup_page = mock_lookup;
+    cfg.mem_ctx = &mmu;
+
+    vulkend_device *dev = vulkend_device_create(&cfg);
+    CHECK(dev != nullptr);
+    vulkend_mem *vmem = vulkend_device_mem(dev);
+
+    const uint64_t kVsHash = 0x225A0001ULL;
+    const uint64_t kFsHash = 0x225A0002ULL;
+    const uint64_t prog[1] = {0x7800000000000000ULL}; /* Valhall NOP with flow=END (bit 59) */
+    const uint64_t kCsHash = vulkend_hash_code(prog, sizeof(prog));
+    CHECK(vulkend_register_spirv_override(dev, kVsHash, kVertInstSpv,
+                                          sizeof(kVertInstSpv) / sizeof(uint32_t)) == 0);
+    CHECK(vulkend_register_spirv_override(dev, kFsHash, kFragPassSpv,
+                                          sizeof(kFragPassSpv) / sizeof(uint32_t)) == 0);
+    CHECK(vulkend_register_spirv_override(dev, kCsHash, kComputeFillGreenSpv,
+                                          sizeof(kComputeFillGreenSpv) / sizeof(uint32_t)) == 0);
+
+    auto dispatch_compute_write = [&](uint64_t dst_ssbo_va) {
+        CHECK(vulkend_mem_write(vmem, 0u, kCodeVa, prog, sizeof(prog)).ok);
+        uint32_t spd[16] = {};
+        spd[0] = 8u | (1u << 4);
+        spd[2] = static_cast<uint32_t>(kCodeVa & 0xFFFFFFFFu);
+        spd[3] = static_cast<uint32_t>(kCodeVa >> 32);
+        CHECK(vulkend_mem_write(vmem, 0u, kSpdVa, spd, sizeof(spd)).ok);
+
+        const uint64_t tbl_va = kSrtVa + 256u;
+        uint32_t bufs[8] = {};
+        bufs[0] = 9u | (1u << 4);
+        bufs[1] = W * H * 4u;
+        bufs[2] = static_cast<uint32_t>(dst_ssbo_va & 0xFFFFFFFFu);
+        bufs[3] = static_cast<uint32_t>(dst_ssbo_va >> 32);
+        CHECK(vulkend_mem_write(vmem, 0u, tbl_va, bufs, sizeof(bufs)).ok);
+
+        uint32_t srdt[4] = {};
+        srdt[0] = static_cast<uint32_t>(tbl_va & 0xFFFFFFFFu);
+        srdt[1] = (static_cast<uint32_t>(tbl_va >> 32) & 0xFFFFFFu) | (1u << 24);
+        srdt[2] = sizeof(bufs);
+        CHECK(vulkend_mem_write(vmem, 0u, kSrtVa, srdt, sizeof(srdt)).ok);
+
+        const uint64_t fau_va = kSrtVa + 512u;
+        uint32_t fau[64] = {};
+        CHECK(vulkend_mem_write(vmem, 0u, fau_va, fau, sizeof(fau)).ok);
+
+        uint32_t regs[96] = {};
+        regs[32] = W * H; regs[33] = 1u; regs[34] = 1u;
+        regs[40] = static_cast<uint32_t>(kSpdVa & 0xFFFFFFFFu);
+        regs[41] = static_cast<uint32_t>(kSpdVa >> 32);
+        regs[44] = static_cast<uint32_t>(fau_va & 0xFFFFFFFFu);
+        regs[45] = static_cast<uint32_t>(fau_va >> 32);
+        regs[46] = static_cast<uint32_t>(kSrtVa & 0xFFFFFFFFu);
+        regs[47] = static_cast<uint32_t>(kSrtVa >> 32);
+        regs[48] = 64u;
+        regs[49] = 1u;
+        CHECK(vulkend_exec_cs_compute(dev, 0u, 0x04u, regs, 96u) == 0);
+    };
+
+    vulkend_vertex_attr_t attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    attrs[1] = {1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    vulkend_vertex_binding_t vbs[2]{};
+    vbs[0] = {0, kVbVa, static_cast<uint32_t>(sizeof(quad)), 8, VK_VERTEX_INPUT_RATE_VERTEX, 0, false, nullptr};
+    vbs[1] = {1, kColVa, 16, 16, VK_VERTEX_INPUT_RATE_INSTANCE, 1, false, nullptr};
+
+    vulkend_texture_desc_t tex{};
+    tex.slot = 0u;
+    tex.guest_va = kTexNonOvlpVa;
+    tex.width = W;
+    tex.height = H;
+    tex.depth = 1u;
+    tex.mip_levels = 1u;
+    tex.array_layers = 1u;
+    tex.mali_format = 187u;
+    tex.block_format = VULKEND_BLOCK_LINEAR;
+    tex.row_stride = W * 4u;
+    tex.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+
+    vulkend_graphics_pass_t pass{};
+    pass.as_nr = 0; pass.width = W; pass.height = H; pass.sample_count = 1u; pass.sample_mask = 1u;
+    pass.vs_code_hash = kVsHash; pass.fs_code_hash = kFsHash;
+    pass.vertex_count = 6; pass.instance_count = 1;
+    pass.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    pass.cull_mode = VK_CULL_MODE_NONE; pass.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    pass.vertex_bindings = vbs; pass.vertex_binding_count = 2;
+    pass.vertex_attrs = attrs; pass.vertex_attr_count = 2;
+    pass.rt_count = 1;
+    pass.rts[0].mali_format = 187u; pass.rts[0].block_format = VULKEND_BLOCK_LINEAR;
+    pass.rts[0].guest_va = kRtVa; pass.rts[0].row_stride = W * 4u;
+    pass.rts[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR; pass.rts[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    pass.rts[0].clear_color[3] = 1.0f; pass.rts[0].write_mask = 0xFu;
+    pass.textures = &tex;
+    pass.texture_count = 1;
+
+    // 1. Non-overlapping compute write -> graphics tex_upload + VB upload must NOT sync-flush.
+    dispatch_compute_write(kCompNonOvlpVa);
+    CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+    vulkend_prof_breakdown_t br1{};
+    vulkend_get_prof_breakdown(dev, &br1);
+    CHECK(br1.flush_sync_wait == 0ULL);
+    CHECK(br1.tex_comp_flush_skips >= 1ULL);
+    CHECK(br1.tex_slice_uma_skips >= 1ULL);
+
+    // 2. Overlapping compute write directly into kTexOvlpVa -> MUST sync-flush before tex_upload
+    //    and make compute-written 0xFF00FF00 pixels visible in guest memory.
+    dispatch_compute_write(kTexOvlpVa);
+    tex.guest_va = kTexOvlpVa;
+    CHECK(vulkend_exec_graphics(dev, &pass) == 0);
+    vulkend_prof_breakdown_t br2{};
+    vulkend_get_prof_breakdown(dev, &br2);
+    CHECK(br2.flush_sync_wait >= 1ULL);
+
+    uint32_t ovlp_px[16] = {};
+    CHECK(vulkend_mem_read(vmem, 0u, kTexOvlpVa, ovlp_px, sizeof(ovlp_px), VULKEND_ACCESS_READ).ok);
+    for (uint32_t i = 0; i < 16u; ++i) {
+        CHECK(ovlp_px[i] == 0xFF00FF00u);
+    }
+
+    CHECK(vulkend_flush_pending(dev) == 0);
+    vulkend_device_destroy(dev);
+    std::printf("  [PASS] test_v225_p82b_range_scoped_compute_tex_sync (non_ovlp sync_waits=%llu tex_skips=%llu vb_skips=%llu; ovlp sync_waits=%llu)\n",
+                (unsigned long long)br1.flush_sync_wait,
+                (unsigned long long)br1.tex_comp_flush_skips,
+                (unsigned long long)br1.vb_comp_flush_skips,
+                (unsigned long long)br2.flush_sync_wait);
+}
+
 int main() {
     test_ws4_batched_coalesced_msaa();
     test_ws4_1x_to_msaa_gpu_replication();
@@ -1359,6 +1548,7 @@ int main() {
     test_v222_lazy_msaa_d2h_sync_flush();
     test_v223_batched_coalesced_msaa_ds();
     test_v224_ws0_telemetry_attribution();
+    test_v225_p82b_range_scoped_compute_tex_sync();
     std::printf("test_vulkend_v213: ALL CHECKS PASSED\n");
     return 0;
 }
