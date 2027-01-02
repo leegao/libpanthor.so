@@ -480,7 +480,7 @@ FlatSlabPoolStats FlatSlabPool::get_stats() const {
 
 namespace {
 std::atomic<int> g_vulkend_mmu_mode_override{-1};
-enum panthor_mmu_mode g_vulkend_mmu_mode_env = PANTHOR_MMU_MODE_STRICT;
+enum panthor_mmu_mode g_vulkend_mmu_mode_env = PANTHOR_MMU_MODE_RELAXED;
 pthread_once_t g_vulkend_mmu_mode_once = PTHREAD_ONCE_INIT;
 
 int vulkend_parse_mmu_mode_str(const char *val, enum panthor_mmu_mode *out) {
@@ -499,8 +499,8 @@ int vulkend_parse_mmu_mode_str(const char *val, enum panthor_mmu_mode *out) {
 void vulkend_init_mmu_mode_once() {
     const char *e1 = std::getenv("PANTHOR_MMU_MODE");
     const char *e2 = std::getenv("VULKEND_MMU_MODE");
-    enum panthor_mmu_mode m1 = PANTHOR_MMU_MODE_STRICT;
-    enum panthor_mmu_mode m2 = PANTHOR_MMU_MODE_STRICT;
+    enum panthor_mmu_mode m1 = PANTHOR_MMU_MODE_RELAXED;
+    enum panthor_mmu_mode m2 = PANTHOR_MMU_MODE_RELAXED;
     int r1 = vulkend_parse_mmu_mode_str(e1, &m1);
     int r2 = vulkend_parse_mmu_mode_str(e2, &m2);
     if (r1 < 0) {
@@ -515,7 +515,7 @@ void vulkend_init_mmu_mode_once() {
         std::fprintf(stderr, "[panthor_mmu] FATAL: conflicting PANTHOR_MMU_MODE='%s' vs VULKEND_MMU_MODE='%s'\n", e1, e2);
         std::abort();
     }
-    g_vulkend_mmu_mode_env = (r1 > 0) ? m1 : ((r2 > 0) ? m2 : PANTHOR_MMU_MODE_STRICT);
+    g_vulkend_mmu_mode_env = (r1 > 0) ? m1 : ((r2 > 0) ? m2 : PANTHOR_MMU_MODE_RELAXED);
 }
 } // namespace
 

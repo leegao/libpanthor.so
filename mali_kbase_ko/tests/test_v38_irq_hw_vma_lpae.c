@@ -224,11 +224,89 @@ static void test_vma_pte_zap_and_lpae_page_table_walk(void)
 	fprintf(stderr, "  [PASS] real VMA PTE zap (SIGSEGV on shrunk tail) + 4-level AArch64 LPAE walk (RW/RO/shrink/free)\n");
 }
 
+static void test_relaxed_mmu_parity_with_strict_lpae(void)
+{
+	/* Sprint 5 S5.1: Verify mali_kbase_ko flat-interval relaxed MMU parity
+	 * (RW alloc, shrink/regrow, RO -EACCES, munmap -EFAULT) with lpae_walks == 0. */
+	setenv("PANTHOR_MMU_MODE", "relaxed", 1);
+	void *kbdev = kbase_ko_kbdev_create();
+	V38_CHECK(kbdev != NULL);
+	void *lctx = kbase_ko_lifted_open(kbdev, NULL, NULL, NULL, NULL, NULL);
+	V38_CHECK(lctx != NULL);
+	V38_CHECK(kbase_ko_lifted_ensure_kctx(lctx) == 0);
+
+	union kbase_ioctl_mem_alloc alloc_rw;
+	memset(&alloc_rw, 0, sizeof(alloc_rw));
+	alloc_rw.in.va_pages = 4;
+	alloc_rw.in.commit_pages = 4;
+	alloc_rw.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
+			    BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
+			    BASE_MEM_SAME_VA;
+	V38_CHECK(kbase_ko_lifted_ioctl(lctx, KBASE_IOCTL_MEM_ALLOC, &alloc_rw) == 0);
+	void *cpu_ptr = NULL;
+	V38_CHECK(kbase_ko_lifted_mmap(lctx, NULL, 4 * 4096, PROT_READ | PROT_WRITE,
+				       MAP_SHARED, (off_t)alloc_rw.out.gpu_va, &cpu_ptr) == 0);
+	uint64_t rw_va = (uint64_t)(uintptr_t)cpu_ptr;
+
+	struct kbase_ko_lpae_result res;
+	for (uint64_t p = 0; p < 4; p++) {
+		V38_CHECK(kbase_ko_lpae_translate(lctx, rw_va + p * 4096ULL, true, &res) == 0);
+		V38_CHECK(res.status == KBASE_KO_LPAE_OK && res.writable && res.host_ptr != NULL);
+	}
+
+	/* Shrink to 2 pages -> pages 2..3 must fault with -EFAULT in relaxed flat table. */
+	struct kbase_ioctl_mem_commit commit_req;
+	memset(&commit_req, 0, sizeof(commit_req));
+	commit_req.gpu_addr = rw_va;
+	commit_req.pages = 2;
+	V38_CHECK(kbase_ko_lifted_ioctl(lctx, KBASE_IOCTL_MEM_COMMIT, &commit_req) == 0);
+	V38_CHECK(kbase_ko_lpae_translate(lctx, rw_va + 1 * 4096ULL, true, &res) == 0);
+	V38_CHECK(kbase_ko_lpae_translate(lctx, rw_va + 2 * 4096ULL, false, &res) == -EFAULT);
+	V38_CHECK(res.status == KBASE_KO_LPAE_TRANSLATION_FAULT);
+
+	/* Regrow back to 4 pages -> pages 2..3 restored in relaxed flat table. */
+	commit_req.pages = 4;
+	V38_CHECK(kbase_ko_lifted_ioctl(lctx, KBASE_IOCTL_MEM_COMMIT, &commit_req) == 0);
+	V38_CHECK(kbase_ko_lpae_translate(lctx, rw_va + 3 * 4096ULL, true, &res) == 0);
+	V38_CHECK(kbase_ko_lifted_munmap(lctx, cpu_ptr, 4 * 4096) == 0);
+
+	/* RO buffer -> read OK, write -EACCES, post-munmap -EFAULT. */
+	union kbase_ioctl_mem_alloc alloc_ro;
+	memset(&alloc_ro, 0, sizeof(alloc_ro));
+	alloc_ro.in.va_pages = 2;
+	alloc_ro.in.commit_pages = 2;
+	alloc_ro.in.flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
+			    BASE_MEM_PROT_GPU_RD | BASE_MEM_SAME_VA;
+	V38_CHECK(kbase_ko_lifted_ioctl(lctx, KBASE_IOCTL_MEM_ALLOC, &alloc_ro) == 0);
+	void *ro_cpu = NULL;
+	V38_CHECK(kbase_ko_lifted_mmap(lctx, NULL, 2 * 4096, PROT_READ, MAP_SHARED,
+				       (off_t)alloc_ro.out.gpu_va, &ro_cpu) == 0);
+	uint64_t ro_va = (uint64_t)(uintptr_t)ro_cpu;
+	V38_CHECK(kbase_ko_lpae_translate(lctx, ro_va, false, &res) == 0);
+	V38_CHECK(kbase_ko_lpae_translate(lctx, ro_va, true, &res) == -EACCES);
+	V38_CHECK(res.status == KBASE_KO_LPAE_PERMISSION_FAULT);
+	V38_CHECK(kbase_ko_lifted_munmap(lctx, ro_cpu, 2 * 4096) == 0);
+	V38_CHECK(kbase_ko_lpae_translate(lctx, ro_va, false, &res) == -EFAULT);
+
+	struct kbase_ko_mmu_stats st;
+	kbase_ko_lifted_get_mmu_stats(lctx, &st);
+	V38_CHECK(st.lpae_walks == 0ULL);
+	V38_CHECK(st.flat_mmu_hits >= 8ULL);
+	V38_CHECK(st.flat_mmu_misses >= 2ULL);
+
+	kbase_ko_lifted_close(lctx);
+	kbase_ko_kbdev_destroy(kbdev);
+	fprintf(stderr, "  [PASS] relaxed flat-VMA parity with strict LPAE (lpae_walks=0, flat_hits=%llu, flat_misses=%llu)\n",
+		(unsigned long long)st.flat_mmu_hits, (unsigned long long)st.flat_mmu_misses);
+}
+
 int main(void)
 {
 	fprintf(stderr, "=== Checkpoint v38: Real IRQ/HW Faults + VMA PTE Zap + LPAE Walk ===\n");
+	setenv("PANTHOR_MMU_MODE", "strict", 1);
 	test_lifted_irq_registration_and_fault_dispatch();
 	test_vma_pte_zap_and_lpae_page_table_walk();
+	test_relaxed_mmu_parity_with_strict_lpae();
 	fprintf(stderr, "=== ALL v38 TESTS PASSED ===\n");
 	return 0;
 }

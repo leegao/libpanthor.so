@@ -8819,6 +8819,70 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
 
     std::vector<ArenaAllocation> kick_ssbos;
     if (!use_gpu_desc_walk) {
+    /* v236 S4C.3a: Wire FlatDescBindingCache in relaxed mode for repeated compute SRDTs.
+     * Keyed by (as_nr, shader_addr, valid buffer (va, size) hash) and validated against
+     * flat_desc_resolver_.as_gen_[as_nr] inside lookup_desc_binding_copy(). */
+    bool flat_bind_cache_eligible = false;
+    bool flat_bind_cache_hit = false;
+    vulkend::runtime::FlatDescBindKey flat_bind_key{};
+    vulkend::runtime::FlatDescBindEntry flat_bind_build{};
+    bool flat_bind_all_flat = true;
+    if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED && env_.uma_zerocopy &&
+        !do_lockstep && !env_.allow_nterp_fallback && batch_.ssbos.empty()) {
+        uint64_t h = 0xCBF29CE484222325ULL ^ (static_cast<uint64_t>(job.as_nr) * 0x9E3779B97F4A7C15ULL);
+        uint64_t first_va = 0ULL;
+        size_t n_valid = 0u;
+        for (const auto &tbl : job.srt_tables) {
+            for (const auto &buf : tbl.buffers) {
+                if (n_valid >= kMaxSrtSsboBindings) break;
+                if (buf.address == 0 || (buf.address >> 48) != 0ULL || buf.size_bytes == 0) continue;
+                if (first_va == 0ULL) first_va = buf.address;
+                h ^= buf.address; h *= 0x100000001B3ULL;
+                h ^= static_cast<uint64_t>(buf.size_bytes); h *= 0x100000001B3ULL;
+                ++n_valid;
+            }
+        }
+        if (n_valid > 0u) {
+            flat_bind_cache_eligible = true;
+            flat_bind_key.pipeline_layout_hash = job.spd.binary_va ^ (static_cast<uint64_t>(n_valid) << 48);
+            flat_bind_key.srdt_bo_id = first_va;
+            flat_bind_key.srdt_bo_gen = static_cast<uint64_t>(job.as_nr);
+            flat_bind_key.surface_gen_hash = h;
+            vulkend::runtime::FlatDescBindEntry cached{};
+            if (flat_desc_resolver_.lookup_desc_binding_copy(job.as_nr, flat_bind_key, &cached) &&
+                cached.buffer_infos.size() == n_valid) {
+                flat_bind_cache_hit = true;
+                size_t bi = 0u;
+                for (const auto &tbl : job.srt_tables) {
+                    for (const auto &buf : tbl.buffers) {
+                        if (kick_ssbos.size() >= kMaxSrtSsboBindings || bi >= cached.buffer_infos.size()) break;
+                        if (buf.address == 0 || (buf.address >> 48) != 0ULL || buf.size_bytes == 0) continue;
+                        ArenaAllocation found{};
+                        found.buffer = cached.buffer_infos[bi].buffer;
+                        found.offset = cached.buffer_infos[bi].offset;
+                        found.size = cached.buffer_infos[bi].range;
+                        found.bda = cached.bdas[bi];
+                        found.cpu_ptr = cached.host_ptrs[bi];
+                        vulkend_mem_bda_register(mem_, job.as_nr, buf.address,
+                                                 static_cast<size_t>(buf.size_bytes),
+                                                 found.bda,
+                                                 VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+                        record_uma_write_range_locked(job.as_nr, buf.address, static_cast<size_t>(buf.size_bytes));
+                        prof_totals_.relaxed_flat_desc_hits++;
+                        if (stats) stats->ext_mem_host_imports++;
+                        kick_ssbos.push_back(found);
+                        ++bi;
+                    }
+                }
+            } else {
+                flat_bind_build.key = flat_bind_key;
+                flat_bind_build.buffer_infos.reserve(n_valid);
+                flat_bind_build.bdas.reserve(n_valid);
+                flat_bind_build.host_ptrs.reserve(n_valid);
+            }
+        }
+    }
+    if (!flat_bind_cache_hit) {
     for (const auto &tbl : job.srt_tables) {
         for (const auto &buf : tbl.buffers) {
             if (kick_ssbos.size() >= kMaxSrtSsboBindings) break;
@@ -8857,7 +8921,16 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                     prof_totals_.relaxed_flat_desc_hits++;
                     aliased = true;
                     if (stats) stats->ext_mem_host_imports++;
+                    if (flat_bind_cache_eligible) {
+                        flat_bind_build.buffer_infos.push_back(fbind.desc_info);
+                        flat_bind_build.bdas.push_back(fbind.vk_bda);
+                        flat_bind_build.host_ptrs.push_back(fbind.host_ptr);
+                    }
+                } else {
+                    flat_bind_all_flat = false;
                 }
+            } else if (flat_bind_cache_eligible) {
+                flat_bind_all_flat = false;
             }
             /* Phase 1 (v127): Persistent GPU PT fast-path for UMA SSBOs (zero guest MMU walk). */
             if (!aliased && env_.persistent_gpu_pt && env_.uma_zerocopy &&
@@ -8997,6 +9070,10 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             kick_ssbos.push_back(found);
         }
     }
+    if (flat_bind_cache_eligible && flat_bind_all_flat && !flat_bind_build.buffer_infos.empty()) {
+        flat_desc_resolver_.store_desc_binding(job.as_nr, std::move(flat_bind_build));
+    }
+    } /* !flat_bind_cache_hit */
 
     /* Verify all SRT texture descriptors fall within the verified 2D single-layer BDA subset; otherwise reject cleanly. */
     for (const auto &tbl : job.srt_tables) {

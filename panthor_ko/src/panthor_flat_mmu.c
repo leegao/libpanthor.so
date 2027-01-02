@@ -65,7 +65,7 @@ enum panthor_mmu_mode panthor_get_mmu_mode(void)
 	}
 	int resolved = (m_panthor >= 0) ? m_panthor :
 		       (m_vulkend >= 0) ? m_vulkend :
-					  (int)PANTHOR_MMU_MODE_STRICT;
+					  (int)PANTHOR_MMU_MODE_RELAXED;
 	atomic_store_explicit(&g_mmu_mode_state, resolved, memory_order_release);
 	return (enum panthor_mmu_mode)resolved;
 }

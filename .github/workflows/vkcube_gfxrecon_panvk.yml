@@ -28,6 +28,15 @@ on:
           - valhall2spirv
           - nterp
           - lockstep
+      mmu_mode:
+        description: 'PANTHOR_MMU_MODE lane (relaxed default, strict LPAE reference oracle, or both)'
+        required: false
+        default: 'relaxed'
+        type: choice
+        options:
+          - relaxed
+          - strict
+          - both
       samples:
         description: 'Comma- or space-separated sample IDs to test (or "default" / "others" / "all"). Available: vkcube, aio_dx11_cube, aio_dx11_textured, aio_dx11_dolphin, aio_dx11_planet, spiritfall_mainmenu, spiritfall_gameplay, slot_or_not_battle, kinny_and_the_cosmic_cauldron, going_under'
         required: false
@@ -61,6 +70,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_SAMPLES: ${{ inputs.samples }}
+          INPUT_MMU_MODE: ${{ inputs.mmu_mode || 'relaxed' }}
         run: |
           python3 - <<'PY'
           import json
@@ -228,12 +238,16 @@ jobs:
               print("ERROR: no samples selected.", file=sys.stderr)
               sys.exit(1)
 
+          mmu_mode_in = (os.environ.get("INPUT_MMU_MODE") or "relaxed").strip().lower()
+          mmu_modes = ["relaxed", "strict"] if mmu_mode_in == "both" else ([mmu_mode_in] if mmu_mode_in in ("relaxed", "strict") else ["relaxed"])
           sample_include = []
-          for s in selected:
-              entry = dict(CATALOG[s])
-              entry["panvk_allow_failure"] = bool(ALLOW_FAILURE_OVERRIDES.get((s, "panvk"), False))
-              entry["ddk_allow_failure"] = bool(ALLOW_FAILURE_OVERRIDES.get((s, "ddk_r54p3"), False))
-              sample_include.append(entry)
+          for mm in mmu_modes:
+              for s in selected:
+                  entry = dict(CATALOG[s])
+                  entry["mmu_mode"] = mm
+                  entry["panvk_allow_failure"] = bool(ALLOW_FAILURE_OVERRIDES.get((s, "panvk"), False))
+                  entry["ddk_allow_failure"] = bool(ALLOW_FAILURE_OVERRIDES.get((s, "ddk_r54p3"), False))
+                  sample_include.append(entry)
 
           print(f"Selected samples ({len(selected)}): {', '.join(selected)}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
@@ -242,7 +256,7 @@ jobs:
           PY
 
   gfxrecon-replay:
-    name: ${{ matrix.sample_label }} — LVP, PanVK & DDK r54p3 (${{ inputs.exec_mode || 'valhall2spirv' }})
+    name: ${{ matrix.sample_label }} — LVP, PanVK & DDK r54p3 (${{ inputs.exec_mode || 'valhall2spirv' }}, ${{ matrix.mmu_mode }})
     needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -536,7 +550,8 @@ jobs:
             source "$OVR_FILE"
             rm -f "$OVR_FILE"
           fi
-          echo "EXEC_MODE=$EXEC_MODE PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP PANTHOR_STRICT_EMU=${PANTHOR_STRICT_EMU:-0}"
+          export PANTHOR_MMU_MODE="${PANTHOR_MMU_MODE:-${{ matrix.mmu_mode }}}"
+          echo "EXEC_MODE=$EXEC_MODE PANTHOR_MMU_MODE=$PANTHOR_MMU_MODE PANTHOR_EXEC_BACKEND=$PANTHOR_EXEC_BACKEND PANTHOR_VULKEND_LOCKSTEP=$PANTHOR_VULKEND_LOCKSTEP PANTHOR_STRICT_EMU=${PANTHOR_STRICT_EMU:-0}"
 
           # Install and register VK_LAYER_BCN_BCnLayer for BOTH panvk and ddk_r54p3:
           # neither Mali driver exposes native textureCompressionBC, and the Vulkan
@@ -755,7 +770,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gfxrecon-${{ matrix.sample }}-lvp-control
+          name: gfxrecon-${{ matrix.sample }}-${{ matrix.mmu_mode }}-lvp-control
           path: |
             control_screenshots/*.png
             gfxrecon_replay_${{ matrix.sample }}_lvp_control.log
@@ -767,7 +782,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gfxrecon-${{ matrix.sample }}-panvk-screenshots
+          name: gfxrecon-${{ matrix.sample }}-${{ matrix.mmu_mode }}-panvk-screenshots
           path: |
             gfxrecon_screenshots_panvk/*.png
             gfxrecon_replay_${{ matrix.sample }}_panvk.log
@@ -781,7 +796,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gfxrecon-${{ matrix.sample }}-ddk_r54p3-screenshots
+          name: gfxrecon-${{ matrix.sample }}-${{ matrix.mmu_mode }}-ddk_r54p3-screenshots
           path: |
             gfxrecon_screenshots_ddk_r54p3/*.png
             gfxrecon_replay_${{ matrix.sample }}_ddk_r54p3.log
@@ -859,6 +874,7 @@ jobs:
         env:
           SAMPLE_ID: ${{ matrix.sample }}
           SAMPLE_LABEL: ${{ matrix.sample_label }}
+          MMU_MODE: ${{ matrix.mmu_mode }}
           EXEC_MODE: ${{ steps.replay.outputs.exec_mode || 'valhall2spirv' }}
           LVP_ELAPSED: ${{ steps.replay.outputs.lvp_elapsed_seconds }}
           LVP_EXIT: ${{ steps.replay.outputs.lvp_exit_code }}
@@ -880,6 +896,7 @@ jobs:
             echo "## GFXReconstruct — $SAMPLE_LABEL (Same-runner LVP / PanVK / DDK r54p3, mode=\`${EXEC_MODE}\`)"
             echo ""
             echo "- **Sample:** \`${SAMPLE_ID}\`"
+            echo "- **MMU Mode:** \`${MMU_MODE}\`"
             echo "- **Runner CPU:** \`${CPU_MODEL}\`"
             echo ""
             echo "| Driver | Exit code | Elapsed |"

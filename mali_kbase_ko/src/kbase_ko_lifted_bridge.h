@@ -149,6 +149,15 @@ struct kbase_ko_lpae_result {
  */
 int kbase_ko_lpae_translate(void *lctx_opaque, uint64_t gpu_va, bool is_write,
 			    struct kbase_ko_lpae_result *out);
+
+/* Sprint 5 S5.1: Per-context MMU translation telemetry (strict LPAE vs relaxed flat VMA). */
+struct kbase_ko_mmu_stats {
+	uint64_t lpae_walks;
+	uint64_t flat_mmu_hits;
+	uint64_t flat_mmu_misses;
+	uint32_t flat_vma_count;
+};
+void kbase_ko_lifted_get_mmu_stats(void *lctx_opaque, struct kbase_ko_mmu_stats *out);
 void *kbase_ko_lifted_find_same_va_host(void *lctx_opaque, uint64_t gpu_va, size_t access_bytes);
 void kbase_ko_default_as_bind_lifted(void *as_handle, void *lifted_ctx, void *kbdev);
 

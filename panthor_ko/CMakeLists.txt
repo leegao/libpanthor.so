@@ -148,10 +148,12 @@ add_test(NAME test_uapi_audit COMMAND test_uapi_audit)
 add_executable(test_lpae_pgtable tests/test_lpae_pgtable.c)
 target_link_libraries(test_lpae_pgtable PRIVATE panthor_lifted)
 add_test(NAME test_lpae_pgtable COMMAND test_lpae_pgtable)
+set_tests_properties(test_lpae_pgtable PROPERTIES ENVIRONMENT "PANTHOR_MMU_MODE=strict")
 
 add_executable(test_lpae_tlb_and_arena tests/test_lpae_tlb_and_arena.c)
 target_link_libraries(test_lpae_tlb_and_arena PRIVATE panthor_lifted)
 add_test(NAME test_lpae_tlb_and_arena COMMAND test_lpae_tlb_and_arena)
+set_tests_properties(test_lpae_tlb_and_arena PROPERTIES ENVIRONMENT "PANTHOR_MMU_MODE=strict")
 
 add_executable(test_flat_mmu_intervals tests/test_flat_mmu_intervals.c)
 target_link_libraries(test_flat_mmu_intervals PRIVATE panthor_lifted)
@@ -164,6 +166,7 @@ add_test(NAME test_panthor_hw_boot COMMAND test_panthor_hw_boot)
 add_executable(test_drm_gpuvm_lpae tests/test_drm_gpuvm_lpae.c)
 target_link_libraries(test_drm_gpuvm_lpae PRIVATE panthor_lifted)
 add_test(NAME test_drm_gpuvm_lpae COMMAND test_drm_gpuvm_lpae)
+set_tests_properties(test_drm_gpuvm_lpae PROPERTIES ENVIRONMENT "PANTHOR_MMU_MODE=strict")
 
 add_executable(test_csf_emu_async_lpae tests/test_csf_emu_async_lpae.c)
 target_link_libraries(test_csf_emu_async_lpae PRIVATE panthor_lifted)
@@ -196,8 +199,10 @@ target_compile_definitions(test_panthor_group_submit PRIVATE
 )
 target_link_libraries(test_panthor_group_submit PRIVATE panthor_emu_core)
 add_test(NAME test_panthor_group_submit COMMAND test_panthor_group_submit)
+add_test(NAME test_panthor_group_submit_strict COMMAND test_panthor_group_submit)
 add_test(NAME test_panthor_group_submit_relaxed COMMAND test_panthor_group_submit)
-set_tests_properties(test_panthor_group_submit_relaxed PROPERTIES ENVIRONMENT "PANTHOR_MMU_MODE=relaxed")
+set_tests_properties(test_panthor_group_submit_strict PROPERTIES ENVIRONMENT "PANTHOR_MMU_MODE=strict;PANTHOR_EMU_FW_DIR=${CMAKE_SOURCE_DIR}/firmware")
+set_tests_properties(test_panthor_group_submit_relaxed PROPERTIES ENVIRONMENT "PANTHOR_MMU_MODE=relaxed;PANTHOR_EMU_FW_DIR=${CMAKE_SOURCE_DIR}/firmware")
 
 add_executable(test_v162_drain_csf_cpu tests/test_v162_drain_csf_cpu.c)
 target_include_directories(test_v162_drain_csf_cpu PRIVATE
@@ -241,6 +246,10 @@ add_test(NAME test_v25_panthor_lifted COMMAND test_v25_panthor_lifted)
 set_tests_properties(
     test_csf_emu_async_lpae
     test_panthor_mmu_fw_boot
+    PROPERTIES
+        ENVIRONMENT "PANTHOR_MMU_MODE=strict;PANTHOR_EMU_FW_DIR=${CMAKE_SOURCE_DIR}/firmware"
+)
+set_tests_properties(
     test_panthor_group_submit
     test_v162_drain_csf_cpu
     test_semantic_audit_regressions

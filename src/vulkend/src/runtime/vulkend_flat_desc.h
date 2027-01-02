@@ -243,6 +243,9 @@ public:
     /** S3.4: Looks up a cached flat descriptor binding set for `as_nr`. */
     const FlatDescBindEntry *lookup_desc_binding(uint32_t as_nr, const FlatDescBindKey &key) const;
 
+    /** v236 S4C.3a: Thread-safe by-value lookup copy of a cached flat descriptor binding set. */
+    bool lookup_desc_binding_copy(uint32_t as_nr, const FlatDescBindKey &key, FlatDescBindEntry *out) const;
+
     /** S3.4: Stores/replaces a flat descriptor binding set for `as_nr` (LRU-bounded to 256). */
     void store_desc_binding(uint32_t as_nr, FlatDescBindEntry entry);
 

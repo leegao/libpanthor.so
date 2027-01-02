@@ -558,6 +558,26 @@ const FlatDescBindEntry *FlatDescriptorResolver::lookup_desc_binding(uint32_t as
     return &it->second;
 }
 
+bool FlatDescriptorResolver::lookup_desc_binding_copy(uint32_t as_nr,
+                                                      const FlatDescBindKey &key,
+                                                      FlatDescBindEntry *out) const {
+    if (!out) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (as_nr >= kMaxAs) {
+        desc_bind_misses_++;
+        return false;
+    }
+    auto it = desc_bind_cache_.find(key);
+    if (it == desc_bind_cache_.end() || it->second.as_gen != as_gen_[as_nr]) {
+        desc_bind_misses_++;
+        return false;
+    }
+    it->second.lru_tick = ++desc_bind_lru_clock_;
+    desc_bind_hits_++;
+    *out = it->second;
+    return true;
+}
+
 void FlatDescriptorResolver::store_desc_binding(uint32_t as_nr, FlatDescBindEntry entry) {
     if (as_nr >= kMaxAs) return;
     std::lock_guard<std::mutex> lk(mu_);

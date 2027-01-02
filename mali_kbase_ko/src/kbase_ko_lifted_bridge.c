@@ -10,6 +10,7 @@ extern void nterp_csf_bridge_notify_va_map(uint32_t as_nr, uint64_t guest_va, vo
 					   size_t size_bytes, uint32_t perm_flags) __attribute__((weak));
 extern void nterp_csf_bridge_notify_va_unmap(uint32_t as_nr, uint64_t guest_va,
 					     size_t size_bytes) __attribute__((weak));
+extern int panthor_get_mmu_mode(void) __attribute__((weak));
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -63,6 +64,18 @@ struct kbase_ko_synced_reg {
 	uint64_t flags;
 };
 
+/* Sprint 5 S5.1: Sorted non-overlapping flat VMA span for relaxed MMU parity. */
+struct kbase_ko_flat_vma {
+	uint64_t va_start;
+	uint64_t va_end;
+	uint64_t phys_base;
+	void *host_base;
+	bool writable;
+	bool executable;
+};
+
+#define KBASE_KO_FLAT_MRU_SIZE 4U
+
 struct kbase_ko_lifted_ctx {
 	struct kbase_device *kbdev;
 	struct address_space mapping;
@@ -86,6 +99,15 @@ struct kbase_ko_lifted_ctx {
 	struct kbase_ko_synced_reg synced_regs[KBASE_KO_LIFTED_MAX_SYNCED];
 	struct vm_area_struct *vmas[KBASE_KO_LIFTED_MAX_VMAS];
 	uint32_t vma_count;
+	/* Sprint 5 S5.1: Per-context relaxed flat interval table + 4-entry MRU. */
+	struct kbase_ko_flat_vma *flat_vmas;
+	uint32_t flat_vma_count;
+	uint32_t flat_vma_cap;
+	struct kbase_ko_flat_vma flat_mru[KBASE_KO_FLAT_MRU_SIZE];
+	uint32_t flat_mru_next;
+	uint64_t stat_lpae_walks;
+	uint64_t stat_flat_mmu_hits;
+	uint64_t stat_flat_mmu_misses;
 };
 
 static uint64_t g_lifted_user_doorbell_count = 0;
@@ -159,6 +181,152 @@ void kbase_ko_lifted_bind_event_fd(void *lctx_opaque, int event_fd)
 }
 
 
+static bool kbase_ko_is_relaxed_mmu(void)
+{
+	if (panthor_get_mmu_mode)
+		return panthor_get_mmu_mode() == 1;
+	const char *e1 = getenv("PANTHOR_MMU_MODE");
+	const char *e2 = getenv("VULKEND_MMU_MODE");
+	const char *val = (e1 && e1[0] != '\0') ? e1 : ((e2 && e2[0] != '\0') ? e2 : NULL);
+	if (!val)
+		return true; /* v236 S5.4: default mode is relaxed */
+	if (strcmp(val, "strict") == 0 || strcmp(val, "0") == 0)
+		return false;
+	return true;
+}
+
+static void lctx_flat_invalidate_mru(struct kbase_ko_lifted_ctx *lctx)
+{
+	memset(lctx->flat_mru, 0, sizeof(lctx->flat_mru));
+	lctx->flat_mru_next = 0;
+}
+
+static void lctx_flat_unmap_range(struct kbase_ko_lifted_ctx *lctx,
+				  uint64_t va_start, uint64_t size_bytes)
+{
+	if (!lctx || size_bytes == 0ULL || lctx->flat_vma_count == 0U)
+		return;
+	uint64_t va_end = va_start + size_bytes;
+	if (va_end < va_start)
+		va_end = UINT64_MAX;
+	uint32_t i = 0;
+	bool changed = false;
+	while (i < lctx->flat_vma_count) {
+		struct kbase_ko_flat_vma *v = &lctx->flat_vmas[i];
+		if (v->va_end <= va_start) {
+			i++;
+			continue;
+		}
+		if (v->va_start >= va_end)
+			break;
+		changed = true;
+		if (va_start <= v->va_start && va_end >= v->va_end) {
+			/* Fully covered: remove entry. */
+			memmove(&lctx->flat_vmas[i], &lctx->flat_vmas[i + 1],
+				(lctx->flat_vma_count - i - 1U) * sizeof(*v));
+			lctx->flat_vma_count--;
+		} else if (va_start <= v->va_start && va_end < v->va_end) {
+			/* Trim left. */
+			uint64_t trim = va_end - v->va_start;
+			v->va_start = va_end;
+			v->phys_base += trim;
+			if (v->host_base)
+				v->host_base = (uint8_t *)v->host_base + trim;
+			i++;
+		} else if (va_start > v->va_start && va_end >= v->va_end) {
+			/* Trim right. */
+			v->va_end = va_start;
+			i++;
+		} else {
+			/* Split middle hole into left + right. */
+			if (lctx->flat_vma_count >= lctx->flat_vma_cap) {
+				uint32_t ncap = lctx->flat_vma_cap ? lctx->flat_vma_cap * 2U : 64U;
+				struct kbase_ko_flat_vma *nv = (struct kbase_ko_flat_vma *)realloc(
+					lctx->flat_vmas, ncap * sizeof(*nv));
+				if (!nv)
+					break;
+				lctx->flat_vmas = nv;
+				lctx->flat_vma_cap = ncap;
+				v = &lctx->flat_vmas[i];
+			}
+			struct kbase_ko_flat_vma right = *v;
+			uint64_t rtrim = va_end - v->va_start;
+			right.va_start = va_end;
+			right.phys_base += rtrim;
+			if (right.host_base)
+				right.host_base = (uint8_t *)right.host_base + rtrim;
+			v->va_end = va_start;
+			memmove(&lctx->flat_vmas[i + 2], &lctx->flat_vmas[i + 1],
+				(lctx->flat_vma_count - i - 1U) * sizeof(*v));
+			lctx->flat_vmas[i + 1] = right;
+			lctx->flat_vma_count++;
+			break;
+		}
+	}
+	if (changed)
+		lctx_flat_invalidate_mru(lctx);
+}
+
+static void lctx_flat_map_span(struct kbase_ko_lifted_ctx *lctx,
+			       uint64_t gpu_va, uint64_t phys, void *host_va,
+			       size_t size_bytes, uint64_t reg_flags)
+{
+	if (!lctx || size_bytes == 0U)
+		return;
+	lctx_flat_unmap_range(lctx, gpu_va, (uint64_t)size_bytes);
+	bool writable = (reg_flags & KBASE_REG_GPU_WR) != 0ULL;
+	bool executable = (reg_flags & KBASE_REG_GPU_NX) == 0ULL;
+	uint64_t va_end = gpu_va + (uint64_t)size_bytes;
+
+	/* Binary search insertion point. */
+	uint32_t lo = 0, hi = lctx->flat_vma_count;
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2U;
+		if (lctx->flat_vmas[mid].va_start < gpu_va)
+			lo = mid + 1U;
+		else
+			hi = mid;
+	}
+
+	/* Try coalescing with left neighbor. */
+	if (lo > 0) {
+		struct kbase_ko_flat_vma *prev = &lctx->flat_vmas[lo - 1U];
+		uint64_t prev_len = prev->va_end - prev->va_start;
+		if (prev->va_end == gpu_va &&
+		    prev->writable == writable &&
+		    prev->executable == executable &&
+		    prev->phys_base + prev_len == phys &&
+		    ((prev->host_base == NULL && host_va == NULL) ||
+		     (prev->host_base != NULL && (uint8_t *)prev->host_base + prev_len == (uint8_t *)host_va))) {
+			prev->va_end = va_end;
+			lctx_flat_invalidate_mru(lctx);
+			return;
+		}
+	}
+
+	if (lctx->flat_vma_count >= lctx->flat_vma_cap) {
+		uint32_t ncap = lctx->flat_vma_cap ? lctx->flat_vma_cap * 2U : 64U;
+		struct kbase_ko_flat_vma *nv = (struct kbase_ko_flat_vma *)realloc(
+			lctx->flat_vmas, ncap * sizeof(*nv));
+		if (!nv)
+			return;
+		lctx->flat_vmas = nv;
+		lctx->flat_vma_cap = ncap;
+	}
+	if (lo < lctx->flat_vma_count) {
+		memmove(&lctx->flat_vmas[lo + 1U], &lctx->flat_vmas[lo],
+			(lctx->flat_vma_count - lo) * sizeof(*lctx->flat_vmas));
+	}
+	lctx->flat_vmas[lo].va_start = gpu_va;
+	lctx->flat_vmas[lo].va_end = va_end;
+	lctx->flat_vmas[lo].phys_base = phys;
+	lctx->flat_vmas[lo].host_base = host_va;
+	lctx->flat_vmas[lo].writable = writable;
+	lctx->flat_vmas[lo].executable = executable;
+	lctx->flat_vma_count++;
+	lctx_flat_invalidate_mru(lctx);
+}
+
 static inline uint32_t kbase_flags_to_vulkend_perm(uint64_t flags)
 {
 	uint32_t perm = 0u;
@@ -174,7 +342,7 @@ static inline uint32_t kbase_flags_to_vulkend_perm(uint64_t flags)
 static void lctx_map_region_runs(struct kbase_ko_lifted_ctx *lctx,
 				 const struct kbase_va_region *reg)
 {
-	if ((!lctx->mmu_map_cb && !nterp_csf_bridge_notify_va_map) || !reg || !reg->gpu_alloc)
+	if (!lctx || !reg || !reg->gpu_alloc)
 		return;
 	if (reg->gpu_alloc->type == KBASE_MEM_TYPE_IMPORTED_UMM &&
 	    reg->gpu_alloc->imported.umm.dma_buf &&
@@ -184,6 +352,8 @@ static void lctx_map_region_runs(struct kbase_ko_lifted_ctx *lctx,
 		uint64_t phys = (reg->gpu_alloc->pages && reg->gpu_alloc->nents > 0)
 				? (uint64_t)as_phys_addr_t(reg->gpu_alloc->pages[0])
 				: gpu_va;
+		lctx_flat_map_span(lctx, gpu_va, phys, db->virt_base,
+				   reg->nr_pages << PAGE_SHIFT, (uint64_t)reg->flags);
 		if (lctx->mmu_map_cb)
 			(void)lctx->mmu_map_cb(lctx->owner_ctx, gpu_va, phys, db->virt_base,
 					       reg->nr_pages, (uint64_t)reg->flags);
@@ -221,6 +391,8 @@ static void lctx_map_region_runs(struct kbase_ko_lifted_ctx *lctx,
 			run_len++;
 		}
 		uint64_t gpu_va = (uint64_t)(reg->start_pfn + run_start) << PAGE_SHIFT;
+		lctx_flat_map_span(lctx, gpu_va, run_phys, run_va,
+				   run_len << PAGE_SHIFT, (uint64_t)reg->flags);
 		if (lctx->mmu_map_cb)
 			(void)lctx->mmu_map_cb(lctx->owner_ctx, gpu_va, run_phys, run_va, run_len,
 					       (uint64_t)reg->flags);
@@ -338,6 +510,8 @@ static void lctx_sync_host_mmu(struct kbase_ko_lifted_ctx *lctx)
 				    sr->flags == (uint64_t)reg->flags)
 					continue;
 				size_t old_nents = sr->nents;
+				lctx_flat_unmap_range(lctx, sr->start_pfn << PAGE_SHIFT,
+						      sr->va_pages << PAGE_SHIFT);
 				if (lctx->mmu_unmap_cb)
 					lctx->mmu_unmap_cb(lctx->owner_ctx,
 							   sr->start_pfn << PAGE_SHIFT, sr->va_pages);
@@ -345,8 +519,7 @@ static void lctx_sync_host_mmu(struct kbase_ko_lifted_ctx *lctx)
 					nterp_csf_bridge_notify_va_unmap(UINT32_MAX,
 									 sr->start_pfn << PAGE_SHIFT,
 									 sr->va_pages << PAGE_SHIFT);
-				if (lctx->mmu_map_cb || nterp_csf_bridge_notify_va_map)
-					lctx_map_region_runs(lctx, reg);
+				lctx_map_region_runs(lctx, reg);
 				if (nents > old_nents)
 					lctx_refault_grown_vmas(lctx, reg, old_nents, nents);
 				sr->va_pages = reg->nr_pages;
@@ -377,6 +550,8 @@ static void lctx_sync_host_mmu(struct kbase_ko_lifted_ctx *lctx)
 	while (i < lctx->synced_count) {
 		if (lctx->synced_regs[i].gen != gen) {
 			uint64_t dead_pfn = lctx->synced_regs[i].start_pfn;
+			lctx_flat_unmap_range(lctx, dead_pfn << PAGE_SHIFT,
+					      lctx->synced_regs[i].va_pages << PAGE_SHIFT);
 			if (lctx->mmu_unmap_cb)
 				lctx->mmu_unmap_cb(lctx->owner_ctx,
 						   dead_pfn << PAGE_SHIFT,
@@ -531,6 +706,8 @@ void kbase_ko_lifted_close(void *lctx_opaque)
 	if (lctx->kbdev && lctx->kbdev->mdev.fops && lctx->kbdev->mdev.fops->release)
 		(void)lctx->kbdev->mdev.fops->release(&lctx->inode, &lctx->filp);
 
+	free(lctx->flat_vmas);
+	lctx->flat_vmas = NULL;
 	free(lctx);
 }
 
@@ -1155,11 +1332,68 @@ int kbase_ko_lpae_translate(void *lctx_opaque, uint64_t gpu_va, bool is_write,
 	res.fault_level = 0;
 
 	struct kbase_ko_lifted_ctx *lctx = (struct kbase_ko_lifted_ctx *)lctx_opaque;
+	if (!lctx) {
+		if (out) *out = res;
+		return -EFAULT;
+	}
+
+	/* Sprint 5 S5.1: In relaxed MMU mode, translate via O(1) MRU / O(log N) flat VMA
+	 * interval table with zero 4-level LPAE page-table walks. */
+	if (kbase_ko_is_relaxed_mmu()) {
+		const struct kbase_ko_flat_vma *hit = NULL;
+		for (uint32_t m = 0; m < KBASE_KO_FLAT_MRU_SIZE; m++) {
+			const struct kbase_ko_flat_vma *mv = &lctx->flat_mru[m];
+			if (mv->va_end > mv->va_start && gpu_va >= mv->va_start && gpu_va < mv->va_end) {
+				hit = mv;
+				break;
+			}
+		}
+		if (!hit && lctx->flat_vma_count > 0U) {
+			uint32_t lo = 0, hi = lctx->flat_vma_count;
+			while (lo < hi) {
+				uint32_t mid = lo + (hi - lo) / 2U;
+				if (lctx->flat_vmas[mid].va_end <= gpu_va)
+					lo = mid + 1U;
+				else
+					hi = mid;
+			}
+			if (lo < lctx->flat_vma_count && gpu_va >= lctx->flat_vmas[lo].va_start) {
+				hit = &lctx->flat_vmas[lo];
+				lctx->flat_mru[lctx->flat_mru_next++ & (KBASE_KO_FLAT_MRU_SIZE - 1U)] = *hit;
+			}
+		}
+		if (!hit) {
+			lctx->stat_flat_mmu_misses++;
+			res.status = KBASE_KO_LPAE_TRANSLATION_FAULT;
+			res.fault_level = 3;
+			if (out) *out = res;
+			return -EFAULT;
+		}
+		lctx->stat_flat_mmu_hits++;
+		uint64_t off = gpu_va - hit->va_start;
+		res.phys_addr = hit->phys_base + off;
+		res.host_ptr = hit->host_base ? ((uint8_t *)hit->host_base + off)
+					      : ukshim_phys_to_virt(res.phys_addr);
+		res.raw_ate = 0ULL;
+		res.fault_level = 3;
+		res.writable = hit->writable;
+		res.executable = hit->executable;
+		if (is_write && !hit->writable) {
+			res.status = KBASE_KO_LPAE_PERMISSION_FAULT;
+			if (out) *out = res;
+			return -EACCES;
+		}
+		res.status = KBASE_KO_LPAE_OK;
+		if (out) *out = res;
+		return 0;
+	}
+
 	struct kbase_context *kctx = lctx_get_kctx(lctx);
 	if (!kctx || !kctx->mmu.pgd) {
 		if (out) *out = res;
 		return -EFAULT;
 	}
+	lctx->stat_lpae_walks++;
 
 	uint64_t table_pa = (uint64_t)kctx->mmu.pgd;
 	uint64_t entry = 0;
@@ -1227,6 +1461,20 @@ int kbase_ko_lpae_translate(void *lctx_opaque, uint64_t gpu_va, bool is_write,
 	res.status = KBASE_KO_LPAE_OK;
 	if (out) *out = res;
 	return 0;
+}
+
+void kbase_ko_lifted_get_mmu_stats(void *lctx_opaque, struct kbase_ko_mmu_stats *out)
+{
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	struct kbase_ko_lifted_ctx *lctx = (struct kbase_ko_lifted_ctx *)lctx_opaque;
+	if (!lctx)
+		return;
+	out->lpae_walks = lctx->stat_lpae_walks;
+	out->flat_mmu_hits = lctx->stat_flat_mmu_hits;
+	out->flat_mmu_misses = lctx->stat_flat_mmu_misses;
+	out->flat_vma_count = lctx->flat_vma_count;
 }
 
 void *kbase_ko_lifted_find_same_va_host(void *lctx_opaque, uint64_t gpu_va, size_t access_bytes)

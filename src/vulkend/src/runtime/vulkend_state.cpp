@@ -5644,15 +5644,36 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 size_t hdr_b = 0, body_off = 0, total_b = 0;
                 if (vulkend_afbc_calc_layout(&ad, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE &&
                     total_b > 0u && (body_off & 3u) == 0u) {
-                    std::vector<uint8_t> raw_afbc(total_b);
-                    if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va, raw_afbc.data(), total_b, VULKEND_ACCESS_READ).ok) {
+                    /* v236 S4C.3a: In relaxed mode, scan AFBC headers in-place via zero-copy
+                     * host span before allocating/copying total_b (avoids 8 MiB wasted copy on
+                     * 1080p delta-compressed surfaces that fall back to CPU decode). */
+                    const uint8_t *afbc_src_ptr = nullptr;
+                    bool afbc_zc_span = false;
+                    std::vector<uint8_t> raw_afbc;
+                    if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+                        void *hptr = nullptr;
+                        size_t avail = 0u;
+                        if (flat_desc_resolver_.resolve_host_span(
+                                pass->as_nr, td.guest_va, total_b, VULKEND_ACCESS_READ, &hptr, &avail) &&
+                            hptr != nullptr && avail >= total_b) {
+                            afbc_src_ptr = static_cast<const uint8_t *>(hptr);
+                            afbc_zc_span = true;
+                        }
+                    }
+                    if (!afbc_src_ptr) {
+                        raw_afbc.resize(total_b);
+                        if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va, raw_afbc.data(), total_b, VULKEND_ACCESS_READ).ok) {
+                            afbc_src_ptr = raw_afbc.data();
+                        }
+                    }
+                    if (afbc_src_ptr) {
                         const uint32_t sb_cols = (td.width + 15u) / 16u;
                         const uint32_t sb_rows = (td.height + 15u) / 16u;
                         const uint32_t num_sb = sb_cols * sb_rows;
                         bool all_gpu_ok = true;
                         for (uint32_t si = 0; si < num_sb; ++si) {
                             uint32_t hw[4] = {};
-                            std::memcpy(hw, raw_afbc.data() + static_cast<size_t>(si) * 16u, 16u);
+                            std::memcpy(hw, afbc_src_ptr + static_cast<size_t>(si) * 16u, 16u);
                             const bool is_solid = (tfmt.bytes_per_block == 4u) &&
                                                   (hw[0] == 0xFFFFFFFFu || (hw[0] == 0u && hw[1] == 0u));
                             const bool is_raw = (hw[1] == 0x41041041u && hw[2] == 0x10410410u && hw[3] == 0x04104104u &&
@@ -5661,7 +5682,8 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                             if (!is_solid && !is_raw) { all_gpu_ok = false; break; }
                         }
                         if (all_gpu_ok && arena_alloc(total_b, 64u, &afbc_src_alloc, stats)) {
-                            std::memcpy(afbc_src_alloc.cpu_ptr, raw_afbc.data(), total_b);
+                            std::memcpy(afbc_src_alloc.cpu_ptr, afbc_src_ptr, total_b);
+                            if (afbc_zc_span) flat_desc_resolver_.note_surf_zc_read();
                             afbc_src_bytes = total_b;
                             afbc_body_off = static_cast<uint32_t>(body_off);
                             use_gpu_afbc_dec = true;

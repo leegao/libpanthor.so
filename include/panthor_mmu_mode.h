@@ -30,7 +30,8 @@ enum panthor_mmu_mode {
  *   VULKEND_MMU_MODE=strict|relaxed (alias; must match if both are set)
  *
  * Fails loudly (stderr + abort) on invalid values or conflicting env vars.
- * Default during Sprint 1-4 bring-up: PANTHOR_MMU_MODE_STRICT.
+ * Default (Checkpoint v236+): PANTHOR_MMU_MODE_RELAXED.
+ * Set PANTHOR_MMU_MODE=strict for the ARMv8 4-level LPAE reference oracle.
  */
 enum panthor_mmu_mode panthor_get_mmu_mode(void);
 
