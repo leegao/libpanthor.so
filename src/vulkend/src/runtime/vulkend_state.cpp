@@ -1,4 +1,5 @@
 #include "vulkend_runtime_internal.h"
+#include "panthor_mmu_mode.h"
 
 extern "C" __attribute__((weak)) int panthor_emu_va_is_prime_exported(uint64_t guest_va);
 #include "vulkend_tile_shaders.h"
@@ -421,9 +422,29 @@ static inline uint64_t fast_hash64(const void *data, size_t n) {
     return fnv1a_bytes_64(data, n);
 }
 
+static thread_local const vulkend::runtime::FlatDescriptorResolver *g_tls_flat_desc_resolver = nullptr;
+
+struct ScopedFlatDescResolver {
+    const vulkend::runtime::FlatDescriptorResolver *prev = nullptr;
+    explicit ScopedFlatDescResolver(const vulkend::runtime::FlatDescriptorResolver *r) {
+        prev = g_tls_flat_desc_resolver;
+        g_tls_flat_desc_resolver = r;
+    }
+    ~ScopedFlatDescResolver() { g_tls_flat_desc_resolver = prev; }
+};
+
 static inline uint64_t fast_hash64_guest(struct vulkend_mem *mem, uint32_t as_nr,
                                          uint64_t guest_va, size_t len, bool *out_ok) {
     void *contig_ptr = nullptr;
+    if (len > 0u && g_tls_flat_desc_resolver != nullptr &&
+        panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+        size_t avail = 0u;
+        if (g_tls_flat_desc_resolver->resolve_host_span(
+                as_nr, guest_va, len, VULKEND_ACCESS_READ, &contig_ptr, &avail) && contig_ptr) {
+            if (out_ok) *out_ok = true;
+            return fnv1a_bytes_64(contig_ptr, len);
+        }
+    }
     if (len > 0u && vulkend_mem_lookup_host_range(mem, as_nr, guest_va, len, &contig_ptr) && contig_ptr) {
         if (out_ok) *out_ok = true;
         return fnv1a_bytes_64(contig_ptr, len);
@@ -510,6 +531,15 @@ static bool read_guest_surface_to_linear(struct vulkend_mem *mem,
         const uint32_t src_stride = linear_stride ? linear_stride : tight_stride;
         if (src_stride == tight_stride && guest_bytes == tight_bytes) {
             out_linear->resize(tight_bytes);
+            if (g_tls_flat_desc_resolver != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+                void *hp = nullptr;
+                size_t avail = 0u;
+                if (g_tls_flat_desc_resolver->resolve_host_span(
+                        as_nr, guest_va, tight_bytes, VULKEND_ACCESS_READ, &hp, &avail) && hp) {
+                    std::memcpy(out_linear->data(), hp, tight_bytes);
+                    return true;
+                }
+            }
             return vulkend_mem_read(mem, as_nr, guest_va, out_linear->data(),
                                     tight_bytes, VULKEND_ACCESS_READ).ok;
         }
@@ -823,6 +853,23 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
 
     if (bf == VULKEND_BLOCK_TILED_U_INTERLEAVED) {
         size_t tiled_bytes = surface_guest_byte_size(bf, afbc, width, height, bpp, linear_stride);
+        if (g_tls_flat_desc_resolver != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+            void *hp = nullptr;
+            size_t avail = 0u;
+            if (g_tls_flat_desc_resolver->resolve_host_span(
+                    as_nr, guest_va, tiled_bytes, VULKEND_ACCESS_WRITE, &hp, &avail) && hp) {
+                vulkend_fault_kind_t fk = vulkend_morton_retile_strided(
+                    linear_src, tight_bytes, static_cast<uint8_t *>(hp), tiled_bytes,
+                    width, height, bpp, tight_stride, linear_stride);
+                if (fk != VULKEND_FAULT_NONE) {
+                    vulkend::gpu::raise_fault(mem, fault_cb, fault_user, fk,
+                                              VULKEND_FAULT_ACCESS_WRITE, as_nr, 0, guest_va, 0, 0,
+                                              "morton retile failed");
+                    return false;
+                }
+                return true;
+            }
+        }
         std::vector<uint8_t> tiled(tiled_bytes, 0);
         vulkend_fault_kind_t fk = vulkend_morton_retile_strided(
             linear_src, tight_bytes, tiled.data(), tiled.size(),
@@ -927,6 +974,16 @@ static bool write_linear_to_guest_surface_impl(struct vulkend_mem *mem,
         }
         const size_t body_bytes_written = actual_bytes - body;
         if (dst_body == body) {
+            if (g_tls_flat_desc_resolver != nullptr && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+                void *hp = nullptr;
+                size_t avail = 0u;
+                if (g_tls_flat_desc_resolver->resolve_host_span(
+                        as_nr, guest_va, actual_bytes, VULKEND_ACCESS_WRITE, &hp, &avail) && hp) {
+                    std::memcpy(hp, encoded.data(), actual_bytes);
+                    afbc_self_written_tracker().record(as_nr, guest_va);
+                    return true;
+                }
+            }
             vulkend_mem_status_t st = vulkend_mem_write(mem, as_nr, guest_va, encoded.data(), actual_bytes);
             if (!st.ok) {
                 log_afbc_write_fail("full", dst_body);
@@ -1330,11 +1387,68 @@ static bool is_identity_swizzle(const VkComponentMapping &sw) {
            eq(sw.b, VK_COMPONENT_SWIZZLE_B) && eq(sw.a, VK_COMPONENT_SWIZZLE_A);
 }
 
+static FlatSurfaceBoKey make_flat_surface_bo_key(const ResidentSurfaceKey &k,
+                                                 uint64_t bo_id,
+                                                 uint64_t bo_offset) {
+    FlatSurfaceBoKey bk{};
+    bk.bo_id = bo_id;
+    bk.bo_offset = bo_offset;
+    bk.width = k.width;
+    bk.height = k.height;
+    bk.depth = k.depth;
+    bk.mip_levels = k.mip_levels;
+    bk.array_layers = k.array_layers;
+    bk.view_type = k.view_type;
+    bk.aspect_mask = k.aspect_mask;
+    bk.vk_format = k.vk_format;
+    bk.block_format = k.block_format;
+    bk.samples = k.samples;
+    return bk;
+}
+
+void VulkanRuntime::index_resident_surface_bo_locked(ResidentSurfaceEntry &e) {
+    if (panthor_get_mmu_mode() != PANTHOR_MMU_MODE_RELAXED) return;
+    uint64_t bo_id = 0ULL, bo_off = 0ULL, wgen = 0ULL;
+    if (flat_desc_resolver_.lookup_bo_identity(e.key.as_nr, e.key.guest_va, &bo_id, &bo_off, &wgen) &&
+        bo_id != 0ULL) {
+        e.flat_bo_id = bo_id;
+        e.flat_bo_offset = bo_off;
+        resident_surface_by_bo_[make_flat_surface_bo_key(e.key, bo_id, bo_off)] = e.key;
+    }
+}
+
+void VulkanRuntime::erase_resident_surface_bo_locked(const ResidentSurfaceEntry &e) {
+    if (e.flat_bo_id == 0ULL) return;
+    const FlatSurfaceBoKey bk = make_flat_surface_bo_key(e.key, e.flat_bo_id, e.flat_bo_offset);
+    auto bit = resident_surface_by_bo_.find(bk);
+    if (bit != resident_surface_by_bo_.end() && bit->second == e.key) {
+        resident_surface_by_bo_.erase(bit);
+    }
+}
+
 ResidentSurfaceEntry *VulkanRuntime::find_resident_surface_locked(const ResidentSurfaceKey &key) {
     auto it = resident_surfaces_.find(key);
-    if (it == resident_surfaces_.end()) return nullptr;
-    it->second.lru_tick = ++cache_lru_clock_;
-    return &it->second;
+    if (it != resident_surfaces_.end()) {
+        it->second.lru_tick = ++cache_lru_clock_;
+        return &it->second;
+    }
+    /* Sprint 3 S3.2: Cross-VA BO-identity alias lookup in Relaxed MMU mode. */
+    if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED && !resident_surface_by_bo_.empty()) {
+        uint64_t bo_id = 0ULL, bo_off = 0ULL, wgen = 0ULL;
+        if (flat_desc_resolver_.lookup_bo_identity(key.as_nr, key.guest_va, &bo_id, &bo_off, &wgen) &&
+            bo_id != 0ULL) {
+            auto bit = resident_surface_by_bo_.find(make_flat_surface_bo_key(key, bo_id, bo_off));
+            if (bit != resident_surface_by_bo_.end()) {
+                auto alias_it = resident_surfaces_.find(bit->second);
+                if (alias_it != resident_surfaces_.end()) {
+                    alias_it->second.lru_tick = ++cache_lru_clock_;
+                    prof_totals_.relaxed_bo_alias_hits++;
+                    return &alias_it->second;
+                }
+            }
+        }
+    }
+    return nullptr;
 }
 
 size_t VulkanRuntime::resident_surface_budget_bytes() const {
@@ -1638,6 +1752,8 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         return acc;
     };
 
+    ScopedFlatDescResolver flat_scope(
+        panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED ? &flat_desc_resolver_ : nullptr);
     const size_t dir_bytes = static_cast<size_t>(clamped) * 16u;
     const SrdtCacheKey key{as_nr, srdt_va, clamped, tex_samp_only, ignore_non_attr_bufs};
     if (srdt_batch_alias_seq_ != batch_seq_ || srdt_batch_alias_uma_epoch_ != uma_write_epoch_) {
@@ -1699,6 +1815,25 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
                 return true;
             }
         }
+    }
+    /* Sprint 3 S3.3: O(1) FlatDescriptorResolver (bo_id, write_gen) validation in Relaxed mode. */
+    uint64_t cur_flat_bo_id = 0ULL, cur_flat_bo_off = 0ULL, cur_flat_wgen = 0ULL;
+    const bool has_flat_dir_id =
+        (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) &&
+        flat_desc_resolver_.lookup_bo_identity(as_nr, srdt_va, &cur_flat_bo_id, &cur_flat_bo_off, &cur_flat_wgen) &&
+        cur_flat_bo_id != 0ULL;
+    if (has_flat_dir_id && existing_it != srdt_cache_.end() &&
+        existing_it->second.flat_dir_bo_id == cur_flat_bo_id &&
+        existing_it->second.flat_dir_write_gen == cur_flat_wgen &&
+        existing_it->second.uma_write_epoch == uma_write_epoch_ &&
+        existing_it->second.dir_bo_no_mmap &&
+        !has_pending_uma_writes_overlapping_locked(as_nr, srdt_va, dir_bytes)) {
+        existing_it->second.lru_tick = ++srdt_cache_lru_;
+        existing_it->second.verified_batch_seq = batch_seq_;
+        prof_totals_.srdt_cache_hits++;
+        prof_totals_.relaxed_srdt_gen_hits++;
+        *out_tables = &existing_it->second.tables;
+        return true;
     }
     uint64_t cur_dir_bo_gen = 0u;
     bool cur_dir_no_mmap = false;
@@ -2053,6 +2188,8 @@ bool VulkanRuntime::decode_srt_tables_cached_locked(
         }
     }
     entry.dir_bo_gen = has_dir_bo_gen ? cur_dir_bo_gen : 0u;
+    entry.flat_dir_bo_id = has_flat_dir_id ? cur_flat_bo_id : 0ULL;
+    entry.flat_dir_write_gen = has_flat_dir_id ? cur_flat_wgen : 0ULL;
     entry.dir_bo_no_mmap = has_dir_bo_gen ? cur_dir_no_mmap : false;
     entry.dir_bo_known_mmapped = (has_dir_bo_gen && !cur_dir_no_mmap);
     entry.uma_write_epoch = uma_write_epoch_;
@@ -2225,6 +2362,7 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
             if (ve.image != VK_NULL_HANDLE && vk_.destroy_image) vk_.destroy_image(device_, ve.image, nullptr);
             if (ve.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, ve.mem, nullptr);
         }
+        erase_resident_surface_bo_locked(ve);
         resident_surface_bytes_ -= ve.byte_size;
         resident_surfaces_.erase(victim);
         reset_persistent_desc_caches_locked();
@@ -2526,6 +2664,7 @@ ResidentSurfaceEntry *VulkanRuntime::acquire_resident_surface_locked(
     entry.dmabuf_stride = dmabuf_stride;
 
     auto [ins_it, _] = resident_surfaces_.emplace(key, entry);
+    index_resident_surface_bo_locked(ins_it->second);
     resident_surface_bytes_ += surf_bytes;
     return &ins_it->second;
 }
@@ -3625,6 +3764,7 @@ void VulkanRuntime::destroy_resident_surfaces_locked() {
     pending_xfer_acquire_keys_.clear();
     if (device_ == VK_NULL_HANDLE) {
         resident_surfaces_.clear();
+        resident_surface_by_bo_.clear();
         resident_surface_bytes_ = 0;
         return;
     }
@@ -3635,6 +3775,7 @@ void VulkanRuntime::destroy_resident_surfaces_locked() {
         if (e.mem != VK_NULL_HANDLE && vk_.free_mem) vk_.free_mem(device_, e.mem, nullptr);
     }
     resident_surfaces_.clear();
+    resident_surface_by_bo_.clear();
     resident_surface_bytes_ = 0;
     reset_persistent_desc_caches_locked();
 }

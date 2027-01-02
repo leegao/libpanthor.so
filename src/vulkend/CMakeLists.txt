@@ -27,6 +27,7 @@ add_library(vulkend STATIC
     src/runtime/vulkend_demand_d2h.cpp
     src/runtime/vulkend_gpu_pt.cpp
     src/runtime/vulkend_flat_slab_pool.cpp
+    src/runtime/vulkend_flat_desc.cpp
     src/runtime/vulkend_host_present.cpp
 )
 
@@ -121,6 +122,7 @@ foreach(t IN ITEMS
     test_vulkend_v204
     test_vulkend_v213
     test_vulkend_relaxed_slab_reclaim
+    test_vulkend_flat_srdt
 )
     add_executable(${t} "tests/${t}.cpp")
     set_target_properties(${t} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

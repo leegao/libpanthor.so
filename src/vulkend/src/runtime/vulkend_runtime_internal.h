@@ -9,6 +9,7 @@
 #include "vulkend_demand_d2h.h"
 #include "vulkend_gpu_pt.h"
 #include "vulkend_flat_slab_pool.h"
+#include "vulkend_flat_desc.h"
 
 #include <array>
 #include <atomic>
@@ -653,6 +654,47 @@ struct ResidentSurfaceEntry {
     std::vector<VkImageView> layer_views;
     uint64_t msaa_write_gen = 0;
     uint64_t msaa_extract_src_gen = 0;
+    /* Sprint 3 S3.2: Relaxed MMU BO-identity aliasing metadata */
+    uint64_t flat_bo_id = 0;
+    uint64_t flat_bo_offset = 0;
+};
+
+/** Sprint 3 S3.2: BO-identity secondary key for cross-VA ResidentSurface aliasing. */
+struct FlatSurfaceBoKey {
+    uint64_t bo_id = 0;
+    uint64_t bo_offset = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t depth = 1;
+    uint32_t mip_levels = 1;
+    uint32_t array_layers = 1;
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+    VkImageAspectFlags aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkFormat vk_format = VK_FORMAT_UNDEFINED;
+    uint32_t block_format = 0;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+
+    bool operator==(const FlatSurfaceBoKey &o) const {
+        return bo_id == o.bo_id && bo_offset == o.bo_offset &&
+               width == o.width && height == o.height &&
+               depth == o.depth && mip_levels == o.mip_levels &&
+               array_layers == o.array_layers && view_type == o.view_type &&
+               aspect_mask == o.aspect_mask && vk_format == o.vk_format &&
+               block_format == o.block_format && samples == o.samples;
+    }
+};
+
+struct FlatSurfaceBoKeyHash {
+    size_t operator()(const FlatSurfaceBoKey &k) const {
+        size_t h = static_cast<size_t>(k.bo_id) ^ (static_cast<size_t>(k.bo_offset) * 0x9e3779b97f4a7c15ULL);
+        h ^= (static_cast<size_t>(k.width) << 16) ^ static_cast<size_t>(k.height);
+        h ^= (static_cast<size_t>(k.depth) << 24) ^ (static_cast<size_t>(k.mip_levels) << 8) ^
+             (static_cast<size_t>(k.array_layers) << 12);
+        h ^= (static_cast<size_t>(k.view_type) << 20) ^ (static_cast<size_t>(k.aspect_mask) << 26);
+        h ^= (static_cast<size_t>(k.vk_format) << 4) ^ static_cast<size_t>(k.block_format);
+        h ^= static_cast<size_t>(k.samples) << 28;
+        return h;
+    }
 };
 
 /** Deferred guest-RAM writeback scheduled when flushing dirty resident surfaces. */
@@ -824,6 +866,11 @@ struct VulkendProfTotals {
     uint64_t relaxed_reclaimed = 0;
     uint64_t relaxed_discard_on_unmap = 0;
     uint64_t relaxed_backpressure_waits = 0;
+    uint64_t relaxed_flat_desc_hits = 0;
+    uint64_t relaxed_bo_alias_hits = 0;
+    uint64_t relaxed_srdt_gen_hits = 0;
+    uint64_t relaxed_desc_bind_hits = 0;
+    uint64_t relaxed_host_span_hits = 0;
     uint64_t rt_preload_uma_g2g = 0;
     uint64_t uma_cpu_sync_waits = 0;
     uint64_t gpu_desc_walk_dispatches = 0;
@@ -1887,6 +1934,8 @@ private:
         uint64_t attr_buf_tables_mask = 0;
         std::vector<uint32_t> attr_buf_entries;
         uint64_t dir_bo_gen = 0;
+        uint64_t flat_dir_bo_id = 0;
+        uint64_t flat_dir_write_gen = 0;
         bool dir_bo_no_mmap = false;
         bool dir_bo_known_mmapped = false;
         uint64_t uma_write_epoch = 0;
@@ -2222,16 +2271,14 @@ private:
     size_t drain_retired_bos_locked();
     uint64_t compute_active_retire_epoch_locked() const;
     void enforce_retired_backpressure_locked();
-    struct RelaxedVaBacking {
-        uint64_t va_start = 0ULL;
-        uint64_t va_end = 0ULL;
-        VkBuffer vk_buffer = VK_NULL_HANDLE;
-        uint64_t vk_bda = 0ULL;
-        VkDeviceSize slab_offset = 0;
-        uint32_t perm_flags = 0u;
-    };
+    bool lookup_contig_run_fast_locked(uint32_t as_nr, uint64_t start_va, uint64_t end_va,
+                                       uint32_t req_perms, uint64_t *out_bda,
+                                       size_t *out_bytes) const;
+    void index_resident_surface_bo_locked(ResidentSurfaceEntry &e);
+    void erase_resident_surface_bo_locked(const ResidentSurfaceEntry &e);
     vulkend::runtime::FlatSlabPool flat_slab_pool_{};
-    std::array<std::vector<RelaxedVaBacking>, 16u> relaxed_va_backings_;
+    vulkend::runtime::FlatDescriptorResolver flat_desc_resolver_{};
+    std::unordered_map<FlatSurfaceBoKey, ResidentSurfaceKey, FlatSurfaceBoKeyHash> resident_surface_by_bo_;
     vulkend::runtime::GpuPtBufferOps make_gpu_pt_ops() const;
     void destroy_gpu_pts_locked();
     void destroy_persist_radix_locked();

@@ -355,6 +355,12 @@ typedef struct vulkend_relaxed_mmu_stats {
     uint64_t flat_retired_queue_depth;
     uint64_t flat_retired_bytes;
     uint64_t flat_max_retired_bytes;
+    /* Sprint 3 (S3.1-S3.5) API-directed flat descriptor & surface telemetry */
+    uint64_t relaxed_flat_desc_hits;
+    uint64_t relaxed_bo_alias_hits;
+    uint64_t relaxed_srdt_gen_hits;
+    uint64_t relaxed_desc_bind_hits;
+    uint64_t relaxed_host_span_hits;
 } vulkend_relaxed_mmu_stats_t;
 
 /** Allocate a page-aligned BO from the 64 MiB memfd + Vulkan FlatSlabPool. */

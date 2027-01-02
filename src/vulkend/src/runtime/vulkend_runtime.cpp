@@ -2634,6 +2634,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu srdt_bg_hits=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "relaxed_maps=%llu relaxed_def_unmaps=%llu relaxed_reclaim=%llu relaxed_disc_rt=%llu relaxed_bp_waits=%llu "
+                     "flat_desc_hits=%llu bo_alias_hits=%llu flat_srdt_gen_hits=%llu flat_desc_bind_hits=%llu flat_host_span_hits=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
                      "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu "
                      "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu "
@@ -2743,6 +2744,11 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.relaxed_reclaimed),
                      static_cast<unsigned long long>(prof_totals_.relaxed_discard_on_unmap),
                      static_cast<unsigned long long>(prof_totals_.relaxed_backpressure_waits),
+                     static_cast<unsigned long long>(prof_totals_.relaxed_flat_desc_hits),
+                     static_cast<unsigned long long>(prof_totals_.relaxed_bo_alias_hits),
+                     static_cast<unsigned long long>(prof_totals_.relaxed_srdt_gen_hits),
+                     static_cast<unsigned long long>(prof_totals_.relaxed_desc_bind_hits),
+                     static_cast<unsigned long long>(prof_totals_.relaxed_host_span_hits),
                      static_cast<unsigned long long>(prof_totals_.rt_preload_uma_g2g),
                      static_cast<unsigned long long>(prof_totals_.uma_cpu_sync_waits),
                      static_cast<unsigned long long>(prof_totals_.gpu_desc_walk_dispatches),
@@ -3258,7 +3264,8 @@ void VulkanRuntime::destroy() {
     destroy_compact_tex_samp_cache_locked();
     destroy_gpu_pts_locked();
     flat_slab_pool_.destroy();
-    for (auto &v : relaxed_va_backings_) v.clear();
+    flat_desc_resolver_.clear_all();
+    resident_surface_by_bo_.clear();
     destroy_persist_radix_locked();
     emit_prof_summary_locked();
     for (auto &slab : imported_slabs_) {
@@ -4422,6 +4429,9 @@ bool VulkanRuntime::has_dirty_resident_surfaces_locked(bool skip_msaa_layered) c
 void VulkanRuntime::record_uma_write_range_locked(uint32_t as_nr, uint64_t va, size_t len,
                                                   const ResidentSurfaceKey *origin_surface) {
     const bool was_dirty = batch_.has_uma_bda_writes;
+    if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED && len > 0u) {
+        flat_desc_resolver_.bump_write_gen(as_nr, va, len);
+    }
     batch_.has_uma_bda_writes = true;
     if (!was_dirty) update_flush_snapshot_locked();
     if (batch_.uma_write_unbounded) return;
@@ -6508,6 +6518,11 @@ int VulkanRuntime::get_relaxed_mmu_stats(vulkend_relaxed_mmu_stats_t *out_stats)
     out_stats->relaxed_reclaimed = prof_totals_.relaxed_reclaimed;
     out_stats->relaxed_discard_on_unmap = prof_totals_.relaxed_discard_on_unmap;
     out_stats->relaxed_backpressure_waits = prof_totals_.relaxed_backpressure_waits;
+    out_stats->relaxed_flat_desc_hits = prof_totals_.relaxed_flat_desc_hits;
+    out_stats->relaxed_bo_alias_hits = prof_totals_.relaxed_bo_alias_hits;
+    out_stats->relaxed_srdt_gen_hits = prof_totals_.relaxed_srdt_gen_hits;
+    out_stats->relaxed_desc_bind_hits = prof_totals_.relaxed_desc_bind_hits;
+    out_stats->relaxed_host_span_hits = prof_totals_.relaxed_host_span_hits;
     if (flat_slab_pool_.initialized()) {
         const auto st = flat_slab_pool_.get_stats();
         out_stats->flat_slabs_allocated = st.slabs_allocated;
@@ -6519,45 +6534,86 @@ int VulkanRuntime::get_relaxed_mmu_stats(vulkend_relaxed_mmu_stats_t *out_stats)
     return 0;
 }
 
+bool VulkanRuntime::lookup_contig_run_fast_locked(uint32_t as_nr, uint64_t start_va,
+                                                  uint64_t end_va, uint32_t req_perms,
+                                                  uint64_t *out_bda, size_t *out_bytes) const {
+    if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
+        if (flat_desc_resolver_.lookup_contig_run(as_nr, start_va, end_va, req_perms,
+                                                  out_bda, out_bytes)) {
+            const_cast<VulkendProfTotals &>(prof_totals_).relaxed_flat_desc_hits++;
+            return true;
+        }
+        return false;
+    }
+    if (env_.persistent_gpu_pt && as_nr < kMaxGpuPtAs && gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized()) {
+        return gpu_pts_[as_nr]->lookup_contig_run(start_va, end_va, req_perms, out_bda, out_bytes);
+    }
+    return false;
+}
+
 int VulkanRuntime::notify_va_map(uint32_t as_nr, uint64_t guest_va, void *host_ptr,
                                  size_t size_bytes, uint32_t perm_flags) {
-    /* Sprint 2 S2.3: Relaxed ("API-Directed") MMU completely bypasses
+    /* Sprint 2 S2.3 + Sprint 3 S3.1: Relaxed ("API-Directed") MMU bypasses
      * PersistentGpuPageTable (gpu_pts_[as_nr]) and non_uma_mapped_vas_, recording
-     * the direct VkBuffer + BDA backing directly in relaxed_va_backings_[as_nr]. */
+     * sorted O(1) MRU / O(log N) spans directly in flat_desc_resolver_. */
     if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
-        if (as_nr >= relaxed_va_backings_.size() || !host_ptr || size_bytes == 0u) return 0;
+        if (as_nr >= vulkend::runtime::FlatDescriptorResolver::kMaxAs || !host_ptr || size_bytes == 0u) return 0;
         std::lock_guard<std::mutex> lock(exec_mu_);
         const uint64_t aligned_va = guest_va & ~0xFFFULL;
         const size_t head_off = static_cast<size_t>(guest_va - aligned_va);
         const size_t aligned_sz = static_cast<size_t>(
             (static_cast<uint64_t>(head_off) + static_cast<uint64_t>(size_bytes) + 0xFFFULL) & ~0xFFFULL);
-        const uint8_t *aligned_host = static_cast<const uint8_t *>(host_ptr) - head_off;
+        if (aligned_sz == 0u) return 0;
+        uint8_t *aligned_host = static_cast<uint8_t *>(host_ptr) - head_off;
 
-        VkBuffer vk_buf = VK_NULL_HANDLE;
-        VkDeviceSize vk_off = 0;
-        uint64_t vk_bda = 0ULL;
-        size_t run_bytes = 0u;
-        if (flat_slab_pool_.initialized() &&
-            flat_slab_pool_.lookup_host_ptr(aligned_host, aligned_sz, &vk_buf, &vk_off, &vk_bda, &run_bytes)) {
-            /* Direct FlatSlabPool hit */
-        } else {
-            const uintptr_t addr = reinterpret_cast<uintptr_t>(aligned_host);
-            for (const auto &slab : imported_slabs_) {
-                if (addr >= slab.host_base && (addr - slab.host_base) < slab.size_bytes) {
-                    const size_t rel = static_cast<size_t>(addr - slab.host_base);
-                    vk_buf = slab.buf;
-                    vk_off = slab.buf_offset_base + static_cast<VkDeviceSize>(rel);
-                    vk_bda = slab.bda_base + static_cast<uint64_t>(rel);
+        size_t cur_off = 0u;
+        while (cur_off < aligned_sz) {
+            const uint64_t cur_va = aligned_va + static_cast<uint64_t>(cur_off);
+            uint8_t *cur_host = aligned_host + cur_off;
+            const size_t rem = aligned_sz - cur_off;
+            VkBuffer vk_buf = VK_NULL_HANDLE;
+            VkDeviceSize vk_off = 0;
+            uint64_t vk_bda = 0ULL;
+            size_t run_bytes = rem;
+            uint64_t bo_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cur_host));
+            uint64_t bo_base_off = 0ULL;
+
+            if (flat_slab_pool_.initialized() &&
+                flat_slab_pool_.lookup_host_ptr(cur_host, rem, &vk_buf, &vk_off, &vk_bda, &run_bytes)) {
+                if (run_bytes == 0u || run_bytes > rem) run_bytes = rem;
+                bo_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vk_buf));
+                bo_base_off = static_cast<uint64_t>(vk_off);
+            } else {
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(cur_host);
+                bool matched = false;
+                for (int pass = 0; pass < 2 && !matched; ++pass) {
+                    for (const auto &slab : imported_slabs_) {
+                        if (addr >= slab.host_base && (addr - slab.host_base) + 4096u <= slab.size_bytes) {
+                            const size_t rel = static_cast<size_t>(addr - slab.host_base);
+                            const size_t avail = (slab.size_bytes - rel) & ~size_t{0xFFFu};
+                            if (avail >= 4096u) {
+                                vk_buf = slab.buf;
+                                vk_off = slab.buf_offset_base + static_cast<VkDeviceSize>(rel);
+                                vk_bda = slab.bda_base + static_cast<uint64_t>(rel);
+                                run_bytes = std::min(avail, rem);
+                                bo_id = static_cast<uint64_t>(slab.host_base);
+                                bo_base_off = static_cast<uint64_t>(rel);
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched && pass == 0 && has_lazy_uma_arenas_.load(std::memory_order_acquire) &&
+                        ensure_lazy_uma_chunk_for_ptr(cur_host, 4096u)) {
+                        continue;
+                    }
                     break;
                 }
             }
+            flat_desc_resolver_.map_span(as_nr, cur_va, run_bytes, cur_host,
+                                         vk_buf, vk_bda, vk_off, bo_id, perm_flags, bo_base_off);
+            cur_off += run_bytes;
         }
-        auto &vec = relaxed_va_backings_[as_nr];
-        const uint64_t va_end = aligned_va + static_cast<uint64_t>(aligned_sz);
-        vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const RelaxedVaBacking &b) {
-            return b.va_start < va_end && b.va_end > aligned_va;
-        }), vec.end());
-        vec.push_back(RelaxedVaBacking{aligned_va, va_end, vk_buf, vk_bda, vk_off, perm_flags});
         prof_totals_.relaxed_va_maps++;
         return 0;
     }
@@ -6684,26 +6740,7 @@ int VulkanRuntime::notify_va_unmap(uint32_t as_nr, uint64_t guest_va, size_t siz
     if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
         (void)drain_retired_bos_locked();
 
-        if (as_nr == UINT32_MAX) {
-            for (auto &v : relaxed_va_backings_) {
-                if (is_clear_all) {
-                    v.clear();
-                } else {
-                    v.erase(std::remove_if(v.begin(), v.end(), [&](const RelaxedVaBacking &b) {
-                        return b.va_start < hi && b.va_end > lo;
-                    }), v.end());
-                }
-            }
-        } else if (as_nr < relaxed_va_backings_.size()) {
-            auto &v = relaxed_va_backings_[as_nr];
-            if (is_clear_all) {
-                v.clear();
-            } else {
-                v.erase(std::remove_if(v.begin(), v.end(), [&](const RelaxedVaBacking &b) {
-                    return b.va_start < hi && b.va_end > lo;
-                }), v.end());
-            }
-        }
+        flat_desc_resolver_.unmap_range(as_nr, lo, is_clear_all ? SIZE_MAX : static_cast<size_t>(hi - lo));
 
         if (mem_) {
             vulkend_mem_bda_clear_va_range(mem_, as_nr, guest_va, size_bytes);
@@ -6985,23 +7022,23 @@ bool VulkanRuntime::stage_bda_pages_ro(uint32_t as_nr, uint64_t guest_va,
     const uint64_t page_end = (guest_va + static_cast<uint64_t>(size_bytes) + 0xFFFULL) & ~0xFFFULL;
     if (page_end <= page_base) return false;
 
+    const bool relaxed_fast = (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED);
     const vulkend::runtime::PersistentGpuPageTable *gpu_pt =
-        (env_.persistent_gpu_pt && as_nr < kMaxGpuPtAs && gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized())
+        (!relaxed_fast && env_.persistent_gpu_pt && as_nr < kMaxGpuPtAs && gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized())
             ? gpu_pts_[as_nr].get()
             : nullptr;
 
-    /* Fast O(1) path: if the whole range is contiguous in the persistent GPU PT, register in one shot. */
-    if (gpu_pt) {
+    /* Fast O(1) path: contiguous span in FlatDescriptorResolver (relaxed) or PersistentGpuPageTable (strict). */
+    if (relaxed_fast || gpu_pt) {
         uint64_t pt_bda = 0ULL;
         size_t pt_bytes = 0u;
-        if (gpu_pt->lookup_contig_run(page_base, page_end,
-                                      VULKEND_ACCESS_READ,
-                                      &pt_bda, &pt_bytes) &&
+        if (lookup_contig_run_fast_locked(as_nr, page_base, page_end,
+                                          VULKEND_ACCESS_READ, &pt_bda, &pt_bytes) &&
             pt_bytes >= static_cast<size_t>(page_end - page_base)) {
             vulkend_mem_bda_register(mem_, as_nr, page_base, pt_bytes, pt_bda,
                                      VULKEND_ACCESS_READ);
             prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
-            prof_totals_.gpu_pt_ssbo_hits++;
+            if (!relaxed_fast) prof_totals_.gpu_pt_ssbo_hits++;
             return true;
         }
     }
@@ -7013,13 +7050,13 @@ bool VulkanRuntime::stage_bda_pages_ro(uint32_t as_nr, uint64_t guest_va,
             pva += 4096ULL;
             continue;
         }
-        if (gpu_pt) {
+        if (relaxed_fast || gpu_pt) {
             uint64_t pt_bda = 0ULL;
             size_t pt_bytes = 0u;
-            if (gpu_pt->lookup_contig_run(pva, page_end, VULKEND_ACCESS_READ, &pt_bda, &pt_bytes)) {
+            if (lookup_contig_run_fast_locked(as_nr, pva, page_end, VULKEND_ACCESS_READ, &pt_bda, &pt_bytes)) {
                 vulkend_mem_bda_register(mem_, as_nr, pva, pt_bytes, pt_bda, VULKEND_ACCESS_READ);
                 prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
-                prof_totals_.gpu_pt_ssbo_hits++;
+                if (!relaxed_fast) prof_totals_.gpu_pt_ssbo_hits++;
                 pva += static_cast<uint64_t>(pt_bytes);
                 continue;
             }
@@ -7114,25 +7151,26 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
         out_writebacks->push_back(b);
     };
 
+    const bool relaxed_fast = (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED);
     const vulkend::runtime::PersistentGpuPageTable *gpu_pt =
-        (env_.persistent_gpu_pt && as_nr < kMaxGpuPtAs && gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized())
+        (!relaxed_fast && env_.persistent_gpu_pt && as_nr < kMaxGpuPtAs && gpu_pts_[as_nr] && gpu_pts_[as_nr]->initialized())
             ? gpu_pts_[as_nr].get()
             : nullptr;
 
-    /* Fast O(1) path: if the whole range is contiguous in the persistent GPU PT, register in one shot. */
-    if (gpu_pt) {
+    /* Fast O(1) path: contiguous span in FlatDescriptorResolver (relaxed) or PersistentGpuPageTable (strict). */
+    if (relaxed_fast || gpu_pt) {
         uint64_t pt_bda = 0ULL;
         size_t pt_bytes = 0u;
-        if (gpu_pt->lookup_contig_run(page_base, page_end,
-                                      VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE,
-                                      &pt_bda, &pt_bytes) &&
+        if (lookup_contig_run_fast_locked(as_nr, page_base, page_end,
+                                          VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE,
+                                          &pt_bda, &pt_bytes) &&
             pt_bytes >= static_cast<size_t>(page_end - page_base)) {
             vulkend_mem_bda_register(mem_, as_nr, page_base, pt_bytes, pt_bda,
                                      VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
             record_uma_write_range_locked(as_nr, page_base, pt_bytes);
             batch_.has_pending_compute_writes = true;
             prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
-            prof_totals_.gpu_pt_ssbo_hits++;
+            if (!relaxed_fast) prof_totals_.gpu_pt_ssbo_hits++;
             return true;
         }
     }
@@ -7156,18 +7194,18 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
             pva += 4096ULL;
             continue;
         }
-        if (gpu_pt) {
+        if (relaxed_fast || gpu_pt) {
             uint64_t pt_bda = 0ULL;
             size_t pt_bytes = 0u;
-            if (gpu_pt->lookup_contig_run(pva, page_end,
-                                          VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE,
-                                          &pt_bda, &pt_bytes)) {
+            if (lookup_contig_run_fast_locked(as_nr, pva, page_end,
+                                              VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE,
+                                              &pt_bda, &pt_bytes)) {
                 vulkend_mem_bda_register(mem_, as_nr, pva, pt_bytes, pt_bda,
                                          VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
                 record_uma_write_range_locked(as_nr, pva, pt_bytes);
                 batch_.has_pending_compute_writes = true;
                 prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
-                prof_totals_.gpu_pt_ssbo_hits++;
+                if (!relaxed_fast) prof_totals_.gpu_pt_ssbo_hits++;
                 pva += static_cast<uint64_t>(pt_bytes);
                 continue;
             }
@@ -8514,6 +8552,28 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             }
 
             const bool allow_fb = env_.allow_nterp_fallback;
+            /* Sprint 3 S3.1: Relaxed MMU direct FlatDescriptorResolver O(1)/O(log N) SSBO binding. */
+            if (!aliased && panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED &&
+                env_.uma_zerocopy && !do_lockstep && !allow_fb) {
+                vulkend::runtime::FlatBufferBinding fbind{};
+                if (flat_desc_resolver_.resolve_buffer_info(
+                        job.as_nr, buf.address, static_cast<size_t>(buf.size_bytes),
+                        VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE, &fbind)) {
+                    found.buffer = fbind.desc_info.buffer;
+                    found.offset = fbind.desc_info.offset;
+                    found.size = fbind.desc_info.range;
+                    found.cpu_ptr = fbind.host_ptr;
+                    found.bda = fbind.vk_bda;
+                    vulkend_mem_bda_register(mem_, job.as_nr, buf.address,
+                                             static_cast<size_t>(buf.size_bytes),
+                                             found.bda,
+                                             VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+                    record_uma_write_range_locked(job.as_nr, buf.address, static_cast<size_t>(buf.size_bytes));
+                    prof_totals_.relaxed_flat_desc_hits++;
+                    aliased = true;
+                    if (stats) stats->ext_mem_host_imports++;
+                }
+            }
             /* Phase 1 (v127): Persistent GPU PT fast-path for UMA SSBOs (zero guest MMU walk). */
             if (!aliased && env_.persistent_gpu_pt && env_.uma_zerocopy &&
                 !imported_slabs_.empty() && !do_lockstep && !allow_fb &&
@@ -8869,8 +8929,8 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                     }
                     uint64_t pt_bda = 0ULL;
                     size_t pt_bytes = 0u;
-                    if (!gpu_pts_[job.as_nr]->lookup_contig_run(
-                            cur_va, run_limit, page_perms, &pt_bda, &pt_bytes) ||
+                    if (!lookup_contig_run_fast_locked(
+                            job.as_nr, cur_va, run_limit, page_perms, &pt_bda, &pt_bytes) ||
                         pt_bytes < 4096u) {
                         break;
                     }
@@ -9485,8 +9545,18 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
             total_bytes == 0 || total_bytes > (64ULL << 20)) {
             return false;
         }
+        constexpr size_t kMaxAfbcSurfaceBytes = 64ULL << 20;
+        void *flat_afbc_host = nullptr;
+        size_t flat_afbc_avail = 0u;
+        const bool have_flat_afbc_span =
+            (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) &&
+            flat_desc_resolver_.resolve_host_span(as_nr, l_va, hdr_bytes, VULKEND_ACCESS_READ,
+                                                  &flat_afbc_host, &flat_afbc_avail);
         if (afbc_hdr.size() < hdr_bytes) afbc_hdr.resize(hdr_bytes);
-        if (!vulkend_mem_read(mem_, as_nr, l_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
+        if (have_flat_afbc_span) {
+            std::memcpy(afbc_hdr.data(), flat_afbc_host, hdr_bytes);
+            prof_totals_.relaxed_host_span_hits++;
+        } else if (!vulkend_mem_read(mem_, as_nr, l_va, afbc_hdr.data(), hdr_bytes, VULKEND_ACCESS_READ).ok) {
             if (env_.exec_debug > 0) {
                 std::fprintf(stderr, "[vulkend] AFBC_TEX_HDR_READ_FAIL va=0x%llx layer=%u hdr=%zu\n",
                              (unsigned long long)l_va, layer, hdr_bytes);
@@ -9497,10 +9567,11 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
         /* Authoritative AFBC surface bound:
          * 1) Valhall AFBC Plane descriptor word 1 (`Size`, per v10.xml / Mesa pan_texture.c) when non-zero.
          * 2) Otherwise, the contiguous mapped guest VA extent starting at l_va (clamped to 64 MiB). */
-        constexpr size_t kMaxAfbcSurfaceBytes = 64ULL << 20;
         size_t bound_bytes = 0u;
         if (l_plane_size > 0u) {
             bound_bytes = std::min<size_t>(static_cast<size_t>(l_plane_size), kMaxAfbcSurfaceBytes);
+        } else if (have_flat_afbc_span) {
+            bound_bytes = std::min<size_t>(flat_afbc_avail, kMaxAfbcSurfaceBytes);
         } else if (as_nr < gpu_pts_.size() && gpu_pts_[as_nr]) {
             uint64_t cur = l_va;
             while (bound_bytes < kMaxAfbcSurfaceBytes) {
@@ -9550,7 +9621,13 @@ bool VulkanRuntime::stage_afbc_texture_plane_locked(uint32_t as_nr, uint64_t p_v
         }
         size_t read_ok = body_off;
         if (required_bytes > body_off) {
-            if (vulkend_mem_read(mem_, as_nr, l_va + body_off,
+            if (have_flat_afbc_span && flat_afbc_avail >= required_bytes) {
+                std::memcpy(afbc_raw.data() + body_off,
+                            static_cast<const uint8_t *>(flat_afbc_host) + body_off,
+                            required_bytes - body_off);
+                read_ok = required_bytes;
+                prof_totals_.relaxed_host_span_hits++;
+            } else if (vulkend_mem_read(mem_, as_nr, l_va + body_off,
                                  afbc_raw.data() + body_off, required_bytes - body_off,
                                  VULKEND_ACCESS_READ).ok) {
                 read_ok = required_bytes;
