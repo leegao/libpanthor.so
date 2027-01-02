@@ -333,6 +333,7 @@ jobs:
               # Isolate Mesa LLVM/Gallium and valhall2spirv disk caches per A/B config so
               # Config A never warms Config B's cache (v233 A/B confounder fix).
               export MESA_SHADER_CACHE_DIR="$OUT_DIR/_mesa_cache"
+              export VULKEND_SPV_DISK_CACHE=1
               export VULKEND_SPV_CACHE_DIR="$OUT_DIR/_spv_cache"
               export PANTHOR_EXEC_BACKEND=valhall2spirv
               export PANTHOR_VULKEND_ALLOW_NTERP_FALLBACK=0

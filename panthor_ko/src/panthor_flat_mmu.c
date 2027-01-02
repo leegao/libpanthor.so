@@ -124,34 +124,42 @@ struct flat_tls_mru_entry {
 	struct flat_interval iv;
 };
 
-static _Thread_local struct flat_tls_mru_entry g_flat_tls_mru[FLAT_TLS_MRU_SLOTS];
-static _Thread_local uint32_t g_flat_tls_rr = 0U;
-static _Thread_local uint64_t g_flat_tls_hit_tid = 0ULL;
-static _Thread_local uint64_t g_flat_tls_hit_pending = 0ULL;
+/* v234 S4C.3: Consolidate all 4 _Thread_local globals into a single struct so
+ * PIC shared-library builds emit 1 __tls_get_addr call per lookup instead of 3-4. */
+struct flat_tls_state {
+	struct flat_tls_mru_entry mru[FLAT_TLS_MRU_SLOTS];
+	uint32_t rr;
+	uint64_t hit_tid;
+	uint64_t hit_pending;
+};
 
-static inline void flat_tls_record_mru_hit(uint64_t tid, _Atomic uint64_t *mru_hits)
+static _Thread_local struct flat_tls_state g_flat_tls;
+
+static inline void flat_tls_record_mru_hit(struct flat_tls_state *tls,
+					   uint64_t tid, _Atomic uint64_t *mru_hits)
 {
 	if (!mru_hits)
 		return;
-	if (__builtin_expect(g_flat_tls_hit_tid == tid, 1)) {
-		uint64_t n = ++g_flat_tls_hit_pending;
+	if (__builtin_expect(tls->hit_tid == tid, 1)) {
+		uint64_t n = ++tls->hit_pending;
 		if (__builtin_expect(n >= FLAT_TLS_HIT_BATCH, 0)) {
 			atomic_fetch_add_explicit(mru_hits, n, memory_order_relaxed);
-			g_flat_tls_hit_pending = 0ULL;
+			tls->hit_pending = 0ULL;
 		}
 	} else {
 		/* Table switched on this thread: commit immediately without risking UAF on prior table. */
 		atomic_fetch_add_explicit(mru_hits, 1ULL, memory_order_relaxed);
-		g_flat_tls_hit_tid = tid;
-		g_flat_tls_hit_pending = 0ULL;
+		tls->hit_tid = tid;
+		tls->hit_pending = 0ULL;
 	}
 }
 
 static inline void flat_tls_flush_mru_hits(uint64_t tid, _Atomic uint64_t *mru_hits)
 {
-	if (mru_hits && g_flat_tls_hit_tid == tid && g_flat_tls_hit_pending > 0ULL) {
-		atomic_fetch_add_explicit(mru_hits, g_flat_tls_hit_pending, memory_order_relaxed);
-		g_flat_tls_hit_pending = 0ULL;
+	struct flat_tls_state *tls = &g_flat_tls;
+	if (mru_hits && tls->hit_tid == tid && tls->hit_pending > 0ULL) {
+		atomic_fetch_add_explicit(mru_hits, tls->hit_pending, memory_order_relaxed);
+		tls->hit_pending = 0ULL;
 	}
 }
 static _Atomic uint64_t g_flat_next_table_id = 1ULL;
@@ -402,15 +410,16 @@ static bool flat_table_lookup(struct flat_table *tbl, uint64_t gpu_va,
 			      _Atomic uint64_t *bsearch_hits,
 			      _Atomic uint64_t *faults)
 {
-	/* 100% lock-free 4-entry TLS MRU fast path validated by published_gen. */
+	/* 100% lock-free 8-entry TLS MRU fast path validated by published_gen. */
+	struct flat_tls_state *tls = &g_flat_tls;
 	const uint64_t tid = tbl->table_id;
 	const uint64_t pub_gen = atomic_load_explicit(&tbl->published_gen, memory_order_acquire);
 	for (uint32_t i = 0; i < FLAT_TLS_MRU_SLOTS; i++) {
-		const struct flat_tls_mru_entry *m = &g_flat_tls_mru[i];
+		const struct flat_tls_mru_entry *m = &tls->mru[i];
 		if (m->table_id == tid && m->snap_gen == pub_gen &&
 		    gpu_va >= m->iv.va_start && gpu_va < m->iv.va_end) {
 			*out_iv = m->iv;
-			flat_tls_record_mru_hit(tid, mru_hits);
+			flat_tls_record_mru_hit(tls, tid, mru_hits);
 			return true;
 		}
 	}
@@ -439,10 +448,10 @@ static bool flat_table_lookup(struct flat_table *tbl, uint64_t gpu_va,
 	    gpu_va >= snap->entries[lo].va_start &&
 	    gpu_va < snap->entries[lo].va_end) {
 		*out_iv = snap->entries[lo];
-		uint32_t slot = g_flat_tls_rr++ & (FLAT_TLS_MRU_SLOTS - 1U);
-		g_flat_tls_mru[slot].table_id = tid;
-		g_flat_tls_mru[slot].snap_gen = gen;
-		g_flat_tls_mru[slot].iv = *out_iv;
+		uint32_t slot = tls->rr++ & (FLAT_TLS_MRU_SLOTS - 1U);
+		tls->mru[slot].table_id = tid;
+		tls->mru[slot].snap_gen = gen;
+		tls->mru[slot].iv = *out_iv;
 		flat_snap_put(snap);
 		if (bsearch_hits)
 			atomic_fetch_add_explicit(bsearch_hits, 1ULL, memory_order_relaxed);
@@ -831,12 +840,13 @@ void panthor_flat_ttbr_get_stats(struct panthor_mmu_backend_stats *out)
 {
 	if (!out)
 		return;
-	if (g_flat_tls_hit_pending > 0ULL) {
+	struct flat_tls_state *tls = &g_flat_tls;
+	if (tls->hit_pending > 0ULL) {
 		/* Flush if current thread's pending hits belong to any active TTBR table. */
 		pthread_mutex_lock(&g_ttbr_reg_mu);
 		for (uint32_t i = 0; i < FLAT_TTBR_REGISTRY_MAX; i++) {
 			struct flat_table *t = g_ttbr_reg[i];
-			if (t && t->table_id == g_flat_tls_hit_tid) {
+			if (t && t->table_id == tls->hit_tid) {
 				flat_tls_flush_mru_hits(t->table_id, &g_ttbr_mru_hits);
 				break;
 			}

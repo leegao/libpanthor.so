@@ -23,6 +23,7 @@ struct BdaL2Table {
     uint32_t perm_flags[kL2Entries] = {};
     uint64_t writable_bits[kWritableWords] = {};
     uint32_t valid_count = 0u;
+    uint32_t readable_count = 0u;
     uint32_t writable_count = 0u;
 
     int32_t set_writable(uint64_t l2_idx, bool writable) {
@@ -445,13 +446,21 @@ bool vulkend_mem_bda_register(struct vulkend_mem *mem,
         uint64_t delta_bytes = (vpn - start_vpn) * kPageSize;
         const uint64_t h_bda = host_base_page + delta_bytes;
         const uint64_t prev_bda = l2_ptr->host_bdas[l2_idx];
-        if (prev_bda != 0ULL && prev_bda == h_bda && l2_ptr->perm_flags[l2_idx] == perm_flags) {
+        const uint32_t prev_perms = l2_ptr->perm_flags[l2_idx];
+        if (prev_bda != 0ULL && prev_bda == h_bda && prev_perms == perm_flags) {
             continue;
         }
         if (prev_bda == 0ULL && h_bda != 0ULL) {
             l2_ptr->valid_count++;
         } else if (prev_bda != 0ULL && h_bda == 0ULL) {
             l2_ptr->valid_count--;
+        }
+        const bool was_readable = (prev_bda != 0ULL) && ((prev_perms & VULKEND_ACCESS_READ) != 0u);
+        const bool now_readable = (h_bda != 0ULL) && ((perm_flags & VULKEND_ACCESS_READ) != 0u);
+        if (!was_readable && now_readable) {
+            l2_ptr->readable_count++;
+        } else if (was_readable && !now_readable) {
+            l2_ptr->readable_count--;
         }
         l2_ptr->host_bdas[l2_idx] = h_bda;
         l2_ptr->perm_flags[l2_idx] = perm_flags;
@@ -487,6 +496,128 @@ bool vulkend_mem_bda_probe(struct vulkend_mem *mem,
         return false;
     }
     if (out_host_bda) *out_host_bda = h_bda + off;
+    return true;
+}
+
+size_t vulkend_mem_bda_probe_run(struct vulkend_mem *mem,
+                                 uint32_t as_nr,
+                                 uint64_t start_va,
+                                 size_t max_bytes,
+                                 vulkend_mem_access_t access,
+                                 uint64_t exclude_bda_lo,
+                                 uint64_t exclude_bda_hi,
+                                 uint64_t *out_first_bda) {
+    if (out_first_bda) *out_first_bda = 0ULL;
+    if (!mem || max_bytes < kPageSize) return 0u;
+    auto as_it = mem->bda_radix.find(as_nr);
+    if (as_it == mem->bda_radix.end()) return 0u;
+    const BdaAsRadix &radix = as_it->second;
+    if (radix.l1.empty()) return 0u;
+
+    const uint32_t req_mask = static_cast<uint32_t>(access);
+    const bool want_read = (req_mask & VULKEND_ACCESS_READ) != 0u;
+    const bool want_write = (req_mask & VULKEND_ACCESS_WRITE) != 0u;
+    const bool simple_rw = (req_mask & ~(VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) == 0u;
+    const bool has_exclude = (exclude_bda_hi > exclude_bda_lo);
+    const uint64_t page_off = start_va & kPageMask;
+
+    uint64_t cur_vpn = start_va >> 12;
+    uint64_t rem_pages = static_cast<uint64_t>(max_bytes >> 12);
+    uint64_t total_pages = 0ULL;
+
+    while (rem_pages > 0ULL) {
+        const uint64_t l1_idx = cur_vpn >> kL1Bits;
+        const uint64_t l2_idx = cur_vpn & kL1Mask;
+        auto l1_it = radix.l1.find(l1_idx);
+        if (l1_it == radix.l1.end()) break;
+        const BdaL2Table &l2 = l1_it->second;
+        if (l2.valid_count == 0u ||
+            (want_read && l2.readable_count == 0u) ||
+            (want_write && l2.writable_count == 0u)) {
+            break;
+        }
+        const uint64_t chunk_pages =
+            std::min<uint64_t>(BdaL2Table::kL2Entries - l2_idx, rem_pages);
+        if (!has_exclude && simple_rw && l2_idx == 0ULL &&
+            chunk_pages == BdaL2Table::kL2Entries &&
+            l2.valid_count == BdaL2Table::kL2Entries &&
+            (!want_read || l2.readable_count == BdaL2Table::kL2Entries) &&
+            (!want_write || l2.writable_count == BdaL2Table::kL2Entries)) {
+            if (total_pages == 0ULL && out_first_bda) {
+                *out_first_bda = l2.host_bdas[0] + page_off;
+            }
+            total_pages += chunk_pages;
+            cur_vpn += chunk_pages;
+            rem_pages -= chunk_pages;
+            continue;
+        }
+        bool stopped = false;
+        for (uint64_t i = 0ULL; i < chunk_pages; ++i) {
+            const uint64_t idx = l2_idx + i;
+            const uint64_t h_bda = l2.host_bdas[idx];
+            if (h_bda == 0ULL || (l2.perm_flags[idx] & req_mask) != req_mask) {
+                stopped = true;
+                break;
+            }
+            if (has_exclude && h_bda >= exclude_bda_lo && h_bda < exclude_bda_hi) {
+                stopped = true;
+                break;
+            }
+            if (total_pages == 0ULL && out_first_bda) {
+                *out_first_bda = h_bda + page_off;
+            }
+            ++total_pages;
+        }
+        if (stopped) break;
+        cur_vpn += chunk_pages;
+        rem_pages -= chunk_pages;
+    }
+    return static_cast<size_t>(total_pages * kPageSize);
+}
+
+bool vulkend_mem_bda_is_contig_registered(struct vulkend_mem *mem,
+                                          uint32_t as_nr,
+                                          uint64_t start_va,
+                                          size_t len,
+                                          uint64_t expected_host_bda,
+                                          uint32_t required_perms) {
+    if (!mem || len == 0u || expected_host_bda == 0ULL) return false;
+    auto as_it = mem->bda_radix.find(as_nr);
+    if (as_it == mem->bda_radix.end()) return false;
+    const BdaAsRadix &radix = as_it->second;
+    if (radix.l1.empty()) return false;
+
+    const uint64_t start_vpn = start_va >> 12;
+    const uint64_t end_vpn = (start_va + static_cast<uint64_t>(len) - 1ULL) >> 12;
+    const uint64_t page_offset = start_va & kPageMask;
+    const uint64_t host_base_page = expected_host_bda - page_offset;
+    const bool want_read = (required_perms & VULKEND_ACCESS_READ) != 0u;
+    const bool want_write = (required_perms & VULKEND_ACCESS_WRITE) != 0u;
+
+    uint64_t cur_vpn = start_vpn;
+    while (cur_vpn <= end_vpn) {
+        const uint64_t l1_idx = cur_vpn >> kL1Bits;
+        const uint64_t l2_idx = cur_vpn & kL1Mask;
+        auto l1_it = radix.l1.find(l1_idx);
+        if (l1_it == radix.l1.end()) return false;
+        const BdaL2Table &l2 = l1_it->second;
+        if (l2.valid_count == 0u ||
+            (want_read && l2.readable_count == 0u) ||
+            (want_write && l2.writable_count == 0u)) {
+            return false;
+        }
+        const uint64_t chunk_pages =
+            std::min<uint64_t>(BdaL2Table::kL2Entries - l2_idx, (end_vpn - cur_vpn) + 1ULL);
+        for (uint64_t i = 0ULL; i < chunk_pages; ++i) {
+            const uint64_t idx = l2_idx + i;
+            const uint64_t exp_bda = host_base_page + ((cur_vpn - start_vpn) + i) * kPageSize;
+            if (l2.host_bdas[idx] != exp_bda ||
+                (l2.perm_flags[idx] & required_perms) != required_perms) {
+                return false;
+            }
+        }
+        cur_vpn += chunk_pages;
+    }
     return true;
 }
 
@@ -596,6 +727,9 @@ void vulkend_mem_bda_clear_range(struct vulkend_mem *mem, uint32_t as_nr,
         for (uint64_t l2_idx = 0u; l2_idx < BdaL2Table::kL2Entries && l2.valid_count > 0u; ++l2_idx) {
             const uint64_t h_bda = l2.host_bdas[l2_idx];
             if (h_bda >= bda_lo && h_bda < bda_hi) {
+                if ((l2.perm_flags[l2_idx] & VULKEND_ACCESS_READ) != 0u) {
+                    l2.readable_count--;
+                }
                 l2.host_bdas[l2_idx] = 0ULL;
                 l2.perm_flags[l2_idx] = 0u;
                 l2.valid_count--;
@@ -649,6 +783,9 @@ void vulkend_mem_bda_clear_va_range(struct vulkend_mem *mem, uint32_t as_nr,
         const uint64_t l2_hi = (l1_idx == end_l1) ? (end_vpn & kL1Mask) : kL1Mask;
         for (uint64_t l2_idx = l2_lo; l2_idx <= l2_hi && l2.valid_count > 0u; ++l2_idx) {
             if (l2.host_bdas[l2_idx] == 0ULL) continue;
+            if ((l2.perm_flags[l2_idx] & VULKEND_ACCESS_READ) != 0u) {
+                l2.readable_count--;
+            }
             l2.host_bdas[l2_idx] = 0ULL;
             l2.perm_flags[l2_idx] = 0u;
             l2.valid_count--;

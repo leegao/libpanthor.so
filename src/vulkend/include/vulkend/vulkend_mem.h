@@ -156,6 +156,36 @@ bool vulkend_mem_bda_probe(struct vulkend_mem *mem,
                            vulkend_mem_access_t access,
                            uint64_t *out_host_bda);
 
+/**
+ * v234 S4C.2: Range-based BDA radix probe. Returns the number of consecutive
+ * 4 KiB-aligned bytes starting at `start_va` (up to `max_bytes`) that are
+ * already registered in `mem->bda_radix` for `as_nr` with at least `access`
+ * permissions (and optionally excluding pages whose host BDA falls inside
+ * `[exclude_bda_lo, exclude_bda_hi)` when `exclude_bda_hi > exclude_bda_lo`).
+ * Uses O(1) per-4 MiB L2 summary counts when whole L2 tables qualify.
+ */
+size_t vulkend_mem_bda_probe_run(struct vulkend_mem *mem,
+                                 uint32_t as_nr,
+                                 uint64_t start_va,
+                                 size_t max_bytes,
+                                 vulkend_mem_access_t access,
+                                 uint64_t exclude_bda_lo,
+                                 uint64_t exclude_bda_hi,
+                                 uint64_t *out_first_bda);
+
+/**
+ * v234 S4C.2: Returns true if the entire 4 KiB-aligned range
+ * `[start_va, start_va + len)` is already registered in `mem->bda_radix`
+ * with contiguous host BDAs starting at `expected_host_bda` and at least
+ * `required_perms` permissions.
+ */
+bool vulkend_mem_bda_is_contig_registered(struct vulkend_mem *mem,
+                                          uint32_t as_nr,
+                                          uint64_t start_va,
+                                          size_t len,
+                                          uint64_t expected_host_bda,
+                                          uint32_t required_perms);
+
 /** Returns true if any page in [guest_va, guest_va + len) is registered with
  *  VULKEND_ACCESS_WRITE in mem's BDA radix map for as_nr (or any AS if UINT32_MAX). */
 bool vulkend_mem_bda_has_writable_overlap(struct vulkend_mem *mem,

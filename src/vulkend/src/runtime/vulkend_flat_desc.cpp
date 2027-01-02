@@ -474,6 +474,51 @@ bool FlatDescriptorResolver::resolve_host_span(uint32_t as_nr,
     return true;
 }
 
+bool FlatDescriptorResolver::resolve_mapped_va_span(uint32_t as_nr,
+                                                    uint64_t start_va,
+                                                    size_t max_bytes,
+                                                    uint32_t required_perms,
+                                                    bool exact_rw_match,
+                                                    uint32_t *out_perm_flags,
+                                                    void **out_host_ptr,
+                                                    size_t *out_span_bytes) const {
+    if (!out_span_bytes || max_bytes == 0u) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    const size_t idx = find_span_index(as_nr, start_va);
+    if (idx == SIZE_MAX) return false;
+
+    const auto &vec = spans_[as_nr];
+    const FlatDescSpan &s0 = vec[idx];
+    if (s0.host_ptr == nullptr) return false;
+    if ((s0.perm_flags & required_perms) != required_perms) return false;
+
+    const uint64_t max_end = (static_cast<uint64_t>(max_bytes) >= UINT64_MAX - start_va)
+                                 ? UINT64_MAX
+                                 : (start_va + static_cast<uint64_t>(max_bytes));
+    const uint32_t rw_mask = required_perms | 0x3u; /* READ(1) | WRITE(2) */
+    const uint32_t base_rw = s0.perm_flags & rw_mask;
+
+    uint64_t run_end = std::min(s0.va_end, max_end);
+    size_t cur_idx = idx;
+    while (run_end < max_end && (cur_idx + 1u) < vec.size()) {
+        const FlatDescSpan &prev = vec[cur_idx];
+        const FlatDescSpan &next = vec[cur_idx + 1u];
+        if (next.va_start != prev.va_end) break;
+        if (next.host_ptr == nullptr) break;
+        if ((next.perm_flags & required_perms) != required_perms) break;
+        if (exact_rw_match && (next.perm_flags & rw_mask) != base_rw) break;
+        run_end = std::min(next.va_end, max_end);
+        ++cur_idx;
+    }
+
+    const uint64_t rel = start_va - s0.va_start;
+    if (out_perm_flags) *out_perm_flags = s0.perm_flags;
+    if (out_host_ptr) *out_host_ptr = static_cast<uint8_t *>(s0.host_ptr) + rel;
+    *out_span_bytes = static_cast<size_t>(run_end - start_va);
+    mapped_va_span_hits_++;
+    return (*out_span_bytes > 0u);
+}
+
 bool FlatDescriptorResolver::lookup_bo_identity(uint32_t as_nr,
                                                 uint64_t guest_va,
                                                 uint64_t *out_bo_id,
@@ -543,6 +588,7 @@ FlatDescResolverStats FlatDescriptorResolver::get_stats() const {
     st.misses = misses_;
     st.contig_run_hits = contig_run_hits_;
     st.host_span_hits = host_span_hits_;
+    st.mapped_va_span_hits = mapped_va_span_hits_;
     st.bo_id_hits = bo_id_hits_;
     st.write_gen_bumps = write_gen_bumps_;
     st.desc_bind_hits = desc_bind_hits_;

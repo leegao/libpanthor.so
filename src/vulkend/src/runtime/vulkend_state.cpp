@@ -7945,27 +7945,33 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 prof_totals_.fau_bda_skip_hits++;
                 continue;
             }
-            vulkend_page_info_t vpi{};
-            if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page, &vpi) ||
-                (vpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
-                continue;
-            }
             size_t span = 0;
             constexpr size_t kMaxVsFauSpan = 4u * 1024u * 1024u;
-            while (span < kMaxVsFauSpan) {
-                if (span > 0u) {
-                    uint64_t ex_next = 0;
-                    if (vulkend_mem_bda_probe(mem_, pass->as_nr, base_page + span, VULKEND_ACCESS_READ, &ex_next) &&
-                        ex_next != 0) {
+            if (!mmu_relaxed ||
+                !flat_desc_resolver_.resolve_mapped_va_span(
+                    pass->as_nr, base_page, kMaxVsFauSpan, VULKEND_ACCESS_READ, false,
+                    nullptr, nullptr, &span)) {
+                vulkend_page_info_t vpi{};
+                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page, &vpi) ||
+                    (vpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                    continue;
+                }
+                span = 0;
+                while (span < kMaxVsFauSpan) {
+                    if (span > 0u) {
+                        uint64_t ex_next = 0;
+                        if (vulkend_mem_bda_probe(mem_, pass->as_nr, base_page + span, VULKEND_ACCESS_READ, &ex_next) &&
+                            ex_next != 0) {
+                            break;
+                        }
+                    }
+                    vulkend_page_info_t pchk{};
+                    if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page + span, &pchk) ||
+                        (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
                         break;
                     }
+                    span += 4096u;
                 }
-                vulkend_page_info_t pchk{};
-                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page + span, &pchk) ||
-                    (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
-                    break;
-                }
-                span += 4096u;
             }
             if (span == 0) continue;
             if (stage_bda_pages_ro(pass->as_nr, base_page, span, stats)) {
@@ -7980,13 +7986,19 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             const size_t min_span = std::max<size_t>(((code_va - base_page) + code_bytes + 0xFFFULL) & ~0xFFFULL, 4096u);
             const size_t max_span = std::min<size_t>(std::max<size_t>(min_span + 4096u, 65536u), 262144u);
             size_t span = 0u;
-            while (span < max_span) {
-                vulkend_page_info_t cpi{};
-                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page + span, &cpi) ||
-                    (cpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
-                    break;
+            if (!mmu_relaxed ||
+                !flat_desc_resolver_.resolve_mapped_va_span(
+                    pass->as_nr, base_page, max_span, VULKEND_ACCESS_READ, false,
+                    nullptr, nullptr, &span)) {
+                span = 0u;
+                while (span < max_span) {
+                    vulkend_page_info_t cpi{};
+                    if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page + span, &cpi) ||
+                        (cpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                        break;
+                    }
+                    span += 4096u;
                 }
-                span += 4096u;
             }
             if (span > 0u) {
                 (void)stage_bda_pages_ro(pass->as_nr, base_page, span, stats);
@@ -8013,27 +8025,47 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             if (va < 0x10000ULL || (va & 3ULL) != 0ULL) continue;
             const uint64_t base_page = va & ~0xFFFULL;
             vulkend_page_info_t fpi{};
-            if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page, &fpi) ||
-                (fpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
-                continue;
-            }
-            uint64_t tmp_uma_bda = 0ULL;
-            const bool is_uma_page = env_.uma_zerocopy && !imported_slabs_.empty() &&
-                                     resolve_uma_bda(fpi.host_ptr, &tmp_uma_bda) && tmp_uma_bda != 0ULL;
-            const size_t max_frag_fau_span = is_uma_page ? (16u * 1024u * 1024u) : (256u * 1024u);
             size_t span = 0;
             constexpr uint64_t kUserVaHi = 0x800000000000ULL;
-            while (span < max_frag_fau_span) {
-                const uint64_t cur_va = base_page + span;
-                if (base_page < kUserVaHi && cur_va >= kUserVaHi) {
-                    break;
+            uint32_t f_perms = 0u;
+            void *f_host = nullptr;
+            size_t flat_span = 0u;
+            const size_t max_probe_span = (base_page < kUserVaHi)
+                ? static_cast<size_t>(std::min<uint64_t>(16u * 1024u * 1024u, kUserVaHi - base_page))
+                : (16u * 1024u * 1024u);
+            if (mmu_relaxed &&
+                flat_desc_resolver_.resolve_mapped_va_span(
+                    pass->as_nr, base_page, max_probe_span, VULKEND_ACCESS_READ, false,
+                    &f_perms, &f_host, &flat_span) &&
+                flat_span >= 4096u) {
+                fpi.perm_flags = f_perms;
+                fpi.host_ptr = f_host;
+                uint64_t tmp_uma_bda = 0ULL;
+                const bool is_uma_page = env_.uma_zerocopy && !imported_slabs_.empty() &&
+                                         resolve_uma_bda(fpi.host_ptr, &tmp_uma_bda) && tmp_uma_bda != 0ULL;
+                const size_t max_frag_fau_span = is_uma_page ? (16u * 1024u * 1024u) : (256u * 1024u);
+                span = std::min(flat_span, max_frag_fau_span) & ~size_t{0xFFFu};
+            } else {
+                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page, &fpi) ||
+                    (fpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                    continue;
                 }
-                vulkend_page_info_t pchk{};
-                if (!vulkend_mem_probe_page(mem_, pass->as_nr, cur_va, &pchk) ||
-                    (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
-                    break;
+                uint64_t tmp_uma_bda = 0ULL;
+                const bool is_uma_page = env_.uma_zerocopy && !imported_slabs_.empty() &&
+                                         resolve_uma_bda(fpi.host_ptr, &tmp_uma_bda) && tmp_uma_bda != 0ULL;
+                const size_t max_frag_fau_span = is_uma_page ? (16u * 1024u * 1024u) : (256u * 1024u);
+                while (span < max_frag_fau_span) {
+                    const uint64_t cur_va = base_page + span;
+                    if (base_page < kUserVaHi && cur_va >= kUserVaHi) {
+                        break;
+                    }
+                    vulkend_page_info_t pchk{};
+                    if (!vulkend_mem_probe_page(mem_, pass->as_nr, cur_va, &pchk) ||
+                        (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                        break;
+                    }
+                    span += 4096u;
                 }
-                span += 4096u;
             }
             if (span == 0) continue;
             bool already_staged = false;
@@ -8203,29 +8235,45 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 prof_totals_.fau_bda_skip_hits++;
                 continue;
             }
-            vulkend_page_info_t pi{};
-            if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page, &pi) ||
-                (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
-                continue;
-            }
-            uint64_t uma_bda0 = 0;
-            const bool is_uma = resolve_uma_bda(pi.host_ptr, &uma_bda0);
             constexpr size_t kMaxFauUmaSpan = 64u * 1024u * 1024u;
             constexpr size_t kMaxFauCopySpan = 32u * 1024u * 1024u;
-            const size_t max_span = is_uma ? kMaxFauUmaSpan : kMaxFauCopySpan;
             constexpr uint64_t kUserVaHi = 0x800000000000ULL;
             size_t span = 0;
-            while (span < max_span) {
-                const uint64_t cur_va = base_page + span;
-                if (base_page < kUserVaHi && cur_va >= kUserVaHi) {
-                    break;
+            void *f_host = nullptr;
+            size_t flat_span = 0u;
+            const size_t max_probe_span = (base_page < kUserVaHi)
+                ? static_cast<size_t>(std::min<uint64_t>(kMaxFauUmaSpan, kUserVaHi - base_page))
+                : kMaxFauUmaSpan;
+            if (mmu_relaxed &&
+                flat_desc_resolver_.resolve_mapped_va_span(
+                    pass->as_nr, base_page, max_probe_span, VULKEND_ACCESS_READ, false,
+                    nullptr, &f_host, &flat_span) &&
+                flat_span >= 4096u) {
+                uint64_t uma_bda0 = 0;
+                const bool is_uma = resolve_uma_bda(f_host, &uma_bda0);
+                const size_t max_span = is_uma ? kMaxFauUmaSpan : kMaxFauCopySpan;
+                span = std::min(flat_span, max_span) & ~size_t{0xFFFu};
+            } else {
+                vulkend_page_info_t pi{};
+                if (!vulkend_mem_probe_page(mem_, pass->as_nr, base_page, &pi) ||
+                    (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                    continue;
                 }
-                vulkend_page_info_t pchk{};
-                if (!vulkend_mem_probe_page(mem_, pass->as_nr, cur_va, &pchk) ||
-                    (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
-                    break;
+                uint64_t uma_bda0 = 0;
+                const bool is_uma = resolve_uma_bda(pi.host_ptr, &uma_bda0);
+                const size_t max_span = is_uma ? kMaxFauUmaSpan : kMaxFauCopySpan;
+                while (span < max_span) {
+                    const uint64_t cur_va = base_page + span;
+                    if (base_page < kUserVaHi && cur_va >= kUserVaHi) {
+                        break;
+                    }
+                    vulkend_page_info_t pchk{};
+                    if (!vulkend_mem_probe_page(mem_, pass->as_nr, cur_va, &pchk) ||
+                        (pchk.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                        break;
+                    }
+                    span += 4096u;
                 }
-                span += 4096u;
             }
             if (span > 0u) {
                 (void)stage_bda_pages_ro(pass->as_nr, base_page, span, stats);

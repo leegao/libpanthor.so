@@ -241,6 +241,58 @@ int main() {
         std::abort();
     }
 
+    /* v234 S4C.2: Range-based BDA probe_run (O(1) 4 MiB L2 jump, arena exclusion,
+     * perm boundary, clear_va_range readable_count consistency) & is_contig_registered. */
+    {
+        constexpr uint32_t kRunAs = 7u;
+        constexpr uint64_t kRunVa = 0x0000500000000000ULL;
+        constexpr uint64_t kRunBda = 0x0000008000000000ULL;
+        constexpr size_t kTwoL2Plus = (2u * 1024u + 17u) * 4096u; /* 8 MiB + 68 KiB */
+        if (!vulkend_mem_bda_register(mem, kRunAs, kRunVa, kTwoL2Plus, kRunBda,
+                                      VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) {
+            std::fprintf(stderr, "FAIL: v234 BDA register failed\n");
+            std::abort();
+        }
+        uint64_t first_bda = 0ULL;
+        size_t got_run = vulkend_mem_bda_probe_run(
+            mem, kRunAs, kRunVa, 16u * 1024u * 1024u, VULKEND_ACCESS_READ, 0ULL, 0ULL, &first_bda);
+        if (got_run != kTwoL2Plus || first_bda != kRunBda) {
+            std::fprintf(stderr, "FAIL: v234 probe_run expected %zu got %zu (bda=0x%llx)\n",
+                         kTwoL2Plus, got_run, static_cast<unsigned long long>(first_bda));
+            std::abort();
+        }
+        if (!vulkend_mem_bda_is_contig_registered(
+                mem, kRunAs, kRunVa, kTwoL2Plus, kRunBda,
+                VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) {
+            std::fprintf(stderr, "FAIL: v234 is_contig_registered missed full range\n");
+            std::abort();
+        }
+        /* Arena exclusion stops right before excluded BDA page. */
+        const uint64_t excl_lo = kRunBda + 4096ULL * 10u;
+        const uint64_t excl_hi = excl_lo + 4096ULL * 4u;
+        got_run = vulkend_mem_bda_probe_run(
+            mem, kRunAs, kRunVa, kTwoL2Plus, VULKEND_ACCESS_READ, excl_lo, excl_hi, nullptr);
+        if (got_run != 4096u * 10u) {
+            std::fprintf(stderr, "FAIL: v234 probe_run arena exclusion expected 40960 got %zu\n", got_run);
+            std::abort();
+        }
+        /* Clear one page inside L2 #0 and verify readable_count prevents false O(1) 4 MiB jump. */
+        vulkend_mem_bda_clear_va_range(mem, kRunAs, kRunVa + 4096ULL * 500u, 4096u);
+        got_run = vulkend_mem_bda_probe_run(
+            mem, kRunAs, kRunVa, kTwoL2Plus, VULKEND_ACCESS_READ, 0ULL, 0ULL, nullptr);
+        if (got_run != 4096u * 500u) {
+            std::fprintf(stderr, "FAIL: v234 probe_run post-clear expected %u got %zu\n",
+                         4096u * 500u, got_run);
+            std::abort();
+        }
+        if (vulkend_mem_bda_is_contig_registered(
+                mem, kRunAs, kRunVa, kTwoL2Plus, kRunBda, VULKEND_ACCESS_READ)) {
+            std::fprintf(stderr, "FAIL: v234 is_contig_registered false-positive after clear\n");
+            std::abort();
+        }
+        vulkend_mem_bda_clear_as(mem, kRunAs);
+    }
+
     /* Phase 2A.2: >128 MiB (144 MiB = 36,864 pages across 36 scattered 4 MiB L2 chunks)
      * 2-level GPU radix page table + 3-level 64-bit BDA linked-list pointer chasing. */
     constexpr uint32_t kNumChunks = 36u;

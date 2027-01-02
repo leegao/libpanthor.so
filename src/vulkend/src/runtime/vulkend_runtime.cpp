@@ -2604,6 +2604,7 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
                 ? static_cast<double>(prof_totals_.srdt_audit_payload_bytes) /
                       static_cast<double>(prof_totals_.srdt_audit_lookups)
                 : 0.0)
+        << ",\"flat_va_span_hits\":" << flat_desc_resolver_.get_stats().mapped_va_span_hits
         << ",\"trace_t0_us\":" << trace_t0_us_
         << "}}\n";
     ofs << "]}\n";
@@ -2640,7 +2641,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "comp_g2g_bda=%llu bda_tbl_reuse=%llu rt_preload_ww=%llu srdt_hits=%llu srdt_misses=%llu srdt_bg_hits=%llu tex_mip_ww=%llu "
                      "gpu_pt_maps=%llu gpu_pt_unmaps=%llu gpu_pt_l2=%llu gpu_pt_ssbo_hits=%llu gpu_pt_unmap_waits=%llu "
                      "relaxed_maps=%llu relaxed_def_unmaps=%llu relaxed_reclaim=%llu relaxed_disc_rt=%llu relaxed_bp_waits=%llu "
-                     "flat_desc_hits=%llu bo_alias_hits=%llu flat_srdt_gen_hits=%llu flat_desc_bind_hits=%llu flat_host_span_hits=%llu flat_surf_zc_r=%llu flat_surf_zc_w=%llu "
+                     "flat_desc_hits=%llu bo_alias_hits=%llu flat_srdt_gen_hits=%llu flat_desc_bind_hits=%llu flat_host_span_hits=%llu flat_va_span_hits=%llu flat_surf_zc_r=%llu flat_surf_zc_w=%llu "
                      "rt_preload_uma_g2g=%llu uma_cpu_sync=%llu gpu_desc_walk=%llu "
                      "reused_img_bar=%llu same_layout_bar=%llu bda_faults=%llu uma_async_va_flushes=%llu uma_va_flush_lf_skips=%llu arena_wraps=%llu arena_slot_reclaims=%llu compact_bda_persist=%llu cmd_state_skips=%llu srdt_miss_cold=%llu srdt_miss_pay=%llu srdt_evicts=%llu "
                      "flush_sync_wait=%llu flush_compute=%llu flush_present=%llu flush_arena_full=%llu flush_external=%llu "
@@ -2757,6 +2758,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.relaxed_srdt_gen_hits),
                      static_cast<unsigned long long>(prof_totals_.relaxed_desc_bind_hits),
                      static_cast<unsigned long long>(prof_totals_.relaxed_host_span_hits),
+                     static_cast<unsigned long long>(flat_desc_resolver_.get_stats().mapped_va_span_hits),
                      static_cast<unsigned long long>(flat_desc_resolver_.get_stats().surf_zc_reads),
                      static_cast<unsigned long long>(flat_desc_resolver_.get_stats().surf_zc_writes),
                      static_cast<unsigned long long>(prof_totals_.rt_preload_uma_g2g),
@@ -7177,9 +7179,12 @@ bool VulkanRuntime::stage_bda_pages_ro(uint32_t as_nr, uint64_t guest_va,
         if (lookup_contig_run_fast_locked(as_nr, page_base, page_end,
                                           VULKEND_ACCESS_READ, &pt_bda, &pt_bytes) &&
             pt_bytes >= static_cast<size_t>(page_end - page_base)) {
-            vulkend_mem_bda_register(mem_, as_nr, page_base, pt_bytes, pt_bda,
-                                     VULKEND_ACCESS_READ);
-            prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
+            if (!vulkend_mem_bda_is_contig_registered(mem_, as_nr, page_base, pt_bytes,
+                                                      pt_bda, VULKEND_ACCESS_READ)) {
+                vulkend_mem_bda_register(mem_, as_nr, page_base, pt_bytes, pt_bda,
+                                         VULKEND_ACCESS_READ);
+                prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
+            }
             if (!relaxed_fast) prof_totals_.gpu_pt_ssbo_hits++;
             return true;
         }
@@ -7307,11 +7312,15 @@ bool VulkanRuntime::stage_bda_pages_rw(uint32_t as_nr, uint64_t guest_va,
                                           VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE,
                                           &pt_bda, &pt_bytes) &&
             pt_bytes >= static_cast<size_t>(page_end - page_base)) {
-            vulkend_mem_bda_register(mem_, as_nr, page_base, pt_bytes, pt_bda,
-                                     VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+            if (!vulkend_mem_bda_is_contig_registered(mem_, as_nr, page_base, pt_bytes,
+                                                      pt_bda,
+                                                      VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) {
+                vulkend_mem_bda_register(mem_, as_nr, page_base, pt_bytes, pt_bda,
+                                         VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
+                prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
+            }
             record_uma_write_range_locked(as_nr, page_base, pt_bytes);
             batch_.has_pending_compute_writes = true;
-            prof_totals_.uma_zerocopy_pages += (pt_bytes >> 12);
             if (!relaxed_fast) prof_totals_.gpu_pt_ssbo_hits++;
             return true;
         }
@@ -7647,10 +7656,60 @@ void VulkanRuntime::stage_indirect_bda_ptrs(uint32_t as_nr, std::vector<BatchedS
     const uint32_t kMaxContigRunPages = allow_rw ? 4096u : 256u; /* Up to 16 MiB (compute) / 1 MiB (gfx) per buffer */
     uint32_t discovered = 0u;
 
+    const bool relaxed_fast = (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED);
+    const uint64_t arena_lo = arena_.slab_bda;
+    const uint64_t arena_hi = (arena_.slab_bda != 0ULL) ? (arena_.slab_bda + arena_.capacity) : 0ULL;
+
     auto try_stage_cand = [&](uint64_t cand) {
         if (discovered >= kMaxDiscoveredPages) return;
         if (cand < 0x10000ULL || cand >= (1ULL << 48)) return;
         const uint64_t page_va = cand & ~0xFFFULL;
+        if (relaxed_fast) {
+            uint32_t base_perms = 0u;
+            size_t mapped_bytes = 0u;
+            const size_t max_bytes = static_cast<size_t>(kMaxContigRunPages) * 4096u;
+            if (flat_desc_resolver_.resolve_mapped_va_span(
+                    as_nr, page_va, max_bytes, VULKEND_ACCESS_READ, allow_rw,
+                    &base_perms, nullptr, &mapped_bytes) &&
+                mapped_bytes >= 4096u) {
+                const bool is_rw = allow_rw && ((base_perms & VULKEND_ACCESS_WRITE) != 0u);
+                const uint32_t total_pages = static_cast<uint32_t>(mapped_bytes >> 12);
+                uint32_t scanned = 0u;
+                while (scanned < total_pages && discovered < kMaxDiscoveredPages) {
+                    const uint64_t cur_va = page_va + static_cast<uint64_t>(scanned) * 4096ULL;
+                    const size_t rem_bytes = static_cast<size_t>(total_pages - scanned) * 4096u;
+                    const size_t uma_reg = vulkend_mem_bda_probe_run(
+                        mem_, as_nr, cur_va, rem_bytes, VULKEND_ACCESS_READ,
+                        arena_lo, arena_hi, nullptr);
+                    if (uma_reg >= 4096u) {
+                        if (is_rw) {
+                            record_uma_write_range_locked(as_nr, cur_va, uma_reg);
+                            batch_.has_pending_compute_writes = true;
+                        }
+                        scanned += static_cast<uint32_t>(uma_reg >> 12);
+                        continue;
+                    }
+                    uint64_t existing = 0ULL;
+                    if (vulkend_mem_bda_probe(mem_, as_nr, cur_va, VULKEND_ACCESS_READ, &existing) &&
+                        existing != 0ULL) {
+                        ++scanned;
+                        continue;
+                    }
+                    const uint32_t budget =
+                        std::min<uint32_t>(total_pages - scanned, kMaxDiscoveredPages - discovered);
+                    if (budget == 0u) break;
+                    const size_t run_bytes = static_cast<size_t>(budget) * 4096u;
+                    if (is_rw) {
+                        (void)stage_bda_pages_rw(as_nr, cur_va, run_bytes, ssbos, stats);
+                    } else {
+                        (void)stage_bda_pages_ro(as_nr, cur_va, run_bytes, stats);
+                    }
+                    discovered += budget;
+                    scanned += budget;
+                }
+                return;
+            }
+        }
         vulkend_page_info_t pi{};
         if (!vulkend_mem_probe_page(mem_, as_nr, page_va, &pi) ||
             (pi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
@@ -9011,13 +9070,19 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             ((job.spd.binary_va - base_page) + job.spd.code.size() + 0xFFFULL) & ~0xFFFULL, 4096u);
         const size_t max_span = std::min<size_t>(std::max<size_t>(min_span + 4096u, 65536u), 262144u);
         size_t span = 0u;
-        while (span < max_span) {
-            vulkend_page_info_t cpi{};
-            if (!vulkend_mem_probe_page(mem_, job.as_nr, base_page + span, &cpi) ||
-                (cpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
-                break;
+        if (panthor_get_mmu_mode() != PANTHOR_MMU_MODE_RELAXED ||
+            !flat_desc_resolver_.resolve_mapped_va_span(
+                job.as_nr, base_page, max_span, VULKEND_ACCESS_READ, false,
+                nullptr, nullptr, &span)) {
+            span = 0u;
+            while (span < max_span) {
+                vulkend_page_info_t cpi{};
+                if (!vulkend_mem_probe_page(mem_, job.as_nr, base_page + span, &cpi) ||
+                    (cpi.perm_flags & VULKEND_ACCESS_READ) == 0u) {
+                    break;
+                }
+                span += 4096u;
             }
-            span += 4096u;
         }
         if (span > 0u) {
             (void)stage_bda_pages_ro(job.as_nr, base_page, span, stats);
@@ -9071,16 +9136,57 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
             const uint32_t page_perms = pi.perm_flags & (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE);
             constexpr size_t kMaxFauUmaSpan = 64u * 1024u * 1024u;
             constexpr size_t kMaxFauCopySpan = 32u * 1024u * 1024u;
-            /* Fast O(1) persistent GPU PT path before falling back to 4KB page-by-page walk. */
-            if (env_.persistent_gpu_pt && env_.uma_zerocopy &&
-                job.as_nr < kMaxGpuPtAs && gpu_pts_[job.as_nr] && gpu_pts_[job.as_nr]->initialized()) {
+            /* Fast O(1)/O(log N) path: FlatDescriptorResolver (relaxed) or PersistentGpuPageTable (strict).
+             * v234 S4C.1/S4C.2: Wire relaxed_fast here (previously skipped because gpu_pts_ is uninitialized
+             * in relaxed mode) and use vulkend_mem_bda_probe_run() + resolve_mapped_va_span() to skip
+             * already-staged multi-MiB spans in O(1) instead of 4 KiB page-by-page probing. */
+            const bool relaxed_fau = (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED);
+            const bool has_gpu_pt = (env_.persistent_gpu_pt && job.as_nr < kMaxGpuPtAs &&
+                                     gpu_pts_[job.as_nr] && gpu_pts_[job.as_nr]->initialized());
+            if ((relaxed_fau || has_gpu_pt) && env_.uma_zerocopy) {
                 uint64_t cur_va = base_page;
-                const uint64_t end_va = base_page + kMaxFauUmaSpan;
+                uint64_t end_va = base_page + kMaxFauUmaSpan;
+                if (relaxed_fau) {
+                    size_t mapped_span = 0u;
+                    if (flat_desc_resolver_.resolve_mapped_va_span(
+                            job.as_nr, base_page, kMaxFauUmaSpan, page_perms,
+                            /*exact_rw_match=*/true, nullptr, nullptr, &mapped_span) &&
+                        mapped_span >= 4096u) {
+                        end_va = base_page + static_cast<uint64_t>(mapped_span);
+                    }
+                }
+                const uint64_t arena_lo = arena_.slab_bda;
+                const uint64_t arena_hi =
+                    (arena_.slab_bda != 0ULL) ? (arena_.slab_bda + arena_.capacity) : 0ULL;
                 bool used_pt = false;
                 while (cur_va < end_va) {
+                    uint64_t run_limit = end_va;
+                    for (const auto &existing : batch_.ssbos) {
+                        if (existing.as_nr == job.as_nr) {
+                            const uint64_t ex_lo = existing.guest_va & ~0xFFFULL;
+                            if (ex_lo > cur_va && ex_lo < run_limit) {
+                                run_limit = ex_lo;
+                            }
+                        }
+                    }
                     uint64_t skip_to = 0ULL;
                     bool in_ssbos = false;
                     if (page_already_staged(cur_va, &skip_to, &in_ssbos)) {
+                        if (relaxed_fau && !in_ssbos) {
+                            /* end_va is already bounded by exact_rw_match mapped span. */
+                            const size_t rem_bytes = static_cast<size_t>(run_limit - cur_va);
+                            const size_t reg_run = vulkend_mem_bda_probe_run(
+                                mem_, job.as_nr, cur_va, rem_bytes, VULKEND_ACCESS_READ,
+                                arena_lo, arena_hi, nullptr);
+                            const size_t step = (reg_run >= 4096u) ? reg_run : 4096u;
+                            if ((page_perms & VULKEND_ACCESS_WRITE) != 0u) {
+                                record_uma_write_range_locked(job.as_nr, cur_va, step);
+                                batch_.has_pending_compute_writes = true;
+                            }
+                            cur_va += static_cast<uint64_t>(step);
+                            used_pt = true;
+                            continue;
+                        }
                         vulkend_page_info_t ps{};
                         if (!vulkend_mem_probe_page(mem_, job.as_nr, cur_va, &ps) ||
                             (ps.perm_flags & (VULKEND_ACCESS_READ | VULKEND_ACCESS_WRITE)) != page_perms) {
@@ -9094,15 +9200,6 @@ bool VulkanRuntime::exec_compute(const vulkend::gpu::DecodedComputeJob &job_in,
                         cur_va = next_pos;
                         used_pt = true;
                         continue;
-                    }
-                    uint64_t run_limit = end_va;
-                    for (const auto &existing : batch_.ssbos) {
-                        if (existing.as_nr == job.as_nr) {
-                            const uint64_t ex_lo = existing.guest_va & ~0xFFFULL;
-                            if (ex_lo > cur_va && ex_lo < run_limit) {
-                                run_limit = ex_lo;
-                            }
-                        }
                     }
                     uint64_t pt_bda = 0ULL;
                     size_t pt_bytes = 0u;

@@ -98,6 +98,7 @@ struct FlatDescResolverStats {
     uint64_t misses = 0ULL;
     uint64_t contig_run_hits = 0ULL;
     uint64_t host_span_hits = 0ULL;
+    uint64_t mapped_va_span_hits = 0ULL;
     uint64_t bo_id_hits = 0ULL;
     uint64_t write_gen_bumps = 0ULL;
     uint64_t desc_bind_hits = 0ULL;
@@ -208,6 +209,22 @@ public:
                            size_t *out_avail_bytes) const;
 
     /**
+     * v234 S4C.1: Resolves the contiguous mapped guest-VA span starting at
+     * `start_va` (up to `max_bytes`), coalescing adjacent spans whose
+     * permissions satisfy `required_perms` (and optionally match the first
+     * span's READ|WRITE permission mask when `exact_rw_match` is true).
+     * Replaces 4 KiB per-page vulkend_mem_probe_page() loops in relaxed mode.
+     */
+    bool resolve_mapped_va_span(uint32_t as_nr,
+                                uint64_t start_va,
+                                size_t max_bytes,
+                                uint32_t required_perms,
+                                bool exact_rw_match,
+                                uint32_t *out_perm_flags,
+                                void **out_host_ptr,
+                                size_t *out_span_bytes) const;
+
+    /**
      * S3.2 / S3.3: Resolves stable BO identity (bo_id, bo_offset, write_gen) for a guest VA.
      */
     bool lookup_bo_identity(uint32_t as_nr,
@@ -265,6 +282,7 @@ private:
     mutable uint64_t misses_ = 0ULL;
     mutable uint64_t contig_run_hits_ = 0ULL;
     mutable uint64_t host_span_hits_ = 0ULL;
+    mutable uint64_t mapped_va_span_hits_ = 0ULL;
     mutable uint64_t bo_id_hits_ = 0ULL;
     uint64_t write_gen_bumps_ = 0ULL;
     mutable uint64_t desc_bind_hits_ = 0ULL;

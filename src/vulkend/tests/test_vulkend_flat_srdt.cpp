@@ -309,6 +309,40 @@ static void test_v232_lazy_uma_backfill_and_concurrent_maps() {
     std::printf("  [PASS] test_v232_lazy_uma_backfill_and_concurrent_maps\n");
 }
 
+static void test_v234_resolve_mapped_va_span() {
+    using vulkend::runtime::FlatDescriptorResolver;
+    FlatDescriptorResolver r;
+    alignas(4096) uint8_t h0[8192]{};
+    alignas(4096) uint8_t h1[8192]{};
+    alignas(4096) uint8_t h2[4096]{};
+    // Map two adjacent RW spans (even with disjoint host pointers) followed by an RO span, then a gap.
+    r.map_span(/*as_nr=*/2u, 0x10000000ULL, 8192u, h0, VK_NULL_HANDLE, 0ULL, 0u, 1ULL, 0x3u, 0ULL);
+    r.map_span(/*as_nr=*/2u, 0x10002000ULL, 8192u, h1, VK_NULL_HANDLE, 0ULL, 0u, 2ULL, 0x3u, 0ULL);
+    r.map_span(/*as_nr=*/2u, 0x10004000ULL, 4096u, h2, VK_NULL_HANDLE, 0ULL, 0u, 3ULL, 0x1u, 0ULL);
+
+    uint32_t perms = 0u;
+    void *hp = nullptr;
+    size_t span = 0u;
+    // Non-exact RW match coalesces all 3 readable spans (8K + 8K + 4K = 20K).
+    assert(r.resolve_mapped_va_span(2u, 0x10000000ULL, 65536u, 0x1u, false, &perms, &hp, &span));
+    assert(perms == 0x3u && hp == h0 && span == 20480u);
+
+    // Exact RW match stops at the RW->RO boundary (8K + 8K = 16K).
+    assert(r.resolve_mapped_va_span(2u, 0x10000000ULL, 65536u, 0x1u, true, &perms, &hp, &span));
+    assert(perms == 0x3u && hp == h0 && span == 16384u);
+
+    // max_bytes clamping from mid-span offset.
+    assert(r.resolve_mapped_va_span(2u, 0x10001000ULL, 8192u, 0x1u, false, &perms, &hp, &span));
+    assert(hp == h0 + 4096u && span == 8192u);
+
+    // Unmapped VA returns false.
+    assert(!r.resolve_mapped_va_span(2u, 0x10005000ULL, 4096u, 0x1u, false, &perms, &hp, &span));
+
+    // Telemetry counter increments on hits.
+    assert(r.get_stats().mapped_va_span_hits == 3ULL);
+    std::printf("  [PASS] test_v234_resolve_mapped_va_span\n");
+}
+
 int main() {
     std::printf("Running Sprint 3/v231 test_vulkend_flat_srdt...\n");
     test_direct_buffer_binding_and_mru();
@@ -317,6 +351,7 @@ int main() {
     test_desc_binding_cache_and_host_span();
     test_scoped_tls_flat_resolver_and_zc_counters();
     test_v232_lazy_uma_backfill_and_concurrent_maps();
+    test_v234_resolve_mapped_va_span();
     test_live_relaxed_device_smoke();
     std::printf("ALL test_vulkend_flat_srdt checks PASSED.\n");
     return 0;
