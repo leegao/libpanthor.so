@@ -236,6 +236,7 @@ def _collect_run_metrics(run_dir: Path, rc: int, elapsed_s: float) -> Dict[str, 
         "gpu_pt_unmap_waits": _to_int(prof.get("gpu_pt_unmap_waits")),
         "relaxed_maps": _to_int(prof.get("relaxed_maps")),
         "flat_desc_hits": _to_int(prof.get("flat_desc_hits")),
+        "spv_disk_hits": _to_int(prof.get("spv_disk_hits")),
         "mmu_lpae_walks": _to_int(prof.get("mmu_lpae_walks")),
         "mmu_tlb_misses": _to_int(prof.get("mmu_tlb_misses")),
     }
@@ -300,6 +301,8 @@ def _build_summary_md(report: Dict[str, Any]) -> str:
         f"- **Host ICD:** `{report['host']}`",
         f"- **Build dir:** `{report['build_dir']}`",
         f"- **Screenshots:** `disabled`",
+        f"- **Warmup:** `{report.get('warmup', False)}`",
+        f"- **SPV cache dir:** `{report.get('spv_cache_dir') or 'disabled'}`",
         "",
     ]
 
@@ -338,6 +341,7 @@ def _build_summary_md(report: Dict[str, Any]) -> str:
                 f"| `[kernel.kallsyms]` | {_fmt_num(s.get('kernel_kallsyms_pct'), '%')} | {_fmt_num(r.get('kernel_kallsyms_pct'), '%')} | {_pct_change(s.get('kernel_kallsyms_pct'), r.get('kernel_kallsyms_pct'))} |",
                 f"| `fence_wait_ms` | {_fmt_num(s.get('fence_wait_ms'), ' ms')} | {_fmt_num(r.get('fence_wait_ms'), ' ms')} | {_pct_change(s.get('fence_wait_ms'), r.get('fence_wait_ms'))} |",
                 f"| `shader_lift_ms` | {_fmt_num(s.get('shader_lift_ms'), ' ms')} | {_fmt_num(r.get('shader_lift_ms'), ' ms')} | {_pct_change(s.get('shader_lift_ms'), r.get('shader_lift_ms'))} |",
+                f"| `spv_disk_hits` | {_fmt_num(s.get('spv_disk_hits'))} | {_fmt_num(r.get('spv_disk_hits'))} | — |",
                 f"| `gpu_pt_maps` | {_fmt_num(s.get('gpu_pt_maps'))} | {_fmt_num(r.get('gpu_pt_maps'))} | — |",
                 f"| `gpu_pt_unmap_waits` | {_fmt_num(s.get('gpu_pt_unmap_waits'))} | {_fmt_num(r.get('gpu_pt_unmap_waits'))} | — |",
                 f"| `mmu_lpae_walks` | {_fmt_num(s.get('mmu_lpae_walks'))} | {_fmt_num(r.get('mmu_lpae_walks'))} | — |",
@@ -408,6 +412,10 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--archive", default=None, help="Output .tar.xz path (default: <out-dir>.tar.xz).")
     p.add_argument("--traces", default="all", help="Primary profiled traces: 'all', 'none', or comma list (son,going_under).")
     p.add_argument("--suite-traces", default="all", help="Suite traces: 'all', 'none', or comma list.")
+    p.add_argument("--modes", default="strict,relaxed", help="MMU modes to run (comma list, default: strict,relaxed).")
+    p.add_argument("--warmup", action="store_true", help="Run an unmeasured warmup pass before each measured primary replay.")
+    p.add_argument("--warmup-suite", action="store_true", help="Also run an unmeasured warmup pass before each suite replay.")
+    p.add_argument("--spv-cache-dir", default=None, help="Enable VULKEND_SPV_DISK_CACHE=1 and set VULKEND_SPV_CACHE_DIR to this path.")
     p.add_argument("--timeout", type=int, default=180, help="Per-replay timeout in seconds (default: 180).")
     p.add_argument("--jobs", type=int, default=os.cpu_count() or 4, help="Parallel build jobs.")
     p.add_argument("--skip-build", action="store_true", help="Skip cmake --build step.")
@@ -441,16 +449,33 @@ def main() -> int:
 
     primary = _select_traces(args.traces, PRIMARY_TRACES)
     suite = [] if args.skip_suite else _select_traces(args.suite_traces, SUITE_TRACES)
+    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    for m in modes:
+        if m not in ("strict", "relaxed"):
+            print(f"[local-verify] ERROR: invalid mode '{m}' (expected strict or relaxed)", file=sys.stderr)
+            return 2
+
+    spv_cache_dir: Optional[Path] = None
+    spv_flags: List[str] = []
+    if args.spv_cache_dir:
+        spv_cache_dir = Path(args.spv_cache_dir).resolve()
+        spv_flags = [
+            "--spv-disk-cache",
+            "--env", f"VULKEND_SPV_CACHE_DIR={spv_cache_dir}",
+        ]
 
     print(f"[local-verify] commit={git['short']} dirty={git['dirty']} host={args.host}")
     print(f"[local-verify] out_dir={out_dir}")
     print(f"[local-verify] archive={archive_path} (screenshots=OFF, include_perf_data={args.include_perf_data})")
+    print(f"[local-verify] modes={modes} warmup={args.warmup} spv_cache_dir={spv_cache_dir or 'disabled'}")
     print(f"[local-verify] primary={[t[0] for t in primary]} suite={[t[0] for t in suite]}")
 
     if args.dry_run:
         print("[local-verify] DRY RUN: exiting without executing.")
         return 0
 
+    if spv_cache_dir is not None:
+        spv_cache_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     report: Dict[str, Any] = {
         "timestamp": ts,
@@ -458,6 +483,9 @@ def main() -> int:
         "host": args.host,
         "build_dir": str(build_dir),
         "screenshots": False,
+        "warmup": args.warmup,
+        "spv_cache_dir": str(spv_cache_dir) if spv_cache_dir else None,
+        "modes": modes,
         "primary": {},
         "suite": {},
         "sprint5": {},
@@ -504,7 +532,27 @@ def main() -> int:
             print(f"[local-verify] [SKIP] primary {name}: missing {trace_path}", flush=True)
             continue
         pair: Dict[str, Any] = {}
-        for mode in ("strict", "relaxed"):
+        for mode in modes:
+            warmup_info: Optional[Dict[str, Any]] = None
+            if args.warmup:
+                warm_dir = out_dir / "warmup" / f"{name}_{mode}"
+                warm_cmd = [
+                    sys.executable, str(FPS_PY), str(trace_path),
+                    "--driver", "panvk",
+                    "--host", args.host,
+                    "--frames", frames,
+                    "--out-dir", str(warm_dir),
+                    "--env", "VULKEND_PERSISTENT_GPU_PT=1",
+                    "--env", f"PANTHOR_MMU_MODE={mode}",
+                    "--env", "PAN_MESA_DEBUG=nocrc",
+                    *spv_flags,
+                    "--timeout", str(args.timeout),
+                ]
+                print(f"[local-verify] Warmup primary {name} ({mode}, unmeasured, screenshots=OFF)...", flush=True)
+                wrc, wdt, _ = _run_cmd(warm_cmd, log_path=out_dir / "warmup" / f"{name}_{mode}_stdout.log")
+                warmup_info = {"rc": wrc, "elapsed_s": wdt}
+                print(f"[local-verify]   warmup {name} ({mode}): rc={wrc} {wdt:.2f}s", flush=True)
+
             run_dir = out_dir / "primary" / f"{name}_{mode}"
             cmd = [
                 sys.executable, str(FPS_PY), str(trace_path),
@@ -518,16 +566,21 @@ def main() -> int:
                 "--env", "VULKEND_PROFILE_FINE=1",
                 "--env", f"PANTHOR_MMU_MODE={mode}",
                 "--env", "PAN_MESA_DEBUG=nocrc",
+                *spv_flags,
                 "--timeout", str(args.timeout),
             ]
             print(f"[local-verify] Running primary {name} ({mode}, profile=True, screenshots=OFF)...", flush=True)
             rc, dt, _ = _run_cmd(cmd, log_path=out_dir / "primary" / f"{name}_{mode}_stdout.log")
             metrics = _collect_run_metrics(run_dir, rc, dt)
+            if warmup_info is not None:
+                metrics["warmup"] = warmup_info
             pair[mode] = metrics
             print(
                 f"[local-verify]   {name} ({mode}): rc={rc} {dt:.2f}s "
                 f"total={_fmt_num(metrics['total_s'], 's')} "
                 f"kallsyms={_fmt_num(metrics['kernel_kallsyms_pct'], '%')} "
+                f"shader_lift={_fmt_num(metrics['shader_lift_ms'], 'ms')} "
+                f"spv_hits={metrics['spv_disk_hits']} "
                 f"walks={metrics['mmu_lpae_walks']} gpt_maps={metrics['gpu_pt_maps']} "
                 f"waits={metrics['gpu_pt_unmap_waits']}",
                 flush=True,
@@ -541,7 +594,23 @@ def main() -> int:
             print(f"[local-verify] [SKIP] suite {name}: missing {trace_path}", flush=True)
             continue
         pair = {}
-        for mode in ("strict", "relaxed"):
+        for mode in modes:
+            if args.warmup_suite:
+                warm_dir = out_dir / "warmup_suite" / f"{name}_{mode}"
+                warm_cmd = [
+                    sys.executable, str(FPS_PY), str(trace_path),
+                    "--driver", "panvk",
+                    "--host", args.host,
+                    "--frames", frames,
+                    "--out-dir", str(warm_dir),
+                    "--env", "VULKEND_PERSISTENT_GPU_PT=1",
+                    "--env", f"PANTHOR_MMU_MODE={mode}",
+                    "--env", "PAN_MESA_DEBUG=nocrc",
+                    *spv_flags,
+                    "--timeout", str(args.timeout),
+                ]
+                _run_cmd(warm_cmd, log_path=out_dir / "warmup_suite" / f"{name}_{mode}_stdout.log")
+
             run_dir = out_dir / "suite" / f"{name}_{mode}"
             cmd = [
                 sys.executable, str(FPS_PY), str(trace_path),
@@ -554,6 +623,7 @@ def main() -> int:
                 "--env", "VULKEND_PROFILE_FINE=1",
                 "--env", f"PANTHOR_MMU_MODE={mode}",
                 "--env", "PAN_MESA_DEBUG=nocrc",
+                *spv_flags,
                 "--timeout", str(args.timeout),
             ]
             if args.profile_suite:
