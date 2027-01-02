@@ -589,6 +589,9 @@ bool VulkanRuntime::create_device() {
         }
         max_desc_set_ssbo_dynamic_ = props.limits.maxDescriptorSetStorageBuffersDynamic;
         is_llvmpipe_ = (std::strstr(props.deviceName, "llvmpipe") != nullptr);
+        env_.gpu_afbc_encode = (env_.gpu_afbc_encode_override >= 0)
+            ? (env_.gpu_afbc_encode_override != 0)
+            : !is_llvmpipe_;
         is_mesa_22_llvmpipe_ = is_llvmpipe_ &&
             (std::strstr(props.deviceName, "LLVM 15.") != nullptr ||
              std::strstr(props.deviceName, "LLVM 14.") != nullptr ||
@@ -2170,6 +2173,12 @@ void VulkanRuntime::init_env_config() {
     env_.demand_d2h = env_bool("VULKEND_DEMAND_D2H", false);
     env_.async_sync = env_bool("VULKEND_ASYNC_SYNC", true);
     env_.gpu_detile = env_bool("VULKEND_GPU_DETILE", true);
+    if (const char *v = std::getenv("VULKEND_GPU_AFBC_ENCODE")) {
+        env_.gpu_afbc_encode_override = (v[0] != '\0' && v[0] != '0' && v[0] != 'f' && v[0] != 'F') ? 1 : 0;
+    } else {
+        env_.gpu_afbc_encode_override = -1;
+    }
+    env_.gpu_afbc_encode = (env_.gpu_afbc_encode_override == 1);
     env_.spv_disk_cache = env_bool("VULKEND_SPV_DISK_CACHE", false);
     env_.srdt_audit = env_bool("VULKEND_SRDT_AUDIT", false);
     env_.trace_subspans = env_bool("VULKEND_TRACE_SUBSPANS", false);
@@ -2618,6 +2627,15 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"afbc_gpu_dec_rej_ytr\":" << prof_totals_.afbc_gpu_dec_rej_ytr
         << ",\"afbc_gpu_dec_rej_delta\":" << prof_totals_.afbc_gpu_dec_rej_delta
         << ",\"afbc_gpu_dec_rej_mips\":" << prof_totals_.afbc_gpu_dec_rej_mips
+        << ",\"afbc_gpu_dec_hits\":" << prof_totals_.afbc_gpu_dec_hits
+        << ",\"afbc_gpu_enc_hits\":" << prof_totals_.afbc_gpu_enc_hits
+        << ",\"afbc_gpu_enc_rej_bounds\":" << prof_totals_.afbc_gpu_enc_rej_bounds
+        << ",\"afbc_gpu_enc_rej_other\":" << prof_totals_.afbc_gpu_enc_rej_other
+        << ",\"bo_clamp_overlap_skips\":" << prof_totals_.bo_clamp_overlap_skips
+        << ",\"sync_submit_rb0_count\":" << prof_totals_.sync_submit_rb0_count
+        << ",\"sync_submit_rb0_ms\":" << prof_totals_.sync_submit_rb0_ms
+        << ",\"d2h_gpu_copy_wait_ms\":" << prof_totals_.d2h_gpu_copy_wait_ms
+        << ",\"d2h_cpu_encode_ms\":" << prof_totals_.d2h_cpu_encode_ms
         << ",\"trace_t0_us\":" << trace_t0_us_
         << "}}\n";
     ofs << "]}\n";
@@ -2662,7 +2680,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
                      "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu desc_parse_net=%.2fms exec_gfx=%.2fms mmu_tlb_hits=%llu mmu_tlb_misses=%llu mmu_lpae_walks=%llu tex_comp_flush_skips=%llu vb_comp_flush_skips=%llu tex_slice_uma_skips=%llu "
-                     "fmt_alias_g2g_hits=%llu mip_g2g_copy_hits=%llu pre_tex_flushes=%llu afbc_gpu_dec_rej_tiled=%llu afbc_gpu_dec_rej_ytr=%llu afbc_gpu_dec_rej_delta=%llu afbc_gpu_dec_rej_mips=%llu",
+                     "fmt_alias_g2g_hits=%llu mip_g2g_copy_hits=%llu pre_tex_flushes=%llu afbc_gpu_dec_rej_tiled=%llu afbc_gpu_dec_rej_ytr=%llu afbc_gpu_dec_rej_delta=%llu afbc_gpu_dec_rej_mips=%llu afbc_gpu_dec_hits=%llu afbc_gpu_enc_hits=%llu afbc_gpu_enc_rej_bounds=%llu bo_clamp_overlap_skips=%llu sync_submit_rb0=%llu(%.2fms) d2h_wait=%.2fms d2h_enc=%.2fms",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2845,7 +2863,15 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.afbc_gpu_dec_rej_tiled),
                      static_cast<unsigned long long>(prof_totals_.afbc_gpu_dec_rej_ytr),
                      static_cast<unsigned long long>(prof_totals_.afbc_gpu_dec_rej_delta),
-                     static_cast<unsigned long long>(prof_totals_.afbc_gpu_dec_rej_mips));
+                     static_cast<unsigned long long>(prof_totals_.afbc_gpu_dec_rej_mips),
+                     static_cast<unsigned long long>(prof_totals_.afbc_gpu_dec_hits),
+                     static_cast<unsigned long long>(prof_totals_.afbc_gpu_enc_hits),
+                     static_cast<unsigned long long>(prof_totals_.afbc_gpu_enc_rej_bounds),
+                     static_cast<unsigned long long>(prof_totals_.bo_clamp_overlap_skips),
+                     static_cast<unsigned long long>(prof_totals_.sync_submit_rb0_count),
+                     prof_totals_.sync_submit_rb0_ms,
+                     prof_totals_.d2h_gpu_copy_wait_ms,
+                     prof_totals_.d2h_cpu_encode_ms);
         if (prof_totals_.uma_cpu_sync_waits > 0u) {
             std::fprintf(stderr, " uma_sync_sites=");
             bool first_site = true;
@@ -5673,6 +5699,13 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             prof_totals_.readback_ms += rb_ms;
         }
         prof_totals_.d2h_readback_ms += rb_ms;
+        if (pending_surface_wbs.empty()) {
+            prof_totals_.sync_submit_rb0_count++;
+            prof_totals_.sync_submit_rb0_ms += sub_ms;
+        } else {
+            prof_totals_.d2h_gpu_copy_wait_ms += static_cast<double>(wait_cpu_us) / 1000.0;
+            prof_totals_.d2h_cpu_encode_ms += rb_ms;
+        }
         if (tracing_enabled() && (rb_bytes > 0u || !pending_surface_wbs.empty() || unique_ssbo_count > 0u)) {
             const uint64_t ts_rb0 = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(t_sub1.time_since_epoch()).count());

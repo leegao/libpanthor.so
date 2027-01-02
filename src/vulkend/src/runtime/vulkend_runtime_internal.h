@@ -937,6 +937,16 @@ struct VulkendProfTotals {
     uint64_t afbc_gpu_dec_rej_ytr = 0;
     uint64_t afbc_gpu_dec_rej_delta = 0;
     uint64_t afbc_gpu_dec_rej_mips = 0;
+    /* v238 Sprint 2: GPU AFBC_TILED+YTR decode/encode, BO-clamp overlap, & rb==0 sync telemetry */
+    uint64_t afbc_gpu_dec_hits = 0;
+    uint64_t afbc_gpu_enc_hits = 0;
+    uint64_t afbc_gpu_enc_rej_bounds = 0;
+    uint64_t afbc_gpu_enc_rej_other = 0;
+    uint64_t bo_clamp_overlap_skips = 0;
+    uint64_t sync_submit_rb0_count = 0;
+    double sync_submit_rb0_ms = 0.0;
+    double d2h_gpu_copy_wait_ms = 0.0;
+    double d2h_cpu_encode_ms = 0.0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
     double gpu_pass_ms[6] = {};
     uint64_t gpu_pass_count[6] = {};
@@ -1004,6 +1014,8 @@ struct VulkendEnvConfig {
     bool demand_d2h = false;
     bool async_sync = true;
     bool gpu_detile = true;
+    int gpu_afbc_encode_override = -1; /* -1: auto (!is_llvmpipe_), 0: off, 1: on */
+    bool gpu_afbc_encode = false;
     bool spv_disk_cache = true;
     bool srdt_audit = false;
     std::string trace_json_path;
@@ -1588,7 +1600,7 @@ private:
     void collect_dirty_resident_overlapping_locked(uint32_t as_nr,
                                                    uint64_t guest_va,
                                                    size_t size_bytes,
-                                                   std::vector<ResidentSurfaceKey> *out_keys) const;
+                                                   std::vector<ResidentSurfaceKey> *out_keys);
     bool collect_compute_overlapping_surfaces_locked(const vulkend::gpu::DecodedComputeJob &job,
                                                      ComputeOverlapInfo *out) const;
     void destroy_resident_surfaces_locked();
@@ -1815,6 +1827,7 @@ private:
                                      uint32_t width, uint32_t height, uint32_t bpp,
                                      uint32_t linear_row_stride,
                                      uint32_t body_off_bytes,
+                                     uint32_t flags,
                                      vulkend_stats_t *stats);
 
     std::unordered_map<uint64_t, VkRenderPass> render_pass_cache_;

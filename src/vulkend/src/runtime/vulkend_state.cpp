@@ -3109,6 +3109,7 @@ bool VulkanRuntime::dispatch_gpu_afbc_op_locked(VkCommandBuffer cmd,
                                                 uint32_t width, uint32_t height, uint32_t bpp,
                                                 uint32_t linear_row_stride,
                                                 uint32_t body_off_bytes,
+                                                uint32_t flags,
                                                 vulkend_stats_t *stats) {
     if (cmd == VK_NULL_HANDLE || (bpp != 4u && bpp != 8u && bpp != 16u) ||
         (linear_row_stride & 3u) != 0u || (body_off_bytes & 3u) != 0u ||
@@ -3141,7 +3142,18 @@ bool VulkanRuntime::dispatch_gpu_afbc_op_locked(VkCommandBuffer cmd,
         writes[i].pBufferInfo = &buf_infos[i];
     }
     vk_.update_desc_sets(device_, 2u, writes, 0u, nullptr);
-    emit_full_barrier_locked(cmd);
+    if (vk_.cmd_pipeline_barrier) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = is_encode ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_HOST_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vk_.cmd_pipeline_barrier(
+            cmd,
+            is_encode ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_HOST_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 1, &mb, 0, nullptr, 0, nullptr);
+    } else {
+        emit_full_barrier_locked(cmd);
+    }
     VkPipeline pipe = is_encode ? afbc_encode_pipe_ : afbc_decode_pipe_;
     vk_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vk_.cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tile_pipe_layout_, 0u, 1u, &ds, 0u, nullptr);
@@ -3154,6 +3166,7 @@ bool VulkanRuntime::dispatch_gpu_afbc_op_locked(VkCommandBuffer cmd,
     pc.tiles_x = tiles_x;
     pc.linear_row_words = linear_row_stride / 4u;
     pc.body_off_words = body_off_bytes / 4u;
+    pc.flags = flags;
     vk_.cmd_push_constants(cmd, tile_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
     vk_.cmd_dispatch(cmd, tiles_x, tiles_y, 1u);
     if (stats) stats->gpu_tile_dispatches++;
@@ -3554,22 +3567,73 @@ bool VulkanRuntime::try_g2g_sync_overlapping_surfaces_locked(
 
 void VulkanRuntime::collect_dirty_resident_overlapping_locked(
     uint32_t as_nr, uint64_t guest_va, size_t size_bytes,
-    std::vector<ResidentSurfaceKey> *out_keys) const {
+    std::vector<ResidentSurfaceKey> *out_keys) {
     if (!out_keys || guest_va == 0u || resident_surfaces_.empty()) return;
-    const size_t span = (size_bytes > 0u) ? size_bytes : 1u;
+    const size_t raw_span = (size_bytes > 0u) ? size_bytes : 1u;
+    size_t span = raw_span;
+    uint64_t q_bo_id = 0ULL;
+    const bool relaxed = (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED);
+    if (relaxed) {
+        uint64_t q_bo_off = 0ULL, q_wgen = 0ULL;
+        if (flat_desc_resolver_.lookup_bo_identity(as_nr, guest_va, &q_bo_id, &q_bo_off, &q_wgen) &&
+            q_bo_id != 0ULL) {
+            void *q_hp = nullptr;
+            size_t q_avail = 0u;
+            if (flat_desc_resolver_.resolve_host_span(as_nr, guest_va, 1u, 0u, &q_hp, &q_avail) &&
+                q_avail > 0u && q_avail < span) {
+                span = q_avail;
+            }
+        }
+    }
+    const uint64_t raw_end_va = (UINT64_MAX - guest_va < raw_span) ? UINT64_MAX : (guest_va + raw_span);
     const uint64_t end_va = (UINT64_MAX - guest_va < span) ? UINT64_MAX : (guest_va + span);
     for (const auto &kv : resident_surfaces_) {
         const ResidentSurfaceEntry &e = kv.second;
         if (!e.dirty_on_gpu || e.key.as_nr != as_nr) continue;
-        size_t e_bytes = calc_resident_surface_bytes(e);
-        if (e_bytes == 0u) {
-            e_bytes = static_cast<size_t>(e.key.width) * e.key.height * std::max<uint32_t>(e.bpp, 1u);
+        size_t raw_e_bytes = calc_resident_surface_bytes(e);
+        if (raw_e_bytes == 0u) {
+            raw_e_bytes = static_cast<size_t>(e.key.width) * e.key.height * std::max<uint32_t>(e.bpp, 1u);
+        }
+        const uint64_t raw_e_end = (UINT64_MAX - e.key.guest_va < raw_e_bytes) ? UINT64_MAX : (e.key.guest_va + raw_e_bytes);
+        /* v238 S2.3: Two surfaces bound to distinct Panthor BOs cannot alias in guest memory,
+         * even if padded AFBC layout size spills a few KiB past a tightly-sized BO boundary. */
+        if (relaxed && q_bo_id != 0ULL && e.flat_bo_id != 0ULL && q_bo_id != e.flat_bo_id) {
+            if (guest_va < raw_e_end && e.key.guest_va < raw_end_va) {
+                prof_totals_.bo_clamp_overlap_skips++;
+            }
+            continue;
+        }
+        size_t e_bytes = raw_e_bytes;
+        /* v238 S2.3: PanVK sizes AFBC_TILED sub-allocations using unpadded header rows aligned to
+         * 4 KiB (safe_cap = align4k(sb_cols*sb_rows*16) + sb_cols*sb_rows*256*bpp), e.g. 0x1010000
+         * for 1920x1080x8bpp vs padded 0x1012000. Clamp resident AFBC_TILED span to safe_cap so
+         * adjacent sub-allocated images in the same slab BO do not trigger false pre_tex_flushes. */
+        if (static_cast<vulkend_block_format_t>(e.key.block_format) == VULKEND_BLOCK_AFBC_TILED &&
+            e.afbc_desc.sb_size == VULKEND_AFBC_SB_16X16 && e.bpp > 0u &&
+            e.key.width > 0u && e.key.height > 0u) {
+            const uint32_t sb_cols = (e.key.width + 15u) / 16u;
+            const uint32_t sb_rows = (e.key.height + 15u) / 16u;
+            const size_t unpadded_body = ((static_cast<size_t>(sb_cols) * sb_rows * 16u) + 4095u) & ~size_t{4095u};
+            const size_t safe_cap = unpadded_body + static_cast<size_t>(sb_cols) * sb_rows * 256u * e.bpp;
+            if (safe_cap > 0u && safe_cap < e_bytes) {
+                e_bytes = safe_cap;
+            }
+        }
+        if (relaxed && e.flat_bo_id != 0ULL) {
+            void *e_hp = nullptr;
+            size_t e_avail = 0u;
+            if (flat_desc_resolver_.resolve_host_span(as_nr, e.key.guest_va, 1u, 0u, &e_hp, &e_avail) &&
+                e_avail > 0u && e_avail < e_bytes) {
+                e_bytes = e_avail;
+            }
         }
         const uint64_t e_end = (UINT64_MAX - e.key.guest_va < e_bytes) ? UINT64_MAX : (e.key.guest_va + e_bytes);
         if (guest_va < e_end && e.key.guest_va < end_va) {
             if (std::find(out_keys->begin(), out_keys->end(), e.key) == out_keys->end()) {
                 out_keys->push_back(e.key);
             }
+        } else if (guest_va < raw_e_end && e.key.guest_va < raw_end_va) {
+            prof_totals_.bo_clamp_overlap_skips++;
         }
     }
 }
@@ -3924,31 +3988,66 @@ bool VulkanRuntime::flush_dirty_resident_surfaces_locked(
                     }
                 }
             }
-        } else if (env_.gpu_detile &&
-                   static_cast<vulkend_block_format_t>(e.key.block_format) == VULKEND_BLOCK_AFBC &&
-                   e.afbc_desc.sb_size == VULKEND_AFBC_SB_16X16 &&
-                   !e.afbc_desc.ytr && !e.afbc_desc.tiled_headers && !e.afbc_desc.split_block &&
-                   (e.bpp == 4u || e.bpp == 8u || e.bpp == 16u)) {
-            vulkend_afbc_desc_t ad = e.afbc_desc;
-            ad.width = e.key.width;
-            ad.height = e.key.height;
-            ad.bpp = e.bpp;
-            size_t hdr_b = 0, body_off = 0, total_b = 0;
-            if (vulkend_afbc_calc_layout(&ad, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE &&
-                total_b > 0u && (body_off & 3u) == 0u) {
-                ArenaAllocation afbc_rb{};
-                if (arena_alloc(total_b, 64u, &afbc_rb, stats)) {
-                    if (dispatch_gpu_afbc_op_locked(
-                            cmd, /*is_encode=*/true,
-                            rb.buffer, rb.offset, tight_bytes,
-                            afbc_rb.buffer, afbc_rb.offset, total_b,
-                            e.key.width, e.key.height, e.bpp, e.key.width * e.bpp,
-                            static_cast<uint32_t>(body_off), stats)) {
-                        swb.tiled_readback = afbc_rb;
-                        swb.tiled_bytes = total_b;
-                        swb.already_tiled = true;
+        } else if (env_.gpu_detile && env_.gpu_afbc_encode &&
+                   (static_cast<vulkend_block_format_t>(e.key.block_format) == VULKEND_BLOCK_AFBC ||
+                    static_cast<vulkend_block_format_t>(e.key.block_format) == VULKEND_BLOCK_AFBC_TILED)) {
+            if (e.afbc_desc.sb_size == VULKEND_AFBC_SB_16X16 &&
+                (e.bpp == 4u || e.bpp == 8u || e.bpp == 16u)) {
+                vulkend_afbc_desc_t ad = e.afbc_desc;
+                ad.width = e.key.width;
+                ad.height = e.key.height;
+                ad.bpp = e.bpp;
+                if (static_cast<vulkend_block_format_t>(e.key.block_format) == VULKEND_BLOCK_AFBC_TILED) {
+                    ad.tiled_headers = true;
+                }
+                size_t hdr_b = 0, body_off = 0, total_b = 0;
+                if (vulkend_afbc_calc_layout(&ad, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE &&
+                    total_b > 0u) {
+                    const size_t dst_body =
+                        (e.row_stride >= hdr_b && e.row_stride != 0u)
+                            ? static_cast<size_t>(e.row_stride)
+                            : body_off;
+                    const size_t enc_total = dst_body + (total_b - body_off);
+                    bool bounds_ok = ((dst_body & 3u) == 0u);
+                    if (bounds_ok && ad.tiled_headers && dst_body == body_off) {
+                        const uint32_t sb_cols = (ad.width + 15u) / 16u;
+                        const uint32_t sb_rows = (ad.height + 15u) / 16u;
+                        const size_t unpadded_hdr = static_cast<size_t>(sb_cols) * sb_rows * 16u;
+                        const size_t unpadded_body = (unpadded_hdr + 4095u) & ~size_t{4095u};
+                        const size_t safe_cap = unpadded_body + (total_b - body_off);
+                        if (enc_total > safe_cap) {
+                            /* PanVK sub-allocates adjacent AFBC_TILED images inside a single slab BO
+                             * at unpadded_body + raw_body (safe_cap) spacing (e.g. 0x1010000 for
+                             * 1920x1080x8bpp). Never allow uncompressed GPU encode to exceed safe_cap,
+                             * even if the enclosing slab BO has more bytes; fall back to CPU
+                             * vulkend_afbc_encode_bounded() so delta compression keeps the write <= safe_cap. */
+                            bounds_ok = false;
+                        }
+                    }
+                    if (!bounds_ok) {
+                        prof_totals_.afbc_gpu_enc_rej_bounds++;
+                    } else {
+                        ArenaAllocation afbc_rb{};
+                        if (arena_alloc(enc_total, 64u, &afbc_rb, stats)) {
+                            const uint32_t afbc_flags =
+                                (ad.tiled_headers ? kAfbcFlagTiledHeaders : 0u) |
+                                ((ad.ytr && e.bpp == 4u) ? kAfbcFlagYtr : 0u);
+                            if (dispatch_gpu_afbc_op_locked(
+                                    cmd, /*is_encode=*/true,
+                                    rb.buffer, rb.offset, tight_bytes,
+                                    afbc_rb.buffer, afbc_rb.offset, enc_total,
+                                    e.key.width, e.key.height, e.bpp, e.key.width * e.bpp,
+                                    static_cast<uint32_t>(dst_body), afbc_flags, stats)) {
+                                swb.tiled_readback = afbc_rb;
+                                swb.tiled_bytes = enc_total;
+                                swb.already_tiled = true;
+                                prof_totals_.afbc_gpu_enc_hits++;
+                            }
+                        }
                     }
                 }
+            } else {
+                prof_totals_.afbc_gpu_enc_rej_other++;
             }
         }
         out_wbs->push_back(swb);
@@ -5054,9 +5153,17 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 const uint32_t tex_bh = (tfmt.is_compressed && tfmt.block_h > 1u) ? tfmt.block_h : 1u;
                 const uint32_t gw = (td.width + tex_bw - 1u) / tex_bw;
                 const uint32_t gh = (td.height + tex_bh - 1u) / tex_bh;
-                const size_t tbytes = surface_guest_byte_size(
+                size_t tbytes = surface_guest_byte_size(
                     eff_bf, &td.afbc_desc, gw, gh, tfmt.bytes_per_block,
                     (eff_bf == VULKEND_BLOCK_AFBC || eff_bf == VULKEND_BLOCK_AFBC_TILED) ? 0u : td.row_stride);
+                if (eff_bf == VULKEND_BLOCK_AFBC_TILED && td.afbc_desc.sb_size == VULKEND_AFBC_SB_16X16 &&
+                    tfmt.bytes_per_block > 0u && gw > 0u && gh > 0u) {
+                    const uint32_t sc = (gw + 15u) / 16u;
+                    const uint32_t sr = (gh + 15u) / 16u;
+                    const size_t ub = ((static_cast<size_t>(sc) * sr * 16u) + 4095u) & ~size_t{4095u};
+                    const size_t scap = ub + static_cast<size_t>(sc) * sr * 256u * tfmt.bytes_per_block;
+                    if (scap > 0u && scap < tbytes) tbytes = scap;
+                }
                 const size_t before_pf = pre_flush_keys.size();
                 collect_dirty_resident_overlapping_locked(pass->as_nr, td.guest_va, tbytes, &pre_flush_keys);
                 if (env_.exec_debug >= 2 && pre_flush_keys.size() > before_pf) {
@@ -5236,6 +5343,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
         size_t afbc_src_bytes = 0;
         uint32_t afbc_bpp = 0;
         uint32_t afbc_body_off = 0;
+        uint32_t afbc_flags = 0;
     };
     std::vector<PendingImgUpload> uploads;
     struct PendingMsaaTexExtract {
@@ -6086,74 +6194,104 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             ArenaAllocation afbc_src_alloc{};
             size_t afbc_src_bytes = 0;
             uint32_t afbc_body_off = 0;
+            uint32_t afbc_dec_flags = 0;
             const bool is_any_afbc_tex =
                 (td.block_format == VULKEND_BLOCK_AFBC || td.block_format == VULKEND_BLOCK_AFBC_TILED);
             if (env_.gpu_detile && !dump_enabled && !sw_decode_etc2 && is_any_afbc_tex) {
-                if (td.block_format == VULKEND_BLOCK_AFBC_TILED || td.afbc_desc.tiled_headers) {
-                    prof_totals_.afbc_gpu_dec_rej_tiled++;
-                } else if (mips > 1u || total_slices > 1u) {
+                if (mips > 1u || total_slices > 1u) {
                     prof_totals_.afbc_gpu_dec_rej_mips++;
-                } else if (td.afbc_desc.ytr || td.afbc_desc.split_block ||
-                           td.afbc_desc.sb_size != VULKEND_AFBC_SB_16X16) {
+                } else if (td.afbc_desc.sb_size != VULKEND_AFBC_SB_16X16 ||
+                           (tfmt.bytes_per_block != 4u && tfmt.bytes_per_block != 8u && tfmt.bytes_per_block != 16u)) {
                     prof_totals_.afbc_gpu_dec_rej_ytr++;
                 }
             }
             if (env_.gpu_detile && !dump_enabled && !sw_decode_etc2 &&
-                td.block_format == VULKEND_BLOCK_AFBC && total_slices == 1u && mips == 1u &&
+                is_any_afbc_tex && total_slices == 1u && mips == 1u &&
                 td.afbc_desc.sb_size == VULKEND_AFBC_SB_16X16 &&
-                !td.afbc_desc.ytr && !td.afbc_desc.tiled_headers && !td.afbc_desc.split_block &&
                 (tfmt.bytes_per_block == 4u || tfmt.bytes_per_block == 8u || tfmt.bytes_per_block == 16u)) {
                 vulkend_afbc_desc_t ad = td.afbc_desc;
                 ad.width = td.width; ad.height = td.height; ad.bpp = tfmt.bytes_per_block;
+                if (td.block_format == VULKEND_BLOCK_AFBC_TILED) ad.tiled_headers = true;
                 size_t hdr_b = 0, body_off = 0, total_b = 0;
                 if (vulkend_afbc_calc_layout(&ad, &hdr_b, &body_off, &total_b) == VULKEND_FAULT_NONE &&
                     total_b > 0u && (body_off & 3u) == 0u) {
-                    /* v236 S4C.3a: In relaxed mode, scan AFBC headers in-place via zero-copy
-                     * host span before allocating/copying total_b (avoids 8 MiB wasted copy on
-                     * 1080p delta-compressed surfaces that fall back to CPU decode). */
+                    /* v236 S4C.3a + v238 S2.1: Scan AFBC (linear or 8x8 tiled) headers in-place via
+                     * zero-copy host span, computing exact max_end so tightly-sized PanVK AFBC_TILED
+                     * BOs never over-read past BO end and solid superblocks skip unused tail copies. */
                     const uint8_t *afbc_src_ptr = nullptr;
+                    size_t src_avail = 0u;
                     bool afbc_zc_span = false;
                     std::vector<uint8_t> raw_afbc;
                     if (panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED) {
                         void *hptr = nullptr;
                         size_t avail = 0u;
                         if (flat_desc_resolver_.resolve_host_span(
-                                pass->as_nr, td.guest_va, total_b, VULKEND_ACCESS_READ, &hptr, &avail) &&
-                            hptr != nullptr && avail >= total_b) {
+                                pass->as_nr, td.guest_va, hdr_b, VULKEND_ACCESS_READ, &hptr, &avail) &&
+                            hptr != nullptr && avail >= hdr_b) {
                             afbc_src_ptr = static_cast<const uint8_t *>(hptr);
+                            src_avail = avail;
                             afbc_zc_span = true;
                         }
                     }
                     if (!afbc_src_ptr) {
-                        raw_afbc.resize(total_b);
-                        if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va, raw_afbc.data(), total_b, VULKEND_ACCESS_READ).ok) {
+                        size_t try_sz = total_b;
+                        raw_afbc.resize(try_sz);
+                        if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va, raw_afbc.data(), try_sz, VULKEND_ACCESS_READ).ok) {
                             afbc_src_ptr = raw_afbc.data();
+                            src_avail = try_sz;
+                        } else if (ad.tiled_headers) {
+                            const uint32_t sc = (td.width + 15u) / 16u;
+                            const uint32_t sr = (td.height + 15u) / 16u;
+                            const size_t up_body = ((static_cast<size_t>(sc) * sr * 16u) + 4095u) & ~size_t{4095u};
+                            const size_t tight_sz = up_body + (total_b - body_off);
+                            if (tight_sz >= hdr_b && tight_sz < total_b) {
+                                raw_afbc.resize(tight_sz);
+                                if (vulkend_mem_read(mem_, pass->as_nr, td.guest_va, raw_afbc.data(), tight_sz, VULKEND_ACCESS_READ).ok) {
+                                    afbc_src_ptr = raw_afbc.data();
+                                    src_avail = tight_sz;
+                                }
+                            }
                         }
                     }
                     if (afbc_src_ptr) {
                         const uint32_t sb_cols = (td.width + 15u) / 16u;
                         const uint32_t sb_rows = (td.height + 15u) / 16u;
-                        const uint32_t num_sb = sb_cols * sb_rows;
+                        const size_t sb_raw_bytes = 256u * tfmt.bytes_per_block;
+                        size_t max_end = hdr_b;
                         bool all_gpu_ok = true;
-                        for (uint32_t si = 0; si < num_sb; ++si) {
-                            uint32_t hw[4] = {};
-                            std::memcpy(hw, afbc_src_ptr + static_cast<size_t>(si) * 16u, 16u);
-                            const bool is_solid = (tfmt.bytes_per_block == 4u) &&
-                                                  (hw[0] == 0xFFFFFFFFu || (hw[0] == 0u && hw[1] == 0u));
-                            const bool is_raw = (hw[1] == 0x41041041u && hw[2] == 0x10410410u && hw[3] == 0x04104104u &&
-                                                 (hw[0] & 3u) == 0u &&
-                                                 static_cast<size_t>(hw[0]) + 256u * tfmt.bytes_per_block <= total_b);
-                            if (!is_solid && !is_raw) { all_gpu_ok = false; break; }
+                        for (uint32_t sby = 0u; sby < sb_rows && all_gpu_ok; ++sby) {
+                            for (uint32_t sbx = 0u; sbx < sb_cols; ++sbx) {
+                                const uint32_t hidx = vulkend_afbc_header_index(sbx, sby, sb_cols, ad.tiled_headers);
+                                const size_t hoff = static_cast<size_t>(hidx) * 16u;
+                                if (hoff + 16u > src_avail) { all_gpu_ok = false; break; }
+                                uint32_t hw[4] = {};
+                                std::memcpy(hw, afbc_src_ptr + hoff, 16u);
+                                const bool is_solid = (tfmt.bytes_per_block == 4u) &&
+                                                      (hw[0] == 0xFFFFFFFFu || (hw[0] == 0u && hw[1] == 0u));
+                                if (is_solid) continue;
+                                const size_t sb_end = static_cast<size_t>(hw[0]) + sb_raw_bytes;
+                                const bool is_raw = (hw[1] == 0x41041041u && hw[2] == 0x10410410u && hw[3] == 0x04104104u &&
+                                                     (hw[0] & 3u) == 0u &&
+                                                     sb_end >= static_cast<size_t>(hw[0]) &&
+                                                     sb_end <= src_avail);
+                                if (!is_raw) { all_gpu_ok = false; break; }
+                                if (sb_end > max_end) max_end = sb_end;
+                            }
                         }
                         if (!all_gpu_ok) {
                             prof_totals_.afbc_gpu_dec_rej_delta++;
                         }
-                        if (all_gpu_ok && arena_alloc(total_b, 64u, &afbc_src_alloc, stats)) {
-                            std::memcpy(afbc_src_alloc.cpu_ptr, afbc_src_ptr, total_b);
+                        const size_t copy_bytes = (max_end + 3u) & ~size_t{3u};
+                        if (all_gpu_ok && copy_bytes <= src_avail &&
+                            arena_alloc(copy_bytes, 64u, &afbc_src_alloc, stats)) {
+                            std::memcpy(afbc_src_alloc.cpu_ptr, afbc_src_ptr, copy_bytes);
                             if (afbc_zc_span) flat_desc_resolver_.note_surf_zc_read();
-                            afbc_src_bytes = total_b;
+                            afbc_src_bytes = copy_bytes;
                             afbc_body_off = static_cast<uint32_t>(body_off);
+                            afbc_dec_flags = (ad.tiled_headers ? kAfbcFlagTiledHeaders : 0u) |
+                                             ((ad.ytr && tfmt.bytes_per_block == 4u) ? kAfbcFlagYtr : 0u);
                             use_gpu_afbc_dec = true;
+                            prof_totals_.afbc_gpu_dec_hits++;
                         }
                     }
                 }
@@ -6306,6 +6444,7 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 up.afbc_src_bytes = afbc_src_bytes;
                 up.afbc_bpp = tfmt.bytes_per_block;
                 up.afbc_body_off = afbc_body_off;
+                up.afbc_flags = afbc_dec_flags;
             }
             up.dst_is_reused =
                 (cache_dst == nullptr) || (cache_dst->current_layout != VK_IMAGE_LAYOUT_UNDEFINED);
@@ -9847,8 +9986,19 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     up.afbc_src.buffer, up.afbc_src.offset, up.afbc_src_bytes,
                     up.staging.buffer, up.staging.offset, up.staging.size,
                     up.width, up.height, up.afbc_bpp, up.width * up.afbc_bpp,
-                    up.afbc_body_off, stats);
-                emit_full_barrier_locked(cmd);
+                    up.afbc_body_off, up.afbc_flags, stats);
+                if (vk_.cmd_pipeline_barrier) {
+                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                    vk_.cmd_pipeline_barrier(
+                        cmd,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, 1, &mb, 0, nullptr, 0, nullptr);
+                } else {
+                    emit_full_barrier_locked(cmd);
+                }
             }
             /* Synchronize against prior reads/writes on reused resident or pooled images
              * (even with oldLayout=UNDEFINED) to prevent WAR/WAW races across async slots on RADV. */

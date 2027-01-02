@@ -186,6 +186,7 @@ def _parse_fps_metrics(run_dir: Path) -> Dict[str, Optional[float]]:
         "total_s": None,
         "load_s": None,
         "avg_fps_no_f1": None,
+        "active_fps_no_f1": None,
         "ttff_ms": None,
     }
     for fname in ("replay_timestamped.log", "replay.log"):
@@ -210,6 +211,22 @@ def _parse_fps_metrics(run_dir: Path) -> Dict[str, Optional[float]]:
             out["avg_fps_no_f1"] = float(m_fps.group(1))
         if m_ttff:
             out["ttff_ms"] = float(m_ttff.group(1))
+    fps_json = run_dir / "fps_report.json"
+    if fps_json.is_file():
+        try:
+            fdata = json.loads(fps_json.read_text(encoding="utf-8", errors="replace"))
+            frames = fdata.get("frames") or fdata.get("frame_times_ms") or []
+            durs = []
+            for idx, fr in enumerate(frames):
+                if idx == 0:
+                    continue
+                ms = fr.get("duration_ms") if isinstance(fr, dict) else fr
+                if isinstance(ms, (int, float)) and ms >= 1.0:
+                    durs.append(float(ms))
+            if durs:
+                out["active_fps_no_f1"] = round(1000.0 / (sum(durs) / len(durs)), 2)
+        except Exception:
+            pass
     return out
 
 
@@ -222,6 +239,7 @@ def _collect_run_metrics(run_dir: Path, rc: int, elapsed_s: float) -> Dict[str, 
         "total_s": fps["total_s"],
         "load_s": fps["load_s"],
         "avg_fps_no_f1": fps["avg_fps_no_f1"],
+        "active_fps_no_f1": fps["active_fps_no_f1"],
         "ttff_ms": fps["ttff_ms"],
         "kernel_kallsyms_pct": _parse_perf_dso_pct(run_dir, "[kernel.kallsyms]"),
         "afbc_encode_impl_pct": _parse_afbc_pct(run_dir),
@@ -239,6 +257,15 @@ def _collect_run_metrics(run_dir: Path, rc: int, elapsed_s: float) -> Dict[str, 
         "spv_disk_hits": _to_int(prof.get("spv_disk_hits")),
         "mmu_lpae_walks": _to_int(prof.get("mmu_lpae_walks")),
         "mmu_tlb_misses": _to_int(prof.get("mmu_tlb_misses")),
+        "d2h_readback_ms": _to_float(prof.get("d2h_readback")),
+        "pre_tex_flushes": _to_int(prof.get("pre_tex_flushes")),
+        "fmt_alias_g2g_hits": _to_int(prof.get("fmt_alias_g2g_hits")),
+        "afbc_gpu_dec_hits": _to_int(prof.get("afbc_gpu_dec_hits")),
+        "afbc_gpu_enc_hits": _to_int(prof.get("afbc_gpu_enc_hits")),
+        "afbc_gpu_dec_rej_tiled": _to_int(prof.get("afbc_gpu_dec_rej_tiled")),
+        "bo_clamp_overlap_skips": _to_int(prof.get("bo_clamp_overlap_skips")),
+        "d2h_wait_ms": _to_float(prof.get("d2h_wait")),
+        "d2h_enc_ms": _to_float(prof.get("d2h_enc")),
     }
 
 
@@ -424,6 +451,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--profile-suite", action="store_true", help="Also run --profile on suite traces (slower).")
     p.add_argument("--include-perf-data", action="store_true", help="Include raw perf.data files in the .tar.xz archive.")
     p.add_argument("--dry-run", action="store_true", help="Print planned actions without executing replays/builds.")
+    p.add_argument("--compare", default=None, help="Path to a baseline summary.json to append a Markdown A/B comparison table.")
+    p.add_argument("--compare-only", default=None, help="Compare --compare <baseline_summary.json> against this summary.json and exit.")
     return p.parse_args()
 
 
@@ -437,8 +466,51 @@ def _select_traces(spec: str, catalog: List[Tuple[str, str, str]]) -> List[Tuple
     return [item for item in catalog if item[0] in wanted]
 
 
+
+def _build_compare_md(base_report: Dict[str, Any], cur_report: Dict[str, Any]) -> str:
+    lines: List[str] = []
+    b_sha = base_report.get("git_short", "base")
+    c_sha = cur_report.get("git_short", "current")
+    lines.append(f"## Baseline Comparison (`{b_sha}` -> `{c_sha}`, `relaxed`)")
+    lines.append("")
+    lines.append("| Trace | Metric | Baseline | Current | Delta |")
+    lines.append("| :--- | :--- | ---: | ---: | ---: |")
+    b_prim = base_report.get("primary", {})
+    c_prim = cur_report.get("primary", {})
+    for trace in sorted(set(b_prim.keys()) | set(c_prim.keys())):
+        bm = (b_prim.get(trace) or {}).get("relaxed") or {}
+        cm = (c_prim.get(trace) or {}).get("relaxed") or {}
+        if not bm and not cm:
+            continue
+        for label, key, unit in [
+            ("Total time", "total_s", " s"),
+            ("Avg FPS (no F1)", "avg_fps_no_f1", " fps"),
+            ("Active FPS (>=1ms)", "active_fps_no_f1", " fps"),
+            ("TTFF", "ttff_ms", " ms"),
+            ("`d2h_readback`", "d2h_readback_ms", " ms"),
+            ("`afbc_encode_impl`", "afbc_encode_impl_pct", "%"),
+            ("`pre_tex_flushes`", "pre_tex_flushes", ""),
+            ("`afbc_gpu_dec_hits`", "afbc_gpu_dec_hits", ""),
+            ("`afbc_gpu_enc_hits`", "afbc_gpu_enc_hits", ""),
+        ]:
+            bv, cv = bm.get(key), cm.get(key)
+            if bv is None and cv is None:
+                continue
+            lines.append(f"| `{trace}` | {label} | {_fmt_num(bv, unit)} | {_fmt_num(cv, unit)} | {_pct_change(bv, cv)} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main() -> int:
     args = _parse_args()
+    if args.compare_only:
+        if not args.compare:
+            print("ERROR: --compare-only requires --compare <baseline_summary.json>", file=sys.stderr)
+            return 2
+        base_rep = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+        cur_rep = json.loads(Path(args.compare_only).read_text(encoding="utf-8"))
+        print(_build_compare_md(base_rep, cur_rep))
+        return 0
     git = _git_info()
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     build_dir = Path(args.build_dir).resolve()
@@ -647,6 +719,9 @@ def main() -> int:
     summary_md_path = out_dir / "summary.md"
     summary_json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     summary_md = _build_summary_md(report)
+    if args.compare and Path(args.compare).is_file():
+        base_rep = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+        summary_md += "\n" + _build_compare_md(base_rep, report)
     summary_md_path.write_text(summary_md, encoding="utf-8")
 
     print(f"[local-verify] Packaging {archive_path}...", flush=True)
