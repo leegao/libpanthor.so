@@ -1220,7 +1220,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             delta["VULKEND_TRACE_JSON"] = str(perfetto_path)
             env.setdefault("VULKEND_TRACE_SUBSPANS", "1")
             delta["VULKEND_TRACE_SUBSPANS"] = env["VULKEND_TRACE_SUBSPANS"]
-        is_lvp_host = "lvp" in str(host_icd).lower() if host_icd else False
+        is_lvp_host = "lvp" in str(host_icd_so).lower() if host_icd_so else False
         if args.profile and not args.no_gpu_pass_timing and not is_lvp_host:
             env.setdefault("VULKEND_GPU_PASS_TIMING", "1")
             delta["VULKEND_GPU_PASS_TIMING"] = env["VULKEND_GPU_PASS_TIMING"]
