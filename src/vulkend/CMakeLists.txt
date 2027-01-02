@@ -125,6 +125,7 @@ foreach(t IN ITEMS
     test_vulkend_flat_srdt
     test_vulkend_v237_g2g_persist
     test_vulkend_v238_afbc_tiled_gpu
+    test_vulkend_v239_sprint3_d2h_sync
 )
     add_executable(${t} "tests/${t}.cpp")
     set_target_properties(${t} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

@@ -417,6 +417,7 @@ void test_gpu_pt_device_guardrails_and_live_ssbo() {
 } // namespace
 
 int main() {
+    setenv("PANTHOR_MMU_MODE", "strict", 1);
     test_gpu_pt_unit_map_unmap_sparse_48bit();
     test_gpu_pt_device_guardrails_and_live_ssbo();
     std::printf("ALL v127 TESTS PASSED\n");

@@ -2128,11 +2128,14 @@ void VulkanRuntime::init_env_config() {
     env_.coalesce_draws = env_bool("VULKEND_COALESCE_DRAWS", true);
     env_.batch_msaa = env_bool("VULKEND_BATCH_MSAA", true);
     env_.lazy_d2h = env_bool("VULKEND_LAZY_D2H", true);
-    /* Opt-in only (v233): defaulting ON in relaxed mode left NO_MMAP RTs
-     * dirty_on_gpu=true across CSF flush_external boundaries, triggering a
-     * sync-flush cascade (+78 flush_sync_wait / +1,337 ms rt_setup on going_under,
-     * +45 flush_compute / +174 ms exec_compute on son, and uma_va_flush_lf_skips=0). */
-    env_.lazy_no_mmap_d2h = env_bool("VULKEND_LAZY_NO_MMAP_D2H", false);
+    /* v239 S3.1: Default ON now that v238 S2.3 PanVK slab-BO safe_cap clamping
+     * (bo_clamp_overlap_skips) prevents false adjacent-surface overlap cascades.
+     * Kill-switch via VULKEND_LAZY_NO_MMAP_D2H=0. */
+    env_.lazy_no_mmap_d2h = env_bool("VULKEND_LAZY_NO_MMAP_D2H", true);
+    /* v239 S3.2: Promote zero-readback, zero-UMA CSF SYNC_SET/SYNC_ADD flushes
+     * (VULKEND_FLUSH_SYNC_LAZY_MSAA) to async timeline submits instead of blocking
+     * on vkWaitSemaphores. Kill-switch via VULKEND_ASYNC_ZERO_RB_SYNC=0. */
+    env_.async_zero_rb_sync = env_bool("VULKEND_ASYNC_ZERO_RB_SYNC", true);
     env_.uma_zerocopy = env_bool("VULKEND_UMA_ZEROCOPY", true);
     env_.bo_gen_tracking = env_bool("VULKEND_BO_GEN_TRACKING", true);
     /* Default ON (host-verified on AMD RADV and Lavapipe); kill-switch via VULKEND_WRITE_WATCH=0. */
@@ -2636,6 +2639,8 @@ void VulkanRuntime::write_trace_json_if_enabled() const {
         << ",\"sync_submit_rb0_ms\":" << prof_totals_.sync_submit_rb0_ms
         << ",\"d2h_gpu_copy_wait_ms\":" << prof_totals_.d2h_gpu_copy_wait_ms
         << ",\"d2h_cpu_encode_ms\":" << prof_totals_.d2h_cpu_encode_ms
+        << ",\"async_zero_rb_submits\":" << prof_totals_.async_zero_rb_submits
+        << ",\"discarded_rt_d2h_skipped\":" << prof_totals_.discarded_rt_d2h_skipped
         << ",\"trace_t0_us\":" << trace_t0_us_
         << "}}\n";
     ofs << "]}\n";
@@ -2680,7 +2685,7 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      "timeline_spin_hits=%llu timeline_spin_fallbacks=%llu uma_lazy_imports=%llu async_xfer_submits=%llu "
                      "pruned_rt_barriers=%llu vb_ib_bind_skips=%llu exec_lock_splits=%llu srdt_parse=%.2fms timeline_spin_polls=%llu "
                      "timeline_marker_hits=%llu wakeup_lag_us_p50=%.1f wsi_host_present_hits=%llu wsi_host_present_copies=%llu wsi_host_present_direct_hits=%llu wsi_host_present_piggyback_hits=%llu hp_miss_fmt=%llu hp_miss_ext=%llu hp_miss_nacq=%llu hp_miss_load=%llu hp_miss_sem=%llu coalesced_submits=%llu bda_tlb=%u direct_pka_draws=%llu direct_zero_bda_draws=%llu direct_zero_bda_vs_draws=%llu direct_zero_bda_fs_draws=%llu direct_pka_fallbacks=%llu direct_set1_cache_hits=%llu desc_parse_net=%.2fms exec_gfx=%.2fms mmu_tlb_hits=%llu mmu_tlb_misses=%llu mmu_lpae_walks=%llu tex_comp_flush_skips=%llu vb_comp_flush_skips=%llu tex_slice_uma_skips=%llu "
-                     "fmt_alias_g2g_hits=%llu mip_g2g_copy_hits=%llu pre_tex_flushes=%llu afbc_gpu_dec_rej_tiled=%llu afbc_gpu_dec_rej_ytr=%llu afbc_gpu_dec_rej_delta=%llu afbc_gpu_dec_rej_mips=%llu afbc_gpu_dec_hits=%llu afbc_gpu_enc_hits=%llu afbc_gpu_enc_rej_bounds=%llu bo_clamp_overlap_skips=%llu sync_submit_rb0=%llu(%.2fms) d2h_wait=%.2fms d2h_enc=%.2fms",
+                     "fmt_alias_g2g_hits=%llu mip_g2g_copy_hits=%llu pre_tex_flushes=%llu afbc_gpu_dec_rej_tiled=%llu afbc_gpu_dec_rej_ytr=%llu afbc_gpu_dec_rej_delta=%llu afbc_gpu_dec_rej_mips=%llu afbc_gpu_dec_hits=%llu afbc_gpu_enc_hits=%llu afbc_gpu_enc_rej_bounds=%llu bo_clamp_overlap_skips=%llu sync_submit_rb0=%llu(%.2fms) d2h_wait=%.2fms d2h_enc=%.2fms async_zero_rb=%llu disc_rt_d2h_skip=%llu",
                      static_cast<unsigned long long>(prof_totals_.batches),
                      static_cast<unsigned long long>(prof_totals_.async_submits),
                      static_cast<unsigned long long>(prof_totals_.compute_passes),
@@ -2871,7 +2876,9 @@ void VulkanRuntime::emit_prof_summary_locked() {
                      static_cast<unsigned long long>(prof_totals_.sync_submit_rb0_count),
                      prof_totals_.sync_submit_rb0_ms,
                      prof_totals_.d2h_gpu_copy_wait_ms,
-                     prof_totals_.d2h_cpu_encode_ms);
+                     prof_totals_.d2h_cpu_encode_ms,
+                     static_cast<unsigned long long>(prof_totals_.async_zero_rb_submits),
+                     static_cast<unsigned long long>(prof_totals_.discarded_rt_d2h_skipped));
         if (prof_totals_.uma_cpu_sync_waits > 0u) {
             std::fprintf(stderr, " uma_sync_sites=");
             bool first_site = true;
@@ -4485,10 +4492,12 @@ size_t VulkanRuntime::calc_resident_surface_bytes(const ResidentSurfaceEntry &e)
 
 bool VulkanRuntime::is_surface_no_mmap_locked(const ResidentSurfaceEntry &e) const {
     if (!env_.lazy_no_mmap_d2h || !e.key.guest_va || !mem_) return false;
-    const size_t sb = std::max<size_t>(4096u, calc_resident_surface_bytes(e));
+    /* v239 S3.1: Probe the starting page (4 KiB) of the surface's BO so padded
+     * AFBC_TILED sizes at the tail of a PanVK slab BO never spill past the BO end
+     * and falsely report nm=false. */
     uint64_t bg = 0u;
     bool nm = false;
-    if (!vulkend_mem_lookup_bo_gen(mem_, e.key.as_nr, e.key.guest_va, sb, &bg, &nm)) {
+    if (!vulkend_mem_lookup_bo_gen(mem_, e.key.as_nr, e.key.guest_va, 4096u, &bg, &nm)) {
         return false;
     }
     return nm;
@@ -4923,7 +4932,10 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                                        FlushReason reason,
                                        bool allow_unlock_exec,
                                        uint64_t *out_done_val,
-                                       bool skip_msaa_layered) {
+                                       bool skip_msaa_layered,
+                                       bool allow_async_zero_rb,
+                                       bool *out_submitted_async) {
+    if (out_submitted_async) *out_submitted_async = false;
     vulkend::runtime::ScopedFlatDescResolver flat_scope(
         panthor_get_mmu_mode() == PANTHOR_MMU_MODE_RELAXED ? &flat_desc_resolver_ : nullptr);
     auto note_flush_reason = [&]() {
@@ -4942,6 +4954,9 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
          * resident surfaces may still be dirty_on_gpu. Open a lightweight readback batch when
          * flush_surfaces=true so guest RAM receives the latest rendered frame. */
         if (!flush_surfaces || !has_dirty_resident_surfaces_locked(skip_msaa_layered && !only_surface_keys)) {
+            if (allow_async_zero_rb && out_submitted_async) {
+                *out_submitted_async = true;
+            }
             return true;
         }
         if (only_surface_keys && only_surface_keys->empty()) {
@@ -5093,10 +5108,17 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
         return false;
     }
 
-    const bool can_async_submit = (!wait_gpu && !more_dirty_surfaces && max_inflight_ > 1u &&
-                                   has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
-                                   pending_ssbos.empty() && pending_surface_wbs.empty() &&
-                                   (!batch_uma_writes || env_.async_uma_writes));
+    const bool promote_zero_rb_async =
+        (allow_async_zero_rb && !more_dirty_surfaces && max_inflight_ > 1u &&
+         has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
+         pending_ssbos.empty() && pending_surface_wbs.empty() &&
+         !batch_uma_writes);
+    const bool can_async_submit =
+        promote_zero_rb_async ||
+        (!wait_gpu && !more_dirty_surfaces && max_inflight_ > 1u &&
+         has_timeline_sem_ && timeline_sem_ != VK_NULL_HANDLE &&
+         pending_ssbos.empty() && pending_surface_wbs.empty() &&
+         (!batch_uma_writes || env_.async_uma_writes));
     const bool record_time = (env_.profile_level > 0 || !env_.trace_json_path.empty());
     const auto t_sub0 = record_time ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
@@ -5226,6 +5248,10 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
                 if (frame_slots_[sub_slot_idx].timeline_value == sig_val) {
                     frame_slots_[sub_slot_idx].submit_end_us = sub_end_us;
                 }
+                if (promote_zero_rb_async) {
+                    prof_totals_.async_zero_rb_submits++;
+                    if (out_submitted_async) *out_submitted_async = true;
+                }
                 prof_totals_.batches++;
                 prof_totals_.async_submits++;
                 prof_totals_.exec_lock_splits++;
@@ -5287,6 +5313,10 @@ bool VulkanRuntime::flush_batch_locked(vulkend_stats_t *stats, bool flush_surfac
             slot.deferred_msaa_desc_sets = std::move(deferred_msaa_sets);
             slot.bda_snaps = std::move(pending_bda_snaps);
             slot.bda_as_nrs = std::move(pending_bda_as);
+            if (promote_zero_rb_async) {
+                prof_totals_.async_zero_rb_submits++;
+                if (out_submitted_async) *out_submitted_async = true;
+            }
             prof_totals_.batches++;
             prof_totals_.async_submits++;
             prof_totals_.compute_passes += (batch_kicks >= batch_gfx) ? (batch_kicks - batch_gfx) : 0u;
@@ -10381,11 +10411,24 @@ int VulkanRuntime::flush_pending_ex(vulkend_flush_mode_t mode, vulkend_stats_t *
         return ok ? 0 : -1;
     }
     const bool skip_msaa = (mode == VULKEND_FLUSH_SYNC_LAZY_MSAA);
+    const bool allow_zero_rb_async = (skip_msaa && env_.async_zero_rb_sync);
+    bool submitted_async = false;
     bool ok = flush_batch_locked(stats, /*flush_surfaces=*/true, /*wait_gpu=*/true,
                                  nullptr, FlushReason::kExternal, /*allow_unlock_exec=*/false,
-                                 nullptr, skip_msaa);
+                                 nullptr, skip_msaa, allow_zero_rb_async, &submitted_async);
     if (max_inflight_ > 1u) {
-        if (!wait_all_slots_locked(stats)) ok = false;
+        if (submitted_async) {
+            /* v239 S3.2: Zero-readback, zero-UMA CSF SYNC_SET/SYNC_ADD batch submitted
+             * asynchronously via timeline semaphore. Only reclaim earlier in-flight slots
+             * that carry CPU-visible UMA/BDA writes. */
+            for (uint32_t s = 0; s < max_inflight_; ++s) {
+                if (frame_slots_[s].in_flight && frame_slots_[s].has_uma_bda_writes) {
+                    if (!reclaim_slot_locked(frame_slots_[s], stats)) ok = false;
+                }
+            }
+        } else {
+            if (!wait_all_slots_locked(stats)) ok = false;
+        }
     }
     if (stats) stats->demand_d2h_faults = prof_totals_.demand_d2h_faults;
     return ok ? 0 : -1;

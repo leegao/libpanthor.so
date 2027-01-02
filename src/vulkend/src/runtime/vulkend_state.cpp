@@ -7410,6 +7410,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                     update_flush_snapshot_locked();
                     if (stats) stats->d2h_readbacks_skipped++;
                     prof_totals_.d2h_readbacks_skipped++;
+                } else if (resident_rts[i] != nullptr &&
+                           pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
+                           pass->rts[i].load_op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+                           resident_rts[i]->dirty_on_gpu) {
+                    /* v239 S3.3: Overwrite+discard (wb_enable==0) invalidates prior dirty RT state. */
+                    resident_rts[i]->dirty_on_gpu = false;
+                    resident_rts[i]->current_layout = rt_att_layout;
+                    update_flush_snapshot_locked();
+                    prof_totals_.discarded_rt_d2h_skipped++;
                 }
             }
             if (resident_ds != nullptr && ds_needs_readback) {
@@ -7421,6 +7430,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                 update_flush_snapshot_locked();
                 if (stats) stats->d2h_readbacks_skipped++;
                 prof_totals_.d2h_readbacks_skipped++;
+            } else if (resident_ds != nullptr && !ds_needs_readback &&
+                       pass->ds.depth_load_op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+                       (!ds_fmt.is_stencil || pass->ds.stencil_load_op != VK_ATTACHMENT_LOAD_OP_LOAD) &&
+                       resident_ds->dirty_on_gpu) {
+                resident_ds->dirty_on_gpu = false;
+                resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                update_flush_snapshot_locked();
+                prof_totals_.discarded_rt_d2h_skipped++;
             }
             auto defer_img = [&](OwnedImage &oi) {
                 if (oi.image == VK_NULL_HANDLE) return;
@@ -11599,6 +11616,15 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
                        pass->rts[i].guest_va != 0) {
                 if (stats) stats->d2h_readbacks_skipped++;
                 prof_totals_.d2h_readbacks_skipped++;
+            } else if (resident_rts[i] != nullptr &&
+                       pass->rts[i].store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
+                       pass->rts[i].load_op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+                       resident_rts[i]->dirty_on_gpu) {
+                /* v239 S3.3: Overwrite+discard (wb_enable==0) invalidates prior dirty RT state. */
+                resident_rts[i]->dirty_on_gpu = false;
+                resident_rts[i]->current_layout = rt_att_layout;
+                update_flush_snapshot_locked();
+                prof_totals_.discarded_rt_d2h_skipped++;
             }
         }
         if (resident_ds != nullptr && (ds_needs_readback || ds_needs_msaa_resolve)) {
@@ -11614,6 +11640,14 @@ bool VulkanRuntime::exec_graphics_locked(const vulkend_graphics_pass_t *pass,
             resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             if (stats) stats->d2h_readbacks_skipped++;
             prof_totals_.d2h_readbacks_skipped++;
+        } else if (resident_ds != nullptr && !(ds_needs_readback || ds_needs_msaa_resolve) &&
+                   pass->ds.depth_load_op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+                   (!ds_fmt.is_stencil || pass->ds.stencil_load_op != VK_ATTACHMENT_LOAD_OP_LOAD) &&
+                   resident_ds->dirty_on_gpu) {
+            resident_ds->dirty_on_gpu = false;
+            resident_ds->current_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            update_flush_snapshot_locked();
+            prof_totals_.discarded_rt_d2h_skipped++;
         }
         for (const auto &sb : staged_fs_bufs) {
             BatchedSsbo bs{};

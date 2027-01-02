@@ -947,6 +947,9 @@ struct VulkendProfTotals {
     double sync_submit_rb0_ms = 0.0;
     double d2h_gpu_copy_wait_ms = 0.0;
     double d2h_cpu_encode_ms = 0.0;
+    /* v239 Sprint 3: Zero-readback async CSF sync & overwrite+discard RT D2H skip */
+    uint64_t async_zero_rb_submits = 0;
+    uint64_t discarded_rt_d2h_skipped = 0;
     /* v142 P1.1: Opt-in per-pass GPU timestamp totals (VULKEND_GPU_PASS_TIMING=1). */
     double gpu_pass_ms[6] = {};
     uint64_t gpu_pass_count[6] = {};
@@ -998,7 +1001,8 @@ struct VulkendEnvConfig {
     bool coalesce_draws = true;
     bool batch_msaa = true;
     bool lazy_d2h = true;
-    bool lazy_no_mmap_d2h = false;
+    bool lazy_no_mmap_d2h = true;
+    bool async_zero_rb_sync = true;
     bool uma_zerocopy = true;
     bool bo_gen_tracking = true;
     bool write_watch = false;
@@ -1579,7 +1583,9 @@ private:
                             FlushReason reason = FlushReason::kExternal,
                             bool allow_unlock_exec = false,
                             uint64_t *out_done_val = nullptr,
-                            bool skip_msaa_layered = false);
+                            bool skip_msaa_layered = false,
+                            bool allow_async_zero_rb = false,
+                            bool *out_submitted_async = nullptr);
     int begin_gpu_pass_ts_locked(VkCommandBuffer cmd, GpuPassKind kind);
     void end_gpu_pass_ts_locked(VkCommandBuffer cmd, int span_idx);
     size_t resident_surface_budget_bytes() const;
